@@ -161,6 +161,14 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(server_exe);
 
+    // Shared host Vulkan ICD & Wayland WSI vendor quirks module (AMD RADV, NVIDIA RTX 2000+, Intel Arc/Xe)
+    const vk_vendor_quirks_mod = b.createModule(.{
+        .root_source_file = b.path("vodka/src/vk_vendor_quirks.zig"),
+        .target = host_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+
     // 7. vodka-wayland — Wave 3 pure-Zig Wayland display driver & compositor engine
     const wayland_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/wayland/main.zig"),
@@ -169,6 +177,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .strip = (optimize != .debug),
     });
+    wayland_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     const wayland_exe = b.addExecutable(.{
         .name = "vodka-wayland",
         .root_module = wayland_mod,
@@ -184,6 +193,7 @@ pub fn build(b: *std.Build) void {
         .pic = true,
         .strip = (optimize != .debug),
     });
+    wayland_so_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     const wayland_so = b.addLibrary(.{
         .name = "vodkawayland",
         .linkage = .dynamic,
@@ -200,6 +210,7 @@ pub fn build(b: *std.Build) void {
         .pic = true,
         .strip = (optimize != .debug),
     });
+    ntdll_so_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     const ntdll_so = b.addLibrary(.{
         .name = "vodka_ntdll",
         .linkage = .dynamic,
@@ -256,6 +267,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .strip = (optimize != .debug),
     });
+    pe_cli_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     const pe_cli_exe = b.addExecutable(.{
         .name = "vodka-pe",
         .root_module = pe_cli_mod,
@@ -708,12 +720,15 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_test_mod })).step);
 
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = vk_vendor_quirks_mod })).step);
+
     const wayland_test_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/wayland/main.zig"),
         .target = host_target,
         .optimize = optimize,
         .link_libc = true,
     });
+    wayland_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wayland_test_mod })).step);
 
     const wayland_unixlib_test_mod = b.createModule(.{
@@ -722,6 +737,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    wayland_unixlib_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wayland_unixlib_test_mod })).step);
 
     const ntdll_test_mod = b.createModule(.{
@@ -730,6 +746,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    ntdll_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ntdll_test_mod })).step);
 
     const host_dll_common_mod = b.createModule(.{

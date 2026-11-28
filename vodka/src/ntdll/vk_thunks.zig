@@ -10,6 +10,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const gui_thunks = @import("gui_thunks.zig");
+const vendor_quirks = @import("vk_vendor_quirks");
+
+var g_host_quirks: ?vendor_quirks.WsiQuirks = null;
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -606,11 +609,25 @@ pub fn queryPrimaryGpuInfo() ?PrimaryGpuInfo {
     get_mem(chosen, &mem_props);
 
     var vram: u64 = 0;
+    var total_heap: u64 = 0;
     const heap_count = @min(mem_props.memoryHeapCount, @as(u32, 16));
     for (0..heap_count) |i| {
+        total_heap += mem_props.memoryHeaps[i].size;
         if ((mem_props.memoryHeaps[i].flags & 0x1) != 0) {
             vram += mem_props.memoryHeaps[i].size;
         }
+    }
+
+    const name_slice = std.mem.sliceTo(&best_props.deviceName, 0);
+    const detected_quirks = vendor_quirks.detectWsiQuirks(
+        best_props.vendorID,
+        best_props.deviceID,
+        name_slice,
+        best_props.deviceType == 1,
+    );
+    g_host_quirks = detected_quirks;
+    if (vram == 0 and detected_quirks.synthesize_vram_for_igpu) {
+        vram = detected_quirks.synthesizedVramBytes(total_heap);
     }
 
     var info = PrimaryGpuInfo{
@@ -619,7 +636,6 @@ pub fn queryPrimaryGpuInfo() ?PrimaryGpuInfo {
         .vram_bytes = vram,
         .api_version = best_props.apiVersion,
     };
-    const name_slice = std.mem.sliceTo(&best_props.deviceName, 0);
     const n = @min(name_slice.len, info.name.len - 1);
     @memcpy(info.name[0..n], name_slice[0..n]);
     info.name_len = n;
@@ -797,6 +813,19 @@ pub fn thunkVkCreateDevice(phys_dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?*
     const ci = p_ci orelse return VK_ERROR_INITIALIZATION_FAILED;
     const dev = p_dev orelse return VK_ERROR_INITIALIZATION_FAILED;
     if (!ensureVulkanLoaded()) return VK_ERROR_INITIALIZATION_FAILED;
+    if (phys_dev != null) {
+        if (g_vk.get_phys_props) |get_props| {
+            var props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
+            get_props(phys_dev, &props);
+            const dev_name = std.mem.sliceTo(&props.deviceName, 0);
+            g_host_quirks = vendor_quirks.detectWsiQuirks(
+                props.vendorID,
+                props.deviceID,
+                dev_name,
+                props.deviceType == 1,
+            );
+        }
+    }
     return (g_vk.create_device orelse return VK_ERROR_INITIALIZATION_FAILED)(phys_dev, ci, null, dev);
 }
 
@@ -1473,11 +1502,18 @@ pub fn thunkVkCreateSwapchainKHR(dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?
     if (dev != null and p_ci != null and ensureVulkanLoaded()) {
         const ci: *const VkSwapchainCreateInfoKHR = @ptrCast(@alignCast(p_ci.?));
         if (ci.surface != 0 and !isSyntheticSurface(ci.surface)) {
+            var adjusted_ci = ci.*;
+            if (g_host_quirks) |q| {
+                if (std.enums.fromInt(vendor_quirks.PresentMode, adjusted_ci.presentMode)) |req_mode| {
+                    adjusted_ci.presentMode = @intFromEnum(q.resolvePresentMode(req_mode));
+                }
+                adjusted_ci.minImageCount = q.resolveSwapchainImageCount(adjusted_ci.minImageCount, 1, 0);
+            }
             const create_fn: ?PfnVkCreateSwapchainKHR = if (g_vk.get_device_proc_addr) |gdpa|
                 (if (gdpa(dev, "vkCreateSwapchainKHR")) |p| @ptrCast(@alignCast(p)) else g_vk.create_swapchain)
             else
                 g_vk.create_swapchain;
-            if (create_fn) |f| return f(dev, p_ci.?, null, out);
+            if (create_fn) |f| return f(dev, &adjusted_ci, null, out);
         }
     }
 

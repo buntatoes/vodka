@@ -5,28 +5,25 @@
 <h1 align="center">Vodka</h1>
 
 <p align="center">
-  A clean-room Windows compatibility runtime built from the ground up in <strong>Zig</strong> and <strong>inline assembly</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>.
+  A standalone Windows compatibility runtime built from scratch in <strong>Zig</strong> and <strong>inline assembly</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Zig-0.17%2B-F7A41D?style=for-the-badge&logo=zig&logoColor=white" alt="Zig 0.17+" />
-  <img src="https://img.shields.io/badge/Inline%20Assembly-x86__64%20%7C%20i386%20%7C%20aarch64-6E4C13?style=for-the-badge" alt="Inline Assembly" />
-  <img src="https://img.shields.io/badge/Vulkan-1.4%20WSI-AC162C?style=for-the-badge&logo=vulkan&logoColor=white" alt="Vulkan 1.4 WSI" />
-  <img src="https://img.shields.io/badge/Wayland-Native%20Zero--Dep-FFBC00?style=for-the-badge&logo=wayland&logoColor=black" alt="Wayland Native" />
-  <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
-  <img src="https://img.shields.io/badge/License-Apache--2.0-2EA44F?style=for-the-badge" alt="Apache-2.0 License" />
-  <a href="https://github.com/buntatoes/pisco"><img src="https://img.shields.io/badge/Runtime%20For-Pisco-6366F1?style=for-the-badge" alt="Runtime for Pisco" /></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="assets/badges/license-apache2.svg" /></a>
+  <img alt="Language: Zig" src="assets/badges/language-zig.svg" />
+  <img alt="API: Vulkan 1.4" src="assets/badges/api-vulkan14.svg" />
+  <img alt="Modules: 731" src="assets/badges/modules-731.svg" />
 </p>
 
 ---
 
 > [!CAUTION]
 > **Anti-Cheat & Online Multiplayer Games — Use at Your Own Risk:**
-> Vodka is an experimental, clean-room Windows compatibility runtime under active development. While Vodka is designed strictly as a non-invasive compatibility layer (with zero memory tampering, code injection, or anti-cheat bypassing), **running online multiplayer games protected by anti-cheat systems (such as VAC, Easy Anti-Cheat, BattlEye, Warframe's anti-cheat, or other kernel/user-mode anti-cheat software) through Vodka or Pisco is strictly at your own risk.** Game publishers and anti-cheat operators control their own detection policies and may flag, kick, or permanently ban accounts using unofficial or custom compatibility runtimes. Do not test experimental builds on primary accounts you cannot afford to lose.
+> Vodka is an experimental, standalone Windows compatibility runtime built from scratch and under active development. While Vodka is designed strictly as a non-invasive compatibility layer (with zero memory tampering, code injection, or anti-cheat bypassing), **running online multiplayer games protected by anti-cheat systems (such as VAC, Easy Anti-Cheat, BattlEye, Warframe's anti-cheat, or other kernel/user-mode anti-cheat software) through Vodka or Pisco is strictly at your own risk.** Game publishers and anti-cheat operators control their own detection policies and may flag, kick, or permanently ban accounts using unofficial or custom compatibility runtimes. Do not test experimental builds on primary accounts you cannot afford to lose.
 
 ## Overview
 
-**Vodka** is a standalone, clean-room Windows compatibility runtime engineered from the ground up in **Zig** and **inline assembly** under the **Apache License 2.0**. Every subsystem — freestanding ELF/Mach-O preloader, NT kernel daemon (`vodkaserver`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), pure-Zig Wayland display driver, Vulkan 1.4 GPU & WSI bridge, PipeWire/ALSA WASAPI audio engine, WinSock2 & XInput layer, x86_64 SEH/VEH signal-recovery engine, recursive PE64 & hardware `CS=0x23` PE32 (WoW64) loader, 731 cross-compiled Windows PE DLLs, and native developer utilities — is original Vodka code with zero external C/LGPL runtime dependencies.
+**Vodka** is a standalone Windows compatibility runtime built from scratch in **Zig** and **inline assembly** under the **Apache License 2.0**. Every subsystem — freestanding ELF/Mach-O preloader, NT kernel daemon (`vodkaserver`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), pure-Zig Wayland display driver, Vulkan 1.4 GPU & WSI bridge, PipeWire/ALSA WASAPI audio engine, WinSock2 & XInput layer, x86_64 SEH/VEH signal-recovery engine, recursive PE64 & hardware `CS=0x23` PE32 (WoW64) loader, 731 cross-compiled Windows PE DLLs, and native developer utilities — is original Vodka code with zero external C/LGPL runtime dependencies.
 
 > [!NOTE]
 > Vodka is an active early-stage (`0.1`) runtime. Core PE64 and 32-bit WoW64 execution, NT syscalls, SEH/VEH, Vulkan 1.4 rendering, Win32 windowing, WinSock2, and WASAPI audio are live-verified, while deep compatibility across commercial games and higher-level Windows subsystems continues to be expanded.
@@ -51,7 +48,7 @@ See [VODKA.md](VODKA.md) for architecture details, build artifact layout, and te
 
 ## Hardware Support & Testing
 
-All code in this repository has been tested exclusively on an **AMD Ryzen CPU** and an **AMD Radeon RX 7900 XT** GPU on Linux. **NVIDIA and Intel hardware support is currently unknown.** Testing reports, bug fixes, and contributions on NVIDIA, Intel, and ARM64 systems are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+All code in this repository has been live-verified on an **AMD Ryzen CPU** and an **AMD Radeon RX 7900 XT** (**AMD RADV**) GPU on Linux. Experimental host Vulkan/Wayland WSI quirk support (`vodka/src/vk_vendor_quirks.zig`) is included for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, `wp_linux_drm_syncobj_manager_v1` explicit sync, swapchain count clamping) and **Intel Arc / Xe** (ANV: swapchain count clamping and iGPU VRAM synthesis), though live hardware verification on NVIDIA and Intel GPUs is still pending. Testing reports, bug fixes, and contributions on NVIDIA, Intel, and ARM64 systems are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security
 
@@ -61,3 +58,9 @@ Please report security vulnerabilities responsibly according to [SECURITY.md](SE
 
 - **Code License (Apache License 2.0)**: 100% of Vodka's source code (`build.zig`, `vodka/`, and documentation) is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE), `Copyright (c) 2026 buntatoes`.
 - **Name & Logo (All Rights Reserved)**: The **Vodka** name, wordmark, and logo (`assets/vodka-logo.png`) are **Copyright (c) 2026 buntatoes. All rights reserved.** The Apache License 2.0 does not grant rights to use the Vodka name or logo except as required for reasonable and customary attribution.
+
+## Trademarks
+
+- Vulkan and the Vulkan logo are registered trademarks of the Khronos Group Inc.
+- DirectX, Direct3D, DXGI, and Windows are trademarks or registered trademarks of Microsoft Corporation. AMD, Radeon, and Ryzen are trademarks of Advanced Micro Devices, Inc. NVIDIA and GeForce are trademarks of NVIDIA Corporation. Intel and Arc are trademarks of Intel Corporation. All other trademarks and product names are the property of their respective owners.
+- Vodka is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Khronos Group, Microsoft, AMD, NVIDIA, or Intel.

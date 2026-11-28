@@ -22,13 +22,12 @@ var g_pe_buf: [4096]u8 = undefined;
 
 fn printBanner(nologo: bool, silent: bool) void {
     if (nologo or silent) return;
-    rt.println("Microsoft (R) CLR Native Image Generator - Version 4.8.4084.0");
-    rt.println("All rights reserved.");
+    rt.println("Vodka Native Image Generator - Version 4.8.4084.0");
     rt.println("");
 }
 
 fn printHelp() void {
-    rt.println("Microsoft (R) CLR Native Image Generator (ngen.exe)");
+    rt.println("Vodka Native Image Generator (ngen.exe)");
     rt.println("Usage: ngen <action> [arguments] [options]");
     rt.println("");
     rt.println("Actions:");

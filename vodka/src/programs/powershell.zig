@@ -18,8 +18,7 @@ var g_decoded_buf: [16384]u8 = undefined;
 var g_cmd_buf: [16384]u8 = undefined;
 
 fn printUsage() void {
-    rt.println("Windows PowerShell");
-    rt.println("Copyright (C) Microsoft Corporation. All rights reserved.");
+    rt.println("Vodka PowerShell Host");
     rt.println("");
     rt.println("Usage: powershell [options] [-Command <cmd> | -File <path>]");
     rt.println("");
@@ -37,8 +36,7 @@ fn printUsage() void {
 }
 
 fn printBanner() void {
-    rt.println("Windows PowerShell");
-    rt.println("Copyright (C) Microsoft Corporation. All rights reserved.");
+    rt.println("Vodka PowerShell Host");
     rt.println("");
 }
 

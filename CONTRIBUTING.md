@@ -2,10 +2,10 @@
 
 Thank you for your interest in contributing to **Vodka**! Testing and contributions across diverse hardware — especially **NVIDIA** and **Intel** GPUs/CPUs and **ARM64** Linux systems — are welcome.
 
-## Clean-Room & Licensing Rules
+## Original Code & Licensing Rules
 
 1. **Apache License 2.0**: All contributions to Vodka's Zig, assembly, build, and documentation files (`build.zig`, `vodka/`, docs) are licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
-2. **Original Code Only**: Vodka is a 100% clean-room original codebase written in Zig and inline assembly. Implement against public specifications (ELF, Linux syscalls, Wayland XML protocols, Vulkan, Win32/NT ABI behavior) and clean-room tests; do not copy third-party LGPL/GPL C source code.
+2. **Original Code Only**: Vodka is a 100% standalone codebase built from scratch in Zig and inline assembly. Implement against public specifications (ELF, Linux syscalls, Wayland XML protocols, Vulkan, Win32/NT ABI behavior) and original tests; do not copy third-party LGPL/GPL C source code.
 3. **Verify Live Behavior**: New runtime capabilities should include unit tests and, where applicable, live cross-compiled PE32/PE64 verification tests.
 4. **Trademark**: The **Vodka** name, wordmark, and logo (`assets/vodka-logo.png`) are **All Rights Reserved**.
 

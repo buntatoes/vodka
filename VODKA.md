@@ -1,6 +1,6 @@
 # Vodka — Native Zig + Assembly Windows Compatibility Runtime
 
-Vodka is a standalone, clean-room Windows compatibility runtime written in **Zig** and **inline assembly** for Linux and [Pisco](https://github.com/buntatoes/pisco).
+Vodka is a standalone Windows compatibility runtime built from scratch in **Zig** and **inline assembly** for Linux and [Pisco](https://github.com/buntatoes/pisco).
 
 ## Design Principles
 
@@ -46,8 +46,8 @@ zig build test
 - Live PE64 & PE32 verification binaries (`vodka_wow64_smoke.exe`, `vodka_os_test.exe`, `vodka_gui_smoke.exe`, `vodka_vk_test.exe`, `vodka_vk_triangle.exe`, `vodka_vk_3d.exe`, `vodka_server_rpc_test.exe`, `vodka_dxgi_d3d11_test.exe`, `vodka_phase{1..8}_*_test.exe`)
 
 ### Data & Localization (`zig-out/share/vodka/`)
-- `vodka.inf` — clean-room prefix setup INF
-- `nls/` — 7 clean-room binary `.nls` codepage, locale, normalization, and sort tables emitted by `vodka-unicode`
+- `vodka.inf` — standalone prefix setup INF
+- `nls/` — 7 standalone binary `.nls` codepage, locale, normalization, and sort tables emitted by `vodka-unicode`
 - `vodka_info.plist.in` & `share/applications/vodka.desktop`
 
 ## Environment Variables
@@ -62,3 +62,4 @@ zig build test
 - **Preloader (`vodka/src/preloader/`)**: Freestanding static-PIE (`link_libc = false`, zero ELF relocations). Reserves Win32 address-space regions, loads the target loader and `PT_INTERP` (`ld-linux`), exposes `_r_debug`/`_r_debug_state`, patches `vodka_r_debug` and `vodka_main_preload_info`, rewrites `auxv`, and hands off to `ld-linux`.
 - **SEH / VEH (`vodka/src/ntdll/seh.zig`)**: Registers PE64 `.pdata` exception tables on load, implements `RtlLookupFunctionEntry` and `.xdata` `RtlVirtualUnwind`, installs Linux `sigaction(SA_SIGINFO)` handlers translating `SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`/`SIGTRAP` into Windows `EXCEPTION_POINTERS`, and supports full `EXCEPTION_CONTINUE_EXECUTION` register restoration.
 - **WoW64 (`vodka/src/ntdll/wow64.zig`)**: Maps `i386` PE32 images below 4 GiB (`MAP_32BIT`), applies `HIGHLOW` relocations, sets flat 32-bit `DS`/`ES` (`0x2B`), enters hardware 32-bit compatibility mode (`CS=0x23`), and bridges 32-bit `stdcall` API imports across a dynamic `CS=0x23 ↔ CS=0x33` call gate into Vodka's 64-bit runtime.
+- **Vulkan Wayland WSI & GPU Quirks (`vodka/src/vk_vendor_quirks.zig`, `vodka/src/wayland/vulkan.zig`, `vodka/src/ntdll/vk_thunks.zig`)**: Live-verified on **AMD RADV** (unclamped fast path) with experimental WSI quirk profiles for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, DRM syncobj explicit sync, swapchain image count clamping) and **Intel Arc / Xe** (ANV: swapchain clamping and unified-memory iGPU VRAM synthesis).

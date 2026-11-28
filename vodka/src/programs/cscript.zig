@@ -33,8 +33,7 @@ const ScriptState = struct {
 };
 
 fn printBanner() void {
-    rt.println("Microsoft (R) Windows Script Host Version 5.812");
-    rt.println("Copyright (C) Microsoft Corporation. All rights reserved.");
+    rt.println("Vodka Script Host Version 5.812");
     rt.println("");
 }
 
