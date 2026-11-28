@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// Vodka native Windows PE msnet32.dll (x86_64, i386, aarch64).
+// Clean-room legacy Windows Network Provider compatibility module.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sc = @import("sys_services_core.zig");
+
+pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.no_panic;
+
+const win_cc = sc.win_cc;
+const DllBool = sc.DllBool;
+
+pub export fn DllMain(_: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) DllBool {
+    return sc.dllTrue();
+}
+
+pub export fn MSNET32_57(_: u32, _: u32, _: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) u32 {
+    return sc.ERROR_NOT_SUPPORTED;
+}

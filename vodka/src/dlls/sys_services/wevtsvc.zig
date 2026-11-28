@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// Vodka native Windows PE wevtsvc.dll (x86_64, i386, aarch64).
+// Clean-room Windows Event Log Service DLL.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sc = @import("sys_services_core.zig");
+
+pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.no_panic;
+
+const win_cc = sc.win_cc;
+const DllBool = sc.DllBool;
+
+pub export fn DllMain(_: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) DllBool {
+    return sc.dllTrue();
+}
+
+pub export fn ServiceMain(_: u32, _: ?[*]?[*:0]u16) callconv(win_cc) void {}

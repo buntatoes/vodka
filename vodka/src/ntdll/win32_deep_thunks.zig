@@ -1,0 +1,1927 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// Clean-room Win32 deep runtime thunks for libvodka_ntdll.so:
+// - Linux futex-backed SRWLOCK, CONDITION_VARIABLE, InitOnce, WaitOnAddress,
+//   recursive CRITICAL_SECTION, and Win32 Mutex synchronization primitives.
+// - Per-thread 1088-slot TLS & FLS storage.
+// - Real OS-backed bcrypt.dll (Linux getrandom + SHA-256/SHA-512/SHA-1/MD5)
+//   and winhttp.dll (POSIX TCP + dynamic libssl.so TLS).
+// - Complete UTF-8 <-> UTF-16LE conversion, file/mapping/system-info APIs,
+//   and MinGW/UCRT C++ runtime thunks (_beginthreadex, stdio, heap, locale).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const path_mod = @import("path.zig");
+const os_thunks = @import("os_thunks.zig");
+const crt_win32_thunks = @import("crt_win32_thunks.zig");
+const seh = @import("seh.zig");
+const teb = @import("teb.zig");
+
+const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+
+const linux = std.os.linux;
+
+const RTLD_NOW: c_int = 2;
+const RTLD_LOCAL: c_int = 0;
+
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+const PROT_EXEC: c_int = 4;
+const MAP_SHARED: c_int = 1;
+const MAP_PRIVATE: c_int = 2;
+const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_FAILED: usize = std.math.maxInt(usize);
+
+const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
+const Timeval = extern struct { tv_sec: i64, tv_usec: i64 };
+
+extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+extern "c" fn malloc(size: usize) ?*anyopaque;
+extern "c" fn calloc(nmemb: usize, size: usize) ?*anyopaque;
+extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
+extern "c" fn free(ptr: ?*anyopaque) void;
+extern "c" fn posix_memalign(memptr: *?*anyopaque, alignment: usize, size: usize) c_int;
+extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) usize;
+extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn ftruncate(fd: c_int, length: i64) c_int;
+extern "c" fn isatty(fd: c_int) c_int;
+extern "c" fn sched_yield() c_int;
+extern "c" fn sysconf(name: c_int) c_long;
+extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
+extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
+extern "c" fn getpid() c_int;
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern "c" fn fclose(fp: *anyopaque) c_int;
+extern "c" fn fread(ptr: *anyopaque, size: usize, nmemb: usize, fp: *anyopaque) usize;
+extern "c" fn fseek(fp: *anyopaque, offset: c_long, whence: c_int) c_int;
+extern "c" fn ftell(fp: *anyopaque) c_long;
+extern "c" fn strerror(errnum: c_int) [*:0]const u8;
+extern "c" fn strtol(nptr: [*:0]const u8, endptr: ?*?[*]u8, base: c_int) c_long;
+extern "c" fn strtoul(nptr: [*:0]const u8, endptr: ?*?[*]u8, base: c_int) c_ulong;
+extern "c" fn strtoll(nptr: [*:0]const u8, endptr: ?*?[*]u8, base: c_int) c_longlong;
+extern "c" fn strtoull(nptr: [*:0]const u8, endptr: ?*?[*]u8, base: c_int) c_ulonglong;
+extern "c" fn strtod(nptr: [*:0]const u8, endptr: ?*?[*]u8) f64;
+extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+extern "c" fn connect(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+extern "c" fn send(fd: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
+extern "c" fn recv(fd: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
+
+const AddrInfo = extern struct {
+    ai_flags: c_int,
+    ai_family: c_int,
+    ai_socktype: c_int,
+    ai_protocol: c_int,
+    ai_addrlen: u32,
+    ai_addr: ?*anyopaque,
+    ai_canonname: ?[*:0]u8,
+    ai_next: ?*AddrInfo,
+};
+extern "c" fn getaddrinfo(node: [*:0]const u8, service: [*:0]const u8, hints: ?*const AddrInfo, res: *?*AddrInfo) c_int;
+extern "c" fn freeaddrinfo(res: *AddrInfo) void;
+
+// ============================================================================
+// Part 1: Linux Futex Helpers + SRWLOCK, CONDITION_VARIABLE, CRITICAL_SECTION,
+//         InitOnce, WaitOnAddress, and Mutex Primitives
+// ============================================================================
+
+const FUTEX_WAIT_PRIVATE: u32 = 128;
+const FUTEX_WAKE_PRIVATE: u32 = 129;
+
+fn futexWait(addr: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
+    if (builtin.os.tag != .linux) return;
+    var ts: linux.timespec = undefined;
+    const ts_ptr: ?*const linux.timespec = if (timeout_ms == 0xFFFFFFFF) null else blk: {
+        ts = .{
+            .sec = @intCast(timeout_ms / 1000),
+            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+        };
+        break :blk &ts;
+    };
+    _ = linux.futex_4arg(
+        @ptrCast(@constCast(&addr.raw)),
+        .{ .cmd = .WAIT, .private = true },
+        expected,
+        ts_ptr,
+    );
+}
+
+fn futexWake(addr: *const std.atomic.Value(u32), count: u32) void {
+    if (builtin.os.tag != .linux) return;
+    // Linux sys_futex FUTEX_WAKE expects a positive signed int (INT_MAX = 0x7FFFFFFF, NOT 0xFFFFFFFF = -1!)
+    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
+    _ = linux.futex_3arg(
+        @ptrCast(@constCast(&addr.raw)),
+        .{ .cmd = .WAKE, .private = true },
+        clamped,
+    );
+}
+
+// SRWLOCK state encoded directly in the low 32 bits of the 8-byte SRWLOCK:
+//   0         = unlocked
+//   0x80000000 = exclusive writer held
+//   1..0x7FFF  = shared reader count
+//   bit 30 (0x40000000) = waiters present hint
+const SRW_WRITER: u32 = 0x8000_0000;
+const SRW_WAITERS: u32 = 0x4000_0000;
+const SRW_COUNT_MASK: u32 = 0x3FFF_FFFF;
+
+fn srwWord(lock: *anyopaque) *std.atomic.Value(u32) {
+    return @ptrCast(@alignCast(lock));
+}
+
+pub fn thunkInitializeSRWLock(lock: ?*anyopaque) callconv(win64_cc) void {
+    const l = lock orelse return;
+    const p: *u64 = @ptrCast(@alignCast(l));
+    p.* = 0;
+}
+
+pub fn thunkTryAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) u8 {
+    const l = lock orelse return 0;
+    const w = srwWord(l);
+    return if (w.cmpxchgStrong(0, SRW_WRITER, .acquire, .monotonic) == null) 1 else 0;
+}
+
+pub fn thunkAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) void {
+    const l = lock orelse return;
+    const w = srwWord(l);
+    while (true) {
+        const cur = w.load(.monotonic);
+        if ((cur & (SRW_WRITER | SRW_COUNT_MASK)) == 0) {
+            if (w.cmpxchgWeak(cur, cur | SRW_WRITER, .acquire, .monotonic) == null) return;
+            continue;
+        }
+        const with_waiter = cur | SRW_WAITERS;
+        if (cur != with_waiter) {
+            _ = w.cmpxchgWeak(cur, with_waiter, .monotonic, .monotonic);
+        }
+        futexWait(w, with_waiter, 0xFFFFFFFF);
+    }
+}
+
+pub fn thunkReleaseSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) void {
+    const l = lock orelse return;
+    const w = srwWord(l);
+    const prev = w.swap(0, .release);
+    if ((prev & SRW_WAITERS) != 0) futexWake(w, std.math.maxInt(u32));
+}
+
+pub fn thunkTryAcquireSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) u8 {
+    const l = lock orelse return 0;
+    const w = srwWord(l);
+    while (true) {
+        const cur = w.load(.monotonic);
+        if ((cur & SRW_WRITER) != 0) return 0;
+        const cnt = cur & SRW_COUNT_MASK;
+        if (cnt >= SRW_COUNT_MASK - 1) return 0;
+        if (w.cmpxchgWeak(cur, (cur & ~SRW_COUNT_MASK) | (cnt + 1), .acquire, .monotonic) == null) return 1;
+    }
+}
+
+pub fn thunkAcquireSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) void {
+    const l = lock orelse return;
+    const w = srwWord(l);
+    while (true) {
+        const cur = w.load(.monotonic);
+        if ((cur & SRW_WRITER) == 0) {
+            const cnt = cur & SRW_COUNT_MASK;
+            if (cnt < SRW_COUNT_MASK - 1) {
+                if (w.cmpxchgWeak(cur, (cur & ~SRW_COUNT_MASK) | (cnt + 1), .acquire, .monotonic) == null) return;
+                continue;
+            }
+        }
+        const with_waiter = cur | SRW_WAITERS;
+        if (cur != with_waiter) {
+            _ = w.cmpxchgWeak(cur, with_waiter, .monotonic, .monotonic);
+        }
+        futexWait(w, with_waiter, 0xFFFFFFFF);
+    }
+}
+
+pub fn thunkReleaseSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) void {
+    const l = lock orelse return;
+    const w = srwWord(l);
+    while (true) {
+        const cur = w.load(.monotonic);
+        const cnt = cur & SRW_COUNT_MASK;
+        if (cnt == 0) return;
+        const next_cnt = cnt - 1;
+        const next = if (next_cnt == 0) @as(u32, 0) else (cur & ~SRW_COUNT_MASK) | next_cnt;
+        if (w.cmpxchgWeak(cur, next, .release, .monotonic) == null) {
+            if (next_cnt == 0 and (cur & SRW_WAITERS) != 0) futexWake(w, std.math.maxInt(u32));
+            return;
+        }
+    }
+}
+
+// Recursive Win32 CRITICAL_SECTION (40 bytes on Win64: DebugInfo(8), LockCount(4), RecursionCount(4), OwningThread(8), LockSemaphore(8), SpinCount(8))
+const WinCriticalSection = extern struct {
+    debug_info: usize,
+    lock_count: std.atomic.Value(u32), // 0=free, 1=locked, 2=contended
+    recursion_count: u32,
+    owning_thread: u64,
+    lock_semaphore: usize,
+    spin_count: usize,
+};
+
+pub fn thunkInitializeCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
+    const c = cs orelse return;
+    c.debug_info = 0;
+    c.lock_count = std.atomic.Value(u32).init(0);
+    c.recursion_count = 0;
+    c.owning_thread = 0;
+    c.lock_semaphore = 0;
+    c.spin_count = 0;
+}
+
+pub fn thunkInitializeCriticalSectionAndSpinCount(cs: ?*WinCriticalSection, spin: u32) callconv(win64_cc) i32 {
+    const c = cs orelse return 0;
+    thunkInitializeCriticalSection(c);
+    c.spin_count = spin;
+    return 1;
+}
+
+pub fn thunkInitializeCriticalSectionEx(cs: ?*WinCriticalSection, spin: u32, _: u32) callconv(win64_cc) i32 {
+    return thunkInitializeCriticalSectionAndSpinCount(cs, spin);
+}
+
+pub fn thunkTryEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
+    const c = cs orelse return 0;
+    const tid: u64 = os_thunks.thunkGetCurrentThreadId();
+    if (c.owning_thread == tid and c.lock_count.load(.acquire) != 0) {
+        c.recursion_count += 1;
+        return 1;
+    }
+    if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+        c.owning_thread = tid;
+        c.recursion_count = 1;
+        return 1;
+    }
+    return 0;
+}
+
+pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
+    const c = cs orelse return;
+    const tid: u64 = os_thunks.thunkGetCurrentThreadId();
+    if (c.owning_thread == tid and c.lock_count.load(.acquire) != 0) {
+        c.recursion_count += 1;
+        return;
+    }
+    if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+        c.owning_thread = tid;
+        c.recursion_count = 1;
+        return;
+    }
+    while (true) {
+        const prev = c.lock_count.swap(2, .acquire);
+        if (prev == 0) {
+            c.owning_thread = tid;
+            c.recursion_count = 1;
+            return;
+        }
+        futexWait(&c.lock_count, 2, 0xFFFFFFFF);
+    }
+}
+
+pub fn thunkLeaveCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
+    const c = cs orelse return;
+    if (c.recursion_count > 1) {
+        c.recursion_count -= 1;
+        return;
+    }
+    c.recursion_count = 0;
+    c.owning_thread = 0;
+    if (c.lock_count.swap(0, .release) == 2) {
+        futexWake(&c.lock_count, 1);
+    }
+}
+
+pub fn thunkDeleteCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
+    const c = cs orelse return;
+    c.owning_thread = 0;
+    c.recursion_count = 0;
+    c.lock_count.store(0, .release);
+}
+
+// CONDITION_VARIABLE (8 bytes; low 32 bits store futex sequence counter)
+fn cvSeq(cv: *anyopaque) *std.atomic.Value(u32) {
+    return @ptrCast(@alignCast(cv));
+}
+
+pub fn thunkInitializeConditionVariable(cv: ?*anyopaque) callconv(win64_cc) void {
+    const c = cv orelse return;
+    const p: *u64 = @ptrCast(@alignCast(c));
+    p.* = 0;
+}
+
+pub fn thunkWakeConditionVariable(cv: ?*anyopaque) callconv(win64_cc) void {
+    const c = cv orelse return;
+    const seq = cvSeq(c);
+    _ = seq.fetchAdd(1, .release);
+    futexWake(seq, 1);
+}
+
+pub fn thunkWakeAllConditionVariable(cv: ?*anyopaque) callconv(win64_cc) void {
+    const c = cv orelse return;
+    const seq = cvSeq(c);
+    _ = seq.fetchAdd(1, .release);
+    futexWake(seq, std.math.maxInt(u32));
+}
+
+fn nowMsMonotonic() u64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
+    return @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
+}
+
+pub fn thunkSleepConditionVariableCS(cv: ?*anyopaque, cs: ?*WinCriticalSection, timeout_ms: u32) callconv(win64_cc) i32 {
+    const c = cv orelse return 0;
+    const lock = cs orelse return 0;
+    const seq = cvSeq(c);
+    const snap = seq.load(.acquire);
+    const start_ms = if (timeout_ms != 0xFFFFFFFF) nowMsMonotonic() else 0;
+
+    thunkLeaveCriticalSection(lock);
+    futexWait(seq, snap, timeout_ms);
+    thunkEnterCriticalSection(lock);
+
+    if (seq.load(.acquire) != snap) return 1;
+    if (timeout_ms != 0xFFFFFFFF and nowMsMonotonic() -| start_ms >= timeout_ms) {
+        os_thunks.thunkSetLastError(1460); // ERROR_TIMEOUT
+        return 0;
+    }
+    return 1;
+}
+
+pub fn thunkSleepConditionVariableSRW(cv: ?*anyopaque, lock: ?*anyopaque, timeout_ms: u32, flags: u32) callconv(win64_cc) i32 {
+    const c = cv orelse return 0;
+    const l = lock orelse return 0;
+    const shared = (flags & 1) != 0; // CONDITION_VARIABLE_LOCKMODE_SHARED
+    const seq = cvSeq(c);
+    const snap = seq.load(.acquire);
+    const start_ms = if (timeout_ms != 0xFFFFFFFF) nowMsMonotonic() else 0;
+
+    if (shared) thunkReleaseSRWLockShared(l) else thunkReleaseSRWLockExclusive(l);
+    futexWait(seq, snap, timeout_ms);
+    if (shared) thunkAcquireSRWLockShared(l) else thunkAcquireSRWLockExclusive(l);
+
+    if (seq.load(.acquire) != snap) return 1;
+    if (timeout_ms != 0xFFFFFFFF and nowMsMonotonic() -| start_ms >= timeout_ms) {
+        os_thunks.thunkSetLastError(1460);
+        return 0;
+    }
+    return 1;
+}
+
+// InitOnceExecuteOnce (0=uninit, 1=in_progress, 2=complete)
+const InitOnceFn = *const fn (*anyopaque, ?*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32;
+
+pub fn thunkInitOnceExecuteOnce(
+    once: ?*anyopaque,
+    init_fn: ?InitOnceFn,
+    param: ?*anyopaque,
+    context: ?*?*anyopaque,
+) callconv(win64_cc) i32 {
+    const o = once orelse return 0;
+    const state: *std.atomic.Value(u32) = @ptrCast(@alignCast(o));
+    while (true) {
+        const cur = state.load(.acquire);
+        if (cur == 2) return 1;
+        if (cur == 0) {
+            if (state.cmpxchgWeak(0, 1, .acq_rel, .monotonic) == null) {
+                const ok = if (init_fn) |f| f(o, param, context) != 0 else true;
+                state.store(if (ok) 2 else 0, .release);
+                futexWake(state, std.math.maxInt(u32));
+                return if (ok) 1 else 0;
+            }
+            continue;
+        }
+        futexWait(state, 1, 0xFFFFFFFF);
+    }
+}
+
+pub fn thunkInitOnceBeginInitialize(once: ?*anyopaque, flags: u32, pending: ?*i32, _: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const o = once orelse return 0;
+    const state: *std.atomic.Value(u32) = @ptrCast(@alignCast(o));
+    if ((flags & 1) != 0) { // INIT_ONCE_CHECK_ONLY
+        if (pending) |p| p.* = 0;
+        return if (state.load(.acquire) == 2) 1 else 0;
+    }
+    while (true) {
+        const cur = state.load(.acquire);
+        if (cur == 2) {
+            if (pending) |p| p.* = 0;
+            return 1;
+        }
+        if (cur == 0) {
+            if (state.cmpxchgWeak(0, 1, .acq_rel, .monotonic) == null) {
+                if (pending) |p| p.* = 1;
+                return 1;
+            }
+            continue;
+        }
+        futexWait(state, 1, 0xFFFFFFFF);
+    }
+}
+
+pub fn thunkInitOnceComplete(once: ?*anyopaque, flags: u32, _: ?*anyopaque) callconv(win64_cc) i32 {
+    const o = once orelse return 0;
+    const state: *std.atomic.Value(u32) = @ptrCast(@alignCast(o));
+    const failed = (flags & 4) != 0; // INIT_ONCE_INIT_FAILED
+    state.store(if (failed) 0 else 2, .release);
+    futexWake(state, std.math.maxInt(u32));
+    return 1;
+}
+
+// WaitOnAddress / WakeByAddressSingle / WakeByAddressAll (hashed futex buckets)
+const WOA_BUCKETS: usize = 256;
+var g_woa_buckets: [WOA_BUCKETS]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0));
+
+fn woaBucket(addr: *const anyopaque) *std.atomic.Value(u32) {
+    const h = (@intFromPtr(addr) >> 3) *% 0x9E3779B97F4A7C15;
+    return &g_woa_buckets[@intCast((h >> 56) & (WOA_BUCKETS - 1))];
+}
+
+fn memBytesEqual(a: [*]const u8, b: [*]const u8, sz: usize) bool {
+    return switch (sz) {
+        1 => @as(*const std.atomic.Value(u8), @ptrCast(a)).load(.acquire) == b[0],
+        2 => @as(*const std.atomic.Value(u16), @ptrCast(@alignCast(a))).load(.acquire) == std.mem.readInt(u16, b[0..2], .little),
+        4 => @as(*const std.atomic.Value(u32), @ptrCast(@alignCast(a))).load(.acquire) == std.mem.readInt(u32, b[0..4], .little),
+        8 => @as(*const std.atomic.Value(u64), @ptrCast(@alignCast(a))).load(.acquire) == std.mem.readInt(u64, b[0..8], .little),
+        else => false,
+    };
+}
+
+pub fn thunkWaitOnAddress(addr: ?*const anyopaque, cmp: ?*const anyopaque, size: usize, timeout_ms: u32) callconv(win64_cc) i32 {
+    const a = addr orelse return 0;
+    const c = cmp orelse return 0;
+    if (size != 1 and size != 2 and size != 4 and size != 8) return 0;
+    const b = woaBucket(a);
+    const start_ms = if (timeout_ms != 0xFFFFFFFF) nowMsMonotonic() else 0;
+    while (memBytesEqual(@ptrCast(a), @ptrCast(c), size)) {
+        const snap = b.load(.acquire);
+        if (!memBytesEqual(@ptrCast(a), @ptrCast(c), size)) return 1;
+        const rem: u32 = if (timeout_ms == 0xFFFFFFFF) 0xFFFFFFFF else blk: {
+            const elapsed = nowMsMonotonic() -| start_ms;
+            if (elapsed >= timeout_ms) {
+                os_thunks.thunkSetLastError(1460);
+                return 0;
+            }
+            break :blk @intCast(timeout_ms - elapsed);
+        };
+        futexWait(b, snap, rem);
+    }
+    return 1;
+}
+
+pub fn thunkWakeByAddressSingle(addr: ?*const anyopaque) callconv(win64_cc) void {
+    const a = addr orelse return;
+    const b = woaBucket(a);
+    _ = b.fetchAdd(1, .release);
+    futexWake(b, 1);
+}
+
+pub fn thunkWakeByAddressAll(addr: ?*const anyopaque) callconv(win64_cc) void {
+    const a = addr orelse return;
+    const b = woaBucket(a);
+    _ = b.fetchAdd(1, .release);
+    futexWake(b, std.math.maxInt(u32));
+}
+
+pub fn thunkSwitchToThread() callconv(win64_cc) i32 {
+    _ = sched_yield();
+    return 1;
+}
+pub fn thunkSetThreadPriority(_: usize, _: i32) callconv(win64_cc) i32 {
+    return 1;
+}
+pub fn thunkGetThreadPriority(_: usize) callconv(win64_cc) i32 {
+    return 0;
+}
+pub fn thunkSetThreadDescription(_: usize, _: ?[*:0]const u16) callconv(win64_cc) i32 {
+    return 0; // S_OK
+}
+pub fn thunkGetCurrentProcess() callconv(win64_cc) usize {
+    return std.math.maxInt(usize); // (HANDLE)-1
+}
+pub fn thunkGetCurrentThread() callconv(win64_cc) usize {
+    return std.math.maxInt(usize) - 1; // (HANDLE)-2
+}
+pub fn thunkDuplicateHandle(_: usize, src_h: usize, _: usize, dst_h: ?*usize, _: u32, _: i32, _: u32) callconv(win64_cc) i32 {
+    if (dst_h) |d| d.* = src_h;
+    return 1;
+}
+
+// ============================================================================
+// Part 2: Real Per-Thread TLS & FLS (1088 slots per thread)
+// ============================================================================
+
+const MAX_TLS_SLOTS: usize = 1088;
+const TLS_OUT_OF_INDEXES: u32 = 0xFFFFFFFF;
+
+var g_tls_alloc_lock = std.atomic.Value(u8).init(0);
+var g_tls_in_use: [MAX_TLS_SLOTS]bool = @splat(false);
+threadlocal var tl_tls_values: [MAX_TLS_SLOTS]?*anyopaque = @splat(null);
+
+pub fn thunkTlsAlloc() callconv(win64_cc) u32 {
+    while (g_tls_alloc_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer g_tls_alloc_lock.store(0, .release);
+    for (0..MAX_TLS_SLOTS) |i| {
+        if (!g_tls_in_use[i]) {
+            g_tls_in_use[i] = true;
+            tl_tls_values[i] = null;
+            return @intCast(i);
+        }
+    }
+    return TLS_OUT_OF_INDEXES;
+}
+
+pub fn thunkTlsFree(idx: u32) callconv(win64_cc) i32 {
+    if (idx >= MAX_TLS_SLOTS) return 0;
+    while (g_tls_alloc_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer g_tls_alloc_lock.store(0, .release);
+    g_tls_in_use[idx] = false;
+    tl_tls_values[idx] = null;
+    return 1;
+}
+
+pub fn thunkTlsGetValue(idx: u32) callconv(win64_cc) ?*anyopaque {
+    if (idx >= MAX_TLS_SLOTS) return null;
+    os_thunks.thunkSetLastError(0);
+    return tl_tls_values[idx];
+}
+
+pub fn thunkTlsSetValue(idx: u32, val: ?*anyopaque) callconv(win64_cc) i32 {
+    if (idx >= MAX_TLS_SLOTS) return 0;
+    tl_tls_values[idx] = val;
+    return 1;
+}
+
+pub fn thunkFlsAlloc(_: ?*const anyopaque) callconv(win64_cc) u32 {
+    return thunkTlsAlloc();
+}
+pub fn thunkFlsFree(idx: u32) callconv(win64_cc) i32 {
+    return thunkTlsFree(idx);
+}
+pub fn thunkFlsGetValue(idx: u32) callconv(win64_cc) ?*anyopaque {
+    return thunkTlsGetValue(idx);
+}
+pub fn thunkFlsSetValue(idx: u32, val: ?*anyopaque) callconv(win64_cc) i32 {
+    return thunkTlsSetValue(idx, val);
+}
+
+// ============================================================================
+// Part 3: Real OS-Backed Crypto (bcrypt.dll) & HTTP/TLS (winhttp.dll)
+// ============================================================================
+
+const HashAlg = enum(u32) { sha256 = 1, sha512 = 2, sha1 = 3, md5 = 4 };
+
+const BcryptHashState = union(HashAlg) {
+    sha256: std.crypto.hash.sha2.Sha256,
+    sha512: std.crypto.hash.sha2.Sha512,
+    sha1: std.crypto.hash.Sha1,
+    md5: std.crypto.hash.Md5,
+};
+
+pub fn thunkBCryptGenRandom(_: usize, pb_buf: ?[*]u8, cb_buf: u32, _: u32) callconv(win64_cc) i32 {
+    const buf = pb_buf orelse return @bitCast(@as(u32, 0xC000000D));
+    var off: usize = 0;
+    while (off < cb_buf) {
+        const n = getrandom(buf + off, cb_buf - off, 0);
+        if (n <= 0) return @bitCast(@as(u32, 0xC0000001));
+        off += @intCast(n);
+    }
+    return 0; // STATUS_SUCCESS
+}
+
+fn utf16AsciiEqlIgnoreCase(w: [*:0]const u16, lit: []const u8) bool {
+    for (lit, 0..) |c, i| {
+        if (w[i] == 0 or w[i] > 127) return false;
+        if (std.ascii.toUpper(@as(u8, @intCast(w[i]))) != std.ascii.toUpper(c)) return false;
+    }
+    return w[lit.len] == 0;
+}
+
+pub fn thunkBCryptOpenAlgorithmProvider(out_alg: ?*usize, alg_id_w: ?[*:0]const u16, _: ?[*:0]const u16, _: u32) callconv(win64_cc) i32 {
+    const out = out_alg orelse return @bitCast(@as(u32, 0xC000000D));
+    const aw = alg_id_w orelse return @bitCast(@as(u32, 0xC000000D));
+    if (utf16AsciiEqlIgnoreCase(aw, "SHA256")) {
+        out.* = 0xBC00_0001;
+        return 0;
+    }
+    if (utf16AsciiEqlIgnoreCase(aw, "SHA512")) {
+        out.* = 0xBC00_0002;
+        return 0;
+    }
+    if (utf16AsciiEqlIgnoreCase(aw, "SHA1")) {
+        out.* = 0xBC00_0003;
+        return 0;
+    }
+    if (utf16AsciiEqlIgnoreCase(aw, "MD5")) {
+        out.* = 0xBC00_0004;
+        return 0;
+    }
+    if (utf16AsciiEqlIgnoreCase(aw, "RNG")) {
+        out.* = 0xBC00_0010;
+        return 0;
+    }
+    return @bitCast(@as(u32, 0xC0000225)); // STATUS_NOT_FOUND
+}
+
+pub fn thunkBCryptCloseAlgorithmProvider(_: usize, _: u32) callconv(win64_cc) i32 {
+    return 0;
+}
+
+pub fn thunkBCryptGetProperty(h_obj: usize, prop_w: ?[*:0]const u16, out_buf: ?[*]u8, cb_out: u32, pcb_res: ?*u32, _: u32) callconv(win64_cc) i32 {
+    const pw = prop_w orelse return @bitCast(@as(u32, 0xC000000D));
+    var val: u32 = 0;
+    if (utf16AsciiEqlIgnoreCase(pw, "HashDigestLength")) {
+        val = switch (h_obj) {
+            0xBC00_0001 => 32,
+            0xBC00_0002 => 64,
+            0xBC00_0003 => 20,
+            0xBC00_0004 => 16,
+            else => 32,
+        };
+    } else if (utf16AsciiEqlIgnoreCase(pw, "ObjectLength")) {
+        val = @sizeOf(BcryptHashState);
+    } else {
+        return @bitCast(@as(u32, 0xC00000BB));
+    }
+    if (pcb_res) |r| r.* = 4;
+    if (out_buf) |b| {
+        if (cb_out >= 4) std.mem.writeInt(u32, b[0..4], val, .little);
+    }
+    return 0;
+}
+
+pub fn thunkBCryptCreateHash(h_alg: usize, out_hash: ?*usize, _: ?[*]u8, _: u32, _: ?[*]const u8, _: u32, _: u32) callconv(win64_cc) i32 {
+    const out = out_hash orelse return @bitCast(@as(u32, 0xC000000D));
+    const st = std.heap.c_allocator.create(BcryptHashState) catch return @bitCast(@as(u32, 0xC0000017));
+    st.* = switch (h_alg) {
+        0xBC00_0001 => .{ .sha256 = std.crypto.hash.sha2.Sha256.init(.{}) },
+        0xBC00_0002 => .{ .sha512 = std.crypto.hash.sha2.Sha512.init(.{}) },
+        0xBC00_0003 => .{ .sha1 = std.crypto.hash.Sha1.init(.{}) },
+        0xBC00_0004 => .{ .md5 = std.crypto.hash.Md5.init(.{}) },
+        else => .{ .sha256 = std.crypto.hash.sha2.Sha256.init(.{}) },
+    };
+    out.* = @intFromPtr(st);
+    return 0;
+}
+
+pub fn thunkBCryptHashData(h_hash: usize, pb_in: ?[*]const u8, cb_in: u32, _: u32) callconv(win64_cc) i32 {
+    if (h_hash == 0) return @bitCast(@as(u32, 0xC0000008));
+    if (cb_in == 0) return 0;
+    const data = (pb_in orelse return @bitCast(@as(u32, 0xC000000D)))[0..cb_in];
+    const st: *BcryptHashState = @ptrFromInt(h_hash);
+    switch (st.*) {
+        .sha256 => |*h| h.update(data),
+        .sha512 => |*h| h.update(data),
+        .sha1 => |*h| h.update(data),
+        .md5 => |*h| h.update(data),
+    }
+    return 0;
+}
+
+pub fn thunkBCryptFinishHash(h_hash: usize, pb_out: ?[*]u8, cb_out: u32, _: u32) callconv(win64_cc) i32 {
+    if (h_hash == 0) return @bitCast(@as(u32, 0xC0000008));
+    const dst = pb_out orelse return @bitCast(@as(u32, 0xC000000D));
+    const st: *BcryptHashState = @ptrFromInt(h_hash);
+    switch (st.*) {
+        .sha256 => |*h| {
+            if (cb_out < 32) return @bitCast(@as(u32, 0xC0000023));
+            var d: [32]u8 = undefined;
+            h.final(&d);
+            @memcpy(dst[0..32], &d);
+        },
+        .sha512 => |*h| {
+            if (cb_out < 64) return @bitCast(@as(u32, 0xC0000023));
+            var d: [64]u8 = undefined;
+            h.final(&d);
+            @memcpy(dst[0..64], &d);
+        },
+        .sha1 => |*h| {
+            if (cb_out < 20) return @bitCast(@as(u32, 0xC0000023));
+            var d: [20]u8 = undefined;
+            h.final(&d);
+            @memcpy(dst[0..20], &d);
+        },
+        .md5 => |*h| {
+            if (cb_out < 16) return @bitCast(@as(u32, 0xC0000023));
+            var d: [16]u8 = undefined;
+            h.final(&d);
+            @memcpy(dst[0..16], &d);
+        },
+    }
+    return 0;
+}
+
+pub fn thunkBCryptDestroyHash(h_hash: usize) callconv(win64_cc) i32 {
+    if (h_hash != 0) {
+        const st: *BcryptHashState = @ptrFromInt(h_hash);
+        std.heap.c_allocator.destroy(st);
+    }
+    return 0;
+}
+
+// WinHTTP with dynamic libssl.so TLS + POSIX TCP sockets
+const SslVTable = struct {
+    probed: bool = false,
+    available: bool = false,
+    tls_client_method: ?*const fn () callconv(.c) ?*anyopaque = null,
+    ctx_new: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    ctx_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    ssl_new: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    ssl_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    ssl_set_fd: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
+    ssl_connect: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    ssl_write: ?*const fn (?*anyopaque, [*]const u8, c_int) callconv(.c) c_int = null,
+    ssl_read: ?*const fn (?*anyopaque, [*]u8, c_int) callconv(.c) c_int = null,
+};
+var g_ssl = SslVTable{};
+
+fn ensureSslLoaded() bool {
+    if (g_ssl.probed) return g_ssl.available;
+    g_ssl.probed = true;
+    const h = dlopen("libssl.so.4", RTLD_NOW | RTLD_LOCAL) orelse
+        dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL) orelse
+        dlopen("libssl.so", RTLD_NOW | RTLD_LOCAL) orelse return false;
+    g_ssl.tls_client_method = if (dlsym(h, "TLS_client_method")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ctx_new = if (dlsym(h, "SSL_CTX_new")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ctx_free = if (dlsym(h, "SSL_CTX_free")) |p| @ptrCast(@alignCast(p)) else null;
+    g_ssl.ssl_new = if (dlsym(h, "SSL_new")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ssl_free = if (dlsym(h, "SSL_free")) |p| @ptrCast(@alignCast(p)) else null;
+    g_ssl.ssl_set_fd = if (dlsym(h, "SSL_set_fd")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ssl_connect = if (dlsym(h, "SSL_connect")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ssl_write = if (dlsym(h, "SSL_write")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ssl_read = if (dlsym(h, "SSL_read")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.available = true;
+    return true;
+}
+
+const WinHttpObjKind = enum { session, connect, request };
+const WinHttpObj = struct {
+    kind: WinHttpObjKind,
+    host: [256]u8 = @splat(0),
+    host_len: usize = 0,
+    port: u16 = 80,
+    verb: [16]u8 = @splat(0),
+    verb_len: usize = 0,
+    path: [512]u8 = @splat(0),
+    path_len: usize = 0,
+    secure: bool = false,
+    sock_fd: c_int = -1,
+    ssl_ctx: ?*anyopaque = null,
+    ssl: ?*anyopaque = null,
+    resp_body: ?[]u8 = null,
+    resp_pos: usize = 0,
+    status_code: u32 = 200,
+};
+
+pub fn thunkWinHttpOpen(_: ?[*:0]const u16, _: u32, _: ?[*:0]const u16, _: ?[*:0]const u16, _: u32) callconv(win64_cc) usize {
+    const o = std.heap.c_allocator.create(WinHttpObj) catch return 0;
+    o.* = .{ .kind = .session };
+    return @intFromPtr(o);
+}
+
+pub fn thunkWinHttpConnect(_: usize, host_w: ?[*:0]const u16, port: u16, _: u32) callconv(win64_cc) usize {
+    const hw = host_w orelse return 0;
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, hw) catch return 0;
+    defer std.heap.c_allocator.free(utf8);
+    const o = std.heap.c_allocator.create(WinHttpObj) catch return 0;
+    o.* = .{ .kind = .connect, .port = if (port != 0) port else 80 };
+    const n = @min(utf8.len, o.host.len - 1);
+    @memcpy(o.host[0..n], utf8[0..n]);
+    o.host_len = n;
+    return @intFromPtr(o);
+}
+
+pub fn thunkWinHttpOpenRequest(h_conn: usize, verb_w: ?[*:0]const u16, path_w: ?[*:0]const u16, _: ?[*:0]const u16, _: ?[*:0]const u16, _: ?*const anyopaque, flags: u32) callconv(win64_cc) usize {
+    if (h_conn == 0) return 0;
+    const conn: *WinHttpObj = @ptrFromInt(h_conn);
+    const o = std.heap.c_allocator.create(WinHttpObj) catch return 0;
+    o.* = .{
+        .kind = .request,
+        .host = conn.host,
+        .host_len = conn.host_len,
+        .port = conn.port,
+        .secure = (flags & 0x00800000) != 0, // WINHTTP_FLAG_SECURE
+    };
+    const verb_u = if (verb_w) |vw| (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, vw) catch null) else null;
+    defer if (verb_u) |v| std.heap.c_allocator.free(v);
+    const v_str = verb_u orelse "GET";
+    const vn = @min(v_str.len, o.verb.len - 1);
+    @memcpy(o.verb[0..vn], v_str[0..vn]);
+    o.verb_len = vn;
+
+    const path_u = if (path_w) |pw| (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, pw) catch null) else null;
+    defer if (path_u) |p| std.heap.c_allocator.free(p);
+    const p_str = if (path_u != null and path_u.?.len > 0) path_u.? else "/";
+    const pn = @min(p_str.len, o.path.len - 1);
+    @memcpy(o.path[0..pn], p_str[0..pn]);
+    o.path_len = pn;
+    return @intFromPtr(o);
+}
+
+pub fn thunkWinHttpSendRequest(h_req: usize, _: ?[*:0]const u16, _: u32, opt_data: ?[*]const u8, opt_len: u32, _: u32, _: usize) callconv(win64_cc) i32 {
+    if (h_req == 0) return 0;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    const alloc = std.heap.c_allocator;
+
+    var port_buf: [16]u8 = undefined;
+    const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{req.port}, 0) catch return 0;
+    const host_z = alloc.dupeSentinel(u8, req.host[0..req.host_len], 0) catch return 0;
+    defer alloc.free(host_z);
+
+    var hints = std.mem.zeroes(AddrInfo);
+    hints.ai_family = 2; // AF_INET
+    hints.ai_socktype = 1; // SOCK_STREAM
+    var res: ?*AddrInfo = null;
+    if (getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res) != 0 or res == null) return 0;
+    defer freeaddrinfo(res.?);
+
+    const fd = socket(res.?.ai_family, res.?.ai_socktype, res.?.ai_protocol);
+    if (fd < 0) return 0;
+    if (connect(fd, res.?.ai_addr.?, res.?.ai_addrlen) != 0) {
+        _ = close(fd);
+        return 0;
+    }
+    req.sock_fd = fd;
+
+    if (req.secure) {
+        if (!ensureSslLoaded()) return 0;
+        const ctx = g_ssl.ctx_new.?(g_ssl.tls_client_method.?()) orelse return 0;
+        const ssl = g_ssl.ssl_new.?(ctx) orelse return 0;
+        _ = g_ssl.ssl_set_fd.?(ssl, fd);
+        if (g_ssl.ssl_connect.?(ssl) <= 0) return 0;
+        req.ssl_ctx = ctx;
+        req.ssl = ssl;
+    }
+
+    const req_str = std.fmt.allocPrint(
+        alloc,
+        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n",
+        .{ req.verb[0..req.verb_len], req.path[0..req.path_len], req.host[0..req.host_len], opt_len },
+    ) catch return 0;
+    defer alloc.free(req_str);
+
+    if (req.ssl) |s| {
+        _ = g_ssl.ssl_write.?(s, req_str.ptr, @intCast(req_str.len));
+        if (opt_data != null and opt_len > 0) _ = g_ssl.ssl_write.?(s, opt_data.?, @intCast(opt_len));
+    } else {
+        _ = send(fd, req_str.ptr, req_str.len, 0);
+        if (opt_data != null and opt_len > 0) _ = send(fd, opt_data.?, opt_len, 0);
+    }
+    return 1;
+}
+
+pub fn thunkWinHttpReceiveResponse(h_req: usize, _: ?*anyopaque) callconv(win64_cc) i32 {
+    if (h_req == 0) return 0;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    const alloc = std.heap.c_allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n: isize = if (req.ssl) |s|
+            g_ssl.ssl_read.?(s, &buf, @intCast(buf.len))
+        else
+            recv(req.sock_fd, &buf, buf.len, 0);
+        if (n <= 0) break;
+        raw.appendSlice(alloc, buf[0..@intCast(n)]) catch break;
+        if (raw.items.len > 4 * 1024 * 1024) break;
+    }
+    if (std.mem.indexOf(u8, raw.items, " ")) |sp1| {
+        if (sp1 + 4 <= raw.items.len) {
+            req.status_code = std.fmt.parseInt(u32, raw.items[sp1 + 1 .. sp1 + 4], 10) catch 200;
+        }
+    }
+    const body_slice = if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |sep|
+        raw.items[sep + 4 ..]
+    else
+        raw.items;
+    req.resp_body = alloc.dupe(u8, body_slice) catch null;
+    req.resp_pos = 0;
+    return 1;
+}
+
+pub fn thunkWinHttpQueryDataAvailable(h_req: usize, out_avail: ?*u32) callconv(win64_cc) i32 {
+    const out = out_avail orelse return 0;
+    if (h_req == 0) return 0;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    const body = req.resp_body orelse {
+        out.* = 0;
+        return 1;
+    };
+    out.* = @intCast(body.len -| req.resp_pos);
+    return 1;
+}
+
+pub fn thunkWinHttpReadData(h_req: usize, out_buf: ?[*]u8, to_read: u32, out_read: ?*u32) callconv(win64_cc) i32 {
+    const dst = out_buf orelse return 0;
+    if (h_req == 0) return 0;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    const body = req.resp_body orelse {
+        if (out_read) |r| r.* = 0;
+        return 1;
+    };
+    const rem = body.len -| req.resp_pos;
+    const n = @min(rem, @as(usize, to_read));
+    if (n > 0) @memcpy(dst[0..n], body[req.resp_pos .. req.resp_pos + n]);
+    req.resp_pos += n;
+    if (out_read) |r| r.* = @intCast(n);
+    return 1;
+}
+
+pub fn thunkWinHttpQueryHeaders(h_req: usize, info_level: u32, _: ?[*:0]const u16, out_buf: ?*anyopaque, out_len: ?*u32, _: ?*u32) callconv(win64_cc) i32 {
+    if (h_req == 0) return 0;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    if ((info_level & 0xFFFF) == 19) { // WINHTTP_QUERY_STATUS_CODE
+        if ((info_level & 0x20000000) != 0) { // WINHTTP_QUERY_FLAG_NUMBER
+            if (out_buf) |b| {
+                const p: *u32 = @ptrCast(@alignCast(b));
+                p.* = req.status_code;
+            }
+            if (out_len) |l| l.* = 4;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+pub fn thunkWinHttpCloseHandle(h: usize) callconv(win64_cc) i32 {
+    if (h == 0) return 0;
+    const o: *WinHttpObj = @ptrFromInt(h);
+    if (o.ssl) |s| if (g_ssl.ssl_free) |f| f(s);
+    if (o.ssl_ctx) |c| if (g_ssl.ctx_free) |f| f(c);
+    if (o.sock_fd >= 0) _ = close(o.sock_fd);
+    if (o.resp_body) |b| std.heap.c_allocator.free(b);
+    std.heap.c_allocator.destroy(o);
+    return 1;
+}
+
+// ============================================================================
+// Part 4: SystemInfo, Time, UTF-8/UTF-16, FileMapping, and MinGW/UCRT C++ Runtime
+// ============================================================================
+
+const SystemInfo = extern struct {
+    wProcessorArchitecture: u16,
+    wReserved: u16,
+    dwPageSize: u32,
+    lpMinimumApplicationAddress: usize,
+    lpMaximumApplicationAddress: usize,
+    dwActiveProcessorMask: usize,
+    dwNumberOfProcessors: u32,
+    dwProcessorType: u32,
+    dwAllocationGranularity: u32,
+    wProcessorLevel: u16,
+    wProcessorRevision: u16,
+};
+
+pub fn thunkGetSystemInfo(si: ?*SystemInfo) callconv(win64_cc) void {
+    const s = si orelse return;
+    const ncpu_raw = sysconf(84); // _SC_NPROCESSORS_ONLN
+    const ncpu: u32 = if (ncpu_raw > 0) @intCast(@min(ncpu_raw, 64)) else 4;
+    s.* = .{
+        .wProcessorArchitecture = 9, // PROCESSOR_ARCHITECTURE_AMD64
+        .wReserved = 0,
+        .dwPageSize = 4096,
+        .lpMinimumApplicationAddress = 0x10000,
+        .lpMaximumApplicationAddress = 0x7FFFFFFEFFFF,
+        .dwActiveProcessorMask = if (ncpu >= 64) std.math.maxInt(usize) else (@as(usize, 1) << @intCast(ncpu)) - 1,
+        .dwNumberOfProcessors = ncpu,
+        .dwProcessorType = 8664,
+        .dwAllocationGranularity = 65536,
+        .wProcessorLevel = 25,
+        .wProcessorRevision = 1,
+    };
+}
+
+const MemoryStatusEx = extern struct {
+    dwLength: u32,
+    dwMemoryLoad: u32,
+    ullTotalPhys: u64,
+    ullAvailPhys: u64,
+    ullTotalPageFile: u64,
+    ullAvailPageFile: u64,
+    ullTotalVirtual: u64,
+    ullAvailVirtual: u64,
+    ullAvailExtendedVirtual: u64,
+};
+
+pub fn thunkGlobalMemoryStatusEx(ms: ?*MemoryStatusEx) callconv(win64_cc) i32 {
+    const m = ms orelse return 0;
+    const pages = sysconf(85); // _SC_PHYS_PAGES
+    const av_pages = sysconf(86); // _SC_AVPHYS_PAGES
+    const ps = sysconf(30); // _SC_PAGESIZE
+    const total: u64 = if (pages > 0 and ps > 0) @as(u64, @intCast(pages)) * @as(u64, @intCast(ps)) else 16 * 1024 * 1024 * 1024;
+    const avail: u64 = if (av_pages > 0 and ps > 0) @as(u64, @intCast(av_pages)) * @as(u64, @intCast(ps)) else total / 2;
+    m.dwMemoryLoad = if (total > 0) @intCast(((total -| avail) * 100) / total) else 25;
+    m.ullTotalPhys = total;
+    m.ullAvailPhys = avail;
+    m.ullTotalPageFile = total;
+    m.ullAvailPageFile = avail;
+    m.ullTotalVirtual = 0x7FFFFFFEFFFF;
+    m.ullAvailVirtual = 0x7FFFFFFEFFFF;
+    m.ullAvailExtendedVirtual = 0;
+    return 1;
+}
+
+pub fn thunkGetTickCount64() callconv(win64_cc) u64 {
+    return nowMsMonotonic();
+}
+pub fn thunkGetTickCount() callconv(win64_cc) u32 {
+    return @truncate(nowMsMonotonic());
+}
+
+const FileTime = extern struct { dwLowDateTime: u32, dwHighDateTime: u32 };
+pub fn thunkGetSystemTimeAsFileTime(ft: ?*FileTime) callconv(win64_cc) void {
+    const f = ft orelse return;
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(0, &ts); // CLOCK_REALTIME
+    const ticks: u64 = (@as(u64, @intCast(@max(ts.tv_sec, 0))) + 11644473600) * 10_000_000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 100;
+    f.dwLowDateTime = @truncate(ticks);
+    f.dwHighDateTime = @truncate(ticks >> 32);
+}
+
+pub fn thunkIsProcessorFeaturePresent(feature: u32) callconv(win64_cc) i32 {
+    return switch (feature) {
+        6, 10, 12, 13, 14, 17, 23 => 1, // SSE, SSE2, CMPXCHG16B, SSE3, XSAVE, RDTSCP, FASTFAIL
+        else => 0,
+    };
+}
+pub fn thunkEncodePointer(p: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
+    return p;
+}
+pub fn thunkOutputDebugStringA(_: ?[*:0]const u8) callconv(win64_cc) void {}
+pub fn thunkOutputDebugStringW(_: ?[*:0]const u16) callconv(win64_cc) void {}
+
+// Complete UTF-8 <-> UTF-16LE conversion
+pub fn thunkMultiByteToWideChar(_: u32, _: u32, src_ptr: ?[*]const u8, cb_src: i32, dst_ptr: ?[*]u16, cch_dst: i32) callconv(win64_cc) i32 {
+    const src = src_ptr orelse return 0;
+    const in_len: usize = if (cb_src < 0) std.mem.len(@as([*:0]const u8, @ptrCast(src))) + 1 else @intCast(cb_src);
+    if (in_len == 0) return 0;
+    const in_slice = src[0..in_len];
+
+    var out_count: usize = 0;
+    var i: usize = 0;
+    while (i < in_slice.len) {
+        const b0 = in_slice[i];
+        var cp: u21 = b0;
+        if (b0 < 0x80) {
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0 and i + 1 < in_slice.len) {
+            cp = (@as(u21, b0 & 0x1F) << 6) | @as(u21, in_slice[i + 1] & 0x3F);
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 and i + 2 < in_slice.len) {
+            cp = (@as(u21, b0 & 0x0F) << 12) | (@as(u21, in_slice[i + 1] & 0x3F) << 6) | @as(u21, in_slice[i + 2] & 0x3F);
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 and i + 3 < in_slice.len) {
+            cp = (@as(u21, b0 & 0x07) << 18) | (@as(u21, in_slice[i + 1] & 0x3F) << 12) | (@as(u21, in_slice[i + 2] & 0x3F) << 6) | @as(u21, in_slice[i + 3] & 0x3F);
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            if (dst_ptr != null and cch_dst > 0) {
+                if (out_count >= @as(usize, @intCast(cch_dst))) return 0;
+                dst_ptr.?[out_count] = @intCast(cp);
+            }
+            out_count += 1;
+        } else {
+            const v = cp - 0x10000;
+            if (dst_ptr != null and cch_dst > 0) {
+                if (out_count + 1 >= @as(usize, @intCast(cch_dst))) return 0;
+                dst_ptr.?[out_count] = @intCast(0xD800 | (v >> 10));
+                dst_ptr.?[out_count + 1] = @intCast(0xDC00 | (v & 0x3FF));
+            }
+            out_count += 2;
+        }
+    }
+    return @intCast(out_count);
+}
+
+pub fn thunkWideCharToMultiByte(_: u32, _: u32, src_ptr: ?[*]const u16, cch_src: i32, dst_ptr: ?[*]u8, cb_dst: i32, _: ?[*:0]const u8, _: ?*i32) callconv(win64_cc) i32 {
+    const src = src_ptr orelse return 0;
+    const in_len: usize = if (cch_src < 0) std.mem.len(@as([*:0]const u16, @ptrCast(src))) + 1 else @intCast(cch_src);
+    if (in_len == 0) return 0;
+
+    var out_count: usize = 0;
+    var i: usize = 0;
+    while (i < in_len) : (i += 1) {
+        const w = src[i];
+        var cp: u21 = w;
+        if (w >= 0xD800 and w <= 0xDBFF and i + 1 < in_len and src[i + 1] >= 0xDC00 and src[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((@as(u21, w - 0xD800) << 10) | @as(u21, src[i + 1] - 0xDC00));
+            i += 1;
+        }
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc) catch 1;
+        if (dst_ptr != null and cb_dst > 0) {
+            if (out_count + n > @as(usize, @intCast(cb_dst))) return 0;
+            @memcpy(dst_ptr.?[out_count .. out_count + n], enc[0..n]);
+        }
+        out_count += n;
+    }
+    return @intCast(out_count);
+}
+
+// File size, FilePointerEx, FlushFileBuffers, FileMapping
+pub fn thunkGetFileSizeEx(h: usize, out_sz: ?*i64) callconv(win64_cc) i32 {
+    const out = out_sz orelse return 0;
+    const fd = os_thunks.unwrapPosixFd(h) orelse return 0;
+    const cur = lseek(fd, 0, 1);
+    const end = lseek(fd, 0, 2);
+    if (cur >= 0) _ = lseek(fd, cur, 0);
+    if (end < 0) return 0;
+    out.* = end;
+    return 1;
+}
+
+pub fn thunkGetFileSize(h: usize, hi: ?*u32) callconv(win64_cc) u32 {
+    var sz: i64 = 0;
+    if (thunkGetFileSizeEx(h, &sz) == 0) return 0xFFFFFFFF;
+    const u: u64 = @intCast(sz);
+    if (hi) |hp| hp.* = @truncate(u >> 32);
+    return @truncate(u);
+}
+
+pub fn thunkSetFilePointerEx(h: usize, dist: i64, new_pos: ?*i64, method: u32) callconv(win64_cc) i32 {
+    const fd = os_thunks.unwrapPosixFd(h) orelse return 0;
+    const res = lseek(fd, dist, @intCast(method));
+    if (res < 0) return 0;
+    if (new_pos) |np| np.* = res;
+    return 1;
+}
+
+pub fn thunkFlushFileBuffers(h: usize) callconv(win64_cc) i32 {
+    const fd = os_thunks.unwrapPosixFd(h) orelse return 0;
+    _ = fsync(fd);
+    return 1;
+}
+
+pub fn thunkSetEndOfFile(h: usize) callconv(win64_cc) i32 {
+    const fd = os_thunks.unwrapPosixFd(h) orelse return 0;
+    const cur = lseek(fd, 0, 1);
+    if (cur < 0) return 0;
+    return if (ftruncate(fd, cur) == 0) 1 else 0;
+}
+
+pub fn thunkGetFileAttributesW(name_w: ?[*:0]const u16) callconv(win64_cc) u32 {
+    const w = name_w orelse return os_thunks.INVALID_FILE_ATTRIBUTES;
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, w) catch return os_thunks.INVALID_FILE_ATTRIBUTES;
+    defer std.heap.c_allocator.free(utf8);
+    const z = std.heap.c_allocator.dupeSentinel(u8, utf8, 0) catch return os_thunks.INVALID_FILE_ATTRIBUTES;
+    defer std.heap.c_allocator.free(z);
+    return os_thunks.thunkGetFileAttributesA(z.ptr);
+}
+
+pub fn thunkGetFileType(h: usize) callconv(win64_cc) u32 {
+    if (h == 0x100 or h == 0x101 or h == 0x102) return 2; // FILE_TYPE_CHAR
+    return if (os_thunks.unwrapPosixFd(h) != null) 1 else 0; // FILE_TYPE_DISK
+}
+
+pub fn thunkGetConsoleMode(_: usize, mode: ?*u32) callconv(win64_cc) i32 {
+    if (mode) |m| m.* = 0x7;
+    return 1;
+}
+pub fn thunkSetConsoleMode(_: usize, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkGetTempPathA(cap: u32, buf: ?[*]u8) callconv(win64_cc) u32 {
+    const p = "Z:\\tmp\\";
+    if (buf == null or cap <= p.len) return @intCast(p.len + 1);
+    @memcpy(buf.?[0..p.len], p);
+    buf.?[p.len] = 0;
+    return @intCast(p.len);
+}
+pub fn thunkGetTempPathW(cap: u32, buf: ?[*]u16) callconv(win64_cc) u32 {
+    const p = "Z:\\tmp\\";
+    if (buf == null or cap <= p.len) return @intCast(p.len + 1);
+    for (p, 0..) |c, i| buf.?[i] = c;
+    buf.?[p.len] = 0;
+    return @intCast(p.len);
+}
+
+pub fn thunkGetModuleFileNameA(_: usize, buf: ?[*]u8, cap: u32) callconv(win64_cc) u32 {
+    const dst = buf orelse return 0;
+    if (cap == 0) return 0;
+    const wptr = crt_win32_thunks.getModuleFileNameWPtr();
+    var i: usize = 0;
+    while (wptr[i] != 0 and i + 1 < cap) : (i += 1) {
+        dst[i] = if (wptr[i] < 128) @intCast(wptr[i]) else '?';
+    }
+    dst[i] = 0;
+    return @intCast(i);
+}
+
+const FileMappingObj = struct {
+    fd: c_int,
+    size: usize,
+    writable: bool,
+};
+
+pub fn thunkCreateFileMappingW(h_file: usize, _: ?*anyopaque, protect: u32, max_hi: u32, max_lo: u32, _: ?[*:0]const u16) callconv(win64_cc) usize {
+    const obj = std.heap.c_allocator.create(FileMappingObj) catch return 0;
+    const req_sz: usize = (@as(usize, max_hi) << 32) | @as(usize, max_lo);
+    const fd: c_int = if (h_file == os_thunks.INVALID_HANDLE_VALUE) -1 else (os_thunks.unwrapPosixFd(h_file) orelse -1);
+    var sz = req_sz;
+    if (sz == 0 and fd >= 0) {
+        const end = lseek(fd, 0, 2);
+        if (end > 0) sz = @intCast(end);
+    }
+    if (sz == 0) sz = 4096;
+    obj.* = .{
+        .fd = fd,
+        .size = sz,
+        .writable = (protect == 0x04 or protect == 0x40),
+    };
+    return @intFromPtr(obj);
+}
+
+pub fn thunkMapViewOfFile(h_map: usize, access: u32, off_hi: u32, off_lo: u32, bytes: usize) callconv(win64_cc) ?*anyopaque {
+    if (h_map == 0) return null;
+    const obj: *FileMappingObj = @ptrFromInt(h_map);
+    const len = if (bytes != 0) bytes else obj.size;
+    const off: i64 = @intCast((@as(u64, off_hi) << 32) | @as(u64, off_lo));
+    const prot: c_int = if ((access & 2) != 0 or obj.writable) (PROT_READ | PROT_WRITE) else PROT_READ;
+    const flags: c_int = if (obj.fd < 0) (MAP_PRIVATE | MAP_ANONYMOUS) else MAP_SHARED;
+    const ptr = mmap(null, len, prot, flags, obj.fd, off);
+    if (ptr == MAP_FAILED) return null;
+    return @ptrFromInt(ptr);
+}
+
+pub fn thunkUnmapViewOfFile(base: ?*anyopaque) callconv(win64_cc) i32 {
+    const b = base orelse return 0;
+    _ = munmap(b, 4096);
+    return 1;
+}
+
+// Locale / Codepage stubs for UCRT/MinGW C++ <iostream>/<locale>
+pub fn thunkGetACP() callconv(win64_cc) u32 {
+    return 65001;
+}
+pub fn thunkIsValidCodePage(_: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+pub fn thunkIsValidLocale(_: u32, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+// MinGW / UCRT C++ runtime thunks
+threadlocal var tl_errno: c_int = 0;
+
+pub fn thunkErrnoPtr() callconv(win64_cc) *c_int {
+    return &tl_errno;
+}
+pub fn thunkCrtCalloc(n: usize, sz: usize) callconv(win64_cc) ?*anyopaque {
+    return calloc(@max(n, 1), @max(sz, 1));
+}
+pub fn thunkCrtRealloc(ptr: ?*anyopaque, sz: usize) callconv(win64_cc) ?*anyopaque {
+    return realloc(ptr, @max(sz, 1));
+}
+pub fn thunkAlignedMalloc(sz: usize, alignment: usize) callconv(win64_cc) ?*anyopaque {
+    var out: ?*anyopaque = null;
+    const align_use = @max(alignment, @sizeOf(usize));
+    if (posix_memalign(&out, align_use, @max(sz, 1)) != 0) return null;
+    return out;
+}
+pub fn thunkAlignedFree(ptr: ?*anyopaque) callconv(win64_cc) void {
+    if (ptr) |p| free(p);
+}
+
+pub fn thunkBeginThreadEx(_: ?*anyopaque, stack_sz: usize, start_addr: usize, arg: u64, flags: u32, tid_out: ?*u32) callconv(win64_cc) usize {
+    return os_thunks.thunkCreateThread(null, stack_sz, start_addr, arg, flags, tid_out);
+}
+pub fn thunkEndThreadEx(_: u32) callconv(win64_cc) void {}
+
+pub fn thunkCrtPuts(s: ?[*:0]const u8) callconv(win64_cc) c_int {
+    const p = s orelse return -1;
+    const slice = std.mem.span(p);
+    _ = write(1, slice.ptr, slice.len);
+    _ = write(1, "\n", 1);
+    return @intCast(slice.len + 1);
+}
+pub fn thunkCrtPutchar(ch: c_int) callconv(win64_cc) c_int {
+    const b = [1]u8{@truncate(@as(u32, @bitCast(ch)))};
+    _ = write(1, &b, 1);
+    return ch;
+}
+pub fn thunkCrtFputs(s: ?[*:0]const u8, _: ?*anyopaque) callconv(win64_cc) c_int {
+    const p = s orelse return -1;
+    const slice = std.mem.span(p);
+    _ = write(1, slice.ptr, slice.len);
+    return @intCast(slice.len);
+}
+pub fn thunkCrtFputc(ch: c_int, _: ?*anyopaque) callconv(win64_cc) c_int {
+    return thunkCrtPutchar(ch);
+}
+pub fn thunkCrtFopen(path_c: ?[*:0]const u8, mode_c: ?[*:0]const u8) callconv(win64_cc) ?*anyopaque {
+    const p = path_c orelse return null;
+    const m = mode_c orelse return null;
+    const posix = path_mod.win32ToPosixAlloc(std.heap.c_allocator, std.mem.span(p), null) catch return null;
+    defer std.heap.c_allocator.free(posix);
+    return fopen(posix.ptr, m);
+}
+pub fn thunkCrtFclose(fp: ?*anyopaque) callconv(win64_cc) c_int {
+    const f = fp orelse return -1;
+    return fclose(f);
+}
+pub fn thunkCrtFread(ptr: ?*anyopaque, sz: usize, n: usize, fp: ?*anyopaque) callconv(win64_cc) usize {
+    const p = ptr orelse return 0;
+    const f = fp orelse return 0;
+    return fread(p, sz, n, f);
+}
+pub fn thunkCrtFseek(fp: ?*anyopaque, off: c_long, whence: c_int) callconv(win64_cc) c_int {
+    const f = fp orelse return -1;
+    return fseek(f, off, whence);
+}
+pub fn thunkCrtFtell(fp: ?*anyopaque) callconv(win64_cc) c_long {
+    const f = fp orelse return -1;
+    return ftell(f);
+}
+pub fn thunkCrtStrerror(errnum: c_int) callconv(win64_cc) [*:0]const u8 {
+    return strerror(errnum);
+}
+pub fn thunkCrtTime64(out_t: ?*i64) callconv(win64_cc) i64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(0, &ts);
+    if (out_t) |o| o.* = ts.tv_sec;
+    return ts.tv_sec;
+}
+pub fn thunkCrtClock() callconv(win64_cc) i32 {
+    return @truncate(@as(i64, @intCast(nowMsMonotonic())));
+}
+pub fn thunkCrtSetLocale(_: c_int, _: ?[*:0]const u8) callconv(win64_cc) [*:0]const u8 {
+    return "C";
+}
+pub fn thunkCrtSignal(_: c_int, _: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
+    return null;
+}
+pub fn thunkCrtLock(_: c_int) callconv(win64_cc) void {}
+pub fn thunkCrtUnlock(_: c_int) callconv(win64_cc) void {}
+pub fn thunkCrtIsatty(fd: c_int) callconv(win64_cc) c_int {
+    return isatty(fd);
+}
+pub fn thunkCrtFileno(_: ?*anyopaque) callconv(win64_cc) c_int {
+    return 1;
+}
+pub fn thunkCrtWrite(fd: c_int, buf: ?[*]const u8, count: u32) callconv(win64_cc) c_int {
+    const b = buf orelse return -1;
+    return @intCast(write(fd, b, count));
+}
+pub fn thunkCrtRead(fd: c_int, buf: ?[*]u8, count: u32) callconv(win64_cc) c_int {
+    const b = buf orelse return -1;
+    return @intCast(read(fd, b, count));
+}
+pub fn thunkCrtClose(fd: c_int) callconv(win64_cc) c_int {
+    return close(fd);
+}
+pub fn thunkCrtLseek64(fd: c_int, off: i64, whence: c_int) callconv(win64_cc) i64 {
+    return lseek(fd, off, whence);
+}
+pub fn thunkCrtLcCodepage() callconv(win64_cc) u32 {
+    return 65001;
+}
+
+// Memory & string helpers (Win64 ABI)
+pub fn thunkMemcpy(dst: ?[*]u8, src: ?[*]const u8, n: usize) callconv(win64_cc) ?[*]u8 {
+    if (dst != null and src != null and n > 0) @memcpy(dst.?[0..n], src.?[0..n]);
+    return dst;
+}
+pub fn thunkMemmove(dst: ?[*]u8, src: ?[*]const u8, n: usize) callconv(win64_cc) ?[*]u8 {
+    if (dst != null and src != null and n > 0) {
+        const d = dst.?[0..n];
+        const s = src.?[0..n];
+        if (@intFromPtr(dst.?) < @intFromPtr(src.?)) std.mem.copyForwards(u8, d, s) else std.mem.copyBackwards(u8, d, s);
+    }
+    return dst;
+}
+pub fn thunkMemset(dst: ?[*]u8, val: c_int, n: usize) callconv(win64_cc) ?[*]u8 {
+    if (dst != null and n > 0) @memset(dst.?[0..n], @truncate(@as(u32, @bitCast(val))));
+    return dst;
+}
+pub fn thunkMemcmp(a: ?[*]const u8, b: ?[*]const u8, n: usize) callconv(win64_cc) c_int {
+    if (a == null or b == null or n == 0) return 0;
+    return switch (std.mem.order(u8, a.?[0..n], b.?[0..n])) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+pub fn thunkStrlen(s: ?[*:0]const u8) callconv(win64_cc) usize {
+    return if (s) |p| std.mem.len(p) else 0;
+}
+pub fn thunkStrcmp(a: ?[*:0]const u8, b: ?[*:0]const u8) callconv(win64_cc) c_int {
+    if (a == null or b == null) return 0;
+    return switch (std.mem.order(u8, std.mem.span(a.?), std.mem.span(b.?))) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+pub fn thunkStrncmp(a: ?[*]const u8, b: ?[*]const u8, n: usize) callconv(win64_cc) c_int {
+    if (a == null or b == null) return 0;
+    for (0..n) |i| {
+        const ca = a.?[i];
+        const cb = b.?[i];
+        if (ca != cb) return if (ca < cb) -1 else 1;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+pub fn thunkStrcpy(dst: ?[*]u8, src: ?[*:0]const u8) callconv(win64_cc) ?[*]u8 {
+    const d = dst orelse return null;
+    const s = std.mem.span(src orelse return d);
+    @memcpy(d[0..s.len], s);
+    d[s.len] = 0;
+    return d;
+}
+pub fn thunkStrncpy(dst: ?[*]u8, src: ?[*]const u8, n: usize) callconv(win64_cc) ?[*]u8 {
+    const d = dst orelse return null;
+    const s = src orelse return d;
+    var i: usize = 0;
+    while (i < n and s[i] != 0) : (i += 1) d[i] = s[i];
+    while (i < n) : (i += 1) d[i] = 0;
+    return d;
+}
+pub fn thunkWcslen(s: ?[*:0]const u16) callconv(win64_cc) usize {
+    return if (s) |p| std.mem.len(p) else 0;
+}
+pub fn thunkWcscmp(a: ?[*:0]const u16, b: ?[*:0]const u16) callconv(win64_cc) c_int {
+    if (a == null or b == null) return 0;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const ca = a.?[i];
+        const cb = b.?[i];
+        if (ca != cb) return if (ca < cb) -1 else 1;
+        if (ca == 0) return 0;
+    }
+}
+
+// Win64 va_list formatter for MinGW/UCRT printf/snprintf/vsnprintf/vfprintf
+fn formatWin64VaList(out: []u8, fmt: []const u8, va_raw: ?[*]const u64) usize {
+    var pos: usize = 0;
+    var fi: usize = 0;
+    var arg_i: usize = 0;
+    while (fi < fmt.len) {
+        if (fmt[fi] != '%' or fi + 1 >= fmt.len) {
+            if (pos + 1 < out.len) out[pos] = fmt[fi];
+            pos += 1;
+            fi += 1;
+            continue;
+        }
+        fi += 1;
+        if (fmt[fi] == '%') {
+            if (pos + 1 < out.len) out[pos] = '%';
+            pos += 1;
+            fi += 1;
+            continue;
+        }
+        // Skip flags, width, precision, length modifiers
+        while (fi < fmt.len and (fmt[fi] == '-' or fmt[fi] == '+' or fmt[fi] == ' ' or fmt[fi] == '0' or fmt[fi] == '#')) : (fi += 1) {}
+        while (fi < fmt.len and fmt[fi] >= '0' and fmt[fi] <= '9') : (fi += 1) {}
+        if (fi < fmt.len and fmt[fi] == '.') {
+            fi += 1;
+            while (fi < fmt.len and fmt[fi] >= '0' and fmt[fi] <= '9') : (fi += 1) {}
+        }
+        var is_long: u8 = 0;
+        while (fi < fmt.len and (fmt[fi] == 'l' or fmt[fi] == 'h' or fmt[fi] == 'z' or fmt[fi] == 'I')) : (fi += 1) {
+            if (fmt[fi] == 'l' or fmt[fi] == 'z') is_long += 1;
+            if (fmt[fi] == 'I' and fi + 2 < fmt.len and fmt[fi + 1] == '6' and fmt[fi + 2] == '4') {
+                is_long = 2;
+                fi += 2;
+            }
+        }
+        if (fi >= fmt.len) break;
+        const spec = fmt[fi];
+        fi += 1;
+        const val: u64 = if (va_raw) |va| va[arg_i] else 0;
+        arg_i += 1;
+
+        var tmp: [64]u8 = undefined;
+        const piece: []const u8 = switch (spec) {
+            's' => if (val != 0) std.mem.span(@as([*:0]const u8, @ptrFromInt(@as(usize, @intCast(val))))) else "(null)",
+            'c' => blk: {
+                tmp[0] = @truncate(val);
+                break :blk tmp[0..1];
+            },
+            'd', 'i' => blk: {
+                const sv: i64 = if (is_long >= 2) @bitCast(val) else @as(i64, @as(i32, @bitCast(@as(u32, @truncate(val)))));
+                break :blk std.fmt.bufPrint(&tmp, "{d}", .{sv}) catch "";
+            },
+            'u' => blk: {
+                const uv: u64 = if (is_long >= 2) val else @as(u32, @truncate(val));
+                break :blk std.fmt.bufPrint(&tmp, "{d}", .{uv}) catch "";
+            },
+            'x' => blk: {
+                const uv: u64 = if (is_long >= 2) val else @as(u32, @truncate(val));
+                break :blk std.fmt.bufPrint(&tmp, "{x}", .{uv}) catch "";
+            },
+            'X' => blk: {
+                const uv: u64 = if (is_long >= 2) val else @as(u32, @truncate(val));
+                break :blk std.fmt.bufPrint(&tmp, "{X}", .{uv}) catch "";
+            },
+            'p' => std.fmt.bufPrint(&tmp, "0x{x}", .{val}) catch "",
+            'f', 'g', 'e' => blk: {
+                const fv: f64 = @bitCast(val);
+                break :blk std.fmt.bufPrint(&tmp, "{d:.3}", .{fv}) catch "";
+            },
+            else => "",
+        };
+        for (piece) |ch| {
+            if (pos + 1 < out.len) out[pos] = ch;
+            pos += 1;
+        }
+    }
+    if (out.len > 0) out[@min(pos, out.len - 1)] = 0;
+    return pos;
+}
+
+pub fn thunkStdioCommonVsprintf(_: u64, dst: ?[*]u8, cap: usize, fmt_c: ?[*:0]const u8, _: ?*anyopaque, va: ?[*]const u64) callconv(win64_cc) c_int {
+    const f = fmt_c orelse return -1;
+    var scratch: [2048]u8 = undefined;
+    const buf = if (dst != null and cap > 0) dst.?[0..cap] else &scratch;
+    return @intCast(formatWin64VaList(buf, std.mem.span(f), va));
+}
+
+pub fn thunkVsnprintf(dst: ?[*]u8, cap: usize, fmt_c: ?[*:0]const u8, va: ?[*]const u64) callconv(win64_cc) c_int {
+    return thunkStdioCommonVsprintf(0, dst, cap, fmt_c, null, va);
+}
+
+pub fn thunkVfprintf(_: ?*anyopaque, fmt_c: ?[*:0]const u8, va: ?[*]const u64) callconv(win64_cc) c_int {
+    const f = fmt_c orelse return -1;
+    var buf: [4096]u8 = undefined;
+    const n = formatWin64VaList(&buf, std.mem.span(f), va);
+    const out_n = @min(n, buf.len - 1);
+    _ = write(1, &buf, out_n);
+    return @intCast(n);
+}
+
+pub fn thunkCSpecificHandler(_: ?*anyopaque, _: usize, _: ?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
+    return 1; // ExceptionContinueSearch
+}
+
+pub fn thunkRtlCaptureContext(ctx: ?*seh.Context64) callconv(win64_cc) void {
+    const c = ctx orelse return;
+    c.* = .{};
+    c.Rip = @returnAddress();
+}
+
+pub fn thunkRtlUnwindEx(_: usize, _: usize, _: ?*anyopaque, _: usize, _: ?*anyopaque, _: ?*anyopaque) callconv(win64_cc) void {}
+
+pub fn thunkFormatMessageA(flags: u32, _: ?*const anyopaque, msg_id: u32, _: u32, buf_raw: ?*anyopaque, size: u32, _: ?*anyopaque) callconv(win64_cc) u32 {
+    const b = buf_raw orelse return 0;
+    var tmp: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&tmp, "Win32 error {d}", .{msg_id}) catch "Win32 error";
+    if ((flags & 0x0100) != 0) { // FORMAT_MESSAGE_ALLOCATE_BUFFER
+        const p = malloc(text.len + 1) orelse return 0;
+        const dst: [*]u8 = @ptrCast(p);
+        @memcpy(dst[0..text.len], text);
+        dst[text.len] = 0;
+        const out_ptr: *?*anyopaque = @ptrCast(@alignCast(b));
+        out_ptr.* = p;
+        return @intCast(text.len);
+    }
+    if (size == 0) return 0;
+    const dst: [*]u8 = @ptrCast(b);
+    const n = @min(text.len, @as(usize, size) - 1);
+    @memcpy(dst[0..n], text[0..n]);
+    dst[n] = 0;
+    return @intCast(n);
+}
+
+pub fn thunkFormatMessageW(flags: u32, _: ?*const anyopaque, msg_id: u32, _: u32, buf_raw: ?*anyopaque, size: u32, _: ?*anyopaque) callconv(win64_cc) u32 {
+    const b = buf_raw orelse return 0;
+    var tmp: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&tmp, "Win32 error {d}", .{msg_id}) catch "Win32 error";
+    if ((flags & 0x0100) != 0) {
+        const p = malloc((text.len + 1) * 2) orelse return 0;
+        const dst: [*]u16 = @ptrCast(@alignCast(p));
+        for (text, 0..) |c, i| dst[i] = c;
+        dst[text.len] = 0;
+        const out_ptr: *?*anyopaque = @ptrCast(@alignCast(b));
+        out_ptr.* = p;
+        return @intCast(text.len);
+    }
+    if (size == 0) return 0;
+    const dst: [*]u16 = @ptrCast(@alignCast(b));
+    const n = @min(text.len, @as(usize, size) - 1);
+    for (0..n) |i| dst[i] = text[i];
+    dst[n] = 0;
+    return @intCast(n);
+}
+
+pub fn thunkLocalAlloc(flags: u32, bytes: usize) callconv(win64_cc) ?*anyopaque {
+    const sz = @max(bytes, 1);
+    if ((flags & 0x40) != 0) return calloc(1, sz);
+    return malloc(sz);
+}
+pub fn thunkLocalFree(p: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
+    if (p) |ptr| free(ptr);
+    return null;
+}
+
+pub fn thunkMemchr(ptr: ?[*]const u8, val: c_int, n: usize) callconv(win64_cc) ?[*]const u8 {
+    const p = ptr orelse return null;
+    const b: u8 = @truncate(@as(u32, @bitCast(val)));
+    for (0..n) |i| {
+        if (p[i] == b) return p + i;
+    }
+    return null;
+}
+
+pub fn thunkStrchr(s: ?[*:0]const u8, val: c_int) callconv(win64_cc) ?[*:0]const u8 {
+    const p = s orelse return null;
+    const b: u8 = @truncate(@as(u32, @bitCast(val)));
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        if (p[i] == b) return p + i;
+        if (p[i] == 0) return null;
+    }
+}
+
+pub fn thunkStrrchr(s: ?[*:0]const u8, val: c_int) callconv(win64_cc) ?[*:0]const u8 {
+    const p = s orelse return null;
+    const b: u8 = @truncate(@as(u32, @bitCast(val)));
+    var last: ?[*:0]const u8 = null;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        if (p[i] == b) last = p + i;
+        if (p[i] == 0) return last;
+    }
+}
+
+pub fn thunkStrstr(hay: ?[*:0]const u8, needle: ?[*:0]const u8) callconv(win64_cc) ?[*:0]const u8 {
+    const h = std.mem.span(hay orelse return null);
+    const n = std.mem.span(needle orelse return null);
+    const idx = std.mem.indexOf(u8, h, n) orelse return null;
+    return hay.? + idx;
+}
+
+pub fn thunkStrtol(s: ?[*:0]const u8, endp: ?*?[*]u8, base: c_int) callconv(win64_cc) i32 {
+    return @truncate(strtol(s orelse return 0, endp, base));
+}
+pub fn thunkStrtoul(s: ?[*:0]const u8, endp: ?*?[*]u8, base: c_int) callconv(win64_cc) u32 {
+    return @truncate(strtoul(s orelse return 0, endp, base));
+}
+pub fn thunkStrtoll(s: ?[*:0]const u8, endp: ?*?[*]u8, base: c_int) callconv(win64_cc) i64 {
+    return @intCast(strtoll(s orelse return 0, endp, base));
+}
+pub fn thunkStrtoull(s: ?[*:0]const u8, endp: ?*?[*]u8, base: c_int) callconv(win64_cc) u64 {
+    return @intCast(strtoull(s orelse return 0, endp, base));
+}
+pub fn thunkStrtod(s: ?[*:0]const u8, endp: ?*?[*]u8) callconv(win64_cc) f64 {
+    return strtod(s orelse return 0.0, endp);
+}
+
+pub fn thunkMbrtowc(pwc: ?*u16, s: ?[*]const u8, n: usize, _: ?*anyopaque) callconv(win64_cc) usize {
+    const src = s orelse return 0;
+    if (n == 0) return 0;
+    if (pwc) |p| p.* = src[0];
+    return if (src[0] == 0) 0 else 1;
+}
+pub fn thunkWcrtomb(s: ?[*]u8, wc: u16, _: ?*anyopaque) callconv(win64_cc) usize {
+    const dst = s orelse return 1;
+    dst[0] = if (wc < 128) @intCast(wc) else '?';
+    return 1;
+}
+
+pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
+    const map = .{
+        // Futex-backed Win32 Sync Primitives
+        .{ "InitializeSRWLock", @intFromPtr(&thunkInitializeSRWLock) },
+        .{ "AcquireSRWLockExclusive", @intFromPtr(&thunkAcquireSRWLockExclusive) },
+        .{ "ReleaseSRWLockExclusive", @intFromPtr(&thunkReleaseSRWLockExclusive) },
+        .{ "TryAcquireSRWLockExclusive", @intFromPtr(&thunkTryAcquireSRWLockExclusive) },
+        .{ "AcquireSRWLockShared", @intFromPtr(&thunkAcquireSRWLockShared) },
+        .{ "ReleaseSRWLockShared", @intFromPtr(&thunkReleaseSRWLockShared) },
+        .{ "TryAcquireSRWLockShared", @intFromPtr(&thunkTryAcquireSRWLockShared) },
+        .{ "InitializeCriticalSection", @intFromPtr(&thunkInitializeCriticalSection) },
+        .{ "InitializeCriticalSectionAndSpinCount", @intFromPtr(&thunkInitializeCriticalSectionAndSpinCount) },
+        .{ "InitializeCriticalSectionEx", @intFromPtr(&thunkInitializeCriticalSectionEx) },
+        .{ "EnterCriticalSection", @intFromPtr(&thunkEnterCriticalSection) },
+        .{ "TryEnterCriticalSection", @intFromPtr(&thunkTryEnterCriticalSection) },
+        .{ "LeaveCriticalSection", @intFromPtr(&thunkLeaveCriticalSection) },
+        .{ "DeleteCriticalSection", @intFromPtr(&thunkDeleteCriticalSection) },
+        .{ "RtlInitializeCriticalSection", @intFromPtr(&thunkInitializeCriticalSection) },
+        .{ "RtlEnterCriticalSection", @intFromPtr(&thunkEnterCriticalSection) },
+        .{ "RtlTryEnterCriticalSection", @intFromPtr(&thunkTryEnterCriticalSection) },
+        .{ "RtlLeaveCriticalSection", @intFromPtr(&thunkLeaveCriticalSection) },
+        .{ "RtlDeleteCriticalSection", @intFromPtr(&thunkDeleteCriticalSection) },
+        .{ "InitializeConditionVariable", @intFromPtr(&thunkInitializeConditionVariable) },
+        .{ "SleepConditionVariableCS", @intFromPtr(&thunkSleepConditionVariableCS) },
+        .{ "SleepConditionVariableSRW", @intFromPtr(&thunkSleepConditionVariableSRW) },
+        .{ "WakeConditionVariable", @intFromPtr(&thunkWakeConditionVariable) },
+        .{ "WakeAllConditionVariable", @intFromPtr(&thunkWakeAllConditionVariable) },
+        .{ "InitOnceExecuteOnce", @intFromPtr(&thunkInitOnceExecuteOnce) },
+        .{ "InitOnceBeginInitialize", @intFromPtr(&thunkInitOnceBeginInitialize) },
+        .{ "InitOnceComplete", @intFromPtr(&thunkInitOnceComplete) },
+        .{ "WaitOnAddress", @intFromPtr(&thunkWaitOnAddress) },
+        .{ "WakeByAddressSingle", @intFromPtr(&thunkWakeByAddressSingle) },
+        .{ "WakeByAddressAll", @intFromPtr(&thunkWakeByAddressAll) },
+        .{ "SwitchToThread", @intFromPtr(&thunkSwitchToThread) },
+        .{ "SetThreadPriority", @intFromPtr(&thunkSetThreadPriority) },
+        .{ "GetThreadPriority", @intFromPtr(&thunkGetThreadPriority) },
+        .{ "SetThreadDescription", @intFromPtr(&thunkSetThreadDescription) },
+        .{ "GetCurrentProcess", @intFromPtr(&thunkGetCurrentProcess) },
+        .{ "GetCurrentThread", @intFromPtr(&thunkGetCurrentThread) },
+        .{ "DuplicateHandle", @intFromPtr(&thunkDuplicateHandle) },
+        // Real Per-Thread TLS & FLS
+        .{ "TlsAlloc", @intFromPtr(&thunkTlsAlloc) },
+        .{ "TlsFree", @intFromPtr(&thunkTlsFree) },
+        .{ "TlsGetValue", @intFromPtr(&thunkTlsGetValue) },
+        .{ "TlsSetValue", @intFromPtr(&thunkTlsSetValue) },
+        .{ "FlsAlloc", @intFromPtr(&thunkFlsAlloc) },
+        .{ "FlsFree", @intFromPtr(&thunkFlsFree) },
+        .{ "FlsGetValue", @intFromPtr(&thunkFlsGetValue) },
+        .{ "FlsSetValue", @intFromPtr(&thunkFlsSetValue) },
+        // Real OS-Backed Crypto (bcrypt.dll) & HTTP/TLS (winhttp.dll)
+        .{ "BCryptGenRandom", @intFromPtr(&thunkBCryptGenRandom) },
+        .{ "BCryptOpenAlgorithmProvider", @intFromPtr(&thunkBCryptOpenAlgorithmProvider) },
+        .{ "BCryptCloseAlgorithmProvider", @intFromPtr(&thunkBCryptCloseAlgorithmProvider) },
+        .{ "BCryptGetProperty", @intFromPtr(&thunkBCryptGetProperty) },
+        .{ "BCryptCreateHash", @intFromPtr(&thunkBCryptCreateHash) },
+        .{ "BCryptHashData", @intFromPtr(&thunkBCryptHashData) },
+        .{ "BCryptFinishHash", @intFromPtr(&thunkBCryptFinishHash) },
+        .{ "BCryptDestroyHash", @intFromPtr(&thunkBCryptDestroyHash) },
+        .{ "WinHttpOpen", @intFromPtr(&thunkWinHttpOpen) },
+        .{ "WinHttpConnect", @intFromPtr(&thunkWinHttpConnect) },
+        .{ "WinHttpOpenRequest", @intFromPtr(&thunkWinHttpOpenRequest) },
+        .{ "WinHttpSendRequest", @intFromPtr(&thunkWinHttpSendRequest) },
+        .{ "WinHttpReceiveResponse", @intFromPtr(&thunkWinHttpReceiveResponse) },
+        .{ "WinHttpQueryDataAvailable", @intFromPtr(&thunkWinHttpQueryDataAvailable) },
+        .{ "WinHttpReadData", @intFromPtr(&thunkWinHttpReadData) },
+        .{ "WinHttpQueryHeaders", @intFromPtr(&thunkWinHttpQueryHeaders) },
+        .{ "WinHttpCloseHandle", @intFromPtr(&thunkWinHttpCloseHandle) },
+        // SystemInfo, Time, Unicode, Files, FileMapping
+        .{ "GetSystemInfo", @intFromPtr(&thunkGetSystemInfo) },
+        .{ "GetNativeSystemInfo", @intFromPtr(&thunkGetSystemInfo) },
+        .{ "GlobalMemoryStatusEx", @intFromPtr(&thunkGlobalMemoryStatusEx) },
+        .{ "GetTickCount", @intFromPtr(&thunkGetTickCount) },
+        .{ "GetTickCount64", @intFromPtr(&thunkGetTickCount64) },
+        .{ "GetSystemTimeAsFileTime", @intFromPtr(&thunkGetSystemTimeAsFileTime) },
+        .{ "GetSystemTimePreciseAsFileTime", @intFromPtr(&thunkGetSystemTimeAsFileTime) },
+        .{ "IsProcessorFeaturePresent", @intFromPtr(&thunkIsProcessorFeaturePresent) },
+        .{ "EncodePointer", @intFromPtr(&thunkEncodePointer) },
+        .{ "DecodePointer", @intFromPtr(&thunkEncodePointer) },
+        .{ "OutputDebugStringA", @intFromPtr(&thunkOutputDebugStringA) },
+        .{ "OutputDebugStringW", @intFromPtr(&thunkOutputDebugStringW) },
+        .{ "MultiByteToWideChar", @intFromPtr(&thunkMultiByteToWideChar) },
+        .{ "WideCharToMultiByte", @intFromPtr(&thunkWideCharToMultiByte) },
+        .{ "GetFileSize", @intFromPtr(&thunkGetFileSize) },
+        .{ "GetFileSizeEx", @intFromPtr(&thunkGetFileSizeEx) },
+        .{ "SetFilePointerEx", @intFromPtr(&thunkSetFilePointerEx) },
+        .{ "FlushFileBuffers", @intFromPtr(&thunkFlushFileBuffers) },
+        .{ "SetEndOfFile", @intFromPtr(&thunkSetEndOfFile) },
+        .{ "GetFileAttributesW", @intFromPtr(&thunkGetFileAttributesW) },
+        .{ "GetFileType", @intFromPtr(&thunkGetFileType) },
+        .{ "GetConsoleMode", @intFromPtr(&thunkGetConsoleMode) },
+        .{ "SetConsoleMode", @intFromPtr(&thunkSetConsoleMode) },
+        .{ "GetTempPathA", @intFromPtr(&thunkGetTempPathA) },
+        .{ "GetTempPathW", @intFromPtr(&thunkGetTempPathW) },
+        .{ "GetModuleFileNameA", @intFromPtr(&thunkGetModuleFileNameA) },
+        .{ "CreateFileMappingW", @intFromPtr(&thunkCreateFileMappingW) },
+        .{ "CreateFileMappingA", @intFromPtr(&thunkCreateFileMappingW) },
+        .{ "MapViewOfFile", @intFromPtr(&thunkMapViewOfFile) },
+        .{ "UnmapViewOfFile", @intFromPtr(&thunkUnmapViewOfFile) },
+        .{ "GetACP", @intFromPtr(&thunkGetACP) },
+        .{ "IsValidCodePage", @intFromPtr(&thunkIsValidCodePage) },
+        .{ "IsValidLocale", @intFromPtr(&thunkIsValidLocale) },
+        // MinGW / UCRT C++ runtime
+        .{ "_errno", @intFromPtr(&thunkErrnoPtr) },
+        .{ "calloc", @intFromPtr(&thunkCrtCalloc) },
+        .{ "realloc", @intFromPtr(&thunkCrtRealloc) },
+        .{ "_aligned_malloc", @intFromPtr(&thunkAlignedMalloc) },
+        .{ "_aligned_free", @intFromPtr(&thunkAlignedFree) },
+        .{ "_beginthreadex", @intFromPtr(&thunkBeginThreadEx) },
+        .{ "_endthreadex", @intFromPtr(&thunkEndThreadEx) },
+        .{ "puts", @intFromPtr(&thunkCrtPuts) },
+        .{ "putchar", @intFromPtr(&thunkCrtPutchar) },
+        .{ "fputs", @intFromPtr(&thunkCrtFputs) },
+        .{ "fputc", @intFromPtr(&thunkCrtFputc) },
+        .{ "fopen", @intFromPtr(&thunkCrtFopen) },
+        .{ "fclose", @intFromPtr(&thunkCrtFclose) },
+        .{ "fread", @intFromPtr(&thunkCrtFread) },
+        .{ "fseek", @intFromPtr(&thunkCrtFseek) },
+        .{ "ftell", @intFromPtr(&thunkCrtFtell) },
+        .{ "strerror", @intFromPtr(&thunkCrtStrerror) },
+        .{ "_time64", @intFromPtr(&thunkCrtTime64) },
+        .{ "time", @intFromPtr(&thunkCrtTime64) },
+        .{ "clock", @intFromPtr(&thunkCrtClock) },
+        .{ "setlocale", @intFromPtr(&thunkCrtSetLocale) },
+        .{ "signal", @intFromPtr(&thunkCrtSignal) },
+        .{ "_lock", @intFromPtr(&thunkCrtLock) },
+        .{ "_unlock", @intFromPtr(&thunkCrtUnlock) },
+        .{ "_isatty", @intFromPtr(&thunkCrtIsatty) },
+        .{ "_fileno", @intFromPtr(&thunkCrtFileno) },
+        .{ "_write", @intFromPtr(&thunkCrtWrite) },
+        .{ "_read", @intFromPtr(&thunkCrtRead) },
+        .{ "_close", @intFromPtr(&thunkCrtClose) },
+        .{ "_lseeki64", @intFromPtr(&thunkCrtLseek64) },
+        .{ "___lc_codepage_func", @intFromPtr(&thunkCrtLcCodepage) },
+        .{ "__iob_func", @intFromPtr(&crt_win32_thunks.thunkAcrtIobFunc) },
+        .{ "memcpy", @intFromPtr(&thunkMemcpy) },
+        .{ "memmove", @intFromPtr(&thunkMemmove) },
+        .{ "memset", @intFromPtr(&thunkMemset) },
+        .{ "memcmp", @intFromPtr(&thunkMemcmp) },
+        .{ "memchr", @intFromPtr(&thunkMemchr) },
+        .{ "strlen", @intFromPtr(&thunkStrlen) },
+        .{ "strcmp", @intFromPtr(&thunkStrcmp) },
+        .{ "strncmp", @intFromPtr(&thunkStrncmp) },
+        .{ "strcpy", @intFromPtr(&thunkStrcpy) },
+        .{ "strncpy", @intFromPtr(&thunkStrncpy) },
+        .{ "strchr", @intFromPtr(&thunkStrchr) },
+        .{ "strrchr", @intFromPtr(&thunkStrrchr) },
+        .{ "strstr", @intFromPtr(&thunkStrstr) },
+        .{ "strtol", @intFromPtr(&thunkStrtol) },
+        .{ "strtoul", @intFromPtr(&thunkStrtoul) },
+        .{ "strtoll", @intFromPtr(&thunkStrtoll) },
+        .{ "strtoull", @intFromPtr(&thunkStrtoull) },
+        .{ "strtod", @intFromPtr(&thunkStrtod) },
+        .{ "mbrtowc", @intFromPtr(&thunkMbrtowc) },
+        .{ "wcrtomb", @intFromPtr(&thunkWcrtomb) },
+        .{ "wcslen", @intFromPtr(&thunkWcslen) },
+        .{ "wcscmp", @intFromPtr(&thunkWcscmp) },
+        .{ "FormatMessageA", @intFromPtr(&thunkFormatMessageA) },
+        .{ "FormatMessageW", @intFromPtr(&thunkFormatMessageW) },
+        .{ "LocalAlloc", @intFromPtr(&thunkLocalAlloc) },
+        .{ "LocalFree", @intFromPtr(&thunkLocalFree) },
+        .{ "RtlCaptureContext", @intFromPtr(&thunkRtlCaptureContext) },
+        .{ "RtlUnwindEx", @intFromPtr(&thunkRtlUnwindEx) },
+        .{ "__stdio_common_vsprintf", @intFromPtr(&thunkStdioCommonVsprintf) },
+        .{ "vsnprintf", @intFromPtr(&thunkVsnprintf) },
+        .{ "_vsnprintf", @intFromPtr(&thunkVsnprintf) },
+        .{ "vfprintf", @intFromPtr(&thunkVfprintf) },
+        .{ "__C_specific_handler", @intFromPtr(&thunkCSpecificHandler) },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+test "win32_deep_thunks SRWLock, ConditionVariable, TLS, BCrypt SHA-256 + RNG, and UTF-8/UTF-16" {
+    // 1. SRWLock exclusive + shared
+    var srw: u64 = 0;
+    thunkInitializeSRWLock(&srw);
+    try std.testing.expectEqual(@as(u8, 1), thunkTryAcquireSRWLockExclusive(&srw));
+    try std.testing.expectEqual(@as(u8, 0), thunkTryAcquireSRWLockShared(&srw));
+    thunkReleaseSRWLockExclusive(&srw);
+    try std.testing.expectEqual(@as(u8, 1), thunkTryAcquireSRWLockShared(&srw));
+    try std.testing.expectEqual(@as(u8, 1), thunkTryAcquireSRWLockShared(&srw));
+    thunkReleaseSRWLockShared(&srw);
+    thunkReleaseSRWLockShared(&srw);
+
+    // 2. Recursive CRITICAL_SECTION
+    var cs: WinCriticalSection = undefined;
+    thunkInitializeCriticalSection(&cs);
+    thunkEnterCriticalSection(&cs);
+    thunkEnterCriticalSection(&cs);
+    try std.testing.expectEqual(@as(u32, 2), cs.recursion_count);
+    thunkLeaveCriticalSection(&cs);
+    thunkLeaveCriticalSection(&cs);
+    try std.testing.expectEqual(@as(u32, 0), cs.recursion_count);
+
+    // 3. Per-thread TLS
+    const slot = thunkTlsAlloc();
+    try std.testing.expect(slot != TLS_OUT_OF_INDEXES);
+    var sentinel: u64 = 0x564F444B;
+    try std.testing.expectEqual(@as(i32, 1), thunkTlsSetValue(slot, &sentinel));
+    try std.testing.expectEqual(@as(?*anyopaque, &sentinel), thunkTlsGetValue(slot));
+    try std.testing.expectEqual(@as(i32, 1), thunkTlsFree(slot));
+
+    // 4. BCrypt RNG + SHA-256 ("vodka")
+    var rnd: [16]u8 = @splat(0);
+    try std.testing.expectEqual(@as(i32, 0), thunkBCryptGenRandom(0, &rnd, 16, 0));
+    var alg: usize = 0;
+    const sha_w = [_:0]u16{ 'S', 'H', 'A', '2', '5', '6' };
+    try std.testing.expectEqual(@as(i32, 0), thunkBCryptOpenAlgorithmProvider(&alg, &sha_w, null, 0));
+    var h: usize = 0;
+    try std.testing.expectEqual(@as(i32, 0), thunkBCryptCreateHash(alg, &h, null, 0, null, 0, 0));
+    try std.testing.expectEqual(@as(i32, 0), thunkBCryptHashData(h, "vodka", 5, 0));
+    var digest: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), thunkBCryptFinishHash(h, &digest, 32, 0));
+    _ = thunkBCryptDestroyHash(h);
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("vodka", &expected, .{});
+    try std.testing.expectEqualSlices(u8, &expected, &digest);
+
+    // 5. UTF-8 <-> UTF-16LE roundtrip
+    var wbuf: [32]u16 = undefined;
+    const wn = thunkMultiByteToWideChar(65001, 0, "Vodka!", -1, &wbuf, 32);
+    try std.testing.expectEqual(@as(i32, 7), wn);
+    var abuf: [32]u8 = undefined;
+    const an = thunkWideCharToMultiByte(65001, 0, &wbuf, -1, &abuf, 32, null, null);
+    try std.testing.expectEqual(@as(i32, 7), an);
+    try std.testing.expectEqualStrings("Vodka!", abuf[0..6]);
+}
