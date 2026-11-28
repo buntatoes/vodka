@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Vodka native pure-Zig Wayland display driver & compositor probe (`vodka-wayland`).
+// Vodka native pure-Zig Wayland display driver & compositor probe (`vodka-wayland`).
 // Speaks the Linux Wayland binary wire protocol directly over AF_UNIX sockets with zero
 // libwayland-client dependency, supporting xdg-shell, wp_fractional_scale_v1, wp_viewporter,
 // multi-monitor topology, and memfd-backed wl_shm surfaces.
@@ -115,7 +115,7 @@ pub fn main(_: std.process.Init) !u8 {
     return 0;
 }
 
-test "import all Wave 3 vodka-wayland subsystem unit tests" {
+test "import all vodka-wayland subsystem unit tests" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(wire);
     std.testing.refAllDecls(protocol);

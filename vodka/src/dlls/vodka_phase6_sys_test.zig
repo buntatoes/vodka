@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 6 COM/OLE/RPC, Shell/ComCtl/MSI/DbgHelp, Networking/HTTP & Crypto/SSPI/WMI
+// Live PE64 COM/OLE/RPC, Shell/ComCtl/MSI/DbgHelp, Networking/HTTP & Crypto/SSPI/WMI
 // verification binary (vodka_phase6_sys_test.exe).
 
 const std = @import("std");
@@ -28,7 +28,7 @@ fn fail(code: u32, msg: []const u8) noreturn {
 }
 
 pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
-    // 1. Phase 6A: ole32.dll + oleaut32.dll + rpcrt4.dll
+    // 1. COM/OLE/RPC: ole32.dll + oleaut32.dll + rpcrt4.dll
     const ole32 = LoadLibraryA("ole32.dll");
     if (ole32 == 0) fail(1, "load ole32.dll");
     const pCoInit = GetProcAddress(ole32, "CoInitializeEx") orelse fail(2, "CoInitializeEx");
@@ -70,7 +70,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     var rpc_uuid: [16]u8 = @splat(0);
     if (uuidCreateFn(&rpc_uuid) != 0) fail(18, "UuidCreate");
 
-    // 2. Phase 6B: shlwapi.dll + comctl32.dll + msi.dll + dbghelp.dll
+    // 2. Shell/UI/MSI/DbgHelp: shlwapi.dll + comctl32.dll + msi.dll + dbghelp.dll
     const shlw = LoadLibraryA("shlwapi.dll");
     if (shlw == 0) fail(19, "load shlwapi.dll");
     const pStrCmpI = GetProcAddress(shlw, "StrCmpIA") orelse fail(20, "StrCmpIA");
@@ -110,7 +110,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     var sym_buf: [64]u8 = @splat(0);
     if (undecFn("?foo@@YAXXZ", &sym_buf, 64, 0) == 0) fail(35, "UnDecorateSymbolName");
 
-    // 3. Phase 6C: ws2_32.dll + dnsapi.dll + winhttp.dll + netapi32.dll
+    // 3. Networking/HTTP: ws2_32.dll + dnsapi.dll + winhttp.dll + netapi32.dll
     const ws2 = LoadLibraryA("ws2_32.dll");
     if (ws2 == 0) fail(36, "load ws2_32.dll");
     const pWsaStart = GetProcAddress(ws2, "WSAStartup") orelse fail(37, "WSAStartup");
@@ -149,7 +149,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     if (netAllocFn(128, &nbuf) != 0 or nbuf == null) fail(53, "NetApiBufferAllocate");
     if (netFreeFn(nbuf) != 0) fail(54, "NetApiBufferFree");
 
-    // 4. Phase 6D: bcrypt.dll (real SHA-256) + crypt32.dll (real Base64) + amsi.dll + wbemprox.dll
+    // 4. Crypto/AMSI/WMI: bcrypt.dll (real SHA-256) + crypt32.dll (real Base64) + amsi.dll + wbemprox.dll
     const bcr = LoadLibraryA("bcrypt.dll");
     if (bcr == 0) fail(55, "load bcrypt.dll");
     const pBOpen = GetProcAddress(bcr, "BCryptOpenAlgorithmProvider") orelse fail(56, "BCryptOpenAlgorithmProvider");

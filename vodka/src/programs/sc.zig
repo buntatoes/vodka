@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 sc.exe (Service Control Manager CLI).
+// Vodka native Windows PE64 sc.exe (Service Control Manager CLI).
 // Supports query, qc, create, delete, start, stop, config backed by Registry
 // HKLM\SYSTEM\CurrentControlSet\Services via advapi32.
 

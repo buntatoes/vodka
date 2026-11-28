@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6: Vodka native Windows PE64 find.exe (replaces programs/find/).
+// Vodka native Windows PE64 find.exe.
 // Searches a file or stdin for lines containing a pattern string.
 
 const std = @import("std");

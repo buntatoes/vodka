@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6/7/11: Vodka Vulkan 1.4 + Wayland WSI Win64 <-> SysV ABI bridge (vulkan-1.dll -> libvulkan.so.1).
+// Vodka Vulkan 1.4 + Wayland WSI Win64 <-> SysV ABI bridge (vulkan-1.dll -> libvulkan.so.1).
 // Supports full DXVK/VKD3D GPU execution: Instance, PhysicalDevice, Device, Queue, CommandPool,
 // CommandBuffer, Fence, Timeline Semaphore, Memory, Buffer, Image, Sampler, PipelineCache, QueryPool,
 // Dynamic Rendering (Vulkan 1.3/1.4), Sync2, QueueSubmit2, and Win32->Wayland Swapchain WSI.

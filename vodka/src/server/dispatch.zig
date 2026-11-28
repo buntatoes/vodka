@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 2 / Wave 11: vodkaserver live binary RPC request dispatcher.
+// vodkaserver binary RPC request dispatcher.
 // Serves concurrent clients over AF_UNIX sockets using 64-byte GenericRequest /
 // GenericReply frames backed by Vodka's NT Object, HandleTable, Sync, Registry,
 // Process, Atom, Pipe, IOCP, Mapping, Job, Token, WindowStation, FileLock, and
@@ -44,7 +44,7 @@ pub const RpcOpcode = enum(i32) {
     dup_handle = 11,
     flush_registry = 12,
     reg_delete_value = 13,
-    // Wave 11 live NT kernel subsystem opcodes
+    // Extended NT kernel subsystem opcodes
     create_process = 14,
     terminate_process = 15,
     query_process = 16,
@@ -453,7 +453,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Process subsystem (14..16) ----
+            // ---- Process subsystem (14..16) ----
             .create_process => {
                 const parent_pid = std.mem.readInt(u32, req.raw[12..16], .little);
                 const inherit = std.mem.readInt(u32, req.raw[16..20], .little) != 0;
@@ -501,7 +501,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Atom subsystem (17..20) ----
+            // ---- Atom subsystem (17..20) ----
             .add_atom => {
                 if (req_vararg.len == 0) return wire.makeErrorReply(ntstatus.STATUS_INVALID_PARAMETER);
                 const atom_val = self.atoms.addAtomUtf8(req_vararg) catch |err| {
@@ -566,7 +566,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Named Pipe subsystem (21..23) ----
+            // ---- Named Pipe subsystem (21..23) ----
             .create_pipe => {
                 if (req_vararg.len == 0) return wire.makeErrorReply(ntstatus.STATUS_INVALID_PARAMETER);
                 const raw_buf = std.mem.readInt(u32, req.raw[12..16], .little);
@@ -641,7 +641,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: IOCP subsystem (24..26) ----
+            // ---- IOCP subsystem (24..26) ----
             .create_iocp => {
                 const max_conc = std.mem.readInt(u32, req.raw[12..16], .little);
                 const port = self.allocator.create(iocp.IoCompletionPort) catch
@@ -685,7 +685,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Section / File Mapping subsystem (27..28) ----
+            // ---- Section / File Mapping subsystem (27..28) ----
             .create_mapping => {
                 const max_size = std.mem.readInt(u64, req.raw[12..20], .little);
                 const raw_prot = std.mem.readInt(u32, req.raw[20..24], .little);
@@ -724,7 +724,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Job Object subsystem (29..31) ----
+            // ---- Job Object subsystem (29..31) ----
             .create_job => {
                 const limit_flags = std.mem.readInt(u32, req.raw[12..16], .little);
                 const active_limit = std.mem.readInt(u32, req.raw[16..20], .little);
@@ -775,7 +775,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Security Token subsystem (32..33) ----
+            // ---- Security Token subsystem (32..33) ----
             .create_token => {
                 const pid = std.mem.readInt(u32, req.raw[12..16], .little);
                 const user_only = std.mem.readInt(u32, req.raw[16..20], .little) != 0;
@@ -812,7 +812,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: WindowStation & Clipboard subsystem (34..36) ----
+            // ---- WindowStation & Clipboard subsystem (34..36) ----
             .open_winstation => {
                 const ws_name = if (req_vararg.len > 0) req_vararg else "WinSta0";
                 const name16 = object.utf8ToUtf16Alloc(self.allocator, ws_name) catch
@@ -879,7 +879,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Byte-Range File Lock subsystem (37..38) ----
+            // ---- Byte-Range File Lock subsystem (37..38) ----
             .lock_file => {
                 const file_id = std.mem.readInt(u64, req.raw[12..20], .little);
                 const offset = std.mem.readInt(u64, req.raw[20..28], .little);
@@ -918,7 +918,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Mailslot subsystem (39..41) ----
+            // ---- Mailslot subsystem (39..41) ----
             .create_mailslot => {
                 if (req_vararg.len == 0) return wire.makeErrorReply(ntstatus.STATUS_INVALID_PARAMETER);
                 const max_msg_size = std.mem.readInt(u32, req.raw[12..16], .little);
@@ -980,7 +980,7 @@ pub const ServerKernel = struct {
                 return rep;
             },
 
-            // ---- Wave 11: Kernel Telemetry / Stats (42) ----
+            // ---- Kernel Telemetry / Stats (42) ----
             .get_kernel_stats => {
                 rep.header.@"error" = ntstatus.STATUS_SUCCESS;
                 std.mem.writeInt(u32, rep.raw[8..12], @intCast(self.proc_table.processCount()), .little);
@@ -1055,7 +1055,7 @@ test "ServerKernel binary RPC dispatch for ping, init_first_thread, events, and 
     try std.testing.expectEqualStrings("NativeZig", vararg_out.items);
 }
 
-test "ServerKernel Wave 11 live RPC dispatch across all 10 NT kernel subsystems" {
+test "ServerKernel live RPC dispatch across all 10 NT kernel subsystems" {
     const allocator = std.testing.allocator;
     var kernel = try ServerKernel.init(allocator);
     defer kernel.deinit();

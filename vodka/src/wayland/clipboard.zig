@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Wayland wl_data_device / wl_data_source / wl_data_offer clipboard and
+// Wayland wl_data_device / wl_data_source / wl_data_offer clipboard and
 // drag-and-drop engine. Maps MIME types <-> Win32 clipboard formats (CF_TEXT,
 // CF_UNICODETEXT, CF_HDROP, CF_DIB), tracks selection & DnD offers, and encodes
 // Wayland data-device wire requests.

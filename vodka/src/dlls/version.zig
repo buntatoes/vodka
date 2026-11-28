@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 4: Vodka native Windows PE version.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE version.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
 // Clean-room Apache-2.0 Win32 VS_VERSIONINFO resource query engine (VerQueryValueA/W,
 // VerLanguageNameW, GetFileVersionInfo*).
 

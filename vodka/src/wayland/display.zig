@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Multi-monitor topology and native Wayland fractional-scaling math
+// Multi-monitor topology and native Wayland fractional-scaling math
 // (wp_fractional_scale_v1 120ths precision, logical-to-physical pixel scaling,
 // virtual desktop bounding box, and Win32 DPI computation).
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka Phase 3: Clean-room C11 / MSVCRT / UCRT runtime engine.
+// Vodka C11 / MSVCRT / UCRT runtime engine.
 // Portable across x86_64-windows, i386-windows, aarch64-windows (link_libc = false)
 // and host `zig test` without OS syscalls or 64-bit atomics.
 

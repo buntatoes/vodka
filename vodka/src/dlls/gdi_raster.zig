@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 10: Vodka pure-Zig GDI32 2D software rasterizer, BitBlt/StretchBlt ROP3 engine,
+// Vodka pure-Zig GDI32 2D software rasterizer, BitBlt/StretchBlt ROP3 engine,
 // 8x8 bitmap font text blitter, and Windows BMP v3 encoder/decoder.
 
 const std = @import("std");

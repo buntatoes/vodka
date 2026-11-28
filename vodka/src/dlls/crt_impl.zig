@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 5: Shared clean-room C runtime routines for msvcrt.dll and ucrtbase.dll.
+// Shared C runtime routines for msvcrt.dll and ucrtbase.dll.
 
 pub fn memcpyImpl(dst: [*]u8, src: [*]const u8, n: usize) [*]u8 {
     for (0..n) |i| dst[i] = src[i];

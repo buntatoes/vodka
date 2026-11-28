@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 extrac32.exe.
+// Vodka native Windows PE64 extrac32.exe.
 // Microsoft Cabinet (MSCF) extractor supporting:
 //   /D       Display cabinet contents
 //   /E       Extract all files

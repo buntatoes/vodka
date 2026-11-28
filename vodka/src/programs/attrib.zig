@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 7: Vodka native Windows PE64 attrib.exe (replaces programs/attrib/).
+// Vodka native Windows PE64 attrib.exe.
 
 const std = @import("std");
 pub const panic = std.debug.no_panic;

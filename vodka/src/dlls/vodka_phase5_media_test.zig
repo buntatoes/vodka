@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 5 Windowing, Drivers, XAudio2/X3DAudio, ACM/HID/Input & Media Foundation
+// Live PE64 Windowing, Drivers, XAudio2/X3DAudio, ACM/HID/Input & Media Foundation
 // verification binary (vodka_phase5_media_test.exe).
 
 const std = @import("std");

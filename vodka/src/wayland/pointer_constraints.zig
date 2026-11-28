@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Wayland zwp_pointer_constraints_v1 (locked & confined pointer) and
+// Wayland zwp_pointer_constraints_v1 (locked & confined pointer) and
 // zwp_relative_pointer_v1 (raw unaccelerated mouse deltas for FPS games)
 // wire protocol encoders, event decoders, and state machine.
 

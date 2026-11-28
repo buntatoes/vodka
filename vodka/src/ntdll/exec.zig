@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 1-3 unified PE64 execution engine: delegates recursive DLL loading, IAT resolution,
+// Unified PE64 execution engine: delegates recursive DLL loading, IAT resolution,
 // DllMain invocation, TEB64/GS setup, and entry point execution to ModuleLoader.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 7 live PE64 Desktop/COM/Crypto/PSAPI verification binary (vodka_desktop_test.exe).
+// Live PE64 Desktop/COM/Crypto/PSAPI verification binary (vodka_desktop_test.exe).
 // Exercises bcrypt.dll, ole32.dll, shell32.dll, shlwapi.dll, and psapi.dll end-to-end.
 
 const std = @import("std");

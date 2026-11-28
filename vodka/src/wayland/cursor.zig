@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Wayland cursor surface & Win32 IDC_* standard cursor shape mapper.
+// Wayland cursor surface & Win32 IDC_* standard cursor shape mapper.
 // Implements wp_cursor_shape_v1 protocol encoding, wl_pointer.set_cursor for
 // custom RGBA cursor buffers, hotspot tracking, and cursor hiding.
 

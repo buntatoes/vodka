@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 8: Vodka native Windows PE64 shutdown.exe (replaces programs/shutdown/).
+// Vodka native Windows PE64 shutdown.exe.
 
 const std = @import("std");
 pub const panic = std.debug.no_panic;

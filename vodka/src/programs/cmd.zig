@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6: Vodka native Windows PE64 command shell (cmd.exe).
+// Vodka native Windows PE64 command shell (cmd.exe).
 // Supports /C <command> with built-ins: echo, ver, dir, cd, set, mkdir, del, exit.
 
 const std = @import("std");

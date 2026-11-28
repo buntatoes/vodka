@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Pure-Zig Wayland binary wire protocol codec and AF_UNIX socket transport.
+// Pure-Zig Wayland binary wire protocol codec and AF_UNIX socket transport.
 // Zero libwayland-client dependency: encodes/decodes native Wayland wire messages
 // (32-bit little-endian words, 24.8 wl_fixed_t, padded strings/arrays, SCM_RIGHTS fds).
 

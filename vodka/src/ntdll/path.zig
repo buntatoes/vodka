@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 2: Vodka Win32 <-> POSIX drive and path translator.
+// Vodka Win32 <-> POSIX drive and path translator.
 // Maps C:\ -> $VODKAPREFIX/drive_c/ and Z:\ -> /, strips \\?\ and \??\ prefixes,
 // normalizes slashes, and decodes UTF-16LE Win32 paths.
 

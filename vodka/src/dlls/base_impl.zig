@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 4: Shared clean-room Win32 base helpers used by both kernelbase.dll and kernel32.dll.
+// Shared Win32 base helpers used by both kernelbase.dll and kernel32.dll.
 
 const std = @import("std");
 

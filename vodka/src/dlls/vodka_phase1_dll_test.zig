@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 1 DLL verification binary (vodka_phase1_dll_test.exe).
-// Dynamically loads Phase 1 clean-room PE64 DLLs via LoadLibraryA + GetProcAddress
+// Live PE64 forwarder & metadata DLL verification binary (vodka_phase1_dll_test.exe).
+// Dynamically loads forwarder and metadata PE64 DLLs via LoadLibraryA + GetProcAddress
 // and verifies real runtime behavior across API-Set, SQLite3, ICU, OpenMP,
 // Uniscribe, Unicows, WoW32, D3D12Core, and Vodka Light theme modules.
 

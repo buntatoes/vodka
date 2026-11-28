@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Vodka NT Virtual Memory Manager (NtAllocateVirtualMemory / NtFreeVirtualMemory /
+// Vodka NT Virtual Memory Manager (NtAllocateVirtualMemory / NtFreeVirtualMemory /
 // NtProtectVirtualMemory / NtQueryVirtualMemory) backed by Linux mmap/mprotect/munmap.
 // Ope Ope no Mi: ROOM — carving out clean 64 KiB aligned virtual memory regions.
 

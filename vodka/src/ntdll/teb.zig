@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Windows TEB64 / PEB64 ABI structures and architecture-specific inline
+// Windows TEB64 / PEB64 ABI structures and architecture-specific inline
 // assembly bridges (GS/FS TEB access + System V -> Microsoft x64 ABI trampolines).
 
 const std = @import("std");

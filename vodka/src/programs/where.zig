@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6: Vodka native Windows PE64 where.exe (replaces programs/where/).
+// Vodka native Windows PE64 where.exe.
 
 const std = @import("std");
 pub const panic = std.debug.no_panic;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Live DXGI/D3D11-over-Vulkan Adapter Bridge + Live GDI DIB
+// Live DXGI/D3D11-over-Vulkan Adapter Bridge + Live GDI DIB
 // Software Rasterizer + Extended C11 CRT Win64 thunks for libvodka_ntdll.so.
 // Look at them, they come to this adapter when they know they are not pure... DXGI Prime.
 

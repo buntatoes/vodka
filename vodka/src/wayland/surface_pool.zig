@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Double/triple-buffered Wayland wl_shm swap-buffer pool with
+// Double/triple-buffered Wayland wl_shm swap-buffer pool with
 // damage-rect accumulation, wl_buffer.release tracking, resize handling,
 // and zero-tear frame presentation encoding.
 // Ordis has triple-buffered the Orbiter viewport — everything is in OR-DER, Operator.

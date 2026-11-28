@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 2: Vodka native Windows PE kernel32.dll (x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE kernel32.dll (x86_64, i386, aarch64 Windows PE).
 // Clean-room Apache-2.0 Win32 kernel32 API backed by core/nt_core.zig and base_impl.zig.
 
 const std = @import("std");
@@ -772,7 +772,7 @@ test "Vodka PE kernel32 GetSystemInfo and processor features" {
     try std.testing.expectEqual(@as(BOOL, 1), IsProcessorFeaturePresent(10));
 }
 
-test "Vodka PE kernel32 Phase 2 Heap, Sync, TLS, Time, Env, Version & ComputerName" {
+test "Vodka PE kernel32 Heap, Sync, TLS, Time, Env, Version & ComputerName" {
     const h = HeapCreate(0, 0, 0);
     try std.testing.expect(h != null);
     const p = HeapAlloc(h, nt.HEAP_ZERO_MEMORY, 256);

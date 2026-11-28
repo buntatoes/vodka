@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: Native WASAPI audio engine (EndpointRegistry, AudioSession, and AudioClient).
+// Native WASAPI audio engine (EndpointRegistry, AudioSession, and AudioClient).
 // Implements shared/exclusive stream initialization, buffer padding, render/capture buffer
 // acquire/release cycles, per-session volume/mute ramps, and event-driven readiness signals.
 // Octavia's Mandachord stays locked in phase across every PipeWire & ALSA audio endpoint.

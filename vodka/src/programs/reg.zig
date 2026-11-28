@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 7: Vodka native Windows PE64 reg.exe (replaces programs/reg/).
+// Vodka native Windows PE64 reg.exe.
 // Supports `reg add <KEY> /v <VAL> /d <DATA>`, `reg query <KEY> /v <VAL>`, and
 // `reg delete <KEY> /v <VAL>` talking live to vodkaserver through advapi32.dll.
 

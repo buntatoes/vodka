@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Vulkan Wayland WSI bridge (VK_KHR_win32_surface <-> VK_KHR_wayland_surface
+// Vulkan Wayland WSI bridge (VK_KHR_win32_surface <-> VK_KHR_wayland_surface
 // and Win32 external memory/semaphore/fence <-> Linux FD extension mapping).
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6/11: Vodka native Windows PE vulkan-1.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE vulkan-1.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
 // Exports full Vulkan 1.4 core, dynamic rendering, sync2, and WSI entry points; runtime ICD
 // dispatch is intercepted by libvodka_ntdll.so's vk_thunks Win64 <-> SysV bridge into host
 // libvulkan.so.1 + Vodka Wayland WSI.

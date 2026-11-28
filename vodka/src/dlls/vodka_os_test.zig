@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 2 live PE64 verification binary (vodka_os_test.exe).
+// Live PE64 verification binary (vodka_os_test.exe).
 // Exercises Win32 File I/O (Z:\tmp\...), HeapAlloc/HeapFree, VirtualAlloc/VirtualFree,
 // CreateThread (with per-thread TEB64), CreateEventA/SetEvent, and WaitForSingleObject.
 

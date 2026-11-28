@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 2: Vodka native Windows PE ntdll.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE ntdll.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
 // Clean-room Apache-2.0 implementation of NT runtime library (Rtl*, Nt*, Zw*, Tp*, Ldr*).
 
 const std = @import("std");
@@ -1277,7 +1277,7 @@ test "Vodka PE ntdll Rtl string, memory, status, and version exports" {
     try std.testing.expectEqual(@as(u32, 19045), ver.dwBuildNumber);
 }
 
-test "Vodka PE ntdll Phase 2 Heap, Sync, String, Path, VM, Event/Mutant/Sem, LoaderLock" {
+test "Vodka PE ntdll Heap, Sync, String, Path, VM, Event/Mutant/Sem, LoaderLock" {
     const h = RtlCreateHeap(0, null, 0, 0, null, null);
     try std.testing.expect(h != null);
     const p = RtlAllocateHeap(h, nt.HEAP_ZERO_MEMORY, 96);

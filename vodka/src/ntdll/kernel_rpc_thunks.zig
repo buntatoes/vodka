@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: Win64 kernel32/NT kernel RPC thunks backed by a lazily connected
+// Win64 kernel32/NT kernel RPC thunks backed by a lazily connected
 // AF_UNIX RpcClient talking live to vodkaserver's 10 NT kernel subsystems
 // (atoms, IOCP, jobs, named pipes, mailslots, clipboard, byte-range file locks).
 

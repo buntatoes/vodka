@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3/4: Vodka ntdll Unix boundary library (libvodka_ntdll.so) & PE loader/executor CLI.
+// Vodka ntdll Unix boundary library (libvodka_ntdll.so) & PE loader/executor CLI.
 // Exports vodka_main and vodka_unix_call_dispatcher; natively maps, relocates, resolves IATs,
 // and executes Windows PE64 executables directly through Vodka's Zig + inline-asm engine.
 
@@ -416,7 +416,7 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-test "import all Wave 3 vodka-ntdll subsystem unit tests" {
+test "import all vodka-ntdll subsystem unit tests" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(pe);
     std.testing.refAllDecls(virtual);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 3: Vodka native Windows PE ucrtbase.dll (x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE ucrtbase.dll (x86_64, i386, aarch64 Windows PE).
 // Clean-room Universal C Runtime (C11 / UCRT) backed by crt/crt_core.zig.
 
 const std = @import("std");
@@ -1038,7 +1038,7 @@ test "Vodka PE ucrtbase exports and _errno" {
     try std.testing.expectEqual(@as(c_int, 13), _errno().*);
 }
 
-test "Vodka PE ucrtbase Phase 3 UCRT-specific exports" {
+test "Vodka PE ucrtbase UCRT-specific exports" {
     try std.testing.expect(__acrt_iob_func(0) != null);
     try std.testing.expect(__acrt_iob_func(1) != null);
     try std.testing.expect(__acrt_iob_func(2) != null);

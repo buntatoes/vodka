@@ -119,7 +119,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(cli_exe);
 
-    // 4. vodka-install — Atomic build installer (replaces tools/install.c)
+    // 4. vodka-install — Atomic build installer
     const install_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/install/main.zig"),
         .target = host_target,
@@ -133,7 +133,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(install_exe);
 
-    // 5. vodka-proto — Wave 2 protocol compiler: server/protocol.def parser & Zig generator
+    // 5. vodka-proto — Protocol compiler: server/protocol.def parser & Zig generator
     const proto_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/server/protocol.zig"),
         .target = host_target,
@@ -169,7 +169,7 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
 
-    // 7. vodka-wayland — Wave 3 pure-Zig Wayland display driver & compositor engine
+    // 7. vodka-wayland — Pure-Zig Wayland display driver & compositor engine
     const wayland_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/wayland/main.zig"),
         .target = host_target,
@@ -184,7 +184,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(wayland_exe);
 
-    // 8. libvodkawayland.so — Wave 3 Wayland Unixlib shared library
+    // 8. libvodkawayland.so — Wayland Unixlib shared library
     const wayland_so_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/wayland/unixlib.zig"),
         .target = host_target,
@@ -201,7 +201,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(wayland_so);
 
-    // 9. libvodka_ntdll.so — Wave 3 ntdll Unix boundary shared library (PE loader, VM, TEB asm, syscalls)
+    // 9. libvodka_ntdll.so — ntdll Unix boundary shared library (PE loader, VM, TEB asm, syscalls)
     const ntdll_so_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/ntdll/main.zig"),
         .target = host_target,
@@ -230,7 +230,7 @@ pub fn build(b: *std.Build) void {
     );
     b.getInstallStep().dependOn(&inst_ntdll_unix.step);
 
-    // 9b. vodka-audio & libvodka_audio.so — Wave 11 native PipeWire + ALSA WASAPI audio engine
+    // 9b. vodka-audio & libvodka_audio.so — Native PipeWire + ALSA WASAPI audio engine
     const audio_exe_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/audio/main.zig"),
         .target = host_target,
@@ -259,7 +259,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(audio_so);
 
-    // 10. vodka-pe — Wave 3 Windows PE32/PE64 inspector & export resolver CLI
+    // 10. vodka-pe — Windows PE32/PE64 inspector & export resolver CLI
     const pe_cli_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/ntdll/main.zig"),
         .target = host_target,
@@ -398,7 +398,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "net", .src = "vodka/src/programs/net.zig", .libs = &.{ "kernel32", "advapi32" } },
             .{ .name = "conhost", .src = "vodka/src/programs/conhost.zig", .libs = &.{"kernel32"} },
             .{ .name = "wmic", .src = "vodka/src/programs/wmic.zig", .libs = &.{"kernel32"} },
-            // Complete programs/ wipeout (73 native PE64 programs)
+            // Extended system & utility suite (73 native PE64 programs)
             .{ .name = "powershell", .src = "vodka/src/programs/powershell.zig", .libs = &.{"kernel32"} },
             .{ .name = "cscript", .src = "vodka/src/programs/cscript.zig", .libs = &.{"kernel32"} },
             .{ .name = "wscript", .src = "vodka/src/programs/wscript.zig", .libs = &.{"kernel32"} },
@@ -522,7 +522,7 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&inst_wow64_exe.step);
     }
 
-    // 12. vodka-xftmpl — Track 4 Direct3D X template compiler (replaces tools/make_xftmpl.c)
+    // 12. vodka-xftmpl — Direct3D X template compiler
     const xftmpl_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/tools/xftmpl.zig"),
         .target = host_target,
@@ -564,7 +564,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(vodkaboot_exe);
 
-    // 15. vodka-sfnt2fon — Wave 7 pure-Zig SFNT to Windows NE .FON compiler (replaces tools/sfnt2fon/)
+    // 15. vodka-sfnt2fon — Pure-Zig SFNT to Windows NE .FON compiler
     const sfnt2fon_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/tools/sfnt2fon.zig"),
         .target = host_target,
@@ -578,9 +578,9 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(sfnt2fon_exe);
 
-    // 16-30. Pure-Zig Windows build, analysis, Unicode/NLS, debug, and CI toolchain (replaces tools/)
+    // 16-30. Pure-Zig Windows build, analysis, Unicode/NLS, debug, and CI toolchain
     const HostToolSpec = struct { name: []const u8, src: []const u8 };
-    const wave10_tools = [_]HostToolSpec{
+    const toolchain_tools = [_]HostToolSpec{
         .{ .name = "vodka-mc", .src = "vodka/src/tools/mc/main.zig" },
         .{ .name = "vodka-rc", .src = "vodka/src/tools/rc/main.zig" },
         .{ .name = "vodka-dump", .src = "vodka/src/tools/dump/main.zig" },
@@ -598,7 +598,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "vodka-ci", .src = "vodka/src/tools/ci/main.zig" },
     };
     var unicode_exe: ?*std.Build.Step.Compile = null;
-    for (wave10_tools) |tool| {
+    for (toolchain_tools) |tool| {
         const mod = b.createModule(.{
             .root_source_file = b.path(tool.src),
             .target = host_target,
@@ -616,7 +616,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // 13. Clean-room Windows .nls binary tables compiled directly by vodka-unicode (Phase 9)
+    // 13. Standalone Windows .nls binary tables compiled directly by vodka-unicode
     if (unicode_exe) |uexe| {
         const NlsSpec = struct { flag: []const u8, arg: ?[]const u8 = null, out: []const u8 };
         const nls_tables = [_]NlsSpec{
@@ -807,7 +807,7 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sfnt2fon_test_mod })).step);
 
-    const wave10_test_srcs = [_][]const u8{
+    const toolchain_test_srcs = [_][]const u8{
         "vodka/src/tools/mc/main.zig",
         "vodka/src/tools/rc/main.zig",
         "vodka/src/tools/dump/main.zig",
@@ -844,7 +844,7 @@ pub fn build(b: *std.Build) void {
         "vodka/src/wayland/cursor.zig",
         "vodka/src/wayland/surface_pool.zig",
     };
-    for (wave10_test_srcs) |src| {
+    for (toolchain_test_srcs) |src| {
         const mod = b.createModule(.{
             .root_source_file = b.path(src),
             .target = host_target,

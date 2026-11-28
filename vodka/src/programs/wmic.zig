@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 wmic.exe (WMI Command-Line Interface).
+// Vodka native Windows PE64 wmic.exe (WMI Command-Line Interface).
 // Supports:
 //   os get ..., cpu get ..., computersystem get ..., bios get ...,
 //   logicaldisk get ..., process list, path Win32_VideoController get ...,

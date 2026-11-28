@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 8 Final DLLs Wipeout verification binary (vodka_phase8_final_dll_test.exe).
+// Live PE64 Enterprise, System Services & 16-Bit/VxD verification binary (vodka_phase8_final_dll_test.exe).
 // Exercises Enterprise (odbc32, mscoree, winscard), System Services (powrprof, rstrtmgr, pdh, wtsapi32),
 // and 16-bit/VxD (w32skrnl, vdmdbg, vwin32.vxd) modules live under libvodka_ntdll.so.
 
@@ -29,7 +29,7 @@ fn fail(code: u32, msg: []const u8) noreturn {
 }
 
 pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
-    // 1. Phase 8A: odbc32 + mscoree + winscard + ctl3d32
+    // 1. Enterprise/ODBC/SmartCard: odbc32 + mscoree + winscard + ctl3d32
     const odbc = LoadLibraryA("odbc32.dll");
     if (odbc == 0) fail(1, "load odbc32.dll");
     const pSqlAlloc = GetProcAddress(odbc, "SQLAllocHandle") orelse fail(2, "SQLAllocHandle");
@@ -58,7 +58,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     if (scEstFn(0, null, null, &sctx) != 0 or sctx == 0) fail(12, "SCardEstablishContext");
     if (scRelFn(sctx) != 0) fail(13, "SCardReleaseContext");
 
-    // 2. Phase 8B: powrprof + rstrtmgr + pdh + wtsapi32
+    // 2. System Services/Power/PDH: powrprof + rstrtmgr + pdh + wtsapi32
     const powr = LoadLibraryA("powrprof.dll");
     if (powr == 0) fail(14, "load powrprof.dll");
     const pPwrRole = GetProcAddress(powr, "PowerDeterminePlatformRole") orelse fail(15, "PowerDeterminePlatformRole");
@@ -92,7 +92,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     const wtsSessFn: *const fn () callconv(.winapi) u32 = @ptrCast(@alignCast(pWtsSess));
     if (wtsSessFn() == 0xFFFFFFFF) fail(29, "WTSGetActiveConsoleSessionId");
 
-    // 3. Phase 8C: w32skrnl + vdmdbg + krnl386.exe16 + vwin32.vxd
+    // 3. 16-bit/VDM/VxD: w32skrnl + vdmdbg + krnl386.exe16 + vwin32.vxd
     const w32s = LoadLibraryA("w32skrnl.dll");
     if (w32s == 0) fail(30, "load w32skrnl.dll");
     if (GetProcAddress(w32s, "GetWin32sInfo") == null) fail(31, "GetWin32sInfo");

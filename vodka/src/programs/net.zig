@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 net.exe.
+// Vodka native Windows PE64 net.exe.
 // Windows network & system administration CLI supporting:
 //   start, stop, user, localgroup, use, view, share, config, accounts, time, help.
 

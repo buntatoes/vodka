@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 7: Desktop, Crypto, COM, Shell, and PSAPI Unix boundary thunks
+// Desktop, Crypto, COM, Shell, and PSAPI Unix boundary thunks
 // (bcrypt.dll -> getrandom, ole32.dll -> CoTaskMem/CoCreateGuid, shell32.dll -> SHGetFolderPath,
 // psapi.dll -> process memory info).
 

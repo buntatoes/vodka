@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 5 live PE64 verification binary (vodka_reg_test.exe).
+// Live PE64 verification binary (vodka_reg_test.exe).
 // Exercises advapi32.dll Registry APIs (RegCreateKeyExA, RegSetValueExA, RegQueryValueExA,
 // RegFlushKey, RegDeleteValueA, RegCloseKey, GetUserNameA) over live vodkaserver AF_UNIX RPC.
 

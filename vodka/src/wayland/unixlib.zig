@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Vodka Wayland Unixlib shared-library entry point (libvodkawayland.so).
+// Vodka Wayland Unixlib shared-library entry point (libvodkawayland.so).
 // Exports vodka_unix_call_funcs and vodka_unix_call_wow64_funcs (init, read_events, init_clipboard).
 
 const std = @import("std");

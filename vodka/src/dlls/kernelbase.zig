@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 2: Vodka native Windows PE kernelbase.dll (x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE kernelbase.dll (x86_64, i386, aarch64 Windows PE).
 // Clean-room Apache-2.0 Win32 base API backed by core/nt_core.zig and base_impl.zig.
 
 const std = @import("std");
@@ -729,7 +729,7 @@ test "Vodka PE kernelbase UTF-8 <-> UTF-16LE codecs and Win32 string APIs" {
     try std.testing.expectEqual(@as(base.DWORD, (19045 << 16) | 10), GetVersion());
 }
 
-test "Vodka PE kernelbase Phase 2 Heap, Sync, NLS, Atoms, Env, QPC, PointerEncoding" {
+test "Vodka PE kernelbase Heap, Sync, NLS, Atoms, Env, QPC, PointerEncoding" {
     const mem = HeapAlloc(GetProcessHeap(), nt.HEAP_ZERO_MEMORY, 128);
     try std.testing.expect(mem != null);
     try std.testing.expectEqual(@as(SIZE_T, 128), HeapSize(GetProcessHeap(), 0, mem));

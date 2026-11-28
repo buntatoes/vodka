@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Live PE64 verification binary (vodka_dxgi_d3d11_test.exe).
+// Live PE64 verification binary (vodka_dxgi_d3d11_test.exe).
 // Exercises live DXGI-over-Vulkan adapter enumeration, D3D11 device creation,
 // GDI32 DIB raster BitBlt/SetPixel/GetPixel, and MSVCRT qsort/strtod via
 // LoadLibraryA + GetProcAddress.

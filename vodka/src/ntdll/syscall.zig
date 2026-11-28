@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Vodka ntdll Unix syscall dispatcher and core NT runtime syscalls
+// Vodka ntdll Unix syscall dispatcher and core NT runtime syscalls
 // (NtQuerySystemTime, NtQueryPerformanceCounter, NtDelayExecution, virtual memory).
 
 const std = @import("std");

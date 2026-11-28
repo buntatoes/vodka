@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: Dynamic PipeWire audio backend (dlopen("libpipewire-0.3.so.0")).
+// Dynamic PipeWire audio backend (dlopen("libpipewire-0.3.so.0")).
 // Probes PipeWire runtime library & daemon socket, manages pw_thread_loop lifecycle when
 // available, and provides seamless software sink fallback in headless/sandbox environments.
 

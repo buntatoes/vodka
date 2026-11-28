@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 3 live PE64 GUI verification binary (vodka_gui_smoke.exe).
+// Live PE64 GUI verification binary (vodka_gui_smoke.exe).
 // Registers a Win32 window class, creates a 640x400 window backed by libvodkawayland.so,
 // paints via BeginPaint / FillRect / EndPaint, pumps messages, and exits cleanly.
 

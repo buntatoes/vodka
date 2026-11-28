@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6: Vodka native Windows PE64 sort.exe (replaces programs/sort/).
+// Vodka native Windows PE64 sort.exe.
 // Reads lines from a file or stdin, sorts lexicographically, and writes to stdout.
 
 const std = @import("std");

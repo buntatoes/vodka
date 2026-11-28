@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 8: Vodka native Windows PE64 setx.exe (replaces programs/setx/).
+// Vodka native Windows PE64 setx.exe.
 // Persists environment variables to HKCU\Environment via advapi32.dll -> vodkaserver RPC.
 
 const std = @import("std");

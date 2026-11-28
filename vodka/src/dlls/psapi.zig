@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 7: Vodka native Windows PE psapi.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE psapi.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
 // Replaces legacy dlls/psapi/.
 
 const std = @import("std");

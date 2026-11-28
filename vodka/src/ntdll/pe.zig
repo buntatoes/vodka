@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Clean-room Windows PE32 / PE32+ (PE64) image parser, base relocator,
+// Windows PE32 / PE32+ (PE64) image parser, base relocator,
 // and Export Directory symbol resolver for Vodka's ntdll Unix boundary.
 
 const std = @import("std");

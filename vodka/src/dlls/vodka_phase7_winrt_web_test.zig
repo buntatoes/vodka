@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 7 WinRT/UWP, Web/XML/Scripting & Gaming/AMD/MF/TTS/Fonts
+// Live PE64 WinRT/UWP, Web/XML/Scripting & Gaming/AMD/MF/TTS/Fonts
 // verification binary (vodka_phase7_winrt_web_test.exe).
 
 const std = @import("std");
@@ -28,7 +28,7 @@ fn fail(code: u32, msg: []const u8) noreturn {
 }
 
 pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
-    // 1. Phase 7A: wintypes.dll + gameinput.dll + uiautomationcore.dll + windows.gaming.input.dll
+    // 1. WinRT/UWP: wintypes.dll + gameinput.dll + uiautomationcore.dll + windows.gaming.input.dll
     const wintypes = LoadLibraryA("wintypes.dll");
     if (wintypes == 0) fail(1, "load wintypes.dll");
     const pRoIsApi = GetProcAddress(wintypes, "RoIsApiContractPresent") orelse fail(2, "RoIsApiContractPresent");
@@ -54,7 +54,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     if (wgi == 0) fail(9, "load windows.gaming.input.dll");
     if (GetProcAddress(wgi, "DllGetActivationFactory") == null) fail(10, "windows.gaming.input DllGetActivationFactory");
 
-    // 2. Phase 7B: xmllite.dll + iertutil.dll + msxml6.dll + jscript.dll
+    // 2. XML/Web/Scripting: xmllite.dll + iertutil.dll + msxml6.dll + jscript.dll
     const xmllite = LoadLibraryA("xmllite.dll");
     if (xmllite == 0) fail(11, "load xmllite.dll");
     const pCreateXmlReader = GetProcAddress(xmllite, "CreateXmlReader") orelse fail(12, "CreateXmlReader");
@@ -79,7 +79,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
     if (jscript == 0) fail(19, "load jscript.dll");
     if (GetProcAddress(jscript, "DllGetClassObject") == null) fail(20, "jscript DllGetClassObject");
 
-    // 3. Phase 7C: amd_ags_x64.dll + dxcore.dll + rtworkq.dll + magnification.dll + cards.dll
+    // 3. Extended Gaming/Display: amd_ags_x64.dll + dxcore.dll + rtworkq.dll + magnification.dll + cards.dll
     const ags = LoadLibraryA("amd_ags_x64.dll");
     if (ags == 0) fail(21, "load amd_ags_x64.dll");
     const pAgsVer = GetProcAddress(ags, "agsGetVersionNumber") orelse fail(22, "agsGetVersionNumber");

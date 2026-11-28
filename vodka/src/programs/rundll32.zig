@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 rundll32.exe.
+// Vodka native Windows PE64 rundll32.exe.
 // Parses `<dll>,<entrypoint> [cmdline]` (handling quotes and spaces), loads DLL via
 // LoadLibraryA, resolves `<entrypoint>`, `<entrypoint>W`, or `<entrypoint>A` via
 // GetProcAddress, and invokes `void EntryPoint(HWND, HINSTANCE, LPSTR/LPWSTR, int)`.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 10: Clean-room C11 CRT engine (snprintf formatter, strtol/strtoul/strtod,
+// C11 CRT engine (snprintf formatter, strtol/strtoul/strtod,
 // qsort/bsearch, strstr/memchr/strtok_r, and IEEE-754 math routines).
 
 const std = @import("std");

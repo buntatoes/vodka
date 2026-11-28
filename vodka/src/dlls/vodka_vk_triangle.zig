@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 10 live PE64 Vulkan SPIR-V Graphics Triangle Render binary (vodka_vk_triangle.exe).
+// Live PE64 Vulkan SPIR-V Graphics Triangle Render binary (vodka_vk_triangle.exe).
 // Compiles real SPIR-V vertex + fragment shaders, creates a 64x64 RGBA8 VkImage + VkImageView +
 // VkRenderPass + VkFramebuffer + VkGraphicsPipeline, clears to dark blue (0, 0, 128, 255),
 // draws a coral-red triangle (255, 64, 32, 255) on the live host Vulkan GPU,

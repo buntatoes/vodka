@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 certutil.exe.
+// Vodka native Windows PE64 certutil.exe.
 // Pure-Zig implementation supporting:
 //   certutil -hashfile <file> [SHA256|SHA1|MD5]
 //   certutil -encode <in> <out>

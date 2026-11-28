@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: Lock-free SPSC audio PCM ring buffer, sample format conversion (i16/i24/i32/f32),
+// Lock-free SPSC audio PCM ring buffer, sample format conversion (i16/i24/i32/f32),
 // multi-channel mixer (mono/stereo/5.1), and soft-clipping gain/mute ramp processor.
 // Keeps Binks' Sake streaming smoothly at 48 kHz without a single underrun.
 

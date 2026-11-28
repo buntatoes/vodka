@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: C-ABI shared library exports for libvodka_audio.so.
+// C-ABI shared library exports for libvodka_audio.so.
 // Bridges PipeWire, ALSA, and WASAPI ring-buffered streams to Vodka's ntdll/audio runtime.
 
 const std = @import("std");

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 4 Graphics/DirectX/OpenGL/OpenCL/2D/Imaging verification binary.
-// Dynamically loads Phase 4 clean-room PE64 DLLs via LoadLibraryA + GetProcAddress
+// Live PE64 Graphics/DirectX/OpenGL/OpenCL/2D/Imaging verification binary.
+// Dynamically loads Graphics/DirectX/OpenGL/OpenCL/2D/Imaging PE64 DLLs via LoadLibraryA + GetProcAddress
 // under vodka64-preloader -> vodka64 -> libvodka_ntdll.so and validates live behavior.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 2 NT & Win32 Base Core clean-room runtime engine.
+// NT & Win32 Base Core runtime engine.
 // Shared across ntdll.dll, kernelbase.dll, and kernel32.dll with zero libc / OS syscall deps.
 // Portable across x86_64-windows-gnu, x86-windows-gnu, aarch64-windows-gnu, and host zig test.
 

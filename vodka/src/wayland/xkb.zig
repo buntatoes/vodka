@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Pure-Zig Linux evdev scancode -> Win32 Virtual-Key (VK_*) -> UTF-16
+// Pure-Zig Linux evdev scancode -> Win32 Virtual-Key (VK_*) -> UTF-16
 // character translator. Full US QWERTY layout with Shift/Ctrl/Alt/CapsLock/NumLock
 // modifier tracking, dead-key accent composition, and repeat-rate state.
 

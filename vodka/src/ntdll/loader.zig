@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 1: Vodka recursive PE64 DLL loader, module table (PEB.Ldr), DllMain invoker,
+// Vodka recursive PE64 DLL loader, module table (PEB.Ldr), DllMain invoker,
 // and dynamic LoadLibraryA/W + GetModuleHandleA/W + GetProcAddress resolver.
 
 const std = @import("std");
@@ -49,6 +49,87 @@ pub const LoadedModule = struct {
     is_dll: bool,
     initialized: bool = false,
 };
+
+pub const DllOverrideMode = enum {
+    default,
+    disabled,
+    native_only,
+    native_then_builtin,
+    builtin_only,
+    builtin_then_native,
+};
+
+fn normalizeDllNameForOverride(name: []const u8) []const u8 {
+    var trimmed = std.mem.trim(u8, name, " \t");
+    if (std.mem.lastIndexOfAny(u8, trimmed, "/\\")) |sep| {
+        trimmed = trimmed[sep + 1 ..];
+    }
+    if (trimmed.len >= 4 and asciiEqlIgnoreCase(trimmed[trimmed.len - 4 ..], ".dll")) {
+        trimmed = trimmed[0 .. trimmed.len - 4];
+    }
+    return trimmed;
+}
+
+fn parseOverrideModeValue(mode_raw: []const u8) ?DllOverrideMode {
+    const trimmed = std.mem.trim(u8, mode_raw, " \t");
+    if (trimmed.len == 0) return .disabled;
+
+    if (std.mem.indexOfScalar(u8, trimmed, ',')) |comma| {
+        const first = std.mem.trim(u8, trimmed[0..comma], " \t");
+        const rest = std.mem.trim(u8, trimmed[comma + 1 ..], " \t");
+        if (std.mem.indexOfScalar(u8, rest, ',') != null) return null;
+        const first_n = asciiEqlIgnoreCase(first, "n") or asciiEqlIgnoreCase(first, "native");
+        const first_b = asciiEqlIgnoreCase(first, "b") or asciiEqlIgnoreCase(first, "builtin");
+        const first_d = asciiEqlIgnoreCase(first, "d") or asciiEqlIgnoreCase(first, "disabled");
+        const second_n = asciiEqlIgnoreCase(rest, "n") or asciiEqlIgnoreCase(rest, "native");
+        const second_b = asciiEqlIgnoreCase(rest, "b") or asciiEqlIgnoreCase(rest, "builtin");
+        const second_d = asciiEqlIgnoreCase(rest, "d") or asciiEqlIgnoreCase(rest, "disabled");
+        if (first_n and second_b) return .native_then_builtin;
+        if (first_b and second_n) return .builtin_then_native;
+        if (first_n and second_d) return .native_only;
+        if (first_b and second_d) return .builtin_only;
+        if (first_d and (second_n or second_b or second_d)) return .disabled;
+        return null;
+    }
+
+    if (asciiEqlIgnoreCase(trimmed, "d") or asciiEqlIgnoreCase(trimmed, "disabled")) return .disabled;
+    if (asciiEqlIgnoreCase(trimmed, "n") or asciiEqlIgnoreCase(trimmed, "native")) return .native_only;
+    if (asciiEqlIgnoreCase(trimmed, "b") or asciiEqlIgnoreCase(trimmed, "builtin")) return .builtin_only;
+    return null;
+}
+
+pub fn parseDllOverrideMode(rules_raw: []const u8, dll_name: []const u8) DllOverrideMode {
+    const target_base = normalizeDllNameForOverride(dll_name);
+    if (target_base.len == 0) return .default;
+
+    var exact_match: ?DllOverrideMode = null;
+    var wildcard_match: ?DllOverrideMode = null;
+
+    var rules = std.mem.tokenizeScalar(u8, rules_raw, ';');
+    while (rules.next()) |rule| {
+        const eq = std.mem.indexOfScalar(u8, rule, '=') orelse continue;
+        const names_part = rule[0..eq];
+        const parsed_mode = parseOverrideModeValue(rule[eq + 1 ..]) orelse continue;
+
+        var names = std.mem.tokenizeScalar(u8, names_part, ',');
+        while (names.next()) |n_raw| {
+            const n_base = normalizeDllNameForOverride(n_raw);
+            if (n_base.len == 0) continue;
+            if (std.mem.eql(u8, n_base, "*")) {
+                wildcard_match = parsed_mode;
+            } else if (asciiEqlIgnoreCase(n_base, target_base)) {
+                exact_match = parsed_mode;
+            }
+        }
+    }
+
+    return exact_match orelse wildcard_match orelse .default;
+}
+
+pub fn getDllOverrideMode(dll_name: []const u8) DllOverrideMode {
+    const env_c = getenv("VODKADLLOVERRIDES") orelse getenv("PROTON_DLL_OVERRIDES") orelse return .default;
+    return parseDllOverrideMode(std.mem.span(env_c), dll_name);
+}
 
 pub const GuiResolverFn = *const fn (func_name: []const u8) ?usize;
 
@@ -275,8 +356,10 @@ pub const ModuleLoader = struct {
     }
 
     pub fn findLoaded(self: *const ModuleLoader, name: []const u8) ?*const LoadedModule {
+        const target = normalizeDllNameForOverride(name);
         for (self.modules.items) |*m| {
             if (asciiEqlIgnoreCase(m.name, name)) return m;
+            if (m.is_dll and target.len > 0 and asciiEqlIgnoreCase(normalizeDllNameForOverride(m.name), target)) return m;
         }
         return null;
     }
@@ -288,67 +371,72 @@ pub const ModuleLoader = struct {
         return null;
     }
 
-    pub fn getProcAddress(self: *const ModuleLoader, base: usize, proc_name: []const u8) ?usize {
-        if (resolveLoaderThunk(proc_name)) |addr| return addr;
-        if (reg_thunks.resolveRegThunk(proc_name)) |addr| return addr;
-        if (vk_thunks.resolveVkThunk(proc_name)) |addr| return addr;
-        if (net_input_thunks.resolveNetInputThunk(proc_name)) |addr| return addr;
-        if (desktop_thunks.resolveDesktopThunk(proc_name)) |addr| return addr;
-        if (audio_thunks.resolveAudioThunk(proc_name)) |addr| return addr;
-        if (kernel_rpc_thunks.resolveKernelRpcThunk(proc_name)) |addr| return addr;
-        if (proc_thunks.resolveProcThunk(proc_name)) |addr| return addr;
+    fn resolveBuiltinThunk(func_name: []const u8) ?usize {
+        if (resolveLoaderThunk(func_name)) |addr| return addr;
+        if (reg_thunks.resolveRegThunk(func_name)) |addr| return addr;
+        if (vk_thunks.resolveVkThunk(func_name)) |addr| return addr;
+        if (net_input_thunks.resolveNetInputThunk(func_name)) |addr| return addr;
+        if (desktop_thunks.resolveDesktopThunk(func_name)) |addr| return addr;
+        if (audio_thunks.resolveAudioThunk(func_name)) |addr| return addr;
+        if (kernel_rpc_thunks.resolveKernelRpcThunk(func_name)) |addr| return addr;
+        if (proc_thunks.resolveProcThunk(func_name)) |addr| return addr;
         if (g_gui_resolver) |r| {
-            if (r(proc_name)) |addr| return addr;
+            if (r(func_name)) |addr| return addr;
         }
-        if (dxgi_crt_thunks.resolveDxgiCrtThunk(proc_name)) |addr| return addr;
-        if (seh.resolveSehThunk(proc_name)) |addr| return addr;
-        if (win32_deep_thunks.resolveDeepWin32Thunk(proc_name)) |addr| return addr;
-        if (crt_win32_thunks.resolveCrtWin32Thunk(proc_name)) |addr| return addr;
-        if (os_thunks.resolveOsThunk(proc_name)) |addr| return addr;
-        if (self.findByBase(base)) |mod| {
-            const mapped: []const u8 = @as([*]const u8, @ptrFromInt(mod.base))[0..mod.size];
-            if (pe.resolveExport(mapped, &mod.info, proc_name) catch null) |res| {
-                switch (res) {
-                    .rva => |rva| return mod.base + rva,
-                    .forwarder => |fwd| {
-                        if (std.mem.indexOfScalar(u8, fwd, '.')) |dot| {
-                            const tgt_dll = fwd[0..dot];
-                            const tgt_sym = fwd[dot + 1 ..];
-                            if (@constCast(self).resolveSingleImport(tgt_dll, tgt_sym)) |addr| return addr else |_| {}
-                        }
-                    },
-                }
+        if (dxgi_crt_thunks.resolveDxgiCrtThunk(func_name)) |addr| return addr;
+        if (seh.resolveSehThunk(func_name)) |addr| return addr;
+        if (win32_deep_thunks.resolveDeepWin32Thunk(func_name)) |addr| return addr;
+        if (crt_win32_thunks.resolveCrtWin32Thunk(func_name)) |addr| return addr;
+        if (os_thunks.resolveOsThunk(func_name)) |addr| return addr;
+        return null;
+    }
+
+    fn resolveModuleExport(self: *ModuleLoader, mod: *const LoadedModule, proc_name: []const u8) ?usize {
+        const mapped: []const u8 = @as([*]const u8, @ptrFromInt(mod.base))[0..mod.size];
+        if (pe.resolveExport(mapped, &mod.info, proc_name) catch null) |res| {
+            switch (res) {
+                .rva => |rva| return mod.base + rva,
+                .forwarder => |fwd| {
+                    if (std.mem.indexOfScalar(u8, fwd, '.')) |dot| {
+                        const tgt_dll = fwd[0..dot];
+                        const tgt_sym = fwd[dot + 1 ..];
+                        if (self.resolveSingleImport(tgt_dll, tgt_sym)) |addr| return addr else |_| {}
+                    }
+                },
             }
         }
         return null;
     }
 
-    fn isDllDisabledByOverride(dll_name: []const u8) bool {
-        const env_c = getenv("VODKADLLOVERRIDES") orelse return false;
-        const raw = std.mem.span(env_c);
-        const base = if (std.mem.endsWith(u8, dll_name, ".dll") or std.mem.endsWith(u8, dll_name, ".DLL"))
-            dll_name[0 .. dll_name.len - 4]
-        else
-            dll_name;
+    fn resolveNativeImport(self: *ModuleLoader, effective_dll: []const u8, func_name: []const u8) ?usize {
+        if (self.loadDllByName(effective_dll)) |mod| {
+            return self.resolveModuleExport(mod, func_name);
+        } else |_| {}
+        return null;
+    }
 
-        var rules = std.mem.tokenizeScalar(u8, raw, ';');
-        while (rules.next()) |rule| {
-            const eq = std.mem.indexOfScalar(u8, rule, '=') orelse continue;
-            const names_part = rule[0..eq];
-            const mode = std.mem.trim(u8, rule[eq + 1 ..], " \t");
-            var names = std.mem.tokenizeScalar(u8, names_part, ',');
-            while (names.next()) |n_raw| {
-                const n = std.mem.trim(u8, n_raw, " \t");
-                const n_base = if (std.mem.endsWith(u8, n, ".dll") or std.mem.endsWith(u8, n, ".DLL"))
-                    n[0 .. n.len - 4]
-                else
-                    n;
-                if (asciiEqlIgnoreCase(n_base, base)) {
-                    return mode.len == 0 or std.mem.eql(u8, mode, "d") or std.mem.eql(u8, mode, "disabled");
-                }
+    pub fn getProcAddress(self: *const ModuleLoader, base: usize, proc_name: []const u8) ?usize {
+        if (self.findByBase(base)) |mod| {
+            const mode = getDllOverrideMode(mod.name);
+            switch (mode) {
+                .disabled => return null,
+                .native_only => return @constCast(self).resolveModuleExport(mod, proc_name),
+                .native_then_builtin => {
+                    if (@constCast(self).resolveModuleExport(mod, proc_name)) |addr| return addr;
+                    return resolveBuiltinThunk(proc_name);
+                },
+                .builtin_only => return resolveBuiltinThunk(proc_name),
+                .default, .builtin_then_native => {
+                    if (resolveBuiltinThunk(proc_name)) |addr| return addr;
+                    return @constCast(self).resolveModuleExport(mod, proc_name);
+                },
             }
         }
-        return false;
+        return resolveBuiltinThunk(proc_name);
+    }
+
+    fn isDllDisabledByOverride(dll_name: []const u8) bool {
+        return getDllOverrideMode(dll_name) == .disabled;
     }
 
     fn tryLoadFromDir(self: *const ModuleLoader, dir: []const u8, orig: []const u8, lower: []const u8) ?[]u8 {
@@ -383,18 +471,12 @@ pub const ModuleLoader = struct {
         for (0..lower_len) |i| lower_buf[i] = std.ascii.toLower(dll_name[i]);
         const lower = lower_buf[0..lower_len];
 
-        for (self.search_dirs.items) |dir| {
-            if (self.tryLoadFromDir(dir, dll_name, lower)) |bytes| return bytes;
+        // 1. Application directory (first search_dir) takes highest precedence, matching Windows loader rules.
+        if (self.search_dirs.items.len > 0) {
+            if (self.tryLoadFromDir(self.search_dirs.items[0], dll_name, lower)) |bytes| return bytes;
         }
 
-        if (getenv("VODKAPREFIX")) |pfx_c| {
-            const sys32 = std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{std.mem.span(pfx_c)}) catch null;
-            if (sys32) |d| {
-                defer self.allocator.free(d);
-                if (self.tryLoadFromDir(d, dll_name, lower)) |bytes| return bytes;
-            }
-        }
-
+        // 2. Explicit VODKADLLPATH overrides (e.g. external graphics DLLs like Bitters) precede runtime fallback dirs.
         if (getenv("VODKADLLPATH")) |env_c| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(env_c), ':');
             while (it.next()) |dir| {
@@ -404,6 +486,21 @@ pub const ModuleLoader = struct {
                     if (self.tryLoadFromDir(sd, dll_name, lower)) |bytes| return bytes;
                 }
                 if (self.tryLoadFromDir(dir, dll_name, lower)) |bytes| return bytes;
+            }
+        }
+
+        // 3. Remaining runtime search directories (Vodka builtin PE DLLs).
+        if (self.search_dirs.items.len > 1) {
+            for (self.search_dirs.items[1..]) |dir| {
+                if (self.tryLoadFromDir(dir, dll_name, lower)) |bytes| return bytes;
+            }
+        }
+
+        if (getenv("VODKAPREFIX")) |pfx_c| {
+            const sys32 = std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{std.mem.span(pfx_c)}) catch null;
+            if (sys32) |d| {
+                defer self.allocator.free(d);
+                if (self.tryLoadFromDir(d, dll_name, lower)) |bytes| return bytes;
             }
         }
         return null;
@@ -420,6 +517,7 @@ pub const LoadError = pe.PeError || error{
 };
 
     pub fn loadDllByName(self: *ModuleLoader, dll_name: []const u8) LoadError!*const LoadedModule {
+        if (getDllOverrideMode(dll_name) == .disabled) return error.DllNotFound;
         if (self.findLoaded(dll_name)) |existing| return existing;
 
         const raw = self.locateDllBytes(dll_name) orelse return error.DllNotFound;
@@ -486,25 +584,10 @@ pub const LoadError = pe.PeError || error{
     }
 
     fn resolveSingleImport(self: *ModuleLoader, dll_name: []const u8, func_name: []const u8) !usize {
-        // 1. Dynamic loader, Registry RPC, Vulkan ICD, Net/Input, Process, and Unix/GUI bridge thunks always have native authority.
-        if (resolveLoaderThunk(func_name)) |addr| return addr;
-        if (reg_thunks.resolveRegThunk(func_name)) |addr| return addr;
-        if (vk_thunks.resolveVkThunk(func_name)) |addr| return addr;
-        if (net_input_thunks.resolveNetInputThunk(func_name)) |addr| return addr;
-        if (desktop_thunks.resolveDesktopThunk(func_name)) |addr| return addr;
-        if (audio_thunks.resolveAudioThunk(func_name)) |addr| return addr;
-        if (kernel_rpc_thunks.resolveKernelRpcThunk(func_name)) |addr| return addr;
-        if (proc_thunks.resolveProcThunk(func_name)) |addr| return addr;
-        if (g_gui_resolver) |resolver| {
-            if (resolver(func_name)) |addr| return addr;
-        }
-        if (dxgi_crt_thunks.resolveDxgiCrtThunk(func_name)) |addr| return addr;
-        if (seh.resolveSehThunk(func_name)) |addr| return addr;
-        if (win32_deep_thunks.resolveDeepWin32Thunk(func_name)) |addr| return addr;
-        if (crt_win32_thunks.resolveCrtWin32Thunk(func_name)) |addr| return addr;
-        if (os_thunks.resolveOsThunk(func_name)) |addr| return addr;
+        const mode = getDllOverrideMode(dll_name);
+        if (mode == .disabled) return error.UnresolvedImport;
 
-        // 2. Map Windows API-set forwarder DLL names to their backing Vodka PE64 DLLs.
+        // Map Windows API-set forwarder DLL names to their backing Vodka PE64 DLLs.
         const effective_dll: []const u8 = if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-crt-"))
             "ucrtbase.dll"
         else if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-"))
@@ -514,24 +597,27 @@ pub const LoadError = pe.PeError || error{
         else
             dll_name;
 
-        // 3. Fall back to cross-compiled Vodka PE64 DLL export (with recursive PE forwarder support) when present on disk!
-        if (self.loadDllByName(effective_dll)) |mod| {
-            const mapped: []const u8 = @as([*]const u8, @ptrFromInt(mod.base))[0..mod.size];
-            if (pe.resolveExport(mapped, &mod.info, func_name) catch null) |res| {
-                switch (res) {
-                    .rva => |rva| return mod.base + rva,
-                    .forwarder => |fwd| {
-                        if (std.mem.indexOfScalar(u8, fwd, '.')) |dot| {
-                            const tgt_dll = fwd[0..dot];
-                            const tgt_sym = fwd[dot + 1 ..];
-                            return self.resolveSingleImport(tgt_dll, tgt_sym);
-                        }
-                    },
-                }
-            }
-        } else |_| {}
-
-        return error.UnresolvedImport;
+        switch (mode) {
+            .disabled => return error.UnresolvedImport,
+            .native_only => {
+                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .native_then_builtin => {
+                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                if (resolveBuiltinThunk(func_name)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .builtin_only => {
+                if (resolveBuiltinThunk(func_name)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .default, .builtin_then_native => {
+                if (resolveBuiltinThunk(func_name)) |addr| return addr;
+                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+        }
     }
 
     fn resolveImageImports(self: *ModuleLoader, mapped: []u8, info: *const pe.PeImageInfo) !void {
@@ -580,4 +666,60 @@ test "ModuleLoader resolves loader thunks and case-insensitive names" {
     try std.testing.expect(resolveLoaderThunk("LoadLibraryA") != null);
     try std.testing.expect(resolveLoaderThunk("GetProcAddress") != null);
     try std.testing.expect(asciiEqlIgnoreCase("KERNEL32.DLL", "kernel32.dll"));
+}
+
+test "parseDllOverrideMode parses all override modes and forms" {
+    try std.testing.expectEqual(DllOverrideMode.default, parseDllOverrideMode("", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.default, parseDllOverrideMode("d3d11=n", "dxgi.dll"));
+
+    try std.testing.expectEqual(DllOverrideMode.disabled, parseDllOverrideMode("dxgi=", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.disabled, parseDllOverrideMode("dxgi=d", "dxgi"));
+    try std.testing.expectEqual(DllOverrideMode.disabled, parseDllOverrideMode("dxgi=disabled", "DXGI.DLL"));
+
+    try std.testing.expectEqual(DllOverrideMode.native_only, parseDllOverrideMode("dxgi=n", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.native_only, parseDllOverrideMode("dxgi=native", "dxgi"));
+
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode("dxgi=n,b", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode("dxgi=native,builtin", "dxgi"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode("dxgi = N , Builtin ", "DXGI.dll"));
+
+    try std.testing.expectEqual(DllOverrideMode.builtin_only, parseDllOverrideMode("dxgi=b", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.builtin_only, parseDllOverrideMode("dxgi=builtin", "dxgi"));
+
+    try std.testing.expectEqual(DllOverrideMode.builtin_then_native, parseDllOverrideMode("dxgi=b,n", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.builtin_then_native, parseDllOverrideMode("dxgi=builtin,native", "dxgi"));
+}
+
+test "parseDllOverrideMode handles comma lists, .dll stripping, case-insensitivity, paths" {
+    const rules = "dxgi,d3d11.dll,D3D10CORE.DLL,d3d9,d3d8,d3d12=n,b;kernel32=b";
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "dxgi"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "DXGI.DLL"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "d3d11"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "d3d10core.dll"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "D3D9.Dll"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "d3d8.dll"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode(rules, "C:\\Windows\\System32\\d3d12.dll"));
+    try std.testing.expectEqual(DllOverrideMode.builtin_only, parseDllOverrideMode(rules, "kernel32.dll"));
+    try std.testing.expectEqual(DllOverrideMode.default, parseDllOverrideMode(rules, "user32.dll"));
+}
+
+test "parseDllOverrideMode wildcard precedence and last-rule-wins" {
+    // Wildcard applies to unmatched DLLs; exact match always beats wildcard regardless of order.
+    try std.testing.expectEqual(DllOverrideMode.native_only, parseDllOverrideMode("*=b;dxgi=n", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.builtin_only, parseDllOverrideMode("*=b;dxgi=n", "d3d11.dll"));
+
+    try std.testing.expectEqual(DllOverrideMode.native_only, parseDllOverrideMode("dxgi=n;*=b", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.builtin_only, parseDllOverrideMode("dxgi=n;*=b", "d3d11.dll"));
+
+    // Last matching exact rule wins.
+    try std.testing.expectEqual(DllOverrideMode.native_only, parseDllOverrideMode("dxgi=b;dxgi.dll=n", "dxgi"));
+    try std.testing.expectEqual(DllOverrideMode.disabled, parseDllOverrideMode("dxgi,d3d11=n,b;d3d11=d", "d3d11.dll"));
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode("dxgi,d3d11=n,b;d3d11=d", "dxgi.dll"));
+
+    // Last matching wildcard wins.
+    try std.testing.expectEqual(DllOverrideMode.native_then_builtin, parseDllOverrideMode("*=b;*=n,b", "d3d11.dll"));
+
+    // Malformed entries are ignored without clobbering valid matches.
+    try std.testing.expectEqual(DllOverrideMode.native_only, parseDllOverrideMode("dxgi=n;broken_rule;dxgi=unknown", "dxgi.dll"));
+    try std.testing.expectEqual(DllOverrideMode.default, parseDllOverrideMode("*=n", ""));
 }

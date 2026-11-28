@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 9 live PE64 Vulkan SPIR-V GPU Compute Shader execution binary (vodka_vk_compute.exe).
+// Live PE64 Vulkan SPIR-V GPU Compute Shader execution binary (vodka_vk_compute.exe).
 // Compiles a validated SPIR-V 1.0 compute shader (`data[i] = data[i] * 2 + 7`) on the host
 // Vulkan ICD, binds a 16-element uint32 GPU storage buffer, dispatches a live hardware compute
 // workgroup on AMD Radeon RX 7900 XT (RADV), and verifies all 16 GPU-computed outputs!

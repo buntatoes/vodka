@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 2 NT/Security/WoW64/Kernel/Driver verification binary (vodka_phase2_nt_test.exe).
-// Loads Phase 2 clean-room PE64 DLLs and .sys kernel drivers via LoadLibraryA + GetProcAddress
+// Live PE64 NT/Security/WoW64/Kernel/Driver verification binary (vodka_phase2_nt_test.exe).
+// Loads NT, security, WoW64, and .sys kernel driver PE64 modules via LoadLibraryA + GetProcAddress
 // under vodka64-preloader -> vodka64 -> libvodka_ntdll.so and validates live runtime behavior.
 
 const std = @import("std");

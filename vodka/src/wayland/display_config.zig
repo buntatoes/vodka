@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Multi-monitor Win32 DISPLAYCONFIG_PATH_INFO / DISPLAYCONFIG_MODE_INFO /
+// Multi-monitor Win32 DISPLAYCONFIG_PATH_INFO / DISPLAYCONFIG_MODE_INFO /
 // DEVMODEW topology builder with per-output wp_fractional_scale_v1 scaling,
 // logical <-> physical coordinate conversion, and primary monitor anchored at (0, 0).
 

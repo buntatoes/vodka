@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 5: Win32 Registry & Security thunks (advapi32.dll -> libvodka_ntdll.so -> vodkaserver).
+// Win32 Registry & Security thunks (advapi32.dll -> libvodka_ntdll.so -> vodkaserver).
 // Uses live AF_UNIX binary RPC when vodkaserver is running, with automatic in-process fallback.
 
 const std = @import("std");

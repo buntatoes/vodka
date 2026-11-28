@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Live PE64 Phase 3 CRT/C++/ConcRT/OpenMP verification binary (vodka_phase3_crt_test.exe).
-// Dynamically loads Phase 3 clean-room PE64 DLLs via LoadLibraryA + GetProcAddress
+// Live PE64 CRT/C++/ConcRT/OpenMP verification binary (vodka_phase3_crt_test.exe).
+// Dynamically loads CRT/C++/ConcRT/OpenMP PE64 DLLs via LoadLibraryA + GetProcAddress
 // under vodka64-preloader -> vodka64 -> libvodka_ntdll.so and validates live execution.
 
 const std = @import("std");

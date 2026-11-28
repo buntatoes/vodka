@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 3: Vodka native Windows PE msvcrt.dll (x86_64, i386, aarch64 Windows PE).
+// Vodka native Windows PE msvcrt.dll (x86_64, i386, aarch64 Windows PE).
 // Clean-room C11 / MSVCRT runtime backed by crt/crt_core.zig.
 
 const std = @import("std");
@@ -905,7 +905,7 @@ test "Vodka PE msvcrt memory, string, wide-string, and atoi" {
     try std.testing.expectEqualStrings("VVodka", buf[0..6]);
 }
 
-test "Vodka PE msvcrt Phase 3 heap, stdio, math, time, and __iob_func" {
+test "Vodka PE msvcrt heap, stdio, math, time, and __iob_func" {
     const p = malloc(64) orelse return error.OutOfMemory;
     defer free(p);
     try std.testing.expectEqual(@as(usize, 64), _msize(p));

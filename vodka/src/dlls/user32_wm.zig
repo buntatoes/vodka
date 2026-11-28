@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 10: Vodka pure-Zig User32 Window Manager & Win32 Message Queue Engine.
+// Vodka pure-Zig User32 Window Manager & Win32 Message Queue Engine.
 // Implements window class registration, HWND parent/child/Z-order hierarchy, hit-testing,
 // posted message ring buffer, WM_QUIT/WM_PAINT/WM_TIMER delivery, and focus/capture tracking.
 

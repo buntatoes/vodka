@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6 live PE64 verification binary (vodka_net_test.exe).
+// Live PE64 verification binary (vodka_net_test.exe).
 // Exercises ws2_32.dll (WSAStartup, htons, socket, closesocket), winmm.dll (timeBeginPeriod,
 // timeGetTime, timeGetDevCaps), xinput1_4.dll (XInputGetState), CreatePipe, and FindFirstFileA.
 

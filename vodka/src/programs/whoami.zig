@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 5: Vodka native Windows PE whoami.exe (replaces programs/whoami/).
+// Vodka native Windows PE whoami.exe.
 // Prints <computer>\<user> using Win32 GetComputerNameA + advapi32 GetUserNameA.
 
 const std = @import("std");

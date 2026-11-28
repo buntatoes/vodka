@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 2 foundation: Vodka server protocol parser and Zig wire-protocol generator.
+// Vodka server protocol parser and Zig wire-protocol generator.
 // Parses vodka/src/server/protocol.def (@REQ / @REPLY / @END / VARARG) into structured
 // request/reply metadata and emits ABI-compatible Zig enums and protocol constants
 // for vodkaserver.

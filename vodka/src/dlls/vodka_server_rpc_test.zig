@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 live PE64 end-to-end verification binary (vodka_server_rpc_test.exe).
+// Live PE64 end-to-end verification binary (vodka_server_rpc_test.exe).
 // Exercises live AF_UNIX binary RPC calls from a Windows PE64 binary through
 // libvodka_ntdll.so directly into vodkaserver's NT kernel subsystems:
 // ping, global atoms, IOCP, job objects, named pipes, mailslots, clipboard, and file locks.

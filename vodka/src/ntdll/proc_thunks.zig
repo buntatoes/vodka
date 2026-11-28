@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6: Win32 Process, Pipe, FileSize, and Directory Enumeration thunks
+// Win32 Process, Pipe, FileSize, and Directory Enumeration thunks
 // (CreatePipe, CreateProcessA, GetExitCodeProcess, TerminateProcess, GetFileSizeEx,
 // FindFirstFileA, FindNextFileA, FindClose).
 

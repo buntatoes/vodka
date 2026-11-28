@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 conhost.exe (Windows Console Host).
+// Vodka native Windows PE64 conhost.exe (Windows Console Host).
 // Supports `--headless`, `--width <w>`, `--height <h>`, `-- <cmd>`, VT100/ANSI
 // screen buffer emulation, and child process launching via CreateProcessA.
 

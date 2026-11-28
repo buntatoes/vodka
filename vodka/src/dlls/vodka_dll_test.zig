@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 1 live PE64 verification binary (vodka_dll_test.exe).
+// Live PE64 verification binary (vodka_dll_test.exe).
 // Proves recursive PE64 DLL loading, DllMain invocation, LoadLibraryA, GetProcAddress,
 // and direct execution inside cross-compiled Vodka PE64 DLLs (version.dll, kernelbase.dll, ntdll.dll).
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Wayland surface & XDG toplevel window manager with native fractional scaling
+// Wayland surface & XDG toplevel window manager with native fractional scaling
 // (wp_fractional_scale_v1 + wp_viewporter) and thread-safe HWND -> surface tracking.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 5 / Wave 11: Live AF_UNIX binary RPC client inside libvodka_ntdll.so for talking
+// AF_UNIX binary RPC client inside libvodka_ntdll.so for talking
 // directly to vodkaserver using the 64-byte GenericRequest / GenericReply wire protocol.
 
 const std = @import("std");
@@ -30,7 +30,7 @@ pub const RpcOpcode = enum(i32) {
     dup_handle = 11,
     flush_registry = 12,
     reg_delete_value = 13,
-    // Wave 11 live NT kernel subsystem opcodes
+    // Extended NT kernel subsystem opcodes
     create_process = 14,
     terminate_process = 15,
     query_process = 16,
@@ -372,7 +372,7 @@ pub const RpcClient = struct {
         return res.vararg_len;
     }
 
-    // ---- Wave 11: Atom RPC ----
+    // ---- Atom RPC ----
     pub fn addAtom(self: *RpcClient, name: []const u8) ?u16 {
         const req = GenericRequest{ .raw = @splat(0) };
         var dummy: [0]u8 = .{};
@@ -405,7 +405,7 @@ pub const RpcClient = struct {
         return res.reply.header.@"error" == STATUS_SUCCESS;
     }
 
-    // ---- Wave 11: Named Pipe RPC ----
+    // ---- Named Pipe RPC ----
     pub fn createPipe(self: *RpcClient, name: []const u8, buf_size: u32) ?u32 {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u32, req.raw[12..16], buf_size, .little);
@@ -432,7 +432,7 @@ pub const RpcClient = struct {
         return res.vararg_len;
     }
 
-    // ---- Wave 11: IOCP RPC ----
+    // ---- IOCP RPC ----
     pub fn createIocp(self: *RpcClient, max_concurrency: u32) ?u32 {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u32, req.raw[12..16], max_concurrency, .little);
@@ -458,7 +458,7 @@ pub const RpcClient = struct {
         return decodeIocpPacketReply(&res.reply);
     }
 
-    // ---- Wave 11: Mapping / Section RPC ----
+    // ---- Mapping / Section RPC ----
     pub fn createMapping(self: *RpcClient, name: []const u8, size: u64, protect: u32) ?u32 {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u64, req.raw[12..20], size, .little);
@@ -469,7 +469,7 @@ pub const RpcClient = struct {
         return std.mem.readInt(u32, res.reply.raw[8..12], .little);
     }
 
-    // ---- Wave 11: Job Object RPC ----
+    // ---- Job Object RPC ----
     pub fn createJob(self: *RpcClient, name: []const u8) ?u32 {
         const req = GenericRequest{ .raw = @splat(0) };
         var dummy: [0]u8 = .{};
@@ -487,7 +487,7 @@ pub const RpcClient = struct {
         return res.reply.header.@"error" == STATUS_SUCCESS;
     }
 
-    // ---- Wave 11: Security Token RPC ----
+    // ---- Security Token RPC ----
     pub fn createToken(self: *RpcClient, pid: u32) ?u32 {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u32, req.raw[12..16], pid, .little);
@@ -507,7 +507,7 @@ pub const RpcClient = struct {
         return std.mem.readInt(u32, res.reply.raw[8..12], .little) != 0;
     }
 
-    // ---- Wave 11: WindowStation & Clipboard RPC ----
+    // ---- WindowStation & Clipboard RPC ----
     pub fn setClipboard(self: *RpcClient, fmt: u32, data: []const u8) bool {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u32, req.raw[12..16], fmt, .little);
@@ -524,7 +524,7 @@ pub const RpcClient = struct {
         return res.vararg_len;
     }
 
-    // ---- Wave 11: File Lock RPC ----
+    // ---- File Lock RPC ----
     pub fn lockFile(self: *RpcClient, file_id: u64, offset: u64, len: u64, exclusive: bool) bool {
         const req = encodeLockFileRequest(file_id, offset, len, exclusive);
         var dummy: [0]u8 = .{};
@@ -542,7 +542,7 @@ pub const RpcClient = struct {
         return res.reply.header.@"error" == STATUS_SUCCESS;
     }
 
-    // ---- Wave 11: Mailslot RPC ----
+    // ---- Mailslot RPC ----
     pub fn createMailslot(self: *RpcClient, name: []const u8, max_msg_size: u32) ?u32 {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u32, req.raw[12..16], max_msg_size, .little);
@@ -569,7 +569,7 @@ pub const RpcClient = struct {
         return res.vararg_len;
     }
 
-    // ---- Wave 11: Process RPC ----
+    // ---- Process RPC ----
     pub fn createProcess(self: *RpcClient, parent_pid: u32, image_name: []const u8) ?u32 {
         var req = GenericRequest{ .raw = @splat(0) };
         std.mem.writeInt(u32, req.raw[12..16], parent_pid, .little);
@@ -588,7 +588,7 @@ pub const RpcClient = struct {
         return res.reply.header.@"error" == STATUS_SUCCESS;
     }
 
-    // ---- Wave 11: Kernel Telemetry RPC ----
+    // ---- Kernel Telemetry RPC ----
     pub fn getKernelStats(self: *RpcClient) ?KernelStats {
         const req = GenericRequest{ .raw = @splat(0) };
         var dummy: [0]u8 = .{};
@@ -598,7 +598,7 @@ pub const RpcClient = struct {
     }
 };
 
-test "RpcClient wire sizes and Wave 11 opcode/frame encoding match vodkaserver protocol" {
+test "RpcClient wire sizes and opcode/frame encoding match vodkaserver protocol" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(GenericRequest));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(GenericReply));
     try std.testing.expect(RpcClient.tryConnectPath("/nonexistent/vodka.sock") == null);

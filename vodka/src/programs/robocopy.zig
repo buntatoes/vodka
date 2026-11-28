@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 robocopy.exe.
+// Vodka native Windows PE64 robocopy.exe.
 // Directory copy & mirror engine supporting:
 //   robocopy <source> <dest> [files...] [/S] [/E] [/MIR] [/L] [/NFL] [/NDL] [/R:n] [/W:n]
 // Emits standard Robocopy summary table and standard exit codes (0 = no files copied, 1 = files copied).

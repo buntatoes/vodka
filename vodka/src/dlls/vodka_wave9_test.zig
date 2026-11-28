@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 9 live PE64 verification binary (vodka_wave9_test.exe).
+// Live PE64 verification binary (vodka_wave9_test.exe).
 // Exercises d3d11.dll, d3d12.dll, opengl32.dll, d3dcompiler_47.dll, vcruntime140.dll,
 // vcruntime140_1.dll, msvcp140.dll, rpcrt4.dll, combase.dll, and sechost.dll end-to-end.
 

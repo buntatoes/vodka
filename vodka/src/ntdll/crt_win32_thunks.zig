@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Phase 10/11: Real UCRT/MinGW C runtime startup thunks, Win32 process/sync/registry
+// Real UCRT/MinGW C runtime startup thunks, Win32 process/sync/registry
 // compatibility thunks, and NT native (ntdll.dll) thunks for libvodka_ntdll.so.
 // Enables MinGW/MSVC/Zig-for-Windows PE64 executables (including Pisco's steam.exe)
 // to initialize, spawn child Windows processes, and exit cleanly under Vodka.

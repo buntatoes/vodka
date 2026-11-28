@@ -80,7 +80,7 @@ pub const core_and_gaming_dlls = [_]DllSpec{
     .{ .name = "xinput9_1_0", .src = "vodka/src/dlls/xinput1_4.zig", .tier = .gaming, .has_test = false },
 };
 
-pub const phase1_forwarder_dlls = [_]DllSpec{
+pub const forwarder_dlls = [_]DllSpec{
     // Batch A: Core OS / Security / Storage / Compression / Unicode
     .{ .name = "apisetschema", .src = "vodka/src/dlls/forwarders/apisetschema.zig", .tier = .core },
     .{ .name = "lz32", .src = "vodka/src/dlls/forwarders/lz32.zig", .tier = .full },
@@ -186,7 +186,7 @@ pub const phase1_forwarder_dlls = [_]DllSpec{
     .{ .name = "light_msstyles", .src = "vodka/src/dlls/forwarders/light_msstyles.zig", .out_file = "light.msstyles", .tier = .full },
 };
 
-pub const phase2_kernel_and_driver_dlls = [_]DllSpec{
+pub const kernel_and_driver_dlls = [_]DllSpec{
     // WoW64 PE32 <-> PE64 transition & thunk layer
     .{ .name = "wow64", .src = "vodka/src/dlls/wow64/wow64.zig", .tier = .core },
     .{ .name = "wow64cpu", .src = "vodka/src/dlls/wow64/wow64cpu.zig", .tier = .core },
@@ -220,7 +220,7 @@ pub const phase2_kernel_and_driver_dlls = [_]DllSpec{
     .{ .name = "vodkaxinput_sys", .src = "vodka/src/dlls/drivers/vodkaxinput_sys.zig", .out_file = "vodkaxinput.sys", .tier = .gaming },
 };
 
-pub const phase3_crt_cpp_concrt_dlls = [_]DllSpec{
+pub const crt_cpp_concrt_dlls = [_]DllSpec{
     // Versioned C Runtimes
     .{ .name = "crtdll", .src = "vodka/src/dlls/crt/crtdll.zig", .tier = .full },
     .{ .name = "msvcrt20", .src = "vodka/src/dlls/crt/msvcrt20.zig", .tier = .full },
@@ -257,7 +257,7 @@ pub const phase3_crt_cpp_concrt_dlls = [_]DllSpec{
     .{ .name = "vcomp140", .src = "vodka/src/dlls/concrt/vcomp140.zig", .tier = .gaming },
 };
 
-pub const phase4_graphics_dlls = [_]DllSpec{
+pub const graphics_dlls = [_]DllSpec{
     // Unified Vodka GFX Engine & Direct3D 8/9/10/DDraw/DComp/DXVA2/EVR
     .{ .name = "vodkad3d", .src = "vodka/src/dlls/gfx/vodkad3d.zig", .tier = .gaming },
     .{ .name = "d3d10", .src = "vodka/src/dlls/gfx/d3d10.zig", .tier = .gaming },
@@ -331,8 +331,8 @@ pub const phase4_graphics_dlls = [_]DllSpec{
     .{ .name = "mscms", .src = "vodka/src/dlls/imaging/mscms.zig", .tier = .full },
 };
 
-pub const phase5_win_audio_media_dlls = [_]DllSpec{
-    // Windowing, GDI, IME, Theme, DWM, Print Spooler, TWAIN DS & Clean-Room Platform Drivers
+pub const win_audio_media_dlls = [_]DllSpec{
+    // Windowing, GDI, IME, Theme, DWM, Print Spooler, TWAIN DS & Platform Drivers
     .{ .name = "win32u", .src = "vodka/src/dlls/win/win32u.zig", .tier = .core },
     .{ .name = "imm32", .src = "vodka/src/dlls/win/imm32.zig", .tier = .core },
     .{ .name = "uxtheme", .src = "vodka/src/dlls/win/uxtheme.zig", .tier = .core },
@@ -451,8 +451,8 @@ pub const phase5_win_audio_media_dlls = [_]DllSpec{
     .{ .name = "vodkagstreamer", .src = "vodka/src/dlls/media/vodkagstreamer.zig", .tier = .gaming },
 };
 
-pub const phase6_com_shell_net_crypto_dlls = [_]DllSpec{
-    // Phase 6A: COM, OLE, Automation, RPC, Property System & ATL
+pub const com_shell_net_crypto_dlls = [_]DllSpec{
+    // COM, OLE, Automation, RPC, Property System & ATL
     .{ .name = "oleaut32", .src = "vodka/src/dlls/com/oleaut32.zig", .tier = .core },
     .{ .name = "oleacc", .src = "vodka/src/dlls/com/oleacc.zig", .tier = .full },
     .{ .name = "oledlg", .src = "vodka/src/dlls/com/oledlg.zig", .tier = .full, .has_test = false },
@@ -472,7 +472,7 @@ pub const phase6_com_shell_net_crypto_dlls = [_]DllSpec{
     .{ .name = "atl100", .src = "vodka/src/dlls/com/atl100.zig", .tier = .gaming, .has_test = false },
     .{ .name = "atl110", .src = "vodka/src/dlls/com/atl110.zig", .tier = .gaming, .has_test = false },
     .{ .name = "atlthunk", .src = "vodka/src/dlls/com/atlthunk.zig", .tier = .full, .has_test = false },
-    // Phase 6B: Shell, Common Controls, Common Dialogs, RichEdit, MSI, SetupAPI & DbgHelp
+    // Shell, Common Controls, Common Dialogs, RichEdit, MSI, SetupAPI & DbgHelp
     .{ .name = "shcore", .src = "vodka/src/dlls/shell/shcore.zig", .tier = .core },
     .{ .name = "comctl32", .src = "vodka/src/dlls/shell/comctl32.zig", .tier = .core },
     .{ .name = "comctl32_v6", .src = "vodka/src/dlls/shell/comctl32_v6.zig", .tier = .full, .has_test = false },
@@ -495,7 +495,7 @@ pub const phase6_com_shell_net_crypto_dlls = [_]DllSpec{
     .{ .name = "diasymreader", .src = "vodka/src/dlls/shell/diasymreader.zig", .tier = .full, .has_test = false },
     .{ .name = "faultrep", .src = "vodka/src/dlls/shell/faultrep.zig", .tier = .full, .has_test = false },
     .{ .name = "wer", .src = "vodka/src/dlls/shell/wer.zig", .tier = .full },
-    // Phase 6C: Networking, Winsock, HTTP/WinINet, DNS, NetAPI & DirectPlay
+    // Networking, Winsock, HTTP/WinINet, DNS, NetAPI & DirectPlay
     .{ .name = "wsock32", .src = "vodka/src/dlls/net/wsock32.zig", .tier = .gaming },
     .{ .name = "mswsock", .src = "vodka/src/dlls/net/mswsock.zig", .tier = .core },
     .{ .name = "dnsapi", .src = "vodka/src/dlls/net/dnsapi.zig", .tier = .core },
@@ -533,7 +533,7 @@ pub const phase6_com_shell_net_crypto_dlls = [_]DllSpec{
     .{ .name = "dpnhupnp", .src = "vodka/src/dlls/net/dpnhupnp.zig", .tier = .full, .has_test = false },
     .{ .name = "dpvoice", .src = "vodka/src/dlls/net/dpvoice.zig", .tier = .full, .has_test = false },
     .{ .name = "dpwsockx", .src = "vodka/src/dlls/net/dpwsockx.zig", .tier = .full, .has_test = false },
-    // Phase 6D: Cryptography, X.509, TLS/SSPI, Auth, AMSI & WMI
+    // Cryptography, X.509, TLS/SSPI, Auth, AMSI & WMI
     .{ .name = "bcryptprimitives", .src = "vodka/src/dlls/crypto/bcryptprimitives.zig", .tier = .core },
     .{ .name = "ncrypt", .src = "vodka/src/dlls/crypto/ncrypt.zig", .tier = .core },
     .{ .name = "cryptbase", .src = "vodka/src/dlls/crypto/cryptbase.zig", .tier = .core },
@@ -566,8 +566,8 @@ pub const phase6_com_shell_net_crypto_dlls = [_]DllSpec{
     .{ .name = "wmiutils", .src = "vodka/src/dlls/crypto/wmiutils.zig", .tier = .full, .has_test = false },
 };
 
-pub const phase7a_winrt_dlls = [_]DllSpec{
-    // Phase 7A: Core WinRT & Runtime (10)
+pub const winrt_dlls = [_]DllSpec{
+    // Core WinRT & Runtime (10)
     .{ .name = "wintypes", .src = "vodka/src/dlls/winrt/wintypes.zig", .tier = .core },
     .{ .name = "rometadata", .src = "vodka/src/dlls/winrt/rometadata.zig", .tier = .core },
     .{ .name = "threadpoolwinrt", .src = "vodka/src/dlls/winrt/threadpoolwinrt.zig", .tier = .core },
@@ -622,8 +622,8 @@ pub const phase7a_winrt_dlls = [_]DllSpec{
     .{ .name = "windows_web", .src = "vodka/src/dlls/winrt/windows_web.zig", .out_file = "windows.web.dll", .tier = .full, .has_test = false },
 };
 
-pub const phase7b_web_dlls = [_]DllSpec{
-    // Phase 7B: XML (6)
+pub const web_dlls = [_]DllSpec{
+    // XML (6)
     .{ .name = "xmllite", .src = "vodka/src/dlls/web/xmllite.zig", .tier = .core },
     .{ .name = "msxml", .src = "vodka/src/dlls/web/msxml.zig", .tier = .full, .has_test = false },
     .{ .name = "msxml2", .src = "vodka/src/dlls/web/msxml2.zig", .tier = .full, .has_test = false },
@@ -653,8 +653,8 @@ pub const phase7b_web_dlls = [_]DllSpec{
     .{ .name = "dxtrans", .src = "vodka/src/dlls/web/dxtrans.zig", .tier = .full, .has_test = false },
 };
 
-pub const phase7c_gaming_extra_dlls = [_]DllSpec{
-    // Phase 7C: AMD GPU / DirectX / Legacy Graphics & Games (10)
+pub const gaming_extra_dlls = [_]DllSpec{
+    // AMD GPU / DirectX / Legacy Graphics & Games (10)
     .{ .name = "amd_ags_x64", .src = "vodka/src/dlls/gaming_extra/amd_ags_x64.zig", .tier = .gaming },
     .{ .name = "amdxc64", .src = "vodka/src/dlls/gaming_extra/amdxc64.zig", .tier = .gaming },
     .{ .name = "atiadlxx", .src = "vodka/src/dlls/gaming_extra/atiadlxx.zig", .tier = .gaming },
@@ -692,8 +692,8 @@ pub const phase7c_gaming_extra_dlls = [_]DllSpec{
     .{ .name = "t2embed", .src = "vodka/src/dlls/gaming_extra/t2embed.zig", .tier = .full },
 };
 
-pub const phase8a_enterprise_dlls = [_]DllSpec{
-    // Phase 8A: Data / ODBC / OLEDB / ADO (7)
+pub const enterprise_dlls = [_]DllSpec{
+    // Data / ODBC / OLEDB / ADO (7)
     .{ .name = "odbc32", .src = "vodka/src/dlls/enterprise/odbc32.zig", .tier = .full },
     .{ .name = "odbccp32", .src = "vodka/src/dlls/enterprise/odbccp32.zig", .tier = .full },
     .{ .name = "oledb32", .src = "vodka/src/dlls/enterprise/oledb32.zig", .tier = .full },
@@ -745,8 +745,8 @@ pub const phase8a_enterprise_dlls = [_]DllSpec{
     .{ .name = "wsdapi", .src = "vodka/src/dlls/enterprise/wsdapi.zig", .tier = .full },
 };
 
-pub const phase8b_sys_services_dlls = [_]DllSpec{
-    // Phase 8B: AppCompat / Branding / Locale / Profile / Licensing / SFC (10)
+pub const sys_services_dlls = [_]DllSpec{
+    // AppCompat / Branding / Locale / Profile / Licensing / SFC (10)
     .{ .name = "apphelp", .src = "vodka/src/dlls/sys_services/apphelp.zig", .tier = .core },
     .{ .name = "winbrand", .src = "vodka/src/dlls/sys_services/winbrand.zig", .tier = .full },
     .{ .name = "mlang", .src = "vodka/src/dlls/sys_services/mlang.zig", .tier = .core },
@@ -795,8 +795,8 @@ pub const phase8b_sys_services_dlls = [_]DllSpec{
     .{ .name = "mgmtapi", .src = "vodka/src/dlls/sys_services/mgmtapi.zig", .tier = .full, .has_test = false },
 };
 
-pub const phase8c_compat16_dlls = [_]DllSpec{
-    // Phase 8C: Core 16-bit Kernel/User/GDI/Drivers/Shell/OLE/Toolhelp (24)
+pub const compat16_dlls = [_]DllSpec{
+    // Core 16-bit Kernel/User/GDI/Drivers/Shell/OLE/Toolhelp (24)
     .{ .name = "krnl386_exe16", .src = "vodka/src/dlls/compat16/krnl386_exe16.zig", .out_file = "krnl386.exe16", .tier = .full },
     .{ .name = "user_exe16", .src = "vodka/src/dlls/compat16/user_exe16.zig", .out_file = "user.exe16", .tier = .full },
     .{ .name = "gdi_exe16", .src = "vodka/src/dlls/compat16/gdi_exe16.zig", .out_file = "gdi.exe16", .tier = .full },
@@ -854,7 +854,7 @@ pub const phase8c_compat16_dlls = [_]DllSpec{
     .{ .name = "vtdapi_vxd", .src = "vodka/src/dlls/compat16/vtdapi_vxd.zig", .out_file = "vtdapi.vxd", .tier = .full },
 };
 
-pub const all_dlls = core_and_gaming_dlls ++ phase1_forwarder_dlls ++ phase2_kernel_and_driver_dlls ++ phase3_crt_cpp_concrt_dlls ++ phase4_graphics_dlls ++ phase5_win_audio_media_dlls ++ phase6_com_shell_net_crypto_dlls ++ phase7a_winrt_dlls ++ phase7b_web_dlls ++ phase7c_gaming_extra_dlls ++ phase8a_enterprise_dlls ++ phase8b_sys_services_dlls ++ phase8c_compat16_dlls;
+pub const all_dlls = core_and_gaming_dlls ++ forwarder_dlls ++ kernel_and_driver_dlls ++ crt_cpp_concrt_dlls ++ graphics_dlls ++ win_audio_media_dlls ++ com_shell_net_crypto_dlls ++ winrt_dlls ++ web_dlls ++ gaming_extra_dlls ++ enterprise_dlls ++ sys_services_dlls ++ compat16_dlls;
 
 pub const common_test_srcs = [_][]const u8{
     "vodka/src/dlls/common/pe_abi.zig",

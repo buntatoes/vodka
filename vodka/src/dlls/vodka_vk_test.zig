@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 8 live PE64 Vulkan GPU DMA copy & readback verification binary (vodka_vk_test.exe).
+// Live PE64 Vulkan GPU DMA copy & readback verification binary (vodka_vk_test.exe).
 // Allocates two real VkBuffers + VkDeviceMemory on the host GPU, uploads "VODKA_GPU_DMA_OK" via
 // vkMapMemory, executes a live hardware vkCmdCopyBuffer + vkQueueSubmit + vkWaitForFences on
 // the host Vulkan GPU, maps the destination buffer, and verifies GPU DMA readback!

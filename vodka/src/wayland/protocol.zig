@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Vodka native Wayland protocol registry, object ID allocator, and
+// Vodka native Wayland protocol registry, object ID allocator, and
 // core + XDG + fractional-scale + viewporter request encoders / event decoders.
 
 const std = @import("std");

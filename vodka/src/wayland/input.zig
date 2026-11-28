@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Wayland seat, pointer, relative-mouse, and Linux evdev -> Win32 virtual-key
+// Wayland seat, pointer, relative-mouse, and Linux evdev -> Win32 virtual-key
 // input translation engine (zero libxkbregistry dependency).
 
 const std = @import("std");

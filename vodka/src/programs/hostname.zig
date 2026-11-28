@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 5: Vodka native Windows PE hostname.exe (replaces programs/hostname/).
+// Vodka native Windows PE hostname.exe.
 // Prints the host computer name using Win32 GetComputerNameA + WriteFile.
 
 const std = @import("std");

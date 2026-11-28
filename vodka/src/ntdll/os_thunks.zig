@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 2: Vodka Win32 OS boundary thunks (File I/O, Heap, Virtual Memory, Multi-Threading
+// Vodka Win32 OS boundary thunks (File I/O, Heap, Virtual Memory, Multi-Threading
 // with per-thread TEB64 + ARCH_SET_GS, and /dev/ntsync-accelerated synchronization waits).
 
 const std = @import("std");

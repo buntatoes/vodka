@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 live PE64 Vulkan 3D Depth-Buffered Indexed Mesh GPU Render binary (vodka_vk_3d.exe).
+// Live PE64 Vulkan 3D Depth-Buffered Indexed Mesh GPU Render binary (vodka_vk_3d.exe).
 // Compiles real SPIR-V vertex + fragment shaders with push-constant MVP matrix and per-vertex
 // position/color attributes, creates a 64x64 RGBA8 color attachment + D32_SFLOAT depth buffer,
 // renders two overlapping indexed quads (near emerald quad drawn FIRST, far magenta quad drawn

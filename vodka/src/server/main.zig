@@ -837,7 +837,7 @@ test "parseCli handles all vodkaserver CLI flags" {
     try std.testing.expectError(error.UnknownOption, parseCli(&.{"--invalid-flag"}));
 }
 
-test "import all Wave 2 vodkaserver subsystem unit tests" {
+test "import all vodkaserver subsystem unit tests" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(ntstatus);
     std.testing.refAllDecls(object);

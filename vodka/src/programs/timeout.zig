@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 6: Vodka native Windows PE64 timeout.exe (replaces programs/timeout/).
+// Vodka native Windows PE64 timeout.exe.
 
 const std = @import("std");
 pub const panic = std.debug.no_panic;

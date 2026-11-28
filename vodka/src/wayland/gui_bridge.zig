@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Track 3: Vodka Wayland GUI C-ABI bridge exported from libvodkawayland.so.
+// Vodka Wayland GUI C-ABI bridge exported from libvodkawayland.so.
 // Manages native Wayland windows (wl_compositor, xdg_wm_base, wp_fractional_scale_v1,
 // wp_viewporter, wl_shm memfd buffers) with graceful headless fallback when no compositor
 // socket is present.

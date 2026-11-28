@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 makecab.exe.
+// Vodka native Windows PE64 makecab.exe.
 // Real Microsoft Cabinet (MSCF) builder supporting:
 //   makecab <source> [destination.cab]
 //   makecab /F <directive.ddf>

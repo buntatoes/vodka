@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 regsvr32.exe.
+// Vodka native Windows PE64 regsvr32.exe.
 // Parses `/s` (silent), `/u` (unregister), `/n` (no DllRegisterServer),
 // `/i[:cmdline]` (DllInstall), and `<dll>`, invoking the DLL's COM registration
 // entry points and reporting HRESULT status.

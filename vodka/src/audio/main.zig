@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: `vodka-audio` native PipeWire + ALSA audio diagnostic and self-test CLI.
+// `vodka-audio` native PipeWire + ALSA audio diagnostic and self-test CLI.
 // Provides --probe, --list, --selftest, --version, and --help commands plus unified unit tests.
 
 const std = @import("std");

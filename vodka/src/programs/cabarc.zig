@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 cabarc.exe.
+// Vodka native Windows PE64 cabarc.exe.
 // Real Microsoft Cabinet (MSCF 0x4643534D) archive tool supporting:
 //   cabarc L <archive.cab>               List archive contents
 //   cabarc X <archive.cab> [dest_dir]    Extract files (with CFDATA checksum check)

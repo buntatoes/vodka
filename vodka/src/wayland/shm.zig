@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 3: Wayland wl_shm pixel buffer allocator backed by Linux memfd_create + mmap.
+// Wayland wl_shm pixel buffer allocator backed by Linux memfd_create + mmap.
 
 const std = @import("std");
 

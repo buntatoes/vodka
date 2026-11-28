@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11: Dynamic ALSA PCM audio backend (dlopen("libasound.so.2")).
+// Dynamic ALSA PCM audio backend (dlopen("libasound.so.2")).
 // Supports snd_asoundlib_version, snd_pcm_open/set_params/writei/readi/drain/close,
 // device enumeration, and seamless headless ring-buffer fallback when hardware PCM is unavailable.
 

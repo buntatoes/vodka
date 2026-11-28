@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 4 end-to-end smoke executable (vodka_smoke.exe — Windows PE64).
+// End-to-end smoke executable (vodka_smoke.exe — Windows PE64).
 // Imports standard Win32 kernel32.dll functions (GetStdHandle, WriteFile, GetVersion, ExitProcess)
 // and proves 100% pure-Zig Vodka PE64 loading, relocation, IAT binding, TEB64 GS-base, and execution.
 

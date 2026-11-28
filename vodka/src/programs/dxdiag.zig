@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 11 Pillar 4: Vodka native Windows PE64 dxdiag.exe.
+// Vodka native Windows PE64 dxdiag.exe.
 // Queries live DXGI adapter via dxgi.dll (CreateDXGIFactory1 -> EnumAdapters1 -> GetDesc1)
 // plus host OS/CPU/environment info, printing a DirectX Diagnostic Report or exporting
 // via `/t <out.txt>` and `/x <out.xml>`.

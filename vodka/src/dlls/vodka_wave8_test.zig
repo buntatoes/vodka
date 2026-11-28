@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Wave 8 live PE64 verification binary (vodka_wave8_test.exe).
+// Live PE64 verification binary (vodka_wave8_test.exe).
 // Exercises dxgi.dll (COM factory -> EnumAdapters1 -> GetDesc1), xaudio2_9.dll, dsound.dll,
 // crypt32.dll, iphlpapi.dll, setupapi.dll, winhttp.dll, and dinput8.dll end-to-end.
 
