@@ -675,6 +675,14 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bundle_test_mod })).step);
 
+    const unix_bridge_test_mod = b.createModule(.{
+        .root_source_file = b.path("vodka/src/ntdll/unix_bridge.zig"),
+        .target = host_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = unix_bridge_test_mod })).step);
+
     const preloader_elf_test_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/preloader/elf_util.zig"),
         .target = host_target,

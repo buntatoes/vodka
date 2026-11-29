@@ -17,9 +17,6 @@
 
 ---
 
-> [!NOTE]
-> **Developer's Note:** I started this project simply because I enjoy building things—it was never intended for, nor expected to see, widespread adoption. I built it as a gamer as personal insurance in case Valve ever steps away from Proton or Linux gaming. Because Proton's GPL and licensing constraints are difficult to work around, this stack is meant to serve as a cleaner, faster alternative.
-
 > [!CAUTION]
 > **Anti-Cheat & Online Multiplayer Games — Use at Your Own Risk:**
 > Vodka is an experimental, standalone Windows compatibility runtime built from scratch and under active development. While Vodka is designed strictly as a non-invasive compatibility layer (with zero memory tampering, code injection, or anti-cheat bypassing), **running online multiplayer games protected by anti-cheat systems (such as VAC, Easy Anti-Cheat, BattlEye, Warframe's anti-cheat, or other kernel/user-mode anti-cheat software) through Vodka or Pisco is strictly at your own risk.** Game publishers and anti-cheat operators control their own detection policies and may flag, kick, or permanently ban accounts using unofficial or custom compatibility runtimes. Do not test experimental builds on primary accounts you cannot afford to lose.
@@ -29,7 +26,7 @@
 **Vodka** is a standalone Windows compatibility runtime built from scratch in **Zig** and **inline assembly** under the **Apache License 2.0**. Every subsystem — freestanding ELF/Mach-O preloader, NT kernel daemon (`vodkaserver`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), pure-Zig Wayland display driver, Vulkan 1.4 GPU & WSI bridge, PipeWire/ALSA WASAPI audio engine, WinSock2 & XInput layer, x86_64 SEH/VEH signal-recovery engine, recursive PE64 & hardware `CS=0x23` PE32 (WoW64) loader, 731 cross-compiled Windows PE DLLs, and native developer utilities — is original Vodka code with zero external C/LGPL runtime dependencies.
 
 > [!NOTE]
-> Vodka is an active early-stage (`0.1`) runtime. Core PE64 and 32-bit WoW64 execution, NT syscalls, SEH/VEH, Vulkan 1.4 rendering, Win32 windowing, WinSock2, and WASAPI audio are live-verified, while deep compatibility across commercial games and higher-level Windows subsystems continues to be expanded. See [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md) for Vodka's inlined **Ouzo** (gamepad launcher UI helper) and **Pumpkin** (multi-arch Unicode/ICU runtime) subsystems.
+> Vodka is an active early-stage (`0.1`) runtime. Core PE64 and 32-bit WoW64 execution, NT syscalls, SEH/VEH, Vulkan 1.4 rendering, Win32 windowing, WinSock2, and WASAPI audio are live-verified, while deep compatibility across commercial games and higher-level Windows subsystems continues to be expanded. Universal Windows/NT/Win32 fixes live in core subsystems, while any title-specific workaround flags are strictly isolated by executable basename in `vodka/src/ntdll/game_fixes.zig`. See [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md) for Vodka's inlined **Ouzo** (gamepad launcher UI helper) and **Pumpkin** (multi-arch Unicode/ICU runtime) subsystems.
 
 ## Quick Start
 
@@ -53,9 +50,10 @@ See [VODKA.md](VODKA.md) for architecture details, build artifact layout, and te
 
 Vodka serves as the standalone runtime core of an Apache-2.0 Zig compatibility stack:
 
-- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool and zero-Python native Zig launcher/tooling.
-- **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8/9/10/11 & DXGI to Vulkan 1.4 graphics translation layer in Zig (early alpha).
+- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native Zig launcher/tooling, and inlined **Campari** / **Cask** / **Decant**.
+- **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8–12 & DXGI to Vulkan 1.4 graphics translation layer in Zig (early alpha).
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW voice-command engine in Zig (early alpha).
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion Apache-2.0 Zig SIMD math (`libgraphene-1.0`), XR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr`), and AV1 decoder (`libdav1d` C-ABI) libraries.
 
 ## Hardware Support & Testing
 
@@ -80,8 +78,8 @@ Please report security vulnerabilities responsibly according to [SECURITY.md](SE
 - **Code License (Apache License 2.0)**: 100% of Vodka's source code (`build.zig`, `vodka/`, and documentation) is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE), `Copyright (c) 2026 buntatoes`.
 - **Name & Logo (All Rights Reserved)**: The **Vodka** name, wordmark, and logo (`assets/vodka-logo.png`) are **Copyright (c) 2026 buntatoes. All rights reserved.** The Apache License 2.0 does not grant rights to use the Vodka name or logo except as required for reasonable and customary attribution.
 
-## Trademarks
+## Trademarks & Non-Affiliation
 
-- Vulkan and the Vulkan logo are registered trademarks of the Khronos Group Inc.
-- DirectX, Direct3D, DXGI, and Windows are trademarks or registered trademarks of Microsoft Corporation. AMD, Radeon, and Ryzen are trademarks of Advanced Micro Devices, Inc. NVIDIA and GeForce are trademarks of NVIDIA Corporation. Intel and Arc are trademarks of Intel Corporation. All other trademarks and product names are the property of their respective owners.
-- Vodka is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Khronos Group, Microsoft, AMD, NVIDIA, or Intel.
+- Vulkan, SPIR-V, and the Vulkan logo are trademarks or registered trademarks of The Khronos Group Inc.
+- DirectX, Direct3D, DXGI, and Windows are trademarks or registered trademarks of Microsoft Corporation. Steam, Steam Play, and Proton are trademarks or registered trademarks of Valve Corporation. AMD, Radeon, and Ryzen are trademarks of Advanced Micro Devices, Inc. NVIDIA and GeForce are trademarks of NVIDIA Corporation. Intel and Arc are trademarks of Intel Corporation. All other trademarks and product names are the property of their respective owners.
+- Vodka is an independent open-source project by `buntatoes` and is not affiliated with, endorsed by, or sponsored by The Khronos Group Inc., Microsoft Corporation, Valve Corporation, AMD, NVIDIA, or Intel.

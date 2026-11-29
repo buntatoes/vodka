@@ -25,6 +25,7 @@ pub const unity_core_thunks = @import("unity_core_thunks.zig");
 pub const unity_gui_io_thunks = @import("unity_gui_io_thunks.zig");
 pub const ue5_thunks = @import("ue5_thunks.zig");
 const seh = @import("seh.zig");
+const unix_bridge = @import("unix_bridge.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -514,6 +515,7 @@ pub const ModuleLoader = struct {
         if (win32_deep_thunks.resolveDeepWin32Thunk(func_name)) |addr| return addr;
         if (crt_win32_thunks.resolveCrtWin32Thunk(func_name)) |addr| return addr;
         if (os_thunks.resolveOsThunk(func_name)) |addr| return addr;
+        if (unix_bridge.resolveUnixBridgeThunk(func_name)) |addr| return addr;
         if (ue5_thunks.resolve(func_name)) |addr| return addr;
         return null;
     }
