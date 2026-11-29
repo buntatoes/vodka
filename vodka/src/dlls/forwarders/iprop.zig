@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE iprop.dll (OLE Property Storage).
+// From-scratch native Windows PE iprop.dll (OLE Property Storage).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE pstorec.dll (x86_64, i386, aarch64).
-// Clean-room Protected Storage COM client (PStoreCreateInstance).
+// From-scratch Protected Storage COM client (PStoreCreateInstance).
 
 const std = @import("std");
 const builtin = @import("builtin");

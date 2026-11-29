@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka Desktop Entry & macOS Bundle Info.plist validator and template renderer.
-// Embeds clean-room vodka.desktop and vodka_info.plist.in from this module root.
+// Embeds from-scratch vodka.desktop and vodka_info.plist.in from this module root.
 
 const std = @import("std");
 

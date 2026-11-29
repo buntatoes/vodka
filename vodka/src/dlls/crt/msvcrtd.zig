@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvcrtd.dll (Debug CRT version 60; x86_64, i386, aarch64).
-// Clean-room debug C runtime with _malloc_dbg, _calloc_dbg, _realloc_dbg, _free_dbg,
+// From-scratch debug C runtime with _malloc_dbg, _calloc_dbg, _realloc_dbg, _free_dbg,
 // _CrtDbgReport, _CrtSetDbgFlag, and heap integrity checks backed by crt_compat.zig.
 
 const std = @import("std");

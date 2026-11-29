@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE amdxc64.dll (x86_64, i386, aarch64).
-// Clean-room AMD Direct3D driver extension interface provider.
+// From-scratch AMD Direct3D driver extension interface provider.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -46,7 +46,7 @@ pub export fn OpenShimInterface(_: ?*anyopaque) callconv(win_cc) i32 {
     return core.E_NOTIMPL;
 }
 
-test "amdxc64 AmdExtD3DCreateInterface returns clean-room factory" {
+test "amdxc64 AmdExtD3DCreateInterface returns from-scratch factory" {
     var dummy: u32 = 0;
     var out: ?*anyopaque = null;
     try std.testing.expectEqual(core.S_OK, AmdExtD3DCreateInterface(&dummy, &core.IID_IUnknown, &out));

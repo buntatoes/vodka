@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE xinputuap.dll (x86_64, i386, aarch64).
-// Clean-room Universal App Platform XInput 4-slot controller engine.
+// From-scratch Universal App Platform XInput 4-slot controller engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

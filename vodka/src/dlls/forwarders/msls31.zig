@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE msls31.dll (Microsoft Line Services).
+// From-scratch Vodka native Windows PE msls31.dll (Microsoft Line Services).
 
 const std = @import("std");
 const builtin = @import("builtin");

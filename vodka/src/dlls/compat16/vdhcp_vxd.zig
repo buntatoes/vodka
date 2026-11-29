@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vdhcp.vxd (x86_64, i386, aarch64).
-// Clean-room Virtual DHCP Client VxD.
+// From-scratch Virtual DHCP Client VxD.
 
 const std = @import("std");
 const builtin = @import("builtin");

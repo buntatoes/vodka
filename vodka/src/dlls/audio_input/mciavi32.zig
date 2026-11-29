@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mciavi32.dll (x86_64, i386, aarch64).
-// Clean-room MCI AVI Video installable driver.
+// From-scratch MCI AVI Video installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

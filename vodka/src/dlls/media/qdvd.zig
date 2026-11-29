@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE qdvd.dll (x86_64, i386, aarch64).
-// Clean-room DirectShow DVD Graph Builder (IDvdGraphBuilder) COM server.
+// From-scratch DirectShow DVD Graph Builder (IDvdGraphBuilder) COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

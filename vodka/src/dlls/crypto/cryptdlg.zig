@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cryptdlg.dll (x86_64, i386, aarch64).
-// Clean-room certificate trust policy & friendly name helpers.
+// From-scratch certificate trust policy & friendly name helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

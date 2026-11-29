@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wbemprox.dll (x86_64, i386, aarch64).
-// Clean-room WMI COM server (CLSID_WbemLocator -> IWbemServices -> WQL Win32_* tables).
+// From-scratch WMI COM server (CLSID_WbemLocator -> IWbemServices -> WQL Win32_* tables).
 
 const std = @import("std");
 const builtin = @import("builtin");

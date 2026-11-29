@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp140_codecvt_ids.dll — MSVC C++ locale codecvt facet IDs
+// Vodka from-scratch msvcp140_codecvt_ids.dll — MSVC C++ locale codecvt facet IDs
 // for codecvt<char16_t>, codecvt<char32_t>, codecvt<wchar_t>, codecvt<unsigned short>,
 // and C++20 codecvt<char8_t>.
 

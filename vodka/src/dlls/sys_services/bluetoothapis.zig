@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE bluetoothapis.dll (x86_64, i386, aarch64).
-// Clean-room Bluetooth Radio, Device Discovery, Auth, GATT & SDP API.
+// From-scratch Bluetooth Radio, Device Discovery, Auth, GATT & SDP API.
 
 const std = @import("std");
 const builtin = @import("builtin");

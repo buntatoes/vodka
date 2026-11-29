@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room ntoskrnl.exe — NT Kernel Executive PE module implementing
+// Vodka from-scratch ntoskrnl.exe — NT Kernel Executive PE module implementing
 // Io*, Ex*, Ke*, Mm*, Ob*, Ps*, Se*, Po*, Rtl*, Zw*, and Dbg* exports backed
 // by kernel_drv_core.zig.
 
@@ -331,7 +331,7 @@ pub export fn IoQueueWorkItem(
     wi.routine = worker_routine;
     wi.context = context;
     wi.queued = 1;
-    // Execute synchronously in clean-room user-space driver runtime
+    // Execute synchronously in from-scratch user-space driver runtime
     if (worker_routine) |cb| {
         cb(wi.device_object, context);
     }

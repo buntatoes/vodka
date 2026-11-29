@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ddrawex.dll (x86_64, i386, aarch64).
-// Clean-room IDirectDrawFactory COM class server for DirectDrawEx.
+// From-scratch IDirectDrawFactory COM class server for DirectDrawEx.
 
 const std = @import("std");
 const builtin = @import("builtin");

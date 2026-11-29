@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room winspool.drv (Windows Print Spooler Client Driver).
+// Vodka from-scratch winspool.drv (Windows Print Spooler Client Driver).
 // Implements OpenPrinterA/W, ClosePrinter, StartDocPrinterA/W, StartPagePrinter,
 // EndPagePrinter, WritePrinter, EndDocPrinter, EnumPrintersA/W, Get/SetDefaultPrinterA/W,
 // DocumentPropertiesA/W, and DeviceCapabilitiesA/W backed by win_core.zig.

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE connect.dll (x86_64, i386, aarch64).
-// Clean-room Network Connectivity Wizard & Internet Status API.
+// From-scratch Network Connectivity Wizard & Internet Status API.
 
 const std = @import("std");
 const builtin = @import("builtin");

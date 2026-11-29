@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wevtapi.dll (x86_64, i386, aarch64).
-// Clean-room Windows Event Log (WevtAPI) session, channel & query engine.
+// From-scratch Windows Event Log (WevtAPI) session, channel & query engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

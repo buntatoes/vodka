@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room localspl.dll (Local Print Spooler Provider).
+// Vodka from-scratch localspl.dll (Local Print Spooler Provider).
 // Implements InitializePrintProvidor and local spooler provider dispatch table
 // backed by win_core.zig.
 

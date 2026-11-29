@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ole32.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// Clean-room COM apartment/class registry, IMalloc, in-memory IStream/ILockBytes/IStorage,
+// From-scratch COM apartment/class registry, IMalloc, in-memory IStream/ILockBytes/IStorage,
 // Monikers/ROT, OLE clipboard/drag-drop, and STGMEDIUM lifecycle backed by com_core.zig.
 
 const std = @import("std");

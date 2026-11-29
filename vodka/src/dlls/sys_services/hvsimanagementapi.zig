@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE hvsimanagementapi.dll (x86_64, i386, aarch64).
-// Clean-room Windows Defender Application Guard (HVSI) WinRT/COM API.
+// From-scratch Windows Defender Application Guard (HVSI) WinRT/COM API.
 
 const std = @import("std");
 const builtin = @import("builtin");

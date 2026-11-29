@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Microsoft Concurrency Runtime (ConcRT) & OpenMP 2.0/3.0
+// Vodka from-scratch Microsoft Concurrency Runtime (ConcRT) & OpenMP 2.0/3.0
 // runtime engine. Self-contained, syscall-free, 32-bit x86 safe (no 64-bit
 // atomics), portable across x86_64-windows, x86-windows, aarch64-windows,
 // and host `zig test`.

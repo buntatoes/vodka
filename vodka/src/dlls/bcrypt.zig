@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE bcrypt.dll (x86_64, i386, aarch64).
-// Clean-room Cryptography Next Generation (CNG) provider backed by crypto_core.zig & std.crypto.
+// From-scratch Cryptography Next Generation (CNG) provider backed by crypto_core.zig & std.crypto.
 
 const std = @import("std");
 const builtin = @import("builtin");

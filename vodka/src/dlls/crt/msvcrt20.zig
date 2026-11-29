@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvcrt20.dll (CRT version 20; x86_64, i386, aarch64).
-// Clean-room VC++ 2.0 C runtime backed by crt_compat.zig.
+// From-scratch VC++ 2.0 C runtime backed by crt_compat.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

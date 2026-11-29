@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cryptbase.dll (x86_64, i386, aarch64).
-// Clean-room SystemFunction036 (RtlGenRandom) and SystemFunction001..005/040/041.
+// From-scratch SystemFunction036 (RtlGenRandom) and SystemFunction001..005/040/041.
 
 const std = @import("std");
 const builtin = @import("builtin");

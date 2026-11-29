@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE credui.dll (x86_64, i386, aarch64).
-// Clean-room Credential UI parsing, auth buffer pack/unpack, and SSO credential helpers.
+// From-scratch Credential UI parsing, auth buffer pack/unpack, and SSO credential helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

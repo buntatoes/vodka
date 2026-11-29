@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msdrm.dll (x86_64, i386, aarch64).
-// Clean-room Active Directory Rights Management Services (AD RMS / MSDRM) client.
+// From-scratch Active Directory Rights Management Services (AD RMS / MSDRM) client.
 
 const std = @import("std");
 const builtin = @import("builtin");

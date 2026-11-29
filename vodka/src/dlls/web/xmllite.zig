@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE xmllite.dll (x86_64, i386, aarch64).
-// Clean-room XmlLite pull parser (IXmlReader) & serializer (IXmlWriter).
+// From-scratch XmlLite pull parser (IXmlReader) & serializer (IXmlWriter).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE updspapi.dll (Update SetupAPI).
-// Clean-room UpdSp* INF, file queue, and dynamic string wrappers backed by shell_core.zig.
+// From-scratch UpdSp* INF, file queue, and dynamic string wrappers backed by shell_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

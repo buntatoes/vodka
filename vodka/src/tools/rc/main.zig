@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka Windows Resource Compiler (`vodka-rc`) - CLI entry point & test suite.
-// Clean-room Apache-2.0 Zig 0.17.1 compiler translating Win32 `.rc` scripts
+// From-scratch Apache-2.0 Zig 0.17.1 compiler translating Win32 `.rc` scripts
 // into binary 32-bit `.res` resource object files.
 // For Karl! Packing every icon, dialog, and stringtable straight into Molly's .res hold.
 

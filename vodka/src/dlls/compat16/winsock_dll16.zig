@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winsock.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Windows Sockets 1.1: WSAStartup16/WSACleanup16, byte order
+// From-scratch 16-bit Windows Sockets 1.1: WSAStartup16/WSACleanup16, byte order
 // conversion, inet_addr16/inet_ntoa16, hostname, and socket table.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Time Zone Display Name Resource Table (tzres.dll) for Vodka.
+// From-scratch Time Zone Display Name Resource Table (tzres.dll) for Vodka.
 // Provides localized display names and standard UTC offsets for Windows time zones.
 
 const std = @import("std");

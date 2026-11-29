@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE fontsub.dll (x86_64, i386, aarch64).
-// Clean-room OpenType / TrueType Font Subsetting API (CreateFontPackage, MergeFontPackage).
+// From-scratch OpenType / TrueType Font Subsetting API (CreateFontPackage, MergeFontPackage).
 
 const std = @import("std");
 const builtin = @import("builtin");

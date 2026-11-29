@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mspatcha.dll (Microsoft Binary Patch Application).
-// Clean-room ApplyPatchToFile/ByBuffers/ByHandles, TestApplyPatchToFile,
+// From-scratch ApplyPatchToFile/ByBuffers/ByHandles, TestApplyPatchToFile,
 // and PA19/PA30 delta header verification.
 
 const std = @import("std");

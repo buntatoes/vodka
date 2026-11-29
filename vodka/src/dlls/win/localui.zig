@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room localui.dll (Local Port Monitor UI DLL).
-// Implements InitializePrintMonitorUI returning a clean-room MONITORUI vtable
+// Vodka from-scratch localui.dll (Local Port Monitor UI DLL).
+// Implements InitializePrintMonitorUI returning a from-scratch MONITORUI vtable
 // managing virtual local printer ports ("FILE:", "LPT1:", "VODKA_PDF:").
 
 const std = @import("std");

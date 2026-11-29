@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wofutil.dll (x86_64, i386, aarch64).
-// Clean-room Windows Overlay Filter (WOF) API.
+// From-scratch Windows Overlay Filter (WOF) API.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Virtual HID / Gamepad / evdev Bus Driver (vodkabus.sys).
+// Vodka from-scratch Virtual HID / Gamepad / evdev Bus Driver (vodkabus.sys).
 // Manages virtual HID bus device nodes, input report queues, and bus IOCTLs.
 
 const std = @import("std");

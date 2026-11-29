@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wsdapi.dll (x86_64, i386, aarch64).
-// Clean-room Web Services for Devices (WSDAPI) linked memory, XML & discovery helpers.
+// From-scratch Web Services for Devices (WSDAPI) linked memory, XML & discovery helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3dcompiler_47.dll (x86_64, i386, aarch64).
-// Full clean-room HLSL/DXBC compiler, preprocessor, disassembler, reflector,
+// Full from-scratch HLSL/DXBC compiler, preprocessor, disassembler, reflector,
 // stripper, blob-part inspector, and shader compressor backed by gfx/dxbc_compiler.zig.
 
 const std = @import("std");

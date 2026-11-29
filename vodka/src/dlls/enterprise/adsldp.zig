@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE adsldp.dll (x86_64, i386, aarch64).
-// Clean-room ADSI LDAP Provider COM server.
+// From-scratch ADSI LDAP Provider COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

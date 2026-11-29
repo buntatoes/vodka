@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3dcompiler_35.dll (x86_64, i386, aarch64).
-// Clean-room HLSL/DXBC compiler v35 backed by dxbc_compiler.zig.
+// From-scratch HLSL/DXBC compiler v35 backed by dxbc_compiler.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

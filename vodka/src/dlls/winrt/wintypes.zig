@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wintypes.dll (x86_64, i386, aarch64).
-// Clean-room WinRT type parsing, namespace resolution, PIID generation, and API contracts.
+// From-scratch WinRT type parsing, namespace resolution, PIID generation, and API contracts.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room TWAIN 2.x Data Source Manager (twain_32.dll) for Vodka.
+// From-scratch TWAIN 2.x Data Source Manager (twain_32.dll) for Vodka.
 // Implements DSM_Entry handling DG_CONTROL, DAT_PARENT, DAT_IDENTITY, and DAT_STATUS.
 
 const std = @import("std");

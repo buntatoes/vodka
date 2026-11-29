@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room vcomp110.dll — Microsoft VC++ 2012 OpenMP 11.0 runtime.
+// Vodka from-scratch vcomp110.dll — Microsoft VC++ 2012 OpenMP 11.0 runtime.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

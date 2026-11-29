@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE kerberos.dll (x86_64, i386, aarch64).
-// Clean-room Kerberos V5 Security Package LSA/User-mode initializer.
+// From-scratch Kerberos V5 Security Package LSA/User-mode initializer.
 
 const std = @import("std");
 const builtin = @import("builtin");

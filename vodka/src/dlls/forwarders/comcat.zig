@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE comcat.dll (COM Component Categories Manager).
+// From-scratch native Windows PE comcat.dll (COM Component Categories Manager).
 
 const std = @import("std");
 const builtin = @import("builtin");

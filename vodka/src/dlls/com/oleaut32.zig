@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE oleaut32.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room OLE Automation: BSTR, VARIANT, SAFEARRAY, Date/Time, scalar
+// From-scratch OLE Automation: BSTR, VARIANT, SAFEARRAY, Date/Time, scalar
 // conversions, IDispatch/ITypeLib, IErrorInfo, and IPicture/IFont backed by com_core.zig.
 
 const std = @import("std");

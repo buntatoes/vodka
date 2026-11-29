@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE profapi.dll — User Profile Folder & Type API.
+// From-scratch Windows PE profapi.dll — User Profile Folder & Type API.
 
 const std = @import("std");
 const builtin = @import("builtin");

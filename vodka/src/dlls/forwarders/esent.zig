@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE esent.dll — Extensible Storage Engine (JET Blue) stateful API.
+// From-scratch Windows PE esent.dll — Extensible Storage Engine (JET Blue) stateful API.
 
 const std = @import("std");
 const builtin = @import("builtin");

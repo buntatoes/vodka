@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE usp10.dll (Uniscribe Complex Script Engine).
+// From-scratch Vodka native Windows PE usp10.dll (Uniscribe Complex Script Engine).
 // Real UTF-16 script run itemization, glyph shaping, advance placement, BiDi L2
 // layout reordering, justification, line-breaking, and ScriptString analysis.
 

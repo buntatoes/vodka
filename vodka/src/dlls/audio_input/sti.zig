@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE sti.dll (x86_64, i386, aarch64).
-// Clean-room Still Image (STI) COM server exposing StiCreateInstanceW/A and IStillImageW.
+// From-scratch Still Image (STI) COM server exposing StiCreateInstanceW/A and IStillImageW.
 
 const std = @import("std");
 const builtin = @import("builtin");

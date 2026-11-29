@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.media.mediacontrol.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.Media.MediaControl & AudioStateMonitor server.
+// From-scratch WinRT Windows.Media.MediaControl & AudioStateMonitor server.
 
 const std = @import("std");
 const builtin = @import("builtin");

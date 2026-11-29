@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE atiadlxx.dll (x86_64, i386, aarch64).
-// Clean-room AMD Display Library (ADL & ADL2) reporting an active
+// From-scratch AMD Display Library (ADL & ADL2) reporting an active
 // AMD Radeon RX 7900 XT (RDNA3, vendor 0x1002) adapter.
 
 const std = @import("std");

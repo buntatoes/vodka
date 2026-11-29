@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msxml6.dll (x86_64, i386, aarch64).
-// Clean-room MSXML 6.0 COM class factory (DOMDocument60, XMLHTTP60, SAXXMLReader60, MXXMLWriter60).
+// From-scratch MSXML 6.0 COM class factory (DOMDocument60, XMLHTTP60, SAXXMLReader60, MXXMLWriter60).
 
 const std = @import("std");
 const builtin = @import("builtin");

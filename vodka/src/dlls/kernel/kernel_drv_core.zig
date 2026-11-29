@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room WDM / NT Kernel Driver runtime core.
+// Vodka from-scratch WDM / NT Kernel Driver runtime core.
 // Shared by ntoskrnl.exe and hal.dll across x86_64, x86, aarch64 Windows PE
 // and host Zig test builds (zero OS syscalls / zero libc dependency).
 
@@ -731,7 +731,7 @@ pub fn exFreePoolWithTag(ptr: ?*anyopaque, tag: u32) void {
     for (&g_pool_slots) |*slot| {
         if (slot.in_use and slot.offset == rel) {
             if (tag != 0 and slot.tag != 0 and slot.tag != tag) {
-                // Still free safely in clean-room mode while preserving integrity.
+                // Still free safely in from-scratch mode while preserving integrity.
             }
             slot.in_use = false;
             slot.size = 0;
@@ -1662,7 +1662,7 @@ pub fn mmFreeContiguousMemory(base_address: ?*anyopaque) void {
 pub fn mmGetPhysicalAddress(base_address: ?*const anyopaque) LARGE_INTEGER {
     const p = base_address orelse return .{ .quad_part = 0 };
     const va: u64 = @intFromPtr(p);
-    // Deterministic clean-room physical address projection within 48-bit physical space
+    // Deterministic from-scratch physical address projection within 48-bit physical space
     return .{ .quad_part = @bitCast(va & 0x0000_FFFF_FFFF_FFFF) };
 }
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE diasymreader.dll (.NET DIA Symbol Reader COM server).
-// Clean-room DllGetClassObject, DllCanUnloadNow, and self-registration.
+// From-scratch DllGetClassObject, DllCanUnloadNow, and self-registration.
 
 const std = @import("std");
 const builtin = @import("builtin");

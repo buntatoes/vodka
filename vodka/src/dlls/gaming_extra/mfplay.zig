@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfplay.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation MFPlay API (MFPCreateMediaPlayer -> IMFPMediaPlayer).
+// From-scratch Media Foundation MFPlay API (MFPCreateMediaPlayer -> IMFPMediaPlayer).
 
 const std = @import("std");
 const builtin = @import("builtin");

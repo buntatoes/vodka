@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkadbg.exe — Clean-room PE64 Debugger Frontend.
+// Vodka native Windows PE64 vodkadbg.exe — From-scratch PE64 Debugger Frontend.
 
 const std = @import("std");
 const rt = @import("win_rt.zig");

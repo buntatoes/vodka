@@ -39,10 +39,12 @@ const MAP_PRIVATE: c_int = 0x02;
 const MAP_FIXED: c_int = 0x10;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_FAILED: usize = std.math.maxInt(usize);
+const MADV_DONTNEED: c_int = 4;
 
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) usize;
 extern "c" fn mprotect(addr: *anyopaque, len: usize, prot: c_int) c_int;
 extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 
 pub fn winProtectToUnix(protect: u32) !c_int {
     if ((protect & PAGE_GUARD) != 0) return PROT_NONE;
@@ -87,6 +89,35 @@ pub const VirtualMemory = struct {
         self.regions.deinit(self.allocator);
     }
 
+    fn mmapAligned64k(hint: ?*anyopaque, size: usize, unix_prot: c_int) !usize {
+        // Fast path: ask kernel directly first; if already 64 KiB aligned, done!
+        const direct = mmap(hint, size, unix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (direct == MAP_FAILED) return error.OutOfMemory;
+        if ((direct & (ALLOC_GRANULARITY - 1)) == 0) {
+            return direct;
+        }
+        // Unaligned (4 KiB aligned): release and over-allocate by ALLOC_GRANULARITY,
+        // then trim the unaligned prefix and suffix to guarantee exact 64 KiB alignment
+        // required by Windows VirtualAlloc / NtAllocateVirtualMemory.
+        _ = munmap(@ptrFromInt(direct), size);
+
+        const over_size = std.math.add(usize, size, ALLOC_GRANULARITY) catch return error.OutOfMemory;
+        const raw = mmap(hint, over_size, unix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) return error.OutOfMemory;
+
+        const aligned = alignUp(raw, ALLOC_GRANULARITY);
+        const prefix = aligned - raw;
+        if (prefix > 0) {
+            _ = munmap(@ptrFromInt(raw), prefix);
+        }
+        const suffix_start = aligned + size;
+        const raw_end = raw + over_size;
+        if (raw_end > suffix_start) {
+            _ = munmap(@ptrFromInt(suffix_start), raw_end - suffix_start);
+        }
+        return aligned;
+    }
+
     pub fn allocate(
         self: *VirtualMemory,
         preferred_base: usize,
@@ -95,15 +126,46 @@ pub const VirtualMemory = struct {
         protect: u32,
     ) !MemoryRegion {
         if (requested_size == 0) return error.InvalidParameter;
-        const size = alignUp(requested_size, PAGE_SIZE);
         const unix_prot = if ((alloc_type & MEM_COMMIT) != 0)
             try winProtectToUnix(protect)
         else
             PROT_NONE;
 
-        const hint: ?*anyopaque = if (preferred_base != 0) @ptrFromInt(alignDown(preferred_base, PAGE_SIZE)) else null;
-        const mapped = mmap(hint, size, unix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mapped == MAP_FAILED) return error.OutOfMemory;
+        // Case 1: MEM_COMMIT (without MEM_RESERVE) inside an already-reserved/committed region.
+        if (preferred_base != 0 and (alloc_type & MEM_COMMIT) != 0 and (alloc_type & MEM_RESERVE) == 0) {
+            const aligned_base = alignDown(preferred_base, PAGE_SIZE);
+            const aligned_size = alignUp((preferred_base - aligned_base) + requested_size, PAGE_SIZE);
+            for (self.regions.items) |*r| {
+                if (aligned_base >= r.base and aligned_base + aligned_size <= r.base + r.size) {
+                    if (mprotect(@ptrFromInt(aligned_base), aligned_size, unix_prot) != 0) {
+                        return error.OutOfMemory;
+                    }
+                    r.state = MEM_COMMIT;
+                    r.protect = protect;
+                    return MemoryRegion{
+                        .base = aligned_base,
+                        .size = aligned_size,
+                        .state = MEM_COMMIT,
+                        .protect = protect,
+                    };
+                }
+            }
+            // Fallback: if committing inside an external mapping (e.g. PE section), mprotect directly.
+            if (mprotect(@ptrFromInt(aligned_base), aligned_size, unix_prot) == 0) {
+                return MemoryRegion{
+                    .base = aligned_base,
+                    .size = aligned_size,
+                    .state = MEM_COMMIT,
+                    .protect = protect,
+                };
+            }
+            return error.InvalidParameter;
+        }
+
+        // Case 2: New reservation (MEM_RESERVE or MEM_RESERVE | MEM_COMMIT or MEM_COMMIT with NULL base).
+        const size = alignUp(requested_size, PAGE_SIZE);
+        const hint: ?*anyopaque = if (preferred_base != 0) @ptrFromInt(alignDown(preferred_base, ALLOC_GRANULARITY)) else null;
+        const mapped = try mmapAligned64k(hint, size, unix_prot);
 
         const region = MemoryRegion{
             .base = mapped,
@@ -130,22 +192,40 @@ pub const VirtualMemory = struct {
                 return old;
             }
         }
+        // Allow VirtualProtect on PE image pages mapped outside VirtualMemory tracking.
+        if (mprotect(@ptrFromInt(aligned_base), aligned_size, unix_prot) == 0) {
+            return PAGE_READWRITE;
+        }
         return error.RegionNotFound;
     }
 
     pub fn freeRegion(self: *VirtualMemory, base: usize, free_type: u32) !void {
+        return self.freeRegionSized(base, 0, free_type);
+    }
+
+    pub fn freeRegionSized(self: *VirtualMemory, base: usize, requested_size: usize, free_type: u32) !void {
         for (self.regions.items, 0..) |*r, idx| {
-            if (r.base == base) {
-                if ((free_type & MEM_RELEASE) != 0) {
+            if ((free_type & MEM_RELEASE) != 0) {
+                if (r.base == base) {
                     _ = munmap(@ptrFromInt(r.base), r.size);
                     _ = self.regions.swapRemove(idx);
                     return;
                 }
-                if ((free_type & MEM_DECOMMIT) != 0) {
-                    _ = mprotect(@ptrFromInt(r.base), r.size, PROT_NONE);
-                    r.state = MEM_RESERVE;
+            } else if ((free_type & MEM_DECOMMIT) != 0) {
+                if (base >= r.base and base < r.base + r.size) {
+                    const aligned_base = alignDown(base, PAGE_SIZE);
+                    const decommit_len = if (requested_size == 0)
+                        (r.base + r.size) - aligned_base
+                    else
+                        @min(alignUp((base - aligned_base) + requested_size, PAGE_SIZE), (r.base + r.size) - aligned_base);
+                    _ = madvise(@ptrFromInt(aligned_base), decommit_len, MADV_DONTNEED);
+                    _ = mprotect(@ptrFromInt(aligned_base), decommit_len, PROT_NONE);
+                    if (aligned_base == r.base and decommit_len == r.size) {
+                        r.state = MEM_RESERVE;
+                    }
                     return;
                 }
+            } else {
                 return error.InvalidParameter;
             }
         }

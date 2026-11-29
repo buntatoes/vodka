@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE toolhelp.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit ToolHelp library: global/local heap walking, module and
+// From-scratch 16-bit ToolHelp library: global/local heap walking, module and
 // task enumeration, memory manager info, and system heap stats.
 
 const std = @import("std");

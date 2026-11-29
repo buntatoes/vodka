@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE twaindsm.dll (x86_64, i386, aarch64).
-// Clean-room TWAIN 2.x Data Source Manager (DSM_Entry).
+// From-scratch TWAIN 2.x Data Source Manager (DSM_Entry).
 
 const std = @import("std");
 const builtin = @import("builtin");

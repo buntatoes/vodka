@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE crtdll.dll (CRT version 40; x86_64, i386, aarch64).
-// Clean-room legacy Windows NT/95 C runtime backed by crt_compat.zig.
+// From-scratch legacy Windows NT/95 C runtime backed by crt_compat.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

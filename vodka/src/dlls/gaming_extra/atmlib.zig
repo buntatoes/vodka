@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE atmlib.dll (x86_64, i386, aarch64).
-// Clean-room Adobe Type Manager (ATM) font library exports.
+// From-scratch Adobe Type Manager (ATM) font library exports.
 
 const std = @import("std");
 const builtin = @import("builtin");

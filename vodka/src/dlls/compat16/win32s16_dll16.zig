@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE win32s16.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Win32s Universal Thunk & Task Bridge.
+// From-scratch 16-bit Win32s Universal Thunk & Task Bridge.
 
 const std = @import("std");
 const builtin = @import("builtin");

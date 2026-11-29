@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vnetbios.vxd (x86_64, i386, aarch64).
-// Clean-room Virtual NetBIOS VxD.
+// From-scratch Virtual NetBIOS VxD.
 
 const std = @import("std");
 const builtin = @import("builtin");

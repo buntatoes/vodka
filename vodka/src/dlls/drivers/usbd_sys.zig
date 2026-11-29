@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows USB Class Driver (usbd.sys).
+// Vodka from-scratch Windows USB Class Driver (usbd.sys).
 // Implements binary USB 2.0/3.0 configuration, interface, and endpoint descriptor
 // parsing, structural validation, bandwidth calculation, and URB configuration builder.
 

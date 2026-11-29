@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msttsengine.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft SAPI Text-to-Speech Engine COM server (ISpTTSEngine).
+// From-scratch Microsoft SAPI Text-to-Speech Engine COM server (ISpTTSEngine).
 
 const std = @import("std");
 const builtin = @import("builtin");

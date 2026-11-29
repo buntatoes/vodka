@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dsdmo.dll (x86_64, i386, aarch64).
-// Clean-room DirectSound DMO audio effects COM server (Chorus, Compressor,
+// From-scratch DirectSound DMO audio effects COM server (Chorus, Compressor,
 // Distortion, Echo, Flanger, Gargle, I3DL2Reverb, ParamEq, WavesReverb).
 
 const std = @import("std");

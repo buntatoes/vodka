@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dxtrans.dll (x86_64, i386, aarch64).
-// Clean-room DirectX Media Transforms COM server.
+// From-scratch DirectX Media Transforms COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

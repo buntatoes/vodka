@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dsound.dll (x86_64, i386, aarch64).
-// Clean-room DirectSound8 & DirectSoundCapture8 with full circular buffer
+// From-scratch DirectSound8 & DirectSoundCapture8 with full circular buffer
 // Lock/Unlock, Play/Stop, Volume/Pan/Frequency, enumeration, and COM class factory.
 
 const std = @import("std");

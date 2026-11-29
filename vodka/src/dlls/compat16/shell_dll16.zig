@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE shell.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Windows Shell: registry key store, drag-drop, ShellExecute,
+// From-scratch 16-bit Windows Shell: registry key store, drag-drop, ShellExecute,
 // icon extraction, environment expansion, and DriveType.
 
 const std = @import("std");

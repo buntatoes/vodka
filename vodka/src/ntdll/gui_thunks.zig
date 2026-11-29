@@ -31,8 +31,97 @@ const WlDisplayFlushFn = *const fn (?*anyopaque) callconv(.c) c_int;
 const WlProxyAddListenerFn = *const fn (?*anyopaque, *const anyopaque, ?*anyopaque) callconv(.c) c_int;
 const WlProxyDestroyFn = *const fn (?*anyopaque) callconv(.c) void;
 const WlProxyMarshalCtor0Fn = *const fn (?*anyopaque, u32, *const anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque;
+const WlProxyMarshalCtorObjFn = *const fn (?*anyopaque, u32, *const anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque;
 const WlProxyMarshalCtorBindFn = *const fn (?*anyopaque, u32, *const anyopaque, u32, u32, [*:0]const u8, u32, ?*anyopaque) callconv(.c) ?*anyopaque;
 const WlProxyMarshal0Fn = *const fn (?*anyopaque, u32) callconv(.c) void;
+const WlProxyMarshalU32Fn = *const fn (?*anyopaque, u32, u32) callconv(.c) void;
+const WlProxyMarshalStrFn = *const fn (?*anyopaque, u32, [*:0]const u8) callconv(.c) void;
+
+const WlMessage = extern struct {
+    name: [*:0]const u8,
+    signature: [*:0]const u8,
+    types: [*]?*const WlInterface,
+};
+
+const WlInterface = extern struct {
+    name: [*:0]const u8,
+    version: c_int,
+    method_count: c_int,
+    methods: ?[*]const WlMessage,
+    event_count: c_int,
+    events: ?[*]const WlMessage,
+};
+
+var g_wl_null_types = [_]?*const WlInterface{ null, null, null, null };
+var g_xdg_get_surf_types = [_]?*const WlInterface{ &g_xdg_surface_interface, null };
+var g_xdg_get_top_types = [_]?*const WlInterface{&g_xdg_toplevel_interface};
+
+const g_xdg_wm_base_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "create_positioner", .signature = "n", .types = &g_wl_null_types },
+    .{ .name = "get_xdg_surface", .signature = "no", .types = &g_xdg_get_surf_types },
+    .{ .name = "pong", .signature = "u", .types = &g_wl_null_types },
+};
+const g_xdg_wm_base_events = [_]WlMessage{
+    .{ .name = "ping", .signature = "u", .types = &g_wl_null_types },
+};
+const g_xdg_wm_base_interface = WlInterface{
+    .name = "xdg_wm_base",
+    .version = 2,
+    .method_count = g_xdg_wm_base_requests.len,
+    .methods = &g_xdg_wm_base_requests,
+    .event_count = g_xdg_wm_base_events.len,
+    .events = &g_xdg_wm_base_events,
+};
+
+const g_xdg_surface_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "get_toplevel", .signature = "n", .types = &g_xdg_get_top_types },
+    .{ .name = "get_popup", .signature = "n?oo", .types = &g_wl_null_types },
+    .{ .name = "set_window_geometry", .signature = "iiii", .types = &g_wl_null_types },
+    .{ .name = "ack_configure", .signature = "u", .types = &g_wl_null_types },
+};
+const g_xdg_surface_events = [_]WlMessage{
+    .{ .name = "configure", .signature = "u", .types = &g_wl_null_types },
+};
+const g_xdg_surface_interface = WlInterface{
+    .name = "xdg_surface",
+    .version = 2,
+    .method_count = g_xdg_surface_requests.len,
+    .methods = &g_xdg_surface_requests,
+    .event_count = g_xdg_surface_events.len,
+    .events = &g_xdg_surface_events,
+};
+
+const g_xdg_toplevel_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "set_parent", .signature = "?o", .types = &g_wl_null_types },
+    .{ .name = "set_title", .signature = "s", .types = &g_wl_null_types },
+    .{ .name = "set_app_id", .signature = "s", .types = &g_wl_null_types },
+};
+const g_xdg_toplevel_events = [_]WlMessage{
+    .{ .name = "configure", .signature = "iia", .types = &g_wl_null_types },
+    .{ .name = "close", .signature = "", .types = &g_wl_null_types },
+};
+const g_xdg_toplevel_interface = WlInterface{
+    .name = "xdg_toplevel",
+    .version = 2,
+    .method_count = g_xdg_toplevel_requests.len,
+    .methods = &g_xdg_toplevel_requests,
+    .event_count = g_xdg_toplevel_events.len,
+    .events = &g_xdg_toplevel_events,
+};
+
+const XdgWmBaseListener = extern struct {
+    ping: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
+};
+const XdgSurfaceListener = extern struct {
+    configure: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
+};
+const XdgToplevelListener = extern struct {
+    configure: *const fn (?*anyopaque, ?*anyopaque, i32, i32, ?*anyopaque) callconv(.c) void,
+    close: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+};
 
 const WlRegistryListener = extern struct {
     global: *const fn (?*anyopaque, ?*anyopaque, u32, [*:0]const u8, u32) callconv(.c) void,
@@ -52,19 +141,54 @@ const WlClientState = struct {
     display: ?*anyopaque = null,
     registry: ?*anyopaque = null,
     compositor: ?*anyopaque = null,
+    xdg_wm_base: ?*anyopaque = null,
     fn_roundtrip: ?WlDisplayRoundtripFn = null,
     fn_dispatch_pending: ?WlDisplayDispatchPendingFn = null,
     fn_flush: ?WlDisplayFlushFn = null,
+    fn_add_listener: ?WlProxyAddListenerFn = null,
     fn_proxy_destroy: ?WlProxyDestroyFn = null,
     fn_marshal_ctor0: ?WlProxyMarshalCtor0Fn = null,
+    fn_marshal_ctor_obj: ?WlProxyMarshalCtorObjFn = null,
     fn_marshal_bind: ?WlProxyMarshalCtorBindFn = null,
     fn_marshal0: ?WlProxyMarshal0Fn = null,
+    fn_marshal_u32: ?WlProxyMarshalU32Fn = null,
+    fn_marshal_str: ?WlProxyMarshalStrFn = null,
     iface_registry: ?*const anyopaque = null,
     iface_compositor: ?*const anyopaque = null,
     iface_surface: ?*const anyopaque = null,
 };
 
 var g_wl_client = WlClientState{};
+
+fn xdgWmBasePingCb(_: ?*anyopaque, wm_base: ?*anyopaque, serial: u32) callconv(.c) void {
+    if (g_wl_client.fn_marshal_u32) |mu| mu(wm_base, 3, serial); // pong = opcode 3
+}
+const g_xdg_wm_base_listener = XdgWmBaseListener{ .ping = xdgWmBasePingCb };
+
+fn xdgSurfaceConfigureCb(_: ?*anyopaque, xdg_surf: ?*anyopaque, serial: u32) callconv(.c) void {
+    if (g_wl_client.fn_marshal_u32) |mu| mu(xdg_surf, 4, serial); // ack_configure = opcode 4
+}
+const g_xdg_surface_listener = XdgSurfaceListener{ .configure = xdgSurfaceConfigureCb };
+
+fn xdgToplevelConfigureCb(data: ?*anyopaque, _: ?*anyopaque, w: i32, h: i32, _: ?*anyopaque) callconv(.c) void {
+    if (data) |d| {
+        const rec: *WindowRecord = @ptrCast(@alignCast(d));
+        if (w > 0 and h > 0) {
+            rec.width = w;
+            rec.height = h;
+        }
+    }
+}
+fn xdgToplevelCloseCb(data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (data) |d| {
+        const rec: *WindowRecord = @ptrCast(@alignCast(d));
+        _ = thunkPostMessageW(rec.hwnd, 0x0010, 0, 0); // WM_CLOSE
+    }
+}
+const g_xdg_toplevel_listener = XdgToplevelListener{
+    .configure = xdgToplevelConfigureCb,
+    .close = xdgToplevelCloseCb,
+};
 
 fn wlRegistryGlobalCb(_: ?*anyopaque, reg: ?*anyopaque, name: u32, iface_c: [*:0]const u8, version: u32) callconv(.c) void {
     const iface = std.mem.span(iface_c);
@@ -73,6 +197,15 @@ fn wlRegistryGlobalCb(_: ?*anyopaque, reg: ?*anyopaque, name: u32, iface_c: [*:0
             if (g_wl_client.iface_compositor) |ci| {
                 const ver = @min(version, 4);
                 g_wl_client.compositor = bind_fn(reg, 0, ci, ver, name, iface_c, ver, null);
+            }
+        }
+    } else if (std.mem.eql(u8, iface, "xdg_wm_base") and g_wl_client.xdg_wm_base == null) {
+        if (g_wl_client.fn_marshal_bind) |bind_fn| {
+            const ver = @min(version, 2);
+            const wm = bind_fn(reg, 0, &g_xdg_wm_base_interface, ver, name, iface_c, ver, null);
+            g_wl_client.xdg_wm_base = wm;
+            if (wm != null) {
+                if (g_wl_client.fn_add_listener) |al| _ = al(wm, &g_xdg_wm_base_listener, null);
             }
         }
     }
@@ -98,23 +231,33 @@ fn ensureWlClientConnected() bool {
     const flush_fn: WlDisplayFlushFn = @ptrCast(@alignCast(dlsym(h, "wl_display_flush") orelse return false));
     const add_listener: WlProxyAddListenerFn = @ptrCast(@alignCast(dlsym(h, "wl_proxy_add_listener") orelse return false));
     const proxy_destroy: WlProxyDestroyFn = @ptrCast(@alignCast(dlsym(h, "wl_proxy_destroy") orelse return false));
-    const marshal_ctor0: WlProxyMarshalCtor0Fn = @ptrCast(@alignCast(dlsym(h, "wl_proxy_marshal_constructor") orelse return false));
+    const marshal_ctor_raw = dlsym(h, "wl_proxy_marshal_constructor") orelse return false;
+    const marshal_ctor0: WlProxyMarshalCtor0Fn = @ptrCast(@alignCast(marshal_ctor_raw));
+    const marshal_ctor_obj: WlProxyMarshalCtorObjFn = @ptrCast(@alignCast(marshal_ctor_raw));
     const marshal_bind: WlProxyMarshalCtorBindFn = @ptrCast(@alignCast(dlsym(h, "wl_proxy_marshal_constructor_versioned") orelse return false));
-    const marshal0: WlProxyMarshal0Fn = @ptrCast(@alignCast(dlsym(h, "wl_proxy_marshal") orelse return false));
+    const marshal_raw = dlsym(h, "wl_proxy_marshal") orelse return false;
+    const marshal0: WlProxyMarshal0Fn = @ptrCast(@alignCast(marshal_raw));
+    const marshal_u32: WlProxyMarshalU32Fn = @ptrCast(@alignCast(marshal_raw));
+    const marshal_str: WlProxyMarshalStrFn = @ptrCast(@alignCast(marshal_raw));
 
     const iface_reg = dlsym(h, "wl_registry_interface") orelse return false;
     const iface_comp = dlsym(h, "wl_compositor_interface") orelse return false;
     const iface_surf = dlsym(h, "wl_surface_interface") orelse return false;
+    g_xdg_get_surf_types[1] = @ptrCast(@alignCast(iface_surf));
 
     const disp = connect(null) orelse return false;
     g_wl_client.display = disp;
     g_wl_client.fn_roundtrip = roundtrip;
     g_wl_client.fn_dispatch_pending = dispatch_p;
     g_wl_client.fn_flush = flush_fn;
+    g_wl_client.fn_add_listener = add_listener;
     g_wl_client.fn_proxy_destroy = proxy_destroy;
     g_wl_client.fn_marshal_ctor0 = marshal_ctor0;
+    g_wl_client.fn_marshal_ctor_obj = marshal_ctor_obj;
     g_wl_client.fn_marshal_bind = marshal_bind;
     g_wl_client.fn_marshal0 = marshal0;
+    g_wl_client.fn_marshal_u32 = marshal_u32;
+    g_wl_client.fn_marshal_str = marshal_str;
     g_wl_client.iface_registry = iface_reg;
     g_wl_client.iface_compositor = iface_comp;
     g_wl_client.iface_surface = iface_surf;
@@ -260,6 +403,8 @@ const WindowRecord = struct {
     hwnd: usize = 0,
     wl_id: u32 = 0,
     wl_client_surface: ?*anyopaque = null,
+    wl_xdg_surface: ?*anyopaque = null,
+    wl_xdg_toplevel: ?*anyopaque = null,
     x: i32 = 0,
     y: i32 = 0,
     width: i32 = 640,
@@ -284,8 +429,37 @@ pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
                     // wl_compositor_create_surface = opcode 0
                     rec.wl_client_surface = ctor(comp, 0, si, null);
                     if (rec.wl_client_surface) |s| {
-                        // wl_surface_commit = opcode 6
+                        // Attach real xdg_surface + xdg_toplevel role so Wayland compositors display the window!
+                        if (g_wl_client.xdg_wm_base) |wm| {
+                            if (g_wl_client.fn_marshal_ctor_obj) |ctor_obj| {
+                                const xs = ctor_obj(wm, 2, &g_xdg_surface_interface, null, s); // get_xdg_surface
+                                rec.wl_xdg_surface = xs;
+                                if (xs != null) {
+                                    if (g_wl_client.fn_add_listener) |al| _ = al(xs, &g_xdg_surface_listener, rec);
+                                    const xt = ctor(xs, 1, &g_xdg_toplevel_interface, null); // get_toplevel
+                                    rec.wl_xdg_toplevel = xt;
+                                    if (xt != null) {
+                                        if (g_wl_client.fn_add_listener) |al| _ = al(xt, &g_xdg_toplevel_listener, rec);
+                                        if (g_wl_client.fn_marshal_str) |ms| {
+                                            var title_z: [256]u8 = @splat(0);
+                                            const tlen = @min(rec.title_len, title_z.len - 1);
+                                            if (tlen > 0) {
+                                                @memcpy(title_z[0..tlen], rec.title[0..tlen]);
+                                                ms(xt, 2, @ptrCast(&title_z)); // set_title
+                                            } else {
+                                                ms(xt, 2, "Vodka");
+                                            }
+                                            ms(xt, 3, "vodka"); // set_app_id
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // wl_surface_commit = opcode 6, followed by roundtrip so initial xdg_surface.configure is acked
                         if (g_wl_client.fn_marshal0) |m0| m0(s, 6);
+                        if (g_wl_client.fn_roundtrip) |rt| {
+                            if (g_wl_client.display) |d| _ = rt(d);
+                        }
                         flushWaylandDisplay();
                     }
                 }

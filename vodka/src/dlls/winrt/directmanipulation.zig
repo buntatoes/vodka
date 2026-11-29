@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE directmanipulation.dll (x86_64, i386, aarch64).
-// Clean-room DirectManipulation COM and WinRT server.
+// From-scratch DirectManipulation COM and WinRT server.
 
 const std = @import("std");
 const builtin = @import("builtin");

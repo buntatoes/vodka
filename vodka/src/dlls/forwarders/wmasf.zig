@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE wmasf.dll (Windows Media ASF Object Factory).
+// From-scratch Vodka native Windows PE wmasf.dll (Windows Media ASF Object Factory).
 
 const std = @import("std");
 const builtin = @import("builtin");

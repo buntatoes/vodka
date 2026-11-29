@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE oledb32.dll (x86_64, i386, aarch64).
-// Clean-room OLE DB Core Services COM server (CLSID_MSDAINITIALIZE -> IDataInitialize).
+// From-scratch OLE DB Core Services COM server (CLSID_MSDAINITIALIZE -> IDataInitialize).
 
 const std = @import("std");
 const builtin = @import("builtin");

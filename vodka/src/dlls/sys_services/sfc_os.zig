@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE sfc_os.dll (x86_64, i386, aarch64).
-// Clean-room Windows File Protection & System Restore API.
+// From-scratch Windows File Protection & System Restore API.
 
 const std = @import("std");
 const builtin = @import("builtin");

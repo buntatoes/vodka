@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE t2embed.dll (x86_64, i386, aarch64).
-// Clean-room OpenType / TrueType Embedded Font Services (TTLoadEmbeddedFont,
+// From-scratch OpenType / TrueType Embedded Font Services (TTLoadEmbeddedFont,
 // TTDeleteEmbeddedFont, TTGetEmbeddingType, TTIsEmbeddingEnabled, TTEmbedFont).
 
 const std = @import("std");

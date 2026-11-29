@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room uxtheme.dll (Windows Visual Styles / "Vodka Light" Theme Engine).
+// Vodka from-scratch uxtheme.dll (Windows Visual Styles / "Vodka Light" Theme Engine).
 // Provides HTHEME handle management, theme color/metric/part-size queries,
 // background rendering into GDI DCs, and active theme name reporting.
 

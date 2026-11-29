@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Security, Registry, SCM, ETW, EventLog, Credential Manager,
+// Vodka from-scratch Security, Registry, SCM, ETW, EventLog, Credential Manager,
 // LSA, and CryptoAPI engine shared by advapi32.dll and sechost.dll.
 // Zero OS syscalls, zero libc dependencies; portable across x86_64, i386, and aarch64 PE.
 

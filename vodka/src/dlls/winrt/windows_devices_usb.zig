@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.devices.usb.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.Devices.Usb activation server.
+// From-scratch WinRT Windows.Devices.Usb activation server.
 
 const std = @import("std");
 const builtin = @import("builtin");

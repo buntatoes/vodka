@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp140_2.dll — MSVC C++17 Special Mathematical Functions runtime.
+// Vodka from-scratch msvcp140_2.dll — MSVC C++17 Special Mathematical Functions runtime.
 // Exports all 42 ISO C++17 __std_smf_* f64/f32 special math routines plus __std_smf_hypot3/f.
 
 const std = @import("std");

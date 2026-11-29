@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmscript.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic AudioScripting COM server.
+// From-scratch DirectMusic AudioScripting COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

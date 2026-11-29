@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE avrt.dll (x86_64, i386, aarch64).
-// Clean-room Multimedia Class Scheduler Service (MMCSS) thread priority APIs.
+// From-scratch Multimedia Class Scheduler Service (MMCSS) thread priority APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

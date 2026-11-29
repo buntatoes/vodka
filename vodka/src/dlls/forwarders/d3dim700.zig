@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE d3dim700.dll (Direct3D 7 Immediate Mode).
+// From-scratch Vodka native Windows PE d3dim700.dll (Direct3D 7 Immediate Mode).
 
 const std = @import("std");
 const builtin = @import("builtin");

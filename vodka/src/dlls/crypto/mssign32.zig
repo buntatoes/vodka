@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mssign32.dll (x86_64, i386, aarch64).
-// Clean-room Authenticode SignerSign/SignerSignEx and PVK key helpers.
+// From-scratch Authenticode SignerSign/SignerSignEx and PVK key helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

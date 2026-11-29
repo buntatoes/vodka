@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room dpnhupnp.dll (DirectPlay NAT Helper UPnP COM API).
+// Vodka from-scratch dpnhupnp.dll (DirectPlay NAT Helper UPnP COM API).
 // Backed by net_core.zig across x86_64, i386, and aarch64 Windows PE.
 
 const std = @import("std");

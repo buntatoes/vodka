@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dcomp.dll (x86_64, i386, aarch64).
-// Clean-room DirectComposition device, target, visual, and surface handle APIs.
+// From-scratch DirectComposition device, target, visual, and surface handle APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

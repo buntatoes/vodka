@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ctl3d.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit 3D Controls library (v1/v2 API).
+// From-scratch 16-bit 3D Controls library (v1/v2 API).
 
 const std = @import("std");
 const builtin = @import("builtin");

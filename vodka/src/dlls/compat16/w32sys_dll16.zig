@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE w32sys.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Win32s System Helper (version, PE format check, info).
+// From-scratch 16-bit Win32s System Helper (version, PE format check, info).
 
 const std = @import("std");
 const builtin = @import("builtin");

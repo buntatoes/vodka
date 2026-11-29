@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE comctl32_v6.dll (Common Controls v6.16 SxS).
-// Re-exports the full clean-room ComCtl32 API with v6.16 version reporting.
+// Re-exports the full from-scratch ComCtl32 API with v6.16 version reporting.
 
 const std = @import("std");
 const builtin = @import("builtin");

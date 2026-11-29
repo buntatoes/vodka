@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE olesvr.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit OLE 1.0 Server Library.
+// From-scratch 16-bit OLE 1.0 Server Library.
 
 const std = @import("std");
 const builtin = @import("builtin");

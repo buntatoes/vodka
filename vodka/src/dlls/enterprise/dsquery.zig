@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dsquery.dll (x86_64, i386, aarch64).
-// Clean-room Active Directory Common Query COM server.
+// From-scratch Active Directory Common Query COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

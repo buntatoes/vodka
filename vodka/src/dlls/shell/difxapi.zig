@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE difxapi.dll (Driver Install Frameworks API).
-// Clean-room DriverPackageInstall/Preinstall/Uninstall/GetPath and log callbacks.
+// From-scratch DriverPackageInstall/Preinstall/Uninstall/GetPath and log callbacks.
 
 const std = @import("std");
 const builtin = @import("builtin");

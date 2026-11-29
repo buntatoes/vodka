@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room urlmon.dll (OLE32 URL Moniker & MIME Sniffing API).
+// Vodka from-scratch urlmon.dll (OLE32 URL Moniker & MIME Sniffing API).
 // Backed by net_core.zig across x86_64, i386, and aarch64 Windows PE.
 
 const std = @import("std");

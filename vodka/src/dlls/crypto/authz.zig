@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE authz.dll (x86_64, i386, aarch64).
-// Clean-room Windows Authorization Framework (Authz) Resource Manager & Access Check.
+// From-scratch Windows Authorization Framework (Authz) Resource Manager & Access Check.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE crypt32.dll (x86_64, i386, aarch64).
-// Clean-room X.509 Certificate Store, DPAPI, Base64/Hex, PKCS#7/CMS, PFX & ASN.1 engine.
+// From-scratch X.509 Certificate Store, DPAPI, Base64/Hex, PKCS#7/CMS, PFX & ASN.1 engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

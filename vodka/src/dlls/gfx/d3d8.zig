@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3d8.dll (x86_64, i386, aarch64).
-// Clean-room Direct3D 8 interface creation and SM1.x vertex/pixel shader validation.
+// From-scratch Direct3D 8 interface creation and SM1.x vertex/pixel shader validation.
 
 const std = @import("std");
 const builtin = @import("builtin");

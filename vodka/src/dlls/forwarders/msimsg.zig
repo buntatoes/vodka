@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows Installer Localized Message Table (msimsg.dll) for Vodka.
+// From-scratch Windows Installer Localized Message Table (msimsg.dll) for Vodka.
 // Covers standard Windows Installer error codes (1601..1654 and core status codes).
 
 const std = @import("std");

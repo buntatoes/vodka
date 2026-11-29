@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msdasql.dll (x86_64, i386, aarch64).
-// Clean-room OLE DB Provider for ODBC Drivers COM server.
+// From-scratch OLE DB Provider for ODBC Drivers COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

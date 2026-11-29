@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE l3codeca.acm (x86_64, i386, aarch64).
-// Clean-room MPEG-1/2 Layer III (MP3) ACM codec installable driver.
+// From-scratch MPEG-1/2 Layer III (MP3) ACM codec installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

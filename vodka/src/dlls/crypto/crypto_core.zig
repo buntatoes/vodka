@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Cryptography, X.509/PKI, DPAPI, WinTrust,
+// Unified from-scratch Vodka Cryptography, X.509/PKI, DPAPI, WinTrust,
 // SSPI/TLS/Auth, AMSI, and WMI COM Engine (crypto_core.zig).
 // Backed by Zig std.crypto; portable across x86_64-windows, i386-windows,
 // aarch64-windows, and host zig test with zero 64-bit atomics.
@@ -1481,7 +1481,7 @@ pub fn bcryptSignHash(
         return STATUS_SUCCESS;
     }
 
-    // RSA / DSA clean-room deterministic MAC-bound signature (64 bytes)
+    // RSA / DSA from-scratch deterministic MAC-bound signature (64 bytes)
     p_res.* = 64;
     if (sig_out == null) return STATUS_SUCCESS;
     if (sig_len < 64) return STATUS_BUFFER_TOO_SMALL;
@@ -4843,7 +4843,7 @@ pub const g_wmi_factory_vtbl = com_base.IClassFactoryVtbl{
 pub var g_wmi_factory = com_base.ComObject{ .lpVtbl = &g_wmi_factory_vtbl };
 
 // ============================================================================
-// 12. Comprehensive Clean-Room Unit Tests
+// 12. Comprehensive From-Scratch Unit Tests
 // ============================================================================
 
 test "CNG SHA-256, MD5, SHA-1, and HMAC-SHA256 NIST/RFC test vectors" {

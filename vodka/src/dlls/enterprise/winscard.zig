@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winscard.dll (x86_64, i386, aarch64).
-// Clean-room PC/SC Smart Card Resource Manager Client API.
+// From-scratch PC/SC Smart Card Resource Manager Client API.
 
 const std = @import("std");
 const builtin = @import("builtin");

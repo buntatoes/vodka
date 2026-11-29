@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE icmui.dll (x86_64, i386, aarch64).
-// Clean-room Image Color Management UI (SetupColorMatchingA/W).
+// From-scratch Image Color Management UI (SetupColorMatchingA/W).
 
 const std = @import("std");
 const builtin = @import("builtin");

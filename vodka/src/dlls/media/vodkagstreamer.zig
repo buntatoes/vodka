@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vodkagstreamer.dll (x86_64, i386, aarch64).
-// Clean-room media pipeline factory & COM class object bridging DirectShow and
+// From-scratch media pipeline factory & COM class object bridging DirectShow and
 // Media Foundation graphs to Vodka's native DSP, demuxer, and codec pipelines.
 
 const std = @import("std");
@@ -15,7 +15,7 @@ pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPani
 const win_cc = mc.win_cc;
 const DllBool = mc.DllBool;
 
-// Clean-room pipeline bridge: Silent Hill fog clears when every pad negotiates cleanly.
+// From-scratch pipeline bridge: Silent Hill fog clears when every pad negotiates cleanly.
 fn createVodkaGstObject(_: ?*const mc.Guid, ppv: *?*anyopaque) i32 {
     return mc.dsCreateBaseFilter(ppv);
 }

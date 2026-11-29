@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows NDIS 6.50 kernel driver (ndis.sys).
+// Vodka from-scratch Windows NDIS 6.50 kernel driver (ndis.sys).
 // Implements NDIS pool memory, events, spinlocks, miniport & protocol driver
 // registration, configuration store, NetBufferList pools, and timers.
 

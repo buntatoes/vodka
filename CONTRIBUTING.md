@@ -25,10 +25,19 @@ zig build test
 ## Testing Notes
 
 Current development and validation are performed on an **AMD Ryzen CPU** and **AMD Radeon RX 7900 XT**. When opening an issue or pull request, please include:
-- CPU and GPU model + driver stack (Mesa/RADV, NVIDIA proprietary/NVK, Intel ANV)
-- Linux kernel version (including whether `/dev/ntsync` is enabled)
-- Desktop / Wayland compositor (KWin, Sway, Hyprland, GNOME Mutter, Gamescope, etc.)
+- CPU and GPU model + driver/Mesa version (Mesa/RADV, NVIDIA proprietary/NVK, Intel ANV)
+- Linux distro and kernel version (including whether `/dev/ntsync` is enabled)
+- Display server (**Wayland** + compositor such as KWin, Sway, Hyprland, GNOME Mutter, or Gamescope vs. **X11**)
 - Output of `zig build test` and reproduction steps
+
+### Reporting Game Issues
+
+If you are reporting an issue with a specific game, please open a GitHub issue on [buntatoes/vodka](https://github.com/buntatoes/vodka/issues) (or [buntatoes/pisco](https://github.com/buntatoes/pisco/issues) when running through Pisco / Steam Play) with:
+- **Game title** (and Steam AppID / launcher, plus any launch options used)
+- **Steps to replicate** the issue
+- **Hardware & OS details** (CPU, GPU + driver/Mesa version, Linux distro, kernel version, display server Wayland vs. X11)
+- **Pisco version** used (and Vodka/Bitters/Tonic version or branch/commit if built from source)
+- **Logs (optional, helpful)** — `PROTON_LOG=1` / `PISCO_LOG=1` and `BITTERS_LOG_LEVEL=info` output (scrubbed of personal paths or credentials)
 
 ## Pull Request Checklist
 

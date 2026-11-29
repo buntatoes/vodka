@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE colorcnv.dll (x86_64, i386, aarch64).
-// Clean-room Color Converter MFT/DMO backed by real BT.601 / BT.709 YUV420 / NV12 / YUY2 <-> BGRA32 DSP.
+// From-scratch Color Converter MFT/DMO backed by real BT.601 / BT.709 YUV420 / NV12 / YUY2 <-> BGRA32 DSP.
 
 const std = @import("std");
 const builtin = @import("builtin");

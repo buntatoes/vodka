@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mp3dmod.dll (x86_64, i386, aarch64).
-// Clean-room MP3 Decoder DirectX Media Object COM server with MPEG-1/2 Layer III framing.
+// From-scratch MP3 Decoder DirectX Media Object COM server with MPEG-1/2 Layer III framing.
 
 const std = @import("std");
 const builtin = @import("builtin");

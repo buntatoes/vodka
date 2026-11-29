@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mscoree.dll (x86_64, i386, aarch64).
-// Clean-room .NET CLR Hosting Shim (CLRCreateInstance, CorBindToRuntimeEx,
+// From-scratch .NET CLR Hosting Shim (CLRCreateInstance, CorBindToRuntimeEx,
 // GetCORVersion, GetCORSystemDirectory, StrongName, ND_* helpers).
 
 const std = @import("std");

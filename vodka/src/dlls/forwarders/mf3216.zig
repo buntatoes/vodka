@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Enhanced Metafile 32-to-16 Converter (mf3216.dll) for Vodka.
+// From-scratch Enhanced Metafile 32-to-16 Converter (mf3216.dll) for Vodka.
 // Validates EMF binary headers (ENHMETA_SIGNATURE 0x464D4520) and emits valid
 // Windows Metafile (WMF) headers and viewport records.
 

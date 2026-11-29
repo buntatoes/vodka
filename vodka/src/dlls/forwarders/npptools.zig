@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE npptools.dll (Network Packet Provider Tools).
+// From-scratch native Windows PE npptools.dll (Network Packet Provider Tools).
 
 const std = @import("std");
 const builtin = @import("builtin");

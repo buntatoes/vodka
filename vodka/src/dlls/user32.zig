@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE user32.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// Full clean-room Win32 User32 window manager, message queue, clipboard, timers,
+// Full from-scratch Win32 User32 window manager, message queue, clipboard, timers,
 // menus, display monitors, input state, and DPI awareness wired to win/win_core.zig.
 
 const std = @import("std");

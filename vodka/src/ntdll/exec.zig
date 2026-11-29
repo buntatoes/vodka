@@ -146,19 +146,24 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
         .fast_peb_lock = @intFromPtr(&fast_peb_lock),
     };
     crt_win32_thunks.setCurrentPeb(@intFromPtr(&peb_inst));
+    crt_win32_thunks.setImageBaseLookup(loader.ModuleLoader.findLoadedImageBase);
     os_thunks.setThreadInheritPebTls(@intFromPtr(&peb_inst), mod_loader.tlsArrayPtr());
+    os_thunks.setThreadTlsAllocator(loader.ModuleLoader.allocPerThreadTlsArray);
     seh.installSignalHandlers();
 
     var stack_anchor: usize = 0;
     const sp_approx = @intFromPtr(&stack_anchor);
+    const stack_top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
+    const main_tid = os_thunks.allocThreadId();
+    os_thunks.setCurrentThreadId(main_tid);
     var teb_inst = teb.Teb64{
         .tib = .{
-            .stack_base = sp_approx + 0x10000,
-            .stack_limit = if (sp_approx > 0x400000) sp_approx - 0x400000 else 0x1000,
+            .stack_base = stack_top,
+            .stack_limit = if (stack_top > 0x100000) stack_top - 0x100000 else 0x1000,
         },
         .client_id = .{
             .unique_process = @intCast(@max(getpid(), 1)),
-            .unique_thread = @intCast(@max(getpid(), 1)),
+            .unique_thread = main_tid,
         },
         .thread_local_storage_pointer = mod_loader.tlsArrayPtr(),
         .peb = @intFromPtr(&peb_inst),

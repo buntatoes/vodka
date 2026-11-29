@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Standard OLE 1.0 TypeLib DLL (stdole32.tlb) for Vodka.
+// From-scratch Standard OLE 1.0 TypeLib DLL (stdole32.tlb) for Vodka.
 // Embeds a valid binary MSFT (0x5446534D) TypeLib header, segment directory,
 // LIBID_STDOLE v1.0 GUID table, and library name table.
 

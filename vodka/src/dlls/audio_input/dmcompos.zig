@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmcompos.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic Composer / ChordMap / Template COM server.
+// From-scratch DirectMusic Composer / ChordMap / Template COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

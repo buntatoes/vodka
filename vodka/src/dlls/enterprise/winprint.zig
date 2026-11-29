@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winprint.dll (x86_64, i386, aarch64).
-// Clean-room Standard Print Processor (RAW, NT EMF 1.008, TEXT).
+// From-scratch Standard Print Processor (RAW, NT EMF 1.008, TEXT).
 
 const std = @import("std");
 const builtin = @import("builtin");

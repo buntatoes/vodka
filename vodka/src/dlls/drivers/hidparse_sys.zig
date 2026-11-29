@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows HID Parser kernel driver (hidparse.sys).
+// Vodka from-scratch Windows HID Parser kernel driver (hidparse.sys).
 // Implements full USB HID 1.11 report descriptor parsing, preparsed data
 // capability queries, bit-level usage/button/value extraction and encoding,
 // usage list diffing, and HID Keyboard Usage -> i8042 Set 1 scancode translation.

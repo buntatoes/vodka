@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE display.drv16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Display Driver: cursor positioning, driver inquiry,
+// From-scratch 16-bit Display Driver: cursor positioning, driver inquiry,
 // resource ID resolution, and repaint control.
 
 const std = @import("std");

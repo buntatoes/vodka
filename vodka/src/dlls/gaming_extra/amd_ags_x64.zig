@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE amd_ags_x64.dll (x86_64, i386, aarch64).
-// Clean-room AMD GPU Services (AGS 6.2.0) implementation reporting an
+// From-scratch AMD GPU Services (AGS 6.2.0) implementation reporting an
 // AMD Radeon RX 7900 XT (RDNA3, vendor 0x1002) hardware profile.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mmdevapi.dll (x86_64, i386, aarch64).
-// Clean-room WASAPI / Multimedia Device Enumerator COM server exposing
+// From-scratch WASAPI / Multimedia Device Enumerator COM server exposing
 // IMMDeviceEnumerator, IMMDeviceCollection, IMMDevice ("Vodka PipeWire Audio Output"),
 // IAudioClient, IAudioRenderClient, IAudioCaptureClient, ISimpleAudioVolume,
 // and ActivateAudioInterfaceAsync.

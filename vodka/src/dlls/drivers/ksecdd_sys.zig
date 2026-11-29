@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Kernel Security Support Provider driver (ksecdd.sys).
+// Vodka from-scratch Windows Kernel Security Support Provider driver (ksecdd.sys).
 // Provides SystemPrng, SSPI credential/context lifecycle, HMAC-SHA256 message
 // signing & verification, ChaCha20+MAC message sealing, well-known SID lookup,
 // kernel BCrypt helpers, and LSA logon process registration.

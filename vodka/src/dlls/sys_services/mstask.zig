@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mstask.dll (x86_64, i386, aarch64).
-// Clean-room Legacy Task Scheduler (ITaskScheduler 1.0) COM & NetrJob API.
+// From-scratch Legacy Task Scheduler (ITaskScheduler 1.0) COM & NetrJob API.
 
 const std = @import("std");
 const builtin = @import("builtin");

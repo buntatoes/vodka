@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msimtf.dll (x86_64, i386, aarch64).
-// Clean-room Active IMM / TSF bridge server.
+// From-scratch Active IMM / TSF bridge server.
 
 const std = @import("std");
 const builtin = @import("builtin");

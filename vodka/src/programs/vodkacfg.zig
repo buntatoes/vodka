@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkacfg.exe — Clean-room Vodka Prefix Configurator.
+// Vodka native Windows PE64 vodkacfg.exe — From-scratch Vodka Prefix Configurator.
 
 const std = @import("std");
 const rt = @import("win_rt.zig");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ucrtbase.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room Universal C Runtime (C11 / UCRT) backed by crt/crt_core.zig.
+// From-scratch Universal C Runtime (C11 / UCRT) backed by crt/crt_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

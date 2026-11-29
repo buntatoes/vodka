@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ctl3d32.dll (x86_64, i386, aarch64).
-// Clean-room 3D Controls library (Ctl3dRegister, Ctl3dUnregister, Ctl3dAutoSubclass).
+// From-scratch 3D Controls library (Ctl3dRegister, Ctl3dUnregister, Ctl3dAutoSubclass).
 
 const std = @import("std");
 const builtin = @import("builtin");

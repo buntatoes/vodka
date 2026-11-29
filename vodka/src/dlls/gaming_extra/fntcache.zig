@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE fntcache.dll (x86_64, i386, aarch64).
-// Clean-room Windows Font Cache Service entry points.
+// From-scratch Windows Font Cache Service entry points.
 
 const std = @import("std");
 const builtin = @import("builtin");

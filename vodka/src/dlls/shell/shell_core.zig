@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Shell, Common Controls, Common Dialogs, RichEdit,
+// Unified from-scratch Vodka Shell, Common Controls, Common Dialogs, RichEdit,
 // MSI, Cabinet, SetupAPI, CfgMgr32, DbgHelp, ImageHlp & WER core engine.
 // Portable across x86_64-windows-gnu, x86-windows-gnu, aarch64-windows-gnu,
 // and host `zig test` with zero libc dependencies, zero OS syscalls,
@@ -4959,7 +4959,7 @@ pub fn symFromNameA(h_proc: usize, name: []const u8, sym_info: ?*SYMBOL_INFO) i3
     return 0;
 }
 
-// MSVC C++ Symbol Undecorator (clean-room parser for ?name@scope@@... forms)
+// MSVC C++ Symbol Undecorator (from-scratch parser for ?name@scope@@... forms)
 fn decodeMsvcType(s: []const u8, pos: *usize) []const u8 {
     if (pos.* >= s.len) return "void";
     const c = s[pos.*];

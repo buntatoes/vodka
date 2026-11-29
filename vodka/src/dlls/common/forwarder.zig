@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room PE DLL forwarder registry & dynamic delegation helpers.
+// From-scratch PE DLL forwarder registry & dynamic delegation helpers.
 // Used by thin forwarder and version-alias Vodka PE DLLs to map public exports
 // onto their canonical implementation DLLs cleanly across x86_64, i386, and aarch64.
 

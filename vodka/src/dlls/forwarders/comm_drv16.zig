@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win16 Serial/Parallel Comm Driver (comm.drv16) for Vodka.
+// From-scratch Win16 Serial/Parallel Comm Driver (comm.drv16) for Vodka.
 // Implements stateful COM1..COM4 and LPT1..LPT3 port table with DCB16 settings,
 // buffered read/write queues, error status reporting, and queue flushing.
 

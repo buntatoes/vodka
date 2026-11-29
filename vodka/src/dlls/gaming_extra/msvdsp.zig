@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvdsp.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft Video DSP DMO/MFT COM server (ColorControl, Resizer).
+// From-scratch Microsoft Video DSP DMO/MFT COM server (ColorControl, Resizer).
 
 const std = @import("std");
 const builtin = @import("builtin");

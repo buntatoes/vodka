@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows SCSI Port Miniport kernel driver (scsiport.sys).
+// Vodka from-scratch Windows SCSI Port Miniport kernel driver (scsiport.sys).
 // Implements miniport registration, logical unit extensions, uncached DMA
 // buffers, virtual port I/O registers, SRB completion, and PCI config stubs.
 

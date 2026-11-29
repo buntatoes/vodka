@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room d2d1.dll — Direct2D 1.0 / 1.1 Vector Graphics Engine.
+// Vodka from-scratch d2d1.dll — Direct2D 1.0 / 1.1 Vector Graphics Engine.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

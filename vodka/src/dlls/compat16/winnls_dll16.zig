@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winnls.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Far East IME Enable/Status Library (WinNLS16).
+// From-scratch 16-bit Far East IME Enable/Status Library (WinNLS16).
 
 const std = @import("std");
 const builtin = @import("builtin");

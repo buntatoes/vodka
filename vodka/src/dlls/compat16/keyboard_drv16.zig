@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE keyboard.drv16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Keyboard Driver: ANSI/OEM translation, virtual key mapping,
+// From-scratch 16-bit Keyboard Driver: ANSI/OEM translation, virtual key mapping,
 // keyboard type/codepage queries, and key name formatting.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE evr.dll (x86_64, i386, aarch64).
-// Clean-room Enhanced Video Renderer (EVR) renderer/presenter/mixer/DX surface buffer APIs.
+// From-scratch Enhanced Video Renderer (EVR) renderer/presenter/mixer/DX surface buffer APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

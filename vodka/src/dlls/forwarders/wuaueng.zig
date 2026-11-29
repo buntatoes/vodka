@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE wuaueng.dll (Windows Update AutoUpdate Engine).
+// From-scratch native Windows PE wuaueng.dll (Windows Update AutoUpdate Engine).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room gdiplus.dll — GDI+ Flat API (2D Canvas, Brushes, Pens,
+// Vodka from-scratch gdiplus.dll — GDI+ Flat API (2D Canvas, Brushes, Pens,
 // Bitmaps, Matrices, Paths, Typography, and BMP/PNG Codec Descriptors).
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 

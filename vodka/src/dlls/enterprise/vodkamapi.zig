@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vodkamapi.dll (x86_64, i386, aarch64).
-// Clean-room Simple MAPI service provider.
+// From-scratch Simple MAPI service provider.
 
 const std = @import("std");
 const builtin = @import("builtin");

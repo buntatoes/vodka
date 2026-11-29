@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE fltlib.dll (x86_64, i386, aarch64).
-// Clean-room File System Filter Manager user-mode communication API.
+// From-scratch File System Filter Manager user-mode communication API.
 
 const std = @import("std");
 const builtin = @import("builtin");

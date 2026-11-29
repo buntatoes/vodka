@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msrle32.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft RLE8 / RLE4 Installable Video Codec DriverProc & decompressor.
+// From-scratch Microsoft RLE8 / RLE4 Installable Video Codec DriverProc & decompressor.
 
 const std = @import("std");
 const builtin = @import("builtin");

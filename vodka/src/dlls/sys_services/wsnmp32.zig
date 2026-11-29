@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wsnmp32.dll (x86_64, i386, aarch64).
-// Clean-room WinSNMP v2.0 Session & Mode Management API.
+// From-scratch WinSNMP v2.0 Session & Mode Management API.
 
 const std = @import("std");
 const builtin = @import("builtin");

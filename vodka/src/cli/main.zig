@@ -134,13 +134,45 @@ fn loadNtdll(allocator: std.mem.Allocator, bindir: ?[]const u8) ?*anyopaque {
     return null;
 }
 
+fn writeStdout(msg: []const u8) void {
+    _ = write(1, msg.ptr, msg.len);
+}
+
 fn writeStderr(msg: []const u8) void {
     _ = write(2, msg.ptr, msg.len);
 }
 
+pub fn isNeatVerb(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "on-the-rocks") or
+        std.mem.eql(u8, arg, "--proof") or
+        std.mem.eql(u8, arg, "neat");
+}
+
+pub const vodka_rocks_card =
+    \\
+    \\       .---------------.
+    \\       |               |
+    \\       |  .___.        |
+    \\       |  |   | .___.  |
+    \\       |  '---' |   |  |
+    \\       |~~~~~~~~'---'~~|
+    \\       |               |
+    \\       '==============='
+    \\
+    \\  Vodka 0.1 — 100 proof: pure Zig, inline assembly, distilled from scratch, served neat on Wayland.
+    \\  Pairs effortlessly with Bitters & Tonic in a chilled Pisco glass.
+    \\
+    \\
+;
+
 pub fn main(init: std.process.Init) !u8 {
     const allocator = std.heap.c_allocator;
     const argv_vec = init.minimal.args.vector;
+    if (argv_vec.len == 2 and isNeatVerb(std.mem.span(argv_vec[1]))) {
+        writeStdout(vodka_rocks_card);
+        return 0;
+    }
+
     const argc: c_int = @intCast(argv_vec.len);
     const argv0: ?[*:0]const u8 = if (argv_vec.len > 0) argv_vec[0] else null;
 
@@ -186,4 +218,13 @@ test "dirnameOf extracts directory properly" {
     try std.testing.expectEqualStrings("/usr/bin", dirnameOf("/usr/bin/vodka"));
     try std.testing.expectEqualStrings("/", dirnameOf("/vodka"));
     try std.testing.expectEqualStrings(".", dirnameOf("vodka"));
+}
+
+test "auxiliary CLI flag dispatch" {
+    try std.testing.expect(isNeatVerb("on-the-rocks"));
+    try std.testing.expect(isNeatVerb("--proof"));
+    try std.testing.expect(isNeatVerb("neat"));
+    try std.testing.expect(!isNeatVerb("notepad.exe"));
+    try std.testing.expect(!isNeatVerb("--version"));
+    try std.testing.expect(std.mem.indexOf(u8, vodka_rocks_card, "100 proof") != null);
 }

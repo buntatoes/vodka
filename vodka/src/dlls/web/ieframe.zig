@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ieframe.dll (x86_64, i386, aarch64).
-// Clean-room WebBrowser / InternetExplorer COM server and IE frame APIs.
+// From-scratch WebBrowser / InternetExplorer COM server and IE frame APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

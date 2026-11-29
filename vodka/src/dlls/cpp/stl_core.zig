@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room MSVC C++ Standard Library (STL) core runtime engine.
+// Vodka from-scratch MSVC C++ Standard Library (STL) core runtime engine.
 // Shared foundation for msvcp140.dll, msvcp140_1.dll, msvcp140_2.dll,
 // msvcp140_atomic_wait.dll, msvcp140_codecvt_ids.dll, msvcp60..msvcp120,
 // msvcirt.dll, and msvcm80/msvcm90 managed CRT bridges.
@@ -238,7 +238,7 @@ pub fn thrdStart(thr: ?*ThrdT, func: ?ThrdStartFn, arg: ?*anyopaque) c_int {
 
     const idx = slot_idx orelse return THRD_NOMEM;
 
-    // Run cooperatively under the assigned thread ID so clean-room link_libc=false
+    // Run cooperatively under the assigned thread ID so from-scratch link_libc=false
     // DLLs deliver deterministic execution and real exit codes for _Thrd_join.
     const prev_tid = g_current_tid.swap(new_id, .acq_rel);
     const result = f(arg);
@@ -872,7 +872,7 @@ pub fn bulkSubmitThreadpoolWork(work: ?*anyopaque, submissions: usize) void {
 }
 
 pub fn waitForThreadpoolWorkCallbacks(_: ?*anyopaque, _: c_int) void {
-    // Submissions complete synchronously in clean-room cooperative pool.
+    // Submissions complete synchronously in from-scratch cooperative pool.
 }
 
 pub fn closeThreadpoolWork(work: ?*anyopaque) void {
@@ -1831,7 +1831,7 @@ fn pmrNewDeleteAllocate(self: *MemoryResource, bytes: usize, alignment: usize) c
     const aligned_off = (g_pmr_offset + (eff_align - 1)) & ~(eff_align - 1);
     const req = if (bytes == 0) 1 else bytes;
     if (aligned_off + req > PMR_ARENA_SIZE) {
-        // Wrap clean-room scratch arena for long-running tests
+        // Wrap from-scratch scratch arena for long-running tests
         if (req <= PMR_ARENA_SIZE) {
             g_pmr_offset = req;
             self.alloc_count +%= 1;
@@ -2641,7 +2641,7 @@ pub fn wcrtombImpl(s: ?[*]u8, wc: u16, pst: ?*MbstateT, _: ?*const CvtVec) c_int
 }
 
 // ============================================================================
-// Section 6: Clean-Room Virtual std::filesystem Runtime (Zero OS Syscalls)
+// Section 6: From-Scratch Virtual std::filesystem Runtime (Zero OS Syscalls)
 // ============================================================================
 
 pub const FS_TYPE_NOT_FOUND: c_int = -1;

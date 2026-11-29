@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE avifile.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit AVIFile / AVIStream runtime.
+// From-scratch 16-bit AVIFile / AVIStream runtime.
 
 const std = @import("std");
 const builtin = @import("builtin");

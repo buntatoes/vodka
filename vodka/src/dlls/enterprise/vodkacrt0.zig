@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vodkacrt0.dll (x86_64, i386, aarch64).
-// Clean-room CRT0 startup, delay-load, COM registration, and version helpers.
+// From-scratch CRT0 startup, delay-load, COM registration, and version helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wmiutils.dll (x86_64, i386, aarch64).
-// Clean-room WMI Path & StatusCodeText COM utilities.
+// From-scratch WMI Path & StatusCodeText COM utilities.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE winsqlite3.dll (SQLite3 C-API Compatibility Engine).
+// From-scratch native Windows PE winsqlite3.dll (SQLite3 C-API Compatibility Engine).
 
 const std = @import("std");
 const builtin = @import("builtin");

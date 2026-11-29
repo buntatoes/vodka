@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Networking Core (net_core.zig).
+// Unified from-scratch Vodka Networking Core (net_core.zig).
 // Shared non-exported behavioral engine backing 40 native Windows PE networking DLLs:
 //   - Winsock 2 / WinSock 1.1 / MSWSock (socket table, loopback ring buffers, IPv4/IPv6
 //     pton/ntop, WSAAddressToString/WSAStringToAddress, addrinfo/hostent/servent/protoent,

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wuapi.dll (x86_64, i386, aarch64).
-// Clean-room Windows Update Agent (WUA) COM server.
+// From-scratch Windows Update Agent (WUA) COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

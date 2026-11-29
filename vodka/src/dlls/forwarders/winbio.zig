@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE winbio.dll — Windows Biometric Framework (WBF) API.
+// From-scratch Windows PE winbio.dll — Windows Biometric Framework (WBF) API.
 
 const std = @import("std");
 const builtin = @import("builtin");

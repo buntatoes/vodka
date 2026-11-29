@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE pidgen.dll (x86_64, i386, aarch64).
-// Clean-room Product ID Validation & Generation API.
+// From-scratch Product ID Validation & Generation API.
 
 const std = @import("std");
 const builtin = @import("builtin");

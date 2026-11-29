@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dxva2.dll (x86_64, i386, aarch64).
-// Clean-room DirectX Video Acceleration 2 device manager, video service, and DDC/CI physical monitor APIs.
+// From-scratch DirectX Video Acceleration 2 device manager, video service, and DDC/CI physical monitor APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

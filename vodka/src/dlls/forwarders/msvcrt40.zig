@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE msvcrt40.dll (MSVC 4.0 C Runtime).
+// From-scratch native Windows PE msvcrt40.dll (MSVC 4.0 C Runtime).
 
 const std = @import("std");
 const builtin = @import("builtin");

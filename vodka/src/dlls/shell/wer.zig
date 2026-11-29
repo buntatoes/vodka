@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wer.dll (Windows Error Reporting).
-// Clean-room WerReportCreate/AddFile/AddDump/SetParameter/SetUIOption/Submit/CloseHandle,
+// From-scratch WerReportCreate/AddFile/AddDump/SetParameter/SetUIOption/Submit/CloseHandle,
 // WerRegisterRuntimeExceptionModule, WerRegisterMemoryBlock, and exclusion APIs
 // backed by shell_core.zig.
 

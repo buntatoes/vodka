@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE utildll.dll (Terminal Services Utility).
+// From-scratch native Windows PE utildll.dll (Terminal Services Utility).
 
 const std = @import("std");
 const builtin = @import("builtin");

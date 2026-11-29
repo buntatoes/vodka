@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE lz32.dll — Microsoft SZDD LZSS ring-buffer decompression and LZ file API.
+// From-scratch Windows PE lz32.dll — Microsoft SZDD LZSS ring-buffer decompression and LZ file API.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mapi32.dll (x86_64, i386, aarch64).
-// Clean-room Extended & Simple MAPI messaging, linked buffer allocator, and utility library.
+// From-scratch Extended & Simple MAPI messaging, linked buffer allocator, and utility library.
 
 const std = @import("std");
 const builtin = @import("builtin");

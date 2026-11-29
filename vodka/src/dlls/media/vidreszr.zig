@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vidreszr.dll (x86_64, i386, aarch64).
-// Clean-room Video Resizer MFT/DMO backed by real bilinear RGBA32 scaling.
+// From-scratch Video Resizer MFT/DMO backed by real bilinear RGBA32 scaling.
 
 const std = @import("std");
 const builtin = @import("builtin");

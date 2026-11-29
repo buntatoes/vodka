@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE commdlg.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Common Dialogs (Open/Save/Color/Font/Print/Find/Replace).
+// From-scratch 16-bit Common Dialogs (Open/Save/Color/Font/Print/Find/Replace).
 
 const std = @import("std");
 const builtin = @import("builtin");

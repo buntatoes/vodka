@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msisys.ocx (x86_64, i386, aarch64).
-// Clean-room System Information ActiveX Control COM server.
+// From-scratch System Information ActiveX Control COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

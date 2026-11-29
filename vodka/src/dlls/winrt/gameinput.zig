@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE gameinput.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft GameInput COM runtime (GameInputCreate -> IGameInput).
+// From-scratch Microsoft GameInput COM runtime (GameInputCreate -> IGameInput).
 
 const std = @import("std");
 const builtin = @import("builtin");

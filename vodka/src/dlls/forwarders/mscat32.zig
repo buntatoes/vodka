@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE mscat32.dll — Catalog Administration & Verification API.
+// From-scratch Windows PE mscat32.dll — Catalog Administration & Verification API.
 
 const std = @import("std");
 const builtin = @import("builtin");

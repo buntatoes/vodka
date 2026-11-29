@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE user.exe16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Windows User subsystem: window management, geometry,
+// From-scratch 16-bit Windows User subsystem: window management, geometry,
 // system metrics, timers, focus/capture/cursor state, and dialog/message stubs.
 
 const std = @import("std");

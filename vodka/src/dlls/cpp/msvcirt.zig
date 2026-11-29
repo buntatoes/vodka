@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcirt.dll — Legacy MSVC C++ Iostream Runtime (pre-ISO <iostream.h>).
+// Vodka from-scratch msvcirt.dll — Legacy MSVC C++ Iostream Runtime (pre-ISO <iostream.h>).
 // Provides ios/streambuf/istream/ostream/strstream state management and cin/cout/cerr/clog.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkamine.exe — Clean-room Minesweeper Game Engine.
+// Vodka native Windows PE64 vodkamine.exe — From-scratch Minesweeper Game Engine.
 // Mind the razor blades in the cap — and the mines under the tiles.
 
 const std = @import("std");

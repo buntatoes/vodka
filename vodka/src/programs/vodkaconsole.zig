@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkaconsole.exe — Clean-room Vodka Console Host.
+// Vodka native Windows PE64 vodkaconsole.exe — From-scratch Vodka Console Host.
 
 const std = @import("std");
 const rt = @import("win_rt.zig");

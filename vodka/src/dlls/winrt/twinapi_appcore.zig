@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE twinapi.appcore.dll (x86_64, i386, aarch64).
-// Clean-room AppCore lifecycle notifications, PSM queries, and WinRT activation server.
+// From-scratch AppCore lifecycle notifications, PSM queries, and WinRT activation server.
 
 const std = @import("std");
 const builtin = @import("builtin");

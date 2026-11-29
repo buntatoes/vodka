@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE appxdeploymentclient.dll (x86_64, i386, aarch64).
-// Clean-room AppX deployment client and Windows.Management.Deployment activation server.
+// From-scratch AppX deployment client and Windows.Management.Deployment activation server.
 
 const std = @import("std");
 const builtin = @import("builtin");

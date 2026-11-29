@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ole2nls.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit OLE National Language Support (LCID, LangID, CompareString,
+// From-scratch 16-bit OLE National Language Support (LCID, LangID, CompareString,
 // LCMapString, GetLocaleInfo, and GetStringType).
 
 const std = @import("std");

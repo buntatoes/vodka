@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvcr120.dll (CRT version 120; x86_64, i386, aarch64).
-// Clean-room VC++ 12.0 (2013) C runtime with C99 math (round/trunc/cbrt/hypot/
+// From-scratch VC++ 12.0 (2013) C runtime with C99 math (round/trunc/cbrt/hypot/
 // fmax/fmin/copysign), strtoll/strtoull/atoll, and safe `_s` APIs backed by crt_compat.zig.
 
 const std = @import("std");

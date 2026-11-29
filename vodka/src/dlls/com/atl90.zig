@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE atl90.dll (ATL 9.0; x86_64, i386, aarch64 Windows PE).
-// Clean-room Active Template Library 9.0 runtime backed by com_core.zig.
+// From-scratch Active Template Library 9.0 runtime backed by com_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

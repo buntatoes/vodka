@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mouse.drv16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Mouse Driver: device inquiry and enable/disable hooks.
+// From-scratch 16-bit Mouse Driver: device inquiry and enable/disable hooks.
 
 const std = @import("std");
 const builtin = @import("builtin");

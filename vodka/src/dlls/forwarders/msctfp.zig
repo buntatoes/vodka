@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Text Services Framework COM Proxy/Stub (msctfp.dll) for Vodka.
+// From-scratch Text Services Framework COM Proxy/Stub (msctfp.dll) for Vodka.
 // Exposes IPSFactoryBuffer for TSF ITfThreadMgr, ITfDocumentMgr, and ITfContext.
 
 const std = @import("std");

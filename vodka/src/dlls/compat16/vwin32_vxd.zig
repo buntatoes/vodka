@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vwin32.vxd (x86_64, i386, aarch64).
-// Clean-room Win95 VWIN32 Virtual Device Driver: DeviceIoControl (VWIN32_DIOC_*
+// From-scratch Win95 VWIN32 Virtual Device Driver: DeviceIoControl (VWIN32_DIOC_*
 // DOS int21/int25/int26/int13/GetVersion) and VxDCall (int21/int31/int41).
 
 const std = @import("std");

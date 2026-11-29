@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE compobj.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Component Object Model: CoInitialize16, CoBuildVersion16,
+// From-scratch 16-bit Component Object Model: CoInitialize16, CoBuildVersion16,
 // GUID comparison, DOS/FILETIME conversion, and class registration.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE acledit.dll (x86_64, i386, aarch64).
-// Clean-room File Manager ACL Editor extension.
+// From-scratch File Manager ACL Editor extension.
 
 const std = @import("std");
 const builtin = @import("builtin");

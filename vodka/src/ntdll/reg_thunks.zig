@@ -249,7 +249,11 @@ pub fn thunkRegOpenKeyExW(
     if (subkey_w) |w| {
         const u = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, w) catch return ERROR_INVALID_PARAMETER;
         defer std.heap.c_allocator.free(u);
-        return openOrCreateKey(hkey, u, res, null, false);
+        const rc = openOrCreateKey(hkey, u, res, null, false);
+        if (std.c.getenv("VODKA_TRACE_API") != null) {
+            std.debug.print("vodka-api: RegOpenKeyExW(0x{x}, \"{s}\") -> {d}\n", .{ hkey, u, rc });
+        }
+        return rc;
     }
     return openOrCreateKey(hkey, "", res, null, false);
 }

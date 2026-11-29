@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room spoolss.dll (Spooler SubSystem Router DLL).
+// Vodka from-scratch spoolss.dll (Spooler SubSystem Router DLL).
 // Provides spooler memory slab helpers (AllocSplMem/FreeSplMem/AllocSplStr/FreeSplStr),
 // SplInitializeWinSpoolDrv, and printer/job router entry points backed by win_core.zig.
 

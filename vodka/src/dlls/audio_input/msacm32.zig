@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msacm32.dll (x86_64, i386, aarch64).
-// Clean-room Audio Compression Manager (ACM) with real G.711 mu-law/A-law,
+// From-scratch Audio Compression Manager (ACM) with real G.711 mu-law/A-law,
 // IMA-ADPCM, MS-ADPCM, GSM 06.10, and MPEG Layer III stream conversions.
 
 const std = @import("std");

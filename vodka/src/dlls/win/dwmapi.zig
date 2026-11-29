@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room dwmapi.dll (Desktop Window Manager API).
+// Vodka from-scratch dwmapi.dll (Desktop Window Manager API).
 // Implements composition state (enabled), frame extension margins,
 // per-window DWM attributes (dark mode, corners, colors, backdrop),
 // composition timing info, and thumbnail registration backed by win_core.zig.

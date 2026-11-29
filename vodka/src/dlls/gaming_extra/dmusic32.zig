@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmusic32.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic 32-bit legacy MIDI port emulation helpers.
+// From-scratch DirectMusic 32-bit legacy MIDI port emulation helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

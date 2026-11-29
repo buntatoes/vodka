@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room printui.dll (Printer User Interface DLL).
+// Vodka from-scratch printui.dll (Printer User Interface DLL).
 // Implements PrintUIEntryA/W command parser, ConnectToPrinterDlg,
 // and printer default configuration helpers backed by win_core.zig.
 

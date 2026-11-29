@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows HID Mouse Filter Driver (mouhid.sys).
+// Vodka from-scratch Windows HID Mouse Filter Driver (mouhid.sys).
 // Decodes standard 3/4/5-byte USB HID boot/wheel mouse reports into Windows
 // MOUSE_INPUT_DATA packets with button edge transitions and wheel deltas.
 

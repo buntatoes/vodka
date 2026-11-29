@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE taskschd.dll (x86_64, i386, aarch64).
-// Clean-room Task Scheduler 2.0 (CLSID_TaskScheduler / ITaskService) COM server.
+// From-scratch Task Scheduler 2.0 (CLSID_TaskScheduler / ITaskService) COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

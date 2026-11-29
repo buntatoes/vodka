@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room OSS Audio & Mixer Driver (vodkaoss.drv).
+// Vodka from-scratch OSS Audio & Mixer Driver (vodkaoss.drv).
 // Implements WinMM driver entry points (DriverProc, wodMessage, widMessage,
 // auxMessage, mxdMessage) and virtual OSS DSP device & volume mixer state.
 

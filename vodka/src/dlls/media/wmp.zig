@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wmp.dll (x86_64, i386, aarch64).
-// Clean-room Windows Media Player ActiveX / COM server (CLSID_WindowsMediaPlayer -> IWMPPlayer4).
+// From-scratch Windows Media Player ActiveX / COM server (CLSID_WindowsMediaPlayer -> IWMPPlayer4).
 
 const std = @import("std");
 const builtin = @import("builtin");

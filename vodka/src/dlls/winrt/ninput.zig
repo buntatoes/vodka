@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ninput.dll (x86_64, i386, aarch64).
-// Clean-room Windows Interaction Context (pointer/gesture/inertia) engine.
+// From-scratch Windows Interaction Context (pointer/gesture/inertia) engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

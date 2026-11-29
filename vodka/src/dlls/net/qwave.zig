@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room qwave.dll (Quality Windows Audio/Video Experience QoS API).
+// Vodka from-scratch qwave.dll (Quality Windows Audio/Video Experience QoS API).
 // Backed by net_core.zig across x86_64, i386, and aarch64 Windows PE.
 
 const std = @import("std");

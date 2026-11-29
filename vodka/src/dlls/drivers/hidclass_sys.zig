@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows HID Class Driver (hidclass.sys).
+// Vodka from-scratch Windows HID Class Driver (hidclass.sys).
 // Manages registered HID minidrivers, top-level collections, and HID class IOCTLs.
 
 const std = @import("std");

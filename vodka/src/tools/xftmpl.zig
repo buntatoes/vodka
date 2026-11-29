@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka Direct3D X-file binary template compiler (`vodka-xftmpl`).
-// Clean-room Apache-2.0 replacement for tools/make_xftmpl.c.
+// From-scratch Apache-2.0 replacement for tools/make_xftmpl.c.
 // Encodes text-format Direct3D X templates (`xof 0302txt ...`) into binary
 // `xof 0302bin 0064` blobs or C header byte arrays (`-H`, `-i`, `-s`, `-o`).
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE stress.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Resource Stress Testing Library.
+// From-scratch 16-bit Resource Stress Testing Library.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE newdev.dll (Plug and Play Device Driver Installation).
-// Clean-room UpdateDriverForPlugAndPlayDevices, DiInstallDriver, and wizard entry points.
+// From-scratch UpdateDriverForPlugAndPlayDevices, DiInstallDriver, and wizard entry points.
 
 const std = @import("std");
 const builtin = @import("builtin");

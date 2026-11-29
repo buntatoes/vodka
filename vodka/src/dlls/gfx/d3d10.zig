@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3d10.dll (x86_64, i386, aarch64).
-// Clean-room Direct3D 10 device, swapchain, shader compilation, reflection, and stateblock APIs.
+// From-scratch Direct3D 10 device, swapchain, shader compilation, reflection, and stateblock APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

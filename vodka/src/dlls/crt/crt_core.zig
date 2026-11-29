@@ -1802,7 +1802,7 @@ pub fn randSImpl(out: ?*c_uint) c_int {
 }
 
 // ============================================================================
-// 7. Clean-Room IEEE-754 Math Library (f64 & f32, Zero External Libm Calls)
+// 7. From-Scratch IEEE-754 Math Library (f64 & f32, Zero External Libm Calls)
 // ============================================================================
 
 pub const Complex64 = extern struct {
@@ -5007,7 +5007,7 @@ pub fn statusfpImpl() c_uint {
     return g_fp_status;
 }
 
-// Clean-room _beginthreadex / _endthreadex (no OS syscalls)
+// From-scratch _beginthreadex / _endthreadex (no OS syscalls)
 const win_cc: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 pub const ThreadStartRoutine = *const fn (?*anyopaque) callconv(win_cc) c_uint;
 

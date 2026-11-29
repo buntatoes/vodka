@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE rstrtmgr.dll (x86_64, i386, aarch64).
-// Clean-room Restart Manager session handle pool & resource registration engine.
+// From-scratch Restart Manager session handle pool & resource registration engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

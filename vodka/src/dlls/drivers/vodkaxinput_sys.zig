@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room XInput HID Gamepad Filter Driver (vodkaxinput.sys).
+// Vodka from-scratch XInput HID Gamepad Filter Driver (vodkaxinput.sys).
 // Manages 4 XInput controller slots (state, rumble vibration, capabilities)
 // and translates XInput gamepad structures into standard 16-byte HID reports.
 

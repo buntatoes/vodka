@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE security.dll — SSPI Security Support Provider Interface.
+// From-scratch Windows PE security.dll — SSPI Security Support Provider Interface.
 
 const std = @import("std");
 const builtin = @import("builtin");

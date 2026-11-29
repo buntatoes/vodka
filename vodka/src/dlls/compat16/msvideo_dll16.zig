@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvideo.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Video for Windows (DrawDib & Installable Compression Manager).
+// From-scratch 16-bit Video for Windows (DrawDib & Installable Compression Manager).
 
 const std = @import("std");
 const builtin = @import("builtin");

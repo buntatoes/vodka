@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE mscorwks.dll (.NET CLR Engine).
+// From-scratch native Windows PE mscorwks.dll (.NET CLR Engine).
 
 const std = @import("std");
 const builtin = @import("builtin");

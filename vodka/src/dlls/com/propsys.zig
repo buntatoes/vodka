@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE propsys.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room Windows Property System: PROPVARIANT helpers, PROPERTYKEY
+// From-scratch Windows Property System: PROPVARIANT helpers, PROPERTYKEY
 // parsing/formatting, canonical property names, and in-memory IPropertyStore.
 
 const std = @import("std");

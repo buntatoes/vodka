@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ntdsapi.dll (x86_64, i386, aarch64).
-// Clean-room Active Directory Domain Services API (DsBind, DsUnBind, DsMakeSpn, DsCrackNames).
+// From-scratch Active Directory Domain Services API (DsBind, DsUnBind, DsMakeSpn, DsCrackNames).
 
 const std = @import("std");
 const builtin = @import("builtin");

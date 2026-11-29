@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msmpeg2vdec.dll (x86_64, i386, aarch64).
-// Clean-room MPEG-2 Video Decoder MFT backed by 0x000001B3 sequence header parser.
+// From-scratch MPEG-2 Video Decoder MFT backed by 0x000001B3 sequence header parser.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.ui.xaml.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.UI.Xaml activation server and string helpers.
+// From-scratch WinRT Windows.UI.Xaml activation server and string helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

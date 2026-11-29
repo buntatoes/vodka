@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE itss.dll (x86_64, i386, aarch64).
-// Clean-room InfoTech Storage System (CHM ITSF storage & MSITStore COM server).
+// From-scratch InfoTech Storage System (CHM ITSF storage & MSITStore COM server).
 
 const std = @import("std");
 const builtin = @import("builtin");

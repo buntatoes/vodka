@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Direct3D Extensions (D3DX9 / D3DX10 / D3DX11) core engine.
+// Vodka from-scratch Direct3D Extensions (D3DX9 / D3DX10 / D3DX11) core engine.
 // Implements row-major 4x4 matrix math, vector/quaternion/plane/color algebra,
 // IEEE-754 binary16 half-float conversion, real spherical harmonics, ray/volume
 // intersection, binary image header parsing (PNG/BMP/DDS/TGA/JPEG), mesh/sprite

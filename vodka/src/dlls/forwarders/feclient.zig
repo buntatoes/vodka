@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE feclient.dll — Encrypting File System (EFS) Client API.
+// From-scratch Windows PE feclient.dll — Encrypting File System (EFS) Client API.
 
 const std = @import("std");
 const builtin = @import("builtin");

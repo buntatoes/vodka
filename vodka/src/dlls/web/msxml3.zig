@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msxml3.dll (x86_64, i386, aarch64).
-// Clean-room MSXML 3.0 COM class factory (DOMDocument30, XMLHTTP30, SAXXMLReader30).
+// From-scratch MSXML 3.0 COM class factory (DOMDocument30, XMLHTTP30, SAXXMLReader30).
 
 const std = @import("std");
 const builtin = @import("builtin");

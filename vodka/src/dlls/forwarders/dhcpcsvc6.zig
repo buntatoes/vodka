@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE dhcpcsvc6.dll (DHCPv6 Client API).
+// From-scratch Vodka native Windows PE dhcpcsvc6.dll (DHCPv6 Client API).
 
 const std = @import("std");
 const builtin = @import("builtin");

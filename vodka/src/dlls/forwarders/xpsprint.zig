@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room XPS Print API (xpsprint.dll) for Vodka.
+// From-scratch XPS Print API (xpsprint.dll) for Vodka.
 // Implements StartXpsPrintJob, StartXpsPrintJob1, in-memory XPS print job &
 // sequential stream COM objects, and COM class factory entry points.
 

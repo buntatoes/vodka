@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp80.dll — Visual C++ 8.0 (2005) Standard C++ Library runtime.
+// Vodka from-scratch msvcp80.dll — Visual C++ 8.0 (2005) Standard C++ Library runtime.
 
 const std = @import("std");
 const builtin = @import("builtin");

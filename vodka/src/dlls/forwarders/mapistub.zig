@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE mapistub.dll (Simple/Extended MAPI Stub).
+// From-scratch native Windows PE mapistub.dll (Simple/Extended MAPI Stub).
 
 const std = @import("std");
 const builtin = @import("builtin");

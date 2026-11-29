@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE snmpapi.dll (x86_64, i386, aarch64).
-// Clean-room SNMP Utility Library (Memory, OID, OctetString, AsnAny & VarBind).
+// From-scratch SNMP Utility Library (Memory, OID, OctetString, AsnAny & VarBind).
 
 const std = @import("std");
 const builtin = @import("builtin");

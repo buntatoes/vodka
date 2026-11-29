@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE schannel.dll (x86_64, i386, aarch64).
-// Clean-room TLS/SSL Schannel Security Support Provider backed by crypto_core.zig.
+// From-scratch TLS/SSL Schannel Security Support Provider backed by crypto_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

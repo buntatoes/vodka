@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE glu32.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room OpenGL Utility Library (GLU 1.3): error strings (ANSI & UTF-16),
+// From-scratch OpenGL Utility Library (GLU 1.3): error strings (ANSI & UTF-16),
 // projection/view/unproject 4x4 matrix math with Gauss-Jordan inversion,
 // image resampler & mipmap builders, quadrics, ear-clipping polygon tessellator,
 // and NURBS renderer state machine.

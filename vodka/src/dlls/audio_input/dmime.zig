@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmime.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic Interactive Music Engine exposing
+// From-scratch DirectMusic Interactive Music Engine exposing
 // IDirectMusicPerformance8 and IDirectMusicSegment8.
 
 const std = @import("std");

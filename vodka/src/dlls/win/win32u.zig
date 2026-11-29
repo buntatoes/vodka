@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room win32u.dll (Win32k NtUser* & NtGdi* system-call boundary).
+// Vodka from-scratch win32u.dll (Win32k NtUser* & NtGdi* system-call boundary).
 // Exposes low-level Win32k entry points wired directly to win_core.zig.
 
 const std = @import("std");

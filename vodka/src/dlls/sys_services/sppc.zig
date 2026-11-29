@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE sppc.dll (x86_64, i386, aarch64).
-// Clean-room Software Protection Platform Client API.
+// From-scratch Software Protection Platform Client API.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room imm32.dll (Input Method Manager).
+// Vodka from-scratch imm32.dll (Input Method Manager).
 // Implements HIMC input contexts, composition string storage, conversion/open status,
 // and composition/candidate window placement backed by win_core.zig.
 

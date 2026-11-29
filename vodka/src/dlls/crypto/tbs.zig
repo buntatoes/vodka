@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE tbs.dll (x86_64, i386, aarch64).
-// Clean-room TPM Base Services (TBS) context & device info APIs.
+// From-scratch TPM Base Services (TBS) context & device info APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

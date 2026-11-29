@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE vcomp90.dll (OpenMP 2.0 Runtime).
+// From-scratch native Windows PE vcomp90.dll (OpenMP 2.0 Runtime).
 
 const std = @import("std");
 const builtin = @import("builtin");

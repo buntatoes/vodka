@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvcr80.dll (CRT version 80; x86_64, i386, aarch64).
-// Clean-room VC++ 8.0 (2005) C runtime with secure `_s` string/memory APIs and
+// From-scratch VC++ 8.0 (2005) C runtime with secure `_s` string/memory APIs and
 // `_get_errno` / `_set_errno` backed by crt_compat.zig.
 
 const std = @import("std");

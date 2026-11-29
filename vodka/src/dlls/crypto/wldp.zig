@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wldp.dll (x86_64, i386, aarch64).
-// Clean-room Windows Lockdown Policy (WLDP) queries.
+// From-scratch Windows Lockdown Policy (WLDP) queries.
 
 const std = @import("std");
 const builtin = @import("builtin");

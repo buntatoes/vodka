@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE gdi.exe16 (x86_64, i386, aarch64).
-// Clean-room 16-bit GDI subsystem: DC state, stock & user objects (pens,
+// From-scratch 16-bit GDI subsystem: DC state, stock & user objects (pens,
 // brushes, fonts, bitmaps, regions), device caps, and drawing primitives.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room macOS Cocoa / CoreGraphics / Metal Display Driver (vodkamac.drv).
+// Vodka from-scratch macOS Cocoa / CoreGraphics / Metal Display Driver (vodkamac.drv).
 // Tracks macOS NSWindow / CAMetalLayer bindings, Retina backing scale factor,
 // display bounds, and presentation swap counters.
 

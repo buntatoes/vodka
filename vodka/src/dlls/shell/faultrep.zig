@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE faultrep.dll (Windows Error Reporting Fault Reporting).
-// Clean-room ReportFault and AddERExcludedApplicationA/W.
+// From-scratch ReportFault and AddERExcludedApplicationA/W.
 
 const std = @import("std");
 const builtin = @import("builtin");

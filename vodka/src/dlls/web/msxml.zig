@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msxml.dll (x86_64, i386, aarch64).
-// Clean-room MSXML 1.0 COM class factory.
+// From-scratch MSXML 1.0 COM class factory.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msgsm32.acm (x86_64, i386, aarch64).
-// Clean-room GSM 06.10 ACM codec installable driver.
+// From-scratch GSM 06.10 ACM codec installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

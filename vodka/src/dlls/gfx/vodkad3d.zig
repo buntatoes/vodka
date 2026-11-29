@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vodkad3d.dll (x86_64, i386, aarch64).
-// Clean-room unified Vulkan/Direct3D adapter & format translation backend.
+// From-scratch unified Vulkan/Direct3D adapter & format translation backend.
 
 const std = @import("std");
 const builtin = @import("builtin");

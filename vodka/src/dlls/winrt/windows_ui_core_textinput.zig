@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.ui.core.textinput.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.UI.Text.Core activation server.
+// From-scratch WinRT Windows.UI.Text.Core activation server.
 
 const std = @import("std");
 const builtin = @import("builtin");

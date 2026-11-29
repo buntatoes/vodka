@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfh264enc.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation H.264 Encoder MFT COM server.
+// From-scratch Media Foundation H.264 Encoder MFT COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

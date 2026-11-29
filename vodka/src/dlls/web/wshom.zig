@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wshom.ocx (x86_64, i386, aarch64).
-// Clean-room Windows Script Host Object Model (WshShell, WshNetwork).
+// From-scratch Windows Script Host Object Model (WshShell, WshNetwork).
 
 const std = @import("std");
 const builtin = @import("builtin");

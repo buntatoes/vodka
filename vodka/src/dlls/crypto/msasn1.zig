@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msasn1.dll (x86_64, i386, aarch64).
-// Clean-room ASN.1 module, encoder, and decoder runtime.
+// From-scratch ASN.1 module, encoder, and decoder runtime.
 
 const std = @import("std");
 const builtin = @import("builtin");

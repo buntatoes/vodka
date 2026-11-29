@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.globalization.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.Globalization activation server (Language, GeographicRegion, etc.).
+// From-scratch WinRT Windows.Globalization activation server (Language, GeographicRegion, etc.).
 
 const std = @import("std");
 const builtin = @import("builtin");

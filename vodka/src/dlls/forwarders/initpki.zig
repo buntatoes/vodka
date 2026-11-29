@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE initpki.dll — PKI certificate store & notification initialization.
+// From-scratch Windows PE initpki.dll — PKI certificate store & notification initialization.
 
 const std = @import("std");
 const builtin = @import("builtin");

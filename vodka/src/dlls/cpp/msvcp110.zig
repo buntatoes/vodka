@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp110.dll — Visual C++ 11.0 (2012) Standard C++ Library runtime.
+// Vodka from-scratch msvcp110.dll — Visual C++ 11.0 (2012) Standard C++ Library runtime.
 // Includes C++11 threading/mutex/condvar/time, locale, numeric parsing, diagnostics,
 // and std::tr2::sys filesystem helpers.
 

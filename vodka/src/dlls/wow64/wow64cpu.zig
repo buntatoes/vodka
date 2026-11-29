@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room wow64cpu.dll — CPU mode transition bridge, architecture
+// Vodka from-scratch wow64cpu.dll — CPU mode transition bridge, architecture
 // helpers (x86_64/x86/aarch64 inline asm), WOW64_CONTEXT save/restore, and
 // instruction cache synchronization.
 
@@ -135,7 +135,7 @@ pub fn cpuCpuid(leaf: u32, subleaf: u32) CpuidResult {
 // Process & thread CPU emulation state
 // ---------------------------------------------------------------------------
 
-// Clean-room x86 32-bit compatibility transition stub (far jump placeholder + ret).
+// From-scratch x86 32-bit compatibility transition stub (far jump placeholder + ret).
 const bop_transition_stub = [_]u8{
     0xEA, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, // jmp far 0x0033:0x00000000
     0xC3, // ret

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room gphoto2.ds (TWAIN 2.x PTP/Digital Camera Data Source).
+// Vodka from-scratch gphoto2.ds (TWAIN 2.x PTP/Digital Camera Data Source).
 // Implements the TWAIN Data Source entry point DS_Entry with virtual camera
 // photo capture, EXIF/image info metadata, and native image transfer.
 

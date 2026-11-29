@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dx8vb.dll (x86_64, i386, aarch64).
-// Clean-room DirectX 8 for Visual Basic COM server and math/buffer exports.
+// From-scratch DirectX 8 for Visual Basic COM server and math/buffer exports.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Shared clean-room 2D vector math, image codecs (BMP/PNG/TGA/ICO/DDS),
+// Shared from-scratch 2D vector math, image codecs (BMP/PNG/TGA/ICO/DDS),
 // pixel conversion, TrueType/OpenType (sfnt) font metrics & text layout,
 // software 2D canvas rasterizer, and ICC v2/v4 color management engine.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.

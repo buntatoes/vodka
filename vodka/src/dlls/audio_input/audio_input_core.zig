@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Audio, ACM Codec, DirectSound, DirectMusic, MCI,
+// Unified from-scratch Vodka Audio, ACM Codec, DirectSound, DirectMusic, MCI,
 // DirectInput, XInput, HID & Tablet Input Engine (audio_input_core.zig).
 // Portable across x86_64-windows, i386-windows, aarch64-windows, and host zig test.
 
@@ -1124,7 +1124,7 @@ pub fn acmDriverDetailsAImpl(hadid: usize, padd: ?*AcmDriverDetailsA, _: u32) u3
             _ = copyAscii(drv.long_name, &out.szLongName);
             _ = copyAscii("Copyright (c) 2026 buntatoes", &out.szCopyright);
             _ = copyAscii("Apache-2.0", &out.szLicensing);
-            _ = copyAscii("Clean-room Vodka ACM audio codec", &out.szFeatures);
+            _ = copyAscii("From-scratch Vodka ACM audio codec", &out.szFeatures);
             return MMSYSERR_NOERROR;
         }
     }
@@ -1149,7 +1149,7 @@ pub fn acmDriverDetailsWImpl(hadid: usize, padd: ?*AcmDriverDetailsW, _: u32) u3
             _ = copyUtf16(drv.long_name, &out.szLongName);
             _ = copyUtf16("Copyright (c) 2026 buntatoes", &out.szCopyright);
             _ = copyUtf16("Apache-2.0", &out.szLicensing);
-            _ = copyUtf16("Clean-room Vodka ACM audio codec", &out.szFeatures);
+            _ = copyUtf16("From-scratch Vodka ACM audio codec", &out.szFeatures);
             return MMSYSERR_NOERROR;
         }
     }

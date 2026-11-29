@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room xapofx1_3.dll — XAPOFX 1.3 Audio DSP Effects runtime.
+// Vodka from-scratch xapofx1_3.dll — XAPOFX 1.3 Audio DSP Effects runtime.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

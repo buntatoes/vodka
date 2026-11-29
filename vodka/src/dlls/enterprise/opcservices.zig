@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE opcservices.dll (x86_64, i386, aarch64).
-// Clean-room Open Packaging Conventions (OPC) COM server (CLSID_OpcFactory).
+// From-scratch Open Packaging Conventions (OPC) COM server (CLSID_OpcFactory).
 
 const std = @import("std");
 const builtin = @import("builtin");

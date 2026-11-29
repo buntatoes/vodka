@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE prntvpt.dll (x86_64, i386, aarch64).
-// Clean-room Print Ticket / Print Capabilities Provider API.
+// From-scratch Print Ticket / Print Capabilities Provider API.
 
 const std = @import("std");
 const builtin = @import("builtin");

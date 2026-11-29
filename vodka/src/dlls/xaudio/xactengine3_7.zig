@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room xactengine3_7.dll — XACT 3.7 Cross-Platform Audio Creation Tool runtime.
+// Vodka from-scratch xactengine3_7.dll — XACT 3.7 Cross-Platform Audio Creation Tool runtime.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE uianimation.dll (x86_64, i386, aarch64).
-// Clean-room Windows Animation Manager COM server.
+// From-scratch Windows Animation Manager COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

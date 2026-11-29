@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msg711.acm (x86_64, i386, aarch64).
-// Clean-room ITU-T G.711 A-law and mu-law ACM codec installable driver.
+// From-scratch ITU-T G.711 A-law and mu-law ACM codec installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

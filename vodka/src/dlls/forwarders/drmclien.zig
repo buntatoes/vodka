@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE drmclien.dll (Windows Media DRM Client).
+// From-scratch Vodka native Windows PE drmclien.dll (Windows Media DRM Client).
 
 const std = @import("std");
 const builtin = @import("builtin");

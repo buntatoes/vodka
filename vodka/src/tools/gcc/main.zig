@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // vodka-gcc: Native pure-Zig Windows PE & Unix compiler/linker driver.
-// Clean-room multi-stage orchestrator targeting `zig cc`/`zig c++`, `vodka-rc`, and `vodka-build`.
+// From-scratch multi-stage orchestrator targeting `zig cc`/`zig c++`, `vodka-rc`, and `vodka-build`.
 
 const std = @import("std");
 pub const args = @import("args.zig");

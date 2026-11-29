@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ifsmgr.vxd (x86_64, i386, aarch64).
-// Clean-room Installable File System Manager Virtual Device Driver.
+// From-scratch Installable File System Manager Virtual Device Driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

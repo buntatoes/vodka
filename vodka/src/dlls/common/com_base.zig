@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Shared clean-room COM IUnknown / IClassFactory / DllGetClassObject helpers
+// Shared from-scratch COM IUnknown / IClassFactory / DllGetClassObject helpers
 // for Vodka native Windows PE DLLs.
 
 const std = @import("std");

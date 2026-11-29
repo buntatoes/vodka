@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE wdscore.dll (Windows Deployment Services Core).
+// From-scratch native Windows PE wdscore.dll (Windows Deployment Services Core).
 
 const std = @import("std");
 const builtin = @import("builtin");

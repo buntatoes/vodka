@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp140.dll — MSVC 14.x C++ Standard Library runtime.
+// Vodka from-scratch msvcp140.dll — MSVC 14.x C++ Standard Library runtime.
 // Exports threading (_Thrd_*), mutexes (_Mtx_*), condition variables (_Cnd_*),
 // monotonic clocks (_Xtime_* / _Query_perf_*), diagnostics (_X* / _Syserror_map /
 // _Winerror_map), numeric parsers (_Stolx / _Stodx), locale/ctype/collation,

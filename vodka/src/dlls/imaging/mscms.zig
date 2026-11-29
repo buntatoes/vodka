@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room mscms.dll — Windows Color Management System (ICC v2/v4).
+// Vodka from-scratch mscms.dll — Windows Color Management System (ICC v2/v4).
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

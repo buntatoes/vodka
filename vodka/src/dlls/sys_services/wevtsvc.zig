@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wevtsvc.dll (x86_64, i386, aarch64).
-// Clean-room Windows Event Log Service DLL.
+// From-scratch Windows Event Log Service DLL.
 
 const std = @import("std");
 const builtin = @import("builtin");

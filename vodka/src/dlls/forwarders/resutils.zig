@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE resutils.dll (Cluster Resource Utilities).
+// From-scratch native Windows PE resutils.dll (Cluster Resource Utilities).
 
 const std = @import("std");
 const builtin = @import("builtin");

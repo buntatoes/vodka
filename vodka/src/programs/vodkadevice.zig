@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkadevice.exe — Clean-room Kernel Device Driver Host.
+// Vodka native Windows PE64 vodkadevice.exe — From-scratch Kernel Device Driver Host.
 
 const std = @import("std");
 const rt = @import("win_rt.zig");

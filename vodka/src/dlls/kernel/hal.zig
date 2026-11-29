@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room hal.dll — Hardware Abstraction Layer PE module providing
+// Vodka from-scratch hal.dll — Hardware Abstraction Layer PE module providing
 // IRQL management, spinlocks, queued spinlocks, fast mutexes, performance
 // counter / processor stall, PCI/bus config emulation, DMA common buffers,
 // software interrupts, and I/O port / MMIO register accessors.
@@ -40,7 +40,7 @@ var g_dummy_adapter: [64]u8 align(16) = @splat(0);
 
 fn initPciConfig() [PCI_CONFIG_BYTES]u8 {
     var cfg: [PCI_CONFIG_BYTES]u8 = @splat(0);
-    // Clean-room virtual Vodka PCI host bridge vendor/device IDs (0x1B36 / 0x0008)
+    // From-scratch virtual Vodka PCI host bridge vendor/device IDs (0x1B36 / 0x0008)
     cfg[0] = 0x36;
     cfg[1] = 0x1B;
     cfg[2] = 0x08;

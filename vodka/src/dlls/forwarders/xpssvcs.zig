@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room XPS Services COM Server (xpssvcs.dll) for Vodka.
+// From-scratch XPS Services COM Server (xpssvcs.dll) for Vodka.
 // Exposes XPS Object Model & Digital Signature Manager class factories.
 
 const std = @import("std");

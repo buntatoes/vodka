@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE xolehlp.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room MS DTC Transaction Manager helper library backed by com_core.zig.
+// From-scratch MS DTC Transaction Manager helper library backed by com_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

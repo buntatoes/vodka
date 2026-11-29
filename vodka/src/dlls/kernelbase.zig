@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE kernelbase.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room Apache-2.0 Win32 base API backed by core/nt_core.zig and base_impl.zig.
+// From-scratch Apache-2.0 Win32 base API backed by core/nt_core.zig and base_impl.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

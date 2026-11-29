@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cards.dll (x86_64, i386, aarch64).
-// Clean-room classic Solitaire / Hearts card rendering API (cdtInit/cdtDraw/cdtTerm).
+// From-scratch classic Solitaire / Hearts card rendering API (cdtInit/cdtDraw/cdtTerm).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vbscript.dll (x86_64, i386, aarch64).
-// Clean-room VBScript Active Scripting engine (IActiveScript / IActiveScriptParse).
+// From-scratch VBScript Active Scripting engine (IActiveScript / IActiveScriptParse).
 
 const std = @import("std");
 const builtin = @import("builtin");

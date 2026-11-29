@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE coml2.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room COM Structured Storage & ILockBytes runtime backed by com_core.zig.
+// From-scratch COM Structured Storage & ILockBytes runtime backed by com_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

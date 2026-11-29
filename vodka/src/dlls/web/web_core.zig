@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Web, XML, HTML Help, Scripting, URI, and MIME Engine (web_core.zig).
+// Unified from-scratch Vodka Web, XML, HTML Help, Scripting, URI, and MIME Engine (web_core.zig).
 // Provides:
-//   - Clean-room XmlLite pull parser (IXmlReader) & serializer (IXmlWriter) + encoding wrappers
-//   - Clean-room MSXML 1-6 COM servers (DOMDocument, XMLHTTP, SAXXMLReader)
-//   - Clean-room Scripting engines (JScript/VBScript IActiveScript/IActiveScriptParse + expr evaluator,
+//   - From-scratch XmlLite pull parser (IXmlReader) & serializer (IXmlWriter) + encoding wrappers
+//   - From-scratch MSXML 1-6 COM servers (DOMDocument, XMLHTTP, SAXXMLReader)
+//   - From-scratch Scripting engines (JScript/VBScript IActiveScript/IActiveScriptParse + expr evaluator,
 //     Scripting.Dictionary, FileSystemObject, ScriptControl, WshShell)
-//   - Clean-room RFC 3986 URI parser & IUri / IUriBuilder COM objects (iertutil)
-//   - Clean-room HTML/IE/WebBrowser/NPAPI, HTML Help / CHM ITSF, Internet CPL, MIME (inetcomm),
+//   - From-scratch RFC 3986 URI parser & IUri / IUriBuilder COM objects (iertutil)
+//   - From-scratch HTML/IE/WebBrowser/NPAPI, HTML Help / CHM ITSF, Internet CPL, MIME (inetcomm),
 //     Install Engine (inseng), and DXTransform (dxtrans) COM & API implementations
 //
 // Portable across x86_64-windows, i386-windows, aarch64-windows, and host zig test.
@@ -616,7 +616,7 @@ pub const CLSID_DXTransformFactory = Guid{
 };
 
 // ============================================================================
-// 3. Clean-Room In-Memory COM IStream / ISequentialStream
+// 3. From-Scratch In-Memory COM IStream / ISequentialStream
 // ============================================================================
 
 pub const STATSTG = extern struct {
@@ -846,7 +846,7 @@ pub fn createMemStream(initial: []const u8) ?*MemStream {
 }
 
 // ============================================================================
-// 4. Clean-Room XmlLite Pull Parser (IXmlReader) & Serializer (IXmlWriter)
+// 4. From-Scratch XmlLite Pull Parser (IXmlReader) & Serializer (IXmlWriter)
 // ============================================================================
 
 pub const XmlNodeType = enum(u32) {
@@ -2429,7 +2429,7 @@ pub fn createXmlWriter(riid: ?*const Guid, ppv: ?*?*anyopaque) i32 {
 }
 
 // ============================================================================
-// 5. Clean-Room MSXML 1-6 COM Servers (DOMDocument, XMLHTTP, SAXXMLReader)
+// 5. From-Scratch MSXML 1-6 COM Servers (DOMDocument, XMLHTTP, SAXXMLReader)
 // ============================================================================
 
 pub const DomNodeRecord = extern struct {
@@ -2449,7 +2449,7 @@ pub const DomDocumentVtbl = extern struct {
     GetTypeInfo: *const fn (*anyopaque, u32, u32, ?*?*anyopaque) callconv(win_cc) i32,
     GetIDsOfNames: *const fn (*anyopaque, ?*const Guid, ?*?[*:0]const u16, u32, u32, ?*i32) callconv(win_cc) i32,
     Invoke: *const fn (*anyopaque, i32, ?*const Guid, u32, u16, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*u32) callconv(win_cc) i32,
-    // Clean-room DOM helpers
+    // From-scratch DOM helpers
     loadXML: *const fn (*anyopaque, ?[*:0]const u16, ?*i16) callconv(win_cc) i32,
     get_xml: *const fn (*anyopaque, ?*?[*]u16) callconv(win_cc) i32,
     get_readyState: *const fn (*anyopaque, ?*i32) callconv(win_cc) i32,
@@ -2534,7 +2534,7 @@ fn domDocLoadXML(raw: *anyopaque, bstr_xml: ?[*:0]const u16, is_successful: ?*i1
     const wslice = utf16Slice(bstr_xml);
     self.xml_len = encodeUtf16ToUtf8(wslice, &self.xml_buf);
 
-    // Parse with our clean-room XmlLite pull parser
+    // Parse with our from-scratch XmlLite pull parser
     const stm = createMemStream(self.xml_buf[0..self.xml_len]) orelse {
         if (is_successful) |p| p.* = 0;
         return E_OUTOFMEMORY;
@@ -2667,7 +2667,7 @@ pub const g_dom_doc_vtbl = DomDocumentVtbl{
     .get_rootTag = domDocGetRootTag,
 };
 
-// XMLHTTP & SAXXMLReader clean-room COM objects
+// XMLHTTP & SAXXMLReader from-scratch COM objects
 pub const XmlHttpRequestVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, ?*const Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
@@ -3086,7 +3086,7 @@ pub fn msxmlGetClassObject(rclsid: ?*const Guid, riid: ?*const Guid, ppv: ?*?*an
 }
 
 // ============================================================================
-// 6. Clean-Room Scripting Engine (JScript, VBScript, scrrun, scrobj, msscript, wshom)
+// 6. From-Scratch Scripting Engine (JScript, VBScript, scrrun, scrobj, msscript, wshom)
 // ============================================================================
 
 pub const ScriptValueKind = enum(u8) {
@@ -3463,7 +3463,7 @@ const ExprParser = struct {
     }
 };
 
-/// Clean-room expression & assignment statement evaluator for JScript and VBScript.
+/// From-scratch expression & assignment statement evaluator for JScript and VBScript.
 pub fn evalScriptText(src: []const u8, env: ?*ScriptEnv, vb_mode: bool) ScriptValue {
     var last = ScriptValue{};
     var iter = std.mem.splitAny(u8, src, ";\n");
@@ -4235,7 +4235,7 @@ const g_generic_disp_factory_vtbl = IClassFactoryVtbl{
 pub var g_generic_disp_factory = ComObject{ .lpVtbl = &g_generic_disp_factory_vtbl };
 
 // ============================================================================
-// 7. Clean-Room RFC 3986 URI Parser & IUri / IUriBuilder (iertutil)
+// 7. From-Scratch RFC 3986 URI Parser & IUri / IUriBuilder (iertutil)
 // ============================================================================
 
 pub const UrlScheme = enum(u32) {
@@ -4954,7 +4954,7 @@ pub fn mimeGetDefaultCharset(phCharset: ?*usize) i32 {
     return S_OK;
 }
 
-// IMimeAllocator / IMimeMessage / IMimeInternational clean-room COM singletons
+// IMimeAllocator / IMimeMessage / IMimeInternational from-scratch COM singletons
 fn mimeComQI(raw: *anyopaque, riid: ?*const Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
     const id = riid orelse {
         ppv.* = null;

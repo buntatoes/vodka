@@ -169,7 +169,7 @@ fn getEnvOrDefault(name: [*:0]const u8, buf: []u8, fallback: []const u8) []const
 }
 
 fn printUsage() void {
-    rt.println("System Information (msinfo32.exe - Vodka Clean-Room)");
+    rt.println("System Information (msinfo32.exe - Vodka From-Scratch)");
     rt.println("Usage: msinfo32 [/report <file.txt>] [/nfo <file.xml>] [/categories <list>] [/showcategories]");
     rt.println("");
     rt.println("Options:");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfmediaengine.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation IMFMediaEngine & IMFMediaEngineClassFactory COM server.
+// From-scratch Media Foundation IMFMediaEngine & IMFMediaEngineClassFactory COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

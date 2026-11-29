@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ntdll.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// Clean-room Apache-2.0 implementation of NT runtime library (Rtl*, Nt*, Zw*, Tp*, Ldr*).
+// From-scratch Apache-2.0 implementation of NT runtime library (Rtl*, Nt*, Zw*, Tp*, Ldr*).
 
 const std = @import("std");
 const builtin = @import("builtin");

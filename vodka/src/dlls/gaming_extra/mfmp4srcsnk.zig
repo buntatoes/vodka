@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfmp4srcsnk.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation MPEG-4 Source/Sink COM server.
+// From-scratch Media Foundation MPEG-4 Source/Sink COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE comdlg32.dll (x86_64, i386, aarch64).
-// Clean-room Common Dialogs: Open/Save File, ChooseColor, ChooseFont,
+// From-scratch Common Dialogs: Open/Save File, ChooseColor, ChooseFont,
 // PrintDlg/Ex, PageSetupDlg, Find/ReplaceText, CommDlgExtendedError,
 // and GetFileTitleA/W backed by shell_core.zig.
 

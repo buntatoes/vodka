@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE version.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// Clean-room Apache-2.0 Win32 VS_VERSIONINFO resource query engine (VerQueryValueA/W,
+// From-scratch Apache-2.0 Win32 VS_VERSIONINFO resource query engine (VerQueryValueA/W,
 // VerLanguageNameW, GetFileVersionInfo*).
 
 const std = @import("std");

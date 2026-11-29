@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dciman32.dll (x86_64, i386, aarch64).
-// Clean-room Display Control Interface (DCI) provider and WinWatch helpers.
+// From-scratch Display Control Interface (DCI) provider and WinWatch helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

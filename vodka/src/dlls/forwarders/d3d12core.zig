@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE d3d12core.dll (Direct3D 12 Agility SDK Core).
+// From-scratch Vodka native Windows PE d3d12core.dll (Direct3D 12 Agility SDK Core).
 
 const std = @import("std");
 const builtin = @import("builtin");

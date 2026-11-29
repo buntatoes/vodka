@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room d3dx10_42.dll — Direct3D 10 Extensions runtime (SDK version 42).
+// Vodka from-scratch d3dx10_42.dll — Direct3D 10 Extensions runtime (SDK version 42).
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE normaliz.dll — Unicode NFC/NFD/NFKC/NFKD normalization & IDNA Punycode.
+// From-scratch Windows PE normaliz.dll — Unicode NFC/NFD/NFKC/NFKD normalization & IDNA Punycode.
 
 const std = @import("std");
 const builtin = @import("builtin");

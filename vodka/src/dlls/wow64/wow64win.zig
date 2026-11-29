@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room wow64win.dll — Win32k 32-bit <-> 64-bit system service
+// Vodka from-scratch wow64win.dll — Win32k 32-bit <-> 64-bit system service
 // thunk descriptor table (`sdwhwin32`) and dispatcher.
 
 const std = @import("std");

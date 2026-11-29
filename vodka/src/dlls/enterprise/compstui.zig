@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE compstui.dll (x86_64, i386, aarch64).
-// Clean-room Common Property Sheet UI (CPSUI) for printer/device drivers.
+// From-scratch Common Property Sheet UI (CPSUI) for printer/device drivers.
 
 const std = @import("std");
 const builtin = @import("builtin");

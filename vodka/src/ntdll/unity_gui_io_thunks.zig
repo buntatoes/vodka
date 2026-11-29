@@ -606,6 +606,62 @@ pub fn thunkDestroyIcon(_: usize) callconv(win64_cc) i32 {
     return 1;
 }
 
+pub fn thunkLookupIconIdFromDirectoryEx(_: ?[*]const u8, _: i32, _: i32, _: i32, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkCreateIconFromResourceEx(_: ?[*]const u8, _: u32, _: i32, _: u32, _: i32, _: i32, _: u32) callconv(win64_cc) usize {
+    return 0x1C01;
+}
+
+pub const IconInfo = extern struct {
+    fIcon: i32 = 1,
+    xHotspot: u32 = 0,
+    yHotspot: u32 = 0,
+    hbmMask: usize = 0,
+    hbmColor: usize = 0,
+};
+
+pub fn thunkGetIconInfo(_: usize, info_opt: ?*IconInfo) callconv(win64_cc) i32 {
+    const info = info_opt orelse return 0;
+    info.* = .{};
+    return 1;
+}
+
+pub fn thunkUnionRect(dst_opt: ?*Rect, r1_opt: ?*const Rect, r2_opt: ?*const Rect) callconv(win64_cc) i32 {
+    const dst = dst_opt orelse return 0;
+    const r1 = r1_opt orelse return 0;
+    const r2 = r2_opt orelse return 0;
+    const e1 = r1.left >= r1.right or r1.top >= r1.bottom;
+    const e2 = r2.left >= r2.right or r2.top >= r2.bottom;
+    if (e1 and e2) {
+        dst.* = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+        return 0;
+    } else if (e1) {
+        dst.* = r2.*;
+        return 1;
+    } else if (e2) {
+        dst.* = r1.*;
+        return 1;
+    }
+    dst.* = .{
+        .left = @min(r1.left, r2.left),
+        .top = @min(r1.top, r2.top),
+        .right = @max(r1.right, r2.right),
+        .bottom = @max(r1.bottom, r2.bottom),
+    };
+    return 1;
+}
+
+pub fn thunkInflateRect(r_opt: ?*Rect, dx: i32, dy: i32) callconv(win64_cc) i32 {
+    const r = r_opt orelse return 0;
+    r.left -= dx;
+    r.right += dx;
+    r.top -= dy;
+    r.bottom += dy;
+    return 1;
+}
+
 pub fn thunkDialogBoxParamW(_: usize, _: ?*const anyopaque, _: usize, _: usize, _: isize) callconv(win64_cc) isize {
     return -1;
 }
@@ -624,6 +680,24 @@ pub fn thunkSetDlgItemTextA(_: usize, _: i32, _: ?[*:0]const u8) callconv(win64_
 
 pub fn thunkSetDlgItemTextW(_: usize, _: i32, _: ?[*:0]const u16) callconv(win64_cc) i32 {
     return 1;
+}
+
+pub fn thunkGetDlgItem(_: usize, _: i32) callconv(win64_cc) usize {
+    return 0;
+}
+
+pub fn thunkGetDlgItemTextA(_: usize, _: i32, buf: ?[*]u8, max_len: i32) callconv(win64_cc) u32 {
+    if (buf) |b| {
+        if (max_len > 0) b[0] = 0;
+    }
+    return 0;
+}
+
+pub fn thunkGetDlgItemTextW(_: usize, _: i32, buf: ?[*]u16, max_len: i32) callconv(win64_cc) u32 {
+    if (buf) |b| {
+        if (max_len > 0) b[0] = 0;
+    }
+    return 0;
 }
 
 pub fn thunkGetDisplayConfigBufferSizes(
@@ -2614,8 +2688,17 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "CopyRect", @intFromPtr(&thunkCopyRect) },
         .{ "DestroyCursor", @intFromPtr(&thunkDestroyCursor) },
         .{ "DestroyIcon", @intFromPtr(&thunkDestroyIcon) },
+        .{ "GetIconInfo", @intFromPtr(&thunkGetIconInfo) },
+        .{ "LookupIconIdFromDirectoryEx", @intFromPtr(&thunkLookupIconIdFromDirectoryEx) },
+        .{ "CreateIconFromResourceEx", @intFromPtr(&thunkCreateIconFromResourceEx) },
+        .{ "LoadImageA", @intFromPtr(&thunkLoadImageW) },
+        .{ "UnionRect", @intFromPtr(&thunkUnionRect) },
+        .{ "InflateRect", @intFromPtr(&thunkInflateRect) },
         .{ "DialogBoxParamA", @intFromPtr(&thunkDialogBoxParamW) },
         .{ "DialogBoxParamW", @intFromPtr(&thunkDialogBoxParamW) },
+        .{ "GetDlgItem", @intFromPtr(&thunkGetDlgItem) },
+        .{ "GetDlgItemTextA", @intFromPtr(&thunkGetDlgItemTextA) },
+        .{ "GetDlgItemTextW", @intFromPtr(&thunkGetDlgItemTextW) },
         .{ "DisplayConfigGetDeviceInfo", @intFromPtr(&thunkDisplayConfigGetDeviceInfo) },
         .{ "EmptyClipboard", @intFromPtr(&thunkEmptyClipboard) },
         .{ "EnableMouseInPointer", @intFromPtr(&thunkEnableMouseInPointer) },

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE hhctrl.ocx (x86_64, i386, aarch64).
-// Clean-room HTML Help Control (HtmlHelpA, HtmlHelpW, doWinMain, COM class factory).
+// From-scratch HTML Help Control (HtmlHelpA, HtmlHelpW, doWinMain, COM class factory).
 
 const std = @import("std");
 const builtin = @import("builtin");

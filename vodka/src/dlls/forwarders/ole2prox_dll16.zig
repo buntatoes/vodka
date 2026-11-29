@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win16 OLE2 Proxy (ole2prox.dll16) for Vodka.
+// From-scratch Win16 OLE2 Proxy (ole2prox.dll16) for Vodka.
 // Exposes the standard OLE2 proxy/stub factory buffer class object.
 
 const std = @import("std");

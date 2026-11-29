@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE sapi.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft Speech API (SAPI 5) COM server (CLSID_SpVoice -> ISpVoice).
+// From-scratch Microsoft Speech API (SAPI 5) COM server (CLSID_SpVoice -> ISpVoice).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE uiribbon.dll (x86_64, i386, aarch64).
-// Clean-room Windows Ribbon Framework COM server.
+// From-scratch Windows Ribbon Framework COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

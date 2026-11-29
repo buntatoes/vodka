@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE cryptdll.dll — Kerberos crypto/checksum registry and MD5 API.
+// From-scratch Windows PE cryptdll.dll — Kerberos crypto/checksum registry and MD5 API.
 
 const std = @import("std");
 const builtin = @import("builtin");

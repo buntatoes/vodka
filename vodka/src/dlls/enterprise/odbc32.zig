@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE odbc32.dll (x86_64, i386, aarch64).
-// Clean-room ODBC 3.8 Driver Manager with real handle pool, attributes, diagnostics,
+// From-scratch ODBC 3.8 Driver Manager with real handle pool, attributes, diagnostics,
 // DSN/driver enumeration, and connection/statement lifecycle.
 
 const std = @import("std");

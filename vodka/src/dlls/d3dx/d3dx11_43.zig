@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room d3dx11_43.dll — Direct3D 11 Extensions runtime (SDK version 43).
+// Vodka from-scratch d3dx11_43.dll — Direct3D 11 Extensions runtime (SDK version 43).
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

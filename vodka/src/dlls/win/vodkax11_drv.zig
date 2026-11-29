@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room X11 / Wayland Display & Windowing Driver (vodkax11.drv).
+// Vodka from-scratch X11 / Wayland Display & Windowing Driver (vodkax11.drv).
 // Bridges Win32 HWNDs and GDI surfaces to X11/Wayland compositor windows,
 // display modes, presentation counters, and clipboard synchronization.
 

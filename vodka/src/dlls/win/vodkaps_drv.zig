@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room PostScript Level 2/3 Printer Graphics Driver (vodkaps.drv).
+// Vodka from-scratch PostScript Level 2/3 Printer Graphics Driver (vodkaps.drv).
 // Generates standards-compliant Adobe PostScript 3.0 page streams (text, lines,
 // filled rectangles, multi-page DSC headers) and implements DrvEnableDriver.
 
@@ -151,7 +151,7 @@ pub export fn VodkaPsReadOutput(dst: ?[*]u8, cap: u32) callconv(win_cc) u32 {
 test "vodkaps.drv PostScript Level 3 document and page stream generation" {
     try std.testing.expectEqual(@as(i32, 1), VodkaPsStartDocument("VodkaReport"));
     try std.testing.expectEqual(@as(i32, 1), VodkaPsStartPage());
-    try std.testing.expectEqual(@as(i32, 1), VodkaPsDrawText(72, 720, 12, "Clean-Room PostScript"));
+    try std.testing.expectEqual(@as(i32, 1), VodkaPsDrawText(72, 720, 12, "From-Scratch PostScript"));
     try std.testing.expectEqual(@as(i32, 1), VodkaPsDrawRect(72, 600, 200, 100));
     try std.testing.expectEqual(@as(i32, 1), VodkaPsEndPage());
     const total = VodkaPsEndDocument();

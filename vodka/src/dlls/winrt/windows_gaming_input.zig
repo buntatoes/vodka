@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.gaming.input.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.Gaming.Input activation server (Gamepad, RawGameController, etc.).
+// From-scratch WinRT Windows.Gaming.Input activation server (Gamepad, RawGameController, etc.).
 
 const std = @import("std");
 const builtin = @import("builtin");

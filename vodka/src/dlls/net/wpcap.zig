@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room wpcap.dll (WinPcap / Npcap Packet Capture API).
+// Vodka from-scratch wpcap.dll (WinPcap / Npcap Packet Capture API).
 // Backed by net_core.zig across x86_64, i386, and aarch64 Windows PE.
 
 const std = @import("std");
@@ -27,7 +27,7 @@ pub const PcapStat = extern struct {
     ps_ifdrop: u32,
 };
 
-var g_lib_ver = "Vodka WinPcap 4.1.3 (clean-room)".*;
+var g_lib_ver = "Vodka WinPcap 4.1.3 (from-scratch)".*;
 var g_dev_name = "\\Device\\NPF_{564F444B-0002-4000-8000-000000000002}".*;
 var g_dev_desc = "Vodka Virtual Ethernet".*;
 var g_dlt_en10mb = "EN10MB".*;

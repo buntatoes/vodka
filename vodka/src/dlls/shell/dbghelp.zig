@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dbghelp.dll (Debug Help Library).
-// Clean-room PE32/PE32+ header inspection, RFC-1071 CheckSumMappedFile,
+// From-scratch PE32/PE32+ header inspection, RFC-1071 CheckSumMappedFile,
 // Symbol/Module sessions, MSVC C++ symbol undecoration, StackWalk64,
 // MiniDumpWriteDump, and MakeSureDirectoryPathExists backed by shell_core.zig.
 

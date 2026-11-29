@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vodkaps16.drv16 (x86_64, i386, aarch64).
-// Clean-room 16-bit PostScript Printer Driver for Vodka.
+// From-scratch 16-bit PostScript Printer Driver for Vodka.
 
 const std = @import("std");
 const builtin = @import("builtin");

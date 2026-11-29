@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Transport Driver Interface kernel driver (tdi.sys).
+// Vodka from-scratch Windows Transport Driver Interface kernel driver (tdi.sys).
 // Implements TDI PnP/device/address registration, NetBIOS address builders,
 // real MDL chain byte-copy helpers, default transport event handlers, and CTE
 // event/timer/block primitives.

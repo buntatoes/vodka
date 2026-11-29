@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win16 OLE2 Storage Converter (ole2conv.dll16) for Vodka.
+// From-scratch Win16 OLE2 Storage Converter (ole2conv.dll16) for Vodka.
 
 const std = @import("std");
 const builtin = @import("builtin");

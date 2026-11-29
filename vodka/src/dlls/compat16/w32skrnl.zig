@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE w32skrnl.dll (x86_64, i386, aarch64).
-// Clean-room 32-bit Win32s Kernel Bridge: GetWin32sInfo, GetWin32sDirectory,
+// From-scratch 32-bit Win32s Kernel Bridge: GetWin32sInfo, GetWin32sDirectory,
 // GetCurrentTask32, ImpersonateClientOfPort, selector/thunk helpers, and
 // NTSTATUS-to-DOS error translation.
 

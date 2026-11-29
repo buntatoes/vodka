@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room concrt140.dll — Microsoft Concurrency Runtime (VC++ 2015-2022).
+// Vodka from-scratch concrt140.dll — Microsoft Concurrency Runtime (VC++ 2015-2022).
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

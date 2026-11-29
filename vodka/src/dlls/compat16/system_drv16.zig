@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE system.drv16 (x86_64, i386, aarch64).
-// Clean-room 16-bit System Driver: system timers, millisecond counter,
+// From-scratch 16-bit System Driver: system timers, millisecond counter,
 // drive inquiry, x87 save state, and A20 gate control.
 
 const std = @import("std");

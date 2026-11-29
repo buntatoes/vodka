@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3d9.dll (x86_64, i386, aarch64).
-// Clean-room Direct3D 9 / 9Ex, D3DPERF profiling markers, and shader validator.
+// From-scratch Direct3D 9 / 9Ex, D3DPERF profiling markers, and shader validator.
 
 const std = @import("std");
 const builtin = @import("builtin");

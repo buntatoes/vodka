@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmband.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic Band & BandTrack COM server.
+// From-scratch DirectMusic Band & BandTrack COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

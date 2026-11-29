@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE loadperf.dll (x86_64, i386, aarch64).
-// Clean-room Performance Counter Text Strings Registration API.
+// From-scratch Performance Counter Text Strings Registration API.
 
 const std = @import("std");
 const builtin = @import("builtin");

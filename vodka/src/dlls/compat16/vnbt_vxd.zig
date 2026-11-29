@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vnbt.vxd (x86_64, i386, aarch64).
-// Clean-room Virtual NetBIOS over TCP/IP (VNBT) VxD.
+// From-scratch Virtual NetBIOS over TCP/IP (VNBT) VxD.
 
 const std = @import("std");
 const builtin = @import("builtin");

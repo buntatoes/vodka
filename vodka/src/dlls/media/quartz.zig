@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE quartz.dll (x86_64, i386, aarch64).
-// Clean-room DirectShow Core: FilterGraph COM server (IGraphBuilder, IFilterGraph2,
+// From-scratch DirectShow Core: FilterGraph COM server (IGraphBuilder, IFilterGraph2,
 // IMediaControl, IMediaSeeking, IMediaEventEx), AMGetErrorTextA/W, and AmpFactorToDB/DBToAmpFactor.
 
 const std = @import("std");

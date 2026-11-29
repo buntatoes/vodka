@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkavdm.exe — Clean-Room 16-bit DOS MZ / Win16 NE
+// Vodka native Windows PE64 vodkavdm.exe — From-Scratch 16-bit DOS MZ / Win16 NE
 // Virtual DOS Machine Launcher.
 // Inspects MZ (0x5A4D), NE (0x454E), and PE (0x00004550) binary headers,
 // forwards PE executables directly to rt.runChildProcess, or reports NE/MZ layout cleanly.
@@ -80,7 +80,7 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
             printUsage();
             rt.ExitProcess(0);
         } else if (rt.eqlIgnoreCase(arg, "--version") or rt.eqlIgnoreCase(arg, "-v")) {
-            rt.println("vodkavdm.exe 1.0.0 — Vodka Clean-Room DOS MZ / Win16 NE Launcher");
+            rt.println("vodkavdm.exe 1.0.0 — Vodka From-Scratch DOS MZ / Win16 NE Launcher");
             rt.ExitProcess(0);
         } else if (rt.eqlIgnoreCase(arg, "--app-name") or rt.eqlIgnoreCase(arg, "-a")) {
             app_name = it.next();

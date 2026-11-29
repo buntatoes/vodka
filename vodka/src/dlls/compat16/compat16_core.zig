@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room 16-bit Windows & VxD Compatibility Core (compat16_core.zig).
+// Unified from-scratch 16-bit Windows & VxD Compatibility Core (compat16_core.zig).
 // Provides LDT selector management, 16:16 segmented <-> flat linear pointer
 // translation, Global/Local 16-bit heaps, atom tables, module/task descriptors,
 // Win16 User/GDI/OLE/DDE/Toolhelp tables, Win32s/VDM debug helpers, and VxD

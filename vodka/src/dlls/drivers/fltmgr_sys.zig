@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows kernel Filter Manager driver (fltmgr.sys).
+// Vodka from-scratch Windows kernel Filter Manager driver (fltmgr.sys).
 // Implements in-memory minifilter registration, reference-counted contexts,
 // volume/instance context attachment, file name parsing, virtual file I/O,
 // communication ports, push locks, and aligned tagged pool allocation.

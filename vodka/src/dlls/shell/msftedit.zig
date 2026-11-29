@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msftedit.dll (RichEdit 4.1+).
-// Clean-room ITextServices COM provider, GUID exports, and DllGetVersion.
+// From-scratch ITextServices COM provider, GUID exports, and DllGetVersion.
 
 const std = @import("std");
 const builtin = @import("builtin");

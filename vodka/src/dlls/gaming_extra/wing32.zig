@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wing32.dll (x86_64, i386, aarch64).
-// Clean-room WinG (Windows Games) DIB, DC, palette, and blit library.
+// From-scratch WinG (Windows Games) DIB, DC, palette, and blit library.
 
 const std = @import("std");
 const builtin = @import("builtin");

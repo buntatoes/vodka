@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Bluetooth Radio & L2CAP/RFCOMM Driver (vodkabth.sys).
+// Vodka from-scratch Bluetooth Radio & L2CAP/RFCOMM Driver (vodkabth.sys).
 // Exposes local Bluetooth 5.3 radio metadata, paired/cached remote device
 // enumeration, and Windows BTHPORT IOCTL dispatch.
 

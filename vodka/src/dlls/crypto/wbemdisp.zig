@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wbemdisp.dll (x86_64, i386, aarch64).
-// Clean-room WMI Scripting COM server (CLSID_SWbemLocator).
+// From-scratch WMI Scripting COM server (CLSID_SWbemLocator).
 
 const std = @import("std");
 const builtin = @import("builtin");

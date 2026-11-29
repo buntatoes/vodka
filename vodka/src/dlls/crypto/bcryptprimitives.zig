@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE bcryptprimitives.dll (x86_64, i386, aarch64).
-// Clean-room ProcessPrng CSPRNG provider backed by crypto_core.zig.
+// From-scratch ProcessPrng CSPRNG provider backed by crypto_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

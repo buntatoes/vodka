@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winbrand.dll (x86_64, i386, aarch64).
-// Clean-room Windows Branding string formatting engine.
+// From-scratch Windows Branding string formatting engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -10,6 +10,7 @@ const path_mod = @import("path.zig");
 const virtual = @import("virtual.zig");
 const teb = @import("teb.zig");
 const proc_thunks = @import("proc_thunks.zig");
+const seh = @import("seh.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -89,10 +90,16 @@ extern "c" fn unlink(p: [*:0]const u8) c_int;
 extern "c" fn mkdir(p: [*:0]const u8, mode: u32) c_int;
 extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn getpid() c_int;
 extern "c" fn pthread_create(thread: *PthreadT, attr: ?*const anyopaque, start_routine: PthreadStartFn, arg: ?*anyopaque) c_int;
 extern "c" fn pthread_detach(thread: PthreadT) c_int;
 extern "c" fn pthread_self() PthreadT;
+extern "c" fn pthread_getattr_np(thread: PthreadT, attr: *anyopaque) c_int;
+extern "c" fn pthread_attr_getstack(attr: *const anyopaque, stackaddr: *?*anyopaque, stacksize: *usize) c_int;
+extern "c" fn pthread_attr_getguardsize(attr: *const anyopaque, guardsize: *usize) c_int;
+extern "c" fn pthread_attr_destroy(attr: *anyopaque) c_int;
+extern "c" fn mprotect(addr: *anyopaque, len: usize, prot: c_int) c_int;
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn calloc(nmemb: usize, size: usize) ?*anyopaque;
 extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
@@ -126,24 +133,32 @@ const EventObj = struct {
 const ThreadObj = struct {
     done: std.atomic.Value(u32),
     exit_code: std.atomic.Value(u32),
+    stack_top: std.atomic.Value(usize),
     start_addr: usize,
     param: u64,
     tid: u32,
+};
+
+const SemaphoreObj = struct {
+    count: std.atomic.Value(i32),
+    max_count: i32,
 };
 
 const HandleSlot = union(enum) {
     empty,
     file: c_int,
     event: *EventObj,
+    semaphore: *SemaphoreObj,
     thread: *ThreadObj,
 };
 
-const MAX_HANDLES: usize = 512;
-const HANDLE_BASE: usize = 0x200;
+const MAX_HANDLES: usize = 8192;
+const HANDLE_BASE: usize = 0x20000;
 
 var g_lock = SpinLock{};
 var g_handles: [MAX_HANDLES]HandleSlot = @splat(.empty);
 var g_vm: ?virtual.VirtualMemory = null;
+pub var g_vm_epoch = std.atomic.Value(u32).init(1);
 var g_next_tid = std.atomic.Value(u32).init(1000);
 threadlocal var tls_last_error: u32 = 0;
 
@@ -216,8 +231,39 @@ pub fn thunkGetCurrentProcessId() callconv(win64_cc) u32 {
     return @intCast(getpid());
 }
 
+threadlocal var tls_win_tid: u32 = 0;
+
+pub fn setCurrentThreadId(tid: u32) void {
+    tls_win_tid = tid;
+}
+
+pub fn allocThreadId() u32 {
+    return g_next_tid.fetchAdd(4, .monotonic);
+}
+
 pub fn thunkGetCurrentThreadId() callconv(win64_cc) u32 {
-    return @truncate(pthread_self());
+    if (tls_win_tid == 0) {
+        tls_win_tid = g_next_tid.fetchAdd(4, .monotonic);
+    }
+    return tls_win_tid;
+}
+
+pub fn thunkGetThreadId(h: usize) callconv(win64_cc) u32 {
+    if (h == std.math.maxInt(usize) - 1) return thunkGetCurrentThreadId();
+    return switch (getSlot(h) orelse return thunkGetCurrentThreadId()) {
+        .thread => |th| th.tid,
+        else => thunkGetCurrentThreadId(),
+    };
+}
+
+pub fn getThreadStackTop(h: usize) ?usize {
+    return switch (getSlot(h) orelse return null) {
+        .thread => |th| {
+            const top = th.stack_top.load(.acquire);
+            return if (top != 0) top else null;
+        },
+        else => null,
+    };
 }
 
 pub fn thunkExitProcess(code: u32) callconv(win64_cc) noreturn {
@@ -229,8 +275,8 @@ fn openWinPath(win_path: []const u8, access: u32, disp: u32) usize {
     const posix = path_mod.win32ToPosixAlloc(allocator, win_path, null) catch return INVALID_HANDLE_VALUE;
     defer allocator.free(posix);
 
-    const want_r = (access & GENERIC_READ) != 0;
-    const want_w = (access & GENERIC_WRITE) != 0;
+    const want_r = (access & (GENERIC_READ | 0x00000001)) != 0;
+    const want_w = (access & (GENERIC_WRITE | 0x00000002 | 0x00000004)) != 0;
     var flags: c_int = if (want_r and want_w) O_RDWR else if (want_w) O_WRONLY else O_RDONLY;
     flags |= O_CLOEXEC;
     switch (disp) {
@@ -275,7 +321,11 @@ pub fn thunkCreateFileW(
     const w = name orelse return INVALID_HANDLE_VALUE;
     const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, w) catch return INVALID_HANDLE_VALUE;
     defer std.heap.c_allocator.free(utf8);
-    return openWinPath(utf8, access, disp);
+    const h = openWinPath(utf8, access, disp);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: CreateFileW(\"{s}\", acc=0x{x}, disp={d}) -> 0x{x}\n", .{ utf8, access, disp, h });
+    }
+    return h;
 }
 
 pub fn thunkReadFile(
@@ -291,6 +341,9 @@ pub fn thunkReadFile(
         else => return 0,
     };
     const n = read(fd, buf, nBytes);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: ReadFile(h=0x{x}, want={d}) -> {d}\n", .{ hFile, nBytes, n });
+    }
     if (n < 0) return 0;
     if (lpRead) |out| out.* = @intCast(n);
     return 1;
@@ -304,6 +357,10 @@ pub fn thunkWriteFile(
     _: ?*anyopaque,
 ) callconv(win64_cc) i32 {
     const buf = lpBuffer orelse return 0;
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null and nBytes > 0 and std.mem.indexOf(u8, buf[0..nBytes], "SIGABRT") != null) {
+        const last_name: []const u8 = if (seh.g_last_thunk_name) |p| std.mem.span(p) else "<none>";
+        std.debug.print("vodka-trace: SIGABRT written! last_thunk={s}\n", .{last_name});
+    }
     const fd: c_int = if (hFile == 0x101) 1 else if (hFile == 0x102) 2 else switch (getSlot(hFile) orelse return 0) {
         .file => |f| f,
         else => return 0,
@@ -356,6 +413,9 @@ pub fn thunkCreateDirectoryA(name: ?[*:0]const u8, _: ?*anyopaque) callconv(win6
 }
 
 pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: CloseHandle(0x{x})\n", .{h});
+    }
     if (h >= 0x4000 and h < 0x6000) return 1; // child process, thread, or semaphore handle
     if (h < HANDLE_BASE or ((h - HANDLE_BASE) & 3) != 0) return 0;
     const idx = (h - HANDLE_BASE) >> 2;
@@ -373,6 +433,10 @@ pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
         },
         .event => |ev| {
             std.heap.c_allocator.destroy(ev);
+            return 1;
+        },
+        .semaphore => |sem| {
+            std.heap.c_allocator.destroy(sem);
             return 1;
         },
         .thread => |th| {
@@ -411,15 +475,25 @@ pub fn thunkVirtualAlloc(addr: ?*anyopaque, size: usize, alloc_type: u32, protec
     g_lock.lock();
     defer g_lock.unlock();
     const pref = if (addr) |a| @intFromPtr(a) else 0;
-    const reg = getVm().allocate(pref, size, alloc_type, protect) catch return null;
+    const reg = getVm().allocate(pref, size, alloc_type, protect) catch {
+        if (std.c.getenv("VODKA_TRACE_API") != null) {
+            std.debug.print("vodka-api: VirtualAlloc(0x{x}, sz=0x{x}, type=0x{x}, prot=0x{x}) -> NULL\n", .{ pref, size, alloc_type, protect });
+        }
+        return null;
+    };
+    _ = g_vm_epoch.fetchAdd(1, .release);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: VirtualAlloc(0x{x}, sz=0x{x}, type=0x{x}, prot=0x{x}) -> 0x{x}\n", .{ pref, size, alloc_type, protect, reg.base });
+    }
     return @ptrFromInt(reg.base);
 }
 
-pub fn thunkVirtualFree(addr: ?*anyopaque, _: usize, free_type: u32) callconv(win64_cc) i32 {
+pub fn thunkVirtualFree(addr: ?*anyopaque, size: usize, free_type: u32) callconv(win64_cc) i32 {
     const a = addr orelse return 0;
     g_lock.lock();
     defer g_lock.unlock();
-    getVm().freeRegion(@intFromPtr(a), free_type) catch return 0;
+    getVm().freeRegionSized(@intFromPtr(a), size, free_type) catch return 0;
+    _ = g_vm_epoch.fetchAdd(1, .release);
     return 1;
 }
 
@@ -428,32 +502,77 @@ pub fn thunkVirtualProtect(addr: ?*anyopaque, size: usize, new_prot: u32, old_pr
     g_lock.lock();
     defer g_lock.unlock();
     const old = getVm().protectRegion(@intFromPtr(a), size, new_prot) catch return 0;
+    _ = g_vm_epoch.fetchAdd(1, .release);
     if (old_prot) |out| out.* = old;
     return 1;
 }
 
 var g_main_peb: u64 = 0;
 var g_main_tls_ptr: u64 = 0;
+pub const ThreadTlsAllocFn = *const fn () ?u64;
+var g_thread_tls_alloc: ?ThreadTlsAllocFn = null;
 
 pub fn setThreadInheritPebTls(peb_addr: u64, tls_ptr: u64) void {
     g_main_peb = peb_addr;
     g_main_tls_ptr = tls_ptr;
 }
 
+pub fn setThreadTlsAllocator(cb: ?ThreadTlsAllocFn) void {
+    g_thread_tls_alloc = cb;
+}
+
 // Multi-Threading + Events + Waits
 fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const th: *ThreadObj = @ptrCast(@alignCast(raw_arg.?));
-    var thread_teb = teb.Teb64{};
+    tls_win_tid = th.tid;
+    var stack_anchor: usize = 0;
+    const sp_approx = @intFromPtr(&stack_anchor);
+    var stack_top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
+    var stack_low = if (stack_top > 0x100000) stack_top - 0x100000 else 0x1000;
+
+    // On Linux 6.13+ / glibc 2.41+, pthread_create uses MADV_GUARD_INSTALL without splitting
+    // the VMA in /proc/self/maps, allowing adjacent thread stacks to merge into one huge rw-p
+    // VMA. Explicitly mprotect(PROT_NONE) the guard page so VirtualQuery sees real guard bounds.
+    if (builtin.os.tag == .linux) {
+        var attr_buf: [64]u8 align(8) = @splat(0);
+        if (pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
+            var saddr: ?*anyopaque = null;
+            var ssize: usize = 0;
+            var gsize: usize = 0;
+            if (pthread_attr_getstack(&attr_buf, &saddr, &ssize) == 0 and saddr != null and ssize > 0) {
+                const sb = @intFromPtr(saddr.?);
+                stack_low = sb;
+                stack_top = sb + ssize;
+                if (pthread_attr_getguardsize(&attr_buf, &gsize) == 0 and gsize > 0 and sb >= gsize) {
+                    _ = mprotect(@ptrFromInt(sb - gsize), gsize, 0); // PROT_NONE
+                    _ = g_vm_epoch.fetchAdd(1, .release);
+                }
+            }
+            _ = pthread_attr_destroy(&attr_buf);
+        }
+    }
+
+    th.stack_top.store(stack_top, .release);
+    var thread_teb = teb.Teb64{
+        .tib = .{
+            .stack_base = stack_top,
+            .stack_limit = stack_low,
+        },
+    };
     thread_teb.tib.self = @intFromPtr(&thread_teb);
     thread_teb.client_id.unique_process = @intCast(getpid());
     thread_teb.client_id.unique_thread = th.tid;
     thread_teb.peb = g_main_peb;
-    thread_teb.thread_local_storage_pointer = g_main_tls_ptr;
+    thread_teb.thread_local_storage_pointer = if (g_thread_tls_alloc) |alloc_fn|
+        (alloc_fn() orelse g_main_tls_ptr)
+    else
+        g_main_tls_ptr;
     _ = teb.setUserGsBase(&thread_teb);
 
     const rc = teb.callWin64_1(th.start_addr, th.param);
     th.exit_code.store(@truncate(rc), .release);
     th.done.store(1, .release);
+    futexWakeU32(&th.done.raw, std.math.maxInt(i32));
     return null;
 }
 
@@ -470,6 +589,7 @@ pub fn thunkCreateThread(
     th.* = .{
         .done = std.atomic.Value(u32).init(0),
         .exit_code = std.atomic.Value(u32).init(0),
+        .stack_top = std.atomic.Value(usize).init(0),
         .start_addr = start_addr,
         .param = param,
         .tid = tid,
@@ -486,7 +606,78 @@ pub fn thunkCreateThread(
     }
     _ = pthread_detach(pt);
     if (out_tid) |t| t.* = tid;
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: CreateThread(start=0x{x}) -> h=0x{x} tid={d}\n", .{ start_addr, h, tid });
+    }
     return h;
+}
+
+fn nowMonoMs() i64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return ts.tv_sec * 1000 + @divTrunc(ts.tv_nsec, 1_000_000);
+}
+
+fn futexWaitU32(raw_ptr: *const u32, expected: u32, timeout_ms: ?u32) void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    var ts: linux.timespec = undefined;
+    const ts_ptr: ?*const linux.timespec = if (timeout_ms) |ms| blk: {
+        ts = .{
+            .sec = @intCast(ms / 1000),
+            .nsec = @intCast((ms % 1000) * 1_000_000),
+        };
+        break :blk &ts;
+    } else null;
+    _ = linux.futex_4arg(
+        raw_ptr,
+        .{ .cmd = .WAIT, .private = true },
+        expected,
+        ts_ptr,
+    );
+}
+
+fn futexWakeU32(raw_ptr: *const u32, count: u32) void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
+    _ = linux.futex_3arg(
+        raw_ptr,
+        .{ .cmd = .WAKE, .private = true },
+        clamped,
+    );
+}
+
+pub fn thunkTerminateThread(_: usize, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn createSemaphoreHandle(init_count: i32, max_count: i32) usize {
+    const sem = std.heap.c_allocator.create(SemaphoreObj) catch return 0;
+    sem.* = .{
+        .count = std.atomic.Value(i32).init(init_count),
+        .max_count = @max(max_count, 1),
+    };
+    const h = allocSlot(.{ .semaphore = sem });
+    if (h == INVALID_HANDLE_VALUE) {
+        std.heap.c_allocator.destroy(sem);
+        return 0;
+    }
+    return h;
+}
+
+pub fn releaseSemaphoreHandle(h: usize, release_count: i32, prev_count: ?*i32) i32 {
+    switch (getSlot(h) orelse return 0) {
+        .semaphore => |sem| {
+            const old = sem.count.fetchAdd(release_count, .acq_rel);
+            if (prev_count) |pc| pc.* = old;
+            if (release_count > 0) {
+                futexWakeU32(@ptrCast(&sem.count.raw), @intCast(release_count));
+            }
+            return 1;
+        },
+        else => return 0,
+    }
 }
 
 pub fn thunkCreateEventA(_: ?*anyopaque, manual_reset: i32, init_state: i32, _: ?[*:0]const u8) callconv(win64_cc) usize {
@@ -507,6 +698,7 @@ pub fn thunkSetEvent(h: usize) callconv(win64_cc) i32 {
     switch (getSlot(h) orelse return 0) {
         .event => |ev| {
             ev.signaled.store(1, .release);
+            futexWakeU32(&ev.signaled.raw, if (ev.manual_reset) std.math.maxInt(i32) else 1);
             return 1;
         },
         else => return 0,
@@ -536,8 +728,13 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
         return proc_thunks.waitProcessHandle(h, timeout_ms);
     }
     const slot = getSlot(h) orelse return WAIT_FAILED;
-    var waited_ms: u32 = 0;
+    const deadline: i64 = if (timeout_ms == INFINITE or timeout_ms == 0) 0 else nowMonoMs() + @as(i64, timeout_ms);
+    const trace_stall = timeout_ms == INFINITE and std.c.getenv("VODKA_TRACE_THUNK") != null;
+    const wait_start_ms: i64 = if (trace_stall) nowMonoMs() else 0;
+    var stall_logged = false;
     while (true) {
+        var wait_ptr: ?*const u32 = null;
+        var expected: u32 = 0;
         switch (slot) {
             .event => |ev| {
                 if (ev.manual_reset) {
@@ -545,16 +742,46 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
                 } else {
                     if (ev.signaled.cmpxchgStrong(1, 0, .acq_rel, .monotonic) == null) return WAIT_OBJECT_0;
                 }
+                wait_ptr = &ev.signaled.raw;
+                expected = 0;
+            },
+            .semaphore => |sem| {
+                while (true) {
+                    const cur = sem.count.load(.acquire);
+                    if (cur <= 0) {
+                        wait_ptr = @ptrCast(&sem.count.raw);
+                        expected = @bitCast(cur);
+                        break;
+                    }
+                    if (sem.count.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) == null) return WAIT_OBJECT_0;
+                }
             },
             .thread => |th| {
                 if (th.done.load(.acquire) != 0) return WAIT_OBJECT_0;
+                wait_ptr = &th.done.raw;
+                expected = 0;
             },
             else => return WAIT_FAILED,
         }
-        if (timeout_ms != INFINITE and waited_ms >= timeout_ms) return WAIT_TIMEOUT;
-        const step = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 }; // 1ms
-        _ = nanosleep(&step, null);
-        if (timeout_ms != INFINITE) waited_ms +|= 1;
+        if (timeout_ms == 0) return WAIT_TIMEOUT;
+        var rem_opt: ?u32 = null;
+        if (timeout_ms != INFINITE) {
+            const rem = deadline - nowMonoMs();
+            if (rem <= 0) return WAIT_TIMEOUT;
+            rem_opt = @intCast(@min(rem, std.math.maxInt(u32) - 1));
+        } else if (trace_stall and !stall_logged) {
+            rem_opt = 3000;
+        }
+        if (wait_ptr) |wp| {
+            futexWaitU32(wp, expected, rem_opt);
+            if (trace_stall and !stall_logged and nowMonoMs() - wait_start_ms >= 2900) {
+                stall_logged = true;
+                std.debug.print("vodka-wait: >3s on h=0x{x} tag={s} tid={d} ret=0x{x}\n", .{ h, @tagName(slot), thunkGetCurrentThreadId(), @returnAddress() });
+            }
+        } else {
+            const step = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
+            _ = nanosleep(&step, null);
+        }
     }
 }
 
@@ -581,13 +808,38 @@ pub fn thunkGetCommandLineW() callconv(win64_cc) [*:0]const u16 {
     return @ptrCast(&g_cmdline_w);
 }
 
+fn fallbackWinEnvVar(name: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(name, "USERPROFILE")) return "C:\\users\\Public";
+    if (std.ascii.eqlIgnoreCase(name, "LOCALAPPDATA")) return "C:\\users\\Public\\AppData\\Local";
+    if (std.ascii.eqlIgnoreCase(name, "APPDATA")) return "C:\\users\\Public\\AppData\\Roaming";
+    if (std.ascii.eqlIgnoreCase(name, "TEMP") or std.ascii.eqlIgnoreCase(name, "TMP")) return "Z:\\tmp";
+    if (std.ascii.eqlIgnoreCase(name, "SystemRoot") or std.ascii.eqlIgnoreCase(name, "WINDIR")) return "C:\\Windows";
+    if (std.ascii.eqlIgnoreCase(name, "ProgramData")) return "C:\\ProgramData";
+    if (std.ascii.eqlIgnoreCase(name, "ProgramFiles")) return "C:\\Program Files";
+    if (std.ascii.eqlIgnoreCase(name, "USERNAME")) return "vodka";
+    if (std.ascii.eqlIgnoreCase(name, "COMPUTERNAME")) return "VODKA-PC";
+    if (std.ascii.eqlIgnoreCase(name, "HOMEDRIVE")) return "C:";
+    if (std.ascii.eqlIgnoreCase(name, "HOMEPATH")) return "\\users\\Public";
+    return null;
+}
+
 pub fn thunkGetEnvironmentVariableA(name_c: ?[*:0]const u8, buf: ?[*]u8, size: u32) callconv(win64_cc) u32 {
     const n = name_c orelse return 0;
-    const val_c = getenv(n) orelse {
+    const name_s = std.mem.span(n);
+    const val: []const u8 = if (getenv(n)) |val_c|
+        std.mem.span(val_c)
+    else if (fallbackWinEnvVar(name_s)) |fb|
+        fb
+    else {
+        if (std.c.getenv("VODKA_TRACE_API") != null) {
+            std.debug.print("vodka-api: GetEnvironmentVariableA(\"{s}\") -> 0\n", .{name_s});
+        }
         thunkSetLastError(203); // ERROR_ENVVAR_NOT_FOUND
         return 0;
     };
-    const val = std.mem.span(val_c);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetEnvironmentVariableA(\"{s}\") -> \"{s}\"\n", .{ name_s, val });
+    }
     if (buf == null or size == 0) return @intCast(val.len + 1);
     if (size <= val.len) return @intCast(val.len + 1);
     @memcpy(buf.?[0..val.len], val);
@@ -601,11 +853,20 @@ pub fn thunkGetEnvironmentVariableW(name_w: ?[*:0]const u16, buf: ?[*]u16, size:
     defer std.heap.c_allocator.free(name_u);
     const name_z = std.heap.c_allocator.dupeSentinel(u8, name_u, 0) catch return 0;
     defer std.heap.c_allocator.free(name_z);
-    const val_c = getenv(name_z.ptr) orelse {
+    const val: []const u8 = if (getenv(name_z.ptr)) |val_c|
+        std.mem.span(val_c)
+    else if (fallbackWinEnvVar(name_u)) |fb|
+        fb
+    else {
+        if (std.c.getenv("VODKA_TRACE_API") != null) {
+            std.debug.print("vodka-api: GetEnvironmentVariableW(\"{s}\") -> 0\n", .{name_u});
+        }
         thunkSetLastError(203);
         return 0;
     };
-    const val = std.mem.span(val_c);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetEnvironmentVariableW(\"{s}\") -> \"{s}\"\n", .{ name_u, val });
+    }
     if (buf == null or size == 0 or size <= val.len) return @intCast(val.len + 1);
     for (val, 0..) |c, i| buf.?[i] = c;
     buf.?[val.len] = 0;
@@ -705,6 +966,7 @@ pub fn resolveOsThunk(func_name: []const u8) ?usize {
         .{ "GetVersion", @intFromPtr(&thunkGetVersion) },
         .{ "GetCurrentProcessId", @intFromPtr(&thunkGetCurrentProcessId) },
         .{ "GetCurrentThreadId", @intFromPtr(&thunkGetCurrentThreadId) },
+        .{ "GetThreadId", @intFromPtr(&thunkGetThreadId) },
         .{ "ExitProcess", @intFromPtr(&thunkExitProcess) },
         .{ "CreateFileA", @intFromPtr(&thunkCreateFileA) },
         .{ "CreateFileW", @intFromPtr(&thunkCreateFileW) },
@@ -725,6 +987,7 @@ pub fn resolveOsThunk(func_name: []const u8) ?usize {
         .{ "VirtualFree", @intFromPtr(&thunkVirtualFree) },
         .{ "VirtualProtect", @intFromPtr(&thunkVirtualProtect) },
         .{ "CreateThread", @intFromPtr(&thunkCreateThread) },
+        .{ "TerminateThread", @intFromPtr(&thunkTerminateThread) },
         .{ "CreateEventA", @intFromPtr(&thunkCreateEventA) },
         .{ "SetEvent", @intFromPtr(&thunkSetEvent) },
         .{ "ResetEvent", @intFromPtr(&thunkResetEvent) },

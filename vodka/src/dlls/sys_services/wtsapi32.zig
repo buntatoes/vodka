@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wtsapi32.dll (x86_64, i386, aarch64).
-// Clean-room Remote Desktop / Terminal Services (WTS) API engine.
+// From-scratch Remote Desktop / Terminal Services (WTS) API engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

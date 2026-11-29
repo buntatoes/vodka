@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE scarddlg.dll (Smart Card Common Dialogs).
+// From-scratch native Windows PE scarddlg.dll (Smart Card Common Dialogs).
 
 const std = @import("std");
 const builtin = @import("builtin");

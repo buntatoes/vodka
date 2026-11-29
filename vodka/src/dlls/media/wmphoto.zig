@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wmphoto.dll (x86_64, i386, aarch64).
-// Clean-room Windows Media Photo / JPEG XR ("II\xBC\x01") header parser & COM codec server.
+// From-scratch Windows Media Photo / JPEG XR ("II\xBC\x01") header parser & COM codec server.
 
 const std = @import("std");
 const builtin = @import("builtin");

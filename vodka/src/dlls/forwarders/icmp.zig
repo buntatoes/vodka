@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE icmp.dll (ICMPv4 / ICMPv6 Echo API).
+// From-scratch Vodka native Windows PE icmp.dll (ICMPv4 / ICMPv6 Echo API).
 
 const std = @import("std");
 const builtin = @import("builtin");

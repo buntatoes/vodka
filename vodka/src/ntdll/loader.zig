@@ -256,6 +256,10 @@ fn thunkLoadLibraryA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
     const ldr = g_active_loader orelse return 0;
     const n = name_ptr orelse return 0;
     const name = std.mem.span(n);
+    if (getenv("VODKA_TRACE_THUNK") != null and std.ascii.eqlIgnoreCase(name, "dbghelp.dll")) {
+        const last_name: []const u8 = if (seh.g_last_thunk_name) |p| std.mem.span(p) else "<none>";
+        std.debug.print("vodka-trace: dbghelp.dll loaded! last_thunk={s}\n", .{last_name});
+    }
     const res: usize = if (ldr.loadDllByName(name)) |mod| mod.base else |_| (builtinPseudoHandle(name) orelse 0);
     if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryA(\"{s}\") -> 0x{x}\n", .{ name, res });
     return res;
@@ -366,12 +370,20 @@ fn resolveLoaderThunk(func_name: []const u8) ?usize {
 
 pub const MAX_TLS_MODULES: usize = 256;
 
+const TlsTemplate = struct {
+    slot: u32,
+    raw_start: usize,
+    raw_len: usize,
+    alloc_len: usize,
+};
+
 pub const ModuleLoader = struct {
     allocator: std.mem.Allocator,
     vm: virtual.VirtualMemory,
     modules: std.ArrayList(LoadedModule) = .empty,
     search_dirs: std.ArrayList([]u8) = .empty,
     tls_slots: [MAX_TLS_MODULES]usize = @splat(0),
+    tls_templates: [MAX_TLS_MODULES]?TlsTemplate = @splat(null),
     tls_blocks: std.ArrayList([]u8) = .empty,
     next_tls_index: u32 = 0,
 
@@ -423,11 +435,35 @@ pub const ModuleLoader = struct {
         }
         try self.tls_blocks.append(self.allocator, tls_blk);
         self.tls_slots[slot] = @intFromPtr(tls_blk.ptr);
+        self.tls_templates[slot] = .{
+            .slot = slot,
+            .raw_start = if (raw_len > 0) @as(usize, @intCast(tls_desc.start_address_of_raw_data)) else 0,
+            .raw_len = raw_len,
+            .alloc_len = alloc_len,
+        };
 
         if (tls_desc.address_of_index != 0) {
             const idx_ptr: *u32 = @ptrFromInt(@as(usize, @intCast(tls_desc.address_of_index)));
             idx_ptr.* = slot;
         }
+    }
+
+    pub fn allocPerThreadTlsArray() ?u64 {
+        const self = g_active_loader orelse return null;
+        const arr = std.heap.c_allocator.create([MAX_TLS_MODULES]usize) catch return null;
+        arr.* = @splat(0);
+        const count = @min(self.next_tls_index, MAX_TLS_MODULES);
+        for (0..count) |i| {
+            const tmpl = self.tls_templates[i] orelse continue;
+            const blk = std.heap.c_allocator.alloc(u8, tmpl.alloc_len) catch continue;
+            @memset(blk, 0);
+            if (tmpl.raw_len > 0 and tmpl.raw_start != 0) {
+                const src: [*]const u8 = @ptrFromInt(tmpl.raw_start);
+                @memcpy(blk[0..tmpl.raw_len], src[0..tmpl.raw_len]);
+            }
+            arr[tmpl.slot] = @intFromPtr(blk.ptr);
+        }
+        return @intFromPtr(&arr[0]);
     }
 
     pub fn addSearchDir(self: *ModuleLoader, dir: []const u8) !void {
@@ -447,6 +483,14 @@ pub const ModuleLoader = struct {
     pub fn findByBase(self: *const ModuleLoader, base: usize) ?*const LoadedModule {
         for (self.modules.items) |*m| {
             if (m.base == base) return m;
+        }
+        return null;
+    }
+
+    pub fn findLoadedImageBase(addr: usize) ?usize {
+        const self = g_active_loader orelse return null;
+        for (self.modules.items) |m| {
+            if (addr >= m.base and addr < m.base + m.size) return m.base;
         }
         return null;
     }
@@ -626,6 +670,22 @@ pub const ModuleLoader = struct {
         return resolveBuiltinThunk(proc_name);
     }
 
+    fn standardWindowsOrdinalName(dll_name: []const u8, ordinal: u16) ?[]const u8 {
+        const base = normalizeDllNameForOverride(dll_name);
+        if (std.ascii.eqlIgnoreCase(base, "d3d12")) {
+            return switch (ordinal) {
+                101 => "D3D12CreateDevice",
+                102 => "D3D12GetDebugInterface",
+                103 => "D3D12SerializeRootSignature",
+                104 => "D3D12CreateRootSignatureDeserializer",
+                105 => "D3D12SerializeVersionedRootSignature",
+                106 => "D3D12CreateVersionedRootSignatureDeserializer",
+                else => null,
+            };
+        }
+        return null;
+    }
+
     pub fn getProcAddressByOrdinal(self: *const ModuleLoader, base: usize, ordinal: u16) ?usize {
         if (builtinPseudoName(base)) |sys_name| {
             return resolveBuiltinOrdinal(sys_name, ordinal);
@@ -634,14 +694,26 @@ pub const ModuleLoader = struct {
             const mode = getDllOverrideMode(mod.name);
             switch (mode) {
                 .disabled => return null,
-                .native_only => return @constCast(self).resolveModuleExportByOrdinal(mod, ordinal),
+                .native_only => {
+                    if (@constCast(self).resolveModuleExportByOrdinal(mod, ordinal)) |addr| return addr;
+                    if (standardWindowsOrdinalName(mod.name, ordinal)) |sym| {
+                        return @constCast(self).resolveModuleExport(mod, sym);
+                    }
+                    return null;
+                },
                 .native_then_builtin => {
                     if (@constCast(self).resolveModuleExportByOrdinal(mod, ordinal)) |addr| return addr;
+                    if (standardWindowsOrdinalName(mod.name, ordinal)) |sym| {
+                        if (@constCast(self).resolveModuleExport(mod, sym)) |addr| return addr;
+                    }
                     return resolveBuiltinOrdinal(mod.name, ordinal);
                 },
                 .builtin_only => return resolveBuiltinOrdinal(mod.name, ordinal),
                 .default, .builtin_then_native => {
                     if (@constCast(self).resolveModuleExportByOrdinal(mod, ordinal)) |addr| return addr;
+                    if (standardWindowsOrdinalName(mod.name, ordinal)) |sym| {
+                        if (@constCast(self).resolveModuleExport(mod, sym)) |addr| return addr;
+                    }
                     return resolveBuiltinOrdinal(mod.name, ordinal);
                 },
             }
@@ -837,6 +909,64 @@ pub const LoadError = pe.PeError || error{
         return dll_name;
     }
 
+    var g_trace_pool: ?[*]u8 = null;
+    var g_trace_pool_used: usize = 0;
+    const TRACE_POOL_SIZE: usize = 256 * 1024;
+
+    fn wrapTraceThunk(self: *ModuleLoader, func_name: []const u8, target: usize) usize {
+        const trace_env = getenv("VODKA_TRACE_THUNK") orelse return target;
+        if (builtin.cpu.arch != .x86_64) return target;
+        if (std.mem.eql(u8, std.mem.span(trace_env), "2")) {
+            if (std.mem.eql(u8, func_name, "WriteFile") or
+                std.mem.eql(u8, func_name, "EnterCriticalSection") or
+                std.mem.eql(u8, func_name, "LeaveCriticalSection") or
+                std.mem.eql(u8, func_name, "GetCurrentThreadId") or
+                std.mem.eql(u8, func_name, "TlsGetValue") or
+                std.mem.eql(u8, func_name, "GetLastError") or
+                std.mem.eql(u8, func_name, "SetLastError") or
+                std.mem.eql(u8, func_name, "HeapAlloc") or
+                std.mem.eql(u8, func_name, "HeapFree") or
+                std.mem.eql(u8, func_name, "QueryPerformanceCounter") or
+                std.mem.eql(u8, func_name, "AcquireSRWLockExclusive") or
+                std.mem.eql(u8, func_name, "ReleaseSRWLockExclusive") or
+                std.mem.eql(u8, func_name, "AcquireSRWLockShared") or
+                std.mem.eql(u8, func_name, "ReleaseSRWLockShared") or
+                std.mem.eql(u8, func_name, "LoadLibraryA") or
+                std.mem.eql(u8, func_name, "GetProcAddress")) return target;
+        }
+        if (g_trace_pool == null) {
+            const reg = self.vm.allocate(0, TRACE_POOL_SIZE, virtual.MEM_RESERVE | virtual.MEM_COMMIT, virtual.PAGE_EXECUTE_READWRITE) catch return target;
+            g_trace_pool = @ptrFromInt(reg.base);
+            g_trace_pool_used = 0;
+        }
+        if (g_trace_pool_used + 40 > TRACE_POOL_SIZE) return target;
+        const name_z = std.heap.c_allocator.dupeSentinel(u8, func_name, 0) catch return target;
+        const stub = g_trace_pool.? + g_trace_pool_used;
+        g_trace_pool_used += 40;
+
+        // 49 BA <imm64 &seh.g_last_thunk_name>  ; movabs r10, &g_last_thunk_name
+        // 49 BB <imm64 name_z.ptr>              ; movabs r11, name_z
+        // 4D 89 1A                              ; mov [r10], r11
+        // 49 BA <imm64 target>                  ; movabs r10, target
+        // 41 FF E2                              ; jmp r10
+        stub[0] = 0x49;
+        stub[1] = 0xBA;
+        std.mem.writeInt(u64, stub[2..10], @intFromPtr(&seh.g_last_thunk_name), .little);
+        stub[10] = 0x49;
+        stub[11] = 0xBB;
+        std.mem.writeInt(u64, stub[12..20], @intFromPtr(name_z.ptr), .little);
+        stub[20] = 0x4D;
+        stub[21] = 0x89;
+        stub[22] = 0x1A;
+        stub[23] = 0x49;
+        stub[24] = 0xBA;
+        std.mem.writeInt(u64, stub[25..33], target, .little);
+        stub[33] = 0x41;
+        stub[34] = 0xFF;
+        stub[35] = 0xE2;
+        return @intFromPtr(stub);
+    }
+
     fn resolveSingleImport(self: *ModuleLoader, dll_name: []const u8, func_name: []const u8) !usize {
         const mode = getDllOverrideMode(dll_name);
         if (mode == .disabled) return error.UnresolvedImport;
@@ -847,20 +977,20 @@ pub const LoadError = pe.PeError || error{
         switch (mode) {
             .disabled => return error.UnresolvedImport,
             .native_only => {
-                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 return error.UnresolvedImport;
             },
             .native_then_builtin => {
-                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
-                if (resolveBuiltinThunk(func_name)) |addr| return addr;
+                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 return error.UnresolvedImport;
             },
             .builtin_only => {
-                if (resolveBuiltinThunk(func_name)) |addr| return addr;
+                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 return error.UnresolvedImport;
             },
             .default, .builtin_then_native => {
-                if (resolveBuiltinThunk(func_name)) |addr| return addr;
+                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
                 return error.UnresolvedImport;
             },

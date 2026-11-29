@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Gaming/AMD GPU, DirectX/MF Extras, Speech/TTS,
+// Unified from-scratch Vodka Gaming/AMD GPU, DirectX/MF Extras, Speech/TTS,
 // Accessibility, Color & Font Engine (gaming_extra_core.zig).
 // Portable across x86_64-windows, i386-windows, aarch64-windows, and host
 // zig test with link_libc = false and zero 64-bit atomics.
@@ -114,7 +114,7 @@ fn copyCString(dst: []u8, src: []const u8) void {
 }
 
 // ============================================================================
-// 1. Clean-Room AMD GPU Services (AGS 6.2.0) — amd_ags_x64.dll
+// 1. From-Scratch AMD GPU Services (AGS 6.2.0) — amd_ags_x64.dll
 // ============================================================================
 
 pub const AGS_SUCCESS: i32 = 0;
@@ -391,7 +391,7 @@ pub fn agsCreateDx12DeviceImpl(
 }
 
 // ============================================================================
-// 2. Clean-Room AMD DX Extension Factory — amdxc64.dll
+// 2. From-Scratch AMD DX Extension Factory — amdxc64.dll
 // ============================================================================
 
 pub const IAmdExtD3DFactoryVtbl = extern struct {
@@ -430,7 +430,7 @@ pub const g_amd_ext_factory_vtbl = IAmdExtD3DFactoryVtbl{
 pub var g_amd_ext_factory = com_base.ComObject{ .lpVtbl = &g_amd_ext_factory_vtbl };
 
 // ============================================================================
-// 3. Clean-Room ATI / AMD Display Library (ADL & ADL2) — atiadlxx.dll
+// 3. From-Scratch ATI / AMD Display Library (ADL & ADL2) — atiadlxx.dll
 // ============================================================================
 
 pub const ADL_OK: i32 = 0;
@@ -617,7 +617,7 @@ pub fn adlFillDisplayInfo(out: *ADLDisplayInfo) void {
 }
 
 // ============================================================================
-// 4. Clean-Room DXCore COM Engine — dxcore.dll
+// 4. From-Scratch DXCore COM Engine — dxcore.dll
 // ============================================================================
 
 pub const IID_IDXCoreAdapterFactory = Guid{
@@ -1084,7 +1084,7 @@ pub fn dxcoreCreateAdapterFactoryImpl(riid: ?*const Guid, ppv: ?*?*anyopaque) i3
 }
 
 // ============================================================================
-// 5. Clean-Room DxDiag COM Provider (dxdiagn.dll), DX8VB (dx8vb.dll), DMusic32
+// 5. From-Scratch DxDiag COM Provider (dxdiagn.dll), DX8VB (dx8vb.dll), DMusic32
 // ============================================================================
 
 pub const CLSID_DxDiagProvider = Guid{
@@ -1238,7 +1238,7 @@ pub const CLSID_DirectX8 = Guid{
 };
 
 // ============================================================================
-// 6. Clean-Room WinG32 (wing32.dll), DCI (dciman32.dll), Cards (cards.dll)
+// 6. From-Scratch WinG32 (wing32.dll), DCI (dciman32.dll), Cards (cards.dll)
 // ============================================================================
 
 pub const BitmapInfoHeader = extern struct {
@@ -1263,7 +1263,7 @@ pub const RgbQuad = extern struct {
 };
 
 const MAX_WING_SLOTS = 8;
-const WING_MAX_PIXELS = 64 * 1024; // 64 KiB per static clean-room DIB slot
+const WING_MAX_PIXELS = 64 * 1024; // 64 KiB per static from-scratch DIB slot
 const WING_DC_TAG: usize = 0x5747_0100;
 const WING_BM_TAG: usize = 0x5747_0200;
 const WING_PAL_HANDLE: usize = 0x5747_0301;
@@ -1529,7 +1529,7 @@ pub fn cardsGetDrawCount() u32 {
 }
 
 // ============================================================================
-// 7. Clean-Room RTWorkQ Engine — rtworkq.dll
+// 7. From-Scratch RTWorkQ Engine — rtworkq.dll
 // ============================================================================
 
 pub const IID_IRtwqAsyncResult = Guid{
@@ -1943,7 +1943,7 @@ pub fn rtwqNextPeriodicKey() u32 {
 }
 
 // ============================================================================
-// 8. Clean-Room MFPlay (mfplay.dll) & Generic MFT/DMO Engine
+// 8. From-Scratch MFPlay (mfplay.dll) & Generic MFT/DMO Engine
 // ============================================================================
 
 pub const IID_IMFPMediaPlayer = Guid{
@@ -2292,7 +2292,7 @@ pub fn mfpCreateMediaPlayerImpl(
     return E_OUTOFMEMORY;
 }
 
-// Generic Clean-Room MFT / DMO COM Object (shared by resampledmo, wmadmod, wmvdecod,
+// Generic From-Scratch MFT / DMO COM Object (shared by resampledmo, wmadmod, wmvdecod,
 // msvdsp, msvproc, mfh264enc, mfasfsrcsnk, mfmp4srcsnk)
 pub const IID_IMFTransform = Guid{
     .data1 = 0xBF94C121,
@@ -2515,7 +2515,7 @@ fn createGenericMft(riid: ?*const Guid, ppv: *?*anyopaque) i32 {
 pub const GenericMftFactory = makeClassFactory(createGenericMft);
 
 // ============================================================================
-// 9. Clean-Room Vodka DMO Demuxer (vodkadmo.dll) & VFW Codecs (ir50_32, iyuv_32)
+// 9. From-Scratch Vodka DMO Demuxer (vodkadmo.dll) & VFW Codecs (ir50_32, iyuv_32)
 // ============================================================================
 
 const DemuxerSlot = struct {
@@ -2679,7 +2679,7 @@ pub fn vfwDriverProcImpl(
 }
 
 // ============================================================================
-// 10. Clean-Room Speech / TTS Engine (sapi.dll, msttsengine.dll, protontts.dll)
+// 10. From-Scratch Speech / TTS Engine (sapi.dll, msttsengine.dll, protontts.dll)
 // ============================================================================
 
 pub const CLSID_SpVoice = Guid{
@@ -3057,7 +3057,7 @@ fn createTtsEngine(riid: ?*const Guid, ppv: *?*anyopaque) i32 {
 pub const TtsEngineFactory = makeClassFactory(createTtsEngine);
 
 // ============================================================================
-// 11. Clean-Room Magnification API Engine — magnification.dll
+// 11. From-Scratch Magnification API Engine — magnification.dll
 // ============================================================================
 
 pub const MagTransform = extern struct {
@@ -3304,7 +3304,7 @@ pub fn magSetLensSmoothingImpl(hwnd: usize, enable: i32) DllBool {
 }
 
 // ============================================================================
-// 12. Clean-Room FontSub (fontsub.dll) & T2Embed (t2embed.dll)
+// 12. From-Scratch FontSub (fontsub.dll) & T2Embed (t2embed.dll)
 // ============================================================================
 
 pub const FONTSUB_NO_ERROR: u32 = 0;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room HLSL Preprocessor, DXBC Container Compiler/Parser/Stripper/Disassembler,
+// From-scratch HLSL Preprocessor, DXBC Container Compiler/Parser/Stripper/Disassembler,
 // Shader Reflection, and Minimal SPIR-V (0x07230203) Emitter for Vodka.
 // Backed by a 32-bit atomic-safe static ID3DBlob slab pool (zero OS syscalls, zero libc).
 
@@ -276,7 +276,7 @@ pub fn dxbcVerifyHash(container: []const u8) bool {
 }
 
 // ============================================================================
-// 3. Clean-Room HLSL Preprocessor
+// 3. From-Scratch HLSL Preprocessor
 // ============================================================================
 
 pub const D3DShaderMacro = extern struct {

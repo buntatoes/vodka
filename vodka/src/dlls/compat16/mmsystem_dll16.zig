@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mmsystem.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Multimedia System (WinMM16): multimedia timers, wave/MIDI/aux/
+// From-scratch 16-bit Multimedia System (WinMM16): multimedia timers, wave/MIDI/aux/
 // joystick device queries, sndPlaySound/PlaySound, MCI, and MMIO helpers.
 
 const std = @import("std");

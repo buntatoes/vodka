@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vcruntime140.dll & vcruntime140_1.dll (x86_64, i386, aarch64).
-// Clean-room VC++ 14.x runtime: memory/string intrinsics, MSVC ABI C++ exception
+// From-scratch VC++ 14.x runtime: memory/string intrinsics, MSVC ABI C++ exception
 // handling & RTTI (__std_exception_*, __std_type_info_*, __RTDynamicCast, __RTtypeid,
 // __RTCastToVoid, __AdjustPointer, frame info & TLS exception state), and runtime
 // lifecycle/security hooks.

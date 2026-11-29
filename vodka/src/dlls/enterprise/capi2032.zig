@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE capi2032.dll (x86_64, i386, aarch64).
-// Clean-room ISDN Common-ISDN-API (CAPI 2.0) interface.
+// From-scratch ISDN Common-ISDN-API (CAPI 2.0) interface.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -49,7 +49,7 @@ pub export fn CAPI_WAIT_FOR_SIGNAL(_: u32) callconv(win_cc) u32 {
 }
 
 pub export fn CAPI_GET_MANUFACTURER(buf: ?[*]u8) callconv(win_cc) void {
-    if (buf) |b| _ = ec.copyCString(b[0..64], "Vodka Clean-Room CAPI 2.0");
+    if (buf) |b| _ = ec.copyCString(b[0..64], "Vodka From-Scratch CAPI 2.0");
 }
 
 pub export fn CAPI_GET_VERSION(capi_maj: ?*u32, capi_min: ?*u32, mfg_maj: ?*u32, mfg_min: ?*u32) callconv(win_cc) u32 {

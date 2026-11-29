@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka COM, OLE, Automation, WinRT, RPC, Property System,
+// Unified from-scratch Vodka COM, OLE, Automation, WinRT, RPC, Property System,
 // Accessibility, and ATL core engine (com_core.zig).
 // Portable across x86_64-windows-gnu, x86-windows-gnu, aarch64-windows-gnu,
 // and host zig test with zero OS syscalls, zero libc, zero 64-bit atomics,
@@ -261,7 +261,7 @@ pub fn eqlAsciiIgnoreCase(a: []const u8, b: []const u8) bool {
 }
 
 // ============================================================================
-// 3. Clean-Room Coalescing BSS Heap Allocator (CoTaskMem / IMalloc / BSTR)
+// 3. From-Scratch Coalescing BSS Heap Allocator (CoTaskMem / IMalloc / BSTR)
 // ============================================================================
 
 const HEAP_ARENA_SIZE: usize = 2 * 1024 * 1024; // 2 MiB BSS arena

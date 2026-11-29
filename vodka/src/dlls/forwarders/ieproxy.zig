@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room IE Persistence/Automation COM Proxy/Stub (ieproxy.dll) for Vodka.
+// From-scratch IE Persistence/Automation COM Proxy/Stub (ieproxy.dll) for Vodka.
 // Exposes IPSFactoryBuffer for WebBrowser and HTML document marshaling interfaces.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Shared Win32 / Win64 PE DLL ABI primitives for Vodka clean-room DLLs.
+// Shared Win32 / Win64 PE DLL ABI primitives for Vodka from-scratch DLLs.
 // Portable across x86_64-windows, i386-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Kernel Cryptography Next Generation driver (cng.sys).
+// Vodka from-scratch Windows Kernel Cryptography Next Generation driver (cng.sys).
 // Real SHA-256, SHA-384, SHA-512, SHA-1, MD5, HMAC-SHA256, PBKDF2-HMAC-SHA256,
 // AES-128/256-GCM, AES-128/256-CBC, and ChaCha20 CSPRNG backed by std.crypto.
 

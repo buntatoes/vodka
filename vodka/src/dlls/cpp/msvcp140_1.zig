@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp140_1.dll — MSVC C++17 Polymorphic Memory Resource (PMR) runtime.
+// Vodka from-scratch msvcp140_1.dll — MSVC C++17 Polymorphic Memory Resource (PMR) runtime.
 
 const std = @import("std");
 const builtin = @import("builtin");

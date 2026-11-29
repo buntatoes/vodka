@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvcr71.dll (CRT version 71; x86_64, i386, aarch64).
-// Clean-room VC++ 7.1 (.NET 2003) C runtime backed by crt_compat.zig.
+// From-scratch VC++ 7.1 (.NET 2003) C runtime backed by crt_compat.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

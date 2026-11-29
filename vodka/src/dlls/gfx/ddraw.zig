@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ddraw.dll (x86_64, i386, aarch64).
-// Clean-room DirectDraw 1..7 creation, device enumeration, clipper, thread lock, and COM class factory.
+// From-scratch DirectDraw 1..7 creation, device enumeration, clipper, thread lock, and COM class factory.
 
 const std = @import("std");
 const builtin = @import("builtin");

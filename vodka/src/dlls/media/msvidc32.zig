@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvidc32.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft Video 1 (MSVC / CRAM) Installable Video Codec DriverProc & block decoder.
+// From-scratch Microsoft Video 1 (MSVC / CRAM) Installable Video Codec DriverProc & block decoder.
 
 const std = @import("std");
 const builtin = @import("builtin");

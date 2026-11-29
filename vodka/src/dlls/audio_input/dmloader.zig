@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmloader.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic Loader COM server exposing IDirectMusicLoader8.
+// From-scratch DirectMusic Loader COM server exposing IDirectMusicLoader8.
 
 const std = @import("std");
 const builtin = @import("builtin");

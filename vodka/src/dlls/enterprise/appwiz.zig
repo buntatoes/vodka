@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE appwiz.cpl (x86_64, i386, aarch64).
-// Clean-room Add/Remove Programs Control Panel Applet.
+// From-scratch Add/Remove Programs Control Panel Applet.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msscript.ocx (x86_64, i386, aarch64).
-// Clean-room Microsoft Script Control ActiveX server.
+// From-scratch Microsoft Script Control ActiveX server.
 
 const std = @import("std");
 const builtin = @import("builtin");

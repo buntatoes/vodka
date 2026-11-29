@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE krnl386.exe16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Windows Kernel: LDT selectors, 16:16 <-> flat thunk
+// From-scratch 16-bit Windows Kernel: LDT selectors, 16:16 <-> flat thunk
 // mapping, Global/Local heaps, atom tables, module/task/version APIs, and
 // Win16 SysLevel lock primitives.
 

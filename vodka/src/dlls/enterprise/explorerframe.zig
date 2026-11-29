@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE explorerframe.dll (x86_64, i386, aarch64).
-// Clean-room Shell ExplorerBrowser / NamespaceTreeControl COM server.
+// From-scratch Shell ExplorerBrowser / NamespaceTreeControl COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE pdh.dll (x86_64, i386, aarch64).
-// Clean-room Performance Data Helper (PDH) query & counter pool engine.
+// From-scratch Performance Data Helper (PDH) query & counter pool engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

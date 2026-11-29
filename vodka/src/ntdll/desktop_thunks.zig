@@ -119,6 +119,9 @@ pub fn thunkSHGetFolderPathA(_: usize, csidl: i32, _: usize, _: u32, out_path: ?
 pub fn thunkSHGetFolderPathW(_: usize, csidl: i32, _: usize, _: u32, out_path: ?[*]u16) callconv(win64_cc) i32 {
     const dst = out_path orelse return @bitCast(@as(u32, 0x80070057));
     const p = folderPathForCsidl(csidl);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: SHGetFolderPathW(0x{x}) -> \"{s}\"\n", .{ @as(u32, @bitCast(csidl)), p });
+    }
     for (p, 0..) |c, i| dst[i] = c;
     dst[p.len] = 0;
     return 0; // S_OK

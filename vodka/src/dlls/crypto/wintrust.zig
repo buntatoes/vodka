@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wintrust.dll (x86_64, i386, aarch64).
-// Clean-room Authenticode WinVerifyTrust, WTHelper chain accessors, and Catalog Admin APIs.
+// From-scratch Authenticode WinVerifyTrust, WTHelper chain accessors, and Catalog Admin APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

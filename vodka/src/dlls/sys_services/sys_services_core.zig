@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka System Services, Power Management, Restart Manager,
+// Unified from-scratch Vodka System Services, Power Management, Restart Manager,
 // User Environment, Branding, AppCompat, MLang, Licensing, SFC, Performance
 // Data Helper (PDH), Event Log (WevtAPI/TDH), Terminal Services (WTS/WinSta),
 // Storage/VHD/VSS/WOF/Filter/USB/Bluetooth/KTM, Task Scheduler/BITS/WU,

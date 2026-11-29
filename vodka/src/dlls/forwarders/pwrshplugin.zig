@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE pwrshplugin.dll (PowerShell WSMan Plugin).
+// From-scratch native Windows PE pwrshplugin.dll (PowerShell WSMan Plugin).
 
 const std = @import("std");
 const builtin = @import("builtin");

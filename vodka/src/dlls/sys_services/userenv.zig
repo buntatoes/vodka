@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE userenv.dll (x86_64, i386, aarch64).
-// Clean-room User Profile Directories, Environment Block & Group Policy API.
+// From-scratch User Profile Directories, Environment Block & Group Policy API.
 
 const std = @import("std");
 const builtin = @import("builtin");

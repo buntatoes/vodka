@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mcicda.dll (x86_64, i386, aarch64).
-// Clean-room MCI Redbook CD Audio installable driver.
+// From-scratch MCI Redbook CD Audio installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

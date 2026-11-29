@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dxdiagn.dll (x86_64, i386, aarch64).
-// Clean-room DirectX Diagnostic COM provider (CLSID_DxDiagProvider).
+// From-scratch DirectX Diagnostic COM provider (CLSID_DxDiagProvider).
 
 const std = @import("std");
 const builtin = @import("builtin");

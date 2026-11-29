@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vmm.vxd (x86_64, i386, aarch64).
-// Clean-room Virtual Machine Manager VxD (VxDCall service dispatcher).
+// From-scratch Virtual Machine Manager VxD (VxDCall service dispatcher).
 
 const std = @import("std");
 const builtin = @import("builtin");

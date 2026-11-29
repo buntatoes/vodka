@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE inseng.dll (x86_64, i386, aarch64).
-// Clean-room Active Setup Install Engine COM server.
+// From-scratch Active Setup Install Engine COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ncrypt.dll (x86_64, i386, aarch64).
-// Clean-room CNG Key Storage Provider (KSP) & BCrypt bridge.
+// From-scratch CNG Key Storage Provider (KSP) & BCrypt bridge.
 
 const std = @import("std");
 const builtin = @import("builtin");

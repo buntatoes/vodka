@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE shell32.dll (x86_64, i386, aarch64).
-// Clean-room Shell API: Known Folders, CSIDL, PIDL manipulation,
+// From-scratch Shell API: Known Folders, CSIDL, PIDL manipulation,
 // CommandLineToArgvW, ShellExecute/Ex, SHFileOperation, NotifyIcon,
 // SHCreateDirectoryEx, SHGetFileInfo, ExtractIcon/Ex, DragDrop,
 // IShellItem/IShellFolder COM, and AppUserModelID backed by shell_core.zig.

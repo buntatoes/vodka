@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE monodebg.vxd (x86_64, i386, aarch64).
-// Clean-room Monochrome Debug Monitor Virtual Device Driver.
+// From-scratch Monochrome Debug Monitor Virtual Device Driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

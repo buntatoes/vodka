@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wimgapi.dll (x86_64, i386, aarch64).
-// Clean-room Windows Imaging Format (WIM) API (WIMCreateFile, WIMCloseHandle, WIMGetImageCount).
+// From-scratch Windows Imaging Format (WIM) API (WIMCreateFile, WIMCloseHandle, WIMGetImageCount).
 
 const std = @import("std");
 const builtin = @import("builtin");

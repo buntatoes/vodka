@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.system.profile.systemmanufacturers.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.System.Profile.SystemManufacturers activation server.
+// From-scratch WinRT Windows.System.Profile.SystemManufacturers activation server.
 
 const std = @import("std");
 const builtin = @import("builtin");

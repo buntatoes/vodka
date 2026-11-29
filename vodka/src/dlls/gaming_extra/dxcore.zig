@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dxcore.dll (x86_64, i386, aarch64).
-// Clean-room DXCore factory returning IDXCoreAdapterFactory -> IDXCoreAdapterList -> IDXCoreAdapter.
+// From-scratch DXCore factory returning IDXCoreAdapterFactory -> IDXCoreAdapterList -> IDXCoreAdapter.
 
 const std = @import("std");
 const builtin = @import("builtin");

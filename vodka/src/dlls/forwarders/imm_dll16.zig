@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win16 Input Method Manager (imm.dll16) for Vodka.
+// From-scratch Win16 Input Method Manager (imm.dll16) for Vodka.
 // Maintains per-window IME contexts with open state and conversion/sentence modes.
 
 const std = @import("std");

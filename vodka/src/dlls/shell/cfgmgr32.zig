@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cfgmgr32.dll (Configuration Manager API).
-// Clean-room PnP DevNode navigation and Device ID list queries backed by shell_core.zig.
+// From-scratch PnP DevNode navigation and Device ID list queries backed by shell_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

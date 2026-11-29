@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE magnification.dll (x86_64, i386, aarch64).
-// Clean-room Windows Accessibility Magnification API (MagInitialize, transforms,
+// From-scratch Windows Accessibility Magnification API (MagInitialize, transforms,
 // color effects, source rects, filter lists, fullscreen & input transforms).
 
 const std = @import("std");

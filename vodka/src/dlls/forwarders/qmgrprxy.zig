@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room BITS Queue Manager COM Proxy/Stub (qmgrprxy.dll) for Vodka.
+// From-scratch BITS Queue Manager COM Proxy/Stub (qmgrprxy.dll) for Vodka.
 // Exposes IPSFactoryBuffer for Background Intelligent Transfer Service interfaces.
 
 const std = @import("std");

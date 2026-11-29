@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfreadwrite.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation IMFSourceReader and IMFSinkWriter factories.
+// From-scratch Media Foundation IMFSourceReader and IMFSinkWriter factories.
 
 const std = @import("std");
 const builtin = @import("builtin");

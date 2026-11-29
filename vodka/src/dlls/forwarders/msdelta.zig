@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE msdelta.dll — Binary Delta Compression & Patch Application API.
+// From-scratch Windows PE msdelta.dll — Binary Delta Compression & Patch Application API.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -89,7 +89,7 @@ fn allocPoolBuf() ?*[POOL_BUF_SIZE]u8 {
     return null;
 }
 
-/// Build a clean-room VDLT binary delta from `source` to `target`.
+/// Build a from-scratch VDLT binary delta from `source` to `target`.
 pub fn vodkaBuildDelta(source: []const u8, target: []const u8, out: []u8) ?usize {
     if (out.len < HDR_LEN + 1) return null;
     @memcpy(out[0..4], &DELTA_MAGIC);

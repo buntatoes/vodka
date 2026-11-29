@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE olecli32.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room OLE 1.0 Client Library backed by com_core.zig.
+// From-scratch OLE 1.0 Client Library backed by com_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

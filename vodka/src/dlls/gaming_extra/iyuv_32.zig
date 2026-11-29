@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE iyuv_32.dll (x86_64, i386, aarch64).
-// Clean-room Intel IYUV (I420) Video for Windows installable codec driver.
+// From-scratch Intel IYUV (I420) Video for Windows installable codec driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

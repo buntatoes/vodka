@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Vulkan/Direct3D Graphics Core (gfx_core.zig).
+// Unified from-scratch Vodka Vulkan/Direct3D Graphics Core (gfx_core.zig).
 // Provides DXGI format metadata & Vulkan VkFormat translation, 32-bit atomic-safe
 // COM object pools, resource/state tracking, and authentic COM vtables for
 // DXGI, D3D11, D3D12, D3D10.1, D3D9Ex, D3D8, DirectDraw7, and DirectComposition.

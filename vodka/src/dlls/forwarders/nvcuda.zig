@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE nvcuda.dll (CUDA Driver API shim).
+// From-scratch Vodka native Windows PE nvcuda.dll (CUDA Driver API shim).
 // Honestly reports CUDA_ERROR_NO_DEVICE on systems without NVIDIA CUDA hardware.
 
 const std = @import("std");

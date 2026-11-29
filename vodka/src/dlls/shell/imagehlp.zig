@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE imagehlp.dll (Image Help Library).
-// Clean-room PE header inspection, CheckSumMappedFile, MapFileAndCheckSum,
+// From-scratch PE header inspection, CheckSumMappedFile, MapFileAndCheckSum,
 // MakeSureDirectoryPathExists, symbol undecoration, and symbol session APIs
 // backed by shell_core.zig.
 

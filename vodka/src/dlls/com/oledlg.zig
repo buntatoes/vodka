@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE oledlg.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room OLE User Interface dialog APIs.
+// From-scratch OLE User Interface dialog APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

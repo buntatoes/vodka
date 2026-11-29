@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3d10_1.dll (x86_64, i386, aarch64).
-// Clean-room Direct3D 10.1 device creation and shader compiler entrypoints.
+// From-scratch Direct3D 10.1 device creation and shader compiler entrypoints.
 
 const std = @import("std");
 const builtin = @import("builtin");

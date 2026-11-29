@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE infosoft.dll (x86_64, i386, aarch64).
-// Clean-room Indexing Service Word Breaker / Stemmer COM server.
+// From-scratch Indexing Service Word Breaker / Stemmer COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

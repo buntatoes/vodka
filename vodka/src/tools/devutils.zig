@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka developer utilities CLI (vodka-dev):
-//   - buildimage: clean-room Windows .ico and .bmp encoder + RGBA rasterizer
+//   - buildimage: from-scratch Windows .ico and .bmp encoder + RGBA rasterizer
 //   - findfunc:   recursive .zig / .spec / .def export symbol locator
 //   - runtest:    POSIX subprocess test harness with pipe capture and timing
 //   - relay:      Win32 API relay trace log analyzer
@@ -30,7 +30,7 @@ extern "c" fn getpid() c_int;
 pub const VERSION = "1.0.0";
 
 // ============================================================================
-// 1. buildimage: Clean-room Windows .ico & .bmp encoder + RGBA rasterizer
+// 1. buildimage: From-scratch Windows .ico & .bmp encoder + RGBA rasterizer
 // ============================================================================
 
 pub const RgbaImage = struct {

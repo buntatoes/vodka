@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka shared clean-room CRT compatibility core for versioned Windows CRT DLLs
+// Vodka shared from-scratch CRT compatibility core for versioned Windows CRT DLLs
 // (crtdll, msvcrt20, msvcrtd, msvcr70, msvcr71, msvcr80, msvcr90, msvcr100,
 // msvcr110, msvcr120). Self-contained, freestanding (link_libc = false), and
 // portable across x86_64-windows-gnu, x86-windows-gnu, aarch64-windows-gnu,
@@ -1254,7 +1254,7 @@ pub const FmtArg = union(enum) {
     ptr: usize,
 };
 
-/// Clean-room printf-style formatter (%d/%i/%u/%x/%X/%s/%c/%p/%% with width & zero-padding).
+/// From-scratch printf-style formatter (%d/%i/%u/%x/%X/%s/%c/%p/%% with width & zero-padding).
 pub fn snprintf_simple(dst: []u8, fmt: []const u8, args: []const FmtArg) usize {
     var out_pos: usize = 0;
     var arg_idx: usize = 0;

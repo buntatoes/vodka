@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room dpnet.dll (DirectPlay 8 Networking COM API).
+// Vodka from-scratch dpnet.dll (DirectPlay 8 Networking COM API).
 // Backed by net_core.zig across x86_64, i386, and aarch64 Windows PE.
 
 const std = @import("std");

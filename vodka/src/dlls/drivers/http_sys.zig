@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Kernel HTTP Server driver (http.sys).
+// Vodka from-scratch Windows Kernel HTTP Server driver (http.sys).
 // Implements request queue management, URL reservation/group matching,
 // RFC 9112 HTTP/1.1 request-line parsing, and HTTP IOCTL dispatch.
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE odbccp32.dll (x86_64, i386, aarch64).
-// Clean-room ODBC Installer & DSN Configuration library.
+// From-scratch ODBC Installer & DSN Configuration library.
 
 const std = @import("std");
 const builtin = @import("builtin");

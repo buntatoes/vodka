@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msnet32.dll (x86_64, i386, aarch64).
-// Clean-room legacy Windows Network Provider compatibility module.
+// From-scratch legacy Windows Network Provider compatibility module.
 
 const std = @import("std");
 const builtin = @import("builtin");

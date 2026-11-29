@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE l3codecx.ax (x86_64, i386, aarch64).
-// Clean-room MPEG Layer-3 (MP3) DirectShow Audio Decoder filter COM server.
+// From-scratch MPEG Layer-3 (MP3) DirectShow Audio Decoder filter COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -350,7 +350,8 @@ fn spawnWinProcess(app_opt: ?[]const u8, cmd_opt: ?[]const u8, pi: *ProcessInfor
         if (std.mem.endsWith(u8, vodka_bin, "vodka-pe")) {
             argv_z.append(allocator, "--run") catch return 0;
         }
-        const exe_z = allocator.dupeSentinel(u8, raw_exe, 0) catch return 0;
+        const posix_exe = path_mod.win32ToPosixAlloc(allocator, raw_exe, null) catch raw_exe;
+        const exe_z = allocator.dupeSentinel(u8, posix_exe, 0) catch return 0;
         argv_z.append(allocator, exe_z.ptr) catch return 0;
     } else {
         const posix = path_mod.win32ToPosixAlloc(allocator, raw_exe, null) catch return 0;
@@ -422,7 +423,11 @@ pub fn thunkCreateProcessW(
     defer if (app_u) |a| allocator.free(a);
     const cmd_u: ?[]u8 = if (cmd_line_w) |cw| (path_mod.utf16ZToUtf8Alloc(allocator, cw) catch null) else null;
     defer if (cmd_u) |c| allocator.free(c);
-    return spawnWinProcess(app_u, cmd_u, pi);
+    const rc = spawnWinProcess(app_u, cmd_u, pi);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: CreateProcessW(app=\"{s}\", cmd=\"{s}\") -> {d}\n", .{ app_u orelse "", cmd_u orelse "", rc });
+    }
+    return rc;
 }
 
 pub fn thunkGetExitCodeProcess(h: usize, out_code: ?*u32) callconv(win64_cc) i32 {

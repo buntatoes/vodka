@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE dpnaddr.dll (DirectPlay8 Address COM Server).
+// From-scratch Vodka native Windows PE dpnaddr.dll (DirectPlay8 Address COM Server).
 
 const std = @import("std");
 const builtin = @import("builtin");

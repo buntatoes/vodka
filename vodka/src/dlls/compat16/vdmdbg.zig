@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vdmdbg.dll (x86_64, i386, aarch64).
-// Clean-room NTVDM/WOW16 Debugging Helper Library: VDMEnumProcessWOW,
+// From-scratch NTVDM/WOW16 Debugging Helper Library: VDMEnumProcessWOW,
 // VDMEnumTaskWOW, VDMEnumTaskWOWEx, VDMGetPointer, VDMGlobalFirst/Next,
 // VDMModuleFirst/Next, VDMProcessException, VDMGetThreadContext/SetThreadContext.
 

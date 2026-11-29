@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msisip.dll (MSI Subject Interface Package).
-// Clean-room MSI file type detection, Authenticode SIP hooks, and self-registration.
+// From-scratch MSI file type detection, Authenticode SIP hooks, and self-registration.
 
 const std = @import("std");
 const builtin = @import("builtin");

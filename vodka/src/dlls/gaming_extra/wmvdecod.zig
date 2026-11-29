@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wmvdecod.dll (x86_64, i386, aarch64).
-// Clean-room Windows Media Video Decoder DMO/MFT COM server.
+// From-scratch Windows Media Video Decoder DMO/MFT COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

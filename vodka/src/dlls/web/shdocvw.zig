@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE shdocvw.dll (x86_64, i386, aarch64).
-// Clean-room Shell Doc Object and Control Library.
+// From-scratch Shell Doc Object and Control Library.
 
 const std = @import("std");
 const builtin = @import("builtin");

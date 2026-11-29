@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE hid.dll (x86_64, i386, aarch64).
-// Clean-room Human Interface Device (HID) HidD_* device query and HidP_*
+// From-scratch Human Interface Device (HID) HidD_* device query and HidP_*
 // preparsed report descriptor / usage extraction APIs.
 
 const std = @import("std");

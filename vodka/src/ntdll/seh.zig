@@ -20,6 +20,16 @@ pub const EXCEPTION_SINGLE_STEP: u32 = 0x80000004;
 pub const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xC0000094;
 pub const EXCEPTION_FLT_DIVIDE_BY_ZERO: u32 = 0xC000008E;
 pub const EXCEPTION_NONCONTINUABLE: u32 = 0x00000001;
+pub const EXCEPTION_UNWINDING: u32 = 0x00000002;
+pub const EXCEPTION_EXIT_UNWIND: u32 = 0x00000004;
+pub const EXCEPTION_TARGET_UNWIND: u32 = 0x00000040;
+pub const STATUS_UNWIND: u32 = 0xC0000027;
+pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x80000026;
+
+pub const ExceptionContinueExecution: u32 = 0;
+pub const ExceptionContinueSearch: u32 = 1;
+pub const ExceptionNestedException: u32 = 2;
+pub const ExceptionCollidedUnwind: u32 = 3;
 
 // VEH return dispositions
 pub const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
@@ -132,11 +142,38 @@ pub const Context64 = extern struct {
 
 comptime {
     if (@offsetOf(Context64, "ContextFlags") != 0x30) @compileError("Context64.ContextFlags offset mismatch");
+    if (@offsetOf(Context64, "EFlags") != 0x44) @compileError("Context64.EFlags offset mismatch");
     if (@offsetOf(Context64, "Rax") != 0x78) @compileError("Context64.Rax offset mismatch");
     if (@offsetOf(Context64, "Rsp") != 0x98) @compileError("Context64.Rsp offset mismatch");
     if (@offsetOf(Context64, "Rip") != 0xF8) @compileError("Context64.Rip offset mismatch");
+    if (@offsetOf(Context64, "FltSave") != 0x100) @compileError("Context64.FltSave offset mismatch");
     if (@sizeOf(Context64) != 1232) @compileError("Context64 total size must be 1232 bytes");
 }
+
+pub const DispatcherContext = extern struct {
+    ControlPc: u64 = 0,
+    ImageBase: u64 = 0,
+    FunctionEntry: ?*const RuntimeFunction = null,
+    EstablisherFrame: u64 = 0,
+    TargetIp: u64 = 0,
+    ContextRecord: ?*Context64 = null,
+    LanguageHandler: ?*const anyopaque = null,
+    HandlerData: ?*anyopaque = null,
+    HistoryTable: ?*anyopaque = null,
+    ScopeIndex: u32 = 0,
+    Fill0: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(DispatcherContext) != 0x50) @compileError("DispatcherContext size mismatch");
+}
+
+pub const ExceptionRoutineFn = *const fn (
+    *ExceptionRecord,
+    u64,
+    *Context64,
+    *DispatcherContext,
+) callconv(win64_cc) u32;
 
 pub const ExceptionPointers = extern struct {
     ExceptionRecord: *ExceptionRecord,
@@ -288,7 +325,7 @@ pub fn thunkRtlLookupFunctionEntry(control_pc: usize, image_base_out: ?*usize, _
     return null;
 }
 
-/// Real Windows x64 RtlVirtualUnwind decoding .xdata UNWIND_INFO opcodes.
+/// Real Windows x64 RtlVirtualUnwind decoding .xdata UNWIND_INFO opcodes (including XMM128 & CHAININFO).
 pub fn thunkRtlVirtualUnwind(
     handler_type: u32,
     image_base: usize,
@@ -300,108 +337,177 @@ pub fn thunkRtlVirtualUnwind(
     _: ?*anyopaque,
 ) callconv(win64_cc) ?*anyopaque {
     const ctx = ctx_opt orelse return null;
-    const fe = func_entry_opt orelse return null;
+    var fe = func_entry_opt orelse return null;
+    if (image_base < 0x10000 or @intFromPtr(fe) < 0x10000 or ctx.Rsp < 0x10000) {
+        ctx.Rip = 0;
+        return null;
+    }
 
-    const uw_addr = image_base + fe.UnwindData;
-    const hdr: *const UnwindInfoHeader = @ptrFromInt(uw_addr);
-    const codes: [*]const UnwindCode = @ptrFromInt(uw_addr + @sizeOf(UnwindInfoHeader));
+    var primary_hdr: *const UnwindInfoHeader = @ptrFromInt(image_base + (fe.UnwindData & ~@as(u32, 1)));
+    var primary_uw_addr: usize = image_base + (fe.UnwindData & ~@as(u32, 1));
+    var establisher_set = false;
+    var establisher: u64 = ctx.Rsp;
+    var is_chained = false;
+    var chain_depth: usize = 0;
 
-    const func_offset = control_pc -| (image_base + fe.BeginAddress);
-    const frame_reg = hdr.frameRegister();
-    const establisher: u64 = if (frame_reg != 0)
-        ctx.gpRegPtr(frame_reg).* -% (@as(u64, hdr.frameOffset()) * 16)
-    else
-        ctx.Rsp;
+    while (chain_depth < 16) : (chain_depth += 1) {
+        const uw_addr = image_base + (fe.UnwindData & ~@as(u32, 1));
+        const hdr: *const UnwindInfoHeader = @ptrFromInt(uw_addr);
+        const codes: [*]const UnwindCode = @ptrFromInt(uw_addr + @sizeOf(UnwindInfoHeader));
+        if (!is_chained) {
+            primary_hdr = hdr;
+            primary_uw_addr = uw_addr;
+        }
+
+        const func_offset: usize = if (is_chained) std.math.maxInt(usize) else (control_pc -| (image_base + fe.BeginAddress));
+        const frame_reg = hdr.frameRegister();
+        const cur_establisher: u64 = if (frame_reg != 0)
+            ctx.gpRegPtr(frame_reg).* -% (@as(u64, hdr.frameOffset()) * 16)
+        else
+            ctx.Rsp;
+        if (!establisher_set) {
+            establisher = cur_establisher;
+            establisher_set = true;
+        }
+
+        var i: usize = 0;
+        while (i < hdr.count_of_codes) {
+            const code = codes[i];
+            const op = code.op();
+            const info = code.info();
+            const in_prolog_executed = func_offset >= code.code_offset;
+
+            switch (op) {
+                UWOP_PUSH_NONVOL => {
+                    if (in_prolog_executed) {
+                        if (ctx.Rsp < 0x10000) {
+                            ctx.Rip = 0;
+                            return null;
+                        }
+                        const val: *const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rsp)));
+                        ctx.gpRegPtr(info).* = val.*;
+                        ctx.Rsp +%= 8;
+                    }
+                    i += 1;
+                },
+                UWOP_ALLOC_LARGE => {
+                    if (info == 0 and i + 1 < hdr.count_of_codes) {
+                        const slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
+                        if (in_prolog_executed) ctx.Rsp +%= @as(u64, slots.*) * 8;
+                        i += 2;
+                    } else if (info == 1 and i + 2 < hdr.count_of_codes) {
+                        const bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
+                        if (in_prolog_executed) ctx.Rsp +%= bytes.*;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                },
+                UWOP_ALLOC_SMALL => {
+                    if (in_prolog_executed) ctx.Rsp +%= (@as(u64, info) + 1) * 8;
+                    i += 1;
+                },
+                UWOP_SET_FPREG => {
+                    if (in_prolog_executed and frame_reg != 0) {
+                        ctx.Rsp = ctx.gpRegPtr(frame_reg).* -% (@as(u64, hdr.frameOffset()) * 16);
+                    }
+                    i += 1;
+                },
+                UWOP_SAVE_NONVOL => {
+                    if (i + 1 < hdr.count_of_codes) {
+                        if (in_prolog_executed) {
+                            const off_slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
+                            const addr: usize = @intCast(ctx.Rsp +% @as(u64, off_slots.*) * 8);
+                            if (addr >= 0x10000) {
+                                const val: *const u64 = @ptrFromInt(addr);
+                                ctx.gpRegPtr(info).* = val.*;
+                            }
+                        }
+                        i += 2;
+                    } else i += 1;
+                },
+                UWOP_SAVE_NONVOL_FAR => {
+                    if (i + 2 < hdr.count_of_codes) {
+                        if (in_prolog_executed) {
+                            const off_bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
+                            const addr: usize = @intCast(ctx.Rsp +% off_bytes.*);
+                            if (addr >= 0x10000) {
+                                const val: *const u64 = @ptrFromInt(addr);
+                                ctx.gpRegPtr(info).* = val.*;
+                            }
+                        }
+                        i += 3;
+                    } else i += 1;
+                },
+                UWOP_SAVE_XMM128 => {
+                    if (i + 1 < hdr.count_of_codes) {
+                        if (in_prolog_executed) {
+                            const off_slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
+                            const addr: usize = @intCast(ctx.Rsp +% @as(u64, off_slots.*) * 16);
+                            if (addr >= 0x10000) {
+                                const src: [*]const u8 = @ptrFromInt(addr);
+                                @memcpy(ctx.FltSave[0xA0 + @as(usize, info) * 16 ..][0..16], src[0..16]);
+                            }
+                        }
+                        i += 2;
+                    } else i += 1;
+                },
+                UWOP_SAVE_XMM128_FAR => {
+                    if (i + 2 < hdr.count_of_codes) {
+                        if (in_prolog_executed) {
+                            const off_bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
+                            const addr: usize = @intCast(ctx.Rsp +% off_bytes.*);
+                            if (addr >= 0x10000) {
+                                const src: [*]const u8 = @ptrFromInt(addr);
+                                @memcpy(ctx.FltSave[0xA0 + @as(usize, info) * 16 ..][0..16], src[0..16]);
+                            }
+                        }
+                        i += 3;
+                    } else i += 1;
+                },
+                UWOP_PUSH_MACHFRAME => {
+                    if (in_prolog_executed) {
+                        const err_off: u64 = if (info != 0) 8 else 0;
+                        const frame_ptr: usize = @intCast(ctx.Rsp +% err_off);
+                        const rip_p: *const u64 = @ptrFromInt(frame_ptr);
+                        const rsp_p: *const u64 = @ptrFromInt(frame_ptr + 24);
+                        ctx.Rip = rip_p.*;
+                        ctx.Rsp = rsp_p.*;
+                    }
+                    if (establisher_frame_out) |ef| ef.* = @intCast(establisher);
+                    if (handler_data_out) |hd| hd.* = null;
+                    return null;
+                },
+                else => i += 1,
+            }
+        }
+
+        const padded_codes = (hdr.count_of_codes + 1) & ~@as(usize, 1);
+        const tail_addr = uw_addr + @sizeOf(UnwindInfoHeader) + padded_codes * @sizeOf(UnwindCode);
+        if ((hdr.flags() & UNW_FLAG_CHAININFO) != 0) {
+            fe = @ptrFromInt(tail_addr);
+            is_chained = true;
+            continue;
+        }
+        primary_hdr = hdr;
+        primary_uw_addr = uw_addr;
+        break;
+    }
 
     if (establisher_frame_out) |ef| ef.* = @intCast(establisher);
 
-    var i: usize = 0;
-    while (i < hdr.count_of_codes) {
-        const code = codes[i];
-        const op = code.op();
-        const info = code.info();
-        const in_prolog_executed = func_offset >= code.code_offset;
-
-        switch (op) {
-            UWOP_PUSH_NONVOL => {
-                if (in_prolog_executed) {
-                    const val: *const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rsp)));
-                    ctx.gpRegPtr(info).* = val.*;
-                    ctx.Rsp +%= 8;
-                }
-                i += 1;
-            },
-            UWOP_ALLOC_LARGE => {
-                if (info == 0 and i + 1 < hdr.count_of_codes) {
-                    const slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
-                    if (in_prolog_executed) ctx.Rsp +%= @as(u64, slots.*) * 8;
-                    i += 2;
-                } else if (info == 1 and i + 2 < hdr.count_of_codes) {
-                    const bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
-                    if (in_prolog_executed) ctx.Rsp +%= bytes.*;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            },
-            UWOP_ALLOC_SMALL => {
-                if (in_prolog_executed) ctx.Rsp +%= (@as(u64, info) + 1) * 8;
-                i += 1;
-            },
-            UWOP_SET_FPREG => {
-                if (in_prolog_executed and frame_reg != 0) {
-                    ctx.Rsp = ctx.gpRegPtr(frame_reg).* -% (@as(u64, hdr.frameOffset()) * 16);
-                }
-                i += 1;
-            },
-            UWOP_SAVE_NONVOL => {
-                if (i + 1 < hdr.count_of_codes) {
-                    if (in_prolog_executed) {
-                        const off_slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
-                        const addr: usize = @intCast(establisher +% @as(u64, off_slots.*) * 8);
-                        const val: *const u64 = @ptrFromInt(addr);
-                        ctx.gpRegPtr(info).* = val.*;
-                    }
-                    i += 2;
-                } else i += 1;
-            },
-            UWOP_SAVE_NONVOL_FAR => {
-                if (i + 2 < hdr.count_of_codes) {
-                    if (in_prolog_executed) {
-                        const off_bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
-                        const addr: usize = @intCast(establisher +% off_bytes.*);
-                        const val: *const u64 = @ptrFromInt(addr);
-                        ctx.gpRegPtr(info).* = val.*;
-                    }
-                    i += 3;
-                } else i += 1;
-            },
-            UWOP_SAVE_XMM128 => i += 2,
-            UWOP_SAVE_XMM128_FAR => i += 3,
-            UWOP_PUSH_MACHFRAME => {
-                if (in_prolog_executed) {
-                    const err_off: u64 = if (info != 0) 8 else 0;
-                    const frame_ptr: usize = @intCast(ctx.Rsp +% err_off);
-                    const rip_p: *const u64 = @ptrFromInt(frame_ptr);
-                    const rsp_p: *const u64 = @ptrFromInt(frame_ptr + 24);
-                    ctx.Rip = rip_p.*;
-                    ctx.Rsp = rsp_p.*;
-                }
-                i += 1;
-                return null;
-            },
-            else => i += 1,
-        }
-    }
-
     // Pop return address from unwound stack
+    if (ctx.Rsp < 0x10000) {
+        ctx.Rip = 0;
+        return null;
+    }
     const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rsp)));
     ctx.Rip = ret_ptr.*;
     ctx.Rsp +%= 8;
 
-    const padded_codes = (hdr.count_of_codes + 1) & ~@as(usize, 1);
-    const handler_rva_addr = uw_addr + @sizeOf(UnwindInfoHeader) + padded_codes * @sizeOf(UnwindCode);
-    const fl = hdr.flags();
+    const padded_codes = (primary_hdr.count_of_codes + 1) & ~@as(usize, 1);
+    const handler_rva_addr = primary_uw_addr + @sizeOf(UnwindInfoHeader) + padded_codes * @sizeOf(UnwindCode);
+    const fl = primary_hdr.flags();
     const want_handler = ((handler_type & UNW_FLAG_EHANDLER) != 0 and (fl & UNW_FLAG_EHANDLER) != 0) or
         ((handler_type & UNW_FLAG_UHANDLER) != 0 and (fl & UNW_FLAG_UHANDLER) != 0);
 
@@ -497,7 +603,450 @@ pub fn dispatchException(rec: *ExceptionRecord, ctx: *Context64) bool {
     return false;
 }
 
+threadlocal var tls_active_exc_ctx: ?*const Context64 = null;
+
+/// Restore full Win64 x86_64 register context (GP + XMM0..15 + RSP + RIP) and jump directly to ctx.Rip.
+fn vodkaRestoreContextAsm(ctx: *const Context64) callconv(.c) noreturn {
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ movups 0x1A0(%%rdi), %%xmm0
+            \\ movups 0x1B0(%%rdi), %%xmm1
+            \\ movups 0x1C0(%%rdi), %%xmm2
+            \\ movups 0x1D0(%%rdi), %%xmm3
+            \\ movups 0x1E0(%%rdi), %%xmm4
+            \\ movups 0x1F0(%%rdi), %%xmm5
+            \\ movups 0x200(%%rdi), %%xmm6
+            \\ movups 0x210(%%rdi), %%xmm7
+            \\ movups 0x220(%%rdi), %%xmm8
+            \\ movups 0x230(%%rdi), %%xmm9
+            \\ movups 0x240(%%rdi), %%xmm10
+            \\ movups 0x250(%%rdi), %%xmm11
+            \\ movups 0x260(%%rdi), %%xmm12
+            \\ movups 0x270(%%rdi), %%xmm13
+            \\ movups 0x280(%%rdi), %%xmm14
+            \\ movups 0x290(%%rdi), %%xmm15
+            \\ movq 0x78(%%rdi), %%rax
+            \\ movq 0x80(%%rdi), %%rcx
+            \\ movq 0x88(%%rdi), %%rdx
+            \\ movq 0x90(%%rdi), %%rbx
+            \\ movq 0xA0(%%rdi), %%rbp
+            \\ movq 0xA8(%%rdi), %%rsi
+            \\ movq 0xB8(%%rdi), %%r8
+            \\ movq 0xC0(%%rdi), %%r9
+            \\ movq 0xC8(%%rdi), %%r10
+            \\ movq 0xD0(%%rdi), %%r11
+            \\ movq 0xD8(%%rdi), %%r12
+            \\ movq 0xE0(%%rdi), %%r13
+            \\ movq 0xE8(%%rdi), %%r14
+            \\ movq 0xF0(%%rdi), %%r15
+            \\ movq 0x98(%%rdi), %%rsp
+            \\ pushq 0xF8(%%rdi)
+            \\ movq 0xB0(%%rdi), %%rdi
+            \\ ret
+            :
+            : [ctx] "{rdi}" (ctx),
+            : .{ .memory = true });
+    }
+    _exit(127);
+}
+
+pub fn thunkRtlRestoreContext(ctx_opt: ?*Context64, exc_opt: ?*ExceptionRecord) callconv(win64_cc) void {
+    const ctx = ctx_opt orelse return;
+    if (exc_opt) |er| {
+        if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
+            const ConsolidateFn = *const fn (*ExceptionRecord) callconv(win64_cc) u64;
+            const cb: ConsolidateFn = @ptrFromInt(er.ExceptionInformation[0]);
+            const next_rip = cb(er);
+            ctx.Rip = next_rip;
+        }
+    }
+    if (builtin.cpu.arch == .x86_64) {
+        vodkaRestoreContextAsm(ctx);
+    }
+}
+
+/// Real x86_64 Windows RtlCaptureContext (Win64 naked entry: rcx = *Context64).
+pub fn thunkRtlCaptureContextEntry() callconv(.naked) void {
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ movq %%rax, 0x78(%%rcx)
+            \\ movq %%rcx, 0x80(%%rcx)
+            \\ movq %%rdx, 0x88(%%rcx)
+            \\ movq %%rbx, 0x90(%%rcx)
+            \\ leaq 8(%%rsp), %%rax
+            \\ movq %%rax, 0x98(%%rcx)
+            \\ movq %%rbp, 0xA0(%%rcx)
+            \\ movq %%rsi, 0xA8(%%rcx)
+            \\ movq %%rdi, 0xB0(%%rcx)
+            \\ movq %%r8,  0xB8(%%rcx)
+            \\ movq %%r9,  0xC0(%%rcx)
+            \\ movq %%r10, 0xC8(%%rcx)
+            \\ movq %%r11, 0xD0(%%rcx)
+            \\ movq %%r12, 0xD8(%%rcx)
+            \\ movq %%r13, 0xE0(%%rcx)
+            \\ movq %%r14, 0xE8(%%rcx)
+            \\ movq %%r15, 0xF0(%%rcx)
+            \\ movq (%%rsp), %%rax
+            \\ movq %%rax, 0xF8(%%rcx)
+            \\ pushfq
+            \\ popq %%rax
+            \\ movl %%eax, 0x44(%%rcx)
+            \\ movl $0x0010000F, 0x30(%%rcx)
+            \\ movups %%xmm0,  0x1A0(%%rcx)
+            \\ movups %%xmm1,  0x1B0(%%rcx)
+            \\ movups %%xmm2,  0x1C0(%%rcx)
+            \\ movups %%xmm3,  0x1D0(%%rcx)
+            \\ movups %%xmm4,  0x1E0(%%rcx)
+            \\ movups %%xmm5,  0x1F0(%%rcx)
+            \\ movups %%xmm6,  0x200(%%rcx)
+            \\ movups %%xmm7,  0x210(%%rcx)
+            \\ movups %%xmm8,  0x220(%%rcx)
+            \\ movups %%xmm9,  0x230(%%rcx)
+            \\ movups %%xmm10, 0x240(%%rcx)
+            \\ movups %%xmm11, 0x250(%%rcx)
+            \\ movups %%xmm12, 0x260(%%rcx)
+            \\ movups %%xmm13, 0x270(%%rcx)
+            \\ movups %%xmm14, 0x280(%%rcx)
+            \\ movups %%xmm15, 0x290(%%rcx)
+            \\ movq 0x78(%%rcx), %%rax
+            \\ ret
+        );
+    } else {
+        unreachable;
+    }
+}
+
+/// Frame-based Windows x64 SEH dispatch (walks .pdata/.xdata invoking __CxxFrameHandler3/4 / __C_specific_handler).
+pub fn rtlDispatchException(rec: *ExceptionRecord, orig_ctx: *Context64) bool {
+    const prev_active = tls_active_exc_ctx;
+    tls_active_exc_ctx = orig_ctx;
+    defer tls_active_exc_ctx = prev_active;
+
+    var walk_ctx = orig_ctx.*;
+    var depth: usize = 0;
+    while (depth < 256) : (depth += 1) {
+        if (walk_ctx.Rip < 0x10000 or walk_ctx.Rsp < 0x10000) break;
+        var img_base: usize = 0;
+        const frame_pc: usize = @intCast(walk_ctx.Rip);
+        const rf = thunkRtlLookupFunctionEntry(frame_pc, &img_base, null);
+        if (rf == null) {
+            const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(walk_ctx.Rsp)));
+            walk_ctx.Rip = ret_ptr.*;
+            walk_ctx.Rsp +%= 8;
+            continue;
+        }
+        var handler_data: ?*anyopaque = null;
+        var establisher: usize = 0;
+        const handler_raw = thunkRtlVirtualUnwind(
+            UNW_FLAG_EHANDLER,
+            img_base,
+            frame_pc,
+            rf,
+            &walk_ctx,
+            &handler_data,
+            &establisher,
+            null,
+        );
+        if (handler_raw) |hptr| {
+            var dc = DispatcherContext{
+                .ControlPc = frame_pc,
+                .ImageBase = img_base,
+                .FunctionEntry = rf,
+                .EstablisherFrame = establisher,
+                .TargetIp = 0,
+                .ContextRecord = &walk_ctx,
+                .LanguageHandler = hptr,
+                .HandlerData = handler_data,
+                .HistoryTable = null,
+                .ScopeIndex = 0,
+            };
+            const routine: ExceptionRoutineFn = @ptrCast(@alignCast(hptr));
+            const disp = routine(rec, establisher, orig_ctx, &dc);
+            if (disp == ExceptionContinueExecution) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const UnwindExArgs = extern struct {
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec: ?*ExceptionRecord,
+    return_value: u64,
+    ctx_rec: ?*Context64,
+    history_table: ?*anyopaque,
+};
+
+export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context64) callconv(.c) void {
+    var local_rec = ExceptionRecord{
+        .ExceptionCode = STATUS_UNWIND,
+        .ExceptionFlags = 0,
+        .ExceptionAddress = @intCast(captured_ctx.Rip),
+        .NumberParameters = 0,
+    };
+    const rec = args.exc_rec orelse &local_rec;
+    rec.ExceptionFlags |= EXCEPTION_UNWINDING;
+    if (args.target_frame == 0) rec.ExceptionFlags |= EXCEPTION_EXIT_UNWIND;
+
+    var cur_ctx = captured_ctx.*;
+    var bridged_to_exc = false;
+    var depth: usize = 0;
+
+    while (depth < 256) : (depth += 1) {
+        if (cur_ctx.Rip < 0x10000 or cur_ctx.Rsp < 0x10000) break;
+        var img_base: usize = 0;
+        const frame_pc: usize = @intCast(cur_ctx.Rip);
+        const rf = thunkRtlLookupFunctionEntry(frame_pc, &img_base, args.history_table);
+        if (rf == null) {
+            // Seamlessly bridge across ntdll.so ELF dispatch frames back to the captured PE64 context!
+            if (!bridged_to_exc) {
+                if (tls_active_exc_ctx) |exc_ctx| {
+                    cur_ctx = exc_ctx.*;
+                    bridged_to_exc = true;
+                    continue;
+                }
+            }
+            const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(cur_ctx.Rsp)));
+            cur_ctx.Rip = ret_ptr.*;
+            cur_ctx.Rsp +%= 8;
+            continue;
+        }
+
+        const prev_ctx = cur_ctx;
+        var next_ctx = cur_ctx;
+        var handler_data: ?*anyopaque = null;
+        var establisher: usize = 0;
+        const handler_raw = thunkRtlVirtualUnwind(
+            UNW_FLAG_UHANDLER,
+            img_base,
+            frame_pc,
+            rf,
+            &next_ctx,
+            &handler_data,
+            &establisher,
+            null,
+        );
+
+        const is_target = args.target_frame != 0 and establisher == args.target_frame;
+        if (is_target) {
+            rec.ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
+        }
+
+        if (handler_raw) |hptr| {
+            var dc = DispatcherContext{
+                .ControlPc = frame_pc,
+                .ImageBase = img_base,
+                .FunctionEntry = rf,
+                .EstablisherFrame = establisher,
+                .TargetIp = args.target_ip,
+                .ContextRecord = if (is_target) &cur_ctx else &next_ctx,
+                .LanguageHandler = hptr,
+                .HandlerData = handler_data,
+                .HistoryTable = args.history_table,
+                .ScopeIndex = 0,
+            };
+            const routine: ExceptionRoutineFn = @ptrCast(@alignCast(hptr));
+            _ = routine(rec, establisher, if (is_target) &cur_ctx else &next_ctx, &dc);
+        }
+
+        if (is_target) {
+            var restore_ctx = prev_ctx;
+            restore_ctx.Rax = args.return_value;
+            if (rec.ExceptionCode != STATUS_UNWIND_CONSOLIDATE) {
+                restore_ctx.Rip = args.target_ip;
+            }
+            if (args.ctx_rec) |out_c| out_c.* = restore_ctx;
+            thunkRtlRestoreContext(if (args.ctx_rec) |out_c| out_c else &restore_ctx, rec);
+            return;
+        }
+
+        cur_ctx = next_ctx;
+    }
+
+    // Fallback: restore directly if target_frame wasn't matched.
+    cur_ctx.Rax = args.return_value;
+    if (rec.ExceptionCode != STATUS_UNWIND_CONSOLIDATE and args.target_ip != 0) {
+        cur_ctx.Rip = args.target_ip;
+    }
+    if (args.ctx_rec) |out_c| out_c.* = cur_ctx;
+    thunkRtlRestoreContext(if (args.ctx_rec) |out_c| out_c else &cur_ctx, rec);
+}
+
+/// Real x86_64 Windows RtlUnwindEx (Win64 naked entry capturing exact caller registers).
+pub fn thunkRtlUnwindExEntry() callconv(.naked) void {
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ subq $0x538, %%rsp
+            \\ movq %%rcx, 0x00(%%rsp)
+            \\ movq %%rdx, 0x08(%%rsp)
+            \\ movq %%r8,  0x10(%%rsp)
+            \\ movq %%r9,  0x18(%%rsp)
+            \\ movq 0x560(%%rsp), %%rax
+            \\ movq %%rax, 0x20(%%rsp)
+            \\ movq 0x568(%%rsp), %%rax
+            \\ movq %%rax, 0x28(%%rsp)
+            \\ movq %%rax, 0xA8(%%rsp)
+            \\ movq %%rcx, 0xB0(%%rsp)
+            \\ movq %%rdx, 0xB8(%%rsp)
+            \\ movq %%rbx, 0xC0(%%rsp)
+            \\ leaq 0x540(%%rsp), %%rax
+            \\ movq %%rax, 0xC8(%%rsp)
+            \\ movq %%rbp, 0xD0(%%rsp)
+            \\ movq %%rsi, 0xD8(%%rsp)
+            \\ movq %%rdi, 0xE0(%%rsp)
+            \\ movq %%r8,  0xE8(%%rsp)
+            \\ movq %%r9,  0xF0(%%rsp)
+            \\ movq %%r10, 0xF8(%%rsp)
+            \\ movq %%r11, 0x100(%%rsp)
+            \\ movq %%r12, 0x108(%%rsp)
+            \\ movq %%r13, 0x110(%%rsp)
+            \\ movq %%r14, 0x118(%%rsp)
+            \\ movq %%r15, 0x120(%%rsp)
+            \\ movq 0x538(%%rsp), %%rax
+            \\ movq %%rax, 0x128(%%rsp)
+            \\ pushfq
+            \\ popq %%rax
+            \\ movl %%eax, 0x74(%%rsp)
+            \\ movl $0x0010000F, 0x60(%%rsp)
+            \\ movups %%xmm0,  0x1D0(%%rsp)
+            \\ movups %%xmm1,  0x1E0(%%rsp)
+            \\ movups %%xmm2,  0x1F0(%%rsp)
+            \\ movups %%xmm3,  0x200(%%rsp)
+            \\ movups %%xmm4,  0x210(%%rsp)
+            \\ movups %%xmm5,  0x220(%%rsp)
+            \\ movups %%xmm6,  0x230(%%rsp)
+            \\ movups %%xmm7,  0x240(%%rsp)
+            \\ movups %%xmm8,  0x250(%%rsp)
+            \\ movups %%xmm9,  0x260(%%rsp)
+            \\ movups %%xmm10, 0x270(%%rsp)
+            \\ movups %%xmm11, 0x280(%%rsp)
+            \\ movups %%xmm12, 0x290(%%rsp)
+            \\ movups %%xmm13, 0x2A0(%%rsp)
+            \\ movups %%xmm14, 0x2B0(%%rsp)
+            \\ movups %%xmm15, 0x2C0(%%rsp)
+            \\ movq %%rsp, %%rdi
+            \\ leaq 0x30(%%rsp), %%rsi
+            \\ call vodkaRtlUnwindExImpl@PLT
+            \\ addq $0x538, %%rsp
+            \\ ret
+        );
+    } else {
+        unreachable;
+    }
+}
+
+pub fn thunkRtlUnwind(
+    target_frame: usize,
+    target_ip: usize,
+    exc_rec: ?*ExceptionRecord,
+    return_value: usize,
+) callconv(win64_cc) void {
+    var ctx = Context64{};
+    if (builtin.cpu.arch == .x86_64) {
+        const unwind_ex: *const fn (u64, u64, ?*ExceptionRecord, u64, ?*Context64, ?*anyopaque) callconv(win64_cc) void =
+            @ptrCast(&thunkRtlUnwindExEntry);
+        unwind_ex(target_frame, target_ip, exc_rec, return_value, &ctx, null);
+    }
+}
+
+const RaiseExcArgs = extern struct {
+    code: u64,
+    flags: u64,
+    num_args: u64,
+    args: ?[*]const usize,
+};
+
+export fn vodkaRaiseExceptionImpl(a: *const RaiseExcArgs, ctx: *Context64) callconv(.c) void {
+    const code: u32 = @truncate(a.code);
+    const flags: u32 = @truncate(a.flags);
+    const num_args: u32 = @truncate(a.num_args);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: RaiseException(code=0x{x}, flags=0x{x}, nargs={d}, rip=0x{x})\n", .{ code, flags, num_args, ctx.Rip });
+    }
+    var rec = ExceptionRecord{
+        .ExceptionCode = code,
+        .ExceptionFlags = flags,
+        .ExceptionAddress = @intCast(ctx.Rip),
+        .NumberParameters = @min(num_args, 15),
+    };
+    if (a.args) |arr| {
+        for (0..rec.NumberParameters) |i| rec.ExceptionInformation[i] = arr[i];
+    }
+    if (dispatchException(&rec, ctx)) {
+        thunkRtlRestoreContext(ctx, null);
+        return;
+    }
+    if (rtlDispatchException(&rec, ctx)) {
+        thunkRtlRestoreContext(ctx, null);
+        return;
+    }
+}
+
+/// Real x86_64 Windows RaiseException (Win64 naked entry capturing exact caller context for SEH/C++ unwinding).
+pub fn thunkRaiseExceptionEntry() callconv(.naked) void {
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ subq $0x538, %%rsp
+            \\ movq %%rcx, 0x00(%%rsp)
+            \\ movq %%rdx, 0x08(%%rsp)
+            \\ movq %%r8,  0x10(%%rsp)
+            \\ movq %%r9,  0x18(%%rsp)
+            \\ movq %%rax, 0xA8(%%rsp)
+            \\ movq %%rcx, 0xB0(%%rsp)
+            \\ movq %%rdx, 0xB8(%%rsp)
+            \\ movq %%rbx, 0xC0(%%rsp)
+            \\ leaq 0x540(%%rsp), %%rax
+            \\ movq %%rax, 0xC8(%%rsp)
+            \\ movq %%rbp, 0xD0(%%rsp)
+            \\ movq %%rsi, 0xD8(%%rsp)
+            \\ movq %%rdi, 0xE0(%%rsp)
+            \\ movq %%r8,  0xE8(%%rsp)
+            \\ movq %%r9,  0xF0(%%rsp)
+            \\ movq %%r10, 0xF8(%%rsp)
+            \\ movq %%r11, 0x100(%%rsp)
+            \\ movq %%r12, 0x108(%%rsp)
+            \\ movq %%r13, 0x110(%%rsp)
+            \\ movq %%r14, 0x118(%%rsp)
+            \\ movq %%r15, 0x120(%%rsp)
+            \\ movq 0x538(%%rsp), %%rax
+            \\ movq %%rax, 0x128(%%rsp)
+            \\ pushfq
+            \\ popq %%rax
+            \\ movl %%eax, 0x74(%%rsp)
+            \\ movl $0x0010000F, 0x60(%%rsp)
+            \\ movups %%xmm0,  0x1D0(%%rsp)
+            \\ movups %%xmm1,  0x1E0(%%rsp)
+            \\ movups %%xmm2,  0x1F0(%%rsp)
+            \\ movups %%xmm3,  0x200(%%rsp)
+            \\ movups %%xmm4,  0x210(%%rsp)
+            \\ movups %%xmm5,  0x220(%%rsp)
+            \\ movups %%xmm6,  0x230(%%rsp)
+            \\ movups %%xmm7,  0x240(%%rsp)
+            \\ movups %%xmm8,  0x250(%%rsp)
+            \\ movups %%xmm9,  0x260(%%rsp)
+            \\ movups %%xmm10, 0x270(%%rsp)
+            \\ movups %%xmm11, 0x280(%%rsp)
+            \\ movups %%xmm12, 0x290(%%rsp)
+            \\ movups %%xmm13, 0x2A0(%%rsp)
+            \\ movups %%xmm14, 0x2B0(%%rsp)
+            \\ movups %%xmm15, 0x2C0(%%rsp)
+            \\ movq %%rsp, %%rdi
+            \\ leaq 0x30(%%rsp), %%rsi
+            \\ call vodkaRaiseExceptionImpl@PLT
+            \\ addq $0x538, %%rsp
+            \\ ret
+        );
+    } else {
+        unreachable;
+    }
+}
+
 pub fn thunkRaiseException(code: u32, flags: u32, num_args: u32, args: ?[*]const usize) callconv(win64_cc) void {
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: RaiseException(code=0x{x}, flags=0x{x}, nargs={d})\n", .{ code, flags, num_args });
+    }
     var rec = ExceptionRecord{
         .ExceptionCode = code,
         .ExceptionFlags = flags,
@@ -575,12 +1124,61 @@ const SigAction = extern struct {
 
 extern "c" fn sigaction(signum: c_int, act: ?*const SigAction, oldact: ?*SigAction) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn close(fd: c_int) c_int;
+
+fn dumpMapsNear(target_addr: usize) void {
+    const fd = open("/proc/self/maps", 0);
+    if (fd < 0) return;
+    defer _ = close(fd);
+    var line_buf: [512]u8 = undefined;
+    var line_len: usize = 0;
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = read(fd, &chunk, chunk.len);
+        if (n <= 0) break;
+        for (chunk[0..@intCast(n)]) |c| {
+            if (c == '\n') {
+                const line = line_buf[0..line_len];
+                if (std.mem.indexOfScalar(u8, line, '-')) |dash| {
+                    if (std.mem.indexOfScalarPos(u8, line, dash + 1, ' ')) |sp| {
+                        const s = std.fmt.parseInt(usize, line[0..dash], 16) catch 0;
+                        const e = std.fmt.parseInt(usize, line[dash + 1 .. sp], 16) catch 0;
+                        if (e > s and ((target_addr >= s and target_addr < e) or
+                            (target_addr + 0x20000 >= s and target_addr <= e + 0x20000)))
+                        {
+                            std.debug.print("  maps: {s}\n", .{line});
+                        }
+                    }
+                }
+                line_len = 0;
+            } else if (line_len < line_buf.len) {
+                line_buf[line_len] = c;
+                line_len += 1;
+            }
+        }
+    }
+}
+
+pub var g_last_thunk_name: ?[*:0]const u8 = null;
 
 var g_signals_installed: bool = false;
 
 fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callconv(.c) void {
     if (builtin.cpu.arch != .x86_64 or uctx_raw == null) _exit(128 + sig);
     const uc: *LinuxUContext64 = @ptrCast(@alignCast(uctx_raw.?));
+    if (sig == 15) {
+        if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
+            const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
+            std.debug.print("vodka-seh: SIGTERM rip=0x{x} rsp=0x{x} last_thunk={s}\n", .{
+                @as(u64, @bitCast(uc.gregs[REG_RIP])),
+                @as(u64, @bitCast(uc.gregs[REG_RSP])),
+                last_name,
+            });
+        }
+        _exit(143);
+    }
 
     const win_code: u32 = switch (sig) {
         SIGSEGV, SIGBUS => EXCEPTION_ACCESS_VIOLATION,
@@ -622,7 +1220,7 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         rec.ExceptionInformation[1] = if (info.si_addr) |a| @intFromPtr(a) else 0;
     }
 
-    if (dispatchException(&rec, &ctx)) {
+    if (dispatchException(&rec, &ctx) or rtlDispatchException(&rec, &ctx)) {
         uc.gregs[REG_RAX] = @bitCast(ctx.Rax);
         uc.gregs[REG_RCX] = @bitCast(ctx.Rcx);
         uc.gregs[REG_RDX] = @bitCast(ctx.Rdx);
@@ -645,6 +1243,15 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     }
 
     // Unhandled Windows exception: restore default handler so crash diagnostics/core work cleanly.
+    if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        const fa = if (info.si_addr) |a| @intFromPtr(a) else 0;
+        const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
+        std.debug.print("vodka-seh: unhandled sig={d} code={d} err=0x{x} veh={d} cr2=0x{x} fault=0x{x} rip=0x{x} rsp=0x{x} rax=0x{x} rcx=0x{x} rdx=0x{x} last_thunk={s}\n", .{
+            sig, info.si_code, @as(u64, @bitCast(uc.gregs[19])), g_veh_count, @as(u64, @bitCast(uc.gregs[22])), fa, ctx.Rip, ctx.Rsp, ctx.Rax, ctx.Rcx, ctx.Rdx, last_name,
+        });
+        dumpMapsNear(fa);
+        dumpMapsNear(ctx.Rip);
+    }
     var dfl = SigAction{ .sa_sigaction = null, .sa_flags = 0 };
     _ = sigaction(sig, &dfl, null);
 }
@@ -658,11 +1265,17 @@ pub fn installSignalHandlers() void {
         .sa_sigaction = &linuxSignalHandler,
         .sa_flags = SA_SIGINFO | SA_NODEFER,
     };
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        _ = sigaction(15, &sa, null); // SIGTERM diagnostic dump when VODKA_TRACE_THUNK is set
+    }
     const sigs = [_]c_int{ SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP };
     for (sigs) |s| _ = sigaction(s, &sa, null);
 }
 
 pub fn resolveSehThunk(func_name: []const u8) ?usize {
+    const raise_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRaiseExceptionEntry) else @intFromPtr(&thunkRaiseException);
+    const unwind_ex_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRtlUnwindExEntry) else @intFromPtr(&thunkRtlUnwind);
+    const capture_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRtlCaptureContextEntry) else @intFromPtr(&thunkRtlRestoreContext);
     const map = .{
         .{ "RtlAddVectoredExceptionHandler", @intFromPtr(&thunkAddVectoredExceptionHandler) },
         .{ "AddVectoredExceptionHandler", @intFromPtr(&thunkAddVectoredExceptionHandler) },
@@ -672,7 +1285,11 @@ pub fn resolveSehThunk(func_name: []const u8) ?usize {
         .{ "RtlAddFunctionTable", @intFromPtr(&thunkRtlAddFunctionTable) },
         .{ "RtlDeleteFunctionTable", @intFromPtr(&thunkRtlDeleteFunctionTable) },
         .{ "RtlVirtualUnwind", @intFromPtr(&thunkRtlVirtualUnwind) },
-        .{ "RaiseException", @intFromPtr(&thunkRaiseException) },
+        .{ "RtlCaptureContext", capture_addr },
+        .{ "RtlRestoreContext", @intFromPtr(&thunkRtlRestoreContext) },
+        .{ "RtlUnwindEx", unwind_ex_addr },
+        .{ "RtlUnwind", @intFromPtr(&thunkRtlUnwind) },
+        .{ "RaiseException", raise_addr },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, func_name, entry[0])) return entry[1];

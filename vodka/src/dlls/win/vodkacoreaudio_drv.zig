@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room macOS CoreAudio Audio & MIDI Driver (vodkacoreaudio.drv).
+// Vodka from-scratch macOS CoreAudio Audio & MIDI Driver (vodkacoreaudio.drv).
 // Implements WinMM driver entry points (DriverProc, wodMessage, widMessage, modMessage)
 // plus VodkaCoreAudio PCM stream management with ring-buffer frame accounting.
 

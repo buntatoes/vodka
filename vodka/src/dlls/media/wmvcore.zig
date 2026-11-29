@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wmvcore.dll (x86_64, i386, aarch64).
-// Clean-room Windows Media Format SDK: ASF container header parser
+// From-scratch Windows Media Format SDK: ASF container header parser
 // (75B22630-668E-11CF-A6D9-00AA0062CE6C), WMCreateSyncReader, WMCreateReader,
 // WMCreateWriter, WMCreateProfileManager, and URL/DRM checks.
 

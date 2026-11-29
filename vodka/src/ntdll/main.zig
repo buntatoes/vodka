@@ -27,6 +27,7 @@ pub const os_thunks = @import("os_thunks.zig");
 pub const gui_thunks = @import("gui_thunks.zig");
 pub const loader = @import("loader.zig");
 pub const exec = @import("exec.zig");
+pub const game_fixes = @import("game_fixes.zig");
 
 const O_RDONLY: c_int = 0;
 const F_OK: c_int = 0;
@@ -316,6 +317,7 @@ pub export fn vodka_main(argc: c_int, argv: [*]const [*:0]const u8) callconv(.c)
     };
     defer allocator.free(resolved);
     crt_win32_thunks.setModuleFileName(resolved);
+    game_fixes.setActiveExecutable(resolved);
 
     const raw = readFileAlloc(allocator, resolved) catch {
         writeFd(2, "vodka-ntdll: failed to open executable\n");
@@ -343,6 +345,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, first, "--run")) {
         if (args.len < 3) return 1;
         const exe_path = std.mem.span(args[2]);
+        game_fixes.setActiveExecutable(exe_path);
         if (joinArgsAlloc(allocator, args[2..])) |cmdline| {
             defer allocator.free(cmdline);
             os_thunks.setProcessCommandLine(cmdline);
@@ -431,4 +434,5 @@ test "import all vodka-ntdll subsystem unit tests" {
     std.testing.refAllDecls(seh);
     std.testing.refAllDecls(loader);
     std.testing.refAllDecls(exec);
+    std.testing.refAllDecls(game_fixes);
 }

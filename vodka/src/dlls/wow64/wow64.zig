@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room wow64.dll — PE32 <-> PE64 thunking, per-thread temp arena,
+// Vodka from-scratch wow64.dll — PE32 <-> PE64 thunking, per-thread temp arena,
 // WOW64_CONTEXT marshaling, FS redirection state, exception bridging, and
 // NT system service dispatch.
 

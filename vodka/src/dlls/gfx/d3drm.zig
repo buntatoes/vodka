@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3drm.dll (x86_64, i386, aarch64).
-// Clean-room Direct3D Retained Mode COM creation, ARGB color helpers,
+// From-scratch Direct3D Retained Mode COM creation, ARGB color helpers,
 // 3D vector algebra, quaternion math (SLERP), and rotation matrix conversion.
 
 const std = @import("std");

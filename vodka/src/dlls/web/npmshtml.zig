@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE npmshtml.dll (x86_64, i386, aarch64).
-// Clean-room NPAPI plugin wrapper for MSHTML.
+// From-scratch NPAPI plugin wrapper for MSHTML.
 
 const std = @import("std");
 const builtin = @import("builtin");

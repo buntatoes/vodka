@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE secur32.dll (x86_64, i386, aarch64).
-// Clean-room SSPI (Negotiate, NTLM, Kerberos, Schannel), LSA, and identity APIs.
+// From-scratch SSPI (Negotiate, NTLM, Kerberos, Schannel), LSA, and identity APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

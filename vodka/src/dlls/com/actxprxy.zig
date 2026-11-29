@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE actxprxy.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room ActiveX Interface Marshaling Proxy/Stub DLL backed by com_core.zig.
+// From-scratch ActiveX Interface Marshaling Proxy/Stub DLL backed by com_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

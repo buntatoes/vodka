@@ -160,10 +160,26 @@ pub fn setProcessArgv(args: []const [*:0]const u8) void {
     g_argv_ptr = &g_argv_ptrs;
 }
 
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
+
 pub fn setModuleFileName(posix_path: []const u8) void {
     const allocator = std.heap.c_allocator;
-    const win_path = path_mod.posixToWin32Alloc(allocator, posix_path, null) catch posix_path;
-    defer if (win_path.ptr != posix_path.ptr) allocator.free(win_path);
+    var resolved_buf: ?[*:0]u8 = null;
+    defer if (resolved_buf) |rb| free(@ptrCast(rb));
+    const abs_posix: []const u8 = blk: {
+        if (posix_path.len > 0 and posix_path[0] != '/') {
+            if (allocator.dupeSentinel(u8, posix_path, 0)) |z| {
+                defer allocator.free(z);
+                if (realpath(z.ptr, null)) |rp| {
+                    resolved_buf = rp;
+                    break :blk std.mem.span(rp);
+                }
+            } else |_| {}
+        }
+        break :blk posix_path;
+    };
+    const win_path = path_mod.posixToWin32Alloc(allocator, abs_posix, null) catch abs_posix;
+    defer if (win_path.ptr != abs_posix.ptr) allocator.free(win_path);
     const n = @min(win_path.len, g_module_path_w.len - 1);
     for (0..n) |i| g_module_path_w[i] = win_path[i];
     g_module_path_w[n] = 0;
@@ -288,6 +304,9 @@ pub fn thunkCrtQuickExit(code: c_int) callconv(win64_cc) noreturn {
 }
 
 pub fn thunkCrtAbort() callconv(win64_cc) noreturn {
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-exit3: abort() rip=0x{x}\n", .{@returnAddress()});
+    }
     _exit(3);
 }
 
@@ -373,7 +392,11 @@ pub fn thunkCreateDirectoryW(name_w: ?[*:0]const u16, _: ?*anyopaque) callconv(w
     defer std.heap.c_allocator.free(utf8);
     const posix = path_mod.win32ToPosixAlloc(std.heap.c_allocator, utf8, null) catch return 0;
     defer std.heap.c_allocator.free(posix);
-    return if (mkdir(posix.ptr, 0o755) == 0) 1 else 0;
+    const ok: i32 = if (mkdir(posix.ptr, 0o755) == 0) 1 else 0;
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: CreateDirectoryW(\"{s}\") -> {d}\n", .{ utf8, ok });
+    }
+    return ok;
 }
 
 pub fn thunkCreateSymbolicLinkA(link_c: ?[*:0]const u8, target_c: ?[*:0]const u8, _: u32) callconv(win64_cc) u8 {
@@ -413,6 +436,9 @@ pub fn thunkGetModuleFileNameW(_: usize, buf: ?[*]u16, n_size: u32) callconv(win
     const copy_len = @min(g_module_path_len, @as(usize, n_size) - 1);
     for (0..copy_len) |i| dst[i] = g_module_path_w[i];
     dst[copy_len] = 0;
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetModuleFileNameW -> len={d}\n", .{copy_len});
+    }
     return @intCast(copy_len);
 }
 
@@ -466,38 +492,14 @@ pub fn thunkOpenEventW(_: u32, _: i32, name_w: ?[*:0]const u16) callconv(win64_c
 }
 
 pub fn thunkCreateSemaphoreW(_: ?*anyopaque, init_count: i32, max_count: i32, _: ?[*:0]const u16) callconv(win64_cc) usize {
-    const sem = std.heap.c_allocator.create(SemaphoreObj) catch return 0;
-    sem.* = .{
-        .count = std.atomic.Value(i32).init(init_count),
-        .max_count = @max(max_count, 1),
-    };
-    for (&g_semaphores, 0..) |*slot, idx| {
-        if (slot.* == null) {
-            slot.* = sem;
-            return SEM_HANDLE_BASE + idx;
-        }
-    }
-    std.heap.c_allocator.destroy(sem);
-    return 0;
+    return os_thunks.createSemaphoreHandle(init_count, max_count);
 }
 
 pub fn thunkReleaseSemaphore(h: usize, release_count: i32, prev_count: ?*i32) callconv(win64_cc) i32 {
-    if (h < SEM_HANDLE_BASE or h >= SEM_HANDLE_BASE + g_semaphores.len) return 0;
-    const sem = g_semaphores[h - SEM_HANDLE_BASE] orelse return 0;
-    const old = sem.count.fetchAdd(release_count, .acq_rel);
-    if (prev_count) |pc| pc.* = old;
-    return 1;
+    return os_thunks.releaseSemaphoreHandle(h, release_count, prev_count);
 }
 
 fn tryAcquireHandle(h: usize) bool {
-    if (h >= SEM_HANDLE_BASE and h < SEM_HANDLE_BASE + g_semaphores.len) {
-        const sem = g_semaphores[h - SEM_HANDLE_BASE] orelse return false;
-        while (true) {
-            const cur = sem.count.load(.acquire);
-            if (cur <= 0) return false;
-            if (sem.count.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) == null) return true;
-        }
-    }
     if (proc_thunks.isProcessHandle(h)) {
         return proc_thunks.waitProcessHandle(h, 0) == WAIT_OBJECT_0;
     }
@@ -551,23 +553,228 @@ const MemoryBasicInfo = extern struct {
     _pad1: u32,
 };
 
+extern "c" fn close(fd: c_int) c_int;
+
+fn parseHexSlice(s: []const u8) ?usize {
+    if (s.len == 0) return null;
+    var val: usize = 0;
+    for (s) |c| {
+        const d: usize = if (c >= '0' and c <= '9')
+            c - '0'
+        else if (c >= 'a' and c <= 'f')
+            c - 'a' + 10
+        else if (c >= 'A' and c <= 'F')
+            c - 'A' + 10
+        else
+            return null;
+        val = (val << 4) | d;
+    }
+    return val;
+}
+
+fn permsToWinProtect(perms: []const u8) u32 {
+    if (perms.len < 3) return 0x01;
+    const r = perms[0] == 'r';
+    const w = perms[1] == 'w';
+    const x = perms[2] == 'x';
+    if (x and w) return 0x40; // PAGE_EXECUTE_READWRITE
+    if (x and r) return 0x20; // PAGE_EXECUTE_READ
+    if (x) return 0x10; // PAGE_EXECUTE
+    if (w) return 0x04; // PAGE_READWRITE
+    if (r) return 0x02; // PAGE_READONLY
+    return 0x01; // PAGE_NOACCESS
+}
+
+pub const ImageBaseLookupFn = *const fn (usize) ?usize;
+var g_image_base_lookup: ?ImageBaseLookupFn = null;
+
+pub fn setImageBaseLookup(cb: ?ImageBaseLookupFn) void {
+    g_image_base_lookup = cb;
+}
+
+const VmaEntry = struct {
+    start: usize,
+    end: usize,
+    prot: u32,
+    shared: bool,
+};
+
+const VmaSpinLock = struct {
+    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    fn lock(self: *VmaSpinLock) void {
+        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+    fn unlock(self: *VmaSpinLock) void {
+        self.state.store(0, .release);
+    }
+};
+
+var g_vma_lock = VmaSpinLock{};
+var g_vma_list: std.ArrayList(VmaEntry) = .empty;
+var g_vma_epoch: u32 = 0;
+var g_vma_refresh_ms: i64 = 0;
+
+fn nowMonoMsLocal() i64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return ts.tv_sec * 1000 + @divTrunc(ts.tv_nsec, 1_000_000);
+}
+
+fn refreshVmaCacheLocked(now_ms: i64, cur_epoch: u32) bool {
+    const fd = open("/proc/self/maps", 0);
+    if (fd < 0) return false;
+    defer _ = close(fd);
+
+    g_vma_list.clearRetainingCapacity();
+    var line_buf: [512]u8 = undefined;
+    var line_len: usize = 0;
+    var tmp: [16384]u8 = undefined;
+    while (true) {
+        const n = read(fd, &tmp, tmp.len);
+        if (n <= 0) break;
+        for (tmp[0..@intCast(n)]) |c| {
+            if (c == '\n') {
+                const line = line_buf[0..line_len];
+                if (line.len >= 10) {
+                    if (std.mem.indexOfScalar(u8, line, '-')) |dash| {
+                        if (std.mem.indexOfScalarPos(u8, line, dash + 1, ' ')) |sp1| {
+                            const start = parseHexSlice(line[0..dash]) orelse 0;
+                            const end = parseHexSlice(line[dash + 1 .. sp1]) orelse 0;
+                            if (end > start) {
+                                const perms_end = @min(sp1 + 5, line.len);
+                                const perms = line[sp1 + 1 .. perms_end];
+                                g_vma_list.append(std.heap.c_allocator, .{
+                                    .start = start,
+                                    .end = end,
+                                    .prot = permsToWinProtect(perms),
+                                    .shared = perms.len >= 4 and perms[3] == 's',
+                                }) catch {};
+                            }
+                        }
+                    }
+                }
+                line_len = 0;
+            } else if (line_len < line_buf.len) {
+                line_buf[line_len] = c;
+                line_len += 1;
+            }
+        }
+    }
+    g_vma_epoch = cur_epoch;
+    g_vma_refresh_ms = now_ms;
+    return g_vma_list.items.len > 0;
+}
+
 pub fn thunkVirtualQuery(addr: ?*const anyopaque, out_buf: ?*MemoryBasicInfo, len: usize) callconv(win64_cc) usize {
     const buf = out_buf orelse return 0;
     if (len < @sizeOf(MemoryBasicInfo)) return 0;
     const a = if (addr) |p| @intFromPtr(p) & ~@as(usize, 0xFFF) else 0;
+
+    // Cached O(log N) binary search over /proc/self/maps (refreshed on VM mutation or 20ms TTL)
+    // so Boehm GC / IL2CPP address-space walks complete in <1ms even with thousands of VMAs.
+    g_vma_lock.lock();
+    defer g_vma_lock.unlock();
+
+    const cur_epoch = os_thunks.g_vm_epoch.load(.acquire);
+    const now_ms = nowMonoMsLocal();
+    const have_cache = if (g_vma_list.items.len == 0 or g_vma_epoch != cur_epoch or (now_ms - g_vma_refresh_ms) >= 20)
+        refreshVmaCacheLocked(now_ms, cur_epoch)
+    else
+        true;
+
+    if (have_cache) {
+        const items = g_vma_list.items;
+        // Binary search for the first VMA with entry.end > a.
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].end <= a) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo >= items.len) {
+            // Above all mappings -> end of user space.
+            return 0;
+        }
+        const entry = items[lo];
+        if (a < entry.start) {
+            buf.* = .{
+                .BaseAddress = a,
+                .AllocationBase = 0,
+                .AllocationProtect = 0,
+                .PartitionId = 0,
+                ._pad0 = 0,
+                .RegionSize = entry.start - a,
+                .State = 0x10000, // MEM_FREE
+                .Protect = 0x01, // PAGE_NOACCESS
+                .Type = 0,
+                ._pad1 = 0,
+            };
+            return @sizeOf(MemoryBasicInfo);
+        }
+
+        var prot = entry.prot;
+        var state: u32 = if (prot == 0x01) 0x2000 else 0x1000; // MEM_RESERVE vs MEM_COMMIT
+        var alloc_base: usize = entry.start;
+        var region_size: usize = entry.end - a;
+        var mem_type: u32 = if (entry.shared) 0x40000 else 0x20000;
+
+        if (g_image_base_lookup) |lookup| {
+            if (lookup(a)) |img_base| {
+                alloc_base = img_base;
+                mem_type = 0x1000000; // MEM_IMAGE
+            }
+        }
+
+        // Linux 6.13+ / glibc 2.41+ installs thread stack guard pages using MADV_GUARD_INSTALL
+        // without splitting the VMA in /proc/self/maps (0x801000 rw-p with a 4 KiB guard page
+        // at `start`). Report that bottom guard page as PAGE_NOACCESS / MEM_RESERVE so callers
+        // such as Boehm GC never read into a PTE guard marker.
+        const vma_len = entry.end - entry.start;
+        const is_guarded_stack_vma = mem_type == 0x20000 and prot == 0x04 and
+            vma_len >= 0x101000 and (vma_len & 0xFFFF) == 0x1000 and (entry.end & 0xFFFF) == 0;
+        if (is_guarded_stack_vma and a < entry.start + 0x1000) {
+            prot = 0x01; // PAGE_NOACCESS
+            state = 0x2000; // MEM_RESERVE
+            region_size = (entry.start + 0x1000) - a;
+        }
+
+        buf.* = .{
+            .BaseAddress = a,
+            .AllocationBase = alloc_base,
+            .AllocationProtect = prot,
+            .PartitionId = 0,
+            ._pad0 = 0,
+            .RegionSize = region_size,
+            .State = state,
+            .Protect = prot,
+            .Type = mem_type,
+            ._pad1 = 0,
+        };
+        return @sizeOf(MemoryBasicInfo);
+    }
+
+    // Fallback when /proc/self/maps is unavailable
     buf.* = .{
         .BaseAddress = a,
         .AllocationBase = a,
-        .AllocationProtect = 0x04, // PAGE_READWRITE
+        .AllocationProtect = 0x04,
         .PartitionId = 0,
         ._pad0 = 0,
         .RegionSize = 0x10000,
-        .State = 0x1000, // MEM_COMMIT
+        .State = 0x1000,
         .Protect = 0x04,
-        .Type = 0x20000, // MEM_PRIVATE
+        .Type = 0x20000,
         ._pad1 = 0,
     };
     return @sizeOf(MemoryBasicInfo);
+}
+
+pub fn thunkVirtualQueryEx(_: usize, addr: ?*const anyopaque, out_buf: ?*MemoryBasicInfo, len: usize) callconv(win64_cc) usize {
+    return thunkVirtualQuery(addr, out_buf, len);
 }
 
 pub fn thunkGetThreadDesktop(_: u32) callconv(win64_cc) usize {
@@ -1204,6 +1411,7 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "SetConsoleCtrlHandler", @intFromPtr(&thunkSetConsoleCtrlHandler) },
         .{ "SetUnhandledExceptionFilter", @intFromPtr(&thunkSetUnhandledExceptionFilter) },
         .{ "VirtualQuery", @intFromPtr(&thunkVirtualQuery) },
+        .{ "VirtualQueryEx", @intFromPtr(&thunkVirtualQueryEx) },
         .{ "GetThreadDesktop", @intFromPtr(&thunkGetThreadDesktop) },
         .{ "SetUserObjectInformationA", @intFromPtr(&thunkSetUserObjectInformationA) },
         .{ "RegSetKeyValueW", @intFromPtr(&thunkRegSetKeyValueW) },

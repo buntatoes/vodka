@@ -46,9 +46,27 @@ VODKAPREFIX=~/.vodka ./zig-out/bin/vodka hostname.exe
 
 See [VODKA.md](VODKA.md) for architecture details, build artifact layout, and technical documentation.
 
+## Ecosystem
+
+Vodka serves as the standalone runtime core of an Apache-2.0 Zig compatibility stack:
+
+- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool and zero-Python native Zig launcher/tooling.
+- **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8/9/10/11 & DXGI to Vulkan 1.4 graphics translation layer in Zig (early alpha).
+- **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW voice-command engine in Zig (early alpha).
+
 ## Hardware Support & Testing
 
 All code in this repository has been live-verified on an **AMD Ryzen CPU** and an **AMD Radeon RX 7900 XT** (**AMD RADV**) GPU on Linux. Experimental host Vulkan/Wayland WSI quirk support (`vodka/src/vk_vendor_quirks.zig`) is included for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, `wp_linux_drm_syncobj_manager_v1` explicit sync, swapchain count clamping) and **Intel Arc / Xe** (ANV: swapchain count clamping and iGPU VRAM synthesis), though live hardware verification on NVIDIA and Intel GPUs is still pending. Testing reports, bug fixes, and contributions on NVIDIA, Intel, and ARM64 systems are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Reporting Game Issues
+
+If you encounter an issue with a specific game when running through Vodka or Pisco, please open a GitHub issue on [buntatoes/vodka](https://github.com/buntatoes/vodka/issues) (or [buntatoes/pisco](https://github.com/buntatoes/pisco/issues) for Steam Play / Pisco issues) and include:
+
+- **Game title** — full game name, Steam AppID (or launcher), and any launch options used.
+- **Steps to replicate** — clear steps to reproduce the issue, plus expected vs. actual behavior.
+- **Hardware & OS details** — CPU, GPU and driver/Mesa version (e.g. Mesa RADV, NVIDIA driver, Intel ANV), Linux distro, kernel version (including `/dev/ntsync` status), and display server (**Wayland** + compositor vs. **X11**).
+- **Pisco version** — the exact Pisco version used, along with the Vodka (and Bitters/Tonic) version or branch/commit if built from source.
+- **Logs (optional, helpful)** — relevant `PROTON_LOG=1` / `PISCO_LOG=1` output and `BITTERS_LOG_LEVEL=info` for graphics issues (scrubbed of any personal paths or credentials).
 
 ## Security
 

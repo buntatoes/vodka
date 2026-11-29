@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE olethk32.dll (OLE 16/32 Thunk Proxy).
+// From-scratch native Windows PE olethk32.dll (OLE 16/32 Thunk Proxy).
 
 const std = @import("std");
 const builtin = @import("builtin");

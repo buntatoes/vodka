@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ddeml.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit Dynamic Data Exchange Management Library (DDEML):
+// From-scratch 16-bit Dynamic Data Exchange Management Library (DDEML):
 // instance registration, HSZ string handle table, and DDE data handles.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE resampledmo.dll (x86_64, i386, aarch64).
-// Clean-room Audio Resampler DMO/MFT COM server (CLSID_CResamplerMediaObject).
+// From-scratch Audio Resampler DMO/MFT COM server (CLSID_CResamplerMediaObject).
 
 const std = @import("std");
 const builtin = @import("builtin");

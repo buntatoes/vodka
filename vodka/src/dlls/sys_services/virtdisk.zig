@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE virtdisk.dll (x86_64, i386, aarch64).
-// Clean-room Virtual Hard Disk (VHD / VHDX / ISO) management API.
+// From-scratch Virtual Hard Disk (VHD / VHDX / ISO) management API.
 
 const std = @import("std");
 const builtin = @import("builtin");

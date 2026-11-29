@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE desk.cpl (x86_64, i386, aarch64).
-// Clean-room Display Properties Control Panel Applet.
+// From-scratch Display Properties Control Panel Applet.
 
 const std = @import("std");
 const builtin = @import("builtin");

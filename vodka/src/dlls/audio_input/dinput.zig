@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dinput.dll (x86_64, i386, aarch64).
-// Clean-room DirectInput 1-7 COM server exposing DirectInputCreateA/W/Ex.
+// From-scratch DirectInput 1-7 COM server exposing DirectInputCreateA/W/Ex.
 
 const std = @import("std");
 const builtin = @import("builtin");

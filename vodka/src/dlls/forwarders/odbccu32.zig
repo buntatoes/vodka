@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE odbccu32.dll (ODBC Cursor Library).
+// From-scratch native Windows PE odbccu32.dll (ODBC Cursor Library).
 
 const std = @import("std");
 const builtin = @import("builtin");

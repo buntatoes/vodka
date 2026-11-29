@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mshtml.dll (x86_64, i386, aarch64).
-// Clean-room HTML Document COM server, HTML dialog entry points, and NPAPI bridge.
+// From-scratch HTML Document COM server, HTML dialog entry points, and NPAPI bridge.
 
 const std = @import("std");
 const builtin = @import("builtin");

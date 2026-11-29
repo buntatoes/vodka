@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows WMI Library kernel driver (wmilib.sys).
+// Vodka from-scratch Windows WMI Library kernel driver (wmilib.sys).
 // Dispatches WMI GUID queries/sets/method calls and records fired WMI events.
 
 const std = @import("std");

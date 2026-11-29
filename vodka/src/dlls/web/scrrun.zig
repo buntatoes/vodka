@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE scrrun.dll (x86_64, i386, aarch64).
-// Clean-room Scripting Runtime (Scripting.Dictionary, Scripting.FileSystemObject).
+// From-scratch Scripting Runtime (Scripting.Dictionary, Scripting.FileSystemObject).
 
 const std = @import("std");
 const builtin = @import("builtin");

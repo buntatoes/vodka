@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE schedsvc.dll (x86_64, i386, aarch64).
-// Clean-room Task Scheduler Service DLL.
+// From-scratch Task Scheduler Service DLL.
 
 const std = @import("std");
 const builtin = @import("builtin");

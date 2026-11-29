@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winmm.dll (x86_64, i386, aarch64).
-// Clean-room WinMM timers, waveOut/waveIn, midiOut/midiIn, mixer, joystick,
+// From-scratch WinMM timers, waveOut/waveIn, midiOut/midiIn, mixer, joystick,
 // MMIO RIFF parser, PlaySound, and MCI command/string subsystem.
 
 const std = @import("std");

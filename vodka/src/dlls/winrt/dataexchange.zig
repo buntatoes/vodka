@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dataexchange.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.ApplicationModel.DataTransfer activation server.
+// From-scratch WinRT Windows.ApplicationModel.DataTransfer activation server.
 
 const std = @import("std");
 const builtin = @import("builtin");

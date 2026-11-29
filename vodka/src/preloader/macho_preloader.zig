@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka freestanding Darwin/Mach-O preloader (clean-room Zig + inline assembly).
+// Vodka freestanding Darwin/Mach-O preloader (from-scratch Zig + inline assembly).
 // Replaces loader/preloader_mac.c across x86_64, i386, and aarch64 macOS.
 //
 // Reserves Win32 virtual address space ranges before target main executes,

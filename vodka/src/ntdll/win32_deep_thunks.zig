@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win32 deep runtime thunks for libvodka_ntdll.so:
+// From-scratch Win32 deep runtime thunks for libvodka_ntdll.so:
 // - Linux futex-backed SRWLOCK, CONDITION_VARIABLE, InitOnce, WaitOnAddress,
 //   recursive CRITICAL_SECTION, and Win32 Mutex synchronization primitives.
 // - Per-thread 1088-slot TLS & FLS storage.
@@ -256,12 +256,12 @@ pub fn thunkInitializeCriticalSectionEx(cs: ?*WinCriticalSection, spin: u32, _: 
 pub fn thunkTryEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
     const c = cs orelse return 0;
     const tid: u64 = os_thunks.thunkGetCurrentThreadId();
-    if (c.owning_thread == tid and c.lock_count.load(.acquire) != 0) {
+    if (@atomicLoad(u64, &c.owning_thread, .acquire) == tid and c.lock_count.load(.acquire) != 0) {
         c.recursion_count += 1;
         return 1;
     }
     if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
-        c.owning_thread = tid;
+        @atomicStore(u64, &c.owning_thread, tid, .release);
         c.recursion_count = 1;
         return 1;
     }
@@ -271,19 +271,19 @@ pub fn thunkTryEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc)
 pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
     const c = cs orelse return;
     const tid: u64 = os_thunks.thunkGetCurrentThreadId();
-    if (c.owning_thread == tid and c.lock_count.load(.acquire) != 0) {
+    if (@atomicLoad(u64, &c.owning_thread, .acquire) == tid and c.lock_count.load(.acquire) != 0) {
         c.recursion_count += 1;
         return;
     }
     if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
-        c.owning_thread = tid;
+        @atomicStore(u64, &c.owning_thread, tid, .release);
         c.recursion_count = 1;
         return;
     }
     while (true) {
         const prev = c.lock_count.swap(2, .acquire);
         if (prev == 0) {
-            c.owning_thread = tid;
+            @atomicStore(u64, &c.owning_thread, tid, .release);
             c.recursion_count = 1;
             return;
         }
@@ -298,7 +298,7 @@ pub fn thunkLeaveCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) vo
         return;
     }
     c.recursion_count = 0;
-    c.owning_thread = 0;
+    @atomicStore(u64, &c.owning_thread, 0, .release);
     if (c.lock_count.swap(0, .release) == 2) {
         futexWake(&c.lock_count, 1);
     }
@@ -442,12 +442,12 @@ pub fn thunkInitOnceComplete(once: ?*anyopaque, flags: u32, _: ?*anyopaque) call
 }
 
 // WaitOnAddress / WakeByAddressSingle / WakeByAddressAll (hashed futex buckets)
-const WOA_BUCKETS: usize = 256;
+const WOA_BUCKETS: usize = 4096;
 var g_woa_buckets: [WOA_BUCKETS]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0));
 
 fn woaBucket(addr: *const anyopaque) *std.atomic.Value(u32) {
     const h = (@intFromPtr(addr) >> 3) *% 0x9E3779B97F4A7C15;
-    return &g_woa_buckets[@intCast((h >> 56) & (WOA_BUCKETS - 1))];
+    return &g_woa_buckets[@intCast((h >> 52) & (WOA_BUCKETS - 1))];
 }
 
 fn memBytesEqual(a: [*]const u8, b: [*]const u8, sz: usize) bool {
@@ -486,7 +486,8 @@ pub fn thunkWakeByAddressSingle(addr: ?*const anyopaque) callconv(win64_cc) void
     const a = addr orelse return;
     const b = woaBucket(a);
     _ = b.fetchAdd(1, .release);
-    futexWake(b, 1);
+    // Wake all waiters in the hashed bucket so hash collisions can never drop a wakeup.
+    futexWake(b, std.math.maxInt(u32));
 }
 
 pub fn thunkWakeByAddressAll(addr: ?*const anyopaque) callconv(win64_cc) void {
@@ -1061,8 +1062,20 @@ pub fn thunkIsProcessorFeaturePresent(feature: u32) callconv(win64_cc) i32 {
 pub fn thunkEncodePointer(p: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
     return p;
 }
-pub fn thunkOutputDebugStringA(_: ?[*:0]const u8) callconv(win64_cc) void {}
-pub fn thunkOutputDebugStringW(_: ?[*:0]const u16) callconv(win64_cc) void {}
+pub fn thunkOutputDebugStringA(s: ?[*:0]const u8) callconv(win64_cc) void {
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        if (s) |ptr| std.debug.print("vodka-dbg: {s}\n", .{std.mem.span(ptr)});
+    }
+}
+pub fn thunkOutputDebugStringW(w: ?[*:0]const u16) callconv(win64_cc) void {
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        if (w) |ptr| {
+            const u = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, ptr) catch return;
+            defer std.heap.c_allocator.free(u);
+            std.debug.print("vodka-dbg: {s}\n", .{u});
+        }
+    }
+}
 
 // Complete UTF-8 <-> UTF-16LE conversion
 pub fn thunkMultiByteToWideChar(_: u32, _: u32, src_ptr: ?[*]const u8, cb_src: i32, dst_ptr: ?[*]u16, cch_dst: i32) callconv(win64_cc) i32 {
@@ -1143,6 +1156,9 @@ pub fn thunkGetFileSizeEx(h: usize, out_sz: ?*i64) callconv(win64_cc) i32 {
     if (cur >= 0) _ = lseek(fd, cur, 0);
     if (end < 0) return 0;
     out.* = end;
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetFileSizeEx(h=0x{x}) -> {d}\n", .{ h, end });
+    }
     return 1;
 }
 
@@ -1181,7 +1197,11 @@ pub fn thunkGetFileAttributesW(name_w: ?[*:0]const u16) callconv(win64_cc) u32 {
     defer std.heap.c_allocator.free(utf8);
     const z = std.heap.c_allocator.dupeSentinel(u8, utf8, 0) catch return os_thunks.INVALID_FILE_ATTRIBUTES;
     defer std.heap.c_allocator.free(z);
-    return os_thunks.thunkGetFileAttributesA(z.ptr);
+    const attrs = os_thunks.thunkGetFileAttributesA(z.ptr);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetFileAttributesW(\"{s}\") -> 0x{x}\n", .{ utf8, attrs });
+    }
+    return attrs;
 }
 
 pub fn thunkGetFileType(h: usize) callconv(win64_cc) u32 {
@@ -1789,6 +1809,7 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         .{ "SetConsoleMode", @intFromPtr(&thunkSetConsoleMode) },
         .{ "GetTempPathA", @intFromPtr(&thunkGetTempPathA) },
         .{ "GetTempPathW", @intFromPtr(&thunkGetTempPathW) },
+        .{ "GetTempPath2W", @intFromPtr(&thunkGetTempPathW) },
         .{ "GetModuleFileNameA", @intFromPtr(&thunkGetModuleFileNameA) },
         .{ "CreateFileMappingW", @intFromPtr(&thunkCreateFileMappingW) },
         .{ "CreateFileMappingA", @intFromPtr(&thunkCreateFileMappingW) },

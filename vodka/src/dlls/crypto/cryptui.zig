@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cryptui.dll (x86_64, i386, aarch64).
-// Clean-room Certificate UI dialogs & import/export/sign wizards.
+// From-scratch Certificate UI dialogs & import/export/sign wizards.
 
 const std = @import("std");
 const builtin = @import("builtin");

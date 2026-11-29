@@ -749,7 +749,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     ntdll_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ntdll_test_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = ntdll_test_mod,
+        .use_llvm = true,
+    })).step);
 
     const host_dll_common_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/dlls/common/root.zig"),

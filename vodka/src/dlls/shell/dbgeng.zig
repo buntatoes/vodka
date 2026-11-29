@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dbgeng.dll (Windows Debugger Engine).
-// Clean-room DebugCreate / DebugCreateEx / DebugConnect / DebugExtensionInitialize
+// From-scratch DebugCreate / DebugCreateEx / DebugConnect / DebugExtensionInitialize
 // backed by a COM IDebugClient object.
 
 const std = @import("std");

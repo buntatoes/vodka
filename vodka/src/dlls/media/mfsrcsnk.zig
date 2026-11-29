@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfsrcsnk.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation Source/Sink ByteStream Handlers & Container Media Sinks
+// From-scratch Media Foundation Source/Sink ByteStream Handlers & Container Media Sinks
 // (MP4, 3GP, AVI, WAVE, MP3, ASF).
 
 const std = @import("std");

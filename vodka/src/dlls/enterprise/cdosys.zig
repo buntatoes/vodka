@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cdosys.dll (x86_64, i386, aarch64).
-// Clean-room Collaboration Data Objects (CDO) Messaging COM server.
+// From-scratch Collaboration Data Objects (CDO) Messaging COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

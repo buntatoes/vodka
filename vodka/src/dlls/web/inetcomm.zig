@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE inetcomm.dll (x86_64, i386, aarch64).
-// Clean-room Internet Messaging / MIME (MimeOle*, SMTP/POP3/IMAP transport helpers).
+// From-scratch Internet Messaging / MIME (MimeOle*, SMTP/POP3/IMAP transport helpers).
 
 const std = @import("std");
 const builtin = @import("builtin");

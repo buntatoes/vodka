@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE regapi.dll — Terminal Services Registry Configuration API.
+// From-scratch Windows PE regapi.dll — Terminal Services Registry Configuration API.
 
 const std = @import("std");
 const builtin = @import("builtin");

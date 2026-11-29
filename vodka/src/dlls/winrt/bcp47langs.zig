@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE bcp47langs.dll (x86_64, i386, aarch64).
-// Clean-room BCP-47 language tag parsing, normalization, and user language queries.
+// From-scratch BCP-47 language tag parsing, normalization, and user language queries.
 
 const std = @import("std");
 const builtin = @import("builtin");

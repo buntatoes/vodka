@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkabrowser.exe — Clean-room URL & File Browser Opener.
+// Vodka native Windows PE64 vodkabrowser.exe — From-scratch URL & File Browser Opener.
 
 const std = @import("std");
 const rt = @import("win_rt.zig");

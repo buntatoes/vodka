@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Network I/O Subsystem driver (netio.sys).
+// Vodka from-scratch Windows Network I/O Subsystem driver (netio.sys).
 // Implements NET_LUID <-> GUID / Name / Alias / Index conversions, IPv4 CIDR
 // subnet mask math, MIB interface/unicast/route tables, change notifications,
 // and Winsock Kernel (WSK) registration.

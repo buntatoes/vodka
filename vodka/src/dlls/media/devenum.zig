@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE devenum.dll (x86_64, i386, aarch64).
-// Clean-room DirectShow System Device Enumerator (ICreateDevEnum / IEnumMoniker) COM server.
+// From-scratch DirectShow System Device Enumerator (ICreateDevEnum / IEnumMoniker) COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

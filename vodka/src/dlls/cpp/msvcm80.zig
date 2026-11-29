@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcm80.dll — Visual C++ 2005 (8.0) Managed C++/CLI CRT startup
+// Vodka from-scratch msvcm80.dll — Visual C++ 2005 (8.0) Managed C++/CLI CRT startup
 // and AppDomain lifetime bridge.
 
 const std = @import("std");

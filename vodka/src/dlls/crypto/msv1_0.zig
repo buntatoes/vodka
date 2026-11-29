@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msv1_0.dll (x86_64, i386, aarch64).
-// Clean-room NTLM (MSV1_0) Authentication Package LSA/User-mode initializer.
+// From-scratch NTLM (MSV1_0) Authentication Package LSA/User-mode initializer.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vtdapi.vxd (x86_64, i386, aarch64).
-// Clean-room Virtual Timer Device API (VTDAPI) VxD for Win95 multimedia timers.
+// From-scratch Virtual Timer Device API (VTDAPI) VxD for Win95 multimedia timers.
 
 const std = @import("std");
 const builtin = @import("builtin");

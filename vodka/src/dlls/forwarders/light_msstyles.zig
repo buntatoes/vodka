@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka Light Visual Style Theme DLL (light.msstyles) for Vodka.
+// From-scratch Vodka Light Visual Style Theme DLL (light.msstyles) for Vodka.
 // Provides modern light-theme Win32 COLORREF (0x00BBGGRR) palette colors across
 // control parts/states and DPI-scalable system UI metrics.
 

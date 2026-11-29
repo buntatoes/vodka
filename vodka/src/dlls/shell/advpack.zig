@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE advpack.dll (ADVPACK Setup / INF / CAB Installer).
-// Clean-room RunSetupCommand, ExtractFiles, DelNode, GetVersionFromFile,
+// From-scratch RunSetupCommand, ExtractFiles, DelNode, GetVersionFromFile,
 // RegInstall, INF engine, and reboot check helpers backed by shell_core.zig.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msi.dll (Windows Installer).
-// Clean-room MSI handle/record/database/SQL-view/property/product/summary
+// From-scratch MSI handle/record/database/SQL-view/property/product/summary
 // engine backed by shell_core.zig.
 
 const std = @import("std");

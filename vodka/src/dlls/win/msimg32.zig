@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msimg32.dll (Microsoft Image Extension Library).
+// Vodka from-scratch msimg32.dll (Microsoft Image Extension Library).
 // Implements real Porter-Duff AlphaBlend, color-key TransparentBlt,
 // horizontal/vertical/triangle GradientFill, and vSetDdrawflag wired to win_core.zig.
 

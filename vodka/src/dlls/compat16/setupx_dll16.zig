@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE setupx.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit SetupX Installer Engine: Logical Disk Descriptors (LDD),
+// From-scratch 16-bit SetupX Installer Engine: Logical Disk Descriptors (LDD),
 // Virtual String Manager (VSM), Virtual Copy (VCP), and INF helpers.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkafile.exe — Clean-room Win32 File Manager.
+// Vodka native Windows PE64 vodkafile.exe — From-scratch Win32 File Manager.
 
 const std = @import("std");
 const rt = @import("win_rt.zig");

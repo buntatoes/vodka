@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE gamingtcui.dll (x86_64, i386, aarch64).
-// Clean-room Xbox Live / Gaming TCUI overlay dialog APIs.
+// From-scratch Xbox Live / Gaming TCUI overlay dialog APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

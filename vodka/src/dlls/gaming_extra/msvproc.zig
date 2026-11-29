@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvproc.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation Video Processor MFT COM server (CLSID_VideoProcessorMFT).
+// From-scratch Media Foundation Video Processor MFT COM server (CLSID_VideoProcessorMFT).
 
 const std = @import("std");
 const builtin = @import("builtin");

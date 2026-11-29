@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE windows.storage.dll (x86_64, i386, aarch64).
-// Clean-room WinRT Windows.Storage activation server & storage shell shims.
+// From-scratch WinRT Windows.Storage activation server & storage shell shims.
 
 const std = @import("std");
 const builtin = @import("builtin");

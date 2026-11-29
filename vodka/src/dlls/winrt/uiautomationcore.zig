@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE uiautomationcore.dll (x86_64, i386, aarch64).
-// Clean-room UI Automation provider, event, node, and COM server.
+// From-scratch UI Automation provider, event, node, and COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

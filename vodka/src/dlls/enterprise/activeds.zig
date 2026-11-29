@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE activeds.dll (x86_64, i386, aarch64).
-// Clean-room Active Directory Service Interfaces (ADSI) runtime & memory helpers.
+// From-scratch Active Directory Service Interfaces (ADSI) runtime & memory helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

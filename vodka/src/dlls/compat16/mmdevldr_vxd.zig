@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mmdevldr.vxd (x86_64, i386, aarch64).
-// Clean-room Multimedia Device Loader Virtual Device Driver.
+// From-scratch Multimedia Device Loader Virtual Device Driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

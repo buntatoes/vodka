@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE rtutils.dll (x86_64, i386, aarch64).
-// Clean-room Routing & Remote Access Tracing Utilities API.
+// From-scratch Routing & Remote Access Tracing Utilities API.
 
 const std = @import("std");
 const builtin = @import("builtin");

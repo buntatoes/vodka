@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE scardsvr.dll (x86_64, i386, aarch64).
-// Clean-room Smart Card Resource Manager Service (CalaisMain).
+// From-scratch Smart Card Resource Manager Service (CalaisMain).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE avifil32.dll (x86_64, i386, aarch64).
-// Clean-room Video for Windows AVIFile API backed by RIFF/AVI container parser.
+// From-scratch Video for Windows AVIFile API backed by RIFF/AVI container parser.
 
 const std = @import("std");
 const builtin = @import("builtin");

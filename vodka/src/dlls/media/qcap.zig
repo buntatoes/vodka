@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE qcap.dll (x86_64, i386, aarch64).
-// Clean-room DirectShow Capture Graph Builder (ICaptureGraphBuilder2) COM server.
+// From-scratch DirectShow Capture Graph Builder (ICaptureGraphBuilder2) COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win16 Remote Access Service (rasapi16.dll16) for Vodka.
+// From-scratch Win16 Remote Access Service (rasapi16.dll16) for Vodka.
 // Implements RasDial16, RasHangUp16, RasEnumConnections16, RasGetConnectStatus16,
 // and RasEnumEntries16 with standard RAS error codes.
 

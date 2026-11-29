@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Android SurfaceFlinger / ANativeWindow Display & Touch Driver
+// Vodka from-scratch Android SurfaceFlinger / ANativeWindow Display & Touch Driver
 // (vodkaandroid.drv). Manages native surface attachment, mobile DPI/orientation
 // metrics, frame presentation, and multi-touch pointer injection.
 

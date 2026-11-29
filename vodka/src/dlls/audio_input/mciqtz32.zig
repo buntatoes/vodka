@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mciqtz32.dll (x86_64, i386, aarch64).
-// Clean-room MCI Quartz / MPEGVideo installable driver.
+// From-scratch MCI Quartz / MPEGVideo installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

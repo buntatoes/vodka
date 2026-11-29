@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msado15.dll (x86_64, i386, aarch64).
-// Clean-room ActiveX Data Objects (ADO) COM server (Connection, Command, Recordset, Stream).
+// From-scratch ActiveX Data Objects (ADO) COM server (Connection, Command, Recordset, Stream).
 
 const std = @import("std");
 const builtin = @import("builtin");

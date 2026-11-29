@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dssenh.dll (x86_64, i386, aarch64).
-// Clean-room Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider.
+// From-scratch Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider.
 
 const std = @import("std");
 const builtin = @import("builtin");

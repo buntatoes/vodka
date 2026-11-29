@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cryptxml.dll (x86_64, i386, aarch64).
-// Clean-room XML Digital Signature (XMLDSIG) verification & handle management.
+// From-scratch XML Digital Signature (XMLDSIG) verification & handle management.
 
 const std = @import("std");
 const builtin = @import("builtin");

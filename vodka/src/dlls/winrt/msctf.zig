@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msctf.dll (x86_64, i386, aarch64).
-// Clean-room Text Services Framework (TSF) COM server and TF_* APIs.
+// From-scratch Text Services Framework (TSF) COM server and TF_* APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

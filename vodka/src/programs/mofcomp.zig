@@ -355,7 +355,7 @@ fn parseMof(src: []const u8, stats: *ParseStats) bool {
 }
 
 fn printUsage() void {
-    rt.println("Microsoft (R) MOF Compiler Version 10.0 (Vodka Clean-Room)");
+    rt.println("Microsoft (R) MOF Compiler Version 10.0 (Vodka From-Scratch)");
     rt.println("Usage: mofcomp [options] <mof-file>");
     rt.println("");
     rt.println("Options:");

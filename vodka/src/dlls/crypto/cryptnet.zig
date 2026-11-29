@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cryptnet.dll (x86_64, i386, aarch64).
-// Clean-room PKI network object retrieval & revocation verification helpers.
+// From-scratch PKI network object retrieval & revocation verification helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

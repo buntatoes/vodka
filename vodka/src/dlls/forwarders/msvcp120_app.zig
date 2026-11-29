@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE msvcp120_app.dll (C++12 AppContainer STL Runtime).
+// From-scratch native Windows PE msvcp120_app.dll (C++12 AppContainer STL Runtime).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE tapi32.dll (x86_64, i386, aarch64).
-// Clean-room Telephony API (TAPI 2.2) Line & Phone Manager.
+// From-scratch Telephony API (TAPI 2.2) Line & Phone Manager.
 
 const std = @import("std");
 const builtin = @import("builtin");

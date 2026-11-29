@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE xtajit64.dll (x86_64, i386, aarch64).
-// Clean-room ARM64 x86-64 binary translation / JIT runtime interface.
+// From-scratch ARM64 x86-64 binary translation / JIT runtime interface.
 
 const std = @import("std");
 const builtin = @import("builtin");

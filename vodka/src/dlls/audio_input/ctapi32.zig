@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ctapi32.dll (x86_64, i386, aarch64).
-// Clean-room Card Terminal API (CT-API 1.1) smart card terminal interface.
+// From-scratch Card Terminal API (CT-API 1.1) smart card terminal interface.
 
 const std = @import("std");
 const builtin = @import("builtin");

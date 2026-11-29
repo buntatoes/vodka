@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE setupapi.dll (x86_64, i386, aarch64).
-// Clean-room Device Installation, PnP Enumeration, INF Parser, File Queues,
+// From-scratch Device Installation, PnP Enumeration, INF Parser, File Queues,
 // String Tables, and CfgMgr32 device tree primitives backed by shell_core.zig.
 
 const std = @import("std");

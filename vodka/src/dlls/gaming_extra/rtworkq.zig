@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE rtworkq.dll (x86_64, i386, aarch64).
-// Clean-room Real-Time Work Queue (RTWorkQ) platform, work queues,
+// From-scratch Real-Time Work Queue (RTWorkQ) platform, work queues,
 // MMCSS registration, and IRtwqAsyncResult callback dispatcher.
 
 const std = @import("std");

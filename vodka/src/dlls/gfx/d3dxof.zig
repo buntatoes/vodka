@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE d3dxof.dll (x86_64, i386, aarch64).
-// Clean-room DirectX .X file parser (`xof 0303txt `, `xof 0303bin `, `xof 0302txt `)
+// From-scratch DirectX .X file parser (`xof 0303txt `, `xof 0303bin `, `xof 0302txt `)
 // with IDirectXFile / IDirectXFileEnumObject / IDirectXFileData COM vtables.
 
 const std = @import("std");

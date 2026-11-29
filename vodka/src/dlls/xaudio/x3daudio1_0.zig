@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room x3daudio1_0.dll — X3DAudio 1.0 3D Spatial Audio math runtime.
+// Vodka from-scratch x3daudio1_0.dll — X3DAudio 1.0 3D Spatial Audio math runtime.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");

@@ -1379,6 +1379,9 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
                     var real_surf: u64 = 0;
                     if (create_wl(instance, &wl_ci, null, &real_surf) == VK_SUCCESS and real_surf != 0) {
                         gui_thunks.flushWaylandDisplay();
+                        if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
+                            std.debug.print("vodka-vk: live VK_KHR_wayland_surface created! hwnd=0x{x} surf=0x{x}\n", .{ ci.hwnd, real_surf });
+                        }
                         out.* = real_surf;
                         return VK_SUCCESS;
                     }
@@ -1396,6 +1399,9 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
             slot.* = .{ .id = sid, .hwnd = ci.hwnd, .width = ext.width, .height = ext.height };
             break;
         }
+    }
+    if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
+        std.debug.print("vodka-vk: fallback synthetic surface hwnd=0x{x} {d}x{d} sid=0x{x}\n", .{ ci.hwnd, ext.width, ext.height, sid });
     }
     out.* = sid;
     return VK_SUCCESS;
@@ -1513,7 +1519,13 @@ pub fn thunkVkCreateSwapchainKHR(dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?
                 (if (gdpa(dev, "vkCreateSwapchainKHR")) |p| @ptrCast(@alignCast(p)) else g_vk.create_swapchain)
             else
                 g_vk.create_swapchain;
-            if (create_fn) |f| return f(dev, &adjusted_ci, null, out);
+            if (create_fn) |f| {
+                const rc = f(dev, &adjusted_ci, null, out);
+                if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
+                    std.debug.print("vodka-vk: live vkCreateSwapchainKHR {d}x{d} rc={d} sc=0x{x}\n", .{ adjusted_ci.imageExtent.width, adjusted_ci.imageExtent.height, rc, out.* });
+                }
+                return rc;
+            }
         }
     }
 
@@ -1641,6 +1653,8 @@ pub fn thunkVkAcquireNextImageKHR(dev: ?*anyopaque, sc: u64, timeout: u64, sem: 
     return VK_SUCCESS;
 }
 
+var g_present_trace_count = std.atomic.Value(u32).init(0);
+
 pub fn thunkVkQueuePresentKHR(queue: ?*anyopaque, p_info: ?*const anyopaque) callconv(win64_cc) i32 {
     if (queue != null and p_info != null) {
         // Check if presenting an offscreen/synthetic swapchain
@@ -1660,7 +1674,17 @@ pub fn thunkVkQueuePresentKHR(queue: ?*anyopaque, p_info: ?*const anyopaque) cal
             }
         }
         if (ensureVulkanLoaded()) {
-            if (g_vk.queue_present) |f| return f(queue, p_info.?);
+            if (g_vk.queue_present) |f| {
+                const rc = f(queue, p_info.?);
+                gui_thunks.flushWaylandDisplay();
+                if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
+                    const n = g_present_trace_count.fetchAdd(1, .monotonic) + 1;
+                    if (n <= 5 or n == 10 or (n % 30) == 0) {
+                        std.debug.print("vodka-vk: live vkQueuePresentKHR frame #{d} rc={d}\n", .{ n, rc });
+                    }
+                }
+                return rc;
+            }
         }
     }
     return VK_SUCCESS;

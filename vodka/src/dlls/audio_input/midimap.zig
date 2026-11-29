@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE midimap.dll (x86_64, i386, aarch64).
-// Clean-room Windows MIDI Mapper installable driver (DriverProc, modMessage).
+// From-scratch Windows MIDI Mapper installable driver (DriverProc, modMessage).
 
 const std = @import("std");
 const builtin = @import("builtin");

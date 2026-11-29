@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE rpcrt4.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room UUID engine, RPC string/binding management, server lifecycle,
+// From-scratch UUID engine, RPC string/binding management, server lifecycle,
 // NDR stubs, and CStdStubBuffer helpers backed by com_core.zig.
 
 const std = @import("std");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Shell Doc Object Resource DLL (shdoclc.dll) for Vodka.
+// From-scratch Shell Doc Object Resource DLL (shdoclc.dll) for Vodka.
 // Supplies standard browser navigation, HTTP error, and shell UI resource strings.
 
 const std = @import("std");

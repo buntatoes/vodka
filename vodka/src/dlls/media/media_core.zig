@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Media Core (media_core.zig).
+// Unified from-scratch Vodka Media Core (media_core.zig).
 // Provides Media Foundation (IMFAttributes, IMFMediaType, IMFMediaBuffer, IMFSample,
 // IMFByteStream, IMFSourceReader, IMFSinkWriter, IMFMediaSession, IMFMediaEngine,
 // IMFTransform, work queues & MFT registry), DirectShow (IGraphBuilder/IFilterGraph2,
 // IMediaControl, IMediaSeeking, IMediaEventEx, IBaseFilter, IPin, IMemAllocator,
 // ICreateDevEnum, IAMMultiMediaStream, ISampleGrabber, IDvdGraphBuilder),
-// Video for Windows / RIFF-AVI / ICM / DrawDib, and real clean-room DSP & container
+// Video for Windows / RIFF-AVI / ICM / DrawDib, and real from-scratch DSP & container
 // engines (BT.601/BT.709 YUV420/NV12/YUY2 <-> BGRA32, bilinear RGBA32 resizer,
 // RLE8/RLE4 decompressor, Cinepak/MSVC1 decoders, MPEG-2 sequence header parser,
 // MP3/AAC frame parsers, JPEG XR header parser, ASF container parser, and
@@ -1932,7 +1932,7 @@ pub fn mfCreateEventQueue(pp_eq: ?*?*anyopaque) i32 {
 }
 
 // ============================================================================
-// 6. Real Clean-Room Media DSP & Codec Engines
+// 6. Real From-Scratch Media DSP & Codec Engines
 // ============================================================================
 
 pub const ColorMatrix = enum(u8) {
@@ -5829,7 +5829,7 @@ pub fn dbToAmpFactor(db_hundredths: i32) i32 {
 }
 
 // ============================================================================
-// 12. Clean-Room VodkaGStreamer Pipeline Engine & Generic COM Class Factory
+// 12. From-Scratch VodkaGStreamer Pipeline Engine & Generic COM Class Factory
 // ============================================================================
 
 pub const VodkaGstState = enum(u32) {

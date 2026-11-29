@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cabinet.dll (Microsoft Cabinet FDI / FCI).
-// Clean-room FDI/FCI context lifecycle, MSCF cabinet header inspection,
+// From-scratch FDI/FCI context lifecycle, MSCF cabinet header inspection,
 // and Extract API backed by shell_core.zig.
 
 const std = @import("std");

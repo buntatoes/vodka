@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE tdh.dll (x86_64, i386, aarch64).
-// Clean-room Trace Data Helper (TDH / ETW) decoding & provider enumeration API.
+// From-scratch Trace Data Helper (TDH / ETW) decoding & provider enumeration API.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE objsel.dll (x86_64, i386, aarch64).
-// Clean-room Active Directory Object Picker Dialog COM server.
+// From-scratch Active Directory Object Picker Dialog COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

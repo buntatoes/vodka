@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka native Windows PE64 vodkamsibuilder.exe — Clean-room MSI package
+// Vodka native Windows PE64 vodkamsibuilder.exe — From-scratch MSI package
 // metadata & SummaryInformation OLE Compound File builder.
 // Supports -o <out.msi>, -n <name>, -v <ver>, -p <publisher>, -g <guid>,
 // -a <arch>, and --selftest.
@@ -39,7 +39,7 @@ const PID_REVNUMBER: u32 = 9;
 var g_image: [2560]u8 = undefined;
 
 fn printHelp() void {
-    rt.println("Vodka Clean-Room MSI Package Builder (vodkamsibuilder.exe)");
+    rt.println("Vodka From-Scratch MSI Package Builder (vodkamsibuilder.exe)");
     rt.println("Usage: vodkamsibuilder -o <out.msi> [-n <name>] [-v <ver>] [-p <publisher>] [-g <guid>] [-a <arch>]");
     rt.println("       vodkamsibuilder --selftest");
     rt.println("");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE opencl.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room OpenCL 1.2 / 3.0 ICD runtime with platform/device enumeration,
+// From-scratch OpenCL 1.2 / 3.0 ICD runtime with platform/device enumeration,
 // refcounted contexts, queues, programs, kernels, user/command events, and
 // real host buffer read/write/copy/fill/map backed by a thread-safe slab pool.
 

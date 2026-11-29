@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmsynth.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic Software Synthesizer COM server exposing IDirectMusicSynth8.
+// From-scratch DirectMusic Software Synthesizer COM server exposing IDirectMusicSynth8.
 
 const std = @import("std");
 const builtin = @import("builtin");

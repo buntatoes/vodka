@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE icu.dll (Windows 10+ Unified ICU C-API).
+// From-scratch native Windows PE icu.dll (Windows 10+ Unified ICU C-API).
 
 const std = @import("std");
 const builtin = @import("builtin");

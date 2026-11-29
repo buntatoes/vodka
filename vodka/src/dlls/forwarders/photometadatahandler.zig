@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE photometadatahandler.dll (WIC Photo Metadata Handler).
+// From-scratch native Windows PE photometadatahandler.dll (WIC Photo Metadata Handler).
 
 const std = @import("std");
 const builtin = @import("builtin");

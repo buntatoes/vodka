@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE protontts.dll (x86_64, i386, aarch64).
-// Clean-room TTS bridge COM server (ISpTTSEngine).
+// From-scratch TTS bridge COM server (ISpTTSEngine).
 
 const std = @import("std");
 const builtin = @import("builtin");

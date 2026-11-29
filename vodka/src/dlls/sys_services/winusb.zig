@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE winusb.dll (x86_64, i386, aarch64).
-// Clean-room WinUSB user-mode USB device interface API.
+// From-scratch WinUSB user-mode USB device interface API.
 
 const std = @import("std");
 const builtin = @import("builtin");

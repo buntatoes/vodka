@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room dwrite.dll — DirectWrite Typography & Text Layout Engine.
+// Vodka from-scratch dwrite.dll — DirectWrite Typography & Text Layout Engine.
 // Portable across x86_64-windows, x86-windows, aarch64-windows, and host zig test.
 
 const std = @import("std");
@@ -1832,7 +1832,7 @@ test "dwrite factory, font collection, text layout wrapping, typography, and GDI
     try std.testing.expectEqual(abi.S_OK, fac.lpVtbl.CreateTextFormat(fac_ptr.?, @ptrCast(&fam_w), null, 400, 0, 5, 16.0, @ptrCast(&loc_w), &fmt_ptr));
 
     var txt: [64]u16 = undefined;
-    const tlen = utf16.asciiToUtf16Buf("Vodka DirectWrite clean room layout test", &txt);
+    const tlen = utf16.asciiToUtf16Buf("Vodka DirectWrite from scratch layout test", &txt);
     var layout_ptr: ?*anyopaque = null;
     try std.testing.expectEqual(abi.S_OK, fac.lpVtbl.CreateTextLayout(fac_ptr.?, &txt, @intCast(tlen), fmt_ptr, 120.0, 200.0, &layout_ptr));
     const tl: *TextLayoutObj = @ptrCast(@alignCast(layout_ptr.?));

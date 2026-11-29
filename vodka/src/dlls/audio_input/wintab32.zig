@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wintab32.dll (x86_64, i386, aarch64).
-// Clean-room Wacom Wintab 1.4 pen tablet context & packet queue APIs.
+// From-scratch Wacom Wintab 1.4 pen tablet context & packet queue APIs.
 
 const std = @import("std");
 const builtin = @import("builtin");

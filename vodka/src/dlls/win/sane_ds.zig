@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room sane.ds (TWAIN 2.x SANE Scanner Data Source).
+// Vodka from-scratch sane.ds (TWAIN 2.x SANE Scanner Data Source).
 // Implements the TWAIN Data Source Manager entry point DS_Entry with full
 // DG_CONTROL / DG_IMAGE state machine and synthetic flatbed scanline generator.
 

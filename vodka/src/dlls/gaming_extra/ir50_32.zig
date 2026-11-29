@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ir50_32.dll (x86_64, i386, aarch64).
-// Clean-room Indeo 5 (IV50) Video for Windows installable codec driver.
+// From-scratch Indeo 5 (IV50) Video for Windows installable codec driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

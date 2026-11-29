@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ole2disp.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit OLE Automation: BSTR16 string pool, Variant16 init/coercion,
+// From-scratch 16-bit OLE Automation: BSTR16 string pool, Variant16 init/coercion,
 // and SafeArray16 descriptor/lock helpers.
 
 const std = @import("std");

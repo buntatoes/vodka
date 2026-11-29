@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE shcore.dll (x86_64, i386, aarch64).
-// Clean-room Shell Scaling / DPI Awareness, Streams, CommandLineToArgvW,
+// From-scratch Shell Scaling / DPI Awareness, Streams, CommandLineToArgvW,
 // AppUserModelID, and SH Registry helpers backed by shell_core.zig.
 
 const std = @import("std");

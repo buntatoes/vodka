@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Volume Mount Manager driver (mountmgr.sys).
+// Vodka from-scratch Windows Volume Mount Manager driver (mountmgr.sys).
 // Maintains a live mount-point registry pre-seeded with C: -> \Device\HarddiskVolume1
 // and Z: -> \Device\VodkaUnixRoot and dispatches MountMgr IOCTLs.
 

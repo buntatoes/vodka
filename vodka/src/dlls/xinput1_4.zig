@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE xinput1_4.dll (x86_64, i386, aarch64).
-// Clean-room 4-slot XInput 1.4 controller state, vibration, capabilities,
+// From-scratch 4-slot XInput 1.4 controller state, vibration, capabilities,
 // battery info, keystroke, and audio device GUIDs.
 
 const std = @import("std");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE shlwapi.dll (x86_64, i386, aarch64).
-// Clean-room Shell Lightweight Utility API: complete Path, String, URL,
+// From-scratch Shell Lightweight Utility API: complete Path, String, URL,
 // HashData, SHCreateMemStream, SH Registry, AssocQueryString, and
 // wvnsprintf/wnsprintf helpers backed by shell_core.zig.
 

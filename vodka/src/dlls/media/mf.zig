@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mf.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation Pipeline: MediaSession, SourceResolver, Topology,
+// From-scratch Media Foundation Pipeline: MediaSession, SourceResolver, Topology,
 // PresentationClock, AudioRenderer activation, and MFGetService.
 
 const std = @import("std");

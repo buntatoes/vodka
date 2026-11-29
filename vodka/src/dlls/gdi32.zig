@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE gdi32.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// Full clean-room GDI32 device contexts, stock/GDI objects, software DIB rasterizer,
+// Full from-scratch GDI32 device contexts, stock/GDI objects, software DIB rasterizer,
 // BitBlt/StretchBlt/PatBlt, primitives, text metrics/rendering, regions, and OpenGL PFD
 // wired to win/win_core.zig.
 

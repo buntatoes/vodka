@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Vodka native Windows PE audioses.dll (WASAPI Audio Session COM Server).
+// From-scratch Vodka native Windows PE audioses.dll (WASAPI Audio Session COM Server).
 
 const std = @import("std");
 const builtin = @import("builtin");

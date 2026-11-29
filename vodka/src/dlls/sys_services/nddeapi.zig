@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE nddeapi.dll (x86_64, i386, aarch64).
-// Clean-room Network DDE Share Management API.
+// From-scratch Network DDE Share Management API.
 
 const std = @import("std");
 const builtin = @import("builtin");

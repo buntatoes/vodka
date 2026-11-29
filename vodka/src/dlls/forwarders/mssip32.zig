@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE mssip32.dll — Subject Interface Package (SIP) registry & signing API.
+// From-scratch Windows PE mssip32.dll — Subject Interface Package (SIP) registry & signing API.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE browseui.dll (x86_64, i386, aarch64).
-// Clean-room Shell Browser UI COM server (AutoComplete).
+// From-scratch Shell Browser UI COM server (AutoComplete).
 
 const std = @import("std");
 const builtin = @import("builtin");

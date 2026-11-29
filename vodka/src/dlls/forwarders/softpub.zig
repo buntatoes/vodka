@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE softpub.dll — Authenticode WinVerifyTrust policy provider.
+// From-scratch Windows PE softpub.dll — Authenticode WinVerifyTrust policy provider.
 
 const std = @import("std");
 const builtin = @import("builtin");

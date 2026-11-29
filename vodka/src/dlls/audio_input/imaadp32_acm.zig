@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE imaadp32.acm (x86_64, i386, aarch64).
-// Clean-room IMA-ADPCM 4-bit ACM codec installable driver.
+// From-scratch IMA-ADPCM 4-bit ACM codec installable driver.
 
 const std = @import("std");
 const builtin = @import("builtin");

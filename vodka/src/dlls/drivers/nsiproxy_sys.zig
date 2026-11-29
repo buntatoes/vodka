@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Windows Network Store Interface Proxy driver (nsiproxy.sys).
+// Vodka from-scratch Windows Network Store Interface Proxy driver (nsiproxy.sys).
 // Serves NSI MIB tables for loopback (127.0.0.1) and primary Ethernet (10.0.2.15),
 // including interface records, unicast IPv4 addresses, and IPv4 route tables.
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE combase.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room COM apartment/lifetime, class registry, marshaling, IMalloc,
+// From-scratch COM apartment/lifetime, class registry, marshaling, IMalloc,
 // in-memory IStream, PROPVARIANT, and WinRT HSTRING/Ro* runtime backed by com_core.zig.
 
 const std = @import("std");

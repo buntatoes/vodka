@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room Spatial Audio, DSP & XACT Core Engine (xaudio_core.zig).
+// Vodka from-scratch Spatial Audio, DSP & XACT Core Engine (xaudio_core.zig).
 // Implements:
 //   - XAudio2 (2.0-2.9): COM vtables (IXAudio2, MasteringVoice, SubmixVoice,
 //     SourceVoice, VoiceCallback), multi-voice PCM float32/int16/int24/uint8

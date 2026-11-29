@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE msports.dll (COM/LPT Port Database).
+// From-scratch native Windows PE msports.dll (COM/LPT Port Database).
 
 const std = @import("std");
 const builtin = @import("builtin");

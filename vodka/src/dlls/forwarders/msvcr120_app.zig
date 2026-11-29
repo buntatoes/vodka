@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room native Windows PE msvcr120_app.dll (C12 AppContainer CRT).
+// From-scratch native Windows PE msvcr120_app.dll (C12 AppContainer CRT).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka WinRT, UWP, Text Services, GameInput, HRTF APO,
+// Unified from-scratch Vodka WinRT, UWP, Text Services, GameInput, HRTF APO,
 // CoreMessaging, BCP-47, NInput, and UI Automation Core Engine (winrt_core.zig).
 // Portable across x86_64-windows, i386-windows, aarch64-windows, and host zig test
 // with link_libc = false and zero 64-bit atomics.
@@ -346,7 +346,7 @@ pub const CLSID_DirectManipulationManager = Guid{
 };
 
 // ============================================================================
-// 1. Clean-Room HSTRING Pool (binary-compatible with combase.dll HSTRING)
+// 1. From-Scratch HSTRING Pool (binary-compatible with combase.dll HSTRING)
 // ============================================================================
 
 pub const HSTRING_HEADER = extern struct {
@@ -673,7 +673,7 @@ pub fn windowsDeleteStringBuffer(buffer_handle: ?*anyopaque) i32 {
 }
 
 // ============================================================================
-// 2. Clean-Room WinRT IInspectable / IActivationFactory Engine
+// 2. From-Scratch WinRT IInspectable / IActivationFactory Engine
 // ============================================================================
 
 pub const TrustLevel = i32;
@@ -873,7 +873,7 @@ fn startsWithIgnoreCaseAscii(haystack: []const u8, prefix: []const u8) bool {
     return haystack.len == prefix.len or haystack[prefix.len] == '.' or prefix[prefix.len - 1] == '.';
 }
 
-/// Generic clean-room WinRT DllGetActivationFactory router matching one or more
+/// Generic from-scratch WinRT DllGetActivationFactory router matching one or more
 /// namespace prefixes (e.g., `"Windows.Gaming.Input"`).
 pub fn dllGetActivationFactoryForNamespaces(
     prefixes: []const []const u8,
@@ -1142,7 +1142,7 @@ pub fn roIsApiContractMajorVersionPresent(contract_name: ?[*:0]const u16, major:
     return roIsApiContractPresent(contract_name, major, 0, present);
 }
 
-// IMetaDataDispenserEx clean-room COM object for rometadata.dll
+// IMetaDataDispenserEx from-scratch COM object for rometadata.dll
 pub const IMetaDataDispenserExVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, ?*const Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,

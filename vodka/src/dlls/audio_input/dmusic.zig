@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dmusic.dll (x86_64, i386, aarch64).
-// Clean-room DirectMusic 8 COM server exposing IDirectMusic8, ports, and clocks.
+// From-scratch DirectMusic 8 COM server exposing IDirectMusic8, ports, and clocks.
 
 const std = @import("std");
 const builtin = @import("builtin");

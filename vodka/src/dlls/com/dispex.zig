@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dispex.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room IDispatchEx dynamic scripting COM proxy/server backed by com_core.zig.
+// From-scratch IDispatchEx dynamic scripting COM proxy/server backed by com_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

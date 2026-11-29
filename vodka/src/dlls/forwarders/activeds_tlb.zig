@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Active Directory TypeLib DLL (activeds.tlb) for Vodka.
+// From-scratch Active Directory TypeLib DLL (activeds.tlb) for Vodka.
 // Embeds a valid binary MSFT (0x5446534D) TypeLib header, segment directory,
 // LIBID_ActiveDs GUID table, and library name table.
 

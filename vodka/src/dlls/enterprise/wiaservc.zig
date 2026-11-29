@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE wiaservc.dll (x86_64, i386, aarch64).
-// Clean-room Windows Image Acquisition (WIA) Service entry point.
+// From-scratch Windows Image Acquisition (WIA) Service entry point.
 
 const std = @import("std");
 const builtin = @import("builtin");

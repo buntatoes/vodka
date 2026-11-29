@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE inkobj.dll (x86_64, i386, aarch64).
-// Clean-room Tablet PC InkCollector / InkDisp COM server.
+// From-scratch Tablet PC InkCollector / InkDisp COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");

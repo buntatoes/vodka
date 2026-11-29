@@ -208,7 +208,7 @@ pub const FmtArg = union(enum) {
     ptr: usize,
 };
 
-/// Clean-room C-compatible printf-style formatter supporting %d/%i/%u/%x/%X/%s/%c/%p/%%,
+/// From-scratch C-compatible printf-style formatter supporting %d/%i/%u/%x/%X/%s/%c/%p/%%,
 /// width specifiers, and zero-padding.
 pub fn formatSlice(dst: []u8, fmt: []const u8, args: []const FmtArg) usize {
     var out_pos: usize = 0;

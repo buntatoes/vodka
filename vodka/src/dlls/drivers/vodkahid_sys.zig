@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room HID Minidriver (vodkahid.sys).
+// Vodka from-scratch HID Minidriver (vodkahid.sys).
 // Provides handle-addressed HID minidriver instances with independent input,
 // output, and feature report buffers.
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE iccvid.dll (x86_64, i386, aarch64).
-// Clean-room Cinepak (CVID) Installable Video Codec DriverProc & frame header parser.
+// From-scratch Cinepak (CVID) Installable Video Codec DriverProc & frame header parser.
 
 const std = @import("std");
 const builtin = @import("builtin");

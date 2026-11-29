@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE riched32.dll (RichEdit 1.0 compatibility layer).
-// Clean-room DllGetVersion and RichEdit 1.0 text services entry points.
+// From-scratch DllGetVersion and RichEdit 1.0 text services entry points.
 
 const std = @import("std");
 const builtin = @import("builtin");

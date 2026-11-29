@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room USB Virtual Host Controller Driver (vodkausb.sys).
+// Vodka from-scratch USB Virtual Host Controller Driver (vodkausb.sys).
 // Exposes virtual USB 2.0 root-hub ports, device enumeration, URB control/data
 // dispatch, and port reset handling.
 

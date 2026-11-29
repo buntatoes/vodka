@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE cryptsp.dll (x86_64, i386, aarch64).
-// Clean-room CryptoAPI Service Provider dispatcher backed by crypto_core.zig.
+// From-scratch CryptoAPI Service Provider dispatcher backed by crypto_core.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Enterprise Engine (enterprise_core.zig):
+// Unified from-scratch Vodka Enterprise Engine (enterprise_core.zig):
 //   - ODBC 3.8 Driver Manager & Installer (odbc32, odbccp32)
 //   - OLEDB / ADO / InfoSoft COM Servers (oledb32, msado15, msdaps, msdasql, infosoft)
 //   - Active Directory / NTDS / MAPI / CDO (activeds, adsldp, dsquery, dsuiext, ntdsapi, objsel, mapi32, vodkamapi, cdosys)
@@ -365,7 +365,7 @@ const OdbcDriverDesc = struct {
 };
 
 const g_builtin_odbc_drivers = [_]OdbcDriverDesc{
-    .{ .name = "Vodka ODBC Driver", .attrs = "Description=Vodka Clean-Room ODBC 3.8 Driver" },
+    .{ .name = "Vodka ODBC Driver", .attrs = "Description=Vodka From-Scratch ODBC 3.8 Driver" },
     .{ .name = "SQL Server", .attrs = "Description=Vodka SQL Server Wire Driver" },
     .{ .name = "SQLite3 ODBC Driver", .attrs = "Description=Vodka SQLite3 Driver" },
 };
@@ -1380,7 +1380,7 @@ fn genericDispatchQI(self: *anyopaque, riid: ?*const Guid, ppv: *?*anyopaque) ca
         ppv.* = self;
         return S_OK;
     }
-    // Accept interface query for clean-room COM servers that expose dual interfaces
+    // Accept interface query for from-scratch COM servers that expose dual interfaces
     ppv.* = self;
     return S_OK;
 }

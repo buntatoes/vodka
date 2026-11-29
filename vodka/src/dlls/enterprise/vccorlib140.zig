@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE vccorlib140.dll (x86_64, i386, aarch64).
-// Clean-room Visual C++ C++/CX WinRT Platform runtime helpers.
+// From-scratch Visual C++ C++/CX WinRT Platform runtime helpers.
 
 const std = @import("std");
 const builtin = @import("builtin");

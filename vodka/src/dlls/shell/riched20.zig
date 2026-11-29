@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE riched20.dll (RichEdit 2.0/3.0).
-// Clean-room ITextServices COM object, GUID exports, class registration,
+// From-scratch ITextServices COM object, GUID exports, class registration,
 // and ANSI window procedures backed by shell_core.zig.
 
 const std = @import("std");

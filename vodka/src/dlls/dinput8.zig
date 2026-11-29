@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dinput8.dll (x86_64, i386, aarch64).
-// Clean-room DirectInput 8 COM server exposing IDirectInput8A/W and
+// From-scratch DirectInput 8 COM server exposing IDirectInput8A/W and
 // IDirectInputDevice8A/W with keyboard, mouse, and gamepad state polling.
 
 const std = @import("std");

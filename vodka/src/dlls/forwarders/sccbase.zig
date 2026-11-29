@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Windows PE sccbase.dll — Infineon SICRYPT Base Smart Card CSP.
+// From-scratch Windows PE sccbase.dll — Infineon SICRYPT Base Smart Card CSP.
 
 const std = @import("std");
 const builtin = @import("builtin");

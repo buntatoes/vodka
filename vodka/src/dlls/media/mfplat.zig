@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE mfplat.dll (x86_64, i386, aarch64).
-// Clean-room Media Foundation Platform: lifecycle, work queues, attributes, media types,
+// From-scratch Media Foundation Platform: lifecycle, work queues, attributes, media types,
 // slab-backed media buffers, samples, async results, event queues, and MFT registry.
 
 const std = @import("std");

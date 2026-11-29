@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE inetcpl.cpl (x86_64, i386, aarch64).
-// Clean-room Internet Properties Control Panel Applet.
+// From-scratch Internet Properties Control Panel Applet.
 
 const std = @import("std");
 const builtin = @import("builtin");

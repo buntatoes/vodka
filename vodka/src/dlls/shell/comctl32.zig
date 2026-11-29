@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE comctl32.dll (x86_64, i386, aarch64).
-// Clean-room Common Controls: ImageList, DSA, DPA, Window Subclassing,
+// From-scratch Common Controls: ImageList, DSA, DPA, Window Subclassing,
 // TaskDialog, PropertySheet, Toolbar/Status/UpDown, Icons, DrawShadowText,
 // and FlatSB backed by shell_core.zig.
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msacm32.drv (x86_64, i386, aarch64).
-// Clean-room ACM Wave Mapper installable driver (DriverProc, widMessage, wodMessage).
+// From-scratch ACM Wave Mapper installable driver (DriverProc, widMessage, wodMessage).
 
 const std = @import("std");
 const builtin = @import("builtin");

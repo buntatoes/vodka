@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room msvcp140_atomic_wait.dll — MSVC C++20 atomic wait/notify,
+// Vodka from-scratch msvcp140_atomic_wait.dll — MSVC C++20 atomic wait/notify,
 // shared_mutex instance pools, parallel algorithms threadpool, and chrono TZDB.
 
 const std = @import("std");

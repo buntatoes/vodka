@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE inetmib1.dll (x86_64, i386, aarch64).
-// Clean-room Internet MIB-II SNMP Extension Agent DLL.
+// From-scratch Internet MIB-II SNMP Extension Agent DLL.
 
 const std = @import("std");
 const builtin = @import("builtin");

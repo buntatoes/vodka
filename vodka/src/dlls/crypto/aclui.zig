@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE aclui.dll (x86_64, i386, aarch64).
-// Clean-room Access Control List UI (CreateSecurityPage, EditSecurity, IID_ISecurityInformation).
+// From-scratch Access Control List UI (CreateSecurityPage, EditSecurity, IID_ISecurityInformation).
 
 const std = @import("std");
 const builtin = @import("builtin");

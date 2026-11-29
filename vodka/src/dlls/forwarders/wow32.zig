@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Win16-on-Win32 Thunk Layer (wow32.dll) for Vodka.
+// From-scratch Win16-on-Win32 Thunk Layer (wow32.dll) for Vodka.
 // Implements bidirectional 16<->32 handle mapping, segmented 16:16 global memory
 // blocks, VDM pointer translation, and callback/yield thunks.
 

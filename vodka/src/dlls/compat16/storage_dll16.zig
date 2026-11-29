@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE storage.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit OLE Structured Storage (IStorage16 / IStream16).
+// From-scratch 16-bit OLE Structured Storage (IStorage16 / IStream16).
 
 const std = @import("std");
 const builtin = @import("builtin");

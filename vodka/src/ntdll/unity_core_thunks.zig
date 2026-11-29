@@ -896,8 +896,14 @@ pub fn thunkGetFileAttributesExW(
 
     var st: Statx = std.mem.zeroes(Statx);
     if (statx(AT_FDCWD, posix.ptr, 0, STATX_BASIC_STATS, &st) != 0) {
+        if (std.c.getenv("VODKA_TRACE_API") != null) {
+            std.debug.print("vodka-api: GetFileAttributesExW(\"{s}\") -> 0\n", .{posix});
+        }
         os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
         return 0;
+    }
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetFileAttributesExW(\"{s}\") -> 1 (sz={d})\n", .{ posix, st.stx_size });
     }
     out.* = .{
         .dwFileAttributes = statxToWinAttributes(&st),
@@ -939,6 +945,9 @@ pub fn thunkGetFileInformationByHandle(hFile: usize, out_info: ?*ByHandleFileInf
     if (statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &st) != 0) {
         os_thunks.thunkSetLastError(ERROR_INVALID_HANDLE);
         return 0;
+    }
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetFileInformationByHandle(0x{x}) -> sz={d}\n", .{ hFile, st.stx_size });
     }
     out.* = .{
         .dwFileAttributes = statxToWinAttributes(&st),
@@ -1147,6 +1156,9 @@ pub fn thunkGetCurrentDirectoryW(cap: u32, buf: ?[*]u16) callconv(win64_cc) u32 
     const cwd = std.mem.span(@as([*:0]const u8, @ptrCast(&cwd_buf)));
     const win_path = path_mod.posixToWin32Alloc(std.heap.c_allocator, cwd, null) catch return 0;
     defer std.heap.c_allocator.free(win_path);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetCurrentDirectoryW(cap={d}) -> \"{s}\"\n", .{ cap, win_path });
+    }
 
     const needed = measureUtf8AsUtf16(win_path);
     if (buf == null or cap <= needed) return @intCast(needed + 1);
@@ -1235,6 +1247,9 @@ pub fn thunkGetFullPathNameW(
 
     const canonical = canonicalizeWinPathUtf8Alloc(allocator, combined) catch return 0;
     defer allocator.free(canonical);
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetFullPathNameW(\"{s}\") -> \"{s}\"\n", .{ raw_utf8, canonical });
+    }
 
     const needed = measureUtf8AsUtf16(canonical);
     if (buf == null or cap <= needed) return @intCast(needed + 1);
@@ -2359,6 +2374,58 @@ pub fn thunkEnumSystemLocalesW(cb_opt: ?LocaleEnumProcW, _: u32) callconv(win64_
     return 1;
 }
 
+const LocaleEnumProcEx = *const fn ([*:0]const u16, u32, isize) callconv(win64_cc) i32;
+pub fn thunkEnumSystemLocalesEx(cb_opt: ?LocaleEnumProcEx, _: u32, lparam: isize, _: ?*anyopaque) callconv(win64_cc) i32 {
+    if (cb_opt) |cb| {
+        const en_us = [_:0]u16{ 'e', 'n', '-', 'U', 'S' };
+        _ = cb(&en_us, 1, lparam);
+    }
+    return 1;
+}
+
+pub fn thunkIsValidLocaleName(locale_opt: ?[*:0]const u16) callconv(win64_cc) i32 {
+    const loc = locale_opt orelse return 1;
+    if (loc[0] == 0) return 1; // invariant locale ""
+    return 1;
+}
+
+pub fn thunkLCIDToLocaleName(_: u32, out_opt: ?[*]u16, cch: i32, _: u32) callconv(win64_cc) i32 {
+    const name = "en-US";
+    const needed: i32 = name.len + 1;
+    if (cch == 0 or out_opt == null) return needed;
+    if (cch < needed) return 0;
+    for (name, 0..) |c, i| out_opt.?[i] = c;
+    out_opt.?[name.len] = 0;
+    return needed;
+}
+
+pub fn thunkLocaleNameToLCID(_: ?[*:0]const u16, _: u32) callconv(win64_cc) u32 {
+    return 0x0409;
+}
+
+pub fn thunkGetDateFormatEx(
+    _: ?[*:0]const u16,
+    flags: u32,
+    st: ?*const SystemTime,
+    fmt: ?[*:0]const u16,
+    out_buf: ?[*]u16,
+    cch: i32,
+    _: ?[*:0]const u16,
+) callconv(win64_cc) i32 {
+    return thunkGetDateFormatW(0x0409, flags, st, fmt, out_buf, cch);
+}
+
+pub fn thunkGetTimeFormatEx(
+    _: ?[*:0]const u16,
+    flags: u32,
+    st: ?*const SystemTime,
+    fmt: ?[*:0]const u16,
+    out_buf: ?[*]u16,
+    cch: i32,
+) callconv(win64_cc) i32 {
+    return thunkGetTimeFormatW(0x0409, flags, st, fmt, out_buf, cch);
+}
+
 // ============================================================================
 // Part 9: Kernel32 — System/CPU/Process/Thread/Console/Debug/Version/Toolhelp
 // ============================================================================
@@ -2418,6 +2485,9 @@ pub fn thunkGetLogicalProcessorInformationEx(
     buf_opt: ?[*]u8,
     ret_len_opt: ?*u32,
 ) callconv(win64_cc) i32 {
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetLogicalProcessorInformationEx(rel={d}, buf={s})\n", .{ rel_type, if (buf_opt != null) "ptr" else "null" });
+    }
     const ret_len = ret_len_opt orelse return 0;
     const ncpu = onlineCpuCount();
     const all_mask: usize = if (ncpu >= 64) std.math.maxInt(usize) else (@as(usize, 1) << @intCast(ncpu)) - 1;
@@ -2629,13 +2699,35 @@ pub fn thunkResumeThread(_: usize) callconv(win64_cc) u32 {
 pub fn thunkSetThreadAffinityMask(_: usize, mask: usize) callconv(win64_cc) usize {
     return if (mask != 0) mask else 1;
 }
-pub fn thunkGetThreadContext(_: usize, ctx_opt: ?*seh.Context64) callconv(win64_cc) i32 {
+pub fn thunkGetThreadContext(h_thread: usize, ctx_opt: ?*seh.Context64) callconv(win64_cc) i32 {
     const ctx = ctx_opt orelse return 0;
     const flags = ctx.ContextFlags;
     ctx.* = .{};
     ctx.ContextFlags = flags;
     ctx.Rip = @returnAddress();
+    var local_anchor: usize = 0;
+    if (os_thunks.getThreadStackTop(h_thread)) |top| {
+        ctx.Rsp = if (top > 0x1000) top - 0x1000 else top;
+    } else {
+        ctx.Rsp = @intFromPtr(&local_anchor);
+    }
     return 1;
+}
+
+pub fn thunkFindResourceW(_: usize, _: ?*const anyopaque, _: ?*const anyopaque) callconv(win64_cc) usize {
+    return 0;
+}
+pub fn thunkLoadResource(_: usize, _: usize) callconv(win64_cc) usize {
+    return 0;
+}
+pub fn thunkLockResource(_: usize) callconv(win64_cc) ?*anyopaque {
+    return null;
+}
+pub fn thunkSizeofResource(_: usize, _: usize) callconv(win64_cc) u32 {
+    return 0;
+}
+pub fn thunkEnumResourceNamesW(_: usize, _: ?*const anyopaque, _: ?*const anyopaque, _: isize) callconv(win64_cc) i32 {
+    return 0;
 }
 pub fn thunkGetThreadDescription(_: usize, out_desc: ?*?[*:0]u16) callconv(win64_cc) i32 {
     const out = out_desc orelse return E_INVALIDARG;
@@ -2653,7 +2745,14 @@ pub fn thunkDebugBreak() callconv(win64_cc) void {}
 pub fn thunkUnhandledExceptionFilter(_: ?*anyopaque) callconv(win64_cc) i32 {
     return 0; // EXCEPTION_CONTINUE_SEARCH
 }
-pub fn thunkRtlUnwind(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(win64_cc) void {}
+pub fn thunkRtlUnwind(target_frame: ?*anyopaque, target_ip: ?*anyopaque, exc_rec: ?*anyopaque, ret_val: ?*anyopaque) callconv(win64_cc) void {
+    seh.thunkRtlUnwind(
+        if (target_frame) |p| @intFromPtr(p) else 0,
+        if (target_ip) |p| @intFromPtr(p) else 0,
+        if (exc_rec) |p| @ptrCast(@alignCast(p)) else null,
+        if (ret_val) |p| @intFromPtr(p) else 0,
+    );
+}
 
 pub fn thunkRtlCaptureStackBackTrace(
     frames_to_skip: u32,
@@ -3083,6 +3182,43 @@ pub fn thunkGetTokenInformation(
             std.mem.writeInt(u32, bytes[0..4], 0, .little);
             return 1;
         },
+        25 => { // TokenIntegrityLevel (TOKEN_MANDATORY_LABEL: Medium Integrity 0x2000)
+            rl.* = @sizeOf(TokenUserLayout);
+            if (info_buf == null or buf_len < @sizeOf(TokenUserLayout)) {
+                os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            const bytes: [*]u8 = @ptrCast(info_buf.?);
+            var layout = TokenUserLayout{
+                .Sid = @ptrCast(bytes + @offsetOf(TokenUserLayout, "InlineSid")),
+                .Attributes = 0x00000060, // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+                ._pad = 0,
+                .InlineSid = .{
+                    .Revision = 1,
+                    .SubAuthorityCount = 1,
+                    .IdentifierAuthority = .{ 0, 0, 0, 0, 0, 16 }, // SECURITY_MANDATORY_LABEL_AUTHORITY
+                    .SubAuthority = .{ 0x2000, 0 }, // SECURITY_MANDATORY_MEDIUM_RID
+                },
+            };
+            @memcpy(bytes[0..@sizeOf(TokenUserLayout)], std.mem.asBytes(&layout));
+            return 1;
+        },
+        4, 5 => { // TokenOwner / TokenPrimaryGroup
+            rl.* = @sizeOf(TokenUserLayout);
+            if (info_buf == null or buf_len < @sizeOf(TokenUserLayout)) {
+                os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            const bytes: [*]u8 = @ptrCast(info_buf.?);
+            var layout = TokenUserLayout{
+                .Sid = @ptrCast(bytes + @offsetOf(TokenUserLayout, "InlineSid")),
+                .Attributes = 0,
+                ._pad = 0,
+                .InlineSid = .{},
+            };
+            @memcpy(bytes[0..@sizeOf(TokenUserLayout)], std.mem.asBytes(&layout));
+            return 1;
+        },
         else => {
             rl.* = 4;
             if (info_buf != null and buf_len >= 4) {
@@ -3117,11 +3253,328 @@ pub fn thunkRoInitialize(_: u32) callconv(win64_cc) i32 {
     return S_OK;
 }
 pub fn thunkRoUninitialize() callconv(win64_cc) void {}
-pub fn thunkRoActivateInstance(_: ?*anyopaque, instance: ?*?*anyopaque) callconv(win64_cc) i32 {
+fn hstringToUtf8Buf(hs_opt: ?*anyopaque, out: []u8) []const u8 {
+    const hs = hs_opt orelse return "<null>";
+    const hdr: *const HStringHeader = @ptrCast(@alignCast(hs));
+    const ptr = hdr.buffer orelse return "<empty>";
+    const n = @min(@as(usize, hdr.length), out.len);
+    for (0..n) |i| {
+        out[i] = if (ptr[i] < 128) @intCast(ptr[i]) else '?';
+    }
+    return out[0..n];
+}
+
+const WinRtColor = extern struct {
+    a: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+};
+
+const WinRtObject = extern struct {
+    vtbl: *const anyopaque,
+};
+
+fn winrtAddRef(_: *anyopaque) callconv(win64_cc) u32 {
+    return 2;
+}
+fn winrtRelease(_: *anyopaque) callconv(win64_cc) u32 {
+    return 1;
+}
+fn winrtGetIids(_: *anyopaque, count: ?*u32, iids: ?*?*anyopaque) callconv(win64_cc) i32 {
+    if (count) |c| c.* = 0;
+    if (iids) |p| p.* = null;
+    return S_OK;
+}
+fn winrtGetRuntimeClassName(_: *anyopaque, out_name: ?*?*anyopaque) callconv(win64_cc) i32 {
+    if (out_name) |p| p.* = null;
+    return S_OK;
+}
+fn winrtGetTrustLevel(_: *anyopaque, out_level: ?*i32) callconv(win64_cc) i32 {
+    if (out_level) |p| p.* = 0;
+    return S_OK;
+}
+
+// Windows.System.DispatcherQueue -> IDispatcherQueueStatics
+const DispatcherQueueStaticsVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const desktop_thunks.Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetIids: *const fn (*anyopaque, ?*u32, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetRuntimeClassName: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetTrustLevel: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+    GetForCurrentThread: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+};
+
+fn dqStaticsQI(self: *anyopaque, _: ?*const desktop_thunks.Guid, out_obj: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_obj orelse return E_INVALIDARG;
+    out.* = self;
+    return S_OK;
+}
+fn dqStaticsGetForCurrentThread(_: *anyopaque, out_dq: ?*?*anyopaque) callconv(win64_cc) i32 {
+    if (out_dq) |p| p.* = null;
+    return S_OK;
+}
+
+const g_dq_statics_vtbl = DispatcherQueueStaticsVtbl{
+    .QueryInterface = &dqStaticsQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .GetForCurrentThread = &dqStaticsGetForCurrentThread,
+};
+var g_dq_statics_obj = WinRtObject{ .vtbl = &g_dq_statics_vtbl };
+
+// Windows.UI.ViewManagement.UISettings -> IUISettings3 / IActivationFactory
+const UISettings3Vtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const desktop_thunks.Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetIids: *const fn (*anyopaque, ?*u32, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetRuntimeClassName: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetTrustLevel: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+    GetColorValue: *const fn (*anyopaque, i32, ?*WinRtColor) callconv(win64_cc) i32,
+    add_ColorValuesChanged: *const fn (*anyopaque, ?*anyopaque, ?*i64) callconv(win64_cc) i32,
+    remove_ColorValuesChanged: *const fn (*anyopaque, i64) callconv(win64_cc) i32,
+};
+
+const UISettings2Vtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const desktop_thunks.Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetIids: *const fn (*anyopaque, ?*u32, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetRuntimeClassName: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetTrustLevel: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+    get_TextScaleFactor: *const fn (*anyopaque, ?*f64) callconv(win64_cc) i32,
+    add_TextScaleFactorChanged: *const fn (*anyopaque, ?*anyopaque, ?*i64) callconv(win64_cc) i32,
+    remove_TextScaleFactorChanged: *const fn (*anyopaque, i64) callconv(win64_cc) i32,
+};
+
+const UISettings4Vtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const desktop_thunks.Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetIids: *const fn (*anyopaque, ?*u32, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetRuntimeClassName: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetTrustLevel: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+    get_AdvancedEffectsEnabled: *const fn (*anyopaque, ?*u8) callconv(win64_cc) i32,
+    add_AdvancedEffectsEnabledChanged: *const fn (*anyopaque, ?*anyopaque, ?*i64) callconv(win64_cc) i32,
+    remove_AdvancedEffectsEnabledChanged: *const fn (*anyopaque, i64) callconv(win64_cc) i32,
+};
+
+fn uiSettingsGetTextScaleFactor(_: *anyopaque, out_scale: ?*f64) callconv(win64_cc) i32 {
+    if (out_scale) |s| s.* = 1.0;
+    return S_OK;
+}
+fn uiSettingsGetAdvancedEffects(_: *anyopaque, out_en: ?*u8) callconv(win64_cc) i32 {
+    if (out_en) |e| e.* = 1;
+    return S_OK;
+}
+
+const g_uisettings2_vtbl = UISettings2Vtbl{
+    .QueryInterface = &uiSettingsQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .get_TextScaleFactor = &uiSettingsGetTextScaleFactor,
+    .add_TextScaleFactorChanged = &uiSettingsAddColorChanged,
+    .remove_TextScaleFactorChanged = &uiSettingsRemoveColorChanged,
+};
+var g_uisettings2_obj = WinRtObject{ .vtbl = &g_uisettings2_vtbl };
+
+const g_uisettings4_vtbl = UISettings4Vtbl{
+    .QueryInterface = &uiSettingsQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .get_AdvancedEffectsEnabled = &uiSettingsGetAdvancedEffects,
+    .add_AdvancedEffectsEnabledChanged = &uiSettingsAddColorChanged,
+    .remove_AdvancedEffectsEnabledChanged = &uiSettingsRemoveColorChanged,
+};
+var g_uisettings4_obj = WinRtObject{ .vtbl = &g_uisettings4_vtbl };
+
+fn uiSettingsQI(self: *anyopaque, riid_opt: ?*const desktop_thunks.Guid, out_obj: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_obj orelse return E_INVALIDARG;
+    if (riid_opt) |riid| {
+        if (riid.data1 == 0xBAD82401) {
+            out.* = &g_uisettings2_obj;
+            return S_OK;
+        }
+        if (riid.data1 == 0x03021BE4) {
+            out.* = &g_uisettings3_obj;
+            return S_OK;
+        }
+        if (riid.data1 == 0x52BB3002) {
+            out.* = &g_uisettings4_obj;
+            return S_OK;
+        }
+    }
+    out.* = self;
+    return S_OK;
+}
+fn uiSettingsGetColorValue(_: *anyopaque, desired: i32, out_color: ?*WinRtColor) callconv(win64_cc) i32 {
+    const c = out_color orelse return E_INVALIDARG;
+    c.* = switch (desired) {
+        0 => .{ .a = 255, .r = 32, .g = 32, .b = 32 }, // Background (dark)
+        1 => .{ .a = 255, .r = 255, .g = 255, .b = 255 }, // Foreground
+        5 => .{ .a = 255, .r = 0, .g = 120, .b = 215 }, // Accent
+        else => .{ .a = 255, .r = 64, .g = 156, .b = 255 },
+    };
+    return S_OK;
+}
+fn uiSettingsAddColorChanged(_: *anyopaque, _: ?*anyopaque, token: ?*i64) callconv(win64_cc) i32 {
+    if (token) |t| t.* = 1;
+    return S_OK;
+}
+fn uiSettingsRemoveColorChanged(_: *anyopaque, _: i64) callconv(win64_cc) i32 {
+    return S_OK;
+}
+
+const g_uisettings3_vtbl = UISettings3Vtbl{
+    .QueryInterface = &uiSettingsQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .GetColorValue = &uiSettingsGetColorValue,
+    .add_ColorValuesChanged = &uiSettingsAddColorChanged,
+    .remove_ColorValuesChanged = &uiSettingsRemoveColorChanged,
+};
+var g_uisettings3_obj = WinRtObject{ .vtbl = &g_uisettings3_vtbl };
+
+const ActivationFactoryVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const desktop_thunks.Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetIids: *const fn (*anyopaque, ?*u32, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetRuntimeClassName: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetTrustLevel: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+    ActivateInstance: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+};
+
+fn uiSettingsFactoryQI(self: *anyopaque, _: ?*const desktop_thunks.Guid, out_obj: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_obj orelse return E_INVALIDARG;
+    out.* = self;
+    return S_OK;
+}
+fn uiSettingsFactoryActivate(_: *anyopaque, out_inst: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_inst orelse return E_INVALIDARG;
+    out.* = &g_uisettings3_obj;
+    return S_OK;
+}
+
+const g_uisettings_factory_vtbl = ActivationFactoryVtbl{
+    .QueryInterface = &uiSettingsFactoryQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .ActivateInstance = &uiSettingsFactoryActivate,
+};
+var g_uisettings_factory_obj = WinRtObject{ .vtbl = &g_uisettings_factory_vtbl };
+
+// Windows.UI.ViewManagement.AccessibilitySettings -> IAccessibilitySettings
+const AccessibilitySettingsVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const desktop_thunks.Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetIids: *const fn (*anyopaque, ?*u32, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetRuntimeClassName: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetTrustLevel: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+    get_HighContrast: *const fn (*anyopaque, ?*u8) callconv(win64_cc) i32,
+    get_HighContrastScheme: *const fn (*anyopaque, ?*?*anyopaque) callconv(win64_cc) i32,
+    add_HighContrastChanged: *const fn (*anyopaque, ?*anyopaque, ?*i64) callconv(win64_cc) i32,
+    remove_HighContrastChanged: *const fn (*anyopaque, i64) callconv(win64_cc) i32,
+};
+
+fn accSettingsQI(self: *anyopaque, _: ?*const desktop_thunks.Guid, out_obj: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_obj orelse return E_INVALIDARG;
+    out.* = self;
+    return S_OK;
+}
+fn accGetHighContrast(_: *anyopaque, out_hc: ?*u8) callconv(win64_cc) i32 {
+    if (out_hc) |p| p.* = 0;
+    return S_OK;
+}
+fn accGetHighContrastScheme(_: *anyopaque, out_scheme: ?*?*anyopaque) callconv(win64_cc) i32 {
+    if (out_scheme) |p| p.* = null;
+    return S_OK;
+}
+
+const g_acc_settings_vtbl = AccessibilitySettingsVtbl{
+    .QueryInterface = &accSettingsQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .get_HighContrast = &accGetHighContrast,
+    .get_HighContrastScheme = &accGetHighContrastScheme,
+    .add_HighContrastChanged = &uiSettingsAddColorChanged,
+    .remove_HighContrastChanged = &uiSettingsRemoveColorChanged,
+};
+var g_acc_settings_obj = WinRtObject{ .vtbl = &g_acc_settings_vtbl };
+
+fn accFactoryActivate(_: *anyopaque, out_inst: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_inst orelse return E_INVALIDARG;
+    out.* = &g_acc_settings_obj;
+    return S_OK;
+}
+const g_acc_factory_vtbl = ActivationFactoryVtbl{
+    .QueryInterface = &uiSettingsFactoryQI,
+    .AddRef = &winrtAddRef,
+    .Release = &winrtRelease,
+    .GetIids = &winrtGetIids,
+    .GetRuntimeClassName = &winrtGetRuntimeClassName,
+    .GetTrustLevel = &winrtGetTrustLevel,
+    .ActivateInstance = &accFactoryActivate,
+};
+var g_acc_factory_obj = WinRtObject{ .vtbl = &g_acc_factory_vtbl };
+
+pub fn thunkRoActivateInstance(cls_id: ?*anyopaque, instance: ?*?*anyopaque) callconv(win64_cc) i32 {
+    var b: [256]u8 = undefined;
+    const name = hstringToUtf8Buf(cls_id, &b);
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-winrt: RoActivateInstance(\"{s}\")\n", .{name});
+    }
+    if (std.mem.eql(u8, name, "Windows.UI.ViewManagement.UISettings")) {
+        if (instance) |p| p.* = &g_uisettings3_obj;
+        return S_OK;
+    }
+    if (std.mem.eql(u8, name, "Windows.UI.ViewManagement.AccessibilitySettings")) {
+        if (instance) |p| p.* = &g_acc_settings_obj;
+        return S_OK;
+    }
     if (instance) |p| p.* = null;
     return REGDB_E_CLASSNOTREG;
 }
-pub fn thunkRoGetActivationFactory(_: ?*anyopaque, _: ?*const anyopaque, factory: ?*?*anyopaque) callconv(win64_cc) i32 {
+pub fn thunkRoGetActivationFactory(cls_id: ?*anyopaque, riid: ?*const anyopaque, factory: ?*?*anyopaque) callconv(win64_cc) i32 {
+    var b: [256]u8 = undefined;
+    const name = hstringToUtf8Buf(cls_id, &b);
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        const g: u32 = if (riid) |p| @as(*const u32, @ptrCast(@alignCast(p))).* else 0;
+        std.debug.print("vodka-winrt: RoGetActivationFactory(\"{s}\", riid.d1=0x{x:0>8})\n", .{ name, g });
+    }
+    if (std.mem.eql(u8, name, "Windows.System.DispatcherQueue")) {
+        if (factory) |p| p.* = &g_dq_statics_obj;
+        return S_OK;
+    }
+    if (std.mem.eql(u8, name, "Windows.UI.ViewManagement.UISettings")) {
+        if (factory) |p| p.* = &g_uisettings_factory_obj;
+        return S_OK;
+    }
+    if (std.mem.eql(u8, name, "Windows.UI.ViewManagement.AccessibilitySettings")) {
+        if (factory) |p| p.* = &g_acc_factory_obj;
+        return S_OK;
+    }
     if (factory) |p| p.* = null;
     return REGDB_E_CLASSNOTREG;
 }
@@ -3305,6 +3758,9 @@ pub fn thunkExecuteOnExitTable(table_opt: ?*OnExitTable) callconv(win64_cc) c_in
 
 pub fn thunkInvalidParameterNoInfo() callconv(win64_cc) void {}
 pub fn thunkInvalidParameterNoInfoNoReturn() callconv(win64_cc) noreturn {
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-exit3: _invalid_parameter_noinfo_noreturn rip=0x{x}\n", .{@returnAddress()});
+    }
     _exit(3);
 }
 pub fn thunkSehFilterDll(_: u32, _: ?*anyopaque) callconv(win64_cc) c_int {
@@ -3315,6 +3771,13 @@ pub fn thunkIswspace(c: u16) callconv(win64_cc) c_int {
 }
 
 pub fn thunkCxxThrowException(exc_obj: ?*anyopaque, throw_info: ?*const anyopaque) callconv(win64_cc) noreturn {
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-exit3: _CxxThrowException(obj=0x{x}, info=0x{x}) rip=0x{x}\n", .{
+            if (exc_obj) |p| @intFromPtr(p) else 0,
+            if (throw_info) |p| @intFromPtr(p) else 0,
+            @returnAddress(),
+        });
+    }
     const params = [_]usize{
         0x19930520,
         if (exc_obj) |p| @intFromPtr(p) else 0,
@@ -3356,6 +3819,9 @@ pub fn thunkStdExceptionDestroy(data_opt: ?*StdExceptionData) callconv(win64_cc)
 }
 
 pub fn thunkStdTerminate() callconv(win64_cc) noreturn {
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-exit3: __std_terminate rip=0x{x}\n", .{@returnAddress()});
+    }
     _exit(3);
 }
 
@@ -3869,6 +4335,9 @@ pub fn thunkSHGetKnownFolderPath(
 ) callconv(win64_cc) i32 {
     const out = out_path orelse return E_INVALIDARG;
     const win_path = if (rfid) |g| knownFolderWinPath(g) else "C:\\users\\Public\\AppData\\LocalLow";
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: SHGetKnownFolderPath -> \"{s}\"\n", .{win_path});
+    }
 
     if (path_mod.win32ToPosixAlloc(std.heap.c_allocator, win_path, null)) |posix| {
         defer std.heap.c_allocator.free(posix);
@@ -4144,6 +4613,12 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "GetLocaleInfoEx", @intFromPtr(&thunkGetLocaleInfoEx) },
         .{ "GetLocaleInfoW", @intFromPtr(&thunkGetLocaleInfoW) },
         .{ "EnumSystemLocalesW", @intFromPtr(&thunkEnumSystemLocalesW) },
+        .{ "EnumSystemLocalesEx", @intFromPtr(&thunkEnumSystemLocalesEx) },
+        .{ "IsValidLocaleName", @intFromPtr(&thunkIsValidLocaleName) },
+        .{ "LCIDToLocaleName", @intFromPtr(&thunkLCIDToLocaleName) },
+        .{ "LocaleNameToLCID", @intFromPtr(&thunkLocaleNameToLCID) },
+        .{ "GetDateFormatEx", @intFromPtr(&thunkGetDateFormatEx) },
+        .{ "GetTimeFormatEx", @intFromPtr(&thunkGetTimeFormatEx) },
         // Kernel32 (system, CPU, console, process, debug, toolhelp, version)
         .{ "GetLogicalProcessorInformationEx", @intFromPtr(&thunkGetLogicalProcessorInformationEx) },
         .{ "GetStartupInfoA", @intFromPtr(&thunkGetStartupInfoA) },
@@ -4170,6 +4645,13 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "ResumeThread", @intFromPtr(&thunkResumeThread) },
         .{ "SetThreadAffinityMask", @intFromPtr(&thunkSetThreadAffinityMask) },
         .{ "GetThreadContext", @intFromPtr(&thunkGetThreadContext) },
+        .{ "FindResourceA", @intFromPtr(&thunkFindResourceW) },
+        .{ "FindResourceW", @intFromPtr(&thunkFindResourceW) },
+        .{ "LoadResource", @intFromPtr(&thunkLoadResource) },
+        .{ "LockResource", @intFromPtr(&thunkLockResource) },
+        .{ "SizeofResource", @intFromPtr(&thunkSizeofResource) },
+        .{ "EnumResourceNamesA", @intFromPtr(&thunkEnumResourceNamesW) },
+        .{ "EnumResourceNamesW", @intFromPtr(&thunkEnumResourceNamesW) },
         .{ "GetThreadDescription", @intFromPtr(&thunkGetThreadDescription) },
         .{ "IsDebuggerPresent", @intFromPtr(&thunkIsDebuggerPresent) },
         .{ "DebugBreak", @intFromPtr(&thunkDebugBreak) },

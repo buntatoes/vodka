@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE xaudio2_9.dll (x86_64, i386, aarch64 Windows PE).
-// Full clean-room XAudio2 2.9 runtime including bundled X3DAudio and XAPOFX
+// Full from-scratch XAudio2 2.9 runtime including bundled X3DAudio and XAPOFX
 // surfaces backed by xaudio/xaudio_core.zig.
 
 const std = @import("std");

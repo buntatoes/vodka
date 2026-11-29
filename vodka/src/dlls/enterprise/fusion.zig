@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE fusion.dll (x86_64, i386, aarch64).
-// Clean-room .NET Fusion Global Assembly Cache (GAC) engine.
+// From-scratch .NET Fusion Global Assembly Cache (GAC) engine.
 
 const std = @import("std");
 const builtin = @import("builtin");

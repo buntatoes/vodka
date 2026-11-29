@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE dswave.dll (x86_64, i386, aarch64).
-// Clean-room DirectSound Wave Object COM server with RIFF WAVE / DLS parser support.
+// From-scratch DirectSound Wave Object COM server with RIFF WAVE / DLS parser support.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room Microsoft Layer for Unicode (unicows.dll) for Vodka.
+// From-scratch Microsoft Layer for Unicode (unicows.dll) for Vodka.
 // Implements UTF-16 string operations, character classification, comparison,
 // and MultiByteToWideChar / WideCharToMultiByte UTF-8 and codepage transcoding.
 

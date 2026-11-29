@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Clean-room MSHTML TypeLib DLL (mshtml.tlb) for Vodka.
+// From-scratch MSHTML TypeLib DLL (mshtml.tlb) for Vodka.
 // Embeds a valid binary MSFT (0x5446534D) TypeLib header, segment directory,
 // LIBID_MSHTML GUID table, and library name table.
 

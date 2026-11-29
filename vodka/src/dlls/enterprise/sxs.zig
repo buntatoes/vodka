@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE sxs.dll (x86_64, i386, aarch64).
-// Clean-room Side-by-Side (WinSxS) Assembly Cache & CLR GUID Lookup.
+// From-scratch Side-by-Side (WinSxS) Assembly Cache & CLR GUID Lookup.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE iertutil.dll (x86_64, i386, aarch64).
-// Clean-room Internet Explorer Runtime Utilities (RFC 3986 CreateUri / IUri / WinRT activation).
+// From-scratch Internet Explorer Runtime Utilities (RFC 3986 CreateUri / IUri / WinRT activation).
 
 const std = @import("std");
 const builtin = @import("builtin");

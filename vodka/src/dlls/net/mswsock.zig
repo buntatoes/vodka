@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Vodka clean-room mswsock.dll (Microsoft Winsock Extension APIs).
+// Vodka from-scratch mswsock.dll (Microsoft Winsock Extension APIs).
 // Backed by net_core.zig across x86_64, i386, and aarch64 Windows PE.
 
 const std = @import("std");

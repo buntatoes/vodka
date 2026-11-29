@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE typelib.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit OLE TypeLib Runtime: LHashValOfNameSys16, OaBuildVersion16,
+// From-scratch 16-bit OLE TypeLib Runtime: LHashValOfNameSys16, OaBuildVersion16,
 // and LoadTypeLib16.
 
 const std = @import("std");

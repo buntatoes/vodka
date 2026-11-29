@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ole2.dll16 (x86_64, i386, aarch64).
-// Clean-room 16-bit OLE 2.0 runtime: initialization, drag-drop registration,
+// From-scratch 16-bit OLE 2.0 runtime: initialization, drag-drop registration,
 // clipboard ownership, storage/moniker helpers, and menu descriptors.
 
 const std = @import("std");

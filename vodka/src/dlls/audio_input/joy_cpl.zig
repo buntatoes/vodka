@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE joy.cpl (x86_64, i386, aarch64).
-// Clean-room Game Controllers Control Panel Applet (CPlApplet).
+// From-scratch Game Controllers Control Panel Applet (CPlApplet).
 
 const std = @import("std");
 const builtin = @import("builtin");

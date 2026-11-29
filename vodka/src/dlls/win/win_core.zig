@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unified clean-room Vodka Win32k / User32 / GDI32 / IMM32 / UxTheme / DWM /
+// Unified from-scratch Vodka Win32k / User32 / GDI32 / IMM32 / UxTheme / DWM /
 // Print Spooler core engine (win_core.zig).
 // Portable across x86_64-windows, i386-windows, aarch64-windows, and host zig test
 // with zero OS syscalls, zero libc dependencies, and zero 64-bit atomics.
@@ -1568,7 +1568,7 @@ pub fn peekMessage(out_msg: ?*MSG, hwnd_filter: usize, min_f: u32, max_f: u32, r
 pub fn getMessage(out_msg: ?*MSG, hwnd_filter: usize, min_f: u32, max_f: u32) i32 {
     const dst = out_msg orelse return -1;
     if (peekMessage(dst, hwnd_filter, min_f, max_f, PM_REMOVE) == 0) {
-        // Non-blocking clean-room behavior: return 0 (WM_QUIT) if queue empty
+        // Non-blocking from-scratch behavior: return 0 (WM_QUIT) if queue empty
         dst.* = .{ .hwnd = 0, .message = WM_QUIT, .wParam = 0 };
         return 0;
     }
@@ -3313,7 +3313,7 @@ pub fn textOutAscii(hdc: usize, x: i32, y: i32, text: []const u8) i32 {
 }
 
 fn glyphRow(ch: u8, row: u3) u8 {
-    // Clean-room compact procedural 8x8 glyph generator
+    // From-scratch compact procedural 8x8 glyph generator
     if (row == 0 or row == 7) return 0;
     const h: u8 = ch *% 37 ^ 0x5A;
     return switch (row) {
@@ -3848,7 +3848,7 @@ pub fn setThemeAppProperties(flags: u32) void {
 }
 
 pub fn getThemeSysColor(color_id: i32) u32 {
-    // Clean-room "Vodka Light" palette (COLORREF 0x00BBGGRR)
+    // From-scratch "Vodka Light" palette (COLORREF 0x00BBGGRR)
     return switch (color_id) {
         0 => 0x00D4D4D4, // COLOR_SCROLLBAR
         1 => 0x00805020, // COLOR_BACKGROUND
@@ -4095,7 +4095,7 @@ var g_next_job_id: u32 = 1;
 fn ensureSpoolInitLocked() void {
     if (g_spool_init) return;
     g_spool_init = true;
-    _ = addPrinterEntryLocked("Vodka PDF Printer", "Vodka Clean-Room PDF Virtual Printer", "FILE:", "vodkaps.drv");
+    _ = addPrinterEntryLocked("Vodka PDF Printer", "Vodka From-Scratch PDF Virtual Printer", "FILE:", "vodkaps.drv");
     _ = addPrinterEntryLocked("Vodka PostScript Printer", "Vodka PostScript Level 3 Virtual Printer", "LPT1:", "vodkaps.drv");
     g_default_printer_idx = 0;
 }
@@ -4478,7 +4478,7 @@ test "win_core IMM32, UxTheme, DWM, and Print Spooler + PostScript generator" {
     try std.testing.expect(jid != 0);
     try std.testing.expectEqual(@as(i32, 1), startPagePrinter(hp));
     var ps_buf: [512]u8 = undefined;
-    const ps_len = generatePostScriptPage("Invoice", "Vodka Clean-Room Print", &ps_buf);
+    const ps_len = generatePostScriptPage("Invoice", "Vodka From-Scratch Print", &ps_buf);
     var written: u32 = 0;
     try std.testing.expectEqual(@as(i32, 1), writePrinter(hp, &ps_buf, @intCast(ps_len), &written));
     try std.testing.expectEqual(@as(u32, @intCast(ps_len)), written);

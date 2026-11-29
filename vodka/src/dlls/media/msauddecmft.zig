@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msauddecmft.dll (x86_64, i386, aarch64).
-// Clean-room Audio Decoder MFT (AAC / MP3 -> PCM) COM server.
+// From-scratch Audio Decoder MFT (AAC / MP3 -> PCM) COM server.
 
 const std = @import("std");
 const builtin = @import("builtin");
