@@ -357,6 +357,7 @@ const VkLoaderState = struct {
     destroy_desc_set_layout: ?PfnVkDestroyObj64 = null,
     create_desc_pool: ?PfnVkCreateObj64 = null,
     destroy_desc_pool: ?PfnVkDestroyObj64 = null,
+    reset_desc_pool: ?PfnVkResetCommandPool = null,
     alloc_desc_sets: ?PfnVkAllocateDescriptorSets = null,
     update_desc_sets: ?PfnVkUpdateDescriptorSets = null,
     create_compute_pipes: ?PfnVkCreateComputePipelines = null,
@@ -506,6 +507,7 @@ pub fn ensureVulkanLoaded() bool {
     g_vk.destroy_desc_set_layout = sym(handle, PfnVkDestroyObj64, "vkDestroyDescriptorSetLayout");
     g_vk.create_desc_pool = sym(handle, PfnVkCreateObj64, "vkCreateDescriptorPool");
     g_vk.destroy_desc_pool = sym(handle, PfnVkDestroyObj64, "vkDestroyDescriptorPool");
+    g_vk.reset_desc_pool = sym(handle, PfnVkResetCommandPool, "vkResetDescriptorPool");
     g_vk.alloc_desc_sets = sym(handle, PfnVkAllocateDescriptorSets, "vkAllocateDescriptorSets");
     g_vk.update_desc_sets = sym(handle, PfnVkUpdateDescriptorSets, "vkUpdateDescriptorSets");
     g_vk.create_compute_pipes = sym(handle, PfnVkCreateComputePipelines, "vkCreateComputePipelines");
@@ -1133,6 +1135,11 @@ pub fn thunkVkCreateDescriptorPool(dev: ?*anyopaque, ci: ?*const anyopaque, _: ?
 
 pub fn thunkVkDestroyDescriptorPool(dev: ?*anyopaque, dp: u64, _: ?*const anyopaque) callconv(win64_cc) void {
     if (ensureVulkanLoaded()) if (g_vk.destroy_desc_pool) |f| f(dev, dp, null);
+}
+
+pub fn thunkVkResetDescriptorPool(dev: ?*anyopaque, dp: u64, flags: u32) callconv(win64_cc) i32 {
+    if (!ensureVulkanLoaded()) return VK_ERROR_INITIALIZATION_FAILED;
+    return (g_vk.reset_desc_pool orelse return VK_ERROR_INITIALIZATION_FAILED)(dev, dp, flags);
 }
 
 pub fn thunkVkAllocateDescriptorSets(dev: ?*anyopaque, ai: ?*const anyopaque, out: ?[*]u64) callconv(win64_cc) i32 {
@@ -1806,6 +1813,7 @@ pub fn resolveVkThunk(func_name: []const u8) ?usize {
         .{ "vkDestroyDescriptorSetLayout", @intFromPtr(&thunkVkDestroyDescriptorSetLayout) },
         .{ "vkCreateDescriptorPool", @intFromPtr(&thunkVkCreateDescriptorPool) },
         .{ "vkDestroyDescriptorPool", @intFromPtr(&thunkVkDestroyDescriptorPool) },
+        .{ "vkResetDescriptorPool", @intFromPtr(&thunkVkResetDescriptorPool) },
         .{ "vkAllocateDescriptorSets", @intFromPtr(&thunkVkAllocateDescriptorSets) },
         .{ "vkUpdateDescriptorSets", @intFromPtr(&thunkVkUpdateDescriptorSets) },
         .{ "vkCreateComputePipelines", @intFromPtr(&thunkVkCreateComputePipelines) },
@@ -1878,6 +1886,7 @@ test "vk_thunks Vulkan 1.4 dispatch, WSI surface queries, and live GPU info" {
         "vkCmdCopyBufferToImage",
         "vkResetCommandPool",
         "vkResetCommandBuffer",
+        "vkResetDescriptorPool",
         "vkCreateSampler",
         "vkDestroySampler",
         "vkCreatePipelineCache",

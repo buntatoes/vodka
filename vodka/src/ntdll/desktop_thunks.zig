@@ -97,14 +97,17 @@ pub fn thunkCoCreateGuid(pguid: ?*Guid) callconv(win64_cc) i32 {
 // ---- Shell32 ----
 fn folderPathForCsidl(csidl: i32) []const u8 {
     return switch (csidl & 0xFF) {
-        0x0000, 0x0010, 0x0019 => "C:\\users\\Public\\Desktop",
-        0x0005, 0x002E => "C:\\users\\Public\\Documents",
-        0x001A, 0x001C => "C:\\users\\Public\\AppData",
+        0x0000, 0x0010 => "C:\\users\\steamuser\\Desktop",
+        0x0019 => "C:\\users\\Public\\Desktop",
+        0x0005 => "C:\\users\\steamuser\\Documents",
+        0x002E => "C:\\users\\Public\\Documents",
+        0x001A => "C:\\users\\steamuser\\AppData\\Roaming",
+        0x001C => "C:\\users\\steamuser\\AppData\\Local",
         0x0024 => "C:\\windows",
         0x0025 => "C:\\windows\\system32",
         0x0026 => "C:\\Program Files",
         0x002A => "C:\\Program Files (x86)",
-        else => "C:\\users\\Public",
+        else => "C:\\users\\steamuser",
     };
 }
 
@@ -138,6 +141,16 @@ pub fn thunkGetProcessMemoryInfo(_: usize, counters: ?*ProcessMemoryCounters, cb
     return 1;
 }
 
+pub fn thunkGetModuleFileNameExW(_: usize, _: usize, out_buf: ?[*]u16, size: u32) callconv(win64_cc) u32 {
+    const dst = out_buf orelse return 0;
+    if (size == 0) return 0;
+    const p = "C:\\vodka.exe";
+    const n: usize = @min(p.len, size - 1);
+    for (p[0..n], 0..) |c, i| dst[i] = c;
+    dst[n] = 0;
+    return @intCast(n);
+}
+
 pub fn resolveDesktopThunk(func_name: []const u8) ?usize {
     const map = .{
         .{ "BCryptGenRandom", @intFromPtr(&thunkBCryptGenRandom) },
@@ -150,6 +163,7 @@ pub fn resolveDesktopThunk(func_name: []const u8) ?usize {
         .{ "SHGetFolderPathA", @intFromPtr(&thunkSHGetFolderPathA) },
         .{ "SHGetFolderPathW", @intFromPtr(&thunkSHGetFolderPathW) },
         .{ "GetProcessMemoryInfo", @intFromPtr(&thunkGetProcessMemoryInfo) },
+        .{ "GetModuleFileNameExW", @intFromPtr(&thunkGetModuleFileNameExW) },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, func_name, entry[0])) return entry[1];

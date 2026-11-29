@@ -283,6 +283,83 @@ var g_key_pressed_since: [256]u8 = @splat(0);
 var g_mouse_buttons_mask: usize = 0;
 var g_pointer_hwnd: usize = 0;
 var g_shift_down: bool = false;
+var g_mouse_in_pointer: bool = false;
+var g_pointer_frame_id: u32 = 1;
+var g_last_pointer_flags: u32 = 0x00022002; // UPDATE | PRIMARY | INRANGE
+var g_last_button_change: i32 = 0;
+
+pub const MOUSE_POINTER_ID: u32 = 1;
+
+pub const PointerInfo = extern struct {
+    pointerType: u32 = 4, // PT_MOUSE
+    pointerId: u32 = MOUSE_POINTER_ID,
+    frameId: u32 = 0,
+    pointerFlags: u32 = 0,
+    sourceDevice: usize = 0x10001,
+    hwndTarget: usize = 0,
+    ptPixelLocation: Point = .{ .x = 0, .y = 0 },
+    ptHimetricLocation: Point = .{ .x = 0, .y = 0 },
+    ptPixelLocationRaw: Point = .{ .x = 0, .y = 0 },
+    ptHimetricLocationRaw: Point = .{ .x = 0, .y = 0 },
+    dwTime: u32 = 0,
+    historyCount: u32 = 1,
+    inputData: i32 = 0,
+    dwKeyStates: u32 = 0,
+    performanceCount: u64 = 0,
+    buttonChangeType: i32 = 0,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(PointerInfo) != 96) @compileError("Win64 POINTER_INFO must be 96 bytes");
+}
+
+pub fn setMouseInPointerEnabled(enabled: bool) void {
+    g_mouse_in_pointer = enabled;
+}
+
+pub fn isMouseInPointerEnabled() bool {
+    return g_mouse_in_pointer;
+}
+
+fn pointerMsgFlags() u16 {
+    var flags: u16 = 0x2002; // POINTER_MESSAGE_FLAG_PRIMARY | POINTER_MESSAGE_FLAG_INRANGE
+    if ((g_mouse_buttons_mask & 0x0001) != 0) flags |= 0x0014; // FIRSTBUTTON | INCONTACT
+    if ((g_mouse_buttons_mask & 0x0002) != 0) flags |= 0x0024; // SECONDBUTTON | INCONTACT
+    if ((g_mouse_buttons_mask & 0x0010) != 0) flags |= 0x0044; // THIRDBUTTON | INCONTACT
+    if ((g_mouse_buttons_mask & 0x0020) != 0) flags |= 0x0084; // FOURTHBUTTON | INCONTACT
+    if ((g_mouse_buttons_mask & 0x0040) != 0) flags |= 0x0104; // FIFTHBUTTON | INCONTACT
+    return flags;
+}
+
+fn packPointerWParam(msg_flags: u16) usize {
+    return (@as(usize, msg_flags) << 16) | MOUSE_POINTER_ID;
+}
+
+pub fn getPointerInfo(pointer_id: u32, out_opt: ?*PointerInfo) i32 {
+    const out = out_opt orelse return 0;
+    const hwnd = if (g_pointer_hwnd != 0) g_pointer_hwnd else findHwndByWlSurface(null);
+    const sp = cursorScreenPos(hwnd);
+    out.* = .{
+        .pointerType = 4, // PT_MOUSE
+        .pointerId = if (pointer_id != 0) pointer_id else MOUSE_POINTER_ID,
+        .frameId = g_pointer_frame_id,
+        .pointerFlags = g_last_pointer_flags,
+        .sourceDevice = 0x10001,
+        .hwndTarget = hwnd,
+        .ptPixelLocation = sp,
+        .ptHimetricLocation = .{ .x = sp.x * 26, .y = sp.y * 26 },
+        .ptPixelLocationRaw = sp,
+        .ptHimetricLocationRaw = .{ .x = sp.x * 26, .y = sp.y * 26 },
+        .dwTime = nowTickMs(),
+        .historyCount = 1,
+        .inputData = 0,
+        .dwKeyStates = @truncate(g_mouse_buttons_mask),
+        .performanceCount = nowTickMs(),
+        .buttonChangeType = g_last_button_change,
+    };
+    return 1;
+}
 
 fn mapWaylandPointerCoords(hwnd: usize, sx: i32, sy: i32) Point {
     const lx = sx >> 8;
@@ -323,7 +400,7 @@ fn findHwndByWlSurface(surf: ?*anyopaque) usize {
             if (rec.hwnd != 0 and rec.wl_client_surface == s) return rec.hwnd;
         }
     }
-    if (g_foreground_hwnd != 0) return g_foreground_hwnd;
+    if (g_foreground_hwnd != 0 and findWin(g_foreground_hwnd) != null) return g_foreground_hwnd;
     for (&g_windows) |*rec| {
         if (rec.hwnd != 0) return rec.hwnd;
     }
@@ -378,13 +455,29 @@ fn evdevKeyToWinVk(code: u32) u8 {
         52 => 0xBE, // .
         53 => 0xBF, // /
         54 => 0x10, // RSHIFT -> VK_SHIFT
+        55 => 0x6A, // KPASTERISK -> VK_MULTIPLY
         56 => 0x12, // LALT -> VK_MENU
         57 => 0x20, // SPACE
         58 => 0x14, // CAPITAL
         59...68 => @intCast(0x70 + (code - 59)), // F1..F10
+        71 => 0x67, // KP7 -> VK_NUMPAD7
+        72 => 0x68, // KP8 -> VK_NUMPAD8
+        73 => 0x69, // KP9 -> VK_NUMPAD9
+        74 => 0x6D, // KPMINUS -> VK_SUBTRACT
+        75 => 0x64, // KP4 -> VK_NUMPAD4
+        76 => 0x65, // KP5 -> VK_NUMPAD5
+        77 => 0x66, // KP6 -> VK_NUMPAD6
+        78 => 0x6B, // KPPLUS -> VK_ADD
+        79 => 0x61, // KP1 -> VK_NUMPAD1
+        80 => 0x62, // KP2 -> VK_NUMPAD2
+        81 => 0x63, // KP3 -> VK_NUMPAD3
+        82 => 0x60, // KP0 -> VK_NUMPAD0
+        83 => 0x6E, // KPDOT -> VK_DECIMAL
         87 => 0x7A, // F11
         88 => 0x7B, // F12
+        96 => 0x0D, // KPENTER -> VK_RETURN
         97 => 0x11, // RCTRL
+        98 => 0x6F, // KPSLASH -> VK_DIVIDE
         100 => 0x12, // RALT
         102 => 0x24, // HOME
         103 => 0x26, // UP
@@ -652,10 +745,32 @@ fn wlPtrEnterCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque, sx: i
     inputTrace("vodka-in: wlPtrEnter hwnd=0x{x} raw=({d},{d}) mapped=({d},{d})\n", .{ hwnd, sx >> 8, sy >> 8, pt.x, pt.y });
     if (hwnd != 0) {
         if (g_foreground_hwnd != hwnd) activateWindow(hwnd);
+        _ = thunkPostMessageW(hwnd, 0x0020, hwnd, @intCast((@as(usize, 0x0200) << 16) | 1)); // WM_SETCURSOR (HTCLIENT)
         _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+        if (g_mouse_in_pointer) {
+            const pflags = pointerMsgFlags();
+            g_pointer_frame_id +%= 1;
+            g_last_pointer_flags = @as(u32, pflags) | 0x00020001; // POINTER_FLAG_UPDATE | POINTER_FLAG_NEW
+            g_last_button_change = 0;
+            const sp = cursorScreenPos(hwnd);
+            const lp = packClientCoords(sp.x, sp.y);
+            _ = thunkPostMessageW(hwnd, 0x0249, packPointerWParam(pflags | 0x0001), lp); // WM_POINTERENTER
+            _ = thunkPostMessageW(hwnd, 0x0245, packPointerWParam(pflags), lp); // WM_POINTERUPDATE
+        }
     }
 }
-fn wlPtrLeaveCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(.c) void {}
+fn wlPtrLeaveCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque) callconv(.c) void {
+    if (g_mouse_in_pointer) {
+        const hwnd = findHwndByWlSurface(surf);
+        if (hwnd != 0) {
+            g_pointer_frame_id +%= 1;
+            g_last_pointer_flags = 0x00022000; // PRIMARY | UPDATE (not INRANGE)
+            g_last_button_change = 0;
+            const sp = cursorScreenPos(hwnd);
+            _ = thunkPostMessageW(hwnd, 0x024A, packPointerWParam(0x2000), packClientCoords(sp.x, sp.y)); // WM_POINTERLEAVE
+        }
+    }
+}
 fn wlPtrMotionCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, sx: i32, sy: i32) callconv(.c) void {
     const hwnd = if (g_pointer_hwnd != 0) g_pointer_hwnd else findHwndByWlSurface(null);
     const pt = mapWaylandPointerCoords(hwnd, sx, sy);
@@ -665,6 +780,14 @@ fn wlPtrMotionCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, sx: i32, sy: i32) callc
     g_cursor_y = pt.y;
     if (hwnd != 0) {
         _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+        if (g_mouse_in_pointer) {
+            const pflags = pointerMsgFlags();
+            g_pointer_frame_id +%= 1;
+            g_last_pointer_flags = @as(u32, pflags) | 0x00020000; // POINTER_FLAG_UPDATE
+            g_last_button_change = 0;
+            const sp = cursorScreenPos(hwnd);
+            _ = thunkPostMessageW(hwnd, 0x0245, packPointerWParam(pflags), packClientCoords(sp.x, sp.y)); // WM_POINTERUPDATE
+        }
         if (dx != 0 or dy != 0) pushRawMouse(hwnd, dx, dy, 0, 0);
     }
 }
@@ -675,24 +798,42 @@ fn wlPtrButtonCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, btn: u32, state
     var msg: u32 = 0;
     var mk: usize = 0;
     var ri_btn: u16 = 0;
+    var btn_change: i32 = 0;
     switch (btn) {
         0x110 => { // BTN_LEFT
             vk = 0x01;
             msg = if (down) 0x0201 else 0x0202;
             mk = 0x0001;
             ri_btn = if (down) 0x0001 else 0x0002;
+            btn_change = if (down) 1 else 2; // FIRSTBUTTON_DOWN / UP
         },
         0x111 => { // BTN_RIGHT
             vk = 0x02;
             msg = if (down) 0x0204 else 0x0205;
             mk = 0x0002;
             ri_btn = if (down) 0x0004 else 0x0008;
+            btn_change = if (down) 3 else 4; // SECONDBUTTON_DOWN / UP
         },
         0x112 => { // BTN_MIDDLE
             vk = 0x04;
             msg = if (down) 0x0207 else 0x0208;
             mk = 0x0010;
             ri_btn = if (down) 0x0010 else 0x0020;
+            btn_change = if (down) 5 else 6; // THIRDBUTTON_DOWN / UP
+        },
+        0x113 => { // BTN_SIDE (XButton1)
+            vk = 0x05;
+            msg = if (down) 0x020B else 0x020C;
+            mk = 0x0020;
+            ri_btn = if (down) 0x0040 else 0x0080;
+            btn_change = if (down) 7 else 8; // FOURTHBUTTON_DOWN / UP
+        },
+        0x114 => { // BTN_EXTRA (XButton2)
+            vk = 0x06;
+            msg = if (down) 0x020B else 0x020C;
+            mk = 0x0040;
+            ri_btn = if (down) 0x0100 else 0x0200;
+            btn_change = if (down) 9 else 10; // FIFTHBUTTON_DOWN / UP
         },
         else => return,
     }
@@ -705,17 +846,38 @@ fn wlPtrButtonCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, btn: u32, state
             activateWindow(hwnd);
         }
         _ = thunkPostMessageW(hwnd, msg, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+        if (g_mouse_in_pointer) {
+            const pflags = pointerMsgFlags();
+            g_pointer_frame_id +%= 1;
+            g_last_pointer_flags = @as(u32, pflags) | (if (down) @as(u32, 0x00010000) else @as(u32, 0x00040000)); // DOWN / UP
+            g_last_button_change = btn_change;
+            const sp = cursorScreenPos(hwnd);
+            const pmsg: u32 = if (down) 0x0246 else 0x0247; // WM_POINTERDOWN / WM_POINTERUP
+            _ = thunkPostMessageW(hwnd, pmsg, packPointerWParam(pflags), packClientCoords(sp.x, sp.y));
+        }
         pushRawMouse(hwnd, 0, 0, ri_btn, 0);
     }
 }
 fn wlPtrAxisCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, axis: u32, value: i32) callconv(.c) void {
-    if (axis != 0) return;
     const hwnd = if (g_pointer_hwnd != 0) g_pointer_hwnd else findHwndByWlSurface(null);
-    if (hwnd != 0) {
-        const delta: i16 = if (value < 0) 120 else -120;
+    if (hwnd == 0) return;
+    const delta: i16 = if (value < 0) 120 else -120;
+    if (axis == 0) {
         const wp: usize = (@as(usize, @as(u16, @bitCast(delta))) << 16) | (g_mouse_buttons_mask & 0xFFFF);
-        _ = thunkPostMessageW(hwnd, 0x020A, wp, packClientCoords(g_cursor_x, g_cursor_y));
+        const sp = cursorScreenPos(hwnd);
+        _ = thunkPostMessageW(hwnd, 0x020A, wp, packClientCoords(sp.x, sp.y));
+        if (g_mouse_in_pointer) {
+            const pwp: usize = (@as(usize, @as(u16, @bitCast(delta))) << 16) | MOUSE_POINTER_ID;
+            _ = thunkPostMessageW(hwnd, 0x024E, pwp, packClientCoords(sp.x, sp.y)); // WM_POINTERWHEEL
+        }
         pushRawMouse(hwnd, 0, 0, 0x0400, @bitCast(delta)); // RI_MOUSE_WHEEL
+    } else if (axis == 1) {
+        const sp = cursorScreenPos(hwnd);
+        if (g_mouse_in_pointer) {
+            const pwp: usize = (@as(usize, @as(u16, @bitCast(delta))) << 16) | MOUSE_POINTER_ID;
+            _ = thunkPostMessageW(hwnd, 0x024F, pwp, packClientCoords(sp.x, sp.y)); // WM_POINTERHWHEEL
+        }
+        pushRawMouse(hwnd, 0, 0, 0x0800, @bitCast(delta)); // RI_MOUSE_HWHEEL
     }
 }
 fn wlPtrFrameCb(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {}
@@ -758,6 +920,16 @@ fn wlKbdKeyCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, keycode: u32, stat
     const ps2 = evdevKeyToPs2(keycode);
     g_key_state[vk] = if (down) 0x80 else 0x00;
     if (down) g_key_pressed_since[vk] = 1;
+    // Also mirror Left/Right specific modifier VKs (VK_LSHIFT..VK_RMENU)
+    switch (keycode) {
+        42 => g_key_state[0xA0] = if (down) 0x80 else 0x00,
+        54 => g_key_state[0xA1] = if (down) 0x80 else 0x00,
+        29 => g_key_state[0xA2] = if (down) 0x80 else 0x00,
+        97 => g_key_state[0xA3] = if (down) 0x80 else 0x00,
+        56 => g_key_state[0xA4] = if (down) 0x80 else 0x00,
+        100 => g_key_state[0xA5] = if (down) 0x80 else 0x00,
+        else => {},
+    }
     if (vk == 0x10) g_shift_down = down;
     const hwnd = findHwndByWlSurface(null);
     if (hwnd != 0) {
@@ -836,8 +1008,13 @@ fn xdgToplevelConfigureCb(data: ?*anyopaque, _: ?*anyopaque, w: i32, h: i32, _: 
             rec.wl_logical_h = h;
             if (rec.wl_viewport) |vp| {
                 if (g_wl_client.fn_marshal_i32x2) |m2| {
-                    m2(vp, 2, w, h); // wp_viewport.set_destination(w, h)
-                    rec.wl_viewport_active = true;
+                    if (w == rec.width and h == rec.height) {
+                        m2(vp, 2, -1, -1); // unset destination for 1:1 native display
+                        rec.wl_viewport_active = false;
+                    } else {
+                        m2(vp, 2, w, h); // wp_viewport.set_destination(w, h)
+                        rec.wl_viewport_active = true;
+                    }
                 }
             }
             inputTrace("vodka-in: xdgToplevelConfigure hwnd=0x{x} logical={d}x{d} client={d}x{d} vp={d}\n", .{
@@ -1272,10 +1449,10 @@ pub fn hasQueuedMessages() bool {
 fn pushMessage(m: Msg) bool {
     while (g_msg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
     defer g_msg_lock.store(0, .release);
-    // Coalesce consecutive WM_MOUSEMOVE messages for the same window and button state (matches Win32 behavior).
-    if (m.message == 0x0200 and g_msg_count > 0) {
+    // Coalesce consecutive WM_MOUSEMOVE or WM_POINTERUPDATE messages for the same window and state.
+    if ((m.message == 0x0200 or m.message == 0x0245) and g_msg_count > 0) {
         const last_idx = (g_msg_tail + MSG_QUEUE_CAP - 1) % MSG_QUEUE_CAP;
-        if (g_msg_queue[last_idx].message == 0x0200 and
+        if (g_msg_queue[last_idx].message == m.message and
             g_msg_queue[last_idx].hwnd == m.hwnd and
             g_msg_queue[last_idx].wParam == m.wParam)
         {
@@ -1528,6 +1705,10 @@ pub fn thunkUpdateWindow(hwnd: usize) callconv(win64_cc) i32 {
 
 pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
+    os_thunks.markShuttingDown();
+    if (std.c.getenv("BITTERS_TRACE") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-shutdown: DestroyWindow(0x{x}) tid={d}\n", .{ hwnd, os_thunks.thunkGetCurrentThreadId() });
+    }
     if (rec.wndproc != 0) _ = teb.callWin64_3(rec.wndproc, hwnd, WM_DESTROY, 0);
     if (rec.wl_viewport) |vp| {
         if (g_wl_client.fn_marshal0) |m0| m0(vp, 0); // wp_viewport.destroy
@@ -1535,15 +1716,19 @@ pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
         rec.wl_viewport = null;
         rec.wl_viewport_active = false;
     }
-    if (rec.wl_client_surface) |s| {
-        if (g_wl_client.fn_proxy_destroy) |pd| pd(s);
-        rec.wl_client_surface = null;
+    // Keep wl_client_surface alive until vkDestroySurfaceKHR / process exit so destroying a
+    // window before IDXGISwapChain::Release cannot deadlock Mesa Wayland WSI teardown.
+    if (rec.wl_client_surface != null) {
         flushWaylandDisplay();
     }
     if (rec.wl_id != 0) {
         if (g_wl.destroy_window) |dfn| _ = dfn(rec.wl_id);
     }
     rec.hwnd = 0;
+    if (g_foreground_hwnd == hwnd) g_foreground_hwnd = 0;
+    if (g_focus_hwnd == hwnd) g_focus_hwnd = 0;
+    if (g_pointer_hwnd == hwnd) g_pointer_hwnd = 0;
+    if (g_capture_hwnd == hwnd) g_capture_hwnd = 0;
     return 1;
 }
 
@@ -1668,8 +1853,8 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
         rec.visible = false;
     }
     if ((flags & 0x0002) == 0) { // !SWP_NOMOVE
-        rec.x = x + bd.left;
-        rec.y = y + bd.top;
+        rec.x = if (x < 0) x + bd.left else x;
+        rec.y = if (y < 0) y + bd.top else y;
     }
     if ((flags & 0x0001) == 0 and cx > 0 and cy > 0) { // !SWP_NOSIZE
         const bw = bd.left + bd.right;
@@ -1682,6 +1867,19 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
         inputTrace("vodka-in: SetWindowPos hwnd=0x{x} pos=({d},{d}) win={d}x{d} client={d}x{d} flags=0x{x} style=0x{x}\n", .{
             hwnd, rec.x, rec.y, cx, cy, cw, ch, flags, rec.style,
         });
+        if (rec.wl_viewport) |vp| {
+            if (g_wl_client.fn_marshal_i32x2) |m2| {
+                if (rec.wl_logical_w > 0 and rec.wl_logical_h > 0) {
+                    if (rec.wl_logical_w == cw and rec.wl_logical_h == ch) {
+                        m2(vp, 2, -1, -1);
+                        rec.wl_viewport_active = false;
+                    } else {
+                        m2(vp, 2, rec.wl_logical_w, rec.wl_logical_h);
+                        rec.wl_viewport_active = true;
+                    }
+                }
+            }
+        }
         if (changed) {
             const lp: isize = @intCast((@as(usize, @intCast(ch & 0xFFFF)) << 16) | @as(usize, @intCast(cw & 0xFFFF)));
             _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
@@ -1778,11 +1976,16 @@ pub fn thunkSendMessageW(hwnd: usize, message: u32, wparam: usize, lparam: isize
 }
 
 pub fn thunkPostQuitMessage(code: i32) callconv(win64_cc) void {
+    os_thunks.markShuttingDown();
+    if (std.c.getenv("BITTERS_TRACE") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        std.debug.print("vodka-shutdown: PostQuitMessage({d}) tid={d}\n", .{ code, os_thunks.thunkGetCurrentThreadId() });
+    }
     g_quit_posted = true;
     g_quit_code = @bitCast(@as(isize, code));
 }
 
 pub fn thunkPeekMessageW(msg: ?*Msg, hwnd: usize, msg_min: u32, msg_max: u32, remove_flags: u32) callconv(win64_cc) i32 {
+    if (os_thunks.isMainThread()) os_thunks.noteMainLoopProgress();
     pumpWaylandEvents();
     const m = msg orelse return 0;
     const do_remove = (remove_flags & PM_REMOVE) != 0;
@@ -1847,8 +2050,12 @@ pub fn thunkDispatchMessageW(msg: ?*const Msg) callconv(win64_cc) isize {
     return 0;
 }
 
-pub fn thunkDefWindowProcW(_: usize, msg: u32, _: usize, _: isize) callconv(win64_cc) isize {
+pub fn thunkDefWindowProcW(hwnd: usize, msg: u32, _: usize, _: isize) callconv(win64_cc) isize {
     return switch (msg) {
+        0x0010 => blk: { // WM_CLOSE -> DestroyWindow
+            _ = thunkDestroyWindow(hwnd);
+            break :blk 0;
+        },
         0x0084 => 1, // WM_NCHITTEST -> HTCLIENT
         0x0021 => 1, // WM_MOUSEACTIVATE -> MA_ACTIVATE
         0x0020 => 1, // WM_SETCURSOR

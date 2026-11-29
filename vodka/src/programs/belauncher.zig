@@ -111,10 +111,15 @@ pub export fn wWinMainCRTStartup() callconv(.winapi) noreturn {
         rt.print("Target  : ");
         rt.println(exe);
         rt.print("BE Mode : ");
-        rt.println(if (be_mode) "enabled (compat pass-through)" else "disabled");
+        rt.println(if (be_mode) "requested (no anti-cheat bridge configured; launch refused)" else "disabled");
         rt.print("CmdLine : ");
         rt.println(cmdline);
-        rt.ExitProcess(0);
+        rt.ExitProcess(if (be_mode) 1 else 0);
+    }
+
+    if (be_mode) {
+        rt.println("belauncher: anti-cheat runtime bridge is not configured; refusing to launch protected executable unprotected.");
+        rt.ExitProcess(1);
     }
 
     const code = rt.runChildProcess(cmdline);

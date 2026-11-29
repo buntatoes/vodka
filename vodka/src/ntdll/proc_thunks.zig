@@ -448,6 +448,9 @@ pub fn thunkGetExitCodeProcess(h: usize, out_code: ?*u32) callconv(win64_cc) i32
 }
 
 pub fn thunkTerminateProcess(h: usize, exit_code: u32) callconv(win64_cc) i32 {
+    if (h == std.math.maxInt(usize) or h == 0) {
+        _exit(@intCast(exit_code & 0xff));
+    }
     if (h < 0x4000) return 0;
     const idx = h - 0x4000;
     if (idx >= g_procs.len or !g_procs[idx].in_use) return 0;

@@ -835,10 +835,17 @@ pub fn thunkWaitForThreadpoolWorkCallbacks(pwk: ?*anyopaque, fCancelPendingCallb
             futexWake(&w.done_seq, std.math.maxInt(u32));
         }
     }
+    var iters: u32 = 0;
     while (true) {
         const seq = w.done_seq.load(.acquire);
         if (w.pending.load(.acquire) == 0 and w.active.load(.acquire) == 0) break;
         futexWaitNs(&w.done_seq, seq, 10_000_000);
+        iters +|= 1;
+        if (iters == 300 and os_thunks.traceShutdownEnabled()) {
+            std.debug.print("vodka-tp-wait: >3s kind=work pending={d} active={d} tid={d} ret=0x{x}\n", .{
+                w.pending.load(.acquire), w.active.load(.acquire), os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
     }
 }
 
@@ -979,10 +986,17 @@ pub fn thunkWaitForThreadpoolTimerCallbacks(pti: ?*anyopaque, fCancelPendingCall
         _ = t.generation.fetchAdd(1, .acq_rel);
         t.is_set.store(0, .release);
     }
+    var iters: u32 = 0;
     while (true) {
         const seq = t.done_seq.load(.acquire);
         if (t.active.load(.acquire) == 0) break;
         futexWaitNs(&t.done_seq, seq, 10_000_000);
+        iters +|= 1;
+        if (iters == 300 and os_thunks.traceShutdownEnabled()) {
+            std.debug.print("vodka-tp-wait: >3s kind=timer active={d} tid={d} ret=0x{x}\n", .{
+                t.active.load(.acquire), os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
     }
 }
 
@@ -1095,10 +1109,17 @@ pub fn thunkWaitForThreadpoolWaitCallbacks(pwa: ?*anyopaque, fCancelPendingCallb
         _ = w.generation.fetchAdd(1, .acq_rel);
         w.armed.store(0, .release);
     }
+    var iters: u32 = 0;
     while (true) {
         const seq = w.done_seq.load(.acquire);
         if (w.active.load(.acquire) == 0) break;
         futexWaitNs(&w.done_seq, seq, 10_000_000);
+        iters +|= 1;
+        if (iters == 300 and os_thunks.traceShutdownEnabled()) {
+            std.debug.print("vodka-tp-wait: >3s kind=wait active={d} tid={d} ret=0x{x}\n", .{
+                w.active.load(.acquire), os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
     }
 }
 
@@ -3671,11 +3692,11 @@ pub fn thunkBeginthreadex(
 }
 
 pub fn thunkEndthread() callconv(win64_cc) noreturn {
-    pthread_exit(null);
+    os_thunks.exitCurrentThread(0);
 }
 
-pub fn thunkEndthreadex(_: u32) callconv(win64_cc) noreturn {
-    pthread_exit(null);
+pub fn thunkEndthreadex(code: u32) callconv(win64_cc) noreturn {
+    os_thunks.exitCurrentThread(code);
 }
 
 var g_narrow_winmain_cmd = [_:0]u8{0};

@@ -45,7 +45,8 @@ pub fn winToUnixAlloc(allocator: std.mem.Allocator, win_path: []const u8, prefix
         if (drive == 'z') {
             try out.append(allocator, '/');
         } else {
-            try out.appendSlice(allocator, prefix);
+            const pfx = std.mem.trimEnd(u8, prefix, "/");
+            try out.appendSlice(allocator, pfx);
             try out.appendSlice(allocator, "/drive_");
             try out.append(allocator, drive);
             try out.append(allocator, '/');

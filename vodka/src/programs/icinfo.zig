@@ -52,14 +52,6 @@ const BUILTIN_CODECS = [_]CodecEntry{
         .description = "Intra-frame Motion JPEG video compressor/decompressor",
         .flags = "QUALITY | FASTDECOMPRESS",
     },
-    .{
-        .reg_key = "VIDC.H264",
-        .fourcc = .{ 'H', '2', '6', '4' },
-        .driver_dll = "vodka_h264.dll",
-        .name = "H.264 / AVC",
-        .description = "ISO/IEC 14496-10 MPEG-4 AVC video codec",
-        .flags = "QUALITY | TEMPORAL | HARDWARE",
-    },
 };
 
 const DRIVERS32_KEY = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32";
@@ -77,7 +69,7 @@ fn printUsage() void {
     rt.println("");
     rt.println("Options:");
     rt.println("  /v            Verbose output including driver DLL and capability flags");
-    rt.println("  /f <fourcc>   Filter by 4-character FourCC (e.g., MSVC, MRLE, I420, MJPG, H264)");
+    rt.println("  /f <fourcc>   Filter by 4-character FourCC (e.g., MSVC, MRLE, I420, MJPG)");
     rt.println("  /r            Register default VIDC entries in HKLM Drivers32");
     rt.println("  /?            Display this help message");
 }

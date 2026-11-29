@@ -119,6 +119,7 @@ const AUDIO_RING_FRAMES: usize = 4096;
 const AudioStreamState = struct {
     initialized: bool = false,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pump_started: bool = false,
     event_handle: usize = 0,
     sample_rate: u32 = 48000,
@@ -137,7 +138,7 @@ fn audioEventPumpThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     const ts = Timespec{ .tv_sec = 0, .tv_nsec = 10_000_000 }; // 10ms period
     while (true) {
         _ = nanosleep(&ts, null);
-        if (g_stream.running.load(.acquire)) {
+        if (g_stream.running.load(.acquire) or g_stream.stopping.load(.acquire) or os_thunks.isShuttingDown()) {
             const ev = g_stream.event_handle;
             if (ev != 0) _ = os_thunks.thunkSetEvent(ev);
         }
@@ -268,6 +269,7 @@ fn acGetDevicePeriod(_: *anyopaque, def_p: ?*i64, min_p: ?*i64) callconv(win64_c
     return 0;
 }
 fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
+    g_stream.stopping.store(false, .release);
     g_stream.running.store(true, .release);
     if (g_stream.event_handle != 0 and !g_stream.pump_started) {
         g_stream.pump_started = true;
@@ -281,10 +283,14 @@ fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
 }
 fn acStop(_: *anyopaque) callconv(win64_cc) i32 {
     g_stream.running.store(false, .release);
+    g_stream.stopping.store(true, .release);
+    if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
     return 0;
 }
 fn acReset(_: *anyopaque) callconv(win64_cc) i32 {
     g_stream.running.store(false, .release);
+    g_stream.stopping.store(true, .release);
+    if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
     return 0;
 }
 fn acSetEventHandle(_: *anyopaque, h: usize) callconv(win64_cc) i32 {
@@ -494,10 +500,16 @@ const g_render_client_vtbl = IAudioRenderClientVtbl{
     .GetBuffer = &rcGetBuffer,
     .ReleaseBuffer = &rcReleaseBuffer,
 };
+fn acRelease(_: *anyopaque) callconv(win64_cc) u32 {
+    g_stream.running.store(false, .release);
+    g_stream.stopping.store(true, .release);
+    if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+    return 0;
+}
 const g_audio_client_vtbl = IAudioClientVtbl{
     .QueryInterface = &comQI,
     .AddRef = &comAddRef,
-    .Release = &comRelease,
+    .Release = &acRelease,
     .Initialize = &acInitialize,
     .GetBufferSize = &acGetBufferSize,
     .GetStreamLatency = &acGetStreamLatency,

@@ -512,6 +512,7 @@ pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wai
     var done_mask: u64 = 0;
     const all_mask: u64 = if (count == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(count)) - 1;
     var waited_ms: u32 = 0;
+    var stall_logged = false;
 
     while (true) {
         for (0..count) |i| {
@@ -524,9 +525,15 @@ pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wai
         }
         if (wait_all != 0 and done_mask == all_mask) return WAIT_OBJECT_0;
         if (timeout_ms != INFINITE and waited_ms >= timeout_ms) return WAIT_TIMEOUT;
+        if (timeout_ms == INFINITE and !stall_logged and waited_ms >= 3000 and os_thunks.traceShutdownEnabled() and (os_thunks.isShuttingDown() or os_thunks.isMainThread())) {
+            stall_logged = true;
+            std.debug.print("vodka-wait-multi: >3s count={d} wait_all={d} h0=0x{x} tid={d} ret=0x{x}\n", .{
+                count, wait_all, handles[0], os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
         const step = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
         _ = nanosleep(&step, null);
-        if (timeout_ms != INFINITE) waited_ms +|= 1;
+        waited_ms +|= 1;
     }
 }
 

@@ -1456,9 +1456,9 @@ fn lookupEnvVarCaseInsensitive(allocator: std.mem.Allocator, name: []const u8) ?
         }
     }
 
-    if (asciiEqlIgnoreCase(name, "USERPROFILE")) return "C:\\users\\Public";
-    if (asciiEqlIgnoreCase(name, "APPDATA")) return "C:\\users\\Public\\AppData\\Roaming";
-    if (asciiEqlIgnoreCase(name, "LOCALAPPDATA")) return "C:\\users\\Public\\AppData\\Local";
+    if (asciiEqlIgnoreCase(name, "USERPROFILE")) return "C:\\users\\steamuser";
+    if (asciiEqlIgnoreCase(name, "APPDATA")) return "C:\\users\\steamuser\\AppData\\Roaming";
+    if (asciiEqlIgnoreCase(name, "LOCALAPPDATA")) return "C:\\users\\steamuser\\AppData\\Local";
     if (asciiEqlIgnoreCase(name, "PROGRAMDATA") or asciiEqlIgnoreCase(name, "ALLUSERSPROFILE")) return "C:\\ProgramData";
     if (asciiEqlIgnoreCase(name, "SYSTEMROOT") or asciiEqlIgnoreCase(name, "WINDIR")) return "C:\\Windows";
     if (asciiEqlIgnoreCase(name, "TEMP") or asciiEqlIgnoreCase(name, "TMP")) return "Z:\\tmp";
@@ -2127,7 +2127,7 @@ pub fn thunkSleepEx(ms: u32, _: i32) callconv(win64_cc) u32 {
 }
 
 pub fn thunkExitThread(exit_code: u32) callconv(win64_cc) noreturn {
-    pthread_exit(@ptrFromInt(@as(usize, exit_code)));
+    os_thunks.exitCurrentThread(exit_code);
 }
 
 pub fn thunkFreeLibraryAndExitThread(_: usize, exit_code: u32) callconv(win64_cc) noreturn {
@@ -4323,17 +4323,17 @@ pub fn thunkCommandLineToArgvW(cmd_opt: ?[*:0]const u16, num_args_opt: ?*i32) ca
 
 fn knownFolderWinPath(guid: *const desktop_thunks.Guid) []const u8 {
     return switch (guid.data1) {
-        0xF1B32785 => "C:\\users\\Public\\AppData\\Local", // FOLDERID_LocalAppData
-        0xA520A1A4 => "C:\\users\\Public\\AppData\\LocalLow", // FOLDERID_LocalAppDataLow
-        0x3EB685DB => "C:\\users\\Public\\AppData\\Roaming", // FOLDERID_RoamingAppData
-        0xFDD39AD0 => "C:\\users\\Public\\Documents", // FOLDERID_Documents
-        0xB4BFCC3A => "C:\\users\\Public\\Desktop", // FOLDERID_Desktop
+        0xF1B32785 => "C:\\users\\steamuser\\AppData\\Local", // FOLDERID_LocalAppData
+        0xA520A1A4 => "C:\\users\\steamuser\\AppData\\LocalLow", // FOLDERID_LocalAppDataLow
+        0x3EB685DB => "C:\\users\\steamuser\\AppData\\Roaming", // FOLDERID_RoamingAppData
+        0xFDD39AD0 => "C:\\users\\steamuser\\Documents", // FOLDERID_Documents
+        0xB4BFCC3A => "C:\\users\\steamuser\\Desktop", // FOLDERID_Desktop
         0x62AB5D82 => "C:\\ProgramData", // FOLDERID_ProgramData
-        0x4C5C32FF => "C:\\users\\Public\\Saved Games", // FOLDERID_SavedGames
-        0x5E6C858F => "C:\\users\\Public", // FOLDERID_Profile
+        0x4C5C32FF => "C:\\users\\steamuser\\Saved Games", // FOLDERID_SavedGames
+        0x5E6C858F => "C:\\users\\steamuser", // FOLDERID_Profile
         0xF38BF404 => "C:\\Windows", // FOLDERID_Windows
         0x1AC14E77 => "C:\\Windows\\System32", // FOLDERID_System
-        else => "C:\\users\\Public\\AppData\\LocalLow",
+        else => "C:\\users\\steamuser\\AppData\\LocalLow",
     };
 }
 
@@ -4344,7 +4344,7 @@ pub fn thunkSHGetKnownFolderPath(
     out_path: ?*?[*:0]u16,
 ) callconv(win64_cc) i32 {
     const out = out_path orelse return E_INVALIDARG;
-    const win_path = if (rfid) |g| knownFolderWinPath(g) else "C:\\users\\Public\\AppData\\LocalLow";
+    const win_path = if (rfid) |g| knownFolderWinPath(g) else "C:\\users\\steamuser\\AppData\\LocalLow";
     if (std.c.getenv("VODKA_TRACE_API") != null) {
         std.debug.print("vodka-api: SHGetKnownFolderPath -> \"{s}\"\n", .{win_path});
     }
@@ -4528,6 +4528,9 @@ pub fn thunkSymInitialize(_: usize, _: ?[*:0]const u8, _: i32) callconv(win64_cc
 pub fn thunkSymFromAddr(_: usize, _: u64, _: ?*u64, _: ?*anyopaque) callconv(win64_cc) i32 {
     os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
     return 0;
+}
+pub fn thunkSymRegisterFunctionEntryCallback64(_: usize, _: ?*const anyopaque, _: u64) callconv(win64_cc) i32 {
+    return 1;
 }
 
 // ============================================================================
@@ -4783,6 +4786,7 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "CertVerifyCertificateChainPolicy", @intFromPtr(&thunkCertVerifyCertificateChainPolicy) },
         .{ "SymInitialize", @intFromPtr(&thunkSymInitialize) },
         .{ "SymFromAddr", @intFromPtr(&thunkSymFromAddr) },
+        .{ "SymRegisterFunctionEntryCallback64", @intFromPtr(&thunkSymRegisterFunctionEntryCallback64) },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, func_name, entry[0])) return entry[1];

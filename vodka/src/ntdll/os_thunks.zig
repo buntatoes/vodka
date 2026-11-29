@@ -94,6 +94,7 @@ extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn getpid() c_int;
 extern "c" fn pthread_create(thread: *PthreadT, attr: ?*const anyopaque, start_routine: PthreadStartFn, arg: ?*anyopaque) c_int;
 extern "c" fn pthread_detach(thread: PthreadT) c_int;
+extern "c" fn pthread_exit(retval: ?*anyopaque) noreturn;
 extern "c" fn pthread_self() PthreadT;
 extern "c" fn pthread_getattr_np(thread: PthreadT, attr: *anyopaque) c_int;
 extern "c" fn pthread_attr_getstack(attr: *const anyopaque, stackaddr: *?*anyopaque, stacksize: *usize) c_int;
@@ -232,9 +233,32 @@ pub fn thunkGetCurrentProcessId() callconv(win64_cc) u32 {
 }
 
 threadlocal var tls_win_tid: u32 = 0;
+threadlocal var tl_current_thread: ?*ThreadObj = null;
+
+pub fn notifyCurrentThreadExit(exit_code: u32) void {
+    if (tl_current_thread) |th| {
+        tl_current_thread = null;
+        th.exit_code.store(exit_code, .release);
+        th.done.store(1, .release);
+        futexWakeU32(&th.done.raw, std.math.maxInt(i32));
+    }
+}
+
+pub fn exitCurrentThread(exit_code: u32) noreturn {
+    notifyCurrentThreadExit(exit_code);
+    pthread_exit(@ptrFromInt(@as(usize, exit_code)));
+}
+
+var g_main_tid = std.atomic.Value(u32).init(0);
 
 pub fn setCurrentThreadId(tid: u32) void {
     tls_win_tid = tid;
+    _ = g_main_tid.cmpxchgStrong(0, tid, .acq_rel, .monotonic);
+}
+
+pub fn isMainThread() bool {
+    const main_tid = g_main_tid.load(.acquire);
+    return main_tid != 0 and tls_win_tid == main_tid;
 }
 
 pub fn allocThreadId() u32 {
@@ -244,6 +268,7 @@ pub fn allocThreadId() u32 {
 pub fn thunkGetCurrentThreadId() callconv(win64_cc) u32 {
     if (tls_win_tid == 0) {
         tls_win_tid = g_next_tid.fetchAdd(4, .monotonic);
+        _ = g_main_tid.cmpxchgStrong(0, tls_win_tid, .acq_rel, .monotonic);
     }
     return tls_win_tid;
 }
@@ -266,7 +291,33 @@ pub fn getThreadStackTop(h: usize) ?usize {
     };
 }
 
+var g_main_sleep_streak = std.atomic.Value(u32).init(0);
+var g_main_poll_handle = std.atomic.Value(usize).init(0);
+var g_main_poll_streak = std.atomic.Value(u32).init(0);
+
+pub fn noteMainLoopProgress() void {
+    g_main_sleep_streak.store(0, .monotonic);
+    g_main_poll_streak.store(0, .monotonic);
+}
+
+var g_trace_shutdown_checked = std.atomic.Value(u8).init(0);
+var g_trace_shutdown_enabled = std.atomic.Value(bool).init(false);
+
+pub fn traceShutdownEnabled() bool {
+    if (g_trace_shutdown_checked.load(.acquire) == 0) {
+        const on = std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or
+            std.c.getenv("VODKA_TRACE_THUNK") != null or
+            std.c.getenv("BITTERS_TRACE") != null;
+        g_trace_shutdown_enabled.store(on, .release);
+        g_trace_shutdown_checked.store(1, .release);
+    }
+    return g_trace_shutdown_enabled.load(.acquire);
+}
+
 pub fn thunkExitProcess(code: u32) callconv(win64_cc) noreturn {
+    if (traceShutdownEnabled()) {
+        std.debug.print("vodka-shutdown: ExitProcess({d}) tid={d}\n", .{ code, thunkGetCurrentThreadId() });
+    }
     _exit(@intCast(code & 0xff));
 }
 
@@ -525,6 +576,7 @@ pub fn setThreadTlsAllocator(cb: ?ThreadTlsAllocFn) void {
 fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const th: *ThreadObj = @ptrCast(@alignCast(raw_arg.?));
     tls_win_tid = th.tid;
+    tl_current_thread = th;
     var stack_anchor: usize = 0;
     const sp_approx = @intFromPtr(&stack_anchor);
     var stack_top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
@@ -570,9 +622,7 @@ fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     _ = teb.setUserGsBase(&thread_teb);
 
     const rc = teb.callWin64_1(th.start_addr, th.param);
-    th.exit_code.store(@truncate(rc), .release);
-    th.done.store(1, .release);
-    futexWakeU32(&th.done.raw, std.math.maxInt(i32));
+    notifyCurrentThreadExit(@truncate(rc));
     return null;
 }
 
@@ -648,8 +698,26 @@ fn futexWakeU32(raw_ptr: *const u32, count: u32) void {
     );
 }
 
-pub fn thunkTerminateThread(_: usize, _: u32) callconv(win64_cc) i32 {
+pub fn thunkTerminateThread(h: usize, exit_code: u32) callconv(win64_cc) i32 {
+    if (getSlot(h)) |slot| {
+        if (slot == .thread) {
+            const th = slot.thread;
+            th.exit_code.store(exit_code, .release);
+            th.done.store(1, .release);
+            futexWakeU32(&th.done.raw, std.math.maxInt(u32));
+        }
+    }
     return 1;
+}
+
+var g_shutting_down = std.atomic.Value(bool).init(false);
+
+pub fn markShuttingDown() void {
+    g_shutting_down.store(true, .release);
+}
+
+pub fn isShuttingDown() bool {
+    return g_shutting_down.load(.acquire);
 }
 
 pub fn createSemaphoreHandle(init_count: i32, max_count: i32) usize {
@@ -716,6 +784,14 @@ pub fn thunkResetEvent(h: usize) callconv(win64_cc) i32 {
 }
 
 pub fn thunkSleep(ms: u32) callconv(win64_cc) void {
+    if (ms > 0 and traceShutdownEnabled() and isMainThread()) {
+        const n = g_main_sleep_streak.fetchAdd(1, .monotonic) + 1;
+        if (n == 300) {
+            std.debug.print("vodka-sleep-loop: 300x Sleep({d}) tid={d} ret=0x{x}\n", .{
+                ms, thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
+    }
     const req = Timespec{
         .tv_sec = @intCast(ms / 1000),
         .tv_nsec = @intCast((ms % 1000) * 1_000_000),
@@ -729,8 +805,8 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
     }
     const slot = getSlot(h) orelse return WAIT_FAILED;
     const deadline: i64 = if (timeout_ms == INFINITE or timeout_ms == 0) 0 else nowMonoMs() + @as(i64, timeout_ms);
-    const trace_stall = timeout_ms == INFINITE and std.c.getenv("VODKA_TRACE_THUNK") != null;
-    const wait_start_ms: i64 = if (trace_stall) nowMonoMs() else 0;
+    const trace_stall = timeout_ms == INFINITE and traceShutdownEnabled() and (slot == .thread or isShuttingDown() or isMainThread());
+    var wait_start_ms: i64 = if (trace_stall) nowMonoMs() else 0;
     var stall_logged = false;
     while (true) {
         var wait_ptr: ?*const u32 = null;
@@ -767,16 +843,36 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
         var rem_opt: ?u32 = null;
         if (timeout_ms != INFINITE) {
             const rem = deadline - nowMonoMs();
-            if (rem <= 0) return WAIT_TIMEOUT;
+            if (rem <= 0) {
+                if (timeout_ms > 0 and traceShutdownEnabled() and isMainThread()) {
+                    const prev_h = g_main_poll_handle.swap(h, .monotonic);
+                    const n = if (prev_h == h) g_main_poll_streak.fetchAdd(1, .monotonic) + 1 else blk: {
+                        g_main_poll_streak.store(1, .monotonic);
+                        break :blk @as(u32, 1);
+                    };
+                    if (n == 300) {
+                        std.debug.print("vodka-wait-poll: 300x timeout h=0x{x} tag={s} timeout={d} tid={d} ret=0x{x}\n", .{
+                            h, @tagName(slot), timeout_ms, thunkGetCurrentThreadId(), @returnAddress(),
+                        });
+                    }
+                }
+                return WAIT_TIMEOUT;
+            }
             rem_opt = @intCast(@min(rem, std.math.maxInt(u32) - 1));
-        } else if (trace_stall and !stall_logged) {
+        } else if ((trace_stall or isShuttingDown()) and !stall_logged) {
+            if (wait_start_ms == 0) wait_start_ms = nowMonoMs();
             rem_opt = 3000;
         }
         if (wait_ptr) |wp| {
             futexWaitU32(wp, expected, rem_opt);
-            if (trace_stall and !stall_logged and nowMonoMs() - wait_start_ms >= 2900) {
+            if ((trace_stall or isShuttingDown()) and !stall_logged and wait_start_ms != 0 and nowMonoMs() - wait_start_ms >= 2900) {
                 stall_logged = true;
-                std.debug.print("vodka-wait: >3s on h=0x{x} tag={s} tid={d} ret=0x{x}\n", .{ h, @tagName(slot), thunkGetCurrentThreadId(), @returnAddress() });
+                if (slot == .thread) {
+                    const th = slot.thread;
+                    std.debug.print("vodka-wait: >3s on h=0x{x} tag=thread tid={d} target_tid={d} start=0x{x} ret=0x{x}\n", .{ h, thunkGetCurrentThreadId(), th.tid, th.start_addr, @returnAddress() });
+                } else {
+                    std.debug.print("vodka-wait: >3s on h=0x{x} tag={s} tid={d} ret=0x{x}\n", .{ h, @tagName(slot), thunkGetCurrentThreadId(), @returnAddress() });
+                }
             }
         } else {
             const step = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
@@ -809,17 +905,17 @@ pub fn thunkGetCommandLineW() callconv(win64_cc) [*:0]const u16 {
 }
 
 fn fallbackWinEnvVar(name: []const u8) ?[]const u8 {
-    if (std.ascii.eqlIgnoreCase(name, "USERPROFILE")) return "C:\\users\\Public";
-    if (std.ascii.eqlIgnoreCase(name, "LOCALAPPDATA")) return "C:\\users\\Public\\AppData\\Local";
-    if (std.ascii.eqlIgnoreCase(name, "APPDATA")) return "C:\\users\\Public\\AppData\\Roaming";
+    if (std.ascii.eqlIgnoreCase(name, "USERPROFILE")) return "C:\\users\\steamuser";
+    if (std.ascii.eqlIgnoreCase(name, "LOCALAPPDATA")) return "C:\\users\\steamuser\\AppData\\Local";
+    if (std.ascii.eqlIgnoreCase(name, "APPDATA")) return "C:\\users\\steamuser\\AppData\\Roaming";
     if (std.ascii.eqlIgnoreCase(name, "TEMP") or std.ascii.eqlIgnoreCase(name, "TMP")) return "Z:\\tmp";
     if (std.ascii.eqlIgnoreCase(name, "SystemRoot") or std.ascii.eqlIgnoreCase(name, "WINDIR")) return "C:\\Windows";
     if (std.ascii.eqlIgnoreCase(name, "ProgramData")) return "C:\\ProgramData";
     if (std.ascii.eqlIgnoreCase(name, "ProgramFiles")) return "C:\\Program Files";
-    if (std.ascii.eqlIgnoreCase(name, "USERNAME")) return "vodka";
+    if (std.ascii.eqlIgnoreCase(name, "USERNAME")) return "steamuser";
     if (std.ascii.eqlIgnoreCase(name, "COMPUTERNAME")) return "VODKA-PC";
     if (std.ascii.eqlIgnoreCase(name, "HOMEDRIVE")) return "C:";
-    if (std.ascii.eqlIgnoreCase(name, "HOMEPATH")) return "\\users\\Public";
+    if (std.ascii.eqlIgnoreCase(name, "HOMEPATH")) return "\\users\\steamuser";
     return null;
 }
 
@@ -1011,10 +1107,26 @@ pub fn resolveOsThunk(func_name: []const u8) ?usize {
     return null;
 }
 
+fn testExitThreadEntry(param: u64) callconv(win64_cc) usize {
+    _ = param;
+    exitCurrentThread(42);
+}
+
 test "OS thunks map file, heap, event, and thread primitives" {
     try std.testing.expect(resolveOsThunk("CreateFileW") != null);
     try std.testing.expect(resolveOsThunk("CreateThread") != null);
     try std.testing.expect(resolveOsThunk("WaitForSingleObject") != null);
     try std.testing.expect(resolveOsThunk("HeapAlloc") != null);
     try std.testing.expect(resolveOsThunk("VirtualAlloc") != null);
+
+    var tid: u32 = 0;
+    const th = thunkCreateThread(null, 0, @intFromPtr(&testExitThreadEntry), 0, 0, &tid);
+    try std.testing.expect(th != 0);
+    try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForSingleObject(th, 2000));
+    const exit_code: u32 = switch (getSlot(th).?) {
+        .thread => |t| t.exit_code.load(.acquire),
+        else => unreachable,
+    };
+    try std.testing.expectEqual(@as(u32, 42), exit_code);
+    try std.testing.expectEqual(@as(i32, 1), thunkCloseHandle(th));
 }

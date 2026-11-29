@@ -593,9 +593,11 @@ pub fn thunkOffsetRect(rc: ?*Rect, dx: i32, dy: i32) callconv(win64_cc) i32 {
     return 1;
 }
 
-pub fn thunkPtInRect(rc: ?*const Rect, pt: Point) callconv(win64_cc) i32 {
+pub fn thunkPtInRect(rc: ?*const Rect, pt_raw: u64) callconv(win64_cc) i32 {
     const r = rc orelse return 0;
-    return if (pt.x >= r.left and pt.x < r.right and pt.y >= r.top and pt.y < r.bottom) 1 else 0;
+    const px: i32 = @bitCast(@as(u32, @truncate(pt_raw)));
+    const py: i32 = @bitCast(@as(u32, @truncate(pt_raw >> 32)));
+    return if (px >= r.left and px < r.right and py >= r.top and py < r.bottom) 1 else 0;
 }
 
 pub fn thunkDestroyCursor(_: usize) callconv(win64_cc) i32 {
@@ -728,12 +730,14 @@ pub fn thunkDisplayConfigGetDeviceInfo(_: ?*anyopaque) callconv(win64_cc) i32 {
 }
 
 pub fn thunkEnableMouseInPointer(enable: i32) callconv(win64_cc) i32 {
-    g_mouse_in_pointer = (enable != 0);
+    const on = (enable != 0);
+    g_mouse_in_pointer = on;
+    gui_thunks.setMouseInPointerEnabled(on);
     return 1;
 }
 
 pub fn thunkIsMouseInPointerEnabled() callconv(win64_cc) i32 {
-    return if (g_mouse_in_pointer) 1 else 0;
+    return if (gui_thunks.isMouseInPointerEnabled()) 1 else 0;
 }
 
 pub fn thunkEnumChildWindows(_: usize, _: usize, _: isize) callconv(win64_cc) i32 {
@@ -963,6 +967,16 @@ fn scancodeToKeyName(sc: u8) []const u8 {
         0x44 => "F10",
         0x57 => "F11",
         0x58 => "F12",
+        0x47 => "Home",
+        0x48 => "Up",
+        0x49 => "Page Up",
+        0x4B => "Left",
+        0x4D => "Right",
+        0x4F => "End",
+        0x50 => "Down",
+        0x51 => "Page Down",
+        0x52 => "Insert",
+        0x53 => "Delete",
         else => "Key",
     };
 }
@@ -1005,7 +1019,28 @@ pub fn thunkGetParent(_: usize) callconv(win64_cc) usize {
     return 0;
 }
 
-pub fn thunkGetPointerInfo(_: u32, _: ?*anyopaque) callconv(win64_cc) i32 {
+pub fn thunkGetPointerInfo(pointer_id: u32, p_info: ?*anyopaque) callconv(win64_cc) i32 {
+    const out: ?*gui_thunks.PointerInfo = if (p_info) |p| @ptrCast(@alignCast(p)) else null;
+    return gui_thunks.getPointerInfo(pointer_id, out);
+}
+
+pub fn thunkGetPointerType(_: u32, p_type: ?*u32) callconv(win64_cc) i32 {
+    const out = p_type orelse return 0;
+    out.* = 4; // PT_MOUSE
+    return 1;
+}
+
+pub fn thunkGetPointerDevices(p_count: ?*u32, _: ?*anyopaque) callconv(win64_cc) i32 {
+    if (p_count) |c| c.* = 0;
+    return 1;
+}
+
+pub fn thunkGetPointerTouchOrPenInfo(_: u32, _: ?*anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+
+pub fn thunkGetPointerTouchOrPenInfoHistory(_: u32, p_count: ?*u32, _: ?*anyopaque) callconv(win64_cc) i32 {
+    if (p_count) |c| c.* = 0;
     return 0;
 }
 
@@ -1203,6 +1238,31 @@ const g_vk_sc_table = [_]VkScPair{
     .{ .vk = 0x79, .sc = 0x44 }, // VK_F10
     .{ .vk = 0x7A, .sc = 0x57 }, // VK_F11
     .{ .vk = 0x7B, .sc = 0x58 }, // VK_F12
+    .{ .vk = 0x24, .sc = 0x47 }, // VK_HOME
+    .{ .vk = 0x26, .sc = 0x48 }, // VK_UP
+    .{ .vk = 0x21, .sc = 0x49 }, // VK_PRIOR (PgUp)
+    .{ .vk = 0x25, .sc = 0x4B }, // VK_LEFT
+    .{ .vk = 0x27, .sc = 0x4D }, // VK_RIGHT
+    .{ .vk = 0x23, .sc = 0x4F }, // VK_END
+    .{ .vk = 0x28, .sc = 0x50 }, // VK_DOWN
+    .{ .vk = 0x22, .sc = 0x51 }, // VK_NEXT (PgDn)
+    .{ .vk = 0x2D, .sc = 0x52 }, // VK_INSERT
+    .{ .vk = 0x2E, .sc = 0x53 }, // VK_DELETE
+    .{ .vk = 0x60, .sc = 0x52 }, // VK_NUMPAD0
+    .{ .vk = 0x61, .sc = 0x4F }, // VK_NUMPAD1
+    .{ .vk = 0x62, .sc = 0x50 }, // VK_NUMPAD2
+    .{ .vk = 0x63, .sc = 0x51 }, // VK_NUMPAD3
+    .{ .vk = 0x64, .sc = 0x4B }, // VK_NUMPAD4
+    .{ .vk = 0x65, .sc = 0x4C }, // VK_NUMPAD5
+    .{ .vk = 0x66, .sc = 0x4D }, // VK_NUMPAD6
+    .{ .vk = 0x67, .sc = 0x47 }, // VK_NUMPAD7
+    .{ .vk = 0x68, .sc = 0x48 }, // VK_NUMPAD8
+    .{ .vk = 0x69, .sc = 0x49 }, // VK_NUMPAD9
+    .{ .vk = 0x6A, .sc = 0x37 }, // VK_MULTIPLY
+    .{ .vk = 0x6B, .sc = 0x4E }, // VK_ADD
+    .{ .vk = 0x6D, .sc = 0x4A }, // VK_SUBTRACT
+    .{ .vk = 0x6E, .sc = 0x53 }, // VK_DECIMAL
+    .{ .vk = 0x6F, .sc = 0x35 }, // VK_DIVIDE
 };
 
 fn vkToUnshiftedChar(vk: u32) u32 {
@@ -1331,7 +1391,7 @@ pub fn thunkToUnicode(
     return 1;
 }
 
-pub fn thunkMonitorFromPoint(_: Point, _: u32) callconv(win64_cc) usize {
+pub fn thunkMonitorFromPoint(_: u64, _: u32) callconv(win64_cc) usize {
     return PRIMARY_HMONITOR;
 }
 
@@ -2773,7 +2833,13 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "GetKeyboardLayoutNameW", @intFromPtr(&thunkGetKeyboardLayoutNameW) },
         .{ "GetMessageExtraInfo", @intFromPtr(&thunkGetMessageExtraInfo) },
         .{ "GetParent", @intFromPtr(&thunkGetParent) },
+        .{ "GetPointerDevices", @intFromPtr(&thunkGetPointerDevices) },
         .{ "GetPointerInfo", @intFromPtr(&thunkGetPointerInfo) },
+        .{ "GetPointerPenInfo", @intFromPtr(&thunkGetPointerTouchOrPenInfo) },
+        .{ "GetPointerPenInfoHistory", @intFromPtr(&thunkGetPointerTouchOrPenInfoHistory) },
+        .{ "GetPointerTouchInfo", @intFromPtr(&thunkGetPointerTouchOrPenInfo) },
+        .{ "GetPointerTouchInfoHistory", @intFromPtr(&thunkGetPointerTouchOrPenInfoHistory) },
+        .{ "GetPointerType", @intFromPtr(&thunkGetPointerType) },
         .{ "GetProcessDefaultLayout", @intFromPtr(&thunkGetProcessDefaultLayout) },
         .{ "GetRawInputBuffer", @intFromPtr(&thunkGetRawInputBuffer) },
         .{ "GetRawInputData", @intFromPtr(&thunkGetRawInputData) },
@@ -3124,7 +3190,7 @@ test "display, monitor, geometry, DPI, GDI32, and input behavior" {
     try std.testing.expectEqual(@as(isize, 42), g_test_mon_data);
 
     // MonitorFromPoint / MonitorFromRect
-    try std.testing.expectEqual(PRIMARY_HMONITOR, thunkMonitorFromPoint(.{ .x = 100, .y = 200 }, 2));
+    try std.testing.expectEqual(PRIMARY_HMONITOR, thunkMonitorFromPoint((@as(u64, 200) << 32) | 100, 2));
     const probe_rc = Rect{ .left = 0, .top = 0, .right = 100, .bottom = 100 };
     try std.testing.expectEqual(PRIMARY_HMONITOR, thunkMonitorFromRect(&probe_rc, 2));
 
@@ -3165,8 +3231,8 @@ test "display, monitor, geometry, DPI, GDI32, and input behavior" {
     try std.testing.expectEqual(@as(i32, 1), thunkOffsetRect(&r2, 5, -10));
     try std.testing.expectEqual(@as(i32, 15), r2.left);
     try std.testing.expectEqual(@as(i32, 10), r2.top);
-    try std.testing.expectEqual(@as(i32, 1), thunkPtInRect(&r2, .{ .x = 15, .y = 10 }));
-    try std.testing.expectEqual(@as(i32, 0), thunkPtInRect(&r2, .{ .x = 115, .y = 10 }));
+    try std.testing.expectEqual(@as(i32, 1), thunkPtInRect(&r2, (@as(u64, 10) << 32) | 15));
+    try std.testing.expectEqual(@as(i32, 0), thunkPtInRect(&r2, (@as(u64, 10) << 32) | 115));
 
     try std.testing.expectEqual(@as(i32, 1), thunkAdjustWindowRectExForDpi(&r1, WS_CAPTION | WS_THICKFRAME, 0, 0, 96));
     try std.testing.expectEqual(@as(i32, 2), r1.left);

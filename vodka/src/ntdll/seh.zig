@@ -1169,13 +1169,15 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     if (builtin.cpu.arch != .x86_64 or uctx_raw == null) _exit(128 + sig);
     const uc: *LinuxUContext64 = @ptrCast(@alignCast(uctx_raw.?));
     if (sig == 15) {
-        if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
+        if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
             const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
+            const rip: u64 = @bitCast(uc.gregs[REG_RIP]);
             std.debug.print("vodka-seh: SIGTERM rip=0x{x} rsp=0x{x} last_thunk={s}\n", .{
-                @as(u64, @bitCast(uc.gregs[REG_RIP])),
+                rip,
                 @as(u64, @bitCast(uc.gregs[REG_RSP])),
                 last_name,
             });
+            dumpMapsNear(rip);
         }
         _exit(143);
     }
@@ -1243,7 +1245,7 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     }
 
     // Unhandled Windows exception: restore default handler so crash diagnostics/core work cleanly.
-    if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
+    if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
         const fa = if (info.si_addr) |a| @intFromPtr(a) else 0;
         const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
         std.debug.print("vodka-seh: unhandled sig={d} code={d} err=0x{x} veh={d} cr2=0x{x} fault=0x{x} rip=0x{x} rsp=0x{x} rax=0x{x} rcx=0x{x} rdx=0x{x} last_thunk={s}\n", .{
@@ -1265,8 +1267,8 @@ pub fn installSignalHandlers() void {
         .sa_sigaction = &linuxSignalHandler,
         .sa_flags = SA_SIGINFO | SA_NODEFER,
     };
-    if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
-        _ = sigaction(15, &sa, null); // SIGTERM diagnostic dump when VODKA_TRACE_THUNK is set
+    if (std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
+        _ = sigaction(15, &sa, null); // SIGTERM diagnostic dump when tracing is enabled
     }
     const sigs = [_]c_int{ SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP };
     for (sigs) |s| _ = sigaction(s, &sa, null);

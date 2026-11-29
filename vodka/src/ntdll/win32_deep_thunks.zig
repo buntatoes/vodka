@@ -153,6 +153,8 @@ pub fn thunkTryAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) u8 
 pub fn thunkAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) void {
     const l = lock orelse return;
     const w = srwWord(l);
+    var start_ms: u64 = 0;
+    var logged = false;
     while (true) {
         const cur = w.load(.monotonic);
         if ((cur & (SRW_WRITER | SRW_COUNT_MASK)) == 0) {
@@ -163,7 +165,15 @@ pub fn thunkAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) void {
         if (cur != with_waiter) {
             _ = w.cmpxchgWeak(cur, with_waiter, .monotonic, .monotonic);
         }
-        futexWait(w, with_waiter, 0xFFFFFFFF);
+        const watch = !logged and os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown());
+        if (watch and start_ms == 0) start_ms = nowMsMonotonic();
+        futexWait(w, with_waiter, if (watch) 3000 else 0xFFFFFFFF);
+        if (watch and nowMsMonotonic() -| start_ms >= 2900) {
+            logged = true;
+            std.debug.print("vodka-srw-ex: >3s lock=0x{x} val=0x{x} tid={d} ret=0x{x}\n", .{
+                @intFromPtr(l), w.load(.acquire), os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
     }
 }
 
@@ -189,6 +199,8 @@ pub fn thunkTryAcquireSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) u8 {
 pub fn thunkAcquireSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) void {
     const l = lock orelse return;
     const w = srwWord(l);
+    var start_ms: u64 = 0;
+    var logged = false;
     while (true) {
         const cur = w.load(.monotonic);
         if ((cur & SRW_WRITER) == 0) {
@@ -202,7 +214,15 @@ pub fn thunkAcquireSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) void {
         if (cur != with_waiter) {
             _ = w.cmpxchgWeak(cur, with_waiter, .monotonic, .monotonic);
         }
-        futexWait(w, with_waiter, 0xFFFFFFFF);
+        const watch = !logged and os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown());
+        if (watch and start_ms == 0) start_ms = nowMsMonotonic();
+        futexWait(w, with_waiter, if (watch) 3000 else 0xFFFFFFFF);
+        if (watch and nowMsMonotonic() -| start_ms >= 2900) {
+            logged = true;
+            std.debug.print("vodka-srw-sh: >3s lock=0x{x} val=0x{x} tid={d} ret=0x{x}\n", .{
+                @intFromPtr(l), w.load(.acquire), os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
     }
 }
 
@@ -280,6 +300,8 @@ pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) vo
         c.recursion_count = 1;
         return;
     }
+    var start_ms: u64 = 0;
+    var logged = false;
     while (true) {
         const prev = c.lock_count.swap(2, .acquire);
         if (prev == 0) {
@@ -287,7 +309,15 @@ pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) vo
             c.recursion_count = 1;
             return;
         }
-        futexWait(&c.lock_count, 2, 0xFFFFFFFF);
+        const watch = !logged and os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown());
+        if (watch and start_ms == 0) start_ms = nowMsMonotonic();
+        futexWait(&c.lock_count, 2, if (watch) 3000 else 0xFFFFFFFF);
+        if (watch and nowMsMonotonic() -| start_ms >= 2900) {
+            logged = true;
+            std.debug.print("vodka-cs: >3s cs=0x{x} owner={d} cnt={d} tid={d} ret=0x{x}\n", .{
+                @intFromPtr(c), @atomicLoad(u64, &c.owning_thread, .acquire), c.lock_count.load(.acquire), tid, @returnAddress(),
+            });
+        }
     }
 }
 
@@ -350,7 +380,15 @@ pub fn thunkSleepConditionVariableCS(cv: ?*anyopaque, cs: ?*WinCriticalSection, 
     const start_ms = if (timeout_ms != 0xFFFFFFFF) nowMsMonotonic() else 0;
 
     thunkLeaveCriticalSection(lock);
-    futexWait(seq, snap, timeout_ms);
+    if (timeout_ms == 0xFFFFFFFF and os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown())) {
+        futexWait(seq, snap, 3000);
+        if (seq.load(.acquire) == snap) {
+            std.debug.print("vodka-cv-cs: >3s cv=0x{x} tid={d} ret=0x{x}\n", .{ @intFromPtr(c), os_thunks.thunkGetCurrentThreadId(), @returnAddress() });
+            futexWait(seq, snap, 0xFFFFFFFF);
+        }
+    } else {
+        futexWait(seq, snap, timeout_ms);
+    }
     thunkEnterCriticalSection(lock);
 
     if (seq.load(.acquire) != snap) return 1;
@@ -370,7 +408,15 @@ pub fn thunkSleepConditionVariableSRW(cv: ?*anyopaque, lock: ?*anyopaque, timeou
     const start_ms = if (timeout_ms != 0xFFFFFFFF) nowMsMonotonic() else 0;
 
     if (shared) thunkReleaseSRWLockShared(l) else thunkReleaseSRWLockExclusive(l);
-    futexWait(seq, snap, timeout_ms);
+    if (timeout_ms == 0xFFFFFFFF and os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown())) {
+        futexWait(seq, snap, 3000);
+        if (seq.load(.acquire) == snap) {
+            std.debug.print("vodka-cv-srw: >3s cv=0x{x} tid={d} ret=0x{x}\n", .{ @intFromPtr(c), os_thunks.thunkGetCurrentThreadId(), @returnAddress() });
+            futexWait(seq, snap, 0xFFFFFFFF);
+        }
+    } else {
+        futexWait(seq, snap, timeout_ms);
+    }
     if (shared) thunkAcquireSRWLockShared(l) else thunkAcquireSRWLockExclusive(l);
 
     if (seq.load(.acquire) != snap) return 1;
@@ -465,11 +511,13 @@ pub fn thunkWaitOnAddress(addr: ?*const anyopaque, cmp: ?*const anyopaque, size:
     const c = cmp orelse return 0;
     if (size != 1 and size != 2 and size != 4 and size != 8) return 0;
     const b = woaBucket(a);
-    const start_ms = if (timeout_ms != 0xFFFFFFFF) nowMsMonotonic() else 0;
+    const start_ms = if (timeout_ms != 0xFFFFFFFF or (os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown()))) nowMsMonotonic() else 0;
+    var logged = false;
     while (memBytesEqual(@ptrCast(a), @ptrCast(c), size)) {
         const snap = b.load(.acquire);
         if (!memBytesEqual(@ptrCast(a), @ptrCast(c), size)) return 1;
-        const rem: u32 = if (timeout_ms == 0xFFFFFFFF) 0xFFFFFFFF else blk: {
+        const watch = timeout_ms == 0xFFFFFFFF and !logged and os_thunks.traceShutdownEnabled() and (os_thunks.isMainThread() or os_thunks.isShuttingDown());
+        const rem: u32 = if (timeout_ms == 0xFFFFFFFF) (if (watch) 3000 else 0xFFFFFFFF) else blk: {
             const elapsed = nowMsMonotonic() -| start_ms;
             if (elapsed >= timeout_ms) {
                 os_thunks.thunkSetLastError(1460);
@@ -478,6 +526,12 @@ pub fn thunkWaitOnAddress(addr: ?*const anyopaque, cmp: ?*const anyopaque, size:
             break :blk @intCast(timeout_ms - elapsed);
         };
         futexWait(b, snap, rem);
+        if (watch and start_ms != 0 and nowMsMonotonic() -| start_ms >= 2900) {
+            logged = true;
+            std.debug.print("vodka-woa: >3s addr=0x{x} sz={d} tid={d} ret=0x{x}\n", .{
+                @intFromPtr(a), size, os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
+            });
+        }
     }
     return 1;
 }
@@ -1322,7 +1376,9 @@ pub fn thunkAlignedFree(ptr: ?*anyopaque) callconv(win64_cc) void {
 pub fn thunkBeginThreadEx(_: ?*anyopaque, stack_sz: usize, start_addr: usize, arg: u64, flags: u32, tid_out: ?*u32) callconv(win64_cc) usize {
     return os_thunks.thunkCreateThread(null, stack_sz, start_addr, arg, flags, tid_out);
 }
-pub fn thunkEndThreadEx(_: u32) callconv(win64_cc) void {}
+pub fn thunkEndThreadEx(code: u32) callconv(win64_cc) noreturn {
+    os_thunks.exitCurrentThread(code);
+}
 
 pub fn thunkCrtPuts(s: ?[*:0]const u8) callconv(win64_cc) c_int {
     const p = s orelse return -1;
