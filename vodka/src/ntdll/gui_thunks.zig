@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const path_mod = @import("path.zig");
 const teb = @import("teb.zig");
+const os_thunks = @import("os_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -17,17 +18,36 @@ const RTLD_NOW: c_int = 2;
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
+extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+fn nowTickMs() u32 {
+    var ts = Timespec{ .tv_sec = 0, .tv_nsec = 0 };
+    if (clock_gettime(1, &ts) == 0) { // CLOCK_MONOTONIC
+        const ms: u64 = @intCast(@max(ts.tv_sec, 0) * 1000 + @divTrunc(@max(ts.tv_nsec, 0), 1_000_000));
+        return @truncate(ms);
+    }
+    return 1;
+}
+const PollFd = extern struct { fd: c_int, events: i16, revents: i16 };
+extern "c" fn poll(fds: [*]PollFd, nfds: usize, timeout: c_int) c_int;
+const POLLIN: i16 = 0x0001;
 
 const WlCreateWinFn = *const fn (?[*:0]const u8, u32, u32) callconv(.c) u32;
 const WlFillRectFn = *const fn (u32, i32, i32, i32, i32, u32) callconv(.c) i32;
 const WlPresentFn = *const fn (u32) callconv(.c) i32;
 const WlDestroyWinFn = *const fn (u32) callconv(.c) i32;
 
-// Dynamic libwayland-client.so.0 ABI for live Vulkan VK_KHR_wayland_surface handles
+// Dynamic libwayland-client.so.0 ABI for live Vulkan VK_KHR_wayland_surface handles & wl_seat input
 const WlDisplayConnectFn = *const fn (?[*:0]const u8) callconv(.c) ?*anyopaque;
 const WlDisplayRoundtripFn = *const fn (?*anyopaque) callconv(.c) c_int;
 const WlDisplayDispatchPendingFn = *const fn (?*anyopaque) callconv(.c) c_int;
 const WlDisplayFlushFn = *const fn (?*anyopaque) callconv(.c) c_int;
+const WlDisplayGetFdFn = *const fn (?*anyopaque) callconv(.c) c_int;
+const WlDisplayPrepareReadFn = *const fn (?*anyopaque) callconv(.c) c_int;
+const WlDisplayCancelReadFn = *const fn (?*anyopaque) callconv(.c) void;
+const WlDisplayReadEventsFn = *const fn (?*anyopaque) callconv(.c) c_int;
 const WlProxyAddListenerFn = *const fn (?*anyopaque, *const anyopaque, ?*anyopaque) callconv(.c) c_int;
 const WlProxyDestroyFn = *const fn (?*anyopaque) callconv(.c) void;
 const WlProxyMarshalCtor0Fn = *const fn (?*anyopaque, u32, *const anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque;
@@ -35,7 +55,9 @@ const WlProxyMarshalCtorObjFn = *const fn (?*anyopaque, u32, *const anyopaque, ?
 const WlProxyMarshalCtorBindFn = *const fn (?*anyopaque, u32, *const anyopaque, u32, u32, [*:0]const u8, u32, ?*anyopaque) callconv(.c) ?*anyopaque;
 const WlProxyMarshal0Fn = *const fn (?*anyopaque, u32) callconv(.c) void;
 const WlProxyMarshalU32Fn = *const fn (?*anyopaque, u32, u32) callconv(.c) void;
+const WlProxyMarshalPtrFn = *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) void;
 const WlProxyMarshalStrFn = *const fn (?*anyopaque, u32, [*:0]const u8) callconv(.c) void;
+const WlProxyMarshalI32x2Fn = *const fn (?*anyopaque, u32, i32, i32) callconv(.c) void;
 
 const WlMessage = extern struct {
     name: [*:0]const u8,
@@ -55,6 +77,34 @@ const WlInterface = extern struct {
 var g_wl_null_types = [_]?*const WlInterface{ null, null, null, null };
 var g_xdg_get_surf_types = [_]?*const WlInterface{ &g_xdg_surface_interface, null };
 var g_xdg_get_top_types = [_]?*const WlInterface{&g_xdg_toplevel_interface};
+var g_wp_get_vp_types = [_]?*const WlInterface{ &g_wp_viewport_interface, null };
+
+const g_wp_viewporter_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "get_viewport", .signature = "no", .types = &g_wp_get_vp_types },
+};
+const g_wp_viewporter_interface = WlInterface{
+    .name = "wp_viewporter",
+    .version = 1,
+    .method_count = g_wp_viewporter_requests.len,
+    .methods = &g_wp_viewporter_requests,
+    .event_count = 0,
+    .events = null,
+};
+
+const g_wp_viewport_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "set_source", .signature = "ffff", .types = &g_wl_null_types },
+    .{ .name = "set_destination", .signature = "ii", .types = &g_wl_null_types },
+};
+const g_wp_viewport_interface = WlInterface{
+    .name = "wp_viewport",
+    .version = 1,
+    .method_count = g_wp_viewport_requests.len,
+    .methods = &g_wp_viewport_requests,
+    .event_count = 0,
+    .events = null,
+};
 
 const g_xdg_wm_base_requests = [_]WlMessage{
     .{ .name = "destroy", .signature = "", .types = &g_wl_null_types },
@@ -98,6 +148,16 @@ const g_xdg_toplevel_requests = [_]WlMessage{
     .{ .name = "set_parent", .signature = "?o", .types = &g_wl_null_types },
     .{ .name = "set_title", .signature = "s", .types = &g_wl_null_types },
     .{ .name = "set_app_id", .signature = "s", .types = &g_wl_null_types },
+    .{ .name = "show_window_menu", .signature = "ouii", .types = &g_wl_null_types },
+    .{ .name = "move", .signature = "ou", .types = &g_wl_null_types },
+    .{ .name = "resize", .signature = "ouu", .types = &g_wl_null_types },
+    .{ .name = "set_max_size", .signature = "ii", .types = &g_wl_null_types },
+    .{ .name = "set_min_size", .signature = "ii", .types = &g_wl_null_types },
+    .{ .name = "set_maximized", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "unset_maximized", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "set_fullscreen", .signature = "?o", .types = &g_wl_null_types },
+    .{ .name = "unset_fullscreen", .signature = "", .types = &g_wl_null_types },
+    .{ .name = "set_minimized", .signature = "", .types = &g_wl_null_types },
 };
 const g_xdg_toplevel_events = [_]WlMessage{
     .{ .name = "configure", .signature = "iia", .types = &g_wl_null_types },
@@ -128,6 +188,32 @@ const WlRegistryListener = extern struct {
     global_remove: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
 };
 
+const WlSeatListener = extern struct {
+    capabilities: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
+    name: *const fn (?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) void,
+};
+
+const WlPointerListener = extern struct {
+    enter: *const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque, i32, i32) callconv(.c) void,
+    leave: *const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque) callconv(.c) void,
+    motion: *const fn (?*anyopaque, ?*anyopaque, u32, i32, i32) callconv(.c) void,
+    button: *const fn (?*anyopaque, ?*anyopaque, u32, u32, u32, u32) callconv(.c) void,
+    axis: *const fn (?*anyopaque, ?*anyopaque, u32, u32, i32) callconv(.c) void,
+    frame: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    axis_source: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
+    axis_stop: *const fn (?*anyopaque, ?*anyopaque, u32, u32) callconv(.c) void,
+    axis_discrete: *const fn (?*anyopaque, ?*anyopaque, u32, i32) callconv(.c) void,
+};
+
+const WlKeyboardListener = extern struct {
+    keymap: *const fn (?*anyopaque, ?*anyopaque, u32, c_int, u32) callconv(.c) void,
+    enter: *const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque, ?*anyopaque) callconv(.c) void,
+    leave: *const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque) callconv(.c) void,
+    key: *const fn (?*anyopaque, ?*anyopaque, u32, u32, u32, u32) callconv(.c) void,
+    modifiers: *const fn (?*anyopaque, ?*anyopaque, u32, u32, u32, u32, u32) callconv(.c) void,
+    repeat_info: *const fn (?*anyopaque, ?*anyopaque, i32, i32) callconv(.c) void,
+};
+
 pub const WaylandSurfaceHandles = struct {
     wl_display: *anyopaque,
     wl_surface: *anyopaque,
@@ -142,9 +228,17 @@ const WlClientState = struct {
     registry: ?*anyopaque = null,
     compositor: ?*anyopaque = null,
     xdg_wm_base: ?*anyopaque = null,
+    viewporter: ?*anyopaque = null,
+    seat: ?*anyopaque = null,
+    pointer: ?*anyopaque = null,
+    keyboard: ?*anyopaque = null,
     fn_roundtrip: ?WlDisplayRoundtripFn = null,
     fn_dispatch_pending: ?WlDisplayDispatchPendingFn = null,
     fn_flush: ?WlDisplayFlushFn = null,
+    fn_get_fd: ?WlDisplayGetFdFn = null,
+    fn_prepare_read: ?WlDisplayPrepareReadFn = null,
+    fn_cancel_read: ?WlDisplayCancelReadFn = null,
+    fn_read_events: ?WlDisplayReadEventsFn = null,
     fn_add_listener: ?WlProxyAddListenerFn = null,
     fn_proxy_destroy: ?WlProxyDestroyFn = null,
     fn_marshal_ctor0: ?WlProxyMarshalCtor0Fn = null,
@@ -152,13 +246,577 @@ const WlClientState = struct {
     fn_marshal_bind: ?WlProxyMarshalCtorBindFn = null,
     fn_marshal0: ?WlProxyMarshal0Fn = null,
     fn_marshal_u32: ?WlProxyMarshalU32Fn = null,
+    fn_marshal_ptr: ?WlProxyMarshalPtrFn = null,
     fn_marshal_str: ?WlProxyMarshalStrFn = null,
+    fn_marshal_i32x2: ?WlProxyMarshalI32x2Fn = null,
     iface_registry: ?*const anyopaque = null,
     iface_compositor: ?*const anyopaque = null,
     iface_surface: ?*const anyopaque = null,
+    iface_seat: ?*const anyopaque = null,
+    iface_pointer: ?*const anyopaque = null,
+    iface_keyboard: ?*const anyopaque = null,
 };
 
 var g_wl_client = WlClientState{};
+var g_wl_pump_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var g_msg_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var g_raw_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var g_input_trace_checked: bool = false;
+var g_input_trace_on: bool = false;
+pub fn inputTraceEnabled() bool {
+    if (!g_input_trace_checked) {
+        g_input_trace_checked = true;
+        if (getenv("VODKA_INPUT_TRACE")) |v| {
+            g_input_trace_on = v[0] != 0 and v[0] != '0';
+        }
+    }
+    return g_input_trace_on;
+}
+pub fn inputTrace(comptime fmt: []const u8, args: anytype) void {
+    if (!inputTraceEnabled()) return;
+    var buf: [256]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    _ = write(2, s.ptr, s.len);
+}
+var g_key_state: [256]u8 = @splat(0);
+var g_key_pressed_since: [256]u8 = @splat(0);
+var g_mouse_buttons_mask: usize = 0;
+var g_pointer_hwnd: usize = 0;
+var g_shift_down: bool = false;
+
+fn mapWaylandPointerCoords(hwnd: usize, sx: i32, sy: i32) Point {
+    const lx = sx >> 8;
+    const ly = sy >> 8;
+    if (findWin(hwnd)) |rec| {
+        if (rec.wl_viewport_active and rec.wl_logical_w > 0 and rec.wl_logical_h > 0 and
+            (rec.wl_logical_w != rec.width or rec.wl_logical_h != rec.height))
+        {
+            const mx: i32 = @intCast(@divTrunc(@as(i64, lx) * @as(i64, rec.width), @as(i64, rec.wl_logical_w)));
+            const my: i32 = @intCast(@divTrunc(@as(i64, ly) * @as(i64, rec.height), @as(i64, rec.wl_logical_h)));
+            return .{ .x = std.math.clamp(mx, 0, @max(rec.width - 1, 0)), .y = std.math.clamp(my, 0, @max(rec.height - 1, 0)) };
+        }
+    }
+    return .{ .x = lx, .y = ly };
+}
+
+fn cursorScreenPos(hwnd: usize) Point {
+    const target = if (hwnd != 0) hwnd else findHwndByWlSurface(null);
+    if (findWin(target)) |rec| {
+        return .{ .x = rec.x + g_cursor_x, .y = rec.y + g_cursor_y };
+    }
+    return .{ .x = g_cursor_x, .y = g_cursor_y };
+}
+
+fn activateWindow(hwnd: usize) void {
+    if (hwnd == 0) return;
+    g_foreground_hwnd = hwnd;
+    g_focus_hwnd = hwnd;
+    g_pointer_hwnd = hwnd;
+    _ = thunkPostMessageW(hwnd, 0x001C, 1, 0); // WM_ACTIVATEAPP (TRUE)
+    _ = thunkPostMessageW(hwnd, 0x0006, 1, 0); // WM_ACTIVATE (WA_ACTIVE)
+    _ = thunkPostMessageW(hwnd, 0x0007, 0, 0); // WM_SETFOCUS
+}
+
+fn findHwndByWlSurface(surf: ?*anyopaque) usize {
+    if (surf) |s| {
+        for (&g_windows) |*rec| {
+            if (rec.hwnd != 0 and rec.wl_client_surface == s) return rec.hwnd;
+        }
+    }
+    if (g_foreground_hwnd != 0) return g_foreground_hwnd;
+    for (&g_windows) |*rec| {
+        if (rec.hwnd != 0) return rec.hwnd;
+    }
+    return 0;
+}
+
+fn evdevKeyToWinVk(code: u32) u8 {
+    return switch (code) {
+        1 => 0x1B, // ESC
+        2...10 => @intCast('1' + (code - 2)), // 1..9
+        11 => '0',
+        12 => 0xBD, // OEM_MINUS
+        13 => 0xBB, // OEM_PLUS
+        14 => 0x08, // BACK
+        15 => 0x09, // TAB
+        16 => 'Q',
+        17 => 'W',
+        18 => 'E',
+        19 => 'R',
+        20 => 'T',
+        21 => 'Y',
+        22 => 'U',
+        23 => 'I',
+        24 => 'O',
+        25 => 'P',
+        26 => 0xDB, // [
+        27 => 0xDD, // ]
+        28 => 0x0D, // RETURN
+        29 => 0x11, // CONTROL
+        30 => 'A',
+        31 => 'S',
+        32 => 'D',
+        33 => 'F',
+        34 => 'G',
+        35 => 'H',
+        36 => 'J',
+        37 => 'K',
+        38 => 'L',
+        39 => 0xBA, // ;
+        40 => 0xDE, // '
+        41 => 0xC0, // `
+        42 => 0x10, // LSHIFT -> VK_SHIFT
+        43 => 0xDC, // backslash
+        44 => 'Z',
+        45 => 'X',
+        46 => 'C',
+        47 => 'V',
+        48 => 'B',
+        49 => 'N',
+        50 => 'M',
+        51 => 0xBC, // ,
+        52 => 0xBE, // .
+        53 => 0xBF, // /
+        54 => 0x10, // RSHIFT -> VK_SHIFT
+        56 => 0x12, // LALT -> VK_MENU
+        57 => 0x20, // SPACE
+        58 => 0x14, // CAPITAL
+        59...68 => @intCast(0x70 + (code - 59)), // F1..F10
+        87 => 0x7A, // F11
+        88 => 0x7B, // F12
+        97 => 0x11, // RCTRL
+        100 => 0x12, // RALT
+        102 => 0x24, // HOME
+        103 => 0x26, // UP
+        104 => 0x21, // PRIOR (PgUp)
+        105 => 0x25, // LEFT
+        106 => 0x27, // RIGHT
+        107 => 0x23, // END
+        108 => 0x28, // DOWN
+        109 => 0x22, // NEXT (PgDn)
+        110 => 0x2D, // INSERT
+        111 => 0x2E, // DELETE
+        else => 0,
+    };
+}
+
+fn packClientCoords(x: i32, y: i32) isize {
+    const ux: u32 = @bitCast(x);
+    const uy: u32 = @bitCast(y);
+    return @intCast(((uy & 0xFFFF) << 16) | (ux & 0xFFFF));
+}
+
+const RawInputHeader = extern struct {
+    dwType: u32 = 0, // 0=RIM_TYPEMOUSE, 1=RIM_TYPEKEYBOARD
+    dwSize: u32 = 0,
+    hDevice: usize = 0,
+    wParam: usize = 0,
+};
+
+const RawMouse = extern struct {
+    usFlags: u16 = 0,
+    _pad0: u16 = 0,
+    usButtonFlags: u16 = 0,
+    usButtonData: u16 = 0,
+    ulRawButtons: u32 = 0,
+    lLastX: i32 = 0,
+    lLastY: i32 = 0,
+    ulExtraInformation: u32 = 0,
+};
+
+const RawKeyboard = extern struct {
+    MakeCode: u16 = 0,
+    Flags: u16 = 0,
+    Reserved: u16 = 0,
+    VKey: u16 = 0,
+    Message: u32 = 0,
+    ExtraInformation: u32 = 0,
+};
+
+const RawInputMousePacket = extern struct {
+    header: RawInputHeader = .{},
+    mouse: RawMouse = .{},
+};
+
+const RawInputKbdPacket = extern struct {
+    header: RawInputHeader = .{},
+    kbd: RawKeyboard = .{},
+};
+
+const RawInputSlot = struct {
+    handle: usize = 0,
+    size: u32 = 0,
+    bytes: [64]u8 = @splat(0),
+};
+
+const Ps2Scan = struct { make: u16, extended: bool };
+
+fn evdevKeyToPs2(code: u32) Ps2Scan {
+    return switch (code) {
+        97 => .{ .make = 0x1D, .extended = true }, // RCTRL
+        100 => .{ .make = 0x38, .extended = true }, // RALT
+        102 => .{ .make = 0x47, .extended = true }, // HOME
+        103 => .{ .make = 0x48, .extended = true }, // UP
+        104 => .{ .make = 0x49, .extended = true }, // PRIOR (PgUp)
+        105 => .{ .make = 0x4B, .extended = true }, // LEFT
+        106 => .{ .make = 0x4D, .extended = true }, // RIGHT
+        107 => .{ .make = 0x4F, .extended = true }, // END
+        108 => .{ .make = 0x50, .extended = true }, // DOWN
+        109 => .{ .make = 0x51, .extended = true }, // NEXT (PgDn)
+        110 => .{ .make = 0x52, .extended = true }, // INSERT
+        111 => .{ .make = 0x53, .extended = true }, // DELETE
+        else => .{ .make = @truncate(code & 0x7F), .extended = false },
+    };
+}
+
+const RAW_RING_CAP: usize = 2048;
+var g_raw_ring: [RAW_RING_CAP]RawInputSlot = @splat(.{});
+var g_raw_next_idx: usize = 0;
+var g_raw_next_handle: usize = 0x50001;
+
+fn pushRawInputBytes(hwnd: usize, src: []const u8) void {
+    if (hwnd == 0 or src.len > 64) return;
+    while (g_raw_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+    const idx = g_raw_next_idx % RAW_RING_CAP;
+    g_raw_next_idx +%= 1;
+    const h = g_raw_next_handle;
+    g_raw_next_handle += 1;
+    g_raw_ring[idx].handle = h;
+    g_raw_ring[idx].size = @intCast(src.len);
+    @memcpy(g_raw_ring[idx].bytes[0..src.len], src);
+    g_raw_lock.store(0, .release);
+    _ = thunkPostMessageW(hwnd, 0x00FF, 0, @bitCast(h)); // WM_INPUT (RIM_INPUT=0)
+}
+
+fn pushRawMouse(hwnd: usize, dx: i32, dy: i32, btn_flags: u16, btn_data: u16) void {
+    const pkt = RawInputMousePacket{
+        .header = .{ .dwType = 0, .dwSize = @sizeOf(RawInputMousePacket), .hDevice = 0x10001, .wParam = 0 },
+        .mouse = .{ .usFlags = 0, .usButtonFlags = btn_flags, .usButtonData = btn_data, .lLastX = dx, .lLastY = dy },
+    };
+    pushRawInputBytes(hwnd, std.mem.asBytes(&pkt));
+}
+
+fn pushRawKeyboard(hwnd: usize, scancode: u16, extended: bool, vk: u16, down: bool) void {
+    var flags: u16 = if (down) 0 else 1; // RI_KEY_MAKE / RI_KEY_BREAK
+    if (extended) flags |= 2; // RI_KEY_E0
+    const pkt = RawInputKbdPacket{
+        .header = .{ .dwType = 1, .dwSize = @sizeOf(RawInputKbdPacket), .hDevice = 0x10002, .wParam = 0 },
+        .kbd = .{
+            .MakeCode = scancode,
+            .Flags = flags,
+            .VKey = vk,
+            .Message = if (down) 0x0100 else 0x0101,
+        },
+    };
+    pushRawInputBytes(hwnd, std.mem.asBytes(&pkt));
+}
+
+pub fn thunkGetRawInputData(hraw: usize, ui_command: u32, p_data: ?*anyopaque, pcb_size: ?*u32, cb_size_header: u32) callconv(win64_cc) u32 {
+    const out_sz = pcb_size orelse return 0xFFFFFFFF;
+    const in_sz = out_sz.*;
+    while (g_raw_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+    defer g_raw_lock.store(0, .release);
+    for (&g_raw_ring) |*slot| {
+        if (slot.handle == hraw and slot.size > 0) {
+            // RID_HEADER = 0x10000005, RID_INPUT = 0x10000003
+            const want: u32 = if (ui_command == 0x10000005) @sizeOf(RawInputHeader) else slot.size;
+            if (p_data == null) {
+                out_sz.* = want;
+                inputTrace("vodka-in: GetRawInputData h=0x{x} cmd=0x{x} size-query -> want={d}\n", .{ hraw, ui_command, want });
+                return 0;
+            }
+            if (in_sz < want) {
+                out_sz.* = want;
+                inputTrace("vodka-in: GetRawInputData h=0x{x} cmd=0x{x} SMALL in={d} want={d}\n", .{ hraw, ui_command, in_sz, want });
+                return 0xFFFFFFFF;
+            }
+            const dst: [*]u8 = @ptrCast(p_data.?);
+            @memcpy(dst[0..want], slot.bytes[0..want]);
+            out_sz.* = want;
+            const S = struct { var n: u32 = 0; };
+            if (S.n < 20) {
+                S.n += 1;
+                inputTrace("vodka-in: GetRawInputData h=0x{x} cmd=0x{x} in={d} hdr={d} -> {d}\n", .{ hraw, ui_command, in_sz, cb_size_header, want });
+            }
+            return want;
+        }
+    }
+    inputTrace("vodka-in: GetRawInputData MISS h=0x{x} cmd=0x{x} in={d}\n", .{ hraw, ui_command, in_sz });
+    return 0xFFFFFFFF;
+}
+
+const RawInputDeviceListEntry = extern struct {
+    hDevice: usize,
+    dwType: u32,
+    _pad: u32 = 0,
+};
+
+pub fn thunkGetRawInputDeviceList(p_list: ?*anyopaque, pui_num: ?*u32, cb_size: u32) callconv(win64_cc) u32 {
+    inputTrace("vodka-in: GetRawInputDeviceList p={*} cb={d}\n", .{ p_list, cb_size });
+    const num = pui_num orelse return 0xFFFFFFFF;
+    if (p_list == null) {
+        num.* = 2;
+        return 0;
+    }
+    if (num.* < 2) {
+        num.* = 2;
+        return 0xFFFFFFFF;
+    }
+    const entries: [*]RawInputDeviceListEntry = @ptrCast(@alignCast(p_list.?));
+    entries[0] = .{ .hDevice = 0x10001, .dwType = 0 }; // RIM_TYPEMOUSE
+    entries[1] = .{ .hDevice = 0x10002, .dwType = 1 }; // RIM_TYPEKEYBOARD
+    num.* = 2;
+    return 2;
+}
+
+pub fn thunkGetRawInputDeviceInfoW(hdev: usize, ui_cmd: u32, p_data: ?*anyopaque, pcb_size: ?*u32) callconv(win64_cc) u32 {
+    const sz = pcb_size orelse return 0xFFFFFFFF;
+    inputTrace("vodka-in: GetRawInputDeviceInfoW h=0x{x} cmd=0x{x} p={*} sz={d}\n", .{ hdev, ui_cmd, p_data, sz.* });
+    // RIDI_DEVICENAME = 0x20000007
+    if (ui_cmd == 0x20000007) {
+        const name = if (hdev == 0x10002) "\\\\?\\HID#VODKA_KBD" else "\\\\?\\HID#VODKA_MOUSE";
+        const chars: u32 = @intCast(name.len + 1);
+        if (p_data == null) {
+            sz.* = chars;
+            return 0;
+        }
+        if (sz.* < chars) {
+            sz.* = chars;
+            return 0xFFFFFFFF;
+        }
+        const dst: [*]u16 = @ptrCast(@alignCast(p_data.?));
+        for (name, 0..) |c, i| dst[i] = c;
+        dst[name.len] = 0;
+        sz.* = chars;
+        return chars;
+    }
+    // RIDI_DEVICEINFO = 0x2000000B (32 bytes header+union)
+    if (ui_cmd == 0x2000000B) {
+        const info_sz: u32 = 32;
+        if (p_data == null) {
+            sz.* = info_sz;
+            return 0;
+        }
+        if (sz.* < info_sz) {
+            sz.* = info_sz;
+            return 0xFFFFFFFF;
+        }
+        const dst: [*]u8 = @ptrCast(p_data.?);
+        @memset(dst[0..info_sz], 0);
+        std.mem.writeInt(u32, dst[0..4], info_sz, .little);
+        std.mem.writeInt(u32, dst[4..8], if (hdev == 0x10002) 1 else 0, .little);
+        if (hdev == 0x10002) {
+            std.mem.writeInt(u32, dst[8..12], 4, .little); // dwType
+            std.mem.writeInt(u32, dst[20..24], 12, .little); // dwNumberOfFunctionKeys
+            std.mem.writeInt(u32, dst[28..32], 104, .little); // dwNumberOfKeysTotal
+        } else {
+            std.mem.writeInt(u32, dst[8..12], 1, .little); // dwId
+            std.mem.writeInt(u32, dst[12..16], 5, .little); // dwNumberOfButtons
+            std.mem.writeInt(u32, dst[16..20], 1000, .little); // dwSampleRate
+            std.mem.writeInt(u32, dst[20..24], 1, .little); // fHasHorizontalWheel
+        }
+        sz.* = info_sz;
+        return info_sz;
+    }
+    return 0xFFFFFFFF;
+}
+
+pub fn thunkGetRawInputDeviceInfoA(hdev: usize, ui_cmd: u32, p_data: ?*anyopaque, pcb_size: ?*u32) callconv(win64_cc) u32 {
+    if (ui_cmd == 0x20000007) {
+        const sz = pcb_size orelse return 0xFFFFFFFF;
+        const name = if (hdev == 0x10002) "\\\\?\\HID#VODKA_KBD" else "\\\\?\\HID#VODKA_MOUSE";
+        const chars: u32 = @intCast(name.len + 1);
+        if (p_data == null) {
+            sz.* = chars;
+            return 0;
+        }
+        if (sz.* < chars) {
+            sz.* = chars;
+            return 0xFFFFFFFF;
+        }
+        const dst: [*]u8 = @ptrCast(p_data.?);
+        @memcpy(dst[0..name.len], name);
+        dst[name.len] = 0;
+        sz.* = chars;
+        return chars;
+    }
+    return thunkGetRawInputDeviceInfoW(hdev, ui_cmd, p_data, pcb_size);
+}
+
+fn wlPtrEnterCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque, sx: i32, sy: i32) callconv(.c) void {
+    const hwnd = findHwndByWlSurface(surf);
+    g_pointer_hwnd = hwnd;
+    const pt = mapWaylandPointerCoords(hwnd, sx, sy);
+    g_cursor_x = pt.x;
+    g_cursor_y = pt.y;
+    inputTrace("vodka-in: wlPtrEnter hwnd=0x{x} raw=({d},{d}) mapped=({d},{d})\n", .{ hwnd, sx >> 8, sy >> 8, pt.x, pt.y });
+    if (hwnd != 0) {
+        if (g_foreground_hwnd != hwnd) activateWindow(hwnd);
+        _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+    }
+}
+fn wlPtrLeaveCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(.c) void {}
+fn wlPtrMotionCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, sx: i32, sy: i32) callconv(.c) void {
+    const hwnd = if (g_pointer_hwnd != 0) g_pointer_hwnd else findHwndByWlSurface(null);
+    const pt = mapWaylandPointerCoords(hwnd, sx, sy);
+    const dx = pt.x - g_cursor_x;
+    const dy = pt.y - g_cursor_y;
+    g_cursor_x = pt.x;
+    g_cursor_y = pt.y;
+    if (hwnd != 0) {
+        _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+        if (dx != 0 or dy != 0) pushRawMouse(hwnd, dx, dy, 0, 0);
+    }
+}
+fn wlPtrButtonCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, btn: u32, state: u32) callconv(.c) void {
+    const down = (state != 0);
+    const hwnd = if (g_pointer_hwnd != 0) g_pointer_hwnd else findHwndByWlSurface(null);
+    var vk: u8 = 0;
+    var msg: u32 = 0;
+    var mk: usize = 0;
+    var ri_btn: u16 = 0;
+    switch (btn) {
+        0x110 => { // BTN_LEFT
+            vk = 0x01;
+            msg = if (down) 0x0201 else 0x0202;
+            mk = 0x0001;
+            ri_btn = if (down) 0x0001 else 0x0002;
+        },
+        0x111 => { // BTN_RIGHT
+            vk = 0x02;
+            msg = if (down) 0x0204 else 0x0205;
+            mk = 0x0002;
+            ri_btn = if (down) 0x0004 else 0x0008;
+        },
+        0x112 => { // BTN_MIDDLE
+            vk = 0x04;
+            msg = if (down) 0x0207 else 0x0208;
+            mk = 0x0010;
+            ri_btn = if (down) 0x0010 else 0x0020;
+        },
+        else => return,
+    }
+    g_key_state[vk] = if (down) 0x80 else 0x00;
+    inputTrace("vodka-in: wlPtrBtn hwnd=0x{x} btn=0x{x} down={d} pos=({d},{d})\n", .{ hwnd, btn, @as(u32, if (down) 1 else 0), g_cursor_x, g_cursor_y });
+    if (down) g_key_pressed_since[vk] = 1;
+    if (down) g_mouse_buttons_mask |= mk else g_mouse_buttons_mask &= ~mk;
+    if (hwnd != 0) {
+        if (down and g_foreground_hwnd != hwnd) {
+            activateWindow(hwnd);
+        }
+        _ = thunkPostMessageW(hwnd, msg, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+        pushRawMouse(hwnd, 0, 0, ri_btn, 0);
+    }
+}
+fn wlPtrAxisCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, axis: u32, value: i32) callconv(.c) void {
+    if (axis != 0) return;
+    const hwnd = if (g_pointer_hwnd != 0) g_pointer_hwnd else findHwndByWlSurface(null);
+    if (hwnd != 0) {
+        const delta: i16 = if (value < 0) 120 else -120;
+        const wp: usize = (@as(usize, @as(u16, @bitCast(delta))) << 16) | (g_mouse_buttons_mask & 0xFFFF);
+        _ = thunkPostMessageW(hwnd, 0x020A, wp, packClientCoords(g_cursor_x, g_cursor_y));
+        pushRawMouse(hwnd, 0, 0, 0x0400, @bitCast(delta)); // RI_MOUSE_WHEEL
+    }
+}
+fn wlPtrFrameCb(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {}
+fn wlPtrAxisSourceCb(_: ?*anyopaque, _: ?*anyopaque, _: u32) callconv(.c) void {}
+fn wlPtrAxisStopCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32) callconv(.c) void {}
+fn wlPtrAxisDiscreteCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: i32) callconv(.c) void {}
+
+const g_wl_pointer_listener = WlPointerListener{
+    .enter = wlPtrEnterCb,
+    .leave = wlPtrLeaveCb,
+    .motion = wlPtrMotionCb,
+    .button = wlPtrButtonCb,
+    .axis = wlPtrAxisCb,
+    .frame = wlPtrFrameCb,
+    .axis_source = wlPtrAxisSourceCb,
+    .axis_stop = wlPtrAxisStopCb,
+    .axis_discrete = wlPtrAxisDiscreteCb,
+};
+
+fn wlKbdKeymapCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, fd: c_int, _: u32) callconv(.c) void {
+    if (fd >= 0) _ = close(fd);
+}
+fn wlKbdEnterCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    const hwnd = findHwndByWlSurface(surf);
+    if (hwnd != 0) {
+        activateWindow(hwnd);
+    }
+}
+fn wlKbdLeaveCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque) callconv(.c) void {
+    const hwnd = findHwndByWlSurface(surf);
+    if (hwnd != 0) {
+        _ = thunkPostMessageW(hwnd, 0x0008, 0, 0); // WM_KILLFOCUS
+        _ = thunkPostMessageW(hwnd, 0x001C, 0, 0); // WM_ACTIVATEAPP (FALSE)
+    }
+}
+fn wlKbdKeyCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, keycode: u32, state: u32) callconv(.c) void {
+    const vk = evdevKeyToWinVk(keycode);
+    if (vk == 0) return;
+    const down = (state != 0);
+    const ps2 = evdevKeyToPs2(keycode);
+    g_key_state[vk] = if (down) 0x80 else 0x00;
+    if (down) g_key_pressed_since[vk] = 1;
+    if (vk == 0x10) g_shift_down = down;
+    const hwnd = findHwndByWlSurface(null);
+    if (hwnd != 0) {
+        const ext_bit: usize = if (ps2.extended) 0x01000000 else 0;
+        const up_bits: usize = if (!down) 0xC0000000 else 0;
+        const lparam: isize = @intCast((@as(usize, ps2.make & 0xFF) << 16) | 1 | ext_bit | up_bits);
+        _ = thunkPostMessageW(hwnd, if (down) 0x0100 else 0x0101, vk, lparam);
+        pushRawKeyboard(hwnd, ps2.make, ps2.extended, vk, down);
+        if (down) {
+            const ch: u32 = if (vk >= 'A' and vk <= 'Z')
+                (if (g_shift_down) vk else vk + 32)
+            else if ((vk >= '0' and vk <= '9') or vk == 0x20 or vk == 0x0D or vk == 0x08)
+                vk
+            else
+                0;
+            if (ch != 0) _ = thunkPostMessageW(hwnd, 0x0102, ch, lparam); // WM_CHAR
+        }
+    }
+}
+fn wlKbdModifiersCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, mods_dep: u32, _: u32, _: u32, _: u32) callconv(.c) void {
+    g_shift_down = (mods_dep & 1) != 0;
+    g_key_state[0x10] = if ((mods_dep & 1) != 0) 0x80 else 0x00;
+    g_key_state[0x11] = if ((mods_dep & 4) != 0) 0x80 else 0x00;
+    g_key_state[0x12] = if ((mods_dep & 8) != 0) 0x80 else 0x00;
+}
+fn wlKbdRepeatInfoCb(_: ?*anyopaque, _: ?*anyopaque, _: i32, _: i32) callconv(.c) void {}
+
+const g_wl_keyboard_listener = WlKeyboardListener{
+    .keymap = wlKbdKeymapCb,
+    .enter = wlKbdEnterCb,
+    .leave = wlKbdLeaveCb,
+    .key = wlKbdKeyCb,
+    .modifiers = wlKbdModifiersCb,
+    .repeat_info = wlKbdRepeatInfoCb,
+};
+
+fn wlSeatCapabilitiesCb(_: ?*anyopaque, seat: ?*anyopaque, caps: u32) callconv(.c) void {
+    const ctor = g_wl_client.fn_marshal_ctor0 orelse return;
+    const al = g_wl_client.fn_add_listener orelse return;
+    if ((caps & 1) != 0 and g_wl_client.pointer == null) {
+        if (g_wl_client.iface_pointer) |pi| {
+            const ptr = ctor(seat, 0, pi, null); // wl_seat.get_pointer = opcode 0
+            g_wl_client.pointer = ptr;
+            if (ptr != null) _ = al(ptr, &g_wl_pointer_listener, null);
+        }
+    }
+    if ((caps & 2) != 0 and g_wl_client.keyboard == null) {
+        if (g_wl_client.iface_keyboard) |ki| {
+            const kbd = ctor(seat, 1, ki, null); // wl_seat.get_keyboard = opcode 1
+            g_wl_client.keyboard = kbd;
+            if (kbd != null) _ = al(kbd, &g_wl_keyboard_listener, null);
+        }
+    }
+}
+fn wlSeatNameCb(_: ?*anyopaque, _: ?*anyopaque, _: [*:0]const u8) callconv(.c) void {}
+const g_wl_seat_listener = WlSeatListener{
+    .capabilities = wlSeatCapabilitiesCb,
+    .name = wlSeatNameCb,
+};
 
 fn xdgWmBasePingCb(_: ?*anyopaque, wm_base: ?*anyopaque, serial: u32) callconv(.c) void {
     if (g_wl_client.fn_marshal_u32) |mu| mu(wm_base, 3, serial); // pong = opcode 3
@@ -174,8 +832,17 @@ fn xdgToplevelConfigureCb(data: ?*anyopaque, _: ?*anyopaque, w: i32, h: i32, _: 
     if (data) |d| {
         const rec: *WindowRecord = @ptrCast(@alignCast(d));
         if (w > 0 and h > 0) {
-            rec.width = w;
-            rec.height = h;
+            rec.wl_logical_w = w;
+            rec.wl_logical_h = h;
+            if (rec.wl_viewport) |vp| {
+                if (g_wl_client.fn_marshal_i32x2) |m2| {
+                    m2(vp, 2, w, h); // wp_viewport.set_destination(w, h)
+                    rec.wl_viewport_active = true;
+                }
+            }
+            inputTrace("vodka-in: xdgToplevelConfigure hwnd=0x{x} logical={d}x{d} client={d}x{d} vp={d}\n", .{
+                rec.hwnd, w, h, rec.width, rec.height, @as(u32, if (rec.wl_viewport_active) 1 else 0),
+            });
         }
     }
 }
@@ -208,6 +875,21 @@ fn wlRegistryGlobalCb(_: ?*anyopaque, reg: ?*anyopaque, name: u32, iface_c: [*:0
                 if (g_wl_client.fn_add_listener) |al| _ = al(wm, &g_xdg_wm_base_listener, null);
             }
         }
+    } else if (std.mem.eql(u8, iface, "wp_viewporter") and g_wl_client.viewporter == null) {
+        if (g_wl_client.fn_marshal_bind) |bind_fn| {
+            g_wl_client.viewporter = bind_fn(reg, 0, &g_wp_viewporter_interface, 1, name, iface_c, 1, null);
+        }
+    } else if (std.mem.eql(u8, iface, "wl_seat") and g_wl_client.seat == null) {
+        if (g_wl_client.fn_marshal_bind) |bind_fn| {
+            if (g_wl_client.iface_seat) |si| {
+                const ver = @min(version, 5);
+                const seat = bind_fn(reg, 0, si, ver, name, iface_c, ver, null);
+                g_wl_client.seat = seat;
+                if (seat != null) {
+                    if (g_wl_client.fn_add_listener) |al| _ = al(seat, &g_wl_seat_listener, null);
+                }
+            }
+        }
     }
 }
 
@@ -238,18 +920,28 @@ fn ensureWlClientConnected() bool {
     const marshal_raw = dlsym(h, "wl_proxy_marshal") orelse return false;
     const marshal0: WlProxyMarshal0Fn = @ptrCast(@alignCast(marshal_raw));
     const marshal_u32: WlProxyMarshalU32Fn = @ptrCast(@alignCast(marshal_raw));
+    const marshal_ptr: WlProxyMarshalPtrFn = @ptrCast(@alignCast(marshal_raw));
     const marshal_str: WlProxyMarshalStrFn = @ptrCast(@alignCast(marshal_raw));
+    const marshal_i32x2: WlProxyMarshalI32x2Fn = @ptrCast(@alignCast(marshal_raw));
 
     const iface_reg = dlsym(h, "wl_registry_interface") orelse return false;
     const iface_comp = dlsym(h, "wl_compositor_interface") orelse return false;
     const iface_surf = dlsym(h, "wl_surface_interface") orelse return false;
+    const iface_seat = dlsym(h, "wl_seat_interface");
+    const iface_pointer = dlsym(h, "wl_pointer_interface");
+    const iface_keyboard = dlsym(h, "wl_keyboard_interface");
     g_xdg_get_surf_types[1] = @ptrCast(@alignCast(iface_surf));
+    g_wp_get_vp_types[1] = @ptrCast(@alignCast(iface_surf));
 
     const disp = connect(null) orelse return false;
     g_wl_client.display = disp;
     g_wl_client.fn_roundtrip = roundtrip;
     g_wl_client.fn_dispatch_pending = dispatch_p;
     g_wl_client.fn_flush = flush_fn;
+    g_wl_client.fn_get_fd = if (dlsym(h, "wl_display_get_fd")) |p| @ptrCast(@alignCast(p)) else null;
+    g_wl_client.fn_prepare_read = if (dlsym(h, "wl_display_prepare_read")) |p| @ptrCast(@alignCast(p)) else null;
+    g_wl_client.fn_cancel_read = if (dlsym(h, "wl_display_cancel_read")) |p| @ptrCast(@alignCast(p)) else null;
+    g_wl_client.fn_read_events = if (dlsym(h, "wl_display_read_events")) |p| @ptrCast(@alignCast(p)) else null;
     g_wl_client.fn_add_listener = add_listener;
     g_wl_client.fn_proxy_destroy = proxy_destroy;
     g_wl_client.fn_marshal_ctor0 = marshal_ctor0;
@@ -257,28 +949,54 @@ fn ensureWlClientConnected() bool {
     g_wl_client.fn_marshal_bind = marshal_bind;
     g_wl_client.fn_marshal0 = marshal0;
     g_wl_client.fn_marshal_u32 = marshal_u32;
+    g_wl_client.fn_marshal_ptr = marshal_ptr;
     g_wl_client.fn_marshal_str = marshal_str;
+    g_wl_client.fn_marshal_i32x2 = marshal_i32x2;
     g_wl_client.iface_registry = iface_reg;
     g_wl_client.iface_compositor = iface_comp;
     g_wl_client.iface_surface = iface_surf;
+    g_wl_client.iface_seat = iface_seat;
+    g_wl_client.iface_pointer = iface_pointer;
+    g_wl_client.iface_keyboard = iface_keyboard;
 
     // wl_display_get_registry = opcode 1
     const reg = marshal_ctor0(disp, 1, iface_reg, null) orelse return false;
     g_wl_client.registry = reg;
     _ = add_listener(reg, &g_wl_reg_listener, null);
-    _ = roundtrip(disp);
+    _ = roundtrip(disp); // bind globals (compositor, xdg_wm_base, wl_seat)
+    _ = roundtrip(disp); // receive wl_seat.capabilities -> create wl_pointer & wl_keyboard
     if (g_wl_client.compositor != null) {
         g_wl_client.available = true;
     }
     return g_wl_client.available;
 }
 
-pub fn flushWaylandDisplay() void {
+pub fn pumpWaylandEvents() void {
     if (!g_wl_client.available) return;
-    if (g_wl_client.display) |d| {
-        if (g_wl_client.fn_dispatch_pending) |dp| _ = dp(d);
-        if (g_wl_client.fn_flush) |fl| _ = fl(d);
+    if (g_wl_pump_lock.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return;
+    defer g_wl_pump_lock.store(0, .release);
+
+    const d = g_wl_client.display orelse return;
+    if (g_wl_client.fn_dispatch_pending) |dp| _ = dp(d);
+    if (g_wl_client.fn_flush) |fl| _ = fl(d);
+
+    if (g_wl_client.fn_prepare_read) |prep| {
+        if (g_wl_client.fn_get_fd) |get_fd| {
+            if (prep(d) == 0) {
+                var pfd = [_]PollFd{.{ .fd = get_fd(d), .events = POLLIN, .revents = 0 }};
+                if (poll(&pfd, 1, 0) > 0 and (pfd[0].revents & POLLIN) != 0) {
+                    if (g_wl_client.fn_read_events) |re| _ = re(d);
+                } else {
+                    if (g_wl_client.fn_cancel_read) |cr| cr(d);
+                }
+            }
+            if (g_wl_client.fn_dispatch_pending) |dp| _ = dp(d);
+        }
     }
+}
+
+pub fn flushWaylandDisplay() void {
+    pumpWaylandEvents();
 }
 
 const WaylandVTable = struct {
@@ -399,26 +1117,48 @@ const ClassRecord = struct {
     name_len: usize = 0,
 };
 
+const WindowProp = struct {
+    in_use: bool = false,
+    name: [64]u8 = @splat(0),
+    name_len: usize = 0,
+    data: usize = 0,
+};
+
 const WindowRecord = struct {
     hwnd: usize = 0,
     wl_id: u32 = 0,
     wl_client_surface: ?*anyopaque = null,
     wl_xdg_surface: ?*anyopaque = null,
     wl_xdg_toplevel: ?*anyopaque = null,
+    wl_viewport: ?*anyopaque = null,
+    wl_viewport_active: bool = false,
     x: i32 = 0,
     y: i32 = 0,
     width: i32 = 640,
     height: i32 = 400,
+    wl_logical_w: i32 = 0,
+    wl_logical_h: i32 = 0,
+    creator_tid: u32 = 0,
     style: u32 = 0,
     ex_style: u32 = 0,
     hinstance: usize = 0,
     wndproc: usize = 0,
     user_data: isize = 0,
     visible: bool = false,
+    enabled: bool = true,
     needs_paint: bool = true,
+    class_name: [128]u8 = @splat(0),
+    class_name_len: usize = 0,
     title: [256]u8 = @splat(0),
     title_len: usize = 0,
+    props: [16]WindowProp = @splat(.{}),
 };
+
+pub fn getWindowClassName(hwnd: usize) ?[]const u8 {
+    const rec = findWin(hwnd) orelse return null;
+    if (rec.class_name_len > 0) return rec.class_name[0..rec.class_name_len];
+    return "VodkaWindow";
+}
 
 pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
     const rec = findWin(hwnd) orelse return null;
@@ -429,6 +1169,12 @@ pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
                     // wl_compositor_create_surface = opcode 0
                     rec.wl_client_surface = ctor(comp, 0, si, null);
                     if (rec.wl_client_surface) |s| {
+                        // Attach wp_viewport if available so compositor scales game resolution cleanly to fullscreen logical size.
+                        if (g_wl_client.viewporter) |vpr| {
+                            if (g_wl_client.fn_marshal_ctor_obj) |ctor_obj| {
+                                rec.wl_viewport = ctor_obj(vpr, 1, &g_wp_viewport_interface, null, s); // get_viewport
+                            }
+                        }
                         // Attach real xdg_surface + xdg_toplevel role so Wayland compositors display the window!
                         if (g_wl_client.xdg_wm_base) |wm| {
                             if (g_wl_client.fn_marshal_ctor_obj) |ctor_obj| {
@@ -451,6 +1197,11 @@ pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
                                             }
                                             ms(xt, 3, "vodka"); // set_app_id
                                         }
+                                        // Request Wayland fullscreen for fullscreen/borderless game windows.
+                                        const is_fs = (rec.width >= 1920 and rec.height >= 1080) or ((rec.style & 0x80000000) != 0 and rec.width >= 1280);
+                                        if (is_fs) {
+                                            if (g_wl_client.fn_marshal_ptr) |mp| mp(xt, 11, null); // xdg_toplevel.set_fullscreen(NULL)
+                                        }
                                     }
                                 }
                             }
@@ -460,6 +1211,7 @@ pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
                         if (g_wl_client.fn_roundtrip) |rt| {
                             if (g_wl_client.display) |d| _ = rt(d);
                         }
+                        activateWindow(rec.hwnd);
                         flushWaylandDisplay();
                     }
                 }
@@ -486,7 +1238,7 @@ pub fn getWindowExtent(hwnd: usize) struct { width: u32, height: u32 } {
     return .{ .width = 1280, .height = 720 };
 }
 
-const MSG_QUEUE_CAP: usize = 128;
+const MSG_QUEUE_CAP: usize = 4096;
 
 var g_brushes: [64]BrushEntry = @splat(.{});
 var g_next_brush: usize = 0x4000;
@@ -497,8 +1249,11 @@ var g_next_hwnd: usize = 0x10000;
 var g_last_wndproc: usize = 0;
 var g_foreground_hwnd: usize = 0;
 var g_focus_hwnd: usize = 0;
+var g_capture_hwnd: usize = 0;
+var g_current_cursor: usize = 0x3001;
 var g_cursor_x: i32 = 0;
 var g_cursor_y: i32 = 0;
+var g_last_msg_time: u32 = 1;
 
 // Ring-buffer Win32 message queue
 var g_msg_queue: [MSG_QUEUE_CAP]Msg = undefined;
@@ -508,7 +1263,26 @@ var g_msg_count: usize = 0;
 var g_quit_posted: bool = false;
 var g_quit_code: usize = 0;
 
+pub fn hasQueuedMessages() bool {
+    while (g_msg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+    defer g_msg_lock.store(0, .release);
+    return g_msg_count > 0 or g_quit_posted;
+}
+
 fn pushMessage(m: Msg) bool {
+    while (g_msg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+    defer g_msg_lock.store(0, .release);
+    // Coalesce consecutive WM_MOUSEMOVE messages for the same window and button state (matches Win32 behavior).
+    if (m.message == 0x0200 and g_msg_count > 0) {
+        const last_idx = (g_msg_tail + MSG_QUEUE_CAP - 1) % MSG_QUEUE_CAP;
+        if (g_msg_queue[last_idx].message == 0x0200 and
+            g_msg_queue[last_idx].hwnd == m.hwnd and
+            g_msg_queue[last_idx].wParam == m.wParam)
+        {
+            g_msg_queue[last_idx] = m;
+            return true;
+        }
+    }
     if (g_msg_count >= MSG_QUEUE_CAP) return false;
     g_msg_queue[g_msg_tail] = m;
     g_msg_tail = (g_msg_tail + 1) % MSG_QUEUE_CAP;
@@ -517,6 +1291,8 @@ fn pushMessage(m: Msg) bool {
 }
 
 fn popMatchingMessage(hwnd_filter: usize, msg_min: u32, msg_max: u32, remove: bool) ?Msg {
+    while (g_msg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+    defer g_msg_lock.store(0, .release);
     var i: usize = 0;
     while (i < g_msg_count) : (i += 1) {
         const idx = (g_msg_head + i) % MSG_QUEUE_CAP;
@@ -601,6 +1377,7 @@ fn createWindowInternal(class_name: []const u8, title: []const u8, ex_style: u32
             const hwnd = g_next_hwnd;
             g_next_hwnd += 0x10;
             const tlen = @min(title.len, rec.title.len - 1);
+            const clen = @min(class_name.len, rec.class_name.len - 1);
             rec.* = .{
                 .hwnd = hwnd,
                 .wl_id = wl_id,
@@ -608,15 +1385,20 @@ fn createWindowInternal(class_name: []const u8, title: []const u8, ex_style: u32
                 .y = if (y == @as(i32, @bitCast(@as(u32, 0x80000000)))) 0 else y,
                 .width = w,
                 .height = h,
+                .creator_tid = os_thunks.thunkGetCurrentThreadId(),
                 .style = style,
                 .ex_style = ex_style,
                 .hinstance = hinst,
                 .wndproc = wndproc,
                 .visible = (style & 0x10000000) != 0,
+                .enabled = true,
                 .needs_paint = true,
+                .class_name_len = clen,
                 .title_len = tlen,
             };
+            @memcpy(rec.class_name[0..clen], class_name[0..clen]);
             @memcpy(rec.title[0..tlen], title[0..tlen]);
+            inputTrace("vodka-in: CreateWin hwnd=0x{x} cls='{s}' title='{s}' {d}x{d} wndproc=0x{x}\n", .{ hwnd, class_name, title, w, h, wndproc });
             if (g_foreground_hwnd == 0) g_foreground_hwnd = hwnd;
             if (g_focus_hwnd == 0) g_focus_hwnd = hwnd;
             if (wndproc != 0) {
@@ -731,6 +1513,7 @@ pub fn thunkShowWindow(hwnd: usize, cmd: i32) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
     const was_vis: i32 = if (rec.visible) 1 else 0;
     rec.visible = (cmd != 0);
+    if (cmd != 0) activateWindow(hwnd);
     return was_vis;
 }
 
@@ -746,6 +1529,12 @@ pub fn thunkUpdateWindow(hwnd: usize) callconv(win64_cc) i32 {
 pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
     if (rec.wndproc != 0) _ = teb.callWin64_3(rec.wndproc, hwnd, WM_DESTROY, 0);
+    if (rec.wl_viewport) |vp| {
+        if (g_wl_client.fn_marshal0) |m0| m0(vp, 0); // wp_viewport.destroy
+        if (g_wl_client.fn_proxy_destroy) |pd| pd(vp);
+        rec.wl_viewport = null;
+        rec.wl_viewport_active = false;
+    }
     if (rec.wl_client_surface) |s| {
         if (g_wl_client.fn_proxy_destroy) |pd| pd(s);
         rec.wl_client_surface = null;
@@ -798,15 +1587,55 @@ pub fn thunkGetClientRect(hwnd: usize, rect: ?*Rect) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
     if (rect) |r| {
         r.* = .{ .left = 0, .top = 0, .right = rec.width, .bottom = rec.height };
+        const S = struct { var n: u32 = 0; };
+        if (S.n < 8) {
+            S.n += 1;
+            inputTrace("vodka-in: GetClientRect #{d} hwnd=0x{x} -> {d}x{d}\n", .{ S.n, hwnd, rec.width, rec.height });
+        }
         return 1;
     }
     return 0;
 }
 
+const WindowBorders = struct { left: i32, top: i32, right: i32, bottom: i32 };
+
+fn windowBorderDelta(style: u32, ex_style: u32) WindowBorders {
+    var bx: i32 = 0;
+    var by: i32 = 0;
+    if ((style & 0x00040000) != 0) { // WS_THICKFRAME
+        bx += 8;
+        by += 8;
+    } else if ((style & 0x00400000) != 0 or (ex_style & 0x00000001) != 0) { // WS_DLGFRAME | WS_EX_DLGMODALFRAME
+        bx += 3;
+        by += 3;
+    } else if ((style & 0x00800000) != 0) { // WS_BORDER
+        bx += 1;
+        by += 1;
+    }
+    if ((ex_style & 0x00000200) != 0) { // WS_EX_CLIENTEDGE
+        bx += 2;
+        by += 2;
+    } else if ((ex_style & 0x00020000) != 0) { // WS_EX_STATICEDGE
+        bx += 1;
+        by += 1;
+    }
+    var cap: i32 = 0;
+    if ((style & 0x00C00000) == 0x00C00000) { // WS_CAPTION
+        cap = if ((ex_style & 0x00000080) != 0) 18 else 23;
+    }
+    return .{ .left = bx, .top = by + cap, .right = bx, .bottom = by };
+}
+
 pub fn thunkGetWindowRect(hwnd: usize, rect: ?*Rect) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
     if (rect) |r| {
-        r.* = .{ .left = rec.x, .top = rec.y, .right = rec.x + rec.width, .bottom = rec.y + rec.height };
+        const bd = windowBorderDelta(rec.style, rec.ex_style);
+        r.* = .{
+            .left = rec.x - bd.left,
+            .top = rec.y - bd.top,
+            .right = rec.x + rec.width + bd.right,
+            .bottom = rec.y + rec.height + bd.bottom,
+        };
         return 1;
     }
     return 0;
@@ -814,25 +1643,55 @@ pub fn thunkGetWindowRect(hwnd: usize, rect: ?*Rect) callconv(win64_cc) i32 {
 
 pub fn thunkMoveWindow(hwnd: usize, x: i32, y: i32, w: i32, h: i32, repaint: i32) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
-    rec.x = x;
-    rec.y = y;
-    rec.width = @max(w, 1);
-    rec.height = @max(h, 1);
+    const bd = windowBorderDelta(rec.style, rec.ex_style);
+    const bw = bd.left + bd.right;
+    const bh = bd.top + bd.bottom;
+    rec.x = x + bd.left;
+    rec.y = y + bd.top;
+    const cw = @max(if (w > bw) w - bw else w, 1);
+    const ch = @max(if (h > bh) h - bh else h, 1);
+    rec.width = cw;
+    rec.height = ch;
     if (repaint != 0) rec.needs_paint = true;
     const lp: isize = @intCast((@as(usize, @intCast(rec.height & 0xFFFF)) << 16) | @as(usize, @intCast(rec.width & 0xFFFF)));
-    _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = 0, .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
+    _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
     return 1;
 }
 
 pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
+    const bd = windowBorderDelta(rec.style, rec.ex_style);
+    if ((flags & 0x0040) != 0) { // SWP_SHOWWINDOW
+        rec.visible = true;
+        if ((flags & 0x0010) == 0) activateWindow(hwnd); // !SWP_NOACTIVATE
+    } else if ((flags & 0x0080) != 0) { // SWP_HIDEWINDOW
+        rec.visible = false;
+    }
     if ((flags & 0x0002) == 0) { // !SWP_NOMOVE
-        rec.x = x;
-        rec.y = y;
+        rec.x = x + bd.left;
+        rec.y = y + bd.top;
     }
     if ((flags & 0x0001) == 0 and cx > 0 and cy > 0) { // !SWP_NOSIZE
-        rec.width = cx;
-        rec.height = cy;
+        const bw = bd.left + bd.right;
+        const bh = bd.top + bd.bottom;
+        const cw = if (cx > bw) cx - bw else cx;
+        const ch = if (cy > bh) cy - bh else cy;
+        const changed = (cw != rec.width or ch != rec.height);
+        rec.width = cw;
+        rec.height = ch;
+        inputTrace("vodka-in: SetWindowPos hwnd=0x{x} pos=({d},{d}) win={d}x{d} client={d}x{d} flags=0x{x} style=0x{x}\n", .{
+            hwnd, rec.x, rec.y, cx, cy, cw, ch, flags, rec.style,
+        });
+        if (changed) {
+            const lp: isize = @intCast((@as(usize, @intCast(ch & 0xFFFF)) << 16) | @as(usize, @intCast(cw & 0xFFFF)));
+            _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
+        }
+        if (rec.wl_xdg_toplevel) |xt| {
+            if (cw >= 1920 and ch >= 1080) {
+                if (g_wl_client.fn_marshal_ptr) |mp| mp(xt, 11, null); // xdg_toplevel.set_fullscreen(NULL)
+                flushWaylandDisplay();
+            }
+        }
     }
     return 1;
 }
@@ -880,7 +1739,10 @@ pub fn thunkSetWindowLongPtrW(hwnd: usize, idx: i32, val: isize) callconv(win64_
     const rec = findWin(hwnd) orelse return 0;
     const old = thunkGetWindowLongPtrW(hwnd, idx);
     switch (idx) {
-        GWLP_WNDPROC => rec.wndproc = @bitCast(val),
+        GWLP_WNDPROC => {
+            rec.wndproc = @bitCast(val);
+            inputTrace("vodka-in: SetWndProc hwnd=0x{x} proc=0x{x}\n", .{ hwnd, rec.wndproc });
+        },
         GWLP_HINSTANCE => rec.hinstance = @bitCast(val),
         GWLP_USERDATA => rec.user_data = val,
         GWL_STYLE => rec.style = @truncate(@as(usize, @bitCast(val))),
@@ -891,15 +1753,16 @@ pub fn thunkSetWindowLongPtrW(hwnd: usize, idx: i32, val: isize) callconv(win64_
 }
 
 pub fn thunkPostMessageW(hwnd: usize, message: u32, wparam: usize, lparam: isize) callconv(win64_cc) i32 {
+    const sp = cursorScreenPos(hwnd);
     return if (pushMessage(.{
         .hwnd = hwnd,
         .message = message,
         ._pad0 = 0,
         .wParam = wparam,
         .lParam = lparam,
-        .time = 0,
-        .pt_x = g_cursor_x,
-        .pt_y = g_cursor_y,
+        .time = nowTickMs(),
+        .pt_x = sp.x,
+        .pt_y = sp.y,
         .lPrivate = 0,
     })) 1 else 0;
 }
@@ -920,10 +1783,12 @@ pub fn thunkPostQuitMessage(code: i32) callconv(win64_cc) void {
 }
 
 pub fn thunkPeekMessageW(msg: ?*Msg, hwnd: usize, msg_min: u32, msg_max: u32, remove_flags: u32) callconv(win64_cc) i32 {
+    pumpWaylandEvents();
     const m = msg orelse return 0;
     const do_remove = (remove_flags & PM_REMOVE) != 0;
     if (popMatchingMessage(hwnd, msg_min, msg_max, do_remove)) |queued| {
         m.* = queued;
+        if (queued.time != 0) g_last_msg_time = queued.time;
         return 1;
     }
     if (g_quit_posted) {
@@ -963,16 +1828,37 @@ pub fn thunkTranslateMessage(_: ?*const Msg) callconv(win64_cc) i32 {
 pub fn thunkDispatchMessageW(msg: ?*const Msg) callconv(win64_cc) isize {
     const m = msg orelse return 0;
     const rec = findWin(m.hwnd) orelse return 0;
+    const S = struct { var n: u32 = 0; };
+    if (S.n < 30 or m.message == 0x00FF or m.message == 0x0201 or m.message == 0x0202 or m.message == 0x0100) {
+        S.n += 1;
+        inputTrace("vodka-in: Dispatch #{d} hwnd=0x{x} msg=0x{x} wp=0x{x} lp=0x{x} proc=0x{x}\n", .{
+            S.n, m.hwnd, m.message, m.wParam, @as(usize, @bitCast(m.lParam)), rec.wndproc,
+        });
+    }
     if (rec.wndproc != 0) {
         const Fn = *const fn (usize, u32, usize, isize) callconv(win64_cc) isize;
         const f: Fn = @ptrFromInt(rec.wndproc);
-        return f(m.hwnd, m.message, m.wParam, m.lParam);
+        const r = f(m.hwnd, m.message, m.wParam, m.lParam);
+        if (m.message == 0x00FF or m.message == 0x0201 or m.message == 0x0202 or m.message == 0x0100) {
+            inputTrace("vodka-in: DispatchRet msg=0x{x} ret=0x{x}\n", .{ m.message, @as(usize, @bitCast(r)) });
+        }
+        return r;
     }
     return 0;
 }
 
-pub fn thunkDefWindowProcW(_: usize, _: u32, _: usize, _: isize) callconv(win64_cc) isize {
-    return 0;
+pub fn thunkDefWindowProcW(_: usize, msg: u32, _: usize, _: isize) callconv(win64_cc) isize {
+    return switch (msg) {
+        0x0084 => 1, // WM_NCHITTEST -> HTCLIENT
+        0x0021 => 1, // WM_MOUSEACTIVATE -> MA_ACTIVATE
+        0x0020 => 1, // WM_SETCURSOR
+        0x0014 => 1, // WM_ERASEBKGND
+        0x0086 => 1, // WM_NCACTIVATE
+        else => 0,
+    };
+}
+pub fn thunkGetDpiForWindow(_: usize) callconv(win64_cc) u32 {
+    return 96;
 }
 
 pub fn thunkGetDesktopWindow() callconv(win64_cc) usize {
@@ -994,8 +1880,14 @@ pub fn thunkSetFocus(hwnd: usize) callconv(win64_cc) usize {
     return prev;
 }
 pub fn thunkGetCursorPos(pt: ?*Point) callconv(win64_cc) i32 {
+    pumpWaylandEvents();
     const p = pt orelse return 0;
-    p.* = .{ .x = g_cursor_x, .y = g_cursor_y };
+    p.* = cursorScreenPos(g_pointer_hwnd);
+    const S = struct { var n: u32 = 0; };
+    if (S.n < 5) {
+        S.n += 1;
+        inputTrace("vodka-in: GetCursorPos #{d} -> ({d},{d})\n", .{ S.n, p.x, p.y });
+    }
     return 1;
 }
 pub fn thunkScreenToClient(hwnd: usize, pt: ?*Point) callconv(win64_cc) i32 {
@@ -1014,8 +1906,43 @@ pub fn thunkClientToScreen(hwnd: usize, pt: ?*Point) callconv(win64_cc) i32 {
     }
     return 1;
 }
-pub fn thunkGetKeyState(_: i32) callconv(win64_cc) i16 {
-    return 0;
+pub fn thunkGetKeyState(vk_raw: i32) callconv(win64_cc) i16 {
+    pumpWaylandEvents();
+    if (vk_raw < 0 or vk_raw >= 256) return 0;
+    const st = g_key_state[@intCast(vk_raw)];
+    return if ((st & 0x80) != 0) @bitCast(@as(u16, 0x8001)) else 0;
+}
+pub fn thunkGetAsyncKeyState(vk_raw: i32) callconv(win64_cc) i16 {
+    pumpWaylandEvents();
+    if (vk_raw < 0 or vk_raw >= 256) return 0;
+    const idx: usize = @intCast(vk_raw);
+    const down = (g_key_state[idx] & 0x80) != 0;
+    const sticky = g_key_pressed_since[idx] != 0;
+    g_key_pressed_since[idx] = 0;
+    var res: u16 = 0;
+    if (down) res |= 0x8000;
+    if (sticky or down) res |= 0x0001;
+    return @bitCast(res);
+}
+pub fn thunkGetKeyboardState(buf: ?[*]u8) callconv(win64_cc) i32 {
+    pumpWaylandEvents();
+    const dst = buf orelse return 0;
+    @memcpy(dst[0..256], &g_key_state);
+    return 1;
+}
+pub fn thunkWindowFromPoint(_: u64) callconv(win64_cc) usize {
+    pumpWaylandEvents();
+    return findHwndByWlSurface(null);
+}
+pub fn thunkGetMessagePos() callconv(win64_cc) u32 {
+    pumpWaylandEvents();
+    const sp = cursorScreenPos(g_pointer_hwnd);
+    const ux: u32 = @bitCast(sp.x);
+    const uy: u32 = @bitCast(sp.y);
+    return ((uy & 0xFFFF) << 16) | (ux & 0xFFFF);
+}
+pub fn thunkGetMessageTime() callconv(win64_cc) i32 {
+    return @bitCast(g_last_msg_time);
 }
 pub fn thunkGetSystemMetrics(idx: i32) callconv(win64_cc) i32 {
     return switch (idx) {
@@ -1077,7 +2004,9 @@ pub fn thunkUnregisterClass(_: ?*const anyopaque, _: usize) callconv(win64_cc) i
     return 1;
 }
 pub fn thunkSetCursor(h: usize) callconv(win64_cc) usize {
-    return h;
+    const prev = g_current_cursor;
+    g_current_cursor = h;
+    return prev;
 }
 pub fn thunkShowCursor(_: i32) callconv(win64_cc) i32 {
     return 0;
@@ -1085,12 +2014,286 @@ pub fn thunkShowCursor(_: i32) callconv(win64_cc) i32 {
 pub fn thunkClipCursor(_: ?*const Rect) callconv(win64_cc) i32 {
     return 1;
 }
-pub fn thunkGetWindowThreadProcessId(_: usize, out_pid: ?*u32) callconv(win64_cc) u32 {
-    if (out_pid) |p| p.* = 1000;
-    return 1000;
+pub fn thunkGetClipCursor(lp_rect: ?*Rect) callconv(win64_cc) i32 {
+    const r = lp_rect orelse return 0;
+    if (findWin(findHwndByWlSurface(null))) |rec| {
+        r.* = .{ .left = rec.x, .top = rec.y, .right = rec.x + rec.width, .bottom = rec.y + rec.height };
+    } else {
+        r.* = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    }
+    return 1;
+}
+pub fn thunkSetCursorPos(x: i32, y: i32) callconv(win64_cc) i32 {
+    if (findWin(findHwndByWlSurface(null))) |rec| {
+        g_cursor_x = x - rec.x;
+        g_cursor_y = y - rec.y;
+    } else {
+        g_cursor_x = x;
+        g_cursor_y = y;
+    }
+    return 1;
+}
+pub fn thunkGetCapture() callconv(win64_cc) usize {
+    return g_capture_hwnd;
+}
+pub fn thunkSetCapture(hwnd: usize) callconv(win64_cc) usize {
+    const prev = g_capture_hwnd;
+    g_capture_hwnd = hwnd;
+    return prev;
+}
+pub fn thunkReleaseCapture() callconv(win64_cc) i32 {
+    g_capture_hwnd = 0;
+    return 1;
+}
+pub fn thunkIsWindowEnabled(hwnd: usize) callconv(win64_cc) i32 {
+    if (findWin(hwnd)) |rec| return if (rec.enabled) 1 else 0;
+    return 0;
+}
+pub fn thunkEnableWindow(hwnd: usize, enable: i32) callconv(win64_cc) i32 {
+    const rec = findWin(hwnd) orelse return 0;
+    const was_disabled: i32 = if (!rec.enabled) 1 else 0;
+    rec.enabled = (enable != 0);
+    return was_disabled;
+}
+pub fn thunkGetAncestor(hwnd: usize, flags: u32) callconv(win64_cc) usize {
+    if (findWin(hwnd) == null) return 0;
+    return switch (flags) {
+        1 => 0, // GA_PARENT
+        2, 3 => hwnd, // GA_ROOT / GA_ROOTOWNER
+        else => 0,
+    };
+}
+pub fn thunkChildWindowFromPoint(hwnd: usize, _: u64) callconv(win64_cc) usize {
+    return if (findWin(hwnd) != null) hwnd else 0;
+}
+pub fn thunkChildWindowFromPointEx(hwnd: usize, _: u64, _: u32) callconv(win64_cc) usize {
+    return if (findWin(hwnd) != null) hwnd else 0;
+}
+pub fn thunkMapWindowPoints(hwnd_from: usize, hwnd_to: usize, lp_pts: ?[*]Point, c_pts: u32) callconv(win64_cc) i32 {
+    const pts = lp_pts orelse return 0;
+    var dx: i32 = 0;
+    var dy: i32 = 0;
+    if (hwnd_from != 0) {
+        if (findWin(hwnd_from)) |rf| {
+            dx += rf.x;
+            dy += rf.y;
+        }
+    }
+    if (hwnd_to != 0) {
+        if (findWin(hwnd_to)) |rt| {
+            dx -= rt.x;
+            dy -= rt.y;
+        }
+    }
+    for (0..c_pts) |i| {
+        pts[i].x +%= dx;
+        pts[i].y +%= dy;
+    }
+    const ux: u32 = @bitCast(dx);
+    const uy: u32 = @bitCast(dy);
+    return @bitCast(((uy & 0xFFFF) << 16) | (ux & 0xFFFF));
+}
+const CursorInfo = extern struct {
+    cbSize: u32,
+    flags: u32,
+    hCursor: usize,
+    ptScreenPos: Point,
+};
+pub fn thunkGetCursorInfo(pci: ?*CursorInfo) callconv(win64_cc) i32 {
+    pumpWaylandEvents();
+    const ci = pci orelse return 0;
+    ci.flags = 1; // CURSOR_SHOWING
+    ci.hCursor = g_current_cursor;
+    ci.ptScreenPos = cursorScreenPos(g_pointer_hwnd);
+    return 1;
+}
+const WindowInfo = extern struct {
+    cbSize: u32,
+    rcWindow: Rect,
+    rcClient: Rect,
+    dwStyle: u32,
+    dwExStyle: u32,
+    dwWindowStatus: u32,
+    cxWindowBorders: u32,
+    cyWindowBorders: u32,
+    atomWindowType: u16,
+    wCreatorVersion: u16,
+};
+pub fn thunkGetWindowInfo(hwnd: usize, pwi: ?*WindowInfo) callconv(win64_cc) i32 {
+    const rec = findWin(hwnd) orelse return 0;
+    const wi = pwi orelse return 0;
+    const bd = windowBorderDelta(rec.style, rec.ex_style);
+    wi.* = .{
+        .cbSize = @sizeOf(WindowInfo),
+        .rcWindow = .{ .left = rec.x - bd.left, .top = rec.y - bd.top, .right = rec.x + rec.width + bd.right, .bottom = rec.y + rec.height + bd.bottom },
+        .rcClient = .{ .left = rec.x, .top = rec.y, .right = rec.x + rec.width, .bottom = rec.y + rec.height },
+        .dwStyle = rec.style | (if (rec.visible) @as(u32, 0x10000000) else 0),
+        .dwExStyle = rec.ex_style,
+        .dwWindowStatus = if (g_foreground_hwnd == hwnd) 1 else 0, // WS_ACTIVECAPTION
+        .cxWindowBorders = @intCast(@max(bd.left, 0)),
+        .cyWindowBorders = @intCast(@max(bd.bottom, 0)),
+        .atomWindowType = 0xC001,
+        .wCreatorVersion = 0x0A00,
+    };
+    return 1;
+}
+pub fn thunkGetQueueStatus(flags: u32) callconv(win64_cc) u32 {
+    pumpWaylandEvents();
+    if (!hasQueuedMessages()) return 0;
+    const active = flags & 0x04FF;
+    return (active << 16) | active;
+}
+pub fn thunkDefRawInputProc(_: ?*const anyopaque, _: i32, _: u32) callconv(win64_cc) isize {
+    return 0;
+}
+fn formatAtomKey(ptr: usize, buf: *[20]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "#{d}", .{ptr & 0xFFFF}) catch "#0";
+}
+fn getPropInternal(hwnd: usize, name: []const u8) usize {
+    const rec = findWin(hwnd) orelse return 0;
+    for (rec.props) |p| {
+        if (p.in_use and asciiEqlIgnoreCase(p.name[0..p.name_len], name)) return p.data;
+    }
+    return 0;
+}
+fn setPropInternal(hwnd: usize, name: []const u8, data: usize) i32 {
+    const rec = findWin(hwnd) orelse return 0;
+    for (&rec.props) |*p| {
+        if (p.in_use and asciiEqlIgnoreCase(p.name[0..p.name_len], name)) {
+            p.data = data;
+            return 1;
+        }
+    }
+    for (&rec.props) |*p| {
+        if (!p.in_use) {
+            const n = @min(name.len, p.name.len - 1);
+            p.* = .{ .in_use = true, .name_len = n, .data = data };
+            @memcpy(p.name[0..n], name[0..n]);
+            return 1;
+        }
+    }
+    return 0;
+}
+fn removePropInternal(hwnd: usize, name: []const u8) usize {
+    const rec = findWin(hwnd) orelse return 0;
+    for (&rec.props) |*p| {
+        if (p.in_use and asciiEqlIgnoreCase(p.name[0..p.name_len], name)) {
+            const old = p.data;
+            p.in_use = false;
+            return old;
+        }
+    }
+    return 0;
+}
+pub fn thunkGetPropA(hwnd: usize, name: ?[*:0]const u8) callconv(win64_cc) usize {
+    const ptr = @intFromPtr(name);
+    if (ptr == 0) return 0;
+    if (ptr < 0x10000) {
+        var abuf: [20]u8 = undefined;
+        return getPropInternal(hwnd, formatAtomKey(ptr, &abuf));
+    }
+    return getPropInternal(hwnd, std.mem.span(name.?));
+}
+pub fn thunkGetPropW(hwnd: usize, name: ?[*:0]const u16) callconv(win64_cc) usize {
+    const ptr = @intFromPtr(name);
+    if (ptr == 0) return 0;
+    if (ptr < 0x10000) {
+        var abuf: [20]u8 = undefined;
+        return getPropInternal(hwnd, formatAtomKey(ptr, &abuf));
+    }
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, name.?) catch return 0;
+    defer std.heap.c_allocator.free(utf8);
+    return getPropInternal(hwnd, utf8);
+}
+pub fn thunkSetPropA(hwnd: usize, name: ?[*:0]const u8, data: usize) callconv(win64_cc) i32 {
+    const ptr = @intFromPtr(name);
+    if (ptr == 0) return 0;
+    if (ptr < 0x10000) {
+        var abuf: [20]u8 = undefined;
+        return setPropInternal(hwnd, formatAtomKey(ptr, &abuf), data);
+    }
+    return setPropInternal(hwnd, std.mem.span(name.?), data);
+}
+pub fn thunkSetPropW(hwnd: usize, name: ?[*:0]const u16, data: usize) callconv(win64_cc) i32 {
+    const ptr = @intFromPtr(name);
+    if (ptr == 0) return 0;
+    if (ptr < 0x10000) {
+        var abuf: [20]u8 = undefined;
+        return setPropInternal(hwnd, formatAtomKey(ptr, &abuf), data);
+    }
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, name.?) catch return 0;
+    defer std.heap.c_allocator.free(utf8);
+    return setPropInternal(hwnd, utf8, data);
+}
+pub fn thunkRemovePropA(hwnd: usize, name: ?[*:0]const u8) callconv(win64_cc) usize {
+    const ptr = @intFromPtr(name);
+    if (ptr == 0) return 0;
+    if (ptr < 0x10000) {
+        var abuf: [20]u8 = undefined;
+        return removePropInternal(hwnd, formatAtomKey(ptr, &abuf));
+    }
+    return removePropInternal(hwnd, std.mem.span(name.?));
+}
+pub fn thunkRemovePropW(hwnd: usize, name: ?[*:0]const u16) callconv(win64_cc) usize {
+    const ptr = @intFromPtr(name);
+    if (ptr == 0) return 0;
+    if (ptr < 0x10000) {
+        var abuf: [20]u8 = undefined;
+        return removePropInternal(hwnd, formatAtomKey(ptr, &abuf));
+    }
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, name.?) catch return 0;
+    defer std.heap.c_allocator.free(utf8);
+    return removePropInternal(hwnd, utf8);
+}
+fn findWindowMatch(cls_opt: ?[]const u8, title_opt: ?[]const u8) usize {
+    for (&g_windows) |*rec| {
+        if (rec.hwnd == 0) continue;
+        if (cls_opt) |c| {
+            if (!asciiEqlIgnoreCase(rec.class_name[0..rec.class_name_len], c)) continue;
+        }
+        if (title_opt) |t| {
+            if (!asciiEqlIgnoreCase(rec.title[0..rec.title_len], t)) continue;
+        }
+        return rec.hwnd;
+    }
+    return 0;
+}
+pub fn thunkFindWindowA(cls_a: ?[*:0]const u8, title_a: ?[*:0]const u8) callconv(win64_cc) usize {
+    const c_opt: ?[]const u8 = if (cls_a != null and @intFromPtr(cls_a.?) >= 0x10000) std.mem.span(cls_a.?) else null;
+    const t_opt: ?[]const u8 = if (title_a != null) std.mem.span(title_a.?) else null;
+    return findWindowMatch(c_opt, t_opt);
+}
+pub fn thunkFindWindowW(cls_w: ?[*:0]const u16, title_w: ?[*:0]const u16) callconv(win64_cc) usize {
+    const c_opt: ?[]u8 = if (cls_w != null and @intFromPtr(cls_w.?) >= 0x10000)
+        (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, cls_w.?) catch null)
+    else
+        null;
+    defer if (c_opt) |c| std.heap.c_allocator.free(c);
+    const t_opt: ?[]u8 = if (title_w != null)
+        (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, title_w.?) catch null)
+    else
+        null;
+    defer if (t_opt) |t| std.heap.c_allocator.free(t);
+    return findWindowMatch(c_opt, t_opt);
+}
+pub fn thunkGetClassNameA(hwnd: usize, buf: ?[*]u8, max_cnt: i32) callconv(win64_cc) i32 {
+    const dst = buf orelse return 0;
+    if (max_cnt <= 0) return 0;
+    const cls = getWindowClassName(hwnd) orelse return 0;
+    const n = @min(cls.len, @as(usize, @intCast(max_cnt)) - 1);
+    @memcpy(dst[0..n], cls[0..n]);
+    dst[n] = 0;
+    return @intCast(n);
+}
+pub fn thunkGetWindowThreadProcessId(hwnd: usize, out_pid: ?*u32) callconv(win64_cc) u32 {
+    if (out_pid) |p| p.* = os_thunks.thunkGetCurrentProcessId();
+    if (findWin(hwnd)) |rec| {
+        if (rec.creator_tid != 0) return rec.creator_tid;
+    }
+    return os_thunks.thunkGetCurrentThreadId();
 }
 pub fn thunkMonitorFromWindow(_: usize, _: u32) callconv(win64_cc) usize {
-    return 0x7001;
+    return 0x10001;
 }
 const MonitorInfo = extern struct {
     cbSize: u32,
@@ -1098,11 +2301,38 @@ const MonitorInfo = extern struct {
     rcWork: Rect,
     dwFlags: u32,
 };
-pub fn thunkGetMonitorInfo(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i32 {
+const MonitorInfoExA = extern struct {
+    base: MonitorInfo,
+    szDevice: [32]u8,
+};
+const MonitorInfoExW = extern struct {
+    base: MonitorInfo,
+    szDevice: [32]u16,
+};
+pub fn thunkGetMonitorInfoA(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i32 {
     const mi = lpmi orelse return 0;
     mi.rcMonitor = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
     mi.rcWork = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
     mi.dwFlags = 1; // MONITORINFOF_PRIMARY
+    if (mi.cbSize >= @sizeOf(MonitorInfoExA)) {
+        const ex: *MonitorInfoExA = @ptrCast(mi);
+        @memset(&ex.szDevice, 0);
+        const dev = "\\\\.\\DISPLAY1";
+        @memcpy(ex.szDevice[0..dev.len], dev);
+    }
+    return 1;
+}
+pub fn thunkGetMonitorInfoW(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i32 {
+    const mi = lpmi orelse return 0;
+    mi.rcMonitor = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    mi.rcWork = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    mi.dwFlags = 1; // MONITORINFOF_PRIMARY
+    if (mi.cbSize >= @sizeOf(MonitorInfoExW)) {
+        const ex: *MonitorInfoExW = @ptrCast(mi);
+        @memset(&ex.szDevice, 0);
+        const dev = "\\\\.\\DISPLAY1";
+        for (dev, 0..) |c, i| ex.szDevice[i] = c;
+    }
     return 1;
 }
 pub fn thunkMessageBox(_: usize, _: ?*const anyopaque, _: ?*const anyopaque, _: u32) callconv(win64_cc) i32 {
@@ -1172,7 +2402,16 @@ pub fn resolveGuiThunk(func_name: []const u8) ?usize {
         .{ "ScreenToClient", @intFromPtr(&thunkScreenToClient) },
         .{ "ClientToScreen", @intFromPtr(&thunkClientToScreen) },
         .{ "GetKeyState", @intFromPtr(&thunkGetKeyState) },
-        .{ "GetAsyncKeyState", @intFromPtr(&thunkGetKeyState) },
+        .{ "GetAsyncKeyState", @intFromPtr(&thunkGetAsyncKeyState) },
+        .{ "GetKeyboardState", @intFromPtr(&thunkGetKeyboardState) },
+        .{ "WindowFromPoint", @intFromPtr(&thunkWindowFromPoint) },
+        .{ "GetMessagePos", @intFromPtr(&thunkGetMessagePos) },
+        .{ "GetMessageTime", @intFromPtr(&thunkGetMessageTime) },
+        .{ "GetRawInputData", @intFromPtr(&thunkGetRawInputData) },
+        .{ "GetRawInputDeviceList", @intFromPtr(&thunkGetRawInputDeviceList) },
+        .{ "GetRawInputDeviceInfoW", @intFromPtr(&thunkGetRawInputDeviceInfoW) },
+        .{ "GetRawInputDeviceInfoA", @intFromPtr(&thunkGetRawInputDeviceInfoA) },
+        .{ "GetDpiForWindow", @intFromPtr(&thunkGetDpiForWindow) },
         .{ "GetSystemMetrics", @intFromPtr(&thunkGetSystemMetrics) },
         .{ "LoadCursorW", @intFromPtr(&thunkLoadCursor) },
         .{ "LoadCursorA", @intFromPtr(&thunkLoadCursor) },
@@ -1183,13 +2422,38 @@ pub fn resolveGuiThunk(func_name: []const u8) ?usize {
         .{ "ReleaseDC", @intFromPtr(&thunkReleaseDC) },
         .{ "IsWindow", @intFromPtr(&thunkIsWindow) },
         .{ "IsWindowVisible", @intFromPtr(&thunkIsWindowVisible) },
+        .{ "IsWindowEnabled", @intFromPtr(&thunkIsWindowEnabled) },
+        .{ "EnableWindow", @intFromPtr(&thunkEnableWindow) },
+        .{ "GetCapture", @intFromPtr(&thunkGetCapture) },
+        .{ "SetCapture", @intFromPtr(&thunkSetCapture) },
+        .{ "ReleaseCapture", @intFromPtr(&thunkReleaseCapture) },
+        .{ "SetCursorPos", @intFromPtr(&thunkSetCursorPos) },
         .{ "SetCursor", @intFromPtr(&thunkSetCursor) },
         .{ "ShowCursor", @intFromPtr(&thunkShowCursor) },
         .{ "ClipCursor", @intFromPtr(&thunkClipCursor) },
+        .{ "GetClipCursor", @intFromPtr(&thunkGetClipCursor) },
+        .{ "GetCursorInfo", @intFromPtr(&thunkGetCursorInfo) },
+        .{ "GetWindowInfo", @intFromPtr(&thunkGetWindowInfo) },
+        .{ "GetAncestor", @intFromPtr(&thunkGetAncestor) },
+        .{ "ChildWindowFromPoint", @intFromPtr(&thunkChildWindowFromPoint) },
+        .{ "ChildWindowFromPointEx", @intFromPtr(&thunkChildWindowFromPointEx) },
+        .{ "RealChildWindowFromPoint", @intFromPtr(&thunkChildWindowFromPoint) },
+        .{ "MapWindowPoints", @intFromPtr(&thunkMapWindowPoints) },
+        .{ "GetQueueStatus", @intFromPtr(&thunkGetQueueStatus) },
+        .{ "DefRawInputProc", @intFromPtr(&thunkDefRawInputProc) },
+        .{ "GetPropA", @intFromPtr(&thunkGetPropA) },
+        .{ "GetPropW", @intFromPtr(&thunkGetPropW) },
+        .{ "SetPropA", @intFromPtr(&thunkSetPropA) },
+        .{ "SetPropW", @intFromPtr(&thunkSetPropW) },
+        .{ "RemovePropA", @intFromPtr(&thunkRemovePropA) },
+        .{ "RemovePropW", @intFromPtr(&thunkRemovePropW) },
+        .{ "FindWindowA", @intFromPtr(&thunkFindWindowA) },
+        .{ "FindWindowW", @intFromPtr(&thunkFindWindowW) },
+        .{ "GetClassNameA", @intFromPtr(&thunkGetClassNameA) },
         .{ "GetWindowThreadProcessId", @intFromPtr(&thunkGetWindowThreadProcessId) },
         .{ "MonitorFromWindow", @intFromPtr(&thunkMonitorFromWindow) },
-        .{ "GetMonitorInfoW", @intFromPtr(&thunkGetMonitorInfo) },
-        .{ "GetMonitorInfoA", @intFromPtr(&thunkGetMonitorInfo) },
+        .{ "GetMonitorInfoW", @intFromPtr(&thunkGetMonitorInfoW) },
+        .{ "GetMonitorInfoA", @intFromPtr(&thunkGetMonitorInfoA) },
         .{ "MessageBoxW", @intFromPtr(&thunkMessageBox) },
         .{ "MessageBoxA", @intFromPtr(&thunkMessageBox) },
         .{ "SystemParametersInfoW", @intFromPtr(&thunkSystemParametersInfo) },

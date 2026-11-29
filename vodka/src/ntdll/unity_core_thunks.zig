@@ -12,6 +12,7 @@ const proc_thunks = @import("proc_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const win32_deep_thunks = @import("win32_deep_thunks.zig");
 const desktop_thunks = @import("desktop_thunks.zig");
+const audio_thunks = @import("audio_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const seh = @import("seh.zig");
 const loader = @import("loader.zig");
@@ -3891,8 +3892,17 @@ pub fn thunkCoCreateFreeThreadedMarshaler(_: ?*anyopaque, out_pp: ?*?*anyopaque)
     return S_OK;
 }
 
-pub fn thunkCoCreateInstance(_: ?*const anyopaque, _: ?*anyopaque, _: u32, _: ?*const anyopaque, out_pp: ?*?*anyopaque) callconv(win64_cc) i32 {
-    if (out_pp) |out| out.* = null;
+pub fn thunkCoCreateInstance(clsid_raw: ?*const anyopaque, _: ?*anyopaque, _: u32, _: ?*const anyopaque, out_pp: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_pp orelse return E_INVALIDARG;
+    out.* = null;
+    if (clsid_raw) |cp| {
+        const g: *const desktop_thunks.Guid = @ptrCast(@alignCast(cp));
+        // CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+        if (g.data1 == 0xBCDE0395 and g.data2 == 0xE52F and g.data3 == 0x467C) {
+            out.* = audio_thunks.getMMDeviceEnumerator();
+            return S_OK;
+        }
+    }
     return REGDB_E_CLASSNOTREG;
 }
 

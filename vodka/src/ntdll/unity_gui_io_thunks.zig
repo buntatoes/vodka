@@ -883,8 +883,8 @@ pub fn thunkGetClassNameW(hwnd: usize, lp_class_name: ?[*]u16, n_max_count: i32)
     if (hwnd == 0) return 0;
     const dst = lp_class_name orelse return 0;
     if (n_max_count <= 0) return 0;
-    if (gui_thunks.thunkIsWindow(hwnd) == 0) return 0;
-    const n = copyAsciiToUtf16Z(dst[0..@intCast(n_max_count)], "VodkaWindow");
+    const cls = gui_thunks.getWindowClassName(hwnd) orelse return 0;
+    const n = copyAsciiToUtf16Z(dst[0..@intCast(n_max_count)], cls);
     return @intCast(n);
 }
 
@@ -967,6 +967,17 @@ fn scancodeToKeyName(sc: u8) []const u8 {
     };
 }
 
+pub fn thunkGetKeyNameTextA(l_param: i32, lp_string: ?[*]u8, cch_size: i32) callconv(win64_cc) i32 {
+    const dst = lp_string orelse return 0;
+    if (cch_size <= 0) return 0;
+    const sc: u8 = @truncate(@as(u32, @bitCast(l_param)) >> 16);
+    const label = scancodeToKeyName(sc);
+    const n = @min(label.len, @as(usize, @intCast(cch_size)) - 1);
+    @memcpy(dst[0..n], label[0..n]);
+    dst[n] = 0;
+    return @intCast(n);
+}
+
 pub fn thunkGetKeyNameTextW(l_param: i32, lp_string: ?[*]u16, cch_size: i32) callconv(win64_cc) i32 {
     const dst = lp_string orelse return 0;
     if (cch_size <= 0) return 0;
@@ -1004,7 +1015,12 @@ pub fn thunkGetProcessDefaultLayout(pdw_default_layout: ?*u32) callconv(win64_cc
     return 1;
 }
 
-pub fn thunkGetRawInputBuffer(p_data: ?*anyopaque, pcb_size: ?*u32, _: u32) callconv(win64_cc) u32 {
+pub fn thunkGetRawInputBuffer(p_data: ?*anyopaque, pcb_size: ?*u32, cb_hdr: u32) callconv(win64_cc) u32 {
+    const S = struct { var n: u32 = 0; };
+    if (S.n < 5) {
+        S.n += 1;
+        gui_thunks.inputTrace("vodka-in: GetRawInputBuffer #{d} p={*} hdr={d}\n", .{ S.n, p_data, cb_hdr });
+    }
     if (p_data == null) {
         if (pcb_size) |sz| sz.* = 0;
         return 0;
@@ -1012,23 +1028,16 @@ pub fn thunkGetRawInputBuffer(p_data: ?*anyopaque, pcb_size: ?*u32, _: u32) call
     return 0;
 }
 
-pub fn thunkGetRawInputData(_: usize, _: u32, p_data: ?*anyopaque, pcb_size: ?*u32, _: u32) callconv(win64_cc) u32 {
-    if (p_data == null) {
-        if (pcb_size) |sz| sz.* = 0;
-        return 0;
-    }
-    return 0xFFFFFFFF;
+pub fn thunkGetRawInputData(hraw: usize, ui_command: u32, p_data: ?*anyopaque, pcb_size: ?*u32, cb_size_header: u32) callconv(win64_cc) u32 {
+    return gui_thunks.thunkGetRawInputData(hraw, ui_command, p_data, pcb_size, cb_size_header);
 }
 
-pub fn thunkGetRawInputDeviceInfoW(_: usize, _: u32, _: ?*anyopaque, pcb_size: ?*u32) callconv(win64_cc) u32 {
-    if (pcb_size) |sz| sz.* = 0;
-    return 0xFFFFFFFF;
+pub fn thunkGetRawInputDeviceInfoW(hdev: usize, ui_cmd: u32, p_data: ?*anyopaque, pcb_size: ?*u32) callconv(win64_cc) u32 {
+    return gui_thunks.thunkGetRawInputDeviceInfoW(hdev, ui_cmd, p_data, pcb_size);
 }
 
-pub fn thunkGetRawInputDeviceList(_: ?*anyopaque, pui_num_devices: ?*u32, _: u32) callconv(win64_cc) u32 {
-    const out = pui_num_devices orelse return 0xFFFFFFFF;
-    out.* = 0;
-    return 0;
+pub fn thunkGetRawInputDeviceList(p_list: ?*anyopaque, pui_num_devices: ?*u32, cb_size: u32) callconv(win64_cc) u32 {
+    return gui_thunks.thunkGetRawInputDeviceList(p_list, pui_num_devices, cb_size);
 }
 
 pub fn thunkGetUserObjectInformationA(
@@ -1257,6 +1266,22 @@ pub fn thunkMapVirtualKeyExA(u_code: u32, u_map_type: u32, _: usize) callconv(wi
     return thunkMapVirtualKeyA(u_code, u_map_type);
 }
 
+pub fn thunkMapVirtualKeyExW(u_code: u32, u_map_type: u32, _: usize) callconv(win64_cc) u32 {
+    return thunkMapVirtualKeyA(u_code, u_map_type);
+}
+
+pub fn thunkToUnicodeEx(
+    w_virt_key: u32,
+    w_scan_code: u32,
+    lp_key_state: ?[*]const u8,
+    pwsz_buff: ?[*]u16,
+    cch_buff: i32,
+    w_flags: u32,
+    _: usize,
+) callconv(win64_cc) i32 {
+    return thunkToUnicode(w_virt_key, w_scan_code, lp_key_state, pwsz_buff, cch_buff, w_flags);
+}
+
 pub fn thunkMapVirtualKeyW(u_code: u32, u_map_type: u32) callconv(win64_cc) u32 {
     return thunkMapVirtualKeyA(u_code, u_map_type);
 }
@@ -1321,11 +1346,15 @@ pub fn thunkMsgWaitForMultipleObjects(
     dw_milliseconds: u32,
     _: u32,
 ) callconv(win64_cc) u32 {
+    gui_thunks.pumpWaylandEvents();
+    if (gui_thunks.hasQueuedMessages()) return WAIT_OBJECT_0 + n_count;
     if (n_count > 0) {
         if (p_handles) |hs| {
             const wait_cap: u32 = if (dw_milliseconds == INFINITE) 10 else @min(dw_milliseconds, 50);
             const rc = os_thunks.thunkWaitForSingleObject(hs[0], wait_cap);
             if (rc == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+            gui_thunks.pumpWaylandEvents();
+            if (gui_thunks.hasQueuedMessages()) return WAIT_OBJECT_0 + n_count;
             return if (dw_milliseconds == INFINITE) WAIT_OBJECT_0 + n_count else WAIT_TIMEOUT;
         }
     }
@@ -1334,8 +1363,20 @@ pub fn thunkMsgWaitForMultipleObjects(
         sleepMs(1);
         return WAIT_OBJECT_0;
     }
-    sleepMs(@min(dw_milliseconds, 50));
+    sleepMs(@min(dw_milliseconds, 16));
+    gui_thunks.pumpWaylandEvents();
+    if (gui_thunks.hasQueuedMessages()) return WAIT_OBJECT_0 + n_count;
     return WAIT_TIMEOUT;
+}
+
+pub fn thunkMsgWaitForMultipleObjectsEx(
+    n_count: u32,
+    p_handles: ?[*]const usize,
+    dw_milliseconds: u32,
+    dw_wake_mask: u32,
+    _: u32,
+) callconv(win64_cc) u32 {
+    return thunkMsgWaitForMultipleObjects(n_count, p_handles, 0, dw_milliseconds, dw_wake_mask);
 }
 
 pub fn thunkRegisterDeviceNotificationW(_: usize, _: ?*const anyopaque, _: u32) callconv(win64_cc) usize {
@@ -1348,7 +1389,18 @@ pub fn thunkUnregisterDeviceNotification(_: usize) callconv(win64_cc) i32 {
     return 1;
 }
 
-pub fn thunkRegisterRawInputDevices(_: ?*const anyopaque, _: u32, _: u32) callconv(win64_cc) i32 {
+pub fn thunkRegisterRawInputDevices(p_devs: ?*const anyopaque, num: u32, cb_size: u32) callconv(win64_cc) i32 {
+    const RawInputDev = extern struct { usage_page: u16, usage: u16, flags: u32, target: usize };
+    if (p_devs) |p| {
+        const arr: [*]const RawInputDev = @ptrCast(@alignCast(p));
+        for (0..@min(num, 8)) |i| {
+            gui_thunks.inputTrace("vodka-in: RegRawInput[{d}/{d}]: page=0x{x} usage=0x{x} flags=0x{x} target=0x{x} cb={d}\n", .{
+                i, num, arr[i].usage_page, arr[i].usage, arr[i].flags, arr[i].target, cb_size,
+            });
+        }
+    } else {
+        gui_thunks.inputTrace("vodka-in: RegRawInput NULL num={d} cb={d}\n", .{ num, cb_size });
+    }
     return 1;
 }
 
@@ -1358,14 +1410,13 @@ pub fn thunkRegisterWindowMessageA(lp_string: ?[*:0]const u8) callconv(win64_cc)
 }
 
 pub fn thunkSetCapture(hwnd: usize) callconv(win64_cc) usize {
-    const prev = g_capture_hwnd;
     g_capture_hwnd = hwnd;
-    return prev;
+    return gui_thunks.thunkSetCapture(hwnd);
 }
 
 pub fn thunkReleaseCapture() callconv(win64_cc) i32 {
     g_capture_hwnd = 0;
-    return 1;
+    return gui_thunks.thunkReleaseCapture();
 }
 
 pub fn thunkSendMessageTimeoutA(
@@ -1385,7 +1436,7 @@ pub fn thunkSendMessageTimeoutA(
 pub fn thunkSetCursorPos(x: i32, y: i32) callconv(win64_cc) i32 {
     g_cursor_x = x;
     g_cursor_y = y;
-    return 1;
+    return gui_thunks.thunkSetCursorPos(x, y);
 }
 
 pub fn thunkTrackMouseEvent(lp_event_track: ?*TrackMouseEventStruct) callconv(win64_cc) i32 {
@@ -2716,6 +2767,7 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "GetClipboardData", @intFromPtr(&thunkGetClipboardData) },
         .{ "GetDisplayConfigBufferSizes", @intFromPtr(&thunkGetDisplayConfigBufferSizes) },
         .{ "GetDoubleClickTime", @intFromPtr(&thunkGetDoubleClickTime) },
+        .{ "GetKeyNameTextA", @intFromPtr(&thunkGetKeyNameTextA) },
         .{ "GetKeyNameTextW", @intFromPtr(&thunkGetKeyNameTextW) },
         .{ "GetKeyboardLayout", @intFromPtr(&thunkGetKeyboardLayout) },
         .{ "GetKeyboardLayoutNameW", @intFromPtr(&thunkGetKeyboardLayoutNameW) },
@@ -2736,10 +2788,12 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "LoadImageW", @intFromPtr(&thunkLoadImageW) },
         .{ "MapVirtualKeyA", @intFromPtr(&thunkMapVirtualKeyA) },
         .{ "MapVirtualKeyExA", @intFromPtr(&thunkMapVirtualKeyExA) },
+        .{ "MapVirtualKeyExW", @intFromPtr(&thunkMapVirtualKeyExW) },
         .{ "MapVirtualKeyW", @intFromPtr(&thunkMapVirtualKeyW) },
         .{ "MonitorFromPoint", @intFromPtr(&thunkMonitorFromPoint) },
         .{ "MonitorFromRect", @intFromPtr(&thunkMonitorFromRect) },
         .{ "MsgWaitForMultipleObjects", @intFromPtr(&thunkMsgWaitForMultipleObjects) },
+        .{ "MsgWaitForMultipleObjectsEx", @intFromPtr(&thunkMsgWaitForMultipleObjectsEx) },
         .{ "OffsetRect", @intFromPtr(&thunkOffsetRect) },
         .{ "OpenClipboard", @intFromPtr(&thunkOpenClipboard) },
         .{ "PtInRect", @intFromPtr(&thunkPtInRect) },
@@ -2759,6 +2813,7 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "SetDlgItemTextW", @intFromPtr(&thunkSetDlgItemTextW) },
         .{ "SetTimer", @intFromPtr(&thunkSetTimer) },
         .{ "ToUnicode", @intFromPtr(&thunkToUnicode) },
+        .{ "ToUnicodeEx", @intFromPtr(&thunkToUnicodeEx) },
         .{ "TrackMouseEvent", @intFromPtr(&thunkTrackMouseEvent) },
         .{ "UnregisterDeviceNotification", @intFromPtr(&thunkUnregisterDeviceNotification) },
         .{ "ValidateRect", @intFromPtr(&thunkValidateRect) },
