@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE opengl32.dll (x86_64, i386, aarch64 Windows PE).
-// Clean-room OpenGL 1.1-4.6 Core + Compatibility + WGL state machine,
+// OpenGL 1.1-4.6 Core + Compatibility + WGL state machine,
 // matrix stacks, shader/program/buffer/VAO/FBO/texture registries, and
 // 190+ GL 1.2-4.6 / ARB / EXT / WGL extension dispatch table.
 

@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(host_preloader64);
     }
 
-    // Install clean-room Vodka prefix INF, XDG desktop entry, and bundle metadata
+    // Install Vodka prefix INF, XDG desktop entry, and bundle metadata
     const inst_inf = b.addInstallFileWithDir(b.path("vodka/src/loader/vodka.inf"), .{ .custom = "share/vodka" }, "vodka.inf");
     b.getInstallStep().dependOn(&inst_inf.step);
     const inst_desktop = b.addInstallFileWithDir(b.path("vodka/src/loader/vodka.desktop"), .{ .custom = "share/applications" }, "vodka.desktop");
@@ -215,6 +215,7 @@ pub fn build(b: *std.Build) void {
         .name = "vodka_ntdll",
         .linkage = .dynamic,
         .root_module = ntdll_so_mod,
+        .use_llvm = true,
     });
     b.installArtifact(ntdll_so);
     const host_unix_dir: []const u8 = switch (host_target.result.cpu.arch) {
@@ -271,6 +272,7 @@ pub fn build(b: *std.Build) void {
     const pe_cli_exe = b.addExecutable(.{
         .name = "vodka-pe",
         .root_module = pe_cli_mod,
+        .use_llvm = true,
     });
     b.installArtifact(pe_cli_exe);
 

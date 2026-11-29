@@ -21,6 +21,9 @@ const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
 const dxgi_crt_thunks = @import("dxgi_crt_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const win32_deep_thunks = @import("win32_deep_thunks.zig");
+pub const unity_core_thunks = @import("unity_core_thunks.zig");
+pub const unity_gui_io_thunks = @import("unity_gui_io_thunks.zig");
+pub const ue5_thunks = @import("ue5_thunks.zig");
 const seh = @import("seh.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
@@ -132,12 +135,35 @@ pub fn getDllOverrideMode(dll_name: []const u8) DllOverrideMode {
 }
 
 pub const GuiResolverFn = *const fn (func_name: []const u8) ?usize;
+pub const OrdinalResolverFn = *const fn (dll_name: []const u8, ordinal: u16) ?usize;
 
 var g_active_loader: ?*ModuleLoader = null;
 var g_gui_resolver: ?GuiResolverFn = null;
+var g_ordinal_resolver: ?OrdinalResolverFn = null;
 
 pub fn registerGuiResolver(resolver: GuiResolverFn) void {
     g_gui_resolver = resolver;
+}
+
+pub fn registerOrdinalResolver(resolver: OrdinalResolverFn) void {
+    g_ordinal_resolver = resolver;
+}
+
+pub fn findModuleBaseContaining(addr: usize) ?usize {
+    const ldr = g_active_loader orelse return null;
+    for (ldr.modules.items) |m| {
+        if (addr >= m.base and addr < m.base + m.size) return m.base;
+    }
+    return null;
+}
+
+pub fn addActiveSearchDir(dir: []const u8) void {
+    const ldr = g_active_loader orelse return;
+    ldr.addSearchDir(dir) catch {};
+}
+
+fn thunkOrdinalStub() callconv(win64_cc) usize {
+    return 0;
 }
 
 fn cStrAt(buf: []const u8, rva: usize) []const u8 {
@@ -185,12 +211,54 @@ fn readFileIfExists(allocator: std.mem.Allocator, p: []const u8) ?[]u8 {
     return out.toOwnedSlice(allocator) catch null;
 }
 
+const BUILTIN_PSEUDO_BASE: usize = 0x7FFF_0000;
+const BUILTIN_SYS_DLLS = [_][]const u8{
+    "ntdll",            "kernel32",     "kernelbase",     "user32",
+    "gdi32",            "advapi32",     "shell32",        "shlwapi",
+    "ole32",            "oleaut32",     "combase",        "comctl32",
+    "ws2_32",           "wsock32",      "winmm",          "version",
+    "crypt32",          "bcrypt",       "dwmapi",         "imm32",
+    "hid",              "setupapi",     "iphlpapi",       "winhttp",
+    "uiautomationcore", "dbghelp",      "ucrtbase",       "msvcrt",
+    "vcruntime140",     "vcruntime140_1", "msvcp140",     "vulkan-1",
+    "shcore",           "powrprof",     "secur32",        "wininet",
+    "wintrust",         "uxtheme",      "cfgmgr32",       "dsound",
+    "xinput1_3",        "xinput1_4",    "xinput9_1_0",    "opengl32",
+    "normaliz",         "mswsock",      "psapi",          "rpcrt4",
+};
+
+fn traceLoadEnabled() bool {
+    return getenv("VODKA_TRACE_LOAD") != null;
+}
+
+fn builtinPseudoHandle(dll_name: []const u8) ?usize {
+    const mode = getDllOverrideMode(dll_name);
+    if (mode == .disabled or mode == .native_only) return null;
+    const mapped = ModuleLoader.mapApiSetDll(dll_name);
+    const base = normalizeDllNameForOverride(mapped);
+    for (BUILTIN_SYS_DLLS, 0..) |sys_name, i| {
+        if (asciiEqlIgnoreCase(base, sys_name)) {
+            return BUILTIN_PSEUDO_BASE + i + 1;
+        }
+    }
+    return null;
+}
+
+fn builtinPseudoName(handle: usize) ?[]const u8 {
+    if (handle <= BUILTIN_PSEUDO_BASE) return null;
+    const idx = handle - BUILTIN_PSEUDO_BASE - 1;
+    if (idx < BUILTIN_SYS_DLLS.len) return BUILTIN_SYS_DLLS[idx];
+    return null;
+}
+
 // Dynamic loader Win64 thunks bound into loaded PE images.
 fn thunkLoadLibraryA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
     const ldr = g_active_loader orelse return 0;
     const n = name_ptr orelse return 0;
-    const mod = ldr.loadDllByName(std.mem.span(n)) catch return 0;
-    return mod.base;
+    const name = std.mem.span(n);
+    const res: usize = if (ldr.loadDllByName(name)) |mod| mod.base else |_| (builtinPseudoHandle(name) orelse 0);
+    if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryA(\"{s}\") -> 0x{x}\n", .{ name, res });
+    return res;
 }
 
 fn thunkLoadLibraryW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
@@ -198,8 +266,9 @@ fn thunkLoadLibraryW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
     const w = name_ptr orelse return 0;
     const utf8 = path_mod.utf16ZToUtf8Alloc(ldr.allocator, w) catch return 0;
     defer ldr.allocator.free(utf8);
-    const mod = ldr.loadDllByName(utf8) catch return 0;
-    return mod.base;
+    const res: usize = if (ldr.loadDllByName(utf8)) |mod| mod.base else |_| (builtinPseudoHandle(utf8) orelse 0);
+    if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryW(\"{s}\") -> 0x{x}\n", .{ utf8, res });
+    return res;
 }
 
 fn thunkGetModuleHandleA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
@@ -207,8 +276,10 @@ fn thunkGetModuleHandleA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
     if (name_ptr == null) {
         return if (ldr.modules.items.len > 0) ldr.modules.items[0].base else 0;
     }
-    const mod = ldr.findLoaded(std.mem.span(name_ptr.?)) orelse return 0;
-    return mod.base;
+    const name = std.mem.span(name_ptr.?);
+    const res: usize = if (ldr.findLoaded(name)) |mod| mod.base else (builtinPseudoHandle(name) orelse 0);
+    if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleA(\"{s}\") -> 0x{x}\n", .{ name, res });
+    return res;
 }
 
 fn thunkGetModuleHandleW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
@@ -218,15 +289,24 @@ fn thunkGetModuleHandleW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
     }
     const utf8 = path_mod.utf16ZToUtf8Alloc(ldr.allocator, name_ptr.?) catch return 0;
     defer ldr.allocator.free(utf8);
-    const mod = ldr.findLoaded(utf8) orelse return 0;
-    return mod.base;
+    const res: usize = if (ldr.findLoaded(utf8)) |mod| mod.base else (builtinPseudoHandle(utf8) orelse 0);
+    if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleW(\"{s}\") -> 0x{x}\n", .{ utf8, res });
+    return res;
 }
 
 fn thunkGetProcAddress(module_base: usize, proc_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
     const ldr = g_active_loader orelse return 0;
     const p = proc_ptr orelse return 0;
-    if (@intFromPtr(p) < 0x10000) return 0; // ordinal lookup not yet wired
-    return ldr.getProcAddress(module_base, std.mem.span(p)) orelse 0;
+    if (@intFromPtr(p) < 0x10000) {
+        const ordinal: u16 = @intCast(@intFromPtr(p));
+        const res = ldr.getProcAddressByOrdinal(module_base, ordinal) orelse 0;
+        if (traceLoadEnabled()) std.debug.print("vodka-trace: GetProcAddress(0x{x}, #{d}) -> 0x{x}\n", .{ module_base, ordinal, res });
+        return res;
+    }
+    const name = std.mem.span(p);
+    const res = ldr.getProcAddress(module_base, name) orelse 0;
+    if (traceLoadEnabled()) std.debug.print("vodka-trace: GetProcAddress(0x{x}, \"{s}\") -> 0x{x}\n", .{ module_base, name, res });
+    return res;
 }
 
 fn thunkLoadLibraryExA(name_ptr: ?[*:0]const u8, _: usize, _: u32) callconv(win64_cc) usize {
@@ -379,6 +459,8 @@ pub const ModuleLoader = struct {
         if (desktop_thunks.resolveDesktopThunk(func_name)) |addr| return addr;
         if (audio_thunks.resolveAudioThunk(func_name)) |addr| return addr;
         if (kernel_rpc_thunks.resolveKernelRpcThunk(func_name)) |addr| return addr;
+        if (unity_core_thunks.resolve(func_name)) |addr| return addr;
+        if (unity_gui_io_thunks.resolve(func_name)) |addr| return addr;
         if (proc_thunks.resolveProcThunk(func_name)) |addr| return addr;
         if (g_gui_resolver) |r| {
             if (r(func_name)) |addr| return addr;
@@ -388,6 +470,114 @@ pub const ModuleLoader = struct {
         if (win32_deep_thunks.resolveDeepWin32Thunk(func_name)) |addr| return addr;
         if (crt_win32_thunks.resolveCrtWin32Thunk(func_name)) |addr| return addr;
         if (os_thunks.resolveOsThunk(func_name)) |addr| return addr;
+        if (ue5_thunks.resolve(func_name)) |addr| return addr;
+        return null;
+    }
+
+    fn resolveWs2BuiltinOrdinal(ordinal: u16) ?usize {
+        return switch (ordinal) {
+            1 => @intFromPtr(&net_input_thunks.thunkAccept),
+            2 => @intFromPtr(&net_input_thunks.thunkBind),
+            3 => @intFromPtr(&net_input_thunks.thunkClosesocket),
+            4 => @intFromPtr(&net_input_thunks.thunkConnect),
+            5 => @intFromPtr(&net_input_thunks.thunkGetpeername),
+            6 => @intFromPtr(&net_input_thunks.thunkGetsockname),
+            7 => @intFromPtr(&net_input_thunks.thunkGetsockopt),
+            8 => @intFromPtr(&net_input_thunks.thunkHtonl),
+            9 => @intFromPtr(&net_input_thunks.thunkHtons),
+            10 => @intFromPtr(&net_input_thunks.thunkInetAddr),
+            12 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            13 => @intFromPtr(&net_input_thunks.thunkListen),
+            14 => @intFromPtr(&net_input_thunks.thunkHtonl),
+            15 => @intFromPtr(&net_input_thunks.thunkHtons),
+            16 => @intFromPtr(&net_input_thunks.thunkRecv),
+            17 => @intFromPtr(&net_input_thunks.thunkRecvfrom),
+            18 => @intFromPtr(&net_input_thunks.thunkSelect),
+            19 => @intFromPtr(&net_input_thunks.thunkSend),
+            20 => @intFromPtr(&net_input_thunks.thunkSendto),
+            21 => @intFromPtr(&net_input_thunks.thunkSetsockopt),
+            22 => @intFromPtr(&net_input_thunks.thunkShutdown),
+            23 => @intFromPtr(&net_input_thunks.thunkSocket),
+            57 => @intFromPtr(&net_input_thunks.thunkGethostname),
+            111 => @intFromPtr(&net_input_thunks.thunkWSAGetLastError),
+            112 => @intFromPtr(&net_input_thunks.thunkWSASetLastError),
+            115 => @intFromPtr(&net_input_thunks.thunkWSAStartup),
+            116 => @intFromPtr(&net_input_thunks.thunkWSACleanup),
+            else => null,
+        };
+    }
+
+    fn resolveBuiltinOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
+        if (unity_core_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
+        if (unity_gui_io_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
+        if (ue5_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
+        if (g_ordinal_resolver) |r| {
+            if (r(dll_name, ordinal)) |addr| return addr;
+        }
+        const base = normalizeDllNameForOverride(dll_name);
+        if (asciiEqlIgnoreCase(base, "ws2_32") or asciiEqlIgnoreCase(base, "wsock32")) {
+            if (resolveWs2BuiltinOrdinal(ordinal)) |addr| return addr;
+            return @intFromPtr(&thunkOrdinalStub);
+        }
+        if (asciiEqlIgnoreCase(base, "comctl32")) {
+            return @intFromPtr(&thunkOrdinalStub);
+        }
+        return null;
+    }
+
+    fn resolvePeExportByOrdinal(mapped: []const u8, info: *const pe.PeImageInfo, ordinal: u16) ?pe.ExportResolution {
+        const dir = info.data_dirs[pe.DIR_EXPORT];
+        if (dir.virtual_address == 0 or dir.size < @sizeOf(pe.ExportDirectory)) return null;
+        const exp_off: usize = dir.virtual_address;
+        if (exp_off + @sizeOf(pe.ExportDirectory) > mapped.len) return null;
+
+        var exp: pe.ExportDirectory = undefined;
+        @memcpy(std.mem.asBytes(&exp), mapped[exp_off .. exp_off + @sizeOf(pe.ExportDirectory)]);
+
+        if (@as(u32, ordinal) < exp.ordinal_base) return null;
+        const idx: usize = @intCast(@as(u32, ordinal) - exp.ordinal_base);
+        if (idx >= exp.number_of_functions) return null;
+
+        const func_rva_off = @as(usize, exp.address_of_functions) + idx * 4;
+        if (func_rva_off + 4 > mapped.len) return null;
+        const func_rva = std.mem.readInt(u32, mapped[func_rva_off..][0..4], .little);
+        if (func_rva == 0) return null;
+
+        if (func_rva >= dir.virtual_address and func_rva < dir.virtual_address + dir.size and func_rva < mapped.len) {
+            var fwd_end: usize = func_rva;
+            while (fwd_end < mapped.len and mapped[fwd_end] != 0) : (fwd_end += 1) {}
+            return .{ .forwarder = mapped[func_rva..fwd_end] };
+        }
+        return .{ .rva = func_rva };
+    }
+
+    fn resolveModuleExportByOrdinal(self: *ModuleLoader, mod: *const LoadedModule, ordinal: u16) ?usize {
+        const mapped: []const u8 = @as([*]const u8, @ptrFromInt(mod.base))[0..mod.size];
+        if (resolvePeExportByOrdinal(mapped, &mod.info, ordinal)) |res| {
+            switch (res) {
+                .rva => |rva| return mod.base + rva,
+                .forwarder => |fwd| {
+                    if (std.mem.indexOfScalar(u8, fwd, '.')) |dot| {
+                        const tgt_dll = fwd[0..dot];
+                        const tgt_sym = fwd[dot + 1 ..];
+                        if (tgt_sym.len > 1 and tgt_sym[0] == '#') {
+                            if (std.fmt.parseInt(u16, tgt_sym[1..], 10)) |fwd_ord| {
+                                if (self.resolveOrdinalImport(tgt_dll, fwd_ord)) |addr| return addr else |_| {}
+                            } else |_| {}
+                        } else {
+                            if (self.resolveSingleImport(tgt_dll, tgt_sym)) |addr| return addr else |_| {}
+                        }
+                    }
+                },
+            }
+        }
+        return null;
+    }
+
+    fn resolveNativeOrdinalImport(self: *ModuleLoader, effective_dll: []const u8, ordinal: u16) ?usize {
+        if (self.loadDllByName(effective_dll)) |mod| {
+            return self.resolveModuleExportByOrdinal(mod, ordinal);
+        } else |_| {}
         return null;
     }
 
@@ -409,6 +599,7 @@ pub const ModuleLoader = struct {
     }
 
     fn resolveNativeImport(self: *ModuleLoader, effective_dll: []const u8, func_name: []const u8) ?usize {
+        if (traceLoadEnabled()) std.debug.print("vodka-trace: native import {s}!{s}\n", .{ effective_dll, func_name });
         if (self.loadDllByName(effective_dll)) |mod| {
             return self.resolveModuleExport(mod, func_name);
         } else |_| {}
@@ -433,6 +624,29 @@ pub const ModuleLoader = struct {
             }
         }
         return resolveBuiltinThunk(proc_name);
+    }
+
+    pub fn getProcAddressByOrdinal(self: *const ModuleLoader, base: usize, ordinal: u16) ?usize {
+        if (builtinPseudoName(base)) |sys_name| {
+            return resolveBuiltinOrdinal(sys_name, ordinal);
+        }
+        if (self.findByBase(base)) |mod| {
+            const mode = getDllOverrideMode(mod.name);
+            switch (mode) {
+                .disabled => return null,
+                .native_only => return @constCast(self).resolveModuleExportByOrdinal(mod, ordinal),
+                .native_then_builtin => {
+                    if (@constCast(self).resolveModuleExportByOrdinal(mod, ordinal)) |addr| return addr;
+                    return resolveBuiltinOrdinal(mod.name, ordinal);
+                },
+                .builtin_only => return resolveBuiltinOrdinal(mod.name, ordinal),
+                .default, .builtin_then_native => {
+                    if (@constCast(self).resolveModuleExportByOrdinal(mod, ordinal)) |addr| return addr;
+                    return resolveBuiltinOrdinal(mod.name, ordinal);
+                },
+            }
+        }
+        return null;
     }
 
     fn isDllDisabledByOverride(dll_name: []const u8) bool {
@@ -466,14 +680,28 @@ pub const ModuleLoader = struct {
     fn locateDllBytes(self: *const ModuleLoader, dll_name: []const u8) ?[]u8 {
         if (isDllDisabledByOverride(dll_name)) return null;
 
+        // 0. If caller passed a full or relative path (e.g. Z:\...\GameAssembly.dll), translate via Win32->POSIX first.
+        if (std.mem.indexOfAny(u8, dll_name, "\\/:") != null) {
+            if (path_mod.win32ToPosixAlloc(self.allocator, dll_name, null)) |posix_p| {
+                defer self.allocator.free(posix_p);
+                if (readFileIfExists(self.allocator, posix_p)) |bytes| return bytes;
+            } else |_| {}
+            if (readFileIfExists(self.allocator, dll_name)) |bytes| return bytes;
+        }
+
+        const base_only = if (std.mem.lastIndexOfAny(u8, dll_name, "\\/")) |sep|
+            dll_name[sep + 1 ..]
+        else
+            dll_name;
+
         var lower_buf: [256]u8 = undefined;
-        const lower_len = @min(dll_name.len, lower_buf.len);
-        for (0..lower_len) |i| lower_buf[i] = std.ascii.toLower(dll_name[i]);
+        const lower_len = @min(base_only.len, lower_buf.len);
+        for (0..lower_len) |i| lower_buf[i] = std.ascii.toLower(base_only[i]);
         const lower = lower_buf[0..lower_len];
 
         // 1. Application directory (first search_dir) takes highest precedence, matching Windows loader rules.
         if (self.search_dirs.items.len > 0) {
-            if (self.tryLoadFromDir(self.search_dirs.items[0], dll_name, lower)) |bytes| return bytes;
+            if (self.tryLoadFromDir(self.search_dirs.items[0], base_only, lower)) |bytes| return bytes;
         }
 
         // 2. Explicit VODKADLLPATH overrides (e.g. external graphics DLLs like Bitters) precede runtime fallback dirs.
@@ -483,16 +711,16 @@ pub const ModuleLoader = struct {
                 const sub = std.fmt.allocPrint(self.allocator, "{s}/x86_64-windows", .{dir}) catch null;
                 if (sub) |sd| {
                     defer self.allocator.free(sd);
-                    if (self.tryLoadFromDir(sd, dll_name, lower)) |bytes| return bytes;
+                    if (self.tryLoadFromDir(sd, base_only, lower)) |bytes| return bytes;
                 }
-                if (self.tryLoadFromDir(dir, dll_name, lower)) |bytes| return bytes;
+                if (self.tryLoadFromDir(dir, base_only, lower)) |bytes| return bytes;
             }
         }
 
         // 3. Remaining runtime search directories (Vodka builtin PE DLLs).
         if (self.search_dirs.items.len > 1) {
             for (self.search_dirs.items[1..]) |dir| {
-                if (self.tryLoadFromDir(dir, dll_name, lower)) |bytes| return bytes;
+                if (self.tryLoadFromDir(dir, base_only, lower)) |bytes| return bytes;
             }
         }
 
@@ -500,7 +728,7 @@ pub const ModuleLoader = struct {
             const sys32 = std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{std.mem.span(pfx_c)}) catch null;
             if (sys32) |d| {
                 defer self.allocator.free(d);
-                if (self.tryLoadFromDir(d, dll_name, lower)) |bytes| return bytes;
+                if (self.tryLoadFromDir(d, base_only, lower)) |bytes| return bytes;
             }
         }
         return null;
@@ -575,6 +803,11 @@ pub const LoadError = pe.PeError || error{
             _ = self.vm.protectRegion(region.base + sec.virtual_address, span, sectionWinProtect(sec.characteristics)) catch {};
         }
 
+        if (traceLoadEnabled()) {
+            std.debug.print("vodka-trace: mapped \"{s}\" at 0x{x}..0x{x} entry=0x{x}\n", .{
+                name, region.base, region.base + info.size_of_image, if (info.entry_rva != 0) region.base + info.entry_rva else 0,
+            });
+        }
         if (is_dll and info.entry_rva != 0) {
             self.modules.items[mod_idx].initialized = true;
             _ = teb.callWin64_3(region.base + info.entry_rva, @intCast(region.base), DLL_PROCESS_ATTACH, 0);
@@ -583,19 +816,33 @@ pub const LoadError = pe.PeError || error{
         return &self.modules.items[mod_idx];
     }
 
+    fn mapApiSetDll(dll_name: []const u8) []const u8 {
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-crt-")) return "ucrtbase.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-winrt-")) return "combase.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-com-")) return "combase.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-")) return "kernelbase.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-security-")) return "advapi32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-eventing-")) return "advapi32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-shcore-") or std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-shell-")) return "shell32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-shlwapi-")) return "shlwapi.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-ole32-")) return "ole32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-advapi32-")) return "advapi32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-version-")) return "version.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-kernel32-")) return "kernel32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-user32-")) return "user32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-normaliz-")) return "normaliz.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-power-")) return "powrprof.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-ntuser-")) return "user32.dll";
+        if (std.ascii.startsWithIgnoreCase(dll_name, "ext-ms-win-")) return "kernelbase.dll";
+        return dll_name;
+    }
+
     fn resolveSingleImport(self: *ModuleLoader, dll_name: []const u8, func_name: []const u8) !usize {
         const mode = getDllOverrideMode(dll_name);
         if (mode == .disabled) return error.UnresolvedImport;
 
         // Map Windows API-set forwarder DLL names to their backing Vodka PE64 DLLs.
-        const effective_dll: []const u8 = if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-crt-"))
-            "ucrtbase.dll"
-        else if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-"))
-            "kernelbase.dll"
-        else if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-security-"))
-            "advapi32.dll"
-        else
-            dll_name;
+        const effective_dll = mapApiSetDll(dll_name);
 
         switch (mode) {
             .disabled => return error.UnresolvedImport,
@@ -615,6 +862,42 @@ pub const LoadError = pe.PeError || error{
             .default, .builtin_then_native => {
                 if (resolveBuiltinThunk(func_name)) |addr| return addr;
                 if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+        }
+    }
+
+    fn resolveOrdinalImport(self: *ModuleLoader, dll_name: []const u8, ordinal: u16) !usize {
+        const mode = getDllOverrideMode(dll_name);
+        if (mode == .disabled) return error.UnresolvedImport;
+
+        const effective_dll = mapApiSetDll(dll_name);
+
+        // If a native module is already loaded, check its PE export directory by ordinal base first.
+        if (mode != .builtin_only) {
+            if (self.findLoaded(effective_dll)) |mod| {
+                if (self.resolveModuleExportByOrdinal(mod, ordinal)) |addr| return addr;
+            }
+        }
+
+        switch (mode) {
+            .disabled => return error.UnresolvedImport,
+            .native_only => {
+                if (self.resolveNativeOrdinalImport(effective_dll, ordinal)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .native_then_builtin => {
+                if (self.resolveNativeOrdinalImport(effective_dll, ordinal)) |addr| return addr;
+                if (resolveBuiltinOrdinal(effective_dll, ordinal)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .builtin_only => {
+                if (resolveBuiltinOrdinal(effective_dll, ordinal)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .default, .builtin_then_native => {
+                if (resolveBuiltinOrdinal(effective_dll, ordinal)) |addr| return addr;
+                if (self.resolveNativeOrdinalImport(effective_dll, ordinal)) |addr| return addr;
                 return error.UnresolvedImport;
             },
         }
@@ -640,7 +923,17 @@ pub const LoadError = pe.PeError || error{
             }) {
                 const thunk = std.mem.readInt(u64, mapped[ilt_rva..][0..8], .little);
                 if (thunk == 0) break;
-                if ((thunk & (@as(u64, 1) << 63)) != 0) continue;
+                if ((thunk & (@as(u64, 1) << 63)) != 0) {
+                    const ordinal: u16 = @truncate(thunk & 0xFFFF);
+                    const target = self.resolveOrdinalImport(dll_name, ordinal) catch |err| {
+                        if (err == error.UnresolvedImport) {
+                            std.debug.print("vodka-ntdll: unresolved ordinal import {s}!#{d}\n", .{ dll_name, ordinal });
+                        }
+                        return err;
+                    };
+                    std.mem.writeInt(u64, mapped[iat_rva..][0..8], @intCast(target), .little);
+                    continue;
+                }
 
                 const hint_name_rva: usize = @intCast(thunk & 0x7fffffff);
                 if (hint_name_rva + 2 >= mapped.len) return error.InvalidImport;
@@ -663,9 +956,54 @@ pub const LoadError = pe.PeError || error{
 };
 
 test "ModuleLoader resolves loader thunks and case-insensitive names" {
+    std.testing.refAllDecls(unity_core_thunks);
     try std.testing.expect(resolveLoaderThunk("LoadLibraryA") != null);
     try std.testing.expect(resolveLoaderThunk("GetProcAddress") != null);
     try std.testing.expect(asciiEqlIgnoreCase("KERNEL32.DLL", "kernel32.dll"));
+    try std.testing.expect(ModuleLoader.resolveBuiltinThunk("FindFirstFileW") != null);
+    try std.testing.expect(ModuleLoader.resolveBuiltinThunk("WindowsCreateString") != null);
+    try std.testing.expect(ModuleLoader.resolveBuiltinThunk("CommandLineToArgvW") != null);
+    try std.testing.expectEqual(@intFromPtr(&unity_core_thunks.thunkFindClose), ModuleLoader.resolveBuiltinThunk("FindClose").?);
+}
+
+test "ModuleLoader ordinal import and API-set resolution" {
+    try std.testing.expectEqualStrings("combase.dll", ModuleLoader.mapApiSetDll("api-ms-win-core-winrt-string-l1-1-0.dll"));
+    try std.testing.expectEqualStrings("advapi32.dll", ModuleLoader.mapApiSetDll("api-ms-win-eventing-provider-l1-1-0.dll"));
+    try std.testing.expectEqualStrings("shell32.dll", ModuleLoader.mapApiSetDll("api-ms-win-shcore-scaling-l1-1-1.dll"));
+    try std.testing.expectEqualStrings("ucrtbase.dll", ModuleLoader.mapApiSetDll("api-ms-win-crt-runtime-l1-1-0.dll"));
+
+    // Built-in oleaut32 & ws2_32 ordinals
+    try std.testing.expectEqual(@intFromPtr(&unity_core_thunks.thunkSysAllocString), ModuleLoader.resolveBuiltinOrdinal("oleaut32.dll", 2).?);
+    try std.testing.expectEqual(@intFromPtr(&unity_core_thunks.thunkSysFreeString), ModuleLoader.resolveBuiltinOrdinal("OLEAUT32.DLL", 6).?);
+    try std.testing.expectEqual(@intFromPtr(&net_input_thunks.thunkWSAStartup), ModuleLoader.resolveBuiltinOrdinal("ws2_32.dll", 115).?);
+    try std.testing.expect(ModuleLoader.resolveBuiltinOrdinal("comctl32.dll", 410) != null);
+
+    // PE export table lookup by ordinal base
+    var mapped: [0x300]u8 = @splat(0);
+    const exp = pe.ExportDirectory{
+        .characteristics = 0,
+        .time_date_stamp = 0,
+        .major_version = 0,
+        .minor_version = 0,
+        .name_rva = 0,
+        .ordinal_base = 10,
+        .number_of_functions = 3,
+        .number_of_names = 0,
+        .address_of_functions = 0x140,
+        .address_of_names = 0,
+        .address_of_name_ordinals = 0,
+    };
+    @memcpy(mapped[0x100 .. 0x100 + @sizeOf(pe.ExportDirectory)], std.mem.asBytes(&exp));
+    std.mem.writeInt(u32, mapped[0x140..0x144], 0x2010, .little); // ordinal 10
+    std.mem.writeInt(u32, mapped[0x144..0x148], 0x2020, .little); // ordinal 11
+    std.mem.writeInt(u32, mapped[0x148..0x14C], 0x2030, .little); // ordinal 12
+    var info = std.mem.zeroes(pe.PeImageInfo);
+    info.data_dirs[pe.DIR_EXPORT] = .{ .virtual_address = 0x100, .size = 0x80 };
+
+    const res11 = ModuleLoader.resolvePeExportByOrdinal(&mapped, &info, 11).?;
+    try std.testing.expectEqual(@as(u32, 0x2020), res11.rva);
+    try std.testing.expect(ModuleLoader.resolvePeExportByOrdinal(&mapped, &info, 9) == null);
+    try std.testing.expect(ModuleLoader.resolvePeExportByOrdinal(&mapped, &info, 13) == null);
 }
 
 test "parseDllOverrideMode parses all override modes and forms" {

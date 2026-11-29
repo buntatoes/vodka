@@ -8,6 +8,7 @@ const std = @import("std");
 pub const wire = @import("wire.zig");
 pub const protocol = @import("protocol.zig");
 pub const display = @import("display.zig");
+pub const display_config = @import("display_config.zig");
 pub const shm = @import("shm.zig");
 pub const window = @import("window.zig");
 pub const input = @import("input.zig");
@@ -23,6 +24,7 @@ const DriverContext = struct {
     initialized: bool = false,
     conn: ?wire.Connection = null,
     state: ?protocol.ClientState = null,
+    outputs: std.ArrayList(display.OutputState) = .empty,
     windows: ?window.WindowTable = null,
     has_wlr_data_control: bool = false,
 };
@@ -88,6 +90,34 @@ fn waylandUnixReadEvents(_: ?*anyopaque) callconv(.c) u32 {
                     protocol.encodeXdgPong(&b, state.xdg_wm_base_id, serial) catch {};
                     conn.send(b.buf.items, &.{}) catch {};
                 } else |_| {}
+            } else if (g_driver.windows) |*win_table| {
+                if (hdr.opcode() == protocol.FractionalScaleEvent.preferred_scale) {
+                    if (win_table.findByFractionalScaleId(hdr.object_id)) |win| {
+                        if (protocol.decodePreferredScale(payload)) |scale_120| {
+                            if (win.onPreferredScale(scale_120) != null) {
+                                var b = wire.MessageBuilder.init(std.heap.c_allocator);
+                                defer b.deinit();
+                                win.encodeApplyScaleAndViewport(&b) catch {};
+                                if (b.buf.items.len > 0) conn.send(b.buf.items, &.{}) catch {};
+                            }
+                        } else |_| {}
+                    }
+                } else if (hdr.opcode() == protocol.SurfaceEvent.enter or hdr.opcode() == protocol.SurfaceEvent.leave) {
+                    if (win_table.findBySurfaceId(hdr.object_id)) |win| {
+                        if (protocol.decodeSurfaceOutputEvent(payload)) |out_id| {
+                            const changed = if (hdr.opcode() == protocol.SurfaceEvent.enter)
+                                win.onOutputEnter(out_id, g_driver.outputs.items)
+                            else
+                                win.onOutputLeave(out_id, g_driver.outputs.items);
+                            if (changed != null) {
+                                var b = wire.MessageBuilder.init(std.heap.c_allocator);
+                                defer b.deinit();
+                                win.encodeApplyScaleAndViewport(&b) catch {};
+                                if (b.buf.items.len > 0) conn.send(b.buf.items, &.{}) catch {};
+                            }
+                        } else |_| {}
+                    }
+                }
             }
             off += sz;
         }
@@ -115,6 +145,7 @@ test "Unixlib export tables have exact 3-entry Vodka Wayland ABI layout" {
     try std.testing.expectEqual(@as(usize, 3), vodka_unix_call_funcs.len);
     try std.testing.expectEqual(@as(usize, 3), vodka_unix_call_wow64_funcs.len);
     try std.testing.expectEqual(STATUS_SUCCESS, vodka_unix_call_funcs[2](null));
+    std.testing.refAllDecls(display_config);
     std.testing.refAllDecls(window);
     std.testing.refAllDecls(input);
     std.testing.refAllDecls(vulkan);

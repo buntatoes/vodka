@@ -1122,6 +1122,18 @@ pub fn thunkRtlQueryPerformanceFrequency(freq: ?*i64) callconv(win64_cc) u8 {
     return 1;
 }
 
+pub fn thunkQueryPerformanceCounter(counter: ?*i64) callconv(win64_cc) i32 {
+    const c = counter orelse return 0;
+    _ = syscall.ntQueryPerformanceCounter(c, null);
+    return 1;
+}
+
+pub fn thunkQueryPerformanceFrequency(freq: ?*i64) callconv(win64_cc) i32 {
+    const f = freq orelse return 0;
+    f.* = syscall.TICKS_PER_SEC;
+    return 1;
+}
+
 pub fn thunkRtlSetCurrentDirectoryU(us: ?*const UnicodeString) callconv(win64_cc) i32 {
     const u = us orelse return STATUS_NOT_IMPLEMENTED;
     const ptr = u.buffer orelse return STATUS_NOT_IMPLEMENTED;
@@ -1207,6 +1219,8 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "RtlFreeHeap", @intFromPtr(&thunkRtlFreeHeap) },
         .{ "RtlQueryPerformanceCounter", @intFromPtr(&thunkRtlQueryPerformanceCounter) },
         .{ "RtlQueryPerformanceFrequency", @intFromPtr(&thunkRtlQueryPerformanceFrequency) },
+        .{ "QueryPerformanceCounter", @intFromPtr(&thunkQueryPerformanceCounter) },
+        .{ "QueryPerformanceFrequency", @intFromPtr(&thunkQueryPerformanceFrequency) },
         .{ "RtlActivateActivationContextEx", @intFromPtr(&thunkNtStatusOk) },
         .{ "RtlGetActiveActivationContext", @intFromPtr(&thunkNtStatusOk) },
         .{ "RtlReleaseActivationContext", @intFromPtr(&thunkRtlVoidNoop) },
