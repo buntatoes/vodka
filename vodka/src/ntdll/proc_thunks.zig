@@ -80,6 +80,7 @@ pub const ProcessInformation = extern struct {
 extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn fork() c_int;
+extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
@@ -303,7 +304,7 @@ fn splitWinCmdLineAlloc(allocator: std.mem.Allocator, cmdline: []const u8) !std.
     return tokens;
 }
 
-fn spawnWinProcess(app_opt: ?[]const u8, cmd_opt: ?[]const u8, pi: *ProcessInformation) i32 {
+fn spawnWinProcessEx(app_opt: ?[]const u8, cmd_opt: ?[]const u8, work_dir_opt: ?[]const u8, cmd_is_params_only: bool, pi: *ProcessInformation) i32 {
     const allocator = std.heap.c_allocator;
     var tokens = if (cmd_opt) |c|
         (splitWinCmdLineAlloc(allocator, c) catch return 0)
@@ -321,7 +322,9 @@ fn spawnWinProcess(app_opt: ?[]const u8, cmd_opt: ?[]const u8, pi: *ProcessInfor
     else
         return 0;
 
-    const rest_args: []const []u8 = if (app_opt != null)
+    const rest_args: []const []u8 = if (cmd_is_params_only)
+        tokens.items
+    else if (app_opt != null)
         (if (tokens.items.len > 1) tokens.items[1..] else &.{})
     else if (tokens.items.len > 1)
         tokens.items[1..]
@@ -365,9 +368,21 @@ fn spawnWinProcess(app_opt: ?[]const u8, cmd_opt: ?[]const u8, pi: *ProcessInfor
     }
     argv_z.append(allocator, null) catch return 0;
 
+    var posix_wd_z: ?[:0]u8 = null;
+    defer if (posix_wd_z) |wd| allocator.free(wd);
+    if (work_dir_opt) |wd_raw| {
+        if (wd_raw.len > 0) {
+            if (path_mod.win32ToPosixAlloc(allocator, wd_raw, null)) |pwd| {
+                defer allocator.free(pwd);
+                posix_wd_z = allocator.dupeSentinel(u8, pwd, 0) catch null;
+            } else |_| {}
+        }
+    }
+
     const pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
+        if (posix_wd_z) |wd| _ = chdir(wd.ptr);
         _ = execvp(exec_bin_z.ptr, argv_z.items.ptr);
         _exit(127);
     }
@@ -387,6 +402,10 @@ fn spawnWinProcess(app_opt: ?[]const u8, cmd_opt: ?[]const u8, pi: *ProcessInfor
     return 0;
 }
 
+pub fn spawnShellProcess(file_path: []const u8, params_opt: ?[]const u8, work_dir_opt: ?[]const u8, pi: *ProcessInformation) i32 {
+    return spawnWinProcessEx(file_path, params_opt, work_dir_opt, true, pi);
+}
+
 pub fn thunkCreateProcessA(
     app_name_c: ?[*:0]const u8,
     cmd_line_c: ?[*:0]const u8,
@@ -395,14 +414,15 @@ pub fn thunkCreateProcessA(
     _: i32,
     _: u32,
     _: ?*anyopaque,
-    _: ?[*:0]const u8,
+    cur_dir_c: ?[*:0]const u8,
     _: ?*anyopaque,
     proc_info: ?*ProcessInformation,
 ) callconv(win64_cc) i32 {
     const pi = proc_info orelse return 0;
     const app_s: ?[]const u8 = if (app_name_c) |a| std.mem.span(a) else null;
     const cmd_s: ?[]const u8 = if (cmd_line_c) |c| std.mem.span(c) else null;
-    return spawnWinProcess(app_s, cmd_s, pi);
+    const dir_s: ?[]const u8 = if (cur_dir_c) |d| std.mem.span(d) else null;
+    return spawnWinProcessEx(app_s, cmd_s, dir_s, false, pi);
 }
 
 pub fn thunkCreateProcessW(
@@ -413,7 +433,7 @@ pub fn thunkCreateProcessW(
     _: i32,
     _: u32,
     _: ?*anyopaque,
-    _: ?[*:0]const u16,
+    cur_dir_w: ?[*:0]const u16,
     _: ?*anyopaque,
     proc_info: ?*ProcessInformation,
 ) callconv(win64_cc) i32 {
@@ -423,7 +443,9 @@ pub fn thunkCreateProcessW(
     defer if (app_u) |a| allocator.free(a);
     const cmd_u: ?[]u8 = if (cmd_line_w) |cw| (path_mod.utf16ZToUtf8Alloc(allocator, cw) catch null) else null;
     defer if (cmd_u) |c| allocator.free(c);
-    const rc = spawnWinProcess(app_u, cmd_u, pi);
+    const dir_u: ?[]u8 = if (cur_dir_w) |dw| (path_mod.utf16ZToUtf8Alloc(allocator, dw) catch null) else null;
+    defer if (dir_u) |d| allocator.free(d);
+    const rc = spawnWinProcessEx(app_u, cmd_u, dir_u, false, pi);
     if (std.c.getenv("VODKA_TRACE_API") != null) {
         std.debug.print("vodka-api: CreateProcessW(app=\"{s}\", cmd=\"{s}\") -> {d}\n", .{ app_u orelse "", cmd_u orelse "", rc });
     }

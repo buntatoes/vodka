@@ -801,12 +801,50 @@ const DisplayMode = struct {
     freq: u32,
 };
 
+const standard_resolutions = [_][2]u32{
+    .{ 1920, 1080 },
+    .{ 1280, 720 },
+    .{ 1600, 900 },
+    .{ 2560, 1440 },
+    .{ 3840, 2160 },
+};
+
+const standard_refresh_rates = [_]u32{ 60, 90, 120, 144, 165, 240 };
+
 fn resolveDisplayMode(i_mode_num: u32) ?DisplayMode {
-    return switch (i_mode_num) {
-        ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, 0 => .{ .width = 1920, .height = 1080, .bpp = 32, .freq = 60 },
-        1 => .{ .width = 1280, .height = 720, .bpp = 32, .freq = 60 },
-        else => null,
-    };
+    const primary_sz = gui_thunks.getPrimaryDisplaySize();
+    const primary_hz = gui_thunks.getPrimaryRefreshHz();
+    if (i_mode_num == ENUM_CURRENT_SETTINGS or i_mode_num == ENUM_REGISTRY_SETTINGS) {
+        return .{ .width = primary_sz.w, .height = primary_sz.h, .bpp = 32, .freq = primary_hz };
+    }
+    const base_count: u32 = standard_resolutions.len * standard_refresh_rates.len;
+    if (i_mode_num < base_count) {
+        // Order: all resolutions at 60Hz first (preserving index 0=1920x1080@60, 1=1280x720@60),
+        // followed by 90Hz, 120Hz, 144Hz, 165Hz, and 240Hz across all resolutions.
+        const rate_idx = i_mode_num / standard_resolutions.len;
+        const res_idx = i_mode_num % standard_resolutions.len;
+        const r = standard_resolutions[res_idx];
+        return .{ .width = r[0], .height = r[1], .bpp = 32, .freq = standard_refresh_rates[rate_idx] };
+    }
+    // If the host monitor has a custom native resolution or refresh rate not in the table, expose it too.
+    var is_std_res = false;
+    for (standard_resolutions) |r| {
+        if (r[0] == primary_sz.w and r[1] == primary_sz.h) {
+            is_std_res = true;
+            break;
+        }
+    }
+    var is_std_hz = false;
+    for (standard_refresh_rates) |hz| {
+        if (hz == primary_hz) {
+            is_std_hz = true;
+            break;
+        }
+    }
+    if ((!is_std_res or !is_std_hz) and i_mode_num == base_count) {
+        return .{ .width = primary_sz.w, .height = primary_sz.h, .bpp = 32, .freq = primary_hz };
+    }
+    return null;
 }
 
 pub fn thunkEnumDisplaySettingsA(
@@ -1532,13 +1570,14 @@ pub fn thunkGetDpiForMonitor(_: usize, _: u32, dpi_x: ?*u32, dpi_y: ?*u32) callc
 // ============================================================================
 
 pub fn thunkGetDeviceCaps(_: usize, index: i32) callconv(win64_cc) i32 {
+    const disp = gui_thunks.getPrimaryDisplaySize();
     return switch (index) {
         0 => 0x4000, // DRIVERVERSION
         2 => 1, // TECHNOLOGY (DT_RASDISPLAY)
         4 => 527, // HORZSIZE (mm)
         6 => 296, // VERTSIZE (mm)
-        8 => 1920, // HORZRES
-        10 => 1080, // VERTRES
+        8 => @intCast(disp.w), // HORZRES
+        10 => @intCast(disp.h), // VERTRES
         12 => 32, // BITSPIXEL
         14 => 1, // PLANES
         16, 18, 24 => -1, // NUMBRUSHES, NUMPENS, NUMCOLORS
@@ -1547,9 +1586,9 @@ pub fn thunkGetDeviceCaps(_: usize, index: i32) callconv(win64_cc) i32 {
         88 => 96, // LOGPIXELSX
         90 => 96, // LOGPIXELSY
         108 => 24, // COLORRES
-        116 => 60, // VREFRESH
-        117 => 1080, // DESKTOPVERTRES
-        118 => 1920, // DESKTOPHORZRES
+        116 => @intCast(gui_thunks.getPrimaryRefreshHz()), // VREFRESH
+        117 => @intCast(disp.h), // DESKTOPVERTRES
+        118 => @intCast(disp.w), // DESKTOPHORZRES
         119 => 1, // BLTALIGNMENT
         120 => 3, // SHADEBLENDCAPS
         else => 0,
@@ -3204,7 +3243,20 @@ test "display, monitor, geometry, DPI, GDI32, and input behavior" {
     try std.testing.expectEqual(@as(i32, 1), thunkEnumDisplaySettingsA(null, 1, &dma));
     try std.testing.expectEqual(@as(u32, 1280), dma.dmPelsWidth);
     try std.testing.expectEqual(@as(u32, 720), dma.dmPelsHeight);
-    try std.testing.expectEqual(@as(i32, 0), thunkEnumDisplaySettingsA(null, 2, &dma));
+    // High refresh rate modes (90, 120, 144, 165, 240 Hz) are enumerated cleanly
+    var saw_90 = false;
+    var saw_120 = false;
+    var saw_240 = false;
+    var mi: u32 = 0;
+    while (thunkEnumDisplaySettingsA(null, mi, &dma) != 0) : (mi += 1) {
+        if (dma.dmPelsWidth == 1920 and dma.dmPelsHeight == 1080) {
+            if (dma.dmDisplayFrequency == 90) saw_90 = true;
+            if (dma.dmDisplayFrequency == 120) saw_120 = true;
+            if (dma.dmDisplayFrequency == 240) saw_240 = true;
+        }
+    }
+    try std.testing.expect(saw_90 and saw_120 and saw_240);
+    try std.testing.expectEqual(@as(i32, 0), thunkEnumDisplaySettingsA(null, mi, &dma));
 
     var dmw: DevModeW = undefined;
     try std.testing.expectEqual(@as(i32, 1), thunkEnumDisplaySettingsW(null, 0, &dmw));

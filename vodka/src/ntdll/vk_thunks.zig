@@ -130,12 +130,25 @@ const VkPhysicalDeviceMemoryPropertiesRaw = extern struct {
 };
 
 const PfnVkGetDeviceProcAddr = *const fn (?*anyopaque, [*:0]const u8) callconv(.c) ?*anyopaque;
+const PfnVkCreateXlibSurfaceKHR = *const fn (?*anyopaque, *const VkXlibSurfaceCreateInfoKHR, ?*const anyopaque, *u64) callconv(.c) i32;
 const PfnVkCreateWaylandSurfaceKHR = *const fn (?*anyopaque, *const VkWaylandSurfaceCreateInfoKHR, ?*const anyopaque, *u64) callconv(.c) i32;
 const PfnVkCreateSwapchainKHR = *const fn (?*anyopaque, *const anyopaque, ?*const anyopaque, *u64) callconv(.c) i32;
 const PfnVkDestroySwapchainKHR = *const fn (?*anyopaque, u64, ?*const anyopaque) callconv(.c) void;
 const PfnVkGetSwapchainImagesKHR = *const fn (?*anyopaque, u64, *u32, ?[*]u64) callconv(.c) i32;
 const PfnVkAcquireNextImageKHR = *const fn (?*anyopaque, u64, u64, u64, u64, *u32) callconv(.c) i32;
 const PfnVkQueuePresentKHR = *const fn (?*anyopaque, *const anyopaque) callconv(.c) i32;
+
+const VkXlibSurfaceCreateInfoKHR = extern struct {
+    sType: u32 = 1000004000,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    dpy: *anyopaque,
+    window: u64,
+};
+
+comptime {
+    if (@sizeOf(VkXlibSurfaceCreateInfoKHR) != 40) @compileError("VkXlibSurfaceCreateInfoKHR must be 40 bytes on LP64");
+}
 
 const VkWaylandSurfaceCreateInfoKHR = extern struct {
     sType: u32 = 1000006000,
@@ -645,7 +658,9 @@ pub fn queryPrimaryGpuInfo() ?PrimaryGpuInfo {
 }
 
 pub fn mapWin32ExtToLinux(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "VK_KHR_win32_surface")) return "VK_KHR_wayland_surface";
+    if (std.mem.eql(u8, name, "VK_KHR_win32_surface")) {
+        return if (gui_thunks.shouldUseX11()) "VK_KHR_xlib_surface" else "VK_KHR_wayland_surface";
+    }
     if (std.mem.eql(u8, name, "VK_KHR_external_memory_win32")) return "VK_KHR_external_memory_fd";
     if (std.mem.eql(u8, name, "VK_KHR_external_semaphore_win32")) return "VK_KHR_external_semaphore_fd";
     if (std.mem.eql(u8, name, "VK_KHR_external_fence_win32")) return "VK_KHR_external_fence_fd";
@@ -653,7 +668,8 @@ pub fn mapWin32ExtToLinux(name: []const u8) []const u8 {
 }
 
 pub fn mapLinuxExtToWin32(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "VK_KHR_wayland_surface")) return "VK_KHR_win32_surface";
+    const want_surface = if (gui_thunks.shouldUseX11()) "VK_KHR_xlib_surface" else "VK_KHR_wayland_surface";
+    if (std.mem.eql(u8, name, want_surface)) return "VK_KHR_win32_surface";
     if (std.mem.eql(u8, name, "VK_KHR_external_memory_fd")) return "VK_KHR_external_memory_win32";
     if (std.mem.eql(u8, name, "VK_KHR_external_semaphore_fd")) return "VK_KHR_external_semaphore_win32";
     if (std.mem.eql(u8, name, "VK_KHR_external_fence_fd")) return "VK_KHR_external_fence_win32";
@@ -705,9 +721,10 @@ pub fn thunkVkCreateInstance(p_create_info: ?*const VkInstanceCreateInfo, _: ?*c
     if (ci.enabledExtensionCount > 0 and ci.ppEnabledExtensionNames != null) {
         const n = @min(@as(usize, ci.enabledExtensionCount), mapped_exts.len);
         const orig = ci.ppEnabledExtensionNames.?;
+        const surface_ext: [*:0]const u8 = if (gui_thunks.shouldUseX11()) "VK_KHR_xlib_surface" else "VK_KHR_wayland_surface";
         for (0..n) |i| {
             const ext_name = std.mem.span(orig[i]);
-            mapped_exts[i] = if (std.mem.eql(u8, ext_name, "VK_KHR_win32_surface")) "VK_KHR_wayland_surface" else orig[i];
+            mapped_exts[i] = if (std.mem.eql(u8, ext_name, "VK_KHR_win32_surface")) surface_ext else orig[i];
         }
         mapped_ci.enabledExtensionCount = @intCast(n);
         mapped_ci.ppEnabledExtensionNames = &mapped_exts;
@@ -831,13 +848,56 @@ pub fn thunkVkCreateDevice(phys_dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?*
     return (g_vk.create_device orelse return VK_ERROR_INITIALIZATION_FAILED)(phys_dev, ci, null, dev);
 }
 
+const QueueDeviceEntry = struct {
+    queue: ?*anyopaque = null,
+    device: ?*anyopaque = null,
+};
+
+var g_queue_devices: [8]QueueDeviceEntry = @splat(.{});
+
+fn recordQueueDevice(queue: ?*anyopaque, dev: ?*anyopaque) void {
+    const q = queue orelse return;
+    const d = dev orelse return;
+    for (&g_queue_devices) |*entry| {
+        if (entry.queue == q) {
+            entry.device = d;
+            return;
+        }
+    }
+    for (&g_queue_devices) |*entry| {
+        if (entry.queue == null) {
+            entry.* = .{ .queue = q, .device = d };
+            return;
+        }
+    }
+    g_queue_devices[0] = .{ .queue = q, .device = d };
+}
+
+fn findDeviceForQueue(queue: ?*anyopaque) ?*anyopaque {
+    const q = queue orelse return null;
+    for (g_queue_devices) |entry| {
+        if (entry.queue == q) return entry.device;
+    }
+    return null;
+}
+
 pub fn thunkVkDestroyDevice(dev: ?*anyopaque, _: ?*const anyopaque) callconv(win64_cc) void {
+    if (dev) |d| {
+        for (&g_queue_devices) |*entry| {
+            if (entry.device == d) entry.* = .{};
+        }
+    }
     if (ensureVulkanLoaded()) if (g_vk.destroy_device) |f| f(dev, null);
 }
 
 pub fn thunkVkGetDeviceQueue(dev: ?*anyopaque, qfam: u32, qidx: u32, p_queue: ?*?*anyopaque) callconv(win64_cc) void {
     const q = p_queue orelse return;
-    if (ensureVulkanLoaded()) if (g_vk.get_device_queue) |f| f(dev, qfam, qidx, q);
+    if (ensureVulkanLoaded()) {
+        if (g_vk.get_device_queue) |f| {
+            f(dev, qfam, qidx, q);
+            recordQueueDevice(q.*, dev);
+        }
+    }
 }
 
 pub fn thunkVkDeviceWaitIdle(dev: ?*anyopaque) callconv(win64_cc) i32 {
@@ -1333,6 +1393,7 @@ const PfnVkCmdSetLineWidth = *const fn (?*anyopaque, f32) callconv(.c) void;
 const PfnVkCmdSetDepthBias = *const fn (?*anyopaque, f32, f32, f32) callconv(.c) void;
 const PfnVkCmdSetDepthBounds = *const fn (?*anyopaque, f32, f32) callconv(.c) void;
 const PfnVkCmdSetBlendConstants = *const fn (?*anyopaque, *const [4]f32) callconv(.c) void;
+const PfnVkCmdSetStencilReference = *const fn (?*anyopaque, u32, u32) callconv(.c) void;
 
 pub fn thunkVkCmdSetLineWidth(cb: ?*anyopaque, width: f32) callconv(win64_cc) void {
     if (ensureVulkanLoaded()) {
@@ -1366,6 +1427,14 @@ pub fn thunkVkCmdSetBlendConstants(cb: ?*anyopaque, blend: ?*const [4]f32) callc
         }
     }
 }
+pub fn thunkVkCmdSetStencilReference(cb: ?*anyopaque, face_mask: u32, reference: u32) callconv(win64_cc) void {
+    if (ensureVulkanLoaded()) {
+        if (dlsym(g_vk.lib_handle, "vkCmdSetStencilReference")) |p| {
+            const f: PfnVkCmdSetStencilReference = @ptrCast(@alignCast(p));
+            f(cb, face_mask, reference);
+        }
+    }
+}
 
 // ---- Win32 <-> Wayland WSI & Swapchain Bridge ----
 pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32SurfaceCreateInfoKHR, _: ?*const anyopaque, p_surface: ?*u64) callconv(win64_cc) i32 {
@@ -1373,8 +1442,29 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
     const out = p_surface orelse return VK_ERROR_INITIALIZATION_FAILED;
     if (ci.hwnd == 0) return VK_ERROR_INITIALIZATION_FAILED;
 
-    // 1. Live Wayland compositor path: create real host VkSurfaceKHR via VK_KHR_wayland_surface!
+    // 1. Live X11 / XWayland path: create real host VkSurfaceKHR via VK_KHR_xlib_surface!
     if (instance != null and ensureVulkanLoaded()) {
+        if (gui_thunks.getWindowX11Handles(ci.hwnd)) |xh| {
+            if (g_vk.get_instance_proc_addr) |gipa| {
+                if (gipa(instance, "vkCreateXlibSurfaceKHR")) |p| {
+                    const create_xlib: PfnVkCreateXlibSurfaceKHR = @ptrCast(@alignCast(p));
+                    const xlib_ci = VkXlibSurfaceCreateInfoKHR{
+                        .dpy = xh.display,
+                        .window = xh.window,
+                    };
+                    var real_surf: u64 = 0;
+                    if (create_xlib(instance, &xlib_ci, null, &real_surf) == VK_SUCCESS and real_surf != 0) {
+                        gui_thunks.flushWaylandDisplay();
+                        if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
+                            std.debug.print("vodka-vk: live VK_KHR_xlib_surface created! hwnd=0x{x} win=0x{x} surf=0x{x}\n", .{ ci.hwnd, xh.window, real_surf });
+                        }
+                        out.* = real_surf;
+                        return VK_SUCCESS;
+                    }
+                }
+            }
+        }
+        // 2. Live Wayland compositor path: create real host VkSurfaceKHR via VK_KHR_wayland_surface!
         if (gui_thunks.getWindowWaylandHandles(ci.hwnd)) |wlh| {
             if (g_vk.get_instance_proc_addr) |gipa| {
                 if (gipa(instance, "vkCreateWaylandSurfaceKHR")) |p| {
@@ -1397,7 +1487,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
         }
     }
 
-    // 2. Headless / offscreen path: track exact HWND dimensions for GPU-backed swapchain
+    // 3. Headless / offscreen path: track exact HWND dimensions for GPU-backed swapchain
     const sid = g_next_surface_id;
     g_next_surface_id += 1;
     const ext = gui_thunks.getWindowExtent(ci.hwnd);
@@ -1486,7 +1576,7 @@ pub fn thunkVkGetPhysicalDeviceSurfaceFormatsKHR(phys_dev: ?*anyopaque, surface:
 pub fn thunkVkGetPhysicalDeviceSurfacePresentModesKHR(phys_dev: ?*anyopaque, surface: u64, p_count: ?*u32, p_modes: ?[*]u32) callconv(win64_cc) i32 {
     const cnt = p_count orelse return VK_ERROR_INITIALIZATION_FAILED;
     if (isSyntheticSurface(surface)) {
-        const synthetic = [2]u32{ 2, 0 }; // FIFO_KHR, IMMEDIATE_KHR
+        const synthetic = [3]u32{ 1, 0, 2 }; // MAILBOX_KHR, IMMEDIATE_KHR, FIFO_KHR
         if (p_modes == null) {
             cnt.* = synthetic.len;
             return VK_SUCCESS;
@@ -1681,7 +1771,17 @@ pub fn thunkVkQueuePresentKHR(queue: ?*anyopaque, p_info: ?*const anyopaque) cal
             }
         }
         if (ensureVulkanLoaded()) {
-            if (g_vk.queue_present) |f| {
+            const present_fn: ?PfnVkQueuePresentKHR = blk: {
+                if (findDeviceForQueue(queue)) |dev| {
+                    if (g_vk.get_device_proc_addr) |gdpa| {
+                        if (gdpa(dev, "vkQueuePresentKHR")) |p| {
+                            break :blk @ptrCast(@alignCast(p));
+                        }
+                    }
+                }
+                break :blk g_vk.queue_present;
+            };
+            if (present_fn) |f| {
                 const rc = f(queue, p_info.?);
                 gui_thunks.flushWaylandDisplay();
                 if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
@@ -1841,6 +1941,7 @@ pub fn resolveVkThunk(func_name: []const u8) ?usize {
         .{ "vkCmdSetDepthBias", @intFromPtr(&thunkVkCmdSetDepthBias) },
         .{ "vkCmdSetDepthBounds", @intFromPtr(&thunkVkCmdSetDepthBounds) },
         .{ "vkCmdSetBlendConstants", @intFromPtr(&thunkVkCmdSetBlendConstants) },
+        .{ "vkCmdSetStencilReference", @intFromPtr(&thunkVkCmdSetStencilReference) },
         .{ "vkCmdClearColorImage", @intFromPtr(&thunkVkCmdClearColorImage) },
         .{ "vkCmdBlitImage", @intFromPtr(&thunkVkCmdBlitImage) },
         .{ "vkCmdCopyImageToBuffer", @intFromPtr(&thunkVkCmdCopyImageToBuffer) },
@@ -1952,10 +2053,12 @@ test "vk_thunks Vulkan 1.4 dispatch, WSI surface queries, and live GPU info" {
 
     var mode_cnt: u32 = 0;
     try std.testing.expectEqual(VK_SUCCESS, thunkVkGetPhysicalDeviceSurfacePresentModesKHR(null, surface, &mode_cnt, null));
-    try std.testing.expectEqual(@as(u32, 2), mode_cnt);
-    var modes: [2]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 3), mode_cnt);
+    var modes: [3]u32 = undefined;
     try std.testing.expectEqual(VK_SUCCESS, thunkVkGetPhysicalDeviceSurfacePresentModesKHR(null, surface, &mode_cnt, &modes));
-    try std.testing.expectEqual(@as(u32, 2), modes[0]);
+    try std.testing.expectEqual(@as(u32, 1), modes[0]); // VK_PRESENT_MODE_MAILBOX_KHR
+    try std.testing.expectEqual(@as(u32, 0), modes[1]); // VK_PRESENT_MODE_IMMEDIATE_KHR
+    try std.testing.expectEqual(@as(u32, 2), modes[2]); // VK_PRESENT_MODE_FIFO_KHR
 
     var sc: u64 = 0;
     try std.testing.expectEqual(VK_SUCCESS, thunkVkCreateSwapchainKHR(null, null, null, &sc));
@@ -1970,6 +2073,13 @@ test "vk_thunks Vulkan 1.4 dispatch, WSI surface queries, and live GPU info" {
         try std.testing.expect(gpu.vendor_id != 0);
         try std.testing.expect(gpu.api_version >= ((1 << 22) | (0 << 12)));
     }
+
+    // Verify queue -> device tracking for device-layer vkQueuePresentKHR dispatch
+    var dummy_dev: u8 = 0;
+    var dummy_queue: u8 = 0;
+    recordQueueDevice(&dummy_queue, &dummy_dev);
+    try std.testing.expectEqual(@as(?*anyopaque, &dummy_dev), findDeviceForQueue(&dummy_queue));
+    g_queue_devices = @splat(.{});
 
     // Verify dynamic x86_64 Win64 -> SysV 10-argument trampoline generator
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {

@@ -24,6 +24,7 @@ const win32_deep_thunks = @import("win32_deep_thunks.zig");
 pub const unity_core_thunks = @import("unity_core_thunks.zig");
 pub const unity_gui_io_thunks = @import("unity_gui_io_thunks.zig");
 pub const ue5_thunks = @import("ue5_thunks.zig");
+pub const ue4_win32_thunks = @import("ue4_win32_thunks.zig");
 const seh = @import("seh.zig");
 const unix_bridge = @import("unix_bridge.zig");
 
@@ -517,6 +518,7 @@ pub const ModuleLoader = struct {
         if (os_thunks.resolveOsThunk(func_name)) |addr| return addr;
         if (unix_bridge.resolveUnixBridgeThunk(func_name)) |addr| return addr;
         if (ue5_thunks.resolve(func_name)) |addr| return addr;
+        if (ue4_win32_thunks.resolve(func_name)) |addr| return addr;
         return null;
     }
 
@@ -557,6 +559,7 @@ pub const ModuleLoader = struct {
         if (unity_core_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
         if (unity_gui_io_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
         if (ue5_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
+        if (ue4_win32_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
         if (g_ordinal_resolver) |r| {
             if (r(dll_name, ordinal)) |addr| return addr;
         }
@@ -1089,6 +1092,7 @@ pub const LoadError = pe.PeError || error{
 
 test "ModuleLoader resolves loader thunks and case-insensitive names" {
     std.testing.refAllDecls(unity_core_thunks);
+    std.testing.refAllDecls(ue4_win32_thunks);
     try std.testing.expect(resolveLoaderThunk("LoadLibraryA") != null);
     try std.testing.expect(resolveLoaderThunk("GetProcAddress") != null);
     try std.testing.expect(asciiEqlIgnoreCase("KERNEL32.DLL", "kernel32.dll"));

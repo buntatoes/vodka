@@ -15,6 +15,7 @@ const os_thunks = @import("os_thunks.zig");
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
 const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -214,12 +215,106 @@ const WlKeyboardListener = extern struct {
     repeat_info: *const fn (?*anyopaque, ?*anyopaque, i32, i32) callconv(.c) void,
 };
 
+const WlOutputListener = extern struct {
+    geometry: *const fn (?*anyopaque, ?*anyopaque, i32, i32, i32, i32, i32, [*:0]const u8, [*:0]const u8, i32) callconv(.c) void,
+    mode: *const fn (?*anyopaque, ?*anyopaque, u32, i32, i32, i32) callconv(.c) void,
+    done: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    scale: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) void,
+};
+
 pub const WaylandSurfaceHandles = struct {
     wl_display: *anyopaque,
     wl_surface: *anyopaque,
     width: u32,
     height: u32,
 };
+
+pub const X11WindowHandles = struct {
+    display: *anyopaque,
+    window: u64,
+    width: u32,
+    height: u32,
+};
+
+// Dynamic libX11.so.6 / libXrandr.so.2 ABI (Linux LP64)
+const XSetWindowAttributes = extern struct {
+    background_pixmap: u64 = 0,
+    background_pixel: u64 = 0,
+    border_pixmap: u64 = 0,
+    border_pixel: u64 = 0,
+    bit_gravity: i32 = 0,
+    win_gravity: i32 = 0,
+    backing_store: i32 = 0,
+    backing_planes: u64 = 0,
+    backing_pixel: u64 = 0,
+    save_under: i32 = 0,
+    event_mask: i64 = 0,
+    do_not_propagate_mask: i64 = 0,
+    override_redirect: i32 = 0,
+    colormap: u64 = 0,
+    cursor: u64 = 0,
+};
+
+const XEventBuf = [24]u64;
+
+comptime {
+    if (@sizeOf(XSetWindowAttributes) != 112) @compileError("XSetWindowAttributes must be 112 bytes on LP64");
+    if (@offsetOf(XSetWindowAttributes, "event_mask") != 72) @compileError("XSetWindowAttributes.event_mask must be at offset 72");
+    if (@offsetOf(XSetWindowAttributes, "override_redirect") != 88) @compileError("XSetWindowAttributes.override_redirect must be at offset 88");
+    if (@sizeOf(XEventBuf) != 192) @compileError("XEventBuf must be 192 bytes");
+}
+
+const X11_EVENT_MASK: c_long = 0x22807F; // KeyPress|KeyRelease|ButtonPress|ButtonRelease|EnterWindow|LeaveWindow|PointerMotion|Exposure|StructureNotify|FocusChange
+
+const XInitThreadsFn = *const fn () callconv(.c) c_int;
+const XOpenDisplayFn = *const fn (?[*:0]const u8) callconv(.c) ?*anyopaque;
+const XDefaultScreenFn = *const fn (*anyopaque) callconv(.c) c_int;
+const XRootWindowFn = *const fn (*anyopaque, c_int) callconv(.c) u64;
+const XDisplayDimFn = *const fn (*anyopaque, c_int) callconv(.c) c_int;
+const XInternAtomFn = *const fn (*anyopaque, [*:0]const u8, c_int) callconv(.c) u64;
+const XCreateWindowFn = *const fn (*anyopaque, u64, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint, ?*anyopaque, u64, *const XSetWindowAttributes) callconv(.c) u64;
+const XSelectInputFn = *const fn (*anyopaque, u64, c_long) callconv(.c) c_int;
+const XStoreNameFn = *const fn (*anyopaque, u64, [*:0]const u8) callconv(.c) c_int;
+const XSetWMProtocolsFn = *const fn (*anyopaque, u64, [*]const u64, c_int) callconv(.c) c_int;
+const XChangePropertyFn = *const fn (*anyopaque, u64, u64, u64, c_int, c_int, [*]const u8, c_int) callconv(.c) c_int;
+const XMapWindowFn = *const fn (*anyopaque, u64) callconv(.c) c_int;
+const XUnmapWindowFn = *const fn (*anyopaque, u64) callconv(.c) c_int;
+const XResizeWindowFn = *const fn (*anyopaque, u64, c_uint, c_uint) callconv(.c) c_int;
+const XFlushFn = *const fn (*anyopaque) callconv(.c) c_int;
+const XPendingFn = *const fn (*anyopaque) callconv(.c) c_int;
+const XNextEventFn = *const fn (*anyopaque, *XEventBuf) callconv(.c) c_int;
+
+const XRRGetScreenInfoFn = *const fn (*anyopaque, u64) callconv(.c) ?*anyopaque;
+const XRRConfigCurrentRateFn = *const fn (*anyopaque) callconv(.c) i16;
+const XRRFreeScreenConfigInfoFn = *const fn (*anyopaque) callconv(.c) void;
+
+const X11ClientState = struct {
+    probed: bool = false,
+    available: bool = false,
+    display: ?*anyopaque = null,
+    screen: c_int = 0,
+    root: u64 = 0,
+    primary_width: u32 = 1920,
+    primary_height: u32 = 1080,
+    primary_refresh_hz: u32 = 0,
+    wm_delete_window: u64 = 0,
+    net_wm_state: u64 = 0,
+    net_wm_state_fullscreen: u64 = 0,
+    wm_protocols: u64 = 0,
+    fn_create_window: ?XCreateWindowFn = null,
+    fn_select_input: ?XSelectInputFn = null,
+    fn_store_name: ?XStoreNameFn = null,
+    fn_set_wm_protocols: ?XSetWMProtocolsFn = null,
+    fn_change_property: ?XChangePropertyFn = null,
+    fn_map_window: ?XMapWindowFn = null,
+    fn_unmap_window: ?XUnmapWindowFn = null,
+    fn_resize_window: ?XResizeWindowFn = null,
+    fn_flush: ?XFlushFn = null,
+    fn_pending: ?XPendingFn = null,
+    fn_next_event: ?XNextEventFn = null,
+};
+
+var g_x11 = X11ClientState{};
 
 const WlClientState = struct {
     probed: bool = false,
@@ -255,6 +350,10 @@ const WlClientState = struct {
     iface_seat: ?*const anyopaque = null,
     iface_pointer: ?*const anyopaque = null,
     iface_keyboard: ?*const anyopaque = null,
+    iface_output: ?*const anyopaque = null,
+    primary_width: u32 = 1920,
+    primary_height: u32 = 1080,
+    primary_refresh_hz: u32 = 0,
 };
 
 var g_wl_client = WlClientState{};
@@ -405,6 +504,35 @@ fn findHwndByWlSurface(surf: ?*anyopaque) usize {
         if (rec.hwnd != 0) return rec.hwnd;
     }
     return 0;
+}
+
+fn findHwndByX11Window(win: u64) usize {
+    if (win != 0) {
+        for (&g_windows) |*rec| {
+            if (rec.hwnd != 0 and rec.x11_window == win) return rec.hwnd;
+        }
+    }
+    if (g_foreground_hwnd != 0 and findWin(g_foreground_hwnd) != null) return g_foreground_hwnd;
+    for (&g_windows) |*rec| {
+        if (rec.hwnd != 0) return rec.hwnd;
+    }
+    return 0;
+}
+
+fn mapX11PointerCoords(hwnd: usize, raw_x: i32, raw_y: i32) Point {
+    if (findWin(hwnd)) |rec| {
+        if (rec.x11_w > 0 and rec.x11_h > 0 and
+            (rec.x11_w != rec.width or rec.x11_h != rec.height))
+        {
+            const mx: i32 = @intCast(@divTrunc(@as(i64, raw_x) * @as(i64, rec.width), @as(i64, rec.x11_w)));
+            const my: i32 = @intCast(@divTrunc(@as(i64, raw_y) * @as(i64, rec.height), @as(i64, rec.x11_h)));
+            return .{
+                .x = std.math.clamp(mx, 0, @max(rec.width - 1, 0)),
+                .y = std.math.clamp(my, 0, @max(rec.height - 1, 0)),
+            };
+        }
+    }
+    return .{ .x = raw_x, .y = raw_y };
 }
 
 fn evdevKeyToWinVk(code: u32) u8 {
@@ -1034,6 +1162,172 @@ const g_xdg_toplevel_listener = XdgToplevelListener{
     .close = xdgToplevelCloseCb,
 };
 
+fn wlOutputGeometryCb(_: ?*anyopaque, _: ?*anyopaque, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*:0]const u8, _: [*:0]const u8, _: i32) callconv(.c) void {}
+fn wlOutputModeCb(_: ?*anyopaque, _: ?*anyopaque, flags: u32, width: i32, height: i32, refresh_mhz: i32) callconv(.c) void {
+    // WL_OUTPUT_MODE_CURRENT = 0x1
+    if ((flags & 1) == 0 or width <= 0 or height <= 0) return;
+    const hz: u32 = if (refresh_mhz > 0) @max((@as(u32, @intCast(refresh_mhz)) + 500) / 1000, 60) else 60;
+    if (hz > g_wl_client.primary_refresh_hz or g_wl_client.primary_refresh_hz == 0) {
+        g_wl_client.primary_refresh_hz = hz;
+        g_wl_client.primary_width = @intCast(width);
+        g_wl_client.primary_height = @intCast(height);
+    }
+}
+fn wlOutputDoneCb(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {}
+fn wlOutputScaleCb(_: ?*anyopaque, _: ?*anyopaque, _: i32) callconv(.c) void {}
+
+const g_wl_output_listener = WlOutputListener{
+    .geometry = wlOutputGeometryCb,
+    .mode = wlOutputModeCb,
+    .done = wlOutputDoneCb,
+    .scale = wlOutputScaleCb,
+};
+
+fn parseEnvRefreshHz() ?u32 {
+    const raw = getenv("VODKA_REFRESH_RATE") orelse getenv("PISCO_REFRESH_RATE") orelse return null;
+    const s = std.mem.span(raw);
+    const v = std.fmt.parseInt(u32, s, 10) catch return null;
+    if (v >= 30 and v <= 1000) return v;
+    return null;
+}
+
+fn envFlagEnabled(name: [*:0]const u8) bool {
+    const v = getenv(name) orelse return false;
+    return v[0] != 0 and v[0] != '0';
+}
+
+fn x11Sym(h: *anyopaque, comptime T: type, name: [*:0]const u8) ?T {
+    // Resolve via RTLD_DEFAULT (null) first so LD_PRELOAD interposers are hit before libX11 directly.
+    const p = dlsym(null, name) orelse dlsym(h, name) orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+fn xevReadI32(ev: *const XEventBuf, off: usize) i32 {
+    const b = std.mem.asBytes(ev);
+    return std.mem.readInt(i32, b[off..][0..4], builtin.cpu.arch.endian());
+}
+
+fn xevReadU32(ev: *const XEventBuf, off: usize) u32 {
+    const b = std.mem.asBytes(ev);
+    return std.mem.readInt(u32, b[off..][0..4], builtin.cpu.arch.endian());
+}
+
+fn xevReadU64(ev: *const XEventBuf, off: usize) u64 {
+    const b = std.mem.asBytes(ev);
+    return std.mem.readInt(u64, b[off..][0..8], builtin.cpu.arch.endian());
+}
+
+fn xevReadI64(ev: *const XEventBuf, off: usize) i64 {
+    const b = std.mem.asBytes(ev);
+    return std.mem.readInt(i64, b[off..][0..8], builtin.cpu.arch.endian());
+}
+
+fn ensureX11Connected() bool {
+    if (g_x11.probed) return g_x11.available;
+    g_x11.probed = true;
+
+    const h = dlopen("libX11.so.6", RTLD_NOW | RTLD_GLOBAL) orelse
+        dlopen("libX11.so", RTLD_NOW | RTLD_GLOBAL) orelse return false;
+
+    if (x11Sym(h, XInitThreadsFn, "XInitThreads")) |init_threads| {
+        _ = init_threads();
+    }
+
+    const open_disp = x11Sym(h, XOpenDisplayFn, "XOpenDisplay") orelse return false;
+    const def_screen = x11Sym(h, XDefaultScreenFn, "XDefaultScreen") orelse return false;
+    const root_win = x11Sym(h, XRootWindowFn, "XRootWindow") orelse return false;
+    const disp_w = x11Sym(h, XDisplayDimFn, "XDisplayWidth") orelse return false;
+    const disp_h = x11Sym(h, XDisplayDimFn, "XDisplayHeight") orelse return false;
+    const intern_atom = x11Sym(h, XInternAtomFn, "XInternAtom") orelse return false;
+    const create_win = x11Sym(h, XCreateWindowFn, "XCreateWindow") orelse return false;
+    const map_win = x11Sym(h, XMapWindowFn, "XMapWindow") orelse return false;
+    const flush_fn = x11Sym(h, XFlushFn, "XFlush") orelse return false;
+    const pending_fn = x11Sym(h, XPendingFn, "XPending") orelse return false;
+    const next_ev_fn = x11Sym(h, XNextEventFn, "XNextEvent") orelse return false;
+
+    const disp = open_disp(null) orelse return false;
+    const scr = def_screen(disp);
+    const root = root_win(disp, scr);
+    const dw = disp_w(disp, scr);
+    const dh = disp_h(disp, scr);
+
+    g_x11.display = disp;
+    g_x11.screen = scr;
+    g_x11.root = root;
+    g_x11.primary_width = if (dw > 0) @intCast(dw) else 1920;
+    g_x11.primary_height = if (dh > 0) @intCast(dh) else 1080;
+    g_x11.wm_delete_window = intern_atom(disp, "WM_DELETE_WINDOW", 0);
+    g_x11.net_wm_state = intern_atom(disp, "_NET_WM_STATE", 0);
+    g_x11.net_wm_state_fullscreen = intern_atom(disp, "_NET_WM_STATE_FULLSCREEN", 0);
+    g_x11.wm_protocols = intern_atom(disp, "WM_PROTOCOLS", 0);
+    g_x11.fn_create_window = create_win;
+    g_x11.fn_select_input = x11Sym(h, XSelectInputFn, "XSelectInput");
+    g_x11.fn_store_name = x11Sym(h, XStoreNameFn, "XStoreName");
+    g_x11.fn_set_wm_protocols = x11Sym(h, XSetWMProtocolsFn, "XSetWMProtocols");
+    g_x11.fn_change_property = x11Sym(h, XChangePropertyFn, "XChangeProperty");
+    g_x11.fn_map_window = map_win;
+    g_x11.fn_unmap_window = x11Sym(h, XUnmapWindowFn, "XUnmapWindow");
+    g_x11.fn_resize_window = x11Sym(h, XResizeWindowFn, "XResizeWindow");
+    g_x11.fn_flush = flush_fn;
+    g_x11.fn_pending = pending_fn;
+    g_x11.fn_next_event = next_ev_fn;
+
+    // Query primary display refresh rate via libXrandr when available.
+    if (dlopen("libXrandr.so.2", RTLD_NOW) orelse dlopen("libXrandr.so", RTLD_NOW)) |rh| {
+        const rr_get = x11Sym(rh, XRRGetScreenInfoFn, "XRRGetScreenInfo");
+        const rr_rate = x11Sym(rh, XRRConfigCurrentRateFn, "XRRConfigCurrentRate");
+        const rr_free = x11Sym(rh, XRRFreeScreenConfigInfoFn, "XRRFreeScreenConfigInfo");
+        if (rr_get != null and rr_rate != null and rr_free != null) {
+            if (rr_get.?(disp, root)) |sc| {
+                defer rr_free.?(sc);
+                const rate = rr_rate.?(sc);
+                if (rate >= 30 and rate <= 1000) {
+                    g_x11.primary_refresh_hz = @intCast(rate);
+                }
+            }
+        }
+    }
+
+    g_x11.available = true;
+    return true;
+}
+
+pub fn shouldUseX11() bool {
+    if (builtin.is_test) return false;
+    if (envFlagEnabled("PROTON_ENABLE_WAYLAND") or envFlagEnabled("VODKA_FORCE_WAYLAND")) return false;
+    if (getenv("GAMESCOPE_WAYLAND_DISPLAY")) |g| {
+        if (g[0] != 0) return false;
+    }
+    const disp = getenv("DISPLAY") orelse return false;
+    if (disp[0] == 0) return false;
+    return ensureX11Connected();
+}
+
+pub fn getPrimaryRefreshHz() u32 {
+    if (parseEnvRefreshHz()) |hz| return hz;
+    if (builtin.is_test) return 60;
+    if (shouldUseX11() and g_x11.available) {
+        return if (g_x11.primary_refresh_hz >= 60) g_x11.primary_refresh_hz else 60;
+    }
+    _ = ensureWlClientConnected();
+    return if (g_wl_client.primary_refresh_hz >= 60) g_wl_client.primary_refresh_hz else 60;
+}
+
+pub fn getPrimaryDisplaySize() struct { w: u32, h: u32 } {
+    if (builtin.is_test) return .{ .w = 1920, .h = 1080 };
+    if (shouldUseX11() and g_x11.available) {
+        return .{
+            .w = if (g_x11.primary_width > 0) g_x11.primary_width else 1920,
+            .h = if (g_x11.primary_height > 0) g_x11.primary_height else 1080,
+        };
+    }
+    _ = ensureWlClientConnected();
+    return .{
+        .w = if (g_wl_client.primary_width > 0) g_wl_client.primary_width else 1920,
+        .h = if (g_wl_client.primary_height > 0) g_wl_client.primary_height else 1080,
+    };
+}
+
 fn wlRegistryGlobalCb(_: ?*anyopaque, reg: ?*anyopaque, name: u32, iface_c: [*:0]const u8, version: u32) callconv(.c) void {
     const iface = std.mem.span(iface_c);
     if (std.mem.eql(u8, iface, "wl_compositor") and g_wl_client.compositor == null) {
@@ -1064,6 +1358,16 @@ fn wlRegistryGlobalCb(_: ?*anyopaque, reg: ?*anyopaque, name: u32, iface_c: [*:0
                 g_wl_client.seat = seat;
                 if (seat != null) {
                     if (g_wl_client.fn_add_listener) |al| _ = al(seat, &g_wl_seat_listener, null);
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, iface, "wl_output")) {
+        if (g_wl_client.fn_marshal_bind) |bind_fn| {
+            if (g_wl_client.iface_output) |oi| {
+                const ver = @min(version, 3);
+                const out = bind_fn(reg, 0, oi, ver, name, iface_c, ver, null);
+                if (out != null) {
+                    if (g_wl_client.fn_add_listener) |al| _ = al(out, &g_wl_output_listener, null);
                 }
             }
         }
@@ -1107,6 +1411,7 @@ fn ensureWlClientConnected() bool {
     const iface_seat = dlsym(h, "wl_seat_interface");
     const iface_pointer = dlsym(h, "wl_pointer_interface");
     const iface_keyboard = dlsym(h, "wl_keyboard_interface");
+    const iface_output = dlsym(h, "wl_output_interface");
     g_xdg_get_surf_types[1] = @ptrCast(@alignCast(iface_surf));
     g_wp_get_vp_types[1] = @ptrCast(@alignCast(iface_surf));
 
@@ -1135,6 +1440,7 @@ fn ensureWlClientConnected() bool {
     g_wl_client.iface_seat = iface_seat;
     g_wl_client.iface_pointer = iface_pointer;
     g_wl_client.iface_keyboard = iface_keyboard;
+    g_wl_client.iface_output = iface_output;
 
     // wl_display_get_registry = opcode 1
     const reg = marshal_ctor0(disp, 1, iface_reg, null) orelse return false;
@@ -1148,7 +1454,145 @@ fn ensureWlClientConnected() bool {
     return g_wl_client.available;
 }
 
+fn pumpX11Events() void {
+    if (!g_x11.available) return;
+    if (g_wl_pump_lock.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return;
+    defer g_wl_pump_lock.store(0, .release);
+
+    const disp = g_x11.display orelse return;
+    const xpending = g_x11.fn_pending orelse return;
+    const xnext = g_x11.fn_next_event orelse return;
+
+    while (xpending(disp) > 0) {
+        var ev: XEventBuf = @splat(0);
+        _ = xnext(disp, &ev);
+        const ev_type = xevReadI32(&ev, 0);
+        switch (ev_type) {
+            2, 3 => { // KeyPress / KeyRelease
+                const down = (ev_type == 2);
+                const win = xevReadU64(&ev, 32);
+                const hwnd = findHwndByX11Window(win);
+                if (hwnd != 0 and g_foreground_hwnd == 0) g_foreground_hwnd = hwnd;
+                const state = xevReadU32(&ev, 80);
+                g_shift_down = (state & 1) != 0;
+                g_key_state[0x10] = if ((state & 1) != 0) 0x80 else 0x00;
+                g_key_state[0x11] = if ((state & 4) != 0) 0x80 else 0x00;
+                g_key_state[0x12] = if ((state & 8) != 0) 0x80 else 0x00;
+                const kc = xevReadU32(&ev, 84);
+                const evdev_kc: u32 = if (kc >= 8) kc - 8 else 0;
+                if (evdev_kc != 0) {
+                    wlKbdKeyCb(null, null, 0, 0, evdev_kc, if (down) 1 else 0);
+                }
+            },
+            4, 5 => { // ButtonPress / ButtonRelease
+                const down = (ev_type == 4);
+                const win = xevReadU64(&ev, 32);
+                const hwnd = findHwndByX11Window(win);
+                if (hwnd != 0) g_pointer_hwnd = hwnd;
+                const pt = mapX11PointerCoords(hwnd, xevReadI32(&ev, 64), xevReadI32(&ev, 68));
+                g_cursor_x = pt.x;
+                g_cursor_y = pt.y;
+                const btn = xevReadU32(&ev, 84);
+                switch (btn) {
+                    1 => wlPtrButtonCb(null, null, 0, 0, 0x110, if (down) 1 else 0), // Left
+                    2 => wlPtrButtonCb(null, null, 0, 0, 0x112, if (down) 1 else 0), // Middle
+                    3 => wlPtrButtonCb(null, null, 0, 0, 0x111, if (down) 1 else 0), // Right
+                    8 => wlPtrButtonCb(null, null, 0, 0, 0x113, if (down) 1 else 0), // Side
+                    9 => wlPtrButtonCb(null, null, 0, 0, 0x114, if (down) 1 else 0), // Extra
+                    4 => if (down) wlPtrAxisCb(null, null, 0, 0, -1), // Scroll up (+120)
+                    5 => if (down) wlPtrAxisCb(null, null, 0, 0, 1), // Scroll down (-120)
+                    6 => if (down) wlPtrAxisCb(null, null, 0, 1, 1), // Scroll left (-120)
+                    7 => if (down) wlPtrAxisCb(null, null, 0, 1, -1), // Scroll right (+120)
+                    else => {},
+                }
+            },
+            6, 7 => { // MotionNotify / EnterNotify
+                const win = xevReadU64(&ev, 32);
+                const hwnd = findHwndByX11Window(win);
+                g_pointer_hwnd = hwnd;
+                const pt = mapX11PointerCoords(hwnd, xevReadI32(&ev, 64), xevReadI32(&ev, 68));
+                const dx = pt.x - g_cursor_x;
+                const dy = pt.y - g_cursor_y;
+                g_cursor_x = pt.x;
+                g_cursor_y = pt.y;
+                if (hwnd != 0) {
+                    if (ev_type == 7) {
+                        if (g_foreground_hwnd != hwnd) activateWindow(hwnd);
+                        _ = thunkPostMessageW(hwnd, 0x0020, hwnd, @intCast((@as(usize, 0x0200) << 16) | 1)); // WM_SETCURSOR
+                    }
+                    _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+                    if (g_mouse_in_pointer) {
+                        const pflags = pointerMsgFlags();
+                        g_pointer_frame_id +%= 1;
+                        g_last_pointer_flags = @as(u32, pflags) | (if (ev_type == 7) @as(u32, 0x00020001) else @as(u32, 0x00020000));
+                        g_last_button_change = 0;
+                        const sp = cursorScreenPos(hwnd);
+                        const lp = packClientCoords(sp.x, sp.y);
+                        if (ev_type == 7) {
+                            _ = thunkPostMessageW(hwnd, 0x0249, packPointerWParam(pflags | 0x0001), lp); // WM_POINTERENTER
+                        }
+                        _ = thunkPostMessageW(hwnd, 0x0245, packPointerWParam(pflags), lp); // WM_POINTERUPDATE
+                    }
+                    if (dx != 0 or dy != 0) pushRawMouse(hwnd, dx, dy, 0, 0);
+                }
+            },
+            8 => { // LeaveNotify
+                if (g_mouse_in_pointer) {
+                    const win = xevReadU64(&ev, 32);
+                    const hwnd = findHwndByX11Window(win);
+                    if (hwnd != 0) {
+                        g_pointer_frame_id +%= 1;
+                        g_last_pointer_flags = 0x00022000; // PRIMARY | UPDATE (not INRANGE)
+                        g_last_button_change = 0;
+                        const sp = cursorScreenPos(hwnd);
+                        _ = thunkPostMessageW(hwnd, 0x024A, packPointerWParam(0x2000), packClientCoords(sp.x, sp.y)); // WM_POINTERLEAVE
+                    }
+                }
+            },
+            9 => { // FocusIn
+                const win = xevReadU64(&ev, 32);
+                const hwnd = findHwndByX11Window(win);
+                if (hwnd != 0) activateWindow(hwnd);
+            },
+            10 => { // FocusOut
+                const win = xevReadU64(&ev, 32);
+                const hwnd = findHwndByX11Window(win);
+                if (hwnd != 0) {
+                    _ = thunkPostMessageW(hwnd, 0x0008, 0, 0); // WM_KILLFOCUS
+                    _ = thunkPostMessageW(hwnd, 0x001C, 0, 0); // WM_ACTIVATEAPP (FALSE)
+                }
+            },
+            22 => { // ConfigureNotify
+                const win = xevReadU64(&ev, 40);
+                const nw = xevReadI32(&ev, 56);
+                const nh = xevReadI32(&ev, 60);
+                if (win != 0 and nw > 0 and nh > 0) {
+                    for (&g_windows) |*rec| {
+                        if (rec.hwnd != 0 and rec.x11_window == win) {
+                            rec.x11_w = nw;
+                            rec.x11_h = nh;
+                            break;
+                        }
+                    }
+                }
+            },
+            33 => { // ClientMessage
+                const win = xevReadU64(&ev, 32);
+                const msg_type = xevReadU64(&ev, 40);
+                const data0 = xevReadI64(&ev, 56);
+                const proto_ok = (g_x11.wm_protocols == 0 or msg_type == g_x11.wm_protocols);
+                if (proto_ok and g_x11.wm_delete_window != 0 and data0 == @as(i64, @bitCast(g_x11.wm_delete_window))) {
+                    const hwnd = findHwndByX11Window(win);
+                    if (hwnd != 0) _ = thunkPostMessageW(hwnd, 0x0010, 0, 0); // WM_CLOSE
+                }
+            },
+            else => {},
+        }
+    }
+}
+
 pub fn pumpWaylandEvents() void {
+    if (g_x11.available) pumpX11Events();
     if (!g_wl_client.available) return;
     if (g_wl_pump_lock.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return;
     defer g_wl_pump_lock.store(0, .release);
@@ -1315,6 +1759,9 @@ const WindowRecord = struct {
     height: i32 = 400,
     wl_logical_w: i32 = 0,
     wl_logical_h: i32 = 0,
+    x11_window: u64 = 0,
+    x11_w: i32 = 0,
+    x11_h: i32 = 0,
     creator_tid: u32 = 0,
     style: u32 = 0,
     ex_style: u32 = 0,
@@ -1335,6 +1782,79 @@ pub fn getWindowClassName(hwnd: usize) ?[]const u8 {
     const rec = findWin(hwnd) orelse return null;
     if (rec.class_name_len > 0) return rec.class_name[0..rec.class_name_len];
     return "VodkaWindow";
+}
+
+pub fn getWindowX11Handles(hwnd: usize) ?X11WindowHandles {
+    if (!shouldUseX11()) return null;
+    const rec = findWin(hwnd) orelse return null;
+    const disp = g_x11.display orelse return null;
+
+    if (rec.x11_window == 0) {
+        const create_win = g_x11.fn_create_window orelse return null;
+        const w: u32 = @intCast(@max(rec.width, 1));
+        const h: u32 = @intCast(@max(rec.height, 1));
+        var attrs = XSetWindowAttributes{
+            .background_pixel = 0,
+            .event_mask = X11_EVENT_MASK,
+        };
+        const win = create_win(
+            disp,
+            g_x11.root,
+            0,
+            0,
+            w,
+            h,
+            0,
+            0, // CopyFromParent
+            1, // InputOutput
+            null,
+            0x802, // CWBackPixel | CWEventMask
+            &attrs,
+        );
+        if (win == 0) return null;
+        rec.x11_window = win;
+        rec.x11_w = @intCast(w);
+        rec.x11_h = @intCast(h);
+
+        if (g_x11.fn_select_input) |sel| _ = sel(disp, win, X11_EVENT_MASK);
+        if (g_x11.fn_store_name) |sn| {
+            var title_z: [256]u8 = @splat(0);
+            const tlen = @min(rec.title_len, title_z.len - 1);
+            if (tlen > 0) {
+                @memcpy(title_z[0..tlen], rec.title[0..tlen]);
+                _ = sn(disp, win, @ptrCast(&title_z));
+            } else {
+                _ = sn(disp, win, "Vodka");
+            }
+        }
+        if (g_x11.wm_delete_window != 0) {
+            if (g_x11.fn_set_wm_protocols) |swp| {
+                const protos = [_]u64{g_x11.wm_delete_window};
+                _ = swp(disp, win, &protos, 1);
+            }
+        }
+
+        const is_fs = (rec.width >= @as(i32, @intCast(g_x11.primary_width)) and rec.height >= @as(i32, @intCast(g_x11.primary_height))) or
+            ((rec.style & 0x80000000) != 0 and rec.width >= 1280);
+        if (is_fs and g_x11.net_wm_state != 0 and g_x11.net_wm_state_fullscreen != 0) {
+            if (g_x11.fn_change_property) |cp| {
+                const fs_atom: u64 = g_x11.net_wm_state_fullscreen;
+                // type=4 (XA_ATOM), format=32, mode=0 (PropModeReplace), nelements=1
+                _ = cp(disp, win, g_x11.net_wm_state, 4, 32, 0, std.mem.asBytes(&fs_atom).ptr, 1);
+            }
+        }
+
+        if (g_x11.fn_map_window) |mw| _ = mw(disp, win);
+        if (g_x11.fn_flush) |fl| _ = fl(disp);
+        activateWindow(rec.hwnd);
+    }
+
+    return .{
+        .display = disp,
+        .window = rec.x11_window,
+        .width = @intCast(@max(rec.width, 1)),
+        .height = @intCast(@max(rec.height, 1)),
+    };
 }
 
 pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
@@ -1721,6 +2241,13 @@ pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
     if (rec.wl_client_surface != null) {
         flushWaylandDisplay();
     }
+    // Unmap X11 window while keeping its XID alive for safe Vulkan WSI teardown.
+    if (rec.x11_window != 0) {
+        if (g_x11.display) |d| {
+            if (g_x11.fn_unmap_window) |uw| _ = uw(d, rec.x11_window);
+            if (g_x11.fn_flush) |fl| _ = fl(d);
+        }
+    }
     if (rec.wl_id != 0) {
         if (g_wl.destroy_window) |dfn| _ = dfn(rec.wl_id);
     }
@@ -1883,6 +2410,14 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
         if (changed) {
             const lp: isize = @intCast((@as(usize, @intCast(ch & 0xFFFF)) << 16) | @as(usize, @intCast(cw & 0xFFFF)));
             _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
+            if (rec.x11_window != 0) {
+                if (g_x11.display) |d| {
+                    if (g_x11.fn_resize_window) |rw| _ = rw(d, rec.x11_window, @intCast(@max(cw, 1)), @intCast(@max(ch, 1)));
+                    if (g_x11.fn_flush) |fl| _ = fl(d);
+                    rec.x11_w = cw;
+                    rec.x11_h = ch;
+                }
+            }
         }
         if (rec.wl_xdg_toplevel) |xt| {
             if (cw >= 1920 and ch >= 1080) {
@@ -1908,6 +2443,12 @@ pub fn thunkSetWindowTextW(hwnd: usize, text_w: ?[*:0]const u16) callconv(win64_
     @memcpy(rec.title[0..n], utf8[0..n]);
     rec.title[n] = 0;
     rec.title_len = n;
+    if (rec.x11_window != 0) {
+        if (g_x11.display) |d| {
+            if (g_x11.fn_store_name) |sn| _ = sn(d, rec.x11_window, @ptrCast(&rec.title));
+            if (g_x11.fn_flush) |fl| _ = fl(d);
+        }
+    }
     return 1;
 }
 
@@ -2196,6 +2737,12 @@ pub fn thunkSetWindowTextA(hwnd: usize, text_a: ?[*:0]const u8) callconv(win64_c
     @memcpy(rec.title[0..n], s[0..n]);
     rec.title[n] = 0;
     rec.title_len = n;
+    if (rec.x11_window != 0) {
+        if (g_x11.display) |d| {
+            if (g_x11.fn_store_name) |sn| _ = sn(d, rec.x11_window, @ptrCast(&rec.title));
+            if (g_x11.fn_flush) |fl| _ = fl(d);
+        }
+    }
     return 1;
 }
 pub fn thunkGetWindowTextA(hwnd: usize, buf: ?[*]u8, max_cnt: i32) callconv(win64_cc) i32 {
@@ -2708,5 +3255,20 @@ test "GUI thunks window class, PostMessage/SendMessage ring buffer, geometry, an
     try std.testing.expectEqual(@as(i32, 1), thunkPeekMessageW(&m, hwnd, 0x0401, 0x0401, PM_REMOVE));
     try std.testing.expectEqual(@as(isize, 99), thunkDispatchMessageW(&m));
     try std.testing.expectEqual(@as(u32, 888), g_test_msg_received);
+
+    // X11 backend gating, XID lookup, and pointer scaling helpers
+    try std.testing.expect(!shouldUseX11());
+    try std.testing.expect(getWindowX11Handles(hwnd) == null);
+    if (findWin(hwnd)) |rec| {
+        rec.x11_window = 0x420001;
+        rec.x11_w = 1600;
+        rec.x11_h = 1200;
+        try std.testing.expectEqual(hwnd, findHwndByX11Window(0x420001));
+        const scaled = mapX11PointerCoords(hwnd, 800, 600);
+        try std.testing.expectEqual(@as(i32, 400), scaled.x);
+        try std.testing.expectEqual(@as(i32, 300), scaled.y);
+        rec.x11_window = 0;
+    }
+
     try std.testing.expectEqual(@as(i32, 1), thunkDestroyWindow(hwnd));
 }

@@ -8,7 +8,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const path_mod = @import("path.zig");
 const os_thunks = @import("os_thunks.zig");
+const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
+const gui_thunks = @import("gui_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 const linux = std.os.linux;
@@ -4938,15 +4940,16 @@ pub fn thunkDwmGetCompositionTimingInfo(_: usize, pTimingInfo: ?*anyopaque) call
     const bytes: [*]u8 = @ptrCast(raw);
     @memset(bytes[4..cb], 0);
     // DWM_TIMING_INFO layout: cbSize(0), rateRefresh={num(4),den(8)}, qpcRefreshPeriod(16), rateCompose={num(24),den(28)}
+    const hz = @max(gui_thunks.getPrimaryRefreshHz(), 60);
     const u32s: [*]u32 = @ptrCast(@alignCast(raw));
-    u32s[1] = 60;
+    u32s[1] = hz;
     u32s[2] = 1;
     if (cb >= 24) {
         const qpc_period: *align(4) u64 = @ptrCast(@alignCast(bytes + 16));
-        qpc_period.* = 166_667; // ~16.67ms at 10MHz QPC
+        qpc_period.* = 10_000_000 / @as(u64, hz);
     }
     if (cb >= 32) {
-        u32s[6] = 60;
+        u32s[6] = hz;
         u32s[7] = 1;
     }
     return S_OK;
@@ -5765,8 +5768,59 @@ pub fn thunkVariantCopy(pvargDest: ?*Variant, pvargSrc: ?*const Variant) callcon
 
 // shell32.dll & shlwapi.dll
 
-pub fn thunkShellExecuteExW(_: ?*anyopaque) callconv(win64_cc) i32 {
-    return 1;
+const ShellExecuteInfoW = extern struct {
+    cbSize: u32,
+    fMask: u32,
+    hwnd: usize,
+    lpVerb: ?[*:0]const u16,
+    lpFile: ?[*:0]const u16,
+    lpParameters: ?[*:0]const u16,
+    lpDirectory: ?[*:0]const u16,
+    nShow: i32,
+    _pad0: u32,
+    hInstApp: usize,
+    lpIDList: ?*anyopaque,
+    lpClass: ?[*:0]const u16,
+    hkeyClass: usize,
+    dwHotKey: u32,
+    _pad1: u32,
+    hIconOrMonitor: usize,
+    hProcess: usize,
+};
+
+comptime {
+    if (@sizeOf(ShellExecuteInfoW) != 112) @compileError("Win64 SHELLEXECUTEINFOW must be 112 bytes");
+}
+
+pub fn thunkShellExecuteExW(p_sei: ?*anyopaque) callconv(win64_cc) i32 {
+    const raw = p_sei orelse return 0;
+    const sei: *ShellExecuteInfoW = @ptrCast(@alignCast(raw));
+    sei.hProcess = 0;
+    sei.hInstApp = 42; // > 32 indicates success
+    const file_w = sei.lpFile orelse return 1;
+    const allocator = std.heap.c_allocator;
+    const file_u = path_mod.utf16ZToUtf8Alloc(allocator, file_w) catch return 0;
+    defer allocator.free(file_u);
+    if (file_u.len == 0) return 1;
+    // Ignore URL launches (http://, https://, steam://, mailto:) gracefully.
+    if (std.mem.indexOf(u8, file_u, "://") != null or std.ascii.startsWithIgnoreCase(file_u, "mailto:")) {
+        return 1;
+    }
+    const params_u: ?[]u8 = if (sei.lpParameters) |pw| (path_mod.utf16ZToUtf8Alloc(allocator, pw) catch null) else null;
+    defer if (params_u) |p| allocator.free(p);
+    const dir_u: ?[]u8 = if (sei.lpDirectory) |dw| (path_mod.utf16ZToUtf8Alloc(allocator, dw) catch null) else null;
+    defer if (dir_u) |d| allocator.free(d);
+
+    var pi: proc_thunks.ProcessInformation = .{ .hProcess = 0, .hThread = 0, .dwProcessId = 0, .dwThreadId = 0 };
+    const rc = proc_thunks.spawnShellProcess(file_u, params_u, dir_u, &pi);
+    if (rc != 0) {
+        sei.hProcess = pi.hProcess;
+        sei.hInstApp = 42;
+        return 1;
+    }
+    sei.hInstApp = 2; // SE_ERR_FNF
+    os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
 }
 
 pub fn thunkPathCombineW(
