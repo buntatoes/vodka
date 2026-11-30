@@ -3892,6 +3892,45 @@ pub fn thunkCoCreateFreeThreadedMarshaler(_: ?*anyopaque, out_pp: ?*?*anyopaque)
     return S_OK;
 }
 
+fn wicQueryInterface(this: *anyopaque, _: ?*const anyopaque, out_pp: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_pp orelse return E_INVALIDARG;
+    out.* = this;
+    return S_OK;
+}
+fn wicAddRef(_: *anyopaque) callconv(win64_cc) u32 {
+    return 1;
+}
+fn wicRelease(_: *anyopaque) callconv(win64_cc) u32 {
+    return 1;
+}
+fn wicCreateDecoderFromFilename(
+    _: *anyopaque,
+    _: ?[*:0]const u16,
+    _: ?*const anyopaque,
+    _: u32,
+    _: u32,
+    out_decoder: ?*?*anyopaque,
+) callconv(win64_cc) i32 {
+    if (out_decoder) |d| d.* = null;
+    return @bitCast(@as(u32, 0x80004005)); // E_FAIL
+}
+fn wicMethodFail(_: *anyopaque) callconv(win64_cc) i32 {
+    return @bitCast(@as(u32, 0x80004001)); // E_NOTIMPL
+}
+
+const WicFactoryVtbl = extern struct {
+    query_interface: *const fn (*anyopaque, ?*const anyopaque, ?*?*anyopaque) callconv(win64_cc) i32 = &wicQueryInterface,
+    add_ref: *const fn (*anyopaque) callconv(win64_cc) u32 = &wicAddRef,
+    release: *const fn (*anyopaque) callconv(win64_cc) u32 = &wicRelease,
+    create_decoder_from_filename: *const fn (*anyopaque, ?[*:0]const u16, ?*const anyopaque, u32, u32, ?*?*anyopaque) callconv(win64_cc) i32 = &wicCreateDecoderFromFilename,
+    rest: [28]*const fn (*anyopaque) callconv(win64_cc) i32 = @splat(&wicMethodFail),
+};
+const WicFactoryObj = extern struct {
+    vtbl: *const WicFactoryVtbl = &g_wic_factory_vtbl,
+};
+const g_wic_factory_vtbl = WicFactoryVtbl{};
+var g_wic_factory_obj = WicFactoryObj{};
+
 pub fn thunkCoCreateInstance(clsid_raw: ?*const anyopaque, _: ?*anyopaque, _: u32, _: ?*const anyopaque, out_pp: ?*?*anyopaque) callconv(win64_cc) i32 {
     const out = out_pp orelse return E_INVALIDARG;
     out.* = null;
@@ -3900,6 +3939,14 @@ pub fn thunkCoCreateInstance(clsid_raw: ?*const anyopaque, _: ?*anyopaque, _: u3
         // CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
         if (g.data1 == 0xBCDE0395 and g.data2 == 0xE52F and g.data3 == 0x467C) {
             out.* = audio_thunks.getMMDeviceEnumerator();
+            return S_OK;
+        }
+        // CLSID_WICImagingFactory {CACAF262-9370-4615-A13B-9F5539DA4C0A}
+        // CLSID_WICImagingFactory2 {317D06E8-5F24-433D-BDF7-79CE68D8ABC2}
+        if ((g.data1 == 0xCACAF262 and g.data2 == 0x9370 and g.data3 == 0x4615) or
+            (g.data1 == 0x317D06E8 and g.data2 == 0x5F24 and g.data3 == 0x433D))
+        {
+            out.* = &g_wic_factory_obj;
             return S_OK;
         }
     }

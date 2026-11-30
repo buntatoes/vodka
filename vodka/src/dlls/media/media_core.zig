@@ -1663,6 +1663,8 @@ pub const MfEventQueueObject = struct {
     head: usize = 0,
     count: usize = 0,
     events: [MAX_EVENT_QUEUE_ITEMS]?*MfAttrObject = @splat(null),
+    pending_cb: ?*anyopaque = null,
+    pending_state: ?*anyopaque = null,
 };
 
 var g_eq_lock: SpinLock = .{};
@@ -1714,7 +1716,39 @@ fn eqGetEvent(self: *anyopaque, _: u32, pp_ev: *?*anyopaque) callconv(win_cc) i3
     pp_ev.* = if (ev) |e| &e.iface else null;
     return S_OK;
 }
-fn eqBeginGetEvent(_: *anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(win_cc) i32 {
+fn comIUnknownAddRef(raw_opt: ?*anyopaque) void {
+    const raw = raw_opt orelse return;
+    const obj: *const com_base.ComObject = @ptrCast(@alignCast(raw));
+    const vtbl: *const IMFAsyncCallbackVtbl = @ptrCast(@alignCast(obj.lpVtbl));
+    _ = vtbl.AddRef(raw);
+}
+fn comIUnknownRelease(raw_opt: ?*anyopaque) void {
+    const raw = raw_opt orelse return;
+    const obj: *const com_base.ComObject = @ptrCast(@alignCast(raw));
+    const vtbl: *const IMFAsyncCallbackVtbl = @ptrCast(@alignCast(obj.lpVtbl));
+    _ = vtbl.Release(raw);
+}
+fn eqBeginGetEvent(self: *anyopaque, p_cb: ?*anyopaque, p_state: ?*anyopaque) callconv(win_cc) i32 {
+    const cb = p_cb orelse return E_INVALIDARG;
+    const obj = eqFromPtr(self);
+    obj.lock.lock();
+    if (obj.is_shutdown) {
+        obj.lock.unlock();
+        return MF_E_SHUTDOWN;
+    }
+    if (obj.count > 0) {
+        obj.lock.unlock();
+        return mfPutWorkItem(0, cb, p_state);
+    }
+    const old_cb = obj.pending_cb;
+    const old_state = obj.pending_state;
+    comIUnknownAddRef(cb);
+    comIUnknownAddRef(p_state);
+    obj.pending_cb = cb;
+    obj.pending_state = p_state;
+    obj.lock.unlock();
+    comIUnknownRelease(old_cb);
+    comIUnknownRelease(old_state);
     return S_OK;
 }
 fn eqEndGetEvent(self: *anyopaque, _: ?*anyopaque, pp_ev: *?*anyopaque) callconv(win_cc) i32 {
@@ -1724,14 +1758,29 @@ fn eqQueueEvent(self: *anyopaque, p_ev: ?*anyopaque) callconv(win_cc) i32 {
     const raw = p_ev orelse return E_INVALIDARG;
     const obj = eqFromPtr(self);
     obj.lock.lock();
-    defer obj.lock.unlock();
-    if (obj.is_shutdown) return MF_E_SHUTDOWN;
-    if (obj.count >= MAX_EVENT_QUEUE_ITEMS) return E_OUTOFMEMORY;
+    if (obj.is_shutdown) {
+        obj.lock.unlock();
+        return MF_E_SHUTDOWN;
+    }
+    if (obj.count >= MAX_EVENT_QUEUE_ITEMS) {
+        obj.lock.unlock();
+        return E_OUTOFMEMORY;
+    }
     const ev = attrFromPtr(raw);
     _ = attrAddRef(&ev.iface);
     const tail = (obj.head + obj.count) % MAX_EVENT_QUEUE_ITEMS;
     obj.events[tail] = ev;
     obj.count += 1;
+    const cb = obj.pending_cb;
+    const st = obj.pending_state;
+    obj.pending_cb = null;
+    obj.pending_state = null;
+    obj.lock.unlock();
+    if (cb != null) {
+        _ = mfPutWorkItem(0, cb, st);
+        comIUnknownRelease(cb);
+        comIUnknownRelease(st);
+    }
     return S_OK;
 }
 fn eqQueueEventParamVar(self: *anyopaque, met: u32, ext: ?*const Guid, hr_status: i32, pv: ?*const PropVariant) callconv(win_cc) i32 {
@@ -1751,14 +1800,20 @@ fn eqQueueEventParamUnk(self: *anyopaque, met: u32, ext: ?*const Guid, hr_status
 fn eqShutdown(self: *anyopaque) callconv(win_cc) i32 {
     const obj = eqFromPtr(self);
     obj.lock.lock();
-    defer obj.lock.unlock();
     obj.is_shutdown = true;
+    const old_cb = obj.pending_cb;
+    const old_state = obj.pending_state;
+    obj.pending_cb = null;
+    obj.pending_state = null;
     while (obj.count > 0) {
         if (obj.events[obj.head]) |ev| _ = attrRelease(&ev.iface);
         obj.events[obj.head] = null;
         obj.head = (obj.head + 1) % MAX_EVENT_QUEUE_ITEMS;
         obj.count -= 1;
     }
+    obj.lock.unlock();
+    comIUnknownRelease(old_cb);
+    comIUnknownRelease(old_state);
     return S_OK;
 }
 
@@ -3911,12 +3966,23 @@ fn pipeRelease(self: *anyopaque) callconv(win_cc) u32 {
 }
 
 // SourceResolver vtable
-fn srCreateFromUrl(_: *anyopaque, _: ?[*:0]const u16, _: u32, _: ?*anyopaque, p_type: ?*u32, pp_obj: *?*anyopaque) callconv(win_cc) i32 {
-    if (p_type) |t| t.* = 1; // MF_OBJECT_MEDIASOURCE
+fn srCreateFromUrl(_: *anyopaque, _: ?[*:0]const u16, flags: u32, _: ?*anyopaque, p_type: ?*u32, pp_obj: *?*anyopaque) callconv(win_cc) i32 {
+    if ((flags & 0x1) != 0) {
+        // MF_RESOLUTION_MEDIASOURCE: do not return an IMFByteStream masquerading as IMFMediaSource.
+        if (p_type) |t| t.* = 2; // MF_OBJECT_INVALID
+        pp_obj.* = null;
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    }
+    if (p_type) |t| t.* = 1; // MF_OBJECT_BYTESTREAM
     return mfCreateMemoryByteStream(null, pp_obj);
 }
-fn srCreateFromBS(_: *anyopaque, p_bs: ?*anyopaque, _: ?[*:0]const u16, _: u32, _: ?*anyopaque, p_type: ?*u32, pp_obj: *?*anyopaque) callconv(win_cc) i32 {
-    if (p_type) |t| t.* = 1;
+fn srCreateFromBS(_: *anyopaque, p_bs: ?*anyopaque, _: ?[*:0]const u16, flags: u32, _: ?*anyopaque, p_type: ?*u32, pp_obj: *?*anyopaque) callconv(win_cc) i32 {
+    if ((flags & 0x1) != 0) {
+        if (p_type) |t| t.* = 2; // MF_OBJECT_INVALID
+        pp_obj.* = null;
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    }
+    if (p_type) |t| t.* = 1; // MF_OBJECT_BYTESTREAM
     if (p_bs) |b| {
         _ = bsAddRef(b);
         pp_obj.* = b;
@@ -3926,15 +3992,16 @@ fn srCreateFromBS(_: *anyopaque, p_bs: ?*anyopaque, _: ?[*:0]const u16, _: u32, 
 }
 fn srBeginUrl(_: *anyopaque, _: ?[*:0]const u16, _: u32, _: ?*anyopaque, pp_cancel: *?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(win_cc) i32 {
     pp_cancel.* = null;
-    return S_OK;
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 }
 fn srEndUrl(_: *anyopaque, _: ?*anyopaque, p_type: ?*u32, pp_obj: *?*anyopaque) callconv(win_cc) i32 {
-    if (p_type) |t| t.* = 1;
-    return mfCreateMemoryByteStream(null, pp_obj);
+    if (p_type) |t| t.* = 2;
+    pp_obj.* = null;
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 }
 fn srBeginBS(_: *anyopaque, _: ?*anyopaque, _: ?[*:0]const u16, _: u32, _: ?*anyopaque, pp_cancel: *?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(win_cc) i32 {
     pp_cancel.* = null;
-    return S_OK;
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 }
 fn srCancel(_: *anyopaque, _: ?*anyopaque) callconv(win_cc) i32 {
     return S_OK;

@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const path_mod = @import("path.zig");
 const rpc = @import("rpc_client.zig");
+const steam_bridge = @import("steam_bridge.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -57,11 +58,17 @@ fn getRpcClient() ?*rpc.RpcClient {
 }
 
 fn rootPrefix(hkey: usize) ?[]const u8 {
-    return switch (hkey) {
-        HKEY_LOCAL_MACHINE => "Machine",
-        HKEY_CURRENT_USER => "User\\.Default",
-        HKEY_USERS => "User",
-        HKEY_CLASSES_ROOT => "Machine\\Software\\Classes",
+    // Win64 standard HKEYs are sign-extended 32-bit values (e.g. 0xFFFFFFFF80000001),
+    // while some callers pass zero-extended 0x0000000080000001. Accept both.
+    const hi: u32 = if (@sizeOf(usize) == 8) @truncate(hkey >> 32) else 0;
+    const lo: u32 = @truncate(hkey);
+    if (hi != 0 and hi != 0xFFFF_FFFF) return null;
+    return switch (lo) {
+        0x80000002 => "Machine",
+        0x80000001 => "User\\.Default",
+        0x80000003 => "User",
+        0x80000000 => "Machine\\Software\\Classes",
+        0x80000005 => "Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current",
         else => null,
     };
 }
@@ -312,7 +319,63 @@ pub fn thunkRegSetValueExW(
     return setValueImpl(hkey, "", val_type, slice);
 }
 
-fn queryValueImpl(hkey: usize, name: []const u8, out_type: ?*u32, data_out: ?[*]u8, cb_data: ?*u32) i32 {
+fn writeRegString(src: []const u8, is_wide: bool, out_buf: []u8) ?usize {
+    if (is_wide) {
+        const needed = (src.len + 1) * 2;
+        if (needed > out_buf.len) return null;
+        for (src, 0..) |ch, i| {
+            std.mem.writeInt(u16, out_buf[i * 2 ..][0..2], ch, .little);
+        }
+        std.mem.writeInt(u16, out_buf[src.len * 2 ..][0..2], 0, .little);
+        return needed;
+    } else {
+        const needed = src.len + 1;
+        if (needed > out_buf.len) return null;
+        @memcpy(out_buf[0..src.len], src);
+        out_buf[src.len] = 0;
+        return needed;
+    }
+}
+
+fn queryVirtualSteamValue(key_path: []const u8, name: []const u8, is_wide: bool, out_type: *u32, out_buf: []u8) ?usize {
+    if (!steam_bridge.isAvailable()) return null;
+    if (asciiEqlIgnoreCase(key_path, "User\\.Default\\Software\\Valve\\Steam\\ActiveProcess")) {
+        if (asciiEqlIgnoreCase(name, "pid")) {
+            out_type.* = 4; // REG_DWORD
+            std.mem.writeInt(u32, out_buf[0..4], steam_bridge.activeProcessPid(), .little);
+            return 4;
+        }
+        if (asciiEqlIgnoreCase(name, "ActiveUser")) {
+            out_type.* = 4; // REG_DWORD
+            std.mem.writeInt(u32, out_buf[0..4], 1, .little);
+            return 4;
+        }
+        if (asciiEqlIgnoreCase(name, "SteamClientDll64")) {
+            out_type.* = 1; // REG_SZ
+            return writeRegString("C:\\Program Files (x86)\\Steam\\steamclient64.dll", is_wide, out_buf);
+        }
+        if (asciiEqlIgnoreCase(name, "SteamClientDll")) {
+            out_type.* = 1; // REG_SZ
+            return writeRegString("C:\\Program Files (x86)\\Steam\\steamclient.dll", is_wide, out_buf);
+        }
+        if (asciiEqlIgnoreCase(name, "Universe")) {
+            out_type.* = 1; // REG_SZ
+            return writeRegString("Public", is_wide, out_buf);
+        }
+    } else if (asciiEqlIgnoreCase(key_path, "User\\.Default\\Software\\Valve\\Steam")) {
+        if (asciiEqlIgnoreCase(name, "SteamPath")) {
+            out_type.* = 1;
+            return writeRegString("C:/Program Files (x86)/Steam", is_wide, out_buf);
+        }
+        if (asciiEqlIgnoreCase(name, "SteamExe")) {
+            out_type.* = 1;
+            return writeRegString("C:/Program Files (x86)/Steam/steam.exe", is_wide, out_buf);
+        }
+    }
+    return null;
+}
+
+fn queryValueImpl(hkey: usize, name: []const u8, out_type: ?*u32, data_out: ?[*]u8, cb_data: ?*u32, is_wide: bool) i32 {
     var key_buf: [512]u8 = undefined;
     const key_path = lookupKeyPath(hkey, &key_buf) orelse return ERROR_INVALID_HANDLE;
 
@@ -334,14 +397,18 @@ fn queryValueImpl(hkey: usize, name: []const u8, out_type: ?*u32, data_out: ?[*]
                 actual_len = res.vararg_len;
                 found_type = std.mem.readInt(u32, res.reply.raw[12..16], .little);
                 found = true;
-            } else if (res.reply.header.@"error" == rpc.STATUS_OBJECT_NAME_NOT_FOUND) {
-                return ERROR_FILE_NOT_FOUND;
             }
         }
     }
 
     if (!found) {
         if (localGetValue(key_path, name, &found_type, &tmp_buf)) |n| {
+            actual_len = n;
+            found = true;
+        }
+    }
+    if (!found) {
+        if (queryVirtualSteamValue(key_path, name, is_wide, &found_type, &tmp_buf)) |n| {
             actual_len = n;
             found = true;
         }
@@ -369,7 +436,7 @@ pub fn thunkRegQueryValueExA(
     cb_data: ?*u32,
 ) callconv(win64_cc) i32 {
     const name = if (name_c) |n| std.mem.span(n) else "";
-    return queryValueImpl(hkey, name, out_type, data_out, cb_data);
+    return queryValueImpl(hkey, name, out_type, data_out, cb_data, false);
 }
 
 pub fn thunkRegQueryValueExW(
@@ -383,9 +450,9 @@ pub fn thunkRegQueryValueExW(
     if (name_w) |w| {
         const u = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, w) catch return ERROR_INVALID_PARAMETER;
         defer std.heap.c_allocator.free(u);
-        return queryValueImpl(hkey, u, out_type, data_out, cb_data);
+        return queryValueImpl(hkey, u, out_type, data_out, cb_data, true);
     }
-    return queryValueImpl(hkey, "", out_type, data_out, cb_data);
+    return queryValueImpl(hkey, "", out_type, data_out, cb_data, true);
 }
 
 fn deleteValueImpl(hkey: usize, name: []const u8) i32 {

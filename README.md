@@ -12,7 +12,7 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="assets/badges/license-apache2.svg" /></a>
   <img alt="Language: Zig" src="assets/badges/language-zig.svg" />
   <img alt="API: Vulkan 1.4" src="assets/badges/api-vulkan14.svg" />
-  <img alt="Modules: 731" src="assets/badges/modules-731.svg" />
+  <img alt="Modules: 729" src="assets/badges/modules-729.svg" />
 </p>
 
 ---
@@ -23,10 +23,10 @@
 
 ## Overview
 
-**Vodka** is a standalone Windows compatibility runtime built from scratch in **Zig** and **inline assembly** under the **Apache License 2.0**. Every subsystem — freestanding ELF/Mach-O preloader, NT kernel daemon (`vodkaserver`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), pure-Zig Wayland display driver, Vulkan 1.4 GPU & WSI bridge, PipeWire/ALSA WASAPI audio engine, WinSock2 & XInput layer, x86_64 SEH/VEH signal-recovery engine, recursive PE64 & hardware `CS=0x23` PE32 (WoW64) loader, 731 cross-compiled Windows PE DLLs, and native developer utilities — is original Vodka code with zero external C/LGPL runtime dependencies.
+**Vodka** is a standalone Windows compatibility runtime built from scratch in **Zig** and **inline assembly** under the **Apache License 2.0**. Every subsystem — freestanding Linux ELF preloaders (`vodka-preloader`, `vodka64-preloader`), NT kernel daemon (`vodkaserver`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), dual X11/XWayland (default for Steam Overlay `LD_PRELOAD`) + opt-in native Wayland display backends, Vulkan 1.4 GPU & WSI bridge, PE-to-Unix host module bridge (`unix_bridge.zig`), PipeWire/ALSA WASAPI audio engine, WinSock2 & XInput layer, x86_64 SEH/VEH signal-recovery engine, recursive PE64 & hardware `CS=0x23` PE32 (WoW64) loader, 729 cross-compiled Windows PE DLLs, and native developer utilities (`vodka-dev`, `vodka-dbg`, `vodka-triple`, etc.) — is original Vodka code with zero external C/LGPL runtime dependencies.
 
 > [!NOTE]
-> Vodka is an active early-stage (`0.1`) runtime. Core PE64 and 32-bit WoW64 execution, NT syscalls, SEH/VEH, Vulkan 1.4 rendering, Win32 windowing, WinSock2, and WASAPI audio are live-verified, while deep compatibility across commercial games and higher-level Windows subsystems continues to be expanded. Universal Windows/NT/Win32 fixes live in core subsystems, while any title-specific workaround flags are strictly isolated by executable basename in `vodka/src/ntdll/game_fixes.zig`. See [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md) for Vodka's inlined **Ouzo** (gamepad launcher UI helper) and **Pumpkin** (multi-arch Unicode/ICU runtime) subsystems.
+> Vodka is an active early-stage (`0.1`) runtime. Core PE64 and 32-bit WoW64 execution, NT syscalls, SEH/VEH, Vulkan 1.4 rendering, Win32 windowing (X11/XWayland default; opt-in native Wayland via `PROTON_ENABLE_WAYLAND=1`, `VODKA_FORCE_WAYLAND=1`, or automatically under `GAMESCOPE_WAYLAND_DISPLAY`), WinSock2, and WASAPI audio are live-verified, while deep compatibility across commercial games and higher-level Windows subsystems continues to be expanded. Universal Windows/NT/Win32 fixes live in core subsystems, while title-specific workaround profiles are strictly isolated in modular files under `vodka/src/ntdll/games/` (dispatched via `vodka/src/ntdll/game_fixes.zig`). See [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md) for Vodka's planned/in-progress **Ouzo** (gamepad launcher UI helper) and **Pumpkin** (multi-arch Unicode/ICU runtime) namespaces.
 
 ## Quick Start
 
@@ -36,6 +36,11 @@ Requires **Zig 0.17.1+**:
 # Build all host + multi-arch (x86_64, i386, aarch64) Vodka binaries, DLLs, and utilities
 zig build -Doptimize=ReleaseSafe -Dglibc-compat=true
 
+# Optional build flags:
+#   -Dmulti-arch=false       Skip cross-arch loader/preloader targets
+#   -Dwith-pe-dlls=false     Skip cross-compiling Windows PE DLLs
+#   -Ddll-set=core|gaming|full  Select Windows PE DLL tier (default: full)
+
 # Run all unit tests
 zig build test
 
@@ -44,7 +49,7 @@ VODKAPREFIX=~/.vodka ./zig-out/bin/vodka vodkaboot
 VODKAPREFIX=~/.vodka ./zig-out/bin/vodka hostname.exe
 ```
 
-See [VODKA.md](VODKA.md) for architecture details, build artifact layout, and technical documentation.
+See [VODKA.md](VODKA.md) for architecture details, `VODKADLLOVERRIDES` rules, build artifact layout, and technical documentation.
 
 ## Ecosystem
 
@@ -67,7 +72,7 @@ If you encounter an issue with a specific game when running through Vodka or Pis
 - **Steps to replicate** — clear steps to reproduce the issue, plus expected vs. actual behavior.
 - **Hardware & OS details** — CPU, GPU and driver/Mesa version (e.g. Mesa RADV, NVIDIA driver, Intel ANV), Linux distro, kernel version (including `/dev/ntsync` status), and display server (**Wayland** + compositor vs. **X11**).
 - **Pisco version** — the exact Pisco version used, along with the Vodka (and Bitters/Tonic) version or branch/commit if built from source.
-- **Logs (optional, helpful)** — relevant `PROTON_LOG=1` / `PISCO_LOG=1` output and `BITTERS_LOG_LEVEL=info` for graphics issues (scrubbed of any personal paths or credentials).
+- **Logs (optional, helpful)** — relevant `PROTON_LOG=1` / `PISCO_LOG=1` output and `BITTERS_TRACE=1` for graphics issues (scrubbed of any personal paths or credentials).
 
 ## Security
 

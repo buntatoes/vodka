@@ -149,6 +149,7 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
     crt_win32_thunks.setImageBaseLookup(loader.ModuleLoader.findLoadedImageBase);
     os_thunks.setThreadInheritPebTls(@intFromPtr(&peb_inst), mod_loader.tlsArrayPtr());
     os_thunks.setThreadTlsAllocator(loader.ModuleLoader.allocPerThreadTlsArray);
+    os_thunks.setThreadLifecycleCallbacks(loader.ModuleLoader.notifyThreadAttach, loader.ModuleLoader.notifyThreadDetach);
     seh.installSignalHandlers();
 
     var stack_anchor: usize = 0;

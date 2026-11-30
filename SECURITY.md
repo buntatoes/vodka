@@ -7,6 +7,7 @@ Security fixes are applied to the default active development branch:
 | Branch | Supported |
 |--------|-----------|
 | `Vodka_Stable` | Yes |
+| `unstable` | Yes |
 | Legacy upstream branches | No |
 
 ## Reporting a Vulnerability

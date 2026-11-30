@@ -4,26 +4,30 @@
 // Shared C runtime routines for msvcrt.dll and ucrtbase.dll.
 
 pub fn memcpyImpl(dst: [*]u8, src: [*]const u8, n: usize) [*]u8 {
-    for (0..n) |i| dst[i] = src[i];
+    // Volatile writes prevent LLVM loop-idiom pass from emitting recursive memcpy calls.
+    const vdst: [*]volatile u8 = @ptrCast(dst);
+    for (0..n) |i| vdst[i] = src[i];
     return dst;
 }
 
 pub fn memmoveImpl(dst: [*]u8, src: [*]const u8, n: usize) [*]u8 {
+    const vdst: [*]volatile u8 = @ptrCast(dst);
     if (@intFromPtr(dst) < @intFromPtr(src)) {
-        for (0..n) |i| dst[i] = src[i];
+        for (0..n) |i| vdst[i] = src[i];
     } else if (@intFromPtr(dst) > @intFromPtr(src)) {
         var i: usize = n;
         while (i > 0) {
             i -= 1;
-            dst[i] = src[i];
+            vdst[i] = src[i];
         }
     }
     return dst;
 }
 
 pub fn memsetImpl(dst: [*]u8, ch: c_int, n: usize) [*]u8 {
+    const vdst: [*]volatile u8 = @ptrCast(dst);
     const b: u8 = @truncate(@as(u32, @bitCast(ch)));
-    for (0..n) |i| dst[i] = b;
+    for (0..n) |i| vdst[i] = b;
     return dst;
 }
 

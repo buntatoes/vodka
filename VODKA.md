@@ -4,9 +4,9 @@ Vodka is a standalone Windows compatibility runtime built from scratch in **Zig*
 
 ## Design Principles
 
-- **Zig + Inline Assembly**: Core loaders, NT kernel daemon, Wayland display driver, Vulkan 1.4 WSI bridge, PipeWire/ALSA WASAPI audio engine, SEH/VEH signal-recovery engine, PE64 & 32-bit WoW64 executors, Windows PE DLLs, and developer tools are written in Zig with explicit architecture-specific inline assembly (`x86_64`, `i386`, `aarch64`, `arm`).
+- **Zig + Inline Assembly**: Core Linux ELF loaders/preloaders, NT kernel daemon, dual X11/XWayland + opt-in Wayland display backends, Vulkan 1.4 WSI bridge, PE-to-Unix host module bridge (`unix_bridge.zig`), PipeWire/ALSA WASAPI audio engine, SEH/VEH signal-recovery engine, PE64 & 32-bit WoW64 executors, Windows PE DLLs, and developer tools are written in Zig with explicit architecture-specific inline assembly (`x86_64`, `i386`, `aarch64`, `arm`).
 - **Standalone Apache-2.0 Codebase**: 100% original code under [LICENSE](LICENSE) (`Apache-2.0`), with zero legacy C build systems (`autoconf`, `make`, or external C runtime trees).
-- **Direct OS / Hardware Integration**: Native Linux `/dev/ntsync`, `epoll`, `AF_UNIX` binary RPC, `sigaction` → Windows SEH/VEH, hardware `CS=0x23` 32-bit WoW64 execution, direct Wayland wire protocol (`wl_shm`, `xdg-shell`, `wp_fractional_scale_v1`, `wp_viewporter`), dynamic `libvulkan.so.1`, and PipeWire/ALSA audio.
+- **Direct OS / Hardware Integration**: Native Linux `/dev/ntsync`, `epoll`, `AF_UNIX` binary RPC, `sigaction` → Windows SEH/VEH, hardware `CS=0x23` 32-bit WoW64 execution, X11/XWayland (default for Steam Overlay `LD_PRELOAD`) + direct Wayland wire protocol (`wl_shm`, `xdg-shell`, `wp_fractional_scale_v1`, `wp_viewporter`), dynamic `libvulkan.so.1`, and PipeWire/ALSA audio.
 
 ## Building & Testing
 
@@ -20,12 +20,22 @@ zig build -Doptimize=ReleaseSafe -Dglibc-compat=true
 zig build test
 ```
 
+### `build.zig` Options
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `-Dglibc-compat=true` | `false` | Target `glibc 2.31` for Steam Linux Runtime compatibility. |
+| `-Dmulti-arch=<bool>` | `true` | Cross-compile `vodka-loader`, `vodka64`, `vodka-preloader`, and `vodka64-preloader` for `x86_64`, `i386`, and `aarch64`. |
+| `-Dwith-pe-dlls=<bool>` | `true` | Cross-compile native Zig Windows PE DLLs (`x86_64`, `i386`, `aarch64`). |
+| `-Ddll-set=<tier>` | `full` | Windows PE DLL tier to build: `core`, `gaming`, or `full`. |
+| `-Dbindir=<path>` / `-Dlibdir=<path>` | `/usr/local/bin` / `/usr/local/lib` | Configured installation paths embedded in the `vodka` CLI launcher. |
+
 ## Build Artifacts (`zig-out/`)
 
 ### Core Runtime Binaries (`zig-out/bin/`)
 - `vodka` — top-level CLI launcher (`VODKADLLPATH` / sibling `ntdll.so` loader invoking `vodka_main`)
 - `vodka-loader` & `vodka64` — ELF runtime loaders exporting `vodka_r_debug` and `vodka_main_preload_info`
-- `vodka-preloader` — freestanding static-PIE ELF address-space reserver (`link_libc = false`, zero ELF relocations, honors `VODKAPRELOADRESERVE`)
+- `vodka-preloader` & `vodka64-preloader` — freestanding static-PIE Linux ELF address-space reservers (`link_libc = false`, zero ELF relocations, honoring `VODKAPRELOADRESERVE`)
 - `vodkaserver` — native NT kernel daemon (43-opcode AF_UNIX binary RPC, `epoll`, `/dev/ntsync` probe, registry, handles, pipes, mailslots, IOCP, atoms, jobs, file locks)
 - `vodkaboot` — native prefix bootstrapper initializing `$VODKAPREFIX` (`drive_c`, `dosdevices`, PE DLL symlinks, `VODKA REGISTRY Version 2` hives)
 - `vodkapath` — POSIX ↔ Windows drive path translator CLI
@@ -33,33 +43,43 @@ zig build test
 - `vodka-wayland` & `vodka-audio` — standalone Wayland display & PipeWire/ALSA audio diagnostic tools
 
 ### Native Shared Libraries (`zig-out/lib/`)
-- `libvodka_ntdll.so` & `lib/vodka/<arch>-unix/ntdll.so` — core PE64 & 32-bit WoW64 (`CS=0x23`) loader/executor, full `PEB64`/`TEB64`/`FastPebLock`/`RtlUserProcessParameters`, OS-backed `Nt*` syscalls, UCRT/MinGW startup thunks, x86_64 `.pdata`/`.xdata` SEH & `sigaction` VEH recovery, Vulkan 1.4 ICD + WSI swapchain bridge, DXGI/D3D11 adapter bridge, Win32 128-entry message queue + GUI thunks, WinSock2 + XInput thunks, and WASAPI `IAudioClient`/`IAudioRenderClient` COM vtables
+- `libvodka_ntdll.so` & `lib/vodka/<arch>-unix/ntdll.so` — core PE64 & 32-bit WoW64 (`CS=0x23`) loader/executor, full `PEB64`/`TEB64`/`FastPebLock`/`RtlUserProcessParameters`, OS-backed `Nt*` syscalls, UCRT/MinGW startup thunks, x86_64 `.pdata`/`.xdata` SEH & `sigaction` VEH recovery, dual X11/XWayland + opt-in Wayland display backends, Vulkan 1.4 ICD + WSI swapchain bridge, PE-to-Unix `.so` ABI bridge (`unix_bridge.zig`), DXGI/D3D11 adapter bridge, Win32 128-entry message queue + GUI thunks, WinSock2 + XInput thunks, and WASAPI `IAudioClient`/`IAudioRenderClient` COM vtables
 - `libvodkawayland.so` — zero-dependency Wayland client driver & GUI bridge
 - `libvodka_audio.so` — PipeWire + ALSA WASAPI ring-buffer engine
 
 ### Developer & Build Toolchain (`zig-out/bin/`)
-- `vodka-idl`, `vodka-rc`, `vodka-mc`, `vodka-dump`, `vodka-build`, `vodka-gcc`, `vodka-makedep`, `vodka-maker`, `vodka-unicode`, `vodka-proto`, `vodka-sfnt2fon`, `vodka-xftmpl`, `vodka-install`, `vodka-winapi`, `vodka-specgen`, `vodka-devutils`, `vodka-ci`, `vodka-debug`
+- `vodka-idl`, `vodka-rc`, `vodka-mc`, `vodka-dump`, `vodka-build`, `vodka-gcc`, `vodka-makedep`, `vodka-maker`, `vodka-triple`, `vodka-unicode`, `vodka-proto`, `vodka-sfnt2fon`, `vodka-xftmpl`, `vodka-install`, `vodka-winapi`, `vodka-specgen`, `vodka-dev`, `vodka-ci`, `vodka-dbg`
 
 ### Cross-Compiled Windows PE Modules (`zig-out/lib/vodka/{x86_64,i386,aarch64}-windows/`)
-- **731** cross-compiled Windows PE DLLs across `x86_64-windows`, `i386-windows`, and `aarch64-windows` (`vodka/build/dll_manifest.zig`)
+- **729** cross-compiled Windows PE DLLs across `x86_64-windows`, `i386-windows`, and `aarch64-windows` (`vodka/build/dll_manifest.zig`)
 - **100+** native Windows CLI utilities (`cmd.exe`, `hostname.exe`, `whoami.exe`, `regedit.exe`, `taskmgr.exe`, `explorer.exe`, `vodkacfg.exe`, `vodkaconsole.exe`, `vodkadbg.exe`, etc.)
 - Live PE64 & PE32 verification binaries (`vodka_wow64_smoke.exe`, `vodka_os_test.exe`, `vodka_gui_smoke.exe`, `vodka_vk_test.exe`, `vodka_vk_triangle.exe`, `vodka_vk_3d.exe`, `vodka_server_rpc_test.exe`, `vodka_dxgi_d3d11_test.exe`, `vodka_phase{1..8}_*_test.exe`)
 
 ### Data & Localization (`zig-out/share/vodka/`)
 - `vodka.inf` — standalone prefix setup INF
 - `nls/` — 7 standalone binary `.nls` codepage, locale, normalization, and sort tables emitted by `vodka-unicode`
-- `vodka_info.plist.in` & `share/applications/vodka.desktop`
+- `share/applications/vodka.desktop`
 
 ## Environment Variables
 
 - `VODKAPREFIX` — target Vodka prefix directory (default: `~/.vodka` / `/tmp/vodka-prefix`)
 - `VODKADLLPATH` — colon-separated search directories for native `.so` and Windows PE `.dll` modules
-- `VODKADLLOVERRIDES` — semicolon-separated DLL override rules (`dll=d` / `dll=disabled`)
-- `VODKAPRELOADRESERVE` — hex address range `<start>-<end>` reserved by `vodka-preloader`
+- `VODKADLLOVERRIDES` (falls back to `PROTON_DLL_OVERRIDES`) — semicolon-separated DLL override rules supporting comma-separated DLL lists and wildcard `*` fallback, with modes:
+  - `n` / `native` — load native (game/prefix) PE DLL only
+  - `b` / `builtin` — load Vodka built-in DLL only
+  - `n,b` — prefer native, fall back to built-in
+  - `b,n` — prefer built-in, fall back to native
+  - `d` / `disabled` (or empty `dll=`) — disable loading the DLL
+  - Example: `VODKADLLOVERRIDES="d3d11,dxgi=n,b;foo=d;*=b,n"`
+- `PROTON_ENABLE_WAYLAND=1` / `VODKA_FORCE_WAYLAND=1` — opt into Vodka's native Wayland display backend instead of the default X11/XWayland backend (also enabled automatically when `GAMESCOPE_WAYLAND_DISPLAY` is set)
+- `VODKAPRELOADRESERVE` — hex address range `<start>-<end>` reserved by `vodka-preloader` / `vodka64-preloader`
 
 ## Architecture Notes
 
-- **Preloader (`vodka/src/preloader/`)**: Freestanding static-PIE (`link_libc = false`, zero ELF relocations). Reserves Win32 address-space regions, loads the target loader and `PT_INTERP` (`ld-linux`), exposes `_r_debug`/`_r_debug_state`, patches `vodka_r_debug` and `vodka_main_preload_info`, rewrites `auxv`, and hands off to `ld-linux`.
+- **Preloaders (`vodka/src/preloader/`)**: Freestanding static-PIE Linux ELF binaries (`vodka-preloader`, `vodka64-preloader`; `link_libc = false`, zero ELF relocations). Reserve Win32 address-space regions, load the target loader and `PT_INTERP` (`ld-linux`), expose `_r_debug`/`_r_debug_state`, patch `vodka_r_debug` and `vodka_main_preload_info`, rewrite `auxv`, and hand off to `ld-linux`.
+- **Dual Display Backends (`vodka/src/ntdll/gui_thunks.zig`, `vodka/src/ntdll/vk_thunks.zig`)**: Defaults to **X11 / XWayland** (`DISPLAY`) when available so Steam Overlay `LD_PRELOAD` hooks work cleanly. Switches to Vodka's native **Wayland** backend when `PROTON_ENABLE_WAYLAND=1`, `VODKA_FORCE_WAYLAND=1`, or `GAMESCOPE_WAYLAND_DISPLAY` is set (or when `DISPLAY` is absent), with XRandR / Wayland output refresh-rate and display-extent queries.
+- **PE-to-Unix Host Bridge (`vodka/src/ntdll/unix_bridge.zig`)**: Clean Apache-2.0 registry and Win64-to-SysV calling-convention boundary allowing Windows PE modules (such as native bridges or locally discovered host runtime modules on `VODKADLLPATH`) to load companion Linux `.so` libraries and invoke C-ABI dispatch tables.
+- **Compartmentalized Per-Game Profiles (`vodka/src/ntdll/games/`, `vodka/src/ntdll/game_fixes.zig`)**: Universal Windows/NT/Win32 fixes live in core subsystems; title-specific runtime flags (e.g. display backend or fullscreen policy) are isolated in per-game profile files under `vodka/src/ntdll/games/` matched by Steam AppID / executable basename.
 - **SEH / VEH (`vodka/src/ntdll/seh.zig`)**: Registers PE64 `.pdata` exception tables on load, implements `RtlLookupFunctionEntry` and `.xdata` `RtlVirtualUnwind`, installs Linux `sigaction(SA_SIGINFO)` handlers translating `SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`/`SIGTRAP` into Windows `EXCEPTION_POINTERS`, and supports full `EXCEPTION_CONTINUE_EXECUTION` register restoration.
 - **WoW64 (`vodka/src/ntdll/wow64.zig`)**: Maps `i386` PE32 images below 4 GiB (`MAP_32BIT`), applies `HIGHLOW` relocations, sets flat 32-bit `DS`/`ES` (`0x2B`), enters hardware 32-bit compatibility mode (`CS=0x23`), and bridges 32-bit `stdcall` API imports across a dynamic `CS=0x23 ↔ CS=0x33` call gate into Vodka's 64-bit runtime.
-- **Vulkan Wayland WSI & GPU Quirks (`vodka/src/vk_vendor_quirks.zig`, `vodka/src/wayland/vulkan.zig`, `vodka/src/ntdll/vk_thunks.zig`)**: Live-verified on **AMD RADV** (unclamped fast path) with experimental WSI quirk profiles for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, DRM syncobj explicit sync, swapchain image count clamping) and **Intel Arc / Xe** (ANV: swapchain clamping and unified-memory iGPU VRAM synthesis).
+- **Vulkan WSI & GPU Quirks (`vodka/src/vk_vendor_quirks.zig`, `vodka/src/wayland/vulkan.zig`, `vodka/src/ntdll/vk_thunks.zig`)**: Live-verified on **AMD RADV** (unclamped fast path) across X11/XWayland (`VK_KHR_xlib_surface`) and Wayland (`VK_KHR_wayland_surface`), with experimental WSI quirk profiles for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, DRM syncobj explicit sync, swapchain image count clamping) and **Intel Arc / Xe** (ANV: swapchain clamping and unified-memory iGPU VRAM synthesis).

@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const path_mod = @import("path.zig");
 const teb = @import("teb.zig");
 const os_thunks = @import("os_thunks.zig");
+const game_fixes = @import("game_fixes.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -280,10 +281,27 @@ const XChangePropertyFn = *const fn (*anyopaque, u64, u64, u64, c_int, c_int, [*
 const XMapWindowFn = *const fn (*anyopaque, u64) callconv(.c) c_int;
 const XUnmapWindowFn = *const fn (*anyopaque, u64) callconv(.c) c_int;
 const XResizeWindowFn = *const fn (*anyopaque, u64, c_uint, c_uint) callconv(.c) c_int;
+const XSendEventFn = *const fn (*anyopaque, u64, c_int, c_long, *XEventBuf) callconv(.c) c_int;
 const XFlushFn = *const fn (*anyopaque) callconv(.c) c_int;
 const XPendingFn = *const fn (*anyopaque) callconv(.c) c_int;
 const XNextEventFn = *const fn (*anyopaque, *XEventBuf) callconv(.c) c_int;
 
+const XRRMonitorInfo = extern struct {
+    name: u64,
+    primary: c_int,
+    automatic: c_int,
+    noutput: c_int,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    mwidth: c_int,
+    mheight: c_int,
+    outputs: ?[*]u64,
+};
+
+const XRRGetMonitorsFn = *const fn (*anyopaque, u64, c_int, *c_int) callconv(.c) ?[*]XRRMonitorInfo;
+const XRRFreeMonitorsFn = *const fn ([*]XRRMonitorInfo) callconv(.c) void;
 const XRRGetScreenInfoFn = *const fn (*anyopaque, u64) callconv(.c) ?*anyopaque;
 const XRRConfigCurrentRateFn = *const fn (*anyopaque) callconv(.c) i16;
 const XRRFreeScreenConfigInfoFn = *const fn (*anyopaque) callconv(.c) void;
@@ -309,6 +327,7 @@ const X11ClientState = struct {
     fn_map_window: ?XMapWindowFn = null,
     fn_unmap_window: ?XUnmapWindowFn = null,
     fn_resize_window: ?XResizeWindowFn = null,
+    fn_send_event: ?XSendEventFn = null,
     fn_flush: ?XFlushFn = null,
     fn_pending: ?XPendingFn = null,
     fn_next_event: ?XNextEventFn = null,
@@ -1268,12 +1287,36 @@ fn ensureX11Connected() bool {
     g_x11.fn_map_window = map_win;
     g_x11.fn_unmap_window = x11Sym(h, XUnmapWindowFn, "XUnmapWindow");
     g_x11.fn_resize_window = x11Sym(h, XResizeWindowFn, "XResizeWindow");
+    g_x11.fn_send_event = x11Sym(h, XSendEventFn, "XSendEvent");
     g_x11.fn_flush = flush_fn;
     g_x11.fn_pending = pending_fn;
     g_x11.fn_next_event = next_ev_fn;
 
-    // Query primary display refresh rate via libXrandr when available.
+    // Query primary monitor dimensions & refresh rate via libXrandr when available.
+    // On multi-monitor X11/XWayland desktops DisplayWidth returns the combined bounding box
+    // (e.g. 7104x2160), so XRRGetMonitors gives the real primary output geometry (e.g. 3840x2160).
     if (dlopen("libXrandr.so.2", RTLD_NOW) orelse dlopen("libXrandr.so", RTLD_NOW)) |rh| {
+        if (x11Sym(rh, XRRGetMonitorsFn, "XRRGetMonitors")) |rr_mons| {
+            const rr_free_mons = x11Sym(rh, XRRFreeMonitorsFn, "XRRFreeMonitors");
+            var nmon: c_int = 0;
+            if (rr_mons(disp, root, 1, &nmon)) |mons| {
+                defer if (rr_free_mons) |fm| fm(mons);
+                if (nmon > 0) {
+                    const count: usize = @intCast(nmon);
+                    var chosen: usize = 0;
+                    for (0..count) |mi| {
+                        if (mons[mi].primary != 0) {
+                            chosen = mi;
+                            break;
+                        }
+                    }
+                    if (mons[chosen].width > 0 and mons[chosen].height > 0) {
+                        g_x11.primary_width = @intCast(mons[chosen].width);
+                        g_x11.primary_height = @intCast(mons[chosen].height);
+                    }
+                }
+            }
+        }
         const rr_get = x11Sym(rh, XRRGetScreenInfoFn, "XRRGetScreenInfo");
         const rr_rate = x11Sym(rh, XRRConfigCurrentRateFn, "XRRConfigCurrentRate");
         const rr_free = x11Sym(rh, XRRFreeScreenConfigInfoFn, "XRRFreeScreenConfigInfo");
@@ -1295,6 +1338,11 @@ fn ensureX11Connected() bool {
 pub fn shouldUseX11() bool {
     if (builtin.is_test) return false;
     if (envFlagEnabled("PROTON_ENABLE_WAYLAND") or envFlagEnabled("VODKA_FORCE_WAYLAND")) return false;
+    switch (game_fixes.activeFlags().display_backend) {
+        .wayland => return false,
+        .x11 => return ensureX11Connected(),
+        .auto => {},
+    }
     if (getenv("GAMESCOPE_WAYLAND_DISPLAY")) |g| {
         if (g[0] != 0) return false;
     }
@@ -1784,6 +1832,46 @@ pub fn getWindowClassName(hwnd: usize) ?[]const u8 {
     return "VodkaWindow";
 }
 
+fn shouldX11Fullscreen(cw: i32, ch: i32, style: u32) bool {
+    switch (game_fixes.activeFlags().fullscreen_policy) {
+        .force_fullscreen => return true,
+        .windowed_only => return false,
+        .auto => {},
+    }
+    return (cw >= 1920 and ch >= 1080) or
+        (cw >= @as(i32, @intCast(g_x11.primary_width)) and ch >= @as(i32, @intCast(g_x11.primary_height))) or
+        ((style & 0x80000000) != 0 and cw >= 1280);
+}
+
+fn requestX11Fullscreen(disp: *anyopaque, win: u64, mapped: bool) void {
+    if (g_x11.net_wm_state == 0 or g_x11.net_wm_state_fullscreen == 0) return;
+    if (!mapped) {
+        if (g_x11.fn_change_property) |cp| {
+            const fs_atom: u64 = g_x11.net_wm_state_fullscreen;
+            // type=4 (XA_ATOM), format=32, mode=0 (PropModeReplace), nelements=1
+            _ = cp(disp, win, g_x11.net_wm_state, 4, 32, 0, std.mem.asBytes(&fs_atom).ptr, 1);
+        }
+        return;
+    }
+    if (g_x11.fn_send_event) |se| {
+        var ev = std.mem.zeroes(XEventBuf);
+        const ev_bytes: *[192]u8 = @ptrCast(&ev);
+        std.mem.writeInt(i32, ev_bytes[0..4], 33, .little); // ClientMessage
+        std.mem.writeInt(i32, ev_bytes[16..20], 1, .little); // send_event = True
+        std.mem.writeInt(u64, ev_bytes[24..32], @intFromPtr(disp), .little);
+        std.mem.writeInt(u64, ev_bytes[32..40], win, .little);
+        std.mem.writeInt(u64, ev_bytes[40..48], g_x11.net_wm_state, .little);
+        std.mem.writeInt(i32, ev_bytes[48..52], 32, .little); // format = 32
+        std.mem.writeInt(i64, ev_bytes[56..64], 1, .little); // _NET_WM_STATE_ADD
+        std.mem.writeInt(u64, ev_bytes[64..72], g_x11.net_wm_state_fullscreen, .little);
+        std.mem.writeInt(i64, ev_bytes[72..80], 0, .little);
+        std.mem.writeInt(i64, ev_bytes[80..88], 1, .little); // source indication: normal application
+        // SubstructureRedirectMask (0x100000) | SubstructureNotifyMask (0x80000)
+        _ = se(disp, g_x11.root, 0, 0x180000, &ev);
+        if (g_x11.fn_flush) |fl| _ = fl(disp);
+    }
+}
+
 pub fn getWindowX11Handles(hwnd: usize) ?X11WindowHandles {
     if (!shouldUseX11()) return null;
     const rec = findWin(hwnd) orelse return null;
@@ -1834,18 +1922,15 @@ pub fn getWindowX11Handles(hwnd: usize) ?X11WindowHandles {
             }
         }
 
-        const is_fs = (rec.width >= @as(i32, @intCast(g_x11.primary_width)) and rec.height >= @as(i32, @intCast(g_x11.primary_height))) or
-            ((rec.style & 0x80000000) != 0 and rec.width >= 1280);
-        if (is_fs and g_x11.net_wm_state != 0 and g_x11.net_wm_state_fullscreen != 0) {
-            if (g_x11.fn_change_property) |cp| {
-                const fs_atom: u64 = g_x11.net_wm_state_fullscreen;
-                // type=4 (XA_ATOM), format=32, mode=0 (PropModeReplace), nelements=1
-                _ = cp(disp, win, g_x11.net_wm_state, 4, 32, 0, std.mem.asBytes(&fs_atom).ptr, 1);
-            }
+        if (shouldX11Fullscreen(rec.width, rec.height, rec.style)) {
+            requestX11Fullscreen(disp, win, false);
         }
 
         if (g_x11.fn_map_window) |mw| _ = mw(disp, win);
         if (g_x11.fn_flush) |fl| _ = fl(disp);
+        if (shouldX11Fullscreen(rec.width, rec.height, rec.style)) {
+            requestX11Fullscreen(disp, win, true);
+        }
         activateWindow(rec.hwnd);
     }
 
@@ -2367,6 +2452,15 @@ pub fn thunkMoveWindow(hwnd: usize, x: i32, y: i32, w: i32, h: i32, repaint: i32
     if (repaint != 0) rec.needs_paint = true;
     const lp: isize = @intCast((@as(usize, @intCast(rec.height & 0xFFFF)) << 16) | @as(usize, @intCast(rec.width & 0xFFFF)));
     _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
+    if (rec.x11_window != 0) {
+        if (g_x11.display) |d| {
+            if (g_x11.fn_resize_window) |rw| _ = rw(d, rec.x11_window, @intCast(@max(cw, 1)), @intCast(@max(ch, 1)));
+            if (shouldX11Fullscreen(cw, ch, rec.style)) requestX11Fullscreen(d, rec.x11_window, true);
+            if (g_x11.fn_flush) |fl| _ = fl(d);
+            rec.x11_w = cw;
+            rec.x11_h = ch;
+        }
+    }
     return 1;
 }
 
@@ -2418,6 +2512,9 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
                     rec.x11_h = ch;
                 }
             }
+        }
+        if (rec.x11_window != 0 and shouldX11Fullscreen(cw, ch, rec.style)) {
+            if (g_x11.display) |d| requestX11Fullscreen(d, rec.x11_window, true);
         }
         if (rec.wl_xdg_toplevel) |xt| {
             if (cw >= 1920 and ch >= 1080) {

@@ -4,24 +4,44 @@
 // Vodka Per-Game Compatibility Fix Registry (game_fixes.zig).
 //
 // Architecture rule:
-// - Universal Windows/NT/Win32/DXGI/Wayland ABI fixes belong in their respective
+// - Universal Windows/NT/Win32/DXGI/X11/Wayland ABI fixes belong in their respective
 //   core runtime subsystems so every title benefits from them.
-// - Game-specific quirks or workarounds MUST be isolated in this file under a
-//   clearly labeled `// Game specific fixes for <Game Name>` section and gated
-//   strictly by executable basename so they never regress other titles.
+// - Per-game profiles live in isolated files under `games/g<appid>_<slug>.zig`
+//   and are registered in `games/registry.zig`, matched by `PISCO_APPID` / `SteamAppId`
+//   first and executable basename second, so editing one title cannot overlap with or
+//   regress any other title.
 
 const std = @import("std");
+pub const games = @import("games/registry.zig");
+pub const DisplayBackend = games.types.DisplayBackend;
+pub const FullscreenPolicy = games.types.FullscreenPolicy;
+pub const GameStatus = games.types.GameStatus;
+pub const GameFixFlags = games.types.GameFixFlags;
+pub const GameProfile = games.types.GameProfile;
 
-pub const GameFixFlags = struct {
-    /// Force single-threaded or conservative affinity behavior if a title has a known race.
-    conservative_affinity: bool = false,
-    /// Prefer windowed presentation fallback when a title requests an unsupported exclusive mode.
-    prefer_windowed_fallback: bool = false,
-};
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 var g_active_exe_buf: [256]u8 = @splat(0);
 var g_active_exe_len: usize = 0;
-var g_active_flags: GameFixFlags = .{};
+var g_active_appid_buf: [64]u8 = @splat(0);
+var g_active_appid_len: usize = 0;
+var g_active_profile: GameProfile = .{};
+
+fn detectEnvAppId() []const u8 {
+    if (getenv("PISCO_APPID")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return s;
+    }
+    if (getenv("STEAM_COMPAT_APP_ID")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return s;
+    }
+    if (getenv("SteamAppId")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return s;
+    }
+    return "";
+}
 
 pub fn setActiveExecutable(path_or_name: []const u8) void {
     const base = if (std.mem.lastIndexOfAny(u8, path_or_name, "/\\")) |sep|
@@ -32,44 +52,51 @@ pub fn setActiveExecutable(path_or_name: []const u8) void {
     @memcpy(g_active_exe_buf[0..n], base[0..n]);
     g_active_exe_buf[n] = 0;
     g_active_exe_len = n;
-    g_active_flags = resolveFixesForExecutable(g_active_exe_buf[0..n]);
+
+    const appid = detectEnvAppId();
+    const an = @min(appid.len, g_active_appid_buf.len - 1);
+    if (an > 0) @memcpy(g_active_appid_buf[0..an], appid[0..an]);
+    g_active_appid_buf[an] = 0;
+    g_active_appid_len = an;
+
+    g_active_profile = games.resolve(g_active_appid_buf[0..an], g_active_exe_buf[0..n]);
 }
 
 pub fn activeExecutable() []const u8 {
     return g_active_exe_buf[0..g_active_exe_len];
 }
 
+pub fn activeAppId() []const u8 {
+    return g_active_appid_buf[0..g_active_appid_len];
+}
+
+pub fn activeProfile() GameProfile {
+    return g_active_profile;
+}
+
 pub fn activeFlags() GameFixFlags {
-    return g_active_flags;
+    return g_active_profile.flags;
 }
 
-/// Resolves per-game compatibility flags strictly for the matched executable basename.
-/// Keep each title's workarounds in its own labeled section below.
 pub fn resolveFixesForExecutable(exe_basename: []const u8) GameFixFlags {
-    var flags = GameFixFlags{};
-
-    // =========================================================================
-    // Game specific fixes for 9 Kings
-    // =========================================================================
-    // Currently 0 game-specific workarounds required: all 9 Kings bring-up fixes
-    // (64 KiB VirtualAlloc alignment, Linux 6.13+ MADV_GUARD_INSTALL VirtualQuery
-    // + thread guard page mprotect split, real x64 SEH unwinding, futex-backed
-    // semaphores/events, WinRT DispatcherQueue/UISettings/AccessibilitySettings,
-    // d3d12 ordinal #101, Wayland xdg_toplevel) are universal Windows ABI fixes.
-    if (std.ascii.eqlIgnoreCase(exe_basename, "9Kings.exe")) {
-        _ = &flags;
-    }
-
-    return flags;
+    return games.resolve("", exe_basename).flags;
 }
 
-test "game_fixes isolates flags by executable basename" {
+test "vodka game_fixes isolates profiles by AppID and executable basename" {
     setActiveExecutable("Z:\\games\\9 Kings\\9Kings.exe");
     try std.testing.expectEqualStrings("9Kings.exe", activeExecutable());
-    const f = activeFlags();
-    try std.testing.expect(!f.conservative_affinity);
-    try std.testing.expect(!f.prefer_windowed_fallback);
+    try std.testing.expectEqualStrings("9 Kings", activeProfile().name);
+    try std.testing.expectEqual(GameStatus.playable, activeProfile().status);
+    try std.testing.expect(!activeFlags().conservative_affinity);
+    try std.testing.expect(!activeFlags().prefer_windowed_fallback);
 
-    const other = resolveFixesForExecutable("UnrelatedGame.exe");
-    try std.testing.expect(!other.conservative_affinity);
+    const drg_by_appid = games.resolve("548430", "Launcher.exe");
+    try std.testing.expectEqualStrings("Deep Rock Galactic", drg_by_appid.name);
+
+    const drg_by_exe = games.resolve("", "FSD-Win64-Shipping.exe");
+    try std.testing.expectEqualStrings("Deep Rock Galactic", drg_by_exe.name);
+
+    const other = games.resolve("9999999", "UnrelatedGame.exe");
+    try std.testing.expectEqualStrings("", other.name);
+    try std.testing.expect(!other.flags.conservative_affinity);
 }

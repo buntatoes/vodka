@@ -1064,6 +1064,361 @@ pub fn thunkGetDiskFreeSpaceExA(
     return 1;
 }
 
+const SystemLogicalProcessorInformation = extern struct {
+    processor_mask: usize = 0,
+    relationship: u32 = 0,
+    _pad: u32 = 0,
+    data: [16]u8 = @splat(0),
+};
+
+pub fn thunkGetLogicalProcessorInformation(buf_opt: ?[*]u8, ret_len_opt: ?*u32) callconv(win64_cc) i32 {
+    const ret_len = ret_len_opt orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    const n_cpus: usize = @max(@as(usize, 1), @min(std.Thread.getCpuCount() catch 4, 64));
+    const entry_sz: u32 = @sizeOf(SystemLogicalProcessorInformation);
+    const total_entries: u32 = @intCast(n_cpus + 2); // cores + 1 NUMA node + 1 package
+    const needed: u32 = total_entries * entry_sz;
+    if (buf_opt == null or ret_len.* < needed) {
+        ret_len.* = needed;
+        os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    const out = buf_opt.?;
+    var off: usize = 0;
+    const all_mask: usize = if (n_cpus >= 64) std.math.maxInt(usize) else ((@as(usize, 1) << @intCast(n_cpus)) - 1);
+    for (0..n_cpus) |i| {
+        var rec = SystemLogicalProcessorInformation{
+            .processor_mask = @as(usize, 1) << @intCast(i),
+            .relationship = 0, // RelationProcessorCore
+        };
+        @memcpy(out[off .. off + entry_sz], std.mem.asBytes(&rec));
+        off += entry_sz;
+    }
+    var numa = SystemLogicalProcessorInformation{
+        .processor_mask = all_mask,
+        .relationship = 1, // RelationNumaNode
+    };
+    @memcpy(out[off .. off + entry_sz], std.mem.asBytes(&numa));
+    off += entry_sz;
+    var pkg = SystemLogicalProcessorInformation{
+        .processor_mask = all_mask,
+        .relationship = 3, // RelationProcessorPackage
+    };
+    @memcpy(out[off .. off + entry_sz], std.mem.asBytes(&pkg));
+    ret_len.* = needed;
+    return 1;
+}
+
+pub fn thunkGetNumaHighestNodeNumber(highest_opt: ?*u32) callconv(win64_cc) i32 {
+    if (highest_opt) |p| p.* = 0;
+    return 1;
+}
+
+pub fn thunkGetThreadTimes(_: usize, create: ?*u64, exit: ?*u64, kernel: ?*u64, user: ?*u64) callconv(win64_cc) i32 {
+    if (create) |p| p.* = 0;
+    if (exit) |p| p.* = 0;
+    if (kernel) |p| p.* = 0;
+    if (user) |p| p.* = 0;
+    return 1;
+}
+
+pub fn thunkQueryDepthSList(list_head: ?*const anyopaque) callconv(win64_cc) u16 {
+    const p = list_head orelse return 0;
+    const w: *const u64 = @ptrCast(@alignCast(p));
+    return @truncate(w.*);
+}
+
+var g_next_tq_handle = std.atomic.Value(usize).init(0x7C000001);
+
+pub fn thunkCreateTimerQueue() callconv(win64_cc) usize {
+    return g_next_tq_handle.fetchAdd(1, .monotonic);
+}
+
+pub fn thunkCreateTimerQueueTimer(
+    ph_new_timer: ?*usize,
+    _: usize,
+    _: ?*const anyopaque,
+    _: ?*anyopaque,
+    _: u32,
+    _: u32,
+    _: u32,
+) callconv(win64_cc) i32 {
+    if (ph_new_timer) |out| out.* = g_next_tq_handle.fetchAdd(1, .monotonic);
+    return 1;
+}
+
+pub fn thunkChangeTimerQueueTimer(_: usize, _: usize, _: u32, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkDeleteTimerQueueTimer(_: usize, _: usize, completion_event: usize) callconv(win64_cc) i32 {
+    if (completion_event != 0 and completion_event != INVALID_HANDLE_VALUE) {
+        _ = os_thunks.thunkSetEvent(completion_event);
+    }
+    return 1;
+}
+
+pub fn thunkDeleteTimerQueueEx(_: usize, completion_event: usize) callconv(win64_cc) i32 {
+    if (completion_event != 0 and completion_event != INVALID_HANDLE_VALUE) {
+        _ = os_thunks.thunkSetEvent(completion_event);
+    }
+    return 1;
+}
+
+pub fn thunkCompareStringOrdinal(
+    s1_opt: ?[*]const u16,
+    cch1_in: i32,
+    s2_opt: ?[*]const u16,
+    cch2_in: i32,
+    ignore_case: i32,
+) callconv(win64_cc) i32 {
+    const s1 = s1_opt orelse return 0;
+    const s2 = s2_opt orelse return 0;
+    var len1: usize = 0;
+    if (cch1_in < 0) {
+        while (s1[len1] != 0) : (len1 += 1) {}
+    } else {
+        len1 = @intCast(cch1_in);
+    }
+    var len2: usize = 0;
+    if (cch2_in < 0) {
+        while (s2[len2] != 0) : (len2 += 1) {}
+    } else {
+        len2 = @intCast(cch2_in);
+    }
+    const min_len = @min(len1, len2);
+    for (0..min_len) |i| {
+        var a = s1[i];
+        var b = s2[i];
+        if (ignore_case != 0) {
+            if (a >= 'a' and a <= 'z') a -= 32;
+            if (b >= 'a' and b <= 'z') b -= 32;
+        }
+        if (a < b) return 1; // CSTR_LESS_THAN
+        if (a > b) return 3; // CSTR_GREATER_THAN
+    }
+    if (len1 < len2) return 1;
+    if (len1 > len2) return 3;
+    return 2; // CSTR_EQUAL
+}
+
+pub fn thunkHeapDestroy(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkHeapLock(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkHeapUnlock(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkSetThreadContext(_: usize, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkVirtualProtectEx(
+    _: usize,
+    addr: ?*anyopaque,
+    size: usize,
+    new_prot: u32,
+    old_prot: ?*u32,
+) callconv(win64_cc) i32 {
+    return os_thunks.thunkVirtualProtect(addr, size, new_prot, old_prot);
+}
+
+fn formatSidToBuf(psid: ?*const anyopaque, out: *[256]u8) []const u8 {
+    const default_sid = "S-1-5-21-1000-1000-1000-1000";
+    const raw: [*]const u8 = @ptrCast(psid orelse return default_sid);
+    const rev = raw[0];
+    const sub_cnt = raw[1];
+    if (rev == 0 or sub_cnt > 15) return default_sid;
+    var auth: u64 = 0;
+    for (0..6) |i| auth = (auth << 8) | raw[2 + i];
+    const head = std.fmt.bufPrint(out, "S-{d}-{d}", .{ rev, auth }) catch return default_sid;
+    var pos: usize = head.len;
+    for (0..sub_cnt) |i| {
+        const sub = std.mem.readInt(u32, raw[8 + i * 4 ..][0..4], .little);
+        const seg = std.fmt.bufPrint(out[pos..], "-{d}", .{sub}) catch return default_sid;
+        pos += seg.len;
+    }
+    return out[0..pos];
+}
+
+pub fn thunkConvertSidToStringSidA(psid: ?*const anyopaque, out_str: ?*?[*:0]u8) callconv(win64_cc) i32 {
+    const out = out_str orelse return 0;
+    var tmp: [256]u8 = undefined;
+    const s = formatSidToBuf(psid, &tmp);
+    const mem = std.c.malloc(s.len + 1) orelse return 0;
+    const dst: [*]u8 = @ptrCast(mem);
+    @memcpy(dst[0..s.len], s);
+    dst[s.len] = 0;
+    out.* = @ptrCast(dst);
+    return 1;
+}
+
+pub fn thunkConvertSidToStringSidW(psid: ?*const anyopaque, out_str: ?*?[*:0]u16) callconv(win64_cc) i32 {
+    const out = out_str orelse return 0;
+    var tmp: [256]u8 = undefined;
+    const s = formatSidToBuf(psid, &tmp);
+    const mem = std.c.malloc((s.len + 1) * 2) orelse return 0;
+    const dst: [*]u16 = @ptrCast(@alignCast(mem));
+    for (s, 0..) |ch, i| dst[i] = ch;
+    dst[s.len] = 0;
+    out.* = @ptrCast(dst);
+    return 1;
+}
+
+pub fn thunkGetQueuedCompletionStatusEx(
+    _: usize,
+    _: ?*anyopaque,
+    _: u32,
+    num_removed_opt: ?*u32,
+    timeout_ms: u32,
+    _: i32,
+) callconv(win64_cc) i32 {
+    if (num_removed_opt) |n| n.* = 0;
+    if (timeout_ms > 0 and timeout_ms != 0xFFFFFFFF) {
+        os_thunks.thunkSleep(@min(timeout_ms, 50));
+    }
+    os_thunks.thunkSetLastError(258); // WAIT_TIMEOUT
+    return 0;
+}
+
+pub fn thunkLstrlenW(s_opt: ?[*:0]const u16) callconv(win64_cc) i32 {
+    const s = s_opt orelse return 0;
+    var i: usize = 0;
+    while (s[i] != 0) : (i += 1) {}
+    return @intCast(i);
+}
+
+// AVRT.dll (Multimedia Class Scheduler Service — used by XAudio2)
+var g_next_avrt_handle = std.atomic.Value(usize).init(0x7A000001);
+
+pub fn thunkAvSetMmThreadCharacteristicsA(_: ?[*:0]const u8, task_index: ?*u32) callconv(win64_cc) usize {
+    if (task_index) |ti| ti.* = 0;
+    return g_next_avrt_handle.fetchAdd(1, .monotonic);
+}
+
+pub fn thunkAvSetMmThreadCharacteristicsW(_: ?[*:0]const u16, task_index: ?*u32) callconv(win64_cc) usize {
+    if (task_index) |ti| ti.* = 0;
+    return g_next_avrt_handle.fetchAdd(1, .monotonic);
+}
+
+pub fn thunkAvSetMmThreadPriority(_: usize, _: i32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkAvRevertMmThreadCharacteristics(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+// ADVAPI32 / KTMW32
+pub fn thunkSystemFunction036(buf_opt: ?[*]u8, len: u32) callconv(win64_cc) u8 {
+    const buf = buf_opt orelse return 0;
+    if (len > 0) {
+        if (builtin.os.tag == .linux) {
+            var filled: usize = 0;
+            while (filled < len) {
+                const rc = linux.getrandom(buf + filled, len - filled, 0);
+                if (@as(isize, @bitCast(rc)) <= 0) break;
+                filled += rc;
+            }
+        } else {
+            @memset(buf[0..len], 0x5A);
+        }
+    }
+    return 1;
+}
+
+pub fn thunkRegCreateKeyTransactedW(
+    _: usize,
+    _: ?[*:0]const u16,
+    _: u32,
+    _: ?[*:0]const u16,
+    _: u32,
+    _: u32,
+    _: ?*anyopaque,
+    phk_result: ?*usize,
+    lpdw_disposition: ?*u32,
+    _: usize,
+    _: ?*anyopaque,
+) callconv(win64_cc) i32 {
+    if (phk_result) |r| r.* = 0;
+    if (lpdw_disposition) |d| d.* = 0;
+    return 5; // ERROR_ACCESS_DENIED
+}
+
+pub fn thunkCreateTransaction(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, _: u32, _: u32, _: ?[*:0]const u16) callconv(win64_cc) usize {
+    return 0x7B000001;
+}
+
+pub fn thunkCommitTransaction(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+// UCRT / VCRUNTIME140 (PhysX / Ogg / Vorbis)
+pub fn thunkFpclass(x: f64) callconv(win64_cc) c_int {
+    const bits: u64 = @bitCast(x);
+    const sign = (bits >> 63) != 0;
+    const exp = (bits >> 52) & 0x7FF;
+    const frac = bits & 0x000F_FFFF_FFFF_FFFF;
+    if (exp == 0x7FF) {
+        if (frac == 0) return if (sign) 0x0004 else 0x0200; // _FPCLASS_NINF / _FPCLASS_PINF
+        return if ((frac & (1 << 51)) != 0) 0x0002 else 0x0001; // _FPCLASS_QNAN / _FPCLASS_SNAN
+    }
+    if (exp == 0) {
+        if (frac == 0) return if (sign) 0x0020 else 0x0040; // _FPCLASS_NZ / _FPCLASS_PZ
+        return if (sign) 0x0010 else 0x0080; // _FPCLASS_ND / _FPCLASS_PD
+    }
+    return if (sign) 0x0008 else 0x0100; // _FPCLASS_NN / _FPCLASS_PN
+}
+
+pub fn thunkClearfp() callconv(win64_cc) u32 {
+    return 0;
+}
+
+pub fn thunkControlfpS(current_state: ?*u32, _: u32, _: u32) callconv(win64_cc) c_int {
+    if (current_state) |cs| cs.* = 0x0008001F;
+    return 0;
+}
+
+pub fn thunkStrnlen(s_opt: ?[*]const u8, max_len: usize) callconv(win64_cc) usize {
+    const s = s_opt orelse return 0;
+    var i: usize = 0;
+    while (i < max_len and s[i] != 0) : (i += 1) {}
+    return i;
+}
+
+pub fn thunkTelemetryNoop(_: ?*anyopaque) callconv(win64_cc) void {}
+
+pub fn thunkSearchPathW(
+    _: ?[*:0]const u16,
+    _: ?[*:0]const u16,
+    _: ?[*:0]const u16,
+    _: u32,
+    _: ?[*]u16,
+    _: ?*?[*]u16,
+) callconv(win64_cc) u32 {
+    os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
+}
+
+pub fn thunkSearchPathA(
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    _: u32,
+    _: ?[*]u8,
+    _: ?*?[*]u8,
+) callconv(win64_cc) u32 {
+    os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
+}
+
 // Additional UCRT thunks
 var g_wgetenv_ring: [8][512]u16 = @splat(@splat(0));
 var g_wgetenv_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
@@ -1461,7 +1816,7 @@ fn thunkLdapUnavailable() callconv(win64_cc) u32 {
 
 const Entry = struct { name: []const u8, addr: usize };
 
-fn buildTable() [239]Entry {
+fn buildTable() [274]Entry {
     return .{
         // USER32.dll
         .{ .name = "wsprintfW", .addr = @intFromPtr(&thunkWsprintfW) },
@@ -1717,6 +2072,43 @@ fn buildTable() [239]Entry {
         .{ .name = "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ", .addr = @intFromPtr(&msvcpVoid) },
         .{ .name = "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z", .addr = @intFromPtr(&msvcpCodecvtWOut) },
         .{ .name = "?unshift@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", .addr = @intFromPtr(&msvcpCodecvtUnshift) },
+
+        // Additional KERNEL32 / AVRT / ADVAPI32 / KTMW32 / CRT thunks
+        .{ .name = "GetLogicalProcessorInformation", .addr = @intFromPtr(&thunkGetLogicalProcessorInformation) },
+        .{ .name = "GetNumaHighestNodeNumber", .addr = @intFromPtr(&thunkGetNumaHighestNodeNumber) },
+        .{ .name = "GetThreadTimes", .addr = @intFromPtr(&thunkGetThreadTimes) },
+        .{ .name = "QueryDepthSList", .addr = @intFromPtr(&thunkQueryDepthSList) },
+        .{ .name = "CreateTimerQueue", .addr = @intFromPtr(&thunkCreateTimerQueue) },
+        .{ .name = "CreateTimerQueueTimer", .addr = @intFromPtr(&thunkCreateTimerQueueTimer) },
+        .{ .name = "ChangeTimerQueueTimer", .addr = @intFromPtr(&thunkChangeTimerQueueTimer) },
+        .{ .name = "DeleteTimerQueueTimer", .addr = @intFromPtr(&thunkDeleteTimerQueueTimer) },
+        .{ .name = "DeleteTimerQueueEx", .addr = @intFromPtr(&thunkDeleteTimerQueueEx) },
+        .{ .name = "CompareStringOrdinal", .addr = @intFromPtr(&thunkCompareStringOrdinal) },
+        .{ .name = "HeapDestroy", .addr = @intFromPtr(&thunkHeapDestroy) },
+        .{ .name = "HeapLock", .addr = @intFromPtr(&thunkHeapLock) },
+        .{ .name = "HeapUnlock", .addr = @intFromPtr(&thunkHeapUnlock) },
+        .{ .name = "SetThreadContext", .addr = @intFromPtr(&thunkSetThreadContext) },
+        .{ .name = "VirtualProtectEx", .addr = @intFromPtr(&thunkVirtualProtectEx) },
+        .{ .name = "ConvertSidToStringSidA", .addr = @intFromPtr(&thunkConvertSidToStringSidA) },
+        .{ .name = "ConvertSidToStringSidW", .addr = @intFromPtr(&thunkConvertSidToStringSidW) },
+        .{ .name = "GetQueuedCompletionStatusEx", .addr = @intFromPtr(&thunkGetQueuedCompletionStatusEx) },
+        .{ .name = "lstrlenW", .addr = @intFromPtr(&thunkLstrlenW) },
+        .{ .name = "AvSetMmThreadCharacteristicsA", .addr = @intFromPtr(&thunkAvSetMmThreadCharacteristicsA) },
+        .{ .name = "AvSetMmThreadCharacteristicsW", .addr = @intFromPtr(&thunkAvSetMmThreadCharacteristicsW) },
+        .{ .name = "AvSetMmThreadPriority", .addr = @intFromPtr(&thunkAvSetMmThreadPriority) },
+        .{ .name = "AvRevertMmThreadCharacteristics", .addr = @intFromPtr(&thunkAvRevertMmThreadCharacteristics) },
+        .{ .name = "SystemFunction036", .addr = @intFromPtr(&thunkSystemFunction036) },
+        .{ .name = "RegCreateKeyTransactedW", .addr = @intFromPtr(&thunkRegCreateKeyTransactedW) },
+        .{ .name = "CreateTransaction", .addr = @intFromPtr(&thunkCreateTransaction) },
+        .{ .name = "CommitTransaction", .addr = @intFromPtr(&thunkCommitTransaction) },
+        .{ .name = "_fpclass", .addr = @intFromPtr(&thunkFpclass) },
+        .{ .name = "_clearfp", .addr = @intFromPtr(&thunkClearfp) },
+        .{ .name = "_controlfp_s", .addr = @intFromPtr(&thunkControlfpS) },
+        .{ .name = "strnlen", .addr = @intFromPtr(&thunkStrnlen) },
+        .{ .name = "__telemetry_main_invoke_trigger", .addr = @intFromPtr(&thunkTelemetryNoop) },
+        .{ .name = "__telemetry_main_return_trigger", .addr = @intFromPtr(&thunkTelemetryNoop) },
+        .{ .name = "SearchPathW", .addr = @intFromPtr(&thunkSearchPathW) },
+        .{ .name = "SearchPathA", .addr = @intFromPtr(&thunkSearchPathA) },
     };
 }
 

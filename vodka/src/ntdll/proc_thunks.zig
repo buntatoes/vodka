@@ -454,6 +454,10 @@ pub fn thunkCreateProcessW(
 
 pub fn thunkGetExitCodeProcess(h: usize, out_code: ?*u32) callconv(win64_cc) i32 {
     const oc = out_code orelse return 0;
+    if (h == std.math.maxInt(usize) or h == 0x4F00) {
+        oc.* = STILL_ACTIVE;
+        return 1;
+    }
     if (h < 0x4000) return 0;
     const idx = h - 0x4000;
     if (idx >= g_procs.len or !g_procs[idx].in_use) return 0;
@@ -463,6 +467,9 @@ pub fn thunkGetExitCodeProcess(h: usize, out_code: ?*u32) callconv(win64_cc) i32
         if (r == g_procs[idx].pid) {
             g_procs[idx].exited = true;
             g_procs[idx].exit_code = @intCast((st >> 8) & 0xff);
+        } else {
+            oc.* = STILL_ACTIVE;
+            return 1;
         }
     }
     oc.* = g_procs[idx].exit_code;

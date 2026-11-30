@@ -37,7 +37,7 @@ If you are reporting an issue with a specific game, please open a GitHub issue o
 - **Steps to replicate** the issue
 - **Hardware & OS details** (CPU, GPU + driver/Mesa version, Linux distro, kernel version, display server Wayland vs. X11)
 - **Pisco version** used (and Vodka/Bitters/Tonic version or branch/commit if built from source)
-- **Logs (optional, helpful)** — `PROTON_LOG=1` / `PISCO_LOG=1` and `BITTERS_LOG_LEVEL=info` output (scrubbed of personal paths or credentials)
+- **Logs (optional, helpful)** — `PROTON_LOG=1` / `PISCO_LOG=1` and `BITTERS_TRACE=1` output (scrubbed of personal paths or credentials)
 
 ## Pull Request Checklist
 

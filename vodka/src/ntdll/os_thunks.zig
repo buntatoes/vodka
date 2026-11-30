@@ -236,8 +236,22 @@ pub fn thunkGetCurrentProcessId() callconv(win64_cc) u32 {
 
 threadlocal var tls_win_tid: u32 = 0;
 threadlocal var tl_current_thread: ?*ThreadObj = null;
+threadlocal var tl_detach_notified: bool = false;
+
+pub const ThreadLifecycleFn = *const fn () void;
+var g_thread_attach_cb: ?ThreadLifecycleFn = null;
+var g_thread_detach_cb: ?ThreadLifecycleFn = null;
+
+pub fn setThreadLifecycleCallbacks(on_attach: ?ThreadLifecycleFn, on_detach: ?ThreadLifecycleFn) void {
+    g_thread_attach_cb = on_attach;
+    g_thread_detach_cb = on_detach;
+}
 
 pub fn notifyCurrentThreadExit(exit_code: u32) void {
+    if (!tl_detach_notified) {
+        tl_detach_notified = true;
+        if (g_thread_detach_cb) |cb| cb();
+    }
     if (tl_current_thread) |th| {
         tl_current_thread = null;
         th.exit_code.store(exit_code, .release);
@@ -668,6 +682,8 @@ fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         g_main_tls_ptr;
     _ = teb.setUserGsBase(&thread_teb);
 
+    if (g_thread_attach_cb) |cb| cb();
+
     const rc = teb.callWin64_1(th.start_addr, th.param);
     notifyCurrentThreadExit(@truncate(rc));
     return null;
@@ -828,6 +844,46 @@ pub fn thunkResetEvent(h: usize) callconv(win64_cc) i32 {
         },
         else => return 0,
     }
+}
+
+pub fn thunkSignalObjectAndWait(h_signal: usize, h_wait: usize, timeout_ms: u32, _: i32) callconv(win64_cc) u32 {
+    switch (getSlot(h_signal) orelse return WAIT_FAILED) {
+        .event => {
+            if (thunkSetEvent(h_signal) == 0) return WAIT_FAILED;
+        },
+        .semaphore => {
+            if (releaseSemaphoreHandle(h_signal, 1, null) == 0) return WAIT_FAILED;
+        },
+        else => return WAIT_FAILED,
+    }
+    return thunkWaitForSingleObject(h_wait, timeout_ms);
+}
+
+var g_next_reg_wait_handle = std.atomic.Value(usize).init(0x7E000001);
+
+pub fn thunkRegisterWaitForSingleObject(
+    out_wait_handle: ?*usize,
+    _: usize,
+    _: ?*const anyopaque,
+    _: ?*anyopaque,
+    _: u32,
+    _: u32,
+) callconv(win64_cc) i32 {
+    if (out_wait_handle) |out| {
+        out.* = g_next_reg_wait_handle.fetchAdd(1, .monotonic);
+    }
+    return 1;
+}
+
+pub fn thunkUnregisterWait(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkUnregisterWaitEx(_: usize, completion_event: usize) callconv(win64_cc) i32 {
+    if (completion_event != 0 and completion_event != INVALID_HANDLE_VALUE) {
+        _ = thunkSetEvent(completion_event);
+    }
+    return 1;
 }
 
 pub fn thunkSleep(ms: u32) callconv(win64_cc) void {
@@ -1134,6 +1190,10 @@ pub fn resolveOsThunk(func_name: []const u8) ?usize {
         .{ "CreateEventA", @intFromPtr(&thunkCreateEventA) },
         .{ "SetEvent", @intFromPtr(&thunkSetEvent) },
         .{ "ResetEvent", @intFromPtr(&thunkResetEvent) },
+        .{ "SignalObjectAndWait", @intFromPtr(&thunkSignalObjectAndWait) },
+        .{ "RegisterWaitForSingleObject", @intFromPtr(&thunkRegisterWaitForSingleObject) },
+        .{ "UnregisterWait", @intFromPtr(&thunkUnregisterWait) },
+        .{ "UnregisterWaitEx", @intFromPtr(&thunkUnregisterWaitEx) },
         .{ "WaitForSingleObject", @intFromPtr(&thunkWaitForSingleObject) },
         .{ "Sleep", @intFromPtr(&thunkSleep) },
         .{ "GetCommandLineA", @intFromPtr(&thunkGetCommandLineA) },

@@ -276,11 +276,14 @@ pub fn thunkInitializeCriticalSectionEx(cs: ?*WinCriticalSection, spin: u32, _: 
 pub fn thunkTryEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
     const c = cs orelse return 0;
     const tid: u64 = os_thunks.thunkGetCurrentThreadId();
-    if (@atomicLoad(u64, &c.owning_thread, .acquire) == tid and c.lock_count.load(.acquire) != 0) {
+    const cur = c.lock_count.load(.acquire);
+    if (@atomicLoad(u64, &c.owning_thread, .acquire) == tid and cur != 0 and cur != 0xFFFF_FFFF) {
         c.recursion_count += 1;
         return 1;
     }
-    if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+    if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null or
+        c.lock_count.cmpxchgStrong(0xFFFF_FFFF, 1, .acquire, .monotonic) == null)
+    {
         @atomicStore(u64, &c.owning_thread, tid, .release);
         c.recursion_count = 1;
         return 1;
@@ -291,11 +294,14 @@ pub fn thunkTryEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc)
 pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
     const c = cs orelse return;
     const tid: u64 = os_thunks.thunkGetCurrentThreadId();
-    if (@atomicLoad(u64, &c.owning_thread, .acquire) == tid and c.lock_count.load(.acquire) != 0) {
+    const cur = c.lock_count.load(.acquire);
+    if (@atomicLoad(u64, &c.owning_thread, .acquire) == tid and cur != 0 and cur != 0xFFFF_FFFF) {
         c.recursion_count += 1;
         return;
     }
-    if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+    if (c.lock_count.cmpxchgStrong(0, 1, .acquire, .monotonic) == null or
+        c.lock_count.cmpxchgStrong(0xFFFF_FFFF, 1, .acquire, .monotonic) == null)
+    {
         @atomicStore(u64, &c.owning_thread, tid, .release);
         c.recursion_count = 1;
         return;
@@ -304,7 +310,7 @@ pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) vo
     var logged = false;
     while (true) {
         const prev = c.lock_count.swap(2, .acquire);
-        if (prev == 0) {
+        if (prev == 0 or prev == 0xFFFF_FFFF) {
             @atomicStore(u64, &c.owning_thread, tid, .release);
             c.recursion_count = 1;
             return;

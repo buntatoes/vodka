@@ -95,6 +95,10 @@ pub export fn MFCreateEventQueue(pp_eq: ?*?*anyopaque) callconv(win_cc) i32 {
     return mc.mfCreateEventQueue(pp_eq);
 }
 
+pub export fn MFCreateSourceResolver(pp_resolver: ?*?*anyopaque) callconv(win_cc) i32 {
+    return mc.mfCreateSourceResolver(pp_resolver);
+}
+
 pub export fn MFTEnum(category: mc.Guid, _: u32, _: ?*const anyopaque, _: ?*const anyopaque, _: ?*anyopaque, pp_clsids: ?*?[*]mc.Guid, p_count: ?*u32) callconv(win_cc) i32 {
     return mc.mftEnum(category, pp_clsids, p_count);
 }

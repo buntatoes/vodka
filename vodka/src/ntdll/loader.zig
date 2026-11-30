@@ -27,16 +27,30 @@ pub const ue5_thunks = @import("ue5_thunks.zig");
 pub const ue4_win32_thunks = @import("ue4_win32_thunks.zig");
 const seh = @import("seh.zig");
 const unix_bridge = @import("unix_bridge.zig");
+const steam_bridge = @import("steam_bridge.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
 const DLL_PROCESS_ATTACH: u64 = 1;
+const DLL_THREAD_ATTACH: u64 = 2;
+const DLL_THREAD_DETACH: u64 = 3;
 const O_RDONLY: c_int = 0;
 
 extern "c" fn open(p: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
+extern "c" fn readdir(dirp: *anyopaque) ?*LinuxDirent;
+extern "c" fn closedir(dirp: *anyopaque) c_int;
+
+const LinuxDirent = extern struct {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [256]u8,
+};
 
 const ImportDescriptor = extern struct {
     original_first_thunk: u32,
@@ -53,6 +67,8 @@ pub const LoadedModule = struct {
     info: pe.PeImageInfo,
     is_dll: bool,
     initialized: bool = false,
+    process_attached: bool = false,
+    disable_thread_calls: bool = false,
 };
 
 pub const DllOverrideMode = enum {
@@ -194,10 +210,80 @@ fn sectionWinProtect(chars: u32) u32 {
     return virtual.PAGE_READWRITE;
 }
 
+fn resolvePathCaseInsensitive(allocator: std.mem.Allocator, p: []const u8) ?[:0]u8 {
+    if (p.len == 0) return null;
+    const sep = std.mem.lastIndexOfScalar(u8, p, '/');
+    const dir_part: []const u8 = if (sep) |idx| (if (idx == 0) "/" else p[0..idx]) else ".";
+    const base_part: []const u8 = if (sep) |idx| p[idx + 1 ..] else p;
+    if (base_part.len == 0) return null;
+
+    // Fast fallback: parent dir exists with exact case, only filename case differs (e.g. APEXFramework_x64.dll vs ApexFramework_x64.dll).
+    const dir_z = allocator.dupeSentinel(u8, dir_part, 0) catch return null;
+    defer allocator.free(dir_z);
+    if (opendir(dir_z.ptr)) |dp| {
+        defer _ = closedir(dp);
+        while (readdir(dp)) |ent| {
+            const ename = std.mem.sliceTo(&ent.d_name, 0);
+            if (asciiEqlIgnoreCase(ename, base_part)) {
+                return if (sep != null)
+                    (if (std.mem.eql(u8, dir_part, "/"))
+                        std.fmt.allocPrintSentinel(allocator, "/{s}", .{ename}, 0) catch null
+                    else
+                        std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_part, ename }, 0) catch null)
+                else
+                    allocator.dupeSentinel(u8, ename, 0) catch null;
+            }
+        }
+        return null;
+    }
+
+    // Walk component-by-component if a parent directory also differs in case.
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(allocator);
+    var start_idx: usize = 0;
+    if (p[0] == '/') {
+        cur.append(allocator, '/') catch return null;
+        start_idx = 1;
+    }
+    var it = std.mem.tokenizeScalar(u8, p[start_idx..], '/');
+    while (it.next()) |comp| {
+        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
+            if (cur.items.len > 0 and cur.items[cur.items.len - 1] != '/') cur.append(allocator, '/') catch return null;
+            cur.appendSlice(allocator, comp) catch return null;
+            continue;
+        }
+        const scan_dir: []const u8 = if (cur.items.len == 0) "." else cur.items;
+        const scan_z = allocator.dupeSentinel(u8, scan_dir, 0) catch return null;
+        defer allocator.free(scan_z);
+        const dp = opendir(scan_z.ptr) orelse return null;
+        defer _ = closedir(dp);
+        var matched: ?[]u8 = null;
+        while (readdir(dp)) |ent| {
+            const ename = std.mem.sliceTo(&ent.d_name, 0);
+            if (asciiEqlIgnoreCase(ename, comp)) {
+                matched = allocator.dupe(u8, ename) catch null;
+                break;
+            }
+        }
+        const m = matched orelse return null;
+        defer allocator.free(m);
+        if (cur.items.len > 0 and cur.items[cur.items.len - 1] != '/') cur.append(allocator, '/') catch return null;
+        cur.appendSlice(allocator, m) catch return null;
+    }
+    if (cur.items.len == 0) return null;
+    return allocator.dupeSentinel(u8, cur.items, 0) catch null;
+}
+
 fn readFileIfExists(allocator: std.mem.Allocator, p: []const u8) ?[]u8 {
     const z = allocator.dupeSentinel(u8, p, 0) catch return null;
     defer allocator.free(z);
-    const fd = open(z.ptr, O_RDONLY);
+    var fd = open(z.ptr, O_RDONLY);
+    if (fd < 0) {
+        if (resolvePathCaseInsensitive(allocator, p)) |ci_p| {
+            defer allocator.free(ci_p);
+            fd = open(ci_p.ptr, O_RDONLY);
+        }
+    }
     if (fd < 0) return null;
     defer _ = close(fd);
 
@@ -253,6 +339,14 @@ fn builtinPseudoName(handle: usize) ?[]const u8 {
     return null;
 }
 
+fn trySteamBridgeHandle(name: []const u8) ?usize {
+    if (!steam_bridge.isSteamClientDllName(name)) return null;
+    const mode = getDllOverrideMode(name);
+    if (mode == .disabled or mode == .native_only) return null;
+    if (steam_bridge.ensureLoaded()) return steam_bridge.STEAMCLIENT64_HMODULE;
+    return null;
+}
+
 // Dynamic loader Win64 thunks bound into loaded PE images.
 fn thunkLoadLibraryA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
     const ldr = g_active_loader orelse return 0;
@@ -262,7 +356,7 @@ fn thunkLoadLibraryA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
         const last_name: []const u8 = if (seh.g_last_thunk_name) |p| std.mem.span(p) else "<none>";
         std.debug.print("vodka-trace: dbghelp.dll loaded! last_thunk={s}\n", .{last_name});
     }
-    const res: usize = if (ldr.loadDllByName(name)) |mod| mod.base else |_| (builtinPseudoHandle(name) orelse 0);
+    const res: usize = trySteamBridgeHandle(name) orelse (if (ldr.loadDllByName(name)) |mod| mod.base else |_| (builtinPseudoHandle(name) orelse 0));
     if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryA(\"{s}\") -> 0x{x}\n", .{ name, res });
     return res;
 }
@@ -272,7 +366,7 @@ fn thunkLoadLibraryW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
     const w = name_ptr orelse return 0;
     const utf8 = path_mod.utf16ZToUtf8Alloc(ldr.allocator, w) catch return 0;
     defer ldr.allocator.free(utf8);
-    const res: usize = if (ldr.loadDllByName(utf8)) |mod| mod.base else |_| (builtinPseudoHandle(utf8) orelse 0);
+    const res: usize = trySteamBridgeHandle(utf8) orelse (if (ldr.loadDllByName(utf8)) |mod| mod.base else |_| (builtinPseudoHandle(utf8) orelse 0));
     if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryW(\"{s}\") -> 0x{x}\n", .{ utf8, res });
     return res;
 }
@@ -283,7 +377,7 @@ fn thunkGetModuleHandleA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
         return if (ldr.modules.items.len > 0) ldr.modules.items[0].base else 0;
     }
     const name = std.mem.span(name_ptr.?);
-    const res: usize = if (ldr.findLoaded(name)) |mod| mod.base else (builtinPseudoHandle(name) orelse 0);
+    const res: usize = trySteamBridgeHandle(name) orelse (if (ldr.findLoaded(name)) |mod| mod.base else (builtinPseudoHandle(name) orelse 0));
     if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleA(\"{s}\") -> 0x{x}\n", .{ name, res });
     return res;
 }
@@ -295,7 +389,7 @@ fn thunkGetModuleHandleW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
     }
     const utf8 = path_mod.utf16ZToUtf8Alloc(ldr.allocator, name_ptr.?) catch return 0;
     defer ldr.allocator.free(utf8);
-    const res: usize = if (ldr.findLoaded(utf8)) |mod| mod.base else (builtinPseudoHandle(utf8) orelse 0);
+    const res: usize = trySteamBridgeHandle(utf8) orelse (if (ldr.findLoaded(utf8)) |mod| mod.base else (builtinPseudoHandle(utf8) orelse 0));
     if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleW(\"{s}\") -> 0x{x}\n", .{ utf8, res });
     return res;
 }
@@ -353,6 +447,19 @@ fn thunkGetModuleHandleExW(flags: u32, name_ptr: ?[*:0]const u16, out_mod: ?*usi
 }
 
 fn thunkFreeLibrary(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+fn thunkDisableThreadLibraryCalls(hmod: usize) callconv(win64_cc) i32 {
+    const ldr = g_active_loader orelse return 1;
+    ldr.lockModules();
+    defer ldr.unlockModules();
+    for (ldr.modules.items) |*m| {
+        if (m.base == hmod) {
+            m.disable_thread_calls = true;
+            break;
+        }
+    }
     return 1;
 }
 
@@ -561,6 +668,7 @@ fn resolveLoaderThunk(func_name: []const u8) ?usize {
     if (std.mem.eql(u8, func_name, "GetModuleHandleExW")) return @intFromPtr(&thunkGetModuleHandleExW);
     if (std.mem.eql(u8, func_name, "GetProcAddress")) return @intFromPtr(&thunkGetProcAddress);
     if (std.mem.eql(u8, func_name, "FreeLibrary")) return @intFromPtr(&thunkFreeLibrary);
+    if (std.mem.eql(u8, func_name, "DisableThreadLibraryCalls")) return @intFromPtr(&thunkDisableThreadLibraryCalls);
     if (std.mem.eql(u8, func_name, "FindResourceW")) return @intFromPtr(&thunkFindResourceW);
     if (std.mem.eql(u8, func_name, "FindResourceA")) return @intFromPtr(&thunkFindResourceA);
     if (std.mem.eql(u8, func_name, "FindResourceExW")) return @intFromPtr(&thunkFindResourceExW);
@@ -580,15 +688,66 @@ const TlsTemplate = struct {
     alloc_len: usize,
 };
 
+const DllNotifyEntry = struct {
+    base: usize,
+    entry: usize,
+};
+
 pub const ModuleLoader = struct {
     allocator: std.mem.Allocator,
     vm: virtual.VirtualMemory,
     modules: std.ArrayList(LoadedModule) = .empty,
+    modules_lock: std.atomic.Mutex = .unlocked,
     search_dirs: std.ArrayList([]u8) = .empty,
     tls_slots: [MAX_TLS_MODULES]usize = @splat(0),
     tls_templates: [MAX_TLS_MODULES]?TlsTemplate = @splat(null),
     tls_blocks: std.ArrayList([]u8) = .empty,
     next_tls_index: u32 = 0,
+
+    fn lockModules(self: *ModuleLoader) void {
+        while (!self.modules_lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn unlockModules(self: *ModuleLoader) void {
+        self.modules_lock.unlock();
+    }
+
+    fn notifyThreadLifecycle(reason: u64, reverse: bool) void {
+        const self = g_active_loader orelse return;
+        var snap: [256]DllNotifyEntry = undefined;
+        var count: usize = 0;
+
+        self.lockModules();
+        for (self.modules.items) |m| {
+            if (m.is_dll and m.process_attached and !m.disable_thread_calls and m.info.entry_rva != 0) {
+                if (count < snap.len) {
+                    snap[count] = .{ .base = m.base, .entry = m.base + m.info.entry_rva };
+                    count += 1;
+                }
+            }
+        }
+        self.unlockModules();
+
+        if (reverse) {
+            var i: usize = count;
+            while (i > 0) {
+                i -= 1;
+                _ = teb.callWin64_3(snap[i].entry, @intCast(snap[i].base), reason, 0);
+            }
+        } else {
+            for (snap[0..count]) |e| {
+                _ = teb.callWin64_3(e.entry, @intCast(e.base), reason, 0);
+            }
+        }
+    }
+
+    pub fn notifyThreadAttach() void {
+        notifyThreadLifecycle(DLL_THREAD_ATTACH, false);
+    }
+
+    pub fn notifyThreadDetach() void {
+        notifyThreadLifecycle(DLL_THREAD_DETACH, true);
+    }
 
     pub fn init(allocator: std.mem.Allocator) ModuleLoader {
         return .{
@@ -857,6 +1016,9 @@ pub const ModuleLoader = struct {
     }
 
     pub fn getProcAddress(self: *const ModuleLoader, base: usize, proc_name: []const u8) ?usize {
+        if (base == steam_bridge.STEAMCLIENT64_HMODULE) {
+            return steam_bridge.resolveExport(proc_name);
+        }
         if (self.findByBase(base)) |mod| {
             const mode = getDllOverrideMode(mod.name);
             switch (mode) {
@@ -1054,16 +1216,23 @@ pub const LoadError = pe.PeError || error{
 
         _ = try pe.applyBaseRelocations(mapped, &info, @intCast(region.base));
 
+        self.lockModules();
         const mod_idx = self.modules.items.len;
-        try self.modules.append(self.allocator, .{
+        self.modules.append(self.allocator, .{
             .name = try self.allocator.dupe(u8, name),
             .base = region.base,
             .size = info.size_of_image,
             .info = info,
             .is_dll = is_dll,
-        });
+        }) catch |err| {
+            self.unlockModules();
+            return err;
+        };
+        self.unlockModules();
         errdefer {
+            self.lockModules();
             const failed = self.modules.pop().?;
+            self.unlockModules();
             self.allocator.free(failed.name);
         }
 
@@ -1087,11 +1256,26 @@ pub const LoadError = pe.PeError || error{
             });
         }
         if (is_dll and info.entry_rva != 0) {
-            self.modules.items[mod_idx].initialized = true;
+            self.lockModules();
+            for (self.modules.items) |*m| {
+                if (m.base == region.base) {
+                    m.initialized = true;
+                    break;
+                }
+            }
+            self.unlockModules();
             _ = teb.callWin64_3(region.base + info.entry_rva, @intCast(region.base), DLL_PROCESS_ATTACH, 0);
+            self.lockModules();
+            for (self.modules.items) |*m| {
+                if (m.base == region.base) {
+                    m.process_attached = true;
+                    break;
+                }
+            }
+            self.unlockModules();
         }
 
-        return &self.modules.items[mod_idx];
+        return self.findByBase(region.base) orelse &self.modules.items[mod_idx];
     }
 
     fn mapApiSetDll(dll_name: []const u8) []const u8 {
@@ -1294,6 +1478,7 @@ pub const LoadError = pe.PeError || error{
 test "ModuleLoader resolves loader thunks and case-insensitive names" {
     std.testing.refAllDecls(unity_core_thunks);
     std.testing.refAllDecls(ue4_win32_thunks);
+    std.testing.refAllDecls(steam_bridge);
     try std.testing.expect(resolveLoaderThunk("LoadLibraryA") != null);
     try std.testing.expect(resolveLoaderThunk("GetProcAddress") != null);
     try std.testing.expect(asciiEqlIgnoreCase("KERNEL32.DLL", "kernel32.dll"));

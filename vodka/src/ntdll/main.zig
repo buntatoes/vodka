@@ -29,6 +29,7 @@ pub const loader = @import("loader.zig");
 pub const exec = @import("exec.zig");
 pub const game_fixes = @import("game_fixes.zig");
 pub const unix_bridge = @import("unix_bridge.zig");
+pub const steam_bridge = @import("steam_bridge.zig");
 
 const O_RDONLY: c_int = 0;
 const F_OK: c_int = 0;
