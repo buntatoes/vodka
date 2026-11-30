@@ -346,10 +346,8 @@ pub const win_audio_media_dlls = [_]DllSpec{
     .{ .name = "sane_ds", .src = "vodka/src/dlls/win/sane_ds.zig", .out_file = "sane.ds", .tier = .full },
     .{ .name = "gphoto2_ds", .src = "vodka/src/dlls/win/gphoto2_ds.zig", .out_file = "gphoto2.ds", .tier = .full },
     .{ .name = "vodkax11_drv", .src = "vodka/src/dlls/win/vodkax11_drv.zig", .out_file = "vodkax11.drv", .tier = .gaming },
-    .{ .name = "vodkamac_drv", .src = "vodka/src/dlls/win/vodkamac_drv.zig", .out_file = "vodkamac.drv", .tier = .full },
     .{ .name = "vodkaandroid_drv", .src = "vodka/src/dlls/win/vodkaandroid_drv.zig", .out_file = "vodkaandroid.drv", .tier = .full },
     .{ .name = "vodkaps_drv", .src = "vodka/src/dlls/win/vodkaps_drv.zig", .out_file = "vodkaps.drv", .tier = .full },
-    .{ .name = "vodkacoreaudio_drv", .src = "vodka/src/dlls/win/vodkacoreaudio_drv.zig", .out_file = "vodkacoreaudio.drv", .tier = .full },
     .{ .name = "vodkaoss_drv", .src = "vodka/src/dlls/win/vodkaoss_drv.zig", .out_file = "vodkaoss.drv", .tier = .full },
     // XAudio2 (0..8; 2_9 is in core_and_gaming_dlls), X3DAudio, XAPOFX & XACT Engine
     .{ .name = "xaudio2_0", .src = "vodka/src/dlls/xaudio/xaudio2_0.zig", .tier = .full, .has_test = false },

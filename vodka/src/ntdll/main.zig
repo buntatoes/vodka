@@ -346,6 +346,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, first, "--run")) {
         if (args.len < 3) return 1;
         const exe_path = std.mem.span(args[2]);
+        crt_win32_thunks.setModuleFileName(exe_path);
         game_fixes.setActiveExecutable(exe_path);
         if (joinArgsAlloc(allocator, args[2..])) |cmdline| {
             defer allocator.free(cmdline);

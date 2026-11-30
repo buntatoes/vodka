@@ -1026,6 +1026,44 @@ pub fn thunkGetThreadErrorMode() callconv(win64_cc) u32 {
     return 0;
 }
 
+pub fn thunkGetDiskFreeSpaceA(
+    _: ?[*:0]const u8,
+    sectors_per_cluster: ?*u32,
+    bytes_per_sector: ?*u32,
+    num_free_clusters: ?*u32,
+    total_num_clusters: ?*u32,
+) callconv(win64_cc) i32 {
+    if (sectors_per_cluster) |p| p.* = 8;
+    if (bytes_per_sector) |p| p.* = 512;
+    if (num_free_clusters) |p| p.* = 64 * 1024 * 1024; // 256 GiB free
+    if (total_num_clusters) |p| p.* = 128 * 1024 * 1024; // 512 GiB total
+    return 1;
+}
+
+pub fn thunkGetDiskFreeSpaceW(
+    _: ?[*:0]const u16,
+    sectors_per_cluster: ?*u32,
+    bytes_per_sector: ?*u32,
+    num_free_clusters: ?*u32,
+    total_num_clusters: ?*u32,
+) callconv(win64_cc) i32 {
+    return thunkGetDiskFreeSpaceA(null, sectors_per_cluster, bytes_per_sector, num_free_clusters, total_num_clusters);
+}
+
+pub fn thunkGetDiskFreeSpaceExA(
+    _: ?[*:0]const u8,
+    free_avail: ?*u64,
+    total_bytes: ?*u64,
+    total_free: ?*u64,
+) callconv(win64_cc) i32 {
+    const free_b: u64 = 256 * 1024 * 1024 * 1024;
+    const total_b: u64 = 512 * 1024 * 1024 * 1024;
+    if (free_avail) |p| p.* = free_b;
+    if (total_bytes) |p| p.* = total_b;
+    if (total_free) |p| p.* = free_b;
+    return 1;
+}
+
 // Additional UCRT thunks
 var g_wgetenv_ring: [8][512]u16 = @splat(@splat(0));
 var g_wgetenv_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
@@ -1423,7 +1461,7 @@ fn thunkLdapUnavailable() callconv(win64_cc) u32 {
 
 const Entry = struct { name: []const u8, addr: usize };
 
-fn buildTable() [236]Entry {
+fn buildTable() [239]Entry {
     return .{
         // USER32.dll
         .{ .name = "wsprintfW", .addr = @intFromPtr(&thunkWsprintfW) },
@@ -1490,6 +1528,9 @@ fn buildTable() [236]Entry {
         .{ .name = "FindFirstFileExA", .addr = @intFromPtr(&thunkFindFirstFileExA) },
         .{ .name = "GetProcessAffinityMask", .addr = @intFromPtr(&thunkGetProcessAffinityMask) },
         .{ .name = "GetThreadErrorMode", .addr = @intFromPtr(&thunkGetThreadErrorMode) },
+        .{ .name = "GetDiskFreeSpaceA", .addr = @intFromPtr(&thunkGetDiskFreeSpaceA) },
+        .{ .name = "GetDiskFreeSpaceW", .addr = @intFromPtr(&thunkGetDiskFreeSpaceW) },
+        .{ .name = "GetDiskFreeSpaceExA", .addr = @intFromPtr(&thunkGetDiskFreeSpaceExA) },
 
         // ADVAPI32 / GDI32 / VCRUNTIME140
         .{ .name = "CryptGetUserKey", .addr = @intFromPtr(&thunkCryptGetUserKey) },

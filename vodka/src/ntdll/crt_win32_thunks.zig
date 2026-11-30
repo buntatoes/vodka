@@ -323,21 +323,27 @@ pub fn thunkCrtFree(ptr: ?*anyopaque) callconv(win64_cc) void {
     if (ptr) |p| free(p);
 }
 
-// Synthetic FILE* tokens for stdin(0), stdout(1), stderr(2)
-var g_iob_streams: [3]u64 = .{ 0, 1, 2 };
+extern "c" var stdin: ?*anyopaque;
+extern "c" var stdout: ?*anyopaque;
+extern "c" var stderr: ?*anyopaque;
+extern "c" fn fileno(stream: ?*anyopaque) c_int;
 
 pub fn thunkAcrtIobFunc(idx: u32) callconv(win64_cc) ?*anyopaque {
-    if (idx < 3) return @ptrCast(&g_iob_streams[idx]);
-    return @ptrCast(&g_iob_streams[1]);
+    return switch (idx) {
+        0 => stdin,
+        1 => stdout,
+        2 => stderr,
+        else => stdout,
+    };
 }
 
 fn streamToFd(stream: ?*anyopaque) c_int {
     const s = stream orelse return 1;
-    const addr = @intFromPtr(s);
-    if (addr == @intFromPtr(&g_iob_streams[0])) return 0;
-    if (addr == @intFromPtr(&g_iob_streams[1])) return 1;
-    if (addr == @intFromPtr(&g_iob_streams[2])) return 2;
-    return 1;
+    if (s == stdin) return 0;
+    if (s == stdout) return 1;
+    if (s == stderr) return 2;
+    const fd = fileno(s);
+    return if (fd >= 0) fd else 1;
 }
 
 pub fn thunkCrtFflush(_: ?*anyopaque) callconv(win64_cc) c_int {

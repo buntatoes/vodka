@@ -356,6 +356,200 @@ fn thunkFreeLibrary(_: usize) callconv(win64_cc) i32 {
     return 1;
 }
 
+// ---- Win32 PE .rsrc Resource Table Lookup (FindResource/LoadResource/LockResource/SizeofResource) ----
+const ResHandleEntry = struct {
+    data_ptr: ?*anyopaque = null,
+    size: u32 = 0,
+};
+const RES_HANDLE_BASE: usize = 0x7F00_0000;
+var g_res_handles: [128]ResHandleEntry = @splat(.{});
+var g_res_next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+const ResKey = union(enum) {
+    id: u16,
+    utf16: []const u16,
+    ascii: []const u8,
+};
+
+fn parseResKeyW(raw: ?*const anyopaque) ?ResKey {
+    const p = raw orelse return null;
+    const addr = @intFromPtr(p);
+    if (addr < 0x10000) return .{ .id = @intCast(addr) };
+    const ws: [*:0]const u16 = @ptrCast(@alignCast(p));
+    var n: usize = 0;
+    while (ws[n] != 0 and n < 256) : (n += 1) {}
+    if (n >= 2 and ws[0] == '#') {
+        var val: u32 = 0;
+        var ok = true;
+        for (ws[1..n]) |ch| {
+            if (ch < '0' or ch > '9') {
+                ok = false;
+                break;
+            }
+            val = val * 10 + (ch - '0');
+            if (val > 0xFFFF) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return .{ .id = @intCast(val) };
+    }
+    return .{ .utf16 = ws[0..n] };
+}
+
+fn parseResKeyA(raw: ?*const anyopaque) ?ResKey {
+    const p = raw orelse return null;
+    const addr = @intFromPtr(p);
+    if (addr < 0x10000) return .{ .id = @intCast(addr) };
+    const cs: [*:0]const u8 = @ptrCast(p);
+    const s = std.mem.span(cs);
+    if (s.len >= 2 and s[0] == '#') {
+        if (std.fmt.parseInt(u16, s[1..], 10)) |id| return .{ .id = id } else |_| {}
+    }
+    return .{ .ascii = s };
+}
+
+fn matchResDirEntry(mapped: []const u8, rsrc_rva: usize, name_or_id: u32, key: ResKey) bool {
+    const is_named = (name_or_id & 0x8000_0000) != 0;
+    switch (key) {
+        .id => |want_id| return !is_named and (name_or_id & 0xFFFF) == want_id,
+        .utf16 => |want_w| {
+            if (!is_named) return false;
+            const str_off = rsrc_rva + @as(usize, name_or_id & 0x7FFF_FFFF);
+            if (str_off + 2 > mapped.len) return false;
+            const slen = std.mem.readInt(u16, mapped[str_off..][0..2], .little);
+            if (slen != want_w.len or str_off + 2 + @as(usize, slen) * 2 > mapped.len) return false;
+            for (0..slen) |i| {
+                const c1 = std.mem.readInt(u16, mapped[str_off + 2 + i * 2 ..][0..2], .little);
+                const c2 = want_w[i];
+                const a1: u16 = if (c1 >= 'A' and c1 <= 'Z') c1 + 32 else c1;
+                const a2: u16 = if (c2 >= 'A' and c2 <= 'Z') c2 + 32 else c2;
+                if (a1 != a2) return false;
+            }
+            return true;
+        },
+        .ascii => |want_a| {
+            if (!is_named) return false;
+            const str_off = rsrc_rva + @as(usize, name_or_id & 0x7FFF_FFFF);
+            if (str_off + 2 > mapped.len) return false;
+            const slen = std.mem.readInt(u16, mapped[str_off..][0..2], .little);
+            if (slen != want_a.len or str_off + 2 + @as(usize, slen) * 2 > mapped.len) return false;
+            for (0..slen) |i| {
+                const c1 = std.mem.readInt(u16, mapped[str_off + 2 + i * 2 ..][0..2], .little);
+                if (c1 > 0x7F) return false;
+                if (std.ascii.toLower(@intCast(c1)) != std.ascii.toLower(want_a[i])) return false;
+            }
+            return true;
+        },
+    }
+}
+
+fn findResSubEntry(mapped: []const u8, rsrc_rva: usize, dir_off: usize, key_opt: ?ResKey) ?u32 {
+    if (dir_off + 16 > mapped.len) return null;
+    const n_named = std.mem.readInt(u16, mapped[dir_off + 12 ..][0..2], .little);
+    const n_id = std.mem.readInt(u16, mapped[dir_off + 14 ..][0..2], .little);
+    const total: usize = @as(usize, n_named) + @as(usize, n_id);
+    const entries_off = dir_off + 16;
+    if (entries_off + total * 8 > mapped.len) return null;
+    if (key_opt == null) {
+        if (total == 0) return null;
+        return std.mem.readInt(u32, mapped[entries_off + 4 ..][0..4], .little);
+    }
+    const key = key_opt.?;
+    for (0..total) |i| {
+        const eo = entries_off + i * 8;
+        const name_or_id = std.mem.readInt(u32, mapped[eo..][0..4], .little);
+        if (matchResDirEntry(mapped, rsrc_rva, name_or_id, key)) {
+            return std.mem.readInt(u32, mapped[eo + 4 ..][0..4], .little);
+        }
+    }
+    return null;
+}
+
+fn findResourceCommon(hmod: usize, type_key: ResKey, name_key: ResKey, lang: u16) usize {
+    const ldr = g_active_loader orelse return 0;
+    const mod: *const LoadedModule = if (hmod == 0)
+        (if (ldr.modules.items.len > 0) &ldr.modules.items[0] else return 0)
+    else
+        (ldr.findByBase(hmod) orelse return 0);
+
+    const rsrc_dir = mod.info.data_dirs[2]; // IMAGE_DIRECTORY_ENTRY_RESOURCE
+    if (rsrc_dir.virtual_address == 0 or rsrc_dir.size < 16) return 0;
+    const rsrc_rva: usize = rsrc_dir.virtual_address;
+    if (rsrc_rva + 16 > mod.size) return 0;
+    const mapped: []const u8 = @as([*]const u8, @ptrFromInt(mod.base))[0..mod.size];
+
+    // Level 1: Type
+    const l1 = findResSubEntry(mapped, rsrc_rva, rsrc_rva, type_key) orelse return 0;
+    if ((l1 & 0x8000_0000) == 0) return 0;
+    const l2_dir = rsrc_rva + @as(usize, l1 & 0x7FFF_FFFF);
+
+    // Level 2: Name / ID
+    const l2 = findResSubEntry(mapped, rsrc_rva, l2_dir, name_key) orelse return 0;
+    if ((l2 & 0x8000_0000) == 0) return 0;
+    const l3_dir = rsrc_rva + @as(usize, l2 & 0x7FFF_FFFF);
+
+    // Level 3: Language (exact match if lang != 0, else first available)
+    const l3 = (if (lang != 0) findResSubEntry(mapped, rsrc_rva, l3_dir, .{ .id = lang }) else null) orelse
+        (findResSubEntry(mapped, rsrc_rva, l3_dir, null) orelse return 0);
+    if ((l3 & 0x8000_0000) != 0) return 0;
+    const data_entry_off = rsrc_rva + @as(usize, l3);
+    if (data_entry_off + 16 > mapped.len) return 0;
+
+    const data_rva = std.mem.readInt(u32, mapped[data_entry_off..][0..4], .little);
+    const data_size = std.mem.readInt(u32, mapped[data_entry_off + 4 ..][0..4], .little);
+    if (@as(usize, data_rva) + @as(usize, data_size) > mod.size) return 0;
+    const ptr: *anyopaque = @ptrFromInt(mod.base + data_rva);
+
+    for (&g_res_handles, 0..) |entry, idx| {
+        if (entry.data_ptr == ptr and entry.size == data_size) {
+            return RES_HANDLE_BASE + idx;
+        }
+    }
+    const slot = g_res_next.fetchAdd(1, .monotonic) % g_res_handles.len;
+    g_res_handles[slot] = .{ .data_ptr = ptr, .size = data_size };
+    return RES_HANDLE_BASE + slot;
+}
+
+fn thunkFindResourceW(hmod: usize, lp_name: ?*const anyopaque, lp_type: ?*const anyopaque) callconv(win64_cc) usize {
+    const tk = parseResKeyW(lp_type) orelse return 0;
+    const nk = parseResKeyW(lp_name) orelse return 0;
+    return findResourceCommon(hmod, tk, nk, 0);
+}
+
+fn thunkFindResourceA(hmod: usize, lp_name: ?*const anyopaque, lp_type: ?*const anyopaque) callconv(win64_cc) usize {
+    const tk = parseResKeyA(lp_type) orelse return 0;
+    const nk = parseResKeyA(lp_name) orelse return 0;
+    return findResourceCommon(hmod, tk, nk, 0);
+}
+
+fn thunkFindResourceExW(hmod: usize, lp_type: ?*const anyopaque, lp_name: ?*const anyopaque, w_lang: u16) callconv(win64_cc) usize {
+    const tk = parseResKeyW(lp_type) orelse return 0;
+    const nk = parseResKeyW(lp_name) orelse return 0;
+    return findResourceCommon(hmod, tk, nk, w_lang);
+}
+
+fn thunkFindResourceExA(hmod: usize, lp_type: ?*const anyopaque, lp_name: ?*const anyopaque, w_lang: u16) callconv(win64_cc) usize {
+    const tk = parseResKeyA(lp_type) orelse return 0;
+    const nk = parseResKeyA(lp_name) orelse return 0;
+    return findResourceCommon(hmod, tk, nk, w_lang);
+}
+
+fn thunkLoadResource(_: usize, h_res_info: usize) callconv(win64_cc) usize {
+    if (h_res_info < RES_HANDLE_BASE or h_res_info >= RES_HANDLE_BASE + g_res_handles.len) return 0;
+    return h_res_info;
+}
+
+fn thunkLockResource(h_res_data: usize) callconv(win64_cc) ?*anyopaque {
+    if (h_res_data < RES_HANDLE_BASE or h_res_data >= RES_HANDLE_BASE + g_res_handles.len) return null;
+    return g_res_handles[h_res_data - RES_HANDLE_BASE].data_ptr;
+}
+
+fn thunkSizeofResource(_: usize, h_res_info: usize) callconv(win64_cc) u32 {
+    if (h_res_info < RES_HANDLE_BASE or h_res_info >= RES_HANDLE_BASE + g_res_handles.len) return 0;
+    return g_res_handles[h_res_info - RES_HANDLE_BASE].size;
+}
+
 fn resolveLoaderThunk(func_name: []const u8) ?usize {
     if (std.mem.eql(u8, func_name, "LoadLibraryA")) return @intFromPtr(&thunkLoadLibraryA);
     if (std.mem.eql(u8, func_name, "LoadLibraryW")) return @intFromPtr(&thunkLoadLibraryW);
@@ -367,6 +561,13 @@ fn resolveLoaderThunk(func_name: []const u8) ?usize {
     if (std.mem.eql(u8, func_name, "GetModuleHandleExW")) return @intFromPtr(&thunkGetModuleHandleExW);
     if (std.mem.eql(u8, func_name, "GetProcAddress")) return @intFromPtr(&thunkGetProcAddress);
     if (std.mem.eql(u8, func_name, "FreeLibrary")) return @intFromPtr(&thunkFreeLibrary);
+    if (std.mem.eql(u8, func_name, "FindResourceW")) return @intFromPtr(&thunkFindResourceW);
+    if (std.mem.eql(u8, func_name, "FindResourceA")) return @intFromPtr(&thunkFindResourceA);
+    if (std.mem.eql(u8, func_name, "FindResourceExW")) return @intFromPtr(&thunkFindResourceExW);
+    if (std.mem.eql(u8, func_name, "FindResourceExA")) return @intFromPtr(&thunkFindResourceExA);
+    if (std.mem.eql(u8, func_name, "LoadResource")) return @intFromPtr(&thunkLoadResource);
+    if (std.mem.eql(u8, func_name, "LockResource")) return @intFromPtr(&thunkLockResource);
+    if (std.mem.eql(u8, func_name, "SizeofResource")) return @intFromPtr(&thunkSizeofResource);
     return null;
 }
 

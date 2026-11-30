@@ -84,7 +84,9 @@ const PthreadStartFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
 extern "c" fn open(p: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isize;
 extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
 extern "c" fn unlink(p: [*:0]const u8) c_int;
 extern "c" fn mkdir(p: [*:0]const u8, mode: u32) c_int;
@@ -379,21 +381,44 @@ pub fn thunkCreateFileW(
     return h;
 }
 
+const Overlapped = extern struct {
+    Internal: usize,
+    InternalHigh: usize,
+    Offset: u32,
+    OffsetHigh: u32,
+    hEvent: usize,
+};
+
+comptime {
+    if (@sizeOf(Overlapped) != 32) @compileError("Win64 OVERLAPPED must be 32 bytes");
+}
+
 pub fn thunkReadFile(
     hFile: usize,
     lpBuffer: ?[*]u8,
     nBytes: u32,
     lpRead: ?*u32,
-    _: ?*anyopaque,
+    lpOverlapped: ?*anyopaque,
 ) callconv(win64_cc) i32 {
     const buf = lpBuffer orelse return 0;
     const fd: c_int = if (hFile == 0x100) 0 else switch (getSlot(hFile) orelse return 0) {
         .file => |f| f,
         else => return 0,
     };
-    const n = read(fd, buf, nBytes);
+    const n: isize = if (lpOverlapped) |ov_raw| blk: {
+        const ov: *Overlapped = @ptrCast(@alignCast(ov_raw));
+        const off: i64 = @intCast((@as(u64, ov.OffsetHigh) << 32) | @as(u64, ov.Offset));
+        const r = pread(fd, buf, nBytes, off);
+        if (r >= 0) {
+            ov.Internal = 0;
+            ov.InternalHigh = @intCast(r);
+            _ = lseek(fd, off + @as(i64, @intCast(r)), 0);
+            if (ov.hEvent != 0) _ = thunkSetEvent(ov.hEvent);
+        }
+        break :blk r;
+    } else read(fd, buf, nBytes);
     if (std.c.getenv("VODKA_TRACE_API") != null) {
-        std.debug.print("vodka-api: ReadFile(h=0x{x}, want={d}) -> {d}\n", .{ hFile, nBytes, n });
+        std.debug.print("vodka-api: ReadFile(h=0x{x}, want={d}, ov={}) -> {d}\n", .{ hFile, nBytes, lpOverlapped != null, n });
     }
     if (n < 0) return 0;
     if (lpRead) |out| out.* = @intCast(n);
@@ -405,7 +430,7 @@ pub fn thunkWriteFile(
     lpBuffer: ?[*]const u8,
     nBytes: u32,
     lpWritten: ?*u32,
-    _: ?*anyopaque,
+    lpOverlapped: ?*anyopaque,
 ) callconv(win64_cc) i32 {
     const buf = lpBuffer orelse return 0;
     if (std.c.getenv("VODKA_TRACE_THUNK") != null and nBytes > 0 and std.mem.indexOf(u8, buf[0..nBytes], "SIGABRT") != null) {
@@ -416,19 +441,41 @@ pub fn thunkWriteFile(
         .file => |f| f,
         else => return 0,
     };
-    const n = write(fd, buf, nBytes);
+    const n: isize = if (lpOverlapped) |ov_raw| blk: {
+        const ov: *Overlapped = @ptrCast(@alignCast(ov_raw));
+        const off: i64 = @intCast((@as(u64, ov.OffsetHigh) << 32) | @as(u64, ov.Offset));
+        const r = pwrite(fd, buf, nBytes, off);
+        if (r >= 0) {
+            ov.Internal = 0;
+            ov.InternalHigh = @intCast(r);
+            _ = lseek(fd, off + @as(i64, @intCast(r)), 0);
+            if (ov.hEvent != 0) _ = thunkSetEvent(ov.hEvent);
+        }
+        break :blk r;
+    } else write(fd, buf, nBytes);
     if (n < 0) return 0;
     if (lpWritten) |out| out.* = @intCast(n);
     return 1;
 }
 
-pub fn thunkSetFilePointer(hFile: usize, dist: i32, _: ?*i32, method: u32) callconv(win64_cc) u32 {
+pub fn thunkSetFilePointer(hFile: usize, dist: i32, dist_high: ?*i32, method: u32) callconv(win64_cc) u32 {
     const fd: c_int = switch (getSlot(hFile) orelse return 0xFFFFFFFF) {
         .file => |f| f,
         else => return 0xFFFFFFFF,
     };
-    const res = lseek(fd, dist, @intCast(method));
-    return if (res < 0) 0xFFFFFFFF else @intCast(res);
+    const full_dist: i64 = if (dist_high) |hi|
+        (@as(i64, hi.*) << 32) | @as(i64, @as(u32, @bitCast(dist)))
+    else
+        @as(i64, dist);
+    const res = lseek(fd, full_dist, @intCast(method));
+    if (res < 0) {
+        thunkSetLastError(131); // ERROR_NEGATIVE_SEEK
+        return 0xFFFFFFFF;
+    }
+    const ures: u64 = @intCast(res);
+    if (dist_high) |hi| hi.* = @bitCast(@as(u32, @truncate(ures >> 32)));
+    thunkSetLastError(0);
+    return @truncate(ures);
 }
 
 pub fn thunkDeleteFileA(name: ?[*:0]const u8) callconv(win64_cc) i32 {

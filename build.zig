@@ -690,13 +690,6 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = preloader_elf_test_mod })).step);
 
-    const preloader_macho_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/preloader/macho_preloader.zig"),
-        .target = host_target,
-        .optimize = optimize,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = preloader_macho_test_mod })).step);
-
     const cli_test_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/cli/main.zig"),
         .target = host_target,
