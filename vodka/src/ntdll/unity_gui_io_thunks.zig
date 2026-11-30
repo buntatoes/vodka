@@ -781,7 +781,8 @@ pub fn thunkEnumDisplayMonitors(
     dw_data: isize,
 ) callconv(win64_cc) i32 {
     if (lpfn_enum == 0) return 0;
-    var rc = Rect{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    const disp = gui_thunks.getPrimaryDisplaySize();
+    var rc = Rect{ .left = 0, .top = 0, .right = @intCast(disp.w), .bottom = @intCast(disp.h) };
     if (lprc_clip) |clip| {
         rc.left = @max(rc.left, clip.left);
         rc.top = @max(rc.top, clip.top);
@@ -804,47 +805,69 @@ const DisplayMode = struct {
 const standard_resolutions = [_][2]u32{
     .{ 1920, 1080 },
     .{ 1280, 720 },
+    .{ 1280, 800 },
     .{ 1600, 900 },
+    .{ 1920, 1200 },
+    .{ 2560, 1080 },
     .{ 2560, 1440 },
+    .{ 2560, 1600 },
+    .{ 3440, 1440 },
     .{ 3840, 2160 },
+    .{ 5120, 1440 },
+    .{ 5120, 2160 },
 };
 
-const standard_refresh_rates = [_]u32{ 60, 90, 120, 144, 165, 240 };
+const standard_refresh_rates = [_]u32{ 60, 30, 75, 90, 120, 144, 165, 240, 300, 360, 480 };
 
 fn resolveDisplayMode(i_mode_num: u32) ?DisplayMode {
     const primary_sz = gui_thunks.getPrimaryDisplaySize();
     const primary_hz = gui_thunks.getPrimaryRefreshHz();
-    if (i_mode_num == ENUM_CURRENT_SETTINGS or i_mode_num == ENUM_REGISTRY_SETTINGS) {
+    if (i_mode_num == ENUM_CURRENT_SETTINGS) {
+        const active_sz = gui_thunks.getActiveDisplaySize();
+        const active_hz = gui_thunks.getActiveRefreshHz();
+        return .{ .width = active_sz.w, .height = active_sz.h, .bpp = 32, .freq = active_hz };
+    }
+    if (i_mode_num == ENUM_REGISTRY_SETTINGS) {
         return .{ .width = primary_sz.w, .height = primary_sz.h, .bpp = 32, .freq = primary_hz };
     }
-    const base_count: u32 = standard_resolutions.len * standard_refresh_rates.len;
-    if (i_mode_num < base_count) {
-        // Order: all resolutions at 60Hz first (preserving index 0=1920x1080@60, 1=1280x720@60),
-        // followed by 90Hz, 120Hz, 144Hz, 165Hz, and 240Hz across all resolutions.
-        const rate_idx = i_mode_num / standard_resolutions.len;
-        const res_idx = i_mode_num % standard_resolutions.len;
-        const r = standard_resolutions[res_idx];
-        return .{ .width = r[0], .height = r[1], .bpp = 32, .freq = standard_refresh_rates[rate_idx] };
-    }
-    // If the host monitor has a custom native resolution or refresh rate not in the table, expose it too.
-    var is_std_res = false;
+    var res_list: [standard_resolutions.len + 1][2]u32 = undefined;
+    var res_count: usize = 0;
+    var primary_in_list = false;
     for (standard_resolutions) |r| {
-        if (r[0] == primary_sz.w and r[1] == primary_sz.h) {
-            is_std_res = true;
-            break;
+        if (r[0] <= primary_sz.w and r[1] <= primary_sz.h) {
+            res_list[res_count] = r;
+            res_count += 1;
+            if (r[0] == primary_sz.w and r[1] == primary_sz.h) primary_in_list = true;
         }
     }
-    var is_std_hz = false;
+    if (!primary_in_list) {
+        res_list[res_count] = .{ primary_sz.w, primary_sz.h };
+        res_count += 1;
+    }
+
+    var hz_list: [standard_refresh_rates.len + 1]u32 = undefined;
+    var hz_count: usize = 0;
+    var primary_hz_in_list = false;
     for (standard_refresh_rates) |hz| {
-        if (hz == primary_hz) {
-            is_std_hz = true;
-            break;
-        }
+        hz_list[hz_count] = hz;
+        hz_count += 1;
+        if (hz == primary_hz) primary_hz_in_list = true;
     }
-    if ((!is_std_res or !is_std_hz) and i_mode_num == base_count) {
-        return .{ .width = primary_sz.w, .height = primary_sz.h, .bpp = 32, .freq = primary_hz };
+    if (!primary_hz_in_list) {
+        hz_list[hz_count] = primary_hz;
+        hz_count += 1;
     }
-    return null;
+
+    const total: usize = res_count * hz_count;
+    if (i_mode_num >= total) return null;
+    const rate_idx = i_mode_num / res_count;
+    const res_idx = i_mode_num % res_count;
+    return .{
+        .width = res_list[res_idx][0],
+        .height = res_list[res_idx][1],
+        .bpp = 32,
+        .freq = hz_list[rate_idx],
+    };
 }
 
 pub fn thunkEnumDisplaySettingsA(
@@ -889,6 +912,56 @@ pub fn thunkEnumDisplaySettingsW(
     dm.dmPelsHeight = mode.height;
     dm.dmDisplayFrequency = mode.freq;
     return 1;
+}
+
+pub fn thunkChangeDisplaySettingsW(lp_dev_mode: ?*const DevModeW, dw_flags: u32) callconv(win64_cc) i32 {
+    if ((dw_flags & 0x00000002) != 0) return 0; // CDS_TEST
+    const dm = lp_dev_mode orelse {
+        gui_thunks.resetDisplayModeOverride();
+        return 0;
+    };
+    const w: u32 = if ((dm.dmFields & DM_PELSWIDTH) != 0) dm.dmPelsWidth else 0;
+    const h: u32 = if ((dm.dmFields & DM_PELSHEIGHT) != 0) dm.dmPelsHeight else 0;
+    const hz: u32 = if ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0) dm.dmDisplayFrequency else 0;
+    if (w >= 320 and h >= 200) {
+        gui_thunks.setDisplayModeOverride(w, h, hz);
+    }
+    return 0; // DISP_CHANGE_SUCCESSFUL
+}
+
+pub fn thunkChangeDisplaySettingsExW(
+    _: ?[*:0]const u16,
+    lp_dev_mode: ?*const DevModeW,
+    _: usize,
+    dw_flags: u32,
+    _: ?*anyopaque,
+) callconv(win64_cc) i32 {
+    return thunkChangeDisplaySettingsW(lp_dev_mode, dw_flags);
+}
+
+pub fn thunkChangeDisplaySettingsA(lp_dev_mode: ?*const DevModeA, dw_flags: u32) callconv(win64_cc) i32 {
+    if ((dw_flags & 0x00000002) != 0) return 0; // CDS_TEST
+    const dm = lp_dev_mode orelse {
+        gui_thunks.resetDisplayModeOverride();
+        return 0;
+    };
+    const w: u32 = if ((dm.dmFields & DM_PELSWIDTH) != 0) dm.dmPelsWidth else 0;
+    const h: u32 = if ((dm.dmFields & DM_PELSHEIGHT) != 0) dm.dmPelsHeight else 0;
+    const hz: u32 = if ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0) dm.dmDisplayFrequency else 0;
+    if (w >= 320 and h >= 200) {
+        gui_thunks.setDisplayModeOverride(w, h, hz);
+    }
+    return 0; // DISP_CHANGE_SUCCESSFUL
+}
+
+pub fn thunkChangeDisplaySettingsExA(
+    _: ?[*:0]const u8,
+    lp_dev_mode: ?*const DevModeA,
+    _: usize,
+    dw_flags: u32,
+    _: ?*anyopaque,
+) callconv(win64_cc) i32 {
+    return thunkChangeDisplaySettingsA(lp_dev_mode, dw_flags);
 }
 
 const EnumWndProc = *const fn (usize, isize) callconv(win64_cc) i32;
@@ -2858,6 +2931,10 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "EnumDisplayMonitors", @intFromPtr(&thunkEnumDisplayMonitors) },
         .{ "EnumDisplaySettingsA", @intFromPtr(&thunkEnumDisplaySettingsA) },
         .{ "EnumDisplaySettingsW", @intFromPtr(&thunkEnumDisplaySettingsW) },
+        .{ "ChangeDisplaySettingsA", @intFromPtr(&thunkChangeDisplaySettingsA) },
+        .{ "ChangeDisplaySettingsExA", @intFromPtr(&thunkChangeDisplaySettingsExA) },
+        .{ "ChangeDisplaySettingsW", @intFromPtr(&thunkChangeDisplaySettingsW) },
+        .{ "ChangeDisplaySettingsExW", @intFromPtr(&thunkChangeDisplaySettingsExW) },
         .{ "EnumThreadWindows", @intFromPtr(&thunkEnumThreadWindows) },
         .{ "EnumWindows", @intFromPtr(&thunkEnumWindows) },
         .{ "GetActiveWindow", @intFromPtr(&thunkGetActiveWindow) },

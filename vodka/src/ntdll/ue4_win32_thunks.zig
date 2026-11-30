@@ -451,6 +451,26 @@ pub fn thunkUnregisterHotKey(_: usize, _: i32) callconv(win64_cc) i32 {
 pub fn thunkSendInput(count: u32, _: ?*const anyopaque, _: i32) callconv(win64_cc) u32 {
     return count;
 }
+pub fn thunkGetDlgItemInt(_: usize, _: i32, translated_opt: ?*i32, _: i32) callconv(win64_cc) u32 {
+    if (translated_opt) |t| t.* = 0;
+    return 0;
+}
+pub fn thunkGetProcessIdOfThread(_: usize) callconv(win64_cc) u32 {
+    return os_thunks.thunkGetCurrentProcessId();
+}
+pub fn thunkGetSystemWindowsDirectoryW(buf_opt: ?[*]u16, size: u32) callconv(win64_cc) u32 {
+    const dir = "C:\\Windows";
+    if (buf_opt == null or size < dir.len + 1) return @intCast(dir.len + 1);
+    return @intCast(writeUtf16Ascii(buf_opt.?, size, dir));
+}
+pub fn thunkGetSystemWindowsDirectoryA(buf_opt: ?[*]u8, size: u32) callconv(win64_cc) u32 {
+    const dir = "C:\\Windows";
+    if (buf_opt == null or size < dir.len + 1) return @intCast(dir.len + 1);
+    const dst = buf_opt.?;
+    @memcpy(dst[0..dir.len], dir);
+    dst[dir.len] = 0;
+    return @intCast(dir.len);
+}
 
 // ============================================================================
 // KERNEL32.dll — File, Sync, Console, Process, Locale Thunks
@@ -1272,6 +1292,314 @@ pub fn thunkConvertSidToStringSidW(psid: ?*const anyopaque, out_str: ?*?[*:0]u16
     return 1;
 }
 
+pub fn thunkIsWow64Process(_: usize, out_wow64: ?*i32) callconv(win64_cc) i32 {
+    if (out_wow64) |o| o.* = 0;
+    return 1;
+}
+
+pub fn thunkHeapWalk(_: usize, _: ?*anyopaque) callconv(win64_cc) i32 {
+    os_thunks.thunkSetLastError(259); // ERROR_NO_MORE_ITEMS
+    return 0;
+}
+
+// ============================================================================
+// Futex-backed MSVCP140 C++11/14/17/20 Threading (_Mtx_*, _Cnd_*, _Thrd_*, _Xtime_*)
+// ============================================================================
+
+const THRD_SUCCESS: c_int = 0;
+const THRD_NOMEM: c_int = 1;
+const THRD_TIMEDOUT: c_int = 2;
+const THRD_BUSY: c_int = 3;
+const THRD_ERROR: c_int = 4;
+const MTX_RECURSIVE: c_int = 0x100;
+
+const MsvcpXtime = extern struct {
+    sec: i64,
+    nsec: i32,
+};
+
+// Fits inside MSVC's 80-byte _Mtx_internal_imp_t and supports constexpr zero-init.
+const MsvcpMtxImp = extern struct {
+    mtype: i32 = 0,
+    lock_state: u32 = 0,
+    owner_tid: u32 = 0,
+    count: u32 = 0,
+    magic: u32 = 0,
+    _pad: [3]u32 = .{ 0, 0, 0 },
+};
+
+// Fits inside MSVC's 72-byte _Cnd_internal_imp_t and supports zero-init.
+const MsvcpCndImp = extern struct {
+    seq: u32 = 0,
+    _pad: [3]u32 = .{ 0, 0, 0 },
+};
+
+fn msvcpFutexWait(addr: *const u32, expected: u32, timeout: ?*const linux.timespec) usize {
+    return linux.futex_4arg(
+        addr,
+        .{ .cmd = .WAIT, .private = true },
+        expected,
+        timeout,
+    );
+}
+
+fn msvcpFutexWake(addr: *const u32, count: u32) void {
+    _ = linux.futex_3arg(
+        addr,
+        .{ .cmd = .WAKE, .private = true },
+        count,
+    );
+}
+
+pub fn thunkMtxInitInSitu(raw: ?*anyopaque, mtype: c_int) callconv(win64_cc) void {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return));
+    m.* = .{
+        .mtype = mtype,
+        .lock_state = 0,
+        .owner_tid = 0,
+        .count = 0,
+        .magic = 0x564D5458,
+    };
+}
+
+pub fn thunkMtxInit(out_mtx: ?*?*anyopaque, mtype: c_int) callconv(win64_cc) c_int {
+    const out = out_mtx orelse return THRD_ERROR;
+    const mem = std.c.malloc(@sizeOf(MsvcpMtxImp)) orelse {
+        out.* = null;
+        return THRD_NOMEM;
+    };
+    thunkMtxInitInSitu(mem, mtype);
+    out.* = mem;
+    return THRD_SUCCESS;
+}
+
+pub fn thunkMtxDestroyInSitu(raw: ?*anyopaque) callconv(win64_cc) void {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return));
+    m.* = .{};
+}
+
+pub fn thunkMtxDestroy(raw: ?*anyopaque) callconv(win64_cc) void {
+    const p = raw orelse return;
+    thunkMtxDestroyInSitu(p);
+    std.c.free(p);
+}
+
+fn mtxAcquire(m: *MsvcpMtxImp, try_only: bool) c_int {
+    const tid = os_thunks.thunkGetCurrentThreadId();
+    const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
+    const lock_ptr: *std.atomic.Value(u32) = @ptrCast(&m.lock_state);
+
+    if (owner_ptr.load(.acquire) == tid) {
+        if ((m.mtype & MTX_RECURSIVE) != 0) {
+            m.count += 1;
+            return THRD_SUCCESS;
+        }
+        return THRD_BUSY;
+    }
+
+    if (lock_ptr.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+        owner_ptr.store(tid, .release);
+        m.count = 1;
+        return THRD_SUCCESS;
+    }
+    if (try_only) return THRD_BUSY;
+
+    while (true) {
+        if (lock_ptr.swap(2, .acquire) == 0) break;
+        _ = msvcpFutexWait(&m.lock_state, 2, null);
+    }
+    owner_ptr.store(tid, .release);
+    m.count = 1;
+    return THRD_SUCCESS;
+}
+
+pub fn thunkMtxLock(raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return THRD_ERROR));
+    return mtxAcquire(m, false);
+}
+
+pub fn thunkMtxTrylock(raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return THRD_ERROR));
+    return mtxAcquire(m, true);
+}
+
+pub fn thunkMtxTimedlock(raw: ?*anyopaque, xt: ?*const MsvcpXtime) callconv(win64_cc) c_int {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return THRD_ERROR));
+    if (mtxAcquire(m, true) == THRD_SUCCESS) return THRD_SUCCESS;
+    const target = xt orelse return THRD_TIMEDOUT;
+    const tid = os_thunks.thunkGetCurrentThreadId();
+    const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
+    const lock_ptr: *std.atomic.Value(u32) = @ptrCast(&m.lock_state);
+    while (true) {
+        var now: linux.timespec = undefined;
+        _ = linux.clock_gettime(.REALTIME, &now);
+        const now_ns: i128 = @as(i128, now.sec) * 1_000_000_000 + now.nsec;
+        const tgt_ns: i128 = @as(i128, target.sec) * 1_000_000_000 + target.nsec;
+        if (tgt_ns <= now_ns) return THRD_TIMEDOUT;
+        const diff_ns: u64 = @intCast(@min(tgt_ns - now_ns, std.math.maxInt(i64)));
+        const ts = linux.timespec{
+            .sec = @intCast(diff_ns / 1_000_000_000),
+            .nsec = @intCast(diff_ns % 1_000_000_000),
+        };
+        if (lock_ptr.swap(2, .acquire) == 0) {
+            owner_ptr.store(tid, .release);
+            m.count = 1;
+            return THRD_SUCCESS;
+        }
+        const rc = msvcpFutexWait(&m.lock_state, 2, &ts);
+        if (linux.errno(rc) == .TIMEDOUT) return THRD_TIMEDOUT;
+    }
+}
+
+pub fn thunkMtxUnlock(raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return THRD_ERROR));
+    if (m.count == 0) return THRD_SUCCESS;
+    m.count -= 1;
+    if (m.count > 0) return THRD_SUCCESS;
+    const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
+    const lock_ptr: *std.atomic.Value(u32) = @ptrCast(&m.lock_state);
+    owner_ptr.store(0, .release);
+    if (lock_ptr.swap(0, .release) == 2) {
+        msvcpFutexWake(&m.lock_state, 1);
+    }
+    return THRD_SUCCESS;
+}
+
+pub fn thunkMtxCurrentOwns(raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return 0));
+    const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
+    return if (owner_ptr.load(.acquire) == os_thunks.thunkGetCurrentThreadId()) 1 else 0;
+}
+
+pub fn thunkMtxClearOwner(raw: ?*anyopaque) callconv(win64_cc) void {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return));
+    const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
+    owner_ptr.store(0, .release);
+    m.count = 0;
+}
+
+pub fn thunkMtxResetOwner(raw: ?*anyopaque) callconv(win64_cc) void {
+    const m: *MsvcpMtxImp = @ptrCast(@alignCast(raw orelse return));
+    const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
+    owner_ptr.store(os_thunks.thunkGetCurrentThreadId(), .release);
+    if (m.count == 0) m.count = 1;
+}
+
+pub fn thunkCndInitInSitu(raw: ?*anyopaque) callconv(win64_cc) void {
+    const c: *MsvcpCndImp = @ptrCast(@alignCast(raw orelse return));
+    c.* = .{};
+}
+
+pub fn thunkCndInit(out_cnd: ?*?*anyopaque) callconv(win64_cc) c_int {
+    const out = out_cnd orelse return THRD_ERROR;
+    const mem = std.c.malloc(@sizeOf(MsvcpCndImp)) orelse {
+        out.* = null;
+        return THRD_NOMEM;
+    };
+    thunkCndInitInSitu(mem);
+    out.* = mem;
+    return THRD_SUCCESS;
+}
+
+pub fn thunkCndDestroyInSitu(_: ?*anyopaque) callconv(win64_cc) void {}
+
+pub fn thunkCndDestroy(raw: ?*anyopaque) callconv(win64_cc) void {
+    if (raw) |p| std.c.free(p);
+}
+
+pub fn thunkCndSignal(raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const c: *MsvcpCndImp = @ptrCast(@alignCast(raw orelse return THRD_ERROR));
+    const seq_ptr: *std.atomic.Value(u32) = @ptrCast(&c.seq);
+    _ = seq_ptr.fetchAdd(1, .release);
+    msvcpFutexWake(&c.seq, 1);
+    return THRD_SUCCESS;
+}
+
+pub fn thunkCndBroadcast(raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const c: *MsvcpCndImp = @ptrCast(@alignCast(raw orelse return THRD_ERROR));
+    const seq_ptr: *std.atomic.Value(u32) = @ptrCast(&c.seq);
+    _ = seq_ptr.fetchAdd(1, .release);
+    msvcpFutexWake(&c.seq, std.math.maxInt(i32));
+    return THRD_SUCCESS;
+}
+
+pub fn thunkCndWait(cnd_raw: ?*anyopaque, mtx_raw: ?*anyopaque) callconv(win64_cc) c_int {
+    const c: *MsvcpCndImp = @ptrCast(@alignCast(cnd_raw orelse return THRD_ERROR));
+    const seq_ptr: *std.atomic.Value(u32) = @ptrCast(&c.seq);
+    const snap = seq_ptr.load(.acquire);
+    _ = thunkMtxUnlock(mtx_raw);
+    _ = msvcpFutexWait(&c.seq, snap, null);
+    return thunkMtxLock(mtx_raw);
+}
+
+pub fn thunkCndTimedwait(cnd_raw: ?*anyopaque, mtx_raw: ?*anyopaque, xt: ?*const MsvcpXtime) callconv(win64_cc) c_int {
+    const c: *MsvcpCndImp = @ptrCast(@alignCast(cnd_raw orelse return THRD_ERROR));
+    const target = xt orelse return thunkCndWait(cnd_raw, mtx_raw);
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &now);
+    const now_ns: i128 = @as(i128, now.sec) * 1_000_000_000 + now.nsec;
+    const tgt_ns: i128 = @as(i128, target.sec) * 1_000_000_000 + target.nsec;
+    if (tgt_ns <= now_ns) return THRD_TIMEDOUT;
+    const diff_ns: u64 = @intCast(@min(tgt_ns - now_ns, std.math.maxInt(i64)));
+    const ts = linux.timespec{
+        .sec = @intCast(diff_ns / 1_000_000_000),
+        .nsec = @intCast(diff_ns % 1_000_000_000),
+    };
+    const seq_ptr: *std.atomic.Value(u32) = @ptrCast(&c.seq);
+    const snap = seq_ptr.load(.acquire);
+    _ = thunkMtxUnlock(mtx_raw);
+    const rc = msvcpFutexWait(&c.seq, snap, &ts);
+    _ = thunkMtxLock(mtx_raw);
+    return if (linux.errno(rc) == .TIMEDOUT) THRD_TIMEDOUT else THRD_SUCCESS;
+}
+
+pub fn thunkCndRegisterAtThreadExit(_: ?*anyopaque, _: ?*anyopaque, _: ?*c_int) callconv(win64_cc) void {}
+pub fn thunkCndUnregisterAtThreadExit(_: ?*anyopaque) callconv(win64_cc) void {}
+pub fn thunkCndDoBroadcastAtThreadExit() callconv(win64_cc) void {}
+
+pub fn thunkThrdId() callconv(win64_cc) u32 {
+    return os_thunks.thunkGetCurrentThreadId();
+}
+
+pub fn thunkThrdHardwareConcurrency() callconv(win64_cc) u32 {
+    return 16;
+}
+
+pub fn thunkThrdSleep(xt: ?*const MsvcpXtime) callconv(win64_cc) void {
+    const target = xt orelse return;
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &now);
+    const now_ns: i128 = @as(i128, now.sec) * 1_000_000_000 + now.nsec;
+    const tgt_ns: i128 = @as(i128, target.sec) * 1_000_000_000 + target.nsec;
+    if (tgt_ns <= now_ns) return;
+    const diff_ns: u64 = @intCast(@min(tgt_ns - now_ns, std.math.maxInt(i64)));
+    const req = linux.timespec{
+        .sec = @intCast(diff_ns / 1_000_000_000),
+        .nsec = @intCast(diff_ns % 1_000_000_000),
+    };
+    _ = linux.nanosleep(&req, null);
+}
+
+pub fn thunkThrdYield() callconv(win64_cc) void {
+    _ = linux.sched_yield();
+}
+
+pub fn thunkXtimeGetTicks() callconv(win64_cc) i64 {
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &now);
+    return @as(i64, now.sec) * 10_000_000 + @divTrunc(@as(i64, now.nsec), 100);
+}
+
+pub fn thunkQueryPerfCounter() callconv(win64_cc) i64 {
+    var now: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &now);
+    return @as(i64, now.sec) * 1_000_000_000 + @as(i64, now.nsec);
+}
+
+pub fn thunkQueryPerfFrequency() callconv(win64_cc) i64 {
+    return 1_000_000_000;
+}
+
 pub fn thunkGetQueuedCompletionStatusEx(
     _: usize,
     _: ?*anyopaque,
@@ -1816,10 +2144,11 @@ fn thunkLdapUnavailable() callconv(win64_cc) u32 {
 
 const Entry = struct { name: []const u8, addr: usize };
 
-fn buildTable() [274]Entry {
+fn buildTable() [309]Entry {
     return .{
         // USER32.dll
         .{ .name = "wsprintfW", .addr = @intFromPtr(&thunkWsprintfW) },
+        .{ .name = "GetDlgItemInt", .addr = @intFromPtr(&thunkGetDlgItemInt) },
         .{ .name = "EnumDisplayDevicesW", .addr = @intFromPtr(&thunkEnumDisplayDevicesW) },
         .{ .name = "GetSystemMenu", .addr = @intFromPtr(&thunkGetSystemMenu) },
         .{ .name = "EnableMenuItem", .addr = @intFromPtr(&thunkEnableMenuItem) },
@@ -2091,6 +2420,37 @@ fn buildTable() [274]Entry {
         .{ .name = "VirtualProtectEx", .addr = @intFromPtr(&thunkVirtualProtectEx) },
         .{ .name = "ConvertSidToStringSidA", .addr = @intFromPtr(&thunkConvertSidToStringSidA) },
         .{ .name = "ConvertSidToStringSidW", .addr = @intFromPtr(&thunkConvertSidToStringSidW) },
+        .{ .name = "IsWow64Process", .addr = @intFromPtr(&thunkIsWow64Process) },
+        .{ .name = "HeapWalk", .addr = @intFromPtr(&thunkHeapWalk) },
+        .{ .name = "_Mtx_init", .addr = @intFromPtr(&thunkMtxInit) },
+        .{ .name = "_Mtx_init_in_situ", .addr = @intFromPtr(&thunkMtxInitInSitu) },
+        .{ .name = "_Mtx_destroy", .addr = @intFromPtr(&thunkMtxDestroy) },
+        .{ .name = "_Mtx_destroy_in_situ", .addr = @intFromPtr(&thunkMtxDestroyInSitu) },
+        .{ .name = "_Mtx_lock", .addr = @intFromPtr(&thunkMtxLock) },
+        .{ .name = "_Mtx_trylock", .addr = @intFromPtr(&thunkMtxTrylock) },
+        .{ .name = "_Mtx_timedlock", .addr = @intFromPtr(&thunkMtxTimedlock) },
+        .{ .name = "_Mtx_unlock", .addr = @intFromPtr(&thunkMtxUnlock) },
+        .{ .name = "_Mtx_current_owns", .addr = @intFromPtr(&thunkMtxCurrentOwns) },
+        .{ .name = "_Mtx_clear_owner", .addr = @intFromPtr(&thunkMtxClearOwner) },
+        .{ .name = "_Mtx_reset_owner", .addr = @intFromPtr(&thunkMtxResetOwner) },
+        .{ .name = "_Cnd_init", .addr = @intFromPtr(&thunkCndInit) },
+        .{ .name = "_Cnd_init_in_situ", .addr = @intFromPtr(&thunkCndInitInSitu) },
+        .{ .name = "_Cnd_destroy", .addr = @intFromPtr(&thunkCndDestroy) },
+        .{ .name = "_Cnd_destroy_in_situ", .addr = @intFromPtr(&thunkCndDestroyInSitu) },
+        .{ .name = "_Cnd_wait", .addr = @intFromPtr(&thunkCndWait) },
+        .{ .name = "_Cnd_timedwait", .addr = @intFromPtr(&thunkCndTimedwait) },
+        .{ .name = "_Cnd_signal", .addr = @intFromPtr(&thunkCndSignal) },
+        .{ .name = "_Cnd_broadcast", .addr = @intFromPtr(&thunkCndBroadcast) },
+        .{ .name = "_Cnd_register_at_thread_exit", .addr = @intFromPtr(&thunkCndRegisterAtThreadExit) },
+        .{ .name = "_Cnd_unregister_at_thread_exit", .addr = @intFromPtr(&thunkCndUnregisterAtThreadExit) },
+        .{ .name = "_Cnd_do_broadcast_at_thread_exit", .addr = @intFromPtr(&thunkCndDoBroadcastAtThreadExit) },
+        .{ .name = "_Thrd_id", .addr = @intFromPtr(&thunkThrdId) },
+        .{ .name = "_Thrd_hardware_concurrency", .addr = @intFromPtr(&thunkThrdHardwareConcurrency) },
+        .{ .name = "_Thrd_sleep", .addr = @intFromPtr(&thunkThrdSleep) },
+        .{ .name = "_Thrd_yield", .addr = @intFromPtr(&thunkThrdYield) },
+        .{ .name = "_Xtime_get_ticks", .addr = @intFromPtr(&thunkXtimeGetTicks) },
+        .{ .name = "_Query_perf_counter", .addr = @intFromPtr(&thunkQueryPerfCounter) },
+        .{ .name = "_Query_perf_frequency", .addr = @intFromPtr(&thunkQueryPerfFrequency) },
         .{ .name = "GetQueuedCompletionStatusEx", .addr = @intFromPtr(&thunkGetQueuedCompletionStatusEx) },
         .{ .name = "lstrlenW", .addr = @intFromPtr(&thunkLstrlenW) },
         .{ .name = "AvSetMmThreadCharacteristicsA", .addr = @intFromPtr(&thunkAvSetMmThreadCharacteristicsA) },
@@ -2109,6 +2469,9 @@ fn buildTable() [274]Entry {
         .{ .name = "__telemetry_main_return_trigger", .addr = @intFromPtr(&thunkTelemetryNoop) },
         .{ .name = "SearchPathW", .addr = @intFromPtr(&thunkSearchPathW) },
         .{ .name = "SearchPathA", .addr = @intFromPtr(&thunkSearchPathA) },
+        .{ .name = "GetProcessIdOfThread", .addr = @intFromPtr(&thunkGetProcessIdOfThread) },
+        .{ .name = "GetSystemWindowsDirectoryW", .addr = @intFromPtr(&thunkGetSystemWindowsDirectoryW) },
+        .{ .name = "GetSystemWindowsDirectoryA", .addr = @intFromPtr(&thunkGetSystemWindowsDirectoryA) },
     };
 }
 

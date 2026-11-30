@@ -20,6 +20,8 @@ const RTLD_GLOBAL: c_int = 0x100;
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn open(pathname: [*:0]const u8, flags: c_int) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
@@ -60,6 +62,7 @@ const WlProxyMarshalU32Fn = *const fn (?*anyopaque, u32, u32) callconv(.c) void;
 const WlProxyMarshalPtrFn = *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) void;
 const WlProxyMarshalStrFn = *const fn (?*anyopaque, u32, [*:0]const u8) callconv(.c) void;
 const WlProxyMarshalI32x2Fn = *const fn (?*anyopaque, u32, i32, i32) callconv(.c) void;
+const WlProxyMarshalSetCursorFn = *const fn (?*anyopaque, u32, u32, ?*anyopaque, i32, i32) callconv(.c) void;
 
 const WlMessage = extern struct {
     name: [*:0]const u8,
@@ -258,11 +261,21 @@ const XSetWindowAttributes = extern struct {
 
 const XEventBuf = [24]u64;
 
+const XColor = extern struct {
+    pixel: u64 = 0,
+    red: u16 = 0,
+    green: u16 = 0,
+    blue: u16 = 0,
+    flags: u8 = 0,
+    pad: u8 = 0,
+};
+
 comptime {
     if (@sizeOf(XSetWindowAttributes) != 112) @compileError("XSetWindowAttributes must be 112 bytes on LP64");
     if (@offsetOf(XSetWindowAttributes, "event_mask") != 72) @compileError("XSetWindowAttributes.event_mask must be at offset 72");
     if (@offsetOf(XSetWindowAttributes, "override_redirect") != 88) @compileError("XSetWindowAttributes.override_redirect must be at offset 88");
     if (@sizeOf(XEventBuf) != 192) @compileError("XEventBuf must be 192 bytes");
+    if (@sizeOf(XColor) != 16) @compileError("XColor must be 16 bytes on LP64");
 }
 
 const X11_EVENT_MASK: c_long = 0x22807F; // KeyPress|KeyRelease|ButtonPress|ButtonRelease|EnterWindow|LeaveWindow|PointerMotion|Exposure|StructureNotify|FocusChange
@@ -285,6 +298,13 @@ const XSendEventFn = *const fn (*anyopaque, u64, c_int, c_long, *XEventBuf) call
 const XFlushFn = *const fn (*anyopaque) callconv(.c) c_int;
 const XPendingFn = *const fn (*anyopaque) callconv(.c) c_int;
 const XNextEventFn = *const fn (*anyopaque, *XEventBuf) callconv(.c) c_int;
+const XCreateBitmapFromDataFn = *const fn (*anyopaque, u64, [*]const u8, c_uint, c_uint) callconv(.c) u64;
+const XCreatePixmapCursorFn = *const fn (*anyopaque, u64, u64, *const XColor, *const XColor, c_uint, c_uint) callconv(.c) u64;
+const XDefineCursorFn = *const fn (*anyopaque, u64, u64) callconv(.c) c_int;
+const XUndefineCursorFn = *const fn (*anyopaque, u64) callconv(.c) c_int;
+const XFreePixmapFn = *const fn (*anyopaque, u64) callconv(.c) c_int;
+const XGetAtomNameFn = *const fn (*anyopaque, u64) callconv(.c) ?[*:0]u8;
+const XFreeFn = *const fn (*anyopaque) callconv(.c) c_int;
 
 const XRRMonitorInfo = extern struct {
     name: u64,
@@ -312,6 +332,8 @@ const X11ClientState = struct {
     display: ?*anyopaque = null,
     screen: c_int = 0,
     root: u64 = 0,
+    primary_x: i32 = 0,
+    primary_y: i32 = 0,
     primary_width: u32 = 1920,
     primary_height: u32 = 1080,
     primary_refresh_hz: u32 = 0,
@@ -331,6 +353,12 @@ const X11ClientState = struct {
     fn_flush: ?XFlushFn = null,
     fn_pending: ?XPendingFn = null,
     fn_next_event: ?XNextEventFn = null,
+    fn_create_bitmap_from_data: ?XCreateBitmapFromDataFn = null,
+    fn_create_pixmap_cursor: ?XCreatePixmapCursorFn = null,
+    fn_define_cursor: ?XDefineCursorFn = null,
+    fn_undefine_cursor: ?XUndefineCursorFn = null,
+    fn_free_pixmap: ?XFreePixmapFn = null,
+    blank_cursor: u64 = 0,
 };
 
 var g_x11 = X11ClientState{};
@@ -346,6 +374,7 @@ const WlClientState = struct {
     seat: ?*anyopaque = null,
     pointer: ?*anyopaque = null,
     keyboard: ?*anyopaque = null,
+    pointer_enter_serial: u32 = 0,
     fn_roundtrip: ?WlDisplayRoundtripFn = null,
     fn_dispatch_pending: ?WlDisplayDispatchPendingFn = null,
     fn_flush: ?WlDisplayFlushFn = null,
@@ -363,6 +392,7 @@ const WlClientState = struct {
     fn_marshal_ptr: ?WlProxyMarshalPtrFn = null,
     fn_marshal_str: ?WlProxyMarshalStrFn = null,
     fn_marshal_i32x2: ?WlProxyMarshalI32x2Fn = null,
+    fn_marshal_set_cursor: ?WlProxyMarshalSetCursorFn = null,
     iface_registry: ?*const anyopaque = null,
     iface_compositor: ?*const anyopaque = null,
     iface_surface: ?*const anyopaque = null,
@@ -502,14 +532,106 @@ fn cursorScreenPos(hwnd: usize) Point {
     return .{ .x = g_cursor_x, .y = g_cursor_y };
 }
 
+var g_app_active: bool = true;
+var g_cursor_show_count: i32 = 0;
+
+fn isCursorVisible() bool {
+    return game_fixes.onCursorVisibility(g_cursor_show_count >= 0 and g_current_cursor != 0);
+}
+
+fn ensureX11BlankCursor() u64 {
+    if (g_x11.blank_cursor != 0) return g_x11.blank_cursor;
+    const disp = g_x11.display orelse return 0;
+    const create_bmp = g_x11.fn_create_bitmap_from_data orelse return 0;
+    const create_cur = g_x11.fn_create_pixmap_cursor orelse return 0;
+    const zero_bits = [_]u8{0};
+    const pix = create_bmp(disp, g_x11.root, &zero_bits, 1, 1);
+    if (pix == 0) return 0;
+    const black = XColor{};
+    g_x11.blank_cursor = create_cur(disp, pix, pix, &black, &black, 0, 0);
+    if (g_x11.fn_free_pixmap) |fp| _ = fp(disp, pix);
+    return g_x11.blank_cursor;
+}
+
+fn applyCursorVisibilityToX11Window(win: u64) void {
+    if (win == 0 or !g_x11.available) return;
+    const disp = g_x11.display orelse return;
+    if (isCursorVisible()) {
+        if (g_x11.fn_undefine_cursor) |uc| _ = uc(disp, win);
+    } else {
+        const blank = ensureX11BlankCursor();
+        if (blank != 0) {
+            if (g_x11.fn_define_cursor) |dc| _ = dc(disp, win, blank);
+        }
+    }
+}
+
+fn applyCursorVisibility() void {
+    if (g_x11.available) {
+        if (g_x11.display) |disp| {
+            var touched = false;
+            for (&g_windows) |*rec| {
+                if (rec.hwnd != 0 and rec.x11_window != 0) {
+                    applyCursorVisibilityToX11Window(rec.x11_window);
+                    touched = true;
+                }
+            }
+            if (touched) {
+                if (g_x11.fn_flush) |fl| _ = fl(disp);
+            }
+        }
+    }
+    if (g_wl_client.available and !isCursorVisible()) {
+        if (g_wl_client.pointer) |ptr| {
+            if (g_wl_client.pointer_enter_serial != 0) {
+                if (g_wl_client.fn_marshal_set_cursor) |sc| {
+                    sc(ptr, 0, g_wl_client.pointer_enter_serial, null, 0, 0);
+                    if (g_wl_client.display) |d| {
+                        if (g_wl_client.fn_flush) |fl| _ = fl(d);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn activateWindow(hwnd: usize) void {
     if (hwnd == 0) return;
     g_foreground_hwnd = hwnd;
     g_focus_hwnd = hwnd;
     g_pointer_hwnd = hwnd;
+    g_app_active = true;
     _ = thunkPostMessageW(hwnd, 0x001C, 1, 0); // WM_ACTIVATEAPP (TRUE)
     _ = thunkPostMessageW(hwnd, 0x0006, 1, 0); // WM_ACTIVATE (WA_ACTIVE)
     _ = thunkPostMessageW(hwnd, 0x0007, 0, 0); // WM_SETFOCUS
+}
+
+fn deactivateWindow(hwnd: usize) void {
+    if (hwnd == 0) return;
+    g_app_active = false;
+    if (g_foreground_hwnd == hwnd) g_foreground_hwnd = 0;
+    if (g_focus_hwnd == hwnd) g_focus_hwnd = 0;
+    _ = thunkPostMessageW(hwnd, 0x0006, 0, 0); // WM_ACTIVATE (WA_INACTIVE)
+    _ = thunkPostMessageW(hwnd, 0x0008, 0, 0); // WM_KILLFOCUS
+    _ = thunkPostMessageW(hwnd, 0x001C, 0, 0); // WM_ACTIVATEAPP (FALSE)
+}
+
+fn findBestActiveHwnd() usize {
+    if (g_foreground_hwnd != 0) {
+        if (findWin(g_foreground_hwnd)) |rec| {
+            if (rec.x11_window != 0 or rec.wl_client_surface != null or rec.wndproc != 0) return rec.hwnd;
+        }
+    }
+    for (&g_windows) |*rec| {
+        if (rec.hwnd != 0 and (rec.x11_window != 0 or rec.wl_client_surface != null)) return rec.hwnd;
+    }
+    for (&g_windows) |*rec| {
+        if (rec.hwnd != 0 and rec.wndproc != 0) return rec.hwnd;
+    }
+    for (&g_windows) |*rec| {
+        if (rec.hwnd != 0) return rec.hwnd;
+    }
+    return 0;
 }
 
 fn findHwndByWlSurface(surf: ?*anyopaque) usize {
@@ -518,11 +640,7 @@ fn findHwndByWlSurface(surf: ?*anyopaque) usize {
             if (rec.hwnd != 0 and rec.wl_client_surface == s) return rec.hwnd;
         }
     }
-    if (g_foreground_hwnd != 0 and findWin(g_foreground_hwnd) != null) return g_foreground_hwnd;
-    for (&g_windows) |*rec| {
-        if (rec.hwnd != 0) return rec.hwnd;
-    }
-    return 0;
+    return findBestActiveHwnd();
 }
 
 fn findHwndByX11Window(win: u64) usize {
@@ -531,11 +649,7 @@ fn findHwndByX11Window(win: u64) usize {
             if (rec.hwnd != 0 and rec.x11_window == win) return rec.hwnd;
         }
     }
-    if (g_foreground_hwnd != 0 and findWin(g_foreground_hwnd) != null) return g_foreground_hwnd;
-    for (&g_windows) |*rec| {
-        if (rec.hwnd != 0) return rec.hwnd;
-    }
-    return 0;
+    return findBestActiveHwnd();
 }
 
 fn mapX11PointerCoords(hwnd: usize, raw_x: i32, raw_y: i32) Point {
@@ -883,7 +997,9 @@ pub fn thunkGetRawInputDeviceInfoA(hdev: usize, ui_cmd: u32, p_data: ?*anyopaque
     return thunkGetRawInputDeviceInfoW(hdev, ui_cmd, p_data, pcb_size);
 }
 
-fn wlPtrEnterCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque, sx: i32, sy: i32) callconv(.c) void {
+fn wlPtrEnterCb(_: ?*anyopaque, _: ?*anyopaque, serial: u32, surf: ?*anyopaque, sx: i32, sy: i32) callconv(.c) void {
+    g_wl_client.pointer_enter_serial = serial;
+    if (!isCursorVisible()) applyCursorVisibility();
     const hwnd = findHwndByWlSurface(surf);
     g_pointer_hwnd = hwnd;
     const pt = mapWaylandPointerCoords(hwnd, sx, sy);
@@ -891,7 +1007,7 @@ fn wlPtrEnterCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque, sx: i
     g_cursor_y = pt.y;
     inputTrace("vodka-in: wlPtrEnter hwnd=0x{x} raw=({d},{d}) mapped=({d},{d})\n", .{ hwnd, sx >> 8, sy >> 8, pt.x, pt.y });
     if (hwnd != 0) {
-        if (g_foreground_hwnd != hwnd) activateWindow(hwnd);
+        if (!g_app_active or g_foreground_hwnd != hwnd) activateWindow(hwnd);
         _ = thunkPostMessageW(hwnd, 0x0020, hwnd, @intCast((@as(usize, 0x0200) << 16) | 1)); // WM_SETCURSOR (HTCLIENT)
         _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
         if (g_mouse_in_pointer) {
@@ -989,10 +1105,15 @@ fn wlPtrButtonCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, btn: u32, state
     if (down) g_key_pressed_since[vk] = 1;
     if (down) g_mouse_buttons_mask |= mk else g_mouse_buttons_mask &= ~mk;
     if (hwnd != 0) {
-        if (down and g_foreground_hwnd != hwnd) {
+        if (down and (!g_app_active or g_foreground_hwnd != hwnd)) {
             activateWindow(hwnd);
         }
-        _ = thunkPostMessageW(hwnd, msg, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
+        var wp = g_mouse_buttons_mask;
+        if ((g_key_state[0x10] & 0x80) != 0) wp |= 0x0004; // MK_SHIFT
+        if ((g_key_state[0x11] & 0x80) != 0) wp |= 0x0008; // MK_CONTROL
+        if (btn == 0x113) wp |= (@as(usize, 1) << 16); // XBUTTON1
+        if (btn == 0x114) wp |= (@as(usize, 2) << 16); // XBUTTON2
+        _ = thunkPostMessageW(hwnd, msg, wp, packClientCoords(g_cursor_x, g_cursor_y));
         if (g_mouse_in_pointer) {
             const pflags = pointerMsgFlags();
             g_pointer_frame_id +%= 1;
@@ -1056,14 +1177,12 @@ fn wlKbdEnterCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque, _: ?*
 fn wlKbdLeaveCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, surf: ?*anyopaque) callconv(.c) void {
     const hwnd = findHwndByWlSurface(surf);
     if (hwnd != 0) {
-        _ = thunkPostMessageW(hwnd, 0x0008, 0, 0); // WM_KILLFOCUS
-        _ = thunkPostMessageW(hwnd, 0x001C, 0, 0); // WM_ACTIVATEAPP (FALSE)
+        deactivateWindow(hwnd);
     }
 }
-fn wlKbdKeyCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, keycode: u32, state: u32) callconv(.c) void {
+fn dispatchKeyEvent(target_hwnd: usize, keycode: u32, down: bool) void {
     const vk = evdevKeyToWinVk(keycode);
     if (vk == 0) return;
-    const down = (state != 0);
     const ps2 = evdevKeyToPs2(keycode);
     g_key_state[vk] = if (down) 0x80 else 0x00;
     if (down) g_key_pressed_since[vk] = 1;
@@ -1078,8 +1197,11 @@ fn wlKbdKeyCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, keycode: u32, stat
         else => {},
     }
     if (vk == 0x10) g_shift_down = down;
-    const hwnd = findHwndByWlSurface(null);
+    const hwnd = if (target_hwnd != 0) target_hwnd else findBestActiveHwnd();
     if (hwnd != 0) {
+        if (down and (!g_app_active or g_foreground_hwnd != hwnd)) {
+            activateWindow(hwnd);
+        }
         const ext_bit: usize = if (ps2.extended) 0x01000000 else 0;
         const up_bits: usize = if (!down) 0xC0000000 else 0;
         const lparam: isize = @intCast((@as(usize, ps2.make & 0xFF) << 16) | 1 | ext_bit | up_bits);
@@ -1095,6 +1217,9 @@ fn wlKbdKeyCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, keycode: u32, stat
             if (ch != 0) _ = thunkPostMessageW(hwnd, 0x0102, ch, lparam); // WM_CHAR
         }
     }
+}
+fn wlKbdKeyCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32, keycode: u32, state: u32) callconv(.c) void {
+    dispatchKeyEvent(findHwndByWlSurface(null), keycode, state != 0);
 }
 fn wlKbdModifiersCb(_: ?*anyopaque, _: ?*anyopaque, _: u32, mods_dep: u32, _: u32, _: u32, _: u32) callconv(.c) void {
     g_shift_down = (mods_dep & 1) != 0;
@@ -1185,7 +1310,7 @@ fn wlOutputGeometryCb(_: ?*anyopaque, _: ?*anyopaque, _: i32, _: i32, _: i32, _:
 fn wlOutputModeCb(_: ?*anyopaque, _: ?*anyopaque, flags: u32, width: i32, height: i32, refresh_mhz: i32) callconv(.c) void {
     // WL_OUTPUT_MODE_CURRENT = 0x1
     if ((flags & 1) == 0 or width <= 0 or height <= 0) return;
-    const hz: u32 = if (refresh_mhz > 0) @max((@as(u32, @intCast(refresh_mhz)) + 500) / 1000, 60) else 60;
+    const hz: u32 = if (refresh_mhz > 0) @max((@as(u32, @intCast(refresh_mhz)) + 500) / 1000, 24) else 60;
     if (hz > g_wl_client.primary_refresh_hz or g_wl_client.primary_refresh_hz == 0) {
         g_wl_client.primary_refresh_hz = hz;
         g_wl_client.primary_width = @intCast(width);
@@ -1206,7 +1331,7 @@ fn parseEnvRefreshHz() ?u32 {
     const raw = getenv("VODKA_REFRESH_RATE") orelse getenv("PISCO_REFRESH_RATE") orelse return null;
     const s = std.mem.span(raw);
     const v = std.fmt.parseInt(u32, s, 10) catch return null;
-    if (v >= 30 and v <= 1000) return v;
+    if (v >= 24) return v;
     return null;
 }
 
@@ -1239,6 +1364,38 @@ fn xevReadU64(ev: *const XEventBuf, off: usize) u64 {
 fn xevReadI64(ev: *const XEventBuf, off: usize) i64 {
     const b = std.mem.asBytes(ev);
     return std.mem.readInt(i64, b[off..][0..8], builtin.cpu.arch.endian());
+}
+
+fn parseDrmModeLine(line: []const u8) ?DisplaySize {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    const x_idx = std.mem.indexOfScalar(u8, trimmed, 'x') orelse return null;
+    const w_str = trimmed[0..x_idx];
+    var h_end: usize = x_idx + 1;
+    while (h_end < trimmed.len and std.ascii.isDigit(trimmed[h_end])) : (h_end += 1) {}
+    if (h_end == x_idx + 1) return null;
+    const w = std.fmt.parseInt(u32, w_str, 10) catch return null;
+    const h = std.fmt.parseInt(u32, trimmed[x_idx + 1 .. h_end], 10) catch return null;
+    if (w >= 640 and h >= 480) return .{ .w = w, .h = h };
+    return null;
+}
+
+fn queryDrmConnectorNativeMode(conn_name: []const u8) ?DisplaySize {
+    if (conn_name.len == 0 or conn_name.len > 48) return null;
+    var path_buf: [128]u8 = undefined;
+    var read_buf: [64]u8 = undefined;
+    for (0..8) |card_idx| {
+        const path = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/sys/class/drm/card{d}-{s}/modes", .{ card_idx, conn_name }) catch continue;
+        path_buf[path.len] = 0;
+        const fd = open(@ptrCast(&path_buf), 0); // O_RDONLY
+        if (fd < 0) continue;
+        defer _ = close(fd);
+        const n_raw = read(fd, &read_buf, read_buf.len);
+        if (n_raw <= 0) continue;
+        const n: usize = @intCast(n_raw);
+        const nl = std.mem.indexOfScalar(u8, read_buf[0..n], '\n') orelse n;
+        if (parseDrmModeLine(read_buf[0..nl])) |mode| return mode;
+    }
+    return null;
 }
 
 fn ensureX11Connected() bool {
@@ -1291,13 +1448,22 @@ fn ensureX11Connected() bool {
     g_x11.fn_flush = flush_fn;
     g_x11.fn_pending = pending_fn;
     g_x11.fn_next_event = next_ev_fn;
+    g_x11.fn_create_bitmap_from_data = x11Sym(h, XCreateBitmapFromDataFn, "XCreateBitmapFromData");
+    g_x11.fn_create_pixmap_cursor = x11Sym(h, XCreatePixmapCursorFn, "XCreatePixmapCursor");
+    g_x11.fn_define_cursor = x11Sym(h, XDefineCursorFn, "XDefineCursor");
+    g_x11.fn_undefine_cursor = x11Sym(h, XUndefineCursorFn, "XUndefineCursor");
+    g_x11.fn_free_pixmap = x11Sym(h, XFreePixmapFn, "XFreePixmap");
 
     // Query primary monitor dimensions & refresh rate via libXrandr when available.
     // On multi-monitor X11/XWayland desktops DisplayWidth returns the combined bounding box
-    // (e.g. 7104x2160), so XRRGetMonitors gives the real primary output geometry (e.g. 3840x2160).
+    // (e.g. 7104x2160), and XWayland fractional scaling can inflate XRRMonitorInfo dimensions
+    // (e.g. 3264x1836 on a physical 1920x1080 panel). Querying the primary connector's DRM
+    // preferred mode yields the true physical hardware resolution without XWayland bloat.
     if (dlopen("libXrandr.so.2", RTLD_NOW) orelse dlopen("libXrandr.so", RTLD_NOW)) |rh| {
         if (x11Sym(rh, XRRGetMonitorsFn, "XRRGetMonitors")) |rr_mons| {
             const rr_free_mons = x11Sym(rh, XRRFreeMonitorsFn, "XRRFreeMonitors");
+            const get_atom_name = x11Sym(h, XGetAtomNameFn, "XGetAtomName");
+            const xfree_fn = x11Sym(h, XFreeFn, "XFree");
             var nmon: c_int = 0;
             if (rr_mons(disp, root, 1, &nmon)) |mons| {
                 defer if (rr_free_mons) |fm| fm(mons);
@@ -1310,9 +1476,24 @@ fn ensureX11Connected() bool {
                             break;
                         }
                     }
+                    g_x11.primary_x = mons[chosen].x;
+                    g_x11.primary_y = mons[chosen].y;
                     if (mons[chosen].width > 0 and mons[chosen].height > 0) {
                         g_x11.primary_width = @intCast(mons[chosen].width);
                         g_x11.primary_height = @intCast(mons[chosen].height);
+                    }
+                    if (mons[chosen].name != 0) {
+                        if (get_atom_name) |gan| {
+                            if (gan(disp, mons[chosen].name)) |cname_z| {
+                                defer if (xfree_fn) |xf| {
+                                    _ = xf(@ptrCast(cname_z));
+                                };
+                                if (queryDrmConnectorNativeMode(std.mem.span(cname_z))) |phys| {
+                                    g_x11.primary_width = phys.w;
+                                    g_x11.primary_height = phys.h;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1324,7 +1505,7 @@ fn ensureX11Connected() bool {
             if (rr_get.?(disp, root)) |sc| {
                 defer rr_free.?(sc);
                 const rate = rr_rate.?(sc);
-                if (rate >= 30 and rate <= 1000) {
+                if (rate >= 24) {
                     g_x11.primary_refresh_hz = @intCast(rate);
                 }
             }
@@ -1351,17 +1532,51 @@ pub fn shouldUseX11() bool {
     return ensureX11Connected();
 }
 
+var g_mode_override_w: u32 = 0;
+var g_mode_override_h: u32 = 0;
+var g_mode_override_hz: u32 = 0;
+
+pub fn setDisplayModeOverride(w: u32, h: u32, hz: u32) void {
+    if (w >= 320 and h >= 200) {
+        g_mode_override_w = w;
+        g_mode_override_h = h;
+    }
+    if (hz >= 24) {
+        g_mode_override_hz = hz;
+    }
+}
+
+pub fn resetDisplayModeOverride() void {
+    g_mode_override_w = 0;
+    g_mode_override_h = 0;
+    g_mode_override_hz = 0;
+}
+
+pub const DisplaySize = struct { w: u32, h: u32 };
+
+pub fn getActiveDisplaySize() DisplaySize {
+    if (g_mode_override_w >= 320 and g_mode_override_h >= 200) {
+        return .{ .w = g_mode_override_w, .h = g_mode_override_h };
+    }
+    return getPrimaryDisplaySize();
+}
+
+pub fn getActiveRefreshHz() u32 {
+    if (g_mode_override_hz >= 24) return g_mode_override_hz;
+    return getPrimaryRefreshHz();
+}
+
 pub fn getPrimaryRefreshHz() u32 {
     if (parseEnvRefreshHz()) |hz| return hz;
     if (builtin.is_test) return 60;
     if (shouldUseX11() and g_x11.available) {
-        return if (g_x11.primary_refresh_hz >= 60) g_x11.primary_refresh_hz else 60;
+        return if (g_x11.primary_refresh_hz >= 24) g_x11.primary_refresh_hz else 60;
     }
     _ = ensureWlClientConnected();
-    return if (g_wl_client.primary_refresh_hz >= 60) g_wl_client.primary_refresh_hz else 60;
+    return if (g_wl_client.primary_refresh_hz >= 24) g_wl_client.primary_refresh_hz else 60;
 }
 
-pub fn getPrimaryDisplaySize() struct { w: u32, h: u32 } {
+pub fn getPrimaryDisplaySize() DisplaySize {
     if (builtin.is_test) return .{ .w = 1920, .h = 1080 };
     if (shouldUseX11() and g_x11.available) {
         return .{
@@ -1452,6 +1667,7 @@ fn ensureWlClientConnected() bool {
     const marshal_ptr: WlProxyMarshalPtrFn = @ptrCast(@alignCast(marshal_raw));
     const marshal_str: WlProxyMarshalStrFn = @ptrCast(@alignCast(marshal_raw));
     const marshal_i32x2: WlProxyMarshalI32x2Fn = @ptrCast(@alignCast(marshal_raw));
+    const marshal_set_cursor: WlProxyMarshalSetCursorFn = @ptrCast(@alignCast(marshal_raw));
 
     const iface_reg = dlsym(h, "wl_registry_interface") orelse return false;
     const iface_comp = dlsym(h, "wl_compositor_interface") orelse return false;
@@ -1482,6 +1698,7 @@ fn ensureWlClientConnected() bool {
     g_wl_client.fn_marshal_ptr = marshal_ptr;
     g_wl_client.fn_marshal_str = marshal_str;
     g_wl_client.fn_marshal_i32x2 = marshal_i32x2;
+    g_wl_client.fn_marshal_set_cursor = marshal_set_cursor;
     g_wl_client.iface_registry = iface_reg;
     g_wl_client.iface_compositor = iface_comp;
     g_wl_client.iface_surface = iface_surf;
@@ -1529,7 +1746,7 @@ fn pumpX11Events() void {
                 const kc = xevReadU32(&ev, 84);
                 const evdev_kc: u32 = if (kc >= 8) kc - 8 else 0;
                 if (evdev_kc != 0) {
-                    wlKbdKeyCb(null, null, 0, 0, evdev_kc, if (down) 1 else 0);
+                    dispatchKeyEvent(hwnd, evdev_kc, down);
                 }
             },
             4, 5 => { // ButtonPress / ButtonRelease
@@ -1565,7 +1782,7 @@ fn pumpX11Events() void {
                 g_cursor_y = pt.y;
                 if (hwnd != 0) {
                     if (ev_type == 7) {
-                        if (g_foreground_hwnd != hwnd) activateWindow(hwnd);
+                        if (!g_app_active or g_foreground_hwnd != hwnd) activateWindow(hwnd);
                         _ = thunkPostMessageW(hwnd, 0x0020, hwnd, @intCast((@as(usize, 0x0200) << 16) | 1)); // WM_SETCURSOR
                     }
                     _ = thunkPostMessageW(hwnd, 0x0200, g_mouse_buttons_mask, packClientCoords(g_cursor_x, g_cursor_y));
@@ -1598,16 +1815,19 @@ fn pumpX11Events() void {
                 }
             },
             9 => { // FocusIn
-                const win = xevReadU64(&ev, 32);
-                const hwnd = findHwndByX11Window(win);
-                if (hwnd != 0) activateWindow(hwnd);
+                const mode = xevReadI32(&ev, 40);
+                if (mode != 1 and mode != 2) { // ignore NotifyGrab / NotifyUngrab
+                    const win = xevReadU64(&ev, 32);
+                    const hwnd = findHwndByX11Window(win);
+                    if (hwnd != 0) activateWindow(hwnd);
+                }
             },
             10 => { // FocusOut
-                const win = xevReadU64(&ev, 32);
-                const hwnd = findHwndByX11Window(win);
-                if (hwnd != 0) {
-                    _ = thunkPostMessageW(hwnd, 0x0008, 0, 0); // WM_KILLFOCUS
-                    _ = thunkPostMessageW(hwnd, 0x001C, 0, 0); // WM_ACTIVATEAPP (FALSE)
+                const mode = xevReadI32(&ev, 40);
+                if (mode != 1 and mode != 2) { // ignore NotifyGrab / NotifyUngrab
+                    const win = xevReadU64(&ev, 32);
+                    const hwnd = findHwndByX11Window(win);
+                    if (hwnd != 0) deactivateWindow(hwnd);
                 }
             },
             22 => { // ConfigureNotify
@@ -1888,8 +2108,8 @@ pub fn getWindowX11Handles(hwnd: usize) ?X11WindowHandles {
         const win = create_win(
             disp,
             g_x11.root,
-            0,
-            0,
+            g_x11.primary_x,
+            g_x11.primary_y,
             w,
             h,
             0,
@@ -1927,10 +2147,13 @@ pub fn getWindowX11Handles(hwnd: usize) ?X11WindowHandles {
         }
 
         if (g_x11.fn_map_window) |mw| _ = mw(disp, win);
+        applyCursorVisibilityToX11Window(win);
         if (g_x11.fn_flush) |fl| _ = fl(disp);
         if (shouldX11Fullscreen(rec.width, rec.height, rec.style)) {
             requestX11Fullscreen(disp, win, true);
         }
+        rec.visible = true;
+        rec.style |= 0x10000000; // WS_VISIBLE
         activateWindow(rec.hwnd);
     }
 
@@ -1980,7 +2203,10 @@ pub fn getWindowWaylandHandles(hwnd: usize) ?WaylandSurfaceHandles {
                                             ms(xt, 3, "vodka"); // set_app_id
                                         }
                                         // Request Wayland fullscreen for fullscreen/borderless game windows.
-                                        const is_fs = (rec.width >= 1920 and rec.height >= 1080) or ((rec.style & 0x80000000) != 0 and rec.width >= 1280);
+                                        const disp_sz = getPrimaryDisplaySize();
+                                        const is_fs = (rec.width >= @as(i32, @intCast(disp_sz.w)) and rec.height >= @as(i32, @intCast(disp_sz.h))) or
+                                            (rec.width >= 1920 and rec.height >= 1080) or
+                                            ((rec.style & 0x80000000) != 0 and rec.width >= 1280);
                                         if (is_fs) {
                                             if (g_wl_client.fn_marshal_ptr) |mp| mp(xt, 11, null); // xdg_toplevel.set_fullscreen(NULL)
                                         }
@@ -2073,13 +2299,19 @@ fn pushMessage(m: Msg) bool {
 }
 
 fn popMatchingMessage(hwnd_filter: usize, msg_min: u32, msg_max: u32, remove: bool) ?Msg {
+    const cur_tid = os_thunks.thunkGetCurrentThreadId();
     while (g_msg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
     defer g_msg_lock.store(0, .release);
     var i: usize = 0;
     while (i < g_msg_count) : (i += 1) {
         const idx = (g_msg_head + i) % MSG_QUEUE_CAP;
         const m = g_msg_queue[idx];
-        const hwnd_ok = (hwnd_filter == 0 or m.hwnd == hwnd_filter);
+        var hwnd_ok = (hwnd_filter == 0 or m.hwnd == hwnd_filter);
+        if (hwnd_ok and hwnd_filter == 0 and m.hwnd != 0) {
+            if (findWin(m.hwnd)) |rec| {
+                if (rec.creator_tid != 0 and rec.creator_tid != cur_tid) hwnd_ok = false;
+            }
+        }
         const range_ok = (msg_min == 0 and msg_max == 0) or (m.message >= msg_min and m.message <= msg_max);
         if (hwnd_ok and range_ok) {
             if (remove) {
@@ -2143,45 +2375,61 @@ fn findClassWndProc(class_name: []const u8) usize {
 
 fn createWindowInternal(class_name: []const u8, title: []const u8, ex_style: u32, style: u32, x: i32, y: i32, width: i32, height: i32, hinst: usize) usize {
     ensureWaylandLoaded();
-    const w = if (width > 0) width else 640;
-    const h = if (height > 0) height else 400;
+    var info = game_fixes.WindowCreateInfo{
+        .class_name = class_name,
+        .title = title,
+        .ex_style = ex_style,
+        .style = style,
+        .x = x,
+        .y = y,
+        .width = if (width > 0) width else 640,
+        .height = if (height > 0) height else 400,
+        .wndproc = findClassWndProc(class_name),
+    };
+    game_fixes.onWindowCreate(&info);
+    const w = if (info.width > 0) info.width else 640;
+    const h = if (info.height > 0) info.height else 400;
 
     var wl_id: u32 = 0;
     if (g_wl.create_window) |create_fn| {
-        const z = std.heap.c_allocator.dupeSentinel(u8, if (title.len > 0) title else "Vodka", 0) catch null;
+        const z = std.heap.c_allocator.dupeSentinel(u8, if (info.title.len > 0) info.title else "Vodka", 0) catch null;
         defer if (z) |zs| std.heap.c_allocator.free(zs);
         wl_id = create_fn(if (z) |zs| zs.ptr else "Vodka", @intCast(w), @intCast(h));
     }
 
-    const wndproc = findClassWndProc(class_name);
+    const wndproc = info.wndproc;
     for (&g_windows) |*rec| {
         if (rec.hwnd == 0) {
             const hwnd = g_next_hwnd;
             g_next_hwnd += 0x10;
-            const tlen = @min(title.len, rec.title.len - 1);
-            const clen = @min(class_name.len, rec.class_name.len - 1);
+            const tlen = @min(info.title.len, rec.title.len - 1);
+            const clen = @min(info.class_name.len, rec.class_name.len - 1);
             rec.* = .{
                 .hwnd = hwnd,
                 .wl_id = wl_id,
-                .x = if (x == @as(i32, @bitCast(@as(u32, 0x80000000)))) 0 else x,
-                .y = if (y == @as(i32, @bitCast(@as(u32, 0x80000000)))) 0 else y,
+                .x = if (info.x == @as(i32, @bitCast(@as(u32, 0x80000000)))) 0 else info.x,
+                .y = if (info.y == @as(i32, @bitCast(@as(u32, 0x80000000)))) 0 else info.y,
                 .width = w,
                 .height = h,
                 .creator_tid = os_thunks.thunkGetCurrentThreadId(),
-                .style = style,
-                .ex_style = ex_style,
+                .style = info.style,
+                .ex_style = info.ex_style,
                 .hinstance = hinst,
                 .wndproc = wndproc,
-                .visible = (style & 0x10000000) != 0,
+                .visible = (info.style & 0x10000000) != 0,
                 .enabled = true,
                 .needs_paint = true,
                 .class_name_len = clen,
                 .title_len = tlen,
             };
-            @memcpy(rec.class_name[0..clen], class_name[0..clen]);
-            @memcpy(rec.title[0..tlen], title[0..tlen]);
+            @memcpy(rec.class_name[0..clen], info.class_name[0..clen]);
+            @memcpy(rec.title[0..tlen], info.title[0..tlen]);
             inputTrace("vodka-in: CreateWin hwnd=0x{x} cls='{s}' title='{s}' {d}x{d} wndproc=0x{x}\n", .{ hwnd, class_name, title, w, h, wndproc });
-            if (g_foreground_hwnd == 0) g_foreground_hwnd = hwnd;
+            const fg_has_proc = if (findWin(g_foreground_hwnd)) |fg| fg.wndproc != 0 else false;
+            if (g_foreground_hwnd == 0 or (!fg_has_proc and wndproc != 0)) {
+                g_foreground_hwnd = hwnd;
+                g_focus_hwnd = hwnd;
+            }
             if (g_focus_hwnd == 0) g_focus_hwnd = hwnd;
             if (wndproc != 0) {
                 _ = teb.callWin64_3(wndproc, hwnd, WM_CREATE, 0);
@@ -2295,7 +2543,12 @@ pub fn thunkShowWindow(hwnd: usize, cmd: i32) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
     const was_vis: i32 = if (rec.visible) 1 else 0;
     rec.visible = (cmd != 0);
-    if (cmd != 0) activateWindow(hwnd);
+    if (rec.visible) {
+        rec.style |= 0x10000000; // WS_VISIBLE
+        activateWindow(hwnd);
+    } else {
+        rec.style &= ~@as(u32, 0x10000000);
+    }
     return was_vis;
 }
 
@@ -2310,7 +2563,7 @@ pub fn thunkUpdateWindow(hwnd: usize) callconv(win64_cc) i32 {
 
 pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
-    os_thunks.markShuttingDown();
+    const had_surface = (rec.x11_window != 0 or rec.wl_client_surface != null);
     if (std.c.getenv("BITTERS_TRACE") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
         std.debug.print("vodka-shutdown: DestroyWindow(0x{x}) tid={d}\n", .{ hwnd, os_thunks.thunkGetCurrentThreadId() });
     }
@@ -2337,9 +2590,13 @@ pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
         if (g_wl.destroy_window) |dfn| _ = dfn(rec.wl_id);
     }
     rec.hwnd = 0;
-    if (g_foreground_hwnd == hwnd) g_foreground_hwnd = 0;
-    if (g_focus_hwnd == hwnd) g_focus_hwnd = 0;
-    if (g_pointer_hwnd == hwnd) g_pointer_hwnd = 0;
+    const next_active = findBestActiveHwnd();
+    if (had_surface or next_active == 0) {
+        os_thunks.markShuttingDown();
+    }
+    if (g_foreground_hwnd == hwnd) g_foreground_hwnd = next_active;
+    if (g_focus_hwnd == hwnd) g_focus_hwnd = next_active;
+    if (g_pointer_hwnd == hwnd) g_pointer_hwnd = next_active;
     if (g_capture_hwnd == hwnd) g_capture_hwnd = 0;
     return 1;
 }
@@ -2454,11 +2711,15 @@ pub fn thunkMoveWindow(hwnd: usize, x: i32, y: i32, w: i32, h: i32, repaint: i32
     _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
     if (rec.x11_window != 0) {
         if (g_x11.display) |d| {
-            if (g_x11.fn_resize_window) |rw| _ = rw(d, rec.x11_window, @intCast(@max(cw, 1)), @intCast(@max(ch, 1)));
-            if (shouldX11Fullscreen(cw, ch, rec.style)) requestX11Fullscreen(d, rec.x11_window, true);
+            const want_fs = shouldX11Fullscreen(cw, ch, rec.style);
+            if (!want_fs) {
+                if (g_x11.fn_resize_window) |rw| _ = rw(d, rec.x11_window, @intCast(@max(cw, 1)), @intCast(@max(ch, 1)));
+                rec.x11_w = cw;
+                rec.x11_h = ch;
+            } else {
+                requestX11Fullscreen(d, rec.x11_window, true);
+            }
             if (g_x11.fn_flush) |fl| _ = fl(d);
-            rec.x11_w = cw;
-            rec.x11_h = ch;
         }
     }
     return 1;
@@ -2469,9 +2730,11 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
     const bd = windowBorderDelta(rec.style, rec.ex_style);
     if ((flags & 0x0040) != 0) { // SWP_SHOWWINDOW
         rec.visible = true;
+        rec.style |= 0x10000000; // WS_VISIBLE
         if ((flags & 0x0010) == 0) activateWindow(hwnd); // !SWP_NOACTIVATE
     } else if ((flags & 0x0080) != 0) { // SWP_HIDEWINDOW
         rec.visible = false;
+        rec.style &= ~@as(u32, 0x10000000);
     }
     if ((flags & 0x0002) == 0) { // !SWP_NOMOVE
         rec.x = if (x < 0) x + bd.left else x;
@@ -2504,7 +2767,7 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
         if (changed) {
             const lp: isize = @intCast((@as(usize, @intCast(ch & 0xFFFF)) << 16) | @as(usize, @intCast(cw & 0xFFFF)));
             _ = pushMessage(.{ .hwnd = hwnd, .message = WM_SIZE, ._pad0 = 0, .wParam = 0, .lParam = lp, .time = nowTickMs(), .pt_x = 0, .pt_y = 0, .lPrivate = 0 });
-            if (rec.x11_window != 0) {
+            if (rec.x11_window != 0 and !shouldX11Fullscreen(cw, ch, rec.style)) {
                 if (g_x11.display) |d| {
                     if (g_x11.fn_resize_window) |rw| _ = rw(d, rec.x11_window, @intCast(@max(cw, 1)), @intCast(@max(ch, 1)));
                     if (g_x11.fn_flush) |fl| _ = fl(d);
@@ -2517,7 +2780,8 @@ pub fn thunkSetWindowPos(hwnd: usize, _: usize, x: i32, y: i32, cx: i32, cy: i32
             if (g_x11.display) |d| requestX11Fullscreen(d, rec.x11_window, true);
         }
         if (rec.wl_xdg_toplevel) |xt| {
-            if (cw >= 1920 and ch >= 1080) {
+            const disp_sz = getPrimaryDisplaySize();
+            if ((cw >= @as(i32, @intCast(disp_sz.w)) and ch >= @as(i32, @intCast(disp_sz.h))) or (cw >= 1920 and ch >= 1080)) {
                 if (g_wl_client.fn_marshal_ptr) |mp| mp(xt, 11, null); // xdg_toplevel.set_fullscreen(NULL)
                 flushWaylandDisplay();
             }
@@ -2565,7 +2829,7 @@ pub fn thunkGetWindowLongPtrW(hwnd: usize, idx: i32) callconv(win64_cc) isize {
         GWLP_WNDPROC => @bitCast(rec.wndproc),
         GWLP_HINSTANCE => @bitCast(rec.hinstance),
         GWLP_USERDATA => rec.user_data,
-        GWL_STYLE => @intCast(rec.style),
+        GWL_STYLE => @intCast(rec.style | (if (rec.visible) @as(u32, 0x10000000) else 0)),
         GWL_EXSTYLE => @intCast(rec.ex_style),
         else => 0,
     };
@@ -2669,6 +2933,8 @@ pub fn thunkTranslateMessage(_: ?*const Msg) callconv(win64_cc) i32 {
 pub fn thunkDispatchMessageW(msg: ?*const Msg) callconv(win64_cc) isize {
     const m = msg orelse return 0;
     const rec = findWin(m.hwnd) orelse return 0;
+    const hook_res = game_fixes.onWindowMessage(m.hwnd, m.message, m.wParam, m.lParam);
+    if (hook_res.handled) return hook_res.result;
     const S = struct { var n: u32 = 0; };
     if (S.n < 30 or m.message == 0x00FF or m.message == 0x0201 or m.message == 0x0202 or m.message == 0x0100) {
         S.n += 1;
@@ -2710,11 +2976,26 @@ pub fn thunkGetDesktopWindow() callconv(win64_cc) usize {
     return 0x1000;
 }
 pub fn thunkGetForegroundWindow() callconv(win64_cc) usize {
-    return g_foreground_hwnd;
+    return if (g_foreground_hwnd != 0) g_foreground_hwnd else if (g_app_active) findBestActiveHwnd() else 0;
 }
 pub fn thunkSetForegroundWindow(hwnd: usize) callconv(win64_cc) i32 {
-    g_foreground_hwnd = hwnd;
+    if (hwnd != 0 and findWin(hwnd) != null) {
+        activateWindow(hwnd);
+    } else {
+        g_foreground_hwnd = hwnd;
+    }
     return 1;
+}
+pub fn thunkSetActiveWindow(hwnd: usize) callconv(win64_cc) usize {
+    const prev = g_foreground_hwnd;
+    if (hwnd != 0 and findWin(hwnd) != null) {
+        activateWindow(hwnd);
+    }
+    return prev;
+}
+pub fn thunkGetTopWindow(hwnd: usize) callconv(win64_cc) usize {
+    if (hwnd != 0) return 0;
+    return findBestActiveHwnd();
 }
 pub fn thunkGetFocus() callconv(win64_cc) usize {
     return g_focus_hwnd;
@@ -2790,9 +3071,10 @@ pub fn thunkGetMessageTime() callconv(win64_cc) i32 {
     return @bitCast(g_last_msg_time);
 }
 pub fn thunkGetSystemMetrics(idx: i32) callconv(win64_cc) i32 {
+    const disp = getActiveDisplaySize();
     return switch (idx) {
-        0, 78 => 1920, // SM_CXSCREEN / SM_CXVIRTUALSCREEN
-        1, 79 => 1080, // SM_CYSCREEN / SM_CYVIRTUALSCREEN
+        0, 78 => @intCast(disp.w), // SM_CXSCREEN / SM_CXVIRTUALSCREEN
+        1, 79 => @intCast(disp.h), // SM_CYSCREEN / SM_CYVIRTUALSCREEN
         80 => 1, // SM_CMONITORS
         else => 0,
     };
@@ -2856,11 +3138,24 @@ pub fn thunkUnregisterClass(_: ?*const anyopaque, _: usize) callconv(win64_cc) i
 }
 pub fn thunkSetCursor(h: usize) callconv(win64_cc) usize {
     const prev = g_current_cursor;
+    const was_vis = isCursorVisible();
     g_current_cursor = h;
+    if (was_vis != isCursorVisible()) {
+        applyCursorVisibility();
+    }
     return prev;
 }
-pub fn thunkShowCursor(_: i32) callconv(win64_cc) i32 {
-    return 0;
+pub fn thunkShowCursor(b_show: i32) callconv(win64_cc) i32 {
+    const was_vis = isCursorVisible();
+    if (b_show != 0) {
+        g_cursor_show_count +|= 1;
+    } else {
+        g_cursor_show_count -|= 1;
+    }
+    if (was_vis != isCursorVisible()) {
+        applyCursorVisibility();
+    }
+    return g_cursor_show_count;
 }
 pub fn thunkClipCursor(_: ?*const Rect) callconv(win64_cc) i32 {
     return 1;
@@ -2870,7 +3165,8 @@ pub fn thunkGetClipCursor(lp_rect: ?*Rect) callconv(win64_cc) i32 {
     if (findWin(findHwndByWlSurface(null))) |rec| {
         r.* = .{ .left = rec.x, .top = rec.y, .right = rec.x + rec.width, .bottom = rec.y + rec.height };
     } else {
-        r.* = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+        const disp = getPrimaryDisplaySize();
+        r.* = .{ .left = 0, .top = 0, .right = @intCast(disp.w), .bottom = @intCast(disp.h) };
     }
     return 1;
 }
@@ -2953,7 +3249,7 @@ const CursorInfo = extern struct {
 pub fn thunkGetCursorInfo(pci: ?*CursorInfo) callconv(win64_cc) i32 {
     pumpWaylandEvents();
     const ci = pci orelse return 0;
-    ci.flags = 1; // CURSOR_SHOWING
+    ci.flags = if (isCursorVisible()) 1 else 0; // CURSOR_SHOWING
     ci.hCursor = g_current_cursor;
     ci.ptScreenPos = cursorScreenPos(g_pointer_hwnd);
     return 1;
@@ -3162,8 +3458,11 @@ const MonitorInfoExW = extern struct {
 };
 pub fn thunkGetMonitorInfoA(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i32 {
     const mi = lpmi orelse return 0;
-    mi.rcMonitor = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
-    mi.rcWork = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    const disp = getPrimaryDisplaySize();
+    const dw: i32 = @intCast(disp.w);
+    const dh: i32 = @intCast(disp.h);
+    mi.rcMonitor = .{ .left = 0, .top = 0, .right = dw, .bottom = dh };
+    mi.rcWork = .{ .left = 0, .top = 0, .right = dw, .bottom = dh };
     mi.dwFlags = 1; // MONITORINFOF_PRIMARY
     if (mi.cbSize >= @sizeOf(MonitorInfoExA)) {
         const ex: *MonitorInfoExA = @ptrCast(mi);
@@ -3175,8 +3474,11 @@ pub fn thunkGetMonitorInfoA(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i3
 }
 pub fn thunkGetMonitorInfoW(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i32 {
     const mi = lpmi orelse return 0;
-    mi.rcMonitor = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
-    mi.rcWork = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    const disp = getPrimaryDisplaySize();
+    const dw: i32 = @intCast(disp.w);
+    const dh: i32 = @intCast(disp.h);
+    mi.rcMonitor = .{ .left = 0, .top = 0, .right = dw, .bottom = dh };
+    mi.rcWork = .{ .left = 0, .top = 0, .right = dw, .bottom = dh };
     mi.dwFlags = 1; // MONITORINFOF_PRIMARY
     if (mi.cbSize >= @sizeOf(MonitorInfoExW)) {
         const ex: *MonitorInfoExW = @ptrCast(mi);
@@ -3189,7 +3491,41 @@ pub fn thunkGetMonitorInfoW(_: usize, lpmi: ?*MonitorInfo) callconv(win64_cc) i3
 pub fn thunkMessageBox(_: usize, _: ?*const anyopaque, _: ?*const anyopaque, _: u32) callconv(win64_cc) i32 {
     return 1; // IDOK
 }
-pub fn thunkSystemParametersInfo(_: u32, _: u32, _: ?*anyopaque, _: u32) callconv(win64_cc) i32 {
+pub fn thunkSystemParametersInfo(ui_action: u32, _: u32, pv_param: ?*anyopaque, _: u32) callconv(win64_cc) i32 {
+    if (pv_param) |p| {
+        switch (ui_action) {
+            0x0030 => { // SPI_GETWORKAREA
+                const disp = getPrimaryDisplaySize();
+                const rc: *Rect = @ptrCast(@alignCast(p));
+                rc.* = .{ .left = 0, .top = 0, .right = @intCast(disp.w), .bottom = @intCast(disp.h) };
+            },
+            0x0001, 0x0010, 0x005E => { // SPI_GETBEEP, SPI_GETSCREENSAVEACTIVE, SPI_GETMOUSETRAILS
+                const out: *i32 = @ptrCast(@alignCast(p));
+                out.* = 0;
+            },
+            0x0016 => { // SPI_GETKEYBOARDDELAY
+                const out: *u32 = @ptrCast(@alignCast(p));
+                out.* = 1;
+            },
+            0x000A => { // SPI_GETKEYBOARDSPEED
+                const out: *u32 = @ptrCast(@alignCast(p));
+                out.* = 31;
+            },
+            0x0026 => { // SPI_GETDRAGFULLWINDOWS
+                const out: *i32 = @ptrCast(@alignCast(p));
+                out.* = 1;
+            },
+            0x0062, 0x0064 => { // SPI_GETMOUSEHOVERWIDTH, SPI_GETMOUSEHOVERHEIGHT
+                const out: *u32 = @ptrCast(@alignCast(p));
+                out.* = 4;
+            },
+            0x0068 => { // SPI_GETWHEELSCROLLLINES
+                const out: *u32 = @ptrCast(@alignCast(p));
+                out.* = 3;
+            },
+            else => {},
+        }
+    }
     return 1;
 }
 
@@ -3247,6 +3583,8 @@ pub fn resolveGuiThunk(func_name: []const u8) ?usize {
         .{ "GetDesktopWindow", @intFromPtr(&thunkGetDesktopWindow) },
         .{ "GetForegroundWindow", @intFromPtr(&thunkGetForegroundWindow) },
         .{ "SetForegroundWindow", @intFromPtr(&thunkSetForegroundWindow) },
+        .{ "SetActiveWindow", @intFromPtr(&thunkSetActiveWindow) },
+        .{ "GetTopWindow", @intFromPtr(&thunkGetTopWindow) },
         .{ "GetFocus", @intFromPtr(&thunkGetFocus) },
         .{ "SetFocus", @intFromPtr(&thunkSetFocus) },
         .{ "GetCursorPos", @intFromPtr(&thunkGetCursorPos) },
@@ -3366,6 +3704,43 @@ test "GUI thunks window class, PostMessage/SendMessage ring buffer, geometry, an
         try std.testing.expectEqual(@as(i32, 300), scaled.y);
         rec.x11_window = 0;
     }
+
+    // ShowCursor / SetCursor / GetCursorInfo / SystemParametersInfo(SPI_GETWORKAREA)
+    var ci: CursorInfo = undefined;
+    try std.testing.expectEqual(@as(i32, 1), thunkGetCursorInfo(&ci));
+    try std.testing.expectEqual(@as(u32, 1), ci.flags);
+    try std.testing.expectEqual(@as(i32, -1), thunkShowCursor(0));
+    try std.testing.expectEqual(@as(i32, 1), thunkGetCursorInfo(&ci));
+    try std.testing.expectEqual(@as(u32, 0), ci.flags);
+    try std.testing.expectEqual(@as(i32, 0), thunkShowCursor(1));
+    try std.testing.expectEqual(@as(i32, 1), thunkGetCursorInfo(&ci));
+    try std.testing.expectEqual(@as(u32, 1), ci.flags);
+    _ = thunkSetCursor(0);
+    try std.testing.expectEqual(@as(i32, 1), thunkGetCursorInfo(&ci));
+    try std.testing.expectEqual(@as(u32, 0), ci.flags);
+    _ = thunkSetCursor(0x3001);
+    try std.testing.expectEqual(@as(i32, 1), thunkGetCursorInfo(&ci));
+    try std.testing.expectEqual(@as(u32, 1), ci.flags);
+
+    var work_rc: Rect = .{ .left = 999, .top = 999, .right = 999, .bottom = 999 };
+    try std.testing.expectEqual(@as(i32, 1), thunkSystemParametersInfo(0x0030, 0, &work_rc, 0));
+    try std.testing.expectEqual(@as(i32, 0), work_rc.left);
+    try std.testing.expectEqual(@as(i32, 1920), work_rc.right);
+    try std.testing.expectEqual(@as(i32, 1080), work_rc.bottom);
+
+    // DRM physical mode parser & dynamic mode override
+    const m1 = parseDrmModeLine("1920x1080\n").?;
+    try std.testing.expectEqual(@as(u32, 1920), m1.w);
+    try std.testing.expectEqual(@as(u32, 1080), m1.h);
+    const m2 = parseDrmModeLine("3840x2160").?;
+    try std.testing.expectEqual(@as(u32, 3840), m2.w);
+    try std.testing.expectEqual(@as(u32, 2160), m2.h);
+    setDisplayModeOverride(2560, 1440, 144);
+    try std.testing.expectEqual(@as(i32, 2560), thunkGetSystemMetrics(0));
+    try std.testing.expectEqual(@as(i32, 1440), thunkGetSystemMetrics(1));
+    try std.testing.expectEqual(@as(u32, 144), getActiveRefreshHz());
+    resetDisplayModeOverride();
+    try std.testing.expectEqual(@as(i32, 1920), thunkGetSystemMetrics(0));
 
     try std.testing.expectEqual(@as(i32, 1), thunkDestroyWindow(hwnd));
 }

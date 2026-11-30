@@ -43,5 +43,6 @@ If you are reporting an issue with a specific game, please open a GitHub issue o
 
 - Include SPDX headers (`// SPDX-License-Identifier: Apache-2.0`) on new source files.
 - Keep `vodka-preloader` freestanding (`link_libc = false`) with zero dynamic dependencies and zero ELF relocations.
+- Follow the 3-tier compatibility architecture ([docs/GAME_HOOKS.md](docs/GAME_HOOKS.md)): place universal Win32/NT/WSI fixes in Core, shared engine hooks in `vodka/src/ntdll/engines/`, and title-specific flags or direct `GameHooks` strictly in isolated `vodka/src/ntdll/games/g<appid>_<slug>.zig` modules.
 - Add unit tests for every new parser, wire codec, kernel primitive, or math helper.
 - Ensure no personal paths, credentials, or local build artifacts (`zig-out/`, `.zig-cache/`) are included in commits.

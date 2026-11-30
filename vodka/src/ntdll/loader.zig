@@ -28,6 +28,7 @@ pub const ue4_win32_thunks = @import("ue4_win32_thunks.zig");
 const seh = @import("seh.zig");
 const unix_bridge = @import("unix_bridge.zig");
 const steam_bridge = @import("steam_bridge.zig");
+const game_fixes = @import("game_fixes.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -1020,6 +1021,7 @@ pub const ModuleLoader = struct {
             return steam_bridge.resolveExport(proc_name);
         }
         if (self.findByBase(base)) |mod| {
+            if (game_fixes.resolveThunkOverride(mod.name, proc_name)) |addr| return addr;
             const mode = getDllOverrideMode(mod.name);
             switch (mode) {
                 .disabled => return null,
@@ -1035,7 +1037,7 @@ pub const ModuleLoader = struct {
                 },
             }
         }
-        return resolveBuiltinThunk(proc_name);
+        return game_fixes.resolveThunkOverride("", proc_name) orelse resolveBuiltinThunk(proc_name);
     }
 
     fn standardWindowsOrdinalName(dll_name: []const u8, ordinal: u16) ?[]const u8 {
@@ -1363,6 +1365,11 @@ pub const LoadError = pe.PeError || error{
 
         // Map Windows API-set forwarder DLL names to their backing Vodka PE64 DLLs.
         const effective_dll = mapApiSetDll(dll_name);
+
+        // Tier 3/2 direct core hook override (bound exclusively for the active game/engine).
+        if (game_fixes.resolveThunkOverride(effective_dll, func_name)) |addr| {
+            return self.wrapTraceThunk(func_name, addr);
+        }
 
         switch (mode) {
             .disabled => return error.UnresolvedImport,
