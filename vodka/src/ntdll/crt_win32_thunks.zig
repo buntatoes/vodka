@@ -1102,7 +1102,7 @@ pub fn thunkNtTerminateProcess(proc_handle: usize, exit_code: i32) callconv(win6
 pub fn thunkNtAllocateVirtualMemory(
     _: usize,
     base_ptr: ?*?[*]u8,
-    _: usize,
+    zero_bits: usize,
     region_size: ?*usize,
     alloc_type: u32,
     protect: u32,
@@ -1110,9 +1110,55 @@ pub fn thunkNtAllocateVirtualMemory(
     const bp = base_ptr orelse return STATUS_INVALID_PARAMETER;
     const rs = region_size orelse return STATUS_INVALID_PARAMETER;
     if (rs.* == 0) return STATUS_INVALID_PARAMETER;
+    const aligned_sz = virtual.alignUp(rs.*, virtual.PAGE_SIZE);
+
+    // Honor ZeroBits for 64-bit low-address allocators (e.g. LuaJIT 2GB/4GB GC heap).
+    // On Windows NT: ZeroBits in 1..21 means high zero bits of a 32-bit address
+    // (limit = 1 << (32 - ZeroBits)); ZeroBits >= 32 is a bitmask of allowed address bits.
+    if (zero_bits != 0 and bp.* == null and builtin.os.tag == .linux) {
+        const limit: usize = if (zero_bits < 32)
+            (@as(usize, 1) << @intCast(32 - zero_bits))
+        else
+            (zero_bits | 0xFFF) +| 1;
+        const cap_limit: usize = @min(limit, 0x8000_0000);
+        const prot: std.os.linux.PROT = @bitCast(@as(u32, if ((protect & 0xF0) != 0) 7 else 3));
+        const map_32: std.os.linux.MAP = @bitCast(@as(u32, 0x22 | 0x40)); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT
+        const map_priv: std.os.linux.MAP = @bitCast(@as(u32, 0x22)); // MAP_PRIVATE | MAP_ANONYMOUS
+
+        // Fast path: Linux MAP_32BIT guarantees < 2 GB (< 0x8000_0000)
+        const r32 = std.os.linux.mmap(null, aligned_sz, prot, map_32, -1, 0);
+        if (@as(isize, @bitCast(r32)) > 0 and r32 + aligned_sz <= cap_limit) {
+            bp.* = @ptrFromInt(r32);
+            rs.* = aligned_sz;
+            return STATUS_SUCCESS;
+        }
+        if (@as(isize, @bitCast(r32)) > 0) {
+            _ = std.os.linux.munmap(@ptrFromInt(r32), aligned_sz);
+        }
+
+        // Fallback: probe 64 KB-aligned hints descending below cap_limit
+        var hint: usize = if (cap_limit > aligned_sz + 0x100_0000) (cap_limit - aligned_sz) & ~@as(usize, 0xFFFF) else 0x1000_0000;
+        var tries: usize = 0;
+        while (hint >= 0x1000_0000 and tries < 64) : ({
+            hint -|= @max(aligned_sz, 0x100_0000);
+            tries += 1;
+        }) {
+            const rh = std.os.linux.mmap(@ptrFromInt(hint), aligned_sz, prot, map_priv, -1, 0);
+            if (@as(isize, @bitCast(rh)) > 0) {
+                if (rh + aligned_sz <= cap_limit) {
+                    bp.* = @ptrFromInt(rh);
+                    rs.* = aligned_sz;
+                    return STATUS_SUCCESS;
+                }
+                _ = std.os.linux.munmap(@ptrFromInt(rh), aligned_sz);
+            }
+        }
+        return STATUS_NO_MEMORY;
+    }
+
     const res = os_thunks.thunkVirtualAlloc(@ptrCast(bp.*), rs.*, alloc_type, protect) orelse return STATUS_NO_MEMORY;
     bp.* = @ptrCast(res);
-    rs.* = virtual.alignUp(rs.*, virtual.PAGE_SIZE);
+    rs.* = aligned_sz;
     return STATUS_SUCCESS;
 }
 
@@ -1120,7 +1166,10 @@ pub fn thunkNtFreeVirtualMemory(_: usize, base_ptr: ?*?[*]u8, region_size: ?*usi
     const bp = base_ptr orelse return STATUS_INVALID_PARAMETER;
     const sz = if (region_size) |rs| rs.* else 0;
     if (bp.*) |p| {
-        _ = os_thunks.thunkVirtualFree(@ptrCast(p), sz, free_type);
+        const freed = os_thunks.thunkVirtualFree(@ptrCast(p), sz, free_type);
+        if (freed == 0 and builtin.os.tag == .linux and sz > 0) {
+            _ = std.os.linux.munmap(p, virtual.alignUp(sz, virtual.PAGE_SIZE));
+        }
     }
     return STATUS_SUCCESS;
 }

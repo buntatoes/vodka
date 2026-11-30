@@ -33,7 +33,7 @@
 Requires **Zig 0.17.1+**:
 
 ```sh
-# Build all host + multi-arch (x86_64, i386, aarch64) Vodka binaries, DLLs, and utilities
+# Build host Linux x86_64 binaries, Win64/WoW64 (x86_64, i386) PE DLLs, and utilities
 zig build -Doptimize=ReleaseSafe -Dglibc-compat=true
 
 # Optional build flags:
@@ -62,7 +62,7 @@ Vodka serves as the standalone runtime core of an Apache-2.0 Zig compatibility s
 
 ## Hardware Support & Testing
 
-All code in this repository has been live-verified on an **AMD Ryzen CPU** and an **AMD Radeon RX 7900 XT** (**AMD RADV**) GPU on Linux. Experimental host Vulkan/Wayland WSI quirk support (`vodka/src/vk_vendor_quirks.zig`) is included for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, `wp_linux_drm_syncobj_manager_v1` explicit sync, swapchain count clamping) and **Intel Arc / Xe** (ANV: swapchain count clamping and iGPU VRAM synthesis), though live hardware verification on NVIDIA and Intel GPUs is still pending. Testing reports, bug fixes, and contributions on NVIDIA, Intel, and ARM64 systems are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+All code in this repository targets **Linux `x86_64`** (running 64-bit `x86_64` and 32-bit `i386`/WoW64 Windows binaries) and has been live-verified on an **AMD Ryzen CPU** and an **AMD Radeon RX 7900 XT** (**AMD RADV**) GPU. Experimental host Vulkan/Wayland WSI quirk support (`vodka/src/vk_vendor_quirks.zig`) is included for **NVIDIA RTX 2000+** (proprietary & NVK: FIFO Wayland presentation, `wp_linux_drm_syncobj_manager_v1` explicit sync, swapchain count clamping) and **Intel Arc / Xe** (ANV: swapchain count clamping and iGPU VRAM synthesis), though live hardware verification on NVIDIA and Intel GPUs is still pending. Testing reports, bug fixes, and contributions on NVIDIA and Intel Linux `x86_64` systems are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Reporting Game Issues
 

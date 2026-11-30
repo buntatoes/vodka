@@ -684,6 +684,10 @@ pub fn thunkSetDlgItemTextW(_: usize, _: i32, _: ?[*:0]const u16) callconv(win64
     return 1;
 }
 
+pub fn thunkSetDlgItemInt(_: usize, _: i32, _: u32, _: i32) callconv(win64_cc) i32 {
+    return 1;
+}
+
 pub fn thunkGetDlgItem(_: usize, _: i32) callconv(win64_cc) usize {
     return 0;
 }
@@ -1564,7 +1568,8 @@ pub fn thunkRegisterRawInputDevices(p_devs: ?*const anyopaque, num: u32, cb_size
     const RawInputDev = extern struct { usage_page: u16, usage: u16, flags: u32, target: usize };
     if (p_devs) |p| {
         const arr: [*]const RawInputDev = @ptrCast(@alignCast(p));
-        for (0..@min(num, 8)) |i| {
+        for (0..@min(num, 16)) |i| {
+            gui_thunks.registerRawInputDevice(arr[i].usage_page, arr[i].usage, arr[i].flags, arr[i].target);
             gui_thunks.inputTrace("vodka-in: RegRawInput[{d}/{d}]: page=0x{x} usage=0x{x} flags=0x{x} target=0x{x} cb={d}\n", .{
                 i, num, arr[i].usage_page, arr[i].usage, arr[i].flags, arr[i].target, cb_size,
             });
@@ -2981,6 +2986,7 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "PtInRect", @intFromPtr(&thunkPtInRect) },
         .{ "QueryDisplayConfig", @intFromPtr(&thunkQueryDisplayConfig) },
         .{ "RegisterClipboardFormatW", @intFromPtr(&thunkRegisterClipboardFormatW) },
+        .{ "RegisterDeviceNotificationA", @intFromPtr(&thunkRegisterDeviceNotificationW) },
         .{ "RegisterDeviceNotificationW", @intFromPtr(&thunkRegisterDeviceNotificationW) },
         .{ "RegisterRawInputDevices", @intFromPtr(&thunkRegisterRawInputDevices) },
         .{ "RegisterWindowMessageA", @intFromPtr(&thunkRegisterWindowMessageA) },
@@ -2991,6 +2997,7 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "SetCapture", @intFromPtr(&thunkSetCapture) },
         .{ "SetClipboardData", @intFromPtr(&thunkSetClipboardData) },
         .{ "SetCursorPos", @intFromPtr(&thunkSetCursorPos) },
+        .{ "SetDlgItemInt", @intFromPtr(&thunkSetDlgItemInt) },
         .{ "SetDlgItemTextA", @intFromPtr(&thunkSetDlgItemTextA) },
         .{ "SetDlgItemTextW", @intFromPtr(&thunkSetDlgItemTextW) },
         .{ "SetTimer", @intFromPtr(&thunkSetTimer) },

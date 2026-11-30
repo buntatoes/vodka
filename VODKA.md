@@ -4,7 +4,7 @@ Vodka is a standalone Windows compatibility runtime built from scratch in **Zig*
 
 ## Design Principles
 
-- **Zig + Inline Assembly**: Core Linux ELF loaders/preloaders, NT kernel daemon, dual X11/XWayland + opt-in Wayland display backends, Vulkan 1.4 WSI bridge, PE-to-Unix host module bridge (`unix_bridge.zig`), PipeWire/ALSA WASAPI audio engine, SEH/VEH signal-recovery engine, PE64 & 32-bit WoW64 executors, Windows PE DLLs, and developer tools are written in Zig with explicit architecture-specific inline assembly (`x86_64`, `i386`, `aarch64`, `arm`).
+- **Zig + Inline Assembly**: Core Linux ELF loaders/preloaders, NT kernel daemon, dual X11/XWayland + opt-in Wayland display backends, Vulkan 1.4 WSI bridge, PE-to-Unix host module bridge (`unix_bridge.zig`), PipeWire/ALSA WASAPI audio engine, SEH/VEH signal-recovery engine, PE64 & 32-bit WoW64 executors, Windows PE DLLs, and developer tools are written in pure Zig with explicit inline assembly (`x86_64`, `i386`) and zero tracked C/C++ source files.
 - **Standalone Apache-2.0 Codebase**: 100% original code under [LICENSE](LICENSE) (`Apache-2.0`), with zero legacy C build systems (`autoconf`, `make`, or external C runtime trees).
 - **Direct OS / Hardware Integration**: Native Linux `/dev/ntsync`, `epoll`, `AF_UNIX` binary RPC, `sigaction` → Windows SEH/VEH, hardware `CS=0x23` 32-bit WoW64 execution, X11/XWayland (default for Steam Overlay `LD_PRELOAD`) + direct Wayland wire protocol (`wl_shm`, `xdg-shell`, `wp_fractional_scale_v1`, `wp_viewporter`), dynamic `libvulkan.so.1`, and PipeWire/ALSA audio.
 
@@ -25,8 +25,8 @@ zig build test
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `-Dglibc-compat=true` | `false` | Target `glibc 2.31` for Steam Linux Runtime compatibility. |
-| `-Dmulti-arch=<bool>` | `true` | Cross-compile `vodka-loader`, `vodka64`, `vodka-preloader`, and `vodka64-preloader` for `x86_64`, `i386`, and `aarch64`. |
-| `-Dwith-pe-dlls=<bool>` | `true` | Cross-compile native Zig Windows PE DLLs (`x86_64`, `i386`, `aarch64`). |
+| `-Dmulti-arch=<bool>` | `true` | Cross-compile `vodka-loader`, `vodka64`, `vodka-preloader`, and `vodka64-preloader` across Unix targets (`x86_64`, `i386`). |
+| `-Dwith-pe-dlls=<bool>` | `true` | Cross-compile native Zig Windows PE DLLs (`x86_64-windows` and `i386-windows` for Win64/WoW64). |
 | `-Ddll-set=<tier>` | `full` | Windows PE DLL tier to build: `core`, `gaming`, or `full`. |
 | `-Dbindir=<path>` / `-Dlibdir=<path>` | `/usr/local/bin` / `/usr/local/lib` | Configured installation paths embedded in the `vodka` CLI launcher. |
 
@@ -50,8 +50,8 @@ zig build test
 ### Developer & Build Toolchain (`zig-out/bin/`)
 - `vodka-idl`, `vodka-rc`, `vodka-mc`, `vodka-dump`, `vodka-build`, `vodka-gcc`, `vodka-makedep`, `vodka-maker`, `vodka-triple`, `vodka-unicode`, `vodka-proto`, `vodka-sfnt2fon`, `vodka-xftmpl`, `vodka-install`, `vodka-winapi`, `vodka-specgen`, `vodka-dev`, `vodka-ci`, `vodka-dbg`
 
-### Cross-Compiled Windows PE Modules (`zig-out/lib/vodka/{x86_64,i386,aarch64}-windows/`)
-- **729** cross-compiled Windows PE DLLs across `x86_64-windows`, `i386-windows`, and `aarch64-windows` (`vodka/build/dll_manifest.zig`)
+### Cross-Compiled Windows PE Modules (`zig-out/lib/vodka/{x86_64,i386}-windows/`)
+- **729** cross-compiled Windows PE DLLs across `x86_64-windows` and `i386-windows` (`vodka/build/dll_manifest.zig`)
 - **100+** native Windows CLI utilities (`cmd.exe`, `hostname.exe`, `whoami.exe`, `regedit.exe`, `taskmgr.exe`, `explorer.exe`, `vodkacfg.exe`, `vodkaconsole.exe`, `vodkadbg.exe`, etc.)
 - Live PE64 & PE32 verification binaries (`vodka_wow64_smoke.exe`, `vodka_os_test.exe`, `vodka_gui_smoke.exe`, `vodka_vk_test.exe`, `vodka_vk_triangle.exe`, `vodka_vk_3d.exe`, `vodka_server_rpc_test.exe`, `vodka_dxgi_d3d11_test.exe`, `vodka_phase{1..8}_*_test.exe`)
 

@@ -313,6 +313,15 @@ pub const SListHeader = extern struct {
     Region: u64 = 0,
 };
 
+pub const OsVersionInfoW = extern struct {
+    dwOSVersionInfoSize: u32 = 0,
+    dwMajorVersion: u32 = 0,
+    dwMinorVersion: u32 = 0,
+    dwBuildNumber: u32 = 0,
+    dwPlatformId: u32 = 0,
+    szCSDVersion: [128]u16 = @splat(0),
+};
+
 pub const OsVersionInfoExW = extern struct {
     dwOSVersionInfoSize: u32 = 0,
     dwMajorVersion: u32 = 0,
@@ -917,6 +926,20 @@ pub fn thunkGetFileAttributesExW(
     return 1;
 }
 
+pub fn thunkGetFileAttributesExA(
+    name_a: ?[*:0]const u8,
+    info_level: u32,
+    out_data: ?*Win32FileAttributeData,
+) callconv(win64_cc) i32 {
+    const a = name_a orelse return 0;
+    const src = std.mem.span(a);
+    const allocator = std.heap.c_allocator;
+    const wbuf = allocator.allocSentinel(u16, src.len * 2 + 1, 0) catch return 0;
+    defer allocator.free(wbuf);
+    _ = writeUtf8ToUtf16(src, wbuf[0 .. wbuf.len + 1]);
+    return thunkGetFileAttributesExW(wbuf.ptr, info_level, out_data);
+}
+
 pub fn thunkSetFileAttributesW(name_w: ?[*:0]const u16, attrs: u32) callconv(win64_cc) i32 {
     const w = name_w orelse return 0;
     const allocator = std.heap.c_allocator;
@@ -1405,9 +1428,39 @@ pub fn thunkGetEnvironmentStringsW() callconv(win64_cc) ?[*]u16 {
     var out: std.ArrayList(u16) = .empty;
     defer out.deinit(allocator);
 
+    const win_defaults = [_][2][]const u8{
+        .{ "USERPROFILE", "C:\\users\\steamuser" },
+        .{ "APPDATA", "C:\\users\\steamuser\\AppData\\Roaming" },
+        .{ "LOCALAPPDATA", "C:\\users\\steamuser\\AppData\\Local" },
+        .{ "PROGRAMDATA", "C:\\ProgramData" },
+        .{ "ALLUSERSPROFILE", "C:\\ProgramData" },
+        .{ "ProgramFiles", "C:\\Program Files" },
+        .{ "ProgramFiles(x86)", "C:\\Program Files (x86)" },
+        .{ "SYSTEMROOT", "C:\\Windows" },
+        .{ "WINDIR", "C:\\Windows" },
+        .{ "SYSTEMDRIVE", "C:" },
+        .{ "HOMEDRIVE", "C:" },
+        .{ "HOMEPATH", "\\users\\steamuser" },
+        .{ "TEMP", "Z:\\tmp" },
+        .{ "TMP", "Z:\\tmp" },
+        .{ "USERNAME", "steamuser" },
+        .{ "COMPUTERNAME", "VODKA-PC" },
+        .{ "OS", "Windows_NT" },
+        .{ "PROCESSOR_ARCHITECTURE", "AMD64" },
+    };
+    var seen_defaults: [win_defaults.len]bool = @splat(false);
+
     var idx: usize = 0;
     while (environ[idx]) |entry_z| : (idx += 1) {
         const s = std.mem.span(entry_z);
+        if (std.mem.indexOfScalar(u8, s, '=')) |eq| {
+            const key = s[0..eq];
+            for (win_defaults, 0..) |wd, di| {
+                if (!seen_defaults[di] and asciiEqlIgnoreCase(key, wd[0])) {
+                    seen_defaults[di] = true;
+                }
+            }
+        }
         var i: usize = 0;
         while (i < s.len) {
             const seq = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
@@ -1426,6 +1479,13 @@ pub fn thunkGetEnvironmentStringsW() callconv(win64_cc) ?[*]u16 {
                 out.append(allocator, @intCast(0xDC00 | (v & 0x3FF))) catch return null;
             }
         }
+        out.append(allocator, 0) catch return null;
+    }
+    for (win_defaults, 0..) |wd, di| {
+        if (seen_defaults[di]) continue;
+        for (wd[0]) |ch| out.append(allocator, ch) catch return null;
+        out.append(allocator, '=') catch return null;
+        for (wd[1]) |ch| out.append(allocator, ch) catch return null;
         out.append(allocator, 0) catch return null;
     }
     if (out.items.len == 0) out.append(allocator, 0) catch return null;
@@ -1741,6 +1801,60 @@ pub fn thunkGetTimeFormatW(
     if (cch < needed) return 0;
     for (formatted, 0..) |c, i| out_w.?[i] = c;
     out_w.?[formatted.len] = 0;
+    return needed;
+}
+
+pub fn thunkGetDateFormatA(
+    _: u32,
+    _: u32,
+    date_opt: ?*const SystemTime,
+    _: ?[*:0]const u8,
+    out_a: ?[*]u8,
+    cch: i32,
+) callconv(win64_cc) i32 {
+    var st: SystemTime = undefined;
+    if (date_opt) |d| {
+        st = d.*;
+    } else {
+        thunkGetLocalTime(&st);
+    }
+    var buf: [32]u8 = undefined;
+    const formatted = std.fmt.bufPrint(&buf, "{d:0>2}/{d:0>2}/{d:0>4}", .{ st.wMonth, st.wDay, st.wYear }) catch return 0;
+    const needed: i32 = @intCast(formatted.len + 1);
+    if (cch == 0 or out_a == null) return needed;
+    if (cch < needed) {
+        os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    @memcpy(out_a.?[0..formatted.len], formatted);
+    out_a.?[formatted.len] = 0;
+    return needed;
+}
+
+pub fn thunkGetTimeFormatA(
+    _: u32,
+    _: u32,
+    time_opt: ?*const SystemTime,
+    _: ?[*:0]const u8,
+    out_a: ?[*]u8,
+    cch: i32,
+) callconv(win64_cc) i32 {
+    var st: SystemTime = undefined;
+    if (time_opt) |t| {
+        st = t.*;
+    } else {
+        thunkGetLocalTime(&st);
+    }
+    var buf: [32]u8 = undefined;
+    const formatted = std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ st.wHour, st.wMinute, st.wSecond }) catch return 0;
+    const needed: i32 = @intCast(formatted.len + 1);
+    if (cch == 0 or out_a == null) return needed;
+    if (cch < needed) {
+        os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    @memcpy(out_a.?[0..formatted.len], formatted);
+    out_a.?[formatted.len] = 0;
     return needed;
 }
 
@@ -2888,6 +3002,65 @@ pub fn thunkVerifyVersionInfoW(ver_opt: ?*const OsVersionInfoExW, type_mask: u32
         }
     }
     return 1;
+}
+
+pub fn thunkQueueUserWorkItem(func_opt: ?*const anyopaque, ctx: ?*anyopaque, _: u32) callconv(win64_cc) i32 {
+    const func_ptr = func_opt orelse return 0;
+    const h = os_thunks.thunkCreateThread(
+        null,
+        0,
+        @intFromPtr(func_ptr),
+        if (ctx) |p| @intFromPtr(p) else 0,
+        0,
+        null,
+    );
+    if (h == 0) return 0;
+    _ = os_thunks.thunkCloseHandle(h);
+    return 1;
+}
+
+pub fn thunkFreeLibraryWhenCallbackReturns(_: ?*anyopaque, _: usize) callconv(win64_cc) void {}
+
+pub fn thunkSetPriorityClass(_: usize, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkSetHandleCount(num: u32) callconv(win64_cc) u32 {
+    return num;
+}
+
+pub fn thunkRtlGetVersion(ver_opt: ?*OsVersionInfoW) callconv(win64_cc) i32 {
+    const v = ver_opt orelse return @bitCast(@as(u32, 0xC000000D)); // STATUS_INVALID_PARAMETER
+    const sz = v.dwOSVersionInfoSize;
+    v.dwMajorVersion = 10;
+    v.dwMinorVersion = 0;
+    v.dwBuildNumber = 19045;
+    v.dwPlatformId = 2; // VER_PLATFORM_WIN32_NT
+    v.szCSDVersion[0] = 0;
+    if (sz >= @sizeOf(OsVersionInfoExW)) {
+        const ex: *OsVersionInfoExW = @ptrCast(v);
+        ex.wServicePackMajor = 0;
+        ex.wServicePackMinor = 0;
+        ex.wSuiteMask = 0x0100; // VER_SUITE_SINGLEUSERTS
+        ex.wProductType = 1; // VER_NT_WORKSTATION
+        ex.wReserved = 0;
+    }
+    return 0; // STATUS_SUCCESS
+}
+
+pub fn thunkRtlVerifyVersionInfo(ver_opt: ?*const OsVersionInfoExW, type_mask: u32, cond_mask: u64) callconv(win64_cc) i32 {
+    if (thunkVerifyVersionInfoW(ver_opt, type_mask, cond_mask) != 0) return 0;
+    return @bitCast(@as(u32, 0xC0000059)); // STATUS_REVISION_MISMATCH
+}
+
+pub fn thunkRtlGetDeviceFamilyInfoEnum(
+    uap_info_opt: ?*u64,
+    device_family_opt: ?*u32,
+    device_form_opt: ?*u32,
+) callconv(win64_cc) void {
+    if (uap_info_opt) |p| p.* = 0x000A_0000_4A65_0000; // 10.0.19045.0
+    if (device_family_opt) |p| p.* = 3; // DEVICEFAMILYINFOENUM_DESKTOP
+    if (device_form_opt) |p| p.* = 0; // DEVICEFAMILYDEVICEFORM_UNKNOWN
 }
 
 // ============================================================================
@@ -4598,6 +4771,7 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "MoveFileExW", @intFromPtr(&thunkMoveFileExW) },
         .{ "ReplaceFileW", @intFromPtr(&thunkReplaceFileW) },
         .{ "RemoveDirectoryW", @intFromPtr(&thunkRemoveDirectoryW) },
+        .{ "GetFileAttributesExA", @intFromPtr(&thunkGetFileAttributesExA) },
         .{ "GetFileAttributesExW", @intFromPtr(&thunkGetFileAttributesExW) },
         .{ "SetFileAttributesW", @intFromPtr(&thunkSetFileAttributesW) },
         .{ "GetFileInformationByHandle", @intFromPtr(&thunkGetFileInformationByHandle) },
@@ -4630,7 +4804,9 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "GetTimeZoneInformationForYear", @intFromPtr(&thunkGetTimeZoneInformationForYear) },
         .{ "SystemTimeToTzSpecificLocalTime", @intFromPtr(&thunkSystemTimeToTzSpecificLocalTime) },
         .{ "GetSystemTimes", @intFromPtr(&thunkGetSystemTimes) },
+        .{ "GetDateFormatA", @intFromPtr(&thunkGetDateFormatA) },
         .{ "GetDateFormatW", @intFromPtr(&thunkGetDateFormatW) },
+        .{ "GetTimeFormatA", @intFromPtr(&thunkGetTimeFormatA) },
         .{ "GetTimeFormatW", @intFromPtr(&thunkGetTimeFormatW) },
         // Kernel32 (memory & heap)
         .{ "GlobalAlloc", @intFromPtr(&thunkGlobalAlloc) },
@@ -4659,6 +4835,10 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "SleepEx", @intFromPtr(&thunkSleepEx) },
         .{ "ExitThread", @intFromPtr(&thunkExitThread) },
         .{ "FreeLibraryAndExitThread", @intFromPtr(&thunkFreeLibraryAndExitThread) },
+        .{ "FreeLibraryWhenCallbackReturns", @intFromPtr(&thunkFreeLibraryWhenCallbackReturns) },
+        .{ "QueueUserWorkItem", @intFromPtr(&thunkQueueUserWorkItem) },
+        .{ "SetPriorityClass", @intFromPtr(&thunkSetPriorityClass) },
+        .{ "SetHandleCount", @intFromPtr(&thunkSetHandleCount) },
         // Kernel32 (strings, locales, codepages)
         .{ "CompareStringEx", @intFromPtr(&thunkCompareStringEx) },
         .{ "CompareStringW", @intFromPtr(&thunkCompareStringW) },
@@ -4729,6 +4909,10 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "Thread32Next", @intFromPtr(&thunkThread32Next) },
         .{ "VerSetConditionMask", @intFromPtr(&thunkVerSetConditionMask) },
         .{ "VerifyVersionInfoW", @intFromPtr(&thunkVerifyVersionInfoW) },
+        // Ntdll version & device family
+        .{ "RtlGetVersion", @intFromPtr(&thunkRtlGetVersion) },
+        .{ "RtlVerifyVersionInfo", @intFromPtr(&thunkRtlVerifyVersionInfo) },
+        .{ "RtlGetDeviceFamilyInfoEnum", @intFromPtr(&thunkRtlGetDeviceFamilyInfoEnum) },
         // Advapi32
         .{ "CryptAcquireContextW", @intFromPtr(&thunkCryptAcquireContextW) },
         .{ "CryptCreateHash", @intFromPtr(&thunkCryptCreateHash) },
@@ -5161,4 +5345,87 @@ test "unity_core_thunks resolves all required exports, ordinals, CPU topology, s
     const tu: *const TokenUserLayout = @ptrCast(&tok_buf);
     const sub1 = thunkGetSidSubAuthority(tu.Sid, 1).?;
     try std.testing.expectEqual(@as(u32, 1000), sub1.*);
+}
+
+var g_test_qwi_done = std.atomic.Value(u32).init(0);
+fn testQueueUserWorkItemCb(ctx: ?*anyopaque) callconv(win64_cc) u32 {
+    const val: u32 = if (ctx) |p| @intCast(@intFromPtr(p)) else 0;
+    g_test_qwi_done.store(val, .release);
+    return 0;
+}
+
+test "unity_core_thunks Phase 1 universal kernel32 and ntdll thunks" {
+    const syms = [_][]const u8{
+        "QueueUserWorkItem",
+        "FreeLibraryWhenCallbackReturns",
+        "SetPriorityClass",
+        "SetHandleCount",
+        "GetFileAttributesExA",
+        "GetDateFormatA",
+        "GetTimeFormatA",
+        "RtlGetVersion",
+        "RtlVerifyVersionInfo",
+        "RtlGetDeviceFamilyInfoEnum",
+    };
+    for (syms) |sym| {
+        try std.testing.expect(resolve(sym) != null);
+    }
+
+    // SetPriorityClass / SetHandleCount / FreeLibraryWhenCallbackReturns
+    try std.testing.expectEqual(@as(i32, 1), thunkSetPriorityClass(0, 0x20));
+    try std.testing.expectEqual(@as(u32, 64), thunkSetHandleCount(64));
+    thunkFreeLibraryWhenCallbackReturns(null, 0);
+
+    // GetFileAttributesExA on Z:\tmp
+    var attr: Win32FileAttributeData = .{};
+    try std.testing.expectEqual(@as(i32, 1), thunkGetFileAttributesExA("Z:\\tmp", 0, &attr));
+    try std.testing.expect((attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+
+    // GetDateFormatA / GetTimeFormatA
+    const st = SystemTime{
+        .wYear = 2026,
+        .wMonth = 11,
+        .wDay = 30,
+        .wHour = 9,
+        .wMinute = 5,
+        .wSecond = 7,
+    };
+    var dbuf: [16]u8 = @splat(0);
+    try std.testing.expectEqual(@as(i32, 11), thunkGetDateFormatA(0x0409, 0, &st, null, &dbuf, 16));
+    try std.testing.expectEqualStrings("11/30/2026", dbuf[0..10]);
+    var tbuf: [16]u8 = @splat(0);
+    try std.testing.expectEqual(@as(i32, 9), thunkGetTimeFormatA(0x0409, 0, &st, null, &tbuf, 16));
+    try std.testing.expectEqualStrings("09:05:07", tbuf[0..8]);
+
+    // RtlGetVersion (both base and Ex sizes) & RtlVerifyVersionInfo
+    var osv_base = OsVersionInfoW{ .dwOSVersionInfoSize = @sizeOf(OsVersionInfoW) };
+    try std.testing.expectEqual(@as(i32, 0), thunkRtlGetVersion(&osv_base));
+    try std.testing.expectEqual(@as(u32, 10), osv_base.dwMajorVersion);
+    try std.testing.expectEqual(@as(u32, 19045), osv_base.dwBuildNumber);
+
+    var osv_ex = OsVersionInfoExW{ .dwOSVersionInfoSize = @sizeOf(OsVersionInfoExW) };
+    try std.testing.expectEqual(@as(i32, 0), thunkRtlGetVersion(@ptrCast(&osv_ex)));
+    try std.testing.expectEqual(@as(u8, 1), osv_ex.wProductType);
+
+    var cm: u64 = 0;
+    cm = thunkVerSetConditionMask(cm, 0x02, 3); // VER_MAJORVERSION >=
+    try std.testing.expectEqual(@as(i32, 0), thunkRtlVerifyVersionInfo(&osv_ex, 0x02, cm));
+
+    // RtlGetDeviceFamilyInfoEnum
+    var uap: u64 = 0;
+    var fam: u32 = 0;
+    var form: u32 = 99;
+    thunkRtlGetDeviceFamilyInfoEnum(&uap, &fam, &form);
+    try std.testing.expect(uap != 0);
+    try std.testing.expectEqual(@as(u32, 3), fam);
+    try std.testing.expectEqual(@as(u32, 0), form);
+
+    // QueueUserWorkItem
+    g_test_qwi_done.store(0, .release);
+    try std.testing.expectEqual(@as(i32, 1), thunkQueueUserWorkItem(@ptrCast(&testQueueUserWorkItemCb), @ptrFromInt(0xCAFE), 0));
+    var spins: usize = 0;
+    while (g_test_qwi_done.load(.acquire) != 0xCAFE and spins < 200) : (spins += 1) {
+        os_thunks.thunkSleep(5);
+    }
+    try std.testing.expectEqual(@as(u32, 0xCAFE), g_test_qwi_done.load(.acquire));
 }

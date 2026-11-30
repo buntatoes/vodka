@@ -24,7 +24,8 @@ pub const EXCEPTION_UNWINDING: u32 = 0x00000002;
 pub const EXCEPTION_EXIT_UNWIND: u32 = 0x00000004;
 pub const EXCEPTION_TARGET_UNWIND: u32 = 0x00000040;
 pub const STATUS_UNWIND: u32 = 0xC0000027;
-pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x80000026;
+pub const STATUS_LONGJUMP: u32 = 0x80000026;
+pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x80000029;
 
 pub const ExceptionContinueExecution: u32 = 0;
 pub const ExceptionContinueSearch: u32 = 1;
@@ -652,6 +653,7 @@ fn vodkaRestoreContextAsm(ctx: *const Context64) callconv(.c) noreturn {
 
 pub fn thunkRtlRestoreContext(ctx_opt: ?*Context64, exc_opt: ?*ExceptionRecord) callconv(win64_cc) void {
     const ctx = ctx_opt orelse return;
+    tls_active_exc_ctx = null;
     if (exc_opt) |er| {
         if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
             const ConsolidateFn = *const fn (*ExceptionRecord) callconv(win64_cc) u64;
@@ -814,7 +816,6 @@ export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context
             continue;
         }
 
-        const prev_ctx = cur_ctx;
         var next_ctx = cur_ctx;
         var handler_data: ?*anyopaque = null;
         var establisher: usize = 0;
@@ -852,7 +853,7 @@ export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context
         }
 
         if (is_target) {
-            var restore_ctx = prev_ctx;
+            var restore_ctx = cur_ctx;
             restore_ctx.Rax = args.return_value;
             if (rec.ExceptionCode != STATUS_UNWIND_CONSOLIDATE) {
                 restore_ctx.Rip = args.target_ip;
@@ -929,6 +930,24 @@ pub fn thunkRtlUnwindExEntry() callconv(.naked) void {
             \\ movq %%rsp, %%rdi
             \\ leaq 0x30(%%rsp), %%rsi
             \\ call vodkaRtlUnwindExImpl@PLT
+            \\ movq 0xC0(%%rsp), %%rbx
+            \\ movq 0xD0(%%rsp), %%rbp
+            \\ movq 0xD8(%%rsp), %%rsi
+            \\ movq 0xE0(%%rsp), %%rdi
+            \\ movq 0x108(%%rsp), %%r12
+            \\ movq 0x110(%%rsp), %%r13
+            \\ movq 0x118(%%rsp), %%r14
+            \\ movq 0x120(%%rsp), %%r15
+            \\ movups 0x230(%%rsp), %%xmm6
+            \\ movups 0x240(%%rsp), %%xmm7
+            \\ movups 0x250(%%rsp), %%xmm8
+            \\ movups 0x260(%%rsp), %%xmm9
+            \\ movups 0x270(%%rsp), %%xmm10
+            \\ movups 0x280(%%rsp), %%xmm11
+            \\ movups 0x290(%%rsp), %%xmm12
+            \\ movups 0x2A0(%%rsp), %%xmm13
+            \\ movups 0x2B0(%%rsp), %%xmm14
+            \\ movups 0x2C0(%%rsp), %%xmm15
             \\ addq $0x538, %%rsp
             \\ ret
         );
@@ -965,6 +984,8 @@ export fn vodkaRaiseExceptionImpl(a: *const RaiseExcArgs, ctx: *Context64) callc
     if (std.c.getenv("VODKA_TRACE_API") != null) {
         std.debug.print("vodka-api: RaiseException(code=0x{x}, flags=0x{x}, nargs={d}, rip=0x{x})\n", .{ code, flags, num_args, ctx.Rip });
     }
+    // MS_VC_EXCEPTION (MSVC SetThreadName debugger notification): continue cleanly.
+    if (code == 0x406D1388) return;
     var rec = ExceptionRecord{
         .ExceptionCode = code,
         .ExceptionFlags = flags,
@@ -1035,6 +1056,24 @@ pub fn thunkRaiseExceptionEntry() callconv(.naked) void {
             \\ movq %%rsp, %%rdi
             \\ leaq 0x30(%%rsp), %%rsi
             \\ call vodkaRaiseExceptionImpl@PLT
+            \\ movq 0xC0(%%rsp), %%rbx
+            \\ movq 0xD0(%%rsp), %%rbp
+            \\ movq 0xD8(%%rsp), %%rsi
+            \\ movq 0xE0(%%rsp), %%rdi
+            \\ movq 0x108(%%rsp), %%r12
+            \\ movq 0x110(%%rsp), %%r13
+            \\ movq 0x118(%%rsp), %%r14
+            \\ movq 0x120(%%rsp), %%r15
+            \\ movups 0x230(%%rsp), %%xmm6
+            \\ movups 0x240(%%rsp), %%xmm7
+            \\ movups 0x250(%%rsp), %%xmm8
+            \\ movups 0x260(%%rsp), %%xmm9
+            \\ movups 0x270(%%rsp), %%xmm10
+            \\ movups 0x280(%%rsp), %%xmm11
+            \\ movups 0x290(%%rsp), %%xmm12
+            \\ movups 0x2A0(%%rsp), %%xmm13
+            \\ movups 0x2B0(%%rsp), %%xmm14
+            \\ movups 0x2C0(%%rsp), %%xmm15
             \\ addq $0x538, %%rsp
             \\ ret
         );
@@ -1359,5 +1398,40 @@ test "SEH .pdata binary search, RtlVirtualUnwind, RaiseException, and live SIGSE
         try std.testing.expectEqual(EXCEPTION_ACCESS_VIOLATION, g_test_veh_caught_code);
         try std.testing.expectEqual(@as(usize, 0x42), g_test_veh_fault_addr);
         try std.testing.expectEqual(@as(u64, 0x564F444B), recovered);
+    }
+}
+
+var g_test_consolidate_called = std.atomic.Value(bool).init(false);
+var g_test_consolidate_target_rip: u64 = 0;
+
+fn testConsolidateCallback(er: *ExceptionRecord) callconv(win64_cc) u64 {
+    if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE) {
+        g_test_consolidate_called.store(true, .release);
+    }
+    return g_test_consolidate_target_rip;
+}
+
+test "SEH STATUS_UNWIND_CONSOLIDATE invokes callback and resumes at continuation RIP" {
+    try std.testing.expectEqual(@as(u32, 0x80000026), STATUS_LONGJUMP);
+    try std.testing.expectEqual(@as(u32, 0x80000029), STATUS_UNWIND_CONSOLIDATE);
+
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        const capture: *const fn (*Context64) callconv(win64_cc) void = @ptrCast(&thunkRtlCaptureContextEntry);
+        var ctx = Context64{};
+        g_test_consolidate_called.store(false, .release);
+        g_test_consolidate_target_rip = 0;
+        capture(&ctx);
+        if (!g_test_consolidate_called.load(.acquire)) {
+            g_test_consolidate_target_rip = ctx.Rip;
+            ctx.Rip = 0;
+            var rec = ExceptionRecord{
+                .ExceptionCode = STATUS_UNWIND_CONSOLIDATE,
+                .NumberParameters = 1,
+            };
+            rec.ExceptionInformation[0] = @intFromPtr(&testConsolidateCallback);
+            thunkRtlRestoreContext(&ctx, &rec);
+            unreachable;
+        }
+        try std.testing.expect(g_test_consolidate_called.load(.acquire));
     }
 }

@@ -14,6 +14,7 @@ const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const vk_thunks = @import("vk_thunks.zig");
+pub const gl_thunks = @import("gl_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
 const desktop_thunks = @import("desktop_thunks.zig");
 const audio_thunks = @import("audio_thunks.zig");
@@ -25,6 +26,7 @@ pub const unity_core_thunks = @import("unity_core_thunks.zig");
 pub const unity_gui_io_thunks = @import("unity_gui_io_thunks.zig");
 pub const ue5_thunks = @import("ue5_thunks.zig");
 pub const ue4_win32_thunks = @import("ue4_win32_thunks.zig");
+pub const sdl_crt_thunks = @import("sdl_crt_thunks.zig");
 const seh = @import("seh.zig");
 const unix_bridge = @import("unix_bridge.zig");
 const steam_bridge = @import("steam_bridge.zig");
@@ -40,6 +42,7 @@ const O_RDONLY: c_int = 0;
 extern "c" fn open(p: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn access(p: [*:0]const u8, mode: c_int) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn readdir(dirp: *anyopaque) ?*LinuxDirent;
@@ -348,26 +351,45 @@ fn trySteamBridgeHandle(name: []const u8) ?usize {
     return null;
 }
 
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
 // Dynamic loader Win64 thunks bound into loaded PE images.
 fn thunkLoadLibraryA(name_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
-    const ldr = g_active_loader orelse return 0;
-    const n = name_ptr orelse return 0;
+    const ldr = g_active_loader orelse {
+        os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    const n = name_ptr orelse {
+        os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
     const name = std.mem.span(n);
     if (getenv("VODKA_TRACE_THUNK") != null and std.ascii.eqlIgnoreCase(name, "dbghelp.dll")) {
         const last_name: []const u8 = if (seh.g_last_thunk_name) |p| std.mem.span(p) else "<none>";
         std.debug.print("vodka-trace: dbghelp.dll loaded! last_thunk={s}\n", .{last_name});
     }
     const res: usize = trySteamBridgeHandle(name) orelse (if (ldr.loadDllByName(name)) |mod| mod.base else |_| (builtinPseudoHandle(name) orelse 0));
+    if (res == 0) os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
     if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryA(\"{s}\") -> 0x{x}\n", .{ name, res });
     return res;
 }
 
 fn thunkLoadLibraryW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
-    const ldr = g_active_loader orelse return 0;
-    const w = name_ptr orelse return 0;
-    const utf8 = path_mod.utf16ZToUtf8Alloc(ldr.allocator, w) catch return 0;
+    const ldr = g_active_loader orelse {
+        os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    const w = name_ptr orelse {
+        os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    const utf8 = path_mod.utf16ZToUtf8Alloc(ldr.allocator, w) catch {
+        os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
     defer ldr.allocator.free(utf8);
     const res: usize = trySteamBridgeHandle(utf8) orelse (if (ldr.loadDllByName(utf8)) |mod| mod.base else |_| (builtinPseudoHandle(utf8) orelse 0));
+    if (res == 0) os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
     if (traceLoadEnabled()) std.debug.print("vodka-trace: LoadLibraryW(\"{s}\") -> 0x{x}\n", .{ utf8, res });
     return res;
 }
@@ -862,6 +884,7 @@ pub const ModuleLoader = struct {
         if (resolveLoaderThunk(func_name)) |addr| return addr;
         if (reg_thunks.resolveRegThunk(func_name)) |addr| return addr;
         if (vk_thunks.resolveVkThunk(func_name)) |addr| return addr;
+        if (gl_thunks.resolveGlThunk(func_name)) |addr| return addr;
         if (net_input_thunks.resolveNetInputThunk(func_name)) |addr| return addr;
         if (desktop_thunks.resolveDesktopThunk(func_name)) |addr| return addr;
         if (audio_thunks.resolveAudioThunk(func_name)) |addr| return addr;
@@ -880,6 +903,7 @@ pub const ModuleLoader = struct {
         if (unix_bridge.resolveUnixBridgeThunk(func_name)) |addr| return addr;
         if (ue5_thunks.resolve(func_name)) |addr| return addr;
         if (ue4_win32_thunks.resolve(func_name)) |addr| return addr;
+        if (sdl_crt_thunks.resolveSdlCrtThunk(func_name)) |addr| return addr;
         return null;
     }
 
@@ -1359,6 +1383,32 @@ pub const LoadError = pe.PeError || error{
         return @intFromPtr(stub);
     }
 
+    fn hasAppLocalNativeDll(self: *const ModuleLoader, dll_name: []const u8) bool {
+        if (builtinPseudoHandle(dll_name) != null) return false;
+        if (self.search_dirs.items.len == 0) return false;
+        const base_only = if (std.mem.lastIndexOfAny(u8, dll_name, "\\/")) |sep|
+            dll_name[sep + 1 ..]
+        else
+            dll_name;
+        var lower_buf: [256]u8 = undefined;
+        const lower_len = @min(base_only.len, lower_buf.len);
+        for (0..lower_len) |i| lower_buf[i] = std.ascii.toLower(base_only[i]);
+        const lower = lower_buf[0..lower_len];
+        const dir = self.search_dirs.items[0];
+        var path_buf: [1024]u8 = undefined;
+        if (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/{s}", .{ dir, lower })) |p| {
+            path_buf[p.len] = 0;
+            if (access(@ptrCast(&path_buf), 0) == 0) return true;
+        } else |_| {}
+        if (!std.mem.eql(u8, base_only, lower)) {
+            if (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/{s}", .{ dir, base_only })) |p| {
+                path_buf[p.len] = 0;
+                if (access(@ptrCast(&path_buf), 0) == 0) return true;
+            } else |_| {}
+        }
+        return false;
+    }
+
     fn resolveSingleImport(self: *ModuleLoader, dll_name: []const u8, func_name: []const u8) !usize {
         const mode = getDllOverrideMode(dll_name);
         if (mode == .disabled) return error.UnresolvedImport;
@@ -1386,7 +1436,18 @@ pub const LoadError = pe.PeError || error{
                 if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 return error.UnresolvedImport;
             },
-            .default, .builtin_then_native => {
+            .default => {
+                // App-local non-builtin DLLs (e.g. game-shipped MSVCP120.dll / MSVCR120.dll /
+                // love.dll / SDL2.dll) must resolve against their own native exports first so
+                // their C++ ABI and CRT heap are never split across builtin stubs.
+                if (self.hasAppLocalNativeDll(effective_dll)) {
+                    if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                }
+                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+                if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
+                return error.UnresolvedImport;
+            },
+            .builtin_then_native => {
                 if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
                 return error.UnresolvedImport;
@@ -1485,6 +1546,8 @@ pub const LoadError = pe.PeError || error{
 test "ModuleLoader resolves loader thunks and case-insensitive names" {
     std.testing.refAllDecls(unity_core_thunks);
     std.testing.refAllDecls(ue4_win32_thunks);
+    std.testing.refAllDecls(gl_thunks);
+    std.testing.refAllDecls(sdl_crt_thunks);
     std.testing.refAllDecls(steam_bridge);
     try std.testing.expect(resolveLoaderThunk("LoadLibraryA") != null);
     try std.testing.expect(resolveLoaderThunk("GetProcAddress") != null);

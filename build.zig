@@ -307,6 +307,10 @@ pub fn build(b: *std.Build) void {
                     .strip = (optimize != .debug),
                 });
                 dll_mod.addImport("vodka_dll_common", dll_common_mod);
+                if (std.mem.startsWith(u8, ds.name, "xaudio2_")) {
+                    dll_mod.linkSystemLibrary("kernel32", .{});
+                    dll_mod.linkSystemLibrary("ole32", .{});
+                }
                 const dll_lib = b.addLibrary(.{
                     .name = ds.name,
                     .linkage = .dynamic,

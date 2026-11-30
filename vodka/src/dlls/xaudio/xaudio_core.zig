@@ -135,7 +135,7 @@ fn decObjects() void {
     if (prev > 0) _ = g_active_objects.fetchSub(1, .monotonic);
 }
 
-fn writeUtf16Ascii(dst: []u16, src: []const u8) void {
+fn writeUtf16Ascii(dst: []align(1) u16, src: []const u8) void {
     if (dst.len == 0) return;
     const n: usize = @min(dst.len - 1, src.len);
     for (0..n) |i| dst[i] = src[i];
@@ -160,42 +160,45 @@ pub const XAUDIO2_DEFAULT_CHANNELS: u32 = 0;
 pub const XAUDIO2_DEFAULT_SAMPLERATE: u32 = 0;
 pub const XAUDIO2_DEFAULT_FREQ_RATIO: f32 = 2.0;
 
+// Windows xaudio2.h wraps all public XAudio2 structs in `#pragma pack(push, 1)`.
+// On x86_64 Windows this places e.g. XAUDIO2_BUFFER.pContext at offset 36 (not 40)
+// and XAUDIO2_VOICE_STATE.SamplesPlayed at offset 12 (not 16).
 pub const WAVEFORMATEX = extern struct {
-    wFormatTag: u16,
-    nChannels: u16,
-    nSamplesPerSec: u32,
-    nAvgBytesPerSec: u32,
-    nBlockAlign: u16,
-    wBitsPerSample: u16,
-    cbSize: u16,
+    wFormatTag: u16 align(1),
+    nChannels: u16 align(1),
+    nSamplesPerSec: u32 align(1),
+    nAvgBytesPerSec: u32 align(1),
+    nBlockAlign: u16 align(1),
+    wBitsPerSample: u16 align(1),
+    cbSize: u16 align(1),
 };
 
 pub const XAUDIO2_VOICE_DETAILS = extern struct {
-    CreationFlags: u32,
-    ActiveFlags: u32,
-    InputChannels: u32,
-    InputSampleRate: u32,
+    CreationFlags: u32 align(1),
+    ActiveFlags: u32 align(1),
+    InputChannels: u32 align(1),
+    InputSampleRate: u32 align(1),
 };
 
 pub const XAUDIO2_SEND_DESCRIPTOR = extern struct {
-    Flags: u32,
-    pOutputVoice: ?*anyopaque,
+    Flags: u32 align(1),
+    pOutputVoice: ?*anyopaque align(1),
 };
 
 pub const XAUDIO2_VOICE_SENDS = extern struct {
-    SendCount: u32,
-    pSends: ?[*]const XAUDIO2_SEND_DESCRIPTOR,
+    SendCount: u32 align(1),
+    pSends: ?[*]const XAUDIO2_SEND_DESCRIPTOR align(1),
 };
 
 pub const XAUDIO2_EFFECT_DESCRIPTOR = extern struct {
-    pEffect: ?*anyopaque,
-    InitialState: DllBool,
-    OutputChannels: u32,
+    pEffect: ?*anyopaque align(1),
+    InitialState: DllBool align(1),
+    OutputChannels: u32 align(1),
 };
 
 pub const XAUDIO2_EFFECT_CHAIN = extern struct {
-    EffectCount: u32,
-    pEffectDescriptors: ?[*]const XAUDIO2_EFFECT_DESCRIPTOR,
+    EffectCount: u32 align(1),
+    pEffectDescriptors: ?[*]const XAUDIO2_EFFECT_DESCRIPTOR align(1),
 };
 
 pub const XAUDIO2_FILTER_TYPE = enum(u32) {
@@ -208,61 +211,76 @@ pub const XAUDIO2_FILTER_TYPE = enum(u32) {
 };
 
 pub const XAUDIO2_FILTER_PARAMETERS = extern struct {
-    Type: u32,
-    Frequency: f32,
-    OneOverQ: f32,
+    Type: u32 align(1),
+    Frequency: f32 align(1),
+    OneOverQ: f32 align(1),
 };
 
 pub const XAUDIO2_BUFFER = extern struct {
-    Flags: u32,
-    AudioBytes: u32,
-    pAudioData: ?[*]const u8,
-    PlayBegin: u32,
-    PlayLength: u32,
-    LoopBegin: u32,
-    LoopLength: u32,
-    LoopCount: u32,
-    pContext: ?*anyopaque,
+    Flags: u32 align(1),
+    AudioBytes: u32 align(1),
+    pAudioData: ?[*]const u8 align(1),
+    PlayBegin: u32 align(1),
+    PlayLength: u32 align(1),
+    LoopBegin: u32 align(1),
+    LoopLength: u32 align(1),
+    LoopCount: u32 align(1),
+    pContext: ?*anyopaque align(1),
 };
 
 pub const XAUDIO2_VOICE_STATE = extern struct {
-    pCurrentBufferContext: ?*anyopaque,
-    BuffersQueued: u32,
-    SamplesPlayed: u64,
+    pCurrentBufferContext: ?*anyopaque align(1),
+    BuffersQueued: u32 align(1),
+    SamplesPlayed: u64 align(1),
 };
 
 pub const XAUDIO2_PERFORMANCE_DATA = extern struct {
-    AudioCyclesSinceLastQuery: u64,
-    TotalCyclesSinceLastQuery: u64,
-    MinimumCyclesPerQuantum: u32,
-    MaximumCyclesPerQuantum: u32,
-    MemoryUsageInBytes: u32,
-    CurrentLatencyInSamples: u32,
-    GlitchesSinceEngineStarted: u32,
-    ActiveSourceVoiceCount: u32,
-    TotalSourceVoiceCount: u32,
-    ActiveSubmixVoiceCount: u32,
-    ActiveResamplerCount: u32,
-    ActiveMatrixMixCount: u32,
-    ActiveXmaSourceVoices: u32,
-    ActiveXmaStreams: u32,
+    AudioCyclesSinceLastQuery: u64 align(1),
+    TotalCyclesSinceLastQuery: u64 align(1),
+    MinimumCyclesPerQuantum: u32 align(1),
+    MaximumCyclesPerQuantum: u32 align(1),
+    MemoryUsageInBytes: u32 align(1),
+    CurrentLatencyInSamples: u32 align(1),
+    GlitchesSinceEngineStarted: u32 align(1),
+    ActiveSourceVoiceCount: u32 align(1),
+    TotalSourceVoiceCount: u32 align(1),
+    ActiveSubmixVoiceCount: u32 align(1),
+    ActiveResamplerCount: u32 align(1),
+    ActiveMatrixMixCount: u32 align(1),
+    ActiveXmaSourceVoices: u32 align(1),
+    ActiveXmaStreams: u32 align(1),
 };
 
 pub const XAUDIO2_DEBUG_CONFIGURATION = extern struct {
-    TraceMask: u32,
-    BreakMask: u32,
-    LogThreadID: DllBool,
-    LogFileline: DllBool,
-    LogFunctionName: DllBool,
-    LogTiming: DllBool,
+    TraceMask: u32 align(1),
+    BreakMask: u32 align(1),
+    LogThreadID: DllBool align(1),
+    LogFileline: DllBool align(1),
+    LogFunctionName: DllBool align(1),
+    LogTiming: DllBool align(1),
 };
 
 pub const XAUDIO2_DEVICE_DETAILS = extern struct {
-    DeviceID: [256]u16,
-    DisplayName: [256]u16,
-    Role: u32,
-    OutputFormat: WAVEFORMATEX,
+    DeviceID: [256]u16 align(1),
+    DisplayName: [256]u16 align(1),
+    Role: u32 align(1),
+    OutputFormat: WAVEFORMATEX align(1),
+    wValidBitsPerSample: u16 align(1) = 32,
+    dwChannelMask: u32 align(1) = 3,
+    SubFormat: GUID align(1) = .{ .Data1 = 0x00000003, .Data2 = 0x0000, .Data3 = 0x0010, .Data4 = .{ 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } },
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@offsetOf(XAUDIO2_BUFFER, "pContext") != 36) @compileError("XAUDIO2_BUFFER.pContext must be at offset 36");
+        if (@sizeOf(XAUDIO2_BUFFER) != 44) @compileError("XAUDIO2_BUFFER must be 44 bytes");
+        if (@offsetOf(XAUDIO2_VOICE_STATE, "SamplesPlayed") != 12) @compileError("XAUDIO2_VOICE_STATE.SamplesPlayed must be at offset 12");
+        if (@sizeOf(XAUDIO2_VOICE_STATE) != 20) @compileError("XAUDIO2_VOICE_STATE must be 20 bytes");
+        if (@offsetOf(XAUDIO2_SEND_DESCRIPTOR, "pOutputVoice") != 4) @compileError("XAUDIO2_SEND_DESCRIPTOR.pOutputVoice must be at offset 4");
+        if (@offsetOf(XAUDIO2_VOICE_SENDS, "pSends") != 4) @compileError("XAUDIO2_VOICE_SENDS.pSends must be at offset 4");
+        if (@offsetOf(XAUDIO2_EFFECT_CHAIN, "pEffectDescriptors") != 4) @compileError("XAUDIO2_EFFECT_CHAIN.pEffectDescriptors must be at offset 4");
+    }
+}
 
 pub const IXAudio2VoiceCallbackVtbl = extern struct {
     OnVoiceProcessingPassStart: *const fn (*anyopaque, u32) callconv(win_cc) void,
@@ -595,6 +613,7 @@ pub const XAudio2Obj = extern struct {
     running: bool,
     pool_idx: u8,
     master_idx: i8,
+    pump_started: u8,
     callback: ?*IXAudio2EngineCallback,
     debug_cfg: XAUDIO2_DEBUG_CONFIGURATION,
     quanta_rendered: u32,
@@ -1161,11 +1180,23 @@ pub fn mixAudioFrames(engine_raw: *anyopaque, out_interleaved: []f32, frames: us
         if (bytes_per_frame == 0) continue;
 
         var f: usize = 0;
-        while (f < frames and src.queue_count > 0) : (f += 1) {
+        while (f < frames) : (f += 1) {
+            g_lock.lock();
+            if (src.queue_count == 0) {
+                g_lock.unlock();
+                break;
+            }
             const q = &g_source_queues[si][src.queue_head];
+            var fire_buf_start = false;
+            const buf_ctx = q.buf.pContext;
             if (!q.started) {
                 q.started = true;
-                if (src.callback) |vcb| vcb.lpVtbl.OnBufferStart(vcb, q.buf.pContext);
+                fire_buf_start = true;
+            }
+            g_lock.unlock();
+
+            if (fire_buf_start) {
+                if (src.callback) |vcb| vcb.lpVtbl.OnBufferStart(vcb, buf_ctx);
             }
 
             const total_buf_frames: usize = q.buf.AudioBytes / bytes_per_frame;
@@ -1236,7 +1267,7 @@ pub fn mixAudioFrames(engine_raw: *anyopaque, out_interleaved: []f32, frames: us
 
             q.frame_pos += step;
 
-            // Check loop wrap
+            // Check loop wrap or buffer completion
             if (q.loops_remaining > 0 and !src.exit_loop_flag and loop_end > loop_begin and q.frame_pos >= @as(f64, @floatFromInt(loop_end))) {
                 q.frame_pos = @as(f64, @floatFromInt(loop_begin)) + (q.frame_pos - @as(f64, @floatFromInt(loop_end)));
                 if (q.loops_remaining != XAUDIO2_LOOP_INFINITE) {
@@ -1244,12 +1275,16 @@ pub fn mixAudioFrames(engine_raw: *anyopaque, out_interleaved: []f32, frames: us
                 }
                 if (src.callback) |vcb| vcb.lpVtbl.OnLoopEnd(vcb, q.buf.pContext);
             } else if (q.frame_pos >= @as(f64, @floatFromInt(play_end))) {
-                // Buffer finished!
+                // Buffer finished! Pop under lock, then invoke callbacks outside lock.
+                g_lock.lock();
                 const ctx = q.buf.pContext;
                 const eos = (q.buf.Flags & XAUDIO2_END_OF_STREAM) != 0;
-                src.queue_head = @intCast((src.queue_head + 1) % XAUDIO2_MAX_QUEUED_BUFFERS);
-                src.queue_count -= 1;
+                if (src.queue_count > 0) {
+                    src.queue_head = @intCast((src.queue_head + 1) % XAUDIO2_MAX_QUEUED_BUFFERS);
+                    src.queue_count -= 1;
+                }
                 src.exit_loop_flag = false;
+                g_lock.unlock();
                 if (src.callback) |vcb| {
                     vcb.lpVtbl.OnBufferEnd(vcb, ctx);
                     if (eos) vcb.lpVtbl.OnStreamEnd(vcb);
@@ -1411,12 +1446,21 @@ fn xa2CreateSourceVoice(
     };
     base.initIdentityMatrix(fmt.nChannels, dst_ch);
 
+    var effective_fmt_tag: u16 = fmt.wFormatTag;
+    if (fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE and fmt.cbSize >= 22) {
+        // WAVEFORMATEXTENSIBLE: SubFormat GUID starts at byte offset 24 (18 + 2 + 4).
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT has Data1 == 0x00000003.
+        const raw_bytes: [*]const u8 = @ptrCast(fmt);
+        const sub_d1 = std.mem.readInt(u32, raw_bytes[24..28], .little);
+        effective_fmt_tag = if (sub_d1 == 0x00000003) WAVE_FORMAT_IEEE_FLOAT else WAVE_FORMAT_PCM;
+    }
+
     g_sources[si] = .{
         .lpVtbl = &g_source_voice_vtbl,
         .in_use = true,
         .started = false,
         .exit_loop_flag = false,
-        .format_tag = fmt.wFormatTag,
+        .format_tag = effective_fmt_tag,
         .bits_per_sample = fmt.wBitsPerSample,
         .block_align = if (fmt.nBlockAlign > 0) fmt.nBlockAlign else fmt.nChannels * (fmt.wBitsPerSample / 8),
         .freq_ratio = 1.0,
@@ -1509,6 +1553,184 @@ fn xa2CreateSubmixVoice(
     return S_OK;
 }
 
+const PUMP_MAX_FRAMES: usize = 960;
+var g_pump_mix_bufs: [MAX_ENGINES][PUMP_MAX_FRAMES * XAUDIO2_MAX_AUDIO_CHANNELS]f32 = std.mem.zeroes([MAX_ENGINES][PUMP_MAX_FRAMES * XAUDIO2_MAX_AUDIO_CHANNELS]f32);
+
+const win_rt = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn CreateThread(
+        lpThreadAttributes: ?*anyopaque,
+        dwStackSize: usize,
+        lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) u32,
+        lpParameter: ?*anyopaque,
+        dwCreationFlags: u32,
+        lpThreadId: ?*u32,
+    ) callconv(.winapi) usize;
+    extern "kernel32" fn CloseHandle(hObject: usize) callconv(.winapi) i32;
+    extern "kernel32" fn CreateEventW(lpAttr: ?*anyopaque, bManualReset: i32, bInitialState: i32, lpName: ?[*:0]const u16) callconv(.winapi) usize;
+    extern "kernel32" fn WaitForSingleObject(hHandle: usize, dwMilliseconds: u32) callconv(.winapi) u32;
+    extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+    extern "ole32" fn CoCreateInstance(
+        rclsid: *const GUID,
+        pUnkOuter: ?*anyopaque,
+        dwClsContext: u32,
+        riid: *const GUID,
+        ppv: *?*anyopaque,
+    ) callconv(.winapi) i32;
+
+    const CLSID_MMDeviceEnumerator = GUID{ .Data1 = 0xBCDE0395, .Data2 = 0xE52F, .Data3 = 0x467C, .Data4 = .{ 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
+    const IID_IMMDeviceEnumerator = GUID{ .Data1 = 0xA95664D2, .Data2 = 0x9614, .Data3 = 0x4F35, .Data4 = .{ 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
+    const IID_IAudioClient = GUID{ .Data1 = 0x1CB9AD4C, .Data2 = 0xDBFA, .Data3 = 0x4C32, .Data4 = .{ 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2 } };
+    const IID_IAudioRenderClient = GUID{ .Data1 = 0xF294ACFC, .Data2 = 0x3146, .Data3 = 0x4483, .Data4 = .{ 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2 } };
+
+    const IMMDeviceEnumeratorVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(.winapi) i32,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        EnumAudioEndpoints: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(.winapi) i32,
+        GetDefaultAudioEndpoint: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(.winapi) i32,
+    };
+    const IMMDeviceVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(.winapi) i32,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        Activate: *const fn (*anyopaque, *const GUID, u32, ?*anyopaque, *?*anyopaque) callconv(.winapi) i32,
+    };
+    const IAudioClientVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(.winapi) i32,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        Initialize: *const fn (*anyopaque, u32, u32, i64, i64, *const WAVEFORMATEX, ?*const anyopaque) callconv(.winapi) i32,
+        GetBufferSize: *const fn (*anyopaque, *u32) callconv(.winapi) i32,
+        GetStreamLatency: *const fn (*anyopaque, *i64) callconv(.winapi) i32,
+        GetCurrentPadding: *const fn (*anyopaque, *u32) callconv(.winapi) i32,
+        IsFormatSupported: *const fn (*anyopaque, u32, ?*const WAVEFORMATEX, ?*?*WAVEFORMATEX) callconv(.winapi) i32,
+        GetMixFormat: *const fn (*anyopaque, *?*WAVEFORMATEX) callconv(.winapi) i32,
+        GetDevicePeriod: *const fn (*anyopaque, ?*i64, ?*i64) callconv(.winapi) i32,
+        Start: *const fn (*anyopaque) callconv(.winapi) i32,
+        Stop: *const fn (*anyopaque) callconv(.winapi) i32,
+        Reset: *const fn (*anyopaque) callconv(.winapi) i32,
+        SetEventHandle: *const fn (*anyopaque, usize) callconv(.winapi) i32,
+        GetService: *const fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) i32,
+    };
+    const IAudioRenderClientVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(.winapi) i32,
+        AddRef: *const fn (*anyopaque) callconv(.winapi) u32,
+        Release: *const fn (*anyopaque) callconv(.winapi) u32,
+        GetBuffer: *const fn (*anyopaque, u32, *?[*]u8) callconv(.winapi) i32,
+        ReleaseBuffer: *const fn (*anyopaque, u32, u32) callconv(.winapi) i32,
+    };
+
+    const ComObj = extern struct { lpVtbl: *const anyopaque };
+
+    fn pumpThreadProc(param: ?*anyopaque) callconv(.winapi) u32 {
+        const eng: *XAudio2Obj = @ptrCast(@alignCast(param orelse return 0));
+        const pool_idx: usize = eng.pool_idx;
+        if (pool_idx >= MAX_ENGINES) return 0;
+
+        var p_enum: ?*anyopaque = null;
+        var p_dev: ?*anyopaque = null;
+        var p_client: ?*anyopaque = null;
+        var p_render: ?*anyopaque = null;
+        var h_event: usize = 0;
+
+        const m_idx = eng.master_idx;
+        const dst_ch: u16 = if (m_idx >= 0 and g_masters[@intCast(m_idx)].in_use)
+            @intCast(@min(@max(g_voice_bases[g_masters[@intCast(m_idx)].base_idx].input_channels, 1), XAUDIO2_MAX_AUDIO_CHANNELS))
+        else
+            2;
+        const dst_rate: u32 = if (m_idx >= 0 and g_masters[@intCast(m_idx)].in_use)
+            @max(g_voice_bases[g_masters[@intCast(m_idx)].base_idx].input_sample_rate, 8000)
+        else
+            48000;
+
+        const wfx = WAVEFORMATEX{
+            .wFormatTag = WAVE_FORMAT_IEEE_FLOAT,
+            .nChannels = dst_ch,
+            .nSamplesPerSec = dst_rate,
+            .nAvgBytesPerSec = dst_rate * @as(u32, dst_ch) * 4,
+            .nBlockAlign = dst_ch * 4,
+            .wBitsPerSample = 32,
+            .cbSize = 0,
+        };
+
+        // Try to attach to WASAPI render endpoint (backed by Vodka PipeWire/ALSA bridge)
+        if (CoCreateInstance(&CLSID_MMDeviceEnumerator, null, 23, &IID_IMMDeviceEnumerator, &p_enum) == 0 and p_enum != null) {
+            const enum_vtbl: *const IMMDeviceEnumeratorVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_enum.?))).lpVtbl));
+            if (enum_vtbl.GetDefaultAudioEndpoint(p_enum.?, 0, 0, &p_dev) == 0 and p_dev != null) {
+                const dev_vtbl: *const IMMDeviceVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_dev.?))).lpVtbl));
+                if (dev_vtbl.Activate(p_dev.?, &IID_IAudioClient, 23, null, &p_client) == 0 and p_client != null) {
+                    const ac_vtbl: *const IAudioClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_client.?))).lpVtbl));
+                    // AUDCLNT_SHAREMODE_SHARED = 0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
+                    if (ac_vtbl.Initialize(p_client.?, 0, 0x00040000, 200_000, 0, &wfx, null) == 0) {
+                        h_event = CreateEventW(null, 0, 0, null);
+                        if (h_event != 0) _ = ac_vtbl.SetEventHandle(p_client.?, h_event);
+                        _ = ac_vtbl.GetService(p_client.?, &IID_IAudioRenderClient, &p_render);
+                        _ = ac_vtbl.Start(p_client.?);
+                    }
+                }
+            }
+        }
+
+        const quantum_frames: u32 = @intCast(@min(@max(dst_rate / 100, 128), PUMP_MAX_FRAMES));
+        const mix_slice = g_pump_mix_bufs[pool_idx][0 .. @as(usize, quantum_frames) * @as(usize, dst_ch)];
+
+        while (eng.in_use) {
+            if (h_event != 0) {
+                _ = WaitForSingleObject(h_event, 20);
+            } else {
+                Sleep(10);
+            }
+            if (!eng.in_use) break;
+            if (!eng.running or eng.master_idx < 0) continue;
+
+            const mixed = mixAudioFrames(@ptrCast(eng), mix_slice, quantum_frames);
+            if (mixed > 0 and p_render != null) {
+                const rc_vtbl: *const IAudioRenderClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_render.?))).lpVtbl));
+                var dst_buf: ?[*]u8 = null;
+                if (rc_vtbl.GetBuffer(p_render.?, @intCast(mixed), &dst_buf) == 0 and dst_buf != null) {
+                    const src_bytes = std.mem.sliceAsBytes(mix_slice[0 .. mixed * @as(usize, dst_ch)]);
+                    @memcpy(dst_buf.?[0..src_bytes.len], src_bytes);
+                    _ = rc_vtbl.ReleaseBuffer(p_render.?, @intCast(mixed), 0);
+                }
+            }
+        }
+
+        if (p_client) |c| {
+            const ac_vtbl: *const IAudioClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(c))).lpVtbl));
+            _ = ac_vtbl.Stop(c);
+            _ = ac_vtbl.Release(c);
+        }
+        if (p_render) |r| {
+            const rc_vtbl: *const IAudioRenderClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(r))).lpVtbl));
+            _ = rc_vtbl.Release(r);
+        }
+        if (p_dev) |d| {
+            const dev_vtbl: *const IMMDeviceVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(d))).lpVtbl));
+            _ = dev_vtbl.Release(d);
+        }
+        if (p_enum) |e| {
+            const enum_vtbl: *const IMMDeviceEnumeratorVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(e))).lpVtbl));
+            _ = enum_vtbl.Release(e);
+        }
+        if (h_event != 0) _ = CloseHandle(h_event);
+        eng.pump_started = 0;
+        return 0;
+    }
+
+    pub fn ensurePumpStarted(eng: *XAudio2Obj) void {
+        if (eng.pump_started != 0) return;
+        eng.pump_started = 1;
+        const h = CreateThread(null, 0, &pumpThreadProc, @ptrCast(eng), 0, null);
+        if (h != 0) {
+            _ = CloseHandle(h);
+        } else {
+            eng.pump_started = 0;
+        }
+    }
+} else struct {
+    pub fn ensurePumpStarted(_: *XAudio2Obj) void {}
+};
+
 fn xa2CreateMasteringVoiceImpl(
     self_raw: *anyopaque,
     pp_voice: ?*?*anyopaque,
@@ -1559,6 +1781,7 @@ fn xa2CreateMasteringVoiceImpl(
 
     const voice_ptr: *anyopaque = @ptrCast(&g_masters[mi]);
     if (p_effects != null) _ = voiceSetEffectChain(voice_ptr, p_effects);
+    win_rt.ensurePumpStarted(eng);
     out.* = voice_ptr;
     return S_OK;
 }
@@ -1717,6 +1940,7 @@ pub fn xaudio2CreateImpl(ver_minor: u32, pp_xa2: ?*?*anyopaque, flags: u32, _: u
                 .running = true,
                 .pool_idx = @intCast(i),
                 .master_idx = -1,
+                .pump_started = 0,
                 .callback = null,
                 .debug_cfg = std.mem.zeroes(XAUDIO2_DEBUG_CONFIGURATION),
                 .quanta_rendered = 0,

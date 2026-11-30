@@ -36,7 +36,7 @@ Vodka uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture** t
 | :--- | :--- | :--- |
 | **Tier 1 — Universal Core** | `vodka/src/ntdll/` (`main.zig`, `loader.zig`, `gui_thunks.zig`, etc.) | Standard Windows/NT/Win32/WSI behavior that benefits every application. Contains **zero** title-specific branches; calls into `game_fixes.zig` only at well-defined hook seams. |
 | **Tier 2 — Engine Modules** | `vodka/src/ntdll/engines/` (`registry.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`) | Shared compatibility hooks scoped to a game engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.source`, `.custom`, `.generic`). Automatically composed underneath any game profile targeting that engine. |
-| **Tier 3 — Isolated Per-Game Modules** | `vodka/src/ntdll/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current examples include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`) and `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`). |
+| **Tier 3 — Isolated Per-Game Modules** | `vodka/src/ntdll/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current examples include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
 
 ---
 

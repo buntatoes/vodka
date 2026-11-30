@@ -10,5 +10,5 @@ To avoid unnecessary repository sprawl for tightly coupled Win32 runtime compone
 
 ## 2. Pumpkin *(Planned / In-Progress Namespace — target: `vodka/src/dlls/` / future `vodka/src/pumpkin/`)*
 - **Planned to Replace:** `icu/` (`icu-6.8.2-{x86,x86_64}.tar.xz` prebuilt MSVC C++ PE DLLs in Pisco)
-- **Scope:** Vodka's planned **multi-architecture (`x86_64`, `i386`, `aarch64`) Unicode & CLDR runtime**, extending Vodka's existing pure-Zig Windows 10 `icu.dll` implementation with versioned `icuuc68.dll`, `icuin68.dll`, and `icudt68.dll` compatibility exports. Building Pumpkin directly inside Vodka removes prebuilt binary tarballs from Pisco and provides full `aarch64-windows` ICU support alongside `x86_64` and `i386`.
+- **Scope:** Vodka's planned **`x86_64` and `i386` (Win64/WoW64) Unicode & CLDR runtime**, extending Vodka's existing pure-Zig Windows 10 `icu.dll` implementation with versioned `icuuc68.dll`, `icuin68.dll`, and `icudt68.dll` compatibility exports. Building Pumpkin directly inside Vodka removes prebuilt binary tarballs from Pisco.
 - **Licensing Note:** Implements open, royalty-free Unicode / UAX algorithms and CLDR data tables under Unicode-3.0 / Unicode-DFS-2016 data licensing.

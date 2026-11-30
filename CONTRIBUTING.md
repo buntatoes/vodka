@@ -1,6 +1,6 @@
 # Contributing to Vodka
 
-Thank you for your interest in contributing to **Vodka**! Testing and contributions across diverse hardware — especially **NVIDIA** and **Intel** GPUs/CPUs and **ARM64** Linux systems — are welcome.
+Thank you for your interest in contributing to **Vodka**! Testing and contributions across diverse Linux `x86_64` hardware — especially **NVIDIA** and **Intel** GPUs/CPUs — are welcome.
 
 ## Original Code & Licensing Rules
 
@@ -12,7 +12,7 @@ Thank you for your interest in contributing to **Vodka**! Testing and contributi
 ## Development Setup
 
 Requirements:
-- Linux (`x86_64`, `i386`, or `aarch64`)
+- Linux (`x86_64`)
 - **Zig 0.17.1+**
 
 Build all host and cross-compiled targets and run all unit tests before submitting a PR:

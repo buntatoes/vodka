@@ -4569,7 +4569,342 @@ pub fn thunkCertGetNameStringW(
 // Section 5a: DirectSound (dsound.dll) & XInput 1.3 (xinput1_3.dll)
 // ============================================================================
 
+const DsEnumCallbackA = *const fn (?*const Guid, ?[*:0]const u8, ?[*:0]const u8, ?*anyopaque) callconv(win64_cc) i32;
 const DsEnumCallbackW = *const fn (?*const Guid, ?[*:0]const u16, ?[*:0]const u16, ?*anyopaque) callconv(win64_cc) i32;
+
+const DscBufferObj = extern struct {
+    vtbl: *const DscBufferVtbl,
+    ref_count: u32,
+    buf_bytes: u32,
+    status: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    sample_rate: u32,
+    data: ?[*]u8,
+};
+
+const DscBufferVtbl = extern struct {
+    QueryInterface: *const fn (*DscBufferObj, *const Guid, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*DscBufferObj) callconv(win64_cc) u32,
+    Release: *const fn (*DscBufferObj) callconv(win64_cc) u32,
+    GetCaps: *const fn (*DscBufferObj, ?*anyopaque) callconv(win64_cc) i32,
+    GetCurrentPosition: *const fn (*DscBufferObj, ?*u32, ?*u32) callconv(win64_cc) i32,
+    GetFormat: *const fn (*DscBufferObj, ?*anyopaque, u32, ?*u32) callconv(win64_cc) i32,
+    GetStatus: *const fn (*DscBufferObj, ?*u32) callconv(win64_cc) i32,
+    Initialize: *const fn (*DscBufferObj, ?*anyopaque, ?*const anyopaque) callconv(win64_cc) i32,
+    Lock: *const fn (*DscBufferObj, u32, u32, ?*?*anyopaque, ?*u32, ?*?*anyopaque, ?*u32, u32) callconv(win64_cc) i32,
+    Start: *const fn (*DscBufferObj, u32) callconv(win64_cc) i32,
+    Stop: *const fn (*DscBufferObj) callconv(win64_cc) i32,
+    Unlock: *const fn (*DscBufferObj, ?*anyopaque, u32, ?*anyopaque, u32) callconv(win64_cc) i32,
+    GetObjectInPath: *const fn (*DscBufferObj, ?*const Guid, u32, ?*const Guid, ?*?*anyopaque) callconv(win64_cc) i32,
+    GetFXStatus: *const fn (*DscBufferObj, u32, ?[*]u32) callconv(win64_cc) i32,
+};
+
+const IID_IUnknown_DS = Guid{ .data1 = 0x00000000, .data2 = 0x0000, .data3 = 0x0000, .data4 = .{ 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+const IID_IDirectSoundNotify = Guid{ .data1 = 0xB0210783, .data2 = 0x89CD, .data3 = 0x11D0, .data4 = .{ 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16 } };
+const IID_IDirectSoundCaptureBuffer = Guid{ .data1 = 0xB0210782, .data2 = 0x89CD, .data3 = 0x11D0, .data4 = .{ 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16 } };
+const IID_IDirectSoundCaptureBuffer8 = Guid{ .data1 = 0x00990DF4, .data2 = 0x0DBB, .data3 = 0x4872, .data4 = .{ 0x83, 0x3E, 0x6D, 0x30, 0x3E, 0x80, 0xAE, 0xB6 } };
+
+fn guidEql(a: *const Guid, b: Guid) bool {
+    return a.data1 == b.data1 and a.data2 == b.data2 and a.data3 == b.data3 and std.mem.eql(u8, &a.data4, &b.data4);
+}
+
+const DsNotifyObj = extern struct {
+    vtbl: *const DsNotifyVtbl,
+    ref_count: u32,
+};
+
+const DsNotifyVtbl = extern struct {
+    QueryInterface: *const fn (*DsNotifyObj, *const Guid, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*DsNotifyObj) callconv(win64_cc) u32,
+    Release: *const fn (*DsNotifyObj) callconv(win64_cc) u32,
+    SetNotificationPositions: *const fn (*DsNotifyObj, u32, ?*const anyopaque) callconv(win64_cc) i32,
+};
+
+fn dsNotifyQI(self: *DsNotifyObj, riid: *const Guid, out: *?*anyopaque) callconv(win64_cc) i32 {
+    if (guidEql(riid, IID_IUnknown_DS) or guidEql(riid, IID_IDirectSoundNotify)) {
+        self.ref_count += 1;
+        out.* = self;
+        return S_OK;
+    }
+    out.* = null;
+    return E_NOINTERFACE;
+}
+fn dsNotifyAddRef(self: *DsNotifyObj) callconv(win64_cc) u32 {
+    self.ref_count += 1;
+    return self.ref_count;
+}
+fn dsNotifyRelease(self: *DsNotifyObj) callconv(win64_cc) u32 {
+    if (self.ref_count > 1) {
+        self.ref_count -= 1;
+        return self.ref_count;
+    }
+    std.heap.c_allocator.destroy(self);
+    return 0;
+}
+fn dsNotifySetPositions(_: *DsNotifyObj, _: u32, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    return S_OK;
+}
+const g_ds_notify_vtbl = DsNotifyVtbl{
+    .QueryInterface = dsNotifyQI,
+    .AddRef = dsNotifyAddRef,
+    .Release = dsNotifyRelease,
+    .SetNotificationPositions = dsNotifySetPositions,
+};
+
+fn dscBufQI(self: *DscBufferObj, riid: *const Guid, out: *?*anyopaque) callconv(win64_cc) i32 {
+    if (guidEql(riid, IID_IUnknown_DS) or
+        guidEql(riid, IID_IDirectSoundCaptureBuffer) or
+        guidEql(riid, IID_IDirectSoundCaptureBuffer8))
+    {
+        self.ref_count += 1;
+        out.* = self;
+        return S_OK;
+    }
+    if (guidEql(riid, IID_IDirectSoundNotify)) {
+        const notify = std.heap.c_allocator.create(DsNotifyObj) catch {
+            out.* = null;
+            return E_OUTOFMEMORY;
+        };
+        notify.* = .{ .vtbl = &g_ds_notify_vtbl, .ref_count = 1 };
+        out.* = notify;
+        return S_OK;
+    }
+    out.* = null;
+    return E_NOINTERFACE;
+}
+fn dscBufAddRef(self: *DscBufferObj) callconv(win64_cc) u32 {
+    self.ref_count += 1;
+    return self.ref_count;
+}
+fn dscBufRelease(self: *DscBufferObj) callconv(win64_cc) u32 {
+    if (self.ref_count > 1) {
+        self.ref_count -= 1;
+        return self.ref_count;
+    }
+    if (self.data) |d| free(d);
+    std.heap.c_allocator.destroy(self);
+    return 0;
+}
+fn dscBufGetCaps(self: *DscBufferObj, caps_raw: ?*anyopaque) callconv(win64_cc) i32 {
+    const c = caps_raw orelse return E_POINTER;
+    const words: [*]u32 = @ptrCast(@alignCast(c));
+    if (words[0] < 16) return E_INVALIDARG;
+    words[1] = 0; // dwFlags
+    words[2] = self.buf_bytes; // dwBufferBytes
+    words[3] = 0; // dwReserved
+    return S_OK;
+}
+fn dscBufGetCurrentPosition(_: *DscBufferObj, cap_pos: ?*u32, read_pos: ?*u32) callconv(win64_cc) i32 {
+    if (cap_pos) |p| p.* = 0;
+    if (read_pos) |p| p.* = 0;
+    return S_OK;
+}
+fn dscBufGetFormat(self: *DscBufferObj, wfx_raw: ?*anyopaque, size_alloc: u32, size_written: ?*u32) callconv(win64_cc) i32 {
+    if (size_written) |w| w.* = 18;
+    if (wfx_raw) |p| {
+        if (size_alloc < 18) return E_INVALIDARG;
+        const dst: [*]u8 = @ptrCast(p);
+        @memset(dst[0..18], 0);
+        const ch = if (self.channels != 0) self.channels else 1;
+        const bps = if (self.bits_per_sample != 0) self.bits_per_sample else 16;
+        const sr = if (self.sample_rate != 0) self.sample_rate else 16000;
+        const block_align: u16 = (ch * bps) / 8;
+        const avg_bytes: u32 = sr * @as(u32, block_align);
+        std.mem.writeInt(u16, dst[0..2], 1, .little); // WAVE_FORMAT_PCM
+        std.mem.writeInt(u16, dst[2..4], ch, .little);
+        std.mem.writeInt(u32, dst[4..8], sr, .little);
+        std.mem.writeInt(u32, dst[8..12], avg_bytes, .little);
+        std.mem.writeInt(u16, dst[12..14], block_align, .little);
+        std.mem.writeInt(u16, dst[14..16], bps, .little);
+        std.mem.writeInt(u16, dst[16..18], 0, .little);
+    }
+    return S_OK;
+}
+fn dscBufGetStatus(self: *DscBufferObj, out_status: ?*u32) callconv(win64_cc) i32 {
+    if (out_status) |s| s.* = self.status;
+    return S_OK;
+}
+fn dscBufInitialize(_: *DscBufferObj, _: ?*anyopaque, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    return S_OK;
+}
+fn dscBufLock(
+    self: *DscBufferObj,
+    offset: u32,
+    bytes: u32,
+    p1: ?*?*anyopaque,
+    l1: ?*u32,
+    p2: ?*?*anyopaque,
+    l2: ?*u32,
+    flags: u32,
+) callconv(win64_cc) i32 {
+    const cap = self.buf_bytes;
+    const data = self.data orelse {
+        if (p1) |p| p.* = null;
+        if (l1) |l| l.* = 0;
+        if (p2) |p| p.* = null;
+        if (l2) |l| l.* = 0;
+        return E_FAIL;
+    };
+    if (cap == 0) {
+        if (p1) |p| p.* = null;
+        if (l1) |l| l.* = 0;
+        if (p2) |p| p.* = null;
+        if (l2) |l| l.* = 0;
+        return S_OK;
+    }
+    const off = offset % cap;
+    const want = if ((flags & 1) != 0) cap else @min(bytes, cap); // DSCBLOCK_ENTIREBUFFER = 1
+    const first = @min(want, cap - off);
+    const second = want - first;
+    if (p1) |p| p.* = @ptrCast(data + off);
+    if (l1) |l| l.* = first;
+    if (p2) |p| p.* = if (second > 0) @ptrCast(data) else null;
+    if (l2) |l| l.* = second;
+    return S_OK;
+}
+fn dscBufStart(self: *DscBufferObj, flags: u32) callconv(win64_cc) i32 {
+    self.status = 1 | (if ((flags & 1) != 0) @as(u32, 2) else 0); // DSCBSTATUS_CAPTURING | LOOPING
+    return S_OK;
+}
+fn dscBufStop(self: *DscBufferObj) callconv(win64_cc) i32 {
+    self.status = 0;
+    return S_OK;
+}
+fn dscBufUnlock(_: *DscBufferObj, _: ?*anyopaque, _: u32, _: ?*anyopaque, _: u32) callconv(win64_cc) i32 {
+    return S_OK;
+}
+fn dscBufGetObjectInPath(_: *DscBufferObj, _: ?*const Guid, _: u32, _: ?*const Guid, out: ?*?*anyopaque) callconv(win64_cc) i32 {
+    if (out) |o| o.* = null;
+    return E_NOINTERFACE;
+}
+fn dscBufGetFXStatus(_: *DscBufferObj, count: u32, statuses: ?[*]u32) callconv(win64_cc) i32 {
+    if (statuses) |s| {
+        for (0..count) |i| s[i] = 0;
+    }
+    return S_OK;
+}
+
+const g_dsc_buf_vtbl = DscBufferVtbl{
+    .QueryInterface = dscBufQI,
+    .AddRef = dscBufAddRef,
+    .Release = dscBufRelease,
+    .GetCaps = dscBufGetCaps,
+    .GetCurrentPosition = dscBufGetCurrentPosition,
+    .GetFormat = dscBufGetFormat,
+    .GetStatus = dscBufGetStatus,
+    .Initialize = dscBufInitialize,
+    .Lock = dscBufLock,
+    .Start = dscBufStart,
+    .Stop = dscBufStop,
+    .Unlock = dscBufUnlock,
+    .GetObjectInPath = dscBufGetObjectInPath,
+    .GetFXStatus = dscBufGetFXStatus,
+};
+
+const DscDeviceObj = extern struct {
+    vtbl: *const DscDeviceVtbl,
+    ref_count: u32,
+};
+
+const DscDeviceVtbl = extern struct {
+    QueryInterface: *const fn (*DscDeviceObj, *const Guid, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*DscDeviceObj) callconv(win64_cc) u32,
+    Release: *const fn (*DscDeviceObj) callconv(win64_cc) u32,
+    CreateCaptureBuffer: *const fn (*DscDeviceObj, ?*const anyopaque, ?*?*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+    GetCaps: *const fn (*DscDeviceObj, ?*anyopaque) callconv(win64_cc) i32,
+    Initialize: *const fn (*DscDeviceObj, ?*const Guid) callconv(win64_cc) i32,
+};
+
+fn dscDevQI(self: *DscDeviceObj, _: *const Guid, out: *?*anyopaque) callconv(win64_cc) i32 {
+    self.ref_count += 1;
+    out.* = self;
+    return S_OK;
+}
+fn dscDevAddRef(self: *DscDeviceObj) callconv(win64_cc) u32 {
+    self.ref_count += 1;
+    return self.ref_count;
+}
+fn dscDevRelease(self: *DscDeviceObj) callconv(win64_cc) u32 {
+    if (self.ref_count > 1) {
+        self.ref_count -= 1;
+        return self.ref_count;
+    }
+    std.heap.c_allocator.destroy(self);
+    return 0;
+}
+fn dscDevCreateCaptureBuffer(_: *DscDeviceObj, desc_raw: ?*const anyopaque, out_buf: ?*?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
+    const out = out_buf orelse return E_POINTER;
+    var req_bytes: u32 = 32768;
+    var ch: u16 = 1;
+    var bps: u16 = 16;
+    var sr: u32 = 16000;
+    if (desc_raw) |d| {
+        // DSCBUFFERDESC on Win64: dwSize(0), dwFlags(4), dwBufferBytes(8), dwReserved(12), lpwfxFormat(16)
+        const bytes_ptr: [*]const u8 = @ptrCast(d);
+        const dw_size = std.mem.readInt(u32, bytes_ptr[0..4], .little);
+        if (dw_size >= 24) {
+            const buf_sz = std.mem.readInt(u32, bytes_ptr[8..12], .little);
+            if (buf_sz > 0 and buf_sz <= 64 * 1024 * 1024) req_bytes = buf_sz;
+            const wfx_addr = std.mem.readInt(usize, bytes_ptr[16..24], .little);
+            if (wfx_addr >= 0x10000) {
+                const wfx: [*]const u8 = @ptrFromInt(wfx_addr);
+                const w_ch = std.mem.readInt(u16, wfx[2..4], .little);
+                const w_sr = std.mem.readInt(u32, wfx[4..8], .little);
+                const w_bps = std.mem.readInt(u16, wfx[14..16], .little);
+                if (w_ch > 0 and w_ch <= 8) ch = w_ch;
+                if (w_sr >= 8000 and w_sr <= 192000) sr = w_sr;
+                if (w_bps == 8 or w_bps == 16 or w_bps == 24 or w_bps == 32) bps = w_bps;
+            }
+        }
+    }
+    const obj = std.heap.c_allocator.create(DscBufferObj) catch return E_OUTOFMEMORY;
+    const raw = calloc(1, req_bytes);
+    obj.* = .{
+        .vtbl = &g_dsc_buf_vtbl,
+        .ref_count = 1,
+        .buf_bytes = if (raw != null) req_bytes else 0,
+        .status = 0,
+        .channels = ch,
+        .bits_per_sample = bps,
+        .sample_rate = sr,
+        .data = if (raw) |r| @ptrCast(r) else null,
+    };
+    out.* = obj;
+    return S_OK;
+}
+fn dscDevGetCaps(_: *DscDeviceObj, caps_raw: ?*anyopaque) callconv(win64_cc) i32 {
+    const c = caps_raw orelse return E_POINTER;
+    const words: [*]u32 = @ptrCast(@alignCast(c));
+    if (words[0] < 16) return E_INVALIDARG;
+    words[1] = 0; // dwFlags
+    words[2] = 0x000FFFFF; // dwFormats (all standard 11/22/44/48/96kHz PCM formats)
+    words[3] = 2; // dwChannels
+    return S_OK;
+}
+fn dscDevInitialize(_: *DscDeviceObj, _: ?*const Guid) callconv(win64_cc) i32 {
+    return S_OK;
+}
+
+const g_dsc_dev_vtbl = DscDeviceVtbl{
+    .QueryInterface = dscDevQI,
+    .AddRef = dscDevAddRef,
+    .Release = dscDevRelease,
+    .CreateCaptureBuffer = dscDevCreateCaptureBuffer,
+    .GetCaps = dscDevGetCaps,
+    .Initialize = dscDevInitialize,
+};
+
+fn createDscObject(out_dsc: ?*?*anyopaque) i32 {
+    const out = out_dsc orelse return E_POINTER;
+    const obj = std.heap.c_allocator.create(DscDeviceObj) catch return E_OUTOFMEMORY;
+    obj.* = .{
+        .vtbl = &g_dsc_dev_vtbl,
+        .ref_count = 1,
+    };
+    out.* = obj;
+    return S_OK;
+}
 
 const DsBufferObj = extern struct {
     vtbl: *const DsBufferVtbl,
@@ -4834,6 +5169,8 @@ fn createDsObject(out_ds: ?*?*anyopaque) i32 {
     return S_OK;
 }
 
+var g_ds_default_desc_a = [_:0]u8{ 'P', 'r', 'i', 'm', 'a', 'r', 'y', ' ', 'S', 'o', 'u', 'n', 'd', ' ', 'D', 'r', 'i', 'v', 'e', 'r' };
+var g_ds_empty_a = [_:0]u8{0};
 var g_ds_default_desc_w = [_:0]u16{ 'P', 'r', 'i', 'm', 'a', 'r', 'y', ' ', 'S', 'o', 'u', 'n', 'd', ' ', 'D', 'r', 'i', 'v', 'e', 'r' };
 var g_ds_empty_w = [_:0]u16{0};
 
@@ -4845,6 +5182,13 @@ pub fn thunkDirectSoundCreate8(_: ?*const Guid, ppDS8: ?*?*anyopaque, _: ?*anyop
     return createDsObject(ppDS8);
 }
 
+pub fn thunkDirectSoundEnumerateA(lpDSEnumCallback: ?*const anyopaque, lpContext: ?*anyopaque) callconv(win64_cc) i32 {
+    const cb_raw = lpDSEnumCallback orelse return E_INVALIDARG;
+    const cb: DsEnumCallbackA = @ptrCast(@alignCast(cb_raw));
+    _ = cb(null, &g_ds_default_desc_a, &g_ds_empty_a, lpContext);
+    return S_OK;
+}
+
 pub fn thunkDirectSoundEnumerateW(lpDSEnumCallback: ?*const anyopaque, lpContext: ?*anyopaque) callconv(win64_cc) i32 {
     const cb_raw = lpDSEnumCallback orelse return E_INVALIDARG;
     const cb: DsEnumCallbackW = @ptrCast(@alignCast(cb_raw));
@@ -4853,7 +5197,18 @@ pub fn thunkDirectSoundEnumerateW(lpDSEnumCallback: ?*const anyopaque, lpContext
 }
 
 pub fn thunkDirectSoundCaptureCreate(_: ?*const Guid, ppDSC: ?*?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
-    return createDsObject(ppDSC);
+    return createDscObject(ppDSC);
+}
+
+pub fn thunkDirectSoundCaptureCreate8(_: ?*const Guid, ppDSC8: ?*?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
+    return createDscObject(ppDSC8);
+}
+
+pub fn thunkDirectSoundCaptureEnumerateA(lpDSEnumCallback: ?*const anyopaque, lpContext: ?*anyopaque) callconv(win64_cc) i32 {
+    const cb_raw = lpDSEnumCallback orelse return E_INVALIDARG;
+    const cb: DsEnumCallbackA = @ptrCast(@alignCast(cb_raw));
+    _ = cb(null, &g_ds_default_desc_a, &g_ds_empty_a, lpContext);
+    return S_OK;
 }
 
 pub fn thunkDirectSoundCaptureEnumerateW(lpDSEnumCallback: ?*const anyopaque, lpContext: ?*anyopaque) callconv(win64_cc) i32 {
@@ -6052,7 +6407,7 @@ const ResolveEntry = struct {
     addr: usize,
 };
 
-fn buildTable() [455]ResolveEntry {
+fn buildTable() [458]ResolveEntry {
     return .{
         // Win32 Fibers (10)
         .{ .name = "ConvertThreadToFiber", .addr = @intFromPtr(&thunkConvertThreadToFiber) },
@@ -6400,10 +6755,13 @@ fn buildTable() [455]ResolveEntry {
         .{ .name = "CertGetIntendedKeyUsage", .addr = @intFromPtr(&thunkCertGetIntendedKeyUsage) },
         .{ .name = "CertGetNameStringW", .addr = @intFromPtr(&thunkCertGetNameStringW) },
 
-        // DirectSound, XInput, D3D9 PIX, DWM, WinMM (21)
+        // DirectSound, XInput, D3D9 PIX, DWM, WinMM
         .{ .name = "DirectSoundCreate", .addr = @intFromPtr(&thunkDirectSoundCreate) },
+        .{ .name = "DirectSoundEnumerateA", .addr = @intFromPtr(&thunkDirectSoundEnumerateA) },
         .{ .name = "DirectSoundEnumerateW", .addr = @intFromPtr(&thunkDirectSoundEnumerateW) },
         .{ .name = "DirectSoundCaptureCreate", .addr = @intFromPtr(&thunkDirectSoundCaptureCreate) },
+        .{ .name = "DirectSoundCaptureCreate8", .addr = @intFromPtr(&thunkDirectSoundCaptureCreate8) },
+        .{ .name = "DirectSoundCaptureEnumerateA", .addr = @intFromPtr(&thunkDirectSoundCaptureEnumerateA) },
         .{ .name = "DirectSoundCaptureEnumerateW", .addr = @intFromPtr(&thunkDirectSoundCaptureEnumerateW) },
         .{ .name = "DirectSoundCreate8", .addr = @intFromPtr(&thunkDirectSoundCreate8) },
         .{ .name = "GetDeviceID", .addr = @intFromPtr(&thunkGetDeviceID) },
@@ -6567,11 +6925,14 @@ pub fn resolveOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
     if (asciiEqlIgnoreCase(base, "dsound")) {
         return switch (ordinal) {
             1 => @intFromPtr(&thunkDirectSoundCreate),
+            2 => @intFromPtr(&thunkDirectSoundEnumerateA),
             3 => @intFromPtr(&thunkDirectSoundEnumerateW),
             6 => @intFromPtr(&thunkDirectSoundCaptureCreate),
+            7 => @intFromPtr(&thunkDirectSoundCaptureEnumerateA),
             8 => @intFromPtr(&thunkDirectSoundCaptureEnumerateW),
+            9 => @intFromPtr(&thunkGetDeviceID),
             11 => @intFromPtr(&thunkDirectSoundCreate8),
-            12 => @intFromPtr(&thunkGetDeviceID),
+            12 => @intFromPtr(&thunkDirectSoundCaptureCreate8),
             else => null,
         };
     }
@@ -6903,11 +7264,41 @@ test "Kernel32, Ntdll, OLE, Shlwapi, GDI32, DirectSound, XInput, D3D9 PIX, DWM, 
     try std.testing.expectEqual(@as(i32, 0), thunkPtInRegion(rgn, 5, 50));
     try std.testing.expectEqual(@as(i32, 1), thunkDeleteObject(rgn));
 
-    // DirectSound + XInput + D3D9 PIX + DWM
+    // DirectSound + DirectSoundCapture8 + XInput + D3D9 PIX + DWM
     var ds_ptr: ?*anyopaque = null;
     try std.testing.expectEqual(S_OK, thunkDirectSoundCreate8(null, &ds_ptr, null));
     const ds_obj: *DsDeviceObj = @ptrCast(@alignCast(ds_ptr.?));
     try std.testing.expectEqual(@as(u32, 0), ds_obj.vtbl.Release(ds_obj));
+
+    var dsc_ptr: ?*anyopaque = null;
+    try std.testing.expectEqual(S_OK, thunkDirectSoundCaptureCreate8(null, &dsc_ptr, null));
+    const dsc_obj: *DscDeviceObj = @ptrCast(@alignCast(dsc_ptr.?));
+    var dsc_caps = [_]u32{ 16, 0, 0, 0 };
+    try std.testing.expectEqual(S_OK, dsc_obj.vtbl.GetCaps(dsc_obj, &dsc_caps));
+    try std.testing.expect(dsc_caps[2] != 0);
+    try std.testing.expectEqual(@as(u32, 2), dsc_caps[3]);
+    var dsc_desc: [40]u8 = @splat(0);
+    std.mem.writeInt(u32, dsc_desc[0..4], 40, .little);
+    std.mem.writeInt(u32, dsc_desc[8..12], 16000, .little);
+    var dsc_buf_ptr: ?*anyopaque = null;
+    try std.testing.expectEqual(S_OK, dsc_obj.vtbl.CreateCaptureBuffer(dsc_obj, &dsc_desc, &dsc_buf_ptr, null));
+    const dsc_buf: *DscBufferObj = @ptrCast(@alignCast(dsc_buf_ptr.?));
+    var dscb_caps = [_]u32{ 16, 0, 0, 0 };
+    try std.testing.expectEqual(S_OK, dsc_buf.vtbl.GetCaps(dsc_buf, &dscb_caps));
+    try std.testing.expectEqual(@as(u32, 16000), dscb_caps[2]);
+    try std.testing.expectEqual(S_OK, dsc_buf.vtbl.Start(dsc_buf, 1));
+    var cap_st: u32 = 0;
+    try std.testing.expectEqual(S_OK, dsc_buf.vtbl.GetStatus(dsc_buf, &cap_st));
+    try std.testing.expectEqual(@as(u32, 3), cap_st);
+    var p1: ?*anyopaque = null;
+    var l1: u32 = 0;
+    try std.testing.expectEqual(S_OK, dsc_buf.vtbl.Lock(dsc_buf, 0, 1024, &p1, &l1, null, null, 0));
+    try std.testing.expect(p1 != null);
+    try std.testing.expectEqual(@as(u32, 1024), l1);
+    try std.testing.expectEqual(S_OK, dsc_buf.vtbl.Unlock(dsc_buf, p1, l1, null, 0));
+    try std.testing.expectEqual(S_OK, dsc_buf.vtbl.Stop(dsc_buf));
+    try std.testing.expectEqual(@as(u32, 0), dsc_buf.vtbl.Release(dsc_buf));
+    try std.testing.expectEqual(@as(u32, 0), dsc_obj.vtbl.Release(dsc_obj));
 
     var xi = std.mem.zeroes(XInputState);
     try std.testing.expectEqual(ERROR_DEVICE_NOT_CONNECTED, thunkXInputGetState(0, &xi));
@@ -6929,13 +7320,16 @@ test "resolve and resolveOrdinal cover all named and ordinal exports" {
     }
     try std.testing.expect(resolve("__nonexistent_ue5_symbol__") == null);
 
-    // DirectSound ordinals
+    // DirectSound ordinals (Windows dsound.dll canonical export table)
     try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCreate), resolveOrdinal("dsound.dll", 1).?);
+    try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundEnumerateA), resolveOrdinal("dsound.dll", 2).?);
     try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundEnumerateW), resolveOrdinal("DSOUND.DLL", 3).?);
     try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCaptureCreate), resolveOrdinal("dsound.dll", 6).?);
+    try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCaptureEnumerateA), resolveOrdinal("dsound.dll", 7).?);
     try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCaptureEnumerateW), resolveOrdinal("dsound", 8).?);
+    try std.testing.expectEqual(@intFromPtr(&thunkGetDeviceID), resolveOrdinal("dsound.dll", 9).?);
     try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCreate8), resolveOrdinal("dsound.dll", 11).?);
-    try std.testing.expectEqual(@intFromPtr(&thunkGetDeviceID), resolveOrdinal("dsound.dll", 12).?);
+    try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCaptureCreate8), resolveOrdinal("dsound.dll", 12).?);
     try std.testing.expect(resolveOrdinal("dsound.dll", 99) == null);
 
     // XInput 1.3 ordinals

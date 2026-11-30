@@ -16,8 +16,10 @@ const RTLD_LOCAL: c_int = 0;
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn malloc(size: usize) ?*anyopaque;
+extern "c" fn free(ptr: ?*anyopaque) void;
 const Timespec = extern struct { tv_sec: isize, tv_nsec: isize };
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn pthread_create(thread: *usize, attr: ?*const anyopaque, start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque, arg: ?*anyopaque) c_int;
 extern "c" fn pthread_detach(thread: usize) c_int;
 
@@ -91,17 +93,17 @@ pub fn backendVersion() []const u8 {
 // ============================================================================
 
 pub const WaveFormatEx = extern struct {
-    wFormatTag: u16 = 3, // WAVE_FORMAT_IEEE_FLOAT
-    nChannels: u16 = 2,
-    nSamplesPerSec: u32 = 48000,
-    nAvgBytesPerSec: u32 = 48000 * 8,
-    nBlockAlign: u16 = 8,
-    wBitsPerSample: u16 = 32,
-    cbSize: u16 = 0,
+    wFormatTag: u16 align(1) = 3, // WAVE_FORMAT_IEEE_FLOAT
+    nChannels: u16 align(1) = 2,
+    nSamplesPerSec: u32 align(1) = 48000,
+    nAvgBytesPerSec: u32 align(1) = 48000 * 8,
+    nBlockAlign: u16 align(1) = 8,
+    wBitsPerSample: u16 align(1) = 32,
+    cbSize: u16 align(1) = 0,
 };
 
 const WaveFormatExtensible = extern struct {
-    fmt: WaveFormatEx = .{
+    fmt: WaveFormatEx align(1) = .{
         .wFormatTag = 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
         .nChannels = 2,
         .nSamplesPerSec = 48000,
@@ -110,10 +112,18 @@ const WaveFormatExtensible = extern struct {
         .wBitsPerSample = 32,
         .cbSize = 22,
     },
-    wValidBitsPerSample: u16 = 32,
-    dwChannelMask: u32 = 3, // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
-    subFormat: [16]u8 = .{ 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 }, // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    wValidBitsPerSample: u16 align(1) = 32,
+    dwChannelMask: u32 align(1) = 3, // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+    subFormat: [16]u8 align(1) = .{ 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 }, // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
 };
+
+comptime {
+    if (@sizeOf(WaveFormatEx) != 18) @compileError("WAVEFORMATEX must be 18 bytes (#pragma pack(1))");
+    if (@sizeOf(WaveFormatExtensible) != 40) @compileError("WAVEFORMATEXTENSIBLE must be 40 bytes (#pragma pack(1))");
+    if (@offsetOf(WaveFormatExtensible, "wValidBitsPerSample") != 18) @compileError("wValidBitsPerSample offset must be 18");
+    if (@offsetOf(WaveFormatExtensible, "dwChannelMask") != 20) @compileError("dwChannelMask offset must be 20");
+    if (@offsetOf(WaveFormatExtensible, "subFormat") != 24) @compileError("subFormat offset must be 24");
+}
 
 const AUDIO_RING_FRAMES: usize = 4096;
 const AudioStreamState = struct {
@@ -122,14 +132,16 @@ const AudioStreamState = struct {
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pump_started: bool = false,
     event_handle: usize = 0,
+    owner_client: ?*anyopaque = null,
     sample_rate: u32 = 48000,
     channels: u16 = 2,
     bits_per_sample: u16 = 32,
     is_float: bool = true,
-    frames_written: u64 = 0,
+    buffer_frames: u32 = 960,
+    frames_written: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     volume: f32 = 1.0,
     alsa_pcm: ?*anyopaque = null,
-    ring: [AUDIO_RING_FRAMES * 8]u8 = @splat(0),
+    ring: [AUDIO_RING_FRAMES * 32]u8 = @splat(0),
 };
 
 var g_stream = AudioStreamState{};
@@ -154,6 +166,15 @@ pub const IAudioRenderClientVtbl = extern struct {
     ReleaseBuffer: *const fn (*anyopaque, u32, u32) callconv(win64_cc) i32,
 };
 
+pub const IAudioClockVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetFrequency: *const fn (*anyopaque, *u64) callconv(win64_cc) i32,
+    GetPosition: *const fn (*anyopaque, *u64, ?*u64) callconv(win64_cc) i32,
+    GetCharacteristics: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+};
+
 pub const IAudioClientVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
@@ -170,10 +191,23 @@ pub const IAudioClientVtbl = extern struct {
     Reset: *const fn (*anyopaque) callconv(win64_cc) i32,
     SetEventHandle: *const fn (*anyopaque, usize) callconv(win64_cc) i32,
     GetService: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    // IAudioClient2 (slots 15..17)
+    IsOffloadCapable: *const fn (*anyopaque, u32, *i32) callconv(win64_cc) i32,
+    SetClientProperties: *const fn (*anyopaque, ?*const anyopaque) callconv(win64_cc) i32,
+    GetBufferSizeLimits: *const fn (*anyopaque, ?*const WaveFormatEx, i32, ?*i64, ?*i64) callconv(win64_cc) i32,
+    // IAudioClient3 (slots 18..20)
+    GetSharedModeEnginePeriod: *const fn (*anyopaque, ?*const WaveFormatEx, *u32, *u32, *u32, *u32) callconv(win64_cc) i32,
+    GetCurrentSharedModeEnginePeriod: *const fn (*anyopaque, *?*WaveFormatEx, *u32) callconv(win64_cc) i32,
+    InitializeSharedAudioStream: *const fn (*anyopaque, u32, u32, ?*const WaveFormatEx, ?*const anyopaque) callconv(win64_cc) i32,
 };
 
 pub const AudioRenderClientObj = extern struct { lpVtbl: *const IAudioRenderClientVtbl };
-pub const AudioClientObj = extern struct { lpVtbl: *const IAudioClientVtbl };
+pub const AudioClockObj = extern struct { lpVtbl: *const IAudioClockVtbl };
+pub const AudioClientObj = extern struct {
+    lpVtbl: *const IAudioClientVtbl,
+    ref_count: u32 = 1,
+    is_static: u8 = 0,
+};
 
 fn comQI(self: *anyopaque, _: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
     out.* = self;
@@ -186,6 +220,34 @@ fn comRelease(_: *anyopaque) callconv(win64_cc) u32 {
     return 1;
 }
 
+fn clkGetFrequency(_: *anyopaque, out: *u64) callconv(win64_cc) i32 {
+    out.* = @max(g_stream.sample_rate, 8000);
+    return 0;
+}
+fn clkGetPosition(_: *anyopaque, out_pos: *u64, out_qpc: ?*u64) callconv(win64_cc) i32 {
+    out_pos.* = g_stream.frames_written.load(.acquire);
+    if (out_qpc) |qp| {
+        var ts = Timespec{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
+        const ns: u64 = @intCast(@as(i64, ts.tv_sec) * 1_000_000_000 + @as(i64, ts.tv_nsec));
+        qp.* = ns / 100; // 100ns units
+    }
+    return 0;
+}
+fn clkGetCharacteristics(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
+    out.* = 1; // AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ
+    return 0;
+}
+const g_audio_clock_vtbl = IAudioClockVtbl{
+    .QueryInterface = &comQI,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .GetFrequency = &clkGetFrequency,
+    .GetPosition = &clkGetPosition,
+    .GetCharacteristics = &clkGetCharacteristics,
+};
+var g_audio_clock_obj = AudioClockObj{ .lpVtbl = &g_audio_clock_vtbl };
+
 fn rcGetBuffer(_: *anyopaque, num_frames: u32, out_data: *?[*]u8) callconv(win64_cc) i32 {
     if (num_frames > AUDIO_RING_FRAMES) return @bitCast(@as(u32, 0x88890006));
     out_data.* = @ptrCast(&g_stream.ring[0]);
@@ -194,7 +256,7 @@ fn rcGetBuffer(_: *anyopaque, num_frames: u32, out_data: *?[*]u8) callconv(win64
 
 fn rcReleaseBuffer(_: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc) i32 {
     const frame_bytes: usize = @as(usize, @max(g_stream.channels, 1)) * (@as(usize, @max(g_stream.bits_per_sample, 16)) / 8);
-    if ((flags & 0x2) != 0) { // AUDCLNT_BUFFERFLAGS_SILENT
+    if ((flags & 0x2) != 0 or g_simple_mute != 0) { // AUDCLNT_BUFFERFLAGS_SILENT or muted
         const bytes = @min(@as(usize, num_frames) * frame_bytes, g_stream.ring.len);
         @memset(g_stream.ring[0..bytes], 0);
     }
@@ -205,11 +267,29 @@ fn rcReleaseBuffer(_: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc
             _ = g_alsa_writei.?(g_stream.alsa_pcm, &g_stream.ring[0], num_frames);
         }
     }
-    g_stream.frames_written += num_frames;
+    _ = g_stream.frames_written.fetchAdd(num_frames, .acq_rel);
     return 0;
 }
 
-fn acInitialize(_: *anyopaque, _: u32, _: u32, _: i64, _: i64, fmt: ?*const WaveFormatEx, _: ?*const anyopaque) callconv(win64_cc) i32 {
+fn openAlsaPcm(channels: u16, sample_rate: u32, is_float: bool, latency_us: c_uint) ?*anyopaque {
+    const open_fn = g_alsa_open orelse return null;
+    const set_params_fn = g_alsa_set_params orelse return null;
+    // SND_PCM_FORMAT_FLOAT_LE=14, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
+    const alsa_fmt: c_int = if (is_float) 14 else 2;
+    const devs = [_][*:0]const u8{ "default", "pipewire", "pulse" };
+    for (devs) |dev_name| {
+        var pcm: ?*anyopaque = null;
+        if (open_fn(&pcm, dev_name, 0, 0) == 0 and pcm != null) {
+            if (set_params_fn(pcm, alsa_fmt, 3, channels, sample_rate, 1, latency_us) == 0) {
+                return pcm;
+            }
+            if (g_alsa_close) |c| _ = c(pcm);
+        }
+    }
+    return null;
+}
+
+fn acInitialize(self_raw: *anyopaque, _: u32, _: u32, hns_buf_dur: i64, _: i64, fmt: ?*const WaveFormatEx, _: ?*const anyopaque) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
     if (fmt) |f| {
         g_stream.sample_rate = @max(f.nSamplesPerSec, 8000);
@@ -217,28 +297,26 @@ fn acInitialize(_: *anyopaque, _: u32, _: u32, _: i64, _: i64, fmt: ?*const Wave
         g_stream.bits_per_sample = if (f.wBitsPerSample == 16) 16 else 32;
         g_stream.is_float = (f.wFormatTag == 3) or (f.wFormatTag == 0xFFFE and f.wBitsPerSample == 32);
     }
+    const default_frames: u64 = @as(u64, g_stream.sample_rate) / 50; // 20ms default (960 @ 48kHz)
+    const req_frames: u64 = if (hns_buf_dur > 0)
+        (@as(u64, @intCast(hns_buf_dur)) * @as(u64, g_stream.sample_rate)) / 10_000_000
+    else
+        default_frames;
+    g_stream.buffer_frames = @intCast(std.math.clamp(req_frames, 480, AUDIO_RING_FRAMES));
+    const buf_us: u64 = (@as(u64, g_stream.buffer_frames) * 1_000_000) / @as(u64, g_stream.sample_rate);
+    const alsa_latency: c_uint = @intCast(std.math.clamp(@max(buf_us * 2, 40_000), 40_000, 200_000));
     if (g_stream.alsa_pcm) |old_pcm| {
         if (g_alsa_close) |c| _ = c(old_pcm);
         g_stream.alsa_pcm = null;
     }
-    if (g_alsa_open != null and g_alsa_set_params != null) {
-        var pcm: ?*anyopaque = null;
-        if (g_alsa_open.?(&pcm, "default", 0, 0) == 0 and pcm != null) { // blocking playback to PipeWire/ALSA default
-            // SND_PCM_FORMAT_FLOAT_LE=14, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
-            const alsa_fmt: c_int = if (g_stream.is_float) 14 else 2;
-            if (g_alsa_set_params.?(pcm, alsa_fmt, 3, g_stream.channels, g_stream.sample_rate, 1, 40000) == 0) {
-                g_stream.alsa_pcm = pcm;
-            } else if (g_alsa_close) |c| {
-                _ = c(pcm);
-            }
-        }
-    }
+    g_stream.alsa_pcm = openAlsaPcm(g_stream.channels, g_stream.sample_rate, g_stream.is_float, alsa_latency);
+    g_stream.owner_client = self_raw;
     g_stream.initialized = true;
     return 0;
 }
 
 fn acGetBufferSize(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
-    out.* = 960; // 20ms @ 48kHz (well within AUDIO_RING_FRAMES)
+    out.* = @max(g_stream.buffer_frames, 480);
     return 0;
 }
 fn acGetStreamLatency(_: *anyopaque, out: *i64) callconv(win64_cc) i32 {
@@ -281,23 +359,303 @@ fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
     if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
     return 0;
 }
-fn acStop(_: *anyopaque) callconv(win64_cc) i32 {
-    g_stream.running.store(false, .release);
-    g_stream.stopping.store(true, .release);
-    if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+fn acStop(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
+        g_stream.running.store(false, .release);
+        g_stream.stopping.store(true, .release);
+        if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+    }
     return 0;
 }
-fn acReset(_: *anyopaque) callconv(win64_cc) i32 {
-    g_stream.running.store(false, .release);
-    g_stream.stopping.store(true, .release);
-    if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+fn acReset(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
+        g_stream.running.store(false, .release);
+        g_stream.stopping.store(true, .release);
+        if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+    }
     return 0;
 }
 fn acSetEventHandle(_: *anyopaque, h: usize) callconv(win64_cc) i32 {
     g_stream.event_handle = h;
     return 0;
 }
-fn acGetService(_: *anyopaque, _: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+fn acIsOffloadCapable(_: *anyopaque, _: u32, out_capable: *i32) callconv(win64_cc) i32 {
+    out_capable.* = 0;
+    return 0;
+}
+fn acSetClientProperties(_: *anyopaque, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+fn acGetBufferSizeLimits(_: *anyopaque, _: ?*const WaveFormatEx, _: i32, min_dur: ?*i64, max_dur: ?*i64) callconv(win64_cc) i32 {
+    if (min_dur) |p| p.* = 100_000;
+    if (max_dur) |p| p.* = 1_000_000;
+    return 0;
+}
+fn acGetSharedModeEnginePeriod(_: *anyopaque, _: ?*const WaveFormatEx, def_frames: *u32, fund_frames: *u32, min_frames: *u32, max_frames: *u32) callconv(win64_cc) i32 {
+    def_frames.* = 480;
+    fund_frames.* = 480;
+    min_frames.* = 480;
+    max_frames.* = 960;
+    return 0;
+}
+fn acGetCurrentSharedModeEnginePeriod(self_raw: *anyopaque, out_fmt: *?*WaveFormatEx, cur_frames: *u32) callconv(win64_cc) i32 {
+    cur_frames.* = 480;
+    return acGetMixFormat(self_raw, out_fmt);
+}
+fn acInitializeSharedAudioStream(self_raw: *anyopaque, flags: u32, period_frames: u32, fmt: ?*const WaveFormatEx, session_guid: ?*const anyopaque) callconv(win64_cc) i32 {
+    const sr: u64 = if (fmt) |f| @max(f.nSamplesPerSec, 8000) else 48000;
+    const hns: i64 = @intCast((@as(u64, @max(period_frames, 480)) * 10_000_000) / sr);
+    return acInitialize(self_raw, 0, flags, hns, 0, fmt, session_guid);
+}
+const ComGuid = extern struct {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [8]u8,
+};
+
+fn guidEql(a: *const ComGuid, b: ComGuid) bool {
+    return a.d1 == b.d1 and a.d2 == b.d2 and a.d3 == b.d3 and std.mem.eql(u8, &a.d4, &b.d4);
+}
+
+// Standard Windows WASAPI / MMDevice interface IIDs
+const IID_IUnknown = ComGuid{ .d1 = 0x00000000, .d2 = 0x0000, .d3 = 0x0000, .d4 = .{ 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+const IID_IAudioClient = ComGuid{ .d1 = 0x1cb9ad4c, .d2 = 0xdbfa, .d3 = 0x4c32, .d4 = .{ 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+const IID_IAudioClient2 = ComGuid{ .d1 = 0x726778cd, .d2 = 0xf60a, .d3 = 0x4eda, .d4 = .{ 0x82, 0xde, 0xe4, 0x76, 0x10, 0xcd, 0x78, 0xaa } };
+const IID_IAudioClient3 = ComGuid{ .d1 = 0x7ed4ee07, .d2 = 0x8e67, .d3 = 0x4cd4, .d4 = .{ 0x8c, 0x1a, 0x2b, 0x7a, 0x59, 0x87, 0xad, 0x42 } };
+const IID_IAudioRenderClient = ComGuid{ .d1 = 0xf294acfc, .d2 = 0x3146, .d3 = 0x4483, .d4 = .{ 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+const IID_IAudioClock = ComGuid{ .d1 = 0xcd63314f, .d2 = 0x3fba, .d3 = 0x4a1b, .d4 = .{ 0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7 } };
+const IID_ISimpleAudioVolume = ComGuid{ .d1 = 0x87ce5498, .d2 = 0x68d6, .d3 = 0x44e5, .d4 = .{ 0x92, 0x15, 0x6d, 0xa4, 0x7e, 0xf8, 0x83, 0xd8 } };
+const IID_IAudioSessionControl = ComGuid{ .d1 = 0xf4b1a599, .d2 = 0x7266, .d3 = 0x4319, .d4 = .{ 0xa8, 0xca, 0xe7, 0x0a, 0xcb, 0x11, 0xe8, 0xcd } };
+const IID_IAudioSessionControl2 = ComGuid{ .d1 = 0xbfb7ff88, .d2 = 0x7239, .d3 = 0x4fc9, .d4 = .{ 0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d } };
+const IID_IAudioSessionManager = ComGuid{ .d1 = 0xbfa971f1, .d2 = 0x4d5e, .d3 = 0x40bb, .d4 = .{ 0x93, 0x5e, 0x96, 0x70, 0x39, 0xbf, 0xbe, 0xe4 } };
+const IID_IAudioSessionManager2 = ComGuid{ .d1 = 0x77aa99a0, .d2 = 0x1bd6, .d3 = 0x484f, .d4 = .{ 0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f } };
+
+// ISimpleAudioVolume COM object
+const ISimpleAudioVolumeVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    SetMasterVolume: *const fn (*anyopaque, f32, ?*const anyopaque) callconv(win64_cc) i32,
+    GetMasterVolume: *const fn (*anyopaque, *f32) callconv(win64_cc) i32,
+    SetMute: *const fn (*anyopaque, i32, ?*const anyopaque) callconv(win64_cc) i32,
+    GetMute: *const fn (*anyopaque, *i32) callconv(win64_cc) i32,
+};
+var g_simple_vol: f32 = 1.0;
+var g_simple_mute: i32 = 0;
+fn savSetMasterVolume(_: *anyopaque, level: f32, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    g_simple_vol = level;
+    return 0;
+}
+fn savGetMasterVolume(_: *anyopaque, out: *f32) callconv(win64_cc) i32 {
+    out.* = g_simple_vol;
+    return 0;
+}
+fn savSetMute(_: *anyopaque, mute: i32, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    g_simple_mute = if (mute != 0) 1 else 0;
+    return 0;
+}
+fn savGetMute(_: *anyopaque, out: *i32) callconv(win64_cc) i32 {
+    out.* = g_simple_mute;
+    return 0;
+}
+const g_simple_vol_vtbl = ISimpleAudioVolumeVtbl{
+    .QueryInterface = &comQI,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .SetMasterVolume = &savSetMasterVolume,
+    .GetMasterVolume = &savGetMasterVolume,
+    .SetMute = &savSetMute,
+    .GetMute = &savGetMute,
+};
+const SimpleAudioVolumeObj = extern struct { lpVtbl: *const ISimpleAudioVolumeVtbl };
+var g_simple_vol_obj = SimpleAudioVolumeObj{ .lpVtbl = &g_simple_vol_vtbl };
+
+// IAudioSessionControl / IAudioSessionControl2 COM object (slots 0..16)
+const IAudioSessionControl2Vtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetState: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+    GetDisplayName: *const fn (*anyopaque, *?[*]u16) callconv(win64_cc) i32,
+    SetDisplayName: *const fn (*anyopaque, ?[*:0]const u16, ?*const anyopaque) callconv(win64_cc) i32,
+    GetIconPath: *const fn (*anyopaque, *?[*]u16) callconv(win64_cc) i32,
+    SetIconPath: *const fn (*anyopaque, ?[*:0]const u16, ?*const anyopaque) callconv(win64_cc) i32,
+    GetGroupingParam: *const fn (*anyopaque, *ComGuid) callconv(win64_cc) i32,
+    SetGroupingParam: *const fn (*anyopaque, ?*const ComGuid, ?*const anyopaque) callconv(win64_cc) i32,
+    RegisterAudioSessionNotification: *const fn (*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+    UnregisterAudioSessionNotification: *const fn (*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+    // IAudioSessionControl2 (slots 12..16)
+    GetSessionIdentifier: *const fn (*anyopaque, *?[*]u16) callconv(win64_cc) i32,
+    GetSessionInstanceIdentifier: *const fn (*anyopaque, *?[*]u16) callconv(win64_cc) i32,
+    GetProcessId: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+    IsSystemSoundsSession: *const fn (*anyopaque) callconv(win64_cc) i32,
+    SetDuckingPreference: *const fn (*anyopaque, i32) callconv(win64_cc) i32,
+};
+fn ascGetState(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
+    out.* = 1; // AudioSessionStateActive
+    return 0;
+}
+fn ascGetDisplayName(_: *anyopaque, out: *?[*]u16) callconv(win64_cc) i32 {
+    out.* = allocUtf16Ascii("Vodka Audio Session");
+    return if (out.* != null) 0 else @bitCast(@as(u32, 0x8007000E));
+}
+fn ascSetString(_: *anyopaque, _: ?[*:0]const u16, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+fn ascGetIconPath(_: *anyopaque, out: *?[*]u16) callconv(win64_cc) i32 {
+    out.* = allocUtf16Ascii("");
+    return if (out.* != null) 0 else @bitCast(@as(u32, 0x8007000E));
+}
+fn ascGetGroupingParam(_: *anyopaque, out: *ComGuid) callconv(win64_cc) i32 {
+    out.* = std.mem.zeroes(ComGuid);
+    return 0;
+}
+fn ascSetGroupingParam(_: *anyopaque, _: ?*const ComGuid, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+fn ascRegNotify(_: *anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+fn ascGetSessionId(_: *anyopaque, out: *?[*]u16) callconv(win64_cc) i32 {
+    out.* = allocUtf16Ascii("{0.0.0.00000000}.{vodka-session}");
+    return if (out.* != null) 0 else @bitCast(@as(u32, 0x8007000E));
+}
+fn ascGetSessionInstanceId(_: *anyopaque, out: *?[*]u16) callconv(win64_cc) i32 {
+    out.* = allocUtf16Ascii("{0.0.0.00000000}.{vodka-session}|1");
+    return if (out.* != null) 0 else @bitCast(@as(u32, 0x8007000E));
+}
+fn ascGetProcessId(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
+    out.* = os_thunks.thunkGetCurrentProcessId();
+    return 0;
+}
+fn ascIsSystemSoundsSession(_: *anyopaque) callconv(win64_cc) i32 {
+    return 1; // S_FALSE
+}
+fn ascSetDuckingPreference(_: *anyopaque, _: i32) callconv(win64_cc) i32 {
+    return 0; // S_OK
+}
+const g_session_ctrl_vtbl = IAudioSessionControl2Vtbl{
+    .QueryInterface = &comQI,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .GetState = &ascGetState,
+    .GetDisplayName = &ascGetDisplayName,
+    .SetDisplayName = &ascSetString,
+    .GetIconPath = &ascGetIconPath,
+    .SetIconPath = &ascSetString,
+    .GetGroupingParam = &ascGetGroupingParam,
+    .SetGroupingParam = &ascSetGroupingParam,
+    .RegisterAudioSessionNotification = &ascRegNotify,
+    .UnregisterAudioSessionNotification = &ascRegNotify,
+    .GetSessionIdentifier = &ascGetSessionId,
+    .GetSessionInstanceIdentifier = &ascGetSessionInstanceId,
+    .GetProcessId = &ascGetProcessId,
+    .IsSystemSoundsSession = &ascIsSystemSoundsSession,
+    .SetDuckingPreference = &ascSetDuckingPreference,
+};
+const AudioSessionControlObj = extern struct { lpVtbl: *const IAudioSessionControl2Vtbl };
+var g_session_ctrl_obj = AudioSessionControlObj{ .lpVtbl = &g_session_ctrl_vtbl };
+
+// IAudioSessionEnumerator COM object
+const IAudioSessionEnumeratorVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetCount: *const fn (*anyopaque, *i32) callconv(win64_cc) i32,
+    GetSession: *const fn (*anyopaque, i32, *?*anyopaque) callconv(win64_cc) i32,
+};
+fn aseGetCount(_: *anyopaque, out: *i32) callconv(win64_cc) i32 {
+    out.* = 1;
+    return 0;
+}
+fn aseGetSession(_: *anyopaque, idx: i32, out: *?*anyopaque) callconv(win64_cc) i32 {
+    if (idx == 0) {
+        out.* = &g_session_ctrl_obj;
+        return 0;
+    }
+    out.* = null;
+    return @bitCast(@as(u32, 0x80070057));
+}
+const g_session_enum_vtbl = IAudioSessionEnumeratorVtbl{
+    .QueryInterface = &comQI,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .GetCount = &aseGetCount,
+    .GetSession = &aseGetSession,
+};
+const AudioSessionEnumObj = extern struct { lpVtbl: *const IAudioSessionEnumeratorVtbl };
+var g_session_enum_obj = AudioSessionEnumObj{ .lpVtbl = &g_session_enum_vtbl };
+
+// IAudioSessionManager / IAudioSessionManager2 COM object (slots 0..9)
+const IAudioSessionManager2Vtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetAudioSessionControl: *const fn (*anyopaque, ?*const ComGuid, u32, *?*anyopaque) callconv(win64_cc) i32,
+    GetSimpleAudioVolume: *const fn (*anyopaque, ?*const ComGuid, u32, *?*anyopaque) callconv(win64_cc) i32,
+    // IAudioSessionManager2 (slots 5..9)
+    GetSessionEnumerator: *const fn (*anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    RegisterSessionNotification: *const fn (*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+    UnregisterSessionNotification: *const fn (*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+    RegisterDuckNotification: *const fn (*anyopaque, ?[*:0]const u16, ?*anyopaque) callconv(win64_cc) i32,
+    UnregisterDuckNotification: *const fn (*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+};
+fn asmGetAudioSessionControl(_: *anyopaque, _: ?*const ComGuid, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
+    out.* = &g_session_ctrl_obj;
+    return 0;
+}
+fn asmGetSimpleAudioVolume(_: *anyopaque, _: ?*const ComGuid, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
+    out.* = &g_simple_vol_obj;
+    return 0;
+}
+fn asmGetSessionEnumerator(_: *anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+    out.* = &g_session_enum_obj;
+    return 0;
+}
+fn asmRegSession(_: *anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+fn asmRegDuck(_: *anyopaque, _: ?[*:0]const u16, _: ?*anyopaque) callconv(win64_cc) i32 {
+    return 0;
+}
+const g_session_mgr_vtbl = IAudioSessionManager2Vtbl{
+    .QueryInterface = &comQI,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .GetAudioSessionControl = &asmGetAudioSessionControl,
+    .GetSimpleAudioVolume = &asmGetSimpleAudioVolume,
+    .GetSessionEnumerator = &asmGetSessionEnumerator,
+    .RegisterSessionNotification = &asmRegSession,
+    .UnregisterSessionNotification = &asmRegSession,
+    .RegisterDuckNotification = &asmRegDuck,
+    .UnregisterDuckNotification = &asmRegSession,
+};
+const AudioSessionManagerObj = extern struct { lpVtbl: *const IAudioSessionManager2Vtbl };
+var g_session_mgr_obj = AudioSessionManagerObj{ .lpVtbl = &g_session_mgr_vtbl };
+
+fn acGetService(_: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+    if (riid_raw) |raw| {
+        const riid: *const ComGuid = @ptrCast(@alignCast(raw));
+        if (guidEql(riid, IID_IAudioRenderClient)) {
+            out.* = &g_render_client_obj;
+            return 0;
+        }
+        if (guidEql(riid, IID_IAudioClock)) {
+            out.* = &g_audio_clock_obj;
+            return 0;
+        }
+        if (guidEql(riid, IID_ISimpleAudioVolume)) {
+            out.* = &g_simple_vol_obj;
+            return 0;
+        }
+        if (guidEql(riid, IID_IAudioSessionControl) or guidEql(riid, IID_IAudioSessionControl2)) {
+            out.* = &g_session_ctrl_obj;
+            return 0;
+        }
+        out.* = null;
+        return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+    }
     out.* = &g_render_client_obj;
     return 0;
 }
@@ -315,9 +673,14 @@ const PropVariant = extern struct {
     wReserved1: u16 = 0,
     wReserved2: u16 = 0,
     wReserved3: u16 = 0,
-    ptr: ?*anyopaque = null,
-    pad: usize = 0,
+    val1: usize = 0,
+    val2: usize = 0,
 };
+
+// PKEY_AudioEngine_DeviceFormat fmtid {f19f064d-082c-4e27-bc73-6882a1bb8e4c}
+const FMTID_AUDIO_ENGINE = [16]u8{ 0x4d, 0x06, 0x9f, 0xf1, 0x2c, 0x08, 0x27, 0x4e, 0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c };
+// PKEY_AudioEndpoint fmtid {1da5d803-d492-4edd-8c23-e0c0ffee7f0e}
+const FMTID_AUDIO_ENDPOINT = [16]u8{ 0x03, 0xd8, 0xa5, 0x1d, 0x92, 0xd4, 0xdd, 0x4e, 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e };
 
 fn allocUtf16Ascii(s: []const u8) ?[*]u16 {
     const raw = malloc((s.len + 1) * 2) orelse return null;
@@ -347,10 +710,34 @@ fn psGetAt(_: *anyopaque, _: u32, out: *PropertyKey) callconv(win64_cc) i32 {
 }
 fn psGetValue(_: *anyopaque, key: *const PropertyKey, out: *PropVariant) callconv(win64_cc) i32 {
     out.* = .{};
+    // PKEY_AudioEngine_DeviceFormat (pid=0) / PKEY_AudioEngine_OEMFormat (pid=3) -> VT_BLOB (65)
+    if (std.mem.eql(u8, &key.fmtid, &FMTID_AUDIO_ENGINE) and (key.pid == 0 or key.pid == 3)) {
+        if (malloc(@sizeOf(WaveFormatExtensible))) |raw| {
+            const wfe: *WaveFormatExtensible = @ptrCast(@alignCast(raw));
+            wfe.* = .{};
+            out.vt = 65; // VT_BLOB
+            out.val1 = @sizeOf(WaveFormatExtensible);
+            out.val2 = @intFromPtr(raw);
+        }
+        return 0;
+    }
+    // PKEY_AudioEndpoint_FormFactor (pid=0) / PhysicalSpeakers (pid=3) -> VT_UI4 (19)
+    if (std.mem.eql(u8, &key.fmtid, &FMTID_AUDIO_ENDPOINT)) {
+        if (key.pid == 0) {
+            out.vt = 19; // VT_UI4
+            out.val1 = 1; // Speakers
+            return 0;
+        }
+        if (key.pid == 3) {
+            out.vt = 19; // VT_UI4
+            out.val1 = 3; // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+            return 0;
+        }
+    }
     // PKEY_Device_FriendlyName (pid=14) or DeviceDesc (pid=2) -> VT_LPWSTR (31)
     if (key.pid == 14 or key.pid == 2 or key.pid == 24) {
         out.vt = 31;
-        out.ptr = @ptrCast(allocUtf16Ascii("Vodka PipeWire Audio"));
+        out.val1 = @intFromPtr(allocUtf16Ascii("Vodka PipeWire Audio"));
     }
     return 0;
 }
@@ -373,6 +760,19 @@ const g_prop_store_vtbl = IPropertyStoreVtbl{
 const PropStoreObj = extern struct { lpVtbl: *const IPropertyStoreVtbl };
 var g_prop_store_obj = PropStoreObj{ .lpVtbl = &g_prop_store_vtbl };
 
+fn allocAudioClientObj() *AudioClientObj {
+    if (malloc(@sizeOf(AudioClientObj))) |raw| {
+        const obj: *AudioClientObj = @ptrCast(@alignCast(raw));
+        obj.* = .{
+            .lpVtbl = &g_audio_client_vtbl,
+            .ref_count = 1,
+            .is_static = 0,
+        };
+        return obj;
+    }
+    return &g_audio_client_obj;
+}
+
 const IMMDeviceVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
@@ -382,9 +782,26 @@ const IMMDeviceVtbl = extern struct {
     GetId: *const fn (*anyopaque, *?[*]u16) callconv(win64_cc) i32,
     GetState: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
 };
-fn devActivate(_: *anyopaque, _: ?*const anyopaque, _: u32, _: ?*anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+fn devActivate(_: *anyopaque, riid_raw: ?*const anyopaque, _: u32, _: ?*anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
-    out.* = &g_audio_client_obj;
+    if (riid_raw) |raw| {
+        const riid: *const ComGuid = @ptrCast(@alignCast(raw));
+        if (guidEql(riid, IID_IAudioSessionManager) or guidEql(riid, IID_IAudioSessionManager2)) {
+            out.* = &g_session_mgr_obj;
+            return 0;
+        }
+        if (guidEql(riid, IID_IAudioClient) or guidEql(riid, IID_IAudioClient2) or guidEql(riid, IID_IAudioClient3)) {
+            out.* = allocAudioClientObj();
+            return 0;
+        }
+        if (guidEql(riid, IID_ISimpleAudioVolume)) {
+            out.* = &g_simple_vol_obj;
+            return 0;
+        }
+        out.* = null;
+        return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+    }
+    out.* = allocAudioClientObj();
     return 0;
 }
 fn devOpenPropertyStore(_: *anyopaque, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
@@ -500,15 +917,49 @@ const g_render_client_vtbl = IAudioRenderClientVtbl{
     .GetBuffer = &rcGetBuffer,
     .ReleaseBuffer = &rcReleaseBuffer,
 };
-fn acRelease(_: *anyopaque) callconv(win64_cc) u32 {
-    g_stream.running.store(false, .release);
-    g_stream.stopping.store(true, .release);
-    if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+fn acQueryInterface(self_raw: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    if (riid_raw) |raw| {
+        const riid: *const ComGuid = @ptrCast(@alignCast(raw));
+        if (guidEql(riid, IID_IUnknown) or guidEql(riid, IID_IAudioClient) or
+            guidEql(riid, IID_IAudioClient2) or guidEql(riid, IID_IAudioClient3))
+        {
+            self.ref_count +%= 1;
+            out.* = self_raw;
+            return 0;
+        }
+        out.* = null;
+        return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+    }
+    self.ref_count +%= 1;
+    out.* = self_raw;
+    return 0;
+}
+fn acAddRef(self_raw: *anyopaque) callconv(win64_cc) u32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    self.ref_count +%= 1;
+    return self.ref_count;
+}
+fn acRelease(self_raw: *anyopaque) callconv(win64_cc) u32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    if (self.ref_count > 1) {
+        self.ref_count -= 1;
+        return self.ref_count;
+    }
+    if (g_stream.owner_client == self_raw) {
+        g_stream.running.store(false, .release);
+        g_stream.stopping.store(true, .release);
+        g_stream.owner_client = null;
+        if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
+    }
+    if (self.is_static == 0) {
+        free(self_raw);
+    }
     return 0;
 }
 const g_audio_client_vtbl = IAudioClientVtbl{
-    .QueryInterface = &comQI,
-    .AddRef = &comAddRef,
+    .QueryInterface = &acQueryInterface,
+    .AddRef = &acAddRef,
     .Release = &acRelease,
     .Initialize = &acInitialize,
     .GetBufferSize = &acGetBufferSize,
@@ -522,10 +973,16 @@ const g_audio_client_vtbl = IAudioClientVtbl{
     .Reset = &acReset,
     .SetEventHandle = &acSetEventHandle,
     .GetService = &acGetService,
+    .IsOffloadCapable = &acIsOffloadCapable,
+    .SetClientProperties = &acSetClientProperties,
+    .GetBufferSizeLimits = &acGetBufferSizeLimits,
+    .GetSharedModeEnginePeriod = &acGetSharedModeEnginePeriod,
+    .GetCurrentSharedModeEnginePeriod = &acGetCurrentSharedModeEnginePeriod,
+    .InitializeSharedAudioStream = &acInitializeSharedAudioStream,
 };
 
 var g_render_client_obj = AudioRenderClientObj{ .lpVtbl = &g_render_client_vtbl };
-var g_audio_client_obj = AudioClientObj{ .lpVtbl = &g_audio_client_vtbl };
+var g_audio_client_obj = AudioClientObj{ .lpVtbl = &g_audio_client_vtbl, .ref_count = 1, .is_static = 1 };
 
 pub fn thunkXAudio2Create(pp_xa2: ?*?*anyopaque, _: u32, _: u32) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
@@ -556,14 +1013,53 @@ pub fn thunkWaveOutClose(_: usize) callconv(win64_cc) u32 {
     return 0;
 }
 
+const DRV_QUERYFUNCTIONINSTANCEIDSIZE: u32 = 0x0811;
+const DRV_QUERYFUNCTIONINSTANCEID: u32 = 0x0812;
+const MMSYSERR_NOTSUPPORTED: u32 = 8;
+
+fn waveDeviceMessageCommon(u_msg: u32, dw1: usize, dw2: usize) u32 {
+    const dev_id = "{0.0.0.00000000}.{vodka-default}";
+    if (u_msg == DRV_QUERYFUNCTIONINSTANCEIDSIZE) {
+        if (dw1 >= 0x10000) {
+            const out_bytes: *u32 = @ptrFromInt(dw1);
+            out_bytes.* = @intCast((dev_id.len + 1) * 2);
+            return 0;
+        }
+        return 11; // MMSYSERR_INVALPARAM
+    }
+    if (u_msg == DRV_QUERYFUNCTIONINSTANCEID) {
+        if (dw1 >= 0x10000 and dw2 >= 2) {
+            const dst: [*]u16 = @ptrFromInt(dw1);
+            const max_chars = @min(dw2 / 2 - 1, dev_id.len);
+            for (0..max_chars) |i| dst[i] = dev_id[i];
+            dst[max_chars] = 0;
+            return 0;
+        }
+        return 11; // MMSYSERR_INVALPARAM
+    }
+    return MMSYSERR_NOTSUPPORTED;
+}
+
+pub fn thunkWaveOutMessage(_: usize, u_msg: u32, dw1: usize, dw2: usize) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    return waveDeviceMessageCommon(u_msg, dw1, dw2);
+}
+
+pub fn thunkWaveInMessage(_: usize, u_msg: u32, dw1: usize, dw2: usize) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    return waveDeviceMessageCommon(u_msg, dw1, dw2);
+}
+
 pub fn resolveAudioThunk(func_name: []const u8) ?usize {
+    // Note: Do NOT hijack XAudio2Create or DirectSoundCreate(8) here:
+    // - XAudio2Create must resolve to the loaded xaudio2_9redist.dll / xaudio2_9.dll (which drives our WASAPI backend).
+    // - DirectSoundCreate(8) resolves to ue5_thunks' real IDirectSound8 COM implementation.
     const map = .{
-        .{ "XAudio2Create", @intFromPtr(&thunkXAudio2Create) },
-        .{ "DirectSoundCreate", @intFromPtr(&thunkDirectSoundCreate8) },
-        .{ "DirectSoundCreate8", @intFromPtr(&thunkDirectSoundCreate8) },
         .{ "waveOutGetNumDevs", @intFromPtr(&thunkWaveOutGetNumDevs) },
         .{ "waveOutOpen", @intFromPtr(&thunkWaveOutOpen) },
         .{ "waveOutClose", @intFromPtr(&thunkWaveOutClose) },
+        .{ "waveOutMessage", @intFromPtr(&thunkWaveOutMessage) },
+        .{ "waveInMessage", @intFromPtr(&thunkWaveInMessage) },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
@@ -571,26 +1067,98 @@ pub fn resolveAudioThunk(func_name: []const u8) ?usize {
     return null;
 }
 
-test "audio_thunks WASAPI IAudioClient / IAudioRenderClient ring buffer and XAudio2/waveOut" {
+test "audio_thunks WASAPI IAudioClient / IAudioRenderClient / IAudioClock and waveOut" {
     _ = probeAudioBackend();
+    try std.testing.expect(resolveAudioThunk("XAudio2Create") == null);
+    try std.testing.expect(resolveAudioThunk("DirectSoundCreate8") == null);
+    try std.testing.expect(resolveAudioThunk("waveOutGetNumDevs") != null);
+
+    // IMMDeviceEnumerator -> IMMDevice -> Activate(IID_IAudioClient)
+    const dev_enum: *MMDeviceEnumeratorObj = @ptrCast(@alignCast(getMMDeviceEnumerator()));
+    var dev_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_enum.lpVtbl.GetDefaultAudioEndpoint(dev_enum, 0, 0, &dev_raw));
+    try std.testing.expect(dev_raw != null);
+    const dev: *MMDeviceObj = @ptrCast(@alignCast(dev_raw.?));
+
+    // Probe client released without stopping active client
+    var probe_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev.lpVtbl.Activate(dev_raw.?, &IID_IAudioClient, 0x17, null, &probe_raw));
+    try std.testing.expect(probe_raw != null);
+
     var obj: ?*anyopaque = null;
-    try std.testing.expectEqual(@as(i32, 0), thunkXAudio2Create(&obj, 0, 1));
+    try std.testing.expectEqual(@as(i32, 0), dev.lpVtbl.Activate(dev_raw.?, &IID_IAudioClient3, 0x17, null, &obj));
     try std.testing.expect(obj != null);
 
     const ac: *AudioClientObj = @ptrCast(@alignCast(obj.?));
     var mix_fmt: ?*WaveFormatEx = null;
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetMixFormat(obj.?, &mix_fmt));
     try std.testing.expectEqual(@as(u32, 48000), mix_fmt.?.nSamplesPerSec);
-    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Initialize(obj.?, 0, 0, 100_000, 0, mix_fmt, null));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.SetClientProperties(obj.?, null));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Initialize(obj.?, 0, 0, 200_000, 0, mix_fmt, null));
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Start(obj.?));
 
+    // Releasing the probe client must NOT stop the active playback stream
+    const probe_ac: *AudioClientObj = @ptrCast(@alignCast(probe_raw.?));
+    try std.testing.expectEqual(@as(u32, 0), probe_ac.lpVtbl.Release(probe_raw.?));
+    try std.testing.expect(g_stream.running.load(.acquire));
+
     var rc_raw: ?*anyopaque = null;
-    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(obj.?, null, &rc_raw));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(obj.?, &IID_IAudioRenderClient, &rc_raw));
     const rc: *AudioRenderClientObj = @ptrCast(@alignCast(rc_raw.?));
     var buf: ?[*]u8 = null;
     try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.GetBuffer(rc_raw.?, 256, &buf));
     try std.testing.expect(buf != null);
     try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.ReleaseBuffer(rc_raw.?, 256, 0x2));
-    try std.testing.expect(g_stream.frames_written >= 256);
+    try std.testing.expect(g_stream.frames_written.load(.acquire) >= 256);
+
+    // IAudioClock service
+    var clk_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(obj.?, &IID_IAudioClock, &clk_raw));
+    const clk: *AudioClockObj = @ptrCast(@alignCast(clk_raw.?));
+    var freq: u64 = 0;
+    var pos: u64 = 0;
+    var qpc: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), clk.lpVtbl.GetFrequency(clk_raw.?, &freq));
+    try std.testing.expectEqual(@as(u64, 48000), freq);
+    try std.testing.expectEqual(@as(i32, 0), clk.lpVtbl.GetPosition(clk_raw.?, &pos, &qpc));
+    try std.testing.expect(pos >= 256);
+
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Stop(obj.?));
+    try std.testing.expectEqual(@as(u32, 0), ac.lpVtbl.Release(obj.?));
+
+    // IPropertyStore PKEY_AudioEngine_DeviceFormat
+    var ps_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev.lpVtbl.OpenPropertyStore(dev_raw.?, 0, &ps_raw));
+    const ps: *PropStoreObj = @ptrCast(@alignCast(ps_raw.?));
+    const dev_fmt_key = PropertyKey{ .fmtid = FMTID_AUDIO_ENGINE, .pid = 0 };
+    var pv = PropVariant{};
+    try std.testing.expectEqual(@as(i32, 0), ps.lpVtbl.GetValue(ps_raw.?, &dev_fmt_key, &pv));
+    try std.testing.expectEqual(@as(u16, 65), pv.vt);
+    try std.testing.expectEqual(@as(usize, @sizeOf(WaveFormatExtensible)), pv.val1);
+
+    // IMMDevice::Activate(IID_IAudioSessionManager2) -> GetAudioSessionControl -> QueryInterface(IID_IAudioSessionControl2) -> SetDuckingPreference
+    var mgr_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev.lpVtbl.Activate(dev_raw.?, &IID_IAudioSessionManager2, 0x17, null, &mgr_raw));
+    try std.testing.expect(mgr_raw != null);
+    const mgr: *AudioSessionManagerObj = @ptrCast(@alignCast(mgr_raw.?));
+
+    var ctrl_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), mgr.lpVtbl.GetAudioSessionControl(mgr_raw.?, null, 0, &ctrl_raw));
+    try std.testing.expect(ctrl_raw != null);
+    const ctrl: *AudioSessionControlObj = @ptrCast(@alignCast(ctrl_raw.?));
+
+    var ctrl2_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ctrl.lpVtbl.QueryInterface(ctrl_raw.?, &IID_IAudioSessionControl2, &ctrl2_raw));
+    try std.testing.expect(ctrl2_raw != null);
+    const ctrl2: *AudioSessionControlObj = @ptrCast(@alignCast(ctrl2_raw.?));
+    try std.testing.expectEqual(@as(i32, 0), ctrl2.lpVtbl.SetDuckingPreference(ctrl2_raw.?, 1));
+
+    var vol_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), mgr.lpVtbl.GetSimpleAudioVolume(mgr_raw.?, null, 0, &vol_raw));
+    try std.testing.expect(vol_raw != null);
+    const vol: *SimpleAudioVolumeObj = @ptrCast(@alignCast(vol_raw.?));
+    try std.testing.expectEqual(@as(i32, 0), vol.lpVtbl.SetMasterVolume(vol_raw.?, 0.75, null));
+    var level: f32 = 0.0;
+    try std.testing.expectEqual(@as(i32, 0), vol.lpVtbl.GetMasterVolume(vol_raw.?, &level));
+    try std.testing.expectEqual(@as(f32, 0.75), level);
 }
