@@ -418,7 +418,7 @@ fn spawnWinProcessEx(app_opt: ?[]const u8, cmd_opt: ?[]const u8, work_dir_opt: ?
     if (pid < 0) return 0;
     if (pid == 0) {
         if (crash_handler and builtin.os.tag == .linux) {
-            _ = prctl(PR_SET_PDEATHSIG, SIGTERM);
+            _ = prctl(PR_SET_PDEATHSIG, SIGKILL);
         }
         if (posix_wd_z) |wd| _ = chdir(wd.ptr);
         _ = execvp(exec_bin_z.ptr, argv_z.items.ptr);
@@ -522,6 +522,7 @@ pub fn thunkGetExitCodeProcess(h: usize, out_code: ?*u32) callconv(win64_cc) i32
 
 pub fn thunkTerminateProcess(h: usize, exit_code: u32) callconv(win64_cc) i32 {
     if (h == std.math.maxInt(usize) or h == 0) {
+        os_thunks.runExitCleanup();
         _exit(@intCast(exit_code & 0xff));
     }
     if (h < 0x4000) return 0;

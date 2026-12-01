@@ -652,10 +652,12 @@ pub const web_dlls = [_]DllSpec{
 };
 
 pub const gaming_extra_dlls = [_]DllSpec{
-    // AMD GPU / DirectX / Legacy Graphics & Games (10)
+    // AMD & NVIDIA GPU / DirectX / Legacy Graphics & Games (12)
     .{ .name = "amd_ags_x64", .src = "vodka/src/dlls/gaming_extra/amd_ags_x64.zig", .tier = .gaming },
     .{ .name = "amdxc64", .src = "vodka/src/dlls/gaming_extra/amdxc64.zig", .tier = .gaming },
     .{ .name = "atiadlxx", .src = "vodka/src/dlls/gaming_extra/atiadlxx.zig", .tier = .gaming },
+    .{ .name = "nvapi64", .src = "vodka/src/dlls/gaming_extra/nvapi.zig", .tier = .gaming },
+    .{ .name = "nvapi", .src = "vodka/src/dlls/gaming_extra/nvapi.zig", .tier = .gaming, .has_test = false },
     .{ .name = "dxcore", .src = "vodka/src/dlls/gaming_extra/dxcore.zig", .tier = .gaming },
     .{ .name = "dxdiagn", .src = "vodka/src/dlls/gaming_extra/dxdiagn.zig", .tier = .gaming },
     .{ .name = "dx8vb", .src = "vodka/src/dlls/gaming_extra/dx8vb.zig", .tier = .full },

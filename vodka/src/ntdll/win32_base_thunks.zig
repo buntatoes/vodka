@@ -16,6 +16,7 @@ const audio_thunks = @import("audio_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const seh = @import("seh.zig");
 const loader = @import("loader.zig");
+const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -2545,55 +2546,7 @@ pub fn thunkGetTimeFormatEx(
 // Part 9: Kernel32 — System/CPU/Process/Thread/Console/Debug/Version/Toolhelp
 // ============================================================================
 
-const GroupAffinity = extern struct {
-    Mask: usize = 0,
-    Group: u16 = 0,
-    Reserved: [3]u16 = @splat(0),
-};
-
-const ProcessorRelationshipEx = extern struct {
-    Relationship: u32 = 0,
-    Size: u32 = 48,
-    Flags: u8 = 0,
-    EfficiencyClass: u8 = 0,
-    Reserved: [20]u8 = @splat(0),
-    GroupCount: u16 = 1,
-    GroupMask: GroupAffinity = .{},
-};
-
-const ProcessorGroupInfo = extern struct {
-    MaximumProcessorCount: u8 = 0,
-    ActiveProcessorCount: u8 = 0,
-    Reserved: [38]u8 = @splat(0),
-    ActiveProcessorMask: usize = 0,
-};
-
-const GroupRelationshipEx = extern struct {
-    Relationship: u32 = 4,
-    Size: u32 = 80,
-    MaximumGroupCount: u16 = 1,
-    ActiveGroupCount: u16 = 1,
-    Reserved: [20]u8 = @splat(0),
-    GroupInfo: ProcessorGroupInfo = .{},
-};
-
-const CacheRelationshipEx = extern struct {
-    Relationship: u32 = 2,
-    Size: u32 = 56,
-    Level: u8 = 1,
-    Associativity: u8 = 8,
-    LineSize: u16 = 64,
-    CacheSize: u32 = 32768,
-    CacheType: u32 = 2, // CacheData
-    Reserved: [18]u8 = @splat(0),
-    GroupCount: u16 = 1,
-    GroupMask: GroupAffinity = .{},
-};
-
-fn onlineCpuCount() u32 {
-    const n = sysconf(84); // _SC_NPROCESSORS_ONLN
-    return if (n > 0) @intCast(@min(n, 64)) else 4;
-}
+const ProcessorRelationshipEx = cpu_topology.ProcessorRelationshipEx;
 
 pub fn thunkGetLogicalProcessorInformationEx(
     rel_type: u32,
@@ -2603,87 +2556,57 @@ pub fn thunkGetLogicalProcessorInformationEx(
     if (std.c.getenv("VODKA_TRACE_API") != null) {
         std.debug.print("vodka-api: GetLogicalProcessorInformationEx(rel={d}, buf={s})\n", .{ rel_type, if (buf_opt != null) "ptr" else "null" });
     }
-    const ret_len = ret_len_opt orelse return 0;
-    const ncpu = onlineCpuCount();
-    const all_mask: usize = if (ncpu >= 64) std.math.maxInt(usize) else (@as(usize, 1) << @intCast(ncpu)) - 1;
-
-    var needed: u32 = 0;
-    if (rel_type == 0 or rel_type == 0xFFFF) needed += ncpu * @sizeOf(ProcessorRelationshipEx); // RelationProcessorCore
-    if (rel_type == 3 or rel_type == 0xFFFF) needed += @sizeOf(ProcessorRelationshipEx); // RelationProcessorPackage
-    if (rel_type == 2 or rel_type == 0xFFFF) needed += @sizeOf(CacheRelationshipEx); // RelationCache
-    if (rel_type == 4 or rel_type == 0xFFFF) needed += @sizeOf(GroupRelationshipEx); // RelationGroup
-    if (rel_type == 1) needed += @sizeOf(ProcessorRelationshipEx); // RelationNumaNode (minimal fallback)
-
-    const avail = ret_len.*;
-    ret_len.* = needed;
-    if (buf_opt == null or avail < needed) {
+    const ret_len = ret_len_opt orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    const topo = cpu_topology.getHostTopology();
+    if (cpu_topology.writeLogicalProcessorInfoEx(topo, rel_type, buf_opt, ret_len) == .insufficient_buffer) {
         os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
+    return 1;
+}
 
-    const dst = buf_opt.?;
-    var off: usize = 0;
+pub fn thunkGetSystemCpuSetInformation(
+    buf_opt: ?[*]u8,
+    buf_len: u32,
+    ret_len_opt: ?*u32,
+    _: usize,
+    _: u32,
+) callconv(win64_cc) i32 {
+    const ret_len = ret_len_opt orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    const topo = cpu_topology.getHostTopology();
+    if (cpu_topology.writeSystemCpuSetInfo(topo, buf_opt, buf_len, ret_len) == .insufficient_buffer) {
+        os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    return 1;
+}
 
-    if (rel_type == 0 or rel_type == 0xFFFF) {
-        for (0..ncpu) |i| {
-            const rec = ProcessorRelationshipEx{
-                .Relationship = 0,
-                .Size = @sizeOf(ProcessorRelationshipEx),
-                .GroupCount = 1,
-                .GroupMask = .{ .Mask = @as(usize, 1) << @intCast(i), .Group = 0 },
-            };
-            @memcpy(dst[off .. off + @sizeOf(ProcessorRelationshipEx)], std.mem.asBytes(&rec));
-            off += @sizeOf(ProcessorRelationshipEx);
-        }
+pub fn thunkSetProcessDefaultCpuSets(
+    _: usize,
+    cpu_set_ids: ?[*]const u32,
+    count: u32,
+) callconv(win64_cc) i32 {
+    if (!cpu_topology.setProcessDefaultCpuSets(cpu_set_ids, count)) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    if (rel_type == 3 or rel_type == 0xFFFF) {
-        const rec = ProcessorRelationshipEx{
-            .Relationship = 3,
-            .Size = @sizeOf(ProcessorRelationshipEx),
-            .GroupCount = 1,
-            .GroupMask = .{ .Mask = all_mask, .Group = 0 },
-        };
-        @memcpy(dst[off .. off + @sizeOf(ProcessorRelationshipEx)], std.mem.asBytes(&rec));
-        off += @sizeOf(ProcessorRelationshipEx);
-    }
-    if (rel_type == 2 or rel_type == 0xFFFF) {
-        const rec = CacheRelationshipEx{
-            .Relationship = 2,
-            .Size = @sizeOf(CacheRelationshipEx),
-            .Level = 1,
-            .Associativity = 8,
-            .LineSize = 64,
-            .CacheSize = 32768,
-            .CacheType = 2,
-            .GroupCount = 1,
-            .GroupMask = .{ .Mask = all_mask, .Group = 0 },
-        };
-        @memcpy(dst[off .. off + @sizeOf(CacheRelationshipEx)], std.mem.asBytes(&rec));
-        off += @sizeOf(CacheRelationshipEx);
-    }
-    if (rel_type == 4 or rel_type == 0xFFFF) {
-        const rec = GroupRelationshipEx{
-            .Relationship = 4,
-            .Size = @sizeOf(GroupRelationshipEx),
-            .MaximumGroupCount = 1,
-            .ActiveGroupCount = 1,
-            .GroupInfo = .{
-                .MaximumProcessorCount = @intCast(ncpu),
-                .ActiveProcessorCount = @intCast(ncpu),
-                .ActiveProcessorMask = all_mask,
-            },
-        };
-        @memcpy(dst[off .. off + @sizeOf(GroupRelationshipEx)], std.mem.asBytes(&rec));
-        off += @sizeOf(GroupRelationshipEx);
-    }
-    if (rel_type == 1) {
-        const rec = ProcessorRelationshipEx{
-            .Relationship = 1,
-            .Size = @sizeOf(ProcessorRelationshipEx),
-            .GroupCount = 1,
-            .GroupMask = .{ .Mask = all_mask, .Group = 0 },
-        };
-        @memcpy(dst[off .. off + @sizeOf(ProcessorRelationshipEx)], std.mem.asBytes(&rec));
+    return 1;
+}
+
+pub fn thunkSetThreadSelectedCpuSets(
+    h_thread: usize,
+    cpu_set_ids: ?[*]const u32,
+    count: u32,
+) callconv(win64_cc) i32 {
+    if (!cpu_topology.setThreadSelectedCpuSets(h_thread, cpu_set_ids, count)) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
     }
     return 1;
 }
@@ -2811,8 +2734,12 @@ pub fn thunkSuspendThread(_: usize) callconv(win64_cc) u32 {
 pub fn thunkResumeThread(_: usize) callconv(win64_cc) u32 {
     return 0;
 }
-pub fn thunkSetThreadAffinityMask(_: usize, mask: usize) callconv(win64_cc) usize {
-    return if (mask != 0) mask else 1;
+pub fn thunkSetThreadAffinityMask(h_thread: usize, mask: usize) callconv(win64_cc) usize {
+    const prev = cpu_topology.setThreadAffinityMask(h_thread, mask) orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    return prev;
 }
 pub fn thunkGetThreadContext(h_thread: usize, ctx_opt: ?*seh.Context64) callconv(win64_cc) i32 {
     const ctx = ctx_opt orelse return 0;
@@ -5025,6 +4952,9 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "GetTimeFormatEx", @intFromPtr(&thunkGetTimeFormatEx) },
         // Kernel32 (system, CPU, console, process, debug, toolhelp, version)
         .{ "GetLogicalProcessorInformationEx", @intFromPtr(&thunkGetLogicalProcessorInformationEx) },
+        .{ "GetSystemCpuSetInformation", @intFromPtr(&thunkGetSystemCpuSetInformation) },
+        .{ "SetProcessDefaultCpuSets", @intFromPtr(&thunkSetProcessDefaultCpuSets) },
+        .{ "SetThreadSelectedCpuSets", @intFromPtr(&thunkSetThreadSelectedCpuSets) },
         .{ "GetStartupInfoA", @intFromPtr(&thunkGetStartupInfoA) },
         .{ "GetStartupInfoW", @intFromPtr(&thunkGetStartupInfoW) },
         .{ "GetSystemPowerStatus", @intFromPtr(&thunkGetSystemPowerStatus) },
@@ -5612,4 +5542,96 @@ test "unity_core_thunks Phase 1 universal kernel32 and ntdll thunks" {
         os_thunks.thunkSleep(5);
     }
     try std.testing.expectEqual(@as(u32, 0xCAFE), g_test_qwi_done.load(.acquire));
+}
+
+test "game-sequence replay regression: registered games and planned FromSoftware startup APIs" {
+    const game_fixes = @import("game_fixes.zig");
+    const msvcp_win32_thunks = @import("msvcp_win32_thunks.zig");
+    const ucrt_sys_thunks = @import("ucrt_sys_thunks.zig");
+    const net_input_thunks = @import("net_input_thunks.zig");
+
+    // 1. Existing registered titles: verify isolated profiles + per-DLL domain resolution remain intact.
+    const registered_titles = [_]struct { appid: []const u8, exe: []const u8 }{
+        .{ .appid = "2379780", .exe = "Balatro.exe" },
+        .{ .appid = "739630", .exe = "Phasmophobia.exe" },
+        .{ .appid = "548430", .exe = "FSD-Win64-Shipping.exe" },
+        .{ .appid = "2784470", .exe = "9 Kings.exe" },
+    };
+    for (registered_titles) |t| {
+        const prof = game_fixes.games.resolve(t.appid, t.exe);
+        try std.testing.expectEqualStrings(t.appid, prof.appid);
+        // Core kernel32 CPU/topology symbols must resolve strictly in kernel_advapi_sys, never crt/ole.
+        try std.testing.expect(resolveForDomain(.kernel_advapi_sys, "GetLogicalProcessorInformationEx") != null);
+        try std.testing.expect(resolveForDomain(.kernel_advapi_sys, "GetSystemCpuSetInformation") != null);
+        try std.testing.expect(resolveForDomain(.kernel_advapi_sys, "SetProcessDefaultCpuSets") != null);
+        try std.testing.expect(resolveForDomain(.kernel_advapi_sys, "SetThreadSelectedCpuSets") != null);
+        try std.testing.expect(resolveForDomain(.kernel_advapi_sys, "SetThreadAffinityMask") != null);
+        try std.testing.expect(win32_deep_thunks.resolveForDomain(.kernel_advapi_sys, "GetEnabledXStateFeatures") != null);
+        try std.testing.expectEqual(@as(?usize, null), resolveForDomain(.crt, "GetSystemCpuSetInformation"));
+        try std.testing.expectEqual(@as(?usize, null), resolveForDomain(.ole_com_shell, "SetThreadSelectedCpuSets"));
+    }
+
+    // 2. Planned FromSoftware titles (Sekiro 814380, Dark Souls III 374320, Elden Ring 1245620):
+    //    Replay startup CPU topology, XSTATE, affinity, CPU set, and XInput gamepad sequences.
+    const planned_fromsoft = [_]struct { appid: []const u8, exe: []const u8 }{
+        .{ .appid = "814380", .exe = "sekiro.exe" },
+        .{ .appid = "374320", .exe = "DarkSoulsIII.exe" },
+        .{ .appid = "1245620", .exe = "eldenring.exe" },
+    };
+    for (planned_fromsoft) |t| {
+        _ = game_fixes.games.resolve(t.appid, t.exe);
+
+        var si = std.mem.zeroes(win32_deep_thunks.SystemInfo);
+        win32_deep_thunks.thunkGetSystemInfo(&si);
+        try std.testing.expect(si.dwNumberOfProcessors >= 1);
+        try std.testing.expect(si.dwActiveProcessorMask != 0);
+        try std.testing.expect(si.wProcessorLevel >= 6);
+
+        if (builtin.cpu.arch == .x86_64) {
+            try std.testing.expect((win32_deep_thunks.thunkGetEnabledXStateFeatures() & 0x3) == 0x3);
+        }
+
+        // GetLogicalProcessorInformationEx(RelationAll)
+        var ex_len: u32 = 0;
+        try std.testing.expectEqual(@as(i32, 0), thunkGetLogicalProcessorInformationEx(cpu_topology.RELATION_ALL, null, &ex_len));
+        try std.testing.expect(ex_len >= @sizeOf(cpu_topology.ProcessorRelationshipEx));
+        const ex_buf = try std.testing.allocator.alloc(u8, ex_len);
+        defer std.testing.allocator.free(ex_buf);
+        try std.testing.expectEqual(@as(i32, 1), thunkGetLogicalProcessorInformationEx(cpu_topology.RELATION_ALL, ex_buf.ptr, &ex_len));
+
+        // Legacy GetLogicalProcessorInformation
+        var leg_len: u32 = 0;
+        try std.testing.expectEqual(@as(i32, 0), msvcp_win32_thunks.thunkGetLogicalProcessorInformation(null, &leg_len));
+        try std.testing.expect(leg_len >= @sizeOf(cpu_topology.SystemLogicalProcessorInformation));
+        const leg_buf = try std.testing.allocator.alloc(u8, leg_len);
+        defer std.testing.allocator.free(leg_buf);
+        try std.testing.expectEqual(@as(i32, 1), msvcp_win32_thunks.thunkGetLogicalProcessorInformation(leg_buf.ptr, &leg_len));
+
+        // GetSystemCpuSetInformation + SetThreadSelectedCpuSets + SetProcessDefaultCpuSets
+        var cs_len: u32 = 0;
+        try std.testing.expectEqual(@as(i32, 0), thunkGetSystemCpuSetInformation(null, 0, &cs_len, 0, 0));
+        try std.testing.expect(cs_len >= @sizeOf(cpu_topology.SystemCpuSetInformation));
+        const cs_buf = try std.testing.allocator.alignedAlloc(u8, .@"8", cs_len);
+        defer std.testing.allocator.free(cs_buf);
+        try std.testing.expectEqual(@as(i32, 1), thunkGetSystemCpuSetInformation(cs_buf.ptr, cs_len, &cs_len, 0, 0));
+        const first_set: *const cpu_topology.SystemCpuSetInformation = @ptrCast(cs_buf.ptr);
+
+        var pmask: usize = 0;
+        var smask: usize = 0;
+        try std.testing.expectEqual(@as(i32, 1), msvcp_win32_thunks.thunkGetProcessAffinityMask(0, &pmask, &smask));
+        try std.testing.expect(pmask != 0 and smask != 0);
+
+        const prev_aff = thunkSetThreadAffinityMask(std.math.maxInt(usize) - 1, pmask);
+        try std.testing.expect(prev_aff != 0);
+        const set_ids = [_]u32{first_set.Id};
+        try std.testing.expectEqual(@as(i32, 1), thunkSetThreadSelectedCpuSets(std.math.maxInt(usize) - 1, &set_ids, 1));
+        try std.testing.expectEqual(@as(i32, 1), thunkSetProcessDefaultCpuSets(0, null, 0));
+        _ = thunkSetThreadAffinityMask(std.math.maxInt(usize) - 1, pmask);
+        try std.testing.expect(ucrt_sys_thunks.thunkGetCurrentProcessorNumber() < 1024);
+
+        // XInput dispatch domain verification
+        try std.testing.expect(net_input_thunks.resolveForDomain(.xinput_hid, "XInputGetState") != null);
+        try std.testing.expect(net_input_thunks.resolveForDomain(.xinput_hid, "XInputSetState") != null);
+        try std.testing.expect(net_input_thunks.resolveForDomain(.xinput_hid, "XInputGetCapabilities") != null);
+    }
 }

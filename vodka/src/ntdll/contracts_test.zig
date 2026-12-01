@@ -420,3 +420,57 @@ test "contract: CPUID signature and processor feature reporting support Intel an
     try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.evalProcessorFeature(no_osxsave, 40));
     try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.evalProcessorFeature(no_osxsave, 41));
 }
+
+var g_destroy_worker_ctx: ?*WorkerCtx = null;
+var g_destroy_worker_joined_inside_wm_destroy: bool = false;
+
+fn wmDestroyJoinWndProc(hwnd: usize, msg: u32, wparam: usize, lparam: isize) callconv(if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c) isize {
+    if (msg == 0x0002) { // WM_DESTROY
+        if (g_destroy_worker_ctx) |ctx| {
+            var waited_ms: usize = 0;
+            while (!ctx.exited.load(.acquire) and waited_ms < 200) : (waited_ms += 1) {
+                os_thunks.thunkSleep(1);
+            }
+            g_destroy_worker_joined_inside_wm_destroy = ctx.exited.load(.acquire);
+        }
+        gui_thunks.thunkPostQuitMessage(0);
+        return 0;
+    }
+    return gui_thunks.thunkDefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+test "contract: 9 Kings WM_DESTROY joining worker GetMessageW thread never deadlocks" {
+    gui_thunks.resetWindowStateForTest();
+    defer gui_thunks.resetWindowStateForTest();
+    g_destroy_worker_ctx = null;
+    g_destroy_worker_joined_inside_wm_destroy = false;
+
+    var wc = std.mem.zeroes(gui_thunks.WndClassExA);
+    wc.cbSize = @sizeOf(gui_thunks.WndClassExA);
+    wc.lpfnWndProc = @intFromPtr(&wmDestroyJoinWndProc);
+    wc.lpszClassName = "Unity9KingsWndClass";
+    _ = gui_thunks.thunkRegisterClassExA(&wc);
+
+    const helper_hwnd = gui_thunks.thunkCreateWindowExA(0, "Unity9KingsWndClass", "UnityHelper", 0, 0, 0, 32, 32, 0, 0, 0, null);
+    const main_hwnd = gui_thunks.thunkCreateWindowExA(0, "Unity9KingsWndClass", "9 Kings", WS_POPUP | WS_VISIBLE, 0, 0, 1920, 1080, 0, 0, 0, null);
+    try std.testing.expect(helper_hwnd != 0 and main_hwnd != 0);
+    gui_thunks.setMockX11SurfaceForTest(main_hwnd, 0x900010, 3840, 2160);
+    gui_thunks.noteWindowPresented(main_hwnd, .swapchain_scaled);
+
+    var wctx = WorkerCtx{};
+    g_destroy_worker_ctx = &wctx;
+    defer g_destroy_worker_ctx = null;
+
+    const worker = try std.Thread.spawn(.{}, workerGetMessageThread, .{&wctx});
+    while (!wctx.started.load(.acquire)) std.Thread.yield() catch {};
+    os_thunks.thunkSleep(2);
+    try std.testing.expect(!wctx.exited.load(.acquire));
+
+    // DestroyWindow must mark shutting down and wake worker threads BEFORE invoking WM_DESTROY.
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkDestroyWindow(main_hwnd));
+    try std.testing.expect(g_destroy_worker_joined_inside_wm_destroy);
+    try std.testing.expectEqual(@as(i32, 0), wctx.ret_code.load(.acquire));
+    worker.join();
+
+    _ = gui_thunks.thunkDestroyWindow(helper_hwnd);
+}

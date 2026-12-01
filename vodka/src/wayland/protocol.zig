@@ -199,6 +199,55 @@ pub const ViewportOp = struct {
     pub const set_destination: u16 = 2;
 };
 
+pub const LinuxDrmSyncobjManagerOp = struct {
+    pub const destroy: u16 = 0;
+    pub const get_surface: u16 = 1;
+    pub const import_timeline: u16 = 2;
+};
+
+pub const LinuxDrmSyncobjManagerError = struct {
+    pub const surface_exists: u32 = 0;
+    pub const invalid_timeline: u32 = 1;
+};
+
+pub const LinuxDrmSyncobjTimelineOp = struct {
+    pub const destroy: u16 = 0;
+};
+
+pub const LinuxDrmSyncobjSurfaceOp = struct {
+    pub const destroy: u16 = 0;
+    pub const set_acquire_point: u16 = 1;
+    pub const set_release_point: u16 = 2;
+};
+
+pub const LinuxDrmSyncobjSurfaceError = struct {
+    pub const no_surface: u32 = 1;
+    pub const unsupported_buffer: u32 = 2;
+    pub const no_buffer: u32 = 3;
+    pub const no_acquire_point: u32 = 4;
+    pub const no_release_point: u32 = 5;
+    pub const conflicting_points: u32 = 6;
+};
+
+pub const TearingControlManagerOp = struct {
+    pub const destroy: u16 = 0;
+    pub const get_tearing_control: u16 = 1;
+};
+
+pub const TearingControlManagerError = struct {
+    pub const tearing_control_exists: u32 = 0;
+};
+
+pub const TearingControlOp = struct {
+    pub const set_presentation_hint: u16 = 0;
+    pub const destroy: u16 = 1;
+};
+
+pub const TearingPresentationHint = struct {
+    pub const vsync: u32 = 0;
+    pub const @"async": u32 = 1;
+};
+
 pub const GlobalEntry = struct {
     name: u32,
     interface: []u8,
@@ -218,6 +267,8 @@ pub const ClientState = struct {
     viewporter_id: wire.ObjectId = 0,
     fractional_scale_mgr_id: wire.ObjectId = 0,
     xdg_output_mgr_id: wire.ObjectId = 0,
+    drm_syncobj_mgr_id: wire.ObjectId = 0,
+    tearing_control_mgr_id: wire.ObjectId = 0,
     seat_id: wire.ObjectId = 0,
 
     pub fn init(allocator: std.mem.Allocator) ClientState {
@@ -572,6 +623,119 @@ pub fn encodeXdgPong(b: *wire.MessageBuilder, wm_base_id: wire.ObjectId, serial:
     try b.finish(s);
 }
 
+// Explicit DRM syncobj timelines exist so Wayland compositors and NVIDIA drivers stop passively-aggressively guessing when a frame is done like two divorced ghosts sharing a toaster.
+pub fn encodeLinuxDrmSyncobjManagerDestroy(
+    b: *wire.MessageBuilder,
+    mgr_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(mgr_id, LinuxDrmSyncobjManagerOp.destroy);
+    try b.finish(s);
+}
+
+pub fn encodeLinuxDrmSyncobjGetSurface(
+    b: *wire.MessageBuilder,
+    mgr_id: wire.ObjectId,
+    new_syncobj_surface_id: wire.NewId,
+    surface_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(mgr_id, LinuxDrmSyncobjManagerOp.get_surface);
+    try b.putU32(new_syncobj_surface_id);
+    try b.putU32(surface_id);
+    try b.finish(s);
+}
+
+pub fn encodeLinuxDrmSyncobjImportTimeline(
+    b: *wire.MessageBuilder,
+    mgr_id: wire.ObjectId,
+    new_timeline_id: wire.NewId,
+    syncobj_fd: c_int,
+) !void {
+    const s = try b.begin(mgr_id, LinuxDrmSyncobjManagerOp.import_timeline);
+    try b.putU32(new_timeline_id);
+    try b.putFd(syncobj_fd);
+    try b.finish(s);
+}
+
+pub fn encodeLinuxDrmSyncobjTimelineDestroy(
+    b: *wire.MessageBuilder,
+    timeline_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(timeline_id, LinuxDrmSyncobjTimelineOp.destroy);
+    try b.finish(s);
+}
+
+pub fn encodeLinuxDrmSyncobjSurfaceDestroy(
+    b: *wire.MessageBuilder,
+    syncobj_surface_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(syncobj_surface_id, LinuxDrmSyncobjSurfaceOp.destroy);
+    try b.finish(s);
+}
+
+pub fn encodeLinuxDrmSyncobjSetAcquirePoint(
+    b: *wire.MessageBuilder,
+    syncobj_surface_id: wire.ObjectId,
+    timeline_id: wire.ObjectId,
+    point: u64,
+) !void {
+    const s = try b.begin(syncobj_surface_id, LinuxDrmSyncobjSurfaceOp.set_acquire_point);
+    try b.putU32(timeline_id);
+    try b.putU32(@truncate(point >> 32));
+    try b.putU32(@truncate(point));
+    try b.finish(s);
+}
+
+pub fn encodeLinuxDrmSyncobjSetReleasePoint(
+    b: *wire.MessageBuilder,
+    syncobj_surface_id: wire.ObjectId,
+    timeline_id: wire.ObjectId,
+    point: u64,
+) !void {
+    const s = try b.begin(syncobj_surface_id, LinuxDrmSyncobjSurfaceOp.set_release_point);
+    try b.putU32(timeline_id);
+    try b.putU32(@truncate(point >> 32));
+    try b.putU32(@truncate(point));
+    try b.finish(s);
+}
+
+pub fn encodeTearingControlManagerDestroy(
+    b: *wire.MessageBuilder,
+    mgr_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(mgr_id, TearingControlManagerOp.destroy);
+    try b.finish(s);
+}
+
+pub fn encodeGetTearingControl(
+    b: *wire.MessageBuilder,
+    mgr_id: wire.ObjectId,
+    new_tearing_id: wire.NewId,
+    surface_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(mgr_id, TearingControlManagerOp.get_tearing_control);
+    try b.putU32(new_tearing_id);
+    try b.putU32(surface_id);
+    try b.finish(s);
+}
+
+pub fn encodeTearingControlSetPresentationHint(
+    b: *wire.MessageBuilder,
+    tearing_id: wire.ObjectId,
+    hint: u32,
+) !void {
+    const s = try b.begin(tearing_id, TearingControlOp.set_presentation_hint);
+    try b.putU32(hint);
+    try b.finish(s);
+}
+
+pub fn encodeTearingControlDestroy(
+    b: *wire.MessageBuilder,
+    tearing_id: wire.ObjectId,
+) !void {
+    const s = try b.begin(tearing_id, TearingControlOp.destroy);
+    try b.finish(s);
+}
+
 test "ClientState global registry tracking and request encoding" {
     const allocator = std.testing.allocator;
     var state = ClientState.init(allocator);
@@ -699,4 +863,123 @@ test "Fractional scale, viewporter, wl_output, and zxdg_output wire encoding and
     const sz = try decodeXdgOutputSize(b.buf.items);
     try std.testing.expectEqual(@as(i32, 2560), sz.width);
     try std.testing.expectEqual(@as(i32, 1440), sz.height);
+}
+
+test "wp_linux_drm_syncobj_manager_v1 and wp_tearing_control_manager_v1 wire encoding" {
+    const allocator = std.testing.allocator;
+    var b = wire.MessageBuilder.init(allocator);
+    defer b.deinit();
+
+    const sync_mgr_id: wire.ObjectId = 40;
+    const sync_surf_id: wire.NewId = 41;
+    const timeline_id: wire.NewId = 42;
+    const surface_id: wire.ObjectId = 20;
+    const tear_mgr_id: wire.ObjectId = 50;
+    const tear_ctrl_id: wire.NewId = 51;
+
+    try encodeLinuxDrmSyncobjGetSurface(&b, sync_mgr_id, sync_surf_id, surface_id);
+    try encodeLinuxDrmSyncobjImportTimeline(&b, sync_mgr_id, timeline_id, 17);
+    try encodeLinuxDrmSyncobjSetAcquirePoint(&b, sync_surf_id, timeline_id, 0x0000_0002_0000_000A);
+    try encodeLinuxDrmSyncobjSetReleasePoint(&b, sync_surf_id, timeline_id, 0x0000_0002_0000_000B);
+    try encodeLinuxDrmSyncobjTimelineDestroy(&b, timeline_id);
+    try encodeLinuxDrmSyncobjSurfaceDestroy(&b, sync_surf_id);
+    try encodeLinuxDrmSyncobjManagerDestroy(&b, sync_mgr_id);
+
+    try encodeGetTearingControl(&b, tear_mgr_id, tear_ctrl_id, surface_id);
+    try encodeTearingControlSetPresentationHint(&b, tear_ctrl_id, TearingPresentationHint.@"async");
+    try encodeTearingControlDestroy(&b, tear_ctrl_id);
+    try encodeTearingControlManagerDestroy(&b, tear_mgr_id);
+
+    // Verify SCM_RIGHTS fd recorded for import_timeline
+    try std.testing.expectEqual(@as(usize, 1), b.fds.items.len);
+    try std.testing.expectEqual(@as(c_int, 17), b.fds.items[0]);
+
+    var off: usize = 0;
+
+    // 1. get_surface
+    const h0: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(sync_mgr_id, h0.object_id);
+    try std.testing.expectEqual(LinuxDrmSyncobjManagerOp.get_surface, h0.opcode());
+    {
+        var r = wire.MessageReader.init(b.buf.items[off + 8 .. off + h0.size()]);
+        try std.testing.expectEqual(sync_surf_id, try r.readU32());
+        try std.testing.expectEqual(surface_id, try r.readU32());
+    }
+    off += h0.size();
+
+    // 2. import_timeline
+    const h1: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(sync_mgr_id, h1.object_id);
+    try std.testing.expectEqual(LinuxDrmSyncobjManagerOp.import_timeline, h1.opcode());
+    {
+        var r = wire.MessageReader.init(b.buf.items[off + 8 .. off + h1.size()]);
+        try std.testing.expectEqual(timeline_id, try r.readU32());
+    }
+    off += h1.size();
+
+    // 3. set_acquire_point (timeline, point_hi, point_lo)
+    const h2: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(sync_surf_id, h2.object_id);
+    try std.testing.expectEqual(LinuxDrmSyncobjSurfaceOp.set_acquire_point, h2.opcode());
+    {
+        var r = wire.MessageReader.init(b.buf.items[off + 8 .. off + h2.size()]);
+        try std.testing.expectEqual(timeline_id, try r.readU32());
+        try std.testing.expectEqual(@as(u32, 2), try r.readU32());
+        try std.testing.expectEqual(@as(u32, 0xA), try r.readU32());
+    }
+    off += h2.size();
+
+    // 4. set_release_point
+    const h3: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(sync_surf_id, h3.object_id);
+    try std.testing.expectEqual(LinuxDrmSyncobjSurfaceOp.set_release_point, h3.opcode());
+    {
+        var r = wire.MessageReader.init(b.buf.items[off + 8 .. off + h3.size()]);
+        try std.testing.expectEqual(timeline_id, try r.readU32());
+        try std.testing.expectEqual(@as(u32, 2), try r.readU32());
+        try std.testing.expectEqual(@as(u32, 0xB), try r.readU32());
+    }
+    off += h3.size();
+
+    // 5..7. destroy timeline, surface, manager
+    const h4: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(LinuxDrmSyncobjTimelineOp.destroy, h4.opcode());
+    off += h4.size();
+    const h5: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(LinuxDrmSyncobjSurfaceOp.destroy, h5.opcode());
+    off += h5.size();
+    const h6: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(LinuxDrmSyncobjManagerOp.destroy, h6.opcode());
+    off += h6.size();
+
+    // 8. get_tearing_control
+    const h7: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(tear_mgr_id, h7.object_id);
+    try std.testing.expectEqual(TearingControlManagerOp.get_tearing_control, h7.opcode());
+    {
+        var r = wire.MessageReader.init(b.buf.items[off + 8 .. off + h7.size()]);
+        try std.testing.expectEqual(tear_ctrl_id, try r.readU32());
+        try std.testing.expectEqual(surface_id, try r.readU32());
+    }
+    off += h7.size();
+
+    // 9. set_presentation_hint(async)
+    const h8: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(tear_ctrl_id, h8.object_id);
+    try std.testing.expectEqual(TearingControlOp.set_presentation_hint, h8.opcode());
+    {
+        var r = wire.MessageReader.init(b.buf.items[off + 8 .. off + h8.size()]);
+        try std.testing.expectEqual(TearingPresentationHint.@"async", try r.readU32());
+    }
+    off += h8.size();
+
+    // 10..11. destroy tearing control & manager
+    const h9: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(TearingControlOp.destroy, h9.opcode());
+    off += h9.size();
+    const h10: *const align(1) wire.Header = @ptrCast(&b.buf.items[off]);
+    try std.testing.expectEqual(TearingControlManagerOp.destroy, h10.opcode());
+    off += h10.size();
+
+    try std.testing.expectEqual(b.buf.items.len, off);
 }

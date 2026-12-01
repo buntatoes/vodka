@@ -96,7 +96,11 @@ const GlxState = struct {
 
 // Native Wayland EGL dynamic function table (libEGL.so.1 + libwayland-egl.so.1)
 const EglGetDisplayFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
+const EglGetPlatformDisplayFn = *const fn (c_uint, ?*anyopaque, ?[*]const isize) callconv(.c) ?*anyopaque;
+const EglGetPlatformDisplayExtFn = *const fn (c_uint, ?*anyopaque, ?[*]const c_int) callconv(.c) ?*anyopaque;
 const EglInitializeFn = *const fn (?*anyopaque, ?*c_int, ?*c_int) callconv(.c) c_uint;
+const EglTerminateFn = *const fn (?*anyopaque) callconv(.c) c_uint;
+const EglQueryStringFn = *const fn (?*anyopaque, c_int) callconv(.c) ?[*:0]const u8;
 const EglBindApiFn = *const fn (c_uint) callconv(.c) c_uint;
 const EglChooseConfigFn = *const fn (?*anyopaque, [*]const c_int, *?*anyopaque, c_int, *c_int) callconv(.c) c_uint;
 const EglCreateWindowSurfaceFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?[*]const c_int) callconv(.c) ?*anyopaque;
@@ -112,6 +116,8 @@ const WlEglWindowResizeFn = *const fn (*anyopaque, c_int, c_int, c_int, c_int) c
 const WlEglWindowDestroyFn = *const fn (*anyopaque) callconv(.c) void;
 
 const EGL_OPENGL_API: c_uint = 0x30A2;
+const EGL_PLATFORM_WAYLAND_KHR: c_uint = 0x31D8;
+const EGL_VENDOR: c_int = 0x3053;
 const EGL_NONE: c_int = 0x3038;
 const EGL_RED_SIZE: c_int = 0x3024;
 const EGL_GREEN_SIZE: c_int = 0x3023;
@@ -136,7 +142,11 @@ const EglState = struct {
     egl_display: ?*anyopaque = null,
     egl_config: ?*anyopaque = null,
     fn_get_display: ?EglGetDisplayFn = null,
+    fn_get_platform_display: ?EglGetPlatformDisplayFn = null,
+    fn_get_platform_display_ext: ?EglGetPlatformDisplayExtFn = null,
     fn_initialize: ?EglInitializeFn = null,
+    fn_terminate: ?EglTerminateFn = null,
+    fn_query_string: ?EglQueryStringFn = null,
     fn_bind_api: ?EglBindApiFn = null,
     fn_choose_config: ?EglChooseConfigFn = null,
     fn_create_window_surface: ?EglCreateWindowSurfaceFn = null,
@@ -176,19 +186,101 @@ fn loadInterposableSym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) 
     return loadSym(T, lib, name);
 }
 
+const multiarch_lib_dirs = switch (builtin.cpu.arch) {
+    .x86 => [_][]const u8{
+        "/usr/lib32/",
+        "/usr/lib/i386-linux-gnu/",
+        "/usr/lib/",
+    },
+    .aarch64 => [_][]const u8{
+        "/usr/lib64/",
+        "/usr/lib/aarch64-linux-gnu/",
+        "/usr/lib/",
+    },
+    else => [_][]const u8{
+        "/usr/lib64/", // Solus, Fedora, openSUSE
+        "/usr/lib/x86_64-linux-gnu/", // Pop!_OS, Ubuntu, Debian
+        "/usr/lib/", // Arch, Manjaro
+        "/usr/lib64/nvidia/", // Solus NVIDIA proprietary libs
+    },
+};
+
+fn dlopenMultiarch(sonames: []const [*:0]const u8, flags: c_int) ?*anyopaque {
+    for (sonames) |name| {
+        if (dlopen(name, flags)) |h| return h;
+    }
+    var path_buf: [256]u8 = undefined;
+    for (sonames) |name| {
+        const span = std.mem.span(name);
+        for (multiarch_lib_dirs) |dir| {
+            const full = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}{s}", .{ dir, span }) catch continue;
+            path_buf[full.len] = 0;
+            if (dlopen(@ptrCast(&path_buf), flags)) |h| return h;
+        }
+    }
+    return null;
+}
+
+pub const WaylandEglDisplayResult = struct {
+    display: ?*anyopaque = null,
+    major: c_int = 0,
+    minor: c_int = 0,
+    path: enum { none, platform_1_5, platform_ext, legacy_get_display } = .none,
+};
+
+/// Acquires and initializes an EGLDisplay for a Wayland `wl_display`, preferring
+/// EGL 1.5 `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR)` -> `eglGetPlatformDisplayEXT`
+/// -> legacy `eglGetDisplay` so NVIDIA egl-wayland and Intel/AMD Mesa GLVND select
+/// the Wayland platform reliably even when XWayland `DISPLAY` is also set.
+pub fn acquireWaylandEglDisplay(
+    wl_display: *anyopaque,
+    get_platform: ?EglGetPlatformDisplayFn,
+    get_platform_ext: ?EglGetPlatformDisplayExtFn,
+    get_display: ?EglGetDisplayFn,
+    init_fn: EglInitializeFn,
+) WaylandEglDisplayResult {
+    var maj: c_int = 0;
+    var min: c_int = 0;
+
+    if (get_platform) |gp| {
+        if (gp(EGL_PLATFORM_WAYLAND_KHR, wl_display, null)) |edpy| {
+            if (init_fn(edpy, &maj, &min) != 0) {
+                return .{ .display = edpy, .major = maj, .minor = min, .path = .platform_1_5 };
+            }
+        }
+    }
+    if (get_platform_ext) |gpe| {
+        if (gpe(EGL_PLATFORM_WAYLAND_KHR, wl_display, null)) |edpy| {
+            if (init_fn(edpy, &maj, &min) != 0) {
+                return .{ .display = edpy, .major = maj, .minor = min, .path = .platform_ext };
+            }
+        }
+    }
+    if (get_display) |gd| {
+        if (gd(wl_display)) |edpy| {
+            if (init_fn(edpy, &maj, &min) != 0) {
+                return .{ .display = edpy, .major = maj, .minor = min, .path = .legacy_get_display };
+            }
+        }
+    }
+    return .{};
+}
+
 fn ensureWlEglLoaded(wl_display: *anyopaque) bool {
     if (g_egl.probed) return g_egl.available;
     g_egl.probed = true;
 
-    const egl_h = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL) orelse
-        dlopen("libEGL.so", RTLD_NOW | RTLD_GLOBAL) orelse return false;
-    const wl_egl_h = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_GLOBAL) orelse
-        dlopen("libwayland-egl.so", RTLD_NOW | RTLD_GLOBAL) orelse return false;
+    const egl_h = dlopenMultiarch(&.{ "libEGL.so.1", "libEGL.so" }, RTLD_NOW | RTLD_GLOBAL) orelse return false;
+    const wl_egl_h = dlopenMultiarch(&.{ "libwayland-egl.so.1", "libwayland-egl.so" }, RTLD_NOW | RTLD_GLOBAL) orelse return false;
     g_egl.egl_lib = egl_h;
     g_egl.wl_egl_lib = wl_egl_h;
 
     g_egl.fn_get_display = loadSym(EglGetDisplayFn, egl_h, "eglGetDisplay");
+    g_egl.fn_get_platform_display = loadSym(EglGetPlatformDisplayFn, egl_h, "eglGetPlatformDisplay");
+    g_egl.fn_get_platform_display_ext = loadSym(EglGetPlatformDisplayExtFn, egl_h, "eglGetPlatformDisplayEXT");
     g_egl.fn_initialize = loadSym(EglInitializeFn, egl_h, "eglInitialize");
+    g_egl.fn_terminate = loadSym(EglTerminateFn, egl_h, "eglTerminate");
+    g_egl.fn_query_string = loadSym(EglQueryStringFn, egl_h, "eglQueryString");
     g_egl.fn_bind_api = loadSym(EglBindApiFn, egl_h, "eglBindAPI");
     g_egl.fn_choose_config = loadSym(EglChooseConfigFn, egl_h, "eglChooseConfig");
     g_egl.fn_create_window_surface = loadSym(EglCreateWindowSurfaceFn, egl_h, "eglCreateWindowSurface");
@@ -203,7 +295,14 @@ fn ensureWlEglLoaded(wl_display: *anyopaque) bool {
     g_egl.fn_wl_egl_resize = loadSym(WlEglWindowResizeFn, wl_egl_h, "wl_egl_window_resize");
     g_egl.fn_wl_egl_destroy = loadSym(WlEglWindowDestroyFn, wl_egl_h, "wl_egl_window_destroy");
 
-    const get_disp = g_egl.fn_get_display orelse return false;
+    if (g_egl.fn_get_platform_display_ext == null) {
+        if (g_egl.fn_get_proc) |ep| {
+            if (ep("eglGetPlatformDisplayEXT")) |p| {
+                g_egl.fn_get_platform_display_ext = @ptrCast(@alignCast(p));
+            }
+        }
+    }
+
     const init_fn = g_egl.fn_initialize orelse return false;
     const bind_fn = g_egl.fn_bind_api orelse return false;
     const choose_fn = g_egl.fn_choose_config orelse return false;
@@ -211,13 +310,17 @@ fn ensureWlEglLoaded(wl_display: *anyopaque) bool {
         g_egl.fn_make_current == null or g_egl.fn_swap_buffers == null or
         g_egl.fn_wl_egl_create == null) return false;
 
-    const edpy = get_disp(wl_display) orelse return false;
-    var maj: c_int = 0;
-    var min: c_int = 0;
-    if (init_fn(edpy, &maj, &min) == 0) return false;
+    const disp_res = acquireWaylandEglDisplay(
+        wl_display,
+        g_egl.fn_get_platform_display,
+        g_egl.fn_get_platform_display_ext,
+        g_egl.fn_get_display,
+        init_fn,
+    );
+    const edpy = disp_res.display orelse return false;
     if (bind_fn(EGL_OPENGL_API) == 0) return false;
 
-    const attribs = [_]c_int{
+    const cfg_rgba_d24s8 = [_]c_int{
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
         EGL_RED_SIZE, 8,
@@ -228,11 +331,57 @@ fn ensureWlEglLoaded(wl_display: *anyopaque) bool {
         EGL_STENCIL_SIZE, 8,
         EGL_NONE,
     };
+    const cfg_rgb_d24s8 = [_]c_int{
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_DEPTH_SIZE, 24,
+        EGL_STENCIL_SIZE, 8,
+        EGL_NONE,
+    };
+    const cfg_rgba_d16 = [_]c_int{
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_DEPTH_SIZE, 16,
+        EGL_NONE,
+    };
+    const cfg_simple = [_]c_int{
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_NONE,
+    };
+
     var cfg: ?*anyopaque = null;
     var ncfg: c_int = 0;
-    if (choose_fn(edpy, &attribs, &cfg, 1, &ncfg) == 0 or ncfg <= 0 or cfg == null) {
-        const simple = [_]c_int{ EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE };
-        if (choose_fn(edpy, &simple, &cfg, 1, &ncfg) == 0 or ncfg <= 0 or cfg == null) return false;
+    const cfg_candidates = [_][*]const c_int{
+        &cfg_rgba_d24s8,
+        &cfg_rgb_d24s8,
+        &cfg_rgba_d16,
+        &cfg_simple,
+    };
+    for (cfg_candidates) |cand| {
+        if (choose_fn(edpy, cand, &cfg, 1, &ncfg) != 0 and ncfg > 0 and cfg != null) break;
+        cfg = null;
+        ncfg = 0;
+    }
+    if (cfg == null) return false;
+
+    if (glTraceEnabled()) {
+        const vendor_s: []const u8 = if (g_egl.fn_query_string) |qs|
+            (if (qs(edpy, EGL_VENDOR)) |v| std.mem.span(v) else "unknown")
+        else
+            "unknown";
+        std.debug.print("vodka-gl: Wayland EGL {d}.{d} initialized via {s} (vendor={s})\n", .{
+            disp_res.major,
+            disp_res.minor,
+            @tagName(disp_res.path),
+            vendor_s,
+        });
     }
 
     g_egl.egl_display = edpy;
@@ -246,11 +395,9 @@ fn ensureGlxLoaded() bool {
     if (g_glx.probed) return g_glx.available;
     g_glx.probed = true;
 
-    const gl_h = dlopen("libGL.so.1", RTLD_NOW | RTLD_GLOBAL) orelse
-        dlopen("libGLX.so.0", RTLD_NOW | RTLD_GLOBAL) orelse
-        return false;
+    const gl_h = dlopenMultiarch(&.{ "libGL.so.1", "libGLX.so.0" }, RTLD_NOW | RTLD_GLOBAL) orelse return false;
     g_glx.gl_lib = gl_h;
-    g_glx.x11_lib = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+    g_glx.x11_lib = dlopenMultiarch(&.{ "libX11.so.6", "libX11.so" }, RTLD_NOW | RTLD_LOCAL);
 
     g_glx.fn_get_proc = loadSym(GlxGetProcAddressFn, gl_h, "glXGetProcAddressARB") orelse
         loadSym(GlxGetProcAddressFn, gl_h, "glXGetProcAddress");
@@ -1402,4 +1549,52 @@ test "gl_thunks Win64 -> SysV 12-argument JIT trampoline and WGL pixel formats" 
     try std.testing.expect(resolveGlThunk("glClearColor") != null);
     try std.testing.expect(resolveGlThunk("SwapBuffers") != null);
     _ = os_thunks;
+}
+
+test "gl_thunks Wayland EGL display selection prefers EGL_PLATFORM_WAYLAND_KHR with clean fallbacks" {
+    const MockEgl = struct {
+        var dpy_plat: u8 = 1;
+        var dpy_ext: u8 = 2;
+        var dpy_legacy: u8 = 3;
+        var fail_plat_init: bool = false;
+        var last_platform: c_uint = 0;
+
+        fn getPlatform(plat: c_uint, native: ?*anyopaque, _: ?[*]const isize) callconv(.c) ?*anyopaque {
+            last_platform = plat;
+            return if (native != null) @ptrCast(&dpy_plat) else null;
+        }
+        fn getPlatformExt(plat: c_uint, native: ?*anyopaque, _: ?[*]const c_int) callconv(.c) ?*anyopaque {
+            last_platform = plat;
+            return if (native != null) @ptrCast(&dpy_ext) else null;
+        }
+        fn getLegacy(native: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return if (native != null) @ptrCast(&dpy_legacy) else null;
+        }
+        fn initDisplay(dpy: ?*anyopaque, maj: ?*c_int, min: ?*c_int) callconv(.c) c_uint {
+            if (fail_plat_init and dpy == @as(?*anyopaque, @ptrCast(&dpy_plat))) return 0;
+            if (maj) |m| m.* = 1;
+            if (min) |m| m.* = 5;
+            return 1;
+        }
+    };
+
+    var dummy_wl: u8 = 42;
+    MockEgl.fail_plat_init = false;
+    const r1 = acquireWaylandEglDisplay(&dummy_wl, &MockEgl.getPlatform, &MockEgl.getPlatformExt, &MockEgl.getLegacy, &MockEgl.initDisplay);
+    try std.testing.expectEqual(EGL_PLATFORM_WAYLAND_KHR, MockEgl.last_platform);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&MockEgl.dpy_plat)), r1.display);
+    try std.testing.expectEqual(@as(c_int, 1), r1.major);
+    try std.testing.expectEqual(@as(c_int, 5), r1.minor);
+    try std.testing.expectEqual(.platform_1_5, r1.path);
+
+    // If EGL 1.5 init fails, falls back cleanly to eglGetPlatformDisplayEXT
+    MockEgl.fail_plat_init = true;
+    const r2 = acquireWaylandEglDisplay(&dummy_wl, &MockEgl.getPlatform, &MockEgl.getPlatformExt, &MockEgl.getLegacy, &MockEgl.initDisplay);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&MockEgl.dpy_ext)), r2.display);
+    try std.testing.expectEqual(.platform_ext, r2.path);
+
+    // If platform entrypoints are absent, falls back to legacy eglGetDisplay
+    const r3 = acquireWaylandEglDisplay(&dummy_wl, null, null, &MockEgl.getLegacy, &MockEgl.initDisplay);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&MockEgl.dpy_legacy)), r3.display);
+    try std.testing.expectEqual(.legacy_get_display, r3.path);
 }

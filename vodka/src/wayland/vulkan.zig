@@ -7,6 +7,8 @@
 const std = @import("std");
 pub const vendor_quirks = @import("vk_vendor_quirks");
 const display = @import("display.zig");
+const protocol = @import("protocol.zig");
+const wire = @import("wire.zig");
 const window = @import("window.zig");
 
 pub const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1000006000;
@@ -47,15 +49,62 @@ pub const SwapchainRequest = struct {
     min_image_count: u32 = 2,
     surface_min_images: u32 = 2,
     surface_max_images: u32 = 8,
+    is_wayland: bool = true,
+    explicit_sync_active: bool = false,
+    tearing_allowed: bool = false,
 };
 
 pub const ResolvedSwapchainConfig = struct {
     present_mode: PresentMode,
     min_image_count: u32,
     use_linux_drm_syncobj: bool,
+    allow_tearing: bool,
     warn_legacy_gpu: bool,
     support_tier: SupportTier,
 };
+
+pub const ExplicitSyncFrame = struct {
+    syncobj_surface_id: wire.ObjectId,
+    acquire_timeline_id: wire.ObjectId,
+    acquire_point: u64,
+    release_timeline_id: wire.ObjectId,
+    release_point: u64,
+    tearing_control_id: wire.ObjectId = 0,
+    prefer_async_tearing: bool = false,
+};
+
+/// Encodes wp_linux_drm_syncobj_surface_v1 acquire/release timeline points (and optional
+/// wp_tearing_control_v1 presentation hint) prior to wl_surface.commit.
+pub fn encodeExplicitSyncFrame(
+    b: *wire.MessageBuilder,
+    frame: ExplicitSyncFrame,
+) !void {
+    if (frame.syncobj_surface_id != 0) {
+        if (frame.acquire_timeline_id != 0) {
+            try protocol.encodeLinuxDrmSyncobjSetAcquirePoint(
+                b,
+                frame.syncobj_surface_id,
+                frame.acquire_timeline_id,
+                frame.acquire_point,
+            );
+        }
+        if (frame.release_timeline_id != 0) {
+            try protocol.encodeLinuxDrmSyncobjSetReleasePoint(
+                b,
+                frame.syncobj_surface_id,
+                frame.release_timeline_id,
+                frame.release_point,
+            );
+        }
+    }
+    if (frame.tearing_control_id != 0) {
+        const hint = if (frame.prefer_async_tearing)
+            protocol.TearingPresentationHint.@"async"
+        else
+            protocol.TearingPresentationHint.vsync;
+        try protocol.encodeTearingControlSetPresentationHint(b, frame.tearing_control_id, hint);
+    }
+}
 
 pub const InstanceExtensions = struct {
     has_win32_surface: bool = false,
@@ -95,14 +144,21 @@ pub fn makeSurfaceCreateInfo(wl_display: ?*anyopaque, wl_surface: ?*anyopaque) V
 /// Applies detected host Vulkan ICD quirks to Wayland swapchain creation parameters
 /// (present mode selection, swapchain image count clamping, and explicit sync flags).
 pub fn resolveSwapchainConfig(quirks: WsiQuirks, req: SwapchainRequest) ResolvedSwapchainConfig {
+    const resolved_mode = quirks.resolvePresentModeForSurface(
+        req.present_mode,
+        req.is_wayland,
+        req.explicit_sync_active,
+        req.tearing_allowed,
+    );
     return .{
-        .present_mode = quirks.resolvePresentMode(req.present_mode),
+        .present_mode = resolved_mode,
         .min_image_count = quirks.resolveSwapchainImageCount(
             req.min_image_count,
             req.surface_min_images,
             req.surface_max_images,
         ),
         .use_linux_drm_syncobj = quirks.use_linux_drm_syncobj,
+        .allow_tearing = req.tearing_allowed and resolved_mode == .immediate,
         .warn_legacy_gpu = quirks.warn_legacy_gpu,
         .support_tier = quirks.support_tier,
     };
@@ -245,4 +301,32 @@ test "Vulkan Wayland WSI swapchain config applies AMD, NVIDIA, and Intel vendor 
     try std.testing.expectEqual(@as(u32, 3), intel_arc.min_image_count);
     try std.testing.expect(!intel_arc.use_linux_drm_syncobj);
     try std.testing.expectEqual(SupportTier.experimental, intel_arc.support_tier);
+
+    // Wayland explicit sync + tearing allows MAILBOX/IMMEDIATE on NVIDIA Pascal/RTX
+    const rtx_sync = resolveSwapchainConfig(detectWsiQuirks(vendor_quirks.PCI_VENDOR_NVIDIA, 0x1B80, "nvidia", false), .{
+        .present_mode = .immediate,
+        .min_image_count = 2,
+        .surface_min_images = 4,
+        .surface_max_images = 8,
+        .is_wayland = true,
+        .explicit_sync_active = true,
+        .tearing_allowed = true,
+    });
+    try std.testing.expectEqual(PresentMode.immediate, rtx_sync.present_mode);
+    try std.testing.expect(rtx_sync.allow_tearing);
+    try std.testing.expectEqual(@as(u32, 4), rtx_sync.min_image_count);
+
+    // Explicit sync frame encoder emits acquire/release points + tearing hint cleanly
+    var b = wire.MessageBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    try encodeExplicitSyncFrame(&b, .{
+        .syncobj_surface_id = 31,
+        .acquire_timeline_id = 32,
+        .acquire_point = 100,
+        .release_timeline_id = 33,
+        .release_point = 101,
+        .tearing_control_id = 34,
+        .prefer_async_tearing = true,
+    });
+    try std.testing.expect(b.buf.items.len >= 3 * 8);
 }

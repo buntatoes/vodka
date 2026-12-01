@@ -194,6 +194,13 @@ pub fn postQuit(cur_tid: u32, is_main_thread: bool, code: i32) void {
         if (is_main_thread) {
             g_broadcast_quit_posted = true;
             g_broadcast_quit_code = wparam;
+            for (&g_queues) |*q| {
+                if (q.in_use) {
+                    q.quit_posted = true;
+                    q.quit_code = wparam;
+                    _ = q.wake_seq.fetchAdd(1, .release);
+                }
+            }
         }
         if (getOrAllocQueueLocked(cur_tid)) |q| {
             q.quit_posted = true;

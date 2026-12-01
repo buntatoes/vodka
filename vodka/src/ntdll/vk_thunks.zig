@@ -100,6 +100,9 @@ pub const PrimaryGpuInfo = struct {
     }
 };
 
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: u32 = 1000196000;
+
 const VkPhysicalDevicePropertiesRaw = extern struct {
     apiVersion: u32,
     driverVersion: u32,
@@ -108,8 +111,47 @@ const VkPhysicalDevicePropertiesRaw = extern struct {
     deviceType: u32,
     deviceName: [256]u8,
     pipelineCacheUUID: [16]u8,
-    _rest: [1024]u8,
+    _pad_limits: u32 = 0,
+    _limits_and_sparse: [128]u64 = @splat(0),
 };
+
+const VkPhysicalDeviceProperties2Raw = extern struct {
+    sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+    pNext: ?*anyopaque = null,
+    properties: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw),
+};
+
+const VkPhysicalDeviceDriverPropertiesRaw = extern struct {
+    sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    pNext: ?*anyopaque = null,
+    driverID: u32 = 0,
+    driverName: [256]u8 = @splat(0),
+    driverInfo: [256]u8 = @splat(0),
+    conformanceVersion: [4]u8 = @splat(0),
+};
+
+const VkDeviceCreateInfo = extern struct {
+    sType: u32,
+    pNext: ?*const anyopaque,
+    flags: u32,
+    queueCreateInfoCount: u32,
+    pQueueCreateInfos: ?*const anyopaque,
+    enabledLayerCount: u32,
+    ppEnabledLayerNames: ?[*]const [*:0]const u8,
+    enabledExtensionCount: u32,
+    ppEnabledExtensionNames: ?[*]const [*:0]const u8,
+    pEnabledFeatures: ?*const anyopaque,
+};
+
+comptime {
+    if (@sizeOf(VkPhysicalDevicePropertiesRaw) < 824) @compileError("VkPhysicalDevicePropertiesRaw too small");
+    if (@offsetOf(VkPhysicalDeviceProperties2Raw, "properties") != 16) @compileError("VkPhysicalDeviceProperties2Raw layout mismatch");
+    if (@offsetOf(VkPhysicalDeviceDriverPropertiesRaw, "driverID") != 16) @compileError("VkPhysicalDeviceDriverPropertiesRaw driverID offset mismatch");
+    if (@offsetOf(VkPhysicalDeviceDriverPropertiesRaw, "driverName") != 20) @compileError("VkPhysicalDeviceDriverPropertiesRaw driverName offset mismatch");
+    if (@sizeOf(VkPhysicalDeviceDriverPropertiesRaw) != 536) @compileError("VkPhysicalDeviceDriverPropertiesRaw size mismatch");
+    if (@sizeOf(VkDeviceCreateInfo) != 72) @compileError("VkDeviceCreateInfo size mismatch");
+    if (@offsetOf(VkDeviceCreateInfo, "ppEnabledExtensionNames") != 56) @compileError("VkDeviceCreateInfo ppEnabledExtensionNames offset mismatch");
+}
 
 const VkMemoryTypeRaw = extern struct {
     propertyFlags: u32,
@@ -423,12 +465,46 @@ fn sym(handle: *anyopaque, comptime T: type, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(p));
 }
 
+const multiarch_lib_dirs = switch (builtin.cpu.arch) {
+    .x86 => [_][]const u8{
+        "/usr/lib32/",
+        "/usr/lib/i386-linux-gnu/",
+        "/usr/lib/",
+    },
+    .aarch64 => [_][]const u8{
+        "/usr/lib64/",
+        "/usr/lib/aarch64-linux-gnu/",
+        "/usr/lib/",
+    },
+    else => [_][]const u8{
+        "/usr/lib64/", // Solus, Fedora, openSUSE
+        "/usr/lib/x86_64-linux-gnu/", // Pop!_OS, Ubuntu, Debian
+        "/usr/lib/", // Arch, Manjaro
+        "/usr/lib64/nvidia/", // Solus NVIDIA
+    },
+};
+
+pub fn dlopenMultiarch(sonames: []const [*:0]const u8, flags: c_int) ?*anyopaque {
+    for (sonames) |name| {
+        if (dlopen(name, flags)) |h| return h;
+    }
+    var path_buf: [256]u8 = undefined;
+    for (sonames) |name| {
+        const span = std.mem.span(name);
+        for (multiarch_lib_dirs) |dir| {
+            const full = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}{s}", .{ dir, span }) catch continue;
+            path_buf[full.len] = 0;
+            if (dlopen(@ptrCast(&path_buf), flags)) |h| return h;
+        }
+    }
+    return null;
+}
+
 pub fn ensureVulkanLoaded() bool {
     if (g_vk.loaded) return g_vk.lib_handle != null;
     g_vk.loaded = true;
 
-    const handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL) orelse
-        dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL) orelse return false;
+    const handle = dlopenMultiarch(&.{ "libvulkan.so.1", "libvulkan.so" }, RTLD_NOW | RTLD_LOCAL) orelse return false;
     g_vk.lib_handle = handle;
 
     g_vk.get_instance_proc_addr = sym(handle, PfnVkGetInstanceProcAddr, "vkGetInstanceProcAddr");
@@ -564,9 +640,70 @@ pub fn ensureVulkanLoaded() bool {
     return true;
 }
 
+fn envFlagEnabled(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    return raw[0] != 0 and raw[0] != '0';
+}
+
+pub fn isVendorHidden(vendor_id: u32, hide_nvidia: bool, hide_amd: bool) bool {
+    if (hide_nvidia and vendor_id == vendor_quirks.PCI_VENDOR_NVIDIA) return true;
+    if (hide_amd and vendor_id == vendor_quirks.PCI_VENDOR_AMD) return true;
+    return false;
+}
+
+pub fn isVendorHiddenByEnv(vendor_id: u32) bool {
+    return isVendorHidden(
+        vendor_id,
+        envFlagEnabled("VODKA_HIDE_NVIDIA_GPU"),
+        envFlagEnabled("VODKA_HIDE_AMD_GPU"),
+    );
+}
+
+fn queryPhysicalDeviceQuirks(
+    pd: ?*anyopaque,
+    props_out: ?*VkPhysicalDevicePropertiesRaw,
+) ?vendor_quirks.WsiQuirks {
+    if (pd == null) return null;
+    const get_props = g_vk.get_phys_props orelse return null;
+    var props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
+    get_props(pd, &props);
+
+    var driver_id: u32 = 0;
+    var driver_name_buf: [256]u8 = @splat(0);
+    var driver_name: []const u8 = "";
+
+    const vk_1_1: u32 = (1 << 22) | (1 << 12);
+    if (props.apiVersion >= vk_1_1) {
+        if (g_vk.get_phys_props2) |get_props2| {
+            var drv = VkPhysicalDeviceDriverPropertiesRaw{};
+            var props2 = VkPhysicalDeviceProperties2Raw{
+                .pNext = @ptrCast(&drv),
+            };
+            get_props2(pd, &props2);
+            props = props2.properties;
+            driver_id = drv.driverID;
+            const dn = std.mem.sliceTo(&drv.driverName, 0);
+            if (dn.len > 0) {
+                @memcpy(driver_name_buf[0..dn.len], dn);
+                driver_name = driver_name_buf[0..dn.len];
+            }
+        }
+    }
+
+    if (props_out) |out| out.* = props;
+    return vendor_quirks.detectWsiQuirksWithDriverId(
+        props.vendorID,
+        props.deviceID,
+        driver_id,
+        driver_name,
+        props.deviceType == 1,
+    );
+}
+
 /// Host-callable live Vulkan GPU discovery helper.
-/// Probes host libvulkan.so.1 for physical devices, preferring discrete GPUs,
-/// and sums DEVICE_LOCAL memory heaps to report VRAM size and Vulkan API version.
+/// Probes host libvulkan.so.1 for physical devices using vendor/tier/API/VRAM scoring
+/// (discrete supported > iGPU > virtual > CPU), honors VODKA_HIDE_NVIDIA_GPU /
+/// VODKA_HIDE_AMD_GPU, and queries VkPhysicalDeviceDriverProperties for real ICD detection.
 pub fn queryPrimaryGpuInfo() ?PrimaryGpuInfo {
     if (!ensureVulkanLoaded()) return null;
     const create_inst = g_vk.create_instance orelse return null;
@@ -597,54 +734,63 @@ pub fn queryPrimaryGpuInfo() ?PrimaryGpuInfo {
     const rc = enum_devs(inst, &fetch_count, &devs);
     if ((rc != VK_SUCCESS and rc != VK_INCOMPLETE) or fetch_count == 0) return null;
 
+    var found_visible = false;
     var best_idx: usize = 0;
     var best_score: u32 = 0;
     var best_props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
+    var best_vram: u64 = 0;
+    var best_total_heap: u64 = 0;
 
-    for (0..fetch_count) |i| {
-        const pd = devs[i] orelse continue;
-        var props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
-        get_props(pd, &props);
-        const score: u32 = switch (props.deviceType) {
-            2 => 4, // DISCRETE_GPU
-            1 => 3, // INTEGRATED_GPU
-            3 => 2, // VIRTUAL_GPU
-            4 => 1, // CPU
-            else => 1,
-        };
-        if (score > best_score) {
-            best_score = score;
-            best_idx = i;
-            best_props = props;
+    var pass: u8 = 0;
+    while (pass < 2 and !found_visible) : (pass += 1) {
+        const apply_hide = (pass == 0);
+        for (0..fetch_count) |i| {
+            const pd = devs[i] orelse continue;
+            var props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
+            get_props(pd, &props);
+            if (apply_hide and isVendorHiddenByEnv(props.vendorID)) continue;
+
+            var mem_props: VkPhysicalDeviceMemoryPropertiesRaw = std.mem.zeroes(VkPhysicalDeviceMemoryPropertiesRaw);
+            get_mem(pd, &mem_props);
+            var dev_vram: u64 = 0;
+            var dev_total: u64 = 0;
+            const heap_count = @min(mem_props.memoryHeapCount, @as(u32, 16));
+            for (0..heap_count) |h| {
+                dev_total +|= mem_props.memoryHeaps[h].size;
+                if ((mem_props.memoryHeaps[h].flags & 0x1) != 0) {
+                    dev_vram +|= mem_props.memoryHeaps[h].size;
+                }
+            }
+
+            const score = vendor_quirks.scorePhysicalDevice(
+                props.vendorID,
+                props.deviceID,
+                props.deviceType,
+                props.apiVersion,
+                dev_vram,
+            );
+            if (!found_visible or score > best_score) {
+                found_visible = true;
+                best_score = score;
+                best_idx = i;
+                best_props = props;
+                best_vram = dev_vram;
+                best_total_heap = dev_total;
+            }
         }
     }
+    if (!found_visible) return null;
 
     const chosen = devs[best_idx] orelse return null;
-    var mem_props: VkPhysicalDeviceMemoryPropertiesRaw = std.mem.zeroes(VkPhysicalDeviceMemoryPropertiesRaw);
-    get_mem(chosen, &mem_props);
-
-    var vram: u64 = 0;
-    var total_heap: u64 = 0;
-    const heap_count = @min(mem_props.memoryHeapCount, @as(u32, 16));
-    for (0..heap_count) |i| {
-        total_heap += mem_props.memoryHeaps[i].size;
-        if ((mem_props.memoryHeaps[i].flags & 0x1) != 0) {
-            vram += mem_props.memoryHeaps[i].size;
-        }
+    var vram = best_vram;
+    const detected_quirks = queryPhysicalDeviceQuirks(chosen, &best_props) orelse
+        vendor_quirks.detectWsiQuirksWithDriverId(best_props.vendorID, best_props.deviceID, 0, "", best_props.deviceType == 1);
+    g_host_quirks = detected_quirks;
+    if (vram == 0 and detected_quirks.synthesize_vram_for_igpu) {
+        vram = detected_quirks.synthesizedVramBytes(best_total_heap);
     }
 
     const name_slice = std.mem.sliceTo(&best_props.deviceName, 0);
-    const detected_quirks = vendor_quirks.detectWsiQuirks(
-        best_props.vendorID,
-        best_props.deviceID,
-        name_slice,
-        best_props.deviceType == 1,
-    );
-    g_host_quirks = detected_quirks;
-    if (vram == 0 and detected_quirks.synthesize_vram_for_igpu) {
-        vram = detected_quirks.synthesizedVramBytes(total_heap);
-    }
-
     var info = PrimaryGpuInfo{
         .vendor_id = best_props.vendorID,
         .device_id = best_props.deviceID,
@@ -742,7 +888,52 @@ pub fn thunkVkEnumeratePhysicalDevices(instance: ?*anyopaque, p_count: ?*u32, p_
         cnt.* = 0;
         return VK_SUCCESS;
     }
-    return (g_vk.enum_phys_devs orelse return VK_ERROR_INITIALIZATION_FAILED)(instance, cnt, p_devs);
+    const enum_devs = g_vk.enum_phys_devs orelse return VK_ERROR_INITIALIZATION_FAILED;
+    const hide_nv = envFlagEnabled("VODKA_HIDE_NVIDIA_GPU");
+    const hide_amd = envFlagEnabled("VODKA_HIDE_AMD_GPU");
+    if (!hide_nv and !hide_amd) {
+        return enum_devs(instance, cnt, p_devs);
+    }
+
+    var total: u32 = 0;
+    const rc_cnt = enum_devs(instance, &total, null);
+    if (rc_cnt != VK_SUCCESS or total == 0) {
+        cnt.* = 0;
+        return rc_cnt;
+    }
+
+    var raw_devs: [32]?*anyopaque = @splat(null);
+    var fetch: u32 = @min(total, @as(u32, raw_devs.len));
+    const rc_all = enum_devs(instance, &fetch, &raw_devs);
+    if (rc_all != VK_SUCCESS and rc_all != VK_INCOMPLETE) return rc_all;
+
+    var filtered: [32]?*anyopaque = @splat(null);
+    var filtered_cnt: u32 = 0;
+    if (g_vk.get_phys_props) |get_props| {
+        for (0..fetch) |i| {
+            const pd = raw_devs[i] orelse continue;
+            var props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
+            get_props(pd, &props);
+            if (isVendorHidden(props.vendorID, hide_nv, hide_amd)) continue;
+            filtered[filtered_cnt] = pd;
+            filtered_cnt += 1;
+        }
+    }
+    // Safety fallback: never hide all GPUs if the filter would leave zero devices.
+    if (filtered_cnt == 0) {
+        for (0..fetch) |i| filtered[i] = raw_devs[i];
+        filtered_cnt = fetch;
+    }
+
+    if (p_devs == null) {
+        cnt.* = filtered_cnt;
+        return VK_SUCCESS;
+    }
+    const avail = cnt.*;
+    const n = @min(avail, filtered_cnt);
+    for (0..n) |i| p_devs.?[i] = filtered[i];
+    cnt.* = n;
+    return if (avail < filtered_cnt) VK_INCOMPLETE else VK_SUCCESS;
 }
 
 pub fn thunkVkGetPhysicalDeviceProperties(phys_dev: ?*anyopaque, p_props: ?*anyopaque) callconv(win64_cc) void {
@@ -828,24 +1019,118 @@ pub fn thunkVkEnumerateDeviceExtensionProperties(phys_dev: ?*anyopaque, p_layer:
     return rc;
 }
 
-pub fn thunkVkCreateDevice(phys_dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?*const anyopaque, p_dev: ?*?*anyopaque) callconv(win64_cc) i32 {
-    const ci = p_ci orelse return VK_ERROR_INITIALIZATION_FAILED;
-    const dev = p_dev orelse return VK_ERROR_INITIALIZATION_FAILED;
-    if (!ensureVulkanLoaded()) return VK_ERROR_INITIALIZATION_FAILED;
-    if (phys_dev != null) {
-        if (g_vk.get_phys_props) |get_props| {
-            var props: VkPhysicalDevicePropertiesRaw = std.mem.zeroes(VkPhysicalDevicePropertiesRaw);
-            get_props(phys_dev, &props);
-            const dev_name = std.mem.sliceTo(&props.deviceName, 0);
-            g_host_quirks = vendor_quirks.detectWsiQuirks(
-                props.vendorID,
-                props.deviceID,
-                dev_name,
-                props.deviceType == 1,
-            );
+fn isUnsupportedWin32OnlyDeviceExt(name: []const u8) bool {
+    return std.mem.eql(u8, name, "VK_KHR_win32_keyed_mutex") or
+        std.mem.eql(u8, name, "VK_NV_external_memory_win32") or
+        std.mem.eql(u8, name, "VK_NV_win32_keyed_mutex") or
+        std.mem.eql(u8, name, "VK_EXT_full_screen_exclusive");
+}
+
+fn mapWin32DeviceExtZ(orig: [*:0]const u8) ?[*:0]const u8 {
+    const name = std.mem.span(orig);
+    if (std.mem.eql(u8, name, "VK_KHR_external_memory_win32")) return "VK_KHR_external_memory_fd";
+    if (std.mem.eql(u8, name, "VK_KHR_external_semaphore_win32")) return "VK_KHR_external_semaphore_fd";
+    if (std.mem.eql(u8, name, "VK_KHR_external_fence_win32")) return "VK_KHR_external_fence_fd";
+    if (isUnsupportedWin32OnlyDeviceExt(name)) return null;
+    return orig;
+}
+
+/// Translates Win32 external memory/semaphore/fence device extensions to their
+/// Linux `_fd` equivalents, drops non-translatable Windows-only device extensions,
+/// and deduplicates the resulting list.
+pub fn mapDeviceExtensionsForLinux(
+    in_exts: []const [*:0]const u8,
+    out_exts: [][*:0]const u8,
+) usize {
+    var out_cnt: usize = 0;
+    for (in_exts) |raw_ext| {
+        if (out_cnt >= out_exts.len) break;
+        const mapped = mapWin32DeviceExtZ(raw_ext) orelse continue;
+        const mapped_span = std.mem.span(mapped);
+        var dup = false;
+        for (out_exts[0..out_cnt]) |prev| {
+            if (std.mem.eql(u8, std.mem.span(prev), mapped_span)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        out_exts[out_cnt] = mapped;
+        out_cnt += 1;
+    }
+    return out_cnt;
+}
+
+const DevicePhysEntry = struct {
+    device: ?*anyopaque = null,
+    phys_dev: ?*anyopaque = null,
+};
+
+var g_device_phys: [16]DevicePhysEntry = @splat(.{});
+
+fn recordDevicePhysDev(dev: ?*anyopaque, phys_dev: ?*anyopaque) void {
+    const d = dev orelse return;
+    const pd = phys_dev orelse return;
+    for (&g_device_phys) |*entry| {
+        if (entry.device == d) {
+            entry.phys_dev = pd;
+            return;
         }
     }
-    return (g_vk.create_device orelse return VK_ERROR_INITIALIZATION_FAILED)(phys_dev, ci, null, dev);
+    for (&g_device_phys) |*entry| {
+        if (entry.device == null) {
+            entry.* = .{ .device = d, .phys_dev = pd };
+            return;
+        }
+    }
+    g_device_phys[0] = .{ .device = d, .phys_dev = pd };
+}
+
+fn findPhysDevForDevice(dev: ?*anyopaque) ?*anyopaque {
+    const d = dev orelse return null;
+    for (g_device_phys) |entry| {
+        if (entry.device == d) return entry.phys_dev;
+    }
+    return null;
+}
+
+pub fn thunkVkCreateDevice(phys_dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?*const anyopaque, p_dev: ?*?*anyopaque) callconv(win64_cc) i32 {
+    const ci_raw = p_ci orelse return VK_ERROR_INITIALIZATION_FAILED;
+    const dev = p_dev orelse return VK_ERROR_INITIALIZATION_FAILED;
+    if (!ensureVulkanLoaded()) return VK_ERROR_INITIALIZATION_FAILED;
+    const create_dev = g_vk.create_device orelse return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (queryPhysicalDeviceQuirks(phys_dev, null)) |q| {
+        g_host_quirks = q;
+    }
+
+    const ci: *const VkDeviceCreateInfo = @ptrCast(@alignCast(ci_raw));
+    var mapped_ci = ci.*;
+    var stack_exts: [256][*:0]const u8 = undefined;
+    var heap_exts: ?[][*:0]const u8 = null;
+    defer if (heap_exts) |buf| std.heap.c_allocator.free(buf);
+
+    if (ci.enabledExtensionCount > 0 and ci.ppEnabledExtensionNames != null) {
+        const in_len: usize = ci.enabledExtensionCount;
+        const in_slice = ci.ppEnabledExtensionNames.?[0..in_len];
+        const dst_slice: [][*:0]const u8 = if (in_len <= stack_exts.len)
+            stack_exts[0..in_len]
+        else blk: {
+            const alloc_buf = std.heap.c_allocator.alloc([*:0]const u8, in_len) catch
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            heap_exts = alloc_buf;
+            break :blk alloc_buf;
+        };
+        const out_len = mapDeviceExtensionsForLinux(in_slice, dst_slice);
+        mapped_ci.enabledExtensionCount = @intCast(out_len);
+        mapped_ci.ppEnabledExtensionNames = if (out_len > 0) dst_slice.ptr else null;
+    }
+
+    const rc = create_dev(phys_dev, &mapped_ci, null, dev);
+    if (rc == VK_SUCCESS and dev.* != null and phys_dev != null) {
+        recordDevicePhysDev(dev.*, phys_dev);
+    }
+    return rc;
 }
 
 const QueueDeviceEntry = struct {
@@ -884,6 +1169,9 @@ fn findDeviceForQueue(queue: ?*anyopaque) ?*anyopaque {
 pub fn thunkVkDestroyDevice(dev: ?*anyopaque, _: ?*const anyopaque) callconv(win64_cc) void {
     if (dev) |d| {
         for (&g_queue_devices) |*entry| {
+            if (entry.device == d) entry.* = .{};
+        }
+        for (&g_device_phys) |*entry| {
             if (entry.device == d) entry.* = .{};
         }
     }
@@ -1436,6 +1724,51 @@ pub fn thunkVkCmdSetStencilReference(cb: ?*anyopaque, face_mask: u32, reference:
     }
 }
 
+const SurfaceBackend = enum(u8) {
+    none = 0,
+    x11 = 1,
+    wayland = 2,
+};
+
+const SurfaceBackendEntry = struct {
+    surface: u64 = 0,
+    backend: SurfaceBackend = .none,
+};
+
+var g_surface_backends: [32]SurfaceBackendEntry = @splat(.{});
+
+fn recordSurfaceBackend(surface: u64, backend: SurfaceBackend) void {
+    if (surface == 0) return;
+    for (&g_surface_backends) |*e| {
+        if (e.surface == surface) {
+            e.backend = backend;
+            return;
+        }
+    }
+    for (&g_surface_backends) |*e| {
+        if (e.surface == 0) {
+            e.* = .{ .surface = surface, .backend = backend };
+            return;
+        }
+    }
+    g_surface_backends[0] = .{ .surface = surface, .backend = backend };
+}
+
+fn clearSurfaceBackend(surface: u64) void {
+    for (&g_surface_backends) |*e| {
+        if (e.surface == surface) e.* = .{};
+    }
+}
+
+fn isWaylandSurface(surface: u64) bool {
+    for (g_surface_backends) |e| {
+        if (e.surface == surface and e.surface != 0) {
+            return e.backend == .wayland;
+        }
+    }
+    return !gui_thunks.shouldUseX11();
+}
+
 // ---- Win32 <-> Wayland WSI & Swapchain Bridge ----
 pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32SurfaceCreateInfoKHR, _: ?*const anyopaque, p_surface: ?*u64) callconv(win64_cc) i32 {
     const ci = p_ci orelse return VK_ERROR_INITIALIZATION_FAILED;
@@ -1454,6 +1787,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
                     };
                     var real_surf: u64 = 0;
                     if (create_xlib(instance, &xlib_ci, null, &real_surf) == VK_SUCCESS and real_surf != 0) {
+                        recordSurfaceBackend(real_surf, .x11);
                         gui_thunks.noteWindowPresented(ci.hwnd, .swapchain_scaled);
                         gui_thunks.flushWaylandDisplay();
                         if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
@@ -1476,6 +1810,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
                     };
                     var real_surf: u64 = 0;
                     if (create_wl(instance, &wl_ci, null, &real_surf) == VK_SUCCESS and real_surf != 0) {
+                        recordSurfaceBackend(real_surf, .wayland);
                         gui_thunks.noteWindowPresented(ci.hwnd, .swapchain_scaled);
                         gui_thunks.flushWaylandDisplay();
                         if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
@@ -1508,6 +1843,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
 }
 
 pub fn thunkVkDestroySurfaceKHR(instance: ?*anyopaque, surface: u64, _: ?*const anyopaque) callconv(win64_cc) void {
+    clearSurfaceBackend(surface);
     if (isSyntheticSurface(surface)) {
         if (findSyntheticSurface(surface)) |s| s.id = 0;
         return;
@@ -1601,6 +1937,72 @@ fn findOffscreenSwapchain(sc: u64) ?*OffscreenSwapchain {
     return null;
 }
 
+fn presentModeSupported(supported_modes: ?[]const u32, mode: vendor_quirks.PresentMode) bool {
+    const modes = supported_modes orelse return true;
+    const raw: u32 = @intFromEnum(mode);
+    for (modes) |m| {
+        if (m == raw) return true;
+    }
+    return false;
+}
+
+pub fn applySwapchainQuirks(
+    adjusted_ci: *VkSwapchainCreateInfoKHR,
+    quirks: vendor_quirks.WsiQuirks,
+    caps_opt: ?VkSurfaceCapabilitiesKHR,
+    is_wayland: bool,
+    explicit_sync_active: bool,
+    tearing_allowed: bool,
+) void {
+    applySwapchainQuirksWithModes(
+        adjusted_ci,
+        quirks,
+        caps_opt,
+        null,
+        is_wayland,
+        explicit_sync_active,
+        tearing_allowed,
+    );
+}
+
+pub fn applySwapchainQuirksWithModes(
+    adjusted_ci: *VkSwapchainCreateInfoKHR,
+    quirks: vendor_quirks.WsiQuirks,
+    caps_opt: ?VkSurfaceCapabilitiesKHR,
+    supported_modes: ?[]const u32,
+    is_wayland: bool,
+    explicit_sync_active: bool,
+    tearing_allowed: bool,
+) void {
+    if (std.enums.fromInt(vendor_quirks.PresentMode, adjusted_ci.presentMode)) |req_mode| {
+        var resolved = quirks.resolvePresentModeForSurface(
+            req_mode,
+            is_wayland,
+            explicit_sync_active,
+            tearing_allowed,
+        );
+        if (resolved != req_mode and !presentModeSupported(supported_modes, resolved)) {
+            resolved = if (presentModeSupported(supported_modes, req_mode)) req_mode else .fifo;
+        }
+        adjusted_ci.presentMode = @intFromEnum(resolved);
+    }
+    // Never clamp swapchain images below the surface's own minImageCount; NVIDIA Wayland will hold a multi-generational blood feud, freeze the frame, and leave you staring at a dead compositor like an asshole.
+    if (caps_opt) |caps| {
+        const surf_min: u32 = @max(caps.minImageCount, 1);
+        adjusted_ci.minImageCount = quirks.resolveSwapchainImageCount(
+            adjusted_ci.minImageCount,
+            surf_min,
+            caps.maxImageCount,
+        );
+    } else if (adjusted_ci.minImageCount > 0) {
+        adjusted_ci.minImageCount = quirks.resolveSwapchainImageCount(
+            adjusted_ci.minImageCount,
+            adjusted_ci.minImageCount,
+            0,
+        );
+    }
+}
+
 pub fn thunkVkCreateSwapchainKHR(dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?*const anyopaque, out_sc: ?*u64) callconv(win64_cc) i32 {
     const out = out_sc orelse return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1610,10 +2012,34 @@ pub fn thunkVkCreateSwapchainKHR(dev: ?*anyopaque, p_ci: ?*const anyopaque, _: ?
         if (ci.surface != 0 and !isSyntheticSurface(ci.surface)) {
             var adjusted_ci = ci.*;
             if (g_host_quirks) |q| {
-                if (std.enums.fromInt(vendor_quirks.PresentMode, adjusted_ci.presentMode)) |req_mode| {
-                    adjusted_ci.presentMode = @intFromEnum(q.resolvePresentMode(req_mode));
+                var caps_opt: ?VkSurfaceCapabilitiesKHR = null;
+                var modes_buf: [16]u32 = undefined;
+                var modes_slice: ?[]const u32 = null;
+                if (findPhysDevForDevice(dev)) |pd| {
+                    if (g_vk.get_phys_surf_caps) |get_caps| {
+                        var caps: VkSurfaceCapabilitiesKHR = std.mem.zeroes(VkSurfaceCapabilitiesKHR);
+                        if (get_caps(pd, ci.surface, &caps) == VK_SUCCESS and caps.minImageCount > 0) {
+                            caps_opt = caps;
+                        }
+                    }
+                    if (g_vk.get_phys_surf_present_modes) |get_modes| {
+                        var mcnt: u32 = @intCast(modes_buf.len);
+                        const mrc = get_modes(pd, ci.surface, &mcnt, &modes_buf);
+                        if ((mrc == VK_SUCCESS or mrc == VK_INCOMPLETE) and mcnt > 0) {
+                            modes_slice = modes_buf[0..@min(@as(usize, mcnt), modes_buf.len)];
+                        }
+                    }
                 }
-                adjusted_ci.minImageCount = q.resolveSwapchainImageCount(adjusted_ci.minImageCount, 1, 0);
+                const on_wayland = isWaylandSurface(ci.surface);
+                applySwapchainQuirksWithModes(
+                    &adjusted_ci,
+                    q,
+                    caps_opt,
+                    modes_slice,
+                    on_wayland,
+                    gui_thunks.isWaylandExplicitSyncActive(),
+                    gui_thunks.isWaylandTearingAllowed(),
+                );
             }
             const create_fn: ?PfnVkCreateSwapchainKHR = if (g_vk.get_device_proc_addr) |gdpa|
                 (if (gdpa(dev, "vkCreateSwapchainKHR")) |p| @ptrCast(@alignCast(p)) else g_vk.create_swapchain)
@@ -2098,4 +2524,78 @@ test "vk_thunks Vulkan 1.4 dispatch, WSI surface queries, and live GPU info" {
         const res = callable(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
         try std.testing.expectEqual(@as(u64, 385), res);
     }
+}
+
+test "vk_thunks maps Win32 device extensions to _fd, honors vendor hide flags, and clamps swapchain safely" {
+    const in_exts = [_][*:0]const u8{
+        "VK_KHR_swapchain",
+        "VK_KHR_external_memory_win32",
+        "VK_KHR_external_semaphore_win32",
+        "VK_KHR_external_fence_win32",
+        "VK_KHR_win32_keyed_mutex",
+        "VK_EXT_full_screen_exclusive",
+        "VK_KHR_external_memory_fd", // duplicate after translation
+    };
+    var out_exts: [16][*:0]const u8 = undefined;
+    const out_len = mapDeviceExtensionsForLinux(&in_exts, &out_exts);
+    try std.testing.expectEqual(@as(usize, 4), out_len);
+    try std.testing.expectEqualStrings("VK_KHR_swapchain", std.mem.span(out_exts[0]));
+    try std.testing.expectEqualStrings("VK_KHR_external_memory_fd", std.mem.span(out_exts[1]));
+    try std.testing.expectEqualStrings("VK_KHR_external_semaphore_fd", std.mem.span(out_exts[2]));
+    try std.testing.expectEqualStrings("VK_KHR_external_fence_fd", std.mem.span(out_exts[3]));
+
+    // Vendor hide filter helper
+    try std.testing.expect(isVendorHidden(vendor_quirks.PCI_VENDOR_NVIDIA, true, false));
+    try std.testing.expect(!isVendorHidden(vendor_quirks.PCI_VENDOR_AMD, true, false));
+    try std.testing.expect(isVendorHidden(vendor_quirks.PCI_VENDOR_AMD, false, true));
+    try std.testing.expect(!isVendorHidden(vendor_quirks.PCI_VENDOR_INTEL, true, true));
+
+    // Swapchain quirks: NEVER clamp below caps.minImageCount (e.g., 4 > clamp 3)
+    const nv_quirks = vendor_quirks.detectWsiQuirksWithDriverId(
+        vendor_quirks.PCI_VENDOR_NVIDIA,
+        0x1B80, // GTX 1080 Pascal
+        vendor_quirks.VkDriverId.nvidia_proprietary,
+        "NVIDIA",
+        false,
+    );
+    const strict_caps = VkSurfaceCapabilitiesKHR{
+        .minImageCount = 4,
+        .maxImageCount = 6,
+        .currentExtent = .{ .width = 1920, .height = 1080 },
+        .minImageExtent = .{ .width = 1, .height = 1 },
+        .maxImageExtent = .{ .width = 16384, .height = 16384 },
+        .maxImageArrayLayers = 1,
+        .supportedTransforms = 1,
+        .currentTransform = 1,
+        .supportedCompositeAlpha = 1,
+        .supportedUsageFlags = 0x10,
+    };
+
+    var sc_wl_no_sync = std.mem.zeroes(VkSwapchainCreateInfoKHR);
+    sc_wl_no_sync.minImageCount = 2;
+    sc_wl_no_sync.presentMode = @intFromEnum(vendor_quirks.PresentMode.mailbox);
+    applySwapchainQuirks(&sc_wl_no_sync, nv_quirks, strict_caps, true, false, false);
+    try std.testing.expectEqual(@as(u32, 4), sc_wl_no_sync.minImageCount);
+    try std.testing.expectEqual(@intFromEnum(vendor_quirks.PresentMode.fifo), sc_wl_no_sync.presentMode);
+
+    // Wayland WITH explicit sync keeps MAILBOX; tearing allows IMMEDIATE
+    var sc_wl_sync = std.mem.zeroes(VkSwapchainCreateInfoKHR);
+    sc_wl_sync.minImageCount = 5;
+    sc_wl_sync.presentMode = @intFromEnum(vendor_quirks.PresentMode.mailbox);
+    applySwapchainQuirks(&sc_wl_sync, nv_quirks, strict_caps, true, true, false);
+    try std.testing.expectEqual(@as(u32, 4), sc_wl_sync.minImageCount);
+    try std.testing.expectEqual(@intFromEnum(vendor_quirks.PresentMode.mailbox), sc_wl_sync.presentMode);
+
+    var sc_wl_tear = std.mem.zeroes(VkSwapchainCreateInfoKHR);
+    sc_wl_tear.minImageCount = 4;
+    sc_wl_tear.presentMode = @intFromEnum(vendor_quirks.PresentMode.immediate);
+    applySwapchainQuirks(&sc_wl_tear, nv_quirks, strict_caps, true, true, true);
+    try std.testing.expectEqual(@intFromEnum(vendor_quirks.PresentMode.immediate), sc_wl_tear.presentMode);
+
+    // X11 surface never applies Wayland FIFO fallback
+    var sc_x11 = std.mem.zeroes(VkSwapchainCreateInfoKHR);
+    sc_x11.minImageCount = 4;
+    sc_x11.presentMode = @intFromEnum(vendor_quirks.PresentMode.mailbox);
+    applySwapchainQuirks(&sc_x11, nv_quirks, strict_caps, false, false, false);
+    try std.testing.expectEqual(@intFromEnum(vendor_quirks.PresentMode.mailbox), sc_x11.presentMode);
 }

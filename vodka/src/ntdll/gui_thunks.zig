@@ -430,6 +430,8 @@ const WlClientState = struct {
     compositor: ?*anyopaque = null,
     xdg_wm_base: ?*anyopaque = null,
     viewporter: ?*anyopaque = null,
+    has_drm_syncobj: bool = false,
+    has_tearing_control: bool = false,
     seat: ?*anyopaque = null,
     pointer: ?*anyopaque = null,
     keyboard: ?*anyopaque = null,
@@ -1619,12 +1621,45 @@ fn x11Sym(h: *anyopaque, comptime T: type, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(p));
 }
 
+const multiarch_lib_dirs = switch (builtin.cpu.arch) {
+    .x86 => [_][]const u8{
+        "/usr/lib32/",
+        "/usr/lib/i386-linux-gnu/",
+        "/usr/lib/",
+    },
+    .aarch64 => [_][]const u8{
+        "/usr/lib64/",
+        "/usr/lib/aarch64-linux-gnu/",
+        "/usr/lib/",
+    },
+    else => [_][]const u8{
+        "/usr/lib64/", // Solus, Fedora, openSUSE
+        "/usr/lib/x86_64-linux-gnu/", // Pop!_OS, Ubuntu, Debian
+        "/usr/lib/", // Arch, Manjaro
+    },
+};
+
+fn dlopenMultiarch(sonames: []const [*:0]const u8, flags: c_int) ?*anyopaque {
+    for (sonames) |name| {
+        if (dlopen(name, flags)) |h| return h;
+    }
+    var path_buf: [256]u8 = undefined;
+    for (sonames) |name| {
+        const span = std.mem.span(name);
+        for (multiarch_lib_dirs) |dir| {
+            const full = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}{s}", .{ dir, span }) catch continue;
+            path_buf[full.len] = 0;
+            if (dlopen(@ptrCast(&path_buf), flags)) |h| return h;
+        }
+    }
+    return null;
+}
+
 fn ensureX11Connected() bool {
     if (g_x11.probed) return g_x11.available;
     g_x11.probed = true;
 
-    const h = dlopen("libX11.so.6", RTLD_NOW | RTLD_GLOBAL) orelse
-        dlopen("libX11.so", RTLD_NOW | RTLD_GLOBAL) orelse return false;
+    const h = dlopenMultiarch(&.{ "libX11.so.6", "libX11.so" }, RTLD_NOW | RTLD_GLOBAL) orelse return false;
 
     if (x11Sym(h, XInitThreadsFn, "XInitThreads")) |init_threads| {
         _ = init_threads();
@@ -1695,7 +1730,7 @@ fn ensureX11Connected() bool {
             var xi_ev: c_int = 0;
             var xi_err: c_int = 0;
             if (qext(disp, "XInputExtension", &xi_op, &xi_ev, &xi_err) != 0) {
-                if (dlopen("libXi.so.6", RTLD_NOW) orelse dlopen("libXi.so", RTLD_NOW)) |xih| {
+                if (dlopenMultiarch(&.{ "libXi.so.6", "libXi.so" }, RTLD_NOW)) |xih| {
                     const xi_ver = x11Sym(xih, XIQueryVersionFn, "XIQueryVersion");
                     const xi_sel = x11Sym(xih, XISelectEventsFn, "XISelectEvents");
                     if (xi_ver != null and xi_sel != null) {
@@ -1726,7 +1761,7 @@ fn ensureX11Connected() bool {
     // (e.g. 7104x2160), and XWayland fractional scaling can inflate XRRMonitorInfo dimensions
     // (e.g. 3264x1836 on a physical 1920x1080 panel). Querying the primary connector's DRM
     // preferred mode yields the true physical hardware resolution without XWayland bloat.
-    if (dlopen("libXrandr.so.2", RTLD_NOW) orelse dlopen("libXrandr.so", RTLD_NOW)) |rh| {
+    if (dlopenMultiarch(&.{ "libXrandr.so.2", "libXrandr.so" }, RTLD_NOW)) |rh| {
         if (x11Sym(rh, XRRGetMonitorsFn, "XRRGetMonitors")) |rr_mons| {
             const rr_free_mons = x11Sym(rh, XRRFreeMonitorsFn, "XRRFreeMonitors");
             const get_atom_name = x11Sym(h, XGetAtomNameFn, "XGetAtomName");
@@ -1845,16 +1880,105 @@ fn ensureX11Connected() bool {
     return true;
 }
 
+pub const WaylandSyncState = struct {
+    explicit_sync_requested: bool,
+    explicit_sync_supported: bool,
+    explicit_sync_active: bool,
+    tearing_requested: bool,
+    tearing_supported: bool,
+    tearing_active: bool,
+};
+
+fn parseOptionalBoolSlice(raw: ?[]const u8) ?bool {
+    const s = raw orelse return null;
+    if (s.len == 0) return null;
+    if (std.mem.eql(u8, s, "0") or
+        std.ascii.eqlIgnoreCase(s, "false") or
+        std.ascii.eqlIgnoreCase(s, "no") or
+        std.ascii.eqlIgnoreCase(s, "off"))
+    {
+        return false;
+    }
+    return true;
+}
+
+fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
+    const raw = getenv(name) orelse return null;
+    const s = std.mem.span(raw);
+    return if (s.len > 0) s else null;
+}
+
+pub fn resolveWaylandSyncState(
+    env_explicit_sync: ?[]const u8,
+    env_allow_tearing: ?[]const u8,
+    compositor_has_syncobj: bool,
+    compositor_has_tearing: bool,
+) WaylandSyncState {
+    const explicit_req = parseOptionalBoolSlice(env_explicit_sync) orelse true;
+    const tearing_req = parseOptionalBoolSlice(env_allow_tearing) orelse true;
+    return .{
+        .explicit_sync_requested = explicit_req,
+        .explicit_sync_supported = compositor_has_syncobj,
+        .explicit_sync_active = explicit_req and compositor_has_syncobj,
+        .tearing_requested = tearing_req,
+        .tearing_supported = compositor_has_tearing,
+        .tearing_active = tearing_req and compositor_has_tearing,
+    };
+}
+
+pub fn queryWaylandSyncState() WaylandSyncState {
+    if (!builtin.is_test and !shouldUseX11()) {
+        _ = ensureWlClientConnected();
+    }
+    const env_sync = getenvSlice("PISCO_WAYLAND_EXPLICIT_SYNC");
+    const env_tear = getenvSlice("PISCO_WAYLAND_TEARING") orelse getenvSlice("VODKA_WAYLAND_TEARING");
+    return resolveWaylandSyncState(
+        env_sync,
+        env_tear,
+        g_wl_client.has_drm_syncobj,
+        g_wl_client.has_tearing_control,
+    );
+}
+
+pub fn isWaylandExplicitSyncActive() bool {
+    return queryWaylandSyncState().explicit_sync_active;
+}
+
+pub fn isWaylandTearingAllowed() bool {
+    return queryWaylandSyncState().tearing_active;
+}
+
+pub fn setTestWaylandProtocolCaps(has_syncobj: bool, has_tearing: bool) void {
+    g_wl_client.has_drm_syncobj = has_syncobj;
+    g_wl_client.has_tearing_control = has_tearing;
+}
+
+pub fn decidePreferWaylandOverX11(
+    proton_enable_wayland: bool,
+    vodka_force_wayland: bool,
+    disable_legacy_x11: bool,
+    has_wayland_display: bool,
+    has_gamescope_wayland: bool,
+) bool {
+    if (proton_enable_wayland or vodka_force_wayland) return true;
+    if (has_gamescope_wayland) return true;
+    if (disable_legacy_x11 and has_wayland_display) return true;
+    return false;
+}
+
 pub fn shouldUseX11() bool {
     if (builtin.is_test) return false;
-    if (envFlagEnabled("PROTON_ENABLE_WAYLAND") or envFlagEnabled("VODKA_FORCE_WAYLAND")) return false;
+    const force_wl = envFlagEnabled("PROTON_ENABLE_WAYLAND") or envFlagEnabled("VODKA_FORCE_WAYLAND");
+    if (force_wl) return false;
     switch (game_fixes.activeFlags().display_backend) {
         .wayland => return false,
         .x11 => return ensureX11Connected(),
         .auto => {},
     }
-    if (getenv("GAMESCOPE_WAYLAND_DISPLAY")) |g| {
-        if (g[0] != 0) return false;
+    const has_gamescope = getenvSlice("GAMESCOPE_WAYLAND_DISPLAY") != null;
+    const has_wl = getenvSlice("WAYLAND_DISPLAY") != null;
+    if (decidePreferWaylandOverX11(false, false, envFlagEnabled("PISCO_DISABLE_LEGACY_X11"), has_wl, has_gamescope)) {
+        return false;
     }
     const disp = getenv("DISPLAY") orelse return false;
     if (disp[0] == 0) return false;
@@ -2196,6 +2320,10 @@ fn wlRegistryGlobalCb(_: ?*anyopaque, reg: ?*anyopaque, name: u32, iface_c: [*:0
         if (g_wl_client.fn_marshal_bind) |bind_fn| {
             g_wl_client.viewporter = bind_fn(reg, 0, &g_wp_viewporter_interface, 1, name, iface_c, 1, null);
         }
+    } else if (std.mem.eql(u8, iface, "wp_linux_drm_syncobj_manager_v1")) {
+        g_wl_client.has_drm_syncobj = true;
+    } else if (std.mem.eql(u8, iface, "wp_tearing_control_manager_v1")) {
+        g_wl_client.has_tearing_control = true;
     } else if (std.mem.eql(u8, iface, "wl_seat") and g_wl_client.seat == null) {
         if (g_wl_client.fn_marshal_bind) |bind_fn| {
             if (g_wl_client.iface_seat) |si| {
@@ -2235,8 +2363,7 @@ fn ensureWlClientConnected() bool {
     if (g_wl_client.probed) return g_wl_client.available;
     g_wl_client.probed = true;
     if (getenv("XDG_RUNTIME_DIR") == null or getenv("WAYLAND_DISPLAY") == null) return false;
-    const h = dlopen("libwayland-client.so.0", RTLD_NOW) orelse
-        dlopen("libwayland-client.so", RTLD_NOW) orelse return false;
+    const h = dlopenMultiarch(&.{ "libwayland-client.so.0", "libwayland-client.so" }, RTLD_NOW) orelse return false;
 
     const connect: WlDisplayConnectFn = @ptrCast(@alignCast(dlsym(h, "wl_display_connect") orelse return false));
     const roundtrip: WlDisplayRoundtripFn = @ptrCast(@alignCast(dlsym(h, "wl_display_roundtrip") orelse return false));
@@ -3072,6 +3199,27 @@ fn hasRemainingPrimarySurfaceWindow() bool {
     return false;
 }
 
+fn hasOtherPrimarySurfaceWindow(exclude_hwnd: usize) bool {
+    for (&g_windows) |*rec| {
+        if (rec.hwnd == 0 or rec.hwnd == exclude_hwnd) continue;
+        if (rec.lifecycle.isInteractivePrimary()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ownsPrimarySurfaceWindow(tid: u32) bool {
+    if (tid == 0) return false;
+    for (&g_windows) |*rec| {
+        if (rec.hwnd == 0) continue;
+        if (rec.creator_tid == tid and rec.lifecycle.isInteractivePrimary()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 var g_brushes: [64]BrushEntry = @splat(.{});
 var g_next_brush: usize = 0x4000;
 var g_classes: [64]ClassRecord = @splat(.{});
@@ -3402,6 +3550,15 @@ pub fn thunkDestroyWindow(hwnd: usize) callconv(win64_cc) i32 {
     const rec = findWin(hwnd) orelse return 0;
     if (std.c.getenv("BITTERS_TRACE") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
         std.debug.print("vodka-shutdown: DestroyWindow(0x{x}) tid={d}\n", .{ hwnd, os_thunks.thunkGetCurrentThreadId() });
+    }
+    // If destroying the last interactive primary surface window, signal process shutdown
+    // and wake blocked worker message loops BEFORE invoking WM_DESTROY so engine teardown
+    // inside WM_DESTROY (e.g. Unity joining background STA/input/audio threads) never deadlocks.
+    const is_last_primary = rec.lifecycle.isInteractivePrimary() and !hasOtherPrimarySurfaceWindow(hwnd);
+    if (is_last_primary) {
+        ensureShutdownHookRegistered();
+        os_thunks.markShuttingDown();
+        msg_queue.wakeAllThreads();
     }
     if (rec.wndproc != 0) _ = teb.callWin64_3(rec.wndproc, hwnd, WM_DESTROY, 0);
     if (rec.wl_viewport) |vp| {
@@ -3779,11 +3936,12 @@ pub fn thunkPostQuitMessage(code: i32) callconv(win64_cc) void {
     ensureShutdownHookRegistered();
     const cur_tid = os_thunks.thunkGetCurrentThreadId();
     const is_main = os_thunks.isMainThread();
-    if (is_main) os_thunks.markShuttingDown();
+    const trigger_shutdown = is_main or ownsPrimarySurfaceWindow(cur_tid) or !hasRemainingPrimarySurfaceWindow();
+    if (trigger_shutdown) os_thunks.markShuttingDown();
     if (std.c.getenv("BITTERS_TRACE") != null or std.c.getenv("VODKA_TRACE_THUNK") != null) {
         std.debug.print("vodka-shutdown: PostQuitMessage({d}) tid={d}\n", .{ code, cur_tid });
     }
-    msg_queue.postQuit(cur_tid, is_main, code);
+    msg_queue.postQuit(cur_tid, trigger_shutdown, code);
 }
 
 pub fn thunkPeekMessageW(msg: ?*Msg, hwnd: usize, msg_min: u32, msg_max: u32, remove_flags: u32) callconv(win64_cc) i32 {
@@ -4830,4 +4988,40 @@ test "GUI thunks window class, PostMessage/SendMessage ring buffer, geometry, an
     try std.testing.expect(!g_raw_mouse_registered);
 
     try std.testing.expectEqual(@as(i32, 1), thunkDestroyWindow(hwnd));
+}
+
+test "GUI Wayland preference honors PISCO_DISABLE_LEGACY_X11 and syncobj/tearing state" {
+    // PISCO_DISABLE_LEGACY_X11=1 prefers Wayland only when WAYLAND_DISPLAY is present
+    try std.testing.expect(decidePreferWaylandOverX11(false, false, true, true, false));
+    try std.testing.expect(!decidePreferWaylandOverX11(false, false, true, false, false));
+    try std.testing.expect(!decidePreferWaylandOverX11(false, false, false, true, false));
+    try std.testing.expect(decidePreferWaylandOverX11(true, false, false, false, false));
+    try std.testing.expect(decidePreferWaylandOverX11(false, true, false, false, false));
+    try std.testing.expect(decidePreferWaylandOverX11(false, false, false, false, true));
+
+    // Explicit sync & tearing policy resolution
+    const both_on = resolveWaylandSyncState("1", "1", true, true);
+    try std.testing.expect(both_on.explicit_sync_active);
+    try std.testing.expect(both_on.tearing_active);
+
+    const env_disabled = resolveWaylandSyncState("0", "0", true, true);
+    try std.testing.expect(!env_disabled.explicit_sync_active);
+    try std.testing.expect(!env_disabled.tearing_active);
+
+    const no_compositor = resolveWaylandSyncState("1", "1", false, false);
+    try std.testing.expect(!no_compositor.explicit_sync_active);
+    try std.testing.expect(!no_compositor.tearing_active);
+
+    setTestWaylandProtocolCaps(true, false);
+    defer setTestWaylandProtocolCaps(false, false);
+    const live_state = queryWaylandSyncState();
+    try std.testing.expect(live_state.explicit_sync_supported);
+    try std.testing.expect(!live_state.tearing_supported);
+
+    // High-refresh monitors (240Hz / 360Hz / 480Hz) must never be capped to 60Hz
+    for ([_]u32{ 240, 360, 480 }) |hz| {
+        setDisplayModeOverride(2560, 1440, hz);
+        try std.testing.expectEqual(hz, getActiveRefreshHz());
+    }
+    resetDisplayModeOverride();
 }

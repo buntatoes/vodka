@@ -12,6 +12,7 @@ const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
+const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 const linux = std.os.linux;
@@ -1053,11 +1054,7 @@ pub fn thunkFindFirstFileExA(
 }
 
 pub fn thunkGetProcessAffinityMask(_: usize, proc_mask: ?*usize, sys_mask: ?*usize) callconv(win64_cc) i32 {
-    const n_cpus: usize = @min(std.Thread.getCpuCount() catch 8, 63);
-    const mask: usize = if (n_cpus == 0) 1 else (@as(usize, 1) << @intCast(n_cpus)) - 1;
-    if (proc_mask) |pm| pm.* = mask;
-    if (sys_mask) |sm| sm.* = mask;
-    return 1;
+    return if (cpu_topology.getProcessAffinityMask(proc_mask, sys_mask)) 1 else 0;
 }
 
 pub fn thunkGetThreadErrorMode() callconv(win64_cc) u32 {
@@ -1102,50 +1099,16 @@ pub fn thunkGetDiskFreeSpaceExA(
     return 1;
 }
 
-const SystemLogicalProcessorInformation = extern struct {
-    processor_mask: usize = 0,
-    relationship: u32 = 0,
-    _pad: u32 = 0,
-    data: [16]u8 = @splat(0),
-};
-
 pub fn thunkGetLogicalProcessorInformation(buf_opt: ?[*]u8, ret_len_opt: ?*u32) callconv(win64_cc) i32 {
     const ret_len = ret_len_opt orelse {
         os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    const n_cpus: usize = @max(@as(usize, 1), @min(std.Thread.getCpuCount() catch 4, 64));
-    const entry_sz: u32 = @sizeOf(SystemLogicalProcessorInformation);
-    const total_entries: u32 = @intCast(n_cpus + 2); // cores + 1 NUMA node + 1 package
-    const needed: u32 = total_entries * entry_sz;
-    if (buf_opt == null or ret_len.* < needed) {
-        ret_len.* = needed;
+    const topo = cpu_topology.getHostTopology();
+    if (cpu_topology.writeLogicalProcessorInfo(topo, buf_opt, ret_len) == .insufficient_buffer) {
         os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    const out = buf_opt.?;
-    var off: usize = 0;
-    const all_mask: usize = if (n_cpus >= 64) std.math.maxInt(usize) else ((@as(usize, 1) << @intCast(n_cpus)) - 1);
-    for (0..n_cpus) |i| {
-        var rec = SystemLogicalProcessorInformation{
-            .processor_mask = @as(usize, 1) << @intCast(i),
-            .relationship = 0, // RelationProcessorCore
-        };
-        @memcpy(out[off .. off + entry_sz], std.mem.asBytes(&rec));
-        off += entry_sz;
-    }
-    var numa = SystemLogicalProcessorInformation{
-        .processor_mask = all_mask,
-        .relationship = 1, // RelationNumaNode
-    };
-    @memcpy(out[off .. off + entry_sz], std.mem.asBytes(&numa));
-    off += entry_sz;
-    var pkg = SystemLogicalProcessorInformation{
-        .processor_mask = all_mask,
-        .relationship = 3, // RelationProcessorPackage
-    };
-    @memcpy(out[off .. off + entry_sz], std.mem.asBytes(&pkg));
-    ret_len.* = needed;
     return 1;
 }
 

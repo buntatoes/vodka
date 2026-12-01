@@ -501,6 +501,78 @@ pub const ADLODClockInfo = extern struct {
     iVddc: i32 = 1150, // mV
 };
 
+pub const ADLTemperature = extern struct {
+    iSize: i32 = @sizeOf(ADLTemperature),
+    iTemperature: i32 = DEFAULT_GPU_TEMP_MILLIDEG_C, // millidegrees Celsius
+};
+
+// ============================================================================
+// 3b. Read-Only Linux hwmon GPU Thermal Telemetry (NVAPI & ADL)
+// ============================================================================
+
+pub const DEFAULT_GPU_TEMP_MILLIDEG_C: i32 = 58000; // 58.0 C fallback when hwmon is unavailable
+
+pub fn parseHwmonTempMillidegC(text: []const u8) ?i32 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const val = std.fmt.parseInt(i32, trimmed, 10) catch return null;
+    if (val < -40_000 or val > 150_000) return null;
+    return val;
+}
+
+fn readSysfsReadOnly(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (builtin.os.tag != .linux) return null;
+    const O_RDONLY: usize = 0;
+    const O_CLOEXEC: usize = 0o2000000;
+    const AT_FDCWD: usize = @bitCast(@as(isize, -100));
+    const rc = std.os.linux.syscall3(.openat, AT_FDCWD, @intFromPtr(path_z), O_RDONLY | O_CLOEXEC);
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = std.os.linux.syscall1(.close, @as(usize, @intCast(fd)));
+    const nrc = std.os.linux.syscall3(.read, @as(usize, @intCast(fd)), @intFromPtr(buf.ptr), buf.len);
+    if (std.os.linux.errno(nrc) != .SUCCESS) return null;
+    return buf[0..nrc];
+}
+
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
+    if (buf.len == 0) return null;
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch return null;
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+/// Strictly read-only Linux hwmon GPU temperature probe:
+/// scans `<drm_root>/card*/device/hwmon/hwmon*/temp1_input` (millidegrees C).
+/// Never opens any sysfs path for writing.
+pub fn readHwmonGpuTempFromDrmRoot(drm_root: []const u8) ?i32 {
+    if (builtin.os.tag != .linux) return null;
+    var path_buf: [256]u8 = undefined;
+    var val_buf: [32]u8 = undefined;
+    var card_idx: u32 = 0;
+    while (card_idx < 8) : (card_idx += 1) {
+        var hw_idx: u32 = 0;
+        while (hw_idx < 16) : (hw_idx += 1) {
+            const p = bufPrintZ(
+                &path_buf,
+                "{s}/card{d}/device/hwmon/hwmon{d}/temp1_input",
+                .{ drm_root, card_idx, hw_idx },
+            ) orelse continue;
+            if (readSysfsReadOnly(p.ptr, &val_buf)) |raw| {
+                if (parseHwmonTempMillidegC(raw)) |mc| return mc;
+            }
+        }
+    }
+    return null;
+}
+
+pub fn readGpuTempMillidegC() i32 {
+    return readHwmonGpuTempFromDrmRoot("/sys/class/drm") orelse DEFAULT_GPU_TEMP_MILLIDEG_C;
+}
+
+pub fn readGpuTempDegC() i32 {
+    return @divTrunc(readGpuTempMillidegC(), 1000);
+}
+
 pub const ADLCrossfireInfo = extern struct {
     iErrorCode: i32 = 0,
     iState: i32 = 0,
@@ -3628,4 +3700,696 @@ test "WinG32 bitmap creation and blit + Magnification + T2Embed" {
     var t_out = MagTransform{};
     try std.testing.expectEqual(dllTrue(), magGetWindowTransformImpl(0x1234, &t_out));
     try std.testing.expectEqual(@as(f32, 2.0), t_out.v[0][0]);
+}
+
+// ============================================================================
+// 15. From-Scratch NVIDIA NVAPI Core (nvapi64.dll / nvapi.dll)
+// ============================================================================
+
+pub const NVAPI_OK: i32 = 0;
+pub const NVAPI_ERROR: i32 = -1;
+pub const NVAPI_LIBRARY_NOT_FOUND: i32 = -2;
+pub const NVAPI_NO_IMPLEMENTATION: i32 = -3;
+pub const NVAPI_API_NOT_INITIALIZED: i32 = -4;
+pub const NVAPI_INVALID_ARGUMENT: i32 = -5;
+pub const NVAPI_NVIDIA_DEVICE_NOT_FOUND: i32 = -6;
+pub const NVAPI_END_ENUMERATION: i32 = -7;
+pub const NVAPI_INVALID_HANDLE: i32 = -8;
+pub const NVAPI_INCOMPATIBLE_STRUCT_VERSION: i32 = -9;
+pub const NVAPI_INVALID_POINTER: i32 = -14;
+pub const NVAPI_NOT_SUPPORTED: i32 = -104;
+
+pub const NVAPI_MAX_PHYSICAL_GPUS: usize = 64;
+pub const NVAPI_SHORT_STRING_MAX: usize = 64;
+pub const NVAPI_MAX_THERMAL_SENSORS_PER_GPU: usize = 3;
+
+pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+pub const NVAPI_PHYSICAL_GPU_HANDLE: usize = 0x4E56_0001;
+pub const NVAPI_LOGICAL_GPU_HANDLE: usize = 0x4E56_1001;
+
+// Documented public NVAPI interface query IDs
+pub const NVAPI_ID_INITIALIZE: u32 = 0x0150E828;
+pub const NVAPI_ID_UNLOAD: u32 = 0xD22BDD7E;
+pub const NVAPI_ID_GET_ERROR_MESSAGE: u32 = 0x6C2D048C;
+pub const NVAPI_ID_GET_INTERFACE_VERSION_STRING: u32 = 0x01053FA5;
+pub const NVAPI_ID_SYS_GET_DRIVER_AND_BRANCH_VERSION: u32 = 0x2926AAAD;
+pub const NVAPI_ID_ENUM_PHYSICAL_GPUS: u32 = 0xE5AC921F;
+pub const NVAPI_ID_ENUM_LOGICAL_GPUS: u32 = 0x48B3EA59;
+pub const NVAPI_ID_GPU_GET_FULL_NAME: u32 = 0xCEEE8E9F;
+pub const NVAPI_ID_GPU_GET_PCI_IDENTIFIERS: u32 = 0x2DDFB66E;
+pub const NVAPI_ID_GPU_GET_MEMORY_INFO: u32 = 0x07F9B368;
+pub const NVAPI_ID_GPU_GET_MEMORY_INFO_EX: u32 = 0xC0599498;
+pub const NVAPI_ID_GPU_GET_ARCH_INFO: u32 = 0xD8265D24;
+pub const NVAPI_ID_GPU_GET_GPU_CORE_COUNT: u32 = 0xC7026A87;
+pub const NVAPI_ID_GPU_GET_SYSTEM_TYPE: u32 = 0xBAAABFCC;
+pub const NVAPI_ID_GPU_GET_GPU_TYPE: u32 = 0xC33BAEB1;
+pub const NVAPI_ID_GPU_GET_BUS_TYPE: u32 = 0x1BB18724;
+pub const NVAPI_ID_GPU_GET_THERMAL_SETTINGS: u32 = 0xE3640A56;
+pub const NVAPI_ID_D3D_SET_SLEEP_MODE: u32 = 0xAC1CA9E0;
+pub const NVAPI_ID_D3D_GET_SLEEP_STATUS: u32 = 0xAEF96CA1;
+pub const NVAPI_ID_D3D_SLEEP: u32 = 0x852CD1D2;
+pub const NVAPI_ID_D3D_SET_LATENCY_MARKER: u32 = 0xD9984C05;
+pub const NVAPI_ID_D3D_GET_LATENCY: u32 = 0x1A587F9C;
+
+// Documented NV_GPU_ARCHITECTURE_ID constants
+pub const NV_GPU_ARCH_GP100: u32 = 0x130; // Pascal (GTX 1000)
+pub const NV_GPU_ARCH_GV100: u32 = 0x140; // Volta
+pub const NV_GPU_ARCH_TU100: u32 = 0x160; // Turing (GTX 1600 / RTX 2000)
+pub const NV_GPU_ARCH_GA100: u32 = 0x170; // Ampere (RTX 3000)
+pub const NV_GPU_ARCH_AD100: u32 = 0x190; // Ada Lovelace (RTX 4000)
+pub const NV_GPU_ARCH_GB200: u32 = 0x1B0; // Blackwell (RTX 5000)
+
+pub const NvDisplayDriverMemoryInfoV1 = extern struct {
+    version: u32,
+    dedicatedVideoMemory: u32,
+    availableDedicatedVideoMemory: u32,
+    systemVideoMemory: u32,
+    sharedSystemMemory: u32,
+};
+
+pub const NvDisplayDriverMemoryInfoV2 = extern struct {
+    version: u32,
+    dedicatedVideoMemory: u32,
+    availableDedicatedVideoMemory: u32,
+    systemVideoMemory: u32,
+    sharedSystemMemory: u32,
+    curAvailableDedicatedVideoMemory: u32,
+};
+
+pub const NvDisplayDriverMemoryInfoV3 = extern struct {
+    version: u32,
+    dedicatedVideoMemory: u32,
+    availableDedicatedVideoMemory: u32,
+    systemVideoMemory: u32,
+    sharedSystemMemory: u32,
+    curAvailableDedicatedVideoMemory: u32,
+    dedicatedVideoMemoryEvictionsSize: u32,
+    dedicatedVideoMemoryEvictionCount: u32,
+};
+
+pub const NvGpuMemoryInfoEx = extern struct {
+    version: u32,
+    _pad: u32 = 0,
+    dedicatedVideoMemory: u64 = 0,
+    availableDedicatedVideoMemory: u64 = 0,
+    systemVideoMemory: u64 = 0,
+    sharedSystemMemory: u64 = 0,
+    curAvailableDedicatedVideoMemory: u64 = 0,
+    dedicatedVideoMemoryEvictionsSize: u64 = 0,
+    dedicatedVideoMemoryEvictionCount: u64 = 0,
+    dedicatedVideoMemoryPromotionsSize: u64 = 0,
+    dedicatedVideoMemoryPromotionCount: u64 = 0,
+};
+
+pub const NvGpuArchInfo = extern struct {
+    version: u32,
+    architecture: u32 = 0,
+    implementation: u32 = 0,
+    revision: u32 = 0,
+};
+
+pub const NvGpuThermalSensor = extern struct {
+    controller: i32 = 2, // NVAPI_THERMAL_CONTROLLER_GPU_INTERNAL
+    defaultMinTemp: i32 = 0,
+    defaultMaxTemp: i32 = 95,
+    currentTemp: i32 = 58,
+    target: i32 = 1, // NVAPI_THERMAL_TARGET_GPU
+};
+
+pub const NvGpuThermalSettings = extern struct {
+    version: u32,
+    count: u32 = 1,
+    sensor: [NVAPI_MAX_THERMAL_SENSORS_PER_GPU]NvGpuThermalSensor = @splat(.{}),
+};
+
+pub const NvSetSleepModeParams = extern struct {
+    version: u32,
+    bLowLatencyMode: u8 = 0,
+    bLowLatencyBoost: u8 = 0,
+    _pad0: [2]u8 = @splat(0),
+    minimumIntervalUs: u32 = 0,
+    bUseMarkersToOptimize: u8 = 0,
+    rsvd: [31]u8 = @splat(0),
+};
+
+pub const NvGetSleepStatusParams = extern struct {
+    version: u32,
+    bLowLatencyMode: u8 = 0,
+    bFsVrr: u8 = 0,
+    bCplVsyncOn: u8 = 0,
+    rsvd: [125]u8 = @splat(0),
+};
+
+pub const NvLatencyMarkerParams = extern struct {
+    version: u32,
+    _pad0: u32 = 0,
+    frameID: u64 = 0,
+    markerType: u32 = 0,
+    rsvd: [56]u8 = @splat(0),
+};
+
+pub const NvLatencyFrameReport = extern struct {
+    frameID: u64 = 0,
+    inputSampleTime: u64 = 0,
+    simStartTime: u64 = 0,
+    simEndTime: u64 = 0,
+    renderSubmitStartTime: u64 = 0,
+    renderSubmitEndTime: u64 = 0,
+    presentStartTime: u64 = 0,
+    presentEndTime: u64 = 0,
+    driverStartTime: u64 = 0,
+    driverEndTime: u64 = 0,
+    osRenderQueueStartTime: u64 = 0,
+    osRenderQueueEndTime: u64 = 0,
+    gpuRenderStartTime: u64 = 0,
+    gpuRenderEndTime: u64 = 0,
+    gpuActiveRenderTimeUs: u32 = 0,
+    gpuFrameTimeUs: u32 = 0,
+    rsvd: [120]u8 = @splat(0),
+};
+
+pub const NvLatencyResultParams = extern struct {
+    version: u32,
+    _pad0: u32 = 0,
+    frameReport: [64]NvLatencyFrameReport = @splat(.{}),
+    rsvd: [32]u8 = @splat(0),
+};
+
+pub const NvDeviceClass = struct {
+    arch_id: u32,
+    impl_id: u32,
+    core_count: u32,
+    default_vram_mib: u32,
+    default_name: []const u8,
+};
+
+pub fn nvapiClassifyDevice(device_id: u32) NvDeviceClass {
+    switch (device_id) {
+        0x1B06 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x2, .core_count = 3584, .default_vram_mib = 11264, .default_name = "NVIDIA GeForce GTX 1080 Ti" },
+        0x1B80 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x4, .core_count = 2560, .default_vram_mib = 8192, .default_name = "NVIDIA GeForce GTX 1080" },
+        0x1B81 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x4, .core_count = 1920, .default_vram_mib = 8192, .default_name = "NVIDIA GeForce GTX 1070" },
+        0x1B82 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x4, .core_count = 2432, .default_vram_mib = 8192, .default_name = "NVIDIA GeForce GTX 1070 Ti" },
+        0x1C02, 0x1C03 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x6, .core_count = 1280, .default_vram_mib = 6144, .default_name = "NVIDIA GeForce GTX 1060 6GB" },
+        0x1C81 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x7, .core_count = 640, .default_vram_mib = 2048, .default_name = "NVIDIA GeForce GTX 1050" },
+        0x1C82 => return .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x7, .core_count = 768, .default_vram_mib = 4096, .default_name = "NVIDIA GeForce GTX 1050 Ti" },
+        0x2684 => return .{ .arch_id = NV_GPU_ARCH_AD100, .impl_id = 0x2, .core_count = 16384, .default_vram_mib = 24576, .default_name = "NVIDIA GeForce RTX 4090" },
+        0x2B85 => return .{ .arch_id = NV_GPU_ARCH_GB200, .impl_id = 0x2, .core_count = 21760, .default_vram_mib = 32768, .default_name = "NVIDIA GeForce RTX 5090" },
+        else => {},
+    }
+    return switch (device_id) {
+        0x15F0...0x15FF => .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x0, .core_count = 3584, .default_vram_mib = 16384, .default_name = "NVIDIA Tesla P100" },
+        0x1B00...0x1CFF => .{ .arch_id = NV_GPU_ARCH_GP100, .impl_id = 0x4, .core_count = 1920, .default_vram_mib = 8192, .default_name = "NVIDIA GeForce GTX 10 Series" },
+        0x1D00...0x1DFF => .{ .arch_id = NV_GPU_ARCH_GV100, .impl_id = 0x0, .core_count = 384, .default_vram_mib = 2048, .default_name = "NVIDIA GeForce GT 1030 / Volta" },
+        0x1E00...0x21FF => .{ .arch_id = NV_GPU_ARCH_TU100, .impl_id = 0x4, .core_count = 2304, .default_vram_mib = 8192, .default_name = "NVIDIA GeForce RTX 20 Series" },
+        0x2200...0x25FF => .{ .arch_id = NV_GPU_ARCH_GA100, .impl_id = 0x4, .core_count = 5888, .default_vram_mib = 12288, .default_name = "NVIDIA GeForce RTX 30 Series" },
+        0x2600...0x28FF => .{ .arch_id = NV_GPU_ARCH_AD100, .impl_id = 0x4, .core_count = 7680, .default_vram_mib = 12288, .default_name = "NVIDIA GeForce RTX 40 Series" },
+        0x2B00...0x2FFF => .{ .arch_id = NV_GPU_ARCH_GB200, .impl_id = 0x3, .core_count = 10752, .default_vram_mib = 16384, .default_name = "NVIDIA GeForce RTX 50 Series" },
+        else => .{ .arch_id = NV_GPU_ARCH_AD100, .impl_id = 0x2, .core_count = 10240, .default_vram_mib = 16384, .default_name = "NVIDIA GeForce RTX" },
+    };
+}
+
+pub const NvApiProfile = struct {
+    nvidia_present: bool = false,
+    forced: bool = false,
+    disabled: bool = false,
+    vendor_id: u32 = NVIDIA_VENDOR_ID,
+    device_id: u32 = 0x2684,
+    subsys_id: u32 = 0x16B3_10DE,
+    revision_id: u32 = 0xA1,
+    driver_version: u32 = 57086, // 570.86
+    vram_mib: u32 = 24576,
+    shared_ram_mib: u32 = 16384,
+    core_count: u32 = 16384,
+    arch_id: u32 = NV_GPU_ARCH_AD100,
+    impl_id: u32 = 0x2,
+    gpu_name: [NVAPI_SHORT_STRING_MAX]u8 = @splat(0),
+    branch_string: [NVAPI_SHORT_STRING_MAX]u8 = @splat(0),
+    temp_override_deg_c: ?i32 = null,
+};
+
+pub const NvApiReflexState = struct {
+    low_latency_mode: bool = false,
+    low_latency_boost: bool = false,
+    use_markers: bool = false,
+    min_interval_us: u32 = 0,
+    sleep_calls: u32 = 0,
+    marker_count: u32 = 0,
+    last_frame_id: u64 = 0,
+    tick_counter: u64 = 1000,
+    reports: [64]NvLatencyFrameReport = @splat(.{}),
+    report_head: u32 = 0,
+};
+
+var g_nvapi_init_count = std.atomic.Value(u32).init(0);
+var g_nvapi_probed = std.atomic.Value(u32).init(0);
+var g_nvapi_profile: NvApiProfile = .{};
+var g_nvapi_reflex: NvApiReflexState = .{};
+
+fn parseHexU32(text: []const u8) ?u32 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
+        return std.fmt.parseInt(u32, trimmed[2..], 16) catch null;
+    }
+    return std.fmt.parseInt(u32, trimmed, 16) catch null;
+}
+
+fn probeNvidiaLinuxDrm(profile: *NvApiProfile) bool {
+    if (builtin.os.tag != .linux) return false;
+    var path_buf: [256]u8 = undefined;
+    var val_buf: [64]u8 = undefined;
+    var card_idx: u32 = 0;
+    while (card_idx < 8) : (card_idx += 1) {
+        const vp = bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/vendor", .{card_idx}) orelse continue;
+        const vraw = readSysfsReadOnly(vp.ptr, &val_buf) orelse continue;
+        const ven = parseHexU32(vraw) orelse continue;
+        if (ven != NVIDIA_VENDOR_ID) continue;
+
+        const dp = bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/device", .{card_idx}) orelse continue;
+        const dev_id = if (readSysfsReadOnly(dp.ptr, &val_buf)) |r| (parseHexU32(r) orelse 0x2684) else 0x2684;
+
+        const svp = bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/subsystem_vendor", .{card_idx}) orelse continue;
+        const sub_ven = if (readSysfsReadOnly(svp.ptr, &val_buf)) |r| (parseHexU32(r) orelse NVIDIA_VENDOR_ID) else NVIDIA_VENDOR_ID;
+        const sdp = bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/subsystem_device", .{card_idx}) orelse continue;
+        const sub_dev = if (readSysfsReadOnly(sdp.ptr, &val_buf)) |r| (parseHexU32(r) orelse dev_id) else dev_id;
+        const rp = bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/revision", .{card_idx}) orelse continue;
+        const rev_id = if (readSysfsReadOnly(rp.ptr, &val_buf)) |r| (parseHexU32(r) orelse 0xA1) else 0xA1;
+
+        const cls = nvapiClassifyDevice(dev_id);
+        profile.nvidia_present = true;
+        profile.vendor_id = NVIDIA_VENDOR_ID;
+        profile.device_id = dev_id;
+        profile.subsys_id = (sub_dev << 16) | (sub_ven & 0xFFFF);
+        profile.revision_id = rev_id;
+        profile.arch_id = cls.arch_id;
+        profile.impl_id = cls.impl_id;
+        profile.core_count = cls.core_count;
+        profile.vram_mib = cls.default_vram_mib;
+        copyCString(&profile.gpu_name, cls.default_name);
+        copyCString(&profile.branch_string, "r570_00");
+        return true;
+    }
+    return false;
+}
+
+fn readWinEnvA(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (builtin.os.tag != .windows) return null;
+    const K32 = struct {
+        extern "kernel32" fn GetEnvironmentVariableA(lpName: [*:0]const u8, lpBuffer: [*]u8, nSize: u32) callconv(win_cc) u32;
+    };
+    const n = K32.GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len));
+    if (n == 0 or n >= buf.len) return null;
+    return buf[0..n];
+}
+
+fn envTruthy(val_opt: ?[]const u8) bool {
+    const v = val_opt orelse return false;
+    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes");
+}
+
+fn ensureNvApiProbed() *NvApiProfile {
+    if (g_nvapi_probed.load(.acquire) != 0) return &g_nvapi_profile;
+    var p = NvApiProfile{};
+    copyCString(&p.gpu_name, "NVIDIA GeForce RTX 4090");
+    copyCString(&p.branch_string, "r570_00");
+
+    if (builtin.os.tag == .windows) {
+        var ebuf: [128]u8 = undefined;
+        if (envTruthy(readWinEnvA("PROTON_DISABLE_NVAPI", &ebuf))) {
+            p.disabled = true;
+            p.nvidia_present = false;
+        } else {
+            const forced = envTruthy(readWinEnvA("PROTON_FORCE_NVAPI", &ebuf)) or
+                envTruthy(readWinEnvA("VODKA_HIDE_AMD_GPU", &ebuf));
+            p.forced = forced;
+            var vendor_is_nv = false;
+            if (readWinEnvA("PISCO_GPU_VENDOR", &ebuf)) |gv| {
+                if (std.ascii.eqlIgnoreCase(gv, "nvidia") or std.ascii.eqlIgnoreCase(gv, "0x10de") or std.ascii.eqlIgnoreCase(gv, "10de")) {
+                    vendor_is_nv = true;
+                }
+            }
+            if (readWinEnvA("VODKA_NVAPI_DEVICE_ID", &ebuf)) |did_s| {
+                if (parseHexU32(did_s)) |did| {
+                    const cls = nvapiClassifyDevice(did);
+                    p.device_id = did;
+                    p.arch_id = cls.arch_id;
+                    p.impl_id = cls.impl_id;
+                    p.core_count = cls.core_count;
+                    p.vram_mib = cls.default_vram_mib;
+                    copyCString(&p.gpu_name, cls.default_name);
+                    vendor_is_nv = true;
+                }
+            }
+            if (readWinEnvA("VODKA_NVAPI_VRAM_MIB", &ebuf)) |vm_s| {
+                if (std.fmt.parseInt(u32, vm_s, 10) catch null) |vm| p.vram_mib = vm;
+            }
+            if (readWinEnvA("VODKA_NVAPI_GPU_NAME", &ebuf)) |nm| {
+                copyCString(&p.gpu_name, nm);
+            }
+            p.nvidia_present = vendor_is_nv or forced;
+        }
+    } else if (builtin.os.tag == .linux) {
+        _ = probeNvidiaLinuxDrm(&p);
+    }
+
+    g_nvapi_profile = p;
+    g_nvapi_probed.store(1, .release);
+    return &g_nvapi_profile;
+}
+
+pub fn nvapiResetForTest(profile: NvApiProfile) void {
+    g_nvapi_init_count.store(0, .release);
+    g_nvapi_profile = profile;
+    g_nvapi_reflex = .{};
+    g_nvapi_probed.store(1, .release);
+}
+
+pub fn nvapiHasActiveDevice() bool {
+    const p = ensureNvApiProbed();
+    if (p.disabled) return false;
+    return p.nvidia_present or p.forced;
+}
+
+pub fn nvapiInitializeImpl() i32 {
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    _ = g_nvapi_init_count.fetchAdd(1, .acq_rel);
+    return NVAPI_OK;
+}
+
+pub fn nvapiUnloadImpl() i32 {
+    const cur = g_nvapi_init_count.load(.acquire);
+    if (cur == 0) return NVAPI_OK;
+    _ = g_nvapi_init_count.fetchSub(1, .acq_rel);
+    return NVAPI_OK;
+}
+
+pub fn nvapiGetErrorMessageImpl(nr: i32, out_desc: ?*[NVAPI_SHORT_STRING_MAX]u8) i32 {
+    const dst = out_desc orelse return NVAPI_INVALID_POINTER;
+    const msg: []const u8 = switch (nr) {
+        NVAPI_OK => "NVAPI_OK",
+        NVAPI_ERROR => "NVAPI_ERROR",
+        NVAPI_LIBRARY_NOT_FOUND => "NVAPI_LIBRARY_NOT_FOUND",
+        NVAPI_NO_IMPLEMENTATION => "NVAPI_NO_IMPLEMENTATION",
+        NVAPI_API_NOT_INITIALIZED => "NVAPI_API_NOT_INITIALIZED",
+        NVAPI_INVALID_ARGUMENT => "NVAPI_INVALID_ARGUMENT",
+        NVAPI_NVIDIA_DEVICE_NOT_FOUND => "NVAPI_NVIDIA_DEVICE_NOT_FOUND",
+        NVAPI_END_ENUMERATION => "NVAPI_END_ENUMERATION",
+        NVAPI_INVALID_HANDLE => "NVAPI_INVALID_HANDLE",
+        NVAPI_INCOMPATIBLE_STRUCT_VERSION => "NVAPI_INCOMPATIBLE_STRUCT_VERSION",
+        NVAPI_INVALID_POINTER => "NVAPI_INVALID_POINTER",
+        NVAPI_NOT_SUPPORTED => "NVAPI_NOT_SUPPORTED",
+        else => "NVAPI_ERROR",
+    };
+    copyCString(dst, msg);
+    return NVAPI_OK;
+}
+
+pub fn nvapiGetInterfaceVersionStringImpl(out_desc: ?*[NVAPI_SHORT_STRING_MAX]u8) i32 {
+    const dst = out_desc orelse return NVAPI_INVALID_POINTER;
+    copyCString(dst, "NVidia Complete Version 1.10");
+    return NVAPI_OK;
+}
+
+pub fn nvapiSysGetDriverAndBranchVersionImpl(out_driver_ver: ?*u32, out_branch: ?*[NVAPI_SHORT_STRING_MAX]u8) i32 {
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const dv = out_driver_ver orelse return NVAPI_INVALID_POINTER;
+    const br = out_branch orelse return NVAPI_INVALID_POINTER;
+    const p = ensureNvApiProbed();
+    dv.* = p.driver_version;
+    const br_len = std.mem.indexOfScalar(u8, &p.branch_string, 0) orelse p.branch_string.len;
+    copyCString(br, if (br_len > 0) p.branch_string[0..br_len] else "r570_00");
+    return NVAPI_OK;
+}
+
+pub fn nvapiEnumPhysicalGPUsImpl(handles: ?*[NVAPI_MAX_PHYSICAL_GPUS]usize, count: ?*u32) i32 {
+    const h = handles orelse return NVAPI_INVALID_POINTER;
+    const c = count orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) {
+        c.* = 0;
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    h[0] = NVAPI_PHYSICAL_GPU_HANDLE;
+    c.* = 1;
+    return NVAPI_OK;
+}
+
+pub fn nvapiEnumLogicalGPUsImpl(handles: ?*[NVAPI_MAX_PHYSICAL_GPUS]usize, count: ?*u32) i32 {
+    const h = handles orelse return NVAPI_INVALID_POINTER;
+    const c = count orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) {
+        c.* = 0;
+        return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    }
+    h[0] = NVAPI_LOGICAL_GPU_HANDLE;
+    c.* = 1;
+    return NVAPI_OK;
+}
+
+fn nvapiValidGpuHandle(handle: usize) bool {
+    return handle == NVAPI_PHYSICAL_GPU_HANDLE or handle == NVAPI_LOGICAL_GPU_HANDLE;
+}
+
+pub fn nvapiGpuGetFullNameImpl(handle: usize, out_name: ?*[NVAPI_SHORT_STRING_MAX]u8) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    const dst = out_name orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const p = ensureNvApiProbed();
+    const len = std.mem.indexOfScalar(u8, &p.gpu_name, 0) orelse p.gpu_name.len;
+    copyCString(dst, if (len > 0) p.gpu_name[0..len] else "NVIDIA GeForce RTX");
+    return NVAPI_OK;
+}
+
+pub fn nvapiGpuGetPciIdentifiersImpl(
+    handle: usize,
+    out_dev_id: ?*u32,
+    out_subsys_id: ?*u32,
+    out_rev_id: ?*u32,
+    out_ext_dev_id: ?*u32,
+) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const p = ensureNvApiProbed();
+    // NVAPI encodes pDeviceId as (device_id << 16) | vendor_id
+    if (out_dev_id) |d| d.* = (p.device_id << 16) | (p.vendor_id & 0xFFFF);
+    if (out_subsys_id) |s| s.* = p.subsys_id;
+    if (out_rev_id) |r| r.* = p.revision_id;
+    if (out_ext_dev_id) |e| e.* = p.device_id;
+    return NVAPI_OK;
+}
+
+pub fn nvapiGpuGetMemoryInfoImpl(handle: usize, raw_info: ?*anyopaque) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    const ptr = raw_info orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const p = ensureNvApiProbed();
+
+    const ver_ptr: *const u32 = @ptrCast(@alignCast(ptr));
+    const version = ver_ptr.*;
+    const struct_size = version & 0xFFFF;
+    const struct_ver = version >> 16;
+    if (struct_ver < 1 or struct_ver > 3 or struct_size < @sizeOf(NvDisplayDriverMemoryInfoV1)) {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+
+    const total_kb: u32 = p.vram_mib *| 1024;
+    const avail_kb: u32 = (total_kb / 10) * 9;
+    const shared_kb: u32 = p.shared_ram_mib *| 1024;
+
+    const v1: *NvDisplayDriverMemoryInfoV1 = @ptrCast(@alignCast(ptr));
+    v1.dedicatedVideoMemory = total_kb;
+    v1.availableDedicatedVideoMemory = total_kb;
+    v1.systemVideoMemory = 0;
+    v1.sharedSystemMemory = shared_kb;
+
+    if (struct_ver >= 2 and struct_size >= @sizeOf(NvDisplayDriverMemoryInfoV2)) {
+        const v2: *NvDisplayDriverMemoryInfoV2 = @ptrCast(@alignCast(ptr));
+        v2.curAvailableDedicatedVideoMemory = avail_kb;
+    }
+    if (struct_ver >= 3 and struct_size >= @sizeOf(NvDisplayDriverMemoryInfoV3)) {
+        const v3: *NvDisplayDriverMemoryInfoV3 = @ptrCast(@alignCast(ptr));
+        v3.dedicatedVideoMemoryEvictionsSize = 0;
+        v3.dedicatedVideoMemoryEvictionCount = 0;
+    }
+    return NVAPI_OK;
+}
+
+pub fn nvapiGpuGetMemoryInfoExImpl(handle: usize, out_info: ?*NvGpuMemoryInfoEx) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    const info = out_info orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_size = info.version & 0xFFFF;
+    const struct_ver = info.version >> 16;
+    if (struct_ver != 1 or struct_size < @sizeOf(NvGpuMemoryInfoEx)) {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    const p = ensureNvApiProbed();
+    const total_bytes: u64 = @as(u64, p.vram_mib) * 1024 * 1024;
+    const avail_bytes: u64 = (total_bytes / 10) * 9;
+    const shared_bytes: u64 = @as(u64, p.shared_ram_mib) * 1024 * 1024;
+    info.dedicatedVideoMemory = total_bytes;
+    info.availableDedicatedVideoMemory = total_bytes;
+    info.systemVideoMemory = 0;
+    info.sharedSystemMemory = shared_bytes;
+    info.curAvailableDedicatedVideoMemory = avail_bytes;
+    info.dedicatedVideoMemoryEvictionsSize = 0;
+    info.dedicatedVideoMemoryEvictionCount = 0;
+    info.dedicatedVideoMemoryPromotionsSize = 0;
+    info.dedicatedVideoMemoryPromotionCount = 0;
+    return NVAPI_OK;
+}
+
+pub fn nvapiGpuGetArchInfoImpl(handle: usize, out_info: ?*NvGpuArchInfo) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    const info = out_info orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_size = info.version & 0xFFFF;
+    const struct_ver = info.version >> 16;
+    if ((struct_ver != 1 and struct_ver != 2) or struct_size < @sizeOf(NvGpuArchInfo)) {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    const p = ensureNvApiProbed();
+    info.architecture = p.arch_id;
+    info.implementation = p.impl_id;
+    info.revision = p.revision_id;
+    return NVAPI_OK;
+}
+
+pub fn nvapiGpuGetCoreCountImpl(handle: usize, out_cores: ?*u32) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    const c = out_cores orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    c.* = ensureNvApiProbed().core_count;
+    return NVAPI_OK;
+}
+
+pub fn nvapiGpuGetThermalSettingsImpl(handle: usize, _: u32, out_settings: ?*NvGpuThermalSettings) i32 {
+    if (!nvapiValidGpuHandle(handle)) return NVAPI_INVALID_HANDLE;
+    const settings = out_settings orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_size = settings.version & 0xFFFF;
+    const struct_ver = settings.version >> 16;
+    if ((struct_ver != 1 and struct_ver != 2) or struct_size < @sizeOf(NvGpuThermalSettings)) {
+        return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    }
+    const p = ensureNvApiProbed();
+    const temp_c: i32 = p.temp_override_deg_c orelse readGpuTempDegC();
+    settings.count = 1;
+    settings.sensor[0] = .{
+        .controller = 2,
+        .defaultMinTemp = 0,
+        .defaultMaxTemp = 95,
+        .currentTemp = temp_c,
+        .target = 1,
+    };
+    return NVAPI_OK;
+}
+
+pub fn nvapiD3dSetSleepModeImpl(dev: ?*anyopaque, params: ?*const NvSetSleepModeParams) i32 {
+    if (dev == null) return NVAPI_INVALID_ARGUMENT;
+    const p = params orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_ver = p.version >> 16;
+    if (struct_ver != 1) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    g_nvapi_reflex.low_latency_mode = (p.bLowLatencyMode != 0);
+    g_nvapi_reflex.low_latency_boost = (p.bLowLatencyBoost != 0);
+    g_nvapi_reflex.min_interval_us = p.minimumIntervalUs;
+    g_nvapi_reflex.use_markers = (p.bUseMarkersToOptimize != 0);
+    return NVAPI_OK;
+}
+
+pub fn nvapiD3dGetSleepStatusImpl(dev: ?*anyopaque, out_params: ?*NvGetSleepStatusParams) i32 {
+    if (dev == null) return NVAPI_INVALID_ARGUMENT;
+    const p = out_params orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_ver = p.version >> 16;
+    if (struct_ver != 1) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    p.bLowLatencyMode = if (g_nvapi_reflex.low_latency_mode) 1 else 0;
+    p.bFsVrr = 1;
+    p.bCplVsyncOn = 0;
+    return NVAPI_OK;
+}
+
+pub fn nvapiD3dSleepImpl(dev: ?*anyopaque) i32 {
+    if (dev == null) return NVAPI_INVALID_ARGUMENT;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    g_nvapi_reflex.sleep_calls +%= 1;
+    g_nvapi_reflex.tick_counter +%= 100;
+    return NVAPI_OK;
+}
+
+pub fn nvapiD3dSetLatencyMarkerImpl(dev: ?*anyopaque, params: ?*const NvLatencyMarkerParams) i32 {
+    if (dev == null) return NVAPI_INVALID_ARGUMENT;
+    const p = params orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_ver = p.version >> 16;
+    if (struct_ver != 1) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+
+    g_nvapi_reflex.marker_count +%= 1;
+    g_nvapi_reflex.last_frame_id = p.frameID;
+    g_nvapi_reflex.tick_counter +%= 250;
+    const ts = g_nvapi_reflex.tick_counter;
+
+    // Update matching frame report slot or allocate next circular slot.
+    var slot_idx: usize = g_nvapi_reflex.report_head % 64;
+    var found = false;
+    for (&g_nvapi_reflex.reports, 0..) |*rep, idx| {
+        if (rep.frameID == p.frameID and p.frameID != 0) {
+            slot_idx = idx;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        slot_idx = g_nvapi_reflex.report_head % 64;
+        g_nvapi_reflex.report_head +%= 1;
+        g_nvapi_reflex.reports[slot_idx] = .{ .frameID = p.frameID };
+    }
+    const rep = &g_nvapi_reflex.reports[slot_idx];
+    switch (p.markerType) {
+        0 => rep.simStartTime = ts,
+        1 => rep.simEndTime = ts,
+        2 => rep.renderSubmitStartTime = ts,
+        3 => rep.renderSubmitEndTime = ts,
+        4 => rep.presentStartTime = ts,
+        5 => rep.presentEndTime = ts,
+        6 => rep.inputSampleTime = ts,
+        else => {},
+    }
+    return NVAPI_OK;
+}
+
+pub fn nvapiD3dGetLatencyImpl(dev: ?*anyopaque, out_params: ?*NvLatencyResultParams) i32 {
+    if (dev == null) return NVAPI_INVALID_ARGUMENT;
+    const p = out_params orelse return NVAPI_INVALID_POINTER;
+    if (!nvapiHasActiveDevice()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+    const struct_ver = p.version >> 16;
+    if (struct_ver != 1) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+    p.frameReport = g_nvapi_reflex.reports;
+    return NVAPI_OK;
+}
+
+test "Read-only Linux hwmon GPU temperature millidegree parsing and missing-sysfs fallback" {
+    try std.testing.expectEqual(@as(?i32, 64500), parseHwmonTempMillidegC("64500\n"));
+    try std.testing.expectEqual(@as(?i32, 42000), parseHwmonTempMillidegC("  42000 \r\n"));
+    try std.testing.expectEqual(@as(?i32, null), parseHwmonTempMillidegC(""));
+    try std.testing.expectEqual(@as(?i32, null), parseHwmonTempMillidegC("not_a_number"));
+    try std.testing.expectEqual(@as(?i32, null), parseHwmonTempMillidegC("999999"));
+
+    // Synthetic drm/hwmon directory tree (read-only verification)
+    if (builtin.os.tag == .linux) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [256]u8 = undefined;
+        const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+        // Missing hwmon returns null (fallback path)
+        try std.testing.expectEqual(@as(?i32, null), readHwmonGpuTempFromDrmRoot(root));
+
+        try tmp.dir.createDirPath(std.testing.io, "card0/device/hwmon/hwmon2");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "card0/device/hwmon/hwmon2/temp1_input", .data = "67250\n" });
+
+        const mc = readHwmonGpuTempFromDrmRoot(root).?;
+        try std.testing.expectEqual(@as(i32, 67250), mc);
+        try std.testing.expectEqual(@as(i32, 67), @divTrunc(mc, 1000));
+    }
 }

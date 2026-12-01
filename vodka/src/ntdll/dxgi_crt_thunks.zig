@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vk_thunks = @import("vk_thunks.zig");
+const vendor_quirks = @import("vk_vendor_quirks");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -236,16 +237,7 @@ pub fn ensureVulkanAdaptersQueried() void {
         }
     }
 
-    const candidates = [_][*:0]const u8{
-        "libvulkan.so.1",
-        "libvulkan.so",
-    };
-    var lib: ?*anyopaque = null;
-    for (candidates) |c| {
-        lib = dlopen(c, RTLD_NOW | RTLD_LOCAL);
-        if (lib != null) break;
-    }
-    const handle = lib orelse return;
+    const handle = vk_thunks.dlopenMultiarch(&.{ "libvulkan.so.1", "libvulkan.so" }, RTLD_NOW | RTLD_LOCAL) orelse return;
     defer _ = dlclose(handle);
 
     const p_create: PfnVkCreateInstance = @ptrCast(@alignCast(dlsym(handle, "vkCreateInstance") orelse return));
@@ -288,60 +280,65 @@ pub fn ensureVulkanAdaptersQueried() void {
 
     var out_idx: usize = 0;
     var scores: [MAX_ADAPTERS]u32 = @splat(0);
-    for (0..fetch_count) |i| {
-        const pd = phys_devs[i] orelse continue;
-        var props = std.mem.zeroes(VkPhysicalDeviceProperties);
-        var mem = std.mem.zeroes(VkPhysicalDeviceMemoryProperties);
-        p_props(pd, &props);
-        p_mem(pd, &mem);
+    var pass: u8 = 0;
+    while (pass < 2 and out_idx == 0) : (pass += 1) {
+        const apply_hide = (pass == 0);
+        for (0..fetch_count) |i| {
+            const pd = phys_devs[i] orelse continue;
+            var props = std.mem.zeroes(VkPhysicalDeviceProperties);
+            var mem = std.mem.zeroes(VkPhysicalDeviceMemoryProperties);
+            p_props(pd, &props);
+            if (apply_hide and vk_thunks.isVendorHiddenByEnv(props.vendorID)) continue;
+            p_mem(pd, &mem);
 
-        var vram: u64 = 0;
-        var shared: u64 = 0;
-        const heap_n = @min(mem.memoryHeapCount, 16);
-        for (0..heap_n) |h| {
-            if ((mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
-                vram +|= mem.memoryHeaps[h].size;
-            } else {
-                shared +|= mem.memoryHeaps[h].size;
+            var vram: u64 = 0;
+            var shared: u64 = 0;
+            const heap_n = @min(mem.memoryHeapCount, 16);
+            for (0..heap_n) |h| {
+                if ((mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                    vram +|= mem.memoryHeaps[h].size;
+                } else {
+                    shared +|= mem.memoryHeaps[h].size;
+                }
             }
-        }
-        // Unified-memory integrated GPUs (Intel Xe/Arc iGPU, AMD APU): synthesize
-        // balanced dedicated/shared split so games never see 0 VRAM or 0 shared RAM.
-        if (props.deviceType == 1 and (vram == 0 or shared == 0)) {
-            const pool = @max(vram, shared);
-            if (pool > 0) {
-                const cap_vram: u64 = 8 * 1024 * 1024 * 1024;
-                vram = @min(pool / 2, cap_vram);
-                if (vram == 0) vram = 256 * 1024 * 1024;
-                shared = pool -| vram;
+            // Unified-memory integrated GPUs (Intel Gen9.5/11/Xe/Arc iGPU, AMD APU): synthesize
+            // balanced dedicated/shared split so games never see 0 VRAM or 0 shared RAM.
+            if (props.deviceType == 1 and (vram == 0 or shared == 0)) {
+                const pool = @max(vram, shared);
+                if (pool > 0) {
+                    const cap_vram: u64 = 8 * 1024 * 1024 * 1024;
+                    vram = @min(pool / 2, cap_vram);
+                    if (vram == 0) vram = 256 * 1024 * 1024;
+                    shared = pool -| vram;
+                }
             }
+            if (shared == 0) shared = 4 * 1024 * 1024 * 1024;
+
+            var info = CachedGpuInfo{};
+            const raw_name = std.mem.sliceTo(&props.deviceName, 0);
+            const copy_len = @min(raw_name.len, info.name.len - 1);
+            @memcpy(info.name[0..copy_len], raw_name[0..copy_len]);
+            info.name_len = copy_len;
+            info.vendor_id = props.vendorID;
+            info.device_id = props.deviceID;
+            info.dedicated_vram = vram;
+            info.shared_mem = shared;
+            info.luid_low = @intCast(out_idx + 1);
+            info.luid_high = 0;
+            // VK_PHYSICAL_DEVICE_TYPE_CPU == 4 -> DXGI_ADAPTER_FLAG_SOFTWARE (2)
+            info.flags = if (props.deviceType == 4) 2 else 0;
+            info.from_vulkan = true;
+
+            g_gpus[out_idx] = info;
+            scores[out_idx] = vendor_quirks.scorePhysicalDevice(
+                props.vendorID,
+                props.deviceID,
+                props.deviceType,
+                props.apiVersion,
+                vram,
+            );
+            out_idx += 1;
         }
-        if (shared == 0) shared = 4 * 1024 * 1024 * 1024;
-
-        var info = CachedGpuInfo{};
-        const raw_name = std.mem.sliceTo(&props.deviceName, 0);
-        const copy_len = @min(raw_name.len, info.name.len - 1);
-        @memcpy(info.name[0..copy_len], raw_name[0..copy_len]);
-        info.name_len = copy_len;
-        info.vendor_id = props.vendorID;
-        info.device_id = props.deviceID;
-        info.dedicated_vram = vram;
-        info.shared_mem = shared;
-        info.luid_low = @intCast(out_idx + 1);
-        info.luid_high = 0;
-        // VK_PHYSICAL_DEVICE_TYPE_CPU == 4 -> DXGI_ADAPTER_FLAG_SOFTWARE (2)
-        info.flags = if (props.deviceType == 4) 2 else 0;
-        info.from_vulkan = true;
-
-        g_gpus[out_idx] = info;
-        scores[out_idx] = switch (props.deviceType) {
-            2 => 1000, // VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
-            1 => 500, // VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
-            3 => 200, // VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
-            4 => 10, // VK_PHYSICAL_DEVICE_TYPE_CPU
-            else => 100,
-        };
-        out_idx += 1;
     }
     // Sort descending so Adapter 0 is always the primary discrete GPU ahead of iGPUs and llvmpipe.
     var si: usize = 1;
@@ -511,6 +508,34 @@ const DxgiSwapChainDescPrefix = extern struct {
     output_window: usize,
 };
 
+pub const PhysDevScoreCandidate = struct {
+    vendor_id: u32,
+    device_id: u32,
+    device_type: u32,
+    api_version: u32,
+    vram_bytes: u64,
+};
+
+pub fn selectBestPhysicalDeviceIndex(candidates: []const PhysDevScoreCandidate) ?usize {
+    if (candidates.len == 0) return null;
+    var best_idx: usize = 0;
+    var best_score: u32 = 0;
+    for (candidates, 0..) |c, i| {
+        const s = vendor_quirks.scorePhysicalDevice(
+            c.vendor_id,
+            c.device_id,
+            c.device_type,
+            c.api_version,
+            c.vram_bytes,
+        );
+        if (i == 0 or s > best_score) {
+            best_score = s;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
 fn initD3D11VulkanBackend(hwnd: usize, width: u32, height: u32) void {
     if (g_d3d11_vk.initialized and g_d3d11_vk.live_gpu) return;
     g_d3d11_vk.initialized = true;
@@ -546,10 +571,38 @@ fn initD3D11VulkanBackend(hwnd: usize, width: u32, height: u32) void {
         if (vk_thunks.thunkVkCreateInstance(&inst_ci0, null, &inst) != VK_SUCCESS or inst == null) return;
     }
 
-    var pd_cnt: u32 = 1;
-    var pds: [1]?*anyopaque = .{null};
-    if (vk_thunks.thunkVkEnumeratePhysicalDevices(inst, &pd_cnt, &pds) < 0 or pd_cnt == 0 or pds[0] == null) return;
-    const pd = pds[0].?;
+    var pd_cnt: u32 = 16;
+    var pds: [16]?*anyopaque = @splat(null);
+    if (vk_thunks.thunkVkEnumeratePhysicalDevices(inst, &pd_cnt, &pds) < 0 or pd_cnt == 0) return;
+    const count: usize = @min(@as(usize, pd_cnt), pds.len);
+    var candidates: [16]PhysDevScoreCandidate = undefined;
+    var valid_pds: [16]*anyopaque = undefined;
+    var valid_count: usize = 0;
+    for (0..count) |i| {
+        const cand_pd = pds[i] orelse continue;
+        var props = std.mem.zeroes(VkPhysicalDeviceProperties);
+        var mem = std.mem.zeroes(VkPhysicalDeviceMemoryProperties);
+        vk_thunks.thunkVkGetPhysicalDeviceProperties(cand_pd, &props);
+        vk_thunks.thunkVkGetPhysicalDeviceMemoryProperties(cand_pd, &mem);
+        var vram: u64 = 0;
+        const heap_n = @min(mem.memoryHeapCount, 16);
+        for (0..heap_n) |h| {
+            if ((mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                vram +|= mem.memoryHeaps[h].size;
+            }
+        }
+        valid_pds[valid_count] = cand_pd;
+        candidates[valid_count] = .{
+            .vendor_id = props.vendorID,
+            .device_id = props.deviceID,
+            .device_type = props.deviceType,
+            .api_version = props.apiVersion,
+            .vram_bytes = vram,
+        };
+        valid_count += 1;
+    }
+    const best_idx = selectBestPhysicalDeviceIndex(candidates[0..valid_count]) orelse return;
+    const pd = valid_pds[best_idx];
 
     const VkDevQueueCi = extern struct {
         sType: u32 = 2,
@@ -2031,6 +2084,23 @@ test "DXGI-over-Vulkan adapter query and COM GetDesc1" {
 
     var missing: ?*anyopaque = null;
     try std.testing.expectEqual(DXGI_ERROR_NOT_FOUND, fac.lpVtbl.EnumAdapters1(fac_ptr.?, 99, &missing));
+}
+
+test "DXGI physical device scorer selects discrete supported GPU over iGPU and llvmpipe" {
+    const vk13: u32 = (1 << 22) | (3 << 12);
+    const hybrid_list = [_]PhysDevScoreCandidate{
+        .{ .vendor_id = 0x10005, .device_id = 0, .device_type = 4, .api_version = vk13, .vram_bytes = 0 }, // llvmpipe at index 0
+        .{ .vendor_id = 0x8086, .device_id = 0x3E92, .device_type = 1, .api_version = vk13, .vram_bytes = 0 }, // Intel Gen9.5 iGPU at index 1
+        .{ .vendor_id = 0x10DE, .device_id = 0x1C03, .device_type = 2, .api_version = vk13, .vram_bytes = 6 * 1024 * 1024 * 1024 }, // GTX 1060 discrete at index 2
+    };
+    try std.testing.expectEqual(@as(?usize, 2), selectBestPhysicalDeviceIndex(&hybrid_list));
+
+    const igpu_vs_cpu = [_]PhysDevScoreCandidate{
+        .{ .vendor_id = 0x10005, .device_id = 0, .device_type = 4, .api_version = vk13, .vram_bytes = 0 },
+        .{ .vendor_id = 0x8086, .device_id = 0x8A52, .device_type = 1, .api_version = vk13, .vram_bytes = 0 }, // Intel Gen11 iGPU
+    };
+    try std.testing.expectEqual(@as(?usize, 1), selectBestPhysicalDeviceIndex(&igpu_vs_cpu));
+    try std.testing.expectEqual(@as(?usize, null), selectBestPhysicalDeviceIndex(&.{}));
 }
 
 test "D3D11CreateDevice and COM ID3D11Device/Context vtables" {

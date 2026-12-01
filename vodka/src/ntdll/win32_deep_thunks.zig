@@ -19,6 +19,7 @@ const ucrt_sys_thunks = @import("ucrt_sys_thunks.zig");
 const dll_domain = @import("dll_domain.zig");
 const seh = @import("seh.zig");
 const teb = @import("teb.zig");
+const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -1035,7 +1036,7 @@ pub fn thunkWinHttpCloseHandle(h: usize) callconv(win64_cc) i32 {
 // Part 4: SystemInfo, Time, UTF-8/UTF-16, FileMapping, and MinGW/UCRT C++ Runtime
 // ============================================================================
 
-const SystemInfo = extern struct {
+pub const SystemInfo = extern struct {
     wProcessorArchitecture: u16,
     wReserved: u16,
     dwPageSize: u32,
@@ -1049,101 +1050,32 @@ const SystemInfo = extern struct {
     wProcessorRevision: u16,
 };
 
-pub const CpuIdFeatures = struct {
-    level: u16 = 6,
-    revision: u16 = 1,
-    leaf1_ecx: u32 = 0,
-    leaf1_edx: u32 = 0,
-    leaf7_ebx: u32 = 0,
-    ext1_edx: u32 = 0,
-};
-
-pub fn parseCpuIdSignature(eax: u32) struct { level: u16, revision: u16 } {
-    const stepping: u16 = @intCast(eax & 0xF);
-    const base_model: u16 = @intCast((eax >> 4) & 0xF);
-    const base_family: u16 = @intCast((eax >> 8) & 0xF);
-    const ext_model: u16 = @intCast((eax >> 16) & 0xF);
-    const ext_family: u16 = @intCast((eax >> 20) & 0xFF);
-    const family: u16 = if (base_family == 0xF) base_family + ext_family else base_family;
-    const model: u16 = if (base_family == 6 or base_family == 0xF) (ext_model << 4) | base_model else base_model;
-    return .{
-        .level = if (family != 0) family else 6,
-        .revision = (model << 8) | stepping,
-    };
-}
-
-fn cpuidRaw(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
-    if (builtin.cpu.arch != .x86_64) return .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
-    var eax: u32 = undefined;
-    var ebx: u32 = undefined;
-    var ecx: u32 = undefined;
-    var edx: u32 = undefined;
-    asm volatile ("cpuid"
-        : [eax] "={eax}" (eax),
-          [ebx] "={ebx}" (ebx),
-          [ecx] "={ecx}" (ecx),
-          [edx] "={edx}" (edx),
-        : [in_eax] "{eax}" (leaf),
-          [in_ecx] "{ecx}" (subleaf),
-    );
-    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
-}
-
-var g_cpu_probed: bool = false;
-var g_cpu_info: CpuIdFeatures = .{};
-
-pub fn probeHostCpuInfo() CpuIdFeatures {
-    if (g_cpu_probed) return g_cpu_info;
-    g_cpu_probed = true;
-    if (builtin.cpu.arch == .x86_64) {
-        const l0 = cpuidRaw(0, 0);
-        const l1 = cpuidRaw(1, 0);
-        const sig = parseCpuIdSignature(l1.eax);
-        var l7_ebx: u32 = 0;
-        if (l0.eax >= 7) {
-            l7_ebx = cpuidRaw(7, 0).ebx;
-        }
-        const le0 = cpuidRaw(0x80000000, 0);
-        var ext1_edx: u32 = 0;
-        if (le0.eax >= 0x80000001) {
-            ext1_edx = cpuidRaw(0x80000001, 0).edx;
-        }
-        g_cpu_info = .{
-            .level = sig.level,
-            .revision = sig.revision,
-            .leaf1_ecx = l1.ecx,
-            .leaf1_edx = l1.edx,
-            .leaf7_ebx = l7_ebx,
-            .ext1_edx = ext1_edx,
-        };
-    }
-    return g_cpu_info;
-}
+pub const CpuIdFeatures = cpu_topology.CpuIdFeatures;
+pub const parseCpuIdSignature = cpu_topology.parseCpuIdSignature;
+pub const probeHostCpuInfo = cpu_topology.probeHostCpuInfo;
 
 pub fn evalProcessorFeature(cpu: CpuIdFeatures, feature: u32) i32 {
-    return switch (feature) {
-        6 => if ((cpu.leaf1_edx & (1 << 25)) != 0) 1 else 0, // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
-        10 => if ((cpu.leaf1_edx & (1 << 26)) != 0) 1 else 0, // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
-        12 => 1, // PF_NX_ENABLED (always enabled on 64-bit Linux)
-        13 => if ((cpu.leaf1_ecx & (1 << 0)) != 0) 1 else 0, // PF_SSE3_INSTRUCTIONS_AVAILABLE
-        14 => if ((cpu.leaf1_ecx & (1 << 13)) != 0) 1 else 0, // PF_COMPARE_EXCHANGE128 (CMPXCHG16B)
-        17 => if ((cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_XSAVE_ENABLED (OSXSAVE)
-        23 => 1, // PF_FASTFAIL_AVAILABLE
-        32 => if ((cpu.ext1_edx & (1 << 27)) != 0) 1 else 0, // PF_RDTSCP_INSTRUCTION_AVAILABLE
-        36 => if ((cpu.leaf1_ecx & (1 << 9)) != 0) 1 else 0, // PF_SSSE3_INSTRUCTIONS_AVAILABLE
-        37 => if ((cpu.leaf1_ecx & (1 << 19)) != 0) 1 else 0, // PF_SSE4_1_INSTRUCTIONS_AVAILABLE
-        38 => if ((cpu.leaf1_ecx & (1 << 20)) != 0) 1 else 0, // PF_SSE4_2_INSTRUCTIONS_AVAILABLE
-        39 => if ((cpu.leaf1_ecx & (1 << 28)) != 0 and (cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_AVX_INSTRUCTIONS_AVAILABLE
-        40 => if ((cpu.leaf7_ebx & (1 << 5)) != 0 and (cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_AVX2_INSTRUCTIONS_AVAILABLE
-        41 => if ((cpu.leaf7_ebx & (1 << 16)) != 0 and (cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_AVX512F_INSTRUCTIONS_AVAILABLE
-        else => 0,
-    };
+    // Checking CPUID for AVX without checking XGETBV(0) is like checking if a horse has legs without checking if the horse is currently glued to the ceiling—always verify XCR0 or enjoy an instant SIGILL.
+    return cpu_topology.evalProcessorFeature(cpu, feature);
+}
+
+pub fn thunkGetEnabledXStateFeatures() callconv(win64_cc) u64 {
+    return cpu_topology.getEnabledXStateFeatures(probeHostCpuInfo());
 }
 
 pub fn thunkGetSystemInfo(si: ?*SystemInfo) callconv(win64_cc) void {
     const s = si orelse return;
-    const ncpu_raw = sysconf(84); // _SC_NPROCESSORS_ONLN
-    const ncpu: u32 = if (ncpu_raw > 0) @intCast(@min(ncpu_raw, 64)) else 4;
+    const topo = cpu_topology.getHostTopology();
+    const ncpu: u32 = if (topo.logical_count > 0) topo.logical_count else blk: {
+        const ncpu_raw = sysconf(84); // _SC_NPROCESSORS_ONLN
+        break :blk if (ncpu_raw > 0) @intCast(@min(ncpu_raw, 64)) else 4;
+    };
+    const mask: usize = if (topo.all_online_mask != 0)
+        @truncate(topo.all_online_mask)
+    else if (ncpu >= 64)
+        std.math.maxInt(usize)
+    else
+        (@as(usize, 1) << @intCast(ncpu)) - 1;
     const cpu = probeHostCpuInfo();
     s.* = .{
         .wProcessorArchitecture = 9, // PROCESSOR_ARCHITECTURE_AMD64
@@ -1151,7 +1083,7 @@ pub fn thunkGetSystemInfo(si: ?*SystemInfo) callconv(win64_cc) void {
         .dwPageSize = 4096,
         .lpMinimumApplicationAddress = 0x10000,
         .lpMaximumApplicationAddress = 0x7FFFFFFEFFFF,
-        .dwActiveProcessorMask = if (ncpu >= 64) std.math.maxInt(usize) else (@as(usize, 1) << @intCast(ncpu)) - 1,
+        .dwActiveProcessorMask = mask,
         .dwNumberOfProcessors = ncpu,
         .dwProcessorType = 8664,
         .dwAllocationGranularity = 65536,
@@ -1921,6 +1853,7 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         .{ "GetSystemTimeAsFileTime", @intFromPtr(&thunkGetSystemTimeAsFileTime) },
         .{ "GetSystemTimePreciseAsFileTime", @intFromPtr(&thunkGetSystemTimeAsFileTime) },
         .{ "IsProcessorFeaturePresent", @intFromPtr(&thunkIsProcessorFeaturePresent) },
+        .{ "GetEnabledXStateFeatures", @intFromPtr(&thunkGetEnabledXStateFeatures) },
         .{ "EncodePointer", @intFromPtr(&thunkEncodePointer) },
         .{ "DecodePointer", @intFromPtr(&thunkEncodePointer) },
         .{ "OutputDebugStringA", @intFromPtr(&thunkOutputDebugStringA) },

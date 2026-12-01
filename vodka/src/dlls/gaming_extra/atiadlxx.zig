@@ -265,10 +265,22 @@ pub export fn ADL2_Overdrive_Caps(_: ?*anyopaque, adapter_idx: i32, out_sup: ?*i
     return core.ADL_OK;
 }
 
+pub export fn ADL_Overdrive5_Temperature_Get(adapter_idx: i32, thermal_ctrl_idx: i32, out_temp: ?*core.ADLTemperature) callconv(.c) i32 {
+    if (adapter_idx != 0 or thermal_ctrl_idx != 0) return core.ADL_ERR_INVALID_ADL_IDX;
+    const p = out_temp orelse return core.ADL_ERR_NULL_POINTER;
+    p.iSize = @sizeOf(core.ADLTemperature);
+    p.iTemperature = core.readGpuTempMillidegC();
+    return core.ADL_OK;
+}
+
+pub export fn ADL2_Overdrive5_Temperature_Get(_: ?*anyopaque, adapter_idx: i32, thermal_ctrl_idx: i32, out_temp: ?*core.ADLTemperature) callconv(.c) i32 {
+    return ADL_Overdrive5_Temperature_Get(adapter_idx, thermal_ctrl_idx, out_temp);
+}
+
 pub export fn ADL2_OverdriveN_Temperature_Get(_: ?*anyopaque, adapter_idx: i32, _: i32, out_temp: ?*i32) callconv(.c) i32 {
     if (adapter_idx != 0) return core.ADL_ERR_INVALID_ADL_IDX;
     const p = out_temp orelse return core.ADL_ERR_NULL_POINTER;
-    p.* = 58000; // 58.0 C in millidegrees
+    p.* = core.readGpuTempMillidegC();
     return core.ADL_OK;
 }
 
@@ -301,6 +313,10 @@ test "atiadlxx ADL1 and ADL2 adapter enumeration and info" {
     try std.testing.expect(ctx2 != null);
     var temp: i32 = 0;
     try std.testing.expectEqual(core.ADL_OK, ADL2_OverdriveN_Temperature_Get(ctx2, 0, 1, &temp));
-    try std.testing.expectEqual(@as(i32, 58000), temp);
+    try std.testing.expect(temp >= -40_000 and temp <= 150_000);
+    var od5_temp: core.ADLTemperature = .{};
+    try std.testing.expectEqual(core.ADL_OK, ADL_Overdrive5_Temperature_Get(0, 0, &od5_temp));
+    try std.testing.expectEqual(@as(i32, @sizeOf(core.ADLTemperature)), od5_temp.iSize);
+    try std.testing.expect(od5_temp.iTemperature >= -40_000 and od5_temp.iTemperature <= 150_000);
     try std.testing.expectEqual(core.ADL_OK, ADL2_Main_Control_Destroy(ctx2));
 }

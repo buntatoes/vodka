@@ -260,7 +260,9 @@ fn rcReleaseBuffer(_: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc
         const bytes = @min(@as(usize, num_frames) * frame_bytes, g_stream.ring.len);
         @memset(g_stream.ring[0..bytes], 0);
     }
-    if (num_frames > 0 and g_stream.alsa_pcm != null and g_alsa_writei != null) {
+    if (num_frames > 0 and g_stream.alsa_pcm != null and g_alsa_writei != null and
+        !g_stream.stopping.load(.acquire) and !os_thunks.isShuttingDown())
+    {
         const rc = g_alsa_writei.?(g_stream.alsa_pcm, &g_stream.ring[0], num_frames);
         if (rc == -32) { // -EPIPE underrun
             if (g_alsa_prepare) |prep| _ = prep(g_stream.alsa_pcm);

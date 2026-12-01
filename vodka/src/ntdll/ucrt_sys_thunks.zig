@@ -13,6 +13,7 @@ const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
+const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 const linux = std.os.linux;
@@ -3979,6 +3980,9 @@ pub fn thunkFlushProcessWriteBuffers() callconv(win64_cc) void {
 }
 
 pub fn thunkGetCurrentProcessorNumber() callconv(win64_cc) u32 {
+    if (builtin.os.tag == .linux) {
+        return cpu_topology.getCurrentCpuLinux();
+    }
     const cpu = sched_getcpu();
     return if (cpu >= 0) @intCast(cpu) else 0;
 }

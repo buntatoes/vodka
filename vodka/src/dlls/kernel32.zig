@@ -149,6 +149,146 @@ pub export fn WideCharToMultiByte(
     return r;
 }
 
+const CpuIdRegs = struct { eax: u32 = 0, ebx: u32 = 0, ecx: u32 = 0, edx: u32 = 0 };
+
+fn peCpuid(leaf: u32, subleaf: u32) CpuIdRegs {
+    if (builtin.cpu.arch == .x86_64) {
+        var eax: u32 = undefined;
+        var ebx: u32 = undefined;
+        var ecx: u32 = undefined;
+        var edx: u32 = undefined;
+        asm volatile ("cpuid"
+            : [eax] "={eax}" (eax),
+              [ebx] "={ebx}" (ebx),
+              [ecx] "={ecx}" (ecx),
+              [edx] "={edx}" (edx),
+            : [in_eax] "{eax}" (leaf),
+              [in_ecx] "{ecx}" (subleaf),
+        );
+        return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+    } else if (builtin.cpu.arch == .x86) {
+        var eax: u32 = undefined;
+        var ebx: u32 = undefined;
+        var ecx: u32 = undefined;
+        var edx: u32 = undefined;
+        asm volatile (
+            \\xchgl %%ebx, %[ebx_out]
+            \\cpuid
+            \\xchgl %%ebx, %[ebx_out]
+            : [eax] "={eax}" (eax),
+              [ebx_out] "=r" (ebx),
+              [ecx] "={ecx}" (ecx),
+              [edx] "={edx}" (edx),
+            : [in_eax] "{eax}" (leaf),
+              [in_ecx] "{ecx}" (subleaf),
+        );
+        return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+    }
+    return .{};
+}
+
+fn peXgetbv0() u64 {
+    if (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) {
+        var lo: u32 = undefined;
+        var hi: u32 = undefined;
+        asm volatile ("xgetbv"
+            : [lo] "={eax}" (lo),
+              [hi] "={edx}" (hi),
+            : [xcr] "{ecx}" (@as(u32, 0)),
+        );
+        return (@as(u64, hi) << 32) | @as(u64, lo);
+    }
+    return 0;
+}
+
+const PeCpuProbe = struct {
+    level: WORD = 6,
+    revision: WORD = 0,
+    num_cpus: DWORD = 1,
+    active_mask: usize = 1,
+    leaf1_ecx: u32 = 0,
+    leaf1_edx: u32 = 0,
+    leaf7_ebx: u32 = 0,
+    ext1_edx: u32 = 0,
+    xcr0: u64 = 0,
+};
+
+fn probePeCpu() PeCpuProbe {
+    var out = PeCpuProbe{};
+    const max_cpus: u32 = if (@sizeOf(usize) == 8) 64 else 32;
+
+    if (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) {
+        const l0 = peCpuid(0, 0);
+        const l1 = peCpuid(1, 0);
+        out.leaf1_ecx = l1.ecx;
+        out.leaf1_edx = l1.edx;
+
+        const stepping: WORD = @intCast(l1.eax & 0xF);
+        const base_model: WORD = @intCast((l1.eax >> 4) & 0xF);
+        const base_family: WORD = @intCast((l1.eax >> 8) & 0xF);
+        const ext_model: WORD = @intCast((l1.eax >> 16) & 0xF);
+        const ext_family: WORD = @intCast((l1.eax >> 20) & 0xFF);
+        const family: WORD = if (base_family == 0xF) base_family + ext_family else base_family;
+        const model: WORD = if (base_family == 6 or base_family == 0xF) (ext_model << 4) | base_model else base_model;
+        out.level = if (family != 0) family else 6;
+        out.revision = (model << 8) | stepping;
+
+        if (l0.eax >= 7) {
+            out.leaf7_ebx = peCpuid(7, 0).ebx;
+        }
+        const le0 = peCpuid(0x80000000, 0);
+        if (le0.eax >= 0x80000001) {
+            out.ext1_edx = peCpuid(0x80000001, 0).edx;
+        }
+        if ((l1.ecx & (1 << 27)) != 0) {
+            out.xcr0 = peXgetbv0();
+        }
+
+        // Determine logical CPU count from CPUID extended topology leaves (0x1F / 0x0B / 0x80000008 / 0x01).
+        var logical_cnt: u32 = 0;
+        if (l0.eax >= 0x1F) {
+            const t1 = peCpuid(0x1F, 1);
+            if ((t1.ebx & 0xFFFF) != 0) logical_cnt = t1.ebx & 0xFFFF;
+        }
+        if (logical_cnt == 0 and l0.eax >= 0x0B) {
+            const t1 = peCpuid(0x0B, 1);
+            if ((t1.ebx & 0xFFFF) != 0) logical_cnt = t1.ebx & 0xFFFF;
+        }
+        if (logical_cnt == 0 and le0.eax >= 0x80000008) {
+            const amd_cnt = (peCpuid(0x80000008, 0).ecx & 0xFF) + 1;
+            if (amd_cnt > 0) logical_cnt = amd_cnt;
+        }
+        if (logical_cnt == 0 and (l1.edx & (1 << 28)) != 0) {
+            logical_cnt = (l1.ebx >> 16) & 0xFF;
+        }
+        if (logical_cnt == 0) logical_cnt = 1;
+        const clamped = @min(logical_cnt, max_cpus);
+        out.num_cpus = clamped;
+        out.active_mask = if (clamped >= max_cpus) std.math.maxInt(usize) else (@as(usize, 1) << @intCast(clamped)) - 1;
+    } else {
+        out.level = 8; // ARMv8
+        out.revision = 0;
+        out.num_cpus = 4;
+        out.active_mask = 0xF;
+    }
+
+    // On host Linux tests, prefer exact OS-online affinity mask.
+    if (builtin.os.tag == .linux) {
+        var set: [16]u64 = @splat(0);
+        const rc = std.os.linux.syscall3(.sched_getaffinity, 0, @sizeOf(@TypeOf(set)), @intFromPtr(&set));
+        if (std.os.linux.errno(rc) == .SUCCESS and set[0] != 0) {
+            const mask: usize = @truncate(set[0]);
+            const cnt: u32 = @popCount(mask);
+            if (cnt > 0) {
+                out.num_cpus = cnt;
+                out.active_mask = mask;
+            }
+        }
+    }
+
+    return out;
+}
+
 pub export fn GetSystemInfo(info: *SystemInfo) callconv(win_cc) void {
     const arch_id: WORD = switch (builtin.cpu.arch) {
         .x86_64 => PROCESSOR_ARCHITECTURE_AMD64,
@@ -157,18 +297,19 @@ pub export fn GetSystemInfo(info: *SystemInfo) callconv(win_cc) void {
         else => PROCESSOR_ARCHITECTURE_AMD64,
     };
     const max_addr: usize = if (@sizeOf(usize) == 8) 0x00007ffffffeffff else 0x7ffeffff;
+    const cpu = probePeCpu();
     info.* = .{
         .wProcessorArchitecture = arch_id,
         .wReserved = 0,
         .dwPageSize = 4096,
         .lpMinimumApplicationAddress = @ptrFromInt(0x10000),
         .lpMaximumApplicationAddress = @ptrFromInt(max_addr),
-        .dwActiveProcessorMask = 1,
-        .dwNumberOfProcessors = 1,
+        .dwActiveProcessorMask = cpu.active_mask,
+        .dwNumberOfProcessors = cpu.num_cpus,
         .dwProcessorType = if (arch_id == PROCESSOR_ARCHITECTURE_INTEL) 586 else 8664,
         .dwAllocationGranularity = 65536,
-        .wProcessorLevel = 23,
-        .wProcessorRevision = 0,
+        .wProcessorLevel = cpu.level,
+        .wProcessorRevision = cpu.revision,
     };
 }
 
@@ -177,10 +318,50 @@ pub export fn GetNativeSystemInfo(info: *SystemInfo) callconv(win_cc) void {
 }
 
 pub export fn IsProcessorFeaturePresent(feature: DWORD) callconv(win_cc) BOOL {
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .x86) {
+        return switch (feature) {
+            12, 23 => 1,
+            else => 0,
+        };
+    }
+    const cpu = probePeCpu();
+    const osxsave = (cpu.leaf1_ecx & (1 << 27)) != 0;
+    const avx_os = osxsave and (cpu.xcr0 & 0x6) == 0x6;
+    const avx512_os = osxsave and (cpu.xcr0 & 0xE6) == 0xE6;
     return switch (feature) {
-        6, 8, 10, 12, 14 => 1,
+        6 => if ((cpu.leaf1_edx & (1 << 25)) != 0) 1 else 0,
+        8 => if ((cpu.leaf1_edx & (1 << 4)) != 0) 1 else 0,
+        10 => if ((cpu.leaf1_edx & (1 << 26)) != 0) 1 else 0,
+        12 => 1,
+        13 => if ((cpu.leaf1_ecx & (1 << 0)) != 0) 1 else 0,
+        14 => if ((cpu.leaf1_ecx & (1 << 13)) != 0) 1 else 0,
+        17 => if (osxsave) 1 else 0,
+        23 => 1,
+        32 => if ((cpu.ext1_edx & (1 << 27)) != 0) 1 else 0,
+        36 => if ((cpu.leaf1_ecx & (1 << 9)) != 0) 1 else 0,
+        37 => if ((cpu.leaf1_ecx & (1 << 19)) != 0) 1 else 0,
+        38 => if ((cpu.leaf1_ecx & (1 << 20)) != 0) 1 else 0,
+        39 => if ((cpu.leaf1_ecx & (1 << 28)) != 0 and avx_os) 1 else 0,
+        40 => if ((cpu.leaf7_ebx & (1 << 5)) != 0 and avx_os) 1 else 0,
+        41 => if ((cpu.leaf7_ebx & (1 << 16)) != 0 and avx512_os) 1 else 0,
         else => 0,
     };
+}
+
+pub export fn GetEnabledXStateFeatures() callconv(win_cc) u64 {
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .x86) return 0;
+    const cpu = probePeCpu();
+    const osxsave = (cpu.leaf1_ecx & (1 << 27)) != 0;
+    if (osxsave and cpu.xcr0 != 0) {
+        var mask: u64 = cpu.xcr0 & 0x3;
+        if ((cpu.xcr0 & 0x6) == 0x6 and (cpu.leaf1_ecx & (1 << 28)) != 0) mask |= 0x4;
+        if ((cpu.xcr0 & 0xE6) == 0xE6 and (cpu.leaf7_ebx & (1 << 16)) != 0) mask |= 0xE0;
+        return mask;
+    }
+    var base_mask: u64 = 0;
+    if ((cpu.leaf1_edx & (1 << 0)) != 0) base_mask |= 0x1;
+    if ((cpu.leaf1_edx & (1 << 25)) != 0) base_mask |= 0x2;
+    return base_mask;
 }
 
 // ============================================================================
@@ -769,7 +950,13 @@ test "Vodka PE kernel32 GetSystemInfo and processor features" {
     GetSystemInfo(&si);
     try std.testing.expectEqual(@as(DWORD, 4096), si.dwPageSize);
     try std.testing.expectEqual(@as(DWORD, 65536), si.dwAllocationGranularity);
+    try std.testing.expect(si.dwNumberOfProcessors >= 1);
+    try std.testing.expect(si.dwActiveProcessorMask != 0);
+    try std.testing.expect(si.wProcessorLevel >= 6);
     try std.testing.expectEqual(@as(BOOL, 1), IsProcessorFeaturePresent(10));
+    if (builtin.cpu.arch == .x86_64) {
+        try std.testing.expect((GetEnabledXStateFeatures() & 0x3) == 0x3);
+    }
 }
 
 test "Vodka PE kernel32 Heap, Sync, TLS, Time, Env, Version & ComputerName" {

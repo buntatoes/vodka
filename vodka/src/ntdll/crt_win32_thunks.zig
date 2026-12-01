@@ -296,10 +296,12 @@ pub fn thunkCExit() callconv(win64_cc) void {
 
 pub fn thunkCrtExit(code: c_int) callconv(win64_cc) noreturn {
     thunkCExit();
+    os_thunks.runExitCleanup();
     _exit(code & 0xff);
 }
 
 pub fn thunkCrtQuickExit(code: c_int) callconv(win64_cc) noreturn {
+    os_thunks.runExitCleanup();
     _exit(code & 0xff);
 }
 
@@ -307,6 +309,7 @@ pub fn thunkCrtAbort() callconv(win64_cc) noreturn {
     if (std.c.getenv("VODKA_TRACE_THUNK") != null) {
         std.debug.print("vodka-exit3: abort() rip=0x{x}\n", .{@returnAddress()});
     }
+    os_thunks.runExitCleanup();
     _exit(3);
 }
 
@@ -1100,6 +1103,7 @@ pub fn thunkNtWaitForSingleObject(handle: usize, _: u8, timeout_opt: ?*const i64
 
 pub fn thunkNtTerminateProcess(proc_handle: usize, exit_code: i32) callconv(win64_cc) i32 {
     if (proc_handle == 0 or proc_handle == std.math.maxInt(usize)) {
+        os_thunks.runExitCleanup();
         _exit(@intCast(@as(u32, @bitCast(exit_code)) & 0xff));
     }
     _ = proc_thunks.thunkTerminateProcess(proc_handle, @bitCast(exit_code));

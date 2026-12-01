@@ -138,6 +138,21 @@ pub fn dispatchEventMessage(
     return false;
 }
 
+pub fn encodeBindOptionalSyncGlobals(
+    state: *protocol.ClientState,
+    reg_id: wire.ObjectId,
+    b: *wire.MessageBuilder,
+) !void {
+    if (state.findGlobal("wp_linux_drm_syncobj_manager_v1")) |g| {
+        state.drm_syncobj_mgr_id = state.allocId();
+        try protocol.encodeRegistryBind(b, reg_id, g.name, "wp_linux_drm_syncobj_manager_v1", @min(g.version, 1), state.drm_syncobj_mgr_id);
+    }
+    if (state.findGlobal("wp_tearing_control_manager_v1")) |g| {
+        state.tearing_control_mgr_id = state.allocId();
+        try protocol.encodeRegistryBind(b, reg_id, g.name, "wp_tearing_control_manager_v1", @min(g.version, 1), state.tearing_control_mgr_id);
+    }
+}
+
 fn bindCoreGlobals(
     conn: *wire.Connection,
     state: *protocol.ClientState,
@@ -212,6 +227,7 @@ fn bindCoreGlobals(
         state.xdg_output_mgr_id = state.allocId();
         try protocol.encodeRegistryBind(&b, reg_id, g.name, "zxdg_output_manager_v1", @min(g.version, 3), state.xdg_output_mgr_id);
     }
+    try encodeBindOptionalSyncGlobals(state, reg_id, &b);
 
     // Bind every advertised wl_output and pair it with zxdg_output_v1 for exact logical topology.
     for (state.globals.items) |g| {
@@ -468,6 +484,20 @@ pub export fn vodka_wl_set_window_scale_120(win_id: u32, scale_120: u32) callcon
     return 0;
 }
 
+pub export fn vodka_wl_has_explicit_sync() callconv(.c) i32 {
+    if (g_gui.state) |state| {
+        return if (state.drm_syncobj_mgr_id != 0) 1 else 0;
+    }
+    return 0;
+}
+
+pub export fn vodka_wl_has_tearing_control() callconv(.c) i32 {
+    if (g_gui.state) |state| {
+        return if (state.tearing_control_mgr_id != 0) 1 else 0;
+    }
+    return 0;
+}
+
 pub export fn vodka_wl_destroy_window(win_id: u32) callconv(.c) i32 {
     for (g_gui.windows.items, 0..) |*win, idx| {
         if (win.id == win_id) {
@@ -564,4 +594,22 @@ test "GUI bridge event dispatch processes wl_output, zxdg_output_v1, and preferr
     try std.testing.expectEqual(@as(u32, 1600), wins[0].surface.physicalWidth());
     try std.testing.expectEqual(@as(u32, 900), wins[0].surface.physicalHeight());
     try std.testing.expect(out_b.buf.items.len > 0);
+}
+
+test "GUI bridge binds wp_linux_drm_syncobj_manager_v1 and wp_tearing_control_manager_v1 globals" {
+    const allocator = std.testing.allocator;
+    var state = protocol.ClientState.init(allocator);
+    defer state.deinit();
+
+    try state.recordGlobal(11, "wp_linux_drm_syncobj_manager_v1", 1);
+    try state.recordGlobal(12, "wp_tearing_control_manager_v1", 1);
+
+    var b = wire.MessageBuilder.init(allocator);
+    defer b.deinit();
+    const reg_id = state.allocId();
+    try encodeBindOptionalSyncGlobals(&state, reg_id, &b);
+
+    try std.testing.expect(state.drm_syncobj_mgr_id != 0);
+    try std.testing.expect(state.tearing_control_mgr_id != 0);
+    try std.testing.expect(b.buf.items.len > 0);
 }

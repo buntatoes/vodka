@@ -2,10 +2,19 @@
 // Copyright (c) 2026 buntatoes
 
 const std = @import("std");
+const builtin = @import("builtin");
 const dll_manifest = @import("vodka/build/dll_manifest.zig");
 
 pub fn build(b: *std.Build) void {
-    const default_target = b.standardTargetOptions(.{});
+    const default_query: std.Target.Query = if (builtin.cpu.arch == .x86_64)
+        .{ .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }
+    else
+        .{};
+    const default_target = b.standardTargetOptions(.{ .default_target = default_query });
+    const x86_64_cpu_model: std.Target.Query.CpuModel = if (default_target.result.cpu.arch == .x86_64 and default_target.query.cpu_model != .determined_by_arch_os)
+        default_target.query.cpu_model
+    else
+        .{ .explicit = &std.Target.x86.cpu.x86_64_v2 };
     const optimize = b.standardOptimizeOption(.{});
     const glibc_compat = b.option(bool, "glibc-compat", "Target glibc 2.31 for broad SteamRT/Linux compatibility") orelse false;
     const multi_arch = b.option(bool, "multi-arch", "Cross-compile loader and preloader for x86_64, i386, and aarch64") orelse true;
@@ -29,10 +38,10 @@ pub fn build(b: *std.Build) void {
 
     // 2. vodka-preloader & vodka64-preloader (host) — Freestanding zero-libc Zig + asm preloaders
     if (default_target.result.os.tag == .linux) {
-        const host_preloader = addVodkaPreloader(b, "vodka-preloader", default_target.result.cpu.arch, optimize);
+        const host_preloader = addVodkaPreloader(b, "vodka-preloader", default_target.result.cpu.arch, x86_64_cpu_model, optimize);
         b.installArtifact(host_preloader);
 
-        const host_preloader64 = addVodkaPreloader(b, "vodka64-preloader", .x86_64, optimize);
+        const host_preloader64 = addVodkaPreloader(b, "vodka64-preloader", .x86_64, x86_64_cpu_model, optimize);
         b.installArtifact(host_preloader64);
     }
 
@@ -58,6 +67,7 @@ pub fn build(b: *std.Build) void {
         for (arches) |spec| {
             const arch_gnu = b.resolveTargetQuery(.{
                 .cpu_arch = spec.arch,
+                .cpu_model = if (spec.arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
                 .os_tag = .linux,
                 .abi = .gnu,
                 .glibc_version = if (glibc_compat) .{ .major = 2, .minor = 31, .patch = 0 } else null,
@@ -70,7 +80,7 @@ pub fn build(b: *std.Build) void {
             );
             b.getInstallStep().dependOn(&install_loader.step);
 
-            const preloader_exe = addVodkaPreloader(b, b.fmt("vodka-preloader-{s}", .{spec.dir}), spec.arch, optimize);
+            const preloader_exe = addVodkaPreloader(b, b.fmt("vodka-preloader-{s}", .{spec.dir}), spec.arch, x86_64_cpu_model, optimize);
             const install_preloader = b.addInstallFileWithDir(
                 preloader_exe.getEmittedBin(),
                 .{ .custom = b.fmt("lib/vodka/{s}", .{spec.dir}) },
@@ -82,6 +92,7 @@ pub fn build(b: *std.Build) void {
             const loader64_arch: std.Target.Cpu.Arch = if (spec.arch == .aarch64) .aarch64 else .x86_64;
             const loader64_gnu = b.resolveTargetQuery(.{
                 .cpu_arch = loader64_arch,
+                .cpu_model = if (loader64_arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
                 .os_tag = .linux,
                 .abi = .gnu,
                 .glibc_version = if (glibc_compat) .{ .major = 2, .minor = 31, .patch = 0 } else null,
@@ -94,7 +105,7 @@ pub fn build(b: *std.Build) void {
             );
             b.getInstallStep().dependOn(&install_loader64.step);
 
-            const preloader64_exe = addVodkaPreloader(b, b.fmt("vodka64-preloader-{s}", .{spec.dir}), loader64_arch, optimize);
+            const preloader64_exe = addVodkaPreloader(b, b.fmt("vodka64-preloader-{s}", .{spec.dir}), loader64_arch, x86_64_cpu_model, optimize);
             const install_preloader64 = b.addInstallFileWithDir(
                 preloader64_exe.getEmittedBin(),
                 .{ .custom = b.fmt("lib/vodka/{s}", .{spec.dir}) },
@@ -288,6 +299,7 @@ pub fn build(b: *std.Build) void {
         for (win_arches) |wa| {
             const win_target = b.resolveTargetQuery(.{
                 .cpu_arch = wa.arch,
+                .cpu_model = if (wa.arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
                 .os_tag = .windows,
                 .abi = .gnu,
             });
@@ -310,6 +322,8 @@ pub fn build(b: *std.Build) void {
                 if (std.mem.startsWith(u8, ds.name, "xaudio2_")) {
                     dll_mod.linkSystemLibrary("kernel32", .{});
                     dll_mod.linkSystemLibrary("ole32", .{});
+                } else if (std.mem.eql(u8, ds.name, "nvapi64") or std.mem.eql(u8, ds.name, "nvapi")) {
+                    dll_mod.linkSystemLibrary("kernel32", .{});
                 }
                 const dll_lib = b.addLibrary(.{
                     .name = ds.name,
@@ -329,6 +343,7 @@ pub fn build(b: *std.Build) void {
         // Cross-compiled Windows PE64 verification executables (smoke, multi-DLL, OS layer, Wayland GUI).
         const win64_target = b.resolveTargetQuery(.{
             .cpu_arch = .x86_64,
+            .cpu_model = x86_64_cpu_model,
             .os_tag = .windows,
             .abi = .gnu,
         });
@@ -759,6 +774,13 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     })).step);
 
+    const cpu_topology_test_mod = b.createModule(.{
+        .root_source_file = b.path("vodka/src/ntdll/cpu_topology.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu_topology_test_mod })).step);
+
     const host_dll_common_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/dlls/common/root.zig"),
         .target = host_target,
@@ -873,6 +895,9 @@ fn resolveGnuTarget(
     if (glibc_compat and default_target.result.os.tag == .linux) {
         return b.resolveTargetQuery(.{
             .cpu_arch = default_target.result.cpu.arch,
+            .cpu_model = default_target.query.cpu_model,
+            .cpu_features_add = default_target.query.cpu_features_add,
+            .cpu_features_sub = default_target.query.cpu_features_sub,
             .os_tag = .linux,
             .abi = .gnu,
             .glibc_version = .{ .major = 2, .minor = 31, .patch = 0 },
@@ -933,10 +958,12 @@ fn addVodkaPreloader(
     b: *std.Build,
     name: []const u8,
     arch: std.Target.Cpu.Arch,
+    x86_64_cpu_model: std.Target.Query.CpuModel,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const freestanding_target = b.resolveTargetQuery(.{
         .cpu_arch = arch,
+        .cpu_model = if (arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
         .os_tag = .linux,
         .abi = .none,
     });
