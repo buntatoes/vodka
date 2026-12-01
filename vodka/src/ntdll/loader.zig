@@ -22,11 +22,13 @@ const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
 const dxgi_crt_thunks = @import("dxgi_crt_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const win32_deep_thunks = @import("win32_deep_thunks.zig");
-pub const unity_core_thunks = @import("unity_core_thunks.zig");
-pub const unity_gui_io_thunks = @import("unity_gui_io_thunks.zig");
-pub const ue5_thunks = @import("ue5_thunks.zig");
-pub const ue4_win32_thunks = @import("ue4_win32_thunks.zig");
-pub const sdl_crt_thunks = @import("sdl_crt_thunks.zig");
+pub const win32_base_thunks = @import("win32_base_thunks.zig");
+pub const win32_user_io_thunks = @import("win32_user_io_thunks.zig");
+pub const ucrt_sys_thunks = @import("ucrt_sys_thunks.zig");
+pub const msvcp_win32_thunks = @import("msvcp_win32_thunks.zig");
+pub const win32_legacy_crt_thunks = @import("win32_legacy_crt_thunks.zig");
+pub const dll_domain = @import("dll_domain.zig");
+pub const dll_dispatch = @import("dll_dispatch.zig");
 const seh = @import("seh.zig");
 const unix_bridge = @import("unix_bridge.zig");
 const steam_bridge = @import("steam_bridge.zig");
@@ -317,6 +319,9 @@ const BUILTIN_SYS_DLLS = [_][]const u8{
     "wintrust",         "uxtheme",      "cfgmgr32",       "dsound",
     "xinput1_3",        "xinput1_4",    "xinput9_1_0",    "opengl32",
     "normaliz",         "mswsock",      "psapi",          "rpcrt4",
+    "sechost",          "win32u",       "gdi32full",      "avrt",
+    "ktmw32",           "msi",          "wldap32",        "dnsapi",
+    "mmdevapi",         "propsys",      "bcryptprimitives", "sspicli",
 };
 
 fn traceLoadEnabled() bool {
@@ -680,6 +685,10 @@ fn thunkSizeofResource(_: usize, h_res_info: usize) callconv(win64_cc) u32 {
     return g_res_handles[h_res_info - RES_HANDLE_BASE].size;
 }
 
+pub fn resolveKernelLoaderThunk(func_name: []const u8) ?usize {
+    return resolveLoaderThunk(func_name);
+}
+
 fn resolveLoaderThunk(func_name: []const u8) ?usize {
     if (std.mem.eql(u8, func_name, "LoadLibraryA")) return @intFromPtr(&thunkLoadLibraryA);
     if (std.mem.eql(u8, func_name, "LoadLibraryW")) return @intFromPtr(&thunkLoadLibraryW);
@@ -880,83 +889,15 @@ pub const ModuleLoader = struct {
         return null;
     }
 
-    fn resolveBuiltinThunk(func_name: []const u8) ?usize {
-        if (resolveLoaderThunk(func_name)) |addr| return addr;
-        if (reg_thunks.resolveRegThunk(func_name)) |addr| return addr;
-        if (vk_thunks.resolveVkThunk(func_name)) |addr| return addr;
-        if (gl_thunks.resolveGlThunk(func_name)) |addr| return addr;
-        if (net_input_thunks.resolveNetInputThunk(func_name)) |addr| return addr;
-        if (desktop_thunks.resolveDesktopThunk(func_name)) |addr| return addr;
-        if (audio_thunks.resolveAudioThunk(func_name)) |addr| return addr;
-        if (kernel_rpc_thunks.resolveKernelRpcThunk(func_name)) |addr| return addr;
-        if (unity_core_thunks.resolve(func_name)) |addr| return addr;
-        if (unity_gui_io_thunks.resolve(func_name)) |addr| return addr;
-        if (proc_thunks.resolveProcThunk(func_name)) |addr| return addr;
-        if (g_gui_resolver) |r| {
-            if (r(func_name)) |addr| return addr;
-        }
-        if (dxgi_crt_thunks.resolveDxgiCrtThunk(func_name)) |addr| return addr;
-        if (seh.resolveSehThunk(func_name)) |addr| return addr;
-        if (win32_deep_thunks.resolveDeepWin32Thunk(func_name)) |addr| return addr;
-        if (crt_win32_thunks.resolveCrtWin32Thunk(func_name)) |addr| return addr;
-        if (os_thunks.resolveOsThunk(func_name)) |addr| return addr;
-        if (unix_bridge.resolveUnixBridgeThunk(func_name)) |addr| return addr;
-        if (ue5_thunks.resolve(func_name)) |addr| return addr;
-        if (ue4_win32_thunks.resolve(func_name)) |addr| return addr;
-        if (sdl_crt_thunks.resolveSdlCrtThunk(func_name)) |addr| return addr;
-        return null;
-    }
-
-    fn resolveWs2BuiltinOrdinal(ordinal: u16) ?usize {
-        return switch (ordinal) {
-            1 => @intFromPtr(&net_input_thunks.thunkAccept),
-            2 => @intFromPtr(&net_input_thunks.thunkBind),
-            3 => @intFromPtr(&net_input_thunks.thunkClosesocket),
-            4 => @intFromPtr(&net_input_thunks.thunkConnect),
-            5 => @intFromPtr(&net_input_thunks.thunkGetpeername),
-            6 => @intFromPtr(&net_input_thunks.thunkGetsockname),
-            7 => @intFromPtr(&net_input_thunks.thunkGetsockopt),
-            8 => @intFromPtr(&net_input_thunks.thunkHtonl),
-            9 => @intFromPtr(&net_input_thunks.thunkHtons),
-            10 => @intFromPtr(&net_input_thunks.thunkInetAddr),
-            12 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
-            13 => @intFromPtr(&net_input_thunks.thunkListen),
-            14 => @intFromPtr(&net_input_thunks.thunkHtonl),
-            15 => @intFromPtr(&net_input_thunks.thunkHtons),
-            16 => @intFromPtr(&net_input_thunks.thunkRecv),
-            17 => @intFromPtr(&net_input_thunks.thunkRecvfrom),
-            18 => @intFromPtr(&net_input_thunks.thunkSelect),
-            19 => @intFromPtr(&net_input_thunks.thunkSend),
-            20 => @intFromPtr(&net_input_thunks.thunkSendto),
-            21 => @intFromPtr(&net_input_thunks.thunkSetsockopt),
-            22 => @intFromPtr(&net_input_thunks.thunkShutdown),
-            23 => @intFromPtr(&net_input_thunks.thunkSocket),
-            57 => @intFromPtr(&net_input_thunks.thunkGethostname),
-            111 => @intFromPtr(&net_input_thunks.thunkWSAGetLastError),
-            112 => @intFromPtr(&net_input_thunks.thunkWSASetLastError),
-            115 => @intFromPtr(&net_input_thunks.thunkWSAStartup),
-            116 => @intFromPtr(&net_input_thunks.thunkWSACleanup),
-            else => null,
-        };
+    fn resolveBuiltinDllExport(dll_name: []const u8, func_name: []const u8) ?usize {
+        return dll_dispatch.resolveDllExport(dll_name, func_name);
     }
 
     fn resolveBuiltinOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
-        if (unity_core_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
-        if (unity_gui_io_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
-        if (ue5_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
-        if (ue4_win32_thunks.resolveOrdinal(dll_name, ordinal)) |addr| return addr;
         if (g_ordinal_resolver) |r| {
             if (r(dll_name, ordinal)) |addr| return addr;
         }
-        const base = normalizeDllNameForOverride(dll_name);
-        if (asciiEqlIgnoreCase(base, "ws2_32") or asciiEqlIgnoreCase(base, "wsock32")) {
-            if (resolveWs2BuiltinOrdinal(ordinal)) |addr| return addr;
-            return @intFromPtr(&thunkOrdinalStub);
-        }
-        if (asciiEqlIgnoreCase(base, "comctl32")) {
-            return @intFromPtr(&thunkOrdinalStub);
-        }
-        return null;
+        return dll_dispatch.resolveDllOrdinal(dll_name, ordinal, @intFromPtr(&thunkOrdinalStub));
     }
 
     fn resolvePeExportByOrdinal(mapped: []const u8, info: *const pe.PeImageInfo, ordinal: u16) ?pe.ExportResolution {
@@ -1041,27 +982,35 @@ pub const ModuleLoader = struct {
     }
 
     pub fn getProcAddress(self: *const ModuleLoader, base: usize, proc_name: []const u8) ?usize {
+        if (base == 0) return null;
         if (base == steam_bridge.STEAMCLIENT64_HMODULE) {
             return steam_bridge.resolveExport(proc_name);
         }
+        if (builtinPseudoName(base)) |sys_name| {
+            if (game_fixes.resolveThunkOverride(sys_name, proc_name)) |addr| return addr;
+            return resolveBuiltinDllExport(sys_name, proc_name);
+        }
         if (self.findByBase(base)) |mod| {
             if (game_fixes.resolveThunkOverride(mod.name, proc_name)) |addr| return addr;
+            if (!mod.is_dll or dll_domain.classifyDll(mod.name) == .unknown) {
+                return @constCast(self).resolveModuleExport(mod, proc_name);
+            }
             const mode = getDllOverrideMode(mod.name);
             switch (mode) {
                 .disabled => return null,
                 .native_only => return @constCast(self).resolveModuleExport(mod, proc_name),
                 .native_then_builtin => {
                     if (@constCast(self).resolveModuleExport(mod, proc_name)) |addr| return addr;
-                    return resolveBuiltinThunk(proc_name);
+                    return resolveBuiltinDllExport(mod.name, proc_name);
                 },
-                .builtin_only => return resolveBuiltinThunk(proc_name),
+                .builtin_only => return resolveBuiltinDllExport(mod.name, proc_name),
                 .default, .builtin_then_native => {
-                    if (resolveBuiltinThunk(proc_name)) |addr| return addr;
+                    if (resolveBuiltinDllExport(mod.name, proc_name)) |addr| return addr;
                     return @constCast(self).resolveModuleExport(mod, proc_name);
                 },
             }
         }
-        return game_fixes.resolveThunkOverride("", proc_name) orelse resolveBuiltinThunk(proc_name);
+        return game_fixes.resolveThunkOverride("", proc_name);
     }
 
     fn standardWindowsOrdinalName(dll_name: []const u8, ordinal: u16) ?[]const u8 {
@@ -1190,11 +1139,14 @@ pub const ModuleLoader = struct {
             }
         }
 
-        if (getenv("VODKAPREFIX")) |pfx_c| {
-            const sys32 = std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{std.mem.span(pfx_c)}) catch null;
-            if (sys32) |d| {
-                defer self.allocator.free(d);
-                if (self.tryLoadFromDir(d, base_only, lower)) |bytes| return bytes;
+        {
+            const pfx = @import("path.zig").getPrefixDir();
+            if (pfx.len > 0) {
+                const sys32 = std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{pfx}) catch null;
+                if (sys32) |d| {
+                    defer self.allocator.free(d);
+                    if (self.tryLoadFromDir(d, base_only, lower)) |bytes| return bytes;
+                }
             }
         }
         return null;
@@ -1305,24 +1257,7 @@ pub const LoadError = pe.PeError || error{
     }
 
     fn mapApiSetDll(dll_name: []const u8) []const u8 {
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-crt-")) return "ucrtbase.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-winrt-")) return "combase.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-com-")) return "combase.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-core-")) return "kernelbase.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-security-")) return "advapi32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-eventing-")) return "advapi32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-shcore-") or std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-shell-")) return "shell32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-shlwapi-")) return "shlwapi.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-ole32-")) return "ole32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-advapi32-")) return "advapi32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-version-")) return "version.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-kernel32-")) return "kernel32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-user32-")) return "user32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-downlevel-normaliz-")) return "normaliz.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-power-")) return "powrprof.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "api-ms-win-ntuser-")) return "user32.dll";
-        if (std.ascii.startsWithIgnoreCase(dll_name, "ext-ms-win-")) return "kernelbase.dll";
-        return dll_name;
+        return dll_domain.mapApiSetDll(dll_name);
     }
 
     var g_trace_pool: ?[*]u8 = null;
@@ -1421,6 +1356,14 @@ pub const LoadError = pe.PeError || error{
             return self.wrapTraceThunk(func_name, addr);
         }
 
+        // Non-system / third-party DLLs (love.dll, SDL2.dll, UnityPlayer.dll, GameAssembly.dll, etc.)
+        // resolve strictly against their native PE export directory and never bind to builtin thunks.
+        if (dll_domain.classifyDll(effective_dll) == .unknown) {
+            if (mode == .builtin_only) return error.UnresolvedImport;
+            if (self.resolveNativeImport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+            return error.UnresolvedImport;
+        }
+
         switch (mode) {
             .disabled => return error.UnresolvedImport,
             .native_only => {
@@ -1429,26 +1372,25 @@ pub const LoadError = pe.PeError || error{
             },
             .native_then_builtin => {
                 if (self.resolveNativeImport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
-                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+                if (resolveBuiltinDllExport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 return error.UnresolvedImport;
             },
             .builtin_only => {
-                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+                if (resolveBuiltinDllExport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 return error.UnresolvedImport;
             },
             .default => {
-                // App-local non-builtin DLLs (e.g. game-shipped MSVCP120.dll / MSVCR120.dll /
-                // love.dll / SDL2.dll) must resolve against their own native exports first so
-                // their C++ ABI and CRT heap are never split across builtin stubs.
+                // App-local non-core DLLs (e.g. game-shipped MSVCP120.dll / MSVCR120.dll)
+                // resolve against their own native exports first so their C++ ABI and CRT heap stay intact.
                 if (self.hasAppLocalNativeDll(effective_dll)) {
                     if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
                 }
-                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+                if (resolveBuiltinDllExport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
                 return error.UnresolvedImport;
             },
             .builtin_then_native => {
-                if (resolveBuiltinThunk(func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
+                if (resolveBuiltinDllExport(effective_dll, func_name)) |addr| return self.wrapTraceThunk(func_name, addr);
                 if (self.resolveNativeImport(effective_dll, func_name)) |addr| return addr;
                 return error.UnresolvedImport;
             },
@@ -1543,19 +1485,23 @@ pub const LoadError = pe.PeError || error{
     }
 };
 
-test "ModuleLoader resolves loader thunks and case-insensitive names" {
-    std.testing.refAllDecls(unity_core_thunks);
-    std.testing.refAllDecls(ue4_win32_thunks);
+test "ModuleLoader resolves per-DLL thunks and case-insensitive names" {
+    std.testing.refAllDecls(win32_base_thunks);
+    std.testing.refAllDecls(win32_user_io_thunks);
+    std.testing.refAllDecls(ucrt_sys_thunks);
+    std.testing.refAllDecls(msvcp_win32_thunks);
     std.testing.refAllDecls(gl_thunks);
-    std.testing.refAllDecls(sdl_crt_thunks);
+    std.testing.refAllDecls(win32_legacy_crt_thunks);
+    std.testing.refAllDecls(dll_domain);
+    std.testing.refAllDecls(dll_dispatch);
     std.testing.refAllDecls(steam_bridge);
     try std.testing.expect(resolveLoaderThunk("LoadLibraryA") != null);
     try std.testing.expect(resolveLoaderThunk("GetProcAddress") != null);
     try std.testing.expect(asciiEqlIgnoreCase("KERNEL32.DLL", "kernel32.dll"));
-    try std.testing.expect(ModuleLoader.resolveBuiltinThunk("FindFirstFileW") != null);
-    try std.testing.expect(ModuleLoader.resolveBuiltinThunk("WindowsCreateString") != null);
-    try std.testing.expect(ModuleLoader.resolveBuiltinThunk("CommandLineToArgvW") != null);
-    try std.testing.expectEqual(@intFromPtr(&unity_core_thunks.thunkFindClose), ModuleLoader.resolveBuiltinThunk("FindClose").?);
+    try std.testing.expect(ModuleLoader.resolveBuiltinDllExport("kernel32.dll", "FindFirstFileW") != null);
+    try std.testing.expect(ModuleLoader.resolveBuiltinDllExport("combase.dll", "WindowsCreateString") != null);
+    try std.testing.expect(ModuleLoader.resolveBuiltinDllExport("shell32.dll", "CommandLineToArgvW") != null);
+    try std.testing.expectEqual(@intFromPtr(&win32_base_thunks.thunkFindClose), ModuleLoader.resolveBuiltinDllExport("kernel32.dll", "FindClose").?);
 }
 
 test "ModuleLoader ordinal import and API-set resolution" {
@@ -1565,8 +1511,8 @@ test "ModuleLoader ordinal import and API-set resolution" {
     try std.testing.expectEqualStrings("ucrtbase.dll", ModuleLoader.mapApiSetDll("api-ms-win-crt-runtime-l1-1-0.dll"));
 
     // Built-in oleaut32 & ws2_32 ordinals
-    try std.testing.expectEqual(@intFromPtr(&unity_core_thunks.thunkSysAllocString), ModuleLoader.resolveBuiltinOrdinal("oleaut32.dll", 2).?);
-    try std.testing.expectEqual(@intFromPtr(&unity_core_thunks.thunkSysFreeString), ModuleLoader.resolveBuiltinOrdinal("OLEAUT32.DLL", 6).?);
+    try std.testing.expectEqual(@intFromPtr(&win32_base_thunks.thunkSysAllocString), ModuleLoader.resolveBuiltinOrdinal("oleaut32.dll", 2).?);
+    try std.testing.expectEqual(@intFromPtr(&win32_base_thunks.thunkSysFreeString), ModuleLoader.resolveBuiltinOrdinal("OLEAUT32.DLL", 6).?);
     try std.testing.expectEqual(@intFromPtr(&net_input_thunks.thunkWSAStartup), ModuleLoader.resolveBuiltinOrdinal("ws2_32.dll", 115).?);
     try std.testing.expect(ModuleLoader.resolveBuiltinOrdinal("comctl32.dll", 410) != null);
 

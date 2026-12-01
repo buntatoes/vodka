@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const path_mod = @import("path.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -111,9 +112,17 @@ fn folderPathForCsidl(csidl: i32) []const u8 {
     };
 }
 
+fn ensureWinFolderExists(win_path: []const u8) void {
+    if (path_mod.win32ToPosixAlloc(std.heap.c_allocator, win_path, null)) |posix| {
+        defer std.heap.c_allocator.free(posix);
+        path_mod.ensurePosixDirTree(posix);
+    } else |_| {}
+}
+
 pub fn thunkSHGetFolderPathA(_: usize, csidl: i32, _: usize, _: u32, out_path: ?[*]u8) callconv(win64_cc) i32 {
     const dst = out_path orelse return @bitCast(@as(u32, 0x80070057));
     const p = folderPathForCsidl(csidl);
+    ensureWinFolderExists(p);
     @memcpy(dst[0..p.len], p);
     dst[p.len] = 0;
     return 0; // S_OK
@@ -122,6 +131,7 @@ pub fn thunkSHGetFolderPathA(_: usize, csidl: i32, _: usize, _: u32, out_path: ?
 pub fn thunkSHGetFolderPathW(_: usize, csidl: i32, _: usize, _: u32, out_path: ?[*]u16) callconv(win64_cc) i32 {
     const dst = out_path orelse return @bitCast(@as(u32, 0x80070057));
     const p = folderPathForCsidl(csidl);
+    ensureWinFolderExists(p);
     if (std.c.getenv("VODKA_TRACE_API") != null) {
         std.debug.print("vodka-api: SHGetFolderPathW(0x{x}) -> \"{s}\"\n", .{ @as(u32, @bitCast(csidl)), p });
     }
@@ -151,9 +161,44 @@ pub fn thunkGetModuleFileNameExW(_: usize, _: usize, out_buf: ?[*]u16, size: u32
     return @intCast(n);
 }
 
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    switch (domain) {
+        .ole_com_shell => {
+            const map = .{
+                .{ "CoInitialize", @intFromPtr(&thunkCoInitialize) },
+                .{ "CoInitializeEx", @intFromPtr(&thunkCoInitializeEx) },
+                .{ "CoUninitialize", @intFromPtr(&thunkCoUninitialize) },
+                .{ "CoTaskMemAlloc", @intFromPtr(&thunkCoTaskMemAlloc) },
+                .{ "CoTaskMemFree", @intFromPtr(&thunkCoTaskMemFree) },
+                .{ "CoCreateGuid", @intFromPtr(&thunkCoCreateGuid) },
+                .{ "SHGetFolderPathA", @intFromPtr(&thunkSHGetFolderPathA) },
+                .{ "SHGetFolderPathW", @intFromPtr(&thunkSHGetFolderPathW) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        .kernel_advapi_sys => {
+            const map = .{
+                .{ "GetProcessMemoryInfo", @intFromPtr(&thunkGetProcessMemoryInfo) },
+                .{ "GetModuleFileNameExW", @intFromPtr(&thunkGetModuleFileNameExW) },
+                .{ "SHGetFolderPathA", @intFromPtr(&thunkSHGetFolderPathA) },
+                .{ "SHGetFolderPathW", @intFromPtr(&thunkSHGetFolderPathW) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 pub fn resolveDesktopThunk(func_name: []const u8) ?usize {
     const map = .{
-        .{ "BCryptGenRandom", @intFromPtr(&thunkBCryptGenRandom) },
         .{ "CoInitialize", @intFromPtr(&thunkCoInitialize) },
         .{ "CoInitializeEx", @intFromPtr(&thunkCoInitializeEx) },
         .{ "CoUninitialize", @intFromPtr(&thunkCoUninitialize) },

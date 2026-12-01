@@ -18,6 +18,8 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const WNOHANG: c_int = 1;
 const SIGKILL: c_int = 9;
+const SIGTERM: c_int = 15;
+const PR_SET_PDEATHSIG: c_int = 1;
 const AT_EMPTY_PATH: c_int = 0x1000;
 const STATX_BASIC_STATS: u32 = 0x07ff;
 
@@ -85,6 +87,7 @@ extern "c" fn execvp(file: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+extern "c" fn prctl(option: c_int, ...) c_int;
 extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
@@ -104,7 +107,34 @@ const ProcEntry = struct {
     pid: c_int = 0,
     exited: bool = false,
     exit_code: u32 = STILL_ACTIVE,
+    is_crash_handler: bool = false,
 };
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isCrashHandlerExe(raw_exe: []const u8) bool {
+    return containsIgnoreCase(raw_exe, "crashhandler") or
+        containsIgnoreCase(raw_exe, "crashreport");
+}
+
+/// Terminates active crash-handler helper child processes spawned by the current process
+/// so background helpers cannot hold process-group subreapers open after normal exit.
+pub fn terminateCrashHandlersOnExit() void {
+    for (&g_procs) |*slot| {
+        if (!slot.in_use or slot.exited or !slot.is_crash_handler or slot.pid <= 0) continue;
+        _ = kill(slot.pid, SIGTERM);
+        _ = kill(slot.pid, SIGKILL);
+        slot.exited = true;
+    }
+}
 
 const FindEntry = struct {
     in_use: bool = false,
@@ -379,9 +409,17 @@ fn spawnWinProcessEx(app_opt: ?[]const u8, cmd_opt: ?[]const u8, work_dir_opt: ?
         }
     }
 
+    const crash_handler = isCrashHandlerExe(raw_exe);
+    if (crash_handler) {
+        os_thunks.setExitCleanupCallback(&terminateCrashHandlersOnExit);
+    }
+
     const pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
+        if (crash_handler and builtin.os.tag == .linux) {
+            _ = prctl(PR_SET_PDEATHSIG, SIGTERM);
+        }
         if (posix_wd_z) |wd| _ = chdir(wd.ptr);
         _ = execvp(exec_bin_z.ptr, argv_z.items.ptr);
         _exit(127);
@@ -389,7 +427,13 @@ fn spawnWinProcessEx(app_opt: ?[]const u8, cmd_opt: ?[]const u8, work_dir_opt: ?
 
     for (&g_procs, 0..) |*slot, idx| {
         if (!slot.in_use) {
-            slot.* = .{ .in_use = true, .pid = pid, .exited = false, .exit_code = STILL_ACTIVE };
+            slot.* = .{
+                .in_use = true,
+                .pid = pid,
+                .exited = false,
+                .exit_code = STILL_ACTIVE,
+                .is_crash_handler = crash_handler,
+            };
             pi.* = .{
                 .hProcess = 0x4000 + idx,
                 .hThread = 0x4100 + idx,
@@ -495,7 +539,6 @@ pub fn resolveProcThunk(func_name: []const u8) ?usize {
         .{ "GetFileSizeEx", @intFromPtr(&thunkGetFileSizeEx) },
         .{ "FindFirstFileA", @intFromPtr(&thunkFindFirstFileA) },
         .{ "FindNextFileA", @intFromPtr(&thunkFindNextFileA) },
-        .{ "FindClose", @intFromPtr(&thunkFindClose) },
         .{ "CreateProcessA", @intFromPtr(&thunkCreateProcessA) },
         .{ "CreateProcessW", @intFromPtr(&thunkCreateProcessW) },
         .{ "GetExitCodeProcess", @intFromPtr(&thunkGetExitCodeProcess) },

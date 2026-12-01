@@ -17,7 +17,13 @@ const RTLD_LOCAL: c_int = 0;
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: isize) ?*anyopaque;
+
+fn glTraceEnabled() bool {
+    const v = getenv("VODKA_GL_TRACE") orelse return false;
+    return v[0] != 0 and v[0] != '0';
+}
 
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
@@ -88,7 +94,66 @@ const GlxState = struct {
     fn_visual_id: ?XVisualIDFromVisualFn = null,
 };
 
+// Native Wayland EGL dynamic function table (libEGL.so.1 + libwayland-egl.so.1)
+const EglGetDisplayFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
+const EglInitializeFn = *const fn (?*anyopaque, ?*c_int, ?*c_int) callconv(.c) c_uint;
+const EglBindApiFn = *const fn (c_uint) callconv(.c) c_uint;
+const EglChooseConfigFn = *const fn (?*anyopaque, [*]const c_int, *?*anyopaque, c_int, *c_int) callconv(.c) c_uint;
+const EglCreateWindowSurfaceFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?[*]const c_int) callconv(.c) ?*anyopaque;
+const EglDestroySurfaceFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_uint;
+const EglCreateContextFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?[*]const c_int) callconv(.c) ?*anyopaque;
+const EglDestroyContextFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_uint;
+const EglMakeCurrentFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) c_uint;
+const EglSwapBuffersFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_uint;
+const EglSwapIntervalFn = *const fn (?*anyopaque, c_int) callconv(.c) c_uint;
+const EglGetProcAddressFn = *const fn ([*:0]const u8) callconv(.c) ?*anyopaque;
+const WlEglWindowCreateFn = *const fn (*anyopaque, c_int, c_int) callconv(.c) ?*anyopaque;
+const WlEglWindowResizeFn = *const fn (*anyopaque, c_int, c_int, c_int, c_int) callconv(.c) void;
+const WlEglWindowDestroyFn = *const fn (*anyopaque) callconv(.c) void;
+
+const EGL_OPENGL_API: c_uint = 0x30A2;
+const EGL_NONE: c_int = 0x3038;
+const EGL_RED_SIZE: c_int = 0x3024;
+const EGL_GREEN_SIZE: c_int = 0x3023;
+const EGL_BLUE_SIZE: c_int = 0x3022;
+const EGL_ALPHA_SIZE: c_int = 0x3021;
+const EGL_DEPTH_SIZE: c_int = 0x3025;
+const EGL_STENCIL_SIZE: c_int = 0x3026;
+const EGL_SURFACE_TYPE: c_int = 0x3033;
+const EGL_WINDOW_BIT: c_int = 0x0004;
+const EGL_RENDERABLE_TYPE: c_int = 0x3040;
+const EGL_OPENGL_BIT: c_int = 0x0008;
+const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
+const EGL_CONTEXT_MINOR_VERSION: c_int = 0x30FB;
+const EGL_CONTEXT_OPENGL_PROFILE_MASK: c_int = 0x30FD;
+const EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT: c_int = 0x00000002;
+
+const EglState = struct {
+    probed: bool = false,
+    available: bool = false,
+    egl_lib: ?*anyopaque = null,
+    wl_egl_lib: ?*anyopaque = null,
+    egl_display: ?*anyopaque = null,
+    egl_config: ?*anyopaque = null,
+    fn_get_display: ?EglGetDisplayFn = null,
+    fn_initialize: ?EglInitializeFn = null,
+    fn_bind_api: ?EglBindApiFn = null,
+    fn_choose_config: ?EglChooseConfigFn = null,
+    fn_create_window_surface: ?EglCreateWindowSurfaceFn = null,
+    fn_destroy_surface: ?EglDestroySurfaceFn = null,
+    fn_create_context: ?EglCreateContextFn = null,
+    fn_destroy_context: ?EglDestroyContextFn = null,
+    fn_make_current: ?EglMakeCurrentFn = null,
+    fn_swap_buffers: ?EglSwapBuffersFn = null,
+    fn_swap_interval: ?EglSwapIntervalFn = null,
+    fn_get_proc: ?EglGetProcAddressFn = null,
+    fn_wl_egl_create: ?WlEglWindowCreateFn = null,
+    fn_wl_egl_resize: ?WlEglWindowResizeFn = null,
+    fn_wl_egl_destroy: ?WlEglWindowDestroyFn = null,
+};
+
 var g_glx = GlxState{};
+var g_egl = EglState{};
 var g_gl_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 fn glLock() void {
@@ -104,6 +169,77 @@ fn loadSym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
     const h = lib orelse return null;
     const p = dlsym(h, name) orelse return null;
     return @ptrCast(@alignCast(p));
+}
+
+fn loadInterposableSym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
+    if (dlsym(null, name)) |p| return @ptrCast(@alignCast(p));
+    return loadSym(T, lib, name);
+}
+
+fn ensureWlEglLoaded(wl_display: *anyopaque) bool {
+    if (g_egl.probed) return g_egl.available;
+    g_egl.probed = true;
+
+    const egl_h = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL) orelse
+        dlopen("libEGL.so", RTLD_NOW | RTLD_GLOBAL) orelse return false;
+    const wl_egl_h = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_GLOBAL) orelse
+        dlopen("libwayland-egl.so", RTLD_NOW | RTLD_GLOBAL) orelse return false;
+    g_egl.egl_lib = egl_h;
+    g_egl.wl_egl_lib = wl_egl_h;
+
+    g_egl.fn_get_display = loadSym(EglGetDisplayFn, egl_h, "eglGetDisplay");
+    g_egl.fn_initialize = loadSym(EglInitializeFn, egl_h, "eglInitialize");
+    g_egl.fn_bind_api = loadSym(EglBindApiFn, egl_h, "eglBindAPI");
+    g_egl.fn_choose_config = loadSym(EglChooseConfigFn, egl_h, "eglChooseConfig");
+    g_egl.fn_create_window_surface = loadSym(EglCreateWindowSurfaceFn, egl_h, "eglCreateWindowSurface");
+    g_egl.fn_destroy_surface = loadSym(EglDestroySurfaceFn, egl_h, "eglDestroySurface");
+    g_egl.fn_create_context = loadSym(EglCreateContextFn, egl_h, "eglCreateContext");
+    g_egl.fn_destroy_context = loadSym(EglDestroyContextFn, egl_h, "eglDestroyContext");
+    g_egl.fn_make_current = loadSym(EglMakeCurrentFn, egl_h, "eglMakeCurrent");
+    g_egl.fn_swap_buffers = loadInterposableSym(EglSwapBuffersFn, egl_h, "eglSwapBuffers");
+    g_egl.fn_swap_interval = loadSym(EglSwapIntervalFn, egl_h, "eglSwapInterval");
+    g_egl.fn_get_proc = loadSym(EglGetProcAddressFn, egl_h, "eglGetProcAddress");
+    g_egl.fn_wl_egl_create = loadSym(WlEglWindowCreateFn, wl_egl_h, "wl_egl_window_create");
+    g_egl.fn_wl_egl_resize = loadSym(WlEglWindowResizeFn, wl_egl_h, "wl_egl_window_resize");
+    g_egl.fn_wl_egl_destroy = loadSym(WlEglWindowDestroyFn, wl_egl_h, "wl_egl_window_destroy");
+
+    const get_disp = g_egl.fn_get_display orelse return false;
+    const init_fn = g_egl.fn_initialize orelse return false;
+    const bind_fn = g_egl.fn_bind_api orelse return false;
+    const choose_fn = g_egl.fn_choose_config orelse return false;
+    if (g_egl.fn_create_window_surface == null or g_egl.fn_create_context == null or
+        g_egl.fn_make_current == null or g_egl.fn_swap_buffers == null or
+        g_egl.fn_wl_egl_create == null) return false;
+
+    const edpy = get_disp(wl_display) orelse return false;
+    var maj: c_int = 0;
+    var min: c_int = 0;
+    if (init_fn(edpy, &maj, &min) == 0) return false;
+    if (bind_fn(EGL_OPENGL_API) == 0) return false;
+
+    const attribs = [_]c_int{
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24,
+        EGL_STENCIL_SIZE, 8,
+        EGL_NONE,
+    };
+    var cfg: ?*anyopaque = null;
+    var ncfg: c_int = 0;
+    if (choose_fn(edpy, &attribs, &cfg, 1, &ncfg) == 0 or ncfg <= 0 or cfg == null) {
+        const simple = [_]c_int{ EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE };
+        if (choose_fn(edpy, &simple, &cfg, 1, &ncfg) == 0 or ncfg <= 0 or cfg == null) return false;
+    }
+
+    g_egl.egl_display = edpy;
+    g_egl.egl_config = cfg;
+    g_egl.available = true;
+    gui_thunks.registerWaylandOpenGlResizeCallback(&onWaylandOpenGlResize);
+    return true;
 }
 
 fn ensureGlxLoaded() bool {
@@ -123,7 +259,7 @@ fn ensureGlxLoaded() bool {
     g_glx.fn_create_new_context = loadSym(GlxCreateNewContextFn, gl_h, "glXCreateNewContext");
     g_glx.fn_destroy_context = loadSym(GlxDestroyContextFn, gl_h, "glXDestroyContext");
     g_glx.fn_make_current = loadSym(GlxMakeCurrentFn, gl_h, "glXMakeCurrent");
-    g_glx.fn_swap_buffers = loadSym(GlxSwapBuffersFn, gl_h, "glXSwapBuffers");
+    g_glx.fn_swap_buffers = loadInterposableSym(GlxSwapBuffersFn, gl_h, "glXSwapBuffers");
     g_glx.fn_default_screen = loadSym(XDefaultScreenFn, g_glx.x11_lib, "XDefaultScreen");
     g_glx.fn_xfree = loadSym(XFreeFn, g_glx.x11_lib, "XFree");
     g_glx.fn_get_win_attrs = loadSym(XGetWindowAttributesFn, g_glx.x11_lib, "XGetWindowAttributes");
@@ -141,6 +277,11 @@ fn ensureGlxLoaded() bool {
 }
 
 fn resolveHostGlSym(name: [*:0]const u8) ?*anyopaque {
+    if (g_egl.available) {
+        if (g_egl.fn_get_proc) |ep| {
+            if (ep(name)) |p| return p;
+        }
+    }
     if (!ensureGlxLoaded()) return null;
     if (g_glx.fn_get_proc) |gp| {
         if (gp(name)) |p| return p;
@@ -527,7 +668,7 @@ fn resolveTypedFloatGlWrapper(name: []const u8) ?usize {
         .{ "glOrtho", @intFromPtr(&glWrap_d6("glOrtho").call) },
         .{ "glFrustum", @intFromPtr(&glWrap_d6("glFrustum").call) },
         .{ "glViewportIndexedf", @intFromPtr(&glWrap_if4("glViewportIndexedf").call) },
-        .{ "glPatchParameterfv", @intFromPtr(&glWrap_if1("glPatchParameterfv").call) },
+        .{ "glPatchParameterf", @intFromPtr(&glWrap_if1("glPatchParameterf").call) },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
@@ -570,9 +711,12 @@ pub const PixelFormatDescriptor = extern struct {
 
 const WglContext = struct {
     in_use: bool = false,
+    is_egl: bool = false,
     handle: usize = 0,
     display: ?*anyopaque = null,
     glx_ctx: ?*anyopaque = null,
+    egl_surface: ?*anyopaque = null,
+    wl_egl_win: ?*anyopaque = null,
     x11_window: u64 = 0,
     hwnd: usize = 0,
 };
@@ -581,6 +725,113 @@ const MAX_WGL_CONTEXTS: usize = 32;
 var g_wgl_contexts: [MAX_WGL_CONTEXTS]WglContext = @splat(.{});
 var g_next_wgl_handle: usize = 0x6100_0001;
 var g_swap_interval: i32 = 1;
+
+fn onWaylandOpenGlResize(hwnd: usize, w: i32, h: i32) void {
+    const resize_fn = g_egl.fn_wl_egl_resize orelse return;
+    if (w <= 0 or h <= 0) return;
+    glLock();
+    defer glUnlock();
+    for (&g_wgl_contexts) |*c| {
+        if (c.in_use and c.is_egl and c.hwnd == hwnd) {
+            if (c.wl_egl_win) |ew| resize_fn(ew, w, h, 0, 0);
+        }
+    }
+}
+
+fn findEglSurfaceForHwnd(hwnd: usize) ?*anyopaque {
+    for (&g_wgl_contexts) |*c| {
+        if (c.in_use and c.is_egl and c.hwnd == hwnd and c.egl_surface != null) return c.egl_surface;
+    }
+    return null;
+}
+
+fn createWlEglContextInternal(hdc: usize, share_hglrc: usize, attrib_list: ?[*]const i32) usize {
+    const wh = gui_thunks.getWindowWaylandHandles(hdc) orelse return 0;
+    if (!ensureWlEglLoaded(wh.wl_display)) return 0;
+    const edpy = g_egl.egl_display orelse return 0;
+    const cfg = g_egl.egl_config orelse return 0;
+    const wl_create = g_egl.fn_wl_egl_create orelse return 0;
+    const surf_create = g_egl.fn_create_window_surface orelse return 0;
+    const ctx_create = g_egl.fn_create_context orelse return 0;
+
+    const wl_egl_win = wl_create(wh.wl_surface, @intCast(@max(wh.width, 1)), @intCast(@max(wh.height, 1))) orelse return 0;
+    const egl_surf = surf_create(edpy, cfg, wl_egl_win, null) orelse {
+        if (g_egl.fn_wl_egl_destroy) |wd| wd(wl_egl_win);
+        return 0;
+    };
+
+    var share_ctx: ?*anyopaque = null;
+    if (findWglContext(share_hglrc)) |sc| {
+        if (sc.is_egl) share_ctx = sc.glx_ctx;
+    }
+
+    var egl_ctx: ?*anyopaque = null;
+    if (attrib_list) |al| {
+        var maj: c_int = 3;
+        var min: c_int = 3;
+        var prof: c_int = EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT;
+        var in_i: usize = 0;
+        while (in_i < 30) : (in_i += 2) {
+            const k = al[in_i];
+            if (k == 0) break;
+            const v = al[in_i + 1];
+            if (k == GLX_CONTEXT_MAJOR_VERSION_ARB) maj = v;
+            if (k == GLX_CONTEXT_MINOR_VERSION_ARB) min = v;
+            if (k == GLX_CONTEXT_PROFILE_MASK_ARB and v != 0) prof = v;
+        }
+        const cattrs = [_]c_int{
+            EGL_CONTEXT_MAJOR_VERSION, maj,
+            EGL_CONTEXT_MINOR_VERSION, min,
+            EGL_CONTEXT_OPENGL_PROFILE_MASK, prof,
+            EGL_NONE,
+        };
+        egl_ctx = ctx_create(edpy, cfg, share_ctx, &cattrs);
+    }
+    if (egl_ctx == null) {
+        const def_attrs = [_]c_int{
+            EGL_CONTEXT_MAJOR_VERSION, 3,
+            EGL_CONTEXT_MINOR_VERSION, 3,
+            EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
+            EGL_NONE,
+        };
+        egl_ctx = ctx_create(edpy, cfg, share_ctx, &def_attrs);
+    }
+    if (egl_ctx == null) {
+        const bare = [_]c_int{EGL_NONE};
+        egl_ctx = ctx_create(edpy, cfg, share_ctx, &bare);
+    }
+    if (egl_ctx == null) {
+        if (g_egl.fn_destroy_surface) |ds| _ = ds(edpy, egl_surf);
+        if (g_egl.fn_wl_egl_destroy) |wd| wd(wl_egl_win);
+        return 0;
+    }
+
+    glLock();
+    defer glUnlock();
+    for (&g_wgl_contexts) |*slot| {
+        if (!slot.in_use) {
+            const h = g_next_wgl_handle;
+            g_next_wgl_handle += 1;
+            slot.* = .{
+                .in_use = true,
+                .is_egl = true,
+                .handle = h,
+                .display = edpy,
+                .glx_ctx = egl_ctx,
+                .egl_surface = egl_surf,
+                .wl_egl_win = wl_egl_win,
+                .x11_window = 0,
+                .hwnd = hdc,
+            };
+            if (glTraceEnabled()) std.debug.print("vodka-gl: createWlEglContext OK hglrc=0x{x} hdc=0x{x} ({d}x{d})\n", .{ h, hdc, wh.width, wh.height });
+            return h;
+        }
+    }
+    if (g_egl.fn_destroy_context) |dc| _ = dc(edpy, egl_ctx);
+    if (g_egl.fn_destroy_surface) |ds| _ = ds(edpy, egl_surf);
+    if (g_egl.fn_wl_egl_destroy) |wd| wd(wl_egl_win);
+    return 0;
+}
 
 threadlocal var tls_cur_hglrc: usize = 0;
 threadlocal var tls_cur_hdc: usize = 0;
@@ -609,8 +860,8 @@ fn selectMatchingFBConfig(display: *anyopaque, x11_window: u64) ?*anyopaque {
         if (g_glx.fn_get_win_attrs) |gwa| {
             var attrs: [256]u8 = @splat(0);
             if (gwa(display, x11_window, &attrs) != 0) {
-                // XWindowAttributes on x86_64 Linux: visual pointer is at offset 40
-                const vis_ptr_val = std.mem.readInt(usize, attrs[40..48], .little);
+                // XWindowAttributes on x86_64 Linux: visual pointer is at offset 24
+                const vis_ptr_val = std.mem.readInt(usize, attrs[24..32], .little);
                 if (vis_ptr_val >= 0x10000) {
                     if (g_glx.fn_visual_id) |vid_fn| {
                         target_vid = vid_fn(@ptrFromInt(vis_ptr_val));
@@ -658,8 +909,13 @@ fn selectMatchingFBConfig(display: *anyopaque, x11_window: u64) ?*anyopaque {
 }
 
 fn createWglContextInternal(hdc: usize, share_hglrc: usize, attrib_list: ?[*]const i32) usize {
+    gui_thunks.setWindowPresentationMode(hdc, .opengl_drawable);
+    if (!gui_thunks.shouldUseX11()) {
+        return createWlEglContextInternal(hdc, share_hglrc, attrib_list);
+    }
     if (!ensureGlxLoaded()) return 0;
     const xh = gui_thunks.getWindowX11Handles(hdc) orelse return 0;
+    gui_thunks.setWindowPresentationMode(hdc, .opengl_drawable);
     const fb = selectMatchingFBConfig(xh.display, xh.window) orelse return 0;
 
     var share_glx: ?*anyopaque = null;
@@ -703,7 +959,10 @@ fn createWglContextInternal(hdc: usize, share_hglrc: usize, attrib_list: ?[*]con
             glx_ctx = cnc(xh.display, fb, GLX_RGBA_TYPE, share_glx, 1);
         }
     }
-    if (glx_ctx == null) return 0;
+    if (glx_ctx == null) {
+        if (glTraceEnabled()) std.debug.print("vodka-gl: createWglContext FAILED hdc=0x{x} win=0x{x}\n", .{ hdc, xh.window });
+        return 0;
+    }
 
     glLock();
     defer glUnlock();
@@ -719,6 +978,7 @@ fn createWglContextInternal(hdc: usize, share_hglrc: usize, attrib_list: ?[*]con
                 .x11_window = xh.window,
                 .hwnd = hdc,
             };
+            if (glTraceEnabled()) std.debug.print("vodka-gl: createWglContext OK hglrc=0x{x} hdc=0x{x} win=0x{x} fb={*}\n", .{ h, hdc, xh.window, fb });
             return h;
         }
     }
@@ -752,6 +1012,7 @@ pub fn thunkGetPixelFormat(hdc: usize) callconv(win64_cc) i32 {
 }
 
 pub fn thunkSetPixelFormat(hdc: usize, pf: i32, _: ?*const PixelFormatDescriptor) callconv(win64_cc) i32 {
+    gui_thunks.setWindowPresentationMode(hdc, .opengl_drawable);
     for (&g_dc_pfs) |*e| {
         if (e.hdc == hdc or e.hdc == 0) {
             e.hdc = hdc;
@@ -763,13 +1024,35 @@ pub fn thunkSetPixelFormat(hdc: usize, pf: i32, _: ?*const PixelFormatDescriptor
 }
 
 pub fn thunkSwapBuffers(hdc: usize) callconv(win64_cc) i32 {
+    gui_thunks.noteWindowPresented(hdc, .opengl_drawable);
+    if (g_egl.available) {
+        if (g_egl.fn_swap_buffers) |esb| {
+            if (g_egl.egl_display) |edpy| {
+                const surf = findEglSurfaceForHwnd(hdc) orelse (if (findWglContext(tls_cur_hglrc)) |c| c.egl_surface else null);
+                if (surf != null) {
+                    _ = esb(edpy, surf);
+                    return 1;
+                }
+            }
+        }
+    }
     if (g_glx.available) {
         if (g_glx.fn_swap_buffers) |sb| {
+            const S = struct { var n: u32 = 0; };
+            S.n +%= 1;
             if (gui_thunks.getWindowX11Handles(hdc)) |xh| {
+                if (glTraceEnabled() and (S.n <= 5 or (S.n % 120) == 0)) {
+                    std.debug.print("vodka-gl: SwapBuffers #{d} hdc=0x{x} win=0x{x} ({d}x{d})\n", .{ S.n, hdc, xh.window, xh.width, xh.height });
+                }
                 sb(xh.display, xh.window);
             } else if (findWglContext(tls_cur_hglrc)) |ctx| {
                 if (ctx.display) |d| {
-                    if (ctx.x11_window != 0) sb(d, ctx.x11_window);
+                    if (ctx.x11_window != 0) {
+                        if (glTraceEnabled() and (S.n <= 5 or (S.n % 120) == 0)) {
+                            std.debug.print("vodka-gl: SwapBuffers(fallback) #{d} win=0x{x}\n", .{ S.n, ctx.x11_window });
+                        }
+                        sb(d, ctx.x11_window);
+                    }
                 }
             }
         }
@@ -793,6 +1076,26 @@ pub fn thunkWglDeleteContext(hglrc: usize) callconv(win64_cc) i32 {
     glLock();
     defer glUnlock();
     const ctx = findWglContext(hglrc) orelse return 0;
+    if (ctx.is_egl) {
+        if (tls_cur_hglrc == hglrc) {
+            if (ctx.display) |d| {
+                if (g_egl.fn_make_current) |mc| _ = mc(d, null, null, null);
+            }
+            tls_cur_hglrc = 0;
+            tls_cur_hdc = 0;
+        }
+        if (ctx.display) |d| {
+            if (g_egl.fn_destroy_context) |dc| _ = dc(d, ctx.glx_ctx);
+            if (ctx.egl_surface) |s| {
+                if (g_egl.fn_destroy_surface) |ds| _ = ds(d, s);
+            }
+        }
+        if (ctx.wl_egl_win) |ew| {
+            if (g_egl.fn_wl_egl_destroy) |wd| wd(ew);
+        }
+        ctx.* = .{};
+        return 1;
+    }
     if (tls_cur_hglrc == hglrc) {
         if (ctx.display) |d| {
             if (g_glx.fn_make_current) |mc| _ = mc(d, 0, null);
@@ -808,20 +1111,38 @@ pub fn thunkWglDeleteContext(hglrc: usize) callconv(win64_cc) i32 {
 }
 
 pub fn thunkWglMakeCurrent(hdc: usize, hglrc: usize) callconv(win64_cc) i32 {
-    if (!ensureGlxLoaded()) return 0;
-    const mc = g_glx.fn_make_current orelse return 0;
     if (hglrc == 0) {
         if (findWglContext(tls_cur_hglrc)) |cur| {
-            if (cur.display) |d| _ = mc(d, 0, null);
+            if (cur.is_egl) {
+                if (cur.display) |d| {
+                    if (g_egl.fn_make_current) |emc| _ = emc(d, null, null, null);
+                }
+            } else if (cur.display) |d| {
+                if (g_glx.fn_make_current) |mc| _ = mc(d, 0, null);
+            }
         }
         tls_cur_hglrc = 0;
         tls_cur_hdc = 0;
         return 1;
     }
     const ctx = findWglContext(hglrc) orelse return 0;
+    if (ctx.is_egl) {
+        const emc = g_egl.fn_make_current orelse return 0;
+        const d = ctx.display orelse return 0;
+        const surf = if (hdc != 0) (findEglSurfaceForHwnd(hdc) orelse ctx.egl_surface) else ctx.egl_surface;
+        if (emc(d, surf, surf, ctx.glx_ctx) != 0) {
+            tls_cur_hglrc = hglrc;
+            tls_cur_hdc = hdc;
+            return 1;
+        }
+        return 0;
+    }
+    if (!ensureGlxLoaded()) return 0;
+    const mc = g_glx.fn_make_current orelse return 0;
     var disp = ctx.display;
     var win = ctx.x11_window;
     if (hdc != 0) {
+        gui_thunks.setWindowPresentationMode(hdc, .opengl_drawable);
         if (gui_thunks.getWindowX11Handles(hdc)) |xh| {
             disp = xh.display;
             win = xh.window;
@@ -831,6 +1152,9 @@ pub fn thunkWglMakeCurrent(hdc: usize, hglrc: usize) callconv(win64_cc) i32 {
     }
     const d = disp orelse return 0;
     const ok = mc(d, win, ctx.glx_ctx);
+    if (glTraceEnabled()) {
+        std.debug.print("vodka-gl: wglMakeCurrent hdc=0x{x} hglrc=0x{x} win=0x{x} -> {d}\n", .{ hdc, hglrc, win, ok });
+    }
     if (ok != 0) {
         tls_cur_hglrc = hglrc;
         tls_cur_hdc = hdc;
@@ -854,6 +1178,12 @@ pub fn thunkWglShareLists(_: usize, _: usize) callconv(win64_cc) i32 {
 pub fn thunkWglSwapIntervalEXT(interval: i32) callconv(win64_cc) i32 {
     g_swap_interval = interval;
     if (findWglContext(tls_cur_hglrc)) |ctx| {
+        if (ctx.is_egl) {
+            if (ctx.display) |d| {
+                if (g_egl.fn_swap_interval) |esi| _ = esi(d, interval);
+            }
+            return 1;
+        }
         if (ctx.display) |d| {
             if (g_glx.fn_swap_interval_ext) |f| {
                 f(d, ctx.x11_window, interval);
@@ -955,6 +1285,23 @@ pub fn thunkWglGetProcAddress(name_opt: ?[*:0]const u8) callconv(win64_cc) usize
         return emitWin64ToSysvStub(host_fn);
     }
     return 0;
+}
+
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    return switch (domain) {
+        .opengl32 => resolveGlThunk(func_name),
+        .gdi_dwm => {
+            if (std.mem.eql(u8, func_name, "ChoosePixelFormat")) return @intFromPtr(&thunkChoosePixelFormat);
+            if (std.mem.eql(u8, func_name, "DescribePixelFormat")) return @intFromPtr(&thunkDescribePixelFormat);
+            if (std.mem.eql(u8, func_name, "GetPixelFormat")) return @intFromPtr(&thunkGetPixelFormat);
+            if (std.mem.eql(u8, func_name, "SetPixelFormat")) return @intFromPtr(&thunkSetPixelFormat);
+            if (std.mem.eql(u8, func_name, "SwapBuffers")) return @intFromPtr(&thunkSwapBuffers);
+            return null;
+        },
+        else => null,
+    };
 }
 
 pub fn resolveGlThunk(func_name: []const u8) ?usize {

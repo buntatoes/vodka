@@ -7,6 +7,7 @@
 
 const std = @import("std");
 
+const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0o100;
 const O_TRUNC: c_int = 0o1000;
@@ -17,6 +18,7 @@ extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
 extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
 extern "c" fn unlink(path: [*:0]const u8) c_int;
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
@@ -139,18 +141,101 @@ fn fileExists(allocator: std.mem.Allocator, path: []const u8) bool {
     return access(z.ptr, 0) == 0;
 }
 
+fn fileNonEmpty(allocator: std.mem.Allocator, path: []const u8) bool {
+    const z = allocator.dupeSentinel(u8, path, 0) catch return false;
+    defer allocator.free(z);
+    const fd = open(z.ptr, O_RDONLY | O_CLOEXEC, @as(u32, 0));
+    if (fd < 0) return false;
+    defer _ = close(fd);
+    var probe: [1]u8 = undefined;
+    return read(fd, &probe, 1) > 0;
+}
+
+pub const default_system_reg =
+    \\VODKA REGISTRY Version 2
+    \\
+    \\[Software\\Microsoft\\Cryptography] 1700000000
+    \\"MachineGuid"="00000000-0000-4000-8000-000000000001"
+    \\
+    \\[Software\\Microsoft\\Windows NT\\CurrentVersion] 1700000000
+    \\"CurrentBuild"="19045"
+    \\"CurrentVersion"="10.0"
+    \\"ProductName"="Vodka Compatibility Runtime"
+    \\"SystemRoot"="C:\\windows"
+    \\
+    \\[Software\\Vodka] 1700000000
+    \\"Runtime"="Vodka-0.1"
+    \\
+;
+
+pub const default_user_reg =
+    \\VODKA REGISTRY Version 2
+    \\
+    \\[Environment] 1700000000
+    \\"PATH"="C:\\windows\\system32;C:\\windows"
+    \\"TEMP"="C:\\users\\steamuser\\Temp"
+    \\"TMP"="C:\\users\\steamuser\\Temp"
+    \\
+    \\[Volatile Environment] 1700000000
+    \\"APPDATA"="C:\\users\\steamuser\\AppData\\Roaming"
+    \\"HOMEDRIVE"="C:"
+    \\"HOMEPATH"="\\users\\steamuser"
+    \\"LOCALAPPDATA"="C:\\users\\steamuser\\AppData\\Local"
+    \\"USERNAME"="steamuser"
+    \\"USERPROFILE"="C:\\users\\steamuser"
+    \\
+    \\[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders] 1700000000
+    \\"{374DE290-123F-4565-9164-39C4925E467B}"="C:\\users\\steamuser\\Downloads"
+    \\"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"="C:\\users\\steamuser\\Saved Games"
+    \\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}"="C:\\users\\steamuser\\AppData\\LocalLow"
+    \\"AppData"="C:\\users\\steamuser\\AppData\\Roaming"
+    \\"Desktop"="C:\\users\\steamuser\\Desktop"
+    \\"Local AppData"="C:\\users\\steamuser\\AppData\\Local"
+    \\"My Music"="C:\\users\\steamuser\\Music"
+    \\"My Pictures"="C:\\users\\steamuser\\Pictures"
+    \\"My Video"="C:\\users\\steamuser\\Videos"
+    \\"Personal"="C:\\users\\steamuser\\Documents"
+    \\
+    \\[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders] 1700000000
+    \\"{374DE290-123F-4565-9164-39C4925E467B}"="%USERPROFILE%\\Downloads"
+    \\"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"="%USERPROFILE%\\Saved Games"
+    \\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}"="%USERPROFILE%\\AppData\\LocalLow"
+    \\"AppData"="%USERPROFILE%\\AppData\\Roaming"
+    \\"Desktop"="%USERPROFILE%\\Desktop"
+    \\"Local AppData"="%USERPROFILE%\\AppData\\Local"
+    \\"My Music"="%USERPROFILE%\\Music"
+    \\"My Pictures"="%USERPROFILE%\\Pictures"
+    \\"My Video"="%USERPROFILE%\\Videos"
+    \\"Personal"="%USERPROFILE%\\Documents"
+    \\
+;
+
+pub const default_userdef_reg =
+    \\VODKA REGISTRY Version 2
+    \\
+;
+
 pub fn bootstrapPrefix(allocator: std.mem.Allocator, prefix: []const u8, dll_root: ?[]const u8) !usize {
     const subdirs = [_][]const u8{
         "drive_c/windows/system32",
         "drive_c/windows/syswow64",
         "drive_c/windows/temp",
         "drive_c/windows/Fonts",
+        "drive_c/ProgramData",
         "drive_c/users/Public/Desktop",
         "drive_c/users/Public/Documents",
         "drive_c/users/steamuser/AppData/Local",
+        "drive_c/users/steamuser/AppData/LocalLow",
         "drive_c/users/steamuser/AppData/Roaming",
         "drive_c/users/steamuser/Documents",
+        "drive_c/users/steamuser/Saved Games",
         "drive_c/users/steamuser/Desktop",
+        "drive_c/users/steamuser/Downloads",
+        "drive_c/users/steamuser/Music",
+        "drive_c/users/steamuser/Pictures",
+        "drive_c/users/steamuser/Videos",
+        "drive_c/users/steamuser/Temp",
+        "drive_c/users/steamuser/Local Settings",
         "drive_c/Program Files",
         "drive_c/Program Files (x86)",
         "dosdevices",
@@ -163,6 +248,18 @@ pub fn bootstrapPrefix(allocator: std.mem.Allocator, prefix: []const u8, dll_roo
         try mkdirP(allocator, full);
     }
 
+    const appdata_link = try std.fmt.allocPrint(allocator, "{s}/drive_c/users/steamuser/Application Data", .{prefix});
+    defer allocator.free(appdata_link);
+    try forceSymlink(allocator, "./AppData/Roaming", appdata_link);
+
+    const local_appdata_link = try std.fmt.allocPrint(allocator, "{s}/drive_c/users/steamuser/Local Settings/Application Data", .{prefix});
+    defer allocator.free(local_appdata_link);
+    try forceSymlink(allocator, "../AppData/Local", local_appdata_link);
+
+    const my_docs_link = try std.fmt.allocPrint(allocator, "{s}/drive_c/users/steamuser/My Documents", .{prefix});
+    defer allocator.free(my_docs_link);
+    try forceSymlink(allocator, "./Documents", my_docs_link);
+
     const c_link = try std.fmt.allocPrint(allocator, "{s}/dosdevices/c:", .{prefix});
     defer allocator.free(c_link);
     try forceSymlink(allocator, "../drive_c", c_link);
@@ -173,46 +270,20 @@ pub fn bootstrapPrefix(allocator: std.mem.Allocator, prefix: []const u8, dll_roo
 
     const sys_reg_path = try std.fmt.allocPrint(allocator, "{s}/system.reg", .{prefix});
     defer allocator.free(sys_reg_path);
-    if (!fileExists(allocator, sys_reg_path)) {
-        try writeTextFile(allocator, sys_reg_path,
-            \\VODKA REGISTRY Version 2
-            \\
-            \\[Software\\Microsoft\\Cryptography] 1700000000
-            \\"MachineGuid"="00000000-0000-4000-8000-000000000001"
-            \\
-            \\[Software\\Microsoft\\Windows NT\\CurrentVersion] 1700000000
-            \\"CurrentBuild"="19045"
-            \\"CurrentVersion"="10.0"
-            \\"ProductName"="Vodka Compatibility Runtime"
-            \\"SystemRoot"="C:\\windows"
-            \\
-            \\[Software\\Vodka] 1700000000
-            \\"Runtime"="Vodka-0.1"
-            \\
-        );
+    if (!fileNonEmpty(allocator, sys_reg_path)) {
+        try writeTextFile(allocator, sys_reg_path, default_system_reg);
     }
 
     const user_reg_path = try std.fmt.allocPrint(allocator, "{s}/user.reg", .{prefix});
     defer allocator.free(user_reg_path);
-    if (!fileExists(allocator, user_reg_path)) {
-        try writeTextFile(allocator, user_reg_path,
-            \\VODKA REGISTRY Version 2
-            \\
-            \\[Environment] 1700000000
-            \\"PATH"="C:\\windows\\system32;C:\\windows"
-            \\"TEMP"="C:\\windows\\temp"
-            \\"TMP"="C:\\windows\\temp"
-            \\
-        );
+    if (!fileNonEmpty(allocator, user_reg_path)) {
+        try writeTextFile(allocator, user_reg_path, default_user_reg);
     }
 
     const userdef_reg_path = try std.fmt.allocPrint(allocator, "{s}/userdef.reg", .{prefix});
     defer allocator.free(userdef_reg_path);
-    if (!fileExists(allocator, userdef_reg_path)) {
-        try writeTextFile(allocator, userdef_reg_path,
-            \\VODKA REGISTRY Version 2
-            \\
-        );
+    if (!fileNonEmpty(allocator, userdef_reg_path)) {
+        try writeTextFile(allocator, userdef_reg_path, default_userdef_reg);
     }
 
     var linked: usize = 0;
@@ -295,13 +366,21 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-test "vodka-boot bootstraps complete Vodka prefix layout and .reg hives" {
+test "vodka-boot bootstraps complete Vodka prefix layout and non-empty Shell Folders .reg hives" {
     const allocator = std.testing.allocator;
     const pfx = "/tmp/vodka-boot-unit-test";
+    // Pre-seed 0-byte user.reg and system.reg to ensure empty hives are repaired.
+    try mkdirP(allocator, pfx);
+    try writeTextFile(allocator, pfx ++ "/system.reg", "");
+    try writeTextFile(allocator, pfx ++ "/user.reg", "");
+
     _ = try bootstrapPrefix(allocator, pfx, "/nonexistent-dll-root");
     try std.testing.expect(fileExists(allocator, pfx ++ "/drive_c/windows/system32"));
     try std.testing.expect(fileExists(allocator, pfx ++ "/drive_c/windows/syswow64"));
     try std.testing.expect(fileExists(allocator, pfx ++ "/dosdevices/c:"));
-    try std.testing.expect(fileExists(allocator, pfx ++ "/system.reg"));
-    try std.testing.expect(fileExists(allocator, pfx ++ "/user.reg"));
+    try std.testing.expect(fileNonEmpty(allocator, pfx ++ "/system.reg"));
+    try std.testing.expect(fileNonEmpty(allocator, pfx ++ "/user.reg"));
+    try std.testing.expect(std.mem.indexOf(u8, default_user_reg, "Shell Folders") != null);
+    try std.testing.expect(std.mem.indexOf(u8, default_user_reg, "A520A1A4-1780-4FF6-BD18-167343C5AF16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, default_user_reg, "C:\\\\users\\\\steamuser\\\\AppData\\\\Roaming") != null);
 }

@@ -755,19 +755,28 @@ pub fn thunkEnumDisplayDevicesA(
     _: u32,
 ) callconv(win64_cc) i32 {
     const dd = lp_display_device orelse return 0;
-    if (i_dev_num > 0) return 0;
+    const count = gui_thunks.getMonitorCount();
     const saved_cb = dd.cb;
     dd.* = std.mem.zeroes(DisplayDeviceA);
     dd.cb = if (saved_cb != 0) saved_cb else @sizeOf(DisplayDeviceA);
 
     if (lp_device == null) {
-        copyAsciiZ(&dd.DeviceName, "\\\\.\\DISPLAY1");
-        copyAsciiZ(&dd.DeviceString, "Vodka Primary Display Adapter");
-        dd.StateFlags = DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE;
+        if (i_dev_num >= count) return 0;
+        const mon = gui_thunks.getMonitorByIndex(i_dev_num) orelse return 0;
+        var name_buf: [32]u8 = @splat(0);
+        const name = std.fmt.bufPrint(&name_buf, "\\\\.\\DISPLAY{d}", .{mon.index + 1}) catch "\\\\.\\DISPLAY1";
+        copyAsciiZ(&dd.DeviceName, name);
+        copyAsciiZ(&dd.DeviceString, if (mon.primary) "Vodka Primary Display Adapter" else "Vodka Secondary Display Adapter");
+        dd.StateFlags = DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED | (if (mon.primary) DISPLAY_DEVICE_PRIMARY_DEVICE else 0);
         copyAsciiZ(&dd.DeviceID, "PCI\\VEN_1002&DEV_0001&SUBSYS_00000000&REV_00");
         copyAsciiZ(&dd.DeviceKey, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000001}\\0000");
     } else {
-        copyAsciiZ(&dd.DeviceName, "\\\\.\\DISPLAY1\\Monitor0");
+        if (i_dev_num > 0) return 0;
+        const mon_idx = gui_thunks.parseDisplayDeviceIndexA(lp_device);
+        if (mon_idx >= count) return 0;
+        var name_buf: [32]u8 = @splat(0);
+        const name = std.fmt.bufPrint(&name_buf, "\\\\.\\DISPLAY{d}\\Monitor0", .{mon_idx + 1}) catch "\\\\.\\DISPLAY1\\Monitor0";
+        copyAsciiZ(&dd.DeviceName, name);
         copyAsciiZ(&dd.DeviceString, "Generic PnP Monitor");
         dd.StateFlags = DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED;
         copyAsciiZ(&dd.DeviceID, "MONITOR\\VODKA001\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000");
@@ -785,17 +794,25 @@ pub fn thunkEnumDisplayMonitors(
     dw_data: isize,
 ) callconv(win64_cc) i32 {
     if (lpfn_enum == 0) return 0;
-    const disp = gui_thunks.getPrimaryDisplaySize();
-    var rc = Rect{ .left = 0, .top = 0, .right = @intCast(disp.w), .bottom = @intCast(disp.h) };
-    if (lprc_clip) |clip| {
-        rc.left = @max(rc.left, clip.left);
-        rc.top = @max(rc.top, clip.top);
-        rc.right = @min(rc.right, clip.right);
-        rc.bottom = @min(rc.bottom, clip.bottom);
-        if (rc.left >= rc.right or rc.top >= rc.bottom) return 1;
-    }
     const cb: MonitorEnumProc = @ptrFromInt(lpfn_enum);
-    _ = cb(PRIMARY_HMONITOR, 0, &rc, dw_data);
+    const count = gui_thunks.getMonitorCount();
+    for (0..count) |mi| {
+        const mon = gui_thunks.getMonitorByIndex(mi) orelse continue;
+        var rc = Rect{
+            .left = mon.x,
+            .top = mon.y,
+            .right = mon.x + @as(i32, @intCast(mon.w)),
+            .bottom = mon.y + @as(i32, @intCast(mon.h)),
+        };
+        if (lprc_clip) |clip| {
+            rc.left = @max(rc.left, clip.left);
+            rc.top = @max(rc.top, clip.top);
+            rc.right = @min(rc.right, clip.right);
+            rc.bottom = @min(rc.bottom, clip.bottom);
+            if (rc.left >= rc.right or rc.top >= rc.bottom) continue;
+        }
+        if (cb(gui_thunks.hmonitorForIndex(mi), 0, &rc, dw_data) == 0) break;
+    }
     return 1;
 }
 
@@ -804,6 +821,8 @@ const DisplayMode = struct {
     height: u32,
     bpp: u32,
     freq: u32,
+    pos_x: i32,
+    pos_y: i32,
 };
 
 const standard_resolutions = [_][2]u32{
@@ -823,42 +842,44 @@ const standard_resolutions = [_][2]u32{
 
 const standard_refresh_rates = [_]u32{ 60, 30, 75, 90, 120, 144, 165, 240, 300, 360, 480 };
 
-fn resolveDisplayMode(i_mode_num: u32) ?DisplayMode {
-    const primary_sz = gui_thunks.getPrimaryDisplaySize();
-    const primary_hz = gui_thunks.getPrimaryRefreshHz();
+fn resolveDisplayModeForMonitor(mon_idx: usize, i_mode_num: u32) ?DisplayMode {
+    const mon = gui_thunks.getMonitorByIndex(mon_idx) orelse gui_thunks.getMonitorByIndex(0) orelse return null;
+    const native_w = mon.w;
+    const native_h = mon.h;
+    const native_hz = mon.hz;
     if (i_mode_num == ENUM_CURRENT_SETTINGS) {
-        const active_sz = gui_thunks.getActiveDisplaySize();
-        const active_hz = gui_thunks.getActiveRefreshHz();
-        return .{ .width = active_sz.w, .height = active_sz.h, .bpp = 32, .freq = active_hz };
+        const active_sz = gui_thunks.getMonitorActiveSize(mon.index);
+        const active_hz = gui_thunks.getMonitorActiveHz(mon.index);
+        return .{ .width = active_sz.w, .height = active_sz.h, .bpp = 32, .freq = active_hz, .pos_x = mon.x, .pos_y = mon.y };
     }
     if (i_mode_num == ENUM_REGISTRY_SETTINGS) {
-        return .{ .width = primary_sz.w, .height = primary_sz.h, .bpp = 32, .freq = primary_hz };
+        return .{ .width = native_w, .height = native_h, .bpp = 32, .freq = native_hz, .pos_x = mon.x, .pos_y = mon.y };
     }
     var res_list: [standard_resolutions.len + 1][2]u32 = undefined;
     var res_count: usize = 0;
-    var primary_in_list = false;
+    var native_in_list = false;
     for (standard_resolutions) |r| {
-        if (r[0] <= primary_sz.w and r[1] <= primary_sz.h) {
+        if (r[0] <= native_w and r[1] <= native_h) {
             res_list[res_count] = r;
             res_count += 1;
-            if (r[0] == primary_sz.w and r[1] == primary_sz.h) primary_in_list = true;
+            if (r[0] == native_w and r[1] == native_h) native_in_list = true;
         }
     }
-    if (!primary_in_list) {
-        res_list[res_count] = .{ primary_sz.w, primary_sz.h };
+    if (!native_in_list) {
+        res_list[res_count] = .{ native_w, native_h };
         res_count += 1;
     }
 
     var hz_list: [standard_refresh_rates.len + 1]u32 = undefined;
     var hz_count: usize = 0;
-    var primary_hz_in_list = false;
+    var native_hz_in_list = false;
     for (standard_refresh_rates) |hz| {
         hz_list[hz_count] = hz;
         hz_count += 1;
-        if (hz == primary_hz) primary_hz_in_list = true;
+        if (hz == native_hz) native_hz_in_list = true;
     }
-    if (!primary_hz_in_list) {
-        hz_list[hz_count] = primary_hz;
+    if (!native_hz_in_list) {
+        hz_list[hz_count] = native_hz;
         hz_count += 1;
     }
 
@@ -871,23 +892,28 @@ fn resolveDisplayMode(i_mode_num: u32) ?DisplayMode {
         .height = res_list[res_idx][1],
         .bpp = 32,
         .freq = hz_list[rate_idx],
+        .pos_x = mon.x,
+        .pos_y = mon.y,
     };
 }
 
 pub fn thunkEnumDisplaySettingsA(
-    _: ?[*:0]const u8,
+    lp_device: ?[*:0]const u8,
     i_mode_num: u32,
     lp_dev_mode: ?*DevModeA,
 ) callconv(win64_cc) i32 {
     const dm = lp_dev_mode orelse return 0;
-    const mode = resolveDisplayMode(i_mode_num) orelse return 0;
+    const mon_idx = gui_thunks.parseDisplayDeviceIndexA(lp_device);
+    const mode = resolveDisplayModeForMonitor(mon_idx, i_mode_num) orelse return 0;
     dm.* = std.mem.zeroes(DevModeA);
-    copyAsciiZ(&dm.dmDeviceName, "DISPLAY1");
+    var dev_buf: [32]u8 = @splat(0);
+    const dev_str = std.fmt.bufPrint(&dev_buf, "DISPLAY{d}", .{mon_idx + 1}) catch "DISPLAY1";
+    copyAsciiZ(&dm.dmDeviceName, dev_str);
     dm.dmSpecVersion = 0x0401;
     dm.dmDriverVersion = 0x0401;
     dm.dmSize = @sizeOf(DevModeA);
     dm.dmFields = DM_POSITION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-    dm.dmPosition = .{ .x = 0, .y = 0 };
+    dm.dmPosition = .{ .x = mode.pos_x, .y = mode.pos_y };
     dm.dmLogPixels = 96;
     dm.dmBitsPerPel = mode.bpp;
     dm.dmPelsWidth = mode.width;
@@ -897,19 +923,22 @@ pub fn thunkEnumDisplaySettingsA(
 }
 
 pub fn thunkEnumDisplaySettingsW(
-    _: ?[*:0]const u16,
+    lp_device: ?[*:0]const u16,
     i_mode_num: u32,
     lp_dev_mode: ?*DevModeW,
 ) callconv(win64_cc) i32 {
     const dm = lp_dev_mode orelse return 0;
-    const mode = resolveDisplayMode(i_mode_num) orelse return 0;
+    const mon_idx = gui_thunks.parseDisplayDeviceIndexW(lp_device);
+    const mode = resolveDisplayModeForMonitor(mon_idx, i_mode_num) orelse return 0;
     dm.* = std.mem.zeroes(DevModeW);
-    _ = copyAsciiToUtf16Z(&dm.dmDeviceName, "DISPLAY1");
+    var dev_buf: [32]u8 = @splat(0);
+    const dev_str = std.fmt.bufPrint(&dev_buf, "DISPLAY{d}", .{mon_idx + 1}) catch "DISPLAY1";
+    _ = copyAsciiToUtf16Z(&dm.dmDeviceName, dev_str);
     dm.dmSpecVersion = 0x0401;
     dm.dmDriverVersion = 0x0401;
     dm.dmSize = @sizeOf(DevModeW);
     dm.dmFields = DM_POSITION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-    dm.dmPosition = .{ .x = 0, .y = 0 };
+    dm.dmPosition = .{ .x = mode.pos_x, .y = mode.pos_y };
     dm.dmLogPixels = 96;
     dm.dmBitsPerPel = mode.bpp;
     dm.dmPelsWidth = mode.width;
@@ -919,53 +948,55 @@ pub fn thunkEnumDisplaySettingsW(
 }
 
 pub fn thunkChangeDisplaySettingsW(lp_dev_mode: ?*const DevModeW, dw_flags: u32) callconv(win64_cc) i32 {
-    if ((dw_flags & 0x00000002) != 0) return 0; // CDS_TEST
-    const dm = lp_dev_mode orelse {
-        gui_thunks.resetDisplayModeOverride();
-        return 0;
-    };
-    const w: u32 = if ((dm.dmFields & DM_PELSWIDTH) != 0) dm.dmPelsWidth else 0;
-    const h: u32 = if ((dm.dmFields & DM_PELSHEIGHT) != 0) dm.dmPelsHeight else 0;
-    const hz: u32 = if ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0) dm.dmDisplayFrequency else 0;
-    if (w >= 320 and h >= 200) {
-        gui_thunks.setDisplayModeOverride(w, h, hz);
-    }
-    return 0; // DISP_CHANGE_SUCCESSFUL
+    return thunkChangeDisplaySettingsExW(null, lp_dev_mode, 0, dw_flags, null);
 }
 
 pub fn thunkChangeDisplaySettingsExW(
-    _: ?[*:0]const u16,
+    lp_device: ?[*:0]const u16,
     lp_dev_mode: ?*const DevModeW,
     _: usize,
     dw_flags: u32,
     _: ?*anyopaque,
 ) callconv(win64_cc) i32 {
-    return thunkChangeDisplaySettingsW(lp_dev_mode, dw_flags);
-}
-
-pub fn thunkChangeDisplaySettingsA(lp_dev_mode: ?*const DevModeA, dw_flags: u32) callconv(win64_cc) i32 {
     if ((dw_flags & 0x00000002) != 0) return 0; // CDS_TEST
+    const mon_idx = gui_thunks.parseDisplayDeviceIndexW(lp_device);
     const dm = lp_dev_mode orelse {
-        gui_thunks.resetDisplayModeOverride();
+        gui_thunks.resetDisplayModeOverrideForMonitor(mon_idx);
         return 0;
     };
     const w: u32 = if ((dm.dmFields & DM_PELSWIDTH) != 0) dm.dmPelsWidth else 0;
     const h: u32 = if ((dm.dmFields & DM_PELSHEIGHT) != 0) dm.dmPelsHeight else 0;
     const hz: u32 = if ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0) dm.dmDisplayFrequency else 0;
     if (w >= 320 and h >= 200) {
-        gui_thunks.setDisplayModeOverride(w, h, hz);
+        gui_thunks.setDisplayModeOverrideForMonitor(mon_idx, w, h, hz);
     }
     return 0; // DISP_CHANGE_SUCCESSFUL
 }
 
+pub fn thunkChangeDisplaySettingsA(lp_dev_mode: ?*const DevModeA, dw_flags: u32) callconv(win64_cc) i32 {
+    return thunkChangeDisplaySettingsExA(null, lp_dev_mode, 0, dw_flags, null);
+}
+
 pub fn thunkChangeDisplaySettingsExA(
-    _: ?[*:0]const u8,
+    lp_device: ?[*:0]const u8,
     lp_dev_mode: ?*const DevModeA,
     _: usize,
     dw_flags: u32,
     _: ?*anyopaque,
 ) callconv(win64_cc) i32 {
-    return thunkChangeDisplaySettingsA(lp_dev_mode, dw_flags);
+    if ((dw_flags & 0x00000002) != 0) return 0; // CDS_TEST
+    const mon_idx = gui_thunks.parseDisplayDeviceIndexA(lp_device);
+    const dm = lp_dev_mode orelse {
+        gui_thunks.resetDisplayModeOverrideForMonitor(mon_idx);
+        return 0;
+    };
+    const w: u32 = if ((dm.dmFields & DM_PELSWIDTH) != 0) dm.dmPelsWidth else 0;
+    const h: u32 = if ((dm.dmFields & DM_PELSHEIGHT) != 0) dm.dmPelsHeight else 0;
+    const hz: u32 = if ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0) dm.dmDisplayFrequency else 0;
+    if (w >= 320 and h >= 200) {
+        gui_thunks.setDisplayModeOverrideForMonitor(mon_idx, w, h, hz);
+    }
+    return 0; // DISP_CHANGE_SUCCESSFUL
 }
 
 const EnumWndProc = *const fn (usize, isize) callconv(win64_cc) i32;
@@ -1506,12 +1537,17 @@ pub fn thunkToUnicode(
     return 1;
 }
 
-pub fn thunkMonitorFromPoint(_: u64, _: u32) callconv(win64_cc) usize {
-    return PRIMARY_HMONITOR;
+pub fn thunkMonitorFromPoint(pt_packed: u64, _: u32) callconv(win64_cc) usize {
+    const px: i32 = @bitCast(@as(u32, @truncate(pt_packed)));
+    const py: i32 = @bitCast(@as(u32, @truncate(pt_packed >> 32)));
+    return gui_thunks.hmonitorForIndex(gui_thunks.findMonitorIndexForPoint(px, py));
 }
 
-pub fn thunkMonitorFromRect(_: ?*const Rect, _: u32) callconv(win64_cc) usize {
-    return PRIMARY_HMONITOR;
+pub fn thunkMonitorFromRect(lprc: ?*const Rect, _: u32) callconv(win64_cc) usize {
+    const rc = lprc orelse return PRIMARY_HMONITOR;
+    const cx = rc.left + @divTrunc(rc.right - rc.left, 2);
+    const cy = rc.top + @divTrunc(rc.bottom - rc.top, 2);
+    return gui_thunks.hmonitorForIndex(gui_thunks.findMonitorIndexForPoint(cx, cy));
 }
 
 pub fn thunkMsgWaitForMultipleObjects(
@@ -2907,6 +2943,50 @@ pub fn thunkDefSubclassProc(hwnd: usize, msg: u32, w_param: usize, l_param: isiz
 // Public Symbol & Ordinal Resolvers
 // ============================================================================
 
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, name: []const u8) ?usize {
+    if (std.mem.eql(u8, name, "GetDpiForMonitor")) {
+        return if (domain == .ole_com_shell or domain == .user_imm_uia) @intFromPtr(&thunkGetDpiForMonitor) else null;
+    }
+    if (std.mem.eql(u8, name, "GetDeviceCaps")) {
+        return if (domain == .gdi_dwm) @intFromPtr(&thunkGetDeviceCaps) else null;
+    }
+    if (std.mem.startsWith(u8, name, "Dwm")) {
+        return if (domain == .gdi_dwm) resolve(name) else null;
+    }
+    if (std.mem.startsWith(u8, name, "HidD_") or std.mem.startsWith(u8, name, "HidP_")) {
+        return if (domain == .xinput_hid) resolve(name) else null;
+    }
+    if (std.mem.startsWith(u8, name, "SetupDi")) {
+        return if (domain == .kernel_advapi_sys) resolve(name) else null;
+    }
+    if (std.mem.startsWith(u8, name, "waveIn") or std.mem.startsWith(u8, name, "waveOut")) {
+        return if (domain == .audio_mm) resolve(name) else null;
+    }
+    const is_net = std.mem.startsWith(u8, name, "WSA") or
+        std.mem.eql(u8, name, "__WSAFDIsSet") or
+        std.mem.eql(u8, name, "FreeAddrInfoExW") or
+        std.mem.eql(u8, name, "GetAddrInfoExCancel") or
+        std.mem.eql(u8, name, "GetAddrInfoExW") or
+        std.mem.eql(u8, name, "freeaddrinfo") or
+        std.mem.eql(u8, name, "getaddrinfo") or
+        std.mem.eql(u8, name, "getnameinfo") or
+        std.mem.eql(u8, name, "inet_ntoa") or
+        std.mem.eql(u8, name, "gethostbyaddr") or
+        std.mem.eql(u8, name, "gethostbyname") or
+        std.mem.eql(u8, name, "getprotobyname") or
+        std.mem.startsWith(u8, name, "GetAdapters") or
+        std.mem.eql(u8, name, "GetIfEntry") or
+        std.mem.eql(u8, name, "GetNetworkParams") or
+        std.mem.startsWith(u8, name, "Icmp") or
+        std.mem.startsWith(u8, name, "WinHttp");
+    if (is_net) {
+        return if (domain == .winsock_net) resolve(name) else null;
+    }
+    return if (domain == .user_imm_uia) resolve(name) else null;
+}
+
 pub fn resolve(name: []const u8) ?usize {
     const map = .{
         // User32 (69)
@@ -2963,9 +3043,6 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "GetPointerType", @intFromPtr(&thunkGetPointerType) },
         .{ "GetProcessDefaultLayout", @intFromPtr(&thunkGetProcessDefaultLayout) },
         .{ "GetRawInputBuffer", @intFromPtr(&thunkGetRawInputBuffer) },
-        .{ "GetRawInputData", @intFromPtr(&thunkGetRawInputData) },
-        .{ "GetRawInputDeviceInfoW", @intFromPtr(&thunkGetRawInputDeviceInfoW) },
-        .{ "GetRawInputDeviceList", @intFromPtr(&thunkGetRawInputDeviceList) },
         .{ "GetUserObjectInformationA", @intFromPtr(&thunkGetUserObjectInformationA) },
         .{ "GetWindowPlacement", @intFromPtr(&thunkGetWindowPlacement) },
         .{ "IsClipboardFormatAvailable", @intFromPtr(&thunkIsClipboardFormatAvailable) },
@@ -2990,13 +3067,10 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "RegisterDeviceNotificationW", @intFromPtr(&thunkRegisterDeviceNotificationW) },
         .{ "RegisterRawInputDevices", @intFromPtr(&thunkRegisterRawInputDevices) },
         .{ "RegisterWindowMessageA", @intFromPtr(&thunkRegisterWindowMessageA) },
-        .{ "ReleaseCapture", @intFromPtr(&thunkReleaseCapture) },
         .{ "SendDlgItemMessageA", @intFromPtr(&thunkSendDlgItemMessageW) },
         .{ "SendDlgItemMessageW", @intFromPtr(&thunkSendDlgItemMessageW) },
         .{ "SendMessageTimeoutA", @intFromPtr(&thunkSendMessageTimeoutA) },
-        .{ "SetCapture", @intFromPtr(&thunkSetCapture) },
         .{ "SetClipboardData", @intFromPtr(&thunkSetClipboardData) },
-        .{ "SetCursorPos", @intFromPtr(&thunkSetCursorPos) },
         .{ "SetDlgItemInt", @intFromPtr(&thunkSetDlgItemInt) },
         .{ "SetDlgItemTextA", @intFromPtr(&thunkSetDlgItemTextA) },
         .{ "SetDlgItemTextW", @intFromPtr(&thunkSetDlgItemTextW) },
@@ -3008,21 +3082,11 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "ValidateRect", @intFromPtr(&thunkValidateRect) },
         // SHCore (1)
         .{ "GetDpiForMonitor", @intFromPtr(&thunkGetDpiForMonitor) },
-        // GDI32 (4)
+        // GDI32 (1)
         .{ "GetDeviceCaps", @intFromPtr(&thunkGetDeviceCaps) },
-        .{ "ChoosePixelFormat", @intFromPtr(&thunkChoosePixelFormat) },
-        .{ "SetPixelFormat", @intFromPtr(&thunkSetPixelFormat) },
-        .{ "SwapBuffers", @intFromPtr(&thunkSwapBuffers) },
         // DWMAPI (2)
         .{ "DwmGetWindowAttribute", @intFromPtr(&thunkDwmGetWindowAttribute) },
         .{ "DwmSetWindowAttribute", @intFromPtr(&thunkDwmSetWindowAttribute) },
-        // OpenGL32 (6)
-        .{ "wglCreateContext", @intFromPtr(&thunkWglCreateContext) },
-        .{ "wglDeleteContext", @intFromPtr(&thunkWglDeleteContext) },
-        .{ "wglGetCurrentContext", @intFromPtr(&thunkWglGetCurrentContext) },
-        .{ "wglGetCurrentDC", @intFromPtr(&thunkWglGetCurrentDC) },
-        .{ "wglGetProcAddress", @intFromPtr(&thunkWglGetProcAddress) },
-        .{ "wglMakeCurrent", @intFromPtr(&thunkWglMakeCurrent) },
         // IMM32 (8)
         .{ "ImmAssociateContext", @intFromPtr(&thunkImmAssociateContext) },
         .{ "ImmAssociateContextEx", @intFromPtr(&thunkImmAssociateContextEx) },
@@ -3224,25 +3288,22 @@ test "resolve covers all required User32, SHCore, GDI32, DWM, GL, IMM, HID, Setu
         "GetClassNameW", "GetClipboardData", "GetDisplayConfigBufferSizes", "GetDoubleClickTime",
         "GetKeyNameTextW", "GetKeyboardLayout", "GetKeyboardLayoutNameW", "GetMessageExtraInfo",
         "GetParent", "GetPointerInfo", "GetProcessDefaultLayout", "GetRawInputBuffer",
-        "GetRawInputData", "GetRawInputDeviceInfoW", "GetRawInputDeviceList", "GetUserObjectInformationA",
+        "GetUserObjectInformationA",
         "GetWindowPlacement", "IsClipboardFormatAvailable", "IsIconic", "IsMouseInPointerEnabled",
         "KillTimer", "LoadImageW", "MapVirtualKeyA", "MapVirtualKeyExA",
         "MapVirtualKeyW", "MonitorFromPoint", "MonitorFromRect", "MsgWaitForMultipleObjects",
         "OffsetRect", "OpenClipboard", "PtInRect", "QueryDisplayConfig",
         "RegisterClipboardFormatW", "RegisterDeviceNotificationW", "RegisterRawInputDevices", "RegisterWindowMessageA",
-        "ReleaseCapture", "SendDlgItemMessageW", "SendMessageTimeoutA", "SetCapture",
-        "SetClipboardData", "SetCursorPos", "SetDlgItemTextA", "SetDlgItemTextW",
+        "SendDlgItemMessageW", "SendMessageTimeoutA",
+        "SetClipboardData", "SetDlgItemTextA", "SetDlgItemTextW",
         "SetTimer", "ToUnicode", "TrackMouseEvent", "UnregisterDeviceNotification",
         "ValidateRect",
         // SHCore
         "GetDpiForMonitor",
         // GDI32
-        "GetDeviceCaps", "ChoosePixelFormat", "SetPixelFormat", "SwapBuffers",
+        "GetDeviceCaps",
         // DWMAPI
         "DwmGetWindowAttribute", "DwmSetWindowAttribute",
-        // OpenGL32
-        "wglCreateContext", "wglDeleteContext", "wglGetCurrentContext", "wglGetCurrentDC",
-        "wglGetProcAddress", "wglMakeCurrent",
         // IMM32
         "ImmAssociateContext", "ImmAssociateContextEx", "ImmGetCompositionStringW", "ImmGetContext",
         "ImmGetConversionStatus", "ImmNotifyIME", "ImmReleaseContext", "ImmSetCompositionStringW",

@@ -2,14 +2,16 @@
 // Copyright (c) 2026 buntatoes
 //
 // Universal Win32, UCRT, MSVCP140 (C++14/17/20 STL), OLEAUT32, and WLDAP32
-// runtime thunks for libvodka_ntdll.so (Unreal Engine 4 / general Win64 titles).
+// runtime thunks for libvodka_ntdll.so.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const dll_domain = @import("dll_domain.zig");
 const path_mod = @import("path.zig");
 const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
+const gui_thunks = @import("gui_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 const linux = std.os.linux;
@@ -359,16 +361,32 @@ const DisplayDeviceW = extern struct {
     device_key: [128]u16,
 };
 
-pub fn thunkEnumDisplayDevicesW(_: ?[*:0]const u16, dev_num: u32, dd_opt: ?*DisplayDeviceW, _: u32) callconv(win64_cc) i32 {
-    if (dev_num != 0) return 0;
+pub fn thunkEnumDisplayDevicesW(lp_device: ?[*:0]const u16, dev_num: u32, dd_opt: ?*DisplayDeviceW, _: u32) callconv(win64_cc) i32 {
     const dd = dd_opt orelse return 0;
+    const count = gui_thunks.getMonitorCount();
     const cb = dd.cb;
     @memset(std.mem.asBytes(dd), 0);
     dd.cb = cb;
-    _ = writeUtf16Ascii(&dd.device_name, dd.device_name.len, "\\\\.\\DISPLAY1");
-    _ = writeUtf16Ascii(&dd.device_string, dd.device_string.len, "Vodka Display Adapter");
-    dd.state_flags = 0x0000_0005; // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
-    _ = writeUtf16Ascii(&dd.device_id, dd.device_id.len, "PCI\\VEN_1002&DEV_744C");
+    if (lp_device == null) {
+        if (dev_num >= count) return 0;
+        const mon = gui_thunks.getMonitorByIndex(dev_num) orelse return 0;
+        var name_buf: [32]u8 = @splat(0);
+        const name = std.fmt.bufPrint(&name_buf, "\\\\.\\DISPLAY{d}", .{mon.index + 1}) catch "\\\\.\\DISPLAY1";
+        _ = writeUtf16Ascii(&dd.device_name, dd.device_name.len, name);
+        _ = writeUtf16Ascii(&dd.device_string, dd.device_string.len, if (mon.primary) "Vodka Primary Display Adapter" else "Vodka Secondary Display Adapter");
+        dd.state_flags = 0x0000_0001 | (if (mon.primary) @as(u32, 0x0000_0004) else 0); // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
+        _ = writeUtf16Ascii(&dd.device_id, dd.device_id.len, "PCI\\VEN_1002&DEV_744C");
+    } else {
+        if (dev_num != 0) return 0;
+        const mon_idx = gui_thunks.parseDisplayDeviceIndexW(lp_device);
+        if (mon_idx >= count) return 0;
+        var name_buf: [32]u8 = @splat(0);
+        const name = std.fmt.bufPrint(&name_buf, "\\\\.\\DISPLAY{d}\\Monitor0", .{mon_idx + 1}) catch "\\\\.\\DISPLAY1\\Monitor0";
+        _ = writeUtf16Ascii(&dd.device_name, dd.device_name.len, name);
+        _ = writeUtf16Ascii(&dd.device_string, dd.device_string.len, "Generic PnP Monitor");
+        dd.state_flags = 0x0000_0001 | 0x0000_0002;
+        _ = writeUtf16Ascii(&dd.device_id, dd.device_id.len, "MONITOR\\VODKA001");
+    }
     return 1;
 }
 
@@ -1758,8 +1776,12 @@ pub fn thunkWgetenv(varname_w: ?[*:0]const u16) callconv(win64_cc) ?[*:0]const u
     defer allocator.free(name_u);
     const name_z = allocator.dupeSentinel(u8, name_u, 0) catch return null;
     defer allocator.free(name_z);
-    const val_c = std.c.getenv(name_z.ptr) orelse return null;
-    const val_s = std.mem.span(val_c);
+    const val_s: []const u8 = if (std.c.getenv(name_z.ptr)) |val_c|
+        std.mem.span(val_c)
+    else if (os_thunks.fallbackWinEnvVar(name_u)) |fb|
+        fb
+    else
+        return null;
     const slot = g_wgetenv_idx.fetchAdd(1, .monotonic) % g_wgetenv_ring.len;
     _ = writeUtf16Ascii(&g_wgetenv_ring[slot], g_wgetenv_ring[slot].len, val_s);
     return @ptrCast(&g_wgetenv_ring[slot]);
@@ -2144,7 +2166,7 @@ fn thunkLdapUnavailable() callconv(win64_cc) u32 {
 
 const Entry = struct { name: []const u8, addr: usize };
 
-fn buildTable() [309]Entry {
+fn buildTable() [307]Entry {
     return .{
         // USER32.dll
         .{ .name = "wsprintfW", .addr = @intFromPtr(&thunkWsprintfW) },
@@ -2153,8 +2175,6 @@ fn buildTable() [309]Entry {
         .{ .name = "GetSystemMenu", .addr = @intFromPtr(&thunkGetSystemMenu) },
         .{ .name = "EnableMenuItem", .addr = @intFromPtr(&thunkEnableMenuItem) },
         .{ .name = "IsZoomed", .addr = @intFromPtr(&thunkIsZoomed) },
-        .{ .name = "SetActiveWindow", .addr = @intFromPtr(&thunkSetActiveWindow) },
-        .{ .name = "GetTopWindow", .addr = @intFromPtr(&thunkGetTopWindow) },
         .{ .name = "SetWindowPlacement", .addr = @intFromPtr(&thunkSetWindowPlacement) },
         .{ .name = "SetWindowRgn", .addr = @intFromPtr(&thunkSetWindowRgn) },
         .{ .name = "GetClassLongPtrW", .addr = @intFromPtr(&thunkGetClassLongPtrW) },
@@ -2475,6 +2495,46 @@ fn buildTable() [309]Entry {
     };
 }
 
+fn searchRange(table: []const Entry, first_name: []const u8, last_name: []const u8, target: []const u8) ?usize {
+    var in_range = false;
+    for (table) |entry| {
+        if (!in_range and std.mem.eql(u8, entry.name, first_name)) in_range = true;
+        if (in_range) {
+            if (std.mem.eql(u8, entry.name, target)) return entry.addr;
+            if (std.mem.eql(u8, entry.name, last_name)) break;
+        }
+    }
+    return null;
+}
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    const table = buildTable();
+    switch (domain) {
+        .user_imm_uia => return searchRange(&table, "wsprintfW", "SendInput", func_name),
+        .gdi_dwm => return if (std.mem.eql(u8, func_name, "SetTextAlign")) @intFromPtr(&thunkSetTextAlign) else null,
+        .audio_mm => return searchRange(&table, "AvSetMmThreadCharacteristicsA", "AvRevertMmThreadCharacteristics", func_name),
+        .crt => {
+            if (searchRange(&table, "_set_purecall_handler", "?unshift@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", func_name)) |a| return a;
+            if (searchRange(&table, "_Mtx_init", "_Query_perf_frequency", func_name)) |a| return a;
+            if (searchRange(&table, "_fpclass", "__telemetry_main_return_trigger", func_name)) |a| return a;
+            return null;
+        },
+        .ntdll => {
+            if (std.mem.eql(u8, func_name, "strnlen")) return @intFromPtr(&thunkStrnlen);
+            return null;
+        },
+        .kernel_advapi_sys => {
+            if (searchRange(&table, "CopyFileA", "CryptSignHashW", func_name)) |a| return a;
+            if (searchRange(&table, "GetLogicalProcessorInformation", "HeapWalk", func_name)) |a| return a;
+            if (std.mem.eql(u8, func_name, "GetQueuedCompletionStatusEx") or std.mem.eql(u8, func_name, "lstrlenW")) return resolve(func_name);
+            if (searchRange(&table, "SystemFunction036", "CommitTransaction", func_name)) |a| return a;
+            if (searchRange(&table, "SearchPathW", "GetSystemWindowsDirectoryA", func_name)) |a| return a;
+            return null;
+        },
+        else => return null,
+    }
+}
+
 pub fn resolve(func_name: []const u8) ?usize {
     const table = buildTable();
     for (&table) |entry| {
@@ -2509,7 +2569,7 @@ pub fn resolveOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
     return null;
 }
 
-test "ue4_win32_thunks wsprintfW, CopyFileA, MSVCP140, and ordinal resolution" {
+test "msvcp_win32_thunks wsprintfW, CopyFileA, MSVCP140, domain coverage, and ordinal resolution" {
     // wsprintfW formatting test
     const fmt_w = [_:0]u16{ '%', 's', '\\', 'B', 'i', 'n', '_', '%', 'd', '_', '%', '0', '4', 'X', 0 };
     const sub_w = [_:0]u16{ 'F', 'S', 'D', 0 };
@@ -2525,9 +2585,21 @@ test "ue4_win32_thunks wsprintfW, CopyFileA, MSVCP140, and ordinal resolution" {
     try std.testing.expect(resolveOrdinal("WLDAP32.dll", 200) != null);
     try std.testing.expect(resolveOrdinal("WLDAP32.dll", 301) != null);
 
-    // Table lookup completeness
+    // Table lookup & per-domain reachability completeness
     const table = buildTable();
+    const all_domains = [_]dll_domain.DllDomain{
+        .ntdll, .kernel_advapi_sys, .user_imm_uia, .gdi_dwm, .crt, .audio_mm,
+    };
     for (&table) |e| {
         try std.testing.expectEqual(e.addr, resolve(e.name).?);
+        var domain_hit = false;
+        for (all_domains) |d| {
+            if (resolveForDomain(d, e.name)) |addr| {
+                try std.testing.expectEqual(e.addr, addr);
+                domain_hit = true;
+                break;
+            }
+        }
+        try std.testing.expect(domain_hit);
     }
 }

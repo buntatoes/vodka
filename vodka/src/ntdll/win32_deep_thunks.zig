@@ -15,6 +15,8 @@ const builtin = @import("builtin");
 const path_mod = @import("path.zig");
 const os_thunks = @import("os_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
+const ucrt_sys_thunks = @import("ucrt_sys_thunks.zig");
+const dll_domain = @import("dll_domain.zig");
 const seh = @import("seh.zig");
 const teb = @import("teb.zig");
 
@@ -1047,10 +1049,102 @@ const SystemInfo = extern struct {
     wProcessorRevision: u16,
 };
 
+pub const CpuIdFeatures = struct {
+    level: u16 = 6,
+    revision: u16 = 1,
+    leaf1_ecx: u32 = 0,
+    leaf1_edx: u32 = 0,
+    leaf7_ebx: u32 = 0,
+    ext1_edx: u32 = 0,
+};
+
+pub fn parseCpuIdSignature(eax: u32) struct { level: u16, revision: u16 } {
+    const stepping: u16 = @intCast(eax & 0xF);
+    const base_model: u16 = @intCast((eax >> 4) & 0xF);
+    const base_family: u16 = @intCast((eax >> 8) & 0xF);
+    const ext_model: u16 = @intCast((eax >> 16) & 0xF);
+    const ext_family: u16 = @intCast((eax >> 20) & 0xFF);
+    const family: u16 = if (base_family == 0xF) base_family + ext_family else base_family;
+    const model: u16 = if (base_family == 6 or base_family == 0xF) (ext_model << 4) | base_model else base_model;
+    return .{
+        .level = if (family != 0) family else 6,
+        .revision = (model << 8) | stepping,
+    };
+}
+
+fn cpuidRaw(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
+    if (builtin.cpu.arch != .x86_64) return .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [in_eax] "{eax}" (leaf),
+          [in_ecx] "{ecx}" (subleaf),
+    );
+    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+}
+
+var g_cpu_probed: bool = false;
+var g_cpu_info: CpuIdFeatures = .{};
+
+pub fn probeHostCpuInfo() CpuIdFeatures {
+    if (g_cpu_probed) return g_cpu_info;
+    g_cpu_probed = true;
+    if (builtin.cpu.arch == .x86_64) {
+        const l0 = cpuidRaw(0, 0);
+        const l1 = cpuidRaw(1, 0);
+        const sig = parseCpuIdSignature(l1.eax);
+        var l7_ebx: u32 = 0;
+        if (l0.eax >= 7) {
+            l7_ebx = cpuidRaw(7, 0).ebx;
+        }
+        const le0 = cpuidRaw(0x80000000, 0);
+        var ext1_edx: u32 = 0;
+        if (le0.eax >= 0x80000001) {
+            ext1_edx = cpuidRaw(0x80000001, 0).edx;
+        }
+        g_cpu_info = .{
+            .level = sig.level,
+            .revision = sig.revision,
+            .leaf1_ecx = l1.ecx,
+            .leaf1_edx = l1.edx,
+            .leaf7_ebx = l7_ebx,
+            .ext1_edx = ext1_edx,
+        };
+    }
+    return g_cpu_info;
+}
+
+pub fn evalProcessorFeature(cpu: CpuIdFeatures, feature: u32) i32 {
+    return switch (feature) {
+        6 => if ((cpu.leaf1_edx & (1 << 25)) != 0) 1 else 0, // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
+        10 => if ((cpu.leaf1_edx & (1 << 26)) != 0) 1 else 0, // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+        12 => 1, // PF_NX_ENABLED (always enabled on 64-bit Linux)
+        13 => if ((cpu.leaf1_ecx & (1 << 0)) != 0) 1 else 0, // PF_SSE3_INSTRUCTIONS_AVAILABLE
+        14 => if ((cpu.leaf1_ecx & (1 << 13)) != 0) 1 else 0, // PF_COMPARE_EXCHANGE128 (CMPXCHG16B)
+        17 => if ((cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_XSAVE_ENABLED (OSXSAVE)
+        23 => 1, // PF_FASTFAIL_AVAILABLE
+        32 => if ((cpu.ext1_edx & (1 << 27)) != 0) 1 else 0, // PF_RDTSCP_INSTRUCTION_AVAILABLE
+        36 => if ((cpu.leaf1_ecx & (1 << 9)) != 0) 1 else 0, // PF_SSSE3_INSTRUCTIONS_AVAILABLE
+        37 => if ((cpu.leaf1_ecx & (1 << 19)) != 0) 1 else 0, // PF_SSE4_1_INSTRUCTIONS_AVAILABLE
+        38 => if ((cpu.leaf1_ecx & (1 << 20)) != 0) 1 else 0, // PF_SSE4_2_INSTRUCTIONS_AVAILABLE
+        39 => if ((cpu.leaf1_ecx & (1 << 28)) != 0 and (cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_AVX_INSTRUCTIONS_AVAILABLE
+        40 => if ((cpu.leaf7_ebx & (1 << 5)) != 0 and (cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_AVX2_INSTRUCTIONS_AVAILABLE
+        41 => if ((cpu.leaf7_ebx & (1 << 16)) != 0 and (cpu.leaf1_ecx & (1 << 27)) != 0) 1 else 0, // PF_AVX512F_INSTRUCTIONS_AVAILABLE
+        else => 0,
+    };
+}
+
 pub fn thunkGetSystemInfo(si: ?*SystemInfo) callconv(win64_cc) void {
     const s = si orelse return;
     const ncpu_raw = sysconf(84); // _SC_NPROCESSORS_ONLN
     const ncpu: u32 = if (ncpu_raw > 0) @intCast(@min(ncpu_raw, 64)) else 4;
+    const cpu = probeHostCpuInfo();
     s.* = .{
         .wProcessorArchitecture = 9, // PROCESSOR_ARCHITECTURE_AMD64
         .wReserved = 0,
@@ -1061,8 +1155,8 @@ pub fn thunkGetSystemInfo(si: ?*SystemInfo) callconv(win64_cc) void {
         .dwNumberOfProcessors = ncpu,
         .dwProcessorType = 8664,
         .dwAllocationGranularity = 65536,
-        .wProcessorLevel = 25,
-        .wProcessorRevision = 1,
+        .wProcessorLevel = cpu.level,
+        .wProcessorRevision = cpu.revision,
     };
 }
 
@@ -1114,10 +1208,7 @@ pub fn thunkGetSystemTimeAsFileTime(ft: ?*FileTime) callconv(win64_cc) void {
 }
 
 pub fn thunkIsProcessorFeaturePresent(feature: u32) callconv(win64_cc) i32 {
-    return switch (feature) {
-        6, 10, 12, 13, 14, 17, 23 => 1, // SSE, SSE2, CMPXCHG16B, SSE3, XSAVE, RDTSCP, FASTFAIL
-        else => 0,
-    };
+    return evalProcessorFeature(probeHostCpuInfo(), feature);
 }
 pub fn thunkEncodePointer(p: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
     return p;
@@ -1550,103 +1641,16 @@ pub fn thunkWcscmp(a: ?[*:0]const u16, b: ?[*:0]const u16) callconv(win64_cc) c_
     }
 }
 
-// Win64 va_list formatter for MinGW/UCRT printf/snprintf/vsnprintf/vfprintf
-fn formatWin64VaList(out: []u8, fmt: []const u8, va_raw: ?[*]const u64) usize {
-    var pos: usize = 0;
-    var fi: usize = 0;
-    var arg_i: usize = 0;
-    while (fi < fmt.len) {
-        if (fmt[fi] != '%' or fi + 1 >= fmt.len) {
-            if (pos + 1 < out.len) out[pos] = fmt[fi];
-            pos += 1;
-            fi += 1;
-            continue;
-        }
-        fi += 1;
-        if (fmt[fi] == '%') {
-            if (pos + 1 < out.len) out[pos] = '%';
-            pos += 1;
-            fi += 1;
-            continue;
-        }
-        // Skip flags, width, precision, length modifiers
-        while (fi < fmt.len and (fmt[fi] == '-' or fmt[fi] == '+' or fmt[fi] == ' ' or fmt[fi] == '0' or fmt[fi] == '#')) : (fi += 1) {}
-        while (fi < fmt.len and fmt[fi] >= '0' and fmt[fi] <= '9') : (fi += 1) {}
-        if (fi < fmt.len and fmt[fi] == '.') {
-            fi += 1;
-            while (fi < fmt.len and fmt[fi] >= '0' and fmt[fi] <= '9') : (fi += 1) {}
-        }
-        var is_long: u8 = 0;
-        while (fi < fmt.len and (fmt[fi] == 'l' or fmt[fi] == 'h' or fmt[fi] == 'z' or fmt[fi] == 'I')) : (fi += 1) {
-            if (fmt[fi] == 'l' or fmt[fi] == 'z') is_long += 1;
-            if (fmt[fi] == 'I' and fi + 2 < fmt.len and fmt[fi + 1] == '6' and fmt[fi + 2] == '4') {
-                is_long = 2;
-                fi += 2;
-            }
-        }
-        if (fi >= fmt.len) break;
-        const spec = fmt[fi];
-        fi += 1;
-        const val: u64 = if (va_raw) |va| va[arg_i] else 0;
-        arg_i += 1;
-
-        var tmp: [64]u8 = undefined;
-        const piece: []const u8 = switch (spec) {
-            's' => if (val != 0) std.mem.span(@as([*:0]const u8, @ptrFromInt(@as(usize, @intCast(val))))) else "(null)",
-            'c' => blk: {
-                tmp[0] = @truncate(val);
-                break :blk tmp[0..1];
-            },
-            'd', 'i' => blk: {
-                const sv: i64 = if (is_long >= 2) @bitCast(val) else @as(i64, @as(i32, @bitCast(@as(u32, @truncate(val)))));
-                break :blk std.fmt.bufPrint(&tmp, "{d}", .{sv}) catch "";
-            },
-            'u' => blk: {
-                const uv: u64 = if (is_long >= 2) val else @as(u32, @truncate(val));
-                break :blk std.fmt.bufPrint(&tmp, "{d}", .{uv}) catch "";
-            },
-            'x' => blk: {
-                const uv: u64 = if (is_long >= 2) val else @as(u32, @truncate(val));
-                break :blk std.fmt.bufPrint(&tmp, "{x}", .{uv}) catch "";
-            },
-            'X' => blk: {
-                const uv: u64 = if (is_long >= 2) val else @as(u32, @truncate(val));
-                break :blk std.fmt.bufPrint(&tmp, "{X}", .{uv}) catch "";
-            },
-            'p' => std.fmt.bufPrint(&tmp, "0x{x}", .{val}) catch "",
-            'f', 'g', 'e' => blk: {
-                const fv: f64 = @bitCast(val);
-                break :blk std.fmt.bufPrint(&tmp, "{d:.3}", .{fv}) catch "";
-            },
-            else => "",
-        };
-        for (piece) |ch| {
-            if (pos + 1 < out.len) out[pos] = ch;
-            pos += 1;
-        }
-    }
-    if (out.len > 0) out[@min(pos, out.len - 1)] = 0;
-    return pos;
-}
-
-pub fn thunkStdioCommonVsprintf(_: u64, dst: ?[*]u8, cap: usize, fmt_c: ?[*:0]const u8, _: ?*anyopaque, va: ?[*]const u64) callconv(win64_cc) c_int {
-    const f = fmt_c orelse return -1;
-    var scratch: [2048]u8 = undefined;
-    const buf = if (dst != null and cap > 0) dst.?[0..cap] else &scratch;
-    return @intCast(formatWin64VaList(buf, std.mem.span(f), va));
+pub fn thunkStdioCommonVsprintf(opts: u64, dst: ?[*]u8, cap: usize, fmt_c: ?[*:0]const u8, locale: ?*anyopaque, va: ?[*]const u64) callconv(win64_cc) c_int {
+    return @intCast(ucrt_sys_thunks.thunkStdioCommonVsprintf(opts, dst, cap, fmt_c, locale, va));
 }
 
 pub fn thunkVsnprintf(dst: ?[*]u8, cap: usize, fmt_c: ?[*:0]const u8, va: ?[*]const u64) callconv(win64_cc) c_int {
-    return thunkStdioCommonVsprintf(0, dst, cap, fmt_c, null, va);
+    return @intCast(ucrt_sys_thunks.thunkStdioCommonVsprintf(0, dst, cap, fmt_c, null, va));
 }
 
-pub fn thunkVfprintf(_: ?*anyopaque, fmt_c: ?[*:0]const u8, va: ?[*]const u64) callconv(win64_cc) c_int {
-    const f = fmt_c orelse return -1;
-    var buf: [4096]u8 = undefined;
-    const n = formatWin64VaList(&buf, std.mem.span(f), va);
-    const out_n = @min(n, buf.len - 1);
-    _ = write(1, &buf, out_n);
-    return @intCast(n);
+pub fn thunkVfprintf(stream: ?*anyopaque, fmt_c: ?[*:0]const u8, va: ?[*]const u64) callconv(win64_cc) c_int {
+    return @intCast(ucrt_sys_thunks.thunkStdioCommonVfprintf(0, stream, fmt_c, null, va));
 }
 
 pub fn thunkCSpecificHandler(_: ?*anyopaque, _: usize, _: ?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
@@ -1778,6 +1782,69 @@ pub fn thunkWcrtomb(s: ?[*]u8, wc: u16, _: ?*anyopaque) callconv(win64_cc) usize
     return 1;
 }
 
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    const is_winhttp = std.mem.startsWith(u8, func_name, "WinHttp");
+    const is_crt = switch (func_name.len) {
+        0 => false,
+        else => std.mem.eql(u8, func_name, "_errno") or
+            std.mem.eql(u8, func_name, "calloc") or
+            std.mem.eql(u8, func_name, "realloc") or
+            std.mem.eql(u8, func_name, "puts") or
+            std.mem.eql(u8, func_name, "putchar") or
+            std.mem.eql(u8, func_name, "strerror") or
+            std.mem.eql(u8, func_name, "time") or
+            std.mem.eql(u8, func_name, "clock") or
+            std.mem.eql(u8, func_name, "setlocale") or
+            std.mem.eql(u8, func_name, "signal") or
+            std.mem.eql(u8, func_name, "_lock") or
+            std.mem.eql(u8, func_name, "_unlock") or
+            std.mem.eql(u8, func_name, "_write") or
+            std.mem.eql(u8, func_name, "_read") or
+            std.mem.eql(u8, func_name, "_close") or
+            std.mem.eql(u8, func_name, "_lseeki64") or
+            std.mem.eql(u8, func_name, "___lc_codepage_func") or
+            std.mem.eql(u8, func_name, "__iob_func") or
+            std.mem.eql(u8, func_name, "memchr") or
+            std.mem.eql(u8, func_name, "strcpy") or
+            std.mem.eql(u8, func_name, "strncpy") or
+            std.mem.eql(u8, func_name, "strtol") or
+            std.mem.eql(u8, func_name, "strtoul") or
+            std.mem.eql(u8, func_name, "mbrtowc") or
+            std.mem.eql(u8, func_name, "wcrtomb") or
+            std.mem.eql(u8, func_name, "vsnprintf") or
+            std.mem.eql(u8, func_name, "_vsnprintf") or
+            std.mem.eql(u8, func_name, "vfprintf") or
+            std.mem.eql(u8, func_name, "__C_specific_handler"),
+    };
+
+    switch (domain) {
+        .winsock_net => return if (is_winhttp) resolveDeepWin32Thunk(func_name) else null,
+        .crt => return if (is_crt) resolveDeepWin32Thunk(func_name) else null,
+        .ntdll => {
+            if (std.mem.startsWith(u8, func_name, "Rtl") or
+                std.mem.eql(u8, func_name, "EncodePointer") or
+                std.mem.eql(u8, func_name, "DecodePointer") or
+                std.mem.eql(u8, func_name, "__C_specific_handler") or
+                std.mem.eql(u8, func_name, "_vsnprintf") or
+                std.mem.eql(u8, func_name, "vsnprintf") or
+                std.mem.eql(u8, func_name, "memchr") or
+                std.mem.eql(u8, func_name, "strcpy") or
+                std.mem.eql(u8, func_name, "strncpy") or
+                std.mem.eql(u8, func_name, "strtol") or
+                std.mem.eql(u8, func_name, "strtoul"))
+            {
+                return resolveDeepWin32Thunk(func_name);
+            }
+            return null;
+        },
+        .kernel_advapi_sys => {
+            if (is_winhttp or is_crt) return null;
+            return resolveDeepWin32Thunk(func_name);
+        },
+        else => return null,
+    }
+}
+
 pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
     const map = .{
         // Futex-backed Win32 Sync Primitives
@@ -1861,7 +1928,6 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         .{ "MultiByteToWideChar", @intFromPtr(&thunkMultiByteToWideChar) },
         .{ "WideCharToMultiByte", @intFromPtr(&thunkWideCharToMultiByte) },
         .{ "GetFileSize", @intFromPtr(&thunkGetFileSize) },
-        .{ "GetFileSizeEx", @intFromPtr(&thunkGetFileSizeEx) },
         .{ "SetFilePointerEx", @intFromPtr(&thunkSetFilePointerEx) },
         .{ "FlushFileBuffers", @intFromPtr(&thunkFlushFileBuffers) },
         .{ "SetEndOfFile", @intFromPtr(&thunkSetEndOfFile) },
@@ -1884,64 +1950,32 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         .{ "_errno", @intFromPtr(&thunkErrnoPtr) },
         .{ "calloc", @intFromPtr(&thunkCrtCalloc) },
         .{ "realloc", @intFromPtr(&thunkCrtRealloc) },
-        .{ "_aligned_malloc", @intFromPtr(&thunkAlignedMalloc) },
-        .{ "_aligned_free", @intFromPtr(&thunkAlignedFree) },
-        .{ "_beginthreadex", @intFromPtr(&thunkBeginThreadEx) },
-        .{ "_endthreadex", @intFromPtr(&thunkEndThreadEx) },
         .{ "puts", @intFromPtr(&thunkCrtPuts) },
         .{ "putchar", @intFromPtr(&thunkCrtPutchar) },
-        .{ "fputs", @intFromPtr(&thunkCrtFputs) },
-        .{ "fputc", @intFromPtr(&thunkCrtFputc) },
-        .{ "fopen", @intFromPtr(&thunkCrtFopen) },
-        .{ "fclose", @intFromPtr(&thunkCrtFclose) },
-        .{ "fread", @intFromPtr(&thunkCrtFread) },
-        .{ "fseek", @intFromPtr(&thunkCrtFseek) },
-        .{ "ftell", @intFromPtr(&thunkCrtFtell) },
         .{ "strerror", @intFromPtr(&thunkCrtStrerror) },
-        .{ "_time64", @intFromPtr(&thunkCrtTime64) },
         .{ "time", @intFromPtr(&thunkCrtTime64) },
         .{ "clock", @intFromPtr(&thunkCrtClock) },
         .{ "setlocale", @intFromPtr(&thunkCrtSetLocale) },
         .{ "signal", @intFromPtr(&thunkCrtSignal) },
         .{ "_lock", @intFromPtr(&thunkCrtLock) },
         .{ "_unlock", @intFromPtr(&thunkCrtUnlock) },
-        .{ "_isatty", @intFromPtr(&thunkCrtIsatty) },
-        .{ "_fileno", @intFromPtr(&thunkCrtFileno) },
         .{ "_write", @intFromPtr(&thunkCrtWrite) },
         .{ "_read", @intFromPtr(&thunkCrtRead) },
         .{ "_close", @intFromPtr(&thunkCrtClose) },
         .{ "_lseeki64", @intFromPtr(&thunkCrtLseek64) },
         .{ "___lc_codepage_func", @intFromPtr(&thunkCrtLcCodepage) },
         .{ "__iob_func", @intFromPtr(&crt_win32_thunks.thunkAcrtIobFunc) },
-        .{ "memcpy", @intFromPtr(&thunkMemcpy) },
-        .{ "memmove", @intFromPtr(&thunkMemmove) },
-        .{ "memset", @intFromPtr(&thunkMemset) },
-        .{ "memcmp", @intFromPtr(&thunkMemcmp) },
         .{ "memchr", @intFromPtr(&thunkMemchr) },
-        .{ "strlen", @intFromPtr(&thunkStrlen) },
-        .{ "strcmp", @intFromPtr(&thunkStrcmp) },
-        .{ "strncmp", @intFromPtr(&thunkStrncmp) },
         .{ "strcpy", @intFromPtr(&thunkStrcpy) },
         .{ "strncpy", @intFromPtr(&thunkStrncpy) },
-        .{ "strchr", @intFromPtr(&thunkStrchr) },
-        .{ "strrchr", @intFromPtr(&thunkStrrchr) },
-        .{ "strstr", @intFromPtr(&thunkStrstr) },
         .{ "strtol", @intFromPtr(&thunkStrtol) },
         .{ "strtoul", @intFromPtr(&thunkStrtoul) },
-        .{ "strtoll", @intFromPtr(&thunkStrtoll) },
-        .{ "strtoull", @intFromPtr(&thunkStrtoull) },
-        .{ "strtod", @intFromPtr(&thunkStrtod) },
         .{ "mbrtowc", @intFromPtr(&thunkMbrtowc) },
         .{ "wcrtomb", @intFromPtr(&thunkWcrtomb) },
-        .{ "wcslen", @intFromPtr(&thunkWcslen) },
-        .{ "wcscmp", @intFromPtr(&thunkWcscmp) },
         .{ "FormatMessageA", @intFromPtr(&thunkFormatMessageA) },
         .{ "FormatMessageW", @intFromPtr(&thunkFormatMessageW) },
         .{ "LocalAlloc", @intFromPtr(&thunkLocalAlloc) },
         .{ "LocalFree", @intFromPtr(&thunkLocalFree) },
-        .{ "RtlCaptureContext", @intFromPtr(&thunkRtlCaptureContext) },
-        .{ "RtlUnwindEx", @intFromPtr(&thunkRtlUnwindEx) },
-        .{ "__stdio_common_vsprintf", @intFromPtr(&thunkStdioCommonVsprintf) },
         .{ "vsnprintf", @intFromPtr(&thunkVsnprintf) },
         .{ "_vsnprintf", @intFromPtr(&thunkVsnprintf) },
         .{ "vfprintf", @intFromPtr(&thunkVfprintf) },

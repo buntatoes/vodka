@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Universal Win32 / GDI32 / Shell32 / SetupAPI / UCRT / WinINet / Winsock thunks
-// supporting SDL2, LÖVE2D, OpenAL, LuaJIT, mpg123, and MSVC 2013-2022 runtimes.
+// Universal Win32, GDI32, Shell32, Shlwapi, SetupAPI, UCRT, WinINet, and Winsock
+// runtime thunks for libvodka_ntdll.so.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const os_thunks = @import("os_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
-const ue5_thunks = @import("ue5_thunks.zig");
+const ucrt_sys_thunks = @import("ucrt_sys_thunks.zig");
+const dll_domain = @import("dll_domain.zig");
 const path_mod = @import("path.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
@@ -454,7 +455,7 @@ pub fn thunkWsprintfA(
         return 0;
     };
     var args = [_]u64{ a0, a1, a2, a3, a4, a5 };
-    return ue5_thunks.thunkStdioCommonVsprintf(0, dst, 1024, fmt, null, &args);
+    return ucrt_sys_thunks.thunkStdioCommonVsprintf(0, dst, 1024, fmt, null, &args);
 }
 
 // ============================================================================
@@ -480,6 +481,10 @@ pub fn thunkSHGetSpecialFolderPathW(_: usize, path_opt: ?[*]u16, csidl: i32, _: 
         0x0023 => "C:\\ProgramData", // CSIDL_COMMON_APPDATA
         else => "C:\\users\\steamuser\\AppData\\Roaming",
     };
+    if (path_mod.win32ToPosixAlloc(std.heap.c_allocator, ascii, null)) |posix| {
+        defer std.heap.c_allocator.free(posix);
+        path_mod.ensurePosixDirTree(posix);
+    } else |_| {}
     for (ascii, 0..) |ch, i| dst[i] = ch;
     dst[ascii.len] = 0;
     return 1;
@@ -714,7 +719,7 @@ pub fn thunkStdioCommonVsnwprintfS(
     locale: ?*anyopaque,
     arglist: ?[*]const u64,
 ) callconv(win64_cc) i32 {
-    return ue5_thunks.thunkStdioCommonVswprintf(opts, buf, buf_count, fmt, locale, arglist);
+    return ucrt_sys_thunks.thunkStdioCommonVswprintf(opts, buf, buf_count, fmt, locale, arglist);
 }
 
 pub fn thunkStdioCommonVfscanf(_: u64, _: ?*anyopaque, _: ?[*:0]const u8, _: ?*anyopaque, _: ?[*]const u64) callconv(win64_cc) i32 {
@@ -729,123 +734,170 @@ pub fn thunkStdioCommonVfwscanf(_: u64, _: ?*anyopaque, _: ?[*:0]const u16, _: ?
 // Resolver
 // ============================================================================
 
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    switch (domain) {
+        .gdi_dwm => {
+            const map = .{
+                .{ "CreateDCW", @intFromPtr(&thunkCreateDCW) },
+                .{ "GetDeviceGammaRamp", @intFromPtr(&thunkGetDeviceGammaRamp) },
+                .{ "SetDeviceGammaRamp", @intFromPtr(&thunkSetDeviceGammaRamp) },
+                .{ "GetICMProfileW", @intFromPtr(&thunkGetICMProfileW) },
+                .{ "GetTextExtentPoint32A", @intFromPtr(&thunkGetTextExtentPoint32A) },
+                .{ "GetTextMetricsW", @intFromPtr(&thunkGetTextMetricsW) },
+            };
+            inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
+            return null;
+        },
+        .user_imm_uia => {
+            const map = .{
+                .{ "ImmGetCandidateListW", @intFromPtr(&thunkImmGetCandidateListW) },
+                .{ "ImmGetIMEFileNameA", @intFromPtr(&thunkImmGetIMEFileNameA) },
+                .{ "AttachThreadInput", @intFromPtr(&thunkAttachThreadInput) },
+                .{ "CopyImage", @intFromPtr(&thunkCopyImage) },
+                .{ "CreateIconFromResource", @intFromPtr(&thunkCreateIconFromResource) },
+                .{ "DialogBoxIndirectParamW", @intFromPtr(&thunkDialogBoxIndirectParamW) },
+                .{ "DrawTextW", @intFromPtr(&thunkDrawTextW) },
+                .{ "GetClassInfoExW", @intFromPtr(&thunkGetClassInfoExW) },
+                .{ "GetClipboardSequenceNumber", @intFromPtr(&thunkGetClipboardSequenceNumber) },
+                .{ "GetMenu", @intFromPtr(&thunkGetMenu) },
+                .{ "GetUpdateRect", @intFromPtr(&thunkGetUpdateRect) },
+                .{ "IntersectRect", @intFromPtr(&thunkIntersectRect) },
+                .{ "wsprintfA", @intFromPtr(&thunkWsprintfA) },
+            };
+            inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
+            return null;
+        },
+        .ole_com_shell => {
+            const map = .{
+                .{ "DragAcceptFiles", @intFromPtr(&thunkDragAcceptFiles) },
+                .{ "DragFinish", @intFromPtr(&thunkDragFinish) },
+                .{ "DragQueryFileW", @intFromPtr(&thunkDragQueryFileW) },
+                .{ "ExtractIconExW", @intFromPtr(&thunkExtractIconExW) },
+                .{ "SHGetSpecialFolderPathW", @intFromPtr(&thunkSHGetSpecialFolderPathW) },
+                .{ "PathIsRelativeW", @intFromPtr(&thunkPathIsRelativeW) },
+                .{ "PathIsUNCW", @intFromPtr(&thunkPathIsUNCW) },
+            };
+            inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
+            return null;
+        },
+        .audio_mm => {
+            if (std.mem.eql(u8, func_name, "waveInStop")) return @intFromPtr(&thunkWaveInStop);
+            if (std.mem.eql(u8, func_name, "waveOutGetErrorTextW")) return @intFromPtr(&thunkWaveOutGetErrorTextW);
+            return null;
+        },
+        .winsock_net => {
+            const map = .{
+                .{ "WSARecvFrom", @intFromPtr(&thunkWSARecvFrom) },
+                .{ "WSASendTo", @intFromPtr(&thunkWSASendTo) },
+                .{ "HttpAddRequestHeadersA", @intFromPtr(&thunkHttpAddRequestHeadersA) },
+                .{ "HttpOpenRequestA", @intFromPtr(&thunkHttpOpenRequestA) },
+                .{ "HttpQueryInfoA", @intFromPtr(&thunkHttpQueryInfoA) },
+                .{ "HttpSendRequestA", @intFromPtr(&thunkHttpSendRequestA) },
+                .{ "InternetCloseHandle", @intFromPtr(&thunkInternetCloseHandle) },
+                .{ "InternetConnectA", @intFromPtr(&thunkInternetConnectA) },
+                .{ "InternetOpenA", @intFromPtr(&thunkInternetOpenA) },
+                .{ "InternetReadFile", @intFromPtr(&thunkInternetReadFile) },
+                .{ "InternetSetOptionA", @intFromPtr(&thunkInternetSetOptionA) },
+            };
+            inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
+            return null;
+        },
+        .kernel_advapi_sys => {
+            const map = .{
+                .{ "Beep", @intFromPtr(&thunkBeep) },
+                .{ "CompareStringA", @intFromPtr(&thunkCompareStringA) },
+                .{ "FileTimeToLocalFileTime", @intFromPtr(&thunkFileTimeToLocalFileTime) },
+                .{ "LocalFileTimeToFileTime", @intFromPtr(&thunkLocalFileTimeToFileTime) },
+                .{ "GetDriveTypeA", @intFromPtr(&thunkGetDriveTypeA) },
+                .{ "GetFullPathNameA", @intFromPtr(&thunkGetFullPathNameA) },
+                .{ "GetLocaleInfoA", @intFromPtr(&thunkGetLocaleInfoA) },
+                .{ "GetNumberOfConsoleInputEvents", @intFromPtr(&thunkGetNumberOfConsoleInputEvents) },
+                .{ "GetVolumeInformationA", @intFromPtr(&thunkGetVolumeInformationA) },
+                .{ "GlobalHandle", @intFromPtr(&thunkGlobalHandle) },
+                .{ "HeapCompact", @intFromPtr(&thunkHeapCompact) },
+                .{ "HeapValidate", @intFromPtr(&thunkHeapValidate) },
+                .{ "LockFileEx", @intFromPtr(&thunkLockFileEx) },
+                .{ "UnlockFileEx", @intFromPtr(&thunkUnlockFileEx) },
+                .{ "MulDiv", @intFromPtr(&thunkMulDiv) },
+                .{ "PeekConsoleInputA", @intFromPtr(&thunkPeekConsoleInputA) },
+                .{ "ReadConsoleInputA", @intFromPtr(&thunkReadConsoleInput) },
+                .{ "ReadConsoleInputW", @intFromPtr(&thunkReadConsoleInput) },
+                .{ "SetLocalTime", @intFromPtr(&thunkSetLocalTime) },
+                .{ "SetProcessAffinityMask", @intFromPtr(&thunkSetProcessAffinityMask) },
+                .{ "SetThreadExecutionState", @intFromPtr(&thunkSetThreadExecutionState) },
+                .{ "lstrcpyA", @intFromPtr(&thunkLstrcpyA) },
+                .{ "lstrcpynA", @intFromPtr(&thunkLstrcpynA) },
+                .{ "CM_Get_Device_IDA", @intFromPtr(&thunkCMGetDeviceIDA) },
+                .{ "CM_Get_Parent", @intFromPtr(&thunkCMGetParent) },
+                .{ "CM_Locate_DevNodeA", @intFromPtr(&thunkCMLocateDevNodeA) },
+                .{ "SetupDiGetDeviceInterfaceDetailA", @intFromPtr(&thunkSetupDiGetDeviceInterfaceDetailA) },
+                .{ "SetupDiGetDeviceRegistryPropertyA", @intFromPtr(&thunkSetupDiGetDeviceRegistryPropertyA) },
+                .{ "DecryptMessage", @intFromPtr(&thunkSecur32Unsupported) },
+                .{ "EncryptMessage", @intFromPtr(&thunkSecur32Unsupported) },
+                .{ "QueryContextAttributesA", @intFromPtr(&thunkQueryContextAttributesA) },
+                .{ "PathIsRelativeW", @intFromPtr(&thunkPathIsRelativeW) },
+                .{ "PathIsUNCW", @intFromPtr(&thunkPathIsUNCW) },
+            };
+            inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
+            return null;
+        },
+        .crt => {
+            const map = .{
+                .{ "__DestructExceptionObject", @intFromPtr(&thunkDestructExceptionObject) },
+                .{ "_purecall", @intFromPtr(&thunkPurecall) },
+                .{ "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z", @intFromPtr(&thunkStdIstreamExtractInt) },
+                .{ "?_Xinvalid_argument@std@@YAXPEBD@Z", @intFromPtr(&thunkStdXinvalidArgument) },
+                .{ "?ignore@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", @intFromPtr(&thunkStdIstreamIgnore) },
+                .{ "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", @intFromPtr(&thunkStdStreambufEof) },
+                .{ "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", @intFromPtr(&thunkStdStreambufEof) },
+                .{ "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", @intFromPtr(&thunkStdStreambufEof) },
+                .{ "strtof", @intFromPtr(&thunkStrtof) },
+                .{ "_wgetcwd", @intFromPtr(&thunkWgetcwd) },
+                .{ "_controlfp", @intFromPtr(&thunkControlfp) },
+                .{ "system", @intFromPtr(&thunkSystem) },
+                .{ "_difftime64", @intFromPtr(&thunkDifftime64) },
+                .{ "_open", @intFromPtr(&thunkCrtOpen) },
+                .{ "_wopen", @intFromPtr(&thunkCrtWopen) },
+                .{ "_lseek", @intFromPtr(&thunkCrtLseek) },
+                .{ "getc", @intFromPtr(&thunkGetc) },
+                .{ "ungetc", @intFromPtr(&thunkUngetc) },
+                .{ "tmpfile", @intFromPtr(&thunkTmpfile) },
+                .{ "tmpnam", @intFromPtr(&thunkTmpnam) },
+                .{ "_popen", @intFromPtr(&thunkPopen) },
+                .{ "_pclose", @intFromPtr(&thunkPclose) },
+                .{ "__stdio_common_vfprintf_p", @intFromPtr(&ucrt_sys_thunks.thunkStdioCommonVfprintf) },
+                .{ "__stdio_common_vfwprintf_p", @intFromPtr(&ucrt_sys_thunks.thunkStdioCommonVfwprintf) },
+                .{ "__stdio_common_vfwprintf_s", @intFromPtr(&ucrt_sys_thunks.thunkStdioCommonVfwprintf) },
+                .{ "__stdio_common_vsprintf_p", @intFromPtr(&ucrt_sys_thunks.thunkStdioCommonVsprintf) },
+                .{ "__stdio_common_vswprintf_p", @intFromPtr(&ucrt_sys_thunks.thunkStdioCommonVswprintf) },
+                .{ "__stdio_common_vsnwprintf_s", @intFromPtr(&thunkStdioCommonVsnwprintfS) },
+                .{ "__stdio_common_vfscanf", @intFromPtr(&thunkStdioCommonVfscanf) },
+                .{ "__stdio_common_vfwscanf", @intFromPtr(&thunkStdioCommonVfwscanf) },
+            };
+            inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
+            return null;
+        },
+        else => return null,
+    }
+}
+
 pub fn resolveSdlCrtThunk(func_name: []const u8) ?usize {
-    const map = .{
-        // GDI32 (6)
-        .{ "CreateDCW", @intFromPtr(&thunkCreateDCW) },
-        .{ "GetDeviceGammaRamp", @intFromPtr(&thunkGetDeviceGammaRamp) },
-        .{ "SetDeviceGammaRamp", @intFromPtr(&thunkSetDeviceGammaRamp) },
-        .{ "GetICMProfileW", @intFromPtr(&thunkGetICMProfileW) },
-        .{ "GetTextExtentPoint32A", @intFromPtr(&thunkGetTextExtentPoint32A) },
-        .{ "GetTextMetricsW", @intFromPtr(&thunkGetTextMetricsW) },
-        // IMM32 (2)
-        .{ "ImmGetCandidateListW", @intFromPtr(&thunkImmGetCandidateListW) },
-        .{ "ImmGetIMEFileNameA", @intFromPtr(&thunkImmGetIMEFileNameA) },
-        // KERNEL32 (23)
-        .{ "Beep", @intFromPtr(&thunkBeep) },
-        .{ "CompareStringA", @intFromPtr(&thunkCompareStringA) },
-        .{ "FileTimeToLocalFileTime", @intFromPtr(&thunkFileTimeToLocalFileTime) },
-        .{ "LocalFileTimeToFileTime", @intFromPtr(&thunkLocalFileTimeToFileTime) },
-        .{ "GetDriveTypeA", @intFromPtr(&thunkGetDriveTypeA) },
-        .{ "GetFullPathNameA", @intFromPtr(&thunkGetFullPathNameA) },
-        .{ "GetLocaleInfoA", @intFromPtr(&thunkGetLocaleInfoA) },
-        .{ "GetNumberOfConsoleInputEvents", @intFromPtr(&thunkGetNumberOfConsoleInputEvents) },
-        .{ "GetVolumeInformationA", @intFromPtr(&thunkGetVolumeInformationA) },
-        .{ "GlobalHandle", @intFromPtr(&thunkGlobalHandle) },
-        .{ "HeapCompact", @intFromPtr(&thunkHeapCompact) },
-        .{ "HeapValidate", @intFromPtr(&thunkHeapValidate) },
-        .{ "LockFileEx", @intFromPtr(&thunkLockFileEx) },
-        .{ "UnlockFileEx", @intFromPtr(&thunkUnlockFileEx) },
-        .{ "MulDiv", @intFromPtr(&thunkMulDiv) },
-        .{ "PeekConsoleInputA", @intFromPtr(&thunkPeekConsoleInputA) },
-        .{ "ReadConsoleInputA", @intFromPtr(&thunkReadConsoleInput) },
-        .{ "ReadConsoleInputW", @intFromPtr(&thunkReadConsoleInput) },
-        .{ "SetLocalTime", @intFromPtr(&thunkSetLocalTime) },
-        .{ "SetProcessAffinityMask", @intFromPtr(&thunkSetProcessAffinityMask) },
-        .{ "SetThreadExecutionState", @intFromPtr(&thunkSetThreadExecutionState) },
-        .{ "lstrcpyA", @intFromPtr(&thunkLstrcpyA) },
-        .{ "lstrcpynA", @intFromPtr(&thunkLstrcpynA) },
-        // USER32 (11)
-        .{ "AttachThreadInput", @intFromPtr(&thunkAttachThreadInput) },
-        .{ "CopyImage", @intFromPtr(&thunkCopyImage) },
-        .{ "CreateIconFromResource", @intFromPtr(&thunkCreateIconFromResource) },
-        .{ "DialogBoxIndirectParamW", @intFromPtr(&thunkDialogBoxIndirectParamW) },
-        .{ "DrawTextW", @intFromPtr(&thunkDrawTextW) },
-        .{ "GetClassInfoExW", @intFromPtr(&thunkGetClassInfoExW) },
-        .{ "GetClipboardSequenceNumber", @intFromPtr(&thunkGetClipboardSequenceNumber) },
-        .{ "GetMenu", @intFromPtr(&thunkGetMenu) },
-        .{ "GetUpdateRect", @intFromPtr(&thunkGetUpdateRect) },
-        .{ "IntersectRect", @intFromPtr(&thunkIntersectRect) },
-        .{ "wsprintfA", @intFromPtr(&thunkWsprintfA) },
-        // SHELL32 / SHLWAPI / SETUPAPI / WINMM / WS2_32 (16)
-        .{ "DragAcceptFiles", @intFromPtr(&thunkDragAcceptFiles) },
-        .{ "DragFinish", @intFromPtr(&thunkDragFinish) },
-        .{ "DragQueryFileW", @intFromPtr(&thunkDragQueryFileW) },
-        .{ "ExtractIconExW", @intFromPtr(&thunkExtractIconExW) },
-        .{ "SHGetSpecialFolderPathW", @intFromPtr(&thunkSHGetSpecialFolderPathW) },
-        .{ "PathIsRelativeW", @intFromPtr(&thunkPathIsRelativeW) },
-        .{ "PathIsUNCW", @intFromPtr(&thunkPathIsUNCW) },
-        .{ "CM_Get_Device_IDA", @intFromPtr(&thunkCMGetDeviceIDA) },
-        .{ "CM_Get_Parent", @intFromPtr(&thunkCMGetParent) },
-        .{ "CM_Locate_DevNodeA", @intFromPtr(&thunkCMLocateDevNodeA) },
-        .{ "SetupDiGetDeviceInterfaceDetailA", @intFromPtr(&thunkSetupDiGetDeviceInterfaceDetailA) },
-        .{ "SetupDiGetDeviceRegistryPropertyA", @intFromPtr(&thunkSetupDiGetDeviceRegistryPropertyA) },
-        .{ "waveInStop", @intFromPtr(&thunkWaveInStop) },
-        .{ "waveOutGetErrorTextW", @intFromPtr(&thunkWaveOutGetErrorTextW) },
-        .{ "WSARecvFrom", @intFromPtr(&thunkWSARecvFrom) },
-        .{ "WSASendTo", @intFromPtr(&thunkWSASendTo) },
-        // WININET / Secur32 / VCRUNTIME140 / MSVCP140 (20)
-        .{ "HttpAddRequestHeadersA", @intFromPtr(&thunkHttpAddRequestHeadersA) },
-        .{ "HttpOpenRequestA", @intFromPtr(&thunkHttpOpenRequestA) },
-        .{ "HttpQueryInfoA", @intFromPtr(&thunkHttpQueryInfoA) },
-        .{ "HttpSendRequestA", @intFromPtr(&thunkHttpSendRequestA) },
-        .{ "InternetCloseHandle", @intFromPtr(&thunkInternetCloseHandle) },
-        .{ "InternetConnectA", @intFromPtr(&thunkInternetConnectA) },
-        .{ "InternetOpenA", @intFromPtr(&thunkInternetOpenA) },
-        .{ "InternetReadFile", @intFromPtr(&thunkInternetReadFile) },
-        .{ "InternetSetOptionA", @intFromPtr(&thunkInternetSetOptionA) },
-        .{ "DecryptMessage", @intFromPtr(&thunkSecur32Unsupported) },
-        .{ "EncryptMessage", @intFromPtr(&thunkSecur32Unsupported) },
-        .{ "QueryContextAttributesA", @intFromPtr(&thunkQueryContextAttributesA) },
-        .{ "__DestructExceptionObject", @intFromPtr(&thunkDestructExceptionObject) },
-        .{ "_purecall", @intFromPtr(&thunkPurecall) },
-        .{ "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z", @intFromPtr(&thunkStdIstreamExtractInt) },
-        .{ "?_Xinvalid_argument@std@@YAXPEBD@Z", @intFromPtr(&thunkStdXinvalidArgument) },
-        .{ "?ignore@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", @intFromPtr(&thunkStdIstreamIgnore) },
-        .{ "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", @intFromPtr(&thunkStdStreambufEof) },
-        .{ "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", @intFromPtr(&thunkStdStreambufEof) },
-        .{ "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", @intFromPtr(&thunkStdStreambufEof) },
-        // UCRT (22)
-        .{ "strtof", @intFromPtr(&thunkStrtof) },
-        .{ "_wgetcwd", @intFromPtr(&thunkWgetcwd) },
-        .{ "_controlfp", @intFromPtr(&thunkControlfp) },
-        .{ "system", @intFromPtr(&thunkSystem) },
-        .{ "_difftime64", @intFromPtr(&thunkDifftime64) },
-        .{ "_open", @intFromPtr(&thunkCrtOpen) },
-        .{ "_wopen", @intFromPtr(&thunkCrtWopen) },
-        .{ "_lseek", @intFromPtr(&thunkCrtLseek) },
-        .{ "getc", @intFromPtr(&thunkGetc) },
-        .{ "ungetc", @intFromPtr(&thunkUngetc) },
-        .{ "tmpfile", @intFromPtr(&thunkTmpfile) },
-        .{ "tmpnam", @intFromPtr(&thunkTmpnam) },
-        .{ "_popen", @intFromPtr(&thunkPopen) },
-        .{ "_pclose", @intFromPtr(&thunkPclose) },
-        .{ "__stdio_common_vfprintf_p", @intFromPtr(&ue5_thunks.thunkStdioCommonVfprintf) },
-        .{ "__stdio_common_vfwprintf_p", @intFromPtr(&ue5_thunks.thunkStdioCommonVfwprintf) },
-        .{ "__stdio_common_vfwprintf_s", @intFromPtr(&ue5_thunks.thunkStdioCommonVfwprintf) },
-        .{ "__stdio_common_vsprintf_p", @intFromPtr(&ue5_thunks.thunkStdioCommonVsprintf) },
-        .{ "__stdio_common_vswprintf_p", @intFromPtr(&ue5_thunks.thunkStdioCommonVswprintf) },
-        .{ "__stdio_common_vsnwprintf_s", @intFromPtr(&thunkStdioCommonVsnwprintfS) },
-        .{ "__stdio_common_vfscanf", @intFromPtr(&thunkStdioCommonVfscanf) },
-        .{ "__stdio_common_vfwscanf", @intFromPtr(&thunkStdioCommonVfwscanf) },
+    const domains = [_]dll_domain.DllDomain{
+        .gdi_dwm,
+        .user_imm_uia,
+        .ole_com_shell,
+        .audio_mm,
+        .winsock_net,
+        .kernel_advapi_sys,
+        .crt,
     };
-    inline for (map) |entry| {
-        if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+    inline for (domains) |d| {
+        if (resolveForDomain(d, func_name)) |addr| return addr;
     }
     return null;
 }
 
-test "sdl_crt_thunks MulDiv, IntersectRect, CompareStringA, path helpers, and resolver" {
+test "win32_legacy_crt_thunks MulDiv, IntersectRect, CompareStringA, path helpers, and resolver" {
     try std.testing.expectEqual(@as(i32, 3), thunkMulDiv(5, 3, 5));
     try std.testing.expectEqual(@as(i32, 2), thunkMulDiv(3, 1, 2));
     try std.testing.expectEqual(@as(i32, -1), thunkMulDiv(10, 2, 0));

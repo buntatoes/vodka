@@ -443,6 +443,33 @@ pub fn thunkXInputGetCapabilities(user_index: u32, _: u32, out_caps: ?*XInputCap
     return 0;
 }
 
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    switch (domain) {
+        .audio_mm => {
+            if (std.mem.eql(u8, func_name, "timeGetTime")) return @intFromPtr(&thunkTimeGetTime);
+            if (std.mem.eql(u8, func_name, "timeBeginPeriod")) return @intFromPtr(&thunkTimeBeginPeriod);
+            if (std.mem.eql(u8, func_name, "timeEndPeriod")) return @intFromPtr(&thunkTimeEndPeriod);
+            return null;
+        },
+        .xinput_hid => {
+            if (std.mem.eql(u8, func_name, "XInputGetState")) return @intFromPtr(&thunkXInputGetState);
+            if (std.mem.eql(u8, func_name, "XInputSetState")) return @intFromPtr(&thunkXInputSetState);
+            if (std.mem.eql(u8, func_name, "XInputGetCapabilities")) return @intFromPtr(&thunkXInputGetCapabilities);
+            return null;
+        },
+        .winsock_net => {
+            if (std.mem.eql(u8, func_name, "timeGetTime") or
+                std.mem.eql(u8, func_name, "timeBeginPeriod") or
+                std.mem.eql(u8, func_name, "timeEndPeriod") or
+                std.mem.startsWith(u8, func_name, "XInput")) return null;
+            return resolveNetInputThunk(func_name);
+        },
+        else => return null,
+    }
+}
+
 pub fn resolveNetInputThunk(func_name: []const u8) ?usize {
     const map = .{
         .{ "WSAStartup", @intFromPtr(&thunkWSAStartup) },

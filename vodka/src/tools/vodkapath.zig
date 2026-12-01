@@ -24,14 +24,47 @@ fn writeFd(fd: c_int, s: []const u8) void {
     _ = write(fd, s.ptr, s.len);
 }
 
+var g_compat_pfx_buf: [2048]u8 = @splat(0);
+
 fn getPrefix() []const u8 {
-    if (getenv("VODKAPREFIX")) |p| return std.mem.span(p);
+    if (getenv("VODKAPREFIX")) |p| {
+        const s = std.mem.trimEnd(u8, std.mem.span(p), "/");
+        if (s.len > 0) return s;
+    }
+    if (getenv("STEAM_COMPAT_DATA_PATH")) |compat_c| {
+        const compat = std.mem.trimEnd(u8, std.mem.span(compat_c), "/");
+        if (compat.len > 0 and compat.len + 5 < g_compat_pfx_buf.len) {
+            if (std.fmt.bufPrint(&g_compat_pfx_buf, "{s}/pfx", .{compat})) |formatted| return formatted else |_| {}
+        }
+    }
     if (getenv("HOME")) |h| return std.mem.span(h);
     return "/tmp/vodka-prefix";
 }
 
+fn expandLeadingWinVarAlloc(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    if (raw.len < 3 or raw[0] != '%') return null;
+    const end_pct = std.mem.indexOfScalarPos(u8, raw, 1, '%') orelse return null;
+    const var_name = raw[1..end_pct];
+    const tail = raw[end_pct + 1 ..];
+    const repl: []const u8 = if (std.ascii.eqlIgnoreCase(var_name, "USERPROFILE"))
+        "C:\\users\\steamuser"
+    else if (std.ascii.eqlIgnoreCase(var_name, "APPDATA"))
+        "C:\\users\\steamuser\\AppData\\Roaming"
+    else if (std.ascii.eqlIgnoreCase(var_name, "LOCALAPPDATA"))
+        "C:\\users\\steamuser\\AppData\\Local"
+    else if (std.ascii.eqlIgnoreCase(var_name, "PROGRAMDATA") or std.ascii.eqlIgnoreCase(var_name, "ALLUSERSPROFILE"))
+        "C:\\ProgramData"
+    else if (std.ascii.eqlIgnoreCase(var_name, "WINDIR") or std.ascii.eqlIgnoreCase(var_name, "SYSTEMROOT"))
+        "C:\\windows"
+    else
+        return null;
+    return try std.fmt.allocPrint(allocator, "{s}{s}", .{ repl, tail });
+}
+
 pub fn winToUnixAlloc(allocator: std.mem.Allocator, win_path: []const u8, prefix: []const u8) ![]u8 {
-    var s = win_path;
+    const expanded_opt = try expandLeadingWinVarAlloc(allocator, win_path);
+    defer if (expanded_opt) |e| allocator.free(e);
+    var s: []const u8 = expanded_opt orelse win_path;
     if (std.mem.startsWith(u8, s, "\\\\?\\") or std.mem.startsWith(u8, s, "\\??\\")) {
         s = s[4..];
     }

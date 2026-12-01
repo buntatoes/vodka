@@ -312,7 +312,9 @@ pub fn thunkCrtAbort() callconv(win64_cc) noreturn {
 
 pub fn thunkCrtGetenv(name: ?[*:0]const u8) callconv(win64_cc) ?[*:0]const u8 {
     const n = name orelse return null;
-    return getenv(n);
+    if (getenv(n)) |v| return v;
+    if (os_thunks.fallbackWinEnvVar(std.mem.span(n))) |fb| return fb.ptr;
+    return null;
 }
 
 pub fn thunkCrtMalloc(sz: usize) callconv(win64_cc) ?*anyopaque {
@@ -822,6 +824,10 @@ pub fn thunkRegDeleteTreeW(_: usize, _: ?[*:0]const u16) callconv(win64_cc) i32 
     return 0; // ERROR_SUCCESS
 }
 
+pub fn thunkRegDeleteTreeA(_: usize, _: ?[*:0]const u8) callconv(win64_cc) i32 {
+    return 0; // ERROR_SUCCESS
+}
+
 pub fn thunkMsiConfigureProductExW(_: ?[*:0]const u16, _: i32, _: i32, _: ?[*:0]const u16) callconv(win64_cc) u32 {
     return 0; // ERROR_SUCCESS
 }
@@ -844,6 +850,7 @@ pub fn thunkVodkaGetDosFileName(unix_path: ?[*:0]const u8) callconv(.c) ?[*:0]u1
 // ============================================================================
 
 pub fn thunkRtlExitUserProcess(code: u32) callconv(win64_cc) noreturn {
+    os_thunks.runExitCleanup();
     _exit(@intCast(code & 0xff));
 }
 
@@ -1427,6 +1434,89 @@ pub fn thunkNtStatusNoMoreFiles() callconv(win64_cc) i32 {
 }
 pub fn thunkRtlVoidNoop() callconv(win64_cc) void {}
 
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    switch (domain) {
+        .crt => {
+            const map = .{
+                .{ "_initterm", @intFromPtr(&thunkInitTerm) },
+                .{ "_initterm_e", @intFromPtr(&thunkInitTermE) },
+                .{ "__p___argc", @intFromPtr(&thunkPArc) },
+                .{ "__p___argv", @intFromPtr(&thunkPArgv) },
+                .{ "__p__environ", @intFromPtr(&thunkPEnviron) },
+                .{ "__p__commode", @intFromPtr(&thunkPCommode) },
+                .{ "__p__fmode", @intFromPtr(&thunkPFmode) },
+                .{ "_configure_narrow_argv", @intFromPtr(&thunkConfigureNarrowArgv) },
+                .{ "_initialize_narrow_environment", @intFromPtr(&thunkInitializeNarrowEnvironment) },
+                .{ "_set_app_type", @intFromPtr(&thunkSetAppType) },
+                .{ "_set_new_mode", @intFromPtr(&thunkSetNewMode) },
+                .{ "_configthreadlocale", @intFromPtr(&thunkConfigThreadLocale) },
+                .{ "_set_invalid_parameter_handler", @intFromPtr(&thunkSetInvalidParamHandler) },
+                .{ "__setusermatherr", @intFromPtr(&thunkSetUserMathErr) },
+                .{ "_seh_filter_exe", @intFromPtr(&thunkSehFilterExe) },
+                .{ "_crt_atexit", @intFromPtr(&thunkCrtAtExit) },
+                .{ "exit", @intFromPtr(&thunkCrtExit) },
+                .{ "_exit", @intFromPtr(&thunkCrtQuickExit) },
+                .{ "abort", @intFromPtr(&thunkCrtAbort) },
+                .{ "getenv", @intFromPtr(&thunkCrtGetenv) },
+                .{ "malloc", @intFromPtr(&thunkCrtMalloc) },
+                .{ "free", @intFromPtr(&thunkCrtFree) },
+                .{ "__acrt_iob_func", @intFromPtr(&thunkAcrtIobFunc) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        .user_imm_uia => {
+            if (std.mem.eql(u8, func_name, "GetThreadDesktop")) return @intFromPtr(&thunkGetThreadDesktop);
+            if (std.mem.eql(u8, func_name, "SetUserObjectInformationA")) return @intFromPtr(&thunkSetUserObjectInformationA);
+            return null;
+        },
+        .kernel_advapi_sys => {
+            const map = .{
+                .{ "CreateDirectoryW", @intFromPtr(&thunkCreateDirectoryW) },
+                .{ "CreateSymbolicLinkA", @intFromPtr(&thunkCreateSymbolicLinkA) },
+                .{ "SetEnvironmentVariableW", @intFromPtr(&thunkSetEnvironmentVariableW) },
+                .{ "GetModuleFileNameW", @intFromPtr(&thunkGetModuleFileNameW) },
+                .{ "GetProcessId", @intFromPtr(&thunkGetProcessId) },
+                .{ "CreateEventW", @intFromPtr(&thunkCreateEventW) },
+                .{ "OpenEventW", @intFromPtr(&thunkOpenEventW) },
+                .{ "CreateSemaphoreW", @intFromPtr(&thunkCreateSemaphoreW) },
+                .{ "ReleaseSemaphore", @intFromPtr(&thunkReleaseSemaphore) },
+                .{ "WaitForMultipleObjects", @intFromPtr(&thunkWaitForMultipleObjects) },
+                .{ "FreeConsole", @intFromPtr(&thunkFreeConsole) },
+                .{ "SetConsoleCtrlHandler", @intFromPtr(&thunkSetConsoleCtrlHandler) },
+                .{ "SetUnhandledExceptionFilter", @intFromPtr(&thunkSetUnhandledExceptionFilter) },
+                .{ "VirtualQuery", @intFromPtr(&thunkVirtualQuery) },
+                .{ "VirtualQueryEx", @intFromPtr(&thunkVirtualQueryEx) },
+                .{ "RegSetKeyValueW", @intFromPtr(&thunkRegSetKeyValueW) },
+                .{ "RegDeleteTreeW", @intFromPtr(&thunkRegDeleteTreeW) },
+                .{ "RegDeleteTreeA", @intFromPtr(&thunkRegDeleteTreeA) },
+                .{ "MsiConfigureProductExW", @intFromPtr(&thunkMsiConfigureProductExW) },
+                .{ "QueryPerformanceCounter", @intFromPtr(&thunkQueryPerformanceCounter) },
+                .{ "QueryPerformanceFrequency", @intFromPtr(&thunkQueryPerformanceFrequency) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        .ntdll => {
+            if (std.mem.eql(u8, func_name, "vodka_get_dos_file_name")) return @intFromPtr(&thunkVodkaGetDosFileName);
+            if (std.mem.startsWith(u8, func_name, "Rtl") or
+                std.mem.startsWith(u8, func_name, "Nt") or
+                std.mem.startsWith(u8, func_name, "Ldr"))
+            {
+                return resolveCrtWin32Thunk(func_name);
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
     const map = .{
         // UCRT / MinGW C runtime
@@ -1446,7 +1536,6 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "__setusermatherr", @intFromPtr(&thunkSetUserMathErr) },
         .{ "_seh_filter_exe", @intFromPtr(&thunkSehFilterExe) },
         .{ "_crt_atexit", @intFromPtr(&thunkCrtAtExit) },
-        .{ "_cexit", @intFromPtr(&thunkCExit) },
         .{ "exit", @intFromPtr(&thunkCrtExit) },
         .{ "_exit", @intFromPtr(&thunkCrtQuickExit) },
         .{ "abort", @intFromPtr(&thunkCrtAbort) },
@@ -1454,10 +1543,6 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "malloc", @intFromPtr(&thunkCrtMalloc) },
         .{ "free", @intFromPtr(&thunkCrtFree) },
         .{ "__acrt_iob_func", @intFromPtr(&thunkAcrtIobFunc) },
-        .{ "fflush", @intFromPtr(&thunkCrtFflush) },
-        .{ "setvbuf", @intFromPtr(&thunkCrtSetvbuf) },
-        .{ "fwrite", @intFromPtr(&thunkCrtFwrite) },
-        .{ "__stdio_common_vfprintf", @intFromPtr(&thunkStdioCommonVfprintf) },
         // Win32 compatibility
         .{ "CreateDirectoryW", @intFromPtr(&thunkCreateDirectoryW) },
         .{ "CreateSymbolicLinkA", @intFromPtr(&thunkCreateSymbolicLinkA) },
@@ -1478,6 +1563,7 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "SetUserObjectInformationA", @intFromPtr(&thunkSetUserObjectInformationA) },
         .{ "RegSetKeyValueW", @intFromPtr(&thunkRegSetKeyValueW) },
         .{ "RegDeleteTreeW", @intFromPtr(&thunkRegDeleteTreeW) },
+        .{ "RegDeleteTreeA", @intFromPtr(&thunkRegDeleteTreeA) },
         .{ "MsiConfigureProductExW", @intFromPtr(&thunkMsiConfigureProductExW) },
         .{ "vodka_get_dos_file_name", @intFromPtr(&thunkVodkaGetDosFileName) },
         // NT native (ntdll.dll) — OS-backed syscalls

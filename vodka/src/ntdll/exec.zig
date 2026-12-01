@@ -66,14 +66,19 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
     loader.registerGuiResolver(gui_thunks.resolveGuiThunk);
 
     var mod_loader = loader.ModuleLoader.init(allocator);
-    defer mod_loader.deinit();
+    // Only tear down mapped PE modules on startup error; on normal entry return,
+    // detached Win32 background threads may still be executing until _exit().
+    errdefer mod_loader.deinit();
     mod_loader.activate();
 
     if (exe_dir) |d| try mod_loader.addSearchDir(d);
-    if (getenv("VODKAPREFIX")) |pfx_c| {
-        const sys32 = try std.fmt.allocPrint(allocator, "{s}/drive_c/windows/system32", .{std.mem.span(pfx_c)});
-        defer allocator.free(sys32);
-        try mod_loader.addSearchDir(sys32);
+    {
+        const pfx = @import("path.zig").getPrefixDir();
+        if (pfx.len > 0) {
+            const sys32 = try std.fmt.allocPrint(allocator, "{s}/drive_c/windows/system32", .{pfx});
+            defer allocator.free(sys32);
+            try mod_loader.addSearchDir(sys32);
+        }
     }
     if (selfExeDirAlloc(allocator)) |self_dir| {
         defer allocator.free(self_dir);
@@ -174,6 +179,7 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
 
     const main_mod = try mod_loader.mapPeImage("main.exe", raw, false);
     peb_inst.image_base_address = @intCast(main_mod.base);
+    os_thunks.setMainImageBase(main_mod.base);
 
     const entry_addr = main_mod.base + main_mod.info.entry_rva;
     const rc = teb.callWin64_2(entry_addr, @intFromPtr(&peb_inst), 0);

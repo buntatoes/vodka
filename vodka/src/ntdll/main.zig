@@ -169,8 +169,8 @@ fn resolveWindowsExePath(allocator: std.mem.Allocator, raw_arg: []const u8) ![]u
             if (pathExists(allocator, host_p)) return host_p;
             allocator.free(host_p);
         }
-        if (getenv("VODKAPREFIX")) |pfx_c| {
-            const pfx = std.mem.span(pfx_c);
+        const pfx = path_util.getPrefixDir();
+        if (pfx.len > 0) {
             const drive_dir: []const u8 = if (drive == 'c') "drive_c" else "dosdevices";
             const p1 = if (drive == 'c')
                 try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ pfx, drive_dir, rest })
@@ -244,7 +244,10 @@ fn maybeExecVodkaTool(allocator: std.mem.Allocator, argc: c_int, argv: [*]const 
     else if (eqlIgnoreCaseAscii(arg1, "vodkapath") or
         eqlIgnoreCaseAscii(arg1, "vodkapath.exe") or
         eqlIgnoreCaseAscii(arg1, "vodka-path") or
-        eqlIgnoreCaseAscii(arg1, "c:\\windows\\system32\\vodkapath.exe"))
+        eqlIgnoreCaseAscii(arg1, "c:\\windows\\system32\\vodkapath.exe") or
+        eqlIgnoreCaseAscii(arg1, "winepath") or
+        eqlIgnoreCaseAscii(arg1, "winepath.exe") or
+        eqlIgnoreCaseAscii(arg1, "c:\\windows\\system32\\winepath.exe"))
         "vodkapath"
     else
         return;
@@ -330,8 +333,10 @@ pub export fn vodka_main(argc: c_int, argv: [*]const [*:0]const u8) callconv(.c)
     const rc = exec.executePe64Image(allocator, raw, dirnameOf(resolved)) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "vodka-ntdll: PE64 execution failed ({s})\n", .{@errorName(err)}) catch "vodka-ntdll: execution failed\n";
         writeFd(2, msg);
+        os_thunks.runExitCleanup();
         _exit(1);
     };
+    os_thunks.runExitCleanup();
     _exit(@intCast(rc & 0xff));
 }
 
@@ -362,9 +367,11 @@ pub fn main(init: std.process.Init) !u8 {
             const msg = try std.fmt.allocPrint(allocator, "vodka-pe: exec error ({s})\n", .{@errorName(err)});
             defer allocator.free(msg);
             writeFd(2, msg);
-            return 1;
+            os_thunks.runExitCleanup();
+            _exit(1);
         };
-        return @truncate(rc);
+        os_thunks.runExitCleanup();
+        _exit(@intCast(rc & 0xff));
     }
 
     const path = first;
@@ -438,4 +445,9 @@ test "import all vodka-ntdll subsystem unit tests" {
     std.testing.refAllDecls(loader);
     std.testing.refAllDecls(exec);
     std.testing.refAllDecls(game_fixes);
+    std.testing.refAllDecls(@import("dll_domain.zig"));
+    std.testing.refAllDecls(@import("dll_dispatch.zig"));
+    std.testing.refAllDecls(@import("user32/lifecycle.zig"));
+    std.testing.refAllDecls(@import("host/window_icon.zig"));
+    std.testing.refAllDecls(@import("contracts_test.zig"));
 }

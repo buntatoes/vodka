@@ -2,12 +2,28 @@
 // Copyright (c) 2026 buntatoes
 //
 // Vodka Win32 <-> POSIX drive and path translator.
-// Maps C:\ -> $VODKAPREFIX/drive_c/ and Z:\ -> /, strips \\?\ and \??\ prefixes,
-// normalizes slashes, and decodes UTF-16LE Win32 paths.
+// Maps C:\ -> <prefix>/drive_c/ (resolving VODKAPREFIX -> $STEAM_COMPAT_DATA_PATH/pfx)
+// and Z:\ -> /, strips \\?\ and \??\ prefixes, normalizes slashes, resolves existing prefix path
+// components case-insensitively on Linux filesystems, and decodes UTF-16LE Win32 paths.
 
 const std = @import("std");
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
+extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
+extern "c" fn closedir(dirp: *anyopaque) c_int;
+extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
+
+const Dirent = extern struct {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [256]u8,
+};
+
+var g_compat_pfx_buf: [2048]u8 = @splat(0);
 
 pub fn utf16ZToUtf8Alloc(allocator: std.mem.Allocator, wstr: [*:0]const u16) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -29,8 +45,110 @@ pub fn utf16ZToUtf8Alloc(allocator: std.mem.Allocator, wstr: [*:0]const u16) ![]
 }
 
 pub fn getPrefixDir() []const u8 {
-    if (getenv("VODKAPREFIX")) |p| return std.mem.span(p);
+    if (getenv("VODKAPREFIX")) |p| {
+        const s = std.mem.trimEnd(u8, std.mem.span(p), "/");
+        if (s.len > 0) return s;
+    }
+    if (getenv("STEAM_COMPAT_DATA_PATH")) |compat_c| {
+        const compat = std.mem.trimEnd(u8, std.mem.span(compat_c), "/");
+        if (compat.len > 0 and compat.len + 5 < g_compat_pfx_buf.len) {
+            const formatted = std.fmt.bufPrint(&g_compat_pfx_buf, "{s}/pfx", .{compat}) catch return "/tmp/vodka-prefix";
+            return formatted;
+        }
+    }
     return "/tmp/vodka-prefix";
+}
+
+pub fn ensurePosixDirTree(posix_dir: []const u8) void {
+    if (posix_dir.len == 0 or posix_dir.len >= 2047) return;
+    var buf: [2048]u8 = undefined;
+    @memcpy(buf[0..posix_dir.len], posix_dir);
+    buf[posix_dir.len] = 0;
+
+    var i: usize = 1;
+    while (i < posix_dir.len) : (i += 1) {
+        if (buf[i] == '/') {
+            buf[i] = 0;
+            _ = mkdir(@ptrCast(&buf), 0o755);
+            buf[i] = '/';
+        }
+    }
+    _ = mkdir(@ptrCast(&buf), 0o755);
+}
+
+fn resolveCaseInsensitiveUnderRootAlloc(
+    allocator: std.mem.Allocator,
+    root_dir: []const u8,
+    rel_path: []const u8,
+) ![:0]u8 {
+    var full: std.ArrayList(u8) = .empty;
+    defer full.deinit(allocator);
+    try full.appendSlice(allocator, root_dir);
+
+    if (rel_path.len == 0) {
+        try full.append(allocator, '/');
+        return try allocator.dupeSentinel(u8, full.items, 0);
+    }
+
+    // Fast path: check if exact-case path already exists on disk.
+    {
+        const exact = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root_dir, rel_path }, 0);
+        if (access(exact.ptr, 0) == 0) return exact;
+        allocator.free(exact);
+    }
+
+    var parent_exists = blk: {
+        const rz = try allocator.dupeSentinel(u8, root_dir, 0);
+        defer allocator.free(rz);
+        break :blk (access(rz.ptr, 0) == 0);
+    };
+
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (!parent_exists) {
+            try full.append(allocator, '/');
+            try full.appendSlice(allocator, seg);
+            continue;
+        }
+
+        const cand = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ full.items, seg }, 0);
+        defer allocator.free(cand);
+        if (access(cand.ptr, 0) == 0) {
+            try full.append(allocator, '/');
+            try full.appendSlice(allocator, seg);
+            continue;
+        }
+
+        // Scan parent directory for an ASCII case-insensitive match (e.g. Users -> users, appdata -> AppData).
+        var matched_name: ?[]u8 = null;
+        defer if (matched_name) |m| allocator.free(m);
+        const dir_z = try allocator.dupeSentinel(u8, full.items, 0);
+        defer allocator.free(dir_z);
+        if (opendir(dir_z.ptr)) |dp| {
+            defer _ = closedir(dp);
+            while (readdir(dp)) |ent| {
+                const ename = std.mem.sliceTo(&ent.d_name, 0);
+                if (std.ascii.eqlIgnoreCase(ename, seg)) {
+                    matched_name = try allocator.dupe(u8, ename);
+                    break;
+                }
+            }
+        }
+
+        try full.append(allocator, '/');
+        if (matched_name) |m| {
+            try full.appendSlice(allocator, m);
+        } else {
+            try full.appendSlice(allocator, seg);
+            parent_exists = false;
+        }
+    }
+
+    if (rel_path[rel_path.len - 1] == '/' and (full.items.len == 0 or full.items[full.items.len - 1] != '/')) {
+        try full.append(allocator, '/');
+    }
+    return try allocator.dupeSentinel(u8, full.items, 0);
 }
 
 /// Convert a Win32 path (e.g. `C:\Windows\foo.txt` or `Z:\tmp\bar.txt`) to a NUL-terminated POSIX path.
@@ -40,32 +158,37 @@ pub fn win32ToPosixAlloc(allocator: std.mem.Allocator, win_path: []const u8, pre
         s = s[4..];
     }
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-
     if (s.len >= 2 and s[1] == ':') {
         const drive = std.ascii.toLower(s[0]);
         var rest = s[2..];
         while (rest.len > 0 and (rest[0] == '\\' or rest[0] == '/')) rest = rest[1..];
 
+        var norm_rest = try allocator.alloc(u8, rest.len);
+        defer allocator.free(norm_rest);
+        for (rest, 0..) |ch, idx| {
+            norm_rest[idx] = if (ch == '\\') '/' else ch;
+        }
+
         if (drive == 'z') {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
             try out.append(allocator, '/');
-        } else {
-            const pfx = prefix_override orelse getPrefixDir();
-            try out.appendSlice(allocator, pfx);
-            try out.appendSlice(allocator, "/drive_");
-            try out.append(allocator, drive);
-            try out.append(allocator, '/');
+            try out.appendSlice(allocator, norm_rest);
+            return try allocator.dupeSentinel(u8, out.items, 0);
         }
-        for (rest) |ch| {
-            try out.append(allocator, if (ch == '\\') '/' else ch);
-        }
-    } else {
-        for (s) |ch| {
-            try out.append(allocator, if (ch == '\\') '/' else ch);
-        }
+
+        const raw_pfx = prefix_override orelse getPrefixDir();
+        const pfx = std.mem.trimEnd(u8, raw_pfx, "/");
+        const drive_root = try std.fmt.allocPrint(allocator, "{s}/drive_{c}", .{ pfx, drive });
+        defer allocator.free(drive_root);
+        return try resolveCaseInsensitiveUnderRootAlloc(allocator, drive_root, norm_rest);
     }
 
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    for (s) |ch| {
+        try out.append(allocator, if (ch == '\\') '/' else ch);
+    }
     return try allocator.dupeSentinel(u8, out.items, 0);
 }
 
@@ -74,7 +197,8 @@ pub fn posixToWin32Alloc(allocator: std.mem.Allocator, unix_path: []const u8, pr
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
-    const pfx = prefix_override orelse getPrefixDir();
+    const raw_pfx = prefix_override orelse getPrefixDir();
+    const pfx = std.mem.trimEnd(u8, raw_pfx, "/");
     const drive_c = try std.fmt.allocPrint(allocator, "{s}/drive_c", .{pfx});
     defer allocator.free(drive_c);
 
@@ -98,16 +222,16 @@ pub fn posixToWin32Alloc(allocator: std.mem.Allocator, unix_path: []const u8, pr
     return try allocator.dupeSentinel(u8, out.items, 0);
 }
 
-test "win32ToPosixAlloc translates C:, Z:, NT prefixes, and relative paths" {
+test "win32ToPosixAlloc translates C:, Z:, NT prefixes, trailing slashes, and case-insensitive dirs" {
     const allocator = std.testing.allocator;
 
     {
-        const p = try win32ToPosixAlloc(allocator, "Z:\\tmp\\vodka-test.txt", "/opt/pfx");
+        const p = try win32ToPosixAlloc(allocator, "Z:\\tmp\\vodka-test.txt", "/opt/pfx/");
         defer allocator.free(p);
         try std.testing.expectEqualStrings("/tmp/vodka-test.txt", p);
     }
     {
-        const p = try win32ToPosixAlloc(allocator, "C:\\Windows\\System32\\ntdll.dll", "/opt/pfx");
+        const p = try win32ToPosixAlloc(allocator, "C:\\Windows\\System32\\ntdll.dll", "/opt/pfx/");
         defer allocator.free(p);
         try std.testing.expectEqualStrings("/opt/pfx/drive_c/Windows/System32/ntdll.dll", p);
     }
@@ -117,9 +241,22 @@ test "win32ToPosixAlloc translates C:, Z:, NT prefixes, and relative paths" {
         try std.testing.expectEqualStrings("/var/log", p);
     }
     {
-        const w = [_:0]u16{ 'Z', ':', '\\', 't', 'm', 'p' };
-        const u = try utf16ZToUtf8Alloc(allocator, &w);
-        defer allocator.free(u);
-        try std.testing.expectEqualStrings("Z:\\tmp", u);
+        const tmp_pfx = "/tmp/vodka_ci_path_test";
+        ensurePosixDirTree(tmp_pfx ++ "/drive_c/users/steamuser/AppData/Roaming/Balatro");
+        defer {
+            _ = std.c.rmdir(tmp_pfx ++ "/drive_c/users/steamuser/AppData/Roaming/Balatro");
+            _ = std.c.rmdir(tmp_pfx ++ "/drive_c/users/steamuser/AppData/Roaming");
+            _ = std.c.rmdir(tmp_pfx ++ "/drive_c/users/steamuser/AppData");
+            _ = std.c.rmdir(tmp_pfx ++ "/drive_c/users/steamuser");
+            _ = std.c.rmdir(tmp_pfx ++ "/drive_c/users");
+            _ = std.c.rmdir(tmp_pfx ++ "/drive_c");
+            _ = std.c.rmdir(tmp_pfx);
+        }
+        const resolved = try win32ToPosixAlloc(allocator, "C:\\Users\\STEAMUSER\\appdata\\ROAMING\\Balatro\\profile.jkr", tmp_pfx);
+        defer allocator.free(resolved);
+        try std.testing.expectEqualStrings(
+            tmp_pfx ++ "/drive_c/users/steamuser/AppData/Roaming/Balatro/profile.jkr",
+            resolved,
+        );
     }
 }

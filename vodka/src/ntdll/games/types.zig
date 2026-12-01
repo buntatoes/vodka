@@ -20,8 +20,10 @@ pub const FullscreenPolicy = enum {
 
 pub const GameStatus = enum {
     playable,
-    launches,
+    conditions,
     in_progress,
+    planned,
+    broken,
 };
 
 pub const EngineKind = enum {
@@ -29,6 +31,7 @@ pub const EngineKind = enum {
     unity,
     ue4,
     ue5,
+    sdl_love,
     source,
     custom,
 };

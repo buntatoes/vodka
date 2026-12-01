@@ -330,10 +330,21 @@ pub fn traceShutdownEnabled() bool {
     return g_trace_shutdown_enabled.load(.acquire);
 }
 
+var g_exit_cleanup_cb: ?*const fn () void = null;
+
+pub fn setExitCleanupCallback(cb: *const fn () void) void {
+    g_exit_cleanup_cb = cb;
+}
+
+pub fn runExitCleanup() void {
+    if (g_exit_cleanup_cb) |cb| cb();
+}
+
 pub fn thunkExitProcess(code: u32) callconv(win64_cc) noreturn {
     if (traceShutdownEnabled()) {
         std.debug.print("vodka-shutdown: ExitProcess({d}) tid={d}\n", .{ code, thunkGetCurrentThreadId() });
     }
+    runExitCleanup();
     _exit(@intCast(code & 0xff));
 }
 
@@ -774,13 +785,33 @@ pub fn thunkTerminateThread(h: usize, exit_code: u32) callconv(win64_cc) i32 {
 }
 
 var g_shutting_down = std.atomic.Value(bool).init(false);
+var g_shutdown_wake_cb: ?*const fn () void = null;
+
+pub fn setShutdownWakeCallback(cb: ?*const fn () void) void {
+    g_shutdown_wake_cb = cb;
+}
 
 pub fn markShuttingDown() void {
     g_shutting_down.store(true, .release);
+    if (g_shutdown_wake_cb) |cb| cb();
 }
 
 pub fn isShuttingDown() bool {
     return g_shutting_down.load(.acquire);
+}
+
+var g_main_image_base: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+pub fn setMainImageBase(base: usize) void {
+    g_main_image_base.store(base, .release);
+}
+
+pub fn getMainImageBase() usize {
+    return g_main_image_base.load(.acquire);
+}
+
+pub fn resetShuttingDownForTest() void {
+    g_shutting_down.store(false, .release);
 }
 
 pub fn createSemaphoreHandle(init_count: i32, max_count: i32) usize {
@@ -1007,14 +1038,16 @@ pub fn thunkGetCommandLineW() callconv(win64_cc) [*:0]const u16 {
     return @ptrCast(&g_cmdline_w);
 }
 
-fn fallbackWinEnvVar(name: []const u8) ?[]const u8 {
+pub fn fallbackWinEnvVar(name: []const u8) ?[:0]const u8 {
     if (std.ascii.eqlIgnoreCase(name, "USERPROFILE")) return "C:\\users\\steamuser";
     if (std.ascii.eqlIgnoreCase(name, "LOCALAPPDATA")) return "C:\\users\\steamuser\\AppData\\Local";
     if (std.ascii.eqlIgnoreCase(name, "APPDATA")) return "C:\\users\\steamuser\\AppData\\Roaming";
     if (std.ascii.eqlIgnoreCase(name, "TEMP") or std.ascii.eqlIgnoreCase(name, "TMP")) return "Z:\\tmp";
     if (std.ascii.eqlIgnoreCase(name, "SystemRoot") or std.ascii.eqlIgnoreCase(name, "WINDIR")) return "C:\\Windows";
-    if (std.ascii.eqlIgnoreCase(name, "ProgramData")) return "C:\\ProgramData";
+    if (std.ascii.eqlIgnoreCase(name, "ProgramData") or std.ascii.eqlIgnoreCase(name, "ALLUSERSPROFILE")) return "C:\\ProgramData";
     if (std.ascii.eqlIgnoreCase(name, "ProgramFiles")) return "C:\\Program Files";
+    if (std.ascii.eqlIgnoreCase(name, "ProgramFiles(x86)")) return "C:\\Program Files (x86)";
+    if (std.ascii.eqlIgnoreCase(name, "PUBLIC")) return "C:\\users\\Public";
     if (std.ascii.eqlIgnoreCase(name, "USERNAME")) return "steamuser";
     if (std.ascii.eqlIgnoreCase(name, "COMPUTERNAME")) return "VODKA-PC";
     if (std.ascii.eqlIgnoreCase(name, "HOMEDRIVE")) return "C:";

@@ -1313,6 +1313,16 @@ pub fn installSignalHandlers() void {
     for (sigs) |s| _ = sigaction(s, &sa, null);
 }
 
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    return switch (domain) {
+        .ntdll => if (std.mem.startsWith(u8, func_name, "Rtl")) resolveSehThunk(func_name) else null,
+        .kernel_advapi_sys => resolveSehThunk(func_name),
+        else => null,
+    };
+}
+
 pub fn resolveSehThunk(func_name: []const u8) ?usize {
     const raise_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRaiseExceptionEntry) else @intFromPtr(&thunkRaiseException);
     const unwind_ex_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRtlUnwindExEntry) else @intFromPtr(&thunkRtlUnwind);

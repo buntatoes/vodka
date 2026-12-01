@@ -1053,7 +1053,7 @@ pub fn thunkWaveInMessage(_: usize, u_msg: u32, dw1: usize, dw2: usize) callconv
 pub fn resolveAudioThunk(func_name: []const u8) ?usize {
     // Note: Do NOT hijack XAudio2Create or DirectSoundCreate(8) here:
     // - XAudio2Create must resolve to the loaded xaudio2_9redist.dll / xaudio2_9.dll (which drives our WASAPI backend).
-    // - DirectSoundCreate(8) resolves to ue5_thunks' real IDirectSound8 COM implementation.
+    // - DirectSoundCreate(8) resolves to ucrt_sys_thunks' real IDirectSound8 COM implementation.
     const map = .{
         .{ "waveOutGetNumDevs", @intFromPtr(&thunkWaveOutGetNumDevs) },
         .{ "waveOutOpen", @intFromPtr(&thunkWaveOutOpen) },

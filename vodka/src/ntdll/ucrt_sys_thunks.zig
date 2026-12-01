@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Unreal Engine 5 / Win32 / UCRT / DirectSound / XInput / GDI / User32 / OLE /
-// SetupAPI / Crypt32 / Threadpool / Fiber runtime thunks for libvodka_ntdll.so.
+// Win32, UCRT, DirectSound, XInput, GDI, User32, OLE, SetupAPI, Crypt32,
+// Threadpool, and Fiber runtime thunks for libvodka_ntdll.so.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const dll_domain = @import("dll_domain.zig");
 const path_mod = @import("path.zig");
 const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
+const net_input_thunks = @import("net_input_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 const linux = std.os.linux;
@@ -2553,13 +2555,55 @@ pub fn thunkCputs(str: ?[*:0]const u8) callconv(win64_cc) i32 {
 }
 
 fn formatFloatFixedAlloc(allocator: std.mem.Allocator, val: f64, prec: usize) ![]u8 {
-    const clamped = @min(prec, 15);
-    inline for (0..16) |p| {
-        if (clamped == p) {
-            return try std.fmt.allocPrint(allocator, "{d:." ++ std.fmt.comptimePrint("{d}", .{p}) ++ "}", .{val});
+    const base_prec = @min(prec, 18);
+    var base: []u8 = undefined;
+    var found = false;
+    inline for (0..19) |p| {
+        if (base_prec == p) {
+            base = try std.fmt.allocPrint(allocator, "{d:." ++ std.fmt.comptimePrint("{d}", .{p}) ++ "}", .{val});
+            found = true;
         }
     }
-    return try std.fmt.allocPrint(allocator, "{d:.6}", .{val});
+    if (!found) {
+        base = try std.fmt.allocPrint(allocator, "{d:.6}", .{val});
+    }
+    if (prec <= 18) return base;
+    defer allocator.free(base);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, base);
+    try out.appendNTimes(allocator, '0', prec - 18);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn normalizeSci10(abs_v: f64) struct { mant: f64, exp10: i32 } {
+    if (abs_v == 0.0) return .{ .mant = 0.0, .exp10 = 0 };
+    var exp10: i32 = @intFromFloat(@floor(@log10(abs_v)));
+    var mant: f64 = if (exp10 < -300)
+        (abs_v * 1e100) / std.math.pow(f64, 10.0, @floatFromInt(exp10 + 100))
+    else
+        abs_v / std.math.pow(f64, 10.0, @floatFromInt(exp10));
+    while (mant >= 10.0) {
+        mant /= 10.0;
+        exp10 += 1;
+    }
+    while (mant < 1.0 and mant > 0.0) {
+        mant *= 10.0;
+        exp10 -= 1;
+    }
+    return .{ .mant = mant, .exp10 = exp10 };
+}
+
+fn trimTrailingFloatZeros(s: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, s, '.') == null) return s;
+    var trimmed = s;
+    while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '0') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '.') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    return trimmed;
 }
 
 // Win64 va_list (flat array of 64-bit slots) printf formatter.
@@ -2674,6 +2718,8 @@ fn formatWin64PrintfUtf8(
                 }
             } else if (fmt[i] == 'z' or fmt[i] == 't' or fmt[i] == 'j') {
                 len_mod = .z;
+                i += 1;
+            } else if (fmt[i] == 'L') {
                 i += 1;
             } else if (fmt[i] == 'I') {
                 i += 1;
@@ -2854,37 +2900,64 @@ fn formatWin64PrintfUtf8(
                     }
 
                     if (spec == 'e' or spec == 'E') {
-                        var exp10: i32 = 0;
-                        var mant = abs_v;
-                        if (mant != 0.0) {
-                            while (mant >= 10.0) {
-                                mant /= 10.0;
-                                exp10 += 1;
-                            }
-                            while (mant < 1.0) {
-                                mant *= 10.0;
-                                exp10 -= 1;
-                            }
+                        var norm = normalizeSci10(abs_v);
+                        var s = try formatFloatFixedAlloc(allocator, norm.mant, p_use);
+                        if (abs_v != 0.0 and s.len >= 2 and s[0] == '1' and s[1] == '0') {
+                            allocator.free(s);
+                            norm.exp10 += 1;
+                            s = try formatFloatFixedAlloc(allocator, 1.0, p_use);
                         }
-                        const s = try formatFloatFixedAlloc(allocator, mant, p_use);
                         defer allocator.free(s);
                         try piece.appendSlice(allocator, s);
+                        if (alt_form and p_use == 0 and std.mem.indexOfScalar(u8, s, '.') == null) {
+                            try piece.append(allocator, '.');
+                        }
                         try piece.append(allocator, if (spec == 'E') 'E' else 'e');
-                        try piece.append(allocator, if (exp10 < 0) '-' else '+');
-                        const eabs: u32 = @intCast(if (exp10 < 0) -exp10 else exp10);
+                        try piece.append(allocator, if (norm.exp10 < 0) '-' else '+');
+                        const eabs: u32 = @intCast(if (norm.exp10 < 0) -norm.exp10 else norm.exp10);
                         const es = try std.fmt.allocPrint(allocator, "{d:0>2}", .{eabs});
                         defer allocator.free(es);
                         try piece.appendSlice(allocator, es);
+                    } else if (spec == 'g' or spec == 'G') {
+                        const p_sig: usize = if (has_prec) @max(prec, 1) else 6;
+                        var norm = normalizeSci10(abs_v);
+                        var sci_s = try formatFloatFixedAlloc(allocator, norm.mant, p_sig - 1);
+                        if (abs_v != 0.0 and sci_s.len >= 2 and sci_s[0] == '1' and sci_s[1] == '0') {
+                            allocator.free(sci_s);
+                            norm.exp10 += 1;
+                            sci_s = try formatFloatFixedAlloc(allocator, 1.0, p_sig - 1);
+                        }
+                        const use_sci = (abs_v != 0.0) and (norm.exp10 < -4 or norm.exp10 >= @as(i32, @intCast(p_sig)));
+                        if (use_sci) {
+                            defer allocator.free(sci_s);
+                            const body = if (alt_form) sci_s else trimTrailingFloatZeros(sci_s);
+                            try piece.appendSlice(allocator, body);
+                            if (alt_form and std.mem.indexOfScalar(u8, body, '.') == null) {
+                                try piece.append(allocator, '.');
+                            }
+                            try piece.append(allocator, if (spec == 'G') 'E' else 'e');
+                            try piece.append(allocator, if (norm.exp10 < 0) '-' else '+');
+                            const eabs: u32 = @intCast(if (norm.exp10 < 0) -norm.exp10 else norm.exp10);
+                            const es = try std.fmt.allocPrint(allocator, "{d:0>2}", .{eabs});
+                            defer allocator.free(es);
+                            try piece.appendSlice(allocator, es);
+                        } else {
+                            allocator.free(sci_s);
+                            const frac_digits: usize = @intCast(@max(@as(i32, @intCast(p_sig)) - 1 - norm.exp10, 0));
+                            const fix_s = try formatFloatFixedAlloc(allocator, abs_v, frac_digits);
+                            defer allocator.free(fix_s);
+                            const body = if (alt_form) fix_s else trimTrailingFloatZeros(fix_s);
+                            try piece.appendSlice(allocator, body);
+                            if (alt_form and std.mem.indexOfScalar(u8, body, '.') == null) {
+                                try piece.append(allocator, '.');
+                            }
+                        }
                     } else {
                         const s = try formatFloatFixedAlloc(allocator, abs_v, p_use);
                         defer allocator.free(s);
-                        if ((spec == 'g' or spec == 'G') and !alt_form and std.mem.indexOfScalar(u8, s, '.') != null) {
-                            var trimmed = s;
-                            while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '0') trimmed = trimmed[0 .. trimmed.len - 1];
-                            if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '.') trimmed = trimmed[0 .. trimmed.len - 1];
-                            try piece.appendSlice(allocator, trimmed);
-                        } else {
-                            try piece.appendSlice(allocator, s);
+                        try piece.appendSlice(allocator, s);
+                        if (alt_form and p_use == 0 and std.mem.indexOfScalar(u8, s, '.') == null) {
+                            try piece.append(allocator, '.');
                         }
                     }
                 }
@@ -6407,7 +6480,7 @@ const ResolveEntry = struct {
     addr: usize,
 };
 
-fn buildTable() [458]ResolveEntry {
+fn buildTable() [427]ResolveEntry {
     return .{
         // Win32 Fibers (10)
         .{ .name = "ConvertThreadToFiber", .addr = @intFromPtr(&thunkConvertThreadToFiber) },
@@ -6582,9 +6655,7 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "iswupper", .addr = @intFromPtr(&thunkIswupper) },
         .{ .name = "towlower", .addr = @intFromPtr(&thunkTowlower) },
         .{ .name = "towupper", .addr = @intFromPtr(&thunkTowupper) },
-        .{ .name = "strchr", .addr = @intFromPtr(&thunkStrchr) },
         .{ .name = "strrchr", .addr = @intFromPtr(&thunkStrrchr) },
-        .{ .name = "strstr", .addr = @intFromPtr(&thunkStrstr) },
         .{ .name = "strpbrk", .addr = @intFromPtr(&thunkStrpbrk) },
         .{ .name = "strspn", .addr = @intFromPtr(&thunkStrspn) },
         .{ .name = "strcspn", .addr = @intFromPtr(&thunkStrcspn) },
@@ -6594,11 +6665,8 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "wcspbrk", .addr = @intFromPtr(&thunkWcspbrk) },
         .{ .name = "wcscat", .addr = @intFromPtr(&thunkWcscat) },
         .{ .name = "wcscpy", .addr = @intFromPtr(&thunkWcscpy) },
-        .{ .name = "wcsncpy", .addr = @intFromPtr(&thunkWcsncpy) },
         .{ .name = "wcsncat", .addr = @intFromPtr(&thunkWcsncat) },
-        .{ .name = "wcscmp", .addr = @intFromPtr(&thunkWcscmp) },
         .{ .name = "wcsncmp", .addr = @intFromPtr(&thunkWcsncmp) },
-        .{ .name = "wcslen", .addr = @intFromPtr(&thunkWcslen) },
         .{ .name = "wcsnlen", .addr = @intFromPtr(&thunkWcsnlen) },
         .{ .name = "_mbspbrk", .addr = @intFromPtr(&thunkMbspbrk) },
 
@@ -6677,8 +6745,6 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "rand", .addr = @intFromPtr(&thunkRand) },
         .{ .name = "srand", .addr = @intFromPtr(&thunkSrand) },
         .{ .name = "rand_s", .addr = @intFromPtr(&thunkRandS) },
-        .{ .name = "qsort", .addr = @intFromPtr(&thunkQsort) },
-        .{ .name = "bsearch", .addr = @intFromPtr(&thunkBsearch) },
         .{ .name = "_putenv", .addr = @intFromPtr(&thunkPutenv) },
         .{ .name = "_wputenv", .addr = @intFromPtr(&thunkWputenv) },
         .{ .name = "_getpid", .addr = @intFromPtr(&thunkGetpid) },
@@ -6705,7 +6771,6 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "CreateMutexW", .addr = @intFromPtr(&thunkCreateMutexW) },
         .{ .name = "CreateSymbolicLinkW", .addr = @intFromPtr(&thunkCreateSymbolicLinkW) },
         .{ .name = "DeviceIoControl", .addr = @intFromPtr(&thunkDeviceIoControl) },
-        .{ .name = "DisableThreadLibraryCalls", .addr = @intFromPtr(&thunkDisableThreadLibraryCalls) },
         .{ .name = "FlushProcessWriteBuffers", .addr = @intFromPtr(&thunkFlushProcessWriteBuffers) },
         .{ .name = "GetCurrentProcessorNumber", .addr = @intFromPtr(&thunkGetCurrentProcessorNumber) },
         .{ .name = "GetExitCodeThread", .addr = @intFromPtr(&thunkGetExitCodeThread) },
@@ -6721,7 +6786,6 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "OpenSemaphoreW", .addr = @intFromPtr(&thunkOpenSemaphoreW) },
         .{ .name = "OpenThreadToken", .addr = @intFromPtr(&thunkOpenThreadToken) },
         .{ .name = "QuirkIsEnabled", .addr = @intFromPtr(&thunkQuirkIsEnabled) },
-        .{ .name = "ReleaseMutex", .addr = @intFromPtr(&thunkReleaseMutex) },
         .{ .name = "SetCurrentDirectoryW", .addr = @intFromPtr(&thunkSetCurrentDirectoryW) },
         .{ .name = "RtlRunOnceExecuteOnce", .addr = @intFromPtr(&thunkRtlRunOnceExecuteOnce) },
         .{ .name = "RtlUTF8ToUnicodeN", .addr = @intFromPtr(&thunkRtlUTF8ToUnicodeN) },
@@ -6765,8 +6829,6 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "DirectSoundCaptureEnumerateW", .addr = @intFromPtr(&thunkDirectSoundCaptureEnumerateW) },
         .{ .name = "DirectSoundCreate8", .addr = @intFromPtr(&thunkDirectSoundCreate8) },
         .{ .name = "GetDeviceID", .addr = @intFromPtr(&thunkGetDeviceID) },
-        .{ .name = "XInputGetState", .addr = @intFromPtr(&thunkXInputGetState) },
-        .{ .name = "XInputSetState", .addr = @intFromPtr(&thunkXInputSetState) },
         .{ .name = "D3DPERF_BeginEvent", .addr = @intFromPtr(&thunkD3DPERF_BeginEvent) },
         .{ .name = "D3DPERF_EndEvent", .addr = @intFromPtr(&thunkD3DPERF_EndEvent) },
         .{ .name = "D3DPERF_SetMarker", .addr = @intFromPtr(&thunkD3DPERF_SetMarker) },
@@ -6781,12 +6843,10 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "timeSetEvent", .addr = @intFromPtr(&thunkTimeSetEvent) },
         .{ .name = "timeKillEvent", .addr = @intFromPtr(&thunkTimeKillEvent) },
 
-        // User32 (33)
+        // User32
         .{ .name = "ActivateKeyboardLayout", .addr = @intFromPtr(&thunkActivateKeyboardLayout) },
         .{ .name = "CallNextHookEx", .addr = @intFromPtr(&thunkCallNextHookEx) },
         .{ .name = "CallWindowProcW", .addr = @intFromPtr(&thunkCallWindowProcW) },
-        .{ .name = "ChangeDisplaySettingsW", .addr = @intFromPtr(&thunkChangeDisplaySettingsW) },
-        .{ .name = "ChangeDisplaySettingsExW", .addr = @intFromPtr(&thunkChangeDisplaySettingsExW) },
         .{ .name = "CloseTouchInputHandle", .addr = @intFromPtr(&thunkCloseTouchInputHandle) },
         .{ .name = "CreateIconIndirect", .addr = @intFromPtr(&thunkCreateIconIndirect) },
         .{ .name = "CreatePopupMenu", .addr = @intFromPtr(&thunkCreatePopupMenu) },
@@ -6795,49 +6855,31 @@ fn buildTable() [458]ResolveEntry {
         .{ .name = "DrawFocusRect", .addr = @intFromPtr(&thunkDrawFocusRect) },
         .{ .name = "DrawIconEx", .addr = @intFromPtr(&thunkDrawIconEx) },
         .{ .name = "FlashWindowEx", .addr = @intFromPtr(&thunkFlashWindowEx) },
-        .{ .name = "GetAsyncKeyState", .addr = @intFromPtr(&thunkGetAsyncKeyState) },
-        .{ .name = "GetKeyboardState", .addr = @intFromPtr(&thunkGetKeyboardState) },
-        .{ .name = "GetMonitorInfoA", .addr = @intFromPtr(&thunkGetMonitorInfoA) },
-        .{ .name = "GetMonitorInfoW", .addr = @intFromPtr(&thunkGetMonitorInfoW) },
-        .{ .name = "GetWindowLongPtrA", .addr = @intFromPtr(&thunkGetWindowLongPtrA) },
-        .{ .name = "GetWindowLongPtrW", .addr = @intFromPtr(&thunkGetWindowLongPtrW) },
         .{ .name = "InsertMenuItemW", .addr = @intFromPtr(&thunkInsertMenuItemW) },
         .{ .name = "IsWindowUnicode", .addr = @intFromPtr(&thunkIsWindowUnicode) },
-        .{ .name = "LoadIconW", .addr = @intFromPtr(&thunkLoadIconW) },
         .{ .name = "LockSetForegroundWindow", .addr = @intFromPtr(&thunkLockSetForegroundWindow) },
-        .{ .name = "MonitorFromWindow", .addr = @intFromPtr(&thunkMonitorFromWindow) },
         .{ .name = "RegisterTouchWindow", .addr = @intFromPtr(&thunkRegisterTouchWindow) },
         .{ .name = "SetLayeredWindowAttributes", .addr = @intFromPtr(&thunkSetLayeredWindowAttributes) },
         .{ .name = "SetWindowsHookExW", .addr = @intFromPtr(&thunkSetWindowsHookExW) },
-        .{ .name = "SystemParametersInfoA", .addr = @intFromPtr(&thunkSystemParametersInfoA) },
-        .{ .name = "SystemParametersInfoW", .addr = @intFromPtr(&thunkSystemParametersInfoW) },
         .{ .name = "TrackPopupMenu", .addr = @intFromPtr(&thunkTrackPopupMenu) },
         .{ .name = "UnhookWindowsHookEx", .addr = @intFromPtr(&thunkUnhookWindowsHookEx) },
         .{ .name = "UnregisterTouchWindow", .addr = @intFromPtr(&thunkUnregisterTouchWindow) },
-        .{ .name = "WindowFromPoint", .addr = @intFromPtr(&thunkWindowFromPoint) },
 
-        // GDI32 (24)
+        // GDI32
         .{ .name = "CombineRgn", .addr = @intFromPtr(&thunkCombineRgn) },
         .{ .name = "CreateBitmap", .addr = @intFromPtr(&thunkCreateBitmap) },
         .{ .name = "CreateCompatibleBitmap", .addr = @intFromPtr(&thunkCreateCompatibleBitmap) },
-        .{ .name = "CreateCompatibleDC", .addr = @intFromPtr(&thunkCreateCompatibleDC) },
-        .{ .name = "CreateDIBSection", .addr = @intFromPtr(&thunkCreateDIBSection) },
         .{ .name = "CreateFontIndirectW", .addr = @intFromPtr(&thunkCreateFontIndirectW) },
         .{ .name = "CreateFontW", .addr = @intFromPtr(&thunkCreateFontW) },
         .{ .name = "CreatePen", .addr = @intFromPtr(&thunkCreatePen) },
         .{ .name = "CreateRectRgn", .addr = @intFromPtr(&thunkCreateRectRgn) },
         .{ .name = "CreateRoundRectRgn", .addr = @intFromPtr(&thunkCreateRoundRectRgn) },
-        .{ .name = "CreateSolidBrush", .addr = @intFromPtr(&thunkCreateSolidBrush) },
-        .{ .name = "DeleteDC", .addr = @intFromPtr(&thunkDeleteDC) },
-        .{ .name = "DeleteObject", .addr = @intFromPtr(&thunkDeleteObject) },
         .{ .name = "ExtTextOutW", .addr = @intFromPtr(&thunkExtTextOutW) },
         .{ .name = "GetDIBits", .addr = @intFromPtr(&thunkGetDIBits) },
         .{ .name = "GetObjectW", .addr = @intFromPtr(&thunkGetObjectW) },
-        .{ .name = "GetStockObject", .addr = @intFromPtr(&thunkGetStockObject) },
         .{ .name = "GetTextExtentPoint32W", .addr = @intFromPtr(&thunkGetTextExtentPoint32W) },
         .{ .name = "Polygon", .addr = @intFromPtr(&thunkPolygon) },
         .{ .name = "PtInRegion", .addr = @intFromPtr(&thunkPtInRegion) },
-        .{ .name = "SelectObject", .addr = @intFromPtr(&thunkSelectObject) },
         .{ .name = "SetBkColor", .addr = @intFromPtr(&thunkSetBkColor) },
         .{ .name = "SetBkMode", .addr = @intFromPtr(&thunkSetBkMode) },
         .{ .name = "SetTextColor", .addr = @intFromPtr(&thunkSetTextColor) },
@@ -6901,6 +6943,87 @@ fn buildTable() [458]ResolveEntry {
     };
 }
 
+fn searchRange(table: []const ResolveEntry, first_name: []const u8, last_name: []const u8, target: []const u8) ?usize {
+    var in_range = false;
+    for (table) |entry| {
+        if (!in_range and std.mem.eql(u8, entry.name, first_name)) in_range = true;
+        if (in_range) {
+            if (std.mem.eql(u8, entry.name, target)) return entry.addr;
+            if (std.mem.eql(u8, entry.name, last_name)) break;
+        }
+    }
+    return null;
+}
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, name: []const u8) ?usize {
+    const table = buildTable();
+    switch (domain) {
+        .crt => {
+            if (searchRange(&table, "acos", "__sys_nerr", name)) |a| return a;
+            if (searchRange(&table, "__CxxFrameHandler3", "__std_type_info_compare", name)) |a| return a;
+            return null;
+        },
+        .ntdll => {
+            if (std.mem.eql(u8, name, "RtlRunOnceExecuteOnce") or std.mem.eql(u8, name, "RtlUTF8ToUnicodeN")) {
+                return resolve(name);
+            }
+            const ntdll_c = [_][]const u8{
+                "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp",
+                "tolower",  "toupper",   "isdigit",  "isspace",
+                "isxdigit", "strrchr",   "wcschr",   "wcsrchr",
+                "wcsstr",   "wcscat",    "wcscpy",   "wcsncmp",
+            };
+            for (ntdll_c) |fn_c| {
+                if (std.mem.eql(u8, name, fn_c)) return resolve(name);
+            }
+            return null;
+        },
+        .audio_mm => {
+            if (searchRange(&table, "DirectSoundCreate", "GetDeviceID", name)) |a| return a;
+            if (searchRange(&table, "timeGetDevCaps", "timeKillEvent", name)) |a| return a;
+            return null;
+        },
+        .dxgi_d3d => return searchRange(&table, "D3DPERF_BeginEvent", "D3DPERF_GetStatus", name),
+        .gdi_dwm => {
+            if (searchRange(&table, "DwmFlush", "DwmIsCompositionEnabled", name)) |a| return a;
+            if (searchRange(&table, "CombineRgn", "SetTextColor", name)) |a| return a;
+            if (std.mem.eql(u8, name, "SetWindowTheme")) return @intFromPtr(&thunkSetWindowTheme);
+            return null;
+        },
+        .user_imm_uia => {
+            if (searchRange(&table, "ActivateKeyboardLayout", "UnregisterTouchWindow", name)) |a| return a;
+            if (searchRange(&table, "ImmCreateContext", "ImmSetCompositionWindow", name)) |a| return a;
+            return null;
+        },
+        .xinput_hid => return searchRange(&table, "HidD_GetFeature", "HidD_SetFeature", name),
+        .ole_com_shell => return searchRange(&table, "CLSIDFromString", "PathRemoveFileSpecW", name),
+        .winsock_net => {
+            if (std.mem.eql(u8, name, "AcceptEx") or
+                std.mem.eql(u8, name, "GetAcceptExSockaddrs") or
+                std.mem.eql(u8, name, "WinHttpGetDefaultProxyConfiguration") or
+                std.mem.eql(u8, name, "InternetGetConnectedState"))
+            {
+                return resolve(name);
+            }
+            return null;
+        },
+        .kernel_advapi_sys => {
+            if (searchRange(&table, "ConvertThreadToFiber", "SetThreadpoolThreadMinimum", name)) |a| return a;
+            if (searchRange(&table, "AllocConsole", "CertGetNameStringW", name)) |a| return a;
+            if (searchRange(&table, "CM_Get_Device_IDW", "SetupGetInfDriverStoreLocationW", name)) |a| return a;
+            if (searchRange(&table, "IdnToAscii", "InitializeSecurityContextA", name)) |a| return a;
+            if (std.mem.eql(u8, name, "WinVerifyTrust") or
+                std.mem.eql(u8, name, "PathCombineW") or
+                std.mem.eql(u8, name, "PathRemoveFileSpecW"))
+            {
+                return resolve(name);
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 pub fn resolve(name: []const u8) ?usize {
     const table = buildTable();
     for (&table) |entry| {
@@ -6938,8 +7061,8 @@ pub fn resolveOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
     }
     if (asciiEqlIgnoreCase(base, "xinput1_3") or asciiEqlIgnoreCase(base, "xinput1_4") or asciiEqlIgnoreCase(base, "xinput9_1_0")) {
         return switch (ordinal) {
-            2 => @intFromPtr(&thunkXInputGetState),
-            3 => @intFromPtr(&thunkXInputSetState),
+            2 => @intFromPtr(&net_input_thunks.thunkXInputGetState),
+            3 => @intFromPtr(&net_input_thunks.thunkXInputSetState),
             else => null,
         };
     }
@@ -7153,6 +7276,19 @@ test "UCRT stdio Win64 va_list formatting/scanning, file I/O, aligned heap, and 
     try std.testing.expect(n > 0);
     try std.testing.expectEqualStrings("UE5:0042:0x2A:3.25", std.mem.span(@as([*:0]const u8, @ptrCast(&out_buf))));
 
+    // LuaJIT-style %.14g and general %g/%G formatting
+    const g_args = [_]u64{
+        @bitCast(@as(f64, 1.0)),
+        @bitCast(@as(f64, 2.5)),
+        @bitCast(@as(f64, 1e-5)),
+        @bitCast(@as(f64, 1.5e15)),
+        @bitCast(@as(f64, 0.0)),
+        @bitCast(@as(f64, 123456.789)),
+    };
+    const gn = thunkStdioCommonVsprintf(0, &out_buf, out_buf.len, "%.14g|%.14g|%.14g|%.14g|%.14g|%g", null, &g_args);
+    try std.testing.expect(gn > 0);
+    try std.testing.expectEqualStrings("1|2.5|1e-05|1.5e+15|0|123457", std.mem.span(@as([*:0]const u8, @ptrCast(&out_buf))));
+
     // Win64 va_list vsscanf
     var out_int: i32 = 0;
     var out_hex: u32 = 0;
@@ -7313,12 +7449,25 @@ test "Kernel32, Ntdll, OLE, Shlwapi, GDI32, DirectSound, XInput, D3D9 PIX, DWM, 
 
 test "resolve and resolveOrdinal cover all named and ordinal exports" {
     const table = buildTable();
+    const all_domains = [_]dll_domain.DllDomain{
+        .ntdll, .kernel_advapi_sys, .user_imm_uia, .gdi_dwm, .ole_com_shell,
+        .crt,   .winsock_net,       .audio_mm,     .xinput_hid, .dxgi_d3d,
+    };
     for (&table) |entry| {
         const resolved = resolve(entry.name);
         try std.testing.expect(resolved != null);
         try std.testing.expectEqual(entry.addr, resolved.?);
+        var domain_hit = false;
+        for (all_domains) |d| {
+            if (resolveForDomain(d, entry.name)) |addr| {
+                try std.testing.expectEqual(entry.addr, addr);
+                domain_hit = true;
+                break;
+            }
+        }
+        try std.testing.expect(domain_hit);
     }
-    try std.testing.expect(resolve("__nonexistent_ue5_symbol__") == null);
+    try std.testing.expect(resolve("__nonexistent_symbol__") == null);
 
     // DirectSound ordinals (Windows dsound.dll canonical export table)
     try std.testing.expectEqual(@intFromPtr(&thunkDirectSoundCreate), resolveOrdinal("dsound.dll", 1).?);
@@ -7333,8 +7482,8 @@ test "resolve and resolveOrdinal cover all named and ordinal exports" {
     try std.testing.expect(resolveOrdinal("dsound.dll", 99) == null);
 
     // XInput 1.3 ordinals
-    try std.testing.expectEqual(@intFromPtr(&thunkXInputGetState), resolveOrdinal("xinput1_3.dll", 2).?);
-    try std.testing.expectEqual(@intFromPtr(&thunkXInputSetState), resolveOrdinal("XINPUT1_3.DLL", 3).?);
+    try std.testing.expectEqual(@intFromPtr(&net_input_thunks.thunkXInputGetState), resolveOrdinal("xinput1_3.dll", 2).?);
+    try std.testing.expectEqual(@intFromPtr(&net_input_thunks.thunkXInputSetState), resolveOrdinal("XINPUT1_3.DLL", 3).?);
     try std.testing.expect(resolveOrdinal("xinput1_3.dll", 99) == null);
 
     // OLEAUT32 #10

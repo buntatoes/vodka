@@ -1454,6 +1454,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
                     };
                     var real_surf: u64 = 0;
                     if (create_xlib(instance, &xlib_ci, null, &real_surf) == VK_SUCCESS and real_surf != 0) {
+                        gui_thunks.noteWindowPresented(ci.hwnd, .swapchain_scaled);
                         gui_thunks.flushWaylandDisplay();
                         if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
                             std.debug.print("vodka-vk: live VK_KHR_xlib_surface created! hwnd=0x{x} win=0x{x} surf=0x{x}\n", .{ ci.hwnd, xh.window, real_surf });
@@ -1475,6 +1476,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
                     };
                     var real_surf: u64 = 0;
                     if (create_wl(instance, &wl_ci, null, &real_surf) == VK_SUCCESS and real_surf != 0) {
+                        gui_thunks.noteWindowPresented(ci.hwnd, .swapchain_scaled);
                         gui_thunks.flushWaylandDisplay();
                         if (std.c.getenv("VODKA_TRACE_PRESENT") != null) {
                             std.debug.print("vodka-vk: live VK_KHR_wayland_surface created! hwnd=0x{x} surf=0x{x}\n", .{ ci.hwnd, real_surf });
@@ -1491,6 +1493,7 @@ pub fn thunkVkCreateWin32SurfaceKHR(instance: ?*anyopaque, p_ci: ?*const VkWin32
     const sid = g_next_surface_id;
     g_next_surface_id += 1;
     const ext = gui_thunks.getWindowExtent(ci.hwnd);
+    gui_thunks.noteWindowPresented(ci.hwnd, .swapchain_scaled);
     for (&g_synthetic_surfaces) |*slot| {
         if (slot.id == 0) {
             slot.* = .{ .id = sid, .hwnd = ci.hwnd, .width = ext.width, .height = ext.height };

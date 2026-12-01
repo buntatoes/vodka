@@ -287,6 +287,7 @@ pub fn ensureVulkanAdaptersQueried() void {
     if ((rc != VK_SUCCESS and rc != 5) or fetch_count == 0) return;
 
     var out_idx: usize = 0;
+    var scores: [MAX_ADAPTERS]u32 = @splat(0);
     for (0..fetch_count) |i| {
         const pd = phys_devs[i] orelse continue;
         var props = std.mem.zeroes(VkPhysicalDeviceProperties);
@@ -302,6 +303,17 @@ pub fn ensureVulkanAdaptersQueried() void {
                 vram +|= mem.memoryHeaps[h].size;
             } else {
                 shared +|= mem.memoryHeaps[h].size;
+            }
+        }
+        // Unified-memory integrated GPUs (Intel Xe/Arc iGPU, AMD APU): synthesize
+        // balanced dedicated/shared split so games never see 0 VRAM or 0 shared RAM.
+        if (props.deviceType == 1 and (vram == 0 or shared == 0)) {
+            const pool = @max(vram, shared);
+            if (pool > 0) {
+                const cap_vram: u64 = 8 * 1024 * 1024 * 1024;
+                vram = @min(pool / 2, cap_vram);
+                if (vram == 0) vram = 256 * 1024 * 1024;
+                shared = pool -| vram;
             }
         }
         if (shared == 0) shared = 4 * 1024 * 1024 * 1024;
@@ -322,7 +334,27 @@ pub fn ensureVulkanAdaptersQueried() void {
         info.from_vulkan = true;
 
         g_gpus[out_idx] = info;
+        scores[out_idx] = switch (props.deviceType) {
+            2 => 1000, // VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+            1 => 500, // VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+            3 => 200, // VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
+            4 => 10, // VK_PHYSICAL_DEVICE_TYPE_CPU
+            else => 100,
+        };
         out_idx += 1;
+    }
+    // Sort descending so Adapter 0 is always the primary discrete GPU ahead of iGPUs and llvmpipe.
+    var si: usize = 1;
+    while (si < out_idx) : (si += 1) {
+        const key_gpu = g_gpus[si];
+        const key_score = scores[si];
+        var sj: usize = si;
+        while (sj > 0 and scores[sj - 1] < key_score) : (sj -= 1) {
+            g_gpus[sj] = g_gpus[sj - 1];
+            scores[sj] = scores[sj - 1];
+        }
+        g_gpus[sj] = key_gpu;
+        scores[sj] = key_score;
     }
     g_gpu_count = out_idx;
 }
@@ -1853,6 +1885,71 @@ pub fn thunkStrstr(hay_opt: ?[*:0]const u8, needle_opt: ?[*:0]const u8) callconv
 // Part 4: Unified Thunk Resolver
 // ============================================================================
 
+pub const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    switch (domain) {
+        .dxgi_d3d => {
+            const map = .{
+                .{ "CreateDXGIFactory", @intFromPtr(&thunkCreateDXGIFactory) },
+                .{ "CreateDXGIFactory1", @intFromPtr(&thunkCreateDXGIFactory1) },
+                .{ "CreateDXGIFactory2", @intFromPtr(&thunkCreateDXGIFactory2) },
+                .{ "D3D11CreateDevice", @intFromPtr(&thunkD3D11CreateDevice) },
+                .{ "D3D11CreateDeviceAndSwapChain", @intFromPtr(&thunkD3D11CreateDeviceAndSwapChain) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        .gdi_dwm => {
+            const map = .{
+                .{ "CreateCompatibleDC", @intFromPtr(&thunkCreateCompatibleDC) },
+                .{ "DeleteDC", @intFromPtr(&thunkDeleteDC) },
+                .{ "CreateDIBSection", @intFromPtr(&thunkCreateDIBSection) },
+                .{ "SelectObject", @intFromPtr(&thunkSelectObject) },
+                .{ "SetPixel", @intFromPtr(&thunkSetPixel) },
+                .{ "GetPixel", @intFromPtr(&thunkGetPixel) },
+                .{ "BitBlt", @intFromPtr(&thunkBitBlt) },
+                .{ "Rectangle", @intFromPtr(&thunkRectangle) },
+                .{ "MoveToEx", @intFromPtr(&thunkMoveToEx) },
+                .{ "LineTo", @intFromPtr(&thunkLineTo) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        .crt, .ntdll => {
+            const map = .{
+                .{ "qsort", @intFromPtr(&thunkQsort) },
+                .{ "bsearch", @intFromPtr(&thunkBsearch) },
+                .{ "strtod", @intFromPtr(&thunkStrtod) },
+                .{ "strtoll", @intFromPtr(&thunkStrtoll) },
+                .{ "strtoull", @intFromPtr(&thunkStrtoull) },
+                .{ "atoi", @intFromPtr(&thunkAtoi) },
+                .{ "wcslen", @intFromPtr(&thunkWcslen) },
+                .{ "wcscmp", @intFromPtr(&thunkWcscmp) },
+                .{ "wcsncpy", @intFromPtr(&thunkWcsncpy) },
+                .{ "memcpy", @intFromPtr(&thunkMemcpy) },
+                .{ "memmove", @intFromPtr(&thunkMemmove) },
+                .{ "memset", @intFromPtr(&thunkMemset) },
+                .{ "memcmp", @intFromPtr(&thunkMemcmp) },
+                .{ "strlen", @intFromPtr(&thunkStrlen) },
+                .{ "strcmp", @intFromPtr(&thunkStrcmp) },
+                .{ "strncmp", @intFromPtr(&thunkStrncmp) },
+                .{ "strchr", @intFromPtr(&thunkStrchr) },
+                .{ "strstr", @intFromPtr(&thunkStrstr) },
+            };
+            inline for (map) |entry| {
+                if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 pub fn resolveDxgiCrtThunk(func_name: []const u8) ?usize {
     const map = .{
         // DXGI + D3D11
@@ -1865,12 +1962,9 @@ pub fn resolveDxgiCrtThunk(func_name: []const u8) ?usize {
         .{ "CreateCompatibleDC", @intFromPtr(&thunkCreateCompatibleDC) },
         .{ "DeleteDC", @intFromPtr(&thunkDeleteDC) },
         .{ "CreateDIBSection", @intFromPtr(&thunkCreateDIBSection) },
-        .{ "CreateSolidBrush", @intFromPtr(&thunkCreateSolidBrush) },
         .{ "SelectObject", @intFromPtr(&thunkSelectObject) },
-        .{ "DeleteObject", @intFromPtr(&thunkDeleteObject) },
         .{ "SetPixel", @intFromPtr(&thunkSetPixel) },
         .{ "GetPixel", @intFromPtr(&thunkGetPixel) },
-        .{ "FillRect", @intFromPtr(&thunkFillRect) },
         .{ "BitBlt", @intFromPtr(&thunkBitBlt) },
         .{ "Rectangle", @intFromPtr(&thunkRectangle) },
         .{ "MoveToEx", @intFromPtr(&thunkMoveToEx) },

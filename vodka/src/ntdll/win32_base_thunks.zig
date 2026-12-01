@@ -2956,6 +2956,82 @@ pub fn thunkThread32Next(_: usize, _: ?*ThreadEntry32) callconv(win64_cc) i32 {
     return 0;
 }
 
+pub const ModuleEntry32A = extern struct {
+    dwSize: u32 = 0,
+    th32ModuleID: u32 = 0,
+    th32ProcessID: u32 = 0,
+    GlblcntUsage: u32 = 0,
+    ProccntUsage: u32 = 0,
+    modBaseAddr: ?*u8 = null,
+    modBaseSize: u32 = 0,
+    _pad0: u32 = 0,
+    hModule: usize = 0,
+    szModule: [256]u8 = @splat(0),
+    szExePath: [260]u8 = @splat(0),
+};
+
+pub const ModuleEntry32W = extern struct {
+    dwSize: u32 = 0,
+    th32ModuleID: u32 = 0,
+    th32ProcessID: u32 = 0,
+    GlblcntUsage: u32 = 0,
+    ProccntUsage: u32 = 0,
+    modBaseAddr: ?*u8 = null,
+    modBaseSize: u32 = 0,
+    _pad0: u32 = 0,
+    hModule: usize = 0,
+    szModule: [256]u16 = @splat(0),
+    szExePath: [260]u16 = @splat(0),
+};
+
+pub fn thunkModule32First(_: usize, me_opt: ?*ModuleEntry32A) callconv(win64_cc) i32 {
+    const me = me_opt orelse return 0;
+    if (me.dwSize < 40) return 0;
+    const sz = me.dwSize;
+    me.* = .{ .dwSize = sz };
+    me.th32ModuleID = 1;
+    me.th32ProcessID = @intCast(@max(getpid(), 1));
+    me.GlblcntUsage = 0xFFFF;
+    me.ProccntUsage = 0xFFFF;
+    me.hModule = 0x140000000;
+    me.modBaseAddr = @ptrFromInt(0x140000000);
+    me.modBaseSize = 0x100000;
+    const mod_name = "vodka.exe";
+    const mod_path = "C:\\vodka.exe";
+    @memcpy(me.szModule[0..mod_name.len], mod_name);
+    @memcpy(me.szExePath[0..mod_path.len], mod_path);
+    return 1;
+}
+
+pub fn thunkModule32Next(_: usize, _: ?*ModuleEntry32A) callconv(win64_cc) i32 {
+    os_thunks.thunkSetLastError(ERROR_NO_MORE_FILES);
+    return 0;
+}
+
+pub fn thunkModule32FirstW(_: usize, me_opt: ?*ModuleEntry32W) callconv(win64_cc) i32 {
+    const me = me_opt orelse return 0;
+    if (me.dwSize < 40) return 0;
+    const sz = me.dwSize;
+    me.* = .{ .dwSize = sz };
+    me.th32ModuleID = 1;
+    me.th32ProcessID = @intCast(@max(getpid(), 1));
+    me.GlblcntUsage = 0xFFFF;
+    me.ProccntUsage = 0xFFFF;
+    me.hModule = 0x140000000;
+    me.modBaseAddr = @ptrFromInt(0x140000000);
+    me.modBaseSize = 0x100000;
+    const mod_name = "vodka.exe";
+    const mod_path = "C:\\vodka.exe";
+    for (mod_name, 0..) |c, i| me.szModule[i] = c;
+    for (mod_path, 0..) |c, i| me.szExePath[i] = c;
+    return 1;
+}
+
+pub fn thunkModule32NextW(_: usize, _: ?*ModuleEntry32W) callconv(win64_cc) i32 {
+    os_thunks.thunkSetLastError(ERROR_NO_MORE_FILES);
+    return 0;
+}
+
 // VerSetConditionMask & VerifyVersionInfoW (Windows 10.0.19045 Workstation)
 pub fn thunkVerSetConditionMask(cond_mask: u64, type_mask: u32, condition: u8) callconv(win64_cc) u64 {
     var mask = cond_mask;
@@ -4757,6 +4833,94 @@ pub fn thunkSymRegisterFunctionEntryCallback64(_: usize, _: ?*const anyopaque, _
 // Part 15: Export Name & Ordinal Resolvers
 // ============================================================================
 
+const dll_domain = @import("dll_domain.zig");
+
+pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?usize {
+    const is_ntdll_only = std.mem.eql(u8, func_name, "RtlGetVersion") or
+        std.mem.eql(u8, func_name, "RtlVerifyVersionInfo") or
+        std.mem.eql(u8, func_name, "RtlGetDeviceFamilyInfoEnum");
+    const is_ntdll_shared = std.mem.eql(u8, func_name, "RtlCaptureStackBackTrace") or
+        std.mem.eql(u8, func_name, "RtlPcToFileHeader");
+    const is_crt = std.mem.eql(u8, func_name, "_callnewh") or
+        std.mem.eql(u8, func_name, "_initialize_onexit_table") or
+        std.mem.eql(u8, func_name, "_register_onexit_function") or
+        std.mem.eql(u8, func_name, "_execute_onexit_table") or
+        std.mem.eql(u8, func_name, "_invalid_parameter_noinfo") or
+        std.mem.eql(u8, func_name, "_invalid_parameter_noinfo_noreturn") or
+        std.mem.eql(u8, func_name, "_seh_filter_dll") or
+        std.mem.eql(u8, func_name, "iswspace") or
+        std.mem.eql(u8, func_name, "_CxxThrowException") or
+        std.mem.eql(u8, func_name, "__std_exception_copy") or
+        std.mem.eql(u8, func_name, "__std_exception_destroy") or
+        std.mem.eql(u8, func_name, "__std_terminate") or
+        std.mem.eql(u8, func_name, "__std_type_info_destroy_list") or
+        std.mem.eql(u8, func_name, "__CxxFrameHandler4") or
+        std.mem.eql(u8, func_name, "?_Xlength_error@std@@YAXPEBD@Z");
+    const is_com_shell = std.mem.eql(u8, func_name, "RoInitialize") or
+        std.mem.eql(u8, func_name, "RoUninitialize") or
+        std.mem.eql(u8, func_name, "RoActivateInstance") or
+        std.mem.eql(u8, func_name, "RoGetActivationFactory") or
+        std.mem.eql(u8, func_name, "RoGetBufferMarshaler") or
+        std.mem.eql(u8, func_name, "GetRestrictedErrorInfo") or
+        std.mem.eql(u8, func_name, "RoSetErrorReportingFlags") or
+        std.mem.eql(u8, func_name, "RoOriginateLanguageException") or
+        std.mem.eql(u8, func_name, "RoGetAgileReference") or
+        std.mem.eql(u8, func_name, "WindowsCreateString") or
+        std.mem.eql(u8, func_name, "WindowsCreateStringReference") or
+        std.mem.eql(u8, func_name, "WindowsDeleteString") or
+        std.mem.eql(u8, func_name, "WindowsDuplicateString") or
+        std.mem.eql(u8, func_name, "WindowsGetStringRawBuffer") or
+        std.mem.eql(u8, func_name, "WindowsCompareStringOrdinal") or
+        std.mem.eql(u8, func_name, "CoCreateFreeThreadedMarshaler") or
+        std.mem.eql(u8, func_name, "CoCreateInstance") or
+        std.mem.eql(u8, func_name, "CoGetApartmentType") or
+        std.mem.eql(u8, func_name, "CoSetProxyBlanket") or
+        std.mem.eql(u8, func_name, "PropVariantClear") or
+        std.mem.eql(u8, func_name, "PropVariantCopy") or
+        std.mem.eql(u8, func_name, "StringFromGUID2") or
+        std.mem.eql(u8, func_name, "SysAllocString") or
+        std.mem.eql(u8, func_name, "SysFreeString") or
+        std.mem.eql(u8, func_name, "SysStringLen") or
+        std.mem.eql(u8, func_name, "VariantInit") or
+        std.mem.eql(u8, func_name, "VariantClear") or
+        std.mem.eql(u8, func_name, "VariantChangeType") or
+        std.mem.eql(u8, func_name, "SafeArrayCreate") or
+        std.mem.eql(u8, func_name, "SafeArrayCreateEx") or
+        std.mem.eql(u8, func_name, "SafeArrayCreateVector") or
+        std.mem.eql(u8, func_name, "SafeArrayDestroy") or
+        std.mem.eql(u8, func_name, "SafeArrayGetDim") or
+        std.mem.eql(u8, func_name, "SafeArrayGetLBound") or
+        std.mem.eql(u8, func_name, "SafeArrayGetUBound") or
+        std.mem.eql(u8, func_name, "SafeArrayAccessData") or
+        std.mem.eql(u8, func_name, "SafeArrayUnaccessData") or
+        std.mem.eql(u8, func_name, "SafeArrayPutElement") or
+        std.mem.eql(u8, func_name, "GetErrorInfo") or
+        std.mem.eql(u8, func_name, "SetErrorInfo") or
+        std.mem.eql(u8, func_name, "CommandLineToArgvW") or
+        std.mem.eql(u8, func_name, "SHGetKnownFolderPath") or
+        std.mem.eql(u8, func_name, "SHFileOperationW") or
+        std.mem.eql(u8, func_name, "ShellExecuteW") or
+        std.mem.eql(u8, func_name, "PathCanonicalizeW") or
+        std.mem.eql(u8, func_name, "SHDeleteKeyW");
+
+    return switch (domain) {
+        .ntdll => if (is_ntdll_only or is_ntdll_shared or std.mem.eql(u8, func_name, "iswspace")) resolve(func_name) else null,
+        .crt => if (is_crt) resolve(func_name) else null,
+        .ole_com_shell => if (is_com_shell) resolve(func_name) else null,
+        .kernel_advapi_sys => {
+            if (is_ntdll_only or is_crt) return null;
+            if (is_com_shell) {
+                if (std.mem.eql(u8, func_name, "PathCanonicalizeW") or
+                    std.mem.eql(u8, func_name, "SHGetKnownFolderPath") or
+                    std.mem.eql(u8, func_name, "SHDeleteKeyW")) return resolve(func_name);
+                return null;
+            }
+            return resolve(func_name);
+        },
+        else => null,
+    };
+}
+
 pub fn resolve(func_name: []const u8) ?usize {
     const map = .{
         // Kernel32 (directory enumeration + FindClose bridge)
@@ -4885,18 +5049,12 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "ResumeThread", @intFromPtr(&thunkResumeThread) },
         .{ "SetThreadAffinityMask", @intFromPtr(&thunkSetThreadAffinityMask) },
         .{ "GetThreadContext", @intFromPtr(&thunkGetThreadContext) },
-        .{ "FindResourceA", @intFromPtr(&thunkFindResourceW) },
-        .{ "FindResourceW", @intFromPtr(&thunkFindResourceW) },
-        .{ "LoadResource", @intFromPtr(&thunkLoadResource) },
-        .{ "LockResource", @intFromPtr(&thunkLockResource) },
-        .{ "SizeofResource", @intFromPtr(&thunkSizeofResource) },
         .{ "EnumResourceNamesA", @intFromPtr(&thunkEnumResourceNamesW) },
         .{ "EnumResourceNamesW", @intFromPtr(&thunkEnumResourceNamesW) },
         .{ "GetThreadDescription", @intFromPtr(&thunkGetThreadDescription) },
         .{ "IsDebuggerPresent", @intFromPtr(&thunkIsDebuggerPresent) },
         .{ "DebugBreak", @intFromPtr(&thunkDebugBreak) },
         .{ "UnhandledExceptionFilter", @intFromPtr(&thunkUnhandledExceptionFilter) },
-        .{ "RtlUnwind", @intFromPtr(&thunkRtlUnwind) },
         .{ "RtlCaptureStackBackTrace", @intFromPtr(&thunkRtlCaptureStackBackTrace) },
         .{ "RtlPcToFileHeader", @intFromPtr(&thunkRtlPcToFileHeader) },
         .{ "InitializeProcThreadAttributeList", @intFromPtr(&thunkInitializeProcThreadAttributeList) },
@@ -4907,6 +5065,10 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "Process32Next", @intFromPtr(&thunkProcess32Next) },
         .{ "Thread32First", @intFromPtr(&thunkThread32First) },
         .{ "Thread32Next", @intFromPtr(&thunkThread32Next) },
+        .{ "Module32First", @intFromPtr(&thunkModule32First) },
+        .{ "Module32Next", @intFromPtr(&thunkModule32Next) },
+        .{ "Module32FirstW", @intFromPtr(&thunkModule32FirstW) },
+        .{ "Module32NextW", @intFromPtr(&thunkModule32NextW) },
         .{ "VerSetConditionMask", @intFromPtr(&thunkVerSetConditionMask) },
         .{ "VerifyVersionInfoW", @intFromPtr(&thunkVerifyVersionInfoW) },
         // Ntdll version & device family
@@ -5231,8 +5393,8 @@ test "unity_core_thunks CommandLineToArgvW, time conversion, CryptoAPI SHA-256, 
     try std.testing.expectEqual(@as(i32, 1), thunkVerifyVersionInfoW(&osv, 0x03, cm));
 }
 
-test "unity_core_thunks resolves all required exports, ordinals, CPU topology, strings, and paths" {
-    const required_names = [_][]const u8{
+test "win32_base_thunks resolves all required exports, domains, ordinals, CPU topology, strings, and paths" {
+    const kernel_advapi_names = [_][]const u8{
         // Kernel32
         "AttachConsole", "CancelIo", "CompareStringEx", "CompareStringW", "CopyFile2",
         "CopyFileExW", "CopyFileW", "CreateEventExW", "CreateMutexA", "CreateSemaphoreExW",
@@ -5255,9 +5417,10 @@ test "unity_core_thunks resolves all required exports, ordinals, CPU topology, s
         "InterlockedPopEntrySList", "InterlockedPushEntrySList", "IsDebuggerPresent",
         "K32GetProcessMemoryInfo", "LCMapStringEx", "LCMapStringW", "LocalReAlloc",
         "MoveFileExW", "OpenFileMappingW", "OpenProcess", "OpenThread", "PeekNamedPipe",
-        "Process32First", "Process32Next", "ReadConsoleW", "ReadProcessMemory",
+        "Process32First", "Process32Next", "Module32First", "Module32Next",
+        "Module32FirstW", "Module32NextW", "ReadConsoleW", "ReadProcessMemory",
         "RemoveDirectoryW", "ReplaceFileW", "ResumeThread", "RtlCaptureStackBackTrace",
-        "RtlPcToFileHeader", "RtlUnwind", "SetDllDirectoryW", "SetErrorMode",
+        "RtlPcToFileHeader", "SetDllDirectoryW", "SetErrorMode",
         "SetFileAttributesW", "SetFileInformationByHandle", "SetFileTime", "SetHandleInformation",
         "SetStdHandle", "SetThreadAffinityMask", "SetThreadErrorMode", "SetWaitableTimer",
         "SleepEx", "SuspendThread", "SystemTimeToFileTime", "SystemTimeToTzSpecificLocalTime",
@@ -5271,20 +5434,25 @@ test "unity_core_thunks resolves all required exports, ordinals, CPU topology, s
         "EventUnregister", "EventWrite", "EventWriteEx", "EventWriteString", "EventWriteTransfer",
         "GetDynamicTimeZoneInformationEffectiveYears", "GetSidSubAuthority", "GetTokenInformation",
         "OpenProcessToken", "RegCreateKeyW",
+        // Version, Crypt32, DbgHelp
+        "GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW",
+        "GetFileVersionInfoA", "GetFileVersionInfoW", "VerQueryValueA", "VerQueryValueW",
+        "CertOpenStore", "CertCloseStore", "CertAddEncodedCertificateToStore",
+        "CertFreeCertificateContext", "CertGetCertificateChain", "CertFreeCertificateChain",
+        "CertVerifyCertificateChainPolicy", "SymInitialize", "SymFromAddr",
+        "SymRegisterFunctionEntryCallback64",
+    };
+    for (kernel_advapi_names) |sym| {
+        try std.testing.expect(resolveForDomain(.kernel_advapi_sys, sym) != null);
+    }
+
+    const com_shell_names = [_][]const u8{
         // WinRT
         "RoInitialize", "RoUninitialize", "RoActivateInstance", "RoGetActivationFactory",
         "RoGetBufferMarshaler", "GetRestrictedErrorInfo", "RoSetErrorReportingFlags",
         "RoOriginateLanguageException", "WindowsCreateString", "WindowsCreateStringReference",
         "WindowsDeleteString", "WindowsDuplicateString", "WindowsGetStringRawBuffer",
         "WindowsCompareStringOrdinal",
-        // CRT
-        "_callnewh", "_initialize_onexit_table", "_register_onexit_function",
-        "_execute_onexit_table", "_invalid_parameter_noinfo", "_invalid_parameter_noinfo_noreturn",
-        "_seh_filter_dll", "iswspace",
-        // VC++ runtime
-        "_CxxThrowException", "__std_exception_copy", "__std_exception_destroy",
-        "__std_terminate", "__std_type_info_destroy_list", "__CxxFrameHandler4",
-        "?_Xlength_error@std@@YAXPEBD@Z",
         // OLE32
         "CoCreateFreeThreadedMarshaler", "CoCreateInstance", "CoGetApartmentType",
         "CoSetProxyBlanket", "PropVariantClear", "PropVariantCopy", "RoGetAgileReference",
@@ -5295,16 +5463,32 @@ test "unity_core_thunks resolves all required exports, ordinals, CPU topology, s
         "SafeArrayGetUBound", "SafeArrayGetLBound", "SafeArrayAccessData",
         "SafeArrayUnaccessData", "SafeArrayPutElement", "SafeArrayCreateVector",
         "GetErrorInfo", "SetErrorInfo", "SafeArrayCreateEx",
-        // Shell32, Shlwapi, Version, Crypt32, DbgHelp
+        // Shell32, Shlwapi
         "CommandLineToArgvW", "SHGetKnownFolderPath", "SHFileOperationW", "ShellExecuteW",
-        "PathCanonicalizeW", "SHDeleteKeyW", "GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW",
-        "GetFileVersionInfoA", "GetFileVersionInfoW", "VerQueryValueA", "VerQueryValueW",
-        "CertOpenStore", "CertCloseStore", "CertAddEncodedCertificateToStore",
-        "CertFreeCertificateContext", "CertGetCertificateChain", "CertFreeCertificateChain",
-        "CertVerifyCertificateChainPolicy", "SymInitialize", "SymFromAddr",
+        "PathCanonicalizeW", "SHDeleteKeyW",
     };
-    for (required_names) |sym| {
-        try std.testing.expect(resolve(sym) != null);
+    for (com_shell_names) |sym| {
+        try std.testing.expect(resolveForDomain(.ole_com_shell, sym) != null);
+    }
+
+    const crt_names = [_][]const u8{
+        "_callnewh", "_initialize_onexit_table", "_register_onexit_function",
+        "_execute_onexit_table", "_invalid_parameter_noinfo", "_invalid_parameter_noinfo_noreturn",
+        "_seh_filter_dll", "iswspace",
+        "_CxxThrowException", "__std_exception_copy", "__std_exception_destroy",
+        "__std_terminate", "__std_type_info_destroy_list", "__CxxFrameHandler4",
+        "?_Xlength_error@std@@YAXPEBD@Z",
+    };
+    for (crt_names) |sym| {
+        try std.testing.expect(resolveForDomain(.crt, sym) != null);
+    }
+
+    const ntdll_names = [_][]const u8{
+        "RtlGetVersion", "RtlVerifyVersionInfo", "RtlGetDeviceFamilyInfoEnum",
+        "RtlCaptureStackBackTrace", "RtlPcToFileHeader", "iswspace",
+    };
+    for (ntdll_names) |sym| {
+        try std.testing.expect(resolveForDomain(.ntdll, sym) != null);
     }
 
     const oleaut_ordinals = [_]u16{ 2, 6, 7, 8, 9, 12, 15, 16, 17, 19, 20, 23, 24, 26, 77, 200, 201, 411 };
