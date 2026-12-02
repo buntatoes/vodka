@@ -14,6 +14,7 @@ const seh = @import("seh.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
+// INVALID_HANDLE_VALUE is -1 instead of NULL because whoever designed Win32 in 1993 woke up, drank six espressos, and chose pure psychological warfare.
 pub const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
 pub const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
 pub const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5;
@@ -137,29 +138,48 @@ const ThreadObj = struct {
     done: std.atomic.Value(u32),
     exit_code: std.atomic.Value(u32),
     stack_top: std.atomic.Value(usize),
+    ref_count: std.atomic.Value(u32),
     start_addr: usize,
     param: u64,
     tid: u32,
 };
+
+fn releaseThreadObj(th: *ThreadObj) void {
+    if (th.ref_count.fetchSub(1, .acq_rel) == 1) {
+        std.heap.c_allocator.destroy(th);
+    }
+}
 
 const SemaphoreObj = struct {
     count: std.atomic.Value(i32),
     max_count: i32,
 };
 
+const FREE_NONE: u32 = std.math.maxInt(u32);
+
 const HandleSlot = union(enum) {
-    empty,
+    empty: u32,
     file: c_int,
     event: *EventObj,
     semaphore: *SemaphoreObj,
     thread: *ThreadObj,
 };
 
-const MAX_HANDLES: usize = 8192;
-const HANDLE_BASE: usize = 0x20000;
+// 262,144 kernel handles because modern game engines hoard event objects like a doomsday prepper hoarding expired canned beans.
+const HANDLE_CHUNK_SHIFT: u5 = 12;
+const HANDLE_CHUNK_SIZE: usize = @as(usize, 1) << HANDLE_CHUNK_SHIFT; // 4096 slots/chunk
+const HANDLE_CHUNK_MASK: usize = HANDLE_CHUNK_SIZE - 1;
+const HANDLE_MAX_CHUNKS: usize = 64; // 262,144 concurrent kernel handles
+pub const MAX_HANDLES: usize = HANDLE_MAX_CHUNKS * HANDLE_CHUNK_SIZE;
+const HANDLE_BASE: usize = 0x1000_0000;
+
+const HandleChunk = [HANDLE_CHUNK_SIZE]HandleSlot;
 
 var g_lock = SpinLock{};
-var g_handles: [MAX_HANDLES]HandleSlot = @splat(.empty);
+var g_handle_lock = SpinLock{};
+var g_handle_chunks: [HANDLE_MAX_CHUNKS]?*HandleChunk = @splat(null);
+var g_handle_chunk_count: usize = 0;
+var g_handle_free_head: u32 = FREE_NONE;
 var g_vm: ?virtual.VirtualMemory = null;
 pub var g_vm_epoch = std.atomic.Value(u32).init(1);
 var g_next_tid = std.atomic.Value(u32).init(1000);
@@ -170,25 +190,49 @@ fn getVm() *virtual.VirtualMemory {
     return &g_vm.?;
 }
 
-fn allocSlot(slot: HandleSlot) usize {
-    g_lock.lock();
-    defer g_lock.unlock();
-    for (&g_handles, 0..) |*entry, idx| {
-        if (entry.* == .empty) {
-            entry.* = slot;
-            return HANDLE_BASE + idx * 4;
-        }
+fn growHandleTableLocked() bool {
+    if (g_handle_chunk_count >= HANDLE_MAX_CHUNKS) return false;
+    const chunk = std.heap.c_allocator.create(HandleChunk) catch return false;
+    const chunk_idx = g_handle_chunk_count;
+    const base_idx: u32 = @intCast(chunk_idx << HANDLE_CHUNK_SHIFT);
+    // Link slots in ascending handle order onto the O(1) freelist.
+    var i: usize = HANDLE_CHUNK_SIZE;
+    var next_free = g_handle_free_head;
+    while (i > 0) {
+        i -= 1;
+        chunk[i] = .{ .empty = next_free };
+        next_free = base_idx + @as(u32, @intCast(i));
     }
-    return INVALID_HANDLE_VALUE;
+    g_handle_chunks[chunk_idx] = chunk;
+    g_handle_chunk_count = chunk_idx + 1;
+    g_handle_free_head = next_free;
+    return true;
+}
+
+fn allocSlot(slot: HandleSlot) usize {
+    g_handle_lock.lock();
+    defer g_handle_lock.unlock();
+    if (g_handle_free_head == FREE_NONE) {
+        if (!growHandleTableLocked()) return INVALID_HANDLE_VALUE;
+    }
+    const idx: usize = g_handle_free_head;
+    const chunk = g_handle_chunks[idx >> HANDLE_CHUNK_SHIFT].?;
+    const entry = &chunk[idx & HANDLE_CHUNK_MASK];
+    g_handle_free_head = entry.empty;
+    entry.* = slot;
+    return HANDLE_BASE + idx * 4;
 }
 
 fn getSlot(h: usize) ?HandleSlot {
     if (h < HANDLE_BASE or ((h - HANDLE_BASE) & 3) != 0) return null;
     const idx = (h - HANDLE_BASE) >> 2;
-    if (idx >= MAX_HANDLES) return null;
-    g_lock.lock();
-    defer g_lock.unlock();
-    return g_handles[idx];
+    const chunk_idx = idx >> HANDLE_CHUNK_SHIFT;
+    g_handle_lock.lock();
+    defer g_handle_lock.unlock();
+    if (chunk_idx >= g_handle_chunk_count) return null;
+    const chunk = g_handle_chunks[chunk_idx] orelse return null;
+    const slot = chunk[idx & HANDLE_CHUNK_MASK];
+    return if (slot == .empty) null else slot;
 }
 
 pub fn wrapPosixFd(fd: c_int) usize {
@@ -247,16 +291,106 @@ pub fn setThreadLifecycleCallbacks(on_attach: ?ThreadLifecycleFn, on_detach: ?Th
     g_thread_detach_cb = on_detach;
 }
 
+pub const ThreadStackBounds = struct {
+    guard_low: usize = 0,
+    low: usize = 0,
+    high: usize = 0,
+};
+
+const MAX_TRACKED_STACKS: usize = 512;
+var g_stacks_lock = SpinLock{};
+var g_tracked_stacks: [MAX_TRACKED_STACKS]ThreadStackBounds = @splat(.{});
+threadlocal var tl_stack_low: usize = 0;
+
+fn registerThreadStackBounds(bounds: ThreadStackBounds) void {
+    if (bounds.high <= bounds.low) return;
+    g_stacks_lock.lock();
+    defer g_stacks_lock.unlock();
+    var free_idx: ?usize = null;
+    for (&g_tracked_stacks, 0..) |*slot, i| {
+        if (slot.low == bounds.low and slot.high == bounds.high) {
+            slot.* = bounds;
+            return;
+        }
+        if (slot.high == 0 and free_idx == null) free_idx = i;
+    }
+    if (free_idx) |idx| g_tracked_stacks[idx] = bounds;
+}
+
+pub fn unregisterThreadStackBounds(low: usize) void {
+    if (low == 0) return;
+    g_stacks_lock.lock();
+    defer g_stacks_lock.unlock();
+    for (&g_tracked_stacks) |*slot| {
+        if (slot.low == low) {
+            slot.* = .{};
+            return;
+        }
+    }
+}
+
+pub fn lookupThreadStackBounds(addr: usize) ?ThreadStackBounds {
+    g_stacks_lock.lock();
+    defer g_stacks_lock.unlock();
+    for (g_tracked_stacks) |slot| {
+        if (slot.high == 0) continue;
+        if (addr >= slot.guard_low and addr < slot.high) return slot;
+    }
+    return null;
+}
+
+/// Splits Linux 6.13+ / glibc 2.41+ MADV_GUARD_INSTALL thread stack guard pages with an
+/// explicit mprotect(PROT_NONE) so /proc/self/maps VMAs never merge across adjacent stacks,
+/// and registers exact [guard_low, low, high) bounds for VirtualQuery clamping.
+pub fn splitCurrentThreadGuardPage() ThreadStackBounds {
+    var stack_anchor: usize = 0;
+    const sp_approx = @intFromPtr(&stack_anchor);
+    var stack_top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
+    var stack_low = if (stack_top > 0x100000) stack_top - 0x100000 else 0x1000;
+    var guard_low = stack_low;
+
+    if (builtin.os.tag == .linux) {
+        var attr_buf: [64]u8 align(8) = @splat(0);
+        if (pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
+            var saddr: ?*anyopaque = null;
+            var ssize: usize = 0;
+            var gsize: usize = 0;
+            if (pthread_attr_getstack(&attr_buf, &saddr, &ssize) == 0 and saddr != null and ssize > 0) {
+                const sb = @intFromPtr(saddr.?);
+                stack_low = sb;
+                stack_top = sb + ssize;
+                guard_low = sb;
+                if (pthread_attr_getguardsize(&attr_buf, &gsize) == 0 and gsize > 0 and sb >= gsize) {
+                    guard_low = sb - gsize;
+                    _ = mprotect(@ptrFromInt(guard_low), gsize, 0); // PROT_NONE
+                    _ = g_vm_epoch.fetchAdd(1, .release);
+                }
+            }
+            _ = pthread_attr_destroy(&attr_buf);
+        }
+    }
+
+    const bounds = ThreadStackBounds{ .guard_low = guard_low, .low = stack_low, .high = stack_top };
+    tl_stack_low = stack_low;
+    registerThreadStackBounds(bounds);
+    return bounds;
+}
+
 pub fn notifyCurrentThreadExit(exit_code: u32) void {
     if (!tl_detach_notified) {
         tl_detach_notified = true;
         if (g_thread_detach_cb) |cb| cb();
+    }
+    if (tl_stack_low != 0) {
+        unregisterThreadStackBounds(tl_stack_low);
+        tl_stack_low = 0;
     }
     if (tl_current_thread) |th| {
         tl_current_thread = null;
         th.exit_code.store(exit_code, .release);
         th.done.store(1, .release);
         futexWakeU32(&th.done.raw, std.math.maxInt(i32));
+        releaseThreadObj(th);
     }
 }
 
@@ -266,6 +400,72 @@ pub fn exitCurrentThread(exit_code: u32) noreturn {
 }
 
 var g_main_tid = std.atomic.Value(u32).init(0);
+var g_main_stack_top = std.atomic.Value(usize).init(0);
+
+pub fn setMainThreadStackTop(stack_top: usize) void {
+    g_main_stack_top.store(stack_top, .release);
+}
+
+fn ensureCurrentThreadObj() ?*ThreadObj {
+    if (tl_current_thread) |th| return th;
+    const tid = thunkGetCurrentThreadId();
+    var stack_anchor: usize = 0;
+    const sp_approx = @intFromPtr(&stack_anchor);
+    var top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
+    if (isMainThread()) {
+        const main_top = g_main_stack_top.load(.acquire);
+        if (main_top != 0) top = main_top;
+    } else if (builtin.os.tag == .linux) {
+        var attr_buf: [64]u8 align(8) = @splat(0);
+        if (pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
+            var saddr: ?*anyopaque = null;
+            var ssize: usize = 0;
+            if (pthread_attr_getstack(&attr_buf, &saddr, &ssize) == 0 and saddr != null and ssize > 0) {
+                top = @intFromPtr(saddr.?) + ssize;
+            }
+            _ = pthread_attr_destroy(&attr_buf);
+        }
+    }
+    const th = std.heap.c_allocator.create(ThreadObj) catch return null;
+    th.* = .{
+        .done = std.atomic.Value(u32).init(0),
+        .exit_code = std.atomic.Value(u32).init(0),
+        .stack_top = std.atomic.Value(usize).init(top),
+        .ref_count = std.atomic.Value(u32).init(1), // owned by current thread
+        .start_addr = 0,
+        .param = 0,
+        .tid = tid,
+    };
+    tl_current_thread = th;
+    return th;
+}
+
+pub fn duplicateHandle(src_h: usize) ?usize {
+    const pseudo_current_thread: usize = std.math.maxInt(usize) - 1;
+    if (src_h == pseudo_current_thread) {
+        const th = ensureCurrentThreadObj() orelse return null;
+        _ = th.ref_count.fetchAdd(1, .acq_rel);
+        const h = allocSlot(.{ .thread = th });
+        if (h == INVALID_HANDLE_VALUE) {
+            releaseThreadObj(th);
+            return null;
+        }
+        return h;
+    }
+    if (getSlot(src_h)) |slot| {
+        if (slot == .thread) {
+            const th = slot.thread;
+            _ = th.ref_count.fetchAdd(1, .acq_rel);
+            const h = allocSlot(.{ .thread = th });
+            if (h == INVALID_HANDLE_VALUE) {
+                releaseThreadObj(th);
+                return null;
+            }
+            return h;
+        }
+    }
+    return src_h;
+}
 
 pub fn setCurrentThreadId(tid: u32) void {
     tls_win_tid = tid;
@@ -542,11 +742,25 @@ pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
     if (h >= 0x4000 and h < 0x6000) return 1; // child process, thread, or semaphore handle
     if (h < HANDLE_BASE or ((h - HANDLE_BASE) & 3) != 0) return 0;
     const idx = (h - HANDLE_BASE) >> 2;
-    if (idx >= MAX_HANDLES) return 0;
-    g_lock.lock();
-    const slot = g_handles[idx];
-    g_handles[idx] = .empty;
-    g_lock.unlock();
+    const chunk_idx = idx >> HANDLE_CHUNK_SHIFT;
+    g_handle_lock.lock();
+    if (chunk_idx >= g_handle_chunk_count) {
+        g_handle_lock.unlock();
+        return 0;
+    }
+    const chunk = g_handle_chunks[chunk_idx] orelse {
+        g_handle_lock.unlock();
+        return 0;
+    };
+    const entry = &chunk[idx & HANDLE_CHUNK_MASK];
+    const slot = entry.*;
+    if (slot == .empty) {
+        g_handle_lock.unlock();
+        return 0;
+    }
+    entry.* = .{ .empty = g_handle_free_head };
+    g_handle_free_head = @intCast(idx);
+    g_handle_lock.unlock();
 
     switch (slot) {
         .empty => return 0,
@@ -563,8 +777,7 @@ pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
             return 1;
         },
         .thread => |th| {
-            // Only free once worker thread has finished.
-            if (th.done.load(.acquire) != 0) std.heap.c_allocator.destroy(th);
+            releaseThreadObj(th);
             return 1;
         },
     }
@@ -649,32 +862,9 @@ fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const th: *ThreadObj = @ptrCast(@alignCast(raw_arg.?));
     tls_win_tid = th.tid;
     tl_current_thread = th;
-    var stack_anchor: usize = 0;
-    const sp_approx = @intFromPtr(&stack_anchor);
-    var stack_top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
-    var stack_low = if (stack_top > 0x100000) stack_top - 0x100000 else 0x1000;
-
-    // On Linux 6.13+ / glibc 2.41+, pthread_create uses MADV_GUARD_INSTALL without splitting
-    // the VMA in /proc/self/maps, allowing adjacent thread stacks to merge into one huge rw-p
-    // VMA. Explicitly mprotect(PROT_NONE) the guard page so VirtualQuery sees real guard bounds.
-    if (builtin.os.tag == .linux) {
-        var attr_buf: [64]u8 align(8) = @splat(0);
-        if (pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
-            var saddr: ?*anyopaque = null;
-            var ssize: usize = 0;
-            var gsize: usize = 0;
-            if (pthread_attr_getstack(&attr_buf, &saddr, &ssize) == 0 and saddr != null and ssize > 0) {
-                const sb = @intFromPtr(saddr.?);
-                stack_low = sb;
-                stack_top = sb + ssize;
-                if (pthread_attr_getguardsize(&attr_buf, &gsize) == 0 and gsize > 0 and sb >= gsize) {
-                    _ = mprotect(@ptrFromInt(sb - gsize), gsize, 0); // PROT_NONE
-                    _ = g_vm_epoch.fetchAdd(1, .release);
-                }
-            }
-            _ = pthread_attr_destroy(&attr_buf);
-        }
-    }
+    const bounds = splitCurrentThreadGuardPage();
+    const stack_low = bounds.low;
+    const stack_top = bounds.high;
 
     th.stack_top.store(stack_top, .release);
     var thread_teb = teb.Teb64{
@@ -714,6 +904,7 @@ pub fn thunkCreateThread(
         .done = std.atomic.Value(u32).init(0),
         .exit_code = std.atomic.Value(u32).init(0),
         .stack_top = std.atomic.Value(usize).init(0),
+        .ref_count = std.atomic.Value(u32).init(2), // 1 for handle + 1 for running thread
         .start_addr = start_addr,
         .param = param,
         .tid = tid,
@@ -725,6 +916,7 @@ pub fn thunkCreateThread(
     }
     var pt: PthreadT = 0;
     if (pthread_create(&pt, null, vodkaThreadTrampoline, th) != 0) {
+        releaseThreadObj(th); // thread never started
         _ = thunkCloseHandle(h);
         return 0;
     }

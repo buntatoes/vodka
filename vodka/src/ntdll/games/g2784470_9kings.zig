@@ -2,7 +2,8 @@
 // Copyright (c) 2026 buntatoes
 //
 // Tier 3 Isolated Vodka Runtime Profile: 9 Kings (Steam AppID 2784470).
-// Verified Playable: keep any 9 Kings-only overrides or direct core hooks strictly here.
+// Inherits shared Unity runtime policy from `engines/unity.zig`; keep any
+// 9 Kings-only overrides or hooks strictly here.
 
 const types = @import("types.zig");
 
@@ -12,9 +13,6 @@ pub const profile = types.GameProfile{
     .engine = .unity,
     .status = .playable,
     .executables = &.{"9Kings.exe"},
-    .flags = .{
-        .display_backend = .auto,
-        .fullscreen_policy = .auto,
-    },
+    .overrides = .{},
     .hooks = .{},
 };

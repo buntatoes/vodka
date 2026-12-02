@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
 // Standard Windows NT exception status codes
+// Catching raw Linux SIGSEGV and dressing it up in a crisp Windows EXCEPTION_POINTERS tuxedo so .pdata unwind handlers don't immediately shit the bed and die.
 pub const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC0000005;
 pub const EXCEPTION_IN_PAGE_ERROR: u32 = 0xC0000006;
 pub const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000001D;
@@ -1203,6 +1204,7 @@ fn dumpMapsNear(target_addr: usize) void {
 pub var g_last_thunk_name: ?[*:0]const u8 = null;
 
 var g_signals_installed: bool = false;
+var g_handled_sig_count = std.atomic.Value(u64).init(0);
 
 fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callconv(.c) void {
     if (builtin.cpu.arch != .x86_64 or uctx_raw == null) _exit(128 + sig);
@@ -1211,12 +1213,23 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
             const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
             const rip: u64 = @bitCast(uc.gregs[REG_RIP]);
-            std.debug.print("vodka-seh: SIGTERM rip=0x{x} rsp=0x{x} last_thunk={s}\n", .{
+            const r12: u64 = @bitCast(uc.gregs[REG_R12]);
+            const r14: u64 = @bitCast(uc.gregs[REG_R14]);
+            std.debug.print("vodka-seh: SIGTERM rip=0x{x} rsp=0x{x} rcx=0x{x} rdi=0x{x} r12=0x{x} r13=0x{x} r14=0x{x} r15=0x{x} handled_sigs={d} last_thunk={s}\n", .{
                 rip,
                 @as(u64, @bitCast(uc.gregs[REG_RSP])),
+                @as(u64, @bitCast(uc.gregs[REG_RCX])),
+                @as(u64, @bitCast(uc.gregs[REG_RDI])),
+                r12,
+                @as(u64, @bitCast(uc.gregs[REG_R13])),
+                r14,
+                @as(u64, @bitCast(uc.gregs[REG_R15])),
+                g_handled_sig_count.load(.monotonic),
                 last_name,
             });
             dumpMapsNear(rip);
+            if (r12 >= 0x10000) dumpMapsNear(r12);
+            if (r14 >= 0x10000 and r14 != r12) dumpMapsNear(r14);
         }
         _exit(143);
     }
@@ -1259,6 +1272,15 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     if (sig == SIGSEGV or sig == SIGBUS) {
         rec.ExceptionInformation[0] = 0; // read violation default
         rec.ExceptionInformation[1] = if (info.si_addr) |a| @intFromPtr(a) else 0;
+        if (std.c.getenv("VODKA_TRACE_SHUTDOWN") != null) {
+            const n = g_handled_sig_count.fetchAdd(1, .monotonic) + 1;
+            if (n <= 5) {
+                std.debug.print("vodka-seh: sig={d} #{d} fault=0x{x} rip=0x{x} rsp=0x{x}\n", .{
+                    sig, n, rec.ExceptionInformation[1], ctx.Rip, ctx.Rsp,
+                });
+                dumpMapsNear(rec.ExceptionInformation[1]);
+            }
+        }
     }
 
     if (dispatchException(&rec, &ctx) or rtlDispatchException(&rec, &ctx)) {

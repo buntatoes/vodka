@@ -10,6 +10,7 @@ const os_thunks = @import("os_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
+// Shoving Windows XAudio2/WASAPI PCM rings into PipeWire/ALSA in real time — one underrun and the speakers sound like a microwave full of forks screaming in Morse code.
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 
@@ -29,6 +30,7 @@ const PfnSndPcmSetParams = *const fn (?*anyopaque, c_int, c_int, c_uint, c_uint,
 const PfnSndPcmWritei = *const fn (?*anyopaque, *const anyopaque, usize) callconv(.c) isize;
 const PfnSndPcmPrepare = *const fn (?*anyopaque) callconv(.c) c_int;
 const PfnSndPcmClose = *const fn (?*anyopaque) callconv(.c) c_int;
+const PfnSndPcmDelay = *const fn (?*anyopaque, *isize) callconv(.c) c_int;
 
 pub const AudioBackendKind = enum(u32) {
     none = 0,
@@ -46,6 +48,7 @@ var g_alsa_set_params: ?PfnSndPcmSetParams = null;
 var g_alsa_writei: ?PfnSndPcmWritei = null;
 var g_alsa_prepare: ?PfnSndPcmPrepare = null;
 var g_alsa_close: ?PfnSndPcmClose = null;
+var g_alsa_delay: ?PfnSndPcmDelay = null;
 
 pub fn probeAudioBackend() AudioBackendKind {
     if (g_probed) return g_backend;
@@ -68,6 +71,7 @@ pub fn probeAudioBackend() AudioBackendKind {
         g_alsa_writei = if (dlsym(h, "snd_pcm_writei")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_prepare = if (dlsym(h, "snd_pcm_prepare")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_close = if (dlsym(h, "snd_pcm_close")) |p| @ptrCast(@alignCast(p)) else null;
+        g_alsa_delay = if (dlsym(h, "snd_pcm_delay")) |p| @ptrCast(@alignCast(p)) else null;
         if (g_backend == .none) {
             g_backend = .alsa;
             if (dlsym(h, "snd_asoundlib_version")) |p| {
@@ -125,12 +129,15 @@ comptime {
     if (@offsetOf(WaveFormatExtensible, "subFormat") != 24) @compileError("subFormat offset must be 24");
 }
 
-const AUDIO_RING_FRAMES: usize = 4096;
+// Never call snd_pcm_writei on the game's mixing thread unless you enjoy turning epic orchestral scores into a blender full of angry forks.
+const AUDIO_RING_FRAMES: usize = 16384;
+const AUDIO_RING_MASK: usize = AUDIO_RING_FRAMES - 1;
 const AudioStreamState = struct {
     initialized: bool = false,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pump_started: bool = false,
+    writer_started: bool = false,
     event_handle: usize = 0,
     owner_client: ?*anyopaque = null,
     sample_rate: u32 = 48000,
@@ -139,18 +146,191 @@ const AudioStreamState = struct {
     is_float: bool = true,
     buffer_frames: u32 = 960,
     frames_written: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ring_write_pos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ring_read_pos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    alsa_delay_frames: u64 = 0,
+    alsa_delay_ns: u64 = 0,
+    preroll_done: bool = false,
     volume: f32 = 1.0,
     alsa_pcm: ?*anyopaque = null,
-    ring: [AUDIO_RING_FRAMES * 32]u8 = @splat(0),
+
+    fn frameBytes(self: *const AudioStreamState) usize {
+        return @as(usize, @max(self.channels, 1)) * (@as(usize, @max(self.bits_per_sample, 16)) / 8);
+    }
 };
 
 var g_stream = AudioStreamState{};
+var g_audio_staging: [AUDIO_RING_FRAMES * 32]u8 = @splat(0);
+var g_audio_ring: [AUDIO_RING_FRAMES * 32]u8 = @splat(0);
+var g_ring_lock: std.atomic.Mutex = .unlocked;
+var g_alsa_lock: std.atomic.Mutex = .unlocked;
+
+fn nowMonotonicNs() u64 {
+    var ts = Timespec{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return @intCast(@as(i64, ts.tv_sec) * 1_000_000_000 + @as(i64, ts.tv_nsec));
+}
+
+fn estimatedAlsaDelayFramesLocked() u64 {
+    if (!g_stream.running.load(.acquire)) return 0;
+    const base_delay = g_stream.alsa_delay_frames;
+    if (base_delay == 0) return 0;
+    const base_ns = g_stream.alsa_delay_ns;
+    const now_ns = nowMonotonicNs();
+    if (now_ns <= base_ns) return base_delay;
+    const elapsed_ns = now_ns - base_ns;
+    const sr: u64 = @max(g_stream.sample_rate, 8000);
+    const drained: u64 = (elapsed_ns * sr) / 1_000_000_000;
+    return if (base_delay > drained) base_delay - drained else 0;
+}
+
+fn updateAlsaDelayEstimateLocked(pcm: ?*anyopaque, written_frames: usize) void {
+    var measured: u64 = 0;
+    if (pcm != null) {
+        if (g_alsa_delay) |delay_fn| {
+            var d: isize = 0;
+            if (delay_fn(pcm, &d) == 0 and d > 0) {
+                measured = @intCast(d);
+            }
+        }
+    }
+    if (measured == 0) {
+        measured = estimatedAlsaDelayFramesLocked() + written_frames;
+    }
+    g_stream.alsa_delay_ns = nowMonotonicNs();
+    g_stream.alsa_delay_frames = measured;
+}
+
+/// Writes an entire interleaved PCM chunk to ALSA/PipeWire, continuing across
+/// partial writes, `-EINTR` / `-EAGAIN`, and `-EPIPE` / `-ESTRPIPE` recovery so
+/// individual audio frames are never silently dropped mid-buffer.
+pub fn writeAlsaFramesWithRetry(
+    pcm: ?*anyopaque,
+    write_fn: PfnSndPcmWritei,
+    prepare_fn: ?PfnSndPcmPrepare,
+    data: [*]const u8,
+    frame_bytes: usize,
+    frame_count: usize,
+) usize {
+    if (frame_count == 0 or frame_bytes == 0) return 0;
+    var sent: usize = 0;
+    var retries: u32 = 0;
+    const eagain_ts = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
+    while (sent < frame_count and retries < 32) {
+        const ptr: *const anyopaque = @ptrCast(data + sent * frame_bytes);
+        const rc = write_fn(pcm, ptr, frame_count - sent);
+        if (rc > 0) {
+            sent += @intCast(rc);
+            continue;
+        }
+        retries += 1;
+        if (rc == -4) { // -EINTR
+            continue;
+        }
+        if (rc == -11) { // -EAGAIN
+            _ = nanosleep(&eagain_ts, null);
+            continue;
+        }
+        if (rc == -32 or rc == -86) { // -EPIPE underrun / -ESTRPIPE suspended
+            if (prepare_fn) |prep| _ = prep(pcm);
+            continue;
+        }
+        break;
+    }
+    return sent;
+}
 
 fn audioEventPumpThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
-    const ts = Timespec{ .tv_sec = 0, .tv_nsec = 10_000_000 }; // 10ms period
+    _ = os_thunks.splitCurrentThreadGuardPage();
+    const ts = Timespec{ .tv_sec = 0, .tv_nsec = 10_000_000 }; // 10ms period matching GetDevicePeriod
     while (true) {
         _ = nanosleep(&ts, null);
         if (g_stream.running.load(.acquire) or g_stream.stopping.load(.acquire) or os_thunks.isShuttingDown()) {
+            const ev = g_stream.event_handle;
+            if (ev != 0) _ = os_thunks.thunkSetEvent(ev);
+        }
+    }
+    return null;
+}
+
+fn audioPlaybackThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
+    const idle_ts = Timespec{ .tv_sec = 0, .tv_nsec = 2_000_000 }; // 2ms poll when idle/stopped
+    const null_drain_ts = Timespec{ .tv_sec = 0, .tv_nsec = 10_000_000 }; // 10ms realtime pace when headless
+    var local_buf: [960 * 32]u8 = undefined;
+    var preroll_buf: [480 * 32]u8 = @splat(0);
+    while (true) {
+        if (os_thunks.isShuttingDown() or !g_stream.running.load(.acquire) or g_stream.stopping.load(.acquire)) {
+            _ = nanosleep(&idle_ts, null);
+            continue;
+        }
+
+        while (!g_alsa_lock.tryLock()) std.atomic.spinLoopHint();
+        const pcm = g_stream.alsa_pcm;
+        const write_fn = g_alsa_writei;
+        if (pcm == null or write_fn == null) {
+            g_alsa_lock.unlock();
+            _ = nanosleep(&null_drain_ts, null);
+            if (g_stream.running.load(.acquire) and !g_stream.stopping.load(.acquire)) {
+                while (!g_ring_lock.tryLock()) std.atomic.spinLoopHint();
+                const w = g_stream.ring_write_pos.load(.monotonic);
+                const r = g_stream.ring_read_pos.load(.monotonic);
+                if (w > r) {
+                    const step: u64 = @min(w - r, @max(@as(u64, g_stream.sample_rate) / 100, 1));
+                    g_stream.ring_read_pos.store(r + step, .release);
+                }
+                g_ring_lock.unlock();
+            }
+            continue;
+        }
+
+        // Pace draining g_audio_ring against real PipeWire/ALSA playback delay (~80ms high-water)
+        // so clients see steady backpressure without overflowing ALSA or starving during frame hitches.
+        const high_water: u64 = @max(@as(u64, g_stream.sample_rate) / 12, 3840);
+        if (estimatedAlsaDelayFramesLocked() >= high_water) {
+            g_alsa_lock.unlock();
+            _ = nanosleep(&idle_ts, null);
+            continue;
+        }
+
+        while (!g_ring_lock.tryLock()) std.atomic.spinLoopHint();
+        const w = g_stream.ring_write_pos.load(.monotonic);
+        const r = g_stream.ring_read_pos.load(.monotonic);
+        const avail = if (w > r) w - r else 0;
+        if (avail == 0) {
+            g_ring_lock.unlock();
+            g_alsa_lock.unlock();
+            _ = nanosleep(&idle_ts, null);
+            continue;
+        }
+        const chunk_frames: usize = @intCast(@min(avail, @as(u64, 960)));
+        const fb = g_stream.frameBytes();
+        const start_slot: usize = @intCast(r & AUDIO_RING_MASK);
+        const first_frames = @min(chunk_frames, AUDIO_RING_FRAMES - start_slot);
+        const second_frames = chunk_frames - first_frames;
+        @memcpy(local_buf[0 .. first_frames * fb], g_audio_ring[start_slot * fb ..][0 .. first_frames * fb]);
+        if (second_frames > 0) {
+            @memcpy(local_buf[first_frames * fb ..][0 .. second_frames * fb], g_audio_ring[0 .. second_frames * fb]);
+        }
+        g_stream.ring_read_pos.store(r + chunk_frames, .release);
+        const remaining_ring = avail - chunk_frames;
+        g_ring_lock.unlock();
+
+        // One-time initial silence pre-roll before the very first active audio chunk so PipeWire/ALSA
+        // starts with an initial cushion rather than immediately hitting -EPIPE on the first quantum.
+        if (!g_stream.preroll_done) {
+            g_stream.preroll_done = true;
+            const preroll_frames: usize = @min(@as(usize, @max(g_stream.sample_rate / 100, 240)), 480);
+            const psent = writeAlsaFramesWithRetry(pcm, write_fn.?, g_alsa_prepare, &preroll_buf, fb, preroll_frames);
+            updateAlsaDelayEstimateLocked(pcm, psent);
+        }
+
+        const written = writeAlsaFramesWithRetry(pcm, write_fn.?, g_alsa_prepare, &local_buf, fb, chunk_frames);
+        updateAlsaDelayEstimateLocked(pcm, written);
+        g_alsa_lock.unlock();
+
+        // Wake event-driven WASAPI clients promptly when ring buffer space opens up.
+        if (remaining_ring < @max(g_stream.buffer_frames, 480)) {
             const ev = g_stream.event_handle;
             if (ev != 0) _ = os_thunks.thunkSetEvent(ev);
         }
@@ -225,7 +405,9 @@ fn clkGetFrequency(_: *anyopaque, out: *u64) callconv(win64_cc) i32 {
     return 0;
 }
 fn clkGetPosition(_: *anyopaque, out_pos: *u64, out_qpc: ?*u64) callconv(win64_cc) i32 {
-    out_pos.* = g_stream.frames_written.load(.acquire);
+    const r = g_stream.ring_read_pos.load(.acquire);
+    const w = g_stream.frames_written.load(.acquire);
+    out_pos.* = if (r > 0) r else w;
     if (out_qpc) |qp| {
         var ts = Timespec{ .tv_sec = 0, .tv_nsec = 0 };
         _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
@@ -250,34 +432,57 @@ var g_audio_clock_obj = AudioClockObj{ .lpVtbl = &g_audio_clock_vtbl };
 
 fn rcGetBuffer(_: *anyopaque, num_frames: u32, out_data: *?[*]u8) callconv(win64_cc) i32 {
     if (num_frames > AUDIO_RING_FRAMES) return @bitCast(@as(u32, 0x88890006));
-    out_data.* = @ptrCast(&g_stream.ring[0]);
+    out_data.* = @ptrCast(&g_audio_staging[0]);
     return 0;
 }
 
 fn rcReleaseBuffer(_: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc) i32 {
-    const frame_bytes: usize = @as(usize, @max(g_stream.channels, 1)) * (@as(usize, @max(g_stream.bits_per_sample, 16)) / 8);
+    const fb = g_stream.frameBytes();
+    const copy_frames: usize = @min(@as(usize, num_frames), AUDIO_RING_FRAMES);
+    const total_bytes = copy_frames * fb;
     if ((flags & 0x2) != 0 or g_simple_mute != 0) { // AUDCLNT_BUFFERFLAGS_SILENT or muted
-        const bytes = @min(@as(usize, num_frames) * frame_bytes, g_stream.ring.len);
-        @memset(g_stream.ring[0..bytes], 0);
-    }
-    if (num_frames > 0 and g_stream.alsa_pcm != null and g_alsa_writei != null and
-        !g_stream.stopping.load(.acquire) and !os_thunks.isShuttingDown())
-    {
-        const rc = g_alsa_writei.?(g_stream.alsa_pcm, &g_stream.ring[0], num_frames);
-        if (rc == -32) { // -EPIPE underrun
-            if (g_alsa_prepare) |prep| _ = prep(g_stream.alsa_pcm);
-            _ = g_alsa_writei.?(g_stream.alsa_pcm, &g_stream.ring[0], num_frames);
+        @memset(g_audio_staging[0..total_bytes], 0);
+    } else if (g_simple_vol < 0.999) {
+        const gain: f32 = std.math.clamp(g_simple_vol, 0.0, 1.0);
+        if (g_stream.is_float and g_stream.bits_per_sample == 32) {
+            const count = total_bytes / 4;
+            const samples: [*]align(1) f32 = @ptrCast(&g_audio_staging[0]);
+            for (0..count) |i| samples[i] *= gain;
+        } else if (!g_stream.is_float and g_stream.bits_per_sample == 16) {
+            const count = total_bytes / 2;
+            const samples: [*]align(1) i16 = @ptrCast(&g_audio_staging[0]);
+            for (0..count) |i| {
+                const scaled = @as(f32, @floatFromInt(samples[i])) * gain;
+                samples[i] = @intFromFloat(std.math.clamp(scaled, -32768.0, 32767.0));
+            }
         }
+    }
+    if (copy_frames > 0) {
+        while (!g_ring_lock.tryLock()) std.atomic.spinLoopHint();
+        const w = g_stream.ring_write_pos.load(.monotonic);
+        const r = g_stream.ring_read_pos.load(.monotonic);
+        if (w >= r and (w - r) + copy_frames > AUDIO_RING_FRAMES) {
+            g_stream.ring_read_pos.store((w + copy_frames) - AUDIO_RING_FRAMES, .monotonic);
+        }
+        const start_slot: usize = @intCast(w & AUDIO_RING_MASK);
+        const first_frames = @min(copy_frames, AUDIO_RING_FRAMES - start_slot);
+        const second_frames = copy_frames - first_frames;
+        @memcpy(g_audio_ring[start_slot * fb ..][0 .. first_frames * fb], g_audio_staging[0 .. first_frames * fb]);
+        if (second_frames > 0) {
+            @memcpy(g_audio_ring[0 .. second_frames * fb], g_audio_staging[first_frames * fb ..][0 .. second_frames * fb]);
+        }
+        g_stream.ring_write_pos.store(w + copy_frames, .release);
+        g_ring_lock.unlock();
     }
     _ = g_stream.frames_written.fetchAdd(num_frames, .acq_rel);
     return 0;
 }
 
-fn openAlsaPcm(channels: u16, sample_rate: u32, is_float: bool, latency_us: c_uint) ?*anyopaque {
+fn openAlsaPcm(channels: u16, sample_rate: u32, bits_per_sample: u16, is_float: bool, latency_us: c_uint) ?*anyopaque {
     const open_fn = g_alsa_open orelse return null;
     const set_params_fn = g_alsa_set_params orelse return null;
-    // SND_PCM_FORMAT_FLOAT_LE=14, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
-    const alsa_fmt: c_int = if (is_float) 14 else 2;
+    // SND_PCM_FORMAT_FLOAT_LE=14, SND_PCM_FORMAT_S32_LE=10, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
+    const alsa_fmt: c_int = if (is_float) 14 else if (bits_per_sample == 32) 10 else 2;
     const devs = [_][*:0]const u8{ "default", "pipewire", "pulse" };
     for (devs) |dev_name| {
         var pcm: ?*anyopaque = null;
@@ -297,21 +502,39 @@ fn acInitialize(self_raw: *anyopaque, _: u32, _: u32, hns_buf_dur: i64, _: i64, 
         g_stream.sample_rate = @max(f.nSamplesPerSec, 8000);
         g_stream.channels = @min(@max(f.nChannels, 1), 8);
         g_stream.bits_per_sample = if (f.wBitsPerSample == 16) 16 else 32;
-        g_stream.is_float = (f.wFormatTag == 3) or (f.wFormatTag == 0xFFFE and f.wBitsPerSample == 32);
+        if (f.wFormatTag == 3) {
+            g_stream.is_float = true;
+        } else if (f.wFormatTag == 0xFFFE and f.cbSize >= 22) {
+            const wfe: *const WaveFormatExtensible = @ptrCast(@alignCast(f));
+            g_stream.is_float = (wfe.subFormat[0] == 3);
+        } else {
+            g_stream.is_float = false;
+        }
     }
     const default_frames: u64 = @as(u64, g_stream.sample_rate) / 50; // 20ms default (960 @ 48kHz)
     const req_frames: u64 = if (hns_buf_dur > 0)
         (@as(u64, @intCast(hns_buf_dur)) * @as(u64, g_stream.sample_rate)) / 10_000_000
     else
         default_frames;
-    g_stream.buffer_frames = @intCast(std.math.clamp(req_frames, 480, AUDIO_RING_FRAMES));
+    g_stream.buffer_frames = @intCast(std.math.clamp(req_frames, 480, 4096));
     const buf_us: u64 = (@as(u64, g_stream.buffer_frames) * 1_000_000) / @as(u64, g_stream.sample_rate);
-    const alsa_latency: c_uint = @intCast(std.math.clamp(@max(buf_us * 2, 40_000), 40_000, 200_000));
+    const alsa_latency: c_uint = @intCast(std.math.clamp(@max(buf_us * 4, 120_000), 120_000, 180_000));
+    g_stream.running.store(false, .release);
+    g_stream.stopping.store(true, .release);
+    while (!g_alsa_lock.tryLock()) std.atomic.spinLoopHint();
+    while (!g_ring_lock.tryLock()) std.atomic.spinLoopHint();
+    g_stream.ring_write_pos.store(0, .release);
+    g_stream.ring_read_pos.store(0, .release);
+    g_stream.alsa_delay_frames = 0;
+    g_stream.alsa_delay_ns = 0;
+    g_stream.preroll_done = false;
+    g_ring_lock.unlock();
     if (g_stream.alsa_pcm) |old_pcm| {
         if (g_alsa_close) |c| _ = c(old_pcm);
         g_stream.alsa_pcm = null;
     }
-    g_stream.alsa_pcm = openAlsaPcm(g_stream.channels, g_stream.sample_rate, g_stream.is_float, alsa_latency);
+    g_stream.alsa_pcm = openAlsaPcm(g_stream.channels, g_stream.sample_rate, g_stream.bits_per_sample, g_stream.is_float, alsa_latency);
+    g_alsa_lock.unlock();
     g_stream.owner_client = self_raw;
     g_stream.initialized = true;
     return 0;
@@ -326,7 +549,13 @@ fn acGetStreamLatency(_: *anyopaque, out: *i64) callconv(win64_cc) i32 {
     return 0;
 }
 fn acGetCurrentPadding(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
-    out.* = 0;
+    const w = g_stream.ring_write_pos.load(.acquire);
+    const r = g_stream.ring_read_pos.load(.acquire);
+    const ring_queued: u64 = if (w > r) w - r else 0;
+    const buf_cap: u64 = @max(g_stream.buffer_frames, 480);
+    // Per WASAPI spec, GetCurrentPadding reports only unread frames previously submitted by
+    // the client via ReleaseBuffer so `client_buffer_size - padding` never underflows.
+    out.* = @intCast(@min(ring_queued, buf_cap));
     return 0;
 }
 fn acIsFormatSupported(_: *anyopaque, _: u32, _: ?*const WaveFormatEx, out_closest: ?*?*WaveFormatEx) callconv(win64_cc) i32 {
@@ -351,6 +580,13 @@ fn acGetDevicePeriod(_: *anyopaque, def_p: ?*i64, min_p: ?*i64) callconv(win64_c
 fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
     g_stream.stopping.store(false, .release);
     g_stream.running.store(true, .release);
+    if (!g_stream.writer_started) {
+        g_stream.writer_started = true;
+        var wtid: usize = 0;
+        if (pthread_create(&wtid, null, audioPlaybackThread, null) == 0) {
+            _ = pthread_detach(wtid);
+        }
+    }
     if (g_stream.event_handle != 0 and !g_stream.pump_started) {
         g_stream.pump_started = true;
         var tid: usize = 0;
@@ -373,6 +609,15 @@ fn acReset(self_raw: *anyopaque) callconv(win64_cc) i32 {
     if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
         g_stream.running.store(false, .release);
         g_stream.stopping.store(true, .release);
+        while (!g_alsa_lock.tryLock()) std.atomic.spinLoopHint();
+        while (!g_ring_lock.tryLock()) std.atomic.spinLoopHint();
+        g_stream.ring_write_pos.store(0, .release);
+        g_stream.ring_read_pos.store(0, .release);
+        g_stream.alsa_delay_frames = 0;
+        g_stream.alsa_delay_ns = 0;
+        g_stream.preroll_done = false;
+        g_ring_lock.unlock();
+        g_alsa_lock.unlock();
         if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
     }
     return 0;
@@ -907,6 +1152,26 @@ const g_mmdev_enum_vtbl = IMMDeviceEnumeratorVtbl{
 const MMDeviceEnumeratorObj = extern struct { lpVtbl: *const IMMDeviceEnumeratorVtbl };
 var g_mmdev_enum_obj = MMDeviceEnumeratorObj{ .lpVtbl = &g_mmdev_enum_vtbl };
 
+pub fn copyRingFramesForTest(out_buf: []u8) usize {
+    while (!g_ring_lock.tryLock()) std.atomic.spinLoopHint();
+    defer g_ring_lock.unlock();
+    const w = g_stream.ring_write_pos.load(.monotonic);
+    const r = g_stream.ring_read_pos.load(.monotonic);
+    const avail: usize = if (w > r) @intCast(@min(w - r, AUDIO_RING_FRAMES)) else 0;
+    const fb = g_stream.frameBytes();
+    if (fb == 0) return 0;
+    const max_frames = @min(avail, out_buf.len / fb);
+    if (max_frames == 0) return 0;
+    const start_slot: usize = @intCast(r & AUDIO_RING_MASK);
+    const first_frames = @min(max_frames, AUDIO_RING_FRAMES - start_slot);
+    const second_frames = max_frames - first_frames;
+    @memcpy(out_buf[0 .. first_frames * fb], g_audio_ring[start_slot * fb ..][0 .. first_frames * fb]);
+    if (second_frames > 0) {
+        @memcpy(out_buf[first_frames * fb ..][0 .. second_frames * fb], g_audio_ring[0 .. second_frames * fb]);
+    }
+    return max_frames;
+}
+
 pub fn getMMDeviceEnumerator() *anyopaque {
     _ = probeAudioBackend();
     return &g_mmdev_enum_obj;
@@ -1097,13 +1362,8 @@ test "audio_thunks WASAPI IAudioClient / IAudioRenderClient / IAudioClock and wa
     try std.testing.expectEqual(@as(u32, 48000), mix_fmt.?.nSamplesPerSec);
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.SetClientProperties(obj.?, null));
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Initialize(obj.?, 0, 0, 200_000, 0, mix_fmt, null));
-    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Start(obj.?));
 
-    // Releasing the probe client must NOT stop the active playback stream
-    const probe_ac: *AudioClientObj = @ptrCast(@alignCast(probe_raw.?));
-    try std.testing.expectEqual(@as(u32, 0), probe_ac.lpVtbl.Release(probe_raw.?));
-    try std.testing.expect(g_stream.running.load(.acquire));
-
+    // Pre-Start buffer fill deterministically increments GetCurrentPadding and Reset zeroes it.
     var rc_raw: ?*anyopaque = null;
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(obj.?, &IID_IAudioRenderClient, &rc_raw));
     const rc: *AudioRenderClientObj = @ptrCast(@alignCast(rc_raw.?));
@@ -1111,7 +1371,24 @@ test "audio_thunks WASAPI IAudioClient / IAudioRenderClient / IAudioClock and wa
     try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.GetBuffer(rc_raw.?, 256, &buf));
     try std.testing.expect(buf != null);
     try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.ReleaseBuffer(rc_raw.?, 256, 0x2));
-    try std.testing.expect(g_stream.frames_written.load(.acquire) >= 256);
+    var pad: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetCurrentPadding(obj.?, &pad));
+    try std.testing.expectEqual(@as(u32, 256), pad);
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Reset(obj.?));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetCurrentPadding(obj.?, &pad));
+    try std.testing.expectEqual(@as(u32, 0), pad);
+
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Start(obj.?));
+
+    // Releasing the probe client must NOT stop the active playback stream
+    const probe_ac: *AudioClientObj = @ptrCast(@alignCast(probe_raw.?));
+    try std.testing.expectEqual(@as(u32, 0), probe_ac.lpVtbl.Release(probe_raw.?));
+    try std.testing.expect(g_stream.running.load(.acquire));
+
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.GetBuffer(rc_raw.?, 256, &buf));
+    try std.testing.expect(buf != null);
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.ReleaseBuffer(rc_raw.?, 256, 0x2));
+    try std.testing.expect(g_stream.frames_written.load(.acquire) >= 512);
 
     // IAudioClock service
     var clk_raw: ?*anyopaque = null;

@@ -580,7 +580,8 @@ pub fn thunkGetCurrentThread() callconv(win64_cc) usize {
     return std.math.maxInt(usize) - 1; // (HANDLE)-2
 }
 pub fn thunkDuplicateHandle(_: usize, src_h: usize, _: usize, dst_h: ?*usize, _: u32, _: i32, _: u32) callconv(win64_cc) i32 {
-    if (dst_h) |d| d.* = src_h;
+    const dup = os_thunks.duplicateHandle(src_h) orelse return 0;
+    if (dst_h) |d| d.* = dup;
     return 1;
 }
 

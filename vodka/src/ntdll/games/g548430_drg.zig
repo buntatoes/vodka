@@ -2,8 +2,8 @@
 // Copyright (c) 2026 buntatoes
 //
 // Tier 3 Isolated Vodka Runtime Profile: Deep Rock Galactic (Steam AppID 548430).
-// Keep any DRG-specific overrides or direct core hooks strictly here so they never
-// affect verified Playable titles.
+// Inherits shared UE4 runtime policy from `engines/ue4.zig`; keep any DRG-only
+// overrides or hooks strictly here so they never affect other titles.
 
 const types = @import("types.zig");
 
@@ -13,6 +13,6 @@ pub const profile = types.GameProfile{
     .engine = .ue4,
     .status = .in_progress,
     .executables = &.{ "FSD.exe", "FSD-Win64-Shipping.exe" },
-    .flags = .{},
+    .overrides = .{},
     .hooks = .{},
 };

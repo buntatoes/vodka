@@ -12,6 +12,7 @@ const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
+const dxgi_crt_thunks = @import("dxgi_crt_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
 const cpu_topology = @import("cpu_topology.zig");
 
@@ -754,6 +755,7 @@ const TpCleanupGroup = struct {
 };
 
 fn tpWorkerMain(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
     const pool: *TpPool = @ptrCast(@alignCast(raw_arg.?));
     var dummy_instance: usize = 0;
     while (true) {
@@ -872,6 +874,7 @@ const TimerThreadArgs = struct {
 };
 
 fn tpTimerThreadMain(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
     const args: *TimerThreadArgs = @ptrCast(@alignCast(raw_arg.?));
     const t = args.timer;
     const gen = args.gen;
@@ -1027,6 +1030,7 @@ const WaitThreadArgs = struct {
 };
 
 fn tpWaitThreadMain(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
     const args: *WaitThreadArgs = @ptrCast(@alignCast(raw_arg.?));
     const w = args.wait_obj;
     const h = args.handle;
@@ -5665,7 +5669,7 @@ const GdiObj = struct {
 };
 
 const GDI_BASE: usize = 0x50000;
-const GDI_MAX: usize = 512;
+const GDI_MAX: usize = 4096;
 var g_gdi_lock = SpinLock{};
 var g_gdi_objs: [GDI_MAX]GdiObj = @splat(.{});
 
@@ -5833,13 +5837,17 @@ pub fn thunkPtInRegion(hrgn: usize, x: i32, y: i32) callconv(win64_cc) i32 {
 }
 
 pub fn thunkDeleteObject(ho: usize) callconv(win64_cc) i32 {
-    if (ho >= 0x40000 and ho < GDI_BASE) return 1; // Stock object
-    g_gdi_lock.lock();
-    defer g_gdi_lock.unlock();
-    const obj = lookupGdiObjLocked(ho) orelse return 0;
-    if (obj.bits) |b| free(b);
-    obj.* = .{};
-    return 1;
+    if (ho >= GDI_BASE) {
+        g_gdi_lock.lock();
+        defer g_gdi_lock.unlock();
+        const obj = lookupGdiObjLocked(ho) orelse return 0;
+        if (obj.bits) |b| free(b);
+        obj.* = .{};
+        return 1;
+    }
+    if ((ho >= 0x3100 and ho < 0x3200) or (ho >= 0x40000 and ho < GDI_BASE)) return 1; // Stock object
+    if (dxgi_crt_thunks.thunkDeleteObject(ho) != 0) return 1;
+    return gui_thunks.deleteBrushObject(ho);
 }
 
 pub fn thunkGetStockObject(i: i32) callconv(win64_cc) usize {
@@ -6426,6 +6434,42 @@ const MsvcTypeInfoData = extern struct {
     decorated_name: [1]u8,
 };
 
+const MsvcTypeDescriptor = extern struct {
+    pVFTable: usize,
+    spare: ?*anyopaque,
+    name: [1]u8,
+};
+
+const RttiPmd = extern struct {
+    mdisp: i32,
+    pdisp: i32,
+    vdisp: i32,
+};
+
+const RttiCompleteObjectLocator64 = extern struct {
+    signature: u32,
+    offset: u32,
+    cd_offset: u32,
+    type_descriptor_rva: u32,
+    class_hierarchy_rva: u32,
+    self_rva: u32,
+};
+
+const RttiClassHierarchyDescriptor = extern struct {
+    signature: u32,
+    attributes: u32,
+    num_base_classes: u32,
+    base_class_array_rva: u32,
+};
+
+const RttiBaseClassDescriptor = extern struct {
+    type_descriptor_rva: u32,
+    num_contained_bases: u32,
+    where: RttiPmd,
+    attributes: u32,
+    class_hierarchy_rva: u32,
+};
+
 var g_dummy_type_info_vtbl: [4]usize = @splat(0);
 const DummyTypeInfo = extern struct {
     vtbl: *const [4]usize = &g_dummy_type_info_vtbl,
@@ -6434,15 +6478,150 @@ const DummyTypeInfo = extern struct {
 };
 var g_dummy_type_info = DummyTypeInfo{};
 
+fn rttiTypeDescEqual(a: *const MsvcTypeDescriptor, b: *const MsvcTypeDescriptor) bool {
+    if (a == b) return true;
+    const sa: [*:0]const u8 = @ptrCast(&a.name);
+    const sb: [*:0]const u8 = @ptrCast(&b.name);
+    var i: usize = 0;
+    while (i < 1024) : (i += 1) {
+        if (sa[i] != sb[i]) return false;
+        if (sa[i] == 0) return true;
+    }
+    return false;
+}
+
+fn rttiPmdAdjust(complete_addr: usize, pmd: RttiPmd) ?usize {
+    var base: isize = @intCast(complete_addr);
+    if (pmd.pdisp >= 0) {
+        const vbptr_addr: usize = @intCast(base + @as(isize, pmd.pdisp));
+        if (vbptr_addr < 0x10000) return null;
+        const vbtable_addr = @as(*const usize, @ptrFromInt(vbptr_addr)).*;
+        if (vbtable_addr < 0x10000) return null;
+        const vdisp_addr: usize = @intCast(@as(isize, @intCast(vbtable_addr)) + @as(isize, pmd.vdisp));
+        if (vdisp_addr < 0x10000) return null;
+        const vbase_off = @as(*const i32, @ptrFromInt(vdisp_addr)).*;
+        base += @as(isize, pmd.pdisp) + @as(isize, vbase_off);
+    }
+    base += @as(isize, pmd.mdisp);
+    if (base <= 0) return null;
+    return @intCast(base);
+}
+
+fn rttiReadLocator64(inptr: *anyopaque) ?struct {
+    col: *const RttiCompleteObjectLocator64,
+    img_base: usize,
+    complete_addr: usize,
+} {
+    const obj_addr = @intFromPtr(inptr);
+    if (obj_addr < 0x10000) return null;
+    const vtable_addr = @as(*const usize, @ptrFromInt(obj_addr)).*;
+    if (vtable_addr < 0x10000 + @sizeOf(usize)) return null;
+    const col_addr = @as(*const usize, @ptrFromInt(vtable_addr - @sizeOf(usize))).*;
+    if (col_addr < 0x10000) return null;
+    const col: *const RttiCompleteObjectLocator64 = @ptrFromInt(col_addr);
+    if (col.signature != 1) return null;
+    if (col_addr < @as(usize, col.self_rva)) return null;
+    const img_base = col_addr - @as(usize, col.self_rva);
+    if (obj_addr < @as(usize, col.offset)) return null;
+    var complete_addr = obj_addr - @as(usize, col.offset);
+    if (col.cd_offset != 0 and obj_addr >= @as(usize, col.cd_offset)) {
+        const cd_val = @as(*const i32, @ptrFromInt(obj_addr - @as(usize, col.cd_offset))).*;
+        const adj = @as(isize, @intCast(complete_addr)) - @as(isize, cd_val);
+        if (adj <= 0) return null;
+        complete_addr = @intCast(adj);
+    }
+    return .{ .col = col, .img_base = img_base, .complete_addr = complete_addr };
+}
+
 pub fn thunkCxxFrameHandler3(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
     return 1; // ExceptionContinueSearch
 }
 
-pub fn thunkRTDynamicCast(_: ?*anyopaque, _: i32, _: ?*anyopaque, _: ?*anyopaque, _: i32) callconv(win64_cc) ?*anyopaque {
+pub fn thunkRTDynamicCast(
+    inptr_opt: ?*anyopaque,
+    vfdelta: i32,
+    src_type_opt: ?*anyopaque,
+    target_type_opt: ?*anyopaque,
+    _: i32,
+) callconv(win64_cc) ?*anyopaque {
+    const inptr = inptr_opt orelse return null;
+    const target_raw = target_type_opt orelse return null;
+    const dst_td: *const MsvcTypeDescriptor = @ptrCast(@alignCast(target_raw));
+
+    if (src_type_opt) |src_raw| {
+        const src_td: *const MsvcTypeDescriptor = @ptrCast(@alignCast(src_raw));
+        if (rttiTypeDescEqual(src_td, dst_td)) {
+            const adj = @as(isize, @intCast(@intFromPtr(inptr))) - @as(isize, vfdelta);
+            return if (adj > 0) @ptrFromInt(@as(usize, @intCast(adj))) else null;
+        }
+    }
+
+    const loc = rttiReadLocator64(inptr) orelse return null;
+    const col = loc.col;
+    const img_base = loc.img_base;
+
+    if (col.type_descriptor_rva != 0) {
+        const dyn_td: *const MsvcTypeDescriptor = @ptrFromInt(img_base + @as(usize, col.type_descriptor_rva));
+        if (rttiTypeDescEqual(dyn_td, dst_td)) {
+            return @ptrFromInt(loc.complete_addr);
+        }
+    }
+
+    if (col.class_hierarchy_rva == 0) return null;
+    const chd: *const RttiClassHierarchyDescriptor = @ptrFromInt(img_base + @as(usize, col.class_hierarchy_rva));
+    if (chd.base_class_array_rva == 0 or chd.num_base_classes == 0) return null;
+
+    const bca: [*]const u32 = @ptrFromInt(img_base + @as(usize, chd.base_class_array_rva));
+    const count = @min(chd.num_base_classes, 512);
+    const src_addr = @intFromPtr(inptr);
+    const src_offset: isize = @as(isize, @intCast(src_addr)) - @as(isize, @intCast(loc.complete_addr)) - @as(isize, vfdelta);
+
+    // Walk MSVC BaseClassArray: prefer a direct public base matching target_type.
+    // When multiple-inheritance contains sub-hierarchies, verify accessibility (bit 0 = NOTVISIBLE,
+    // bit 1 = AMBIGUOUS, bit 3 = PRIVORPROTINCOMPOBJ) and select matching subobject via PMD.
+    var fallback_match: ?usize = null;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const bcd_rva = bca[i];
+        if (bcd_rva == 0) continue;
+        const bcd: *const RttiBaseClassDescriptor = @ptrFromInt(img_base + @as(usize, bcd_rva));
+        if (bcd.type_descriptor_rva == 0) continue;
+        const base_td: *const MsvcTypeDescriptor = @ptrFromInt(img_base + @as(usize, bcd.type_descriptor_rva));
+        if (!rttiTypeDescEqual(base_td, dst_td)) continue;
+        if ((bcd.attributes & 0x0B) != 0) continue; // skip private/protected/ambiguous
+        const target_addr = rttiPmdAdjust(loc.complete_addr, bcd.where) orelse continue;
+        // If src subobject lies inside this base's contained subtree, return immediately (direct downcast/upcast).
+        if (src_type_opt) |src_raw| {
+            const src_td: *const MsvcTypeDescriptor = @ptrCast(@alignCast(src_raw));
+            const end_idx = @min(i + 1 + bcd.num_contained_bases, count);
+            var j: u32 = i;
+            while (j < end_idx) : (j += 1) {
+                const sub_rva = bca[j];
+                if (sub_rva == 0) continue;
+                const sub_bcd: *const RttiBaseClassDescriptor = @ptrFromInt(img_base + @as(usize, sub_rva));
+                if (sub_bcd.type_descriptor_rva == 0) continue;
+                const sub_td: *const MsvcTypeDescriptor = @ptrFromInt(img_base + @as(usize, sub_bcd.type_descriptor_rva));
+                if (!rttiTypeDescEqual(sub_td, src_td)) continue;
+                const sub_addr = rttiPmdAdjust(loc.complete_addr, sub_bcd.where) orelse continue;
+                if (@as(isize, @intCast(sub_addr)) - @as(isize, @intCast(loc.complete_addr)) == src_offset) {
+                    return @ptrFromInt(target_addr);
+                }
+            }
+        }
+        if (fallback_match == null) fallback_match = target_addr;
+    }
+    if (fallback_match) |addr| return @ptrFromInt(addr);
     return null;
 }
 
-pub fn thunkRTtypeid(_: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
+pub fn thunkRTtypeid(inptr_opt: ?*anyopaque) callconv(win64_cc) ?*anyopaque {
+    if (inptr_opt) |inptr| {
+        if (rttiReadLocator64(inptr)) |loc| {
+            if (loc.col.type_descriptor_rva != 0) {
+                return @ptrFromInt(loc.img_base + @as(usize, loc.col.type_descriptor_rva));
+            }
+        }
+    }
     return &g_dummy_type_info;
 }
 
@@ -6484,7 +6663,7 @@ const ResolveEntry = struct {
     addr: usize,
 };
 
-fn buildTable() [427]ResolveEntry {
+fn buildTable() [428]ResolveEntry {
     return .{
         // Win32 Fibers (10)
         .{ .name = "ConvertThreadToFiber", .addr = @intFromPtr(&thunkConvertThreadToFiber) },
@@ -6878,6 +7057,7 @@ fn buildTable() [427]ResolveEntry {
         .{ .name = "CreatePen", .addr = @intFromPtr(&thunkCreatePen) },
         .{ .name = "CreateRectRgn", .addr = @intFromPtr(&thunkCreateRectRgn) },
         .{ .name = "CreateRoundRectRgn", .addr = @intFromPtr(&thunkCreateRoundRectRgn) },
+        .{ .name = "DeleteObject", .addr = @intFromPtr(&thunkDeleteObject) },
         .{ .name = "ExtTextOutW", .addr = @intFromPtr(&thunkExtTextOutW) },
         .{ .name = "GetDIBits", .addr = @intFromPtr(&thunkGetDIBits) },
         .{ .name = "GetObjectW", .addr = @intFromPtr(&thunkGetObjectW) },

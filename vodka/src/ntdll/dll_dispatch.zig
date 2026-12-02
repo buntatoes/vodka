@@ -5,6 +5,7 @@
 // Routes PE imports and `GetProcAddress` queries exclusively to the domain matching
 // the requested Windows DLL, preventing cross-DLL symbol bleed and preventing
 // application-local or third-party native DLLs from binding to builtin stubs.
+// Keep every DLL in its own damn lane: flat global symbol soup is how one stray CRT export accidentally hijacks a completely unrelated subsystem and ruins everyone's weekend.
 
 const std = @import("std");
 pub const dll_domain = @import("dll_domain.zig");

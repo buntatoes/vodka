@@ -162,6 +162,7 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
     const stack_top = (sp_approx + 0xFFF) & ~@as(usize, 0xFFF);
     const main_tid = os_thunks.allocThreadId();
     os_thunks.setCurrentThreadId(main_tid);
+    os_thunks.setMainThreadStackTop(stack_top);
     var teb_inst = teb.Teb64{
         .tib = .{
             .stack_base = stack_top,

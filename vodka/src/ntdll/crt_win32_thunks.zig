@@ -393,9 +393,19 @@ const SemaphoreObj = struct {
     max_count: i32,
 };
 
-var g_named_events: [64]NamedEventEntry = @splat(.{});
+var g_named_events_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+var g_named_events: [256]NamedEventEntry = @splat(.{});
 var g_semaphores: [64]?*SemaphoreObj = @splat(null);
 const SEM_HANDLE_BASE: usize = 0x5000;
+
+fn lockNamedEvents() void {
+    while (g_named_events_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+fn unlockNamedEvents() void {
+    g_named_events_lock.store(0, .release);
+}
 
 pub fn thunkCreateDirectoryW(name_w: ?[*:0]const u16, _: ?*anyopaque) callconv(win64_cc) i32 {
     const w = name_w orelse return 0;
@@ -463,6 +473,8 @@ pub fn thunkCreateEventW(sec: ?*anyopaque, manual_reset: i32, init_state: i32, n
         const allocator = std.heap.c_allocator;
         if (path_mod.utf16ZToUtf8Alloc(allocator, nw)) |utf8| {
             defer allocator.free(utf8);
+            lockNamedEvents();
+            defer unlockNamedEvents();
             for (&g_named_events) |*e| {
                 if (e.in_use and e.name_len == utf8.len and std.mem.eql(u8, e.name[0..e.name_len], utf8)) {
                     os_thunks.thunkSetLastError(183); // ERROR_ALREADY_EXISTS
@@ -493,6 +505,8 @@ pub fn thunkOpenEventW(_: u32, _: i32, name_w: ?[*:0]const u16) callconv(win64_c
     const allocator = std.heap.c_allocator;
     const utf8 = path_mod.utf16ZToUtf8Alloc(allocator, nw) catch return 0;
     defer allocator.free(utf8);
+    lockNamedEvents();
+    defer unlockNamedEvents();
     for (&g_named_events) |*e| {
         if (e.in_use and e.name_len == utf8.len and std.mem.eql(u8, e.name[0..e.name_len], utf8)) {
             return e.handle;
@@ -558,7 +572,7 @@ pub fn thunkSetUnhandledExceptionFilter(_: ?*anyopaque) callconv(win64_cc) ?*any
     return null;
 }
 
-const MemoryBasicInfo = extern struct {
+pub const MemoryBasicInfo = extern struct {
     BaseAddress: usize,
     AllocationBase: usize,
     AllocationProtect: u32,
@@ -747,17 +761,32 @@ pub fn thunkVirtualQuery(addr: ?*const anyopaque, out_buf: ?*MemoryBasicInfo, le
             }
         }
 
-        // Linux 6.13+ / glibc 2.41+ installs thread stack guard pages using MADV_GUARD_INSTALL
-        // without splitting the VMA in /proc/self/maps (0x801000 rw-p with a 4 KiB guard page
-        // at `start`). Report that bottom guard page as PAGE_NOACCESS / MEM_RESERVE so callers
-        // such as Boehm GC never read into a PTE guard marker.
-        const vma_len = entry.end - entry.start;
-        const is_guarded_stack_vma = mem_type == 0x20000 and prot == 0x04 and
-            vma_len >= 0x101000 and (vma_len & 0xFFFF) == 0x1000 and (entry.end & 0xFFFF) == 0;
-        if (is_guarded_stack_vma and a < entry.start + 0x1000) {
-            prot = 0x01; // PAGE_NOACCESS
-            state = 0x2000; // MEM_RESERVE
-            region_size = (entry.start + 0x1000) - a;
+        // Clamp queries inside registered Win32/Vodka thread stacks strictly to [low, high)
+        // and expose [guard_low, low) as PAGE_NOACCESS even if an adjacent native library
+        // thread created a Linux 6.13+ MADV_GUARD_INSTALL stack that merged with this VMA.
+        if (os_thunks.lookupThreadStackBounds(a)) |tb| {
+            if (a < tb.low) {
+                prot = 0x01; // PAGE_NOACCESS
+                state = 0x2000; // MEM_RESERVE
+                alloc_base = tb.guard_low;
+                region_size = tb.low - a;
+            } else {
+                alloc_base = tb.low;
+                region_size = @min(region_size, tb.high - a);
+            }
+        } else {
+            // Linux 6.13+ / glibc 2.41+ installs thread stack guard pages using MADV_GUARD_INSTALL
+            // without splitting the VMA in /proc/self/maps (0x801000 rw-p with a 4 KiB guard page
+            // at `start`). Report that bottom guard page as PAGE_NOACCESS / MEM_RESERVE so callers
+            // such as Boehm GC never read into a PTE guard marker.
+            const vma_len = entry.end - entry.start;
+            const is_guarded_stack_vma = mem_type == 0x20000 and prot == 0x04 and
+                vma_len >= 0x101000 and (vma_len & 0xFFFF) == 0x1000 and (entry.end & 0xFFFF) == 0;
+            if (is_guarded_stack_vma and a < entry.start + 0x1000) {
+                prot = 0x01; // PAGE_NOACCESS
+                state = 0x2000; // MEM_RESERVE
+                region_size = (entry.start + 0x1000) - a;
+            }
         }
 
         buf.* = .{

@@ -600,8 +600,8 @@ pub fn thunkPtInRect(rc: ?*const Rect, pt_raw: u64) callconv(win64_cc) i32 {
     return if (px >= r.left and px < r.right and py >= r.top and py < r.bottom) 1 else 0;
 }
 
-pub fn thunkDestroyCursor(_: usize) callconv(win64_cc) i32 {
-    return 1;
+pub fn thunkDestroyCursor(h_cur: usize) callconv(win64_cc) i32 {
+    return gui_thunks.destroyCustomCursor(h_cur);
 }
 
 pub fn thunkDestroyIcon(_: usize) callconv(win64_cc) i32 {
@@ -1309,7 +1309,18 @@ pub fn thunkKillTimer(hwnd: usize, u_id_event: usize) callconv(win64_cc) i32 {
     return 0;
 }
 
-pub fn thunkLoadImageW(_: usize, _: ?*const anyopaque, img_type: u32, _: i32, _: i32, _: u32) callconv(win64_cc) usize {
+pub fn thunkLoadImageW(hinst: usize, name: ?*const anyopaque, img_type: u32, _: i32, _: i32, fu_load: u32) callconv(win64_cc) usize {
+    // IMAGE_CURSOR = 2; LR_LOADFROMFILE = 0x0010
+    if (img_type == 2) {
+        if ((fu_load & 0x0010) != 0 and name != null and @intFromPtr(name.?) >= 0x10000) {
+            const wptr: [*:0]const u16 = @ptrCast(@alignCast(name.?));
+            if (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, wptr)) |utf8| {
+                defer std.heap.c_allocator.free(utf8);
+                return gui_thunks.loadCursorFromFilePath(utf8);
+            } else |_| {}
+        }
+        return gui_thunks.thunkLoadCursor(hinst, name);
+    }
     return 0x3200 + @as(usize, img_type);
 }
 

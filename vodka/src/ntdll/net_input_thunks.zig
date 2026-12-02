@@ -17,6 +17,7 @@ const O_NONBLOCK: c_int = 0o4000;
 const O_CLOEXEC: c_int = 0o2000000;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
+// Linux says SOL_SOCKET is 1; Windows says it's 0xFFFF because Microsoft apparently picked socket constants by throwing darts at a flaming bingo wheel.
 const SOL_SOCKET_LINUX: c_int = 1;
 const SOL_SOCKET_WIN: i32 = 0xFFFF;
 const SO_REUSEADDR_WIN: i32 = 0x0004;
@@ -315,6 +316,19 @@ pub fn thunkWSASetLastError(err: i32) callconv(win64_cc) void {
     g_wsa_last_error = err;
 }
 
+fn socketToFd(s: usize) ?c_int {
+    if (s == std.math.maxInt(usize) or s > @as(usize, std.math.maxInt(c_int))) {
+        g_wsa_last_error = 10038; // WSAENOTSOCK
+        return null;
+    }
+    return @intCast(s);
+}
+
+fn socketToPollFd(s: usize) c_int {
+    if (s == std.math.maxInt(usize) or s > @as(usize, std.math.maxInt(c_int))) return -1;
+    return @intCast(s);
+}
+
 pub fn thunkSocket(af: i32, stype: i32, proto: i32) callconv(win64_cc) usize {
     const fd = socket(af, stype, proto);
     if (fd < 0) {
@@ -325,97 +339,113 @@ pub fn thunkSocket(af: i32, stype: i32, proto: i32) callconv(win64_cc) usize {
 }
 
 pub fn thunkBind(s: usize, addr: ?*const anyopaque, len: i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const a = addr orelse return -1;
-    return if (bind(@intCast(s), a, @intCast(len)) == 0) 0 else -1;
+    if (len < 0) return -1;
+    return if (bind(fd, a, @intCast(len)) == 0) 0 else -1;
 }
 
 pub fn thunkListen(s: usize, backlog: i32) callconv(win64_cc) i32 {
-    return if (listen(@intCast(s), backlog) == 0) 0 else -1;
+    const fd = socketToFd(s) orelse return -1;
+    return if (listen(fd, backlog) == 0) 0 else -1;
 }
 
 pub fn thunkAccept(s: usize, addr: ?*anyopaque, addrlen: ?*i32) callconv(win64_cc) usize {
+    const fd = socketToFd(s) orelse return std.math.maxInt(usize);
     var ulen: u32 = if (addrlen) |al| @intCast(@max(al.*, 0)) else 0;
-    const cfd = accept(@intCast(s), addr, if (addrlen != null) &ulen else null);
+    const cfd = accept(fd, addr, if (addrlen != null) &ulen else null);
     if (cfd < 0) {
         g_wsa_last_error = 10035;
         return std.math.maxInt(usize);
     }
-    if (addrlen) |al| al.* = @intCast(ulen);
+    if (addrlen) |al| al.* = @intCast(@min(ulen, @as(u32, std.math.maxInt(i32))));
     return @intCast(cfd);
 }
 
 pub fn thunkConnect(s: usize, addr: ?*const anyopaque, len: i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const a = addr orelse return -1;
-    return if (connect(@intCast(s), a, @intCast(len)) == 0) 0 else -1;
+    if (len < 0) return -1;
+    return if (connect(fd, a, @intCast(len)) == 0) 0 else -1;
 }
 
 pub fn thunkSend(s: usize, buf: ?[*]const u8, len: i32, flags: i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const b = buf orelse return -1;
     if (len < 0) return -1;
-    return @intCast(send(@intCast(s), b, @intCast(len), flags));
+    return @intCast(send(fd, b, @intCast(len), flags));
 }
 
 pub fn thunkRecv(s: usize, buf: ?[*]u8, len: i32, flags: i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const b = buf orelse return -1;
     if (len < 0) return -1;
-    return @intCast(recv(@intCast(s), b, @intCast(len), flags));
+    return @intCast(recv(fd, b, @intCast(len), flags));
 }
 
 pub fn thunkSendto(s: usize, buf: ?[*]const u8, len: i32, flags: i32, addr: ?*const anyopaque, addrlen: i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const b = buf orelse return -1;
     if (len < 0) return -1;
-    return @intCast(sendto(@intCast(s), b, @intCast(len), flags, addr, @intCast(@max(addrlen, 0))));
+    return @intCast(sendto(fd, b, @intCast(len), flags, addr, @intCast(@max(addrlen, 0))));
 }
 
 pub fn thunkRecvfrom(s: usize, buf: ?[*]u8, len: i32, flags: i32, addr: ?*anyopaque, addrlen: ?*i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const b = buf orelse return -1;
     if (len < 0) return -1;
     var ulen: u32 = if (addrlen) |al| @intCast(@max(al.*, 0)) else 0;
-    const n = recvfrom(@intCast(s), b, @intCast(len), flags, addr, if (addrlen != null) &ulen else null);
-    if (addrlen) |al| al.* = @intCast(ulen);
+    const n = recvfrom(fd, b, @intCast(len), flags, addr, if (addrlen != null) &ulen else null);
+    if (addrlen) |al| al.* = @intCast(@min(ulen, @as(u32, std.math.maxInt(i32))));
     return @intCast(n);
 }
 
 pub fn thunkSetsockopt(s: usize, level: i32, optname: i32, optval: ?*const anyopaque, optlen: i32) callconv(win64_cc) i32 {
-    return if (setsockopt(@intCast(s), mapWinSockLevel(level), mapWinSockOpt(level, optname), optval, @intCast(@max(optlen, 0))) == 0) 0 else -1;
+    const fd = socketToFd(s) orelse return -1;
+    return if (setsockopt(fd, mapWinSockLevel(level), mapWinSockOpt(level, optname), optval, @intCast(@max(optlen, 0))) == 0) 0 else -1;
 }
 
 pub fn thunkGetsockopt(s: usize, level: i32, optname: i32, optval: ?*anyopaque, optlen: ?*i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     var ulen: u32 = if (optlen) |ol| @intCast(@max(ol.*, 0)) else 0;
-    const r = getsockopt(@intCast(s), mapWinSockLevel(level), mapWinSockOpt(level, optname), optval, if (optlen != null) &ulen else null);
-    if (optlen) |ol| ol.* = @intCast(ulen);
+    const r = getsockopt(fd, mapWinSockLevel(level), mapWinSockOpt(level, optname), optval, if (optlen != null) &ulen else null);
+    if (optlen) |ol| ol.* = @intCast(@min(ulen, @as(u32, std.math.maxInt(i32))));
     return if (r == 0) 0 else -1;
 }
 
 pub fn thunkGetsockname(s: usize, addr: ?*anyopaque, addrlen: ?*i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const a = addr orelse return -1;
     const al = addrlen orelse return -1;
     var ulen: u32 = @intCast(@max(al.*, 0));
-    const r = getsockname(@intCast(s), a, &ulen);
-    al.* = @intCast(ulen);
+    const r = getsockname(fd, a, &ulen);
+    al.* = @intCast(@min(ulen, @as(u32, std.math.maxInt(i32))));
     return if (r == 0) 0 else -1;
 }
 
 pub fn thunkGetpeername(s: usize, addr: ?*anyopaque, addrlen: ?*i32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const a = addr orelse return -1;
     const al = addrlen orelse return -1;
     var ulen: u32 = @intCast(@max(al.*, 0));
-    const r = getpeername(@intCast(s), a, &ulen);
-    al.* = @intCast(ulen);
+    const r = getpeername(fd, a, &ulen);
+    al.* = @intCast(@min(ulen, @as(u32, std.math.maxInt(i32))));
     return if (r == 0) 0 else -1;
 }
 
 pub fn thunkShutdown(s: usize, how: i32) callconv(win64_cc) i32 {
-    return if (shutdown(@intCast(s), how) == 0) 0 else -1;
+    const fd = socketToFd(s) orelse return -1;
+    return if (shutdown(fd, how) == 0) 0 else -1;
 }
 
 pub fn thunkIoctlsocket(s: usize, cmd: i32, argp: ?*u32) callconv(win64_cc) i32 {
+    const fd = socketToFd(s) orelse return -1;
     const a = argp orelse return -1;
     if (@as(u32, @bitCast(cmd)) == 0x8004667E) { // FIONBIO
-        const cur = fcntl(@intCast(s), F_GETFL, @as(c_int, 0));
+        const cur = fcntl(fd, F_GETFL, @as(c_int, 0));
         if (cur < 0) return -1;
         const next = if (a.* != 0) (cur | O_NONBLOCK) else (cur & ~O_NONBLOCK);
-        return if (fcntl(@intCast(s), F_SETFL, next) == 0) 0 else -1;
+        return if (fcntl(fd, F_SETFL, next) == 0) 0 else -1;
     }
     return 0;
 }
@@ -426,21 +456,21 @@ pub fn thunkSelect(_: i32, readfds: ?*WinFdSet, writefds: ?*WinFdSet, _: ?*WinFd
     if (readfds) |rf| {
         const cnt = @min(@as(usize, rf.fd_count), 64);
         for (0..cnt) |i| {
-            pfds[n] = .{ .fd = @intCast(rf.fd_array[i]), .events = 0x0001, .revents = 0 }; // POLLIN
+            pfds[n] = .{ .fd = socketToPollFd(rf.fd_array[i]), .events = 0x0001, .revents = 0 }; // POLLIN
             n += 1;
         }
     }
     if (writefds) |wf| {
         const cnt = @min(@as(usize, wf.fd_count), 64);
         for (0..cnt) |i| {
-            pfds[n] = .{ .fd = @intCast(wf.fd_array[i]), .events = 0x0004, .revents = 0 }; // POLLOUT
+            pfds[n] = .{ .fd = socketToPollFd(wf.fd_array[i]), .events = 0x0004, .revents = 0 }; // POLLOUT
             n += 1;
         }
     }
-    const timeout_ms: c_int = if (tv_opt) |tv|
-        @intCast(@min(@as(i64, tv.tv_sec) * 1000 + @divTrunc(tv.tv_usec, 1000), std.math.maxInt(c_int)))
-    else
-        -1;
+    const timeout_ms: c_int = if (tv_opt) |tv| blk: {
+        const ms64 = @as(i64, tv.tv_sec) *| 1000 +| @divTrunc(@as(i64, tv.tv_usec), 1000);
+        break :blk @intCast(std.math.clamp(ms64, 0, std.math.maxInt(c_int)));
+    } else -1;
     const rc = poll(&pfds, n, timeout_ms);
     if (rc < 0) return -1;
 
@@ -477,7 +507,7 @@ pub fn thunkWSAPoll(fds_opt: ?[*]WsaPollFd, count: u32, timeout_ms: i32) callcon
     const n = @min(@as(usize, count), 128);
     var pfds: [128]PollFd = undefined;
     for (0..n) |i| {
-        pfds[i] = .{ .fd = @intCast(fds[i].fd), .events = fds[i].events, .revents = 0 };
+        pfds[i] = .{ .fd = socketToPollFd(fds[i].fd), .events = fds[i].events, .revents = 0 };
     }
     const rc = poll(&pfds, n, timeout_ms);
     if (rc >= 0) {
@@ -499,7 +529,7 @@ pub fn thunkInetPton(af: i32, src: ?[*:0]const u8, dst: ?*anyopaque) callconv(wi
     return inet_pton(af, src orelse return -1, dst orelse return -1);
 }
 pub fn thunkInetNtop(af: i32, src: ?*const anyopaque, dst: ?[*]u8, size: usize) callconv(win64_cc) ?[*:0]const u8 {
-    return inet_ntop(af, src orelse return null, dst orelse return null, @intCast(size));
+    return inet_ntop(af, src orelse return null, dst orelse return null, @intCast(@min(size, std.math.maxInt(u32))));
 }
 pub fn thunkGethostname(buf: ?[*]u8, len: i32) callconv(win64_cc) i32 {
     const b = buf orelse return -1;
@@ -508,7 +538,8 @@ pub fn thunkGethostname(buf: ?[*]u8, len: i32) callconv(win64_cc) i32 {
 }
 
 pub fn thunkClosesocket(s: usize) callconv(win64_cc) i32 {
-    return if (close(@intCast(s)) == 0) 0 else -1;
+    const fd = socketToFd(s) orelse return -1;
+    return if (close(fd) == 0) 0 else -1;
 }
 
 // ---- WinMM High-Res Timers ----

@@ -210,6 +210,11 @@ pub export fn vkCreateImageView(_: ?*anyopaque, _: ?*const anyopaque, _: ?*const
     return VK_SUCCESS;
 }
 pub export fn vkDestroyImageView(_: ?*anyopaque, _: u64, _: ?*const anyopaque) callconv(win_cc) void {}
+pub export fn vkCreateBufferView(_: ?*anyopaque, _: ?*const anyopaque, _: ?*const anyopaque, out: ?*u64) callconv(win_cc) i32 {
+    if (out) |o| o.* = allocObj();
+    return VK_SUCCESS;
+}
+pub export fn vkDestroyBufferView(_: ?*anyopaque, _: u64, _: ?*const anyopaque) callconv(win_cc) void {}
 
 pub export fn vkCreateSampler(_: ?*anyopaque, _: ?*const anyopaque, _: ?*const anyopaque, out: ?*u64) callconv(win_cc) i32 {
     if (out) |o| o.* = allocObj();
@@ -305,6 +310,8 @@ pub export fn vkCmdClearColorImage(_: ?*anyopaque, _: u64, _: u32, _: ?*const an
 pub export fn vkCmdPipelineBarrier(_: ?*anyopaque, _: u32, _: u32, _: u32, _: u32, _: ?*const anyopaque, _: u32, _: ?*const anyopaque, _: u32, _: ?*const anyopaque) callconv(win_cc) void {}
 pub export fn vkCmdPipelineBarrier2(_: ?*anyopaque, _: ?*const anyopaque) callconv(win_cc) void {}
 pub export fn vkCmdResetQueryPool(_: ?*anyopaque, _: u64, _: u32, _: u32) callconv(win_cc) void {}
+pub export fn vkCmdBeginQuery(_: ?*anyopaque, _: u64, _: u32, _: u32) callconv(win_cc) void {}
+pub export fn vkCmdEndQuery(_: ?*anyopaque, _: u64, _: u32) callconv(win_cc) void {}
 pub export fn vkCmdWriteTimestamp(_: ?*anyopaque, _: u32, _: u64, _: u32) callconv(win_cc) void {}
 
 // WSI exports
@@ -405,6 +412,8 @@ fn lookupProc(name: []const u8) ?*anyopaque {
         .{ "vkBindImageMemory", &vkBindImageMemory },
         .{ "vkCreateImageView", &vkCreateImageView },
         .{ "vkDestroyImageView", &vkDestroyImageView },
+        .{ "vkCreateBufferView", &vkCreateBufferView },
+        .{ "vkDestroyBufferView", &vkDestroyBufferView },
         .{ "vkCreateSampler", &vkCreateSampler },
         .{ "vkDestroySampler", &vkDestroySampler },
         .{ "vkCreateShaderModule", &vkCreateShaderModule },
@@ -452,6 +461,8 @@ fn lookupProc(name: []const u8) ?*anyopaque {
         .{ "vkCmdPipelineBarrier", &vkCmdPipelineBarrier },
         .{ "vkCmdPipelineBarrier2", &vkCmdPipelineBarrier2 },
         .{ "vkCmdResetQueryPool", &vkCmdResetQueryPool },
+        .{ "vkCmdBeginQuery", &vkCmdBeginQuery },
+        .{ "vkCmdEndQuery", &vkCmdEndQuery },
         .{ "vkCmdWriteTimestamp", &vkCmdWriteTimestamp },
         .{ "vkCreateWin32SurfaceKHR", &vkCreateWin32SurfaceKHR },
         .{ "vkDestroySurfaceKHR", &vkDestroySurfaceKHR },

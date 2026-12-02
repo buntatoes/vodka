@@ -448,6 +448,7 @@ test "import all vodka-ntdll subsystem unit tests" {
     std.testing.refAllDecls(@import("dll_domain.zig"));
     std.testing.refAllDecls(@import("dll_dispatch.zig"));
     std.testing.refAllDecls(@import("user32/lifecycle.zig"));
+    std.testing.refAllDecls(@import("user32/cursor.zig"));
     std.testing.refAllDecls(@import("host/window_icon.zig"));
     std.testing.refAllDecls(@import("contracts_test.zig"));
 }

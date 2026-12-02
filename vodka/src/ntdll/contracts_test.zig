@@ -26,8 +26,12 @@ const win32_user_io_thunks = @import("win32_user_io_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const desktop_thunks = @import("desktop_thunks.zig");
 const win32_deep_thunks = @import("win32_deep_thunks.zig");
+const win32_base_thunks = @import("win32_base_thunks.zig");
+const net_input_thunks = @import("net_input_thunks.zig");
+const seh = @import("seh.zig");
 const dll_dispatch = @import("dll_dispatch.zig");
 const loader = @import("loader.zig");
+const audio_thunks = @import("audio_thunks.zig");
 const u32_types = @import("user32/types.zig");
 const game_fixes = @import("game_fixes.zig");
 const games_reg = @import("games/registry.zig");
@@ -91,6 +95,8 @@ test "contract: 9 Kings clean exit wakes worker GetMessageW despite Unity hidden
 
     const main_hwnd = gui_thunks.thunkCreateWindowExA(0, "UnityWndClass", "9 Kings", WS_POPUP | WS_VISIBLE, 0, 0, 1920, 1080, 0, 0, 0, null);
     try std.testing.expect(main_hwnd != 0);
+    game_fixes.setActiveProcessWithEngine("2784470", "9 Kings.exe", "unity");
+    defer game_fixes.setActiveProcessWithEngine("", "", "");
     gui_thunks.setMockX11SurfaceForTest(main_hwnd, 0x900001, 3840, 2160);
     gui_thunks.noteWindowPresented(main_hwnd, .swapchain_scaled);
 
@@ -182,7 +188,11 @@ test "contract: Balatro OpenGL drawable syncs 1080p/4K via WM_WINDOWPOSCHANGED a
     _ = ucrt_sys_thunks.thunkStdioCommonVsprintf(0, &fmt_buf, fmt_buf.len, "%.14g", null, &one_bits);
     try std.testing.expectEqualStrings("1", std.mem.span(@as([*:0]const u8, @ptrCast(&fmt_buf))));
 
-    _ = gui_thunks.thunkDestroyWindow(game_hwnd);
+    game_fixes.setActiveProcessWithEngine("2379780", "Balatro.exe", "sdl_love");
+    defer game_fixes.setActiveProcessWithEngine("", "", "");
+    gui_thunks.noteWindowPresented(game_hwnd, .opengl_drawable);
+    // Explicit WM_CLOSE -> DefWindowProcW -> DestroyWindow cleanly marks shutdown.
+    _ = gui_thunks.thunkDefWindowProcW(game_hwnd, 0x0010, 0, 0);
     try std.testing.expect(os_thunks.isShuttingDown());
 }
 
@@ -214,22 +224,29 @@ test "contract: DXGI swapchain_scaled windows preserve logical client rect and n
     _ = gui_thunks.thunkDestroyWindow(dx_hwnd);
 }
 
-test "contract: registered game profiles preserve frozen engine and policy flags" {
+test "contract: registered game profiles preserve layered Core -> Engine -> Game policy" {
     const k9 = games_reg.resolve("2784470", "9Kings.exe");
+    const k9_pol = game_fixes.resolvePolicy(game_fixes.engines.resolve(k9.engine), k9);
     try std.testing.expectEqual(games_reg.types.GameStatus.playable, k9.status);
-    try std.testing.expectEqual(games_reg.types.DisplayBackend.auto, k9.flags.display_backend);
-    try std.testing.expectEqual(games_reg.types.FullscreenPolicy.auto, k9.flags.fullscreen_policy);
+    try std.testing.expectEqual(games_reg.types.DisplayBackend.auto, k9_pol.display_backend);
+    try std.testing.expectEqual(games_reg.types.FullscreenPolicy.auto, k9_pol.fullscreen_policy);
 
     const bal = games_reg.resolve("2379780", "Balatro.exe");
-    try std.testing.expectEqual(games_reg.types.GameStatus.in_progress, bal.status);
+    try std.testing.expectEqual(games_reg.types.GameStatus.playable, bal.status);
     try std.testing.expectEqual(games_reg.types.EngineKind.sdl_love, bal.engine);
 
     const drg = games_reg.resolve("548430", "FSD-Win64-Shipping.exe");
+    const drg_pol = game_fixes.resolvePolicy(game_fixes.engines.resolve(drg.engine), drg);
     try std.testing.expectEqual(games_reg.types.EngineKind.ue4, drg.engine);
+    try std.testing.expectEqual(games_reg.types.PointerLockPolicy.smart_fps_confinement, drg_pol.pointer_lock_policy);
 
     const phas = games_reg.resolve("739630", "Phasmophobia.exe");
     try std.testing.expectEqual(games_reg.types.EngineKind.unity, phas.engine);
-    _ = game_fixes;
+
+    // Unregistered UE4 title inherits UE4 engine policy cleanly via PISCO_ENGINE hint
+    game_fixes.setActiveProcessWithEngine("1304930", "TOTClient-Win64-Shipping.exe", "ue4");
+    try std.testing.expectEqual(games_reg.types.EngineKind.ue4, game_fixes.activeEngine().kind);
+    try std.testing.expectEqual(games_reg.types.PointerLockPolicy.smart_fps_confinement, game_fixes.activePolicy().pointer_lock_policy);
 }
 
 test "contract: per-DLL symbol dispatch isolates DLL domains and rejects cross-DLL lookups" {
@@ -454,6 +471,8 @@ test "contract: 9 Kings WM_DESTROY joining worker GetMessageW thread never deadl
     const helper_hwnd = gui_thunks.thunkCreateWindowExA(0, "Unity9KingsWndClass", "UnityHelper", 0, 0, 0, 32, 32, 0, 0, 0, null);
     const main_hwnd = gui_thunks.thunkCreateWindowExA(0, "Unity9KingsWndClass", "9 Kings", WS_POPUP | WS_VISIBLE, 0, 0, 1920, 1080, 0, 0, 0, null);
     try std.testing.expect(helper_hwnd != 0 and main_hwnd != 0);
+    game_fixes.setActiveProcessWithEngine("2784470", "9 Kings.exe", "unity");
+    defer game_fixes.setActiveProcessWithEngine("", "", "");
     gui_thunks.setMockX11SurfaceForTest(main_hwnd, 0x900010, 3840, 2160);
     gui_thunks.noteWindowPresented(main_hwnd, .swapchain_scaled);
 
@@ -473,4 +492,635 @@ test "contract: 9 Kings WM_DESTROY joining worker GetMessageW thread never deadl
     worker.join();
 
     _ = gui_thunks.thunkDestroyWindow(helper_hwnd);
+}
+
+test "contract: DRG / UE4 high-concurrency event pool exceeds 8192 live handles and recycles cleanly" {
+    const alloc = std.testing.allocator;
+    const total: usize = 12288; // Exceeds legacy 8192 fixed-array ceiling by 50%
+    const handles = try alloc.alloc(usize, total);
+    defer alloc.free(handles);
+
+    for (0..total) |i| {
+        const h = os_thunks.thunkCreateEventA(null, 1, 0, null);
+        try std.testing.expect(h != 0 and h != os_thunks.INVALID_HANDLE_VALUE);
+        handles[i] = h;
+    }
+
+    // Verify high-index handles signal and wait accurately.
+    const last_h = handles[total - 1];
+    try std.testing.expectEqual(os_thunks.WAIT_TIMEOUT, os_thunks.thunkWaitForSingleObject(last_h, 0));
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkSetEvent(last_h));
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(last_h, 0));
+
+    // Close half and re-allocate to verify O(1) freelist reuse without leaking slots.
+    for (0..total / 2) |i| {
+        try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(handles[i]));
+        handles[i] = 0;
+    }
+    for (0..total / 2) |i| {
+        const h = os_thunks.thunkCreateEventA(null, 0, 1, null);
+        try std.testing.expect(h != 0 and h != os_thunks.INVALID_HANDLE_VALUE);
+        handles[i] = h;
+    }
+    for (handles) |h| {
+        try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(h));
+    }
+
+    // ConnectNamedPipe and DisconnectNamedPipe resolve in KERNEL32 domain and honor overlapped ERROR_IO_PENDING.
+    const connect_addr = dll_dispatch.resolveDllExport("KERNEL32.dll", "ConnectNamedPipe") orelse return error.TestUnexpectedResult;
+    const disconnect_addr = dll_dispatch.resolveDllExport("KERNEL32.dll", "DisconnectNamedPipe") orelse return error.TestUnexpectedResult;
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    const ConnectFn = *const fn (usize, ?*anyopaque) callconv(win64_cc) i32;
+    const DisconnectFn = *const fn (usize) callconv(win64_cc) i32;
+    const connect_fn: ConnectFn = @ptrFromInt(connect_addr);
+    const disconnect_fn: DisconnectFn = @ptrFromInt(disconnect_addr);
+    var dummy_ov: [4]u64 = .{ 0, 0, 0, 0 };
+    try std.testing.expectEqual(@as(i32, 0), connect_fn(0x4000_0001, &dummy_ov));
+    try std.testing.expectEqual(@as(u32, 997), os_thunks.thunkGetLastError());
+    try std.testing.expectEqual(@as(i32, 1), connect_fn(0x4000_0001, null));
+    try std.testing.expectEqual(@as(i32, 1), disconnect_fn(0x4000_0001));
+}
+
+test "contract: Win32 cursor shapes, blank custom cursors, WindowFromPoint, and WM_SETCURSOR coalescing" {
+    gui_thunks.resetWindowStateForTest();
+    defer gui_thunks.resetWindowStateForTest();
+
+    // Standard USER32 cursor exports resolve strictly in USER32 domain.
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "GetCursor") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "CreateCursor") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "GetPhysicalCursorPos") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "SetPhysicalCursorPos") != null);
+
+    // Distinct standard cursor handles via LoadCursorW(NULL, MAKEINTRESOURCE(IDC_*)).
+    const h_arrow = gui_thunks.thunkLoadCursor(0, @ptrFromInt(32512)); // IDC_ARROW
+    const h_ibeam = gui_thunks.thunkLoadCursor(0, @ptrFromInt(32513)); // IDC_IBEAM
+    const h_hand = gui_thunks.thunkLoadCursor(0, @ptrFromInt(32649)); // IDC_HAND
+    try std.testing.expect(h_arrow != 0 and h_ibeam != h_arrow and h_hand != h_ibeam);
+
+    _ = gui_thunks.thunkSetCursor(h_hand);
+    try std.testing.expectEqual(h_hand, gui_thunks.thunkGetCursor());
+
+    // All-transparent custom cursor hides pointer visibility (no ghost OS arrow).
+    const and_blank = [_]u8{0xFF};
+    const xor_blank = [_]u8{0x00};
+    const h_blank = gui_thunks.thunkCreateCursor(0, 0, 0, 8, 1, &and_blank, &xor_blank);
+    try std.testing.expect(h_blank != 0);
+    _ = gui_thunks.thunkSetCursor(h_blank);
+    var ci: extern struct { cbSize: u32, flags: u32, hCursor: usize, pt: u32_types.Point } = undefined;
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkGetCursorInfo(@ptrCast(&ci)));
+    try std.testing.expectEqual(@as(u32, 0), ci.flags);
+
+    // Restoring IDC_ARROW makes cursor visible again and DestroyCursor releases custom slot.
+    _ = gui_thunks.thunkSetCursor(h_arrow);
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkGetCursorInfo(@ptrCast(&ci)));
+    try std.testing.expectEqual(@as(u32, 1), ci.flags);
+    try std.testing.expectEqual(@as(i32, 1), win32_user_io_thunks.thunkDestroyCursor(h_blank));
+
+    // WindowFromPoint hit-tests exact window rectangles.
+    const w1 = gui_thunks.thunkCreateWindowExA(0, "VodkaCursorTest", "W1", WS_POPUP | WS_VISIBLE, 0, 0, 400, 300, 0, 0, 0, null);
+    const w2 = gui_thunks.thunkCreateWindowExA(0, "VodkaCursorTest", "W2", WS_POPUP | WS_VISIBLE, 500, 100, 400, 300, 0, 0, 0, null);
+    try std.testing.expect(w1 != 0 and w2 != 0);
+    defer _ = gui_thunks.thunkDestroyWindow(w1);
+    defer _ = gui_thunks.thunkDestroyWindow(w2);
+    const pt_in_w2: u64 = (@as(u64, 200) << 32) | @as(u64, 650);
+    try std.testing.expectEqual(w2, gui_thunks.thunkWindowFromPoint(pt_in_w2));
+
+    // Consecutive WM_SETCURSOR messages coalesce cleanly instead of overflowing the queue.
+    const sc_lparam: isize = @intCast((@as(usize, 0x0200) << 16) | 1);
+    for (0..50) |_| {
+        try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkPostMessageW(w1, 0x0020, w1, sc_lparam));
+    }
+    var msg: u32_types.Msg = undefined;
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkPeekMessageW(&msg, w1, 0x0020, 0x0020, 1));
+    try std.testing.expectEqual(@as(i32, 0), gui_thunks.thunkPeekMessageW(&msg, w1, 0x0020, 0x0020, 1));
+
+    // Active visible cursor with ClipCursor(NULL) and no RawInput must NOT confine.
+    _ = gui_thunks.thunkSetCursor(0x3001);
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkClipCursor(null));
+    try std.testing.expect(!gui_thunks.shouldConfinePointer());
+
+    // Hidden cursor + flags==0 RawInput + full-window ClipCursor (UE4 / DRG FPS gameplay)
+    // MUST confine/lock the pointer so mouse look never escapes onto an adjacent monitor.
+    _ = gui_thunks.thunkSetCursor(0);
+    gui_thunks.registerRawInputDevice(1, 2, 0, w1);
+    const full_rc = u32_types.Rect{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 };
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkClipCursor(&full_rc));
+    try std.testing.expect(gui_thunks.shouldConfinePointer());
+
+    // Releasing ClipCursor and restoring a visible cursor returns to unconfined menu mode.
+    _ = gui_thunks.thunkSetCursor(0x3001);
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkClipCursor(null));
+    try std.testing.expect(!gui_thunks.shouldConfinePointer());
+
+    // Continuous FPS warp loop (2nd SetCursorPos within 250ms) with hidden cursor engages pointer lock.
+    _ = gui_thunks.thunkSetCursor(0);
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkSetCursorPos(960, 540));
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkSetCursorPos(960, 540));
+    try std.testing.expect(gui_thunks.shouldConfinePointer());
+
+    // Reset and verify tight 1x1 ClipCursor engages pointer lock even with visible cursor.
+    gui_thunks.resetWindowStateForTest();
+    const lock_rc = u32_types.Rect{ .left = 960, .top = 540, .right = 961, .bottom = 541 };
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkClipCursor(&lock_rc));
+    try std.testing.expect(gui_thunks.shouldConfinePointer());
+
+    // Reset and verify RIDEV_NOLEGACY + hidden cursor engages pointer lock.
+    gui_thunks.resetWindowStateForTest();
+    _ = gui_thunks.thunkSetCursor(0);
+    gui_thunks.registerRawInputDevice(1, 2, 0x30, w1); // RIDEV_NOLEGACY
+    try std.testing.expect(gui_thunks.shouldConfinePointer());
+}
+
+test "contract: VCRUNTIME140 __RTDynamicCast and __RTtypeid resolve MSVC x64 RVA RTTI hierarchies" {
+    const Td = extern struct {
+        vfptr: usize = 0,
+        spare: ?*anyopaque = null,
+        name: [32]u8,
+    };
+    const Pmd = extern struct { mdisp: i32, pdisp: i32, vdisp: i32 };
+    const Bcd = extern struct {
+        td_rva: u32,
+        num_contained: u32,
+        where: Pmd,
+        attributes: u32,
+        chd_rva: u32,
+    };
+    const Chd = extern struct {
+        signature: u32 = 0,
+        attributes: u32 = 1, // multiple inheritance
+        num_bases: u32,
+        bca_rva: u32,
+    };
+    const Col64 = extern struct {
+        signature: u32 = 1,
+        offset: u32 = 0,
+        cd_offset: u32 = 0,
+        td_rva: u32,
+        chd_rva: u32,
+        self_rva: u32,
+    };
+    const RttiImage = extern struct {
+        dos_header_pad: u64,
+        td_derived: Td,
+        td_mid: Td,
+        td_base: Td,
+        td_unrelated: Td,
+        td_private: Td,
+        bcd_derived: Bcd,
+        bcd_mid: Bcd,
+        bcd_base: Bcd,
+        bcd_private: Bcd,
+        bca: [4]u32,
+        chd: Chd,
+        col_primary: Col64,
+        col_secondary: Col64,
+        vtable_primary: [2]usize,
+        vtable_secondary: [2]usize,
+    };
+    var img: RttiImage = std.mem.zeroes(RttiImage);
+    @memcpy(img.td_derived.name[0..25], ".?AVDecimalFormat@icu@@\x00\x00");
+    @memcpy(img.td_mid.name[0..24], ".?AVNumberFormat@icu@@\x00\x00");
+    @memcpy(img.td_base.name[0..18], ".?AVFormat@icu@@\x00\x00");
+    @memcpy(img.td_unrelated.name[0..21], ".?AVUnrelated@icu@@\x00\x00");
+    @memcpy(img.td_private.name[0..19], ".?AVPrivate@icu@@\x00\x00");
+
+    const base_addr = @intFromPtr(&img);
+    const rva = struct {
+        fn of(b: usize, p: anytype) u32 {
+            return @intCast(@intFromPtr(p) - b);
+        }
+    }.of;
+
+    img.bcd_derived = .{ .td_rva = rva(base_addr, &img.td_derived), .num_contained = 2, .where = .{ .mdisp = 0, .pdisp = -1, .vdisp = 0 }, .attributes = 0x40, .chd_rva = rva(base_addr, &img.chd) };
+    img.bcd_mid = .{ .td_rva = rva(base_addr, &img.td_mid), .num_contained = 1, .where = .{ .mdisp = 0, .pdisp = -1, .vdisp = 0 }, .attributes = 0x40, .chd_rva = rva(base_addr, &img.chd) };
+    img.bcd_base = .{ .td_rva = rva(base_addr, &img.td_base), .num_contained = 0, .where = .{ .mdisp = 16, .pdisp = -1, .vdisp = 0 }, .attributes = 0x40, .chd_rva = rva(base_addr, &img.chd) };
+    img.bcd_private = .{ .td_rva = rva(base_addr, &img.td_private), .num_contained = 0, .where = .{ .mdisp = 8, .pdisp = -1, .vdisp = 0 }, .attributes = 0x01, .chd_rva = rva(base_addr, &img.chd) };
+    img.bca = .{
+        rva(base_addr, &img.bcd_derived),
+        rva(base_addr, &img.bcd_mid),
+        rva(base_addr, &img.bcd_base),
+        rva(base_addr, &img.bcd_private),
+    };
+    img.chd = .{ .signature = 0, .attributes = 1, .num_bases = 4, .bca_rva = rva(base_addr, &img.bca) };
+    img.col_primary = .{
+        .signature = 1,
+        .offset = 0,
+        .cd_offset = 0,
+        .td_rva = rva(base_addr, &img.td_derived),
+        .chd_rva = rva(base_addr, &img.chd),
+        .self_rva = rva(base_addr, &img.col_primary),
+    };
+    img.col_secondary = .{
+        .signature = 1,
+        .offset = 16,
+        .cd_offset = 0,
+        .td_rva = rva(base_addr, &img.td_derived),
+        .chd_rva = rva(base_addr, &img.chd),
+        .self_rva = rva(base_addr, &img.col_secondary),
+    };
+    img.vtable_primary[0] = @intFromPtr(&img.col_primary);
+    img.vtable_secondary[0] = @intFromPtr(&img.col_secondary);
+
+    const Obj = extern struct {
+        primary_vptr: usize,
+        payload: usize,
+        secondary_vptr: usize,
+    };
+    var obj = Obj{
+        .primary_vptr = @intFromPtr(&img.vtable_primary[1]),
+        .payload = 0x1234,
+        .secondary_vptr = @intFromPtr(&img.vtable_secondary[1]),
+    };
+
+    // Secondary base (offset +16) -> complete object Derived (offset 0)
+    const as_derived = ucrt_sys_thunks.thunkRTDynamicCast(@ptrCast(&obj.secondary_vptr), 0, @ptrCast(&img.td_base), @ptrCast(&img.td_derived), 0);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&obj)), as_derived);
+
+    // Secondary base (offset +16) -> intermediate NumberFormat (offset 0)
+    const as_mid = ucrt_sys_thunks.thunkRTDynamicCast(@ptrCast(&obj.secondary_vptr), 0, @ptrCast(&img.td_base), @ptrCast(&img.td_mid), 0);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&obj)), as_mid);
+
+    // Primary object -> secondary base (offset +16 via PMD.mdisp)
+    const as_base = ucrt_sys_thunks.thunkRTDynamicCast(@ptrCast(&obj), 0, @ptrCast(&img.td_derived), @ptrCast(&img.td_base), 0);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&obj.secondary_vptr)), as_base);
+
+    // Unrelated and private (NOTVISIBLE) targets must return null
+    try std.testing.expectEqual(@as(?*anyopaque, null), ucrt_sys_thunks.thunkRTDynamicCast(@ptrCast(&obj), 0, @ptrCast(&img.td_derived), @ptrCast(&img.td_unrelated), 0));
+    try std.testing.expectEqual(@as(?*anyopaque, null), ucrt_sys_thunks.thunkRTDynamicCast(@ptrCast(&obj), 0, @ptrCast(&img.td_derived), @ptrCast(&img.td_private), 0));
+
+    // __RTtypeid returns dynamic TypeDescriptor even from secondary subobject
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&img.td_derived)), ucrt_sys_thunks.thunkRTtypeid(@ptrCast(&obj.secondary_vptr)));
+}
+
+test "contract: DuplicateHandle(GetCurrentThread()) produces real per-thread handle for cross-thread GetThreadContext" {
+    const DupWorkerCtx = struct {
+        ready: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        release: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        dup_handle: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        worker_sp: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        worker_tid: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        vq_clamped_ok: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    };
+    const S = struct {
+        fn run(ctx: *DupWorkerCtx) void {
+            const bounds = os_thunks.splitCurrentThreadGuardPage();
+            var local_var: usize = 0;
+            var mbi = std.mem.zeroes(crt_win32_thunks.MemoryBasicInfo);
+            if (crt_win32_thunks.thunkVirtualQuery(&local_var, &mbi, @sizeOf(crt_win32_thunks.MemoryBasicInfo)) == @sizeOf(crt_win32_thunks.MemoryBasicInfo)) {
+                if (mbi.BaseAddress + mbi.RegionSize <= bounds.high and mbi.AllocationBase == bounds.low) {
+                    ctx.vq_clamped_ok.store(1, .release);
+                }
+            }
+            ctx.worker_sp.store(@intFromPtr(&local_var), .release);
+            ctx.worker_tid.store(os_thunks.thunkGetCurrentThreadId(), .release);
+            var real_h: usize = 0;
+            const cur_proc = win32_deep_thunks.thunkGetCurrentProcess();
+            const cur_thr = win32_deep_thunks.thunkGetCurrentThread();
+            const ok = win32_deep_thunks.thunkDuplicateHandle(cur_proc, cur_thr, cur_proc, &real_h, 0, 0, 2);
+            if (ok != 0) ctx.dup_handle.store(real_h, .release);
+            ctx.ready.store(1, .release);
+            while (ctx.release.load(.acquire) == 0) std.Thread.yield() catch {};
+            os_thunks.notifyCurrentThreadExit(0);
+        }
+    };
+
+    var wctx = DupWorkerCtx{};
+    const th = try std.Thread.spawn(.{}, S.run, .{&wctx});
+    while (wctx.ready.load(.acquire) == 0) std.Thread.yield() catch {};
+
+    const dup_h = wctx.dup_handle.load(.acquire);
+    const pseudo_cur = win32_deep_thunks.thunkGetCurrentThread();
+    try std.testing.expect(dup_h != 0);
+    try std.testing.expect(dup_h != pseudo_cur);
+    try std.testing.expectEqual(wctx.worker_tid.load(.acquire), os_thunks.thunkGetThreadId(dup_h));
+
+    var ctx = seh.Context64{};
+    try std.testing.expectEqual(@as(i32, 1), win32_base_thunks.thunkGetThreadContext(dup_h, &ctx));
+    const wsp = wctx.worker_sp.load(.acquire);
+    const rsp: usize = @intCast(ctx.Rsp);
+    const diff = if (rsp >= wsp) rsp - wsp else wsp - rsp;
+    // Cross-thread GetThreadContext must return an Rsp on the worker's own stack, never the caller's stack.
+    try std.testing.expect(diff < 16 * 1024 * 1024);
+
+    try std.testing.expectEqual(@as(u32, 1), wctx.vq_clamped_ok.load(.acquire));
+    wctx.release.store(1, .release);
+    th.join();
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(dup_h));
+}
+
+test "contract: Winsock thunks reject INVALID_SOCKET and ignore it in WSAPoll/select without panicking" {
+    const invalid_sock: usize = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(i32, -1), net_input_thunks.thunkClosesocket(invalid_sock));
+    try std.testing.expectEqual(@as(i32, 10038), net_input_thunks.thunkWSAGetLastError());
+    var buf: [16]u8 = @splat(0);
+    try std.testing.expectEqual(@as(i32, -1), net_input_thunks.thunkSend(invalid_sock, &buf, 16, 0));
+    try std.testing.expectEqual(@as(i32, -1), net_input_thunks.thunkRecv(invalid_sock, &buf, 16, 0));
+    try std.testing.expectEqual(@as(i32, -1), net_input_thunks.thunkShutdown(invalid_sock, 2));
+
+    var pfd = [_]net_input_thunks.WsaPollFd{.{ .fd = invalid_sock, .events = 0x0100, .revents = 0x55 }};
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkWSAPoll(&pfd, 1, 0));
+    try std.testing.expectEqual(@as(i16, 0), pfd[0].revents);
+
+    var rset = net_input_thunks.WinFdSet{ .fd_count = 1, .fd_array = @splat(invalid_sock) };
+    const tv = net_input_thunks.WinTimeval{ .tv_sec = 0, .tv_usec = 0 };
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkSelect(0, &rset, null, null, &tv));
+    try std.testing.expectEqual(@as(u32, 0), rset.fd_count);
+}
+
+test "contract: SetWindowPos and MoveWindow dispatch synchronous WM_WINDOWPOSCHANGED -> WM_MOVE/WM_SIZE" {
+    gui_thunks.resetWindowStateForTest();
+    defer gui_thunks.resetWindowStateForTest();
+
+    const State = struct {
+        var wp_changed: u32 = 0;
+        var moves: u32 = 0;
+        var sizes: u32 = 0;
+        var last_x: i16 = 0;
+        var last_y: i16 = 0;
+        var last_w: u16 = 0;
+        var last_h: u16 = 0;
+
+        fn wndProc(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.{ .x86_64_win = .{} }) isize {
+            const u: usize = @bitCast(lp);
+            switch (msg) {
+                0x0047 => wp_changed += 1, // WM_WINDOWPOSCHANGED
+                0x0003 => { // WM_MOVE
+                    moves += 1;
+                    last_x = @bitCast(@as(u16, @truncate(u)));
+                    last_y = @bitCast(@as(u16, @truncate(u >> 16)));
+                },
+                0x0005 => { // WM_SIZE
+                    sizes += 1;
+                    last_w = @truncate(u);
+                    last_h = @truncate(u >> 16);
+                },
+                else => {},
+            }
+            return gui_thunks.thunkDefWindowProcW(hwnd, msg, wp, lp);
+        }
+    };
+    State.wp_changed = 0;
+    State.moves = 0;
+    State.sizes = 0;
+
+    var wc = std.mem.zeroes(gui_thunks.WndClassExA);
+    wc.cbSize = @sizeOf(gui_thunks.WndClassExA);
+    wc.lpfnWndProc = @intFromPtr(&State.wndProc);
+    wc.lpszClassName = "SwpSyncTest";
+    try std.testing.expect(gui_thunks.thunkRegisterClassExA(&wc) != 0);
+
+    const hwnd = gui_thunks.thunkCreateWindowExA(0, "SwpSyncTest", "Test", 0x90000000, 0, 0, 1280, 720, 0, 0, 0, null);
+    try std.testing.expect(hwnd != 0);
+
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkSetWindowPos(hwnd, 0, 100, 50, 1920, 1080, 0x0014));
+    try std.testing.expectEqual(@as(u32, 1), State.wp_changed);
+    try std.testing.expectEqual(@as(u32, 1), State.moves);
+    try std.testing.expectEqual(@as(u32, 1), State.sizes);
+    try std.testing.expectEqual(@as(i16, 100), State.last_x);
+    try std.testing.expectEqual(@as(i16, 50), State.last_y);
+    try std.testing.expectEqual(@as(u16, 1920), State.last_w);
+    try std.testing.expectEqual(@as(u16, 1080), State.last_h);
+
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkMoveWindow(hwnd, 20, 30, 1600, 900, 1));
+    try std.testing.expectEqual(@as(u32, 2), State.wp_changed);
+    try std.testing.expectEqual(@as(u32, 2), State.moves);
+    try std.testing.expectEqual(@as(u32, 2), State.sizes);
+    try std.testing.expectEqual(@as(i16, 20), State.last_x);
+    try std.testing.expectEqual(@as(i16, 30), State.last_y);
+    try std.testing.expectEqual(@as(u16, 1600), State.last_w);
+    try std.testing.expectEqual(@as(u16, 900), State.last_h);
+}
+
+test "contract: GDI32 DeleteObject routes to unified GDI table and recycles CreateRectRgn handles without exhaustion" {
+    const del_addr = dll_dispatch.resolveDllExport("gdi32.dll", "DeleteObject") orelse return error.MissingSymbol;
+    try std.testing.expectEqual(@intFromPtr(&ucrt_sys_thunks.thunkDeleteObject), del_addr);
+
+    // Simulate >GDI_MAX CreateRectRgn -> PtInRegion -> DeleteObject cycles (as in per-frame hit-testing).
+    for (0..5000) |_| {
+        const hrgn = ucrt_sys_thunks.thunkCreateRectRgn(0, 0, 1920, 1080);
+        try std.testing.expect(hrgn != 0);
+        try std.testing.expectEqual(@as(i32, 1), ucrt_sys_thunks.thunkPtInRegion(hrgn, 960, 540));
+        try std.testing.expectEqual(@as(i32, 0), ucrt_sys_thunks.thunkPtInRegion(hrgn, 2000, 540));
+        try std.testing.expectEqual(@as(i32, 1), ucrt_sys_thunks.thunkDeleteObject(hrgn));
+    }
+
+    // Brushes allocated via gui_thunks also free cleanly through unified GDI32 DeleteObject.
+    const hbr = gui_thunks.thunkCreateSolidBrush(0x00112233);
+    try std.testing.expect(hbr != 0);
+    try std.testing.expectEqual(@as(i32, 1), ucrt_sys_thunks.thunkDeleteObject(hbr));
+}
+
+test "contract: hidden non-tiny OpenGL probe window destruction never triggers shutdown or kills audio worker loops" {
+    gui_thunks.resetWindowStateForTest();
+    defer gui_thunks.resetWindowStateForTest();
+
+    var wc = std.mem.zeroes(gui_thunks.WndClassExA);
+    wc.cbSize = @sizeOf(gui_thunks.WndClassExA);
+    wc.lpfnWndProc = @intFromPtr(&dummyWndProc);
+    wc.lpszClassName = "SDL_probe_test";
+    _ = gui_thunks.thunkRegisterClassExA(&wc);
+
+    // SDL2 / LOVE2D creates a hidden 128x128 OpenGL capability-probe window (WS_VISIBLE == 0),
+    // binds a GLX/X11 drawable to it, and immediately destroys it before showing the main window.
+    const probe_hwnd = gui_thunks.thunkCreateWindowExA(0, "SDL_probe_test", "", WS_POPUP, 0, 0, 128, 128, 0, 0, 0, null);
+    try std.testing.expect(probe_hwnd != 0);
+    gui_thunks.setMockX11SurfaceForTest(probe_hwnd, 0xC00001, 128, 128);
+    gui_thunks.setWindowPresentationMode(probe_hwnd, .opengl_drawable);
+
+    var wctx = WorkerCtx{};
+    const worker = try std.Thread.spawn(.{}, workerGetMessageThread, .{&wctx});
+    while (!wctx.started.load(.acquire)) std.Thread.yield() catch {};
+    os_thunks.thunkSleep(2);
+
+    // Destroying the hidden probe window must NOT mark process shutdown or terminate OpenAL/WASAPI worker threads.
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkDestroyWindow(probe_hwnd));
+    try std.testing.expect(!os_thunks.isShuttingDown());
+    os_thunks.thunkSleep(5);
+    try std.testing.expect(!wctx.exited.load(.acquire));
+
+    // Even a visible presented startup/mode-switch window (e.g. SDL2/LOVE2D pre-setMode window
+    // that swaps once before love.window.setMode recreates it) must NOT trigger shutdown or
+    // terminate OpenAL/WASAPI worker threads when destroyed without WM_CLOSE.
+    game_fixes.setActiveProcessWithEngine("2379780", "Balatro.exe", "sdl_love");
+    defer game_fixes.setActiveProcessWithEngine("", "", "");
+    const startup_hwnd = gui_thunks.thunkCreateWindowExA(0, "SDL_probe_test", "Init", WS_POPUP | WS_VISIBLE, 0, 0, 800, 600, 0, 0, 0, null);
+    try std.testing.expect(startup_hwnd != 0);
+    gui_thunks.setMockX11SurfaceForTest(startup_hwnd, 0xC00003, 800, 600);
+    gui_thunks.noteWindowPresented(startup_hwnd, .opengl_drawable);
+    try std.testing.expectEqual(@as(i32, 1), gui_thunks.thunkDestroyWindow(startup_hwnd));
+    try std.testing.expect(!os_thunks.isShuttingDown());
+    os_thunks.thunkSleep(5);
+    try std.testing.expect(!wctx.exited.load(.acquire));
+
+    // Only closing an actually presented primary window (WM_CLOSE -> DestroyWindow) triggers shutdown and wakes the worker loop.
+    const main_hwnd = gui_thunks.thunkCreateWindowExA(0, "SDL_probe_test", "Game", WS_POPUP | WS_VISIBLE, 0, 0, 1280, 720, 0, 0, 0, null);
+    try std.testing.expect(main_hwnd != 0);
+    gui_thunks.setMockX11SurfaceForTest(main_hwnd, 0xC00002, 1280, 720);
+    gui_thunks.noteWindowPresented(main_hwnd, .opengl_drawable);
+    _ = gui_thunks.thunkDefWindowProcW(main_hwnd, 0x0010, 0, 0);
+    try std.testing.expect(os_thunks.isShuttingDown());
+
+    var waited_ms: usize = 0;
+    while (!wctx.exited.load(.acquire) and waited_ms < 200) : (waited_ms += 1) {
+        os_thunks.thunkSleep(1);
+    }
+    try std.testing.expect(wctx.exited.load(.acquire));
+    worker.join();
+}
+
+test "contract: ALSA write loop preserves every frame across partial writes, EINTR, and EPIPE recovery" {
+    const MockAlsa = struct {
+        var call_idx: usize = 0;
+        var prepare_calls: usize = 0;
+        var out_bytes: [64 * 8]u8 = @splat(0);
+        var out_frames: usize = 0;
+
+        fn reset() void {
+            call_idx = 0;
+            prepare_calls = 0;
+            out_frames = 0;
+            @memset(&out_bytes, 0);
+        }
+
+        fn mockWrite(_: ?*anyopaque, data: *const anyopaque, frames: usize) callconv(.c) isize {
+            const idx = call_idx;
+            call_idx += 1;
+            if (idx == 0) return -4; // -EINTR before first frame
+            if (idx == 1) {
+                const n: usize = @min(frames, @as(usize, 17)); // partial write
+                const src: [*]const u8 = @ptrCast(data);
+                @memcpy(out_bytes[out_frames * 8 ..][0 .. n * 8], src[0 .. n * 8]);
+                out_frames += n;
+                return @intCast(n);
+            }
+            if (idx == 2) return -32; // -EPIPE mid-chunk
+            if (idx == 3) {
+                const n: usize = @min(frames, @as(usize, 23)); // second partial write
+                const src: [*]const u8 = @ptrCast(data);
+                @memcpy(out_bytes[out_frames * 8 ..][0 .. n * 8], src[0 .. n * 8]);
+                out_frames += n;
+                return @intCast(n);
+            }
+            if (idx == 4) return -86; // -ESTRPIPE suspended
+            const src: [*]const u8 = @ptrCast(data);
+            @memcpy(out_bytes[out_frames * 8 ..][0 .. frames * 8], src[0 .. frames * 8]);
+            out_frames += frames;
+            return @intCast(frames);
+        }
+
+        fn mockPrepare(_: ?*anyopaque) callconv(.c) c_int {
+            prepare_calls += 1;
+            return 0;
+        }
+    };
+
+    MockAlsa.reset();
+    var src_frames: [64 * 2]f32 = undefined;
+    for (0..64) |i| {
+        src_frames[i * 2 + 0] = @as(f32, @floatFromInt(i + 1)) * 0.01;
+        src_frames[i * 2 + 1] = -@as(f32, @floatFromInt(i + 1)) * 0.01;
+    }
+    const src_bytes: [*]const u8 = @ptrCast(&src_frames[0]);
+    const written = audio_thunks.writeAlsaFramesWithRetry(
+        null,
+        &MockAlsa.mockWrite,
+        &MockAlsa.mockPrepare,
+        src_bytes,
+        8,
+        64,
+    );
+    try std.testing.expectEqual(@as(usize, 64), written);
+    try std.testing.expectEqual(@as(usize, 64), MockAlsa.out_frames);
+    try std.testing.expectEqual(@as(usize, 2), MockAlsa.prepare_calls);
+    try std.testing.expectEqualSlices(u8, src_bytes[0 .. 64 * 8], MockAlsa.out_bytes[0 .. 64 * 8]);
+}
+
+test "contract: WASAPI ring buffer preserves continuous PCM waveform, honors volume/mute, and resets cleanly" {
+    const ComGuid = extern struct { d1: u32, d2: u16, d3: u16, d4: [8]u8 };
+    const IID_IAudioClient = ComGuid{ .d1 = 0x1cb9ad4c, .d2 = 0xdbfa, .d3 = 0x4c32, .d4 = .{ 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+    const IID_IAudioRenderClient = ComGuid{ .d1 = 0xf294acfc, .d2 = 0x3146, .d3 = 0x4483, .d4 = .{ 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+    const IID_ISimpleAudioVolume = ComGuid{ .d1 = 0x87ce5498, .d2 = 0x68d6, .d3 = 0x44e5, .d4 = .{ 0x92, 0x15, 0x6d, 0xa4, 0x7e, 0xf8, 0x83, 0xd8 } };
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+
+    const IMMDevEnumVtbl = extern struct {
+        qi: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        addref: *const fn (*anyopaque) callconv(win64_cc) u32,
+        rel: *const fn (*anyopaque) callconv(win64_cc) u32,
+        enum_ep: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+        get_def: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const IMMDevVtbl = extern struct {
+        qi: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        addref: *const fn (*anyopaque) callconv(win64_cc) u32,
+        rel: *const fn (*anyopaque) callconv(win64_cc) u32,
+        activate: *const fn (*anyopaque, ?*const anyopaque, u32, ?*anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const ISimpleVolVtbl = extern struct {
+        qi: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        addref: *const fn (*anyopaque) callconv(win64_cc) u32,
+        rel: *const fn (*anyopaque) callconv(win64_cc) u32,
+        set_vol: *const fn (*anyopaque, f32, ?*const anyopaque) callconv(win64_cc) i32,
+        get_vol: *const fn (*anyopaque, *f32) callconv(win64_cc) i32,
+        set_mute: *const fn (*anyopaque, i32, ?*const anyopaque) callconv(win64_cc) i32,
+        get_mute: *const fn (*anyopaque, *i32) callconv(win64_cc) i32,
+    };
+    const ObjEnum = extern struct { lpVtbl: *const IMMDevEnumVtbl };
+    const ObjDev = extern struct { lpVtbl: *const IMMDevVtbl };
+    const ObjVol = extern struct { lpVtbl: *const ISimpleVolVtbl };
+
+    const dev_enum: *ObjEnum = @ptrCast(@alignCast(audio_thunks.getMMDeviceEnumerator()));
+    var dev_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_enum.lpVtbl.get_def(dev_enum, 0, 0, &dev_raw));
+    const dev: *ObjDev = @ptrCast(@alignCast(dev_raw.?));
+
+    var ac_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev.lpVtbl.activate(dev_raw.?, &IID_IAudioClient, 0x17, null, &ac_raw));
+    const ac: *audio_thunks.AudioClientObj = @ptrCast(@alignCast(ac_raw.?));
+    defer _ = ac.lpVtbl.Release(ac_raw.?);
+
+    var fmt: ?*audio_thunks.WaveFormatEx = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetMixFormat(ac_raw.?, &fmt));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Initialize(ac_raw.?, 0, 0, 200_000, 0, fmt, null));
+
+    var rc_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(ac_raw.?, &IID_IAudioRenderClient, &rc_raw));
+    const rc: *audio_thunks.AudioRenderClientObj = @ptrCast(@alignCast(rc_raw.?));
+
+    var vol_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(ac_raw.?, &IID_ISimpleAudioVolume, &vol_raw));
+    const vol: *ObjVol = @ptrCast(@alignCast(vol_raw.?));
+    try std.testing.expectEqual(@as(i32, 0), vol.lpVtbl.set_mute(vol_raw.?, 0, null));
+    try std.testing.expectEqual(@as(i32, 0), vol.lpVtbl.set_vol(vol_raw.?, 0.5, null));
+    defer {
+        _ = vol.lpVtbl.set_mute(vol_raw.?, 0, null);
+        _ = vol.lpVtbl.set_vol(vol_raw.?, 1.0, null);
+    }
+
+    // Submit two back-to-back non-zero chunks before Start so playback thread does not drain them.
+    var p1: ?[*]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.GetBuffer(rc_raw.?, 32, &p1));
+    const f1: [*]align(1) f32 = @ptrCast(p1.?);
+    for (0..64) |i| f1[i] = 0.8;
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.ReleaseBuffer(rc_raw.?, 32, 0));
+
+    var p2: ?[*]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.GetBuffer(rc_raw.?, 32, &p2));
+    const f2: [*]align(1) f32 = @ptrCast(p2.?);
+    for (0..64) |i| f2[i] = -0.4;
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.ReleaseBuffer(rc_raw.?, 32, 0));
+
+    var pad: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetCurrentPadding(ac_raw.?, &pad));
+    try std.testing.expectEqual(@as(u32, 64), pad);
+
+    var snap: [64 * 8]u8 = @splat(0);
+    const got = audio_thunks.copyRingFramesForTest(&snap);
+    try std.testing.expectEqual(@as(usize, 64), got);
+    const out_f: [*]align(1) const f32 = @ptrCast(&snap[0]);
+    for (0..64) |i| try std.testing.expectApproxEqAbs(@as(f32, 0.4), out_f[i], 0.001);
+    for (64..128) |i| try std.testing.expectApproxEqAbs(@as(f32, -0.2), out_f[i], 0.001);
+
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Reset(ac_raw.?));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetCurrentPadding(ac_raw.?, &pad));
+    try std.testing.expectEqual(@as(u32, 0), pad);
 }

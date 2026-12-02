@@ -2037,8 +2037,8 @@ const WaitableTimerEntry = struct {
 };
 
 var g_sync_lock = SpinLock{};
-var g_named_mutexes: [64]NamedMutexEntry = @splat(.{});
-var g_timers: [64]WaitableTimerEntry = @splat(.{});
+var g_named_mutexes: [256]NamedMutexEntry = @splat(.{});
+var g_timers: [256]WaitableTimerEntry = @splat(.{});
 
 pub fn thunkCreateEventExW(
     sec: ?*anyopaque,
@@ -2748,7 +2748,9 @@ pub fn thunkGetThreadContext(h_thread: usize, ctx_opt: ?*seh.Context64) callconv
     ctx.ContextFlags = flags;
     ctx.Rip = @returnAddress();
     var local_anchor: usize = 0;
-    if (os_thunks.getThreadStackTop(h_thread)) |top| {
+    if (h_thread == std.math.maxInt(usize) - 1) {
+        ctx.Rsp = @intFromPtr(&local_anchor);
+    } else if (os_thunks.getThreadStackTop(h_thread)) |top| {
         ctx.Rsp = if (top > 0x1000) top - 0x1000 else top;
     } else {
         ctx.Rsp = @intFromPtr(&local_anchor);

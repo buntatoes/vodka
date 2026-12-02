@@ -3,6 +3,7 @@
 //
 // Vodka recursive PE64 DLL loader, module table (PEB.Ldr), DllMain invoker,
 // and dynamic LoadLibraryA/W + GetModuleHandleA/W + GetProcAddress resolver.
+// Loading Windows DLLs natively on Linux is basically smuggling an entire raccoon family through customs inside a trench coat and praying DllMain doesn't start biting ankles.
 
 const std = @import("std");
 const builtin = @import("builtin");

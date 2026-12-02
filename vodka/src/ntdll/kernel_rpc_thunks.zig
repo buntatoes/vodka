@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const rpc = @import("rpc_client.zig");
+const os_thunks = @import("os_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -46,6 +47,7 @@ inline fn decodeRpcHandle(h: usize) u32 {
 }
 
 // ---- Global Atom Table ----
+// Windows Global Atoms: an immortal 1992 string hash table that still refuses to fuck off into the sun.
 pub fn thunkGlobalAddAtomA(lpString: ?[*:0]const u8) callconv(win64_cc) u16 {
     const ptr = lpString orelse return 0;
     const addr = @intFromPtr(ptr);
@@ -163,6 +165,26 @@ pub fn thunkCreateNamedPipeA(
     return encodeRpcHandle(id);
 }
 
+pub fn thunkConnectNamedPipe(h_named_pipe: usize, lp_overlapped: ?*anyopaque) callconv(win64_cc) i32 {
+    if (h_named_pipe == 0 or h_named_pipe == INVALID_HANDLE_VALUE) {
+        os_thunks.thunkSetLastError(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    if (lp_overlapped != null) {
+        os_thunks.thunkSetLastError(997); // ERROR_IO_PENDING
+        return 0;
+    }
+    return 1;
+}
+
+pub fn thunkDisconnectNamedPipe(h_named_pipe: usize) callconv(win64_cc) i32 {
+    if (h_named_pipe == 0 or h_named_pipe == INVALID_HANDLE_VALUE) {
+        os_thunks.thunkSetLastError(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    return 1;
+}
+
 pub fn thunkCreateMailslotA(
     lpName: ?[*:0]const u8,
     max_msg_size: u32,
@@ -276,6 +298,8 @@ pub fn resolveKernelRpcThunk(func_name: []const u8) ?usize {
         .{ "CreateJobObjectA", @intFromPtr(&thunkCreateJobObjectA) },
         .{ "AssignProcessToJobObject", @intFromPtr(&thunkAssignProcessToJobObject) },
         .{ "CreateNamedPipeA", @intFromPtr(&thunkCreateNamedPipeA) },
+        .{ "ConnectNamedPipe", @intFromPtr(&thunkConnectNamedPipe) },
+        .{ "DisconnectNamedPipe", @intFromPtr(&thunkDisconnectNamedPipe) },
         .{ "CreateMailslotA", @intFromPtr(&thunkCreateMailslotA) },
         .{ "VodkaRpcPing", @intFromPtr(&thunkVodkaRpcPing) },
         .{ "VodkaRpcPipeRoundTrip", @intFromPtr(&thunkVodkaRpcPipeRoundTrip) },
@@ -301,6 +325,8 @@ test "kernel_rpc_thunks resolves all 16 Win64 kernel RPC thunks and handles offl
         "CreateJobObjectA",
         "AssignProcessToJobObject",
         "CreateNamedPipeA",
+        "ConnectNamedPipe",
+        "DisconnectNamedPipe",
         "CreateMailslotA",
         "VodkaRpcPing",
         "VodkaRpcPipeRoundTrip",

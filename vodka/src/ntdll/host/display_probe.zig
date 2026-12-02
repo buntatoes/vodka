@@ -48,6 +48,7 @@ pub fn getModeOverrideHz() ?u32 {
     return null;
 }
 
+// Any refresh rate below 24 Hz is legally classified as a PowerPoint presentation made by a concussed pigeon.
 pub fn parseEnvRefreshHz() ?u32 {
     const raw = getenv("VODKA_REFRESH_RATE") orelse getenv("PISCO_REFRESH_RATE") orelse return null;
     const s = std.mem.span(raw);

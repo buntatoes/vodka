@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Isolated Vodka runtime profile for Balatro (Steam AppID 2379780).
+// Tier 3 Isolated Vodka Runtime Profile: Balatro (Steam AppID 2379780).
+// Inherits shared SDL2/LOVE2D policy from `engines/sdl_love.zig`; keep any
+// Balatro-only overrides or hooks strictly here.
 
 const types = @import("types.zig");
 
 pub const profile = types.GameProfile{
     .appid = "2379780",
     .name = "Balatro",
-    .status = .in_progress,
     .engine = .sdl_love,
+    .status = .playable,
     .executables = &.{"Balatro.exe"},
-    .flags = .{
-        .display_backend = .auto,
-        .fullscreen_policy = .auto,
-    },
+    .overrides = .{},
+    .hooks = .{},
 };

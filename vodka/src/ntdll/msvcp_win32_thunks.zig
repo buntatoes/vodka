@@ -458,8 +458,11 @@ pub fn thunkSetWindowDisplayAffinity(_: usize, _: u32) callconv(win64_cc) i32 {
 pub fn thunkGetTouchInputInfo(_: usize, _: u32, _: ?*anyopaque, _: i32) callconv(win64_cc) i32 {
     return 0;
 }
-pub fn thunkLoadCursorFromFileW(_: ?[*:0]const u16) callconv(win64_cc) usize {
-    return 0x4352_0001;
+pub fn thunkLoadCursorFromFileW(path_w: ?[*:0]const u16) callconv(win64_cc) usize {
+    const pw = path_w orelse return 0x3001;
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, pw) catch return 0x3001;
+    defer std.heap.c_allocator.free(utf8);
+    return gui_thunks.loadCursorFromFilePath(utf8);
 }
 pub fn thunkRegisterHotKey(_: usize, _: i32, _: u32, _: u32) callconv(win64_cc) i32 {
     return 1;

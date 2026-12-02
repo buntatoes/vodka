@@ -650,6 +650,12 @@ fn buildUserVtable() [MAX_SLOTS]?*const anyopaque {
     return vt;
 }
 
+// ISteamFriends — THE FRIENDSHIP & INVITE TELEGRAPH SWITCHBOARD.
+// On Windows x64, MSVC demands a secret hidden pointer (`rdx`) for every 8-byte `CSteamID`
+// return value, whereas Linux GCC just yeets it straight back in `rax` like a frisbee.
+// Wrap all `CSteamID`-returning slots in `makeSret8SlotThunk` so friend lookups, clan rosters,
+// and `ActivateGameOverlayInviteDialog` / `InviteUserToGame` (standard slots) glide smoothly
+// into the host Steam client without launching your friends list into orbit.
 fn buildFriendsVtable() [MAX_SLOTS]?*const anyopaque {
     var vt = buildGenericVtable();
     vt[4] = makeSret8SlotThunk(4); // GetFriendByIndex()
@@ -662,6 +668,10 @@ fn buildFriendsVtable() [MAX_SLOTS]?*const anyopaque {
     return vt;
 }
 
+// ISteamMatchmaking — THE MULTIPLAYER LOBBY BOUNCER & INVITE GATEKEEPER.
+// Handles `CreateLobby`, `JoinLobby`, `InviteUserToLobby`, `SetLobbyData`, and lobby member
+// iteration across ANY Steamworks game. The three `CSteamID`-returning slots get the deluxe
+// `sret8` velvet cushion so nobody accidentally joins lobby ID `0xCCCCCCCCCCCCCCCC`.
 fn buildMatchmakingVtable() [MAX_SLOTS]?*const anyopaque {
     var vt = buildGenericVtable();
     vt[12] = makeSret8SlotThunk(12); // GetLobbyByIndex()
@@ -724,18 +734,143 @@ const g_vtable_utils_v10: [MAX_SLOTS]?*const anyopaque = buildUtilsV10Vtable();
 const g_vtable_game_server: [MAX_SLOTS]?*const anyopaque = buildGameServerVtable();
 
 // ---------------------------------------------------------------------------
-// Callback payload pack(4) -> pack(8) repacker for known misaligned callbacks
+// Universal Steam Invite, Lobby, P2P & Callback ABI Repacker (pack(4) -> pack(8))
 // ---------------------------------------------------------------------------
+//
+// WELCOME TO THE INTERDIMENSIONAL STRUCT-PADDING BUREAUCRACY DEPARTMENT.
+//
+// On Linux x86-64, the host `steamclient.so` ships its Steamworks callback payloads
+// tightly vacuum-sealed in `#pragma pack(4)` like sardines in a Soviet submarine.
+// Meanwhile, Windows x64 `steam_api64.dll` expects `#pragma pack(8)` — luxurious
+// 8-byte memory condos with breathing room for every 64-bit `CSteamID` and
+// `SteamLeaderboard_t` to stretch its legs and drink an espresso.
+//
+// Without this bureaucratic customs checkpoint:
+//   - A friend sends you a Steam Invite (`GameLobbyJoinRequested_t`, ID 333).
+//   - Your game shouts "HOT DOG, LET'S JOIN!" and calls `JoinLobby()`.
+//   - Linux replies with a 20-byte `LobbyEnter_t` (ID 504), while Windows holds
+//     out a 24-byte velvet pillow and refuses to touch the 20-byte peasant scroll.
+//   - Result: You stand alone in the Space Rig forever, staring at a mute jukebox
+//     while your friends fight giant alien spiders without you.
+//
+// Below, a crack team of unpaid hexadecimal raccoons intercepts EVERY invite,
+// lobby, friend, P2P, achievement, and leaderboard callback crossing the border,
+// inflates the 4-byte voids with artisanal zero-bytes, adjusts `SteamAPICallCompleted_t`
+// (ID 703) size receipts, and translates `Steam_GetAPICallResult` requests in reverse
+// so ANY Win64 Steam game gets native cross-platform invites & lobbies for free.
 
-threadlocal var g_repack_buf: [256]u8 = @splat(0);
+threadlocal var g_repack_buf: [512]u8 = @splat(0);
 
-/// Converts known Linux pack(4) callback payloads to Windows x64 pack(8) layout.
-/// Returns `true` if repacked into `dst` (with new size written to `out_len`).
-fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_len: *i32) bool {
+/// Returns the expected Win64 `pack(8)` byte size for a Linux `pack(4)` Steamworks
+/// callback payload. Unchanged callbacks pass straight through untouched like
+/// law-abiding citizens at airport security.
+pub fn win64CallbackSize(i_callback: i32, linux_sz: u32) u32 {
+    return switch (i_callback) {
+        // Tail-padded structs: Linux packs to 4 bytes, Win64 insists on 8-byte feng shui
+        // so the compiler doesn't wake up in a cold sweat at 3 AM.
+        304, // PersonaStateChange_t:        [u64:0][i32:8]                     (12 -> 16)
+        336, // FriendRichPresenceUpdate_t:  [u64:0][u32:8]                     (12 -> 16)
+        343, // GameConnectedFriendChatMsg_t:[u64:0][i32:8]                     (12 -> 16)
+        1104, // LeaderboardFindResult_t:    [u64:0][u8:8]                      (12 -> 16)
+        1203, // P2PSessionConnectFail_t:    [u64:0][u8:8]                      (12 -> 16)
+        => if (linux_sz == 12) 16 else linux_sz,
+
+        334, // AvatarImageLoaded_t:         [u64:0][i32:8][i32:12][i32:16]     (20 -> 24)
+        504, // LobbyEnter_t (THE INVITE VIP TICKET!): [u64:0][u32:8][u8:12][u32:16] (20 -> 24)
+        505, // LobbyDataUpdate_t (session gossip):    [u64:0][u64:8][u8:16]    (20 -> 24)
+        512, // LobbyKicked_t (bouncer ejection slip): [u64:0][u64:8][u8:16]    (20 -> 24)
+        1105, // LeaderboardScoresDownloaded_t:        [u64:0][u64:8][i32:16]   (20 -> 24)
+        => if (linux_sz == 20) 24 else linux_sz,
+
+        506, // LobbyChatUpdate_t (who entered/left the tavern): [u64*3][u32:24] (28 -> 32)
+        => if (linux_sz == 28) 32 else linux_sz,
+
+        1103, // UserAchievementStored_t (shiny digital trophy): [u64:0][u8:8][char[128]:9][u32:140][u32:144] (148 -> 152)
+        => if (linux_sz == 148) 152 else linux_sz,
+
+        // Mid-padded structs: a wild 64-bit integer appeared right after a 32-bit/8-bit field,
+        // causing MSVC to insert 4 bytes of ceremonial velvet rope right in the middle.
+        143, // ValidateAuthTicketResponse_t: [u64:0][u32:8][u64:12->16]        (20 -> 24)
+        1101, // UserStatsReceived_t:         [u64:0][u32:8][u64:12->16]        (20 -> 24)
+        => if (linux_sz == 20) 24 else linux_sz,
+
+        344, // FriendsGetFollowerCount_t:    [u32:0][u64:4->8][i32:12->16]     (16 -> 24)
+        345, // FriendsIsFollowing_t:         [u32:0][u64:4->8][u8:12->16]      (16 -> 24)
+        => if (linux_sz == 16) 24 else linux_sz,
+
+        513, // LobbyCreated_t (the sacred deed to a new multiplayer lobby): [u32:0][u64:4->8] (12 -> 16)
+        => if (linux_sz == 12) 16 else linux_sz,
+
+        1106, // LeaderboardScoreUploaded_t:  [u8:0][u64:4->8][i32:12->16][u8:16->20][i32:20->24][i32:24->28] (28 -> 32)
+        => if (linux_sz == 28) 32 else linux_sz,
+
+        else => linux_sz,
+    };
+}
+
+/// Inverse customs calculator: given the Win64 `pack(8)` size that a game's
+/// `steam_api64.dll` demanded in `Steam_GetAPICallResult`, returns the smaller
+/// Linux `pack(4)` size that `steamclient.so` actually expects to fill.
+/// Think of it as translating "one venti oat-milk lobby" back into "12 bytes, boss."
+pub fn linuxCallbackSize(i_callback: i32, win64_sz: i32) i32 {
+    return switch (i_callback) {
+        304, 336, 343, 513, 1104, 1203 => if (win64_sz == 16) 12 else win64_sz,
+        143, 334, 504, 505, 512, 1101, 1105 => if (win64_sz == 24) 20 else win64_sz,
+        344, 345 => if (win64_sz == 24) 16 else win64_sz,
+        506, 1106 => if (win64_sz == 32) 28 else win64_sz,
+        1103 => if (win64_sz == 152) 148 else win64_sz,
+        else => win64_sz,
+    };
+}
+
+/// Converts Linux `pack(4)` callback payloads to Windows x64 `pack(8)` layout.
+/// Returns `true` if repacked into `dst` (with the shiny new byte count in `out_len`).
+/// Note: `GameLobbyJoinRequested_t` (333, 16 bytes), `LobbyInvite_t` (503, 24 bytes),
+/// `LobbyGameCreated_t` (509, 24 bytes), and `GameRichPresenceJoinRequested_t` (337, 264 bytes)
+/// are ALREADY naturally 8-byte aligned on both planets, so they breeze through customs
+/// with zero surgical intervention — we still trace invite/lobby events when requested!
+pub fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_len: *i32) bool {
     switch (i_callback) {
-        // ValidateAuthTicketResponse_t (143): [u64:0][u32:8][u64:12] (20) -> [u64:0][u32:8][pad:12][u64:16] (24)
-        // UserStatsReceived_t (1101):         [u64:0][u32:8][u64:12] (20) -> [u64:0][u32:8][pad:12][u64:16] (24)
+        // Group A: Pure tail-padding diplomats. Every field sits at the exact same offset;
+        // we just bolt 4 fresh zeroes onto the caboose so Win64's sizeof() stops crying.
+        304, 336, 343, 1104, 1203 => {
+            if (src.len == 12 and dst.len >= 16) {
+                @memset(dst[0..16], 0);
+                @memcpy(dst[0..12], src[0..12]);
+                out_len.* = 16;
+                return true;
+            }
+        },
+        334, 504, 505, 512, 1105 => {
+            if (src.len == 20 and dst.len >= 24) {
+                @memset(dst[0..24], 0);
+                @memcpy(dst[0..20], src[0..20]);
+                out_len.* = 24;
+                return true;
+            }
+        },
+        506 => {
+            if (src.len == 28 and dst.len >= 32) {
+                @memset(dst[0..32], 0);
+                @memcpy(dst[0..28], src[0..28]);
+                out_len.* = 32;
+                return true;
+            }
+        },
+        1103 => {
+            if (src.len == 148 and dst.len >= 152) {
+                @memset(dst[0..152], 0);
+                @memcpy(dst[0..148], src[0..148]);
+                out_len.* = 152;
+                return true;
+            }
+        },
+
+        // Group B: Mid-struct tectonic shifts. We pry open the struct with a crowbar,
+        // slide the 64-bit integer 4 bytes eastward into its rightful 8-byte sanctuary,
+        // and pray the byte-order gods smile upon our multiplayer session.
         143, 1101 => {
+            // [u64:0][u32:8][u64:12] (20) -> [u64:0][u32:8][pad:12..16][u64:16] (24)
             if (src.len == 20 and dst.len >= 24) {
                 @memset(dst[0..24], 0);
                 @memcpy(dst[0..12], src[0..12]);
@@ -744,8 +879,19 @@ fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_l
                 return true;
             }
         },
-        // LobbyCreated_t (513): [u32:0][u64:4] (12) -> [u32:0][pad:4][u64:8] (16)
+        344, 345 => {
+            // [u32:0][u64:4][i32/u8:12] (16) -> [u32:0][pad:4..8][u64:8][i32/u8:16][pad:20..24] (24)
+            if (src.len == 16 and dst.len >= 24) {
+                @memset(dst[0..24], 0);
+                @memcpy(dst[0..4], src[0..4]);
+                @memcpy(dst[8..20], src[4..16]);
+                out_len.* = 24;
+                return true;
+            }
+        },
         513 => {
+            // LobbyCreated_t: [u32:0][u64:4] (12) -> [u32:0][pad:4..8][u64:8] (16)
+            // Without these 4 bytes of cosmic lint, every newly forged lobby ID gets bit-shredded.
             if (src.len == 12 and dst.len >= 16) {
                 @memset(dst[0..16], 0);
                 @memcpy(dst[0..4], src[0..4]);
@@ -754,16 +900,30 @@ fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_l
                 return true;
             }
         },
-        // SteamAPICallCompleted_t (703): update m_cubParam if inner callback is repacked
+        1106 => {
+            // LeaderboardScoreUploaded_t:
+            // Linux: [u8:0][pad:1..4][u64:4][i32:12][u8:16][pad:17..20][i32:20][i32:24] (28)
+            // Win64: [u8:0][pad:1..8][u64:8][i32:16][u8:20][pad:21..24][i32:24][i32:28] (32)
+            // Literally the first 4 bytes stay put, 4 zeroes parachute in, and bytes 4..28 scoot over!
+            if (src.len == 28 and dst.len >= 32) {
+                @memset(dst[0..32], 0);
+                @memcpy(dst[0..4], src[0..4]);
+                @memcpy(dst[8..32], src[4..28]);
+                out_len.* = 32;
+                return true;
+            }
+        },
+
+        // Group C: The Master Receipt Forger (`SteamAPICallCompleted_t`, ID 703).
+        // When an async call like `JoinLobby` (504) or `CreateLobby` (513) finishes,
+        // Steam hands the game a claim ticket saying "your luggage weighs 20 bytes."
+        // We politely scribble "24 bytes" over it with a Sharpie before the game checks
+        // its suitcase size and throws a tantrum.
         703 => {
             if (src.len == 16 and dst.len >= 16) {
                 const inner_cb = std.mem.readInt(i32, src[8..12], .little);
                 const inner_sz = std.mem.readInt(u32, src[12..16], .little);
-                const adj: u32 = switch (inner_cb) {
-                    143, 1101 => if (inner_sz == 20) 24 else inner_sz,
-                    513 => if (inner_sz == 12) 16 else inner_sz,
-                    else => inner_sz,
-                };
+                const adj = win64CallbackSize(inner_cb, inner_sz);
                 if (adj != inner_sz) {
                     @memcpy(dst[0..16], src[0..16]);
                     std.mem.writeInt(u32, dst[12..16], adj, .little);
@@ -812,8 +972,11 @@ pub fn thunkSteamBGetCallback(pipe: i32, msg: ?*CallbackMsg) callconv(win64_cc) 
     const f = g_host.b_get_callback orelse return false;
     const ok = f(pipe, m);
     if (ok) {
+        // Carrier pigeon has landed from host `steamclient.so`! Inspect its parchment
+        // (up to 512 bytes so even 264-byte Rich Presence invites fit without folding)
+        // and inflate any pack(4) Linux scroll into a plump Win64 pack(8) dossier.
         if (m.pub_param) |ptr| {
-            if (m.cub_param > 0 and m.cub_param <= 256) {
+            if (m.cub_param > 0 and m.cub_param <= g_repack_buf.len) {
                 var new_len: i32 = m.cub_param;
                 if (repackLinuxToWin64Callback(m.i_callback, ptr[0..@intCast(m.cub_param)], &g_repack_buf, &new_len)) {
                     m.pub_param = &g_repack_buf;
@@ -822,10 +985,22 @@ pub fn thunkSteamBGetCallback(pipe: i32, msg: ?*CallbackMsg) callconv(win64_cc) 
             }
         }
         if (traceEnabled()) {
-            std.debug.print("vodka-steam: Steam_BGetCallback(pipe={d}) -> id={d} size={d}\n", .{
+            // Sound the ceremonial foghorn when a Steam Invite or Lobby event arrives!
+            const tag: []const u8 = switch (m.i_callback) {
+                333 => " [INVITE: GameLobbyJoinRequested_t — drop everything, friends await!]",
+                337 => " [INVITE: GameRichPresenceJoinRequested_t — fancy tuxedo invite!]",
+                503 => " [INVITE: LobbyInvite_t — a wild lobby summons you!]",
+                504 => " [LOBBY: LobbyEnter_t — kicking open the saloon doors!]",
+                505 => " [LOBBY: LobbyDataUpdate_t]",
+                506 => " [LOBBY: LobbyChatUpdate_t]",
+                513 => " [LOBBY: LobbyCreated_t — freshly minted multiplayer hangout!]",
+                else => "",
+            };
+            std.debug.print("vodka-steam: Steam_BGetCallback(pipe={d}) -> id={d} size={d}{s}\n", .{
                 pipe,
                 m.i_callback,
                 m.cub_param,
+                tag,
             });
         }
     }
@@ -848,14 +1023,14 @@ pub fn thunkSteamGetAPICallResult(
     if (!ensureLoaded()) return false;
     const f = g_host.get_api_call_result orelse return false;
 
-    const linux_sz: i32 = switch (i_callback_expected) {
-        143, 1101 => if (cub_callback == 24) 20 else cub_callback,
-        513 => if (cub_callback == 16) 12 else cub_callback,
-        else => cub_callback,
-    };
+    // Ask the customs calculator how many bytes Linux `steamclient.so` actually expects.
+    // If Win64 asked for a 24-byte `LobbyEnter_t` (504) or 16-byte `LobbyCreated_t` (513),
+    // we politely request Linux's 20-byte / 12-byte edition into a scratch cauldron, then
+    // transmute it into Win64 gold before handing it back to `steam_api64.dll`.
+    const linux_sz = linuxCallbackSize(i_callback_expected, cub_callback);
 
-    if (linux_sz != cub_callback and out_buf != null and linux_sz > 0 and linux_sz <= 256) {
-        var tmp: [256]u8 = @splat(0);
+    if (linux_sz != cub_callback and out_buf != null and linux_sz > 0 and linux_sz <= 512) {
+        var tmp: [512]u8 = @splat(0);
         const ok = f(pipe, call_handle, &tmp, linux_sz, i_callback_expected, pb_failed);
         if (ok) {
             var new_len: i32 = cub_callback;
@@ -1037,7 +1212,7 @@ test "steam_bridge x86_64 Win64-to-SysV standard and sret8 vtable trampolines" {
 }
 
 test "steam_bridge callback pack(4) to pack(8) repacking" {
-    // LobbyCreated_t (513): pack(4) 12 bytes -> pack(8) 16 bytes
+    // 1. LobbyCreated_t (513): pack(4) 12 bytes -> pack(8) 16 bytes
     var src12: [12]u8 = @splat(0);
     std.mem.writeInt(u32, src12[0..4], 1, .little);
     std.mem.writeInt(u64, src12[4..12], 0x1122_3344_5566_7788, .little);
@@ -1047,4 +1222,68 @@ test "steam_bridge callback pack(4) to pack(8) repacking" {
     try std.testing.expectEqual(@as(i32, 16), new_len);
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, dst16[0..4], .little));
     try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), std.mem.readInt(u64, dst16[8..16], .little));
+    try std.testing.expectEqual(@as(i32, 12), linuxCallbackSize(513, 16));
+
+    // 2. LobbyEnter_t (504 — Steam Invite Join): pack(4) 20 bytes -> pack(8) 24 bytes
+    var le_src: [20]u8 = @splat(0);
+    std.mem.writeInt(u64, le_src[0..8], 0x0186_0000_DEAD_BEEF, .little);
+    std.mem.writeInt(u32, le_src[8..12], 0xFF, .little);
+    le_src[12] = 0;
+    std.mem.writeInt(u32, le_src[16..20], 1, .little); // k_EChatRoomEnterResponseSuccess
+    var le_dst: [24]u8 = @splat(0xCC);
+    try std.testing.expect(repackLinuxToWin64Callback(504, &le_src, &le_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 24), new_len);
+    try std.testing.expectEqual(@as(u64, 0x0186_0000_DEAD_BEEF), std.mem.readInt(u64, le_dst[0..8], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, le_dst[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, le_dst[20..24], .little));
+    try std.testing.expectEqual(@as(i32, 20), linuxCallbackSize(504, 24));
+
+    // 3. LobbyChatUpdate_t (506): pack(4) 28 bytes -> pack(8) 32 bytes
+    var lcu_src: [28]u8 = @splat(0);
+    std.mem.writeInt(u64, lcu_src[0..8], 0x1001, .little);
+    std.mem.writeInt(u64, lcu_src[8..16], 0x2002, .little);
+    std.mem.writeInt(u64, lcu_src[16..24], 0x3003, .little);
+    std.mem.writeInt(u32, lcu_src[24..28], 1, .little); // Entered
+    var lcu_dst: [32]u8 = @splat(0xEE);
+    try std.testing.expect(repackLinuxToWin64Callback(506, &lcu_src, &lcu_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 32), new_len);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, lcu_dst[24..28], .little));
+    try std.testing.expectEqual(@as(i32, 28), linuxCallbackSize(506, 32));
+
+    // 4. LeaderboardScoreUploaded_t (1106): pack(4) 28 bytes -> pack(8) 32 bytes (mid-struct shift)
+    var lb_src: [28]u8 = @splat(0);
+    lb_src[0] = 1; // bSuccess
+    std.mem.writeInt(u64, lb_src[4..12], 0xABCD_EF01_2345_6789, .little);
+    std.mem.writeInt(i32, lb_src[12..16], 42, .little);
+    lb_src[16] = 1; // bScoreChanged
+    std.mem.writeInt(i32, lb_src[20..24], 7, .little);
+    std.mem.writeInt(i32, lb_src[24..28], 12, .little);
+    var lb_dst: [32]u8 = @splat(0x77);
+    try std.testing.expect(repackLinuxToWin64Callback(1106, &lb_src, &lb_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 32), new_len);
+    try std.testing.expectEqual(@as(u8, 1), lb_dst[0]);
+    try std.testing.expectEqual(@as(u64, 0xABCD_EF01_2345_6789), std.mem.readInt(u64, lb_dst[8..16], .little));
+    try std.testing.expectEqual(@as(i32, 42), std.mem.readInt(i32, lb_dst[16..20], .little));
+    try std.testing.expectEqual(@as(i32, 7), std.mem.readInt(i32, lb_dst[24..28], .little));
+    try std.testing.expectEqual(@as(i32, 12), std.mem.readInt(i32, lb_dst[28..32], .little));
+    try std.testing.expectEqual(@as(i32, 28), linuxCallbackSize(1106, 32));
+
+    // 5. SteamAPICallCompleted_t (703): rewrites LobbyEnter_t (504) claim ticket 20 -> 24 bytes
+    var api_src: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, api_src[0..8], 0x9999, .little);
+    std.mem.writeInt(i32, api_src[8..12], 504, .little);
+    std.mem.writeInt(u32, api_src[12..16], 20, .little);
+    var api_dst: [16]u8 = @splat(0);
+    try std.testing.expect(repackLinuxToWin64Callback(703, &api_src, &api_dst, &new_len));
+    try std.testing.expectEqual(@as(u32, 24), std.mem.readInt(u32, api_dst[12..16], .little));
+
+    // 6. P2PSessionConnectFail_t (1203) & LeaderboardFindResult_t (1104): 12 -> 16
+    var p2p_src: [12]u8 = @splat(0);
+    std.mem.writeInt(u64, p2p_src[0..8], 0x7656_1198_0000_0001, .little);
+    p2p_src[8] = 4;
+    var p2p_dst: [16]u8 = @splat(0xFF);
+    try std.testing.expect(repackLinuxToWin64Callback(1203, &p2p_src, &p2p_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 16), new_len);
+    try std.testing.expectEqual(@as(u8, 4), p2p_dst[8]);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, p2p_dst[12..16], .little));
 }

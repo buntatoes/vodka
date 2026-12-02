@@ -25,6 +25,7 @@ fn glTraceEnabled() bool {
     return v[0] != 0 and v[0] != '0';
 }
 
+// Hand-assembled Win64-to-SysV ABI trampolines: because shuffling RCX/RDX/R8/R9 and XMM0..XMM3 across OpenGL entrypoints by hand is how you earn permanent liver damage and spiritual enlightenment.
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;

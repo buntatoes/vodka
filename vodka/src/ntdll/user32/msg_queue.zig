@@ -11,7 +11,8 @@ const u32_types = @import("types.zig");
 
 pub const Msg = u32_types.Msg;
 
-const THREAD_QUEUE_CAP: usize = 256;
+// Per-thread Win32 message rings backed by Linux futexes: if WM_QUIT forgets to kick the futex awake on shutdown, background threads will sit there staring at the wall like stoned mannequins until the heat death of the universe.
+const THREAD_QUEUE_CAP: usize = 1024;
 const MAX_THREAD_QUEUES: usize = 64;
 const WM_QUIT: u32 = 0x0012;
 
@@ -103,12 +104,14 @@ pub fn pushForThread(target_tid: u32, m: Msg) bool {
                 ok = true;
             }
         } else if (getOrAllocQueueLocked(target_tid)) |q| {
-            // Coalesce consecutive WM_MOUSEMOVE (0x0200) or WM_POINTERUPDATE (0x0245) for the same HWND & state.
-            if ((m.message == 0x0200 or m.message == 0x0245) and q.count > 0) {
+            // Coalesce consecutive WM_MOUSEMOVE (0x0200), WM_POINTERUPDATE (0x0245), or WM_SETCURSOR (0x0020)
+            // for the same HWND & wParam/lParam so high-polling mice never flood the message queue.
+            if ((m.message == 0x0200 or m.message == 0x0245 or m.message == 0x0020) and q.count > 0) {
                 const last_idx = (q.tail + THREAD_QUEUE_CAP - 1) % THREAD_QUEUE_CAP;
                 if (q.buf[last_idx].message == m.message and
                     q.buf[last_idx].hwnd == m.hwnd and
-                    q.buf[last_idx].wParam == m.wParam)
+                    q.buf[last_idx].wParam == m.wParam and
+                    (m.message != 0x0020 or q.buf[last_idx].lParam == m.lParam))
                 {
                     q.buf[last_idx] = m;
                     _ = q.wake_seq.fetchAdd(1, .release);
