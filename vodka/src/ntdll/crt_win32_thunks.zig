@@ -13,6 +13,7 @@ const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const syscall = @import("syscall.zig");
+const cpu_topology = @import("cpu_topology.zig");
 const virtual = @import("virtual.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
@@ -532,14 +533,29 @@ fn tryAcquireHandle(h: usize) bool {
 }
 
 pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wait_all: i32, timeout_ms: u32) callconv(win64_cc) u32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.wfmo, os_thunks.profNowNs() -| t0);
     const handles = handles_ptr orelse return WAIT_FAILED;
     if (count == 0 or count > 64) return WAIT_FAILED;
+    if (count == 1) {
+        return os_thunks.thunkWaitForSingleObject(handles[0], timeout_ms);
+    }
+
     var done_mask: u64 = 0;
     const all_mask: u64 = if (count == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(count)) - 1;
-    var waited_ms: u32 = 0;
+    const start_ms: u64 = if (timeout_ms != 0) blk: {
+        var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = clock_gettime(1, &ts);
+        break :blk @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
+    } else 0;
     var stall_logged = false;
 
+    os_thunks.beginMultiWait();
+    defer os_thunks.endMultiWait();
+
     while (true) {
+        const epoch_snap = os_thunks.loadMultiWaitEpoch();
         for (0..count) |i| {
             const bit = @as(u64, 1) << @intCast(i);
             if ((done_mask & bit) != 0) continue;
@@ -549,16 +565,25 @@ pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wai
             }
         }
         if (wait_all != 0 and done_mask == all_mask) return WAIT_OBJECT_0;
-        if (timeout_ms != INFINITE and waited_ms >= timeout_ms) return WAIT_TIMEOUT;
-        if (timeout_ms == INFINITE and !stall_logged and waited_ms >= 3000 and os_thunks.traceShutdownEnabled() and (os_thunks.isShuttingDown() or os_thunks.isMainThread())) {
+        if (timeout_ms == 0) return WAIT_TIMEOUT;
+
+        var ts_now: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = clock_gettime(1, &ts_now);
+        const now_ms: u64 = @as(u64, @intCast(@max(ts_now.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts_now.tv_nsec, 0))) / 1_000_000;
+        const elapsed_ms = now_ms -| start_ms;
+
+        if (timeout_ms != INFINITE and elapsed_ms >= timeout_ms) return WAIT_TIMEOUT;
+        if (timeout_ms == INFINITE and !stall_logged and elapsed_ms >= 3000 and os_thunks.traceShutdownEnabled() and (os_thunks.isShuttingDown() or os_thunks.isMainThread())) {
             stall_logged = true;
             std.debug.print("vodka-wait-multi: >3s count={d} wait_all={d} h0=0x{x} tid={d} ret=0x{x}\n", .{
                 count, wait_all, handles[0], os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
             });
         }
-        const step = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
-        _ = nanosleep(&step, null);
-        waited_ms +|= 1;
+        const rem_ms: u32 = if (timeout_ms == INFINITE)
+            100 // bounded wakeup for external process handles or shutdown tracing
+        else
+            @intCast(@min(timeout_ms - elapsed_ms, 100));
+        os_thunks.waitMultiEpoch(epoch_snap, rem_ms);
     }
 }
 
@@ -864,7 +889,7 @@ pub fn thunkMsiConfigureProductExW(_: ?[*:0]const u16, _: i32, _: i32, _: ?[*:0]
     return 0; // ERROR_SUCCESS
 }
 
-pub fn thunkVodkaGetDosFileName(unix_path: ?[*:0]const u8) callconv(.c) ?[*:0]u16 {
+pub fn thunkVodkaGetDosFileName(unix_path: ?[*:0]const u8) callconv(win64_cc) ?[*:0]u16 {
     const up = unix_path orelse return null;
     const allocator = std.heap.c_allocator;
     const win_utf8 = path_mod.posixToWin32Alloc(allocator, std.mem.span(up), null) catch return null;
@@ -1392,6 +1417,14 @@ pub fn thunkNtQuerySystemInformation(
     if (info_class == 0) { // SystemBasicInformation
         if (ret_len) |rl| rl.* = @sizeOf(SystemBasicInformation);
         if (buf == null or buf_len < @sizeOf(SystemBasicInformation)) return STATUS_INVALID_PARAMETER;
+        const topo = cpu_topology.getHostTopology();
+        const ncpu_u32: u32 = if (topo.logical_count > 0) @min(topo.logical_count, 255) else 4;
+        const aff_mask: usize = if (topo.all_online_mask != 0)
+            @truncate(topo.all_online_mask)
+        else if (ncpu_u32 >= 64)
+            std.math.maxInt(usize)
+        else
+            (@as(usize, 1) << @intCast(ncpu_u32)) - 1;
         const out: *SystemBasicInformation = @ptrCast(@alignCast(buf.?));
         out.* = .{
             .reserved = 0,
@@ -1403,8 +1436,8 @@ pub fn thunkNtQuerySystemInformation(
             .allocation_granularity = 65536,
             .minimum_user_mode_address = 0x10000,
             .maximum_user_mode_address = 0x00007FFFFFFEFFFF,
-            .active_processors_affinity_mask = 0xF,
-            .number_of_processors = 4,
+            .active_processors_affinity_mask = aff_mask,
+            .number_of_processors = @intCast(ncpu_u32),
         };
         return STATUS_SUCCESS;
     }
@@ -1432,6 +1465,9 @@ pub fn thunkRtlQueryPerformanceFrequency(freq: ?*i64) callconv(win64_cc) u8 {
 }
 
 pub fn thunkQueryPerformanceCounter(counter: ?*i64) callconv(win64_cc) i32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.qpc, os_thunks.profNowNs() -| t0);
     const c = counter orelse return 0;
     _ = syscall.ntQueryPerformanceCounter(c, null);
     return 1;
@@ -1675,4 +1711,41 @@ test "crt_win32_thunks resolves UCRT startup, semaphore, and named event symbols
     try std.testing.expectEqual(@as(i32, 0), prev);
     var hs = [_]usize{sem};
     try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForMultipleObjects(1, &hs, 0, 100));
+}
+
+fn testSignalSecondEventWorker(param: u64) callconv(win64_cc) usize {
+    const h: usize = @intCast(param);
+    os_thunks.thunkSleep(5);
+    _ = os_thunks.thunkSetEvent(h);
+    os_thunks.exitCurrentThread(0);
+}
+
+test "WaitForMultipleObjects futex wakeup and NtQuerySystemInformation host CPU topology" {
+    const ev0 = os_thunks.thunkCreateEventA(null, 0, 0, null);
+    const ev1 = os_thunks.thunkCreateEventA(null, 0, 0, null);
+    try std.testing.expect(ev0 != 0 and ev1 != 0);
+    defer _ = os_thunks.thunkCloseHandle(ev0);
+    defer _ = os_thunks.thunkCloseHandle(ev1);
+
+    // Cross-thread wait_all=0 wakeup on handle index 1
+    const th = os_thunks.thunkCreateThread(null, 0, @intFromPtr(&testSignalSecondEventWorker), ev1, 0, null);
+    try std.testing.expect(th != 0);
+    defer _ = os_thunks.thunkCloseHandle(th);
+    var hs = [_]usize{ ev0, ev1 };
+    try std.testing.expectEqual(WAIT_OBJECT_0 + 1, thunkWaitForMultipleObjects(2, &hs, 0, 3000));
+    try std.testing.expectEqual(WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(th, 3000));
+
+    // wait_all=1 when both handles are signaled
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkSetEvent(ev0));
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkSetEvent(ev1));
+    try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForMultipleObjects(2, &hs, 1, 1000));
+
+    // NtQuerySystemInformation(SystemBasicInformation) must reflect host logical CPU topology
+    var sbi: SystemBasicInformation = std.mem.zeroes(SystemBasicInformation);
+    var ret_len: u32 = 0;
+    try std.testing.expectEqual(STATUS_SUCCESS, thunkNtQuerySystemInformation(0, &sbi, @sizeOf(SystemBasicInformation), &ret_len));
+    const topo = cpu_topology.getHostTopology();
+    const expected_cpus: u8 = @intCast(if (topo.logical_count > 0) @min(topo.logical_count, 255) else 4);
+    try std.testing.expectEqual(expected_cpus, sbi.number_of_processors);
+    try std.testing.expect(sbi.active_processors_affinity_mask != 0);
 }

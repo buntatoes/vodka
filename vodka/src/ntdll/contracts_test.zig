@@ -1124,3 +1124,162 @@ test "contract: WASAPI ring buffer preserves continuous PCM waveform, honors vol
     try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetCurrentPadding(ac_raw.?, &pad));
     try std.testing.expectEqual(@as(u32, 0), pad);
 }
+
+test "contract: SEH RtlUnwind STATUS_LONGJUMP, KERNEL32 LockFile/WriteProcessMemory, and ws2_32 ordinals" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+
+    // 1. Both ntdll.dll!RtlUnwind and KERNEL32.dll!RtlUnwind resolve to the x86_64 naked entry.
+    const nt_unwind = dll_dispatch.resolveDllExport("ntdll.dll", "RtlUnwind") orelse return error.TestUnexpectedResult;
+    const k32_unwind = dll_dispatch.resolveDllExport("KERNEL32.dll", "RtlUnwind") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(nt_unwind, k32_unwind);
+    if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .x86_64) {
+        try std.testing.expectEqual(@intFromPtr(&seh.thunkRtlUnwindEntry), nt_unwind);
+        var cap_addr: usize = dll_dispatch.resolveDllExport("ntdll.dll", "RtlCaptureContext") orelse return error.TestUnexpectedResult;
+        const capture: *const fn (*seh.Context64) callconv(win64_cc) void =
+            @ptrFromInt(@as(*const volatile usize, &cap_addr).*);
+        var unw_addr: usize = nt_unwind;
+        const rtl_unwind: *const fn (usize, usize, ?*seh.ExceptionRecord, usize) callconv(win64_cc) void =
+            @ptrFromInt(@as(*const volatile usize, &unw_addr).*);
+
+        var ctx = seh.Context64{};
+        var jumped = std.atomic.Value(bool).init(false);
+        capture(&ctx);
+        if (!jumped.swap(true, .acq_rel)) {
+            var jb = seh.JumpBuffer64{
+                .Frame = ctx.Rsp,
+                .Rbx = ctx.Rbx,
+                .Rsp = ctx.Rsp,
+                .Rbp = ctx.Rbp,
+                .Rsi = ctx.Rsi,
+                .Rdi = ctx.Rdi,
+                .R12 = ctx.R12,
+                .R13 = ctx.R13,
+                .R14 = ctx.R14,
+                .R15 = ctx.R15,
+                .Rip = ctx.Rip,
+                .MxCsr = ctx.MxCsr,
+            };
+            @memcpy(&jb.Xmm6_15, ctx.FltSave[0x100..0x1A0]);
+            var rec = seh.ExceptionRecord{
+                .ExceptionCode = seh.STATUS_LONGJUMP,
+                .NumberParameters = 1,
+            };
+            rec.ExceptionInformation[0] = @intFromPtr(&jb);
+            rtl_unwind(jb.Frame, jb.Rip, &rec, 7);
+            unreachable;
+        }
+        try std.testing.expect(jumped.load(.acquire));
+    }
+
+    // 2. KERNEL32.dll LockFile/UnlockFile and WriteProcessMemory/ReadProcessMemory roundtrip.
+    const lock_addr = dll_dispatch.resolveDllExport("KERNEL32.dll", "LockFile") orelse return error.TestUnexpectedResult;
+    const unlock_addr = dll_dispatch.resolveDllExport("KERNEL32.dll", "UnlockFile") orelse return error.TestUnexpectedResult;
+    const wpm_addr = dll_dispatch.resolveDllExport("KERNEL32.dll", "WriteProcessMemory") orelse return error.TestUnexpectedResult;
+    const rpm_addr = dll_dispatch.resolveDllExport("KERNEL32.dll", "ReadProcessMemory") orelse return error.TestUnexpectedResult;
+    const LockFn = *const fn (usize, u32, u32, u32, u32) callconv(win64_cc) i32;
+    const WpmFn = *const fn (usize, ?*anyopaque, ?[*]const u8, usize, ?*usize) callconv(win64_cc) i32;
+    const RpmFn = *const fn (usize, ?*const anyopaque, ?[*]u8, usize, ?*usize) callconv(win64_cc) i32;
+    try std.testing.expectEqual(@as(i32, 1), @as(LockFn, @ptrFromInt(lock_addr))(0x100, 0, 0, 64, 0));
+    try std.testing.expectEqual(@as(i32, 1), @as(LockFn, @ptrFromInt(unlock_addr))(0x100, 0, 0, 64, 0));
+
+    var src = [_]u8{ 0x50, 0x49, 0x53, 0x43, 0x4F, 0x21 };
+    var mid = [_]u8{ 0, 0, 0, 0, 0, 0 };
+    var dst = [_]u8{ 0, 0, 0, 0, 0, 0 };
+    var written: usize = 0;
+    var read_n: usize = 0;
+    try std.testing.expectEqual(@as(i32, 1), @as(WpmFn, @ptrFromInt(wpm_addr))(os_thunks.INVALID_HANDLE_VALUE, &mid, &src, src.len, &written));
+    try std.testing.expectEqual(src.len, written);
+    try std.testing.expectEqual(@as(i32, 1), @as(RpmFn, @ptrFromInt(rpm_addr))(os_thunks.INVALID_HANDLE_VALUE, &mid, &dst, dst.len, &read_n));
+    try std.testing.expectEqual(src.len, read_n);
+    try std.testing.expectEqualSlices(u8, &src, &dst);
+
+    // 3. Canonical ws2_32.dll ordinal dispatch stays pinned to Windows Winsock2 ABI.
+    const ord10 = dll_dispatch.resolveDllOrdinal("ws2_32.dll", 10, 0) orelse return error.TestUnexpectedResult;
+    const ord11 = dll_dispatch.resolveDllOrdinal("ws2_32.dll", 11, 0) orelse return error.TestUnexpectedResult;
+    const ord12 = dll_dispatch.resolveDllOrdinal("ws2_32.dll", 12, 0) orelse return error.TestUnexpectedResult;
+    const ord16 = dll_dispatch.resolveDllOrdinal("ws2_32.dll", 16, 0) orelse return error.TestUnexpectedResult;
+    const ord19 = dll_dispatch.resolveDllOrdinal("ws2_32.dll", 19, 0) orelse return error.TestUnexpectedResult;
+    const ord23 = dll_dispatch.resolveDllOrdinal("ws2_32.dll", 23, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(dll_dispatch.resolveDllExport("ws2_32.dll", "ioctlsocket").?, ord10);
+    try std.testing.expectEqual(dll_dispatch.resolveDllExport("ws2_32.dll", "inet_addr").?, ord11);
+    try std.testing.expectEqual(dll_dispatch.resolveDllExport("ws2_32.dll", "inet_ntoa").?, ord12);
+    try std.testing.expectEqual(dll_dispatch.resolveDllExport("ws2_32.dll", "recv").?, ord16);
+    try std.testing.expectEqual(dll_dispatch.resolveDllExport("ws2_32.dll", "send").?, ord19);
+    try std.testing.expectEqual(dll_dispatch.resolveDllExport("ws2_32.dll", "socket").?, ord23);
+    try std.testing.expect(ord10 != ord11 and ord11 != ord12);
+}
+
+const GcMultiThreadArg = struct {
+    ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    canary: u64,
+    slot_addr: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
+noinline fn gcMultiThreadDeepSpin(arg: *GcMultiThreadArg) void {
+    var frame_pad: [16 * 1024]u8 = undefined;
+    @memset(frame_pad[0..64], 0x5A);
+    var local_canary: u64 = arg.canary;
+    std.mem.doNotOptimizeAway(&frame_pad);
+    std.mem.doNotOptimizeAway(&local_canary);
+    arg.slot_addr.store(@intFromPtr(&local_canary), .release);
+    arg.ready.store(true, .release);
+    while (!arg.stop.load(.acquire)) {
+        os_thunks.thunkSleep(1);
+    }
+    std.mem.doNotOptimizeAway(local_canary);
+}
+
+fn gcMultiThreadProc(param: ?*anyopaque) callconv(if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c) u32 {
+    const arg: *GcMultiThreadArg = @ptrCast(@alignCast(param.?));
+    gcMultiThreadDeepSpin(arg);
+    return 0;
+}
+
+test "contract: CREATE_SUSPENDED + multi-thread SuspendThread/GetThreadContext/ResumeThread GC root visibility" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return;
+    const CREATE_SUSPENDED: u32 = 0x4;
+
+    var args = [_]GcMultiThreadArg{
+        .{ .canary = 0xCAFE_BABE_1111_0001 },
+        .{ .canary = 0xCAFE_BABE_2222_0002 },
+    };
+    var handles: [2]usize = .{ 0, 0 };
+
+    for (&args, 0..) |*a, i| {
+        var tid: u32 = 0;
+        const h = os_thunks.thunkCreateThread(null, 0, @intFromPtr(&gcMultiThreadProc), @intFromPtr(a), CREATE_SUSPENDED, &tid);
+        try std.testing.expect(h != 0 and tid != 0);
+        handles[i] = h;
+    }
+    // Threads created with CREATE_SUSPENDED must not enter their start routine until ResumeThread.
+    os_thunks.thunkSleep(5);
+    for (&args) |*a| try std.testing.expect(!a.ready.load(.acquire));
+
+    for (handles) |h| {
+        try std.testing.expectEqual(@as(u32, 1), win32_base_thunks.thunkResumeThread(h));
+    }
+    for (&args) |*a| {
+        var tries: usize = 0;
+        while (!a.ready.load(.acquire) and tries < 200) : (tries += 1) os_thunks.thunkSleep(1);
+        try std.testing.expect(a.ready.load(.acquire));
+    }
+
+    // Suspend both threads, verify GetThreadContext exposes live deep-stack Rsp covering each canary, then resume.
+    for (handles, 0..) |h, i| {
+        try std.testing.expectEqual(@as(u32, 0), win32_base_thunks.thunkSuspendThread(h));
+        var ctx = seh.Context64{};
+        try std.testing.expectEqual(@as(i32, 1), win32_base_thunks.thunkGetThreadContext(h, &ctx));
+        const stack_top = os_thunks.getThreadStackTop(h) orelse return error.TestUnexpectedResult;
+        const slot = args[i].slot_addr.load(.acquire);
+        try std.testing.expect(ctx.Rsp != 0 and ctx.Rsp <= slot and slot < stack_top);
+        try std.testing.expectEqual(args[i].canary, @as(*const u64, @ptrFromInt(slot)).*);
+        try std.testing.expectEqual(@as(u32, 1), win32_base_thunks.thunkResumeThread(h));
+    }
+
+    for (&args) |*a| a.stop.store(true, .release);
+    for (handles) |h| {
+        try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(h, 2000));
+        try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(h));
+    }
+}

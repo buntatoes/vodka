@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const dll_domain = @import("dll_domain.zig");
 const path_mod = @import("path.zig");
 const os_thunks = @import("os_thunks.zig");
+const teb = @import("teb.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
@@ -755,7 +756,8 @@ const TpCleanupGroup = struct {
 };
 
 fn tpWorkerMain(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
-    _ = os_thunks.splitCurrentThreadGuardPage();
+    var thread_teb: teb.Teb64 = .{};
+    os_thunks.initWorkerThreadTeb(&thread_teb);
     const pool: *TpPool = @ptrCast(@alignCast(raw_arg.?));
     var dummy_instance: usize = 0;
     while (true) {
@@ -874,7 +876,8 @@ const TimerThreadArgs = struct {
 };
 
 fn tpTimerThreadMain(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
-    _ = os_thunks.splitCurrentThreadGuardPage();
+    var thread_teb: teb.Teb64 = .{};
+    os_thunks.initWorkerThreadTeb(&thread_teb);
     const args: *TimerThreadArgs = @ptrCast(@alignCast(raw_arg.?));
     const t = args.timer;
     const gen = args.gen;
@@ -1030,7 +1033,8 @@ const WaitThreadArgs = struct {
 };
 
 fn tpWaitThreadMain(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
-    _ = os_thunks.splitCurrentThreadGuardPage();
+    var thread_teb: teb.Teb64 = .{};
+    os_thunks.initWorkerThreadTeb(&thread_teb);
     const args: *WaitThreadArgs = @ptrCast(@alignCast(raw_arg.?));
     const w = args.wait_obj;
     const h = args.handle;

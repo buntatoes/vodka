@@ -154,6 +154,9 @@ pub fn thunkTryAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) u8 
 }
 
 pub fn thunkAcquireSRWLockExclusive(lock: ?*anyopaque) callconv(win64_cc) void {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.acq_srw, os_thunks.profNowNs() -| t0);
     const l = lock orelse return;
     const w = srwWord(l);
     var start_ms: u64 = 0;
@@ -295,6 +298,9 @@ pub fn thunkTryEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc)
 }
 
 pub fn thunkEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) void {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.enter_cs, os_thunks.profNowNs() -| t0);
     const c = cs orelse return;
     const tid: u64 = os_thunks.thunkGetCurrentThreadId();
     const cur = c.lock_count.load(.acquire);
@@ -382,6 +388,9 @@ fn nowMsMonotonic() u64 {
 }
 
 pub fn thunkSleepConditionVariableCS(cv: ?*anyopaque, cs: ?*WinCriticalSection, timeout_ms: u32) callconv(win64_cc) i32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.sleep_cv, os_thunks.profNowNs() -| t0);
     const c = cv orelse return 0;
     const lock = cs orelse return 0;
     const seq = cvSeq(c);
@@ -516,6 +525,9 @@ fn memBytesEqual(a: [*]const u8, b: [*]const u8, sz: usize) bool {
 }
 
 pub fn thunkWaitOnAddress(addr: ?*const anyopaque, cmp: ?*const anyopaque, size: usize, timeout_ms: u32) callconv(win64_cc) i32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.woa, os_thunks.profNowNs() -| t0);
     const a = addr orelse return 0;
     const c = cmp orelse return 0;
     if (size != 1 and size != 2 and size != 4 and size != 8) return 0;
@@ -561,6 +573,9 @@ pub fn thunkWakeByAddressAll(addr: ?*const anyopaque) callconv(win64_cc) void {
 }
 
 pub fn thunkSwitchToThread() callconv(win64_cc) i32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.switch_thread, os_thunks.profNowNs() -| t0);
     _ = sched_yield();
     return 1;
 }
@@ -619,6 +634,7 @@ pub fn thunkTlsFree(idx: u32) callconv(win64_cc) i32 {
 }
 
 pub fn thunkTlsGetValue(idx: u32) callconv(win64_cc) ?*anyopaque {
+    if (os_thunks.profEnabled()) os_thunks.profRecord(.tls_get, 0);
     if (idx >= MAX_TLS_SLOTS) return null;
     os_thunks.thunkSetLastError(0);
     return tl_tls_values[idx];

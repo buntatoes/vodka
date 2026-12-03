@@ -11,6 +11,7 @@ const loader = @import("loader.zig");
 const gui_thunks = @import("gui_thunks.zig");
 const os_thunks = @import("os_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
+const cpu_topology = @import("cpu_topology.zig");
 const seh = @import("seh.zig");
 const pe = @import("pe.zig");
 const wow64 = @import("wow64.zig");
@@ -143,12 +144,15 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
         .environment_size = env_w.len * @sizeOf(u16),
     };
 
+    const host_topo = cpu_topology.getHostTopology();
+    const host_ncpu: u32 = if (host_topo.logical_count > 0) host_topo.logical_count else 4;
     var fast_peb_lock = teb.RtlCriticalSection64{};
     var peb_inst = teb.Peb64{
         .ldr = @intFromPtr(&ldr_data),
         .process_parameters = @intFromPtr(&proc_params),
         .process_heap = 0x1000,
         .fast_peb_lock = @intFromPtr(&fast_peb_lock),
+        .number_of_processors = host_ncpu,
     };
     crt_win32_thunks.setCurrentPeb(@intFromPtr(&peb_inst));
     crt_win32_thunks.setImageBaseLookup(loader.ModuleLoader.findLoadedImageBase);

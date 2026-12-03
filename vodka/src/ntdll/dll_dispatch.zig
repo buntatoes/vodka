@@ -134,8 +134,9 @@ pub fn resolveDllOrdinal(dll_name: []const u8, ordinal: u16, fallback_stub: usiz
             7 => @intFromPtr(&net_input_thunks.thunkGetsockopt),
             8 => @intFromPtr(&net_input_thunks.thunkHtonl),
             9 => @intFromPtr(&net_input_thunks.thunkHtons),
-            10 => @intFromPtr(&net_input_thunks.thunkInetAddr),
-            12 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            10 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            11 => @intFromPtr(&net_input_thunks.thunkInetAddr),
+            12 => @intFromPtr(&win32_user_io_thunks.thunkInetNtoa),
             13 => @intFromPtr(&net_input_thunks.thunkListen),
             14 => @intFromPtr(&net_input_thunks.thunkHtonl),
             15 => @intFromPtr(&net_input_thunks.thunkHtons),
@@ -194,6 +195,10 @@ test "dll_dispatch enforces strict per-DLL boundaries and rejects third-party DL
 
     // 2. Cross-DLL isolation: symbols only resolve on their owning Windows DLL domain.
     try std.testing.expect(resolveDllExport("kernel32.dll", "VirtualAlloc") != null);
+    // 2b. Canonical ws2_32.dll ordinals (10=ioctlsocket, 11=inet_addr, 12=inet_ntoa).
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&net_input_thunks.thunkIoctlsocket)), resolveDllOrdinal("ws2_32.dll", 10, 0));
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&net_input_thunks.thunkInetAddr)), resolveDllOrdinal("ws2_32.dll", 11, 0));
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&win32_user_io_thunks.thunkInetNtoa)), resolveDllOrdinal("ws2_32.dll", 12, 0));
     try std.testing.expect(resolveDllExport("kernel32.dll", "CreateWindowExW") == null);
     try std.testing.expect(resolveDllExport("kernel32.dll", "malloc") == null);
     try std.testing.expect(resolveDllExport("kernel32.dll", "wglCreateContext") == null);

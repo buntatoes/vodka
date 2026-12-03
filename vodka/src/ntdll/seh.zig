@@ -71,6 +71,34 @@ pub const ExceptionRecord = extern struct {
     ExceptionInformation: [15]usize = @splat(0),
 };
 
+/// Exact Microsoft Windows x64 _JUMP_BUFFER layout (256 bytes, passed via
+/// ExceptionInformation[0] for STATUS_LONGJUMP).
+pub const JumpBuffer64 = extern struct {
+    Frame: u64 = 0, // 0x00
+    Rbx: u64 = 0, // 0x08
+    Rsp: u64 = 0, // 0x10
+    Rbp: u64 = 0, // 0x18
+    Rsi: u64 = 0, // 0x20
+    Rdi: u64 = 0, // 0x28
+    R12: u64 = 0, // 0x30
+    R13: u64 = 0, // 0x38
+    R14: u64 = 0, // 0x40
+    R15: u64 = 0, // 0x48
+    Rip: u64 = 0, // 0x50
+    MxCsr: u32 = 0x1F80, // 0x58
+    FpCsr: u16 = 0x027F, // 0x5C
+    Spare: u16 = 0, // 0x5E
+    Xmm6_15: [10 * 16]u8 = @splat(0), // 0x60 .. 0x100
+};
+
+comptime {
+    if (@offsetOf(JumpBuffer64, "Frame") != 0x00) @compileError("JumpBuffer64.Frame offset mismatch");
+    if (@offsetOf(JumpBuffer64, "Rip") != 0x50) @compileError("JumpBuffer64.Rip offset mismatch");
+    if (@offsetOf(JumpBuffer64, "MxCsr") != 0x58) @compileError("JumpBuffer64.MxCsr offset mismatch");
+    if (@offsetOf(JumpBuffer64, "Xmm6_15") != 0x60) @compileError("JumpBuffer64.Xmm6_15 offset mismatch");
+    if (@sizeOf(JumpBuffer64) != 0x100) @compileError("JumpBuffer64 size mismatch");
+}
+
 /// Exact Microsoft x64 CONTEXT structure layout (1232 bytes, 16-byte aligned).
 pub const Context64 = extern struct {
     P1Home: u64 = 0, // 0x00
@@ -656,7 +684,21 @@ pub fn thunkRtlRestoreContext(ctx_opt: ?*Context64, exc_opt: ?*ExceptionRecord) 
     const ctx = ctx_opt orelse return;
     tls_active_exc_ctx = null;
     if (exc_opt) |er| {
-        if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
+        if (er.ExceptionCode == STATUS_LONGJUMP and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
+            const jb: *const JumpBuffer64 = @ptrFromInt(er.ExceptionInformation[0]);
+            ctx.Rbx = jb.Rbx;
+            ctx.Rsp = jb.Rsp;
+            ctx.Rbp = jb.Rbp;
+            ctx.Rsi = jb.Rsi;
+            ctx.Rdi = jb.Rdi;
+            ctx.R12 = jb.R12;
+            ctx.R13 = jb.R13;
+            ctx.R14 = jb.R14;
+            ctx.R15 = jb.R15;
+            ctx.Rip = jb.Rip;
+            ctx.MxCsr = jb.MxCsr;
+            @memcpy(ctx.FltSave[0x100..0x1A0], &jb.Xmm6_15);
+        } else if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
             const ConsolidateFn = *const fn (*ExceptionRecord) callconv(win64_cc) u64;
             const cb: ConsolidateFn = @ptrFromInt(er.ExceptionInformation[0]);
             const next_rip = cb(er);
@@ -811,6 +853,7 @@ export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context
                     continue;
                 }
             }
+            if (args.target_frame != 0 and cur_ctx.Rsp >= args.target_frame) break;
             const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(cur_ctx.Rsp)));
             cur_ctx.Rip = ret_ptr.*;
             cur_ctx.Rsp +%= 8;
@@ -831,6 +874,7 @@ export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context
             null,
         );
 
+        if (args.target_frame != 0 and establisher > args.target_frame) break;
         const is_target = args.target_frame != 0 and establisher == args.target_frame;
         if (is_target) {
             rec.ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
@@ -957,17 +1001,105 @@ pub fn thunkRtlUnwindExEntry() callconv(.naked) void {
     }
 }
 
+/// Real x86_64 Windows RtlUnwind (4-arg Win64 naked entry capturing exact caller registers).
+/// Delegates directly to vodkaRtlUnwindExImpl with ctx_rec=null and history_table=null.
+pub fn thunkRtlUnwindEntry() callconv(.naked) void {
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile (
+            \\ subq $0x538, %%rsp
+            \\ movq %%rcx, 0x00(%%rsp)
+            \\ movq %%rdx, 0x08(%%rsp)
+            \\ movq %%r8,  0x10(%%rsp)
+            \\ movq %%r9,  0x18(%%rsp)
+            \\ movq $0,    0x20(%%rsp)
+            \\ movq $0,    0x28(%%rsp)
+            \\ movq %%rax, 0xA8(%%rsp)
+            \\ movq %%rcx, 0xB0(%%rsp)
+            \\ movq %%rdx, 0xB8(%%rsp)
+            \\ movq %%rbx, 0xC0(%%rsp)
+            \\ leaq 0x540(%%rsp), %%rax
+            \\ movq %%rax, 0xC8(%%rsp)
+            \\ movq %%rbp, 0xD0(%%rsp)
+            \\ movq %%rsi, 0xD8(%%rsp)
+            \\ movq %%rdi, 0xE0(%%rsp)
+            \\ movq %%r8,  0xE8(%%rsp)
+            \\ movq %%r9,  0xF0(%%rsp)
+            \\ movq %%r10, 0xF8(%%rsp)
+            \\ movq %%r11, 0x100(%%rsp)
+            \\ movq %%r12, 0x108(%%rsp)
+            \\ movq %%r13, 0x110(%%rsp)
+            \\ movq %%r14, 0x118(%%rsp)
+            \\ movq %%r15, 0x120(%%rsp)
+            \\ movq 0x538(%%rsp), %%rax
+            \\ movq %%rax, 0x128(%%rsp)
+            \\ pushfq
+            \\ popq %%rax
+            \\ movl %%eax, 0x74(%%rsp)
+            \\ movl $0x0010000F, 0x60(%%rsp)
+            \\ movups %%xmm0,  0x1D0(%%rsp)
+            \\ movups %%xmm1,  0x1E0(%%rsp)
+            \\ movups %%xmm2,  0x1F0(%%rsp)
+            \\ movups %%xmm3,  0x200(%%rsp)
+            \\ movups %%xmm4,  0x210(%%rsp)
+            \\ movups %%xmm5,  0x220(%%rsp)
+            \\ movups %%xmm6,  0x230(%%rsp)
+            \\ movups %%xmm7,  0x240(%%rsp)
+            \\ movups %%xmm8,  0x250(%%rsp)
+            \\ movups %%xmm9,  0x260(%%rsp)
+            \\ movups %%xmm10, 0x270(%%rsp)
+            \\ movups %%xmm11, 0x280(%%rsp)
+            \\ movups %%xmm12, 0x290(%%rsp)
+            \\ movups %%xmm13, 0x2A0(%%rsp)
+            \\ movups %%xmm14, 0x2B0(%%rsp)
+            \\ movups %%xmm15, 0x2C0(%%rsp)
+            \\ movq %%rsp, %%rdi
+            \\ leaq 0x30(%%rsp), %%rsi
+            \\ call vodkaRtlUnwindExImpl@PLT
+            \\ movq 0xC0(%%rsp), %%rbx
+            \\ movq 0xD0(%%rsp), %%rbp
+            \\ movq 0xD8(%%rsp), %%rsi
+            \\ movq 0xE0(%%rsp), %%rdi
+            \\ movq 0x108(%%rsp), %%r12
+            \\ movq 0x110(%%rsp), %%r13
+            \\ movq 0x118(%%rsp), %%r14
+            \\ movq 0x120(%%rsp), %%r15
+            \\ movups 0x230(%%rsp), %%xmm6
+            \\ movups 0x240(%%rsp), %%xmm7
+            \\ movups 0x250(%%rsp), %%xmm8
+            \\ movups 0x260(%%rsp), %%xmm9
+            \\ movups 0x270(%%rsp), %%xmm10
+            \\ movups 0x280(%%rsp), %%xmm11
+            \\ movups 0x290(%%rsp), %%xmm12
+            \\ movups 0x2A0(%%rsp), %%xmm13
+            \\ movups 0x2B0(%%rsp), %%xmm14
+            \\ movups 0x2C0(%%rsp), %%xmm15
+            \\ addq $0x538, %%rsp
+            \\ ret
+        );
+    } else {
+        unreachable;
+    }
+}
+
 pub fn thunkRtlUnwind(
     target_frame: usize,
     target_ip: usize,
     exc_rec: ?*ExceptionRecord,
     return_value: usize,
 ) callconv(win64_cc) void {
-    var ctx = Context64{};
     if (builtin.cpu.arch == .x86_64) {
-        const unwind_ex: *const fn (u64, u64, ?*ExceptionRecord, u64, ?*Context64, ?*anyopaque) callconv(win64_cc) void =
-            @ptrCast(&thunkRtlUnwindExEntry);
-        unwind_ex(target_frame, target_ip, exc_rec, return_value, &ctx, null);
+        var ctx = Context64{};
+        const args = UnwindExArgs{
+            .target_frame = target_frame,
+            .target_ip = target_ip,
+            .exc_rec = exc_rec,
+            .return_value = return_value,
+            .ctx_rec = null,
+            .history_table = null,
+        };
+        ctx.Rip = @returnAddress();
+        ctx.Rsp = @frameAddress();
+        vodkaRtlUnwindExImpl(&args, &ctx);
     }
 }
 
@@ -1314,6 +1446,11 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         });
         dumpMapsNear(fa);
         dumpMapsNear(ctx.Rip);
+        if (ctx.Rsp >= 0x10000 and (ctx.Rsp & 7) == 0) {
+            const sp: [*]const u64 = @ptrFromInt(ctx.Rsp);
+            std.debug.print("  stack: [0]=0x{x} [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ sp[0], sp[1], sp[2], sp[3] });
+            if (sp[0] >= 0x10000) dumpMapsNear(sp[0]);
+        }
     }
     var dfl = SigAction{ .sa_sigaction = null, .sa_flags = 0 };
     _ = sigaction(sig, &dfl, null);
@@ -1348,6 +1485,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
 pub fn resolveSehThunk(func_name: []const u8) ?usize {
     const raise_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRaiseExceptionEntry) else @intFromPtr(&thunkRaiseException);
     const unwind_ex_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRtlUnwindExEntry) else @intFromPtr(&thunkRtlUnwind);
+    const unwind_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRtlUnwindEntry) else @intFromPtr(&thunkRtlUnwind);
     const capture_addr = if (builtin.cpu.arch == .x86_64) @intFromPtr(&thunkRtlCaptureContextEntry) else @intFromPtr(&thunkRtlRestoreContext);
     const map = .{
         .{ "RtlAddVectoredExceptionHandler", @intFromPtr(&thunkAddVectoredExceptionHandler) },
@@ -1361,7 +1499,7 @@ pub fn resolveSehThunk(func_name: []const u8) ?usize {
         .{ "RtlCaptureContext", capture_addr },
         .{ "RtlRestoreContext", @intFromPtr(&thunkRtlRestoreContext) },
         .{ "RtlUnwindEx", unwind_ex_addr },
-        .{ "RtlUnwind", @intFromPtr(&thunkRtlUnwind) },
+        .{ "RtlUnwind", unwind_addr },
         .{ "RaiseException", raise_addr },
     };
     inline for (map) |entry| {
@@ -1448,7 +1586,9 @@ test "SEH STATUS_UNWIND_CONSOLIDATE invokes callback and resumes at continuation
     try std.testing.expectEqual(@as(u32, 0x80000029), STATUS_UNWIND_CONSOLIDATE);
 
     if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
-        const capture: *const fn (*Context64) callconv(win64_cc) void = @ptrCast(&thunkRtlCaptureContextEntry);
+        var capture_addr: usize = @intFromPtr(&thunkRtlCaptureContextEntry);
+        const capture: *const fn (*Context64) callconv(win64_cc) void =
+            @ptrFromInt(@as(*const volatile usize, &capture_addr).*);
         var ctx = Context64{};
         g_test_consolidate_called.store(false, .release);
         g_test_consolidate_target_rip = 0;
@@ -1465,5 +1605,45 @@ test "SEH STATUS_UNWIND_CONSOLIDATE invokes callback and resumes at continuation
             unreachable;
         }
         try std.testing.expect(g_test_consolidate_called.load(.acquire));
+    }
+}
+
+test "SEH RtlUnwind STATUS_LONGJUMP restores JumpBuffer64 and returns value via thunkRtlUnwindEntry" {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        var capture_addr: usize = @intFromPtr(&thunkRtlCaptureContextEntry);
+        const capture: *const fn (*Context64) callconv(win64_cc) void =
+            @ptrFromInt(@as(*const volatile usize, &capture_addr).*);
+        var unwind_addr: usize = @intFromPtr(&thunkRtlUnwindEntry);
+        const rtl_unwind: *const fn (usize, usize, ?*ExceptionRecord, usize) callconv(win64_cc) void =
+            @ptrFromInt(@as(*const volatile usize, &unwind_addr).*);
+
+        var ctx = Context64{};
+        var jumped = std.atomic.Value(bool).init(false);
+        capture(&ctx);
+        if (!jumped.swap(true, .acq_rel)) {
+            var jb = JumpBuffer64{
+                .Frame = ctx.Rsp,
+                .Rbx = ctx.Rbx,
+                .Rsp = ctx.Rsp,
+                .Rbp = ctx.Rbp,
+                .Rsi = ctx.Rsi,
+                .Rdi = ctx.Rdi,
+                .R12 = ctx.R12,
+                .R13 = ctx.R13,
+                .R14 = ctx.R14,
+                .R15 = ctx.R15,
+                .Rip = ctx.Rip,
+                .MxCsr = ctx.MxCsr,
+            };
+            @memcpy(&jb.Xmm6_15, ctx.FltSave[0x100..0x1A0]);
+            var rec = ExceptionRecord{
+                .ExceptionCode = STATUS_LONGJUMP,
+                .NumberParameters = 1,
+            };
+            rec.ExceptionInformation[0] = @intFromPtr(&jb);
+            rtl_unwind(jb.Frame, jb.Rip, &rec, 42);
+            unreachable;
+        }
+        try std.testing.expect(jumped.load(.acquire));
     }
 }

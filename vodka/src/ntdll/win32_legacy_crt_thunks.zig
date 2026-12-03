@@ -299,6 +299,14 @@ pub fn thunkHeapValidate(_: usize, _: u32, _: ?*const anyopaque) callconv(win64_
     return 1;
 }
 
+pub fn thunkLockFile(_: usize, _: u32, _: u32, _: u32, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkUnlockFile(_: usize, _: u32, _: u32, _: u32, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
 pub fn thunkLockFileEx(_: usize, _: u32, _: u32, _: u32, _: u32, _: ?*anyopaque) callconv(win64_cc) i32 {
     return 1;
 }
@@ -816,6 +824,8 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "GlobalHandle", @intFromPtr(&thunkGlobalHandle) },
                 .{ "HeapCompact", @intFromPtr(&thunkHeapCompact) },
                 .{ "HeapValidate", @intFromPtr(&thunkHeapValidate) },
+                .{ "LockFile", @intFromPtr(&thunkLockFile) },
+                .{ "UnlockFile", @intFromPtr(&thunkUnlockFile) },
                 .{ "LockFileEx", @intFromPtr(&thunkLockFileEx) },
                 .{ "UnlockFileEx", @intFromPtr(&thunkUnlockFileEx) },
                 .{ "MulDiv", @intFromPtr(&thunkMulDiv) },

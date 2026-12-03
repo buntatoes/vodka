@@ -2039,6 +2039,7 @@ const WaitableTimerEntry = struct {
 var g_sync_lock = SpinLock{};
 var g_named_mutexes: [256]NamedMutexEntry = @splat(.{});
 var g_timers: [256]WaitableTimerEntry = @splat(.{});
+var g_armed_timer_count = std.atomic.Value(u32).init(0);
 
 pub fn thunkCreateEventExW(
     sec: ?*anyopaque,
@@ -2147,6 +2148,7 @@ pub fn thunkSetWaitableTimer(
     defer g_sync_lock.unlock();
     for (&g_timers) |*t| {
         if (t.in_use and t.handle == hTimer) {
+            if (!t.armed) _ = g_armed_timer_count.fetchAdd(1, .release);
             t.armed = true;
             t.due_mono_ns = now_ns + rel_ns;
             t.period_ns = if (period_ms > 0) @as(i64, period_ms) * 1_000_000 else 0;
@@ -2163,6 +2165,7 @@ pub fn thunkSetWaitableTimer(
 }
 
 fn pollWaitableTimer(h: usize) void {
+    if (g_armed_timer_count.load(.acquire) == 0) return;
     g_sync_lock.lock();
     defer g_sync_lock.unlock();
     for (&g_timers) |*t| {
@@ -2174,6 +2177,7 @@ fn pollWaitableTimer(h: usize) void {
                     t.due_mono_ns = now_ns + t.period_ns;
                 } else {
                     t.armed = false;
+                    _ = g_armed_timer_count.fetchSub(1, .release);
                 }
             }
             return;
@@ -2182,42 +2186,47 @@ fn pollWaitableTimer(h: usize) void {
 }
 
 pub fn thunkWaitForSingleObjectEx(h: usize, timeout_ms: u32, _: i32) callconv(win64_cc) u32 {
-    pollWaitableTimer(h);
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.wfso_ex, os_thunks.profNowNs() -| t0);
     // Semaphore handles (0x5000..0x5040) are managed in crt_win32_thunks
     if (h >= 0x5000 and h < 0x5040) {
         var arr = [1]usize{h};
         return crt_win32_thunks.thunkWaitForMultipleObjects(1, &arr, 0, timeout_ms);
     }
 
-    // If it's an armed waitable timer, sleep until due time or timeout_ms
-    var is_armed_timer = false;
-    var due_ns: i64 = 0;
-    g_sync_lock.lock();
-    for (&g_timers) |*t| {
-        if (t.in_use and t.handle == h and t.armed) {
-            is_armed_timer = true;
-            due_ns = t.due_mono_ns;
-            break;
-        }
-    }
-    g_sync_lock.unlock();
-
-    if (is_armed_timer) {
-        const now_ns = nowMonotonicNs();
-        const rem_ns = due_ns - now_ns;
-        if (rem_ns > 0) {
-            const max_wait_ns: i64 = if (timeout_ms == os_thunks.INFINITE)
-                rem_ns
-            else
-                @min(rem_ns, @as(i64, timeout_ms) * 1_000_000);
-            const req = Timespec{
-                .tv_sec = @divTrunc(max_wait_ns, 1_000_000_000),
-                .tv_nsec = @mod(max_wait_ns, 1_000_000_000),
-            };
-            _ = nanosleep(&req, null);
-        }
+    if (g_armed_timer_count.load(.acquire) != 0) {
         pollWaitableTimer(h);
-        return os_thunks.thunkWaitForSingleObject(h, 0);
+        // If it's an armed waitable timer, sleep until due time or timeout_ms
+        var is_armed_timer = false;
+        var due_ns: i64 = 0;
+        g_sync_lock.lock();
+        for (&g_timers) |*t| {
+            if (t.in_use and t.handle == h and t.armed) {
+                is_armed_timer = true;
+                due_ns = t.due_mono_ns;
+                break;
+            }
+        }
+        g_sync_lock.unlock();
+
+        if (is_armed_timer) {
+            const now_ns = nowMonotonicNs();
+            const rem_ns = due_ns - now_ns;
+            if (rem_ns > 0) {
+                const max_wait_ns: i64 = if (timeout_ms == os_thunks.INFINITE)
+                    rem_ns
+                else
+                    @min(rem_ns, @as(i64, timeout_ms) * 1_000_000);
+                const req = Timespec{
+                    .tv_sec = @divTrunc(max_wait_ns, 1_000_000_000),
+                    .tv_nsec = @mod(max_wait_ns, 1_000_000_000),
+                };
+                _ = nanosleep(&req, null);
+            }
+            pollWaitableTimer(h);
+            return os_thunks.thunkWaitForSingleObject(h, 0);
+        }
     }
 
     return os_thunks.thunkWaitForSingleObject(h, timeout_ms);
@@ -2728,11 +2737,27 @@ pub fn thunkReadProcessMemory(
     return 1;
 }
 
-pub fn thunkSuspendThread(_: usize) callconv(win64_cc) u32 {
-    return 0;
+pub fn thunkWriteProcessMemory(
+    hProc: usize,
+    base_addr: ?*anyopaque,
+    in_buf: ?[*]const u8,
+    n_size: usize,
+    bytes_written: ?*usize,
+) callconv(win64_cc) i32 {
+    const dst = base_addr orelse return 0;
+    const src = in_buf orelse return 0;
+    if (hProc != INVALID_HANDLE_VALUE and hProc != 0x4F00) return 0;
+    const dst_bytes: [*]u8 = @ptrCast(dst);
+    if (n_size > 0) @memcpy(dst_bytes[0..n_size], src[0..n_size]);
+    if (bytes_written) |bw| bw.* = n_size;
+    return 1;
 }
-pub fn thunkResumeThread(_: usize) callconv(win64_cc) u32 {
-    return 0;
+
+pub fn thunkSuspendThread(h_thread: usize) callconv(win64_cc) u32 {
+    return os_thunks.suspendThread(h_thread);
+}
+pub fn thunkResumeThread(h_thread: usize) callconv(win64_cc) u32 {
+    return os_thunks.resumeThread(h_thread);
 }
 pub fn thunkSetThreadAffinityMask(h_thread: usize, mask: usize) callconv(win64_cc) usize {
     const prev = cpu_topology.setThreadAffinityMask(h_thread, mask) orelse {
@@ -2743,6 +2768,9 @@ pub fn thunkSetThreadAffinityMask(h_thread: usize, mask: usize) callconv(win64_c
 }
 pub fn thunkGetThreadContext(h_thread: usize, ctx_opt: ?*seh.Context64) callconv(win64_cc) i32 {
     const ctx = ctx_opt orelse return 0;
+    if (h_thread != std.math.maxInt(usize) - 1 and os_thunks.getThreadContext(h_thread, ctx)) {
+        return 1;
+    }
     const flags = ctx.ContextFlags;
     ctx.* = .{};
     ctx.ContextFlags = flags;
@@ -4977,6 +5005,7 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "OpenProcess", @intFromPtr(&thunkOpenProcess) },
         .{ "OpenThread", @intFromPtr(&thunkOpenThread) },
         .{ "ReadProcessMemory", @intFromPtr(&thunkReadProcessMemory) },
+        .{ "WriteProcessMemory", @intFromPtr(&thunkWriteProcessMemory) },
         .{ "SuspendThread", @intFromPtr(&thunkSuspendThread) },
         .{ "ResumeThread", @intFromPtr(&thunkResumeThread) },
         .{ "SetThreadAffinityMask", @intFromPtr(&thunkSetThreadAffinityMask) },
@@ -5350,7 +5379,7 @@ test "win32_base_thunks resolves all required exports, domains, ordinals, CPU to
         "K32GetProcessMemoryInfo", "LCMapStringEx", "LCMapStringW", "LocalReAlloc",
         "MoveFileExW", "OpenFileMappingW", "OpenProcess", "OpenThread", "PeekNamedPipe",
         "Process32First", "Process32Next", "Module32First", "Module32Next",
-        "Module32FirstW", "Module32NextW", "ReadConsoleW", "ReadProcessMemory",
+        "Module32FirstW", "Module32NextW", "ReadConsoleW", "ReadProcessMemory", "WriteProcessMemory",
         "RemoveDirectoryW", "ReplaceFileW", "ResumeThread", "RtlCaptureStackBackTrace",
         "RtlPcToFileHeader", "SetDllDirectoryW", "SetErrorMode",
         "SetFileAttributesW", "SetFileInformationByHandle", "SetFileTime", "SetHandleInformation",

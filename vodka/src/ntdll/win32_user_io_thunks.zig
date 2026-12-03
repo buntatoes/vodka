@@ -3214,9 +3214,9 @@ pub fn resolveOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
             7 => @intFromPtr(&net_input_thunks.thunkGetsockopt),
             8 => @intFromPtr(&net_input_thunks.thunkHtonl),
             9 => @intFromPtr(&net_input_thunks.thunkHtons),
-            10 => @intFromPtr(&net_input_thunks.thunkInetAddr),
-            11 => @intFromPtr(&thunkInetNtoa),
-            12 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            10 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            11 => @intFromPtr(&net_input_thunks.thunkInetAddr),
+            12 => @intFromPtr(&thunkInetNtoa),
             13 => @intFromPtr(&net_input_thunks.thunkListen),
             14 => @intFromPtr(&net_input_thunks.thunkHtonl), // ntohl
             15 => @intFromPtr(&net_input_thunks.thunkHtons), // ntohs

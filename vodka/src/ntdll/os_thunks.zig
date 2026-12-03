@@ -93,13 +93,37 @@ extern "c" fn unlink(p: [*:0]const u8) c_int;
 extern "c" fn mkdir(p: [*:0]const u8, mode: u32) c_int;
 extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+extern "c" fn sched_yield() c_int;
 extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn getpid() c_int;
 extern "c" fn pthread_create(thread: *PthreadT, attr: ?*const anyopaque, start_routine: PthreadStartFn, arg: ?*anyopaque) c_int;
 extern "c" fn pthread_detach(thread: PthreadT) c_int;
 extern "c" fn pthread_exit(retval: ?*anyopaque) noreturn;
 extern "c" fn pthread_self() PthreadT;
+extern "c" fn pthread_kill(thread: PthreadT, sig: c_int) c_int;
 extern "c" fn pthread_getattr_np(thread: PthreadT, attr: *anyopaque) c_int;
+
+const SIG_SUSPEND: c_int = 37; // SIGRTMIN + 3 (avoids glibc NPTL 32/33 and app SIGUSR1/2)
+const SA_SIGINFO_SUSPEND: c_int = 4;
+const SA_RESTART_SUSPEND: c_int = 0x10000000;
+
+const SuspendSigSet = extern struct { val: [16]u64 = @splat(0) };
+const SuspendSigAction = extern struct {
+    sa_sigaction: ?*const fn (c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    sa_mask: SuspendSigSet = .{},
+    sa_flags: c_int = 0,
+    sa_restorer: ?*const fn () callconv(.c) void = null,
+};
+const SuspendUContext64 = extern struct {
+    uc_flags: u64,
+    uc_link: ?*anyopaque,
+    ss_sp: ?*anyopaque,
+    ss_flags: c_int,
+    _pad0: c_int,
+    ss_size: usize,
+    gregs: [23]i64,
+};
+extern "c" fn sigaction(signum: c_int, act: ?*const SuspendSigAction, oldact: ?*SuspendSigAction) c_int;
 extern "c" fn pthread_attr_getstack(attr: *const anyopaque, stackaddr: *?*anyopaque, stacksize: *usize) c_int;
 extern "c" fn pthread_attr_getguardsize(attr: *const anyopaque, guardsize: *usize) c_int;
 extern "c" fn pthread_attr_destroy(attr: *anyopaque) c_int;
@@ -132,6 +156,7 @@ const SpinLock = struct {
 const EventObj = struct {
     manual_reset: bool,
     signaled: std.atomic.Value(u32),
+    waiters: std.atomic.Value(u32),
 };
 
 const ThreadObj = struct {
@@ -139,10 +164,139 @@ const ThreadObj = struct {
     exit_code: std.atomic.Value(u32),
     stack_top: std.atomic.Value(usize),
     ref_count: std.atomic.Value(u32),
+    pt: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    suspend_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    suspend_ack: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    resume_go: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    has_saved_ctx: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    saved_ctx: seh.Context64 = .{},
     start_addr: usize,
     param: u64,
     tid: u32,
 };
+
+var g_suspend_sig_installed = std.atomic.Value(u32).init(0);
+
+fn suspendSignalHandler(_: c_int, _: ?*anyopaque, uctx_raw: ?*anyopaque) callconv(.c) void {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    const th = tl_current_thread orelse return;
+    if (uctx_raw) |raw| {
+        const uc: *const SuspendUContext64 = @ptrCast(@alignCast(raw));
+        // Linux x86_64 gregset_t indices: R8=0..R15=7, RDI=8, RSI=9, RBP=10, RBX=11, RDX=12, RAX=13, RCX=14, RSP=15, RIP=16, EFL=17
+        th.saved_ctx.R8 = @bitCast(uc.gregs[0]);
+        th.saved_ctx.R9 = @bitCast(uc.gregs[1]);
+        th.saved_ctx.R10 = @bitCast(uc.gregs[2]);
+        th.saved_ctx.R11 = @bitCast(uc.gregs[3]);
+        th.saved_ctx.R12 = @bitCast(uc.gregs[4]);
+        th.saved_ctx.R13 = @bitCast(uc.gregs[5]);
+        th.saved_ctx.R14 = @bitCast(uc.gregs[6]);
+        th.saved_ctx.R15 = @bitCast(uc.gregs[7]);
+        th.saved_ctx.Rdi = @bitCast(uc.gregs[8]);
+        th.saved_ctx.Rsi = @bitCast(uc.gregs[9]);
+        th.saved_ctx.Rbp = @bitCast(uc.gregs[10]);
+        th.saved_ctx.Rbx = @bitCast(uc.gregs[11]);
+        th.saved_ctx.Rdx = @bitCast(uc.gregs[12]);
+        th.saved_ctx.Rax = @bitCast(uc.gregs[13]);
+        th.saved_ctx.Rcx = @bitCast(uc.gregs[14]);
+        th.saved_ctx.Rsp = @bitCast(uc.gregs[15]);
+        th.saved_ctx.Rip = @bitCast(uc.gregs[16]);
+        th.saved_ctx.EFlags = @truncate(@as(u64, @bitCast(uc.gregs[17])));
+        th.has_saved_ctx.store(1, .release);
+    }
+    th.suspend_ack.store(1, .seq_cst);
+    futexWakeU32(&th.suspend_ack.raw, std.math.maxInt(i32));
+    while (th.resume_go.load(.acquire) == 0) {
+        futexWaitU32(&th.resume_go.raw, 0, null);
+    }
+}
+
+fn ensureSuspendSignalInstalled() void {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    if (g_suspend_sig_installed.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        const sa = SuspendSigAction{
+            .sa_sigaction = &suspendSignalHandler,
+            .sa_flags = SA_SIGINFO_SUSPEND | SA_RESTART_SUSPEND,
+        };
+        _ = sigaction(SIG_SUSPEND, &sa, null);
+    }
+}
+
+fn getThreadObjRetained(h: usize) ?*ThreadObj {
+    if (h < HANDLE_BASE or ((h - HANDLE_BASE) & 3) != 0) return null;
+    const idx = (h - HANDLE_BASE) >> 2;
+    const chunk_idx = idx >> HANDLE_CHUNK_SHIFT;
+    g_handle_lock.lock();
+    defer g_handle_lock.unlock();
+    if (chunk_idx >= g_handle_chunk_count) return null;
+    const chunk = g_handle_chunks[chunk_idx] orelse return null;
+    const slot = chunk[idx & HANDLE_CHUNK_MASK];
+    if (slot == .thread) {
+        _ = slot.thread.ref_count.fetchAdd(1, .acq_rel);
+        return slot.thread;
+    }
+    return null;
+}
+
+pub fn suspendThread(h: usize) u32 {
+    const th = getThreadObjRetained(h) orelse return std.math.maxInt(u32);
+    defer releaseThreadObj(th);
+    if (th.done.load(.acquire) != 0) return 0;
+    if (th == tl_current_thread) return 0;
+
+    ensureSuspendSignalInstalled();
+    const prev = th.suspend_count.fetchAdd(1, .acq_rel);
+    if (prev == 0 and builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        // Wait briefly if the thread has not yet stored its pthread handle.
+        var spins: u32 = 0;
+        while (th.pt.load(.acquire) == 0 and th.done.load(.acquire) == 0 and spins < 200) : (spins += 1) {
+            _ = sched_yield();
+        }
+        const target_pt = th.pt.load(.acquire);
+        if (target_pt != 0 and th.done.load(.acquire) == 0) {
+            th.suspend_ack.store(0, .release);
+            th.has_saved_ctx.store(0, .release);
+            th.resume_go.store(0, .seq_cst);
+            if (pthread_kill(target_pt, SIG_SUSPEND) == 0) {
+                var waits: u32 = 0;
+                while (th.suspend_ack.load(.acquire) == 0 and th.done.load(.acquire) == 0 and waits < 40) : (waits += 1) {
+                    futexWaitU32(&th.suspend_ack.raw, 0, 10);
+                }
+            } else {
+                th.resume_go.store(1, .release);
+            }
+        }
+    }
+    return prev;
+}
+
+pub fn resumeThread(h: usize) u32 {
+    const th = getThreadObjRetained(h) orelse return std.math.maxInt(u32);
+    defer releaseThreadObj(th);
+    var cur = th.suspend_count.load(.acquire);
+    while (cur > 0) {
+        if (th.suspend_count.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |actual| {
+            cur = actual;
+            continue;
+        }
+        if (cur == 1) {
+            th.has_saved_ctx.store(0, .release);
+            th.resume_go.store(1, .seq_cst);
+            futexWakeU32(&th.resume_go.raw, std.math.maxInt(i32));
+        }
+        return cur;
+    }
+    return 0;
+}
+
+pub fn getThreadContext(h: usize, out: *seh.Context64) bool {
+    const th = getThreadObjRetained(h) orelse return false;
+    defer releaseThreadObj(th);
+    if (th.has_saved_ctx.load(.acquire) == 0) return false;
+    const flags = out.ContextFlags;
+    out.* = th.saved_ctx;
+    out.ContextFlags = flags;
+    return true;
+}
 
 fn releaseThreadObj(th: *ThreadObj) void {
     if (th.ref_count.fetchSub(1, .acq_rel) == 1) {
@@ -152,8 +306,35 @@ fn releaseThreadObj(th: *ThreadObj) void {
 
 const SemaphoreObj = struct {
     count: std.atomic.Value(i32),
+    waiters: std.atomic.Value(u32),
     max_count: i32,
 };
+
+var g_wait_multi_waiters = std.atomic.Value(u32).init(0);
+var g_wait_multi_epoch = std.atomic.Value(u32).init(0);
+
+pub inline fn notifyMultiWaiters() void {
+    if (g_wait_multi_waiters.load(.acquire) != 0) {
+        _ = g_wait_multi_epoch.fetchAdd(1, .release);
+        futexWakeU32(&g_wait_multi_epoch.raw, std.math.maxInt(i32));
+    }
+}
+
+pub fn beginMultiWait() void {
+    _ = g_wait_multi_waiters.fetchAdd(1, .acq_rel);
+}
+
+pub fn endMultiWait() void {
+    _ = g_wait_multi_waiters.fetchSub(1, .release);
+}
+
+pub fn loadMultiWaitEpoch() u32 {
+    return g_wait_multi_epoch.load(.acquire);
+}
+
+pub fn waitMultiEpoch(expected: u32, timeout_ms: ?u32) void {
+    futexWaitU32(&g_wait_multi_epoch.raw, expected, timeout_ms);
+}
 
 const FREE_NONE: u32 = std.math.maxInt(u32);
 
@@ -388,8 +569,11 @@ pub fn notifyCurrentThreadExit(exit_code: u32) void {
     if (tl_current_thread) |th| {
         tl_current_thread = null;
         th.exit_code.store(exit_code, .release);
-        th.done.store(1, .release);
+        th.done.store(1, .seq_cst);
+        th.suspend_ack.store(1, .seq_cst);
+        futexWakeU32(&th.suspend_ack.raw, std.math.maxInt(i32));
         futexWakeU32(&th.done.raw, std.math.maxInt(i32));
+        notifyMultiWaiters();
         releaseThreadObj(th);
     }
 }
@@ -426,12 +610,14 @@ fn ensureCurrentThreadObj() ?*ThreadObj {
             _ = pthread_attr_destroy(&attr_buf);
         }
     }
+    ensureSuspendSignalInstalled();
     const th = std.heap.c_allocator.create(ThreadObj) catch return null;
     th.* = .{
         .done = std.atomic.Value(u32).init(0),
         .exit_code = std.atomic.Value(u32).init(0),
         .stack_top = std.atomic.Value(usize).init(top),
         .ref_count = std.atomic.Value(u32).init(1), // owned by current thread
+        .pt = std.atomic.Value(usize).init(if (builtin.os.tag == .linux) pthread_self() else 0),
         .start_addr = 0,
         .param = 0,
         .tid = tid,
@@ -792,7 +978,78 @@ pub fn thunkHeapCreate(_: u32, _: usize, _: usize) callconv(win64_cc) usize {
     return 0x1000;
 }
 
+pub const ProfMetric = enum(usize) {
+    sleep0 = 0,
+    sleep_pos,
+    wfso,
+    wfso_ex,
+    wfmo,
+    set_event,
+    enter_cs,
+    acq_srw,
+    sleep_cv,
+    woa,
+    switch_thread,
+    qpc,
+    valloc,
+    halloc,
+    tls_get,
+    count,
+};
+
+const PROF_COUNT = @intFromEnum(ProfMetric.count);
+var g_prof_checked = std.atomic.Value(u8).init(0);
+var g_prof_on = std.atomic.Value(bool).init(false);
+var g_prof_calls: [PROF_COUNT]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0));
+var g_prof_ns: [PROF_COUNT]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0));
+var g_prof_last_dump_ms = std.atomic.Value(i64).init(0);
+
+pub inline fn profEnabled() bool {
+    if (g_prof_checked.load(.monotonic) == 0) {
+        const on = getenv("VODKA_PROFILE") != null;
+        g_prof_on.store(on, .monotonic);
+        g_prof_checked.store(1, .release);
+        return on;
+    }
+    return g_prof_on.load(.monotonic);
+}
+
+pub fn profNowNs() u64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1_000_000_000 + @as(u64, @intCast(@max(ts.tv_nsec, 0)));
+}
+
+pub fn profRecord(m: ProfMetric, dt_ns: u64) void {
+    const idx = @intFromEnum(m);
+    const n = g_prof_calls[idx].fetchAdd(1, .monotonic) + 1;
+    _ = g_prof_ns[idx].fetchAdd(dt_ns, .monotonic);
+    if ((n & 4095) == 0) {
+        const now = nowMonoMs();
+        const prev = g_prof_last_dump_ms.load(.monotonic);
+        if (now - prev >= 2000 and g_prof_last_dump_ms.cmpxchgStrong(prev, now, .acq_rel, .monotonic) == null) {
+            if (prev != 0) {
+                var c: [PROF_COUNT]u64 = undefined;
+                var ms: [PROF_COUNT]u64 = undefined;
+                for (0..PROF_COUNT) |i| {
+                    c[i] = g_prof_calls[i].swap(0, .monotonic);
+                    ms[i] = g_prof_ns[i].swap(0, .monotonic) / 1_000_000;
+                }
+                std.debug.print(
+                    "vodka-prof: slp0={d}({d}ms) slp+={d}({d}ms) wfso={d}({d}ms) wfsoEx={d}({d}ms) wfmo={d}({d}ms) setEv={d}({d}ms) cs={d}({d}ms) srw={d}({d}ms) cv={d}({d}ms) woa={d}({d}ms) sw={d}({d}ms) qpc={d}({d}ms) va={d}({d}ms) ha={d} tls={d}\n",
+                    .{
+                        c[0], ms[0], c[1], ms[1], c[2], ms[2], c[3], ms[3], c[4], ms[4],
+                        c[5], ms[5], c[6], ms[6], c[7], ms[7], c[8], ms[8], c[9], ms[9],
+                        c[10], ms[10], c[11], ms[11], c[12], ms[12], c[13], c[14],
+                    },
+                );
+            }
+        }
+    }
+}
+
 pub fn thunkHeapAlloc(_: usize, flags: u32, bytes: usize) callconv(win64_cc) ?*anyopaque {
+    if (profEnabled()) profRecord(.halloc, 0);
     const sz = @max(bytes, 1);
     if ((flags & 0x08) != 0) return calloc(1, sz); // HEAP_ZERO_MEMORY
     return malloc(sz);
@@ -808,6 +1065,9 @@ pub fn thunkHeapFree(_: usize, _: u32, ptr: ?*anyopaque) callconv(win64_cc) i32 
 }
 
 pub fn thunkVirtualAlloc(addr: ?*anyopaque, size: usize, alloc_type: u32, protect: u32) callconv(win64_cc) ?*anyopaque {
+    const pon = profEnabled();
+    const t0 = if (pon) profNowNs() else 0;
+    defer if (pon) profRecord(.valloc, profNowNs() -| t0);
     g_lock.lock();
     defer g_lock.unlock();
     const pref = if (addr) |a| @intFromPtr(a) else 0;
@@ -857,11 +1117,39 @@ pub fn setThreadTlsAllocator(cb: ?ThreadTlsAllocFn) void {
     g_thread_tls_alloc = cb;
 }
 
+/// Initializes a per-thread Windows TEB64, Win32 TID, TLS array, and GS base on a
+/// worker pthread (e.g. Win32 threadpool work/timer/wait threads) before it invokes
+/// any Windows callback.
+pub fn initWorkerThreadTeb(thread_teb: *teb.Teb64) void {
+    const tid = g_next_tid.fetchAdd(4, .monotonic);
+    tls_win_tid = tid;
+    const bounds = splitCurrentThreadGuardPage();
+    thread_teb.* = .{
+        .tib = .{
+            .stack_base = bounds.high,
+            .stack_limit = bounds.low,
+        },
+    };
+    thread_teb.tib.self = @intFromPtr(thread_teb);
+    thread_teb.client_id.unique_process = @intCast(getpid());
+    thread_teb.client_id.unique_thread = tid;
+    thread_teb.peb = g_main_peb;
+    thread_teb.thread_local_storage_pointer = if (g_thread_tls_alloc) |alloc_fn|
+        (alloc_fn() orelse g_main_tls_ptr)
+    else
+        g_main_tls_ptr;
+    _ = teb.setUserGsBase(thread_teb);
+    _ = ensureCurrentThreadObj();
+    if (g_thread_attach_cb) |cb| cb();
+}
+
 // Multi-Threading + Events + Waits
 fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    ensureSuspendSignalInstalled();
     const th: *ThreadObj = @ptrCast(@alignCast(raw_arg.?));
     tls_win_tid = th.tid;
     tl_current_thread = th;
+    if (builtin.os.tag == .linux) th.pt.store(pthread_self(), .release);
     const bounds = splitCurrentThreadGuardPage();
     const stack_low = bounds.low;
     const stack_top = bounds.high;
@@ -885,6 +1173,10 @@ fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
 
     if (g_thread_attach_cb) |cb| cb();
 
+    while (th.resume_go.load(.acquire) == 0) {
+        futexWaitU32(&th.resume_go.raw, 0, null);
+    }
+
     const rc = teb.callWin64_1(th.start_addr, th.param);
     notifyCurrentThreadExit(@truncate(rc));
     return null;
@@ -895,9 +1187,10 @@ pub fn thunkCreateThread(
     _: usize,
     start_addr: usize,
     param: u64,
-    _: u32,
+    creation_flags: u32,
     out_tid: ?*u32,
 ) callconv(win64_cc) usize {
+    const suspended = (creation_flags & 0x0000_0004) != 0; // CREATE_SUSPENDED
     const th = std.heap.c_allocator.create(ThreadObj) catch return 0;
     const tid = g_next_tid.fetchAdd(4, .monotonic);
     th.* = .{
@@ -905,6 +1198,8 @@ pub fn thunkCreateThread(
         .exit_code = std.atomic.Value(u32).init(0),
         .stack_top = std.atomic.Value(usize).init(0),
         .ref_count = std.atomic.Value(u32).init(2), // 1 for handle + 1 for running thread
+        .suspend_count = std.atomic.Value(u32).init(if (suspended) 1 else 0),
+        .resume_go = std.atomic.Value(u32).init(if (suspended) 0 else 1),
         .start_addr = start_addr,
         .param = param,
         .tid = tid,
@@ -1010,6 +1305,7 @@ pub fn createSemaphoreHandle(init_count: i32, max_count: i32) usize {
     const sem = std.heap.c_allocator.create(SemaphoreObj) catch return 0;
     sem.* = .{
         .count = std.atomic.Value(i32).init(init_count),
+        .waiters = std.atomic.Value(u32).init(0),
         .max_count = @max(max_count, 1),
     };
     const h = allocSlot(.{ .semaphore = sem });
@@ -1023,10 +1319,13 @@ pub fn createSemaphoreHandle(init_count: i32, max_count: i32) usize {
 pub fn releaseSemaphoreHandle(h: usize, release_count: i32, prev_count: ?*i32) i32 {
     switch (getSlot(h) orelse return 0) {
         .semaphore => |sem| {
-            const old = sem.count.fetchAdd(release_count, .acq_rel);
+            const old = sem.count.fetchAdd(release_count, .seq_cst);
             if (prev_count) |pc| pc.* = old;
             if (release_count > 0) {
-                futexWakeU32(@ptrCast(&sem.count.raw), @intCast(release_count));
+                if (sem.waiters.load(.seq_cst) != 0) {
+                    futexWakeU32(@ptrCast(&sem.count.raw), @intCast(release_count));
+                }
+                notifyMultiWaiters();
             }
             return 1;
         },
@@ -1039,6 +1338,7 @@ pub fn thunkCreateEventA(_: ?*anyopaque, manual_reset: i32, init_state: i32, _: 
     ev.* = .{
         .manual_reset = manual_reset != 0,
         .signaled = std.atomic.Value(u32).init(if (init_state != 0) 1 else 0),
+        .waiters = std.atomic.Value(u32).init(0),
     };
     const h = allocSlot(.{ .event = ev });
     if (h == INVALID_HANDLE_VALUE) {
@@ -1049,10 +1349,16 @@ pub fn thunkCreateEventA(_: ?*anyopaque, manual_reset: i32, init_state: i32, _: 
 }
 
 pub fn thunkSetEvent(h: usize) callconv(win64_cc) i32 {
+    const pon = profEnabled();
+    const t0 = if (pon) profNowNs() else 0;
+    defer if (pon) profRecord(.set_event, profNowNs() -| t0);
     switch (getSlot(h) orelse return 0) {
         .event => |ev| {
-            ev.signaled.store(1, .release);
-            futexWakeU32(&ev.signaled.raw, if (ev.manual_reset) std.math.maxInt(i32) else 1);
+            ev.signaled.store(1, .seq_cst);
+            if (ev.waiters.load(.seq_cst) != 0) {
+                futexWakeU32(&ev.signaled.raw, if (ev.manual_reset) std.math.maxInt(i32) else 1);
+            }
+            notifyMultiWaiters();
             return 1;
         },
         else => return 0,
@@ -1110,6 +1416,9 @@ pub fn thunkUnregisterWaitEx(_: usize, completion_event: usize) callconv(win64_c
 }
 
 pub fn thunkSleep(ms: u32) callconv(win64_cc) void {
+    const pon = profEnabled();
+    const t0 = if (pon) profNowNs() else 0;
+    defer if (pon) profRecord(if (ms == 0) .sleep0 else .sleep_pos, profNowNs() -| t0);
     if (ms > 0 and traceShutdownEnabled() and isMainThread()) {
         const n = g_main_sleep_streak.fetchAdd(1, .monotonic) + 1;
         if (n == 300) {
@@ -1117,6 +1426,10 @@ pub fn thunkSleep(ms: u32) callconv(win64_cc) void {
                 ms, thunkGetCurrentThreadId(), @returnAddress(),
             });
         }
+    }
+    if (ms == 0) {
+        _ = sched_yield();
+        return;
     }
     const req = Timespec{
         .tv_sec = @intCast(ms / 1000),
@@ -1126,6 +1439,9 @@ pub fn thunkSleep(ms: u32) callconv(win64_cc) void {
 }
 
 pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u32 {
+    const pon = profEnabled();
+    const t0 = if (pon) profNowNs() else 0;
+    defer if (pon) profRecord(.wfso, profNowNs() -| t0);
     if (proc_thunks.isProcessHandle(h)) {
         return proc_thunks.waitProcessHandle(h, timeout_ms);
     }
@@ -1190,7 +1506,27 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
             rem_opt = 3000;
         }
         if (wait_ptr) |wp| {
-            futexWaitU32(wp, expected, rem_opt);
+            const waiter_counter: ?*std.atomic.Value(u32) = switch (slot) {
+                .event => |ev| &ev.waiters,
+                .semaphore => |sem| &sem.waiters,
+                else => null,
+            };
+            if (waiter_counter) |wc| {
+                _ = wc.fetchAdd(1, .seq_cst);
+            }
+            defer if (waiter_counter) |wc| {
+                _ = wc.fetchSub(1, .release);
+            };
+            // Re-check after registering as waiter (Dekker store-load ordering prevents lost wakeups).
+            const still_unsignaled = switch (slot) {
+                .event => |ev| ev.signaled.load(.seq_cst) == 0,
+                .semaphore => |sem| sem.count.load(.seq_cst) <= 0,
+                .thread => |th| th.done.load(.seq_cst) == 0,
+                else => true,
+            };
+            if (still_unsignaled) {
+                futexWaitU32(wp, expected, rem_opt);
+            }
             if ((trace_stall or isShuttingDown()) and !stall_logged and wait_start_ms != 0 and nowMonoMs() - wait_start_ms >= 2900) {
                 stall_logged = true;
                 if (slot == .thread) {
@@ -1461,4 +1797,92 @@ test "OS thunks map file, heap, event, and thread primitives" {
     };
     try std.testing.expectEqual(@as(u32, 42), exit_code);
     try std.testing.expectEqual(@as(i32, 1), thunkCloseHandle(th));
+}
+
+fn testEventPingPongWorker(param: u64) callconv(win64_cc) usize {
+    const pair: *[2]usize = @ptrFromInt(param);
+    for (0..100) |_| {
+        if (thunkWaitForSingleObject(pair[0], 5000) != WAIT_OBJECT_0) exitCurrentThread(1);
+        _ = thunkSetEvent(pair[1]);
+    }
+    exitCurrentThread(0);
+}
+
+test "Event Dekker waiter tracking has zero lost wakeups and Sleep(0) yields cleanly" {
+    thunkSleep(0);
+    const ev_ping = thunkCreateEventA(null, 0, 0, null);
+    const ev_pong = thunkCreateEventA(null, 0, 0, null);
+    try std.testing.expect(ev_ping != 0 and ev_pong != 0);
+    defer _ = thunkCloseHandle(ev_ping);
+    defer _ = thunkCloseHandle(ev_pong);
+
+    // Uncontended SetEvent (0 waiters) followed by immediate acquire must succeed without syscall stall.
+    try std.testing.expectEqual(@as(i32, 1), thunkSetEvent(ev_ping));
+    try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForSingleObject(ev_ping, 0));
+
+    var pair = [2]usize{ ev_ping, ev_pong };
+    const th = thunkCreateThread(null, 0, @intFromPtr(&testEventPingPongWorker), @intFromPtr(&pair), 0, null);
+    try std.testing.expect(th != 0);
+    defer _ = thunkCloseHandle(th);
+
+    for (0..100) |_| {
+        try std.testing.expectEqual(@as(i32, 1), thunkSetEvent(ev_ping));
+        try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForSingleObject(ev_pong, 5000));
+    }
+    try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForSingleObject(th, 5000));
+}
+
+const SuspendTestCtx = struct {
+    ready: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stop: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    sentinel_addr: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
+noinline fn testSuspendWorkerDeep(st: *SuspendTestCtx) void {
+    var pad: [12288]u8 = @splat(0x5A);
+    std.mem.doNotOptimizeAway(&pad);
+    var sentinel: u64 = 0x1337_CAFE_BABE_F00D;
+    std.mem.doNotOptimizeAway(&sentinel);
+    st.sentinel_addr.store(@intFromPtr(&sentinel), .release);
+    st.ready.store(1, .release);
+    while (st.stop.load(.acquire) == 0) {
+        thunkSleep(1);
+    }
+    std.mem.doNotOptimizeAway(&sentinel);
+}
+
+fn testSuspendWorkerEntry(param: u64) callconv(win64_cc) usize {
+    const st: *SuspendTestCtx = @ptrFromInt(param);
+    testSuspendWorkerDeep(st);
+    exitCurrentThread(0);
+}
+
+test "SuspendThread, GetThreadContext, and ResumeThread capture real deep-stack Rsp and GC roots" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    var st = SuspendTestCtx{};
+    const th = thunkCreateThread(null, 0, @intFromPtr(&testSuspendWorkerEntry), @intFromPtr(&st), 0, null);
+    try std.testing.expect(th != 0);
+    defer _ = thunkCloseHandle(th);
+
+    while (st.ready.load(.acquire) == 0) thunkSleep(1);
+
+    const prev_susp = suspendThread(th);
+    try std.testing.expectEqual(@as(u32, 0), prev_susp);
+
+    var ctx = seh.Context64{};
+    try std.testing.expect(getThreadContext(th, &ctx));
+    const top = getThreadStackTop(th) orelse unreachable;
+    const s_addr = st.sentinel_addr.load(.acquire);
+
+    // Captured Rsp must cover the deep >12 KiB stack frame where Boehm GC scans for live roots.
+    try std.testing.expect(ctx.Rsp != 0);
+    try std.testing.expect(ctx.Rsp <= s_addr);
+    try std.testing.expect(s_addr < top);
+    try std.testing.expectEqual(@as(u64, 0x1337_CAFE_BABE_F00D), @as(*const u64, @ptrFromInt(s_addr)).*);
+
+    const prev_res = resumeThread(th);
+    try std.testing.expectEqual(@as(u32, 1), prev_res);
+
+    st.stop.store(1, .release);
+    try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForSingleObject(th, 5000));
 }
