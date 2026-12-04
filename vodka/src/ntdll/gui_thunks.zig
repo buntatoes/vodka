@@ -3990,7 +3990,22 @@ fn findClassWndProc(class_name: []const u8) usize {
     return g_last_wndproc;
 }
 
-fn createWindowInternal(class_name: []const u8, title: []const u8, ex_style: u32, style: u32, x: i32, y: i32, width: i32, height: i32, hwnd_parent: usize, hinst: usize) usize {
+const CreateStruct = extern struct {
+    lpCreateParams: ?*anyopaque = null,
+    hInstance: usize = 0,
+    hMenu: usize = 0,
+    hwndParent: usize = 0,
+    cy: i32 = 0,
+    cx: i32 = 0,
+    y: i32 = 0,
+    x: i32 = 0,
+    style: i32 = 0,
+    lpszName: ?*const anyopaque = null,
+    lpszClass: ?*const anyopaque = null,
+    dwExStyle: u32 = 0,
+};
+
+fn createWindowInternal(class_name: []const u8, title: []const u8, ex_style: u32, style: u32, x: i32, y: i32, width: i32, height: i32, hwnd_parent: usize, hmenu: usize, hinst: usize, lp_param: ?*anyopaque, raw_name: ?*const anyopaque, raw_class: ?*const anyopaque) usize {
     ensureWaylandLoaded();
     const HWND_MESSAGE: usize = @bitCast(@as(isize, -3));
     const is_msg_only = (hwnd_parent == HWND_MESSAGE);
@@ -4073,7 +4088,23 @@ fn createWindowInternal(class_name: []const u8, title: []const u8, ex_style: u32
                 if (g_focus_hwnd == 0) g_focus_hwnd = hwnd;
             }
             if (wndproc != 0) {
-                _ = teb.callWin64_3(wndproc, hwnd, WM_CREATE, 0);
+                var cs = CreateStruct{
+                    .lpCreateParams = lp_param,
+                    .hInstance = hinst,
+                    .hMenu = hmenu,
+                    .hwndParent = hwnd_parent,
+                    .cy = h,
+                    .cx = w,
+                    .y = init_y,
+                    .x = init_x,
+                    .style = @bitCast(info.style),
+                    .lpszName = raw_name,
+                    .lpszClass = raw_class,
+                    .dwExStyle = info.ex_style,
+                };
+                const Fn = *const fn (usize, u32, usize, isize) callconv(win64_cc) isize;
+                const f: Fn = @ptrFromInt(wndproc);
+                _ = f(hwnd, WM_CREATE, 0, @bitCast(@intFromPtr(&cs)));
             }
             return hwnd;
         }
@@ -4145,9 +4176,9 @@ pub fn thunkCreateWindowExW(
     width: i32,
     height: i32,
     hwnd_parent: usize,
-    _: usize,
+    hmenu: usize,
     hinst: usize,
-    _: ?*anyopaque,
+    lp_param: ?*anyopaque,
 ) callconv(win64_cc) usize {
     const allocator = std.heap.c_allocator;
     const cname: []u8 = if (class_w != null and @intFromPtr(class_w.?) >= 0x10000)
@@ -4162,7 +4193,7 @@ pub fn thunkCreateWindowExW(
         (allocator.dupe(u8, "Vodka") catch return 0);
     defer allocator.free(title);
 
-    return createWindowInternal(cname, title, ex_style, style, x, y, width, height, hwnd_parent, hinst);
+    return createWindowInternal(cname, title, ex_style, style, x, y, width, height, hwnd_parent, hmenu, hinst, lp_param, @ptrCast(title_w), @ptrCast(class_w));
 }
 
 pub fn thunkCreateWindowExA(
@@ -4175,13 +4206,13 @@ pub fn thunkCreateWindowExA(
     width: i32,
     height: i32,
     hwnd_parent: usize,
-    _: usize,
+    hmenu: usize,
     hinst: usize,
-    _: ?*anyopaque,
+    lp_param: ?*anyopaque,
 ) callconv(win64_cc) usize {
     const cname: []const u8 = if (class_a != null and @intFromPtr(class_a.?) >= 0x10000) std.mem.span(class_a.?) else "VodkaWindow";
     const title: []const u8 = if (title_a) |ta| std.mem.span(ta) else "Vodka";
-    return createWindowInternal(cname, title, ex_style, style, x, y, width, height, hwnd_parent, hinst);
+    return createWindowInternal(cname, title, ex_style, style, x, y, width, height, hwnd_parent, hmenu, hinst, lp_param, @ptrCast(title_a), @ptrCast(class_a));
 }
 
 pub fn thunkShowWindow(hwnd: usize, cmd: i32) callconv(win64_cc) i32 {

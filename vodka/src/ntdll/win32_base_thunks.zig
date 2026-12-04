@@ -2981,6 +2981,18 @@ pub fn thunkSetDefaultDllDirectories(_: u32) callconv(win64_cc) i32 {
     return 1;
 }
 
+pub fn thunkIsDBCSLeadByteEx(code_page: u32, test_char: u8) callconv(win64_cc) i32 {
+    return switch (code_page) {
+        932 => if ((test_char >= 0x81 and test_char <= 0x9F) or (test_char >= 0xE0 and test_char <= 0xFC)) 1 else 0, // Shift-JIS
+        936, 949, 950 => if (test_char >= 0x81 and test_char <= 0xFE) 1 else 0, // GBK / EUC-KR / Big5
+        else => 0,
+    };
+}
+
+pub fn thunkIsDBCSLeadByte(_: u8) callconv(win64_cc) i32 {
+    return 0; // CP_ACP defaults to UTF-8/SBCS
+}
+
 pub fn thunkGetCurrentPackageId(_: ?*u32, _: ?[*]u8) callconv(win64_cc) i32 {
     return 15700; // APPMODEL_ERROR_NO_PACKAGE
 }
@@ -2991,8 +3003,10 @@ pub fn thunkOpenProcess(_: u32, _: i32, pid: u32) callconv(win64_cc) usize {
     return 0;
 }
 
-pub fn thunkOpenThread(_: u32, _: i32, _: u32) callconv(win64_cc) usize {
-    return 0x4F10;
+pub fn thunkOpenThread(_: u32, _: i32, tid: u32) callconv(win64_cc) usize {
+    if (os_thunks.openThreadByTid(tid)) |h| return h;
+    os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
 }
 
 pub fn thunkReadProcessMemory(
@@ -4593,6 +4607,11 @@ pub fn thunkPropVariantClear(v_opt: ?*Variant) callconv(win64_cc) i32 {
         v.* = .{};
         return S_OK;
     }
+    if (v.vt == 65) { // VT_BLOB: data1 = cbSize, data2 = pBlobData
+        if (v.data2 != 0) free(@ptrFromInt(@as(usize, @intCast(v.data2))));
+        v.* = .{};
+        return S_OK;
+    }
     return thunkVariantClear(v);
 }
 
@@ -5290,6 +5309,8 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "OpenFileMappingW", @intFromPtr(&thunkOpenFileMappingW) },
         .{ "SetThreadStackGuarantee", @intFromPtr(&thunkSetThreadStackGuarantee) },
         .{ "SetDefaultDllDirectories", @intFromPtr(&thunkSetDefaultDllDirectories) },
+        .{ "IsDBCSLeadByteEx", @intFromPtr(&thunkIsDBCSLeadByteEx) },
+        .{ "IsDBCSLeadByte", @intFromPtr(&thunkIsDBCSLeadByte) },
         .{ "GetCurrentPackageId", @intFromPtr(&thunkGetCurrentPackageId) },
         .{ "OpenProcess", @intFromPtr(&thunkOpenProcess) },
         .{ "OpenThread", @intFromPtr(&thunkOpenThread) },
@@ -5665,7 +5686,7 @@ test "win32_base_thunks resolves all required exports, domains, ordinals, CPU to
         "GetUserDefaultLocaleName", "GetWindowsDirectoryW", "GlobalAlloc", "GlobalFree",
         "GlobalLock", "GlobalSize", "GlobalUnlock", "HeapQueryInformation", "HeapSize",
         "InitializeProcThreadAttributeList", "InitializeSListHead", "InterlockedFlushSList",
-        "InterlockedPopEntrySList", "InterlockedPushEntrySList", "IsDebuggerPresent",
+        "InterlockedPopEntrySList", "InterlockedPushEntrySList", "IsDBCSLeadByte", "IsDBCSLeadByteEx", "IsDebuggerPresent",
         "K32GetProcessMemoryInfo", "LCMapStringEx", "LCMapStringW", "LocalReAlloc",
         "MoveFileExW", "OpenFileMappingW", "OpenProcess", "OpenThread", "PeekNamedPipe",
         "Process32First", "Process32Next", "Module32First", "Module32Next",

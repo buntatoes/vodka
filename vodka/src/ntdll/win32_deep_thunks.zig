@@ -77,6 +77,9 @@ extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
 extern "c" fn connect(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
 extern "c" fn send(fd: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
 extern "c" fn recv(fd: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
+extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
+extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+extern "c" fn __errno_location() *c_int;
 
 const AddrInfo = extern struct {
     ai_flags: c_int,
@@ -813,72 +816,698 @@ pub fn thunkBCryptDestroyHash(h_hash: usize) callconv(win64_cc) i32 {
     return 0;
 }
 
-// WinHTTP with dynamic libssl.so TLS + POSIX TCP sockets
+// WinHTTP with dynamic libssl.so TLS (SNI + TLS 1.3 auto-retry) + POSIX TCP sockets
+const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
+const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007;
+const ERROR_WINHTTP_OPERATION_CANCELLED: u32 = 12017;
+const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
+const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030;
+const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150;
+const ERROR_WINHTTP_SECURE_FAILURE: u32 = 12175;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+const SSL_CTRL_MODE: c_int = 33;
+const SSL_MODE_AUTO_RETRY: c_long = 0x00000004;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+const SSL_ERROR_WANT_READ: c_int = 2;
+const SSL_ERROR_WANT_WRITE: c_int = 3;
+
 const SslVTable = struct {
     probed: bool = false,
     available: bool = false,
     tls_client_method: ?*const fn () callconv(.c) ?*anyopaque = null,
     ctx_new: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     ctx_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    ctx_ctrl: ?*const fn (?*anyopaque, c_int, c_long, ?*anyopaque) callconv(.c) c_long = null,
     ssl_new: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     ssl_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
     ssl_set_fd: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
+    ssl_ctrl: ?*const fn (?*anyopaque, c_int, c_long, ?*anyopaque) callconv(.c) c_long = null,
     ssl_connect: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
     ssl_write: ?*const fn (?*anyopaque, [*]const u8, c_int) callconv(.c) c_int = null,
     ssl_read: ?*const fn (?*anyopaque, [*]u8, c_int) callconv(.c) c_int = null,
+    ssl_get_error: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
 };
 var g_ssl = SslVTable{};
 
 fn ensureSslLoaded() bool {
     if (g_ssl.probed) return g_ssl.available;
     g_ssl.probed = true;
-    const h = dlopen("libssl.so.4", RTLD_NOW | RTLD_LOCAL) orelse
-        dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL) orelse
-        dlopen("libssl.so", RTLD_NOW | RTLD_LOCAL) orelse return false;
+    const h = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL) orelse
+        dlopen("libssl.so.4", RTLD_NOW | RTLD_LOCAL) orelse
+        dlopen("libssl.so", RTLD_NOW | RTLD_LOCAL) orelse
+        dlopen("libssl.so.1.1", RTLD_NOW | RTLD_LOCAL) orelse return false;
     g_ssl.tls_client_method = if (dlsym(h, "TLS_client_method")) |p| @ptrCast(@alignCast(p)) else return false;
     g_ssl.ctx_new = if (dlsym(h, "SSL_CTX_new")) |p| @ptrCast(@alignCast(p)) else return false;
     g_ssl.ctx_free = if (dlsym(h, "SSL_CTX_free")) |p| @ptrCast(@alignCast(p)) else null;
+    g_ssl.ctx_ctrl = if (dlsym(h, "SSL_CTX_ctrl")) |p| @ptrCast(@alignCast(p)) else null;
     g_ssl.ssl_new = if (dlsym(h, "SSL_new")) |p| @ptrCast(@alignCast(p)) else return false;
     g_ssl.ssl_free = if (dlsym(h, "SSL_free")) |p| @ptrCast(@alignCast(p)) else null;
     g_ssl.ssl_set_fd = if (dlsym(h, "SSL_set_fd")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ssl_ctrl = if (dlsym(h, "SSL_ctrl")) |p| @ptrCast(@alignCast(p)) else null;
     g_ssl.ssl_connect = if (dlsym(h, "SSL_connect")) |p| @ptrCast(@alignCast(p)) else return false;
     g_ssl.ssl_write = if (dlsym(h, "SSL_write")) |p| @ptrCast(@alignCast(p)) else return false;
     g_ssl.ssl_read = if (dlsym(h, "SSL_read")) |p| @ptrCast(@alignCast(p)) else return false;
+    g_ssl.ssl_get_error = if (dlsym(h, "SSL_get_error")) |p| @ptrCast(@alignCast(p)) else null;
     g_ssl.available = true;
     return true;
+}
+
+fn traceHttpEnabled() bool {
+    return std.c.getenv("VODKA_TRACE_HTTP") != null;
 }
 
 const WinHttpObjKind = enum { session, connect, request };
 const WinHttpObj = struct {
     kind: WinHttpObjKind,
+    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    user_agent: [128]u8 = @splat(0),
+    user_agent_len: usize = 0,
     host: [256]u8 = @splat(0),
     host_len: usize = 0,
-    port: u16 = 80,
+    port: u16 = 0,
     verb: [16]u8 = @splat(0),
     verb_len: usize = 0,
-    path: [512]u8 = @splat(0),
-    path_len: usize = 0,
+    path: ?[]u8 = null,
     secure: bool = false,
-    sock_fd: c_int = -1,
+    connect_timeout_ms: u32 = 30000,
+    send_timeout_ms: u32 = 30000,
+    recv_timeout_ms: u32 = 30000,
+    redirect_policy: u32 = 1, // 0=NEVER, 1=DISALLOW_HTTPS_TO_HTTP (default), 2=ALWAYS
+    sock_fd: std.atomic.Value(c_int) = std.atomic.Value(c_int).init(-1),
     ssl_ctx: ?*anyopaque = null,
     ssl: ?*anyopaque = null,
+    req_headers: ?[]u8 = null,
+    saved_extra_hdrs: ?[]u8 = null,
+    saved_body: ?[]u8 = null,
+    resp_raw_headers: ?[]u8 = null,
+    resp_status_text: [64]u8 = @splat(0),
+    resp_status_text_len: usize = 0,
     resp_body: ?[]u8 = null,
     resp_pos: usize = 0,
     status_code: u32 = 200,
+
+    fn retain(self: *WinHttpObj) void {
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
+    }
+
+    fn release(self: *WinHttpObj) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.resetTransport();
+            if (self.path) |p| std.heap.c_allocator.free(p);
+            if (self.req_headers) |rh| std.heap.c_allocator.free(rh);
+            if (self.saved_extra_hdrs) |sh| std.heap.c_allocator.free(sh);
+            if (self.saved_body) |sb| std.heap.c_allocator.free(sb);
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    fn resetTransport(self: *WinHttpObj) void {
+        if (self.ssl) |s| if (g_ssl.ssl_free) |f| f(s);
+        if (self.ssl_ctx) |c| if (g_ssl.ctx_free) |f| f(c);
+        const fd = self.sock_fd.swap(-1, .acq_rel);
+        if (fd >= 0) _ = close(fd);
+        if (self.resp_raw_headers) |h| std.heap.c_allocator.free(h);
+        if (self.resp_body) |b| std.heap.c_allocator.free(b);
+        self.ssl = null;
+        self.ssl_ctx = null;
+        self.resp_raw_headers = null;
+        self.resp_body = null;
+        self.resp_pos = 0;
+        self.resp_status_text_len = 0;
+    }
 };
 
-pub fn thunkWinHttpOpen(_: ?[*:0]const u16, _: u32, _: ?[*:0]const u16, _: ?[*:0]const u16, _: u32) callconv(win64_cc) usize {
-    const o = std.heap.c_allocator.create(WinHttpObj) catch return 0;
+fn utf16SliceToUtf8Alloc(alloc: std.mem.Allocator, ptr: [*:0]const u16, len_arg: u32) ![]u8 {
+    var slice: []const u16 = undefined;
+    if (len_arg == 0xFFFF_FFFF) {
+        slice = std.mem.span(ptr);
+    } else {
+        const raw: [*]const u16 = @ptrCast(ptr);
+        slice = raw[0..len_arg];
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (slice) |cu| {
+        if (cu == 0) break;
+        if (cu < 0x80) {
+            try out.append(alloc, @intCast(cu));
+        } else if (cu < 0x800) {
+            try out.append(alloc, @intCast(0xC0 | (cu >> 6)));
+            try out.append(alloc, @intCast(0x80 | (cu & 0x3F)));
+        } else {
+            try out.append(alloc, @intCast(0xE0 | (cu >> 12)));
+            try out.append(alloc, @intCast(0x80 | ((cu >> 6) & 0x3F)));
+            try out.append(alloc, @intCast(0x80 | (cu & 0x3F)));
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn containsHeaderIgnoreCase(headers: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, headers, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len > name.len and line[name.len] == ':' and std.ascii.eqlIgnoreCase(line[0..name.len], name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn findHeaderValueIgnoreCase(raw_headers: []const u8, name: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, raw_headers, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len > name.len and line[name.len] == ':' and std.ascii.eqlIgnoreCase(line[0..name.len], name)) {
+            return std.mem.trim(u8, line[name.len + 1 ..], " \t\r");
+        }
+    }
+    return null;
+}
+
+fn hasChunkedTransferEncoding(hdr_slice: []const u8) bool {
+    const te = findHeaderValueIgnoreCase(hdr_slice, "Transfer-Encoding") orelse return false;
+    var tok_it = std.mem.splitScalar(u8, te, ',');
+    while (tok_it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tok, " \t"), "chunked")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parseHttpStatusCode(hdr_slice: []const u8) u32 {
+    const status_line_end = std.mem.indexOf(u8, hdr_slice, "\r\n") orelse hdr_slice.len;
+    const status_line = hdr_slice[0..status_line_end];
+    if (std.mem.indexOfScalar(u8, status_line, ' ')) |sp1| {
+        const after_ver = std.mem.trimStart(u8, status_line[sp1 + 1 ..], " ");
+        if (after_ver.len >= 3) {
+            return std.fmt.parseInt(u32, after_ver[0..3], 10) catch 200;
+        }
+    }
+    return 200;
+}
+
+fn isChunkedBodyComplete(src: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < src.len) {
+        const line_end = std.mem.indexOfPos(u8, src, pos, "\r\n") orelse return false;
+        const size_line = std.mem.trim(u8, src[pos..line_end], " \t");
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        if (hex_str.len == 0) return false;
+        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch return false;
+        pos = line_end + 2;
+        if (chunk_len == 0) {
+            if (pos + 2 <= src.len and src[pos] == '\r' and src[pos + 1] == '\n') return true;
+            if (std.mem.indexOfPos(u8, src, pos, "\r\n\r\n") != null) return true;
+            return false;
+        }
+        if (pos + chunk_len + 2 > src.len) return false;
+        pos += chunk_len + 2;
+    }
+    return false;
+}
+
+fn decodeChunkedBody(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var pos: usize = 0;
+    while (pos < src.len) {
+        const line_end = std.mem.indexOfPos(u8, src, pos, "\r\n") orelse break;
+        const size_line = std.mem.trim(u8, src[pos..line_end], " \t");
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        if (hex_str.len == 0) break;
+        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch break;
+        pos = line_end + 2;
+        if (chunk_len == 0) break;
+        if (pos + chunk_len > src.len) {
+            try out.appendSlice(alloc, src[pos..]);
+            break;
+        }
+        try out.appendSlice(alloc, src[pos .. pos + chunk_len]);
+        pos += chunk_len;
+        if (pos + 2 <= src.len and src[pos] == '\r' and src[pos + 1] == '\n') pos += 2;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn writeUtf16QueryResult(val: []const u8, out_buf: ?*anyopaque, out_len: ?*u32) i32 {
+    const needed_bytes: u32 = @intCast((val.len + 1) * 2);
+    const len_ptr = out_len orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if (out_buf == null or len_ptr.* < needed_bytes) {
+        len_ptr.* = needed_bytes;
+        os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    const dst: [*]u16 = @ptrCast(@alignCast(out_buf.?));
+    for (val, 0..) |ch, i| {
+        dst[i] = ch;
+    }
+    dst[val.len] = 0;
+    len_ptr.* = @intCast(val.len * 2);
+    return 1;
+}
+
+fn writeAllTransport(req: *WinHttpObj, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        if (req.closed.load(.acquire)) return false;
+        const rem = data[off..];
+        const n: isize = if (req.ssl) |s| blk: {
+            const chunk: c_int = @intCast(@min(rem.len, 65536));
+            const r = g_ssl.ssl_write.?(s, rem.ptr, chunk);
+            if (r <= 0) {
+                if (g_ssl.ssl_get_error) |get_err| {
+                    const ssl_err = get_err(s, r);
+                    if (ssl_err == SSL_ERROR_WANT_READ or ssl_err == SSL_ERROR_WANT_WRITE) {
+                        continue;
+                    }
+                }
+            }
+            break :blk r;
+        } else blk: {
+            const fd = req.sock_fd.load(.acquire);
+            if (fd < 0) return false;
+            const r = send(fd, rem.ptr, rem.len, 0);
+            if (r < 0 and __errno_location().* == 4) continue; // EINTR
+            break :blk r;
+        };
+        if (n <= 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+fn applyRedirectLocation(req: *WinHttpObj, loc_raw: []const u8) bool {
+    const alloc = std.heap.c_allocator;
+    const loc = std.mem.trim(u8, loc_raw, " \t\r\n");
+    if (loc.len == 0) return false;
+
+    const is_https = loc.len >= 8 and std.ascii.eqlIgnoreCase(loc[0..8], "https://");
+    const is_http = loc.len >= 7 and std.ascii.eqlIgnoreCase(loc[0..7], "http://");
+    const is_scheme_rel = loc.len >= 2 and loc[0] == '/' and loc[1] == '/';
+
+    if (is_https or is_http or is_scheme_rel) {
+        const next_secure = if (is_https) true else if (is_http) false else req.secure;
+        if (req.secure and !next_secure and req.redirect_policy == 1) {
+            return false; // WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        }
+        const rest = if (is_https) loc[8..] else if (is_http) loc[7..] else loc[2..];
+        const path_idx = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+        const authority = rest[0..path_idx];
+        if (authority.len == 0) return false;
+
+        var next_host: []const u8 = authority;
+        var next_port: u16 = if (next_secure) 443 else 80;
+        if (authority[0] == '[') {
+            if (std.mem.indexOfScalar(u8, authority, ']')) |rb| {
+                next_host = authority[1..rb];
+                if (rb + 1 < authority.len and authority[rb + 1] == ':') {
+                    next_port = std.fmt.parseInt(u16, authority[rb + 2 ..], 10) catch next_port;
+                }
+            }
+        } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| {
+            if (std.fmt.parseInt(u16, authority[colon + 1 ..], 10)) |p| {
+                next_host = authority[0..colon];
+                next_port = p;
+            } else |_| {}
+        }
+
+        const n = @min(next_host.len, req.host.len - 1);
+        @memcpy(req.host[0..n], next_host[0..n]);
+        req.host[n] = 0;
+        req.host_len = n;
+        req.port = next_port;
+        req.secure = next_secure;
+
+        const tail = rest[path_idx..];
+        const hash_idx = std.mem.indexOfScalar(u8, tail, '#') orelse tail.len;
+        const clean_tail = tail[0..hash_idx];
+        const next_path = if (clean_tail.len == 0)
+            (alloc.dupe(u8, "/") catch return false)
+        else if (clean_tail[0] == '/')
+            (alloc.dupe(u8, clean_tail) catch return false)
+        else
+            (std.fmt.allocPrint(alloc, "/{s}", .{clean_tail}) catch return false);
+        if (req.path) |old| alloc.free(old);
+        req.path = next_path;
+        return true;
+    }
+
+    const hash_idx = std.mem.indexOfScalar(u8, loc, '#') orelse loc.len;
+    const clean_loc = loc[0..hash_idx];
+    const next_path = if (clean_loc.len > 0 and clean_loc[0] == '/')
+        (alloc.dupe(u8, clean_loc) catch return false)
+    else blk: {
+        const cur_path = req.path orelse "/";
+        const slash = std.mem.lastIndexOfScalar(u8, cur_path, '/') orelse 0;
+        break :blk std.fmt.allocPrint(alloc, "{s}/{s}", .{ cur_path[0..slash], clean_loc }) catch return false;
+    };
+    if (req.path) |old| alloc.free(old);
+    req.path = next_path;
+    return true;
+}
+
+fn performHttpSend(
+    req: *WinHttpObj,
+    extra_hdrs_slice: []const u8,
+    opt_data: ?[*]const u8,
+    opt_len: u32,
+    total_len: u32,
+) i32 {
+    if (req.closed.load(.acquire)) {
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_OPERATION_CANCELLED);
+        return 0;
+    }
+    req.resetTransport();
+    const alloc = std.heap.c_allocator;
+
+    const eff_port: u16 = if (req.port != 0) req.port else (if (req.secure) 443 else 80);
+    var port_buf: [16]u8 = undefined;
+    const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{eff_port}, 0) catch {
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_CANNOT_CONNECT);
+        return 0;
+    };
+    const host_z = alloc.dupeSentinel(u8, req.host[0..req.host_len], 0) catch {
+        os_thunks.thunkSetLastError(8);
+        return 0;
+    };
+    defer alloc.free(host_z);
+
+    var hints = std.mem.zeroes(AddrInfo);
+    hints.ai_family = 0; // AF_UNSPEC (IPv4 or IPv6)
+    hints.ai_socktype = 1; // SOCK_STREAM
+    var res: ?*AddrInfo = null;
+    if (getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res) != 0 or res == null) {
+        std.debug.print("vodka-winhttp: fail step=dns host={s} port={d}\n", .{ req.host[0..req.host_len], eff_port });
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+        return 0;
+    }
+    defer freeaddrinfo(res.?);
+
+    var fd: c_int = -1;
+    var last_connect_errno: c_int = 0;
+    const base_conn_ms = if (req.connect_timeout_ms > 0) req.connect_timeout_ms else 15000;
+    // Prefer IPv4 candidates first, then IPv6/other, to avoid blackholed IPv6 SYN stalls while still supporting IPv6-only hosts.
+    for ([_]bool{ true, false }) |want_ipv4| {
+        if (fd >= 0) break;
+        var cur_ai: ?*AddrInfo = res;
+        while (cur_ai) |ai| : (cur_ai = ai.ai_next) {
+            const is_ipv4 = ai.ai_family == 2; // AF_INET
+            if (is_ipv4 != want_ipv4) continue;
+            if (req.closed.load(.acquire)) {
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_OPERATION_CANCELLED);
+                return 0;
+            }
+            const s = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+            if (s < 0) continue;
+            const has_more = ai.ai_next != null or want_ipv4;
+            const attempt_ms = if (has_more) @min(base_conn_ms, 4000) else base_conn_ms;
+            const tv_conn = Timeval{ .tv_sec = @intCast(attempt_ms / 1000), .tv_usec = @intCast((attempt_ms % 1000) * 1000) };
+            _ = setsockopt(s, 1, 21, &tv_conn, @sizeOf(Timeval)); // SOL_SOCKET, SO_SNDTIMEO for connect()
+            if (connect(s, ai.ai_addr.?, ai.ai_addrlen) == 0) {
+                fd = s;
+                break;
+            }
+            last_connect_errno = __errno_location().*;
+            _ = close(s);
+        }
+    }
+    if (fd < 0) {
+        std.debug.print("vodka-winhttp: fail step=connect host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, last_connect_errno });
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_CANNOT_CONNECT);
+        return 0;
+    }
+    const tv_send = Timeval{ .tv_sec = @intCast(req.send_timeout_ms / 1000), .tv_usec = @intCast((req.send_timeout_ms % 1000) * 1000) };
+    const tv_recv = Timeval{ .tv_sec = @intCast(req.recv_timeout_ms / 1000), .tv_usec = @intCast((req.recv_timeout_ms % 1000) * 1000) };
+    _ = setsockopt(fd, 1, 21, &tv_send, @sizeOf(Timeval)); // SOL_SOCKET, SO_SNDTIMEO
+    _ = setsockopt(fd, 1, 20, &tv_recv, @sizeOf(Timeval)); // SOL_SOCKET, SO_RCVTIMEO
+    req.sock_fd.store(fd, .release);
+
+    if (req.secure) {
+        if (!ensureSslLoaded()) {
+            std.debug.print("vodka-winhttp: fail step=ssl_load host={s} port={d}\n", .{ req.host[0..req.host_len], eff_port });
+            req.resetTransport();
+            os_thunks.thunkSetLastError(ERROR_WINHTTP_SECURE_FAILURE);
+            return 0;
+        }
+        const ctx = g_ssl.ctx_new.?(g_ssl.tls_client_method.?()) orelse {
+            std.debug.print("vodka-winhttp: fail step=ssl_ctx host={s} port={d}\n", .{ req.host[0..req.host_len], eff_port });
+            req.resetTransport();
+            os_thunks.thunkSetLastError(ERROR_WINHTTP_SECURE_FAILURE);
+            return 0;
+        };
+        if (g_ssl.ctx_ctrl) |ctx_ctrl| {
+            _ = ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, null);
+        }
+        const ssl = g_ssl.ssl_new.?(ctx) orelse {
+            if (g_ssl.ctx_free) |f| f(ctx);
+            req.resetTransport();
+            os_thunks.thunkSetLastError(ERROR_WINHTTP_SECURE_FAILURE);
+            return 0;
+        };
+        _ = g_ssl.ssl_set_fd.?(ssl, fd);
+        if (g_ssl.ssl_ctrl) |ctrl| {
+            _ = ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, @ptrCast(@constCast(host_z.ptr)));
+        }
+        const conn_rc = g_ssl.ssl_connect.?(ssl);
+        if (conn_rc <= 0) {
+            const ssl_err = if (g_ssl.ssl_get_error) |ge| ge(ssl, conn_rc) else -1;
+            std.debug.print("vodka-winhttp: fail step=ssl_connect host={s} port={d} ssl_err={d}\n", .{ req.host[0..req.host_len], eff_port, ssl_err });
+            if (g_ssl.ssl_free) |f| f(ssl);
+            if (g_ssl.ctx_free) |f| f(ctx);
+            req.resetTransport();
+            os_thunks.thunkSetLastError(ERROR_WINHTTP_SECURE_FAILURE);
+            return 0;
+        }
+        req.ssl_ctx = ctx;
+        req.ssl = ssl;
+    }
+
+    var req_buf: std.ArrayList(u8) = .empty;
+    defer req_buf.deinit(alloc);
+    const req_path = req.path orelse "/";
+    req_buf.print(alloc, "{s} {s} HTTP/1.1\r\n", .{ req.verb[0..req.verb_len], req_path }) catch {
+        os_thunks.thunkSetLastError(8);
+        return 0;
+    };
+    if (!containsHeaderIgnoreCase(extra_hdrs_slice, "Host")) {
+        const default_port: u16 = if (req.secure) 443 else 80;
+        if (eff_port == default_port) {
+            req_buf.print(alloc, "Host: {s}\r\n", .{req.host[0..req.host_len]}) catch {};
+        } else {
+            req_buf.print(alloc, "Host: {s}:{d}\r\n", .{ req.host[0..req.host_len], eff_port }) catch {};
+        }
+    }
+    if (!containsHeaderIgnoreCase(extra_hdrs_slice, "User-Agent")) {
+        const ua = if (req.user_agent_len > 0) req.user_agent[0..req.user_agent_len] else "WinHTTP";
+        req_buf.print(alloc, "User-Agent: {s}\r\n", .{ua}) catch {};
+    }
+    if (!containsHeaderIgnoreCase(extra_hdrs_slice, "Connection")) {
+        req_buf.appendSlice(alloc, "Connection: close\r\n") catch {};
+    }
+    const body_total = @max(total_len, opt_len);
+    const verb = req.verb[0..req.verb_len];
+    const has_body_verb = std.ascii.eqlIgnoreCase(verb, "POST") or std.ascii.eqlIgnoreCase(verb, "PUT") or std.ascii.eqlIgnoreCase(verb, "PATCH");
+    if ((body_total > 0 or has_body_verb) and !containsHeaderIgnoreCase(extra_hdrs_slice, "Content-Length")) {
+        req_buf.print(alloc, "Content-Length: {d}\r\n", .{body_total}) catch {};
+    }
+    if (extra_hdrs_slice.len > 0) {
+        req_buf.appendSlice(alloc, extra_hdrs_slice) catch {};
+    }
+    req_buf.appendSlice(alloc, "\r\n") catch {};
+
+    if (!writeAllTransport(req, req_buf.items)) {
+        std.debug.print("vodka-winhttp: fail step=write_hdr host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, __errno_location().* });
+        req.resetTransport();
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_CONNECTION_ERROR);
+        return 0;
+    }
+    if (opt_data != null and opt_len > 0) {
+        if (!writeAllTransport(req, opt_data.?[0..opt_len])) {
+            std.debug.print("vodka-winhttp: fail step=write_body host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, __errno_location().* });
+            req.resetTransport();
+            os_thunks.thunkSetLastError(ERROR_WINHTTP_CONNECTION_ERROR);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+fn readSingleHttpResponse(req: *WinHttpObj) i32 {
+    const fd_check = req.sock_fd.load(.acquire);
+    if (fd_check < 0 and req.ssl == null) {
+        std.debug.print("vodka-winhttp: fail step=not_connected host={s} port={d}\n", .{ req.host[0..req.host_len], req.port });
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_CONNECTION_ERROR);
+        return 0;
+    }
+    const alloc = std.heap.c_allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var buf: [4096]u8 = undefined;
+    var response_complete = false;
+    var parsed_content_length: ?usize = null;
+
+    while (true) {
+        // Check HTTP/1.1 framing completion as bytes arrive so we never stall waiting for keep-alive EOF.
+        while (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |sep| {
+            const hdr_part = raw.items[0 .. sep + 2];
+            const st_code = parseHttpStatusCode(hdr_part);
+            if (st_code >= 100 and st_code < 200) {
+                const rem_len = raw.items.len - (sep + 4);
+                if (rem_len > 0) std.mem.copyForwards(u8, raw.items[0..rem_len], raw.items[sep + 4 ..]);
+                raw.items.len = rem_len;
+                continue;
+            }
+            const body_part = raw.items[sep + 4 ..];
+            const no_body = std.ascii.eqlIgnoreCase(req.verb[0..req.verb_len], "HEAD") or
+                st_code == 204 or st_code == 304;
+            if (no_body) {
+                response_complete = true;
+            } else if (hasChunkedTransferEncoding(hdr_part)) {
+                if (isChunkedBodyComplete(body_part)) response_complete = true;
+            } else if (findHeaderValueIgnoreCase(hdr_part, "Content-Length")) |cl_str| {
+                if (std.fmt.parseInt(usize, cl_str, 10)) |cl| {
+                    parsed_content_length = cl;
+                    if (body_part.len >= cl) response_complete = true;
+                } else |_| {}
+            }
+            break;
+        }
+        if (response_complete) break;
+        if (req.closed.load(.acquire)) break;
+
+        const n: isize = if (req.ssl) |s| blk: {
+            const r = g_ssl.ssl_read.?(s, &buf, @intCast(buf.len));
+            if (r <= 0) {
+                if (g_ssl.ssl_get_error) |get_err| {
+                    const ssl_err = get_err(s, r);
+                    if ((ssl_err == SSL_ERROR_WANT_READ or ssl_err == SSL_ERROR_WANT_WRITE) and !req.closed.load(.acquire)) {
+                        continue;
+                    }
+                }
+            }
+            break :blk r;
+        } else blk: {
+            const fd = req.sock_fd.load(.acquire);
+            if (fd < 0) break;
+            const r = recv(fd, &buf, buf.len, 0);
+            if (r < 0 and __errno_location().* == 4 and !req.closed.load(.acquire)) continue; // EINTR
+            break :blk r;
+        };
+        if (n <= 0) break;
+        raw.appendSlice(alloc, buf[0..@intCast(n)]) catch break;
+        if (raw.items.len > 16 * 1024 * 1024) break;
+    }
+
+    if (req.closed.load(.acquire)) {
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_OPERATION_CANCELLED);
+        return 0;
+    }
+    if (raw.items.len == 0) {
+        std.debug.print("vodka-winhttp: fail step=recv_empty host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], req.port, __errno_location().* });
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_TIMEOUT);
+        return 0;
+    }
+
+    const header_end = std.mem.indexOf(u8, raw.items, "\r\n\r\n");
+    const hdr_slice = if (header_end) |sep| raw.items[0 .. sep + 2] else raw.items;
+    var body_raw = if (header_end) |sep| raw.items[sep + 4 ..] else raw.items[raw.items.len..];
+
+    req.status_code = parseHttpStatusCode(hdr_slice);
+    req.resp_status_text_len = 0;
+    const status_line_end = std.mem.indexOf(u8, hdr_slice, "\r\n") orelse hdr_slice.len;
+    const status_line = hdr_slice[0..status_line_end];
+    if (std.mem.indexOfScalar(u8, status_line, ' ')) |sp1| {
+        const after_ver = std.mem.trimStart(u8, status_line[sp1 + 1 ..], " ");
+        if (after_ver.len >= 3) {
+            const reason = std.mem.trim(u8, after_ver[3..], " \t");
+            const rn = @min(reason.len, req.resp_status_text.len - 1);
+            @memcpy(req.resp_status_text[0..rn], reason[0..rn]);
+            req.resp_status_text_len = rn;
+        }
+    }
+
+    if (req.resp_raw_headers) |prev| alloc.free(prev);
+    req.resp_raw_headers = alloc.dupe(u8, hdr_slice) catch null;
+
+    const is_chunked = hasChunkedTransferEncoding(hdr_slice);
+    if (!is_chunked) {
+        if (parsed_content_length) |cl| {
+            if (body_raw.len > cl) body_raw = body_raw[0..cl];
+        }
+    }
+    if (req.resp_body) |prev| alloc.free(prev);
+    req.resp_body = if (is_chunked)
+        (decodeChunkedBody(alloc, body_raw) catch alloc.dupe(u8, body_raw) catch null)
+    else
+        (alloc.dupe(u8, body_raw) catch null);
+    req.resp_pos = 0;
+
+    if (traceHttpEnabled()) {
+        const blen: usize = if (req.resp_body) |b| b.len else 0;
+        std.debug.print("vodka-winhttp: {s} {s}:{d}{s} -> {d} ({d} bytes)\n", .{
+            req.verb[0..req.verb_len],
+            req.host[0..req.host_len],
+            req.port,
+            req.path orelse "/",
+            req.status_code,
+            blen,
+        });
+    }
+    return 1;
+}
+
+pub fn thunkWinHttpOpen(agent_w: ?[*:0]const u16, _: u32, _: ?[*:0]const u16, _: ?[*:0]const u16, _: u32) callconv(win64_cc) usize {
+    const o = std.heap.c_allocator.create(WinHttpObj) catch {
+        os_thunks.thunkSetLastError(8);
+        return 0;
+    };
     o.* = .{ .kind = .session };
+    if (agent_w) |aw| {
+        if (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, aw)) |ua| {
+            defer std.heap.c_allocator.free(ua);
+            const n = @min(ua.len, o.user_agent.len - 1);
+            @memcpy(o.user_agent[0..n], ua[0..n]);
+            o.user_agent_len = n;
+        } else |_| {}
+    }
     return @intFromPtr(o);
 }
 
-pub fn thunkWinHttpConnect(_: usize, host_w: ?[*:0]const u16, port: u16, _: u32) callconv(win64_cc) usize {
-    const hw = host_w orelse return 0;
-    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, hw) catch return 0;
+pub fn thunkWinHttpConnect(h_sess: usize, host_w: ?[*:0]const u16, port: u16, _: u32) callconv(win64_cc) usize {
+    const hw = host_w orelse {
+        std.debug.print("vodka-winhttp: fail step=connect_null_host\n", .{});
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    const utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, hw) catch {
+        os_thunks.thunkSetLastError(8);
+        return 0;
+    };
     defer std.heap.c_allocator.free(utf8);
-    const o = std.heap.c_allocator.create(WinHttpObj) catch return 0;
-    o.* = .{ .kind = .connect, .port = if (port != 0) port else 80 };
+    const o = std.heap.c_allocator.create(WinHttpObj) catch {
+        os_thunks.thunkSetLastError(8);
+        return 0;
+    };
+    o.* = .{ .kind = .connect, .port = port };
+    if (h_sess != 0) {
+        const sess: *WinHttpObj = @ptrFromInt(h_sess);
+        o.user_agent = sess.user_agent;
+        o.user_agent_len = sess.user_agent_len;
+        o.connect_timeout_ms = sess.connect_timeout_ms;
+        o.send_timeout_ms = sess.send_timeout_ms;
+        o.recv_timeout_ms = sess.recv_timeout_ms;
+        o.redirect_policy = sess.redirect_policy;
+    }
     const n = @min(utf8.len, o.host.len - 1);
     @memcpy(o.host[0..n], utf8[0..n]);
     o.host_len = n;
@@ -886,118 +1515,270 @@ pub fn thunkWinHttpConnect(_: usize, host_w: ?[*:0]const u16, port: u16, _: u32)
 }
 
 pub fn thunkWinHttpOpenRequest(h_conn: usize, verb_w: ?[*:0]const u16, path_w: ?[*:0]const u16, _: ?[*:0]const u16, _: ?[*:0]const u16, _: ?*const anyopaque, flags: u32) callconv(win64_cc) usize {
-    if (h_conn == 0) return 0;
+    if (h_conn == 0) {
+        std.debug.print("vodka-winhttp: fail step=open_request_null_conn\n", .{});
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     const conn: *WinHttpObj = @ptrFromInt(h_conn);
-    const o = std.heap.c_allocator.create(WinHttpObj) catch return 0;
+    const o = std.heap.c_allocator.create(WinHttpObj) catch {
+        os_thunks.thunkSetLastError(8);
+        return 0;
+    };
+    const is_secure = (flags & 0x00800000) != 0; // WINHTTP_FLAG_SECURE
+    const eff_port: u16 = if (conn.port != 0) conn.port else (if (is_secure) 443 else 80);
     o.* = .{
         .kind = .request,
+        .user_agent = conn.user_agent,
+        .user_agent_len = conn.user_agent_len,
         .host = conn.host,
         .host_len = conn.host_len,
-        .port = conn.port,
-        .secure = (flags & 0x00800000) != 0, // WINHTTP_FLAG_SECURE
+        .port = eff_port,
+        .secure = is_secure,
+        .connect_timeout_ms = conn.connect_timeout_ms,
+        .send_timeout_ms = conn.send_timeout_ms,
+        .recv_timeout_ms = conn.recv_timeout_ms,
+        .redirect_policy = conn.redirect_policy,
     };
     const verb_u = if (verb_w) |vw| (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, vw) catch null) else null;
     defer if (verb_u) |v| std.heap.c_allocator.free(v);
-    const v_str = verb_u orelse "GET";
+    const v_str = if (verb_u != null and verb_u.?.len > 0) verb_u.? else "GET";
     const vn = @min(v_str.len, o.verb.len - 1);
     @memcpy(o.verb[0..vn], v_str[0..vn]);
     o.verb_len = vn;
 
     const path_u = if (path_w) |pw| (path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, pw) catch null) else null;
     defer if (path_u) |p| std.heap.c_allocator.free(p);
-    const p_str = if (path_u != null and path_u.?.len > 0) path_u.? else "/";
-    const pn = @min(p_str.len, o.path.len - 1);
-    @memcpy(o.path[0..pn], p_str[0..pn]);
-    o.path_len = pn;
+    if (path_u) |p_str| {
+        if (p_str.len > 0) {
+            if (p_str[0] == '/') {
+                o.path = std.heap.c_allocator.dupe(u8, p_str) catch null;
+            } else {
+                o.path = std.fmt.allocPrint(std.heap.c_allocator, "/{s}", .{p_str}) catch null;
+            }
+        }
+    }
+    if (o.path == null) {
+        o.path = std.heap.c_allocator.dupe(u8, "/") catch null;
+    }
     return @intFromPtr(o);
 }
 
-pub fn thunkWinHttpSendRequest(h_req: usize, _: ?[*:0]const u16, _: u32, opt_data: ?[*]const u8, opt_len: u32, _: u32, _: usize) callconv(win64_cc) i32 {
-    if (h_req == 0) return 0;
-    const req: *WinHttpObj = @ptrFromInt(h_req);
-    const alloc = std.heap.c_allocator;
+pub fn thunkWinHttpSetOption(h: usize, option: u32, buf: ?*const anyopaque, buf_len: u32) callconv(win64_cc) i32 {
+    if (h != 0 and buf != null and buf_len >= 4) {
+        const o: *WinHttpObj = @ptrFromInt(h);
+        const val = @as(*const u32, @ptrCast(@alignCast(buf.?))).*;
+        switch (option) {
+            3 => o.connect_timeout_ms = val, // WINHTTP_OPTION_CONNECT_TIMEOUT
+            5 => o.send_timeout_ms = val, // WINHTTP_OPTION_SEND_TIMEOUT
+            6 => o.recv_timeout_ms = val, // WINHTTP_OPTION_RECEIVE_TIMEOUT
+            88 => o.redirect_policy = val, // WINHTTP_OPTION_REDIRECT_POLICY
+            else => {},
+        }
+    }
+    return 1;
+}
 
-    var port_buf: [16]u8 = undefined;
-    const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{req.port}, 0) catch return 0;
-    const host_z = alloc.dupeSentinel(u8, req.host[0..req.host_len], 0) catch return 0;
-    defer alloc.free(host_z);
-
-    var hints = std.mem.zeroes(AddrInfo);
-    hints.ai_family = 2; // AF_INET
-    hints.ai_socktype = 1; // SOCK_STREAM
-    var res: ?*AddrInfo = null;
-    if (getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res) != 0 or res == null) return 0;
-    defer freeaddrinfo(res.?);
-
-    const fd = socket(res.?.ai_family, res.?.ai_socktype, res.?.ai_protocol);
-    if (fd < 0) return 0;
-    if (connect(fd, res.?.ai_addr.?, res.?.ai_addrlen) != 0) {
-        _ = close(fd);
+pub fn thunkWinHttpQueryOption(h: usize, option: u32, buf: ?*anyopaque, buf_len: ?*u32) callconv(win64_cc) i32 {
+    if (h == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    req.sock_fd = fd;
+    const o: *WinHttpObj = @ptrFromInt(h);
+    const lp = buf_len orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if (option == 3 or option == 5 or option == 6 or option == 88) {
+        if (buf == null or lp.* < 4) {
+            lp.* = 4;
+            os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        const out_u32: *u32 = @ptrCast(@alignCast(buf.?));
+        out_u32.* = switch (option) {
+            3 => o.connect_timeout_ms,
+            5 => o.send_timeout_ms,
+            6 => o.recv_timeout_ms,
+            else => o.redirect_policy,
+        };
+        lp.* = 4;
+        return 1;
+    }
+    lp.* = 0;
+    return 1;
+}
 
-    if (req.secure) {
-        if (!ensureSslLoaded()) return 0;
-        const ctx = g_ssl.ctx_new.?(g_ssl.tls_client_method.?()) orelse return 0;
-        const ssl = g_ssl.ssl_new.?(ctx) orelse return 0;
-        _ = g_ssl.ssl_set_fd.?(ssl, fd);
-        if (g_ssl.ssl_connect.?(ssl) <= 0) return 0;
-        req.ssl_ctx = ctx;
-        req.ssl = ssl;
+pub fn thunkWinHttpSetTimeouts(h: usize, _: i32, connect_ms: i32, send_ms: i32, recv_ms: i32) callconv(win64_cc) i32 {
+    if (h != 0) {
+        const o: *WinHttpObj = @ptrFromInt(h);
+        if (connect_ms > 0) o.connect_timeout_ms = @intCast(connect_ms);
+        if (send_ms > 0) o.send_timeout_ms = @intCast(send_ms);
+        if (recv_ms > 0) o.recv_timeout_ms = @intCast(recv_ms);
+    }
+    return 1;
+}
+
+pub fn thunkWinHttpAddRequestHeaders(h_req: usize, headers_w: ?[*:0]const u16, headers_len: u32, _: u32) callconv(win64_cc) i32 {
+    if (h_req == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    const hw = headers_w orelse return 1;
+    if (headers_len == 0) return 1;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    const alloc = std.heap.c_allocator;
+    const add_u8 = utf16SliceToUtf8Alloc(alloc, hw, headers_len) catch return 0;
+    defer alloc.free(add_u8);
+    const trimmed = std.mem.trim(u8, add_u8, "\r\n");
+    if (trimmed.len == 0) return 1;
+
+    var combined: std.ArrayList(u8) = .empty;
+    if (req.req_headers) |prev| {
+        combined.appendSlice(alloc, prev) catch {
+            combined.deinit(alloc);
+            return 0;
+        };
+    }
+    combined.appendSlice(alloc, trimmed) catch {
+        combined.deinit(alloc);
+        return 0;
+    };
+    combined.appendSlice(alloc, "\r\n") catch {
+        combined.deinit(alloc);
+        return 0;
+    };
+    const next_slice = combined.toOwnedSlice(alloc) catch return 0;
+    if (req.req_headers) |prev| alloc.free(prev);
+    req.req_headers = next_slice;
+    return 1;
+}
+
+pub fn thunkWinHttpSendRequest(
+    h_req: usize,
+    headers_w: ?[*:0]const u16,
+    headers_len: u32,
+    opt_data: ?[*]const u8,
+    opt_len: u32,
+    total_len: u32,
+    _: usize,
+) callconv(win64_cc) i32 {
+    if (h_req == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    req.retain();
+    defer req.release();
+
+    const alloc = std.heap.c_allocator;
+    var extra_hdrs: std.ArrayList(u8) = .empty;
+    defer extra_hdrs.deinit(alloc);
+    if (req.req_headers) |rh| {
+        extra_hdrs.appendSlice(alloc, rh) catch {};
+    }
+    if (headers_w) |hw| {
+        if (headers_len != 0) {
+            if (utf16SliceToUtf8Alloc(alloc, hw, headers_len)) |h_u8| {
+                defer alloc.free(h_u8);
+                const tr = std.mem.trim(u8, h_u8, "\r\n");
+                if (tr.len > 0) {
+                    extra_hdrs.appendSlice(alloc, tr) catch {};
+                    extra_hdrs.appendSlice(alloc, "\r\n") catch {};
+                }
+            } else |_| {}
+        }
     }
 
-    const req_str = std.fmt.allocPrint(
-        alloc,
-        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n",
-        .{ req.verb[0..req.verb_len], req.path[0..req.path_len], req.host[0..req.host_len], opt_len },
-    ) catch return 0;
-    defer alloc.free(req_str);
+    if (req.saved_extra_hdrs) |prev| alloc.free(prev);
+    req.saved_extra_hdrs = if (extra_hdrs.items.len > 0) (alloc.dupe(u8, extra_hdrs.items) catch null) else null;
+    if (req.saved_body) |prev| alloc.free(prev);
+    req.saved_body = if (opt_data != null and opt_len > 0 and opt_len <= 2 * 1024 * 1024)
+        (alloc.dupe(u8, opt_data.?[0..opt_len]) catch null)
+    else
+        null;
 
-    if (req.ssl) |s| {
-        _ = g_ssl.ssl_write.?(s, req_str.ptr, @intCast(req_str.len));
-        if (opt_data != null and opt_len > 0) _ = g_ssl.ssl_write.?(s, opt_data.?, @intCast(opt_len));
-    } else {
-        _ = send(fd, req_str.ptr, req_str.len, 0);
-        if (opt_data != null and opt_len > 0) _ = send(fd, opt_data.?, opt_len, 0);
+    return performHttpSend(req, extra_hdrs.items, opt_data, opt_len, total_len);
+}
+
+pub fn thunkWinHttpWriteData(h_req: usize, buf: ?[*]const u8, to_write: u32, out_written: ?*u32) callconv(win64_cc) i32 {
+    if (h_req == 0 or buf == null) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
     }
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    req.retain();
+    defer req.release();
+
+    if (to_write == 0) {
+        if (out_written) |w| w.* = 0;
+        return 1;
+    }
+    if (!writeAllTransport(req, buf.?[0..to_write])) {
+        std.debug.print("vodka-winhttp: fail step=write_data host={s} port={d}\n", .{ req.host[0..req.host_len], req.port });
+        os_thunks.thunkSetLastError(ERROR_WINHTTP_CONNECTION_ERROR);
+        return 0;
+    }
+    if (out_written) |w| w.* = to_write;
     return 1;
 }
 
 pub fn thunkWinHttpReceiveResponse(h_req: usize, _: ?*anyopaque) callconv(win64_cc) i32 {
-    if (h_req == 0) return 0;
+    if (h_req == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     const req: *WinHttpObj = @ptrFromInt(h_req);
-    const alloc = std.heap.c_allocator;
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(alloc);
-    var buf: [4096]u8 = undefined;
+    req.retain();
+    defer req.release();
+
+    var redirects: u32 = 0;
     while (true) {
-        const n: isize = if (req.ssl) |s|
-            g_ssl.ssl_read.?(s, &buf, @intCast(buf.len))
-        else
-            recv(req.sock_fd, &buf, buf.len, 0);
-        if (n <= 0) break;
-        raw.appendSlice(alloc, buf[0..@intCast(n)]) catch break;
-        if (raw.items.len > 4 * 1024 * 1024) break;
-    }
-    if (std.mem.indexOf(u8, raw.items, " ")) |sp1| {
-        if (sp1 + 4 <= raw.items.len) {
-            req.status_code = std.fmt.parseInt(u32, raw.items[sp1 + 1 .. sp1 + 4], 10) catch 200;
+        if (readSingleHttpResponse(req) == 0) return 0;
+
+        const is_redirect = req.status_code == 301 or req.status_code == 302 or
+            req.status_code == 303 or req.status_code == 307 or req.status_code == 308;
+        if (!is_redirect or req.redirect_policy == 0 or redirects >= 10) return 1;
+
+        const hdrs = req.resp_raw_headers orelse return 1;
+        const loc = findHeaderValueIgnoreCase(hdrs, "Location") orelse return 1;
+        const loc_copy = std.heap.c_allocator.dupe(u8, loc) catch return 1;
+        defer std.heap.c_allocator.free(loc_copy);
+
+        if (!applyRedirectLocation(req, loc_copy)) return 1;
+        redirects += 1;
+
+        // Per WinHTTP spec: 301/302/303 change POST -> GET and drop body; 307/308 preserve verb & body.
+        var send_body: ?[*]const u8 = null;
+        var send_body_len: u32 = 0;
+        if (req.status_code == 307 or req.status_code == 308) {
+            if (req.saved_body) |sb| {
+                send_body = sb.ptr;
+                send_body_len = @intCast(sb.len);
+            }
+        } else if (std.ascii.eqlIgnoreCase(req.verb[0..req.verb_len], "POST")) {
+            @memcpy(req.verb[0..3], "GET");
+            req.verb[3] = 0;
+            req.verb_len = 3;
         }
+        const saved_hdrs = req.saved_extra_hdrs orelse "";
+        if (performHttpSend(req, saved_hdrs, send_body, send_body_len, send_body_len) == 0) return 0;
     }
-    const body_slice = if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |sep|
-        raw.items[sep + 4 ..]
-    else
-        raw.items;
-    req.resp_body = alloc.dupe(u8, body_slice) catch null;
-    req.resp_pos = 0;
-    return 1;
 }
 
 pub fn thunkWinHttpQueryDataAvailable(h_req: usize, out_avail: ?*u32) callconv(win64_cc) i32 {
-    const out = out_avail orelse return 0;
-    if (h_req == 0) return 0;
+    const out = out_avail orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if (h_req == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     const req: *WinHttpObj = @ptrFromInt(h_req);
+    req.retain();
+    defer req.release();
+
     const body = req.resp_body orelse {
         out.* = 0;
         return 1;
@@ -1007,9 +1788,18 @@ pub fn thunkWinHttpQueryDataAvailable(h_req: usize, out_avail: ?*u32) callconv(w
 }
 
 pub fn thunkWinHttpReadData(h_req: usize, out_buf: ?[*]u8, to_read: u32, out_read: ?*u32) callconv(win64_cc) i32 {
-    const dst = out_buf orelse return 0;
-    if (h_req == 0) return 0;
+    const dst = out_buf orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if (h_req == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     const req: *WinHttpObj = @ptrFromInt(h_req);
+    req.retain();
+    defer req.release();
+
     const body = req.resp_body orelse {
         if (out_read) |r| r.* = 0;
         return 1;
@@ -1022,30 +1812,125 @@ pub fn thunkWinHttpReadData(h_req: usize, out_buf: ?[*]u8, to_read: u32, out_rea
     return 1;
 }
 
-pub fn thunkWinHttpQueryHeaders(h_req: usize, info_level: u32, _: ?[*:0]const u16, out_buf: ?*anyopaque, out_len: ?*u32, _: ?*u32) callconv(win64_cc) i32 {
-    if (h_req == 0) return 0;
-    const req: *WinHttpObj = @ptrFromInt(h_req);
-    if ((info_level & 0xFFFF) == 19) { // WINHTTP_QUERY_STATUS_CODE
-        if ((info_level & 0x20000000) != 0) { // WINHTTP_QUERY_FLAG_NUMBER
-            if (out_buf) |b| {
-                const p: *u32 = @ptrCast(@alignCast(b));
-                p.* = req.status_code;
-            }
-            if (out_len) |l| l.* = 4;
-            return 1;
-        }
+pub fn thunkWinHttpQueryHeaders(
+    h_req: usize,
+    info_level: u32,
+    name_w: ?[*:0]const u16,
+    out_buf: ?*anyopaque,
+    out_len: ?*u32,
+    _: ?*u32,
+) callconv(win64_cc) i32 {
+    if (h_req == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    return 1;
+    const req: *WinHttpObj = @ptrFromInt(h_req);
+    req.retain();
+    defer req.release();
+
+    const query_id = info_level & 0xFFFF;
+    const want_number = (info_level & 0x20000000) != 0; // WINHTTP_QUERY_FLAG_NUMBER
+    const hdrs = req.resp_raw_headers orelse "";
+
+    switch (query_id) {
+        19 => { // WINHTTP_QUERY_STATUS_CODE
+            if (want_number) {
+                const lp = out_len orelse return 0;
+                if (out_buf == null or lp.* < 4) {
+                    lp.* = 4;
+                    os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+                    return 0;
+                }
+                @as(*u32, @ptrCast(@alignCast(out_buf.?))).* = req.status_code;
+                lp.* = 4;
+                return 1;
+            }
+            var num_buf: [16]u8 = undefined;
+            const s = std.fmt.bufPrint(&num_buf, "{d}", .{req.status_code}) catch "200";
+            return writeUtf16QueryResult(s, out_buf, out_len);
+        },
+        20 => { // WINHTTP_QUERY_STATUS_TEXT
+            const st = if (req.resp_status_text_len > 0) req.resp_status_text[0..req.resp_status_text_len] else "OK";
+            return writeUtf16QueryResult(st, out_buf, out_len);
+        },
+        1 => { // WINHTTP_QUERY_CONTENT_TYPE
+            const val = findHeaderValueIgnoreCase(hdrs, "Content-Type") orelse {
+                std.debug.print("vodka-winhttp: fail step=query_content_type host={s} status={d}\n", .{ req.host[0..req.host_len], req.status_code });
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            };
+            const ok = writeUtf16QueryResult(val, out_buf, out_len);
+            if (ok == 0 and out_buf != null) {
+                std.debug.print("vodka-winhttp: fail step=query_content_type_buf host={s} len={d}\n", .{ req.host[0..req.host_len], val.len });
+            }
+            return ok;
+        },
+        5 => { // WINHTTP_QUERY_CONTENT_LENGTH
+            const body_len: u32 = if (req.resp_body) |b| @intCast(b.len) else 0;
+            const hdr_val = findHeaderValueIgnoreCase(hdrs, "Content-Length");
+            const cl_num: u32 = if (hdr_val) |v| (std.fmt.parseInt(u32, v, 10) catch body_len) else body_len;
+            if (want_number) {
+                const lp = out_len orelse return 0;
+                if (out_buf == null or lp.* < 4) {
+                    lp.* = 4;
+                    os_thunks.thunkSetLastError(ERROR_INSUFFICIENT_BUFFER);
+                    return 0;
+                }
+                @as(*u32, @ptrCast(@alignCast(out_buf.?))).* = cl_num;
+                lp.* = 4;
+                return 1;
+            }
+            var num_buf: [24]u8 = undefined;
+            const s = std.fmt.bufPrint(&num_buf, "{d}", .{cl_num}) catch "0";
+            return writeUtf16QueryResult(s, out_buf, out_len);
+        },
+        21, 22 => { // WINHTTP_QUERY_RAW_HEADERS / WINHTTP_QUERY_RAW_HEADERS_CRLF
+            return writeUtf16QueryResult(hdrs, out_buf, out_len);
+        },
+        33 => { // WINHTTP_QUERY_LOCATION
+            const val = findHeaderValueIgnoreCase(hdrs, "Location") orelse {
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            };
+            return writeUtf16QueryResult(val, out_buf, out_len);
+        },
+        43 => { // WINHTTP_QUERY_SET_COOKIE
+            const val = findHeaderValueIgnoreCase(hdrs, "Set-Cookie") orelse {
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            };
+            return writeUtf16QueryResult(val, out_buf, out_len);
+        },
+        65535 => { // WINHTTP_QUERY_CUSTOM
+            const nw = name_w orelse {
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            };
+            const name_u8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, nw) catch {
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            };
+            defer std.heap.c_allocator.free(name_u8);
+            const val = findHeaderValueIgnoreCase(hdrs, name_u8) orelse {
+                os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                return 0;
+            };
+            return writeUtf16QueryResult(val, out_buf, out_len);
+        },
+        else => {
+            os_thunks.thunkSetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND);
+            return 0;
+        },
+    }
 }
 
 pub fn thunkWinHttpCloseHandle(h: usize) callconv(win64_cc) i32 {
     if (h == 0) return 0;
     const o: *WinHttpObj = @ptrFromInt(h);
-    if (o.ssl) |s| if (g_ssl.ssl_free) |f| f(s);
-    if (o.ssl_ctx) |c| if (g_ssl.ctx_free) |f| f(c);
-    if (o.sock_fd >= 0) _ = close(o.sock_fd);
-    if (o.resp_body) |b| std.heap.c_allocator.free(b);
-    std.heap.c_allocator.destroy(o);
+    o.closed.store(true, .release);
+    const fd = o.sock_fd.load(.acquire);
+    if (fd >= 0) _ = shutdown(fd, 2); // SHUT_RDWR to wake any blocked sync I/O
+    o.release();
     return 1;
 }
 
@@ -1921,7 +2806,12 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         .{ "WinHttpOpen", @intFromPtr(&thunkWinHttpOpen) },
         .{ "WinHttpConnect", @intFromPtr(&thunkWinHttpConnect) },
         .{ "WinHttpOpenRequest", @intFromPtr(&thunkWinHttpOpenRequest) },
+        .{ "WinHttpSetOption", @intFromPtr(&thunkWinHttpSetOption) },
+        .{ "WinHttpQueryOption", @intFromPtr(&thunkWinHttpQueryOption) },
+        .{ "WinHttpSetTimeouts", @intFromPtr(&thunkWinHttpSetTimeouts) },
+        .{ "WinHttpAddRequestHeaders", @intFromPtr(&thunkWinHttpAddRequestHeaders) },
         .{ "WinHttpSendRequest", @intFromPtr(&thunkWinHttpSendRequest) },
+        .{ "WinHttpWriteData", @intFromPtr(&thunkWinHttpWriteData) },
         .{ "WinHttpReceiveResponse", @intFromPtr(&thunkWinHttpReceiveResponse) },
         .{ "WinHttpQueryDataAvailable", @intFromPtr(&thunkWinHttpQueryDataAvailable) },
         .{ "WinHttpReadData", @intFromPtr(&thunkWinHttpReadData) },

@@ -1743,3 +1743,750 @@ test "contract: DirectSound 8 streaming buffer Lock wraparound + Play/Status/Sto
     try std.testing.expectEqual(@as(i32, 0), v.GetStatus(dsb, &status));
     try std.testing.expectEqual(@as(u32, 0), status);
 }
+
+test "contract: concurrent secondary WASAPI IAudioClient isolates stream state and exposes IAudioCaptureClient" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    const ComGuid = extern struct { d1: u32, d2: u16, d3: u16, d4: [8]u8 };
+    const IID_IAudioClient = ComGuid{ .d1 = 0x1cb9ad4c, .d2 = 0xdbfa, .d3 = 0x4c32, .d4 = .{ 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+    const IID_IAudioRenderClient = ComGuid{ .d1 = 0xf294acfc, .d2 = 0x3146, .d3 = 0x4483, .d4 = .{ 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+    const IID_IAudioCaptureClient = ComGuid{ .d1 = 0xc8adbd64, .d2 = 0xe71e, .d3 = 0x48a0, .d4 = .{ 0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17 } };
+
+    const EnumVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        EnumAudioEndpoints: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+        GetDefaultAudioEndpoint: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const DevVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Activate: *const fn (*anyopaque, ?*const anyopaque, u32, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const AcVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Initialize: *const fn (*anyopaque, u32, u32, i64, i64, ?*const audio_thunks.WaveFormatEx, ?*const anyopaque) callconv(win64_cc) i32,
+        GetBufferSize: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+        GetStreamLatency: *const fn (*anyopaque, *i64) callconv(win64_cc) i32,
+        GetCurrentPadding: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+        IsFormatSupported: *const fn (*anyopaque, u32, ?*const audio_thunks.WaveFormatEx, ?*?*audio_thunks.WaveFormatEx) callconv(win64_cc) i32,
+        GetMixFormat: *const fn (*anyopaque, *?*audio_thunks.WaveFormatEx) callconv(win64_cc) i32,
+        GetDevicePeriod: *const fn (*anyopaque, ?*i64, ?*i64) callconv(win64_cc) i32,
+        Start: *const fn (*anyopaque) callconv(win64_cc) i32,
+        Stop: *const fn (*anyopaque) callconv(win64_cc) i32,
+        Reset: *const fn (*anyopaque) callconv(win64_cc) i32,
+        SetEventHandle: *const fn (*anyopaque, usize) callconv(win64_cc) i32,
+        GetService: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const CapVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        GetBuffer: *const fn (*anyopaque, *?[*]u8, *u32, *u32, ?*u64, ?*u64) callconv(win64_cc) i32,
+        ReleaseBuffer: *const fn (*anyopaque, u32) callconv(win64_cc) i32,
+        GetNextPacketSize: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+    };
+
+    const dev_enum = audio_thunks.getMMDeviceEnumerator();
+    const enum_v: *const EnumVtbl = @as(*const *const EnumVtbl, @ptrCast(@alignCast(dev_enum))).*;
+    var dev_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), enum_v.GetDefaultAudioEndpoint(dev_enum, 0, 0, &dev_raw));
+    const dev = dev_raw.?;
+    const dev_v: *const DevVtbl = @as(*const *const DevVtbl, @ptrCast(@alignCast(dev))).*;
+
+    var primary_raw: ?*anyopaque = null;
+    var secondary_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_v.Activate(dev, &IID_IAudioClient, 0x17, null, &primary_raw));
+    try std.testing.expectEqual(@as(i32, 0), dev_v.Activate(dev, &IID_IAudioClient, 0x17, null, &secondary_raw));
+    const ac1 = primary_raw.?;
+    const ac2 = secondary_raw.?;
+    const ac1_v: *const AcVtbl = @as(*const *const AcVtbl, @ptrCast(@alignCast(ac1))).*;
+    const ac2_v: *const AcVtbl = @as(*const *const AcVtbl, @ptrCast(@alignCast(ac2))).*;
+    defer _ = ac1_v.Release(ac1);
+    defer _ = ac2_v.Release(ac2);
+
+    const fmt48 = audio_thunks.WaveFormatEx{ .wFormatTag = 3, .nChannels = 2, .nSamplesPerSec = 48000, .nAvgBytesPerSec = 48000 * 8, .nBlockAlign = 8, .wBitsPerSample = 32, .cbSize = 0 };
+    const fmt16 = audio_thunks.WaveFormatEx{ .wFormatTag = 1, .nChannels = 1, .nSamplesPerSec = 16000, .nAvgBytesPerSec = 16000 * 2, .nBlockAlign = 2, .wBitsPerSample = 16, .cbSize = 0 };
+
+    // Initialize primary client (50ms @ 48kHz = 2400 frames).
+    try std.testing.expectEqual(@as(i32, 0), ac1_v.Initialize(ac1, 0, 0, 500_000, 0, &fmt48, null));
+    var primary_buf_before: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), ac1_v.GetBufferSize(ac1, &primary_buf_before));
+    try std.testing.expect(primary_buf_before >= 2400);
+
+    // Initialize secondary concurrent client (e.g. voice SDK loopback/capture @ 16kHz).
+    try std.testing.expectEqual(@as(i32, 0), ac2_v.Initialize(ac2, 0, 0x00020000, 200_000, 0, &fmt16, null));
+    var secondary_buf: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), ac2_v.GetBufferSize(ac2, &secondary_buf));
+    try std.testing.expect(secondary_buf > 0);
+
+    // Primary client's buffer size and render service must remain intact.
+    var primary_buf_after: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), ac1_v.GetBufferSize(ac1, &primary_buf_after));
+    try std.testing.expectEqual(primary_buf_before, primary_buf_after);
+
+    var rc_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac1_v.GetService(ac1, &IID_IAudioRenderClient, &rc_raw));
+    try std.testing.expect(rc_raw != null);
+
+    // Secondary client exposes IAudioCaptureClient returning AUDCLNT_S_BUFFER_EMPTY cleanly.
+    var cap_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac2_v.GetService(ac2, &IID_IAudioCaptureClient, &cap_raw));
+    const cap = cap_raw.?;
+    const cap_v: *const CapVtbl = @as(*const *const CapVtbl, @ptrCast(@alignCast(cap))).*;
+    var data_ptr: ?[*]u8 = null;
+    var num_frames: u32 = 99;
+    var flags: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0x08890001), cap_v.GetBuffer(cap, &data_ptr, &num_frames, &flags, null, null));
+    try std.testing.expectEqual(@as(u32, 0), num_frames);
+    try std.testing.expectEqual(@as(i32, 0), cap_v.ReleaseBuffer(cap, 0));
+    try std.testing.expectEqual(@as(i32, 0), ac2_v.Stop(ac2));
+    try std.testing.expectEqual(@as(i32, 0), ac1_v.Stop(ac1));
+}
+
+test "contract: WinMM waveOut device caps match waveOutGetNumDevs and deliver CALLBACK_FUNCTION lifecycle notifications" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    try std.testing.expectEqual(@as(u32, 1), audio_thunks.thunkWaveOutGetNumDevs());
+
+    var caps_a: [52]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u32, 0), win32_user_io_thunks.thunkWaveOutGetDevCapsA(0, &caps_a, caps_a.len));
+    try std.testing.expect(caps_a[8] != 0); // szPname populated
+    try std.testing.expectEqual(@as(u32, 2), win32_user_io_thunks.thunkWaveOutGetDevCapsA(1, &caps_a, caps_a.len)); // MMSYSERR_BADDEVICEID
+
+    var caps_w: [84]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u32, 0), win32_user_io_thunks.thunkWaveOutGetDevCapsW(0xFFFF_FFFF, &caps_w, caps_w.len));
+    try std.testing.expect(caps_w[8] != 0);
+
+    const CbState = struct {
+        var saw_open: bool = false;
+        var saw_done: bool = false;
+        var saw_close: bool = false;
+        var last_instance: usize = 0;
+        var last_hdr: usize = 0;
+
+        fn waveProc(_: usize, u_msg: u32, dw_inst: usize, dw_p1: usize, _: usize) callconv(win64_cc) void {
+            last_instance = dw_inst;
+            switch (u_msg) {
+                0x3BB => saw_open = true, // WOM_OPEN
+                0x3BD => { // WOM_DONE
+                    saw_done = true;
+                    last_hdr = dw_p1;
+                },
+                0x3BC => saw_close = true, // WOM_CLOSE
+                else => {},
+            }
+        }
+    };
+    CbState.saw_open = false;
+    CbState.saw_done = false;
+    CbState.saw_close = false;
+    CbState.last_instance = 0;
+    CbState.last_hdr = 0;
+
+    var hwo: usize = 0;
+    const fmt = audio_thunks.WaveFormatEx{ .wFormatTag = 1, .nChannels = 2, .nSamplesPerSec = 48000, .nAvgBytesPerSec = 192000, .nBlockAlign = 4, .wBitsPerSample = 16, .cbSize = 0 };
+    const sentinel_inst: usize = 0xCAFE_BEEF;
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveOutOpen(&hwo, 0, &fmt, @intFromPtr(&CbState.waveProc), sentinel_inst, 0x00030000));
+    try std.testing.expect(hwo != 0);
+    try std.testing.expect(CbState.saw_open);
+    try std.testing.expectEqual(sentinel_inst, CbState.last_instance);
+
+    var pcm: [64]u8 = @splat(0);
+    const WaveHdr = extern struct {
+        lpData: ?[*]u8,
+        dwBufferLength: u32,
+        dwBytesRecorded: u32 = 0,
+        dwUser: usize = 0,
+        dwFlags: u32 = 0x2,
+        dwLoops: u32 = 0,
+        lpNext: ?*anyopaque = null,
+        reserved: usize = 0,
+    };
+    var hdr = WaveHdr{ .lpData = &pcm, .dwBufferLength = pcm.len };
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveOutWrite(hwo, @ptrCast(&hdr), @sizeOf(WaveHdr)));
+    try std.testing.expect(CbState.saw_done);
+    try std.testing.expectEqual(@intFromPtr(&hdr), CbState.last_hdr);
+    try std.testing.expect((hdr.dwFlags & 0x1) != 0); // WHDR_DONE
+
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveOutClose(hwo));
+    try std.testing.expect(CbState.saw_close);
+}
+
+test "contract: WSASendTo and WSARecvFrom perform atomic multi-WSABUF UDP scatter/gather loopback I/O" {
+    try std.testing.expect(dll_dispatch.resolveDllExport("WS2_32.dll", "WSASendTo") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("WS2_32.dll", "WSARecvFrom") != null);
+
+    const s_recv = net_input_thunks.thunkSocket(2, 2, 17); // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+    const s_send = net_input_thunks.thunkSocket(2, 2, 17);
+    try std.testing.expect(s_recv != os_thunks.INVALID_HANDLE_VALUE and s_send != os_thunks.INVALID_HANDLE_VALUE);
+    defer _ = net_input_thunks.thunkClosesocket(s_recv);
+    defer _ = net_input_thunks.thunkClosesocket(s_send);
+
+    const SockAddrIn = extern struct {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [4]u8,
+        sin_zero: [8]u8 = @splat(0),
+    };
+    var bind_addr = SockAddrIn{ .sin_family = 2, .sin_port = 0, .sin_addr = .{ 127, 0, 0, 1 } };
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkBind(s_recv, @ptrCast(&bind_addr), @sizeOf(SockAddrIn)));
+
+    var bound_addr = std.mem.zeroes(SockAddrIn);
+    var bound_len: i32 = @sizeOf(SockAddrIn);
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkGetsockname(s_recv, @ptrCast(&bound_addr), &bound_len));
+    try std.testing.expect(bound_addr.sin_port != 0);
+
+    var part1 = [_]u8{ 'P', 'I', 'N', 'G' };
+    var part2 = [_]u8{ '1', '2', '3', '4' };
+    const send_bufs = [_]win32_user_io_thunks.WsaBuf{
+        .{ .len = part1.len, .buf = &part1 },
+        .{ .len = part2.len, .buf = &part2 },
+    };
+    const h_ev = os_thunks.thunkCreateEventA(null, 1, 0, null);
+    try std.testing.expect(h_ev != 0);
+    defer _ = os_thunks.thunkCloseHandle(h_ev);
+    var ov: [4]usize = .{ 0, 0, 0, h_ev };
+    var bytes_sent: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), win32_user_io_thunks.thunkWSASendTo(s_send, &send_bufs, 2, &bytes_sent, 0, &bound_addr, @sizeOf(SockAddrIn), &ov, null));
+    try std.testing.expectEqual(@as(u32, 8), bytes_sent);
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(h_ev, 0));
+
+    var r1: [4]u8 = @splat(0);
+    var r2: [4]u8 = @splat(0);
+    var recv_bufs = [_]win32_user_io_thunks.WsaBuf{
+        .{ .len = r1.len, .buf = &r1 },
+        .{ .len = r2.len, .buf = &r2 },
+    };
+    var from_addr = std.mem.zeroes(SockAddrIn);
+    var from_len: i32 = @sizeOf(SockAddrIn);
+    var flags: u32 = 0;
+    var bytes_recvd: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), win32_user_io_thunks.thunkWSARecvFrom(s_recv, &recv_bufs, 2, &bytes_recvd, &flags, &from_addr, &from_len, null, null));
+    try std.testing.expectEqual(@as(u32, 8), bytes_recvd);
+    try std.testing.expectEqualStrings("PING", &r1);
+    try std.testing.expectEqualStrings("1234", &r2);
+    try std.testing.expectEqual(@as(u16, 2), from_addr.sin_family);
+}
+
+test "contract: CreateWindowEx delivers CREATESTRUCT with lpCreateParams in WM_CREATE and USER32 resolves SetClassLongPtrW/A" {
+    gui_thunks.resetWindowStateForTest();
+    defer gui_thunks.resetWindowStateForTest();
+
+    // Per-DLL isolation for SetClassLongPtrW/A and GetClassLongPtrA.
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "SetClassLongPtrW") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "SetClassLongPtrA") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("USER32.dll", "GetClassLongPtrA") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("KERNEL32.dll", "SetClassLongPtrW") == null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("OPENGL32.dll", "SetClassLongPtrW") == null);
+
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    const CreateStruct = extern struct {
+        lpCreateParams: ?*anyopaque,
+        hInstance: usize,
+        hMenu: usize,
+        hwndParent: usize,
+        cy: i32,
+        cx: i32,
+        y: i32,
+        x: i32,
+        style: i32,
+        lpszName: ?*const anyopaque,
+        lpszClass: ?*const anyopaque,
+        dwExStyle: u32,
+    };
+    const State = struct {
+        var saw_create: bool = false;
+        var got_param: ?*anyopaque = null;
+        var got_cx: i32 = 0;
+        var got_cy: i32 = 0;
+
+        fn wndProc(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(win64_cc) isize {
+            if (msg == 0x0001 and lp != 0) { // WM_CREATE
+                const cs: *const CreateStruct = @ptrFromInt(@as(usize, @bitCast(lp)));
+                saw_create = true;
+                got_param = cs.lpCreateParams;
+                got_cx = cs.cx;
+                got_cy = cs.cy;
+            }
+            return gui_thunks.thunkDefWindowProcW(hwnd, msg, wp, lp);
+        }
+    };
+    State.saw_create = false;
+    State.got_param = null;
+    State.got_cx = 0;
+    State.got_cy = 0;
+
+    var wc = std.mem.zeroes(gui_thunks.WndClassExA);
+    wc.cbSize = @sizeOf(gui_thunks.WndClassExA);
+    wc.lpfnWndProc = @intFromPtr(&State.wndProc);
+    wc.lpszClassName = "CreateParamTestCls";
+    try std.testing.expect(gui_thunks.thunkRegisterClassExA(&wc) != 0);
+
+    var sentinel_ctx: u64 = 0x11223344_55667788;
+    const hwnd = gui_thunks.thunkCreateWindowExA(0, "CreateParamTestCls", "ParamWin", WS_POPUP, 10, 20, 320, 240, 0, 0, 0, &sentinel_ctx);
+    try std.testing.expect(hwnd != 0);
+    defer _ = gui_thunks.thunkDestroyWindow(hwnd);
+    try std.testing.expect(State.saw_create);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&sentinel_ctx)), State.got_param);
+    try std.testing.expectEqual(@as(i32, 320), State.got_cx);
+    try std.testing.expectEqual(@as(i32, 240), State.got_cy);
+}
+
+test "contract: WinHTTP sets ERROR_WINHTTP_* on failure, resolves WinHttpSetOption, and parses chunked responses & query headers" {
+    try std.testing.expect(dll_dispatch.resolveDllExport("WINHTTP.dll", "WinHttpSetOption") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("WINHTTP.dll", "WinHttpQueryOption") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("WINHTTP.dll", "WinHttpAddRequestHeaders") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("WINHTTP.dll", "WinHttpWriteData") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("WINHTTP.dll", "WinHttpSetTimeouts") != null);
+
+    // 1. Failure paths MUST set non-zero WinHTTP last error (never leaving GetLastError() == 0).
+    const h_sess = win32_deep_thunks.thunkWinHttpOpen(null, 0, null, null, 0);
+    try std.testing.expect(h_sess != 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_sess);
+
+    var timeout_ms: u32 = 2000;
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpSetOption(h_sess, 6, &timeout_ms, 4));
+
+    const host_loop = [_:0]u16{ '1', '2', '7', '.', '0', '.', '0', '.', '1' };
+    const verb_get = [_:0]u16{ 'G', 'E', 'T' };
+    const path_root = [_:0]u16{ '/', 'v', 'i', 'v', 'o', 'x' };
+
+    // Spin up a one-shot loopback HTTP/1.1 server sending chunked body + Content-Type.
+    const srv_sock = net_input_thunks.thunkSocket(2, 1, 6); // AF_INET, SOCK_STREAM, IPPROTO_TCP
+    try std.testing.expect(srv_sock != os_thunks.INVALID_HANDLE_VALUE);
+    defer _ = net_input_thunks.thunkClosesocket(srv_sock);
+
+    const SockAddrIn = extern struct {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [4]u8,
+        sin_zero: [8]u8 = @splat(0),
+    };
+    var bind_sa = SockAddrIn{ .sin_family = 2, .sin_port = 0, .sin_addr = .{ 127, 0, 0, 1 } };
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkBind(srv_sock, @ptrCast(&bind_sa), @sizeOf(SockAddrIn)));
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkListen(srv_sock, 4));
+    var bound_sa = std.mem.zeroes(SockAddrIn);
+    var bound_len: i32 = @sizeOf(SockAddrIn);
+    try std.testing.expectEqual(@as(i32, 0), net_input_thunks.thunkGetsockname(srv_sock, @ptrCast(&bound_sa), &bound_len));
+    const port_host: u16 = std.mem.bigToNative(u16, bound_sa.sin_port);
+
+    const Srv = struct {
+        fn run(listen_fd: usize) void {
+            const client = net_input_thunks.thunkAccept(listen_fd, null, null);
+            if (client == os_thunks.INVALID_HANDLE_VALUE) return;
+            defer _ = net_input_thunks.thunkClosesocket(client);
+            var req_buf: [512]u8 = undefined;
+            _ = net_input_thunks.thunkRecv(client, &req_buf, req_buf.len, 0);
+            const resp =
+                "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: application/json\r\n" ++
+                "Transfer-Encoding: chunked\r\n" ++
+                "\r\n" ++
+                "7\r\n{\"ok\":1\r\n" ++
+                "1\r\n}\r\n" ++
+                "0\r\n\r\n";
+            _ = net_input_thunks.thunkSend(client, resp.ptr, resp.len, 0);
+        }
+    };
+    const srv_thr = try std.Thread.spawn(.{}, Srv.run, .{srv_sock});
+
+    const h_conn = win32_deep_thunks.thunkWinHttpConnect(h_sess, &host_loop, port_host, 0);
+    try std.testing.expect(h_conn != 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_conn);
+
+    const h_req = win32_deep_thunks.thunkWinHttpOpenRequest(h_conn, &verb_get, &path_root, null, null, null, 0);
+    try std.testing.expect(h_req != 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_req);
+
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpSendRequest(h_req, null, 0, null, 0, 0, 0));
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpReceiveResponse(h_req, null));
+    srv_thr.join();
+
+    // Query status code (WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER = 0x20000013)
+    var status_code: u32 = 0;
+    var sc_len: u32 = 4;
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpQueryHeaders(h_req, 0x20000013, null, &status_code, &sc_len, null));
+    try std.testing.expectEqual(@as(u32, 200), status_code);
+
+    // Query Content-Type (WINHTTP_QUERY_CONTENT_TYPE = 1)
+    var ct_buf: [64]u16 = @splat(0);
+    var ct_len: u32 = @sizeOf(@TypeOf(ct_buf));
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpQueryHeaders(h_req, 1, null, &ct_buf, &ct_len, null));
+    try std.testing.expectEqual(@as(u32, 16 * 2), ct_len); // "application/json"
+
+    // Query Content-Length (WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER = 0x20000005) -> decoded chunked length (8)
+    var cl_num: u32 = 0;
+    var cl_len: u32 = 4;
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpQueryHeaders(h_req, 0x20000005, null, &cl_num, &cl_len, null));
+    try std.testing.expectEqual(@as(u32, 8), cl_num);
+
+    // Missing header sets ERROR_WINHTTP_HEADER_NOT_FOUND (12150)
+    var loc_len: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkWinHttpQueryHeaders(h_req, 33, null, null, &loc_len, null));
+    try std.testing.expectEqual(@as(u32, 12150), os_thunks.thunkGetLastError());
+
+    // Read decoded chunked body
+    var body: [32]u8 = @splat(0);
+    var n_read: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpReadData(h_req, &body, body.len, &n_read));
+    try std.testing.expectEqualStrings("{\"ok\":1}", body[0..n_read]);
+
+    // Connecting to a closed port must return 0 AND set ERROR_WINHTTP_CANNOT_CONNECT (12029)
+    const h_bad_conn = win32_deep_thunks.thunkWinHttpConnect(h_sess, &host_loop, 1, 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_bad_conn);
+    const h_bad_req = win32_deep_thunks.thunkWinHttpOpenRequest(h_bad_conn, &verb_get, &path_root, null, null, null, 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_bad_req);
+    os_thunks.thunkSetLastError(0);
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkWinHttpSendRequest(h_bad_req, null, 0, null, 0, 0, 0));
+    try std.testing.expectEqual(@as(u32, 12029), os_thunks.thunkGetLastError());
+}
+
+test "contract: WinHTTP stops on Content-Length without waiting for EOF, handles 100 Continue, and follows 302 redirects" {
+    const SockAddrIn = extern struct {
+        sin_family: u16 = 2,
+        sin_port: u16 = 0,
+        sin_addr: u32 = 0x0100007F,
+        sin_zero: [8]u8 = @splat(0),
+    };
+    const lfd = std.c.socket(2, 1, 0);
+    try std.testing.expect(lfd >= 0);
+    defer _ = std.c.close(lfd);
+    var one: c_int = 1;
+    _ = std.c.setsockopt(lfd, 1, 2, &one, @sizeOf(c_int));
+    var bind_addr = SockAddrIn{};
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(lfd, @ptrCast(&bind_addr), @sizeOf(SockAddrIn)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(lfd, 4));
+    var actual_addr = SockAddrIn{};
+    var addr_len: u32 = @sizeOf(SockAddrIn);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&actual_addr), &addr_len));
+    const port_host: u16 = std.mem.bigToNative(u16, actual_addr.sin_port);
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const SrvCtx = struct {
+        lfd: c_int,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: @This()) void {
+            // Connection 1: 302 redirect to /final, intentionally left open until stop_flag!
+            const c1 = std.c.accept(ctx.lfd, null, null);
+            if (c1 >= 0) {
+                var req1: [512]u8 = undefined;
+                _ = std.c.recv(c1, &req1, req1.len, 0);
+                const r1 = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n";
+                _ = std.c.send(c1, r1.ptr, r1.len, 0);
+                // Connection 2: 100 Continue + 200 OK with Content-Length, intentionally held open!
+                const c2 = std.c.accept(ctx.lfd, null, null);
+                if (c2 >= 0) {
+                    var req2: [512]u8 = undefined;
+                    _ = std.c.recv(c2, &req2, req2.len, 0);
+                    const r2 = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nREADY";
+                    _ = std.c.send(c2, r2.ptr, r2.len, 0);
+                    while (!ctx.stop.load(.acquire)) {
+                        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+                        _ = std.os.linux.nanosleep(&ts, null);
+                    }
+                    _ = std.c.close(c2);
+                }
+                _ = std.c.close(c1);
+            }
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .lfd = lfd, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        srv.join();
+    }
+
+    const h_sess = win32_deep_thunks.thunkWinHttpOpen(null, 0, null, null, 0);
+    try std.testing.expect(h_sess != 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_sess);
+
+    var host_loop = [_:0]u16{ '1', '2', '7', '.', '0', '.', '0', '.', '1' };
+    var verb_get = [_:0]u16{ 'G', 'E', 'T' };
+    var path_start = [_:0]u16{ '/', 's', 't', 'a', 'r', 't' };
+
+    const h_conn = win32_deep_thunks.thunkWinHttpConnect(h_sess, &host_loop, port_host, 0);
+    try std.testing.expect(h_conn != 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_conn);
+    const h_req = win32_deep_thunks.thunkWinHttpOpenRequest(h_conn, &verb_get, &path_start, null, null, null, 0);
+    try std.testing.expect(h_req != 0);
+    defer _ = win32_deep_thunks.thunkWinHttpCloseHandle(h_req);
+
+    // Must complete promptly even though both server sockets stay open without EOF!
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpSendRequest(h_req, null, 0, null, 0, 0, 0));
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpReceiveResponse(h_req, null));
+
+    var status_code: u32 = 0;
+    var sc_len: u32 = 4;
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpQueryHeaders(h_req, 0x20000013, null, &status_code, &sc_len, null));
+    try std.testing.expectEqual(@as(u32, 200), status_code);
+
+    var body: [16]u8 = @splat(0);
+    var n_read: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 1), win32_deep_thunks.thunkWinHttpReadData(h_req, &body, body.len, &n_read));
+    try std.testing.expectEqualStrings("READY", body[0..n_read]);
+}
+
+test "contract: OpenThread returns a real waitable handle by TID that blocks WaitForSingleObject until exit and reports real exit code" {
+    const builtin_mod = @import("builtin");
+    const win_cc: std.builtin.CallingConvention = if (builtin_mod.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+
+    const Task = struct {
+        gate: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        result: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    };
+    const Worker = struct {
+        fn entry(param: ?*anyopaque) callconv(win_cc) u32 {
+            const t: *Task = @ptrCast(@alignCast(param.?));
+            while (t.gate.load(.acquire) == 0) {
+                var ts = std.os.linux.timespec{ .sec = 0, .nsec = 2_000_000 };
+                _ = std.os.linux.nanosleep(&ts, null);
+            }
+            t.result.store(0xCAFE_1234, .release);
+            return 42;
+        }
+    };
+
+    var task = Task{};
+    var tid: u32 = 0;
+    const h_orig = os_thunks.thunkCreateThread(null, 0, @intFromPtr(&Worker.entry), @intFromPtr(&task), 0, &tid);
+    try std.testing.expect(h_orig != 0);
+    try std.testing.expect(tid != 0);
+
+    // Close the original CreateThread handle immediately; the thread is still alive so OpenThread(tid) must succeed.
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(h_orig));
+
+    const h_open = win32_base_thunks.thunkOpenThread(0x0010_0000, 0, tid); // SYNCHRONIZE
+    try std.testing.expect(h_open != 0);
+    try std.testing.expectEqual(tid, os_thunks.thunkGetThreadId(h_open));
+
+    var exit_code: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 1), ucrt_sys_thunks.thunkGetExitCodeThread(h_open, &exit_code));
+    try std.testing.expectEqual(@as(u32, 259), exit_code); // STILL_ACTIVE
+
+    // Wait with 0 timeout must NOT prematurely signal while worker is running.
+    try std.testing.expectEqual(@as(u32, 0x0000_0102), os_thunks.thunkWaitForSingleObject(h_open, 0)); // WAIT_TIMEOUT
+
+    // Release the worker and join via the OpenThread handle.
+    task.gate.store(1, .release);
+    try std.testing.expectEqual(@as(u32, 0), os_thunks.thunkWaitForSingleObject(h_open, 5000)); // WAIT_OBJECT_0
+    try std.testing.expectEqual(@as(u32, 0xCAFE_1234), task.result.load(.acquire));
+
+    try std.testing.expectEqual(@as(i32, 1), ucrt_sys_thunks.thunkGetExitCodeThread(h_open, &exit_code));
+    try std.testing.expectEqual(@as(u32, 42), exit_code);
+
+    // Once all handles to the exited thread are closed, OpenThread(tid) must return 0 (ERROR_INVALID_PARAMETER).
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(h_open));
+    os_thunks.thunkSetLastError(0);
+    try std.testing.expectEqual(@as(usize, 0), win32_base_thunks.thunkOpenThread(0x0010_0000, 0, tid));
+    try std.testing.expectEqual(@as(u32, 87), os_thunks.thunkGetLastError());
+}
+
+test "contract: WASAPI eCapture microphone enumeration, IMMEndpoint dataflow, and IAudioCaptureClient lifecycle" {
+    const builtin_mod = @import("builtin");
+    const win_cc: std.builtin.CallingConvention = if (builtin_mod.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+
+    const ComGuid = extern struct { d1: u32, d2: u16, d3: u16, d4: [8]u8 };
+    const IID_IMMEndpoint = ComGuid{ .d1 = 0x1BE09788, .d2 = 0x6894, .d3 = 0x4089, .d4 = .{ 0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5 } };
+    const IID_IAudioClient = ComGuid{ .d1 = 0x1CB9AD4C, .d2 = 0xDBFA, .d3 = 0x4C32, .d4 = .{ 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2 } };
+    const IID_IAudioCaptureClient = ComGuid{ .d1 = 0xC8ADBD64, .d2 = 0xE71E, .d3 = 0x48A0, .d4 = .{ 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17 } };
+
+    const IMMDeviceEnumeratorVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win_cc) u32,
+        EnumAudioEndpoints: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win_cc) i32,
+        GetDefaultAudioEndpoint: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win_cc) i32,
+        GetDevice: *const fn (*anyopaque, ?[*:0]const u16, *?*anyopaque) callconv(win_cc) i32,
+    };
+    const IMMDeviceCollectionVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win_cc) u32,
+        GetCount: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+        Item: *const fn (*anyopaque, u32, *?*anyopaque) callconv(win_cc) i32,
+    };
+    const IMMDeviceVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win_cc) u32,
+        Activate: *const fn (*anyopaque, ?*const ComGuid, u32, ?*anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        OpenPropertyStore: *const fn (*anyopaque, u32, *?*anyopaque) callconv(win_cc) i32,
+        GetId: *const fn (*anyopaque, *?[*]u16) callconv(win_cc) i32,
+        GetState: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+    };
+    const IMMEndpointVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win_cc) u32,
+        GetDataFlow: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+    };
+    const IAudioClientVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win_cc) u32,
+        Initialize: *const fn (*anyopaque, u32, u32, i64, i64, ?*const anyopaque, ?*const anyopaque) callconv(win_cc) i32,
+        GetBufferSize: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+        GetStreamLatency: *const fn (*anyopaque, *i64) callconv(win_cc) i32,
+        GetCurrentPadding: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+        IsFormatSupported: *const fn (*anyopaque, u32, ?*const anyopaque, ?*?*anyopaque) callconv(win_cc) i32,
+        GetMixFormat: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        GetDevicePeriod: *const fn (*anyopaque, ?*i64, ?*i64) callconv(win_cc) i32,
+        Start: *const fn (*anyopaque) callconv(win_cc) i32,
+        Stop: *const fn (*anyopaque) callconv(win_cc) i32,
+        Reset: *const fn (*anyopaque) callconv(win_cc) i32,
+        SetEventHandle: *const fn (*anyopaque, usize) callconv(win_cc) i32,
+        GetService: *const fn (*anyopaque, ?*const ComGuid, *?*anyopaque) callconv(win_cc) i32,
+    };
+    const IAudioCaptureClientVtbl = extern struct {
+        QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win_cc) u32,
+        GetBuffer: *const fn (*anyopaque, *?[*]u8, *u32, *u32, ?*u64, ?*u64) callconv(win_cc) i32,
+        ReleaseBuffer: *const fn (*anyopaque, u32) callconv(win_cc) i32,
+        GetNextPacketSize: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+    };
+
+    const ObjHdr = extern struct { vtbl: *const anyopaque };
+    const enum_raw = audio_thunks.getMMDeviceEnumerator();
+    const enum_vtbl: *const IMMDeviceEnumeratorVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(enum_raw))).vtbl));
+
+    // 1. EnumAudioEndpoints(eCapture=1) returns 1 device; EnumAudioEndpoints(eAll=2) returns 2 devices.
+    var cap_col: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), enum_vtbl.EnumAudioEndpoints(enum_raw, 1, 1, &cap_col));
+    try std.testing.expect(cap_col != null);
+    const col_vtbl: *const IMMDeviceCollectionVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(cap_col.?))).vtbl));
+    var cap_count: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), col_vtbl.GetCount(cap_col.?, &cap_count));
+    try std.testing.expectEqual(@as(u32, 1), cap_count);
+
+    var all_col: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), enum_vtbl.EnumAudioEndpoints(enum_raw, 2, 1, &all_col));
+    var all_count: u32 = 0;
+    const all_vtbl: *const IMMDeviceCollectionVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(all_col.?))).vtbl));
+    try std.testing.expectEqual(@as(i32, 0), all_vtbl.GetCount(all_col.?, &all_count));
+    try std.testing.expectEqual(@as(u32, 2), all_count);
+
+    // 2. GetDefaultAudioEndpoint(eCapture=1, eConsole=0) returns capture endpoint with eCapture dataflow.
+    var mic_dev: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), enum_vtbl.GetDefaultAudioEndpoint(enum_raw, 1, 0, &mic_dev));
+    try std.testing.expect(mic_dev != null);
+    const dev_vtbl: *const IMMDeviceVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(mic_dev.?))).vtbl));
+
+    var ep_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_vtbl.QueryInterface(mic_dev.?, &IID_IMMEndpoint, &ep_raw));
+    try std.testing.expect(ep_raw != null);
+    const ep_vtbl: *const IMMEndpointVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(ep_raw.?))).vtbl));
+    var data_flow: u32 = 99;
+    try std.testing.expectEqual(@as(i32, 0), ep_vtbl.GetDataFlow(ep_raw.?, &data_flow));
+    try std.testing.expectEqual(@as(u32, 1), data_flow); // eCapture
+
+    // 3. Activate IAudioClient on capture endpoint -> Initialize -> GetService(IAudioCaptureClient) -> Start -> receive frames -> Stop.
+    var ac_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_vtbl.Activate(mic_dev.?, &IID_IAudioClient, 0x17, null, &ac_raw));
+    try std.testing.expect(ac_raw != null);
+    const ac_vtbl: *const IAudioClientVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(ac_raw.?))).vtbl));
+    defer _ = ac_vtbl.Release(ac_raw.?);
+
+    var mix_fmt: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac_vtbl.GetMixFormat(ac_raw.?, &mix_fmt));
+    try std.testing.expect(mix_fmt != null);
+    try std.testing.expectEqual(@as(i32, 0), ac_vtbl.Initialize(ac_raw.?, 0, 0x00040000, 1_000_000, 0, mix_fmt, null));
+
+    const ev = os_thunks.thunkCreateEventA(null, 0, 0, null);
+    try std.testing.expect(ev != 0);
+    defer _ = os_thunks.thunkCloseHandle(ev);
+    try std.testing.expectEqual(@as(i32, 0), ac_vtbl.SetEventHandle(ac_raw.?, ev));
+
+    var cap_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac_vtbl.GetService(ac_raw.?, &IID_IAudioCaptureClient, &cap_raw));
+    try std.testing.expect(cap_raw != null);
+    const cc_vtbl: *const IAudioCaptureClientVtbl = @ptrCast(@alignCast(@as(*const ObjHdr, @ptrCast(@alignCast(cap_raw.?))).vtbl));
+    defer _ = cc_vtbl.Release(cap_raw.?);
+
+    try std.testing.expectEqual(@as(i32, 0), ac_vtbl.Start(ac_raw.?));
+    defer _ = ac_vtbl.Stop(ac_raw.?);
+
+    // Wait for capture thread to deliver at least one packet (either real PipeWire/ALSA or headless silent fallback).
+    var pkt_frames: u32 = 0;
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        try std.testing.expectEqual(@as(i32, 0), cc_vtbl.GetNextPacketSize(cap_raw.?, &pkt_frames));
+        if (pkt_frames > 0) break;
+        _ = os_thunks.thunkWaitForSingleObject(ev, 20);
+    }
+    try std.testing.expect(pkt_frames > 0);
+
+    var buf_ptr: ?[*]u8 = null;
+    var got_frames: u32 = 0;
+    var flags: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), cc_vtbl.GetBuffer(cap_raw.?, &buf_ptr, &got_frames, &flags, null, null));
+    try std.testing.expect(buf_ptr != null);
+    try std.testing.expect(got_frames > 0);
+    try std.testing.expectEqual(@as(i32, 0), cc_vtbl.ReleaseBuffer(cap_raw.?, got_frames));
+}
+
+test "contract: WinMM waveIn microphone caps, CALLBACK_EVENT capture delivery, IsDBCSLeadByteEx, and SetupDiGetClassDevsA" {
+    // 1. WinMM waveIn device enumeration & caps
+    try std.testing.expectEqual(@as(u32, 1), win32_user_io_thunks.thunkWaveInGetNumDevs());
+    var caps_a: [64]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u32, 0), win32_user_io_thunks.thunkWaveInGetDevCapsA(0, &caps_a, caps_a.len));
+    var caps_w: [96]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u32, 0), win32_user_io_thunks.thunkWaveInGetDevCapsW(0, &caps_w, caps_w.len));
+
+    // 2. WinMM waveInOpen + PrepareHeader + AddBuffer + Start + CALLBACK_EVENT buffer completion + Reset + Close
+    const ev = os_thunks.thunkCreateEventA(null, 0, 0, null);
+    try std.testing.expect(ev != 0);
+    defer _ = os_thunks.thunkCloseHandle(ev);
+
+    const wfx = audio_thunks.WaveFormatEx{
+        .wFormatTag = 1,
+        .nChannels = 1,
+        .nSamplesPerSec = 16000,
+        .nAvgBytesPerSec = 32000,
+        .nBlockAlign = 2,
+        .wBitsPerSample = 16,
+        .cbSize = 0,
+    };
+    var hwi: usize = 0;
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInOpen(&hwi, 0, &wfx, ev, 0, 0x0005_0000)); // CALLBACK_EVENT
+    try std.testing.expect(hwi != 0);
+
+    var pcm_buf: [640]u8 = @splat(0x5A); // 20 ms at 16 kHz 16-bit mono
+    var hdr = audio_thunks.WaveHdr{
+        .lpData = &pcm_buf,
+        .dwBufferLength = pcm_buf.len,
+        .dwBytesRecorded = 0,
+        .dwUser = 0,
+        .dwFlags = 0,
+        .dwLoops = 0,
+        .lpNext = null,
+        .reserved = 0,
+    };
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInPrepareHeader(hwi, &hdr, @sizeOf(audio_thunks.WaveHdr)));
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInAddBuffer(hwi, &hdr, @sizeOf(audio_thunks.WaveHdr)));
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInStart(hwi));
+
+    var tries: usize = 0;
+    while (tries < 50 and (hdr.dwFlags & 1) == 0) : (tries += 1) {
+        _ = os_thunks.thunkWaitForSingleObject(ev, 20);
+    }
+    try std.testing.expect((hdr.dwFlags & 1) != 0); // WHDR_DONE
+    try std.testing.expectEqual(@as(u32, pcm_buf.len), hdr.dwBytesRecorded);
+
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInReset(hwi));
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInUnprepareHeader(hwi, &hdr, @sizeOf(audio_thunks.WaveHdr)));
+    try std.testing.expectEqual(@as(u32, 0), audio_thunks.thunkWaveInClose(hwi));
+
+    // 3. KERNEL32 IsDBCSLeadByteEx (Shift-JIS CP 932 vs UTF-8 CP 65001) and dispatch registration
+    try std.testing.expectEqual(@as(i32, 1), win32_base_thunks.thunkIsDBCSLeadByteEx(932, 0x81));
+    try std.testing.expectEqual(@as(i32, 0), win32_base_thunks.thunkIsDBCSLeadByteEx(932, 'A'));
+    try std.testing.expectEqual(@as(i32, 0), win32_base_thunks.thunkIsDBCSLeadByteEx(65001, 0x81));
+    try std.testing.expect(dll_dispatch.resolveDllExport("KERNEL32.dll", "IsDBCSLeadByteEx") != null);
+
+    // 4. SetupDiGetClassDevsA returns valid empty device-set handle (matching SetupDiGetClassDevsW)
+    const dev_set_a = win32_user_io_thunks.thunkSetupDiGetClassDevsA(null, null, 0, 0);
+    try std.testing.expect(dev_set_a != 0 and dev_set_a != std.math.maxInt(usize));
+}

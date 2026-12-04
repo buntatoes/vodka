@@ -1495,8 +1495,9 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         return;
     }
 
-    // Unhandled Windows exception: restore default handler so crash diagnostics/core work cleanly.
-    if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
+    // Unhandled Windows exception: always log a single-line fatal crash summary before
+    // restoring SIG_DFL so post-mortem diagnostics identify the exact faulting module/RIP.
+    {
         const fa = if (info.si_addr) |a| @intFromPtr(a) else 0;
         const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
         const ldr_mod = @import("loader.zig");
@@ -1508,28 +1509,30 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         std.debug.print("vodka-seh: unhandled sig={d} code={d} err=0x{x} veh={d} cr2=0x{x} fault=0x{x} rip=0x{x}({s}) ret0=0x{x}({s}) rsp=0x{x} rax=0x{x} rcx=0x{x} rdx=0x{x} r8=0x{x} last_thunk={s}\n", .{
             sig, info.si_code, @as(u64, @bitCast(uc.gregs[19])), g_veh_count, @as(u64, @bitCast(uc.gregs[22])), fa, ctx.Rip, rip_desc, ret0, ret_desc, ctx.Rsp, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8, last_name,
         });
-        dumpMapsNear(fa);
-        dumpMapsNear(ctx.Rip);
-        if (ctx.Rcx >= 0x10000 and (ctx.Rcx & 7) == 0) {
-            const cp: [*]const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rcx)));
-            var vt_buf: [128]u8 = undefined;
-            const vt_desc = ldr_mod.describeAddress(cp[0], &vt_buf);
-            std.debug.print("  rcx_mem: [0]=0x{x}({s}) [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ cp[0], vt_desc, cp[1], cp[2], cp[3] });
-        }
-        if (ctx.Rsp >= 0x10000 and (ctx.Rsp & 7) == 0) {
-            const sp: [*]const u64 = @ptrFromInt(ctx.Rsp);
-            std.debug.print("  stack: [0]=0x{x} [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ sp[0], sp[1], sp[2], sp[3] });
-            if (sp[0] >= 0x10000) dumpMapsNear(sp[0]);
-            var si: usize = 0;
-            var printed: usize = 0;
-            while (si < 48 and printed < 12) : (si += 1) {
-                const v = sp[si];
-                if (v >= 0x10000000 and v < 0x800000000000) {
-                    var sbuf: [128]u8 = undefined;
-                    const sdesc = ldr_mod.describeAddress(v, &sbuf);
-                    if (!std.mem.eql(u8, sdesc, "unknown")) {
-                        std.debug.print("  stack[{d} (+0x{x})]=0x{x}({s})\n", .{ si, si * 8, v, sdesc });
-                        printed += 1;
+        if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
+            dumpMapsNear(fa);
+            dumpMapsNear(ctx.Rip);
+            if (ctx.Rcx >= 0x10000 and (ctx.Rcx & 7) == 0) {
+                const cp: [*]const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rcx)));
+                var vt_buf: [128]u8 = undefined;
+                const vt_desc = ldr_mod.describeAddress(cp[0], &vt_buf);
+                std.debug.print("  rcx_mem: [0]=0x{x}({s}) [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ cp[0], vt_desc, cp[1], cp[2], cp[3] });
+            }
+            if (ctx.Rsp >= 0x10000 and (ctx.Rsp & 7) == 0) {
+                const sp: [*]const u64 = @ptrFromInt(ctx.Rsp);
+                std.debug.print("  stack: [0]=0x{x} [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ sp[0], sp[1], sp[2], sp[3] });
+                if (sp[0] >= 0x10000) dumpMapsNear(sp[0]);
+                var si: usize = 0;
+                var printed: usize = 0;
+                while (si < 48 and printed < 12) : (si += 1) {
+                    const v = sp[si];
+                    if (v >= 0x10000000 and v < 0x800000000000) {
+                        var sbuf: [128]u8 = undefined;
+                        const sdesc = ldr_mod.describeAddress(v, &sbuf);
+                        if (!std.mem.eql(u8, sdesc, "unknown")) {
+                            std.debug.print("  stack[{d} (+0x{x})]=0x{x}({s})\n", .{ si, si * 8, v, sdesc });
+                            printed += 1;
+                        }
                     }
                 }
             }

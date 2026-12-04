@@ -416,6 +416,9 @@ pub fn thunkSetWindowRgn(_: usize, _: usize, _: i32) callconv(win64_cc) i32 {
 pub fn thunkGetClassLongPtrW(_: usize, _: i32) callconv(win64_cc) usize {
     return 0;
 }
+pub fn thunkSetClassLongPtrW(_: usize, _: i32, _: isize) callconv(win64_cc) usize {
+    return 0;
+}
 pub fn thunkDrawStateW(_: usize, _: usize, _: ?*const anyopaque, _: usize, _: usize, _: i32, _: i32, _: i32, _: i32, _: u32) callconv(win64_cc) i32 {
     return 1;
 }
@@ -2163,7 +2166,7 @@ fn thunkLdapUnavailable() callconv(win64_cc) u32 {
 
 const Entry = struct { name: []const u8, addr: usize };
 
-fn buildTable() [307]Entry {
+fn buildTable() [310]Entry {
     return .{
         // USER32.dll
         .{ .name = "wsprintfW", .addr = @intFromPtr(&thunkWsprintfW) },
@@ -2174,7 +2177,10 @@ fn buildTable() [307]Entry {
         .{ .name = "IsZoomed", .addr = @intFromPtr(&thunkIsZoomed) },
         .{ .name = "SetWindowPlacement", .addr = @intFromPtr(&thunkSetWindowPlacement) },
         .{ .name = "SetWindowRgn", .addr = @intFromPtr(&thunkSetWindowRgn) },
+        .{ .name = "GetClassLongPtrA", .addr = @intFromPtr(&thunkGetClassLongPtrW) },
         .{ .name = "GetClassLongPtrW", .addr = @intFromPtr(&thunkGetClassLongPtrW) },
+        .{ .name = "SetClassLongPtrA", .addr = @intFromPtr(&thunkSetClassLongPtrW) },
+        .{ .name = "SetClassLongPtrW", .addr = @intFromPtr(&thunkSetClassLongPtrW) },
         .{ .name = "DrawStateW", .addr = @intFromPtr(&thunkDrawStateW) },
         .{ .name = "GetProcessWindowStation", .addr = @intFromPtr(&thunkGetProcessWindowStation) },
         .{ .name = "GetUserObjectInformationW", .addr = @intFromPtr(&thunkGetUserObjectInformationW) },

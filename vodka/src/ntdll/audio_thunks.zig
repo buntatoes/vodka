@@ -28,6 +28,7 @@ const PfnGetVersion = *const fn () callconv(.c) [*:0]const u8;
 const PfnSndPcmOpen = *const fn (*?*anyopaque, [*:0]const u8, c_int, c_int) callconv(.c) c_int;
 const PfnSndPcmSetParams = *const fn (?*anyopaque, c_int, c_int, c_uint, c_uint, c_int, c_uint) callconv(.c) c_int;
 const PfnSndPcmWritei = *const fn (?*anyopaque, *const anyopaque, usize) callconv(.c) isize;
+const PfnSndPcmReadi = *const fn (?*anyopaque, *anyopaque, usize) callconv(.c) isize;
 const PfnSndPcmPrepare = *const fn (?*anyopaque) callconv(.c) c_int;
 const PfnSndPcmClose = *const fn (?*anyopaque) callconv(.c) c_int;
 const PfnSndPcmDelay = *const fn (?*anyopaque, *isize) callconv(.c) c_int;
@@ -46,6 +47,7 @@ var g_version_len: usize = 0;
 var g_alsa_open: ?PfnSndPcmOpen = null;
 var g_alsa_set_params: ?PfnSndPcmSetParams = null;
 var g_alsa_writei: ?PfnSndPcmWritei = null;
+var g_alsa_readi: ?PfnSndPcmReadi = null;
 var g_alsa_prepare: ?PfnSndPcmPrepare = null;
 var g_alsa_close: ?PfnSndPcmClose = null;
 var g_alsa_delay: ?PfnSndPcmDelay = null;
@@ -69,6 +71,7 @@ pub fn probeAudioBackend() AudioBackendKind {
         g_alsa_open = if (dlsym(h, "snd_pcm_open")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_set_params = if (dlsym(h, "snd_pcm_set_params")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_writei = if (dlsym(h, "snd_pcm_writei")) |p| @ptrCast(@alignCast(p)) else null;
+        g_alsa_readi = if (dlsym(h, "snd_pcm_readi")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_prepare = if (dlsym(h, "snd_pcm_prepare")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_close = if (dlsym(h, "snd_pcm_close")) |p| @ptrCast(@alignCast(p)) else null;
         g_alsa_delay = if (dlsym(h, "snd_pcm_delay")) |p| @ptrCast(@alignCast(p)) else null;
@@ -385,12 +388,191 @@ pub const IAudioClientVtbl = extern struct {
     InitializeSharedAudioStream: *const fn (*anyopaque, u32, u32, ?*const WaveFormatEx, ?*const anyopaque) callconv(win64_cc) i32,
 };
 
-pub const AudioRenderClientObj = extern struct { lpVtbl: *const IAudioRenderClientVtbl };
+pub const IAudioCaptureClientVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetBuffer: *const fn (*anyopaque, *?[*]u8, *u32, *u32, ?*u64, ?*u64) callconv(win64_cc) i32,
+    ReleaseBuffer: *const fn (*anyopaque, u32) callconv(win64_cc) i32,
+    GetNextPacketSize: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+};
+
+pub const AudioRenderClientObj = extern struct {
+    lpVtbl: *const IAudioRenderClientVtbl,
+    owner: ?*AudioClientObj = null,
+};
+pub const AudioCaptureClientObj = extern struct {
+    lpVtbl: *const IAudioCaptureClientVtbl,
+    owner: ?*AudioClientObj = null,
+};
+const CAPTURE_RING_FRAMES: usize = 8192;
+const CAPTURE_RING_MASK: usize = CAPTURE_RING_FRAMES - 1;
+const CAPTURE_MAX_PACKET_FRAMES: usize = 2048;
+
+const CaptureClientState = struct {
+    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    destroyed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    event_handle: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    ring_lock: std.atomic.Mutex = .unlocked,
+    ring_write_pos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ring_read_pos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    dev_pos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    sample_rate: u32 = 48000,
+    channels: u16 = 2,
+    bits_per_sample: u16 = 32,
+    is_float: bool = true,
+    frame_bytes: usize = 8,
+    period_frames: usize = 480,
+    has_hardware: bool = false,
+    alsa_pcm: ?*anyopaque = null,
+    ring: [CAPTURE_RING_FRAMES * 16]u8 = @splat(0),
+    staging: [CAPTURE_MAX_PACKET_FRAMES * 16]u8 = @splat(0),
+
+    fn retain(self: *CaptureClientState) void {
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
+    }
+
+    fn release(self: *CaptureClientState) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            if (self.alsa_pcm) |p| {
+                if (g_alsa_close) |c| _ = c(p);
+                self.alsa_pcm = null;
+            }
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+};
+
+fn openAlsaCapturePcm(channels: u16, sample_rate: u32, bits_per_sample: u16, is_float: bool, latency_us: c_uint) ?*anyopaque {
+    const open_fn = g_alsa_open orelse return null;
+    const set_params_fn = g_alsa_set_params orelse return null;
+    // SND_PCM_STREAM_CAPTURE=1, SND_PCM_FORMAT_FLOAT_LE=14, SND_PCM_FORMAT_S32_LE=10, SND_PCM_FORMAT_S16_LE=2
+    const alsa_fmt: c_int = if (is_float) 14 else if (bits_per_sample == 32) 10 else 2;
+    const devs = [_][*:0]const u8{ "default", "pipewire", "pulse" };
+    for (devs) |dev_name| {
+        var pcm: ?*anyopaque = null;
+        if (open_fn(&pcm, dev_name, 1, 0) == 0 and pcm != null) {
+            if (set_params_fn(pcm, alsa_fmt, 3, channels, sample_rate, 1, latency_us) == 0) {
+                return pcm;
+            }
+            if (g_alsa_close) |c| _ = c(pcm);
+        }
+    }
+    return null;
+}
+
+pub fn readAlsaFramesWithRetry(
+    pcm: ?*anyopaque,
+    read_fn: PfnSndPcmReadi,
+    prepare_fn: ?PfnSndPcmPrepare,
+    dst: [*]u8,
+    frame_bytes: usize,
+    frame_count: usize,
+) usize {
+    if (frame_count == 0 or frame_bytes == 0) return 0;
+    var got: usize = 0;
+    var retries: u32 = 0;
+    const eagain_ts = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
+    while (got < frame_count and retries < 32) {
+        const ptr: *anyopaque = @ptrCast(dst + got * frame_bytes);
+        const rc = read_fn(pcm, ptr, frame_count - got);
+        if (rc > 0) {
+            got += @intCast(rc);
+            continue;
+        }
+        retries += 1;
+        if (rc == -4) continue; // -EINTR
+        if (rc == -11) { // -EAGAIN
+            _ = nanosleep(&eagain_ts, null);
+            continue;
+        }
+        if (rc == -32 or rc == -86) { // -EPIPE overrun / -ESTRPIPE suspended
+            if (prepare_fn) |prep| _ = prep(pcm);
+            continue;
+        }
+        break;
+    }
+    return got;
+}
+
+fn audioCaptureThread(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
+    const st: *CaptureClientState = @ptrCast(@alignCast(raw_arg.?));
+    defer st.release();
+
+    const idle_ts = Timespec{ .tv_sec = 0, .tv_nsec = 5_000_000 };
+    const sim_ts = Timespec{ .tv_sec = 0, .tv_nsec = 10_000_000 };
+    var local_buf: [960 * 16]u8 = @splat(0);
+
+    while (!st.destroyed.load(.acquire) and !os_thunks.isShuttingDown()) {
+        if (!st.running.load(.acquire)) {
+            _ = nanosleep(&idle_ts, null);
+            continue;
+        }
+
+        const fb: usize = @min(@max(st.frame_bytes, 2), 16);
+        const want: usize = @min(@max(st.period_frames, 64), 960);
+        var captured: usize = 0;
+
+        if (st.alsa_pcm != null and g_alsa_readi != null) {
+            captured = readAlsaFramesWithRetry(st.alsa_pcm, g_alsa_readi.?, g_alsa_prepare, &local_buf, fb, want);
+            if (captured == 0) {
+                _ = nanosleep(&idle_ts, null);
+                continue;
+            }
+        } else {
+            _ = nanosleep(&sim_ts, null);
+            @memset(local_buf[0 .. want * fb], 0);
+            captured = want;
+        }
+
+        while (!st.ring_lock.tryLock()) std.atomic.spinLoopHint();
+        const w = st.ring_write_pos.load(.monotonic);
+        const r = st.ring_read_pos.load(.monotonic);
+        if (w >= r and (w - r) + captured > CAPTURE_RING_FRAMES) {
+            st.ring_read_pos.store((w + captured) - CAPTURE_RING_FRAMES, .monotonic);
+        }
+        const start_slot: usize = @intCast(w & CAPTURE_RING_MASK);
+        const first_frames = @min(captured, CAPTURE_RING_FRAMES - start_slot);
+        const second_frames = captured - first_frames;
+        @memcpy(st.ring[start_slot * fb ..][0 .. first_frames * fb], local_buf[0 .. first_frames * fb]);
+        if (second_frames > 0) {
+            @memcpy(st.ring[0 .. second_frames * fb], local_buf[first_frames * fb ..][0 .. second_frames * fb]);
+        }
+        st.ring_write_pos.store(w + captured, .release);
+        st.ring_lock.unlock();
+
+        const ev = st.event_handle.load(.acquire);
+        if (ev != 0) _ = os_thunks.thunkSetEvent(ev);
+    }
+    return null;
+}
+
 pub const AudioClockObj = extern struct { lpVtbl: *const IAudioClockVtbl };
 pub const AudioClientObj = extern struct {
     lpVtbl: *const IAudioClientVtbl,
     ref_count: u32 = 1,
     is_static: u8 = 0,
+    is_primary: u8 = 0,
+    is_capture: u8 = 0,
+    is_float: u8 = 1,
+    sample_rate: u32 = 48000,
+    channels: u16 = 2,
+    bits_per_sample: u16 = 32,
+    buffer_frames: u32 = 960,
+    event_handle: usize = 0,
+    running: u8 = 0,
+    staging_ptr: ?[*]u8 = null,
+    staging_bytes: usize = 0,
+    cap_state: ?*CaptureClientState = null,
+    render_client: AudioRenderClientObj = .{ .lpVtbl = &g_render_client_vtbl, .owner = null },
+    capture_client: AudioCaptureClientObj = .{ .lpVtbl = &g_capture_client_vtbl, .owner = null },
+
+    fn clientFrameBytes(self: *const AudioClientObj) usize {
+        return @as(usize, @max(self.channels, 1)) * (@as(usize, @max(self.bits_per_sample, 16)) / 8);
+    }
 };
 
 fn comQI(self: *anyopaque, _: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
@@ -437,17 +619,45 @@ var g_audio_clock_obj = AudioClockObj{ .lpVtbl = &g_audio_clock_vtbl };
 var g_alsa_write_trace: u32 = 0;
 var g_pad_trace: u32 = 0;
 
-fn rcGetBuffer(_: *anyopaque, num_frames: u32, out_data: *?[*]u8) callconv(win64_cc) i32 {
+fn rcGetBuffer(self_raw: *anyopaque, num_frames: u32, out_data: *?[*]u8) callconv(win64_cc) i32 {
+    const rc: *AudioRenderClientObj = @ptrCast(@alignCast(self_raw));
     if (audioTraceEnabled() and g_rc_trace_count < 16) {
         std.debug.print("vodka-audio: WASAPI GetBuffer req={d}\n", .{num_frames});
+    }
+    if (rc.owner) |owner| {
+        if (owner.is_primary == 0) {
+            const need = @as(usize, num_frames) * owner.clientFrameBytes();
+            if (need == 0) {
+                out_data.* = @ptrCast(&g_secondary_silence[0]);
+                return 0;
+            }
+            if (owner.staging_ptr == null or owner.staging_bytes < need) {
+                if (owner.staging_ptr) |old| free(@ptrCast(old));
+                owner.staging_ptr = null;
+                owner.staging_bytes = 0;
+                const raw = malloc(need) orelse return @bitCast(@as(u32, 0x8007000E));
+                owner.staging_ptr = @ptrCast(raw);
+                owner.staging_bytes = need;
+            }
+            out_data.* = owner.staging_ptr;
+            return 0;
+        }
     }
     if (num_frames > AUDIO_RING_FRAMES) return @bitCast(@as(u32, 0x88890006));
     out_data.* = @ptrCast(&g_audio_staging[0]);
     return 0;
 }
 
+var g_secondary_silence: [4096]u8 = @splat(0);
 var g_rc_trace_count: u32 = 0;
-fn rcReleaseBuffer(_: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc) i32 {
+fn rcReleaseBuffer(self_raw: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc) i32 {
+    const rc: *AudioRenderClientObj = @ptrCast(@alignCast(self_raw));
+    if (rc.owner) |owner| {
+        if (owner.is_primary == 0) {
+            if (owner.event_handle != 0) _ = os_thunks.thunkSetEvent(owner.event_handle);
+            return 0;
+        }
+    }
     if (audioTraceEnabled() and g_rc_trace_count < 8) {
         g_rc_trace_count += 1;
         std.debug.print("vodka-audio: WASAPI ReleaseBuffer frames={d} flags=0x{x} total_written={d}\n", .{ num_frames, flags, g_stream.frames_written.load(.acquire) });
@@ -538,6 +748,7 @@ fn audioTraceEnabled() bool {
 
 fn acInitialize(self_raw: *anyopaque, share_mode: u32, stream_flags: u32, hns_buf_dur: i64, hns_periodicity: i64, fmt: ?*const WaveFormatEx, _: ?*const anyopaque) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
     if (audioTraceEnabled()) {
         const tag: u16 = if (fmt) |f| f.wFormatTag else 0;
         const sr: u32 = if (fmt) |f| f.nSamplesPerSec else 48000;
@@ -546,25 +757,85 @@ fn acInitialize(self_raw: *anyopaque, share_mode: u32, stream_flags: u32, hns_bu
         const cb: u16 = if (fmt) |f| f.cbSize else 0;
         std.debug.print("vodka-audio: WASAPI Initialize self={*} share={d} flags=0x{x} dur={d} per={d} tag=0x{x} sr={d} ch={d} bits={d} cb={d}\n", .{ self_raw, share_mode, stream_flags, hns_buf_dur, hns_periodicity, tag, sr, ch, bits, cb });
     }
+    var sr_val: u32 = 48000;
+    var ch_val: u16 = 2;
+    var bits_val: u16 = 32;
+    var is_flt: bool = true;
     if (fmt) |f| {
-        g_stream.sample_rate = @max(f.nSamplesPerSec, 8000);
-        g_stream.channels = @min(@max(f.nChannels, 1), 8);
-        g_stream.bits_per_sample = if (f.wBitsPerSample == 16) 16 else 32;
+        sr_val = @max(f.nSamplesPerSec, 8000);
+        ch_val = @min(@max(f.nChannels, 1), 8);
+        bits_val = if (f.wBitsPerSample == 16) 16 else 32;
         if (f.wFormatTag == 3) {
-            g_stream.is_float = true;
+            is_flt = true;
         } else if (f.wFormatTag == 0xFFFE and f.cbSize >= 22) {
             const wfe: *const WaveFormatExtensible = @ptrCast(@alignCast(f));
-            g_stream.is_float = (wfe.subFormat[0] == 3);
+            is_flt = (wfe.subFormat[0] == 3);
         } else {
-            g_stream.is_float = false;
+            is_flt = false;
         }
     }
-    const default_frames: u64 = @as(u64, g_stream.sample_rate) / 50; // 20ms default (960 @ 48kHz)
+    const default_frames: u64 = @as(u64, sr_val) / 50; // 20ms default (960 @ 48kHz)
     const req_frames: u64 = if (hns_buf_dur > 0)
-        (@as(u64, @intCast(hns_buf_dur)) * @as(u64, g_stream.sample_rate)) / 10_000_000
+        (@as(u64, @intCast(hns_buf_dur)) * @as(u64, sr_val)) / 10_000_000
     else
         default_frames;
-    g_stream.buffer_frames = @intCast(std.math.clamp(req_frames, 480, 4096));
+    const clamped_frames: u32 = @intCast(std.math.clamp(req_frames, 480, 4096));
+    self.sample_rate = sr_val;
+    self.channels = ch_val;
+    self.bits_per_sample = bits_val;
+    self.is_float = if (is_flt) 1 else 0;
+    self.buffer_frames = clamped_frames;
+    self.is_capture = if (self.is_capture != 0 or (stream_flags & 0x00020000) != 0) 1 else 0; // eCapture endpoint or AUDCLNT_STREAMFLAGS_LOOPBACK
+    self.render_client.owner = self;
+    self.capture_client.owner = self;
+
+    if (self.is_capture != 0) {
+        self.is_primary = 0;
+        if (self.cap_state) |old| {
+            old.running.store(false, .release);
+            old.destroyed.store(true, .release);
+            old.release();
+            self.cap_state = null;
+        }
+        const st = std.heap.c_allocator.create(CaptureClientState) catch return @bitCast(@as(u32, 0x8007000E));
+        const fb = self.clientFrameBytes();
+        const is_loopback = (stream_flags & 0x00020000) != 0;
+        const pcm = if (!is_loopback) openAlsaCapturePcm(ch_val, sr_val, bits_val, is_flt, 40_000) else null;
+        st.* = .{
+            .sample_rate = sr_val,
+            .channels = ch_val,
+            .bits_per_sample = bits_val,
+            .is_float = is_flt,
+            .frame_bytes = fb,
+            .period_frames = std.math.clamp(@as(usize, sr_val) / 100, 128, 960),
+            .has_hardware = pcm != null,
+            .alsa_pcm = pcm,
+        };
+        st.event_handle.store(self.event_handle, .release);
+        self.cap_state = st;
+        if (audioTraceEnabled()) {
+            std.debug.print("vodka-audio: WASAPI Initialize capture client self={*} sr={d} ch={d} bits={d} float={} hw={}\n", .{ self_raw, sr_val, ch_val, bits_val, is_flt, st.has_hardware });
+        }
+        return 0;
+    }
+
+    // Isolate concurrent secondary clients (e.g. voice chat / loopback probes) so initializing a
+    // second IAudioClient never closes or reconfigures the active primary ALSA/PipeWire stream.
+    const can_claim_primary = (self.is_capture == 0) and (g_stream.owner_client == null or g_stream.owner_client == self_raw);
+    if (!can_claim_primary) {
+        self.is_primary = 0;
+        if (audioTraceEnabled()) {
+            std.debug.print("vodka-audio: WASAPI Initialize secondary client self={*} buf_frames={d}\n", .{ self_raw, clamped_frames });
+        }
+        return 0;
+    }
+
+    self.is_primary = 1;
+    g_stream.sample_rate = sr_val;
+    g_stream.channels = ch_val;
+    g_stream.bits_per_sample = bits_val;
+    g_stream.is_float = is_flt;
+    g_stream.buffer_frames = clamped_frames;
     const buf_us: u64 = (@as(u64, g_stream.buffer_frames) * 1_000_000) / @as(u64, g_stream.sample_rate);
     const alsa_latency: c_uint = @intCast(std.math.clamp(@max(buf_us * 4, 120_000), 120_000, 180_000));
     g_stream.running.store(false, .release);
@@ -592,8 +863,9 @@ fn acInitialize(self_raw: *anyopaque, share_mode: u32, stream_flags: u32, hns_bu
     return 0;
 }
 
-fn acGetBufferSize(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
-    out.* = @max(g_stream.buffer_frames, 480);
+fn acGetBufferSize(self_raw: *anyopaque, out: *u32) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    out.* = if (self.is_primary != 0) @max(g_stream.buffer_frames, 480) else @max(self.buffer_frames, 480);
     if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI GetBufferSize -> {d}\n", .{out.*});
     return 0;
 }
@@ -601,7 +873,22 @@ fn acGetStreamLatency(_: *anyopaque, out: *i64) callconv(win64_cc) i32 {
     out.* = 100_000; // 10ms in 100ns units
     return 0;
 }
-fn acGetCurrentPadding(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
+fn acGetCurrentPadding(self_raw: *anyopaque, out: *u32) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    if (self.is_capture != 0) {
+        if (self.cap_state) |st| {
+            const w = st.ring_write_pos.load(.acquire);
+            const r = st.ring_read_pos.load(.acquire);
+            out.* = @intCast(@min(if (w > r) w - r else 0, CAPTURE_RING_FRAMES));
+            return 0;
+        }
+        out.* = 0;
+        return 0;
+    }
+    if (self.is_primary == 0) {
+        out.* = 0;
+        return 0;
+    }
     const w = g_stream.ring_write_pos.load(.acquire);
     const r = g_stream.ring_read_pos.load(.acquire);
     const ring_queued: u64 = if (w > r) w - r else 0;
@@ -641,7 +928,30 @@ fn acGetDevicePeriod(_: *anyopaque, def_p: ?*i64, min_p: ?*i64) callconv(win64_c
     if (min_p) |p| p.* = 30_000;
     return 0;
 }
-fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
+fn acStart(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    self.running = 1;
+    if (self.is_capture != 0) {
+        if (self.cap_state) |st| {
+            st.event_handle.store(self.event_handle, .release);
+            st.running.store(true, .release);
+            if (!st.thread_started.swap(true, .acq_rel)) {
+                st.retain();
+                var tid: usize = 0;
+                if (pthread_create(&tid, null, audioCaptureThread, st) == 0) {
+                    _ = pthread_detach(tid);
+                } else {
+                    st.thread_started.store(false, .release);
+                    st.release();
+                }
+            }
+        }
+        return 0;
+    }
+    if (self.is_primary == 0) {
+        if (self.event_handle != 0) _ = os_thunks.thunkSetEvent(self.event_handle);
+        return 0;
+    }
     if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Start ev=0x{x}\n", .{g_stream.event_handle});
     g_stream.stopping.store(false, .release);
     g_stream.running.store(true, .release);
@@ -663,6 +973,17 @@ fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
     return 0;
 }
 fn acStop(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    self.running = 0;
+    if (self.is_capture != 0) {
+        if (self.cap_state) |st| st.running.store(false, .release);
+        if (self.event_handle != 0) _ = os_thunks.thunkSetEvent(self.event_handle);
+        return 0;
+    }
+    if (self.is_primary == 0) {
+        if (self.event_handle != 0) _ = os_thunks.thunkSetEvent(self.event_handle);
+        return 0;
+    }
     if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Stop self={*} owner={?}\n", .{ self_raw, g_stream.owner_client });
     if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
         g_stream.running.store(false, .release);
@@ -672,6 +993,23 @@ fn acStop(self_raw: *anyopaque) callconv(win64_cc) i32 {
     return 0;
 }
 fn acReset(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    self.running = 0;
+    if (self.is_capture != 0) {
+        if (self.cap_state) |st| {
+            st.running.store(false, .release);
+            while (!st.ring_lock.tryLock()) std.atomic.spinLoopHint();
+            st.ring_write_pos.store(0, .release);
+            st.ring_read_pos.store(0, .release);
+            st.ring_lock.unlock();
+        }
+        if (self.event_handle != 0) _ = os_thunks.thunkSetEvent(self.event_handle);
+        return 0;
+    }
+    if (self.is_primary == 0) {
+        if (self.event_handle != 0) _ = os_thunks.thunkSetEvent(self.event_handle);
+        return 0;
+    }
     if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Reset self={*} owner={?}\n", .{ self_raw, g_stream.owner_client });
     if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
         g_stream.running.store(false, .release);
@@ -689,9 +1027,17 @@ fn acReset(self_raw: *anyopaque) callconv(win64_cc) i32 {
     }
     return 0;
 }
-fn acSetEventHandle(_: *anyopaque, h: usize) callconv(win64_cc) i32 {
-    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI SetEventHandle h=0x{x}\n", .{h});
-    g_stream.event_handle = h;
+fn acSetEventHandle(self_raw: *anyopaque, h: usize) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    self.event_handle = h;
+    if (self.is_capture != 0) {
+        if (self.cap_state) |st| st.event_handle.store(h, .release);
+        return 0;
+    }
+    if (self.is_primary != 0 or g_stream.owner_client == null or g_stream.owner_client == self_raw) {
+        if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI SetEventHandle h=0x{x}\n", .{h});
+        g_stream.event_handle = h;
+    }
     return 0;
 }
 fn acIsOffloadCapable(_: *anyopaque, _: u32, out_capable: *i32) callconv(win64_cc) i32 {
@@ -739,6 +1085,7 @@ const IID_IAudioClient = ComGuid{ .d1 = 0x1cb9ad4c, .d2 = 0xdbfa, .d3 = 0x4c32, 
 const IID_IAudioClient2 = ComGuid{ .d1 = 0x726778cd, .d2 = 0xf60a, .d3 = 0x4eda, .d4 = .{ 0x82, 0xde, 0xe4, 0x76, 0x10, 0xcd, 0x78, 0xaa } };
 const IID_IAudioClient3 = ComGuid{ .d1 = 0x7ed4ee07, .d2 = 0x8e67, .d3 = 0x4cd4, .d4 = .{ 0x8c, 0x1a, 0x2b, 0x7a, 0x59, 0x87, 0xad, 0x42 } };
 const IID_IAudioRenderClient = ComGuid{ .d1 = 0xf294acfc, .d2 = 0x3146, .d3 = 0x4483, .d4 = .{ 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+const IID_IAudioCaptureClient = ComGuid{ .d1 = 0xc8adbd64, .d2 = 0xe71e, .d3 = 0x48a0, .d4 = .{ 0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17 } };
 const IID_IAudioClock = ComGuid{ .d1 = 0xcd63314f, .d2 = 0x3fba, .d3 = 0x4a1b, .d4 = .{ 0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7 } };
 const IID_ISimpleAudioVolume = ComGuid{ .d1 = 0x87ce5498, .d2 = 0x68d6, .d3 = 0x44e5, .d4 = .{ 0x92, 0x15, 0x6d, 0xa4, 0x7e, 0xf8, 0x83, 0xd8 } };
 const IID_IAudioSessionControl = ComGuid{ .d1 = 0xf4b1a599, .d2 = 0x7266, .d3 = 0x4319, .d4 = .{ 0xa8, 0xca, 0xe7, 0x0a, 0xcb, 0x11, 0xe8, 0xcd } };
@@ -951,14 +1298,100 @@ const g_session_mgr_vtbl = IAudioSessionManager2Vtbl{
 const AudioSessionManagerObj = extern struct { lpVtbl: *const IAudioSessionManager2Vtbl };
 var g_session_mgr_obj = AudioSessionManagerObj{ .lpVtbl = &g_session_mgr_vtbl };
 
-fn acGetService(_: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+fn ccGetBuffer(self_raw: *anyopaque, out_data: *?[*]u8, out_frames: *u32, out_flags: *u32, out_dev_pos: ?*u64, out_qpc: ?*u64) callconv(win64_cc) i32 {
+    const cc: *AudioCaptureClientObj = @ptrCast(@alignCast(self_raw));
+    if (cc.owner) |owner| {
+        if (owner.cap_state) |st| {
+            while (!st.ring_lock.tryLock()) std.atomic.spinLoopHint();
+            const w = st.ring_write_pos.load(.monotonic);
+            const r = st.ring_read_pos.load(.monotonic);
+            const avail: usize = if (w > r) @intCast(@min(w - r, CAPTURE_MAX_PACKET_FRAMES)) else 0;
+            if (avail == 0) {
+                st.ring_lock.unlock();
+                out_data.* = @ptrCast(&g_secondary_silence[0]);
+                out_frames.* = 0;
+                out_flags.* = 0x2; // AUDCLNT_BUFFERFLAGS_SILENT
+                if (out_dev_pos) |p| p.* = st.dev_pos.load(.acquire);
+                if (out_qpc) |p| p.* = nowMonotonicNs() / 100;
+                return 0x08890001; // AUDCLNT_S_BUFFER_EMPTY
+            }
+            const fb: usize = @min(@max(st.frame_bytes, 2), 16);
+            const start_slot: usize = @intCast(r & CAPTURE_RING_MASK);
+            const first_frames = @min(avail, CAPTURE_RING_FRAMES - start_slot);
+            const second_frames = avail - first_frames;
+            @memcpy(st.staging[0 .. first_frames * fb], st.ring[start_slot * fb ..][0 .. first_frames * fb]);
+            if (second_frames > 0) {
+                @memcpy(st.staging[first_frames * fb ..][0 .. second_frames * fb], st.ring[0 .. second_frames * fb]);
+            }
+            st.ring_lock.unlock();
+
+            out_data.* = @ptrCast(&st.staging[0]);
+            out_frames.* = @intCast(avail);
+            out_flags.* = if (st.has_hardware) 0 else 0x2; // 0 = real mic PCM, 0x2 = AUDCLNT_BUFFERFLAGS_SILENT
+            if (out_dev_pos) |p| p.* = st.dev_pos.load(.acquire);
+            if (out_qpc) |p| p.* = nowMonotonicNs() / 100;
+            return 0;
+        }
+    }
+    out_data.* = @ptrCast(&g_secondary_silence[0]);
+    out_frames.* = 0;
+    out_flags.* = 0x2; // AUDCLNT_BUFFERFLAGS_SILENT
+    if (out_dev_pos) |p| p.* = 0;
+    if (out_qpc) |p| p.* = nowMonotonicNs() / 100;
+    return 0x08890001; // AUDCLNT_S_BUFFER_EMPTY
+}
+fn ccReleaseBuffer(self_raw: *anyopaque, num_frames: u32) callconv(win64_cc) i32 {
+    const cc: *AudioCaptureClientObj = @ptrCast(@alignCast(self_raw));
+    if (cc.owner) |owner| {
+        if (owner.cap_state) |st| {
+            while (!st.ring_lock.tryLock()) std.atomic.spinLoopHint();
+            const w = st.ring_write_pos.load(.monotonic);
+            const r = st.ring_read_pos.load(.monotonic);
+            const step: u64 = @min(@as(u64, num_frames), if (w > r) w - r else 0);
+            st.ring_read_pos.store(r + step, .release);
+            st.ring_lock.unlock();
+            _ = st.dev_pos.fetchAdd(step, .acq_rel);
+        }
+    }
+    return 0;
+}
+fn ccGetNextPacketSize(self_raw: *anyopaque, out_frames: *u32) callconv(win64_cc) i32 {
+    const cc: *AudioCaptureClientObj = @ptrCast(@alignCast(self_raw));
+    if (cc.owner) |owner| {
+        if (owner.cap_state) |st| {
+            const w = st.ring_write_pos.load(.acquire);
+            const r = st.ring_read_pos.load(.acquire);
+            out_frames.* = @intCast(@min(if (w > r) w - r else 0, CAPTURE_MAX_PACKET_FRAMES));
+            return 0;
+        }
+    }
+    out_frames.* = 0;
+    return 0;
+}
+const g_capture_client_vtbl = IAudioCaptureClientVtbl{
+    .QueryInterface = &comQI,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .GetBuffer = &ccGetBuffer,
+    .ReleaseBuffer = &ccReleaseBuffer,
+    .GetNextPacketSize = &ccGetNextPacketSize,
+};
+
+fn acGetService(self_raw: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+    const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    self.render_client.owner = self;
+    self.capture_client.owner = self;
     if (riid_raw) |raw| {
         const riid: *const ComGuid = @ptrCast(@alignCast(raw));
         if (audioTraceEnabled()) {
             std.debug.print("vodka-audio: WASAPI GetService riid={x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}\n", .{ riid.d1, riid.d2, riid.d3, riid.d4[0], riid.d4[1] });
         }
         if (guidEql(riid, IID_IAudioRenderClient)) {
-            out.* = &g_render_client_obj;
+            out.* = if (self.is_primary != 0) @as(*anyopaque, &g_render_client_obj) else @as(*anyopaque, &self.render_client);
+            return 0;
+        }
+        if (guidEql(riid, IID_IAudioCaptureClient)) {
+            out.* = &self.capture_client;
             return 0;
         }
         if (guidEql(riid, IID_IAudioClock)) {
@@ -979,7 +1412,7 @@ fn acGetService(_: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) c
         out.* = null;
         return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
     }
-    out.* = &g_render_client_obj;
+    out.* = if (self.is_primary != 0) @as(*anyopaque, &g_render_client_obj) else @as(*anyopaque, &self.render_client);
     return 0;
 }
 
@@ -1031,7 +1464,9 @@ fn psGetAt(_: *anyopaque, _: u32, out: *PropertyKey) callconv(win64_cc) i32 {
     out.* = .{ .pid = 14 };
     return 0;
 }
-fn psGetValue(_: *anyopaque, key: *const PropertyKey, out: *PropVariant) callconv(win64_cc) i32 {
+fn psGetValue(self_raw: *anyopaque, key: *const PropertyKey, out: *PropVariant) callconv(win64_cc) i32 {
+    const self: *const PropStoreObj = @ptrCast(@alignCast(self_raw));
+    const is_cap = self.is_capture != 0;
     out.* = .{};
     // PKEY_AudioEngine_DeviceFormat (pid=0) / PKEY_AudioEngine_OEMFormat (pid=3) -> VT_BLOB (65)
     if (std.mem.eql(u8, &key.fmtid, &FMTID_AUDIO_ENGINE) and (key.pid == 0 or key.pid == 3)) {
@@ -1048,7 +1483,7 @@ fn psGetValue(_: *anyopaque, key: *const PropertyKey, out: *PropVariant) callcon
     if (std.mem.eql(u8, &key.fmtid, &FMTID_AUDIO_ENDPOINT)) {
         if (key.pid == 0) {
             out.vt = 19; // VT_UI4
-            out.val1 = 1; // Speakers
+            out.val1 = if (is_cap) 4 else 1; // 4=Microphone, 1=Speakers
             return 0;
         }
         if (key.pid == 3) {
@@ -1060,7 +1495,7 @@ fn psGetValue(_: *anyopaque, key: *const PropertyKey, out: *PropVariant) callcon
     // PKEY_Device_FriendlyName (pid=14) or DeviceDesc (pid=2) -> VT_LPWSTR (31)
     if (key.pid == 14 or key.pid == 2 or key.pid == 24) {
         out.vt = 31;
-        out.val1 = @intFromPtr(allocUtf16Ascii("Vodka PipeWire Audio"));
+        out.val1 = @intFromPtr(allocUtf16Ascii(if (is_cap) "Vodka PipeWire Microphone" else "Vodka PipeWire Audio"));
     }
     return 0;
 }
@@ -1080,16 +1515,18 @@ const g_prop_store_vtbl = IPropertyStoreVtbl{
     .SetValue = &psSetValue,
     .Commit = &psCommit,
 };
-const PropStoreObj = extern struct { lpVtbl: *const IPropertyStoreVtbl };
-var g_prop_store_obj = PropStoreObj{ .lpVtbl = &g_prop_store_vtbl };
+const PropStoreObj = extern struct { lpVtbl: *const IPropertyStoreVtbl, is_capture: u8 = 0 };
+var g_prop_store_obj = PropStoreObj{ .lpVtbl = &g_prop_store_vtbl, .is_capture = 0 };
+var g_capture_prop_store_obj = PropStoreObj{ .lpVtbl = &g_prop_store_vtbl, .is_capture = 1 };
 
-fn allocAudioClientObj() *AudioClientObj {
+fn allocAudioClientObj(is_capture: u8) *AudioClientObj {
     if (malloc(@sizeOf(AudioClientObj))) |raw| {
         const obj: *AudioClientObj = @ptrCast(@alignCast(raw));
         obj.* = .{
             .lpVtbl = &g_audio_client_vtbl,
             .ref_count = 1,
             .is_static = 0,
+            .is_capture = is_capture,
         };
         return obj;
     }
@@ -1105,19 +1542,20 @@ const IMMDeviceVtbl = extern struct {
     GetId: *const fn (*anyopaque, *?[*]u16) callconv(win64_cc) i32,
     GetState: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
 };
-fn devActivate(_: *anyopaque, riid_raw: ?*const anyopaque, _: u32, _: ?*anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+fn devActivate(self_raw: *anyopaque, riid_raw: ?*const anyopaque, _: u32, _: ?*anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
+    const dev: *const MMDeviceObj = @ptrCast(@alignCast(self_raw));
     if (riid_raw) |raw| {
         const riid: *const ComGuid = @ptrCast(@alignCast(raw));
         if (audioTraceEnabled()) {
-            std.debug.print("vodka-audio: MMDevice Activate riid={x:0>8}-{x:0>4}-{x:0>4}\n", .{ riid.d1, riid.d2, riid.d3 });
+            std.debug.print("vodka-audio: MMDevice Activate cap={d} riid={x:0>8}-{x:0>4}-{x:0>4}\n", .{ dev.is_capture, riid.d1, riid.d2, riid.d3 });
         }
         if (guidEql(riid, IID_IAudioSessionManager) or guidEql(riid, IID_IAudioSessionManager2)) {
             out.* = &g_session_mgr_obj;
             return 0;
         }
         if (guidEql(riid, IID_IAudioClient) or guidEql(riid, IID_IAudioClient2) or guidEql(riid, IID_IAudioClient3)) {
-            out.* = allocAudioClientObj();
+            out.* = allocAudioClientObj(dev.is_capture);
             return 0;
         }
         if (guidEql(riid, IID_ISimpleAudioVolume)) {
@@ -1130,15 +1568,17 @@ fn devActivate(_: *anyopaque, riid_raw: ?*const anyopaque, _: u32, _: ?*anyopaqu
         out.* = null;
         return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
     }
-    out.* = allocAudioClientObj();
+    out.* = allocAudioClientObj(dev.is_capture);
     return 0;
 }
-fn devOpenPropertyStore(_: *anyopaque, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
-    out.* = &g_prop_store_obj;
+fn devOpenPropertyStore(self_raw: *anyopaque, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
+    const dev: *const MMDeviceObj = @ptrCast(@alignCast(self_raw));
+    out.* = if (dev.is_capture != 0) @as(*anyopaque, &g_capture_prop_store_obj) else @as(*anyopaque, &g_prop_store_obj);
     return 0;
 }
-fn devGetId(_: *anyopaque, out: *?[*]u16) callconv(win64_cc) i32 {
-    out.* = allocUtf16Ascii("{0.0.0.00000000}.{vodka-default}");
+fn devGetId(self_raw: *anyopaque, out: *?[*]u16) callconv(win64_cc) i32 {
+    const dev: *const MMDeviceObj = @ptrCast(@alignCast(self_raw));
+    out.* = allocUtf16Ascii(if (dev.is_capture != 0) "{0.0.1.00000000}.{vodka-default-mic}" else "{0.0.0.00000000}.{vodka-default}");
     return if (out.* != null) 0 else @bitCast(@as(u32, 0x8007000E));
 }
 fn devGetState(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
@@ -1151,19 +1591,21 @@ const IMMEndpointVtbl = extern struct {
     Release: *const fn (*anyopaque) callconv(win64_cc) u32,
     GetDataFlow: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
 };
-fn epGetDataFlow(_: *anyopaque, out_flow: *u32) callconv(win64_cc) i32 {
-    out_flow.* = 0; // eRender
+fn epGetDataFlow(self_raw: *anyopaque, out_flow: *u32) callconv(win64_cc) i32 {
+    const ep: *const MMEndpointObj = @ptrCast(@alignCast(self_raw));
+    out_flow.* = if (ep.is_capture != 0) 1 else 0; // eCapture (1) vs eRender (0)
     return 0;
 }
 fn mmdevQueryInterface(self_raw: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+    const is_cap = (self_raw == @as(*anyopaque, &g_capture_mmdevice_obj) or self_raw == @as(*anyopaque, &g_capture_mmendpoint_obj));
     if (riid_raw) |raw| {
         const riid: *const ComGuid = @ptrCast(@alignCast(raw));
         if (guidEql(riid, IID_IMMEndpoint)) {
-            out.* = &g_mmendpoint_obj;
+            out.* = if (is_cap) @as(*anyopaque, &g_capture_mmendpoint_obj) else @as(*anyopaque, &g_mmendpoint_obj);
             return 0;
         }
         if (guidEql(riid, IID_IUnknown) or guidEql(riid, IID_IMMDevice)) {
-            out.* = &g_mmdevice_obj;
+            out.* = if (is_cap) @as(*anyopaque, &g_capture_mmdevice_obj) else @as(*anyopaque, &g_mmdevice_obj);
             return 0;
         }
         out.* = null;
@@ -1178,8 +1620,9 @@ const g_mmendpoint_vtbl = IMMEndpointVtbl{
     .Release = &comRelease,
     .GetDataFlow = &epGetDataFlow,
 };
-const MMEndpointObj = extern struct { lpVtbl: *const IMMEndpointVtbl };
-var g_mmendpoint_obj = MMEndpointObj{ .lpVtbl = &g_mmendpoint_vtbl };
+const MMEndpointObj = extern struct { lpVtbl: *const IMMEndpointVtbl, is_capture: u8 = 0 };
+var g_mmendpoint_obj = MMEndpointObj{ .lpVtbl = &g_mmendpoint_vtbl, .is_capture = 0 };
+var g_capture_mmendpoint_obj = MMEndpointObj{ .lpVtbl = &g_mmendpoint_vtbl, .is_capture = 1 };
 
 const g_mmdevice_vtbl = IMMDeviceVtbl{
     .QueryInterface = &mmdevQueryInterface,
@@ -1190,8 +1633,9 @@ const g_mmdevice_vtbl = IMMDeviceVtbl{
     .GetId = &devGetId,
     .GetState = &devGetState,
 };
-const MMDeviceObj = extern struct { lpVtbl: *const IMMDeviceVtbl };
-var g_mmdevice_obj = MMDeviceObj{ .lpVtbl = &g_mmdevice_vtbl };
+const MMDeviceObj = extern struct { lpVtbl: *const IMMDeviceVtbl, is_capture: u8 = 0 };
+var g_mmdevice_obj = MMDeviceObj{ .lpVtbl = &g_mmdevice_vtbl, .is_capture = 0 };
+var g_capture_mmdevice_obj = MMDeviceObj{ .lpVtbl = &g_mmdevice_vtbl, .is_capture = 1 };
 
 const IMMDeviceCollectionVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
@@ -1200,7 +1644,11 @@ const IMMDeviceCollectionVtbl = extern struct {
     GetCount: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
     Item: *const fn (*anyopaque, u32, *?*anyopaque) callconv(win64_cc) i32,
 };
-const MMDeviceCollectionObj = extern struct { lpVtbl: *const IMMDeviceCollectionVtbl, count: u32 };
+const MMDeviceCollectionObj = extern struct {
+    lpVtbl: *const IMMDeviceCollectionVtbl,
+    count: u32,
+    flow_kind: u32, // 0=render, 1=capture, 2=all
+};
 fn colGetCount(self_raw: *anyopaque, out: *u32) callconv(win64_cc) i32 {
     const self: *const MMDeviceCollectionObj = @ptrCast(@alignCast(self_raw));
     out.* = self.count;
@@ -1209,7 +1657,11 @@ fn colGetCount(self_raw: *anyopaque, out: *u32) callconv(win64_cc) i32 {
 fn colItem(self_raw: *anyopaque, idx: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
     const self: *const MMDeviceCollectionObj = @ptrCast(@alignCast(self_raw));
     if (idx < self.count) {
-        out.* = &g_mmdevice_obj;
+        if (self.flow_kind == 1 or (self.flow_kind == 2 and idx == 1)) {
+            out.* = &g_capture_mmdevice_obj;
+        } else {
+            out.* = &g_mmdevice_obj;
+        }
         return 0;
     }
     out.* = null;
@@ -1222,8 +1674,9 @@ const g_col_vtbl = IMMDeviceCollectionVtbl{
     .GetCount = &colGetCount,
     .Item = &colItem,
 };
-var g_render_col_obj = MMDeviceCollectionObj{ .lpVtbl = &g_col_vtbl, .count = 1 };
-var g_empty_col_obj = MMDeviceCollectionObj{ .lpVtbl = &g_col_vtbl, .count = 0 };
+var g_render_col_obj = MMDeviceCollectionObj{ .lpVtbl = &g_col_vtbl, .count = 1, .flow_kind = 0 };
+var g_capture_col_obj = MMDeviceCollectionObj{ .lpVtbl = &g_col_vtbl, .count = 1, .flow_kind = 1 };
+var g_all_col_obj = MMDeviceCollectionObj{ .lpVtbl = &g_col_vtbl, .count = 2, .flow_kind = 2 };
 
 const IMMDeviceEnumeratorVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
@@ -1238,20 +1691,29 @@ const IMMDeviceEnumeratorVtbl = extern struct {
 fn enumEndpoints(_: *anyopaque, data_flow: u32, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
     // eRender = 0, eCapture = 1, eAll = 2
-    out.* = if (data_flow == 1) &g_empty_col_obj else &g_render_col_obj;
+    out.* = switch (data_flow) {
+        1 => &g_capture_col_obj,
+        2 => &g_all_col_obj,
+        else => &g_render_col_obj,
+    };
     return 0;
 }
 fn enumGetDefault(_: *anyopaque, data_flow: u32, _: u32, out: *?*anyopaque) callconv(win64_cc) i32 {
     _ = probeAudioBackend();
-    if (data_flow == 1) { // eCapture
-        out.* = null;
-        return @bitCast(@as(u32, 0x80070490)); // E_NOTFOUND
-    }
-    out.* = &g_mmdevice_obj;
+    out.* = if (data_flow == 1) @as(*anyopaque, &g_capture_mmdevice_obj) else @as(*anyopaque, &g_mmdevice_obj);
     return 0;
 }
-fn enumGetDevice(_: *anyopaque, _: ?[*:0]const u16, out: *?*anyopaque) callconv(win64_cc) i32 {
-    out.* = &g_mmdevice_obj;
+fn isCaptureDeviceIdW(id_opt: ?[*:0]const u16) bool {
+    const id = id_opt orelse return false;
+    var i: usize = 0;
+    while (id[i] != 0 and i < 128) : (i += 1) {
+        if (i == 5 and id[i] == '1') return true; // {0.0.1.00000000}...
+        if (id[i] == 'm' and id[i + 1] == 'i' and id[i + 2] == 'c') return true;
+    }
+    return false;
+}
+fn enumGetDevice(_: *anyopaque, id_w: ?[*:0]const u16, out: *?*anyopaque) callconv(win64_cc) i32 {
+    out.* = if (isCaptureDeviceIdW(id_w)) @as(*anyopaque, &g_capture_mmdevice_obj) else @as(*anyopaque, &g_mmdevice_obj);
     return 0;
 }
 fn enumRegNotify(_: *anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
@@ -1338,6 +1800,17 @@ fn acRelease(self_raw: *anyopaque) callconv(win64_cc) u32 {
         g_stream.owner_client = null;
         if (g_stream.event_handle != 0) _ = os_thunks.thunkSetEvent(g_stream.event_handle);
     }
+    if (self.cap_state) |st| {
+        st.running.store(false, .release);
+        st.destroyed.store(true, .release);
+        st.release();
+        self.cap_state = null;
+    }
+    if (self.staging_ptr) |sp| {
+        free(@ptrCast(sp));
+        self.staging_ptr = null;
+        self.staging_bytes = 0;
+    }
     if (self.is_static == 0) {
         free(self_raw);
     }
@@ -1384,18 +1857,484 @@ pub fn thunkDirectSoundCreate8(_: ?*const anyopaque, pp_ds: ?*?*anyopaque, _: ?*
     return 0;
 }
 
+pub const WaveOutCapsA = extern struct {
+    wMid: u16 align(1) = 1,
+    wPid: u16 align(1) = 1,
+    vDriverVersion: u32 align(1) = 0x00010000,
+    szPname: [32]u8 align(1) = @splat(0),
+    dwFormats: u32 align(1) = 0x000FFFFF,
+    wChannels: u16 align(1) = 2,
+    wReserved1: u16 align(1) = 0,
+    dwSupport: u32 align(1) = 0x0004, // WAVECAPS_VOLUME
+};
+
+pub const WaveOutCapsW = extern struct {
+    wMid: u16 align(1) = 1,
+    wPid: u16 align(1) = 1,
+    vDriverVersion: u32 align(1) = 0x00010000,
+    szPname: [32]u16 align(1) = @splat(0),
+    dwFormats: u32 align(1) = 0x000FFFFF,
+    wChannels: u16 align(1) = 2,
+    wReserved1: u16 align(1) = 0,
+    dwSupport: u32 align(1) = 0x0004,
+};
+
+pub const WaveInCapsA = extern struct {
+    wMid: u16 align(1) = 1,
+    wPid: u16 align(1) = 2,
+    vDriverVersion: u32 align(1) = 0x00010000,
+    szPname: [32]u8 align(1) = @splat(0),
+    dwFormats: u32 align(1) = 0x000FFFFF,
+    wChannels: u16 align(1) = 2,
+    wReserved1: u16 align(1) = 0,
+};
+
+pub const WaveInCapsW = extern struct {
+    wMid: u16 align(1) = 1,
+    wPid: u16 align(1) = 2,
+    vDriverVersion: u32 align(1) = 0x00010000,
+    szPname: [32]u16 align(1) = @splat(0),
+    dwFormats: u32 align(1) = 0x000FFFFF,
+    wChannels: u16 align(1) = 2,
+    wReserved1: u16 align(1) = 0,
+};
+
+comptime {
+    if (@sizeOf(WaveOutCapsA) != 52) @compileError("WAVEOUTCAPSA must be 52 bytes");
+    if (@sizeOf(WaveOutCapsW) != 84) @compileError("WAVEOUTCAPSW must be 84 bytes");
+    if (@sizeOf(WaveInCapsA) != 48) @compileError("WAVEINCAPSA must be 48 bytes");
+    if (@sizeOf(WaveInCapsW) != 80) @compileError("WAVEINCAPSW must be 80 bytes");
+}
+
+pub const WaveHdr = extern struct {
+    lpData: ?[*]u8,
+    dwBufferLength: u32,
+    dwBytesRecorded: u32,
+    dwUser: usize,
+    dwFlags: u32,
+    dwLoops: u32,
+    lpNext: ?*WaveHdr,
+    reserved: usize,
+};
+
+const WaveOutSession = struct {
+    handle: usize = 0,
+    callback: usize = 0,
+    instance: usize = 0,
+    flags: u32 = 0,
+};
+
+const CALLBACK_TYPEMASK: u32 = 0x00070000;
+const CALLBACK_FUNCTION: u32 = 0x00030000;
+const CALLBACK_EVENT: u32 = 0x00050000;
+const WOM_OPEN: u32 = 0x03BB;
+const WOM_CLOSE: u32 = 0x03BC;
+const WOM_DONE: u32 = 0x03BD;
+const WIM_OPEN: u32 = 0x03BE;
+const WIM_CLOSE: u32 = 0x03BF;
+const WIM_DATA: u32 = 0x03C0;
+const WHDR_DONE: u32 = 0x00000001;
+const WHDR_PREPARED: u32 = 0x00000002;
+const WHDR_INQUEUE: u32 = 0x00000010;
+const MMSYSERR_BADDEVICEID: u32 = 2;
+const WAVE_MAPPER: usize = 0xFFFF_FFFF;
+
+const WaveInSession = struct {
+    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    handle: usize = 0,
+    callback: usize = 0,
+    instance: usize = 0,
+    flags: u32 = 0,
+    sample_rate: u32 = 48000,
+    channels: u16 = 1,
+    bits_per_sample: u16 = 16,
+    is_float: bool = false,
+    frame_bytes: usize = 2,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    alsa_pcm: ?*anyopaque = null,
+    q_lock: std.atomic.Mutex = .unlocked,
+    q_bufs: [64]?*WaveHdr = @splat(null),
+    q_head: usize = 0,
+    q_tail: usize = 0,
+
+    fn retain(self: *WaveInSession) void {
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
+    }
+
+    fn release(self: *WaveInSession) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            if (self.alsa_pcm) |p| {
+                if (g_alsa_close) |c| _ = c(p);
+                self.alsa_pcm = null;
+            }
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+};
+
+var g_wavein_lock: std.atomic.Mutex = .unlocked;
+var g_wavein_sessions: [16]?*WaveInSession = @splat(null);
+var g_wavein_next_handle: usize = 0xB001;
+
+fn deliverWaveInCallback(sess: *const WaveInSession, msg: u32, param1: usize) void {
+    const cb_type = sess.flags & CALLBACK_TYPEMASK;
+    if (cb_type == CALLBACK_FUNCTION and sess.callback >= 0x10000) {
+        const Fn = *const fn (usize, u32, usize, usize, usize) callconv(win64_cc) void;
+        const f: Fn = @ptrFromInt(sess.callback);
+        f(sess.handle, msg, sess.instance, param1, 0);
+    } else if (cb_type == CALLBACK_EVENT and sess.callback != 0) {
+        _ = os_thunks.thunkSetEvent(sess.callback);
+    }
+}
+
+fn findWaveInSessionRetained(hwi: usize) ?*WaveInSession {
+    if (hwi == 0) return null;
+    while (!g_wavein_lock.tryLock()) std.atomic.spinLoopHint();
+    defer g_wavein_lock.unlock();
+    for (g_wavein_sessions) |slot_opt| {
+        if (slot_opt) |s| {
+            if (s.handle == hwi) {
+                s.retain();
+                return s;
+            }
+        }
+    }
+    return null;
+}
+
+fn waveInCaptureThread(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
+    const sess: *WaveInSession = @ptrCast(@alignCast(raw_arg.?));
+    defer sess.release();
+    const idle_ts = Timespec{ .tv_sec = 0, .tv_nsec = 5_000_000 };
+
+    while (!sess.closed.load(.acquire) and !os_thunks.isShuttingDown()) {
+        if (!sess.running.load(.acquire)) {
+            _ = nanosleep(&idle_ts, null);
+            continue;
+        }
+        var hdr_opt: ?*WaveHdr = null;
+        while (!sess.q_lock.tryLock()) std.atomic.spinLoopHint();
+        if (sess.q_head != sess.q_tail) {
+            hdr_opt = sess.q_bufs[sess.q_head & 63];
+            sess.q_bufs[sess.q_head & 63] = null;
+            sess.q_head +%= 1;
+        }
+        sess.q_lock.unlock();
+
+        const hdr = hdr_opt orelse {
+            _ = nanosleep(&idle_ts, null);
+            continue;
+        };
+        const fb = @max(sess.frame_bytes, 1);
+        const total_frames: usize = @as(usize, hdr.dwBufferLength) / fb;
+        if (hdr.lpData) |dst| {
+            if (total_frames > 0 and sess.alsa_pcm != null and g_alsa_readi != null) {
+                const got = readAlsaFramesWithRetry(sess.alsa_pcm, g_alsa_readi.?, g_alsa_prepare, dst, fb, total_frames);
+                hdr.dwBytesRecorded = @intCast(got * fb);
+            } else {
+                const dur_ns: isize = @intCast(std.math.clamp((@as(u64, total_frames) * 1_000_000_000) / @as(u64, @max(sess.sample_rate, 8000)), 5_000_000, 50_000_000));
+                var ts = Timespec{ .tv_sec = 0, .tv_nsec = dur_ns };
+                _ = nanosleep(&ts, null);
+                if (hdr.dwBufferLength > 0) @memset(dst[0..hdr.dwBufferLength], 0);
+                hdr.dwBytesRecorded = hdr.dwBufferLength;
+            }
+        } else {
+            hdr.dwBytesRecorded = 0;
+        }
+        hdr.dwFlags = (hdr.dwFlags & ~WHDR_INQUEUE) | WHDR_DONE;
+        deliverWaveInCallback(sess, WIM_DATA, @intFromPtr(hdr));
+    }
+    return null;
+}
+
+pub fn thunkWaveInGetNumDevs() callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    return 1;
+}
+
+pub fn thunkWaveInGetDevCapsA(u_device_id: usize, pwic: ?*anyopaque, cbwic: u32) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    const id32: u32 = @truncate(u_device_id);
+    if (id32 != 0 and id32 != @as(u32, @truncate(WAVE_MAPPER))) return MMSYSERR_BADDEVICEID;
+    const dst = pwic orelse return 11; // MMSYSERR_INVALPARAM
+    var caps = WaveInCapsA{};
+    const name = "Vodka PipeWire Microphone";
+    @memcpy(caps.szPname[0..name.len], name);
+    caps.szPname[name.len] = 0;
+    const src_bytes = std.mem.asBytes(&caps);
+    const copy_n = @min(@as(usize, cbwic), src_bytes.len);
+    if (copy_n > 0) @memcpy(@as([*]u8, @ptrCast(dst))[0..copy_n], src_bytes[0..copy_n]);
+    return 0;
+}
+
+pub fn thunkWaveInGetDevCapsW(u_device_id: usize, pwic: ?*anyopaque, cbwic: u32) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    const id32: u32 = @truncate(u_device_id);
+    if (id32 != 0 and id32 != @as(u32, @truncate(WAVE_MAPPER))) return MMSYSERR_BADDEVICEID;
+    const dst = pwic orelse return 11; // MMSYSERR_INVALPARAM
+    var caps = WaveInCapsW{};
+    const name = "Vodka PipeWire Microphone";
+    for (name, 0..) |ch, i| caps.szPname[i] = ch;
+    caps.szPname[name.len] = 0;
+    const src_bytes = std.mem.asBytes(&caps);
+    const copy_n = @min(@as(usize, cbwic), src_bytes.len);
+    if (copy_n > 0) @memcpy(@as([*]u8, @ptrCast(dst))[0..copy_n], src_bytes[0..copy_n]);
+    return 0;
+}
+
+pub fn thunkWaveInOpen(phwi: ?*usize, u_device_id: u32, pwfx: ?*const WaveFormatEx, dw_callback: usize, dw_instance: usize, fdw_open: u32) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    if (u_device_id != 0 and u_device_id != 0xFFFF_FFFF) return MMSYSERR_BADDEVICEID;
+    if ((fdw_open & 0x0001) != 0) return 0; // WAVE_FORMAT_QUERY
+    const sess = std.heap.c_allocator.create(WaveInSession) catch return 7; // MMSYSERR_NOMEM
+    var sr: u32 = 48000;
+    var ch: u16 = 1;
+    var bits: u16 = 16;
+    var is_flt: bool = false;
+    if (pwfx) |f| {
+        sr = @max(f.nSamplesPerSec, 8000);
+        ch = @min(@max(f.nChannels, 1), 2);
+        bits = if (f.wBitsPerSample == 32) 32 else 16;
+        is_flt = (f.wFormatTag == 3);
+    }
+    const pcm = openAlsaCapturePcm(ch, sr, bits, is_flt, 40_000);
+    while (!g_wavein_lock.tryLock()) std.atomic.spinLoopHint();
+    const h = g_wavein_next_handle;
+    g_wavein_next_handle += 1;
+    sess.* = .{
+        .handle = h,
+        .callback = dw_callback,
+        .instance = dw_instance,
+        .flags = fdw_open,
+        .sample_rate = sr,
+        .channels = ch,
+        .bits_per_sample = bits,
+        .is_float = is_flt,
+        .frame_bytes = @as(usize, ch) * (@as(usize, bits) / 8),
+        .alsa_pcm = pcm,
+    };
+    var stored = false;
+    for (&g_wavein_sessions) |*slot| {
+        if (slot.* == null) {
+            slot.* = sess;
+            stored = true;
+            break;
+        }
+    }
+    g_wavein_lock.unlock();
+    if (!stored) {
+        sess.release();
+        return 4; // MMSYSERR_ALLOCATED
+    }
+    if (phwi) |p| p.* = h;
+    deliverWaveInCallback(sess, WIM_OPEN, 0);
+    return 0;
+}
+
+pub fn thunkWaveInPrepareHeader(_: usize, pwh: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
+    if (pwh) |h| h.dwFlags |= WHDR_PREPARED;
+    return 0;
+}
+
+pub fn thunkWaveInUnprepareHeader(_: usize, pwh: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
+    if (pwh) |h| h.dwFlags &= ~WHDR_PREPARED;
+    return 0;
+}
+
+pub fn thunkWaveInAddBuffer(hwi: usize, pwh: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
+    const hdr = pwh orelse return 11;
+    const sess = findWaveInSessionRetained(hwi) orelse return 5; // MMSYSERR_INVALHANDLE
+    defer sess.release();
+    hdr.dwBytesRecorded = 0;
+    hdr.dwFlags = (hdr.dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
+    while (!sess.q_lock.tryLock()) std.atomic.spinLoopHint();
+    if (sess.q_tail -% sess.q_head < 64) {
+        sess.q_bufs[sess.q_tail & 63] = hdr;
+        sess.q_tail +%= 1;
+    }
+    sess.q_lock.unlock();
+    return 0;
+}
+
+pub fn thunkWaveInStart(hwi: usize) callconv(win64_cc) u32 {
+    const sess = findWaveInSessionRetained(hwi) orelse return 5;
+    defer sess.release();
+    sess.running.store(true, .release);
+    if (!sess.thread_started.swap(true, .acq_rel)) {
+        sess.retain();
+        var tid: usize = 0;
+        if (pthread_create(&tid, null, waveInCaptureThread, sess) == 0) {
+            _ = pthread_detach(tid);
+        } else {
+            sess.thread_started.store(false, .release);
+            sess.release();
+        }
+    }
+    return 0;
+}
+
+pub fn thunkWaveInStop(hwi: usize) callconv(win64_cc) u32 {
+    const sess = findWaveInSessionRetained(hwi) orelse return 5;
+    defer sess.release();
+    sess.running.store(false, .release);
+    return 0;
+}
+
+pub fn thunkWaveInReset(hwi: usize) callconv(win64_cc) u32 {
+    const sess = findWaveInSessionRetained(hwi) orelse return 5;
+    defer sess.release();
+    sess.running.store(false, .release);
+    while (true) {
+        var hdr_opt: ?*WaveHdr = null;
+        while (!sess.q_lock.tryLock()) std.atomic.spinLoopHint();
+        if (sess.q_head != sess.q_tail) {
+            hdr_opt = sess.q_bufs[sess.q_head & 63];
+            sess.q_bufs[sess.q_head & 63] = null;
+            sess.q_head +%= 1;
+        }
+        sess.q_lock.unlock();
+        const hdr = hdr_opt orelse break;
+        hdr.dwBytesRecorded = 0;
+        hdr.dwFlags = (hdr.dwFlags & ~WHDR_INQUEUE) | WHDR_DONE;
+        deliverWaveInCallback(sess, WIM_DATA, @intFromPtr(hdr));
+    }
+    return 0;
+}
+
+pub fn thunkWaveInClose(hwi: usize) callconv(win64_cc) u32 {
+    var removed: ?*WaveInSession = null;
+    while (!g_wavein_lock.tryLock()) std.atomic.spinLoopHint();
+    for (&g_wavein_sessions) |*slot| {
+        if (slot.*) |s| {
+            if (s.handle == hwi and hwi != 0) {
+                removed = s;
+                slot.* = null;
+                break;
+            }
+        }
+    }
+    g_wavein_lock.unlock();
+    if (removed) |sess| {
+        sess.running.store(false, .release);
+        sess.closed.store(true, .release);
+        deliverWaveInCallback(sess, WIM_CLOSE, 0);
+        sess.release();
+    }
+    return 0;
+}
+
+var g_waveout_lock: std.atomic.Mutex = .unlocked;
+var g_waveout_sessions: [32]WaveOutSession = @splat(.{});
+var g_waveout_next_handle: usize = 0xA001;
+
+fn deliverWaveOutCallback(sess: WaveOutSession, msg: u32, param1: usize) void {
+    const cb_type = sess.flags & CALLBACK_TYPEMASK;
+    if (cb_type == CALLBACK_FUNCTION and sess.callback >= 0x10000) {
+        const Fn = *const fn (usize, u32, usize, usize, usize) callconv(win64_cc) void;
+        const f: Fn = @ptrFromInt(sess.callback);
+        f(sess.handle, msg, sess.instance, param1, 0);
+    } else if (cb_type == CALLBACK_EVENT and sess.callback != 0) {
+        _ = os_thunks.thunkSetEvent(sess.callback);
+    }
+}
+
+fn findWaveOutSession(hwo: usize) ?WaveOutSession {
+    while (!g_waveout_lock.tryLock()) std.atomic.spinLoopHint();
+    defer g_waveout_lock.unlock();
+    for (&g_waveout_sessions) |*s| {
+        if (s.handle == hwo and hwo != 0) return s.*;
+    }
+    return null;
+}
+
 pub fn thunkWaveOutGetNumDevs() callconv(win64_cc) u32 {
     _ = probeAudioBackend();
     return 1;
 }
 
-pub fn thunkWaveOutOpen(phwo: ?*usize, _: u32, _: ?*const WaveFormatEx, _: usize, _: usize, _: u32) callconv(win64_cc) u32 {
+pub fn thunkWaveOutGetDevCapsA(u_device_id: usize, pwoc: ?*anyopaque, cbwoc: u32) callconv(win64_cc) u32 {
     _ = probeAudioBackend();
-    if (phwo) |p| p.* = 0xA001;
+    const id32: u32 = @truncate(u_device_id);
+    if (id32 != 0 and id32 != @as(u32, @truncate(WAVE_MAPPER))) return MMSYSERR_BADDEVICEID;
+    const dst = pwoc orelse return 11; // MMSYSERR_INVALPARAM
+    var caps = WaveOutCapsA{};
+    const name = "Vodka PipeWire Audio";
+    @memcpy(caps.szPname[0..name.len], name);
+    caps.szPname[name.len] = 0;
+    const src_bytes = std.mem.asBytes(&caps);
+    const copy_n = @min(@as(usize, cbwoc), src_bytes.len);
+    if (copy_n > 0) @memcpy(@as([*]u8, @ptrCast(dst))[0..copy_n], src_bytes[0..copy_n]);
     return 0;
 }
 
-pub fn thunkWaveOutClose(_: usize) callconv(win64_cc) u32 {
+pub fn thunkWaveOutGetDevCapsW(u_device_id: usize, pwoc: ?*anyopaque, cbwoc: u32) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    const id32: u32 = @truncate(u_device_id);
+    if (id32 != 0 and id32 != @as(u32, @truncate(WAVE_MAPPER))) return MMSYSERR_BADDEVICEID;
+    const dst = pwoc orelse return 11;
+    var caps = WaveOutCapsW{};
+    const name = "Vodka PipeWire Audio";
+    for (name, 0..) |ch, i| caps.szPname[i] = ch;
+    caps.szPname[name.len] = 0;
+    const src_bytes = std.mem.asBytes(&caps);
+    const copy_n = @min(@as(usize, cbwoc), src_bytes.len);
+    if (copy_n > 0) @memcpy(@as([*]u8, @ptrCast(dst))[0..copy_n], src_bytes[0..copy_n]);
+    return 0;
+}
+
+pub fn thunkWaveOutOpen(phwo: ?*usize, u_device_id: u32, _: ?*const WaveFormatEx, dw_callback: usize, dw_instance: usize, fdw_open: u32) callconv(win64_cc) u32 {
+    _ = probeAudioBackend();
+    if (u_device_id != 0 and u_device_id != 0xFFFF_FFFF) return MMSYSERR_BADDEVICEID;
+    if ((fdw_open & 0x0001) != 0) return 0; // WAVE_FORMAT_QUERY
+    var sess = WaveOutSession{
+        .handle = 0xA001,
+        .callback = dw_callback,
+        .instance = dw_instance,
+        .flags = fdw_open,
+    };
+    while (!g_waveout_lock.tryLock()) std.atomic.spinLoopHint();
+    const h = g_waveout_next_handle;
+    g_waveout_next_handle += 1;
+    sess.handle = h;
+    for (&g_waveout_sessions) |*slot| {
+        if (slot.handle == 0) {
+            slot.* = sess;
+            break;
+        }
+    }
+    g_waveout_lock.unlock();
+    if (phwo) |p| p.* = h;
+    deliverWaveOutCallback(sess, WOM_OPEN, 0);
+    return 0;
+}
+
+pub fn thunkWaveOutWrite(hwo: usize, pwh: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
+    if (pwh) |h| h.dwFlags |= WHDR_DONE;
+    if (findWaveOutSession(hwo)) |sess| {
+        deliverWaveOutCallback(sess, WOM_DONE, if (pwh) |h| @intFromPtr(h) else 0);
+    }
+    return 0;
+}
+
+pub fn thunkWaveOutReset(_: usize) callconv(win64_cc) u32 {
+    return 0;
+}
+
+pub fn thunkWaveOutClose(hwo: usize) callconv(win64_cc) u32 {
+    var removed: ?WaveOutSession = null;
+    while (!g_waveout_lock.tryLock()) std.atomic.spinLoopHint();
+    for (&g_waveout_sessions) |*slot| {
+        if (slot.handle == hwo and hwo != 0) {
+            removed = slot.*;
+            slot.* = .{};
+            break;
+        }
+    }
+    g_waveout_lock.unlock();
+    if (removed) |sess| deliverWaveOutCallback(sess, WOM_CLOSE, 0);
     return 0;
 }
 
@@ -1403,8 +2342,7 @@ const DRV_QUERYFUNCTIONINSTANCEIDSIZE: u32 = 0x0811;
 const DRV_QUERYFUNCTIONINSTANCEID: u32 = 0x0812;
 const MMSYSERR_NOTSUPPORTED: u32 = 8;
 
-fn waveDeviceMessageCommon(u_msg: u32, dw1: usize, dw2: usize) u32 {
-    const dev_id = "{0.0.0.00000000}.{vodka-default}";
+fn waveDeviceMessageCommon(dev_id: []const u8, u_msg: u32, dw1: usize, dw2: usize) u32 {
     if (u_msg == DRV_QUERYFUNCTIONINSTANCEIDSIZE) {
         if (dw1 >= 0x10000) {
             const out_bytes: *u32 = @ptrFromInt(dw1);
@@ -1428,12 +2366,12 @@ fn waveDeviceMessageCommon(u_msg: u32, dw1: usize, dw2: usize) u32 {
 
 pub fn thunkWaveOutMessage(_: usize, u_msg: u32, dw1: usize, dw2: usize) callconv(win64_cc) u32 {
     _ = probeAudioBackend();
-    return waveDeviceMessageCommon(u_msg, dw1, dw2);
+    return waveDeviceMessageCommon("{0.0.0.00000000}.{vodka-default}", u_msg, dw1, dw2);
 }
 
 pub fn thunkWaveInMessage(_: usize, u_msg: u32, dw1: usize, dw2: usize) callconv(win64_cc) u32 {
     _ = probeAudioBackend();
-    return waveDeviceMessageCommon(u_msg, dw1, dw2);
+    return waveDeviceMessageCommon("{0.0.1.00000000}.{vodka-default-mic}", u_msg, dw1, dw2);
 }
 
 pub fn resolveAudioThunk(func_name: []const u8) ?usize {
@@ -1442,9 +2380,24 @@ pub fn resolveAudioThunk(func_name: []const u8) ?usize {
     // - DirectSoundCreate(8) resolves to ucrt_sys_thunks' real IDirectSound8 COM implementation.
     const map = .{
         .{ "waveOutGetNumDevs", @intFromPtr(&thunkWaveOutGetNumDevs) },
+        .{ "waveOutGetDevCapsA", @intFromPtr(&thunkWaveOutGetDevCapsA) },
+        .{ "waveOutGetDevCapsW", @intFromPtr(&thunkWaveOutGetDevCapsW) },
         .{ "waveOutOpen", @intFromPtr(&thunkWaveOutOpen) },
+        .{ "waveOutWrite", @intFromPtr(&thunkWaveOutWrite) },
+        .{ "waveOutReset", @intFromPtr(&thunkWaveOutReset) },
         .{ "waveOutClose", @intFromPtr(&thunkWaveOutClose) },
         .{ "waveOutMessage", @intFromPtr(&thunkWaveOutMessage) },
+        .{ "waveInGetNumDevs", @intFromPtr(&thunkWaveInGetNumDevs) },
+        .{ "waveInGetDevCapsA", @intFromPtr(&thunkWaveInGetDevCapsA) },
+        .{ "waveInGetDevCapsW", @intFromPtr(&thunkWaveInGetDevCapsW) },
+        .{ "waveInOpen", @intFromPtr(&thunkWaveInOpen) },
+        .{ "waveInPrepareHeader", @intFromPtr(&thunkWaveInPrepareHeader) },
+        .{ "waveInUnprepareHeader", @intFromPtr(&thunkWaveInUnprepareHeader) },
+        .{ "waveInAddBuffer", @intFromPtr(&thunkWaveInAddBuffer) },
+        .{ "waveInStart", @intFromPtr(&thunkWaveInStart) },
+        .{ "waveInStop", @intFromPtr(&thunkWaveInStop) },
+        .{ "waveInReset", @intFromPtr(&thunkWaveInReset) },
+        .{ "waveInClose", @intFromPtr(&thunkWaveInClose) },
         .{ "waveInMessage", @intFromPtr(&thunkWaveInMessage) },
     };
     inline for (map) |entry| {

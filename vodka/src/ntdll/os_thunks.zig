@@ -321,8 +321,67 @@ pub fn getThreadContext(h: usize, out: *seh.Context64) bool {
     return true;
 }
 
+var g_thread_reg_lock = SpinLock{};
+var g_thread_reg: std.ArrayListUnmanaged(*ThreadObj) = .empty;
+
+fn registerThreadObj(th: *ThreadObj) void {
+    g_thread_reg_lock.lock();
+    defer g_thread_reg_lock.unlock();
+    g_thread_reg.append(std.heap.c_allocator, th) catch {};
+}
+
+fn unregisterThreadObj(th: *ThreadObj) void {
+    g_thread_reg_lock.lock();
+    defer g_thread_reg_lock.unlock();
+    for (g_thread_reg.items, 0..) |entry, i| {
+        if (entry == th) {
+            _ = g_thread_reg.swapRemove(i);
+            break;
+        }
+    }
+}
+
+pub fn openThreadByTid(tid: u32) ?usize {
+    if (tid == 0) return null;
+    if (tid == thunkGetCurrentThreadId()) {
+        _ = ensureCurrentThreadObj();
+    }
+    var found: ?*ThreadObj = null;
+    g_thread_reg_lock.lock();
+    for (g_thread_reg.items) |entry| {
+        if (entry.tid == tid) {
+            var cur = entry.ref_count.load(.acquire);
+            while (cur > 0) {
+                if (entry.ref_count.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |actual| {
+                    cur = actual;
+                } else {
+                    found = entry;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    g_thread_reg_lock.unlock();
+    const th = found orelse return null;
+    const h = allocSlot(.{ .thread = th });
+    if (h == INVALID_HANDLE_VALUE) {
+        releaseThreadObj(th);
+        return null;
+    }
+    return h;
+}
+
+pub fn getThreadExitCode(h: usize) ?u32 {
+    const th = getThreadObjRetained(h) orelse return null;
+    defer releaseThreadObj(th);
+    if (th.done.load(.acquire) == 0) return 259; // STILL_ACTIVE
+    return th.exit_code.load(.acquire);
+}
+
 fn releaseThreadObj(th: *ThreadObj) void {
     if (th.ref_count.fetchSub(1, .acq_rel) == 1) {
+        unregisterThreadObj(th);
         std.heap.c_allocator.destroy(th);
     }
 }
@@ -684,6 +743,7 @@ fn ensureCurrentThreadObj() ?*ThreadObj {
         .tid = tid,
     };
     tl_current_thread = th;
+    registerThreadObj(th);
     return th;
 }
 
@@ -1321,6 +1381,7 @@ pub fn thunkCreateThread(
         std.heap.c_allocator.destroy(th);
         return 0;
     }
+    registerThreadObj(th);
     var pt: PthreadT = 0;
     if (pthread_create(&pt, null, vodkaThreadTrampoline, th) != 0) {
         releaseThreadObj(th); // thread never started

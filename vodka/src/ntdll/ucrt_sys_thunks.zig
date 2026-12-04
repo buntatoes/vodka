@@ -3949,7 +3949,15 @@ pub fn thunkGetExitCodeThread(hThread: usize, lpExitCode: ?*u32) callconv(win64_
         os_thunks.thunkSetLastError(ERROR_INVALID_HANDLE);
         return 0;
     }
+    if (os_thunks.getThreadExitCode(hThread)) |code| {
+        out.* = code;
+        return 1;
+    }
     const r = os_thunks.thunkWaitForSingleObject(hThread, 0);
+    if (r == WAIT_FAILED) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     out.* = if (r == WAIT_TIMEOUT) 259 else 0; // STILL_ACTIVE or 0
     return 1;
 }

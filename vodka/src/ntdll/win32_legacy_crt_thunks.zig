@@ -1145,8 +1145,6 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
         },
         .winsock_net => {
             const map = .{
-                .{ "WSARecvFrom", @intFromPtr(&thunkWSARecvFrom) },
-                .{ "WSASendTo", @intFromPtr(&thunkWSASendTo) },
                 .{ "HttpAddRequestHeadersA", @intFromPtr(&thunkHttpAddRequestHeadersA) },
                 .{ "HttpOpenRequestA", @intFromPtr(&thunkHttpOpenRequestA) },
                 .{ "HttpQueryInfoA", @intFromPtr(&thunkHttpQueryInfoA) },

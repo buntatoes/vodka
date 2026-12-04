@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const audio_thunks = @import("audio_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
 const os_thunks = @import("os_thunks.zig");
@@ -42,6 +43,23 @@ extern "c" fn poll(fds: [*]net_input_thunks.PollFd, nfds: usize, timeout: c_int)
 extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 extern "c" fn send(fd: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
 extern "c" fn recv(fd: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
+extern "c" fn sendto(fd: c_int, buf: [*]const u8, len: usize, flags: c_int, addr: ?*const anyopaque, addrlen: u32) isize;
+extern "c" fn recvfrom(fd: c_int, buf: [*]u8, len: usize, flags: c_int, addr: ?*anyopaque, addrlen: ?*u32) isize;
+const PosixIoVec = extern struct {
+    iov_base: ?*anyopaque,
+    iov_len: usize,
+};
+const PosixMsgHdr = extern struct {
+    msg_name: ?*anyopaque,
+    msg_namelen: u32,
+    msg_iov: ?[*]PosixIoVec,
+    msg_iovlen: usize,
+    msg_control: ?*anyopaque = null,
+    msg_controllen: usize = 0,
+    msg_flags: c_int = 0,
+};
+extern "c" fn sendmsg(fd: c_int, msg: *const PosixMsgHdr, flags: c_int) isize;
+extern "c" fn recvmsg(fd: c_int, msg: *PosixMsgHdr, flags: c_int) isize;
 extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
 extern "c" fn getaddrinfo(node: ?[*:0]const u8, service: ?[*:0]const u8, hints: ?*const LinuxAddrInfo, res: *?*LinuxAddrInfo) c_int;
 extern "c" fn freeaddrinfo(res: *LinuxAddrInfo) void;
@@ -1922,7 +1940,7 @@ pub fn thunkSetupDiEnumDeviceInterfaces(_: usize, _: ?*const anyopaque, _: ?*con
 }
 
 pub fn thunkSetupDiGetClassDevsA(_: ?*const Guid, _: ?[*:0]const u8, _: usize, _: u32) callconv(win64_cc) usize {
-    return INVALID_HANDLE_VALUE;
+    return 0x70001; // Empty device info set handle (matches SetupDiGetClassDevsW)
 }
 
 pub fn thunkSetupDiGetDeviceInterfaceDetailW(
@@ -1978,54 +1996,51 @@ const WHDR_DONE: u32 = 0x00000001;
 const WHDR_PREPARED: u32 = 0x00000002;
 
 pub fn thunkWaveInGetNumDevs() callconv(win64_cc) u32 {
-    return 0;
+    return audio_thunks.thunkWaveInGetNumDevs();
 }
 
-pub fn thunkWaveInGetDevCapsA(_: usize, _: ?*anyopaque, _: u32) callconv(win64_cc) u32 {
-    return MMSYSERR_BADDEVICEID;
+pub fn thunkWaveInGetDevCapsA(u_device_id: usize, pwic: ?*anyopaque, cbwic: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInGetDevCapsA(u_device_id, pwic, cbwic);
 }
 
-pub fn thunkWaveInGetDevCapsW(_: usize, _: ?*anyopaque, _: u32) callconv(win64_cc) u32 {
-    return MMSYSERR_BADDEVICEID;
+pub fn thunkWaveInGetDevCapsW(u_device_id: usize, pwic: ?*anyopaque, cbwic: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInGetDevCapsW(u_device_id, pwic, cbwic);
 }
 
-pub fn thunkWaveInOpen(phwi: ?*usize, _: u32, _: ?*const anyopaque, _: usize, _: usize, _: u32) callconv(win64_cc) u32 {
-    if (phwi) |p| p.* = 0;
-    return MMSYSERR_BADDEVICEID;
+pub fn thunkWaveInOpen(phwi: ?*usize, u_device_id: u32, pwfx: ?*const anyopaque, dw_callback: usize, dw_instance: usize, fdw_open: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInOpen(phwi, u_device_id, @ptrCast(@alignCast(pwfx)), dw_callback, dw_instance, fdw_open);
 }
 
-pub fn thunkWaveInClose(_: usize) callconv(win64_cc) u32 {
-    return MMSYSERR_NOERROR;
+pub fn thunkWaveInClose(hwi: usize) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInClose(hwi);
 }
 
-pub fn thunkWaveInPrepareHeader(_: usize, pwh: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
-    if (pwh) |h| h.dwFlags |= WHDR_PREPARED;
-    return MMSYSERR_NOERROR;
+pub fn thunkWaveInPrepareHeader(hwi: usize, pwh: ?*WaveHdr, cbwh: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInPrepareHeader(hwi, @ptrCast(pwh), cbwh);
 }
 
-pub fn thunkWaveInUnprepareHeader(_: usize, pwh: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
-    if (pwh) |h| h.dwFlags &= ~WHDR_PREPARED;
-    return MMSYSERR_NOERROR;
+pub fn thunkWaveInUnprepareHeader(hwi: usize, pwh: ?*WaveHdr, cbwh: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInUnprepareHeader(hwi, @ptrCast(pwh), cbwh);
 }
 
-pub fn thunkWaveInAddBuffer(_: usize, _: ?*WaveHdr, _: u32) callconv(win64_cc) u32 {
-    return MMSYSERR_NOERROR;
+pub fn thunkWaveInAddBuffer(hwi: usize, pwh: ?*WaveHdr, cbwh: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInAddBuffer(hwi, @ptrCast(pwh), cbwh);
 }
 
-pub fn thunkWaveInStart(_: usize) callconv(win64_cc) u32 {
-    return MMSYSERR_NOERROR;
+pub fn thunkWaveInStart(hwi: usize) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInStart(hwi);
 }
 
-pub fn thunkWaveInReset(_: usize) callconv(win64_cc) u32 {
-    return MMSYSERR_NOERROR;
+pub fn thunkWaveInReset(hwi: usize) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveInReset(hwi);
 }
 
-pub fn thunkWaveOutGetDevCapsA(_: usize, _: ?*anyopaque, _: u32) callconv(win64_cc) u32 {
-    return MMSYSERR_BADDEVICEID;
+pub fn thunkWaveOutGetDevCapsA(u_device_id: usize, pwoc: ?*anyopaque, cbwoc: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveOutGetDevCapsA(u_device_id, pwoc, cbwoc);
 }
 
-pub fn thunkWaveOutGetDevCapsW(_: usize, _: ?*anyopaque, _: u32) callconv(win64_cc) u32 {
-    return MMSYSERR_BADDEVICEID;
+pub fn thunkWaveOutGetDevCapsW(u_device_id: usize, pwoc: ?*anyopaque, cbwoc: u32) callconv(win64_cc) u32 {
+    return audio_thunks.thunkWaveOutGetDevCapsW(u_device_id, pwoc, cbwoc);
 }
 
 pub fn thunkWaveOutGetPosition(_: usize, pmmt: ?*MmTime, cbmmt: u32) callconv(win64_cc) u32 {
@@ -2538,6 +2553,123 @@ pub fn thunkWSASend(
         total += @intCast(n);
     }
     if (lp_number_of_bytes_sent) |out| out.* = total;
+    return 0;
+}
+
+pub fn thunkWSARecvFrom(
+    s: usize,
+    lp_buffers: ?[*]WsaBuf,
+    dw_buffer_count: u32,
+    lp_number_of_bytes_recvd: ?*u32,
+    lp_flags: ?*u32,
+    lp_from: ?*anyopaque,
+    lp_fromlen: ?*i32,
+    lp_overlapped: ?*anyopaque,
+    _: ?*const anyopaque,
+) callconv(win64_cc) i32 {
+    if (s == INVALID_HANDLE_VALUE) {
+        net_input_thunks.thunkWSASetLastError(10038); // WSAENOTSOCK
+        return -1;
+    }
+    const bufs = lp_buffers orelse {
+        net_input_thunks.thunkWSASetLastError(10014); // WSAEFAULT
+        return -1;
+    };
+    const flags: c_int = if (lp_flags) |f| @intCast(f.*) else 0;
+    var iovs: [64]PosixIoVec = undefined;
+    var iov_count: usize = 0;
+    for (0..dw_buffer_count) |i| {
+        if (iov_count >= iovs.len) break;
+        const b = bufs[i].buf orelse continue;
+        iovs[iov_count] = .{ .iov_base = @ptrCast(b), .iov_len = bufs[i].len };
+        iov_count += 1;
+    }
+    var msg: PosixMsgHdr = .{
+        .msg_name = if (lp_from != null and lp_fromlen != null) lp_from else null,
+        .msg_namelen = if (lp_from != null and lp_fromlen != null) (if (lp_fromlen.?.* > 0) @intCast(lp_fromlen.?.*) else 0) else 0,
+        .msg_iov = if (iov_count > 0) &iovs else null,
+        .msg_iovlen = iov_count,
+    };
+    const n = recvmsg(@intCast(s), &msg, flags);
+    if (n < 0) {
+        net_input_thunks.thunkWSASetLastError(10035); // WSAEWOULDBLOCK
+        return -1;
+    }
+    if (lp_from) |faddr| {
+        if (msg.msg_namelen >= 2) patchSockaddrFamilyToWin(@ptrCast(faddr), msg.msg_namelen);
+    }
+    if (lp_fromlen) |fl| fl.* = @intCast(msg.msg_namelen);
+    const total: u32 = @intCast(n);
+    if (lp_number_of_bytes_recvd) |out| out.* = total;
+    if (lp_overlapped) |ov_raw| {
+        const ov: [*]usize = @ptrCast(@alignCast(ov_raw));
+        ov[0] = 0; // Internal = STATUS_SUCCESS
+        ov[1] = total; // InternalHigh = bytes transferred
+        if (ov[3] != 0) _ = os_thunks.thunkSetEvent(ov[3]); // hEvent
+    }
+    return 0;
+}
+
+pub fn thunkWSASendTo(
+    s: usize,
+    lp_buffers: ?[*]const WsaBuf,
+    dw_buffer_count: u32,
+    lp_number_of_bytes_sent: ?*u32,
+    dw_flags: u32,
+    lp_to: ?*const anyopaque,
+    i_to_len: i32,
+    lp_overlapped: ?*anyopaque,
+    _: ?*const anyopaque,
+) callconv(win64_cc) i32 {
+    if (s == INVALID_HANDLE_VALUE) {
+        net_input_thunks.thunkWSASetLastError(10038); // WSAENOTSOCK
+        return -1;
+    }
+    const bufs = lp_buffers orelse {
+        net_input_thunks.thunkWSASetLastError(10014); // WSAEFAULT
+        return -1;
+    };
+    var sa_copy: [128]u8 = @splat(0);
+    var to_ptr: ?*anyopaque = if (lp_to) |p| @constCast(p) else null;
+    const to_len: u32 = if (i_to_len > 0) @intCast(i_to_len) else 0;
+    if (lp_to) |src_sa| {
+        if (to_len >= 2 and to_len <= sa_copy.len) {
+            const sb: [*]const u8 = @ptrCast(src_sa);
+            @memcpy(sa_copy[0..to_len], sb[0..to_len]);
+            const fam = std.mem.readInt(u16, sa_copy[0..2], .little);
+            if (fam == AF_INET6_WIN) {
+                std.mem.writeInt(u16, sa_copy[0..2], AF_INET6_LINUX, .little);
+            }
+            to_ptr = @ptrCast(&sa_copy[0]);
+        }
+    }
+    var iovs: [64]PosixIoVec = undefined;
+    var iov_count: usize = 0;
+    for (0..dw_buffer_count) |i| {
+        if (iov_count >= iovs.len) break;
+        const b = bufs[i].buf orelse continue;
+        iovs[iov_count] = .{ .iov_base = @ptrCast(b), .iov_len = bufs[i].len };
+        iov_count += 1;
+    }
+    const msg: PosixMsgHdr = .{
+        .msg_name = to_ptr,
+        .msg_namelen = to_len,
+        .msg_iov = if (iov_count > 0) &iovs else null,
+        .msg_iovlen = iov_count,
+    };
+    const n = sendmsg(@intCast(s), &msg, @intCast(dw_flags));
+    if (n < 0) {
+        net_input_thunks.thunkWSASetLastError(10035); // WSAEWOULDBLOCK
+        return -1;
+    }
+    const total: u32 = @intCast(n);
+    if (lp_number_of_bytes_sent) |out| out.* = total;
+    if (lp_overlapped) |ov_raw| {
+        const ov: [*]usize = @ptrCast(@alignCast(ov_raw));
+        ov[0] = 0;
+        ov[1] = total;
+        if (ov[3] != 0) _ = os_thunks.thunkSetEvent(ov[3]);
+    }
     return 0;
 }
 
@@ -3165,8 +3297,10 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "WSAEventSelect", @intFromPtr(&thunkWSAEventSelect) },
         .{ "WSAIoctl", @intFromPtr(&thunkWSAIoctl) },
         .{ "WSARecv", @intFromPtr(&thunkWSARecv) },
+        .{ "WSARecvFrom", @intFromPtr(&thunkWSARecvFrom) },
         .{ "WSAResetEvent", @intFromPtr(&thunkWSAResetEvent) },
         .{ "WSASend", @intFromPtr(&thunkWSASend) },
+        .{ "WSASendTo", @intFromPtr(&thunkWSASendTo) },
         .{ "WSASendDisconnect", @intFromPtr(&thunkWSASendDisconnect) },
         .{ "WSASocketA", @intFromPtr(&thunkWSASocketA) },
         .{ "WSASocketW", @intFromPtr(&thunkWSASocketW) },
