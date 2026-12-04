@@ -3081,6 +3081,7 @@ pub fn resolve(name: []const u8) ?usize {
         .{ "SendDlgItemMessageA", @intFromPtr(&thunkSendDlgItemMessageW) },
         .{ "SendDlgItemMessageW", @intFromPtr(&thunkSendDlgItemMessageW) },
         .{ "SendMessageTimeoutA", @intFromPtr(&thunkSendMessageTimeoutA) },
+        .{ "SendMessageTimeoutW", @intFromPtr(&thunkSendMessageTimeoutA) },
         .{ "SetClipboardData", @intFromPtr(&thunkSetClipboardData) },
         .{ "SetDlgItemInt", @intFromPtr(&thunkSetDlgItemInt) },
         .{ "SetDlgItemTextA", @intFromPtr(&thunkSetDlgItemTextA) },
@@ -3203,7 +3204,7 @@ pub fn resolve(name: []const u8) ?usize {
 
 pub fn resolveOrdinal(dll_name: []const u8, ordinal: u16) ?usize {
     const stem = normalizeDllStem(dll_name);
-    if (asciiEqlIgnoreCase(stem, "ws2_32")) {
+    if (asciiEqlIgnoreCase(stem, "ws2_32") or asciiEqlIgnoreCase(stem, "wsock32")) {
         return switch (ordinal) {
             1 => @intFromPtr(&net_input_thunks.thunkAccept),
             2 => @intFromPtr(&net_input_thunks.thunkBind),
@@ -3305,7 +3306,7 @@ test "resolve covers all required User32, SHCore, GDI32, DWM, GL, IMM, HID, Setu
         "MapVirtualKeyW", "MonitorFromPoint", "MonitorFromRect", "MsgWaitForMultipleObjects",
         "OffsetRect", "OpenClipboard", "PtInRect", "QueryDisplayConfig",
         "RegisterClipboardFormatW", "RegisterDeviceNotificationW", "RegisterRawInputDevices", "RegisterWindowMessageA",
-        "SendDlgItemMessageW", "SendMessageTimeoutA",
+        "SendDlgItemMessageW", "SendMessageTimeoutA", "SendMessageTimeoutW",
         "SetClipboardData", "SetDlgItemTextA", "SetDlgItemTextW",
         "SetTimer", "ToUnicode", "TrackMouseEvent", "UnregisterDeviceNotification",
         "ValidateRect",

@@ -23,6 +23,8 @@ extern "c" fn ungetc(c: c_int, stream: ?*anyopaque) c_int;
 extern "c" fn tmpfile() ?*anyopaque;
 extern "c" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn pclose(stream: ?*anyopaque) c_int;
+extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
+extern "c" fn rmdir(pathname: [*:0]const u8) c_int;
 
 const Rect = gui_thunks.Rect;
 const Size = extern struct { cx: i32, cy: i32 };
@@ -110,6 +112,347 @@ pub fn thunkGetTextExtentPoint32A(_: usize, _: ?[*]const u8, count: i32, sz_opt:
 pub fn thunkGetTextMetricsW(_: usize, tm_opt: ?*TextMetricW) callconv(win64_cc) i32 {
     const tm = tm_opt orelse return 0;
     tm.* = .{};
+    return 1;
+}
+
+const GlyphMetrics = extern struct {
+    gmBlackBoxX: u32 = 8,
+    gmBlackBoxY: u32 = 14,
+    gmptGlyphOriginX: i32 = 0,
+    gmptGlyphOriginY: i32 = 12,
+    gmCellIncX: i16 = 8,
+    gmCellIncY: i16 = 0,
+};
+
+pub fn thunkEnumFontFamiliesExW(_: usize, _: ?*const anyopaque, _: ?*const anyopaque, _: usize, _: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkGetGlyphOutlineW(
+    _: usize,
+    _: u32,
+    format: u32,
+    gm_opt: ?*GlyphMetrics,
+    buf_size: u32,
+    buf_opt: ?[*]u8,
+    _: ?*const anyopaque,
+) callconv(win64_cc) u32 {
+    if (gm_opt) |gm| gm.* = .{};
+    if (format == 0) return 0; // GGO_METRICS
+    const needed: u32 = 8 * 16;
+    if (buf_opt == null or buf_size == 0) return needed;
+    const n: usize = @min(buf_size, needed);
+    @memset(buf_opt.?[0..n], 0);
+    return @intCast(n);
+}
+
+pub fn thunkGetKerningPairsW(_: usize, _: u32, _: ?*anyopaque) callconv(win64_cc) u32 {
+    return 0;
+}
+
+pub fn thunkCharLowerBuffA(buf_opt: ?[*]u8, len: u32) callconv(win64_cc) u32 {
+    const buf = buf_opt orelse return 0;
+    for (0..len) |i| {
+        if (buf[i] >= 'A' and buf[i] <= 'Z') buf[i] += 32;
+    }
+    return len;
+}
+
+pub fn thunkGetWindow(_: usize, _: u32) callconv(win64_cc) usize {
+    return 0;
+}
+
+pub fn thunkToAscii(vkey: u32, _: u32, key_state_opt: ?[*]const u8, out_char_opt: ?*u16, _: u32) callconv(win64_cc) i32 {
+    const out = out_char_opt orelse return 0;
+    const shift = if (key_state_opt) |ks| ((ks[0x10] & 0x80) != 0 or (ks[0xA0] & 0x80) != 0 or (ks[0xA1] & 0x80) != 0) else false;
+    var ch: u8 = 0;
+    if (vkey >= 'A' and vkey <= 'Z') {
+        ch = @intCast(if (shift) vkey else (vkey + 32));
+    } else if (vkey >= '0' and vkey <= '9') {
+        const shifted = ")!@#$%^&*(";
+        ch = if (shift) shifted[vkey - '0'] else @intCast(vkey);
+    } else switch (vkey) {
+        0x20 => ch = ' ',
+        0x0D => ch = '\r',
+        0x09 => ch = '\t',
+        0x08 => ch = 0x08,
+        0x1B => ch = 0x1B,
+        0xBD => ch = if (shift) '_' else '-',
+        0xBB => ch = if (shift) '+' else '=',
+        0xBC => ch = if (shift) '<' else ',',
+        0xBE => ch = if (shift) '>' else '.',
+        0xBF => ch = if (shift) '?' else '/',
+        0xBA => ch = if (shift) ':' else ';',
+        0xDE => ch = if (shift) '"' else '\'',
+        0xDB => ch = if (shift) '{' else '[',
+        0xDD => ch = if (shift) '}' else ']',
+        0xDC => ch = if (shift) '|' else '\\',
+        0xC0 => ch = if (shift) '~' else '`',
+        else => return 0,
+    }
+    out.* = ch;
+    return 1;
+}
+
+pub fn thunkFlushConsoleInputBuffer(_: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+const OfStruct = extern struct {
+    cBytes: u8,
+    fFixedDisk: u8,
+    nErrCode: u16,
+    Reserved1: u16,
+    Reserved2: u16,
+    szPathName: [128]u8,
+};
+
+pub fn thunkOpenFile(path_opt: ?[*:0]const u8, ofs_opt: ?*OfStruct, style: u32) callconv(win64_cc) i32 {
+    const p = path_opt orelse return -1;
+    if (ofs_opt) |ofs| {
+        @memset(std.mem.asBytes(ofs), 0);
+        ofs.cBytes = @sizeOf(OfStruct);
+        ofs.fFixedDisk = 1;
+        const span = std.mem.span(p);
+        const n = @min(span.len, ofs.szPathName.len - 1);
+        @memcpy(ofs.szPathName[0..n], span[0..n]);
+        ofs.szPathName[n] = 0;
+    }
+    const mode = style & 0x3;
+    const access: u32 = switch (mode) {
+        1 => 0x40000000, // OF_WRITE -> GENERIC_WRITE
+        2 => 0xC0000000, // OF_READWRITE -> GENERIC_READ | GENERIC_WRITE
+        else => 0x80000000, // OF_READ -> GENERIC_READ
+    };
+    const disp: u32 = if ((style & 0x1000) != 0) 2 else 3; // OF_CREATE -> CREATE_ALWAYS else OPEN_EXISTING
+    const h = os_thunks.thunkCreateFileA(p, access, 3, null, disp, 0x80, 0);
+    if (h == os_thunks.INVALID_HANDLE_VALUE) {
+        if (ofs_opt) |ofs| ofs.nErrCode = 2;
+        return -1; // HFILE_ERROR
+    }
+    if ((style & 0x4000) != 0) { // OF_EXIST
+        _ = os_thunks.thunkCloseHandle(h);
+        return 1;
+    }
+    return @intCast(@as(u32, @truncate(h)));
+}
+
+pub fn thunkIsBadReadPtr(ptr: ?*const anyopaque, ucb: usize) callconv(win64_cc) i32 {
+    if (ucb == 0) return 0;
+    return if (ptr == null or @intFromPtr(ptr.?) < 0x10000) 1 else 0;
+}
+
+pub fn thunkIsBadWritePtr(ptr: ?*anyopaque, ucb: usize) callconv(win64_cc) i32 {
+    if (ucb == 0) return 0;
+    return if (ptr == null or @intFromPtr(ptr.?) < 0x10000) 1 else 0;
+}
+
+pub fn thunkIsBadCodePtr(ptr: ?*const anyopaque) callconv(win64_cc) i32 {
+    return if (ptr == null or @intFromPtr(ptr.?) < 0x10000) 1 else 0;
+}
+
+pub fn thunkIsBadStringPtrA(ptr: ?[*:0]const u8, max_chars: usize) callconv(win64_cc) i32 {
+    if (max_chars == 0) return 0;
+    return if (ptr == null or @intFromPtr(ptr.?) < 0x10000) 1 else 0;
+}
+
+pub fn thunkIsBadStringPtrW(ptr: ?[*:0]const u16, max_chars: usize) callconv(win64_cc) i32 {
+    if (max_chars == 0) return 0;
+    return if (ptr == null or @intFromPtr(ptr.?) < 0x10000) 1 else 0;
+}
+
+pub fn thunkFlushInstructionCache(_: usize, _: ?*const anyopaque, _: usize) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkCheckRemoteDebuggerPresent(_: usize, pb_present: ?*i32) callconv(win64_cc) i32 {
+    if (pb_present) |p| p.* = 0;
+    return 1;
+}
+
+pub fn thunkOpenMutexA(access: u32, inherit: i32, name_c: ?[*:0]const u8) callconv(win64_cc) usize {
+    return os_thunks.thunkOpenMutexA(access, inherit, name_c);
+}
+
+pub fn thunkOpenMutexW(access: u32, inherit: i32, name_w: ?[*:0]const u16) callconv(win64_cc) usize {
+    return os_thunks.thunkOpenMutexW(access, inherit, name_w);
+}
+
+pub fn thunkGetWindowsDirectoryA(buf_opt: ?[*]u8, size: u32) callconv(win64_cc) u32 {
+    const dir = "C:\\Windows";
+    if (buf_opt == null or size <= dir.len) return @intCast(dir.len + 1);
+    @memcpy(buf_opt.?[0..dir.len], dir);
+    buf_opt.?[dir.len] = 0;
+    return @intCast(dir.len);
+}
+
+pub fn thunkGetTempFileNameA(dir_opt: ?[*:0]const u8, pfx_opt: ?[*:0]const u8, unique: u32, out_opt: ?[*]u8) callconv(win64_cc) u32 {
+    const out = out_opt orelse return 0;
+    const dir = if (dir_opt) |d| std.mem.span(d) else "Z:\\tmp";
+    const pfx = if (pfx_opt) |p| std.mem.span(p) else "tmp";
+    const id: u32 = if (unique != 0) unique else 0x1234;
+    var tmp: [260]u8 = undefined;
+    const pfx3 = pfx[0..@min(pfx.len, 3)];
+    const sep: []const u8 = if (dir.len > 0 and (dir[dir.len - 1] == '\\' or dir[dir.len - 1] == '/')) "" else "\\";
+    const s = std.fmt.bufPrint(&tmp, "{s}{s}{s}{x}.tmp", .{ dir, sep, pfx3, id }) catch return 0;
+    @memcpy(out[0..s.len], s);
+    out[s.len] = 0;
+    return id;
+}
+
+pub fn thunkMoveFileA(src_opt: ?[*:0]const u8, dst_opt: ?[*:0]const u8) callconv(win64_cc) i32 {
+    const src = src_opt orelse return 0;
+    const dst = dst_opt orelse return 0;
+    const alloc = std.heap.c_allocator;
+    const s_z = path_mod.win32ToPosixAlloc(alloc, std.mem.span(src), null) catch return 0;
+    defer alloc.free(s_z);
+    const d_z = path_mod.win32ToPosixAlloc(alloc, std.mem.span(dst), null) catch return 0;
+    defer alloc.free(d_z);
+    return if (rename(s_z.ptr, d_z.ptr) == 0) 1 else 0;
+}
+
+pub fn thunkMoveFileExA(src_opt: ?[*:0]const u8, dst_opt: ?[*:0]const u8, _: u32) callconv(win64_cc) i32 {
+    return thunkMoveFileA(src_opt, dst_opt);
+}
+
+pub fn thunkGetPathPassthroughA(src_opt: ?[*:0]const u8, out_opt: ?[*]u8, size: u32) callconv(win64_cc) u32 {
+    const src = src_opt orelse return 0;
+    const s = std.mem.span(src);
+    if (out_opt == null or size <= s.len) return @intCast(s.len + 1);
+    @memcpy(out_opt.?[0..s.len], s);
+    out_opt.?[s.len] = 0;
+    return @intCast(s.len);
+}
+
+pub fn thunkRemoveDirectoryA(path_opt: ?[*:0]const u8) callconv(win64_cc) i32 {
+    const p = path_opt orelse return 0;
+    const alloc = std.heap.c_allocator;
+    const z = path_mod.win32ToPosixAlloc(alloc, std.mem.span(p), null) catch return 0;
+    defer alloc.free(z);
+    return if (rmdir(z.ptr) == 0) 1 else 0;
+}
+
+pub fn thunkExpandEnvironmentStringsA(src_opt: ?[*:0]const u8, dst_opt: ?[*]u8, size: u32) callconv(win64_cc) u32 {
+    const src = src_opt orelse return 0;
+    const s = std.mem.span(src);
+    var buf: [2048]u8 = undefined;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and out_len + 1 < buf.len) {
+        if (s[i] == '%') {
+            if (std.mem.indexOfScalarPos(u8, s, i + 1, '%')) |end| {
+                const name = s[i + 1 .. end];
+                var name_z: [256]u8 = undefined;
+                if (name.len > 0 and name.len < name_z.len) {
+                    @memcpy(name_z[0..name.len], name);
+                    name_z[name.len] = 0;
+                    var val: [512]u8 = undefined;
+                    const got = os_thunks.thunkGetEnvironmentVariableA(@ptrCast(&name_z), &val, val.len);
+                    if (got > 0 and got < val.len) {
+                        const n = @min(@as(usize, got), buf.len - 1 - out_len);
+                        @memcpy(buf[out_len..][0..n], val[0..n]);
+                        out_len += n;
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        buf[out_len] = s[i];
+        out_len += 1;
+        i += 1;
+    }
+    const needed: u32 = @intCast(out_len + 1);
+    if (dst_opt != null and size >= needed) {
+        @memcpy(dst_opt.?[0..out_len], buf[0..out_len]);
+        dst_opt.?[out_len] = 0;
+    }
+    return needed;
+}
+
+pub fn thunkGetLogicalDriveStringsA(buf_len: u32, buf_opt: ?[*]u8) callconv(win64_cc) u32 {
+    const drives = "C:\\\x00Z:\\\x00\x00";
+    if (buf_opt == null or buf_len < drives.len) return @intCast(drives.len);
+    @memcpy(buf_opt.?[0..drives.len], drives);
+    return @intCast(drives.len - 1);
+}
+
+pub fn thunkLstrlenA(s_opt: ?[*:0]const u8) callconv(win64_cc) i32 {
+    const s = s_opt orelse return 0;
+    return @intCast(std.mem.len(s));
+}
+
+pub fn thunkLstrcmpA(a_opt: ?[*:0]const u8, b_opt: ?[*:0]const u8) callconv(win64_cc) i32 {
+    const a = if (a_opt) |p| std.mem.span(p) else "";
+    const b = if (b_opt) |p| std.mem.span(p) else "";
+    return switch (std.mem.order(u8, a, b)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
+pub fn thunkLstrcmpiA(a_opt: ?[*:0]const u8, b_opt: ?[*:0]const u8) callconv(win64_cc) i32 {
+    const a = if (a_opt) |p| std.mem.span(p) else "";
+    const b = if (b_opt) |p| std.mem.span(p) else "";
+    const min_l = @min(a.len, b.len);
+    for (0..min_l) |i| {
+        const ca = std.ascii.toLower(a[i]);
+        const cb = std.ascii.toLower(b[i]);
+        if (ca < cb) return -1;
+        if (ca > cb) return 1;
+    }
+    if (a.len < b.len) return -1;
+    if (a.len > b.len) return 1;
+    return 0;
+}
+
+pub fn thunkLstrcatA(dst_opt: ?[*:0]u8, src_opt: ?[*:0]const u8) callconv(win64_cc) ?[*:0]u8 {
+    const dst = dst_opt orelse return null;
+    const src = src_opt orelse return dst;
+    const dlen = std.mem.len(dst);
+    const s = std.mem.span(src);
+    @memcpy(dst[dlen..][0..s.len], s);
+    dst[dlen + s.len] = 0;
+    return dst;
+}
+
+pub fn thunkGetPrivateProfileStringA(
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    def_opt: ?[*:0]const u8,
+    out_opt: ?[*]u8,
+    size: u32,
+    _: ?[*:0]const u8,
+) callconv(win64_cc) u32 {
+    const out = out_opt orelse return 0;
+    if (size == 0) return 0;
+    const def = if (def_opt) |d| std.mem.span(d) else "";
+    const n = @min(def.len, size - 1);
+    @memcpy(out[0..n], def[0..n]);
+    out[n] = 0;
+    return @intCast(n);
+}
+
+pub fn thunkWritePrivateProfileStringA(_: ?[*:0]const u8, _: ?[*:0]const u8, _: ?[*:0]const u8, _: ?[*:0]const u8) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkGetPrivateProfileIntA(_: ?[*:0]const u8, _: ?[*:0]const u8, default_val: i32, _: ?[*:0]const u8) callconv(win64_cc) u32 {
+    return @bitCast(default_val);
+}
+
+pub fn thunkSHGetSpecialFolderPathA(_: usize, buf_opt: ?[*]u8, csidl: i32, _: i32) callconv(win64_cc) i32 {
+    const buf = buf_opt orelse return 0;
+    const folder: []const u8 = switch (csidl & 0xFF) {
+        0x1A => "C:\\users\\steamuser\\AppData\\Roaming", // CSIDL_APPDATA
+        0x1C => "C:\\users\\steamuser\\AppData\\Local", // CSIDL_LOCAL_APPDATA
+        0x23 => "C:\\ProgramData", // CSIDL_COMMON_APPDATA
+        0x05 => "C:\\users\\steamuser\\Documents", // CSIDL_PERSONAL
+        else => "C:\\users\\steamuser",
+    };
+    @memcpy(buf[0..folder.len], folder);
+    buf[folder.len] = 0;
     return 1;
 }
 
@@ -752,6 +1095,9 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "GetICMProfileW", @intFromPtr(&thunkGetICMProfileW) },
                 .{ "GetTextExtentPoint32A", @intFromPtr(&thunkGetTextExtentPoint32A) },
                 .{ "GetTextMetricsW", @intFromPtr(&thunkGetTextMetricsW) },
+                .{ "EnumFontFamiliesExW", @intFromPtr(&thunkEnumFontFamiliesExW) },
+                .{ "GetGlyphOutlineW", @intFromPtr(&thunkGetGlyphOutlineW) },
+                .{ "GetKerningPairsW", @intFromPtr(&thunkGetKerningPairsW) },
             };
             inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
             return null;
@@ -761,6 +1107,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "ImmGetCandidateListW", @intFromPtr(&thunkImmGetCandidateListW) },
                 .{ "ImmGetIMEFileNameA", @intFromPtr(&thunkImmGetIMEFileNameA) },
                 .{ "AttachThreadInput", @intFromPtr(&thunkAttachThreadInput) },
+                .{ "CharLowerBuffA", @intFromPtr(&thunkCharLowerBuffA) },
                 .{ "CopyImage", @intFromPtr(&thunkCopyImage) },
                 .{ "CreateIconFromResource", @intFromPtr(&thunkCreateIconFromResource) },
                 .{ "DialogBoxIndirectParamW", @intFromPtr(&thunkDialogBoxIndirectParamW) },
@@ -769,7 +1116,9 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "GetClipboardSequenceNumber", @intFromPtr(&thunkGetClipboardSequenceNumber) },
                 .{ "GetMenu", @intFromPtr(&thunkGetMenu) },
                 .{ "GetUpdateRect", @intFromPtr(&thunkGetUpdateRect) },
+                .{ "GetWindow", @intFromPtr(&thunkGetWindow) },
                 .{ "IntersectRect", @intFromPtr(&thunkIntersectRect) },
+                .{ "ToAscii", @intFromPtr(&thunkToAscii) },
                 .{ "wsprintfA", @intFromPtr(&thunkWsprintfA) },
             };
             inline for (map) |e| if (std.mem.eql(u8, func_name, e[0])) return e[1];
@@ -781,6 +1130,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "DragFinish", @intFromPtr(&thunkDragFinish) },
                 .{ "DragQueryFileW", @intFromPtr(&thunkDragQueryFileW) },
                 .{ "ExtractIconExW", @intFromPtr(&thunkExtractIconExW) },
+                .{ "SHGetSpecialFolderPathA", @intFromPtr(&thunkSHGetSpecialFolderPathA) },
                 .{ "SHGetSpecialFolderPathW", @intFromPtr(&thunkSHGetSpecialFolderPathW) },
                 .{ "PathIsRelativeW", @intFromPtr(&thunkPathIsRelativeW) },
                 .{ "PathIsUNCW", @intFromPtr(&thunkPathIsUNCW) },
@@ -813,30 +1163,57 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
         .kernel_advapi_sys => {
             const map = .{
                 .{ "Beep", @intFromPtr(&thunkBeep) },
+                .{ "CheckRemoteDebuggerPresent", @intFromPtr(&thunkCheckRemoteDebuggerPresent) },
                 .{ "CompareStringA", @intFromPtr(&thunkCompareStringA) },
+                .{ "ExpandEnvironmentStringsA", @intFromPtr(&thunkExpandEnvironmentStringsA) },
                 .{ "FileTimeToLocalFileTime", @intFromPtr(&thunkFileTimeToLocalFileTime) },
+                .{ "FlushConsoleInputBuffer", @intFromPtr(&thunkFlushConsoleInputBuffer) },
+                .{ "FlushInstructionCache", @intFromPtr(&thunkFlushInstructionCache) },
                 .{ "LocalFileTimeToFileTime", @intFromPtr(&thunkLocalFileTimeToFileTime) },
                 .{ "GetDriveTypeA", @intFromPtr(&thunkGetDriveTypeA) },
                 .{ "GetFullPathNameA", @intFromPtr(&thunkGetFullPathNameA) },
                 .{ "GetLocaleInfoA", @intFromPtr(&thunkGetLocaleInfoA) },
+                .{ "GetLogicalDriveStringsA", @intFromPtr(&thunkGetLogicalDriveStringsA) },
+                .{ "GetLongPathNameA", @intFromPtr(&thunkGetPathPassthroughA) },
                 .{ "GetNumberOfConsoleInputEvents", @intFromPtr(&thunkGetNumberOfConsoleInputEvents) },
+                .{ "GetPrivateProfileIntA", @intFromPtr(&thunkGetPrivateProfileIntA) },
+                .{ "GetPrivateProfileStringA", @intFromPtr(&thunkGetPrivateProfileStringA) },
+                .{ "GetShortPathNameA", @intFromPtr(&thunkGetPathPassthroughA) },
+                .{ "GetTempFileNameA", @intFromPtr(&thunkGetTempFileNameA) },
                 .{ "GetVolumeInformationA", @intFromPtr(&thunkGetVolumeInformationA) },
+                .{ "GetWindowsDirectoryA", @intFromPtr(&thunkGetWindowsDirectoryA) },
                 .{ "GlobalHandle", @intFromPtr(&thunkGlobalHandle) },
                 .{ "HeapCompact", @intFromPtr(&thunkHeapCompact) },
                 .{ "HeapValidate", @intFromPtr(&thunkHeapValidate) },
+                .{ "IsBadCodePtr", @intFromPtr(&thunkIsBadCodePtr) },
+                .{ "IsBadReadPtr", @intFromPtr(&thunkIsBadReadPtr) },
+                .{ "IsBadStringPtrA", @intFromPtr(&thunkIsBadStringPtrA) },
+                .{ "IsBadStringPtrW", @intFromPtr(&thunkIsBadStringPtrW) },
+                .{ "IsBadWritePtr", @intFromPtr(&thunkIsBadWritePtr) },
                 .{ "LockFile", @intFromPtr(&thunkLockFile) },
                 .{ "UnlockFile", @intFromPtr(&thunkUnlockFile) },
                 .{ "LockFileEx", @intFromPtr(&thunkLockFileEx) },
                 .{ "UnlockFileEx", @intFromPtr(&thunkUnlockFileEx) },
+                .{ "MoveFileA", @intFromPtr(&thunkMoveFileA) },
+                .{ "MoveFileExA", @intFromPtr(&thunkMoveFileExA) },
                 .{ "MulDiv", @intFromPtr(&thunkMulDiv) },
+                .{ "OpenFile", @intFromPtr(&thunkOpenFile) },
+                .{ "OpenMutexA", @intFromPtr(&thunkOpenMutexA) },
+                .{ "OpenMutexW", @intFromPtr(&thunkOpenMutexW) },
                 .{ "PeekConsoleInputA", @intFromPtr(&thunkPeekConsoleInputA) },
                 .{ "ReadConsoleInputA", @intFromPtr(&thunkReadConsoleInput) },
                 .{ "ReadConsoleInputW", @intFromPtr(&thunkReadConsoleInput) },
+                .{ "RemoveDirectoryA", @intFromPtr(&thunkRemoveDirectoryA) },
                 .{ "SetLocalTime", @intFromPtr(&thunkSetLocalTime) },
                 .{ "SetProcessAffinityMask", @intFromPtr(&thunkSetProcessAffinityMask) },
                 .{ "SetThreadExecutionState", @intFromPtr(&thunkSetThreadExecutionState) },
+                .{ "WritePrivateProfileStringA", @intFromPtr(&thunkWritePrivateProfileStringA) },
+                .{ "lstrcatA", @intFromPtr(&thunkLstrcatA) },
+                .{ "lstrcmpA", @intFromPtr(&thunkLstrcmpA) },
+                .{ "lstrcmpiA", @intFromPtr(&thunkLstrcmpiA) },
                 .{ "lstrcpyA", @intFromPtr(&thunkLstrcpyA) },
                 .{ "lstrcpynA", @intFromPtr(&thunkLstrcpynA) },
+                .{ "lstrlenA", @intFromPtr(&thunkLstrlenA) },
                 .{ "CM_Get_Device_IDA", @intFromPtr(&thunkCMGetDeviceIDA) },
                 .{ "CM_Get_Parent", @intFromPtr(&thunkCMGetParent) },
                 .{ "CM_Locate_DevNodeA", @intFromPtr(&thunkCMLocateDevNodeA) },

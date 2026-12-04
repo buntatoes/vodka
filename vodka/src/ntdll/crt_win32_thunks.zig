@@ -15,6 +15,7 @@ const reg_thunks = @import("reg_thunks.zig");
 const syscall = @import("syscall.zig");
 const cpu_topology = @import("cpu_topology.zig");
 const virtual = @import("virtual.zig");
+const loader = @import("loader.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -449,17 +450,44 @@ pub fn thunkSetEnvironmentVariableW(name_w: ?[*:0]const u16, val_w: ?[*:0]const 
     return if (unsetenv(name_z.ptr) == 0) 1 else 0;
 }
 
-pub fn thunkGetModuleFileNameW(_: usize, buf: ?[*]u16, n_size: u32) callconv(win64_cc) u32 {
+pub fn thunkGetModuleFileNameW(h_mod: usize, buf: ?[*]u16, n_size: u32) callconv(win64_cc) u32 {
     const dst = buf orelse return 0;
     if (n_size == 0) return 0;
+    if (!loader.isMainExecutableHandle(h_mod)) {
+        var mod_buf: [1024]u8 = undefined;
+        if (loader.resolveModuleDosPath(h_mod, &mod_buf)) |mod_len| {
+            const copy_len = @min(mod_len, @as(usize, n_size) - 1);
+            for (0..copy_len) |i| dst[i] = mod_buf[i];
+            dst[copy_len] = 0;
+            if (copy_len < mod_len) {
+                os_thunks.thunkSetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                return n_size;
+            }
+            if (std.c.getenv("VODKA_TRACE_API") != null) {
+                std.debug.print("vodka-api: GetModuleFileNameW(0x{x}) -> \"{s}\"\n", .{ h_mod, mod_buf[0..copy_len] });
+            }
+            return @intCast(copy_len);
+        }
+        if (loader.hasActiveLoader()) {
+            os_thunks.thunkSetLastError(126); // ERROR_MOD_NOT_FOUND
+            if (std.c.getenv("VODKA_TRACE_API") != null) {
+                std.debug.print("vodka-api: GetModuleFileNameW(0x{x}) -> ERROR_MOD_NOT_FOUND\n", .{h_mod});
+            }
+            return 0;
+        }
+    }
     if (g_module_path_len == 0) {
         setModuleFileName("/windows/system32/vodka.exe");
     }
     const copy_len = @min(g_module_path_len, @as(usize, n_size) - 1);
     for (0..copy_len) |i| dst[i] = g_module_path_w[i];
     dst[copy_len] = 0;
+    if (copy_len < g_module_path_len) {
+        os_thunks.thunkSetLastError(122);
+        return n_size;
+    }
     if (std.c.getenv("VODKA_TRACE_API") != null) {
-        std.debug.print("vodka-api: GetModuleFileNameW -> len={d}\n", .{copy_len});
+        std.debug.print("vodka-api: GetModuleFileNameW(0x{x}) -> main len={d}\n", .{ h_mod, copy_len });
     }
     return @intCast(copy_len);
 }
@@ -506,6 +534,20 @@ pub fn thunkOpenEventW(_: u32, _: i32, name_w: ?[*:0]const u16) callconv(win64_c
     const allocator = std.heap.c_allocator;
     const utf8 = path_mod.utf16ZToUtf8Alloc(allocator, nw) catch return 0;
     defer allocator.free(utf8);
+    lockNamedEvents();
+    defer unlockNamedEvents();
+    for (&g_named_events) |*e| {
+        if (e.in_use and e.name_len == utf8.len and std.mem.eql(u8, e.name[0..e.name_len], utf8)) {
+            return e.handle;
+        }
+    }
+    os_thunks.thunkSetLastError(2); // ERROR_FILE_NOT_FOUND
+    return 0;
+}
+
+pub fn thunkOpenEventA(_: u32, _: i32, name_a: ?[*:0]const u8) callconv(win64_cc) usize {
+    const na = name_a orelse return 0;
+    const utf8 = std.mem.span(na);
     lockNamedEvents();
     defer unlockNamedEvents();
     for (&g_named_events) |*e| {
@@ -1405,7 +1447,37 @@ pub fn thunkNtQueryInformationProcess(
         };
         return STATUS_SUCCESS;
     }
+    if (info_class == 7) { // ProcessDebugPort
+        if (ret_len) |rl| rl.* = @sizeOf(usize);
+        if (buf == null or buf_len < @sizeOf(usize)) return STATUS_INVALID_PARAMETER;
+        const out: *usize = @ptrCast(@alignCast(buf.?));
+        out.* = 0;
+        return STATUS_SUCCESS;
+    }
+    if (info_class == 30) { // ProcessDebugObjectHandle
+        if (ret_len) |rl| rl.* = @sizeOf(usize);
+        if (buf) |b| {
+            if (buf_len >= @sizeOf(usize)) @as(*usize, @ptrCast(@alignCast(b))).* = 0;
+        }
+        return @bitCast(@as(u32, 0xC0000353)); // STATUS_PORT_NOT_SET
+    }
+    if (info_class == 31) { // ProcessDebugFlags
+        if (ret_len) |rl| rl.* = @sizeOf(u32);
+        if (buf == null or buf_len < @sizeOf(u32)) return STATUS_INVALID_PARAMETER;
+        const out: *u32 = @ptrCast(@alignCast(buf.?));
+        out.* = 1; // NoDebugInherit = 1 (not debugged)
+        return STATUS_SUCCESS;
+    }
     return STATUS_NOT_IMPLEMENTED;
+}
+
+pub fn thunkNtSetInformationThread(
+    _: usize,
+    _: u32,
+    _: ?*const anyopaque,
+    _: u32,
+) callconv(win64_cc) i32 {
+    return STATUS_SUCCESS;
 }
 
 pub fn thunkNtQuerySystemInformation(
@@ -1551,6 +1623,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "GetModuleFileNameW", @intFromPtr(&thunkGetModuleFileNameW) },
                 .{ "GetProcessId", @intFromPtr(&thunkGetProcessId) },
                 .{ "CreateEventW", @intFromPtr(&thunkCreateEventW) },
+                .{ "OpenEventA", @intFromPtr(&thunkOpenEventA) },
                 .{ "OpenEventW", @intFromPtr(&thunkOpenEventW) },
                 .{ "CreateSemaphoreW", @intFromPtr(&thunkCreateSemaphoreW) },
                 .{ "ReleaseSemaphore", @intFromPtr(&thunkReleaseSemaphore) },
@@ -1619,6 +1692,7 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "GetModuleFileNameW", @intFromPtr(&thunkGetModuleFileNameW) },
         .{ "GetProcessId", @intFromPtr(&thunkGetProcessId) },
         .{ "CreateEventW", @intFromPtr(&thunkCreateEventW) },
+        .{ "OpenEventA", @intFromPtr(&thunkOpenEventA) },
         .{ "OpenEventW", @intFromPtr(&thunkOpenEventW) },
         .{ "CreateSemaphoreW", @intFromPtr(&thunkCreateSemaphoreW) },
         .{ "ReleaseSemaphore", @intFromPtr(&thunkReleaseSemaphore) },
@@ -1670,6 +1744,7 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "NtMapViewOfSection", @intFromPtr(&thunkNtMapViewOfSection) },
         .{ "NtUnmapViewOfSection", @intFromPtr(&thunkNtUnmapViewOfSection) },
         .{ "NtQueryInformationProcess", @intFromPtr(&thunkNtQueryInformationProcess) },
+        .{ "NtSetInformationThread", @intFromPtr(&thunkNtSetInformationThread) },
         .{ "NtQuerySystemInformation", @intFromPtr(&thunkNtQuerySystemInformation) },
         .{ "NtAlertThread", @intFromPtr(&thunkNtStatusOk) },
         .{ "NtAlertThreadByThreadId", @intFromPtr(&thunkNtStatusOk) },

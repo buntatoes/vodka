@@ -15,6 +15,7 @@ const cpu_topology = @import("cpu_topology.zig");
 const seh = @import("seh.zig");
 const pe = @import("pe.zig");
 const wow64 = @import("wow64.zig");
+const kuser_shared_data = @import("kuser_shared_data.zig");
 
 extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
 extern "c" fn free(ptr: ?*anyopaque) void;
@@ -146,13 +147,17 @@ pub fn executePe64Image(allocator: std.mem.Allocator, raw: []const u8, exe_dir: 
 
     const host_topo = cpu_topology.getHostTopology();
     const host_ncpu: u32 = if (host_topo.logical_count > 0) host_topo.logical_count else 4;
+    _ = kuser_shared_data.ensureMapped(host_ncpu);
     var fast_peb_lock = teb.RtlCriticalSection64{};
     var peb_inst = teb.Peb64{
         .ldr = @intFromPtr(&ldr_data),
         .process_parameters = @intFromPtr(&proc_params),
-        .process_heap = 0x1000,
+        .process_heap = teb.defaultProcessHeapHandle(),
         .fast_peb_lock = @intFromPtr(&fast_peb_lock),
         .number_of_processors = host_ncpu,
+        .number_of_heaps = 1,
+        .maximum_number_of_heaps = 16,
+        .process_heaps = teb.defaultProcessHeapsPtr(),
     };
     crt_win32_thunks.setCurrentPeb(@intFromPtr(&peb_inst));
     crt_win32_thunks.setImageBaseLookup(loader.ModuleLoader.findLoadedImageBase);

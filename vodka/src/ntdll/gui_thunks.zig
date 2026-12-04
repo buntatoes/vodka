@@ -650,7 +650,60 @@ pub fn inputTrace(comptime fmt: []const u8, args: anytype) void {
 }
 var g_key_state: [256]u8 = @splat(0);
 var g_key_pressed_since: [256]u8 = @splat(0);
+var g_di_mouse_total_x: std.atomic.Value(i64) = std.atomic.Value(i64).init(0);
+var g_di_mouse_total_y: std.atomic.Value(i64) = std.atomic.Value(i64).init(0);
+var g_di_mouse_total_z: std.atomic.Value(i64) = std.atomic.Value(i64).init(0);
+var g_di_mouse_acquired: bool = false;
+var g_di_mouse_exclusive: bool = false;
 var g_mouse_buttons_mask: usize = 0;
+
+pub const DirectInputMouseSnapshot = struct {
+    total_x: i64,
+    total_y: i64,
+    total_z: i64,
+    abs_x: i32,
+    abs_y: i32,
+    buttons: [8]u8,
+};
+
+pub fn copyKeyStateSnapshot(out: *[256]u8) void {
+    @memcpy(out, &g_key_state);
+}
+
+pub fn readDirectInputMouseSnapshot() DirectInputMouseSnapshot {
+    var btns: [8]u8 = @splat(0);
+    btns[0] = g_key_state[0x01] & 0x80; // VK_LBUTTON
+    btns[1] = g_key_state[0x02] & 0x80; // VK_RBUTTON
+    btns[2] = g_key_state[0x04] & 0x80; // VK_MBUTTON
+    btns[3] = g_key_state[0x05] & 0x80; // VK_XBUTTON1
+    btns[4] = g_key_state[0x06] & 0x80; // VK_XBUTTON2
+    return .{
+        .total_x = g_di_mouse_total_x.load(.acquire),
+        .total_y = g_di_mouse_total_y.load(.acquire),
+        .total_z = g_di_mouse_total_z.load(.acquire),
+        .abs_x = g_cursor_x,
+        .abs_y = g_cursor_y,
+        .buttons = btns,
+    };
+}
+
+pub fn setDirectInputMouseState(acquired: bool, exclusive: bool) void {
+    if (g_di_mouse_acquired == acquired and g_di_mouse_exclusive == exclusive) return;
+    g_di_mouse_acquired = acquired;
+    g_di_mouse_exclusive = exclusive;
+    if (!builtin.is_test) updateX11PointerGrab();
+}
+
+pub fn setKeyStateForTest(vk: u8, down: bool) void {
+    g_key_state[vk] = if (down) 0x80 else 0x00;
+    if (down) g_key_pressed_since[vk] = 1;
+}
+
+pub fn injectMouseDeltaForTest(dx: i32, dy: i32, dz: i32) void {
+    if (dx != 0) _ = g_di_mouse_total_x.fetchAdd(dx, .acq_rel);
+    if (dy != 0) _ = g_di_mouse_total_y.fetchAdd(dy, .acq_rel);
+    if (dz != 0) _ = g_di_mouse_total_z.fetchAdd(dz, .acq_rel);
+}
 var g_pointer_hwnd: usize = 0;
 var g_shift_down: bool = false;
 var g_mouse_in_pointer: bool = false;
@@ -803,8 +856,8 @@ pub fn shouldConfinePointer() bool {
         .disabled => false,
         .clip_or_raw => g_clip_active or (!cursor_vis and g_raw_mouse_registered),
         .smart_fps_confinement => blk: {
-            if (g_clip_active) break :blk true;
-            if (!cursor_vis and (g_raw_mouse_registered or active_warp_loop)) break :blk true;
+            if (g_clip_active or g_di_mouse_exclusive) break :blk true;
+            if (!cursor_vis and (g_raw_mouse_registered or g_di_mouse_acquired or active_warp_loop)) break :blk true;
             break :blk false;
         },
     };
@@ -1534,6 +1587,12 @@ fn pushRawInputBytes(hwnd: usize, src: []const u8) void {
 }
 
 fn pushRawMouse(hwnd: usize, dx: i32, dy: i32, btn_flags: u16, btn_data: u16) void {
+    if (dx != 0) _ = g_di_mouse_total_x.fetchAdd(dx, .acq_rel);
+    if (dy != 0) _ = g_di_mouse_total_y.fetchAdd(dy, .acq_rel);
+    if ((btn_flags & 0x0400) != 0) { // RI_MOUSE_WHEEL
+        const wz: i16 = @bitCast(btn_data);
+        _ = g_di_mouse_total_z.fetchAdd(wz, .acq_rel);
+    }
     if (!g_raw_mouse_registered) return;
     const target = if (g_raw_mouse_target != 0 and findWin(g_raw_mouse_target) != null) g_raw_mouse_target else hwnd;
     if (target == 0) return;
@@ -5411,7 +5470,29 @@ pub fn thunkGetMonitorInfoW(hmon: usize, lpmi: ?*MonitorInfo) callconv(win64_cc)
     }
     return 1;
 }
-pub fn thunkMessageBox(_: usize, _: ?*const anyopaque, _: ?*const anyopaque, _: u32) callconv(win64_cc) i32 {
+pub const thunkMessageBox = thunkMessageBoxA;
+pub fn thunkMessageBoxA(_: usize, text_opt: ?[*:0]const u8, cap_opt: ?[*:0]const u8, u_type: u32) callconv(win64_cc) i32 {
+    if (getenv("VODKA_TRACE_API") != null or getenv("VODKA_TRACE_STEAM") != null) {
+        const cap = if (cap_opt) |c| std.mem.span(c) else "";
+        const txt = if (text_opt) |t| std.mem.span(t) else "";
+        std.debug.print("vodka-api: MessageBoxA(\"{s}\", \"{s}\", 0x{x})\n", .{ cap, txt, u_type });
+    }
+    return 1; // IDOK
+}
+pub fn thunkMessageBoxW(_: usize, text_opt: ?[*:0]const u16, cap_opt: ?[*:0]const u16, u_type: u32) callconv(win64_cc) i32 {
+    if (getenv("VODKA_TRACE_API") != null or getenv("VODKA_TRACE_STEAM") != null) {
+        var cap_buf: [128]u8 = undefined;
+        var txt_buf: [256]u8 = undefined;
+        var cl: usize = 0;
+        var tl: usize = 0;
+        if (cap_opt) |c| {
+            while (cl < cap_buf.len and c[cl] != 0) : (cl += 1) cap_buf[cl] = if (c[cl] < 128) @intCast(c[cl]) else '?';
+        }
+        if (text_opt) |t| {
+            while (tl < txt_buf.len and t[tl] != 0) : (tl += 1) txt_buf[tl] = if (t[tl] < 128) @intCast(t[tl]) else '?';
+        }
+        std.debug.print("vodka-api: MessageBoxW(\"{s}\", \"{s}\", 0x{x})\n", .{ cap_buf[0..cl], txt_buf[0..tl], u_type });
+    }
     return 1; // IDOK
 }
 pub fn thunkSystemParametersInfo(ui_action: u32, _: u32, pv_param: ?*anyopaque, _: u32) callconv(win64_cc) i32 {
@@ -5586,8 +5667,8 @@ pub fn resolveGuiThunk(func_name: []const u8) ?usize {
         .{ "MonitorFromWindow", @intFromPtr(&thunkMonitorFromWindow) },
         .{ "GetMonitorInfoW", @intFromPtr(&thunkGetMonitorInfoW) },
         .{ "GetMonitorInfoA", @intFromPtr(&thunkGetMonitorInfoA) },
-        .{ "MessageBoxW", @intFromPtr(&thunkMessageBox) },
-        .{ "MessageBoxA", @intFromPtr(&thunkMessageBox) },
+        .{ "MessageBoxW", @intFromPtr(&thunkMessageBoxW) },
+        .{ "MessageBoxA", @intFromPtr(&thunkMessageBoxA) },
         .{ "SystemParametersInfoW", @intFromPtr(&thunkSystemParametersInfo) },
         .{ "SystemParametersInfoA", @intFromPtr(&thunkSystemParametersInfo) },
     };

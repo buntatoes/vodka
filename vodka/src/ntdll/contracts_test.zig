@@ -28,6 +28,9 @@ const desktop_thunks = @import("desktop_thunks.zig");
 const win32_deep_thunks = @import("win32_deep_thunks.zig");
 const win32_base_thunks = @import("win32_base_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
+const dinput8_thunks = @import("dinput8_thunks.zig");
+const teb = @import("teb.zig");
+const path_mod = @import("path.zig");
 const seh = @import("seh.zig");
 const dll_dispatch = @import("dll_dispatch.zig");
 const loader = @import("loader.zig");
@@ -1282,4 +1285,461 @@ test "contract: CREATE_SUSPENDED + multi-thread SuspendThread/GetThreadContext/R
         try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(h, 2000));
         try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkCloseHandle(h));
     }
+}
+
+const MutexContendCtx = struct {
+    h_mutex: usize,
+    non_owner_rel_ok: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1),
+    non_owner_err: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    wait_timeout_res: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    acquired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+fn mutexContendThread(param: ?*anyopaque) callconv(if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c) u32 {
+    const ctx: *MutexContendCtx = @ptrCast(@alignCast(param.?));
+    const rel = os_thunks.thunkReleaseMutex(ctx.h_mutex);
+    ctx.non_owner_rel_ok.store(rel, .release);
+    ctx.non_owner_err.store(os_thunks.thunkGetLastError(), .release);
+    const w0 = os_thunks.thunkWaitForSingleObject(ctx.h_mutex, 20);
+    ctx.wait_timeout_res.store(w0, .release);
+    const w1 = os_thunks.thunkWaitForSingleObject(ctx.h_mutex, 2000);
+    if (w1 == os_thunks.WAIT_OBJECT_0) {
+        ctx.acquired.store(true, .release);
+        _ = os_thunks.thunkReleaseMutex(ctx.h_mutex);
+    }
+    return 0;
+}
+
+test "contract: Win32 Mutex thread-recursive ownership, cross-thread blocking, and non-owner ReleaseMutex" {
+    const name_w = std.unicode.utf8ToUtf16LeStringLiteral("Local\\VodkaContractRecursiveMutex");
+    const h1 = os_thunks.thunkCreateMutexW(null, 1, name_w);
+    try std.testing.expect(h1 != 0);
+    defer _ = os_thunks.thunkCloseHandle(h1);
+
+    const h2 = os_thunks.thunkOpenMutexW(0x001F0001, 0, name_w);
+    try std.testing.expect(h2 != 0);
+    defer _ = os_thunks.thunkCloseHandle(h2);
+
+    // Same thread recursively acquiring an owned mutex must succeed immediately (depth 2).
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(h2, 0));
+
+    var ctx = MutexContendCtx{ .h_mutex = h2 };
+    var tid: u32 = 0;
+    const th = os_thunks.thunkCreateThread(null, 0, @intFromPtr(&mutexContendThread), @intFromPtr(&ctx), 0, &tid);
+    try std.testing.expect(th != 0);
+    defer _ = os_thunks.thunkCloseHandle(th);
+
+    // Wait until the contending thread observes ERROR_NOT_OWNER (288) and WAIT_TIMEOUT.
+    var tries: usize = 0;
+    while (ctx.wait_timeout_res.load(.acquire) == 0 and tries < 200) : (tries += 1) {
+        os_thunks.thunkSleep(2);
+    }
+    try std.testing.expectEqual(@as(i32, 0), ctx.non_owner_rel_ok.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 288), ctx.non_owner_err.load(.acquire));
+    try std.testing.expectEqual(os_thunks.WAIT_TIMEOUT, ctx.wait_timeout_res.load(.acquire));
+
+    // Releasing once drops recursion depth from 2 to 1; contender must still remain blocked.
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkReleaseMutex(h1));
+    os_thunks.thunkSleep(15);
+    try std.testing.expect(!ctx.acquired.load(.acquire));
+
+    // Second release drops recursion depth to 0; contender acquires and exits.
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkReleaseMutex(h1));
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(th, 2000));
+    try std.testing.expect(ctx.acquired.load(.acquire));
+}
+
+const SelfSuspendCtx = struct {
+    about_to_suspend: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    resumed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+fn selfSuspendThreadProc(param: ?*anyopaque) callconv(if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c) u32 {
+    const ctx: *SelfSuspendCtx = @ptrCast(@alignCast(param.?));
+    ctx.about_to_suspend.store(true, .release);
+    const pseudo_cur = std.math.maxInt(usize) - 1;
+    _ = win32_base_thunks.thunkSuspendThread(pseudo_cur);
+    ctx.resumed.store(true, .release);
+    return 0;
+}
+
+test "contract: self-SuspendThread pauses current thread until external ResumeThread" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return;
+    var ctx = SelfSuspendCtx{};
+    var tid: u32 = 0;
+    const th = os_thunks.thunkCreateThread(null, 0, @intFromPtr(&selfSuspendThreadProc), @intFromPtr(&ctx), 0, &tid);
+    try std.testing.expect(th != 0);
+    defer _ = os_thunks.thunkCloseHandle(th);
+
+    var tries: usize = 0;
+    while (!ctx.about_to_suspend.load(.acquire) and tries < 200) : (tries += 1) os_thunks.thunkSleep(1);
+    os_thunks.thunkSleep(20);
+    try std.testing.expect(!ctx.resumed.load(.acquire));
+
+    try std.testing.expectEqual(@as(u32, 1), win32_base_thunks.thunkResumeThread(th));
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(th, 2000));
+    try std.testing.expect(ctx.resumed.load(.acquire));
+}
+
+var g_int2d_veh_code: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var g_int2d_veh_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn int2dVehHandler(ep: *seh.ExceptionPointers) callconv(if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c) i32 {
+    if (ep.ExceptionRecord.ExceptionCode == 0x80000003) {
+        g_int2d_veh_code.store(ep.ExceptionRecord.ExceptionCode, .release);
+        _ = g_int2d_veh_hits.fetchAdd(1, .acq_rel);
+        // Rip already points past `int 0x2d` (rip + 2) per Windows KiDebugServiceTrap semantics.
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    return 0;
+}
+
+test "contract: x64 int 0x2d KiDebugServiceTrap delivers EXCEPTION_BREAKPOINT to VEH" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return;
+    seh.installSignalHandlers();
+    g_int2d_veh_code.store(0, .release);
+    g_int2d_veh_hits.store(0, .release);
+
+    const cookie = seh.thunkAddVectoredExceptionHandler(1, &int2dVehHandler);
+    try std.testing.expect(cookie != 0);
+    defer _ = seh.thunkRemoveVectoredExceptionHandler(cookie);
+
+    asm volatile ("int $0x2d" ::: .{ .memory = true });
+    try std.testing.expectEqual(@as(u32, 0x80000003), g_int2d_veh_code.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), g_int2d_veh_hits.load(.acquire));
+}
+
+test "contract: GetProcessHeap backs readable NtHeap64 flags and HeapWalk enumerates clean busy block" {
+    const h_heap = os_thunks.thunkGetProcessHeap();
+    try std.testing.expect(h_heap >= 0x10000);
+    try std.testing.expectEqual(h_heap, teb.defaultProcessHeapHandle());
+
+    const heap_ptr: *const teb.NtHeap64 = @ptrFromInt(h_heap);
+    try std.testing.expectEqual(teb.HEAP_GROWABLE, heap_ptr.flags);
+    try std.testing.expectEqual(@as(u32, 0), heap_ptr.force_flags);
+    try std.testing.expectEqual(teb.HEAP_SIGNATURE, heap_ptr.signature);
+
+    var entry = std.mem.zeroes(msvcp_win32_thunks.ProcessHeapEntry);
+    try std.testing.expectEqual(@as(i32, 1), msvcp_win32_thunks.thunkHeapWalk(h_heap, &entry));
+    try std.testing.expect(entry.lpData != null);
+    try std.testing.expect(entry.cbData > 0);
+    try std.testing.expect((entry.wFlags & 0x0004) != 0); // PROCESS_HEAP_ENTRY_BUSY
+
+    try std.testing.expectEqual(@as(i32, 0), msvcp_win32_thunks.thunkHeapWalk(h_heap, &entry));
+    try std.testing.expectEqual(@as(u32, 259), os_thunks.thunkGetLastError()); // ERROR_NO_MORE_ITEMS
+}
+
+test "contract: Z: drive case-insensitive path resolution locates mixed-case asset files" {
+    if (@import("builtin").os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    const dir_path = "/tmp/vodka_ci_path_contract";
+    const file_path = "/tmp/vodka_ci_path_contract/Data0.bdt";
+
+    _ = std.c.unlink(file_path);
+    _ = std.c.rmdir(dir_path);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir_path, 0o755));
+    defer _ = std.c.rmdir(dir_path);
+
+    const fd = std.c.open(file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    try std.testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    defer _ = std.c.unlink(file_path);
+
+    const resolved = try path_mod.win32ToPosixAlloc(alloc, "Z:\\tmp\\vodka_ci_path_contract\\data0.bdt", null);
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(file_path, resolved);
+}
+
+test "contract: DirectInput 8 live keyboard and mouse immediate + buffered input" {
+    var di_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(
+        dinput8_thunks.DI_OK,
+        dinput8_thunks.thunkDirectInput8Create(0, 0x0800, &dinput8_thunks.IID_IDirectInput8W, &di_opt, null),
+    );
+    try std.testing.expect(di_opt != null);
+    const di = di_opt.?;
+    const di_vtbl: *const dinput8_thunks.IDirectInput8Vtbl = @as(*const *const dinput8_thunks.IDirectInput8Vtbl, @ptrCast(@alignCast(di))).*;
+    defer _ = di_vtbl.Release(di);
+
+    // Keyboard device
+    var kb_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, di_vtbl.CreateDevice(di, &dinput8_thunks.GUID_SysKeyboard, &kb_opt, null));
+    try std.testing.expect(kb_opt != null);
+    const kb = kb_opt.?;
+    const kb_vtbl: *const dinput8_thunks.IDirectInputDevice8Vtbl = @as(*const *const dinput8_thunks.IDirectInputDevice8Vtbl, @ptrCast(@alignCast(kb))).*;
+    defer _ = kb_vtbl.Release(kb);
+
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, kb_vtbl.Acquire(kb));
+    gui_thunks.setKeyStateForTest(0x0D, true); // VK_RETURN -> DIK_RETURN (0x1C)
+    defer gui_thunks.setKeyStateForTest(0x0D, false);
+
+    var keys: [256]u8 = @splat(0);
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, kb_vtbl.GetDeviceState(kb, 256, &keys));
+    try std.testing.expectEqual(@as(u8, 0x80), keys[0x1C]);
+
+    var evs: [8]dinput8_thunks.DiDeviceObjectData = @splat(.{});
+    var cnt: u32 = 8;
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, kb_vtbl.GetDeviceData(kb, @sizeOf(dinput8_thunks.DiDeviceObjectData), &evs, &cnt, 0));
+    var saw_return = false;
+    for (evs[0..cnt]) |e| {
+        if (e.dwOfs == 0x1C and e.dwData == 0x80) saw_return = true;
+    }
+    try std.testing.expect(saw_return);
+
+    // Mouse device
+    var mouse_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, di_vtbl.CreateDevice(di, &dinput8_thunks.GUID_SysMouse, &mouse_opt, null));
+    try std.testing.expect(mouse_opt != null);
+    const mouse = mouse_opt.?;
+    const m_vtbl: *const dinput8_thunks.IDirectInputDevice8Vtbl = @as(*const *const dinput8_thunks.IDirectInputDevice8Vtbl, @ptrCast(@alignCast(mouse))).*;
+    defer _ = m_vtbl.Release(mouse);
+
+    gui_thunks.setKeyStateForTest(0x01, true); // VK_LBUTTON
+    defer gui_thunks.setKeyStateForTest(0x01, false);
+    gui_thunks.injectMouseDeltaForTest(14, -9, 120);
+
+    var ms = dinput8_thunks.DiMouseState2{};
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, m_vtbl.GetDeviceState(mouse, @sizeOf(dinput8_thunks.DiMouseState2), &ms));
+    try std.testing.expectEqual(@as(i32, 14), ms.lX);
+    try std.testing.expectEqual(@as(i32, -9), ms.lY);
+    try std.testing.expectEqual(@as(i32, 120), ms.lZ);
+    try std.testing.expectEqual(@as(u8, 0x80), ms.rgbButtons[0]);
+}
+
+test "contract: WaitableTimer signals WaitForSingleObject periodically and honors CancelWaitableTimer" {
+    const h = win32_base_thunks.thunkCreateWaitableTimerA(null, 0, null);
+    try std.testing.expect(h != 0);
+    defer _ = os_thunks.thunkCloseHandle(h);
+
+    var due: i64 = -100_000; // 10ms relative
+    try std.testing.expectEqual(@as(i32, 1), win32_base_thunks.thunkSetWaitableTimer(h, &due, 15, null, null, 0));
+
+    // Must wake os_thunks.thunkWaitForSingleObject directly (not only WaitForSingleObjectEx)
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(h, 500));
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(h, 500));
+
+    // CancelWaitableTimer stops future periodic firings
+    try std.testing.expectEqual(@as(i32, 1), msvcp_win32_thunks.thunkCancelWaitableTimer(h));
+    _ = os_thunks.thunkResetEvent(h);
+    try std.testing.expectEqual(os_thunks.WAIT_TIMEOUT, os_thunks.thunkWaitForSingleObject(h, 40));
+
+    // CreateWaitableTimerW must also register in the live waitable timer table
+    const hw = msvcp_win32_thunks.thunkCreateWaitableTimerW(null, 1, null);
+    try std.testing.expect(hw != 0);
+    defer _ = os_thunks.thunkCloseHandle(hw);
+    var due_w: i64 = -100_000; // 10ms one-shot
+    try std.testing.expectEqual(@as(i32, 1), win32_base_thunks.thunkSetWaitableTimer(hw, &due_w, 0, null, null, 0));
+    try std.testing.expectEqual(os_thunks.WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(hw, 500));
+}
+
+test "contract: WASAPI IMMDevice QueryInterface returns IMMEndpoint with eRender data flow" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    const Guid = extern struct { d1: u32, d2: u16, d3: u16, d4: [8]u8 };
+    const IID_IMMEndpoint = Guid{ .d1 = 0x1be09788, .d2 = 0x6894, .d3 = 0x4089, .d4 = .{ 0x85, 0x86, 0x9a, 0x2a, 0x6c, 0x26, 0x5a, 0xc5 } };
+    const IID_UNKNOWN_BOGUS = Guid{ .d1 = 0xdeadbeef, .d2 = 0x1234, .d3 = 0x5678, .d4 = .{ 1, 2, 3, 4, 5, 6, 7, 8 } };
+
+    const EnumVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        EnumAudioEndpoints: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+        GetDefaultAudioEndpoint: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const DevVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    };
+    const EpVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        GetDataFlow: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+    };
+
+    const en = audio_thunks.getMMDeviceEnumerator();
+    const en_vtbl: *const EnumVtbl = @as(*const *const EnumVtbl, @ptrCast(@alignCast(en))).*;
+    var dev_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), en_vtbl.GetDefaultAudioEndpoint(en, 0, 0, &dev_opt));
+    const dev = dev_opt.?;
+    const dev_vtbl: *const DevVtbl = @as(*const *const DevVtbl, @ptrCast(@alignCast(dev))).*;
+
+    var ep_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_vtbl.QI(dev, &IID_IMMEndpoint, &ep_opt));
+    try std.testing.expect(ep_opt != null);
+    try std.testing.expect(ep_opt.? != dev);
+
+    const ep = ep_opt.?;
+    const ep_vtbl: *const EpVtbl = @as(*const *const EpVtbl, @ptrCast(@alignCast(ep))).*;
+    var flow: u32 = 99;
+    try std.testing.expectEqual(@as(i32, 0), ep_vtbl.GetDataFlow(ep, &flow));
+    try std.testing.expectEqual(@as(u32, 0), flow); // eRender
+
+    var bogus_opt: ?*anyopaque = dev;
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0x80004002))), dev_vtbl.QI(dev, &IID_UNKNOWN_BOGUS, &bogus_opt));
+    try std.testing.expect(bogus_opt == null);
+}
+
+test "contract: DirectInput 8 multi-device mouse Poll + GetDeviceState + GetDeviceData + EnumObjects" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+
+    var di_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(
+        dinput8_thunks.DI_OK,
+        dinput8_thunks.thunkDirectInput8Create(0, 0x0800, &dinput8_thunks.IID_IDirectInput8W, &di_opt, null),
+    );
+    const di = di_opt.?;
+    const di_vtbl: *const dinput8_thunks.IDirectInput8Vtbl = @as(*const *const dinput8_thunks.IDirectInput8Vtbl, @ptrCast(@alignCast(di))).*;
+    defer _ = di_vtbl.Release(di);
+
+    var m1_opt: ?*anyopaque = null;
+    var m2_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, di_vtbl.CreateDevice(di, &dinput8_thunks.GUID_SysMouse, &m1_opt, null));
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, di_vtbl.CreateDevice(di, &dinput8_thunks.GUID_SysMouse, &m2_opt, null));
+    const m1 = m1_opt.?;
+    const m2 = m2_opt.?;
+    const v1: *const dinput8_thunks.IDirectInputDevice8Vtbl = @as(*const *const dinput8_thunks.IDirectInputDevice8Vtbl, @ptrCast(@alignCast(m1))).*;
+    const v2: *const dinput8_thunks.IDirectInputDevice8Vtbl = @as(*const *const dinput8_thunks.IDirectInputDevice8Vtbl, @ptrCast(@alignCast(m2))).*;
+    defer _ = v1.Release(m1);
+    defer _ = v2.Release(m2);
+
+    var buf_prop = dinput8_thunks.DiPropDword{
+        .diph = .{ .dwSize = @sizeOf(dinput8_thunks.DiPropDword), .dwHeaderSize = @sizeOf(dinput8_thunks.DiPropHeader) },
+        .dwData = 32,
+    };
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v2.SetProperty(m2, 1, &buf_prop.diph)); // DIPROP_BUFFERSIZE
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v1.Acquire(m1));
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v2.Acquire(m2));
+
+    gui_thunks.setKeyStateForTest(0x02, true); // VK_RBUTTON
+    defer gui_thunks.setKeyStateForTest(0x02, false);
+    gui_thunks.injectMouseDeltaForTest(25, -15, -120);
+
+    // Calling Poll() before GetDeviceState() must NOT steal mouse deltas from either device.
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v1.Poll(m1));
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v2.Poll(m2));
+
+    var s1 = dinput8_thunks.DiMouseState2{};
+    var s2 = dinput8_thunks.DiMouseState2{};
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v1.GetDeviceState(m1, @sizeOf(dinput8_thunks.DiMouseState2), &s1));
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v2.GetDeviceState(m2, @sizeOf(dinput8_thunks.DiMouseState2), &s2));
+    try std.testing.expectEqual(@as(i32, 25), s1.lX);
+    try std.testing.expectEqual(@as(i32, -15), s1.lY);
+    try std.testing.expectEqual(@as(i32, -120), s1.lZ);
+    try std.testing.expectEqual(@as(u8, 0x80), s1.rgbButtons[1]);
+    try std.testing.expectEqual(@as(i32, 25), s2.lX);
+    try std.testing.expectEqual(@as(i32, -15), s2.lY);
+    try std.testing.expectEqual(@as(i32, -120), s2.lZ);
+    try std.testing.expectEqual(@as(u8, 0x80), s2.rgbButtons[1]);
+
+    // Buffered GetDeviceData on m2 must also observe the transitions.
+    var evs: [8]dinput8_thunks.DiDeviceObjectData = @splat(.{});
+    var cnt: u32 = 8;
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v2.GetDeviceData(m2, @sizeOf(dinput8_thunks.DiDeviceObjectData), &evs, &cnt, 0));
+    try std.testing.expect(cnt >= 4);
+
+    // EnumObjects & GetObjectInfo enumerate mouse axes and buttons.
+    const EnumCtx = struct { count: u32 = 0 };
+    const cb = struct {
+        fn call(_: *const dinput8_thunks.DiDeviceObjectInstanceW, ref_opt: ?*anyopaque) callconv(win64_cc) i32 {
+            const c: *EnumCtx = @ptrCast(@alignCast(ref_opt.?));
+            c.count += 1;
+            return 1;
+        }
+    }.call;
+    var ctx = EnumCtx{};
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v1.EnumObjects(m1, &cb, &ctx, 0));
+    try std.testing.expect(ctx.count >= 8);
+
+    var oi = dinput8_thunks.DiDeviceObjectInstanceW{};
+    try std.testing.expectEqual(dinput8_thunks.DI_OK, v1.GetObjectInfo(m1, &oi, 0, 1)); // DIPH_BYOFFSET, DIMOFS_X
+    try std.testing.expectEqual(@as(u16, 'X'), oi.tszName[0]);
+}
+
+test "contract: DirectSound 8 streaming buffer Lock wraparound + Play/Status/Stop lifecycle" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    const Wfx = extern struct {
+        wFormatTag: u16 align(1) = 1,
+        nChannels: u16 align(1) = 2,
+        nSamplesPerSec: u32 align(1) = 48000,
+        nAvgBytesPerSec: u32 align(1) = 48000 * 4,
+        nBlockAlign: u16 align(1) = 4,
+        wBitsPerSample: u16 align(1) = 16,
+        cbSize: u16 align(1) = 0,
+    };
+    const DsBufDesc = extern struct {
+        dwSize: u32 = @sizeOf(@This()),
+        dwFlags: u32 = 0,
+        dwBufferBytes: u32 = 1024,
+        dwReserved: u32 = 0,
+        lpwfxFormat: ?*const Wfx = null,
+        guid3DAlgorithm: [16]u8 = @splat(0),
+    };
+    const DsVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        CreateSoundBuffer: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+    };
+    const DsbVtbl = extern struct {
+        QI: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+        AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+        Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+        GetCaps: *const fn (*anyopaque, ?*anyopaque) callconv(win64_cc) i32,
+        GetCurrentPosition: *const fn (*anyopaque, ?*u32, ?*u32) callconv(win64_cc) i32,
+        GetFormat: *const fn (*anyopaque, ?*anyopaque, u32, ?*u32) callconv(win64_cc) i32,
+        GetVolume: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+        GetPan: *const fn (*anyopaque, ?*i32) callconv(win64_cc) i32,
+        GetFrequency: *const fn (*anyopaque, ?*u32) callconv(win64_cc) i32,
+        GetStatus: *const fn (*anyopaque, ?*u32) callconv(win64_cc) i32,
+        Initialize: *const fn (*anyopaque, ?*anyopaque, ?*const anyopaque) callconv(win64_cc) i32,
+        Lock: *const fn (*anyopaque, u32, u32, ?*?*anyopaque, ?*u32, ?*?*anyopaque, ?*u32, u32) callconv(win64_cc) i32,
+        Play: *const fn (*anyopaque, u32, u32, u32) callconv(win64_cc) i32,
+        SetCurrentPosition: *const fn (*anyopaque, u32) callconv(win64_cc) i32,
+        SetFormat: *const fn (*anyopaque, ?*const anyopaque) callconv(win64_cc) i32,
+        SetVolume: *const fn (*anyopaque, i32) callconv(win64_cc) i32,
+        SetPan: *const fn (*anyopaque, i32) callconv(win64_cc) i32,
+        SetFrequency: *const fn (*anyopaque, u32) callconv(win64_cc) i32,
+        Stop: *const fn (*anyopaque) callconv(win64_cc) i32,
+        Unlock: *const fn (*anyopaque, ?*anyopaque, u32, ?*anyopaque, u32) callconv(win64_cc) i32,
+    };
+
+    var ds_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ucrt_sys_thunks.thunkDirectSoundCreate8(null, &ds_opt, null));
+    const ds = ds_opt.?;
+    const ds_vtbl: *const DsVtbl = @as(*const *const DsVtbl, @ptrCast(@alignCast(ds))).*;
+    defer _ = ds_vtbl.Release(ds);
+
+    const wfx = Wfx{};
+    const desc = DsBufDesc{ .dwBufferBytes = 1024, .lpwfxFormat = &wfx };
+    var dsb_opt: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ds_vtbl.CreateSoundBuffer(ds, &desc, &dsb_opt, null));
+    const dsb = dsb_opt.?;
+    const v: *const DsbVtbl = @as(*const *const DsbVtbl, @ptrCast(@alignCast(dsb))).*;
+    defer _ = v.Release(dsb);
+
+    // Wraparound Lock across end of 1024-byte ring (offset 768, len 512 -> 256 + 256)
+    var p1: ?*anyopaque = null;
+    var n1: u32 = 0;
+    var p2: ?*anyopaque = null;
+    var n2: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), v.Lock(dsb, 768, 512, &p1, &n1, &p2, &n2, 0));
+    try std.testing.expect(p1 != null and p2 != null);
+    try std.testing.expectEqual(@as(u32, 256), n1);
+    try std.testing.expectEqual(@as(u32, 256), n2);
+    try std.testing.expectEqual(@as(i32, 0), v.Unlock(dsb, p1, n1, p2, n2));
+
+    try std.testing.expectEqual(@as(i32, 0), v.SetVolume(dsb, -600));
+    var vol: i32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), v.GetVolume(dsb, &vol));
+    try std.testing.expectEqual(@as(i32, -600), vol);
+
+    try std.testing.expectEqual(@as(i32, 0), v.Play(dsb, 0, 0, 1)); // DSBPLAY_LOOPING
+    var status: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), v.GetStatus(dsb, &status));
+    try std.testing.expectEqual(@as(u32, 5), status); // DSBSTATUS_PLAYING | DSBSTATUS_LOOPING
+
+    try std.testing.expectEqual(@as(i32, 0), v.Stop(dsb));
+    try std.testing.expectEqual(@as(i32, 0), v.GetStatus(dsb, &status));
+    try std.testing.expectEqual(@as(u32, 0), status);
 }

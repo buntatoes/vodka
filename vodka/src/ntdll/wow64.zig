@@ -651,6 +651,7 @@ pub fn executePe32Image(allocator: std.mem.Allocator, raw: []const u8) !u32 {
     _ = try pe.applyBaseRelocations(mapped, &info, base32);
 
     // 2. Allocate 128 KiB low-4GB WoW64 trampoline + 32-bit stack + TEB32/PEB32 arena
+    _ = @import("kuser_shared_data.zig").ensureMapped(4);
     const arena_size: usize = 128 * 1024;
     const arena_base = mmap(null, arena_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
     if (arena_base == MAP_FAILED) return error.OutOfMemory;

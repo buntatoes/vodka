@@ -15,6 +15,7 @@ const reg_thunks = @import("reg_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
 const dxgi_crt_thunks = @import("dxgi_crt_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
+const audio_thunks = @import("audio_thunks.zig");
 const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
@@ -172,6 +173,7 @@ extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd:
 extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 extern "c" fn pthread_create(thread: *PthreadT, attr: ?*const anyopaque, start_routine: PthreadStartFn, arg: ?*anyopaque) c_int;
 extern "c" fn pthread_detach(thread: PthreadT) c_int;
+extern "c" fn pthread_join(thread: PthreadT, retval: ?*?*anyopaque) c_int;
 extern "c" fn pthread_exit(retval: ?*anyopaque) noreturn;
 extern "c" fn sched_yield() c_int;
 extern "c" fn sched_getcpu() c_int;
@@ -3571,7 +3573,7 @@ pub fn thunkAlignedRealloc(ptr: ?*anyopaque, size: usize, alignment_in: usize) c
 }
 
 pub fn thunkGetHeapHandle() callconv(win64_cc) isize {
-    return 0x1000;
+    return @bitCast(os_thunks.thunkGetProcessHeap());
 }
 
 pub fn thunkHeapchk() callconv(win64_cc) i32 {
@@ -3874,62 +3876,13 @@ pub fn thunkCreateHardLinkW(
     return if (link(old_p.ptr, new_p.ptr) == 0) 1 else 0;
 }
 
-const NamedMutexEntry = struct {
-    in_use: bool = false,
-    handle: usize = 0,
-    name: [128]u8 = @splat(0),
-    name_len: usize = 0,
-};
-
-var g_mutex_lock = SpinLock{};
-var g_named_mutexes: [64]NamedMutexEntry = @splat(.{});
-
 pub fn thunkCreateMutexExW(
-    _: ?*anyopaque,
+    sec: ?*anyopaque,
     lpName: ?[*:0]const u16,
     dwFlags: u32,
-    _: u32,
+    desired_access: u32,
 ) callconv(win64_cc) usize {
-    const initial_owner = (dwFlags & 0x1) != 0;
-    var name_utf8: ?[]u8 = null;
-    defer if (name_utf8) |n| std.heap.c_allocator.free(n);
-
-    if (lpName) |wname| {
-        if (wname[0] != 0) {
-            name_utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, wname) catch null;
-        }
-    }
-
-    if (name_utf8) |nm| {
-        g_mutex_lock.lock();
-        defer g_mutex_lock.unlock();
-        for (&g_named_mutexes) |*entry| {
-            if (entry.in_use and std.mem.eql(u8, entry.name[0..entry.name_len], nm)) {
-                os_thunks.thunkSetLastError(ERROR_ALREADY_EXISTS);
-                return entry.handle;
-            }
-        }
-        // Auto-reset event: signaled when unlocked, unsignaled when initially owned.
-        const h = os_thunks.thunkCreateEventA(null, 0, if (initial_owner) 0 else 1, null);
-        if (h == 0 or h == INVALID_HANDLE_VALUE) return 0;
-        for (&g_named_mutexes) |*entry| {
-            if (!entry.in_use) {
-                entry.in_use = true;
-                entry.handle = h;
-                const copy_len = @min(nm.len, entry.name.len);
-                @memcpy(entry.name[0..copy_len], nm[0..copy_len]);
-                entry.name_len = copy_len;
-                break;
-            }
-        }
-        os_thunks.thunkSetLastError(ERROR_SUCCESS);
-        return h;
-    }
-
-    const h = os_thunks.thunkCreateEventA(null, 0, if (initial_owner) 0 else 1, null);
-    if (h == 0 or h == INVALID_HANDLE_VALUE) return 0;
-    os_thunks.thunkSetLastError(ERROR_SUCCESS);
-    return h;
+    return os_thunks.thunkCreateMutexExW(sec, lpName, dwFlags, desired_access);
 }
 
 pub fn thunkCreateMutexW(
@@ -3937,16 +3890,11 @@ pub fn thunkCreateMutexW(
     bInitialOwner: i32,
     lpName: ?[*:0]const u16,
 ) callconv(win64_cc) usize {
-    const flags: u32 = if (bInitialOwner != 0) 1 else 0;
-    return thunkCreateMutexExW(lpMutexAttributes, lpName, flags, 0x001F0001);
+    return os_thunks.thunkCreateMutexW(lpMutexAttributes, bInitialOwner, lpName);
 }
 
 pub fn thunkReleaseMutex(hMutex: usize) callconv(win64_cc) i32 {
-    if (hMutex == 0 or hMutex == INVALID_HANDLE_VALUE) {
-        os_thunks.thunkSetLastError(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    return os_thunks.thunkSetEvent(hMutex);
+    return os_thunks.thunkReleaseMutex(hMutex);
 }
 
 pub fn thunkCreateSymbolicLinkW(
@@ -4991,11 +4939,34 @@ fn createDscObject(out_dsc: ?*?*anyopaque) i32 {
     return S_OK;
 }
 
-const DsBufferObj = extern struct {
+const DSBCAPS_PRIMARYBUFFER: u32 = 0x00000001;
+const DSBPLAY_LOOPING: u32 = 0x00000001;
+const DSBSTATUS_PLAYING: u32 = 0x00000001;
+const DSBSTATUS_LOOPING: u32 = 0x00000004;
+const DSBLOCK_FROMWRITECURSOR: u32 = 0x00000001;
+const DSBLOCK_ENTIREBUFFER: u32 = 0x00000002;
+
+const DsBufferObj = struct {
     vtbl: *const DsBufferVtbl,
-    ref_count: u32,
-    buf_bytes: u32,
-    data: ?[*]u8,
+    ref_count: u32 = 1,
+    buf_bytes: u32 = 0,
+    desc_flags: u32 = 0,
+    is_primary: bool = false,
+    data: ?[*]u8 = null,
+    channels: u16 = 2,
+    sample_rate: u32 = 48000,
+    bits_per_sample: u16 = 16,
+    block_align: u16 = 4,
+    is_float: bool = false,
+    volume_db: i32 = 0,
+    pan: i32 = 0,
+    play_cursor: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    playing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    looping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    destroying: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread_started: bool = false,
+    thread_handle: PthreadT = 0,
+    frames_output: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
 const DsBufferVtbl = extern struct {
@@ -5020,7 +4991,124 @@ const DsBufferVtbl = extern struct {
     Stop: *const fn (*DsBufferObj) callconv(win64_cc) i32,
     Unlock: *const fn (*DsBufferObj, ?*anyopaque, u32, ?*anyopaque, u32) callconv(win64_cc) i32,
     Restore: *const fn (*DsBufferObj) callconv(win64_cc) i32,
+    SetFX: *const fn (*DsBufferObj, u32, ?*const anyopaque, ?*u32) callconv(win64_cc) i32,
+    AcquireResources: *const fn (*DsBufferObj, u32, u32, ?*u32) callconv(win64_cc) i32,
+    GetObjectInPath: *const fn (*DsBufferObj, ?*const Guid, u32, ?*const Guid, ?*?*anyopaque) callconv(win64_cc) i32,
 };
+
+fn parseDsWaveFormat(self: *DsBufferObj, fmt_raw: ?*const anyopaque) void {
+    const p = fmt_raw orelse return;
+    const wfx: *const audio_thunks.WaveFormatEx = @ptrCast(@alignCast(p));
+    if (wfx.nChannels >= 1 and wfx.nChannels <= 8) self.channels = wfx.nChannels;
+    if (wfx.nSamplesPerSec >= 8000 and wfx.nSamplesPerSec <= 192000) self.sample_rate = wfx.nSamplesPerSec;
+    if (wfx.wBitsPerSample == 8 or wfx.wBitsPerSample == 16 or wfx.wBitsPerSample == 24 or wfx.wBitsPerSample == 32) {
+        self.bits_per_sample = wfx.wBitsPerSample;
+    }
+    if (wfx.wFormatTag == 3) {
+        self.is_float = true;
+    } else if (wfx.wFormatTag == 0xFFFE and wfx.cbSize >= 22) {
+        const raw: [*]const u8 = @ptrCast(p);
+        self.is_float = (raw[24] == 3);
+    } else {
+        self.is_float = false;
+    }
+    const calc_align: u16 = self.channels * @max(self.bits_per_sample / 8, 1);
+    self.block_align = if (wfx.nBlockAlign >= calc_align and wfx.nBlockAlign <= 64) wfx.nBlockAlign else calc_align;
+}
+
+fn dsPeriodBytes(self: *const DsBufferObj) u32 {
+    const ba: u32 = @max(self.block_align, 1);
+    const frames_10ms: u32 = @max(self.sample_rate / 100, 128);
+    const raw = frames_10ms * ba;
+    if (self.buf_bytes == 0) return raw;
+    return @min(raw, @max(self.buf_bytes / 2, ba));
+}
+
+fn dsPlaybackThread(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const self: *DsBufferObj = @ptrCast(@alignCast(arg orelse return null));
+    const pcm: ?*anyopaque = if (!builtin.is_test)
+        audio_thunks.openDirectAlsaPcm(self.channels, self.sample_rate, self.bits_per_sample, self.is_float, 80_000)
+    else
+        null;
+    defer audio_thunks.closeDirectAlsaPcm(pcm);
+
+    if (std.c.getenv("VODKA_AUDIO_TRACE") != null) {
+        std.debug.print("vodka-audio: DirectSound playback thread started sr={d} ch={d} bits={d} float={} buf={d} pcm={*}\n", .{
+            self.sample_rate, self.channels, self.bits_per_sample, self.is_float, self.buf_bytes, pcm,
+        });
+    }
+
+    var chunk_buf: [16384]u8 = @splat(0);
+    while (!self.destroying.load(.acquire)) {
+        if (!self.playing.load(.acquire) or self.data == null or self.buf_bytes == 0) {
+            const ts = Timespec{ .tv_sec = 0, .tv_nsec = 5_000_000 };
+            _ = nanosleep(&ts, null);
+            continue;
+        }
+        const ba: usize = @max(self.block_align, 1);
+        const max_chunk_frames: usize = chunk_buf.len / ba;
+        const target_frames: usize = @min(@max(@as(usize, self.sample_rate) / 100, 128), max_chunk_frames);
+        const chunk_bytes: usize = @min(target_frames * ba, self.buf_bytes);
+        const frames: usize = chunk_bytes / ba;
+        if (frames == 0) {
+            const ts = Timespec{ .tv_sec = 0, .tv_nsec = 5_000_000 };
+            _ = nanosleep(&ts, null);
+            continue;
+        }
+
+        const cap: usize = self.buf_bytes;
+        const src = self.data.?;
+        const cur: usize = @as(usize, self.play_cursor.load(.acquire)) % cap;
+        const first: usize = @min(chunk_bytes, cap - cur);
+        @memcpy(chunk_buf[0..first], src[cur..][0..first]);
+        const rem: usize = chunk_bytes - first;
+        if (rem > 0) {
+            if (self.looping.load(.acquire)) {
+                @memcpy(chunk_buf[first..][0..rem], src[0..rem]);
+            } else {
+                @memset(chunk_buf[first..][0..rem], 0);
+            }
+        }
+
+        // Apply DirectSound attenuation when volume_db < 0 (hundredths of dB).
+        const vol_db = self.volume_db;
+        if (vol_db <= -10000) {
+            @memset(chunk_buf[0..chunk_bytes], 0);
+        } else if (vol_db < 0) {
+            const gain: f32 = std.math.pow(f32, 10.0, @as(f32, @floatFromInt(vol_db)) / 2000.0);
+            if (self.is_float and self.bits_per_sample == 32) {
+                const samples: [*]align(1) f32 = @ptrCast(&chunk_buf);
+                for (0..chunk_bytes / 4) |si| samples[si] = samples[si] * gain;
+            } else if (!self.is_float and self.bits_per_sample == 16) {
+                const samples: [*]align(1) i16 = @ptrCast(&chunk_buf);
+                for (0..chunk_bytes / 2) |si| {
+                    const scaled = @as(f32, @floatFromInt(samples[si])) * gain;
+                    samples[si] = @intFromFloat(std.math.clamp(scaled, -32768.0, 32767.0));
+                }
+            }
+        }
+
+        const next_cur: u32 = if (cur + chunk_bytes >= cap) blk: {
+            if (self.looping.load(.acquire)) {
+                break :blk @intCast((cur + chunk_bytes) % cap);
+            } else {
+                self.playing.store(false, .release);
+                break :blk 0;
+            }
+        } else @intCast(cur + chunk_bytes);
+        self.play_cursor.store(next_cur, .release);
+
+        if (pcm != null) {
+            _ = audio_thunks.writeDirectAlsaPcm(pcm, &chunk_buf, frames);
+        } else {
+            const period_ns: isize = @intCast((@as(u64, frames) * 1_000_000_000) / @as(u64, @max(self.sample_rate, 8000)));
+            const ts = Timespec{ .tv_sec = 0, .tv_nsec = @min(period_ns, 20_000_000) };
+            _ = nanosleep(&ts, null);
+        }
+        _ = self.frames_output.fetchAdd(frames, .acq_rel);
+    }
+    return null;
+}
 
 fn dsBufQI(self: *DsBufferObj, _: *const Guid, out: *?*anyopaque) callconv(win64_cc) i32 {
     self.ref_count += 1;
@@ -5036,70 +5124,140 @@ fn dsBufRelease(self: *DsBufferObj) callconv(win64_cc) u32 {
         self.ref_count -= 1;
         return self.ref_count;
     }
+    self.playing.store(false, .release);
+    self.destroying.store(true, .release);
+    if (self.thread_started) {
+        _ = pthread_join(self.thread_handle, null);
+        self.thread_started = false;
+    }
     if (self.data) |d| free(d);
     std.heap.c_allocator.destroy(self);
     return 0;
 }
-fn dsBufGetCaps(_: *DsBufferObj, _: ?*anyopaque) callconv(win64_cc) i32 {
+fn dsBufGetCaps(self: *DsBufferObj, caps_raw: ?*anyopaque) callconv(win64_cc) i32 {
+    if (caps_raw) |c| {
+        const words: [*]u32 = @ptrCast(@alignCast(c));
+        if (words[0] >= 20) {
+            words[1] = self.desc_flags;
+            words[2] = self.buf_bytes;
+            words[3] = 0;
+            words[4] = 0;
+        }
+    }
     return S_OK;
 }
-fn dsBufGetPos(_: *DsBufferObj, play: ?*u32, wr: ?*u32) callconv(win64_cc) i32 {
-    if (play) |p| p.* = 0;
-    if (wr) |w| w.* = 0;
+fn dsBufGetPos(self: *DsBufferObj, play: ?*u32, wr: ?*u32) callconv(win64_cc) i32 {
+    const cap = self.buf_bytes;
+    const pc: u32 = if (cap > 0) (self.play_cursor.load(.acquire) % cap) else 0;
+    const lead: u32 = if (self.playing.load(.acquire)) dsPeriodBytes(self) else 0;
+    const wc: u32 = if (cap > 0) ((pc + lead) % cap) else 0;
+    if (play) |p| p.* = pc;
+    if (wr) |w| w.* = wc;
     return S_OK;
 }
-fn dsBufGetFormat(_: *DsBufferObj, _: ?*anyopaque, _: u32, written: ?*u32) callconv(win64_cc) i32 {
-    if (written) |w| w.* = 0;
+fn dsBufGetFormat(self: *DsBufferObj, fmt_raw: ?*anyopaque, size_alloc: u32, written: ?*u32) callconv(win64_cc) i32 {
+    const wfx = audio_thunks.WaveFormatEx{
+        .wFormatTag = if (self.is_float) 3 else 1,
+        .nChannels = self.channels,
+        .nSamplesPerSec = self.sample_rate,
+        .nAvgBytesPerSec = self.sample_rate * @as(u32, self.block_align),
+        .nBlockAlign = self.block_align,
+        .wBitsPerSample = self.bits_per_sample,
+        .cbSize = 0,
+    };
+    if (written) |w| w.* = @sizeOf(audio_thunks.WaveFormatEx);
+    if (fmt_raw) |dst| {
+        if (size_alloc < @sizeOf(audio_thunks.WaveFormatEx)) return E_INVALIDARG;
+        const out_bytes: [*]u8 = @ptrCast(dst);
+        @memcpy(out_bytes[0..@sizeOf(audio_thunks.WaveFormatEx)], std.mem.asBytes(&wfx));
+    }
     return S_OK;
 }
-fn dsBufGetVolume(_: *DsBufferObj, v: ?*i32) callconv(win64_cc) i32 {
-    if (v) |p| p.* = 0;
+fn dsBufGetVolume(self: *DsBufferObj, v: ?*i32) callconv(win64_cc) i32 {
+    if (v) |p| p.* = self.volume_db;
     return S_OK;
 }
-fn dsBufGetPan(_: *DsBufferObj, v: ?*i32) callconv(win64_cc) i32 {
-    if (v) |p| p.* = 0;
+fn dsBufGetPan(self: *DsBufferObj, v: ?*i32) callconv(win64_cc) i32 {
+    if (v) |p| p.* = self.pan;
     return S_OK;
 }
-fn dsBufGetFreq(_: *DsBufferObj, v: ?*u32) callconv(win64_cc) i32 {
-    if (v) |p| p.* = 48000;
+fn dsBufGetFreq(self: *DsBufferObj, v: ?*u32) callconv(win64_cc) i32 {
+    if (v) |p| p.* = self.sample_rate;
     return S_OK;
 }
-fn dsBufGetStatus(_: *DsBufferObj, v: ?*u32) callconv(win64_cc) i32 {
-    if (v) |p| p.* = 0;
+fn dsBufGetStatus(self: *DsBufferObj, v: ?*u32) callconv(win64_cc) i32 {
+    if (v) |p| {
+        var st: u32 = 0;
+        if (self.playing.load(.acquire)) {
+            st |= DSBSTATUS_PLAYING;
+            if (self.looping.load(.acquire)) st |= DSBSTATUS_LOOPING;
+        }
+        p.* = st;
+    }
     return S_OK;
 }
 fn dsBufInit(_: *DsBufferObj, _: ?*anyopaque, _: ?*const anyopaque) callconv(win64_cc) i32 {
     return S_OK;
 }
-fn dsBufLock(self: *DsBufferObj, offset: u32, bytes: u32, p1: ?*?*anyopaque, l1: ?*u32, p2: ?*?*anyopaque, l2: ?*u32, _: u32) callconv(win64_cc) i32 {
+fn dsBufLock(self: *DsBufferObj, offset: u32, bytes: u32, p1: ?*?*anyopaque, l1: ?*u32, p2: ?*?*anyopaque, l2: ?*u32, flags: u32) callconv(win64_cc) i32 {
     const cap = self.buf_bytes;
-    const off = @min(offset, cap);
-    const len = @min(bytes, cap - off);
-    if (p1) |p| p.* = if (self.data) |d| @ptrCast(d + off) else null;
-    if (l1) |l| l.* = len;
-    if (p2) |p| p.* = null;
-    if (l2) |l| l.* = 0;
+    const data = self.data orelse {
+        if (p1) |p| p.* = null;
+        if (l1) |l| l.* = 0;
+        if (p2) |p| p.* = null;
+        if (l2) |l| l.* = 0;
+        return E_FAIL;
+    };
+    if (cap == 0) return E_INVALIDARG;
+    const off: u32 = if ((flags & DSBLOCK_FROMWRITECURSOR) != 0) blk: {
+        var pc: u32 = 0;
+        var wc: u32 = 0;
+        _ = dsBufGetPos(self, &pc, &wc);
+        break :blk wc;
+    } else (offset % cap);
+    const req: u32 = if ((flags & DSBLOCK_ENTIREBUFFER) != 0) cap else @min(bytes, cap);
+    const first: u32 = @min(req, cap - off);
+    const second: u32 = req - first;
+    if (p1) |p| p.* = @ptrCast(data + off);
+    if (l1) |l| l.* = first;
+    if (p2) |p| p.* = if (second > 0) @ptrCast(data) else null;
+    if (l2) |l| l.* = second;
     return S_OK;
 }
-fn dsBufPlay(_: *DsBufferObj, _: u32, _: u32, _: u32) callconv(win64_cc) i32 {
+fn dsBufPlay(self: *DsBufferObj, _: u32, _: u32, flags: u32) callconv(win64_cc) i32 {
+    self.looping.store((flags & DSBPLAY_LOOPING) != 0, .release);
+    self.playing.store(true, .release);
+    if (!self.is_primary and !self.thread_started and self.buf_bytes > 0 and self.data != null) {
+        var tid: PthreadT = 0;
+        if (pthread_create(&tid, null, &dsPlaybackThread, self) == 0) {
+            self.thread_handle = tid;
+            self.thread_started = true;
+        }
+    }
     return S_OK;
 }
-fn dsBufSetPos(_: *DsBufferObj, _: u32) callconv(win64_cc) i32 {
+fn dsBufSetPos(self: *DsBufferObj, pos: u32) callconv(win64_cc) i32 {
+    if (self.buf_bytes > 0) self.play_cursor.store(pos % self.buf_bytes, .release);
     return S_OK;
 }
-fn dsBufSetFmt(_: *DsBufferObj, _: ?*const anyopaque) callconv(win64_cc) i32 {
+fn dsBufSetFmt(self: *DsBufferObj, fmt_raw: ?*const anyopaque) callconv(win64_cc) i32 {
+    parseDsWaveFormat(self, fmt_raw);
     return S_OK;
 }
-fn dsBufSetVol(_: *DsBufferObj, _: i32) callconv(win64_cc) i32 {
+fn dsBufSetVol(self: *DsBufferObj, vol: i32) callconv(win64_cc) i32 {
+    self.volume_db = std.math.clamp(vol, -10000, 0);
     return S_OK;
 }
-fn dsBufSetPan(_: *DsBufferObj, _: i32) callconv(win64_cc) i32 {
+fn dsBufSetPan(self: *DsBufferObj, pan: i32) callconv(win64_cc) i32 {
+    self.pan = std.math.clamp(pan, -10000, 10000);
     return S_OK;
 }
-fn dsBufSetFreq(_: *DsBufferObj, _: u32) callconv(win64_cc) i32 {
+fn dsBufSetFreq(self: *DsBufferObj, freq: u32) callconv(win64_cc) i32 {
+    if (freq >= 8000 and freq <= 192000) self.sample_rate = freq;
     return S_OK;
 }
-fn dsBufStop(_: *DsBufferObj) callconv(win64_cc) i32 {
+fn dsBufStop(self: *DsBufferObj) callconv(win64_cc) i32 {
+    self.playing.store(false, .release);
     return S_OK;
 }
 fn dsBufUnlock(_: *DsBufferObj, _: ?*anyopaque, _: u32, _: ?*anyopaque, _: u32) callconv(win64_cc) i32 {
@@ -5107,6 +5265,16 @@ fn dsBufUnlock(_: *DsBufferObj, _: ?*anyopaque, _: u32, _: ?*anyopaque, _: u32) 
 }
 fn dsBufRestore(_: *DsBufferObj) callconv(win64_cc) i32 {
     return S_OK;
+}
+fn dsBufSetFX(_: *DsBufferObj, _: u32, _: ?*const anyopaque, _: ?*u32) callconv(win64_cc) i32 {
+    return S_OK;
+}
+fn dsBufAcquireResources(_: *DsBufferObj, _: u32, _: u32, _: ?*u32) callconv(win64_cc) i32 {
+    return S_OK;
+}
+fn dsBufGetObjectInPath(_: *DsBufferObj, _: ?*const Guid, _: u32, _: ?*const Guid, out: ?*?*anyopaque) callconv(win64_cc) i32 {
+    if (out) |o| o.* = null;
+    return E_NOINTERFACE;
 }
 
 const g_ds_buf_vtbl = DsBufferVtbl{
@@ -5131,6 +5299,9 @@ const g_ds_buf_vtbl = DsBufferVtbl{
     .Stop = dsBufStop,
     .Unlock = dsBufUnlock,
     .Restore = dsBufRestore,
+    .SetFX = dsBufSetFX,
+    .AcquireResources = dsBufAcquireResources,
+    .GetObjectInPath = dsBufGetObjectInPath,
 };
 
 const DsDeviceObj = extern struct {
@@ -5174,18 +5345,36 @@ fn dsDevRelease(self: *DsDeviceObj) callconv(win64_cc) u32 {
 fn dsDevCreateSoundBuffer(_: *DsDeviceObj, desc_raw: ?*const anyopaque, out_buf: ?*?*anyopaque, _: ?*anyopaque) callconv(win64_cc) i32 {
     const out = out_buf orelse return E_POINTER;
     var req_bytes: u32 = 65536;
+    var desc_flags: u32 = 0;
+    var wfx_ptr: ?*const anyopaque = null;
     if (desc_raw) |d| {
         const words: [*]const u32 = @ptrCast(@alignCast(d));
+        const desc_sz = words[0];
+        desc_flags = words[1];
         if (words[2] > 0 and words[2] <= 64 * 1024 * 1024) req_bytes = words[2];
+        if (desc_sz >= 24) {
+            const ptr_slot: *const usize = @ptrFromInt(@intFromPtr(d) + 16);
+            if (ptr_slot.* >= 0x10000) wfx_ptr = @ptrFromInt(ptr_slot.*);
+        }
     }
+    const is_primary = (desc_flags & DSBCAPS_PRIMARYBUFFER) != 0;
     const obj = std.heap.c_allocator.create(DsBufferObj) catch return E_OUTOFMEMORY;
-    const raw = calloc(1, req_bytes);
+    const alloc_bytes: u32 = if (is_primary) 0 else req_bytes;
+    const raw = if (alloc_bytes > 0) calloc(1, alloc_bytes) else null;
     obj.* = .{
         .vtbl = &g_ds_buf_vtbl,
         .ref_count = 1,
-        .buf_bytes = if (raw != null) req_bytes else 0,
+        .buf_bytes = if (raw != null) alloc_bytes else 0,
+        .desc_flags = desc_flags,
+        .is_primary = is_primary,
         .data = if (raw) |r| @ptrCast(r) else null,
     };
+    parseDsWaveFormat(obj, wfx_ptr);
+    if (std.c.getenv("VODKA_AUDIO_TRACE") != null) {
+        std.debug.print("vodka-audio: DirectSound CreateSoundBuffer primary={} flags=0x{x} bytes={d} sr={d} ch={d} bits={d} float={}\n", .{
+            is_primary, desc_flags, obj.buf_bytes, obj.sample_rate, obj.channels, obj.bits_per_sample, obj.is_float,
+        });
+    }
     out.* = obj;
     return S_OK;
 }

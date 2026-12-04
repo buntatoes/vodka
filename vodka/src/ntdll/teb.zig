@@ -87,6 +87,59 @@ pub const RtlCriticalSection64 = extern struct {
     spin_count: u64 = 0, // 0x20
 };
 
+pub const HEAP_GROWABLE: u32 = 0x00000002;
+pub const HEAP_SEGMENT_SIGNATURE: u32 = 0xFFEEFFEE;
+pub const HEAP_SIGNATURE: u32 = 0xEEFFEEFF;
+
+/// Windows x64 NT heap header (`_HEAP`, Vista/7/8/10/11 layout) backing
+/// `PEB.ProcessHeap`, `GetProcessHeap`, and `HeapCreate`.
+pub const NtHeap64 = extern struct {
+    entry: [16]u8 = @splat(0), // 0x00
+    segment_signature: u32 = HEAP_SEGMENT_SIGNATURE, // 0x10
+    segment_flags: u32 = 0, // 0x14
+    segment_list_flink: u64 = 0, // 0x18
+    segment_list_blink: u64 = 0, // 0x20
+    heap_self: u64 = 0, // 0x28
+    base_address: u64 = 0, // 0x30
+    number_of_pages: u32 = 16, // 0x38
+    _pad_to_flags: [0x70 - 0x3C]u8 = @splat(0),
+    flags: u32 = HEAP_GROWABLE, // 0x70
+    force_flags: u32 = 0, // 0x74
+    compatibility_flags: u32 = 0, // 0x78
+    encode_flag_mask: u32 = 0, // 0x7C
+    encoding: [16]u8 = @splat(0), // 0x80
+    interceptor: u32 = 0, // 0x90
+    virtual_memory_threshold: u32 = 0xFE00, // 0x94
+    signature: u32 = HEAP_SIGNATURE, // 0x98
+    _tail: [0x400 - 0x9C]u8 = @splat(0),
+};
+
+var g_default_process_heap: NtHeap64 align(16) = .{};
+var g_default_process_heaps: [1]u64 = .{0};
+var g_default_process_heap_ready = std.atomic.Value(bool).init(false);
+
+pub fn defaultProcessHeapHandle() usize {
+    const addr = @intFromPtr(&g_default_process_heap);
+    if (!g_default_process_heap_ready.load(.acquire)) {
+        const list_addr = @intFromPtr(&g_default_process_heap.segment_list_flink);
+        g_default_process_heap.segment_list_flink = list_addr;
+        g_default_process_heap.segment_list_blink = list_addr;
+        g_default_process_heap.heap_self = addr;
+        g_default_process_heap.base_address = addr;
+        g_default_process_heap.flags = HEAP_GROWABLE;
+        g_default_process_heap.force_flags = 0;
+        g_default_process_heap.signature = HEAP_SIGNATURE;
+        g_default_process_heaps[0] = addr;
+        g_default_process_heap_ready.store(true, .release);
+    }
+    return addr;
+}
+
+pub fn defaultProcessHeapsPtr() u64 {
+    _ = defaultProcessHeapHandle();
+    return @intFromPtr(&g_default_process_heaps);
+}
+
 pub const Peb64 = extern struct {
     inherited_address_space: u8 = 0, // 0x00
     read_image_file_exec_options: u8 = 0, // 0x01
@@ -98,11 +151,16 @@ pub const Peb64 = extern struct {
     ldr: u64 = 0, // 0x18
     process_parameters: u64 = 0, // 0x20
     sub_system_data: u64 = 0, // 0x28
-    process_heap: u64 = 0x1000, // 0x30
+    process_heap: u64 = 0, // 0x30
     fast_peb_lock: u64 = 0, // 0x38
     _pad_to_procs: [0xB8 - 0x40]u8 = @splat(0),
     number_of_processors: u32 = 4, // 0xB8
-    _pad_to_osver: [0x118 - 0xBC]u8 = @splat(0),
+    nt_global_flag: u32 = 0, // 0xBC
+    _pad_to_heaps: [0xE8 - 0xC0]u8 = @splat(0),
+    number_of_heaps: u32 = 1, // 0xE8
+    maximum_number_of_heaps: u32 = 16, // 0xEC
+    process_heaps: u64 = 0, // 0xF0
+    _pad_to_osver: [0x118 - 0xF8]u8 = @splat(0),
     os_major_version: u32 = 10, // 0x118
     os_minor_version: u32 = 0, // 0x11C
     os_build_number: u16 = 19045, // 0x120
@@ -135,8 +193,15 @@ comptime {
     if (@offsetOf(RtlUserProcessParameters64, "command_line") != 0x70) @compileError("ProcessParameters.CommandLine must be at 0x70");
     if (@offsetOf(RtlUserProcessParameters64, "environment") != 0x80) @compileError("ProcessParameters.Environment must be at 0x80");
     if (@offsetOf(Peb64, "process_parameters") != 0x20) @compileError("PEB64.ProcessParameters must be at 0x20");
+    if (@offsetOf(Peb64, "process_heap") != 0x30) @compileError("PEB64.ProcessHeap must be at 0x30");
     if (@offsetOf(Peb64, "fast_peb_lock") != 0x38) @compileError("PEB64.FastPebLock must be at 0x38");
+    if (@offsetOf(Peb64, "nt_global_flag") != 0xBC) @compileError("PEB64.NtGlobalFlag must be at 0xBC");
+    if (@offsetOf(Peb64, "number_of_heaps") != 0xE8) @compileError("PEB64.NumberOfHeaps must be at 0xE8");
+    if (@offsetOf(Peb64, "process_heaps") != 0xF0) @compileError("PEB64.ProcessHeaps must be at 0xF0");
     if (@offsetOf(Peb64, "os_major_version") != 0x118) @compileError("PEB64.OSMajorVersion must be at 0x118");
+    if (@offsetOf(NtHeap64, "flags") != 0x70) @compileError("NtHeap64.Flags must be at 0x70");
+    if (@offsetOf(NtHeap64, "force_flags") != 0x74) @compileError("NtHeap64.ForceFlags must be at 0x74");
+    if (@offsetOf(NtHeap64, "signature") != 0x98) @compileError("NtHeap64.Signature must be at 0x98");
 }
 
 /// Set the Linux x86_64 user GS base register (ARCH_SET_GS = 0x1001) to point to a TEB64.

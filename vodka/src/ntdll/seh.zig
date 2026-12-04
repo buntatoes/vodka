@@ -59,7 +59,9 @@ pub const CONTEXT_AMD64: u32 = 0x00100000;
 pub const CONTEXT_CONTROL: u32 = CONTEXT_AMD64 | 0x0001;
 pub const CONTEXT_INTEGER: u32 = CONTEXT_AMD64 | 0x0002;
 pub const CONTEXT_SEGMENTS: u32 = CONTEXT_AMD64 | 0x0004;
-pub const CONTEXT_FULL: u32 = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+pub const CONTEXT_FLOATING_POINT: u32 = CONTEXT_AMD64 | 0x0008;
+pub const CONTEXT_DEBUG_REGISTERS: u32 = CONTEXT_AMD64 | 0x0010;
+pub const CONTEXT_FULL: u32 = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 
 pub const ExceptionRecord = extern struct {
     ExceptionCode: u32 = 0,
@@ -634,6 +636,8 @@ pub fn dispatchException(rec: *ExceptionRecord, ctx: *Context64) bool {
 }
 
 threadlocal var tls_active_exc_ctx: ?*const Context64 = null;
+threadlocal var tls_consolidate_stack: [8]Context64 = undefined;
+threadlocal var tls_consolidate_depth: usize = 0;
 
 /// Restore full Win64 x86_64 register context (GP + XMM0..15 + RSP + RIP) and jump directly to ctx.Rip.
 fn vodkaRestoreContextAsm(ctx: *const Context64) callconv(.c) noreturn {
@@ -701,9 +705,20 @@ pub fn thunkRtlRestoreContext(ctx_opt: ?*Context64, exc_opt: ?*ExceptionRecord) 
         } else if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
             const ConsolidateFn = *const fn (*ExceptionRecord) callconv(win64_cc) u64;
             const cb: ConsolidateFn = @ptrFromInt(er.ExceptionInformation[0]);
+            const pushed = tls_consolidate_depth < tls_consolidate_stack.len;
+            if (pushed) {
+                tls_consolidate_stack[tls_consolidate_depth] = ctx.*;
+                tls_consolidate_depth += 1;
+            }
+            defer if (pushed and tls_consolidate_depth > 0) {
+                tls_consolidate_depth -= 1;
+            };
             const next_rip = cb(er);
             ctx.Rip = next_rip;
         }
+    }
+    while (tls_consolidate_depth > 0 and tls_consolidate_stack[tls_consolidate_depth - 1].Rsp <= ctx.Rsp) {
+        tls_consolidate_depth -= 1;
     }
     if (builtin.cpu.arch == .x86_64) {
         vodkaRestoreContextAsm(ctx);
@@ -768,6 +783,7 @@ pub fn rtlDispatchException(rec: *ExceptionRecord, orig_ctx: *Context64) bool {
     defer tls_active_exc_ctx = prev_active;
 
     var walk_ctx = orig_ctx.*;
+    var cons_idx: usize = tls_consolidate_depth;
     var depth: usize = 0;
     while (depth < 256) : (depth += 1) {
         if (walk_ctx.Rip < 0x10000 or walk_ctx.Rsp < 0x10000) break;
@@ -775,6 +791,11 @@ pub fn rtlDispatchException(rec: *ExceptionRecord, orig_ctx: *Context64) bool {
         const frame_pc: usize = @intCast(walk_ctx.Rip);
         const rf = thunkRtlLookupFunctionEntry(frame_pc, &img_base, null);
         if (rf == null) {
+            if (cons_idx > 0) {
+                cons_idx -= 1;
+                walk_ctx = tls_consolidate_stack[cons_idx];
+                continue;
+            }
             const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(walk_ctx.Rsp)));
             walk_ctx.Rip = ret_ptr.*;
             walk_ctx.Rsp +%= 8;
@@ -837,6 +858,7 @@ export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context
 
     var cur_ctx = captured_ctx.*;
     var bridged_to_exc = false;
+    var cons_idx: usize = tls_consolidate_depth;
     var depth: usize = 0;
 
     while (depth < 256) : (depth += 1) {
@@ -852,6 +874,11 @@ export fn vodkaRtlUnwindExImpl(args: *const UnwindExArgs, captured_ctx: *Context
                     bridged_to_exc = true;
                     continue;
                 }
+            }
+            if (cons_idx > 0) {
+                cons_idx -= 1;
+                cur_ctx = tls_consolidate_stack[cons_idx];
+                continue;
             }
             if (args.target_frame != 0 and cur_ctx.Rsp >= args.target_frame) break;
             const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(cur_ctx.Rsp)));
@@ -1265,6 +1292,7 @@ const LinuxUContext64 = extern struct {
     _pad0: c_int,
     ss_size: usize,
     gregs: [23]i64, // REG_R8..REG_CR2
+    fpregs: ?*align(1) [512]u8, // FXSAVE64 image (_libc_fpstate)
 };
 
 // Linux x86_64 gregset_t indices
@@ -1366,7 +1394,7 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         _exit(143);
     }
 
-    const win_code: u32 = switch (sig) {
+    var win_code: u32 = switch (sig) {
         SIGSEGV, SIGBUS => EXCEPTION_ACCESS_VIOLATION,
         SIGFPE => EXCEPTION_INT_DIVIDE_BY_ZERO,
         SIGILL => EXCEPTION_ILLEGAL_INSTRUCTION,
@@ -1375,6 +1403,7 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     };
 
     var ctx = Context64{
+        .ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS,
         .Rax = @bitCast(uc.gregs[REG_RAX]),
         .Rcx = @bitCast(uc.gregs[REG_RCX]),
         .Rdx = @bitCast(uc.gregs[REG_RDX]),
@@ -1394,15 +1423,41 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
         .Rip = @bitCast(uc.gregs[REG_RIP]),
         .EFlags = @truncate(@as(u64, @bitCast(uc.gregs[REG_EFL]))),
     };
+    if (uc.fpregs) |fp| {
+        @memcpy(&ctx.FltSave, fp);
+    }
+
+    var is_int2d = false;
+    const err_reg: u64 = @bitCast(uc.gregs[19]);
+    if (sig == SIGSEGV and info.si_code == 128 and (err_reg & 0xFFFF) == 0x16A and ctx.Rip >= 0x10000) {
+        const insn: [*]const u8 = @ptrFromInt(@as(usize, @intCast(ctx.Rip)));
+        if (insn[0] == 0xCD and insn[1] == 0x2D) {
+            // Windows x64 KiDebugServiceTrap (int 0x2d): advances Rip past the 2-byte
+            // instruction and raises EXCEPTION_BREAKPOINT when no kernel debugger is attached.
+            is_int2d = true;
+            ctx.Rip +%= 2;
+            win_code = EXCEPTION_BREAKPOINT;
+        }
+    } else if (sig == SIGTRAP) {
+        const TRAP_TRACE: c_int = 2;
+        if (info.si_code == TRAP_TRACE or (ctx.Rip > 0x10000 and @as([*]const u8, @ptrFromInt(@as(usize, @intCast(ctx.Rip - 1))))[0] == 0xF1)) {
+            win_code = EXCEPTION_SINGLE_STEP;
+        } else if (ctx.Rip > 0x10000) {
+            // Windows x64 KiDispatchException backs Rip up by 1 byte on STATUS_BREAKPOINT.
+            ctx.Rip -%= 1;
+        }
+    }
 
     var rec = ExceptionRecord{
         .ExceptionCode = win_code,
         .ExceptionFlags = 0,
         .ExceptionAddress = @intCast(ctx.Rip),
-        .NumberParameters = if (sig == SIGSEGV or sig == SIGBUS) 2 else 0,
+        .NumberParameters = if (is_int2d) 1 else if (sig == SIGSEGV or sig == SIGBUS) 2 else 0,
     };
-    if (sig == SIGSEGV or sig == SIGBUS) {
-        rec.ExceptionInformation[0] = 0; // read violation default
+    if (is_int2d) {
+        rec.ExceptionInformation[0] = @intCast(ctx.Rcx);
+    } else if (sig == SIGSEGV or sig == SIGBUS) {
+        rec.ExceptionInformation[0] = if ((err_reg & 0x10) != 0) 8 else if ((err_reg & 0x2) != 0) 1 else 0;
         rec.ExceptionInformation[1] = if (info.si_addr) |a| @intFromPtr(a) else 0;
         if (std.c.getenv("VODKA_TRACE_SHUTDOWN") != null) {
             const n = g_handled_sig_count.fetchAdd(1, .monotonic) + 1;
@@ -1416,6 +1471,9 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     }
 
     if (dispatchException(&rec, &ctx) or rtlDispatchException(&rec, &ctx)) {
+        if (uc.fpregs) |fp| {
+            @memcpy(fp, &ctx.FltSave);
+        }
         uc.gregs[REG_RAX] = @bitCast(ctx.Rax);
         uc.gregs[REG_RCX] = @bitCast(ctx.Rcx);
         uc.gregs[REG_RDX] = @bitCast(ctx.Rdx);
@@ -1441,15 +1499,40 @@ fn linuxSignalHandler(sig: c_int, info: *SigInfo, uctx_raw: ?*anyopaque) callcon
     if (std.c.getenv("VODKA_TRACE_API") != null or std.c.getenv("VODKA_TRACE_THUNK") != null or std.c.getenv("VODKA_TRACE_SHUTDOWN") != null or std.c.getenv("BITTERS_TRACE") != null) {
         const fa = if (info.si_addr) |a| @intFromPtr(a) else 0;
         const last_name: []const u8 = if (g_last_thunk_name) |p| std.mem.span(p) else "<none>";
-        std.debug.print("vodka-seh: unhandled sig={d} code={d} err=0x{x} veh={d} cr2=0x{x} fault=0x{x} rip=0x{x} rsp=0x{x} rax=0x{x} rcx=0x{x} rdx=0x{x} last_thunk={s}\n", .{
-            sig, info.si_code, @as(u64, @bitCast(uc.gregs[19])), g_veh_count, @as(u64, @bitCast(uc.gregs[22])), fa, ctx.Rip, ctx.Rsp, ctx.Rax, ctx.Rcx, ctx.Rdx, last_name,
+        const ldr_mod = @import("loader.zig");
+        var rip_buf: [128]u8 = undefined;
+        var ret_buf: [128]u8 = undefined;
+        const rip_desc = ldr_mod.describeAddress(ctx.Rip, &rip_buf);
+        const ret0: u64 = if (ctx.Rsp >= 0x10000 and (ctx.Rsp & 7) == 0) @as([*]const u64, @ptrFromInt(ctx.Rsp))[0] else 0;
+        const ret_desc = ldr_mod.describeAddress(ret0, &ret_buf);
+        std.debug.print("vodka-seh: unhandled sig={d} code={d} err=0x{x} veh={d} cr2=0x{x} fault=0x{x} rip=0x{x}({s}) ret0=0x{x}({s}) rsp=0x{x} rax=0x{x} rcx=0x{x} rdx=0x{x} r8=0x{x} last_thunk={s}\n", .{
+            sig, info.si_code, @as(u64, @bitCast(uc.gregs[19])), g_veh_count, @as(u64, @bitCast(uc.gregs[22])), fa, ctx.Rip, rip_desc, ret0, ret_desc, ctx.Rsp, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8, last_name,
         });
         dumpMapsNear(fa);
         dumpMapsNear(ctx.Rip);
+        if (ctx.Rcx >= 0x10000 and (ctx.Rcx & 7) == 0) {
+            const cp: [*]const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rcx)));
+            var vt_buf: [128]u8 = undefined;
+            const vt_desc = ldr_mod.describeAddress(cp[0], &vt_buf);
+            std.debug.print("  rcx_mem: [0]=0x{x}({s}) [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ cp[0], vt_desc, cp[1], cp[2], cp[3] });
+        }
         if (ctx.Rsp >= 0x10000 and (ctx.Rsp & 7) == 0) {
             const sp: [*]const u64 = @ptrFromInt(ctx.Rsp);
             std.debug.print("  stack: [0]=0x{x} [1]=0x{x} [2]=0x{x} [3]=0x{x}\n", .{ sp[0], sp[1], sp[2], sp[3] });
             if (sp[0] >= 0x10000) dumpMapsNear(sp[0]);
+            var si: usize = 0;
+            var printed: usize = 0;
+            while (si < 48 and printed < 12) : (si += 1) {
+                const v = sp[si];
+                if (v >= 0x10000000 and v < 0x800000000000) {
+                    var sbuf: [128]u8 = undefined;
+                    const sdesc = ldr_mod.describeAddress(v, &sbuf);
+                    if (!std.mem.eql(u8, sdesc, "unknown")) {
+                        std.debug.print("  stack[{d} (+0x{x})]=0x{x}({s})\n", .{ si, si * 8, v, sdesc });
+                        printed += 1;
+                    }
+                }
+            }
         }
     }
     var dfl = SigAction{ .sa_sigaction = null, .sa_flags = 0 };

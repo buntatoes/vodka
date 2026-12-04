@@ -12,6 +12,7 @@ const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
+const win32_base_thunks = @import("win32_base_thunks.zig");
 const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
@@ -537,7 +538,7 @@ pub fn thunkCreateSemaphoreA(sec: ?*anyopaque, init_cnt: i32, max_cnt: i32, _: ?
 }
 
 pub fn thunkCreateWaitableTimerW(sec: ?*anyopaque, manual_reset: i32, name: ?[*:0]const u16) callconv(win64_cc) usize {
-    return crt_win32_thunks.thunkCreateEventW(sec, manual_reset, 0, name);
+    return win32_base_thunks.thunkCreateWaitableTimerW(sec, manual_reset, name);
 }
 
 pub fn thunkFlushViewOfFile(base_opt: ?*anyopaque, num_bytes: usize) callconv(win64_cc) i32 {
@@ -719,19 +720,11 @@ pub fn thunkK32EnumProcessModules(_: usize, hmods_opt: ?[*]usize, cb: u32, neede
 pub fn thunkK32EnumProcessModulesEx(proc: usize, hmods_opt: ?[*]usize, cb: u32, needed_opt: ?*u32, _: u32) callconv(win64_cc) i32 {
     return thunkK32EnumProcessModules(proc, hmods_opt, cb, needed_opt);
 }
-pub fn thunkK32GetModuleFileNameExA(_: usize, _: usize, out_opt: ?[*]u8, cap: u32) callconv(win64_cc) u32 {
-    const out = out_opt orelse return 0;
-    if (cap == 0) return 0;
-    const s = "Z:\\app.exe";
-    const n = @min(s.len, @as(usize, cap) - 1);
-    @memcpy(out[0..n], s[0..n]);
-    out[n] = 0;
-    return @intCast(n);
+pub fn thunkK32GetModuleFileNameExA(_: usize, h_mod: usize, out_opt: ?[*]u8, cap: u32) callconv(win64_cc) u32 {
+    return @import("win32_deep_thunks.zig").thunkGetModuleFileNameA(h_mod, out_opt, cap);
 }
-pub fn thunkK32GetModuleFileNameExW(_: usize, _: usize, out_opt: ?[*]u16, cap: u32) callconv(win64_cc) u32 {
-    const out = out_opt orelse return 0;
-    if (cap == 0) return 0;
-    return @intCast(writeUtf16Ascii(out, cap, "Z:\\app.exe"));
+pub fn thunkK32GetModuleFileNameExW(_: usize, h_mod: usize, out_opt: ?[*]u16, cap: u32) callconv(win64_cc) u32 {
+    return @import("crt_win32_thunks.zig").thunkGetModuleFileNameW(h_mod, out_opt, cap);
 }
 
 pub fn thunkGetUserPreferredUILanguages(_: u32, num_opt: ?*u32, buf_opt: ?[*]u16, cap_opt: ?*u32) callconv(win64_cc) i32 {
@@ -1035,8 +1028,8 @@ pub fn thunkGetProcessHeaps(num_heaps: u32, heaps_opt: ?[*]usize) callconv(win64
     return 1;
 }
 
-pub fn thunkCancelWaitableTimer(_: usize) callconv(win64_cc) i32 {
-    return 1;
+pub fn thunkCancelWaitableTimer(h_timer: usize) callconv(win64_cc) i32 {
+    return win32_base_thunks.thunkCancelWaitableTimer(h_timer);
 }
 
 pub fn thunkCreateEventExA(lp_attr: ?*anyopaque, _: ?[*:0]const u8, dw_flags: u32, _: u32) callconv(win64_cc) usize {
@@ -1281,7 +1274,45 @@ pub fn thunkIsWow64Process(_: usize, out_wow64: ?*i32) callconv(win64_cc) i32 {
     return 1;
 }
 
-pub fn thunkHeapWalk(_: usize, _: ?*anyopaque) callconv(win64_cc) i32 {
+pub const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
+
+pub const ProcessHeapEntry = extern struct {
+    lpData: ?*anyopaque = null,
+    cbData: u32 = 0,
+    cbOverhead: u8 = 0,
+    iRegionIndex: u8 = 0,
+    wFlags: u16 = 0,
+    _union_pad: [24]u8 = @splat(0),
+};
+
+comptime {
+    if (@offsetOf(ProcessHeapEntry, "lpData") != 0x00) @compileError("ProcessHeapEntry.lpData offset mismatch");
+    if (@offsetOf(ProcessHeapEntry, "cbData") != 0x08) @compileError("ProcessHeapEntry.cbData offset mismatch");
+    if (@offsetOf(ProcessHeapEntry, "cbOverhead") != 0x0C) @compileError("ProcessHeapEntry.cbOverhead offset mismatch");
+    if (@offsetOf(ProcessHeapEntry, "iRegionIndex") != 0x0D) @compileError("ProcessHeapEntry.iRegionIndex offset mismatch");
+    if (@offsetOf(ProcessHeapEntry, "wFlags") != 0x0E) @compileError("ProcessHeapEntry.wFlags offset mismatch");
+    if (@sizeOf(ProcessHeapEntry) != 0x28) @compileError("ProcessHeapEntry size mismatch");
+}
+
+// Live zeroed process-heap block returned as the initial busy entry for HeapWalk enumeration.
+var g_heap_walk_block: [128]u8 align(16) = @splat(0);
+
+pub fn thunkHeapWalk(h_heap: usize, entry_opt: ?*anyopaque) callconv(win64_cc) i32 {
+    if (h_heap == 0 or entry_opt == null) {
+        os_thunks.thunkSetLastError(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    const entry: *ProcessHeapEntry = @ptrCast(@alignCast(entry_opt.?));
+    if (entry.lpData == null) {
+        entry.* = .{
+            .lpData = @ptrCast(&g_heap_walk_block[0]),
+            .cbData = 64,
+            .cbOverhead = 16,
+            .iRegionIndex = 0,
+            .wFlags = PROCESS_HEAP_ENTRY_BUSY,
+        };
+        return 1;
+    }
     os_thunks.thunkSetLastError(259); // ERROR_NO_MORE_ITEMS
     return 0;
 }

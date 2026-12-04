@@ -90,14 +90,36 @@ fn resolveCaseInsensitiveUnderRootAlloc(
         return try allocator.dupeSentinel(u8, full.items, 0);
     }
 
-    // Fast path: check if exact-case path already exists on disk.
-    {
-        const exact = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root_dir, rel_path }, 0);
-        if (access(exact.ptr, 0) == 0) return exact;
-        allocator.free(exact);
+    // Fast path 1: check if exact-case path already exists on disk.
+    const exact = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root_dir, rel_path }, 0);
+    if (access(exact.ptr, 0) == 0) return exact;
+    defer allocator.free(exact);
+
+    // Fast path 2: if exact parent directory already exists, scan only that single directory for the leaf name.
+    const trimmed_rel = std.mem.trimEnd(u8, rel_path, "/");
+    if (trimmed_rel.len > 0) {
+        if (std.mem.lastIndexOfScalar(u8, trimmed_rel, '/')) |slash| {
+            const parent_rel = trimmed_rel[0..slash];
+            const leaf = trimmed_rel[slash + 1 ..];
+            const parent_full = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root_dir, parent_rel }, 0);
+            defer allocator.free(parent_full);
+            if (access(parent_full.ptr, 0) == 0) {
+                if (opendir(parent_full.ptr)) |dp| {
+                    defer _ = closedir(dp);
+                    while (readdir(dp)) |ent| {
+                        const ename = std.mem.sliceTo(&ent.d_name, 0);
+                        if (std.ascii.eqlIgnoreCase(ename, leaf)) {
+                            const suffix: []const u8 = if (rel_path[rel_path.len - 1] == '/') "/" else "";
+                            return try std.fmt.allocPrintSentinel(allocator, "{s}/{s}{s}", .{ parent_full, ename, suffix }, 0);
+                        }
+                    }
+                }
+                return try allocator.dupeSentinel(u8, exact, 0);
+            }
+        }
     }
 
-    var parent_exists = blk: {
+    var parent_exists = if (root_dir.len == 0) true else blk: {
         const rz = try allocator.dupeSentinel(u8, root_dir, 0);
         defer allocator.free(rz);
         break :blk (access(rz.ptr, 0) == 0);
@@ -120,10 +142,10 @@ fn resolveCaseInsensitiveUnderRootAlloc(
             continue;
         }
 
-        // Scan parent directory for an ASCII case-insensitive match (e.g. Users -> users, appdata -> AppData).
+        // Scan parent directory for an ASCII case-insensitive match (e.g. Users -> users, data0.bdt -> Data0.bdt).
         var matched_name: ?[]u8 = null;
         defer if (matched_name) |m| allocator.free(m);
-        const dir_z = try allocator.dupeSentinel(u8, full.items, 0);
+        const dir_z = try allocator.dupeSentinel(u8, if (full.items.len == 0) "/" else full.items, 0);
         defer allocator.free(dir_z);
         if (opendir(dir_z.ptr)) |dp| {
             defer _ = closedir(dp);
@@ -170,11 +192,7 @@ pub fn win32ToPosixAlloc(allocator: std.mem.Allocator, win_path: []const u8, pre
         }
 
         if (drive == 'z') {
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(allocator);
-            try out.append(allocator, '/');
-            try out.appendSlice(allocator, norm_rest);
-            return try allocator.dupeSentinel(u8, out.items, 0);
+            return try resolveCaseInsensitiveUnderRootAlloc(allocator, "", norm_rest);
         }
 
         const raw_pfx = prefix_override orelse getPrefixDir();
@@ -184,12 +202,20 @@ pub fn win32ToPosixAlloc(allocator: std.mem.Allocator, win_path: []const u8, pre
         return try resolveCaseInsensitiveUnderRootAlloc(allocator, drive_root, norm_rest);
     }
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    for (s) |ch| {
-        try out.append(allocator, if (ch == '\\') '/' else ch);
+    var norm = try allocator.alloc(u8, s.len);
+    defer allocator.free(norm);
+    for (s, 0..) |ch, idx| {
+        norm[idx] = if (ch == '\\') '/' else ch;
     }
-    return try allocator.dupeSentinel(u8, out.items, 0);
+    if (norm.len > 0 and norm[0] == '/') {
+        return try resolveCaseInsensitiveUnderRootAlloc(allocator, "", norm[1..]);
+    }
+    const rel_resolved = try resolveCaseInsensitiveUnderRootAlloc(allocator, ".", norm);
+    if (std.mem.startsWith(u8, rel_resolved, "./")) {
+        defer allocator.free(rel_resolved);
+        return try allocator.dupeSentinel(u8, rel_resolved[2..], 0);
+    }
+    return rel_resolved;
 }
 
 /// Convert a POSIX path to a NUL-terminated Win32 path (`C:\...` if inside prefix's drive_c, else `Z:\...`).

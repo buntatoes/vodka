@@ -222,6 +222,11 @@ fn ensureSuspendSignalInstalled() void {
 }
 
 fn getThreadObjRetained(h: usize) ?*ThreadObj {
+    if (h == std.math.maxInt(usize) - 1) {
+        const cur = ensureCurrentThreadObj() orelse return null;
+        _ = cur.ref_count.fetchAdd(1, .acq_rel);
+        return cur;
+    }
     if (h < HANDLE_BASE or ((h - HANDLE_BASE) & 3) != 0) return null;
     const idx = (h - HANDLE_BASE) >> 2;
     const chunk_idx = idx >> HANDLE_CHUNK_SHIFT;
@@ -241,7 +246,25 @@ pub fn suspendThread(h: usize) u32 {
     const th = getThreadObjRetained(h) orelse return std.math.maxInt(u32);
     defer releaseThreadObj(th);
     if (th.done.load(.acquire) != 0) return 0;
-    if (th == tl_current_thread) return 0;
+    if (th == tl_current_thread) {
+        const prev = th.suspend_count.fetchAdd(1, .seq_cst);
+        if (prev == 0) {
+            th.resume_go.store(0, .seq_cst);
+            if (th.suspend_count.load(.seq_cst) == 0) {
+                th.resume_go.store(1, .seq_cst);
+                return 0;
+            }
+        }
+        var local_anchor: usize = 0;
+        th.saved_ctx = .{};
+        th.saved_ctx.Rsp = @intFromPtr(&local_anchor);
+        th.saved_ctx.Rip = @returnAddress();
+        th.has_saved_ctx.store(1, .release);
+        while (th.suspend_count.load(.acquire) > 0 and th.done.load(.acquire) == 0) {
+            futexWaitU32(&th.resume_go.raw, 0, 50);
+        }
+        return prev;
+    }
 
     ensureSuspendSignalInstalled();
     const prev = th.suspend_count.fetchAdd(1, .acq_rel);
@@ -310,6 +333,43 @@ const SemaphoreObj = struct {
     max_count: i32,
 };
 
+const MutexObj = struct {
+    owner_tid: std.atomic.Value(u32),
+    recursion_count: u32,
+    waiters: std.atomic.Value(u32),
+    ref_count: std.atomic.Value(u32),
+    named_slot: i32 = -1,
+};
+
+const NamedMutexSlot = struct {
+    mtx: ?*MutexObj = null,
+    name: [256]u8 = @splat(0),
+    name_len: usize = 0,
+};
+
+var g_named_mutex_lock = SpinLock{};
+var g_named_mutexes: [256]NamedMutexSlot = @splat(.{});
+
+fn closeMutexObj(mtx: *MutexObj) void {
+    if (mtx.named_slot >= 0) {
+        g_named_mutex_lock.lock();
+        if (mtx.ref_count.fetchSub(1, .acq_rel) == 1) {
+            const idx: usize = @intCast(mtx.named_slot);
+            if (idx < g_named_mutexes.len and g_named_mutexes[idx].mtx == mtx) {
+                g_named_mutexes[idx] = .{};
+            }
+            g_named_mutex_lock.unlock();
+            std.heap.c_allocator.destroy(mtx);
+            return;
+        }
+        g_named_mutex_lock.unlock();
+        return;
+    }
+    if (mtx.ref_count.fetchSub(1, .acq_rel) == 1) {
+        std.heap.c_allocator.destroy(mtx);
+    }
+}
+
 var g_wait_multi_waiters = std.atomic.Value(u32).init(0);
 var g_wait_multi_epoch = std.atomic.Value(u32).init(0);
 
@@ -343,6 +403,7 @@ const HandleSlot = union(enum) {
     file: c_int,
     event: *EventObj,
     semaphore: *SemaphoreObj,
+    mutex: *MutexObj,
     thread: *ThreadObj,
 };
 
@@ -639,15 +700,26 @@ pub fn duplicateHandle(src_h: usize) ?usize {
         return h;
     }
     if (getSlot(src_h)) |slot| {
-        if (slot == .thread) {
-            const th = slot.thread;
-            _ = th.ref_count.fetchAdd(1, .acq_rel);
-            const h = allocSlot(.{ .thread = th });
-            if (h == INVALID_HANDLE_VALUE) {
-                releaseThreadObj(th);
-                return null;
-            }
-            return h;
+        switch (slot) {
+            .thread => |th| {
+                _ = th.ref_count.fetchAdd(1, .acq_rel);
+                const h = allocSlot(.{ .thread = th });
+                if (h == INVALID_HANDLE_VALUE) {
+                    releaseThreadObj(th);
+                    return null;
+                }
+                return h;
+            },
+            .mutex => |mtx| {
+                _ = mtx.ref_count.fetchAdd(1, .acq_rel);
+                const h = allocSlot(.{ .mutex = mtx });
+                if (h == INVALID_HANDLE_VALUE) {
+                    closeMutexObj(mtx);
+                    return null;
+                }
+                return h;
+            },
+            else => {},
         }
     }
     return src_h;
@@ -962,6 +1034,10 @@ pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
             std.heap.c_allocator.destroy(sem);
             return 1;
         },
+        .mutex => |mtx| {
+            closeMutexObj(mtx);
+            return 1;
+        },
         .thread => |th| {
             releaseThreadObj(th);
             return 1;
@@ -971,11 +1047,11 @@ pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
 
 // Heap & Virtual Memory
 pub fn thunkGetProcessHeap() callconv(win64_cc) usize {
-    return 0x1000;
+    return teb.defaultProcessHeapHandle();
 }
 
 pub fn thunkHeapCreate(_: u32, _: usize, _: usize) callconv(win64_cc) usize {
-    return 0x1000;
+    return teb.defaultProcessHeapHandle();
 }
 
 pub const ProfMetric = enum(usize) {
@@ -1101,6 +1177,42 @@ pub fn thunkVirtualProtect(addr: ?*anyopaque, size: usize, new_prot: u32, old_pr
     _ = g_vm_epoch.fetchAdd(1, .release);
     if (old_prot) |out| out.* = old;
     return 1;
+}
+
+pub fn thunkVirtualAllocEx(h_proc: usize, addr: ?*anyopaque, size: usize, alloc_type: u32, protect: u32) callconv(win64_cc) ?*anyopaque {
+    if (h_proc == 0) {
+        thunkSetLastError(6); // ERROR_INVALID_HANDLE
+        return null;
+    }
+    if (proc_thunks.isProcessHandle(h_proc)) {
+        thunkSetLastError(5); // ERROR_ACCESS_DENIED
+        return null;
+    }
+    return thunkVirtualAlloc(addr, size, alloc_type, protect);
+}
+
+pub fn thunkVirtualFreeEx(h_proc: usize, addr: ?*anyopaque, size: usize, free_type: u32) callconv(win64_cc) i32 {
+    if (h_proc == 0) {
+        thunkSetLastError(6);
+        return 0;
+    }
+    if (proc_thunks.isProcessHandle(h_proc)) {
+        thunkSetLastError(5);
+        return 0;
+    }
+    return thunkVirtualFree(addr, size, free_type);
+}
+
+pub fn thunkVirtualProtectEx(h_proc: usize, addr: ?*anyopaque, size: usize, new_prot: u32, old_prot: ?*u32) callconv(win64_cc) i32 {
+    if (h_proc == 0) {
+        thunkSetLastError(6);
+        return 0;
+    }
+    if (proc_thunks.isProcessHandle(h_proc)) {
+        thunkSetLastError(5);
+        return 0;
+    }
+    return thunkVirtualProtect(addr, size, new_prot, old_prot);
 }
 
 var g_main_peb: u64 = 0;
@@ -1375,6 +1487,198 @@ pub fn thunkResetEvent(h: usize) callconv(win64_cc) i32 {
     }
 }
 
+pub fn thunkPulseEvent(h: usize) callconv(win64_cc) i32 {
+    switch (getSlot(h) orelse return 0) {
+        .event => |ev| {
+            ev.signaled.store(1, .seq_cst);
+            if (ev.waiters.load(.seq_cst) != 0) {
+                futexWakeU32(&ev.signaled.raw, if (ev.manual_reset) std.math.maxInt(i32) else 1);
+            }
+            notifyMultiWaiters();
+            ev.signaled.store(0, .release);
+            return 1;
+        },
+        else => return 0,
+    }
+}
+
+pub fn createMutexInternal(initial_owner: bool, name_opt: ?[]const u8) usize {
+    if (name_opt) |nm| {
+        if (nm.len > 0) {
+            g_named_mutex_lock.lock();
+            for (&g_named_mutexes) |*entry| {
+                if (entry.mtx) |existing| {
+                    if (entry.name_len == nm.len and std.mem.eql(u8, entry.name[0..entry.name_len], nm)) {
+                        _ = existing.ref_count.fetchAdd(1, .acq_rel);
+                        g_named_mutex_lock.unlock();
+                        const h = allocSlot(.{ .mutex = existing });
+                        if (h == INVALID_HANDLE_VALUE) {
+                            closeMutexObj(existing);
+                            thunkSetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
+                            return 0;
+                        }
+                        thunkSetLastError(183); // ERROR_ALREADY_EXISTS
+                        return h;
+                    }
+                }
+            }
+            const mtx = std.heap.c_allocator.create(MutexObj) catch {
+                g_named_mutex_lock.unlock();
+                thunkSetLastError(8);
+                return 0;
+            };
+            const owner: u32 = if (initial_owner) thunkGetCurrentThreadId() else 0;
+            var slot_idx: i32 = -1;
+            for (&g_named_mutexes, 0..) |*entry, i| {
+                if (entry.mtx == null and nm.len <= entry.name.len) {
+                    entry.mtx = mtx;
+                    @memcpy(entry.name[0..nm.len], nm);
+                    entry.name_len = nm.len;
+                    slot_idx = @intCast(i);
+                    break;
+                }
+            }
+            mtx.* = .{
+                .owner_tid = std.atomic.Value(u32).init(owner),
+                .recursion_count = if (initial_owner) 1 else 0,
+                .waiters = std.atomic.Value(u32).init(0),
+                .ref_count = std.atomic.Value(u32).init(1),
+                .named_slot = slot_idx,
+            };
+            g_named_mutex_lock.unlock();
+            const h = allocSlot(.{ .mutex = mtx });
+            if (h == INVALID_HANDLE_VALUE) {
+                closeMutexObj(mtx);
+                thunkSetLastError(8);
+                return 0;
+            }
+            thunkSetLastError(0);
+            return h;
+        }
+    }
+    const mtx = std.heap.c_allocator.create(MutexObj) catch {
+        thunkSetLastError(8);
+        return 0;
+    };
+    const owner: u32 = if (initial_owner) thunkGetCurrentThreadId() else 0;
+    mtx.* = .{
+        .owner_tid = std.atomic.Value(u32).init(owner),
+        .recursion_count = if (initial_owner) 1 else 0,
+        .waiters = std.atomic.Value(u32).init(0),
+        .ref_count = std.atomic.Value(u32).init(1),
+        .named_slot = -1,
+    };
+    const h = allocSlot(.{ .mutex = mtx });
+    if (h == INVALID_HANDLE_VALUE) {
+        std.heap.c_allocator.destroy(mtx);
+        thunkSetLastError(8);
+        return 0;
+    }
+    thunkSetLastError(0);
+    return h;
+}
+
+pub fn openMutexInternal(nm: []const u8) usize {
+    if (nm.len == 0) {
+        thunkSetLastError(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    g_named_mutex_lock.lock();
+    for (&g_named_mutexes) |*entry| {
+        if (entry.mtx) |existing| {
+            if (entry.name_len == nm.len and std.mem.eql(u8, entry.name[0..entry.name_len], nm)) {
+                _ = existing.ref_count.fetchAdd(1, .acq_rel);
+                g_named_mutex_lock.unlock();
+                const h = allocSlot(.{ .mutex = existing });
+                if (h == INVALID_HANDLE_VALUE) {
+                    closeMutexObj(existing);
+                    thunkSetLastError(8);
+                    return 0;
+                }
+                return h;
+            }
+        }
+    }
+    g_named_mutex_lock.unlock();
+    thunkSetLastError(2); // ERROR_FILE_NOT_FOUND
+    return 0;
+}
+
+pub fn thunkCreateMutexExA(_: ?*anyopaque, name_c: ?[*:0]const u8, flags: u32, _: u32) callconv(win64_cc) usize {
+    const nm: ?[]const u8 = if (name_c) |nc| (if (nc[0] != 0) std.mem.span(nc) else null) else null;
+    return createMutexInternal((flags & 0x1) != 0, nm);
+}
+
+pub fn thunkCreateMutexA(sec: ?*anyopaque, initial_owner: i32, name_c: ?[*:0]const u8) callconv(win64_cc) usize {
+    return thunkCreateMutexExA(sec, name_c, if (initial_owner != 0) 1 else 0, 0x001F0001);
+}
+
+pub fn thunkCreateMutexExW(_: ?*anyopaque, name_w: ?[*:0]const u16, flags: u32, _: u32) callconv(win64_cc) usize {
+    var name_utf8: ?[]u8 = null;
+    defer if (name_utf8) |n| std.heap.c_allocator.free(n);
+    if (name_w) |wn| {
+        if (wn[0] != 0) {
+            name_utf8 = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, wn) catch return 0;
+        }
+    }
+    return createMutexInternal((flags & 0x1) != 0, name_utf8);
+}
+
+pub fn thunkCreateMutexW(sec: ?*anyopaque, initial_owner: i32, name_w: ?[*:0]const u16) callconv(win64_cc) usize {
+    return thunkCreateMutexExW(sec, name_w, if (initial_owner != 0) 1 else 0, 0x001F0001);
+}
+
+pub fn thunkOpenMutexA(_: u32, _: i32, name_c: ?[*:0]const u8) callconv(win64_cc) usize {
+    const nc = name_c orelse {
+        thunkSetLastError(87);
+        return 0;
+    };
+    return openMutexInternal(std.mem.span(nc));
+}
+
+pub fn thunkOpenMutexW(_: u32, _: i32, name_w: ?[*:0]const u16) callconv(win64_cc) usize {
+    const wn = name_w orelse {
+        thunkSetLastError(87);
+        return 0;
+    };
+    const nm = path_mod.utf16ZToUtf8Alloc(std.heap.c_allocator, wn) catch {
+        thunkSetLastError(8);
+        return 0;
+    };
+    defer std.heap.c_allocator.free(nm);
+    return openMutexInternal(nm);
+}
+
+pub fn thunkReleaseMutex(h: usize) callconv(win64_cc) i32 {
+    switch (getSlot(h) orelse {
+        thunkSetLastError(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }) {
+        .mutex => |mtx| {
+            const cur_tid = thunkGetCurrentThreadId();
+            if (mtx.owner_tid.load(.acquire) != cur_tid) {
+                thunkSetLastError(288); // ERROR_NOT_OWNER
+                return 0;
+            }
+            if (mtx.recursion_count > 1) {
+                mtx.recursion_count -= 1;
+                return 1;
+            }
+            mtx.recursion_count = 0;
+            mtx.owner_tid.store(0, .seq_cst);
+            if (mtx.waiters.load(.seq_cst) != 0) {
+                futexWakeU32(&mtx.owner_tid.raw, 1);
+            }
+            notifyMultiWaiters();
+            return 1;
+        },
+        else => {
+            thunkSetLastError(6);
+            return 0;
+        },
+    }
+}
+
 pub fn thunkSignalObjectAndWait(h_signal: usize, h_wait: usize, timeout_ms: u32, _: i32) callconv(win64_cc) u32 {
     switch (getSlot(h_signal) orelse return WAIT_FAILED) {
         .event => {
@@ -1382,6 +1686,9 @@ pub fn thunkSignalObjectAndWait(h_signal: usize, h_wait: usize, timeout_ms: u32,
         },
         .semaphore => {
             if (releaseSemaphoreHandle(h_signal, 1, null) == 0) return WAIT_FAILED;
+        },
+        .mutex => {
+            if (thunkReleaseMutex(h_signal) == 0) return WAIT_FAILED;
         },
         else => return WAIT_FAILED,
     }
@@ -1474,6 +1781,25 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
                     if (sem.count.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) == null) return WAIT_OBJECT_0;
                 }
             },
+            .mutex => |mtx| {
+                const cur_tid = thunkGetCurrentThreadId();
+                while (true) {
+                    const owner = mtx.owner_tid.load(.acquire);
+                    if (owner == cur_tid) {
+                        mtx.recursion_count += 1;
+                        return WAIT_OBJECT_0;
+                    }
+                    if (owner != 0) {
+                        wait_ptr = &mtx.owner_tid.raw;
+                        expected = owner;
+                        break;
+                    }
+                    if (mtx.owner_tid.cmpxchgWeak(0, cur_tid, .acq_rel, .acquire) == null) {
+                        mtx.recursion_count = 1;
+                        return WAIT_OBJECT_0;
+                    }
+                }
+            },
             .thread => |th| {
                 if (th.done.load(.acquire) != 0) return WAIT_OBJECT_0;
                 wait_ptr = &th.done.raw;
@@ -1509,6 +1835,7 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
             const waiter_counter: ?*std.atomic.Value(u32) = switch (slot) {
                 .event => |ev| &ev.waiters,
                 .semaphore => |sem| &sem.waiters,
+                .mutex => |mtx| &mtx.waiters,
                 else => null,
             };
             if (waiter_counter) |wc| {
@@ -1521,6 +1848,7 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
             const still_unsignaled = switch (slot) {
                 .event => |ev| ev.signaled.load(.seq_cst) == 0,
                 .semaphore => |sem| sem.count.load(.seq_cst) <= 0,
+                .mutex => |mtx| mtx.owner_tid.load(.seq_cst) == expected,
                 .thread => |th| th.done.load(.seq_cst) == 0,
                 else => true,
             };
@@ -1532,6 +1860,9 @@ pub fn thunkWaitForSingleObject(h: usize, timeout_ms: u32) callconv(win64_cc) u3
                 if (slot == .thread) {
                     const th = slot.thread;
                     std.debug.print("vodka-wait: >3s on h=0x{x} tag=thread tid={d} target_tid={d} start=0x{x} ret=0x{x}\n", .{ h, thunkGetCurrentThreadId(), th.tid, th.start_addr, @returnAddress() });
+                } else if (slot == .mutex) {
+                    const mtx = slot.mutex;
+                    std.debug.print("vodka-wait: >3s on h=0x{x} tag=mutex tid={d} owner_tid={d} rec={d} ret=0x{x}\n", .{ h, thunkGetCurrentThreadId(), mtx.owner_tid.load(.acquire), mtx.recursion_count, @returnAddress() });
                 } else {
                     std.debug.print("vodka-wait: >3s on h=0x{x} tag={s} tid={d} ret=0x{x}\n", .{ h, @tagName(slot), thunkGetCurrentThreadId(), @returnAddress() });
                 }
@@ -1744,13 +2075,24 @@ pub fn resolveOsThunk(func_name: []const u8) ?usize {
         .{ "HeapReAlloc", @intFromPtr(&thunkHeapReAlloc) },
         .{ "HeapFree", @intFromPtr(&thunkHeapFree) },
         .{ "VirtualAlloc", @intFromPtr(&thunkVirtualAlloc) },
+        .{ "VirtualAllocEx", @intFromPtr(&thunkVirtualAllocEx) },
         .{ "VirtualFree", @intFromPtr(&thunkVirtualFree) },
+        .{ "VirtualFreeEx", @intFromPtr(&thunkVirtualFreeEx) },
         .{ "VirtualProtect", @intFromPtr(&thunkVirtualProtect) },
+        .{ "VirtualProtectEx", @intFromPtr(&thunkVirtualProtectEx) },
         .{ "CreateThread", @intFromPtr(&thunkCreateThread) },
         .{ "TerminateThread", @intFromPtr(&thunkTerminateThread) },
         .{ "CreateEventA", @intFromPtr(&thunkCreateEventA) },
+        .{ "CreateMutexA", @intFromPtr(&thunkCreateMutexA) },
+        .{ "CreateMutexW", @intFromPtr(&thunkCreateMutexW) },
+        .{ "CreateMutexExA", @intFromPtr(&thunkCreateMutexExA) },
+        .{ "CreateMutexExW", @intFromPtr(&thunkCreateMutexExW) },
+        .{ "OpenMutexA", @intFromPtr(&thunkOpenMutexA) },
+        .{ "OpenMutexW", @intFromPtr(&thunkOpenMutexW) },
+        .{ "ReleaseMutex", @intFromPtr(&thunkReleaseMutex) },
         .{ "SetEvent", @intFromPtr(&thunkSetEvent) },
         .{ "ResetEvent", @intFromPtr(&thunkResetEvent) },
+        .{ "PulseEvent", @intFromPtr(&thunkPulseEvent) },
         .{ "SignalObjectAndWait", @intFromPtr(&thunkSignalObjectAndWait) },
         .{ "RegisterWaitForSingleObject", @intFromPtr(&thunkRegisterWaitForSingleObject) },
         .{ "UnregisterWait", @intFromPtr(&thunkUnregisterWait) },

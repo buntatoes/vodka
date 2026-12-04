@@ -413,7 +413,21 @@ fn queryValueImpl(hkey: usize, name: []const u8, out_type: ?*u32, data_out: ?[*]
             found = true;
         }
     }
-    if (!found) return ERROR_FILE_NOT_FOUND;
+    if (!found) {
+        if (getenv("VODKA_TRACE_API") != null) {
+            std.debug.print("vodka-api: RegQueryValueEx(\"{s}\", \"{s}\", wide={}) -> NOT_FOUND\n", .{ key_path, name, is_wide });
+        }
+        return ERROR_FILE_NOT_FOUND;
+    }
+
+    if (getenv("VODKA_TRACE_API") != null) {
+        if (found_type == 4 and actual_len >= 4) {
+            const dw = std.mem.readInt(u32, tmp_buf[0..4], .little);
+            std.debug.print("vodka-api: RegQueryValueEx(\"{s}\", \"{s}\", wide={}) -> DWORD 0x{x} ({d})\n", .{ key_path, name, is_wide, dw, dw });
+        } else {
+            std.debug.print("vodka-api: RegQueryValueEx(\"{s}\", \"{s}\", wide={}) -> type={d} len={d}\n", .{ key_path, name, is_wide, found_type, actual_len });
+        }
+    }
 
     if (out_type) |t| t.* = found_type;
     if (cb_data) |cb| {

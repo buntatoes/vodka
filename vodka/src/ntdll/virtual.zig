@@ -296,10 +296,56 @@ pub const VirtualMemory = struct {
             }
         }
         // Allow VirtualProtect on PE image pages mapped outside VirtualMemory tracking.
+        const prev_prot = queryExternalPageWinProtect(aligned_base) orelse PAGE_EXECUTE_READWRITE;
         if (mprotect(@ptrFromInt(aligned_base), aligned_size, unix_prot) == 0) {
-            return PAGE_READWRITE;
+            return prev_prot;
         }
         return error.RegionNotFound;
+    }
+
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+    extern "c" fn close(fd: c_int) c_int;
+
+    fn queryExternalPageWinProtect(page_addr: usize) ?u32 {
+        const fd = open("/proc/self/maps", 0);
+        if (fd < 0) return null;
+        defer _ = close(fd);
+        var buf: [4096]u8 = undefined;
+        var line: [256]u8 = undefined;
+        var line_len: usize = 0;
+        while (true) {
+            const n = read(fd, &buf, buf.len);
+            if (n <= 0) break;
+            for (buf[0..@intCast(n)]) |c| {
+                if (c == '\n') {
+                    const s = line[0..line_len];
+                    if (std.mem.indexOfScalar(u8, s, '-')) |dash| {
+                        if (std.mem.indexOfScalarPos(u8, s, dash + 1, ' ')) |sp| {
+                            const start = std.fmt.parseInt(usize, s[0..dash], 16) catch 0;
+                            const end = std.fmt.parseInt(usize, s[dash + 1 .. sp], 16) catch 0;
+                            if (page_addr >= start and page_addr < end and sp + 4 <= s.len) {
+                                const perms = s[sp + 1 .. sp + 4];
+                                const r = perms[0] == 'r';
+                                const w = perms[1] == 'w';
+                                const x = perms[2] == 'x';
+                                if (x and w) return PAGE_EXECUTE_READWRITE;
+                                if (x and r) return PAGE_EXECUTE_READ;
+                                if (x) return PAGE_EXECUTE;
+                                if (w) return PAGE_READWRITE;
+                                if (r) return PAGE_READONLY;
+                                return PAGE_NOACCESS;
+                            }
+                        }
+                    }
+                    line_len = 0;
+                } else if (line_len < line.len) {
+                    line[line_len] = c;
+                    line_len += 1;
+                }
+            }
+        }
+        return null;
     }
 
     pub fn freeRegion(self: *VirtualMemory, base: usize, free_type: u32) !void {

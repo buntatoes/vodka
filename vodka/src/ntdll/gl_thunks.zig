@@ -406,7 +406,7 @@ fn ensureGlxLoaded() bool {
     g_glx.fn_get_fbconfig_attrib = loadSym(GlxGetFBConfigAttribFn, gl_h, "glXGetFBConfigAttrib");
     g_glx.fn_create_new_context = loadSym(GlxCreateNewContextFn, gl_h, "glXCreateNewContext");
     g_glx.fn_destroy_context = loadSym(GlxDestroyContextFn, gl_h, "glXDestroyContext");
-    g_glx.fn_make_current = loadSym(GlxMakeCurrentFn, gl_h, "glXMakeCurrent");
+    g_glx.fn_make_current = loadInterposableSym(GlxMakeCurrentFn, gl_h, "glXMakeCurrent");
     g_glx.fn_swap_buffers = loadInterposableSym(GlxSwapBuffersFn, gl_h, "glXSwapBuffers");
     g_glx.fn_default_screen = loadSym(XDefaultScreenFn, g_glx.x11_lib, "XDefaultScreen");
     g_glx.fn_xfree = loadSym(XFreeFn, g_glx.x11_lib, "XFree");

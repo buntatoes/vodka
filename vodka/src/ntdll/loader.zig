@@ -50,6 +50,14 @@ extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn readdir(dirp: *anyopaque) ?*LinuxDirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
+extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
+
+const DlInfo = extern struct {
+    dli_fname: ?[*:0]const u8 = null,
+    dli_fbase: ?*anyopaque = null,
+    dli_sname: ?[*:0]const u8 = null,
+    dli_saddr: ?*anyopaque = null,
+};
 
 const LinuxDirent = extern struct {
     d_ino: u64,
@@ -69,6 +77,7 @@ const ImportDescriptor = extern struct {
 
 pub const LoadedModule = struct {
     name: []u8,
+    dos_path: []u8 = &.{},
     base: usize,
     size: usize,
     info: pe.PeImageInfo,
@@ -175,11 +184,29 @@ pub fn registerOrdinalResolver(resolver: OrdinalResolverFn) void {
 }
 
 pub fn findModuleBaseContaining(addr: usize) ?usize {
+    if (steam_bridge.containsImageAddress(addr)) return steam_bridge.getModuleHandle();
     const ldr = g_active_loader orelse return null;
     for (ldr.modules.items) |m| {
         if (addr >= m.base and addr < m.base + m.size) return m.base;
     }
     return null;
+}
+
+pub fn describeAddress(addr: usize, out_buf: []u8) []const u8 {
+    if (addr == 0 or out_buf.len == 0) return "null";
+    if (steam_bridge.containsImageAddress(addr)) {
+        const rva = addr - steam_bridge.getModuleHandle();
+        return std.fmt.bufPrint(out_buf, "steamclient64.dll+0x{x}", .{rva}) catch "?";
+    }
+    if (g_active_loader) |ldr| {
+        for (ldr.modules.items) |m| {
+            if (addr >= m.base and addr < m.base + m.size) {
+                const base_only = if (std.mem.lastIndexOfAny(u8, m.name, "\\/")) |sep| m.name[sep + 1 ..] else m.name;
+                return std.fmt.bufPrint(out_buf, "{s}+0x{x}", .{ base_only, addr - m.base }) catch "?";
+            }
+        }
+    }
+    return std.fmt.bufPrint(out_buf, "0x{x}", .{addr}) catch "?";
 }
 
 pub fn addActiveSearchDir(dir: []const u8) void {
@@ -353,7 +380,7 @@ fn trySteamBridgeHandle(name: []const u8) ?usize {
     if (!steam_bridge.isSteamClientDllName(name)) return null;
     const mode = getDllOverrideMode(name);
     if (mode == .disabled or mode == .native_only) return null;
-    if (steam_bridge.ensureLoaded()) return steam_bridge.STEAMCLIENT64_HMODULE;
+    if (steam_bridge.ensureLoaded()) return steam_bridge.getModuleHandle();
     return null;
 }
 
@@ -446,22 +473,100 @@ fn thunkLoadLibraryExW(name_ptr: ?[*:0]const u16, _: usize, _: u32) callconv(win
     return thunkLoadLibraryW(name_ptr);
 }
 
+fn isBuiltinRuntimeCodeAddr(addr: usize) bool {
+    if (addr < 0x10000) return false;
+    var self_info: DlInfo = .{};
+    if (dladdr(@ptrCast(&thunkGetModuleHandleExA), &self_info) == 0 or self_info.dli_fbase == null) return false;
+    var q_info: DlInfo = .{};
+    if (dladdr(@ptrFromInt(addr), &q_info) == 0 or q_info.dli_fbase == null) return false;
+    return q_info.dli_fbase == self_info.dli_fbase;
+}
+
+pub fn isMainExecutableHandle(hmod: usize) bool {
+    if (hmod == 0) return true;
+    const ldr = g_active_loader orelse return false;
+    return ldr.modules.items.len > 0 and ldr.modules.items[0].base == hmod;
+}
+
+pub fn hasActiveLoader() bool {
+    const ldr = g_active_loader orelse return false;
+    return ldr.modules.items.len > 0;
+}
+
+pub fn resolveModuleDosPath(hmod: usize, out_buf: []u8) ?usize {
+    if (out_buf.len == 0) return null;
+    if (steam_bridge.isModuleHandle(hmod)) {
+        const sc_path = "C:\\Program Files (x86)\\Steam\\steamclient64.dll";
+        const n = @min(sc_path.len, out_buf.len);
+        @memcpy(out_buf[0..n], sc_path[0..n]);
+        return n;
+    }
+    if (builtinPseudoName(hmod)) |sys_name| {
+        const s = std.fmt.bufPrint(out_buf, "C:\\windows\\system32\\{s}.dll", .{sys_name}) catch return null;
+        return s.len;
+    }
+    const ldr = g_active_loader orelse return null;
+    ldr.lockModules();
+    defer ldr.unlockModules();
+    for (ldr.modules.items, 0..) |m, idx| {
+        if (m.base == hmod) {
+            if (idx == 0 and m.dos_path.len == 0) return null;
+            if (m.dos_path.len > 0) {
+                const n = @min(m.dos_path.len, out_buf.len);
+                @memcpy(out_buf[0..n], m.dos_path[0..n]);
+                return n;
+            }
+            const base_only = if (std.mem.lastIndexOfAny(u8, m.name, "\\/")) |sep| m.name[sep + 1 ..] else m.name;
+            const s = std.fmt.bufPrint(out_buf, "C:\\windows\\system32\\{s}", .{base_only}) catch return null;
+            return s.len;
+        }
+    }
+    return null;
+}
+
 fn thunkGetModuleHandleExA(flags: u32, name_ptr: ?[*:0]const u8, out_mod: ?*usize) callconv(win64_cc) i32 {
-    const out = out_mod orelse return 0;
+    const out = out_mod orelse {
+        os_thunks.thunkSetLastError(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
     if ((flags & 4) != 0) { // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-        const ldr = g_active_loader orelse return 0;
         const addr = @intFromPtr(name_ptr);
-        for (ldr.modules.items) |m| {
-            if (addr >= m.base and addr < m.base + m.size) {
-                out.* = m.base;
+        if (addr == 0) {
+            out.* = 0;
+            os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+        if (steam_bridge.ownsAddress(addr)) {
+            out.* = steam_bridge.getModuleHandle();
+            if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleEx(FROM_ADDR 0x{x}) -> 0x{x}\n", .{ addr, out.* });
+            return 1;
+        }
+        if (g_active_loader) |ldr| {
+            ldr.lockModules();
+            defer ldr.unlockModules();
+            for (ldr.modules.items) |m| {
+                if (addr >= m.base and addr < m.base + m.size) {
+                    out.* = m.base;
+                    if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleEx(FROM_ADDR 0x{x}) -> 0x{x}\n", .{ addr, out.* });
+                    return 1;
+                }
+            }
+        }
+        if (isBuiltinRuntimeCodeAddr(addr)) {
+            out.* = builtinPseudoHandle("kernel32") orelse 0;
+            if (out.* != 0) {
+                if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleEx(FROM_ADDR 0x{x}) -> 0x{x} (builtin)\n", .{ addr, out.* });
                 return 1;
             }
         }
-        out.* = if (ldr.modules.items.len > 0) ldr.modules.items[0].base else 0;
-        return 1;
+        out.* = 0;
+        os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
+        if (traceLoadEnabled()) std.debug.print("vodka-trace: GetModuleHandleEx(FROM_ADDR 0x{x}) -> NOT_FOUND\n", .{addr});
+        return 0;
     }
     const h = thunkGetModuleHandleA(name_ptr);
     out.* = h;
+    if (h == 0) os_thunks.thunkSetLastError(ERROR_MOD_NOT_FOUND);
     return if (h != 0) 1 else 0;
 }
 
@@ -793,7 +898,10 @@ pub const ModuleLoader = struct {
         if (g_active_loader == self) g_active_loader = null;
         for (self.tls_blocks.items) |blk| self.allocator.free(blk);
         self.tls_blocks.deinit(self.allocator);
-        for (self.modules.items) |m| self.allocator.free(m.name);
+        for (self.modules.items) |m| {
+            self.allocator.free(m.name);
+            if (m.dos_path.len > 0) self.allocator.free(m.dos_path);
+        }
         self.modules.deinit(self.allocator);
         for (self.search_dirs.items) |d| self.allocator.free(d);
         self.search_dirs.deinit(self.allocator);
@@ -883,6 +991,7 @@ pub const ModuleLoader = struct {
     }
 
     pub fn findLoadedImageBase(addr: usize) ?usize {
+        if (steam_bridge.containsImageAddress(addr)) return steam_bridge.getModuleHandle();
         const self = g_active_loader orelse return null;
         for (self.modules.items) |m| {
             if (addr >= m.base and addr < m.base + m.size) return m.base;
@@ -984,7 +1093,7 @@ pub const ModuleLoader = struct {
 
     pub fn getProcAddress(self: *const ModuleLoader, base: usize, proc_name: []const u8) ?usize {
         if (base == 0) return null;
-        if (base == steam_bridge.STEAMCLIENT64_HMODULE) {
+        if (steam_bridge.isModuleHandle(base)) {
             return steam_bridge.resolveExport(proc_name);
         }
         if (builtinPseudoName(base)) |sys_name| {
@@ -1069,40 +1178,47 @@ pub const ModuleLoader = struct {
         return getDllOverrideMode(dll_name) == .disabled;
     }
 
-    fn tryLoadFromDir(self: *const ModuleLoader, dir: []const u8, orig: []const u8, lower: []const u8) ?[]u8 {
+    const LocatedDll = struct {
+        bytes: []u8,
+        posix_path: []u8,
+    };
+
+    fn tryLoadFromDirWithPath(self: *const ModuleLoader, dir: []const u8, orig: []const u8, lower: []const u8) ?LocatedDll {
         const has_ext = std.mem.indexOfScalar(u8, lower, '.') != null;
-        const c1 = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, lower }) catch null;
-        if (c1) |p| {
-            defer self.allocator.free(p);
-            if (readFileIfExists(self.allocator, p)) |bytes| return bytes;
+        if (std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, lower }) catch null) |p| {
+            if (readFileIfExists(self.allocator, p)) |bytes| return .{ .bytes = bytes, .posix_path = p };
+            self.allocator.free(p);
         }
         if (!std.mem.eql(u8, orig, lower)) {
-            const c_orig = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, orig }) catch null;
-            if (c_orig) |p| {
-                defer self.allocator.free(p);
-                if (readFileIfExists(self.allocator, p)) |bytes| return bytes;
+            if (std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, orig }) catch null) |p| {
+                if (readFileIfExists(self.allocator, p)) |bytes| return .{ .bytes = bytes, .posix_path = p };
+                self.allocator.free(p);
             }
         }
         if (!has_ext) {
-            const c2 = std.fmt.allocPrint(self.allocator, "{s}/{s}.dll", .{ dir, lower }) catch null;
-            if (c2) |p| {
-                defer self.allocator.free(p);
-                if (readFileIfExists(self.allocator, p)) |bytes| return bytes;
+            if (std.fmt.allocPrint(self.allocator, "{s}/{s}.dll", .{ dir, lower }) catch null) |p| {
+                if (readFileIfExists(self.allocator, p)) |bytes| return .{ .bytes = bytes, .posix_path = p };
+                self.allocator.free(p);
             }
         }
         return null;
     }
 
-    fn locateDllBytes(self: *const ModuleLoader, dll_name: []const u8) ?[]u8 {
+    fn locateDllWithPath(self: *const ModuleLoader, dll_name: []const u8) ?LocatedDll {
         if (isDllDisabledByOverride(dll_name)) return null;
 
-        // 0. If caller passed a full or relative path (e.g. Z:\...\GameAssembly.dll), translate via Win32->POSIX first.
         if (std.mem.indexOfAny(u8, dll_name, "\\/:") != null) {
             if (path_mod.win32ToPosixAlloc(self.allocator, dll_name, null)) |posix_p| {
-                defer self.allocator.free(posix_p);
-                if (readFileIfExists(self.allocator, posix_p)) |bytes| return bytes;
+                if (readFileIfExists(self.allocator, posix_p)) |bytes| return .{ .bytes = bytes, .posix_path = posix_p };
+                self.allocator.free(posix_p);
             } else |_| {}
-            if (readFileIfExists(self.allocator, dll_name)) |bytes| return bytes;
+            if (readFileIfExists(self.allocator, dll_name)) |bytes| {
+                if (self.allocator.dupe(u8, dll_name) catch null) |dup_p| {
+                    return .{ .bytes = bytes, .posix_path = dup_p };
+                }
+                self.allocator.free(bytes);
+                return null;
+            }
         }
 
         const base_only = if (std.mem.lastIndexOfAny(u8, dll_name, "\\/")) |sep|
@@ -1115,38 +1231,33 @@ pub const ModuleLoader = struct {
         for (0..lower_len) |i| lower_buf[i] = std.ascii.toLower(base_only[i]);
         const lower = lower_buf[0..lower_len];
 
-        // 1. Application directory (first search_dir) takes highest precedence, matching Windows loader rules.
         if (self.search_dirs.items.len > 0) {
-            if (self.tryLoadFromDir(self.search_dirs.items[0], base_only, lower)) |bytes| return bytes;
+            if (self.tryLoadFromDirWithPath(self.search_dirs.items[0], base_only, lower)) |loc| return loc;
         }
 
-        // 2. Explicit VODKADLLPATH overrides (e.g. external graphics DLLs like Bitters) precede runtime fallback dirs.
         if (getenv("VODKADLLPATH")) |env_c| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(env_c), ':');
             while (it.next()) |dir| {
-                const sub = std.fmt.allocPrint(self.allocator, "{s}/x86_64-windows", .{dir}) catch null;
-                if (sub) |sd| {
+                if (std.fmt.allocPrint(self.allocator, "{s}/x86_64-windows", .{dir}) catch null) |sd| {
                     defer self.allocator.free(sd);
-                    if (self.tryLoadFromDir(sd, base_only, lower)) |bytes| return bytes;
+                    if (self.tryLoadFromDirWithPath(sd, base_only, lower)) |loc| return loc;
                 }
-                if (self.tryLoadFromDir(dir, base_only, lower)) |bytes| return bytes;
+                if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| return loc;
             }
         }
 
-        // 3. Remaining runtime search directories (Vodka builtin PE DLLs).
         if (self.search_dirs.items.len > 1) {
             for (self.search_dirs.items[1..]) |dir| {
-                if (self.tryLoadFromDir(dir, base_only, lower)) |bytes| return bytes;
+                if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| return loc;
             }
         }
 
         {
             const pfx = @import("path.zig").getPrefixDir();
             if (pfx.len > 0) {
-                const sys32 = std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{pfx}) catch null;
-                if (sys32) |d| {
+                if (std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{pfx}) catch null) |d| {
                     defer self.allocator.free(d);
-                    if (self.tryLoadFromDir(d, base_only, lower)) |bytes| return bytes;
+                    if (self.tryLoadFromDirWithPath(d, base_only, lower)) |loc| return loc;
                 }
             }
         }
@@ -1167,12 +1278,17 @@ pub const LoadError = pe.PeError || error{
         if (getDllOverrideMode(dll_name) == .disabled) return error.DllNotFound;
         if (self.findLoaded(dll_name)) |existing| return existing;
 
-        const raw = self.locateDllBytes(dll_name) orelse return error.DllNotFound;
-        defer self.allocator.free(raw);
-        return try self.mapPeImage(dll_name, raw, true);
+        const loc = self.locateDllWithPath(dll_name) orelse return error.DllNotFound;
+        defer self.allocator.free(loc.bytes);
+        defer self.allocator.free(loc.posix_path);
+        return try self.mapPeImageWithPosixPath(dll_name, loc.posix_path, loc.bytes, true);
     }
 
     pub fn mapPeImage(self: *ModuleLoader, name: []const u8, raw: []const u8, is_dll: bool) LoadError!*const LoadedModule {
+        return self.mapPeImageWithPosixPath(name, "", raw, is_dll);
+    }
+
+    pub fn mapPeImageWithPosixPath(self: *ModuleLoader, name: []const u8, posix_path: []const u8, raw: []const u8, is_dll: bool) LoadError!*const LoadedModule {
         const info = try pe.parsePeHeaders(raw);
         if (!info.is_64bit or info.machine != pe.MACHINE_AMD64) return error.UnsupportedPeArch;
 
@@ -1195,16 +1311,41 @@ pub const LoadError = pe.PeError || error{
 
         _ = try pe.applyBaseRelocations(mapped, &info, @intCast(region.base));
 
+        const computed_dos_path: []u8 = blk: {
+            if (posix_path.len > 0) {
+                if (path_mod.posixToWin32Alloc(self.allocator, posix_path, null)) |wp| break :blk wp else |_| {}
+            }
+            if (name.len >= 2 and name[1] == ':') {
+                if (self.allocator.dupe(u8, name)) |dup_n| {
+                    for (dup_n) |*ch| {
+                        if (ch.* == '/') ch.* = '\\';
+                    }
+                    break :blk dup_n;
+                } else |_| {}
+            } else if (name.len > 0 and name[0] == '/') {
+                if (path_mod.posixToWin32Alloc(self.allocator, name, null)) |wp| break :blk wp else |_| {}
+            }
+            break :blk &.{};
+        };
+
         self.lockModules();
         const mod_idx = self.modules.items.len;
+        const dup_name = self.allocator.dupe(u8, name) catch |err| {
+            self.unlockModules();
+            if (computed_dos_path.len > 0) self.allocator.free(computed_dos_path);
+            return err;
+        };
         self.modules.append(self.allocator, .{
-            .name = try self.allocator.dupe(u8, name),
+            .name = dup_name,
+            .dos_path = computed_dos_path,
             .base = region.base,
             .size = info.size_of_image,
             .info = info,
             .is_dll = is_dll,
         }) catch |err| {
             self.unlockModules();
+            self.allocator.free(dup_name);
+            if (computed_dos_path.len > 0) self.allocator.free(computed_dos_path);
             return err;
         };
         self.unlockModules();
@@ -1213,6 +1354,7 @@ pub const LoadError = pe.PeError || error{
             const failed = self.modules.pop().?;
             self.unlockModules();
             self.allocator.free(failed.name);
+            if (failed.dos_path.len > 0) self.allocator.free(failed.dos_path);
         }
 
         try self.resolveImageImports(mapped, &info);

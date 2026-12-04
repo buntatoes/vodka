@@ -15,6 +15,7 @@ const reg_thunks = @import("reg_thunks.zig");
 const vk_thunks = @import("vk_thunks.zig");
 const gl_thunks = @import("gl_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
+const dinput8_thunks = @import("dinput8_thunks.zig");
 const desktop_thunks = @import("desktop_thunks.zig");
 const audio_thunks = @import("audio_thunks.zig");
 const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
@@ -105,7 +106,8 @@ pub fn resolveDomainExport(domain: DllDomain, func_name: []const u8) ?usize {
             ucrt_sys_thunks.resolveForDomain(.audio_mm, func_name) orelse
             msvcp_win32_thunks.resolveForDomain(.audio_mm, func_name) orelse
             win32_legacy_crt_thunks.resolveForDomain(.audio_mm, func_name),
-        .xinput_hid => net_input_thunks.resolveForDomain(.xinput_hid, func_name) orelse
+        .xinput_hid => dinput8_thunks.resolveDirectInputThunk(func_name) orelse
+            net_input_thunks.resolveForDomain(.xinput_hid, func_name) orelse
             win32_user_io_thunks.resolveForDomain(.xinput_hid, func_name) orelse
             ucrt_sys_thunks.resolveForDomain(.xinput_hid, func_name),
     };
@@ -156,7 +158,7 @@ pub fn resolveDllOrdinal(dll_name: []const u8, ordinal: u16, fallback_stub: usiz
             else => fallback_stub,
         };
     }
-    if (dll_domain.asciiEqlIgnoreCase(stem, "comctl32")) {
+    if (dll_domain.asciiEqlIgnoreCase(stem, "comctl32") or dll_domain.asciiEqlIgnoreCase(stem, "wldap32")) {
         return fallback_stub;
     }
     return null;

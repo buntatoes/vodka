@@ -1139,6 +1139,41 @@ pub fn thunkGlobalMemoryStatusEx(ms: ?*MemoryStatusEx) callconv(win64_cc) i32 {
     return 1;
 }
 
+const MemoryStatus = extern struct {
+    dwLength: u32,
+    dwMemoryLoad: u32,
+    dwTotalPhys: usize,
+    dwAvailPhys: usize,
+    dwTotalPageFile: usize,
+    dwAvailPageFile: usize,
+    dwTotalVirtual: usize,
+    dwAvailVirtual: usize,
+};
+
+pub fn thunkGlobalMemoryStatus(ms: ?*MemoryStatus) callconv(win64_cc) void {
+    const m = ms orelse return;
+    var ex = MemoryStatusEx{
+        .dwLength = @sizeOf(MemoryStatusEx),
+        .dwMemoryLoad = 0,
+        .ullTotalPhys = 0,
+        .ullAvailPhys = 0,
+        .ullTotalPageFile = 0,
+        .ullAvailPageFile = 0,
+        .ullTotalVirtual = 0,
+        .ullAvailVirtual = 0,
+        .ullAvailExtendedVirtual = 0,
+    };
+    _ = thunkGlobalMemoryStatusEx(&ex);
+    m.dwLength = @sizeOf(MemoryStatus);
+    m.dwMemoryLoad = ex.dwMemoryLoad;
+    m.dwTotalPhys = @truncate(ex.ullTotalPhys);
+    m.dwAvailPhys = @truncate(ex.ullAvailPhys);
+    m.dwTotalPageFile = @truncate(ex.ullTotalPageFile);
+    m.dwAvailPageFile = @truncate(ex.ullAvailPageFile);
+    m.dwTotalVirtual = @truncate(ex.ullTotalVirtual);
+    m.dwAvailVirtual = @truncate(ex.ullAvailVirtual);
+}
+
 pub fn thunkGetTickCount64() callconv(win64_cc) u64 {
     return nowMsMonotonic();
 }
@@ -1332,15 +1367,46 @@ pub fn thunkGetTempPathW(cap: u32, buf: ?[*]u16) callconv(win64_cc) u32 {
     return @intCast(p.len);
 }
 
-pub fn thunkGetModuleFileNameA(_: usize, buf: ?[*]u8, cap: u32) callconv(win64_cc) u32 {
+pub fn thunkGetModuleFileNameA(h_mod: usize, buf: ?[*]u8, cap: u32) callconv(win64_cc) u32 {
     const dst = buf orelse return 0;
     if (cap == 0) return 0;
+    const loader = @import("loader.zig");
+    if (!loader.isMainExecutableHandle(h_mod)) {
+        var mod_buf: [1024]u8 = undefined;
+        if (loader.resolveModuleDosPath(h_mod, &mod_buf)) |mod_len| {
+            const copy_len = @min(mod_len, @as(usize, cap) - 1);
+            @memcpy(dst[0..copy_len], mod_buf[0..copy_len]);
+            dst[copy_len] = 0;
+            if (copy_len < mod_len) {
+                os_thunks.thunkSetLastError(122);
+                return cap;
+            }
+            if (std.c.getenv("VODKA_TRACE_API") != null) {
+                std.debug.print("vodka-api: GetModuleFileNameA(0x{x}) -> \"{s}\"\n", .{ h_mod, dst[0..copy_len] });
+            }
+            return @intCast(copy_len);
+        }
+        if (loader.hasActiveLoader()) {
+            os_thunks.thunkSetLastError(126);
+            if (std.c.getenv("VODKA_TRACE_API") != null) {
+                std.debug.print("vodka-api: GetModuleFileNameA(0x{x}) -> ERROR_MOD_NOT_FOUND\n", .{h_mod});
+            }
+            return 0;
+        }
+    }
     const wptr = crt_win32_thunks.getModuleFileNameWPtr();
     var i: usize = 0;
     while (wptr[i] != 0 and i + 1 < cap) : (i += 1) {
         dst[i] = if (wptr[i] < 128) @intCast(wptr[i]) else '?';
     }
     dst[i] = 0;
+    if (wptr[i] != 0) {
+        os_thunks.thunkSetLastError(122);
+        return cap;
+    }
+    if (std.c.getenv("VODKA_TRACE_API") != null) {
+        std.debug.print("vodka-api: GetModuleFileNameA(0x{x}) -> \"{s}\"\n", .{ h_mod, dst[0..i] });
+    }
     return @intCast(i);
 }
 
@@ -1864,6 +1930,7 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         // SystemInfo, Time, Unicode, Files, FileMapping
         .{ "GetSystemInfo", @intFromPtr(&thunkGetSystemInfo) },
         .{ "GetNativeSystemInfo", @intFromPtr(&thunkGetSystemInfo) },
+        .{ "GlobalMemoryStatus", @intFromPtr(&thunkGlobalMemoryStatus) },
         .{ "GlobalMemoryStatusEx", @intFromPtr(&thunkGlobalMemoryStatusEx) },
         .{ "GetTickCount", @intFromPtr(&thunkGetTickCount) },
         .{ "GetTickCount64", @intFromPtr(&thunkGetTickCount64) },

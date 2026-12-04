@@ -327,6 +327,10 @@ fn audioPlaybackThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 
         const written = writeAlsaFramesWithRetry(pcm, write_fn.?, g_alsa_prepare, &local_buf, fb, chunk_frames);
         updateAlsaDelayEstimateLocked(pcm, written);
+        if (audioTraceEnabled() and g_alsa_write_trace < 12) {
+            g_alsa_write_trace += 1;
+            std.debug.print("vodka-audio: PlaybackThread chunk={d} written={d} rem_ring={d} delay={d}\n", .{ chunk_frames, written, remaining_ring, g_stream.alsa_delay_frames });
+        }
         g_alsa_lock.unlock();
 
         // Wake event-driven WASAPI clients promptly when ring buffer space opens up.
@@ -430,13 +434,24 @@ const g_audio_clock_vtbl = IAudioClockVtbl{
 };
 var g_audio_clock_obj = AudioClockObj{ .lpVtbl = &g_audio_clock_vtbl };
 
+var g_alsa_write_trace: u32 = 0;
+var g_pad_trace: u32 = 0;
+
 fn rcGetBuffer(_: *anyopaque, num_frames: u32, out_data: *?[*]u8) callconv(win64_cc) i32 {
+    if (audioTraceEnabled() and g_rc_trace_count < 16) {
+        std.debug.print("vodka-audio: WASAPI GetBuffer req={d}\n", .{num_frames});
+    }
     if (num_frames > AUDIO_RING_FRAMES) return @bitCast(@as(u32, 0x88890006));
     out_data.* = @ptrCast(&g_audio_staging[0]);
     return 0;
 }
 
+var g_rc_trace_count: u32 = 0;
 fn rcReleaseBuffer(_: *anyopaque, num_frames: u32, flags: u32) callconv(win64_cc) i32 {
+    if (audioTraceEnabled() and g_rc_trace_count < 8) {
+        g_rc_trace_count += 1;
+        std.debug.print("vodka-audio: WASAPI ReleaseBuffer frames={d} flags=0x{x} total_written={d}\n", .{ num_frames, flags, g_stream.frames_written.load(.acquire) });
+    }
     const fb = g_stream.frameBytes();
     const copy_frames: usize = @min(@as(usize, num_frames), AUDIO_RING_FRAMES);
     const total_bytes = copy_frames * fb;
@@ -496,8 +511,41 @@ fn openAlsaPcm(channels: u16, sample_rate: u32, bits_per_sample: u16, is_float: 
     return null;
 }
 
-fn acInitialize(self_raw: *anyopaque, _: u32, _: u32, hns_buf_dur: i64, _: i64, fmt: ?*const WaveFormatEx, _: ?*const anyopaque) callconv(win64_cc) i32 {
+pub fn openDirectAlsaPcm(channels: u16, sample_rate: u32, bits_per_sample: u16, is_float: bool, latency_us: c_uint) ?*anyopaque {
     _ = probeAudioBackend();
+    return openAlsaPcm(channels, sample_rate, bits_per_sample, is_float, latency_us);
+}
+
+pub fn writeDirectAlsaPcm(pcm: ?*anyopaque, data: *const anyopaque, frames: usize) isize {
+    const p = pcm orelse return -1;
+    const write_fn = g_alsa_writei orelse return -1;
+    const n = write_fn(p, data, frames);
+    if (n < 0) {
+        if (g_alsa_prepare) |prep| _ = prep(p);
+        return write_fn(p, data, frames);
+    }
+    return n;
+}
+
+pub fn closeDirectAlsaPcm(pcm: ?*anyopaque) void {
+    const p = pcm orelse return;
+    if (g_alsa_close) |c| _ = c(p);
+}
+
+fn audioTraceEnabled() bool {
+    return std.c.getenv("VODKA_AUDIO_TRACE") != null;
+}
+
+fn acInitialize(self_raw: *anyopaque, share_mode: u32, stream_flags: u32, hns_buf_dur: i64, hns_periodicity: i64, fmt: ?*const WaveFormatEx, _: ?*const anyopaque) callconv(win64_cc) i32 {
+    _ = probeAudioBackend();
+    if (audioTraceEnabled()) {
+        const tag: u16 = if (fmt) |f| f.wFormatTag else 0;
+        const sr: u32 = if (fmt) |f| f.nSamplesPerSec else 48000;
+        const ch: u16 = if (fmt) |f| f.nChannels else 2;
+        const bits: u16 = if (fmt) |f| f.wBitsPerSample else 32;
+        const cb: u16 = if (fmt) |f| f.cbSize else 0;
+        std.debug.print("vodka-audio: WASAPI Initialize self={*} share={d} flags=0x{x} dur={d} per={d} tag=0x{x} sr={d} ch={d} bits={d} cb={d}\n", .{ self_raw, share_mode, stream_flags, hns_buf_dur, hns_periodicity, tag, sr, ch, bits, cb });
+    }
     if (fmt) |f| {
         g_stream.sample_rate = @max(f.nSamplesPerSec, 8000);
         g_stream.channels = @min(@max(f.nChannels, 1), 8);
@@ -534,14 +582,19 @@ fn acInitialize(self_raw: *anyopaque, _: u32, _: u32, hns_buf_dur: i64, _: i64, 
         g_stream.alsa_pcm = null;
     }
     g_stream.alsa_pcm = openAlsaPcm(g_stream.channels, g_stream.sample_rate, g_stream.bits_per_sample, g_stream.is_float, alsa_latency);
+    const opened = g_stream.alsa_pcm != null;
     g_alsa_lock.unlock();
     g_stream.owner_client = self_raw;
     g_stream.initialized = true;
+    if (audioTraceEnabled()) {
+        std.debug.print("vodka-audio: WASAPI Initialize done buf_frames={d} is_float={} alsa_open={}\n", .{ g_stream.buffer_frames, g_stream.is_float, opened });
+    }
     return 0;
 }
 
 fn acGetBufferSize(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
     out.* = @max(g_stream.buffer_frames, 480);
+    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI GetBufferSize -> {d}\n", .{out.*});
     return 0;
 }
 fn acGetStreamLatency(_: *anyopaque, out: *i64) callconv(win64_cc) i32 {
@@ -556,9 +609,20 @@ fn acGetCurrentPadding(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
     // Per WASAPI spec, GetCurrentPadding reports only unread frames previously submitted by
     // the client via ReleaseBuffer so `client_buffer_size - padding` never underflows.
     out.* = @intCast(@min(ring_queued, buf_cap));
+    if (audioTraceEnabled() and g_pad_trace < 25) {
+        g_pad_trace += 1;
+        std.debug.print("vodka-audio: WASAPI GetCurrentPadding -> {d} (w={d} r={d} cap={d} running={})\n", .{ out.*, w, r, buf_cap, g_stream.running.load(.acquire) });
+    }
     return 0;
 }
-fn acIsFormatSupported(_: *anyopaque, _: u32, _: ?*const WaveFormatEx, out_closest: ?*?*WaveFormatEx) callconv(win64_cc) i32 {
+fn acIsFormatSupported(_: *anyopaque, share_mode: u32, fmt: ?*const WaveFormatEx, out_closest: ?*?*WaveFormatEx) callconv(win64_cc) i32 {
+    if (audioTraceEnabled()) {
+        const tag: u16 = if (fmt) |f| f.wFormatTag else 0;
+        const sr: u32 = if (fmt) |f| f.nSamplesPerSec else 0;
+        const ch: u16 = if (fmt) |f| f.nChannels else 0;
+        const bits: u16 = if (fmt) |f| f.wBitsPerSample else 0;
+        std.debug.print("vodka-audio: WASAPI IsFormatSupported share={d} tag=0x{x} sr={d} ch={d} bits={d} out_closest={*}\n", .{ share_mode, tag, sr, ch, bits, out_closest });
+    }
     if (out_closest) |p| p.* = null;
     return 0;
 }
@@ -578,6 +642,7 @@ fn acGetDevicePeriod(_: *anyopaque, def_p: ?*i64, min_p: ?*i64) callconv(win64_c
     return 0;
 }
 fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
+    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Start ev=0x{x}\n", .{g_stream.event_handle});
     g_stream.stopping.store(false, .release);
     g_stream.running.store(true, .release);
     if (!g_stream.writer_started) {
@@ -598,6 +663,7 @@ fn acStart(_: *anyopaque) callconv(win64_cc) i32 {
     return 0;
 }
 fn acStop(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Stop self={*} owner={?}\n", .{ self_raw, g_stream.owner_client });
     if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
         g_stream.running.store(false, .release);
         g_stream.stopping.store(true, .release);
@@ -606,6 +672,7 @@ fn acStop(self_raw: *anyopaque) callconv(win64_cc) i32 {
     return 0;
 }
 fn acReset(self_raw: *anyopaque) callconv(win64_cc) i32 {
+    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Reset self={*} owner={?}\n", .{ self_raw, g_stream.owner_client });
     if (g_stream.owner_client == null or g_stream.owner_client == self_raw) {
         g_stream.running.store(false, .release);
         g_stream.stopping.store(true, .release);
@@ -623,6 +690,7 @@ fn acReset(self_raw: *anyopaque) callconv(win64_cc) i32 {
     return 0;
 }
 fn acSetEventHandle(_: *anyopaque, h: usize) callconv(win64_cc) i32 {
+    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI SetEventHandle h=0x{x}\n", .{h});
     g_stream.event_handle = h;
     return 0;
 }
@@ -677,6 +745,8 @@ const IID_IAudioSessionControl = ComGuid{ .d1 = 0xf4b1a599, .d2 = 0x7266, .d3 = 
 const IID_IAudioSessionControl2 = ComGuid{ .d1 = 0xbfb7ff88, .d2 = 0x7239, .d3 = 0x4fc9, .d4 = .{ 0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d } };
 const IID_IAudioSessionManager = ComGuid{ .d1 = 0xbfa971f1, .d2 = 0x4d5e, .d3 = 0x40bb, .d4 = .{ 0x93, 0x5e, 0x96, 0x70, 0x39, 0xbf, 0xbe, 0xe4 } };
 const IID_IAudioSessionManager2 = ComGuid{ .d1 = 0x77aa99a0, .d2 = 0x1bd6, .d3 = 0x484f, .d4 = .{ 0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f } };
+const IID_IMMDevice = ComGuid{ .d1 = 0xd666063f, .d2 = 0x1587, .d3 = 0x4e43, .d4 = .{ 0x81, 0xf1, 0xb9, 0x48, 0xe8, 0x07, 0x36, 0x3f } };
+const IID_IMMEndpoint = ComGuid{ .d1 = 0x1be09788, .d2 = 0x6894, .d3 = 0x4089, .d4 = .{ 0x85, 0x86, 0x9a, 0x2a, 0x6c, 0x26, 0x5a, 0xc5 } };
 
 // ISimpleAudioVolume COM object
 const ISimpleAudioVolumeVtbl = extern struct {
@@ -884,6 +954,9 @@ var g_session_mgr_obj = AudioSessionManagerObj{ .lpVtbl = &g_session_mgr_vtbl };
 fn acGetService(_: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
     if (riid_raw) |raw| {
         const riid: *const ComGuid = @ptrCast(@alignCast(raw));
+        if (audioTraceEnabled()) {
+            std.debug.print("vodka-audio: WASAPI GetService riid={x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}\n", .{ riid.d1, riid.d2, riid.d3, riid.d4[0], riid.d4[1] });
+        }
         if (guidEql(riid, IID_IAudioRenderClient)) {
             out.* = &g_render_client_obj;
             return 0;
@@ -899,6 +972,9 @@ fn acGetService(_: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) c
         if (guidEql(riid, IID_IAudioSessionControl) or guidEql(riid, IID_IAudioSessionControl2)) {
             out.* = &g_session_ctrl_obj;
             return 0;
+        }
+        if (audioTraceEnabled()) {
+            std.debug.print("vodka-audio: WASAPI GetService E_NOINTERFACE riid={x:0>8}-{x:0>4}-{x:0>4}\n", .{ riid.d1, riid.d2, riid.d3 });
         }
         out.* = null;
         return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
@@ -1033,6 +1109,9 @@ fn devActivate(_: *anyopaque, riid_raw: ?*const anyopaque, _: u32, _: ?*anyopaqu
     _ = probeAudioBackend();
     if (riid_raw) |raw| {
         const riid: *const ComGuid = @ptrCast(@alignCast(raw));
+        if (audioTraceEnabled()) {
+            std.debug.print("vodka-audio: MMDevice Activate riid={x:0>8}-{x:0>4}-{x:0>4}\n", .{ riid.d1, riid.d2, riid.d3 });
+        }
         if (guidEql(riid, IID_IAudioSessionManager) or guidEql(riid, IID_IAudioSessionManager2)) {
             out.* = &g_session_mgr_obj;
             return 0;
@@ -1044,6 +1123,9 @@ fn devActivate(_: *anyopaque, riid_raw: ?*const anyopaque, _: u32, _: ?*anyopaqu
         if (guidEql(riid, IID_ISimpleAudioVolume)) {
             out.* = &g_simple_vol_obj;
             return 0;
+        }
+        if (audioTraceEnabled()) {
+            std.debug.print("vodka-audio: MMDevice Activate E_NOINTERFACE riid={x:0>8}-{x:0>4}-{x:0>4}\n", .{ riid.d1, riid.d2, riid.d3 });
         }
         out.* = null;
         return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
@@ -1063,8 +1145,44 @@ fn devGetState(_: *anyopaque, out: *u32) callconv(win64_cc) i32 {
     out.* = 1; // DEVICE_STATE_ACTIVE
     return 0;
 }
+const IMMEndpointVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, ?*const anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win64_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win64_cc) u32,
+    GetDataFlow: *const fn (*anyopaque, *u32) callconv(win64_cc) i32,
+};
+fn epGetDataFlow(_: *anyopaque, out_flow: *u32) callconv(win64_cc) i32 {
+    out_flow.* = 0; // eRender
+    return 0;
+}
+fn mmdevQueryInterface(self_raw: *anyopaque, riid_raw: ?*const anyopaque, out: *?*anyopaque) callconv(win64_cc) i32 {
+    if (riid_raw) |raw| {
+        const riid: *const ComGuid = @ptrCast(@alignCast(raw));
+        if (guidEql(riid, IID_IMMEndpoint)) {
+            out.* = &g_mmendpoint_obj;
+            return 0;
+        }
+        if (guidEql(riid, IID_IUnknown) or guidEql(riid, IID_IMMDevice)) {
+            out.* = &g_mmdevice_obj;
+            return 0;
+        }
+        out.* = null;
+        return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+    }
+    out.* = self_raw;
+    return 0;
+}
+const g_mmendpoint_vtbl = IMMEndpointVtbl{
+    .QueryInterface = &mmdevQueryInterface,
+    .AddRef = &comAddRef,
+    .Release = &comRelease,
+    .GetDataFlow = &epGetDataFlow,
+};
+const MMEndpointObj = extern struct { lpVtbl: *const IMMEndpointVtbl };
+var g_mmendpoint_obj = MMEndpointObj{ .lpVtbl = &g_mmendpoint_vtbl };
+
 const g_mmdevice_vtbl = IMMDeviceVtbl{
-    .QueryInterface = &comQI,
+    .QueryInterface = &mmdevQueryInterface,
     .AddRef = &comAddRef,
     .Release = &comRelease,
     .Activate = &devActivate,
@@ -1209,6 +1327,7 @@ fn acAddRef(self_raw: *anyopaque) callconv(win64_cc) u32 {
 }
 fn acRelease(self_raw: *anyopaque) callconv(win64_cc) u32 {
     const self: *AudioClientObj = @ptrCast(@alignCast(self_raw));
+    if (audioTraceEnabled()) std.debug.print("vodka-audio: WASAPI Release self={*} ref={d} owner={?}\n", .{ self_raw, self.ref_count, g_stream.owner_client });
     if (self.ref_count > 1) {
         self.ref_count -= 1;
         return self.ref_count;
