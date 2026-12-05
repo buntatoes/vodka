@@ -252,7 +252,7 @@ pub fn thunkReleaseSRWLockShared(lock: ?*anyopaque) callconv(win64_cc) void {
 }
 
 // Recursive Win32 CRITICAL_SECTION (40 bytes on Win64: DebugInfo(8), LockCount(4), RecursionCount(4), OwningThread(8), LockSemaphore(8), SpinCount(8))
-const WinCriticalSection = extern struct {
+pub const WinCriticalSection = extern struct {
     debug_info: usize,
     lock_count: std.atomic.Value(u32), // 0=free, 1=locked, 2=contended
     recursion_count: u32,
@@ -357,6 +357,38 @@ pub fn thunkDeleteCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) v
     c.owning_thread = 0;
     c.recursion_count = 0;
     c.lock_count.store(0, .release);
+}
+
+// Per Microsoft ntdll ABI, Rtl*CriticalSection functions return NTSTATUS (0 = STATUS_SUCCESS),
+// whereas kernel32 *CriticalSection wrappers return void.
+pub fn thunkRtlInitializeCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
+    thunkInitializeCriticalSection(cs);
+    return 0;
+}
+
+pub fn thunkRtlInitializeCriticalSectionAndSpinCount(cs: ?*WinCriticalSection, spin_count: u32) callconv(win64_cc) i32 {
+    _ = thunkInitializeCriticalSectionAndSpinCount(cs, spin_count);
+    return 0;
+}
+
+pub fn thunkRtlInitializeCriticalSectionEx(cs: ?*WinCriticalSection, spin_count: u32, flags: u32) callconv(win64_cc) i32 {
+    _ = thunkInitializeCriticalSectionEx(cs, spin_count, flags);
+    return 0;
+}
+
+pub fn thunkRtlEnterCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
+    thunkEnterCriticalSection(cs);
+    return 0;
+}
+
+pub fn thunkRtlLeaveCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
+    thunkLeaveCriticalSection(cs);
+    return 0;
+}
+
+pub fn thunkRtlDeleteCriticalSection(cs: ?*WinCriticalSection) callconv(win64_cc) i32 {
+    thunkDeleteCriticalSection(cs);
+    return 0;
 }
 
 // CONDITION_VARIABLE (8 bytes; low 32 bits store futex sequence counter)
@@ -2762,11 +2794,13 @@ pub fn resolveDeepWin32Thunk(func_name: []const u8) ?usize {
         .{ "TryEnterCriticalSection", @intFromPtr(&thunkTryEnterCriticalSection) },
         .{ "LeaveCriticalSection", @intFromPtr(&thunkLeaveCriticalSection) },
         .{ "DeleteCriticalSection", @intFromPtr(&thunkDeleteCriticalSection) },
-        .{ "RtlInitializeCriticalSection", @intFromPtr(&thunkInitializeCriticalSection) },
-        .{ "RtlEnterCriticalSection", @intFromPtr(&thunkEnterCriticalSection) },
+        .{ "RtlInitializeCriticalSection", @intFromPtr(&thunkRtlInitializeCriticalSection) },
+        .{ "RtlInitializeCriticalSectionAndSpinCount", @intFromPtr(&thunkRtlInitializeCriticalSectionAndSpinCount) },
+        .{ "RtlInitializeCriticalSectionEx", @intFromPtr(&thunkRtlInitializeCriticalSectionEx) },
+        .{ "RtlEnterCriticalSection", @intFromPtr(&thunkRtlEnterCriticalSection) },
         .{ "RtlTryEnterCriticalSection", @intFromPtr(&thunkTryEnterCriticalSection) },
-        .{ "RtlLeaveCriticalSection", @intFromPtr(&thunkLeaveCriticalSection) },
-        .{ "RtlDeleteCriticalSection", @intFromPtr(&thunkDeleteCriticalSection) },
+        .{ "RtlLeaveCriticalSection", @intFromPtr(&thunkRtlLeaveCriticalSection) },
+        .{ "RtlDeleteCriticalSection", @intFromPtr(&thunkRtlDeleteCriticalSection) },
         .{ "InitializeConditionVariable", @intFromPtr(&thunkInitializeConditionVariable) },
         .{ "SleepConditionVariableCS", @intFromPtr(&thunkSleepConditionVariableCS) },
         .{ "SleepConditionVariableSRW", @intFromPtr(&thunkSleepConditionVariableSRW) },

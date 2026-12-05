@@ -2490,3 +2490,18 @@ test "contract: WinMM waveIn microphone caps, CALLBACK_EVENT capture delivery, I
     const dev_set_a = win32_user_io_thunks.thunkSetupDiGetClassDevsA(null, null, 0, 0);
     try std.testing.expect(dev_set_a != 0 and dev_set_a != std.math.maxInt(usize));
 }
+
+test "contract: ntdll Rtl*CriticalSection thunks return NTSTATUS STATUS_SUCCESS (0)" {
+    var cs: win32_deep_thunks.WinCriticalSection = undefined;
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlInitializeCriticalSection(&cs));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlEnterCriticalSection(&cs));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlEnterCriticalSection(&cs));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlLeaveCriticalSection(&cs));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlLeaveCriticalSection(&cs));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlDeleteCriticalSection(&cs));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlInitializeCriticalSectionAndSpinCount(&cs, 4000));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlInitializeCriticalSectionEx(&cs, 4000, 0));
+    try std.testing.expectEqual(@as(i32, 0), win32_deep_thunks.thunkRtlDeleteCriticalSection(&cs));
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlLeaveCriticalSection") == @intFromPtr(&win32_deep_thunks.thunkRtlLeaveCriticalSection));
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlEnterCriticalSection") == @intFromPtr(&win32_deep_thunks.thunkRtlEnterCriticalSection));
+}
