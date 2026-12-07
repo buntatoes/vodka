@@ -2505,3 +2505,96 @@ test "contract: ntdll Rtl*CriticalSection thunks return NTSTATUS STATUS_SUCCESS 
     try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlLeaveCriticalSection") == @intFromPtr(&win32_deep_thunks.thunkRtlLeaveCriticalSection));
     try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlEnterCriticalSection") == @intFromPtr(&win32_deep_thunks.thunkRtlEnterCriticalSection));
 }
+
+test "contract: ntdll Unicode/FullPath/Ldr thunks and core DLL precedence guards" {
+    const crt_thunks = @import("crt_win32_thunks.zig");
+    const ldr_mod = @import("loader.zig");
+
+    // RtlUpcaseUnicodeChar
+    try std.testing.expectEqual(@as(u16, 'A'), crt_thunks.thunkRtlUpcaseUnicodeChar('a'));
+    try std.testing.expectEqual(@as(u16, 'Z'), crt_thunks.thunkRtlUpcaseUnicodeChar('z'));
+    try std.testing.expectEqual(@as(u16, '9'), crt_thunks.thunkRtlUpcaseUnicodeChar('9'));
+
+    // RtlEqualUnicodeString
+    const w1 = [_]u16{ 'S', 't', 'e', 'a', 'm' };
+    const w2 = [_]u16{ 's', 't', 'e', 'a', 'm' };
+    const us1 = crt_thunks.UnicodeString{ .length = w1.len * 2, .max_length = w1.len * 2, .buffer = &w1 };
+    const us2 = crt_thunks.UnicodeString{ .length = w2.len * 2, .max_length = w2.len * 2, .buffer = &w2 };
+    try std.testing.expectEqual(@as(u8, 0), crt_thunks.thunkRtlEqualUnicodeString(&us1, &us2, 0));
+    try std.testing.expectEqual(@as(u8, 1), crt_thunks.thunkRtlEqualUnicodeString(&us1, &us2, 1));
+
+    // RtlGetFullPathName_U returns byte counts per WDK spec
+    const rel_w = [_:0]u16{ 'C', ':', '\\', 'w', 'i', 'n', 'd', 'o', 'w', 's', '\\', 's', 'y', 's', 't', 'e', 'm', '3', '2', '\\', 's', 't', 'e', 'a', 'm', '.', 'e', 'x', 'e' };
+    var out_w: [64]u16 = @splat(0);
+    var file_part: ?[*]u16 = null;
+    const req_bytes = crt_thunks.thunkRtlGetFullPathNameU(&rel_w, 4, &out_w, &file_part);
+    try std.testing.expectEqual(@as(u32, 30 * 2), req_bytes);
+    const written_bytes = crt_thunks.thunkRtlGetFullPathNameU(&rel_w, out_w.len * 2, &out_w, &file_part);
+    try std.testing.expectEqual(@as(u32, 29 * 2), written_bytes);
+    try std.testing.expect(file_part != null);
+
+    // LdrGetProcedureAddress / RtlFindExportedRoutineByName parameter validation & dispatch
+    var fn_addr: usize = 0x1234;
+    const status_inv: i32 = @bitCast(@as(u32, 0xC000000D));
+    try std.testing.expectEqual(status_inv, crt_thunks.thunkLdrGetProcedureAddress(0, null, 0, &fn_addr));
+    try std.testing.expectEqual(@as(usize, 0), fn_addr);
+    try std.testing.expectEqual(@as(usize, 0), crt_thunks.thunkRtlFindExportedRoutineByName(0, "Test"));
+
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "LdrGetProcedureAddress") == @intFromPtr(&crt_thunks.thunkLdrGetProcedureAddress));
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlEqualUnicodeString") == @intFromPtr(&crt_thunks.thunkRtlEqualUnicodeString));
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlGetFullPathName_U") == @intFromPtr(&crt_thunks.thunkRtlGetFullPathNameU));
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlUpcaseUnicodeChar") == @intFromPtr(&crt_thunks.thunkRtlUpcaseUnicodeChar));
+    try std.testing.expect(dll_dispatch.resolveDllExport("ntdll.dll", "RtlFindExportedRoutineByName") == @intFromPtr(&crt_thunks.thunkRtlFindExportedRoutineByName));
+
+    // Loader core DLL and Windows system directory precedence helpers
+    try std.testing.expect(ldr_mod.ModuleLoader.isCoreKnownDll("ntdll.dll"));
+    try std.testing.expect(!ldr_mod.ModuleLoader.isCoreKnownDll("unityplayer.dll"));
+    try std.testing.expect(ldr_mod.ModuleLoader.isWindowsSystemDir("/pfx/drive_c/windows/system32"));
+    try std.testing.expect(ldr_mod.ModuleLoader.isWindowsSystemDir("/pfx/drive_c/Windows/SysWOW64/"));
+    try std.testing.expect(!ldr_mod.ModuleLoader.isWindowsSystemDir("/games/MyGame"));
+
+    var foreign_pe: [0x80]u8 = @splat(0);
+    foreign_pe[0] = 'M';
+    foreign_pe[1] = 'Z';
+    @memcpy(foreign_pe[0x40 .. 0x40 + 16], "Wine builtin DLL");
+    try std.testing.expect(ldr_mod.ModuleLoader.isForeignRuntimeBuiltinPe(&foreign_pe));
+
+    var native_pe: [0x80]u8 = @splat(0);
+    native_pe[0] = 'M';
+    native_pe[1] = 'Z';
+    @memcpy(native_pe[0x40 .. 0x40 + 16], "This program can");
+    try std.testing.expect(!ldr_mod.ModuleLoader.isForeignRuntimeBuiltinPe(&native_pe));
+}
+
+test "contract: joinArgsAlloc quotes spaced/empty/quoted Win32 arguments and kernel32 exports vodka_get_dos_file_name" {
+    const ntdll_main = @import("main.zig");
+    const crt_thunks = @import("crt_win32_thunks.zig");
+    const alloc = std.testing.allocator;
+
+    const argv_spaced = [_][*:0]const u8{
+        "c:\\windows\\system32\\steam.exe",
+        "/games/Space Title/Game.exe",
+        "-dx11",
+    };
+    const joined1 = try ntdll_main.joinArgsAlloc(alloc, &argv_spaced);
+    defer alloc.free(joined1);
+    try std.testing.expectEqualStrings(
+        "c:\\windows\\system32\\steam.exe \"/games/Space Title/Game.exe\" -dx11",
+        joined1,
+    );
+
+    const argv_edge = [_][*:0]const u8{
+        "app.exe",
+        "",
+        "C:\\Program Files\\Dir\\",
+        "say \"hi\"",
+    };
+    const joined2 = try ntdll_main.joinArgsAlloc(alloc, &argv_edge);
+    defer alloc.free(joined2);
+    try std.testing.expectEqualStrings(
+        "app.exe \"\" \"C:\\Program Files\\Dir\\\\\" \"say \\\"hi\\\"\"",
+        joined2,
+    );
+
+    try std.testing.expect(dll_dispatch.resolveDllExport("kernel32.dll", "vodka_get_dos_file_name") == @intFromPtr(&crt_thunks.thunkVodkaGetDosFileName));
+}

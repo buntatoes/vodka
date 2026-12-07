@@ -16,6 +16,7 @@ const syscall = @import("syscall.zig");
 const cpu_topology = @import("cpu_topology.zig");
 const virtual = @import("virtual.zig");
 const loader = @import("loader.zig");
+const win32_base_thunks = @import("win32_base_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -26,6 +27,7 @@ const STATUS_INVALID_PARAMETER: i32 = @bitCast(@as(u32, 0xC000000D));
 const STATUS_END_OF_FILE: i32 = @bitCast(@as(u32, 0xC0000011));
 const STATUS_NO_MEMORY: i32 = @bitCast(@as(u32, 0xC0000017));
 const STATUS_NOT_IMPLEMENTED: i32 = @bitCast(@as(u32, 0xC0000002));
+const STATUS_PROCEDURE_NOT_FOUND: i32 = @bitCast(@as(u32, 0xC000007A));
 const STATUS_NO_MORE_FILES: i32 = @bitCast(@as(u32, 0x80000006));
 const WAIT_OBJECT_0: u32 = 0x00000000;
 const WAIT_TIMEOUT: u32 = 0x00000102;
@@ -973,11 +975,18 @@ pub fn thunkRtlGetCurrentDirectoryU(buf_bytes: u32, buf: ?[*]u16) callconv(win64
     return @intCast(win_path.len * 2);
 }
 
-const UnicodeString = extern struct {
+pub const UnicodeString = extern struct {
     length: u16,
     max_length: u16,
     _pad: u32 = 0,
     buffer: ?[*]const u16,
+};
+
+pub const AnsiString = extern struct {
+    length: u16,
+    max_length: u16,
+    _pad: u32 = 0,
+    buffer: ?[*]const u8,
 };
 
 const ObjectAttributes = extern struct {
@@ -1564,6 +1573,79 @@ pub fn thunkRtlSetCurrentDirectoryU(us: ?*const UnicodeString) callconv(win64_cc
     return if (chdir(posix.ptr) == 0) STATUS_SUCCESS else STATUS_NOT_IMPLEMENTED;
 }
 
+pub fn thunkRtlUpcaseUnicodeChar(ch: u16) callconv(win64_cc) u16 {
+    if (ch >= 'a' and ch <= 'z') return ch - 32;
+    if ((ch >= 0x00E0 and ch <= 0x00F6) or (ch >= 0x00F8 and ch <= 0x00FE)) return ch - 32;
+    return ch;
+}
+
+pub fn thunkRtlEqualUnicodeString(
+    s1_opt: ?*const UnicodeString,
+    s2_opt: ?*const UnicodeString,
+    case_insensitive: u8,
+) callconv(win64_cc) u8 {
+    if (s1_opt == null and s2_opt == null) return 1;
+    const s1 = s1_opt orelse return 0;
+    const s2 = s2_opt orelse return 0;
+    if (s1.length != s2.length) return 0;
+    const chars: usize = s1.length / 2;
+    if (chars == 0) return 1;
+    const b1 = s1.buffer orelse return 0;
+    const b2 = s2.buffer orelse return 0;
+    if (case_insensitive != 0) {
+        for (0..chars) |i| {
+            if (thunkRtlUpcaseUnicodeChar(b1[i]) != thunkRtlUpcaseUnicodeChar(b2[i])) return 0;
+        }
+    } else {
+        for (0..chars) |i| {
+            if (b1[i] != b2[i]) return 0;
+        }
+    }
+    return 1;
+}
+
+pub fn thunkRtlGetFullPathNameU(
+    file_name: ?[*:0]const u16,
+    buffer_length_bytes: u32,
+    buffer: ?[*]u16,
+    file_part: ?*?[*]u16,
+) callconv(win64_cc) u32 {
+    const wchars = win32_base_thunks.thunkGetFullPathNameW(file_name, buffer_length_bytes / 2, buffer, file_part);
+    return wchars * 2;
+}
+
+pub fn thunkLdrGetProcedureAddress(
+    module_handle: usize,
+    func_name_opt: ?*const AnsiString,
+    ordinal: u32,
+    out_addr: ?*usize,
+) callconv(win64_cc) i32 {
+    const dst = out_addr orelse return STATUS_INVALID_PARAMETER;
+    dst.* = 0;
+    if (module_handle == 0) return STATUS_INVALID_PARAMETER;
+    if (func_name_opt) |fn_str| {
+        if (fn_str.buffer) |buf| {
+            if (fn_str.length > 0) {
+                const resolved = loader.lookupExportByName(module_handle, buf[0..fn_str.length]) orelse return STATUS_PROCEDURE_NOT_FOUND;
+                dst.* = resolved;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    if (ordinal != 0) {
+        const resolved = loader.lookupExportByOrdinal(module_handle, @truncate(ordinal)) orelse return STATUS_PROCEDURE_NOT_FOUND;
+        dst.* = resolved;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+pub fn thunkRtlFindExportedRoutineByName(dll_base: usize, routine_name: ?[*:0]const u8) callconv(win64_cc) usize {
+    if (dll_base == 0) return 0;
+    const name_ptr = routine_name orelse return 0;
+    return loader.lookupExportByName(dll_base, std.mem.span(name_ptr)) orelse 0;
+}
+
 pub fn thunkNtStatusOk() callconv(win64_cc) i32 {
     return STATUS_SUCCESS;
 }
@@ -1639,6 +1721,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "MsiConfigureProductExW", @intFromPtr(&thunkMsiConfigureProductExW) },
                 .{ "QueryPerformanceCounter", @intFromPtr(&thunkQueryPerformanceCounter) },
                 .{ "QueryPerformanceFrequency", @intFromPtr(&thunkQueryPerformanceFrequency) },
+                .{ "vodka_get_dos_file_name", @intFromPtr(&thunkVodkaGetDosFileName) },
             };
             inline for (map) |entry| {
                 if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
@@ -1714,6 +1797,11 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "RtlGetSystemTimePrecise", @intFromPtr(&thunkRtlGetSystemTimePrecise) },
         .{ "RtlGetCurrentDirectory_U", @intFromPtr(&thunkRtlGetCurrentDirectoryU) },
         .{ "RtlSetCurrentDirectory_U", @intFromPtr(&thunkRtlSetCurrentDirectoryU) },
+        .{ "RtlUpcaseUnicodeChar", @intFromPtr(&thunkRtlUpcaseUnicodeChar) },
+        .{ "RtlEqualUnicodeString", @intFromPtr(&thunkRtlEqualUnicodeString) },
+        .{ "RtlGetFullPathName_U", @intFromPtr(&thunkRtlGetFullPathNameU) },
+        .{ "RtlFindExportedRoutineByName", @intFromPtr(&thunkRtlFindExportedRoutineByName) },
+        .{ "LdrGetProcedureAddress", @intFromPtr(&thunkLdrGetProcedureAddress) },
         .{ "RtlAllocateHeap", @intFromPtr(&thunkRtlAllocateHeap) },
         .{ "RtlFreeHeap", @intFromPtr(&thunkRtlFreeHeap) },
         .{ "RtlQueryPerformanceCounter", @intFromPtr(&thunkRtlQueryPerformanceCounter) },

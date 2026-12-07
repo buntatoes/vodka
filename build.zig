@@ -144,19 +144,13 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(install_exe);
 
-    // 5. vodka-proto — Protocol compiler: server/protocol.def parser & Zig generator
-    const proto_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/server/protocol.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = (optimize != .debug),
-    });
-    const proto_exe = b.addExecutable(.{
-        .name = "vodka-proto",
-        .root_module = proto_mod,
-    });
-    b.installArtifact(proto_exe);
+    // 5. vodka-proto — Native H protocol compiler: server/protocol.def parser & Zig generator
+    const proto_cmd = b.addSystemCommand(&.{ "hlc", "-O2", "--cpu", "x86-64-v2" });
+    proto_cmd.addFileArg(b.path("vodka/src/server/protocol.hln"));
+    proto_cmd.addFileInput(b.path("vodka/src/server/protocol_core.hln"));
+    proto_cmd.addArg("-o");
+    const proto_bin = proto_cmd.addOutputFileArg("vodka-proto");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(proto_bin, "vodka-proto").step);
 
     // 6. vodkaserver — Native Zig NT kernel daemon
     const server_mod = b.createModule(.{
@@ -173,12 +167,17 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(server_exe);
 
     // Shared host Vulkan ICD & Wayland WSI vendor quirks module (AMD RADV, NVIDIA RTX 2000+, Intel Arc/Xe)
+    // Core logic emitted on the fly from H (.hln) via `hlc --no-gc --freestanding --emit-zig`.
+    const vk_vendor_quirks_h_mod = addHZigModule(b, "vk_vendor_quirks_h", "vodka/src/vk_vendor_quirks.hln", host_target, optimize);
+    const dll_domain_h_mod = addHZigModule(b, "dll_domain_h", "vodka/src/ntdll/dll_domain.hln", host_target, optimize);
+
     const vk_vendor_quirks_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/vk_vendor_quirks.zig"),
         .target = host_target,
         .optimize = optimize,
         .pic = true,
     });
+    vk_vendor_quirks_mod.addImport("vk_vendor_quirks_h", vk_vendor_quirks_h_mod);
 
     // 7. vodka-wayland — Pure-Zig Wayland display driver & compositor engine
     const wayland_mod = b.createModule(.{
@@ -222,6 +221,7 @@ pub fn build(b: *std.Build) void {
         .strip = (optimize != .debug),
     });
     ntdll_so_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    ntdll_so_mod.addImport("dll_domain_h", dll_domain_h_mod);
     const ntdll_so = b.addLibrary(.{
         .name = "vodka_ntdll",
         .linkage = .dynamic,
@@ -280,6 +280,7 @@ pub fn build(b: *std.Build) void {
         .strip = (optimize != .debug),
     });
     pe_cli_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    pe_cli_mod.addImport("dll_domain_h", dll_domain_h_mod);
     const pe_cli_exe = b.addExecutable(.{
         .name = "vodka-pe",
         .root_module = pe_cli_mod,
@@ -726,13 +727,10 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = install_test_mod })).step);
 
-    const proto_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/server/protocol.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = proto_test_mod })).step);
+    const proto_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    proto_test_cmd.addFileArg(b.path("vodka/src/server/protocol_test.hln"));
+    proto_test_cmd.addFileInput(b.path("vodka/src/server/protocol_core.hln"));
+    test_step.dependOn(&proto_test_cmd.step);
 
     const server_test_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/server/main.zig"),
@@ -769,6 +767,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     ntdll_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    ntdll_test_mod.addImport("dll_domain_h", dll_domain_h_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = ntdll_test_mod,
         .use_llvm = true,
@@ -993,4 +992,23 @@ fn addVodkaPreloader(
         exe.pie = true;
     }
     return exe;
+}
+
+fn addHZigModule(
+    b: *std.Build,
+    name: []const u8,
+    h_src: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const cmd = b.addSystemCommand(&.{ "hlc", "--no-gc", "--freestanding", "--emit-zig" });
+    cmd.addFileArg(b.path(h_src));
+    cmd.addArg("-o");
+    const gen_zig = cmd.addOutputFileArg(b.fmt("{s}.zig", .{name}));
+    return b.createModule(.{
+        .root_source_file = gen_zig,
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    });
 }

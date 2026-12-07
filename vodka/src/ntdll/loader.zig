@@ -450,6 +450,16 @@ fn thunkGetModuleHandleW(name_ptr: ?[*:0]const u16) callconv(win64_cc) usize {
     return res;
 }
 
+pub fn lookupExportByName(module_base: usize, name: []const u8) ?usize {
+    const ldr = g_active_loader orelse return null;
+    return ldr.getProcAddress(module_base, name);
+}
+
+pub fn lookupExportByOrdinal(module_base: usize, ordinal: u16) ?usize {
+    const ldr = g_active_loader orelse return null;
+    return ldr.getProcAddressByOrdinal(module_base, ordinal);
+}
+
 fn thunkGetProcAddress(module_base: usize, proc_ptr: ?[*:0]const u8) callconv(win64_cc) usize {
     const ldr = g_active_loader orelse return 0;
     const p = proc_ptr orelse return 0;
@@ -1204,22 +1214,60 @@ pub const ModuleLoader = struct {
         return null;
     }
 
-    fn locateDllWithPath(self: *const ModuleLoader, dll_name: []const u8) ?LocatedDll {
-        if (isDllDisabledByOverride(dll_name)) return null;
+pub fn isCoreKnownDll(lower_name: []const u8) bool {
+    return std.mem.eql(u8, lower_name, "ntdll.dll") or std.mem.eql(u8, lower_name, "ntdll");
+}
 
-        if (std.mem.indexOfAny(u8, dll_name, "\\/:") != null) {
-            if (path_mod.win32ToPosixAlloc(self.allocator, dll_name, null)) |posix_p| {
-                if (readFileIfExists(self.allocator, posix_p)) |bytes| return .{ .bytes = bytes, .posix_path = posix_p };
-                self.allocator.free(posix_p);
-            } else |_| {}
-            if (readFileIfExists(self.allocator, dll_name)) |bytes| {
-                if (self.allocator.dupe(u8, dll_name) catch null) |dup_p| {
-                    return .{ .bytes = bytes, .posix_path = dup_p };
+pub fn isWindowsSystemDir(dir: []const u8) bool {
+    var end = dir.len;
+    while (end > 0 and (dir[end - 1] == '/' or dir[end - 1] == '\\')) : (end -= 1) {}
+    const trimmed = dir[0..end];
+    const suffixes = [_][]const u8{
+        "/windows/system32",
+        "/windows/syswow64",
+        "\\windows\\system32",
+        "\\windows\\syswow64",
+    };
+    for (suffixes) |suf| {
+        if (trimmed.len >= suf.len and std.ascii.eqlIgnoreCase(trimmed[trimmed.len - suf.len ..], suf)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn isForeignRuntimeBuiltinPe(bytes: []const u8) bool {
+    if (bytes.len < 0x40 + 16) return false;
+    const tag = bytes[0x40..@min(bytes.len, 0x40 + 24)];
+    return std.mem.startsWith(u8, tag, "Wine builtin DLL") or
+        std.mem.startsWith(u8, tag, "Wine placeholder DLL");
+}
+
+    fn tryLoadFromVodkaDllPath(self: *const ModuleLoader, base_only: []const u8, lower: []const u8) ?LocatedDll {
+        if (getenv("VODKADLLPATH")) |env_c| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(env_c), ':');
+            while (it.next()) |dir| {
+                if (std.fmt.allocPrint(self.allocator, "{s}/x86_64-windows", .{dir}) catch null) |sd| {
+                    defer self.allocator.free(sd);
+                    if (self.tryLoadFromDirWithPath(sd, base_only, lower)) |loc| return loc;
                 }
-                self.allocator.free(bytes);
-                return null;
+                if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| return loc;
             }
         }
+        return null;
+    }
+
+    fn acceptLocatedDll(self: *const ModuleLoader, lower: []const u8, loc: LocatedDll) ?LocatedDll {
+        if (isCoreKnownDll(lower) and isForeignRuntimeBuiltinPe(loc.bytes)) {
+            self.allocator.free(loc.bytes);
+            self.allocator.free(loc.posix_path);
+            return null;
+        }
+        return loc;
+    }
+
+    fn locateDllWithPath(self: *const ModuleLoader, dll_name: []const u8) ?LocatedDll {
+        if (isDllDisabledByOverride(dll_name)) return null;
 
         const base_only = if (std.mem.lastIndexOfAny(u8, dll_name, "\\/")) |sep|
             dll_name[sep + 1 ..]
@@ -1231,24 +1279,53 @@ pub const ModuleLoader = struct {
         for (0..lower_len) |i| lower_buf[i] = std.ascii.toLower(base_only[i]);
         const lower = lower_buf[0..lower_len];
 
-        if (self.search_dirs.items.len > 0) {
-            if (self.tryLoadFromDirWithPath(self.search_dirs.items[0], base_only, lower)) |loc| return loc;
-        }
-
-        if (getenv("VODKADLLPATH")) |env_c| {
-            var it = std.mem.tokenizeScalar(u8, std.mem.span(env_c), ':');
-            while (it.next()) |dir| {
-                if (std.fmt.allocPrint(self.allocator, "{s}/x86_64-windows", .{dir}) catch null) |sd| {
-                    defer self.allocator.free(sd);
-                    if (self.tryLoadFromDirWithPath(sd, base_only, lower)) |loc| return loc;
+        if (std.mem.indexOfAny(u8, dll_name, "\\/:") != null) {
+            if (path_mod.win32ToPosixAlloc(self.allocator, dll_name, null)) |posix_p| {
+                if (readFileIfExists(self.allocator, posix_p)) |bytes| {
+                    if (self.acceptLocatedDll(lower, .{ .bytes = bytes, .posix_path = posix_p })) |loc| return loc;
+                } else {
+                    self.allocator.free(posix_p);
                 }
-                if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| return loc;
+            } else |_| {}
+            if (readFileIfExists(self.allocator, dll_name)) |bytes| {
+                if (self.allocator.dupe(u8, dll_name) catch null) |dup_p| {
+                    if (self.acceptLocatedDll(lower, .{ .bytes = bytes, .posix_path = dup_p })) |loc| return loc;
+                } else {
+                    self.allocator.free(bytes);
+                    return null;
+                }
             }
         }
 
-        if (self.search_dirs.items.len > 1) {
-            for (self.search_dirs.items[1..]) |dir| {
-                if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| return loc;
+        const prefer_runtime_first = isCoreKnownDll(lower) or
+            (self.search_dirs.items.len > 0 and isWindowsSystemDir(self.search_dirs.items[0]));
+
+        if (prefer_runtime_first) {
+            if (self.tryLoadFromVodkaDllPath(base_only, lower)) |loc| {
+                if (self.acceptLocatedDll(lower, loc)) |ok| return ok;
+            }
+            for (self.search_dirs.items) |dir| {
+                if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| {
+                    if (self.acceptLocatedDll(lower, loc)) |ok| return ok;
+                }
+            }
+        } else {
+            if (self.search_dirs.items.len > 0) {
+                if (self.tryLoadFromDirWithPath(self.search_dirs.items[0], base_only, lower)) |loc| {
+                    if (self.acceptLocatedDll(lower, loc)) |ok| return ok;
+                }
+            }
+
+            if (self.tryLoadFromVodkaDllPath(base_only, lower)) |loc| {
+                if (self.acceptLocatedDll(lower, loc)) |ok| return ok;
+            }
+
+            if (self.search_dirs.items.len > 1) {
+                for (self.search_dirs.items[1..]) |dir| {
+                    if (self.tryLoadFromDirWithPath(dir, base_only, lower)) |loc| {
+                        if (self.acceptLocatedDll(lower, loc)) |ok| return ok;
+                    }
+                }
             }
         }
 
@@ -1257,7 +1334,9 @@ pub const ModuleLoader = struct {
             if (pfx.len > 0) {
                 if (std.fmt.allocPrint(self.allocator, "{s}/drive_c/windows/system32", .{pfx}) catch null) |d| {
                     defer self.allocator.free(d);
-                    if (self.tryLoadFromDirWithPath(d, base_only, lower)) |loc| return loc;
+                    if (self.tryLoadFromDirWithPath(d, base_only, lower)) |loc| {
+                        if (self.acceptLocatedDll(lower, loc)) |ok| return ok;
+                    }
                 }
             }
         }
