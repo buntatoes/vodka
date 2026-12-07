@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const os_thunks = @import("os_thunks.zig");
 const syscall = @import("syscall.zig");
+const vm_h = @import("vm_core_h");
 
 pub const KUSER_SHARED_DATA_VA: usize = 0x7FFE_0000;
 pub const KUSER_SHARED_DATA_SIZE: usize = 0x1000;
@@ -89,10 +90,8 @@ pub fn refreshTimesOnce() void {
 
     var mono: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
-        const sec: u64 = if (mono.tv_sec > 0) @intCast(mono.tv_sec) else 0;
-        const nsec: u64 = if (mono.tv_nsec > 0) @intCast(mono.tv_nsec) else 0;
-        const interrupt_100ns = BOOT_BASE_100NS + sec * 10_000_000 + (nsec / 100);
-        const tick_ms = (BOOT_BASE_100NS / 10_000) + sec * 1000 + (nsec / 1_000_000);
+        const interrupt_100ns = vm_h.F_vm_kusd_interrupt_time(mono.tv_sec, mono.tv_nsec);
+        const tick_ms = vm_h.F_vm_kusd_tick_ms(mono.tv_sec, mono.tv_nsec);
         storeKSystemTime(view, 0x008, interrupt_100ns); // InterruptTime
         storeKSystemTime(view, 0x320, tick_ms); // TickCountQuad / TickCount
         const p_unbiased: *u64 = @ptrCast(@alignCast(view + 0x340));
@@ -101,9 +100,7 @@ pub fn refreshTimesOnce() void {
 
     var real_tp: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     if (clock_gettime(CLOCK_REALTIME, &real_tp) == 0) {
-        const sec: u64 = if (real_tp.tv_sec > 0) @intCast(real_tp.tv_sec) else 0;
-        const nsec: u64 = if (real_tp.tv_nsec > 0) @intCast(real_tp.tv_nsec) else 0;
-        const sys_100ns = WIN_EPOCH_100NS + sec * 10_000_000 + (nsec / 100);
+        const sys_100ns = vm_h.F_vm_kusd_system_time(real_tp.tv_sec, real_tp.tv_nsec);
         storeKSystemTime(view, 0x014, sys_100ns); // SystemTime
     }
 }
@@ -119,40 +116,7 @@ fn tickerThreadMain(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 }
 
 fn populateStaticFields(view: []u8, active_cpus: u32) void {
-    @memset(view, 0);
-
-    // TickCountMultiplier = 1 << 24 so ((TickCountQuad * TickCountMultiplier) >> 24) == ms.
-    std.mem.writeInt(u32, view[0x004..0x008], 0x0100_0000, .little);
-
-    // ImageNumberLow (I386) / ImageNumberHigh (AMD64)
-    std.mem.writeInt(u16, view[0x02C..0x02E], 0x014C, .little);
-    std.mem.writeInt(u16, view[0x02E..0x030], 0x8664, .little);
-
-    // NtSystemRoot = L"C:\\windows" at 0x030
-    const sys_root = "C:\\windows";
-    for (sys_root, 0..) |ch, i| {
-        std.mem.writeInt(u16, view[0x030 + i * 2 ..][0..2], ch, .little);
-    }
-
-    // Windows 10 22H2 (10.0.19045) workstation metadata
-    std.mem.writeInt(u32, view[0x260..0x264], 19045, .little); // NtBuildNumber
-    std.mem.writeInt(u32, view[0x264..0x268], 1, .little); // NtProductType = NtProductWinNt
-    view[0x268] = 1; // ProductTypeIsValid = TRUE
-    std.mem.writeInt(u16, view[0x26A..0x26C], 9, .little); // PROCESSOR_ARCHITECTURE_AMD64
-    std.mem.writeInt(u32, view[0x26C..0x270], 10, .little); // NtMajorVersion
-    std.mem.writeInt(u32, view[0x270..0x274], 0, .little); // NtMinorVersion
-
-    // ProcessorFeatures[64] at 0x274..0x2B4
-    const enabled_pf = [_]usize{ 2, 3, 6, 10, 12, 13, 14, 17, 23, 28, 36, 37, 38, 39, 40 };
-    for (enabled_pf) |pf| {
-        view[0x274 + pf] = 1;
-    }
-
-    std.mem.writeInt(u32, view[0x2D8..0x2DC], 1, .little); // ActiveConsoleId
-    std.mem.writeInt(u32, view[0x2E8..0x2EC], 0x0040_0000, .little); // NumberOfPhysicalPages (16 GiB)
-    std.mem.writeInt(i64, view[0x300..0x308], syscall.TICKS_PER_SEC, .little); // QpcFrequency
-    std.mem.writeInt(u32, view[0x330..0x334], 0x4B55_5352, .little); // Cookie
-    std.mem.writeInt(u32, view[0x3C0..0x3C4], @max(active_cpus, 1), .little); // ActiveProcessorCount
+    vm_h.F_vm_kusd_populate_static(view.ptr, active_cpus);
 }
 
 /// Ensures `0x7FFE0000` is mapped as `KUSER_SHARED_DATA` and starts the 1ms ticker thread.

@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows PE32 / PE32+ (PE64) header validation, section RVA-to-file-offset
+# translation, base relocation patching (.reloc), and Export Directory
+# resolution in freestanding H (no GC, no libc).
+
+const pe_dos_magic: U16 = 0x5A4D
+const pe_signature: U32 = 0x00004550
+const pe32_magic: U16 = 0x010B
+const pe64_magic: U16 = 0x020B
+
+const pe_file_hdr_size: Usize = 20
+const pe_sec_hdr_size: Usize = 40
+const pe_export_dir_size: Usize = 40
+
+const rel_based_absolute: U32 = 0
+const rel_based_highlow: U32 = 3
+const rel_based_dir64: U32 = 10
+
+# PeStatus: 0=ok, 1=truncated, 2=invalid_dos_magic, 3=invalid_pe_signature,
+# 4=unsupported_optional_magic, 5=invalid_section_table, 6=invalid_rva.
+@[repr(C)]
+struct PeDataDirRaw
+  virtual_address: U32
+  size: U32
+end
+
+@[repr(C)]
+struct PeHeaderResult
+  status: U32
+  is_64bit: Bool
+  pad0: U8
+  machine: U16
+  subsystem: U16
+  section_count: U16
+  entry_rva: U32
+  size_of_image: U32
+  size_of_headers: U32
+  section_alignment: U32
+  file_alignment: U32
+  pad1: U32
+  image_base: U64
+  sections_offset: Usize
+end
+
+@[repr(C)]
+struct PeOffsetResult
+  status: U32
+  pad0: U32
+  offset: Usize
+end
+
+@[repr(C)]
+struct PeRelocResult
+  status: U32
+  pad0: U32
+  applied: Usize
+end
+
+# kind: 0=not_found, 1=rva, 2=forwarder
+@[repr(C)]
+struct PeExportResult
+  status: U32
+  kind: U32
+  rva: U32
+  pad0: U32
+  fwd_offset: Usize
+  fwd_len: Usize
+end
+
+def rd_u16_le(buf: Ptr[U8], off: Usize) -> U16
+  b0: U32 = buf[off + 0].to_u32
+  b1: U32 = buf[off + 1].to_u32
+  return (b0 | (b1 << 8)).to_u16
+end
+
+def rd_u32_le(buf: Ptr[U8], off: Usize) -> U32
+  b0: U32 = buf[off + 0].to_u32
+  b1: U32 = buf[off + 1].to_u32
+  b2: U32 = buf[off + 2].to_u32
+  b3: U32 = buf[off + 3].to_u32
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+def rd_u64_le(buf: Ptr[U8], off: Usize) -> U64
+  lo: U64 = rd_u32_le(buf, off).to_u64
+  hi: U64 = rd_u32_le(buf, off + 4).to_u64
+  return lo | (hi << 32.to_u64)
+end
+
+def wr_u32_le(buf: Ptr[U8], off: Usize, val: U32) -> Void
+  buf[off + 0] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((val >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((val >> 24) & 0xFF).to_u8
+end
+
+def wr_u64_le(buf: Ptr[U8], off: Usize, val: U64) -> Void
+  wr_u32_le(buf, off, (val & 0xFFFFFFFF.to_u64).to_u32)
+  wr_u32_le(buf, off + 4, ((val >> 32.to_u64) & 0xFFFFFFFF.to_u64).to_u32)
+end
+
+def pe_header_err(status: U32) -> PeHeaderResult
+  return PeHeaderResult.new(status, false, 0.to_u8, 0.to_u16, 0.to_u16, 0.to_u16, 0, 0, 0, 0, 0, 0, 0.to_u64, 0.to_usize)
+end
+
+def pe_parse_headers(bytes: Ptr[U8], len: Usize, out_dirs: Ptr[PeDataDirRaw]) -> PeHeaderResult
+  d_init: Usize = 0
+  while d_init < 16.to_usize
+    out_dirs[d_init] = PeDataDirRaw.new(0, 0)
+    d_init = d_init + 1
+  end
+
+  if len < 64.to_usize
+    return pe_header_err(1)
+  end
+  if rd_u16_le(bytes, 0) != pe_dos_magic
+    return pe_header_err(2)
+  end
+
+  pe_off: Usize = rd_u32_le(bytes, 0x3C).to_usize
+  if pe_off + 4 + pe_file_hdr_size > len
+    return pe_header_err(1)
+  end
+  if rd_u32_le(bytes, pe_off) != pe_signature
+    return pe_header_err(3)
+  end
+
+  fh_off: Usize = pe_off + 4
+  machine: U16 = rd_u16_le(bytes, fh_off)
+  num_sections: U16 = rd_u16_le(bytes, fh_off + 2)
+  opt_size: Usize = rd_u16_le(bytes, fh_off + 16).to_usize
+
+  opt_off: Usize = fh_off + pe_file_hdr_size
+  if opt_off + opt_size > len
+    return pe_header_err(1)
+  end
+  if opt_off + 2 > len
+    return pe_header_err(1)
+  end
+
+  opt_magic: U16 = rd_u16_le(bytes, opt_off)
+  is_64: Bool = false
+  if opt_magic == pe64_magic
+    is_64 = true
+  elsif opt_magic != pe32_magic
+    return pe_header_err(4)
+  end
+
+  dd_count_off: Usize = opt_off + 92
+  if is_64
+    dd_count_off = opt_off + 108
+  end
+  if dd_count_off + 4 > len
+    return pe_header_err(1)
+  end
+
+  entry_rva: U32 = rd_u32_le(bytes, opt_off + 16)
+  image_base: U64 = 0.to_u64
+  if is_64
+    image_base = rd_u64_le(bytes, opt_off + 24)
+  else
+    image_base = rd_u32_le(bytes, opt_off + 28).to_u64
+  end
+  section_align: U32 = rd_u32_le(bytes, opt_off + 32)
+  file_align: U32 = rd_u32_le(bytes, opt_off + 36)
+  size_of_image: U32 = rd_u32_le(bytes, opt_off + 56)
+  size_of_headers: U32 = rd_u32_le(bytes, opt_off + 60)
+  subsystem: U16 = rd_u16_le(bytes, opt_off + 68)
+
+  dd_table_off: Usize = dd_count_off + 4
+  num_rva: Usize = rd_u32_le(bytes, dd_count_off).to_usize
+  to_read: Usize = num_rva
+  if to_read > 16.to_usize
+    to_read = 16.to_usize
+  end
+  i: Usize = 0
+  while i < to_read
+    off: Usize = dd_table_off + i * 8
+    if off + 8 <= opt_off + opt_size
+      va: U32 = rd_u32_le(bytes, off)
+      sz: U32 = rd_u32_le(bytes, off + 4)
+      out_dirs[i] = PeDataDirRaw.new(va, sz)
+    end
+    i = i + 1
+  end
+
+  sections_offset: Usize = opt_off + opt_size
+  if sections_offset + num_sections.to_usize * pe_sec_hdr_size > len
+    return pe_header_err(5)
+  end
+
+  return PeHeaderResult.new(
+    0,
+    is_64,
+    0.to_u8,
+    machine,
+    subsystem,
+    num_sections,
+    entry_rva,
+    size_of_image,
+    size_of_headers,
+    section_align,
+    file_align,
+    0,
+    image_base,
+    sections_offset
+  )
+end
+
+def pe_rva_to_file_offset(
+  bytes: Ptr[U8],
+  len: Usize,
+  size_of_headers: U32,
+  section_count: U16,
+  sections_offset: Usize,
+  rva: U32
+) -> PeOffsetResult
+  if rva < size_of_headers
+    return PeOffsetResult.new(0, 0, rva.to_usize)
+  end
+  i: Usize = 0
+  sec_n: Usize = section_count.to_usize
+  while i < sec_n
+    sec_off: Usize = sections_offset + i * pe_sec_hdr_size
+    if sec_off + pe_sec_hdr_size > len
+      return PeOffsetResult.new(5, 0, 0)
+    end
+    vsize: U32 = rd_u32_le(bytes, sec_off + 8)
+    vaddr: U32 = rd_u32_le(bytes, sec_off + 12)
+    raw_size: U32 = rd_u32_le(bytes, sec_off + 16)
+    raw_ptr: U32 = rd_u32_le(bytes, sec_off + 20)
+    span: U32 = vsize
+    if raw_size > span
+      span = raw_size
+    end
+    if rva >= vaddr and rva < vaddr + span
+      delta: U32 = rva - vaddr
+      if delta >= raw_size
+        return PeOffsetResult.new(6, 0, 0)
+      end
+      file_off: Usize = raw_ptr.to_usize + delta.to_usize
+      if file_off >= len
+        return PeOffsetResult.new(6, 0, 0)
+      end
+      return PeOffsetResult.new(0, 0, file_off)
+    end
+    i = i + 1
+  end
+  return PeOffsetResult.new(6, 0, 0)
+end
+
+def pe_apply_base_relocations(
+  mapped: Ptr[U8],
+  mapped_len: Usize,
+  reloc_rva: U32,
+  reloc_size: U32,
+  image_base: U64,
+  actual_base: U64
+) -> PeRelocResult
+  if reloc_rva == 0 or reloc_size == 0
+    return PeRelocResult.new(0, 0, 0)
+  end
+  delta: U64 = actual_base - image_base
+  if delta == 0.to_u64
+    return PeRelocResult.new(0, 0, 0)
+  end
+
+  off: Usize = reloc_rva.to_usize
+  end_off: Usize = off + reloc_size.to_usize
+  if end_off > mapped_len
+    return PeRelocResult.new(1, 0, 0)
+  end
+
+  applied: Usize = 0
+  while off + 8 <= end_off
+    page_rva: U32 = rd_u32_le(mapped, off)
+    block_size: U32 = rd_u32_le(mapped, off + 4)
+    if block_size < 8 or off + block_size.to_usize > end_off
+      return PeRelocResult.new(0, 0, applied)
+    end
+    count: Usize = ((block_size - 8) / 2).to_usize
+    i: Usize = 0
+    while i < count
+      entry: U16 = rd_u16_le(mapped, off + 8 + i * 2)
+      rel_type: U32 = (entry.to_u32 >> 12) & 0xF
+      page_off: Usize = (entry.to_u32 & 0x0FFF).to_usize
+      target_rva: Usize = page_rva.to_usize + page_off
+      if rel_type == rel_based_dir64
+        if target_rva + 8 > mapped_len
+          return PeRelocResult.new(6, 0, applied)
+        end
+        old_val: U64 = rd_u64_le(mapped, target_rva)
+        wr_u64_le(mapped, target_rva, old_val + delta)
+        applied = applied + 1
+      elsif rel_type == rel_based_highlow
+        if target_rva + 4 > mapped_len
+          return PeRelocResult.new(6, 0, applied)
+        end
+        old32: U32 = rd_u32_le(mapped, target_rva)
+        delta32: U32 = (delta & 0xFFFFFFFF.to_u64).to_u32
+        wr_u32_le(mapped, target_rva, old32 + delta32)
+        applied = applied + 1
+      end
+      i = i + 1
+    end
+    off = off + block_size.to_usize
+  end
+  return PeRelocResult.new(0, 0, applied)
+end
+
+def bytes_eq_slice(mapped: Ptr[U8], off: Usize, mlen: Usize, sym: Ptr[U8], sym_len: Usize) -> Bool
+  if mlen != sym_len
+    return false
+  end
+  i: Usize = 0
+  while i < mlen
+    if mapped[off + i] != sym[i]
+      return false
+    end
+    i = i + 1
+  end
+  return true
+end
+
+def pe_resolve_export(
+  mapped: Ptr[U8],
+  mapped_len: Usize,
+  exp_rva: U32,
+  exp_size: U32,
+  sym_name: Ptr[U8],
+  sym_len: Usize
+) -> PeExportResult
+  if exp_rva == 0 or exp_size.to_usize < pe_export_dir_size
+    return PeExportResult.new(0, 0, 0, 0, 0, 0)
+  end
+  exp_off: Usize = exp_rva.to_usize
+  if exp_off + pe_export_dir_size > mapped_len
+    return PeExportResult.new(1, 0, 0, 0, 0, 0)
+  end
+
+  num_names: Usize = rd_u32_le(mapped, exp_off + 24).to_usize
+  addr_funcs: Usize = rd_u32_le(mapped, exp_off + 28).to_usize
+  addr_names: Usize = rd_u32_le(mapped, exp_off + 32).to_usize
+  addr_ords: Usize = rd_u32_le(mapped, exp_off + 36).to_usize
+
+  i: Usize = 0
+  while i < num_names
+    name_rva_off: Usize = addr_names + i * 4
+    if name_rva_off + 4 > mapped_len
+      return PeExportResult.new(1, 0, 0, 0, 0, 0)
+    end
+    name_rva: Usize = rd_u32_le(mapped, name_rva_off).to_usize
+    if name_rva < mapped_len
+      end_pos: Usize = name_rva
+      while end_pos < mapped_len and mapped[end_pos] != 0.to_u8
+        end_pos = end_pos + 1
+      end
+      if bytes_eq_slice(mapped, name_rva, end_pos - name_rva, sym_name, sym_len)
+        ord_off: Usize = addr_ords + i * 2
+        if ord_off + 2 > mapped_len
+          return PeExportResult.new(1, 0, 0, 0, 0, 0)
+        end
+        ord_idx: Usize = rd_u16_le(mapped, ord_off).to_usize
+        func_off: Usize = addr_funcs + ord_idx * 4
+        if func_off + 4 > mapped_len
+          return PeExportResult.new(1, 0, 0, 0, 0, 0)
+        end
+        func_rva: U32 = rd_u32_le(mapped, func_off)
+        if func_rva >= exp_rva and func_rva < exp_rva + exp_size and func_rva.to_usize < mapped_len
+          fwd_end: Usize = func_rva.to_usize
+          while fwd_end < mapped_len and mapped[fwd_end] != 0.to_u8
+            fwd_end = fwd_end + 1
+          end
+          return PeExportResult.new(0, 2, 0, 0, func_rva.to_usize, fwd_end - func_rva.to_usize)
+        end
+        return PeExportResult.new(0, 1, func_rva, 0, 0, 0)
+      end
+    end
+    i = i + 1
+  end
+  return PeExportResult.new(0, 0, 0, 0, 0, 0)
+end

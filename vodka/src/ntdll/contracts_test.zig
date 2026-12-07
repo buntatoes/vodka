@@ -38,6 +38,11 @@ const audio_thunks = @import("audio_thunks.zig");
 const u32_types = @import("user32/types.zig");
 const game_fixes = @import("game_fixes.zig");
 const games_reg = @import("games/registry.zig");
+const pe_mod = @import("pe.zig");
+const virtual_mod = @import("virtual.zig");
+const pe_h = @import("pe_core_h");
+const vm_h = @import("vm_core_h");
+const path_h = @import("path_core_h");
 
 const WS_VISIBLE: u32 = 0x10000000;
 const WS_POPUP: u32 = 0x80000000;
@@ -2597,4 +2602,59 @@ test "contract: joinArgsAlloc quotes spaced/empty/quoted Win32 arguments and ker
     );
 
     try std.testing.expect(dll_dispatch.resolveDllExport("kernel32.dll", "vodka_get_dos_file_name") == @intFromPtr(&crt_thunks.thunkVodkaGetDosFileName));
+}
+
+test "contract: freestanding H core modules parity across PE, VM/KUSER_SHARED_DATA, and NT paths" {
+    // 1. VM protection mapping, alignment, NT clock/delay math, and KUSER_SHARED_DATA layout
+    try std.testing.expectEqual(@as(c_int, 0), try virtual_mod.winProtectToUnix(virtual_mod.PAGE_NOACCESS));
+    try std.testing.expectEqual(@as(c_int, 0), try virtual_mod.winProtectToUnix(virtual_mod.PAGE_READWRITE | virtual_mod.PAGE_GUARD));
+    try std.testing.expectEqual(@as(c_int, 3), try virtual_mod.winProtectToUnix(virtual_mod.PAGE_READWRITE));
+    try std.testing.expectEqual(@as(c_int, 7), try virtual_mod.winProtectToUnix(virtual_mod.PAGE_EXECUTE_READWRITE));
+    try std.testing.expectError(error.InvalidPageProtection, virtual_mod.winProtectToUnix(0xFF));
+    try std.testing.expectEqual(@as(usize, 65536), virtual_mod.alignUp(1, 65536));
+    try std.testing.expectEqual(@as(usize, 65536), virtual_mod.alignDown(65537, 65536));
+
+    const delay = vm_h.F_vm_nt_delay_to_timespec(-15_000_000);
+    try std.testing.expect(delay.should_sleep);
+    try std.testing.expectEqual(@as(i64, 1), delay.tv_sec);
+    try std.testing.expectEqual(@as(i64, 500_000_000), delay.tv_nsec);
+    try std.testing.expect(!vm_h.F_vm_nt_delay_to_timespec(0).should_sleep);
+
+    var kusd: [4096]u8 = undefined;
+    vm_h.F_vm_kusd_populate_static(&kusd, 8);
+    try std.testing.expectEqual(@as(u32, 0x0100_0000), std.mem.readInt(u32, kusd[0x004..0x008], .little));
+    try std.testing.expectEqual(@as(u32, 19045), std.mem.readInt(u32, kusd[0x260..0x264], .little));
+    try std.testing.expectEqual(@as(u32, 10), std.mem.readInt(u32, kusd[0x26C..0x270], .little));
+    try std.testing.expectEqual(@as(u32, 0x4B55_5352), std.mem.readInt(u32, kusd[0x330..0x334], .little));
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, kusd[0x3C0..0x3C4], .little));
+
+    // 2. Win32 / NT path prefix stripping, slash normalization, and UTF-16 surrogate decoding
+    const nt_path = "\\??\\D:\\Games\\Bin\\app.exe";
+    const parsed_p = path_h.F_path_parse_win32_prefix(@constCast(nt_path.ptr), nt_path.len);
+    try std.testing.expect(parsed_p.has_drive);
+    try std.testing.expectEqual(@as(u8, 'd'), parsed_p.drive_lower);
+    try std.testing.expectEqualStrings("Games\\Bin\\app.exe", nt_path[parsed_p.rest_offset..]);
+
+    var norm_buf: [17]u8 = undefined;
+    const sub_p = nt_path[parsed_p.rest_offset..];
+    path_h.F_path_normalize_to_posix(&norm_buf, @constCast(sub_p.ptr), sub_p.len);
+    try std.testing.expectEqualStrings("Games/Bin/app.exe", &norm_buf);
+
+    const surr = [_]u16{ 0xD83D, 0xDE00, 0 }; // U+1F600
+    const step = path_h.F_path_decode_utf16_step(@constCast(&surr), 0);
+    try std.testing.expectEqual(@as(u32, 0x1F600), step.codepoint);
+    try std.testing.expectEqual(@as(usize, 2), step.units_consumed);
+
+    // 3. PE header validation errors + downward (negative delta) DIR64 relocation wrap check
+    const bad_dos: [64]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidDosMagic, pe_mod.parsePeHeaders(&bad_dos));
+    var reloc_img: [0x200]u8 = @splat(0);
+    std.mem.writeInt(u64, reloc_img[0x010..0x018], 0x180001234, .little);
+    std.mem.writeInt(u32, reloc_img[0x100..0x104], 0x0, .little);
+    std.mem.writeInt(u32, reloc_img[0x104..0x108], 12, .little);
+    std.mem.writeInt(u16, reloc_img[0x108..0x10A], (@as(u16, pe_mod.IMAGE_REL_BASED_DIR64) << 12) | 0x010, .little);
+    const rel_res = pe_h.F_pe_apply_base_relocations(&reloc_img, reloc_img.len, 0x100, 12, 0x180000000, 0x140000000);
+    try std.testing.expectEqual(@as(u32, 0), rel_res.status);
+    try std.testing.expectEqual(@as(usize, 1), rel_res.applied);
+    try std.testing.expectEqual(@as(u64, 0x140001234), std.mem.readInt(u64, reloc_img[0x010..0x018], .little));
 }

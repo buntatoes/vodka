@@ -6,6 +6,7 @@
 // modifier tracking, dead-key accent composition, and repeat-rate state.
 
 const std = @import("std");
+const xkb_h = @import("xkb_core_h");
 
 // Extended Win32 Virtual-Key codes (full US QWERTY + numpad + OEM + modifiers)
 pub const VK_BACK: u16 = 0x08;
@@ -101,50 +102,12 @@ pub const DeadKey = enum(u8) {
     tilde = 5, // ~
 
     pub fn spacingChar(self: DeadKey) u16 {
-        return switch (self) {
-            .none => 0,
-            .acute => '\'',
-            .grave => '`',
-            .circumflex => '^',
-            .diaeresis => '"',
-            .tilde => '~',
-        };
+        return xkb_h.F_xkb_dead_key_spacing_char(@intFromEnum(self));
     }
 
     pub fn combine(self: DeadKey, base: u16) ?u16 {
-        return switch (self) {
-            .none => null,
-            .acute => switch (base) {
-                'a' => 0x00E1, 'e' => 0x00E9, 'i' => 0x00ED, 'o' => 0x00F3, 'u' => 0x00FA, 'y' => 0x00FD,
-                'A' => 0x00C1, 'E' => 0x00C9, 'I' => 0x00CD, 'O' => 0x00D3, 'U' => 0x00DA, 'Y' => 0x00DD,
-                ' ' => '\'',
-                else => null,
-            },
-            .grave => switch (base) {
-                'a' => 0x00E0, 'e' => 0x00E8, 'i' => 0x00EC, 'o' => 0x00F2, 'u' => 0x00F9,
-                'A' => 0x00C0, 'E' => 0x00C8, 'I' => 0x00CC, 'O' => 0x00D2, 'U' => 0x00D9,
-                ' ' => '`',
-                else => null,
-            },
-            .circumflex => switch (base) {
-                'a' => 0x00E2, 'e' => 0x00EA, 'i' => 0x00EE, 'o' => 0x00F4, 'u' => 0x00FB,
-                'A' => 0x00C2, 'E' => 0x00CA, 'I' => 0x00CE, 'O' => 0x00D4, 'U' => 0x00DB,
-                ' ' => '^',
-                else => null,
-            },
-            .diaeresis => switch (base) {
-                'a' => 0x00E4, 'e' => 0x00EB, 'i' => 0x00EF, 'o' => 0x00F6, 'u' => 0x00FC, 'y' => 0x00FF,
-                'A' => 0x00C4, 'E' => 0x00CB, 'I' => 0x00CF, 'O' => 0x00D6, 'U' => 0x00DC,
-                ' ' => '"',
-                else => null,
-            },
-            .tilde => switch (base) {
-                'a' => 0x00E3, 'n' => 0x00F1, 'o' => 0x00F5,
-                'A' => 0x00C3, 'N' => 0x00D1, 'O' => 0x00D5,
-                ' ' => '~',
-                else => null,
-            },
-        };
+        const res = xkb_h.F_xkb_dead_key_combine(@intFromEnum(self), base);
+        return if (res == 0) null else res;
     }
 };
 
@@ -165,8 +128,7 @@ pub const RepeatState = struct {
     next_repeat_ms: u64 = 0,
 
     pub fn intervalMs(self: RepeatState) u64 {
-        if (self.rate_hz == 0) return 0;
-        return @max(1, 1000 / self.rate_hz);
+        return xkb_h.F_xkb_repeat_interval_ms(self.rate_hz);
     }
 
     pub fn onKeyDown(self: *RepeatState, evdev: u32, now_ms: u64) void {
@@ -194,104 +156,8 @@ pub const RepeatState = struct {
 
 /// Map a Linux evdev keycode to Win32 Virtual-Key code (full US QWERTY + numpad + nav + OEM).
 pub fn evdevToVirtualKey(evdev: u32, num_lock: bool) struct { vkey: u16, extended: bool } {
-    return switch (evdev) {
-        1 => .{ .vkey = VK_ESCAPE, .extended = false },
-        2 => .{ .vkey = '1', .extended = false },
-        3 => .{ .vkey = '2', .extended = false },
-        4 => .{ .vkey = '3', .extended = false },
-        5 => .{ .vkey = '4', .extended = false },
-        6 => .{ .vkey = '5', .extended = false },
-        7 => .{ .vkey = '6', .extended = false },
-        8 => .{ .vkey = '7', .extended = false },
-        9 => .{ .vkey = '8', .extended = false },
-        10 => .{ .vkey = '9', .extended = false },
-        11 => .{ .vkey = '0', .extended = false },
-        12 => .{ .vkey = VK_OEM_MINUS, .extended = false },
-        13 => .{ .vkey = VK_OEM_PLUS, .extended = false },
-        14 => .{ .vkey = VK_BACK, .extended = false },
-        15 => .{ .vkey = VK_TAB, .extended = false },
-        16 => .{ .vkey = 'Q', .extended = false },
-        17 => .{ .vkey = 'W', .extended = false },
-        18 => .{ .vkey = 'E', .extended = false },
-        19 => .{ .vkey = 'R', .extended = false },
-        20 => .{ .vkey = 'T', .extended = false },
-        21 => .{ .vkey = 'Y', .extended = false },
-        22 => .{ .vkey = 'U', .extended = false },
-        23 => .{ .vkey = 'I', .extended = false },
-        24 => .{ .vkey = 'O', .extended = false },
-        25 => .{ .vkey = 'P', .extended = false },
-        26 => .{ .vkey = VK_OEM_4, .extended = false },
-        27 => .{ .vkey = VK_OEM_6, .extended = false },
-        28 => .{ .vkey = VK_RETURN, .extended = false },
-        29 => .{ .vkey = VK_LCONTROL, .extended = false },
-        30 => .{ .vkey = 'A', .extended = false },
-        31 => .{ .vkey = 'S', .extended = false },
-        32 => .{ .vkey = 'D', .extended = false },
-        33 => .{ .vkey = 'F', .extended = false },
-        34 => .{ .vkey = 'G', .extended = false },
-        35 => .{ .vkey = 'H', .extended = false },
-        36 => .{ .vkey = 'J', .extended = false },
-        37 => .{ .vkey = 'K', .extended = false },
-        38 => .{ .vkey = 'L', .extended = false },
-        39 => .{ .vkey = VK_OEM_1, .extended = false },
-        40 => .{ .vkey = VK_OEM_7, .extended = false },
-        41 => .{ .vkey = VK_OEM_3, .extended = false },
-        42 => .{ .vkey = VK_LSHIFT, .extended = false },
-        43 => .{ .vkey = VK_OEM_5, .extended = false },
-        44 => .{ .vkey = 'Z', .extended = false },
-        45 => .{ .vkey = 'X', .extended = false },
-        46 => .{ .vkey = 'C', .extended = false },
-        47 => .{ .vkey = 'V', .extended = false },
-        48 => .{ .vkey = 'B', .extended = false },
-        49 => .{ .vkey = 'N', .extended = false },
-        50 => .{ .vkey = 'M', .extended = false },
-        51 => .{ .vkey = VK_OEM_COMMA, .extended = false },
-        52 => .{ .vkey = VK_OEM_PERIOD, .extended = false },
-        53 => .{ .vkey = VK_OEM_2, .extended = false },
-        54 => .{ .vkey = VK_RSHIFT, .extended = false },
-        55 => .{ .vkey = VK_MULTIPLY, .extended = false },
-        56 => .{ .vkey = VK_LMENU, .extended = false },
-        57 => .{ .vkey = VK_SPACE, .extended = false },
-        58 => .{ .vkey = VK_CAPITAL, .extended = false },
-        59...68 => .{ .vkey = @intCast(0x70 + (evdev - 59)), .extended = false }, // F1..F10
-        69 => .{ .vkey = VK_NUMLOCK, .extended = true },
-        70 => .{ .vkey = VK_SCROLL, .extended = false },
-        71 => .{ .vkey = if (num_lock) VK_NUMPAD7 else VK_HOME, .extended = false },
-        72 => .{ .vkey = if (num_lock) VK_NUMPAD8 else VK_UP, .extended = false },
-        73 => .{ .vkey = if (num_lock) VK_NUMPAD9 else VK_PRIOR, .extended = false },
-        74 => .{ .vkey = VK_SUBTRACT, .extended = false },
-        75 => .{ .vkey = if (num_lock) VK_NUMPAD4 else VK_LEFT, .extended = false },
-        76 => .{ .vkey = if (num_lock) VK_NUMPAD5 else 0x0C, .extended = false }, // VK_CLEAR
-        77 => .{ .vkey = if (num_lock) VK_NUMPAD6 else VK_RIGHT, .extended = false },
-        78 => .{ .vkey = VK_ADD, .extended = false },
-        79 => .{ .vkey = if (num_lock) VK_NUMPAD1 else VK_END, .extended = false },
-        80 => .{ .vkey = if (num_lock) VK_NUMPAD2 else VK_DOWN, .extended = false },
-        81 => .{ .vkey = if (num_lock) VK_NUMPAD3 else VK_NEXT, .extended = false },
-        82 => .{ .vkey = if (num_lock) VK_NUMPAD0 else VK_INSERT, .extended = false },
-        83 => .{ .vkey = if (num_lock) VK_DECIMAL else VK_DELETE, .extended = false },
-        87 => .{ .vkey = 0x7A, .extended = false }, // F11
-        88 => .{ .vkey = 0x7B, .extended = false }, // F12
-        96 => .{ .vkey = VK_RETURN, .extended = true }, // KP_ENTER
-        97 => .{ .vkey = VK_RCONTROL, .extended = true },
-        98 => .{ .vkey = VK_DIVIDE, .extended = true },
-        99 => .{ .vkey = VK_SNAPSHOT, .extended = true },
-        100 => .{ .vkey = VK_RMENU, .extended = true },
-        102 => .{ .vkey = VK_HOME, .extended = true },
-        103 => .{ .vkey = VK_UP, .extended = true },
-        104 => .{ .vkey = VK_PRIOR, .extended = true },
-        105 => .{ .vkey = VK_LEFT, .extended = true },
-        106 => .{ .vkey = VK_RIGHT, .extended = true },
-        107 => .{ .vkey = VK_END, .extended = true },
-        108 => .{ .vkey = VK_DOWN, .extended = true },
-        109 => .{ .vkey = VK_NEXT, .extended = true },
-        110 => .{ .vkey = VK_INSERT, .extended = true },
-        111 => .{ .vkey = VK_DELETE, .extended = true },
-        119 => .{ .vkey = VK_PAUSE, .extended = false },
-        125 => .{ .vkey = VK_LWIN, .extended = true },
-        126 => .{ .vkey = VK_RWIN, .extended = true },
-        127 => .{ .vkey = VK_APPS, .extended = true },
-        else => .{ .vkey = 0, .extended = false },
-    };
+    const r = xkb_h.F_xkb_evdev_to_vkey(evdev, num_lock);
+    return .{ .vkey = r.vkey, .extended = r.extended };
 }
 
 pub const KeyboardTranslator = struct {
@@ -310,43 +176,8 @@ pub const KeyboardTranslator = struct {
     }
 
     fn baseCharForVk(vk: u16, mods: Modifiers) ?u16 {
-        const shifted = mods.shift();
-        if (vk >= 'A' and vk <= 'Z') {
-            if (mods.ctrl() and !mods.alt()) {
-                return vk - 'A' + 1; // Ctrl+A..Z -> 0x01..0x1A
-            }
-            const upper = shifted != mods.caps_lock;
-            return if (upper) vk else vk + ('a' - 'A');
-        }
-        if (vk >= '0' and vk <= '9') {
-            if (!shifted) return vk;
-            const shift_digits = ")!@#$%^&*(";
-            return shift_digits[vk - '0'];
-        }
-        return switch (vk) {
-            VK_SPACE => ' ',
-            VK_TAB => '\t',
-            VK_RETURN => '\r',
-            VK_BACK => 0x08,
-            VK_OEM_MINUS => if (shifted) '_' else '-',
-            VK_OEM_PLUS => if (shifted) '+' else '=',
-            VK_OEM_4 => if (shifted) '{' else '[',
-            VK_OEM_6 => if (shifted) '}' else ']',
-            VK_OEM_5 => if (shifted) '|' else '\\',
-            VK_OEM_1 => if (shifted) ':' else ';',
-            VK_OEM_7 => if (shifted) '"' else '\'',
-            VK_OEM_3 => if (shifted) '~' else '`',
-            VK_OEM_COMMA => if (shifted) '<' else ',',
-            VK_OEM_PERIOD => if (shifted) '>' else '.',
-            VK_OEM_2 => if (shifted) '?' else '/',
-            VK_NUMPAD0...VK_NUMPAD9 => '0' + (vk - VK_NUMPAD0),
-            VK_MULTIPLY => '*',
-            VK_ADD => '+',
-            VK_SUBTRACT => '-',
-            VK_DECIMAL => '.',
-            VK_DIVIDE => '/',
-            else => null,
-        };
+        const ch = xkb_h.F_xkb_base_char_for_vk(vk, mods.shift(), mods.ctrl(), mods.alt(), mods.caps_lock);
+        return if (ch == 0) null else ch;
     }
 
     pub fn processKey(self: *KeyboardTranslator, evdev: u32, pressed: bool, now_ms: u64) KeyTranslation {
@@ -422,10 +253,7 @@ pub const KeyboardTranslator = struct {
     }
 
     fn isModifierEvdev(evdev: u32) bool {
-        return switch (evdev) {
-            29, 42, 54, 56, 58, 69, 70, 97, 100, 125, 126 => true,
-            else => false,
-        };
+        return xkb_h.F_xkb_is_modifier_evdev(evdev);
     }
 };
 

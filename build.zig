@@ -152,6 +152,16 @@ pub fn build(b: *std.Build) void {
     const proto_bin = proto_cmd.addOutputFileArg("vodka-proto");
     b.getInstallStep().dependOn(&b.addInstallBinFile(proto_bin, "vodka-proto").step);
 
+    // Shared host Vulkan ICD & Wayland WSI vendor quirks + core freestanding H modules
+    // Core logic emitted on the fly from H (.hln) via `hlc --no-gc --freestanding --emit-zig`.
+    const vk_vendor_quirks_h_mod = addHZigModule(b, "vk_vendor_quirks_h", "vodka/src/vk_vendor_quirks.hln", host_target, optimize);
+    const dll_domain_h_mod = addHZigModule(b, "dll_domain_h", "vodka/src/ntdll/dll_domain.hln", host_target, optimize);
+    const pe_core_h_mod = addHZigModule(b, "pe_core_h", "vodka/src/ntdll/pe_core.hln", host_target, optimize);
+    const vm_core_h_mod = addHZigModule(b, "vm_core_h", "vodka/src/ntdll/vm_core.hln", host_target, optimize);
+    const path_core_h_mod = addHZigModule(b, "path_core_h", "vodka/src/ntdll/path_core.hln", host_target, optimize);
+    const xkb_core_h_mod = addHZigModule(b, "xkb_core_h", "vodka/src/wayland/xkb_core.hln", host_target, optimize);
+    const server_core_h_mod = addHZigModule(b, "server_core_h", "vodka/src/server/server_core.hln", host_target, optimize);
+
     // 6. vodkaserver — Native Zig NT kernel daemon
     const server_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/server/main.zig"),
@@ -160,16 +170,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .strip = (optimize != .debug),
     });
+    server_mod.addImport("server_core_h", server_core_h_mod);
     const server_exe = b.addExecutable(.{
         .name = "vodkaserver",
         .root_module = server_mod,
     });
     b.installArtifact(server_exe);
-
-    // Shared host Vulkan ICD & Wayland WSI vendor quirks module (AMD RADV, NVIDIA RTX 2000+, Intel Arc/Xe)
-    // Core logic emitted on the fly from H (.hln) via `hlc --no-gc --freestanding --emit-zig`.
-    const vk_vendor_quirks_h_mod = addHZigModule(b, "vk_vendor_quirks_h", "vodka/src/vk_vendor_quirks.hln", host_target, optimize);
-    const dll_domain_h_mod = addHZigModule(b, "dll_domain_h", "vodka/src/ntdll/dll_domain.hln", host_target, optimize);
 
     const vk_vendor_quirks_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/vk_vendor_quirks.zig"),
@@ -188,6 +194,7 @@ pub fn build(b: *std.Build) void {
         .strip = (optimize != .debug),
     });
     wayland_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    wayland_mod.addImport("xkb_core_h", xkb_core_h_mod);
     const wayland_exe = b.addExecutable(.{
         .name = "vodka-wayland",
         .root_module = wayland_mod,
@@ -204,6 +211,7 @@ pub fn build(b: *std.Build) void {
         .strip = (optimize != .debug),
     });
     wayland_so_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    wayland_so_mod.addImport("xkb_core_h", xkb_core_h_mod);
     const wayland_so = b.addLibrary(.{
         .name = "vodkawayland",
         .linkage = .dynamic,
@@ -222,6 +230,9 @@ pub fn build(b: *std.Build) void {
     });
     ntdll_so_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     ntdll_so_mod.addImport("dll_domain_h", dll_domain_h_mod);
+    ntdll_so_mod.addImport("pe_core_h", pe_core_h_mod);
+    ntdll_so_mod.addImport("vm_core_h", vm_core_h_mod);
+    ntdll_so_mod.addImport("path_core_h", path_core_h_mod);
     const ntdll_so = b.addLibrary(.{
         .name = "vodka_ntdll",
         .linkage = .dynamic,
@@ -281,6 +292,9 @@ pub fn build(b: *std.Build) void {
     });
     pe_cli_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     pe_cli_mod.addImport("dll_domain_h", dll_domain_h_mod);
+    pe_cli_mod.addImport("pe_core_h", pe_core_h_mod);
+    pe_cli_mod.addImport("vm_core_h", vm_core_h_mod);
+    pe_cli_mod.addImport("path_core_h", path_core_h_mod);
     const pe_cli_exe = b.addExecutable(.{
         .name = "vodka-pe",
         .root_module = pe_cli_mod,
@@ -738,6 +752,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    server_test_mod.addImport("server_core_h", server_core_h_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_test_mod })).step);
 
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = vk_vendor_quirks_mod })).step);
@@ -749,6 +764,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     wayland_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    wayland_test_mod.addImport("xkb_core_h", xkb_core_h_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wayland_test_mod })).step);
 
     const wayland_unixlib_test_mod = b.createModule(.{
@@ -758,6 +774,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     wayland_unixlib_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
+    wayland_unixlib_test_mod.addImport("xkb_core_h", xkb_core_h_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wayland_unixlib_test_mod })).step);
 
     const ntdll_test_mod = b.createModule(.{
@@ -768,6 +785,9 @@ pub fn build(b: *std.Build) void {
     });
     ntdll_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
     ntdll_test_mod.addImport("dll_domain_h", dll_domain_h_mod);
+    ntdll_test_mod.addImport("pe_core_h", pe_core_h_mod);
+    ntdll_test_mod.addImport("vm_core_h", vm_core_h_mod);
+    ntdll_test_mod.addImport("path_core_h", path_core_h_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = ntdll_test_mod,
         .use_llvm = true,
@@ -882,6 +902,12 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
+        if (std.mem.startsWith(u8, src, "vodka/src/server/")) {
+            mod.addImport("server_core_h", server_core_h_mod);
+        }
+        if (std.mem.startsWith(u8, src, "vodka/src/wayland/")) {
+            mod.addImport("xkb_core_h", xkb_core_h_mod);
+        }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 }

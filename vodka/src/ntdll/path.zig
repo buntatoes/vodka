@@ -7,6 +7,7 @@
 // components case-insensitively on Linux filesystems, and decodes UTF-16LE Win32 paths.
 
 const std = @import("std");
+const path_h = @import("path_core_h");
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
@@ -31,12 +32,9 @@ pub fn utf16ZToUtf8Alloc(allocator: std.mem.Allocator, wstr: [*:0]const u16) ![]
 
     var i: usize = 0;
     while (wstr[i] != 0) {
-        var cp: u21 = wstr[i];
-        i += 1;
-        if (cp >= 0xD800 and cp <= 0xDBFF and wstr[i] >= 0xDC00 and wstr[i] <= 0xDFFF) {
-            cp = 0x10000 + (((cp - 0xD800) << 10) | (wstr[i] - 0xDC00));
-            i += 1;
-        }
+        const step = path_h.F_path_decode_utf16_step(@constCast(wstr), i);
+        i += step.units_consumed;
+        const cp: u21 = @intCast(@min(step.codepoint, 0x10FFFF));
         var buf: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(cp, &buf) catch 1;
         try out.appendSlice(allocator, buf[0..len]);
@@ -175,38 +173,29 @@ fn resolveCaseInsensitiveUnderRootAlloc(
 
 /// Convert a Win32 path (e.g. `C:\Windows\foo.txt` or `Z:\tmp\bar.txt`) to a NUL-terminated POSIX path.
 pub fn win32ToPosixAlloc(allocator: std.mem.Allocator, win_path: []const u8, prefix_override: ?[]const u8) ![:0]u8 {
-    var s = win_path;
-    if (std.mem.startsWith(u8, s, "\\\\?\\") or std.mem.startsWith(u8, s, "\\??\\")) {
-        s = s[4..];
-    }
+    const wp: [*c]u8 = if (win_path.len == 0) null else @constCast(win_path.ptr);
+    const parsed = path_h.F_path_parse_win32_prefix(wp, win_path.len);
+    const rest = win_path[parsed.rest_offset..];
 
-    if (s.len >= 2 and s[1] == ':') {
-        const drive = std.ascii.toLower(s[0]);
-        var rest = s[2..];
-        while (rest.len > 0 and (rest[0] == '\\' or rest[0] == '/')) rest = rest[1..];
-
-        var norm_rest = try allocator.alloc(u8, rest.len);
+    if (parsed.has_drive) {
+        const norm_rest = try allocator.alloc(u8, rest.len);
         defer allocator.free(norm_rest);
-        for (rest, 0..) |ch, idx| {
-            norm_rest[idx] = if (ch == '\\') '/' else ch;
-        }
+        if (rest.len > 0) path_h.F_path_normalize_to_posix(norm_rest.ptr, @constCast(rest.ptr), rest.len);
 
-        if (drive == 'z') {
+        if (parsed.drive_lower == 'z') {
             return try resolveCaseInsensitiveUnderRootAlloc(allocator, "", norm_rest);
         }
 
         const raw_pfx = prefix_override orelse getPrefixDir();
         const pfx = std.mem.trimEnd(u8, raw_pfx, "/");
-        const drive_root = try std.fmt.allocPrint(allocator, "{s}/drive_{c}", .{ pfx, drive });
+        const drive_root = try std.fmt.allocPrint(allocator, "{s}/drive_{c}", .{ pfx, parsed.drive_lower });
         defer allocator.free(drive_root);
         return try resolveCaseInsensitiveUnderRootAlloc(allocator, drive_root, norm_rest);
     }
 
-    var norm = try allocator.alloc(u8, s.len);
+    const norm = try allocator.alloc(u8, rest.len);
     defer allocator.free(norm);
-    for (s, 0..) |ch, idx| {
-        norm[idx] = if (ch == '\\') '/' else ch;
-    }
+    if (rest.len > 0) path_h.F_path_normalize_to_posix(norm.ptr, @constCast(rest.ptr), rest.len);
     if (norm.len > 0 and norm[0] == '/') {
         return try resolveCaseInsensitiveUnderRootAlloc(allocator, "", norm[1..]);
     }

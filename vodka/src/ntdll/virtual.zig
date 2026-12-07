@@ -6,6 +6,7 @@
 // Ope Ope no Mi: ROOM — carving out clean 64 KiB aligned virtual memory regions.
 
 const std = @import("std");
+const vm_h = @import("vm_core_h");
 
 pub const PAGE_SIZE: usize = 4096;
 pub const ALLOC_GRANULARITY: usize = 65536;
@@ -47,24 +48,17 @@ extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 
 pub fn winProtectToUnix(protect: u32) !c_int {
-    if ((protect & PAGE_GUARD) != 0) return PROT_NONE;
-    return switch (protect & 0xff) {
-        PAGE_NOACCESS => PROT_NONE,
-        PAGE_READONLY => PROT_READ,
-        PAGE_READWRITE, PAGE_WRITECOPY => PROT_READ | PROT_WRITE,
-        PAGE_EXECUTE => PROT_EXEC,
-        PAGE_EXECUTE_READ => PROT_READ | PROT_EXEC,
-        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY => PROT_READ | PROT_WRITE | PROT_EXEC,
-        else => error.InvalidPageProtection,
-    };
+    const prot = vm_h.F_vm_win_protect_to_unix(protect);
+    if (prot < 0) return error.InvalidPageProtection;
+    return @intCast(prot);
 }
 
 pub inline fn alignUp(val: usize, alignment: usize) usize {
-    return (val + alignment - 1) & ~(alignment - 1);
+    return vm_h.F_vm_align_up(val, alignment);
 }
 
 pub inline fn alignDown(val: usize, alignment: usize) usize {
-    return val & ~(alignment - 1);
+    return vm_h.F_vm_align_down(val, alignment);
 }
 
 pub const MemoryRegion = struct {

@@ -4,6 +4,7 @@
 // Vodka NT status codes and 100-nanosecond NT timestamp clock utilities.
 
 const std = @import("std");
+const srv_h = @import("server_core_h");
 
 pub const Status = u32;
 
@@ -54,25 +55,19 @@ extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 pub fn currentNtTime() i64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     _ = clock_gettime(CLOCK_REALTIME, &ts);
-    return ts.tv_sec * TICKS_PER_SEC + @divTrunc(ts.tv_nsec, 100) + TICKS_1601_TO_1970;
+    return srv_h.F_srv_nt_current_time(ts.tv_sec, ts.tv_nsec);
 }
 
 /// Monotonic server clock in 100ns NT ticks.
 pub fn monotonicTicks() i64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     _ = clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * TICKS_PER_SEC + @divTrunc(ts.tv_nsec, 100);
+    return srv_h.F_srv_nt_monotonic_ticks(ts.tv_sec, ts.tv_nsec);
 }
 
 /// Convert a relative (negative) or absolute (positive) NT timeout to an absolute monotonic deadline.
 pub fn timeoutToDeadline(timeout: i64, now_mono: i64, now_wall: i64) i64 {
-    if (timeout == TIMEOUT_INFINITE) return TIMEOUT_INFINITE;
-    if (timeout <= 0) {
-        return now_mono +| (-timeout);
-    }
-    const delta = timeout - now_wall;
-    if (delta <= 0) return now_mono;
-    return now_mono +| delta;
+    return srv_h.F_srv_timeout_to_deadline(timeout, now_mono, now_wall);
 }
 
 test "NT clock and timeout conversions" {

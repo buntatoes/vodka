@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const obj_mod = @import("object.zig");
+const srv_h = @import("server_core_h");
 const Object = obj_mod.Object;
 const ObjectType = obj_mod.ObjectType;
 
@@ -27,25 +28,24 @@ pub const MAX_HANDLE_ENTRIES: usize = 0x00ffffff;
 pub const HANDLE_OBFUSCATOR: u32 = 0x544a4def;
 
 pub inline fn indexToHandle(index: usize) Handle {
-    return @intCast((index + 1) << 2);
+    return srv_h.F_srv_index_to_handle(index);
 }
 
 pub inline fn handleToIndex(handle: Handle) ?usize {
-    if (handle == 0 or (handle & 3) != 0) return null;
-    return @intCast((handle >> 2) - 1);
+    const r = srv_h.F_srv_handle_to_index(handle);
+    return if (r.valid) r.index else null;
 }
 
 pub inline fn handleLocalToGlobal(handle: Handle) Handle {
-    if (handle == 0) return 0;
-    return handle ^ HANDLE_OBFUSCATOR;
+    return srv_h.F_srv_handle_local_to_global(handle);
 }
 
 pub inline fn handleGlobalToLocal(handle: Handle) Handle {
-    return handle ^ HANDLE_OBFUSCATOR;
+    return srv_h.F_srv_handle_global_to_local(handle);
 }
 
 pub inline fn handleIsGlobal(handle: Handle) bool {
-    return (handle ^ HANDLE_OBFUSCATOR) <= (MAX_HANDLE_ENTRIES << 2);
+    return srv_h.F_srv_handle_is_global(handle);
 }
 
 pub const Entry = struct {
@@ -92,9 +92,7 @@ pub const HandleTable = struct {
             try self.entries.append(self.allocator, .{});
         }
 
-        var encoded_access = access & ~RESERVED_ALL;
-        if ((flags & HANDLE_FLAG_INHERIT) != 0) encoded_access |= RESERVED_INHERIT;
-        if ((flags & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0) encoded_access |= RESERVED_CLOSE_PROTECT;
+        const encoded_access = srv_h.F_srv_encode_handle_access(access, flags);
 
         obj.handle_count += 1;
         self.entries.items[idx] = .{
@@ -132,7 +130,7 @@ pub const HandleTable = struct {
 
     pub fn getHandleFlags(self: *const HandleTable, handle: Handle) HandleError!u32 {
         const entry = self.getEntry(handle) orelse return error.InvalidHandle;
-        return (entry.access & RESERVED_ALL) >> RESERVED_SHIFT;
+        return srv_h.F_srv_decode_handle_flags(entry.access);
     }
 
     pub fn setHandleFlags(self: *HandleTable, handle: Handle, mask: u32, flags: u32) HandleError!void {
@@ -140,9 +138,7 @@ pub const HandleTable = struct {
         if (idx >= self.entries.items.len or self.entries.items[idx].ptr == null) {
             return error.InvalidHandle;
         }
-        const shifted_mask = (mask & (HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE)) << RESERVED_SHIFT;
-        const shifted_flags = (flags & (HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE)) << RESERVED_SHIFT;
-        self.entries.items[idx].access = (self.entries.items[idx].access & ~shifted_mask) | (shifted_flags & shifted_mask);
+        self.entries.items[idx].access = srv_h.F_srv_update_handle_flags(self.entries.items[idx].access, mask, flags);
     }
 
     pub fn closeHandle(self: *HandleTable, handle: Handle) HandleError!void {
