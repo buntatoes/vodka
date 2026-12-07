@@ -1027,14 +1027,28 @@ fn addHZigModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    const cmd = b.addSystemCommand(&.{ "hlc", "--no-gc", "--freestanding", "--emit-zig" });
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--pic" });
+    switch (optimize) {
+        .Debug => cmd.addArg("-O0"),
+        .ReleaseSafe, .ReleaseSmall => cmd.addArg("-O2"),
+        .ReleaseFast => cmd.addArg("-O3"),
+    }
+    if (target.result.cpu.arch == .x86_64) {
+        cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+    }
+    cmd.addArgs(&.{ "--symbol-prefix", b.fmt("{s}__", .{name}) });
+    cmd.addArg("--emit-zig-abi");
+    const abi_zig = cmd.addOutputFileArg(b.fmt("{s}_abi.zig", .{name}));
     cmd.addFileArg(b.path(h_src));
     cmd.addArg("-o");
-    const gen_zig = cmd.addOutputFileArg(b.fmt("{s}.zig", .{name}));
-    return b.createModule(.{
-        .root_source_file = gen_zig,
+    const obj_file = cmd.addOutputFileArg(b.fmt("{s}.o", .{name}));
+
+    const mod = b.createModule(.{
+        .root_source_file = abi_zig,
         .target = target,
         .optimize = optimize,
         .pic = true,
     });
+    mod.addObjectFile(obj_file);
+    return mod;
 }
