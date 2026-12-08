@@ -1,0 +1,462 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 getminidump.exe (standalone freestanding H).
+# Windows MDMP Minidump Generator & Inspector supporting -p <pid> -o <out.dmp>
+# and -i <file.dmp>.
+
+import "win_rt"
+
+extern "win64" def k32_get_process_heap() -> Usize = "GetProcessHeap"
+extern "win64" def k32_heap_alloc(heap: Usize, flags: U32, bytes: Usize) -> Ptr[U8]? = "HeapAlloc"
+extern "win64" def k32_heap_free(heap: Usize, flags: U32, ptr: Ptr[U8]?) -> I32 = "HeapFree"
+
+const mdmp_signature: U32 = 0x504D444D
+const mdmp_version: U32 = 0x0000A793
+
+const stream_thread_list: U32 = 3
+const stream_module_list: U32 = 4
+const stream_memory_list: U32 = 5
+const stream_exception: U32 = 6
+const stream_system_info: U32 = 7
+const stream_thread_ex_list: U32 = 8
+const stream_memory64_list: U32 = 9
+const stream_comment_a: U32 = 10
+const stream_handle_data: U32 = 12
+const stream_misc_info: U32 = 15
+
+const minidump_header_size: Usize = 32
+const minidump_directory_size: Usize = 12
+const minidump_system_info_size: Usize = 56
+const minidump_misc_info_size: Usize = 24
+
+@[nogc]
+def put_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u64_le(p: Ptr[U8], off: Usize, v: U64) -> Void
+  put_u32_le(p, off, (v & 0xFFFFFFFF).to_u32)
+  put_u32_le(p, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def get_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def get_u64_le(p: Ptr[U8], off: Usize) -> U64
+  get_u32_le(p, off).to_u64 | (get_u32_le(p, off + 4).to_u64 << 32)
+end
+
+@[nogc]
+def eprint_hex(val: U64) -> Void
+  buf = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  if v == 0
+    pos -= 1
+    buf[pos] = 48
+  else
+    while v > 0
+      pos -= 1
+      d = (v & 0xF).to_u8
+      if d < 10
+        buf[pos] = 48 + d
+      else
+        buf[pos] = 87 + d
+      end
+      v = v >> 4
+    end
+  end
+  pos -= 1
+  buf[pos] = 120
+  pos -= 1
+  buf[pos] = 48
+  write_handle_raw(k32_get_std_handle(c_std_error_handle()), &buf[pos], 32 - pos)
+end
+
+@[nogc]
+def stream_type_name(st: U32) -> Ptr[U8]
+  if st == stream_thread_list
+    return "ThreadListStream"
+  elsif st == stream_module_list
+    return "ModuleListStream"
+  elsif st == stream_memory_list
+    return "MemoryListStream"
+  elsif st == stream_exception
+    return "ExceptionStream"
+  elsif st == stream_system_info
+    return "SystemInfoStream"
+  elsif st == stream_thread_ex_list
+    return "ThreadExListStream"
+  elsif st == stream_memory64_list
+    return "Memory64ListStream"
+  elsif st == stream_comment_a
+    return "CommentStreamA"
+  elsif st == stream_handle_data
+    return "HandleDataStream"
+  elsif st == stream_misc_info
+    return "MiscInfoStream"
+  end
+  "OtherStream"
+end
+
+@[nogc]
+def arch_name(arch: U16) -> Ptr[U8]
+  if arch == 0
+    return "INTEL x86"
+  elsif arch == 5
+    return "ARM"
+  elsif arch == 6
+    return "IA64"
+  elsif arch == 9
+    return "AMD64 (x86_64)"
+  elsif arch == 12
+    return "ARM64"
+  end
+  "Unknown"
+end
+
+@[nogc]
+def write_minidump(pid: U32, out_path: ByteView) -> U32
+  stream_count: U32 = 2
+  dir_rva: U32 = 32
+  sysinfo_rva: U32 = 56
+  misc_rva: U32 = 112
+  total_size: Usize = 136
+
+  buf = StaticArray[U8, 136].zero()
+
+  # MINIDUMP_HEADER (32 bytes)
+  put_u32_le(&buf[0], 0, mdmp_signature)
+  put_u32_le(&buf[0], 4, mdmp_version)
+  put_u32_le(&buf[0], 8, stream_count)
+  put_u32_le(&buf[0], 12, dir_rva)
+  put_u32_le(&buf[0], 16, 0)
+  put_u32_le(&buf[0], 20, 0x69290000)
+  put_u64_le(&buf[0], 24, 0)
+
+  # MINIDUMP_DIRECTORY[0] - SystemInfoStream
+  put_u32_le(&buf[0], 32, stream_system_info)
+  put_u32_le(&buf[0], 36, minidump_system_info_size.to_u32)
+  put_u32_le(&buf[0], 40, sysinfo_rva)
+
+  # MINIDUMP_DIRECTORY[1] - MiscInfoStream
+  put_u32_le(&buf[0], 44, stream_misc_info)
+  put_u32_le(&buf[0], 48, minidump_misc_info_size.to_u32)
+  put_u32_le(&buf[0], 52, misc_rva)
+
+  # MINIDUMP_SYSTEM_INFO (56 bytes at offset 56)
+  ver = k32_get_version()
+  major = ver & 0xFF
+  minor = (ver >> 8) & 0xFF
+  build = (ver >> 16) & 0xFFFF
+
+  cpu_env = StaticArray[U8, 16].zero()
+  cpu_len = k32_get_environment_variable_a("NUMBER_OF_PROCESSORS", &cpu_env[0], 15)
+  num_cpus: U8 = 4
+  if cpu_len > 0
+    v = parse_u64_bv(ByteView.new(&cpu_env[0], cpu_len.to_usize))
+    if v != nil
+      nv = v
+      if nv < 1
+        nv = 1
+      end
+      if nv > 255
+        nv = 255
+      end
+      num_cpus = nv.to_u8
+    end
+  end
+
+  s = &buf[56]
+  put_u16_le(s, 0, 9)
+  put_u16_le(s, 2, 6)
+  put_u16_le(s, 4, 0x0100)
+  s[6] = num_cpus
+  s[7] = 1
+  put_u32_le(s, 8, major)
+  put_u32_le(s, 12, minor)
+  put_u32_le(s, 16, build)
+  put_u32_le(s, 20, 2)
+  put_u32_le(s, 24, 0)
+  put_u16_le(s, 28, 0x0100)
+  put_u16_le(s, 30, 0)
+
+  vendor: Ptr[U8] = "VodkaCPUx64"
+  vi: Usize = 0
+  while vi < 11
+    s[32 + vi] = vendor[vi]
+    vi += 1
+  end
+  s[43] = 0
+  put_u32_le(s, 44, 0x00000600)
+  put_u32_le(s, 48, 0x178BFBFF)
+  put_u32_le(s, 52, 0)
+
+  # MINIDUMP_MISC_INFO (24 bytes at offset 112)
+  m = &buf[112]
+  put_u32_le(m, 0, minidump_misc_info_size.to_u32)
+  put_u32_le(m, 4, 1)
+  put_u32_le(m, 8, pid)
+  put_u32_le(m, 12, 0)
+  put_u32_le(m, 16, 0)
+  put_u32_le(m, 20, 0)
+
+  if not write_file_from(out_path, ByteView.new(&buf[0], total_size))
+    eprint_cstr("getminidump: failed to write dump file: ")
+    eprintln_bv(out_path)
+    return 1
+  end
+
+  print_cstr("Minidump written: ")
+  println_bv(out_path)
+  print_cstr("  Target PID   : ")
+  print_u64(pid.to_u64)
+  println_cstr("")
+  print_cstr("  Streams      : ")
+  print_u64(stream_count.to_u64)
+  println_cstr(" (SystemInfoStream, MiscInfoStream)")
+  print_cstr("  Total Bytes  : ")
+  print_u64(total_size.to_u64)
+  println_cstr("")
+  0
+end
+
+@[nogc]
+def inspect_minidump(path: ByteView) -> U32
+  heap = k32_get_process_heap()
+  buf = k32_heap_alloc(heap, 0, 262144)
+  if buf == nil
+    eprint_cstr("getminidump: cannot open dump file: ")
+    eprintln_bv(path)
+    return 1
+  end
+
+  nread = read_file_into(path, buf, 262144)
+  if nread < 0
+    _ = k32_heap_free(heap, 0, buf)
+    eprint_cstr("getminidump: cannot open dump file: ")
+    eprintln_bv(path)
+    return 1
+  end
+  data_len = nread.to_usize
+
+  if data_len < minidump_header_size
+    _ = k32_heap_free(heap, 0, buf)
+    eprintln_cstr("getminidump: invalid file (smaller than 32-byte MINIDUMP_HEADER)")
+    return 1
+  end
+
+  sig = get_u32_le(buf, 0)
+  if sig != mdmp_signature
+    _ = k32_heap_free(heap, 0, buf)
+    eprint_cstr("getminidump: invalid signature ")
+    eprint_hex(sig.to_u64)
+    eprintln_cstr(" (expected 0x504d444d 'MDMP')")
+    return 1
+  end
+
+  version = get_u32_le(buf, 4)
+  num_streams = get_u32_le(buf, 8)
+  dir_rva = get_u32_le(buf, 12)
+  checksum = get_u32_le(buf, 16)
+  timestamp = get_u32_le(buf, 20)
+  flags = get_u64_le(buf, 24)
+
+  dir_bytes = num_streams.to_u64 * minidump_directory_size.to_u64
+  if dir_rva.to_u64 + dir_bytes > data_len.to_u64
+    _ = k32_heap_free(heap, 0, buf)
+    eprintln_cstr("getminidump: stream directory extends past end of file")
+    return 1
+  end
+
+  print_cstr("MDMP Minidump Inspection: ")
+  println_bv(path)
+  print_cstr("  Signature   : MDMP (")
+  print_hex(sig.to_u64)
+  println_cstr(")")
+  print_cstr("  Version     : ")
+  print_hex((version & 0xFFFF).to_u64)
+  println_cstr("")
+  print_cstr("  Streams     : ")
+  print_u64(num_streams.to_u64)
+  println_cstr("")
+  print_cstr("  Dir RVA     : ")
+  print_u64(dir_rva.to_u64)
+  print_cstr("  Checksum: ")
+  print_hex(checksum.to_u64)
+  print_cstr("  Timestamp: ")
+  print_hex(timestamp.to_u64)
+  print_cstr("  Flags: ")
+  print_hex(flags)
+  println_cstr("")
+  print_cstr("  File Size   : ")
+  print_u64(data_len.to_u64)
+  println_cstr(" bytes")
+  println_cstr("")
+  println_cstr("Stream Directory:")
+
+  idx: U32 = 0
+  while idx < num_streams
+    off = dir_rva.to_usize + idx.to_usize * minidump_directory_size
+    stype = get_u32_le(buf, off)
+    dsize = get_u32_le(buf, off + 4)
+    drva = get_u32_le(buf, off + 8)
+
+    if drva.to_u64 + dsize.to_u64 > data_len.to_u64
+      _ = k32_heap_free(heap, 0, buf)
+      eprintln_cstr("getminidump: stream payload extends past end of file")
+      return 1
+    end
+
+    print_cstr("  [")
+    print_u64(idx.to_u64)
+    print_cstr("] ")
+    print_cstr(stream_type_name(stype))
+    print_cstr(" (type=")
+    print_u64(stype.to_u64)
+    print_cstr(", rva=")
+    print_u64(drva.to_u64)
+    print_cstr(", size=")
+    print_u64(dsize.to_u64)
+    println_cstr(")")
+
+    if stype == stream_system_info and dsize.to_usize >= minidump_system_info_size
+      si = &buf[drva.to_usize]
+      arch = get_u16_le(si, 0)
+      cpus = si[6]
+      maj = get_u32_le(si, 8)
+      min = get_u32_le(si, 12)
+      bld = get_u32_le(si, 16)
+      print_cstr("      Arch: ")
+      print_cstr(arch_name(arch))
+      print_cstr(", CPUs: ")
+      print_u64(cpus.to_u64)
+      print_cstr(", OS: ")
+      print_u64(maj.to_u64)
+      print_cstr(".")
+      print_u64(min.to_u64)
+      print_cstr(" Build ")
+      print_u64(bld.to_u64)
+      println_cstr("")
+    elsif stype == stream_misc_info and dsize >= 12
+      mi = &buf[drva.to_usize]
+      mflags = get_u32_le(mi, 4)
+      mpid = get_u32_le(mi, 8)
+      if (mflags & 1) != 0
+        print_cstr("      ProcessId: ")
+        print_u64(mpid.to_u64)
+        println_cstr("")
+      end
+    end
+
+    idx += 1
+  end
+
+  _ = k32_heap_free(heap, 0, buf)
+  println_cstr("Validation: OK")
+  0
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Windows Minidump Generator & Inspector (getminidump.exe)")
+  println_cstr("Usage:")
+  println_cstr("  getminidump -p <pid> -o <out.dmp>   Write binary MDMP minidump")
+  println_cstr("  getminidump -i <file.dmp>           Parse and validate an MDMP file")
+  println_cstr("  getminidump /?                      Display this help message")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  has_pid = false
+  target_pid: U32 = 0
+  has_out = false
+  out_path = bv_cstr("")
+  has_inspect = false
+  inspect_path = bv_cstr("")
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "-p") or eql_icase_cstr(arg, "/p") or eql_icase_cstr(arg, "--pid")
+      pstr = arg_iter_next(&it)
+      if pstr != nil
+        v = parse_u64_bv(pstr)
+        if v != nil
+          pv = v
+          if pv > 0xFFFFFFFF
+            pv = 0xFFFFFFFF
+          end
+          target_pid = pv.to_u32
+          has_pid = true
+        else
+          eprintln_cstr("getminidump: invalid PID value")
+          k32_exit_process(1)
+          return
+        end
+      end
+    elsif eql_icase_cstr(arg, "-o") or eql_icase_cstr(arg, "/o") or eql_icase_cstr(arg, "--out")
+      nxt = arg_iter_next(&it)
+      if nxt != nil
+        out_path = nxt
+        has_out = true
+      else
+        has_out = false
+      end
+    elsif eql_icase_cstr(arg, "-i") or eql_icase_cstr(arg, "/i") or eql_icase_cstr(arg, "--inspect")
+      nxt = arg_iter_next(&it)
+      if nxt != nil
+        inspect_path = nxt
+        has_inspect = true
+      else
+        has_inspect = false
+      end
+    end
+  end
+
+  if has_inspect
+    k32_exit_process(inspect_minidump(inspect_path))
+    return
+  end
+
+  if has_out
+    pid = k32_get_current_process_id()
+    if has_pid
+      pid = target_pid
+    end
+    k32_exit_process(write_minidump(pid, out_path))
+    return
+  end
+
+  print_usage()
+  k32_exit_process(0)
+end

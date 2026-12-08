@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Wayland display driver and compositor probe (`vodka-wayland`).
+# Speaks the Linux Wayland binary wire protocol directly over AF_UNIX sockets
+# with zero libwayland-client dependency, supporting xdg-shell,
+# wp_fractional_scale_v1, wp_viewporter, multi-monitor topology, and
+# memfd-backed wl_shm surfaces.
+
+import "wire"
+import "protocol"
+import "display"
+import "shm"
+import "clipboard"
+import "pointer_constraints"
+import "xkb"
+import "display_config"
+import "cursor"
+import "surface_pool"
+
+extern "C" def wl_c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+
+const cli_wl_ok: I32 = 0
+const cli_wl_display_id: U32 = 1
+const cli_err_send_failed: I32 = -5
+const cli_err_recv_failed: I32 = -6
+const cli_err_protocol: I32 = -7
+const cli_err_oom: I32 = -8
+const cli_registry_ev_global: U16 = 0
+const cli_registry_ev_global_remove: U16 = 1
+const cli_callback_ev_done: U16 = 0
+const cli_display_ev_error: U16 = 0
+
+def write_fd(fd: I32, s: String) -> Void
+  _ = wl_c_write(fd, s.cstr, s.len)
+end
+
+def discover_pending_append(buf: Ptr[Ptr[U8]?], len: Ptr[Usize], cap: Ptr[Usize], src: Ptr[U8], n: Usize) -> Bool
+  if n == 0
+    return true
+  end
+  needed = len.* + n
+  if needed > cap.*
+    new_cap: Usize = 8192
+    if cap.* > 0
+      new_cap = cap.* * 2
+    end
+    while new_cap < needed
+      new_cap = new_cap * 2
+    end
+    raw = wl_mem_realloc(buf.*, new_cap)
+    if raw == nil
+      return false
+    end
+    buf.* = raw
+    cap.* = new_cap
+  end
+  b_opt = buf.*
+  if b_opt == nil
+    return false
+  end
+  dst: Ptr[U8] = b_opt
+  wl_mem_copy(&dst[len.*], src, n)
+  len.* = needed
+  true
+end
+
+# Connect to the active Wayland compositor, perform a wl_display.get_registry + sync roundtrip,
+# and populate ClientState with all advertised compositor globals.
+def discover_compositor_globals(out_state: Ptr[ClientState]) -> I32
+  conn = WlConnection.new(-1)
+  rc = wl_conn_connect_default(&conn)
+  if rc != cli_wl_ok
+    return rc
+  end
+  defer wl_conn_deinit(&conn)
+
+  state = client_state_init()
+  builder = msg_builder_init()
+  defer msg_builder_deinit(&builder)
+
+  registry_id = client_state_alloc_id(&state)
+  state.registry_id = registry_id
+  sync_cb_id = client_state_alloc_id(&state)
+
+  if !encode_get_registry(&builder, registry_id) or !encode_sync(&builder, sync_cb_id)
+    client_state_deinit(&state)
+    return cli_err_oom
+  end
+  if !wl_conn_send(&conn, builder.buf, builder.len, nil, 0)
+    client_state_deinit(&state)
+    return cli_err_send_failed
+  end
+
+  recv_buf = StaticArray[U8, 8192].zero()
+  pending: Ptr[U8]? = nil
+  pending_len: Usize = 0
+  pending_cap: Usize = 0
+  defer wl_mem_free(pending)
+
+  synced = false
+  while !synced
+    n = wl_conn_recv(&conn, &recv_buf[0], 8192, false)
+    if n < 0
+      client_state_deinit(&state)
+      return cli_err_recv_failed
+    end
+    if n == 0
+      break
+    end
+    if !discover_pending_append(&pending, &pending_len, &pending_cap, &recv_buf[0], n.to_usize)
+      client_state_deinit(&state)
+      return cli_err_oom
+    end
+
+    p_opt = pending
+    if p_opt == nil
+      client_state_deinit(&state)
+      return cli_err_oom
+    end
+    p_ptr: Ptr[U8] = p_opt
+    offset: Usize = 0
+    while offset + 8 <= pending_len
+      hdr = wl_header_read(p_ptr, offset)
+      msg_size = wl_header_get_size(hdr).to_usize
+      if msg_size < 8 or offset + msg_size > pending_len
+        break
+      end
+
+      payload_ptr: Ptr[U8]? = nil
+      if msg_size > 8
+        payload_ptr = &p_ptr[offset + 8]
+      end
+      reader = msg_reader_init(payload_ptr, msg_size - 8)
+      op = wl_header_get_opcode(hdr)
+
+      if hdr.object_id == registry_id and op == cli_registry_ev_global
+        name: U32 = 0
+        version: U32 = 0
+        if !msg_reader_read_u32(&reader, &name)
+          client_state_deinit(&state)
+          return cli_err_protocol
+        end
+        iface = msg_reader_read_string(&reader)
+        if !iface.ok or !msg_reader_read_u32(&reader, &version)
+          client_state_deinit(&state)
+          return cli_err_protocol
+        end
+        if !client_state_record_global_bytes(&state, name, iface.ptr, iface.len, version)
+          client_state_deinit(&state)
+          return cli_err_oom
+        end
+      elsif hdr.object_id == registry_id and op == cli_registry_ev_global_remove
+        name: U32 = 0
+        if !msg_reader_read_u32(&reader, &name)
+          client_state_deinit(&state)
+          return cli_err_protocol
+        end
+        client_state_remove_global(&state, name)
+      elsif hdr.object_id == sync_cb_id and op == cli_callback_ev_done
+        synced = true
+      elsif hdr.object_id == cli_wl_display_id and op == cli_display_ev_error
+        client_state_deinit(&state)
+        return cli_err_protocol
+      end
+      offset = offset + msg_size
+    end
+    if offset > 0
+      rem = pending_len - offset
+      if rem > 0
+        wl_mem_move(p_ptr, &p_ptr[offset], rem)
+      end
+      pending_len = rem
+    end
+  end
+
+  out_state.* = state
+  cli_wl_ok
+end
+
+def yes_no(cond: Bool) -> String
+  if cond
+    return "yes"
+  end
+  "no"
+end
+
+def main() -> I32
+  state = client_state_init()
+  rc = discover_compositor_globals(&state)
+  if rc != cli_wl_ok
+    write_fd(2, "vodka-wayland: compositor unavailable (#{wl_err_name(rc)})\n")
+    return 1
+  end
+  defer client_state_deinit(&state)
+
+  has_comp = yes_no(client_state_find_global(&state, "wl_compositor") != nil)
+  has_xdg = yes_no(client_state_find_global(&state, "xdg_wm_base") != nil)
+  has_fs = yes_no(client_state_find_global(&state, "wp_fractional_scale_manager_v1") != nil)
+  has_vp = yes_no(client_state_find_global(&state, "wp_viewporter") != nil)
+  puts("vodka-wayland: connected (#{state.globals_len} globals; compositor=#{has_comp}, xdg_wm_base=#{has_xdg}, fractional_scale=#{has_fs}, viewporter=#{has_vp})")
+  0
+end

@@ -13,7 +13,10 @@ const os_thunks = @import("os_thunks.zig");
 const proc_thunks = @import("proc_thunks.zig");
 const reg_thunks = @import("reg_thunks.zig");
 const syscall = @import("syscall.zig");
+const cpu_topology = @import("cpu_topology.zig");
 const virtual = @import("virtual.zig");
+const loader = @import("loader.zig");
+const win32_base_thunks = @import("win32_base_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -24,6 +27,7 @@ const STATUS_INVALID_PARAMETER: i32 = @bitCast(@as(u32, 0xC000000D));
 const STATUS_END_OF_FILE: i32 = @bitCast(@as(u32, 0xC0000011));
 const STATUS_NO_MEMORY: i32 = @bitCast(@as(u32, 0xC0000017));
 const STATUS_NOT_IMPLEMENTED: i32 = @bitCast(@as(u32, 0xC0000002));
+const STATUS_PROCEDURE_NOT_FOUND: i32 = @bitCast(@as(u32, 0xC000007A));
 const STATUS_NO_MORE_FILES: i32 = @bitCast(@as(u32, 0x80000006));
 const WAIT_OBJECT_0: u32 = 0x00000000;
 const WAIT_TIMEOUT: u32 = 0x00000102;
@@ -393,9 +397,19 @@ const SemaphoreObj = struct {
     max_count: i32,
 };
 
-var g_named_events: [64]NamedEventEntry = @splat(.{});
+var g_named_events_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+var g_named_events: [256]NamedEventEntry = @splat(.{});
 var g_semaphores: [64]?*SemaphoreObj = @splat(null);
 const SEM_HANDLE_BASE: usize = 0x5000;
+
+fn lockNamedEvents() void {
+    while (g_named_events_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+fn unlockNamedEvents() void {
+    g_named_events_lock.store(0, .release);
+}
 
 pub fn thunkCreateDirectoryW(name_w: ?[*:0]const u16, _: ?*anyopaque) callconv(win64_cc) i32 {
     const w = name_w orelse return 0;
@@ -438,17 +452,44 @@ pub fn thunkSetEnvironmentVariableW(name_w: ?[*:0]const u16, val_w: ?[*:0]const 
     return if (unsetenv(name_z.ptr) == 0) 1 else 0;
 }
 
-pub fn thunkGetModuleFileNameW(_: usize, buf: ?[*]u16, n_size: u32) callconv(win64_cc) u32 {
+pub fn thunkGetModuleFileNameW(h_mod: usize, buf: ?[*]u16, n_size: u32) callconv(win64_cc) u32 {
     const dst = buf orelse return 0;
     if (n_size == 0) return 0;
+    if (!loader.isMainExecutableHandle(h_mod)) {
+        var mod_buf: [1024]u8 = undefined;
+        if (loader.resolveModuleDosPath(h_mod, &mod_buf)) |mod_len| {
+            const copy_len = @min(mod_len, @as(usize, n_size) - 1);
+            for (0..copy_len) |i| dst[i] = mod_buf[i];
+            dst[copy_len] = 0;
+            if (copy_len < mod_len) {
+                os_thunks.thunkSetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                return n_size;
+            }
+            if (std.c.getenv("VODKA_TRACE_API") != null) {
+                std.debug.print("vodka-api: GetModuleFileNameW(0x{x}) -> \"{s}\"\n", .{ h_mod, mod_buf[0..copy_len] });
+            }
+            return @intCast(copy_len);
+        }
+        if (loader.hasActiveLoader()) {
+            os_thunks.thunkSetLastError(126); // ERROR_MOD_NOT_FOUND
+            if (std.c.getenv("VODKA_TRACE_API") != null) {
+                std.debug.print("vodka-api: GetModuleFileNameW(0x{x}) -> ERROR_MOD_NOT_FOUND\n", .{h_mod});
+            }
+            return 0;
+        }
+    }
     if (g_module_path_len == 0) {
         setModuleFileName("/windows/system32/vodka.exe");
     }
     const copy_len = @min(g_module_path_len, @as(usize, n_size) - 1);
     for (0..copy_len) |i| dst[i] = g_module_path_w[i];
     dst[copy_len] = 0;
+    if (copy_len < g_module_path_len) {
+        os_thunks.thunkSetLastError(122);
+        return n_size;
+    }
     if (std.c.getenv("VODKA_TRACE_API") != null) {
-        std.debug.print("vodka-api: GetModuleFileNameW -> len={d}\n", .{copy_len});
+        std.debug.print("vodka-api: GetModuleFileNameW(0x{x}) -> main len={d}\n", .{ h_mod, copy_len });
     }
     return @intCast(copy_len);
 }
@@ -463,6 +504,8 @@ pub fn thunkCreateEventW(sec: ?*anyopaque, manual_reset: i32, init_state: i32, n
         const allocator = std.heap.c_allocator;
         if (path_mod.utf16ZToUtf8Alloc(allocator, nw)) |utf8| {
             defer allocator.free(utf8);
+            lockNamedEvents();
+            defer unlockNamedEvents();
             for (&g_named_events) |*e| {
                 if (e.in_use and e.name_len == utf8.len and std.mem.eql(u8, e.name[0..e.name_len], utf8)) {
                     os_thunks.thunkSetLastError(183); // ERROR_ALREADY_EXISTS
@@ -493,6 +536,22 @@ pub fn thunkOpenEventW(_: u32, _: i32, name_w: ?[*:0]const u16) callconv(win64_c
     const allocator = std.heap.c_allocator;
     const utf8 = path_mod.utf16ZToUtf8Alloc(allocator, nw) catch return 0;
     defer allocator.free(utf8);
+    lockNamedEvents();
+    defer unlockNamedEvents();
+    for (&g_named_events) |*e| {
+        if (e.in_use and e.name_len == utf8.len and std.mem.eql(u8, e.name[0..e.name_len], utf8)) {
+            return e.handle;
+        }
+    }
+    os_thunks.thunkSetLastError(2); // ERROR_FILE_NOT_FOUND
+    return 0;
+}
+
+pub fn thunkOpenEventA(_: u32, _: i32, name_a: ?[*:0]const u8) callconv(win64_cc) usize {
+    const na = name_a orelse return 0;
+    const utf8 = std.mem.span(na);
+    lockNamedEvents();
+    defer unlockNamedEvents();
     for (&g_named_events) |*e| {
         if (e.in_use and e.name_len == utf8.len and std.mem.eql(u8, e.name[0..e.name_len], utf8)) {
             return e.handle;
@@ -518,14 +577,29 @@ fn tryAcquireHandle(h: usize) bool {
 }
 
 pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wait_all: i32, timeout_ms: u32) callconv(win64_cc) u32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.wfmo, os_thunks.profNowNs() -| t0);
     const handles = handles_ptr orelse return WAIT_FAILED;
     if (count == 0 or count > 64) return WAIT_FAILED;
+    if (count == 1) {
+        return os_thunks.thunkWaitForSingleObject(handles[0], timeout_ms);
+    }
+
     var done_mask: u64 = 0;
     const all_mask: u64 = if (count == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(count)) - 1;
-    var waited_ms: u32 = 0;
+    const start_ms: u64 = if (timeout_ms != 0) blk: {
+        var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = clock_gettime(1, &ts);
+        break :blk @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
+    } else 0;
     var stall_logged = false;
 
+    os_thunks.beginMultiWait();
+    defer os_thunks.endMultiWait();
+
     while (true) {
+        const epoch_snap = os_thunks.loadMultiWaitEpoch();
         for (0..count) |i| {
             const bit = @as(u64, 1) << @intCast(i);
             if ((done_mask & bit) != 0) continue;
@@ -535,16 +609,25 @@ pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wai
             }
         }
         if (wait_all != 0 and done_mask == all_mask) return WAIT_OBJECT_0;
-        if (timeout_ms != INFINITE and waited_ms >= timeout_ms) return WAIT_TIMEOUT;
-        if (timeout_ms == INFINITE and !stall_logged and waited_ms >= 3000 and os_thunks.traceShutdownEnabled() and (os_thunks.isShuttingDown() or os_thunks.isMainThread())) {
+        if (timeout_ms == 0) return WAIT_TIMEOUT;
+
+        var ts_now: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = clock_gettime(1, &ts_now);
+        const now_ms: u64 = @as(u64, @intCast(@max(ts_now.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts_now.tv_nsec, 0))) / 1_000_000;
+        const elapsed_ms = now_ms -| start_ms;
+
+        if (timeout_ms != INFINITE and elapsed_ms >= timeout_ms) return WAIT_TIMEOUT;
+        if (timeout_ms == INFINITE and !stall_logged and elapsed_ms >= 3000 and os_thunks.traceShutdownEnabled() and (os_thunks.isShuttingDown() or os_thunks.isMainThread())) {
             stall_logged = true;
             std.debug.print("vodka-wait-multi: >3s count={d} wait_all={d} h0=0x{x} tid={d} ret=0x{x}\n", .{
                 count, wait_all, handles[0], os_thunks.thunkGetCurrentThreadId(), @returnAddress(),
             });
         }
-        const step = Timespec{ .tv_sec = 0, .tv_nsec = 1_000_000 };
-        _ = nanosleep(&step, null);
-        waited_ms +|= 1;
+        const rem_ms: u32 = if (timeout_ms == INFINITE)
+            100 // bounded wakeup for external process handles or shutdown tracing
+        else
+            @intCast(@min(timeout_ms - elapsed_ms, 100));
+        os_thunks.waitMultiEpoch(epoch_snap, rem_ms);
     }
 }
 
@@ -558,7 +641,7 @@ pub fn thunkSetUnhandledExceptionFilter(_: ?*anyopaque) callconv(win64_cc) ?*any
     return null;
 }
 
-const MemoryBasicInfo = extern struct {
+pub const MemoryBasicInfo = extern struct {
     BaseAddress: usize,
     AllocationBase: usize,
     AllocationProtect: u32,
@@ -747,17 +830,32 @@ pub fn thunkVirtualQuery(addr: ?*const anyopaque, out_buf: ?*MemoryBasicInfo, le
             }
         }
 
-        // Linux 6.13+ / glibc 2.41+ installs thread stack guard pages using MADV_GUARD_INSTALL
-        // without splitting the VMA in /proc/self/maps (0x801000 rw-p with a 4 KiB guard page
-        // at `start`). Report that bottom guard page as PAGE_NOACCESS / MEM_RESERVE so callers
-        // such as Boehm GC never read into a PTE guard marker.
-        const vma_len = entry.end - entry.start;
-        const is_guarded_stack_vma = mem_type == 0x20000 and prot == 0x04 and
-            vma_len >= 0x101000 and (vma_len & 0xFFFF) == 0x1000 and (entry.end & 0xFFFF) == 0;
-        if (is_guarded_stack_vma and a < entry.start + 0x1000) {
-            prot = 0x01; // PAGE_NOACCESS
-            state = 0x2000; // MEM_RESERVE
-            region_size = (entry.start + 0x1000) - a;
+        // Clamp queries inside registered Win32/Vodka thread stacks strictly to [low, high)
+        // and expose [guard_low, low) as PAGE_NOACCESS even if an adjacent native library
+        // thread created a Linux 6.13+ MADV_GUARD_INSTALL stack that merged with this VMA.
+        if (os_thunks.lookupThreadStackBounds(a)) |tb| {
+            if (a < tb.low) {
+                prot = 0x01; // PAGE_NOACCESS
+                state = 0x2000; // MEM_RESERVE
+                alloc_base = tb.guard_low;
+                region_size = tb.low - a;
+            } else {
+                alloc_base = tb.low;
+                region_size = @min(region_size, tb.high - a);
+            }
+        } else {
+            // Linux 6.13+ / glibc 2.41+ installs thread stack guard pages using MADV_GUARD_INSTALL
+            // without splitting the VMA in /proc/self/maps (0x801000 rw-p with a 4 KiB guard page
+            // at `start`). Report that bottom guard page as PAGE_NOACCESS / MEM_RESERVE so callers
+            // such as Boehm GC never read into a PTE guard marker.
+            const vma_len = entry.end - entry.start;
+            const is_guarded_stack_vma = mem_type == 0x20000 and prot == 0x04 and
+                vma_len >= 0x101000 and (vma_len & 0xFFFF) == 0x1000 and (entry.end & 0xFFFF) == 0;
+            if (is_guarded_stack_vma and a < entry.start + 0x1000) {
+                prot = 0x01; // PAGE_NOACCESS
+                state = 0x2000; // MEM_RESERVE
+                region_size = (entry.start + 0x1000) - a;
+            }
         }
 
         buf.* = .{
@@ -835,7 +933,7 @@ pub fn thunkMsiConfigureProductExW(_: ?[*:0]const u16, _: i32, _: i32, _: ?[*:0]
     return 0; // ERROR_SUCCESS
 }
 
-pub fn thunkVodkaGetDosFileName(unix_path: ?[*:0]const u8) callconv(.c) ?[*:0]u16 {
+pub fn thunkVodkaGetDosFileName(unix_path: ?[*:0]const u8) callconv(win64_cc) ?[*:0]u16 {
     const up = unix_path orelse return null;
     const allocator = std.heap.c_allocator;
     const win_utf8 = path_mod.posixToWin32Alloc(allocator, std.mem.span(up), null) catch return null;
@@ -877,11 +975,18 @@ pub fn thunkRtlGetCurrentDirectoryU(buf_bytes: u32, buf: ?[*]u16) callconv(win64
     return @intCast(win_path.len * 2);
 }
 
-const UnicodeString = extern struct {
+pub const UnicodeString = extern struct {
     length: u16,
     max_length: u16,
     _pad: u32 = 0,
     buffer: ?[*]const u16,
+};
+
+pub const AnsiString = extern struct {
+    length: u16,
+    max_length: u16,
+    _pad: u32 = 0,
+    buffer: ?[*]const u8,
 };
 
 const ObjectAttributes = extern struct {
@@ -1351,7 +1456,37 @@ pub fn thunkNtQueryInformationProcess(
         };
         return STATUS_SUCCESS;
     }
+    if (info_class == 7) { // ProcessDebugPort
+        if (ret_len) |rl| rl.* = @sizeOf(usize);
+        if (buf == null or buf_len < @sizeOf(usize)) return STATUS_INVALID_PARAMETER;
+        const out: *usize = @ptrCast(@alignCast(buf.?));
+        out.* = 0;
+        return STATUS_SUCCESS;
+    }
+    if (info_class == 30) { // ProcessDebugObjectHandle
+        if (ret_len) |rl| rl.* = @sizeOf(usize);
+        if (buf) |b| {
+            if (buf_len >= @sizeOf(usize)) @as(*usize, @ptrCast(@alignCast(b))).* = 0;
+        }
+        return @bitCast(@as(u32, 0xC0000353)); // STATUS_PORT_NOT_SET
+    }
+    if (info_class == 31) { // ProcessDebugFlags
+        if (ret_len) |rl| rl.* = @sizeOf(u32);
+        if (buf == null or buf_len < @sizeOf(u32)) return STATUS_INVALID_PARAMETER;
+        const out: *u32 = @ptrCast(@alignCast(buf.?));
+        out.* = 1; // NoDebugInherit = 1 (not debugged)
+        return STATUS_SUCCESS;
+    }
     return STATUS_NOT_IMPLEMENTED;
+}
+
+pub fn thunkNtSetInformationThread(
+    _: usize,
+    _: u32,
+    _: ?*const anyopaque,
+    _: u32,
+) callconv(win64_cc) i32 {
+    return STATUS_SUCCESS;
 }
 
 pub fn thunkNtQuerySystemInformation(
@@ -1363,6 +1498,14 @@ pub fn thunkNtQuerySystemInformation(
     if (info_class == 0) { // SystemBasicInformation
         if (ret_len) |rl| rl.* = @sizeOf(SystemBasicInformation);
         if (buf == null or buf_len < @sizeOf(SystemBasicInformation)) return STATUS_INVALID_PARAMETER;
+        const topo = cpu_topology.getHostTopology();
+        const ncpu_u32: u32 = if (topo.logical_count > 0) @min(topo.logical_count, 255) else 4;
+        const aff_mask: usize = if (topo.all_online_mask != 0)
+            @truncate(topo.all_online_mask)
+        else if (ncpu_u32 >= 64)
+            std.math.maxInt(usize)
+        else
+            (@as(usize, 1) << @intCast(ncpu_u32)) - 1;
         const out: *SystemBasicInformation = @ptrCast(@alignCast(buf.?));
         out.* = .{
             .reserved = 0,
@@ -1374,8 +1517,8 @@ pub fn thunkNtQuerySystemInformation(
             .allocation_granularity = 65536,
             .minimum_user_mode_address = 0x10000,
             .maximum_user_mode_address = 0x00007FFFFFFEFFFF,
-            .active_processors_affinity_mask = 0xF,
-            .number_of_processors = 4,
+            .active_processors_affinity_mask = aff_mask,
+            .number_of_processors = @intCast(ncpu_u32),
         };
         return STATUS_SUCCESS;
     }
@@ -1403,6 +1546,9 @@ pub fn thunkRtlQueryPerformanceFrequency(freq: ?*i64) callconv(win64_cc) u8 {
 }
 
 pub fn thunkQueryPerformanceCounter(counter: ?*i64) callconv(win64_cc) i32 {
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.qpc, os_thunks.profNowNs() -| t0);
     const c = counter orelse return 0;
     _ = syscall.ntQueryPerformanceCounter(c, null);
     return 1;
@@ -1425,6 +1571,79 @@ pub fn thunkRtlSetCurrentDirectoryU(us: ?*const UnicodeString) callconv(win64_cc
     const posix = path_mod.win32ToPosixAlloc(allocator, tmp, null) catch return STATUS_NOT_IMPLEMENTED;
     defer allocator.free(posix);
     return if (chdir(posix.ptr) == 0) STATUS_SUCCESS else STATUS_NOT_IMPLEMENTED;
+}
+
+pub fn thunkRtlUpcaseUnicodeChar(ch: u16) callconv(win64_cc) u16 {
+    if (ch >= 'a' and ch <= 'z') return ch - 32;
+    if ((ch >= 0x00E0 and ch <= 0x00F6) or (ch >= 0x00F8 and ch <= 0x00FE)) return ch - 32;
+    return ch;
+}
+
+pub fn thunkRtlEqualUnicodeString(
+    s1_opt: ?*const UnicodeString,
+    s2_opt: ?*const UnicodeString,
+    case_insensitive: u8,
+) callconv(win64_cc) u8 {
+    if (s1_opt == null and s2_opt == null) return 1;
+    const s1 = s1_opt orelse return 0;
+    const s2 = s2_opt orelse return 0;
+    if (s1.length != s2.length) return 0;
+    const chars: usize = s1.length / 2;
+    if (chars == 0) return 1;
+    const b1 = s1.buffer orelse return 0;
+    const b2 = s2.buffer orelse return 0;
+    if (case_insensitive != 0) {
+        for (0..chars) |i| {
+            if (thunkRtlUpcaseUnicodeChar(b1[i]) != thunkRtlUpcaseUnicodeChar(b2[i])) return 0;
+        }
+    } else {
+        for (0..chars) |i| {
+            if (b1[i] != b2[i]) return 0;
+        }
+    }
+    return 1;
+}
+
+pub fn thunkRtlGetFullPathNameU(
+    file_name: ?[*:0]const u16,
+    buffer_length_bytes: u32,
+    buffer: ?[*]u16,
+    file_part: ?*?[*]u16,
+) callconv(win64_cc) u32 {
+    const wchars = win32_base_thunks.thunkGetFullPathNameW(file_name, buffer_length_bytes / 2, buffer, file_part);
+    return wchars * 2;
+}
+
+pub fn thunkLdrGetProcedureAddress(
+    module_handle: usize,
+    func_name_opt: ?*const AnsiString,
+    ordinal: u32,
+    out_addr: ?*usize,
+) callconv(win64_cc) i32 {
+    const dst = out_addr orelse return STATUS_INVALID_PARAMETER;
+    dst.* = 0;
+    if (module_handle == 0) return STATUS_INVALID_PARAMETER;
+    if (func_name_opt) |fn_str| {
+        if (fn_str.buffer) |buf| {
+            if (fn_str.length > 0) {
+                const resolved = loader.lookupExportByName(module_handle, buf[0..fn_str.length]) orelse return STATUS_PROCEDURE_NOT_FOUND;
+                dst.* = resolved;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    if (ordinal != 0) {
+        const resolved = loader.lookupExportByOrdinal(module_handle, @truncate(ordinal)) orelse return STATUS_PROCEDURE_NOT_FOUND;
+        dst.* = resolved;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+pub fn thunkRtlFindExportedRoutineByName(dll_base: usize, routine_name: ?[*:0]const u8) callconv(win64_cc) usize {
+    if (dll_base == 0) return 0;
+    const name_ptr = routine_name orelse return 0;
+    return loader.lookupExportByName(dll_base, std.mem.span(name_ptr)) orelse 0;
 }
 
 pub fn thunkNtStatusOk() callconv(win64_cc) i32 {
@@ -1486,6 +1705,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "GetModuleFileNameW", @intFromPtr(&thunkGetModuleFileNameW) },
                 .{ "GetProcessId", @intFromPtr(&thunkGetProcessId) },
                 .{ "CreateEventW", @intFromPtr(&thunkCreateEventW) },
+                .{ "OpenEventA", @intFromPtr(&thunkOpenEventA) },
                 .{ "OpenEventW", @intFromPtr(&thunkOpenEventW) },
                 .{ "CreateSemaphoreW", @intFromPtr(&thunkCreateSemaphoreW) },
                 .{ "ReleaseSemaphore", @intFromPtr(&thunkReleaseSemaphore) },
@@ -1501,6 +1721,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
                 .{ "MsiConfigureProductExW", @intFromPtr(&thunkMsiConfigureProductExW) },
                 .{ "QueryPerformanceCounter", @intFromPtr(&thunkQueryPerformanceCounter) },
                 .{ "QueryPerformanceFrequency", @intFromPtr(&thunkQueryPerformanceFrequency) },
+                .{ "vodka_get_dos_file_name", @intFromPtr(&thunkVodkaGetDosFileName) },
             };
             inline for (map) |entry| {
                 if (std.mem.eql(u8, func_name, entry[0])) return entry[1];
@@ -1554,6 +1775,7 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "GetModuleFileNameW", @intFromPtr(&thunkGetModuleFileNameW) },
         .{ "GetProcessId", @intFromPtr(&thunkGetProcessId) },
         .{ "CreateEventW", @intFromPtr(&thunkCreateEventW) },
+        .{ "OpenEventA", @intFromPtr(&thunkOpenEventA) },
         .{ "OpenEventW", @intFromPtr(&thunkOpenEventW) },
         .{ "CreateSemaphoreW", @intFromPtr(&thunkCreateSemaphoreW) },
         .{ "ReleaseSemaphore", @intFromPtr(&thunkReleaseSemaphore) },
@@ -1575,6 +1797,11 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "RtlGetSystemTimePrecise", @intFromPtr(&thunkRtlGetSystemTimePrecise) },
         .{ "RtlGetCurrentDirectory_U", @intFromPtr(&thunkRtlGetCurrentDirectoryU) },
         .{ "RtlSetCurrentDirectory_U", @intFromPtr(&thunkRtlSetCurrentDirectoryU) },
+        .{ "RtlUpcaseUnicodeChar", @intFromPtr(&thunkRtlUpcaseUnicodeChar) },
+        .{ "RtlEqualUnicodeString", @intFromPtr(&thunkRtlEqualUnicodeString) },
+        .{ "RtlGetFullPathName_U", @intFromPtr(&thunkRtlGetFullPathNameU) },
+        .{ "RtlFindExportedRoutineByName", @intFromPtr(&thunkRtlFindExportedRoutineByName) },
+        .{ "LdrGetProcedureAddress", @intFromPtr(&thunkLdrGetProcedureAddress) },
         .{ "RtlAllocateHeap", @intFromPtr(&thunkRtlAllocateHeap) },
         .{ "RtlFreeHeap", @intFromPtr(&thunkRtlFreeHeap) },
         .{ "RtlQueryPerformanceCounter", @intFromPtr(&thunkRtlQueryPerformanceCounter) },
@@ -1605,6 +1832,7 @@ pub fn resolveCrtWin32Thunk(func_name: []const u8) ?usize {
         .{ "NtMapViewOfSection", @intFromPtr(&thunkNtMapViewOfSection) },
         .{ "NtUnmapViewOfSection", @intFromPtr(&thunkNtUnmapViewOfSection) },
         .{ "NtQueryInformationProcess", @intFromPtr(&thunkNtQueryInformationProcess) },
+        .{ "NtSetInformationThread", @intFromPtr(&thunkNtSetInformationThread) },
         .{ "NtQuerySystemInformation", @intFromPtr(&thunkNtQuerySystemInformation) },
         .{ "NtAlertThread", @intFromPtr(&thunkNtStatusOk) },
         .{ "NtAlertThreadByThreadId", @intFromPtr(&thunkNtStatusOk) },
@@ -1646,4 +1874,41 @@ test "crt_win32_thunks resolves UCRT startup, semaphore, and named event symbols
     try std.testing.expectEqual(@as(i32, 0), prev);
     var hs = [_]usize{sem};
     try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForMultipleObjects(1, &hs, 0, 100));
+}
+
+fn testSignalSecondEventWorker(param: u64) callconv(win64_cc) usize {
+    const h: usize = @intCast(param);
+    os_thunks.thunkSleep(5);
+    _ = os_thunks.thunkSetEvent(h);
+    os_thunks.exitCurrentThread(0);
+}
+
+test "WaitForMultipleObjects futex wakeup and NtQuerySystemInformation host CPU topology" {
+    const ev0 = os_thunks.thunkCreateEventA(null, 0, 0, null);
+    const ev1 = os_thunks.thunkCreateEventA(null, 0, 0, null);
+    try std.testing.expect(ev0 != 0 and ev1 != 0);
+    defer _ = os_thunks.thunkCloseHandle(ev0);
+    defer _ = os_thunks.thunkCloseHandle(ev1);
+
+    // Cross-thread wait_all=0 wakeup on handle index 1
+    const th = os_thunks.thunkCreateThread(null, 0, @intFromPtr(&testSignalSecondEventWorker), ev1, 0, null);
+    try std.testing.expect(th != 0);
+    defer _ = os_thunks.thunkCloseHandle(th);
+    var hs = [_]usize{ ev0, ev1 };
+    try std.testing.expectEqual(WAIT_OBJECT_0 + 1, thunkWaitForMultipleObjects(2, &hs, 0, 3000));
+    try std.testing.expectEqual(WAIT_OBJECT_0, os_thunks.thunkWaitForSingleObject(th, 3000));
+
+    // wait_all=1 when both handles are signaled
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkSetEvent(ev0));
+    try std.testing.expectEqual(@as(i32, 1), os_thunks.thunkSetEvent(ev1));
+    try std.testing.expectEqual(WAIT_OBJECT_0, thunkWaitForMultipleObjects(2, &hs, 1, 1000));
+
+    // NtQuerySystemInformation(SystemBasicInformation) must reflect host logical CPU topology
+    var sbi: SystemBasicInformation = std.mem.zeroes(SystemBasicInformation);
+    var ret_len: u32 = 0;
+    try std.testing.expectEqual(STATUS_SUCCESS, thunkNtQuerySystemInformation(0, &sbi, @sizeOf(SystemBasicInformation), &ret_len));
+    const topo = cpu_topology.getHostTopology();
+    const expected_cpus: u8 = @intCast(if (topo.logical_count > 0) @min(topo.logical_count, 255) else 4);
+    try std.testing.expectEqual(expected_cpus, sbi.number_of_processors);
+    try std.testing.expect(sbi.active_processors_affinity_mask != 0);
 }

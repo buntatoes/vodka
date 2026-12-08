@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Multi-monitor topology and native Wayland fractional-scaling math
+# (wp_fractional_scale_v1 120ths precision, logical-to-physical pixel scaling,
+# virtual desktop bounding box, and Win32 DPI computation).
+
+import "wire"
+import "protocol"
+
+const disp_transform_normal: I32 = 0
+
+const fractional_scale_denom: U32 = 120
+const base_dpi: U32 = 96
+
+@[repr(C)]
+struct WlRect
+  x: I32
+  y: I32
+  width: I32
+  height: I32
+end
+
+struct OutputMode
+  width: I32
+  height: I32
+  refresh_mhz: I32
+  current: Bool
+end
+
+# Convert a 120ths fractional scale factor to Win32 DPI (120 -> 96, 150 -> 120, 180 -> 144, 210 -> 168, 240 -> 192).
+@[nogc]
+def scale_120_to_dpi(scale_120: U32) -> U32
+  s: U64 = scale_120.to_u64
+  if s == 0
+    s = fractional_scale_denom.to_u64
+  end
+  ((base_dpi.to_u64 * s + (fractional_scale_denom.to_u64 / 2)) / fractional_scale_denom.to_u64).to_u32
+end
+
+# Derive fractional scale in 1/120th units from physical mode dimensions and logical xdg-output dimensions.
+@[nogc]
+def derive_scale_120_from_dimensions(
+  physical_w: I32,
+  physical_h: I32,
+  logical_w: I32,
+  logical_h: I32,
+  transform: I32
+) -> U32
+  swapped = output_transform_swaps_dimensions(transform)
+  eff_pw = physical_w
+  if swapped
+    eff_pw = physical_h
+  end
+  if eff_pw > 0 and logical_w > 0
+    num: I64 = eff_pw.to_i64 * fractional_scale_denom.to_i64 + (logical_w.to_i64 / 2)
+    derived = num / logical_w.to_i64
+    if derived > 0
+      return derived.to_u32
+    end
+  end
+  eff_ph = physical_h
+  if swapped
+    eff_ph = physical_w
+  end
+  if eff_ph > 0 and logical_h > 0
+    num2: I64 = eff_ph.to_i64 * fractional_scale_denom.to_i64 + (logical_h.to_i64 / 2)
+    derived2 = num2 / logical_h.to_i64
+    if derived2 > 0
+      return derived2.to_u32
+    end
+  end
+  fractional_scale_denom
+end
+
+# Convert logical Wayland surface coordinate/size to physical framebuffer pixels using 120ths scale (rounded).
+@[nogc]
+def logical_to_physical(logical: I32, scale_120: U32) -> I32
+  s: I64 = scale_120.to_i64
+  if s == 0
+    s = fractional_scale_denom.to_i64
+  end
+  v: I64 = logical.to_i64 * s
+  if v >= 0
+    return ((v + 60) / 120).to_i32
+  end
+  ((v - 60) / 120).to_i32
+end
+
+# Convert a positive logical surface extent to physical backing buffer pixels using ceil(logical * scale_120 / 120).
+@[nogc]
+def logical_size_to_physical_ceil(logical: I32, scale_120: U32) -> U32
+  if logical <= 0
+    return 1
+  end
+  s: U64 = scale_120.to_u64
+  if s == 0
+    s = fractional_scale_denom.to_u64
+  end
+  num: U64 = logical.to_u64 * s
+  res: U64 = (num + fractional_scale_denom.to_u64 - 1) / fractional_scale_denom.to_u64
+  if res < 1
+    return 1
+  end
+  res.to_u32
+end
+
+# Convert physical framebuffer pixel size back to logical Wayland surface size using 120ths scale.
+@[nogc]
+def physical_to_logical(physical: I32, scale_120: U32) -> I32
+  s: I64 = scale_120.to_i64
+  if s == 0
+    s = fractional_scale_denom.to_i64
+  end
+  v: I64 = physical.to_i64 * 120
+  half: I64 = s / 2
+  if v >= 0
+    return ((v + half) / s).to_i32
+  end
+  ((v - half) / s).to_i32
+end
+
+struct OutputState
+  global_id: U32
+  wl_output_id: U32
+  xdg_output_id: U32
+  name: StaticArray[U8, 64]
+  name_len: Usize
+  description: StaticArray[U8, 128]
+  description_len: Usize
+  logical_x: I32
+  logical_y: I32
+  logical_w: I32
+  logical_h: I32
+  physical_w: I32
+  physical_h: I32
+  refresh_mhz: U32
+  transform: I32
+  integer_scale: U32
+  fractional_scale_120: U32
+  has_explicit_fractional_scale: Bool
+  has_xdg_logical_pos: Bool
+  has_xdg_logical_size: Bool
+  done: Bool
+end
+
+@[nogc]
+def output_state_init(global_id: U32) -> OutputState
+  out = OutputState.zero()
+  out.global_id = global_id
+  out.refresh_mhz = 60000
+  out.transform = disp_transform_normal
+  out.integer_scale = 1
+  out.fractional_scale_120 = fractional_scale_denom
+  out
+end
+
+@[nogc]
+def output_effective_scale_120(out: Ptr[OutputState]) -> U32
+  if out.has_explicit_fractional_scale and out.fractional_scale_120 > 0
+    return out.fractional_scale_120
+  end
+  if out.fractional_scale_120 > 0 and out.fractional_scale_120 != fractional_scale_denom
+    return out.fractional_scale_120
+  end
+  if (out.physical_w > 0 and out.logical_w > 0) or (out.physical_h > 0 and out.logical_h > 0)
+    return derive_scale_120_from_dimensions(
+      out.physical_w,
+      out.physical_h,
+      out.logical_w,
+      out.logical_h,
+      out.transform
+    )
+  end
+  int_scale = out.integer_scale
+  if int_scale < 1
+    int_scale = 1
+  end
+  int_scale * fractional_scale_denom
+end
+
+@[nogc]
+def output_dpi(out: Ptr[OutputState]) -> U32
+  scale_120_to_dpi(output_effective_scale_120(out))
+end
+
+@[nogc]
+def output_oriented_physical_width(out: Ptr[OutputState]) -> I32
+  swapped = output_transform_swaps_dimensions(out.transform)
+  w = out.physical_w
+  if swapped
+    w = out.physical_h
+  end
+  if w > 0
+    return w
+  end
+  if out.logical_w > 0
+    return logical_size_to_physical_ceil(out.logical_w, output_effective_scale_120(out)).to_i32
+  end
+  0
+end
+
+@[nogc]
+def output_oriented_physical_height(out: Ptr[OutputState]) -> I32
+  swapped = output_transform_swaps_dimensions(out.transform)
+  h = out.physical_h
+  if swapped
+    h = out.physical_w
+  end
+  if h > 0
+    return h
+  end
+  if out.logical_h > 0
+    return logical_size_to_physical_ceil(out.logical_h, output_effective_scale_120(out)).to_i32
+  end
+  0
+end
+
+@[nogc]
+def output_effective_logical_width(out: Ptr[OutputState]) -> I32
+  if out.logical_w > 0
+    return out.logical_w
+  end
+  pw = output_oriented_physical_width(out)
+  if pw > 0
+    return physical_to_logical(pw, output_effective_scale_120(out))
+  end
+  0
+end
+
+@[nogc]
+def output_effective_logical_height(out: Ptr[OutputState]) -> I32
+  if out.logical_h > 0
+    return out.logical_h
+  end
+  ph = output_oriented_physical_height(out)
+  if ph > 0
+    return physical_to_logical(ph, output_effective_scale_120(out))
+  end
+  0
+end
+
+@[nogc]
+def output_set_fractional_scale(out: Ptr[OutputState], scale_120: U32) -> Void
+  if scale_120 == 0
+    return
+  end
+  out.fractional_scale_120 = scale_120
+  out.has_explicit_fractional_scale = true
+end
+
+@[nogc]
+def output_apply_geometry(out: Ptr[OutputState], ev: OutputGeometryEvent) -> Void
+  if !out.has_xdg_logical_pos
+    out.logical_x = ev.x
+    out.logical_y = ev.y
+  end
+  out.transform = ev.transform
+end
+
+@[nogc]
+def output_apply_mode(out: Ptr[OutputState], ev: OutputModeEvent) -> Void
+  if output_mode_is_current(ev) or out.physical_w == 0
+    if ev.width > 0
+      out.physical_w = ev.width
+    end
+    if ev.height > 0
+      out.physical_h = ev.height
+    end
+    if ev.refresh_mhz > 0
+      out.refresh_mhz = ev.refresh_mhz.to_u32
+    end
+  end
+end
+
+@[nogc]
+def output_apply_scale(out: Ptr[OutputState], factor: I32) -> Void
+  if factor > 0
+    out.integer_scale = factor.to_u32
+  end
+end
+
+@[nogc]
+def output_apply_name_bytes(out: Ptr[OutputState], ptr: Ptr[U8]?, len: Usize) -> Void
+  n = len
+  if n > 64
+    n = 64
+  end
+  if n > 0 and ptr != nil
+    wl_mem_copy(&out.name[0], ptr, n)
+  end
+  out.name_len = n
+end
+
+@[nogc]
+def output_apply_name(out: Ptr[OutputState], name_str: String) -> Void
+  output_apply_name_bytes(out, name_str.cstr, name_str.len)
+end
+
+@[nogc]
+def output_apply_description_bytes(out: Ptr[OutputState], ptr: Ptr[U8]?, len: Usize) -> Void
+  n = len
+  if n > 128
+    n = 128
+  end
+  if n > 0 and ptr != nil
+    wl_mem_copy(&out.description[0], ptr, n)
+  end
+  out.description_len = n
+end
+
+@[nogc]
+def output_apply_description(out: Ptr[OutputState], desc_str: String) -> Void
+  output_apply_description_bytes(out, desc_str.cstr, desc_str.len)
+end
+
+@[nogc]
+def output_apply_xdg_logical_position(out: Ptr[OutputState], pos: XdgOutputPosition) -> Void
+  out.logical_x = pos.x
+  out.logical_y = pos.y
+  out.has_xdg_logical_pos = true
+end
+
+@[nogc]
+def output_apply_xdg_logical_size(out: Ptr[OutputState], sz: XdgOutputSize) -> Void
+  if sz.width > 0
+    out.logical_w = sz.width
+  end
+  if sz.height > 0
+    out.logical_h = sz.height
+  end
+  out.has_xdg_logical_size = true
+end
+
+@[nogc]
+def output_mark_done(out: Ptr[OutputState]) -> Void
+  out.done = true
+end
+
+# Compute unified multi-monitor virtual desktop bounding rectangle across all outputs (logical space).
+@[nogc]
+def compute_virtual_desktop(outputs: Ptr[OutputState]?, count: Usize) -> WlRect
+  if outputs == nil or count == 0
+    return WlRect.zero()
+  end
+  arr: Ptr[OutputState] = outputs
+  min_x: I32 = 2147483647
+  min_y: I32 = 2147483647
+  max_x: I32 = -2147483648
+  max_y: I32 = -2147483648
+
+  i: Usize = 0
+  while i < count
+    w = output_effective_logical_width(&arr[i])
+    h = output_effective_logical_height(&arr[i])
+    if arr[i].logical_x < min_x
+      min_x = arr[i].logical_x
+    end
+    if arr[i].logical_y < min_y
+      min_y = arr[i].logical_y
+    end
+    if arr[i].logical_x + w > max_x
+      max_x = arr[i].logical_x + w
+    end
+    if arr[i].logical_y + h > max_y
+      max_y = arr[i].logical_y + h
+    end
+    i += 1
+  end
+
+  WlRect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+end

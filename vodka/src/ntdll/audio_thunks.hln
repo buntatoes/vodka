@@ -1,0 +1,3938 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Standalone Native H Unix Audio Bridge.
+# Dynamic PipeWire / ALSA backend, real WASAPI / MMDevice / IAudioClient(2/3) /
+# IAudioRenderClient / IAudioCaptureClient / IAudioClock / ISimpleAudioVolume /
+# IAudioSessionControl2 / IAudioSessionManager2 COM vtables, PCM ring-buffer
+# playback & microphone capture threads, and winmm waveIn/waveOut thunks.
+# Zero GC allocations (@[nogc]) and zero Zig runtime dependencies.
+
+# ============================================================================
+# Atomic Ordering & Spinlock Primitives
+# ============================================================================
+
+const ord_monotonic: I32 = 0
+const ord_acquire: I32 = 1
+const ord_release: I32 = 2
+const ord_acq_rel: I32 = 3
+const ord_seq_cst: I32 = 4
+
+@[nogc]
+def spin_lock(lock_ptr: Ptr[U32]) -> Void
+  while !lock_ptr.atomic_cas(0, 1, ord_acquire, ord_monotonic)
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def spin_unlock(lock_ptr: Ptr[U32]) -> Void
+  lock_ptr.atomic_store(0, ord_release)
+end
+
+# ============================================================================
+# POSIX / Libc Externs
+# ============================================================================
+
+const rtld_now: I32 = 2
+const rtld_local: I32 = 0
+const clock_monotonic: I32 = 1
+
+@[repr(C)]
+struct Timespec
+  tv_sec: Isize
+  tv_nsec: Isize
+end
+
+extern "C" def dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+extern "C" def dlsym(handle: Ptr[U8]?, symbol: Ptr[U8]) -> Ptr[U8]?
+extern "C" def malloc(size: Usize) -> Ptr[U8]?
+extern "C" def free(ptr: Ptr[U8]?) -> Void
+extern "C" def nanosleep(req: Ptr[Timespec], rem: Ptr[Timespec]?) -> I32
+extern "C" def clock_gettime(clk_id: I32, tp: Ptr[Timespec]) -> I32
+extern "C" def pthread_create(
+  thread: Ptr[Usize],
+  attr: Ptr[U8]?,
+  start_routine: @[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?,
+  arg: Ptr[U8]?
+) -> I32
+extern "C" def pthread_detach(thread: Usize) -> I32
+extern "C" def getenv(name: Ptr[U8]) -> Ptr[U8]?
+extern "C" def write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
+
+# ============================================================================
+# Pluggable OS Bridge Hooks (keeps audio_thunks.hln 100% standalone)
+# ============================================================================
+
+g_hook_split_guard: Ptr[U8]? = nil
+g_hook_is_shutting_down: Ptr[U8]? = nil
+g_hook_set_event: Ptr[U8]? = nil
+g_hook_get_pid: Ptr[U8]? = nil
+
+@[nogc]
+def audio_set_os_hooks(
+  split_guard_fn: Ptr[U8]?,
+  is_shutting_down_fn: Ptr[U8]?,
+  set_event_fn: Ptr[U8]?,
+  get_pid_fn: Ptr[U8]?
+) -> Void
+  g_hook_split_guard = split_guard_fn
+  g_hook_is_shutting_down = is_shutting_down_fn
+  g_hook_set_event = set_event_fn
+  g_hook_get_pid = get_pid_fn
+end
+
+@[nogc]
+def os_split_guard_page() -> Void
+  if g_hook_split_guard != nil
+    f = bitcast[@[nogc] Fn() -> Bool](g_hook_split_guard)
+    _ = f()
+  end
+end
+
+@[nogc]
+def os_is_shutting_down() -> Bool
+  if g_hook_is_shutting_down != nil
+    f = bitcast[@[nogc] Fn() -> Bool](g_hook_is_shutting_down)
+    return f()
+  end
+  false
+end
+
+@[nogc]
+def os_set_event(h: Usize) -> I32
+  if h == 0
+    return 0
+  end
+  if g_hook_set_event != nil
+    f = bitcast[@[nogc] Fn(Usize) -> I32](g_hook_set_event)
+    return f(h)
+  end
+  1
+end
+
+@[nogc]
+def os_get_pid() -> U32
+  if g_hook_get_pid != nil
+    f = bitcast[@[nogc] Fn() -> U32](g_hook_get_pid)
+    return f()
+  end
+  1000
+end
+
+# ============================================================================
+# Freestanding Trace Formatting (zero allocations, stderr fd=2)
+# ============================================================================
+
+g_trace_state: U32 = 0
+
+@[nogc]
+def audio_trace_enabled() -> Bool
+  s: U32 = (&g_trace_state).atomic_load(ord_acquire)
+  if s != 0
+    return s == 2
+  end
+  env_p: Ptr[U8]? = getenv("VODKA_AUDIO_TRACE")
+  if env_p != nil
+    (&g_trace_state).atomic_store(2, ord_release)
+    return true
+  end
+  (&g_trace_state).atomic_store(1, ord_release)
+  false
+end
+
+@[nogc]
+def trace_buf_put_str(buf: Ptr[U8], pos: Usize, cap: Usize, s: Ptr[U8], len: Usize) -> Usize
+  i: Usize = 0
+  p: Usize = pos
+  while i < len and p < cap
+    buf[p] = s[i]
+    p = p + 1
+    i = i + 1
+  end
+  p
+end
+
+@[nogc]
+def trace_buf_put_u64(buf: Ptr[U8], pos: Usize, cap: Usize, val: U64) -> Usize
+  tmp: StaticArray[U8, 24] = StaticArray[U8, 24].zero()
+  n: Usize = 0
+  v: U64 = val
+  if v == 0
+    tmp[0] = 48
+    n = 1
+  else
+    while v > 0 and n < 24
+      tmp[n] = (48 + (v % 10)).to_u8
+      v = v / 10
+      n = n + 1
+    end
+  end
+  p: Usize = pos
+  while n > 0 and p < cap
+    n = n - 1
+    buf[p] = tmp[n]
+    p = p + 1
+  end
+  p
+end
+
+@[nogc]
+def trace_emit_stats(
+  frames: U64,
+  writes: U64,
+  empty: U64,
+  epipe: U64,
+  ovf: U64,
+  rem: U64,
+  delay: U64,
+  sr: U32,
+  buf_frames: U32
+) -> Void
+  line: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  lp: Ptr[U8] = &line[0]
+  p: Usize = 0
+  p = trace_buf_put_str(lp, p, 255, "vodka-audio: stats frames=", 26)
+  p = trace_buf_put_u64(lp, p, 255, frames)
+  p = trace_buf_put_str(lp, p, 255, " writes=", 8)
+  p = trace_buf_put_u64(lp, p, 255, writes)
+  p = trace_buf_put_str(lp, p, 255, " empty=", 7)
+  p = trace_buf_put_u64(lp, p, 255, empty)
+  p = trace_buf_put_str(lp, p, 255, " epipe=", 7)
+  p = trace_buf_put_u64(lp, p, 255, epipe)
+  p = trace_buf_put_str(lp, p, 255, " ovf=", 5)
+  p = trace_buf_put_u64(lp, p, 255, ovf)
+  p = trace_buf_put_str(lp, p, 255, " rem=", 5)
+  p = trace_buf_put_u64(lp, p, 255, rem)
+  p = trace_buf_put_str(lp, p, 255, " delay=", 7)
+  p = trace_buf_put_u64(lp, p, 255, delay)
+  p = trace_buf_put_str(lp, p, 255, " sr=", 4)
+  p = trace_buf_put_u64(lp, p, 255, sr.to_u64)
+  p = trace_buf_put_str(lp, p, 255, " buf=", 5)
+  p = trace_buf_put_u64(lp, p, 255, buf_frames.to_u64)
+  if p < 256
+    lp[p] = 10
+    p = p + 1
+  end
+  _ = write(2, lp, p)
+end
+
+# ============================================================================
+# Pure Math, Ring Buffer, Delay Estimation, and PCM Gain Core
+# ============================================================================
+
+@[repr(C)]
+struct RingWriteResult
+  new_read_pos: U64
+  new_write_pos: U64
+  overflowed: Bool
+end
+
+@[repr(C)]
+struct AudioTelemetry
+  frames_written: U64
+  ring_write_pos: U64
+  ring_read_pos: U64
+  alsa_delay_frames: U64
+  epipe_count: U64
+  overflow_count: U64
+  sample_rate: U32
+  buffer_frames: U32
+  backend_kind: U32
+  running: U32
+end
+
+@[nogc]
+def max_u64(a: U64, b: U64) -> U64
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def min_u64(a: U64, b: U64) -> U64
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def min_usize(a: Usize, b: Usize) -> Usize
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def clamp_u64(v: U64, lo: U64, hi: U64) -> U64
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def mem_zero(dst: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = 0
+    i = i + 1
+  end
+end
+
+@[nogc]
+def copy_bytes_at(dst: Ptr[U8], dst_off: Usize, src: Ptr[U8], src_off: Usize, n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[dst_off + i] = src[src_off + i]
+    i = i + 1
+  end
+end
+
+# Computes bytes per interleaved audio frame from channel count and bit depth.
+@[nogc]
+def audio_frame_bytes(channels: U16, bits_per_sample: U16) -> Usize
+  ch: Usize = channels.to_usize
+  if ch < 1
+    ch = 1
+  end
+  bits: Usize = bits_per_sample.to_usize
+  if bits < 16
+    bits = 16
+  end
+  ch * (bits / 8)
+end
+
+# Returns the PipeWire/ALSA high-water delay target (~83ms cushion).
+@[nogc]
+def audio_alsa_high_water(sample_rate: U32) -> U64
+  sr: U64 = sample_rate.to_u64
+  max_u64(sr / 12, 3840)
+end
+
+# Returns true when PipeWire/ALSA already holds at least the high-water cushion
+# so the playback thread yields instead of over-draining the ring or blocking in snd_pcm_writei.
+@[nogc]
+def audio_should_throttle_alsa(est_delay: U64, sample_rate: U32) -> Bool
+  est_delay >= audio_alsa_high_water(sample_rate)
+end
+
+# Computes one playback drain chunk (~10ms clamped to [240, 960] frames) capped to available ring frames.
+@[nogc]
+def audio_alsa_period_chunk(sample_rate: U32, avail: U64) -> Usize
+  sr: U64 = sample_rate.to_u64
+  target: U64 = sr / 100
+  if target < 240
+    target = 240
+  elsif target > 960
+    target = 960
+  end
+  min_u64(avail, target).to_usize
+end
+
+# Computes initial silence pre-roll frames (~10ms, clamped to [240, 480]).
+@[nogc]
+def audio_alsa_preroll_frames(sample_rate: U32) -> Usize
+  sr: U64 = sample_rate.to_u64
+  p: U64 = sr / 100
+  if p < 240
+    p = 240
+  elsif p > 480
+    p = 480
+  end
+  p.to_usize
+end
+
+# Estimates current hardware playback delay in frames given last measured delay and monotonic timestamps.
+@[nogc]
+def audio_estimated_alsa_delay(running: Bool, base_delay: U64, base_ns: U64, now_ns: U64, sample_rate: U32) -> U64
+  if !running or base_delay == 0
+    return 0
+  end
+  if now_ns <= base_ns
+    return base_delay
+  end
+  elapsed_ns: U64 = now_ns - base_ns
+  sr: U64 = sample_rate.to_u64
+  if sr < 8000
+    sr = 8000
+  end
+  drained: U64 = (elapsed_ns * sr) / 1000000000
+  if base_delay > drained
+    return base_delay - drained
+  end
+  0
+end
+
+# Computes WASAPI GetCurrentPadding from monotonic ring write/read counters clamped to buffer_frames.
+@[nogc]
+def audio_wasapi_padding(write_pos: U64, read_pos: U64, buffer_frames: U32) -> U32
+  queued: U64 = 0
+  if write_pos > read_pos
+    queued = write_pos - read_pos
+  end
+  cap: U64 = buffer_frames.to_u64
+  if cap < 480
+    cap = 480
+  end
+  min_u64(queued, cap).to_u32
+end
+
+# Determines whether the 10ms event pump should signal the client's WASAPI event handle.
+@[nogc]
+def audio_should_signal_event(
+  running: Bool,
+  stopping: Bool,
+  shutting_down: Bool,
+  write_pos: U64,
+  read_pos: U64,
+  buffer_frames: U32
+) -> Bool
+  _ = write_pos
+  _ = read_pos
+  _ = buffer_frames
+  running or stopping or shutting_down
+end
+
+# Advances a monotonic periodic deadline without cumulative sleep drift.
+@[nogc]
+def audio_next_tick_ns(cur_deadline_ns: U64, post_sleep_ns: U64, period_ns: U64) -> U64
+  next_ns: U64 = cur_deadline_ns + period_ns
+  if next_ns + period_ns < post_sleep_ns
+    return post_sleep_ns + period_ns
+  end
+  next_ns
+end
+
+# Copies `copy_frames` from staging into a power-of-two ring buffer (`ring_frames`),
+# advancing read_pos on overflow and returning updated positions.
+@[nogc]
+def audio_ring_write(
+  ring: Ptr[U8],
+  staging: Ptr[U8],
+  write_pos: U64,
+  read_pos: U64,
+  copy_frames: Usize,
+  frame_bytes: Usize,
+  ring_frames: Usize
+) -> RingWriteResult
+  if copy_frames == 0 or frame_bytes == 0 or ring_frames == 0
+    return RingWriteResult.new(read_pos, write_pos, false)
+  end
+  new_r: U64 = read_pos
+  overflowed: Bool = false
+  cf: U64 = copy_frames.to_u64
+  rf: U64 = ring_frames.to_u64
+  if write_pos >= read_pos and (write_pos - read_pos) + cf > rf
+    new_r = (write_pos + cf) - rf
+    overflowed = true
+  end
+  mask: U64 = rf - 1
+  start_slot: Usize = (write_pos & mask).to_usize
+  first_frames: Usize = min_usize(copy_frames, ring_frames - start_slot)
+  second_frames: Usize = copy_frames - first_frames
+  first_bytes: Usize = first_frames * frame_bytes
+  copy_bytes_at(ring, start_slot * frame_bytes, staging, 0, first_bytes)
+  if second_frames > 0
+    copy_bytes_at(ring, 0, staging, first_bytes, second_frames * frame_bytes)
+  end
+  RingWriteResult.new(new_r, write_pos + cf, overflowed)
+end
+
+# Copies `chunk_frames` out of a power-of-two ring buffer into `dst`.
+@[nogc]
+def audio_ring_read(
+  dst: Ptr[U8],
+  ring: Ptr[U8],
+  read_pos: U64,
+  chunk_frames: Usize,
+  frame_bytes: Usize,
+  ring_frames: Usize
+) -> Void
+  if chunk_frames == 0 or frame_bytes == 0 or ring_frames == 0
+    return
+  end
+  mask: U64 = ring_frames.to_u64 - 1
+  start_slot: Usize = (read_pos & mask).to_usize
+  first_frames: Usize = min_usize(chunk_frames, ring_frames - start_slot)
+  second_frames: Usize = chunk_frames - first_frames
+  first_bytes: Usize = first_frames * frame_bytes
+  copy_bytes_at(dst, 0, ring, start_slot * frame_bytes, first_bytes)
+  if second_frames > 0
+    copy_bytes_at(dst, first_bytes, ring, 0, second_frames * frame_bytes)
+  end
+end
+
+# Scales f32 PCM samples in-place by clamped gain [0.0, 1.0].
+@[nogc]
+def audio_apply_gain_f32(data: Ptr[U8], total_bytes: Usize, raw_gain: F32) -> Void
+  gain: F32 = clamp_f32(raw_gain, 0.0.to_f32, 1.0.to_f32)
+  count: Usize = total_bytes / 4
+  i: Usize = 0
+  while i < count
+    off: Usize = i * 4
+    b0: U32 = data[off].to_u32
+    b1: U32 = data[off + 1].to_u32
+    b2: U32 = data[off + 2].to_u32
+    b3: U32 = data[off + 3].to_u32
+    bits: U32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    sample: F32 = bitcast[F32](bits) * gain
+    out_bits: U32 = bitcast[U32](sample)
+    data[off] = (out_bits & 0xFF).to_u8
+    data[off + 1] = ((out_bits >> 8) & 0xFF).to_u8
+    data[off + 2] = ((out_bits >> 16) & 0xFF).to_u8
+    data[off + 3] = ((out_bits >> 24) & 0xFF).to_u8
+    i = i + 1
+  end
+end
+
+# Scales signed 16-bit little-endian PCM samples in-place by clamped gain [0.0, 1.0].
+@[nogc]
+def audio_apply_gain_s16(data: Ptr[U8], total_bytes: Usize, raw_gain: F32) -> Void
+  gain: F32 = clamp_f32(raw_gain, 0.0.to_f32, 1.0.to_f32)
+  count: Usize = total_bytes / 2
+  i: Usize = 0
+  while i < count
+    off: Usize = i * 2
+    lo: U16 = data[off].to_u16
+    hi: U16 = data[off + 1].to_u16
+    raw_u: U16 = lo | (hi << 8)
+    s: I16 = bitcast[I16](raw_u)
+    scaled: F32 = clamp_f32(s.to_f32 * gain, (-32768.0).to_f32, 32767.0.to_f32)
+    out_s: I16 = scaled.to_i16
+    out_u: U16 = bitcast[U16](out_s)
+    data[off] = (out_u & 0xFF).to_u8
+    data[off + 1] = ((out_u >> 8) & 0xFF).to_u8
+    i = i + 1
+  end
+end
+
+# ============================================================================
+# Dynamic PipeWire / ALSA Backend Probing
+# ============================================================================
+
+const audio_backend_none: U32 = 0
+const audio_backend_pipewire: U32 = 1
+const audio_backend_alsa: U32 = 2
+
+g_probed: U32 = 0
+g_backend: U32 = 0
+g_version_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+g_version_len: Usize = 0
+
+g_alsa_open: Ptr[U8]? = nil
+g_alsa_set_params: Ptr[U8]? = nil
+g_alsa_writei: Ptr[U8]? = nil
+g_alsa_readi: Ptr[U8]? = nil
+g_alsa_prepare: Ptr[U8]? = nil
+g_alsa_close: Ptr[U8]? = nil
+g_alsa_delay: Ptr[U8]? = nil
+
+@[nogc]
+def copy_cstr_to_version(s: Ptr[U8]?) -> Void
+  if s == nil
+    return
+  end
+  p: Ptr[U8] = s
+  n: Usize = 0
+  while n < 63 and p[n] != 0
+    g_version_buf[n] = p[n]
+    n = n + 1
+  end
+  g_version_buf[n] = 0
+  g_version_len = n
+end
+
+@[nogc]
+def audio_probe_backend() -> U32
+  ensure_audio_init()
+  if (&g_probed).atomic_load(ord_acquire) != 0
+    return g_backend
+  end
+  if !(&g_probed).atomic_cas(0, 1, ord_acq_rel, ord_acquire)
+    return g_backend
+  end
+
+  pw_h: Ptr[U8]? = dlopen("libpipewire-0.3.so.0", rtld_now | rtld_local)
+  if pw_h != nil
+    g_backend = audio_backend_pipewire
+    ver_sym: Ptr[U8]? = dlsym(pw_h, "pw_get_library_version")
+    if ver_sym != nil
+      f = bitcast[@[nogc] Fn() -> Ptr[U8]?](ver_sym)
+      copy_cstr_to_version(f())
+    end
+  end
+
+  alsa_h: Ptr[U8]? = dlopen("libasound.so.2", rtld_now | rtld_local)
+  if alsa_h != nil
+    g_alsa_open = dlsym(alsa_h, "snd_pcm_open")
+    g_alsa_set_params = dlsym(alsa_h, "snd_pcm_set_params")
+    g_alsa_writei = dlsym(alsa_h, "snd_pcm_writei")
+    g_alsa_readi = dlsym(alsa_h, "snd_pcm_readi")
+    g_alsa_prepare = dlsym(alsa_h, "snd_pcm_prepare")
+    g_alsa_close = dlsym(alsa_h, "snd_pcm_close")
+    g_alsa_delay = dlsym(alsa_h, "snd_pcm_delay")
+    if g_backend == audio_backend_none
+      g_backend = audio_backend_alsa
+      ver_sym: Ptr[U8]? = dlsym(alsa_h, "snd_asoundlib_version")
+      if ver_sym != nil
+        f = bitcast[@[nogc] Fn() -> Ptr[U8]?](ver_sym)
+        copy_cstr_to_version(f())
+      end
+    end
+  end
+  g_backend
+end
+
+@[nogc]
+def audio_backend_version_ptr() -> Ptr[U8]
+  _ = audio_probe_backend()
+  &g_version_buf[0]
+end
+
+@[nogc]
+def audio_backend_version_len() -> Usize
+  _ = audio_probe_backend()
+  g_version_len
+end
+
+# ============================================================================
+# Windows WAVEFORMATEX / WAVEFORMATEXTENSIBLE & WinMM Structs
+# ============================================================================
+
+@[repr(C)]
+@[packed]
+struct WaveFormatEx
+  w_format_tag: U16
+  n_channels: U16
+  n_samples_per_sec: U32
+  n_avg_bytes_per_sec: U32
+  n_block_align: U16
+  w_bits_per_sample: U16
+  cb_size: U16
+end
+
+@[repr(C)]
+@[packed]
+struct WaveFormatExtensible
+  fmt: WaveFormatEx
+  w_valid_bits_per_sample: U16
+  dw_channel_mask: U32
+  sub_format: StaticArray[U8, 16]
+end
+
+@[repr(C)]
+@[packed]
+struct WaveOutCapsA
+  w_mid: U16
+  w_pid: U16
+  v_driver_version: U32
+  sz_pname: StaticArray[U8, 32]
+  dw_formats: U32
+  w_channels: U16
+  w_reserved1: U16
+  dw_support: U32
+end
+
+@[repr(C)]
+@[packed]
+struct WaveOutCapsW
+  w_mid: U16
+  w_pid: U16
+  v_driver_version: U32
+  sz_pname: StaticArray[U16, 32]
+  dw_formats: U32
+  w_channels: U16
+  w_reserved1: U16
+  dw_support: U32
+end
+
+@[repr(C)]
+@[packed]
+struct WaveInCapsA
+  w_mid: U16
+  w_pid: U16
+  v_driver_version: U32
+  sz_pname: StaticArray[U8, 32]
+  dw_formats: U32
+  w_channels: U16
+  w_reserved1: U16
+end
+
+@[repr(C)]
+@[packed]
+struct WaveInCapsW
+  w_mid: U16
+  w_pid: U16
+  v_driver_version: U32
+  sz_pname: StaticArray[U16, 32]
+  dw_formats: U32
+  w_channels: U16
+  w_reserved1: U16
+end
+
+@[repr(C)]
+struct WaveHdr
+  lp_data: Ptr[U8]?
+  dw_buffer_length: U32
+  dw_bytes_recorded: U32
+  dw_user: Usize
+  dw_flags: U32
+  dw_loops: U32
+  lp_next: Ptr[WaveHdr]?
+  reserved: Usize
+end
+
+static_assert(sizeof[WaveFormatEx]() == 18, "WaveFormatEx must be 18 bytes")
+static_assert(sizeof[WaveFormatExtensible]() == 40, "WaveFormatExtensible must be 40 bytes")
+static_assert(offsetof[WaveFormatExtensible, w_valid_bits_per_sample]() == 18, "wValidBitsPerSample offset must be 18")
+static_assert(offsetof[WaveFormatExtensible, dw_channel_mask]() == 20, "dwChannelMask offset must be 20")
+static_assert(offsetof[WaveFormatExtensible, sub_format]() == 24, "subFormat offset must be 24")
+static_assert(sizeof[WaveOutCapsA]() == 52, "WaveOutCapsA must be 52 bytes")
+static_assert(sizeof[WaveOutCapsW]() == 84, "WaveOutCapsW must be 84 bytes")
+static_assert(sizeof[WaveInCapsA]() == 48, "WaveInCapsA must be 48 bytes")
+static_assert(sizeof[WaveInCapsW]() == 80, "WaveInCapsW must be 80 bytes")
+
+@[nogc]
+def fill_default_mix_wfe(wfe: Ptr[WaveFormatExtensible]) -> Void
+  wfe.fmt.w_format_tag = 0xFFFE
+  wfe.fmt.n_channels = 2
+  wfe.fmt.n_samples_per_sec = 48000
+  wfe.fmt.n_avg_bytes_per_sec = 384000
+  wfe.fmt.n_block_align = 8
+  wfe.fmt.w_bits_per_sample = 32
+  wfe.fmt.cb_size = 22
+  wfe.w_valid_bits_per_sample = 32
+  wfe.dw_channel_mask = 3
+  # KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+  wfe.sub_format[0] = 0x03
+  wfe.sub_format[1] = 0x00
+  wfe.sub_format[2] = 0x00
+  wfe.sub_format[3] = 0x00
+  wfe.sub_format[4] = 0x00
+  wfe.sub_format[5] = 0x00
+  wfe.sub_format[6] = 0x10
+  wfe.sub_format[7] = 0x00
+  wfe.sub_format[8] = 0x80
+  wfe.sub_format[9] = 0x00
+  wfe.sub_format[10] = 0x00
+  wfe.sub_format[11] = 0xAA
+  wfe.sub_format[12] = 0x00
+  wfe.sub_format[13] = 0x38
+  wfe.sub_format[14] = 0x9B
+  wfe.sub_format[15] = 0x71
+end
+
+# ============================================================================
+# Shared Stream State & Ring Buffers
+# ============================================================================
+
+const audio_ring_frames: Usize = 16384
+const audio_ring_mask: U64 = 16383
+const capture_ring_frames: Usize = 8192
+const capture_ring_mask: U64 = 8191
+const capture_max_packet_frames: Usize = 2048
+
+const hr_e_nointerface: I32 = -2147467262
+const hr_e_outofmemory: I32 = -2147024882
+const hr_e_invalidarg: I32 = -2147024809
+const hr_audclnt_e_buf_too_large: I32 = -2004287482
+const hr_audclnt_s_buf_empty: I32 = 0x08890001
+
+@[repr(C)]
+struct AudioStreamState
+  initialized: U32
+  running: U32
+  stopping: U32
+  pump_started: U32
+  writer_started: U32
+  event_handle: Usize
+  owner_client: Ptr[U8]?
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  is_float: U8
+  preroll_done: U8
+  buffer_frames: U32
+  frames_written: U64
+  ring_write_pos: U64
+  ring_read_pos: U64
+  alsa_delay_frames: U64
+  alsa_delay_ns: U64
+  volume: F32
+  alsa_pcm: Ptr[U8]?
+end
+
+g_stream: AudioStreamState = AudioStreamState.zero()
+g_audio_staging: StaticArray[U8, 524288] = StaticArray[U8, 524288].zero()
+g_audio_ring: StaticArray[U8, 524288] = StaticArray[U8, 524288].zero()
+g_secondary_silence: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+g_ring_lock: U32 = 0
+g_alsa_lock: U32 = 0
+
+g_simple_vol: F32 = 1.0
+g_simple_mute: I32 = 0
+g_alsa_epipe_count: U64 = 0
+g_ring_overflow_count: U64 = 0
+
+@[nogc]
+def opt_ptr_eq(a: Ptr[U8]?, b: Ptr[U8]) -> Bool
+  if a == nil
+    return false
+  end
+  ap: Ptr[U8] = a
+  ap == b
+end
+
+@[nogc]
+def now_monotonic_ns() -> U64
+  ts: Timespec = Timespec.zero()
+  _ = clock_gettime(clock_monotonic, &ts)
+  sec_ns: U64 = ts.tv_sec.to_u64 * 1000000000
+  sec_ns + ts.tv_nsec.to_u64
+end
+
+@[nogc]
+def sleep_ns(ns: U64) -> Void
+  ts: Timespec = Timespec.new((ns / 1000000000).to_isize, (ns % 1000000000).to_isize)
+  _ = nanosleep(&ts, nil)
+end
+
+@[nogc]
+def estimated_alsa_delay_frames_locked() -> U64
+  running: Bool = (&g_stream.running).atomic_load(ord_acquire) != 0
+  audio_estimated_alsa_delay(
+    running,
+    g_stream.alsa_delay_frames,
+    g_stream.alsa_delay_ns,
+    now_monotonic_ns(),
+    g_stream.sample_rate
+  )
+end
+
+@[nogc]
+def update_alsa_delay_estimate_locked(pcm: Ptr[U8]?, written_frames: Usize) -> Void
+  measured: U64 = 0
+  if pcm != nil and g_alsa_delay != nil
+    delay_fn = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[Isize]) -> I32](g_alsa_delay)
+    d: Isize = 0
+    if delay_fn(pcm, &d) == 0 and d > 0
+      measured = d.to_u64
+    end
+  end
+  if measured == 0
+    measured = estimated_alsa_delay_frames_locked() + written_frames.to_u64
+  end
+  g_stream.alsa_delay_ns = now_monotonic_ns()
+  g_stream.alsa_delay_frames = measured
+end
+
+# Writes an entire interleaved PCM chunk to ALSA/PipeWire, continuing across
+# partial writes, -EINTR / -EAGAIN, and -EPIPE / -ESTRPIPE recovery.
+@[nogc]
+def write_alsa_frames_with_retry(
+  pcm: Ptr[U8]?,
+  write_fn_raw: Ptr[U8]?,
+  prepare_fn_raw: Ptr[U8]?,
+  data: Ptr[U8],
+  frame_bytes: Usize,
+  frame_count: Usize
+) -> Usize
+  if frame_count == 0 or frame_bytes == 0 or write_fn_raw == nil
+    return 0
+  end
+  write_fn = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], Usize) -> Isize](write_fn_raw)
+  sent: Usize = 0
+  retries: U32 = 0
+  while sent < frame_count and retries < 32
+    ptr: Ptr[U8] = data.offset((sent * frame_bytes).to_isize)
+    rc: Isize = write_fn(pcm, ptr, frame_count - sent)
+    if rc > 0
+      sent = sent + rc.to_usize
+      next
+    end
+    retries = retries + 1
+    if rc == -4
+      next
+    end
+    if rc == -11
+      sleep_ns(1000000)
+      next
+    end
+    if rc == -32 or rc == -86
+      _ = (&g_alsa_epipe_count).atomic_add(1, ord_monotonic)
+      if prepare_fn_raw != nil
+        prep = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](prepare_fn_raw)
+        _ = prep(pcm)
+      end
+      next
+    end
+    break
+  end
+  sent
+end
+
+# Reads interleaved PCM frames from ALSA/PipeWire capture device with retry/recovery.
+@[nogc]
+def read_alsa_frames_with_retry(
+  pcm: Ptr[U8]?,
+  read_fn_raw: Ptr[U8]?,
+  prepare_fn_raw: Ptr[U8]?,
+  dst: Ptr[U8],
+  frame_bytes: Usize,
+  frame_count: Usize
+) -> Usize
+  if frame_count == 0 or frame_bytes == 0 or read_fn_raw == nil
+    return 0
+  end
+  read_fn = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], Usize) -> Isize](read_fn_raw)
+  got: Usize = 0
+  retries: U32 = 0
+  while got < frame_count and retries < 32
+    ptr: Ptr[U8] = dst.offset((got * frame_bytes).to_isize)
+    rc: Isize = read_fn(pcm, ptr, frame_count - got)
+    if rc > 0
+      got = got + rc.to_usize
+      next
+    end
+    retries = retries + 1
+    if rc == -4
+      next
+    end
+    if rc == -11
+      sleep_ns(1000000)
+      next
+    end
+    if rc == -32 or rc == -86
+      if prepare_fn_raw != nil
+        prep = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](prepare_fn_raw)
+        _ = prep(pcm)
+      end
+      next
+    end
+    break
+  end
+  got
+end
+
+@[nogc]
+def open_alsa_pcm_dir(
+  direction: I32,
+  channels: U16,
+  sample_rate: U32,
+  bits_per_sample: U16,
+  is_float: Bool,
+  latency_us: U32
+) -> Ptr[U8]?
+  if g_alsa_open == nil or g_alsa_set_params == nil
+    return nil
+  end
+  open_fn = bitcast[@[nogc] Fn(Ptr[Ptr[U8]?], Ptr[U8], I32, I32) -> I32](g_alsa_open)
+  set_params_fn = bitcast[@[nogc] Fn(Ptr[U8]?, I32, I32, U32, U32, I32, U32) -> I32](g_alsa_set_params)
+  # SND_PCM_FORMAT_FLOAT_LE=14, SND_PCM_FORMAT_S32_LE=10, SND_PCM_FORMAT_S16_LE=2
+  alsa_fmt: I32 = 2
+  if is_float
+    alsa_fmt = 14
+  elsif bits_per_sample == 32
+    alsa_fmt = 10
+  end
+
+  i: I32 = 0
+  while i < 3
+    dev_name: Ptr[U8] = "default"
+    if i == 1
+      dev_name = "pipewire"
+    elsif i == 2
+      dev_name = "pulse"
+    end
+    pcm: Ptr[U8]? = nil
+    if open_fn(&pcm, dev_name, direction, 0) == 0 and pcm != nil
+      if set_params_fn(pcm, alsa_fmt, 3, channels.to_u32, sample_rate, 1, latency_us) == 0
+        return pcm
+      end
+      if g_alsa_close != nil
+        close_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](g_alsa_close)
+        _ = close_fn(pcm)
+      end
+    end
+    i = i + 1
+  end
+  nil
+end
+
+@[nogc]
+def audio_open_direct_alsa_pcm(channels: U16, sample_rate: U32, bits_per_sample: U16, is_float: Bool, latency_us: U32) -> Ptr[U8]?
+  _ = audio_probe_backend()
+  open_alsa_pcm_dir(0, channels, sample_rate, bits_per_sample, is_float, latency_us)
+end
+
+@[nogc]
+def audio_write_direct_alsa_pcm(pcm: Ptr[U8]?, data: Ptr[U8], frames: Usize) -> Isize
+  if pcm == nil or g_alsa_writei == nil
+    return -1
+  end
+  write_fn = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], Usize) -> Isize](g_alsa_writei)
+  n: Isize = write_fn(pcm, data, frames)
+  if n < 0
+    if g_alsa_prepare != nil
+      prep = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](g_alsa_prepare)
+      _ = prep(pcm)
+    end
+    return write_fn(pcm, data, frames)
+  end
+  n
+end
+
+@[nogc]
+def audio_close_direct_alsa_pcm(pcm: Ptr[U8]?) -> Void
+  if pcm == nil or g_alsa_close == nil
+    return
+  end
+  close_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](g_alsa_close)
+  _ = close_fn(pcm)
+end
+
+# ============================================================================
+# Background Event Pump & Blocking ALSA Playback Threads
+# ============================================================================
+
+@[nogc]
+def audio_event_pump_thread(_arg: Ptr[U8]?) -> Ptr[U8]?
+  os_split_guard_page()
+  period_ns: U64 = 10000000
+  next_tick_ns: U64 = now_monotonic_ns() + period_ns
+  while true
+    now_ns: U64 = now_monotonic_ns()
+    if next_tick_ns > now_ns
+      sleep_ns(next_tick_ns - now_ns)
+    end
+    post_ns: U64 = now_monotonic_ns()
+    next_tick_ns = audio_next_tick_ns(next_tick_ns, post_ns, period_ns)
+    ev: Usize = (&g_stream.event_handle).atomic_load(ord_acquire)
+    if ev == 0
+      next
+    end
+    running: Bool = (&g_stream.running).atomic_load(ord_acquire) != 0
+    stopping: Bool = (&g_stream.stopping).atomic_load(ord_acquire) != 0
+    shutting_down: Bool = os_is_shutting_down()
+    w: U64 = (&g_stream.ring_write_pos).atomic_load(ord_acquire)
+    r: U64 = (&g_stream.ring_read_pos).atomic_load(ord_acquire)
+    if audio_should_signal_event(running, stopping, shutting_down, w, r, g_stream.buffer_frames)
+      _ = os_set_event(ev)
+    end
+  end
+  nil
+end
+
+@[nogc]
+def audio_playback_thread(_arg: Ptr[U8]?) -> Ptr[U8]?
+  os_split_guard_page()
+  local_buf: StaticArray[U8, 30720] = StaticArray[U8, 30720].zero()
+  preroll_buf: StaticArray[U8, 15360] = StaticArray[U8, 15360].zero()
+  last_stats_ns: U64 = now_monotonic_ns()
+  period_writes: U64 = 0
+  period_frames: U64 = 0
+  period_empty: U64 = 0
+
+  while true
+    running: Bool = (&g_stream.running).atomic_load(ord_acquire) != 0
+    stopping: Bool = (&g_stream.stopping).atomic_load(ord_acquire) != 0
+    if os_is_shutting_down() or !running or stopping
+      sleep_ns(2000000)
+      next
+    end
+
+    spin_lock(&g_alsa_lock)
+    pcm: Ptr[U8]? = g_stream.alsa_pcm
+    if pcm == nil or g_alsa_writei == nil
+      spin_unlock(&g_alsa_lock)
+      sleep_ns(10000000)
+      r2: Bool = (&g_stream.running).atomic_load(ord_acquire) != 0
+      s2: Bool = (&g_stream.stopping).atomic_load(ord_acquire) != 0
+      if r2 and !s2
+        spin_lock(&g_ring_lock)
+        w: U64 = (&g_stream.ring_write_pos).atomic_load(ord_monotonic)
+        r: U64 = (&g_stream.ring_read_pos).atomic_load(ord_monotonic)
+        if w > r
+          step_max: U64 = max_u64(g_stream.sample_rate.to_u64 / 100, 1)
+          step: U64 = min_u64(w - r, step_max)
+          (&g_stream.ring_read_pos).atomic_store(r + step, ord_release)
+        end
+        spin_unlock(&g_ring_lock)
+      end
+      next
+    end
+
+    if audio_should_throttle_alsa(estimated_alsa_delay_frames_locked(), g_stream.sample_rate)
+      spin_unlock(&g_alsa_lock)
+      sleep_ns(2000000)
+      next
+    end
+
+    spin_lock(&g_ring_lock)
+    w: U64 = (&g_stream.ring_write_pos).atomic_load(ord_monotonic)
+    r: U64 = (&g_stream.ring_read_pos).atomic_load(ord_monotonic)
+    avail: U64 = 0
+    if w > r
+      avail = w - r
+    end
+    if avail == 0
+      spin_unlock(&g_ring_lock)
+      spin_unlock(&g_alsa_lock)
+      period_empty = period_empty + 1
+      sleep_ns(2000000)
+      next
+    end
+
+    chunk_frames: Usize = audio_alsa_period_chunk(g_stream.sample_rate, avail)
+    fb: Usize = audio_frame_bytes(g_stream.channels, g_stream.bits_per_sample)
+    audio_ring_read(&local_buf[0], &g_audio_ring[0], r, chunk_frames, fb, audio_ring_frames)
+    (&g_stream.ring_read_pos).atomic_store(r + chunk_frames.to_u64, ord_release)
+    remaining_ring: U64 = avail - chunk_frames.to_u64
+    spin_unlock(&g_ring_lock)
+
+    if g_stream.preroll_done == 0
+      g_stream.preroll_done = 1
+      preroll_frames: Usize = audio_alsa_preroll_frames(g_stream.sample_rate)
+      psent: Usize = write_alsa_frames_with_retry(pcm, g_alsa_writei, g_alsa_prepare, &preroll_buf[0], fb, preroll_frames)
+      update_alsa_delay_estimate_locked(pcm, psent)
+    end
+
+    written: Usize = write_alsa_frames_with_retry(pcm, g_alsa_writei, g_alsa_prepare, &local_buf[0], fb, chunk_frames)
+    update_alsa_delay_estimate_locked(pcm, written)
+    period_writes = period_writes + 1
+    period_frames = period_frames + written.to_u64
+
+    if audio_trace_enabled()
+      now_ns: U64 = now_monotonic_ns()
+      if now_ns >= last_stats_ns + 1000000000
+        trace_emit_stats(
+          period_frames,
+          period_writes,
+          period_empty,
+          (&g_alsa_epipe_count).atomic_load(ord_monotonic),
+          (&g_ring_overflow_count).atomic_load(ord_monotonic),
+          remaining_ring,
+          g_stream.alsa_delay_frames,
+          g_stream.sample_rate,
+          g_stream.buffer_frames
+        )
+        last_stats_ns = now_ns
+        period_writes = 0
+        period_frames = 0
+        period_empty = 0
+      end
+    end
+    spin_unlock(&g_alsa_lock)
+
+    cap_wake: U64 = max_u64(g_stream.buffer_frames.to_u64, 480)
+    if remaining_ring < cap_wake and (&g_stream.pump_started).atomic_load(ord_acquire) == 0
+      ev: Usize = (&g_stream.event_handle).atomic_load(ord_acquire)
+      if ev != 0
+        _ = os_set_event(ev)
+      end
+    end
+  end
+  nil
+end
+
+# ============================================================================
+# COM GUIDs & Vtable Structs (Win64 ABI)
+# ============================================================================
+
+@[repr(C)]
+struct ComGuid
+  d1: U32
+  d2: U16
+  d3: U16
+  d4: StaticArray[U8, 8]
+end
+
+@[nogc]
+def guid_eq_parts(
+  a: Ptr[ComGuid],
+  d1: U32,
+  d2: U16,
+  d3: U16,
+  b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8, b6: U8, b7: U8
+) -> Bool
+  a.d1 == d1 and a.d2 == d2 and a.d3 == d3 and \
+    a.d4[0] == b0 and a.d4[1] == b1 and a.d4[2] == b2 and a.d4[3] == b3 and \
+    a.d4[4] == b4 and a.d4[5] == b5 and a.d4[6] == b6 and a.d4[7] == b7
+end
+
+@[nogc]
+def is_iid_iunknown(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+end
+
+@[nogc]
+def is_iid_iaudioclient(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2)
+end
+
+@[nogc]
+def is_iid_iaudioclient2(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x726778CD, 0xF60A, 0x4EDA, 0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA)
+end
+
+@[nogc]
+def is_iid_iaudioclient3(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42)
+end
+
+@[nogc]
+def is_iid_iaudiorenderclient(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2)
+end
+
+@[nogc]
+def is_iid_iaudiocaptureclient(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17)
+end
+
+@[nogc]
+def is_iid_iaudioclock(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xCD63314F, 0x3FBA, 0x4A1B, 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7)
+end
+
+@[nogc]
+def is_iid_isimpleaudiovolume(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8)
+end
+
+@[nogc]
+def is_iid_iaudiosessioncontrol(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xF4B1A599, 0x7266, 0x4319, 0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD)
+end
+
+@[nogc]
+def is_iid_iaudiosessioncontrol2(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xBFB7FF88, 0x7239, 0x4FC9, 0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D)
+end
+
+@[nogc]
+def is_iid_iaudiosessionmanager(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4)
+end
+
+@[nogc]
+def is_iid_iaudiosessionmanager2(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F)
+end
+
+@[nogc]
+def is_iid_immdevice(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0xD666063F, 0x1587, 0x4E43, 0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F)
+end
+
+@[nogc]
+def is_iid_immendpoint(g: Ptr[ComGuid]) -> Bool
+  guid_eq_parts(g, 0x1BE09788, 0x6894, 0x4089, 0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5)
+end
+
+# Forward-compatible COM vtables (all Win64 calling convention on x86_64)
+
+@[repr(C)]
+struct IAudioRenderClientVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_buffer: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[Ptr[U8]?]) -> I32
+  release_buffer: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, U32) -> I32
+end
+
+@[repr(C)]
+struct IAudioCaptureClientVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_buffer: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U8]?], Ptr[U32], Ptr[U32], Ptr[U64]?, Ptr[U64]?) -> I32
+  release_buffer: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32) -> I32
+  get_next_packet_size: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+end
+
+@[repr(C)]
+struct IAudioClockVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_frequency: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U64]) -> I32
+  get_position: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U64], Ptr[U64]?) -> I32
+  get_characteristics: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+end
+
+@[repr(C)]
+struct IAudioClientVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  initialize: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, U32, I64, I64, Ptr[WaveFormatEx]?, Ptr[U8]?) -> I32
+  get_buffer_size: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+  get_stream_latency: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[I64]) -> I32
+  get_current_padding: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+  is_format_supported: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[WaveFormatEx]?, Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  get_mix_format: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[WaveFormatEx]?]) -> I32
+  get_device_period: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[I64]?, Ptr[I64]?) -> I32
+  start: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> I32
+  stop: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> I32
+  reset: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> I32
+  set_event_handle: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Usize) -> I32
+  get_service: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  # IAudioClient2 (slots 15..17)
+  is_offload_capable: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[I32]) -> I32
+  set_client_properties: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+  get_buffer_size_limits: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[WaveFormatEx]?, I32, Ptr[I64]?, Ptr[I64]?) -> I32
+  # IAudioClient3 (slots 18..20)
+  get_shared_mode_engine_period: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[WaveFormatEx]?, Ptr[U32], Ptr[U32], Ptr[U32], Ptr[U32]) -> I32
+  get_current_shared_mode_engine_period: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[WaveFormatEx]?], Ptr[U32]) -> I32
+  initialize_shared_audio_stream: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, U32, Ptr[WaveFormatEx]?, Ptr[U8]?) -> I32
+end
+
+@[repr(C)]
+struct ISimpleAudioVolumeVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  set_master_volume: @[nogc] @[callconv("win64")] Fn(Ptr[U8], F32, Ptr[U8]?) -> I32
+  get_master_volume: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[F32]) -> I32
+  set_mute: @[nogc] @[callconv("win64")] Fn(Ptr[U8], I32, Ptr[U8]?) -> I32
+  get_mute: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[I32]) -> I32
+end
+
+@[repr(C)]
+struct IAudioSessionControl2Vtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_state: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+  get_display_name: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U16]?]) -> I32
+  set_display_name: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U16]?, Ptr[U8]?) -> I32
+  get_icon_path: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U16]?]) -> I32
+  set_icon_path: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U16]?, Ptr[U8]?) -> I32
+  get_grouping_param: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[ComGuid]) -> I32
+  set_grouping_param: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[ComGuid]?, Ptr[U8]?) -> I32
+  register_audio_session_notification: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+  unregister_audio_session_notification: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+  get_session_identifier: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U16]?]) -> I32
+  get_session_instance_identifier: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U16]?]) -> I32
+  get_process_id: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+  is_system_sounds_session: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> I32
+  set_ducking_preference: @[nogc] @[callconv("win64")] Fn(Ptr[U8], I32) -> I32
+end
+
+@[repr(C)]
+struct IAudioSessionEnumeratorVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_count: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[I32]) -> I32
+  get_session: @[nogc] @[callconv("win64")] Fn(Ptr[U8], I32, Ptr[Ptr[U8]?]) -> I32
+end
+
+@[repr(C)]
+struct IAudioSessionManager2Vtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_audio_session_control: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[ComGuid]?, U32, Ptr[Ptr[U8]?]) -> I32
+  get_simple_audio_volume: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[ComGuid]?, U32, Ptr[Ptr[U8]?]) -> I32
+  get_session_enumerator: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U8]?]) -> I32
+  register_session_notification: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+  unregister_session_notification: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+  register_duck_notification: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U16]?, Ptr[U8]?) -> I32
+  unregister_duck_notification: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+end
+
+@[repr(C)]
+struct PropertyKey
+  fmtid: StaticArray[U8, 16]
+  pid: U32
+end
+
+@[repr(C)]
+struct PropVariant
+  vt: U16
+  w_reserved1: U16
+  w_reserved2: U16
+  w_reserved3: U16
+  val1: Usize
+  val2: Usize
+end
+
+@[repr(C)]
+struct IPropertyStoreVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_count: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+  get_at: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[PropertyKey]) -> I32
+  get_value: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[PropertyKey], Ptr[PropVariant]) -> I32
+  set_value: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[PropertyKey], Ptr[PropVariant]) -> I32
+  commit: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> I32
+end
+
+@[repr(C)]
+struct IMMDeviceVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  activate: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, U32, Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  open_property_store: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[Ptr[U8]?]) -> I32
+  get_id: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[Ptr[U16]?]) -> I32
+  get_state: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+end
+
+@[repr(C)]
+struct IMMEndpointVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_data_flow: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+end
+
+@[repr(C)]
+struct IMMDeviceCollectionVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  get_count: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U32]) -> I32
+  item: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[Ptr[U8]?]) -> I32
+end
+
+@[repr(C)]
+struct IMMDeviceEnumeratorVtbl
+  query_interface: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32
+  add_ref: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  release: @[nogc] @[callconv("win64")] Fn(Ptr[U8]) -> U32
+  enum_audio_endpoints: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, U32, Ptr[Ptr[U8]?]) -> I32
+  get_default_audio_endpoint: @[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, U32, Ptr[Ptr[U8]?]) -> I32
+  get_device: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U16]?, Ptr[Ptr[U8]?]) -> I32
+  register_endpoint_notification_callback: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+  unregister_endpoint_notification_callback: @[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[U8]?) -> I32
+end
+
+# ============================================================================
+# COM Object Structs & Capture State
+# ============================================================================
+
+@[repr(C)]
+struct CaptureClientState
+  ref_count: U32
+  running: U32
+  destroyed: U32
+  thread_started: U32
+  event_handle: Usize
+  ring_lock: U32
+  ring_write_pos: U64
+  ring_read_pos: U64
+  dev_pos: U64
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  is_float: U8
+  has_hardware: U8
+  frame_bytes: Usize
+  period_frames: Usize
+  alsa_pcm: Ptr[U8]?
+  ring: StaticArray[U8, 131072]
+  staging: StaticArray[U8, 32768]
+end
+
+@[repr(C)]
+struct AudioRenderClientObj
+  lp_vtbl: Ptr[IAudioRenderClientVtbl]?
+  owner: Ptr[U8]?
+end
+
+@[repr(C)]
+struct AudioCaptureClientObj
+  lp_vtbl: Ptr[IAudioCaptureClientVtbl]?
+  owner: Ptr[U8]?
+end
+
+@[repr(C)]
+struct AudioClockObj
+  lp_vtbl: Ptr[IAudioClockVtbl]?
+end
+
+@[repr(C)]
+struct AudioClientObj
+  lp_vtbl: Ptr[IAudioClientVtbl]?
+  ref_count: U32
+  is_static: U8
+  is_primary: U8
+  is_capture: U8
+  running: U8
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  is_float: U8
+  buffer_frames: U32
+  event_handle: Usize
+  staging_ptr: Ptr[U8]?
+  staging_bytes: Usize
+  cap_state: Ptr[CaptureClientState]?
+  render_client: AudioRenderClientObj
+  capture_client: AudioCaptureClientObj
+end
+
+@[repr(C)]
+struct SimpleAudioVolumeObj
+  lp_vtbl: Ptr[ISimpleAudioVolumeVtbl]?
+end
+
+@[repr(C)]
+struct AudioSessionControlObj
+  lp_vtbl: Ptr[IAudioSessionControl2Vtbl]?
+end
+
+@[repr(C)]
+struct AudioSessionEnumObj
+  lp_vtbl: Ptr[IAudioSessionEnumeratorVtbl]?
+end
+
+@[repr(C)]
+struct AudioSessionManagerObj
+  lp_vtbl: Ptr[IAudioSessionManager2Vtbl]?
+end
+
+@[repr(C)]
+struct PropStoreObj
+  lp_vtbl: Ptr[IPropertyStoreVtbl]?
+  is_capture: U8
+end
+
+@[repr(C)]
+struct MMEndpointObj
+  lp_vtbl: Ptr[IMMEndpointVtbl]?
+  is_capture: U8
+end
+
+@[repr(C)]
+struct MMDeviceObj
+  lp_vtbl: Ptr[IMMDeviceVtbl]?
+  is_capture: U8
+end
+
+@[repr(C)]
+struct MMDeviceCollectionObj
+  lp_vtbl: Ptr[IMMDeviceCollectionVtbl]?
+  count: U32
+  flow_kind: U32
+end
+
+@[repr(C)]
+struct MMDeviceEnumeratorObj
+  lp_vtbl: Ptr[IMMDeviceEnumeratorVtbl]?
+end
+
+# ============================================================================
+# Capture Client Refcounting & Capture Thread
+# ============================================================================
+
+@[nogc]
+def cap_state_retain(st: Ptr[CaptureClientState]) -> Void
+  _ = (&st.ref_count).atomic_add(1, ord_acq_rel)
+end
+
+@[nogc]
+def cap_state_release(st: Ptr[CaptureClientState]) -> Void
+  prev: U32 = (&st.ref_count).atomic_sub(1, ord_acq_rel)
+  if prev == 1
+    if st.alsa_pcm != nil
+      audio_close_direct_alsa_pcm(st.alsa_pcm)
+      st.alsa_pcm = nil
+    end
+    free(bitcast[Ptr[U8]?](st))
+  end
+end
+
+@[nogc]
+def audio_capture_thread(raw_arg: Ptr[U8]?) -> Ptr[U8]?
+  os_split_guard_page()
+  if raw_arg == nil
+    return nil
+  end
+  st: Ptr[CaptureClientState] = bitcast[Ptr[CaptureClientState]](raw_arg)
+  local_buf: StaticArray[U8, 15360] = StaticArray[U8, 15360].zero()
+
+  while (&st.destroyed).atomic_load(ord_acquire) == 0 and !os_is_shutting_down()
+    if (&st.running).atomic_load(ord_acquire) == 0
+      sleep_ns(5000000)
+      next
+    end
+    fb: Usize = st.frame_bytes
+    if fb < 2
+      fb = 2
+    elsif fb > 16
+      fb = 16
+    end
+    want: Usize = st.period_frames
+    if want < 64
+      want = 64
+    elsif want > 960
+      want = 960
+    end
+    captured: Usize = 0
+    if st.alsa_pcm != nil and g_alsa_readi != nil
+      captured = read_alsa_frames_with_retry(st.alsa_pcm, g_alsa_readi, g_alsa_prepare, &local_buf[0], fb, want)
+      if captured == 0
+        sleep_ns(5000000)
+        next
+      end
+    else
+      sleep_ns(10000000)
+      mem_zero(&local_buf[0], want * fb)
+      captured = want
+    end
+
+    spin_lock(&st.ring_lock)
+    w: U64 = (&st.ring_write_pos).atomic_load(ord_monotonic)
+    r: U64 = (&st.ring_read_pos).atomic_load(ord_monotonic)
+    res: RingWriteResult = audio_ring_write(&st.ring[0], &local_buf[0], w, r, captured, fb, capture_ring_frames)
+    if res.overflowed
+      (&st.ring_read_pos).atomic_store(res.new_read_pos, ord_monotonic)
+    end
+    (&st.ring_write_pos).atomic_store(res.new_write_pos, ord_release)
+    spin_unlock(&st.ring_lock)
+
+    ev: Usize = (&st.event_handle).atomic_load(ord_acquire)
+    if ev != 0
+      _ = os_set_event(ev)
+    end
+  end
+  cap_state_release(st)
+  nil
+end
+
+# ============================================================================
+# COM Helper Implementations
+# ============================================================================
+
+@[nogc]
+def alloc_utf16_ascii(s: Ptr[U8], len: Usize) -> Ptr[U16]?
+  raw: Ptr[U8]? = malloc((len + 1) * 2)
+  if raw == nil
+    return nil
+  end
+  dst: Ptr[U16] = bitcast[Ptr[U16]](raw)
+  i: Usize = 0
+  while i < len
+    dst[i] = s[i].to_u16
+    i = i + 1
+  end
+  dst[len] = 0
+  dst
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_qi(self_raw: Ptr[U8], _riid: Ptr[U8]?, out: Ptr[Ptr[U8]?]) -> I32
+  out.* = self_raw
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_add_ref(_self: Ptr[U8]) -> U32
+  2
+end
+
+@[nogc]
+@[callconv("win64")]
+def com_release(_self: Ptr[U8]) -> U32
+  1
+end
+
+# ============================================================================
+# IAudioClock Implementation
+# ============================================================================
+
+@[nogc]
+@[callconv("win64")]
+def clk_get_frequency(_self: Ptr[U8], out: Ptr[U64]) -> I32
+  sr: U64 = g_stream.sample_rate.to_u64
+  if sr < 8000
+    sr = 8000
+  end
+  out.* = sr
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def clk_get_position(_self: Ptr[U8], out_pos: Ptr[U64], out_qpc: Ptr[U64]?) -> I32
+  out_pos.* = (&g_stream.ring_read_pos).atomic_load(ord_acquire)
+  if out_qpc != nil
+    qp: Ptr[U64] = out_qpc
+    qp.* = now_monotonic_ns() / 100
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def clk_get_characteristics(_self: Ptr[U8], out: Ptr[U32]) -> I32
+  out.* = 1
+  0
+end
+
+# ============================================================================
+# IAudioRenderClient Implementation
+# ============================================================================
+
+@[nogc]
+@[callconv("win64")]
+def rc_get_buffer(self_raw: Ptr[U8], num_frames: U32, out_data: Ptr[Ptr[U8]?]) -> I32
+  rc: Ptr[AudioRenderClientObj] = bitcast[Ptr[AudioRenderClientObj]](self_raw)
+  if rc.owner != nil
+    owner: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](rc.owner)
+    if owner.is_primary == 0
+      fb: Usize = audio_frame_bytes(owner.channels, owner.bits_per_sample)
+      need: Usize = num_frames.to_usize * fb
+      if need == 0
+        out_data.* = &g_secondary_silence[0]
+        return 0
+      end
+      if owner.staging_ptr == nil or owner.staging_bytes < need
+        if owner.staging_ptr != nil
+          free(owner.staging_ptr)
+          owner.staging_ptr = nil
+          owner.staging_bytes = 0
+        end
+        raw: Ptr[U8]? = malloc(need)
+        if raw == nil
+          return hr_e_outofmemory
+        end
+        owner.staging_ptr = raw
+        owner.staging_bytes = need
+      end
+      out_data.* = owner.staging_ptr
+      return 0
+    end
+  end
+  if num_frames.to_usize > audio_ring_frames
+    return hr_audclnt_e_buf_too_large
+  end
+  out_data.* = &g_audio_staging[0]
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def rc_release_buffer(self_raw: Ptr[U8], num_frames: U32, flags: U32) -> I32
+  rc: Ptr[AudioRenderClientObj] = bitcast[Ptr[AudioRenderClientObj]](self_raw)
+  if rc.owner != nil
+    owner: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](rc.owner)
+    if owner.is_primary == 0
+      if owner.event_handle != 0
+        _ = os_set_event(owner.event_handle)
+      end
+      return 0
+    end
+  end
+  fb: Usize = audio_frame_bytes(g_stream.channels, g_stream.bits_per_sample)
+  copy_frames: Usize = min_usize(num_frames.to_usize, audio_ring_frames)
+  total_bytes: Usize = copy_frames * fb
+  if (flags & 0x2) != 0 or g_simple_mute != 0
+    mem_zero(&g_audio_staging[0], total_bytes)
+  elsif g_simple_vol < 0.999.to_f32
+    if g_stream.is_float != 0 and g_stream.bits_per_sample == 32
+      audio_apply_gain_f32(&g_audio_staging[0], total_bytes, g_simple_vol)
+    elsif g_stream.is_float == 0 and g_stream.bits_per_sample == 16
+      audio_apply_gain_s16(&g_audio_staging[0], total_bytes, g_simple_vol)
+    end
+  end
+  if copy_frames > 0
+    spin_lock(&g_ring_lock)
+    w: U64 = (&g_stream.ring_write_pos).atomic_load(ord_monotonic)
+    r: U64 = (&g_stream.ring_read_pos).atomic_load(ord_monotonic)
+    res: RingWriteResult = audio_ring_write(&g_audio_ring[0], &g_audio_staging[0], w, r, copy_frames, fb, audio_ring_frames)
+    if res.overflowed
+      _ = (&g_ring_overflow_count).atomic_add(1, ord_monotonic)
+      (&g_stream.ring_read_pos).atomic_store(res.new_read_pos, ord_monotonic)
+    end
+    (&g_stream.ring_write_pos).atomic_store(res.new_write_pos, ord_release)
+    spin_unlock(&g_ring_lock)
+  end
+  _ = (&g_stream.frames_written).atomic_add(num_frames.to_u64, ord_acq_rel)
+  0
+end
+
+# ============================================================================
+# IAudioCaptureClient Implementation
+# ============================================================================
+
+@[nogc]
+@[callconv("win64")]
+def cc_get_buffer(
+  self_raw: Ptr[U8],
+  out_data: Ptr[Ptr[U8]?],
+  out_frames: Ptr[U32],
+  out_flags: Ptr[U32],
+  out_dev_pos: Ptr[U64]?,
+  out_qpc: Ptr[U64]?
+) -> I32
+  cc: Ptr[AudioCaptureClientObj] = bitcast[Ptr[AudioCaptureClientObj]](self_raw)
+  if cc.owner != nil
+    owner: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](cc.owner)
+    st_opt: Ptr[CaptureClientState]? = owner.cap_state
+    if st_opt != nil
+      st: Ptr[CaptureClientState] = st_opt
+      spin_lock(&st.ring_lock)
+      w: U64 = (&st.ring_write_pos).atomic_load(ord_monotonic)
+      r: U64 = (&st.ring_read_pos).atomic_load(ord_monotonic)
+      avail: Usize = 0
+      if w > r
+        avail = min_u64(w - r, capture_max_packet_frames.to_u64).to_usize
+      end
+      if avail == 0
+        spin_unlock(&st.ring_lock)
+        out_data.* = &g_secondary_silence[0]
+        out_frames.* = 0
+        out_flags.* = 0x2
+        if out_dev_pos != nil
+          dp: Ptr[U64] = out_dev_pos
+          dp.* = (&st.dev_pos).atomic_load(ord_acquire)
+        end
+        if out_qpc != nil
+          qp: Ptr[U64] = out_qpc
+          qp.* = now_monotonic_ns() / 100
+        end
+        return hr_audclnt_s_buf_empty
+      end
+      fb: Usize = st.frame_bytes
+      if fb < 2
+        fb = 2
+      elsif fb > 16
+        fb = 16
+      end
+      audio_ring_read(&st.staging[0], &st.ring[0], r, avail, fb, capture_ring_frames)
+      spin_unlock(&st.ring_lock)
+      out_data.* = &st.staging[0]
+      out_frames.* = avail.to_u32
+      if st.has_hardware != 0
+        out_flags.* = 0
+      else
+        out_flags.* = 0x2
+      end
+      if out_dev_pos != nil
+        dp: Ptr[U64] = out_dev_pos
+        dp.* = (&st.dev_pos).atomic_load(ord_acquire)
+      end
+      if out_qpc != nil
+        qp: Ptr[U64] = out_qpc
+        qp.* = now_monotonic_ns() / 100
+      end
+      return 0
+    end
+  end
+  out_data.* = &g_secondary_silence[0]
+  out_frames.* = 0
+  out_flags.* = 0x2
+  if out_dev_pos != nil
+    dp: Ptr[U64] = out_dev_pos
+    dp.* = 0
+  end
+  if out_qpc != nil
+    qp: Ptr[U64] = out_qpc
+    qp.* = now_monotonic_ns() / 100
+  end
+  hr_audclnt_s_buf_empty
+end
+
+@[nogc]
+@[callconv("win64")]
+def cc_release_buffer(self_raw: Ptr[U8], num_frames: U32) -> I32
+  cc: Ptr[AudioCaptureClientObj] = bitcast[Ptr[AudioCaptureClientObj]](self_raw)
+  if cc.owner != nil
+    owner: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](cc.owner)
+    st_opt: Ptr[CaptureClientState]? = owner.cap_state
+    if st_opt != nil
+      st: Ptr[CaptureClientState] = st_opt
+      spin_lock(&st.ring_lock)
+      w: U64 = (&st.ring_write_pos).atomic_load(ord_monotonic)
+      r: U64 = (&st.ring_read_pos).atomic_load(ord_monotonic)
+      avail: U64 = 0
+      if w > r
+        avail = w - r
+      end
+      step: U64 = min_u64(num_frames.to_u64, avail)
+      (&st.ring_read_pos).atomic_store(r + step, ord_release)
+      spin_unlock(&st.ring_lock)
+      _ = (&st.dev_pos).atomic_add(step, ord_acq_rel)
+    end
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def cc_get_next_packet_size(self_raw: Ptr[U8], out_frames: Ptr[U32]) -> I32
+  cc: Ptr[AudioCaptureClientObj] = bitcast[Ptr[AudioCaptureClientObj]](self_raw)
+  if cc.owner != nil
+    owner: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](cc.owner)
+    st_opt: Ptr[CaptureClientState]? = owner.cap_state
+    if st_opt != nil
+      st: Ptr[CaptureClientState] = st_opt
+      w: U64 = (&st.ring_write_pos).atomic_load(ord_acquire)
+      r: U64 = (&st.ring_read_pos).atomic_load(ord_acquire)
+      avail: U64 = 0
+      if w > r
+        avail = w - r
+      end
+      out_frames.* = min_u64(avail, capture_max_packet_frames.to_u64).to_u32
+      return 0
+    end
+  end
+  out_frames.* = 0
+  0
+end
+
+# ============================================================================
+# ISimpleAudioVolume / IAudioSessionControl2 / IAudioSessionManager2
+# ============================================================================
+
+@[nogc]
+@[callconv("win64")]
+def sav_set_master_volume(_self: Ptr[U8], level: F32, _ctx: Ptr[U8]?) -> I32
+  g_simple_vol = level
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def sav_get_master_volume(_self: Ptr[U8], out: Ptr[F32]) -> I32
+  out.* = g_simple_vol
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def sav_set_mute(_self: Ptr[U8], mute: I32, _ctx: Ptr[U8]?) -> I32
+  if mute != 0
+    g_simple_mute = 1
+  else
+    g_simple_mute = 0
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def sav_get_mute(_self: Ptr[U8], out: Ptr[I32]) -> I32
+  out.* = g_simple_mute
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_state(_self: Ptr[U8], out: Ptr[U32]) -> I32
+  out.* = 1
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_display_name(_self: Ptr[U8], out: Ptr[Ptr[U16]?]) -> I32
+  p: Ptr[U16]? = alloc_utf16_ascii("Vodka Audio Session", 19)
+  out.* = p
+  if p != nil
+    return 0
+  end
+  hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_set_string(_self: Ptr[U8], _s: Ptr[U16]?, _ctx: Ptr[U8]?) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_icon_path(_self: Ptr[U8], out: Ptr[Ptr[U16]?]) -> I32
+  p: Ptr[U16]? = alloc_utf16_ascii("", 0)
+  out.* = p
+  if p != nil
+    return 0
+  end
+  hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_grouping_param(_self: Ptr[U8], out: Ptr[ComGuid]) -> I32
+  out.* = ComGuid.zero()
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_set_grouping_param(_self: Ptr[U8], _g: Ptr[ComGuid]?, _ctx: Ptr[U8]?) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_reg_notify(_self: Ptr[U8], _cb: Ptr[U8]?) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_session_id(_self: Ptr[U8], out: Ptr[Ptr[U16]?]) -> I32
+  p: Ptr[U16]? = alloc_utf16_ascii("{0.0.0.00000000}.{vodka-session}", 32)
+  out.* = p
+  if p != nil
+    return 0
+  end
+  hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_session_instance_id(_self: Ptr[U8], out: Ptr[Ptr[U16]?]) -> I32
+  p: Ptr[U16]? = alloc_utf16_ascii("{0.0.0.00000000}.{vodka-session}|1", 34)
+  out.* = p
+  if p != nil
+    return 0
+  end
+  hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_get_process_id(_self: Ptr[U8], out: Ptr[U32]) -> I32
+  out.* = os_get_pid()
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_is_system_sounds_session(_self: Ptr[U8]) -> I32
+  1
+end
+
+@[nogc]
+@[callconv("win64")]
+def asc_set_ducking_preference(_self: Ptr[U8], _opt_out: I32) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ase_get_count(_self: Ptr[U8], out: Ptr[I32]) -> I32
+  out.* = 1
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ase_get_session(_self: Ptr[U8], idx: I32, out: Ptr[Ptr[U8]?]) -> I32
+  if idx == 0
+    out.* = bitcast[Ptr[U8]](&g_session_ctrl_obj)
+    return 0
+  end
+  out.* = nil
+  hr_e_invalidarg
+end
+
+@[nogc]
+@[callconv("win64")]
+def asm_get_audio_session_control(_self: Ptr[U8], _guid: Ptr[ComGuid]?, _flags: U32, out: Ptr[Ptr[U8]?]) -> I32
+  out.* = bitcast[Ptr[U8]](&g_session_ctrl_obj)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asm_get_simple_audio_volume(_self: Ptr[U8], _guid: Ptr[ComGuid]?, _flags: U32, out: Ptr[Ptr[U8]?]) -> I32
+  out.* = bitcast[Ptr[U8]](&g_simple_vol_obj)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asm_get_session_enumerator(_self: Ptr[U8], out: Ptr[Ptr[U8]?]) -> I32
+  out.* = bitcast[Ptr[U8]](&g_session_enum_obj)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asm_reg_session(_self: Ptr[U8], _cb: Ptr[U8]?) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def asm_reg_duck(_self: Ptr[U8], _id: Ptr[U16]?, _cb: Ptr[U8]?) -> I32
+  0
+end
+
+# ============================================================================
+# IAudioClient / IAudioClient2 / IAudioClient3 Implementation
+# ============================================================================
+
+@[nogc]
+@[callconv("win64")]
+def ac_query_interface(self_raw: Ptr[U8], riid_raw: Ptr[U8]?, out: Ptr[Ptr[U8]?]) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  if riid_raw != nil
+    riid: Ptr[ComGuid] = bitcast[Ptr[ComGuid]](riid_raw)
+    if is_iid_iunknown(riid) or is_iid_iaudioclient(riid) or is_iid_iaudioclient2(riid) or is_iid_iaudioclient3(riid)
+      self_obj.ref_count = self_obj.ref_count + 1
+      out.* = self_raw
+      return 0
+    end
+    out.* = nil
+    return hr_e_nointerface
+  end
+  self_obj.ref_count = self_obj.ref_count + 1
+  out.* = self_raw
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_add_ref(self_raw: Ptr[U8]) -> U32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  self_obj.ref_count = self_obj.ref_count + 1
+  self_obj.ref_count
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_release(self_raw: Ptr[U8]) -> U32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  if self_obj.ref_count > 1
+    self_obj.ref_count = self_obj.ref_count - 1
+    return self_obj.ref_count
+  end
+  if opt_ptr_eq(g_stream.owner_client, self_raw)
+    (&g_stream.running).atomic_store(0, ord_release)
+    (&g_stream.stopping).atomic_store(1, ord_release)
+    g_stream.owner_client = nil
+    ev: Usize = (&g_stream.event_handle).atomic_load(ord_acquire)
+    if ev != 0
+      _ = os_set_event(ev)
+    end
+  end
+  cap_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+  if cap_opt != nil
+    st: Ptr[CaptureClientState] = cap_opt
+    (&st.running).atomic_store(0, ord_release)
+    (&st.destroyed).atomic_store(1, ord_release)
+    cap_state_release(st)
+    self_obj.cap_state = nil
+  end
+  if self_obj.staging_ptr != nil
+    free(self_obj.staging_ptr)
+    self_obj.staging_ptr = nil
+    self_obj.staging_bytes = 0
+  end
+  if self_obj.is_static == 0
+    free(self_raw)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_initialize(
+  self_raw: Ptr[U8],
+  _share_mode: U32,
+  stream_flags: U32,
+  hns_buf_dur: I64,
+  _hns_periodicity: I64,
+  fmt: Ptr[WaveFormatEx]?,
+  _session_guid: Ptr[U8]?
+) -> I32
+  _ = audio_probe_backend()
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  sr_val: U32 = 48000
+  ch_val: U16 = 2
+  bits_val: U16 = 32
+  is_flt: Bool = true
+  if fmt != nil
+    f: Ptr[WaveFormatEx] = fmt
+    if f.n_samples_per_sec >= 8000
+      sr_val = f.n_samples_per_sec
+    else
+      sr_val = 8000
+    end
+    ch_val = f.n_channels
+    if ch_val < 1
+      ch_val = 1
+    elsif ch_val > 8
+      ch_val = 8
+    end
+    if f.w_bits_per_sample == 16
+      bits_val = 16
+    else
+      bits_val = 32
+    end
+    if f.w_format_tag == 3
+      is_flt = true
+    elsif f.w_format_tag == 0xFFFE and f.cb_size >= 22
+      wfe: Ptr[WaveFormatExtensible] = bitcast[Ptr[WaveFormatExtensible]](f)
+      is_flt = (wfe.sub_format[0] == 3)
+    else
+      is_flt = false
+    end
+  end
+
+  default_frames: U64 = sr_val.to_u64 / 50
+  req_frames: U64 = default_frames
+  if hns_buf_dur > 0
+    req_frames = (hns_buf_dur.to_u64 * sr_val.to_u64) / 10000000
+  end
+  clamped_frames: U32 = clamp_u64(req_frames, 480, 4096).to_u32
+  self_obj.sample_rate = sr_val
+  self_obj.channels = ch_val
+  self_obj.bits_per_sample = bits_val
+  if is_flt
+    self_obj.is_float = 1
+  else
+    self_obj.is_float = 0
+  end
+  self_obj.buffer_frames = clamped_frames
+  if self_obj.is_capture != 0 or (stream_flags & 0x00020000) != 0
+    self_obj.is_capture = 1
+  else
+    self_obj.is_capture = 0
+  end
+  self_obj.render_client.lp_vtbl = &g_render_client_vtbl
+  self_obj.render_client.owner = self_raw
+  self_obj.capture_client.lp_vtbl = &g_capture_client_vtbl
+  self_obj.capture_client.owner = self_raw
+
+  if self_obj.is_capture != 0
+    self_obj.is_primary = 0
+    old_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+    if old_opt != nil
+      old: Ptr[CaptureClientState] = old_opt
+      (&old.running).atomic_store(0, ord_release)
+      (&old.destroyed).atomic_store(1, ord_release)
+      cap_state_release(old)
+      self_obj.cap_state = nil
+    end
+    raw_st: Ptr[U8]? = malloc(sizeof[CaptureClientState]())
+    if raw_st == nil
+      return hr_e_outofmemory
+    end
+    mem_zero(raw_st, sizeof[CaptureClientState]())
+    st: Ptr[CaptureClientState] = bitcast[Ptr[CaptureClientState]](raw_st)
+    is_loopback: Bool = (stream_flags & 0x00020000) != 0
+    pcm: Ptr[U8]? = nil
+    if !is_loopback
+      pcm = open_alsa_pcm_dir(1, ch_val, sr_val, bits_val, is_flt, 40000)
+    end
+    st.ref_count = 1
+    st.sample_rate = sr_val
+    st.channels = ch_val
+    st.bits_per_sample = bits_val
+    if is_flt
+      st.is_float = 1
+    else
+      st.is_float = 0
+    end
+    if pcm != nil
+      st.has_hardware = 1
+    else
+      st.has_hardware = 0
+    end
+    st.frame_bytes = audio_frame_bytes(ch_val, bits_val)
+    st.period_frames = clamp_u64(sr_val.to_u64 / 100, 128, 960).to_usize
+    st.alsa_pcm = pcm
+    (&st.event_handle).atomic_store(self_obj.event_handle, ord_release)
+    self_obj.cap_state = st
+    return 0
+  end
+
+  can_claim_primary: Bool = g_stream.owner_client == nil or opt_ptr_eq(g_stream.owner_client, self_raw)
+  if !can_claim_primary
+    self_obj.is_primary = 0
+    return 0
+  end
+
+  self_obj.is_primary = 1
+  g_stream.sample_rate = sr_val
+  g_stream.channels = ch_val
+  g_stream.bits_per_sample = bits_val
+  if is_flt
+    g_stream.is_float = 1
+  else
+    g_stream.is_float = 0
+  end
+  g_stream.buffer_frames = clamped_frames
+  buf_us: U64 = (clamped_frames.to_u64 * 1000000) / sr_val.to_u64
+  alsa_latency: U32 = clamp_u64(max_u64(buf_us * 4, 120000), 120000, 160000).to_u32
+  (&g_stream.running).atomic_store(0, ord_release)
+  (&g_stream.stopping).atomic_store(1, ord_release)
+
+  spin_lock(&g_alsa_lock)
+  spin_lock(&g_ring_lock)
+  (&g_stream.ring_write_pos).atomic_store(0, ord_release)
+  (&g_stream.ring_read_pos).atomic_store(0, ord_release)
+  g_stream.alsa_delay_frames = 0
+  g_stream.alsa_delay_ns = 0
+  g_stream.preroll_done = 0
+  spin_unlock(&g_ring_lock)
+  if g_stream.alsa_pcm != nil
+    audio_close_direct_alsa_pcm(g_stream.alsa_pcm)
+    g_stream.alsa_pcm = nil
+  end
+  g_stream.alsa_pcm = open_alsa_pcm_dir(0, ch_val, sr_val, bits_val, is_flt, alsa_latency)
+  spin_unlock(&g_alsa_lock)
+
+  g_stream.owner_client = self_raw
+  g_stream.initialized = 1
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_buffer_size(self_raw: Ptr[U8], out: Ptr[U32]) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  bf: U32 = self_obj.buffer_frames
+  if self_obj.is_primary != 0
+    bf = g_stream.buffer_frames
+  end
+  if bf < 480
+    bf = 480
+  end
+  out.* = bf
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_stream_latency(_self: Ptr[U8], out: Ptr[I64]) -> I32
+  out.* = 100000
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_current_padding(self_raw: Ptr[U8], out: Ptr[U32]) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  if self_obj.is_capture != 0
+    cap_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+    if cap_opt != nil
+      st: Ptr[CaptureClientState] = cap_opt
+      w: U64 = (&st.ring_write_pos).atomic_load(ord_acquire)
+      r: U64 = (&st.ring_read_pos).atomic_load(ord_acquire)
+      avail: U64 = 0
+      if w > r
+        avail = w - r
+      end
+      out.* = min_u64(avail, capture_ring_frames.to_u64).to_u32
+      return 0
+    end
+    out.* = 0
+    return 0
+  end
+  if self_obj.is_primary == 0
+    out.* = 0
+    return 0
+  end
+  w: U64 = (&g_stream.ring_write_pos).atomic_load(ord_acquire)
+  r: U64 = (&g_stream.ring_read_pos).atomic_load(ord_acquire)
+  out.* = audio_wasapi_padding(w, r, g_stream.buffer_frames)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_is_format_supported(_self: Ptr[U8], _share_mode: U32, _fmt: Ptr[WaveFormatEx]?, out_closest: Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  if out_closest != nil
+    p: Ptr[Ptr[WaveFormatEx]?] = out_closest
+    p.* = nil
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_mix_format(_self: Ptr[U8], out: Ptr[Ptr[WaveFormatEx]?]) -> I32
+  raw: Ptr[U8]? = malloc(sizeof[WaveFormatExtensible]())
+  if raw != nil
+    wfe: Ptr[WaveFormatExtensible] = bitcast[Ptr[WaveFormatExtensible]](raw)
+    fill_default_mix_wfe(wfe)
+    out.* = bitcast[Ptr[WaveFormatEx]](raw)
+    return 0
+  end
+  out.* = nil
+  hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_device_period(_self: Ptr[U8], def_p: Ptr[I64]?, min_p: Ptr[I64]?) -> I32
+  if def_p != nil
+    dp: Ptr[I64] = def_p
+    dp.* = 100000
+  end
+  if min_p != nil
+    mp: Ptr[I64] = min_p
+    mp.* = 30000
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_start(self_raw: Ptr[U8]) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  self_obj.running = 1
+  if self_obj.is_capture != 0
+    cap_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+    if cap_opt != nil
+      st: Ptr[CaptureClientState] = cap_opt
+      (&st.event_handle).atomic_store(self_obj.event_handle, ord_release)
+      (&st.running).atomic_store(1, ord_release)
+      if (&st.thread_started).atomic_xchg(1, ord_acq_rel) == 0
+        cap_state_retain(st)
+        tid: Usize = 0
+        if pthread_create(&tid, nil, &audio_capture_thread, bitcast[Ptr[U8]?](st)) == 0
+          _ = pthread_detach(tid)
+        else
+          (&st.thread_started).atomic_store(0, ord_release)
+          cap_state_release(st)
+        end
+      end
+    end
+    return 0
+  end
+  if self_obj.is_primary == 0
+    if self_obj.event_handle != 0
+      _ = os_set_event(self_obj.event_handle)
+    end
+    return 0
+  end
+  ev: Usize = (&g_stream.event_handle).atomic_load(ord_acquire)
+  (&g_stream.stopping).atomic_store(0, ord_release)
+  (&g_stream.running).atomic_store(1, ord_release)
+  if (&g_stream.writer_started).atomic_xchg(1, ord_acq_rel) == 0
+    wtid: Usize = 0
+    if pthread_create(&wtid, nil, &audio_playback_thread, nil) == 0
+      _ = pthread_detach(wtid)
+    else
+      (&g_stream.writer_started).atomic_store(0, ord_release)
+    end
+  end
+  if ev != 0 and (&g_stream.pump_started).atomic_xchg(1, ord_acq_rel) == 0
+    tid: Usize = 0
+    if pthread_create(&tid, nil, &audio_event_pump_thread, nil) == 0
+      _ = pthread_detach(tid)
+    else
+      (&g_stream.pump_started).atomic_store(0, ord_release)
+    end
+  end
+  if ev != 0
+    _ = os_set_event(ev)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_stop(self_raw: Ptr[U8]) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  self_obj.running = 0
+  if self_obj.is_capture != 0
+    cap_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+    if cap_opt != nil
+      st: Ptr[CaptureClientState] = cap_opt
+      (&st.running).atomic_store(0, ord_release)
+    end
+    if self_obj.event_handle != 0
+      _ = os_set_event(self_obj.event_handle)
+    end
+    return 0
+  end
+  if self_obj.is_primary == 0
+    if self_obj.event_handle != 0
+      _ = os_set_event(self_obj.event_handle)
+    end
+    return 0
+  end
+  if g_stream.owner_client == nil or opt_ptr_eq(g_stream.owner_client, self_raw)
+    (&g_stream.running).atomic_store(0, ord_release)
+    (&g_stream.stopping).atomic_store(1, ord_release)
+    ev: Usize = (&g_stream.event_handle).atomic_load(ord_acquire)
+    if ev != 0
+      _ = os_set_event(ev)
+    end
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_reset(self_raw: Ptr[U8]) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  self_obj.running = 0
+  if self_obj.is_capture != 0
+    cap_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+    if cap_opt != nil
+      st: Ptr[CaptureClientState] = cap_opt
+      (&st.running).atomic_store(0, ord_release)
+      spin_lock(&st.ring_lock)
+      (&st.ring_write_pos).atomic_store(0, ord_release)
+      (&st.ring_read_pos).atomic_store(0, ord_release)
+      spin_unlock(&st.ring_lock)
+    end
+    if self_obj.event_handle != 0
+      _ = os_set_event(self_obj.event_handle)
+    end
+    return 0
+  end
+  if self_obj.is_primary == 0
+    if self_obj.event_handle != 0
+      _ = os_set_event(self_obj.event_handle)
+    end
+    return 0
+  end
+  if g_stream.owner_client == nil or opt_ptr_eq(g_stream.owner_client, self_raw)
+    (&g_stream.running).atomic_store(0, ord_release)
+    (&g_stream.stopping).atomic_store(1, ord_release)
+    spin_lock(&g_alsa_lock)
+    spin_lock(&g_ring_lock)
+    (&g_stream.ring_write_pos).atomic_store(0, ord_release)
+    (&g_stream.ring_read_pos).atomic_store(0, ord_release)
+    g_stream.alsa_delay_frames = 0
+    g_stream.alsa_delay_ns = 0
+    g_stream.preroll_done = 0
+    spin_unlock(&g_ring_lock)
+    spin_unlock(&g_alsa_lock)
+    ev: Usize = (&g_stream.event_handle).atomic_load(ord_acquire)
+    if ev != 0
+      _ = os_set_event(ev)
+    end
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_set_event_handle(self_raw: Ptr[U8], h: Usize) -> I32
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  self_obj.event_handle = h
+  if self_obj.is_capture != 0
+    cap_opt: Ptr[CaptureClientState]? = self_obj.cap_state
+    if cap_opt != nil
+      st: Ptr[CaptureClientState] = cap_opt
+      (&st.event_handle).atomic_store(h, ord_release)
+    end
+    return 0
+  end
+  if self_obj.is_primary != 0 or g_stream.owner_client == nil or opt_ptr_eq(g_stream.owner_client, self_raw)
+    (&g_stream.event_handle).atomic_store(h, ord_release)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_service(self_raw: Ptr[U8], riid_raw: Ptr[U8]?, out: Ptr[Ptr[U8]?]) -> I32
+  ensure_audio_init()
+  self_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](self_raw)
+  self_obj.render_client.lp_vtbl = &g_render_client_vtbl
+  self_obj.render_client.owner = self_raw
+  self_obj.capture_client.lp_vtbl = &g_capture_client_vtbl
+  self_obj.capture_client.owner = self_raw
+  if riid_raw != nil
+    riid: Ptr[ComGuid] = bitcast[Ptr[ComGuid]](riid_raw)
+    if is_iid_iaudiorenderclient(riid)
+      if self_obj.is_primary != 0
+        out.* = bitcast[Ptr[U8]](&g_render_client_obj)
+      else
+        out.* = bitcast[Ptr[U8]](&self_obj.render_client)
+      end
+      return 0
+    end
+    if is_iid_iaudiocaptureclient(riid)
+      out.* = bitcast[Ptr[U8]](&self_obj.capture_client)
+      return 0
+    end
+    if is_iid_iaudioclock(riid)
+      out.* = bitcast[Ptr[U8]](&g_audio_clock_obj)
+      return 0
+    end
+    if is_iid_isimpleaudiovolume(riid)
+      out.* = bitcast[Ptr[U8]](&g_simple_vol_obj)
+      return 0
+    end
+    if is_iid_iaudiosessioncontrol(riid) or is_iid_iaudiosessioncontrol2(riid)
+      out.* = bitcast[Ptr[U8]](&g_session_ctrl_obj)
+      return 0
+    end
+    out.* = nil
+    return hr_e_nointerface
+  end
+  if self_obj.is_primary != 0
+    out.* = bitcast[Ptr[U8]](&g_render_client_obj)
+  else
+    out.* = bitcast[Ptr[U8]](&self_obj.render_client)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_is_offload_capable(_self: Ptr[U8], _cat: U32, out_capable: Ptr[I32]) -> I32
+  out_capable.* = 0
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_set_client_properties(_self: Ptr[U8], _props: Ptr[U8]?) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_buffer_size_limits(_self: Ptr[U8], _fmt: Ptr[WaveFormatEx]?, _ev_driven: I32, min_dur: Ptr[I64]?, max_dur: Ptr[I64]?) -> I32
+  if min_dur != nil
+    p: Ptr[I64] = min_dur
+    p.* = 100000
+  end
+  if max_dur != nil
+    p: Ptr[I64] = max_dur
+    p.* = 1000000
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_shared_mode_engine_period(
+  _self: Ptr[U8],
+  _fmt: Ptr[WaveFormatEx]?,
+  def_frames: Ptr[U32],
+  fund_frames: Ptr[U32],
+  min_frames: Ptr[U32],
+  max_frames: Ptr[U32]
+) -> I32
+  def_frames.* = 480
+  fund_frames.* = 480
+  min_frames.* = 480
+  max_frames.* = 960
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_get_current_shared_mode_engine_period(self_raw: Ptr[U8], out_fmt: Ptr[Ptr[WaveFormatEx]?], cur_frames: Ptr[U32]) -> I32
+  cur_frames.* = 480
+  ac_get_mix_format(self_raw, out_fmt)
+end
+
+@[nogc]
+@[callconv("win64")]
+def ac_initialize_shared_audio_stream(
+  self_raw: Ptr[U8],
+  flags: U32,
+  period_frames: U32,
+  fmt: Ptr[WaveFormatEx]?,
+  session_guid: Ptr[U8]?
+) -> I32
+  sr: U64 = 48000
+  if fmt != nil
+    f: Ptr[WaveFormatEx] = fmt
+    if f.n_samples_per_sec >= 8000
+      sr = f.n_samples_per_sec.to_u64
+    else
+      sr = 8000
+    end
+  end
+  pf: U64 = max_u64(period_frames.to_u64, 480)
+  hns: I64 = ((pf * 10000000) / sr).to_i64
+  ac_initialize(self_raw, 0, flags, hns, 0, fmt, session_guid)
+end
+
+# ============================================================================
+# IPropertyStore / IMMDevice / IMMEndpoint / IMMDeviceCollection / Enumerator
+# ============================================================================
+
+@[nogc]
+def fmtid_eq_audio_engine(f: Ptr[U8]) -> Bool
+  f[0] == 0x4D and f[1] == 0x06 and f[2] == 0x9F and f[3] == 0xF1 and \
+    f[4] == 0x2C and f[5] == 0x08 and f[6] == 0x27 and f[7] == 0x4E and \
+    f[8] == 0xBC and f[9] == 0x73 and f[10] == 0x68 and f[11] == 0x82 and \
+    f[12] == 0xA1 and f[13] == 0xBB and f[14] == 0x8E and f[15] == 0x4C
+end
+
+@[nogc]
+def fmtid_eq_audio_endpoint(f: Ptr[U8]) -> Bool
+  f[0] == 0x03 and f[1] == 0xD8 and f[2] == 0xA5 and f[3] == 0x1D and \
+    f[4] == 0x92 and f[5] == 0xD4 and f[6] == 0xDD and f[7] == 0x4E and \
+    f[8] == 0x8C and f[9] == 0x23 and f[10] == 0xE0 and f[11] == 0xC0 and \
+    f[12] == 0xFF and f[13] == 0xEE and f[14] == 0x7F and f[15] == 0x0E
+end
+
+@[nogc]
+@[callconv("win64")]
+def ps_get_count(_self: Ptr[U8], out: Ptr[U32]) -> I32
+  out.* = 1
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ps_get_at(_self: Ptr[U8], _idx: U32, out: Ptr[PropertyKey]) -> I32
+  out.* = PropertyKey.zero()
+  out.pid = 14
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ps_get_value(self_raw: Ptr[U8], key: Ptr[PropertyKey], out: Ptr[PropVariant]) -> I32
+  self_obj: Ptr[PropStoreObj] = bitcast[Ptr[PropStoreObj]](self_raw)
+  is_cap: Bool = self_obj.is_capture != 0
+  out.* = PropVariant.zero()
+  if fmtid_eq_audio_engine(&key.fmtid[0]) and (key.pid == 0 or key.pid == 3)
+    raw: Ptr[U8]? = malloc(sizeof[WaveFormatExtensible]())
+    if raw != nil
+      wfe: Ptr[WaveFormatExtensible] = bitcast[Ptr[WaveFormatExtensible]](raw)
+      fill_default_mix_wfe(wfe)
+      out.vt = 65
+      out.val1 = sizeof[WaveFormatExtensible]()
+      out.val2 = bitcast[Usize](raw)
+    end
+    return 0
+  end
+  if fmtid_eq_audio_endpoint(&key.fmtid[0])
+    if key.pid == 0
+      out.vt = 19
+      if is_cap
+        out.val1 = 4
+      else
+        out.val1 = 1
+      end
+      return 0
+    end
+    if key.pid == 3
+      out.vt = 19
+      out.val1 = 3
+      return 0
+    end
+  end
+  if key.pid == 14 or key.pid == 2 or key.pid == 24
+    out.vt = 31
+    if is_cap
+      p: Ptr[U16]? = alloc_utf16_ascii("Vodka PipeWire Microphone", 25)
+      out.val1 = bitcast[Usize](p)
+    else
+      p: Ptr[U16]? = alloc_utf16_ascii("Vodka PipeWire Audio", 20)
+      out.val1 = bitcast[Usize](p)
+    end
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ps_set_value(_self: Ptr[U8], _key: Ptr[PropertyKey], _val: Ptr[PropVariant]) -> I32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ps_commit(_self: Ptr[U8]) -> I32
+  0
+end
+
+@[nogc]
+def alloc_audio_client_obj(is_capture: U8) -> Ptr[AudioClientObj]
+  ensure_audio_init()
+  raw: Ptr[U8]? = malloc(sizeof[AudioClientObj]())
+  if raw != nil
+    mem_zero(raw, sizeof[AudioClientObj]())
+    obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](raw)
+    obj.lp_vtbl = &g_audio_client_vtbl
+    obj.ref_count = 1
+    obj.is_static = 0
+    obj.is_capture = is_capture
+    obj.sample_rate = 48000
+    obj.channels = 2
+    obj.bits_per_sample = 32
+    obj.is_float = 1
+    obj.buffer_frames = 960
+    obj.render_client.lp_vtbl = &g_render_client_vtbl
+    obj.capture_client.lp_vtbl = &g_capture_client_vtbl
+    return obj
+  end
+  &g_audio_client_obj
+end
+
+@[nogc]
+@[callconv("win64")]
+def dev_activate(self_raw: Ptr[U8], riid_raw: Ptr[U8]?, _cls_ctx: U32, _params: Ptr[U8]?, out: Ptr[Ptr[U8]?]) -> I32
+  _ = audio_probe_backend()
+  dev: Ptr[MMDeviceObj] = bitcast[Ptr[MMDeviceObj]](self_raw)
+  if riid_raw != nil
+    riid: Ptr[ComGuid] = bitcast[Ptr[ComGuid]](riid_raw)
+    if is_iid_iaudiosessionmanager(riid) or is_iid_iaudiosessionmanager2(riid)
+      out.* = bitcast[Ptr[U8]](&g_session_mgr_obj)
+      return 0
+    end
+    if is_iid_iaudioclient(riid) or is_iid_iaudioclient2(riid) or is_iid_iaudioclient3(riid)
+      out.* = bitcast[Ptr[U8]](alloc_audio_client_obj(dev.is_capture))
+      return 0
+    end
+    if is_iid_isimpleaudiovolume(riid)
+      out.* = bitcast[Ptr[U8]](&g_simple_vol_obj)
+      return 0
+    end
+    out.* = nil
+    return hr_e_nointerface
+  end
+  out.* = bitcast[Ptr[U8]](alloc_audio_client_obj(dev.is_capture))
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def dev_open_property_store(self_raw: Ptr[U8], _stgm: U32, out: Ptr[Ptr[U8]?]) -> I32
+  ensure_audio_init()
+  dev: Ptr[MMDeviceObj] = bitcast[Ptr[MMDeviceObj]](self_raw)
+  if dev.is_capture != 0
+    out.* = bitcast[Ptr[U8]](&g_capture_prop_store_obj)
+  else
+    out.* = bitcast[Ptr[U8]](&g_prop_store_obj)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def dev_get_id(self_raw: Ptr[U8], out: Ptr[Ptr[U16]?]) -> I32
+  dev: Ptr[MMDeviceObj] = bitcast[Ptr[MMDeviceObj]](self_raw)
+  p: Ptr[U16]? = nil
+  if dev.is_capture != 0
+    p = alloc_utf16_ascii("{0.0.1.00000000}.{vodka-default-mic}", 36)
+  else
+    p = alloc_utf16_ascii("{0.0.0.00000000}.{vodka-default}", 32)
+  end
+  out.* = p
+  if p != nil
+    return 0
+  end
+  hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("win64")]
+def dev_get_state(_self: Ptr[U8], out: Ptr[U32]) -> I32
+  out.* = 1
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def ep_get_data_flow(self_raw: Ptr[U8], out_flow: Ptr[U32]) -> I32
+  ep: Ptr[MMEndpointObj] = bitcast[Ptr[MMEndpointObj]](self_raw)
+  if ep.is_capture != 0
+    out_flow.* = 1
+  else
+    out_flow.* = 0
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def mmdev_query_interface(self_raw: Ptr[U8], riid_raw: Ptr[U8]?, out: Ptr[Ptr[U8]?]) -> I32
+  ensure_audio_init()
+  cap_dev_ptr: Ptr[U8] = bitcast[Ptr[U8]](&g_capture_mmdevice_obj)
+  cap_ep_ptr: Ptr[U8] = bitcast[Ptr[U8]](&g_capture_mmendpoint_obj)
+  is_cap: Bool = self_raw == cap_dev_ptr or self_raw == cap_ep_ptr
+  if riid_raw != nil
+    riid: Ptr[ComGuid] = bitcast[Ptr[ComGuid]](riid_raw)
+    if is_iid_immendpoint(riid)
+      if is_cap
+        out.* = cap_ep_ptr
+      else
+        out.* = bitcast[Ptr[U8]](&g_mmendpoint_obj)
+      end
+      return 0
+    end
+    if is_iid_iunknown(riid) or is_iid_immdevice(riid)
+      if is_cap
+        out.* = cap_dev_ptr
+      else
+        out.* = bitcast[Ptr[U8]](&g_mmdevice_obj)
+      end
+      return 0
+    end
+    out.* = nil
+    return hr_e_nointerface
+  end
+  out.* = self_raw
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def col_get_count(self_raw: Ptr[U8], out: Ptr[U32]) -> I32
+  col: Ptr[MMDeviceCollectionObj] = bitcast[Ptr[MMDeviceCollectionObj]](self_raw)
+  out.* = col.count
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def col_item(self_raw: Ptr[U8], idx: U32, out: Ptr[Ptr[U8]?]) -> I32
+  ensure_audio_init()
+  col: Ptr[MMDeviceCollectionObj] = bitcast[Ptr[MMDeviceCollectionObj]](self_raw)
+  if idx < col.count
+    if col.flow_kind == 1 or (col.flow_kind == 2 and idx == 1)
+      out.* = bitcast[Ptr[U8]](&g_capture_mmdevice_obj)
+    else
+      out.* = bitcast[Ptr[U8]](&g_mmdevice_obj)
+    end
+    return 0
+  end
+  out.* = nil
+  hr_e_invalidarg
+end
+
+@[nogc]
+@[callconv("win64")]
+def enum_endpoints(_self: Ptr[U8], data_flow: U32, _state_mask: U32, out: Ptr[Ptr[U8]?]) -> I32
+  _ = audio_probe_backend()
+  if data_flow == 1
+    out.* = bitcast[Ptr[U8]](&g_capture_col_obj)
+  elsif data_flow == 2
+    out.* = bitcast[Ptr[U8]](&g_all_col_obj)
+  else
+    out.* = bitcast[Ptr[U8]](&g_render_col_obj)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def enum_get_default(_self: Ptr[U8], data_flow: U32, _role: U32, out: Ptr[Ptr[U8]?]) -> I32
+  _ = audio_probe_backend()
+  if data_flow == 1
+    out.* = bitcast[Ptr[U8]](&g_capture_mmdevice_obj)
+  else
+    out.* = bitcast[Ptr[U8]](&g_mmdevice_obj)
+  end
+  0
+end
+
+@[nogc]
+def is_capture_device_id_w(id_opt: Ptr[U16]?) -> Bool
+  if id_opt == nil
+    return false
+  end
+  id: Ptr[U16] = id_opt
+  i: Usize = 0
+  while id[i] != 0 and i < 128
+    if i == 5 and id[i] == 49
+      return true
+    end
+    if id[i] == 109 and id[i + 1] == 105 and id[i + 2] == 99
+      return true
+    end
+    i = i + 1
+  end
+  false
+end
+
+@[nogc]
+@[callconv("win64")]
+def enum_get_device(_self: Ptr[U8], id_w: Ptr[U16]?, out: Ptr[Ptr[U8]?]) -> I32
+  ensure_audio_init()
+  if is_capture_device_id_w(id_w)
+    out.* = bitcast[Ptr[U8]](&g_capture_mmdevice_obj)
+  else
+    out.* = bitcast[Ptr[U8]](&g_mmdevice_obj)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def enum_reg_notify(_self: Ptr[U8], _cb: Ptr[U8]?) -> I32
+  0
+end
+
+# ============================================================================
+# Static COM Vtables & Singleton Objects
+# ============================================================================
+
+g_render_client_vtbl: IAudioRenderClientVtbl = IAudioRenderClientVtbl.new(
+  &com_qi, &com_add_ref, &com_release, &rc_get_buffer, &rc_release_buffer
+)
+g_capture_client_vtbl: IAudioCaptureClientVtbl = IAudioCaptureClientVtbl.new(
+  &com_qi, &com_add_ref, &com_release, &cc_get_buffer, &cc_release_buffer, &cc_get_next_packet_size
+)
+g_audio_clock_vtbl: IAudioClockVtbl = IAudioClockVtbl.new(
+  &com_qi, &com_add_ref, &com_release, &clk_get_frequency, &clk_get_position, &clk_get_characteristics
+)
+g_audio_client_vtbl: IAudioClientVtbl = IAudioClientVtbl.new(
+  &ac_query_interface, &ac_add_ref, &ac_release,
+  &ac_initialize, &ac_get_buffer_size, &ac_get_stream_latency, &ac_get_current_padding,
+  &ac_is_format_supported, &ac_get_mix_format, &ac_get_device_period,
+  &ac_start, &ac_stop, &ac_reset, &ac_set_event_handle, &ac_get_service,
+  &ac_is_offload_capable, &ac_set_client_properties, &ac_get_buffer_size_limits,
+  &ac_get_shared_mode_engine_period, &ac_get_current_shared_mode_engine_period, &ac_initialize_shared_audio_stream
+)
+g_simple_vol_vtbl: ISimpleAudioVolumeVtbl = ISimpleAudioVolumeVtbl.new(
+  &com_qi, &com_add_ref, &com_release,
+  &sav_set_master_volume, &sav_get_master_volume, &sav_set_mute, &sav_get_mute
+)
+g_session_ctrl_vtbl: IAudioSessionControl2Vtbl = IAudioSessionControl2Vtbl.new(
+  &com_qi, &com_add_ref, &com_release,
+  &asc_get_state, &asc_get_display_name, &asc_set_string, &asc_get_icon_path, &asc_set_string,
+  &asc_get_grouping_param, &asc_set_grouping_param, &asc_reg_notify, &asc_reg_notify,
+  &asc_get_session_id, &asc_get_session_instance_id, &asc_get_process_id,
+  &asc_is_system_sounds_session, &asc_set_ducking_preference
+)
+g_session_enum_vtbl: IAudioSessionEnumeratorVtbl = IAudioSessionEnumeratorVtbl.new(
+  &com_qi, &com_add_ref, &com_release, &ase_get_count, &ase_get_session
+)
+g_session_mgr_vtbl: IAudioSessionManager2Vtbl = IAudioSessionManager2Vtbl.new(
+  &com_qi, &com_add_ref, &com_release,
+  &asm_get_audio_session_control, &asm_get_simple_audio_volume, &asm_get_session_enumerator,
+  &asm_reg_session, &asm_reg_session, &asm_reg_duck, &asm_reg_session
+)
+g_prop_store_vtbl: IPropertyStoreVtbl = IPropertyStoreVtbl.new(
+  &com_qi, &com_add_ref, &com_release,
+  &ps_get_count, &ps_get_at, &ps_get_value, &ps_set_value, &ps_commit
+)
+g_mmendpoint_vtbl: IMMEndpointVtbl = IMMEndpointVtbl.new(
+  &mmdev_query_interface, &com_add_ref, &com_release, &ep_get_data_flow
+)
+g_mmdevice_vtbl: IMMDeviceVtbl = IMMDeviceVtbl.new(
+  &mmdev_query_interface, &com_add_ref, &com_release,
+  &dev_activate, &dev_open_property_store, &dev_get_id, &dev_get_state
+)
+g_col_vtbl: IMMDeviceCollectionVtbl = IMMDeviceCollectionVtbl.new(
+  &com_qi, &com_add_ref, &com_release, &col_get_count, &col_item
+)
+g_mmdev_enum_vtbl: IMMDeviceEnumeratorVtbl = IMMDeviceEnumeratorVtbl.new(
+  &com_qi, &com_add_ref, &com_release,
+  &enum_endpoints, &enum_get_default, &enum_get_device, &enum_reg_notify, &enum_reg_notify
+)
+
+# Singleton COM objects (wired once in ensure_audio_init for freestanding safety)
+g_render_client_obj: AudioRenderClientObj = AudioRenderClientObj.zero()
+g_audio_clock_obj: AudioClockObj = AudioClockObj.zero()
+g_audio_client_obj: AudioClientObj = AudioClientObj.zero()
+g_simple_vol_obj: SimpleAudioVolumeObj = SimpleAudioVolumeObj.zero()
+g_session_ctrl_obj: AudioSessionControlObj = AudioSessionControlObj.zero()
+g_session_enum_obj: AudioSessionEnumObj = AudioSessionEnumObj.zero()
+g_session_mgr_obj: AudioSessionManagerObj = AudioSessionManagerObj.zero()
+g_prop_store_obj: PropStoreObj = PropStoreObj.zero()
+g_capture_prop_store_obj: PropStoreObj = PropStoreObj.zero()
+g_mmendpoint_obj: MMEndpointObj = MMEndpointObj.zero()
+g_capture_mmendpoint_obj: MMEndpointObj = MMEndpointObj.zero()
+g_mmdevice_obj: MMDeviceObj = MMDeviceObj.zero()
+g_capture_mmdevice_obj: MMDeviceObj = MMDeviceObj.zero()
+g_render_col_obj: MMDeviceCollectionObj = MMDeviceCollectionObj.zero()
+g_capture_col_obj: MMDeviceCollectionObj = MMDeviceCollectionObj.zero()
+g_all_col_obj: MMDeviceCollectionObj = MMDeviceCollectionObj.zero()
+g_mmdev_enum_obj: MMDeviceEnumeratorObj = MMDeviceEnumeratorObj.zero()
+
+g_audio_init_state: U32 = 0
+
+@[nogc]
+def ensure_audio_init() -> Void
+  if (&g_audio_init_state).atomic_load(ord_acquire) == 2
+    return
+  end
+  if (&g_audio_init_state).atomic_cas(0, 1, ord_acq_rel, ord_acquire)
+    g_stream.sample_rate = 48000
+    g_stream.channels = 2
+    g_stream.bits_per_sample = 32
+    g_stream.is_float = 1
+    g_stream.buffer_frames = 960
+    g_stream.volume = 1.0.to_f32
+    g_simple_vol = 1.0.to_f32
+    g_simple_mute = 0
+    g_wavein_next_handle = 0xB001
+    g_waveout_next_handle = 0xA001
+
+    g_render_client_obj.lp_vtbl = &g_render_client_vtbl
+    g_audio_clock_obj.lp_vtbl = &g_audio_clock_vtbl
+    g_audio_client_obj.lp_vtbl = &g_audio_client_vtbl
+    g_audio_client_obj.ref_count = 1
+    g_audio_client_obj.is_static = 1
+    g_audio_client_obj.sample_rate = 48000
+    g_audio_client_obj.channels = 2
+    g_audio_client_obj.bits_per_sample = 32
+    g_audio_client_obj.is_float = 1
+    g_audio_client_obj.buffer_frames = 960
+    g_audio_client_obj.render_client.lp_vtbl = &g_render_client_vtbl
+    g_audio_client_obj.capture_client.lp_vtbl = &g_capture_client_vtbl
+
+    g_simple_vol_obj.lp_vtbl = &g_simple_vol_vtbl
+    g_session_ctrl_obj.lp_vtbl = &g_session_ctrl_vtbl
+    g_session_enum_obj.lp_vtbl = &g_session_enum_vtbl
+    g_session_mgr_obj.lp_vtbl = &g_session_mgr_vtbl
+
+    g_prop_store_obj.lp_vtbl = &g_prop_store_vtbl
+    g_prop_store_obj.is_capture = 0
+    g_capture_prop_store_obj.lp_vtbl = &g_prop_store_vtbl
+    g_capture_prop_store_obj.is_capture = 1
+
+    g_mmendpoint_obj.lp_vtbl = &g_mmendpoint_vtbl
+    g_mmendpoint_obj.is_capture = 0
+    g_capture_mmendpoint_obj.lp_vtbl = &g_mmendpoint_vtbl
+    g_capture_mmendpoint_obj.is_capture = 1
+
+    g_mmdevice_obj.lp_vtbl = &g_mmdevice_vtbl
+    g_mmdevice_obj.is_capture = 0
+    g_capture_mmdevice_obj.lp_vtbl = &g_mmdevice_vtbl
+    g_capture_mmdevice_obj.is_capture = 1
+
+    g_render_col_obj.lp_vtbl = &g_col_vtbl
+    g_render_col_obj.count = 1
+    g_render_col_obj.flow_kind = 0
+    g_capture_col_obj.lp_vtbl = &g_col_vtbl
+    g_capture_col_obj.count = 1
+    g_capture_col_obj.flow_kind = 1
+    g_all_col_obj.lp_vtbl = &g_col_vtbl
+    g_all_col_obj.count = 2
+    g_all_col_obj.flow_kind = 2
+
+    g_mmdev_enum_obj.lp_vtbl = &g_mmdev_enum_vtbl
+
+    (&g_audio_init_state).atomic_store(2, ord_release)
+  else
+    while (&g_audio_init_state).atomic_load(ord_acquire) != 2
+      Atomic.pause()
+    end
+  end
+end
+
+@[nogc]
+def audio_get_mm_device_enumerator() -> Ptr[U8]
+  _ = audio_probe_backend()
+  bitcast[Ptr[U8]](&g_mmdev_enum_obj)
+end
+
+@[nogc]
+def audio_copy_ring_frames_for_test(out_buf: Ptr[U8], out_len: Usize) -> Usize
+  ensure_audio_init()
+  spin_lock(&g_ring_lock)
+  w: U64 = (&g_stream.ring_write_pos).atomic_load(ord_monotonic)
+  r: U64 = (&g_stream.ring_read_pos).atomic_load(ord_monotonic)
+  avail: Usize = 0
+  if w > r
+    avail = min_u64(w - r, audio_ring_frames.to_u64).to_usize
+  end
+  fb: Usize = audio_frame_bytes(g_stream.channels, g_stream.bits_per_sample)
+  if fb == 0
+    spin_unlock(&g_ring_lock)
+    return 0
+  end
+  max_frames: Usize = min_usize(avail, out_len / fb)
+  if max_frames > 0
+    audio_ring_read(out_buf, &g_audio_ring[0], r, max_frames, fb, audio_ring_frames)
+  end
+  spin_unlock(&g_ring_lock)
+  max_frames
+end
+
+@[nogc]
+def audio_get_telemetry(out: Ptr[AudioTelemetry]) -> Void
+  ensure_audio_init()
+  out.frames_written = (&g_stream.frames_written).atomic_load(ord_acquire)
+  out.ring_write_pos = (&g_stream.ring_write_pos).atomic_load(ord_acquire)
+  out.ring_read_pos = (&g_stream.ring_read_pos).atomic_load(ord_acquire)
+  out.alsa_delay_frames = g_stream.alsa_delay_frames
+  out.epipe_count = (&g_alsa_epipe_count).atomic_load(ord_acquire)
+  out.overflow_count = (&g_ring_overflow_count).atomic_load(ord_acquire)
+  out.sample_rate = g_stream.sample_rate
+  out.buffer_frames = g_stream.buffer_frames
+  out.backend_kind = g_backend
+  out.running = (&g_stream.running).atomic_load(ord_acquire)
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_xaudio2_create(pp_xa2: Ptr[Ptr[U8]?]?, _flags: U32, _proc: U32) -> I32
+  _ = audio_probe_backend()
+  if pp_xa2 == nil
+    return hr_e_invalidarg
+  end
+  out: Ptr[Ptr[U8]?] = pp_xa2
+  out.* = bitcast[Ptr[U8]](&g_audio_client_obj)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_direct_sound_create8(_guid: Ptr[U8]?, pp_ds: Ptr[Ptr[U8]?]?, _outer: Ptr[U8]?) -> I32
+  _ = audio_probe_backend()
+  if pp_ds == nil
+    return hr_e_invalidarg
+  end
+  out: Ptr[Ptr[U8]?] = pp_ds
+  out.* = bitcast[Ptr[U8]](&g_audio_client_obj)
+  0
+end
+
+# ============================================================================
+# WinMM waveIn & waveOut Thunks
+# ============================================================================
+
+const callback_typemask: U32 = 0x00070000
+const callback_function: U32 = 0x00030000
+const callback_event: U32 = 0x00050000
+const wom_open: U32 = 0x03BB
+const wom_close: U32 = 0x03BC
+const wom_done: U32 = 0x03BD
+const wim_open: U32 = 0x03BE
+const wim_close: U32 = 0x03BF
+const wim_data: U32 = 0x03C0
+const whdr_done: U32 = 0x00000001
+const whdr_prepared: U32 = 0x00000002
+const whdr_inqueue: U32 = 0x00000010
+const mmsyserr_baddeviceid: U32 = 2
+const mmsyserr_allocated: U32 = 4
+const mmsyserr_invalhandle: U32 = 5
+const mmsyserr_nomem: U32 = 7
+const mmsyserr_notsupported: U32 = 8
+const mmsyserr_invalparam: U32 = 11
+const wave_mapper_u32: U32 = 0xFFFFFFFF
+const drv_queryfunctioninstanceidsize: U32 = 0x0811
+const drv_queryfunctioninstanceid: U32 = 0x0812
+
+@[repr(C)]
+struct WaveOutSession
+  handle: Usize
+  callback: Usize
+  instance: Usize
+  flags: U32
+end
+
+@[repr(C)]
+struct WaveInSession
+  ref_count: U32
+  handle: Usize
+  callback: Usize
+  instance: Usize
+  flags: U32
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  is_float: U8
+  frame_bytes: Usize
+  running: U32
+  closed: U32
+  thread_started: U32
+  alsa_pcm: Ptr[U8]?
+  q_lock: U32
+  q_bufs: StaticArray[Ptr[WaveHdr]?, 64]
+  q_head: Usize
+  q_tail: Usize
+end
+
+g_wavein_lock: U32 = 0
+g_wavein_sessions: StaticArray[Ptr[WaveInSession]?, 16] = StaticArray[Ptr[WaveInSession]?, 16].zero()
+g_wavein_next_handle: Usize = 0xB001
+
+g_waveout_lock: U32 = 0
+g_waveout_sessions: StaticArray[WaveOutSession, 32] = StaticArray[WaveOutSession, 32].zero()
+g_waveout_next_handle: Usize = 0xA001
+
+@[nogc]
+def wavein_retain(sess: Ptr[WaveInSession]) -> Void
+  _ = (&sess.ref_count).atomic_add(1, ord_acq_rel)
+end
+
+@[nogc]
+def wavein_release(sess: Ptr[WaveInSession]) -> Void
+  prev: U32 = (&sess.ref_count).atomic_sub(1, ord_acq_rel)
+  if prev == 1
+    if sess.alsa_pcm != nil
+      audio_close_direct_alsa_pcm(sess.alsa_pcm)
+      sess.alsa_pcm = nil
+    end
+    free(bitcast[Ptr[U8]?](sess))
+  end
+end
+
+@[nogc]
+def deliver_wave_cb(handle: Usize, cb: Usize, inst: Usize, flags: U32, msg: U32, param1: Usize) -> Void
+  cb_type: U32 = flags & callback_typemask
+  if cb_type == callback_function and cb >= 0x10000
+    f = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, U32, Usize, Usize, Usize) -> Void](cb)
+    f(handle, msg, inst, param1, 0)
+  elsif cb_type == callback_event and cb != 0
+    _ = os_set_event(cb)
+  end
+end
+
+@[nogc]
+def find_wavein_session_retained(hwi: Usize) -> Ptr[WaveInSession]?
+  if hwi == 0
+    return nil
+  end
+  spin_lock(&g_wavein_lock)
+  i: Usize = 0
+  while i < 16
+    s_opt: Ptr[WaveInSession]? = g_wavein_sessions[i]
+    if s_opt != nil
+      s: Ptr[WaveInSession] = s_opt
+      if s.handle == hwi
+        wavein_retain(s)
+        spin_unlock(&g_wavein_lock)
+        return s
+      end
+    end
+    i = i + 1
+  end
+  spin_unlock(&g_wavein_lock)
+  nil
+end
+
+@[nogc]
+def wavein_capture_thread(raw_arg: Ptr[U8]?) -> Ptr[U8]?
+  os_split_guard_page()
+  if raw_arg == nil
+    return nil
+  end
+  sess: Ptr[WaveInSession] = bitcast[Ptr[WaveInSession]](raw_arg)
+  while (&sess.closed).atomic_load(ord_acquire) == 0 and !os_is_shutting_down()
+    if (&sess.running).atomic_load(ord_acquire) == 0
+      sleep_ns(5000000)
+      next
+    end
+    hdr_opt: Ptr[WaveHdr]? = nil
+    spin_lock(&sess.q_lock)
+    if sess.q_head != sess.q_tail
+      idx: Usize = sess.q_head & 63
+      hdr_opt = sess.q_bufs[idx]
+      sess.q_bufs[idx] = nil
+      sess.q_head = sess.q_head + 1
+    end
+    spin_unlock(&sess.q_lock)
+
+    if hdr_opt == nil
+      sleep_ns(5000000)
+      next
+    end
+    hdr: Ptr[WaveHdr] = hdr_opt
+    fb: Usize = sess.frame_bytes
+    if fb < 1
+      fb = 1
+    end
+    total_frames: Usize = hdr.dw_buffer_length.to_usize / fb
+    lp_opt: Ptr[U8]? = hdr.lp_data
+    if lp_opt != nil
+      dst: Ptr[U8] = lp_opt
+      if total_frames > 0 and sess.alsa_pcm != nil and g_alsa_readi != nil
+        got: Usize = read_alsa_frames_with_retry(sess.alsa_pcm, g_alsa_readi, g_alsa_prepare, dst, fb, total_frames)
+        hdr.dw_bytes_recorded = (got * fb).to_u32
+      else
+        sr: U64 = max_u64(sess.sample_rate.to_u64, 8000)
+        dur_ns: U64 = clamp_u64((total_frames.to_u64 * 1000000000) / sr, 5000000, 50000000)
+        sleep_ns(dur_ns)
+        if hdr.dw_buffer_length > 0
+          mem_zero(dst, hdr.dw_buffer_length.to_usize)
+        end
+        hdr.dw_bytes_recorded = hdr.dw_buffer_length
+      end
+    else
+      hdr.dw_bytes_recorded = 0
+    end
+    hdr.dw_flags = (hdr.dw_flags & (0xFFFFFFFF ^ whdr_inqueue)) | whdr_done
+    deliver_wave_cb(sess.handle, sess.callback, sess.instance, sess.flags, wim_data, bitcast[Usize](hdr))
+  end
+  wavein_release(sess)
+  nil
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_get_num_devs() -> U32
+  _ = audio_probe_backend()
+  1
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_get_dev_caps_a(u_device_id: Usize, pwic: Ptr[U8]?, cbwic: U32) -> U32
+  _ = audio_probe_backend()
+  id32: U32 = (u_device_id & 0xFFFFFFFF).to_u32
+  if id32 != 0 and id32 != wave_mapper_u32
+    return mmsyserr_baddeviceid
+  end
+  if pwic == nil
+    return mmsyserr_invalparam
+  end
+  caps: WaveInCapsA = WaveInCapsA.zero()
+  caps.w_mid = 1
+  caps.w_pid = 2
+  caps.v_driver_version = 0x00010000
+  caps.dw_formats = 0x000FFFFF
+  caps.w_channels = 2
+  copy_bytes_at(&caps.sz_pname[0], 0, "Vodka PipeWire Microphone", 0, 25)
+  caps.sz_pname[25] = 0
+  copy_n: Usize = min_usize(cbwic.to_usize, sizeof[WaveInCapsA]())
+  if copy_n > 0
+    copy_bytes_at(pwic, 0, bitcast[Ptr[U8]](&caps), 0, copy_n)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_get_dev_caps_w(u_device_id: Usize, pwic: Ptr[U8]?, cbwic: U32) -> U32
+  _ = audio_probe_backend()
+  id32: U32 = (u_device_id & 0xFFFFFFFF).to_u32
+  if id32 != 0 and id32 != wave_mapper_u32
+    return mmsyserr_baddeviceid
+  end
+  if pwic == nil
+    return mmsyserr_invalparam
+  end
+  caps: WaveInCapsW = WaveInCapsW.zero()
+  caps.w_mid = 1
+  caps.w_pid = 2
+  caps.v_driver_version = 0x00010000
+  caps.dw_formats = 0x000FFFFF
+  caps.w_channels = 2
+  name: Ptr[U8] = "Vodka PipeWire Microphone"
+  i: Usize = 0
+  while i < 25
+    caps.sz_pname[i] = name[i].to_u16
+    i = i + 1
+  end
+  caps.sz_pname[25] = 0
+  copy_n: Usize = min_usize(cbwic.to_usize, sizeof[WaveInCapsW]())
+  if copy_n > 0
+    copy_bytes_at(pwic, 0, bitcast[Ptr[U8]](&caps), 0, copy_n)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_open(
+  phwi: Ptr[Usize]?,
+  u_device_id: U32,
+  pwfx: Ptr[WaveFormatEx]?,
+  dw_callback: Usize,
+  dw_instance: Usize,
+  fdw_open: U32
+) -> U32
+  _ = audio_probe_backend()
+  if u_device_id != 0 and u_device_id != wave_mapper_u32
+    return mmsyserr_baddeviceid
+  end
+  if (fdw_open & 0x0001) != 0
+    return 0
+  end
+  raw: Ptr[U8]? = malloc(sizeof[WaveInSession]())
+  if raw == nil
+    return mmsyserr_nomem
+  end
+  mem_zero(raw, sizeof[WaveInSession]())
+  sess: Ptr[WaveInSession] = bitcast[Ptr[WaveInSession]](raw)
+  sr: U32 = 48000
+  ch: U16 = 1
+  bits: U16 = 16
+  is_flt: Bool = false
+  if pwfx != nil
+    f: Ptr[WaveFormatEx] = pwfx
+    if f.n_samples_per_sec >= 8000
+      sr = f.n_samples_per_sec
+    else
+      sr = 8000
+    end
+    ch = f.n_channels
+    if ch < 1
+      ch = 1
+    elsif ch > 2
+      ch = 2
+    end
+    if f.w_bits_per_sample == 32
+      bits = 32
+    else
+      bits = 16
+    end
+    is_flt = (f.w_format_tag == 3)
+  end
+  pcm: Ptr[U8]? = open_alsa_pcm_dir(1, ch, sr, bits, is_flt, 40000)
+
+  spin_lock(&g_wavein_lock)
+  h: Usize = g_wavein_next_handle
+  g_wavein_next_handle = g_wavein_next_handle + 1
+  sess.ref_count = 1
+  sess.handle = h
+  sess.callback = dw_callback
+  sess.instance = dw_instance
+  sess.flags = fdw_open
+  sess.sample_rate = sr
+  sess.channels = ch
+  sess.bits_per_sample = bits
+  if is_flt
+    sess.is_float = 1
+  else
+    sess.is_float = 0
+  end
+  sess.frame_bytes = ch.to_usize * (bits.to_usize / 8)
+  sess.alsa_pcm = pcm
+
+  stored: Bool = false
+  i: Usize = 0
+  while i < 16
+    if g_wavein_sessions[i] == nil
+      g_wavein_sessions[i] = sess
+      stored = true
+      break
+    end
+    i = i + 1
+  end
+  spin_unlock(&g_wavein_lock)
+
+  if !stored
+    wavein_release(sess)
+    return mmsyserr_allocated
+  end
+  if phwi != nil
+    p: Ptr[Usize] = phwi
+    p.* = h
+  end
+  deliver_wave_cb(h, dw_callback, dw_instance, fdw_open, wim_open, 0)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_prepare_header(_hwi: Usize, pwh: Ptr[WaveHdr]?, _cbwh: U32) -> U32
+  if pwh != nil
+    h: Ptr[WaveHdr] = pwh
+    h.dw_flags = h.dw_flags | whdr_prepared
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_unprepare_header(_hwi: Usize, pwh: Ptr[WaveHdr]?, _cbwh: U32) -> U32
+  if pwh != nil
+    h: Ptr[WaveHdr] = pwh
+    h.dw_flags = h.dw_flags & (0xFFFFFFFF ^ whdr_prepared)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_add_buffer(hwi: Usize, pwh: Ptr[WaveHdr]?, _cbwh: U32) -> U32
+  if pwh == nil
+    return mmsyserr_invalparam
+  end
+  hdr: Ptr[WaveHdr] = pwh
+  sess_opt: Ptr[WaveInSession]? = find_wavein_session_retained(hwi)
+  if sess_opt == nil
+    return mmsyserr_invalhandle
+  end
+  sess: Ptr[WaveInSession] = sess_opt
+  hdr.dw_bytes_recorded = 0
+  hdr.dw_flags = (hdr.dw_flags & (0xFFFFFFFF ^ whdr_done)) | whdr_inqueue
+  spin_lock(&sess.q_lock)
+  if sess.q_tail - sess.q_head < 64
+    sess.q_bufs[sess.q_tail & 63] = hdr
+    sess.q_tail = sess.q_tail + 1
+  end
+  spin_unlock(&sess.q_lock)
+  wavein_release(sess)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_start(hwi: Usize) -> U32
+  sess_opt: Ptr[WaveInSession]? = find_wavein_session_retained(hwi)
+  if sess_opt == nil
+    return mmsyserr_invalhandle
+  end
+  sess: Ptr[WaveInSession] = sess_opt
+  (&sess.running).atomic_store(1, ord_release)
+  if (&sess.thread_started).atomic_xchg(1, ord_acq_rel) == 0
+    wavein_retain(sess)
+    tid: Usize = 0
+    if pthread_create(&tid, nil, &wavein_capture_thread, bitcast[Ptr[U8]?](sess)) == 0
+      _ = pthread_detach(tid)
+    else
+      (&sess.thread_started).atomic_store(0, ord_release)
+      wavein_release(sess)
+    end
+  end
+  wavein_release(sess)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_stop(hwi: Usize) -> U32
+  sess_opt: Ptr[WaveInSession]? = find_wavein_session_retained(hwi)
+  if sess_opt == nil
+    return mmsyserr_invalhandle
+  end
+  sess: Ptr[WaveInSession] = sess_opt
+  (&sess.running).atomic_store(0, ord_release)
+  wavein_release(sess)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_reset(hwi: Usize) -> U32
+  sess_opt: Ptr[WaveInSession]? = find_wavein_session_retained(hwi)
+  if sess_opt == nil
+    return mmsyserr_invalhandle
+  end
+  sess: Ptr[WaveInSession] = sess_opt
+  (&sess.running).atomic_store(0, ord_release)
+  while true
+    hdr_opt: Ptr[WaveHdr]? = nil
+    spin_lock(&sess.q_lock)
+    if sess.q_head != sess.q_tail
+      idx: Usize = sess.q_head & 63
+      hdr_opt = sess.q_bufs[idx]
+      sess.q_bufs[idx] = nil
+      sess.q_head = sess.q_head + 1
+    end
+    spin_unlock(&sess.q_lock)
+    if hdr_opt == nil
+      break
+    end
+    hdr: Ptr[WaveHdr] = hdr_opt
+    hdr.dw_bytes_recorded = 0
+    hdr.dw_flags = (hdr.dw_flags & (0xFFFFFFFF ^ whdr_inqueue)) | whdr_done
+    deliver_wave_cb(sess.handle, sess.callback, sess.instance, sess.flags, wim_data, bitcast[Usize](hdr))
+  end
+  wavein_release(sess)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_close(hwi: Usize) -> U32
+  removed: Ptr[WaveInSession]? = nil
+  spin_lock(&g_wavein_lock)
+  i: Usize = 0
+  while i < 16
+    s_opt: Ptr[WaveInSession]? = g_wavein_sessions[i]
+    if s_opt != nil
+      s: Ptr[WaveInSession] = s_opt
+      if s.handle == hwi and hwi != 0
+        removed = s
+        g_wavein_sessions[i] = nil
+        break
+      end
+    end
+    i = i + 1
+  end
+  spin_unlock(&g_wavein_lock)
+  if removed != nil
+    sess: Ptr[WaveInSession] = removed
+    (&sess.running).atomic_store(0, ord_release)
+    (&sess.closed).atomic_store(1, ord_release)
+    deliver_wave_cb(sess.handle, sess.callback, sess.instance, sess.flags, wim_close, 0)
+    wavein_release(sess)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_get_num_devs() -> U32
+  _ = audio_probe_backend()
+  1
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_get_dev_caps_a(u_device_id: Usize, pwoc: Ptr[U8]?, cbwoc: U32) -> U32
+  _ = audio_probe_backend()
+  id32: U32 = (u_device_id & 0xFFFFFFFF).to_u32
+  if id32 != 0 and id32 != wave_mapper_u32
+    return mmsyserr_baddeviceid
+  end
+  if pwoc == nil
+    return mmsyserr_invalparam
+  end
+  caps: WaveOutCapsA = WaveOutCapsA.zero()
+  caps.w_mid = 1
+  caps.w_pid = 1
+  caps.v_driver_version = 0x00010000
+  caps.dw_formats = 0x000FFFFF
+  caps.w_channels = 2
+  caps.dw_support = 0x0004
+  copy_bytes_at(&caps.sz_pname[0], 0, "Vodka PipeWire Audio", 0, 20)
+  caps.sz_pname[20] = 0
+  copy_n: Usize = min_usize(cbwoc.to_usize, sizeof[WaveOutCapsA]())
+  if copy_n > 0
+    copy_bytes_at(pwoc, 0, bitcast[Ptr[U8]](&caps), 0, copy_n)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_get_dev_caps_w(u_device_id: Usize, pwoc: Ptr[U8]?, cbwoc: U32) -> U32
+  _ = audio_probe_backend()
+  id32: U32 = (u_device_id & 0xFFFFFFFF).to_u32
+  if id32 != 0 and id32 != wave_mapper_u32
+    return mmsyserr_baddeviceid
+  end
+  if pwoc == nil
+    return mmsyserr_invalparam
+  end
+  caps: WaveOutCapsW = WaveOutCapsW.zero()
+  caps.w_mid = 1
+  caps.w_pid = 1
+  caps.v_driver_version = 0x00010000
+  caps.dw_formats = 0x000FFFFF
+  caps.w_channels = 2
+  caps.dw_support = 0x0004
+  name: Ptr[U8] = "Vodka PipeWire Audio"
+  i: Usize = 0
+  while i < 20
+    caps.sz_pname[i] = name[i].to_u16
+    i = i + 1
+  end
+  caps.sz_pname[20] = 0
+  copy_n: Usize = min_usize(cbwoc.to_usize, sizeof[WaveOutCapsW]())
+  if copy_n > 0
+    copy_bytes_at(pwoc, 0, bitcast[Ptr[U8]](&caps), 0, copy_n)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_open(
+  phwo: Ptr[Usize]?,
+  u_device_id: U32,
+  _pwfx: Ptr[WaveFormatEx]?,
+  dw_callback: Usize,
+  dw_instance: Usize,
+  fdw_open: U32
+) -> U32
+  _ = audio_probe_backend()
+  if u_device_id != 0 and u_device_id != wave_mapper_u32
+    return mmsyserr_baddeviceid
+  end
+  if (fdw_open & 0x0001) != 0
+    return 0
+  end
+  spin_lock(&g_waveout_lock)
+  h: Usize = g_waveout_next_handle
+  g_waveout_next_handle = g_waveout_next_handle + 1
+  i: Usize = 0
+  while i < 32
+    if g_waveout_sessions[i].handle == 0
+      g_waveout_sessions[i].handle = h
+      g_waveout_sessions[i].callback = dw_callback
+      g_waveout_sessions[i].instance = dw_instance
+      g_waveout_sessions[i].flags = fdw_open
+      break
+    end
+    i = i + 1
+  end
+  spin_unlock(&g_waveout_lock)
+  if phwo != nil
+    p: Ptr[Usize] = phwo
+    p.* = h
+  end
+  deliver_wave_cb(h, dw_callback, dw_instance, fdw_open, wom_open, 0)
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_write(hwo: Usize, pwh: Ptr[WaveHdr]?, _cbwh: U32) -> U32
+  param1: Usize = 0
+  if pwh != nil
+    h: Ptr[WaveHdr] = pwh
+    h.dw_flags = h.dw_flags | whdr_done
+    param1 = bitcast[Usize](h)
+  end
+  found: Bool = false
+  sess: WaveOutSession = WaveOutSession.zero()
+  spin_lock(&g_waveout_lock)
+  i: Usize = 0
+  while i < 32
+    if g_waveout_sessions[i].handle == hwo and hwo != 0
+      sess = g_waveout_sessions[i]
+      found = true
+      break
+    end
+    i = i + 1
+  end
+  spin_unlock(&g_waveout_lock)
+  if found
+    deliver_wave_cb(sess.handle, sess.callback, sess.instance, sess.flags, wom_done, param1)
+  end
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_reset(_hwo: Usize) -> U32
+  0
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_close(hwo: Usize) -> U32
+  found: Bool = false
+  sess: WaveOutSession = WaveOutSession.zero()
+  spin_lock(&g_waveout_lock)
+  i: Usize = 0
+  while i < 32
+    if g_waveout_sessions[i].handle == hwo and hwo != 0
+      sess = g_waveout_sessions[i]
+      g_waveout_sessions[i] = WaveOutSession.zero()
+      found = true
+      break
+    end
+    i = i + 1
+  end
+  spin_unlock(&g_waveout_lock)
+  if found
+    deliver_wave_cb(sess.handle, sess.callback, sess.instance, sess.flags, wom_close, 0)
+  end
+  0
+end
+
+@[nogc]
+def wave_device_message_common(dev_id: Ptr[U8], dev_len: Usize, u_msg: U32, dw1: Usize, dw2: Usize) -> U32
+  if u_msg == drv_queryfunctioninstanceidsize
+    if dw1 >= 0x10000
+      out_bytes: Ptr[U32] = bitcast[Ptr[U32]](dw1)
+      out_bytes.* = ((dev_len + 1) * 2).to_u32
+      return 0
+    end
+    return mmsyserr_invalparam
+  end
+  if u_msg == drv_queryfunctioninstanceid
+    if dw1 >= 0x10000 and dw2 >= 2
+      dst: Ptr[U16] = bitcast[Ptr[U16]](dw1)
+      max_chars: Usize = min_usize((dw2 / 2) - 1, dev_len)
+      i: Usize = 0
+      while i < max_chars
+        dst[i] = dev_id[i].to_u16
+        i = i + 1
+      end
+      dst[max_chars] = 0
+      return 0
+    end
+    return mmsyserr_invalparam
+  end
+  mmsyserr_notsupported
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_out_message(_hwo: Usize, u_msg: U32, dw1: Usize, dw2: Usize) -> U32
+  _ = audio_probe_backend()
+  wave_device_message_common("{0.0.0.00000000}.{vodka-default}", 32, u_msg, dw1, dw2)
+end
+
+@[nogc]
+@[callconv("win64")]
+def thunk_wave_in_message(_hwi: Usize, u_msg: U32, dw1: Usize, dw2: Usize) -> U32
+  _ = audio_probe_backend()
+  wave_device_message_common("{0.0.1.00000000}.{vodka-default-mic}", 36, u_msg, dw1, dw2)
+end
+
+# ============================================================================
+# WinMM Symbol Resolver (returns 0 if unknown)
+# ============================================================================
+
+@[nogc]
+def bytes_eq_lit(p: Ptr[U8], n: Usize, lit: Ptr[U8], lit_len: Usize) -> Bool
+  if n != lit_len
+    return false
+  end
+  i: Usize = 0
+  while i < n
+    if p[i] != lit[i]
+      return false
+    end
+    i = i + 1
+  end
+  true
+end
+
+@[nogc]
+def audio_resolve_thunk(name_ptr: Ptr[U8], name_len: Usize) -> Usize
+  if bytes_eq_lit(name_ptr, name_len, "waveOutGetNumDevs", 17)
+    return bitcast[Usize](&thunk_wave_out_get_num_devs)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutGetDevCapsA", 18)
+    return bitcast[Usize](&thunk_wave_out_get_dev_caps_a)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutGetDevCapsW", 18)
+    return bitcast[Usize](&thunk_wave_out_get_dev_caps_w)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutOpen", 11)
+    return bitcast[Usize](&thunk_wave_out_open)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutWrite", 12)
+    return bitcast[Usize](&thunk_wave_out_write)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutReset", 12)
+    return bitcast[Usize](&thunk_wave_out_reset)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutClose", 12)
+    return bitcast[Usize](&thunk_wave_out_close)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveOutMessage", 14)
+    return bitcast[Usize](&thunk_wave_out_message)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInGetNumDevs", 16)
+    return bitcast[Usize](&thunk_wave_in_get_num_devs)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInGetDevCapsA", 17)
+    return bitcast[Usize](&thunk_wave_in_get_dev_caps_a)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInGetDevCapsW", 17)
+    return bitcast[Usize](&thunk_wave_in_get_dev_caps_w)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInOpen", 10)
+    return bitcast[Usize](&thunk_wave_in_open)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInPrepareHeader", 19)
+    return bitcast[Usize](&thunk_wave_in_prepare_header)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInUnprepareHeader", 21)
+    return bitcast[Usize](&thunk_wave_in_unprepare_header)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInAddBuffer", 15)
+    return bitcast[Usize](&thunk_wave_in_add_buffer)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInStart", 11)
+    return bitcast[Usize](&thunk_wave_in_start)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInStop", 10)
+    return bitcast[Usize](&thunk_wave_in_stop)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInReset", 11)
+    return bitcast[Usize](&thunk_wave_in_reset)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInClose", 11)
+    return bitcast[Usize](&thunk_wave_in_close)
+  elsif bytes_eq_lit(name_ptr, name_len, "waveInMessage", 13)
+    return bitcast[Usize](&thunk_wave_in_message)
+  end
+  0
+end

@@ -1,0 +1,537 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 Performance Counter Loader (lodctr.exe, standalone freestanding H).
+# Supports <ini_file>, /R[:file], /S:<file>, /Q[:service], /E:<service>,
+# and /D:<service>; parses .ini section headers and updates Registry
+# HKLM\SYSTEM\CurrentControlSet\Services\<svc>\Performance.
+
+import "win_rt"
+
+g_ini_storage: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+
+@[nogc]
+def perflib_key() -> ByteView
+  bv_cstr("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009")
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Performance Counter Loader (lodctr.exe)")
+  println_cstr("Usage:")
+  println_cstr("  lodctr.exe <ini_file>     Load performance counters from an .ini definition file")
+  println_cstr("  lodctr.exe /R[:file]      Rebuild or restore performance counter registry settings")
+  println_cstr("  lodctr.exe /S:<file>      Save current performance counter settings to a file")
+  println_cstr("  lodctr.exe /Q[:service]   Query performance counter status for a service")
+  println_cstr("  lodctr.exe /E:<service>   Enable performance counters for a service")
+  println_cstr("  lodctr.exe /D:<service>   Disable performance counters for a service")
+  println_cstr("  lodctr.exe /?             Show this help message")
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and pos.* < cap
+    dst[pos.*] = s.ptr[i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def append_cstr(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: Ptr[U8]) -> Void
+  append_bv(dst, cap, pos, bv_cstr(s))
+end
+
+@[nogc]
+def fmt_u64(buf: Ptr[U8], cap: Usize, val: U64) -> ByteView
+  if val == 0
+    if cap > 0
+      buf[0] = 48
+      return ByteView.new(buf, 1)
+    end
+    return ByteView.new(buf, 0)
+  end
+  tmp = StaticArray[U8, 32].zero()
+  p: Usize = 32
+  v = val
+  while v > 0
+    p -= 1
+    tmp[p] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  n = 32 - p
+  if n > cap
+    n = cap
+  end
+  i: Usize = 0
+  while i < n
+    buf[i] = tmp[p + i]
+    i += 1
+  end
+  ByteView.new(buf, n)
+end
+
+@[nogc]
+def perf_key_for(buf: Ptr[U8], cap: Usize, svc: ByteView) -> ByteView
+  pos: Usize = 0
+  append_cstr(buf, cap, &pos, "SYSTEM\\CurrentControlSet\\Services\\")
+  append_bv(buf, cap, &pos, svc)
+  append_cstr(buf, cap, &pos, "\\Performance")
+  ByteView.new(buf, pos)
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+@[nogc]
+def trim_ws(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and is_ws(s.ptr[a])
+    a += 1
+  end
+  while b > a and is_ws(s.ptr[b - 1])
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def index_of_byte(s: ByteView, ch: U8) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def file_stem(path: ByteView) -> ByteView
+  start: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    ch = path.ptr[i]
+    if ch == 92 or ch == 47
+      start = i + 1
+    end
+    i += 1
+  end
+  base = bv_sub(path, start, path.len)
+  last_dot: Usize = 0
+  found_dot = false
+  j: Usize = 0
+  while j < base.len
+    if base.ptr[j] == 46
+      last_dot = j
+      found_dot = true
+    end
+    j += 1
+  end
+  if found_dot and last_dot > 0
+    return bv_sub(base, 0, last_dot)
+  end
+  base
+end
+
+@[nogc]
+def set_service_enabled(svc: ByteView, enable: Bool) -> U32
+  if svc.len == 0
+    eprintln_cstr("lodctr.exe: service name cannot be empty.")
+    return 1
+  end
+  key_buf = StaticArray[U8, 320].zero()
+  pkey = perf_key_for(&key_buf[0], 320, svc)
+  if pkey.len == 0
+    return 1
+  end
+
+  val = bv_cstr("1")
+  if enable
+    val = bv_cstr("0")
+  end
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Disable Performance Counters"), val)
+  print_cstr("Performance counters for service '")
+  print_bv(svc)
+  if enable
+    println_cstr("' have been enabled.")
+  else
+    println_cstr("' have been disabled.")
+  end
+  0
+end
+
+@[nogc]
+def query_service(svc_opt: ByteView?) -> U32
+  if svc_opt != nil
+    svc = svc_opt
+    if svc.len > 0
+      key_buf = StaticArray[U8, 320].zero()
+      pkey = perf_key_for(&key_buf[0], 320, svc)
+      dis_buf = StaticArray[U8, 32].zero()
+      ini_buf = StaticArray[U8, 256].zero()
+      first_buf = StaticArray[U8, 32].zero()
+      last_buf = StaticArray[U8, 32].zero()
+
+      dis_n = reg_query_string(c_hkey_lm(), pkey, bv_cstr("Disable Performance Counters"), &dis_buf[0], 32)
+      first_n = reg_query_string(c_hkey_lm(), pkey, bv_cstr("First Counter"), &first_buf[0], 32)
+      last_n = reg_query_string(c_hkey_lm(), pkey, bv_cstr("Last Counter"), &last_buf[0], 32)
+      ini_n = reg_query_string(c_hkey_lm(), pkey, bv_cstr("CounterIni"), &ini_buf[0], 256)
+
+      print_cstr("Performance Counter Query: ")
+      println_bv(svc)
+      if dis_n < 0 and first_n < 0 and ini_n < 0
+        println_cstr("  Status   : Not installed")
+        return 0
+      end
+      enabled = true
+      if dis_n >= 0
+        if eql_bv(ByteView.new(&dis_buf[0], dis_n.to_usize), bv_cstr("1"))
+          enabled = false
+        end
+      end
+      print_cstr("  Status   : ")
+      if enabled
+        println_cstr("Enabled")
+      else
+        println_cstr("Disabled")
+      end
+      if first_n >= 0 and last_n >= 0
+        print_cstr("  Counters : ")
+        print_bv(ByteView.new(&first_buf[0], first_n.to_usize))
+        print_cstr(" .. ")
+        println_bv(ByteView.new(&last_buf[0], last_n.to_usize))
+      end
+      if ini_n >= 0
+        print_cstr("  IniFile  : ")
+        println_bv(ByteView.new(&ini_buf[0], ini_n.to_usize))
+      end
+      return 0
+    end
+  end
+
+  st_buf = StaticArray[U8, 64].zero()
+  last_buf = StaticArray[U8, 32].zero()
+  st_n = reg_query_string(c_hkey_lm(), perflib_key(), bv_cstr("Status"), &st_buf[0], 64)
+  lc_n = reg_query_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Counter"), &last_buf[0], 32)
+  status = bv_cstr("Consistent")
+  if st_n >= 0
+    status = ByteView.new(&st_buf[0], st_n.to_usize)
+  end
+  last_ctr = bv_cstr("1846")
+  if lc_n >= 0
+    last_ctr = ByteView.new(&last_buf[0], lc_n.to_usize)
+  end
+  println_cstr("Performance Counter Registry Summary:")
+  print_cstr("  Perflib Status : ")
+  println_bv(status)
+  print_cstr("  Last Counter   : ")
+  println_bv(last_ctr)
+  0
+end
+
+@[nogc]
+def save_backup(path: ByteView) -> U32
+  if path.len == 0
+    eprintln_cstr("lodctr.exe: /S requires a destination file path.")
+    return 1
+  end
+  last_ctr_buf = StaticArray[U8, 32].zero()
+  last_hlp_buf = StaticArray[U8, 32].zero()
+  lc_n = reg_query_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Counter"), &last_ctr_buf[0], 32)
+  lh_n = reg_query_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Help"), &last_hlp_buf[0], 32)
+  last_ctr = bv_cstr("1846")
+  if lc_n >= 0
+    last_ctr = ByteView.new(&last_ctr_buf[0], lc_n.to_usize)
+  end
+  last_hlp = bv_cstr("1847")
+  if lh_n >= 0
+    last_hlp = ByteView.new(&last_hlp_buf[0], lh_n.to_usize)
+  end
+
+  out_buf = StaticArray[U8, 512].zero()
+  pos: Usize = 0
+  append_cstr(&out_buf[0], 512, &pos, "[Perflib]\r\nLast Counter=")
+  append_bv(&out_buf[0], 512, &pos, last_ctr)
+  append_cstr(&out_buf[0], 512, &pos, "\r\nLast Help=")
+  append_bv(&out_buf[0], 512, &pos, last_hlp)
+  append_cstr(&out_buf[0], 512, &pos, "\r\nStatus=Consistent\r\n")
+  payload = ByteView.new(&out_buf[0], pos)
+
+  if not write_file_from(path, payload)
+    eprint_cstr("lodctr.exe: unable to write backup file: ")
+    eprintln_bv(path)
+    return 1
+  end
+  print_cstr("Performance counter settings saved to ")
+  println_bv(path)
+  0
+end
+
+@[nogc]
+def rebuild_counters(file_opt: ByteView?) -> U32
+  last_ctr = bv_cstr("1846")
+  last_hlp = bv_cstr("1847")
+
+  if file_opt != nil
+    src_file = file_opt
+    if src_file.len > 0
+      n_read = read_file_into(src_file, &g_ini_storage[0], 65536)
+      if n_read < 0
+        eprint_cstr("lodctr.exe: unable to open restore file: ")
+        eprintln_bv(src_file)
+        return 1
+      end
+      content = ByteView.new(&g_ini_storage[0], n_read.to_usize)
+      pos: Usize = 0
+      while pos < content.len
+        ls = pos
+        while pos < content.len and content.ptr[pos] != 10
+          pos += 1
+        end
+        line = trim_ws(bv_sub(content, ls, pos))
+        if pos < content.len
+          pos += 1
+        end
+        if line.len == 0 or line.ptr[0] == 59 or line.ptr[0] == 91
+          next
+        end
+        eq_opt = index_of_byte(line, 61)
+        if eq_opt != nil
+          eq = eq_opt
+          k = trim_ws(bv_sub(line, 0, eq))
+          v = trim_ws(bv_sub(line, eq + 1, line.len))
+          if eql_icase_cstr(k, "Last Counter")
+            last_ctr = v
+          end
+          if eql_icase_cstr(k, "Last Help")
+            last_hlp = v
+          end
+        end
+      end
+    end
+  end
+
+  _ = reg_set_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Counter"), last_ctr)
+  _ = reg_set_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Help"), last_hlp)
+  _ = reg_set_string(c_hkey_lm(), perflib_key(), bv_cstr("Status"), bv_cstr("Consistent"))
+
+  println_cstr("Info: Successfully rebuilt performance counter setting from system backup store")
+  0
+end
+
+@[nogc]
+def load_ini_file(ini_path: ByteView) -> U32
+  n_read = read_file_into(ini_path, &g_ini_storage[0], 65536)
+  if n_read < 0
+    eprint_cstr("lodctr.exe: unable to open INI file: ")
+    eprintln_bv(ini_path)
+    return 1
+  end
+  data = ByteView.new(&g_ini_storage[0], n_read.to_usize)
+
+  current_section = bv_cstr("")
+  driver_name = bv_cstr("")
+  symbol_file = bv_cstr("")
+  section_count: Usize = 0
+  text_entries: Usize = 0
+  object_count: Usize = 0
+
+  pos: Usize = 0
+  while pos < data.len
+    ls = pos
+    while pos < data.len and data.ptr[pos] != 10
+      pos += 1
+    end
+    line = trim_ws(bv_sub(data, ls, pos))
+    if pos < data.len
+      pos += 1
+    end
+    if line.len == 0 or line.ptr[0] == 59 or line.ptr[0] == 35
+      next
+    end
+
+    if line.ptr[0] == 91 and line.ptr[line.len - 1] == 93
+      current_section = trim_ws(bv_sub(line, 1, line.len - 1))
+      section_count += 1
+      next
+    end
+
+    eq_opt = index_of_byte(line, 61)
+    if eq_opt != nil
+      eq = eq_opt
+      key = trim_ws(bv_sub(line, 0, eq))
+      val = trim_ws(bv_sub(line, eq + 1, line.len))
+      if eql_icase_cstr(current_section, "info")
+        if eql_icase_cstr(key, "drivername")
+          driver_name = val
+        elsif eql_icase_cstr(key, "symbolfile")
+          symbol_file = val
+        end
+      elsif eql_icase_cstr(current_section, "objects")
+        object_count += 1
+      elsif eql_icase_cstr(current_section, "text")
+        text_entries += 1
+      end
+    end
+  end
+
+  if driver_name.len == 0
+    driver_name = file_stem(ini_path)
+  end
+  if driver_name.len == 0
+    eprintln_cstr("lodctr.exe: could not determine drivername from INI file.")
+    return 1
+  end
+
+  last_buf = StaticArray[U8, 32].zero()
+  lc_n = reg_query_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Counter"), &last_buf[0], 32)
+  prev_last_str = bv_cstr("1846")
+  if lc_n >= 0
+    prev_last_str = ByteView.new(&last_buf[0], lc_n.to_usize)
+  end
+  prev_last: U64 = 1846
+  parsed = parse_u64_bv(prev_last_str)
+  if parsed != nil
+    prev_last = parsed
+  end
+  base_id = prev_last + 2
+  span: U64 = text_entries.to_u64
+  if span < 2
+    span = 2
+  end
+  first_counter = base_id
+  last_counter = base_id + span * 2
+  first_help = base_id + 1
+  last_help = last_counter + 1
+
+  key_buf = StaticArray[U8, 320].zero()
+  pkey = perf_key_for(&key_buf[0], 320, driver_name)
+  if pkey.len == 0
+    return 1
+  end
+
+  fc_buf = StaticArray[U8, 32].zero()
+  lc_buf = StaticArray[U8, 32].zero()
+  fh_buf = StaticArray[U8, 32].zero()
+  lh_buf = StaticArray[U8, 32].zero()
+  obj_buf = StaticArray[U8, 32].zero()
+  fc_str = fmt_u64(&fc_buf[0], 32, first_counter)
+  lc_str = fmt_u64(&lc_buf[0], 32, last_counter)
+  fh_str = fmt_u64(&fh_buf[0], 32, first_help)
+  lh_str = fmt_u64(&lh_buf[0], 32, last_help)
+  obj_str = fmt_u64(&obj_buf[0], 32, object_count.to_u64)
+
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("First Counter"), fc_str)
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Last Counter"), lc_str)
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("First Help"), fh_str)
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Last Help"), lh_str)
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("CounterIni"), ini_path)
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("ObjectCount"), obj_str)
+  _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Disable Performance Counters"), bv_cstr("0"))
+  if symbol_file.len > 0
+    _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("SymbolFile"), symbol_file)
+  end
+
+  _ = reg_set_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Counter"), lc_str)
+  _ = reg_set_string(c_hkey_lm(), perflib_key(), bv_cstr("Last Help"), lh_str)
+  _ = reg_set_string(c_hkey_lm(), perflib_key(), bv_cstr("Status"), bv_cstr("Consistent"))
+
+  print_cstr("Loaded performance counters for service '")
+  print_bv(driver_name)
+  print_cstr("' (sections=")
+  print_u64(section_count.to_u64)
+  print_cstr(", counters=")
+  print_bv(fc_str)
+  print_cstr("..")
+  print_bv(lc_str)
+  println_cstr(").")
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  first_opt = arg_iter_next(&args)
+  if first_opt == nil
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+  first = first_opt
+
+  if eql_icase_cstr(first, "/?") or eql_icase_cstr(first, "-h") or eql_icase_cstr(first, "--help")
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(first, "/R") or eql_icase_cstr(first, "-R")
+    k32_exit_process(rebuild_counters(arg_iter_next(&args)))
+    return
+  end
+  if starts_with_icase_cstr(first, "/R:") or starts_with_icase_cstr(first, "-R:")
+    k32_exit_process(rebuild_counters(bv_sub(first, 3, first.len)))
+    return
+  end
+
+  if starts_with_icase_cstr(first, "/S:") or starts_with_icase_cstr(first, "-S:")
+    k32_exit_process(save_backup(bv_sub(first, 3, first.len)))
+    return
+  end
+  if eql_icase_cstr(first, "/S") or eql_icase_cstr(first, "-S")
+    dest_opt = arg_iter_next(&args)
+    dest = bv_cstr("")
+    if dest_opt != nil
+      dest = dest_opt
+    end
+    k32_exit_process(save_backup(dest))
+    return
+  end
+
+  if eql_icase_cstr(first, "/Q") or eql_icase_cstr(first, "-Q")
+    k32_exit_process(query_service(arg_iter_next(&args)))
+    return
+  end
+  if starts_with_icase_cstr(first, "/Q:") or starts_with_icase_cstr(first, "-Q:")
+    k32_exit_process(query_service(bv_sub(first, 3, first.len)))
+    return
+  end
+
+  if starts_with_icase_cstr(first, "/E:") or starts_with_icase_cstr(first, "-E:")
+    k32_exit_process(set_service_enabled(bv_sub(first, 3, first.len), true))
+    return
+  end
+  if eql_icase_cstr(first, "/E") or eql_icase_cstr(first, "-E")
+    svc_opt = arg_iter_next(&args)
+    svc = bv_cstr("")
+    if svc_opt != nil
+      svc = svc_opt
+    end
+    k32_exit_process(set_service_enabled(svc, true))
+    return
+  end
+
+  if starts_with_icase_cstr(first, "/D:") or starts_with_icase_cstr(first, "-D:")
+    k32_exit_process(set_service_enabled(bv_sub(first, 3, first.len), false))
+    return
+  end
+  if eql_icase_cstr(first, "/D") or eql_icase_cstr(first, "-D")
+    svc_opt = arg_iter_next(&args)
+    svc = bv_cstr("")
+    if svc_opt != nil
+      svc = svc_opt
+    end
+    k32_exit_process(set_service_enabled(svc, false))
+    return
+  end
+
+  k32_exit_process(load_ini_file(first))
+end

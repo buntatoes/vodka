@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka binary inspector: Windows Minidump (MDMP) parser.
+# Reads crash minidumps with the bedside manner of a very calm forensic accountant.
+
+import "std/result" as result
+import "dump_util" as u
+
+const mdmp_signature: String = "MDMP"
+
+def is_minidump(data: Slice[U8]) -> Bool
+  data.len >= 32 and u.slice_eql_str(data, 0, mdmp_signature)
+end
+
+def stream_type_name(st: U32) -> String
+  match st
+  when 0
+    "UnusedStream"
+  when 3
+    "ThreadListStream"
+  when 4
+    "ModuleListStream"
+  when 5
+    "MemoryListStream"
+  when 6
+    "ExceptionStream"
+  when 7
+    "SystemInfoStream"
+  when 8
+    "ThreadExListStream"
+  when 9
+    "Memory64ListStream"
+  when 10
+    "CommentStreamA"
+  when 11
+    "CommentStreamW"
+  when 12
+    "HandleDataStream"
+  when 13
+    "FunctionTableStream"
+  when 14
+    "UnloadedModuleListStream"
+  when 15
+    "MiscInfoStream"
+  when 16
+    "MemoryInfoListStream"
+  when 17
+    "ThreadInfoListStream"
+  when 21
+    "SystemMemoryInfoStream"
+  when 22
+    "ProcessVmCountersStream"
+  else
+    "UnknownStream"
+  end
+end
+
+def arch_name(arch: U16) -> String
+  match arch
+  when 0
+    "INTEL (x86)"
+  when 5
+    "ARM"
+  when 6
+    "IA64"
+  when 9
+    "AMD64 (x86_64)"
+  when 12
+    "ARM64"
+  else
+    "UNKNOWN"
+  end
+end
+
+def exception_code_name(code: U32) -> String
+  match code
+  when 0xC0000005
+    "EXCEPTION_ACCESS_VIOLATION"
+  when 0xC000001D
+    "EXCEPTION_ILLEGAL_INSTRUCTION"
+  when 0xC000008C
+    "EXCEPTION_ARRAY_BOUNDS_EXCEEDED"
+  when 0xC000008D
+    "EXCEPTION_FLT_DENORMAL_OPERAND"
+  when 0xC000008E
+    "EXCEPTION_FLT_DIVIDE_BY_ZERO"
+  when 0xC0000094
+    "EXCEPTION_INT_DIVIDE_BY_ZERO"
+  when 0xC0000095
+    "EXCEPTION_INT_OVERFLOW"
+  when 0xC0000096
+    "EXCEPTION_PRIV_INSTRUCTION"
+  when 0xC00000FD
+    "EXCEPTION_STACK_OVERFLOW"
+  when 0x80000003
+    "EXCEPTION_BREAKPOINT"
+  when 0x80000004
+    "EXCEPTION_SINGLE_STEP"
+  when 0xE06D7363
+    "CPP_EH_EXCEPTION"
+  else
+    "UNKNOWN_EXCEPTION"
+  end
+end
+
+def read_minidump_string(data: Slice[U8], rva: U32) -> String
+  off = rva.to_usize
+  if off == 0 or off + 4 > data.len
+    return ""
+  end
+  byte_len = u.read_u32_le(data, off).to_usize
+  start = off + 4
+  end_pos = u.min_usize(start + byte_len, data.len)
+  u.decode_utf16_le_until_nul(data.slice(start, end_pos), false)
+end
+
+def dump_system_info(data: Slice[U8], rva: U32, size: U32, out: Array[U8]) -> Void
+  off = rva.to_usize
+  if size < 32 or off + 32 > data.len
+    return
+  end
+  arch = u.read_u16_le(data, off)
+  proc_level = u.read_u16_le(data, off + 2)
+  proc_rev = u.read_u16_le(data, off + 4)
+  num_procs = data[off + 6]
+  prod_type = data[off + 7]
+  major = u.read_u32_le(data, off + 8)
+  minor = u.read_u32_le(data, off + 12)
+  build = u.read_u32_le(data, off + 16)
+  platform = u.read_u32_le(data, off + 20)
+  csd_rva = u.read_u32_le(data, off + 24)
+
+  csd = read_minidump_string(data, csd_rva)
+
+  u.push_str(out, "\nSystemInfoStream:\n")
+  u.push_str(out, "  Architecture:  #{arch_name(arch)} (#{arch})\n")
+  u.push_str(out, "  Processors:    #{num_procs} (Level: #{proc_level}, Revision: 0x#{u.hex_u16(proc_rev)})\n")
+  u.push_str(out, "  OS Version:    #{major}.#{minor}.#{build} (Platform: #{platform}, ProductType: #{prod_type})\n")
+  if csd.len > 0
+    u.push_str(out, "  CSDVersion:    \"#{csd}\"\n")
+  end
+end
+
+def dump_module_list(data: Slice[U8], rva: U32, size: U32, out: Array[U8]) -> Void
+  off = rva.to_usize
+  if size < 4 or off + 4 > data.len
+    return
+  end
+  count = u.read_u32_le(data, off).to_usize
+  u.push_str(out, "\nModuleListStream (#{count} modules):\n")
+
+  pos = off + 4
+  i: Usize = 0
+  while i < count
+    if pos + 108 > data.len
+      break
+    end
+    base = u.read_u64_le(data, pos)
+    img_size = u.read_u32_le(data, pos + 8)
+    checksum = u.read_u32_le(data, pos + 12)
+    timestamp = u.read_u32_le(data, pos + 16)
+    name_rva = u.read_u32_le(data, pos + 20)
+    fv_ms = u.read_u32_le(data, pos + 32)
+    fv_ls = u.read_u32_le(data, pos + 36)
+    cv_size = u.read_u32_le(data, pos + 76)
+    cv_rva = u.read_u32_le(data, pos + 80)
+
+    mod_name = read_minidump_string(data, name_rva)
+
+    u.push_str(out, "  [#{u.pad_dec_u64(i.to_u64, 2)}] Base=0x#{u.hex_u64(base)} Size=0x#{u.hex_u32(img_size)} Ver=#{fv_ms >> 16}.#{fv_ms & 0xFFFF}.#{fv_ls >> 16}.#{fv_ls & 0xFFFF} #{mod_name}\n")
+    u.push_str(out, "       TimeStamp=0x#{u.hex_u32(timestamp)} CheckSum=0x#{u.hex_u32(checksum)} CvRecord=(RVA=0x#{u.hex_u32(cv_rva)}, Size=#{cv_size})\n")
+    pos += 108
+    i += 1
+  end
+end
+
+def dump_thread_list(data: Slice[U8], rva: U32, size: U32, out: Array[U8]) -> Void
+  off = rva.to_usize
+  if size < 4 or off + 4 > data.len
+    return
+  end
+  count = u.read_u32_le(data, off).to_usize
+  u.push_str(out, "\nThreadListStream (#{count} threads):\n")
+
+  pos = off + 4
+  i: Usize = 0
+  while i < count
+    if pos + 48 > data.len
+      break
+    end
+    tid = u.read_u32_le(data, pos)
+    suspend_cnt = u.read_u32_le(data, pos + 4)
+    prio_cls = u.read_u32_le(data, pos + 8)
+    prio = u.read_u32_le(data, pos + 12)
+    teb = u.read_u64_le(data, pos + 16)
+    stack_start = u.read_u64_le(data, pos + 24)
+    stack_size = u.read_u32_le(data, pos + 32)
+    ctx_size = u.read_u32_le(data, pos + 40)
+    ctx_rva = u.read_u32_le(data, pos + 44)
+
+    u.push_str(out, "  [#{u.pad_dec_u64(i.to_u64, 2)}] TID=#{tid} Suspend=#{suspend_cnt} Prio=#{prio_cls}/#{prio} TEB=0x#{u.hex_u64(teb)}\n")
+    u.push_str(out, "       Stack=0x#{u.hex_u64(stack_start)} (#{stack_size} bytes) Context=(RVA=0x#{u.hex_u32(ctx_rva)}, Size=#{ctx_size})\n")
+    pos += 48
+    i += 1
+  end
+end
+
+def dump_exception_stream(data: Slice[U8], rva: U32, size: U32, out: Array[U8]) -> Void
+  off = rva.to_usize
+  if size < 40 or off + 40 > data.len
+    return
+  end
+  tid = u.read_u32_le(data, off)
+  code = u.read_u32_le(data, off + 8)
+  flags = u.read_u32_le(data, off + 12)
+  addr = u.read_u64_le(data, off + 24)
+  num_params = u.read_u32_le(data, off + 32)
+
+  u.push_str(out, "\nExceptionStream:\n")
+  u.push_str(out, "  ThreadId:        #{tid}\n")
+  u.push_str(out, "  ExceptionCode:   0x#{u.hex_u32(code)} (#{exception_code_name(code)})\n")
+  u.push_str(out, "  ExceptionFlags:  0x#{u.hex_u32(flags)}\n")
+  u.push_str(out, "  ExceptionAddr:   0x#{u.hex_u64(addr)}\n")
+  u.push_str(out, "  NumParameters:   #{num_params}\n")
+  max_p = u.min_usize(num_params.to_usize, 15)
+  p: Usize = 0
+  while p < max_p
+    poff = off + 40 + p * 8
+    if poff + 8 > data.len
+      break
+    end
+    val = u.read_u64_le(data, poff)
+    u.push_str(out, "    Param[#{p}]:      0x#{u.hex_u64(val)}\n")
+    p += 1
+  end
+end
+
+def dump_memory_list(data: Slice[U8], rva: U32, size: U32, out: Array[U8]) -> Void
+  off = rva.to_usize
+  if size < 4 or off + 4 > data.len
+    return
+  end
+  count = u.read_u32_le(data, off).to_usize
+  u.push_str(out, "\nMemoryListStream (#{count} ranges):\n")
+
+  pos = off + 4
+  i: Usize = 0
+  while i < count
+    if pos + 16 > data.len
+      break
+    end
+    start_addr = u.read_u64_le(data, pos)
+    mem_size = u.read_u32_le(data, pos + 8)
+    mem_rva = u.read_u32_le(data, pos + 12)
+    u.push_str(out, "  [#{u.pad_dec_u64(i.to_u64, 2)}] Start=0x#{u.hex_u64(start_addr)} Size=0x#{u.hex_u32(mem_size)} (#{mem_size} bytes) FileRVA=0x#{u.hex_u32(mem_rva)}\n")
+    pos += 16
+    i += 1
+  end
+end
+
+struct MdmpStreamRef
+  st: U32
+  size: U32
+  rva: U32
+end
+
+def dump_minidump(data: Slice[U8], out: Array[U8]) -> Result[Bool, String]
+  if !is_minidump(data)
+    return Result[Bool, String].err("InvalidMinidump")
+  end
+
+  version = u.read_u16_le(data, 4)
+  impl_ver = u.read_u16_le(data, 6)
+  num_streams = u.read_u32_le(data, 8)
+  dir_rva = u.read_u32_le(data, 12)
+  checksum = u.read_u32_le(data, 16)
+  timestamp = u.read_u32_le(data, 20)
+  flags = u.read_u64_le(data, 24)
+
+  u.push_str(out, "Windows Minidump (MDMP)\n")
+  u.push_str(out, "  Version:           0x#{u.hex_u16(version)} (Impl: 0x#{u.hex_u16(impl_ver)})\n")
+  u.push_str(out, "  Streams:           #{num_streams} (Directory RVA: 0x#{u.hex_u32(dir_rva)})\n")
+  u.push_str(out, "  TimeDateStamp:     0x#{u.hex_u32(timestamp)}  CheckSum: 0x#{u.hex_u32(checksum)}\n")
+  u.push_str(out, "  Flags:             0x#{u.hex_u64(flags)}\n")
+
+  u.push_str(out, "\nStream Directory:\n")
+  streams = Array[MdmpStreamRef].new()
+
+  i: Usize = 0
+  while i < num_streams.to_usize
+    entry_off = dir_rva.to_usize + i * 12
+    if entry_off + 12 > data.len
+      break
+    end
+    st = u.read_u32_le(data, entry_off)
+    sz = u.read_u32_le(data, entry_off + 4)
+    rva = u.read_u32_le(data, entry_off + 8)
+    u.push_str(out, "  [#{u.pad_dec_u64(i.to_u64, 2)}] #{u.pad_right(stream_type_name(st), 26)} (type=#{u.pad_dec_u64(st.to_u64, 2)}) RVA=0x#{u.hex_u32(rva)} Size=#{sz}\n")
+    streams.push(MdmpStreamRef.new(st, sz, rva))
+    i += 1
+  end
+
+  si: Usize = 0
+  while si < streams.len
+    s = streams[si]
+    match s.st
+    when 7
+      dump_system_info(data, s.rva, s.size, out)
+    when 6
+      dump_exception_stream(data, s.rva, s.size, out)
+    when 4
+      dump_module_list(data, s.rva, s.size, out)
+    when 3
+      dump_thread_list(data, s.rva, s.size, out)
+    when 5
+      dump_memory_list(data, s.rva, s.size, out)
+    else
+      # Skip non-decoded streams
+    end
+    si += 1
+  end
+
+  Result[Bool, String].ok(true)
+end

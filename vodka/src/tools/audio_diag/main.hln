@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Standalone H Audio Diagnostic & Stress Tool (vodka-audio-diag).
+# Directly exercises vodka/src/ntdll/audio_thunks.hln (WASAPI COM vtables,
+# PCM ring buffer, event pacing, and PipeWire/ALSA backend) without Steam.
+
+import "std/env" as env
+import "std/math" as math
+import "std/str" as str
+import "std/time" as time
+import "../../ntdll/audio_thunks"
+
+def backend_name(kind: U32) -> String
+  if kind == 1
+    return "pipewire"
+  elsif kind == 2
+    return "alsa"
+  end
+  "none"
+end
+
+def print_usage() -> Void
+  puts("Usage: vodka-audio-diag [probe|tone|stress] [duration_ms] [freq_hz]")
+  puts("  probe                  Probe host PipeWire/ALSA backend and WASAPI mix format")
+  puts("  tone [ms] [freq_hz]    Play sine wave through WASAPI -> ring -> ALSA/PipeWire (default 1000ms 440Hz)")
+  puts("  stress [ms]            Run continuous WASAPI 10ms quantum pacing stress test (default 2000ms)")
+end
+
+def run_probe() -> I32
+  kind = audio_probe_backend()
+  vlen = audio_backend_version_len()
+  vptr = audio_backend_version_ptr()
+  ver = ""
+  if vlen > 0
+    ver = String.from_cstr(vptr)
+  end
+  puts("vodka-audio-diag: backend=#{backend_name(kind)} version=#{ver}")
+
+  enum_raw = audio_get_mm_device_enumerator()
+  enum_obj = bitcast[Ptr[MMDeviceEnumeratorObj]](enum_raw)
+  ev_opt = enum_obj.lp_vtbl
+  if ev_opt == nil
+    puts("vodka-audio-diag: FAIL enumerator vtable nil")
+    return 1
+  end
+  ev: Ptr[IMMDeviceEnumeratorVtbl] = ev_opt
+  dev_opt: Ptr[U8]? = nil
+  f_def = ev.get_default_audio_endpoint
+  hr = f_def(enum_raw, 0, 0, &dev_opt)
+  if hr != 0 or dev_opt == nil
+    puts("vodka-audio-diag: FAIL GetDefaultAudioEndpoint hr=#{hr}")
+    return 1
+  end
+  dev_raw: Ptr[U8] = dev_opt
+  dev_obj = bitcast[Ptr[MMDeviceObj]](dev_raw)
+  dv_opt = dev_obj.lp_vtbl
+  if dv_opt == nil
+    return 1
+  end
+  dv: Ptr[IMMDeviceVtbl] = dv_opt
+  ac_opt: Ptr[U8]? = nil
+  f_act = dv.activate
+  hr = f_act(dev_raw, nil, 0x17, nil, &ac_opt)
+  if hr != 0 or ac_opt == nil
+    puts("vodka-audio-diag: FAIL IMMDevice::Activate hr=#{hr}")
+    return 1
+  end
+  ac_raw: Ptr[U8] = ac_opt
+  ac_obj = bitcast[Ptr[AudioClientObj]](ac_raw)
+  av_opt = ac_obj.lp_vtbl
+  if av_opt == nil
+    return 1
+  end
+  av: Ptr[IAudioClientVtbl] = av_opt
+  fmt_opt: Ptr[WaveFormatEx]? = nil
+  f_mix = av.get_mix_format
+  hr = f_mix(ac_raw, &fmt_opt)
+  if hr != 0 or fmt_opt == nil
+    puts("vodka-audio-diag: FAIL GetMixFormat hr=#{hr}")
+    return 1
+  end
+  fmt: Ptr[WaveFormatEx] = fmt_opt
+  def_period: I64 = 0
+  min_period: I64 = 0
+  f_per = av.get_device_period
+  _ = f_per(ac_raw, &def_period, &min_period)
+  puts("vodka-audio-diag: mix_format tag=#{fmt.w_format_tag} ch=#{fmt.n_channels} rate=#{fmt.n_samples_per_sec} bits=#{fmt.w_bits_per_sample} align=#{fmt.n_block_align}")
+  puts("vodka-audio-diag: device_period default_100ns=#{def_period} min_100ns=#{min_period}")
+  0
+end
+
+def run_stream_diag(duration_ms: I64, freq_hz: F64, mode: String) -> I32
+  kind = audio_probe_backend()
+  puts("vodka-audio-diag: mode=#{mode} backend=#{backend_name(kind)} duration_ms=#{duration_ms} freq_hz=#{freq_hz}")
+
+  enum_raw = audio_get_mm_device_enumerator()
+  enum_obj = bitcast[Ptr[MMDeviceEnumeratorObj]](enum_raw)
+  ev_opt = enum_obj.lp_vtbl
+  if ev_opt == nil
+    return 1
+  end
+  ev: Ptr[IMMDeviceEnumeratorVtbl] = ev_opt
+  dev_opt: Ptr[U8]? = nil
+  f_def = ev.get_default_audio_endpoint
+  if f_def(enum_raw, 0, 0, &dev_opt) != 0 or dev_opt == nil
+    return 1
+  end
+  dev_raw: Ptr[U8] = dev_opt
+  dev_obj = bitcast[Ptr[MMDeviceObj]](dev_raw)
+  dv_opt = dev_obj.lp_vtbl
+  if dv_opt == nil
+    return 1
+  end
+  dv: Ptr[IMMDeviceVtbl] = dv_opt
+  ac_opt: Ptr[U8]? = nil
+  f_act = dv.activate
+  if f_act(dev_raw, nil, 0x17, nil, &ac_opt) != 0 or ac_opt == nil
+    return 1
+  end
+  ac_raw: Ptr[U8] = ac_opt
+  ac_obj = bitcast[Ptr[AudioClientObj]](ac_raw)
+  av_opt = ac_obj.lp_vtbl
+  if av_opt == nil
+    return 1
+  end
+  av: Ptr[IAudioClientVtbl] = av_opt
+
+  fmt_opt: Ptr[WaveFormatEx]? = nil
+  f_mix = av.get_mix_format
+  if f_mix(ac_raw, &fmt_opt) != 0 or fmt_opt == nil
+    return 1
+  end
+  fmt: Ptr[WaveFormatEx] = fmt_opt
+  rate = fmt.n_samples_per_sec
+  ch = fmt.n_channels
+
+  # Initialize shared-mode event-driven 20ms buffer (200000 * 100ns)
+  f_init = av.initialize
+  hr = f_init(ac_raw, 0, 0x00040000, 200000, 0, fmt, nil)
+  if hr != 0
+    puts("vodka-audio-diag: FAIL IAudioClient::Initialize hr=#{hr}")
+    return 1
+  end
+
+  buf_frames: U32 = 0
+  f_bsz = av.get_buffer_size
+  _ = f_bsz(ac_raw, &buf_frames)
+
+  iid_rc = ComGuid.new(0xF294ACFC, 0x3146, 0x4483, [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2])
+  rc_opt: Ptr[U8]? = nil
+  f_svc = av.get_service
+  if f_svc(ac_raw, bitcast[Ptr[U8]](&iid_rc), &rc_opt) != 0 or rc_opt == nil
+    puts("vodka-audio-diag: FAIL GetService(IAudioRenderClient)")
+    return 1
+  end
+  rc_raw: Ptr[U8] = rc_opt
+  rc_obj = bitcast[Ptr[AudioRenderClientObj]](rc_raw)
+  rv_opt = rc_obj.lp_vtbl
+  if rv_opt == nil
+    return 1
+  end
+  rv: Ptr[IAudioRenderClientVtbl] = rv_opt
+
+  f_start = av.start
+  _ = f_start(ac_raw)
+
+  f_pad = av.get_current_padding
+  f_gb = rv.get_buffer
+  f_rb = rv.release_buffer
+
+  t0 = time.now_ms()
+  phase: F64 = 0.0
+  phase_inc: F64 = (2.0 * 3.141592653589793 * freq_hz) / rate.to_f64
+  submitted_frames: U64 = 0
+  write_quanta: U64 = 0
+  max_gap_ms: I64 = 0
+  last_write_ms = t0
+
+  while (time.now_ms() - t0) < duration_ms
+    pad: U32 = 0
+    _ = f_pad(ac_raw, &pad)
+    avail: U32 = 0
+    if buf_frames > pad
+      avail = buf_frames - pad
+    end
+    if avail >= 240
+      chunk = avail
+      if chunk > 480
+        chunk = 480
+      end
+      dst_opt: Ptr[U8]? = nil
+      if f_gb(rc_raw, chunk, &dst_opt) == 0 and dst_opt != nil
+        dst_f = bitcast[Ptr[F32]](dst_opt)
+        fi: U32 = 0
+        while fi < chunk
+          sample = (math.sin(phase) * 0.12).to_f32
+          phase += phase_inc
+          if phase >= 6.283185307179586
+            phase -= 6.283185307179586
+          end
+          ci: U16 = 0
+          while ci < ch
+            dst_f[(fi.to_usize * ch.to_usize) + ci.to_usize] = sample
+            ci += 1
+          end
+          fi += 1
+        end
+        _ = f_rb(rc_raw, chunk, 0)
+        submitted_frames += chunk.to_u64
+        write_quanta += 1
+        now_w = time.now_ms()
+        gap = now_w - last_write_ms
+        if gap > max_gap_ms
+          max_gap_ms = gap
+        end
+        last_write_ms = now_w
+      end
+    else
+      time.sleep_ms(4)
+    end
+  end
+
+  tel = AudioTelemetry.zero()
+  audio_get_telemetry(&tel)
+  f_stop = av.stop
+  _ = f_stop(ac_raw)
+
+  puts("vodka-audio-diag: done quanta=#{write_quanta} submitted_frames=#{submitted_frames} max_gap_ms=#{max_gap_ms}")
+  puts("vodka-audio-diag: telemetry written=#{tel.frames_written} ring_w=#{tel.ring_write_pos} ring_r=#{tel.ring_read_pos} alsa_delay=#{tel.alsa_delay_frames} epipe=#{tel.epipe_count} overflow=#{tel.overflow_count}")
+  if tel.overflow_count > 0
+    puts("vodka-audio-diag: WARN ring overflows detected")
+  end
+  0
+end
+
+def main() -> I32
+  argv = env.args()
+  mode = "probe"
+  if argv.len >= 2
+    mode = argv[1]
+  end
+  if mode == "-h" or mode == "--help" or mode == "help"
+    print_usage()
+    return 0
+  end
+  if mode == "probe"
+    return run_probe()
+  elsif mode == "tone" or mode == "stress"
+    dur: I64 = 1000
+    if mode == "stress"
+      dur = 2000
+    end
+    freq: F64 = 440.0
+    if argv.len >= 3
+      dur_opt = str.parse_i64(argv[2])
+      if dur_opt != nil
+        d: I64 = dur_opt
+        if d > 0
+          dur = d
+        end
+      end
+    end
+    if argv.len >= 4
+      f_opt = str.parse_i64(argv[3])
+      if f_opt != nil
+        fv: I64 = f_opt
+        if fv > 20
+          freq = fv.to_f64
+        end
+      end
+    end
+    return run_stream_diag(dur, freq, mode)
+  end
+  puts("vodka-audio-diag: unknown subcommand '#{mode}'")
+  print_usage()
+  1
+end

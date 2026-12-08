@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Section / File Mapping object manager: page protection flags,
+# SEC_COMMIT / SEC_RESERVE / SEC_IMAGE attributes, file-backed vs anonymous
+# pagefile sections, section extension, and mapped view tracking.
+# Shared memory sections: two processes staring at the exact same bytes and pretending it is normal.
+
+import "std/result"
+import "server_core" as sc
+
+const page_size: U64 = 4096
+const allocation_granularity: U64 = 65536
+
+# Win32 / NT Page protection constants
+const page_noaccess: U32 = 0x01
+const page_readonly: U32 = 0x02
+const page_readwrite: U32 = 0x04
+const page_writecopy: U32 = 0x08
+const page_execute: U32 = 0x10
+const page_execute_read: U32 = 0x20
+const page_execute_readwrite: U32 = 0x40
+const page_execute_writecopy: U32 = 0x80
+const page_guard: U32 = 0x100
+const page_nocache: U32 = 0x200
+const page_writecombine: U32 = 0x400
+
+# NT Section allocation attributes
+const sec_file: U32 = 0x00800000
+const sec_image: U32 = 0x01000000
+const sec_protected_image: U32 = 0x02000000
+const sec_reserve: U32 = 0x04000000
+const sec_commit: U32 = 0x08000000
+const sec_nocache: U32 = 0x10000000
+const sec_writecombine: U32 = 0x40000000
+
+@[repr(U8)]
+enum SectionError
+  invalid_protection = 0
+  invalid_attributes = 1
+  invalid_size = 2
+  invalid_offset = 3
+  protection_incompatible = 4
+  section_not_extendable = 5
+  view_not_found = 6
+  view_overlap = 7
+end
+
+def is_valid_page_protection(protect: U32) -> Bool
+  base = protect & 0xFF
+  base == page_noaccess or base == page_readonly or base == page_readwrite or base == page_writecopy or base == page_execute or base == page_execute_read or base == page_execute_readwrite or base == page_execute_writecopy
+end
+
+def protection_allows_write(protect: U32) -> Bool
+  base = protect & 0xFF
+  base == page_readwrite or base == page_writecopy or base == page_execute_readwrite or base == page_execute_writecopy
+end
+
+def protection_allows_execute(protect: U32) -> Bool
+  base = protect & 0xFF
+  base == page_execute or base == page_execute_read or base == page_execute_readwrite or base == page_execute_writecopy
+end
+
+def is_view_protection_compatible(section_prot: U32, view_prot: U32) -> Bool
+  if !is_valid_page_protection(section_prot) or !is_valid_page_protection(view_prot)
+    return false
+  end
+  if (view_prot & 0xFF) == page_noaccess
+    return true
+  end
+  if (section_prot & 0xFF) == page_noaccess
+    return false
+  end
+  if protection_allows_execute(view_prot) and !protection_allows_execute(section_prot)
+    return false
+  end
+  view_base = view_prot & 0xFF
+  if (view_base == page_readwrite or view_base == page_execute_readwrite) and !protection_allows_write(section_prot)
+    return false
+  end
+  true
+end
+
+def align_up_page(size: U64) -> U64
+  mask: U64 = ~(page_size - 1)
+  (size + (page_size - 1)) & mask
+end
+
+@[repr(U8)]
+enum BackingKind
+  pagefile = 0
+  file = 1
+  image = 2
+end
+
+struct MappedView
+  process_id: U32
+  base_address: U64
+  section_offset: U64
+  view_size: U64
+  protect: U32
+  inherit_disposition: U8
+end
+
+class SectionMapping
+  id: U32
+  backing: BackingKind
+  backing_fd: I32
+  max_size: U64
+  committed_size: U64
+  protect: U32
+  attributes: U32
+  views: Array[MappedView]
+
+  def initialize(
+    @id: U32,
+    @backing: BackingKind,
+    @backing_fd: I32,
+    @max_size: U64,
+    @committed_size: U64,
+    @protect: U32,
+    @attributes: U32
+  )
+    @views = Array[MappedView].new()
+  end
+
+  def extend(new_size: U64) -> Result[U64, SectionError]
+    if @backing == BackingKind.image
+      return Result[U64, SectionError].err(SectionError.section_not_extendable)
+    end
+    aligned = align_up_page(new_size)
+    if aligned > @max_size
+      @max_size = aligned
+      if (@attributes & sec_commit) != 0
+        @committed_size = aligned
+      end
+    end
+    Result[U64, SectionError].ok(@max_size)
+  end
+
+  def commit_range(offset: U64, size: U64) -> Result[Bool, SectionError]
+    end_off = align_up_page(sc.sat_add_u64(offset, size))
+    if end_off > @max_size
+      return Result[Bool, SectionError].err(SectionError.invalid_size)
+    end
+    if end_off > @committed_size
+      @committed_size = end_off
+    end
+    Result[Bool, SectionError].ok(true)
+  end
+
+  def map_view(
+    process_id: U32,
+    base_address: U64,
+    section_offset: U64,
+    requested_size: U64,
+    protect: U32
+  ) -> Result[MappedView, SectionError]
+    if !is_view_protection_compatible(@protect, protect)
+      return Result[MappedView, SectionError].err(SectionError.protection_incompatible)
+    end
+    if (section_offset & (allocation_granularity - 1)) != 0
+      return Result[MappedView, SectionError].err(SectionError.invalid_offset)
+    end
+    if section_offset >= @max_size and @max_size > 0
+      return Result[MappedView, SectionError].err(SectionError.invalid_offset)
+    end
+
+    effective_size: U64 = 0
+    if requested_size == 0
+      effective_size = @max_size - section_offset
+    else
+      effective_size = align_up_page(requested_size)
+    end
+    if effective_size == 0 or section_offset + effective_size > @max_size
+      return Result[MappedView, SectionError].err(SectionError.invalid_size)
+    end
+
+    view_end = sc.sat_add_u64(base_address, effective_size)
+    i: Usize = 0
+    while i < @views.len
+      v = @views[i]
+      if v.process_id == process_id
+        existing_end = sc.sat_add_u64(v.base_address, v.view_size)
+        if base_address < existing_end and view_end > v.base_address
+          return Result[MappedView, SectionError].err(SectionError.view_overlap)
+        end
+      end
+      i += 1
+    end
+
+    view = MappedView.new(process_id, base_address, section_offset, effective_size, protect, 1)
+    @views.push(view)
+    Result[MappedView, SectionError].ok(view)
+  end
+
+  def unmap_view(process_id: U32, base_address: U64) -> Result[Bool, SectionError]
+    i: Usize = 0
+    while i < @views.len
+      v = @views[i]
+      if v.process_id == process_id and v.base_address == base_address
+        last = @views.len - 1
+        if i != last
+          @views[i] = @views[last]
+        end
+        _ = @views.pop
+        return Result[Bool, SectionError].ok(true)
+      end
+      i += 1
+    end
+    Result[Bool, SectionError].err(SectionError.view_not_found)
+  end
+
+  def unmap_process_views(process_id: U32) -> Usize
+    removed: Usize = 0
+    i: Usize = 0
+    while i < @views.len
+      if @views[i].process_id == process_id
+        last = @views.len - 1
+        if i != last
+          @views[i] = @views[last]
+        end
+        _ = @views.pop
+        removed += 1
+      else
+        i += 1
+      end
+    end
+    removed
+  end
+end
+
+def create_section_mapping(
+  id: U32,
+  max_size: U64,
+  protect: U32,
+  attributes: U32,
+  backing_fd: I32
+) -> Result[SectionMapping, SectionError]
+  if !is_valid_page_protection(protect)
+    return Result[SectionMapping, SectionError].err(SectionError.invalid_protection)
+  end
+  attrs = attributes
+  if (attributes & (sec_commit | sec_reserve | sec_image)) == 0
+    attrs = attributes | sec_commit
+  end
+  if (attrs & sec_commit) != 0 and (attrs & sec_reserve) != 0
+    return Result[SectionMapping, SectionError].err(SectionError.invalid_attributes)
+  end
+  if backing_fd < 0 and max_size == 0
+    return Result[SectionMapping, SectionError].err(SectionError.invalid_size)
+  end
+
+  aligned_max: U64 = 0
+  if max_size > 0
+    aligned_max = align_up_page(max_size)
+  end
+  committed: U64 = aligned_max
+  if (attrs & sec_reserve) != 0
+    committed = 0
+  end
+  backing = BackingKind.pagefile
+  if (attrs & sec_image) != 0
+    backing = BackingKind.image
+  elsif backing_fd >= 0
+    backing = BackingKind.file
+  end
+  Result[SectionMapping, SectionError].ok(SectionMapping.new(id, backing, backing_fd, aligned_max, committed, protect, attrs))
+end

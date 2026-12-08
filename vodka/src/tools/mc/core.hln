@@ -1,0 +1,2038 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-mc: Windows Message Compiler (.mc lexer, parser, validator,
+# .h / .rc / Win32 MESSAGE_RESOURCE_DATA .bin emitters, UTF-16LE decoder, CLI).
+
+import "std/result" as result
+import "std/str" as str
+
+const message_resource_ansi: U16 = 0x0000
+const message_resource_unicode: U16 = 0x0001
+
+@[repr(U8)]
+enum TokenKind
+  tk_kw_message_id_typedef = 0
+  tk_kw_severity_names = 1
+  tk_kw_facility_names = 2
+  tk_kw_language_names = 3
+  tk_kw_output_base = 4
+  tk_kw_message_id = 5
+  tk_kw_severity = 6
+  tk_kw_facility = 7
+  tk_kw_symbolic_name = 8
+  tk_kw_language = 9
+  tk_equals = 10
+  tk_lparen = 11
+  tk_rparen = 12
+  tk_colon = 13
+  tk_plus = 14
+  tk_minus = 15
+  tk_identifier = 16
+  tk_number = 17
+  tk_comment = 18
+  tk_comment_copy = 19
+  tk_newline = 20
+  tk_eof = 21
+end
+
+def token_kind_label(k: TokenKind) -> String
+  match k
+  when .tk_kw_message_id_typedef
+    return "kw_message_id_typedef"
+  when .tk_kw_severity_names
+    return "kw_severity_names"
+  when .tk_kw_facility_names
+    return "kw_facility_names"
+  when .tk_kw_language_names
+    return "kw_language_names"
+  when .tk_kw_output_base
+    return "kw_output_base"
+  when .tk_kw_message_id
+    return "kw_message_id"
+  when .tk_kw_severity
+    return "kw_severity"
+  when .tk_kw_facility
+    return "kw_facility"
+  when .tk_kw_symbolic_name
+    return "kw_symbolic_name"
+  when .tk_kw_language
+    return "kw_language"
+  when .tk_equals
+    return "equals"
+  when .tk_lparen
+    return "lparen"
+  when .tk_rparen
+    return "rparen"
+  when .tk_colon
+    return "colon"
+  when .tk_plus
+    return "plus"
+  when .tk_minus
+    return "minus"
+  when .tk_identifier
+    return "identifier"
+  when .tk_number
+    return "number"
+  when .tk_comment
+    return "comment"
+  when .tk_comment_copy
+    return "comment_copy"
+  when .tk_newline
+    return "newline"
+  when .tk_eof
+    return "eof"
+  end
+  "eof"
+end
+
+struct Token
+  kind: TokenKind
+  text: String
+  line: U32
+  col: U32
+end
+
+def is_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+def is_alpha(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+end
+
+def is_alnum(c: U8) -> Bool
+  is_alpha(c) or is_digit(c)
+end
+
+def is_hex(c: U8) -> Bool
+  is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+end
+
+def hex_val(c: U8) -> U32
+  if c >= '0' and c <= '9'
+    return (c - '0').to_u32
+  elsif c >= 'a' and c <= 'f'
+    return (c - 'a').to_u32 + 10
+  elsif c >= 'A' and c <= 'F'
+    return (c - 'A').to_u32 + 10
+  end
+  0
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def push_bytes(out: Array[U8], src: Array[U8]) -> Void
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+end
+
+def put_u16_le(out: Array[U8], val: U16) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+end
+
+def put_u32_le(out: Array[U8], val: U32) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def write_u16_le_at(out: Array[U8], off: Usize, val: U16) -> Void
+  out[off] = (val & 0xFF).to_u8
+  out[off + 1] = ((val >> 8) & 0xFF).to_u8
+end
+
+def read_u16_le(buf: Array[U8], off: Usize) -> U16
+  b0 = buf[off].to_u16
+  b1 = buf[off + 1].to_u16
+  b0 | (b1 << 8)
+end
+
+def read_u32_le(buf: Array[U8], off: Usize) -> U32
+  b0 = buf[off].to_u32
+  b1 = buf[off + 1].to_u32
+  b2 = buf[off + 2].to_u32
+  b3 = buf[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+def hex_upper(val: U32, min_digits: Usize) -> String
+  digits = "0123456789ABCDEF"
+  rev = Array[U8].new()
+  v = val
+  if v == 0
+    rev.push('0')
+  else
+    while v > 0
+      d = (v & 0xF).to_usize
+      rev.push(digits[d])
+      v = v >> 4
+    end
+  end
+  while rev.len < min_digits
+    rev.push('0')
+  end
+  out = Array[U8].new()
+  k = rev.len
+  while k > 0
+    k -= 1
+    out.push(rev[k])
+  end
+  out.as_slice.to_string
+end
+
+def trim_end_bytes(s: String, b1: U8, b2: U8) -> String
+  en = s.len
+  while en > 0 and (s[en - 1] == b1 or s[en - 1] == b2)
+    en -= 1
+  end
+  s.slice(0, en).to_string
+end
+
+def last_byte(s: String, ch: U8) -> Usize?
+  found: Usize? = nil
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      found = i
+    end
+    i += 1
+  end
+  found
+end
+
+def classify_keyword(text: String) -> TokenKind
+  if str.equal_fold(text, "MessageIdTypedef")
+    return TokenKind.tk_kw_message_id_typedef
+  elsif str.equal_fold(text, "SeverityNames")
+    return TokenKind.tk_kw_severity_names
+  elsif str.equal_fold(text, "FacilityNames")
+    return TokenKind.tk_kw_facility_names
+  elsif str.equal_fold(text, "LanguageNames")
+    return TokenKind.tk_kw_language_names
+  elsif str.equal_fold(text, "OutputBase")
+    return TokenKind.tk_kw_output_base
+  elsif str.equal_fold(text, "MessageId")
+    return TokenKind.tk_kw_message_id
+  elsif str.equal_fold(text, "Severity")
+    return TokenKind.tk_kw_severity
+  elsif str.equal_fold(text, "Facility")
+    return TokenKind.tk_kw_facility
+  elsif str.equal_fold(text, "SymbolicName")
+    return TokenKind.tk_kw_symbolic_name
+  elsif str.equal_fold(text, "Language")
+    return TokenKind.tk_kw_language
+  end
+  TokenKind.tk_identifier
+end
+
+def parse_number(text: String) -> Result[U32, String]
+  if text.len == 0
+    return Result[U32, String].err("InvalidNumber")
+  end
+  val: U64 = 0
+  if text.len >= 3 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X')
+    i: Usize = 2
+    while i < text.len
+      if !is_hex(text[i])
+        return Result[U32, String].err("InvalidNumber")
+      end
+      val = val * 16 + hex_val(text[i]).to_u64
+      if val > 0xFFFFFFFF
+        return Result[U32, String].err("InvalidNumber")
+      end
+      i += 1
+    end
+    return Result[U32, String].ok(val.to_u32)
+  end
+  if text.len >= 2 and text[0] == '0'
+    i: Usize = 1
+    while i < text.len
+      c = text[i]
+      if c < '0' or c > '7'
+        return Result[U32, String].err("InvalidNumber")
+      end
+      val = val * 8 + (c - '0').to_u64
+      if val > 0xFFFFFFFF
+        return Result[U32, String].err("InvalidNumber")
+      end
+      i += 1
+    end
+    return Result[U32, String].ok(val.to_u32)
+  end
+  i: Usize = 0
+  while i < text.len
+    c = text[i]
+    if !is_digit(c)
+      return Result[U32, String].err("InvalidNumber")
+    end
+    val = val * 10 + (c - '0').to_u64
+    if val > 0xFFFFFFFF
+      return Result[U32, String].err("InvalidNumber")
+    end
+    i += 1
+  end
+  Result[U32, String].ok(val.to_u32)
+end
+
+def process_escapes(raw: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    ch = raw[i]
+    if ch == '\n'
+      push_str(out, "\r\n")
+      i += 1
+      next
+    end
+    if ch == '%' and i + 1 < raw.len
+      nx = raw[i + 1]
+      if nx == '0'
+        break
+      elsif nx == 'n'
+        push_str(out, "\r\n")
+        i += 2
+        next
+      elsif nx == 'r'
+        out.push('\r')
+        i += 2
+        next
+      elsif nx == 't'
+        out.push('\t')
+        i += 2
+        next
+      elsif nx == 'b'
+        out.push(' ')
+        i += 2
+        next
+      elsif nx == '!'
+        out.push('!')
+        i += 2
+        next
+      elsif nx == '.'
+        out.push('.')
+        i += 2
+        next
+      elsif nx == '%'
+        out.push('%')
+        i += 2
+        next
+      elsif nx == ' '
+        out.push(' ')
+        i += 2
+        next
+      elsif nx == '\n'
+        i += 2
+        next
+      elsif nx >= '1' and nx <= '9'
+        out.push('%')
+        out.push(nx)
+        i += 2
+        if i < raw.len and is_digit(raw[i])
+          out.push(raw[i])
+          i += 1
+        end
+        next
+      else
+        out.push('%')
+        out.push(nx)
+        i += 2
+        next
+      end
+    end
+    out.push(ch)
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+class Lexer
+  source: String
+  pos: Usize
+  line: U32
+  col: U32
+
+  def initialize(source: String) -> Void
+    start: Usize = 0
+    if source.len >= 3 and source[0] == 0xEF and source[1] == 0xBB and source[2] == 0xBF
+      start = 3
+    end
+    @source = source
+    @pos = start
+    @line = 1
+    @col = 1
+  end
+
+  def peek() -> U8?
+    if @pos >= @source.len
+      return nil
+    end
+    @source[@pos]
+  end
+
+  def peek_at(offset: Usize) -> U8?
+    if @pos + offset >= @source.len
+      return nil
+    end
+    @source[@pos + offset]
+  end
+
+  def advance() -> U8?
+    if @pos >= @source.len
+      return nil
+    end
+    ch = @source[@pos]
+    @pos += 1
+    if ch == '\n'
+      @line += 1
+      @col = 1
+    else
+      @col += 1
+    end
+    ch
+  end
+
+  def skip_hspace() -> Void
+    while true
+      ch = self.peek()
+      if ch == nil
+        break
+      end
+      if ch == ' ' or ch == '\t'
+        _ = self.advance()
+      else
+        break
+      end
+    end
+  end
+
+  def next_token() -> Result[Token, String]
+    self.skip_hspace()
+    start_line = @line
+    start_col = @col
+    ch_opt = self.peek()
+    if ch_opt == nil
+      return Result[Token, String].ok(Token.new(TokenKind.tk_eof, "", start_line, start_col))
+    end
+    ch = ch_opt
+
+    if ch == '\r' or ch == '\n'
+      st = @pos
+      if ch == '\r'
+        _ = self.advance()
+        p = self.peek()
+        if p != nil and p == '\n'
+          _ = self.advance()
+        else
+          @line += 1
+          @col = 1
+        end
+      else
+        _ = self.advance()
+      end
+      return Result[Token, String].ok(Token.new(TokenKind.tk_newline, @source.slice(st, @pos).to_string, start_line, start_col))
+    end
+
+    if ch == ';'
+      _ = self.advance()
+      is_copy = false
+      p0 = self.peek()
+      p1 = self.peek_at(1)
+      if p0 != nil and p0 == '/' and p1 != nil and p1 == '/'
+        _ = self.advance()
+        _ = self.advance()
+        is_copy = true
+      end
+      cst = @pos
+      while true
+        c = self.peek()
+        if c == nil or c == '\r' or c == '\n'
+          break
+        end
+        _ = self.advance()
+      end
+      kind = TokenKind.tk_comment
+      if is_copy
+        kind = TokenKind.tk_comment_copy
+      end
+      return Result[Token, String].ok(Token.new(kind, @source.slice(cst, @pos).to_string, start_line, start_col))
+    end
+
+    if ch == '='
+      st = @pos
+      _ = self.advance()
+      return Result[Token, String].ok(Token.new(TokenKind.tk_equals, @source.slice(st, @pos).to_string, start_line, start_col))
+    elsif ch == '('
+      st = @pos
+      _ = self.advance()
+      return Result[Token, String].ok(Token.new(TokenKind.tk_lparen, @source.slice(st, @pos).to_string, start_line, start_col))
+    elsif ch == ')'
+      st = @pos
+      _ = self.advance()
+      return Result[Token, String].ok(Token.new(TokenKind.tk_rparen, @source.slice(st, @pos).to_string, start_line, start_col))
+    elsif ch == ':'
+      st = @pos
+      _ = self.advance()
+      return Result[Token, String].ok(Token.new(TokenKind.tk_colon, @source.slice(st, @pos).to_string, start_line, start_col))
+    elsif ch == '+'
+      st = @pos
+      _ = self.advance()
+      return Result[Token, String].ok(Token.new(TokenKind.tk_plus, @source.slice(st, @pos).to_string, start_line, start_col))
+    elsif ch == '-'
+      st = @pos
+      _ = self.advance()
+      return Result[Token, String].ok(Token.new(TokenKind.tk_minus, @source.slice(st, @pos).to_string, start_line, start_col))
+    end
+
+    if is_digit(ch)
+      st = @pos
+      p1 = self.peek_at(1)
+      if ch == '0' and p1 != nil and (p1 == 'x' or p1 == 'X')
+        _ = self.advance()
+        _ = self.advance()
+        hst = @pos
+        while true
+          c = self.peek()
+          if c != nil and is_hex(c)
+            _ = self.advance()
+          else
+            break
+          end
+        end
+        if @pos == hst
+          return Result[Token, String].err("InvalidNumber")
+        end
+      else
+        while true
+          c = self.peek()
+          if c != nil and is_digit(c)
+            _ = self.advance()
+          else
+            break
+          end
+        end
+      end
+      return Result[Token, String].ok(Token.new(TokenKind.tk_number, @source.slice(st, @pos).to_string, start_line, start_col))
+    end
+
+    if is_alpha(ch) or ch == '_'
+      st = @pos
+      while true
+        c = self.peek()
+        if c != nil and (is_alnum(c) or c == '_' or c == '.')
+          _ = self.advance()
+        else
+          break
+        end
+      end
+      text = @source.slice(st, @pos).to_string
+      return Result[Token, String].ok(Token.new(classify_keyword(text), text, start_line, start_col))
+    end
+
+    Result[Token, String].err("UnexpectedCharacter")
+  end
+
+  def consume_rest_of_line() -> String
+    st = @pos
+    while true
+      c = self.peek()
+      if c == nil or c == '\r' or c == '\n'
+        break
+      end
+      _ = self.advance()
+    end
+    sl = @source.slice(st, @pos).to_string
+    p = self.peek()
+    if p != nil and p == '\r'
+      _ = self.advance()
+      p2 = self.peek()
+      if p2 != nil and p2 == '\n'
+        _ = self.advance()
+      else
+        @line += 1
+        @col = 1
+      end
+    elsif p != nil and p == '\n'
+      _ = self.advance()
+    end
+    sl
+  end
+
+  def read_message_body() -> Result[String, String]
+    raw = Array[U8].new()
+    terminated = false
+    while @pos < @source.len
+      line_start = @pos
+      while true
+        c = self.peek()
+        if c == nil or c == '\r' or c == '\n'
+          break
+        end
+        _ = self.advance()
+      end
+      line_end = @pos
+
+      had_eol = false
+      p = self.peek()
+      if p != nil and p == '\r'
+        had_eol = true
+        _ = self.advance()
+        p2 = self.peek()
+        if p2 != nil and p2 == '\n'
+          _ = self.advance()
+        else
+          @line += 1
+          @col = 1
+        end
+      elsif p != nil and p == '\n'
+        had_eol = true
+        _ = self.advance()
+      end
+
+      line_slice = @source.slice(line_start, line_end).to_string
+      trimmed_right = trim_end_bytes(line_slice, ' ', '\t')
+      if trimmed_right == "."
+        terminated = true
+        break
+      end
+
+      push_str(raw, line_slice)
+      if had_eol
+        raw.push('\n')
+      end
+    end
+
+    if !terminated
+      return Result[String, String].err("UnterminatedMessageBody")
+    end
+    Result[String, String].ok(process_escapes(raw.as_slice.to_string))
+  end
+end
+
+class SeverityDef
+  name: String
+  code: U8
+  symbolic_name: String?
+
+  def initialize(name: String, code: U8, symbolic_name: String?) -> Void
+    @name = name
+    @code = code
+    @symbolic_name = symbolic_name
+  end
+end
+
+class FacilityDef
+  name: String
+  code: U16
+  symbolic_name: String?
+
+  def initialize(name: String, code: U16, symbolic_name: String?) -> Void
+    @name = name
+    @code = code
+    @symbolic_name = symbolic_name
+  end
+end
+
+class LanguageDef
+  name: String
+  lang_id: U16
+  filename: String
+
+  def initialize(name: String, lang_id: U16, filename: String) -> Void
+    @name = name
+    @lang_id = lang_id
+    @filename = filename
+  end
+end
+
+struct LanguageBlock
+  lang_name: String
+  lang_id: U16
+  text: String
+  line: U32
+end
+
+class MessageEntry
+  raw_id: U16
+  severity: U8
+  customer: Bool
+  facility: U16
+  code: U32
+  symbolic_name: String?
+  severity_name: String?
+  facility_name: String?
+  blocks: Array[LanguageBlock]
+  line: U32
+
+  def initialize(raw_id: U16, severity: U8, customer: Bool, facility: U16, line: U32) -> Void
+    @raw_id = raw_id
+    @severity = severity
+    @customer = customer
+    @facility = facility
+    @code = 0
+    @symbolic_name = nil
+    @severity_name = nil
+    @facility_name = nil
+    @blocks = Array[LanguageBlock].new()
+    @line = line
+  end
+end
+
+class McFile
+  typedef_name: String?
+  output_base: U8
+  severities: Array[SeverityDef]
+  facilities: Array[FacilityDef]
+  languages: Array[LanguageDef]
+  messages: Array[MessageEntry]
+  header_comments: Array[String]
+
+  def initialize() -> Void
+    @typedef_name = nil
+    @output_base = 16
+    @severities = Array[SeverityDef].new()
+    @facilities = Array[FacilityDef].new()
+    @languages = Array[LanguageDef].new()
+    @messages = Array[MessageEntry].new()
+    @header_comments = Array[String].new()
+  end
+
+  def find_severity(name: String) -> U8?
+    i: Usize = 0
+    while i < @severities.len
+      if str.equal_fold(@severities[i].name, name)
+        return @severities[i].code
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_facility(name: String) -> U16?
+    i: Usize = 0
+    while i < @facilities.len
+      if str.equal_fold(@facilities[i].name, name)
+        return @facilities[i].code
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def find_language(name: String) -> LanguageDef?
+    i: Usize = 0
+    while i < @languages.len
+      if str.equal_fold(@languages[i].name, name)
+        return @languages[i]
+      end
+      i += 1
+    end
+    nil
+  end
+end
+
+def compute_message_code(severity: U8, customer: Bool, facility: U16, id: U16) -> U32
+  cust_bit: U32 = 0
+  if customer
+    cust_bit = 1
+  end
+  (severity.to_u32 << 30) | (cust_bit << 29) | (facility.to_u32 << 16) | id.to_u32
+end
+
+def list_contains_str(list: Array[String], s: String) -> Bool
+  i: Usize = 0
+  while i < list.len
+    if list[i] == s
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def list_contains_u64(list: Array[U64], v: U64) -> Bool
+  i: Usize = 0
+  while i < list.len
+    if list[i] == v
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+class Parser
+  lex: Lexer
+  peeked: Token?
+  file: McFile
+  customer_bit: Bool
+  has_prev_id: Bool
+  last_raw_id: U16
+  last_severity: U8
+  last_facility: U16
+  seen_symbols: Array[String]
+  seen_code_lang: Array[U64]
+
+  def initialize(source: String, customer_bit: Bool) -> Void
+    @lex = Lexer.new(source)
+    @peeked = nil
+    @file = McFile.new()
+    @customer_bit = customer_bit
+    @has_prev_id = false
+    @last_raw_id = 0
+    @last_severity = 0
+    @last_facility = 0
+    @seen_symbols = Array[String].new()
+    @seen_code_lang = Array[U64].new()
+    self.add_or_update_severity("Success", 0, nil)
+    self.add_or_update_severity("Informational", 1, nil)
+    self.add_or_update_severity("Warning", 2, nil)
+    self.add_or_update_severity("Error", 3, nil)
+    self.add_or_update_facility("System", 0, nil)
+    self.add_or_update_facility("Application", 0xFFF, nil)
+    self.add_or_update_language("English", 0x409, "MSG00001")
+  end
+
+  def add_or_update_severity(name: String, code: U8, sym: String?) -> Void
+    i: Usize = 0
+    while i < @file.severities.len
+      if str.equal_fold(@file.severities[i].name, name)
+        @file.severities[i].code = code
+        @file.severities[i].symbolic_name = sym
+        return
+      end
+      i += 1
+    end
+    @file.severities.push(SeverityDef.new(name, code, sym))
+  end
+
+  def add_or_update_facility(name: String, code: U16, sym: String?) -> Void
+    i: Usize = 0
+    while i < @file.facilities.len
+      if str.equal_fold(@file.facilities[i].name, name)
+        @file.facilities[i].code = code
+        @file.facilities[i].symbolic_name = sym
+        return
+      end
+      i += 1
+    end
+    @file.facilities.push(FacilityDef.new(name, code, sym))
+  end
+
+  def add_or_update_language(name: String, lang_id: U16, filename: String) -> Void
+    i: Usize = 0
+    while i < @file.languages.len
+      if str.equal_fold(@file.languages[i].name, name)
+        @file.languages[i].lang_id = lang_id
+        @file.languages[i].filename = filename
+        return
+      end
+      i += 1
+    end
+    @file.languages.push(LanguageDef.new(name, lang_id, filename))
+  end
+
+  def peek_tok() -> Result[Token, String]
+    p = @peeked
+    if p != nil
+      return Result[Token, String].ok(p)
+    end
+    match @lex.next_token()
+    when .err(e)
+      return Result[Token, String].err(e)
+    when .ok(t)
+      @peeked = t
+      return Result[Token, String].ok(t)
+    end
+    Result[Token, String].err("UnexpectedToken")
+  end
+
+  def next_tok() -> Result[Token, String]
+    p = @peeked
+    if p != nil
+      @peeked = nil
+      return Result[Token, String].ok(p)
+    end
+    @lex.next_token()
+  end
+
+  def skip_ignorable() -> Result[Bool, String]
+    while true
+      match self.peek_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        if t.kind == TokenKind.tk_newline or t.kind == TokenKind.tk_comment
+          _ = self.next_tok()
+        elsif t.kind == TokenKind.tk_comment_copy
+          _ = self.next_tok()
+          @file.header_comments.push(t.text)
+        else
+          return Result[Bool, String].ok(true)
+        end
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def expect_equals() -> Result[Bool, String]
+    match self.next_tok()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(t)
+      if t.kind != TokenKind.tk_equals
+        return Result[Bool, String].err("ExpectedEquals")
+      end
+      return Result[Bool, String].ok(true)
+    end
+    Result[Bool, String].err("ExpectedEquals")
+  end
+
+  def parse_severity_names() -> Result[Bool, String]
+    match self.expect_equals()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+    match self.next_tok()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(open)
+      if open.kind != TokenKind.tk_lparen
+        return Result[Bool, String].err("ExpectedOpenParen")
+      end
+    end
+
+    while true
+      match self.skip_ignorable()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        tok = t
+      end
+      if tok.kind == TokenKind.tk_rparen
+        break
+      end
+      if tok.kind != TokenKind.tk_identifier
+        return Result[Bool, String].err("ExpectedIdentifier")
+      end
+      match self.expect_equals()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      val_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        val_tok = t
+      end
+      if val_tok.kind != TokenKind.tk_number
+        return Result[Bool, String].err("ExpectedNumber")
+      end
+      raw_val: U32 = 0
+      match parse_number(val_tok.text)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        raw_val = v
+      end
+      if raw_val > 3
+        return Result[Bool, String].err("InvalidSeverityCode")
+      end
+
+      sym_name: String? = nil
+      match self.peek_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(after)
+        if after.kind == TokenKind.tk_colon
+          _ = self.next_tok()
+          match self.next_tok()
+          when .err(e)
+            return Result[Bool, String].err(e)
+          when .ok(st)
+            if st.kind != TokenKind.tk_identifier
+              return Result[Bool, String].err("ExpectedIdentifier")
+            end
+            sym_name = st.text
+          end
+        end
+      end
+      self.add_or_update_severity(tok.text, raw_val.to_u8, sym_name)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_facility_names() -> Result[Bool, String]
+    match self.expect_equals()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+    match self.next_tok()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(open)
+      if open.kind != TokenKind.tk_lparen
+        return Result[Bool, String].err("ExpectedOpenParen")
+      end
+    end
+
+    while true
+      match self.skip_ignorable()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        tok = t
+      end
+      if tok.kind == TokenKind.tk_rparen
+        break
+      end
+      if tok.kind != TokenKind.tk_identifier
+        return Result[Bool, String].err("ExpectedIdentifier")
+      end
+      match self.expect_equals()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      val_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        val_tok = t
+      end
+      if val_tok.kind != TokenKind.tk_number
+        return Result[Bool, String].err("ExpectedNumber")
+      end
+      raw_val: U32 = 0
+      match parse_number(val_tok.text)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        raw_val = v
+      end
+      if raw_val > 0xFFF
+        return Result[Bool, String].err("InvalidFacilityCode")
+      end
+
+      sym_name: String? = nil
+      match self.peek_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(after)
+        if after.kind == TokenKind.tk_colon
+          _ = self.next_tok()
+          match self.next_tok()
+          when .err(e)
+            return Result[Bool, String].err(e)
+          when .ok(st)
+            if st.kind != TokenKind.tk_identifier
+              return Result[Bool, String].err("ExpectedIdentifier")
+            end
+            sym_name = st.text
+          end
+        end
+      end
+      self.add_or_update_facility(tok.text, raw_val.to_u16, sym_name)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_language_names() -> Result[Bool, String]
+    match self.expect_equals()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+    match self.next_tok()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(open)
+      if open.kind != TokenKind.tk_lparen
+        return Result[Bool, String].err("ExpectedOpenParen")
+      end
+    end
+
+    while true
+      match self.skip_ignorable()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        tok = t
+      end
+      if tok.kind == TokenKind.tk_rparen
+        break
+      end
+      if tok.kind != TokenKind.tk_identifier
+        return Result[Bool, String].err("ExpectedIdentifier")
+      end
+      match self.expect_equals()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      val_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        val_tok = t
+      end
+      if val_tok.kind != TokenKind.tk_number
+        return Result[Bool, String].err("ExpectedNumber")
+      end
+      raw_val: U32 = 0
+      match parse_number(val_tok.text)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        raw_val = v
+      end
+      if raw_val > 0xFFFF
+        return Result[Bool, String].err("InvalidLanguageId")
+      end
+
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(ct)
+        if ct.kind != TokenKind.tk_colon
+          return Result[Bool, String].err("ExpectedColon")
+        end
+      end
+      fname_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        fname_tok = t
+      end
+      if fname_tok.kind != TokenKind.tk_identifier
+        return Result[Bool, String].err("ExpectedIdentifier")
+      end
+      self.add_or_update_language(tok.text, raw_val.to_u16, fname_tok.text)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_message_entry(start_line: U32) -> Result[Bool, String]
+    match self.expect_equals()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(_)
+    end
+
+    raw_id: U16 = 0
+    id_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+    match self.peek_tok()
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(t)
+      id_tok = t
+    end
+
+    if id_tok.kind == TokenKind.tk_newline or id_tok.kind == TokenKind.tk_comment or id_tok.kind == TokenKind.tk_comment_copy or id_tok.kind == TokenKind.tk_eof
+      if @has_prev_id
+        next_val = @last_raw_id.to_u32 + 1
+        if next_val > 0xFFFF
+          return Result[Bool, String].err("InvalidMessageId")
+        end
+        raw_id = next_val.to_u16
+      else
+        raw_id = 0
+      end
+    elsif id_tok.kind == TokenKind.tk_plus
+      _ = self.next_tok()
+      delta_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        delta_tok = t
+      end
+      if delta_tok.kind != TokenKind.tk_number
+        return Result[Bool, String].err("ExpectedNumber")
+      end
+      delta: U32 = 0
+      match parse_number(delta_tok.text)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        delta = v
+      end
+      base: U32 = 0
+      if @has_prev_id
+        base = @last_raw_id.to_u32
+      end
+      next_val = base + delta
+      if next_val > 0xFFFF
+        return Result[Bool, String].err("InvalidMessageId")
+      end
+      raw_id = next_val.to_u16
+    elsif id_tok.kind == TokenKind.tk_number
+      _ = self.next_tok()
+      val: U32 = 0
+      match parse_number(id_tok.text)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        val = v
+      end
+      if val > 0xFFFF
+        return Result[Bool, String].err("InvalidMessageId")
+      end
+      raw_id = val.to_u16
+    else
+      return Result[Bool, String].err("InvalidMessageId")
+    end
+
+    @has_prev_id = true
+    @last_raw_id = raw_id
+
+    entry = MessageEntry.new(raw_id, @last_severity, @customer_bit, @last_facility, start_line)
+
+    while true
+      match self.skip_ignorable()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.peek_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        tok = t
+      end
+
+      if tok.kind == TokenKind.tk_kw_severity
+        _ = self.next_tok()
+        match self.expect_equals()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+        v = Token.new(TokenKind.tk_eof, "", 0, 0)
+        match self.next_tok()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(t)
+          v = t
+        end
+        if v.kind == TokenKind.tk_identifier
+          sev = @file.find_severity(v.text)
+          if sev == nil
+            return Result[Bool, String].err("UnknownSeverity")
+          end
+          entry.severity = sev
+          @last_severity = sev
+          entry.severity_name = v.text
+        elsif v.kind == TokenKind.tk_number
+          n: U32 = 0
+          match parse_number(v.text)
+          when .err(e)
+            return Result[Bool, String].err(e)
+          when .ok(nv)
+            n = nv
+          end
+          if n > 3
+            return Result[Bool, String].err("InvalidSeverityCode")
+          end
+          entry.severity = n.to_u8
+          @last_severity = n.to_u8
+        else
+          return Result[Bool, String].err("UnexpectedToken")
+        end
+      elsif tok.kind == TokenKind.tk_kw_facility
+        _ = self.next_tok()
+        match self.expect_equals()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+        v = Token.new(TokenKind.tk_eof, "", 0, 0)
+        match self.next_tok()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(t)
+          v = t
+        end
+        if v.kind == TokenKind.tk_identifier
+          fac = @file.find_facility(v.text)
+          if fac == nil
+            return Result[Bool, String].err("UnknownFacility")
+          end
+          entry.facility = fac
+          @last_facility = fac
+          entry.facility_name = v.text
+        elsif v.kind == TokenKind.tk_number
+          n: U32 = 0
+          match parse_number(v.text)
+          when .err(e)
+            return Result[Bool, String].err(e)
+          when .ok(nv)
+            n = nv
+          end
+          if n > 0xFFF
+            return Result[Bool, String].err("InvalidFacilityCode")
+          end
+          entry.facility = n.to_u16
+          @last_facility = n.to_u16
+        else
+          return Result[Bool, String].err("UnexpectedToken")
+        end
+      elsif tok.kind == TokenKind.tk_kw_symbolic_name
+        _ = self.next_tok()
+        match self.expect_equals()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+        v = Token.new(TokenKind.tk_eof, "", 0, 0)
+        match self.next_tok()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(t)
+          v = t
+        end
+        if v.kind != TokenKind.tk_identifier
+          return Result[Bool, String].err("ExpectedIdentifier")
+        end
+        entry.symbolic_name = v.text
+      else
+        break
+      end
+    end
+
+    entry.code = compute_message_code(entry.severity, entry.customer, entry.facility, entry.raw_id)
+
+    sym_opt = entry.symbolic_name
+    if sym_opt != nil and list_contains_str(@seen_symbols, sym_opt)
+      return Result[Bool, String].err("DuplicateSymbolicName")
+    end
+
+    while true
+      match self.skip_ignorable()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.peek_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        tok = t
+      end
+      if tok.kind != TokenKind.tk_kw_language
+        break
+      end
+      lang_line = tok.line
+      _ = self.next_tok()
+      match self.expect_equals()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      name_tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        name_tok = t
+      end
+      if name_tok.kind != TokenKind.tk_identifier
+        return Result[Bool, String].err("ExpectedIdentifier")
+      end
+      lang_def = @file.find_language(name_tok.text)
+      if lang_def == nil
+        return Result[Bool, String].err("UnknownLanguage")
+      end
+      lang_id = lang_def.lang_id
+
+      key: U64 = (entry.code.to_u64 << 16) | lang_id.to_u64
+      if list_contains_u64(@seen_code_lang, key)
+        return Result[Bool, String].err("DuplicateMessageLanguage")
+      end
+
+      pk = @peeked
+      if pk != nil
+        @peeked = nil
+        if pk.kind != TokenKind.tk_newline
+          return Result[Bool, String].err("UnexpectedToken")
+        end
+      else
+        _ = @lex.consume_rest_of_line()
+      end
+
+      body_text = ""
+      match @lex.read_message_body()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(bt)
+        body_text = bt
+      end
+
+      @seen_code_lang.push(key)
+      entry.blocks.push(LanguageBlock.new(lang_def.name, lang_id, body_text, lang_line))
+    end
+
+    if entry.blocks.len == 0
+      return Result[Bool, String].err("EmptyMessage")
+    end
+
+    @file.messages.push(entry)
+    if sym_opt != nil
+      @seen_symbols.push(sym_opt)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def parse() -> Result[Bool, String]
+    while true
+      match self.skip_ignorable()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(_)
+      end
+      tok = Token.new(TokenKind.tk_eof, "", 0, 0)
+      match self.next_tok()
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(t)
+        tok = t
+      end
+
+      if tok.kind == TokenKind.tk_eof
+        break
+      elsif tok.kind == TokenKind.tk_kw_message_id_typedef
+        match self.expect_equals()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+        match self.next_tok()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(td)
+          if td.kind != TokenKind.tk_identifier
+            return Result[Bool, String].err("ExpectedIdentifier")
+          end
+          @file.typedef_name = td.text
+        end
+      elsif tok.kind == TokenKind.tk_kw_output_base
+        match self.expect_equals()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+        match self.next_tok()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(b)
+          if b.kind != TokenKind.tk_number
+            return Result[Bool, String].err("ExpectedNumber")
+          end
+          match parse_number(b.text)
+          when .err(e)
+            return Result[Bool, String].err(e)
+          when .ok(base)
+            if base != 10 and base != 16
+              return Result[Bool, String].err("InvalidOutputBase")
+            end
+            @file.output_base = base.to_u8
+          end
+        end
+      elsif tok.kind == TokenKind.tk_kw_severity_names
+        match self.parse_severity_names()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+      elsif tok.kind == TokenKind.tk_kw_facility_names
+        match self.parse_facility_names()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+      elsif tok.kind == TokenKind.tk_kw_language_names
+        match self.parse_language_names()
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+      elsif tok.kind == TokenKind.tk_kw_message_id
+        match self.parse_message_entry(tok.line)
+        when .err(e)
+          return Result[Bool, String].err(e)
+        when .ok(_)
+        end
+      else
+        return Result[Bool, String].err("UnexpectedToken")
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+end
+
+def parse_mc(source: String, customer_bit: Bool) -> Result[McFile, String]
+  p = Parser.new(source, customer_bit)
+  match p.parse()
+  when .err(e)
+    return Result[McFile, String].err(e)
+  when .ok(_)
+    return Result[McFile, String].ok(p.file)
+  end
+  Result[McFile, String].err("UnexpectedToken")
+end
+
+def emit_header(mc: McFile, decimal_values: Bool) -> String
+  out = Array[U8].new()
+  push_str(out, "// Generated by vodka-mc\n//\n")
+  push_str(out, "//  Values are 32 bit values laid out as follows:\n//\n")
+  push_str(out, "//   3 3 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1\n")
+  push_str(out, "//   1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0\n")
+  push_str(out, "//  +---+-+-+-----------------------+-------------------------------+\n")
+  push_str(out, "//  |Sev|C|R|     Facility          |               Code            |\n")
+  push_str(out, "//  +---+-+-+-----------------------+-------------------------------+\n//\n")
+  push_str(out, "//  where\n")
+  push_str(out, "//      Sev - is the severity code (00=Success, 01=Informational, 10=Warning, 11=Error)\n")
+  push_str(out, "//      C - is the Customer code flag\n")
+  push_str(out, "//      R - is a reserved bit\n")
+  push_str(out, "//      Facility - is the facility code\n")
+  push_str(out, "//      Code - is the facility's status code\n//\n")
+
+  i: Usize = 0
+  while i < mc.header_comments.len
+    push_str(out, "//#{mc.header_comments[i]}\n")
+    i += 1
+  end
+  if mc.header_comments.len > 0
+    out.push('\n')
+  end
+
+  wrote_fac = false
+  i = 0
+  while i < mc.facilities.len
+    f = mc.facilities[i]
+    sym = f.symbolic_name
+    if sym != nil
+      if !wrote_fac
+        push_str(out, "// Define the facility codes\n")
+        wrote_fac = true
+      end
+      push_str(out, "#define #{sym} 0x#{hex_upper(f.code.to_u32, 1)}\n")
+    end
+    i += 1
+  end
+  if wrote_fac
+    out.push('\n')
+  end
+
+  wrote_sev = false
+  i = 0
+  while i < mc.severities.len
+    s = mc.severities[i]
+    sym = s.symbolic_name
+    if sym != nil
+      if !wrote_sev
+        push_str(out, "// Define the severity codes\n")
+        wrote_sev = true
+      end
+      push_str(out, "#define #{sym} 0x#{hex_upper(s.code.to_u32, 1)}\n")
+    end
+    i += 1
+  end
+  if wrote_sev
+    out.push('\n')
+  end
+
+  use_decimal = decimal_values or mc.output_base == 10
+  td = mc.typedef_name
+
+  i = 0
+  while i < mc.messages.len
+    msg = mc.messages[i]
+    i += 1
+    sym = msg.symbolic_name
+    if sym == nil
+      next
+    end
+
+    push_str(out, "//\n// MessageId: #{sym}\n//\n// MessageText:\n//\n")
+    if msg.blocks.len > 0
+      lines = str.split(msg.blocks[0].text, '\n')
+      li: Usize = 0
+      while li < lines.len
+        clean = trim_end_bytes(lines[li], '\r', '\r')
+        push_str(out, "//  #{clean}\n")
+        li += 1
+      end
+    end
+    push_str(out, "//\n")
+
+    if td != nil
+      if use_decimal
+        push_str(out, "#define #{sym} ((#{td})#{msg.code}L)\n\n")
+      else
+        push_str(out, "#define #{sym} ((#{td})0x#{hex_upper(msg.code, 8)}L)\n\n")
+      end
+    else
+      if use_decimal
+        push_str(out, "#define #{sym} #{msg.code}L\n\n")
+      else
+        push_str(out, "#define #{sym} 0x#{hex_upper(msg.code, 8)}L\n\n")
+      end
+    end
+  end
+
+  out.as_slice.to_string
+end
+
+def lang_has_messages(mc: McFile, lang_id: U16) -> Bool
+  i: Usize = 0
+  while i < mc.messages.len
+    msg = mc.messages[i]
+    j: Usize = 0
+    while j < msg.blocks.len
+      if msg.blocks[j].lang_id == lang_id
+        return true
+      end
+      j += 1
+    end
+    i += 1
+  end
+  false
+end
+
+def emit_rc(mc: McFile, bin_dir_prefix: String?) -> String
+  out = Array[U8].new()
+  push_str(out, "/* Generated by vodka-mc */\n\n")
+
+  i: Usize = 0
+  while i < mc.languages.len
+    lang = mc.languages[i]
+    i += 1
+    if !lang_has_messages(mc, lang.lang_id)
+      next
+    end
+    primary = (lang.lang_id & 0x03FF).to_u32
+    sublang = ((lang.lang_id >> 10) & 0x003F).to_u32
+    push_str(out, "LANGUAGE 0x#{hex_upper(primary, 1)}, 0x#{hex_upper(sublang, 1)}\n")
+    if bin_dir_prefix != nil and bin_dir_prefix.len > 0
+      push_str(out, "1 11 \"#{bin_dir_prefix}/#{lang.filename}.bin\"\n\n")
+    else
+      push_str(out, "1 11 \"#{lang.filename}.bin\"\n\n")
+    end
+  end
+  out.as_slice.to_string
+end
+
+struct CodeTextPair
+  code: U32
+  text: String
+end
+
+class BlockRange
+  low_id: U32
+  high_id: U32
+  start_index: Usize
+  end_index: Usize
+  offset_to_entries: U32
+
+  def initialize(low_id: U32, high_id: U32, start_index: Usize, end_index: Usize) -> Void
+    @low_id = low_id
+    @high_id = high_id
+    @start_index = start_index
+    @end_index = end_index
+    @offset_to_entries = 0
+  end
+end
+
+def utf8_to_codepoints(s: String) -> Array[U32]?
+  cps = Array[U32].new()
+  i: Usize = 0
+  while i < s.len
+    b0 = s[i]
+    if b0 < 0x80
+      cps.push(b0.to_u32)
+      i += 1
+    elsif (b0 & 0xE0) == 0xC0
+      if i + 1 >= s.len
+        return nil
+      end
+      b1 = s[i + 1]
+      if (b1 & 0xC0) != 0x80
+        return nil
+      end
+      cp = ((b0 & 0x1F).to_u32 << 6) | (b1 & 0x3F).to_u32
+      if cp < 0x80
+        return nil
+      end
+      cps.push(cp)
+      i += 2
+    elsif (b0 & 0xF0) == 0xE0
+      if i + 2 >= s.len
+        return nil
+      end
+      b1 = s[i + 1]
+      b2 = s[i + 2]
+      if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80
+        return nil
+      end
+      cp = ((b0 & 0x0F).to_u32 << 12) | ((b1 & 0x3F).to_u32 << 6) | (b2 & 0x3F).to_u32
+      if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF)
+        return nil
+      end
+      cps.push(cp)
+      i += 3
+    elsif (b0 & 0xF8) == 0xF0
+      if i + 3 >= s.len
+        return nil
+      end
+      b1 = s[i + 1]
+      b2 = s[i + 2]
+      b3 = s[i + 3]
+      if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80
+        return nil
+      end
+      cp = ((b0 & 0x07).to_u32 << 18) | ((b1 & 0x3F).to_u32 << 12) | ((b2 & 0x3F).to_u32 << 6) | (b3 & 0x3F).to_u32
+      if cp < 0x10000 or cp > 0x10FFFF
+        return nil
+      end
+      cps.push(cp)
+      i += 4
+    else
+      return nil
+    end
+  end
+  cps
+end
+
+def encode_entry(out: Array[U8], text: String, unicode: Bool) -> Result[Bool, String]
+  start_len = out.len
+  put_u16_le(out, 0)
+  if unicode
+    put_u16_le(out, message_resource_unicode)
+  else
+    put_u16_le(out, message_resource_ansi)
+  end
+
+  if unicode
+    cps_opt = utf8_to_codepoints(text)
+    if cps_opt == nil
+      i: Usize = 0
+      while i < text.len
+        put_u16_le(out, text[i].to_u16)
+        i += 1
+      end
+    else
+      i: Usize = 0
+      while i < cps_opt.len
+        cp = cps_opt[i]
+        if cp <= 0xFFFF
+          put_u16_le(out, cp.to_u16)
+        else
+          v = cp - 0x10000
+          high = (0xD800 + (v >> 10)).to_u16
+          low = (0xDC00 + (v & 0x3FF)).to_u16
+          put_u16_le(out, high)
+          put_u16_le(out, low)
+        end
+        i += 1
+      end
+    end
+    put_u16_le(out, 0)
+  else
+    push_str(out, text)
+    out.push(0)
+  end
+
+  while ((out.len - start_len) & 3) != 0
+    out.push(0)
+  end
+
+  total_len = out.len - start_len
+  if total_len > 0xFFFF
+    return Result[Bool, String].err("MessageEntryTooLarge")
+  end
+  write_u16_le_at(out, start_len, total_len.to_u16)
+  Result[Bool, String].ok(true)
+end
+
+def sort_pairs(pairs: Array[CodeTextPair]) -> Void
+  i: Usize = 1
+  while i < pairs.len
+    key = pairs[i]
+    j = i
+    while j > 0 and pairs[j - 1].code > key.code
+      pairs[j] = pairs[j - 1]
+      j -= 1
+    end
+    pairs[j] = key
+    i += 1
+  end
+end
+
+def emit_message_table_bin(mc: McFile, lang_id: U16, unicode: Bool) -> Result[Array[U8], String]
+  pairs = Array[CodeTextPair].new()
+  i: Usize = 0
+  while i < mc.messages.len
+    msg = mc.messages[i]
+    j: Usize = 0
+    while j < msg.blocks.len
+      if msg.blocks[j].lang_id == lang_id
+        pairs.push(CodeTextPair.new(msg.code, msg.blocks[j].text))
+      end
+      j += 1
+    end
+    i += 1
+  end
+
+  sort_pairs(pairs)
+
+  blocks = Array[BlockRange].new()
+  idx: Usize = 0
+  while idx < pairs.len
+    low = pairs[idx].code
+    high = low
+    st = idx
+    idx += 1
+    while idx < pairs.len and pairs[idx].code == high + 1
+      high = pairs[idx].code
+      idx += 1
+    end
+    blocks.push(BlockRange.new(low, high, st, idx))
+  end
+
+  header_size: U32 = (blocks.len * 12 + 4).to_u32
+  entries_buf = Array[U8].new()
+
+  bi: Usize = 0
+  while bi < blocks.len
+    blk = blocks[bi]
+    blk.offset_to_entries = header_size + entries_buf.len.to_u32
+    pi = blk.start_index
+    while pi < blk.end_index
+      match encode_entry(entries_buf, pairs[pi].text, unicode)
+      when .err(e)
+        return Result[Array[U8], String].err(e)
+      when .ok(_)
+      end
+      pi += 1
+    end
+    bi += 1
+  end
+
+  out = Array[U8].new()
+  put_u32_le(out, blocks.len.to_u32)
+  bi = 0
+  while bi < blocks.len
+    blk = blocks[bi]
+    put_u32_le(out, blk.low_id)
+    put_u32_le(out, blk.high_id)
+    put_u32_le(out, blk.offset_to_entries)
+    bi += 1
+  end
+  push_bytes(out, entries_buf)
+  Result[Array[U8], String].ok(out)
+end
+
+struct BinOutput
+  lang_id: U16
+  filename: String
+  data: Array[U8]
+end
+
+def emit_all_bins(mc: McFile, unicode: Bool) -> Result[Array[BinOutput], String]
+  list = Array[BinOutput].new()
+  i: Usize = 0
+  while i < mc.languages.len
+    lang = mc.languages[i]
+    i += 1
+    if !lang_has_messages(mc, lang.lang_id)
+      next
+    end
+    match emit_message_table_bin(mc, lang.lang_id, unicode)
+    when .err(e)
+      return Result[Array[BinOutput], String].err(e)
+    when .ok(data)
+      list.push(BinOutput.new(lang.lang_id, "#{lang.filename}.bin", data))
+    end
+  end
+  Result[Array[BinOutput], String].ok(list)
+end
+
+def push_utf8_cp(out: Array[U8], cp: U32) -> Void
+  if cp < 0x80
+    out.push(cp.to_u8)
+  elsif cp < 0x800
+    out.push((0xC0 | (cp >> 6)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp < 0x10000
+    out.push((0xE0 | (cp >> 12)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0x10FFFF
+    out.push((0xF0 | (cp >> 18)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  end
+end
+
+def decode_utf16le_to_utf8(raw: Array[U8]) -> Result[String, String]
+  if (raw.len & 1) != 0
+    return Result[String, String].err("InvalidUtf16")
+  end
+  start: Usize = 0
+  if raw.len >= 2 and raw[0] == 0xFF and raw[1] == 0xFE
+    start = 2
+  end
+  out = Array[U8].new()
+  i = start
+  while i + 1 < raw.len
+    unit0 = read_u16_le(raw, i)
+    i += 2
+    cp = unit0.to_u32
+    if unit0 >= 0xD800 and unit0 <= 0xDBFF and i + 1 < raw.len
+      unit1 = read_u16_le(raw, i)
+      if unit1 >= 0xDC00 and unit1 <= 0xDFFF
+        i += 2
+        cp = 0x10000 + (((unit0 - 0xD800).to_u32 << 10) | (unit1 - 0xDC00).to_u32)
+      end
+    end
+    if cp < 0xD800 or cp > 0xDFFF
+      push_utf8_cp(out, cp)
+    end
+  end
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+def stem_without_ext(path: String) -> String
+  slash = last_byte(path, '/')
+  base = path
+  if slash != nil
+    base = path.slice(slash + 1, path.len).to_string
+  end
+  dot = last_byte(base, '.')
+  if dot != nil and dot > 0
+    return base.slice(0, dot).to_string
+  end
+  base
+end
+
+def join_out_path(dir: String?, file: String) -> String
+  if dir != nil and dir.len > 0
+    trimmed = trim_end_bytes(dir, '/', '/')
+    return "#{trimmed}/#{file}"
+  end
+  file
+end
+
+class CliConfig
+  in_path: String?
+  rc_out: String?
+  hdr_out: String?
+  rc_dir: String?
+  unicode_input: Bool
+  unicode_output: Bool
+  customer_bit: Bool
+  decimal_values: Bool
+  verbose: Bool
+  show_help: Bool
+
+  def initialize() -> Void
+    @in_path = nil
+    @rc_out = nil
+    @hdr_out = nil
+    @rc_dir = nil
+    @unicode_input = false
+    @unicode_output = true
+    @customer_bit = false
+    @decimal_values = false
+    @verbose = false
+    @show_help = false
+  end
+end
+
+def parse_cli_args(args: Array[String]) -> Result[CliConfig, String]
+  cfg = CliConfig.new()
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    if arg == "-h" or arg == "--help"
+      cfg.show_help = true
+      return Result[CliConfig, String].ok(cfg)
+    elsif arg == "-o"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.rc_out = args[i]
+    elsif arg == "-H"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.hdr_out = args[i]
+    elsif arg == "-r"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.rc_dir = args[i]
+    elsif arg == "-u"
+      cfg.unicode_input = true
+    elsif arg == "-U"
+      cfg.unicode_output = true
+    elsif arg == "-A"
+      cfg.unicode_output = false
+    elsif arg == "-c"
+      cfg.customer_bit = true
+    elsif arg == "-d"
+      cfg.decimal_values = true
+    elsif arg == "-v"
+      cfg.verbose = true
+    elsif arg.len > 0 and arg[0] != '-'
+      cfg.in_path = arg
+    else
+      return Result[CliConfig, String].err("UnknownOption")
+    end
+    i += 1
+  end
+  Result[CliConfig, String].ok(cfg)
+end

@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 Print Spooler Service (spoolsv.exe).
+# Initializes HKLM\SYSTEM\CurrentControlSet\Services\Spooler and registers
+# default Vodka virtual XPS/PDF printers in the Registry.
+
+import "win_rt"
+
+const default_printer_count: Usize = 2
+
+struct VirtualPrinter
+  name: Ptr[U8]
+  driver: Ptr[U8]
+  port: Ptr[U8]
+  processor: Ptr[U8]
+  location: Ptr[U8]
+end
+
+@[nogc]
+def default_printer_at(idx: Usize) -> VirtualPrinter
+  if idx == 0
+    return VirtualPrinter.new("Vodka Print to PDF", "Vodka PDF Virtual Driver", "PORTPROMPT:", "winprint", "Local Virtual PDF Output")
+  end
+  VirtualPrinter.new("Vodka XPS Document Writer", "Vodka XPS Virtual Driver", "PORTPROMPT:", "winprint", "Local Virtual XPS Output")
+end
+
+@[nogc]
+def fmt_u64(buf: Ptr[U8], val: U64) -> ByteView
+  if val == 0
+    buf[0] = 48
+    return ByteView.new(buf, 1)
+  end
+  tmp = StaticArray[U8, 32].zero()
+  n: Usize = 0
+  v = val
+  while v > 0
+    tmp[n] = (48 + (v % 10)).to_u8
+    v = v / 10
+    n += 1
+  end
+  i: Usize = 0
+  while i < n
+    buf[i] = tmp[n - 1 - i]
+    i += 1
+  end
+  ByteView.new(buf, n)
+end
+
+@[nogc]
+def join_printer_key(buf: Ptr[U8], cap: Usize, name: ByteView) -> ByteView
+  prefix: Ptr[U8] = "SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\"
+  plen = cstr_len(prefix)
+  if plen + name.len > cap
+    return ByteView.new(buf, 0)
+  end
+  i: Usize = 0
+  while i < plen
+    buf[i] = prefix[i]
+    i += 1
+  end
+  j: Usize = 0
+  while j < name.len
+    buf[plen + j] = name.ptr[j]
+    j += 1
+  end
+  ByteView.new(buf, plen + name.len)
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Print Spooler Service (spoolsv.exe)")
+  println_cstr("Usage: spoolsv.exe [options]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  --status         Display Print Spooler service status")
+  println_cstr("  --list-printers  List installed local and virtual printers")
+  println_cstr("  --once           Initialize spooler and virtual printers once and exit")
+  println_cstr("  /?, --help       Show this help message")
+end
+
+@[nogc]
+def init_spooler() -> Void
+  pid_buf = StaticArray[U8, 32].zero()
+  pid_str = fmt_u64(&pid_buf[0], k32_get_current_process_id().to_u64)
+
+  svc_key = bv_cstr("SYSTEM\\CurrentControlSet\\Services\\Spooler")
+  win_cur_key = bv_cstr("Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows")
+
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("DisplayName"), bv_cstr("Print Spooler"))
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("ImagePath"), bv_cstr("C:\\Windows\\System32\\spoolsv.exe"))
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("Start"), bv_cstr("AUTO_START"))
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("State"), bv_cstr("RUNNING"))
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("HostPid"), pid_str)
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("SpoolDirectory"), bv_cstr("C:\\Windows\\System32\\spool\\PRINTERS"))
+
+  key_buf = StaticArray[U8, 256].zero()
+  idx: Usize = 0
+  while idx < default_printer_count
+    p = default_printer_at(idx)
+    pkey = join_printer_key(&key_buf[0], 256, bv_cstr(p.name))
+    if pkey.len > 0
+      _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Name"), bv_cstr(p.name))
+      _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Printer Driver"), bv_cstr(p.driver))
+      _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Port"), bv_cstr(p.port))
+      _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Print Processor"), bv_cstr(p.processor))
+      _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Location"), bv_cstr(p.location))
+      _ = reg_set_string(c_hkey_lm(), pkey, bv_cstr("Status"), bv_cstr("Ready"))
+    end
+    idx += 1
+  end
+
+  cur_dev = StaticArray[U8, 256].zero()
+  if reg_query_string(c_hkey_cu(), win_cur_key, bv_cstr("Device"), &cur_dev[0], 256) < 0
+    _ = reg_set_string(c_hkey_cu(), win_cur_key, bv_cstr("Device"), bv_cstr("Vodka Print to PDF,winspool,PORTPROMPT:"))
+  end
+end
+
+@[nogc]
+def is_default_printer(name: ByteView) -> Bool
+  idx: Usize = 0
+  while idx < default_printer_count
+    p = default_printer_at(idx)
+    if eql_icase_cstr(name, p.name)
+      return true
+    end
+    idx += 1
+  end
+  false
+end
+
+@[nogc]
+def print_printer_line(name: ByteView, driver: ByteView, port: ByteView, status: ByteView) -> Void
+  print_cstr("  * ")
+  println_bv(name)
+  print_cstr("      Driver : ")
+  println_bv(driver)
+  print_cstr("      Port   : ")
+  print_bv(port)
+  print_cstr("  |  Status: ")
+  println_bv(status)
+end
+
+@[nogc]
+def list_printers() -> Void
+  println_cstr("Installed Printers:")
+  count: Usize = 0
+  key_buf = StaticArray[U8, 256].zero()
+  st_buf = StaticArray[U8, 64].zero()
+
+  idx: Usize = 0
+  while idx < default_printer_count
+    p = default_printer_at(idx)
+    pkey = join_printer_key(&key_buf[0], 256, bv_cstr(p.name))
+    if pkey.len > 0
+      status = bv_cstr("Ready")
+      sn = reg_query_string(c_hkey_lm(), pkey, bv_cstr("Status"), &st_buf[0], 64)
+      if sn >= 0
+        status = ByteView.new(&st_buf[0], sn.to_usize)
+      end
+      print_printer_line(bv_cstr(p.name), bv_cstr(p.driver), bv_cstr(p.port), status)
+      count += 1
+    end
+    idx += 1
+  end
+
+  adv = k32_load_library_a("advapi32.dll")
+  if adv != 0
+    p_open = k32_get_proc_address(adv, "RegOpenKeyExA")
+    p_enum = k32_get_proc_address(adv, "RegEnumKeyExA")
+    p_close = k32_get_proc_address(adv, "RegCloseKey")
+    if p_open != nil and p_enum != nil and p_close != nil
+      reg_open = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, U32, Ptr[Usize]) -> I32](p_open)
+      reg_enum = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, U32, Ptr[U8], Ptr[U32], Ptr[U32]?, Ptr[U8]?, Ptr[U32]?, Ptr[U8]?) -> I32](p_enum)
+      reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+      hroot: Usize = 0
+      if reg_open(c_hkey_lm(), "SYSTEM\\CurrentControlSet\\Control\\Print\\Printers", 0, c_key_read(), &hroot) == 0
+        eidx: U32 = 0
+        nbuf = StaticArray[U8, 128].zero()
+        drv_buf = StaticArray[U8, 128].zero()
+        port_buf = StaticArray[U8, 64].zero()
+        while eidx < 64
+          nlen: U32 = 127
+          if reg_enum(hroot, eidx, &nbuf[0], &nlen, nil, nil, nil, nil) != 0
+            break
+          end
+          eidx += 1
+          plen = nlen.to_usize
+          if plen > 127
+            plen = 127
+          end
+          pname = ByteView.new(&nbuf[0], plen)
+          if pname.len == 0 or is_default_printer(pname)
+            next
+          end
+          pkey = join_printer_key(&key_buf[0], 256, pname)
+          if pkey.len == 0
+            next
+          end
+          drv = bv_cstr("Generic")
+          dn = reg_query_string(c_hkey_lm(), pkey, bv_cstr("Printer Driver"), &drv_buf[0], 128)
+          if dn >= 0
+            drv = ByteView.new(&drv_buf[0], dn.to_usize)
+          end
+          port = bv_cstr("LPT1:")
+          pn = reg_query_string(c_hkey_lm(), pkey, bv_cstr("Port"), &port_buf[0], 64)
+          if pn >= 0
+            port = ByteView.new(&port_buf[0], pn.to_usize)
+          end
+          status = bv_cstr("Ready")
+          sn = reg_query_string(c_hkey_lm(), pkey, bv_cstr("Status"), &st_buf[0], 64)
+          if sn >= 0
+            status = ByteView.new(&st_buf[0], sn.to_usize)
+          end
+          print_printer_line(pname, drv, port, status)
+          count += 1
+        end
+        _ = reg_close(hroot)
+      end
+    end
+  end
+
+  print_cstr("\r\nTotal printers: ")
+  print_u64(count.to_u64)
+  println_cstr("")
+end
+
+@[nogc]
+def show_status() -> Void
+  svc_key = bv_cstr("SYSTEM\\CurrentControlSet\\Services\\Spooler")
+  win_cur_key = bv_cstr("Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows")
+
+  st_buf = StaticArray[U8, 64].zero()
+  dir_buf = StaticArray[U8, 256].zero()
+  dev_buf = StaticArray[U8, 256].zero()
+
+  state = bv_cstr("RUNNING")
+  sn = reg_query_string(c_hkey_lm(), svc_key, bv_cstr("State"), &st_buf[0], 64)
+  if sn >= 0
+    state = ByteView.new(&st_buf[0], sn.to_usize)
+  end
+
+  spool_dir = bv_cstr("C:\\Windows\\System32\\spool\\PRINTERS")
+  dn = reg_query_string(c_hkey_lm(), svc_key, bv_cstr("SpoolDirectory"), &dir_buf[0], 256)
+  if dn >= 0
+    spool_dir = ByteView.new(&dir_buf[0], dn.to_usize)
+  end
+
+  def_dev = bv_cstr("Vodka Print to PDF,winspool,PORTPROMPT:")
+  vn = reg_query_string(c_hkey_cu(), win_cur_key, bv_cstr("Device"), &dev_buf[0], 256)
+  if vn >= 0
+    def_dev = ByteView.new(&dev_buf[0], vn.to_usize)
+  end
+
+  println_cstr("Print Spooler Service (spoolsv.exe)")
+  print_cstr("  State           : ")
+  println_bv(state)
+  print_cstr("  Host PID        : ")
+  print_u64(k32_get_current_process_id().to_u64)
+  println_cstr("")
+  print_cstr("  Spool Directory : ")
+  println_bv(spool_dir)
+  print_cstr("  Default Printer : ")
+  println_bv(def_dev)
+  print_cstr("  Virtual Queues  : ")
+  print_u64(default_printer_count.to_u64)
+  println_cstr(" registered")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  mode_status = false
+  mode_list = false
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "--status") or eql_icase_cstr(arg, "/status")
+      mode_status = true
+    elsif eql_icase_cstr(arg, "--list-printers") or eql_icase_cstr(arg, "/list-printers")
+      mode_list = true
+    elsif eql_icase_cstr(arg, "--once") or eql_icase_cstr(arg, "/once")
+      next
+    else
+      eprint_cstr("spoolsv.exe: unrecognized option: ")
+      eprintln_bv(arg)
+      k32_exit_process(1)
+      return
+    end
+  end
+
+  init_spooler()
+  if mode_list
+    list_printers()
+  elsif mode_status
+    show_status()
+  else
+    print_cstr("Print Spooler initialized (")
+    print_u64(default_printer_count.to_u64)
+    print_cstr(" virtual printers registered, PID ")
+    print_u64(k32_get_current_process_id().to_u64)
+    println_cstr(").")
+  end
+  k32_exit_process(0)
+end

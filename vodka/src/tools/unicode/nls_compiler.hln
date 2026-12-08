@@ -1,0 +1,1906 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Binary NLS Table Compiler & Inspector:
+# - Case Map (`l_intl.nls`) 2-level UTF-16 uppercase/lowercase delta tables
+# - Codepage NLS (`c_1252.nls`, `c_437.nls`, `c_28591.nls`, `c_65001.nls`) CPTABLEINFO binary files
+# - Normalization (`normnfd.nls` / `normnfc.nls`) canonical combining class & decomposition tables
+# - Collation (`sortdefault.nls`) primary/diacritic/case weight & sort-key compiler
+# - Embeddable Zig source table generator (`emit_zig_unicode_tables`)
+# Packs thousands of Unicode codepoints into .nls tables tighter than luggage before a budget flight.
+
+import "std/result" as result
+import "std/io" as io
+import "ucd" as ucd
+
+# ============================================================================
+# Binary Little-Endian Helpers & Hex Formatting
+# ============================================================================
+
+def read_u16_le(buf: Array[U8], off: Usize) -> U16
+  b0 = buf[off].to_u16
+  b1 = buf[off + 1].to_u16
+  b0 | (b1 << 8)
+end
+
+def read_u32_le(buf: Array[U8], off: Usize) -> U32
+  b0 = buf[off].to_u32
+  b1 = buf[off + 1].to_u32
+  b2 = buf[off + 2].to_u32
+  b3 = buf[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+def write_u16_le(buf: Array[U8], off: Usize, val: U16) -> Void
+  buf[off] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+end
+
+def write_u32_le(buf: Array[U8], off: Usize, val: U32) -> Void
+  buf[off] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((val >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((val >> 24) & 0xFF).to_u8
+end
+
+def alloc_zero_u8(len: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < len
+    out.push(0)
+    i += 1
+  end
+  out
+end
+
+def alloc_zero_u16(len: Usize) -> Array[U16]
+  out = Array[U16].new()
+  i: Usize = 0
+  while i < len
+    out.push(0)
+    i += 1
+  end
+  out
+end
+
+def hex_nibble_upper(n: U16) -> U8
+  v = (n & 0xF).to_u8
+  if v < 10
+    return '0' + v
+  end
+  'A' + (v - 10)
+end
+
+def format_hex4(val: U16) -> String
+  out = Array[U8].new()
+  out.push(hex_nibble_upper(val >> 12))
+  out.push(hex_nibble_upper(val >> 8))
+  out.push(hex_nibble_upper(val >> 4))
+  out.push(hex_nibble_upper(val))
+  out.as_slice.to_string
+end
+
+# ============================================================================
+# 1. Case Map (`l_intl.nls`) — 2-level UTF-16 Delta Tables
+# ============================================================================
+
+const lintl_version: U16 = 0x0001
+const lintl_header_size: Usize = 20
+
+struct LIntlHeader
+  version: U16
+  flags: U16
+  upper_table_offset: U32
+  upper_table_words: U32
+  lower_table_offset: U32
+  lower_table_words: U32
+end
+
+struct CaseMapSummary
+  header: LIntlHeader
+  upper_mapped_count: Usize
+  lower_mapped_count: Usize
+  upper_unique_pages: Usize
+  lower_unique_pages: Usize
+end
+
+def build_two_level_delta_table(deltas: Array[U16]) -> Result[Array[U16], String]
+  words = alloc_zero_u16(256)
+  page_offsets = Array[U16].new()
+
+  page_idx: Usize = 0
+  while page_idx < 256
+    base = page_idx * 256
+    all_zero = true
+    off: Usize = 0
+    while off < 256
+      if deltas[base + off] != 0
+        all_zero = false
+        break
+      end
+      off += 1
+    end
+    if all_zero
+      words[page_idx] = 0
+      page_idx += 1
+      next
+    end
+
+    # Check if an identical page already exists (deduplication)
+    found_existing = false
+    existing_off: U16 = 0
+    pi: Usize = 0
+    while pi < page_offsets.len
+      cand_off = page_offsets[pi]
+      cand_base = cand_off.to_usize
+      same = true
+      k: Usize = 0
+      while k < 256
+        if words[cand_base + k] != deltas[base + k]
+          same = false
+          break
+        end
+        k += 1
+      end
+      if same
+        found_existing = true
+        existing_off = cand_off
+        break
+      end
+      pi += 1
+    end
+
+    if found_existing
+      words[page_idx] = existing_off
+    else
+      if words.len > (65535 - 256)
+        return Result[Array[U16], String].err("TableTooLarge")
+      end
+      new_off = words.len.to_u16
+      words[page_idx] = new_off
+      page_offsets.push(new_off)
+      k: Usize = 0
+      while k < 256
+        words.push(deltas[base + k])
+        k += 1
+      end
+    end
+
+    page_idx += 1
+  end
+
+  Result[Array[U16], String].ok(words)
+end
+
+# Compile a Windows `l_intl.nls` binary case-mapping table from UCD records.
+def compile_case_map_nls(records: Array[UcdRecord]) -> Result[Array[U8], String]
+  upper_deltas = alloc_zero_u16(65536)
+  lower_deltas = alloc_zero_u16(65536)
+
+  i: Usize = 0
+  while i < records.len
+    rec = records[i]
+    if rec.codepoint <= 0xFFFF
+      cp16 = rec.codepoint.to_u16
+      cp_idx = rec.codepoint.to_usize
+      up = rec.simple_upper
+      if up != nil and up <= 0xFFFF
+        diff = ((up + 65536 - cp16.to_u32) & 0xFFFF).to_u16
+        upper_deltas[cp_idx] = diff
+      end
+      lo = rec.simple_lower
+      if lo != nil and lo <= 0xFFFF
+        diff = ((lo + 65536 - cp16.to_u32) & 0xFFFF).to_u16
+        lower_deltas[cp_idx] = diff
+      end
+    end
+    i += 1
+  end
+
+  upper_words = build_two_level_delta_table(upper_deltas)?
+  lower_words = build_two_level_delta_table(lower_deltas)?
+
+  upper_offset: U32 = lintl_header_size.to_u32
+  lower_offset: U32 = upper_offset + (upper_words.len * 2).to_u32
+  total_size: Usize = lower_offset.to_usize + lower_words.len * 2
+
+  out = alloc_zero_u8(total_size)
+  write_u16_le(out, 0, lintl_version)
+  write_u16_le(out, 2, 0)
+  write_u32_le(out, 4, upper_offset)
+  write_u32_le(out, 8, upper_words.len.to_u32)
+  write_u32_le(out, 12, lower_offset)
+  write_u32_le(out, 16, lower_words.len.to_u32)
+
+  ui: Usize = 0
+  while ui < upper_words.len
+    write_u16_le(out, upper_offset.to_usize + ui * 2, upper_words[ui])
+    ui += 1
+  end
+  li: Usize = 0
+  while li < lower_words.len
+    write_u16_le(out, lower_offset.to_usize + li * 2, lower_words[li])
+    li += 1
+  end
+
+  Result[Array[U8], String].ok(out)
+end
+
+def parse_lintl_header(data: Array[U8]) -> Result[LIntlHeader, String]
+  if data.len < lintl_header_size
+    return Result[LIntlHeader, String].err("TruncatedNlsFile")
+  end
+  hdr = LIntlHeader.new(
+    read_u16_le(data, 0),
+    read_u16_le(data, 2),
+    read_u32_le(data, 4),
+    read_u32_le(data, 8),
+    read_u32_le(data, 12),
+    read_u32_le(data, 16)
+  )
+  if hdr.version != lintl_version
+    return Result[LIntlHeader, String].err("InvalidCaseMapMagic")
+  end
+  if hdr.upper_table_words < 256 or hdr.lower_table_words < 256
+    return Result[LIntlHeader, String].err("TruncatedNlsFile")
+  end
+  upper_end = hdr.upper_table_offset.to_usize + hdr.upper_table_words.to_usize * 2
+  lower_end = hdr.lower_table_offset.to_usize + hdr.lower_table_words.to_usize * 2
+  if upper_end > data.len or lower_end > data.len
+    return Result[LIntlHeader, String].err("TruncatedNlsFile")
+  end
+  Result[LIntlHeader, String].ok(hdr)
+end
+
+def lookup_delta_table(data: Array[U8], table_offset: U32, table_words: U32, ch: U16) -> U16
+  base = table_offset.to_usize
+  page = (ch >> 8).to_usize
+  page_word_off = read_u16_le(data, base + page * 2)
+  if page_word_off == 0
+    return ch
+  end
+  entry_word = page_word_off.to_usize + (ch & 0xFF).to_usize
+  if entry_word >= table_words.to_usize
+    return ch
+  end
+  delta_bits = read_u16_le(data, base + entry_word * 2)
+  ((ch.to_u32 + delta_bits.to_u32) & 0xFFFF).to_u16
+end
+
+# Look up the uppercase UTF-16 mapping for `ch` inside a compiled `l_intl.nls` image.
+def lookup_case_map_upper(nls_data: Array[U8], ch: U16) -> Result[U16, String]
+  hdr = parse_lintl_header(nls_data)?
+  Result[U16, String].ok(lookup_delta_table(nls_data, hdr.upper_table_offset, hdr.upper_table_words, ch))
+end
+
+# Look up the lowercase UTF-16 mapping for `ch` inside a compiled `l_intl.nls` image.
+def lookup_case_map_lower(nls_data: Array[U8], ch: U16) -> Result[U16, String]
+  hdr = parse_lintl_header(nls_data)?
+  Result[U16, String].ok(lookup_delta_table(nls_data, hdr.lower_table_offset, hdr.lower_table_words, ch))
+end
+
+# Inspect a compiled `l_intl.nls` image and return mapping statistics.
+def inspect_case_map_nls(nls_data: Array[U8]) -> Result[CaseMapSummary, String]
+  hdr = parse_lintl_header(nls_data)?
+  upper_mapped: Usize = 0
+  lower_mapped: Usize = 0
+  ch_u32: U32 = 0
+  while ch_u32 < 65536
+    ch = ch_u32.to_u16
+    if lookup_delta_table(nls_data, hdr.upper_table_offset, hdr.upper_table_words, ch) != ch
+      upper_mapped += 1
+    end
+    if lookup_delta_table(nls_data, hdr.lower_table_offset, hdr.lower_table_words, ch) != ch
+      lower_mapped += 1
+    end
+    ch_u32 += 1
+  end
+  upper_pages = (hdr.upper_table_words.to_usize - 256) / 256
+  lower_pages = (hdr.lower_table_words.to_usize - 256) / 256
+  Result[CaseMapSummary, String].ok(CaseMapSummary.new(
+    hdr,
+    upper_mapped,
+    lower_mapped,
+    upper_pages,
+    lower_pages
+  ))
+end
+
+# ============================================================================
+# 2. Codepage NLS (`c_1252.nls`, `c_437.nls`, `c_28591.nls`, `c_65001.nls`)
+# ============================================================================
+
+const cp_header_words: U16 = 0x000D # 13 words = 26 bytes (Windows CPTABLEINFO on-disk header)
+const cp_header_bytes: Usize = 26
+const cp_sbcs_wc_offset_words: U16 = 515 # 1 + 256 + 1 + 256 + 1 = 0x0203
+const cp_sbcs_file_size: Usize = 66592 # 26 + 515 * 2 + 65536
+
+struct CodepageHeader
+  header_size_words: U16
+  codepage: U16
+  max_char_size: U16
+  default_char: U16
+  uni_default_char: U16
+  trans_default_char: U16
+  trans_uni_default_char: U16
+  lead_bytes: StaticArray[U8, 12]
+end
+
+struct CodepageDefinition
+  codepage: U16
+  max_char_size: U16
+  default_char: U16
+  uni_default_char: U16
+  mb_to_utf16: StaticArray[U16, 256]
+  oem_to_utf16: StaticArray[U16, 256]
+end
+
+struct CodepageSummary
+  header: CodepageHeader
+  wc_table_byte_offset: Usize
+  mapped_unicode_count: Usize
+  non_ascii_count: Usize
+end
+
+def cp1252_high_entry(idx: Usize) -> U16
+  if idx == 0
+    return 0x20AC
+  elsif idx == 1
+    return 0x0081
+  elsif idx == 2
+    return 0x201A
+  elsif idx == 3
+    return 0x0192
+  elsif idx == 4
+    return 0x201E
+  elsif idx == 5
+    return 0x2026
+  elsif idx == 6
+    return 0x2020
+  elsif idx == 7
+    return 0x2021
+  elsif idx == 8
+    return 0x02C6
+  elsif idx == 9
+    return 0x2030
+  elsif idx == 10
+    return 0x0160
+  elsif idx == 11
+    return 0x2039
+  elsif idx == 12
+    return 0x0152
+  elsif idx == 13
+    return 0x008D
+  elsif idx == 14
+    return 0x017D
+  elsif idx == 15
+    return 0x008F
+  elsif idx == 16
+    return 0x0090
+  elsif idx == 17
+    return 0x2018
+  elsif idx == 18
+    return 0x2019
+  elsif idx == 19
+    return 0x201C
+  elsif idx == 20
+    return 0x201D
+  elsif idx == 21
+    return 0x2022
+  elsif idx == 22
+    return 0x2013
+  elsif idx == 23
+    return 0x2014
+  elsif idx == 24
+    return 0x02DC
+  elsif idx == 25
+    return 0x2122
+  elsif idx == 26
+    return 0x0161
+  elsif idx == 27
+    return 0x203A
+  elsif idx == 28
+    return 0x0153
+  elsif idx == 29
+    return 0x009D
+  elsif idx == 30
+    return 0x017E
+  end
+  0x0178
+end
+
+def cp437_ctrl_glyph(idx: Usize) -> U16
+  if idx == 0
+    return 0x0000
+  elsif idx == 1
+    return 0x263A
+  elsif idx == 2
+    return 0x263B
+  elsif idx == 3
+    return 0x2665
+  elsif idx == 4
+    return 0x2666
+  elsif idx == 5
+    return 0x2663
+  elsif idx == 6
+    return 0x2660
+  elsif idx == 7
+    return 0x2022
+  elsif idx == 8
+    return 0x25D8
+  elsif idx == 9
+    return 0x25CB
+  elsif idx == 10
+    return 0x25D9
+  elsif idx == 11
+    return 0x2642
+  elsif idx == 12
+    return 0x2640
+  elsif idx == 13
+    return 0x266A
+  elsif idx == 14
+    return 0x266B
+  elsif idx == 15
+    return 0x263C
+  elsif idx == 16
+    return 0x25BA
+  elsif idx == 17
+    return 0x25C4
+  elsif idx == 18
+    return 0x2195
+  elsif idx == 19
+    return 0x203C
+  elsif idx == 20
+    return 0x00B6
+  elsif idx == 21
+    return 0x00A7
+  elsif idx == 22
+    return 0x25AC
+  elsif idx == 23
+    return 0x21A8
+  elsif idx == 24
+    return 0x2191
+  elsif idx == 25
+    return 0x2193
+  elsif idx == 26
+    return 0x2192
+  elsif idx == 27
+    return 0x2190
+  elsif idx == 28
+    return 0x221F
+  elsif idx == 29
+    return 0x2194
+  elsif idx == 30
+    return 0x25B2
+  end
+  0x25BC
+end
+
+def cp437_high_entry(idx: Usize) -> U16
+  # 0x80..0x8F
+  if idx == 0
+    return 0x00C7
+  elsif idx == 1
+    return 0x00FC
+  elsif idx == 2
+    return 0x00E9
+  elsif idx == 3
+    return 0x00E2
+  elsif idx == 4
+    return 0x00E4
+  elsif idx == 5
+    return 0x00E0
+  elsif idx == 6
+    return 0x00E5
+  elsif idx == 7
+    return 0x00E7
+  elsif idx == 8
+    return 0x00EA
+  elsif idx == 9
+    return 0x00EB
+  elsif idx == 10
+    return 0x00E8
+  elsif idx == 11
+    return 0x00EF
+  elsif idx == 12
+    return 0x00EE
+  elsif idx == 13
+    return 0x00EC
+  elsif idx == 14
+    return 0x00C4
+  elsif idx == 15
+    return 0x00C5
+  # 0x90..0x9F
+  elsif idx == 16
+    return 0x00C9
+  elsif idx == 17
+    return 0x00E6
+  elsif idx == 18
+    return 0x00C6
+  elsif idx == 19
+    return 0x00F4
+  elsif idx == 20
+    return 0x00F6
+  elsif idx == 21
+    return 0x00F2
+  elsif idx == 22
+    return 0x00FB
+  elsif idx == 23
+    return 0x00F9
+  elsif idx == 24
+    return 0x00FF
+  elsif idx == 25
+    return 0x00D6
+  elsif idx == 26
+    return 0x00DC
+  elsif idx == 27
+    return 0x00A2
+  elsif idx == 28
+    return 0x00A3
+  elsif idx == 29
+    return 0x00A5
+  elsif idx == 30
+    return 0x20A7
+  elsif idx == 31
+    return 0x0192
+  # 0xA0..0xAF
+  elsif idx == 32
+    return 0x00E1
+  elsif idx == 33
+    return 0x00ED
+  elsif idx == 34
+    return 0x00F3
+  elsif idx == 35
+    return 0x00FA
+  elsif idx == 36
+    return 0x00F1
+  elsif idx == 37
+    return 0x00D1
+  elsif idx == 38
+    return 0x00AA
+  elsif idx == 39
+    return 0x00BA
+  elsif idx == 40
+    return 0x00BF
+  elsif idx == 41
+    return 0x2310
+  elsif idx == 42
+    return 0x00AC
+  elsif idx == 43
+    return 0x00BD
+  elsif idx == 44
+    return 0x00BC
+  elsif idx == 45
+    return 0x00A1
+  elsif idx == 46
+    return 0x00AB
+  elsif idx == 47
+    return 0x00BB
+  # 0xB0..0xBF
+  elsif idx == 48
+    return 0x2591
+  elsif idx == 49
+    return 0x2592
+  elsif idx == 50
+    return 0x2593
+  elsif idx == 51
+    return 0x2502
+  elsif idx == 52
+    return 0x2524
+  elsif idx == 53
+    return 0x2561
+  elsif idx == 54
+    return 0x2562
+  elsif idx == 55
+    return 0x2556
+  elsif idx == 56
+    return 0x2555
+  elsif idx == 57
+    return 0x2563
+  elsif idx == 58
+    return 0x2551
+  elsif idx == 59
+    return 0x2557
+  elsif idx == 60
+    return 0x255D
+  elsif idx == 61
+    return 0x255C
+  elsif idx == 62
+    return 0x255B
+  elsif idx == 63
+    return 0x2510
+  # 0xC0..0xCF
+  elsif idx == 64
+    return 0x2514
+  elsif idx == 65
+    return 0x2534
+  elsif idx == 66
+    return 0x252C
+  elsif idx == 67
+    return 0x251C
+  elsif idx == 68
+    return 0x2500
+  elsif idx == 69
+    return 0x253C
+  elsif idx == 70
+    return 0x255E
+  elsif idx == 71
+    return 0x255F
+  elsif idx == 72
+    return 0x255A
+  elsif idx == 73
+    return 0x2554
+  elsif idx == 74
+    return 0x2569
+  elsif idx == 75
+    return 0x2566
+  elsif idx == 76
+    return 0x2560
+  elsif idx == 77
+    return 0x2550
+  elsif idx == 78
+    return 0x256C
+  elsif idx == 79
+    return 0x2567
+  # 0xD0..0xDF
+  elsif idx == 80
+    return 0x2568
+  elsif idx == 81
+    return 0x2564
+  elsif idx == 82
+    return 0x2565
+  elsif idx == 83
+    return 0x2559
+  elsif idx == 84
+    return 0x2558
+  elsif idx == 85
+    return 0x2552
+  elsif idx == 86
+    return 0x2553
+  elsif idx == 87
+    return 0x256B
+  elsif idx == 88
+    return 0x256A
+  elsif idx == 89
+    return 0x2518
+  elsif idx == 90
+    return 0x250C
+  elsif idx == 91
+    return 0x2588
+  elsif idx == 92
+    return 0x2584
+  elsif idx == 93
+    return 0x258C
+  elsif idx == 94
+    return 0x2590
+  elsif idx == 95
+    return 0x2580
+  # 0xE0..0xEF
+  elsif idx == 96
+    return 0x03B1
+  elsif idx == 97
+    return 0x00DF
+  elsif idx == 98
+    return 0x0393
+  elsif idx == 99
+    return 0x03C0
+  elsif idx == 100
+    return 0x03A3
+  elsif idx == 101
+    return 0x03C3
+  elsif idx == 102
+    return 0x00B5
+  elsif idx == 103
+    return 0x03C4
+  elsif idx == 104
+    return 0x03A6
+  elsif idx == 105
+    return 0x0398
+  elsif idx == 106
+    return 0x03A9
+  elsif idx == 107
+    return 0x03B4
+  elsif idx == 108
+    return 0x221E
+  elsif idx == 109
+    return 0x03C6
+  elsif idx == 110
+    return 0x03B5
+  elsif idx == 111
+    return 0x2229
+  # 0xF0..0xFF
+  elsif idx == 112
+    return 0x2261
+  elsif idx == 113
+    return 0x00B1
+  elsif idx == 114
+    return 0x2265
+  elsif idx == 115
+    return 0x2264
+  elsif idx == 116
+    return 0x2320
+  elsif idx == 117
+    return 0x2321
+  elsif idx == 118
+    return 0x00F7
+  elsif idx == 119
+    return 0x2248
+  elsif idx == 120
+    return 0x00B0
+  elsif idx == 121
+    return 0x2219
+  elsif idx == 122
+    return 0x00B7
+  elsif idx == 123
+    return 0x221A
+  elsif idx == 124
+    return 0x207F
+  elsif idx == 125
+    return 0x00B2
+  elsif idx == 126
+    return 0x25A0
+  end
+  0x00A0
+end
+
+def builtin_codepage(cp: U16) -> Result[CodepageDefinition, String]
+  def_rec = CodepageDefinition.zero()
+  def_rec.codepage = cp
+  def_rec.max_char_size = 1
+  def_rec.default_char = 0x003F # '?'
+  def_rec.uni_default_char = 0x003F
+
+  if cp == 1252
+    idx: Usize = 0
+    while idx < 0x80
+      def_rec.mb_to_utf16[idx] = idx.to_u16
+      def_rec.oem_to_utf16[idx] = idx.to_u16
+      idx += 1
+    end
+    idx = 0
+    while idx < 32
+      v = cp1252_high_entry(idx)
+      def_rec.mb_to_utf16[0x80 + idx] = v
+      def_rec.oem_to_utf16[0x80 + idx] = v
+      idx += 1
+    end
+    idx = 0xA0
+    while idx < 0x100
+      def_rec.mb_to_utf16[idx] = idx.to_u16
+      def_rec.oem_to_utf16[idx] = idx.to_u16
+      idx += 1
+    end
+    return Result[CodepageDefinition, String].ok(def_rec)
+  elsif cp == 437
+    idx: Usize = 0
+    while idx < 0x80
+      def_rec.mb_to_utf16[idx] = idx.to_u16
+      if idx < 32
+        def_rec.oem_to_utf16[idx] = cp437_ctrl_glyph(idx)
+      elsif idx == 0x7F
+        def_rec.oem_to_utf16[idx] = 0x2302
+      else
+        def_rec.oem_to_utf16[idx] = idx.to_u16
+      end
+      idx += 1
+    end
+    idx = 0
+    while idx < 128
+      v = cp437_high_entry(idx)
+      def_rec.mb_to_utf16[0x80 + idx] = v
+      def_rec.oem_to_utf16[0x80 + idx] = v
+      idx += 1
+    end
+    return Result[CodepageDefinition, String].ok(def_rec)
+  elsif cp == 28591
+    idx: Usize = 0
+    while idx < 256
+      def_rec.mb_to_utf16[idx] = idx.to_u16
+      def_rec.oem_to_utf16[idx] = idx.to_u16
+      idx += 1
+    end
+    return Result[CodepageDefinition, String].ok(def_rec)
+  elsif cp == 65001
+    def_rec.max_char_size = 4
+    def_rec.uni_default_char = 0xFFFD
+    idx: Usize = 0
+    while idx < 0x80
+      def_rec.mb_to_utf16[idx] = idx.to_u16
+      def_rec.oem_to_utf16[idx] = idx.to_u16
+      idx += 1
+    end
+    idx = 0x80
+    while idx < 0x100
+      def_rec.mb_to_utf16[idx] = 0xFFFD
+      def_rec.oem_to_utf16[idx] = 0xFFFD
+      idx += 1
+    end
+    return Result[CodepageDefinition, String].ok(def_rec)
+  end
+
+  Result[CodepageDefinition, String].err("UnsupportedCodepage")
+end
+
+# Compile a Windows `c_<cp>.nls` binary file containing the 26-byte CPTABLEINFO header,
+# 256-entry ANSI/OEM -> UTF-16 tables, and 65536-entry UTF-16 -> single-byte reverse table.
+def compile_codepage_nls(cp_def: CodepageDefinition) -> Array[U8]
+  out = alloc_zero_u8(cp_sbcs_file_size)
+
+  # 1. 26-byte CPTABLEINFO on-disk header (13 words)
+  write_u16_le(out, 0, cp_header_words)
+  write_u16_le(out, 2, cp_def.codepage)
+  write_u16_le(out, 4, cp_def.max_char_size)
+  write_u16_le(out, 6, cp_def.default_char)
+  write_u16_le(out, 8, cp_def.uni_default_char)
+  write_u16_le(out, 10, cp_def.default_char)
+  write_u16_le(out, 12, cp_def.uni_default_char)
+  # bytes 14..26: lead_bytes[12] = all zeros for SBCS
+
+  # 2. Word offset from byte 26 to UTF-16 -> MB reverse table
+  pos: Usize = cp_header_bytes
+  write_u16_le(out, pos, cp_sbcs_wc_offset_words)
+  pos += 2
+
+  # 3. Primary 256-entry SBCS -> UTF-16 table
+  i: Usize = 0
+  while i < 256
+    write_u16_le(out, pos, cp_def.mb_to_utf16[i])
+    pos += 2
+    i += 1
+  end
+
+  # 4. Glyph/OEM table marker (1 = present) + 256-entry OEM -> UTF-16 table
+  write_u16_le(out, pos, 1)
+  pos += 2
+  i = 0
+  while i < 256
+    write_u16_le(out, pos, cp_def.oem_to_utf16[i])
+    pos += 2
+    i += 1
+  end
+
+  # 5. DBCS lead-byte table count (0 for SBCS)
+  write_u16_le(out, pos, 0)
+  pos += 2
+
+  # 6. 65536-byte UTF-16 -> single-byte reverse lookup table
+  wc_base = pos
+  def_byte = (cp_def.default_char & 0xFF).to_u8
+  i = 0
+  while i < 65536
+    out[wc_base + i] = def_byte
+    i += 1
+  end
+
+  # Populate reverse table (primary table takes precedence; populate from 0..255)
+  byte_idx: Usize = 0
+  while byte_idx < 256
+    wc = cp_def.mb_to_utf16[byte_idx]
+    if !(wc == 0xFFFD and cp_def.codepage == 65001)
+      out[wc_base + wc.to_usize] = byte_idx.to_u8
+    end
+    byte_idx += 1
+  end
+
+  out
+end
+
+def parse_codepage_header(data: Array[U8]) -> Result[CodepageHeader, String]
+  if data.len < cp_header_bytes + 2
+    return Result[CodepageHeader, String].err("TruncatedNlsFile")
+  end
+  hdr_words = read_u16_le(data, 0)
+  if hdr_words != cp_header_words
+    return Result[CodepageHeader, String].err("InvalidCodepageMagic")
+  end
+  hdr = CodepageHeader.zero()
+  hdr.header_size_words = hdr_words
+  hdr.codepage = read_u16_le(data, 2)
+  hdr.max_char_size = read_u16_le(data, 4)
+  hdr.default_char = read_u16_le(data, 6)
+  hdr.uni_default_char = read_u16_le(data, 8)
+  hdr.trans_default_char = read_u16_le(data, 10)
+  hdr.trans_uni_default_char = read_u16_le(data, 12)
+  i: Usize = 0
+  while i < 12
+    hdr.lead_bytes[i] = data[14 + i]
+    i += 1
+  end
+  Result[CodepageHeader, String].ok(hdr)
+end
+
+# Inspect a compiled `c_*.nls` codepage file.
+def inspect_codepage_nls(data: Array[U8]) -> Result[CodepageSummary, String]
+  hdr = parse_codepage_header(data)?
+  wc_off_words = read_u16_le(data, cp_header_bytes)
+  wc_byte_off = cp_header_bytes + wc_off_words.to_usize * 2
+  if wc_byte_off + 65536 > data.len
+    return Result[CodepageSummary, String].err("TruncatedNlsFile")
+  end
+
+  def_byte = (hdr.default_char & 0xFF).to_u8
+  mapped: Usize = 0
+  cp: Usize = 0
+  while cp < 65536
+    if data[wc_byte_off + cp] != def_byte or cp == hdr.default_char.to_usize
+      mapped += 1
+    end
+    cp += 1
+  end
+
+  non_ascii: Usize = 0
+  mb_base = cp_header_bytes + 2
+  b: Usize = 0x80
+  while b < 0x100
+    wc = read_u16_le(data, mb_base + b * 2)
+    if wc.to_usize != b
+      non_ascii += 1
+    end
+    b += 1
+  end
+
+  Result[CodepageSummary, String].ok(CodepageSummary.new(
+    hdr,
+    wc_byte_off,
+    mapped,
+    non_ascii
+  ))
+end
+
+# Convert single-byte encoded bytes to UTF-16 using a compiled `c_*.nls` binary table.
+def convert_bytes_to_utf16(nls_data: Array[U8], bytes: Array[U8]) -> Result[Array[U16], String]
+  _ = parse_codepage_header(nls_data)?
+  mb_base = cp_header_bytes + 2
+  if mb_base + 512 > nls_data.len
+    return Result[Array[U16], String].err("TruncatedNlsFile")
+  end
+
+  out = Array[U16].new()
+  i: Usize = 0
+  while i < bytes.len
+    b = bytes[i].to_usize
+    out.push(read_u16_le(nls_data, mb_base + b * 2))
+    i += 1
+  end
+  Result[Array[U16], String].ok(out)
+end
+
+# Convert UTF-16 code units to single-byte codepage bytes using a compiled `c_*.nls` binary table.
+def convert_utf16_to_bytes(nls_data: Array[U8], utf16: Array[U16]) -> Result[Array[U8], String]
+  _ = parse_codepage_header(nls_data)?
+  wc_off_words = read_u16_le(nls_data, cp_header_bytes)
+  wc_byte_off = cp_header_bytes + wc_off_words.to_usize * 2
+  if wc_byte_off + 65536 > nls_data.len
+    return Result[Array[U8], String].err("TruncatedNlsFile")
+  end
+
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < utf16.len
+    wc = utf16[i].to_usize
+    out.push(nls_data[wc_byte_off + wc])
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+# ============================================================================
+# 3. Normalization (`normnfd.nls` / `normnfc.nls`)
+# ============================================================================
+
+const norm_version: U16 = 1
+const norm_header_size: Usize = 24
+
+@[repr(U16)]
+enum NormForm
+  nfd = 1
+  nfc = 2
+end
+
+def norm_form_name(form: NormForm) -> String
+  match form
+  when .nfd
+    "nfd"
+  when .nfc
+    "nfc"
+  end
+end
+
+struct NormSummary
+  version: U16
+  form: NormForm
+  ccc_page_count: U16
+  decomp_entry_count: U32
+end
+
+struct DecompItem
+  cp: U16
+  offset: U32
+  len: U16
+end
+
+def sort_decomp_items(items: Array[DecompItem]) -> Void
+  n = items.len
+  if n < 2
+    return
+  end
+  # In-place heapsort by ascending cp (O(n log n), zero recursion)
+  start = n / 2
+  while start > 0
+    start -= 1
+    root = start
+    while root * 2 + 1 < n
+      child = root * 2 + 1
+      swap_idx = root
+      if items[swap_idx].cp < items[child].cp
+        swap_idx = child
+      end
+      if child + 1 < n and items[swap_idx].cp < items[child + 1].cp
+        swap_idx = child + 1
+      end
+      if swap_idx == root
+        break
+      end
+      tmp = items[root]
+      items[root] = items[swap_idx]
+      items[swap_idx] = tmp
+      root = swap_idx
+    end
+  end
+
+  end_idx = n - 1
+  while end_idx > 0
+    tmp = items[end_idx]
+    items[end_idx] = items[0]
+    items[0] = tmp
+    root: Usize = 0
+    while root * 2 + 1 < end_idx
+      child = root * 2 + 1
+      swap_idx = root
+      if items[swap_idx].cp < items[child].cp
+        swap_idx = child
+      end
+      if child + 1 < end_idx and items[swap_idx].cp < items[child + 1].cp
+        swap_idx = child + 1
+      end
+      if swap_idx == root
+        break
+      end
+      tmp2 = items[root]
+      items[root] = items[swap_idx]
+      items[swap_idx] = tmp2
+      root = swap_idx
+    end
+    end_idx -= 1
+  end
+end
+
+# Compile canonical combining class (CCC) and canonical decomposition tables into a binary `.nls` image.
+def compile_norm_nls(records: Array[UcdRecord], form: NormForm) -> Array[U8]
+  ccc_full = alloc_zero_u8(65536)
+  decomp_items = Array[DecompItem].new()
+  decomp_payload = Array[U16].new()
+
+  i: Usize = 0
+  while i < records.len
+    rec = records[i]
+    if rec.codepoint <= 0xFFFF
+      cp16 = rec.codepoint.to_u16
+      if rec.combining_class != 0
+        ccc_full[rec.codepoint.to_usize] = rec.combining_class
+      end
+      if rec.decomposition_tag == DecompositionTag.canonical and rec.decomposition_cps.len > 0
+        all_bmp = true
+        dlen = rec.decomposition_cps.len.to_usize
+        j: Usize = 0
+        while j < dlen
+          if rec.decomposition_cps.items[j] > 0xFFFF
+            all_bmp = false
+            break
+          end
+          j += 1
+        end
+        if all_bmp
+          start_off = decomp_payload.len.to_u32
+          j = 0
+          while j < dlen
+            decomp_payload.push(rec.decomposition_cps.items[j].to_u16)
+            j += 1
+          end
+          decomp_items.push(DecompItem.new(cp16, start_off, rec.decomposition_cps.len.to_u16))
+        end
+      end
+    end
+    i += 1
+  end
+
+  sort_decomp_items(decomp_items)
+
+  # Build CCC 2-level directory (256 u16 page indices + N * 256-byte pages)
+  ccc_dir = alloc_zero_u16(256)
+  ccc_pages = Array[U8].new()
+  ccc_page_count: U16 = 0
+
+  page_idx: Usize = 0
+  while page_idx < 256
+    base = page_idx * 256
+    any = false
+    k: Usize = 0
+    while k < 256
+      if ccc_full[base + k] != 0
+        any = true
+        break
+      end
+      k += 1
+    end
+    if any
+      ccc_page_count = ccc_page_count + 1
+      ccc_dir[page_idx] = ccc_page_count # 1-based page index
+      k = 0
+      while k < 256
+        ccc_pages.push(ccc_full[base + k])
+        k += 1
+      end
+    end
+    page_idx += 1
+  end
+
+  ccc_offset: U32 = norm_header_size.to_u32
+  ccc_bytes_len: U32 = (256 * 2 + ccc_pages.len).to_u32
+  decomp_index_offset: U32 = ccc_offset + ccc_bytes_len
+  decomp_index_bytes: U32 = (decomp_items.len * 8).to_u32
+  decomp_data_offset: U32 = decomp_index_offset + decomp_index_bytes
+  total_size: Usize = decomp_data_offset.to_usize + decomp_payload.len * 2
+
+  out = alloc_zero_u8(total_size)
+  out[0] = 'V'
+  out[1] = 'N'
+  out[2] = 'R'
+  out[3] = 'M'
+  write_u16_le(out, 4, norm_version)
+  write_u16_le(out, 6, form.to_u16)
+  write_u16_le(out, 8, ccc_page_count)
+  write_u16_le(out, 10, 0)
+  write_u32_le(out, 12, decomp_items.len.to_u32)
+  write_u32_le(out, 16, decomp_index_offset)
+  write_u32_le(out, 20, decomp_data_offset)
+
+  # Write CCC directory + pages
+  pos: Usize = ccc_offset.to_usize
+  di: Usize = 0
+  while di < 256
+    write_u16_le(out, pos, ccc_dir[di])
+    pos += 2
+    di += 1
+  end
+  pi: Usize = 0
+  while pi < ccc_pages.len
+    out[pos] = ccc_pages[pi]
+    pos += 1
+    pi += 1
+  end
+
+  # Write sorted decomposition index (8 bytes each: u16 cp, u16 len, u32 payload_word_offset)
+  ii: Usize = 0
+  while ii < decomp_items.len
+    item = decomp_items[ii]
+    write_u16_le(out, pos, item.cp)
+    write_u16_le(out, pos + 2, item.len)
+    write_u32_le(out, pos + 4, item.offset)
+    pos += 8
+    ii += 1
+  end
+
+  # Write decomposition UTF-16 payload
+  wi: Usize = 0
+  while wi < decomp_payload.len
+    write_u16_le(out, pos, decomp_payload[wi])
+    pos += 2
+    wi += 1
+  end
+
+  out
+end
+
+def has_magic(data: Array[U8], m0: U8, m1: U8, m2: U8, m3: U8) -> Bool
+  data.len >= 4 and data[0] == m0 and data[1] == m1 and data[2] == m2 and data[3] == m3
+end
+
+# Inspect a compiled `normnfd.nls` / `normnfc.nls` binary image.
+def inspect_norm_nls(data: Array[U8]) -> Result[NormSummary, String]
+  if data.len < norm_header_size
+    return Result[NormSummary, String].err("TruncatedNlsFile")
+  end
+  if !has_magic(data, 'V', 'N', 'R', 'M')
+    return Result[NormSummary, String].err("InvalidNormMagic")
+  end
+  version = read_u16_le(data, 4)
+  form_raw = read_u16_le(data, 6)
+  form = NormForm.nfd
+  if form_raw == 1
+    form = NormForm.nfd
+  elsif form_raw == 2
+    form = NormForm.nfc
+  else
+    return Result[NormSummary, String].err("InvalidNormForm")
+  end
+  ccc_page_count = read_u16_le(data, 8)
+  decomp_count = read_u32_le(data, 12)
+  idx_off = read_u32_le(data, 16)
+  data_off = read_u32_le(data, 20)
+  if idx_off.to_usize + decomp_count.to_usize * 8 > data.len or data_off.to_usize > data.len
+    return Result[NormSummary, String].err("TruncatedNlsFile")
+  end
+  Result[NormSummary, String].ok(NormSummary.new(version, form, ccc_page_count, decomp_count))
+end
+
+def lookup_combining_class(norm_nls: Array[U8], ch: U16) -> Result[U8, String]
+  _ = inspect_norm_nls(norm_nls)?
+  dir_off: Usize = norm_header_size
+  page = (ch >> 8).to_usize
+  page_idx = read_u16_le(norm_nls, dir_off + page * 2)
+  if page_idx == 0
+    return Result[U8, String].ok(0)
+  end
+  byte_off = dir_off + 512 + (page_idx.to_usize - 1) * 256 + (ch & 0xFF).to_usize
+  if byte_off >= norm_nls.len
+    return Result[U8, String].err("TruncatedNlsFile")
+  end
+  Result[U8, String].ok(norm_nls[byte_off])
+end
+
+def lookup_canonical_decomp(norm_nls: Array[U8], ch: U16) -> Array[U16]?
+  count = read_u32_le(norm_nls, 12).to_usize
+  idx_off = read_u32_le(norm_nls, 16).to_usize
+  data_off = read_u32_le(norm_nls, 20).to_usize
+
+  lo: Usize = 0
+  hi: Usize = count
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    entry_off = idx_off + mid * 8
+    mid_cp = read_u16_le(norm_nls, entry_off)
+    if mid_cp == ch
+      dlen = read_u16_le(norm_nls, entry_off + 2).to_usize
+      payload_word = read_u32_le(norm_nls, entry_off + 4).to_usize
+      capped = dlen
+      if capped > ucd.max_decomp_len
+        capped = ucd.max_decomp_len
+      end
+      out = Array[U16].new()
+      i: Usize = 0
+      while i < capped
+        pos = data_off + (payload_word + i) * 2
+        if pos + 2 > norm_nls.len
+          return nil
+        end
+        out.push(read_u16_le(norm_nls, pos))
+        i += 1
+      end
+      return out
+    elsif mid_cp < ch
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  nil
+end
+
+def append_decomposed_recursive(norm_nls: Array[U8], out: Array[U16], ch: U16, depth: U8) -> Void
+  # Algorithmic Hangul Syllable decomposition (U+AC00..U+D7A3)
+  if ch >= 0xAC00 and ch <= 0xD7A3
+    s_index: U32 = ch.to_u32 - 0xAC00
+    l_part = (0x1100 + s_index / 588).to_u16
+    v_part = (0x1161 + (s_index % 588) / 28).to_u16
+    t_index = s_index % 28
+    out.push(l_part)
+    out.push(v_part)
+    if t_index != 0
+      out.push((0x11A7 + t_index).to_u16)
+    end
+    return
+  end
+
+  if depth < 8
+    seq = lookup_canonical_decomp(norm_nls, ch)
+    if seq != nil
+      i: Usize = 0
+      while i < seq.len
+        append_decomposed_recursive(norm_nls, out, seq[i], depth + 1)
+        i += 1
+      end
+      return
+    end
+  end
+  out.push(ch)
+end
+
+# Normalize a UTF-16 string to Unicode Normalization Form D (NFD) using a compiled `normnfd.nls` table.
+def normalize_nfd_utf16(norm_nls: Array[U8], input: Array[U16]) -> Result[Array[U16], String]
+  _ = inspect_norm_nls(norm_nls)?
+  out = Array[U16].new()
+
+  i: Usize = 0
+  while i < input.len
+    append_decomposed_recursive(norm_nls, out, input[i], 0)
+    i += 1
+  end
+
+  # Canonical Ordering Algorithm: sort non-starter sequences by ascending CCC
+  idx: Usize = 1
+  while idx < out.len
+    ccc_cur = lookup_combining_class(norm_nls, out[idx])?
+    if ccc_cur != 0
+      back = idx
+      while back > 0
+        ccc_prev = lookup_combining_class(norm_nls, out[back - 1])?
+        if ccc_prev == 0 or ccc_prev <= ccc_cur
+          break
+        end
+        tmp = out[back]
+        out[back] = out[back - 1]
+        out[back - 1] = tmp
+        back -= 1
+      end
+    end
+    idx += 1
+  end
+
+  Result[Array[U16], String].ok(out)
+end
+
+# ============================================================================
+# 4. Collation (`sortdefault.nls`) & Ordinal Case-Insensitive Comparison
+# ============================================================================
+
+const sort_version: U16 = 1
+const sort_header_size: Usize = 16
+
+struct SortWeight
+  primary: U16
+  diacritic: U8
+  case_weight: U8
+end
+
+struct CollationSummary
+  version: U16
+  entry_count: U32
+end
+
+@[repr(U8)]
+enum Order
+  lt = 0
+  eq = 1
+  gt = 2
+end
+
+class SortWeightTable
+  present: Array[Bool]
+  weights: Array[SortWeight]
+
+  def initialize()
+    @present = Array[Bool].new()
+    @weights = Array[SortWeight].new()
+    default_w = SortWeight.new(0, 2, 2)
+    i: Usize = 0
+    while i < 65536
+      @present.push(false)
+      @weights.push(default_w)
+      i += 1
+    end
+  end
+
+  def put(cp: U16, w: SortWeight) -> Void
+    idx = cp.to_usize
+    @present[idx] = true
+    @weights[idx] = w
+  end
+
+  def get(cp: U16) -> SortWeight?
+    idx = cp.to_usize
+    if @present[idx]
+      return @weights[idx]
+    end
+    nil
+  end
+end
+
+# Compute a deterministic default Unicode collation weight for a UCD record.
+def compute_sort_weight(rec: UcdRecord) -> SortWeight
+  cp = rec.codepoint
+  base_cp = cp
+  if rec.decomposition_tag == DecompositionTag.canonical and rec.decomposition_cps.len > 0
+    base_cp = rec.decomposition_cps.items[0]
+  end
+
+  # Normalize case to uppercase for primary weight comparison
+  primary_cp = base_cp
+  if base_cp >= 0x61 and base_cp <= 0x7A
+    primary_cp = base_cp - 32
+  else
+    up = rec.simple_upper
+    if up != nil and base_cp == cp
+      primary_cp = up
+    end
+  end
+
+  clamped = primary_cp
+  if clamped > 0xFFFF
+    clamped = 0xFFFF
+  end
+  primary = clamped.to_u16
+
+  diacritic: U8 = 2
+  if rec.decomposition_tag == DecompositionTag.canonical and rec.decomposition_cps.len > 1
+    diacritic = (2 + (rec.decomposition_cps.items[1] & 0x3F)).to_u8
+  end
+
+  case_weight: U8 = 2
+  match rec.category
+  when .lu
+    case_weight = 18
+  when .lt
+    case_weight = 10
+  when .ll
+    case_weight = 2
+  else
+    case_weight = 2
+  end
+
+  SortWeight.new(primary, diacritic, case_weight)
+end
+
+# Compile a binary `sortdefault.nls` collation weight table from UCD records.
+def compile_collation_nls(records: Array[UcdRecord]) -> Array[U8]
+  bmp_count: U32 = 0
+  i: Usize = 0
+  while i < records.len
+    if records[i].codepoint <= 0xFFFF
+      bmp_count += 1
+    end
+    i += 1
+  end
+
+  total = sort_header_size + bmp_count.to_usize * 6
+  out = alloc_zero_u8(total)
+  out[0] = 'V'
+  out[1] = 'S'
+  out[2] = 'R'
+  out[3] = 'T'
+  write_u16_le(out, 4, sort_version)
+  write_u16_le(out, 6, 0)
+  write_u32_le(out, 8, bmp_count)
+  write_u32_le(out, 12, sort_header_size.to_u32)
+
+  pos: Usize = sort_header_size
+  i = 0
+  while i < records.len
+    rec = records[i]
+    if rec.codepoint <= 0xFFFF
+      w = compute_sort_weight(rec)
+      write_u16_le(out, pos, rec.codepoint.to_u16)
+      write_u16_le(out, pos + 2, w.primary)
+      out[pos + 4] = w.diacritic
+      out[pos + 5] = w.case_weight
+      pos += 6
+    end
+    i += 1
+  end
+
+  out
+end
+
+def inspect_collation_nls(data: Array[U8]) -> Result[CollationSummary, String]
+  if data.len < sort_header_size
+    return Result[CollationSummary, String].err("TruncatedNlsFile")
+  end
+  if !has_magic(data, 'V', 'S', 'R', 'T')
+    return Result[CollationSummary, String].err("InvalidCollationMagic")
+  end
+  version = read_u16_le(data, 4)
+  count = read_u32_le(data, 8)
+  if sort_header_size + count.to_usize * 6 > data.len
+    return Result[CollationSummary, String].err("TruncatedNlsFile")
+  end
+  Result[CollationSummary, String].ok(CollationSummary.new(version, count))
+end
+
+# Compile a multi-level Windows-compatible binary sort key from UTF-16 input and a SortWeightTable.
+# Format: [primary big-endian u16...] 0x01 [diacritic u8...] 0x01 [case u8...] 0x00
+def compile_sort_key(weight_map: SortWeightTable, input: Array[U16], ignore_case: Bool) -> Array[U8]
+  primary_buf = Array[U8].new()
+  diacritic_buf = Array[U8].new()
+  case_buf = Array[U8].new()
+
+  i: Usize = 0
+  while i < input.len
+    ch = input[i]
+    w_opt = weight_map.get(ch)
+    w = SortWeight.new(ch, 2, 2)
+    if w_opt != nil
+      w = w_opt
+    end
+    if w.primary != 0
+      primary_buf.push((w.primary >> 8).to_u8)
+      primary_buf.push((w.primary & 0xFF).to_u8)
+      diacritic_buf.push(w.diacritic)
+      if !ignore_case
+        case_buf.push(w.case_weight)
+      end
+    end
+    i += 1
+  end
+
+  key = Array[U8].new()
+  i = 0
+  while i < primary_buf.len
+    key.push(primary_buf[i])
+    i += 1
+  end
+  key.push(0x01)
+  i = 0
+  while i < diacritic_buf.len
+    key.push(diacritic_buf[i])
+    i += 1
+  end
+  key.push(0x01)
+  i = 0
+  while i < case_buf.len
+    key.push(case_buf[i])
+    i += 1
+  end
+  key.push(0x00)
+  key
+end
+
+def compare_bytes_order(a: Array[U8], b: Array[U8]) -> Order
+  min_len = a.len
+  if b.len < min_len
+    min_len = b.len
+  end
+  i: Usize = 0
+  while i < min_len
+    if a[i] < b[i]
+      return Order.lt
+    end
+    if a[i] > b[i]
+      return Order.gt
+    end
+    i += 1
+  end
+  if a.len < b.len
+    return Order.lt
+  end
+  if a.len > b.len
+    return Order.gt
+  end
+  Order.eq
+end
+
+# Compare two UTF-16 strings ordinal-case-insensitively using a compiled `l_intl.nls` uppercase table.
+def compare_utf16_ordinal_ignore_case(case_nls: Array[U8], a: Array[U16], b: Array[U16]) -> Result[Order, String]
+  hdr = parse_lintl_header(case_nls)?
+  min_len = a.len
+  if b.len < min_len
+    min_len = b.len
+  end
+  idx: Usize = 0
+  while idx < min_len
+    ua = lookup_delta_table(case_nls, hdr.upper_table_offset, hdr.upper_table_words, a[idx])
+    ub = lookup_delta_table(case_nls, hdr.upper_table_offset, hdr.upper_table_words, b[idx])
+    if ua < ub
+      return Result[Order, String].ok(Order.lt)
+    end
+    if ua > ub
+      return Result[Order, String].ok(Order.gt)
+    end
+    idx += 1
+  end
+  if a.len < b.len
+    return Result[Order, String].ok(Order.lt)
+  end
+  if a.len > b.len
+    return Result[Order, String].ok(Order.gt)
+  end
+  Result[Order, String].ok(Order.eq)
+end
+
+# ============================================================================
+# 5. Auto-Detecting NLS Inspector
+# ============================================================================
+
+@[repr(U8)]
+enum NlsFileKind
+  casemap = 0
+  codepage = 1
+  normalization = 2
+  collation = 3
+end
+
+def detect_nls_file_kind(data: Array[U8]) -> Result[NlsFileKind, String]
+  if data.len < 4
+    return Result[NlsFileKind, String].err("TruncatedNlsFile")
+  end
+  if has_magic(data, 'V', 'N', 'R', 'M')
+    return Result[NlsFileKind, String].ok(NlsFileKind.normalization)
+  end
+  if has_magic(data, 'V', 'S', 'R', 'T')
+    return Result[NlsFileKind, String].ok(NlsFileKind.collation)
+  end
+  word0 = read_u16_le(data, 0)
+  if word0 == cp_header_words
+    return Result[NlsFileKind, String].ok(NlsFileKind.codepage)
+  end
+  if word0 == lintl_version
+    return Result[NlsFileKind, String].ok(NlsFileKind.casemap)
+  end
+  Result[NlsFileKind, String].err("UnknownNlsFormat")
+end
+
+# ============================================================================
+# 6. Embeddable Zig Source Table Emitter (`emit_zig_unicode_tables`)
+# ============================================================================
+
+struct CasePair
+  src: U16
+  dst: U16
+end
+
+def append_u16_array_zig(buf: ByteBuf, name: String, values: Array[U16]) -> Void
+  buf.write_str("pub const #{name} = [#{values.len}]u16{\n")
+  idx: Usize = 0
+  while idx < values.len
+    buf.write_str("    ")
+    stop = idx + 8
+    if stop > values.len
+      stop = values.len
+    end
+    j = idx
+    while j < stop
+      buf.write_str("0x#{format_hex4(values[j])}, ")
+      j += 1
+    end
+    buf.write_byte('\n')
+    idx += 8
+  end
+  buf.write_str("};\n\n")
+end
+
+# Emit standalone Zig source code containing compiled Unicode CTYPE and
+# case-mapping tables ready to embed into Vodka runtime DLLs.
+def emit_zig_unicode_tables(records: Array[UcdRecord]) -> String
+  latin1_c1 = alloc_zero_u16(256)
+  latin1_c2 = alloc_zero_u16(256)
+  latin1_c3 = alloc_zero_u16(256)
+  latin1_upper = alloc_zero_u16(256)
+  latin1_lower = alloc_zero_u16(256)
+  i: Usize = 0
+  while i < 256
+    latin1_upper[i] = i.to_u16
+    latin1_lower[i] = i.to_u16
+    i += 1
+  end
+
+  extra_upper = Array[CasePair].new()
+  extra_lower = Array[CasePair].new()
+
+  i = 0
+  while i < records.len
+    rec = records[i]
+    if rec.codepoint < 256
+      idx = rec.codepoint.to_usize
+      latin1_c1[idx] = ucd.compute_ctype1(rec)
+      latin1_c2[idx] = ucd.compute_ctype2(rec.bidi_class)
+      latin1_c3[idx] = ucd.compute_ctype3(rec)
+      up = rec.simple_upper
+      if up != nil and up <= 0xFFFF
+        latin1_upper[idx] = up.to_u16
+      end
+      lo = rec.simple_lower
+      if lo != nil and lo <= 0xFFFF
+        latin1_lower[idx] = lo.to_u16
+      end
+    elsif rec.codepoint <= 0xFFFF
+      cp16 = rec.codepoint.to_u16
+      up = rec.simple_upper
+      if up != nil and up <= 0xFFFF and up != rec.codepoint
+        extra_upper.push(CasePair.new(cp16, up.to_u16))
+      end
+      lo = rec.simple_lower
+      if lo != nil and lo <= 0xFFFF and lo != rec.codepoint
+        extra_lower.push(CasePair.new(cp16, lo.to_u16))
+      end
+    end
+    i += 1
+  end
+
+  out = ByteBuf.new()
+  out.write_str("// SPDX-License-Identifier: Apache-2.0\n")
+  out.write_str("// Copyright (c) 2026 buntatoes\n")
+  out.write_str("//\n")
+  out.write_str("// Generated by vodka-unicode. Do not edit manually.\n\n")
+  out.write_str("pub const CaseMapping = struct {\n")
+  out.write_str("    src: u16,\n")
+  out.write_str("    dst: u16,\n")
+  out.write_str("};\n")
+
+  append_u16_array_zig(out, "latin1_ctype1", latin1_c1)
+  append_u16_array_zig(out, "latin1_ctype2", latin1_c2)
+  append_u16_array_zig(out, "latin1_ctype3", latin1_c3)
+  append_u16_array_zig(out, "latin1_upper", latin1_upper)
+  append_u16_array_zig(out, "latin1_lower", latin1_lower)
+
+  out.write_str("pub const bmp_upper_extra = [_]CaseMapping{\n")
+  i = 0
+  while i < extra_upper.len
+    p = extra_upper[i]
+    out.write_str("    .{ .src = 0x#{format_hex4(p.src)}, .dst = 0x#{format_hex4(p.dst)} },\n")
+    i += 1
+  end
+  out.write_str("};\n\n")
+
+  out.write_str("pub const bmp_lower_extra = [_]CaseMapping{\n")
+  i = 0
+  while i < extra_lower.len
+    p = extra_lower[i]
+    out.write_str("    .{ .src = 0x#{format_hex4(p.src)}, .dst = 0x#{format_hex4(p.dst)} },\n")
+    i += 1
+  end
+  out.write_str("};\n\n")
+
+  out.write_str("pub fn toUpperBmp(ch: u16) u16 {\n")
+  out.write_str("    if (ch < 256) return latin1_upper[ch];\n")
+  out.write_str("    for (bmp_upper_extra) |m| {\n")
+  out.write_str("        if (m.src == ch) return m.dst;\n")
+  out.write_str("    }\n")
+  out.write_str("    return ch;\n")
+  out.write_str("}\n\n")
+  out.write_str("pub fn toLowerBmp(ch: u16) u16 {\n")
+  out.write_str("    if (ch < 256) return latin1_lower[ch];\n")
+  out.write_str("    for (bmp_lower_extra) |m| {\n")
+  out.write_str("        if (m.src == ch) return m.dst;\n")
+  out.write_str("    }\n")
+  out.write_str("    return ch;\n")
+  out.write_str("}\n")
+
+  out.to_string()
+end
+
+# ============================================================================
+# 7. In-Memory Self-Verification (`run_selftest`)
+# ============================================================================
+
+def arrays_eq_u8(a: Array[U8], b: Array[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def arrays_eq_u16(a: Array[U16], b: Array[U16]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Run comprehensive in-memory self-verification of case map, codepage, normalization,
+# and collation pipelines.
+def run_selftest() -> Result[Bool, String]
+  db = ucd.build_default_bmp_database()
+
+  # 1. l_intl.nls case map round-trip
+  case_nls = compile_case_map_nls(db)?
+  case_summary = inspect_case_map_nls(case_nls)?
+  if case_summary.upper_mapped_count == 0 or case_summary.lower_mapped_count == 0
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  if lookup_case_map_upper(case_nls, 'a'.to_u16)? != 'A'.to_u16
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  if lookup_case_map_upper(case_nls, 0x00E9)? != 0x00C9
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  if lookup_case_map_lower(case_nls, 0x0410)? != 0x0430
+    return Result[Bool, String].err("SelftestFailed")
+  end
+
+  # Ordinal case-insensitive comparison
+  lhs = Array[U16].new()
+  lhs.push('V'.to_u16)
+  lhs.push('o'.to_u16)
+  lhs.push('d'.to_u16)
+  lhs.push('k'.to_u16)
+  lhs.push('a'.to_u16)
+  lhs.push('_'.to_u16)
+  lhs.push(0x00E9)
+
+  rhs = Array[U16].new()
+  rhs.push('v'.to_u16)
+  rhs.push('O'.to_u16)
+  rhs.push('D'.to_u16)
+  rhs.push('K'.to_u16)
+  rhs.push('A'.to_u16)
+  rhs.push('_'.to_u16)
+  rhs.push(0x00C9)
+
+  if compare_utf16_ordinal_ignore_case(case_nls, lhs, rhs)? != Order.eq
+    return Result[Bool, String].err("SelftestFailed")
+  end
+
+  # 2. c_1252.nls round-trip
+  cp1252_def = builtin_codepage(1252)?
+  cp1252_nls = compile_codepage_nls(cp1252_def)
+  s1252 = inspect_codepage_nls(cp1252_nls)?
+  if s1252.header.codepage != 1252
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  raw1252 = Array[U8].new()
+  raw1252.push(0x80)
+  raw1252.push('A')
+  raw1252.push(0xE9)
+  raw1252.push(0x99)
+  u16_1252 = convert_bytes_to_utf16(cp1252_nls, raw1252)?
+  if u16_1252[0] != 0x20AC or u16_1252[2] != 0x00E9 or u16_1252[3] != 0x2122
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  back1252 = convert_utf16_to_bytes(cp1252_nls, u16_1252)?
+  if !arrays_eq_u8(raw1252, back1252)
+    return Result[Bool, String].err("SelftestFailed")
+  end
+
+  # 3. c_437.nls round-trip
+  cp437_def = builtin_codepage(437)?
+  cp437_nls = compile_codepage_nls(cp437_def)
+  s437 = inspect_codepage_nls(cp437_nls)?
+  if s437.header.codepage != 437
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  raw437 = Array[U8].new()
+  raw437.push(0x82)
+  raw437.push(0xDB)
+  raw437.push(0xE0)
+  u16_437 = convert_bytes_to_utf16(cp437_nls, raw437)?
+  if u16_437[0] != 0x00E9 or u16_437[1] != 0x2588 or u16_437[2] != 0x03B1
+    return Result[Bool, String].err("SelftestFailed")
+  end
+  back437 = convert_utf16_to_bytes(cp437_nls, u16_437)?
+  if !arrays_eq_u8(raw437, back437)
+    return Result[Bool, String].err("SelftestFailed")
+  end
+
+  # 4. normnfd.nls decomposition + canonical ordering
+  norm_nls = compile_norm_nls(db, NormForm.nfd)
+  norm_in = Array[U16].new()
+  norm_in.push(0x00E9)
+  norm_in.push('a'.to_u16)
+  norm_in.push(0x0301)
+  norm_in.push(0x0323)
+  norm_out = normalize_nfd_utf16(norm_nls, norm_in)?
+  expected = Array[U16].new()
+  expected.push('e'.to_u16)
+  expected.push(0x0301)
+  expected.push('a'.to_u16)
+  expected.push(0x0323)
+  expected.push(0x0301)
+  if !arrays_eq_u16(expected, norm_out)
+    return Result[Bool, String].err("SelftestFailed")
+  end
+
+  Result[Bool, String].ok(true)
+end

@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka standalone H Setup INF engine.
+
+import "std/test" as t
+import "std/fs" as fs
+import "std/str" as str
+import "inf_engine"
+
+def load_default_vodka_inf() -> String
+  r1 = fs.read_file("vodka/src/loader/vodka.inf")
+  if r1 != nil
+    return r1
+  end
+  r2 = fs.read_file("vodka.inf")
+  if r2 != nil
+    return r2
+  end
+  ""
+end
+
+def test_decode_add_reg_flags() -> Void
+  t.assert(decode_add_reg_flags(0x00000000) == RegValueType.sz, "sz")
+  t.assert(decode_add_reg_flags(0x00000001) == RegValueType.binary, "binary")
+  t.assert(decode_add_reg_flags(0x00000002) == RegValueType.noclobber, "noclobber")
+  t.assert(decode_add_reg_flags(0x00010000) == RegValueType.multi_sz, "multi_sz")
+  t.assert(decode_add_reg_flags(0x00010001) == RegValueType.dword, "dword")
+  t.assert(decode_add_reg_flags(0x00020000) == RegValueType.expand_sz, "expand_sz")
+end
+
+def test_default_vodka_inf_macros_and_strings() -> Void
+  src = load_default_vodka_inf()
+  t.assert(src.len > 1000, "loaded vodka.inf")
+  doc = parse_inf_document(src)
+
+  ver_opt = doc.find_section("Version")
+  t.assert(ver_opt != nil, "Version section")
+  if ver_opt != nil
+    t.assert(ver_opt.lines.len >= 3, "Version lines >= 3")
+  end
+  pn = doc.get_string("ProductName")
+  t.assert(pn != nil, "ProductName present")
+  if pn != nil
+    t.assert_eq_str(pn, "Vodka Compatibility Runtime", "ProductName")
+  end
+  pr = doc.get_string("Provider")
+  t.assert(pr != nil, "Provider present")
+  if pr != nil
+    t.assert_eq_str(pr, "buntatoes", "Provider")
+  end
+
+  t.assert_eq_str(
+    doc.expand_macros("%11%\\vodka-dbg.exe --auto %ld %ld"),
+    "C:\\windows\\system32\\vodka-dbg.exe --auto %ld %ld",
+    "expand %11%"
+  )
+  t.assert_eq_str(
+    doc.expand_macros("%16425%;%16426%;%16422%;%ProductName%"),
+    "C:\\windows\\syswow64;C:\\Program Files (x86);C:\\Program Files;Vodka Compatibility Runtime",
+    "expand wow64 and ProductName"
+  )
+  t.assert_eq_str(
+    doc.expand_macros("%SystemRoot%\\system32;%USERPROFILE%\\Desktop"),
+    "%SystemRoot%\\system32;%USERPROFILE%\\Desktop",
+    "preserve runtime env"
+  )
+  t.assert_eq_str(
+    doc.expand_macros("100%% %12%\\ndis.sys"),
+    "100% C:\\windows\\system32\\drivers\\ndis.sys",
+    "escaped pct and %12%"
+  )
+end
+
+def test_compile_install_plan_all_arches() -> Void
+  src = load_default_vodka_inf()
+  doc = parse_inf_document(src)
+
+  archs = StaticArray[InfArch, 3].zero()
+  archs[0] = InfArch.ntamd64
+  archs[1] = InfArch.ntx86
+  archs[2] = InfArch.ntarm64
+
+  ai: Usize = 0
+  while ai < 3
+    arch = archs[ai]
+    plan = doc.compile_install_plan(arch)
+    t.assert(plan.add_reg.len >= 150, "add_reg >= 150")
+    t.assert_eq(plan.services.len, 19.to_usize, "19 services")
+    t.assert_eq(plan.register_dlls.len, 16.to_usize, "16 register_dlls")
+
+    expected_vc = "Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"
+    expected_arch = "AMD64"
+    if arch == InfArch.ntx86
+      expected_vc = "Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86"
+      expected_arch = "x86"
+    elsif arch == InfArch.ntarm64
+      expected_vc = "Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64"
+      expected_arch = "ARM64"
+    end
+
+    found_vc = false
+    found_arch_env = false
+    found_protonxr = false
+    found_vulkan_icd = false
+
+    ei: Usize = 0
+    while ei < plan.add_reg.len
+      e = plan.add_reg[ei]
+      if ieql_inf(e.subkey, expected_vc) and ieql_inf(e.value_name, "Installed")
+        t.assert(e.value_type == RegValueType.dword, "vc dword")
+        t.assert_eq(e.dword_data, 1.to_u32, "vc installed 1")
+        found_vc = true
+      end
+      if ieql_inf(e.subkey, "System\\CurrentControlSet\\Control\\Session Manager\\Environment") and ieql_inf(e.value_name, "PROCESSOR_ARCHITECTURE") and e.string_data == expected_arch
+        found_arch_env = true
+      end
+      if ieql_inf(e.subkey, "Software\\Vodka\\ProtonXR") and ieql_inf(e.value_name, "VulkanVersion")
+        t.assert_eq_str(e.string_data, "1.4", "VulkanVersion 1.4")
+        found_protonxr = true
+      end
+      if ieql_inf(e.subkey, "Software\\Khronos\\Vulkan\\Drivers") and e.value_name == "C:\\windows\\system32\\vodka_vulkan_icd.json"
+        found_vulkan_icd = true
+      end
+      ei += 1
+    end
+
+    t.assert(found_vc, "found_vc")
+    t.assert(found_arch_env, "found_arch_env")
+    t.assert(found_protonxr, "found_protonxr")
+    t.assert(found_vulkan_icd, "found_vulkan_icd")
+
+    found_rpcss = false
+    si: Usize = 0
+    while si < plan.services.len
+      svc = plan.services[si]
+      if svc.name == "RpcSs"
+        t.assert_eq_str(svc.service_binary, "C:\\windows\\system32\\rpcss.exe", "rpcss bin")
+        t.assert_eq(svc.service_type, 0x20.to_u32, "rpcss type")
+        t.assert_eq(svc.start_type, 2.to_u32, "rpcss start")
+        found_rpcss = true
+      end
+      si += 1
+    end
+    t.assert(found_rpcss, "found_rpcss")
+
+    found_vk = false
+    ri: Usize = 0
+    while ri < plan.register_dlls.len
+      rd = plan.register_dlls[ri]
+      if rd.filename == "vulkan-1.dll"
+        t.assert_eq_str(rd.dir_path, "C:\\windows\\system32", "vk dir")
+        t.assert_eq(rd.flags, 1.to_u32, "vk flags")
+        found_vk = true
+      end
+      ri += 1
+    end
+    t.assert(found_vk, "found_vk")
+    ai += 1
+  end
+end
+
+def test_emit_reg_file_v5() -> Void
+  src = load_default_vodka_inf()
+  doc = parse_inf_document(src)
+  plan = doc.compile_install_plan(InfArch.ntamd64)
+  reg_text = emit_reg_file(plan)
+
+  t.assert(str.starts_with(reg_text, "Windows Registry Editor Version 5.00\n\n"), "reg header")
+  t.assert(str.contains(reg_text, "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]\n"), "CurrentVersion")
+  t.assert(str.contains(reg_text, "\"ProductName\"=\"Windows 10 Pro\"\n"), "Win10 Pro")
+  t.assert(str.contains(reg_text, "\"CurrentMajorVersionNumber\"=dword:0000000a\n"), "Major 10")
+  t.assert(str.contains(reg_text, "\"CurrentBuildNumber\"=\"19045\"\n"), "Build 19045")
+  t.assert(str.contains(reg_text, "[HKEY_LOCAL_MACHINE\\Software\\Vodka\\ProtonXR]\n"), "ProtonXR")
+  t.assert(str.contains(reg_text, "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\RpcSs]\n"), "RpcSs")
+  t.assert(str.contains(reg_text, "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\MountMgr]\n"), "MountMgr")
+  t.assert(str.contains(reg_text, "[HKEY_CLASSES_ROOT\\.exe]\n@=\"exefile\"\n"), ".exe")
+  t.assert(str.contains(reg_text, "hex(2):"), "expand_sz")
+  t.assert(str.contains(reg_text, "hex(7):"), "multi_sz")
+  t.assert(str.contains(reg_text, "\"InstalledVersion\"=hex:00,00,00,09,00,00,00,00\n"), "binary hex")
+end
+
+def test_del_reg_and_delval() -> Void
+  sample = "[Version]\nSignature=\"$CHICAGO$\"\n\n[DefaultInstall.ntamd64]\nAddReg=TestAdd\nDelReg=TestDel\n\n[TestAdd]\nHKCU,\"Software\\Vodka\\Test\",\"Keep\",0,\"ok\"\nHKCU,\"Software\\Vodka\\Test\",\"RemoveMe\",0x00000004\n\n[TestDel]\nHKCU,\"Software\\Vodka\\ObsoleteKey\"\nHKCU,\"Software\\Vodka\\Test\",\"OldValue\"\n"
+  doc = parse_inf_document(sample)
+  plan = doc.compile_install_plan(InfArch.ntamd64)
+
+  t.assert_eq(plan.add_reg.len, 1.to_usize, "1 add_reg")
+  t.assert_eq(plan.del_reg.len, 3.to_usize, "3 del_reg")
+
+  reg_text = emit_reg_file(plan)
+  t.assert(str.contains(reg_text, "[-HKEY_CURRENT_USER\\Software\\Vodka\\ObsoleteKey]\n"), "del key")
+  t.assert(str.contains(reg_text, "\"RemoveMe\"=-\n"), "delval RemoveMe")
+  t.assert(str.contains(reg_text, "\"OldValue\"=-\n"), "delval OldValue")
+  t.assert(str.contains(reg_text, "\"Keep\"=\"ok\"\n"), "Keep ok")
+end

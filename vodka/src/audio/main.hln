@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# `vodka-audio` native PipeWire + ALSA audio diagnostic and self-test CLI (standalone H).
+# Provides --probe, --list, --selftest, --version, and --help commands.
+# Generates a 440 Hz sine wave purely to remind the speakers that they are still employed.
+
+import "std/env" as env
+import "std/math" as math
+import "ringbuf"
+import "wasapi"
+import "pipewire"
+import "alsa"
+import "unixlib"
+
+extern "C" def c_write_audio(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+
+def write_stderr(s: String) -> Void
+  _ = c_write_audio(2, s.cstr, s.len)
+end
+
+def backend_name(kind: U32) -> String
+  if kind == 1
+    return "pipewire"
+  elsif kind == 2
+    return "alsa"
+  end
+  "software"
+end
+
+def cbuf_to_string(ptr: Ptr[U8], max_len: Usize) -> String
+  n = cstr_len(ptr)
+  if n > max_len
+    n = max_len
+  end
+  bytes = Array[U8].new()
+  i: Usize = 0
+  while i < n
+    bytes.push(ptr[i])
+    i += 1
+  end
+  bytes.as_slice.to_string
+end
+
+def run_selftest() -> Bool
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  client = audio_client_init()
+  defer audio_client_deinit(&client)
+
+  if !audio_client_initialize(&client, AudioShareMode.shared, AudioDataFlow.render, fmt, 200000, true)
+    return false
+  end
+  if !audio_client_start(&client)
+    return false
+  end
+
+  n_frames: U32 = 256
+  raw_opt = audio_client_get_render_buffer(&client, n_frames)
+  if raw_opt == nil
+    return false
+  end
+  samples = bitcast[Ptr[F32]](raw_opt)
+  two_pi = 2.0 * 3.141592653589793
+  f: Usize = 0
+  while f < n_frames.to_usize
+    phase = two_pi * 440.0 * f.to_f64 / 48000.0
+    val = (0.5 * math.sin(phase)).to_f32
+    samples[f * 2] = val
+    samples[f * 2 + 1] = val
+    f += 1
+  end
+
+  if !audio_client_release_render_buffer(&client, n_frames, 0)
+    return false
+  end
+  if audio_client_get_current_padding(&client) != n_frames.to_i32
+    return false
+  end
+
+  drained = StaticArray[F32, 512].zero()
+  got = audio_client_drain_render_f32(&client, &drained[0], 512)
+  if got != n_frames.to_usize
+    return false
+  end
+
+  energy: F64 = 0.0
+  i: Usize = 0
+  while i < 512
+    s = drained[i].to_f64
+    energy = energy + (s * s)
+    i += 1
+  end
+  rms = math.sqrt(energy / 512.0)
+
+  if !audio_client_stop(&client)
+    return false
+  end
+  if !audio_client_reset(&client)
+    return false
+  end
+  rms > 0.2 and rms < 0.5
+end
+
+def cmd_probe() -> I32
+  _ = vodka_audio_init()
+  defer vodka_audio_shutdown()
+
+  kind = vodka_audio_backend_kind()
+  ver_buf = StaticArray[U8, 64].zero()
+  vlen = vodka_audio_backend_version(&ver_buf[0], 64)
+  ver_str = cbuf_to_string(&ver_buf[0], vlen)
+  ep_count = vodka_audio_enum_endpoints(2, nil, 0)
+
+  pw_lib = "no"
+  if pw_is_available()
+    pw_lib = "yes"
+  end
+  pw_daemon = "no"
+  if pw_is_daemon_reachable()
+    pw_daemon = "yes"
+  end
+  alsa_lib = "no"
+  if alsa_is_available()
+    alsa_lib = "yes"
+  end
+
+  puts("vodka-audio: backend=#{backend_name(kind)} version=#{ver_str} pipewire_lib=#{pw_lib} pipewire_daemon=#{pw_daemon} alsa_lib=#{alsa_lib} endpoints=#{ep_count}")
+  0
+end
+
+def cmd_list() -> I32
+  _ = vodka_audio_init()
+  defer vodka_audio_shutdown()
+
+  eps = StaticArray[CEndpointInfo, 16].zero()
+  n = vodka_audio_enum_endpoints(2, &eps[0], 16)
+  i: U32 = 0
+  while i < n
+    idx = i.to_usize
+    id_str = cbuf_to_string(&eps[idx].id[0], 64)
+    name_str = cbuf_to_string(&eps[idx].name[0], 128)
+    flow_str = "render"
+    if eps[idx].flow == 1
+      flow_str = "capture"
+    end
+    def_str = ""
+    if eps[idx].is_default != 0
+      def_str = " [default]"
+    end
+    puts("#{id_str}\t#{flow_str}\t#{eps[idx].sample_rate}Hz #{eps[idx].channels}ch\t#{name_str}#{def_str}")
+    i += 1
+  end
+  0
+end
+
+def cmd_selftest() -> I32
+  _ = vodka_audio_init()
+  defer vodka_audio_shutdown()
+
+  if !run_selftest()
+    write_stderr("vodka-audio: selftest failed\n")
+    return 1
+  end
+
+  kind = vodka_audio_backend_kind()
+  ver_buf = StaticArray[U8, 64].zero()
+  vlen = vodka_audio_backend_version(&ver_buf[0], 64)
+  ver_str = cbuf_to_string(&ver_buf[0], vlen)
+  puts("VODKA_AUDIO_SELFTEST_OK (backend=#{backend_name(kind)} version=#{ver_str})")
+  0
+end
+
+def main() -> I32
+  args = env.args()
+  if args.len <= 1
+    return cmd_probe()
+  end
+
+  arg = args[1]
+  if arg == "--probe"
+    return cmd_probe()
+  elsif arg == "--list"
+    return cmd_list()
+  elsif arg == "--selftest"
+    return cmd_selftest()
+  elsif arg == "--version"
+    puts("vodka-audio 0.11.0 (PipeWire + ALSA native audio engine)")
+    return 0
+  elsif arg == "--help" or arg == "-h"
+    puts("Usage: vodka-audio [--probe | --list | --selftest | --version | --help]")
+    return 0
+  end
+
+  write_stderr("vodka-audio: unknown option (use --help)\n")
+  1
+end

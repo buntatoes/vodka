@@ -1,0 +1,894 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding Native H CPUID feature/XSTATE evaluation, Linux sysfs cpulist & cache
+# parsers, physical-core/package/NUMA/LLC topology aggregation, and Win32
+# SYSTEM_LOGICAL_PROCESSOR_INFORMATION[_EX] / SYSTEM_CPU_SET_INFORMATION serializer.
+
+const max_cpus: Usize = 64
+const max_cores: Usize = 64
+const max_caches: Usize = 256
+const max_packages: Usize = 8
+const max_numa_nodes: Usize = 8
+
+const ltp_pc_smt: U8 = 1
+
+const rel_processor_core: U32 = 0
+const rel_numa_node: U32 = 1
+const rel_cache: U32 = 2
+const rel_processor_package: U32 = 3
+const rel_group: U32 = 4
+const rel_all: U32 = 0xFFFF
+
+const cache_unified: U32 = 0
+const cache_instruction: U32 = 1
+const cache_data: U32 = 2
+const cache_trace: U32 = 3
+
+const xstate_mask_fp: U64 = 0x01
+const xstate_mask_sse: U64 = 0x02
+const xstate_mask_avx: U64 = 0x04
+const xstate_mask_avx512: U64 = 0xE0
+
+const cpu_set_id_base: U32 = 0x100
+
+@[repr(C)]
+struct CpuSig
+  level: U16
+  revision: U16
+  family: U16
+  model: U16
+  stepping: U8
+  pad0: U8
+  pad1: U16
+end
+
+@[repr(C)]
+struct HLogicalCpu
+  thread_siblings_mask: U64
+  core_id: U16
+  package_id: U16
+  cluster_id: U16
+  id: U8
+  numa_node: U8
+  efficiency_class: U8
+  scheduling_class: U8
+  llc_index: U8
+  core_index: U8
+  online: Bool
+  pad0: U8
+  pad1: U16
+end
+
+@[repr(C)]
+struct HCoreEntry
+  mask: U64
+  package_id: U16
+  flags: U8
+  efficiency_class: U8
+  pad0: U32
+end
+
+@[repr(C)]
+struct HCacheEntry
+  shared_mask: U64
+  cache_type: U32
+  size_bytes: U32
+  line_size: U16
+  level: U8
+  associativity: U8
+  pad0: U32
+end
+
+@[repr(C)]
+struct HPackageEntry
+  mask: U64
+  package_id: U16
+  pad0: U16
+  pad1: U32
+end
+
+@[repr(C)]
+struct HNumaNodeEntry
+  mask: U64
+  node_id: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct HTopology
+  cpus: StaticArray[HLogicalCpu, 64]
+  cores: StaticArray[HCoreEntry, 64]
+  caches: StaticArray[HCacheEntry, 256]
+  packages: StaticArray[HPackageEntry, 8]
+  numa_nodes: StaticArray[HNumaNodeEntry, 8]
+  all_online_mask: U64
+  logical_count: U32
+  core_count: U32
+  cache_count: U32
+  package_count: U32
+  numa_count: U32
+  is_hybrid: Bool
+  pad0: U8
+  pad1: U16
+end
+
+@[nogc]
+def popcount_u64(v: U64) -> U32
+  x: U64 = v
+  cnt: U32 = 0
+  while x != 0
+    x = x & (x - 1)
+    cnt += 1
+  end
+  cnt
+end
+
+@[nogc]
+def zero_bytes(dst: Ptr[U8], off: Usize, count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    dst[off + i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def put_u16_le(dst: Ptr[U8], off: Usize, v: U16) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u32_le(dst: Ptr[U8], off: Usize, v: U32) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+  dst[off + 2] = ((v >> 16) & 0xFF).to_u8
+  dst[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u64_le(dst: Ptr[U8], off: Usize, v: U64) -> Void
+  put_u32_le(dst, off, (v & 0xFFFFFFFF).to_u32)
+  put_u32_le(dst, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def cpu_parse_signature(eax: U32) -> CpuSig
+  stepping: U8 = (eax & 0xF).to_u8
+  base_model: U16 = ((eax >> 4) & 0xF).to_u16
+  base_family: U16 = ((eax >> 8) & 0xF).to_u16
+  ext_model: U16 = ((eax >> 16) & 0xF).to_u16
+  ext_family: U16 = ((eax >> 20) & 0xFF).to_u16
+  family: U16 = base_family
+  if base_family == 0xF
+    family = base_family + ext_family
+  end
+  model: U16 = base_model
+  if base_family == 6 or base_family == 0xF
+    model = (ext_model << 4) | base_model
+  end
+  level: U16 = 6
+  if family != 0
+    level = family
+  end
+  rev: U16 = (model << 8) | stepping.to_u16
+  CpuSig.new(level, rev, level, model, stepping, 0.to_u8, 0.to_u16)
+end
+
+@[nogc]
+def cpu_has_osxsave(leaf1_ecx: U32) -> Bool
+  (leaf1_ecx & 0x08000000) != 0
+end
+
+@[nogc]
+def cpu_has_avx_os(leaf1_ecx: U32, xcr0: U64) -> Bool
+  cpu_has_osxsave(leaf1_ecx) and ((xcr0 & 0x6) == 0x6)
+end
+
+@[nogc]
+def cpu_has_avx512_os(leaf1_ecx: U32, xcr0: U64) -> Bool
+  cpu_has_osxsave(leaf1_ecx) and ((xcr0 & 0xE6) == 0xE6)
+end
+
+@[nogc]
+def cpu_eval_feature(
+  leaf1_ecx: U32,
+  leaf1_edx: U32,
+  leaf7_ebx: U32,
+  ext1_edx: U32,
+  xcr0: U64,
+  feature: U32
+) -> I32
+  if feature == 6
+    if (leaf1_edx & 0x02000000) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 8
+    if (leaf1_edx & 0x00000010) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 10
+    if (leaf1_edx & 0x04000000) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 12
+    return 1
+  elsif feature == 13
+    if (leaf1_ecx & 0x00000001) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 14
+    if (leaf1_ecx & 0x00002000) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 17
+    if cpu_has_osxsave(leaf1_ecx)
+      return 1
+    end
+    return 0
+  elsif feature == 23
+    return 1
+  elsif feature == 32
+    if (ext1_edx & 0x08000000) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 36
+    if (leaf1_ecx & 0x00000200) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 37
+    if (leaf1_ecx & 0x00080000) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 38
+    if (leaf1_ecx & 0x00100000) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 39
+    if (leaf1_ecx & 0x10000000) != 0 and cpu_has_avx_os(leaf1_ecx, xcr0)
+      return 1
+    end
+    return 0
+  elsif feature == 40
+    if (leaf7_ebx & 0x00000020) != 0 and cpu_has_avx_os(leaf1_ecx, xcr0)
+      return 1
+    end
+    return 0
+  elsif feature == 41
+    if (leaf7_ebx & 0x00010000) != 0 and cpu_has_avx512_os(leaf1_ecx, xcr0)
+      return 1
+    end
+    return 0
+  end
+  0
+end
+
+@[nogc]
+def cpu_enabled_xstate(leaf1_ecx: U32, leaf1_edx: U32, leaf7_ebx: U32, xcr0: U64) -> U64
+  if cpu_has_osxsave(leaf1_ecx) and xcr0 != 0
+    mask: U64 = xcr0 & (xstate_mask_fp | xstate_mask_sse)
+    if cpu_has_avx_os(leaf1_ecx, xcr0) and (leaf1_ecx & 0x10000000) != 0
+      mask = mask | xstate_mask_avx
+    end
+    if cpu_has_avx512_os(leaf1_ecx, xcr0) and (leaf7_ebx & 0x00010000) != 0
+      mask = mask | xstate_mask_avx512
+    end
+    return mask
+  end
+  base_mask: U64 = 0
+  if (leaf1_edx & 0x00000001) != 0
+    base_mask = base_mask | xstate_mask_fp
+  end
+  if (leaf1_edx & 0x02000000) != 0
+    base_mask = base_mask | xstate_mask_sse
+  end
+  base_mask
+end
+
+@[nogc]
+def is_ws_byte(b: U8) -> Bool
+  b == 32 or b == 9 or b == 13 or b == 10
+end
+
+@[nogc]
+def parse_u64_dec_range(ptr: Ptr[U8], start: Usize, stop: Usize, ok_out: Ptr[Bool]) -> U64
+  if start >= stop
+    ok_out.* = false
+    return 0
+  end
+  acc: U64 = 0
+  i: Usize = start
+  while i < stop
+    b: U8 = ptr[i]
+    if b < 48 or b > 57
+      ok_out.* = false
+      return 0
+    end
+    d: U64 = (b - 48).to_u64
+    if acc > (18446744073709551615 - d) / 10
+      ok_out.* = false
+      return 0
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  ok_out.* = true
+  acc
+end
+
+# Parses Linux sysfs cpulist text (e.g. "0-7,16-23\n") into a 64-bit CPU mask.
+@[nogc]
+def cpu_parse_list(ptr: Ptr[U8]?, len: Usize) -> U64
+  if ptr == nil or len == 0
+    return 0
+  end
+  p: Ptr[U8] = ptr
+  mask: U64 = 0
+  one: U64 = 1
+  pos: Usize = 0
+  while pos < len
+    seg_start: Usize = pos
+    while pos < len and p[pos] != 44
+      pos += 1
+    end
+    seg_end: Usize = pos
+    if pos < len and p[pos] == 44
+      pos += 1
+    end
+    while seg_start < seg_end and is_ws_byte(p[seg_start])
+      seg_start += 1
+    end
+    while seg_end > seg_start and is_ws_byte(p[seg_end - 1])
+      seg_end -= 1
+    end
+    if seg_start >= seg_end
+      next
+    end
+    dash: I64 = -1
+    k: Usize = seg_start
+    while k < seg_end
+      if p[k] == 45
+        dash = k.to_i64
+        break
+      end
+      k += 1
+    end
+    ok_a = false
+    if dash >= 0
+      ok_b = false
+      s_val = parse_u64_dec_range(p, seg_start, dash.to_usize, &ok_a)
+      e_val = parse_u64_dec_range(p, dash.to_usize + 1, seg_end, &ok_b)
+      if ok_a and ok_b and s_val <= e_val
+        cpu: U64 = s_val
+        while cpu <= e_val and cpu < max_cpus.to_u64
+          mask = mask | (one << cpu)
+          cpu += 1
+        end
+      end
+    else
+      c_val = parse_u64_dec_range(p, seg_start, seg_end, &ok_a)
+      if ok_a and c_val < max_cpus.to_u64
+        mask = mask | (one << c_val)
+      end
+    end
+  end
+  mask
+end
+
+# Parses Linux sysfs cache size strings ("32K", "98304K", "32M", "1G") into bytes (saturated to U32::MAX).
+@[nogc]
+def cpu_parse_cache_size(ptr: Ptr[U8]?, len: Usize) -> U32
+  if ptr == nil or len == 0
+    return 0
+  end
+  p: Ptr[U8] = ptr
+  s: Usize = 0
+  e: Usize = len
+  while s < e and is_ws_byte(p[s])
+    s += 1
+  end
+  while e > s and is_ws_byte(p[e - 1])
+    e -= 1
+  end
+  if s >= e
+    return 0
+  end
+  last: U8 = p[e - 1]
+  mult: U64 = 1
+  if last == 75 or last == 107
+    mult = 1024
+    e -= 1
+  elsif last == 77 or last == 109
+    mult = 1048576
+    e -= 1
+  elsif last == 71 or last == 103
+    mult = 1073741824
+    e -= 1
+  end
+  ok = false
+  val = parse_u64_dec_range(p, s, e, &ok)
+  if !ok
+    return 0
+  end
+  max32: U64 = 0xFFFFFFFF
+  if val > max32 / mult
+    return 0xFFFFFFFF
+  end
+  (val * mult).to_u32
+end
+
+@[nogc]
+def to_lower_ascii(b: U8) -> U8
+  if b >= 65 and b <= 90
+    return b + 32
+  end
+  b
+end
+
+@[nogc]
+def eq_ci_lit(ptr: Ptr[U8], start: Usize, stop: Usize, lit: String) -> Bool
+  if stop - start != lit.len
+    return false
+  end
+  i: Usize = 0
+  while i < lit.len
+    if to_lower_ascii(ptr[start + i]) != to_lower_ascii(lit[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Parses Linux sysfs cache type ("Unified", "Instruction", "Data", "Trace").
+@[nogc]
+def cpu_parse_cache_type(ptr: Ptr[U8]?, len: Usize) -> U32
+  if ptr == nil or len == 0
+    return cache_unified
+  end
+  p: Ptr[U8] = ptr
+  s: Usize = 0
+  e: Usize = len
+  while s < e and is_ws_byte(p[s])
+    s += 1
+  end
+  while e > s and is_ws_byte(p[e - 1])
+    e -= 1
+  end
+  if eq_ci_lit(p, s, e, "unified")
+    return cache_unified
+  elsif eq_ci_lit(p, s, e, "instruction")
+    return cache_instruction
+  elsif eq_ci_lit(p, s, e, "data")
+    return cache_data
+  elsif eq_ci_lit(p, s, e, "trace")
+    return cache_trace
+  end
+  cache_unified
+end
+
+@[nogc]
+def cpu_add_unique_cache(
+  topo: Ptr[HTopology],
+  level: U8,
+  cache_type: U32,
+  assoc: U8,
+  line_size: U16,
+  size_bytes: U32,
+  shared_mask: U64
+) -> Void
+  if shared_mask == 0 or size_bytes == 0
+    return
+  end
+  cnt: Usize = topo.cache_count.to_usize
+  i: Usize = 0
+  while i < cnt
+    if topo.caches[i].level == level and topo.caches[i].cache_type == cache_type and topo.caches[i].shared_mask == shared_mask
+      return
+    end
+    i += 1
+  end
+  if cnt < max_caches
+    topo.caches[cnt] = HCacheEntry.new(shared_mask, cache_type, size_bytes, line_size, level, assoc, 0)
+    topo.cache_count = (cnt + 1).to_u32
+  end
+end
+
+# Aggregates physical cores, packages, NUMA nodes, and LastLevelCacheIndex after sysfs CPU/cache parsing.
+@[nogc]
+def cpu_finalize_topology(topo: Ptr[HTopology]) -> Void
+  one: U64 = 1
+  lcnt: Usize = topo.logical_count.to_usize
+  i: Usize = 0
+  while i < lcnt
+    bit: U64 = one << topo.cpus[i].id.to_u64
+    sib: U64 = (topo.cpus[i].thread_siblings_mask & topo.all_online_mask) | bit
+    topo.cpus[i].thread_siblings_mask = sib
+
+    # Deduplicate physical cores by sibling mask
+    found_core: I64 = -1
+    ci: Usize = 0
+    ccnt: Usize = topo.core_count.to_usize
+    while ci < ccnt
+      if topo.cores[ci].mask == sib
+        found_core = ci.to_i64
+        break
+      end
+      ci += 1
+    end
+    if found_core >= 0
+      topo.cpus[i].core_index = found_core.to_u8
+    elsif ccnt < max_cores
+      fl: U8 = 0
+      if popcount_u64(sib) > 1
+        fl = ltp_pc_smt
+      end
+      topo.cores[ccnt] = HCoreEntry.new(sib, topo.cpus[i].package_id, fl, topo.cpus[i].efficiency_class, 0)
+      topo.core_count = (ccnt + 1).to_u32
+      topo.cpus[i].core_index = ccnt.to_u8
+    end
+
+    # Aggregate packages
+    pkg_found = false
+    pi: Usize = 0
+    pcnt: Usize = topo.package_count.to_usize
+    while pi < pcnt
+      if topo.packages[pi].package_id == topo.cpus[i].package_id
+        topo.packages[pi].mask = topo.packages[pi].mask | bit
+        pkg_found = true
+        break
+      end
+      pi += 1
+    end
+    if !pkg_found and pcnt < max_packages
+      topo.packages[pcnt] = HPackageEntry.new(bit, topo.cpus[i].package_id, 0.to_u16, 0)
+      topo.package_count = (pcnt + 1).to_u32
+    end
+
+    # Aggregate NUMA nodes
+    numa_found = false
+    ni: Usize = 0
+    ncnt: Usize = topo.numa_count.to_usize
+    nid: U32 = topo.cpus[i].numa_node.to_u32
+    while ni < ncnt
+      if topo.numa_nodes[ni].node_id == nid
+        topo.numa_nodes[ni].mask = topo.numa_nodes[ni].mask | bit
+        numa_found = true
+        break
+      end
+      ni += 1
+    end
+    if !numa_found and ncnt < max_numa_nodes
+      topo.numa_nodes[ncnt] = HNumaNodeEntry.new(bit, nid, 0)
+      topo.numa_count = (ncnt + 1).to_u32
+    end
+    i += 1
+  end
+
+  # Clamp cache masks to online CPUs and assign LastLevelCacheIndex per logical CPU
+  max_lvl: U8 = 0
+  kcnt: Usize = topo.cache_count.to_usize
+  ki: Usize = 0
+  while ki < kcnt
+    cm: U64 = topo.caches[ki].shared_mask & topo.all_online_mask
+    topo.caches[ki].shared_mask = cm
+    if cm != 0 and topo.caches[ki].level > max_lvl
+      max_lvl = topo.caches[ki].level
+    end
+    ki += 1
+  end
+
+  if max_lvl > 0
+    llc_masks = StaticArray[U64, 64].zero()
+    llc_count: Usize = 0
+    ki = 0
+    while ki < kcnt
+      if topo.caches[ki].level == max_lvl and topo.caches[ki].shared_mask != 0
+        cm2: U64 = topo.caches[ki].shared_mask
+        dup = false
+        li: Usize = 0
+        while li < llc_count
+          if llc_masks[li] == cm2
+            dup = true
+            break
+          end
+          li += 1
+        end
+        if !dup and llc_count < max_cpus
+          llc_masks[llc_count] = cm2
+          llc_count += 1
+        end
+      end
+      ki += 1
+    end
+    i = 0
+    while i < lcnt
+      bit2: U64 = one << topo.cpus[i].id.to_u64
+      li2: Usize = 0
+      while li2 < llc_count
+        if (llc_masks[li2] & bit2) != 0
+          topo.cpus[i].llc_index = li2.to_u8
+          break
+        end
+        li2 += 1
+      end
+      i += 1
+    end
+  else
+    cpu_add_unique_cache(topo, 1.to_u8, cache_data, 8.to_u8, 64.to_u16, 32768, topo.all_online_mask)
+  end
+end
+
+@[nogc]
+def cpu_build_fallback_topology(topo: Ptr[HTopology], cpu_count_raw: U32) -> Void
+  zero_bytes(bitcast[Ptr[U8]](topo), 0, sizeof[HTopology]())
+  n: U32 = cpu_count_raw
+  if n < 1
+    n = 1
+  elsif n > 64
+    n = 64
+  end
+  topo.logical_count = n
+  topo.core_count = n
+  one: U64 = 1
+  if n >= 64
+    z64: U64 = 0
+    topo.all_online_mask = ~z64
+  else
+    topo.all_online_mask = (one << n.to_u64) - 1
+  end
+  i: Usize = 0
+  while i < n.to_usize
+    bit: U64 = one << i.to_u64
+    topo.cpus[i] = HLogicalCpu.new(bit, i.to_u16, 0.to_u16, 0.to_u16, i.to_u8, 0.to_u8, 0.to_u8, 128.to_u8, 0.to_u8, i.to_u8, true, 0.to_u8, 0.to_u16)
+    topo.cores[i] = HCoreEntry.new(bit, 0.to_u16, 0.to_u8, 0.to_u8, 0)
+    i += 1
+  end
+  topo.packages[0] = HPackageEntry.new(topo.all_online_mask, 0.to_u16, 0.to_u16, 0)
+  topo.package_count = 1
+  topo.numa_nodes[0] = HNumaNodeEntry.new(topo.all_online_mask, 0, 0)
+  topo.numa_count = 1
+  topo.caches[0] = HCacheEntry.new(topo.all_online_mask, cache_data, 32768, 64.to_u16, 1.to_u8, 8.to_u8, 0)
+  topo.cache_count = 1
+end
+
+# Serializes Win32 SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records into `buf`.
+# Returns 0 on success, 1 on insufficient buffer. Always updates `ret_len.*` to required bytes.
+@[nogc]
+def cpu_write_logical_info_ex(topo: Ptr[HTopology], rel_type: U32, buf: Ptr[U8]?, ret_len: Ptr[U32]) -> I32
+  needed: U32 = 0
+  if rel_type == rel_processor_core or rel_type == rel_all
+    needed += topo.core_count * 48
+  end
+  if rel_type == rel_numa_node or rel_type == rel_all
+    needed += topo.numa_count * 48
+  end
+  if rel_type == rel_cache or rel_type == rel_all
+    needed += topo.cache_count * 56
+  end
+  if rel_type == rel_processor_package or rel_type == rel_all
+    needed += topo.package_count * 48
+  end
+  if rel_type == rel_group or rel_type == rel_all
+    needed += 80
+  end
+
+  avail: U32 = ret_len.*
+  ret_len.* = needed
+  if buf == nil or avail < needed
+    return 1
+  end
+
+  dst: Ptr[U8] = buf
+  off: Usize = 0
+
+  if rel_type == rel_processor_core or rel_type == rel_all
+    ci: Usize = 0
+    while ci < topo.core_count.to_usize
+      zero_bytes(dst, off, 48)
+      put_u32_le(dst, off + 0, rel_processor_core)
+      put_u32_le(dst, off + 4, 48)
+      dst[off + 8] = topo.cores[ci].flags
+      dst[off + 9] = topo.cores[ci].efficiency_class
+      put_u16_le(dst, off + 30, 1.to_u16)
+      put_u64_le(dst, off + 32, topo.cores[ci].mask)
+      off += 48
+      ci += 1
+    end
+  end
+
+  if rel_type == rel_numa_node or rel_type == rel_all
+    ni: Usize = 0
+    while ni < topo.numa_count.to_usize
+      zero_bytes(dst, off, 48)
+      put_u32_le(dst, off + 0, rel_numa_node)
+      put_u32_le(dst, off + 4, 48)
+      put_u32_le(dst, off + 8, topo.numa_nodes[ni].node_id)
+      put_u16_le(dst, off + 30, 1.to_u16)
+      put_u64_le(dst, off + 32, topo.numa_nodes[ni].mask)
+      off += 48
+      ni += 1
+    end
+  end
+
+  if rel_type == rel_cache or rel_type == rel_all
+    ki: Usize = 0
+    while ki < topo.cache_count.to_usize
+      zero_bytes(dst, off, 56)
+      put_u32_le(dst, off + 0, rel_cache)
+      put_u32_le(dst, off + 4, 56)
+      dst[off + 8] = topo.caches[ki].level
+      dst[off + 9] = topo.caches[ki].associativity
+      put_u16_le(dst, off + 10, topo.caches[ki].line_size)
+      put_u32_le(dst, off + 12, topo.caches[ki].size_bytes)
+      put_u32_le(dst, off + 16, topo.caches[ki].cache_type)
+      put_u16_le(dst, off + 38, 1.to_u16)
+      put_u64_le(dst, off + 40, topo.caches[ki].shared_mask)
+      off += 56
+      ki += 1
+    end
+  end
+
+  if rel_type == rel_processor_package or rel_type == rel_all
+    pi: Usize = 0
+    while pi < topo.package_count.to_usize
+      zero_bytes(dst, off, 48)
+      put_u32_le(dst, off + 0, rel_processor_package)
+      put_u32_le(dst, off + 4, 48)
+      put_u16_le(dst, off + 30, 1.to_u16)
+      put_u64_le(dst, off + 32, topo.packages[pi].mask)
+      off += 48
+      pi += 1
+    end
+  end
+
+  if rel_type == rel_group or rel_type == rel_all
+    ncpu: U8 = topo.logical_count.to_u8
+    if topo.logical_count > 64
+      ncpu = 64
+    end
+    zero_bytes(dst, off, 80)
+    put_u32_le(dst, off + 0, rel_group)
+    put_u32_le(dst, off + 4, 80)
+    put_u16_le(dst, off + 8, 1.to_u16)
+    put_u16_le(dst, off + 10, 1.to_u16)
+    dst[off + 32] = ncpu
+    dst[off + 33] = ncpu
+    put_u64_le(dst, off + 72, topo.all_online_mask)
+  end
+
+  0
+end
+
+# Serializes legacy Win32 SYSTEM_LOGICAL_PROCESSOR_INFORMATION (32-byte records).
+@[nogc]
+def cpu_write_logical_info(topo: Ptr[HTopology], buf: Ptr[U8]?, ret_len: Ptr[U32]) -> I32
+  total_entries: U32 = topo.core_count + topo.numa_count + topo.cache_count + topo.package_count
+  needed: U32 = total_entries * 32
+  avail: U32 = ret_len.*
+  ret_len.* = needed
+  if buf == nil or avail < needed
+    return 1
+  end
+
+  dst: Ptr[U8] = buf
+  off: Usize = 0
+
+  ci: Usize = 0
+  while ci < topo.core_count.to_usize
+    zero_bytes(dst, off, 32)
+    put_u64_le(dst, off + 0, topo.cores[ci].mask)
+    put_u32_le(dst, off + 8, rel_processor_core)
+    dst[off + 16] = topo.cores[ci].flags
+    off += 32
+    ci += 1
+  end
+
+  ni: Usize = 0
+  while ni < topo.numa_count.to_usize
+    zero_bytes(dst, off, 32)
+    put_u64_le(dst, off + 0, topo.numa_nodes[ni].mask)
+    put_u32_le(dst, off + 8, rel_numa_node)
+    put_u32_le(dst, off + 16, topo.numa_nodes[ni].node_id)
+    off += 32
+    ni += 1
+  end
+
+  ki: Usize = 0
+  while ki < topo.cache_count.to_usize
+    zero_bytes(dst, off, 32)
+    put_u64_le(dst, off + 0, topo.caches[ki].shared_mask)
+    put_u32_le(dst, off + 8, rel_cache)
+    dst[off + 16] = topo.caches[ki].level
+    dst[off + 17] = topo.caches[ki].associativity
+    put_u16_le(dst, off + 18, topo.caches[ki].line_size)
+    put_u32_le(dst, off + 20, topo.caches[ki].size_bytes)
+    put_u32_le(dst, off + 24, topo.caches[ki].cache_type)
+    off += 32
+    ki += 1
+  end
+
+  pi: Usize = 0
+  while pi < topo.package_count.to_usize
+    zero_bytes(dst, off, 32)
+    put_u64_le(dst, off + 0, topo.packages[pi].mask)
+    put_u32_le(dst, off + 8, rel_processor_package)
+    off += 32
+    pi += 1
+  end
+
+  0
+end
+
+# Serializes Win32 SYSTEM_CPU_SET_INFORMATION (32-byte records).
+@[nogc]
+def cpu_write_cpuset_info(topo: Ptr[HTopology], buf: Ptr[U8]?, buf_len: U32, ret_len: Ptr[U32]) -> I32
+  needed: U32 = topo.logical_count * 32
+  ret_len.* = needed
+  if buf == nil or buf_len < needed
+    return 1
+  end
+
+  dst: Ptr[U8] = buf
+  off: Usize = 0
+  i: Usize = 0
+  while i < topo.logical_count.to_usize
+    zero_bytes(dst, off, 32)
+    put_u32_le(dst, off + 0, 32)
+    put_u32_le(dst, off + 4, 0)
+    put_u32_le(dst, off + 8, cpu_set_id_base + topo.cpus[i].id.to_u32)
+    put_u16_le(dst, off + 12, 0.to_u16)
+    dst[off + 14] = topo.cpus[i].id
+    dst[off + 15] = topo.cpus[i].core_index
+    dst[off + 16] = topo.cpus[i].llc_index
+    dst[off + 17] = topo.cpus[i].numa_node
+    dst[off + 18] = topo.cpus[i].efficiency_class
+    dst[off + 19] = 0
+    dst[off + 20] = topo.cpus[i].scheduling_class
+    off += 32
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def cpu_set_ids_to_mask(topo: Ptr[HTopology], ids: Ptr[U32]?, count: Usize, out_mask: Ptr[U64]) -> Bool
+  if ids == nil or count == 0
+    out_mask.* = topo.all_online_mask
+    return true
+  end
+  id_ptr: Ptr[U32] = ids
+  one: U64 = 1
+  mask: U64 = 0
+  i: Usize = 0
+  while i < count
+    req_id: U32 = id_ptr[i]
+    matched = false
+    j: Usize = 0
+    while j < topo.logical_count.to_usize
+      cid: U32 = topo.cpus[j].id.to_u32
+      if req_id == cpu_set_id_base + cid or req_id == cid
+        mask = mask | (one << cid.to_u64)
+        matched = true
+        break
+      end
+      j += 1
+    end
+    if !matched
+      return false
+    end
+    i += 1
+  end
+  out_mask.* = mask
+  true
+end

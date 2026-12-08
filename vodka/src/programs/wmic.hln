@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 wmic.exe (WMI Command-Line Interface) (H).
+
+import "win_rt"
+
+@[repr(C)]
+struct DxgiAdapterDesc1
+  description: StaticArray[U16, 128]
+  vendor_id: U32
+  device_id: U32
+  sub_sys_id: U32
+  revision: U32
+  dedicated_video_memory: Usize
+  dedicated_system_memory: Usize
+  shared_system_memory: Usize
+  adapter_luid_low: U32
+  adapter_luid_high: I32
+  flags: U32
+end
+
+@[repr(C)]
+struct ComObj
+  lp_vtbl: Ptr[Ptr[U8]]
+end
+
+@[repr(U32)]
+enum OutputFmt
+  table = 0
+  list = 1
+  csv = 2
+end
+
+struct Kv
+  k: ByteView
+  v: ByteView
+end
+
+struct GpuInfo
+  name: ByteView
+  vram: ByteView
+end
+
+@[nogc]
+def fmt_u64_buf(buf: Ptr[U8], v_in: U64) -> ByteView
+  v = v_in
+  i: Usize = 32
+  if v == 0
+    i -= 1
+    buf[i] = 48
+    return ByteView.new(&buf[i], 32 - i)
+  end
+  while v > 0
+    i -= 1
+    buf[i] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  ByteView.new(&buf[i], 32 - i)
+end
+
+@[nogc]
+def emit_rows(stdout: Usize, host: ByteView, fmt: OutputFmt, kvs: Ptr[Kv], kv_count: Usize, has_filter: Bool, fcsv: ByteView) -> Void
+  selected = StaticArray[Kv, 16].zero()
+  nsel: Usize = 0
+
+  idx: Usize = 0
+  while idx < kv_count
+    kv = kvs[idx]
+    keep = true
+    if has_filter
+      matched = false
+      start: Usize = 0
+      while start <= fcsv.len
+        end_i = start
+        while end_i < fcsv.len and fcsv.ptr[end_i] != 44
+          end_i += 1
+        end
+        part = bv_sub(fcsv, start, end_i)
+        if part.len > 0 and eql_ignore_case(part, kv.k)
+          matched = true
+          break
+        end
+        if end_i >= fcsv.len
+          break
+        end
+        start = end_i + 1
+      end
+      keep = matched
+    end
+    if keep and nsel < 16
+      selected[nsel] = kv
+      nsel += 1
+    end
+    idx += 1
+  end
+
+  if nsel == 0
+    idx = 0
+    while idx < kv_count and nsel < 16
+      selected[nsel] = kvs[idx]
+      nsel += 1
+      idx += 1
+    end
+  end
+
+  match fmt
+  when .list
+    i: Usize = 0
+    while i < nsel
+      write_handle(stdout, selected[i].k)
+      write_handle_raw(stdout, "=", 1)
+      write_handle(stdout, selected[i].v)
+      write_handle_raw(stdout, "\r\n", 2)
+      i += 1
+    end
+  when .csv
+    write_handle_raw(stdout, "Node", 4)
+    i: Usize = 0
+    while i < nsel
+      write_handle_raw(stdout, ",", 1)
+      write_handle(stdout, selected[i].k)
+      i += 1
+    end
+    write_handle_raw(stdout, "\r\n", 2)
+    write_handle(stdout, host)
+    i = 0
+    while i < nsel
+      write_handle_raw(stdout, ",", 1)
+      write_handle(stdout, selected[i].v)
+      i += 1
+    end
+    write_handle_raw(stdout, "\r\n", 2)
+  when .table
+    i: Usize = 0
+    while i < nsel
+      if i > 0
+        write_handle_raw(stdout, "  ", 2)
+      end
+      write_handle(stdout, selected[i].k)
+      i += 1
+    end
+    write_handle_raw(stdout, "\r\n", 2)
+    i = 0
+    while i < nsel
+      if i > 0
+        write_handle_raw(stdout, "  ", 2)
+      end
+      write_handle(stdout, selected[i].v)
+      i += 1
+    end
+    write_handle_raw(stdout, "\r\n", 2)
+  end
+end
+
+@[nogc]
+def query_gpu(name_buf: Ptr[U8], vram_buf: Ptr[U8]) -> GpuInfo
+  def_name = bv_cstr("Vodka Display Adapter")
+  k: Usize = 0
+  while k < def_name.len
+    name_buf[k] = def_name.ptr[k]
+    k += 1
+  end
+  name_len = def_name.len
+  vram_bytes: U64 = 2147483648
+
+  h_dxgi = k32_load_library_a("dxgi.dll")
+  if h_dxgi != 0
+    pfn = k32_get_proc_address(h_dxgi, "CreateDXGIFactory1")
+    if pfn != nil
+      fn_fac = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32](pfn)
+      fac_ptr: Ptr[U8]? = nil
+      if fn_fac(nil, &fac_ptr) == 0 and fac_ptr != nil
+        fac = bitcast[Ptr[ComObj]](fac_ptr)
+        fvtbl = fac.lp_vtbl
+        fn_enum = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[Ptr[U8]?]) -> I32](fvtbl[12])
+        adp_ptr: Ptr[U8]? = nil
+        if fn_enum(fac_ptr, 0, &adp_ptr) == 0 and adp_ptr != nil
+          adp = bitcast[Ptr[ComObj]](adp_ptr)
+          avtbl = adp.lp_vtbl
+          fn_desc = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[DxgiAdapterDesc1]) -> I32](avtbl[10])
+          desc = DxgiAdapterDesc1.zero()
+          if fn_desc(adp_ptr, &desc) == 0
+            n: Usize = 0
+            while n < 127 and desc.description[n] != 0
+              ch = desc.description[n]
+              if ch < 128
+                name_buf[n] = ch.to_u8
+              else
+                name_buf[n] = 63
+              end
+              n += 1
+            end
+            if n > 0
+              name_len = n
+            end
+            vram_bytes = desc.dedicated_video_memory.to_u64
+          end
+        end
+      end
+    end
+  end
+  GpuInfo.new(ByteView.new(name_buf, name_len), fmt_u64_buf(vram_buf, vram_bytes))
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  stdout = k32_get_std_handle(c_std_output_handle())
+  it = arg_iter_init()
+
+  host_buf = StaticArray[U8, 256].zero()
+  host_len: U32 = 255
+  if k32_get_computer_name_a(&host_buf[0], &host_len) == 0
+    host_buf[0] = 86
+    host_buf[1] = 79
+    host_buf[2] = 68
+    host_buf[3] = 75
+    host_buf[4] = 65
+    host_len = 5
+  end
+  host = ByteView.new(&host_buf[0], host_len.to_usize)
+
+  cpu_buf = StaticArray[U8, 64].zero()
+  cpu_len = k32_get_environment_variable_a("NUMBER_OF_PROCESSORS", &cpu_buf[0], 63)
+  if cpu_len == 0
+    cpu_buf[0] = 56
+    cpu_len = 1
+  end
+  cpus = ByteView.new(&cpu_buf[0], cpu_len.to_usize)
+
+  tokens = StaticArray[ByteView, 16].zero()
+  ntok: Usize = 0
+  fmt = OutputFmt.table
+
+  while true
+    tok = arg_iter_next(&it)
+    if tok == nil
+      break
+    end
+    if starts_with_icase_cstr(tok, "/format:")
+      fval = bv_sub(tok, 8, tok.len)
+      if eql_icase_cstr(fval, "list")
+        fmt = OutputFmt.list
+      elsif eql_icase_cstr(fval, "csv")
+        fmt = OutputFmt.csv
+      else
+        fmt = OutputFmt.table
+      end
+    elsif ntok < 16
+      tokens[ntok] = tok
+      ntok += 1
+    end
+  end
+
+  if ntok == 0 or eql_icase_cstr(tokens[0], "/?")
+    write_handle(stdout, bv_cstr("Usage: wmic <os|cpu|computersystem|bios|logicaldisk|process|qfe|path Win32_VideoController> [get <props> | list] [/format:list|csv|table]\r\n"))
+    k32_exit_process(0)
+    return
+  end
+
+  alias_tok = tokens[0]
+  arg_idx: Usize = 1
+  if eql_icase_cstr(alias_tok, "path") and ntok >= 2
+    alias_tok = tokens[1]
+    arg_idx = 2
+  end
+
+  has_filter = false
+  filter_csv = bv_cstr("")
+  if arg_idx < ntok and eql_icase_cstr(tokens[arg_idx], "get")
+    if arg_idx + 1 < ntok
+      filter_csv = tokens[arg_idx + 1]
+      has_filter = true
+    end
+  end
+
+  rows = StaticArray[Kv, 8].zero()
+
+  if eql_icase_cstr(alias_tok, "os")
+    ver = k32_get_version()
+    bbuf = StaticArray[U8, 32].zero()
+    build_str = fmt_u64_buf(&bbuf[0], ((ver >> 16) & 0xFFFF).to_u64)
+    rows[0] = Kv.new(bv_cstr("Caption"), bv_cstr("Vodka Compatibility Runtime"))
+    rows[1] = Kv.new(bv_cstr("Version"), bv_cstr("10.0.19045"))
+    rows[2] = Kv.new(bv_cstr("BuildNumber"), build_str)
+    rows[3] = Kv.new(bv_cstr("OSArchitecture"), bv_cstr("64-bit"))
+    rows[4] = Kv.new(bv_cstr("CSName"), host)
+    emit_rows(stdout, host, fmt, &rows[0], 5, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "cpu")
+    rows[0] = Kv.new(bv_cstr("Name"), bv_cstr("x86_64 Compatible Processor"))
+    rows[1] = Kv.new(bv_cstr("NumberOfCores"), cpus)
+    rows[2] = Kv.new(bv_cstr("NumberOfLogicalProcessors"), cpus)
+    rows[3] = Kv.new(bv_cstr("Architecture"), bv_cstr("9"))
+    emit_rows(stdout, host, fmt, &rows[0], 4, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "computersystem")
+    rows[0] = Kv.new(bv_cstr("Name"), host)
+    rows[1] = Kv.new(bv_cstr("Domain"), bv_cstr("WORKGROUP"))
+    rows[2] = Kv.new(bv_cstr("Manufacturer"), bv_cstr("Vodka Project"))
+    rows[3] = Kv.new(bv_cstr("Model"), bv_cstr("Vodka x64 Runtime"))
+    rows[4] = Kv.new(bv_cstr("TotalPhysicalMemory"), bv_cstr("17179869184"))
+    emit_rows(stdout, host, fmt, &rows[0], 5, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "bios")
+    rows[0] = Kv.new(bv_cstr("Manufacturer"), bv_cstr("Vodka Firmware"))
+    rows[1] = Kv.new(bv_cstr("SMBIOSBIOSVersion"), bv_cstr("1.0.0"))
+    rows[2] = Kv.new(bv_cstr("SerialNumber"), bv_cstr("VODKA-0001"))
+    emit_rows(stdout, host, fmt, &rows[0], 3, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "logicaldisk")
+    rows[0] = Kv.new(bv_cstr("DeviceID"), bv_cstr("C:"))
+    rows[1] = Kv.new(bv_cstr("FileSystem"), bv_cstr("NTFS"))
+    rows[2] = Kv.new(bv_cstr("DriveType"), bv_cstr("3"))
+    rows[3] = Kv.new(bv_cstr("VolumeName"), bv_cstr("Vodka"))
+    emit_rows(stdout, host, fmt, &rows[0], 4, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "process")
+    pid_buf = StaticArray[U8, 32].zero()
+    pid_s = fmt_u64_buf(&pid_buf[0], k32_get_current_process_id().to_u64)
+    rows[0] = Kv.new(bv_cstr("Name"), bv_cstr("wmic.exe"))
+    rows[1] = Kv.new(bv_cstr("ProcessId"), pid_s)
+    rows[2] = Kv.new(bv_cstr("ExecutablePath"), bv_cstr("C:\\windows\\system32\\wmic.exe"))
+    emit_rows(stdout, host, fmt, &rows[0], 3, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "Win32_VideoController")
+    gname = StaticArray[U8, 128].zero()
+    gvram = StaticArray[U8, 32].zero()
+    gpu = query_gpu(&gname[0], &gvram[0])
+    rows[0] = Kv.new(bv_cstr("Name"), gpu.name)
+    rows[1] = Kv.new(bv_cstr("AdapterRAM"), gpu.vram)
+    rows[2] = Kv.new(bv_cstr("DriverVersion"), bv_cstr("31.0.0.1"))
+    rows[3] = Kv.new(bv_cstr("Status"), bv_cstr("OK"))
+    emit_rows(stdout, host, fmt, &rows[0], 4, has_filter, filter_csv)
+  elsif eql_icase_cstr(alias_tok, "qfe")
+    rows[0] = Kv.new(bv_cstr("HotFixID"), bv_cstr("KB5000001"))
+    rows[1] = Kv.new(bv_cstr("Description"), bv_cstr("Vodka Runtime Update"))
+    rows[2] = Kv.new(bv_cstr("InstalledOn"), bv_cstr("2026-01-01"))
+    emit_rows(stdout, host, fmt, &rows[0], 3, has_filter, filter_csv)
+  else
+    write_handle(stdout, bv_cstr("WMIC: alias not found.\r\n"))
+    k32_exit_process(1)
+    return
+  end
+
+  k32_exit_process(0)
+end

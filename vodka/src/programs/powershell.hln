@@ -1,0 +1,1132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 powershell.exe (standalone freestanding H).
+# PowerShell CLI supporting -Command/-c, -File/-f, -Version, -NoProfile,
+# -NonInteractive, -NoLogo, -ExecutionPolicy, -EncodedCommand, and built-in
+# cmdlets, expressions, and pipelines.
+
+import "win_rt"
+
+g_script_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_file_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_pipe_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_pipe_len: Usize = 0
+g_snap_buf: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+g_b64_raw: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+g_decoded_buf: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+g_cmd_buf: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka PowerShell Host")
+  println_cstr("")
+  println_cstr("Usage: powershell [options] [-Command <cmd> | -File <path>]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  -Command, -c <cmd>         Execute the specified commands")
+  println_cstr("  -File, -f <path>           Run the specified PowerShell script file")
+  println_cstr("  -EncodedCommand, -e <b64>  Execute a Base64-encoded UTF-16LE command")
+  println_cstr("  -Version, -v               Display PowerShell version information")
+  println_cstr("  -NoProfile, -nop           Do not load the PowerShell profile")
+  println_cstr("  -NonInteractive, -noni     Do not present an interactive prompt")
+  println_cstr("  -NoLogo, -nol              Hide the copyright banner at startup")
+  println_cstr("  -ExecutionPolicy, -ep <p>  Set execution policy for the session")
+  println_cstr("  -WindowStyle, -w <style>   Set window style (Normal, Hidden, etc.)")
+  println_cstr("  -Help, -?, /?, --help      Display this help message")
+end
+
+@[nogc]
+def print_banner() -> Void
+  println_cstr("Vodka PowerShell Host")
+  println_cstr("")
+end
+
+@[nogc]
+def out_append(to_pipe: Bool, s: ByteView) -> Void
+  if not to_pipe
+    print_bv(s)
+    return
+  end
+  avail = 65536 - g_pipe_len
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    g_pipe_buf[g_pipe_len + i] = s.ptr[i]
+    i += 1
+  end
+  g_pipe_len = g_pipe_len + n
+end
+
+@[nogc]
+def out_append_cstr(to_pipe: Bool, s: Ptr[U8]) -> Void
+  out_append(to_pipe, bv_cstr(s))
+end
+
+@[nogc]
+def out_append_ln(to_pipe: Bool, s: ByteView) -> Void
+  out_append(to_pipe, s)
+  out_append_cstr(to_pipe, "\r\n")
+end
+
+@[nogc]
+def out_append_ln_cstr(to_pipe: Bool, s: Ptr[U8]) -> Void
+  out_append_cstr(to_pipe, s)
+  out_append_cstr(to_pipe, "\r\n")
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+@[nogc]
+def trim_ws(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and is_ws(s.ptr[a])
+    a += 1
+  end
+  while b > a and is_ws(s.ptr[b - 1])
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def strip_quotes(s: ByteView) -> ByteView
+  t = trim_ws(s)
+  if t.len >= 2
+    if (t.ptr[0] == 34 and t.ptr[t.len - 1] == 34) or (t.ptr[0] == 39 and t.ptr[t.len - 1] == 39)
+      return bv_sub(t, 1, t.len - 1)
+    end
+  end
+  t
+end
+
+@[nogc]
+def parse_i64_bv(s: ByteView) -> I64?
+  if s.len == 0
+    return nil
+  end
+  neg = false
+  idx: Usize = 0
+  if s.ptr[0] == 45
+    neg = true
+    idx = 1
+  elsif s.ptr[0] == 43
+    idx = 1
+  end
+  if idx >= s.len
+    return nil
+  end
+  acc: U64 = 0
+  while idx < s.len
+    ch = s.ptr[idx]
+    if ch < 48 or ch > 57
+      return nil
+    end
+    acc = acc * 10 + (ch - 48).to_u64
+    idx += 1
+  end
+  if neg
+    return (0.to_u64 - acc).to_i64
+  end
+  acc.to_i64
+end
+
+@[nogc]
+def fmt_i64(buf: Ptr[U8], cap: Usize, val: I64) -> ByteView
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  neg = val < 0
+  uv: U64 = 0
+  if neg
+    uv = 0.to_u64 - val.to_u64
+  else
+    uv = val.to_u64
+  end
+  if uv == 0
+    pos -= 1
+    tmp[pos] = 48
+  else
+    while uv > 0
+      pos -= 1
+      tmp[pos] = (48 + (uv % 10)).to_u8
+      uv = uv / 10
+    end
+  end
+  if neg and pos > 0
+    pos -= 1
+    tmp[pos] = 45
+  end
+  n = 32 - pos
+  if n > cap
+    n = cap
+  end
+  i: Usize = 0
+  while i < n
+    buf[i] = tmp[pos + i]
+    i += 1
+  end
+  ByteView.new(buf, n)
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and pos.* < cap
+    dst[pos.*] = s.ptr[i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def append_cstr(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: Ptr[U8]) -> Void
+  append_bv(dst, cap, pos, bv_cstr(s))
+end
+
+@[nogc]
+def append_u64_right(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64, width: Usize) -> Void
+  tmp = StaticArray[U8, 32].zero()
+  p: Usize = 32
+  v = val
+  if v == 0
+    p -= 1
+    tmp[p] = 48
+  else
+    while v > 0
+      p -= 1
+      tmp[p] = (48 + (v % 10)).to_u8
+      v = v / 10
+    end
+  end
+  n = 32 - p
+  pad: Usize = 0
+  if width > n
+    pad = width - n
+  end
+  k: Usize = 0
+  while k < pad and pos.* < cap
+    dst[pos.*] = 32
+    pos.* = pos.* + 1
+    k += 1
+  end
+  append_bv(dst, cap, pos, ByteView.new(&tmp[p], n))
+end
+
+@[nogc]
+def append_cstr_left(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: Ptr[U8], width: Usize) -> Void
+  v = bv_cstr(s)
+  append_bv(dst, cap, pos, v)
+  k = v.len
+  while k < width and pos.* < cap
+    dst[pos.*] = 32
+    pos.* = pos.* + 1
+    k += 1
+  end
+end
+
+@[nogc]
+def eval_arithmetic(expr: ByteView) -> I64?
+  t = trim_ws(expr)
+  if t.len == 0
+    return nil
+  end
+  single = parse_i64_bv(t)
+  if single != nil
+    return single
+  end
+
+  i: Usize = 1
+  while i + 1 < t.len
+    ch = t.ptr[i]
+    if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37
+      lhs = trim_ws(bv_sub(t, 0, i))
+      rhs = trim_ws(bv_sub(t, i + 1, t.len))
+      a_opt = parse_i64_bv(lhs)
+      b_opt = parse_i64_bv(rhs)
+      if a_opt != nil and b_opt != nil
+        a = a_opt
+        b = b_opt
+        if ch == 43
+          return a + b
+        elsif ch == 45
+          return a - b
+        elsif ch == 42
+          return a * b
+        elsif ch == 47
+          if b != 0
+            return a / b
+          end
+          return nil
+        elsif ch == 37
+          if b != 0
+            return a % b
+          end
+          return nil
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def cmd_get_location(to_pipe: Bool) -> Void
+  cwd = StaticArray[U8, 512].zero()
+  len = k32_get_current_directory_a(512, &cwd[0])
+  path = bv_cstr("C:\\")
+  if len > 0 and len.to_usize < 512
+    path = ByteView.new(&cwd[0], len.to_usize)
+  end
+  out_append_ln_cstr(to_pipe, "")
+  out_append_ln_cstr(to_pipe, "Path")
+  out_append_ln_cstr(to_pipe, "----")
+  out_append_ln(to_pipe, path)
+  out_append_ln_cstr(to_pipe, "")
+end
+
+@[nogc]
+def has_wildcard(s: ByteView) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == 42 or s.ptr[i] == 63
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def cmd_get_child_item(arg: ByteView, to_pipe: Bool) -> Void
+  raw = strip_quotes(arg)
+  dir_buf = StaticArray[U8, 512].zero()
+  dir_len: Usize = 0
+  if raw.len == 0
+    dir_len = k32_get_current_directory_a(512, &dir_buf[0]).to_usize
+    if dir_len == 0
+      dir_buf[0] = 46
+      dir_len = 1
+    end
+  else
+    dir_len = raw.len
+    if dir_len > 480
+      dir_len = 480
+    end
+    i: Usize = 0
+    while i < dir_len
+      dir_buf[i] = raw.ptr[i]
+      i += 1
+    end
+  end
+  dir_slice = ByteView.new(&dir_buf[0], dir_len)
+
+  pat_buf = StaticArray[U8, 520].zero()
+  pat_len: Usize = 0
+  if has_wildcard(dir_slice)
+    append_bv(&pat_buf[0], 519, &pat_len, dir_slice)
+  else
+    append_bv(&pat_buf[0], 517, &pat_len, dir_slice)
+    append_cstr(&pat_buf[0], 519, &pat_len, "\\*")
+  end
+  pat_buf[pat_len] = 0
+
+  out_append_ln_cstr(to_pipe, "")
+  out_append_cstr(to_pipe, "    Directory: ")
+  out_append_ln(to_pipe, dir_slice)
+  out_append_ln_cstr(to_pipe, "")
+  out_append_ln_cstr(to_pipe, "Mode                 LastWriteTime         Length Name")
+  out_append_ln_cstr(to_pipe, "----                 -------------         ------ ----")
+
+  fd = Win32FindDataA.zero()
+  h = k32_find_first_file_a(&pat_buf[0], &fd)
+  if h == c_invalid_handle()
+    return
+  end
+
+  while true
+    name = bv_cstr(&fd.c_file_name[0])
+    if not eql_bv(name, bv_cstr(".")) and not eql_bv(name, bv_cstr(".."))
+      is_dir = (fd.dw_file_attributes & c_file_attr_dir()) != 0
+      size = (fd.n_file_size_high.to_u64 << 32) | fd.n_file_size_low.to_u64
+      line_buf = StaticArray[U8, 512].zero()
+      lp: Usize = 0
+      if is_dir
+        append_cstr(&line_buf[0], 512, &lp, "d-----         1/1/2026  12:00 AM                 ")
+        append_bv(&line_buf[0], 512, &lp, name)
+      else
+        append_cstr(&line_buf[0], 512, &lp, "-a----         1/1/2026  12:00 AM ")
+        append_u64_right(&line_buf[0], 512, &lp, size, 14)
+        append_cstr(&line_buf[0], 512, &lp, " ")
+        append_bv(&line_buf[0], 512, &lp, name)
+      end
+      out_append_ln(to_pipe, ByteView.new(&line_buf[0], lp))
+    end
+    if k32_find_next_file_a(h, &fd) == 0
+      break
+    end
+  end
+  _ = k32_find_close(h)
+  out_append_ln_cstr(to_pipe, "")
+end
+
+@[nogc]
+def cmd_get_content(arg: ByteView, to_pipe: Bool) -> U32
+  path = strip_quotes(arg)
+  if path.len == 0
+    eprintln_cstr("Get-Content : Cannot bind argument to parameter 'Path' because it is empty.")
+    return 1
+  end
+  n_read = read_file_into(path, &g_file_buf[0], 65536)
+  if n_read < 0
+    eprint_cstr("Get-Content : Cannot find path '")
+    eprint_bv(path)
+    eprintln_cstr("' because it does not exist.")
+    return 1
+  end
+  data = ByteView.new(&g_file_buf[0], n_read.to_usize)
+  out_append(to_pipe, data)
+  if data.len > 0 and data.ptr[data.len - 1] != 10
+    out_append_cstr(to_pipe, "\r\n")
+  end
+  0
+end
+
+@[nogc]
+def cmd_test_path(arg: ByteView, to_pipe: Bool) -> Void
+  path = strip_quotes(arg)
+  if path.len > 0 and file_exists(path)
+    out_append_ln_cstr(to_pipe, "True")
+  else
+    out_append_ln_cstr(to_pipe, "False")
+  end
+end
+
+@[nogc]
+def cmd_get_host(to_pipe: Bool) -> Void
+  out_append_ln_cstr(to_pipe, "")
+  out_append_ln_cstr(to_pipe, "Name             : ConsoleHost")
+  out_append_ln_cstr(to_pipe, "Version          : 5.1.19041.1")
+  out_append_ln_cstr(to_pipe, "InstanceId       : 8d6a9f0c-2c1b-4e9d-9f41-0a3b7c2d1e50")
+  out_append_ln_cstr(to_pipe, "UI               : System.Management.Automation.Internal.Host.InternalHostUserInterface")
+  out_append_ln_cstr(to_pipe, "CurrentCulture   : en-US")
+  out_append_ln_cstr(to_pipe, "CurrentUICulture : en-US")
+  out_append_ln_cstr(to_pipe, "IsRunspacePushed : False")
+  out_append_ln_cstr(to_pipe, "")
+end
+
+@[nogc]
+def cmd_ps_version_table(to_pipe: Bool) -> Void
+  out_append_ln_cstr(to_pipe, "")
+  out_append_ln_cstr(to_pipe, "Name                           Value")
+  out_append_ln_cstr(to_pipe, "----                           -----")
+  out_append_ln_cstr(to_pipe, "PSVersion                      5.1.19041.1")
+  out_append_ln_cstr(to_pipe, "PSEdition                      Desktop")
+  out_append_ln_cstr(to_pipe, "PSCompatibleVersions           {1.0, 2.0, 3.0, 4.0...}")
+  out_append_ln_cstr(to_pipe, "BuildVersion                   10.0.19041.1")
+  out_append_ln_cstr(to_pipe, "CLRVersion                     4.0.30319.42000")
+  out_append_ln_cstr(to_pipe, "WSManStackVersion              3.0")
+  out_append_ln_cstr(to_pipe, "PSRemotingProtocolVersion      2.3")
+  out_append_ln_cstr(to_pipe, "SerializationVersion           1.1.0.1")
+  out_append_ln_cstr(to_pipe, "")
+end
+
+@[nogc]
+def emit_proc_row(f: ByteView, to_pipe: Bool, handles: U64, pm: U64, ws: U64, id: U64, name: Ptr[U8]) -> Void
+  if f.len > 0 and not contains_icase(bv_cstr(name), f)
+    return
+  end
+  buf = StaticArray[U8, 160].zero()
+  p: Usize = 0
+  append_u64_right(&buf[0], 160, &p, handles, 7)
+  append_cstr(&buf[0], 160, &p, "      12 ")
+  append_u64_right(&buf[0], 160, &p, pm, 8)
+  append_cstr(&buf[0], 160, &p, " ")
+  append_u64_right(&buf[0], 160, &p, ws, 10)
+  append_cstr(&buf[0], 160, &p, "       0.12 ")
+  append_u64_right(&buf[0], 160, &p, id, 6)
+  append_cstr(&buf[0], 160, &p, "   1 ")
+  append_cstr(&buf[0], 160, &p, name)
+  out_append_ln(to_pipe, ByteView.new(&buf[0], p))
+end
+
+@[nogc]
+def cmd_get_process(filter: ByteView, to_pipe: Bool) -> Void
+  f = strip_quotes(filter)
+  pid = k32_get_current_process_id().to_u64
+  out_append_ln_cstr(to_pipe, "")
+  out_append_ln_cstr(to_pipe, "Handles  NPM(K)    PM(K)      WS(K)     CPU(s)     Id  SI ProcessName")
+  out_append_ln_cstr(to_pipe, "-------  ------    -----      -----     ------     --  -- -----------")
+  emit_proc_row(f, to_pipe, 128, 140, 2048, 4, "System")
+  emit_proc_row(f, to_pipe, 214, 4200, 9600, 380, "services")
+  emit_proc_row(f, to_pipe, 310, 6120, 14200, 512, "svchost")
+  emit_proc_row(f, to_pipe, 185, 3840, 11200, 640, "explorer")
+  emit_proc_row(f, to_pipe, 240, 18400, 32768, pid, "powershell")
+  out_append_ln_cstr(to_pipe, "")
+end
+
+@[nogc]
+def emit_svc_row(f: ByteView, to_pipe: Bool, status: Ptr[U8], name: Ptr[U8], display: Ptr[U8]) -> Void
+  if f.len > 0 and not contains_icase(bv_cstr(name), f) and not contains_icase(bv_cstr(display), f)
+    return
+  end
+  buf = StaticArray[U8, 160].zero()
+  p: Usize = 0
+  append_cstr_left(&buf[0], 160, &p, status, 8)
+  append_cstr(&buf[0], 160, &p, " ")
+  append_cstr_left(&buf[0], 160, &p, name, 18)
+  append_cstr(&buf[0], 160, &p, " ")
+  append_cstr(&buf[0], 160, &p, display)
+  out_append_ln(to_pipe, ByteView.new(&buf[0], p))
+end
+
+@[nogc]
+def cmd_get_service(filter: ByteView, to_pipe: Bool) -> Void
+  f = strip_quotes(filter)
+  out_append_ln_cstr(to_pipe, "")
+  out_append_ln_cstr(to_pipe, "Status   Name               DisplayName")
+  out_append_ln_cstr(to_pipe, "------   ----               -----------")
+  emit_svc_row(f, to_pipe, "Running", "Dhcp", "DHCP Client")
+  emit_svc_row(f, to_pipe, "Running", "Dnscache", "DNS Client")
+  emit_svc_row(f, to_pipe, "Running", "EventLog", "Windows Event Log")
+  emit_svc_row(f, to_pipe, "Running", "MpsSvc", "Windows Defender Firewall")
+  emit_svc_row(f, to_pipe, "Running", "PlugPlay", "Plug and Play")
+  emit_svc_row(f, to_pipe, "Running", "RpcSs", "Remote Procedure Call (RPC)")
+  emit_svc_row(f, to_pipe, "Running", "Schedule", "Task Scheduler")
+  emit_svc_row(f, to_pipe, "Stopped", "Spooler", "Print Spooler")
+  emit_svc_row(f, to_pipe, "Running", "Winmgmt", "Windows Management Instrumentation")
+  out_append_ln_cstr(to_pipe, "")
+end
+
+@[nogc]
+def next_ws_token(s: ByteView, pos: Ptr[Usize]) -> ByteView?
+  while pos.* < s.len and (s.ptr[pos.*] == 32 or s.ptr[pos.*] == 9)
+    pos.* = pos.* + 1
+  end
+  if pos.* >= s.len
+    return nil
+  end
+  start = pos.*
+  while pos.* < s.len and s.ptr[pos.*] != 32 and s.ptr[pos.*] != 9
+    pos.* = pos.* + 1
+  end
+  bv_sub(s, start, pos.*)
+end
+
+@[nogc]
+def apply_pipe_filter(stage: ByteView, input: ByteView, to_pipe: Bool) -> Void
+  t = trim_ws(stage)
+  if starts_with_icase_cstr(t, "Measure-Object") or starts_with_icase_cstr(t, "measure")
+    lines: Usize = 0
+    words: Usize = 0
+    chars = input.len
+    in_word = false
+    i: Usize = 0
+    while i < input.len
+      c = input.ptr[i]
+      if c == 10
+        lines += 1
+      end
+      if c == 32 or c == 9 or c == 13 or c == 10
+        in_word = false
+      elsif not in_word
+        in_word = true
+        words += 1
+      end
+      i += 1
+    end
+    if input.len > 0 and input.ptr[input.len - 1] != 10
+      lines += 1
+    end
+    buf = StaticArray[U8, 160].zero()
+    p: Usize = 0
+    append_u64_right(&buf[0], 160, &p, lines.to_u64, 5)
+    append_cstr(&buf[0], 160, &p, " ")
+    append_u64_right(&buf[0], 160, &p, words.to_u64, 5)
+    append_cstr(&buf[0], 160, &p, " ")
+    append_u64_right(&buf[0], 160, &p, chars.to_u64, 10)
+    out_append_ln_cstr(to_pipe, "")
+    out_append_ln_cstr(to_pipe, "Lines Words Characters Property")
+    out_append_ln_cstr(to_pipe, "----- ----- ---------- --------")
+    out_append_ln(to_pipe, ByteView.new(&buf[0], p))
+    out_append_ln_cstr(to_pipe, "")
+    return
+  end
+
+  if starts_with_icase_cstr(t, "Select-Object") or starts_with_icase_cstr(t, "select")
+    limit: Usize = 0xFFFFFFFFFFFFFFFF
+    tp: Usize = 0
+    _ = next_ws_token(t, &tp)
+    while true
+      tok_opt = next_ws_token(t, &tp)
+      if tok_opt == nil
+        break
+      end
+      if eql_icase_cstr(tok_opt, "-First")
+        num_opt = next_ws_token(t, &tp)
+        if num_opt != nil
+          v_opt = parse_u64_bv(num_opt)
+          if v_opt != nil
+            limit = v_opt.to_usize
+          end
+        end
+      end
+    end
+    emitted: Usize = 0
+    pos: Usize = 0
+    while true
+      if emitted >= limit
+        break
+      end
+      ls = pos
+      while pos < input.len and input.ptr[pos] != 10
+        pos += 1
+      end
+      le = pos
+      while le > ls and input.ptr[le - 1] == 13
+        le -= 1
+      end
+      clean = bv_sub(input, ls, le)
+      if clean.len > 0 or emitted > 0
+        out_append_ln(to_pipe, clean)
+        emitted += 1
+      end
+      if pos >= input.len
+        break
+      end
+      pos += 1
+    end
+    return
+  end
+
+  if starts_with_icase_cstr(t, "Select-String") or starts_with_icase_cstr(t, "sls")
+    rest = bv_cstr("")
+    sp: Usize = 0
+    found_sp = false
+    while sp < t.len
+      if t.ptr[sp] == 32 or t.ptr[sp] == 9
+        found_sp = true
+        break
+      end
+      sp += 1
+    end
+    if found_sp
+      rest = strip_quotes(bv_sub(t, sp + 1, t.len))
+    end
+    pos: Usize = 0
+    while true
+      ls = pos
+      while pos < input.len and input.ptr[pos] != 10
+        pos += 1
+      end
+      le = pos
+      while le > ls and input.ptr[le - 1] == 13
+        le -= 1
+      end
+      clean = bv_sub(input, ls, le)
+      if rest.len == 0 or contains_icase(clean, rest)
+        out_append_ln(to_pipe, clean)
+      end
+      if pos >= input.len
+        break
+      end
+      pos += 1
+    end
+    return
+  end
+
+  out_append(to_pipe, input)
+end
+
+@[nogc]
+def eval_simple_command(stmt: ByteView, to_pipe: Bool, exit_code: Ptr[U32], should_exit: Ptr[Bool]) -> Void
+  t = trim_ws(stmt)
+  if t.len == 0 or t.ptr[0] == 35
+    return
+  end
+
+  cmd_end: Usize = 0
+  while cmd_end < t.len and t.ptr[cmd_end] != 32 and t.ptr[cmd_end] != 9
+    cmd_end += 1
+  end
+  cmd = bv_sub(t, 0, cmd_end)
+  rest = trim_ws(bv_sub(t, cmd_end, t.len))
+
+  if eql_icase_cstr(cmd, "exit")
+    if rest.len > 0
+      v_opt = parse_u64_bv(rest)
+      if v_opt != nil
+        exit_code.* = v_opt.to_u32
+      end
+    end
+    should_exit.* = true
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Write-Output") or eql_icase_cstr(cmd, "echo") or eql_icase_cstr(cmd, "write")
+    arith_opt = eval_arithmetic(rest)
+    if arith_opt != nil
+      num_buf = StaticArray[U8, 32].zero()
+      out_append_ln(to_pipe, fmt_i64(&num_buf[0], 32, arith_opt))
+    elsif starts_with_icase_cstr(rest, "$env:")
+      name_buf = StaticArray[U8, 128].zero()
+      val_buf = StaticArray[U8, 512].zero()
+      n = k32_get_environment_variable_a(copy_z(&name_buf[0], 128, bv_sub(rest, 5, rest.len)), &val_buf[0], 512)
+      if n > 0 and n.to_usize < 512
+        out_append_ln(to_pipe, ByteView.new(&val_buf[0], n.to_usize))
+      end
+    else
+      out_append_ln(to_pipe, strip_quotes(rest))
+    end
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Write-Host")
+    no_nl = false
+    msg = rest
+    if starts_with_icase_cstr(msg, "-NoNewline")
+      no_nl = true
+      msg = trim_ws(bv_sub(msg, 10, msg.len))
+    end
+    cleaned = strip_quotes(msg)
+    if no_nl
+      out_append(to_pipe, cleaned)
+    else
+      out_append_ln(to_pipe, cleaned)
+    end
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-Location") or eql_icase_cstr(cmd, "pwd") or eql_icase_cstr(cmd, "gl")
+    cmd_get_location(to_pipe)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Set-Location") or eql_icase_cstr(cmd, "cd") or eql_icase_cstr(cmd, "sl")
+    target = strip_quotes(rest)
+    if target.len > 0
+      pbuf = StaticArray[U8, 512].zero()
+      if k32_set_current_directory_a(copy_z(&pbuf[0], 512, target)) == 0
+        eprint_cstr("Set-Location : Cannot find path '")
+        eprint_bv(target)
+        eprintln_cstr("'.")
+        exit_code.* = 1
+      end
+    end
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-ChildItem") or eql_icase_cstr(cmd, "ls") or eql_icase_cstr(cmd, "dir") or eql_icase_cstr(cmd, "gci")
+    cmd_get_child_item(rest, to_pipe)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-Content") or eql_icase_cstr(cmd, "cat") or eql_icase_cstr(cmd, "gc") or eql_icase_cstr(cmd, "type")
+    rc = cmd_get_content(rest, to_pipe)
+    if rc != 0
+      exit_code.* = rc
+    end
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Test-Path")
+    cmd_test_path(rest, to_pipe)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-Host")
+    cmd_get_host(to_pipe)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "$PSVersionTable") or starts_with_icase_cstr(t, "$PSVersionTable")
+    if eql_icase_cstr(t, "$PSVersionTable.PSVersion")
+      out_append_ln_cstr(to_pipe, "Major  Minor  Build  Revision")
+      out_append_ln_cstr(to_pipe, "-----  -----  -----  --------")
+      out_append_ln_cstr(to_pipe, "5      1      19041  1")
+    else
+      cmd_ps_version_table(to_pipe)
+    end
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-Process") or eql_icase_cstr(cmd, "ps") or eql_icase_cstr(cmd, "gps")
+    cmd_get_process(rest, to_pipe)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-Service") or eql_icase_cstr(cmd, "gsv")
+    cmd_get_service(rest, to_pipe)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Get-Date")
+    out_append_ln_cstr(to_pipe, "Thursday, January 1, 2026 12:00:00 AM")
+    return
+  end
+
+  if starts_with_icase_cstr(t, "$env:")
+    name_buf = StaticArray[U8, 128].zero()
+    val_buf = StaticArray[U8, 512].zero()
+    n = k32_get_environment_variable_a(copy_z(&name_buf[0], 128, bv_sub(t, 5, t.len)), &val_buf[0], 512)
+    if n > 0 and n.to_usize < 512
+      out_append_ln(to_pipe, ByteView.new(&val_buf[0], n.to_usize))
+    end
+    return
+  end
+
+  if eql_icase_cstr(cmd, "Start-Sleep") or eql_icase_cstr(cmd, "sleep")
+    ms: U32 = 1000
+    if starts_with_icase_cstr(rest, "-Milliseconds")
+      v_opt = parse_u64_bv(trim_ws(bv_sub(rest, 13, rest.len)))
+      if v_opt != nil
+        ms = v_opt.to_u32
+      end
+    elsif starts_with_icase_cstr(rest, "-Seconds")
+      v_opt = parse_u64_bv(trim_ws(bv_sub(rest, 8, rest.len)))
+      if v_opt != nil
+        ms = (v_opt * 1000).to_u32
+      end
+    else
+      v_opt = parse_u64_bv(rest)
+      if v_opt != nil
+        ms = (v_opt * 1000).to_u32
+      end
+    end
+    k32_sleep(ms)
+    return
+  end
+
+  if (t.ptr[0] == 34 and t.ptr[t.len - 1] == 34) or (t.ptr[0] == 39 and t.ptr[t.len - 1] == 39)
+    out_append_ln(to_pipe, bv_sub(t, 1, t.len - 1))
+    return
+  end
+
+  arith_opt = eval_arithmetic(t)
+  if arith_opt != nil
+    num_buf = StaticArray[U8, 32].zero()
+    out_append_ln(to_pipe, fmt_i64(&num_buf[0], 32, arith_opt))
+    return
+  end
+
+  rc = run_child_process(t)
+  if rc != 0
+    eprint_bv(cmd)
+    eprintln_cstr(" : The term is not recognized as the name of a cmdlet, function, script file, or operable program.")
+    exit_code.* = rc
+  end
+end
+
+@[nogc]
+def eval_pipeline(pipeline: ByteView, exit_code: Ptr[U32], should_exit: Ptr[Bool]) -> Void
+  trimmed = trim_ws(pipeline)
+  if trimmed.len == 0 or trimmed.ptr[0] == 35
+    return
+  end
+
+  stages = StaticArray[ByteView, 8].zero()
+  stage_count: Usize = 0
+  in_sq = false
+  in_dq = false
+  start: Usize = 0
+  i: Usize = 0
+  while i < trimmed.len
+    c = trimmed.ptr[i]
+    if c == 39 and not in_dq
+      in_sq = not in_sq
+    elsif c == 34 and not in_sq
+      in_dq = not in_dq
+    elsif c == 124 and not in_sq and not in_dq
+      if stage_count < 8
+        stages[stage_count] = trim_ws(bv_sub(trimmed, start, i))
+        stage_count += 1
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  if stage_count < 8
+    stages[stage_count] = trim_ws(bv_sub(trimmed, start, trimmed.len))
+    stage_count += 1
+  end
+
+  if stage_count == 1
+    eval_simple_command(stages[0], false, exit_code, should_exit)
+    return
+  end
+
+  g_pipe_len = 0
+  eval_simple_command(stages[0], true, exit_code, should_exit)
+  if should_exit.*
+    return
+  end
+
+  stage_idx: Usize = 1
+  while stage_idx < stage_count
+    is_last = (stage_idx + 1 == stage_count)
+    snap_len = g_pipe_len
+    if snap_len > 16384
+      snap_len = 16384
+    end
+    k: Usize = 0
+    while k < snap_len
+      g_snap_buf[k] = g_pipe_buf[k]
+      k += 1
+    end
+    g_pipe_len = 0
+    apply_pipe_filter(stages[stage_idx], ByteView.new(&g_snap_buf[0], snap_len), not is_last)
+    stage_idx += 1
+  end
+end
+
+@[nogc]
+def eval_script(script: ByteView) -> U32
+  exit_code: U32 = 0
+  should_exit = false
+
+  pos: Usize = 0
+  while pos < script.len
+    if should_exit
+      break
+    end
+    ls = pos
+    while pos < script.len and script.ptr[pos] != 10
+      pos += 1
+    end
+    line = trim_ws(bv_sub(script, ls, pos))
+    if pos < script.len
+      pos += 1
+    end
+    if line.len == 0 or line.ptr[0] == 35
+      next
+    end
+
+    in_sq = false
+    in_dq = false
+    start: Usize = 0
+    i: Usize = 0
+    while i < line.len
+      c = line.ptr[i]
+      if c == 39 and not in_dq
+        in_sq = not in_sq
+      elsif c == 34 and not in_sq
+        in_dq = not in_dq
+      elsif c == 59 and not in_sq and not in_dq
+        eval_pipeline(bv_sub(line, start, i), &exit_code, &should_exit)
+        if should_exit
+          break
+        end
+        start = i + 1
+      end
+      i += 1
+    end
+    if not should_exit and start <= line.len
+      eval_pipeline(bv_sub(line, start, line.len), &exit_code, &should_exit)
+    end
+  end
+  exit_code
+end
+
+@[nogc]
+def b64_val(c: U8) -> I32
+  if c >= 65 and c <= 90
+    return (c - 65).to_i32
+  elsif c >= 97 and c <= 122
+    return (c - 97 + 26).to_i32
+  elsif c >= 48 and c <= 57
+    return (c - 48 + 52).to_i32
+  elsif c == 43
+    return 62
+  elsif c == 47
+    return 63
+  end
+  -1
+end
+
+@[nogc]
+def decode_base64_utf16_le(b64: ByteView) -> ByteView?
+  if b64.len == 0
+    return ByteView.new(&g_decoded_buf[0], 0)
+  end
+  if (b64.len % 4) != 0
+    return nil
+  end
+  dec_len: Usize = 0
+  i: Usize = 0
+  while i < b64.len
+    c0 = b64.ptr[i]
+    c1 = b64.ptr[i + 1]
+    c2 = b64.ptr[i + 2]
+    c3 = b64.ptr[i + 3]
+    v0 = b64_val(c0)
+    v1 = b64_val(c1)
+    if v0 < 0 or v1 < 0
+      return nil
+    end
+    if c2 == 61
+      if c3 != 61 or i + 4 != b64.len
+        return nil
+      end
+      if dec_len + 1 > 16384
+        return nil
+      end
+      g_b64_raw[dec_len] = ((v0 << 2) | (v1 >> 4)).to_u8
+      dec_len += 1
+    elsif c3 == 61
+      if i + 4 != b64.len
+        return nil
+      end
+      v2 = b64_val(c2)
+      if v2 < 0 or dec_len + 2 > 16384
+        return nil
+      end
+      g_b64_raw[dec_len] = ((v0 << 2) | (v1 >> 4)).to_u8
+      g_b64_raw[dec_len + 1] = (((v1 & 0xF) << 4) | (v2 >> 2)).to_u8
+      dec_len += 2
+    else
+      v2 = b64_val(c2)
+      v3 = b64_val(c3)
+      if v2 < 0 or v3 < 0 or dec_len + 3 > 16384
+        return nil
+      end
+      g_b64_raw[dec_len] = ((v0 << 2) | (v1 >> 4)).to_u8
+      g_b64_raw[dec_len + 1] = (((v1 & 0xF) << 4) | (v2 >> 2)).to_u8
+      g_b64_raw[dec_len + 2] = (((v2 & 0x3) << 6) | v3).to_u8
+      dec_len += 3
+    end
+    i += 4
+  end
+
+  out_len: Usize = 0
+  j: Usize = 0
+  while j + 1 < dec_len and out_len < 16384
+    lo = g_b64_raw[j]
+    hi = g_b64_raw[j + 1]
+    if hi == 0
+      g_decoded_buf[out_len] = lo
+    else
+      g_decoded_buf[out_len] = 63
+    end
+    out_len += 1
+    j += 2
+  end
+  ByteView.new(&g_decoded_buf[0], out_len)
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  no_logo = false
+  cmd_mode = false
+  file_path: ByteView? = nil
+  encoded_cmd: ByteView? = nil
+  cmd_len: Usize = 0
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "-Help") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    end
+    if eql_icase_cstr(arg, "-Version") or eql_icase_cstr(arg, "-v") or eql_icase_cstr(arg, "--version")
+      println_cstr("PowerShell 5.1.19041.1")
+      k32_exit_process(0)
+      return
+    end
+    if eql_icase_cstr(arg, "-NoProfile") or eql_icase_cstr(arg, "-nop")
+      next
+    end
+    if eql_icase_cstr(arg, "-NonInteractive") or eql_icase_cstr(arg, "-noni")
+      next
+    end
+    if eql_icase_cstr(arg, "-NoLogo") or eql_icase_cstr(arg, "-nol")
+      no_logo = true
+      next
+    end
+    if eql_icase_cstr(arg, "-NoExit") or eql_icase_cstr(arg, "-noe")
+      next
+    end
+    if eql_icase_cstr(arg, "-Sta") or eql_icase_cstr(arg, "-Mta")
+      next
+    end
+    if eql_icase_cstr(arg, "-ExecutionPolicy") or eql_icase_cstr(arg, "-ep") or \
+       eql_icase_cstr(arg, "-WindowStyle") or eql_icase_cstr(arg, "-w") or \
+       eql_icase_cstr(arg, "-InputFormat") or eql_icase_cstr(arg, "-OutputFormat")
+      _ = arg_iter_next(&args)
+      next
+    end
+    if eql_icase_cstr(arg, "-EncodedCommand") or eql_icase_cstr(arg, "-ec") or eql_icase_cstr(arg, "-e")
+      encoded_cmd = arg_iter_next(&args)
+      break
+    end
+    if eql_icase_cstr(arg, "-File") or eql_icase_cstr(arg, "-f")
+      file_path = arg_iter_next(&args)
+      break
+    end
+    if eql_icase_cstr(arg, "-Command") or eql_icase_cstr(arg, "-c")
+      cmd_mode = true
+      rest = trim_ws(arg_iter_rest(&args))
+      append_bv(&g_cmd_buf[0], 16384, &cmd_len, rest)
+      break
+    end
+
+    cmd_mode = true
+    append_bv(&g_cmd_buf[0], 16384, &cmd_len, arg)
+    rest = trim_ws(arg_iter_rest(&args))
+    if rest.len > 0 and cmd_len + 1 < 16384
+      g_cmd_buf[cmd_len] = 32
+      cmd_len += 1
+      append_bv(&g_cmd_buf[0], 16384, &cmd_len, rest)
+    end
+    break
+  end
+
+  if encoded_cmd != nil
+    dec_opt = decode_base64_utf16_le(encoded_cmd)
+    if dec_opt == nil
+      eprintln_cstr("powershell : Failed to decode Base64 -EncodedCommand.")
+      k32_exit_process(1)
+      return
+    end
+    k32_exit_process(eval_script(dec_opt))
+    return
+  end
+
+  if file_path != nil
+    path = file_path
+    n_read = read_file_into(path, &g_script_buf[0], 65536)
+    if n_read < 0
+      eprint_cstr("The argument '")
+      eprint_bv(path)
+      eprintln_cstr("' to the -File parameter does not exist.")
+      k32_exit_process(1)
+      return
+    end
+    k32_exit_process(eval_script(ByteView.new(&g_script_buf[0], n_read.to_usize)))
+    return
+  end
+
+  if cmd_mode
+    k32_exit_process(eval_script(strip_quotes(ByteView.new(&g_cmd_buf[0], cmd_len))))
+    return
+  end
+
+  if not no_logo
+    print_banner()
+  end
+  k32_exit_process(0)
+end

@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Registry engine: hierarchical case-insensitive key/value store with
+# text .reg hive loading and serialization.
+# A giant nested tree of strings that refuses to admit it could have been a folder.
+
+import "std/str" as str
+import "std/binary" as bin
+import "object" as obj_mod
+
+const reg_none: U32 = 0
+const reg_sz: U32 = 1
+const reg_expand_sz: U32 = 2
+const reg_binary: U32 = 3
+const reg_dword: U32 = 4
+const reg_dword_big_endian: U32 = 5
+const reg_link: U32 = 6
+const reg_multi_sz: U32 = 7
+const reg_qword: U32 = 11
+
+def clone_bytes(src: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+  out
+end
+
+def hex_digit_lower(n: U32) -> U8
+  d = n & 0xF
+  if d < 10
+    return (48 + d).to_u8
+  end
+  (97 + (d - 10)).to_u8
+end
+
+def format_hex_u32_8(v: U32) -> String
+  out = Array[U8].new()
+  shift: I32 = 28
+  while shift >= 0
+    out.push(hex_digit_lower((v >> shift.to_u32) & 0xF))
+    shift -= 4
+  end
+  out.as_slice.to_string
+end
+
+def format_hex_u8_2(b: U8) -> String
+  out = Array[U8].new()
+  out.push(hex_digit_lower((b.to_u32 >> 4) & 0xF))
+  out.push(hex_digit_lower(b.to_u32 & 0xF))
+  out.as_slice.to_string
+end
+
+def parse_hex_u32(s: String) -> U32?
+  if s.len == 0 or s.len > 8
+    return nil
+  end
+  val: U32 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    d: U32 = 0
+    if c >= '0' and c <= '9'
+      d = (c - '0').to_u32
+    elsif c >= 'a' and c <= 'f'
+      d = (10 + (c - 'a').to_u32)
+    elsif c >= 'A' and c <= 'F'
+      d = (10 + (c - 'A').to_u32)
+    else
+      return nil
+    end
+    val = (val << 4) | d
+    i += 1
+  end
+  val
+end
+
+def trim_reg_ws(s: String) -> String
+  lo: Usize = 0
+  while lo < s.len and (s[lo] == ' ' or s[lo] == '\t' or s[lo] == '\r')
+    lo += 1
+  end
+  hi = s.len
+  while hi > lo and (s[hi - 1] == ' ' or s[hi - 1] == '\t' or s[hi - 1] == '\r')
+    hi -= 1
+  end
+  s.slice(lo, hi).to_string
+end
+
+def last_index_byte(s: String, ch: U8) -> Usize?
+  i = s.len
+  while i > 0
+    i -= 1
+    if s[i] == ch
+      return i
+    end
+  end
+  nil
+end
+
+class RegValue
+  name: Array[U16]
+  reg_type: U32
+  data: Array[U8]
+
+  def initialize(@name: Array[U16], @reg_type: U32, @data: Array[U8])
+  end
+end
+
+class RegKey
+  name: Array[U16]
+  subkeys: Array[RegKey]
+  values: Array[RegValue]
+  dirty: Bool
+  is_volatile: Bool
+
+  def initialize(name_utf8: String)
+    @name = obj_mod.utf8_to_utf16(name_utf8)
+    @subkeys = Array[RegKey].new()
+    @values = Array[RegValue].new()
+    @dirty = false
+    @is_volatile = false
+  end
+
+  def find_subkey(name: Slice[U16]) -> RegKey?
+    i: Usize = 0
+    while i < @subkeys.len
+      child = @subkeys[i]
+      if obj_mod.utf16_eql(child.name.as_slice, name, true)
+        return child
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def open_or_create_path(path_utf8: String) -> RegKey
+    cur = self
+    parts = str.split(path_utf8, '\\')
+    i: Usize = 0
+    while i < parts.len
+      seg = parts[i]
+      if seg.len > 0
+        seg16 = obj_mod.utf8_to_utf16(seg)
+        existing = cur.find_subkey(seg16.as_slice)
+        if existing != nil
+          cur = existing
+        else
+          child = RegKey.new(seg)
+          cur.subkeys.push(child)
+          cur.dirty = true
+          cur = child
+        end
+      end
+      i += 1
+    end
+    cur
+  end
+
+  def open_path(path_utf8: String) -> RegKey?
+    cur = self
+    parts = str.split(path_utf8, '\\')
+    i: Usize = 0
+    while i < parts.len
+      seg = parts[i]
+      if seg.len > 0
+        seg16 = obj_mod.utf8_to_utf16(seg)
+        next_k = cur.find_subkey(seg16.as_slice)
+        if next_k == nil
+          return nil
+        end
+        cur = next_k
+      end
+      i += 1
+    end
+    cur
+  end
+
+  def set_value(name_utf8: String, reg_type: U32, data: Slice[U8]) -> Void
+    name16 = obj_mod.utf8_to_utf16(name_utf8)
+    dup_data = clone_bytes(data)
+    i: Usize = 0
+    while i < @values.len
+      v = @values[i]
+      if obj_mod.utf16_eql(v.name.as_slice, name16.as_slice, true)
+        v.reg_type = reg_type
+        v.data = dup_data
+        @dirty = true
+        return
+      end
+      i += 1
+    end
+    @values.push(RegValue.new(name16, reg_type, dup_data))
+    @dirty = true
+  end
+
+  def set_value_str(name_utf8: String, reg_type: U32, data: String) -> Void
+    self.set_value(name_utf8, reg_type, data.slice(0, data.len))
+  end
+
+  def get_value(name_utf8: String) -> RegValue?
+    name16 = obj_mod.utf8_to_utf16(name_utf8)
+    i: Usize = 0
+    while i < @values.len
+      v = @values[i]
+      if obj_mod.utf16_eql(v.name.as_slice, name16.as_slice, true)
+        return v
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def delete_value(name_utf8: String) -> Bool
+    name16 = obj_mod.utf8_to_utf16(name_utf8)
+    i: Usize = 0
+    while i < @values.len
+      if obj_mod.utf16_eql(@values[i].name.as_slice, name16.as_slice, true)
+        last = @values.len - 1
+        if i != last
+          @values[i] = @values[last]
+        end
+        _ = @values.pop
+        @dirty = true
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end
+
+def serialize_key_recursive(parts: Array[String], key: RegKey, prefix: String) -> Void
+  key_name = obj_mod.utf16_to_utf8(key.name.as_slice)
+  full_path = key_name
+  if prefix.len == 0
+    full_path = key_name
+  elsif key_name.len == 0
+    full_path = prefix
+  else
+    full_path = "#{prefix}\\#{key_name}"
+  end
+
+  if full_path.len > 0 and key.values.len > 0
+    parts.push("[#{full_path}]\n")
+    vi: Usize = 0
+    while vi < key.values.len
+      v = key.values[vi]
+      vname = obj_mod.utf16_to_utf8(v.name.as_slice)
+      parts.push("\"#{vname}\"=")
+      if v.reg_type == reg_sz or v.reg_type == reg_expand_sz
+        parts.push("\"")
+        parts.push(v.data.as_slice.to_string)
+        parts.push("\"\n")
+      elsif v.reg_type == reg_dword
+        dw: U32 = 0
+        if v.data.len >= 4
+          dw = bin.get_u32_le(v.data.as_slice, 0)
+        end
+        hx = format_hex_u32_8(dw)
+        parts.push("dword:#{hx}\n")
+      else
+        parts.push("hex:")
+        bi: Usize = 0
+        while bi < v.data.len
+          if bi > 0
+            parts.push(",")
+          end
+          parts.push(format_hex_u8_2(v.data[bi]))
+          bi += 1
+        end
+        parts.push("\n")
+      end
+      vi += 1
+    end
+    parts.push("\n")
+  end
+
+  ci: Usize = 0
+  while ci < key.subkeys.len
+    serialize_key_recursive(parts, key.subkeys[ci], full_path)
+    ci += 1
+  end
+end
+
+class Registry
+  root: RegKey
+
+  def initialize()
+    @root = RegKey.new("")
+    _ = @root.open_or_create_path("Machine\\Software")
+    _ = @root.open_or_create_path("Machine\\System")
+    _ = @root.open_or_create_path("User\\.Default")
+  end
+
+  def serialize_reg_text() -> String
+    parts = Array[String].new()
+    parts.push("VODKA REGISTRY Version 2\n\n")
+    serialize_key_recursive(parts, @root, "")
+    str.join(parts, "")
+  end
+
+  def load_reg_text(text: String) -> Usize
+    cur_key: RegKey? = nil
+    loaded: Usize = 0
+    lines = str.split(text, '\n')
+    li: Usize = 0
+    while li < lines.len
+      line = trim_reg_ws(lines[li])
+      li += 1
+      if line.len == 0 or line[0] == ';' or str.starts_with(line, "VODKA REGISTRY") or str.starts_with(line, "REGEDIT4")
+        next
+      end
+      if line[0] == '['
+        close = last_index_byte(line, ']')
+        if close == nil
+          next
+        end
+        if close > 1
+          kpath = line.slice(1, close).to_string
+          cur_key = @root.open_or_create_path(kpath)
+        end
+        next
+      end
+      ck = cur_key
+      if line[0] == '"' and ck != nil
+        eq = str.index_of(line, "\"=")
+        if eq == nil
+          next
+        end
+        vname = line.slice(1, eq).to_string
+        rhs = line.slice(eq + 2, line.len).to_string
+        if rhs.len >= 2 and rhs[0] == '"' and rhs[rhs.len - 1] == '"'
+          val_str = rhs.slice(1, rhs.len - 1).to_string
+          ck.set_value_str(vname, reg_sz, val_str)
+          loaded += 1
+        elsif str.starts_with(rhs, "dword:")
+          hex_part = rhs.slice(6, rhs.len).to_string
+          dw_opt = parse_hex_u32(hex_part)
+          if dw_opt != nil
+            buf = StaticArray[U8, 4].zero()
+            bin.put_u32_le(buf.as_slice, 0, dw_opt)
+            ck.set_value(vname, reg_dword, buf.as_slice)
+            loaded += 1
+          end
+        end
+      end
+    end
+    loaded
+  end
+end

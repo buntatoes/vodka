@@ -24,6 +24,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
+const dsp_h = @import("xaudio_dsp_core_h");
 
 pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.no_panic;
 
@@ -457,49 +458,11 @@ pub const SvfChannelState = struct {
     }
 
     pub fn process(self: *SvfChannelState, x: f32, params: XAUDIO2_FILTER_PARAMETERS) f32 {
-        // XAudio2 bypass condition: LowPass with Frequency >= 1.0
-        if (params.Type == @intFromEnum(XAUDIO2_FILTER_TYPE.LowPassFilter) and params.Frequency >= 0.9999) {
-            return x;
-        }
-        const f = math.clamp(params.Frequency, 0.0001, 0.9999);
-        // XAudio2 Frequency = 2 * sin(pi * fc / fs), so sin(pi*fc/fs) = f / 2.
-        // Convert to pre-warped g = tan(pi * fc / fs) = s / sqrt(1 - s^2).
-        const s = f * 0.5;
-        const c = @sqrt(@max(1.0 - s * s, 1e-6));
-        const g = math.clamp(s / c, 0.0001, 20.0);
-
-        if (params.Type == @intFromEnum(XAUDIO2_FILTER_TYPE.LowPassOnePoleFilter)) {
-            const v = (x - self.ic1eq) * (g / (1.0 + g));
-            const y = v + self.ic1eq;
-            self.ic1eq = y + v;
-            return y;
-        }
-        if (params.Type == @intFromEnum(XAUDIO2_FILTER_TYPE.HighPassOnePoleFilter)) {
-            const v = (x - self.ic1eq) * (g / (1.0 + g));
-            const lp = v + self.ic1eq;
-            self.ic1eq = lp + v;
-            return x - lp;
-        }
-
-        // 2-pole TPT SVF: k = 1 / Q = OneOverQ
-        const k = math.clamp(params.OneOverQ, 0.01, 2.0);
-        const a1 = 1.0 / (1.0 + g * (g + k));
-        const a2 = g * a1;
-        const a3 = g * a2;
-
-        const v3 = x - self.ic2eq;
-        const v1 = a1 * self.ic1eq + a2 * v3;
-        const v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
-        self.ic1eq = 2.0 * v1 - self.ic1eq;
-        self.ic2eq = 2.0 * v2 - self.ic2eq;
-
-        return switch (params.Type) {
-            @intFromEnum(XAUDIO2_FILTER_TYPE.LowPassFilter) => v2,
-            @intFromEnum(XAUDIO2_FILTER_TYPE.BandPassFilter) => v1,
-            @intFromEnum(XAUDIO2_FILTER_TYPE.HighPassFilter) => x - k * v1 - v2,
-            @intFromEnum(XAUDIO2_FILTER_TYPE.NotchFilter) => x - k * v1,
-            else => v2,
-        };
+        var st = dsp_h.SvfState{ .ic1eq = self.ic1eq, .ic2eq = self.ic2eq };
+        const out = dsp_h.xaudio_dsp_core_h__xaudio_svf_process(&st, x, params.Type, params.Frequency, params.OneOverQ);
+        self.ic1eq = st.ic1eq;
+        self.ic2eq = st.ic2eq;
+        return out;
     }
 };
 
@@ -1062,37 +1025,7 @@ fn decodePcmSample(
     format_tag: u16,
     bits_per_sample: u16,
 ) f32 {
-    const sample_idx = frame_idx * channels + ch;
-    if (format_tag == WAVE_FORMAT_IEEE_FLOAT and bits_per_sample == 32) {
-        const byte_off = sample_idx * 4;
-        const bits = std.mem.readInt(u32, data[byte_off..][0..4], .little);
-        return @bitCast(bits);
-    }
-    if (format_tag == WAVE_FORMAT_PCM or format_tag == WAVE_FORMAT_EXTENSIBLE) {
-        if (bits_per_sample == 16) {
-            const byte_off = sample_idx * 2;
-            const s16 = std.mem.readInt(i16, data[byte_off..][0..2], .little);
-            return @as(f32, @floatFromInt(s16)) / 32768.0;
-        }
-        if (bits_per_sample == 8) {
-            const u8v = data[sample_idx];
-            return (@as(f32, @floatFromInt(u8v)) - 128.0) / 128.0;
-        }
-        if (bits_per_sample == 24) {
-            const byte_off = sample_idx * 3;
-            const b0: i32 = data[byte_off];
-            const b1: i32 = data[byte_off + 1];
-            const b2: i32 = @as(i8, @bitCast(data[byte_off + 2]));
-            const s24: i32 = b0 | (b1 << 8) | (b2 << 16);
-            return @as(f32, @floatFromInt(s24)) / 8388608.0;
-        }
-        if (bits_per_sample == 32) {
-            const byte_off = sample_idx * 4;
-            const s32 = std.mem.readInt(i32, data[byte_off..][0..4], .little);
-            return @as(f32, @floatFromInt(s32)) / 2147483648.0;
-        }
-    }
-    return 0.0;
+    return dsp_h.xaudio_dsp_core_h__xaudio_decode_pcm_sample(@constCast(data), frame_idx, ch, channels, format_tag, bits_per_sample);
 }
 
 fn applyVoiceEffectChain(base: *VoiceBase, buf: []f32, frames: usize, channels: usize) void {
@@ -1180,15 +1113,20 @@ pub fn mixAudioFrames(engine_raw: *anyopaque, out_interleaved: []f32, frames: us
         if (bytes_per_frame == 0) continue;
 
         var f: usize = 0;
-        while (f < frames) : (f += 1) {
+        while (f < frames) {
             g_lock.lock();
             if (src.queue_count == 0) {
                 g_lock.unlock();
                 break;
             }
-            const q = &g_source_queues[si][src.queue_head];
+            const head_idx = src.queue_head;
+            const q = &g_source_queues[si][head_idx];
             var fire_buf_start = false;
-            const buf_ctx = q.buf.pContext;
+            const q_buf = q.buf;
+            const buf_ctx = q_buf.pContext;
+            var cur_frame_pos = q.frame_pos;
+            var cur_loops = q.loops_remaining;
+            const exit_loop = src.exit_loop_flag;
             if (!q.started) {
                 q.started = true;
                 fire_buf_start = true;
@@ -1199,95 +1137,118 @@ pub fn mixAudioFrames(engine_raw: *anyopaque, out_interleaved: []f32, frames: us
                 if (src.callback) |vcb| vcb.lpVtbl.OnBufferStart(vcb, buf_ctx);
             }
 
-            const total_buf_frames: usize = q.buf.AudioBytes / bytes_per_frame;
-            const play_begin: usize = q.buf.PlayBegin;
-            const play_len: usize = if (q.buf.PlayLength == 0)
+            const total_buf_frames: usize = q_buf.AudioBytes / bytes_per_frame;
+            const play_begin: usize = q_buf.PlayBegin;
+            const play_len: usize = if (q_buf.PlayLength == 0)
                 (if (total_buf_frames > play_begin) total_buf_frames - play_begin else 0)
             else
-                @min(@as(usize, q.buf.PlayLength), if (total_buf_frames > play_begin) total_buf_frames - play_begin else 0);
+                @min(@as(usize, q_buf.PlayLength), if (total_buf_frames > play_begin) total_buf_frames - play_begin else 0);
             const play_end: usize = play_begin + play_len;
 
-            const loop_begin: usize = q.buf.LoopBegin;
-            const loop_end: usize = if (q.buf.LoopLength == 0) play_end else @min(loop_begin + q.buf.LoopLength, play_end);
+            const loop_begin: usize = q_buf.LoopBegin;
+            const loop_end: usize = if (q_buf.LoopLength == 0) play_end else @min(loop_begin + q_buf.LoopLength, play_end);
+            const play_end_f: f64 = @floatFromInt(play_end);
+            const loop_end_f: f64 = @floatFromInt(loop_end);
+            const loop_begin_f: f64 = @floatFromInt(loop_begin);
 
-            const pos_int: usize = @intFromFloat(@max(q.frame_pos, 0.0));
-            const frac: f32 = @floatCast(@max(q.frame_pos, 0.0) - @as(f64, @floatFromInt(pos_int)));
+            var buf_finished = false;
+            var loop_ended = false;
+            var samples_added: u64 = 0;
 
-            if (pos_int < play_end and q.buf.pAudioData != null) {
-                const data = q.buf.pAudioData.?;
-                const next_int: usize = if (pos_int + 1 < play_end) pos_int + 1 else pos_int;
+            while (f < frames) : (f += 1) {
+                const pos_int: usize = @intFromFloat(@max(cur_frame_pos, 0.0));
+                const frac: f32 = @floatCast(@max(cur_frame_pos, 0.0) - @as(f64, @floatFromInt(pos_int)));
 
-                var src_samples: [XAUDIO2_MAX_AUDIO_CHANNELS]f32 = @splat(0.0);
-                for (0..src_ch) |sc| {
-                    const s0 = decodePcmSample(data, pos_int, sc, src_ch, src.format_tag, src.bits_per_sample);
-                    const s1 = decodePcmSample(data, next_int, sc, src_ch, src.format_tag, src.bits_per_sample);
-                    const raw_sample = s0 + (s1 - s0) * frac;
-                    const filtered = base.svf[sc].process(raw_sample, base.filter);
-                    src_samples[sc] = filtered * base.volume * base.channel_volumes[sc];
-                }
+                if (pos_int < play_end and q_buf.pAudioData != null) {
+                    const data = q_buf.pAudioData.?;
+                    const next_int: usize = if (pos_int + 1 < play_end) pos_int + 1 else pos_int;
 
-                // Channel matrix mix
-                var routed: [XAUDIO2_MAX_AUDIO_CHANNELS]f32 = @splat(0.0);
-                const mat_sc: usize = @min(@as(usize, base.matrix_src_ch), src_ch);
-                const mat_dc: usize = @min(@as(usize, base.matrix_dst_ch), route_dst_ch);
-                for (0..mat_dc) |dc| {
-                    var acc: f32 = 0.0;
-                    for (0..mat_sc) |sc| {
-                        acc += src_samples[sc] * base.output_matrix[dc * mat_sc + sc];
+                    var src_samples: [XAUDIO2_MAX_AUDIO_CHANNELS]f32 = @splat(0.0);
+                    for (0..src_ch) |sc| {
+                        const s0 = decodePcmSample(data, pos_int, sc, src_ch, src.format_tag, src.bits_per_sample);
+                        const s1 = decodePcmSample(data, next_int, sc, src_ch, src.format_tag, src.bits_per_sample);
+                        const raw_sample = s0 + (s1 - s0) * frac;
+                        const filtered = base.svf[sc].process(raw_sample, base.filter);
+                        src_samples[sc] = filtered * base.volume * base.channel_volumes[sc];
                     }
-                    routed[dc] = acc;
-                }
 
-                // Apply submix filter/volume/matrix if routed through a SubmixVoice
-                if (target_submix) |sb| {
-                    var sub_filt: [XAUDIO2_MAX_AUDIO_CHANNELS]f32 = @splat(0.0);
-                    for (0..route_dst_ch) |sc| {
-                        sub_filt[sc] = sb.svf[sc].process(routed[sc], sb.filter) * sb.volume * sb.channel_volumes[sc];
-                    }
-                    if (!sb.has_custom_matrix and (sb.matrix_src_ch != route_dst_ch or sb.matrix_dst_ch != dst_ch)) {
-                        sb.initIdentityMatrix(@intCast(route_dst_ch), @intCast(dst_ch));
-                    }
-                    const sm_sc: usize = @min(@as(usize, sb.matrix_src_ch), route_dst_ch);
-                    const sm_dc: usize = @min(@as(usize, sb.matrix_dst_ch), dst_ch);
-                    for (0..sm_dc) |dc| {
-                        var acc: f32 = 0.0;
-                        for (0..sm_sc) |sc| {
-                            acc += sub_filt[sc] * sb.output_matrix[dc * sm_sc + sc];
+                    // Channel matrix mix (Native H)
+                    var routed: [XAUDIO2_MAX_AUDIO_CHANNELS]f32 = @splat(0.0);
+                    const mat_sc: usize = @min(@as(usize, base.matrix_src_ch), src_ch);
+                    const mat_dc: usize = @min(@as(usize, base.matrix_dst_ch), route_dst_ch);
+                    dsp_h.xaudio_dsp_core_h__xaudio_mix_matrix(&src_samples, &base.output_matrix, mat_sc, mat_dc, &routed);
+
+                    // Apply submix filter/volume/matrix if routed through a SubmixVoice
+                    if (target_submix) |sb| {
+                        var sub_filt: [XAUDIO2_MAX_AUDIO_CHANNELS]f32 = @splat(0.0);
+                        for (0..route_dst_ch) |sc| {
+                            sub_filt[sc] = sb.svf[sc].process(routed[sc], sb.filter) * sb.volume * sb.channel_volumes[sc];
                         }
-                        out_interleaved[f * dst_ch + dc] += acc;
+                        if (!sb.has_custom_matrix and (sb.matrix_src_ch != route_dst_ch or sb.matrix_dst_ch != dst_ch)) {
+                            sb.initIdentityMatrix(@intCast(route_dst_ch), @intCast(dst_ch));
+                        }
+                        const sm_sc: usize = @min(@as(usize, sb.matrix_src_ch), route_dst_ch);
+                        const sm_dc: usize = @min(@as(usize, sb.matrix_dst_ch), dst_ch);
+                        for (0..sm_dc) |dc| {
+                            var acc: f32 = 0.0;
+                            for (0..sm_sc) |sc| {
+                                acc += sub_filt[sc] * sb.output_matrix[dc * sm_sc + sc];
+                            }
+                            out_interleaved[f * dst_ch + dc] += acc;
+                        }
+                    } else {
+                        for (0..dst_ch) |dc| {
+                            out_interleaved[f * dst_ch + dc] += routed[dc];
+                        }
                     }
-                } else {
-                    for (0..dst_ch) |dc| {
-                        out_interleaved[f * dst_ch + dc] += routed[dc];
-                    }
+
+                    samples_added += 1;
                 }
 
-                src.samples_played += 1;
+                cur_frame_pos += step;
+
+                if (cur_loops > 0 and !exit_loop and loop_end > loop_begin and cur_frame_pos >= loop_end_f) {
+                    cur_frame_pos = loop_begin_f + (cur_frame_pos - loop_end_f);
+                    if (cur_loops != XAUDIO2_LOOP_INFINITE) {
+                        cur_loops -= 1;
+                    }
+                    loop_ended = true;
+                    f += 1;
+                    break;
+                } else if (cur_frame_pos >= play_end_f) {
+                    buf_finished = true;
+                    f += 1;
+                    break;
+                }
             }
 
-            q.frame_pos += step;
-
-            // Check loop wrap or buffer completion
-            if (q.loops_remaining > 0 and !src.exit_loop_flag and loop_end > loop_begin and q.frame_pos >= @as(f64, @floatFromInt(loop_end))) {
-                q.frame_pos = @as(f64, @floatFromInt(loop_begin)) + (q.frame_pos - @as(f64, @floatFromInt(loop_end)));
-                if (q.loops_remaining != XAUDIO2_LOOP_INFINITE) {
-                    q.loops_remaining -= 1;
-                }
-                if (src.callback) |vcb| vcb.lpVtbl.OnLoopEnd(vcb, q.buf.pContext);
-            } else if (q.frame_pos >= @as(f64, @floatFromInt(play_end))) {
-                // Buffer finished! Pop under lock, then invoke callbacks outside lock.
+            if (buf_finished) {
                 g_lock.lock();
-                const ctx = q.buf.pContext;
-                const eos = (q.buf.Flags & XAUDIO2_END_OF_STREAM) != 0;
-                if (src.queue_count > 0) {
+                src.samples_played += samples_added;
+                const still_same = src.queue_count > 0 and src.queue_head == head_idx;
+                const eos = (q_buf.Flags & XAUDIO2_END_OF_STREAM) != 0;
+                if (still_same) {
                     src.queue_head = @intCast((src.queue_head + 1) % XAUDIO2_MAX_QUEUED_BUFFERS);
                     src.queue_count -= 1;
                 }
                 src.exit_loop_flag = false;
                 g_lock.unlock();
-                if (src.callback) |vcb| {
-                    vcb.lpVtbl.OnBufferEnd(vcb, ctx);
-                    if (eos) vcb.lpVtbl.OnStreamEnd(vcb);
+                if (still_same) {
+                    if (src.callback) |vcb| {
+                        vcb.lpVtbl.OnBufferEnd(vcb, buf_ctx);
+                        if (eos) vcb.lpVtbl.OnStreamEnd(vcb);
+                    }
+                }
+            } else {
+                g_lock.lock();
+                src.samples_played += samples_added;
+                if (src.queue_count > 0 and src.queue_head == head_idx) {
+                    g_source_queues[si][head_idx].frame_pos = cur_frame_pos;
+                    g_source_queues[si][head_idx].loops_remaining = cur_loops;
+                }
+                g_lock.unlock();
+                if (loop_ended) {
+                    if (src.callback) |vcb| vcb.lpVtbl.OnLoopEnd(vcb, buf_ctx);
                 }
             }
         }
@@ -1306,6 +1267,7 @@ pub fn mixAudioFrames(engine_raw: *anyopaque, out_interleaved: []f32, frames: us
         }
     }
     applyVoiceEffectChain(master_base, out_interleaved[0..total_samples], frames, dst_ch);
+    dsp_h.xaudio_dsp_core_h__xaudio_clamp_master_f32(out_interleaved.ptr, total_samples);
 
     eng.quanta_rendered += 1;
     eng.samples_rendered += frames;
@@ -1632,6 +1594,7 @@ const win_rt = if (builtin.os.tag == .windows) struct {
         var p_client: ?*anyopaque = null;
         var p_render: ?*anyopaque = null;
         var h_event: usize = 0;
+        var wasapi_buf_frames: u32 = 960;
 
         const m_idx = eng.master_idx;
         const dst_ch: u16 = if (m_idx >= 0 and g_masters[@intCast(m_idx)].in_use)
@@ -1662,6 +1625,10 @@ const win_rt = if (builtin.os.tag == .windows) struct {
                     const ac_vtbl: *const IAudioClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_client.?))).lpVtbl));
                     // AUDCLNT_SHAREMODE_SHARED = 0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
                     if (ac_vtbl.Initialize(p_client.?, 0, 0x00040000, 200_000, 0, &wfx, null) == 0) {
+                        var got_buf: u32 = 0;
+                        if (ac_vtbl.GetBufferSize(p_client.?, &got_buf) == 0 and got_buf > 0) {
+                            wasapi_buf_frames = got_buf;
+                        }
                         h_event = CreateEventW(null, 0, 0, null);
                         if (h_event != 0) _ = ac_vtbl.SetEventHandle(p_client.?, h_event);
                         _ = ac_vtbl.GetService(p_client.?, &IID_IAudioRenderClient, &p_render);
@@ -1671,7 +1638,7 @@ const win_rt = if (builtin.os.tag == .windows) struct {
             }
         }
 
-        const quantum_frames: u32 = @intCast(@min(@max(dst_rate / 100, 128), PUMP_MAX_FRAMES));
+        const quantum_frames: u32 = dsp_h.xaudio_dsp_core_h__xaudio_quantum_frames(dst_rate, PUMP_MAX_FRAMES);
         const mix_slice = g_pump_mix_bufs[pool_idx][0 .. @as(usize, quantum_frames) * @as(usize, dst_ch)];
 
         while (eng.in_use) {
@@ -1682,6 +1649,29 @@ const win_rt = if (builtin.os.tag == .windows) struct {
             }
             if (!eng.in_use) break;
             if (!eng.running or eng.master_idx < 0) continue;
+
+            if (p_client != null and p_render != null) {
+                const ac_vtbl: *const IAudioClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_client.?))).lpVtbl));
+                const rc_vtbl: *const IAudioRenderClientVtbl = @ptrCast(@alignCast(@as(*const ComObj, @ptrCast(@alignCast(p_render.?))).lpVtbl));
+                var padding: u32 = 0;
+                if (ac_vtbl.GetCurrentPadding(p_client.?, &padding) == 0) {
+                    var submitted_quanta: u32 = 0;
+                    while (submitted_quanta < 2 and dsp_h.xaudio_dsp_core_h__xaudio_wasapi_can_submit(wasapi_buf_frames, padding, quantum_frames)) : (submitted_quanta += 1) {
+                        const mixed = mixAudioFrames(@ptrCast(eng), mix_slice, quantum_frames);
+                        if (mixed == 0) break;
+                        var dst_buf: ?[*]u8 = null;
+                        if (rc_vtbl.GetBuffer(p_render.?, @intCast(mixed), &dst_buf) == 0 and dst_buf != null) {
+                            const src_bytes = std.mem.sliceAsBytes(mix_slice[0 .. mixed * @as(usize, dst_ch)]);
+                            @memcpy(dst_buf.?[0..src_bytes.len], src_bytes);
+                            _ = rc_vtbl.ReleaseBuffer(p_render.?, @intCast(mixed), 0);
+                            padding += @intCast(mixed);
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
 
             const mixed = mixAudioFrames(@ptrCast(eng), mix_slice, quantum_frames);
             if (mixed > 0 and p_render != null) {

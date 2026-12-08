@@ -1,0 +1,441 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 klist.exe (standalone freestanding H).
+# Kerberos Ticket CLI supporting tickets, tgt, purge, sessions, kcd_cache,
+# get <spn>, add_bind, query_bind, purge_bind.
+
+import "win_rt"
+
+g_spn_buf: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+g_new_buf: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+
+@[nogc]
+def krb_reg_key() -> ByteView
+  bv_cstr("Software\\Vodka\\Kerberos")
+end
+
+@[nogc]
+def krb_tickets_val() -> ByteView
+  bv_cstr("CachedSPNs")
+end
+
+@[nogc]
+def krb_purged_val() -> ByteView
+  bv_cstr("Purged")
+end
+
+@[nogc]
+def krb_bind_val() -> ByteView
+  bv_cstr("KdcBinding")
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Usage: klist [-lh <LogonId.HighPart>] [-li <LogonId.LowPart>] [command]")
+  println_cstr("")
+  println_cstr("Commands:")
+  println_cstr("  tickets [-li <id>]         Display cached Kerberos tickets (default)")
+  println_cstr("  tgt [-li <id>]             Display the cached Ticket Granting Ticket (TGT)")
+  println_cstr("  purge [-li <id>]           Delete all cached Kerberos tickets")
+  println_cstr("  sessions                   Display active logon sessions")
+  println_cstr("  kcd_cache                  Display Kerberos Constrained Delegation cache")
+  println_cstr("  get <SPN>                  Request and cache a ticket for the target SPN")
+  println_cstr("  add_bind <domain> <dc>     Add a preferred KDC binding")
+  println_cstr("  query_bind                 Display preferred KDC bindings")
+  println_cstr("  purge_bind                 Clear preferred KDC bindings")
+  println_cstr("  -? | /? | --help           Display this help message")
+end
+
+@[nogc]
+def get_current_user(buf: Ptr[U8], cap: Usize) -> ByteView
+  n = k32_get_environment_variable_a("USERNAME", buf, cap.to_u32)
+  if n > 0 and n.to_usize < cap
+    return ByteView.new(buf, n.to_usize)
+  end
+  bv_cstr("Administrator")
+end
+
+@[nogc]
+def get_current_domain(buf: Ptr[U8], cap: Usize) -> ByteView
+  n = k32_get_environment_variable_a("USERDOMAIN", buf, cap.to_u32)
+  if n > 0 and n.to_usize < cap
+    return ByteView.new(buf, n.to_usize)
+  end
+  comp_len = cap.to_u32
+  if k32_get_computer_name_a(buf, &comp_len) != 0 and comp_len > 0
+    return ByteView.new(buf, comp_len.to_usize)
+  end
+  bv_cstr("WORKGROUP")
+end
+
+@[nogc]
+def is_purged() -> Bool
+  vbuf = StaticArray[U8, 16].zero()
+  n = reg_query_string(c_hkey_cu(), krb_reg_key(), krb_purged_val(), &vbuf[0], 16)
+  if n < 0
+    return false
+  end
+  eql_icase_cstr(ByteView.new(&vbuf[0], n.to_usize), "1")
+end
+
+@[nogc]
+def print_logon_header(logon_id: ByteView) -> Void
+  println_cstr("")
+  print_cstr("Current LogonId is ")
+  println_bv(logon_id)
+  println_cstr("")
+end
+
+@[nogc]
+def print_ticket_entry(idx: Usize, user: ByteView, domain: ByteView, spn: ByteView, flags: Ptr[U8]) -> Void
+  print_cstr("#")
+  print_u64(idx.to_u64)
+  print_cstr(">\tClient: ")
+  print_bv(user)
+  print_cstr(" @ ")
+  println_bv(domain)
+  print_cstr("\tServer: ")
+  print_bv(spn)
+  print_cstr(" @ ")
+  println_bv(domain)
+  println_cstr("\tKerbTicket Encryption Type: AES-256-CTS-HMAC-SHA1-96")
+  print_cstr("\tTicket Flags 0x40e10000 -> ")
+  println_cstr(flags)
+  println_cstr("\tStart Time: 1/1/2026 0:00:00 (local)")
+  println_cstr("\tEnd Time:   1/1/2026 10:00:00 (local)")
+  println_cstr("\tRenew Time: 1/8/2026 0:00:00 (local)")
+  println_cstr("\tSession Key Type: AES-256-CTS-HMAC-SHA1-96")
+  println_cstr("\tCache Flags: 0x1 -> PRIMARY")
+  println_cstr("\tKdc Called: localhost")
+  println_cstr("")
+end
+
+@[nogc]
+def copy_concat3(dst: Ptr[U8], cap: Usize, a: ByteView, b: ByteView, c: ByteView) -> ByteView
+  pos: Usize = 0
+  i: Usize = 0
+  while i < a.len and pos < cap
+    dst[pos] = a.ptr[i]
+    pos += 1
+    i += 1
+  end
+  i = 0
+  while i < b.len and pos < cap
+    dst[pos] = b.ptr[i]
+    pos += 1
+    i += 1
+  end
+  i = 0
+  while i < c.len and pos < cap
+    dst[pos] = c.ptr[i]
+    pos += 1
+    i += 1
+  end
+  ByteView.new(dst, pos)
+end
+
+@[nogc]
+def cmd_tickets(logon_id: ByteView) -> Void
+  ubuf = StaticArray[U8, 128].zero()
+  dbuf = StaticArray[U8, 128].zero()
+  user = get_current_user(&ubuf[0], 128)
+  domain = get_current_domain(&dbuf[0], 128)
+
+  print_logon_header(logon_id)
+
+  n_spns = reg_query_string(c_hkey_cu(), krb_reg_key(), krb_tickets_val(), &g_spn_buf[0], 2048)
+  spns = bv_cstr("")
+  if n_spns >= 0
+    spns = ByteView.new(&g_spn_buf[0], n_spns.to_usize)
+  end
+  purged = is_purged()
+
+  extra_count: Usize = 0
+  pos: Usize = 0
+  while pos < spns.len
+    seg_start = pos
+    while pos < spns.len and spns.ptr[pos] != 59
+      pos += 1
+    end
+    if pos > seg_start
+      extra_count += 1
+    end
+    if pos < spns.len
+      pos += 1
+    end
+  end
+
+  base_count: Usize = 1
+  if purged
+    base_count = 0
+  end
+  total = base_count + extra_count
+  print_cstr("Cached Tickets: (")
+  print_u64(total.to_u64)
+  println_cstr(")")
+  println_cstr("")
+
+  idx: Usize = 0
+  if not purged
+    krbtgt_buf = StaticArray[U8, 192].zero()
+    krbtgt = copy_concat3(&krbtgt_buf[0], 192, bv_cstr("krbtgt/"), domain, bv_cstr(""))
+    print_ticket_entry(idx, user, domain, krbtgt, "forwardable renewable initial pre_authent name_canonicalize")
+    idx += 1
+  end
+
+  pos = 0
+  while pos < spns.len
+    seg_start = pos
+    while pos < spns.len and spns.ptr[pos] != 59
+      pos += 1
+    end
+    if pos > seg_start
+      seg = bv_sub(spns, seg_start, pos)
+      print_ticket_entry(idx, user, domain, seg, "forwardable renewable pre_authent ok_as_delegate")
+      idx += 1
+    end
+    if pos < spns.len
+      pos += 1
+    end
+  end
+end
+
+@[nogc]
+def cmd_tgt(logon_id: ByteView) -> Void
+  ubuf = StaticArray[U8, 128].zero()
+  dbuf = StaticArray[U8, 128].zero()
+  user = get_current_user(&ubuf[0], 128)
+  domain = get_current_domain(&dbuf[0], 128)
+
+  print_logon_header(logon_id)
+  if is_purged()
+    println_cstr("Cached TGT: (0)")
+    println_cstr("Error: No cached TGT found.")
+    return
+  end
+
+  println_cstr("Cached TGT:")
+  println_cstr("")
+  print_cstr("ServiceName        : krbtgt/")
+  println_bv(domain)
+  print_cstr("TargetName         : krbtgt/")
+  println_bv(domain)
+  print_cstr("FullServiceName    : ")
+  println_bv(user)
+  print_cstr("DomainName         : ")
+  println_bv(domain)
+  print_cstr("TargetDomainName   : ")
+  println_bv(domain)
+  println_cstr("TicketFlags        : 0x40e10000 -> forwardable renewable initial pre_authent name_canonicalize")
+  println_cstr("SessionKey         : KeyType 0x12 - AES-256-CTS-HMAC-SHA1-96")
+  println_cstr("StartTime          : 1/1/2026 0:00:00 (local)")
+  println_cstr("EndTime            : 1/1/2026 10:00:00 (local)")
+  println_cstr("RenewUntil         : 1/8/2026 0:00:00 (local)")
+  println_cstr("TimeSkew           : 0:00 minute(s)")
+  println_cstr("EncodedTicketSize  : 1420")
+  println_cstr("")
+end
+
+@[nogc]
+def cmd_purge(logon_id: ByteView) -> Void
+  print_logon_header(logon_id)
+  println_cstr("\tDeleting all tickets:")
+  _ = reg_set_string(c_hkey_cu(), krb_reg_key(), krb_purged_val(), bv_cstr("1"))
+  _ = reg_delete_value(c_hkey_cu(), krb_reg_key(), krb_tickets_val())
+  println_cstr("\tTicket(s) purged!")
+end
+
+@[nogc]
+def cmd_sessions(logon_id: ByteView) -> Void
+  ubuf = StaticArray[U8, 128].zero()
+  dbuf = StaticArray[U8, 128].zero()
+  user = get_current_user(&ubuf[0], 128)
+  domain = get_current_domain(&dbuf[0], 128)
+
+  print_logon_header(logon_id)
+  println_cstr("Authenticated Logon Sessions:")
+  println_cstr("")
+  print_cstr("[0] Session 1 ")
+  print_bv(logon_id)
+  print_cstr(" ")
+  print_bv(domain)
+  print_cstr("\\")
+  print_bv(user)
+  println_cstr(" Negotiate:Interactive")
+  println_cstr("[1] Session 0 0:0x3e7 NT AUTHORITY\\SYSTEM Kerberos:System")
+  println_cstr("")
+end
+
+@[nogc]
+def cmd_kcd_cache(logon_id: ByteView) -> Void
+  print_logon_header(logon_id)
+  println_cstr("KCD Cache Entries: (0)")
+  println_cstr("")
+end
+
+@[nogc]
+def cmd_get_spn(logon_id: ByteView, spn: ByteView) -> Void
+  ubuf = StaticArray[U8, 128].zero()
+  dbuf = StaticArray[U8, 128].zero()
+  user = get_current_user(&ubuf[0], 128)
+  domain = get_current_domain(&dbuf[0], 128)
+
+  n_ex = reg_query_string(c_hkey_cu(), krb_reg_key(), krb_tickets_val(), &g_spn_buf[0], 2048)
+  existing = bv_cstr("")
+  if n_ex >= 0
+    existing = ByteView.new(&g_spn_buf[0], n_ex.to_usize)
+  end
+
+  already = false
+  pos: Usize = 0
+  while pos < existing.len
+    seg_start = pos
+    while pos < existing.len and existing.ptr[pos] != 59
+      pos += 1
+    end
+    if pos > seg_start
+      seg = bv_sub(existing, seg_start, pos)
+      if eql_ignore_case(seg, spn)
+        already = true
+        break
+      end
+    end
+    if pos < existing.len
+      pos += 1
+    end
+  end
+
+  if not already
+    updated = spn
+    if existing.len == 0
+      updated = copy_concat3(&g_new_buf[0], 2048, spn, bv_cstr(""), bv_cstr(""))
+    else
+      updated = copy_concat3(&g_new_buf[0], 2048, existing, bv_cstr(";"), spn)
+    end
+    _ = reg_set_string(c_hkey_cu(), krb_reg_key(), krb_tickets_val(), updated)
+  end
+  _ = reg_set_string(c_hkey_cu(), krb_reg_key(), krb_purged_val(), bv_cstr("0"))
+
+  print_logon_header(logon_id)
+  print_cstr("A ticket to ")
+  print_bv(spn)
+  println_cstr(" has been retrieved successfully.")
+  println_cstr("")
+  print_ticket_entry(0, user, domain, spn, "forwardable renewable pre_authent ok_as_delegate")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  logon_id = bv_cstr("0:0x3e7")
+  cmd: ByteView? = nil
+  arg1: ByteView? = nil
+  arg2: ByteView? = nil
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "--help") or eql_icase_cstr(arg, "help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    end
+    if eql_icase_cstr(arg, "-li") or eql_icase_cstr(arg, "-lh")
+      v_opt = arg_iter_next(&args)
+      if v_opt != nil
+        logon_id = v_opt
+      end
+      next
+    end
+    if cmd == nil
+      cmd = arg
+    elsif arg1 == nil
+      arg1 = arg
+    elsif arg2 == nil
+      arg2 = arg
+    end
+  end
+
+  op = bv_cstr("tickets")
+  if cmd != nil
+    op = cmd
+  end
+
+  if eql_icase_cstr(op, "tickets")
+    cmd_tickets(logon_id)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "tgt")
+    cmd_tgt(logon_id)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "purge")
+    cmd_purge(logon_id)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "sessions")
+    cmd_sessions(logon_id)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "kcd_cache")
+    cmd_kcd_cache(logon_id)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "get")
+    if arg1 == nil
+      eprintln_cstr("Error: klist get requires a target SPN (e.g. klist get host/server.domain).")
+      k32_exit_process(1)
+      return
+    end
+    cmd_get_spn(logon_id, arg1)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "add_bind")
+    if arg1 == nil or arg2 == nil
+      eprintln_cstr("Error: klist add_bind requires <domain> <kdc>.")
+      k32_exit_process(1)
+      return
+    end
+    bbuf = StaticArray[U8, 256].zero()
+    entry = copy_concat3(&bbuf[0], 256, arg1, bv_cstr("="), arg2)
+    _ = reg_set_string(c_hkey_cu(), krb_reg_key(), krb_bind_val(), entry)
+    print_cstr("Added KDC binding: ")
+    println_bv(entry)
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "query_bind")
+    bbuf = StaticArray[U8, 256].zero()
+    nb = reg_query_string(c_hkey_cu(), krb_reg_key(), krb_bind_val(), &bbuf[0], 256)
+    if nb >= 0
+      print_cstr("Preferred KDC Binding: ")
+      println_bv(ByteView.new(&bbuf[0], nb.to_usize))
+    else
+      println_cstr("No preferred KDC bindings configured.")
+    end
+    k32_exit_process(0)
+    return
+  end
+  if eql_icase_cstr(op, "purge_bind")
+    _ = reg_delete_value(c_hkey_cu(), krb_reg_key(), krb_bind_val())
+    println_cstr("Preferred KDC bindings purged.")
+    k32_exit_process(0)
+    return
+  end
+
+  eprint_cstr("Unknown command: ")
+  eprintln_bv(op)
+  k32_exit_process(1)
+end

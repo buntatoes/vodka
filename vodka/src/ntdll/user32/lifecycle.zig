@@ -52,6 +52,7 @@ pub const WindowLifecycle = struct {
         };
     }
 
+    // If a tiny hidden helper window suddenly grows into a real window, stop treating it like a disposable fart in the wind.
     pub fn onResize(self: *WindowLifecycle, width: i32, height: i32) void {
         if (self.phase == .empty or self.phase == .destroyed) return;
         if (self.role == .helper_probe and width >= MIN_INTERACTIVE_EXTENT and height >= MIN_INTERACTIVE_EXTENT) {

@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Standalone Native H unit & contract tests for vodka/src/ntdll/audio_thunks.hln.
+
+import "std/test" as t
+import "audio_thunks"
+
+def test_audio_core_pacing_and_ring_wrap() -> Void
+  t.assert_eq(audio_frame_bytes(2, 32).to_i64, 8, "stereo f32 frame bytes")
+  t.assert_eq(audio_frame_bytes(2, 16).to_i64, 4, "stereo s16 frame bytes")
+  t.assert_eq(audio_frame_bytes(0, 8).to_i64, 2, "minimum frame bytes clamp")
+  t.assert_eq(audio_alsa_high_water(48000).to_i64, 4000, "48kHz high water")
+  t.assert_eq(audio_alsa_high_water(44100).to_i64, 3840, "44.1kHz high water floor")
+  t.assert(!audio_should_throttle_alsa(3999, 48000), "below high water writes")
+  t.assert(audio_should_throttle_alsa(4000, 48000), "at high water throttles")
+  t.assert(audio_should_throttle_alsa(5000, 48000), "above high water throttles")
+  t.assert_eq(audio_alsa_period_chunk(48000, 1920).to_i64, 480, "48kHz 10ms period chunk")
+  t.assert_eq(audio_alsa_period_chunk(44100, 1920).to_i64, 441, "44.1kHz 10ms period chunk")
+  t.assert_eq(audio_alsa_period_chunk(96000, 1920).to_i64, 960, "96kHz 10ms period chunk")
+  t.assert_eq(audio_alsa_period_chunk(48000, 200).to_i64, 200, "avail cap")
+  t.assert_eq(audio_alsa_preroll_frames(48000).to_i64, 480, "48kHz preroll")
+  t.assert_eq(audio_wasapi_padding(500, 100, 960).to_i64, 400, "wasapi padding")
+  t.assert_eq(audio_wasapi_padding(5000, 100, 960).to_i64, 960, "wasapi padding clamped")
+  t.assert(audio_should_signal_event(true, false, false, 960, 0, 960), "signal while running")
+  t.assert(!audio_should_signal_event(false, false, false, 0, 0, 960), "quiet when stopped")
+
+  # Ring buffer wrap-around write + read verification
+  ring: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  src: StaticArray[U8, 24] = StaticArray[U8, 24].zero()
+  dst: StaticArray[U8, 24] = StaticArray[U8, 24].zero()
+  i: Usize = 0
+  while i < 24
+    src[i] = (i + 10).to_u8
+    i = i + 1
+  end
+  res: RingWriteResult = audio_ring_write(&ring[0], &src[0], 13, 13, 6, 4, 16)
+  t.assert(!res.overflowed, "no overflow")
+  t.assert_eq(res.new_write_pos.to_i64, 19, "write pos advanced")
+  audio_ring_read(&dst[0], &ring[0], 13, 6, 4, 16)
+  j: Usize = 0
+  while j < 24
+    t.assert_eq(dst[j].to_i64, src[j].to_i64, "ring wrap byte match")
+    j = j + 1
+  end
+end
+
+def test_wasapi_com_lifecycle_and_winmm_resolver() -> Void
+  enum_raw: Ptr[U8] = audio_get_mm_device_enumerator()
+  enum_obj: Ptr[MMDeviceEnumeratorObj] = bitcast[Ptr[MMDeviceEnumeratorObj]](enum_raw)
+  enum_vtbl_opt: Ptr[IMMDeviceEnumeratorVtbl]? = enum_obj.lp_vtbl
+  t.assert(enum_vtbl_opt != nil, "enumerator vtable wired")
+  if enum_vtbl_opt == nil
+    return
+  end
+
+  # Resolve WinMM thunks (and confirm XAudio2Create/DirectSoundCreate8 are NOT hijacked)
+  t.assert(audio_resolve_thunk("waveOutGetNumDevs", 17) != 0, "waveOutGetNumDevs resolved")
+  t.assert(audio_resolve_thunk("waveInOpen", 10) != 0, "waveInOpen resolved")
+  t.assert_eq(audio_resolve_thunk("XAudio2Create", 13).to_i64, 0, "XAudio2Create not hijacked")
+  t.assert_eq(audio_resolve_thunk("DirectSoundCreate8", 18).to_i64, 0, "DirectSoundCreate8 not hijacked")
+
+  # Direct COM calls through Win64 vtables from H
+  enum_vtbl: Ptr[IMMDeviceEnumeratorVtbl] = enum_vtbl_opt
+  dev_raw_opt: Ptr[U8]? = nil
+  f_get_def = enum_vtbl.get_default_audio_endpoint
+  t.assert_eq(f_get_def(enum_raw, 0, 0, &dev_raw_opt).to_i64, 0, "GetDefaultAudioEndpoint render")
+  t.assert(dev_raw_opt != nil, "render device non-null")
+  if dev_raw_opt == nil
+    return
+  end
+  dev_raw: Ptr[U8] = dev_raw_opt
+
+  dev_obj: Ptr[MMDeviceObj] = bitcast[Ptr[MMDeviceObj]](dev_raw)
+  dev_vtbl_opt: Ptr[IMMDeviceVtbl]? = dev_obj.lp_vtbl
+  if dev_vtbl_opt == nil
+    t.assert(false, "dev vtable non-null")
+    return
+  end
+  dev_vtbl: Ptr[IMMDeviceVtbl] = dev_vtbl_opt
+  ac_raw_opt: Ptr[U8]? = nil
+  f_act = dev_vtbl.activate
+  t.assert_eq(f_act(dev_raw, nil, 0x17, nil, &ac_raw_opt).to_i64, 0, "IMMDevice::Activate")
+  t.assert(ac_raw_opt != nil, "IAudioClient non-null")
+  if ac_raw_opt == nil
+    return
+  end
+  ac_raw: Ptr[U8] = ac_raw_opt
+
+  ac_obj: Ptr[AudioClientObj] = bitcast[Ptr[AudioClientObj]](ac_raw)
+  ac_vtbl_opt: Ptr[IAudioClientVtbl]? = ac_obj.lp_vtbl
+  if ac_vtbl_opt == nil
+    t.assert(false, "ac vtable non-null")
+    return
+  end
+  ac_vtbl: Ptr[IAudioClientVtbl] = ac_vtbl_opt
+  mix_fmt_opt: Ptr[WaveFormatEx]? = nil
+  f_mix = ac_vtbl.get_mix_format
+  t.assert_eq(f_mix(ac_raw, &mix_fmt_opt).to_i64, 0, "GetMixFormat")
+  t.assert(mix_fmt_opt != nil, "mix_fmt non-null")
+  if mix_fmt_opt == nil
+    return
+  end
+  mf: Ptr[WaveFormatEx] = mix_fmt_opt
+  t.assert_eq(mf.n_samples_per_sec.to_i64, 48000, "48kHz mix format")
+  t.assert_eq(mf.n_channels.to_i64, 2, "stereo mix format")
+
+  f_init = ac_vtbl.initialize
+  t.assert_eq(f_init(ac_raw, 0, 0, 200000, 0, mf, nil).to_i64, 0, "IAudioClient::Initialize")
+  buf_frames: U32 = 0
+  f_bs = ac_vtbl.get_buffer_size
+  t.assert_eq(f_bs(ac_raw, &buf_frames).to_i64, 0, "GetBufferSize")
+  t.assert_eq(buf_frames.to_i64, 960, "20ms @ 48kHz = 960 frames")
+
+  rc_raw_opt: Ptr[U8]? = nil
+  f_gs = ac_vtbl.get_service
+  t.assert_eq(f_gs(ac_raw, nil, &rc_raw_opt).to_i64, 0, "GetService IAudioRenderClient")
+  t.assert(rc_raw_opt != nil, "render client non-null")
+  if rc_raw_opt == nil
+    return
+  end
+  rc_raw: Ptr[U8] = rc_raw_opt
+
+  rc_obj: Ptr[AudioRenderClientObj] = bitcast[Ptr[AudioRenderClientObj]](rc_raw)
+  rc_vtbl_opt: Ptr[IAudioRenderClientVtbl]? = rc_obj.lp_vtbl
+  if rc_vtbl_opt == nil
+    t.assert(false, "rc vtable non-null")
+    return
+  end
+  rc_vtbl: Ptr[IAudioRenderClientVtbl] = rc_vtbl_opt
+  buf_ptr: Ptr[U8]? = nil
+  f_gb = rc_vtbl.get_buffer
+  f_rb = rc_vtbl.release_buffer
+  t.assert_eq(f_gb(rc_raw, 256, &buf_ptr).to_i64, 0, "GetBuffer 256")
+  t.assert(buf_ptr != nil, "staging buffer non-null")
+  t.assert_eq(f_rb(rc_raw, 256, 0x2).to_i64, 0, "ReleaseBuffer 256 silent")
+
+  pad: U32 = 0
+  f_pad = ac_vtbl.get_current_padding
+  t.assert_eq(f_pad(ac_raw, &pad).to_i64, 0, "GetCurrentPadding")
+  t.assert_eq(pad.to_i64, 256, "padding reflects 256 queued frames")
+
+  tel: AudioTelemetry = AudioTelemetry.zero()
+  audio_get_telemetry(&tel)
+  t.assert_eq(tel.frames_written.to_i64, 256, "telemetry frames_written")
+  t.assert_eq(tel.sample_rate.to_i64, 48000, "telemetry sample_rate")
+  t.assert_eq(tel.buffer_frames.to_i64, 960, "telemetry buffer_frames")
+
+  f_reset = ac_vtbl.reset
+  t.assert_eq(f_reset(ac_raw).to_i64, 0, "Reset")
+  t.assert_eq(f_pad(ac_raw, &pad).to_i64, 0, "GetCurrentPadding post-reset")
+  t.assert_eq(pad.to_i64, 0, "padding zero after reset")
+
+  f_rel = ac_vtbl.release
+  t.assert_eq(f_rel(ac_raw).to_i64, 0, "IAudioClient::Release")
+  free(bitcast[Ptr[U8]?](mf))
+
+  # WinMM waveOut caps + open/write/close
+  t.assert_eq(thunk_wave_out_get_num_devs().to_i64, 1, "waveOutGetNumDevs")
+  t.assert_eq(thunk_wave_in_get_num_devs().to_i64, 1, "waveInGetNumDevs")
+  caps_a: WaveOutCapsA = WaveOutCapsA.zero()
+  t.assert_eq(thunk_wave_out_get_dev_caps_a(0, bitcast[Ptr[U8]?](&caps_a), 52).to_i64, 0, "waveOutGetDevCapsA")
+  t.assert_eq(caps_a.w_channels.to_i64, 2, "waveOut stereo")
+  hwo: Usize = 0
+  t.assert_eq(thunk_wave_out_open(&hwo, 0, nil, 0, 0, 0).to_i64, 0, "waveOutOpen")
+  t.assert(hwo != 0, "waveOut handle assigned")
+  t.assert_eq(thunk_wave_out_close(hwo).to_i64, 0, "waveOutClose")
+end

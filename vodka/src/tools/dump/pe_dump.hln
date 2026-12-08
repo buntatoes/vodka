@@ -1,0 +1,890 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka binary inspector: Deep PE32 & PE32+ (PE64) parser.
+# Opens PE headers like a mechanic popping the hood and immediately sighing.
+
+import "std/result" as result
+import "dump_util" as u
+import "pdb_dump" as pdb_dump
+import "res_dump" as res_dump
+import "coff_dump" as coff_dump
+
+struct PeDumpOptions
+  headers: Bool
+  sections: Bool
+  exports: Bool
+  imports: Bool
+  relocs: Bool
+  debug: Bool
+  tls: Bool
+  pdata: Bool
+  resources: Bool
+end
+
+def pe_options_all() -> PeDumpOptions
+  PeDumpOptions.new(true, true, true, true, true, true, true, true, true)
+end
+
+def pe_options_headers_only() -> PeDumpOptions
+  PeDumpOptions.new(true, false, false, false, false, false, false, false, false)
+end
+
+def pe_options_none() -> PeDumpOptions
+  PeDumpOptions.new(false, false, false, false, false, false, false, false, false)
+end
+
+struct PeSectionInfo
+  name: String
+  virtual_size: U32
+  virtual_address: U32
+  raw_size: U32
+  raw_ptr: U32
+  reloc_ptr: U32
+  num_relocs: U16
+  characteristics: U32
+end
+
+struct PeDataDir
+  rva: U32
+  size: U32
+end
+
+def data_dir_name(idx: Usize) -> String
+  match idx
+  when 0
+    "Export"
+  when 1
+    "Import"
+  when 2
+    "Resource"
+  when 3
+    "Exception"
+  when 4
+    "Security"
+  when 5
+    "BaseReloc"
+  when 6
+    "Debug"
+  when 7
+    "Architecture"
+  when 8
+    "GlobalPtr"
+  when 9
+    "TLS"
+  when 10
+    "LoadConfig"
+  when 11
+    "BoundImport"
+  when 12
+    "IAT"
+  when 13
+    "DelayImport"
+  when 14
+    "CLRRuntime"
+  when 15
+    "Reserved"
+  else
+    "Unknown"
+  end
+end
+
+def is_pe(data: Slice[U8]) -> Bool
+  if data.len < 64 or data[0] != 'M' or data[1] != 'Z'
+    return false
+  end
+  lfanew = u.read_u32_le(data, 0x3C).to_usize
+  if lfanew > data.len or data.len - lfanew < 24
+    return false
+  end
+  data[lfanew] == 'P' and data[lfanew + 1] == 'E' and data[lfanew + 2] == 0 and data[lfanew + 3] == 0
+end
+
+def rva_to_offset(rva: U32, sections: Array[PeSectionInfo], size_of_headers: U32, file_len: Usize) -> Usize?
+  i: Usize = 0
+  while i < sections.len
+    s = sections[i]
+    span = u.max_u32(s.virtual_size, s.raw_size)
+    if rva >= s.virtual_address and rva.to_u64 < s.virtual_address.to_u64 + span.to_u64
+      delta = rva - s.virtual_address
+      if delta < s.raw_size
+        off = s.raw_ptr.to_usize + delta.to_usize
+        if off < file_len
+          return off
+        end
+      end
+      return nil
+    end
+    i += 1
+  end
+  if rva < size_of_headers and rva.to_usize < file_len
+    return rva.to_usize
+  end
+  nil
+end
+
+def subsystem_name(sub: U16) -> String
+  match sub
+  when 1
+    "NATIVE"
+  when 2
+    "WINDOWS_GUI"
+  when 3
+    "WINDOWS_CUI"
+  when 5
+    "OS2_CUI"
+  when 7
+    "POSIX_CUI"
+  when 9
+    "WINDOWS_CE_GUI"
+  when 10
+    "EFI_APPLICATION"
+  when 11
+    "EFI_BOOT_SERVICE_DRIVER"
+  when 12
+    "EFI_RUNTIME_DRIVER"
+  when 14
+    "XBOX"
+  else
+    "UNKNOWN"
+  end
+end
+
+def debug_type_name(dtype: U32) -> String
+  match dtype
+  when 0
+    "UNKNOWN"
+  when 1
+    "COFF"
+  when 2
+    "CODEVIEW"
+  when 3
+    "FPO"
+  when 4
+    "MISC"
+  when 5
+    "EXCEPTION"
+  when 6
+    "FIXUP"
+  when 7
+    "OMAP_TO_SRC"
+  when 8
+    "OMAP_FROM_SRC"
+  when 9
+    "BORLAND"
+  when 12
+    "CLSID"
+  when 16
+    "REPRO"
+  when 20
+    "EX_DLLCHARACTERISTICS"
+  else
+    "OTHER"
+  end
+end
+
+def reloc_type_name(rtype: U16) -> String
+  match rtype
+  when 0
+    "ABSOLUTE"
+  when 1
+    "HIGH"
+  when 2
+    "LOW"
+  when 3
+    "HIGHLOW"
+  when 4
+    "HIGHADJ"
+  when 5
+    "ARM_MOV32"
+  when 7
+    "THUMB_MOV32"
+  when 9
+    "IA64_IMM64"
+  when 10
+    "DIR64"
+  else
+    "OTHER"
+  end
+end
+
+def dump_rich_header(data: Slice[U8], lfanew: Usize, out: Array[U8]) -> Void
+  stub_end = u.min_usize(lfanew, data.len)
+  if stub_end < 0x80
+    return
+  end
+  rich_pos_opt = u.index_of_str(data.slice(0, stub_end), 0x40, "Rich")
+  if rich_pos_opt == nil
+    return
+  end
+  abs_rich = rich_pos_opt
+  if abs_rich + 8 > stub_end
+    return
+  end
+
+  xor_key = u.read_u32_le(data, abs_rich + 4)
+  dans_magic: U32 = 0x536E6144
+  encoded_dans = dans_magic ^ xor_key
+
+  dans_pos: Usize? = nil
+  scan: Usize = 0x40
+  while scan + 4 <= abs_rich
+    if u.read_u32_le(data, scan) == encoded_dans
+      dans_pos = scan
+      break
+    end
+    scan += 4
+  end
+  if dans_pos == nil
+    return
+  end
+  start = dans_pos
+  u.push_str(out, "\nRich Header (XOR Key: 0x#{u.hex_u32(xor_key)}, DanS @ 0x#{u.hex_upper(start.to_u64, 2)} .. Rich @ 0x#{u.hex_upper(abs_rich.to_u64, 2)}):\n")
+
+  pos = start + 16
+  idx: Usize = 0
+  while pos + 8 <= abs_rich
+    comp_id = u.read_u32_le(data, pos) ^ xor_key
+    count = u.read_u32_le(data, pos + 4) ^ xor_key
+    prod_id = ((comp_id >> 16) & 0xFFFF).to_u16
+    build_num = (comp_id & 0xFFFF).to_u16
+    u.push_str(out, "  [#{u.pad_dec_u64(idx.to_u64, 2)}] ProdID=0x#{u.hex_u16(prod_id)} (#{u.pad_dec_u64(prod_id.to_u64, 3)}) Build=#{u.pad_dec_u64(build_num.to_u64, 5)} Count=#{count}\n")
+    idx += 1
+    pos += 8
+  end
+end
+
+def dump_exports(data: Slice[U8], dir: PeDataDir, sections: Array[PeSectionInfo], size_of_headers: U32, out: Array[U8]) -> Void
+  if dir.rva == 0 or dir.size == 0
+    return
+  end
+  off_opt = rva_to_offset(dir.rva, sections, size_of_headers, data.len)
+  if off_opt == nil
+    return
+  end
+  off = off_opt
+  if off + 40 > data.len
+    return
+  end
+
+  name_rva = u.read_u32_le(data, off + 12)
+  ord_base = u.read_u32_le(data, off + 16)
+  num_funcs = u.read_u32_le(data, off + 20)
+  num_names = u.read_u32_le(data, off + 24)
+  addr_funcs_rva = u.read_u32_le(data, off + 28)
+  addr_names_rva = u.read_u32_le(data, off + 32)
+  addr_ords_rva = u.read_u32_le(data, off + 36)
+
+  dll_name = ""
+  no_opt = rva_to_offset(name_rva, sections, size_of_headers, data.len)
+  if no_opt != nil
+    dll_name = u.read_c_string(data, no_opt)
+  end
+
+  u.push_str(out, "\nExport Directory (RVA=0x#{u.hex_u32(dir.rva)}, Size=#{dir.size}):\n")
+  u.push_str(out, "  DLL Name:          #{dll_name}\n")
+  u.push_str(out, "  Ordinal Base:      #{ord_base}\n")
+  u.push_str(out, "  Functions:         #{num_funcs}, Named: #{num_names}\n")
+
+  funcs_off_opt = rva_to_offset(addr_funcs_rva, sections, size_of_headers, data.len)
+  if funcs_off_opt == nil
+    return
+  end
+  funcs_off = funcs_off_opt
+  names_off_opt = rva_to_offset(addr_names_rva, sections, size_of_headers, data.len)
+  ords_off_opt = rva_to_offset(addr_ords_rva, sections, size_of_headers, data.len)
+
+  max_funcs = (data.len - funcs_off) / 4
+  eff_funcs = u.min_usize(num_funcs.to_usize, max_funcs)
+
+  name_by_idx = Array[String?].new()
+  k: Usize = 0
+  while k < eff_funcs
+    name_by_idx.push(nil)
+    k += 1
+  end
+
+  if names_off_opt != nil and ords_off_opt != nil
+    names_off = names_off_opt
+    ords_off = ords_off_opt
+    ni: Usize = 0
+    while ni < num_names.to_usize
+      no = names_off + ni * 4
+      oo = ords_off + ni * 2
+      if no + 4 > data.len or oo + 2 > data.len
+        break
+      end
+      nrva = u.read_u32_le(data, no)
+      fidx = u.read_u16_le(data, oo).to_usize
+      if fidx < eff_funcs
+        stroff_opt = rva_to_offset(nrva, sections, size_of_headers, data.len)
+        if stroff_opt != nil
+          name_by_idx[fidx] = u.read_c_string(data, stroff_opt)
+        end
+      end
+      ni += 1
+    end
+  end
+
+  fi: Usize = 0
+  while fi < eff_funcs
+    fo = funcs_off + fi * 4
+    if fo + 4 > data.len
+      break
+    end
+    frva = u.read_u32_le(data, fo)
+    if frva == 0
+      fi += 1
+      next
+    end
+    ord = ord_base + fi.to_u32
+    ename = name_by_idx[fi] ?? "<ordinal-only>"
+    if frva >= dir.rva and frva.to_u64 < dir.rva.to_u64 + dir.size.to_u64
+      fwd = ""
+      fwdo_opt = rva_to_offset(frva, sections, size_of_headers, data.len)
+      if fwdo_opt != nil
+        fwd = u.read_c_string(data, fwdo_opt)
+      end
+      u.push_str(out, "  Ord #{u.pad_dec_u64(ord.to_u64, 4)}  RVA=0x#{u.hex_u32(frva)}  #{ename}  -> #{fwd} (forwarded)\n")
+    else
+      u.push_str(out, "  Ord #{u.pad_dec_u64(ord.to_u64, 4)}  RVA=0x#{u.hex_u32(frva)}  #{ename}\n")
+    end
+    fi += 1
+  end
+end
+
+def dump_imports(data: Slice[U8], dir: PeDataDir, is_pe64: Bool, sections: Array[PeSectionInfo], size_of_headers: U32, out: Array[U8]) -> Void
+  if dir.rva == 0 or dir.size == 0
+    return
+  end
+  base_off_opt = rva_to_offset(dir.rva, sections, size_of_headers, data.len)
+  if base_off_opt == nil
+    return
+  end
+  base_off = base_off_opt
+
+  u.push_str(out, "\nImport Directory (RVA=0x#{u.hex_u32(dir.rva)}, Size=#{dir.size}):\n")
+
+  pos = base_off
+  while pos + 20 <= data.len
+    orig_first_thunk = u.read_u32_le(data, pos)
+    name_rva = u.read_u32_le(data, pos + 12)
+    first_thunk = u.read_u32_le(data, pos + 16)
+    if orig_first_thunk == 0 and name_rva == 0 and first_thunk == 0
+      break
+    end
+
+    dll_name = "<unknown>"
+    no_opt = rva_to_offset(name_rva, sections, size_of_headers, data.len)
+    if no_opt != nil
+      dll_name = u.read_c_string(data, no_opt)
+    end
+    u.push_str(out, "  DLL: #{dll_name} (ILT=0x#{u.hex_u32(orig_first_thunk)}, IAT=0x#{u.hex_u32(first_thunk)})\n")
+
+    thunk_rva = first_thunk
+    if orig_first_thunk != 0
+      thunk_rva = orig_first_thunk
+    end
+    thunk_off_opt = rva_to_offset(thunk_rva, sections, size_of_headers, data.len)
+    if thunk_off_opt == nil
+      pos += 20
+      next
+    end
+    thunk_off = thunk_off_opt
+    entry_sz: Usize = 4
+    if is_pe64
+      entry_sz = 8
+    end
+
+    tpos = thunk_off
+    while tpos + entry_sz <= data.len
+      if is_pe64
+        val = u.read_u64_le(data, tpos)
+        if val == 0
+          break
+        end
+        if (val & 0x8000000000000000.to_u64) != 0
+          u.push_str(out, "    Ordinal ##{val & 0xFFFF}\n")
+        else
+          ibn_rva = (val & 0xFFFFFFFF).to_u32
+          io_opt = rva_to_offset(ibn_rva, sections, size_of_headers, data.len)
+          if io_opt != nil
+            io_off = io_opt
+            if io_off + 2 <= data.len
+              hint = u.read_u16_le(data, io_off)
+              fname = u.read_c_string(data, io_off + 2)
+              u.push_str(out, "    Hint #{u.pad_dec_u64(hint.to_u64, 4)}: #{fname}\n")
+            end
+          end
+        end
+      else
+        val = u.read_u32_le(data, tpos)
+        if val == 0
+          break
+        end
+        if (val & 0x80000000.to_u32) != 0
+          u.push_str(out, "    Ordinal ##{val & 0xFFFF}\n")
+        else
+          io_opt = rva_to_offset(val, sections, size_of_headers, data.len)
+          if io_opt != nil
+            io_off = io_opt
+            if io_off + 2 <= data.len
+              hint = u.read_u16_le(data, io_off)
+              fname = u.read_c_string(data, io_off + 2)
+              u.push_str(out, "    Hint #{u.pad_dec_u64(hint.to_u64, 4)}: #{fname}\n")
+            end
+          end
+        end
+      end
+      tpos += entry_sz
+    end
+    pos += 20
+  end
+end
+
+def dump_relocs(data: Slice[U8], dir: PeDataDir, sections: Array[PeSectionInfo], size_of_headers: U32, out: Array[U8]) -> Void
+  if dir.rva == 0 or dir.size == 0
+    return
+  end
+  base_off_opt = rva_to_offset(dir.rva, sections, size_of_headers, data.len)
+  if base_off_opt == nil
+    return
+  end
+  base_off = base_off_opt
+  end_off = u.min_usize(base_off + dir.size.to_usize, data.len)
+
+  u.push_str(out, "\nBase Relocations (RVA=0x#{u.hex_u32(dir.rva)}, Size=#{dir.size}):\n")
+
+  pos = base_off
+  while pos + 8 <= end_off
+    page_rva = u.read_u32_le(data, pos)
+    block_size = u.read_u32_le(data, pos + 4).to_usize
+    if block_size < 8 or pos + block_size > end_off
+      break
+    end
+    count = (block_size - 8) / 2
+    u.push_str(out, "  Page RVA=0x#{u.hex_u32(page_rva)} (BlockSize=#{block_size}, #{count} entries):\n")
+    i: Usize = 0
+    while i < count
+      entry = u.read_u16_le(data, pos + 8 + i * 2)
+      rtype = (entry >> 12) & 0x0F
+      roff = entry & 0x0FFF
+      u.push_str(out, "    +0x#{u.hex_upper(roff.to_u64, 3)} -> RVA 0x#{u.hex_u32(page_rva + roff.to_u32)} (#{reloc_type_name(rtype)})\n")
+      i += 1
+    end
+    pos += block_size
+  end
+end
+
+def dump_debug(data: Slice[U8], dir: PeDataDir, sections: Array[PeSectionInfo], size_of_headers: U32, out: Array[U8]) -> Result[Bool, String]
+  if dir.rva == 0 or dir.size < 28
+    return Result[Bool, String].ok(true)
+  end
+  base_off_opt = rva_to_offset(dir.rva, sections, size_of_headers, data.len)
+  if base_off_opt == nil
+    return Result[Bool, String].ok(true)
+  end
+  base_off = base_off_opt
+  count = (dir.size / 28).to_usize
+
+  u.push_str(out, "\nDebug Directory (#{count} entries):\n")
+  i: Usize = 0
+  while i < count
+    off = base_off + i * 28
+    if off + 28 > data.len
+      break
+    end
+    timestamp = u.read_u32_le(data, off + 4)
+    maj = u.read_u16_le(data, off + 8)
+    min_v = u.read_u16_le(data, off + 10)
+    dtype = u.read_u32_le(data, off + 12)
+    sz = u.read_u32_le(data, off + 16)
+    addr_raw = u.read_u32_le(data, off + 20)
+    ptr_raw = u.read_u32_le(data, off + 24)
+
+    u.push_str(out, "  [#{i}] Type=#{debug_type_name(dtype)} (#{dtype}) Ver=#{maj}.#{min_v} TimeStamp=0x#{u.hex_u32(timestamp)} Size=#{sz} RVA=0x#{u.hex_u32(addr_raw)} FileOff=0x#{u.hex_u32(ptr_raw)}\n")
+
+    if dtype == 2 and sz >= 4
+      raw_off: Usize? = nil
+      if ptr_raw > 0 and ptr_raw.to_usize + sz.to_usize <= data.len
+        raw_off = ptr_raw.to_usize
+      elsif addr_raw > 0
+        raw_off = rva_to_offset(addr_raw, sections, size_of_headers, data.len)
+      end
+      if raw_off != nil
+        ro = raw_off
+        payload = data.slice(ro, u.min_usize(ro + sz.to_usize, data.len))
+        _ = pdb_dump.dump_codeview(payload, out)?
+      end
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def dump_tls(data: Slice[U8], dir: PeDataDir, is_pe64: Bool, sections: Array[PeSectionInfo], size_of_headers: U32, out: Array[U8]) -> Void
+  if dir.rva == 0 or dir.size == 0
+    return
+  end
+  off_opt = rva_to_offset(dir.rva, sections, size_of_headers, data.len)
+  if off_opt == nil
+    return
+  end
+  off = off_opt
+
+  u.push_str(out, "\nTLS Directory (RVA=0x#{u.hex_u32(dir.rva)}):\n")
+  if is_pe64
+    if off + 40 > data.len
+      return
+    end
+    start_raw = u.read_u64_le(data, off)
+    end_raw = u.read_u64_le(data, off + 8)
+    addr_idx = u.read_u64_le(data, off + 16)
+    addr_cb = u.read_u64_le(data, off + 24)
+    zero_fill = u.read_u32_le(data, off + 32)
+    chars = u.read_u32_le(data, off + 36)
+    u.push_str(out, "  RawData:   0x#{u.hex_u64(start_raw)} .. 0x#{u.hex_u64(end_raw)}\n")
+    u.push_str(out, "  IndexAddr: 0x#{u.hex_u64(addr_idx)}  Callbacks: 0x#{u.hex_u64(addr_cb)}\n")
+    u.push_str(out, "  ZeroFill:  #{zero_fill} bytes  Characteristics: 0x#{u.hex_u32(chars)}\n")
+  else
+    if off + 24 > data.len
+      return
+    end
+    start_raw = u.read_u32_le(data, off)
+    end_raw = u.read_u32_le(data, off + 4)
+    addr_idx = u.read_u32_le(data, off + 8)
+    addr_cb = u.read_u32_le(data, off + 12)
+    zero_fill = u.read_u32_le(data, off + 16)
+    chars = u.read_u32_le(data, off + 20)
+    u.push_str(out, "  RawData:   0x#{u.hex_u32(start_raw)} .. 0x#{u.hex_u32(end_raw)}\n")
+    u.push_str(out, "  IndexAddr: 0x#{u.hex_u32(addr_idx)}  Callbacks: 0x#{u.hex_u32(addr_cb)}\n")
+    u.push_str(out, "  ZeroFill:  #{zero_fill} bytes  Characteristics: 0x#{u.hex_u32(chars)}\n")
+  end
+end
+
+def dump_pdata(data: Slice[U8], dir: PeDataDir, sections: Array[PeSectionInfo], size_of_headers: U32, out: Array[U8]) -> Void
+  if dir.rva == 0 or dir.size < 12
+    return
+  end
+  off_opt = rva_to_offset(dir.rva, sections, size_of_headers, data.len)
+  if off_opt == nil
+    return
+  end
+  off = off_opt
+  count = (dir.size / 12).to_usize
+
+  u.push_str(out, "\nException Directory / .pdata (#{count} RUNTIME_FUNCTION entries):\n")
+  show = u.min_usize(count, 32)
+  i: Usize = 0
+  while i < show
+    eoff = off + i * 12
+    if eoff + 12 > data.len
+      break
+    end
+    begin_rva = u.read_u32_le(data, eoff)
+    end_rva = u.read_u32_le(data, eoff + 4)
+    unwind_rva = u.read_u32_le(data, eoff + 8)
+    u.push_str(out, "  [#{u.pad_dec_u64(i.to_u64, 3)}] Begin=0x#{u.hex_u32(begin_rva)} End=0x#{u.hex_u32(end_rva)} UnwindInfo=0x#{u.hex_u32(unwind_rva)}\n")
+    i += 1
+  end
+  if count > show
+    u.push_str(out, "  ... (#{count - show} more entries omitted)\n")
+  end
+end
+
+def read_res_dir_string(data: Slice[U8], abs_off: Usize) -> String
+  if abs_off + 2 > data.len
+    return ""
+  end
+  char_len = u.read_u16_le(data, abs_off).to_usize
+  start = abs_off + 2
+  end_pos = u.min_usize(start + char_len * 2, data.len)
+  u.decode_utf16_le_fixed(data.slice(start, end_pos))
+end
+
+def walk_resource_dir(data: Slice[U8], res_base: Usize, dir_rel: Usize, depth: Usize, out: Array[U8]) -> Void
+  if depth > 6
+    return
+  end
+  dir_off = res_base + dir_rel
+  if dir_off + 16 > data.len
+    return
+  end
+
+  num_named = u.read_u16_le(data, dir_off + 12)
+  num_id = u.read_u16_le(data, dir_off + 14)
+  total = num_named.to_usize + num_id.to_usize
+
+  i: Usize = 0
+  while i < total
+    eoff = dir_off + 16 + i * 8
+    if eoff + 8 > data.len
+      break
+    end
+    name_or_id = u.read_u32_le(data, eoff)
+    offset_to_data = u.read_u32_le(data, eoff + 4)
+
+    d: Usize = 0
+    while d < depth + 1
+      u.push_str(out, "  ")
+      d += 1
+    end
+
+    if (name_or_id & 0x80000000.to_u32) != 0
+      str_rel = (name_or_id & 0x7FFFFFFF.to_u32).to_usize
+      s = read_res_dir_string(data, res_base + str_rel)
+      u.push_str(out, "Name=\"#{s}\"")
+    else
+      id = (name_or_id & 0xFFFF).to_u16
+      if depth == 0
+        u.push_str(out, "Type=#{id} (#{res_dump.resource_type_name(id)})")
+      elsif depth == 1
+        u.push_str(out, "ID=#{id}")
+      else
+        u.push_str(out, "Lang=0x#{u.hex_u16(id)}")
+      end
+    end
+
+    if (offset_to_data & 0x80000000.to_u32) != 0
+      u.push_byte(out, '\n')
+      sub_rel = (offset_to_data & 0x7FFFFFFF.to_u32).to_usize
+      walk_resource_dir(data, res_base, sub_rel, depth + 1, out)
+    else
+      data_entry_off = res_base + offset_to_data.to_usize
+      if data_entry_off + 16 <= data.len
+        data_rva = u.read_u32_le(data, data_entry_off)
+        data_sz = u.read_u32_le(data, data_entry_off + 4)
+        codepage = u.read_u32_le(data, data_entry_off + 8)
+        u.push_str(out, " -> DataRVA=0x#{u.hex_u32(data_rva)} Size=#{data_sz} CodePage=#{codepage}\n")
+      else
+        u.push_byte(out, '\n')
+      end
+    end
+    i += 1
+  end
+end
+
+def dump_pe(data: Slice[U8], opts: PeDumpOptions, out: Array[U8]) -> Result[Bool, String]
+  if !is_pe(data)
+    return Result[Bool, String].err("InvalidPe")
+  end
+
+  lfanew = u.read_u32_le(data, 0x3C).to_usize
+  coff_off = lfanew + 4
+  if coff_off + 20 > data.len
+    return Result[Bool, String].err("TruncatedPe")
+  end
+
+  machine = u.read_u16_le(data, coff_off)
+  num_sections = u.read_u16_le(data, coff_off + 2)
+  timestamp = u.read_u32_le(data, coff_off + 4)
+  ptr_symtab = u.read_u32_le(data, coff_off + 8)
+  num_syms = u.read_u32_le(data, coff_off + 12)
+  size_opt_hdr = u.read_u16_le(data, coff_off + 16)
+  coff_chars = u.read_u16_le(data, coff_off + 18)
+
+  opt_off = coff_off + 20
+  if opt_off + size_opt_hdr.to_usize > data.len or size_opt_hdr < 96
+    return Result[Bool, String].err("TruncatedPe")
+  end
+  magic = u.read_u16_le(data, opt_off)
+  is_pe64 = (magic == 0x020B)
+  if magic != 0x010B and !is_pe64
+    return Result[Bool, String].err("InvalidPeOptionalMagic")
+  end
+
+  entry_point = u.read_u32_le(data, opt_off + 16)
+  base_of_code = u.read_u32_le(data, opt_off + 20)
+  image_base: U64 = 0
+  if is_pe64
+    image_base = u.read_u64_le(data, opt_off + 24)
+  else
+    image_base = u.read_u32_le(data, opt_off + 28).to_u64
+  end
+  sec_align = u.read_u32_le(data, opt_off + 32)
+  file_align = u.read_u32_le(data, opt_off + 36)
+  size_of_image = u.read_u32_le(data, opt_off + 56)
+  size_of_headers = u.read_u32_le(data, opt_off + 60)
+  checksum = u.read_u32_le(data, opt_off + 64)
+  subsystem = u.read_u16_le(data, opt_off + 68)
+  dll_chars = u.read_u16_le(data, opt_off + 70)
+
+  dd_count_off = opt_off + 92
+  dd_base_off = opt_off + 96
+  if is_pe64
+    dd_count_off = opt_off + 108
+    dd_base_off = opt_off + 112
+  end
+  num_rva_sizes: Usize = 0
+  if dd_count_off + 4 <= opt_off + size_opt_hdr.to_usize
+    num_rva_sizes = u.min_usize(u.read_u32_le(data, dd_count_off).to_usize, 16)
+  end
+
+  dirs = Array[PeDataDir].new()
+  di: Usize = 0
+  while di < 16
+    dirs.push(PeDataDir.new(0, 0))
+    di += 1
+  end
+  di = 0
+  while di < num_rva_sizes
+    doff = dd_base_off + di * 8
+    if doff + 8 > opt_off + size_opt_hdr.to_usize
+      break
+    end
+    dirs[di] = PeDataDir.new(u.read_u32_le(data, doff), u.read_u32_le(data, doff + 4))
+    di += 1
+  end
+
+  sections = Array[PeSectionInfo].new()
+  sec_off = opt_off + size_opt_hdr.to_usize
+  si: Usize = 0
+  while si < num_sections.to_usize
+    so = sec_off + si * 40
+    if so + 40 > data.len
+      break
+    end
+    s = PeSectionInfo.new(
+      u.trim_nulls(data.slice(so, so + 8)),
+      u.read_u32_le(data, so + 8),
+      u.read_u32_le(data, so + 12),
+      u.read_u32_le(data, so + 16),
+      u.read_u32_le(data, so + 20),
+      u.read_u32_le(data, so + 24),
+      u.read_u16_le(data, so + 32),
+      u.read_u32_le(data, so + 36),
+    )
+    sections.push(s)
+    si += 1
+  end
+
+  if opts.headers
+    pe_kind = "PE32"
+    opt_kind = "PE32 0x010B"
+    if is_pe64
+      pe_kind = "PE32+"
+      opt_kind = "PE32+ 0x020B"
+    end
+    u.push_str(out, "Portable Executable (#{pe_kind})\n")
+    u.push_str(out, "DOS Header:\n")
+    u.push_str(out, "  e_magic:             MZ (0x5A4D)\n")
+    u.push_str(out, "  e_lfanew:            0x#{u.hex_upper(lfanew.to_u64, 8)}\n")
+
+    dump_rich_header(data, lfanew, out)
+
+    u.push_str(out, "\nCOFF File Header:\n")
+    u.push_str(out, "  Machine:             #{coff_dump.machine_name(machine)} (0x#{u.hex_u16(machine)})\n")
+    u.push_str(out, "  NumberOfSections:    #{num_sections}\n")
+    u.push_str(out, "  TimeDateStamp:       0x#{u.hex_u32(timestamp)}\n")
+    u.push_str(out, "  SymbolTable:         0x#{u.hex_u32(ptr_symtab)} (#{num_syms} symbols)\n")
+    u.push_str(out, "  SizeOfOptionalHdr:   #{size_opt_hdr}\n")
+    u.push_str(out, "  Characteristics:     0x#{u.hex_u16(coff_chars)}")
+    if (coff_chars & 0x0002) != 0
+      u.push_str(out, " EXECUTABLE_IMAGE")
+    end
+    if (coff_chars & 0x0020) != 0
+      u.push_str(out, " LARGE_ADDRESS_AWARE")
+    end
+    if (coff_chars & 0x0100) != 0
+      u.push_str(out, " 32BIT_MACHINE")
+    end
+    if (coff_chars & 0x2000) != 0
+      u.push_str(out, " DLL")
+    end
+    u.push_byte(out, '\n')
+
+    u.push_str(out, "\nOptional Header (#{opt_kind}):\n")
+    u.push_str(out, "  LinkerVersion:       #{data[opt_off + 2]}.#{data[opt_off + 3]}\n")
+    u.push_str(out, "  AddressOfEntryPoint: 0x#{u.hex_u32(entry_point)}\n")
+    u.push_str(out, "  BaseOfCode:          0x#{u.hex_u32(base_of_code)}\n")
+    u.push_str(out, "  ImageBase:           0x#{u.hex_u64(image_base)}\n")
+    u.push_str(out, "  SectionAlignment:    0x#{u.hex_u32(sec_align)}  FileAlignment: 0x#{u.hex_u32(file_align)}\n")
+    u.push_str(out, "  SizeOfImage:         0x#{u.hex_u32(size_of_image)}  SizeOfHeaders: 0x#{u.hex_u32(size_of_headers)}\n")
+    u.push_str(out, "  CheckSum:            0x#{u.hex_u32(checksum)}\n")
+    u.push_str(out, "  Subsystem:           #{subsystem_name(subsystem)} (#{subsystem})\n")
+    u.push_str(out, "  DllCharacteristics:  0x#{u.hex_u16(dll_chars)}")
+    if (dll_chars & 0x0020) != 0
+      u.push_str(out, " HIGH_ENTROPY_VA")
+    end
+    if (dll_chars & 0x0040) != 0
+      u.push_str(out, " DYNAMIC_BASE")
+    end
+    if (dll_chars & 0x0100) != 0
+      u.push_str(out, " NX_COMPAT")
+    end
+    if (dll_chars & 0x4000) != 0
+      u.push_str(out, " GUARD_CF")
+    end
+    u.push_byte(out, '\n')
+
+    u.push_str(out, "\nData Directories (#{num_rva_sizes}):\n")
+    k: Usize = 0
+    while k < num_rva_sizes
+      u.push_str(out, "  [#{u.pad_dec_u64(k.to_u64, 2)}] #{u.pad_right(data_dir_name(k), 14)} RVA=0x#{u.hex_u32(dirs[k].rva)}  Size=0x#{u.hex_u32(dirs[k].size)}\n")
+      k += 1
+    end
+  end
+
+  if opts.sections
+    u.push_str(out, "\nSection Headers (#{sections.len}):\n")
+    idx: Usize = 0
+    while idx < sections.len
+      s = sections[idx]
+      u.push_str(out, "  [#{u.pad_dec_u64(idx.to_u64, 2)}] #{u.pad_right(s.name, 8)} VAddr=0x#{u.hex_u32(s.virtual_address)} VSize=0x#{u.hex_u32(s.virtual_size)} RawOff=0x#{u.hex_u32(s.raw_ptr)} RawSz=0x#{u.hex_u32(s.raw_size)} Flags=0x#{u.hex_u32(s.characteristics)}")
+      if (s.characteristics & 0x00000020.to_u32) != 0
+        u.push_str(out, " CODE")
+      end
+      if (s.characteristics & 0x00000040.to_u32) != 0
+        u.push_str(out, " IDATA")
+      end
+      if (s.characteristics & 0x00000080.to_u32) != 0
+        u.push_str(out, " UDATA")
+      end
+      if (s.characteristics & 0x02000000.to_u32) != 0
+        u.push_str(out, " MEM_DISCARDABLE")
+      end
+      if (s.characteristics & 0x10000000.to_u32) != 0
+        u.push_str(out, " MEM_SHARED")
+      end
+      if (s.characteristics & 0x20000000.to_u32) != 0
+        u.push_str(out, " MEM_EXECUTE")
+      end
+      if (s.characteristics & 0x40000000.to_u32) != 0
+        u.push_str(out, " MEM_READ")
+      end
+      if (s.characteristics & 0x80000000.to_u32) != 0
+        u.push_str(out, " MEM_WRITE")
+      end
+      u.push_byte(out, '\n')
+      idx += 1
+    end
+  end
+
+  if opts.exports
+    dump_exports(data, dirs[0], sections, size_of_headers, out)
+  end
+  if opts.imports
+    dump_imports(data, dirs[1], is_pe64, sections, size_of_headers, out)
+  end
+  if opts.resources and dirs[2].rva != 0 and dirs[2].size != 0
+    res_off_opt = rva_to_offset(dirs[2].rva, sections, size_of_headers, data.len)
+    if res_off_opt != nil
+      u.push_str(out, "\nResource Directory (RVA=0x#{u.hex_u32(dirs[2].rva)}, Size=#{dirs[2].size}):\n")
+      walk_resource_dir(data, res_off_opt, 0, 0, out)
+    end
+  end
+  if opts.pdata
+    dump_pdata(data, dirs[3], sections, size_of_headers, out)
+  end
+  if opts.relocs
+    dump_relocs(data, dirs[5], sections, size_of_headers, out)
+  end
+  if opts.debug
+    _ = dump_debug(data, dirs[6], sections, size_of_headers, out)?
+  end
+  if opts.tls
+    dump_tls(data, dirs[9], is_pe64, sections, size_of_headers, out)
+  end
+
+  Result[Bool, String].ok(true)
+end

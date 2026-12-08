@@ -5,6 +5,7 @@
 // Routes PE imports and `GetProcAddress` queries exclusively to the domain matching
 // the requested Windows DLL, preventing cross-DLL symbol bleed and preventing
 // application-local or third-party native DLLs from binding to builtin stubs.
+// Keep every DLL in its own damn lane: flat global symbol soup is how one stray CRT export accidentally hijacks a completely unrelated subsystem and ruins everyone's weekend.
 
 const std = @import("std");
 pub const dll_domain = @import("dll_domain.zig");
@@ -14,6 +15,7 @@ const reg_thunks = @import("reg_thunks.zig");
 const vk_thunks = @import("vk_thunks.zig");
 const gl_thunks = @import("gl_thunks.zig");
 const net_input_thunks = @import("net_input_thunks.zig");
+const dinput8_thunks = @import("dinput8_thunks.zig");
 const desktop_thunks = @import("desktop_thunks.zig");
 const audio_thunks = @import("audio_thunks.zig");
 const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
@@ -104,7 +106,8 @@ pub fn resolveDomainExport(domain: DllDomain, func_name: []const u8) ?usize {
             ucrt_sys_thunks.resolveForDomain(.audio_mm, func_name) orelse
             msvcp_win32_thunks.resolveForDomain(.audio_mm, func_name) orelse
             win32_legacy_crt_thunks.resolveForDomain(.audio_mm, func_name),
-        .xinput_hid => net_input_thunks.resolveForDomain(.xinput_hid, func_name) orelse
+        .xinput_hid => dinput8_thunks.resolveDirectInputThunk(func_name) orelse
+            net_input_thunks.resolveForDomain(.xinput_hid, func_name) orelse
             win32_user_io_thunks.resolveForDomain(.xinput_hid, func_name) orelse
             ucrt_sys_thunks.resolveForDomain(.xinput_hid, func_name),
     };
@@ -133,8 +136,9 @@ pub fn resolveDllOrdinal(dll_name: []const u8, ordinal: u16, fallback_stub: usiz
             7 => @intFromPtr(&net_input_thunks.thunkGetsockopt),
             8 => @intFromPtr(&net_input_thunks.thunkHtonl),
             9 => @intFromPtr(&net_input_thunks.thunkHtons),
-            10 => @intFromPtr(&net_input_thunks.thunkInetAddr),
-            12 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            10 => @intFromPtr(&net_input_thunks.thunkIoctlsocket),
+            11 => @intFromPtr(&net_input_thunks.thunkInetAddr),
+            12 => @intFromPtr(&win32_user_io_thunks.thunkInetNtoa),
             13 => @intFromPtr(&net_input_thunks.thunkListen),
             14 => @intFromPtr(&net_input_thunks.thunkHtonl),
             15 => @intFromPtr(&net_input_thunks.thunkHtons),
@@ -154,7 +158,7 @@ pub fn resolveDllOrdinal(dll_name: []const u8, ordinal: u16, fallback_stub: usiz
             else => fallback_stub,
         };
     }
-    if (dll_domain.asciiEqlIgnoreCase(stem, "comctl32")) {
+    if (dll_domain.asciiEqlIgnoreCase(stem, "comctl32") or dll_domain.asciiEqlIgnoreCase(stem, "wldap32")) {
         return fallback_stub;
     }
     return null;
@@ -193,6 +197,10 @@ test "dll_dispatch enforces strict per-DLL boundaries and rejects third-party DL
 
     // 2. Cross-DLL isolation: symbols only resolve on their owning Windows DLL domain.
     try std.testing.expect(resolveDllExport("kernel32.dll", "VirtualAlloc") != null);
+    // 2b. Canonical ws2_32.dll ordinals (10=ioctlsocket, 11=inet_addr, 12=inet_ntoa).
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&net_input_thunks.thunkIoctlsocket)), resolveDllOrdinal("ws2_32.dll", 10, 0));
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&net_input_thunks.thunkInetAddr)), resolveDllOrdinal("ws2_32.dll", 11, 0));
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&win32_user_io_thunks.thunkInetNtoa)), resolveDllOrdinal("ws2_32.dll", 12, 0));
     try std.testing.expect(resolveDllExport("kernel32.dll", "CreateWindowExW") == null);
     try std.testing.expect(resolveDllExport("kernel32.dll", "malloc") == null);
     try std.testing.expect(resolveDllExport("kernel32.dll", "wglCreateContext") == null);

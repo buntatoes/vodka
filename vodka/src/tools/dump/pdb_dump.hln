@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka binary inspector: Microsoft MSF 7.0 PDB & CodeView RSDS/NB10 decoder.
+# Cracks open MSF 7.0 PDB streams hoping the debug symbols left a forwarding address.
+
+import "std/result" as result
+import "dump_util" as u
+
+const msf7_magic_prefix: String = "Microsoft C/C++ MSF 7.00\r\n"
+
+def put_msf7_magic(buf: Array[U8], off: Usize) -> Void
+  i: Usize = 0
+  while i < msf7_magic_prefix.len
+    buf[off + i] = msf7_magic_prefix[i]
+    i += 1
+  end
+  buf[off + 26] = 0x1A
+  buf[off + 27] = 'D'
+  buf[off + 28] = 'S'
+  buf[off + 29] = 0
+  buf[off + 30] = 0
+  buf[off + 31] = 0
+end
+
+struct MsfSuperBlock
+  block_size: U32
+  free_block_map_block: U32
+  num_blocks: U32
+  num_directory_bytes: U32
+  unknown: U32
+  block_map_addr: U32
+end
+
+def format_guid(guid: Slice[U8]) -> String
+  if guid.len < 16
+    return "{00000000-0000-0000-0000-000000000000}"
+  end
+  d1 = u.read_u32_le(guid, 0)
+  d2 = u.read_u16_le(guid, 4)
+  d3 = u.read_u16_le(guid, 6)
+  out = Array[U8].new()
+  u.push_byte(out, '{')
+  u.push_str(out, u.hex_u32(d1))
+  u.push_byte(out, '-')
+  u.push_str(out, u.hex_u16(d2))
+  u.push_byte(out, '-')
+  u.push_str(out, u.hex_u16(d3))
+  u.push_byte(out, '-')
+  u.push_str(out, u.hex_u8(guid[8]))
+  u.push_str(out, u.hex_u8(guid[9]))
+  u.push_byte(out, '-')
+  i: Usize = 10
+  while i < 16
+    u.push_str(out, u.hex_u8(guid[i]))
+    i += 1
+  end
+  u.push_byte(out, '}')
+  out.as_slice.to_string
+end
+
+def is_msf7(data: Slice[U8]) -> Bool
+  if data.len < 32
+    return false
+  end
+  u.slice_eql_str(data, 0, msf7_magic_prefix) and data[26] == 0x1A and data[27] == 'D' and data[28] == 'S' and data[29] == 0 and data[30] == 0 and data[31] == 0
+end
+
+def is_codeview(data: Slice[U8]) -> Bool
+  if data.len < 4
+    return false
+  end
+  u.slice_eql_str(data, 0, "RSDS") or u.slice_eql_str(data, 0, "NB10")
+end
+
+def dump_codeview(data: Slice[U8], out: Array[U8]) -> Result[Bool, String]
+  if data.len < 4
+    return Result[Bool, String].err("TruncatedCodeView")
+  end
+  if u.slice_eql_str(data, 0, "RSDS")
+    if data.len < 24
+      return Result[Bool, String].err("TruncatedCodeView")
+    end
+    guid_str = format_guid(data.slice(4, 20))
+    age = u.read_u32_le(data, 20)
+    pdb_path = u.read_c_string(data, 24)
+    u.push_str(out, "  CodeView Format: RSDS (PDB 7.0)\n")
+    u.push_str(out, "  GUID:            #{guid_str}\n")
+    u.push_str(out, "  Age:             #{age}\n")
+    u.push_str(out, "  PDB Path:        #{pdb_path}\n")
+    return Result[Bool, String].ok(true)
+  end
+  if u.slice_eql_str(data, 0, "NB10")
+    if data.len < 16
+      return Result[Bool, String].err("TruncatedCodeView")
+    end
+    offset = u.read_u32_le(data, 4)
+    timestamp = u.read_u32_le(data, 8)
+    age = u.read_u32_le(data, 12)
+    pdb_path = u.read_c_string(data, 16)
+    u.push_str(out, "  CodeView Format: NB10 (PDB 2.0)\n")
+    u.push_str(out, "  Offset:          0x#{u.hex_u32(offset)}\n")
+    u.push_str(out, "  Signature:       0x#{u.hex_u32(timestamp)}\n")
+    u.push_str(out, "  Age:             #{age}\n")
+    u.push_str(out, "  PDB Path:        #{pdb_path}\n")
+    return Result[Bool, String].ok(true)
+  end
+  sig = data.slice(0, 4).to_string
+  u.push_str(out, "  CodeView Format: Unknown ('#{sig}')\n")
+  Result[Bool, String].ok(true)
+end
+
+def stream_name(index: Usize) -> String
+  match index
+  when 0
+    "Old MSF Directory"
+  when 1
+    "PDB Info Stream"
+  when 2
+    "TPI Stream"
+  when 3
+    "DBI Stream"
+  when 4
+    "IPI Stream"
+  else
+    "Data Stream"
+  end
+end
+
+def pdb_version_name(ver: U32) -> String
+  match ver
+  when 19941610
+    "VC2"
+  when 19950623
+    "VC4"
+  when 19950814
+    "VC41"
+  when 19960307
+    "VC50"
+  when 19970604
+    "VC98"
+  when 19990604
+    "VC70Dep"
+  when 20000404
+    "VC70"
+  when 20030901
+    "VC80"
+  when 20091201
+    "VC110"
+  when 20140508
+    "VC140"
+  else
+    "Unknown"
+  end
+end
+
+def read_blocks(data: Slice[U8], block_size: Usize, block_indices: Array[U32], total_bytes: Usize) -> Array[U8]
+  buf = Array[U8].new()
+  remaining = total_bytes
+  i: Usize = 0
+  while i < block_indices.len
+    if remaining == 0
+      break
+    end
+    blk = block_indices[i]
+    off = blk.to_usize * block_size
+    if off >= data.len
+      break
+    end
+    avail = u.min_usize(block_size, data.len - off)
+    take = u.min_usize(avail, remaining)
+    u.push_slice(buf, data.slice(off, off + take))
+    remaining -= take
+    i += 1
+  end
+  buf
+end
+
+def dump_pdb(data: Slice[U8], out: Array[U8]) -> Result[Bool, String]
+  if is_codeview(data)
+    u.push_str(out, "CodeView Debug Record\n")
+    return dump_codeview(data, out)
+  end
+  if !is_msf7(data) or data.len < 56
+    return Result[Bool, String].err("InvalidPdb")
+  end
+
+  sb = MsfSuperBlock.new(
+    u.read_u32_le(data, 32),
+    u.read_u32_le(data, 36),
+    u.read_u32_le(data, 40),
+    u.read_u32_le(data, 44),
+    u.read_u32_le(data, 48),
+    u.read_u32_le(data, 52),
+  )
+
+  u.push_str(out, "Microsoft MSF 7.0 PDB\n")
+  u.push_str(out, "  Block Size:          #{sb.block_size} bytes\n")
+  u.push_str(out, "  Free Block Map:      #{sb.free_block_map_block}\n")
+  u.push_str(out, "  Num Blocks:          #{sb.num_blocks}\n")
+  u.push_str(out, "  Directory Bytes:     #{sb.num_directory_bytes}\n")
+  u.push_str(out, "  Block Map Addr:      #{sb.block_map_addr}\n")
+
+  if sb.block_size == 0 or sb.block_size > 1048576
+    return Result[Bool, String].err("InvalidPdb")
+  end
+  bs = sb.block_size.to_usize
+  dir_block_count = (sb.num_directory_bytes.to_usize + bs - 1) / bs
+  block_map_off = sb.block_map_addr.to_usize * bs
+  if block_map_off + dir_block_count * 4 > data.len
+    return Result[Bool, String].ok(true)
+  end
+
+  dir_blocks = Array[U32].new()
+  i: Usize = 0
+  while i < dir_block_count
+    dir_blocks.push(u.read_u32_le(data, block_map_off + i * 4))
+    i += 1
+  end
+
+  dir_arr = read_blocks(data, bs, dir_blocks, sb.num_directory_bytes.to_usize)
+  dir_bytes = dir_arr.as_slice
+  if dir_bytes.len < 4
+    return Result[Bool, String].ok(true)
+  end
+
+  num_streams = u.read_u32_le(dir_bytes, 0)
+  sizes_end = 4.to_usize + num_streams.to_usize * 4
+  if sizes_end > dir_bytes.len
+    return Result[Bool, String].ok(true)
+  end
+
+  u.push_str(out, "\nStream Directory (#{num_streams} streams):\n")
+
+  stream_sizes = Array[U32].new()
+  si: Usize = 0
+  while si < num_streams.to_usize
+    stream_sizes.push(u.read_u32_le(dir_bytes, 4 + si * 4))
+    si += 1
+  end
+
+  cursor = sizes_end
+  pdb_info_blocks = Array[U32].new()
+  pdb_info_size: Usize = 0
+
+  idx: Usize = 0
+  while idx < stream_sizes.len
+    sz = stream_sizes[idx]
+    is_nil = (sz == 0xFFFFFFFF)
+    nblks: Usize = 0
+    if !is_nil and sz != 0
+      nblks = (sz.to_usize + bs - 1) / bs
+    end
+    if is_nil
+      u.push_str(out, "  Stream #{u.pad_dec_u64(idx.to_u64, 3)}: (nil)                 [#{stream_name(idx)}]\n")
+      idx += 1
+      next
+    end
+    u.push_str(out, "  Stream #{u.pad_dec_u64(idx.to_u64, 3)}: #{u.pad_dec_u64(sz.to_u64, 10)} bytes (#{nblks} blocks) [#{stream_name(idx)}]\n")
+    if cursor + nblks * 4 <= dir_bytes.len
+      if idx == 1
+        pdb_info_size = sz.to_usize
+        b: Usize = 0
+        while b < nblks
+          pdb_info_blocks.push(u.read_u32_le(dir_bytes, cursor + b * 4))
+          b += 1
+        end
+      end
+      cursor += nblks * 4
+    end
+    idx += 1
+  end
+
+  if pdb_info_size >= 28 and pdb_info_blocks.len > 0
+    info_arr = read_blocks(data, bs, pdb_info_blocks, pdb_info_size)
+    info_bytes = info_arr.as_slice
+    if info_bytes.len >= 28
+      ver = u.read_u32_le(info_bytes, 0)
+      sig = u.read_u32_le(info_bytes, 4)
+      age = u.read_u32_le(info_bytes, 8)
+      guid_str = format_guid(info_bytes.slice(12, 28))
+
+      u.push_str(out, "\nPDB Info Stream (Stream 1):\n")
+      u.push_str(out, "  Version:             #{ver} (#{pdb_version_name(ver)})\n")
+      u.push_str(out, "  Signature:           0x#{u.hex_u32(sig)}\n")
+      u.push_str(out, "  Age:                 #{age}\n")
+      u.push_str(out, "  GUID:                #{guid_str}\n")
+
+      if info_bytes.len >= 32
+        names_len = u.read_u32_le(info_bytes, 28).to_usize
+        if names_len > 0 and 32 + names_len <= info_bytes.len
+          names_buf = info_bytes.slice(32, 32 + names_len)
+          u.push_str(out, "  Named Streams Buffer: #{names_len} bytes\n")
+          p: Usize = 0
+          while p < names_buf.len
+            end_p = p
+            while end_p < names_buf.len and names_buf[end_p] != 0
+              end_p += 1
+            end
+            if end_p > p
+              u.push_str(out, "    - #{names_buf.slice(p, end_p).to_string}\n")
+            end
+            p = end_p + 1
+          end
+        end
+      end
+    end
+  end
+
+  Result[Bool, String].ok(true)
+end

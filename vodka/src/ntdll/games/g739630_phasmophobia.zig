@@ -2,8 +2,8 @@
 // Copyright (c) 2026 buntatoes
 //
 // Tier 3 Isolated Vodka Runtime Profile: Phasmophobia (Steam AppID 739630).
-// Keep any Phasmophobia-specific overrides or direct core hooks strictly here
-// so they never affect verified Playable titles.
+// Inherits shared Unity runtime policy from `engines/unity.zig`; keep any
+// Phasmophobia-only overrides or hooks strictly here.
 
 const types = @import("types.zig");
 
@@ -13,9 +13,6 @@ pub const profile = types.GameProfile{
     .engine = .unity,
     .status = .in_progress,
     .executables = &.{"Phasmophobia.exe"},
-    .flags = .{
-        .display_backend = .auto,
-        .fullscreen_policy = .auto,
-    },
+    .overrides = .{},
     .hooks = .{},
 };

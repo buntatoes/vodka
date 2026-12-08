@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodkaserver NT handle numbering, global handle obfuscation, handle access-flag
+# bit packing, and 100ns NT clock / timeout deadline math in freestanding H.
+
+const handle_flag_inherit: U32 = 0x00000001
+const handle_flag_protect_close: U32 = 0x00000002
+const reserved_shift: U32 = 26
+const reserved_inherit: U32 = 0x04000000
+const reserved_close_protect: U32 = 0x08000000
+const reserved_all: U32 = 0x0C000000
+
+const max_handle_entries: U32 = 0x00FFFFFF
+const handle_obfuscator: U32 = 0x544A4DEF
+
+const srv_ticks_per_sec: I64 = 10000000
+const srv_ticks_1601_to_1970: I64 = 116444736000000000
+const srv_timeout_infinite: I64 = 9223372036854775807
+
+@[repr(C)]
+struct SrvHandleIdxResult
+  valid: Bool
+  pad0: U8
+  pad1: U16
+  pad2: U32
+  index: Usize
+end
+
+def srv_index_to_handle(index: Usize) -> U32
+  return ((index.to_u32 + 1) << 2)
+end
+
+def srv_handle_to_index(handle: U32) -> SrvHandleIdxResult
+  if handle == 0 or (handle & 3) != 0
+    return SrvHandleIdxResult.new(false, 0.to_u8, 0.to_u16, 0, 0.to_usize)
+  end
+  return SrvHandleIdxResult.new(true, 0.to_u8, 0.to_u16, 0, ((handle >> 2) - 1).to_usize)
+end
+
+def srv_handle_local_to_global(handle: U32) -> U32
+  if handle == 0
+    return 0
+  end
+  return handle ^ handle_obfuscator
+end
+
+def srv_handle_global_to_local(handle: U32) -> U32
+  return handle ^ handle_obfuscator
+end
+
+def srv_handle_is_global(handle: U32) -> Bool
+  return (handle ^ handle_obfuscator) <= (max_handle_entries << 2)
+end
+
+def srv_encode_handle_access(access: U32, flags: U32) -> U32
+  enc: U32 = access & (0xFFFFFFFF ^ reserved_all)
+  if (flags & handle_flag_inherit) != 0
+    enc = enc | reserved_inherit
+  end
+  if (flags & handle_flag_protect_close) != 0
+    enc = enc | reserved_close_protect
+  end
+  return enc
+end
+
+def srv_decode_handle_flags(encoded_access: U32) -> U32
+  return (encoded_access & reserved_all) >> reserved_shift
+end
+
+def srv_update_handle_flags(encoded_access: U32, mask: U32, flags: U32) -> U32
+  flag_mask: U32 = handle_flag_inherit | handle_flag_protect_close
+  shifted_mask: U32 = (mask & flag_mask) << reserved_shift
+  shifted_flags: U32 = (flags & flag_mask) << reserved_shift
+  return (encoded_access & (0xFFFFFFFF ^ shifted_mask)) | (shifted_flags & shifted_mask)
+end
+
+def srv_nt_current_time(tv_sec: I64, tv_nsec: I64) -> I64
+  return tv_sec * srv_ticks_per_sec + (tv_nsec / 100) + srv_ticks_1601_to_1970
+end
+
+def srv_nt_monotonic_ticks(tv_sec: I64, tv_nsec: I64) -> I64
+  return tv_sec * srv_ticks_per_sec + (tv_nsec / 100)
+end
+
+def sat_add_i64(a: I64, b: I64) -> I64
+  if b > 0 and a > srv_timeout_infinite - b
+    return srv_timeout_infinite
+  end
+  return a + b
+end
+
+# Converts a relative (<= 0) or absolute (> 0) NT timeout into a monotonic deadline.
+def srv_timeout_to_deadline(timeout: I64, now_mono: I64, now_wall: I64) -> I64
+  if timeout == srv_timeout_infinite
+    return srv_timeout_infinite
+  end
+  if timeout <= 0
+    return sat_add_i64(now_mono, 0 - timeout)
+  end
+  delta: I64 = timeout - now_wall
+  if delta <= 0
+    return now_mono
+  end
+  return sat_add_i64(now_mono, delta)
+end
+
+# ---------- NT Byte-Range File Lock Engine (NtLockFile / NtUnlockFile) ----------
+
+@[repr(C)]
+struct SrvByteRangeLock
+  file_id: U64
+  offset: U64
+  length: U64
+  owner_pid: U32
+  owner_handle: U32
+  exclusive: Bool
+  pad0: U8
+  pad1: U16
+  pad2: U32
+end
+
+@[nogc]
+def sat_add_u64(a: U64, b: U64) -> U64
+  z64: U64 = 0
+  umax: U64 = ~z64
+  if b > umax - a
+    return umax
+  end
+  a + b
+end
+
+@[nogc]
+def srv_lock_overlaps(a_off: U64, a_len: U64, b_off: U64, b_len: U64) -> Bool
+  if a_len == 0 or b_len == 0
+    return false
+  end
+  a_end: U64 = sat_add_u64(a_off, a_len)
+  b_end: U64 = sat_add_u64(b_off, b_len)
+  a_off < b_end and b_off < a_end
+end
+
+# Returns true if acquiring [offset, offset + length) conflicts with any existing lock.
+@[nogc]
+def srv_lock_has_conflict(
+  locks: Ptr[SrvByteRangeLock]?,
+  count: Usize,
+  file_id: U64,
+  offset: U64,
+  length: U64,
+  exclusive: Bool
+) -> Bool
+  if locks == nil or count == 0
+    return false
+  end
+  arr: Ptr[SrvByteRangeLock] = locks
+  i: Usize = 0
+  while i < count
+    if arr[i].file_id == file_id and srv_lock_overlaps(arr[i].offset, arr[i].length, offset, length)
+      if arr[i].exclusive or exclusive
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+# Finds exact matching lock index for (file_id, owner_pid, owner_handle, offset, length), or -1.
+@[nogc]
+def srv_lock_find_exact(
+  locks: Ptr[SrvByteRangeLock]?,
+  count: Usize,
+  file_id: U64,
+  owner_pid: U32,
+  owner_handle: U32,
+  offset: U64,
+  length: U64
+) -> I64
+  if locks == nil or count == 0
+    return -1
+  end
+  arr: Ptr[SrvByteRangeLock] = locks
+  i: Usize = 0
+  while i < count
+    if arr[i].file_id == file_id and arr[i].owner_pid == owner_pid and arr[i].owner_handle == owner_handle and arr[i].offset == offset and arr[i].length == length
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+# Checks whether a read/write I/O operation on [offset, offset + length) is allowed under NT lock semantics.
+@[nogc]
+def srv_lock_check_io_allowed(
+  locks: Ptr[SrvByteRangeLock]?,
+  count: Usize,
+  file_id: U64,
+  pid: U32,
+  handle: U32,
+  offset: U64,
+  length: U64,
+  is_write: Bool
+) -> Bool
+  if length == 0 or locks == nil or count == 0
+    return true
+  end
+  arr: Ptr[SrvByteRangeLock] = locks
+  i: Usize = 0
+  while i < count
+    if arr[i].file_id == file_id and srv_lock_overlaps(arr[i].offset, arr[i].length, offset, length)
+      same_owner = (arr[i].owner_pid == pid) and (arr[i].owner_handle == handle)
+      if same_owner
+        if is_write and !arr[i].exclusive
+          return false
+        end
+      else
+        if is_write or arr[i].exclusive
+          return false
+        end
+      end
+    end
+    i += 1
+  end
+  true
+end
+
+# ---------- Win32 Global/Local Atom Table Helpers ----------
+
+const atom_min_int: U16 = 0x0001
+const atom_max_int: U16 = 0xBFFF
+const atom_min_str: U16 = 0xC000
+
+@[nogc]
+def srv_atom_is_int(atom: U16) -> Bool
+  atom >= atom_min_int and atom <= atom_max_int
+end
+
+@[nogc]
+def srv_atom_is_str(atom: U16) -> Bool
+  atom >= atom_min_str
+end
+
+# Parses a Win32 integer atom string "#12345" (decimal 1..49151). Returns 0 if invalid.
+@[nogc]
+def srv_atom_parse_int_utf16(name: Ptr[U16]?, len: Usize) -> U16
+  if name == nil or len < 2
+    return 0
+  end
+  p: Ptr[U16] = name
+  if p[0] != 35
+    return 0
+  end
+  val: U32 = 0
+  i: Usize = 1
+  while i < len
+    ch: U16 = p[i]
+    if ch < 48 or ch > 57
+      return 0
+    end
+    val = val * 10 + (ch - 48).to_u32
+    if val > atom_max_int.to_u32
+      return 0
+    end
+    i += 1
+  end
+  if val < atom_min_int.to_u32
+    return 0
+  end
+  val.to_u16
+end
+
+# Formats an integer atom (1..49151) as UTF-16LE "#<decimal>". Returns written code-unit count, or 0 if buffer too small.
+@[nogc]
+def srv_atom_format_int_utf16(atom: U16, out: Ptr[U16]?, out_cap: Usize) -> Usize
+  if out == nil or atom < atom_min_int or atom > atom_max_int
+    return 0
+  end
+  digits = StaticArray[U16, 8].zero()
+  n: U32 = atom.to_u32
+  dcnt: Usize = 0
+  while n > 0
+    digits[dcnt] = (48 + (n % 10)).to_u16
+    n = n / 10
+    dcnt += 1
+  end
+  total: Usize = dcnt + 1
+  if out_cap < total
+    return 0
+  end
+  dst: Ptr[U16] = out
+  dst[0] = 35.to_u16
+  i: Usize = 0
+  while i < dcnt
+    dst[1 + i] = digits[dcnt - 1 - i]
+    i += 1
+  end
+  total
+end
+
+@[nogc]
+def srv_utf16_eql(a: Ptr[U16]?, a_len: Usize, b: Ptr[U16]?, b_len: Usize, case_insensitive: Bool) -> Bool
+  if a_len != b_len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a == nil or b == nil
+    return false
+  end
+  pa: Ptr[U16] = a
+  pb: Ptr[U16] = b
+  i: Usize = 0
+  while i < a_len
+    ca: U16 = pa[i]
+    cb: U16 = pb[i]
+    if case_insensitive
+      if ca >= 65 and ca <= 90
+        ca = ca + 32
+      end
+      if cb >= 65 and cb <= 90
+        cb = cb + 32
+      end
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end

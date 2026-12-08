@@ -521,7 +521,8 @@ pub fn thunkGetExitCodeProcess(h: usize, out_code: ?*u32) callconv(win64_cc) i32
 }
 
 pub fn thunkTerminateProcess(h: usize, exit_code: u32) callconv(win64_cc) i32 {
-    if (h == std.math.maxInt(usize) or h == 0) {
+    if (h == std.math.maxInt(usize) or h == 0 or h == 0x4F00) {
+        os_thunks.markShuttingDown();
         os_thunks.runExitCleanup();
         _exit(@intCast(exit_code & 0xff));
     }

@@ -5,6 +5,7 @@
 // and Export Directory symbol resolver for Vodka's ntdll Unix boundary.
 
 const std = @import("std");
+const pe_h = @import("pe_core_h");
 
 pub const DOS_MAGIC: u16 = 0x5A4D; // "MZ"
 pub const PE_SIGNATURE: u32 = 0x00004550; // "PE\0\0"
@@ -110,88 +111,43 @@ pub const PeError = error{
     InvalidRva,
 };
 
-fn readU16(bytes: []const u8, off: usize) PeError!u16 {
-    if (off + 2 > bytes.len) return error.Truncated;
-    return std.mem.readInt(u16, bytes[off..][0..2], .little);
-}
-
-fn readU32(bytes: []const u8, off: usize) PeError!u32 {
-    if (off + 4 > bytes.len) return error.Truncated;
-    return std.mem.readInt(u32, bytes[off..][0..4], .little);
-}
-
-fn readU64(bytes: []const u8, off: usize) PeError!u64 {
-    if (off + 8 > bytes.len) return error.Truncated;
-    return std.mem.readInt(u64, bytes[off..][0..8], .little);
+fn mapPeStatus(status: u32) PeError {
+    return switch (status) {
+        1 => error.Truncated,
+        2 => error.InvalidDosMagic,
+        3 => error.InvalidPeSignature,
+        4 => error.UnsupportedOptionalMagic,
+        5 => error.InvalidSectionTable,
+        else => error.InvalidRva,
+    };
 }
 
 pub fn parsePeHeaders(bytes: []const u8) PeError!PeImageInfo {
-    if (bytes.len < 64) return error.Truncated;
-    if (try readU16(bytes, 0) != DOS_MAGIC) return error.InvalidDosMagic;
+    var raw_dirs: [16]pe_h.PeDataDirRaw = @splat(.{ .virtual_address = 0, .size = 0 });
+    const bp: [*c]u8 = if (bytes.len == 0) null else @constCast(bytes.ptr);
+    const res = pe_h.pe_core_h__pe_parse_headers(bp, bytes.len, &raw_dirs);
+    if (res.status != 0) return mapPeStatus(res.status);
 
-    const pe_off: usize = try readU32(bytes, 0x3C);
-    if (pe_off + 4 + @sizeOf(FileHeader) > bytes.len) return error.Truncated;
-    if (try readU32(bytes, pe_off) != PE_SIGNATURE) return error.InvalidPeSignature;
-
-    const fh_off = pe_off + 4;
-    const machine = try readU16(bytes, fh_off);
-    const num_sections = try readU16(bytes, fh_off + 2);
-    const opt_size = try readU16(bytes, fh_off + 16);
-
-    const opt_off = fh_off + @sizeOf(FileHeader);
-    if (opt_off + opt_size > bytes.len) return error.Truncated;
-
-    const opt_magic = try readU16(bytes, opt_off);
-    const is_64 = switch (opt_magic) {
-        PE32_MAGIC => false,
-        PE64_MAGIC => true,
-        else => return error.UnsupportedOptionalMagic,
-    };
-
-    const entry_rva = try readU32(bytes, opt_off + 16);
-    const image_base: u64 = if (is_64)
-        try readU64(bytes, opt_off + 24)
-    else
-        try readU32(bytes, opt_off + 28);
-    const section_align = try readU32(bytes, opt_off + 32);
-    const file_align = try readU32(bytes, opt_off + 36);
-    const size_of_image = try readU32(bytes, opt_off + 56);
-    const size_of_headers = try readU32(bytes, opt_off + 60);
-    const subsystem = try readU16(bytes, opt_off + 68);
-
-    const dd_count_off: usize = if (is_64) opt_off + 108 else opt_off + 92;
-    const dd_table_off: usize = dd_count_off + 4;
-    const num_rva = try readU32(bytes, dd_count_off);
-
-    var dirs: [16]DataDirectory = @splat(.{ .virtual_address = 0, .size = 0 });
-    const to_read = @min(@as(usize, num_rva), dirs.len);
-    for (0..to_read) |i| {
-        const off = dd_table_off + i * 8;
-        if (off + 8 <= opt_off + opt_size) {
-            dirs[i] = .{
-                .virtual_address = try readU32(bytes, off),
-                .size = try readU32(bytes, off + 4),
-            };
-        }
-    }
-
-    const sections_offset = opt_off + opt_size;
-    if (sections_offset + @as(usize, num_sections) * @sizeOf(SectionHeader) > bytes.len) {
-        return error.InvalidSectionTable;
+    var dirs: [16]DataDirectory = undefined;
+    for (0..16) |i| {
+        dirs[i] = .{
+            .virtual_address = raw_dirs[i].virtual_address,
+            .size = raw_dirs[i].size,
+        };
     }
 
     return .{
-        .is_64bit = is_64,
-        .machine = machine,
-        .subsystem = subsystem,
-        .image_base = image_base,
-        .entry_rva = entry_rva,
-        .size_of_image = size_of_image,
-        .size_of_headers = size_of_headers,
-        .section_alignment = section_align,
-        .file_alignment = file_align,
-        .section_count = num_sections,
-        .sections_offset = sections_offset,
+        .is_64bit = res.is_64bit,
+        .machine = res.machine,
+        .subsystem = res.subsystem,
+        .image_base = res.image_base,
+        .entry_rva = res.entry_rva,
+        .size_of_image = res.size_of_image,
+        .size_of_headers = res.size_of_headers,
+        .section_alignment = res.section_alignment,
+        .file_alignment = res.file_alignment,
+        .section_count = res.section_count,
+        .sections_offset = res.sections_offset,
         .data_dirs = dirs,
     };
 }
@@ -205,19 +161,10 @@ pub fn getSection(bytes: []const u8, info: *const PeImageInfo, index: usize) PeE
 }
 
 pub fn rvaToFileOffset(bytes: []const u8, info: *const PeImageInfo, rva: u32) PeError!usize {
-    if (rva < info.size_of_headers) return rva;
-    for (0..info.section_count) |i| {
-        const sec = try getSection(bytes, info, i);
-        const span = @max(sec.virtual_size, sec.size_of_raw_data);
-        if (rva >= sec.virtual_address and rva < sec.virtual_address + span) {
-            const delta = rva - sec.virtual_address;
-            if (delta >= sec.size_of_raw_data) return error.InvalidRva;
-            const file_off: usize = @as(usize, sec.pointer_to_raw_data) + delta;
-            if (file_off >= bytes.len) return error.InvalidRva;
-            return file_off;
-        }
-    }
-    return error.InvalidRva;
+    const bp: [*c]u8 = if (bytes.len == 0) null else @constCast(bytes.ptr);
+    const res = pe_h.pe_core_h__pe_rva_to_file_offset(bp, bytes.len, info.size_of_headers, info.section_count, info.sections_offset, rva);
+    if (res.status != 0) return mapPeStatus(res.status);
+    return res.offset;
 }
 
 /// Map raw PE file into a contiguous virtual image buffer (zero-initialized).
@@ -244,50 +191,10 @@ pub fn mapIntoBuffer(allocator: std.mem.Allocator, raw: []const u8, info: *const
 /// Apply PE base relocations (.reloc) to a mapped image buffer when loaded at `actual_base`.
 pub fn applyBaseRelocations(mapped: []u8, info: *const PeImageInfo, actual_base: u64) PeError!usize {
     const dir = info.data_dirs[DIR_BASERELOC];
-    if (dir.virtual_address == 0 or dir.size == 0) return 0;
-
-    const delta: i64 = @bitCast(actual_base -% info.image_base);
-    if (delta == 0) return 0;
-
-    var off: usize = dir.virtual_address;
-    const end: usize = off + dir.size;
-    if (end > mapped.len) return error.Truncated;
-
-    var applied: usize = 0;
-    while (off + 8 <= end) {
-        const page_rva = try readU32(mapped, off);
-        const block_size = try readU32(mapped, off + 4);
-        if (block_size < 8 or off + block_size > end) break;
-
-        const count = (block_size - 8) / 2;
-        for (0..count) |i| {
-            const entry = try readU16(mapped, off + 8 + i * 2);
-            const rel_type: u4 = @truncate(entry >> 12);
-            const page_off: usize = entry & 0x0fff;
-            const target_rva = @as(usize, page_rva) + page_off;
-
-            switch (rel_type) {
-                IMAGE_REL_BASED_ABSOLUTE => {},
-                IMAGE_REL_BASED_DIR64 => {
-                    if (target_rva + 8 > mapped.len) return error.InvalidRva;
-                    const old_val = std.mem.readInt(u64, mapped[target_rva..][0..8], .little);
-                    const new_val = old_val +% @as(u64, @bitCast(delta));
-                    std.mem.writeInt(u64, mapped[target_rva..][0..8], new_val, .little);
-                    applied += 1;
-                },
-                IMAGE_REL_BASED_HIGHLOW => {
-                    if (target_rva + 4 > mapped.len) return error.InvalidRva;
-                    const old_val = std.mem.readInt(u32, mapped[target_rva..][0..4], .little);
-                    const delta32: u32 = @truncate(@as(u64, @bitCast(delta)));
-                    std.mem.writeInt(u32, mapped[target_rva..][0..4], old_val +% delta32, .little);
-                    applied += 1;
-                },
-                else => {},
-            }
-        }
-        off += block_size;
-    }
-    return applied;
+    const mp: [*c]u8 = if (mapped.len == 0) null else mapped.ptr;
+    const res = pe_h.pe_core_h__pe_apply_base_relocations(mp, mapped.len, dir.virtual_address, dir.size, info.image_base, actual_base);
+    if (res.status != 0) return mapPeStatus(res.status);
+    return res.applied;
 }
 
 /// Resolve an exported function RVA by ASCII name from a mapped PE image.
@@ -298,32 +205,12 @@ pub const ExportResolution = union(enum) {
 
 pub fn resolveExport(mapped: []const u8, info: *const PeImageInfo, sym_name: []const u8) PeError!?ExportResolution {
     const dir = info.data_dirs[DIR_EXPORT];
-    if (dir.virtual_address == 0 or dir.size < @sizeOf(ExportDirectory)) return null;
-    const exp_off: usize = dir.virtual_address;
-    if (exp_off + @sizeOf(ExportDirectory) > mapped.len) return error.Truncated;
-
-    var exp: ExportDirectory = undefined;
-    @memcpy(std.mem.asBytes(&exp), mapped[exp_off .. exp_off + @sizeOf(ExportDirectory)]);
-
-    for (0..exp.number_of_names) |i| {
-        const name_rva_off = @as(usize, exp.address_of_names) + i * 4;
-        const name_rva = try readU32(mapped, name_rva_off);
-        if (name_rva >= mapped.len) continue;
-
-        var end_pos: usize = name_rva;
-        while (end_pos < mapped.len and mapped[end_pos] != 0) : (end_pos += 1) {}
-        const candidate = mapped[name_rva..end_pos];
-        if (std.mem.eql(u8, candidate, sym_name)) {
-            const ord_idx = try readU16(mapped, @as(usize, exp.address_of_name_ordinals) + i * 2);
-            const func_rva = try readU32(mapped, @as(usize, exp.address_of_functions) + @as(usize, ord_idx) * 4);
-            if (func_rva >= dir.virtual_address and func_rva < dir.virtual_address + dir.size and func_rva < mapped.len) {
-                var fwd_end: usize = func_rva;
-                while (fwd_end < mapped.len and mapped[fwd_end] != 0) : (fwd_end += 1) {}
-                return .{ .forwarder = mapped[func_rva..fwd_end] };
-            }
-            return .{ .rva = func_rva };
-        }
-    }
+    const mp: [*c]u8 = if (mapped.len == 0) null else @constCast(mapped.ptr);
+    const sp: [*c]u8 = if (sym_name.len == 0) null else @constCast(sym_name.ptr);
+    const res = pe_h.pe_core_h__pe_resolve_export(mp, mapped.len, dir.virtual_address, dir.size, sp, sym_name.len);
+    if (res.status != 0) return mapPeStatus(res.status);
+    if (res.kind == 1) return .{ .rva = res.rva };
+    if (res.kind == 2) return .{ .forwarder = mapped[res.fwd_offset .. res.fwd_offset + res.fwd_len] };
     return null;
 }
 

@@ -1,0 +1,612 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 regedit.exe (standalone freestanding H).
+# Registry Editor CLI & GUI supporting /S silent mode, /E <out.reg> [key] export,
+# /D <key> [value] deletion, and live .reg v5.00 / REGEDIT4 import via reg_set_string.
+
+import "win_rt"
+
+g_raw_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_text_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_out_buf: StaticArray[U8, 32768] = StaticArray[U8, 32768].zero()
+
+struct KeyParts
+  root: Usize
+  root_name: Ptr[U8]
+  subkey: ByteView
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Registry Editor")
+  println_cstr("Usage:")
+  println_cstr("  regedit.exe [/S] <file.reg>           Import .reg v5.00 entries")
+  println_cstr("  regedit.exe [/S] /E <out.reg> [key]   Export registry key to .reg v5.00")
+  println_cstr("  regedit.exe [/S] /D <key> [value]     Delete registry value")
+  println_cstr("  regedit.exe                           Open interactive Registry Editor")
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+@[nogc]
+def trim_ws(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and is_ws(s.ptr[a])
+    a += 1
+  end
+  while b > a and is_ws(s.ptr[b - 1])
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def trim_sp_tab(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and (s.ptr[a] == 32 or s.ptr[a] == 9)
+    a += 1
+  end
+  while b > a and (s.ptr[b - 1] == 32 or s.ptr[b - 1] == 9)
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def index_of_byte(s: ByteView, ch: U8) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def last_index_of_byte(s: ByteView, ch: U8) -> Usize?
+  i = s.len
+  while i > 0
+    i -= 1
+    if s.ptr[i] == ch
+      return i
+    end
+  end
+  nil
+end
+
+@[nogc]
+def parse_key_path(full: ByteView) -> KeyParts?
+  trimmed = trim_ws(full)
+  if trimmed.len == 0
+    return nil
+  end
+  slash_opt = index_of_byte(trimmed, 92)
+  slash = trimmed.len
+  if slash_opt != nil
+    slash = slash_opt
+  end
+  head = bv_sub(trimmed, 0, slash)
+  sub = bv_cstr("")
+  if slash < trimmed.len
+    sub = bv_sub(trimmed, slash + 1, trimmed.len)
+  end
+
+  if eql_icase_cstr(head, "HKEY_CLASSES_ROOT") or eql_icase_cstr(head, "HKCR")
+    return KeyParts.new(c_hkey_cr(), "HKEY_CLASSES_ROOT", sub)
+  end
+  if eql_icase_cstr(head, "HKEY_CURRENT_USER") or eql_icase_cstr(head, "HKCU")
+    return KeyParts.new(c_hkey_cu(), "HKEY_CURRENT_USER", sub)
+  end
+  if eql_icase_cstr(head, "HKEY_LOCAL_MACHINE") or eql_icase_cstr(head, "HKLM")
+    return KeyParts.new(c_hkey_lm(), "HKEY_LOCAL_MACHINE", sub)
+  end
+  if eql_icase_cstr(head, "HKEY_USERS") or eql_icase_cstr(head, "HKU")
+    return KeyParts.new(c_hkey_u(), "HKEY_USERS", sub)
+  end
+  nil
+end
+
+@[nogc]
+def normalize_reg_text(raw: ByteView) -> ByteView
+  if raw.len >= 2 and raw.ptr[0] == 0xFF and raw.ptr[1] == 0xFE
+    out_len: Usize = 0
+    i: Usize = 2
+    while i + 1 < raw.len and out_len < 65536
+      lo = raw.ptr[i]
+      hi = raw.ptr[i + 1]
+      if hi == 0
+        g_text_buf[out_len] = lo
+      else
+        g_text_buf[out_len] = 63
+      end
+      out_len += 1
+      i += 2
+    end
+    return ByteView.new(&g_text_buf[0], out_len)
+  end
+  if raw.len >= 3 and raw.ptr[0] == 0xEF and raw.ptr[1] == 0xBB and raw.ptr[2] == 0xBF
+    return bv_sub(raw, 3, raw.len)
+  end
+  raw
+end
+
+@[nogc]
+def unescape_reg_string(src: ByteView, dst: Ptr[U8], dst_cap: Usize) -> ByteView
+  out: Usize = 0
+  i: Usize = 0
+  while i < src.len and out < dst_cap
+    if src.ptr[i] == 92 and i + 1 < src.len
+      nxt = src.ptr[i + 1]
+      if nxt == 92 or nxt == 34
+        dst[out] = nxt
+        out += 1
+        i += 2
+        next
+      end
+    end
+    dst[out] = src.ptr[i]
+    out += 1
+    i += 1
+  end
+  ByteView.new(dst, out)
+end
+
+@[nogc]
+def parse_quoted_token(line: ByteView, out_buf: Ptr[U8], out_cap: Usize, next_pos: Ptr[Usize]) -> ByteView?
+  if line.len < 2 or line.ptr[0] != 34
+    return nil
+  end
+  i: Usize = 1
+  out: Usize = 0
+  while i < line.len
+    if line.ptr[i] == 92 and i + 1 < line.len
+      if out < out_cap
+        out_buf[out] = line.ptr[i + 1]
+        out += 1
+      end
+      i += 2
+      next
+    end
+    if line.ptr[i] == 34
+      next_pos.* = i + 1
+      return ByteView.new(out_buf, out)
+    end
+    if out < out_cap
+      out_buf[out] = line.ptr[i]
+      out += 1
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def parse_hex_u32(s: ByteView) -> U32
+  acc: U32 = 0
+  i: Usize = 0
+  while i < s.len
+    ch = s.ptr[i]
+    d: I32 = -1
+    if ch >= 48 and ch <= 57
+      d = (ch - 48).to_i32
+    elsif ch >= 97 and ch <= 102
+      d = (ch - 97 + 10).to_i32
+    elsif ch >= 65 and ch <= 70
+      d = (ch - 65 + 10).to_i32
+    end
+    if d < 0
+      return 0
+    end
+    acc = (acc << 4) | d.to_u32
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def fmt_hex_lower8(buf: Ptr[U8], val: U32) -> ByteView
+  buf[0] = 48
+  buf[1] = 120
+  i: Usize = 0
+  while i < 8
+    shift = ((7 - i) * 4).to_u32
+    d = ((val >> shift) & 0xF).to_u8
+    if d < 10
+      buf[2 + i] = 48 + d
+    else
+      buf[2 + i] = 87 + d
+    end
+    i += 1
+  end
+  ByteView.new(buf, 10)
+end
+
+@[nogc]
+def import_reg_file(path: ByteView, silent: Bool) -> Bool
+  n_read = read_file_into(path, &g_raw_buf[0], 65536)
+  if n_read < 0
+    if not silent
+      eprint_cstr("regedit: cannot read file: ")
+      eprintln_bv(path)
+    end
+    return false
+  end
+
+  text = normalize_reg_text(ByteView.new(&g_raw_buf[0], n_read.to_usize))
+  cur_root: Usize? = nil
+  cur_subkey = bv_cstr("")
+  saw_header = false
+  applied: U64 = 0
+  deleted: U64 = 0
+
+  pos: Usize = 0
+  while pos < text.len
+    ls = pos
+    while pos < text.len and text.ptr[pos] != 10
+      pos += 1
+    end
+    line = trim_ws(bv_sub(text, ls, pos))
+    if pos < text.len
+      pos += 1
+    end
+    if line.len == 0 or line.ptr[0] == 59
+      next
+    end
+
+    if not saw_header
+      if starts_with_icase_cstr(line, "Windows Registry Editor Version 5.00") or \
+         starts_with_icase_cstr(line, "REGEDIT4")
+        saw_header = true
+        next
+      end
+    end
+
+    if line.ptr[0] == 91 and line.ptr[line.len - 1] == 93
+      inner = bv_sub(line, 1, line.len - 1)
+      if inner.len > 0 and inner.ptr[0] == 45
+        cur_root = nil
+        cur_subkey = bv_cstr("")
+        next
+      end
+      kp_opt = parse_key_path(inner)
+      if kp_opt != nil
+        cur_root = kp_opt.root
+        cur_subkey = kp_opt.subkey
+        saw_header = true
+      else
+        cur_root = nil
+      end
+      next
+    end
+
+    if cur_root == nil
+      next
+    end
+    root = cur_root
+
+    name_buf = StaticArray[U8, 256].zero()
+    val_buf = StaticArray[U8, 1024].zero()
+    val_name = bv_cstr("")
+    rest = bv_cstr("")
+
+    if line.ptr[0] == 64
+      eq_opt = index_of_byte(bv_sub(line, 1, line.len), 61)
+      if eq_opt == nil
+        next
+      end
+      val_name = bv_cstr("")
+      rest = trim_sp_tab(bv_sub(line, 1 + eq_opt + 1, line.len))
+    elsif line.ptr[0] == 34
+      after: Usize = 0
+      vn_opt = parse_quoted_token(line, &name_buf[0], 256, &after)
+      if vn_opt == nil
+        next
+      end
+      val_name = vn_opt
+      tail = trim_sp_tab(bv_sub(line, after, line.len))
+      if tail.len == 0 or tail.ptr[0] != 61
+        next
+      end
+      rest = trim_sp_tab(bv_sub(tail, 1, tail.len))
+    else
+      next
+    end
+
+    if eql_bv(rest, bv_cstr("-"))
+      if reg_delete_value(root, cur_subkey, val_name)
+        deleted += 1
+      end
+      next
+    end
+
+    val_str = rest
+    if rest.len >= 2 and rest.ptr[0] == 34 and rest.ptr[rest.len - 1] == 34
+      val_str = unescape_reg_string(bv_sub(rest, 1, rest.len - 1), &val_buf[0], 1024)
+    elsif starts_with_icase_cstr(rest, "dword:")
+      num = parse_hex_u32(bv_sub(rest, 6, rest.len))
+      val_str = fmt_hex_lower8(&val_buf[0], num)
+    end
+
+    if reg_set_string(root, cur_subkey, val_name, val_str)
+      applied += 1
+    end
+  end
+
+  if not saw_header
+    if not silent
+      eprintln_cstr("regedit: invalid .reg file (missing Windows Registry Editor Version 5.00 header)")
+    end
+    return false
+  end
+
+  if not silent
+    print_cstr("regedit: imported ")
+    print_bv(path)
+    print_cstr(" (")
+    print_u64(applied)
+    print_cstr(" value(s) set, ")
+    print_u64(deleted)
+    println_cstr(" deleted)")
+  end
+  true
+end
+
+@[nogc]
+def append_out(pos: Ptr[Usize], s: ByteView) -> Void
+  avail = 32768 - pos.*
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    g_out_buf[pos.* + i] = s.ptr[i]
+    i += 1
+  end
+  pos.* = pos.* + n
+end
+
+@[nogc]
+def append_out_cstr(pos: Ptr[Usize], s: Ptr[U8]) -> Void
+  append_out(pos, bv_cstr(s))
+end
+
+@[nogc]
+def append_escaped_value(pos: Ptr[Usize], name: ByteView, val: ByteView) -> Void
+  append_out_cstr(pos, "\"")
+  append_out(pos, name)
+  append_out_cstr(pos, "\"=\"")
+  single = StaticArray[U8, 1].zero()
+  i: Usize = 0
+  while i < val.len
+    ch = val.ptr[i]
+    if ch == 92 or ch == 34
+      append_out_cstr(pos, "\\")
+    end
+    single[0] = ch
+    append_out(pos, ByteView.new(&single[0], 1))
+    i += 1
+  end
+  append_out_cstr(pos, "\"\r\n")
+end
+
+@[nogc]
+def probe_export_val(pos: Ptr[Usize], kp: KeyParts, pname: Ptr[U8]) -> Void
+  qbuf = StaticArray[U8, 1024].zero()
+  nm = bv_cstr(pname)
+  n = reg_query_string(kp.root, kp.subkey, nm, &qbuf[0], 1024)
+  if n >= 0
+    val = ByteView.new(&qbuf[0], n.to_usize)
+    if nm.len == 0
+      append_out_cstr(pos, "@=\"")
+      append_out(pos, val)
+      append_out_cstr(pos, "\"\r\n")
+    else
+      append_escaped_value(pos, nm, val)
+    end
+  end
+end
+
+@[nogc]
+def export_reg_file(out_path: ByteView, key_opt: ByteView?, silent: Bool) -> Bool
+  pos: Usize = 0
+  append_out_cstr(&pos, "Windows Registry Editor Version 5.00\r\n\r\n")
+
+  if key_opt != nil
+    key_str = key_opt
+    kp_opt = parse_key_path(key_str)
+    if kp_opt == nil
+      if not silent
+        eprint_cstr("regedit: invalid registry key: ")
+        eprintln_bv(key_str)
+      end
+      return false
+    end
+    kp = kp_opt
+    append_out_cstr(&pos, "[")
+    append_out_cstr(&pos, kp.root_name)
+    if kp.subkey.len > 0
+      append_out_cstr(&pos, "\\")
+      append_out(&pos, kp.subkey)
+    end
+    append_out_cstr(&pos, "]\r\n")
+
+    probe_export_val(&pos, kp, "")
+    probe_export_val(&pos, kp, "ProductName")
+    probe_export_val(&pos, kp, "CurrentBuild")
+    probe_export_val(&pos, kp, "CurrentVersion")
+    probe_export_val(&pos, kp, "Path")
+    probe_export_val(&pos, kp, "Version")
+    probe_export_val(&pos, kp, "Value")
+    append_out_cstr(&pos, "\r\n")
+  else
+    append_out_cstr(&pos, "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion]\r\n")
+    qbuf = StaticArray[U8, 512].zero()
+    qn = reg_query_string(c_hkey_lm(), bv_cstr("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), bv_cstr("ProductName"), &qbuf[0], 512)
+    if qn >= 0
+      append_escaped_value(&pos, bv_cstr("ProductName"), ByteView.new(&qbuf[0], qn.to_usize))
+    else
+      append_escaped_value(&pos, bv_cstr("ProductName"), bv_cstr("Windows 10 Pro"))
+    end
+    append_escaped_value(&pos, bv_cstr("CurrentBuild"), bv_cstr("19045"))
+    append_out_cstr(&pos, "\r\n")
+  end
+
+  if not write_file_from(out_path, ByteView.new(&g_out_buf[0], pos))
+    if not silent
+      eprint_cstr("regedit: failed to write export file: ")
+      eprintln_bv(out_path)
+    end
+    return false
+  end
+
+  if not silent
+    print_cstr("regedit: exported ")
+    print_u64(pos.to_u64)
+    print_cstr(" bytes to ")
+    println_bv(out_path)
+  end
+  true
+end
+
+@[nogc]
+def delete_reg_entry(key_str: ByteView, value_opt: ByteView?, silent: Bool) -> Bool
+  key_part = key_str
+  val_name = bv_cstr("")
+
+  if value_opt != nil
+    val_name = value_opt
+  else
+    idx_opt = last_index_of_byte(key_str, 92)
+    if idx_opt != nil
+      key_part = bv_sub(key_str, 0, idx_opt)
+      val_name = bv_sub(key_str, idx_opt + 1, key_str.len)
+    end
+  end
+
+  kp_opt = parse_key_path(key_part)
+  if kp_opt == nil
+    if not silent
+      eprint_cstr("regedit: invalid registry key: ")
+      eprintln_bv(key_str)
+    end
+    return false
+  end
+  kp = kp_opt
+
+  ok = reg_delete_value(kp.root, kp.subkey, val_name)
+  if not silent
+    if ok
+      print_cstr("regedit: deleted value ")
+      println_bv(val_name)
+    else
+      eprint_cstr("regedit: unable to delete value ")
+      eprintln_bv(val_name)
+    end
+  end
+  ok
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  silent = false
+  mode_export = false
+  mode_delete = false
+  export_file: ByteView? = nil
+  export_key: ByteView? = nil
+  delete_key: ByteView? = nil
+  delete_val: ByteView? = nil
+  import_file: ByteView? = nil
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help") or eql_icase_cstr(arg, "-h")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/S") or eql_icase_cstr(arg, "-S")
+      silent = true
+    elsif eql_icase_cstr(arg, "/E") or eql_icase_cstr(arg, "-E")
+      mode_export = true
+      export_file = arg_iter_next(&it)
+      export_key = arg_iter_next(&it)
+    elsif eql_icase_cstr(arg, "/D") or eql_icase_cstr(arg, "-D")
+      mode_delete = true
+      delete_key = arg_iter_next(&it)
+    elsif eql_icase_cstr(arg, "/v") or eql_icase_cstr(arg, "-v")
+      delete_val = arg_iter_next(&it)
+    elsif mode_delete and delete_val == nil
+      delete_val = arg
+    elsif import_file == nil
+      import_file = arg
+    end
+  end
+
+  if mode_export
+    if export_file == nil
+      if not silent
+        eprintln_cstr("regedit: /E requires an output .reg path")
+      end
+      k32_exit_process(1)
+      return
+    end
+    if export_reg_file(export_file, export_key, silent)
+      k32_exit_process(0)
+    else
+      k32_exit_process(1)
+    end
+    return
+  end
+
+  if mode_delete
+    if delete_key == nil
+      if not silent
+        eprintln_cstr("regedit: /D requires a registry key path")
+      end
+      k32_exit_process(1)
+      return
+    end
+    if delete_reg_entry(delete_key, delete_val, silent)
+      k32_exit_process(0)
+    else
+      k32_exit_process(1)
+    end
+    return
+  end
+
+  if import_file != nil
+    if import_reg_file(import_file, silent)
+      k32_exit_process(0)
+    else
+      k32_exit_process(1)
+    end
+    return
+  end
+
+  if not silent
+    println_cstr("Vodka Registry Editor")
+    println_cstr("Root Hives:")
+    println_cstr("  HKEY_CLASSES_ROOT")
+    println_cstr("  HKEY_CURRENT_USER")
+    println_cstr("  HKEY_LOCAL_MACHINE")
+    println_cstr("  HKEY_USERS")
+    _ = present_gui_window(bv_cstr("Registry Editor"), 900, 620)
+  end
+  k32_exit_process(0)
+end

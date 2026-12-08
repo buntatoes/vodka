@@ -9,6 +9,7 @@ const std = @import("std");
 const common = @import("vodka_dll_common");
 const abi = common.pe_abi;
 const gfx = @import("gfx_core.zig");
+const dxbc_h = @import("dxbc_core_h");
 
 pub const win_cc = abi.win_cc;
 pub const S_OK = abi.S_OK;
@@ -164,119 +165,22 @@ pub fn blobSlice(blob_ptr: *anyopaque) []const u8 {
 }
 
 // ============================================================================
-// 2. Real DXBC MD5 Digest (RFC 1321 core with DXBC padding convention)
+// 2. Real DXBC MD5 Digest (backed by freestanding H core: dxbc_core.hln)
 // ============================================================================
-
-const md5_shifts = [64]u5{
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-};
-
-const md5_k = [64]u32{
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
-    0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
-    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
-    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-    0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
-    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
-    0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
-    0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
-    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-};
-
-fn md5Compress(state: *[4]u32, block: *const [64]u8) void {
-    var m: [16]u32 = undefined;
-    for (0..16) |i| {
-        m[i] = std.mem.readInt(u32, block[i * 4 ..][0..4], .little);
-    }
-    var a = state[0];
-    var b = state[1];
-    var c = state[2];
-    var d = state[3];
-    for (0..64) |i| {
-        var f: u32 = 0;
-        var g: usize = 0;
-        if (i < 16) {
-            f = (b & c) | ((~b) & d);
-            g = i;
-        } else if (i < 32) {
-            f = (d & b) | ((~d) & c);
-            g = (5 * i + 1) & 15;
-        } else if (i < 48) {
-            f = b ^ c ^ d;
-            g = (3 * i + 5) & 15;
-        } else {
-            f = c ^ (b | (~d));
-            g = (7 * i) & 15;
-        }
-        const tmp = d;
-        d = c;
-        c = b;
-        const sum = a +% f +% md5_k[i] +% m[g];
-        b = b +% std.math.rotl(u32, sum, md5_shifts[i]);
-        a = tmp;
-    }
-    state[0] +%= a;
-    state[1] +%= b;
-    state[2] +%= c;
-    state[3] +%= d;
-}
 
 /// Computes the DXBC container 16-byte MD5 digest over container bytes `[20..total_size]`.
 pub fn dxbcComputeHash(payload: []const u8) [16]u8 {
-    var state = [4]u32{ 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
-    const total_len: u32 = @intCast(payload.len);
-    const bit_len: u32 = total_len << 3;
-    const dxbc_tail_word: u32 = (total_len >> 2) | 1;
-
-    var off: usize = 0;
-    while (off + 64 <= payload.len) : (off += 64) {
-        md5Compress(&state, payload[off..][0..64]);
-    }
-
-    const rem = payload.len - off;
-    var block: [64]u8 = @splat(0);
-    if (rem > 0) @memcpy(block[0..rem], payload[off..]);
-
-    if (rem >= 56) {
-        block[rem] = 0x80;
-        md5Compress(&state, &block);
-        @memset(&block, 0);
-        std.mem.writeInt(u32, block[0..4], bit_len, .little);
-        std.mem.writeInt(u32, block[60..64], dxbc_tail_word, .little);
-        md5Compress(&state, &block);
-    } else {
-        block[rem] = 0x80;
-        std.mem.writeInt(u32, block[56..60], bit_len, .little);
-        std.mem.writeInt(u32, block[60..64], dxbc_tail_word, .little);
-        md5Compress(&state, &block);
-    }
-
     var out: [16]u8 = undefined;
-    for (0..4) |i| {
-        std.mem.writeInt(u32, out[i * 4 ..][0..4], state[i], .little);
-    }
+    dxbc_h.dxbc_core_h__dxbc_compute_hash(@constCast(payload.ptr), payload.len, &out);
     return out;
 }
 
 pub fn dxbcVerifyHash(container: []const u8) bool {
-    if (container.len < 32) return false;
-    if (std.mem.readInt(u32, container[0..4], .little) != FOURCC_DXBC) return false;
-    const expected = dxbcComputeHash(container[20..]);
-    return std.mem.eql(u8, container[4..20], &expected);
+    return dxbc_h.dxbc_core_h__dxbc_verify_hash(@constCast(container.ptr), container.len);
 }
 
 // ============================================================================
-// 3. From-Scratch HLSL Preprocessor
+// 3. From-Scratch HLSL Preprocessor (backed by dxbc_core.hln)
 // ============================================================================
 
 pub const D3DShaderMacro = extern struct {
@@ -284,183 +188,13 @@ pub const D3DShaderMacro = extern struct {
     Definition: ?[*:0]const u8,
 };
 
-const MacroEntry = struct {
-    name: [64]u8 = @splat(0),
-    name_len: usize = 0,
-    val: [128]u8 = @splat(0),
-    val_len: usize = 0,
-    active: bool = false,
-};
-
-fn isIdentStart(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
-}
-
-fn isIdentChar(c: u8) bool {
-    return isIdentStart(c) or (c >= '0' and c <= '9');
-}
-
-fn setMacro(macros: []MacroEntry, name: []const u8, val: []const u8) void {
-    for (macros) |*m| {
-        if (m.active and m.name_len == name.len and std.mem.eql(u8, m.name[0..m.name_len], name)) {
-            const vl: usize = @min(val.len, m.val.len);
-            @memcpy(m.val[0..vl], val[0..vl]);
-            m.val_len = vl;
-            return;
-        }
-    }
-    for (macros) |*m| {
-        if (!m.active) {
-            const nl: usize = @min(name.len, m.name.len);
-            const vl: usize = @min(val.len, m.val.len);
-            @memcpy(m.name[0..nl], name[0..nl]);
-            @memcpy(m.val[0..vl], val[0..vl]);
-            m.name_len = nl;
-            m.val_len = vl;
-            m.active = true;
-            return;
-        }
-    }
-}
-
-fn unsetMacro(macros: []MacroEntry, name: []const u8) void {
-    for (macros) |*m| {
-        if (m.active and m.name_len == name.len and std.mem.eql(u8, m.name[0..m.name_len], name)) {
-            m.active = false;
-            return;
-        }
-    }
-}
-
-fn findMacro(macros: []const MacroEntry, name: []const u8) ?[]const u8 {
-    for (macros) |*m| {
-        if (m.active and m.name_len == name.len and std.mem.eql(u8, m.name[0..m.name_len], name)) {
-            return m.val[0..m.val_len];
-        }
-    }
-    return null;
+comptime {
+    std.debug.assert(@sizeOf(D3DShaderMacro) == @sizeOf(dxbc_h.HD3DShaderMacro));
 }
 
 pub fn preprocessHlsl(src: []const u8, caller_macros: ?[*]const D3DShaderMacro, out_buf: []u8) usize {
-    var macros: [32]MacroEntry = @splat(.{});
-    setMacro(&macros, "__VODKA_HLSL__", "1");
-
-    if (caller_macros) |cm| {
-        var idx: usize = 0;
-        while (idx < 28) : (idx += 1) {
-            const n_ptr = cm[idx].Name orelse break;
-            const n_slice = std.mem.span(n_ptr);
-            const v_slice: []const u8 = if (cm[idx].Definition) |d| std.mem.span(d) else "1";
-            setMacro(&macros, n_slice, v_slice);
-        }
-    }
-
-    // Pass 1: Strip // and /* */ comments into temp stack buffer
-    var stripped: [16384]u8 = undefined;
-    var s_len: usize = 0;
-    var i: usize = 0;
-    while (i < src.len and s_len < stripped.len) {
-        if (i + 1 < src.len and src[i] == '/' and src[i + 1] == '/') {
-            i += 2;
-            while (i < src.len and src[i] != '\n') : (i += 1) {}
-        } else if (i + 1 < src.len and src[i] == '/' and src[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
-            if (i + 1 < src.len) i += 2;
-        } else {
-            stripped[s_len] = src[i];
-            s_len += 1;
-            i += 1;
-        }
-    }
-
-    // Pass 2: Process #define, #undef, #ifdef, #ifndef, #else, #endif and expand macros
-    var out_len: usize = 0;
-    var cond_stack: [16]bool = @splat(true);
-    var cond_depth: usize = 0;
-
-    var line_start: usize = 0;
-    while (line_start < s_len) {
-        var line_end = line_start;
-        while (line_end < s_len and stripped[line_end] != '\n') : (line_end += 1) {}
-        const raw_line = stripped[line_start..line_end];
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        const next_start = if (line_end < s_len) line_end + 1 else s_len;
-        line_start = next_start;
-
-        var active = true;
-        for (0..cond_depth) |d| {
-            if (!cond_stack[d]) {
-                active = false;
-                break;
-            }
-        }
-
-        if (line.len > 0 and line[0] == '#') {
-            const dir = std.mem.trimStart(u8, line[1..], " \t");
-            if (std.mem.startsWith(u8, dir, "ifdef")) {
-                const sym = std.mem.trim(u8, dir[5..], " \t");
-                if (cond_depth < cond_stack.len) {
-                    cond_stack[cond_depth] = active and (findMacro(&macros, sym) != null);
-                    cond_depth += 1;
-                }
-            } else if (std.mem.startsWith(u8, dir, "ifndef")) {
-                const sym = std.mem.trim(u8, dir[6..], " \t");
-                if (cond_depth < cond_stack.len) {
-                    cond_stack[cond_depth] = active and (findMacro(&macros, sym) == null);
-                    cond_depth += 1;
-                }
-            } else if (std.mem.startsWith(u8, dir, "else")) {
-                if (cond_depth > 0) {
-                    var parent_active = true;
-                    for (0..cond_depth - 1) |d| {
-                        if (!cond_stack[d]) parent_active = false;
-                    }
-                    cond_stack[cond_depth - 1] = parent_active and !cond_stack[cond_depth - 1];
-                }
-            } else if (std.mem.startsWith(u8, dir, "endif")) {
-                if (cond_depth > 0) cond_depth -= 1;
-            } else if (active and std.mem.startsWith(u8, dir, "define")) {
-                const rest = std.mem.trimStart(u8, dir[6..], " \t");
-                var name_end: usize = 0;
-                while (name_end < rest.len and isIdentChar(rest[name_end])) : (name_end += 1) {}
-                if (name_end > 0) {
-                    const name = rest[0..name_end];
-                    const val = std.mem.trim(u8, rest[name_end..], " \t");
-                    setMacro(&macros, name, val);
-                }
-            } else if (active and std.mem.startsWith(u8, dir, "undef")) {
-                const sym = std.mem.trim(u8, dir[5..], " \t");
-                unsetMacro(&macros, sym);
-            }
-            continue;
-        }
-
-        if (!active) continue;
-
-        // Expand identifier macros on active lines
-        var k: usize = 0;
-        while (k < raw_line.len and out_len < out_buf.len) {
-            if (isIdentStart(raw_line[k])) {
-                const id_start = k;
-                while (k < raw_line.len and isIdentChar(raw_line[k])) : (k += 1) {}
-                const ident = raw_line[id_start..k];
-                const repl = findMacro(&macros, ident) orelse ident;
-                const cp: usize = @min(repl.len, out_buf.len - out_len);
-                @memcpy(out_buf[out_len..][0..cp], repl[0..cp]);
-                out_len += cp;
-            } else {
-                out_buf[out_len] = raw_line[k];
-                out_len += 1;
-                k += 1;
-            }
-        }
-        if (out_len < out_buf.len) {
-            out_buf[out_len] = '\n';
-            out_len += 1;
-        }
-    }
-    return out_len;
+    const cm: [*c]dxbc_h.HD3DShaderMacro = if (caller_macros) |p| @constCast(@ptrCast(p)) else null;
+    return dxbc_h.dxbc_core_h__dxbc_preprocess_hlsl(@constCast(src.ptr), src.len, cm, out_buf.ptr, out_buf.len);
 }
 
 // ============================================================================
@@ -483,25 +217,12 @@ pub const ParsedTarget = struct {
 };
 
 pub fn parseShaderTarget(target: []const u8) ParsedTarget {
-    var pt = ParsedTarget{};
-    if (target.len >= 2) {
-        if (target[0] == 'p' and target[1] == 's') pt.stage = .pixel
-        else if (target[0] == 'v' and target[1] == 's') pt.stage = .vertex
-        else if (target[0] == 'g' and target[1] == 's') pt.stage = .geometry
-        else if (target[0] == 'h' and target[1] == 's') pt.stage = .hull
-        else if (target[0] == 'd' and target[1] == 's') pt.stage = .domain
-        else if (target[0] == 'c' and target[1] == 's') pt.stage = .compute;
-    }
-    for (target, 0..) |ch, idx| {
-        if (ch >= '1' and ch <= '6') {
-            pt.major = ch - '0';
-            if (idx + 2 < target.len and target[idx + 1] == '_' and target[idx + 2] >= '0' and target[idx + 2] <= '9') {
-                pt.minor = target[idx + 2] - '0';
-            }
-            break;
-        }
-    }
-    return pt;
+    const t = dxbc_h.dxbc_core_h__dxbc_parse_shader_target(@constCast(target.ptr), target.len);
+    return .{
+        .stage = @enumFromInt(t.stage),
+        .major = t.major,
+        .minor = t.minor,
+    };
 }
 
 pub const DxbcChunkRef = struct {
@@ -525,112 +246,35 @@ fn writeBytes(buf: []u8, off: *usize, data: []const u8) void {
 }
 
 fn buildSignatureChunk(buf: []u8, sem_name: []const u8, sys_val: u32, mask: u8) usize {
-    var off: usize = 0;
-    // Element count = 1, Header offset = 8
-    writeU32(buf, &off, 1);
-    writeU32(buf, &off, 8);
-    // D3D11_SIGNATURE_PARAMETER_DESC (24 bytes):
-    // NameOffset (32), SemanticIndex (0), SystemValueType, ComponentType (3=float32), Register (0), Mask+RWMask
-    writeU32(buf, &off, 32);
-    writeU32(buf, &off, 0);
-    writeU32(buf, &off, sys_val);
-    writeU32(buf, &off, 3);
-    writeU32(buf, &off, 0);
-    writeU32(buf, &off, @as(u32, mask) | (@as(u32, mask) << 8));
-    // Semantic string (null-terminated, 4-byte aligned)
-    writeBytes(buf, &off, sem_name);
-    if (off < buf.len) {
-        buf[off] = 0;
-        off += 1;
-    }
-    while ((off & 3) != 0 and off < buf.len) : (off += 1) buf[off] = 0xAB;
-    return off;
+    return dxbc_h.dxbc_core_h__dxbc_build_sig_chunk(buf.ptr, buf.len, @constCast(sem_name.ptr), sem_name.len, sys_val, mask);
 }
 
 fn buildRdefChunk(buf: []u8, target: ParsedTarget) usize {
-    var off: usize = 0;
-    const creator = "Vodka HLSL Compiler 1.0 (Grand Line)";
-    const creator_off: u32 = 28;
-    writeU32(buf, &off, 0); // cbuffer count
-    writeU32(buf, &off, 0); // cbuffer offset
-    writeU32(buf, &off, 0); // resource binding count
-    writeU32(buf, &off, 0); // resource binding offset
-    const ver_word: u32 = (@as(u32, @intFromEnum(target.stage)) << 16) | (@as(u32, target.major) << 8) | @as(u32, target.minor);
-    writeU32(buf, &off, ver_word);
-    writeU32(buf, &off, 0); // flags
-    writeU32(buf, &off, creator_off);
-    writeBytes(buf, &off, creator);
-    if (off < buf.len) {
-        buf[off] = 0;
-        off += 1;
-    }
-    while ((off & 3) != 0 and off < buf.len) : (off += 1) buf[off] = 0xAB;
-    return off;
+    return dxbc_h.dxbc_core_h__dxbc_build_rdef_chunk(buf.ptr, buf.len, @intFromEnum(target.stage), target.major, target.minor);
 }
 
 fn buildShaderCodeChunk(buf: []u8, target: ParsedTarget) usize {
-    var off: usize = 0;
-    // SM4/SM5 version token: (program_type << 16) | (major << 4) | minor
-    const prog_type: u32 = @intFromEnum(target.stage);
-    const ver_tok: u32 = (prog_type << 16) | (@as(u32, target.major) << 4) | @as(u32, target.minor);
-    // Minimal instruction sequence:
-    //  dcl_temps 1 (opcode 0x68, len 2)
-    //  mov o0, v0  (opcode 0x36, len 5) -> simplified valid 3-dword token
-    //  ret         (opcode 0x3E, len 1)
-    const total_dwords: u32 = 2 + 2 + 1; // header(2) + dcl_temps(2) + ret(1)
-    writeU32(buf, &off, ver_tok);
-    writeU32(buf, &off, total_dwords);
-    // dcl_temps 1
-    writeU32(buf, &off, (2 << 24) | 0x68);
-    writeU32(buf, &off, 1);
-    // ret
-    writeU32(buf, &off, (1 << 24) | 0x3E);
-    return off;
+    return dxbc_h.dxbc_core_h__dxbc_build_shader_code_chunk(buf.ptr, buf.len, @intFromEnum(target.stage), target.major, target.minor);
 }
 
 fn buildStatChunk(buf: []u8) usize {
-    var off: usize = 0;
-    // 29 DWORDs (116 bytes) standard STAT chunk
-    writeU32(buf, &off, 2); // InstructionCount
-    writeU32(buf, &off, 1); // TempRegisterCount
-    writeU32(buf, &off, 0); // DefCount
-    writeU32(buf, &off, 1); // DclCount
-    for (0..25) |_| writeU32(buf, &off, 0);
-    return off;
+    return dxbc_h.dxbc_core_h__dxbc_build_stat_chunk(buf.ptr, buf.len);
 }
 
 /// Assembles a complete DXBC container with real DXBC MD5 digest from chunk slices.
 pub fn buildDxbcContainer(chunks: []const DxbcChunkRef, out_buf: []u8) ?usize {
-    const header_size = 32 + chunks.len * 4;
-    var total_size = header_size;
-    for (chunks) |ch| total_size += 8 + ch.data.len;
-    if (total_size > out_buf.len) return null;
-
-    var off: usize = 0;
-    writeU32(out_buf, &off, FOURCC_DXBC);
-    // Placeholder 16-byte hash
-    @memset(out_buf[4..20], 0);
-    off = 20;
-    writeU32(out_buf, &off, 1); // version = 1
-    writeU32(out_buf, &off, @intCast(total_size));
-    writeU32(out_buf, &off, @intCast(chunks.len));
-
-    var chunk_pos: usize = header_size;
-    for (chunks) |ch| {
-        writeU32(out_buf, &off, @intCast(chunk_pos));
-        chunk_pos += 8 + ch.data.len;
+    var refs: [32]dxbc_h.HDxbcChunkRef = undefined;
+    if (chunks.len > refs.len) return null;
+    for (chunks, 0..) |ch, i| {
+        refs[i] = .{
+            .fourcc = ch.fourcc,
+            .pad0 = 0,
+            .data = @constCast(ch.data.ptr),
+            .len = ch.data.len,
+        };
     }
-
-    for (chunks) |ch| {
-        writeU32(out_buf, &off, ch.fourcc);
-        writeU32(out_buf, &off, @intCast(ch.data.len));
-        writeBytes(out_buf, &off, ch.data);
-    }
-
-    // Compute and stamp real DXBC MD5 digest
-    const digest = dxbcComputeHash(out_buf[20..total_size]);
-    @memcpy(out_buf[4..20], &digest);
-    return total_size;
+    const written = dxbc_h.dxbc_core_h__dxbc_build_container(&refs, chunks.len, out_buf.ptr, out_buf.len);
+    return if (written == 0) null else written;
 }
 
 pub const ParsedDxbc = struct {
@@ -648,29 +292,24 @@ pub const ParsedDxbc = struct {
 };
 
 pub fn parseDxbcContainer(bytes: []const u8) ?ParsedDxbc {
-    if (bytes.len < 32) return null;
-    if (std.mem.readInt(u32, bytes[0..4], .little) != FOURCC_DXBC) return null;
-    const total_size = std.mem.readInt(u32, bytes[24..28], .little);
-    const count = std.mem.readInt(u32, bytes[28..32], .little);
-    if (total_size > bytes.len or count > 16) return null;
-    if (32 + @as(usize, count) * 4 > bytes.len) return null;
-
+    var spans: [16]dxbc_h.HDxbcChunkSpan = undefined;
+    var count: usize = 0;
+    var total_size: u32 = 0;
+    var hash_valid: bool = false;
+    if (!dxbc_h.dxbc_core_h__dxbc_parse_container(@constCast(bytes.ptr), bytes.len, &spans, &count, &total_size, &hash_valid)) {
+        return null;
+    }
     var res = ParsedDxbc{
+        .chunk_count = count,
         .total_size = total_size,
-        .hash_valid = dxbcVerifyHash(bytes[0..total_size]),
+        .hash_valid = hash_valid,
     };
-
     for (0..count) |i| {
-        const ch_off = std.mem.readInt(u32, bytes[32 + i * 4 ..][0..4], .little);
-        if (ch_off + 8 > total_size) return null;
-        const tag = std.mem.readInt(u32, bytes[ch_off..][0..4], .little);
-        const ch_len = std.mem.readInt(u32, bytes[ch_off + 4 ..][0..4], .little);
-        if (ch_off + 8 + ch_len > total_size) return null;
-        res.chunks[res.chunk_count] = .{
-            .fourcc = tag,
-            .data = bytes[ch_off + 8 .. ch_off + 8 + ch_len],
+        const s = spans[i];
+        res.chunks[i] = .{
+            .fourcc = s.fourcc,
+            .data = bytes[s.data_off .. s.data_off + s.data_len],
         };
-        res.chunk_count += 1;
     }
     return res;
 }

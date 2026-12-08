@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka's standalone H audio engine (ringbuf, wasapi, pipewire, alsa, unixlib).
+
+import "std/test" as t
+import "std/math" as math
+import "ringbuf"
+import "wasapi"
+import "pipewire"
+import "alsa"
+import "unixlib"
+
+def approx_eq_f32(a: F32, b: F32, tol: F32) -> Bool
+  diff = a - b
+  if diff < 0.0.to_f32
+    diff = 0.0.to_f32 - diff
+  end
+  diff <= tol
+end
+
+@[nogc]
+def test_event_cb(ud: Ptr[U8]?) -> Void
+  if ud != nil
+    p = bitcast[Ptr[U32]](ud)
+    p.* = p.* + 1
+  end
+end
+
+def test_ringbuf_wraparound_and_counters() -> Void
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  rb = ringbuf_empty()
+  t.assert(ringbuf_init(&rb, fmt, 64), "ringbuf_init")
+  defer ringbuf_deinit(&rb)
+
+  t.assert_eq(ringbuf_capacity_frames(&rb), 64.to_usize, "cap 64")
+  t.assert_eq(ringbuf_available_read(&rb), 0.to_usize, "initial read 0")
+  t.assert_eq(ringbuf_available_write(&rb), 64.to_usize, "initial write 64")
+
+  in_buf = StaticArray[F32, 100].zero()
+  i: Usize = 0
+  while i < 100
+    in_buf[i] = i.to_f32 / 100.0.to_f32
+    i += 1
+  end
+
+  t.assert_eq(ringbuf_write_f32(&rb, &in_buf[0], 80), 40.to_usize, "write 40")
+  t.assert_eq(ringbuf_available_read(&rb), 40.to_usize, "avail 40")
+
+  out_buf = StaticArray[F32, 120].zero()
+  t.assert_eq(ringbuf_read_f32(&rb, &out_buf[0], 60), 30.to_usize, "read 30")
+  t.assert(approx_eq_f32(out_buf[0], 0.0.to_f32, 0.00001.to_f32), "sample 0")
+  t.assert(approx_eq_f32(out_buf[59], 0.59.to_f32, 0.00001.to_f32), "sample 59")
+  t.assert_eq(ringbuf_available_read(&rb), 10.to_usize, "avail 10")
+
+  t.assert_eq(ringbuf_write_f32(&rb, &in_buf[0], 100), 50.to_usize, "wrap write 50")
+  t.assert_eq(ringbuf_available_read(&rb), 60.to_usize, "avail 60")
+
+  t.assert_eq(ringbuf_write_f32(&rb, &in_buf[0], 20), 4.to_usize, "overrun partial 4")
+  t.assert_eq(ringbuf_overrun_count(&rb), 1.to_u64, "overrun count 1")
+
+  drain = StaticArray[F32, 140].zero()
+  t.assert_eq(ringbuf_read_f32(&rb, &drain[0], 128), 64.to_usize, "drain 64")
+  t.assert_eq(ringbuf_read_f32(&rb, &drain[0], 16), 0.to_usize, "empty read 0")
+  t.assert_eq(ringbuf_underrun_count(&rb), 1.to_u64, "underrun count 1")
+end
+
+def test_pcm_sample_format_roundtrip() -> Void
+  src = StaticArray[F32, 6].zero()
+  src[0] = -1.0.to_f32
+  src[1] = -0.5.to_f32
+  src[2] = 0.0.to_f32
+  src[3] = 0.25.to_f32
+  src[4] = 0.75.to_f32
+  src[5] = 1.0.to_f32
+
+  fmts = StaticArray[SampleFormat, 4].zero()
+  fmts[0] = SampleFormat.i16_le
+  fmts[1] = SampleFormat.i24_le
+  fmts[2] = SampleFormat.i32_le
+  fmts[3] = SampleFormat.f32_le
+
+  fi: Usize = 0
+  while fi < 4
+    fmt = fmts[fi]
+    raw = StaticArray[U8, 64].zero()
+    back = StaticArray[F32, 6].zero()
+    t.assert_eq(convert_from_f32(&src[0], 6, &raw[0], 64, fmt), 6.to_usize, "conv from f32")
+    t.assert_eq(convert_to_f32(&raw[0], 6 * sample_format_bytes(fmt), fmt, &back[0], 6), 6.to_usize, "conv to f32")
+    tol: F32 = 0.00001.to_f32
+    if fmt == SampleFormat.i16_le
+      tol = 0.001.to_f32
+    end
+    si: Usize = 0
+    while si < 6
+      t.assert(approx_eq_f32(src[si], back[si], tol), "roundtrip sample")
+      si += 1
+    end
+    fi += 1
+  end
+end
+
+def test_mix_channels_gain_ramp_and_soft_clip() -> Void
+  mono = StaticArray[F32, 2].zero()
+  mono[0] = 0.5.to_f32
+  mono[1] = -0.25.to_f32
+  stereo = StaticArray[F32, 4].zero()
+  t.assert_eq(mix_channels(&mono[0], 2, 1, &stereo[0], 4, 2), 2.to_usize, "mono->stereo")
+  t.assert(approx_eq_f32(stereo[0], 0.5.to_f32, 0.00001.to_f32), "stereo L")
+  t.assert(approx_eq_f32(stereo[1], 0.5.to_f32, 0.00001.to_f32), "stereo R")
+
+  sur51 = StaticArray[F32, 6].zero()
+  sur51[0] = 0.4.to_f32
+  sur51[1] = 0.2.to_f32
+  sur51[2] = 0.5.to_f32
+  sur51[3] = 0.1.to_f32
+  sur51[4] = 0.2.to_f32
+  sur51[5] = 0.3.to_f32
+  down2 = StaticArray[F32, 2].zero()
+  t.assert_eq(mix_channels(&sur51[0], 6, 6, &down2[0], 2, 2), 1.to_usize, "5.1->stereo")
+  t.assert(down2[0] > 0.7.to_f32 and down2[0] <= 1.0.to_f32, "5.1 L")
+  t.assert(down2[1] > 0.6.to_f32 and down2[1] <= 1.0.to_f32, "5.1 R")
+
+  ramp = gain_ramp_init(1.0.to_f32, 4)
+  gain_ramp_set_muted(&ramp, true)
+  buf = StaticArray[F32, 10].zero()
+  bi: Usize = 0
+  while bi < 10
+    buf[bi] = 1.0.to_f32
+    bi += 1
+  end
+  gain_ramp_process_in_place(&ramp, &buf[0], 10, 2)
+  t.assert(approx_eq_f32(buf[8], 0.0.to_f32, 0.00001.to_f32), "mute ramp reached 0")
+
+  pos = soft_clip(3.0.to_f32)
+  neg = soft_clip(-3.0.to_f32)
+  t.assert(pos < 1.0.to_f32 and pos > 0.9.to_f32, "soft_clip +3")
+  t.assert(neg > -1.0.to_f32 and neg < -0.9.to_f32, "soft_clip -3")
+end
+
+def test_wasapi_registry_and_audio_client() -> Void
+  reg = endpoint_registry_init()
+  defer endpoint_registry_deinit(&reg)
+
+  t.assert(endpoint_registry_populate_defaults(&reg, "pipewire"), "populate defaults")
+  t.assert_eq(endpoint_registry_count(&reg, AudioDataFlow.all), 2.to_usize, "all count")
+  t.assert_eq(endpoint_registry_count(&reg, AudioDataFlow.render), 1.to_usize, "render count")
+  t.assert_eq(endpoint_registry_count(&reg, AudioDataFlow.capture), 1.to_usize, "capture count")
+
+  def_out_opt = endpoint_registry_get_default(&reg, AudioDataFlow.render)
+  t.assert(def_out_opt != nil, "default render exists")
+  t.assert(endpoint_registry_find_by_id(&reg, "vodka-capture-default") != nil, "capture lookup")
+
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  cb_count: U32 = 0
+  render = audio_client_init()
+  defer audio_client_deinit(&render)
+  audio_client_set_event_callback(&render, bitcast[Ptr[U8]?](&test_event_cb), bitcast[Ptr[U8]?](&cb_count))
+  t.assert(audio_client_initialize(&render, AudioShareMode.shared, AudioDataFlow.render, fmt, 200000, true), "render init")
+  t.assert(audio_client_get_buffer_size(&render) >= 960, "buf >= 960")
+  t.assert(audio_client_poll_event_signal(&render), "initial event")
+  t.assert_eq(cb_count, 1.to_u32, "cb count 1")
+
+  t.assert(audio_client_start(&render), "render start")
+  raw_opt = audio_client_get_render_buffer(&render, 128)
+  t.assert(raw_opt != nil, "render buf")
+  f32s = bitcast[Ptr[F32]](raw_opt)
+  i: Usize = 0
+  while i < 256
+    f32s[i] = 0.5.to_f32
+    i += 1
+  end
+  t.assert(audio_client_release_render_buffer(&render, 128, 0), "release render")
+  t.assert_eq(audio_client_get_current_padding(&render), 128, "padding 128")
+
+  out_f32 = StaticArray[F32, 256].zero()
+  t.assert_eq(audio_client_drain_render_f32(&render, &out_f32[0], 256), 128.to_usize, "drain 128")
+  t.assert(approx_eq_f32(out_f32[0], 0.5.to_f32, 0.00001.to_f32), "drained sample")
+  t.assert_eq(audio_client_get_current_padding(&render), 0, "padding 0")
+
+  t.assert(audio_client_stop(&render), "render stop")
+  t.assert(audio_client_reset(&render), "render reset")
+  t.assert(render.state == StreamState.reset, "state reset")
+
+  cap = audio_client_init()
+  defer audio_client_deinit(&cap)
+  t.assert(audio_client_initialize(&cap, AudioShareMode.shared, AudioDataFlow.capture, fmt, 200000, true), "cap init")
+  t.assert(audio_client_start(&cap), "cap start")
+  mic = StaticArray[F32, 4].zero()
+  mic[0] = 0.25.to_f32
+  mic[1] = -0.25.to_f32
+  mic[2] = 0.5.to_f32
+  mic[3] = -0.5.to_f32
+  t.assert_eq(audio_client_feed_capture_f32(&cap, &mic[0], 4), 2.to_usize, "feed 2")
+  t.assert(audio_client_poll_event_signal(&cap), "cap event")
+  pkt = audio_client_get_capture_buffer(&cap)
+  t.assert(pkt.ok, "cap pkt ok")
+  t.assert_eq(pkt.frames, 2.to_u32, "cap frames 2")
+  t.assert(audio_client_release_capture_buffer(&cap, pkt.frames), "cap release")
+  t.assert_eq(cap.frames_captured, 2.to_u64, "frames captured 2")
+end
+
+def test_pipewire_and_alsa_fallback_streams() -> Void
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+
+  pw = pw_probe()
+  if pw.handle != nil
+    t.assert(pw.version_len > 0, "pw version")
+  end
+  pws = pw_stream_empty()
+  t.assert(pw_stream_create(&pws, AudioDataFlow.render, fmt, 512), "pw stream create")
+  defer pw_stream_destroy(&pws)
+  t.assert(pw_stream_start(&pws), "pw stream start")
+  s_in = StaticArray[F32, 8].zero()
+  s_in[0] = 0.25.to_f32
+  s_in[1] = -0.25.to_f32
+  s_in[2] = 0.5.to_f32
+  s_in[3] = -0.5.to_f32
+  s_in[4] = 0.75.to_f32
+  s_in[5] = -0.75.to_f32
+  s_in[6] = 0.1.to_f32
+  s_in[7] = -0.1.to_f32
+  t.assert_eq(pw_stream_write_f32(&pws, &s_in[0], 8), 4.to_usize, "pw write 4")
+  t.assert_eq(pw_stream_padding_frames(&pws), 4.to_usize, "pw pad 4")
+  s_out = StaticArray[F32, 8].zero()
+  t.assert_eq(pw_stream_read_f32(&pws, &s_out[0], 8), 4.to_usize, "pw read 4")
+  t.assert(approx_eq_f32(s_out[2], 0.5.to_f32, 0.00001.to_f32), "pw sample 2")
+  pw_stream_stop(&pws)
+
+  al = alsa_probe()
+  if al.handle != nil
+    t.assert(al.version_len > 0, "alsa version")
+  end
+  als = alsa_stream_empty()
+  t.assert(alsa_stream_open(&als, "null", AudioDataFlow.render, fmt, 512, false), "alsa open")
+  defer alsa_stream_close(&als)
+  alsa_stream_start(&als)
+  a_in = StaticArray[F32, 4].zero()
+  a_in[0] = 0.125.to_f32
+  a_in[1] = -0.125.to_f32
+  a_in[2] = 0.25.to_f32
+  a_in[3] = -0.25.to_f32
+  t.assert_eq(alsa_stream_write_f32(&als, &a_in[0], 4), 2.to_usize, "alsa write 2")
+  t.assert_eq(alsa_stream_padding_frames(&als), 2.to_usize, "alsa pad 2")
+  a_out = StaticArray[F32, 4].zero()
+  t.assert_eq(alsa_stream_read_f32(&als, &a_out[0], 4), 2.to_usize, "alsa read 2")
+  t.assert(approx_eq_f32(a_out[2], 0.25.to_f32, 0.00001.to_f32), "alsa sample 2")
+  alsa_stream_drain(&als)
+end
+
+def test_unixlib_c_abi_exports() -> Void
+  t.assert_eq(vodka_audio_init(), 0, "init 0")
+  defer vodka_audio_shutdown()
+
+  kind = vodka_audio_backend_kind()
+  t.assert(kind == 0 or kind == 1 or kind == 2, "valid kind")
+
+  ver_buf = StaticArray[U8, 64].zero()
+  vlen = vodka_audio_backend_version(&ver_buf[0], 64)
+  t.assert(vlen > 0, "ver len > 0")
+
+  total_eps = vodka_audio_enum_endpoints(2, nil, 0)
+  t.assert(total_eps >= 2, "total eps >= 2")
+  eps = StaticArray[CEndpointInfo, 4].zero()
+  got_eps = vodka_audio_enum_endpoints(2, &eps[0], 4)
+  t.assert(got_eps >= 2, "got eps >= 2")
+
+  sid = vodka_audio_stream_create(0, 48000, 2, 1024)
+  t.assert(sid != 0, "sid != 0")
+  defer vodka_audio_stream_destroy(sid)
+
+  t.assert_eq(vodka_audio_stream_start(sid), 0, "start 0")
+  pcm_in = StaticArray[F32, 8].zero()
+  pcm_in[0] = 0.5.to_f32
+  pcm_in[1] = -0.5.to_f32
+  pcm_in[2] = 0.25.to_f32
+  pcm_in[3] = -0.25.to_f32
+  pcm_in[4] = 0.75.to_f32
+  pcm_in[5] = -0.75.to_f32
+  pcm_in[6] = 0.125.to_f32
+  pcm_in[7] = -0.125.to_f32
+  t.assert_eq(vodka_audio_stream_write_f32(sid, &pcm_in[0], 4), 4, "write 4")
+  t.assert_eq(vodka_audio_stream_padding(sid), 4.to_u32, "pad 4")
+
+  pcm_out = StaticArray[F32, 8].zero()
+  t.assert_eq(vodka_audio_stream_read_f32(sid, &pcm_out[0], 4), 4, "read 4")
+  t.assert(approx_eq_f32(pcm_out[4], 0.75.to_f32, 0.00001.to_f32), "sample 4")
+  t.assert_eq(vodka_audio_stream_padding(sid), 0.to_u32, "pad 0")
+  t.assert_eq(vodka_audio_stream_stop(sid), 0, "stop 0")
+end
+
+def test_sine_wave_selftest_pipeline() -> Void
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  client = audio_client_init()
+  defer audio_client_deinit(&client)
+
+  t.assert(audio_client_initialize(&client, AudioShareMode.shared, AudioDataFlow.render, fmt, 200000, true), "selftest init")
+  t.assert(audio_client_start(&client), "selftest start")
+
+  n_frames: U32 = 256
+  raw_opt = audio_client_get_render_buffer(&client, n_frames)
+  t.assert(raw_opt != nil, "selftest buf")
+  samples = bitcast[Ptr[F32]](raw_opt)
+  two_pi = 2.0 * 3.141592653589793
+  f: Usize = 0
+  while f < n_frames.to_usize
+    phase = two_pi * 440.0 * f.to_f64 / 48000.0
+    val = (0.5 * math.sin(phase)).to_f32
+    samples[f * 2] = val
+    samples[f * 2 + 1] = val
+    f += 1
+  end
+  t.assert(audio_client_release_render_buffer(&client, n_frames, 0), "selftest release")
+  t.assert_eq(audio_client_get_current_padding(&client), 256, "selftest pad 256")
+
+  drained = StaticArray[F32, 512].zero()
+  t.assert_eq(audio_client_drain_render_f32(&client, &drained[0], 512), 256.to_usize, "selftest drain 256")
+
+  energy: F64 = 0.0
+  i: Usize = 0
+  while i < 512
+    s = drained[i].to_f64
+    energy = energy + (s * s)
+    i += 1
+  end
+  rms = math.sqrt(energy / 512.0)
+  t.assert(rms > 0.2 and rms < 0.5, "selftest rms")
+
+  t.assert(audio_client_stop(&client), "selftest stop")
+  t.assert(audio_client_reset(&client), "selftest reset")
+end

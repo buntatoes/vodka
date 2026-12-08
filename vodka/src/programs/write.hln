@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 write.exe (H).
+# Classic Windows Write launcher supporting .wri, .rtf, and .txt document
+# preview as well as optional delegation to wordpad.exe and GUI presentation.
+
+import "win_rt"
+
+g_raw_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_plain_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+
+@[nogc]
+def read_u16_le(ptr: Ptr[U8], off: Usize) -> U16
+  ptr[off].to_u16 | (ptr[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u32_le(ptr: Ptr[U8], off: Usize) -> U32
+  ptr[off].to_u32 | (ptr[off + 1].to_u32 << 8) | (ptr[off + 2].to_u32 << 16) | (ptr[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def is_alpha(ch: U8) -> Bool
+  (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122)
+end
+
+@[nogc]
+def is_digit(ch: U8) -> Bool
+  ch >= 48 and ch <= 57
+end
+
+@[nogc]
+def trim_start_ws(data: ByteView) -> ByteView
+  s: Usize = 0
+  while s < data.len
+    c = data.ptr[s]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      s += 1
+    else
+      break
+    end
+  end
+  bv_sub(data, s, data.len)
+end
+
+@[nogc]
+def trim_crlf(data: ByteView) -> ByteView
+  s: Usize = 0
+  while s < data.len and (data.ptr[s] == 13 or data.ptr[s] == 10)
+    s += 1
+  end
+  e = data.len
+  while e > s and (data.ptr[e - 1] == 13 or data.ptr[e - 1] == 10)
+    e -= 1
+  end
+  bv_sub(data, s, e)
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Windows Write")
+  println_cstr("Usage: write.exe [--dump <file>] [--wordpad] [<file.wri|file.rtf|file.txt>]")
+end
+
+@[nogc]
+def is_wri_document(data: ByteView) -> Bool
+  if data.len < 0x12
+    return false
+  end
+  magic = read_u16_le(data.ptr, 0)
+  magic == 0xBE31 or magic == 0xBE32
+end
+
+@[nogc]
+def extract_wri_preview(data: ByteView, dst: Ptr[U8], dst_cap: Usize) -> ByteView
+  if data.len <= 0x80
+    return bv_cstr("")
+  end
+  fc_mac = read_u32_le(data.ptr, 0x0E).to_usize
+  end_off = data.len
+  if fc_mac > 0x80 and fc_mac <= data.len
+    end_off = fc_mac
+  end
+  out: Usize = 0
+  i: Usize = 0x80
+  while i < end_off and out < dst_cap
+    ch = data.ptr[i]
+    if ch == 13 or ch == 10 or ch == 9 or (ch >= 0x20 and ch <= 0x7E)
+      dst[out] = ch
+      out += 1
+    end
+    i += 1
+  end
+  trim_crlf(ByteView.new(dst, out))
+end
+
+@[nogc]
+def is_rtf_document(data: ByteView) -> Bool
+  trimmed = trim_start_ws(data)
+  starts_with_icase_cstr(trimmed, "{\\rtf")
+end
+
+@[nogc]
+def strip_rtf_basic(src: ByteView, dst: Ptr[U8], dst_cap: Usize) -> ByteView
+  out: Usize = 0
+  i: Usize = 0
+  depth: Usize = 0
+  skip_depth: Usize = 0
+
+  while i < src.len and out < dst_cap
+    ch = src.ptr[i]
+    if ch == 123
+      depth += 1
+      i += 1
+      next
+    end
+    if ch == 125
+      if skip_depth != 0 and depth == skip_depth
+        skip_depth = 0
+      end
+      if depth > 0
+        depth -= 1
+      end
+      i += 1
+      next
+    end
+    if ch == 13 or ch == 10
+      i += 1
+      next
+    end
+    if ch == 92
+      i += 1
+      if i >= src.len
+        break
+      end
+      esc = src.ptr[i]
+      if esc == 92 or esc == 123 or esc == 125
+        if skip_depth == 0
+          dst[out] = esc
+          out += 1
+        end
+        i += 1
+        next
+      end
+      if esc == 42
+        if skip_depth == 0
+          skip_depth = depth
+        end
+        i += 1
+        next
+      end
+      ws = i
+      while i < src.len and is_alpha(src.ptr[i])
+        i += 1
+      end
+      word = bv_sub(src, ws, i)
+      if i < src.len and (src.ptr[i] == 45 or is_digit(src.ptr[i]))
+        if src.ptr[i] == 45
+          i += 1
+        end
+        while i < src.len and is_digit(src.ptr[i])
+          i += 1
+        end
+      end
+      if i < src.len and src.ptr[i] == 32
+        i += 1
+      end
+      if eql_bv(word, bv_cstr("fonttbl")) or eql_bv(word, bv_cstr("colortbl")) or eql_bv(word, bv_cstr("stylesheet"))
+        if skip_depth == 0
+          skip_depth = depth
+        end
+      elsif skip_depth == 0 and (eql_bv(word, bv_cstr("par")) or eql_bv(word, bv_cstr("line")))
+        if out + 1 < dst_cap
+          dst[out] = 13
+          dst[out + 1] = 10
+          out += 2
+        end
+      elsif skip_depth == 0 and eql_bv(word, bv_cstr("tab"))
+        dst[out] = 9
+        out += 1
+      end
+      next
+    end
+    if skip_depth == 0
+      dst[out] = ch
+      out += 1
+    end
+    i += 1
+  end
+  trim_crlf(ByteView.new(dst, out))
+end
+
+@[nogc]
+def launch_wordpad(has_file: Bool, fp: ByteView) -> Bool
+  cmd_buf = StaticArray[U8, 600].zero()
+  cmd = bv_cstr("wordpad.exe")
+  if has_file
+    pfx = bv_cstr("wordpad.exe \"")
+    if pfx.len + fp.len + 1 <= 600
+      pos: Usize = 0
+      i: Usize = 0
+      while i < pfx.len
+        cmd_buf[pos] = pfx.ptr[i]
+        pos += 1
+        i += 1
+      end
+      j: Usize = 0
+      while j < fp.len
+        cmd_buf[pos] = fp.ptr[j]
+        pos += 1
+        j += 1
+      end
+      cmd_buf[pos] = 34
+      pos += 1
+      cmd = ByteView.new(&cmd_buf[0], pos)
+    end
+  end
+  run_child_process(cmd) == 0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  mode_dump = false
+  force_wordpad = false
+  has_file = false
+  file_path = bv_cstr("")
+
+  while true
+    arg = arg_iter_next(&it)
+    if arg == nil
+      break
+    end
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help") or eql_icase_cstr(arg, "-h")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "--dump")
+      mode_dump = true
+      p = arg_iter_next(&it)
+      if p != nil
+        file_path = p
+        has_file = true
+      end
+    elsif eql_icase_cstr(arg, "--wordpad") or eql_icase_cstr(arg, "--launch")
+      force_wordpad = true
+    elsif !has_file
+      file_path = arg
+      has_file = true
+    end
+  end
+
+  if force_wordpad
+    if launch_wordpad(has_file, file_path)
+      k32_exit_process(0)
+      return
+    end
+    println_cstr("write: wordpad.exe unavailable in search path; using built-in Write viewer")
+  end
+
+  if has_file
+    n_read = read_file_into(file_path, &g_raw_buf[0], 65536)
+    if n_read < 0
+      eprint_cstr("write: unable to open file: ")
+      eprintln_bv(file_path)
+      k32_exit_process(1)
+      return
+    end
+    raw = ByteView.new(&g_raw_buf[0], n_read.to_usize)
+
+    fmt_label: Ptr[U8] = "Plain Text (.txt)"
+    plain = raw
+    if is_wri_document(raw)
+      fmt_label = "Windows Write Binary (.wri)"
+      plain = extract_wri_preview(raw, &g_plain_buf[0], 65536)
+    elsif is_rtf_document(raw)
+      fmt_label = "Rich Text Format (.rtf)"
+      plain = strip_rtf_basic(raw, &g_plain_buf[0], 65536)
+    end
+
+    if mode_dump
+      print_bv(plain)
+      if plain.len > 0 and plain.ptr[plain.len - 1] != 10
+        println_cstr("")
+      end
+      k32_exit_process(0)
+      return
+    end
+
+    print_cstr("Windows Write: ")
+    println_bv(file_path)
+    print_cstr("  Format    : ")
+    println_cstr(fmt_label)
+    print_cstr("  Raw Size  : ")
+    print_u64(raw.len.to_u64)
+    println_cstr(" bytes")
+    print_cstr("  Text Size : ")
+    print_u64(plain.len.to_u64)
+    println_cstr(" bytes")
+    if plain.len > 0
+      println_cstr("  Preview   :")
+      plen = plain.len
+      if plen > 512
+        plen = 512
+      end
+      println_bv(bv_sub(plain, 0, plen))
+    end
+
+    title_buf = StaticArray[U8, 128].zero()
+    pfx = bv_cstr("Write - ")
+    title = bv_cstr("Write")
+    if pfx.len + file_path.len <= 128
+      i: Usize = 0
+      while i < pfx.len
+        title_buf[i] = pfx.ptr[i]
+        i += 1
+      end
+      j: Usize = 0
+      while j < file_path.len
+        title_buf[pfx.len + j] = file_path.ptr[j]
+        j += 1
+      end
+      title = ByteView.new(&title_buf[0], pfx.len + file_path.len)
+    end
+    _ = present_gui_window(title, 840, 620)
+    k32_exit_process(0)
+    return
+  end
+
+  if mode_dump
+    eprintln_cstr("write: --dump requires a file path")
+    k32_exit_process(1)
+    return
+  end
+
+  println_cstr("Vodka Classic Windows Write (WordPad compatible launcher)")
+  _ = present_gui_window(bv_cstr("Write - (Untitled)"), 840, 620)
+  k32_exit_process(0)
+end

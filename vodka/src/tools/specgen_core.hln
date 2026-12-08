@@ -1,0 +1,690 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka .spec parser, multi-version DLL export synchronizer, module manifest
+# scanner, and release notes generator core (vodka-specgen).
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/result" as result
+import "std/str" as str
+
+const tool_version: String = "1.0.0"
+
+@[repr(U8)]
+enum CallingConv
+  cc_stdcall = 0
+  cc_cdecl = 1
+  cc_varargs = 2
+  cc_stub = 3
+  cc_extern = 4
+  cc_forward = 5
+  cc_equate = 6
+  cc_pascal = 7
+  cc_thiscall = 8
+  cc_fastcall = 9
+end
+
+def parse_calling_conv(tok: String) -> CallingConv?
+  if str.equal_fold(tok, "stdcall")
+    return CallingConv.cc_stdcall
+  elsif str.equal_fold(tok, "cdecl")
+    return CallingConv.cc_cdecl
+  elsif str.equal_fold(tok, "varargs")
+    return CallingConv.cc_varargs
+  elsif str.equal_fold(tok, "stub")
+    return CallingConv.cc_stub
+  elsif str.equal_fold(tok, "extern")
+    return CallingConv.cc_extern
+  elsif str.equal_fold(tok, "forward")
+    return CallingConv.cc_forward
+  elsif str.equal_fold(tok, "equate")
+    return CallingConv.cc_equate
+  elsif str.equal_fold(tok, "pascal")
+    return CallingConv.cc_pascal
+  elsif str.equal_fold(tok, "thiscall")
+    return CallingConv.cc_thiscall
+  elsif str.equal_fold(tok, "fastcall")
+    return CallingConv.cc_fastcall
+  end
+  nil
+end
+
+def calling_conv_name(c: CallingConv) -> String
+  match c
+  when .cc_stdcall
+    return "stdcall"
+  when .cc_cdecl
+    return "cdecl"
+  when .cc_varargs
+    return "varargs"
+  when .cc_stub
+    return "stub"
+  when .cc_extern
+    return "extern"
+  when .cc_forward
+    return "forward"
+  when .cc_equate
+    return "equate"
+  when .cc_pascal
+    return "pascal"
+  when .cc_thiscall
+    return "thiscall"
+  when .cc_fastcall
+    return "fastcall"
+  end
+  "stub"
+end
+
+struct SpecEntry
+  explicit_ordinal: U16
+  conv: CallingConv
+  arch: String?
+  ret64: Bool
+  norelay: Bool
+  is_private: Bool
+  noname: Bool
+  stub_flag: Bool
+  name: String
+  args: Array[String]
+  has_parens: Bool
+  target: String?
+  line_number: Usize
+end
+
+struct SyncReport
+  matched: Usize
+  updated: Usize
+  unchanged: Usize
+  base_only: Usize
+  derived_only: Usize
+end
+
+@[repr(U8)]
+enum FileKind
+  fk_zig = 0
+  fk_spec = 1
+  fk_def = 2
+  fk_other = 3
+end
+
+def file_kind_label(k: FileKind) -> String
+  match k
+  when .fk_zig
+    return "zig"
+  when .fk_spec
+    return "spec"
+  when .fk_def
+    return "def"
+  when .fk_other
+    return "other"
+  end
+  "other"
+end
+
+struct ModuleEntry
+  rel_path: String
+  kind: FileKind
+  size_bytes: U64
+end
+
+struct ManifestInventory
+  entries: Array[ModuleEntry]
+  zig_count: Usize
+  spec_count: Usize
+  def_count: Usize
+  other_count: Usize
+  total_bytes: U64
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def starts_with_ci(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  str.equal_fold(s.slice(0, prefix.len).to_string, prefix)
+end
+
+def find_byte_from(s: String, start: Usize, target: U8) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == target
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def skip_ws(s: String, pos: Usize) -> Usize
+  i = pos
+  while i < s.len and (s[i] == ' ' or s[i] == '\t')
+    i += 1
+  end
+  i
+end
+
+def read_tok_end(s: String, start: Usize) -> Usize
+  i = start
+  while i < s.len and s[i] != ' ' and s[i] != '\t'
+    i += 1
+  end
+  i
+end
+
+def parse_spec_text(text: String) -> Result[Array[SpecEntry], String]
+  entries = Array[SpecEntry].new()
+  lines = str.split(text, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line_num = li + 1
+    raw_line = lines[li]
+    hash_idx = find_byte_from(raw_line, 0, '#')
+    cut = raw_line
+    if hash_idx != nil
+      cut = raw_line.slice(0, hash_idx).to_string
+    end
+    line = str.trim(cut)
+    if line.len == 0
+      li += 1
+      next
+    end
+
+    pos = skip_ws(line, 0)
+    tok_end = read_tok_end(line, pos)
+    if tok_end == pos
+      li += 1
+      next
+    end
+    ord_tok = line.slice(pos, tok_end).to_string
+    pos = tok_end
+
+    explicit_ord: U16 = 0
+    if ord_tok != "@"
+      parsed = str.parse_u64(ord_tok)
+      if parsed == nil or parsed == 0 or parsed > 65535
+        return Result[Array[SpecEntry], String].err("invalid ordinal on line #{line_num}")
+      end
+      explicit_ord = parsed.to_u16
+    end
+
+    pos = skip_ws(line, pos)
+    tok_end = read_tok_end(line, pos)
+    if tok_end == pos
+      return Result[Array[SpecEntry], String].err("missing calling convention on line #{line_num}")
+    end
+    conv_tok = line.slice(pos, tok_end).to_string
+    pos = tok_end
+
+    conv_opt = parse_calling_conv(conv_tok)
+    if conv_opt == nil
+      return Result[Array[SpecEntry], String].err("unknown calling convention on line #{line_num}")
+    end
+    conv = conv_opt
+
+    arch: String? = nil
+    ret64 = false
+    norelay = false
+    is_private = false
+    noname = false
+    stub_flag = false
+
+    raw_name: String? = nil
+    raw_name_start: Usize = 0
+    while true
+      pos = skip_ws(line, pos)
+      tok_end = read_tok_end(line, pos)
+      if tok_end == pos
+        break
+      end
+      tok = line.slice(pos, tok_end).to_string
+      tok_start = pos
+      pos = tok_end
+      if tok.len > 1 and tok[0] == '-'
+        if starts_with_ci(tok, "-arch=")
+          arch = tok.slice(6, tok.len).to_string
+        elsif str.equal_fold(tok, "-ret64")
+          ret64 = true
+        elsif str.equal_fold(tok, "-norelay")
+          norelay = true
+        elsif str.equal_fold(tok, "-private")
+          is_private = true
+        elsif str.equal_fold(tok, "-noname")
+          noname = true
+        elsif str.equal_fold(tok, "-stub")
+          stub_flag = true
+        end
+      else
+        raw_name = tok
+        raw_name_start = tok_start
+        break
+      end
+    end
+
+    if raw_name == nil
+      return Result[Array[SpecEntry], String].err("missing export name on line #{line_num}")
+    end
+
+    export_name = raw_name
+    args_list = Array[String].new()
+    has_parens = false
+    arg_start_idx: Usize? = nil
+
+    lp = find_byte_from(raw_name, 0, '(')
+    if lp != nil
+      export_name = raw_name.slice(0, lp).to_string
+      arg_start_idx = raw_name_start + lp + 1
+    else
+      after_ws = skip_ws(line, pos)
+      if after_ws < line.len and line[after_ws] == '('
+        arg_start_idx = after_ws + 1
+      end
+    end
+
+    if export_name.len == 0
+      return Result[Array[SpecEntry], String].err("missing export name on line #{line_num}")
+    end
+
+    tail = str.trim(line.slice(pos, line.len).to_string)
+    if arg_start_idx != nil
+      has_parens = true
+      rp = find_byte_from(line, arg_start_idx, ')')
+      if rp == nil
+        return Result[Array[SpecEntry], String].err("unterminated argument list on line #{line_num}")
+      end
+      inside = str.trim(line.slice(arg_start_idx, rp).to_string)
+      arg_toks = str.fields(inside)
+      ai: Usize = 0
+      while ai < arg_toks.len
+        args_list.push(arg_toks[ai])
+        ai += 1
+      end
+      tail = str.trim(line.slice(rp + 1, line.len).to_string)
+    end
+
+    target: String? = nil
+    if tail.len > 0
+      target = tail
+    end
+
+    entries.push(SpecEntry.new(
+      explicit_ord,
+      conv,
+      arch,
+      ret64,
+      norelay,
+      is_private,
+      noname,
+      stub_flag,
+      export_name,
+      args_list,
+      has_parens,
+      target,
+      line_num
+    ))
+    li += 1
+  end
+
+  Result[Array[SpecEntry], String].ok(entries)
+end
+
+def emit_spec_text(entries: Array[SpecEntry]) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    if e.explicit_ordinal == 0
+      out.push('@')
+    else
+      push_str(out, "#{e.explicit_ordinal}")
+    end
+    out.push(' ')
+    push_str(out, calling_conv_name(e.conv))
+
+    ea = e.arch
+    if ea != nil
+      push_str(out, " -arch=")
+      push_str(out, ea)
+    end
+    if e.ret64
+      push_str(out, " -ret64")
+    end
+    if e.norelay
+      push_str(out, " -norelay")
+    end
+    if e.is_private
+      push_str(out, " -private")
+    end
+    if e.noname
+      push_str(out, " -noname")
+    end
+    if e.stub_flag
+      push_str(out, " -stub")
+    end
+
+    out.push(' ')
+    push_str(out, e.name)
+
+    if e.has_parens or e.args.len > 0
+      out.push('(')
+      ai: Usize = 0
+      while ai < e.args.len
+        if ai > 0
+          out.push(' ')
+        end
+        push_str(out, e.args[ai])
+        ai += 1
+      end
+      out.push(')')
+    end
+
+    et = e.target
+    if et != nil
+      out.push(' ')
+      push_str(out, et)
+    end
+    out.push('\n')
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def args_equal(a: Array[String], b: Array[String]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def find_entry_by_name(entries: Array[SpecEntry], name: String) -> Usize?
+  i: Usize = 0
+  while i < entries.len
+    if entries[i].name == name
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def sync_spec_group(base: Array[SpecEntry], derived: Array[SpecEntry]) -> SyncReport
+  matched_base = Array[Bool].new()
+  bi: Usize = 0
+  while bi < base.len
+    matched_base.push(false)
+    bi += 1
+  end
+
+  matched: Usize = 0
+  updated: Usize = 0
+  unchanged: Usize = 0
+  derived_only: Usize = 0
+
+  di: Usize = 0
+  while di < derived.len
+    d = derived[di]
+    b_idx = find_entry_by_name(base, d.name)
+    if b_idx == nil
+      derived_only += 1
+      di += 1
+      next
+    end
+    matched_base[b_idx] = true
+    matched += 1
+
+    b = base[b_idx]
+    changed = false
+    new_conv = d.conv
+    if d.conv.to_u8 == CallingConv.cc_stub.to_u8 and b.conv.to_u8 != CallingConv.cc_stub.to_u8
+      new_conv = b.conv
+      changed = true
+    end
+    new_ret64 = d.ret64
+    if d.ret64 != b.ret64
+      new_ret64 = b.ret64
+      changed = true
+    end
+    new_norelay = d.norelay
+    if d.norelay != b.norelay
+      new_norelay = b.norelay
+      changed = true
+    end
+    new_args = d.args
+    new_has_parens = d.has_parens
+    if b.has_parens and (!d.has_parens or !args_equal(d.args, b.args))
+      copied = Array[String].new()
+      ai: Usize = 0
+      while ai < b.args.len
+        copied.push(b.args[ai])
+        ai += 1
+      end
+      new_args = copied
+      new_has_parens = true
+      changed = true
+    end
+
+    if changed
+      derived[di] = SpecEntry.new(
+        d.explicit_ordinal,
+        new_conv,
+        d.arch,
+        new_ret64,
+        new_norelay,
+        d.is_private,
+        d.noname,
+        d.stub_flag,
+        d.name,
+        new_args,
+        new_has_parens,
+        d.target,
+        d.line_number
+      )
+      updated += 1
+    else
+      unchanged += 1
+    end
+    di += 1
+  end
+
+  base_only: Usize = 0
+  mi: Usize = 0
+  while mi < matched_base.len
+    if !matched_base[mi]
+      base_only += 1
+    end
+    mi += 1
+  end
+
+  SyncReport.new(matched, updated, unchanged, base_only, derived_only)
+end
+
+def should_skip_dir(name: String) -> Bool
+  name == "." or name == ".." or name == ".git" or name == "zig-out" or name == ".zig-cache"
+end
+
+def extension_of(name: String) -> String
+  last_dot: Usize? = nil
+  i: Usize = 0
+  while i < name.len
+    if name[i] == '.'
+      last_dot = i
+    end
+    i += 1
+  end
+  if last_dot == nil
+    return ""
+  end
+  name.slice(last_dot, name.len).to_string
+end
+
+def str_less(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def walk_dir_rec(abs_dir: String, rel_prefix: String, entries: Array[ModuleEntry]) -> Result[Bool, String]
+  dir_entries = fs.list_dir(abs_dir)?
+  i: Usize = 0
+  while i < dir_entries.len
+    name = dir_entries[i].name
+    if should_skip_dir(name)
+      i += 1
+      next
+    end
+    child_abs = path.join(abs_dir, name)
+    child_rel = name
+    if rel_prefix.len > 0
+      child_rel = "#{rel_prefix}/#{name}"
+    end
+    if fs.is_dir(child_abs)
+      _ = walk_dir_rec(child_abs, child_rel, entries)?
+    else
+      ext = extension_of(name)
+      kind = FileKind.fk_other
+      if str.equal_fold(ext, ".zig")
+        kind = FileKind.fk_zig
+      elsif str.equal_fold(ext, ".spec")
+        kind = FileKind.fk_spec
+      elsif str.equal_fold(ext, ".def")
+        kind = FileKind.fk_def
+      end
+      sz_opt = fs.file_size(child_abs)
+      sz: U64 = 0
+      if sz_opt != nil and sz_opt > 0
+        sz = sz_opt.to_u64
+      end
+      entries.push(ModuleEntry.new(child_rel, kind, sz))
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def scan_zig_modules(root_dir: String) -> Result[ManifestInventory, String]
+  entries = Array[ModuleEntry].new()
+  _ = walk_dir_rec(root_dir, "", entries)?
+
+  # Insertion sort lexicographically by rel_path
+  si: Usize = 1
+  while si < entries.len
+    cur = entries[si]
+    sj = si
+    while sj > 0 and str_less(cur.rel_path, entries[sj - 1].rel_path)
+      entries[sj] = entries[sj - 1]
+      sj -= 1
+    end
+    entries[sj] = cur
+    si += 1
+  end
+
+  zig_count: Usize = 0
+  spec_count: Usize = 0
+  def_count: Usize = 0
+  other_count: Usize = 0
+  total_bytes: U64 = 0
+
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    match e.kind
+    when .fk_zig
+      zig_count += 1
+    when .fk_spec
+      spec_count += 1
+    when .fk_def
+      def_count += 1
+    when .fk_other
+      other_count += 1
+    end
+    total_bytes += e.size_bytes
+    i += 1
+  end
+
+  Result[ManifestInventory, String].ok(ManifestInventory.new(entries, zig_count, spec_count, def_count, other_count, total_bytes))
+end
+
+def format_manifest_report(inv: ManifestInventory) -> String
+  out = Array[U8].new()
+  push_str(out, "Vodka Module Manifest: #{inv.entries.len} files (#{inv.zig_count} zig, #{inv.spec_count} spec, #{inv.def_count} def, #{inv.other_count} other), #{inv.total_bytes} bytes\n")
+  i: Usize = 0
+  while i < inv.entries.len
+    e = inv.entries[i]
+    push_str(out, "  [#{file_kind_label(e.kind)}] #{e.rel_path} (#{e.size_bytes} B)\n")
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def generate_release_notes(version: String, date: String, highlights: Array[String], commits: Array[String]) -> String
+  out = Array[U8].new()
+  push_str(out, "# Vodka #{version}\n")
+
+  trimmed_date = str.trim(date)
+  if trimmed_date.len > 0
+    push_str(out, "\nRelease date: #{trimmed_date}\n")
+  end
+
+  if highlights.len > 0
+    push_str(out, "\n## Highlights\n\n")
+    hi: Usize = 0
+    while hi < highlights.len
+      clean = str.trim(highlights[hi])
+      if clean.len > 0
+        push_str(out, "- #{clean}\n")
+      end
+      hi += 1
+    end
+  end
+
+  any_commit = false
+  ci: Usize = 0
+  while ci < commits.len
+    if str.trim(commits[ci]).len > 0
+      any_commit = true
+      break
+    end
+    ci += 1
+  end
+  if any_commit
+    push_str(out, "\n## Changes\n\n")
+    ci = 0
+    while ci < commits.len
+      clean = str.trim(commits[ci])
+      if clean.len > 0
+        if str.starts_with(clean, "- ") or str.starts_with(clean, "* ")
+          clean = str.trim(clean.slice(2, clean.len).to_string)
+        end
+        if clean.len > 0
+          push_str(out, "- #{clean}\n")
+        end
+      end
+      ci += 1
+    end
+  end
+
+  out.as_slice.to_string
+end

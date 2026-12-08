@@ -322,6 +322,8 @@ const PfnVkCmdPipelineBarrier2 = *const fn (?*anyopaque, *const anyopaque) callc
 const PfnVkGetPipelineCacheData = *const fn (?*anyopaque, u64, *usize, ?*anyopaque) callconv(.c) i32;
 const PfnVkGetQueryPoolResults = *const fn (?*anyopaque, u64, u32, u32, usize, *anyopaque, u64, u32) callconv(.c) i32;
 const PfnVkCmdResetQueryPool = *const fn (?*anyopaque, u64, u32, u32) callconv(.c) void;
+const PfnVkCmdBeginQuery = *const fn (?*anyopaque, u64, u32, u32) callconv(.c) void;
+const PfnVkCmdEndQuery = *const fn (?*anyopaque, u64, u32) callconv(.c) void;
 const PfnVkCmdWriteTimestamp = *const fn (?*anyopaque, u32, u64, u32) callconv(.c) void;
 const PfnVkDestroySurfaceKHR = *const fn (?*anyopaque, u64, ?*const anyopaque) callconv(.c) void;
 const PfnVkGetPhysicalDeviceSurfaceSupportKHR = *const fn (?*anyopaque, u32, u64, *u32) callconv(.c) i32;
@@ -403,6 +405,8 @@ const VkLoaderState = struct {
     destroy_query_pool: ?PfnVkDestroyObj64 = null,
     get_query_pool_results: ?PfnVkGetQueryPoolResults = null,
     cmd_reset_query_pool: ?PfnVkCmdResetQueryPool = null,
+    cmd_begin_query: ?PfnVkCmdBeginQuery = null,
+    cmd_end_query: ?PfnVkCmdEndQuery = null,
     cmd_write_timestamp: ?PfnVkCmdWriteTimestamp = null,
     create_render_pass: ?PfnVkCreateObj64 = null,
     destroy_render_pass: ?PfnVkDestroyObj64 = null,
@@ -422,6 +426,8 @@ const VkLoaderState = struct {
     cmd_dispatch: ?PfnVkCmdDispatch = null,
     create_image_view: ?PfnVkCreateObj64 = null,
     destroy_image_view: ?PfnVkDestroyObj64 = null,
+    create_buffer_view: ?PfnVkCreateObj64 = null,
+    destroy_buffer_view: ?PfnVkDestroyObj64 = null,
     create_gfx_pipes: ?PfnVkCreateGraphicsPipelines = null,
     cmd_begin_rp: ?PfnVkCmdBeginRenderPass = null,
     cmd_end_rp: ?PfnVkCmdEndRenderPass = null,
@@ -587,6 +593,8 @@ pub fn ensureVulkanLoaded() bool {
     g_vk.destroy_query_pool = sym(handle, PfnVkDestroyObj64, "vkDestroyQueryPool");
     g_vk.get_query_pool_results = sym(handle, PfnVkGetQueryPoolResults, "vkGetQueryPoolResults");
     g_vk.cmd_reset_query_pool = sym(handle, PfnVkCmdResetQueryPool, "vkCmdResetQueryPool");
+    g_vk.cmd_begin_query = sym(handle, PfnVkCmdBeginQuery, "vkCmdBeginQuery");
+    g_vk.cmd_end_query = sym(handle, PfnVkCmdEndQuery, "vkCmdEndQuery");
     g_vk.cmd_write_timestamp = sym(handle, PfnVkCmdWriteTimestamp, "vkCmdWriteTimestamp");
     g_vk.create_render_pass = sym(handle, PfnVkCreateObj64, "vkCreateRenderPass");
     g_vk.destroy_render_pass = sym(handle, PfnVkDestroyObj64, "vkDestroyRenderPass");
@@ -606,6 +614,8 @@ pub fn ensureVulkanLoaded() bool {
     g_vk.cmd_dispatch = sym(handle, PfnVkCmdDispatch, "vkCmdDispatch");
     g_vk.create_image_view = sym(handle, PfnVkCreateObj64, "vkCreateImageView");
     g_vk.destroy_image_view = sym(handle, PfnVkDestroyObj64, "vkDestroyImageView");
+    g_vk.create_buffer_view = sym(handle, PfnVkCreateObj64, "vkCreateBufferView");
+    g_vk.destroy_buffer_view = sym(handle, PfnVkDestroyObj64, "vkDestroyBufferView");
     g_vk.create_gfx_pipes = sym(handle, PfnVkCreateGraphicsPipelines, "vkCreateGraphicsPipelines");
     g_vk.cmd_begin_rp = sym(handle, PfnVkCmdBeginRenderPass, "vkCmdBeginRenderPass");
     g_vk.cmd_end_rp = sym(handle, PfnVkCmdEndRenderPass, "vkCmdEndRenderPass");
@@ -1445,6 +1455,14 @@ pub fn thunkVkCmdResetQueryPool(cb: ?*anyopaque, qp: u64, first_query: u32, quer
     if (ensureVulkanLoaded()) if (g_vk.cmd_reset_query_pool) |f| f(cb, qp, first_query, query_count);
 }
 
+pub fn thunkVkCmdBeginQuery(cb: ?*anyopaque, qp: u64, query: u32, flags: u32) callconv(win64_cc) void {
+    if (ensureVulkanLoaded()) if (g_vk.cmd_begin_query) |f| f(cb, qp, query, flags);
+}
+
+pub fn thunkVkCmdEndQuery(cb: ?*anyopaque, qp: u64, query: u32) callconv(win64_cc) void {
+    if (ensureVulkanLoaded()) if (g_vk.cmd_end_query) |f| f(cb, qp, query);
+}
+
 pub fn thunkVkCmdWriteTimestamp(cb: ?*anyopaque, stage: u32, qp: u64, query: u32) callconv(win64_cc) void {
     if (ensureVulkanLoaded()) if (g_vk.cmd_write_timestamp) |f| f(cb, stage, qp, query);
 }
@@ -1527,6 +1545,15 @@ pub fn thunkVkCreateImageView(dev: ?*anyopaque, ci: ?*const anyopaque, _: ?*cons
 
 pub fn thunkVkDestroyImageView(dev: ?*anyopaque, iv: u64, _: ?*const anyopaque) callconv(win64_cc) void {
     if (ensureVulkanLoaded()) if (g_vk.destroy_image_view) |f| f(dev, iv, null);
+}
+
+pub fn thunkVkCreateBufferView(dev: ?*anyopaque, ci: ?*const anyopaque, _: ?*const anyopaque, out: ?*u64) callconv(win64_cc) i32 {
+    if (!ensureVulkanLoaded()) return VK_ERROR_INITIALIZATION_FAILED;
+    return (g_vk.create_buffer_view orelse return VK_ERROR_INITIALIZATION_FAILED)(dev, ci orelse return VK_ERROR_INITIALIZATION_FAILED, null, out orelse return VK_ERROR_INITIALIZATION_FAILED);
+}
+
+pub fn thunkVkDestroyBufferView(dev: ?*anyopaque, bv: u64, _: ?*const anyopaque) callconv(win64_cc) void {
+    if (ensureVulkanLoaded()) if (g_vk.destroy_buffer_view) |f| f(dev, bv, null);
 }
 
 pub fn thunkVkCreateGraphicsPipelines(dev: ?*anyopaque, cache: u64, count: u32, cis: ?*const anyopaque, _: ?*const anyopaque, out: ?[*]u64) callconv(win64_cc) i32 {
@@ -2333,6 +2360,8 @@ pub fn resolveVkThunk(func_name: []const u8) ?usize {
         .{ "vkDestroyQueryPool", @intFromPtr(&thunkVkDestroyQueryPool) },
         .{ "vkGetQueryPoolResults", @intFromPtr(&thunkVkGetQueryPoolResults) },
         .{ "vkCmdResetQueryPool", @intFromPtr(&thunkVkCmdResetQueryPool) },
+        .{ "vkCmdBeginQuery", @intFromPtr(&thunkVkCmdBeginQuery) },
+        .{ "vkCmdEndQuery", @intFromPtr(&thunkVkCmdEndQuery) },
         .{ "vkCmdWriteTimestamp", @intFromPtr(&thunkVkCmdWriteTimestamp) },
         .{ "vkCreateRenderPass", @intFromPtr(&thunkVkCreateRenderPass) },
         .{ "vkDestroyRenderPass", @intFromPtr(&thunkVkDestroyRenderPass) },
@@ -2352,6 +2381,8 @@ pub fn resolveVkThunk(func_name: []const u8) ?usize {
         .{ "vkCmdDispatch", @intFromPtr(&thunkVkCmdDispatch) },
         .{ "vkCreateImageView", @intFromPtr(&thunkVkCreateImageView) },
         .{ "vkDestroyImageView", @intFromPtr(&thunkVkDestroyImageView) },
+        .{ "vkCreateBufferView", @intFromPtr(&thunkVkCreateBufferView) },
+        .{ "vkDestroyBufferView", @intFromPtr(&thunkVkDestroyBufferView) },
         .{ "vkCreateGraphicsPipelines", @intFromPtr(&thunkVkCreateGraphicsPipelines) },
         .{ "vkCmdBeginRenderPass", @intFromPtr(&thunkVkCmdBeginRenderPass) },
         .{ "vkCmdEndRenderPass", @intFromPtr(&thunkVkCmdEndRenderPass) },
@@ -2426,6 +2457,8 @@ test "vk_thunks Vulkan 1.4 dispatch, WSI surface queries, and live GPU info" {
         "vkDestroyQueryPool",
         "vkGetQueryPoolResults",
         "vkCmdResetQueryPool",
+        "vkCmdBeginQuery",
+        "vkCmdEndQuery",
         "vkCmdWriteTimestamp",
         "vkGetPhysicalDeviceProperties2",
         "vkGetPhysicalDeviceFeatures2",

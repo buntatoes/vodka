@@ -1,0 +1,472 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Process & Thread table: PID/TID allocation (multiples of 4),
+# parent/child hierarchy, startup info, thread suspension, priority,
+# CPU affinity masks, thread enumeration, and process termination.
+# Tracks every process from its hopeful birth to its inevitable exit code.
+
+import "std/result"
+import "std/map" as map
+import "ntstatus" as nt
+import "handle" as handle_mod
+
+const still_active: U32 = 259
+const max_suspend_count: U32 = 127
+const affinity_all: Usize = 0xFFFFFFFFFFFFFFFF
+
+@[repr(U8)]
+enum PriorityClass
+  idle = 1
+  normal = 2
+  high = 3
+  realtime = 4
+  below_normal = 5
+  above_normal = 6
+end
+
+@[repr(U8)]
+enum ThreadState
+  initialized = 0
+  running = 1
+  suspended = 2
+  terminated = 3
+end
+
+@[repr(U8)]
+enum ProcessState
+  running = 0
+  terminating = 1
+  terminated = 2
+end
+
+@[repr(U8)]
+enum ProcessError
+  thread_terminated = 0
+  suspend_count_exceeded = 1
+  invalid_priority = 2
+  invalid_affinity = 3
+  process_not_found = 4
+  process_terminated = 5
+  thread_not_found = 6
+  handle_inherit_failed = 7
+end
+
+class StartupInfo
+  image_path: String
+  command_line: String
+  working_dir: String
+  desktop_name: String
+  stdin_handle: U32
+  stdout_handle: U32
+  stderr_handle: U32
+  show_window: U16
+  flags: U32
+
+  def initialize(
+    @image_path: String,
+    @command_line: String,
+    @working_dir: String,
+    @desktop_name: String
+  )
+    @stdin_handle = 0
+    @stdout_handle = 0
+    @stderr_handle = 0
+    @show_window = 1
+    @flags = 0
+  end
+end
+
+class Thread
+  tid: U32
+  pid: U32
+  state: ThreadState
+  exit_code: U32
+  suspend_count: U32
+  priority: I8
+  base_priority: I8
+  affinity_mask: Usize
+  teb_address: U64
+  start_address: U64
+  create_time: I64
+  exit_time: I64
+  unix_tid: I32
+
+  def initialize(
+    @tid: U32,
+    @pid: U32,
+    @state: ThreadState,
+    @suspend_count: U32,
+    @affinity_mask: Usize,
+    @start_address: U64
+  )
+    @exit_code = still_active
+    @priority = 0
+    @base_priority = 8
+    @teb_address = 0
+    @create_time = nt.current_nt_time()
+    @exit_time = 0
+    @unix_tid = 0
+  end
+
+  def suspend_thread() -> Result[U32, ProcessError]
+    if @state == ThreadState.terminated
+      return Result[U32, ProcessError].err(ProcessError.thread_terminated)
+    end
+    if @suspend_count >= max_suspend_count
+      return Result[U32, ProcessError].err(ProcessError.suspend_count_exceeded)
+    end
+    prev = @suspend_count
+    @suspend_count += 1
+    @state = ThreadState.suspended
+    Result[U32, ProcessError].ok(prev)
+  end
+
+  def resume_thread() -> Result[U32, ProcessError]
+    if @state == ThreadState.terminated
+      return Result[U32, ProcessError].err(ProcessError.thread_terminated)
+    end
+    prev = @suspend_count
+    if @suspend_count > 0
+      @suspend_count -= 1
+      if @suspend_count == 0
+        @state = ThreadState.running
+      end
+    end
+    Result[U32, ProcessError].ok(prev)
+  end
+
+  def set_priority(prio: I8) -> Result[Bool, ProcessError]
+    if prio < -15 or prio > 15
+      return Result[Bool, ProcessError].err(ProcessError.invalid_priority)
+    end
+    @priority = prio
+    Result[Bool, ProcessError].ok(true)
+  end
+
+  def set_affinity(mask: Usize, process_affinity: Usize) -> Result[Usize, ProcessError]
+    if mask == 0 or (mask & (~process_affinity)) != 0
+      return Result[Usize, ProcessError].err(ProcessError.invalid_affinity)
+    end
+    prev = @affinity_mask
+    @affinity_mask = mask
+    Result[Usize, ProcessError].ok(prev)
+  end
+
+  def terminate(exit_code: U32) -> Void
+    if @state == ThreadState.terminated
+      return
+    end
+    @exit_code = exit_code
+    @state = ThreadState.terminated
+    @suspend_count = 0
+    @exit_time = nt.current_nt_time()
+  end
+end
+
+class Process
+  pid: U32
+  parent_pid: U32
+  session_id: U32
+  state: ProcessState
+  exit_code: U32
+  priority_class: PriorityClass
+  affinity_mask: Usize
+  peb_address: U64
+  create_time: I64
+  exit_time: I64
+  unix_pid: I32
+  is_wow64: Bool
+  startup_info: StartupInfo
+  handles: HandleTable
+  thread_ids: Array[U32]
+  child_pids: Array[U32]
+
+  def initialize(@pid: U32, @parent_pid: U32, @startup_info: StartupInfo)
+    @session_id = 1
+    @state = ProcessState.running
+    @exit_code = still_active
+    @priority_class = PriorityClass.normal
+    @affinity_mask = affinity_all
+    @peb_address = 0
+    @create_time = nt.current_nt_time()
+    @exit_time = 0
+    @unix_pid = 0
+    @is_wow64 = false
+    @handles = HandleTable.new()
+    @thread_ids = Array[U32].new()
+    @child_pids = Array[U32].new()
+  end
+
+  def deinit() -> Void
+    @handles.deinit()
+    @thread_ids = Array[U32].new()
+    @child_pids = Array[U32].new()
+  end
+
+  def set_affinity(mask: Usize, system_affinity: Usize) -> Result[Usize, ProcessError]
+    if mask == 0 or (mask & (~system_affinity)) != 0
+      return Result[Usize, ProcessError].err(ProcessError.invalid_affinity)
+    end
+    prev = @affinity_mask
+    @affinity_mask = mask
+    Result[Usize, ProcessError].ok(prev)
+  end
+
+  def active_thread_count(table: ProcessTable) -> Usize
+    count: Usize = 0
+    i: Usize = 0
+    while i < @thread_ids.len
+      t = table.get_thread(@thread_ids[i])
+      if t != nil
+        if t.state != ThreadState.terminated
+          count += 1
+        end
+      end
+      i += 1
+    end
+    count
+  end
+end
+
+class ThreadIterator
+  table: ProcessTable
+  tids: Array[U32]
+  index: Usize
+
+  def initialize(@table: ProcessTable, @tids: Array[U32])
+    @index = 0
+  end
+
+  def next_thread() -> Thread?
+    while @index < @tids.len
+      tid = @tids[@index]
+      @index += 1
+      t = @table.get_thread(tid)
+      if t != nil
+        return t
+      end
+    end
+    nil
+  end
+end
+
+# Global NT Process & Thread table with monotonic multiple-of-4 ID allocator.
+class ProcessTable
+  next_id: U32
+  system_affinity_mask: Usize
+  processes: Map[U32, Process]
+  threads: Map[U32, Thread]
+
+  def initialize()
+    @next_id = 4
+    @system_affinity_mask = 0xFFFF
+    @processes = Map[U32, Process].new()
+    @threads = Map[U32, Thread].new()
+  end
+
+  def deinit() -> Void
+    i: Usize = 0
+    while i < @processes.vals.len
+      @processes.vals[i].deinit()
+      i += 1
+    end
+    @processes = Map[U32, Process].new()
+    @threads = Map[U32, Thread].new()
+  end
+
+  def alloc_id() -> U32
+    id = @next_id
+    if @next_id >= 0xFFFFFFFC
+      @next_id = 4
+    else
+      @next_id += 4
+    end
+    id
+  end
+
+  def create_process(
+    parent_pid: U32,
+    image_path: String,
+    command_line: String,
+    working_dir: String,
+    desktop_name: String,
+    inherit_handles: Bool
+  ) -> Result[Process, ProcessError]
+    pid = self.alloc_id()
+    startup = StartupInfo.new(image_path, command_line, working_dir, desktop_name)
+    proc = Process.new(pid, parent_pid, startup)
+    proc.affinity_mask = @system_affinity_mask
+
+    if parent_pid != 0
+      parent = @processes.get(parent_pid)
+      if parent != nil
+        proc.session_id = parent.session_id
+        proc.affinity_mask = parent.affinity_mask
+        if inherit_handles
+          ires = proc.handles.copy_inheritable_from(parent.handles)
+          match ires
+          when .err(_)
+            proc.deinit()
+            return Result[Process, ProcessError].err(ProcessError.handle_inherit_failed)
+          when .ok(_)
+          end
+        end
+        parent.child_pids.push(pid)
+      end
+    end
+
+    @processes.set(pid, proc)
+    Result[Process, ProcessError].ok(proc)
+  end
+
+  def create_thread(pid: U32, start_address: U64, suspended: Bool) -> Result[Thread, ProcessError]
+    proc = @processes.get(pid)
+    if proc == nil
+      return Result[Thread, ProcessError].err(ProcessError.process_not_found)
+    end
+    if proc.state == ProcessState.terminated
+      return Result[Thread, ProcessError].err(ProcessError.process_terminated)
+    end
+
+    tid = self.alloc_id()
+    st = ThreadState.running
+    scount: U32 = 0
+    if suspended
+      st = ThreadState.suspended
+      scount = 1
+    end
+    thr = Thread.new(tid, pid, st, scount, proc.affinity_mask, start_address)
+    @threads.set(tid, thr)
+    proc.thread_ids.push(tid)
+    Result[Thread, ProcessError].ok(thr)
+  end
+
+  def get_process(pid: U32) -> Process?
+    @processes.get(pid)
+  end
+
+  def get_thread(tid: U32) -> Thread?
+    @threads.get(tid)
+  end
+
+  def iterate_process_threads(pid: U32) -> Result[ThreadIterator, ProcessError]
+    proc = @processes.get(pid)
+    if proc == nil
+      return Result[ThreadIterator, ProcessError].err(ProcessError.process_not_found)
+    end
+    Result[ThreadIterator, ProcessError].ok(ThreadIterator.new(self, proc.thread_ids))
+  end
+
+  def set_process_affinity(pid: U32, mask: Usize) -> Result[Usize, ProcessError]
+    proc = @processes.get(pid)
+    if proc == nil
+      return Result[Usize, ProcessError].err(ProcessError.process_not_found)
+    end
+    res = proc.set_affinity(mask, @system_affinity_mask)
+    match res
+    when .err(e)
+      return Result[Usize, ProcessError].err(e)
+    when .ok(prev)
+      i: Usize = 0
+      while i < proc.thread_ids.len
+        t = @threads.get(proc.thread_ids[i])
+        if t != nil
+          clamped = t.affinity_mask & mask
+          if clamped != 0
+            t.affinity_mask = clamped
+          else
+            t.affinity_mask = mask
+          end
+        end
+        i += 1
+      end
+      return Result[Usize, ProcessError].ok(prev)
+    end
+  end
+
+  def terminate_thread(tid: U32, exit_code: U32) -> Result[Bool, ProcessError]
+    thr = @threads.get(tid)
+    if thr == nil
+      return Result[Bool, ProcessError].err(ProcessError.thread_not_found)
+    end
+    thr.terminate(exit_code)
+    proc = @processes.get(thr.pid)
+    if proc != nil
+      if proc.state == ProcessState.running and proc.active_thread_count(self) == 0
+        proc.exit_code = exit_code
+        proc.state = ProcessState.terminated
+        proc.exit_time = nt.current_nt_time()
+      end
+    end
+    Result[Bool, ProcessError].ok(true)
+  end
+
+  def terminate_process(pid: U32, exit_code: U32) -> Result[Bool, ProcessError]
+    proc = @processes.get(pid)
+    if proc == nil
+      return Result[Bool, ProcessError].err(ProcessError.process_not_found)
+    end
+    if proc.state == ProcessState.terminated
+      return Result[Bool, ProcessError].ok(true)
+    end
+    proc.state = ProcessState.terminating
+    proc.exit_code = exit_code
+
+    i: Usize = 0
+    while i < proc.thread_ids.len
+      t = @threads.get(proc.thread_ids[i])
+      if t != nil
+        t.terminate(exit_code)
+      end
+      i += 1
+    end
+
+    proc.state = ProcessState.terminated
+    proc.exit_time = nt.current_nt_time()
+    Result[Bool, ProcessError].ok(true)
+  end
+
+  def destroy_process(pid: U32) -> Bool
+    proc = @processes.get(pid)
+    if proc == nil
+      return false
+    end
+    _ = @processes.remove(pid)
+
+    if proc.parent_pid != 0
+      parent = @processes.get(proc.parent_pid)
+      if parent != nil
+        i: Usize = 0
+        while i < parent.child_pids.len
+          if parent.child_pids[i] == pid
+            last = parent.child_pids.len - 1
+            if i != last
+              parent.child_pids[i] = parent.child_pids[last]
+            end
+            _ = parent.child_pids.pop
+            break
+          end
+          i += 1
+        end
+      end
+    end
+
+    ti: Usize = 0
+    while ti < proc.thread_ids.len
+      _ = @threads.remove(proc.thread_ids[ti])
+      ti += 1
+    end
+
+    proc.deinit()
+    true
+  end
+
+  def process_count() -> Usize
+    @processes.len()
+  end
+
+  def thread_count() -> Usize
+    @threads.len()
+  end
+end

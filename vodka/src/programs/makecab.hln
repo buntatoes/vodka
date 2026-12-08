@@ -1,0 +1,402 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 makecab.exe (standalone freestanding H).
+# Microsoft Cabinet (MSCF) builder supporting:
+#   makecab <source> [destination.cab]
+#   makecab /F <directive.ddf>
+
+import "win_rt"
+
+const cab_signature: U32 = 0x4643534D
+const cfdata_block_max: Usize = 32768
+
+extern "win64" def k32_get_file_size_ex(h: Usize, out_size: Ptr[I64]) -> I32 = "GetFileSizeEx"
+extern "win64" def k32_get_process_heap() -> Usize = "GetProcessHeap"
+extern "win64" def k32_heap_alloc(heap: Usize, flags: U32, bytes: Usize) -> Ptr[U8]? = "HeapAlloc"
+extern "win64" def k32_heap_free(heap: Usize, flags: U32, ptr: Ptr[U8]?) -> I32 = "HeapFree"
+
+@[nogc]
+def write_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  last: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    c = path.ptr[i]
+    if c == 92 or c == 47
+      last = i + 1
+    end
+    i += 1
+  end
+  bv_sub(path, last, path.len)
+end
+
+@[nogc]
+def cab_checksum(data: ByteView, seed: U32) -> U32
+  csum = seed
+  i: Usize = 0
+  while i + 4 <= data.len
+    csum = csum ^ read_u32_le(data.ptr, i)
+    i += 4
+  end
+  rem = data.len - i
+  tail: U32 = 0
+  if rem == 3
+    tail = (data.ptr[i].to_u32 << 16) | (data.ptr[i + 1].to_u32 << 8) | data.ptr[i + 2].to_u32
+  elsif rem == 2
+    tail = (data.ptr[i].to_u32 << 8) | data.ptr[i + 1].to_u32
+  elsif rem == 1
+    tail = data.ptr[i].to_u32
+  end
+  csum ^ tail
+end
+
+@[nogc]
+def read_whole_file(path: ByteView, out_len: Ptr[Usize]) -> Ptr[U8]?
+  z = StaticArray[U8, 260].zero()
+  h = k32_create_file_a(copy_z(&z[0], 260, path), c_generic_read(), 1, nil, c_open_existing(), 0, 0)
+  if h == c_invalid_handle()
+    return nil
+  end
+  fsz: I64 = 0
+  if k32_get_file_size_ex(h, &fsz) == 0 or fsz < 0 or fsz > 16 * 1024 * 1024
+    _ = k32_close_handle(h)
+    return nil
+  end
+  sz = fsz.to_usize
+  alloc_sz = sz
+  if alloc_sz == 0
+    alloc_sz = 1
+  end
+  mem_opt = k32_heap_alloc(k32_get_process_heap(), 0, alloc_sz)
+  if mem_opt == nil
+    _ = k32_close_handle(h)
+    return nil
+  end
+  mem = mem_opt
+  total: Usize = 0
+  while total < sz
+    nr: U32 = 0
+    rem = sz - total
+    want: U32 = 65536
+    if rem < 65536
+      want = rem.to_u32
+    end
+    if k32_read_file(h, &mem[total], want, &nr, nil) == 0 or nr == 0
+      break
+    end
+    total += nr.to_usize
+  end
+  _ = k32_close_handle(h)
+  out_len.* = total
+  mem
+end
+
+@[nogc]
+def free_ptrs(ptrs: Ptr[Usize], count: Usize) -> Void
+  heap = k32_get_process_heap()
+  i: Usize = 0
+  while i < count
+    if ptrs[i] != 0
+      _ = k32_heap_free(heap, 0, bitcast[Ptr[U8]](ptrs[i]))
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def build_cabinet(stdout: Usize, cab_path: ByteView, files: Ptr[ByteView], n_files: Usize) -> U32
+  if n_files == 0 or n_files > 64
+    write_handle(stdout, bv_cstr("MakeCAB: no input files specified.\r\n"))
+    return 1
+  end
+  ptrs = StaticArray[Usize, 64].zero()
+  lens = StaticArray[Usize, 64].zero()
+
+  total_payload: Usize = 0
+  cffile_bytes: Usize = 0
+  i: Usize = 0
+  while i < n_files
+    flen: Usize = 0
+    p_opt = read_whole_file(files[i], &flen)
+    if p_opt == nil
+      write_handle(stdout, bv_cstr("MakeCAB: cannot read source file.\r\n"))
+      free_ptrs(&ptrs[0], n_files)
+      return 1
+    end
+    ptrs[i] = bitcast[Usize](p_opt)
+    lens[i] = flen
+    total_payload += flen
+    cffile_bytes += 16 + base_name(files[i]).len + 1
+    i += 1
+  end
+
+  num_blocks: Usize = 1
+  if total_payload > 0
+    num_blocks = (total_payload + cfdata_block_max - 1) / cfdata_block_max
+  end
+  coff_files: U32 = 44
+  coff_data: U32 = coff_files + cffile_bytes.to_u32
+  total_size: U32 = coff_data + (num_blocks * 8 + total_payload).to_u32
+
+  zcab = StaticArray[U8, 260].zero()
+  wh = k32_create_file_a(copy_z(&zcab[0], 260, cab_path), c_generic_write(), 0, nil, c_create_always(), 0, 0)
+  if wh == c_invalid_handle()
+    write_handle(stdout, bv_cstr("MakeCAB: cannot create cabinet file.\r\n"))
+    free_ptrs(&ptrs[0], n_files)
+    return 1
+  end
+
+  nw: U32 = 0
+  hdr = StaticArray[U8, 36].zero()
+  write_u32_le(&hdr[0], 0, cab_signature)
+  write_u32_le(&hdr[0], 8, total_size)
+  write_u32_le(&hdr[0], 16, coff_files)
+  hdr[24] = 3
+  hdr[25] = 1
+  write_u16_le(&hdr[0], 26, 1)
+  write_u16_le(&hdr[0], 28, n_files.to_u16)
+  write_u16_le(&hdr[0], 32, 0x4321)
+  _ = k32_write_file(wh, &hdr[0], 36, &nw, nil)
+
+  fld = StaticArray[U8, 8].zero()
+  write_u32_le(&fld[0], 0, coff_data)
+  write_u16_le(&fld[0], 4, num_blocks.to_u16)
+  _ = k32_write_file(wh, &fld[0], 8, &nw, nil)
+
+  uoff: U32 = 0
+  i = 0
+  while i < n_files
+    fe = StaticArray[U8, 16].zero()
+    write_u32_le(&fe[0], 0, lens[i].to_u32)
+    write_u32_le(&fe[0], 4, uoff)
+    write_u16_le(&fe[0], 10, 0x5A21)
+    write_u16_le(&fe[0], 14, 0x20)
+    _ = k32_write_file(wh, &fe[0], 16, &nw, nil)
+    bn = base_name(files[i])
+    _ = k32_write_file(wh, bn.ptr, bn.len.to_u32, &nw, nil)
+    nul = StaticArray[U8, 1].zero()
+    _ = k32_write_file(wh, &nul[0], 1, &nw, nil)
+    uoff += lens[i].to_u32
+    i += 1
+  end
+
+  merged_sz = total_payload
+  if merged_sz == 0
+    merged_sz = 1
+  end
+  merged_opt = k32_heap_alloc(k32_get_process_heap(), 0, merged_sz)
+  if merged_opt == nil
+    _ = k32_close_handle(wh)
+    free_ptrs(&ptrs[0], n_files)
+    return 1
+  end
+  merged = merged_opt
+
+  mpos: Usize = 0
+  i = 0
+  while i < n_files
+    if lens[i] > 0
+      src_p = bitcast[Ptr[U8]](ptrs[i])
+      k: Usize = 0
+      while k < lens[i]
+        merged[mpos + k] = src_p[k]
+        k += 1
+      end
+      mpos += lens[i]
+    end
+    i += 1
+  end
+
+  boff: Usize = 0
+  bi: Usize = 0
+  while bi < num_blocks
+    rem = total_payload - boff
+    chunk_len = rem
+    if chunk_len > cfdata_block_max
+      chunk_len = cfdata_block_max
+    end
+    chunk = ByteView.new(&merged[boff], chunk_len)
+    dhdr = StaticArray[U8, 8].zero()
+    write_u16_le(&dhdr[0], 4, chunk_len.to_u16)
+    write_u16_le(&dhdr[0], 6, chunk_len.to_u16)
+    seed = cab_checksum(ByteView.new(&dhdr[4], 4), 0)
+    write_u32_le(&dhdr[0], 0, cab_checksum(chunk, seed))
+    _ = k32_write_file(wh, &dhdr[0], 8, &nw, nil)
+    if chunk_len > 0
+      _ = k32_write_file(wh, chunk.ptr, chunk_len.to_u32, &nw, nil)
+    end
+    boff += chunk_len
+    bi += 1
+  end
+
+  _ = k32_heap_free(k32_get_process_heap(), 0, merged)
+  _ = k32_close_handle(wh)
+  free_ptrs(&ptrs[0], n_files)
+
+  write_handle(stdout, bv_cstr("100.00% - Created "))
+  write_handle(stdout, cab_path)
+  write_handle(stdout, bv_cstr("\r\n"))
+  0
+end
+
+@[nogc]
+def trim_line(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and (s.ptr[a] == 32 or s.ptr[a] == 9 or s.ptr[a] == 13)
+    a += 1
+  end
+  while b > a and (s.ptr[b - 1] == 32 or s.ptr[b - 1] == 9 or s.ptr[b - 1] == 13)
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def index_of_byte(s: ByteView, ch: U8) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def contains_exact(hay: ByteView, needle: ByteView) -> Bool
+  if needle.len == 0
+    return true
+  end
+  if hay.len < needle.len
+    return false
+  end
+  i: Usize = 0
+  while i + needle.len <= hay.len
+    if eql_bv(bv_sub(hay, i, i + needle.len), needle)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  stdout = k32_get_std_handle(c_std_output_handle())
+  args = arg_iter_init()
+
+  first_opt = arg_iter_next(&args)
+  if first_opt == nil
+    write_handle(stdout, bv_cstr("Usage: makecab <source> [destination.cab] | makecab /F <directives.ddf>\r\n"))
+    k32_exit_process(0)
+    return
+  end
+  first = first_opt
+
+  if eql_icase_cstr(first, "/F") or eql_icase_cstr(first, "-F")
+    ddf_path_opt = arg_iter_next(&args)
+    if ddf_path_opt == nil
+      k32_exit_process(1)
+      return
+    end
+    ddf_len: Usize = 0
+    ddf_ptr_opt = read_whole_file(ddf_path_opt, &ddf_len)
+    if ddf_ptr_opt == nil
+      write_handle(stdout, bv_cstr("MakeCAB: cannot open DDF directive file.\r\n"))
+      k32_exit_process(1)
+      return
+    end
+    ddf_ptr = ddf_ptr_opt
+    ddf = ByteView.new(ddf_ptr, ddf_len)
+
+    out_cab = bv_cstr("1.cab")
+    files = StaticArray[ByteView, 64].zero()
+    nf: Usize = 0
+
+    start: Usize = 0
+    while start < ddf.len
+      end_idx = start
+      while end_idx < ddf.len and ddf.ptr[end_idx] != 10
+        end_idx += 1
+      end
+      line = trim_line(bv_sub(ddf, start, end_idx))
+      if end_idx < ddf.len
+        start = end_idx + 1
+      else
+        start = ddf.len
+      end
+      if line.len == 0 or line.ptr[0] == 59
+        next
+      end
+      if line.ptr[0] == 46
+        eq_opt = index_of_byte(line, 61)
+        if eq_opt != nil
+          eq = eq_opt
+          key = trim_line(bv_sub(line, 1, eq))
+          val = trim_line(bv_sub(line, eq + 1, line.len))
+          if contains_exact(key, bv_cstr("CabinetNameTemplate")) and val.len > 0
+            out_cab = val
+          end
+        end
+      elsif nf < 64
+        fpath = line
+        if fpath.len >= 2 and fpath.ptr[0] == 34 and fpath.ptr[fpath.len - 1] == 34
+          fpath = bv_sub(fpath, 1, fpath.len - 1)
+        end
+        files[nf] = fpath
+        nf += 1
+      end
+    end
+    rc = build_cabinet(stdout, out_cab, &files[0], nf)
+    _ = k32_heap_free(k32_get_process_heap(), 0, ddf_ptr)
+    k32_exit_process(rc)
+    return
+  end
+
+  dst_buf = StaticArray[U8, 260].zero()
+  dst_slice = bv_cstr("out.cab")
+  d_opt = arg_iter_next(&args)
+  if d_opt != nil
+    dst_slice = d_opt
+  else
+    n = first.len
+    if n > 255
+      n = 255
+    end
+    k: Usize = 0
+    while k < n
+      dst_buf[k] = first.ptr[k]
+      k += 1
+    end
+    if n > 0
+      dst_buf[n - 1] = 95
+      dst_slice = ByteView.new(&dst_buf[0], n)
+    end
+  end
+  single = StaticArray[ByteView, 1].zero()
+  single[0] = first
+  k32_exit_process(build_cabinet(stdout, dst_slice, &single[0], 1))
+end

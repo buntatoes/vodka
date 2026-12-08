@@ -1,0 +1,569 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 wscript.exe (Windows Script Host GUI/Console Runner) (H).
+
+import "win_rt"
+
+g_script_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+
+struct VarEntry
+  name: StaticArray[U8, 64]
+  name_len: Usize
+  val: StaticArray[U8, 256]
+  val_len: Usize
+end
+
+g_vars: StaticArray[VarEntry, 32] = StaticArray[VarEntry, 32].zero()
+g_var_count: Usize = 0
+
+struct ScriptState
+  engine_js: Bool
+  batch_mode: Bool
+  script_name: ByteView
+  script_args: StaticArray[ByteView, 16]
+  script_arg_count: Usize
+  exit_code: U32
+  should_quit: Bool
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Windows Script Host (WScript) Version 5.812")
+  println_cstr("Usage: WScript scriptname.extension [option...] [arguments...]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr(" //B         Batch mode: Suppresses script errors and prompts from displaying")
+  println_cstr(" //I         Interactive mode (default, opposite of //B)")
+  println_cstr(" //E:engine  Use engine for executing script (vbscript or jscript)")
+  println_cstr(" //H:CScript Changes the default script host to CScript.exe")
+  println_cstr(" //H:WScript Changes the default script host to WScript.exe")
+  println_cstr(" //Logo      Display logo")
+  println_cstr(" //Nologo    Prevent logo display")
+  println_cstr(" //T:nn      Time out in seconds")
+  println_cstr(" //?         Show usage")
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+@[nogc]
+def trim_ws(s: ByteView) -> ByteView
+  st: Usize = 0
+  while st < s.len and is_ws(s.ptr[st])
+    st += 1
+  end
+  en = s.len
+  while en > st and is_ws(s.ptr[en - 1])
+    en -= 1
+  end
+  bv_sub(s, st, en)
+end
+
+@[nogc]
+def copy_bytes(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def find_byte(s: ByteView, ch: U8) -> I64
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == ch
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def has_any_lhs_invalid(s: ByteView) -> Bool
+  i: Usize = 0
+  while i < s.len
+    c = s.ptr[i]
+    if c == 32 or c == 9 or c == 40 or c == 41
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def starts_with_exact(s: ByteView, pfx: Ptr[U8]) -> Bool
+  p = bv_cstr(pfx)
+  if s.len < p.len
+    return false
+  end
+  eql_bv(bv_sub(s, 0, p.len), p)
+end
+
+@[nogc]
+def fmt_u64_into(val: U64, out: Ptr[U8], cap: Usize) -> ByteView
+  if cap == 0
+    return ByteView.new(out, 0)
+  end
+  if val == 0
+    out[0] = 48
+    return ByteView.new(out, 1)
+  end
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  while v > 0
+    pos -= 1
+    tmp[pos] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  n = 32 - pos
+  if n > cap
+    n = cap
+  end
+  copy_bytes(out, &tmp[pos], n)
+  ByteView.new(out, n)
+end
+
+@[nogc]
+def set_var(name: ByteView, val: ByteView) -> Void
+  clean = trim_ws(name)
+  if clean.len == 0
+    return
+  end
+  i: Usize = 0
+  while i < g_var_count
+    cur_name = ByteView.new(&g_vars[i].name[0], g_vars[i].name_len)
+    if eql_ignore_case(cur_name, clean)
+      n = val.len
+      if n > 256
+        n = 256
+      end
+      copy_bytes(&g_vars[i].val[0], val.ptr, n)
+      g_vars[i].val_len = n
+      return
+    end
+    i += 1
+  end
+  if g_var_count < 32
+    nn = clean.len
+    if nn > 64
+      nn = 64
+    end
+    copy_bytes(&g_vars[g_var_count].name[0], clean.ptr, nn)
+    g_vars[g_var_count].name_len = nn
+    vn = val.len
+    if vn > 256
+      vn = 256
+    end
+    copy_bytes(&g_vars[g_var_count].val[0], val.ptr, vn)
+    g_vars[g_var_count].val_len = vn
+    g_var_count += 1
+  end
+end
+
+@[nogc]
+def get_var(name: ByteView) -> ByteView?
+  clean = trim_ws(name)
+  i: Usize = 0
+  while i < g_var_count
+    cur_name = ByteView.new(&g_vars[i].name[0], g_vars[i].name_len)
+    if eql_ignore_case(cur_name, clean)
+      return ByteView.new(&g_vars[i].val[0], g_vars[i].val_len)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def eval_atom(atom: ByteView, state: Ptr[ScriptState], out: Ptr[U8], out_cap: Usize) -> ByteView
+  t = trim_ws(atom)
+  if t.len == 0
+    return bv_cstr("")
+  end
+  if t.len >= 2 and ((t.ptr[0] == 34 and t.ptr[t.len - 1] == 34) or (t.ptr[0] == 39 and t.ptr[t.len - 1] == 39))
+    inner = bv_sub(t, 1, t.len - 1)
+    n = inner.len
+    if n > out_cap
+      n = out_cap
+    end
+    copy_bytes(out, inner.ptr, n)
+    return ByteView.new(out, n)
+  end
+  if eql_icase_cstr(t, "WScript.ScriptName") or eql_icase_cstr(t, "WScript.ScriptFullName")
+    n = state.script_name.len
+    if n > out_cap
+      n = out_cap
+    end
+    copy_bytes(out, state.script_name.ptr, n)
+    return ByteView.new(out, n)
+  end
+  if eql_icase_cstr(t, "WScript.Arguments.Count") or eql_icase_cstr(t, "WScript.Arguments.Length")
+    return fmt_u64_into(state.script_arg_count.to_u64, out, out_cap)
+  end
+  if starts_with_icase_cstr(t, "WScript.Arguments(") and t.ptr[t.len - 1] == 41
+    idx_s = trim_ws(bv_sub(t, 18, t.len - 1))
+    idx_opt = parse_u64_bv(idx_s)
+    if idx_opt != nil
+      idx = idx_opt.to_usize
+      if idx < state.script_arg_count
+        a = state.script_args[idx]
+        n = a.len
+        if n > out_cap
+          n = out_cap
+        end
+        copy_bytes(out, a.ptr, n)
+        return ByteView.new(out, n)
+      end
+    end
+    return bv_cstr("")
+  end
+  if eql_icase_cstr(t, "vbCrLf") or eql_icase_cstr(t, "vbNewLine")
+    if out_cap >= 2
+      out[0] = 13
+      out[1] = 10
+      return ByteView.new(out, 2)
+    end
+    return bv_cstr("")
+  end
+  v = get_var(t)
+  if v != nil
+    n = v.len
+    if n > out_cap
+      n = out_cap
+    end
+    copy_bytes(out, v.ptr, n)
+    return ByteView.new(out, n)
+  end
+  n = t.len
+  if n > out_cap
+    n = out_cap
+  end
+  copy_bytes(out, t.ptr, n)
+  ByteView.new(out, n)
+end
+
+@[nogc]
+def eval_expr(expr: ByteView, state: Ptr[ScriptState], out: Ptr[U8], out_cap: Usize) -> ByteView
+  t = trim_ws(expr)
+  if t.len >= 2 and t.ptr[0] == 40 and t.ptr[t.len - 1] == 41
+    t = trim_ws(bv_sub(t, 1, t.len - 1))
+  end
+  sep: U8 = 38
+  if state.engine_js
+    sep = 43
+  end
+  out_len: Usize = 0
+  in_dq = false
+  in_sq = false
+  start: Usize = 0
+  part_buf = StaticArray[U8, 512].zero()
+
+  i: Usize = 0
+  while i <= t.len
+    at_end = i == t.len
+    ch: U8 = 0
+    if !at_end
+      ch = t.ptr[i]
+      if ch == 34 and !in_sq
+        in_dq = !in_dq
+      elsif ch == 39 and !in_dq
+        in_sq = !in_sq
+      end
+    end
+    if at_end or (ch == sep and !in_dq and !in_sq)
+      part = eval_atom(bv_sub(t, start, i), state, &part_buf[0], 512)
+      avail = out_cap - out_len
+      n = part.len
+      if n > avail
+        n = avail
+      end
+      if n > 0
+        copy_bytes(&out[out_len], part.ptr, n)
+        out_len = out_len + n
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  ByteView.new(out, out_len)
+end
+
+@[nogc]
+def extract_call_arg(line: ByteView, prefix_len: Usize) -> ByteView
+  rest = trim_ws(bv_sub(line, prefix_len, line.len))
+  if rest.len > 0 and rest.ptr[rest.len - 1] == 59
+    rest = trim_ws(bv_sub(rest, 0, rest.len - 1))
+  end
+  if rest.len >= 2 and rest.ptr[0] == 40 and rest.ptr[rest.len - 1] == 41
+    return trim_ws(bv_sub(rest, 1, rest.len - 1))
+  end
+  rest
+end
+
+@[nogc]
+def emit_dialog_or_text(state: Ptr[ScriptState], title: Ptr[U8], text: ByteView) -> Void
+  if !state.batch_mode
+    _ = present_gui_window(bv_cstr(title), 380, 160)
+  end
+  println_bv(text)
+end
+
+@[nogc]
+def eval_line(raw_line: ByteView, state: Ptr[ScriptState]) -> Void
+  line = trim_ws(raw_line)
+  if line.len == 0
+    return
+  end
+
+  if state.engine_js and line.ptr[line.len - 1] == 59
+    line = trim_ws(bv_sub(line, 0, line.len - 1))
+  end
+  if line.len == 0
+    return
+  end
+
+  if state.engine_js
+    if starts_with_exact(line, "//") or starts_with_exact(line, "/*")
+      return
+    end
+  else
+    if line.ptr[0] == 39 or starts_with_icase_cstr(line, "REM ")
+      return
+    end
+  end
+
+  if starts_with_icase_cstr(line, "Option ") or starts_with_icase_cstr(line, "Dim ")
+    if find_byte(line, 61) < 0
+      return
+    end
+  end
+
+  eval_buf = StaticArray[U8, 1024].zero()
+
+  if starts_with_icase_cstr(line, "WScript.Echo")
+    arg = extract_call_arg(line, 12)
+    text = eval_expr(arg, state, &eval_buf[0], 1024)
+    emit_dialog_or_text(state, "Windows Script Host", text)
+    return
+  end
+
+  if starts_with_icase_cstr(line, "MsgBox")
+    arg = extract_call_arg(line, 6)
+    prompt_expr = arg
+    in_dq = false
+    idx: Usize = 0
+    while idx < arg.len
+      c = arg.ptr[idx]
+      if c == 34
+        in_dq = !in_dq
+      elsif c == 44 and !in_dq
+        prompt_expr = bv_sub(arg, 0, idx)
+        break
+      end
+      idx += 1
+    end
+    text = eval_expr(prompt_expr, state, &eval_buf[0], 1024)
+    if !state.batch_mode
+      emit_dialog_or_text(state, "Windows Script Host", text)
+    end
+    return
+  end
+
+  if starts_with_icase_cstr(line, "WScript.Sleep")
+    arg = extract_call_arg(line, 13)
+    val = eval_expr(arg, state, &eval_buf[0], 1024)
+    ms_opt = parse_u64_bv(val)
+    if ms_opt != nil
+      ms = ms_opt
+      if ms > 60000
+        ms = 60000
+      end
+      k32_sleep(ms.to_u32)
+    end
+    return
+  end
+
+  if starts_with_icase_cstr(line, "WScript.Quit")
+    arg = extract_call_arg(line, 12)
+    if arg.len > 0
+      val = eval_expr(arg, state, &eval_buf[0], 1024)
+      code_opt = parse_u64_bv(val)
+      if code_opt != nil
+        state.exit_code = code_opt.to_u32
+      end
+    end
+    state.should_quit = true
+    return
+  end
+
+  assign_line = line
+  if starts_with_icase_cstr(assign_line, "var ")
+    assign_line = trim_ws(bv_sub(assign_line, 4, assign_line.len))
+  end
+  if starts_with_icase_cstr(assign_line, "let ")
+    assign_line = trim_ws(bv_sub(assign_line, 4, assign_line.len))
+  end
+  if starts_with_icase_cstr(assign_line, "const ")
+    assign_line = trim_ws(bv_sub(assign_line, 6, assign_line.len))
+  end
+  if starts_with_icase_cstr(assign_line, "Set ")
+    assign_line = trim_ws(bv_sub(assign_line, 4, assign_line.len))
+  end
+  if starts_with_icase_cstr(assign_line, "Dim ")
+    assign_line = trim_ws(bv_sub(assign_line, 4, assign_line.len))
+  end
+
+  eq = find_byte(assign_line, 61)
+  if eq >= 0
+    eq_u = eq.to_usize
+    lhs = trim_ws(bv_sub(assign_line, 0, eq_u))
+    rhs = trim_ws(bv_sub(assign_line, eq_u + 1, assign_line.len))
+    if lhs.len > 0 and !has_any_lhs_invalid(lhs)
+      val = eval_expr(rhs, state, &eval_buf[0], 1024)
+      set_var(lhs, val)
+    end
+  end
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  batch_mode = false
+  show_logo = false
+  has_engine_override = false
+  engine_override_js = false
+  has_script = false
+  path = bv_cstr("")
+  state = ScriptState.zero()
+
+  while true
+    arg = arg_iter_next(&args)
+    if arg == nil
+      break
+    end
+    if !has_script
+      if eql_icase_cstr(arg, "//?") or eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help")
+        print_usage()
+        k32_exit_process(0)
+        return
+      end
+      if eql_icase_cstr(arg, "//B")
+        batch_mode = true
+        next
+      end
+      if eql_icase_cstr(arg, "//I")
+        batch_mode = false
+        next
+      end
+      if eql_icase_cstr(arg, "//Nologo")
+        show_logo = false
+        next
+      end
+      if eql_icase_cstr(arg, "//Logo")
+        show_logo = true
+        next
+      end
+      if starts_with_icase_cstr(arg, "//T:")
+        next
+      end
+      if starts_with_icase_cstr(arg, "//E:")
+        eng = bv_sub(arg, 4, arg.len)
+        if eql_icase_cstr(eng, "jscript") or eql_icase_cstr(eng, "js")
+          has_engine_override = true
+          engine_override_js = true
+        elsif eql_icase_cstr(eng, "vbscript") or eql_icase_cstr(eng, "vbs")
+          has_engine_override = true
+          engine_override_js = false
+        else
+          eprint_cstr("WScript Error: Can't find script engine \"")
+          eprint_bv(eng)
+          eprintln_cstr("\".")
+          k32_exit_process(1)
+          return
+        end
+        next
+      end
+      if starts_with_icase_cstr(arg, "//H:")
+        host = bv_sub(arg, 4, arg.len)
+        if eql_icase_cstr(host, "cscript") or eql_icase_cstr(host, "wscript")
+          _ = reg_set_string(c_hkey_cu(), bv_cstr("Software\\Microsoft\\Windows Script Host\\Settings"), bv_cstr("Default"), host)
+          print_cstr("The default script host is now set to \"")
+          print_bv(host)
+          println_cstr(".exe\".")
+          k32_exit_process(0)
+          return
+        end
+        eprintln_cstr("WScript Error: Invalid host name. Use //H:CScript or //H:WScript.")
+        k32_exit_process(1)
+        return
+      end
+      if starts_with_exact(arg, "//")
+        next
+      end
+      path = arg
+      has_script = true
+    else
+      if state.script_arg_count < 16
+        state.script_args[state.script_arg_count] = arg
+        state.script_arg_count = state.script_arg_count + 1
+      end
+    end
+  end
+
+  if !has_script
+    if !batch_mode
+      _ = present_gui_window(bv_cstr("Windows Script Host Settings"), 400, 260)
+    end
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  if show_logo
+    println_cstr("Microsoft (R) Windows Script Host Version 5.812")
+  end
+
+  n_read = read_file_into(path, &g_script_buf[0], 65536)
+  if n_read < 0
+    if !batch_mode
+      eprint_cstr("Windows Script Host: Can not find script file \"")
+      eprint_bv(path)
+      eprintln_cstr("\".")
+    end
+    k32_exit_process(1)
+    return
+  end
+  script = ByteView.new(&g_script_buf[0], n_read.to_usize)
+
+  state.batch_mode = batch_mode
+  state.script_name = path
+  if has_engine_override
+    state.engine_js = engine_override_js
+  else
+    state.engine_js = path.len >= 3 and eql_icase_cstr(bv_sub(path, path.len - 3, path.len), ".js")
+  end
+
+  line_start: Usize = 0
+  pos: Usize = 0
+  while pos <= script.len
+    if state.should_quit
+      break
+    end
+    if pos == script.len or script.ptr[pos] == 10
+      eval_line(bv_sub(script, line_start, pos), &state)
+      line_start = pos + 1
+    end
+    pos += 1
+  end
+
+  k32_exit_process(state.exit_code)
+end

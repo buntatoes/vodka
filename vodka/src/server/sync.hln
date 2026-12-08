@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT synchronization primitives (Event, Semaphore, Mutex) and Linux /dev/ntsync
+# kernel synchronization bridge.
+# Mutexes, events, and semaphores: three tiny traffic cops directing eight million threads.
+
+import "std/result"
+import "ntstatus" as nt
+
+const o_rdwr: I32 = 2
+const o_cloexec: I32 = 0x80000
+
+extern "C" def c_open2(path: Ptr[U8], flags: I32) -> I32 = "open"
+extern "C" def c_close(fd: I32) -> I32 = "close"
+extern "C" def c_ioctl_ptr(fd: I32, request: U64, arg: Ptr[U8]) -> I32 = "ioctl"
+
+# Linux drivers/misc/ntsync.c ioctl definitions (include/uapi/linux/ntsync.h)
+const ntsync_ioc_create_sem: U64 = 0x40084E80
+const ntsync_ioc_create_mutex: U64 = 0x40084E84
+const ntsync_ioc_create_event: U64 = 0x40084E87
+
+@[repr(C)]
+struct NtsyncSemArgs
+  count: U32
+  max: U32
+end
+
+@[repr(C)]
+struct NtsyncMutexArgs
+  owner: U32
+  count: U32
+end
+
+@[repr(C)]
+struct NtsyncEventArgs
+  manual: U32
+  signaled: U32
+end
+
+class NtsyncDevice
+  fd: I32
+
+  def initialize(@fd: I32)
+  end
+
+  def is_available() -> Bool
+    @fd >= 0
+  end
+
+  def deinit() -> Void
+    if @fd >= 0
+      _ = c_close(@fd)
+      @fd = -1
+    end
+  end
+
+  def create_event_fd(manual_reset: Bool, signaled: Bool) -> I32?
+    if @fd < 0
+      return nil
+    end
+    m: U32 = 0
+    if manual_reset
+      m = 1
+    end
+    s: U32 = 0
+    if signaled
+      s = 1
+    end
+    args = NtsyncEventArgs.new(m, s)
+    res = c_ioctl_ptr(@fd, ntsync_ioc_create_event, bitcast[Ptr[U8]](&args))
+    if res >= 0
+      return res
+    end
+    nil
+  end
+
+  def create_semaphore_fd(count: U32, max: U32) -> I32?
+    if @fd < 0
+      return nil
+    end
+    args = NtsyncSemArgs.new(count, max)
+    res = c_ioctl_ptr(@fd, ntsync_ioc_create_sem, bitcast[Ptr[U8]](&args))
+    if res >= 0
+      return res
+    end
+    nil
+  end
+
+  def create_mutex_fd(owner: U32, count: U32) -> I32?
+    if @fd < 0
+      return nil
+    end
+    args = NtsyncMutexArgs.new(owner, count)
+    res = c_ioctl_ptr(@fd, ntsync_ioc_create_mutex, bitcast[Ptr[U8]](&args))
+    if res >= 0
+      return res
+    end
+    nil
+  end
+end
+
+def try_open_ntsync() -> NtsyncDevice
+  fd = c_open2("/dev/ntsync", o_rdwr | o_cloexec)
+  NtsyncDevice.new(fd)
+end
+
+@[repr(U8)]
+enum SyncError
+  limit_exceeded = 0
+  not_owned = 1
+end
+
+class Event
+  manual_reset: Bool
+  signaled: Bool
+
+  def initialize(@manual_reset: Bool, @signaled: Bool)
+  end
+
+  def set() -> Bool
+    prev = @signaled
+    @signaled = true
+    prev
+  end
+
+  def reset() -> Bool
+    prev = @signaled
+    @signaled = false
+    prev
+  end
+
+  def is_signaled() -> Bool
+    @signaled
+  end
+
+  def satisfy() -> Void
+    if !@manual_reset
+      @signaled = false
+    end
+  end
+end
+
+class Semaphore
+  count: U32
+  max: U32
+
+  def initialize(@count: U32, @max: U32)
+  end
+
+  def is_signaled() -> Bool
+    @count > 0
+  end
+
+  def satisfy() -> Void
+    if @count > 0
+      @count -= 1
+    end
+  end
+
+  def release(add_count: U32) -> Result[U32, SyncError]
+    prev = @count
+    if add_count == 0 or add_count > @max - @count
+      return Result[U32, SyncError].err(SyncError.limit_exceeded)
+    end
+    @count += add_count
+    Result[U32, SyncError].ok(prev)
+  end
+end
+
+class Mutex
+  owner_tid: U32
+  count: U32
+  abandoned: Bool
+
+  def initialize()
+    @owner_tid = 0
+    @count = 0
+    @abandoned = false
+  end
+
+  def is_signaled_for(tid: U32) -> Bool
+    @count == 0 or @owner_tid == tid
+  end
+
+  def acquire(tid: U32) -> U32
+    was_abandoned = @abandoned
+    @owner_tid = tid
+    @count += 1
+    @abandoned = false
+    if was_abandoned
+      return nt.status_abandoned_wait_0
+    end
+    nt.status_success
+  end
+
+  def release(tid: U32) -> Result[U32, SyncError]
+    if @count == 0 or @owner_tid != tid
+      return Result[U32, SyncError].err(SyncError.not_owned)
+    end
+    prev = @count
+    @count -= 1
+    if @count == 0
+      @owner_tid = 0
+    end
+    Result[U32, SyncError].ok(prev)
+  end
+
+  def abandon() -> Void
+    @owner_tid = 0
+    @count = 0
+    @abandoned = true
+  end
+end

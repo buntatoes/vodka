@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 sdbinst.exe - Application Compatibility Shim
+# Database Installer. Supports -q, -u, -n <name>, -g <guid>, -p, validates
+# SDB "sdbf" magic bytes at offset 8, and updates AppCompatFlags Registry keys.
+
+import "win_rt"
+
+extern "win64" def k32_virtual_alloc(addr: Ptr[U8]?, size: Usize, alloc_type: U32, protect: U32) -> Ptr[U8]? = "VirtualAlloc"
+extern "win64" def k32_virtual_free(addr: Ptr[U8], size: Usize, free_type: U32) -> I32 = "VirtualFree"
+
+const sdb_ok: U32 = 0
+const sdb_open_failed: U32 = 1
+const sdb_bad_magic: U32 = 2
+
+struct SdbHeader
+  status: U32
+  major_ver: U32
+  minor_ver: U32
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def hex_upper_digit(d: U8) -> U8
+  if d < 10
+    return 48 + d
+  end
+  55 + d
+end
+
+@[nogc]
+def write_hex_upper(dst: Ptr[U8], off: Usize, val: U64, digits: Usize) -> Void
+  i: Usize = 0
+  while i < digits
+    shift = ((digits - 1 - i) * 4).to_u64
+    d = ((val >> shift) & 0xF).to_u8
+    dst[off + i] = hex_upper_digit(d)
+    i += 1
+  end
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("Application Compatibility Shim Database Installer (sdbinst.exe)")
+  println_cstr("Usage: sdbinst [-?] [-q] [-u] [-g <guid>] [-p] [-n <name>] [<file.sdb>]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  -?          Display this help message")
+  println_cstr("  -q          Quiet mode: suppress status output")
+  println_cstr("  -u          Uninstall shim database")
+  println_cstr("  -g <guid>   GUID of the database (used with install or -u)")
+  println_cstr("  -n <name>   Display name of the database")
+  println_cstr("  -p          Allow patches to be registered")
+end
+
+@[nogc]
+def reg_set_dword(root: Usize, subkey: ByteView, name: ByteView, value: U32) -> Bool
+  adv = k32_load_library_a("advapi32.dll")
+  if adv == 0
+    return false
+  end
+  p_create = k32_get_proc_address(adv, "RegCreateKeyExA")
+  p_set = k32_get_proc_address(adv, "RegSetValueExA")
+  p_close = k32_get_proc_address(adv, "RegCloseKey")
+  if p_create == nil or p_set == nil or p_close == nil
+    return false
+  end
+  reg_create = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, Ptr[U8]?, U32, U32, Ptr[U8]?, Ptr[Usize], Ptr[U32]?) -> I32](p_create)
+  reg_set = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8]?, U32, U32, Ptr[U8], U32) -> I32](p_set)
+  reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+
+  sk_buf = StaticArray[U8, 512].zero()
+  nm_buf = StaticArray[U8, 256].zero()
+  hkey: Usize = 0
+  if reg_create(root, copy_z(&sk_buf[0], 512, subkey), 0, nil, 0, c_key_all_access(), nil, &hkey, nil) != 0
+    return false
+  end
+  raw = StaticArray[U8, 4].zero()
+  raw[0] = (value & 0xFF).to_u8
+  raw[1] = ((value >> 8) & 0xFF).to_u8
+  raw[2] = ((value >> 16) & 0xFF).to_u8
+  raw[3] = ((value >> 24) & 0xFF).to_u8
+  ok = reg_set(hkey, copy_z(&nm_buf[0], 256, name), 0, c_reg_dword(), &raw[0], 4) == 0
+  _ = reg_close(hkey)
+  ok
+end
+
+@[nogc]
+def reg_delete_subkey(root: Usize, parent: ByteView, child: ByteView) -> Bool
+  adv = k32_load_library_a("advapi32.dll")
+  if adv == 0
+    return false
+  end
+  p_open = k32_get_proc_address(adv, "RegOpenKeyExA")
+  p_del = k32_get_proc_address(adv, "RegDeleteKeyA")
+  p_close = k32_get_proc_address(adv, "RegCloseKey")
+  if p_open == nil or p_del == nil or p_close == nil
+    return false
+  end
+  reg_open = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, U32, Ptr[Usize]) -> I32](p_open)
+  reg_del = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8]) -> I32](p_del)
+  reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+
+  p_buf = StaticArray[U8, 512].zero()
+  c_buf = StaticArray[U8, 256].zero()
+  hkey: Usize = 0
+  if reg_open(root, copy_z(&p_buf[0], 512, parent), 0, c_key_all_access(), &hkey) != 0
+    return false
+  end
+  ok = reg_del(hkey, copy_z(&c_buf[0], 256, child)) == 0
+  _ = reg_close(hkey)
+  ok
+end
+
+@[nogc]
+def derive_guid(seed: ByteView, out: Ptr[U8]) -> ByteView
+  ha: U64 = 0xcbf29ce484222325
+  hb: U64 = 0x517cc1b727220a95
+  i: Usize = 0
+  while i < seed.len
+    lc = ascii_lower(seed.ptr[i]).to_u64
+    ha = (ha ^ lc) * 0x100000001b3
+    hb = (hb ^ (lc << 4)) * 0x9e3779b97f4a7c15
+    i += 1
+  end
+  p0 = (ha >> 32) & 0xFFFFFFFF
+  p1 = (ha >> 16) & 0xFFFF
+  p2 = (ha & 0x0FFF) | 0x4000
+  p3 = ((hb >> 48) & 0x3FFF) | 0x8000
+  p4 = hb & 0xFFFFFFFFFFFF
+
+  out[0] = 123
+  write_hex_upper(out, 1, p0, 8)
+  out[9] = 45
+  write_hex_upper(out, 10, p1, 4)
+  out[14] = 45
+  write_hex_upper(out, 15, p2, 4)
+  out[19] = 45
+  write_hex_upper(out, 20, p3, 4)
+  out[24] = 45
+  write_hex_upper(out, 25, p4, 12)
+  out[37] = 125
+  ByteView.new(out, 38)
+end
+
+@[nogc]
+def validate_sdb(path: ByteView) -> SdbHeader
+  res = SdbHeader.zero()
+  buf_opt = k32_virtual_alloc(nil, 4096, 0x3000, 0x04)
+  if buf_opt == nil
+    res.status = sdb_open_failed
+    return res
+  end
+  buf = buf_opt
+  n = read_file_into(path, buf, 4096)
+  if n < 0
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = sdb_open_failed
+    return res
+  end
+  if n < 12 or buf[8] != 115 or buf[9] != 100 or buf[10] != 98 or buf[11] != 102
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = sdb_bad_magic
+    return res
+  end
+  res.status = sdb_ok
+  res.major_ver = read_u32_le(buf, 0)
+  res.minor_ver = read_u32_le(buf, 4)
+  _ = k32_virtual_free(buf, 0, 0x8000)
+  res
+end
+
+@[nogc]
+def join_key(dst: Ptr[U8], cap: Usize, prefix: Ptr[U8], suffix: ByteView) -> ByteView
+  plen = cstr_len(prefix)
+  pos: Usize = 0
+  i: Usize = 0
+  while i < plen and pos < cap
+    dst[pos] = prefix[i]
+    pos += 1
+    i += 1
+  end
+  if pos < cap
+    dst[pos] = 92
+    pos += 1
+  end
+  j: Usize = 0
+  while j < suffix.len and pos < cap
+    dst[pos] = suffix.ptr[j]
+    pos += 1
+    j += 1
+  end
+  ByteView.new(dst, pos)
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  quiet = false
+  uninstall = false
+  allow_patches = false
+  has_name = false
+  db_name = bv_cstr("")
+  has_guid = false
+  db_guid = bv_cstr("")
+  has_sdb = false
+  sdb_path = bv_cstr("")
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "-q") or eql_icase_cstr(arg, "/q")
+      quiet = true
+    elsif eql_icase_cstr(arg, "-u") or eql_icase_cstr(arg, "/u")
+      uninstall = true
+    elsif eql_icase_cstr(arg, "-p") or eql_icase_cstr(arg, "/p")
+      allow_patches = true
+    elsif eql_icase_cstr(arg, "-n") or eql_icase_cstr(arg, "/n")
+      v_opt = arg_iter_next(&it)
+      if v_opt != nil
+        has_name = true
+        db_name = v_opt
+      else
+        has_name = false
+      end
+    elsif eql_icase_cstr(arg, "-g") or eql_icase_cstr(arg, "/g")
+      v_opt = arg_iter_next(&it)
+      if v_opt != nil
+        has_guid = true
+        db_guid = v_opt
+      else
+        has_guid = false
+      end
+    elsif arg.len > 0 and arg.ptr[0] != 45 and arg.ptr[0] != 47 and (not has_sdb)
+      has_sdb = true
+      sdb_path = arg
+    end
+  end
+
+  if (not has_sdb) and (not (uninstall and (has_guid or has_name)))
+    print_help()
+    k32_exit_process(1)
+    return
+  end
+
+  sdb_ver = SdbHeader.new(sdb_ok, 2, 1)
+  if has_sdb
+    hdr = validate_sdb(sdb_path)
+    if hdr.status == sdb_open_failed
+      if not quiet
+        eprint_cstr("sdbinst: Failed to open SDB file: ")
+        eprintln_bv(sdb_path)
+      end
+      k32_exit_process(1)
+      return
+    elsif hdr.status == sdb_bad_magic
+      if not quiet
+        eprint_cstr("sdbinst: Invalid SDB file (missing 'sdbf' magic at offset 8): ")
+        eprintln_bv(sdb_path)
+      end
+      k32_exit_process(1)
+      return
+    else
+      sdb_ver = hdr
+    end
+  end
+
+  guid_buf = StaticArray[U8, 40].zero()
+  key_id = bv_cstr("")
+  if has_guid
+    key_id = db_guid
+  elsif has_sdb
+    key_id = derive_guid(sdb_path, &guid_buf[0])
+  else
+    key_id = derive_guid(db_name, &guid_buf[0])
+  end
+
+  desc = key_id
+  if has_name
+    desc = db_name
+  elsif has_sdb
+    desc = sdb_path
+  end
+
+  installed_key: Ptr[U8] = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\InstalledSDB"
+  sub_buf = StaticArray[U8, 512].zero()
+  subkey = join_key(&sub_buf[0], 512, installed_key, key_id)
+
+  if uninstall
+    _ = reg_delete_value(c_hkey_lm(), subkey, bv_cstr("DatabasePath"))
+    _ = reg_delete_value(c_hkey_lm(), subkey, bv_cstr("DatabaseDescription"))
+    _ = reg_delete_value(c_hkey_lm(), subkey, bv_cstr("DatabaseType"))
+    _ = reg_delete_subkey(c_hkey_lm(), bv_cstr(installed_key), key_id)
+    if not quiet
+      print_cstr("Uninstallation of ")
+      print_bv(desc)
+      println_cstr(" complete.")
+    end
+  else
+    _ = reg_set_string(c_hkey_lm(), subkey, bv_cstr("DatabasePath"), sdb_path)
+    _ = reg_set_string(c_hkey_lm(), subkey, bv_cstr("DatabaseDescription"), desc)
+    db_type: U32 = 0x80020000
+    if allow_patches
+      db_type = 0x80030000
+    end
+    _ = reg_set_dword(c_hkey_lm(), subkey, bv_cstr("DatabaseType"), db_type)
+    if not quiet
+      print_cstr("Installation of ")
+      print_bv(desc)
+      print_cstr(" (SDB v")
+      print_u64(sdb_ver.major_ver.to_u64)
+      print_cstr(".")
+      print_u64(sdb_ver.minor_ver.to_u64)
+      print_cstr(", ")
+      print_bv(key_id)
+      println_cstr(") complete.")
+    end
+  end
+
+  k32_exit_process(0)
+end

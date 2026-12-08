@@ -43,6 +43,7 @@ pub fn formatWmClassPayload(app_id: []const u8, buf: []u8) []const u8 {
     return buf[0..need];
 }
 
+// Little-endian integer readers because parsing Windows ICO headers by hand builds character and destroys your goddamn will to live.
 fn readU16Le(img: []const u8, off: usize) ?u16 {
     if (off + 2 > img.len) return null;
     return std.mem.readInt(u16, img[off..][0..2], .little);

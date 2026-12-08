@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# C-ABI shared library exports for libvodka_audio.so (standalone H, zero-GC).
+# Bridges PipeWire, ALSA, and WASAPI ring-buffered streams to Vodka's audio runtime.
+# Zero-GC C-ABI audio bridge: not a single heap goblin allowed inside the sound booth.
+
+import "ringbuf"
+import "wasapi"
+import "pipewire"
+import "alsa"
+
+const backend_software: U32 = 0
+const backend_pipewire: U32 = 1
+const backend_alsa: U32 = 2
+const max_streams: Usize = 64
+
+@[repr(C)]
+struct CEndpointInfo
+  id: StaticArray[U8, 64]
+  name: StaticArray[U8, 128]
+  flow: U32
+  is_default: U32
+  sample_rate: U32
+  channels: U16
+  sample_format: U16
+end
+
+struct StreamSlot
+  in_use: Bool
+  id: U32
+  flow: AudioDataFlow
+  format: AudioFormat
+  running: Bool
+  has_client: Bool
+  client: AudioClient
+end
+
+struct AudioRuntime
+  initialized: Bool
+  backend_kind: U32
+  has_registry: Bool
+  registry: EndpointRegistry
+  next_stream_id: U32
+  slots: StaticArray[StreamSlot, 64]
+end
+
+g_rt: AudioRuntime = AudioRuntime.zero()
+
+@[nogc]
+def find_slot(stream_id: U32) -> Ptr[StreamSlot]?
+  if stream_id == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < max_streams
+    if g_rt.slots[i].in_use and g_rt.slots[i].id == stream_id
+      return &g_rt.slots[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("vodka_audio_init")]
+@[nogc]
+def vodka_audio_init() -> I32
+  if g_rt.initialized
+    return 0
+  end
+  if g_rt.next_stream_id == 0
+    g_rt.next_stream_id = 1
+  end
+
+  reg = endpoint_registry_init()
+  ok = false
+  if pw_is_available()
+    g_rt.backend_kind = backend_pipewire
+    ok = pw_populate_endpoints(&reg)
+  elsif alsa_is_available()
+    g_rt.backend_kind = backend_alsa
+    ok = alsa_populate_endpoints(&reg)
+  else
+    g_rt.backend_kind = backend_software
+    ok = endpoint_registry_populate_defaults(&reg, "software")
+  end
+
+  if !ok
+    endpoint_registry_deinit(&reg)
+    return -1
+  end
+
+  g_rt.registry = reg
+  g_rt.has_registry = true
+  g_rt.initialized = true
+  0
+end
+
+@[export("vodka_audio_shutdown")]
+@[nogc]
+def vodka_audio_shutdown() -> Void
+  if !g_rt.initialized
+    return
+  end
+  i: Usize = 0
+  while i < max_streams
+    if g_rt.slots[i].in_use
+      if g_rt.slots[i].has_client
+        audio_client_deinit(&g_rt.slots[i].client)
+      end
+      g_rt.slots[i] = StreamSlot.zero()
+    end
+    i += 1
+  end
+  if g_rt.has_registry
+    endpoint_registry_deinit(&g_rt.registry)
+    g_rt.has_registry = false
+  end
+  g_rt.initialized = false
+  g_rt.backend_kind = backend_software
+end
+
+@[export("vodka_audio_backend_kind")]
+@[nogc]
+def vodka_audio_backend_kind() -> U32
+  if !g_rt.initialized
+    _ = vodka_audio_init()
+  end
+  g_rt.backend_kind
+end
+
+@[export("vodka_audio_backend_version")]
+@[nogc]
+def vodka_audio_backend_version(buf: Ptr[U8]?, cap: Usize) -> Usize
+  if !g_rt.initialized
+    _ = vodka_audio_init()
+  end
+  src_ptr: Ptr[U8] = "vodka-software-0.11.0"
+  src_len: Usize = cstr_len(src_ptr)
+  if g_rt.backend_kind == backend_pipewire
+    src_ptr = pw_version_ptr()
+    src_len = pw_version_len()
+  elsif g_rt.backend_kind == backend_alsa
+    src_ptr = alsa_version_ptr()
+    src_len = alsa_version_len()
+  end
+
+  if buf == nil or cap == 0
+    return src_len
+  end
+  dst: Ptr[U8] = buf
+  n = src_len
+  if cap - 1 < n
+    n = cap - 1
+  end
+  mem_copy(dst, src_ptr, n)
+  dst[n] = 0
+  n
+end
+
+@[export("vodka_audio_enum_endpoints")]
+@[nogc]
+def vodka_audio_enum_endpoints(flow: U32, out_buf: Ptr[CEndpointInfo]?, max_count: U32) -> U32
+  if !g_rt.initialized
+    if vodka_audio_init() != 0
+      return 0
+    end
+  end
+  if !g_rt.has_registry
+    return 0
+  end
+  items_opt = g_rt.registry.items
+  if items_opt == nil
+    return 0
+  end
+  arr: Ptr[AudioEndpoint] = items_opt
+
+  filter = AudioDataFlow.all
+  if flow == 0
+    filter = AudioDataFlow.render
+  elsif flow == 1
+    filter = AudioDataFlow.capture
+  end
+
+  count: U32 = 0
+  i: Usize = 0
+  while i < g_rt.registry.len
+    ep = &arr[i]
+    if filter != AudioDataFlow.all and ep.flow != filter
+      i += 1
+      next
+    end
+    if out_buf != nil and count < max_count
+      dst: Ptr[CEndpointInfo] = out_buf
+      idx = count.to_usize
+      dst[idx] = CEndpointInfo.zero()
+      mem_copy(&dst[idx].id[0], &ep.id[0], 64)
+      mem_copy(&dst[idx].name[0], &ep.name[0], 128)
+      dst[idx].flow = ep.flow.to_u32
+      dst[idx].is_default = 0
+      if ep.is_default
+        dst[idx].is_default = 1
+      end
+      dst[idx].sample_rate = ep.mix_format.sample_rate
+      dst[idx].channels = ep.mix_format.channels
+      dst[idx].sample_format = ep.mix_format.sample_format.to_u32.to_u16
+    end
+    count += 1
+    i += 1
+  end
+
+  if out_buf != nil and max_count < count
+    return max_count
+  end
+  count
+end
+
+@[export("vodka_audio_stream_create")]
+@[nogc]
+def vodka_audio_stream_create(flow: U32, sample_rate: U32, channels: U16, buffer_frames: U32) -> U32
+  if !g_rt.initialized
+    if vodka_audio_init() != 0
+      return 0
+    end
+  end
+  if sample_rate == 0 or channels == 0
+    return 0
+  end
+
+  data_flow = AudioDataFlow.render
+  if flow == 1
+    data_flow = AudioDataFlow.capture
+  end
+  fmt = AudioFormat.new(sample_rate, channels, SampleFormat.f32_le)
+  min_frames: U64 = buffer_frames.to_u64
+  if min_frames < 256
+    min_frames = 256
+  end
+  dur_100ns = (min_frames * 10000000) / sample_rate.to_u64
+
+  i: Usize = 0
+  while i < max_streams
+    if !g_rt.slots[i].in_use
+      g_rt.slots[i].client = audio_client_init()
+      if !audio_client_initialize(&g_rt.slots[i].client, AudioShareMode.shared, data_flow, fmt, dur_100ns, true)
+        return 0
+      end
+      id = g_rt.next_stream_id
+      g_rt.next_stream_id = g_rt.next_stream_id + 1
+      if g_rt.next_stream_id == 0
+        g_rt.next_stream_id = 1
+      end
+      g_rt.slots[i].in_use = true
+      g_rt.slots[i].id = id
+      g_rt.slots[i].flow = data_flow
+      g_rt.slots[i].format = fmt
+      g_rt.slots[i].running = false
+      g_rt.slots[i].has_client = true
+      return id
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("vodka_audio_stream_start")]
+@[nogc]
+def vodka_audio_stream_start(stream_id: U32) -> I32
+  slot_opt = find_slot(stream_id)
+  if slot_opt == nil
+    return -1
+  end
+  slot: Ptr[StreamSlot] = slot_opt
+  if slot.running
+    return 0
+  end
+  if !slot.has_client
+    return -1
+  end
+  if !audio_client_start(&slot.client)
+    return -2
+  end
+  slot.running = true
+  0
+end
+
+@[export("vodka_audio_stream_stop")]
+@[nogc]
+def vodka_audio_stream_stop(stream_id: U32) -> I32
+  slot_opt = find_slot(stream_id)
+  if slot_opt == nil
+    return -1
+  end
+  slot: Ptr[StreamSlot] = slot_opt
+  if !slot.running
+    return 0
+  end
+  if !slot.has_client
+    return -1
+  end
+  if !audio_client_stop(&slot.client)
+    return -2
+  end
+  slot.running = false
+  0
+end
+
+@[export("vodka_audio_stream_write_f32")]
+@[nogc]
+def vodka_audio_stream_write_f32(stream_id: U32, samples: Ptr[F32]?, frame_count: U32) -> I32
+  slot_opt = find_slot(stream_id)
+  if slot_opt == nil
+    return -1
+  end
+  if samples == nil
+    return -2
+  end
+  if frame_count == 0
+    return 0
+  end
+  slot: Ptr[StreamSlot] = slot_opt
+  if !slot.has_client or !slot.client.has_ring
+    return -1
+  end
+  src: Ptr[F32] = samples
+  total_samples = frame_count.to_usize * slot.format.channels.to_usize
+  written = ringbuf_write_f32(&slot.client.ring, src, total_samples)
+  written.to_i32
+end
+
+@[export("vodka_audio_stream_read_f32")]
+@[nogc]
+def vodka_audio_stream_read_f32(stream_id: U32, out_samples: Ptr[F32]?, frame_count: U32) -> I32
+  slot_opt = find_slot(stream_id)
+  if slot_opt == nil
+    return -1
+  end
+  if out_samples == nil
+    return -2
+  end
+  if frame_count == 0
+    return 0
+  end
+  slot: Ptr[StreamSlot] = slot_opt
+  if !slot.has_client or !slot.client.has_ring
+    return -1
+  end
+  dst: Ptr[F32] = out_samples
+  total_samples = frame_count.to_usize * slot.format.channels.to_usize
+  read_n = ringbuf_read_f32(&slot.client.ring, dst, total_samples)
+  read_n.to_i32
+end
+
+@[export("vodka_audio_stream_padding")]
+@[nogc]
+def vodka_audio_stream_padding(stream_id: U32) -> U32
+  slot_opt = find_slot(stream_id)
+  if slot_opt == nil
+    return 0
+  end
+  slot: Ptr[StreamSlot] = slot_opt
+  if !slot.has_client
+    return 0
+  end
+  pad = audio_client_get_current_padding(&slot.client)
+  if pad < 0
+    return 0
+  end
+  pad.to_u32
+end
+
+@[export("vodka_audio_stream_destroy")]
+@[nogc]
+def vodka_audio_stream_destroy(stream_id: U32) -> Void
+  slot_opt = find_slot(stream_id)
+  if slot_opt == nil
+    return
+  end
+  slot: Ptr[StreamSlot] = slot_opt
+  if slot.has_client
+    audio_client_deinit(&slot.client)
+  end
+  slot.* = StreamSlot.zero()
+end

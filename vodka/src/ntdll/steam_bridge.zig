@@ -10,22 +10,38 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const pe = @import("pe.zig");
+const path_mod = @import("path.zig");
+const os_thunks = @import("os_thunks.zig");
 
 pub const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
-/// Synthetic HMODULE handle returned for `steamclient64.dll` when the local
-/// host Steam client library is available.
+/// Preferred base address and image size for the in-memory `steamclient64.dll` PE64 module.
 pub const STEAMCLIENT64_HMODULE: usize = 0x7FFE_57EA_0000;
+pub const STEAMCLIENT64_IMAGE_SIZE: usize = 0x10000;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const F_OK: c_int = 0;
+const O_RDONLY: c_int = 0;
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+const PROT_EXEC: c_int = 4;
+const MAP_PRIVATE: c_int = 2;
+const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_FAILED: usize = std.math.maxInt(usize);
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+extern "c" fn close(fd: c_int) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn getpid() c_int;
+extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) usize;
+extern "c" fn mprotect(addr: *anyopaque, len: usize, prot: c_int) c_int;
 
 // ---------------------------------------------------------------------------
 // Host linux64/steamclient.so function signatures (SysV C ABI)
@@ -83,6 +99,9 @@ var g_so_path_buf: [512]u8 = @splat(0);
 var g_so_path_len: usize = 0;
 var g_loaded: bool = false;
 var g_host: HostSteamLib = .{};
+var g_hmodule_base: usize = 0;
+var g_hmodule_size: usize = STEAMCLIENT64_IMAGE_SIZE;
+var g_export_addrs: [20]usize = @splat(0);
 
 fn lockAcquire() void {
     while (g_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
@@ -214,10 +233,31 @@ pub fn ensureLoaded() bool {
         .run_callbacks = loadSym(SteamRunCallbacksFn, dl, "Steam_RunCallbacks"),
     };
 
+    if (g_host.create_interface != null) {
+        _ = ensureSyntheticPeImageLocked();
+    }
     if (traceEnabled()) {
-        std.debug.print("vodka-steam: loaded host steamclient.so CreateInterface={}\n", .{g_host.create_interface != null});
+        std.debug.print("vodka-steam: loaded host steamclient.so CreateInterface={} hmod=0x{x}\n", .{
+            g_host.create_interface != null,
+            g_hmodule_base,
+        });
     }
     return g_host.create_interface != null;
+}
+
+pub fn getModuleHandle() usize {
+    return if (g_hmodule_base != 0) g_hmodule_base else STEAMCLIENT64_HMODULE;
+}
+
+pub fn isModuleHandle(h: usize) bool {
+    if (h == 0) return false;
+    if (g_hmodule_base != 0 and h == g_hmodule_base) return true;
+    return h == STEAMCLIENT64_HMODULE;
+}
+
+pub fn containsImageAddress(addr: usize) bool {
+    if (g_hmodule_base == 0) return false;
+    return addr >= g_hmodule_base and addr < g_hmodule_base + g_hmodule_size;
 }
 
 /// Returns the PID reported for `HKCU\Software\Valve\Steam\ActiveProcess\pid`.
@@ -626,8 +666,67 @@ fn thunkUserStatsUpdateAvgRateStat(proxy: *ProxyObject, name: ?[*:0]const u8, co
 // Per-interface specialized vtables
 // ---------------------------------------------------------------------------
 
+fn makeClientCreatePipeThunk() ?*const anyopaque {
+    const S = struct {
+        fn thunk(proxy: *ProxyObject) callconv(win64_cc) i32 {
+            const real_vt: [*]const usize = @ptrCast(@alignCast(@as(*const *const usize, @ptrCast(@alignCast(proxy.real_obj))).*));
+            const F = *const fn (*anyopaque) callconv(.c) i32;
+            const f: F = @ptrFromInt(real_vt[0]);
+            const pipe = f(proxy.real_obj);
+            if (traceEnabled()) {
+                std.debug.print("vodka-steam: ISteamClient::CreateSteamPipe() -> {d}\n", .{pipe});
+            }
+            return pipe;
+        }
+    };
+    return @ptrCast(&S.thunk);
+}
+
+fn makeClientConnectUserThunk() ?*const anyopaque {
+    const S = struct {
+        fn thunk(proxy: *ProxyObject, h_pipe: i32) callconv(win64_cc) i32 {
+            const real_vt: [*]const usize = @ptrCast(@alignCast(@as(*const *const usize, @ptrCast(@alignCast(proxy.real_obj))).*));
+            const F = *const fn (*anyopaque, i32) callconv(.c) i32;
+            const f: F = @ptrFromInt(real_vt[2]);
+            const user = f(proxy.real_obj, h_pipe);
+            if (traceEnabled()) {
+                std.debug.print("vodka-steam: ISteamClient::ConnectToGlobalUser({d}) -> {d}\n", .{ h_pipe, user });
+            }
+            return user;
+        }
+    };
+    return @ptrCast(&S.thunk);
+}
+
+fn makeClientMiscSlotThunk(comptime linux_slot: usize) ?*const anyopaque {
+    const S = struct {
+        fn thunk(proxy: *ProxyObject, a1: usize, a2: usize, a3: usize) callconv(win64_cc) usize {
+            const real_vt: [*]const usize = @ptrCast(@alignCast(@as(*const *const usize, @ptrCast(@alignCast(proxy.real_obj))).*));
+            const F = *const fn (*anyopaque, usize, usize, usize) callconv(.c) usize;
+            const f: F = @ptrFromInt(real_vt[linux_slot]);
+            const ret = f(proxy.real_obj, a1, a2, a3);
+            if (traceEnabled()) {
+                std.debug.print("vodka-steam: ISteamClient(v{d})[{d}](0x{x}, 0x{x}, 0x{x}) -> 0x{x}\n", .{
+                    proxy.version,
+                    linux_slot,
+                    a1,
+                    a2,
+                    a3,
+                    ret,
+                });
+            }
+            return ret;
+        }
+    };
+    return @ptrCast(&S.thunk);
+}
+
 fn buildClientV17Vtable() [MAX_SLOTS]?*const anyopaque {
     var vt = buildGenericVtable();
+    const misc_slots = [_]usize{ 1, 3, 4, 7, 19, 20, 22, 31, 32, 33, 37, 38, 39, 40 };
+    inline for (misc_slots) |s| vt[s] = makeClientMiscSlotThunk(s);
+    vt[0] = makeClientCreatePipeThunk();
+    vt[2] = makeClientConnectUserThunk();
     const getters3 = [_]usize{ 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 23, 24, 25, 26, 27, 28, 29, 30, 34, 35, 36 };
     inline for (getters3) |s| vt[s] = makeClientGet3Thunk(s);
     vt[9] = makeClientGet2Thunk(9); // GetISteamUtils(pipe, ver)
@@ -637,6 +736,10 @@ fn buildClientV17Vtable() [MAX_SLOTS]?*const anyopaque {
 
 fn buildClientV18PlusVtable() [MAX_SLOTS]?*const anyopaque {
     var vt = buildGenericVtable();
+    const misc_slots = [_]usize{ 1, 3, 4, 7, 20, 21, 23, 32, 33, 34, 41, 42 };
+    inline for (misc_slots) |s| vt[s] = makeClientMiscSlotThunk(s);
+    vt[0] = makeClientCreatePipeThunk();
+    vt[2] = makeClientConnectUserThunk();
     const getters3 = [_]usize{ 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26, 27, 28, 29, 30, 31, 35, 36, 37, 38, 39, 40 };
     inline for (getters3) |s| vt[s] = makeClientGet3Thunk(s);
     vt[9] = makeClientGet2Thunk(9); // GetISteamUtils(pipe, ver)
@@ -650,6 +753,12 @@ fn buildUserVtable() [MAX_SLOTS]?*const anyopaque {
     return vt;
 }
 
+// ISteamFriends — THE FRIENDSHIP & INVITE TELEGRAPH SWITCHBOARD.
+// On Windows x64, MSVC demands a secret hidden pointer (`rdx`) for every 8-byte `CSteamID`
+// return value, whereas Linux GCC just yeets it straight back in `rax` like a frisbee.
+// Wrap all `CSteamID`-returning slots in `makeSret8SlotThunk` so friend lookups, clan rosters,
+// and `ActivateGameOverlayInviteDialog` / `InviteUserToGame` (standard slots) glide smoothly
+// into the host Steam client without launching your friends list into orbit.
 fn buildFriendsVtable() [MAX_SLOTS]?*const anyopaque {
     var vt = buildGenericVtable();
     vt[4] = makeSret8SlotThunk(4); // GetFriendByIndex()
@@ -662,6 +771,10 @@ fn buildFriendsVtable() [MAX_SLOTS]?*const anyopaque {
     return vt;
 }
 
+// ISteamMatchmaking — THE MULTIPLAYER LOBBY BOUNCER & INVITE GATEKEEPER.
+// Handles `CreateLobby`, `JoinLobby`, `InviteUserToLobby`, `SetLobbyData`, and lobby member
+// iteration across ANY Steamworks game. The three `CSteamID`-returning slots get the deluxe
+// `sret8` velvet cushion so nobody accidentally joins lobby ID `0xCCCCCCCCCCCCCCCC`.
 fn buildMatchmakingVtable() [MAX_SLOTS]?*const anyopaque {
     var vt = buildGenericVtable();
     vt[12] = makeSret8SlotThunk(12); // GetLobbyByIndex()
@@ -724,18 +837,143 @@ const g_vtable_utils_v10: [MAX_SLOTS]?*const anyopaque = buildUtilsV10Vtable();
 const g_vtable_game_server: [MAX_SLOTS]?*const anyopaque = buildGameServerVtable();
 
 // ---------------------------------------------------------------------------
-// Callback payload pack(4) -> pack(8) repacker for known misaligned callbacks
+// Universal Steam Invite, Lobby, P2P & Callback ABI Repacker (pack(4) -> pack(8))
 // ---------------------------------------------------------------------------
+//
+// WELCOME TO THE INTERDIMENSIONAL STRUCT-PADDING BUREAUCRACY DEPARTMENT.
+//
+// On Linux x86-64, the host `steamclient.so` ships its Steamworks callback payloads
+// tightly vacuum-sealed in `#pragma pack(4)` like sardines in a Soviet submarine.
+// Meanwhile, Windows x64 `steam_api64.dll` expects `#pragma pack(8)` — luxurious
+// 8-byte memory condos with breathing room for every 64-bit `CSteamID` and
+// `SteamLeaderboard_t` to stretch its legs and drink an espresso.
+//
+// Without this bureaucratic customs checkpoint:
+//   - A friend sends you a Steam Invite (`GameLobbyJoinRequested_t`, ID 333).
+//   - Your game shouts "HOT DOG, LET'S JOIN!" and calls `JoinLobby()`.
+//   - Linux replies with a 20-byte `LobbyEnter_t` (ID 504), while Windows holds
+//     out a 24-byte velvet pillow and refuses to touch the 20-byte peasant scroll.
+//   - Result: You stand alone in the Space Rig forever, staring at a mute jukebox
+//     while your friends fight giant alien spiders without you.
+//
+// Below, a crack team of unpaid hexadecimal raccoons intercepts EVERY invite,
+// lobby, friend, P2P, achievement, and leaderboard callback crossing the border,
+// inflates the 4-byte voids with artisanal zero-bytes, adjusts `SteamAPICallCompleted_t`
+// (ID 703) size receipts, and translates `Steam_GetAPICallResult` requests in reverse
+// so ANY Win64 Steam game gets native cross-platform invites & lobbies for free.
 
-threadlocal var g_repack_buf: [256]u8 = @splat(0);
+threadlocal var g_repack_buf: [512]u8 = @splat(0);
 
-/// Converts known Linux pack(4) callback payloads to Windows x64 pack(8) layout.
-/// Returns `true` if repacked into `dst` (with new size written to `out_len`).
-fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_len: *i32) bool {
+/// Returns the expected Win64 `pack(8)` byte size for a Linux `pack(4)` Steamworks
+/// callback payload. Unchanged callbacks pass straight through untouched like
+/// law-abiding citizens at airport security.
+pub fn win64CallbackSize(i_callback: i32, linux_sz: u32) u32 {
+    return switch (i_callback) {
+        // Tail-padded structs: Linux packs to 4 bytes, Win64 insists on 8-byte feng shui
+        // so the compiler doesn't wake up in a cold sweat at 3 AM.
+        304, // PersonaStateChange_t:        [u64:0][i32:8]                     (12 -> 16)
+        336, // FriendRichPresenceUpdate_t:  [u64:0][u32:8]                     (12 -> 16)
+        343, // GameConnectedFriendChatMsg_t:[u64:0][i32:8]                     (12 -> 16)
+        1104, // LeaderboardFindResult_t:    [u64:0][u8:8]                      (12 -> 16)
+        1203, // P2PSessionConnectFail_t:    [u64:0][u8:8]                      (12 -> 16)
+        => if (linux_sz == 12) 16 else linux_sz,
+
+        334, // AvatarImageLoaded_t:         [u64:0][i32:8][i32:12][i32:16]     (20 -> 24)
+        504, // LobbyEnter_t (THE INVITE VIP TICKET!): [u64:0][u32:8][u8:12][u32:16] (20 -> 24)
+        505, // LobbyDataUpdate_t (session gossip):    [u64:0][u64:8][u8:16]    (20 -> 24)
+        512, // LobbyKicked_t (bouncer ejection slip): [u64:0][u64:8][u8:16]    (20 -> 24)
+        1105, // LeaderboardScoresDownloaded_t:        [u64:0][u64:8][i32:16]   (20 -> 24)
+        => if (linux_sz == 20) 24 else linux_sz,
+
+        506, // LobbyChatUpdate_t (who entered/left the tavern): [u64*3][u32:24] (28 -> 32)
+        => if (linux_sz == 28) 32 else linux_sz,
+
+        1103, // UserAchievementStored_t (shiny digital trophy): [u64:0][u8:8][char[128]:9][u32:140][u32:144] (148 -> 152)
+        => if (linux_sz == 148) 152 else linux_sz,
+
+        // Mid-padded structs: a wild 64-bit integer appeared right after a 32-bit/8-bit field,
+        // causing MSVC to insert 4 bytes of ceremonial velvet rope right in the middle.
+        143, // ValidateAuthTicketResponse_t: [u64:0][u32:8][u64:12->16]        (20 -> 24)
+        1101, // UserStatsReceived_t:         [u64:0][u32:8][u64:12->16]        (20 -> 24)
+        => if (linux_sz == 20) 24 else linux_sz,
+
+        344, // FriendsGetFollowerCount_t:    [u32:0][u64:4->8][i32:12->16]     (16 -> 24)
+        345, // FriendsIsFollowing_t:         [u32:0][u64:4->8][u8:12->16]      (16 -> 24)
+        => if (linux_sz == 16) 24 else linux_sz,
+
+        513, // LobbyCreated_t (the sacred deed to a new multiplayer lobby): [u32:0][u64:4->8] (12 -> 16)
+        => if (linux_sz == 12) 16 else linux_sz,
+
+        1106, // LeaderboardScoreUploaded_t:  [u8:0][u64:4->8][i32:12->16][u8:16->20][i32:20->24][i32:24->28] (28 -> 32)
+        => if (linux_sz == 28) 32 else linux_sz,
+
+        else => linux_sz,
+    };
+}
+
+/// Inverse customs calculator: given the Win64 `pack(8)` size that a game's
+/// `steam_api64.dll` demanded in `Steam_GetAPICallResult`, returns the smaller
+/// Linux `pack(4)` size that `steamclient.so` actually expects to fill.
+/// Think of it as translating "one venti oat-milk lobby" back into "12 bytes, boss."
+pub fn linuxCallbackSize(i_callback: i32, win64_sz: i32) i32 {
+    return switch (i_callback) {
+        304, 336, 343, 513, 1104, 1203 => if (win64_sz == 16) 12 else win64_sz,
+        143, 334, 504, 505, 512, 1101, 1105 => if (win64_sz == 24) 20 else win64_sz,
+        344, 345 => if (win64_sz == 24) 16 else win64_sz,
+        506, 1106 => if (win64_sz == 32) 28 else win64_sz,
+        1103 => if (win64_sz == 152) 148 else win64_sz,
+        else => win64_sz,
+    };
+}
+
+/// Converts Linux `pack(4)` callback payloads to Windows x64 `pack(8)` layout.
+/// Returns `true` if repacked into `dst` (with the shiny new byte count in `out_len`).
+/// Note: `GameLobbyJoinRequested_t` (333, 16 bytes), `LobbyInvite_t` (503, 24 bytes),
+/// `LobbyGameCreated_t` (509, 24 bytes), and `GameRichPresenceJoinRequested_t` (337, 264 bytes)
+/// are ALREADY naturally 8-byte aligned on both planets, so they breeze through customs
+/// with zero surgical intervention — we still trace invite/lobby events when requested!
+pub fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_len: *i32) bool {
     switch (i_callback) {
-        // ValidateAuthTicketResponse_t (143): [u64:0][u32:8][u64:12] (20) -> [u64:0][u32:8][pad:12][u64:16] (24)
-        // UserStatsReceived_t (1101):         [u64:0][u32:8][u64:12] (20) -> [u64:0][u32:8][pad:12][u64:16] (24)
+        // Group A: Pure tail-padding diplomats. Every field sits at the exact same offset;
+        // we just bolt 4 fresh zeroes onto the caboose so Win64's sizeof() stops crying.
+        304, 336, 343, 1104, 1203 => {
+            if (src.len == 12 and dst.len >= 16) {
+                @memset(dst[0..16], 0);
+                @memcpy(dst[0..12], src[0..12]);
+                out_len.* = 16;
+                return true;
+            }
+        },
+        334, 504, 505, 512, 1105 => {
+            if (src.len == 20 and dst.len >= 24) {
+                @memset(dst[0..24], 0);
+                @memcpy(dst[0..20], src[0..20]);
+                out_len.* = 24;
+                return true;
+            }
+        },
+        506 => {
+            if (src.len == 28 and dst.len >= 32) {
+                @memset(dst[0..32], 0);
+                @memcpy(dst[0..28], src[0..28]);
+                out_len.* = 32;
+                return true;
+            }
+        },
+        1103 => {
+            if (src.len == 148 and dst.len >= 152) {
+                @memset(dst[0..152], 0);
+                @memcpy(dst[0..148], src[0..148]);
+                out_len.* = 152;
+                return true;
+            }
+        },
+
+        // Group B: Mid-struct tectonic shifts. We pry open the struct with a crowbar,
+        // slide the 64-bit integer 4 bytes eastward into its rightful 8-byte sanctuary,
+        // and pray the byte-order gods smile upon our multiplayer session.
         143, 1101 => {
+            // [u64:0][u32:8][u64:12] (20) -> [u64:0][u32:8][pad:12..16][u64:16] (24)
             if (src.len == 20 and dst.len >= 24) {
                 @memset(dst[0..24], 0);
                 @memcpy(dst[0..12], src[0..12]);
@@ -744,8 +982,19 @@ fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_l
                 return true;
             }
         },
-        // LobbyCreated_t (513): [u32:0][u64:4] (12) -> [u32:0][pad:4][u64:8] (16)
+        344, 345 => {
+            // [u32:0][u64:4][i32/u8:12] (16) -> [u32:0][pad:4..8][u64:8][i32/u8:16][pad:20..24] (24)
+            if (src.len == 16 and dst.len >= 24) {
+                @memset(dst[0..24], 0);
+                @memcpy(dst[0..4], src[0..4]);
+                @memcpy(dst[8..20], src[4..16]);
+                out_len.* = 24;
+                return true;
+            }
+        },
         513 => {
+            // LobbyCreated_t: [u32:0][u64:4] (12) -> [u32:0][pad:4..8][u64:8] (16)
+            // Without these 4 bytes of cosmic lint, every newly forged lobby ID gets bit-shredded.
             if (src.len == 12 and dst.len >= 16) {
                 @memset(dst[0..16], 0);
                 @memcpy(dst[0..4], src[0..4]);
@@ -754,16 +1003,30 @@ fn repackLinuxToWin64Callback(i_callback: i32, src: []const u8, dst: []u8, out_l
                 return true;
             }
         },
-        // SteamAPICallCompleted_t (703): update m_cubParam if inner callback is repacked
+        1106 => {
+            // LeaderboardScoreUploaded_t:
+            // Linux: [u8:0][pad:1..4][u64:4][i32:12][u8:16][pad:17..20][i32:20][i32:24] (28)
+            // Win64: [u8:0][pad:1..8][u64:8][i32:16][u8:20][pad:21..24][i32:24][i32:28] (32)
+            // Literally the first 4 bytes stay put, 4 zeroes parachute in, and bytes 4..28 scoot over!
+            if (src.len == 28 and dst.len >= 32) {
+                @memset(dst[0..32], 0);
+                @memcpy(dst[0..4], src[0..4]);
+                @memcpy(dst[8..32], src[4..28]);
+                out_len.* = 32;
+                return true;
+            }
+        },
+
+        // Group C: The Master Receipt Forger (`SteamAPICallCompleted_t`, ID 703).
+        // When an async call like `JoinLobby` (504) or `CreateLobby` (513) finishes,
+        // Steam hands the game a claim ticket saying "your luggage weighs 20 bytes."
+        // We politely scribble "24 bytes" over it with a Sharpie before the game checks
+        // its suitcase size and throws a tantrum.
         703 => {
             if (src.len == 16 and dst.len >= 16) {
                 const inner_cb = std.mem.readInt(i32, src[8..12], .little);
                 const inner_sz = std.mem.readInt(u32, src[12..16], .little);
-                const adj: u32 = switch (inner_cb) {
-                    143, 1101 => if (inner_sz == 20) 24 else inner_sz,
-                    513 => if (inner_sz == 12) 16 else inner_sz,
-                    else => inner_sz,
-                };
+                const adj = win64CallbackSize(inner_cb, inner_sz);
                 if (adj != inner_sz) {
                     @memcpy(dst[0..16], src[0..16]);
                     std.mem.writeInt(u32, dst[12..16], adj, .little);
@@ -812,8 +1075,11 @@ pub fn thunkSteamBGetCallback(pipe: i32, msg: ?*CallbackMsg) callconv(win64_cc) 
     const f = g_host.b_get_callback orelse return false;
     const ok = f(pipe, m);
     if (ok) {
+        // Carrier pigeon has landed from host `steamclient.so`! Inspect its parchment
+        // (up to 512 bytes so even 264-byte Rich Presence invites fit without folding)
+        // and inflate any pack(4) Linux scroll into a plump Win64 pack(8) dossier.
         if (m.pub_param) |ptr| {
-            if (m.cub_param > 0 and m.cub_param <= 256) {
+            if (m.cub_param > 0 and m.cub_param <= g_repack_buf.len) {
                 var new_len: i32 = m.cub_param;
                 if (repackLinuxToWin64Callback(m.i_callback, ptr[0..@intCast(m.cub_param)], &g_repack_buf, &new_len)) {
                     m.pub_param = &g_repack_buf;
@@ -822,10 +1088,22 @@ pub fn thunkSteamBGetCallback(pipe: i32, msg: ?*CallbackMsg) callconv(win64_cc) 
             }
         }
         if (traceEnabled()) {
-            std.debug.print("vodka-steam: Steam_BGetCallback(pipe={d}) -> id={d} size={d}\n", .{
+            // Sound the ceremonial foghorn when a Steam Invite or Lobby event arrives!
+            const tag: []const u8 = switch (m.i_callback) {
+                333 => " [INVITE: GameLobbyJoinRequested_t — drop everything, friends await!]",
+                337 => " [INVITE: GameRichPresenceJoinRequested_t — fancy tuxedo invite!]",
+                503 => " [INVITE: LobbyInvite_t — a wild lobby summons you!]",
+                504 => " [LOBBY: LobbyEnter_t — kicking open the saloon doors!]",
+                505 => " [LOBBY: LobbyDataUpdate_t]",
+                506 => " [LOBBY: LobbyChatUpdate_t]",
+                513 => " [LOBBY: LobbyCreated_t — freshly minted multiplayer hangout!]",
+                else => "",
+            };
+            std.debug.print("vodka-steam: Steam_BGetCallback(pipe={d}) -> id={d} size={d}{s}\n", .{
                 pipe,
                 m.i_callback,
                 m.cub_param,
+                tag,
             });
         }
     }
@@ -848,14 +1126,14 @@ pub fn thunkSteamGetAPICallResult(
     if (!ensureLoaded()) return false;
     const f = g_host.get_api_call_result orelse return false;
 
-    const linux_sz: i32 = switch (i_callback_expected) {
-        143, 1101 => if (cub_callback == 24) 20 else cub_callback,
-        513 => if (cub_callback == 16) 12 else cub_callback,
-        else => cub_callback,
-    };
+    // Ask the customs calculator how many bytes Linux `steamclient.so` actually expects.
+    // If Win64 asked for a 24-byte `LobbyEnter_t` (504) or 16-byte `LobbyCreated_t` (513),
+    // we politely request Linux's 20-byte / 12-byte edition into a scratch cauldron, then
+    // transmute it into Win64 gold before handing it back to `steam_api64.dll`.
+    const linux_sz = linuxCallbackSize(i_callback_expected, cub_callback);
 
-    if (linux_sz != cub_callback and out_buf != null and linux_sz > 0 and linux_sz <= 256) {
-        var tmp: [256]u8 = @splat(0);
+    if (linux_sz != cub_callback and out_buf != null and linux_sz > 0 and linux_sz <= 512) {
+        var tmp: [512]u8 = @splat(0);
         const ok = f(pipe, call_handle, &tmp, linux_sz, i_callback_expected, pb_failed);
         if (ok) {
             var new_len: i32 = cub_callback;
@@ -934,37 +1212,375 @@ pub fn thunkSteamRunCallbacks(pipe: i32, is_server: i32) callconv(win64_cc) void
 
 pub fn thunkBreakpadNoop() callconv(win64_cc) void {}
 
+const ExportSpec = struct {
+    name: []const u8,
+    target: *const fn () callconv(.naked) void,
+};
+
+fn exportTargetAddr(idx: usize) usize {
+    return switch (idx) {
+        0 => @intFromPtr(&thunkBreakpadNoop),
+        1 => @intFromPtr(&thunkBreakpadNoop),
+        2 => @intFromPtr(&thunkBreakpadNoop),
+        3 => @intFromPtr(&thunkBreakpadNoop),
+        4 => @intFromPtr(&thunkCreateInterface),
+        5 => @intFromPtr(&thunkSteamBConnected),
+        6 => @intFromPtr(&thunkSteamBGetCallback),
+        7 => @intFromPtr(&thunkSteamBLoggedOn),
+        8 => @intFromPtr(&thunkSteamReleasePipe),
+        9 => @intFromPtr(&thunkSteamConnectGlobalUser),
+        10 => @intFromPtr(&thunkSteamCreateGlobalUser),
+        11 => @intFromPtr(&thunkSteamCreateLocalUser),
+        12 => @intFromPtr(&thunkSteamCreatePipe),
+        13 => @intFromPtr(&thunkSteamFreeLastCallback),
+        14 => @intFromPtr(&thunkSteamGetAPICallResult),
+        15 => @intFromPtr(&thunkSteamLogOff),
+        16 => @intFromPtr(&thunkSteamLogOn),
+        17 => @intFromPtr(&thunkSteamReleaseTls),
+        18 => @intFromPtr(&thunkSteamReleaseUser),
+        19 => @intFromPtr(&thunkSteamRunCallbacks),
+        else => @intFromPtr(&thunkBreakpadNoop),
+    };
+}
+
+// Strictly sorted in ASCII order for PE binary-search export resolution.
+const SORTED_EXPORT_NAMES = [_][]const u8{
+    "Breakpad_SteamMiniDumpInit",
+    "Breakpad_SteamSetSteamID",
+    "Breakpad_SteamWriteMiniDumpSetComment",
+    "Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId",
+    "CreateInterface",
+    "Steam_BConnected",
+    "Steam_BGetCallback",
+    "Steam_BLoggedOn",
+    "Steam_BReleaseSteamPipe",
+    "Steam_ConnectToGlobalUser",
+    "Steam_CreateGlobalUser",
+    "Steam_CreateLocalUser",
+    "Steam_CreateSteamPipe",
+    "Steam_FreeLastCallback",
+    "Steam_GetAPICallResult",
+    "Steam_LogOff",
+    "Steam_LogOn",
+    "Steam_ReleaseThreadLocalMemory",
+    "Steam_ReleaseUser",
+    "Steam_RunCallbacks",
+};
+
+fn populateSyntheticPeImage(img: []u8, image_base: u64) void {
+    @memset(img, 0);
+
+    // 1. IMAGE_DOS_HEADER (0x00..0x40)
+    std.mem.writeInt(u16, img[0x00..0x02], pe.DOS_MAGIC, .little);
+    std.mem.writeInt(u32, img[0x3C..0x40], 0x80, .little);
+
+    // 2. IMAGE_NT_HEADERS64 (0x80..)
+    std.mem.writeInt(u32, img[0x80..0x84], pe.PE_SIGNATURE, .little);
+    const fh = pe.FileHeader{
+        .machine = pe.MACHINE_AMD64,
+        .number_of_sections = 2,
+        .time_date_stamp = 0x6540_0000,
+        .pointer_to_symbol_table = 0,
+        .number_of_symbols = 0,
+        .size_of_optional_header = 0xF0,
+        .characteristics = 0x2022, // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+    };
+    @memcpy(img[0x84 .. 0x84 + @sizeOf(pe.FileHeader)], std.mem.asBytes(&fh));
+
+    const opt_off: usize = 0x84 + @sizeOf(pe.FileHeader); // 0x98
+    std.mem.writeInt(u16, img[opt_off + 0 ..][0..2], pe.PE64_MAGIC, .little);
+    img[opt_off + 2] = 14; // MajorLinkerVersion
+    std.mem.writeInt(u32, img[opt_off + 4 ..][0..4], 0x1000, .little); // SizeOfCode
+    std.mem.writeInt(u32, img[opt_off + 8 ..][0..4], 0x1000, .little); // SizeOfInitializedData
+    std.mem.writeInt(u32, img[opt_off + 16 ..][0..4], 0x1F00, .little); // AddressOfEntryPoint
+    std.mem.writeInt(u32, img[opt_off + 20 ..][0..4], 0x1000, .little); // BaseOfCode
+    std.mem.writeInt(u64, img[opt_off + 24 ..][0..8], image_base, .little); // ImageBase
+    std.mem.writeInt(u32, img[opt_off + 32 ..][0..4], 0x1000, .little); // SectionAlignment
+    std.mem.writeInt(u32, img[opt_off + 36 ..][0..4], 0x0200, .little); // FileAlignment
+    std.mem.writeInt(u16, img[opt_off + 40 ..][0..2], 6, .little); // MajorOperatingSystemVersion
+    std.mem.writeInt(u16, img[opt_off + 48 ..][0..2], 6, .little); // MajorSubsystemVersion
+    std.mem.writeInt(u32, img[opt_off + 56 ..][0..4], @intCast(STEAMCLIENT64_IMAGE_SIZE), .little); // SizeOfImage
+    std.mem.writeInt(u32, img[opt_off + 60 ..][0..4], 0x0400, .little); // SizeOfHeaders
+    std.mem.writeInt(u16, img[opt_off + 68 ..][0..2], 2, .little); // Subsystem = WINDOWS_GUI
+    std.mem.writeInt(u16, img[opt_off + 70 ..][0..2], 0x0160, .little); // DllCharacteristics
+    std.mem.writeInt(u32, img[opt_off + 108 ..][0..4], 16, .little); // NumberOfRvaAndSizes
+    // DataDirectory[0] = EXPORT (.rdata at 0x2000)
+    std.mem.writeInt(u32, img[opt_off + 112 ..][0..4], 0x2000, .little);
+    std.mem.writeInt(u32, img[opt_off + 116 ..][0..4], 0x0800, .little);
+
+    // 3. Section Headers (0x188..)
+    const sec_off = opt_off + 0xF0;
+    const sec_text = pe.SectionHeader{
+        .name = .{ '.', 't', 'e', 'x', 't', 0, 0, 0 },
+        .virtual_size = 0x1000,
+        .virtual_address = 0x1000,
+        .size_of_raw_data = 0x1000,
+        .pointer_to_raw_data = 0x1000,
+        .pointer_to_relocations = 0,
+        .pointer_to_linenumbers = 0,
+        .number_of_relocations = 0,
+        .number_of_linenumbers = 0,
+        .characteristics = pe.SCN_MEM_READ | pe.SCN_MEM_EXECUTE | 0x00000020,
+    };
+    const sec_rdata = pe.SectionHeader{
+        .name = .{ '.', 'r', 'd', 'a', 't', 'a', 0, 0 },
+        .virtual_size = 0x1000,
+        .virtual_address = 0x2000,
+        .size_of_raw_data = 0x1000,
+        .pointer_to_raw_data = 0x2000,
+        .pointer_to_relocations = 0,
+        .pointer_to_linenumbers = 0,
+        .number_of_relocations = 0,
+        .number_of_linenumbers = 0,
+        .characteristics = pe.SCN_MEM_READ | 0x00000040,
+    };
+    @memcpy(img[sec_off .. sec_off + @sizeOf(pe.SectionHeader)], std.mem.asBytes(&sec_text));
+    @memcpy(img[sec_off + @sizeOf(pe.SectionHeader) .. sec_off + 2 * @sizeOf(pe.SectionHeader)], std.mem.asBytes(&sec_rdata));
+
+    // 4. .text (0x1000..0x2000): standard Win64 prologue tail-call stubs + DllMain
+    @memset(img[0x1000..0x2000], 0xCC);
+    if (builtin.cpu.arch == .x86_64) {
+        for (0..SORTED_EXPORT_NAMES.len) |i| {
+            const stub_off = 0x1000 + i * 32;
+            const tgt: u64 = @intCast(exportTargetAddr(i));
+            // sub rsp, 0x28; movabs rax, tgt; add rsp, 0x28; jmp rax
+            img[stub_off + 0] = 0x48;
+            img[stub_off + 1] = 0x83;
+            img[stub_off + 2] = 0xEC;
+            img[stub_off + 3] = 0x28;
+            img[stub_off + 4] = 0x48;
+            img[stub_off + 5] = 0xB8;
+            std.mem.writeInt(u64, img[stub_off + 6 ..][0..8], tgt, .little);
+            img[stub_off + 14] = 0x48;
+            img[stub_off + 15] = 0x83;
+            img[stub_off + 16] = 0xC4;
+            img[stub_off + 17] = 0x28;
+            img[stub_off + 18] = 0xFF;
+            img[stub_off + 19] = 0xE0;
+        }
+        // DllMain at 0x1F00: mov eax, 1; ret
+        img[0x1F00] = 0xB8;
+        std.mem.writeInt(u32, img[0x1F01..0x1F05], 1, .little);
+        img[0x1F05] = 0xC3;
+    }
+
+    // 5. .rdata (0x2000..0x3000): IMAGE_EXPORT_DIRECTORY
+    const count: u32 = @intCast(SORTED_EXPORT_NAMES.len);
+    const funcs_rva: u32 = 0x2040;
+    const names_rva: u32 = 0x2100;
+    const ords_rva: u32 = 0x2180;
+    const dll_name_rva: u32 = 0x2200;
+    const exp = pe.ExportDirectory{
+        .characteristics = 0,
+        .time_date_stamp = 0x6540_0000,
+        .major_version = 0,
+        .minor_version = 0,
+        .name_rva = dll_name_rva,
+        .ordinal_base = 1,
+        .number_of_functions = count,
+        .number_of_names = count,
+        .address_of_functions = funcs_rva,
+        .address_of_names = names_rva,
+        .address_of_name_ordinals = ords_rva,
+    };
+    @memcpy(img[0x2000 .. 0x2000 + @sizeOf(pe.ExportDirectory)], std.mem.asBytes(&exp));
+
+    const dll_str = "steamclient64.dll";
+    @memcpy(img[dll_name_rva .. dll_name_rva + dll_str.len], dll_str);
+    img[dll_name_rva + dll_str.len] = 0;
+
+    var str_cursor: usize = 0x2220;
+    for (SORTED_EXPORT_NAMES, 0..) |ename, i| {
+        const fn_rva: u32 = @intCast(0x1000 + i * 32);
+        std.mem.writeInt(u32, img[funcs_rva + i * 4 ..][0..4], fn_rva, .little);
+        std.mem.writeInt(u32, img[names_rva + i * 4 ..][0..4], @intCast(str_cursor), .little);
+        std.mem.writeInt(u16, img[ords_rva + i * 2 ..][0..2], @intCast(i), .little);
+        @memcpy(img[str_cursor .. str_cursor + ename.len], ename);
+        img[str_cursor + ename.len] = 0;
+        str_cursor += ename.len + 1;
+    }
+}
+
+fn writeWin64TailStub(dst: []u8, tgt: u64) void {
+    if (builtin.cpu.arch != .x86_64 or dst.len < 20) return;
+    dst[0] = 0x48;
+    dst[1] = 0x83;
+    dst[2] = 0xEC;
+    dst[3] = 0x28;
+    dst[4] = 0x48;
+    dst[5] = 0xB8;
+    std.mem.writeInt(u64, dst[6..14], tgt, .little);
+    dst[14] = 0x48;
+    dst[15] = 0x83;
+    dst[16] = 0xC4;
+    dst[17] = 0x28;
+    dst[18] = 0xFF;
+    dst[19] = 0xE0;
+}
+
+fn readPosixFileAlloc(alloc: std.mem.Allocator, posix_path: []const u8) ?[]u8 {
+    const z = alloc.dupeSentinel(u8, posix_path, 0) catch return null;
+    defer alloc.free(z);
+    const fd = open(z.ptr, O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = close(fd);
+    const end = lseek(fd, 0, 2);
+    if (end <= 0 or end > 128 * 1024 * 1024) return null;
+    _ = lseek(fd, 0, 0);
+    const sz: usize = @intCast(end);
+    const buf = alloc.alloc(u8, sz) catch return null;
+    var off: usize = 0;
+    while (off < sz) {
+        const n = read(fd, buf.ptr + off, sz - off);
+        if (n <= 0) {
+            alloc.free(buf);
+            return null;
+        }
+        off += @intCast(n);
+    }
+    return buf;
+}
+
+fn tryMapPrefixSteamClientPeLocked() bool {
+    const alloc = std.heap.c_allocator;
+    var raw_opt: ?[]u8 = null;
+    if (path_mod.win32ToPosixAlloc(alloc, "C:\\Program Files (x86)\\Steam\\steamclient64.dll", null)) |p| {
+        defer alloc.free(p);
+        raw_opt = readPosixFileAlloc(alloc, p);
+    } else |_| {}
+    if (raw_opt == null and g_so_path_len > "linux64/steamclient.so".len) {
+        const root = g_so_path_buf[0 .. g_so_path_len - "linux64/steamclient.so".len];
+        var cand: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&cand, "{s}legacycompat/steamclient64.dll", .{root})) |cp| {
+            raw_opt = readPosixFileAlloc(alloc, cp);
+        } else |_| {}
+    }
+    const raw = raw_opt orelse return false;
+    defer alloc.free(raw);
+
+    const info = pe.parsePeHeaders(raw) catch return false;
+    if (!info.is_64bit or info.machine != pe.MACHINE_AMD64 or info.size_of_image < 0x2000) return false;
+
+    const map_sz: usize = (info.size_of_image + 0xFFF) & ~@as(usize, 0xFFF);
+    const hint: usize = if (info.image_base >= 0x10000) @intCast(info.image_base) else STEAMCLIENT64_HMODULE;
+    var mapped = mmap(@ptrFromInt(hint), map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED or mapped == 0) {
+        mapped = mmap(@ptrFromInt(STEAMCLIENT64_HMODULE), map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    if (mapped == MAP_FAILED or mapped == 0) {
+        mapped = mmap(null, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED or mapped == 0) return false;
+    }
+
+    const img: []u8 = @as([*]u8, @ptrFromInt(mapped))[0..map_sz];
+    @memset(img, 0);
+    const hdr_copy = @min(@as(usize, info.size_of_headers), @min(raw.len, img.len));
+    @memcpy(img[0..hdr_copy], raw[0..hdr_copy]);
+
+    for (0..info.section_count) |i| {
+        const sec = pe.getSection(raw, &info, i) catch continue;
+        if (sec.size_of_raw_data == 0) continue;
+        const dst_off: usize = sec.virtual_address;
+        const src_off: usize = sec.pointer_to_raw_data;
+        if (src_off >= raw.len or dst_off >= img.len) continue;
+        const copy_len = @min(@as(usize, sec.size_of_raw_data), @min(raw.len - src_off, img.len - dst_off));
+        @memcpy(img[dst_off .. dst_off + copy_len], raw[src_off .. src_off + copy_len]);
+    }
+
+    _ = pe.applyBaseRelocations(img[0..info.size_of_image], &info, @intCast(mapped)) catch {};
+
+    for (SORTED_EXPORT_NAMES, 0..) |ename, idx| {
+        if (pe.resolveExport(img[0..info.size_of_image], &info, ename) catch null) |res| {
+            switch (res) {
+                .rva => |rva| {
+                    if (@as(usize, rva) + 20 <= info.size_of_image) {
+                        writeWin64TailStub(img[rva .. rva + 20], @intCast(exportTargetAddr(idx)));
+                        g_export_addrs[idx] = mapped + rva;
+                    }
+                },
+                .forwarder => {},
+            }
+        }
+    }
+
+    const hdr_pages = (@max(@as(usize, info.size_of_headers), 1) + 0xFFF) & ~@as(usize, 0xFFF);
+    _ = mprotect(@ptrFromInt(mapped), @min(hdr_pages, map_sz), PROT_READ);
+    for (0..info.section_count) |i| {
+        const sec = pe.getSection(raw, &info, i) catch continue;
+        const span = @max(sec.virtual_size, sec.size_of_raw_data);
+        if (span == 0) continue;
+        const page_start = (mapped + sec.virtual_address) & ~@as(usize, 0xFFF);
+        const page_end = @min(mapped + map_sz, (mapped + sec.virtual_address + span + 0xFFF) & ~@as(usize, 0xFFF));
+        if (page_end <= page_start) continue;
+        var prot: c_int = PROT_READ;
+        if ((sec.characteristics & pe.SCN_MEM_WRITE) != 0) prot |= PROT_WRITE;
+        if ((sec.characteristics & pe.SCN_MEM_EXECUTE) != 0) prot |= PROT_EXEC;
+        _ = mprotect(@ptrFromInt(page_start), page_end - page_start, prot);
+    }
+
+    g_hmodule_base = mapped;
+    g_hmodule_size = map_sz;
+    _ = os_thunks.g_vm_epoch.fetchAdd(1, .release);
+    if (traceEnabled()) {
+        std.debug.print("vodka-steam: mapped prefix steamclient64.dll image at 0x{x}..0x{x} (CreateInterface=0x{x})\n", .{
+            mapped,
+            mapped + map_sz,
+            g_export_addrs[4],
+        });
+    }
+    return true;
+}
+
+fn ensureSyntheticPeImageLocked() bool {
+    if (g_hmodule_base != 0) return true;
+    if (tryMapPrefixSteamClientPeLocked()) return true;
+    var mapped = mmap(@ptrFromInt(STEAMCLIENT64_HMODULE), STEAMCLIENT64_IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED or mapped == 0) {
+        mapped = mmap(null, STEAMCLIENT64_IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED or mapped == 0) return false;
+    }
+    const slice: []u8 = @as([*]u8, @ptrFromInt(mapped))[0..STEAMCLIENT64_IMAGE_SIZE];
+    populateSyntheticPeImage(slice, @intCast(mapped));
+    for (0..SORTED_EXPORT_NAMES.len) |i| {
+        if (builtin.cpu.arch == .x86_64) g_export_addrs[i] = mapped + 0x1000 + i * 32;
+    }
+    _ = mprotect(@ptrFromInt(mapped), 0x1000, PROT_READ);
+    _ = mprotect(@ptrFromInt(mapped + 0x1000), 0x1000, PROT_READ | PROT_EXEC);
+    _ = mprotect(@ptrFromInt(mapped + 0x2000), STEAMCLIENT64_IMAGE_SIZE - 0x2000, PROT_READ);
+    g_hmodule_base = mapped;
+    g_hmodule_size = STEAMCLIENT64_IMAGE_SIZE;
+    _ = os_thunks.g_vm_epoch.fetchAdd(1, .release);
+    return true;
+}
+
 /// Resolves an export by name from the synthetic `steamclient64.dll` module.
 pub fn resolveExport(name: []const u8) ?usize {
-    const map = .{
-        .{ "CreateInterface", @intFromPtr(&thunkCreateInterface) },
-        .{ "Steam_BGetCallback", @intFromPtr(&thunkSteamBGetCallback) },
-        .{ "Steam_FreeLastCallback", @intFromPtr(&thunkSteamFreeLastCallback) },
-        .{ "Steam_GetAPICallResult", @intFromPtr(&thunkSteamGetAPICallResult) },
-        .{ "Steam_ReleaseThreadLocalMemory", @intFromPtr(&thunkSteamReleaseTls) },
-        .{ "Steam_CreateSteamPipe", @intFromPtr(&thunkSteamCreatePipe) },
-        .{ "Steam_BReleaseSteamPipe", @intFromPtr(&thunkSteamReleasePipe) },
-        .{ "Steam_ConnectToGlobalUser", @intFromPtr(&thunkSteamConnectGlobalUser) },
-        .{ "Steam_CreateGlobalUser", @intFromPtr(&thunkSteamCreateGlobalUser) },
-        .{ "Steam_CreateLocalUser", @intFromPtr(&thunkSteamCreateLocalUser) },
-        .{ "Steam_ReleaseUser", @intFromPtr(&thunkSteamReleaseUser) },
-        .{ "Steam_BConnected", @intFromPtr(&thunkSteamBConnected) },
-        .{ "Steam_BLoggedOn", @intFromPtr(&thunkSteamBLoggedOn) },
-        .{ "Steam_LogOn", @intFromPtr(&thunkSteamLogOn) },
-        .{ "Steam_LogOff", @intFromPtr(&thunkSteamLogOff) },
-        .{ "Steam_RunCallbacks", @intFromPtr(&thunkSteamRunCallbacks) },
-        .{ "Breakpad_SteamMiniDumpInit", @intFromPtr(&thunkBreakpadNoop) },
-        .{ "Breakpad_SteamSetSteamID", @intFromPtr(&thunkBreakpadNoop) },
-        .{ "Breakpad_SteamWriteMiniDumpSetComment", @intFromPtr(&thunkBreakpadNoop) },
-        .{ "Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId", @intFromPtr(&thunkBreakpadNoop) },
-    };
-    inline for (map) |entry| {
-        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    for (SORTED_EXPORT_NAMES, 0..) |ename, i| {
+        if (std.mem.eql(u8, name, ename)) {
+            if (g_export_addrs[i] != 0) return g_export_addrs[i];
+            if (g_hmodule_base != 0 and builtin.cpu.arch == .x86_64) {
+                return g_hmodule_base + 0x1000 + i * 32;
+            }
+            return exportTargetAddr(i);
+        }
     }
     if (traceEnabled()) {
         std.debug.print("vodka-steam: unresolved steamclient64 export \"{s}\"\n", .{name});
     }
     return null;
+}
+
+/// Returns true if `addr` belongs to the `steamclient64.dll` PE image, thunks, or proxy objects.
+pub fn ownsAddress(addr: usize) bool {
+    if (addr == 0) return false;
+    if (containsImageAddress(addr)) return true;
+    if (addr == STEAMCLIENT64_HMODULE) return true;
+    for (0..SORTED_EXPORT_NAMES.len) |i| {
+        if (addr == exportTargetAddr(i)) return true;
+    }
+    const proxies_start = @intFromPtr(&g_proxies);
+    if (addr >= proxies_start and addr < proxies_start + @sizeOf(@TypeOf(g_proxies))) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,7 +1653,7 @@ test "steam_bridge x86_64 Win64-to-SysV standard and sret8 vtable trampolines" {
 }
 
 test "steam_bridge callback pack(4) to pack(8) repacking" {
-    // LobbyCreated_t (513): pack(4) 12 bytes -> pack(8) 16 bytes
+    // 1. LobbyCreated_t (513): pack(4) 12 bytes -> pack(8) 16 bytes
     var src12: [12]u8 = @splat(0);
     std.mem.writeInt(u32, src12[0..4], 1, .little);
     std.mem.writeInt(u64, src12[4..12], 0x1122_3344_5566_7788, .little);
@@ -1047,4 +1663,68 @@ test "steam_bridge callback pack(4) to pack(8) repacking" {
     try std.testing.expectEqual(@as(i32, 16), new_len);
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, dst16[0..4], .little));
     try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), std.mem.readInt(u64, dst16[8..16], .little));
+    try std.testing.expectEqual(@as(i32, 12), linuxCallbackSize(513, 16));
+
+    // 2. LobbyEnter_t (504 — Steam Invite Join): pack(4) 20 bytes -> pack(8) 24 bytes
+    var le_src: [20]u8 = @splat(0);
+    std.mem.writeInt(u64, le_src[0..8], 0x0186_0000_DEAD_BEEF, .little);
+    std.mem.writeInt(u32, le_src[8..12], 0xFF, .little);
+    le_src[12] = 0;
+    std.mem.writeInt(u32, le_src[16..20], 1, .little); // k_EChatRoomEnterResponseSuccess
+    var le_dst: [24]u8 = @splat(0xCC);
+    try std.testing.expect(repackLinuxToWin64Callback(504, &le_src, &le_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 24), new_len);
+    try std.testing.expectEqual(@as(u64, 0x0186_0000_DEAD_BEEF), std.mem.readInt(u64, le_dst[0..8], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, le_dst[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, le_dst[20..24], .little));
+    try std.testing.expectEqual(@as(i32, 20), linuxCallbackSize(504, 24));
+
+    // 3. LobbyChatUpdate_t (506): pack(4) 28 bytes -> pack(8) 32 bytes
+    var lcu_src: [28]u8 = @splat(0);
+    std.mem.writeInt(u64, lcu_src[0..8], 0x1001, .little);
+    std.mem.writeInt(u64, lcu_src[8..16], 0x2002, .little);
+    std.mem.writeInt(u64, lcu_src[16..24], 0x3003, .little);
+    std.mem.writeInt(u32, lcu_src[24..28], 1, .little); // Entered
+    var lcu_dst: [32]u8 = @splat(0xEE);
+    try std.testing.expect(repackLinuxToWin64Callback(506, &lcu_src, &lcu_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 32), new_len);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, lcu_dst[24..28], .little));
+    try std.testing.expectEqual(@as(i32, 28), linuxCallbackSize(506, 32));
+
+    // 4. LeaderboardScoreUploaded_t (1106): pack(4) 28 bytes -> pack(8) 32 bytes (mid-struct shift)
+    var lb_src: [28]u8 = @splat(0);
+    lb_src[0] = 1; // bSuccess
+    std.mem.writeInt(u64, lb_src[4..12], 0xABCD_EF01_2345_6789, .little);
+    std.mem.writeInt(i32, lb_src[12..16], 42, .little);
+    lb_src[16] = 1; // bScoreChanged
+    std.mem.writeInt(i32, lb_src[20..24], 7, .little);
+    std.mem.writeInt(i32, lb_src[24..28], 12, .little);
+    var lb_dst: [32]u8 = @splat(0x77);
+    try std.testing.expect(repackLinuxToWin64Callback(1106, &lb_src, &lb_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 32), new_len);
+    try std.testing.expectEqual(@as(u8, 1), lb_dst[0]);
+    try std.testing.expectEqual(@as(u64, 0xABCD_EF01_2345_6789), std.mem.readInt(u64, lb_dst[8..16], .little));
+    try std.testing.expectEqual(@as(i32, 42), std.mem.readInt(i32, lb_dst[16..20], .little));
+    try std.testing.expectEqual(@as(i32, 7), std.mem.readInt(i32, lb_dst[24..28], .little));
+    try std.testing.expectEqual(@as(i32, 12), std.mem.readInt(i32, lb_dst[28..32], .little));
+    try std.testing.expectEqual(@as(i32, 28), linuxCallbackSize(1106, 32));
+
+    // 5. SteamAPICallCompleted_t (703): rewrites LobbyEnter_t (504) claim ticket 20 -> 24 bytes
+    var api_src: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, api_src[0..8], 0x9999, .little);
+    std.mem.writeInt(i32, api_src[8..12], 504, .little);
+    std.mem.writeInt(u32, api_src[12..16], 20, .little);
+    var api_dst: [16]u8 = @splat(0);
+    try std.testing.expect(repackLinuxToWin64Callback(703, &api_src, &api_dst, &new_len));
+    try std.testing.expectEqual(@as(u32, 24), std.mem.readInt(u32, api_dst[12..16], .little));
+
+    // 6. P2PSessionConnectFail_t (1203) & LeaderboardFindResult_t (1104): 12 -> 16
+    var p2p_src: [12]u8 = @splat(0);
+    std.mem.writeInt(u64, p2p_src[0..8], 0x7656_1198_0000_0001, .little);
+    p2p_src[8] = 4;
+    var p2p_dst: [16]u8 = @splat(0xFF);
+    try std.testing.expect(repackLinuxToWin64Callback(1203, &p2p_src, &p2p_dst, &new_len));
+    try std.testing.expectEqual(@as(i32, 16), new_len);
+    try std.testing.expectEqual(@as(u8, 4), p2p_dst[8]);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, p2p_dst[12..16], .little));
 }

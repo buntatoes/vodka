@@ -16,7 +16,8 @@ Vodka uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture** t
                                      | composed over (per-game wins)
 +------------------------------------v------------------------------------+
 | Tier 2: Engine Modules (`vodka/src/ntdll/engines/`)                     |
-|   - Reusable bundles: `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig` |
+|   - Reusable bundles: `generic.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, |
+|     `sdl_love.zig`                                                      |
 |   - Resolved by `EngineKind` via `vodka/src/ntdll/engines/registry.zig` |
 |   - Declares `EngineProfile` (`kind`, `name`, `GameHooks`)              |
 +------------------------------------+------------------------------------+
@@ -34,9 +35,9 @@ Vodka uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture** t
 
 | Tier | Location | Responsibility |
 | :--- | :--- | :--- |
-| **Tier 1 — Universal Core** | `vodka/src/ntdll/` (`main.zig`, `loader.zig`, `gui_thunks.zig`, `user32/`, `host/`, etc.) | Standard Windows/NT/Win32/WSI behavior that benefits every application. Contains **zero** title-specific branches; calls into `game_fixes.zig` only at well-defined hook seams. |
-| **Tier 2 — Engine Modules** | `vodka/src/ntdll/engines/` (`registry.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig`) | Shared compatibility hooks scoped to a game engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.sdl_love`, `.source`, `.custom`, `.generic`). Automatically composed underneath any game profile targeting that engine. |
-| **Tier 3 — Isolated Per-Game Modules** | `vodka/src/ntdll/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current profiles include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g2379780_balatro.zig` (Balatro, SDL2/LOVE2D, `.in_progress`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
+| **Tier 1 — Universal Core** | `vodka/src/ntdll/` (`main.zig`, `loader.zig`, `gui_thunks.zig`, `user32/`, `host/`, etc.) | Standard Windows/NT/Win32/WSI behavior with concrete `CorePolicy` defaults that benefits every application. Contains **zero** title-specific branches; calls into `game_fixes.zig` only at well-defined hook seams. |
+| **Tier 2 — Engine Modules** | `vodka/src/ntdll/engines/` (`registry.zig`, `generic.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig`) | Shared compatibility `PolicyOverrides` and hooks scoped to a game engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.sdl_love`, `.source`, `.custom`, `.generic`; also selectable via `PISCO_ENGINE`). Automatically composed underneath any game profile targeting that engine. |
+| **Tier 3 — Isolated Per-Game Modules** | `vodka/src/ntdll/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, optional `PolicyOverrides` (`CorePolicy |> Engine.overrides |> Game.overrides`), and optional `GameHooks` function pointers. Current profiles include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g2379780_balatro.zig` (Balatro, SDL2/LOVE2D, `.playable`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
 
 ---
 
@@ -44,9 +45,9 @@ Vodka uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture** t
 
 At process startup, `vodka/src/ntdll/main.zig` calls `game_fixes.setActiveExecutable(path_or_name)`:
 
-1. **Executable & AppID Extraction**: Strips the directory prefix to obtain the executable basename and detects the active Steam AppID from the environment in priority order: `PISCO_APPID`, then `STEAM_COMPAT_APP_ID`, then `SteamAppId`.
-2. **Profile Resolution (`games/registry.zig`)**: `games.resolve(appid, exe_basename)` matches `all_profiles` by exact `appid` first, falling back to a case-insensitive match against each profile's `executables` list. Unmatched executables resolve to the empty default `GameProfile{}` (`.engine = .generic`, all hooks `null`).
-3. **Engine Resolution & Hook Composition (`game_fixes.zig`)**: `bindProfile(profile, exe_basename)` resolves the matching `EngineProfile` via `engines.resolve(profile.engine)`, composes the active hook table via `composeHooks(g_active_engine.hooks, profile.hooks)`, and invokes `on_process_init(exe_basename)` if bound.
+1. **Executable, AppID & Engine Extraction**: Strips the directory prefix to obtain the executable basename, detects the active Steam AppID from the environment in priority order (`PISCO_APPID`, then `STEAM_COMPAT_APP_ID`, then `SteamAppId`), and reads the optional `PISCO_ENGINE` slug exported by Pisco.
+2. **Profile Resolution (`games/registry.zig`)**: `games.resolve(appid, exe_basename)` matches `all_profiles` by exact `appid` first, falling back to a case-insensitive match against each profile's `executables` list. Unmatched executables inherit the Tier 2 engine profile indicated by `PISCO_ENGINE` when set (otherwise `.generic`), with all hooks `null`.
+3. **Layered Policy & Hook Composition (`game_fixes.zig`)**: `bindProfile(profile, exe_basename)` resolves the matching `EngineProfile` via `engines.resolve(profile.engine)`, computes `CorePolicy |> Engine.overrides |> Game.overrides`, composes the active hook table via `composeHooks(g_active_engine.hooks, profile.hooks)`, and invokes `on_process_init(exe_basename)` if bound.
 
 ---
 
@@ -69,13 +70,16 @@ pub const GameHooks = struct {
     on_window_message: ?*const fn (hwnd: usize, msg: u32, wparam: usize, lparam: isize) WindowMessageResult = null,
     /// Optional override for OS cursor visibility evaluation (`null` keeps core decision).
     on_cursor_visibility: ?*const fn (core_visible: bool) ?bool = null,
+    /// Optional override for OS pointer confinement / lock (`null` keeps policy decision).
+    on_pointer_confine: ?*const fn (info: *const PointerConfineInfo) ?bool = null,
 };
 ```
 
 Supporting types:
 - `WindowCreateInfo`: `{ class_name, title, ex_style, style, x, y, width, height, wndproc }`
 - `WindowMessageResult`: `{ handled: bool = false, result: isize = 0 }`
-- `GameFixFlags`: `{ conservative_affinity, prefer_windowed_fallback, display_backend: DisplayBackend, fullscreen_policy: FullscreenPolicy }`
+- `PointerConfineInfo`: `{ app_active, cursor_visible, clip_active, clip_width, clip_height, raw_mouse_registered, raw_mouse_nolegacy, active_warp_loop, core_decision }`
+- `CorePolicy` (alias `GameFixFlags`) & `PolicyOverrides` (`?T = null`, layered via `CorePolicy |> Engine.overrides |> Game.overrides`): `{ conservative_affinity, prefer_windowed_fallback, display_backend: DisplayBackend, fullscreen_policy: FullscreenPolicy, pointer_lock_policy: PointerLockPolicy }`
 
 ### Direct Core Wiring & Precedence
 
@@ -88,8 +92,9 @@ Every hook defaults to `null`. When a hook is `null`, dispatch reduces to a sing
 | `on_window_create` | `onWindowCreate` | `vodka/src/ntdll/gui_thunks.zig` (`createWindowInternal`) | Engine runs first, then per-game, so per-game mutations to `*WindowCreateInfo` have final authority. |
 | `on_window_message` | `onWindowMessage` | `vodka/src/ntdll/gui_thunks.zig` (`thunkDispatchMessageW`) | Per-game runs first (short-circuits if `handled == true`), then engine (short-circuits if `handled == true`), otherwise Core invokes `wndproc`. |
 | `on_cursor_visibility` | `onCursorVisibility` | `vodka/src/ntdll/gui_thunks.zig` (`isCursorVisible`) | Engine runs first (updating visibility if non-null), then per-game (updating visibility if non-null so per-game takes final precedence). |
+| `on_pointer_confine` | `onPointerConfine` | `vodka/src/ntdll/gui_thunks.zig` (pointer lock/confinement evaluation) | Per-game checked first (if non-null, wins immediately), then engine (if non-null), otherwise Core `pointer_lock_policy` decision (`info.core_decision`). |
 
-In addition, declarative `GameFixFlags` (`display_backend` and `fullscreen_policy`) are queried via `game_fixes.activeFlags()` in `vodka/src/ntdll/gui_thunks.zig`.
+In addition, declarative `CorePolicy` / `GameFixFlags` (`display_backend`, `fullscreen_policy`, and `pointer_lock_policy`) are queried via `game_fixes.activePolicy()` / `game_fixes.activeFlags()` in `vodka/src/ntdll/gui_thunks.zig`.
 
 ---
 
@@ -98,7 +103,7 @@ In addition, declarative `GameFixFlags` (`display_backend` and `fullscreen_polic
 - **Single Active Binding**: Only the resolved `GameProfile` and its corresponding `EngineProfile` are bound in process state (`g_active_profile`, `g_active_engine`, `g_active_hooks`). Unrelated titles' modules are never invoked.
 - **No Global Mutation Across Profiles**: Re-binding a profile replaces all active hooks cleanly; hooks from one game can never leak into another. This invariant is verified directly by the unit test in `vodka/src/ntdll/game_fixes.zig` (`zig build test`).
 - **Strict Per-DLL Symbol & Ordinal Domain Isolation (`dll_domain.zig`, `dll_dispatch.zig`, `loader.zig`)**: `loader.zig` resolves Windows API Sets (`api-ms-win-*`, `ext-ms-win-*`) via `dll_domain.mapApiSetDll`, classifies requested DLLs via `dll_domain.classifyDll` into explicit `DllDomain` boundaries (`.ntdll`, `.kernel_advapi_sys`, `.user_imm_uia`, `.gdi_dwm`, `.ole_com_shell`, `.crt`, `.winsock_net`, `.audio_mm`, `.xinput_hid`, `.opengl32`, `.vulkan`, `.dxgi_d3d`, or `.unknown`), and routes `resolveDllExport` / `resolveDllOrdinal` exclusively within the owning domain. Non-system and game-local PE DLLs (`.unknown`, e.g. `love.dll`, `SDL2.dll`, `UnityPlayer.dll`, `GameAssembly.dll`, `fmodstudio.dll`) resolve strictly against their own PE export tables and never bind to builtin Win32/NT/CRT thunks.
-- **Explicit `WindowLifecycle` & `PresentationMode` Separation (`user32/lifecycle.zig`, `user32/types.zig`, `user32/msg_queue.zig`)**:
+- **Explicit `WindowLifecycle`, Cursor & `PresentationMode` Separation (`user32/lifecycle.zig`, `user32/cursor.zig`, `user32/types.zig`, `user32/msg_queue.zig`)**:
   - `WindowLifecycle` tracks `empty -> created -> shown -> surface_bound -> presented -> hidden -> destroyed` alongside `WindowRole` (`.message_only`, `.helper_probe`, `.interactive`). `isInteractivePrimary()` remains true across `ShowWindow(SW_HIDE) -> DestroyWindow` on a presented primary window so process shutdown wakes worker threads blocked in per-thread 256-slot futex message queues (`user32/msg_queue.zig`), while `HWND_MESSAGE` windows, tiny probe windows (`< 64x64`), and hidden helper windows never trigger premature shutdown.
   - `PresentationMode` separates `.swapchain_scaled` (DXGI/Vulkan via Bitters — preserves logical client rects and proportionally scales pointer coordinates) from `.opengl_drawable` (WGL/GLX — syncs real X11/XWayland pixel geometry via synchronous `WM_WINDOWPOSCHANGED` + `WM_SIZE` and 1:1 pointer coordinates).
 - **Single Source of Truth & Neutral Thunk Modules (`contracts_test.zig`)**: Every Win32/NT/CRT/WGL/GDI/input thunk lives in its canonical neutral subsystem module (`win32_base_thunks.zig`, `win32_user_io_thunks.zig`, `ucrt_sys_thunks.zig`, `msvcp_win32_thunks.zig`, `win32_legacy_crt_thunks.zig`, `win32_deep_thunks.zig`, `crt_win32_thunks.zig`, `dxgi_crt_thunks.zig`, `gui_thunks.zig`, `gl_thunks.zig`, `net_input_thunks.zig`, `os_thunks.zig`, etc.) with zero shadowed duplicates. `vodka/src/ntdll/contracts_test.zig` locks down Win32/NT call-sequence replay (`ShowWindow(SW_HIDE) -> DestroyWindow` exit, `.opengl_drawable` vs `.swapchain_scaled` isolation, generic `C:\users\steamuser\` AppData resolution, LuaJIT `%.14g` formatting) and frozen game profile flags.
@@ -146,7 +151,7 @@ pub const profile = types.GameProfile{
     .engine = .ue4,
     .status = .in_progress,
     .executables = &.{"ExampleGame-Win64-Shipping.exe"},
-    .flags = .{
+    .overrides = .{
         .display_backend = .auto,
         .fullscreen_policy = .auto,
     },

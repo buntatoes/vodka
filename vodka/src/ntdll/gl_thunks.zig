@@ -25,6 +25,7 @@ fn glTraceEnabled() bool {
     return v[0] != 0 and v[0] != '0';
 }
 
+// Hand-assembled Win64-to-SysV ABI trampolines: because shuffling RCX/RDX/R8/R9 and XMM0..XMM3 across OpenGL entrypoints by hand is how you earn permanent liver damage and spiritual enlightenment.
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
@@ -405,7 +406,7 @@ fn ensureGlxLoaded() bool {
     g_glx.fn_get_fbconfig_attrib = loadSym(GlxGetFBConfigAttribFn, gl_h, "glXGetFBConfigAttrib");
     g_glx.fn_create_new_context = loadSym(GlxCreateNewContextFn, gl_h, "glXCreateNewContext");
     g_glx.fn_destroy_context = loadSym(GlxDestroyContextFn, gl_h, "glXDestroyContext");
-    g_glx.fn_make_current = loadSym(GlxMakeCurrentFn, gl_h, "glXMakeCurrent");
+    g_glx.fn_make_current = loadInterposableSym(GlxMakeCurrentFn, gl_h, "glXMakeCurrent");
     g_glx.fn_swap_buffers = loadInterposableSym(GlxSwapBuffersFn, gl_h, "glXSwapBuffers");
     g_glx.fn_default_screen = loadSym(XDefaultScreenFn, g_glx.x11_lib, "XDefaultScreen");
     g_glx.fn_xfree = loadSym(XFreeFn, g_glx.x11_lib, "XFree");
@@ -1125,7 +1126,11 @@ fn createWglContextInternal(hdc: usize, share_hglrc: usize, attrib_list: ?[*]con
                 .x11_window = xh.window,
                 .hwnd = hdc,
             };
-            if (glTraceEnabled()) std.debug.print("vodka-gl: createWglContext OK hglrc=0x{x} hdc=0x{x} win=0x{x} fb={*}\n", .{ h, hdc, xh.window, fb });
+            const Once = struct { var logged: bool = false; };
+            if (!Once.logged or glTraceEnabled()) {
+                std.debug.print("vodka-gl: createWglContext OK hglrc=0x{x} hdc=0x{x} win=0x{x} fb={*}\n", .{ h, hdc, xh.window, fb });
+            }
+            Once.logged = true;
             return h;
         }
     }
@@ -1185,11 +1190,16 @@ pub fn thunkSwapBuffers(hdc: usize) callconv(win64_cc) i32 {
     }
     if (g_glx.available) {
         if (g_glx.fn_swap_buffers) |sb| {
-            const S = struct { var n: u32 = 0; };
+            const S = struct {
+                var n: u32 = 0;
+                var sized_logged: bool = false;
+            };
             S.n +%= 1;
             if (gui_thunks.getWindowX11Handles(hdc)) |xh| {
-                if (glTraceEnabled() and (S.n <= 5 or (S.n % 120) == 0)) {
+                const verbose = glTraceEnabled() and (S.n <= 5 or (S.n % 120) == 0);
+                if (verbose or !S.sized_logged) {
                     std.debug.print("vodka-gl: SwapBuffers #{d} hdc=0x{x} win=0x{x} ({d}x{d})\n", .{ S.n, hdc, xh.window, xh.width, xh.height });
+                    S.sized_logged = true;
                 }
                 sb(xh.display, xh.window);
             } else if (findWglContext(tls_cur_hglrc)) |ctx| {

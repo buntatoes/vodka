@@ -1,0 +1,709 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Wayland surface and XDG toplevel window manager with native fractional scaling
+# (wp_fractional_scale_v1 + wp_viewporter) and HWND -> surface tracking.
+
+import "wire"
+import "protocol"
+import "display"
+import "shm"
+
+const wm_dpichanged: U32 = 0x02E0
+const max_surface_outputs: Usize = 16
+const win_frac_scale_denom: U32 = 120
+const win_base_dpi: U32 = 96
+
+const win_compositor_op_create_surface: U16 = 0
+const win_xdg_wm_base_op_get_xdg_surface: U16 = 2
+const win_xdg_surface_op_destroy: U16 = 0
+const win_xdg_surface_op_get_toplevel: U16 = 1
+const win_xdg_surface_op_ack_configure: U16 = 4
+const win_xdg_toplevel_op_destroy: U16 = 0
+const win_xdg_toplevel_op_set_title: U16 = 2
+const win_xdg_toplevel_op_set_app_id: U16 = 3
+
+const surface_state_maximized: U32 = 0x01
+const surface_state_resizing: U32 = 0x02
+const surface_state_tiled: U32 = 0x04
+const surface_state_fullscreen: U32 = 0x08
+
+@[repr(U8)]
+enum SurfaceRole
+  none = 0
+  toplevel = 1
+  subsurface = 2
+end
+
+@[repr(U8)]
+enum DpiAwareness
+  unaware = 0
+  system_aware = 1
+  per_monitor_v2 = 2
+end
+
+struct DpiChangedEvent
+  hwnd: Usize
+  old_dpi: U32
+  new_dpi: U32
+  old_scale_120: U32
+  new_scale_120: U32
+  suggested_rect: WlRect
+  logical_rect: WlRect
+  physical_width: U32
+  physical_height: U32
+end
+
+@[nogc]
+def dpi_changed_wparam(ev: DpiChangedEvent) -> Usize
+  d = (ev.new_dpi & 0xFFFF).to_usize
+  d | (d << 16)
+end
+
+struct WindowSurface
+  hwnd: Usize
+  role: SurfaceRole
+  state_flags: U32
+  dpi_awareness: DpiAwareness
+
+  wl_surface_id: U32
+  xdg_surface_id: U32
+  xdg_toplevel_id: U32
+  wp_viewport_id: U32
+  wp_fractional_scale_id: U32
+
+  window_rect: WlRect
+  client_rect: WlRect
+  scale_120: U32
+  dpi: U32
+  has_preferred_fractional_scale: Bool
+  use_integer_scale_fallback: Bool
+  last_buffer_scale: I32
+  needs_viewport_update: Bool
+
+  entered_outputs: StaticArray[U32, 16]
+  entered_output_count: Usize
+  has_pending_dpi_change: Bool
+  pending_dpi_change: DpiChangedEvent
+
+  pending_configure_serial: U32
+  configured: Bool
+  has_buffer: Bool
+  buffer: ShmBuffer
+end
+
+@[nogc]
+def window_surface_init(hwnd: Usize, rect: WlRect) -> WindowSurface
+  w = WindowSurface.zero()
+  w.hwnd = hwnd
+  w.role = SurfaceRole.none
+  w.dpi_awareness = DpiAwareness.per_monitor_v2
+  w.window_rect = rect
+  w.client_rect = rect
+  w.scale_120 = win_frac_scale_denom
+  w.dpi = win_base_dpi
+  w.last_buffer_scale = 1
+  w.buffer = shm_buffer_empty()
+  w
+end
+
+@[nogc]
+def window_surface_integer_buffer_scale(win: Ptr[WindowSurface]) -> U32
+  if win.dpi_awareness == DpiAwareness.unaware
+    return 1
+  end
+  s = win.scale_120
+  if s == 0
+    s = win_frac_scale_denom
+  end
+  res = (s + win_frac_scale_denom - 1) / win_frac_scale_denom
+  if res < 1
+    return 1
+  end
+  res
+end
+
+@[nogc]
+def window_surface_effective_backing_scale_120(win: Ptr[WindowSurface]) -> U32
+  if win.dpi_awareness == DpiAwareness.unaware
+    return win_frac_scale_denom
+  end
+  if win.use_integer_scale_fallback
+    return window_surface_integer_buffer_scale(win) * win_frac_scale_denom
+  end
+  if win.scale_120 == 0
+    return win_frac_scale_denom
+  end
+  win.scale_120
+end
+
+@[nogc]
+def window_surface_effective_dpi(win: Ptr[WindowSurface]) -> U32
+  scale_120_to_dpi(win.scale_120)
+end
+
+@[nogc]
+def window_surface_physical_width(win: Ptr[WindowSurface]) -> U32
+  w = win.window_rect.width
+  if w <= 0
+    w = 1
+  end
+  logical_size_to_physical_ceil(w, window_surface_effective_backing_scale_120(win))
+end
+
+@[nogc]
+def window_surface_physical_height(win: Ptr[WindowSurface]) -> U32
+  h = win.window_rect.height
+  if h <= 0
+    h = 1
+  end
+  logical_size_to_physical_ceil(h, window_surface_effective_backing_scale_120(win))
+end
+
+@[nogc]
+def window_surface_set_logical_size(win: Ptr[WindowSurface], width: I32, height: I32) -> Void
+  w = width
+  if w < 1
+    w = 1
+  end
+  h = height
+  if h < 1
+    h = 1
+  end
+  if win.window_rect.width != w or win.window_rect.height != h
+    win.window_rect.width = w
+    win.window_rect.height = h
+    win.client_rect.width = w
+    win.client_rect.height = h
+    win.needs_viewport_update = true
+  end
+end
+
+@[nogc]
+def window_surface_ensure_buffer(win: Ptr[WindowSurface]) -> Ptr[ShmBuffer]?
+  pw = window_surface_physical_width(win)
+  ph = window_surface_physical_height(win)
+  if win.has_buffer
+    if win.buffer.width == pw and win.buffer.height == ph
+      return &win.buffer
+    end
+    shm_buffer_deinit(&win.buffer)
+    win.has_buffer = false
+  end
+  if !shm_buffer_create(pw, ph, &win.buffer)
+    return nil
+  end
+  win.has_buffer = true
+  &win.buffer
+end
+
+@[nogc]
+def window_surface_apply_scale_transition(
+  win: Ptr[WindowSurface],
+  new_scale_120: U32,
+  out_ev: Ptr[DpiChangedEvent]?
+) -> Bool
+  if new_scale_120 == 0
+    return false
+  end
+  old_scale = win.scale_120
+  if old_scale == 0
+    old_scale = win_frac_scale_denom
+  end
+  old_dpi = scale_120_to_dpi(old_scale)
+  new_dpi = scale_120_to_dpi(new_scale_120)
+
+  win.scale_120 = new_scale_120
+  win.dpi = new_dpi
+  win.needs_viewport_update = true
+
+  if old_scale == new_scale_120 and old_dpi == new_dpi
+    return false
+  end
+
+  new_pw = window_surface_physical_width(win)
+  new_ph = window_surface_physical_height(win)
+  ev = DpiChangedEvent.new(
+    win.hwnd,
+    old_dpi,
+    new_dpi,
+    old_scale,
+    new_scale_120,
+    WlRect.new(win.window_rect.x, win.window_rect.y, new_pw.to_i32, new_ph.to_i32),
+    win.window_rect,
+    new_pw,
+    new_ph
+  )
+  win.pending_dpi_change = ev
+  win.has_pending_dpi_change = true
+  if out_ev != nil
+    dst: Ptr[DpiChangedEvent] = out_ev
+    dst.* = ev
+  end
+  true
+end
+
+@[nogc]
+def window_surface_on_preferred_scale(
+  win: Ptr[WindowSurface],
+  scale_120: U32,
+  out_ev: Ptr[DpiChangedEvent]?
+) -> Bool
+  if scale_120 == 0
+    return false
+  end
+  win.has_preferred_fractional_scale = true
+  window_surface_apply_scale_transition(win, scale_120, out_ev)
+end
+
+@[nogc]
+def window_surface_recompute_scale_from_entered_outputs(
+  win: Ptr[WindowSurface],
+  outputs: Ptr[OutputState]?,
+  output_count: Usize,
+  out_ev: Ptr[DpiChangedEvent]?
+) -> Bool
+  if win.entered_output_count == 0 or outputs == nil or output_count == 0
+    return false
+  end
+  outs: Ptr[OutputState] = outputs
+  max_scale: U32 = 0
+  i: Usize = 0
+  while i < win.entered_output_count
+    oid = win.entered_outputs[i]
+    j: Usize = 0
+    while j < output_count
+      if outs[j].wl_output_id == oid or (outs[j].wl_output_id == 0 and outs[j].global_id == oid)
+        s = output_effective_scale_120(&outs[j])
+        if s > max_scale
+          max_scale = s
+        end
+      end
+      j += 1
+    end
+    i += 1
+  end
+  if max_scale == 0
+    return false
+  end
+  window_surface_apply_scale_transition(win, max_scale, out_ev)
+end
+
+@[nogc]
+def window_surface_on_output_enter(
+  win: Ptr[WindowSurface],
+  wl_output_id: U32,
+  outputs: Ptr[OutputState]?,
+  output_count: Usize,
+  out_ev: Ptr[DpiChangedEvent]?
+) -> Bool
+  if wl_output_id == 0
+    return false
+  end
+  present = false
+  i: Usize = 0
+  while i < win.entered_output_count
+    if win.entered_outputs[i] == wl_output_id
+      present = true
+      break
+    end
+    i += 1
+  end
+  if !present and win.entered_output_count < max_surface_outputs
+    win.entered_outputs[win.entered_output_count] = wl_output_id
+    win.entered_output_count = win.entered_output_count + 1
+  end
+  if win.has_preferred_fractional_scale and win.wp_fractional_scale_id != 0
+    return false
+  end
+  window_surface_recompute_scale_from_entered_outputs(win, outputs, output_count, out_ev)
+end
+
+@[nogc]
+def window_surface_on_output_leave(
+  win: Ptr[WindowSurface],
+  wl_output_id: U32,
+  outputs: Ptr[OutputState]?,
+  output_count: Usize,
+  out_ev: Ptr[DpiChangedEvent]?
+) -> Bool
+  i: Usize = 0
+  while i < win.entered_output_count
+    if win.entered_outputs[i] == wl_output_id
+      win.entered_output_count = win.entered_output_count - 1
+      win.entered_outputs[i] = win.entered_outputs[win.entered_output_count]
+      win.entered_outputs[win.entered_output_count] = 0
+      break
+    end
+    i += 1
+  end
+  if win.has_preferred_fractional_scale and win.wp_fractional_scale_id != 0
+    return false
+  end
+  window_surface_recompute_scale_from_entered_outputs(win, outputs, output_count, out_ev)
+end
+
+@[nogc]
+def window_surface_take_pending_dpi_change(win: Ptr[WindowSurface], out_ev: Ptr[DpiChangedEvent]) -> Bool
+  if !win.has_pending_dpi_change
+    return false
+  end
+  out_ev.* = win.pending_dpi_change
+  win.has_pending_dpi_change = false
+  true
+end
+
+@[nogc]
+def window_surface_encode_create_toplevel_bytes(
+  win: Ptr[WindowSurface],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  title_ptr: Ptr[U8]?,
+  title_len: Usize,
+  app_id_ptr: Ptr[U8]?,
+  app_id_len: Usize
+) -> Bool
+  if state.compositor_id == 0 or state.xdg_wm_base_id == 0
+    return false
+  end
+
+  win.wl_surface_id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, state.compositor_id, win_compositor_op_create_surface, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, win.wl_surface_id) or !msg_builder_finish(b, start)
+    return false
+  end
+
+  win.xdg_surface_id = client_state_alloc_id(state)
+  if !msg_builder_begin(b, state.xdg_wm_base_id, win_xdg_wm_base_op_get_xdg_surface, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, win.xdg_surface_id) or !msg_builder_put_u32(b, win.wl_surface_id) or !msg_builder_finish(b, start)
+    return false
+  end
+
+  win.xdg_toplevel_id = client_state_alloc_id(state)
+  if !msg_builder_begin(b, win.xdg_surface_id, win_xdg_surface_op_get_toplevel, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, win.xdg_toplevel_id) or !msg_builder_finish(b, start)
+    return false
+  end
+
+  if title_len > 0
+    if !msg_builder_begin(b, win.xdg_toplevel_id, win_xdg_toplevel_op_set_title, &start)
+      return false
+    end
+    if !msg_builder_put_string_bytes(b, title_ptr, title_len) or !msg_builder_finish(b, start)
+      return false
+    end
+  end
+
+  if app_id_len > 0
+    if !msg_builder_begin(b, win.xdg_toplevel_id, win_xdg_toplevel_op_set_app_id, &start)
+      return false
+    end
+    if !msg_builder_put_string_bytes(b, app_id_ptr, app_id_len) or !msg_builder_finish(b, start)
+      return false
+    end
+  end
+
+  if state.fractional_scale_mgr_id != 0
+    win.wp_fractional_scale_id = client_state_alloc_id(state)
+    if !encode_get_fractional_scale(b, state.fractional_scale_mgr_id, win.wp_fractional_scale_id, win.wl_surface_id)
+      return false
+    end
+  end
+
+  if state.viewporter_id != 0
+    win.wp_viewport_id = client_state_alloc_id(state)
+    if !encode_get_viewport(b, state.viewporter_id, win.wp_viewport_id, win.wl_surface_id)
+      return false
+    end
+    win.use_integer_scale_fallback = false
+  else
+    win.use_integer_scale_fallback = true
+  end
+
+  if !encode_surface_commit(b, win.wl_surface_id)
+    return false
+  end
+  win.role = SurfaceRole.toplevel
+  win.needs_viewport_update = true
+  true
+end
+
+@[nogc]
+def window_surface_encode_create_toplevel(
+  win: Ptr[WindowSurface],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  title: String,
+  app_id: String
+) -> Bool
+  window_surface_encode_create_toplevel_bytes(win, state, b, title.cstr, title.len, app_id.cstr, app_id.len)
+end
+
+@[nogc]
+def window_surface_encode_apply_scale_and_viewport(win: Ptr[WindowSurface], b: Ptr[MessageBuilder]) -> Bool
+  if win.wl_surface_id == 0
+    return true
+  end
+  if win.wp_viewport_id != 0
+    if !encode_surface_set_buffer_scale(b, win.wl_surface_id, 1)
+      return false
+    end
+    win.last_buffer_scale = 1
+    if win.window_rect.width > 0 and win.window_rect.height > 0
+      if !encode_viewport_set_destination(b, win.wp_viewport_id, win.window_rect.width, win.window_rect.height)
+        return false
+      end
+    end
+  else
+    int_scale = window_surface_integer_buffer_scale(win).to_i32
+    if !encode_surface_set_buffer_scale(b, win.wl_surface_id, int_scale)
+      return false
+    end
+    win.last_buffer_scale = int_scale
+  end
+  win.needs_viewport_update = false
+  true
+end
+
+@[nogc]
+def window_surface_encode_ack_and_viewport(win: Ptr[WindowSurface], b: Ptr[MessageBuilder], serial: U32) -> Bool
+  win.pending_configure_serial = serial
+  win.configured = true
+  if win.xdg_surface_id != 0
+    start: Usize = 0
+    if !msg_builder_begin(b, win.xdg_surface_id, win_xdg_surface_op_ack_configure, &start)
+      return false
+    end
+    if !msg_builder_put_u32(b, serial) or !msg_builder_finish(b, start)
+      return false
+    end
+  end
+  window_surface_encode_apply_scale_and_viewport(win, b)
+end
+
+@[nogc]
+def window_surface_encode_destroy(win: Ptr[WindowSurface], b: Ptr[MessageBuilder]) -> Bool
+  if win.wp_viewport_id != 0
+    if !encode_viewport_destroy(b, win.wp_viewport_id)
+      return false
+    end
+    win.wp_viewport_id = 0
+  end
+  if win.wp_fractional_scale_id != 0
+    if !encode_fractional_scale_destroy(b, win.wp_fractional_scale_id)
+      return false
+    end
+    win.wp_fractional_scale_id = 0
+  end
+  if win.xdg_toplevel_id != 0
+    start: Usize = 0
+    if !msg_builder_begin(b, win.xdg_toplevel_id, win_xdg_toplevel_op_destroy, &start) or !msg_builder_finish(b, start)
+      return false
+    end
+    win.xdg_toplevel_id = 0
+  end
+  if win.xdg_surface_id != 0
+    start2: Usize = 0
+    if !msg_builder_begin(b, win.xdg_surface_id, win_xdg_surface_op_destroy, &start2) or !msg_builder_finish(b, start2)
+      return false
+    end
+    win.xdg_surface_id = 0
+  end
+  if win.wl_surface_id != 0
+    if !encode_surface_destroy(b, win.wl_surface_id)
+      return false
+    end
+    win.wl_surface_id = 0
+  end
+  win.role = SurfaceRole.none
+  true
+end
+
+@[nogc]
+def window_surface_deinit(win: Ptr[WindowSurface]) -> Void
+  if win.has_buffer
+    shm_buffer_deinit(&win.buffer)
+    win.has_buffer = false
+  end
+end
+
+struct WindowTableEntry
+  hwnd: Usize
+  surf: Ptr[WindowSurface]
+end
+
+struct WindowTable
+  entries: Ptr[WindowTableEntry]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def window_table_init() -> WindowTable
+  WindowTable.new(nil, 0, 0)
+end
+
+@[nogc]
+def window_table_deinit(tbl: Ptr[WindowTable]) -> Void
+  e_opt = tbl.entries
+  if e_opt != nil
+    arr: Ptr[WindowTableEntry] = e_opt
+    i: Usize = 0
+    while i < tbl.len
+      window_surface_deinit(arr[i].surf)
+      wl_mem_free(bitcast[Ptr[U8]?](arr[i].surf))
+      i += 1
+    end
+    wl_mem_free(bitcast[Ptr[U8]?](arr))
+  end
+  tbl.entries = nil
+  tbl.len = 0
+  tbl.cap = 0
+end
+
+@[nogc]
+def window_table_get(tbl: Ptr[WindowTable], hwnd: Usize) -> Ptr[WindowSurface]?
+  e_opt = tbl.entries
+  if e_opt == nil
+    return nil
+  end
+  arr: Ptr[WindowTableEntry] = e_opt
+  i: Usize = 0
+  while i < tbl.len
+    if arr[i].hwnd == hwnd
+      return arr[i].surf
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def window_table_get_or_create(tbl: Ptr[WindowTable], hwnd: Usize, rect: WlRect) -> Ptr[WindowSurface]?
+  existing = window_table_get(tbl, hwnd)
+  if existing != nil
+    return existing
+  end
+  if tbl.len >= tbl.cap
+    new_cap: Usize = 16
+    if tbl.cap > 0
+      new_cap = tbl.cap * 2
+    end
+    raw = wl_mem_realloc(bitcast[Ptr[U8]?](tbl.entries), new_cap * sizeof[WindowTableEntry]())
+    if raw == nil
+      return nil
+    end
+    tbl.entries = bitcast[Ptr[WindowTableEntry]?](raw)
+    tbl.cap = new_cap
+  end
+  surf_raw = wl_mem_calloc(1, sizeof[WindowSurface]())
+  if surf_raw == nil
+    return nil
+  end
+  surf = bitcast[Ptr[WindowSurface]](surf_raw)
+  surf.* = window_surface_init(hwnd, rect)
+  e_opt = tbl.entries
+  if e_opt == nil
+    return nil
+  end
+  arr: Ptr[WindowTableEntry] = e_opt
+  arr[tbl.len] = WindowTableEntry.new(hwnd, surf)
+  tbl.len = tbl.len + 1
+  surf
+end
+
+@[nogc]
+def window_table_find_by_surface_id(tbl: Ptr[WindowTable], wl_surface_id: U32) -> Ptr[WindowSurface]?
+  if wl_surface_id == 0 or tbl.entries == nil
+    return nil
+  end
+  e_opt = tbl.entries
+  if e_opt == nil
+    return nil
+  end
+  arr: Ptr[WindowTableEntry] = e_opt
+  i: Usize = 0
+  while i < tbl.len
+    if arr[i].surf.wl_surface_id == wl_surface_id
+      return arr[i].surf
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def window_table_find_by_fractional_scale_id(tbl: Ptr[WindowTable], scale_id: U32) -> Ptr[WindowSurface]?
+  if scale_id == 0 or tbl.entries == nil
+    return nil
+  end
+  e_opt = tbl.entries
+  if e_opt == nil
+    return nil
+  end
+  arr: Ptr[WindowTableEntry] = e_opt
+  i: Usize = 0
+  while i < tbl.len
+    if arr[i].surf.wp_fractional_scale_id == scale_id
+      return arr[i].surf
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def window_table_find_by_xdg_surface_id(tbl: Ptr[WindowTable], xdg_surface_id: U32) -> Ptr[WindowSurface]?
+  if xdg_surface_id == 0 or tbl.entries == nil
+    return nil
+  end
+  e_opt = tbl.entries
+  if e_opt == nil
+    return nil
+  end
+  arr: Ptr[WindowTableEntry] = e_opt
+  i: Usize = 0
+  while i < tbl.len
+    if arr[i].surf.xdg_surface_id == xdg_surface_id
+      return arr[i].surf
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def window_table_destroy(tbl: Ptr[WindowTable], hwnd: Usize) -> Bool
+  e_opt = tbl.entries
+  if e_opt == nil
+    return false
+  end
+  arr: Ptr[WindowTableEntry] = e_opt
+  i: Usize = 0
+  while i < tbl.len
+    if arr[i].hwnd == hwnd
+      window_surface_deinit(arr[i].surf)
+      wl_mem_free(bitcast[Ptr[U8]?](arr[i].surf))
+      last = tbl.len - 1
+      if i != last
+        arr[i] = arr[last]
+      end
+      tbl.len = last
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def window_table_count(tbl: Ptr[WindowTable]) -> Usize
+  tbl.len
+end

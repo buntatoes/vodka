@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding Native H XAudio2 DSP, PCM sample decoding, state-variable filter,
+# channel matrix mixer, master output clamping, and WASAPI pacing core.
+# Compiled directly to Windows COFF objects (x86_64, i386, aarch64) via hlc.
+
+const wave_format_pcm: U16 = 1
+const wave_format_ieee_float: U16 = 3
+const wave_format_extensible: U16 = 0xFFFE
+
+@[repr(C)]
+struct SvfState
+  ic1eq: F32
+  ic2eq: F32
+end
+
+@[nogc]
+def clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+# Portable zero-libm IEEE-754 f32 square root (Newton-Raphson over positive inputs).
+@[nogc]
+def fast_sqrt_f32(x: F32) -> F32
+  if x <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  # Initial bit-level guess + 4 Newton-Raphson iterations -> full 24-bit f32 precision.
+  bits: U32 = bitcast[U32](x)
+  guess_bits: U32 = (bits >> 1) + 0x1FC00000
+  y: F32 = bitcast[F32](guess_bits)
+  half: F32 = 0.5.to_f32
+  y = half * (y + x / y)
+  y = half * (y + x / y)
+  y = half * (y + x / y)
+  y = half * (y + x / y)
+  y
+end
+
+# Returns true when the WASAPI render buffer has room for at least `quantum_frames`.
+@[nogc]
+def xaudio_wasapi_can_submit(buf_frames: U32, padding: U32, quantum_frames: U32) -> Bool
+  if buf_frames <= padding
+    return false
+  end
+  (buf_frames - padding) >= quantum_frames
+end
+
+# Computes the 10ms XAudio2 mixing quantum clamped to [128, max_frames].
+@[nogc]
+def xaudio_quantum_frames(sample_rate: U32, max_frames: U32) -> U32
+  q: U32 = sample_rate / 100
+  if q < 128
+    q = 128
+  end
+  if q > max_frames
+    q = max_frames
+  end
+  q
+end
+
+# Clamps master f32 output buffer to [-1.0, 1.0] and zeroes NaN/Inf values.
+@[nogc]
+def xaudio_clamp_master_f32(buf: Ptr[F32], total_samples: Usize) -> Void
+  i: Usize = 0
+  while i < total_samples
+    s: F32 = buf[i]
+    bits: U32 = bitcast[U32](s)
+    exp: U32 = (bits >> 23) & 0xFF
+    if exp == 0xFF
+      buf[i] = 0.0.to_f32
+    else
+      buf[i] = clamp_f32(s, (-1.0).to_f32, 1.0.to_f32)
+    end
+    i = i + 1
+  end
+end
+
+# Decodes one interleaved PCM/IEEE-float sample into normalized [-1.0, 1.0] f32.
+@[nogc]
+def xaudio_decode_pcm_sample(
+  data: Ptr[U8],
+  frame_idx: Usize,
+  ch: Usize,
+  channels: Usize,
+  format_tag: U16,
+  bits_per_sample: U16
+) -> F32
+  sample_idx: Usize = frame_idx * channels + ch
+  if format_tag == wave_format_ieee_float and bits_per_sample == 32
+    off: Usize = sample_idx * 4
+    bits: U32 = data[off].to_u32 | (data[off + 1].to_u32 << 8) | (data[off + 2].to_u32 << 16) | (data[off + 3].to_u32 << 24)
+    return bitcast[F32](bits)
+  end
+  if format_tag == wave_format_pcm or format_tag == wave_format_extensible
+    if bits_per_sample == 16
+      off: Usize = sample_idx * 2
+      u16v: U16 = data[off].to_u16 | (data[off + 1].to_u16 << 8)
+      s16: I16 = bitcast[I16](u16v)
+      return s16.to_f32 / 32768.0.to_f32
+    end
+    if bits_per_sample == 8
+      u8v: U8 = data[sample_idx]
+      return (u8v.to_f32 - 128.0.to_f32) / 128.0.to_f32
+    end
+    if bits_per_sample == 24
+      off: Usize = sample_idx * 3
+      b0: I32 = data[off].to_i32
+      b1: I32 = data[off + 1].to_i32
+      b2_s: I8 = bitcast[I8](data[off + 2])
+      b2: I32 = b2_s.to_i32
+      s24: I32 = b0 | (b1 << 8) | (b2 << 16)
+      return s24.to_f32 / 8388608.0.to_f32
+    end
+    if bits_per_sample == 32
+      off: Usize = sample_idx * 4
+      u32v: U32 = data[off].to_u32 | (data[off + 1].to_u32 << 8) | (data[off + 2].to_u32 << 16) | (data[off + 3].to_u32 << 24)
+      s32: I32 = bitcast[I32](u32v)
+      return s32.to_f32 / 2147483648.0.to_f32
+    end
+  end
+  0.0.to_f32
+end
+
+# Processes one sample through XAudio2's TPT state-variable / one-pole filter.
+# filter_type: 0=LowPass, 1=BandPass, 2=HighPass, 3=Notch, 4=LowPassOnePole, 5=HighPassOnePole.
+@[nogc]
+def xaudio_svf_process(state: Ptr[SvfState], x: F32, filter_type: U32, frequency: F32, one_over_q: F32) -> F32
+  if filter_type == 0 and frequency >= 0.9999.to_f32
+    return x
+  end
+  f: F32 = clamp_f32(frequency, 0.0001.to_f32, 0.9999.to_f32)
+  s: F32 = f * 0.5.to_f32
+  rad: F32 = 1.0.to_f32 - s * s
+  if rad < 0.000001.to_f32
+    rad = 0.000001.to_f32
+  end
+  c: F32 = fast_sqrt_f32(rad)
+  g: F32 = clamp_f32(s / c, 0.0001.to_f32, 20.0.to_f32)
+
+  ic1: F32 = state.ic1eq
+  if filter_type == 4
+    v: F32 = (x - ic1) * (g / (1.0.to_f32 + g))
+    y: F32 = v + ic1
+    state.ic1eq = y + v
+    return y
+  end
+  if filter_type == 5
+    v: F32 = (x - ic1) * (g / (1.0.to_f32 + g))
+    lp: F32 = v + ic1
+    state.ic1eq = lp + v
+    return x - lp
+  end
+
+  k: F32 = clamp_f32(one_over_q, 0.01.to_f32, 2.0.to_f32)
+  a1: F32 = 1.0.to_f32 / (1.0.to_f32 + g * (g + k))
+  a2: F32 = g * a1
+  a3: F32 = g * a2
+
+  ic2: F32 = state.ic2eq
+  v3: F32 = x - ic2
+  v1: F32 = a1 * ic1 + a2 * v3
+  v2: F32 = ic2 + a2 * ic1 + a3 * v3
+  state.ic1eq = 2.0.to_f32 * v1 - ic1
+  state.ic2eq = 2.0.to_f32 * v2 - ic2
+
+  if filter_type == 0
+    return v2
+  elsif filter_type == 1
+    return v1
+  elsif filter_type == 2
+    return x - k * v1 - v2
+  elsif filter_type == 3
+    return x - k * v1
+  end
+  v2
+end
+
+# Applies an XAudio2 channel output matrix (`dst[dc] = sum_sc(src[sc] * matrix[dc * mat_sc + sc])`).
+@[nogc]
+def xaudio_mix_matrix(src: Ptr[F32], matrix: Ptr[F32], mat_sc: Usize, mat_dc: Usize, dst: Ptr[F32]) -> Void
+  dc: Usize = 0
+  while dc < mat_dc
+    acc: F32 = 0.0.to_f32
+    sc: Usize = 0
+    while sc < mat_sc
+      acc = acc + src[sc] * matrix[dc * mat_sc + sc]
+      sc = sc + 1
+    end
+    dst[dc] = acc
+    dc = dc + 1
+  end
+end

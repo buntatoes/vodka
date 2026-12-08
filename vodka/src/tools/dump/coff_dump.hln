@@ -1,0 +1,462 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka binary inspector: COFF .OBJ and Unix ar .LIB/.A archive parser.
+# Inspects relocations and symbol tables from a time when 640 KB was considered luxurious.
+
+import "std/result" as result
+import "dump_util" as u
+
+const ar_magic: String = "!<arch>\n"
+
+def machine_name(machine: U16) -> String
+  match machine
+  when 0x0000
+    "UNKNOWN"
+  when 0x014C
+    "I386"
+  when 0x01C0
+    "ARM"
+  when 0x01C4
+    "ARMNT"
+  when 0x0200
+    "IA64"
+  when 0x8664
+    "AMD64"
+  when 0xAA64
+    "ARM64"
+  when 0x5032
+    "RISCV32"
+  when 0x5064
+    "RISCV64"
+  else
+    "OTHER"
+  end
+end
+
+def is_known_coff_machine(machine: U16) -> Bool
+  match machine
+  when 0x014C
+    true
+  when 0x01C0
+    true
+  when 0x01C4
+    true
+  when 0x0200
+    true
+  when 0x8664
+    true
+  when 0xAA64
+    true
+  when 0x5032
+    true
+  when 0x5064
+    true
+  else
+    false
+  end
+end
+
+def is_archive(data: Slice[U8]) -> Bool
+  data.len >= ar_magic.len and u.slice_eql_str(data, 0, ar_magic)
+end
+
+def is_coff_obj(data: Slice[U8]) -> Bool
+  if data.len < 20
+    return false
+  end
+  machine = u.read_u16_le(data, 0)
+  if !is_known_coff_machine(machine)
+    return false
+  end
+  num_sec = u.read_u16_le(data, 2)
+  opt_hdr = u.read_u16_le(data, 16)
+  if opt_hdr != 0
+    return false
+  end
+  20.to_usize + num_sec.to_usize * 40 <= data.len
+end
+
+def is_short_import_object(data: Slice[U8]) -> Bool
+  if data.len < 20
+    return false
+  end
+  sig1 = u.read_u16_le(data, 0)
+  sig2 = u.read_u16_le(data, 2)
+  sig1 == 0x0000 and sig2 == 0xFFFF
+end
+
+def reloc_type_name(machine: U16, rtype: U16) -> String
+  if machine == 0x8664
+    match rtype
+    when 0x0000
+      return "AMD64_ABSOLUTE"
+    when 0x0001
+      return "AMD64_ADDR64"
+    when 0x0002
+      return "AMD64_ADDR32"
+    when 0x0003
+      return "AMD64_ADDR32NB"
+    when 0x0004
+      return "AMD64_REL32"
+    when 0x0005
+      return "AMD64_REL32_1"
+    when 0x000A
+      return "AMD64_SECTION"
+    when 0x000B
+      return "AMD64_SECREL"
+    else
+      return "AMD64_OTHER"
+    end
+  end
+  if machine == 0x014C
+    match rtype
+    when 0x0000
+      return "I386_ABSOLUTE"
+    when 0x0006
+      return "I386_DIR32"
+    when 0x0007
+      return "I386_DIR32NB"
+    when 0x000A
+      return "I386_SECTION"
+    when 0x000B
+      return "I386_SECREL"
+    when 0x0014
+      return "I386_REL32"
+    else
+      return "I386_OTHER"
+    end
+  end
+  if machine == 0xAA64
+    match rtype
+    when 0x0000
+      return "ARM64_ABSOLUTE"
+    when 0x0001
+      return "ARM64_ADDR32"
+    when 0x0002
+      return "ARM64_ADDR32NB"
+    when 0x0003
+      return "ARM64_BRANCH26"
+    when 0x0004
+      return "ARM64_PAGEBASE_REL21"
+    when 0x000E
+      return "ARM64_ADDR64"
+    else
+      return "ARM64_OTHER"
+    end
+  end
+  "RELOC"
+end
+
+def storage_class_name(sc: U8) -> String
+  match sc
+  when 0
+    "NULL"
+  when 1
+    "AUTOMATIC"
+  when 2
+    "EXTERNAL"
+  when 3
+    "STATIC"
+  when 4
+    "REGISTER"
+  when 6
+    "LABEL"
+  when 101
+    "FUNCTION"
+  when 103
+    "FILE"
+  when 104
+    "SECTION"
+  when 105
+    "WEAK_EXTERNAL"
+  else
+    "OTHER"
+  end
+end
+
+def resolve_section_name(raw: Slice[U8], strtab: Slice[U8]) -> String
+  s = u.trim_nulls(raw)
+  if s.len > 1 and s[0] == '/' and strtab.len > 4
+    off_opt = u.parse_dec_usize(s.slice(1, s.len).to_string)
+    if off_opt != nil
+      if off_opt < strtab.len
+        return u.read_c_string(strtab, off_opt)
+      end
+    end
+  end
+  s
+end
+
+def resolve_symbol_name(entry: Slice[U8], strtab: Slice[U8]) -> String
+  zeroes = u.read_u32_le(entry, 0)
+  if zeroes == 0
+    off = u.read_u32_le(entry, 4).to_usize
+    if off < strtab.len
+      return u.read_c_string(strtab, off)
+    end
+    return ""
+  end
+  u.trim_nulls(entry.slice(0, 8))
+end
+
+def dump_short_import(data: Slice[U8], out: Array[U8]) -> Result[Bool, String]
+  if !is_short_import_object(data)
+    return Result[Bool, String].err("InvalidShortImport")
+  end
+  version = u.read_u16_le(data, 4)
+  machine = u.read_u16_le(data, 6)
+  timestamp = u.read_u32_le(data, 8)
+  data_size = u.read_u32_le(data, 12)
+  ord_or_hint = u.read_u16_le(data, 16)
+  type_field = u.read_u16_le(data, 18)
+
+  imp_type = type_field & 0x3
+  name_type = (type_field >> 2) & 0x7
+  imp_type_str = "UNKNOWN"
+  if imp_type == 0
+    imp_type_str = "CODE"
+  elsif imp_type == 1
+    imp_type_str = "DATA"
+  elsif imp_type == 2
+    imp_type_str = "CONST"
+  end
+
+  name_type_str = "OTHER"
+  if name_type == 0
+    name_type_str = "ORDINAL"
+  elsif name_type == 1
+    name_type_str = "NAME"
+  elsif name_type == 2
+    name_type_str = "NAME_NOPREFIX"
+  elsif name_type == 3
+    name_type_str = "NAME_UNDECORATE"
+  end
+
+  sym_name = u.read_c_string(data, 20)
+  dll_off = 20.to_usize + sym_name.len + 1
+  dll_name = ""
+  if dll_off < data.len
+    dll_name = u.read_c_string(data, dll_off)
+  end
+
+  u.push_str(out, "  COFF Short Import Object (0x0000 0xFFFF):\n")
+  u.push_str(out, "    Version: #{version}, Machine: #{machine_name(machine)} (0x#{u.hex_u16(machine)}), TimeStamp: 0x#{u.hex_u32(timestamp)}, Size: #{data_size}\n")
+  u.push_str(out, "    Type: #{imp_type_str}, NameType: #{name_type_str}, Ordinal/Hint: #{ord_or_hint}\n")
+  u.push_str(out, "    Symbol: #{sym_name}  ->  DLL: #{dll_name}\n")
+  Result[Bool, String].ok(true)
+end
+
+def dump_coff(data: Slice[U8], out: Array[U8]) -> Result[Bool, String]
+  if is_short_import_object(data)
+    return dump_short_import(data, out)
+  end
+  if data.len < 20
+    return Result[Bool, String].err("TruncatedCoff")
+  end
+
+  machine = u.read_u16_le(data, 0)
+  num_sec = u.read_u16_le(data, 2)
+  timestamp = u.read_u32_le(data, 4)
+  ptr_symtab = u.read_u32_le(data, 8)
+  num_syms = u.read_u32_le(data, 12)
+  opt_hdr = u.read_u16_le(data, 16)
+  chars = u.read_u16_le(data, 18)
+
+  symtab_end = ptr_symtab.to_usize + num_syms.to_usize * 18
+  strtab = data.slice(0, 0)
+  if ptr_symtab > 0 and symtab_end + 4 <= data.len
+    st_size = u.read_u32_le(data, symtab_end).to_usize
+    st_end = u.min_usize(symtab_end + st_size, data.len)
+    strtab = data.slice(symtab_end, st_end)
+  end
+
+  u.push_str(out, "COFF Object File (.OBJ)\n")
+  u.push_str(out, "  Machine:              #{machine_name(machine)} (0x#{u.hex_u16(machine)})\n")
+  u.push_str(out, "  NumberOfSections:     #{num_sec}\n")
+  u.push_str(out, "  TimeDateStamp:        0x#{u.hex_u32(timestamp)}\n")
+  u.push_str(out, "  PointerToSymbolTable: 0x#{u.hex_u32(ptr_symtab)}\n")
+  u.push_str(out, "  NumberOfSymbols:      #{num_syms}\n")
+  u.push_str(out, "  SizeOfOptionalHeader: #{opt_hdr}\n")
+  u.push_str(out, "  Characteristics:      0x#{u.hex_u16(chars)}\n")
+
+  sec_table_off: Usize = 20 + opt_hdr.to_usize
+  u.push_str(out, "\nSections (#{num_sec}):\n")
+  i: Usize = 0
+  while i < num_sec.to_usize
+    off = sec_table_off + i * 40
+    if off + 40 > data.len
+      break
+    end
+    name = resolve_section_name(data.slice(off, off + 8), strtab)
+    vsize = u.read_u32_le(data, off + 8)
+    vaddr = u.read_u32_le(data, off + 12)
+    raw_sz = u.read_u32_le(data, off + 16)
+    raw_ptr = u.read_u32_le(data, off + 20)
+    rel_ptr = u.read_u32_le(data, off + 24)
+    num_rel = u.read_u16_le(data, off + 32)
+    sflags = u.read_u32_le(data, off + 36)
+
+    u.push_str(out, "  [#{u.pad_dec_u64((i + 1).to_u64, 2)}] #{u.pad_right(name, 16)} VAddr=0x#{u.hex_u32(vaddr)} VSize=0x#{u.hex_upper(vsize.to_u64, 6)} RawOff=0x#{u.hex_upper(raw_ptr.to_u64, 6)} RawSz=0x#{u.hex_upper(raw_sz.to_u64, 6)} Relocs=#{num_rel} Flags=0x#{u.hex_u32(sflags)}\n")
+
+    if num_rel > 0 and rel_ptr > 0
+      r: Usize = 0
+      while r < num_rel.to_usize
+        roff = rel_ptr.to_usize + r * 10
+        if roff + 10 > data.len
+          break
+        end
+        rvaddr = u.read_u32_le(data, roff)
+        sym_idx = u.read_u32_le(data, roff + 4)
+        rtype = u.read_u16_le(data, roff + 8)
+        u.push_str(out, "       Reloc[#{r}]: VAddr=0x#{u.hex_u32(rvaddr)} SymIdx=#{sym_idx} Type=#{reloc_type_name(machine, rtype)} (0x#{u.hex_u16(rtype)})\n")
+        r += 1
+      end
+    end
+    i += 1
+  end
+
+  if ptr_symtab > 0 and num_syms > 0 and ptr_symtab.to_usize < data.len
+    u.push_str(out, "\nSymbol Table (#{num_syms} entries):\n")
+    idx: Usize = 0
+    while idx < num_syms.to_usize
+      soff = ptr_symtab.to_usize + idx * 18
+      if soff + 18 > data.len
+        break
+      end
+      sym = data.slice(soff, soff + 18)
+      sname = resolve_symbol_name(sym, strtab)
+      value = u.read_u32_le(sym, 8)
+      sec_num = u.read_i16_le(sym, 12)
+      stype = u.read_u16_le(sym, 14)
+      sclass = sym[16]
+      num_aux = sym[17]
+
+      sec_label = "SECT"
+      if sec_num == 0
+        sec_label = "UNDEF"
+      elsif sec_num == -1
+        sec_label = "ABS"
+      elsif sec_num == -2
+        sec_label = "DEBUG"
+      end
+
+      if sec_num > 0
+        u.push_str(out, "  [#{u.pad_dec_u64(idx.to_u64, 3)}] #{u.pad_right(sname, 24)} Val=0x#{u.hex_u32(value)} Sec=#{u.pad_dec_i64(sec_num.to_i64, 3)} Type=0x#{u.hex_u16(stype)} Class=#{u.pad_right(storage_class_name(sclass), 10)} Aux=#{num_aux}\n")
+      else
+        u.push_str(out, "  [#{u.pad_dec_u64(idx.to_u64, 3)}] #{u.pad_right(sname, 24)} Val=0x#{u.hex_u32(value)} Sec=#{u.pad_right(sec_label, 5)} Type=0x#{u.hex_u16(stype)} Class=#{u.pad_right(storage_class_name(sclass), 10)} Aux=#{num_aux}\n")
+      end
+
+      a: Usize = 0
+      while a < num_aux.to_usize
+        aoff = ptr_symtab.to_usize + (idx + 1 + a) * 18
+        if aoff + 18 > data.len
+          break
+        end
+        aux = data.slice(aoff, aoff + 18)
+        if sclass == 103
+          u.push_str(out, "        Aux(FILE): \"#{u.trim_nulls(aux)}\"\n")
+        elsif sclass == 3 and stype == 0
+          aux_len = u.read_u32_le(aux, 0)
+          aux_rel = u.read_u16_le(aux, 4)
+          aux_line = u.read_u16_le(aux, 6)
+          aux_crc = u.read_u32_le(aux, 8)
+          u.push_str(out, "        Aux(SECTION): Len=#{aux_len} Relocs=#{aux_rel} Linenums=#{aux_line} CheckSum=0x#{u.hex_u32(aux_crc)}\n")
+        else
+          u.push_str(out, "        Aux[#{a}]: 18 bytes\n")
+        end
+        a += 1
+      end
+
+      idx += 1 + num_aux.to_usize
+    end
+  end
+
+  if strtab.len >= 4
+    u.push_str(out, "\nString Table: #{strtab.len} bytes\n")
+  end
+
+  Result[Bool, String].ok(true)
+end
+
+def dump_archive(data: Slice[U8], out: Array[U8]) -> Result[Bool, String]
+  if !is_archive(data)
+    return Result[Bool, String].err("InvalidArchive")
+  end
+
+  u.push_str(out, "Unix Archive (.LIB / .A)\n")
+  u.push_str(out, "  Total Size: #{data.len} bytes\n")
+
+  longnames = data.slice(0, 0)
+  pos: Usize = ar_magic.len
+  member_idx: Usize = 0
+
+  while pos + 60 <= data.len
+    if (pos & 1) != 0
+      pos += 1
+    end
+    if pos + 60 > data.len
+      break
+    end
+    hdr = data.slice(pos, pos + 60)
+    if hdr[58] != '`' or hdr[59] != '\n'
+      break
+    end
+
+    raw_name = u.trim_spaces_end(hdr.slice(0, 16))
+    raw_size = u.trim_spaces(hdr.slice(48, 58))
+    size_opt = u.parse_dec_usize(raw_size)
+    if size_opt == nil
+      break
+    end
+    size = size_opt
+    body_start = pos + 60
+    body_end = u.min_usize(body_start + size, data.len)
+    body = data.slice(body_start, body_end)
+    member_idx += 1
+
+    display_name = raw_name
+    if raw_name == "//"
+      longnames = body
+      display_name = "// (Longnames Table)"
+    elsif raw_name == "/"
+      display_name = "/ (Linker Symbol Member)"
+    elsif raw_name.len > 1 and raw_name[0] == '/' and longnames.len > 0
+      loff_opt = u.parse_dec_usize(raw_name.slice(1, raw_name.len).to_string)
+      if loff_opt != nil
+        if loff_opt < longnames.len
+          tail = longnames.slice(loff_opt, longnames.len)
+          end_i: Usize = 0
+          while end_i < tail.len and tail[end_i] != '/' and tail[end_i] != '\n' and tail[end_i] != 0
+            end_i += 1
+          end
+          display_name = tail.slice(0, end_i).to_string
+        end
+      end
+    elsif raw_name.len > 1 and raw_name[raw_name.len - 1] == '/'
+      display_name = raw_name.slice(0, raw_name.len - 1).to_string
+    end
+
+    u.push_str(out, "\nMember ##{member_idx}: #{display_name} (#{size} bytes @ 0x#{u.hex_upper(body_start.to_u64, 6)})\n")
+
+    if raw_name == "/" and body.len >= 4
+      sym_count = u.read_u32_be(body, 0)
+      u.push_str(out, "  First Linker Member: #{sym_count} symbols\n")
+    elsif is_short_import_object(body)
+      _ = dump_short_import(body, out)?
+    elsif is_coff_obj(body)
+      machine = u.read_u16_le(body, 0)
+      num_sec = u.read_u16_le(body, 2)
+      num_syms = u.read_u32_le(body, 12)
+      u.push_str(out, "  COFF Object: Machine=#{machine_name(machine)}, Sections=#{num_sec}, Symbols=#{num_syms}\n")
+    end
+
+    pos = body_end
+    if (pos & 1) != 0
+      pos += 1
+    end
+  end
+
+  u.push_str(out, "\nTotal Archive Members: #{member_idx}\n")
+  Result[Bool, String].ok(true)
+end

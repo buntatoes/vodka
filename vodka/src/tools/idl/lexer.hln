@@ -1,0 +1,933 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka IDL Compiler (vodka-idl) -- IDL/ACF lexer and lightweight preprocessor.
+
+import "std/fs" as fs
+import "std/map" as map
+import "std/result" as result
+import "std/str" as str
+import "ast" as ast
+
+@[repr(U8)]
+enum TokenKind
+  tk_eof = 0
+  tk_ident = 1
+  tk_uuid_lit = 2
+  tk_string_lit = 3
+  tk_char_lit = 4
+  tk_int_lit = 5
+  tk_float_lit = 6
+
+  # Preprocessor directive tokens (when preserved in raw lexing)
+  tk_pp_include = 7
+  tk_pp_define = 8
+  tk_pp_ifdef = 9
+  tk_pp_ifndef = 10
+  tk_pp_else = 11
+  tk_pp_endif = 12
+  tk_pp_pragma = 13
+  tk_pp_other = 14
+
+  # IDL structure keywords
+  tk_kw_interface = 15
+  tk_kw_dispinterface = 16
+  tk_kw_coclass = 17
+  tk_kw_library = 18
+  tk_kw_import = 19
+  tk_kw_importlib = 20
+  tk_kw_typedef = 21
+  tk_kw_struct = 22
+  tk_kw_enum = 23
+  tk_kw_union = 24
+  tk_kw_cpp_quote = 25
+  tk_kw_const = 26
+  tk_kw_module = 27
+  tk_kw_switch = 28
+  tk_kw_case = 29
+  tk_kw_default = 30
+  tk_kw_properties = 31
+  tk_kw_methods = 32
+
+  # Built-in scalar / COM type keywords
+  tk_kw_void = 33
+  tk_kw_unsigned = 34
+  tk_kw_signed = 35
+  tk_kw_long = 36
+  tk_kw_short = 37
+  tk_kw_hyper = 38
+  tk_kw_int = 39
+  tk_kw_char = 40
+  tk_kw_wchar_t = 41
+  tk_kw_boolean = 42
+  tk_kw_byte = 43
+  tk_kw_small = 44
+  tk_kw_float = 45
+  tk_kw_double = 46
+  tk_kw_hresult = 47
+  tk_kw_bstr = 48
+  tk_kw_variant = 49
+  tk_kw_safearray = 50
+  tk_kw_iunknown = 51
+  tk_kw_idispatch = 52
+
+  # Punctuation & operators
+  tk_lbracket = 53
+  tk_rbracket = 54
+  tk_lbrace = 55
+  tk_rbrace = 56
+  tk_lparen = 57
+  tk_rparen = 58
+  tk_semicolon = 59
+  tk_colon = 60
+  tk_comma = 61
+  tk_star = 62
+  tk_equal = 63
+  tk_dot = 64
+  tk_plus = 65
+  tk_minus = 66
+  tk_slash = 67
+  tk_percent = 68
+  tk_amp = 69
+  tk_pipe = 70
+  tk_caret = 71
+  tk_tilde = 72
+  tk_bang = 73
+  tk_lt = 74
+  tk_gt = 75
+  tk_lshift = 76
+  tk_rshift = 77
+  tk_eq_eq = 78
+  tk_bang_eq = 79
+  tk_lt_eq = 80
+  tk_gt_eq = 81
+  tk_amp_amp = 82
+  tk_pipe_pipe = 83
+  tk_question = 84
+  tk_ellipsis = 85
+end
+
+struct Token
+  kind: TokenKind
+  text: String
+  line: U32
+  col: U32
+  int_val: I64
+  owned_str: String?
+
+  def string_value() -> String
+    s = @owned_str
+    if s != nil
+      return s
+    end
+    @text
+  end
+
+  def is_type_keyword() -> Bool
+    match @kind
+    when .tk_kw_void, .tk_kw_unsigned, .tk_kw_signed, .tk_kw_long, .tk_kw_short, .tk_kw_hyper, .tk_kw_int, .tk_kw_char, .tk_kw_wchar_t, .tk_kw_boolean, .tk_kw_byte, .tk_kw_small, .tk_kw_float, .tk_kw_double, .tk_kw_hresult, .tk_kw_bstr, .tk_kw_variant, .tk_kw_safearray, .tk_kw_iunknown, .tk_kw_idispatch
+      true
+    else
+      false
+    end
+  end
+end
+
+struct DefineInit
+  name: String
+  value: String
+end
+
+class PreprocessOptions
+  defines: Array[DefineInit]
+  include_dirs: Array[String]
+
+  def initialize()
+    @defines = Array[DefineInit].new()
+    @include_dirs = Array[String].new()
+  end
+end
+
+def trim_start_spaces(s: String) -> String
+  i: Usize = 0
+  while i < s.len and (s[i] == ' ' or s[i] == '\t')
+    i += 1
+  end
+  s.slice(i, s.len).to_string
+end
+
+def trim_end_cr(s: String) -> String
+  stop = s.len
+  while stop > 0 and s[stop - 1] == '\r'
+    stop -= 1
+  end
+  s.slice(0, stop).to_string
+end
+
+def trim_spaces_tabs(s: String) -> String
+  start: Usize = 0
+  while start < s.len and (s[start] == ' ' or s[start] == '\t')
+    start += 1
+  end
+  stop = s.len
+  while stop > start and (s[stop - 1] == ' ' or s[stop - 1] == '\t')
+    stop -= 1
+  end
+  s.slice(start, stop).to_string
+end
+
+def index_of_any(s: String, chars: String) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    j: Usize = 0
+    while j < chars.len
+      if c == chars[j]
+        return i
+      end
+      j += 1
+    end
+    i += 1
+  end
+  nil
+end
+
+def index_of_byte_from(s: String, start: Usize, target: U8) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == target
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def is_ident_start(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+end
+
+def is_ident_cont(c: U8) -> Bool
+  is_ident_start(c) or (c >= '0' and c <= '9')
+end
+
+def is_hex_digit(c: U8) -> Bool
+  (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+end
+
+def preprocess_into(source: String, opts: PreprocessOptions, macros: StrMap, out: Array[U8], depth: Usize) -> Result[Bool, String]
+  if depth > 16
+    return Result[Bool, String].err("IncludeDepthExceeded")
+  end
+
+  cond_stack = Array[Bool].new()
+  lines = str.split(source, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = trim_end_cr(lines[li])
+    trimmed = trim_start_spaces(line)
+
+    active = true
+    ci: Usize = 0
+    while ci < cond_stack.len
+      if !cond_stack[ci]
+        active = false
+        break
+      end
+      ci += 1
+    end
+
+    if trimmed.len > 0 and trimmed[0] == '#'
+      rest = trim_start_spaces(trimmed.slice(1, trimmed.len).to_string)
+      dir_end = index_of_any(rest, " \t(") ?? rest.len
+      directive = rest.slice(0, dir_end).to_string
+      args = trim_spaces_tabs(rest.slice(dir_end, rest.len).to_string)
+
+      if directive == "ifdef"
+        name_end = index_of_any(args, " \t/") ?? args.len
+        sym = args.slice(0, name_end).to_string
+        cond_stack.push(active and macros.has(sym))
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "ifndef"
+        name_end = index_of_any(args, " \t/") ?? args.len
+        sym = args.slice(0, name_end).to_string
+        cond_stack.push(active and !macros.has(sym))
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "else"
+        if cond_stack.len > 0
+          parent_active = true
+          pi: Usize = 0
+          while pi + 1 < cond_stack.len
+            if !cond_stack[pi]
+              parent_active = false
+              break
+            end
+            pi += 1
+          end
+          top_idx = cond_stack.len - 1
+          cond_stack[top_idx] = parent_active and !cond_stack[top_idx]
+        end
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "endif"
+        if cond_stack.len > 0
+          _ = cond_stack.pop()
+        end
+        out.push('\n')
+        li += 1
+        next
+      elsif !active
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "define"
+        if args.len > 0
+          name_end = index_of_any(args, " \t(") ?? args.len
+          name = args.slice(0, name_end).to_string
+          val = "1"
+          if name_end < args.len and args[name_end] != '('
+            val = trim_spaces_tabs(args.slice(name_end, args.len).to_string)
+          end
+          macros.set(name, val)
+        end
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "undef"
+        name_end = index_of_any(args, " \t") ?? args.len
+        name = args.slice(0, name_end).to_string
+        _ = macros.remove(name)
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "pragma"
+        out.push('\n')
+        li += 1
+        next
+      elsif directive == "include"
+        if args.len >= 2 and (args[0] == '"' or args[0] == '<')
+          close_ch: U8 = '>'
+          if args[0] == '"'
+            close_ch = '"'
+          end
+          end_idx = index_of_byte_from(args, 1, close_ch)
+          if end_idx != nil
+            inc_name = args.slice(1, end_idx).to_string
+            di: Usize = 0
+            while di < opts.include_dirs.len
+              dir = str.trim_right(opts.include_dirs[di], "/")
+              full = "#{dir}/#{inc_name}"
+              inc_src = fs.read_file(full)
+              if inc_src != nil
+                match preprocess_into(inc_src, opts, macros, out, depth + 1)
+                when .err(e)
+                  return Result[Bool, String].err(e)
+                when .ok(_)
+                end
+                break
+              end
+              di += 1
+            end
+          end
+        end
+        out.push('\n')
+        li += 1
+        next
+      end
+    end
+
+    if !active
+      out.push('\n')
+      li += 1
+      next
+    end
+
+    # Expand object-like macros outside string literals.
+    pos: Usize = 0
+    in_str = false
+    while pos < line.len
+      ch = line[pos]
+      if in_str
+        out.push(ch)
+        if ch == '\\' and pos + 1 < line.len
+          pos += 1
+          out.push(line[pos])
+        elsif ch == '"'
+          in_str = false
+        end
+        pos += 1
+        next
+      end
+      if ch == '"'
+        in_str = true
+        out.push(ch)
+        pos += 1
+        next
+      end
+      if is_ident_start(ch)
+        start = pos
+        pos += 1
+        while pos < line.len and is_ident_cont(line[pos])
+          pos += 1
+        end
+        ident = line.slice(start, pos).to_string
+        rep = macros.get(ident)
+        if rep != nil
+          ast.push_str(out, rep)
+        else
+          ast.push_str(out, ident)
+        end
+        next
+      end
+      out.push(ch)
+      pos += 1
+    end
+    out.push('\n')
+    li += 1
+  end
+
+  Result[Bool, String].ok(true)
+end
+
+# Lightweight IDL preprocessor evaluating #define, #undef, #ifdef, #ifndef,
+# #else, #endif, #pragma, and #include (when found in include dirs).
+def preprocess(source: String, opts: PreprocessOptions) -> Result[String, String]
+  macros = StrMap.new()
+  i: Usize = 0
+  while i < opts.defines.len
+    d = opts.defines[i]
+    macros.set(d.name, d.value)
+    i += 1
+  end
+  out = Array[U8].new()
+  match preprocess_into(source, opts, macros, out, 0)
+  when .err(e)
+    return Result[String, String].err(e)
+  when .ok(_)
+  end
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+# Check if src[pos..] starts with an exact 36-char UUID xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+# not immediately followed by an identifier character.
+def is_uuid_at(src: String, pos: Usize) -> Bool
+  if pos + 36 > src.len
+    return false
+  end
+  if src[pos + 8] != '-' or src[pos + 13] != '-' or src[pos + 18] != '-' or src[pos + 23] != '-'
+    return false
+  end
+  idx: Usize = 0
+  while idx < 36
+    if idx != 8 and idx != 13 and idx != 18 and idx != 23
+      if !is_hex_digit(src[pos + idx])
+        return false
+      end
+    end
+    idx += 1
+  end
+  if pos + 36 < src.len and is_ident_cont(src[pos + 36])
+    return false
+  end
+  true
+end
+
+def keyword_kind(word: String) -> TokenKind
+  if word == "interface"
+    return TokenKind.tk_kw_interface
+  elsif word == "dispinterface"
+    return TokenKind.tk_kw_dispinterface
+  elsif word == "coclass"
+    return TokenKind.tk_kw_coclass
+  elsif word == "library"
+    return TokenKind.tk_kw_library
+  elsif word == "import"
+    return TokenKind.tk_kw_import
+  elsif word == "importlib"
+    return TokenKind.tk_kw_importlib
+  elsif word == "typedef"
+    return TokenKind.tk_kw_typedef
+  elsif word == "struct"
+    return TokenKind.tk_kw_struct
+  elsif word == "enum"
+    return TokenKind.tk_kw_enum
+  elsif word == "union"
+    return TokenKind.tk_kw_union
+  elsif word == "cpp_quote"
+    return TokenKind.tk_kw_cpp_quote
+  elsif word == "const"
+    return TokenKind.tk_kw_const
+  elsif word == "module"
+    return TokenKind.tk_kw_module
+  elsif word == "switch"
+    return TokenKind.tk_kw_switch
+  elsif word == "case"
+    return TokenKind.tk_kw_case
+  elsif word == "default"
+    return TokenKind.tk_kw_default
+  elsif word == "properties"
+    return TokenKind.tk_kw_properties
+  elsif word == "methods"
+    return TokenKind.tk_kw_methods
+  elsif word == "void"
+    return TokenKind.tk_kw_void
+  elsif word == "unsigned"
+    return TokenKind.tk_kw_unsigned
+  elsif word == "signed"
+    return TokenKind.tk_kw_signed
+  elsif word == "long"
+    return TokenKind.tk_kw_long
+  elsif word == "short"
+    return TokenKind.tk_kw_short
+  elsif word == "hyper"
+    return TokenKind.tk_kw_hyper
+  elsif word == "int"
+    return TokenKind.tk_kw_int
+  elsif word == "char"
+    return TokenKind.tk_kw_char
+  elsif word == "wchar_t"
+    return TokenKind.tk_kw_wchar_t
+  elsif word == "boolean"
+    return TokenKind.tk_kw_boolean
+  elsif word == "byte"
+    return TokenKind.tk_kw_byte
+  elsif word == "small"
+    return TokenKind.tk_kw_small
+  elsif word == "float"
+    return TokenKind.tk_kw_float
+  elsif word == "double"
+    return TokenKind.tk_kw_double
+  elsif word == "HRESULT"
+    return TokenKind.tk_kw_hresult
+  elsif word == "BSTR"
+    return TokenKind.tk_kw_bstr
+  elsif word == "VARIANT"
+    return TokenKind.tk_kw_variant
+  elsif word == "SAFEARRAY"
+    return TokenKind.tk_kw_safearray
+  elsif word == "IUnknown"
+    return TokenKind.tk_kw_iunknown
+  elsif word == "IDispatch"
+    return TokenKind.tk_kw_idispatch
+  end
+  TokenKind.tk_ident
+end
+
+def unescape_string(raw: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    if raw[i] == '\\' and i + 1 < raw.len
+      i += 1
+      ch = raw[i]
+      if ch == 'n'
+        out.push('\n')
+      elsif ch == 'r'
+        out.push('\r')
+      elsif ch == 't'
+        out.push('\t')
+      elsif ch == '\\'
+        out.push('\\')
+      elsif ch == '"'
+        out.push('"')
+      elsif ch == '\''
+        out.push('\'')
+      elsif ch == '0'
+        out.push(0.to_u8)
+      elsif ch == 'x'
+        val: U8 = 0
+        count: Usize = 0
+        while count < 2 and i + 1 < raw.len and is_hex_digit(raw[i + 1])
+          i += 1
+          d = ast.hex_digit_value(raw[i])
+          if d < 0
+            d = 0
+          end
+          val = ((val << 4) | d.to_u8)
+          count += 1
+        end
+        out.push(val)
+      else
+        out.push(ch)
+      end
+    else
+      out.push(raw[i])
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def parse_hex_u64_or_zero(s: String) -> U64
+  if s.len == 0 or s.len > 16
+    return 0
+  end
+  acc: U64 = 0
+  i: Usize = 0
+  while i < s.len
+    d = ast.hex_digit_value(s[i])
+    if d < 0
+      return 0
+    end
+    acc = (acc << 4) | d.to_u64
+    i += 1
+  end
+  acc
+end
+
+# Tokenize IDL/ACF source into an Array[Token]. Preserves #directive tokens if not preprocessed.
+def tokenize(source: String) -> Result[Array[Token], String]
+  tokens = Array[Token].new()
+  pos: Usize = 0
+  line: U32 = 1
+  col: U32 = 1
+  at_line_start = true
+
+  while pos < source.len
+    c = source[pos]
+
+    # Whitespace
+    if c == ' ' or c == '\t' or c == '\r'
+      pos += 1
+      col += 1
+      next
+    end
+    if c == '\n'
+      pos += 1
+      line += 1
+      col = 1
+      at_line_start = true
+      next
+    end
+
+    # Single-line comment
+    if c == '/' and pos + 1 < source.len and source[pos + 1] == '/'
+      pos += 2
+      col += 2
+      while pos < source.len and source[pos] != '\n'
+        pos += 1
+        col += 1
+      end
+      next
+    end
+
+    # Block comment
+    if c == '/' and pos + 1 < source.len and source[pos + 1] == '*'
+      pos += 2
+      col += 2
+      closed = false
+      while pos + 1 < source.len
+        if source[pos] == '*' and source[pos + 1] == '/'
+          pos += 2
+          col += 2
+          closed = true
+          break
+        end
+        if source[pos] == '\n'
+          line += 1
+          col = 1
+        else
+          col += 1
+        end
+        pos += 1
+      end
+      if !closed
+        return Result[Array[Token], String].err("UnterminatedComment")
+      end
+      next
+    end
+
+    # Preprocessor directive at start of line
+    if c == '#' and at_line_start
+      start = pos
+      start_col = col
+      while pos < source.len and source[pos] != '\n'
+        pos += 1
+        col += 1
+      end
+      raw_dir = trim_end_cr(source.slice(start, pos).to_string)
+      after_hash = trim_start_spaces(raw_dir.slice(1, raw_dir.len).to_string)
+      kw_end = index_of_any(after_hash, " \t(\"") ?? after_hash.len
+      kw = after_hash.slice(0, kw_end).to_string
+      kind = TokenKind.tk_pp_other
+      if kw == "include"
+        kind = TokenKind.tk_pp_include
+      elsif kw == "define"
+        kind = TokenKind.tk_pp_define
+      elsif kw == "ifdef"
+        kind = TokenKind.tk_pp_ifdef
+      elsif kw == "ifndef"
+        kind = TokenKind.tk_pp_ifndef
+      elsif kw == "else"
+        kind = TokenKind.tk_pp_else
+      elsif kw == "endif"
+        kind = TokenKind.tk_pp_endif
+      elsif kw == "pragma"
+        kind = TokenKind.tk_pp_pragma
+      end
+      tokens.push(Token.new(kind, raw_dir, line, start_col, 0, nil))
+      at_line_start = false
+      next
+    end
+
+    at_line_start = false
+
+    # UUID literal (checked before numbers and identifiers)
+    if is_hex_digit(c) and is_uuid_at(source, pos)
+      start_col = col
+      slice = source.slice(pos, pos + 36).to_string
+      pos += 36
+      col += 36
+      tokens.push(Token.new(TokenKind.tk_uuid_lit, slice, line, start_col, 0, nil))
+      next
+    end
+
+    # Wide string L"..." or narrow string "..."
+    if c == '"' or (c == 'L' and pos + 1 < source.len and source[pos + 1] == '"')
+      start_col = col
+      if c == 'L'
+        pos += 1
+        col += 1
+      end
+      pos += 1
+      col += 1
+      content_start = pos
+      closed = false
+      while pos < source.len
+        if source[pos] == '\\' and pos + 1 < source.len
+          pos += 2
+          col += 2
+          next
+        end
+        if source[pos] == '"'
+          closed = true
+          break
+        end
+        if source[pos] == '\n'
+          return Result[Array[Token], String].err("UnterminatedString")
+        end
+        pos += 1
+        col += 1
+      end
+      if !closed
+        return Result[Array[Token], String].err("UnterminatedString")
+      end
+      raw_content = source.slice(content_start, pos).to_string
+      pos += 1
+      col += 1
+      unescaped = unescape_string(raw_content)
+      tokens.push(Token.new(TokenKind.tk_string_lit, raw_content, line, start_col, 0, unescaped))
+      next
+    end
+
+    # Character literal 'x'
+    if c == '\''
+      start = pos
+      start_col = col
+      pos += 1
+      col += 1
+      ch_val: I64 = 0
+      if pos < source.len and source[pos] == '\\' and pos + 1 < source.len
+        pos += 1
+        col += 1
+        esc = source[pos]
+        if esc == 'n'
+          ch_val = '\n'.to_i64
+        elsif esc == 'r'
+          ch_val = '\r'.to_i64
+        elsif esc == 't'
+          ch_val = '\t'.to_i64
+        elsif esc == '0'
+          ch_val = 0
+        else
+          ch_val = esc.to_i64
+        end
+        pos += 1
+        col += 1
+      elsif pos < source.len
+        ch_val = source[pos].to_i64
+        pos += 1
+        col += 1
+      end
+      if pos >= source.len or source[pos] != '\''
+        return Result[Array[Token], String].err("UnterminatedChar")
+      end
+      pos += 1
+      col += 1
+      tokens.push(Token.new(TokenKind.tk_char_lit, source.slice(start, pos).to_string, line, start_col, ch_val, nil))
+      next
+    end
+
+    # Number (hex or decimal or float)
+    if c >= '0' and c <= '9'
+      start = pos
+      start_col = col
+      is_float = false
+      int_val: I64 = 0
+
+      if c == '0' and pos + 1 < source.len and (source[pos + 1] == 'x' or source[pos + 1] == 'X')
+        pos += 2
+        col += 2
+        hex_start = pos
+        while pos < source.len and is_hex_digit(source[pos])
+          pos += 1
+          col += 1
+        end
+        hex_digits = source.slice(hex_start, pos).to_string
+        parsed_u = parse_hex_u64_or_zero(hex_digits)
+        int_val = bitcast[I64](parsed_u)
+      else
+        while pos < source.len and source[pos] >= '0' and source[pos] <= '9'
+          pos += 1
+          col += 1
+        end
+        if pos < source.len and source[pos] == '.' and pos + 1 < source.len and source[pos + 1] >= '0' and source[pos + 1] <= '9'
+          is_float = true
+          pos += 1
+          col += 1
+          while pos < source.len and source[pos] >= '0' and source[pos] <= '9'
+            pos += 1
+            col += 1
+          end
+        end
+        if !is_float
+          num_slice = source.slice(start, pos).to_string
+          int_val = str.parse_i64(num_slice) ?? 0
+        end
+      end
+
+      # Optional integer/float suffixes (u, U, l, L, f, F)
+      while pos < source.len and (source[pos] == 'u' or source[pos] == 'U' or source[pos] == 'l' or source[pos] == 'L' or source[pos] == 'f' or source[pos] == 'F')
+        pos += 1
+        col += 1
+      end
+
+      kind = TokenKind.tk_int_lit
+      if is_float
+        kind = TokenKind.tk_float_lit
+      end
+      tokens.push(Token.new(kind, source.slice(start, pos).to_string, line, start_col, int_val, nil))
+      next
+    end
+
+    # Identifier / keyword
+    if is_ident_start(c)
+      start = pos
+      start_col = col
+      pos += 1
+      col += 1
+      while pos < source.len and is_ident_cont(source[pos])
+        pos += 1
+        col += 1
+      end
+      word = source.slice(start, pos).to_string
+      tokens.push(Token.new(keyword_kind(word), word, line, start_col, 0, nil))
+      next
+    end
+
+    # Multi-char punctuation
+    start_col = col
+    if c == '.' and pos + 2 < source.len and source[pos + 1] == '.' and source[pos + 2] == '.'
+      tokens.push(Token.new(TokenKind.tk_ellipsis, source.slice(pos, pos + 3).to_string, line, start_col, 0, nil))
+      pos += 3
+      col += 3
+      next
+    end
+    if pos + 1 < source.len
+      two = source.slice(pos, pos + 2).to_string
+      two_kind: TokenKind? = nil
+      if two == "<<"
+        two_kind = TokenKind.tk_lshift
+      elsif two == ">>"
+        two_kind = TokenKind.tk_rshift
+      elsif two == "=="
+        two_kind = TokenKind.tk_eq_eq
+      elsif two == "!="
+        two_kind = TokenKind.tk_bang_eq
+      elsif two == "<="
+        two_kind = TokenKind.tk_lt_eq
+      elsif two == ">="
+        two_kind = TokenKind.tk_gt_eq
+      elsif two == "&&"
+        two_kind = TokenKind.tk_amp_amp
+      elsif two == "||"
+        two_kind = TokenKind.tk_pipe_pipe
+      end
+      if two_kind != nil
+        tokens.push(Token.new(two_kind, two, line, start_col, 0, nil))
+        pos += 2
+        col += 2
+        next
+      end
+    end
+
+    # Single-char punctuation
+    single_kind: TokenKind? = nil
+    if c == '['
+      single_kind = TokenKind.tk_lbracket
+    elsif c == ']'
+      single_kind = TokenKind.tk_rbracket
+    elsif c == '{'
+      single_kind = TokenKind.tk_lbrace
+    elsif c == '}'
+      single_kind = TokenKind.tk_rbrace
+    elsif c == '('
+      single_kind = TokenKind.tk_lparen
+    elsif c == ')'
+      single_kind = TokenKind.tk_rparen
+    elsif c == ';'
+      single_kind = TokenKind.tk_semicolon
+    elsif c == ':'
+      single_kind = TokenKind.tk_colon
+    elsif c == ','
+      single_kind = TokenKind.tk_comma
+    elsif c == '*'
+      single_kind = TokenKind.tk_star
+    elsif c == '='
+      single_kind = TokenKind.tk_equal
+    elsif c == '.'
+      single_kind = TokenKind.tk_dot
+    elsif c == '+'
+      single_kind = TokenKind.tk_plus
+    elsif c == '-'
+      single_kind = TokenKind.tk_minus
+    elsif c == '/'
+      single_kind = TokenKind.tk_slash
+    elsif c == '%'
+      single_kind = TokenKind.tk_percent
+    elsif c == '&'
+      single_kind = TokenKind.tk_amp
+    elsif c == '|'
+      single_kind = TokenKind.tk_pipe
+    elsif c == '^'
+      single_kind = TokenKind.tk_caret
+    elsif c == '~'
+      single_kind = TokenKind.tk_tilde
+    elsif c == '!'
+      single_kind = TokenKind.tk_bang
+    elsif c == '<'
+      single_kind = TokenKind.tk_lt
+    elsif c == '>'
+      single_kind = TokenKind.tk_gt
+    elsif c == '?'
+      single_kind = TokenKind.tk_question
+    end
+
+    if single_kind != nil
+      tokens.push(Token.new(single_kind, source.slice(pos, pos + 1).to_string, line, start_col, 0, nil))
+      pos += 1
+      col += 1
+      next
+    end
+
+    return Result[Array[Token], String].err("UnexpectedCharacter")
+  end
+
+  tokens.push(Token.new(TokenKind.tk_eof, "", line, col, 0, nil))
+  Result[Array[Token], String].ok(tokens)
+end

@@ -2,11 +2,11 @@
 // Copyright (c) 2026 buntatoes
 //
 // Windows DLL domain classification and API-set forwarding map for strict per-DLL
-// symbol and ordinal dispatch. Non-system / application-local PE modules classify
-// as `.unknown` so their imports and `GetProcAddress` queries never bind to
-// builtin Win32/NT/CRT thunks.
+// symbol and ordinal dispatch. Core implementation lives in dll_domain.hln and is
+// compiled to a native LLVM object with a C11 header (`--emit-c-header`) during build.
 
 const std = @import("std");
+const h = @import("dll_domain_h");
 
 pub const DllDomain = enum(u8) {
     /// Non-system / third-party / game-local PE DLL (e.g. love.dll, SDL2.dll, UnityPlayer.dll).
@@ -37,134 +37,31 @@ pub const DllDomain = enum(u8) {
     dxgi_d3d,
 };
 
+inline fn slicePtr(s: []const u8) [*c]u8 {
+    return if (s.len == 0) null else @constCast(s.ptr);
+}
+
 pub fn asciiEqlIgnoreCase(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |ca, cb| {
-        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
-    }
-    return true;
+    return h.vodka_ascii_eql_ignore_case(slicePtr(a), a.len, slicePtr(b), b.len);
 }
 
 pub fn stripDllStem(dll_name: []const u8) []const u8 {
-    var base = dll_name;
-    if (std.mem.lastIndexOfAny(u8, base, "/\\")) |sep| {
-        base = base[sep + 1 ..];
-    }
-    if (base.len >= 4 and asciiEqlIgnoreCase(base[base.len - 4 ..], ".dll")) {
-        base = base[0 .. base.len - 4];
-    }
-    return base;
+    const r = h.vodka_strip_dll_stem(slicePtr(dll_name), dll_name.len);
+    return dll_name[r.start .. r.start + r.len];
 }
 
 /// Maps Windows API-set contract names (`api-ms-win-*`, `ext-ms-win-*`) to their backing host DLL.
 pub fn mapApiSetDll(dll_name: []const u8) []const u8 {
-    const base = if (std.mem.lastIndexOfAny(u8, dll_name, "/\\")) |sep| dll_name[sep + 1 ..] else dll_name;
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-crt-")) return "ucrtbase.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-core-winrt-")) return "combase.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-core-com-")) return "combase.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-core-path-")) return "kernelbase.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-core-")) return "kernelbase.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-security-")) return "advapi32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-eventing-")) return "advapi32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-service-")) return "advapi32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-mm-")) return "winmm.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-gdi-")) return "gdi32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-devices-config-")) return "cfgmgr32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-shcore-") or std.ascii.startsWithIgnoreCase(base, "api-ms-win-shell-")) return "shell32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-shlwapi-") or std.ascii.startsWithIgnoreCase(base, "api-ms-win-core-shlwapi-")) return "shlwapi.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-shlwapi-")) return "shlwapi.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-ole32-")) return "ole32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-advapi32-")) return "advapi32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-version-")) return "version.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-kernel32-")) return "kernel32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-user32-")) return "user32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-downlevel-normaliz-")) return "normaliz.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-power-")) return "powrprof.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "api-ms-win-ntuser-")) return "user32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "ext-ms-win-ntuser-")) return "user32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "ext-ms-win-gdi-")) return "gdi32.dll";
-    if (std.ascii.startsWithIgnoreCase(base, "ext-ms-win-")) return "kernelbase.dll";
+    const mapped = h.vodka_map_api_set_dll(slicePtr(dll_name), dll_name.len);
+    if (mapped.len > 0 and mapped.ptr != null) {
+        return mapped.ptr[0..mapped.len];
+    }
     return dll_name;
 }
 
 /// Classifies a Windows DLL name into its strict dispatch domain, or `.unknown` for non-system DLLs.
 pub fn classifyDll(dll_name: []const u8) DllDomain {
-    const mapped = mapApiSetDll(dll_name);
-    const stem = stripDllStem(mapped);
-    if (stem.len == 0) return .unknown;
-
-    if (asciiEqlIgnoreCase(stem, "ntdll")) return .ntdll;
-    if (asciiEqlIgnoreCase(stem, "opengl32")) return .opengl32;
-    if (asciiEqlIgnoreCase(stem, "vulkan-1")) return .vulkan;
-
-    const dxgi_d3d_list = [_][]const u8{
-        "dxgi", "d3d11", "d3d10", "d3d10_1", "d3d10core", "d3d9", "d3d8", "d3d12", "d3d12core",
-    };
-    for (dxgi_d3d_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .dxgi_d3d;
-    }
-
-    if (asciiEqlIgnoreCase(stem, "ucrtbase") or
-        asciiEqlIgnoreCase(stem, "msvcrt") or
-        std.ascii.startsWithIgnoreCase(stem, "msvcr") or
-        std.ascii.startsWithIgnoreCase(stem, "vcruntime") or
-        std.ascii.startsWithIgnoreCase(stem, "msvcp") or
-        std.ascii.startsWithIgnoreCase(stem, "concrt") or
-        std.ascii.startsWithIgnoreCase(stem, "vcomp"))
-    {
-        return .crt;
-    }
-
-    const user_list = [_][]const u8{
-        "user32", "win32u", "imm32", "uiautomationcore", "comctl32", "comdlg32",
-    };
-    for (user_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .user_imm_uia;
-    }
-
-    const gdi_list = [_][]const u8{
-        "gdi32", "gdi32full", "dwmapi", "uxtheme",
-    };
-    for (gdi_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .gdi_dwm;
-    }
-
-    const com_shell_list = [_][]const u8{
-        "ole32", "combase", "oleaut32", "oleacc", "shell32", "shfolder", "shlwapi", "shcore", "propsys",
-    };
-    for (com_shell_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .ole_com_shell;
-    }
-
-    const net_list = [_][]const u8{
-        "ws2_32", "wsock32", "mswsock", "iphlpapi", "winhttp", "wininet", "dnsapi", "wldap32",
-    };
-    for (net_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .winsock_net;
-    }
-
-    const audio_list = [_][]const u8{
-        "winmm", "dsound", "mmdevapi", "avrt", "ksuser",
-    };
-    for (audio_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .audio_mm;
-    }
-
-    if (asciiEqlIgnoreCase(stem, "hid") or asciiEqlIgnoreCase(stem, "dinput8") or std.ascii.startsWithIgnoreCase(stem, "xinput")) {
-        return .xinput_hid;
-    }
-
-    const kernel_sys_list = [_][]const u8{
-        "kernel32", "kernelbase", "advapi32", "sechost",
-        "bcrypt",   "bcryptprimitives", "crypt32", "cryptsp", "cryptbase", "ncrypt", "wintrust", "secur32", "sspicli",
-        "version",  "psapi",    "dbghelp",  "imagehlp", "setupapi", "cfgmgr32",
-        "powrprof", "normaliz", "rpcrt4",   "ktmw32",   "msi", "userenv", "wtsapi32", "netapi32", "mpr", "pdh",
-    };
-    for (kernel_sys_list) |d| {
-        if (asciiEqlIgnoreCase(stem, d)) return .kernel_advapi_sys;
-    }
-
-    return .unknown;
+    return @enumFromInt(h.vodka_classify_dll(slicePtr(dll_name), dll_name.len));
 }
 
 test "classifyDll maps Windows system DLLs to exact domains and rejects third-party DLLs" {

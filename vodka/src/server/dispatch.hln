@@ -1,0 +1,1071 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodkaserver binary RPC request dispatcher.
+# Serves concurrent clients over AF_UNIX sockets using 64-byte GenericRequest /
+# GenericReply frames backed by Vodka's NT Object, HandleTable, Sync, Registry,
+# Process, Atom, Pipe, IOCP, Mapping, Job, Token, WindowStation, FileLock, and
+# Mailslot kernel subsystems.
+# Routes incoming RPC opcodes with the frantic grace of an octopus on a switchboard.
+
+import "std/map" as map
+import "ntstatus" as nt
+import "object" as obj_mod
+import "handle" as handle_mod
+import "sync" as sync
+import "registry" as reg_mod
+import "wire" as wire
+import "process" as proc_mod
+import "atom" as atom_mod
+import "pipe" as pipe_mod
+import "iocp" as iocp_mod
+import "mapping" as map_mod
+import "job" as job_mod
+import "token" as tok_mod
+import "winstation" as ws_mod
+import "file_lock" as lock_mod
+import "mailslot" as ms_mod
+
+const status_file_lock_conflict: U32 = 0xC0000054
+const status_range_not_locked: U32 = 0xC000007E
+
+const op_ping: I32 = 0
+const op_init_first_thread: I32 = 1
+const op_create_event: I32 = 2
+const op_event_op: I32 = 3
+const op_close_handle: I32 = 4
+const op_reg_set_value: I32 = 5
+const op_reg_get_value: I32 = 6
+const op_create_mutex: I32 = 7
+const op_release_mutex: I32 = 8
+const op_create_semaphore: I32 = 9
+const op_release_semaphore: I32 = 10
+const op_dup_handle: I32 = 11
+const op_flush_registry: I32 = 12
+const op_reg_delete_value: I32 = 13
+const op_create_process: I32 = 14
+const op_terminate_process: I32 = 15
+const op_query_process: I32 = 16
+const op_add_atom: I32 = 17
+const op_find_atom: I32 = 18
+const op_get_atom_name: I32 = 19
+const op_delete_atom: I32 = 20
+const op_create_pipe: I32 = 21
+const op_pipe_write: I32 = 22
+const op_pipe_read: I32 = 23
+const op_create_iocp: I32 = 24
+const op_post_iocp: I32 = 25
+const op_dequeue_iocp: I32 = 26
+const op_create_mapping: I32 = 27
+const op_query_mapping: I32 = 28
+const op_create_job: I32 = 29
+const op_assign_job: I32 = 30
+const op_query_job: I32 = 31
+const op_create_token: I32 = 32
+const op_check_privilege: I32 = 33
+const op_open_winstation: I32 = 34
+const op_set_clipboard: I32 = 35
+const op_get_clipboard: I32 = 36
+const op_lock_file: I32 = 37
+const op_unlock_file: I32 = 38
+const op_create_mailslot: I32 = 39
+const op_mailslot_write: I32 = 40
+const op_mailslot_read: I32 = 41
+const op_get_kernel_stats: I32 = 42
+
+const event_op_pulse: U32 = 0
+const event_op_set: U32 = 1
+const event_op_reset: U32 = 2
+
+def find_nul_byte(data: Slice[U8], start: Usize) -> Usize?
+  i = start
+  while i < data.len
+    if data[i] == 0
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def append_slice_bytes(dst: Array[U8], src: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < src.len
+    dst.push(src[i])
+    i += 1
+  end
+end
+
+def append_str_bytes(dst: Array[U8], s: String) -> Void
+  append_slice_bytes(dst, s.slice(0, s.len))
+end
+
+def clear_bytes(arr: Array[U8]) -> Void
+  while arr.len > 0
+    _ = arr.pop
+  end
+end
+
+def slice_to_string_range(data: Slice[U8], start: Usize, stop: Usize) -> String
+  if stop <= start
+    return ""
+  end
+  out = Array[U8].new()
+  i = start
+  while i < stop
+    out.push(data[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def slice_copy_range(data: Slice[U8], start: Usize, stop: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i = start
+  while i < stop
+    out.push(data[i])
+    i += 1
+  end
+  out
+end
+
+class ServerKernel
+  namespace: Namespace
+  handles: HandleTable
+  reg: Registry
+  proc_table: ProcessTable
+  atoms: AtomTable
+  pipes: PipeManager
+  pipe_instances: Map[U32, PipeInstance]
+  iocps: Map[U32, IoCompletionPort]
+  mappings: Map[U32, SectionMapping]
+  jobs: Map[U32, JobObject]
+  tokens: Map[U32, Token]
+  winstations: Array[WindowStation]
+  clipboard_data: Map[U32, Array[U8]]
+  locks: FileLockTable
+  mailslots: MailslotManager
+  mailslot_handles: Map[U32, Mailslot]
+  server_start: I64
+  next_pid: U32
+  next_tid: U32
+  next_obj_id: U32
+  requests_served: U64
+
+  def initialize()
+    @namespace = Namespace.new()
+    @handles = HandleTable.new()
+    @reg = Registry.new()
+    @proc_table = ProcessTable.new()
+    @atoms = AtomTable.new()
+    @pipes = PipeManager.new()
+    @pipe_instances = Map[U32, PipeInstance].new()
+    @iocps = Map[U32, IoCompletionPort].new()
+    @mappings = Map[U32, SectionMapping].new()
+    @jobs = Map[U32, JobObject].new()
+    @tokens = Map[U32, Token].new()
+    @winstations = Array[WindowStation].new()
+    @clipboard_data = Map[U32, Array[U8]].new()
+    @locks = FileLockTable.new()
+    @mailslots = MailslotManager.new()
+    @mailslot_handles = Map[U32, Mailslot].new()
+    @server_start = nt.current_nt_time()
+    @next_pid = 100
+    @next_tid = 104
+    @next_obj_id = 1
+    @requests_served = 0
+
+    # Pre-populate default interactive WindowStation "WinSta0"
+    default_name = obj_mod.utf8_to_utf16("WinSta0")
+    @winstations.push(WindowStation.new(default_name.as_slice))
+  end
+
+  def deinit() -> Void
+    @proc_table.deinit()
+    @handles.deinit()
+    @namespace.deinit()
+  end
+
+  def alloc_obj_id() -> U32
+    id = @next_obj_id
+    if @next_obj_id == 0xFFFFFFFF
+      @next_obj_id = 1
+    else
+      @next_obj_id += 1
+    end
+    id
+  end
+
+  def dispatch(req: GenericRequest, req_vararg: Slice[U8], reply_vararg: Array[U8]) -> GenericReply
+    @requests_served += 1
+    clear_bytes(reply_vararg)
+
+    rep = GenericReply.zero()
+    op = req.get_req()
+
+    if op == op_ping
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, 0x564F444B)
+      rep.write_u64(16, @requests_served)
+      return rep
+    elsif op == op_init_first_thread
+      pid = @next_pid
+      tid = @next_tid
+      @next_pid += 4
+      @next_tid += 4
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, pid)
+      rep.write_u32(12, tid)
+      rep.write_i64(16, @server_start)
+      return rep
+    elsif op == op_create_event
+      manual = req.read_u32(12) != 0
+      init_state = req.read_u32(16) != 0
+      access = req.read_u32(20)
+      if access == 0
+        access = 0x001F0003
+      end
+      ev = Event.new(manual, init_state)
+      obj = obj_mod.create_event_object(ev)
+      if req_vararg.len > 0
+        name16 = obj_mod.utf8_to_utf16(req_vararg.to_string)
+        lres = @namespace.link(obj, name16.as_slice, true)
+        match lres
+        when .err(_)
+          obj.release()
+          return wire.make_error_reply(nt.status_object_name_collision)
+        when .ok(_)
+        end
+      end
+      hres = @handles.alloc_handle(obj, access, 0)
+      obj.release()
+      match hres
+      when .err(_)
+        return wire.make_error_reply(nt.status_no_memory)
+      when .ok(h)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, h)
+        return rep
+      end
+    elsif op == op_event_op
+      h = req.read_u32(12)
+      kind = req.read_u32(16)
+      ores = @handles.get_object(h, 0, ObjectType.event)
+      match ores
+      when .err(_)
+        return wire.make_error_reply(nt.status_invalid_handle)
+      when .ok(obj)
+        ev = obj.event_payload
+        if ev == nil
+          return wire.make_error_reply(nt.status_invalid_handle)
+        end
+        prev = false
+        if kind == event_op_set
+          prev = ev.set()
+        elsif kind == event_op_reset
+          prev = ev.reset()
+        elsif kind == event_op_pulse
+          prev = ev.set()
+          _ = ev.reset()
+        else
+          return wire.make_error_reply(nt.status_invalid_parameter)
+        end
+        pv: U32 = 0
+        if prev
+          pv = 1
+        end
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, pv)
+        return rep
+      end
+    elsif op == op_close_handle
+      h = req.read_u32(12)
+      cres = @handles.close_handle(h)
+      match cres
+      when .err(e)
+        if e == HandleError.not_closable
+          return wire.make_error_reply(nt.status_handle_not_closable)
+        end
+        return wire.make_error_reply(nt.status_invalid_handle)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        return rep
+      end
+    elsif op == op_reg_set_value
+      n1 = find_nul_byte(req_vararg, 0)
+      if n1 == nil
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      n2 = find_nul_byte(req_vararg, n1 + 1)
+      if n2 == nil
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      path = slice_to_string_range(req_vararg, 0, n1)
+      name = slice_to_string_range(req_vararg, n1 + 1, n2)
+      val_arr = slice_copy_range(req_vararg, n2 + 1, req_vararg.len)
+      raw_type = req.read_u32(12)
+      rtype = raw_type
+      if rtype == 0
+        rtype = reg_mod.reg_sz
+      end
+      key = @reg.root.open_or_create_path(path)
+      key.set_value(name, rtype, val_arr.as_slice)
+      rep.set_error(nt.status_success)
+      return rep
+    elsif op == op_reg_get_value
+      n1 = find_nul_byte(req_vararg, 0)
+      if n1 == nil
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      n2 = find_nul_byte(req_vararg, n1 + 1)
+      name_end = req_vararg.len
+      if n2 != nil
+        name_end = n2
+      end
+      path = slice_to_string_range(req_vararg, 0, n1)
+      name = slice_to_string_range(req_vararg, n1 + 1, name_end)
+      key = @reg.root.open_path(path)
+      if key == nil
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      end
+      val = key.get_value(name)
+      if val == nil
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      end
+      if val.data.len > req.get_reply_size().to_usize
+        rep.set_error(nt.status_buffer_too_small)
+        rep.write_u32(8, val.data.len.to_u32)
+        rep.write_u32(12, val.reg_type)
+        return rep
+      end
+      append_slice_bytes(reply_vararg, val.data.as_slice)
+      rep.set_error(nt.status_success)
+      rep.set_reply_size(val.data.len.to_u32)
+      rep.write_u32(12, val.reg_type)
+      return rep
+    elsif op == op_reg_delete_value
+      n1 = find_nul_byte(req_vararg, 0)
+      if n1 == nil
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      n2 = find_nul_byte(req_vararg, n1 + 1)
+      name_end = req_vararg.len
+      if n2 != nil
+        name_end = n2
+      end
+      path = slice_to_string_range(req_vararg, 0, n1)
+      name = slice_to_string_range(req_vararg, n1 + 1, name_end)
+      key = @reg.root.open_path(path)
+      if key == nil
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      end
+      if !key.delete_value(name)
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      end
+      rep.set_error(nt.status_success)
+      return rep
+    elsif op == op_create_mutex
+      owned = req.read_u32(12) != 0
+      tid = req.read_u32(16)
+      if tid == 0
+        tid = 1
+      end
+      mtx = Mutex.new()
+      if owned
+        _ = mtx.acquire(tid)
+      end
+      obj = obj_mod.create_mutex_object(mtx)
+      hres = @handles.alloc_handle(obj, 0x001F0001, 0)
+      obj.release()
+      match hres
+      when .err(_)
+        return wire.make_error_reply(nt.status_no_memory)
+      when .ok(h)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, h)
+        return rep
+      end
+    elsif op == op_release_mutex
+      h = req.read_u32(12)
+      tid = req.read_u32(16)
+      if tid == 0
+        tid = 1
+      end
+      ores = @handles.get_object(h, 0, ObjectType.mutex)
+      match ores
+      when .err(_)
+        return wire.make_error_reply(nt.status_invalid_handle)
+      when .ok(obj)
+        mtx = obj.mutex_payload
+        if mtx == nil
+          return wire.make_error_reply(nt.status_invalid_handle)
+        end
+        rres = mtx.release(tid)
+        match rres
+        when .err(_)
+          return wire.make_error_reply(nt.status_mutant_not_owned)
+        when .ok(prev)
+          rep.set_error(nt.status_success)
+          rep.write_u32(8, prev)
+          return rep
+        end
+      end
+    elsif op == op_create_semaphore
+      init_count = req.read_u32(12)
+      max_count = req.read_u32(16)
+      if max_count == 0 or init_count > max_count
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      sem = Semaphore.new(init_count, max_count)
+      obj = obj_mod.create_semaphore_object(sem)
+      hres = @handles.alloc_handle(obj, 0x001F0003, 0)
+      obj.release()
+      match hres
+      when .err(_)
+        return wire.make_error_reply(nt.status_no_memory)
+      when .ok(h)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, h)
+        return rep
+      end
+    elsif op == op_release_semaphore
+      h = req.read_u32(12)
+      add_count = req.read_u32(16)
+      ores = @handles.get_object(h, 0, ObjectType.semaphore)
+      match ores
+      when .err(_)
+        return wire.make_error_reply(nt.status_invalid_handle)
+      when .ok(obj)
+        sem = obj.sem_payload
+        if sem == nil
+          return wire.make_error_reply(nt.status_invalid_handle)
+        end
+        rres = sem.release(add_count)
+        match rres
+        when .err(_)
+          return wire.make_error_reply(nt.status_semaphore_limit_exceeded)
+        when .ok(prev)
+          rep.set_error(nt.status_success)
+          rep.write_u32(8, prev)
+          return rep
+        end
+      end
+    elsif op == op_dup_handle
+      src_h = req.read_u32(12)
+      opts = req.read_u32(16)
+      dres = @handles.duplicate_handle(src_h, @handles, 0, 0, opts | handle_mod.duplicate_same_access)
+      match dres
+      when .err(_)
+        return wire.make_error_reply(nt.status_invalid_handle)
+      when .ok(new_h)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, new_h)
+        return rep
+      end
+    elsif op == op_flush_registry
+      text = @reg.serialize_reg_text()
+      if text.len <= req.get_reply_size().to_usize
+        append_str_bytes(reply_vararg, text)
+        rep.set_reply_size(text.len.to_u32)
+      end
+      rep.set_error(nt.status_success)
+      return rep
+
+    # ---- Process subsystem (14..16) ----
+    elsif op == op_create_process
+      parent_pid = req.read_u32(12)
+      inherit = req.read_u32(16) != 0
+      image_name = "vodka.exe"
+      if req_vararg.len > 0
+        image_name = req_vararg.to_string
+      end
+      pres = @proc_table.create_process(parent_pid, image_name, image_name, "C:\\", "Default", inherit)
+      match pres
+      when .err(_)
+        return wire.make_error_reply(nt.status_no_memory)
+      when .ok(proc)
+        tres = @proc_table.create_thread(proc.pid, 0, false)
+        match tres
+        when .err(_)
+          return wire.make_error_reply(nt.status_no_memory)
+        when .ok(thr)
+          rep.set_error(nt.status_success)
+          rep.write_u32(8, proc.pid)
+          rep.write_u32(12, thr.tid)
+          return rep
+        end
+      end
+    elsif op == op_terminate_process
+      pid = req.read_u32(12)
+      exit_code = req.read_u32(16)
+      tres = @proc_table.terminate_process(pid, exit_code)
+      match tres
+      when .err(_)
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      when .ok(_)
+        _ = @locks.release_process_locks(pid)
+        rep.set_error(nt.status_success)
+        return rep
+      end
+    elsif op == op_query_process
+      pid = req.read_u32(12)
+      proc = @proc_table.get_process(pid)
+      if proc == nil
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      end
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, proc.pid)
+      rep.write_u32(12, proc.parent_pid)
+      rep.write_u32(16, proc.state.to_u32)
+      rep.write_u32(20, proc.exit_code)
+      rep.write_u32(24, proc.thread_ids.len.to_u32)
+      img = proc.startup_info.image_path
+      if img.len > 0 and img.len <= req.get_reply_size().to_usize
+        append_str_bytes(reply_vararg, img)
+        rep.set_reply_size(img.len.to_u32)
+      end
+      return rep
+
+    # ---- Atom subsystem (17..20) ----
+    elsif op == op_add_atom
+      if req_vararg.len == 0
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      ares = @atoms.add_atom_utf8(req_vararg.to_string)
+      match ares
+      when .err(_)
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(atom_val)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, atom_val.to_u32)
+        return rep
+      end
+    elsif op == op_find_atom
+      if req_vararg.len == 0
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      fres = @atoms.find_atom_utf8(req_vararg.to_string)
+      match fres
+      when .err(e)
+        if e == AtomError.atom_not_found
+          return wire.make_error_reply(nt.status_object_name_not_found)
+        end
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(atom_val)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, atom_val.to_u32)
+        return rep
+      end
+    elsif op == op_get_atom_name
+      raw_atom = req.read_u32(12)
+      if raw_atom == 0 or raw_atom > 0xFFFF
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      wbuf = StaticArray[U16, 255].zero()
+      gres = @atoms.get_atom_name(raw_atom.to_u16, wbuf.as_slice)
+      match gres
+      when .err(e)
+        if e == AtomError.atom_not_found
+          return wire.make_error_reply(nt.status_object_name_not_found)
+        elsif e == AtomError.buffer_too_small
+          return wire.make_error_reply(nt.status_buffer_too_small)
+        end
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(wlen)
+        utf8 = obj_mod.utf16_to_utf8(wbuf.as_slice.slice(0, wlen))
+        if utf8.len > req.get_reply_size().to_usize
+          rep.set_error(nt.status_buffer_too_small)
+          rep.write_u32(8, utf8.len.to_u32)
+          return rep
+        end
+        append_str_bytes(reply_vararg, utf8)
+        rep.set_error(nt.status_success)
+        rep.set_reply_size(utf8.len.to_u32)
+        rep.write_u32(8, utf8.len.to_u32)
+        return rep
+      end
+    elsif op == op_delete_atom
+      raw_atom = req.read_u32(12)
+      if raw_atom == 0 or raw_atom > 0xFFFF
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      dres = @atoms.delete_atom(raw_atom.to_u16)
+      match dres
+      when .err(e)
+        if e == AtomError.atom_not_found
+          return wire.make_error_reply(nt.status_object_name_not_found)
+        end
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        return rep
+      end
+
+    # ---- Named Pipe subsystem (21..23) ----
+    elsif op == op_create_pipe
+      if req_vararg.len == 0
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      raw_buf = req.read_u32(12)
+      buf_size: Usize = 4096
+      if raw_buf != 0
+        buf_size = raw_buf.to_usize
+      end
+      mode_raw = req.read_u32(16)
+      pmode = PipeMode.byte_mode
+      if mode_raw == 1
+        pmode = PipeMode.message
+      end
+      max_inst = req.read_u32(20)
+      if max_inst == 0
+        max_inst = pipe_mod.unlimited_instances
+      end
+      name16 = obj_mod.utf8_to_utf16(req_vararg.to_string)
+      pres = @pipes.create_named_pipe(name16.as_slice, pmode, PipeDirection.duplex, max_inst, buf_size, buf_size)
+      match pres
+      when .err(e)
+        if e == PipeError.max_instances_reached
+          return wire.make_error_reply(nt.status_access_denied)
+        end
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(inst)
+        _ = inst.accept_client()
+        pipe_id = self.alloc_obj_id()
+        @pipe_instances.set(pipe_id, inst)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, pipe_id)
+        return rep
+      end
+    elsif op == op_pipe_write
+      pipe_id = req.read_u32(12)
+      sender_raw = req.read_u32(16)
+      sender = PipeEnd.client
+      if sender_raw == 1
+        sender = PipeEnd.server
+      end
+      inst = @pipe_instances.get(pipe_id)
+      if inst == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      wres = inst.write(sender, req_vararg)
+      match wres
+      when .err(e)
+        if e == PipeError.buffer_full
+          return wire.make_error_reply(nt.status_buffer_overflow)
+        end
+        return wire.make_error_reply(nt.status_unsuccessful)
+      when .ok(written)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, written.to_u32)
+        return rep
+      end
+    elsif op == op_pipe_read
+      pipe_id = req.read_u32(12)
+      reader_raw = req.read_u32(16)
+      reader = PipeEnd.server
+      if reader_raw == 1
+        reader = PipeEnd.client
+      end
+      inst = @pipe_instances.get(pipe_id)
+      if inst == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      cap: Usize = req.get_reply_size().to_usize
+      if cap > 65536
+        cap = 65536
+      end
+      if cap == 0
+        return wire.make_error_reply(nt.status_buffer_too_small)
+      end
+      tmp = Array[U8].new()
+      ti: Usize = 0
+      while ti < cap
+        tmp.push(0)
+        ti += 1
+      end
+      rres = inst.read(reader, tmp.as_slice)
+      match rres
+      when .err(e)
+        if e == PipeError.buffer_empty
+          return wire.make_error_reply(nt.status_no_more_entries)
+        end
+        return wire.make_error_reply(nt.status_unsuccessful)
+      when .ok(res)
+        append_slice_bytes(reply_vararg, tmp.as_slice.slice(0, res.bytes_read))
+        rep.set_error(nt.status_success)
+        rep.set_reply_size(res.bytes_read.to_u32)
+        rep.write_u32(8, res.bytes_read.to_u32)
+        md: U32 = 0
+        if res.more_data
+          md = 1
+        end
+        rep.write_u32(12, md)
+        return rep
+      end
+
+    # ---- IOCP subsystem (24..26) ----
+    elsif op == op_create_iocp
+      max_conc = req.read_u32(12)
+      port = IoCompletionPort.new(max_conc)
+      iocp_id = self.alloc_obj_id()
+      @iocps.set(iocp_id, port)
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, iocp_id)
+      return rep
+    elsif op == op_post_iocp
+      iocp_id = req.read_u32(12)
+      key = req.read_u64(16)
+      bytes = req.read_u64(24)
+      overlapped = req.read_u64(32)
+      status = req.read_u32(40)
+      port = @iocps.get(iocp_id)
+      if port == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      pres = port.post_status(key.to_usize, overlapped.to_usize, status, bytes.to_usize)
+      match pres
+      when .err(_)
+        return wire.make_error_reply(nt.status_no_memory)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        return rep
+      end
+    elsif op == op_dequeue_iocp
+      iocp_id = req.read_u32(12)
+      enforce = req.read_u32(16) != 0
+      port = @iocps.get(iocp_id)
+      if port == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      pkt = port.dequeue(enforce)
+      if pkt == nil
+        return wire.make_error_reply(nt.status_timeout)
+      end
+      rep.set_error(nt.status_success)
+      rep.write_u64(8, pkt.key.to_u64)
+      rep.write_u64(16, pkt.information.to_u64)
+      rep.write_u64(24, pkt.apc.to_u64)
+      rep.write_u32(32, pkt.status)
+      return rep
+
+    # ---- Section / File Mapping subsystem (27..28) ----
+    elsif op == op_create_mapping
+      max_size = req.read_u64(12)
+      protect = req.read_u32(20)
+      if protect == 0
+        protect = map_mod.page_readwrite
+      end
+      attrs = req.read_u32(24)
+      if attrs == 0
+        attrs = map_mod.sec_commit
+      end
+      map_id = self.alloc_obj_id()
+      sres = map_mod.create_section_mapping(map_id, max_size, protect, attrs, -1)
+      match sres
+      when .err(_)
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(sec)
+        @mappings.set(map_id, sec)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, map_id)
+        rep.write_u64(16, sec.max_size)
+        return rep
+      end
+    elsif op == op_query_mapping
+      map_id = req.read_u32(12)
+      sec = @mappings.get(map_id)
+      if sec == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      rep.set_error(nt.status_success)
+      rep.write_u64(8, sec.max_size)
+      rep.write_u64(16, sec.committed_size)
+      rep.write_u32(24, sec.protect)
+      rep.write_u32(28, sec.attributes)
+      rep.write_u32(32, sec.backing.to_u32)
+      rep.write_u32(36, sec.views.len.to_u32)
+      return rep
+
+    # ---- Job Object subsystem (29..31) ----
+    elsif op == op_create_job
+      limit_flags = req.read_u32(12)
+      active_limit = req.read_u32(16)
+      jb = JobObject.new()
+      if limit_flags != 0
+        lim = JobLimits.zero()
+        lim.flags = limit_flags
+        lim.active_process_limit = active_limit
+        jb.set_limits(lim)
+      end
+      job_id = self.alloc_obj_id()
+      @jobs.set(job_id, jb)
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, job_id)
+      return rep
+    elsif op == op_assign_job
+      job_id = req.read_u32(12)
+      pid = req.read_u32(16)
+      jb = @jobs.get(job_id)
+      if jb == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      ares = jb.assign_process(pid)
+      match ares
+      when .err(_)
+        return wire.make_error_reply(nt.status_access_denied)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, jb.active_processes)
+        return rep
+      end
+    elsif op == op_query_job
+      job_id = req.read_u32(12)
+      jb = @jobs.get(job_id)
+      if jb == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, jb.active_processes)
+      rep.write_u32(12, jb.total_processes_ever)
+      term_v: U32 = 0
+      if jb.terminated
+        term_v = 1
+      end
+      rep.write_u32(16, term_v)
+      rep.write_u32(20, jb.limits.flags)
+      rep.write_u64(24, jb.peak_job_memory)
+      return rep
+
+    # ---- Security Token subsystem (32..33) ----
+    elsif op == op_create_token
+      pid = req.read_u32(12)
+      user_only = req.read_u32(16) != 0
+      tok = tok_mod.create_default_admin()
+      if user_only
+        tok = tok_mod.create_default_user()
+      end
+      if pid != 0
+        tok.token_id = Luid.new(tok.token_id.low_part + pid, tok.token_id.high_part)
+      end
+      tok_id = self.alloc_obj_id()
+      @tokens.set(tok_id, tok)
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, tok_id)
+      adm: U32 = 0
+      if tok.is_administrator()
+        adm = 1
+      end
+      rep.write_u32(12, adm)
+      return rep
+    elsif op == op_check_privilege
+      tok_id = req.read_u32(12)
+      low = req.read_u32(16)
+      high = req.read_i32(20)
+      tok = @tokens.get(tok_id)
+      if tok == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      has_priv: U32 = 0
+      if tok.has_privilege(Luid.new(low, high))
+        has_priv = 1
+      end
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, has_priv)
+      return rep
+
+    # ---- WindowStation & Clipboard subsystem (34..36) ----
+    elsif op == op_open_winstation
+      ws_name = "WinSta0"
+      if req_vararg.len > 0
+        ws_name = req_vararg.to_string
+      end
+      name16 = obj_mod.utf8_to_utf16(ws_name)
+      wi: Usize = 0
+      while wi < @winstations.len
+        ws = @winstations[wi]
+        if obj_mod.utf16_eql(ws.name.as_slice, name16.as_slice, true)
+          rep.set_error(nt.status_success)
+          rep.write_u32(8, (wi + 1).to_u32)
+          rep.write_u32(12, ws.clipboard_seq_num)
+          return rep
+        end
+        wi += 1
+      end
+      new_ws = WindowStation.new(name16.as_slice)
+      @winstations.push(new_ws)
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, @winstations.len.to_u32)
+      rep.write_u32(12, new_ws.clipboard_seq_num)
+      return rep
+    elsif op == op_set_clipboard
+      fmt = req.read_u32(12)
+      dup = slice_copy_range(req_vararg, 0, req_vararg.len)
+      @clipboard_data.set(fmt, dup)
+      seq: U32 = 1
+      if @winstations.len > 0
+        @winstations[0].clipboard_seq_num = @winstations[0].clipboard_seq_num + 1
+        seq = @winstations[0].clipboard_seq_num
+      end
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, seq)
+      return rep
+    elsif op == op_get_clipboard
+      fmt = req.read_u32(12)
+      data = @clipboard_data.get(fmt)
+      if data == nil
+        return wire.make_error_reply(nt.status_object_name_not_found)
+      end
+      if data.len > req.get_reply_size().to_usize
+        rep.set_error(nt.status_buffer_too_small)
+        rep.write_u32(8, data.len.to_u32)
+        return rep
+      end
+      append_slice_bytes(reply_vararg, data.as_slice)
+      rep.set_error(nt.status_success)
+      rep.set_reply_size(data.len.to_u32)
+      rep.write_u32(8, data.len.to_u32)
+      return rep
+
+    # ---- Byte-Range File Lock subsystem (37..38) ----
+    elsif op == op_lock_file
+      file_id = req.read_u64(12)
+      offset = req.read_u64(20)
+      length = req.read_u64(28)
+      exclusive = req.read_u32(36) != 0
+      owner_pid = req.read_u32(40)
+      if owner_pid == 0
+        owner_pid = 1
+      end
+      owner_handle = req.read_u32(44)
+      if owner_handle == 0
+        owner_handle = 4
+      end
+      lres = @locks.lock_range(file_id, owner_pid, owner_handle, offset, length, exclusive)
+      match lres
+      when .err(e)
+        if e == LockError.lock_conflict
+          return wire.make_error_reply(status_file_lock_conflict)
+        end
+        return wire.make_error_reply(nt.status_unsuccessful)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        return rep
+      end
+    elsif op == op_unlock_file
+      file_id = req.read_u64(12)
+      offset = req.read_u64(20)
+      length = req.read_u64(28)
+      owner_pid = req.read_u32(36)
+      if owner_pid == 0
+        owner_pid = 1
+      end
+      owner_handle = req.read_u32(40)
+      if owner_handle == 0
+        owner_handle = 4
+      end
+      ures = @locks.unlock_range(file_id, owner_pid, owner_handle, offset, length)
+      match ures
+      when .err(e)
+        if e == LockError.range_not_locked
+          return wire.make_error_reply(status_range_not_locked)
+        end
+        return wire.make_error_reply(nt.status_unsuccessful)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        return rep
+      end
+
+    # ---- Mailslot subsystem (39..41) ----
+    elsif op == op_create_mailslot
+      if req_vararg.len == 0
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      end
+      max_msg_size = req.read_u32(12)
+      read_timeout = req.read_i64(16)
+      name16 = obj_mod.utf8_to_utf16(req_vararg.to_string)
+      mres = @mailslots.create(name16.as_slice, max_msg_size, read_timeout)
+      match mres
+      when .err(e)
+        if e == MailslotError.mailslot_exists
+          return wire.make_error_reply(nt.status_object_name_collision)
+        end
+        return wire.make_error_reply(nt.status_invalid_parameter)
+      when .ok(ms)
+        slot_id = self.alloc_obj_id()
+        @mailslot_handles.set(slot_id, ms)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, slot_id)
+        return rep
+      end
+    elsif op == op_mailslot_write
+      slot_id = req.read_u32(12)
+      ms = @mailslot_handles.get(slot_id)
+      if ms == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      wres = ms.write_message(req_vararg)
+      match wres
+      when .err(e)
+        if e == MailslotError.message_too_large
+          return wire.make_error_reply(nt.status_buffer_overflow)
+        end
+        return wire.make_error_reply(nt.status_unsuccessful)
+      when .ok(_)
+        rep.set_error(nt.status_success)
+        rep.write_u32(8, req_vararg.len.to_u32)
+        return rep
+      end
+    elsif op == op_mailslot_read
+      slot_id = req.read_u32(12)
+      ms = @mailslot_handles.get(slot_id)
+      if ms == nil
+        return wire.make_error_reply(nt.status_invalid_handle)
+      end
+      peeked = ms.peek_message()
+      if peeked == nil
+        return wire.make_error_reply(nt.status_no_more_entries)
+      end
+      if peeked.len > req.get_reply_size().to_usize
+        rep.set_error(nt.status_buffer_too_small)
+        rep.write_u32(8, peeked.len.to_u32)
+        return rep
+      end
+      tmp = Array[U8].new()
+      mi: Usize = 0
+      while mi < peeked.len
+        tmp.push(0)
+        mi += 1
+      end
+      rres = ms.read_message(tmp.as_slice)
+      match rres
+      when .err(_)
+        return wire.make_error_reply(nt.status_unsuccessful)
+      when .ok(n)
+        append_slice_bytes(reply_vararg, tmp.as_slice.slice(0, n))
+        rep.set_error(nt.status_success)
+        rep.set_reply_size(n.to_u32)
+        rep.write_u32(8, n.to_u32)
+        return rep
+      end
+
+    # ---- Kernel Telemetry / Stats (42) ----
+    elsif op == op_get_kernel_stats
+      rep.set_error(nt.status_success)
+      rep.write_u32(8, @proc_table.process_count().to_u32)
+      rep.write_u32(12, @atoms.active_string_atom_count().to_u32)
+      rep.write_u32(16, @pipe_instances.len().to_u32)
+      rep.write_u32(20, @iocps.len().to_u32)
+      rep.write_u32(24, @mappings.len().to_u32)
+      rep.write_u32(28, @jobs.len().to_u32)
+      rep.write_u32(32, @tokens.len().to_u32)
+      rep.write_u32(36, @locks.count().to_u32)
+      rep.write_u32(40, @mailslots.slots.len.to_u32)
+      rep.write_u32(44, @handles.active_count())
+      rep.write_u32(48, @winstations.len.to_u32)
+      rep.write_u64(56, @requests_served)
+      return rep
+    end
+
+    wire.make_error_reply(nt.status_not_implemented)
+  end
+end

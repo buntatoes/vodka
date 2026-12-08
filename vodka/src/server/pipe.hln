@@ -1,0 +1,502 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Named Pipe server/client engine: byte-stream and message-framed modes,
+# full-duplex ring buffers, connect/disconnect/peek/transact state machine, and
+# max-instance enforcement.
+# Named pipes: pneumatic tubes for bytes wearing tiny brass goggles.
+
+import "std/result"
+import "object" as obj_mod
+
+@[repr(U8)]
+enum PipeMode
+  byte_mode = 0
+  message = 1
+end
+
+@[repr(U8)]
+enum PipeDirection
+  inbound = 0
+  outbound = 1
+  duplex = 2
+end
+
+@[repr(U8)]
+enum PipeState
+  listening = 0
+  connected = 1
+  closing = 2
+  disconnected = 3
+end
+
+@[repr(U8)]
+enum PipeEnd
+  server = 0
+  client = 1
+end
+
+const unlimited_instances: U32 = 255
+
+@[repr(U8)]
+enum PipeError
+  pipe_not_found = 0
+  max_instances_reached = 1
+  invalid_state = 2
+  broken_pipe = 3
+  buffer_full = 4
+  buffer_empty = 5
+  more_data = 6
+  access_denied = 7
+  invalid_parameter = 8
+end
+
+struct PeekResult
+  bytes_copied: Usize
+  total_available: Usize
+  bytes_left_in_message: Usize
+end
+
+struct ReadResult
+  bytes_read: Usize
+  more_data: Bool
+end
+
+def min_usize(a: Usize, b: Usize) -> Usize
+  if a < b
+    return a
+  end
+  b
+end
+
+def max_usize(a: Usize, b: Usize) -> Usize
+  if a > b
+    return a
+  end
+  b
+end
+
+def ordered_remove_usize(arr: Array[Usize], idx: Usize) -> Void
+  j = idx
+  while j + 1 < arr.len
+    arr[j] = arr[j + 1]
+    j += 1
+  end
+  _ = arr.pop
+end
+
+# Fixed-capacity byte ring buffer with optional message-boundary queue.
+class PipeBuffer
+  data: Array[U8]
+  head: Usize
+  tail: Usize
+  len: Usize
+  msg_sizes: Array[Usize]
+
+  def initialize(buf_capacity: Usize)
+    cap = max_usize(buf_capacity, 64)
+    @data = Array[U8].new()
+    i: Usize = 0
+    while i < cap
+      @data.push(0)
+      i += 1
+    end
+    @head = 0
+    @tail = 0
+    @len = 0
+    @msg_sizes = Array[Usize].new()
+  end
+
+  def capacity() -> Usize
+    @data.len
+  end
+
+  def available_write() -> Usize
+    @data.len - @len
+  end
+
+  def clear() -> Void
+    @head = 0
+    @tail = 0
+    @len = 0
+    @msg_sizes = Array[Usize].new()
+  end
+
+  def write_bytes(src: Slice[U8], record_message: Bool) -> Result[Usize, PipeError]
+    if src.len == 0
+      if record_message
+        @msg_sizes.push(0)
+      end
+      return Result[Usize, PipeError].ok(0)
+    end
+    avail = self.available_write()
+    if record_message
+      if src.len > avail
+        return Result[Usize, PipeError].err(PipeError.buffer_full)
+      end
+    else
+      if avail == 0
+        return Result[Usize, PipeError].err(PipeError.buffer_full)
+      end
+    end
+
+    to_write = min_usize(src.len, avail)
+    cap = @data.len
+    first = min_usize(to_write, cap - @tail)
+    i: Usize = 0
+    while i < first
+      @data[@tail + i] = src[i]
+      i += 1
+    end
+    if to_write > first
+      rem = to_write - first
+      j: Usize = 0
+      while j < rem
+        @data[j] = src[first + j]
+        j += 1
+      end
+    end
+    @tail = (@tail + to_write) % cap
+    @len += to_write
+
+    if record_message
+      @msg_sizes.push(to_write)
+    end
+    Result[Usize, PipeError].ok(to_write)
+  end
+
+  def peek_bytes(dst: Slice[U8], message_mode: Bool) -> PeekResult
+    msg_len = @len
+    if message_mode and @msg_sizes.len > 0
+      msg_len = @msg_sizes[0]
+    end
+    to_copy = min_usize(dst.len, min_usize(msg_len, @len))
+    if to_copy > 0
+      cap = @data.len
+      first = min_usize(to_copy, cap - @head)
+      i: Usize = 0
+      while i < first
+        dst[i] = @data[@head + i]
+        i += 1
+      end
+      if to_copy > first
+        rem = to_copy - first
+        j: Usize = 0
+        while j < rem
+          dst[first + j] = @data[j]
+          j += 1
+        end
+      end
+    end
+    left: Usize = 0
+    if message_mode
+      left = msg_len - to_copy
+    end
+    PeekResult.new(to_copy, @len, left)
+  end
+
+  def read_bytes(dst: Slice[U8], message_mode: Bool) -> Result[ReadResult, PipeError]
+    if @len == 0 and (!message_mode or @msg_sizes.len == 0)
+      return Result[ReadResult, PipeError].err(PipeError.buffer_empty)
+    end
+
+    cap = @data.len
+    if message_mode and @msg_sizes.len > 0
+      msg_len = @msg_sizes[0]
+      to_read = min_usize(dst.len, msg_len)
+      if to_read > 0
+        first = min_usize(to_read, cap - @head)
+        i: Usize = 0
+        while i < first
+          dst[i] = @data[@head + i]
+          i += 1
+        end
+        if to_read > first
+          rem = to_read - first
+          j: Usize = 0
+          while j < rem
+            dst[first + j] = @data[j]
+            j += 1
+          end
+        end
+        @head = (@head + to_read) % cap
+        @len -= to_read
+      end
+      if to_read < msg_len
+        @msg_sizes[0] = msg_len - to_read
+        return Result[ReadResult, PipeError].ok(ReadResult.new(to_read, true))
+      else
+        ordered_remove_usize(@msg_sizes, 0)
+        return Result[ReadResult, PipeError].ok(ReadResult.new(to_read, false))
+      end
+    end
+
+    to_read = min_usize(dst.len, @len)
+    first = min_usize(to_read, cap - @head)
+    i: Usize = 0
+    while i < first
+      dst[i] = @data[@head + i]
+      i += 1
+    end
+    if to_read > first
+      rem = to_read - first
+      j: Usize = 0
+      while j < rem
+        dst[first + j] = @data[j]
+        j += 1
+      end
+    end
+    @head = (@head + to_read) % cap
+    @len -= to_read
+    Result[ReadResult, PipeError].ok(ReadResult.new(to_read, false))
+  end
+end
+
+class PipeInstance
+  id: U32
+  state: PipeState
+  pipe_type: PipeMode
+  server_read_mode: PipeMode
+  client_read_mode: PipeMode
+  direction: PipeDirection
+  server_to_client: PipeBuffer
+  client_to_server: PipeBuffer
+  server_open: Bool
+  client_open: Bool
+
+  def initialize(
+    @id: U32,
+    @pipe_type: PipeMode,
+    @direction: PipeDirection,
+    out_buf_size: Usize,
+    in_buf_size: Usize
+  )
+    @state = PipeState.listening
+    @server_read_mode = @pipe_type
+    @client_read_mode = @pipe_type
+    @server_to_client = PipeBuffer.new(out_buf_size)
+    @client_to_server = PipeBuffer.new(in_buf_size)
+    @server_open = true
+    @client_open = false
+  end
+
+  def accept_client() -> Result[Bool, PipeError]
+    if @state != PipeState.listening
+      return Result[Bool, PipeError].err(PipeError.invalid_state)
+    end
+    @state = PipeState.connected
+    @client_open = true
+    Result[Bool, PipeError].ok(true)
+  end
+
+  def disconnect_server() -> Void
+    @server_to_client.clear()
+    @client_to_server.clear()
+    @client_open = false
+    @state = PipeState.disconnected
+  end
+
+  def relisten() -> Result[Bool, PipeError]
+    if @state != PipeState.disconnected and @state != PipeState.closing
+      return Result[Bool, PipeError].err(PipeError.invalid_state)
+    end
+    @server_to_client.clear()
+    @client_to_server.clear()
+    @client_open = false
+    @state = PipeState.listening
+    Result[Bool, PipeError].ok(true)
+  end
+
+  def close_end(end_kind: PipeEnd) -> Void
+    match end_kind
+    when .server
+      @server_open = false
+    when .client
+      @client_open = false
+    end
+    if @state == PipeState.connected
+      @state = PipeState.closing
+    end
+  end
+
+  def write(sender: PipeEnd, payload: Slice[U8]) -> Result[Usize, PipeError]
+    if @state != PipeState.connected
+      return Result[Usize, PipeError].err(PipeError.broken_pipe)
+    end
+    is_msg = @pipe_type == PipeMode.message
+    match sender
+    when .server
+      if @direction == PipeDirection.inbound
+        return Result[Usize, PipeError].err(PipeError.access_denied)
+      end
+      if !@client_open
+        return Result[Usize, PipeError].err(PipeError.broken_pipe)
+      end
+      return @server_to_client.write_bytes(payload, is_msg)
+    when .client
+      if @direction == PipeDirection.outbound
+        return Result[Usize, PipeError].err(PipeError.access_denied)
+      end
+      if !@server_open
+        return Result[Usize, PipeError].err(PipeError.broken_pipe)
+      end
+      return @client_to_server.write_bytes(payload, is_msg)
+    end
+  end
+
+  def read(reader: PipeEnd, dst: Slice[U8]) -> Result[ReadResult, PipeError]
+    if @state == PipeState.listening or @state == PipeState.disconnected
+      return Result[ReadResult, PipeError].err(PipeError.invalid_state)
+    end
+    buf = @client_to_server
+    msg_mode = @server_read_mode == PipeMode.message
+    match reader
+    when .server
+      if @direction == PipeDirection.outbound
+        return Result[ReadResult, PipeError].err(PipeError.access_denied)
+      end
+      buf = @client_to_server
+      msg_mode = @server_read_mode == PipeMode.message
+    when .client
+      if @direction == PipeDirection.inbound
+        return Result[ReadResult, PipeError].err(PipeError.access_denied)
+      end
+      buf = @server_to_client
+      msg_mode = @client_read_mode == PipeMode.message
+    end
+    if buf.len == 0 and @state == PipeState.closing
+      return Result[ReadResult, PipeError].err(PipeError.broken_pipe)
+    end
+    buf.read_bytes(dst, msg_mode)
+  end
+
+  def peek(reader: PipeEnd, dst: Slice[U8]) -> Result[PeekResult, PipeError]
+    if @state == PipeState.listening or @state == PipeState.disconnected
+      return Result[PeekResult, PipeError].err(PipeError.invalid_state)
+    end
+    match reader
+    when .server
+      return Result[PeekResult, PipeError].ok(@client_to_server.peek_bytes(dst, @server_read_mode == PipeMode.message))
+    when .client
+      return Result[PeekResult, PipeError].ok(@server_to_client.peek_bytes(dst, @client_read_mode == PipeMode.message))
+    end
+  end
+
+  # Transact (FSCTL_PIPE_TRANSCEIVE): atomic client write followed by reading server's reply.
+  def transact(write_payload: Slice[U8], reply_dst: Slice[U8]) -> Result[ReadResult, PipeError]
+    if @pipe_type != PipeMode.message or @client_read_mode != PipeMode.message
+      return Result[ReadResult, PipeError].err(PipeError.invalid_parameter)
+    end
+    wres = self.write(PipeEnd.client, write_payload)
+    match wres
+    when .err(e)
+      return Result[ReadResult, PipeError].err(e)
+    when .ok(_)
+      return self.read(PipeEnd.client, reply_dst)
+    end
+  end
+end
+
+class NamedPipe
+  name: Array[U16]
+  pipe_type: PipeMode
+  direction: PipeDirection
+  max_instances: U32
+  out_buf_size: Usize
+  in_buf_size: Usize
+  next_instance_id: U32
+  instances: Array[PipeInstance]
+
+  def initialize(
+    @name: Array[U16],
+    @pipe_type: PipeMode,
+    @direction: PipeDirection,
+    @max_instances: U32,
+    @out_buf_size: Usize,
+    @in_buf_size: Usize
+  )
+    @next_instance_id = 1
+    @instances = Array[PipeInstance].new()
+  end
+
+  def create_instance() -> Result[PipeInstance, PipeError]
+    if @max_instances != unlimited_instances and @instances.len >= @max_instances.to_usize
+      return Result[PipeInstance, PipeError].err(PipeError.max_instances_reached)
+    end
+    inst = PipeInstance.new(@next_instance_id, @pipe_type, @direction, @out_buf_size, @in_buf_size)
+    @next_instance_id += 1
+    @instances.push(inst)
+    Result[PipeInstance, PipeError].ok(inst)
+  end
+
+  def connect_client() -> Result[PipeInstance, PipeError]
+    i: Usize = 0
+    while i < @instances.len
+      inst = @instances[i]
+      if inst.state == PipeState.listening
+        ares = inst.accept_client()
+        match ares
+        when .err(e)
+          return Result[PipeInstance, PipeError].err(e)
+        when .ok(_)
+          return Result[PipeInstance, PipeError].ok(inst)
+        end
+      end
+      i += 1
+    end
+    Result[PipeInstance, PipeError].err(PipeError.invalid_state)
+  end
+end
+
+class PipeManager
+  pipes: Array[NamedPipe]
+
+  def initialize()
+    @pipes = Array[NamedPipe].new()
+  end
+
+  def find_pipe(name: Slice[U16]) -> NamedPipe?
+    i: Usize = 0
+    while i < @pipes.len
+      if obj_mod.utf16_eql(@pipes[i].name.as_slice, name, true)
+        return @pipes[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def create_named_pipe(
+    name: Slice[U16],
+    pipe_type: PipeMode,
+    direction: PipeDirection,
+    max_instances: U32,
+    out_buf_size: Usize,
+    in_buf_size: Usize
+  ) -> Result[PipeInstance, PipeError]
+    existing = self.find_pipe(name)
+    if existing != nil
+      return existing.create_instance()
+    end
+    if max_instances == 0 or max_instances > unlimited_instances
+      return Result[PipeInstance, PipeError].err(PipeError.invalid_parameter)
+    end
+    np = NamedPipe.new(obj_mod.clone_u16_slice(name), pipe_type, direction, max_instances, out_buf_size, in_buf_size)
+    ires = np.create_instance()
+    match ires
+    when .err(e)
+      return Result[PipeInstance, PipeError].err(e)
+    when .ok(inst)
+      @pipes.push(np)
+      return Result[PipeInstance, PipeError].ok(inst)
+    end
+  end
+
+  def open_client_pipe(name: Slice[U16]) -> Result[PipeInstance, PipeError]
+    np = self.find_pipe(name)
+    if np == nil
+      return Result[PipeInstance, PipeError].err(PipeError.pipe_not_found)
+    end
+    np.connect_client()
+  end
+end

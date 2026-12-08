@@ -1,0 +1,394 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-makedep: C/C++/RC/IDL include scanner, recursive dependency resolver,
+# and GNU Makefile dependency rule emitter.
+
+import "std/fs" as fs
+import "std/str" as str
+
+@[repr(U8)]
+enum IncludeKind
+  ik_quoted = 0
+  ik_angled = 1
+  ik_idl_import = 2
+  ik_rc_asset = 3
+end
+
+def include_kind_label(k: IncludeKind) -> String
+  match k
+  when .ik_quoted
+    return "quoted"
+  when .ik_angled
+    return "angled"
+  when .ik_idl_import
+    return "idl_import"
+  when .ik_rc_asset
+    return "rc_asset"
+  end
+  "quoted"
+end
+
+struct IncludeDirective
+  kind: IncludeKind
+  inc_path: String
+  line: Usize
+end
+
+struct ResolverConfig
+  include_dirs: Array[String]
+  include_system: Bool
+  phony_targets: Bool
+  max_depth: Usize
+end
+
+struct DependencySet
+  target: String
+  deps: Array[String]
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def find_byte_from(s: String, start: Usize, ch: U8) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def last_byte(s: String, ch: U8) -> Usize?
+  found: Usize? = nil
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      found = i
+    end
+    i += 1
+  end
+  found
+end
+
+def index_of_from(s: String, start: Usize, needle: String) -> Usize?
+  if start >= s.len
+    return nil
+  end
+  sub = s.slice(start, s.len).to_string
+  idx = str.index_of(sub, needle)
+  if idx == nil
+    return nil
+  end
+  start + idx
+end
+
+def trim_cr(s: String) -> String
+  if s.len > 0 and s[s.len - 1] == '\r'
+    return s.slice(0, s.len - 1).to_string
+  end
+  s
+end
+
+def extract_first_quoted(s: String) -> String?
+  st = find_byte_from(s, 0, '"')
+  if st == nil
+    return nil
+  end
+  en = find_byte_from(s, st + 1, '"')
+  if en == nil or en <= st + 1
+    return nil
+  end
+  s.slice(st + 1, en).to_string
+end
+
+def match_rc_asset(line: String) -> String?
+  toks = str.fields(line)
+  if toks.len < 2
+    return nil
+  end
+  k = toks[1]
+  matched = str.equal_fold(k, "ICON") or str.equal_fold(k, "BITMAP") or str.equal_fold(k, "CURSOR") or str.equal_fold(k, "FONT") or str.equal_fold(k, "RCDATA") or str.equal_fold(k, "TYPELIB") or str.equal_fold(k, "MANIFEST")
+  if !matched
+    return nil
+  end
+  extract_first_quoted(line)
+end
+
+def scan_source(source: String) -> Array[IncludeDirective]
+  out = Array[IncludeDirective].new()
+  lines = str.split(source, '\n')
+  in_block_comment = false
+  li: Usize = 0
+  while li < lines.len
+    line_num = li + 1
+    raw_line = trim_cr(lines[li])
+    li += 1
+
+    pos: Usize = 0
+    if in_block_comment
+      end_idx = str.index_of(raw_line, "*/")
+      if end_idx != nil
+        in_block_comment = false
+        pos = end_idx + 2
+      else
+        next
+      end
+    end
+
+    while pos < raw_line.len
+      while pos < raw_line.len and (raw_line[pos] == ' ' or raw_line[pos] == '\t')
+        pos += 1
+      end
+      if pos + 1 < raw_line.len and raw_line[pos] == '/' and raw_line[pos + 1] == '*'
+        close_idx = index_of_from(raw_line, pos + 2, "*/")
+        if close_idx != nil
+          pos = close_idx + 2
+          next
+        else
+          in_block_comment = true
+          break
+        end
+      end
+      break
+    end
+    if in_block_comment or pos >= raw_line.len
+      next
+    end
+
+    rest = raw_line.slice(pos, raw_line.len).to_string
+    if str.starts_with(rest, "//")
+      next
+    end
+
+    open_idx = str.index_of(rest, "/*")
+    if open_idx != nil
+      if index_of_from(rest, open_idx + 2, "*/") == nil
+        in_block_comment = true
+      end
+    end
+
+    # 1. Preprocessor #include / #include_next
+    if rest[0] == '#'
+      p: Usize = 1
+      while p < rest.len and (rest[p] == ' ' or rest[p] == '\t')
+        p += 1
+      end
+      after_hash = rest.slice(p, rest.len).to_string
+      inc_rest: String? = nil
+      if str.starts_with(after_hash, "include_next")
+        inc_rest = after_hash.slice(12, after_hash.len).to_string
+      elsif str.starts_with(after_hash, "include")
+        inc_rest = after_hash.slice(7, after_hash.len).to_string
+      end
+      if inc_rest != nil
+        q: Usize = 0
+        while q < inc_rest.len and (inc_rest[q] == ' ' or inc_rest[q] == '\t')
+          q += 1
+        end
+        if q < inc_rest.len
+          if inc_rest[q] == '"'
+            end_q = find_byte_from(inc_rest, q + 1, '"')
+            if end_q != nil
+              out.push(IncludeDirective.new(IncludeKind.ik_quoted, inc_rest.slice(q + 1, end_q).to_string, line_num))
+            end
+          elsif inc_rest[q] == '<'
+            end_a = find_byte_from(inc_rest, q + 1, '>')
+            if end_a != nil
+              out.push(IncludeDirective.new(IncludeKind.ik_angled, inc_rest.slice(q + 1, end_a).to_string, line_num))
+            end
+          end
+        end
+      end
+      next
+    end
+
+    # 2. IDL `import "foo.idl";`
+    if str.starts_with(rest, "import") and rest.len > 6 and (rest[6] == ' ' or rest[6] == '\t')
+      after = rest.slice(6, rest.len).to_string
+      quoted = extract_first_quoted(after)
+      if quoted != nil
+        out.push(IncludeDirective.new(IncludeKind.ik_idl_import, quoted, line_num))
+        next
+      end
+    end
+
+    # 3. RC resource assets
+    asset = match_rc_asset(rest)
+    if asset != nil
+      out.push(IncludeDirective.new(IncludeKind.ik_rc_asset, asset, line_num))
+    end
+  end
+  out
+end
+
+def dirname_of(p: String) -> String
+  idx = last_byte(p, '/')
+  if idx == nil
+    return "."
+  end
+  if idx == 0
+    return "/"
+  end
+  p.slice(0, idx).to_string
+end
+
+def join_normalized(base: String, rel: String) -> String
+  if rel.len > 0 and rel[0] == '/'
+    return rel
+  end
+  if base == "." or base.len == 0
+    return rel
+  end
+  if base[base.len - 1] == '/'
+    return "#{base}#{rel}"
+  end
+  "#{base}/#{rel}"
+end
+
+def default_object_name(source_path: String) -> String
+  dot = last_byte(source_path, '.')
+  if dot != nil
+    ext = source_path.slice(dot, source_path.len).to_string
+    stem = source_path.slice(0, dot).to_string
+    if str.equal_fold(ext, ".rc")
+      return "#{stem}.res"
+    elsif str.equal_fold(ext, ".idl")
+      return "#{stem}.h"
+    end
+    return "#{stem}.o"
+  end
+  "#{source_path}.o"
+end
+
+def has_visited(visited: Array[String], p: String) -> Bool
+  i: Usize = 0
+  while i < visited.len
+    if visited[i] == p
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def locate_include(cur_dir: String, inc: IncludeDirective, cfg: ResolverConfig) -> String?
+  if inc.kind.to_u8 != IncludeKind.ik_angled.to_u8
+    local_cand = join_normalized(cur_dir, inc.inc_path)
+    if fs.is_file(local_cand)
+      return local_cand
+    end
+  end
+  i: Usize = 0
+  while i < cfg.include_dirs.len
+    cand = join_normalized(cfg.include_dirs[i], inc.inc_path)
+    if fs.is_file(cand)
+      return cand
+    end
+    i += 1
+  end
+  nil
+end
+
+def walk_file(file_path: String, cfg: ResolverConfig, depth: Usize, visited: Array[String], deps: Array[String]) -> Void
+  if depth > cfg.max_depth or has_visited(visited, file_path)
+    return
+  end
+  visited.push(file_path)
+  deps.push(file_path)
+
+  content = fs.read_file(file_path)
+  if content == nil
+    return
+  end
+  includes = scan_source(content)
+  cur_dir = dirname_of(file_path)
+
+  i: Usize = 0
+  while i < includes.len
+    inc = includes[i]
+    if inc.kind.to_u8 == IncludeKind.ik_angled.to_u8 and !cfg.include_system and cfg.include_dirs.len == 0
+      i += 1
+      next
+    end
+    resolved = locate_include(cur_dir, inc, cfg)
+    if resolved != nil
+      if inc.kind.to_u8 == IncludeKind.ik_rc_asset.to_u8
+        if !has_visited(visited, resolved)
+          visited.push(resolved)
+          deps.push(resolved)
+        end
+      else
+        walk_file(resolved, cfg, depth + 1, visited, deps)
+      end
+    end
+    i += 1
+  end
+end
+
+def resolve_dependencies(source_path: String, target_override: String?, cfg: ResolverConfig) -> DependencySet
+  target_name = default_object_name(source_path)
+  if target_override != nil
+    target_name = target_override
+  end
+  visited = Array[String].new()
+  deps = Array[String].new()
+  walk_file(source_path, cfg, 0, visited, deps)
+  DependencySet.new(target_name, deps)
+end
+
+def append_make_escaped(out: Array[U8], p: String) -> Void
+  i: Usize = 0
+  while i < p.len
+    c = p[i]
+    if c == ' ' or c == '#'
+      out.push('\\')
+      out.push(c)
+    elsif c == '$'
+      out.push('$')
+      out.push('$')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+def format_make_rule(set: DependencySet, phony_targets: Bool) -> String
+  out = Array[U8].new()
+  append_make_escaped(out, set.target)
+  out.push(':')
+
+  col = set.target.len + 1
+  i: Usize = 0
+  while i < set.deps.len
+    dep = set.deps[i]
+    if col + dep.len + 2 > 78
+      push_str(out, " \\\n ")
+      col = 1
+    end
+    out.push(' ')
+    append_make_escaped(out, dep)
+    col += dep.len + 1
+    i += 1
+  end
+  out.push('\n')
+
+  if phony_targets and set.deps.len > 1
+    di: Usize = 1
+    while di < set.deps.len
+      append_make_escaped(out, set.deps[di])
+      push_str(out, ":\n")
+      di += 1
+    end
+  end
+
+  out.as_slice.to_string
+end

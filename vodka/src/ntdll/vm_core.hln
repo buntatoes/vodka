@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# NT virtual memory page protection mapping, alignment math, 100-nanosecond
+# NT clock/FILETIME/QPC/delay conversions, and KUSER_SHARED_DATA static page
+# initialization in freestanding H (no GC, no libc).
+
+const page_noaccess: U32 = 0x01
+const page_readonly: U32 = 0x02
+const page_readwrite: U32 = 0x04
+const page_writecopy: U32 = 0x08
+const page_execute: U32 = 0x10
+const page_execute_read: U32 = 0x20
+const page_execute_readwrite: U32 = 0x40
+const page_execute_writecopy: U32 = 0x80
+const page_guard: U32 = 0x100
+
+const prot_none: I32 = 0
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const prot_exec: I32 = 4
+
+const nt_ticks_per_sec: I64 = 10000000
+const nt_ticks_1601_to_1970: I64 = 116444736000000000
+const win_epoch_100ns_u64: U64 = 116444736000000000
+const boot_base_100ns_u64: U64 = 600000000
+
+# Maps Windows NT PAGE_* protection flags to POSIX PROT_* mask, or -1 if invalid.
+def vm_win_protect_to_unix(protect: U32) -> I32
+  if (protect & page_guard) != 0
+    return prot_none
+  end
+  base: U32 = protect & 0xFF
+  if base == page_noaccess
+    return prot_none
+  elsif base == page_readonly
+    return prot_read
+  elsif base == page_readwrite or base == page_writecopy
+    return prot_read | prot_write
+  elsif base == page_execute
+    return prot_exec
+  elsif base == page_execute_read
+    return prot_read | prot_exec
+  elsif base == page_execute_readwrite or base == page_execute_writecopy
+    return prot_read | prot_write | prot_exec
+  end
+  return -1
+end
+
+def vm_align_up(val: Usize, alignment: Usize) -> Usize
+  if alignment <= 1.to_usize
+    return val
+  end
+  mask: Usize = alignment - 1.to_usize
+  return (val + mask) & (0.to_usize - alignment)
+end
+
+def vm_align_down(val: Usize, alignment: Usize) -> Usize
+  if alignment <= 1.to_usize
+    return val
+  end
+  return val & (0.to_usize - alignment)
+end
+
+# Converts POSIX CLOCK_REALTIME (tv_sec, tv_nsec) to NT FILETIME (100ns ticks since 1601).
+def vm_nt_system_time(tv_sec: I64, tv_nsec: I64) -> I64
+  return tv_sec * nt_ticks_per_sec + (tv_nsec / 100) + nt_ticks_1601_to_1970
+end
+
+# Converts POSIX CLOCK_MONOTONIC (tv_sec, tv_nsec) to 10 MHz QPC ticks.
+def vm_nt_perf_counter(tv_sec: I64, tv_nsec: I64) -> I64
+  return tv_sec * nt_ticks_per_sec + (tv_nsec / 100)
+end
+
+@[repr(C)]
+struct NtDelaySpec
+  should_sleep: Bool
+  pad0: U8
+  pad1: U16
+  pad2: U32
+  tv_sec: I64
+  tv_nsec: I64
+end
+
+# Converts a relative negative NT 100ns interval into a POSIX nanosleep Timespec.
+def vm_nt_delay_to_timespec(interval_100ns: I64) -> NtDelaySpec
+  if interval_100ns >= 0
+    return NtDelaySpec.new(false, 0.to_u8, 0.to_u16, 0, 0, 0)
+  end
+  wait_ticks: I64 = 0 - interval_100ns
+  sec: I64 = wait_ticks / nt_ticks_per_sec
+  rem: I64 = wait_ticks % nt_ticks_per_sec
+  return NtDelaySpec.new(true, 0.to_u8, 0.to_u16, 0, sec, rem * 100)
+end
+
+def vm_kusd_interrupt_time(tv_sec: I64, tv_nsec: I64) -> U64
+  sec: U64 = 0.to_u64
+  if tv_sec > 0
+    sec = tv_sec.to_u64
+  end
+  nsec: U64 = 0.to_u64
+  if tv_nsec > 0
+    nsec = tv_nsec.to_u64
+  end
+  return boot_base_100ns_u64 + sec * 10000000.to_u64 + (nsec / 100.to_u64)
+end
+
+def vm_kusd_tick_ms(tv_sec: I64, tv_nsec: I64) -> U64
+  sec: U64 = 0.to_u64
+  if tv_sec > 0
+    sec = tv_sec.to_u64
+  end
+  nsec: U64 = 0.to_u64
+  if tv_nsec > 0
+    nsec = tv_nsec.to_u64
+  end
+  return (boot_base_100ns_u64 / 10000.to_u64) + sec * 1000.to_u64 + (nsec / 1000000.to_u64)
+end
+
+def vm_kusd_system_time(tv_sec: I64, tv_nsec: I64) -> U64
+  sec: U64 = 0.to_u64
+  if tv_sec > 0
+    sec = tv_sec.to_u64
+  end
+  nsec: U64 = 0.to_u64
+  if tv_nsec > 0
+    nsec = tv_nsec.to_u64
+  end
+  return win_epoch_100ns_u64 + sec * 10000000.to_u64 + (nsec / 100.to_u64)
+end
+
+def kusd_wr_u16(buf: Ptr[U8], off: Usize, val: U16) -> Void
+  buf[off + 0] = (val.to_u32 & 0xFF).to_u8
+  buf[off + 1] = ((val.to_u32 >> 8) & 0xFF).to_u8
+end
+
+def kusd_wr_u32(buf: Ptr[U8], off: Usize, val: U32) -> Void
+  buf[off + 0] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((val >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((val >> 24) & 0xFF).to_u8
+end
+
+def kusd_wr_u64(buf: Ptr[U8], off: Usize, val: U64) -> Void
+  kusd_wr_u32(buf, off, (val & 0xFFFFFFFF.to_u64).to_u32)
+  kusd_wr_u32(buf, off + 4, ((val >> 32.to_u64) & 0xFFFFFFFF.to_u64).to_u32)
+end
+
+# Initializes the 4096-byte Windows 10 22H2 (10.0.19045) KUSER_SHARED_DATA page.
+def vm_kusd_populate_static(view: Ptr[U8], active_cpus: U32) -> Void
+  i: Usize = 0
+  while i < 4096.to_usize
+    view[i] = 0.to_u8
+    i = i + 1
+  end
+
+  # TickCountMultiplier = 1 << 24
+  kusd_wr_u32(view, 0x004, 0x01000000)
+
+  # ImageNumberLow (I386) / ImageNumberHigh (AMD64)
+  kusd_wr_u16(view, 0x02C, 0x014C.to_u16)
+  kusd_wr_u16(view, 0x02E, 0x8664.to_u16)
+
+  # NtSystemRoot = L"C:\windows" at 0x030
+  kusd_wr_u16(view, 0x030, 67.to_u16)  # C
+  kusd_wr_u16(view, 0x032, 58.to_u16)  # :
+  kusd_wr_u16(view, 0x034, 92.to_u16)  # \
+  kusd_wr_u16(view, 0x036, 119.to_u16) # w
+  kusd_wr_u16(view, 0x038, 105.to_u16) # i
+  kusd_wr_u16(view, 0x03A, 110.to_u16) # n
+  kusd_wr_u16(view, 0x03C, 100.to_u16) # d
+  kusd_wr_u16(view, 0x03E, 111.to_u16) # o
+  kusd_wr_u16(view, 0x040, 119.to_u16) # w
+  kusd_wr_u16(view, 0x042, 115.to_u16) # s
+
+  # Windows 10 22H2 workstation metadata
+  kusd_wr_u32(view, 0x260, 19045) # NtBuildNumber
+  kusd_wr_u32(view, 0x264, 1)     # NtProductWinNt
+  view[0x268] = 1.to_u8           # ProductTypeIsValid
+  kusd_wr_u16(view, 0x26A, 9.to_u16) # PROCESSOR_ARCHITECTURE_AMD64
+  kusd_wr_u32(view, 0x26C, 10)    # NtMajorVersion
+  kusd_wr_u32(view, 0x270, 0)     # NtMinorVersion
+
+  # ProcessorFeatures[64] at 0x274..0x2B4
+  view[0x274 + 2] = 1.to_u8
+  view[0x274 + 3] = 1.to_u8
+  view[0x274 + 6] = 1.to_u8
+  view[0x274 + 10] = 1.to_u8
+  view[0x274 + 12] = 1.to_u8
+  view[0x274 + 13] = 1.to_u8
+  view[0x274 + 14] = 1.to_u8
+  view[0x274 + 17] = 1.to_u8
+  view[0x274 + 23] = 1.to_u8
+  view[0x274 + 28] = 1.to_u8
+  view[0x274 + 36] = 1.to_u8
+  view[0x274 + 37] = 1.to_u8
+  view[0x274 + 38] = 1.to_u8
+  view[0x274 + 39] = 1.to_u8
+  view[0x274 + 40] = 1.to_u8
+
+  kusd_wr_u32(view, 0x2D8, 1)          # ActiveConsoleId
+  kusd_wr_u32(view, 0x2E8, 0x00400000) # NumberOfPhysicalPages (16 GiB)
+  kusd_wr_u64(view, 0x300, 10000000.to_u64) # QpcFrequency
+  kusd_wr_u32(view, 0x330, 0x4B555352) # Cookie
+  cpus: U32 = active_cpus
+  if cpus < 1
+    cpus = 1
+  end
+  kusd_wr_u32(view, 0x3C0, cpus) # ActiveProcessorCount
+end

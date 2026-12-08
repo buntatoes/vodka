@@ -1,0 +1,584 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT WindowStation, Desktop, HWND Tree & Win32 Message Queue engine.
+# Manages parent/child HWND hierarchy, Z-order, rects, styles, visibility,
+# posted & sent message queues, WM_PAINT/WM_TIMER coalescing, focus/active/capture
+# state, and clipboard ownership.
+# Keeps window z-order sorted so background popups stop photobombing the foreground.
+
+import "std/map" as map
+import "object" as obj_mod
+
+# Standard Win32 messages handled by the server queue
+const wm_null: U32 = 0x0000
+const wm_create: U32 = 0x0001
+const wm_destroy: U32 = 0x0002
+const wm_move: U32 = 0x0003
+const wm_size: U32 = 0x0005
+const wm_activate: U32 = 0x0006
+const wm_setfocus: U32 = 0x0007
+const wm_killfocus: U32 = 0x0008
+const wm_paint: U32 = 0x000F
+const wm_close: U32 = 0x0010
+const wm_quit: U32 = 0x0012
+const wm_timer: U32 = 0x0113
+const wm_mousemove: U32 = 0x0200
+
+# Window style bits
+const ws_visible: U32 = 0x10000000
+const ws_disabled: U32 = 0x08000000
+const ws_child: U32 = 0x40000000
+const ws_popup: U32 = 0x80000000
+const ws_ex_topmost: U32 = 0x00000008
+
+struct Rect
+  left: I32
+  top: I32
+  right: I32
+  bottom: I32
+
+  def width() -> I32
+    @right - @left
+  end
+
+  def height() -> I32
+    @bottom - @top
+  end
+
+  def contains(x: I32, y: I32) -> Bool
+    x >= @left and x < @right and y >= @top and y < @bottom
+  end
+end
+
+class WindowNode
+  hwnd: U32
+  owner_tid: U32
+  owner_pid: U32
+  parent: U32
+  owner: U32
+  class_atom: U16
+  style: U32
+  ex_style: U32
+  window_rect: Rect
+  client_rect: Rect
+  visible: Bool
+  needs_paint: Bool
+  children: Array[U32]
+
+  def initialize(@hwnd: U32, @owner_pid: U32, @owner_tid: U32)
+    @parent = 0
+    @owner = 0
+    @class_atom = 0
+    @style = 0
+    @ex_style = 0
+    @window_rect = Rect.zero()
+    @client_rect = Rect.zero()
+    @visible = false
+    @needs_paint = false
+    @children = Array[U32].new()
+  end
+
+  def is_topmost() -> Bool
+    (@ex_style & ws_ex_topmost) != 0
+  end
+end
+
+struct Msg
+  hwnd: U32
+  message: U32
+  wparam: Usize
+  lparam: Isize
+  time_ms: U32
+  pt_x: I32
+  pt_y: I32
+end
+
+struct SentMessage
+  msg: Msg
+  sender_tid: U32
+  result: Isize
+  replied: Bool
+end
+
+class WinTimerEntry
+  hwnd: U32
+  id: Usize
+  interval_ms: U32
+  next_fire_ms: U64
+  pending: Bool
+
+  def initialize(@hwnd: U32, @id: Usize, @interval_ms: U32, @next_fire_ms: U64)
+    @pending = false
+  end
+end
+
+def ordered_remove_u32(arr: Array[U32], idx: Usize) -> Void
+  j = idx
+  while j + 1 < arr.len
+    arr[j] = arr[j + 1]
+    j += 1
+  end
+  _ = arr.pop
+end
+
+def insert_u32(arr: Array[U32], idx: Usize, val: U32) -> Void
+  arr.push(val)
+  j = arr.len - 1
+  while j > idx
+    arr[j] = arr[j - 1]
+    j -= 1
+  end
+  arr[idx] = val
+end
+
+def ordered_remove_msg(arr: Array[Msg], idx: Usize) -> Msg
+  item = arr[idx]
+  j = idx
+  while j + 1 < arr.len
+    arr[j] = arr[j + 1]
+    j += 1
+  end
+  _ = arr.pop
+  item
+end
+
+def ordered_remove_sent(arr: Array[SentMessage], idx: Usize) -> SentMessage
+  item = arr[idx]
+  j = idx
+  while j + 1 < arr.len
+    arr[j] = arr[j + 1]
+    j += 1
+  end
+  _ = arr.pop
+  item
+end
+
+def ordered_remove_timer(arr: Array[WinTimerEntry], idx: Usize) -> Void
+  j = idx
+  while j + 1 < arr.len
+    arr[j] = arr[j + 1]
+    j += 1
+  end
+  _ = arr.pop
+end
+
+def msg_matches_filter(msg: Msg, filter_hwnd: U32, min_msg: U32, max_msg: U32) -> Bool
+  if filter_hwnd != 0 and msg.hwnd != filter_hwnd
+    return false
+  end
+  if min_msg != 0 or max_msg != 0
+    if msg.message < min_msg or msg.message > max_msg
+      return false
+    end
+  end
+  true
+end
+
+# Per-thread Win32 message queue with posted/sent priority, WM_PAINT & WM_TIMER coalescing,
+# WM_QUIT flag, and per-queue focus/active/capture tracking.
+class MsgQueue
+  tid: U32
+  posted: Array[Msg]
+  sent: Array[SentMessage]
+  timers: Array[WinTimerEntry]
+  paint_hwnds: Array[U32]
+  quit_posted: Bool
+  quit_exit_code: Usize
+  focus_hwnd: U32
+  active_hwnd: U32
+  capture_hwnd: U32
+
+  def initialize(@tid: U32)
+    @posted = Array[Msg].new()
+    @sent = Array[SentMessage].new()
+    @timers = Array[WinTimerEntry].new()
+    @paint_hwnds = Array[U32].new()
+    @quit_posted = false
+    @quit_exit_code = 0
+    @focus_hwnd = 0
+    @active_hwnd = 0
+    @capture_hwnd = 0
+  end
+
+  def post_message(msg: Msg) -> Void
+    if msg.message == wm_quit
+      @quit_posted = true
+      @quit_exit_code = msg.wparam
+      return
+    end
+    if msg.message == wm_paint
+      self.invalidate_window(msg.hwnd)
+      return
+    end
+    if msg.message == wm_mousemove and @posted.len > 0
+      last_idx = @posted.len - 1
+      last = @posted[last_idx]
+      if last.message == wm_mousemove and last.hwnd == msg.hwnd
+        @posted[last_idx] = msg
+        return
+      end
+    end
+    @posted.push(msg)
+  end
+
+  def send_message(sender_tid: U32, msg: Msg) -> Void
+    @sent.push(SentMessage.new(msg, sender_tid, 0, false))
+  end
+
+  def invalidate_window(hwnd: U32) -> Void
+    i: Usize = 0
+    while i < @paint_hwnds.len
+      if @paint_hwnds[i] == hwnd
+        return
+      end
+      i += 1
+    end
+    @paint_hwnds.push(hwnd)
+  end
+
+  def validate_window(hwnd: U32) -> Void
+    i: Usize = 0
+    while i < @paint_hwnds.len
+      if @paint_hwnds[i] == hwnd
+        ordered_remove_u32(@paint_hwnds, i)
+        return
+      end
+      i += 1
+    end
+  end
+
+  def set_timer(hwnd: U32, id: Usize, interval_ms: U32, now_ms: U64) -> Void
+    clamped = interval_ms
+    if clamped < 10
+      clamped = 10
+    end
+    i: Usize = 0
+    while i < @timers.len
+      t = @timers[i]
+      if t.hwnd == hwnd and t.id == id
+        t.interval_ms = clamped
+        t.next_fire_ms = now_ms + clamped.to_u64
+        t.pending = false
+        return
+      end
+      i += 1
+    end
+    @timers.push(WinTimerEntry.new(hwnd, id, clamped, now_ms + clamped.to_u64))
+  end
+
+  def kill_timer(hwnd: U32, id: Usize) -> Bool
+    i: Usize = 0
+    while i < @timers.len
+      t = @timers[i]
+      if t.hwnd == hwnd and t.id == id
+        ordered_remove_timer(@timers, i)
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def tick_timers(now_ms: U64) -> Void
+    i: Usize = 0
+    while i < @timers.len
+      t = @timers[i]
+      if now_ms >= t.next_fire_ms
+        t.pending = true
+        t.next_fire_ms = now_ms + t.interval_ms.to_u64
+      end
+      i += 1
+    end
+  end
+
+  def peek_message(filter_hwnd: U32, min_msg: U32, max_msg: U32, remove: Bool) -> Msg?
+    # 1. Posted messages
+    i: Usize = 0
+    while i < @posted.len
+      m = @posted[i]
+      if msg_matches_filter(m, filter_hwnd, min_msg, max_msg)
+        if remove
+          _ = ordered_remove_msg(@posted, i)
+        end
+        return m
+      end
+      i += 1
+    end
+
+    # 2. WM_QUIT
+    if @quit_posted
+      q = Msg.new(0, wm_quit, @quit_exit_code, 0, 0, 0, 0)
+      if msg_matches_filter(q, filter_hwnd, min_msg, max_msg)
+        if remove
+          @quit_posted = false
+        end
+        return q
+      end
+    end
+
+    # 3. Synthesized WM_PAINT
+    pi: Usize = 0
+    while pi < @paint_hwnds.len
+      phwnd = @paint_hwnds[pi]
+      pm = Msg.new(phwnd, wm_paint, 0, 0, 0, 0, 0)
+      if msg_matches_filter(pm, filter_hwnd, min_msg, max_msg)
+        if remove
+          ordered_remove_u32(@paint_hwnds, pi)
+        end
+        return pm
+      end
+      pi += 1
+    end
+
+    # 4. Synthesized WM_TIMER
+    ti: Usize = 0
+    while ti < @timers.len
+      t = @timers[ti]
+      if t.pending
+        tm = Msg.new(t.hwnd, wm_timer, t.id, 0, 0, 0, 0)
+        if msg_matches_filter(tm, filter_hwnd, min_msg, max_msg)
+          if remove
+            t.pending = false
+          end
+          return tm
+        end
+      end
+      ti += 1
+    end
+
+    nil
+  end
+
+  def pop_sent_message() -> SentMessage?
+    if @sent.len == 0
+      return nil
+    end
+    ordered_remove_sent(@sent, 0)
+  end
+end
+
+class Desktop
+  name: Array[U16]
+  next_hwnd: U32
+  root_hwnd: U32
+  foreground_hwnd: U32
+  windows: Map[U32, WindowNode]
+  queues: Map[U32, MsgQueue]
+
+  def initialize(name_slice: Slice[U16])
+    @name = obj_mod.clone_u16_slice(name_slice)
+    @next_hwnd = 0x00010000
+    @root_hwnd = 0
+    @foreground_hwnd = 0
+    @windows = Map[U32, WindowNode].new()
+    @queues = Map[U32, MsgQueue].new()
+    root = self.create_window(0, 0, 0, 0, ws_visible, 0, Rect.new(0, 0, 1920, 1080))
+    @root_hwnd = root.hwnd
+  end
+
+  def get_or_create_queue(tid: U32) -> MsgQueue
+    existing = @queues.get(tid)
+    if existing != nil
+      return existing
+    end
+    q = MsgQueue.new(tid)
+    @queues.set(tid, q)
+    q
+  end
+
+  def create_window(
+    pid: U32,
+    tid: U32,
+    parent: U32,
+    class_atom: U16,
+    style: U32,
+    ex_style: U32,
+    rect: Rect
+  ) -> WindowNode
+    hwnd = @next_hwnd
+    @next_hwnd += 4
+
+    node = WindowNode.new(hwnd, pid, tid)
+    if parent == 0 and @root_hwnd != 0
+      node.parent = @root_hwnd
+    else
+      node.parent = parent
+    end
+    node.class_atom = class_atom
+    node.style = style
+    node.ex_style = ex_style
+    node.window_rect = rect
+    node.client_rect = rect
+    node.visible = (style & ws_visible) != 0
+
+    @windows.set(hwnd, node)
+
+    if node.parent != 0
+      pnode = @windows.get(node.parent)
+      if pnode != nil
+        insert_idx: Usize = 0
+        if !node.is_topmost()
+          while insert_idx < pnode.children.len
+            ch = @windows.get(pnode.children[insert_idx])
+            if ch != nil and !ch.is_topmost()
+              break
+            end
+            insert_idx += 1
+          end
+        end
+        insert_u32(pnode.children, insert_idx, hwnd)
+      end
+    end
+    node
+  end
+
+  def bring_to_top(hwnd: U32) -> Bool
+    node = @windows.get(hwnd)
+    if node == nil
+      return false
+    end
+    pnode = @windows.get(node.parent)
+    if pnode == nil
+      return false
+    end
+    idx: Usize = 0
+    while idx < pnode.children.len
+      if pnode.children[idx] == hwnd
+        ordered_remove_u32(pnode.children, idx)
+        insert_idx: Usize = 0
+        if !node.is_topmost()
+          while insert_idx < pnode.children.len
+            other = @windows.get(pnode.children[insert_idx])
+            if other != nil and !other.is_topmost()
+              break
+            end
+            insert_idx += 1
+          end
+        end
+        insert_u32(pnode.children, insert_idx, hwnd)
+        return true
+      end
+      idx += 1
+    end
+    false
+  end
+
+  def set_foreground(hwnd: U32) -> Bool
+    node = @windows.get(hwnd)
+    if node == nil
+      return false
+    end
+    @foreground_hwnd = hwnd
+    _ = self.bring_to_top(hwnd)
+    q = self.get_or_create_queue(node.owner_tid)
+    q.active_hwnd = hwnd
+    q.focus_hwnd = hwnd
+    true
+  end
+
+  def destroy_window(hwnd: U32) -> Bool
+    if hwnd == @root_hwnd
+      return false
+    end
+    node = @windows.get(hwnd)
+    if node == nil
+      return false
+    end
+
+    while node.children.len > 0
+      child = node.children[node.children.len - 1]
+      _ = self.destroy_window(child)
+    end
+
+    pnode = @windows.get(node.parent)
+    if pnode != nil
+      idx: Usize = 0
+      while idx < pnode.children.len
+        if pnode.children[idx] == hwnd
+          ordered_remove_u32(pnode.children, idx)
+          break
+        end
+        idx += 1
+      end
+    end
+
+    if @foreground_hwnd == hwnd
+      @foreground_hwnd = 0
+    end
+    q = @queues.get(node.owner_tid)
+    if q != nil
+      if q.focus_hwnd == hwnd
+        q.focus_hwnd = 0
+      end
+      if q.active_hwnd == hwnd
+        q.active_hwnd = 0
+      end
+      if q.capture_hwnd == hwnd
+        q.capture_hwnd = 0
+      end
+      q.validate_window(hwnd)
+    end
+
+    _ = @windows.remove(hwnd)
+    true
+  end
+end
+
+class WindowStation
+  name: Array[U16]
+  desktops: Array[Desktop]
+  clipboard_owner_hwnd: U32
+  clipboard_open_hwnd: U32
+  clipboard_open_tid: U32
+  clipboard_seq_num: U32
+
+  def initialize(name_slice: Slice[U16])
+    @name = obj_mod.clone_u16_slice(name_slice)
+    @desktops = Array[Desktop].new()
+    @clipboard_owner_hwnd = 0
+    @clipboard_open_hwnd = 0
+    @clipboard_open_tid = 0
+    @clipboard_seq_num = 1
+  end
+
+  def create_desktop(name_slice: Slice[U16]) -> Desktop
+    i: Usize = 0
+    while i < @desktops.len
+      if obj_mod.utf16_eql(@desktops[i].name.as_slice, name_slice, true)
+        return @desktops[i]
+      end
+      i += 1
+    end
+    desk = Desktop.new(name_slice)
+    @desktops.push(desk)
+    desk
+  end
+
+  def open_clipboard(hwnd: U32, tid: U32) -> Bool
+    if @clipboard_open_tid != 0 and @clipboard_open_tid != tid
+      return false
+    end
+    @clipboard_open_hwnd = hwnd
+    @clipboard_open_tid = tid
+    true
+  end
+
+  def empty_clipboard(tid: U32) -> Bool
+    if @clipboard_open_tid != tid
+      return false
+    end
+    @clipboard_owner_hwnd = @clipboard_open_hwnd
+    @clipboard_seq_num = @clipboard_seq_num + 1
+    true
+  end
+
+  def close_clipboard(tid: U32) -> Bool
+    if @clipboard_open_tid != tid
+      return false
+    end
+    @clipboard_open_hwnd = 0
+    @clipboard_open_tid = 0
+    true
+  end
+end

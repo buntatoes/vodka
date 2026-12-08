@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT I/O Completion Port (IOCP): FIFO completion packet queue
+# ({key, apc, status, information}), concurrency limit tracking,
+# active worker accounting, dequeue, post, and batch drain.
+# Completion ports queue up finished work like a short-order cook ringing a very loud bell.
+
+import "std/result"
+import "ntstatus" as nt
+
+@[repr(U8)]
+enum IocpError
+  port_closed = 0
+end
+
+struct CompletionPacket
+  key: Usize
+  apc: Usize
+  status: U32
+  information: Usize
+end
+
+class IoCompletionPort
+  max_concurrency: U32
+  active_threads: U32
+  waiting_threads: U32
+  closed: Bool
+  queue: Array[CompletionPacket]
+  head: Usize
+
+  def initialize(max_conc: U32)
+    if max_conc == 0
+      @max_concurrency = 1
+    else
+      @max_concurrency = max_conc
+    end
+    @active_threads = 0
+    @waiting_threads = 0
+    @closed = false
+    @queue = Array[CompletionPacket].new()
+    @head = 0
+  end
+
+  def pending_count() -> Usize
+    @queue.len - @head
+  end
+
+  def is_signaled() -> Bool
+    self.pending_count() > 0 or @closed
+  end
+
+  def can_release_waiter() -> Bool
+    if @closed
+      return true
+    end
+    if self.pending_count() == 0
+      return false
+    end
+    @active_threads < @max_concurrency
+  end
+
+  def post(packet: CompletionPacket) -> Result[Bool, IocpError]
+    if @closed
+      return Result[Bool, IocpError].err(IocpError.port_closed)
+    end
+    @queue.push(packet)
+    Result[Bool, IocpError].ok(true)
+  end
+
+  def post_status(key: Usize, apc: Usize, status: U32, information: Usize) -> Result[Bool, IocpError]
+    self.post(CompletionPacket.new(key, apc, status, information))
+  end
+
+  # Pop the oldest completion packet in FIFO order (returns nil if empty or throttled by concurrency).
+  def dequeue(enforce_concurrency: Bool) -> CompletionPacket?
+    if self.pending_count() == 0
+      return nil
+    end
+    if enforce_concurrency and @active_threads >= @max_concurrency
+      return nil
+    end
+
+    pkt = @queue[@head]
+    @head += 1
+    if enforce_concurrency
+      @active_threads += 1
+    end
+
+    # Compact backing storage when head crosses halfway to avoid unbounded growth
+    if @head >= 64 and @head * 2 >= @queue.len
+      rem = @queue.len - @head
+      compact = Array[CompletionPacket].new()
+      i: Usize = 0
+      while i < rem
+        compact.push(@queue[@head + i])
+        i += 1
+      end
+      @queue = compact
+      @head = 0
+    end
+    pkt
+  end
+
+  # Notify port that a worker thread finished processing a packet and is re-entering wait.
+  def release_active_thread() -> Void
+    if @active_threads > 0
+      @active_threads -= 1
+    end
+  end
+
+  # Batch-dequeue up to out.len packets (GetQueuedCompletionStatusEx semantics).
+  def drain(out: Slice[CompletionPacket]) -> Usize
+    count: Usize = 0
+    while count < out.len
+      pkt = self.dequeue(false)
+      if pkt == nil
+        break
+      end
+      out[count] = pkt
+      count += 1
+    end
+    count
+  end
+
+  # Discard all queued packets and mark port closed.
+  def close() -> Void
+    @closed = true
+    @queue = Array[CompletionPacket].new()
+    @head = 0
+  end
+end

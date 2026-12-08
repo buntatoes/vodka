@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 Service Host Launcher (svchost.exe).
+# Supports -k <group>, -p, -s <service>, --status, and --once; queries
+# HKLM\SYSTEM\CurrentControlSet\Services\<svc>\Parameters\ServiceDll
+# and attempts LoadLibraryA when present.
+
+import "win_rt"
+
+@[nogc]
+def fmt_u64(buf: Ptr[U8], val: U64) -> ByteView
+  if val == 0
+    buf[0] = 48
+    return ByteView.new(buf, 1)
+  end
+  tmp = StaticArray[U8, 32].zero()
+  n: Usize = 0
+  v = val
+  while v > 0
+    tmp[n] = (48 + (v % 10)).to_u8
+    v = v / 10
+    n += 1
+  end
+  i: Usize = 0
+  while i < n
+    buf[i] = tmp[n - 1 - i]
+    i += 1
+  end
+  ByteView.new(buf, n)
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Service Host Process (svchost.exe)")
+  println_cstr("Usage: svchost.exe -k <group> [-p] [-s <service>] [--status] [--once]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  -k <group>    Service host group name (e.g. netsvcs, LocalService, DcomLaunch)")
+  println_cstr("  -p            Enable per-service process isolation")
+  println_cstr("  -s <service>  Host a specific service within the group")
+  println_cstr("  --status      Report service host status and ServiceDll lookup")
+  println_cstr("  --once        Run host initialization once and exit")
+  println_cstr("  /?, --help    Show this help message")
+end
+
+@[nogc]
+def build_svc_key(buf: Ptr[U8], cap: Usize, svc_name: ByteView, suffix: Ptr[U8]) -> ByteView
+  prefix: Ptr[U8] = "SYSTEM\\CurrentControlSet\\Services\\"
+  plen = cstr_len(prefix)
+  slen = cstr_len(suffix)
+  if plen + svc_name.len + slen > cap
+    return ByteView.new(buf, 0)
+  end
+  pos: Usize = 0
+  i: Usize = 0
+  while i < plen
+    buf[pos] = prefix[i]
+    pos += 1
+    i += 1
+  end
+  j: Usize = 0
+  while j < svc_name.len
+    buf[pos] = svc_name.ptr[j]
+    pos += 1
+    j += 1
+  end
+  k: Usize = 0
+  while k < slen
+    buf[pos] = suffix[k]
+    pos += 1
+    k += 1
+  end
+  ByteView.new(buf, pos)
+end
+
+@[nogc]
+def host_service(svc_name: ByteView, group: ByteView, isolated: Bool) -> Void
+  svc_key_buf = StaticArray[U8, 256].zero()
+  svc_key = build_svc_key(&svc_key_buf[0], 256, svc_name, "")
+  if svc_key.len == 0
+    return
+  end
+  param_key_buf = StaticArray[U8, 320].zero()
+  param_key = build_svc_key(&param_key_buf[0], 320, svc_name, "\\Parameters")
+  if param_key.len == 0
+    return
+  end
+
+  pid_buf = StaticArray[U8, 32].zero()
+  pid_str = fmt_u64(&pid_buf[0], k32_get_current_process_id().to_u64)
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("State"), bv_cstr("RUNNING"))
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("HostGroup"), group)
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("HostPid"), pid_str)
+  iso_val = bv_cstr("0")
+  if isolated
+    iso_val = bv_cstr("1")
+  end
+  _ = reg_set_string(c_hkey_lm(), svc_key, bv_cstr("Isolated"), iso_val)
+
+  print_cstr("  Service: ")
+  print_bv(svc_name)
+
+  dll_buf = StaticArray[U8, 512].zero()
+  dn = reg_query_string(c_hkey_lm(), param_key, bv_cstr("ServiceDll"), &dll_buf[0], 512)
+  if dn > 0
+    dll_path = ByteView.new(&dll_buf[0], dn.to_usize)
+    print_cstr(" | ServiceDll=")
+    print_bv(dll_path)
+    zbuf = StaticArray[U8, 512].zero()
+    mod = k32_load_library_a(copy_z(&zbuf[0], 512, dll_path))
+    if mod != 0
+      main_buf = StaticArray[U8, 128].zero()
+      entry_name = bv_cstr("ServiceMain")
+      mn = reg_query_string(c_hkey_lm(), param_key, bv_cstr("ServiceMain"), &main_buf[0], 128)
+      if mn >= 0
+        entry_name = ByteView.new(&main_buf[0], mn.to_usize)
+      end
+      entry_z = StaticArray[U8, 128].zero()
+      proc = k32_get_proc_address(mod, copy_z(&entry_z[0], 128, entry_name))
+      print_cstr(" [LOADED")
+      if proc != nil
+        print_cstr(", ")
+        print_bv(entry_name)
+        print_cstr(" resolved]")
+      else
+        print_cstr(", no ServiceMain export]")
+      end
+      println_cstr("")
+      return
+    else
+      println_cstr(" [LoadLibraryA unavailable]")
+      return
+    end
+  end
+  println_cstr(" | hosted (no ServiceDll configured)")
+end
+
+@[nogc]
+def is_delim(c: U8) -> Bool
+  c == 32 or c == 44 or c == 9 or c == 13 or c == 10 or c == 59
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  has_group = false
+  group = bv_cstr("")
+  has_single = false
+  single_service = bv_cstr("")
+  isolated = false
+  status_only = false
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "-k") or eql_icase_cstr(arg, "/k")
+      v = arg_iter_next(&args)
+      if v == nil
+        eprintln_cstr("svchost.exe: -k requires a service group name.")
+        k32_exit_process(1)
+        return
+      end
+      has_group = true
+      group = v
+    elsif eql_icase_cstr(arg, "-s") or eql_icase_cstr(arg, "/s")
+      v = arg_iter_next(&args)
+      if v == nil
+        eprintln_cstr("svchost.exe: -s requires a service name.")
+        k32_exit_process(1)
+        return
+      end
+      has_single = true
+      single_service = v
+    elsif eql_icase_cstr(arg, "-p") or eql_icase_cstr(arg, "/p")
+      isolated = true
+    elsif eql_icase_cstr(arg, "--status") or eql_icase_cstr(arg, "/status")
+      status_only = true
+    elsif eql_icase_cstr(arg, "--once") or eql_icase_cstr(arg, "/once")
+      next
+    else
+      eprint_cstr("svchost.exe: unrecognized argument: ")
+      eprintln_bv(arg)
+      k32_exit_process(1)
+      return
+    end
+  end
+
+  effective_group = bv_cstr("default")
+  if has_group
+    effective_group = group
+  end
+
+  print_cstr("svchost.exe [group=")
+  print_bv(effective_group)
+  print_cstr(", pid=")
+  print_u64(k32_get_current_process_id().to_u64)
+  if isolated
+    print_cstr(", isolated")
+  end
+  println_cstr("]")
+
+  if status_only and (not has_group) and (not has_single)
+    println_cstr("  State: READY (use -k <group> or -s <service> to host services)")
+    k32_exit_process(0)
+    return
+  end
+
+  if has_single
+    host_service(single_service, effective_group, isolated)
+    k32_exit_process(0)
+    return
+  end
+
+  grp_buf = StaticArray[U8, 512].zero()
+  gn = reg_query_string(c_hkey_lm(), bv_cstr("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Svchost"), effective_group, &grp_buf[0], 512)
+  if gn > 0
+    members = ByteView.new(&grp_buf[0], gn.to_usize)
+    pos: Usize = 0
+    count: Usize = 0
+    while pos < members.len
+      while pos < members.len and is_delim(members.ptr[pos])
+        pos += 1
+      end
+      start = pos
+      while pos < members.len and (not is_delim(members.ptr[pos]))
+        pos += 1
+      end
+      if pos > start
+        host_service(bv_sub(members, start, pos), effective_group, isolated)
+        count += 1
+      end
+    end
+    if count > 0
+      k32_exit_process(0)
+      return
+    end
+  end
+
+  if eql_icase_cstr(effective_group, "netsvcs")
+    host_service(bv_cstr("wuauserv"), effective_group, isolated)
+    host_service(bv_cstr("Winmgmt"), effective_group, isolated)
+    host_service(bv_cstr("TermService"), effective_group, isolated)
+  elsif eql_icase_cstr(effective_group, "DcomLaunch")
+    host_service(bv_cstr("PlugPlay"), effective_group, isolated)
+    host_service(bv_cstr("DcomLaunch"), effective_group, isolated)
+  elsif eql_icase_cstr(effective_group, "rpcss")
+    host_service(bv_cstr("RpcSs"), effective_group, isolated)
+  elsif eql_icase_cstr(effective_group, "NetworkService")
+    host_service(bv_cstr("Dnscache"), effective_group, isolated)
+  elsif eql_icase_cstr(effective_group, "LocalService") or eql_icase_cstr(effective_group, "LocalServiceNetworkRestricted")
+    host_service(bv_cstr("EventLog"), effective_group, isolated)
+    host_service(bv_cstr("Dhcp"), effective_group, isolated)
+  else
+    print_cstr("  No services configured for group '")
+    print_bv(effective_group)
+    println_cstr("'.")
+  end
+
+  k32_exit_process(0)
+end

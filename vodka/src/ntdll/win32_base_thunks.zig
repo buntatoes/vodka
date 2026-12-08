@@ -1503,6 +1503,68 @@ pub fn thunkFreeEnvironmentStringsW(penv: ?[*]u16) callconv(win64_cc) i32 {
     return 1;
 }
 
+pub fn thunkGetEnvironmentStrings() callconv(win64_cc) ?[*]u8 {
+    const allocator = std.heap.c_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    const win_defaults = [_][2][]const u8{
+        .{ "USERPROFILE", "C:\\users\\steamuser" },
+        .{ "APPDATA", "C:\\users\\steamuser\\AppData\\Roaming" },
+        .{ "LOCALAPPDATA", "C:\\users\\steamuser\\AppData\\Local" },
+        .{ "PROGRAMDATA", "C:\\ProgramData" },
+        .{ "ALLUSERSPROFILE", "C:\\ProgramData" },
+        .{ "ProgramFiles", "C:\\Program Files" },
+        .{ "ProgramFiles(x86)", "C:\\Program Files (x86)" },
+        .{ "SYSTEMROOT", "C:\\Windows" },
+        .{ "WINDIR", "C:\\Windows" },
+        .{ "SYSTEMDRIVE", "C:" },
+        .{ "HOMEDRIVE", "C:" },
+        .{ "HOMEPATH", "\\users\\steamuser" },
+        .{ "TEMP", "Z:\\tmp" },
+        .{ "TMP", "Z:\\tmp" },
+        .{ "USERNAME", "steamuser" },
+        .{ "COMPUTERNAME", "VODKA-PC" },
+        .{ "OS", "Windows_NT" },
+        .{ "PROCESSOR_ARCHITECTURE", "AMD64" },
+    };
+    var seen_defaults: [win_defaults.len]bool = @splat(false);
+
+    var idx: usize = 0;
+    while (environ[idx]) |entry_z| : (idx += 1) {
+        const s = std.mem.span(entry_z);
+        if (std.mem.indexOfScalar(u8, s, '=')) |eq| {
+            const key = s[0..eq];
+            for (win_defaults, 0..) |wd, di| {
+                if (!seen_defaults[di] and asciiEqlIgnoreCase(key, wd[0])) {
+                    seen_defaults[di] = true;
+                }
+            }
+        }
+        out.appendSlice(allocator, s) catch return null;
+        out.append(allocator, 0) catch return null;
+    }
+    for (win_defaults, 0..) |wd, di| {
+        if (seen_defaults[di]) continue;
+        out.appendSlice(allocator, wd[0]) catch return null;
+        out.append(allocator, '=') catch return null;
+        out.appendSlice(allocator, wd[1]) catch return null;
+        out.append(allocator, 0) catch return null;
+    }
+    if (out.items.len == 0) out.append(allocator, 0) catch return null;
+    out.append(allocator, 0) catch return null;
+
+    const raw = malloc(out.items.len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    @memcpy(dst[0..out.items.len], out.items);
+    return dst;
+}
+
+pub fn thunkFreeEnvironmentStringsA(penv: ?[*]u8) callconv(win64_cc) i32 {
+    if (penv) |p| free(@ptrCast(p));
+    return 1;
+}
+
 fn lookupEnvVarCaseInsensitive(allocator: std.mem.Allocator, name: []const u8) ?[]const u8 {
     if (allocator.dupeSentinel(u8, name, 0)) |nz| {
         defer allocator.free(nz);
@@ -2020,13 +2082,6 @@ pub fn thunkInterlockedFlushSList(head_opt: ?*SListHeader) callconv(win64_cc) ?*
 // Part 7: Kernel32 — Sync, Timers, Mutexes, Threads, Wait*Ex, SleepEx
 // ============================================================================
 
-const NamedMutexEntry = struct {
-    in_use: bool = false,
-    handle: usize = 0,
-    name: [256]u8 = @splat(0),
-    name_len: usize = 0,
-};
-
 const WaitableTimerEntry = struct {
     in_use: bool = false,
     handle: usize = 0,
@@ -2036,9 +2091,120 @@ const WaitableTimerEntry = struct {
     period_ns: i64 = 0,
 };
 
+extern "c" fn pthread_create(
+    thread: *usize,
+    attr: ?*const anyopaque,
+    start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    arg: ?*anyopaque,
+) c_int;
+extern "c" fn pthread_detach(thread: usize) c_int;
+
 var g_sync_lock = SpinLock{};
-var g_named_mutexes: [64]NamedMutexEntry = @splat(.{});
-var g_timers: [64]WaitableTimerEntry = @splat(.{});
+var g_timers: [256]WaitableTimerEntry = @splat(.{});
+var g_armed_timer_count = std.atomic.Value(u32).init(0);
+var g_timer_thread_started = std.atomic.Value(u32).init(0);
+var g_timer_wake_seq = std.atomic.Value(u32).init(0);
+
+fn timerFutexWaitNs(addr: *const u32, expected: u32, timeout_ns: i64) void {
+    const FUTEX_WAIT_PRIVATE: usize = 128;
+    const clamped = @max(timeout_ns, 1);
+    const ts = Timespec{
+        .tv_sec = @divTrunc(clamped, 1_000_000_000),
+        .tv_nsec = @mod(clamped, 1_000_000_000),
+    };
+    _ = std.os.linux.syscall4(
+        .futex,
+        @intFromPtr(addr),
+        FUTEX_WAIT_PRIVATE,
+        expected,
+        @intFromPtr(&ts),
+    );
+}
+
+fn wakeWaitableTimerThread() void {
+    const FUTEX_WAKE_PRIVATE: usize = 129;
+    _ = g_timer_wake_seq.fetchAdd(1, .acq_rel);
+    _ = std.os.linux.syscall4(
+        .futex,
+        @intFromPtr(&g_timer_wake_seq.raw),
+        FUTEX_WAKE_PRIVATE,
+        1,
+        0,
+    );
+}
+
+fn waitableTimerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    _ = os_thunks.splitCurrentThreadGuardPage();
+    while (!os_thunks.isShuttingDown()) {
+        const seq = g_timer_wake_seq.load(.acquire);
+        const now_ns = nowMonotonicNs();
+        var fire_handles: [64]usize = undefined;
+        var fire_count: usize = 0;
+        var earliest_due: i64 = std.math.maxInt(i64);
+
+        g_sync_lock.lock();
+        for (&g_timers) |*t| {
+            if (!t.in_use or !t.armed) continue;
+            if (now_ns >= t.due_mono_ns) {
+                if (fire_count < fire_handles.len) {
+                    fire_handles[fire_count] = t.handle;
+                    fire_count += 1;
+                }
+                if (t.period_ns > 0) {
+                    var next_due = t.due_mono_ns + t.period_ns;
+                    if (next_due <= now_ns) next_due = now_ns + t.period_ns;
+                    t.due_mono_ns = next_due;
+                    if (next_due < earliest_due) earliest_due = next_due;
+                } else {
+                    t.armed = false;
+                    _ = g_armed_timer_count.fetchSub(1, .release);
+                }
+            } else {
+                if (t.due_mono_ns < earliest_due) earliest_due = t.due_mono_ns;
+            }
+        }
+        g_sync_lock.unlock();
+
+        for (fire_handles[0..fire_count]) |h| {
+            if (os_thunks.thunkSetEvent(h) == 0) {
+                // Backing handle was closed; release the stale timer slot.
+                g_sync_lock.lock();
+                for (&g_timers) |*t| {
+                    if (t.in_use and t.handle == h) {
+                        if (t.armed) {
+                            t.armed = false;
+                            _ = g_armed_timer_count.fetchSub(1, .release);
+                        }
+                        t.in_use = false;
+                        break;
+                    }
+                }
+                g_sync_lock.unlock();
+            }
+        }
+
+        if (earliest_due == std.math.maxInt(i64)) {
+            timerFutexWaitNs(&g_timer_wake_seq.raw, seq, 250_000_000);
+        } else {
+            const rem_ns = earliest_due - nowMonotonicNs();
+            if (rem_ns > 0) {
+                timerFutexWaitNs(&g_timer_wake_seq.raw, seq, @min(rem_ns, 250_000_000));
+            }
+        }
+    }
+    return null;
+}
+
+fn ensureWaitableTimerThread() void {
+    if (g_timer_thread_started.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        var tid: usize = 0;
+        if (pthread_create(&tid, null, waitableTimerThread, null) == 0) {
+            _ = pthread_detach(tid);
+        } else {
+            g_timer_thread_started.store(0, .release);
+        }
+    }
+}
 
 pub fn thunkCreateEventExW(
     sec: ?*anyopaque,
@@ -2067,38 +2233,20 @@ pub fn thunkCreateMutexA(
     initial_owner: i32,
     name_c: ?[*:0]const u8,
 ) callconv(win64_cc) usize {
-    if (name_c) |nc| {
-        const name = std.mem.span(nc);
-        g_sync_lock.lock();
-        defer g_sync_lock.unlock();
-        for (&g_named_mutexes) |*m| {
-            if (m.in_use and m.name_len == name.len and std.mem.eql(u8, m.name[0..m.name_len], name)) {
-                os_thunks.thunkSetLastError(ERROR_ALREADY_EXISTS);
-                return m.handle;
-            }
-        }
-        const h = os_thunks.thunkCreateEventA(sec, 0, if (initial_owner != 0) 0 else 1, null);
-        if (h != 0) {
-            for (&g_named_mutexes) |*m| {
-                if (!m.in_use) {
-                    m.in_use = true;
-                    m.handle = h;
-                    const n = @min(name.len, m.name.len - 1);
-                    @memcpy(m.name[0..n], name[0..n]);
-                    m.name_len = n;
-                    break;
-                }
-            }
-        }
-        os_thunks.thunkSetLastError(ERROR_SUCCESS);
-        return h;
-    }
-    os_thunks.thunkSetLastError(ERROR_SUCCESS);
-    return os_thunks.thunkCreateEventA(sec, 0, if (initial_owner != 0) 0 else 1, null);
+    return os_thunks.thunkCreateMutexA(sec, initial_owner, name_c);
+}
+
+pub fn thunkCreateMutexExA(
+    sec: ?*anyopaque,
+    name_c: ?[*:0]const u8,
+    flags: u32,
+    access: u32,
+) callconv(win64_cc) usize {
+    return os_thunks.thunkCreateMutexExA(sec, name_c, flags, access);
 }
 
 pub fn thunkReleaseMutex(h: usize) callconv(win64_cc) i32 {
-    return os_thunks.thunkSetEvent(h);
+    return os_thunks.thunkReleaseMutex(h);
 }
 
 fn createWaitableTimerInternal(manual_reset: bool) usize {
@@ -2106,6 +2254,14 @@ fn createWaitableTimerInternal(manual_reset: bool) usize {
     if (h == 0) return 0;
     g_sync_lock.lock();
     defer g_sync_lock.unlock();
+    // Reuse any stale slot whose handle value was recycled after CloseHandle.
+    for (&g_timers) |*t| {
+        if (t.in_use and t.handle == h) {
+            if (t.armed) _ = g_armed_timer_count.fetchSub(1, .release);
+            t.* = .{ .in_use = true, .handle = h, .manual_reset = manual_reset };
+            return h;
+        }
+    }
     for (&g_timers) |*t| {
         if (!t.in_use) {
             t.* = .{ .in_use = true, .handle = h, .manual_reset = manual_reset };
@@ -2119,8 +2275,27 @@ pub fn thunkCreateWaitableTimerA(_: ?*anyopaque, manual_reset: i32, _: ?[*:0]con
     return createWaitableTimerInternal(manual_reset != 0);
 }
 
+pub fn thunkCreateWaitableTimerW(_: ?*anyopaque, manual_reset: i32, _: ?[*:0]const u16) callconv(win64_cc) usize {
+    return createWaitableTimerInternal(manual_reset != 0);
+}
+
 pub fn thunkCreateWaitableTimerExW(_: ?*anyopaque, _: ?[*:0]const u16, flags: u32, _: u32) callconv(win64_cc) usize {
     return createWaitableTimerInternal((flags & 1) != 0); // CREATE_WAITABLE_TIMER_MANUAL_RESET
+}
+
+pub fn thunkCancelWaitableTimer(hTimer: usize) callconv(win64_cc) i32 {
+    g_sync_lock.lock();
+    for (&g_timers) |*t| {
+        if (t.in_use and t.handle == hTimer) {
+            if (t.armed) {
+                t.armed = false;
+                _ = g_armed_timer_count.fetchSub(1, .release);
+            }
+            break;
+        }
+    }
+    g_sync_lock.unlock();
+    return 1;
 }
 
 pub fn thunkSetWaitableTimer(
@@ -2143,26 +2318,51 @@ pub fn thunkSetWaitableTimer(
         break :blk if (due.* > now_ft) (due.* - now_ft) * 100 else 0;
     };
 
+    var should_wake = false;
+    var found = false;
     g_sync_lock.lock();
-    defer g_sync_lock.unlock();
     for (&g_timers) |*t| {
         if (t.in_use and t.handle == hTimer) {
-            t.armed = true;
-            t.due_mono_ns = now_ns + rel_ns;
-            t.period_ns = if (period_ms > 0) @as(i64, period_ms) * 1_000_000 else 0;
+            found = true;
+            const p_ns: i64 = if (period_ms > 0) @as(i64, period_ms) * 1_000_000 else 0;
+            t.period_ns = p_ns;
             if (rel_ns == 0) {
                 _ = os_thunks.thunkSetEvent(hTimer);
+                if (p_ns > 0) {
+                    if (!t.armed) _ = g_armed_timer_count.fetchAdd(1, .release);
+                    t.armed = true;
+                    t.due_mono_ns = now_ns + p_ns;
+                    should_wake = true;
+                } else {
+                    if (t.armed) {
+                        t.armed = false;
+                        _ = g_armed_timer_count.fetchSub(1, .release);
+                    }
+                }
             } else {
                 _ = os_thunks.thunkResetEvent(hTimer);
+                if (!t.armed) _ = g_armed_timer_count.fetchAdd(1, .release);
+                t.armed = true;
+                t.due_mono_ns = now_ns + rel_ns;
+                should_wake = true;
             }
-            return 1;
+            break;
         }
     }
-    _ = os_thunks.thunkSetEvent(hTimer);
+    g_sync_lock.unlock();
+    if (!found) {
+        _ = os_thunks.thunkSetEvent(hTimer);
+        return 1;
+    }
+    if (should_wake) {
+        ensureWaitableTimerThread();
+        wakeWaitableTimerThread();
+    }
     return 1;
 }
 
 fn pollWaitableTimer(h: usize) void {
+    if (g_armed_timer_count.load(.acquire) == 0) return;
     g_sync_lock.lock();
     defer g_sync_lock.unlock();
     for (&g_timers) |*t| {
@@ -2174,6 +2374,7 @@ fn pollWaitableTimer(h: usize) void {
                     t.due_mono_ns = now_ns + t.period_ns;
                 } else {
                     t.armed = false;
+                    _ = g_armed_timer_count.fetchSub(1, .release);
                 }
             }
             return;
@@ -2182,42 +2383,17 @@ fn pollWaitableTimer(h: usize) void {
 }
 
 pub fn thunkWaitForSingleObjectEx(h: usize, timeout_ms: u32, _: i32) callconv(win64_cc) u32 {
-    pollWaitableTimer(h);
+    const pon = os_thunks.profEnabled();
+    const t0 = if (pon) os_thunks.profNowNs() else 0;
+    defer if (pon) os_thunks.profRecord(.wfso_ex, os_thunks.profNowNs() -| t0);
     // Semaphore handles (0x5000..0x5040) are managed in crt_win32_thunks
     if (h >= 0x5000 and h < 0x5040) {
         var arr = [1]usize{h};
         return crt_win32_thunks.thunkWaitForMultipleObjects(1, &arr, 0, timeout_ms);
     }
 
-    // If it's an armed waitable timer, sleep until due time or timeout_ms
-    var is_armed_timer = false;
-    var due_ns: i64 = 0;
-    g_sync_lock.lock();
-    for (&g_timers) |*t| {
-        if (t.in_use and t.handle == h and t.armed) {
-            is_armed_timer = true;
-            due_ns = t.due_mono_ns;
-            break;
-        }
-    }
-    g_sync_lock.unlock();
-
-    if (is_armed_timer) {
-        const now_ns = nowMonotonicNs();
-        const rem_ns = due_ns - now_ns;
-        if (rem_ns > 0) {
-            const max_wait_ns: i64 = if (timeout_ms == os_thunks.INFINITE)
-                rem_ns
-            else
-                @min(rem_ns, @as(i64, timeout_ms) * 1_000_000);
-            const req = Timespec{
-                .tv_sec = @divTrunc(max_wait_ns, 1_000_000_000),
-                .tv_nsec = @mod(max_wait_ns, 1_000_000_000),
-            };
-            _ = nanosleep(&req, null);
-        }
+    if (g_armed_timer_count.load(.acquire) != 0) {
         pollWaitableTimer(h);
-        return os_thunks.thunkWaitForSingleObject(h, 0);
     }
 
     return os_thunks.thunkWaitForSingleObject(h, timeout_ms);
@@ -2365,6 +2541,61 @@ pub fn thunkLCMapStringW(
     return thunkLCMapStringEx(null, flags, src, cch_src, dst, cch_dst, null, null, 0);
 }
 
+pub fn thunkLCMapStringA(
+    _: u32,
+    flags: u32,
+    src_opt: ?[*]const u8,
+    cch_src: i32,
+    dst_opt: ?[*]u8,
+    cch_dst: i32,
+) callconv(win64_cc) i32 {
+    const src = src_opt orelse return 0;
+    const src_len: usize = if (cch_src < 0) std.mem.len(@as([*:0]const u8, @ptrCast(src))) + 1 else @intCast(cch_src);
+    if (cch_dst == 0 or dst_opt == null) return @intCast(src_len);
+    if (@as(usize, @intCast(cch_dst)) < src_len) {
+        os_thunks.thunkSetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    const to_lower = (flags & 0x00000100) != 0; // LCMAP_LOWERCASE
+    const to_upper = (flags & 0x00000200) != 0; // LCMAP_UPPERCASE
+    for (0..src_len) |i| {
+        var c = src[i];
+        if (to_lower and c >= 'A' and c <= 'Z') c += 32;
+        if (to_upper and c >= 'a' and c <= 'z') c -= 32;
+        dst_opt.?[i] = c;
+    }
+    return @intCast(src_len);
+}
+
+pub fn thunkGetStringTypeA(_: u32, info_type: u32, src_opt: ?[*]const u8, cch_src: i32, out_opt: ?[*]u16) callconv(win64_cc) i32 {
+    const src = src_opt orelse return 0;
+    const out = out_opt orelse return 0;
+    const len: usize = if (cch_src < 0) std.mem.len(@as([*:0]const u8, @ptrCast(src))) + 1 else @intCast(cch_src);
+    for (0..len) |i| {
+        const c = src[i];
+        if (info_type == 1) { // CT_CTYPE1
+            var mask: u16 = 0;
+            if (c >= 'A' and c <= 'Z') mask |= 0x0001 | 0x0100;
+            if (c >= 'a' and c <= 'z') mask |= 0x0002 | 0x0100;
+            if (c >= '0' and c <= '9') mask |= 0x0004 | 0x0080;
+            if ((c >= 'A' and c <= 'F') or (c >= 'a' and c <= 'f')) mask |= 0x0080;
+            if (c == ' ' or (c >= 0x09 and c <= 0x0D)) mask |= 0x0008;
+            if (c == ' ' or c == '\t') mask |= 0x0040;
+            if (c < 0x20 or c == 0x7F) mask |= 0x0020;
+            if ((c >= 0x21 and c <= 0x2F) or (c >= 0x3A and c <= 0x40) or
+                (c >= 0x5B and c <= 0x60) or (c >= 0x7B and c <= 0x7E))
+            {
+                mask |= 0x0010;
+            }
+            if (c >= 0x80) mask |= 0x0100;
+            out[i] = mask;
+        } else {
+            out[i] = 0;
+        }
+    }
+    return 1;
+}
+
 pub fn thunkGetStringTypeW(info_type: u32, src_opt: ?[*]const u16, cch_src: i32, out_opt: ?[*]u16) callconv(win64_cc) i32 {
     const src = src_opt orelse return 0;
     const out = out_opt orelse return 0;
@@ -2407,6 +2638,18 @@ pub fn thunkGetCPInfo(code_page: u32, info_opt: ?*CpInfo) callconv(win64_cc) i32
 
 pub fn thunkGetUserDefaultLCID() callconv(win64_cc) u32 {
     return 0x0409;
+}
+
+pub fn thunkGetSystemDefaultLangID() callconv(win64_cc) u16 {
+    return 0x0409;
+}
+
+pub fn thunkGetUserDefaultLangID() callconv(win64_cc) u16 {
+    return 0x0409;
+}
+
+pub fn thunkSetThreadIdealProcessor(_: usize, _: u32) callconv(win64_cc) u32 {
+    return 0;
 }
 
 pub fn thunkGetThreadLocale() callconv(win64_cc) u32 {
@@ -2481,6 +2724,15 @@ pub fn thunkGetLocaleInfoW(_: u32, lc_type: u32, out_opt: ?[*]u16, cch: i32) cal
     return thunkGetLocaleInfoEx(null, lc_type, out_opt, cch);
 }
 
+const LocaleEnumProcA = *const fn ([*:0]const u8) callconv(win64_cc) i32;
+pub fn thunkEnumSystemLocalesA(cb_opt: ?LocaleEnumProcA, _: u32) callconv(win64_cc) i32 {
+    if (cb_opt) |cb| {
+        const en_us = "00000409";
+        _ = cb(en_us);
+    }
+    return 1;
+}
+
 const LocaleEnumProcW = *const fn ([*:0]const u16) callconv(win64_cc) i32;
 pub fn thunkEnumSystemLocalesW(cb_opt: ?LocaleEnumProcW, _: u32) callconv(win64_cc) i32 {
     if (cb_opt) |cb| {
@@ -2488,6 +2740,17 @@ pub fn thunkEnumSystemLocalesW(cb_opt: ?LocaleEnumProcW, _: u32) callconv(win64_
         _ = cb(&en_us);
     }
     return 1;
+}
+
+pub fn thunkFatalAppExitA(_: u32, msg_opt: ?[*:0]const u8) callconv(win64_cc) void {
+    if (msg_opt) |m| {
+        std.debug.print("vodka-kernel32: FatalAppExitA: {s}\n", .{std.mem.span(m)});
+    }
+    os_thunks.thunkExitProcess(1);
+}
+
+pub fn thunkFatalAppExitW(_: u32, _: ?[*:0]const u16) callconv(win64_cc) void {
+    os_thunks.thunkExitProcess(1);
 }
 
 const LocaleEnumProcEx = *const fn ([*:0]const u16, u32, isize) callconv(win64_cc) i32;
@@ -2697,9 +2960,41 @@ pub fn thunkPeekNamedPipe(
     return 1;
 }
 
+pub fn thunkOpenFileMappingA(_: u32, _: i32, _: ?[*:0]const u8) callconv(win64_cc) usize {
+    os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
+}
+
 pub fn thunkOpenFileMappingW(_: u32, _: i32, _: ?[*:0]const u16) callconv(win64_cc) usize {
     os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
     return 0;
+}
+
+pub fn thunkSetThreadStackGuarantee(stack_size_in_bytes: ?*u32) callconv(win64_cc) i32 {
+    if (stack_size_in_bytes) |sz| {
+        if (sz.* == 0) sz.* = 65536;
+    }
+    return 1;
+}
+
+pub fn thunkSetDefaultDllDirectories(_: u32) callconv(win64_cc) i32 {
+    return 1;
+}
+
+pub fn thunkIsDBCSLeadByteEx(code_page: u32, test_char: u8) callconv(win64_cc) i32 {
+    return switch (code_page) {
+        932 => if ((test_char >= 0x81 and test_char <= 0x9F) or (test_char >= 0xE0 and test_char <= 0xFC)) 1 else 0, // Shift-JIS
+        936, 949, 950 => if (test_char >= 0x81 and test_char <= 0xFE) 1 else 0, // GBK / EUC-KR / Big5
+        else => 0,
+    };
+}
+
+pub fn thunkIsDBCSLeadByte(_: u8) callconv(win64_cc) i32 {
+    return 0; // CP_ACP defaults to UTF-8/SBCS
+}
+
+pub fn thunkGetCurrentPackageId(_: ?*u32, _: ?[*]u8) callconv(win64_cc) i32 {
+    return 15700; // APPMODEL_ERROR_NO_PACKAGE
 }
 
 pub fn thunkOpenProcess(_: u32, _: i32, pid: u32) callconv(win64_cc) usize {
@@ -2708,8 +3003,10 @@ pub fn thunkOpenProcess(_: u32, _: i32, pid: u32) callconv(win64_cc) usize {
     return 0;
 }
 
-pub fn thunkOpenThread(_: u32, _: i32, _: u32) callconv(win64_cc) usize {
-    return 0x4F10;
+pub fn thunkOpenThread(_: u32, _: i32, tid: u32) callconv(win64_cc) usize {
+    if (os_thunks.openThreadByTid(tid)) |h| return h;
+    os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
 }
 
 pub fn thunkReadProcessMemory(
@@ -2728,11 +3025,27 @@ pub fn thunkReadProcessMemory(
     return 1;
 }
 
-pub fn thunkSuspendThread(_: usize) callconv(win64_cc) u32 {
-    return 0;
+pub fn thunkWriteProcessMemory(
+    hProc: usize,
+    base_addr: ?*anyopaque,
+    in_buf: ?[*]const u8,
+    n_size: usize,
+    bytes_written: ?*usize,
+) callconv(win64_cc) i32 {
+    const dst = base_addr orelse return 0;
+    const src = in_buf orelse return 0;
+    if (hProc != INVALID_HANDLE_VALUE and hProc != 0x4F00) return 0;
+    const dst_bytes: [*]u8 = @ptrCast(dst);
+    if (n_size > 0) @memcpy(dst_bytes[0..n_size], src[0..n_size]);
+    if (bytes_written) |bw| bw.* = n_size;
+    return 1;
 }
-pub fn thunkResumeThread(_: usize) callconv(win64_cc) u32 {
-    return 0;
+
+pub fn thunkSuspendThread(h_thread: usize) callconv(win64_cc) u32 {
+    return os_thunks.suspendThread(h_thread);
+}
+pub fn thunkResumeThread(h_thread: usize) callconv(win64_cc) u32 {
+    return os_thunks.resumeThread(h_thread);
 }
 pub fn thunkSetThreadAffinityMask(h_thread: usize, mask: usize) callconv(win64_cc) usize {
     const prev = cpu_topology.setThreadAffinityMask(h_thread, mask) orelse {
@@ -2743,12 +3056,17 @@ pub fn thunkSetThreadAffinityMask(h_thread: usize, mask: usize) callconv(win64_c
 }
 pub fn thunkGetThreadContext(h_thread: usize, ctx_opt: ?*seh.Context64) callconv(win64_cc) i32 {
     const ctx = ctx_opt orelse return 0;
+    if (h_thread != std.math.maxInt(usize) - 1 and os_thunks.getThreadContext(h_thread, ctx)) {
+        return 1;
+    }
     const flags = ctx.ContextFlags;
     ctx.* = .{};
     ctx.ContextFlags = flags;
     ctx.Rip = @returnAddress();
     var local_anchor: usize = 0;
-    if (os_thunks.getThreadStackTop(h_thread)) |top| {
+    if (h_thread == std.math.maxInt(usize) - 1) {
+        ctx.Rsp = @intFromPtr(&local_anchor);
+    } else if (os_thunks.getThreadStackTop(h_thread)) |top| {
         ctx.Rsp = if (top > 0x1000) top - 0x1000 else top;
     } else {
         ctx.Rsp = @intFromPtr(&local_anchor);
@@ -4289,6 +4607,11 @@ pub fn thunkPropVariantClear(v_opt: ?*Variant) callconv(win64_cc) i32 {
         v.* = .{};
         return S_OK;
     }
+    if (v.vt == 65) { // VT_BLOB: data1 = cbSize, data2 = pBlobData
+        if (v.data2 != 0) free(@ptrFromInt(@as(usize, @intCast(v.data2))));
+        v.* = .{};
+        return S_OK;
+    }
     return thunkVariantClear(v);
 }
 
@@ -4882,7 +5205,10 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "DeleteVolumeMountPointW", @intFromPtr(&thunkDeleteVolumeMountPointW) },
         .{ "SetDllDirectoryW", @intFromPtr(&thunkSetDllDirectoryW) },
         // Kernel32 (environment)
+        .{ "GetEnvironmentStrings", @intFromPtr(&thunkGetEnvironmentStrings) },
+        .{ "GetEnvironmentStringsA", @intFromPtr(&thunkGetEnvironmentStrings) },
         .{ "GetEnvironmentStringsW", @intFromPtr(&thunkGetEnvironmentStringsW) },
+        .{ "FreeEnvironmentStringsA", @intFromPtr(&thunkFreeEnvironmentStringsA) },
         .{ "FreeEnvironmentStringsW", @intFromPtr(&thunkFreeEnvironmentStringsW) },
         .{ "ExpandEnvironmentStringsW", @intFromPtr(&thunkExpandEnvironmentStringsW) },
         // Kernel32 (time & timezone)
@@ -4917,6 +5243,7 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "CreateEventExW", @intFromPtr(&thunkCreateEventExW) },
         .{ "CreateSemaphoreExW", @intFromPtr(&thunkCreateSemaphoreExW) },
         .{ "CreateMutexA", @intFromPtr(&thunkCreateMutexA) },
+        .{ "CreateMutexExA", @intFromPtr(&thunkCreateMutexExA) },
         .{ "ReleaseMutex", @intFromPtr(&thunkReleaseMutex) },
         .{ "CreateWaitableTimerA", @intFromPtr(&thunkCreateWaitableTimerA) },
         .{ "CreateWaitableTimerExW", @intFromPtr(&thunkCreateWaitableTimerExW) },
@@ -4934,17 +5261,24 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "CompareStringEx", @intFromPtr(&thunkCompareStringEx) },
         .{ "CompareStringW", @intFromPtr(&thunkCompareStringW) },
         .{ "lstrcmpW", @intFromPtr(&thunkLstrcmpW) },
+        .{ "LCMapStringA", @intFromPtr(&thunkLCMapStringA) },
         .{ "LCMapStringEx", @intFromPtr(&thunkLCMapStringEx) },
         .{ "LCMapStringW", @intFromPtr(&thunkLCMapStringW) },
+        .{ "GetStringTypeA", @intFromPtr(&thunkGetStringTypeA) },
         .{ "GetStringTypeW", @intFromPtr(&thunkGetStringTypeW) },
         .{ "GetCPInfo", @intFromPtr(&thunkGetCPInfo) },
+        .{ "GetSystemDefaultLangID", @intFromPtr(&thunkGetSystemDefaultLangID) },
+        .{ "GetUserDefaultLangID", @intFromPtr(&thunkGetUserDefaultLangID) },
         .{ "GetUserDefaultLCID", @intFromPtr(&thunkGetUserDefaultLCID) },
         .{ "GetThreadLocale", @intFromPtr(&thunkGetThreadLocale) },
         .{ "GetUserDefaultLocaleName", @intFromPtr(&thunkGetUserDefaultLocaleName) },
         .{ "GetLocaleInfoEx", @intFromPtr(&thunkGetLocaleInfoEx) },
         .{ "GetLocaleInfoW", @intFromPtr(&thunkGetLocaleInfoW) },
+        .{ "EnumSystemLocalesA", @intFromPtr(&thunkEnumSystemLocalesA) },
         .{ "EnumSystemLocalesW", @intFromPtr(&thunkEnumSystemLocalesW) },
         .{ "EnumSystemLocalesEx", @intFromPtr(&thunkEnumSystemLocalesEx) },
+        .{ "FatalAppExitA", @intFromPtr(&thunkFatalAppExitA) },
+        .{ "FatalAppExitW", @intFromPtr(&thunkFatalAppExitW) },
         .{ "IsValidLocaleName", @intFromPtr(&thunkIsValidLocaleName) },
         .{ "LCIDToLocaleName", @intFromPtr(&thunkLCIDToLocaleName) },
         .{ "LocaleNameToLCID", @intFromPtr(&thunkLocaleNameToLCID) },
@@ -4971,13 +5305,21 @@ pub fn resolve(func_name: []const u8) ?usize {
         .{ "CancelIo", @intFromPtr(&thunkCancelIo) },
         .{ "GetOverlappedResult", @intFromPtr(&thunkGetOverlappedResult) },
         .{ "PeekNamedPipe", @intFromPtr(&thunkPeekNamedPipe) },
+        .{ "OpenFileMappingA", @intFromPtr(&thunkOpenFileMappingA) },
         .{ "OpenFileMappingW", @intFromPtr(&thunkOpenFileMappingW) },
+        .{ "SetThreadStackGuarantee", @intFromPtr(&thunkSetThreadStackGuarantee) },
+        .{ "SetDefaultDllDirectories", @intFromPtr(&thunkSetDefaultDllDirectories) },
+        .{ "IsDBCSLeadByteEx", @intFromPtr(&thunkIsDBCSLeadByteEx) },
+        .{ "IsDBCSLeadByte", @intFromPtr(&thunkIsDBCSLeadByte) },
+        .{ "GetCurrentPackageId", @intFromPtr(&thunkGetCurrentPackageId) },
         .{ "OpenProcess", @intFromPtr(&thunkOpenProcess) },
         .{ "OpenThread", @intFromPtr(&thunkOpenThread) },
         .{ "ReadProcessMemory", @intFromPtr(&thunkReadProcessMemory) },
+        .{ "WriteProcessMemory", @intFromPtr(&thunkWriteProcessMemory) },
         .{ "SuspendThread", @intFromPtr(&thunkSuspendThread) },
         .{ "ResumeThread", @intFromPtr(&thunkResumeThread) },
         .{ "SetThreadAffinityMask", @intFromPtr(&thunkSetThreadAffinityMask) },
+        .{ "SetThreadIdealProcessor", @intFromPtr(&thunkSetThreadIdealProcessor) },
         .{ "GetThreadContext", @intFromPtr(&thunkGetThreadContext) },
         .{ "EnumResourceNamesA", @intFromPtr(&thunkEnumResourceNamesW) },
         .{ "EnumResourceNamesW", @intFromPtr(&thunkEnumResourceNamesW) },
@@ -5329,8 +5671,8 @@ test "win32_base_thunks resolves all required exports, domains, ordinals, CPU to
         "AttachConsole", "CancelIo", "CompareStringEx", "CompareStringW", "CopyFile2",
         "CopyFileExW", "CopyFileW", "CreateEventExW", "CreateMutexA", "CreateSemaphoreExW",
         "CreateToolhelp32Snapshot", "CreateWaitableTimerA", "CreateWaitableTimerExW", "DebugBreak",
-        "DeleteProcThreadAttributeList", "DeleteVolumeMountPointW", "EnumSystemLocalesW", "ExitThread",
-        "ExpandEnvironmentStringsW", "FileTimeToSystemTime", "FindFirstFileExW", "FindFirstFileW",
+        "DeleteProcThreadAttributeList", "DeleteVolumeMountPointW", "EnumSystemLocalesA", "EnumSystemLocalesW", "ExitThread",
+        "ExpandEnvironmentStringsW", "FatalAppExitA", "FatalAppExitW", "FileTimeToSystemTime", "FindFirstFileExW", "FindFirstFileW",
         "FindNextFileW", "FindClose", "FreeEnvironmentStringsW", "FreeLibraryAndExitThread",
         "GetCPInfo", "GetConsoleCP", "GetConsoleOutputCP", "GetCurrentDirectoryW", "GetDateFormatW",
         "GetDiskFreeSpaceExW", "GetDriveTypeW", "GetDynamicTimeZoneInformation", "GetEnvironmentStringsW",
@@ -5344,11 +5686,11 @@ test "win32_base_thunks resolves all required exports, domains, ordinals, CPU to
         "GetUserDefaultLocaleName", "GetWindowsDirectoryW", "GlobalAlloc", "GlobalFree",
         "GlobalLock", "GlobalSize", "GlobalUnlock", "HeapQueryInformation", "HeapSize",
         "InitializeProcThreadAttributeList", "InitializeSListHead", "InterlockedFlushSList",
-        "InterlockedPopEntrySList", "InterlockedPushEntrySList", "IsDebuggerPresent",
+        "InterlockedPopEntrySList", "InterlockedPushEntrySList", "IsDBCSLeadByte", "IsDBCSLeadByteEx", "IsDebuggerPresent",
         "K32GetProcessMemoryInfo", "LCMapStringEx", "LCMapStringW", "LocalReAlloc",
         "MoveFileExW", "OpenFileMappingW", "OpenProcess", "OpenThread", "PeekNamedPipe",
         "Process32First", "Process32Next", "Module32First", "Module32Next",
-        "Module32FirstW", "Module32NextW", "ReadConsoleW", "ReadProcessMemory",
+        "Module32FirstW", "Module32NextW", "ReadConsoleW", "ReadProcessMemory", "WriteProcessMemory",
         "RemoveDirectoryW", "ReplaceFileW", "ResumeThread", "RtlCaptureStackBackTrace",
         "RtlPcToFileHeader", "SetDllDirectoryW", "SetErrorMode",
         "SetFileAttributesW", "SetFileInformationByHandle", "SetFileTime", "SetHandleInformation",

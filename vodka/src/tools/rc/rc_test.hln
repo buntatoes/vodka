@@ -1,0 +1,587 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for vodka-rc (preprocessor, lexer, parser, binary .res writer).
+
+import "std/binary" as bin
+import "std/str" as str
+import "std/test" as t
+import "ast" as ast
+import "preproc" as preproc
+import "lexer" as lexer
+import "parser" as parser
+import "res_writer" as res_writer
+
+struct ParsedResHeader
+  data_size: U32
+  header_size: U32
+  type_id: U16?
+  name_id: U16?
+  mem_flags: U16
+  lang_id: U16
+  payload: Array[U8]
+  next_offset: Usize
+end
+
+def read_u16_le(data: Array[U8], off: Usize) -> U16
+  bin.get_u16_le(data.as_slice, off)
+end
+
+def read_i16_le(data: Array[U8], off: Usize) -> I16
+  bitcast[I16](bin.get_u16_le(data.as_slice, off))
+end
+
+def read_u32_le(data: Array[U8], off: Usize) -> U32
+  bin.get_u32_le(data.as_slice, off)
+end
+
+def assert_opt_u16(actual: U16?, expected: U16, msg: String) -> Void
+  if actual == nil
+    t.fail("#{msg}: got nil, expected #{expected}")
+    return
+  end
+  t.assert_eq(actual, expected, msg)
+end
+
+def bytes_to_str(data: Array[U8]) -> String
+  data.as_slice.to_string
+end
+
+def read_res_record(data: Array[U8], offset: Usize) -> ParsedResHeader
+  data_size = read_u32_le(data, offset)
+  header_size = read_u32_le(data, offset + 4)
+  p = offset + 8
+
+  type_id: U16? = nil
+  if read_u16_le(data, p) == 0xFFFF
+    type_id = read_u16_le(data, p + 2)
+    p += 4
+  else
+    while read_u16_le(data, p) != 0
+      p += 2
+    end
+    p += 2
+  end
+
+  name_id: U16? = nil
+  if read_u16_le(data, p) == 0xFFFF
+    name_id = read_u16_le(data, p + 2)
+    p += 4
+  else
+    while read_u16_le(data, p) != 0
+      p += 2
+    end
+    p += 2
+  end
+
+  # Align p to 4-byte boundary relative to record start
+  rel = p - offset
+  if (rel & 3) != 0
+    p += 4 - (rel & 3)
+  end
+
+  # DataVersion (4), MemoryFlags (2), LanguageId (2), Version (4), Characteristics (4)
+  mem_flags = read_u16_le(data, p + 4)
+  lang_id = read_u16_le(data, p + 6)
+
+  payload_start = offset + header_size.to_usize
+  payload = Array[U8].new()
+  i: Usize = 0
+  while i < data_size.to_usize
+    payload.push(data[payload_start + i])
+    i += 1
+  end
+  aligned_data = (data_size.to_usize + 3) & (3.to_usize ^ 0xFFFFFFFFFFFFFFFF.to_usize)
+  ParsedResHeader.new(
+    data_size,
+    header_size,
+    type_id,
+    name_id,
+    mem_flags,
+    lang_id,
+    payload,
+    payload_start + aligned_data
+  )
+end
+
+def make_icon_bytes(header_type: U8, tag: String) -> Array[U8]
+  b = Array[U8].new()
+  b.push(0x00)
+  b.push(0x00)
+  b.push(header_type)
+  b.push(0x00)
+  i: Usize = 0
+  while i < tag.len
+    b.push(tag[i])
+    i += 1
+  end
+  b
+end
+
+def test_preproc_defines_macros_conditionals_includes_pragma_comments() -> Void
+  header_src = "#define IDS_HELLO 100\n"
+  header_src = header_src + "#define ADD(a, b) ((a) + (b))\n"
+  header_src = header_src + "#define STR(x) #x\n"
+  header_src = header_src + "#define JOIN(a, b) a ## b\n"
+
+  main_src = "#pragma code_page(65001)\n"
+  main_src = main_src + "// C++ style comment\n"
+  main_src = main_src + "/* C style\n"
+  main_src = main_src + "   multi-line comment */\n"
+  main_src = main_src + "#include \"defs.h\"\n"
+  main_src = main_src + "#define VER 3\n"
+  main_src = main_src + "#define TEMP 99\n"
+  main_src = main_src + "#undef TEMP\n"
+  main_src = main_src + "#if defined(RC_INVOKED) && !defined(TEMP) && ((VER << 2) == 12) && (10 / 2 == 5)\n"
+  main_src = main_src + "IDS_HELLO ADD(10, \\\n"
+  main_src = main_src + "20) STR(vodka) JOIN(ID_, OK)\n"
+  main_src = main_src + "#elif VER == 2\n"
+  main_src = main_src + "WRONG_BRANCH\n"
+  main_src = main_src + "#else\n"
+  main_src = main_src + "ALSO_WRONG\n"
+  main_src = main_src + "#endif\n"
+  main_src = main_src + "#ifdef TEMP\n"
+  main_src = main_src + "SHOULD_NOT_APPEAR\n"
+  main_src = main_src + "#endif\n"
+  main_src = main_src + "#ifndef MISSING_SYM\n"
+  main_src = main_src + "PRESENT_LINE\n"
+  main_src = main_src + "#endif\n"
+
+  vfiles = Array[VirtualFile].new()
+  vfiles.push(preproc.virtual_file_str("defs.h", header_src))
+  opts = PreprocOptions.new(
+    Array[String].new(),
+    Array[DefineInit].new(),
+    Array[String].new(),
+    nil,
+    vfiles,
+    32
+  )
+
+  match preproc.preprocess(main_src, opts)
+  when .err(e)
+    t.fail("preproc failed: #{e}")
+  when .ok(r)
+    t.assert_eq(r.code_page, 65001.to_u32, "code_page 65001")
+    t.assert(str.contains(r.output, "100 ((10) + (20)) \"vodka\" ID_OK"), "expanded macro line")
+    t.assert(str.contains(r.output, "PRESENT_LINE"), "ifndef active branch")
+    t.assert(!str.contains(r.output, "WRONG_BRANCH"), "elif inactive")
+    t.assert(!str.contains(r.output, "ALSO_WRONG"), "else inactive")
+    t.assert(!str.contains(r.output, "SHOULD_NOT_APPEAR"), "undef works")
+  end
+end
+
+def test_lexer_keywords_ints_strings_escapes_punctuation() -> Void
+  src = "STRINGTABLE DISCARDABLE\n"
+  src = src + "BEGIN\n"
+  src = src + "  0x10U, \"Line1\\nLine2\\t\\\"Q\\\"\\\\x\\x41\"\n"
+  src = src + "  077L, L\"Wide\"\"Quote\"\n"
+  src = src + "END\n"
+
+  match lexer.tokenize(src)
+  when .err(e)
+    t.fail("tokenize failed: #{e}")
+  when .ok(toks)
+    t.assert(toks[0].kind == TokenKind.kw_stringtable, "tok 0 stringtable")
+    t.assert(toks[1].kind == TokenKind.kw_discardable, "tok 1 discardable")
+    t.assert(toks[2].kind == TokenKind.kw_begin, "tok 2 begin")
+    t.assert(toks[3].kind == TokenKind.int_lit, "tok 3 int_lit")
+    t.assert_eq_i64(toks[3].int_val, 16, "0x10U == 16")
+    t.assert(toks[4].kind == TokenKind.comma, "tok 4 comma")
+    t.assert(toks[5].kind == TokenKind.string_lit, "tok 5 string_lit")
+    s5 = toks[5].str_val
+    t.assert(s5 != nil, "tok 5 str_val present")
+    if s5 != nil
+      t.assert_eq_str(s5, "Line1\nLine2\t\"Q\"\\xA", "decoded narrow string escapes")
+    end
+    t.assert(toks[6].kind == TokenKind.int_lit, "tok 6 int_lit")
+    t.assert_eq_i64(toks[6].int_val, 63, "077L == 63")
+    t.assert(toks[6].is_long, "077L is_long")
+    t.assert(toks[7].kind == TokenKind.comma, "tok 7 comma")
+    t.assert(toks[8].kind == TokenKind.wide_string_lit, "tok 8 wide_string_lit")
+    s8 = toks[8].str_val
+    t.assert(s8 != nil, "tok 8 str_val present")
+    if s8 != nil
+      t.assert_eq_str(s8, "Wide\"Quote", "decoded wide string doubled quote")
+    end
+    t.assert(toks[9].kind == TokenKind.kw_end, "tok 9 end")
+  end
+end
+
+def test_res_writer_sentinel_and_rt_string_bundles() -> Void
+  rc = "LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US\n"
+  rc = rc + "STRINGTABLE DISCARDABLE\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  1  \"First\"\n"
+  rc = rc + "  15 \"LastInBlock1\"\n"
+  rc = rc + "  16 \"FirstInBlock2\"\n"
+  rc = rc + "END\n"
+
+  match res_writer.compile_rc(rc, res_writer.default_compile_options())
+  when .err(e)
+    t.fail("compile_rc failed: #{e}")
+  when .ok(data)
+    t.assert(data.len > 32, "res output > 32 bytes")
+    sentinel = res_writer.res_sentinel_header()
+    i: Usize = 0
+    while i < 32
+      t.assert_eq(data[i], sentinel[i], "sentinel byte #{i}")
+      i += 1
+    end
+
+    # First RT_STRING bundle: block_id = (1/16)+1 = 1
+    r1 = read_res_record(data, 32)
+    assert_opt_u16(r1.type_id, ast.rt_string, "r1 RT_STRING")
+    assert_opt_u16(r1.name_id, 1.to_u16, "r1 block 1")
+    t.assert_eq(r1.lang_id, 0x0409.to_u16, "r1 lang 0x0409")
+
+    # Slot 0 = empty (len 0), Slot 1 = "First" (len 5)
+    t.assert_eq(read_u16_le(r1.payload, 0), 0.to_u16, "slot 0 empty")
+    t.assert_eq(read_u16_le(r1.payload, 2), 5.to_u16, "slot 1 len 5")
+    t.assert_eq(read_u16_le(r1.payload, 4), 'F'.to_u16, "slot 1 char 0 'F'")
+    t.assert_eq(read_u16_le(r1.payload, 12), 't'.to_u16, "slot 1 char 4 't'")
+
+    # Second RT_STRING bundle: block_id = (16/16)+1 = 2
+    r2 = read_res_record(data, r1.next_offset)
+    assert_opt_u16(r2.type_id, ast.rt_string, "r2 RT_STRING")
+    assert_opt_u16(r2.name_id, 2.to_u16, "r2 block 2")
+    t.assert_eq(read_u16_le(r2.payload, 0), 13.to_u16, "block 2 slot 0 len 13")
+  end
+end
+
+def test_res_writer_rt_version_info() -> Void
+  rc = "VS_VERSION_INFO VERSIONINFO\n"
+  rc = rc + "  FILEVERSION 1, 2, 3, 4\n"
+  rc = rc + "  PRODUCTVERSION 5, 6, 7, 8\n"
+  rc = rc + "  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK\n"
+  rc = rc + "  FILEFLAGS VS_FF_PRERELEASE\n"
+  rc = rc + "  FILEOS VOS_NT_WINDOWS32\n"
+  rc = rc + "  FILETYPE VFT_APP\n"
+  rc = rc + "  FILESUBTYPE VFT2_UNKNOWN\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  BLOCK \"StringFileInfo\"\n"
+  rc = rc + "  BEGIN\n"
+  rc = rc + "    BLOCK \"040904E4\"\n"
+  rc = rc + "    BEGIN\n"
+  rc = rc + "      VALUE \"CompanyName\", \"Vodka Project\"\n"
+  rc = rc + "      VALUE \"FileDescription\", \"Vodka Test App\"\n"
+  rc = rc + "      VALUE \"FileVersion\", \"1.2.3.4\"\n"
+  rc = rc + "    END\n"
+  rc = rc + "  END\n"
+  rc = rc + "  BLOCK \"VarFileInfo\"\n"
+  rc = rc + "  BEGIN\n"
+  rc = rc + "    VALUE \"Translation\", 0x0409, 1252\n"
+  rc = rc + "  END\n"
+  rc = rc + "END\n"
+
+  match res_writer.compile_rc(rc, res_writer.default_compile_options())
+  when .err(e)
+    t.fail("compile_rc versioninfo failed: #{e}")
+  when .ok(data)
+    rec = read_res_record(data, 32)
+    assert_opt_u16(rec.type_id, ast.rt_version, "RT_VERSION")
+    assert_opt_u16(rec.name_id, 1.to_u16, "VS_VERSION_INFO == 1")
+
+    p = rec.payload
+    root_len = read_u16_le(p, 0)
+    t.assert_eq(root_len, p.len.to_u16, "root wLength")
+    t.assert_eq(read_u16_le(p, 2), 52.to_u16, "wValueLength == 52")
+    t.assert_eq(read_u16_le(p, 4), 0.to_u16, "wType == 0")
+
+    ffi_off: Usize = 40
+    t.assert_eq(read_u32_le(p, ffi_off), 0xFEEF04BD.to_u32, "dwSignature")
+    t.assert_eq(read_u32_le(p, ffi_off + 4), 0x00010000.to_u32, "dwStrucVersion")
+    t.assert_eq(read_u32_le(p, ffi_off + 8), 0x00010002.to_u32, "dwFileVersionMS")
+    t.assert_eq(read_u32_le(p, ffi_off + 12), 0x00030004.to_u32, "dwFileVersionLS")
+    t.assert_eq(read_u32_le(p, ffi_off + 16), 0x00050006.to_u32, "dwProductVersionMS")
+    t.assert_eq(read_u32_le(p, ffi_off + 20), 0x00070008.to_u32, "dwProductVersionLS")
+    t.assert_eq(read_u32_le(p, ffi_off + 24), 0x0000003F.to_u32, "dwFileFlagsMask")
+    t.assert_eq(read_u32_le(p, ffi_off + 28), 0x00000002.to_u32, "dwFileFlags")
+    t.assert_eq(read_u32_le(p, ffi_off + 32), 0x00040004.to_u32, "dwFileOS")
+    t.assert_eq(read_u32_le(p, ffi_off + 36), 0x00000001.to_u32, "dwFileType")
+
+    sfi_off: Usize = 92
+    sfi_len = read_u16_le(p, sfi_off)
+    t.assert(sfi_len > 36, "StringFileInfo length")
+    t.assert_eq(read_u16_le(p, sfi_off + 2), 0.to_u16, "sfi wValueLength == 0")
+    t.assert_eq(read_u16_le(p, sfi_off + 4), 1.to_u16, "sfi wType == 1")
+    t.assert_eq(read_u16_le(p, sfi_off + 6), 'S'.to_u16, "sfi starts with 'S'")
+
+    vfi_off = (sfi_off + sfi_len.to_usize + 3) & (3.to_usize ^ 0xFFFFFFFFFFFFFFFF.to_usize)
+    vfi_len = read_u16_le(p, vfi_off)
+    t.assert_eq(p.len, vfi_off + vfi_len.to_usize, "vfi reaches end")
+    t.assert_eq(read_u16_le(p, vfi_off + 6), 'V'.to_u16, "vfi starts with 'V'")
+    t.assert_eq(read_u16_le(p, p.len - 4), 0x0409.to_u16, "translation lang")
+    t.assert_eq(read_u16_le(p, p.len - 2), 1252.to_u16, "translation cp")
+  end
+end
+
+def test_res_writer_rt_dialog_and_dialogex() -> Void
+  rc = "101 DIALOG DISCARDABLE 10, 20, 200, 100\n"
+  rc = rc + "STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME\n"
+  rc = rc + "CAPTION \"Vodka Dialog\"\n"
+  rc = rc + "FONT 8, \"MS Shell Dlg\"\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  LTEXT \"Enter name:\", IDC_STATIC, 8, 8, 60, 10\n"
+  rc = rc + "  EDITTEXT 1001, 70, 6, 120, 14, ES_AUTOHSCROLL\n"
+  rc = rc + "  DEFPUSHBUTTON \"OK\", IDOK, 40, 76, 50, 14\n"
+  rc = rc + "  PUSHBUTTON \"Cancel\", IDCANCEL, 110, 76, 50, 14\n"
+  rc = rc + "END\n\n"
+  rc = rc + "102 DIALOGEX 0, 0, 160, 80, 42\n"
+  rc = rc + "STYLE WS_POPUP | WS_VISIBLE | NOT WS_BORDER\n"
+  rc = rc + "EXSTYLE WS_EX_TOOLWINDOW\n"
+  rc = rc + "CAPTION \"Extended\"\n"
+  rc = rc + "FONT 9, \"Segoe UI\", 400, 0, 1\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  AUTOCHECKBOX \"Enable\", 2001, 10, 10, 80, 12\n"
+  rc = rc + "  CONTROL \"Custom\", 2002, \"Button\", BS_PUSHBUTTON | WS_TABSTOP, 10, 30, 50, 14\n"
+  rc = rc + "END\n"
+
+  match res_writer.compile_rc(rc, res_writer.default_compile_options())
+  when .err(e)
+    t.fail("compile_rc dialog failed: #{e}")
+  when .ok(data)
+    # Record 1: standard DLGTEMPLATE
+    r1 = read_res_record(data, 32)
+    assert_opt_u16(r1.type_id, ast.rt_dialog, "r1 RT_DIALOG")
+    assert_opt_u16(r1.name_id, 101.to_u16, "r1 id 101")
+    p1 = r1.payload
+    style1 = read_u32_le(p1, 0)
+    t.assert((style1 & 0x80C800C0) == 0x80C800C0, "dlg1 style bits")
+    t.assert_eq(read_u16_le(p1, 8), 4.to_u16, "dlg1 cdit == 4")
+    t.assert_eq(read_i16_le(p1, 10), 10.to_i16, "dlg1 x == 10")
+    t.assert_eq(read_i16_le(p1, 12), 20.to_i16, "dlg1 y == 20")
+    t.assert_eq(read_i16_le(p1, 14), 200.to_i16, "dlg1 cx == 200")
+    t.assert_eq(read_i16_le(p1, 16), 100.to_i16, "dlg1 cy == 100")
+
+    # Record 2: DLGTEMPLATEEX
+    r2 = read_res_record(data, r1.next_offset)
+    assert_opt_u16(r2.type_id, ast.rt_dialog, "r2 RT_DIALOG")
+    assert_opt_u16(r2.name_id, 102.to_u16, "r2 id 102")
+    p2 = r2.payload
+    t.assert_eq(read_u16_le(p2, 0), 1.to_u16, "dlgVer == 1")
+    t.assert_eq(read_u16_le(p2, 2), 0xFFFF.to_u16, "signature == 0xFFFF")
+    t.assert_eq(read_u32_le(p2, 4), 42.to_u32, "helpID == 42")
+    t.assert_eq(read_u32_le(p2, 8), 0x00000080.to_u32, "WS_EX_TOOLWINDOW")
+    t.assert_eq(read_u16_le(p2, 16), 2.to_u16, "cDlgItems == 2")
+  end
+end
+
+def test_res_writer_menu_accel_rcdata_manifest_bitmap() -> Void
+  rc = "200 MENU DISCARDABLE\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  POPUP \"&File\"\n"
+  rc = rc + "  BEGIN\n"
+  rc = rc + "    MENUITEM \"&Open\", 40001\n"
+  rc = rc + "    MENUITEM SEPARATOR\n"
+  rc = rc + "    MENUITEM \"E&xit\", 40002, GRAYED\n"
+  rc = rc + "  END\n"
+  rc = rc + "  POPUP \"&Help\"\n"
+  rc = rc + "  BEGIN\n"
+  rc = rc + "    MENUITEM \"&About\", 40003\n"
+  rc = rc + "  END\n"
+  rc = rc + "END\n\n"
+  rc = rc + "300 ACCELERATORS\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  \"O\", 40001, VIRTKEY, CONTROL\n"
+  rc = rc + "  VK_F1, 40003, VIRTKEY, NOINVERT\n"
+  rc = rc + "END\n\n"
+  rc = rc + "400 RCDATA\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  0x1234, 0xDEADBEEFL, \"AB\"\n"
+  rc = rc + "END\n\n"
+  rc = rc + "1 MANIFEST \"app.manifest\"\n"
+  rc = rc + "500 BITMAP \"img.bmp\"\n"
+
+  fake_bmp = Array[U8].new()
+  bi: Usize = 0
+  while bi < 18
+    fake_bmp.push(0)
+    bi += 1
+  end
+  fake_bmp[0] = 'B'
+  fake_bmp[1] = 'M'
+  fake_bmp[14] = 40
+
+  manifest_xml = "<assembly/>"
+  vfiles = Array[VirtualFile].new()
+  vfiles.push(preproc.virtual_file_str("app.manifest", manifest_xml))
+  vfiles.push(preproc.virtual_file_bytes("img.bmp", fake_bmp))
+
+  opts = CompileOptions.new(
+    Array[String].new(),
+    Array[DefineInit].new(),
+    Array[String].new(),
+    nil,
+    vfiles,
+    ast.lang_default()
+  )
+
+  match res_writer.compile_rc(rc, opts)
+  when .err(e)
+    t.fail("compile_rc menu/accel/rcdata failed: #{e}")
+  when .ok(data)
+    # 1. RT_MENU
+    rm = read_res_record(data, 32)
+    assert_opt_u16(rm.type_id, ast.rt_menu, "RT_MENU")
+    assert_opt_u16(rm.name_id, 200.to_u16, "menu id 200")
+    t.assert_eq(read_u16_le(rm.payload, 0), 0.to_u16, "menu wVersion")
+    t.assert_eq(read_u16_le(rm.payload, 2), 0.to_u16, "menu cbHeaderSize")
+    t.assert_eq(read_u16_le(rm.payload, 4), ast.mf_popup, "first item MF_POPUP")
+
+    # 2. RT_ACCELERATOR
+    ra = read_res_record(data, rm.next_offset)
+    assert_opt_u16(ra.type_id, ast.rt_accelerator, "RT_ACCELERATOR")
+    assert_opt_u16(ra.name_id, 300.to_u16, "accel id 300")
+    t.assert_eq(ra.payload.len, 16.to_usize, "accel len 16")
+    t.assert_eq(read_u16_le(ra.payload, 0), ast.accel_virtkey | ast.accel_control, "accel 0 flags")
+    t.assert_eq(read_u16_le(ra.payload, 2), 'O'.to_u16, "accel 0 key 'O'")
+    t.assert_eq(read_u16_le(ra.payload, 4), 40001.to_u16, "accel 0 id 40001")
+    t.assert_eq(read_u16_le(ra.payload, 8), ast.accel_virtkey | ast.accel_noinvert | ast.accel_last, "accel 1 flags")
+    t.assert_eq(read_u16_le(ra.payload, 10), 0x70.to_u16, "accel 1 key VK_F1")
+    t.assert_eq(read_u16_le(ra.payload, 12), 40003.to_u16, "accel 1 id 40003")
+
+    # 3. RT_RCDATA
+    rd = read_res_record(data, ra.next_offset)
+    assert_opt_u16(rd.type_id, ast.rt_rcdata, "RT_RCDATA")
+    assert_opt_u16(rd.name_id, 400.to_u16, "rcdata id 400")
+    t.assert_eq(rd.payload.len, 8.to_usize, "rcdata len 8")
+    t.assert_eq(read_u16_le(rd.payload, 0), 0x1234.to_u16, "rcdata word")
+    t.assert_eq(read_u32_le(rd.payload, 2), 0xDEADBEEF.to_u32, "rcdata dword")
+    t.assert_eq(rd.payload[6], 'A', "rcdata byte 6")
+    t.assert_eq(rd.payload[7], 'B', "rcdata byte 7")
+
+    # 4. RT_MANIFEST
+    rman = read_res_record(data, rd.next_offset)
+    assert_opt_u16(rman.type_id, ast.rt_manifest, "RT_MANIFEST")
+    assert_opt_u16(rman.name_id, 1.to_u16, "manifest id 1")
+    t.assert_eq_str(bytes_to_str(rman.payload), manifest_xml, "manifest xml payload")
+
+    # 5. RT_BITMAP (14-byte BM header stripped)
+    rbmp = read_res_record(data, rman.next_offset)
+    assert_opt_u16(rbmp.type_id, ast.rt_bitmap, "RT_BITMAP")
+    assert_opt_u16(rbmp.name_id, 500.to_u16, "bitmap id 500")
+    t.assert_eq(rbmp.payload.len, 4.to_usize, "bitmap stripped len 4")
+    t.assert_eq(read_u32_le(rbmp.payload, 0), 40.to_u32, "BITMAPINFOHEADER.biSize == 40")
+  end
+end
+
+def test_menuex_named_resources_icon_cursor_controls_exprs() -> Void
+  rc = "#define BASE_ID (100 + 20 * 2)\n"
+  rc = rc + "#if (1 < 2) && (3 >= 3) && (4 != 5) && ((0xF0 & 0x33) == 0x30) && ((1 | 2) ^ 3) == 0 && ((16 >> 2) == 4)\n"
+  rc = rc + "#define EXPR_OK 1\n"
+  rc = rc + "#endif\n\n"
+  rc = rc + "MYMENU MENUEX\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  POPUP \"&File\", 10, MFT_STRING, MFS_ENABLED, 7\n"
+  rc = rc + "  BEGIN\n"
+  rc = rc + "    MENUITEM \"&New\", 11, MFT_STRING, MFS_ENABLED\n"
+  rc = rc + "    MENUITEM SEPARATOR\n"
+  rc = rc + "    MENUITEM \"&Quit\", 12, MFT_STRING, MFS_GRAYED\n"
+  rc = rc + "  END\n"
+  rc = rc + "END\n\n"
+  rc = rc + "ALLCTRLS DIALOG 0, 0, 240, 180\n"
+  rc = rc + "STYLE WS_POPUP | WS_CAPTION | DS_CENTER\n"
+  rc = rc + "CAPTION \"All Controls\"\n"
+  rc = rc + "BEGIN\n"
+  rc = rc + "  RTEXT \"Right\", BASE_ID + 1, 5, 5, 40, 10\n"
+  rc = rc + "  CTEXT \"Center\", BASE_ID + 2, 50, 5, 40, 10\n"
+  rc = rc + "  CHECKBOX \"Chk\", BASE_ID + 3, 5, 20, 50, 12\n"
+  rc = rc + "  RADIOBUTTON \"Rad\", BASE_ID + 4, 60, 20, 50, 12\n"
+  rc = rc + "  COMBOBOX BASE_ID + 5, 5, 35, 80, 60, CBS_DROPDOWNLIST | WS_VSCROLL\n"
+  rc = rc + "  LISTBOX BASE_ID + 6, 95, 35, 80, 60, LBS_STANDARD\n"
+  rc = rc + "  GROUPBOX \"Grp\", BASE_ID + 7, 5, 100, 100, 50\n"
+  rc = rc + "  ICON 10, BASE_ID + 8, 120, 100, 32, 32\n"
+  rc = rc + "END\n\n"
+  rc = rc + "10 ICON \"app.ico\"\n"
+  rc = rc + "11 CURSOR \"ptr.cur\"\n"
+
+  ico_bytes = make_icon_bytes(1, "ICONDATA")
+  cur_bytes = make_icon_bytes(2, "CURDATA")
+  vfiles = Array[VirtualFile].new()
+  vfiles.push(preproc.virtual_file_bytes("app.ico", ico_bytes))
+  vfiles.push(preproc.virtual_file_bytes("ptr.cur", cur_bytes))
+
+  opts = CompileOptions.new(
+    Array[String].new(),
+    Array[DefineInit].new(),
+    Array[String].new(),
+    nil,
+    vfiles,
+    ast.lang_default()
+  )
+
+  match res_writer.compile_rc(rc, opts)
+  when .err(e)
+    t.fail("compile_rc menuex/controls failed: #{e}")
+  when .ok(data)
+    # 1. Named MENUEX ("MYMENU")
+    r_menu = read_res_record(data, 32)
+    assert_opt_u16(r_menu.type_id, ast.rt_menu, "RT_MENU")
+    t.assert(r_menu.name_id == nil, "MYMENU is string name")
+    t.assert_eq(r_menu.header_size & 3, 0.to_u32, "menu header 4-byte aligned")
+    t.assert_eq(read_u16_le(r_menu.payload, 0), 1.to_u16, "MENUEX wVersion == 1")
+    t.assert_eq(read_u16_le(r_menu.payload, 2), 4.to_u16, "MENUEX wOffset == 4")
+
+    # 2. Named DIALOG ("ALLCTRLS") with 8 controls
+    r_dlg = read_res_record(data, r_menu.next_offset)
+    assert_opt_u16(r_dlg.type_id, ast.rt_dialog, "RT_DIALOG")
+    t.assert(r_dlg.name_id == nil, "ALLCTRLS is string name")
+    t.assert_eq(read_u16_le(r_dlg.payload, 8), 8.to_u16, "8 controls")
+
+    # 3. RT_ICON
+    r_ico = read_res_record(data, r_dlg.next_offset)
+    assert_opt_u16(r_ico.type_id, ast.rt_icon, "RT_ICON")
+    assert_opt_u16(r_ico.name_id, 10.to_u16, "icon id 10")
+    t.assert_eq(r_ico.payload.len, ico_bytes.len, "icon payload len")
+    ii: Usize = 0
+    while ii < ico_bytes.len
+      t.assert_eq(r_ico.payload[ii], ico_bytes[ii], "icon byte #{ii}")
+      ii += 1
+    end
+
+    # 4. RT_CURSOR
+    r_cur = read_res_record(data, r_ico.next_offset)
+    assert_opt_u16(r_cur.type_id, ast.rt_cursor, "RT_CURSOR")
+    assert_opt_u16(r_cur.name_id, 11.to_u16, "cursor id 11")
+    t.assert_eq(r_cur.payload.len, cur_bytes.len, "cursor payload len")
+    ci: Usize = 0
+    while ci < cur_bytes.len
+      t.assert_eq(r_cur.payload[ci], cur_bytes[ci], "cursor byte #{ci}")
+      ci += 1
+    end
+    t.assert_eq(data.len, r_cur.next_offset, "exact end of res buffer")
+  end
+end
+
+def test_language_id_and_error_cases() -> Void
+  lang = ast.lang_default()
+  t.assert_eq(lang.to_word(), 0x0409.to_u16, "en-US == 0x0409")
+  rt = ast.lang_from_word(0x0409)
+  t.assert_eq(rt.primary, 0x09.to_u16, "primary 0x09")
+  t.assert_eq(rt.sub, 0x01.to_u16, "sub 0x01")
+
+  # Unterminated conditional should fail cleanly
+  match preproc.preprocess("#ifdef FOO\nhello\n", preproc.default_options())
+  when .ok(_)
+    t.fail("expected UnterminatedConditional")
+  when .err(e)
+    t.assert_eq_str(e, "UnterminatedConditional", "unterminated conditional error")
+  end
+
+  # Division by zero in #if should fail cleanly
+  match preproc.preprocess("#if 1 / 0\n#endif\n", preproc.default_options())
+  when .ok(_)
+    t.fail("expected DivisionByZero")
+  when .err(e)
+    t.assert_eq_str(e, "DivisionByZero", "div by zero error")
+  end
+
+  # Unterminated string in lexer should fail cleanly
+  match lexer.tokenize("\"unterminated\n")
+  when .ok(_)
+    t.fail("expected UnterminatedString")
+  when .err(e)
+    t.assert_eq_str(e, "UnterminatedString", "unterminated string error")
+  end
+end

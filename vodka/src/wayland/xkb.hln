@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Linux evdev scancode -> Win32 Virtual-Key (VK_*) -> UTF-16 character translator.
+# Full US QWERTY layout with Shift/Ctrl/Alt/CapsLock/NumLock modifier tracking,
+# dead-key accent composition, and repeat-rate state.
+
+import "xkb_core"
+
+const vk_shift: U16 = 0x10
+const vk_control: U16 = 0x11
+const vk_menu: U16 = 0x12
+const xkb_vk_oem_3: U16 = 0xC0
+const xkb_vk_oem_7: U16 = 0xDE
+
+struct XkbModifiers
+  lshift: Bool
+  rshift: Bool
+  lctrl: Bool
+  rctrl: Bool
+  lalt: Bool
+  ralt: Bool
+  caps_lock: Bool
+  num_lock: Bool
+  scroll_lock: Bool
+end
+
+@[nogc]
+def xkb_mods_shift(m: XkbModifiers) -> Bool
+  m.lshift or m.rshift
+end
+
+@[nogc]
+def xkb_mods_ctrl(m: XkbModifiers) -> Bool
+  m.lctrl or m.rctrl
+end
+
+@[nogc]
+def xkb_mods_alt(m: XkbModifiers) -> Bool
+  m.lalt or m.ralt
+end
+
+@[repr(U8)]
+enum DeadKey
+  none = 0
+  acute = 1
+  grave = 2
+  circumflex = 3
+  diaeresis = 4
+  tilde = 5
+end
+
+@[nogc]
+def dead_key_spacing_char(dk: DeadKey) -> U16
+  xkb_dead_key_spacing_char(dk.to_u8)
+end
+
+@[nogc]
+def dead_key_combine(dk: DeadKey, base: U16) -> U16
+  xkb_dead_key_combine(dk.to_u8, base)
+end
+
+struct KeyTranslation
+  vkey: U16
+  scancode: U16
+  extended: Bool
+  chars: StaticArray[U16, 2]
+  char_len: U8
+  is_dead: Bool
+end
+
+struct RepeatState
+  rate_hz: U32
+  delay_ms: U32
+  active_evdev: U32
+  pressed_time_ms: U64
+  next_repeat_ms: U64
+end
+
+@[nogc]
+def repeat_state_init() -> RepeatState
+  RepeatState.new(25, 600, 0, 0, 0)
+end
+
+@[nogc]
+def repeat_interval_ms(rs: RepeatState) -> U64
+  xkb_repeat_interval_ms(rs.rate_hz)
+end
+
+@[nogc]
+def repeat_on_key_down(rs: Ptr[RepeatState], evdev: U32, now_ms: U64) -> Void
+  rs.active_evdev = evdev
+  rs.pressed_time_ms = now_ms
+  if rs.rate_hz > 0
+    rs.next_repeat_ms = now_ms + rs.delay_ms.to_u64
+  else
+    rs.next_repeat_ms = 0
+  end
+end
+
+@[nogc]
+def repeat_on_key_up(rs: Ptr[RepeatState], evdev: U32) -> Void
+  if rs.active_evdev == evdev
+    rs.active_evdev = 0
+    rs.next_repeat_ms = 0
+  end
+end
+
+@[nogc]
+def repeat_poll(rs: Ptr[RepeatState], now_ms: U64) -> U32
+  if rs.active_evdev == 0 or rs.rate_hz == 0 or rs.next_repeat_ms == 0
+    return 0
+  end
+  if now_ms >= rs.next_repeat_ms
+    rs.next_repeat_ms = now_ms + repeat_interval_ms(rs.*)
+    return rs.active_evdev
+  end
+  0
+end
+
+struct KeyboardTranslator
+  mods: XkbModifiers
+  dead_key: DeadKey
+  repeat: RepeatState
+  key_down: StaticArray[Bool, 256]
+end
+
+@[nogc]
+def kb_translator_init() -> KeyboardTranslator
+  kb = KeyboardTranslator.zero()
+  kb.dead_key = DeadKey.none
+  kb.repeat = repeat_state_init()
+  kb
+end
+
+@[nogc]
+def kb_set_repeat_info(kb: Ptr[KeyboardTranslator], rate_hz: U32, delay_ms: U32) -> Void
+  kb.repeat.rate_hz = rate_hz
+  kb.repeat.delay_ms = delay_ms
+end
+
+@[nogc]
+def kb_trigger_dead_key(kb: Ptr[KeyboardTranslator], dk: DeadKey) -> Void
+  kb.dead_key = dk
+end
+
+@[nogc]
+def kb_process_key(kb: Ptr[KeyboardTranslator], evdev: U32, pressed: Bool, now_ms: U64) -> KeyTranslation
+  if evdev == 42
+    kb.mods.lshift = pressed
+  elsif evdev == 54
+    kb.mods.rshift = pressed
+  elsif evdev == 29
+    kb.mods.lctrl = pressed
+  elsif evdev == 97
+    kb.mods.rctrl = pressed
+  elsif evdev == 56
+    kb.mods.lalt = pressed
+  elsif evdev == 100
+    kb.mods.ralt = pressed
+  elsif evdev == 58
+    if pressed
+      kb.mods.caps_lock = !kb.mods.caps_lock
+    end
+  elsif evdev == 69
+    if pressed
+      kb.mods.num_lock = !kb.mods.num_lock
+    end
+  elsif evdev == 70
+    if pressed
+      kb.mods.scroll_lock = !kb.mods.scroll_lock
+    end
+  end
+
+  mapped = xkb_evdev_to_vkey(evdev, kb.mods.num_lock)
+  if mapped.vkey < 256
+    kb.key_down[mapped.vkey.to_usize] = pressed
+  end
+
+  if pressed
+    if !xkb_is_modifier_evdev(evdev)
+      repeat_on_key_down(&kb.repeat, evdev, now_ms)
+    end
+  else
+    repeat_on_key_up(&kb.repeat, evdev)
+  end
+
+  out = KeyTranslation.zero()
+  out.vkey = mapped.vkey
+  sc = evdev
+  if sc > 0xFFFF
+    sc = 0xFFFF
+  end
+  out.scancode = sc.to_u16
+  out.extended = mapped.extended
+
+  if !pressed or mapped.vkey == 0
+    return out
+  end
+
+  # AltGr (Right Alt) dead-key triggers on US-International accents
+  if kb.mods.ralt and !xkb_mods_ctrl(kb.mods)
+    maybe_dead = DeadKey.none
+    if mapped.vkey == xkb_vk_oem_7
+      if xkb_mods_shift(kb.mods)
+        maybe_dead = DeadKey.diaeresis
+      else
+        maybe_dead = DeadKey.acute
+      end
+    elsif mapped.vkey == xkb_vk_oem_3
+      if xkb_mods_shift(kb.mods)
+        maybe_dead = DeadKey.tilde
+      else
+        maybe_dead = DeadKey.grave
+      end
+    elsif mapped.vkey == 54.to_u16 # '6'
+      if xkb_mods_shift(kb.mods)
+        maybe_dead = DeadKey.circumflex
+      end
+    end
+    if maybe_dead != DeadKey.none
+      kb.dead_key = maybe_dead
+      out.is_dead = true
+      return out
+    end
+  end
+
+  ch = xkb_base_char_for_vk(
+    mapped.vkey,
+    xkb_mods_shift(kb.mods),
+    xkb_mods_ctrl(kb.mods),
+    xkb_mods_alt(kb.mods),
+    kb.mods.caps_lock
+  )
+  if ch != 0
+    if kb.dead_key != DeadKey.none
+      dk = kb.dead_key
+      kb.dead_key = DeadKey.none
+      composed = dead_key_combine(dk, ch)
+      if composed != 0
+        out.chars[0] = composed
+        out.char_len = 1.to_u8
+      else
+        out.chars[0] = dead_key_spacing_char(dk)
+        out.chars[1] = ch
+        out.char_len = 2.to_u8
+      end
+    else
+      out.chars[0] = ch
+      out.char_len = 1.to_u8
+    end
+  end
+  out
+end

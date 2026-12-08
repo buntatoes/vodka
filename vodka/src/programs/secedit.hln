@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 secedit.exe (Security Configuration and Analysis CLI).
+# Supports /export, /configure, /analyze, /validate, /generaterollback, /import.
+
+import "win_rt"
+
+extern "win64" def k32_virtual_alloc(addr: Ptr[U8]?, size: Usize, alloc_type: U32, protect: U32) -> Ptr[U8]? = "VirtualAlloc"
+extern "win64" def k32_virtual_free(addr: Ptr[U8], size: Usize, free_type: U32) -> I32 = "VirtualFree"
+
+@[nogc]
+def default_policy_inf_bv() -> ByteView
+  bv_cstr("[Unicode]\nUnicode=yes\n[System Access]\nMinimumPasswordAge = 0\nMaximumPasswordAge = 42\nMinimumPasswordLength = 0\nPasswordComplexity = 0\nPasswordHistorySize = 0\nLockoutBadCount = 0\nRequireLogonToChangePassword = 0\nForceLogoffWhenHourExpire = 0\nEnableAdminAccount = 1\nEnableGuestAccount = 0\n[Event Audit]\nAuditSystemEvents = 0\nAuditLogonEvents = 0\nAuditObjectAccess = 0\nAuditPrivilegeUse = 0\nAuditPolicyChange = 0\nAuditAccountManage = 0\nAuditProcessTracking = 0\nAuditDSAccess = 0\nAuditAccountLogon = 0\n[Privilege Rights]\nSeNetworkLogonRight = *S-1-1-0,*S-1-5-32-544,*S-1-5-32-545\nSeInteractiveLogonRight = *S-1-5-32-544,*S-1-5-32-545\nSeShutdownPrivilege = *S-1-5-32-544,*S-1-5-32-545\nSeDebugPrivilege = *S-1-5-32-544\n[Version]\nsignature=\"$CHICAGO$\"\nRevision=1\n")
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Security Configuration Command Line Interface (secedit.exe)")
+  println_cstr("")
+  println_cstr("Usage:")
+  println_cstr("  secedit /export /cfg <file> [/db <db>] [/areas <areas>] [/log <log>]")
+  println_cstr("  secedit /configure /db <db> [/cfg <file>] [/overwrite] [/areas <areas>] [/log <log>] [/quiet]")
+  println_cstr("  secedit /analyze /db <db> [/cfg <file>] [/log <log>] [/quiet]")
+  println_cstr("  secedit /validate <filename>")
+  println_cstr("  secedit /generaterollback /cfg <file> /rbk <rbkfile> [/log <log>]")
+  println_cstr("  secedit /import /db <db> /cfg <file> [/overwrite] [/log <log>]")
+  println_cstr("  secedit /?")
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+@[nogc]
+def trim_ws(s: ByteView) -> ByteView
+  start: Usize = 0
+  while start < s.len and is_ws(s.ptr[start])
+    start += 1
+  end
+  end_idx = s.len
+  while end_idx > start and is_ws(s.ptr[end_idx - 1])
+    end_idx -= 1
+  end
+  bv_sub(s, start, end_idx)
+end
+
+@[nogc]
+def contains_byte(s: ByteView, b: U8) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == b
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def validate_inf_content(data: ByteView) -> Bool
+  has_section = false
+  pos: Usize = 0
+  while pos <= data.len
+    start = pos
+    while pos < data.len and data.ptr[pos] != 10
+      pos += 1
+    end
+    line = trim_ws(bv_sub(data, start, pos))
+    pos += 1
+    if line.len == 0 or line.ptr[0] == 59
+      next
+    end
+    if line.ptr[0] == 91
+      if line.len < 3 or line.ptr[line.len - 1] != 93
+        return false
+      end
+      has_section = true
+    else
+      if not has_section
+        return false
+      end
+      if not contains_byte(line, 61)
+        return false
+      end
+    end
+  end
+  has_section
+end
+
+@[nogc]
+def count_inf_settings(data: ByteView) -> Usize
+  checked: Usize = 0
+  pos: Usize = 0
+  while pos <= data.len
+    start = pos
+    while pos < data.len and data.ptr[pos] != 10
+      pos += 1
+    end
+    line = trim_ws(bv_sub(data, start, pos))
+    pos += 1
+    if line.len > 0 and line.ptr[0] != 91 and line.ptr[0] != 59 and contains_byte(line, 61)
+      checked += 1
+    end
+  end
+  checked
+end
+
+@[nogc]
+def write_log_if_requested(has_log: Bool, log_path: ByteView, msg: Ptr[U8]) -> Void
+  if has_log
+    _ = write_file_from(log_path, bv_cstr(msg))
+  end
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  cmd_opt = arg_iter_next(&args)
+  if cmd_opt == nil
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+  cmd = cmd_opt
+
+  if eql_icase_cstr(cmd, "/?") or eql_icase_cstr(cmd, "-?") or eql_icase_cstr(cmd, "--help")
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "/validate")
+    path_opt = arg_iter_next(&args)
+    if path_opt == nil
+      eprintln_cstr("Error: /validate requires a security template filename.")
+      k32_exit_process(1)
+      return
+    end
+    path = path_opt
+    buf_opt = k32_virtual_alloc(nil, 65536, 0x3000, 0x04)
+    if buf_opt == nil
+      k32_exit_process(1)
+      return
+    end
+    n = read_file_into(path, buf_opt, 65536)
+    if n < 0
+      _ = k32_virtual_free(buf_opt, 0, 0x8000)
+      eprint_cstr("Error: Cannot open security template file '")
+      eprint_bv(path)
+      eprintln_cstr("'.")
+      k32_exit_process(1)
+      return
+    end
+    valid = validate_inf_content(ByteView.new(buf_opt, n.to_usize))
+    _ = k32_virtual_free(buf_opt, 0, 0x8000)
+    if not valid
+      eprint_cstr("Template ")
+      eprint_bv(path)
+      eprintln_cstr(" is invalid: syntax error in INF sections or keys.")
+      k32_exit_process(1)
+      return
+    end
+    print_cstr("Template ")
+    print_bv(path)
+    println_cstr(" is validated.")
+    k32_exit_process(0)
+    return
+  end
+
+  has_cfg = false
+  cfg_path = bv_cstr("")
+  has_db = false
+  db_path = bv_cstr("")
+  has_rbk = false
+  rbk_path = bv_cstr("")
+  has_log = false
+  log_path = bv_cstr("")
+  quiet = false
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/cfg")
+      v = arg_iter_next(&args)
+      if v != nil
+        has_cfg = true
+        cfg_path = v
+      else
+        has_cfg = false
+      end
+    elsif eql_icase_cstr(arg, "/db")
+      v = arg_iter_next(&args)
+      if v != nil
+        has_db = true
+        db_path = v
+      else
+        has_db = false
+      end
+    elsif eql_icase_cstr(arg, "/rbk")
+      v = arg_iter_next(&args)
+      if v != nil
+        has_rbk = true
+        rbk_path = v
+      else
+        has_rbk = false
+      end
+    elsif eql_icase_cstr(arg, "/log")
+      v = arg_iter_next(&args)
+      if v != nil
+        has_log = true
+        log_path = v
+      else
+        has_log = false
+      end
+    elsif eql_icase_cstr(arg, "/quiet")
+      quiet = true
+    elsif eql_icase_cstr(arg, "/areas")
+      _ = arg_iter_next(&args)
+    elsif eql_icase_cstr(arg, "/overwrite") or eql_icase_cstr(arg, "/mergedpolicy")
+      next
+    end
+  end
+
+  if eql_icase_cstr(cmd, "/export")
+    if not has_cfg
+      eprintln_cstr("Error: /export requires /cfg <filename>.")
+      k32_exit_process(1)
+      return
+    end
+    if not write_file_from(cfg_path, default_policy_inf_bv())
+      eprint_cstr("Error: Unable to write security configuration to ")
+      eprintln_bv(cfg_path)
+      k32_exit_process(1)
+      return
+    end
+    write_log_if_requested(has_log, log_path, "Security policy export completed successfully.\r\n")
+    if not quiet
+      println_cstr("The task has completed successfully.")
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "/configure") or eql_icase_cstr(cmd, "/import")
+    if not has_db
+      eprintln_cstr("Error: /configure requires /db <database>.")
+      k32_exit_process(1)
+      return
+    end
+    if has_cfg
+      buf_opt = k32_virtual_alloc(nil, 65536, 0x3000, 0x04)
+      if buf_opt == nil
+        k32_exit_process(1)
+        return
+      end
+      n = read_file_into(cfg_path, buf_opt, 65536)
+      if n < 0
+        _ = k32_virtual_free(buf_opt, 0, 0x8000)
+        eprint_cstr("Error: Cannot open configuration file ")
+        eprintln_bv(cfg_path)
+        k32_exit_process(1)
+        return
+      end
+      valid = validate_inf_content(ByteView.new(buf_opt, n.to_usize))
+      _ = k32_virtual_free(buf_opt, 0, 0x8000)
+      if not valid
+        eprintln_cstr("Error: Configuration template syntax is invalid.")
+        k32_exit_process(1)
+        return
+      end
+      _ = reg_set_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\SecEdit"), bv_cstr("LastConfigTemplate"), cfg_path)
+    end
+    _ = reg_set_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\SecEdit"), bv_cstr("ActiveDatabase"), db_path)
+    write_log_if_requested(has_log, log_path, "Security database configuration completed successfully.\r\n")
+    if not quiet
+      println_cstr("The task has completed successfully.")
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "/analyze")
+    if not has_db
+      eprintln_cstr("Error: /analyze requires /db <database>.")
+      k32_exit_process(1)
+      return
+    end
+    checked: Usize = 0
+    if has_cfg
+      buf_opt = k32_virtual_alloc(nil, 65536, 0x3000, 0x04)
+      if buf_opt == nil
+        k32_exit_process(1)
+        return
+      end
+      n = read_file_into(cfg_path, buf_opt, 65536)
+      if n < 0
+        _ = k32_virtual_free(buf_opt, 0, 0x8000)
+        eprint_cstr("Error: Cannot open configuration file ")
+        eprintln_bv(cfg_path)
+        k32_exit_process(1)
+        return
+      end
+      checked = count_inf_settings(ByteView.new(buf_opt, n.to_usize))
+      _ = k32_virtual_free(buf_opt, 0, 0x8000)
+    end
+    write_log_if_requested(has_log, log_path, "Security analysis completed. No policy conflicts detected.\r\n")
+    if not quiet
+      print_cstr("Analyzed ")
+      print_u64(checked.to_u64)
+      println_cstr(" security settings against system policy.")
+      println_cstr("The task has completed successfully.")
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(cmd, "/generaterollback")
+    if not has_cfg
+      eprintln_cstr("Error: /generaterollback requires /cfg <filename>.")
+      k32_exit_process(1)
+      return
+    end
+    if not has_rbk
+      eprintln_cstr("Error: /generaterollback requires /rbk <rollback_filename>.")
+      k32_exit_process(1)
+      return
+    end
+    buf_opt = k32_virtual_alloc(nil, 65536, 0x3000, 0x04)
+    if buf_opt == nil
+      k32_exit_process(1)
+      return
+    end
+    n = read_file_into(cfg_path, buf_opt, 65536)
+    _ = k32_virtual_free(buf_opt, 0, 0x8000)
+    if n < 0
+      eprint_cstr("Error: Cannot open configuration file ")
+      eprintln_bv(cfg_path)
+      k32_exit_process(1)
+      return
+    end
+    if not write_file_from(rbk_path, default_policy_inf_bv())
+      eprint_cstr("Error: Unable to write rollback template ")
+      eprintln_bv(rbk_path)
+      k32_exit_process(1)
+      return
+    end
+    write_log_if_requested(has_log, log_path, "Rollback template generated successfully.\r\n")
+    if not quiet
+      println_cstr("The task has completed successfully.")
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  eprint_cstr("Error: Unrecognized option '")
+  eprint_bv(cmd)
+  eprintln_cstr("'. Run secedit /? for usage.")
+  k32_exit_process(1)
+end

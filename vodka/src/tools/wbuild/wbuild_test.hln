@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for vodka-build (spec parser, .def/version script, relay/syscall, COFF/AR implib, CLI).
+
+import "std/str" as str
+import "std/test" as t
+import "core" as wb
+
+def test_spec_parser() -> Void
+  src = "# Sample Vodka kernel32 spec\n"
+  src = src + "1 stdcall -ret64 -syscall NtQuerySystemInformation(long ptr long ptr)\n"
+  src = src + "@ stdcall GetLastError() kernelbase.GetLastError\n"
+  src = src + "42 cdecl -norelay -private -arch=x86_64,arm64 InternalHelper(str wstr int64 int128 float double segptr word s_word) my_helper\n"
+  src = src + "100 fastcall -noname -i386 @ (long ptr) fast_impl\n"
+  src = src + "@ thiscall CppMethod(ptr long)\n"
+  src = src + "@ varargs TracePrintf(str)\n"
+  src = src + "@ pascal LegacyCall(word)\n"
+  src = src + "@ stub UnimplementedFunc\n"
+  src = src + "@ extern GlobalVersionData g_version\n"
+  src = src + "200 equate KERNEL_MAGIC 0x1234\n"
+  src = src + "@ stdcall -import -register -ret16 -stub FlagShowcase(long) kernel32.#42\n"
+
+  match wb.parse_spec(src)
+  when .err(e)
+    t.assert(false, "parse_spec failed: #{e}")
+  when .ok(spec)
+    t.assert_eq(spec.entries.len, 11.to_usize, "entry count")
+
+    e0 = spec.entries[0]
+    o0 = e0.ordinal
+    t.assert(o0 != nil, "e0 ordinal set")
+    if o0 != nil
+      t.assert_eq(o0, 1.to_u16, "e0 ordinal 1")
+    end
+    t.assert_eq(wb.call_conv_label(e0.call_conv), "stdcall", "e0 stdcall")
+    t.assert(e0.flags.ret64, "e0 ret64")
+    t.assert(e0.flags.syscall, "e0 syscall")
+    t.assert_eq(e0.args.len, 4.to_usize, "e0 args len")
+    t.assert_eq(wb.entry_stack_bytes32(e0), 16.to_u32, "e0 stack bytes")
+
+    e1 = spec.entries[1]
+    t.assert(e1.ordinal == nil, "e1 auto ordinal")
+    t.assert(wb.entry_is_forwarder(e1), "e1 forwarder")
+    t1 = e1.target
+    t.assert(t1 != nil, "e1 target set")
+    if t1 != nil
+      t.assert_eq(t1, "kernelbase.GetLastError", "e1 target")
+    end
+
+    e2 = spec.entries[2]
+    t.assert(e2.flags.norelay, "e2 norelay")
+    t.assert(e2.flags.private_flag, "e2 private")
+    t.assert(wb.entry_applies_to_arch(e2, TargetArch.ta_x86_64), "e2 x86_64")
+    t.assert(wb.entry_applies_to_arch(e2, TargetArch.ta_aarch64), "e2 aarch64")
+    t.assert(!wb.entry_applies_to_arch(e2, TargetArch.ta_i386), "e2 not i386")
+    t.assert_eq(e2.args.len, 9.to_usize, "e2 args len")
+    t.assert_eq(wb.entry_handler_name(e2), "my_helper", "e2 handler")
+
+    e3 = spec.entries[3]
+    t.assert(e3.flags.noname, "e3 noname")
+    t.assert(e3.flags.i386, "e3 i386")
+    t.assert(wb.entry_applies_to_arch(e3, TargetArch.ta_i386), "e3 applies i386")
+    t.assert(!wb.entry_applies_to_arch(e3, TargetArch.ta_x86_64), "e3 not x86_64")
+
+    e8 = spec.entries[8]
+    t.assert_eq(wb.call_conv_label(e8.call_conv), "extern", "e8 extern")
+    t.assert_eq(wb.entry_handler_name(e8), "g_version", "e8 handler")
+
+    e9 = spec.entries[9]
+    t.assert_eq(wb.call_conv_label(e9.call_conv), "equate", "e9 equate")
+    t9 = e9.target
+    t.assert(t9 != nil, "e9 target set")
+    if t9 != nil
+      t.assert_eq(t9, "0x1234", "e9 target")
+    end
+
+    e10 = spec.entries[10]
+    t.assert(e10.flags.import_flag and e10.flags.register_flag and e10.flags.ret16 and e10.flags.stub, "e10 flags")
+    t.assert(wb.entry_is_forwarder(e10), "e10 forwarder")
+    t10 = e10.target
+    t.assert(t10 != nil, "e10 target set")
+    if t10 != nil
+      t.assert_eq(t10, "kernel32.#42", "e10 ordinal forwarder")
+    end
+  end
+end
+
+def test_def_and_version_script() -> Void
+  src = "1 stdcall CreateFileW(wstr long long ptr long long ptr)\n"
+  src = src + "2 stdcall GetLastError() kernelbase.GetLastError\n"
+  src = src + "10 stdcall -noname @ (long) secret_ord\n"
+  src = src + "@ cdecl -private InternalOnly(ptr)\n"
+  src = src + "@ extern GlobalTickCount g_ticks\n"
+  src = src + "@ stdcall -arch=i386 Only32Bit(long)\n"
+  src = src + "@ equate CONST_ONE 1\n"
+
+  match wb.parse_spec(src)
+  when .err(e)
+    t.assert(false, "parse_spec failed: #{e}")
+  when .ok(spec)
+    def_text = wb.emit_def(spec, "kernel32.dll", TargetArch.ta_x86_64, false)
+    t.assert(str.contains(def_text, "LIBRARY kernel32.dll"), "def library")
+    t.assert(str.contains(def_text, "  CreateFileW @1\n"), "def CreateFileW")
+    t.assert(str.contains(def_text, "  GetLastError=kernelbase.GetLastError @2\n"), "def forwarder")
+    t.assert(str.contains(def_text, "  secret_ord @10 NONAME\n"), "def noname")
+    t.assert(str.contains(def_text, "  InternalOnly PRIVATE\n"), "def private")
+    t.assert(str.contains(def_text, "  GlobalTickCount=g_ticks DATA\n"), "def data")
+    t.assert(!str.contains(def_text, "Only32Bit"), "def excludes i386")
+    t.assert(!str.contains(def_text, "CONST_ONE"), "def excludes equate")
+
+    ver_text = wb.emit_version_script(spec, "kernel32.dll", TargetArch.ta_x86_64)
+    t.assert(str.contains(ver_text, "CreateFileW;"), "ver CreateFileW")
+    t.assert(str.contains(ver_text, "g_ticks;"), "ver g_ticks")
+    t.assert(!str.contains(ver_text, "InternalOnly"), "ver excludes private")
+    t.assert(str.contains(ver_text, "local:\n    *;"), "ver local wildcard")
+  end
+end
+
+def test_relay_and_syscalls() -> Void
+  src = "1 stdcall -syscall NtClose(ptr)\n"
+  src = src + "2 stdcall -syscall NtCreateFile(ptr long ptr ptr ptr long long long long ptr long)\n"
+  src = src + "3 stdcall CreateWindowW(wstr wstr long long)\n"
+  src = src + "4 stdcall -norelay FastPath(long)\n"
+  src = src + "@ stub UnimplApi\n"
+
+  match wb.parse_spec(src)
+  when .err(e)
+    t.assert(false, "parse_spec failed: #{e}")
+  when .ok(spec)
+    c64 = wb.emit_relay(spec, "ntdll.dll", TargetArch.ta_x86_64, OutputMode.om_dll)
+    t.assert(str.contains(c64, "__vodka_stub_UnimplApi"), "c64 stub")
+    t.assert(str.contains(c64, "__vodka_relay_CreateWindowW"), "c64 relay")
+    t.assert(!str.contains(c64, "__vodka_relay_FastPath"), "c64 norelay")
+    t.assert(str.contains(c64, "movq %%rcx, %%r10"), "c64 syscall asm")
+    t.assert(str.contains(c64, "__vodka_syscalls_ntdll_dll"), "c64 syscall table")
+    t.assert(str.contains(c64, "__vodka_syscall_count_ntdll_dll = 2U"), "c64 syscall count")
+
+    c32 = wb.emit_relay(spec, "ntdll.dll", TargetArch.ta_i386, OutputMode.om_dll)
+    t.assert(str.contains(c32, "int $0x2e"), "c32 int 2e")
+    t.assert(str.contains(c32, "ret $16"), "c32 stdcall ret 16")
+
+    carm = wb.emit_relay(spec, "app.exe", TargetArch.ta_aarch64, OutputMode.om_exe)
+    t.assert(str.contains(carm, "svc #0"), "arm64 svc")
+    t.assert(str.contains(carm, "stp x29, x30"), "arm64 prologue")
+    t.assert(str.contains(carm, "__vodka_start_app_exe"), "arm64 exe start")
+  end
+end
+
+def test_implib_coff_and_ar() -> Void
+  src = "1 stdcall GetLastError()\n"
+  src = src + "2 stdcall CreateFileW(wstr long long ptr long long ptr)\n"
+  src = src + "10 stdcall -noname @ (long) ord_func\n"
+  src = src + "@ extern GlobalVar\n"
+  src = src + "@ cdecl -private HiddenFunc()\n"
+
+  match wb.parse_spec(src)
+  when .err(e)
+    t.assert(false, "parse_spec failed: #{e}")
+  when .ok(spec)
+    match wb.emit_import_lib(spec, "vodka_kernel32.dll", TargetArch.ta_x86_64)
+    when .err(e)
+      t.assert(false, "emit_import_lib x64 failed: #{e}")
+    when .ok(lib64)
+      t.assert_eq(wb.slice_bytes_str(lib64, 0, 8), "!<arch>\n", "ar magic")
+      t.assert_eq(wb.slice_bytes_str(lib64, 8, 1), "/", "symtab header")
+      t.assert_eq(wb.slice_bytes_str(lib64, 66, 2), "`\n", "symtab fmag")
+
+      num_syms = wb.read_u32_be(lib64, 68)
+      t.assert_eq(num_syms, 7.to_u32, "7 archive symbols")
+
+      first_off = wb.read_u32_be(lib64, 72).to_usize
+      t.assert_eq(wb.slice_bytes_str(lib64, first_off + 58, 2), "`\n", "member0 fmag")
+
+      obj0 = first_off + 60
+      t.assert_eq(wb.read_u16_le(lib64, obj0), 0x0000.to_u16, "sig1")
+      t.assert_eq(wb.read_u16_le(lib64, obj0 + 2), 0xFFFF.to_u16, "sig2")
+      t.assert_eq(wb.read_u16_le(lib64, obj0 + 6), 0x8664.to_u16, "amd64 machine")
+      t.assert_eq(wb.read_u16_le(lib64, obj0 + 16), 1.to_u16, "ordinal 1")
+      t.assert_eq(wb.read_u16_le(lib64, obj0 + 18), 4.to_u16, "type code + name")
+      t.assert_eq(wb.slice_bytes_str(lib64, obj0 + 20, 12), "GetLastError", "sym GetLastError")
+      t.assert_eq(lib64[obj0 + 32], 0.to_u8, "sym nul")
+      t.assert_eq(wb.slice_bytes_str(lib64, obj0 + 33, 18), "vodka_kernel32.dll", "dll name")
+    end
+
+    match wb.emit_import_lib(spec, "k32.dll", TargetArch.ta_i386)
+    when .err(e)
+      t.assert(false, "emit_import_lib i386 failed: #{e}")
+    when .ok(lib32)
+      off32_second = wb.read_u32_be(lib32, 80).to_usize
+      obj32 = off32_second + 60
+      t.assert_eq(wb.read_u16_le(lib32, obj32 + 6), 0x014C.to_u16, "i386 machine")
+      t.assert_eq(wb.read_u16_le(lib32, obj32 + 18), 12.to_u16, "name_undecorate")
+      t.assert_eq(wb.slice_bytes_str(lib32, obj32 + 20, 15), "_CreateFileW@28", "stdcall decorated sym")
+    end
+
+    match wb.emit_import_lib(spec, "k32.dll", TargetArch.ta_aarch64)
+    when .err(e)
+      t.assert(false, "emit_import_lib aarch64 failed: #{e}")
+    when .ok(lib_arm)
+      off_arm = wb.read_u32_be(lib_arm, 72).to_usize
+      t.assert_eq(wb.read_u16_le(lib_arm, off_arm + 66), 0xAA64.to_u16, "arm64 machine")
+    end
+  end
+end
+
+def test_cli_and_module_inference() -> Void
+  argv = Array[String].new()
+  argv.push("--implib")
+  argv.push("--target")
+  argv.push("aarch64")
+  argv.push("-F")
+  argv.push("user32.dll")
+  argv.push("-o")
+  argv.push("libuser32.a")
+  argv.push("user32.spec")
+
+  match wb.parse_cli_args(argv)
+  when .err(e)
+    t.assert(false, "parse_cli_args failed: #{e}")
+  when .ok(cfg)
+    t.assert_eq(wb.action_label(cfg.action), "implib", "action implib")
+    t.assert_eq(wb.arch_name(cfg.target), "aarch64", "target aarch64")
+    mn = cfg.module_name
+    t.assert(mn != nil, "module_name set")
+    if mn != nil
+      t.assert_eq(mn, "user32.dll", "module_name")
+    end
+    op = cfg.out_path
+    t.assert(op != nil, "out_path set")
+    if op != nil
+      t.assert_eq(op, "libuser32.a", "out_path")
+    end
+    sp = cfg.spec_path
+    t.assert(sp != nil, "spec_path set")
+    if sp != nil
+      t.assert_eq(sp, "user32.spec", "spec_path")
+    end
+  end
+
+  t.assert_eq(wb.infer_module_name("dlls/kernel32/kernel32.spec", false), "kernel32.dll", "infer dll")
+  t.assert_eq(wb.infer_module_name("programs/cmd.spec", true), "cmd.exe", "infer exe")
+end

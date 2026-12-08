@@ -1,0 +1,1118 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Complete unit test suite for vodkaserver subsystems in H.
+
+import "std/test" as t
+import "std/binary" as bin
+import "std/result"
+import "ntstatus" as nt
+import "wire" as wire
+import "object" as obj_mod
+import "handle" as handle_mod
+import "event_loop" as eloop
+import "sync" as sync
+import "registry" as reg_mod
+import "process" as proc_mod
+import "atom" as atom_mod
+import "pipe" as pipe_mod
+import "iocp" as iocp_mod
+import "mapping" as map_mod
+import "job" as job_mod
+import "token" as tok_mod
+import "winstation" as ws_mod
+import "file_lock" as lock_mod
+import "mailslot" as ms_mod
+import "dispatch" as dispatch
+import "cli" as cli
+
+def sbytes(s: String) -> Slice[U8]
+  s.slice(0, s.len)
+end
+
+def test_nt_clock_and_timeout_conversions() -> Void
+  now = nt.current_nt_time()
+  t.assert(now > nt.ticks_1601_to_1970, "current_nt_time after 1970 epoch")
+
+  m = nt.monotonic_ticks()
+  t.assert(m >= 0, "monotonic_ticks non-negative")
+
+  t.assert_eq_i64(nt.timeout_to_deadline(-500, 1000, 5000), 1500, "relative timeout")
+  t.assert_eq_i64(nt.timeout_to_deadline(5250, 1000, 5000), 1250, "future absolute timeout")
+  t.assert_eq_i64(nt.timeout_to_deadline(4000, 1000, 5000), 1000, "past absolute timeout")
+  t.assert_eq_i64(nt.timeout_to_deadline(nt.timeout_infinite, 1000, 5000), nt.timeout_infinite, "infinite timeout")
+end
+
+def test_wire_framing_sizes_and_error_reply() -> Void
+  t.assert_eq_i64(wire.sizeof_request_header().to_i64, 12, "RequestHeader 12 bytes")
+  t.assert_eq_i64(wire.sizeof_reply_header().to_i64, 8, "ReplyHeader 8 bytes")
+  t.assert_eq_i64(wire.sizeof_generic_request().to_i64, 64, "GenericRequest 64 bytes")
+  t.assert_eq_i64(wire.sizeof_generic_reply().to_i64, 64, "GenericReply 64 bytes")
+
+  rep = wire.make_error_reply(0xC0000002)
+  t.assert_eq_u64(rep.get_error().to_u64, 0xC0000002, "error code")
+  t.assert_eq_u64(rep.get_reply_size().to_u64, 0, "reply size 0")
+end
+
+def test_object_refcounting_and_namespace_lookup() -> Void
+  ns = Namespace.new()
+  obj = obj_mod.create_object(ObjectType.event)
+
+  name1 = obj_mod.utf8_to_utf16("Global\\VodkaSyncEvent")
+  name2 = obj_mod.utf8_to_utf16("global\\vodkasyncevent")
+
+  t.assert(is_ok(ns.link(obj, name1.as_slice, true)), "namespace link succeeds")
+  t.assert_eq_u64(obj.refcount.to_u64, 2, "refcount incremented to 2")
+
+  found = ns.lookup(name2.as_slice, true)
+  t.assert(found != nil and found == obj, "case-insensitive lookup matches")
+  t.assert(ns.lookup(name2.as_slice, false) == nil, "case-sensitive lookup misses")
+
+  t.assert(is_err(ns.link(obj, name2.as_slice, true)), "collision rejected")
+  t.assert(ns.unlink(obj), "unlink succeeds")
+  t.assert_eq_u64(obj.refcount.to_u64, 1, "refcount back to 1")
+  t.assert(ns.lookup(name1.as_slice, true) == nil, "unlinked object not found")
+
+  obj.release()
+  ns.deinit()
+end
+
+def test_handle_table_numbering_protection_dup_and_inheritance() -> Void
+  parent = HandleTable.new()
+  child = HandleTable.new()
+  ev = obj_mod.create_object(ObjectType.event)
+
+  h1_res = parent.alloc_handle(ev, 0x001F0003, handle_mod.handle_flag_inherit)
+  h1: U32 = 0
+  match h1_res
+  when .ok(v)
+    h1 = v
+  when .err(_)
+    t.fail("alloc_handle failed")
+  end
+  t.assert_eq_u64(h1.to_u64, 0x0004, "first NT handle is 0x0004")
+  t.assert_eq_u64(ev.refcount.to_u64, 2, "ev refcount 2")
+  t.assert_eq_u64(ev.handle_count.to_u64, 1, "ev handle_count 1")
+
+  match parent.get_object(h1, 0x0002, ObjectType.event)
+  when .ok(o)
+    t.assert(o == ev, "get_object returns ev")
+  when .err(_)
+    t.fail("get_object failed")
+  end
+
+  match parent.get_object(h1, 0x0002, ObjectType.mutex)
+  when .err(e)
+    t.assert(e == HandleError.type_mismatch, "type mismatch error")
+  when .ok(_)
+    t.fail("expected type mismatch")
+  end
+
+  match parent.get_object(h1, 0x00800000, ObjectType.event)
+  when .err(e)
+    t.assert(e == HandleError.access_denied, "access denied error")
+  when .ok(_)
+    t.fail("expected access denied")
+  end
+
+  # Close protection
+  t.assert(is_ok(parent.set_handle_flags(h1, handle_mod.handle_flag_protect_from_close, handle_mod.handle_flag_protect_from_close)), "set protect")
+  match parent.close_handle(h1)
+  when .err(e)
+    t.assert(e == HandleError.not_closable, "not closable error")
+  when .ok(_)
+    t.fail("expected not_closable")
+  end
+  t.assert(is_ok(parent.set_handle_flags(h1, handle_mod.handle_flag_protect_from_close, 0)), "clear protect")
+
+  # Inheritance into child
+  t.assert(is_ok(child.copy_inheritable_from(parent)), "copy inheritable")
+  match child.get_object(0x0004, 0x0002, ObjectType.event)
+  when .ok(co)
+    t.assert(co == ev, "child inherited ev")
+  when .err(_)
+    t.fail("child get_object failed")
+  end
+
+  # Duplicate + close source
+  h2_res = parent.duplicate_handle(h1, child, 0, 0, handle_mod.duplicate_same_access | handle_mod.duplicate_close_source)
+  h2: U32 = 0
+  match h2_res
+  when .ok(v)
+    h2 = v
+  when .err(_)
+    t.fail("duplicate_handle failed")
+  end
+  t.assert_eq_u64(h2.to_u64, 0x0008, "duplicated handle is 0x0008")
+  t.assert(is_err(parent.get_object(h1, 0, nil)), "source handle closed")
+
+  # Global handle roundtrip
+  g = handle_mod.handle_local_to_global(h2)
+  t.assert(handle_mod.handle_is_global(g), "global handle recognized")
+  t.assert_eq_u64(handle_mod.handle_global_to_local(g).to_u64, h2.to_u64, "global roundtrip")
+
+  ev.release()
+  child.deinit()
+  parent.deinit()
+end
+
+class TimerCounter
+  hits: Usize
+
+  def initialize()
+    @hits = 0
+  end
+end
+
+def test_event_loop_epoll_and_timers() -> Void
+  lres = eloop.create_event_loop()
+  match lres
+  when .err(_)
+    t.fail("create_event_loop failed")
+  when .ok(loop)
+    counter = TimerCounter.new()
+    cb = fn() do
+      counter.hits += 1
+    end
+    now = nt.monotonic_ticks()
+    _ = loop.add_timer(now - 10, cb)
+    t2 = loop.add_timer(now + nt.ticks_per_sec, cb)
+    t.assert_eq_i64(loop.fire_due_timers(now).to_i64, 1, "1 due timer fired")
+    t.assert_eq_i64(counter.hits.to_i64, 1, "counter incremented to 1")
+    t.assert(loop.next_timeout_ms(now) > 0, "next_timeout_ms positive")
+    t.assert(loop.cancel_timer(t2), "cancel timer succeeds")
+    t.assert_eq_i64(loop.next_timeout_ms(now).to_i64, -1, "no timers -> -1")
+    loop.deinit()
+  end
+end
+
+def test_nt_sync_primitives() -> Void
+  ev = Event.new(false, false)
+  t.assert(!ev.is_signaled(), "event initially unsignaled")
+  t.assert(!ev.set(), "set returns prev false")
+  t.assert(ev.is_signaled(), "event signaled")
+  ev.satisfy()
+  t.assert(!ev.is_signaled(), "auto-reset event unsatisfied after satisfy")
+
+  sem = Semaphore.new(1, 3)
+  sem.satisfy()
+  t.assert(!sem.is_signaled(), "sem count 0")
+  match sem.release(2)
+  when .ok(prev)
+    t.assert_eq_u64(prev.to_u64, 0, "sem prev 0")
+  when .err(_)
+    t.fail("sem release failed")
+  end
+  match sem.release(2)
+  when .err(e)
+    t.assert(e == SyncError.limit_exceeded, "sem limit exceeded")
+  when .ok(_)
+    t.fail("expected limit exceeded")
+  end
+
+  mtx = Mutex.new()
+  t.assert(mtx.is_signaled_for(10), "unowned mutex signaled")
+  t.assert_eq_u64(mtx.acquire(10).to_u64, nt.status_success.to_u64, "acquire status_success")
+  t.assert(mtx.is_signaled_for(10), "reentrant for owner")
+  t.assert(!mtx.is_signaled_for(20), "not signaled for other thread")
+  match mtx.release(20)
+  when .err(e)
+    t.assert(e == SyncError.not_owned, "release by non-owner rejected")
+  when .ok(_)
+    t.fail("expected not_owned")
+  end
+  match mtx.release(10)
+  when .ok(prev)
+    t.assert_eq_u64(prev.to_u64, 1, "mutex prev count 1")
+  when .err(_)
+    t.fail("mutex release failed")
+  end
+  t.assert(mtx.is_signaled_for(20), "signaled for thread 20 after release")
+
+  _ = mtx.acquire(10)
+  mtx.abandon()
+  t.assert_eq_u64(mtx.acquire(20).to_u64, nt.status_abandoned_wait_0.to_u64, "abandoned wait status")
+end
+
+def test_registry_crud_and_roundtrip() -> Void
+  reg = Registry.new()
+  key = reg.root.open_or_create_path("Machine\\Software\\Vodka\\Config")
+  key.set_value_str("Engine", reg_mod.reg_sz, "H")
+  dw = StaticArray[U8, 4].zero()
+  bin.put_u32_le(dw.as_slice, 0, 1)
+  key.set_value("NtSync", reg_mod.reg_dword, dw.as_slice)
+
+  found_key = reg.root.open_path("machine\\software\\vodka\\config")
+  t.assert(found_key != nil, "case-insensitive key open")
+  if found_key != nil
+    val = found_key.get_value("engine")
+    t.assert(val != nil, "case-insensitive value get")
+    if val != nil
+      t.assert_eq_u64(val.reg_type.to_u64, reg_mod.reg_sz.to_u64, "reg_sz type")
+      t.assert_eq_str(val.data.as_slice.to_string, "H", "Engine value")
+    end
+
+    found_key.set_value_str("ENGINE", reg_mod.reg_sz, "Vodka-H")
+    updated = found_key.get_value("Engine")
+    t.assert(updated != nil, "updated value present")
+    if updated != nil
+      t.assert_eq_str(updated.data.as_slice.to_string, "Vodka-H", "updated value text")
+    end
+
+    serialized = reg.serialize_reg_text()
+    reg2 = Registry.new()
+    count = reg2.load_reg_text(serialized)
+    t.assert_eq_i64(count.to_i64, 2, "reloaded 2 values")
+    k2 = reg2.root.open_path("Machine\\Software\\Vodka\\Config")
+    t.assert(k2 != nil, "reloaded key exists")
+    if k2 != nil
+      v2 = k2.get_value("Engine")
+      t.assert(v2 != nil, "reloaded Engine exists")
+      if v2 != nil
+        t.assert_eq_str(v2.data.as_slice.to_string, "Vodka-H", "reloaded Engine matches")
+      end
+    end
+
+    t.assert(found_key.delete_value("NtSync"), "delete NtSync succeeds")
+    t.assert(found_key.get_value("NtSync") == nil, "NtSync deleted")
+  end
+end
+
+def test_process_table_lifecycle() -> Void
+  pt = ProcessTable.new()
+  pt.system_affinity_mask = 0xFF
+
+  parent_res = pt.create_process(0, "C:\\vodka\\init.exe", "init.exe", "C:\\vodka", "Default", false)
+  match parent_res
+  when .err(_)
+    t.fail("create parent process failed")
+  when .ok(parent)
+    t.assert_eq_u64(parent.pid.to_u64, 4, "first PID is 4")
+    t.assert_eq_u64(parent.exit_code.to_u64, proc_mod.still_active.to_u64, "STILL_ACTIVE")
+
+    child_res = pt.create_process(parent.pid, "C:\\app\\game.exe", "game.exe -dx12", "C:\\app", "Default", true)
+    match child_res
+    when .err(_)
+      t.fail("create child process failed")
+    when .ok(child)
+      t.assert_eq_u64(child.pid.to_u64, 8, "child PID is 8")
+      t.assert_eq_u64(child.parent_pid.to_u64, parent.pid.to_u64, "child parent_pid")
+      t.assert_eq_i64(parent.child_pids.len.to_i64, 1, "parent has 1 child")
+      t.assert_eq_u64(parent.child_pids[0].to_u64, child.pid.to_u64, "child pid recorded")
+
+      t1_res = pt.create_thread(child.pid, 0x140001000, false)
+      t2_res = pt.create_thread(child.pid, 0x140002000, true)
+      match t1_res
+      when .err(_)
+        t.fail("create t1 failed")
+      when .ok(t1)
+        match t2_res
+        when .err(_)
+          t.fail("create t2 failed")
+        when .ok(t2)
+          t.assert_eq_u64(t1.tid.to_u64, 12, "t1 tid 12")
+          t.assert_eq_u64(t2.tid.to_u64, 16, "t2 tid 16")
+          t.assert(t2.state == ThreadState.suspended, "t2 suspended")
+          t.assert_eq_u64(t2.suspend_count.to_u64, 1, "t2 suspend_count 1")
+
+          # Suspend / resume
+          t.assert_eq_u64(unwrap_or(t1.suspend_thread(), 99).to_u64, 0, "suspend 1")
+          t.assert_eq_u64(unwrap_or(t1.suspend_thread(), 99).to_u64, 1, "suspend 2")
+          t.assert(t1.state == ThreadState.suspended, "t1 suspended")
+          t.assert_eq_u64(unwrap_or(t1.resume_thread(), 99).to_u64, 2, "resume 1")
+          t.assert(t1.state == ThreadState.suspended, "t1 still suspended")
+          t.assert_eq_u64(unwrap_or(t1.resume_thread(), 99).to_u64, 1, "resume 2")
+          t.assert(t1.state == ThreadState.running, "t1 running")
+
+          # Priority and affinity
+          t.assert(is_ok(t1.set_priority(2)), "set_priority 2")
+          t.assert(is_err(t1.set_priority(20)), "invalid priority 20")
+          t.assert(is_ok(pt.set_process_affinity(child.pid, 0x0F)), "set process affinity")
+          t.assert_eq_u64(t1.affinity_mask.to_u64, 0x0F, "t1 affinity clamped")
+          t.assert(is_err(t1.set_affinity(0x80, child.affinity_mask)), "invalid thread affinity")
+          t.assert(is_ok(t1.set_affinity(0x03, child.affinity_mask)), "valid thread affinity")
+          t.assert_eq_u64(t1.affinity_mask.to_u64, 0x03, "t1 affinity 0x03")
+
+          # Thread iteration
+          match pt.iterate_process_threads(child.pid)
+          when .err(_)
+            t.fail("iterate_process_threads failed")
+          when .ok(iter)
+            seen: Usize = 0
+            while iter.next_thread() != nil
+              seen += 1
+            end
+            t.assert_eq_i64(seen.to_i64, 2, "2 threads iterated")
+          end
+
+          # Termination cascades
+          t.assert(is_ok(pt.terminate_process(child.pid, 42)), "terminate child")
+          t.assert(child.state == ProcessState.terminated, "child terminated")
+          t.assert_eq_u64(child.exit_code.to_u64, 42, "exit code 42")
+          t.assert(t1.state == ThreadState.terminated, "t1 terminated")
+          t.assert(t2.state == ThreadState.terminated, "t2 terminated")
+
+          t.assert(pt.destroy_process(child.pid), "destroy child")
+          t.assert_eq_i64(parent.child_pids.len.to_i64, 0, "parent child_pids empty")
+          t.assert_eq_i64(pt.process_count().to_i64, 1, "1 process remains")
+          t.assert_eq_i64(pt.thread_count().to_i64, 0, "0 threads remain")
+        end
+      end
+    end
+  end
+  pt.deinit()
+end
+
+def test_atom_table_semantics() -> Void
+  table = AtomTable.new()
+
+  int_a = unwrap_or(table.add_atom_utf8("#32770"), 0)
+  t.assert_eq_u64(int_a.to_u64, 32770, "integer atom 32770")
+  t.assert(atom_mod.is_integer_atom(int_a), "is integer atom")
+  t.assert_eq_u64(unwrap_or(table.find_atom_utf8("#32770"), 0).to_u64, int_a.to_u64, "find integer atom")
+
+  name_buf = StaticArray[U16, 64].zero()
+  int_len = unwrap_or(table.get_atom_name(int_a, name_buf.as_slice), 0)
+  t.assert_eq_str(obj_mod.utf16_to_utf8(name_buf.as_slice.slice(0, int_len)), "#32770", "formatted int atom")
+
+  a1 = unwrap_or(table.add_atom_utf8("VodkaWindowClass"), 0)
+  t.assert_eq_u64(a1.to_u64, atom_mod.min_string_atom.to_u64, "first string atom 0xC000")
+  t.assert_eq_u64((table.get_ref_count(a1) ?? 0).to_u64, 1, "refcount 1")
+
+  a2 = unwrap_or(table.add_atom_utf8("vodkawindowclass"), 0)
+  t.assert_eq_u64(a2.to_u64, a1.to_u64, "case-insensitive dedup")
+  t.assert_eq_u64((table.get_ref_count(a1) ?? 0).to_u64, 2, "refcount 2")
+  t.assert_eq_u64(unwrap_or(table.find_atom_utf8("VODKAWINDOWCLASS"), 0).to_u64, a1.to_u64, "find uppercase")
+
+  got_len = unwrap_or(table.get_atom_name(a1, name_buf.as_slice), 0)
+  t.assert_eq_str(obj_mod.utf16_to_utf8(name_buf.as_slice.slice(0, got_len)), "VodkaWindowClass", "original casing preserved")
+
+  t.assert(is_ok(table.delete_atom(a1)), "delete 1")
+  t.assert_eq_u64((table.get_ref_count(a1) ?? 0).to_u64, 1, "refcount 1 after delete")
+  t.assert(is_ok(table.delete_atom(a1)), "delete 2")
+  t.assert(is_err(table.find_atom_utf8("VodkaWindowClass")), "atom removed")
+  t.assert_eq_i64(table.active_string_atom_count().to_i64, 0, "0 active string atoms")
+
+  reused = unwrap_or(table.add_atom_utf8("Static"), 0)
+  t.assert_eq_u64(reused.to_u64, atom_mod.min_string_atom.to_u64, "slot reused")
+  t.assert(is_ok(table.pin_atom(reused)), "pin atom")
+  t.assert(is_ok(table.delete_atom(reused)), "delete pinned no-op")
+  t.assert_eq_u64(unwrap_or(table.find_atom_utf8("static"), 0).to_u64, reused.to_u64, "pinned atom survives")
+end
+
+def test_named_pipe_message_mode_peek_and_relisten() -> Void
+  mgr = PipeManager.new()
+  name = obj_mod.utf8_to_utf16("\\\\.\\pipe\\vodka_rpc")
+
+  i1_res = mgr.create_named_pipe(name.as_slice, PipeMode.message, PipeDirection.duplex, 2, 1024, 1024)
+  i2_res = mgr.create_named_pipe(name.as_slice, PipeMode.message, PipeDirection.duplex, 2, 1024, 1024)
+  t.assert(is_ok(i2_res), "second instance succeeds")
+  i3_res = mgr.create_named_pipe(name.as_slice, PipeMode.message, PipeDirection.duplex, 2, 1024, 1024)
+  match i3_res
+  when .err(e)
+    t.assert(e == PipeError.max_instances_reached, "max instances enforced")
+  when .ok(_)
+    t.fail("expected max_instances_reached")
+  end
+
+  match i1_res
+  when .err(_)
+    t.fail("create inst1 failed")
+  when .ok(inst1)
+    match mgr.open_client_pipe(name.as_slice)
+    when .err(_)
+      t.fail("open_client_pipe failed")
+    when .ok(client)
+      t.assert(client == inst1, "connected to inst1")
+      t.assert(inst1.state == PipeState.connected, "connected state")
+
+      t.assert(is_ok(inst1.write(PipeEnd.client, sbytes("HelloVodka"))), "write 1")
+      t.assert(is_ok(inst1.write(PipeEnd.client, sbytes("Second"))), "write 2")
+
+      peek_buf = StaticArray[U8, 5].zero()
+      match inst1.peek(PipeEnd.server, peek_buf.as_slice)
+      when .err(_)
+        t.fail("peek failed")
+      when .ok(pk)
+        t.assert_eq_str(peek_buf.as_slice.slice(0, pk.bytes_copied).to_string, "Hello", "peek data")
+        t.assert_eq_i64(pk.total_available.to_i64, 16, "total available 16")
+        t.assert_eq_i64(pk.bytes_left_in_message.to_i64, 5, "left in msg 5")
+      end
+
+      rbuf = StaticArray[U8, 6].zero()
+      match inst1.read(PipeEnd.server, rbuf.as_slice)
+      when .err(_)
+        t.fail("read 1 failed")
+      when .ok(r1)
+        t.assert(r1.more_data, "r1 more_data")
+        t.assert_eq_str(rbuf.as_slice.slice(0, r1.bytes_read).to_string, "HelloV", "r1 chunk")
+      end
+
+      match inst1.read(PipeEnd.server, rbuf.as_slice)
+      when .err(_)
+        t.fail("read 2 failed")
+      when .ok(r2)
+        t.assert(!r2.more_data, "r2 complete")
+        t.assert_eq_str(rbuf.as_slice.slice(0, r2.bytes_read).to_string, "odka", "r2 chunk")
+      end
+
+      match inst1.read(PipeEnd.server, rbuf.as_slice)
+      when .err(_)
+        t.fail("read 3 failed")
+      when .ok(r3)
+        t.assert(!r3.more_data, "r3 complete")
+        t.assert_eq_str(rbuf.as_slice.slice(0, r3.bytes_read).to_string, "Second", "r3 msg")
+      end
+
+      inst1.disconnect_server()
+      t.assert(inst1.state == PipeState.disconnected, "disconnected")
+      t.assert(is_ok(inst1.relisten()), "relisten succeeds")
+      t.assert(inst1.state == PipeState.listening, "listening again")
+    end
+  end
+end
+
+def test_iocp_fifo_throttling_and_drain() -> Void
+  iocp = IoCompletionPort.new(2)
+  t.assert(!iocp.is_signaled(), "initially unsignaled")
+
+  t.assert(is_ok(iocp.post_status(0x100, 0xAAAA, nt.status_success, 512)), "post 1")
+  t.assert(is_ok(iocp.post_status(0x200, 0xBBBB, nt.status_success, 1024)), "post 2")
+  t.assert(is_ok(iocp.post_status(0x300, 0xCCCC, nt.status_pending, 0)), "post 3")
+  t.assert_eq_i64(iocp.pending_count().to_i64, 3, "3 pending")
+  t.assert(iocp.can_release_waiter(), "can release waiter")
+
+  p1 = iocp.dequeue(true)
+  t.assert(p1 != nil, "p1 dequeued")
+  if p1 != nil
+    t.assert_eq_u64(p1.key.to_u64, 0x100, "p1 key")
+    t.assert_eq_u64(p1.information.to_u64, 512, "p1 info")
+  end
+
+  p2 = iocp.dequeue(true)
+  t.assert(p2 != nil, "p2 dequeued")
+  if p2 != nil
+    t.assert_eq_u64(p2.key.to_u64, 0x200, "p2 key")
+  end
+
+  t.assert(!iocp.can_release_waiter(), "throttled at concurrency 2")
+  t.assert(iocp.dequeue(true) == nil, "3rd dequeue blocked")
+
+  iocp.release_active_thread()
+  t.assert(iocp.can_release_waiter(), "waiter unblocked")
+  p3 = iocp.dequeue(true)
+  t.assert(p3 != nil, "p3 dequeued")
+  if p3 != nil
+    t.assert_eq_u64(p3.key.to_u64, 0x300, "p3 key")
+    t.assert_eq_u64(p3.status.to_u64, nt.status_pending.to_u64, "p3 status pending")
+  end
+
+  i: Usize = 0
+  while i < 10
+    _ = iocp.post_status(i, i * 16, nt.status_success, i * 64)
+    i += 1
+  end
+  batch = StaticArray[CompletionPacket, 4].zero()
+  t.assert_eq_i64(iocp.drain(batch.as_slice).to_i64, 4, "drained 4")
+  t.assert_eq_u64(batch[0].key.to_u64, 0, "batch[0] key")
+  t.assert_eq_u64(batch[3].key.to_u64, 3, "batch[3] key")
+  t.assert_eq_i64(iocp.pending_count().to_i64, 6, "6 remaining")
+
+  iocp.close()
+  t.assert(is_err(iocp.post_status(1, 0, 0, 0)), "closed port rejects post")
+end
+
+def test_section_mapping_protections_extension_and_views() -> Void
+  sres = map_mod.create_section_mapping(1, 128 * 1024, map_mod.page_readwrite, map_mod.sec_reserve, -1)
+  match sres
+  when .err(_)
+    t.fail("create pagefile section failed")
+  when .ok(sec)
+    t.assert(sec.backing == BackingKind.pagefile, "pagefile backing")
+    t.assert_eq_u64(sec.committed_size, 0, "reserved initially 0 committed")
+
+    t.assert(is_ok(sec.commit_range(0, 8192)), "commit 8192")
+    t.assert_eq_u64(sec.committed_size, 8192, "committed_size 8192")
+
+    match sec.map_view(4, 0x0000000100000000, 0, 65536, map_mod.page_readwrite)
+    when .err(_)
+      t.fail("map_view 1 failed")
+    when .ok(v1)
+      t.assert_eq_u64(v1.view_size, 65536, "v1 size 65536")
+    end
+
+    match sec.map_view(4, 0x0000000200000000, 0, 65536, map_mod.page_execute_read)
+    when .err(e)
+      t.assert(e == SectionError.protection_incompatible, "exec rejected on rw")
+    when .ok(_)
+      t.fail("expected protection_incompatible")
+    end
+
+    match sec.map_view(4, 0x0000000100008000, 0, 4096, map_mod.page_readonly)
+    when .err(e)
+      t.assert(e == SectionError.view_overlap, "overlap detected")
+    when .ok(_)
+      t.fail("expected view_overlap")
+    end
+
+    t.assert(is_ok(sec.map_view(8, 0x0000000100000000, 65536, 0, map_mod.page_readonly)), "same VA ok in other process")
+    t.assert_eq_i64(sec.views.len.to_i64, 2, "2 views")
+
+    t.assert_eq_u64(unwrap_or(sec.extend(256 * 1024), 0), 256 * 1024, "extended to 256 KiB")
+    t.assert(is_ok(sec.unmap_view(4, 0x0000000100000000)), "unmap view")
+    t.assert_eq_i64(sec.unmap_process_views(8).to_i64, 1, "unmap pid 8 views")
+    t.assert_eq_i64(sec.views.len.to_i64, 0, "0 views left")
+  end
+
+  fres = map_mod.create_section_mapping(2, 65536, map_mod.page_readonly, map_mod.sec_commit, 7)
+  match fres
+  when .err(_)
+    t.fail("create file section failed")
+  when .ok(fsec)
+    t.assert(fsec.backing == BackingKind.file, "file backing")
+    t.assert(is_err(fsec.map_view(4, 0x100000, 0, 4096, map_mod.page_readwrite)), "ro rejects rw")
+    t.assert(is_ok(fsec.map_view(4, 0x100000, 0, 4096, map_mod.page_writecopy)), "ro allows writecopy")
+  end
+end
+
+def test_job_object_limits_and_iocp_notifications() -> Void
+  port = IoCompletionPort.new(1)
+  job = JobObject.new()
+
+  job.set_completion_port(port, 0xCAFE)
+  lim = JobLimits.zero()
+  lim.flags = job_mod.job_object_limit_active_process | job_mod.job_object_limit_process_memory | job_mod.job_object_limit_job_memory | job_mod.job_object_limit_process_time | job_mod.job_object_limit_kill_on_job_close
+  lim.active_process_limit = 2
+  lim.process_memory_limit = 1024 * 1024
+  lim.job_memory_limit = 1500 * 1024
+  lim.per_process_user_time_limit = 5000
+  job.set_limits(lim)
+
+  t.assert(is_ok(job.assign_process(4)), "assign 4")
+  t.assert(is_ok(job.assign_process(8)), "assign 8")
+  t.assert(is_err(job.assign_process(12)), "active process limit")
+
+  t.assert(is_ok(job.charge_memory(4, 900 * 1024)), "charge 900K")
+  t.assert(is_err(job.charge_memory(8, 2 * 1024 * 1024)), "process mem limit")
+  t.assert(is_err(job.charge_memory(8, 700 * 1024)), "job mem limit")
+  t.assert(is_ok(job.charge_memory(8, 500 * 1024)), "charge 500K")
+  t.assert_eq_u64(job.peak_job_memory, 1400 * 1024, "peak 1400K")
+
+  t.assert(!unwrap_or(job.record_cpu_time(4, 3000), true), "3000 under limit")
+  t.assert(unwrap_or(job.record_cpu_time(4, 2500), false), "5500 exceeds limit")
+
+  killed = Array[U32].new()
+  n = job.on_last_handle_closed(killed)
+  t.assert_eq_i64(n.to_i64, 2, "2 processes killed on close")
+  t.assert_eq_u64(job.active_processes.to_u64, 0, "0 active processes")
+
+  packets = StaticArray[CompletionPacket, 16].zero()
+  drained = port.drain(packets.as_slice)
+  t.assert(drained >= 6, "at least 6 IOCP notifications")
+  t.assert_eq_u64(packets[0].key.to_u64, 0xCAFE, "completion key")
+  t.assert_eq_u64(packets[0].information.to_u64, job_mod.job_object_msg_new_process.to_u64, "new process msg")
+  t.assert_eq_u64(packets[0].apc.to_u64, 4, "pid 4")
+end
+
+def test_token_sids_privileges_and_dacl_access_check() -> Void
+  admin = tok_mod.create_default_admin()
+  user = tok_mod.create_default_user()
+
+  t.assert_eq_str(tok_mod.sid_builtin_administrators().format(), "S-1-5-32-544", "admin SID string")
+  t.assert(admin.is_administrator(), "admin is administrator")
+  t.assert(!user.is_administrator(), "user is not administrator")
+
+  t.assert(!admin.has_privilege(tok_mod.se_debug_privilege()), "SeDebug initially off")
+  t.assert(admin.adjust_privilege(tok_mod.se_debug_privilege(), true), "enable SeDebug")
+  t.assert(admin.has_privilege(tok_mod.se_debug_privilege()), "SeDebug enabled")
+
+  imp = admin.duplicate(TokenType.impersonation, ImpersonationLevel.delegation)
+  t.assert(imp.token_type == TokenType.impersonation, "dup type impersonation")
+  t.assert(imp.has_privilege(tok_mod.se_debug_privilege()), "dup inherits SeDebug")
+  imp.disable_all_privileges()
+  t.assert(!imp.has_privilege(tok_mod.se_debug_privilege()), "imp disabled all")
+  t.assert(admin.has_privilege(tok_mod.se_debug_privilege()), "admin unaffected")
+
+  dacl = Acl.new()
+  dacl.add_denied_ace(tok_mod.sid_builtin_users(), 0x0002)
+  dacl.add_allowed_ace(tok_mod.sid_everyone(), 0x0003)
+  dacl.add_allowed_ace(tok_mod.sid_builtin_administrators(), 0x000F)
+
+  t.assert(user.access_check(nil, dacl, 0x0001).allowed, "user allowed READ")
+  t.assert(!user.access_check(nil, dacl, 0x0002).allowed, "user denied WRITE")
+
+  max_res = user.access_check(nil, dacl, tok_mod.maximum_allowed)
+  t.assert(max_res.allowed, "maximum_allowed allowed")
+  t.assert_eq_u64(max_res.granted_access.to_u64, 0x0001, "maximum_allowed granted 0x1")
+
+  t.assert(user.access_check(nil, nil, 0x001F0003).allowed, "nil DACL grants all")
+end
+
+def test_winstation_zorder_msgqueue_and_clipboard() -> Void
+  winsta_name = obj_mod.utf8_to_utf16("WinSta0")
+  desk_name = obj_mod.utf8_to_utf16("Default")
+
+  winsta = WindowStation.new(winsta_name.as_slice)
+  desk = winsta.create_desktop(desk_name.as_slice)
+
+  w1 = desk.create_window(4, 12, 0, 0xC000, ws_mod.ws_visible, 0, Rect.new(0, 0, 800, 600))
+  w_top = desk.create_window(4, 12, 0, 0xC000, ws_mod.ws_visible, ws_mod.ws_ex_topmost, Rect.new(0, 0, 300, 200))
+  w2 = desk.create_window(4, 12, 0, 0xC000, ws_mod.ws_visible, 0, Rect.new(0, 0, 640, 480))
+  _ = desk.create_window(4, 12, w1.hwnd, 0xC001, ws_mod.ws_visible | ws_mod.ws_child, 0, Rect.new(0, 0, 100, 30))
+
+  root = desk.windows.get(desk.root_hwnd)
+  t.assert(root != nil, "root exists")
+  if root != nil
+    t.assert_eq_u64(root.children[0].to_u64, w_top.hwnd.to_u64, "topmost first")
+    t.assert_eq_u64(root.children[1].to_u64, w2.hwnd.to_u64, "w2 second")
+    t.assert_eq_u64(root.children[2].to_u64, w1.hwnd.to_u64, "w1 third")
+
+    t.assert(desk.set_foreground(w1.hwnd), "set foreground w1")
+    t.assert_eq_u64(root.children[0].to_u64, w_top.hwnd.to_u64, "topmost stays first")
+    t.assert_eq_u64(root.children[1].to_u64, w1.hwnd.to_u64, "w1 moved ahead of w2")
+    t.assert_eq_u64(desk.foreground_hwnd.to_u64, w1.hwnd.to_u64, "foreground is w1")
+  end
+
+  q = desk.get_or_create_queue(12)
+  q.post_message(Msg.new(w1.hwnd, ws_mod.wm_mousemove, 0, 1, 0, 0, 0))
+  q.post_message(Msg.new(w1.hwnd, ws_mod.wm_mousemove, 0, 2, 0, 0, 0))
+  t.assert_eq_i64(q.posted.len.to_i64, 1, "mousemove coalesced")
+
+  q.invalidate_window(w1.hwnd)
+  q.invalidate_window(w1.hwnd)
+  t.assert_eq_i64(q.paint_hwnds.len.to_i64, 1, "paint coalesced")
+
+  q.set_timer(w1.hwnd, 7, 50, 1000)
+  q.tick_timers(1100)
+  q.tick_timers(1200)
+
+  m1 = q.peek_message(0, 0, 0, true)
+  t.assert(m1 != nil, "m1 present")
+  if m1 != nil
+    t.assert_eq_u64(m1.message.to_u64, ws_mod.wm_mousemove.to_u64, "m1 mousemove")
+    t.assert_eq_i64(m1.lparam.to_i64, 2, "m1 lparam 2")
+  end
+
+  m2 = q.peek_message(0, 0, 0, true)
+  t.assert(m2 != nil and m2.message == ws_mod.wm_paint, "m2 paint")
+
+  m3 = q.peek_message(0, 0, 0, true)
+  t.assert(m3 != nil and m3.message == ws_mod.wm_timer and m3.wparam == 7, "m3 timer 7")
+  t.assert(q.peek_message(0, 0, 0, true) == nil, "queue drained")
+
+  t.assert(winsta.open_clipboard(w1.hwnd, 12), "open clipboard tid 12")
+  t.assert(!winsta.open_clipboard(w2.hwnd, 16), "clipboard locked by tid 12")
+  t.assert(winsta.empty_clipboard(12), "empty clipboard")
+  t.assert_eq_u64(winsta.clipboard_owner_hwnd.to_u64, w1.hwnd.to_u64, "clipboard owner w1")
+  t.assert(winsta.close_clipboard(12), "close clipboard")
+
+  t.assert(desk.destroy_window(w1.hwnd), "destroy w1 + child")
+  t.assert_eq_i64(desk.windows.len().to_i64, 3, "root + w_top + w2 remain")
+end
+
+def test_file_lock_table_semantics() -> Void
+  tbl = FileLockTable.new()
+
+  t.assert(is_ok(tbl.lock_range(100, 4, 0x04, 0, 100, false)), "shared lock 1")
+  t.assert(is_ok(tbl.lock_range(100, 8, 0x08, 50, 100, false)), "overlapping shared lock 2")
+  t.assert(is_err(tbl.lock_range(100, 12, 0x04, 75, 10, true)), "exclusive conflicts with shared")
+  t.assert(is_ok(tbl.lock_range(100, 12, 0x04, 150, 50, true)), "adjacent exclusive succeeds")
+
+  t.assert(tbl.check_io_allowed(100, 12, 0x04, 150, 50, true), "owner writes own exclusive")
+  t.assert(!tbl.check_io_allowed(100, 4, 0x04, 160, 10, false), "other cannot read exclusive")
+  t.assert(tbl.check_io_allowed(100, 12, 0x04, 10, 20, false), "anyone reads shared")
+  t.assert(!tbl.check_io_allowed(100, 4, 0x04, 10, 20, true), "nobody writes shared")
+
+  t.assert(is_err(tbl.unlock_range(100, 4, 0x04, 0, 50)), "exact unlock required")
+  t.assert(is_ok(tbl.unlock_range(100, 4, 0x04, 0, 100)), "exact unlock succeeds")
+
+  t.assert_eq_i64(tbl.release_process_locks(8).to_i64, 1, "release pid 8 locks")
+  t.assert_eq_i64(tbl.release_handle_locks(12, 0x04).to_i64, 1, "release handle locks")
+  t.assert_eq_i64(tbl.count().to_i64, 0, "0 locks left")
+end
+
+def test_mailslot_fifo_and_bounds() -> Void
+  mgr = MailslotManager.new()
+  name = obj_mod.utf8_to_utf16("\\\\.\\mailslot\\vodka_bus")
+
+  match mgr.create(name.as_slice, 16, -10000000)
+  when .err(_)
+    t.fail("create mailslot failed")
+  when .ok(ms)
+    t.assert_eq_u64(ms.get_info().next_message_size.to_u64, ms_mod.mailslot_no_message.to_u64, "empty mailslot")
+
+    t.assert(is_ok(ms.write_message(sbytes("alpha"))), "write alpha")
+    t.assert(is_ok(ms.write_message(sbytes("0123456789abcdef"))), "write 16B")
+    t.assert(is_err(ms.write_message(sbytes("0123456789abcdefX"))), "17B rejected")
+
+    info = ms.get_info()
+    t.assert_eq_u64(info.message_count.to_u64, 2, "2 messages")
+    t.assert_eq_u64(info.next_message_size.to_u64, 5, "next size 5")
+    pk = ms.peek_message()
+    t.assert(pk != nil and pk.as_slice.to_string == "alpha", "peek alpha")
+
+    small = StaticArray[U8, 3].zero()
+    t.assert(is_err(ms.read_message(small.as_slice)), "small buf rejected")
+
+    buf = StaticArray[U8, 32].zero()
+    n1 = unwrap_or(ms.read_message(buf.as_slice), 0)
+    t.assert_eq_str(buf.as_slice.slice(0, n1).to_string, "alpha", "read alpha")
+    n2 = unwrap_or(ms.read_message(buf.as_slice), 0)
+    t.assert_eq_str(buf.as_slice.slice(0, n2).to_string, "0123456789abcdef", "read 16B")
+    t.assert(is_err(ms.read_message(buf.as_slice)), "empty queue error")
+  end
+end
+
+def test_dispatch_ping_events_and_registry() -> Void
+  kernel = ServerKernel.new()
+  out = Array[U8].new()
+
+  # 1. Ping
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_ping)
+  ping_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(ping_rep.get_error().to_u64, nt.status_success.to_u64, "ping ok")
+  t.assert_eq_u64(ping_rep.read_u32(8).to_u64, 0x564F444B, "ping magic VODK")
+
+  # 2. Create Event + Set + Close
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_event)
+  req.write_u32(12, 1)
+  req.write_u32(16, 0)
+  ev_rep = kernel.dispatch(req, sbytes("VodkaTestEvent"), out)
+  t.assert_eq_u64(ev_rep.get_error().to_u64, nt.status_success.to_u64, "create_event ok")
+  h = ev_rep.read_u32(8)
+  t.assert_eq_u64(h.to_u64, 0x0004, "event handle 0x0004")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_event_op)
+  req.write_u32(12, h)
+  req.write_u32(16, dispatch.event_op_set)
+  set_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(set_rep.get_error().to_u64, nt.status_success.to_u64, "event_op set ok")
+  t.assert_eq_u64(set_rep.read_u32(8).to_u64, 0, "prev state 0")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_close_handle)
+  req.write_u32(12, h)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "close_handle ok")
+
+  # 3. Registry Set + Get
+  set_payload = Array[U8].new()
+  dispatch.append_slice_bytes(set_payload, sbytes("Machine\\Software\\Vodka"))
+  set_payload.push(0)
+  dispatch.append_slice_bytes(set_payload, sbytes("Mode"))
+  set_payload.push(0)
+  dispatch.append_slice_bytes(set_payload, sbytes("NativeH"))
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_reg_set_value)
+  t.assert_eq_u64(kernel.dispatch(req, set_payload.as_slice, out).get_error().to_u64, nt.status_success.to_u64, "reg_set ok")
+
+  get_payload = Array[U8].new()
+  dispatch.append_slice_bytes(get_payload, sbytes("Machine\\Software\\Vodka"))
+  get_payload.push(0)
+  dispatch.append_slice_bytes(get_payload, sbytes("Mode"))
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_reg_get_value)
+  req.set_reply_size(64)
+  get_rep = kernel.dispatch(req, get_payload.as_slice, out)
+  t.assert_eq_u64(get_rep.get_error().to_u64, nt.status_success.to_u64, "reg_get ok")
+  t.assert_eq_str(out.as_slice.to_string, "NativeH", "reg_get payload")
+
+  kernel.deinit()
+end
+
+def test_dispatch_all_10_kernel_subsystems() -> Void
+  kernel = ServerKernel.new()
+  out = Array[U8].new()
+
+  # 1. Process: create -> query -> terminate -> query terminated
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_process)
+  cp_rep = kernel.dispatch(req, sbytes("C:\\vodka\\app.exe"), out)
+  t.assert_eq_u64(cp_rep.get_error().to_u64, nt.status_success.to_u64, "create_process ok")
+  pid = cp_rep.read_u32(8)
+  t.assert(pid >= 4, "pid >= 4")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_query_process)
+  req.set_reply_size(128)
+  req.write_u32(12, pid)
+  qp_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(qp_rep.get_error().to_u64, nt.status_success.to_u64, "query_process ok")
+  t.assert_eq_u64(qp_rep.read_u32(16).to_u64, ProcessState.running.to_u32.to_u64, "state running")
+  t.assert_eq_str(out.as_slice.to_string, "C:\\vodka\\app.exe", "image path")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_terminate_process)
+  req.write_u32(12, pid)
+  req.write_u32(16, 77)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "terminate_process ok")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_query_process)
+  req.write_u32(12, pid)
+  qp2_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(qp2_rep.read_u32(20).to_u64, 77, "exit code 77")
+
+  # 2. Atom: add -> find -> get_name -> delete -> verify gone
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_add_atom)
+  aa_rep = kernel.dispatch(req, sbytes("VodkaKernelAtom"), out)
+  t.assert_eq_u64(aa_rep.get_error().to_u64, nt.status_success.to_u64, "add_atom ok")
+  atom_id = aa_rep.read_u32(8)
+  t.assert(atom_id >= atom_mod.min_string_atom.to_u32, "atom_id >= 0xC000")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_find_atom)
+  fa_rep = kernel.dispatch(req, sbytes("vodkakernelatom"), out)
+  t.assert_eq_u64(fa_rep.get_error().to_u64, nt.status_success.to_u64, "find_atom ok")
+  t.assert_eq_u64(fa_rep.read_u32(8).to_u64, atom_id.to_u64, "find_atom matches")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_get_atom_name)
+  req.set_reply_size(64)
+  req.write_u32(12, atom_id)
+  gn_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(gn_rep.get_error().to_u64, nt.status_success.to_u64, "get_atom_name ok")
+  t.assert_eq_str(out.as_slice.to_string, "VodkaKernelAtom", "atom name")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_delete_atom)
+  req.write_u32(12, atom_id)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "delete_atom ok")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_find_atom)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes("VodkaKernelAtom"), out).get_error().to_u64, nt.status_object_name_not_found.to_u64, "atom gone")
+
+  # 3. Named Pipe: create -> write -> read
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_pipe)
+  req.write_u32(12, 1024)
+  pipe_rep = kernel.dispatch(req, sbytes("\\\\.\\pipe\\vodka_test"), out)
+  t.assert_eq_u64(pipe_rep.get_error().to_u64, nt.status_success.to_u64, "create_pipe ok")
+  pipe_id = pipe_rep.read_u32(8)
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_pipe_write)
+  req.write_u32(12, pipe_id)
+  pw_rep = kernel.dispatch(req, sbytes("PipePayload123"), out)
+  t.assert_eq_u64(pw_rep.get_error().to_u64, nt.status_success.to_u64, "pipe_write ok")
+  t.assert_eq_u64(pw_rep.read_u32(8).to_u64, 14, "14 bytes written")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_pipe_read)
+  req.set_reply_size(64)
+  req.write_u32(12, pipe_id)
+  pr_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(pr_rep.get_error().to_u64, nt.status_success.to_u64, "pipe_read ok")
+  t.assert_eq_str(out.as_slice.to_string, "PipePayload123", "pipe read payload")
+
+  # 4. IOCP: create -> post -> dequeue -> timeout on empty
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_iocp)
+  req.write_u32(12, 4)
+  iocp_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(iocp_rep.get_error().to_u64, nt.status_success.to_u64, "create_iocp ok")
+  iocp_id = iocp_rep.read_u32(8)
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_post_iocp)
+  req.write_u32(12, iocp_id)
+  req.write_u64(16, 0xCAFE)
+  req.write_u64(24, 1337)
+  req.write_u64(32, 0x1234)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "post_iocp ok")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_dequeue_iocp)
+  req.write_u32(12, iocp_id)
+  dq_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(dq_rep.get_error().to_u64, nt.status_success.to_u64, "dequeue_iocp ok")
+  t.assert_eq_u64(dq_rep.read_u64(8), 0xCAFE, "iocp key")
+  t.assert_eq_u64(dq_rep.read_u64(16), 1337, "iocp bytes")
+  t.assert_eq_u64(dq_rep.read_u64(24), 0x1234, "iocp apc")
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_timeout.to_u64, "empty iocp timeout")
+
+  # 5. Section Mapping: create -> query
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_mapping)
+  req.write_u64(12, 8192)
+  req.write_u32(20, map_mod.page_readwrite)
+  map_rep = kernel.dispatch(req, sbytes("VodkaSharedMem"), out)
+  t.assert_eq_u64(map_rep.get_error().to_u64, nt.status_success.to_u64, "create_mapping ok")
+  map_id = map_rep.read_u32(8)
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_query_mapping)
+  req.write_u32(12, map_id)
+  qm_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(qm_rep.get_error().to_u64, nt.status_success.to_u64, "query_mapping ok")
+  t.assert_eq_u64(qm_rep.read_u64(8), 8192, "mapping size 8192")
+
+  # 6. Job Object: create -> assign -> query
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_job)
+  job_rep = kernel.dispatch(req, sbytes("VodkaJobObj"), out)
+  t.assert_eq_u64(job_rep.get_error().to_u64, nt.status_success.to_u64, "create_job ok")
+  job_id = job_rep.read_u32(8)
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_assign_job)
+  req.write_u32(12, job_id)
+  req.write_u32(16, pid)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "assign_job ok")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_query_job)
+  req.write_u32(12, job_id)
+  qj_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(qj_rep.get_error().to_u64, nt.status_success.to_u64, "query_job ok")
+  t.assert_eq_u64(qj_rep.read_u32(8).to_u64, 1, "job active processes 1")
+
+  # 7. Security Token: create -> check_privilege
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_token)
+  req.write_u32(12, pid)
+  tok_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(tok_rep.get_error().to_u64, nt.status_success.to_u64, "create_token ok")
+  tok_id = tok_rep.read_u32(8)
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_check_privilege)
+  req.write_u32(12, tok_id)
+  req.write_u32(16, tok_mod.se_change_notify_privilege().low_part)
+  cp_ok = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(cp_ok.read_u32(8).to_u64, 1, "SeChangeNotify enabled")
+
+  req.write_u32(16, tok_mod.se_debug_privilege().low_part)
+  cp_no = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(cp_no.read_u32(8).to_u64, 0, "SeDebug disabled")
+
+  # 8. WindowStation & Clipboard: open -> set -> get
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_open_winstation)
+  ws_rep = kernel.dispatch(req, sbytes("WinSta0"), out)
+  t.assert_eq_u64(ws_rep.get_error().to_u64, nt.status_success.to_u64, "open_winstation ok")
+  t.assert_eq_u64(ws_rep.read_u32(8).to_u64, 1, "WinSta0 id 1")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_set_clipboard)
+  req.write_u32(12, 1)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes("VodkaClipData"), out).get_error().to_u64, nt.status_success.to_u64, "set_clipboard ok")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_get_clipboard)
+  req.set_reply_size(64)
+  req.write_u32(12, 1)
+  gc_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(gc_rep.get_error().to_u64, nt.status_success.to_u64, "get_clipboard ok")
+  t.assert_eq_str(out.as_slice.to_string, "VodkaClipData", "clipboard data")
+
+  # 9. Byte-Range File Lock: lock -> conflict -> unlock
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_lock_file)
+  req.write_u64(12, 99)
+  req.write_u64(20, 100)
+  req.write_u64(28, 50)
+  req.write_u32(36, 1)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "lock_file ok")
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, dispatch.status_file_lock_conflict.to_u64, "lock conflict")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_unlock_file)
+  req.write_u64(12, 99)
+  req.write_u64(20, 100)
+  req.write_u64(28, 50)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes(""), out).get_error().to_u64, nt.status_success.to_u64, "unlock_file ok")
+
+  # 10. Mailslot: create -> write -> read
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_create_mailslot)
+  req.write_u32(12, 256)
+  ms_rep = kernel.dispatch(req, sbytes("\\\\.\\mailslot\\vodka_rpc"), out)
+  t.assert_eq_u64(ms_rep.get_error().to_u64, nt.status_success.to_u64, "create_mailslot ok")
+  slot_id = ms_rep.read_u32(8)
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_mailslot_write)
+  req.write_u32(12, slot_id)
+  t.assert_eq_u64(kernel.dispatch(req, sbytes("SlotDatagram"), out).get_error().to_u64, nt.status_success.to_u64, "mailslot_write ok")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_mailslot_read)
+  req.set_reply_size(64)
+  req.write_u32(12, slot_id)
+  mr_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(mr_rep.get_error().to_u64, nt.status_success.to_u64, "mailslot_read ok")
+  t.assert_eq_str(out.as_slice.to_string, "SlotDatagram", "mailslot payload")
+
+  # 11. Kernel Stats telemetry
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_get_kernel_stats)
+  st_rep = kernel.dispatch(req, sbytes(""), out)
+  t.assert_eq_u64(st_rep.get_error().to_u64, nt.status_success.to_u64, "get_kernel_stats ok")
+  t.assert_eq_u64(st_rep.read_u32(8).to_u64, 1, "1 process")
+  t.assert_eq_u64(st_rep.read_u32(12).to_u64, 0, "0 atoms")
+  t.assert_eq_u64(st_rep.read_u32(16).to_u64, 1, "1 pipe")
+  t.assert_eq_u64(st_rep.read_u32(20).to_u64, 1, "1 iocp")
+  t.assert_eq_u64(st_rep.read_u32(24).to_u64, 1, "1 mapping")
+  t.assert_eq_u64(st_rep.read_u32(28).to_u64, 1, "1 job")
+  t.assert_eq_u64(st_rep.read_u32(32).to_u64, 1, "1 token")
+  t.assert_eq_u64(st_rep.read_u32(36).to_u64, 0, "0 locks")
+  t.assert_eq_u64(st_rep.read_u32(40).to_u64, 1, "1 mailslot")
+  t.assert(st_rep.read_u64(56) >= 20, "requests_served >= 20")
+
+  kernel.deinit()
+end
+
+def test_cli_flag_parsing() -> Void
+  a1 = Array[String].new()
+  a1.push("-f")
+  a1.push("-d2")
+  a1.push("-p10")
+  match cli.parse_cli(a1)
+  when .err(_)
+    t.fail("parse_cli a1 failed")
+  when .ok(cfg)
+    t.assert(cfg.action == CliAction.run, "action run")
+    t.assert(cfg.foreground, "foreground true")
+    t.assert_eq_i64(cfg.debug_level.to_i64, 2, "debug level 2")
+    t.assert_eq_i64(cfg.persistent_timeout_ticks, 10 * nt.ticks_per_sec, "10s timeout")
+  end
+
+  a2 = Array[String].new()
+  a2.push("--persistent")
+  match cli.parse_cli(a2)
+  when .err(_)
+    t.fail("parse_cli a2 failed")
+  when .ok(cfg)
+    t.assert_eq_i64(cfg.persistent_timeout_ticks, nt.timeout_infinite, "infinite persistent")
+  end
+
+  a3 = Array[String].new()
+  a3.push("--kill=15")
+  match cli.parse_cli(a3)
+  when .err(_)
+    t.fail("parse_cli a3 failed")
+  when .ok(cfg)
+    t.assert(cfg.action == CliAction.kill_owner, "action kill_owner")
+    t.assert_eq_i64(cfg.kill_signal.to_i64, 15, "signal 15")
+  end
+
+  a4 = Array[String].new()
+  a4.push("-w")
+  match cli.parse_cli(a4)
+  when .err(_)
+    t.fail("parse_cli a4 failed")
+  when .ok(cfg)
+    t.assert(cfg.action == CliAction.wait_lock, "action wait_lock")
+  end
+
+  a5 = Array[String].new()
+  a5.push("--invalid-flag")
+  t.assert(is_err(cli.parse_cli(a5)), "unknown option rejected")
+end

@@ -1,0 +1,897 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Wayland GUI C-ABI bridge exported from libvodkawayland.so.
+# Manages native Wayland windows (wl_compositor, xdg_wm_base, wp_fractional_scale_v1,
+# wp_viewporter, wl_shm memfd buffers) with graceful headless fallback when no compositor
+# socket is present.
+
+import "wire"
+import "protocol"
+import "display"
+import "display_config"
+import "shm"
+import "window"
+
+const gui_wl_ok: I32 = 0
+const gui_frac_scale_denom: U32 = 120
+const gui_base_dpi: U32 = 96
+const gui_callback_ev_done: U16 = 0
+const gui_registry_ev_global: U16 = 0
+const gui_surface_ev_enter: U16 = 0
+const gui_surface_ev_leave: U16 = 1
+const gui_output_ev_geometry: U16 = 0
+const gui_output_ev_mode: U16 = 1
+const gui_output_ev_done: U16 = 2
+const gui_output_ev_scale: U16 = 3
+const gui_output_ev_name: U16 = 4
+const gui_output_ev_description: U16 = 5
+const gui_xdg_output_ev_logical_position: U16 = 0
+const gui_xdg_output_ev_logical_size: U16 = 1
+const gui_xdg_output_ev_done: U16 = 2
+const gui_xdg_output_ev_name: U16 = 3
+const gui_xdg_output_ev_description: U16 = 4
+const gui_xdg_wm_base_ev_ping: U16 = 0
+const gui_xdg_surface_ev_configure: U16 = 0
+const gui_xdg_toplevel_ev_close: U16 = 1
+const gui_frac_scale_ev_preferred_scale: U16 = 0
+const gui_shm_op_create_pool: U16 = 0
+const gui_shm_pool_op_create_buffer: U16 = 0
+const gui_shm_pool_op_destroy: U16 = 1
+const gui_shm_format_xrgb8888: U32 = 1
+
+struct GuiWindow
+  id: U32
+  width: U32
+  height: U32
+  buffer_width: U32
+  buffer_height: U32
+  surface: WindowSurface
+  shm_pool_id: U32
+  wl_buffer_id: U32
+  closed: Bool
+end
+
+struct GuiBackend
+  initialized: Bool
+  headless: Bool
+  has_conn: Bool
+  conn: WlConnection
+  has_state: Bool
+  state: ClientState
+  outputs: Ptr[OutputState]?
+  outputs_len: Usize
+  outputs_cap: Usize
+  has_topology: Bool
+  topology: MonitorTopology
+  windows: Ptr[GuiWindow]?
+  windows_len: Usize
+  windows_cap: Usize
+  next_win_id: U32
+end
+
+g_gui: GuiBackend = GuiBackend.zero()
+
+@[nogc]
+def gui_outputs_push(out_val: OutputState) -> Bool
+  if g_gui.outputs_len >= g_gui.outputs_cap
+    new_cap: Usize = 8
+    if g_gui.outputs_cap > 0
+      new_cap = g_gui.outputs_cap * 2
+    end
+    raw = wl_mem_realloc(bitcast[Ptr[U8]?](g_gui.outputs), new_cap * sizeof[OutputState]())
+    if raw == nil
+      return false
+    end
+    g_gui.outputs = bitcast[Ptr[OutputState]?](raw)
+    g_gui.outputs_cap = new_cap
+  end
+  o_opt = g_gui.outputs
+  if o_opt == nil
+    return false
+  end
+  arr: Ptr[OutputState] = o_opt
+  arr[g_gui.outputs_len] = out_val
+  g_gui.outputs_len = g_gui.outputs_len + 1
+  true
+end
+
+@[nogc]
+def gui_windows_push(win: GuiWindow) -> Bool
+  if g_gui.windows_len >= g_gui.windows_cap
+    new_cap: Usize = 8
+    if g_gui.windows_cap > 0
+      new_cap = g_gui.windows_cap * 2
+    end
+    raw = wl_mem_realloc(bitcast[Ptr[U8]?](g_gui.windows), new_cap * sizeof[GuiWindow]())
+    if raw == nil
+      return false
+    end
+    g_gui.windows = bitcast[Ptr[GuiWindow]?](raw)
+    g_gui.windows_cap = new_cap
+  end
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return false
+  end
+  arr: Ptr[GuiWindow] = w_opt
+  arr[g_gui.windows_len] = win
+  g_gui.windows_len = g_gui.windows_len + 1
+  true
+end
+
+@[nogc]
+def gui_rebuild_topology() -> Void
+  if g_gui.has_topology
+    monitor_topology_deinit(&g_gui.topology)
+    g_gui.has_topology = false
+  end
+  if g_gui.outputs_len == 0
+    return
+  end
+  topo = monitor_topology_empty()
+  if monitor_topology_build_from_outputs(g_gui.outputs, g_gui.outputs_len, nil, 0, 0, &topo)
+    g_gui.topology = topo
+    g_gui.has_topology = true
+  end
+end
+
+# Dispatch a single decoded Wayland event against outputs and managed GUI windows.
+# Returns true if an output topology or window scale/configure event was handled.
+@[nogc]
+def dispatch_event_message(
+  state: Ptr[ClientState],
+  outputs: Ptr[OutputState]?,
+  output_count: Usize,
+  windows: Ptr[GuiWindow]?,
+  window_count: Usize,
+  b: Ptr[MessageBuilder],
+  object_id: U32,
+  opcode: U16,
+  payload: Ptr[U8]?,
+  payload_len: Usize
+) -> Bool
+  if object_id == state.xdg_wm_base_id and state.xdg_wm_base_id != 0 and opcode == gui_xdg_wm_base_ev_ping
+    r = msg_reader_init(payload, payload_len)
+    serial: U32 = 0
+    if !msg_reader_read_u32(&r, &serial)
+      return false
+    end
+    return encode_xdg_pong(b, state.xdg_wm_base_id, serial)
+  end
+
+  if outputs != nil and output_count > 0
+    outs: Ptr[OutputState] = outputs
+    i: Usize = 0
+    while i < output_count
+      if outs[i].wl_output_id != 0 and object_id == outs[i].wl_output_id
+        if opcode == gui_output_ev_geometry
+          geom = OutputGeometryEvent.zero()
+          if decode_output_geometry(payload, payload_len, &geom)
+            output_apply_geometry(&outs[i], geom)
+          end
+        elsif opcode == gui_output_ev_mode
+          mode = OutputModeEvent.zero()
+          if decode_output_mode(payload, payload_len, &mode)
+            output_apply_mode(&outs[i], mode)
+          end
+        elsif opcode == gui_output_ev_scale
+          sc: I32 = 0
+          if decode_output_scale(payload, payload_len, &sc)
+            output_apply_scale(&outs[i], sc)
+          end
+        elsif opcode == gui_output_ev_name
+          sp = decode_output_string(payload, payload_len)
+          if sp.ok
+            output_apply_name_bytes(&outs[i], sp.ptr, sp.len)
+          end
+        elsif opcode == gui_output_ev_description
+          sp = decode_output_string(payload, payload_len)
+          if sp.ok
+            output_apply_description_bytes(&outs[i], sp.ptr, sp.len)
+          end
+        elsif opcode == gui_output_ev_done
+          output_mark_done(&outs[i])
+        end
+        return true
+      end
+      if outs[i].xdg_output_id != 0 and object_id == outs[i].xdg_output_id
+        if opcode == gui_xdg_output_ev_logical_position
+          pos = XdgOutputPosition.zero()
+          if decode_xdg_output_position(payload, payload_len, &pos)
+            output_apply_xdg_logical_position(&outs[i], pos)
+          end
+        elsif opcode == gui_xdg_output_ev_logical_size
+          sz = XdgOutputSize.zero()
+          if decode_xdg_output_size(payload, payload_len, &sz)
+            output_apply_xdg_logical_size(&outs[i], sz)
+          end
+        elsif opcode == gui_xdg_output_ev_name
+          sp = decode_xdg_output_string(payload, payload_len)
+          if sp.ok
+            output_apply_name_bytes(&outs[i], sp.ptr, sp.len)
+          end
+        elsif opcode == gui_xdg_output_ev_description
+          sp = decode_xdg_output_string(payload, payload_len)
+          if sp.ok
+            output_apply_description_bytes(&outs[i], sp.ptr, sp.len)
+          end
+        elsif opcode == gui_xdg_output_ev_done
+          output_mark_done(&outs[i])
+        end
+        return true
+      end
+      i += 1
+    end
+  end
+
+  if windows != nil and window_count > 0
+    wins: Ptr[GuiWindow] = windows
+    j: Usize = 0
+    while j < window_count
+      if wins[j].surface.wp_fractional_scale_id != 0 and object_id == wins[j].surface.wp_fractional_scale_id and opcode == gui_frac_scale_ev_preferred_scale
+        scale_120: U32 = 0
+        if !decode_preferred_scale(payload, payload_len, &scale_120)
+          return false
+        end
+        if window_surface_on_preferred_scale(&wins[j].surface, scale_120, nil)
+          _ = window_surface_ensure_buffer(&wins[j].surface)
+          _ = window_surface_encode_apply_scale_and_viewport(&wins[j].surface, b)
+        end
+        return true
+      end
+      if wins[j].surface.wl_surface_id != 0 and object_id == wins[j].surface.wl_surface_id
+        if opcode == gui_surface_ev_enter
+          out_id: U32 = 0
+          if !decode_surface_output_event(payload, payload_len, &out_id)
+            return false
+          end
+          if window_surface_on_output_enter(&wins[j].surface, out_id, outputs, output_count, nil)
+            _ = window_surface_ensure_buffer(&wins[j].surface)
+            _ = window_surface_encode_apply_scale_and_viewport(&wins[j].surface, b)
+          end
+          return true
+        elsif opcode == gui_surface_ev_leave
+          out_id: U32 = 0
+          if !decode_surface_output_event(payload, payload_len, &out_id)
+            return false
+          end
+          if window_surface_on_output_leave(&wins[j].surface, out_id, outputs, output_count, nil)
+            _ = window_surface_ensure_buffer(&wins[j].surface)
+            _ = window_surface_encode_apply_scale_and_viewport(&wins[j].surface, b)
+          end
+          return true
+        end
+      end
+      if wins[j].surface.xdg_surface_id != 0 and object_id == wins[j].surface.xdg_surface_id and opcode == gui_xdg_surface_ev_configure
+        r = msg_reader_init(payload, payload_len)
+        serial: U32 = 0
+        if !msg_reader_read_u32(&r, &serial)
+          return false
+        end
+        _ = window_surface_encode_ack_and_viewport(&wins[j].surface, b, serial)
+        return true
+      end
+      if wins[j].surface.xdg_toplevel_id != 0 and object_id == wins[j].surface.xdg_toplevel_id and opcode == gui_xdg_toplevel_ev_close
+        wins[j].closed = true
+        return true
+      end
+      j += 1
+    end
+  end
+
+  false
+end
+
+@[nogc]
+def min_u32(a: U32, b: U32) -> U32
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def encode_bind_optional_sync_globals(state: Ptr[ClientState], reg_id: U32, b: Ptr[MessageBuilder]) -> Bool
+  g1 = client_state_find_global(state, "wp_linux_drm_syncobj_manager_v1")
+  if g1 != nil
+    state.drm_syncobj_mgr_id = client_state_alloc_id(state)
+    if !encode_registry_bind(b, reg_id, g1.name, "wp_linux_drm_syncobj_manager_v1", min_u32(g1.version, 1), state.drm_syncobj_mgr_id)
+      return false
+    end
+  end
+  g2 = client_state_find_global(state, "wp_tearing_control_manager_v1")
+  if g2 != nil
+    state.tearing_control_mgr_id = client_state_alloc_id(state)
+    if !encode_registry_bind(b, reg_id, g2.name, "wp_tearing_control_manager_v1", min_u32(g2.version, 1), state.tearing_control_mgr_id)
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def pending_append(buf: Ptr[Ptr[U8]?], len: Ptr[Usize], cap: Ptr[Usize], src: Ptr[U8], n: Usize) -> Bool
+  if n == 0
+    return true
+  end
+  needed = len.* + n
+  if needed > cap.*
+    new_cap: Usize = 8192
+    if cap.* > 0
+      new_cap = cap.* * 2
+    end
+    while new_cap < needed
+      new_cap = new_cap * 2
+    end
+    raw = wl_mem_realloc(buf.*, new_cap)
+    if raw == nil
+      return false
+    end
+    buf.* = raw
+    cap.* = new_cap
+  end
+  b_opt = buf.*
+  if b_opt == nil
+    return false
+  end
+  dst: Ptr[U8] = b_opt
+  wl_mem_copy(&dst[len.*], src, n)
+  len.* = needed
+  true
+end
+
+@[nogc]
+def bind_core_globals(conn: Ptr[WlConnection], state: Ptr[ClientState]) -> Bool
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  reg_id = client_state_alloc_id(state)
+  state.registry_id = reg_id
+  sync_id = client_state_alloc_id(state)
+  if !encode_get_registry(&b, reg_id) or !encode_sync(&b, sync_id)
+    return false
+  end
+  if !wl_conn_send(conn, b.buf, b.len, nil, 0)
+    return false
+  end
+
+  recv_buf = StaticArray[U8, 8192].zero()
+  pending: Ptr[U8]? = nil
+  pending_len: Usize = 0
+  pending_cap: Usize = 0
+  defer wl_mem_free(pending)
+
+  synced = false
+  while !synced
+    n = wl_conn_recv(conn, &recv_buf[0], 8192, false)
+    if n < 0
+      return false
+    end
+    if n == 0
+      break
+    end
+    if !pending_append(&pending, &pending_len, &pending_cap, &recv_buf[0], n.to_usize)
+      return false
+    end
+
+    p_opt = pending
+    if p_opt == nil
+      return false
+    end
+    p_ptr: Ptr[U8] = p_opt
+    off: Usize = 0
+    while off + 8 <= pending_len
+      hdr = wl_header_read(p_ptr, off)
+      sz = wl_header_get_size(hdr).to_usize
+      if sz < 8 or off + sz > pending_len
+        break
+      end
+      payload_ptr: Ptr[U8]? = nil
+      if sz > 8
+        payload_ptr = &p_ptr[off + 8]
+      end
+      r = msg_reader_init(payload_ptr, sz - 8)
+      op = wl_header_get_opcode(hdr)
+      if hdr.object_id == reg_id and op == gui_registry_ev_global
+        name: U32 = 0
+        ver: U32 = 0
+        if msg_reader_read_u32(&r, &name)
+          iface = msg_reader_read_string(&r)
+          if iface.ok and msg_reader_read_u32(&r, &ver)
+            _ = client_state_record_global_bytes(state, name, iface.ptr, iface.len, ver)
+          end
+        end
+      elsif hdr.object_id == sync_id and op == gui_callback_ev_done
+        synced = true
+      end
+      off = off + sz
+    end
+    if off > 0
+      rem = pending_len - off
+      if rem > 0
+        wl_mem_move(p_ptr, &p_ptr[off], rem)
+      end
+      pending_len = rem
+    end
+  end
+
+  msg_builder_reset(&b)
+  g_comp = client_state_find_global(state, "wl_compositor")
+  if g_comp != nil
+    state.compositor_id = client_state_alloc_id(state)
+    _ = encode_registry_bind(&b, reg_id, g_comp.name, "wl_compositor", min_u32(g_comp.version, 4), state.compositor_id)
+  end
+  g_shm = client_state_find_global(state, "wl_shm")
+  if g_shm != nil
+    state.shm_id = client_state_alloc_id(state)
+    _ = encode_registry_bind(&b, reg_id, g_shm.name, "wl_shm", 1, state.shm_id)
+  end
+  g_xdg = client_state_find_global(state, "xdg_wm_base")
+  if g_xdg != nil
+    state.xdg_wm_base_id = client_state_alloc_id(state)
+    _ = encode_registry_bind(&b, reg_id, g_xdg.name, "xdg_wm_base", min_u32(g_xdg.version, 2), state.xdg_wm_base_id)
+  end
+  g_vp = client_state_find_global(state, "wp_viewporter")
+  if g_vp != nil
+    state.viewporter_id = client_state_alloc_id(state)
+    _ = encode_registry_bind(&b, reg_id, g_vp.name, "wp_viewporter", 1, state.viewporter_id)
+  end
+  g_fs = client_state_find_global(state, "wp_fractional_scale_manager_v1")
+  if g_fs != nil
+    state.fractional_scale_mgr_id = client_state_alloc_id(state)
+    _ = encode_registry_bind(&b, reg_id, g_fs.name, "wp_fractional_scale_manager_v1", 1, state.fractional_scale_mgr_id)
+  end
+  g_xo = client_state_find_global(state, "zxdg_output_manager_v1")
+  if g_xo != nil
+    state.xdg_output_mgr_id = client_state_alloc_id(state)
+    _ = encode_registry_bind(&b, reg_id, g_xo.name, "zxdg_output_manager_v1", min_u32(g_xo.version, 3), state.xdg_output_mgr_id)
+  end
+  _ = encode_bind_optional_sync_globals(state, reg_id, &b)
+
+  # Bind every advertised wl_output and pair it with zxdg_output_v1.
+  g_arr_opt = state.globals
+  if g_arr_opt != nil
+    g_arr: Ptr[GlobalEntry] = g_arr_opt
+    gi: Usize = 0
+    while gi < state.globals_len
+      if wl_bytes_eq_str(g_arr[gi].interface_ptr, g_arr[gi].interface_len, "wl_output")
+        wl_out_id = client_state_alloc_id(state)
+        _ = encode_registry_bind(&b, reg_id, g_arr[gi].name, "wl_output", min_u32(g_arr[gi].version, 4), wl_out_id)
+        xdg_out_id: U32 = 0
+        if state.xdg_output_mgr_id != 0
+          xdg_out_id = client_state_alloc_id(state)
+          _ = encode_get_xdg_output(&b, state.xdg_output_mgr_id, xdg_out_id, wl_out_id)
+        end
+        out_st = output_state_init(g_arr[gi].name)
+        out_st.wl_output_id = wl_out_id
+        out_st.xdg_output_id = xdg_out_id
+        _ = gui_outputs_push(out_st)
+      end
+      gi += 1
+    end
+  end
+
+  if g_gui.outputs_len > 0
+    out_sync_id = client_state_alloc_id(state)
+    _ = encode_sync(&b, out_sync_id)
+    if !wl_conn_send(conn, b.buf, b.len, nil, 0)
+      return false
+    end
+
+    out_synced = false
+    while !out_synced
+      n = wl_conn_recv(conn, &recv_buf[0], 8192, false)
+      if n < 0
+        return false
+      end
+      if n == 0
+        break
+      end
+      if !pending_append(&pending, &pending_len, &pending_cap, &recv_buf[0], n.to_usize)
+        return false
+      end
+
+      p_opt2 = pending
+      if p_opt2 == nil
+        return false
+      end
+      p_ptr2: Ptr[U8] = p_opt2
+      off2: Usize = 0
+      while off2 + 8 <= pending_len
+        hdr2 = wl_header_read(p_ptr2, off2)
+        sz2 = wl_header_get_size(hdr2).to_usize
+        if sz2 < 8 or off2 + sz2 > pending_len
+          break
+        end
+        payload2: Ptr[U8]? = nil
+        if sz2 > 8
+          payload2 = &p_ptr2[off2 + 8]
+        end
+        op2 = wl_header_get_opcode(hdr2)
+        if hdr2.object_id == out_sync_id and op2 == gui_callback_ev_done
+          out_synced = true
+        else
+          msg_builder_reset(&b)
+          _ = dispatch_event_message(state, g_gui.outputs, g_gui.outputs_len, nil, 0, &b, hdr2.object_id, op2, payload2, sz2 - 8)
+        end
+        off2 = off2 + sz2
+      end
+      if off2 > 0
+        rem2 = pending_len - off2
+        if rem2 > 0
+          wl_mem_move(p_ptr2, &p_ptr2[off2], rem2)
+        end
+        pending_len = rem2
+      end
+    end
+  elsif b.len > 0
+    if !wl_conn_send(conn, b.buf, b.len, nil, 0)
+      return false
+    end
+  end
+  true
+end
+
+@[export("vodka_wl_init")]
+@[nogc]
+def vodka_wl_init() -> I32
+  if g_gui.initialized
+    if g_gui.headless
+      return 0
+    end
+    return 1
+  end
+  if g_gui.next_win_id == 0
+    g_gui.next_win_id = 1
+  end
+
+  conn = WlConnection.new(-1)
+  if wl_conn_connect_default(&conn) == gui_wl_ok
+    state = client_state_init()
+    if bind_core_globals(&conn, &state)
+      g_gui.conn = conn
+      g_gui.has_conn = true
+      g_gui.state = state
+      g_gui.has_state = true
+      gui_rebuild_topology()
+      g_gui.headless = false
+      g_gui.initialized = true
+      return 1
+    end
+    g_gui.outputs_len = 0
+    client_state_deinit(&state)
+    wl_conn_deinit(&conn)
+  end
+
+  g_gui.headless = true
+  g_gui.initialized = true
+  0
+end
+
+@[export("vodka_wl_create_window")]
+@[nogc]
+def vodka_wl_create_window(title_ptr: Ptr[U8]?, width: U32, height: U32) -> U32
+  _ = vodka_wl_init()
+  w = width
+  if w < 1
+    w = 1
+  end
+  h = height
+  if h < 1
+    h = 1
+  end
+
+  t_ptr: Ptr[U8] = "Vodka"
+  if title_ptr != nil
+    t_ptr = title_ptr
+  end
+  t_len = wl_cstr_len(t_ptr)
+
+  if g_gui.next_win_id == 0
+    g_gui.next_win_id = 1
+  end
+  id = g_gui.next_win_id
+  g_gui.next_win_id = g_gui.next_win_id + 1
+
+  initial_scale = gui_frac_scale_denom
+  o_opt = g_gui.outputs
+  if g_gui.outputs_len > 0 and o_opt != nil
+    outs: Ptr[OutputState] = o_opt
+    initial_scale = output_effective_scale_120(&outs[0])
+  end
+
+  surf = window_surface_init(id.to_usize, WlRect.new(0, 0, w.to_i32, h.to_i32))
+  surf.scale_120 = initial_scale
+  surf.dpi = scale_120_to_dpi(initial_scale)
+  if window_surface_ensure_buffer(&surf) == nil
+    return 0
+  end
+
+  win = GuiWindow.new(id, w, h, 0, 0, surf, 0, 0, false)
+
+  if !g_gui.headless and g_gui.has_conn and g_gui.has_state
+    b = msg_builder_init()
+    defer msg_builder_deinit(&b)
+    app_str = "vodka"
+    _ = window_surface_encode_create_toplevel_bytes(&win.surface, &g_gui.state, &b, t_ptr, t_len, app_str.cstr, app_str.len)
+    if b.len > 0
+      _ = wl_conn_send(&g_gui.conn, b.buf, b.len, nil, 0)
+    end
+  end
+
+  if !gui_windows_push(win)
+    window_surface_deinit(&win.surface)
+    return 0
+  end
+  id
+end
+
+@[export("vodka_wl_fill_rect")]
+@[nogc]
+def vodka_wl_fill_rect(win_id: U32, x: I32, y: I32, w: I32, h: I32, argb: U32) -> I32
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return 0
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      if !wins[i].surface.has_buffer or wins[i].surface.buffer.pixels == nil
+        return 0
+      end
+      bw = wins[i].surface.buffer.width.to_i32
+      bh = wins[i].surface.buffer.height.to_i32
+      x0 = x
+      if x0 < 0
+        x0 = 0
+      end
+      y0 = y
+      if y0 < 0
+        y0 = 0
+      end
+      x1 = x + w
+      if x1 > bw
+        x1 = bw
+      end
+      y1 = y + h
+      if y1 > bh
+        y1 = bh
+      end
+      if x1 <= x0 or y1 <= y0
+        return 1
+      end
+      px = bitcast[Ptr[U32]](wins[i].surface.buffer.pixels)
+      row = y0
+      while row < y1
+        row_off = (row * bw).to_usize
+        col = x0
+        while col < x1
+          px[row_off + col.to_usize] = argb
+          col += 1
+        end
+        row += 1
+      end
+      return 1
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("vodka_wl_present")]
+@[nogc]
+def vodka_wl_present(win_id: U32) -> I32
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return 0
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      buf_opt = window_surface_ensure_buffer(&wins[i].surface)
+      if buf_opt == nil
+        return 0
+      end
+      buf: Ptr[ShmBuffer] = buf_opt
+      if g_gui.headless or !g_gui.has_conn or !g_gui.has_state
+        return 1
+      end
+      if g_gui.state.shm_id == 0 or wins[i].surface.wl_surface_id == 0
+        return 1
+      end
+
+      b = msg_builder_init()
+      defer msg_builder_deinit(&b)
+
+      needs_new = wins[i].shm_pool_id == 0 or wins[i].buffer_width != buf.width or wins[i].buffer_height != buf.height
+      if needs_new
+        start: Usize = 0
+        if wins[i].wl_buffer_id != 0
+          if !msg_builder_begin(&b, wins[i].wl_buffer_id, 0.to_u16, &start) or !msg_builder_finish(&b, start)
+            return 0
+          end
+          wins[i].wl_buffer_id = 0
+        end
+        if wins[i].shm_pool_id != 0
+          if !msg_builder_begin(&b, wins[i].shm_pool_id, gui_shm_pool_op_destroy, &start) or !msg_builder_finish(&b, start)
+            return 0
+          end
+          wins[i].shm_pool_id = 0
+        end
+        if b.len > 0
+          if !wl_conn_send(&g_gui.conn, b.buf, b.len, nil, 0)
+            return 0
+          end
+          msg_builder_reset(&b)
+        end
+
+        wins[i].shm_pool_id = client_state_alloc_id(&g_gui.state)
+        if !msg_builder_begin(&b, g_gui.state.shm_id, gui_shm_op_create_pool, &start) or !msg_builder_put_u32(&b, wins[i].shm_pool_id) or !msg_builder_put_i32(&b, buf.byte_len.to_i32) or !msg_builder_put_fd(&b, buf.fd) or !msg_builder_finish(&b, start)
+          return 0
+        end
+        if !wl_conn_send(&g_gui.conn, b.buf, b.len, b.fds, b.fds_len)
+          return 0
+        end
+        msg_builder_reset(&b)
+
+        wins[i].wl_buffer_id = client_state_alloc_id(&g_gui.state)
+        if !msg_builder_begin(&b, wins[i].shm_pool_id, gui_shm_pool_op_create_buffer, &start) or !msg_builder_put_u32(&b, wins[i].wl_buffer_id) or !msg_builder_put_i32(&b, 0) or !msg_builder_put_i32(&b, buf.width.to_i32) or !msg_builder_put_i32(&b, buf.height.to_i32) or !msg_builder_put_i32(&b, buf.stride.to_i32) or !msg_builder_put_u32(&b, gui_shm_format_xrgb8888) or !msg_builder_finish(&b, start)
+          return 0
+        end
+        wins[i].buffer_width = buf.width
+        wins[i].buffer_height = buf.height
+      end
+
+      if !window_surface_encode_apply_scale_and_viewport(&wins[i].surface, &b)
+        return 0
+      end
+      if !encode_surface_attach(&b, wins[i].surface.wl_surface_id, wins[i].wl_buffer_id, 0, 0)
+        return 0
+      end
+      if !encode_surface_damage_buffer(&b, wins[i].surface.wl_surface_id, 0, 0, buf.width.to_i32, buf.height.to_i32)
+        return 0
+      end
+      if !encode_surface_commit(&b, wins[i].surface.wl_surface_id)
+        return 0
+      end
+      if !wl_conn_send(&g_gui.conn, b.buf, b.len, nil, 0)
+        return 0
+      end
+      return 1
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("vodka_wl_get_window_dpi")]
+@[nogc]
+def vodka_wl_get_window_dpi(win_id: U32) -> U32
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return gui_base_dpi
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      return window_surface_effective_dpi(&wins[i].surface)
+    end
+    i += 1
+  end
+  gui_base_dpi
+end
+
+@[export("vodka_wl_get_window_scale_120")]
+@[nogc]
+def vodka_wl_get_window_scale_120(win_id: U32) -> U32
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return gui_frac_scale_denom
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      return wins[i].surface.scale_120
+    end
+    i += 1
+  end
+  gui_frac_scale_denom
+end
+
+@[export("vodka_wl_get_window_physical_size")]
+@[nogc]
+def vodka_wl_get_window_physical_size(win_id: U32, out_w: Ptr[U32]?, out_h: Ptr[U32]?) -> I32
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return 0
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      if out_w != nil
+        pw: Ptr[U32] = out_w
+        pw.* = window_surface_physical_width(&wins[i].surface)
+      end
+      if out_h != nil
+        ph: Ptr[U32] = out_h
+        ph.* = window_surface_physical_height(&wins[i].surface)
+      end
+      return 1
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("vodka_wl_set_window_scale_120")]
+@[nogc]
+def vodka_wl_set_window_scale_120(win_id: U32, scale_120: U32) -> I32
+  if scale_120 == 0
+    return 0
+  end
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return 0
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      _ = window_surface_on_preferred_scale(&wins[i].surface, scale_120, nil)
+      if window_surface_ensure_buffer(&wins[i].surface) == nil
+        return 0
+      end
+      return 1
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("vodka_wl_has_explicit_sync")]
+@[nogc]
+def vodka_wl_has_explicit_sync() -> I32
+  if g_gui.has_state and g_gui.state.drm_syncobj_mgr_id != 0
+    return 1
+  end
+  0
+end
+
+@[export("vodka_wl_has_tearing_control")]
+@[nogc]
+def vodka_wl_has_tearing_control() -> I32
+  if g_gui.has_state and g_gui.state.tearing_control_mgr_id != 0
+    return 1
+  end
+  0
+end
+
+@[export("vodka_wl_destroy_window")]
+@[nogc]
+def vodka_wl_destroy_window(win_id: U32) -> I32
+  w_opt = g_gui.windows
+  if w_opt == nil
+    return 0
+  end
+  wins: Ptr[GuiWindow] = w_opt
+  i: Usize = 0
+  while i < g_gui.windows_len
+    if wins[i].id == win_id
+      window_surface_deinit(&wins[i].surface)
+      last = g_gui.windows_len - 1
+      if i != last
+        wins[i] = wins[last]
+      end
+      g_gui.windows_len = last
+      return 1
+    end
+    i += 1
+  end
+  0
+end

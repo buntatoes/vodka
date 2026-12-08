@@ -1,0 +1,561 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Multi-monitor Win32 DISPLAYCONFIG_PATH_INFO / DISPLAYCONFIG_MODE_INFO /
+# DEVMODEW topology builder with per-output wp_fractional_scale_v1 scaling,
+# logical <-> physical coordinate conversion, and primary monitor anchored at (0, 0).
+
+import "wire"
+import "display"
+import "display_config_core"
+
+# Win32 DEVMODEW field flags
+const dm_position: U32 = 0x00000020
+const dm_displayorientation: U32 = 0x00000080
+const dm_bitsperpel: U32 = 0x00040000
+const dm_pelswidth: U32 = 0x00080000
+const dm_pelsheight: U32 = 0x00100000
+const dm_displayflags: U32 = 0x00200000
+const dm_displayfrequency: U32 = 0x00400000
+
+# Win32 DISPLAYCONFIG constants
+const displayconfig_path_active: U32 = 0x00000001
+const displayconfig_mode_info_type_source: U32 = 1
+const displayconfig_mode_info_type_target: U32 = 2
+const displayconfig_pixelformat_32bpp: U32 = 4
+const displayconfig_rotation_identity: U32 = 1
+const displayconfig_scaling_identity: U32 = 1
+const displayconfig_scanline_ordering_progressive: U32 = 1
+const displayconfig_output_technology_displayport_external: U32 = 10
+
+# Win32 MONITORINFO flags
+const monitorinfof_primary: U32 = 0x00000001
+
+@[repr(C)]
+struct Luid
+  low_part: U32
+  high_part: I32
+end
+
+@[repr(C)]
+struct PointL
+  x: I32
+  y: I32
+end
+
+@[repr(C)]
+struct Rational
+  numerator: U32
+  denominator: U32
+end
+
+@[repr(C)]
+struct DisplayConfigPathSourceInfo
+  adapter_id: Luid
+  id: U32
+  mode_info_idx: U32
+  status_flags: U32
+end
+
+@[repr(C)]
+struct DisplayConfigPathTargetInfo
+  adapter_id: Luid
+  id: U32
+  mode_info_idx: U32
+  output_technology: U32
+  rotation: U32
+  scaling: U32
+  refresh_rate: Rational
+  scanline_ordering: U32
+  target_available: I32
+  status_flags: U32
+end
+
+@[repr(C)]
+struct DisplayConfigPathInfo
+  source_info: DisplayConfigPathSourceInfo
+  target_info: DisplayConfigPathTargetInfo
+  flags: U32
+end
+
+@[repr(C)]
+struct DisplayConfigSourceMode
+  width: U32
+  height: U32
+  pixel_format: U32
+  position: PointL
+end
+
+@[repr(C)]
+struct DisplayConfigTargetMode
+  pixel_rate: U64
+  h_sync_freq: Rational
+  v_sync_freq: Rational
+  active_width: U32
+  active_height: U32
+  total_width: U32
+  total_height: U32
+  video_standard: U32
+  scanline_ordering: U32
+end
+
+@[repr(C)]
+struct DisplayConfigModeInfo
+  info_type: U32
+  id: U32
+  adapter_id: Luid
+  source_mode: DisplayConfigSourceMode
+  target_mode: DisplayConfigTargetMode
+end
+
+@[repr(C)]
+struct Win32Rect
+  left: I32
+  top: I32
+  right: I32
+  bottom: I32
+end
+
+@[nogc]
+def win32_rect_from_wl(r: WlRect) -> Win32Rect
+  Win32Rect.new(r.x, r.y, r.x + r.width, r.y + r.height)
+end
+
+@[nogc]
+def win32_rect_width(r: Win32Rect) -> I32
+  r.right - r.left
+end
+
+@[nogc]
+def win32_rect_height(r: Win32Rect) -> I32
+  r.bottom - r.top
+end
+
+struct MonitorInfo
+  cb_size: U32
+  rc_monitor: Win32Rect
+  rc_work: Win32Rect
+  flags: U32
+  device_name: StaticArray[U16, 32]
+  dpi_x: U32
+  dpi_y: U32
+  scale_120: U32
+end
+
+@[nogc]
+def monitor_info_is_primary(mi: MonitorInfo) -> Bool
+  (mi.flags & monitorinfof_primary) != 0
+end
+
+struct DevModeW
+  device_name: StaticArray[U16, 32]
+  fields: U32
+  position: PointL
+  bits_per_pel: U32
+  pels_width: U32
+  pels_height: U32
+  display_frequency: U32
+  dpi: U32
+  scale_120: U32
+  is_primary: Bool
+  logical_position: PointL
+  logical_width: U32
+  logical_height: U32
+end
+
+static_assert(sizeof[WlRect]() == sizeof[HRect](), "WlRect must match HRect layout")
+static_assert(sizeof[PointL]() == sizeof[HPointL](), "PointL must match HPointL layout")
+
+struct MonitorTopology
+  primary_index: Usize
+  anchor_offset_x: I32
+  anchor_offset_y: I32
+  count: Usize
+  paths: Ptr[DisplayConfigPathInfo]?
+  paths_len: Usize
+  modes: Ptr[DisplayConfigModeInfo]?
+  modes_len: Usize
+  devmodes: Ptr[DevModeW]?
+  devmodes_len: Usize
+  monitor_infos: Ptr[MonitorInfo]?
+  monitor_infos_len: Usize
+  logical_rects: Ptr[WlRect]?
+  physical_rects: Ptr[WlRect]?
+  scales_120: Ptr[U32]?
+end
+
+@[nogc]
+def monitor_topology_empty() -> MonitorTopology
+  MonitorTopology.zero()
+end
+
+@[nogc]
+def monitor_topology_deinit(topo: Ptr[MonitorTopology]) -> Void
+  wl_mem_free(bitcast[Ptr[U8]?](topo.paths))
+  wl_mem_free(bitcast[Ptr[U8]?](topo.modes))
+  wl_mem_free(bitcast[Ptr[U8]?](topo.devmodes))
+  wl_mem_free(bitcast[Ptr[U8]?](topo.monitor_infos))
+  wl_mem_free(bitcast[Ptr[U8]?](topo.logical_rects))
+  wl_mem_free(bitcast[Ptr[U8]?](topo.physical_rects))
+  wl_mem_free(bitcast[Ptr[U8]?](topo.scales_120))
+  topo.* = MonitorTopology.zero()
+end
+
+@[nogc]
+def format_display_device_name(dst: Ptr[U16], index_1_based: Usize) -> Void
+  # Writes "\\.\DISPLAY<N>" as UTF-16LE into a 32-element buffer.
+  prefix = "\\\\.\\DISPLAY"
+  pos: Usize = 0
+  while pos < prefix.len and pos < 31
+    dst[pos] = prefix[pos].to_u16
+    pos += 1
+  end
+  digits = StaticArray[U8, 20].zero()
+  dlen: Usize = 0
+  v = index_1_based
+  if v == 0
+    digits[0] = '0'
+    dlen = 1
+  else
+    while v > 0 and dlen < 20
+      digits[dlen] = ('0'.to_usize + (v % 10)).to_u8
+      v = v / 10
+      dlen += 1
+    end
+  end
+  while dlen > 0 and pos < 31
+    dlen -= 1
+    dst[pos] = digits[dlen].to_u16
+    pos += 1
+  end
+  dst[pos] = 0
+end
+
+# Build a unified multi-monitor topology from Wayland outputs, anchoring the chosen primary
+# output at (0, 0) in both logical and physical Win32 virtual screen coordinates with zero
+# overlap and zero gaps between monitors of differing resolutions and fractional scales.
+@[nogc]
+def monitor_topology_build_from_outputs(
+  outputs: Ptr[OutputState]?,
+  output_count: Usize,
+  refresh_mhz: Ptr[U32]?,
+  refresh_count: Usize,
+  primary_index: Usize,
+  out_topo: Ptr[MonitorTopology]
+) -> Bool
+  topo = MonitorTopology.zero()
+  if outputs == nil or output_count == 0
+    out_topo.* = topo
+    return true
+  end
+
+  outs: Ptr[OutputState] = outputs
+  pidx = primary_index
+  if pidx >= output_count
+    pidx = output_count - 1
+  end
+  topo.primary_index = pidx
+  topo.count = output_count
+  topo.anchor_offset_x = 0 - outs[pidx].logical_x
+  topo.anchor_offset_y = 0 - outs[pidx].logical_y
+
+  paths_raw = wl_mem_calloc(output_count, sizeof[DisplayConfigPathInfo]())
+  modes_raw = wl_mem_calloc(output_count * 2, sizeof[DisplayConfigModeInfo]())
+  devmodes_raw = wl_mem_calloc(output_count, sizeof[DevModeW]())
+  minfos_raw = wl_mem_calloc(output_count, sizeof[MonitorInfo]())
+  lrects_raw = wl_mem_calloc(output_count, sizeof[WlRect]())
+  prects_raw = wl_mem_calloc(output_count, sizeof[WlRect]())
+  scales_raw = wl_mem_calloc(output_count, sizeof[U32]())
+
+  if paths_raw == nil or modes_raw == nil or devmodes_raw == nil or minfos_raw == nil or lrects_raw == nil or prects_raw == nil or scales_raw == nil
+    wl_mem_free(paths_raw)
+    wl_mem_free(modes_raw)
+    wl_mem_free(devmodes_raw)
+    wl_mem_free(minfos_raw)
+    wl_mem_free(lrects_raw)
+    wl_mem_free(prects_raw)
+    wl_mem_free(scales_raw)
+    return false
+  end
+
+  paths = bitcast[Ptr[DisplayConfigPathInfo]](paths_raw)
+  modes = bitcast[Ptr[DisplayConfigModeInfo]](modes_raw)
+  devmodes = bitcast[Ptr[DevModeW]](devmodes_raw)
+  minfos = bitcast[Ptr[MonitorInfo]](minfos_raw)
+  lrects = bitcast[Ptr[WlRect]](lrects_raw)
+  prects = bitcast[Ptr[WlRect]](prects_raw)
+  scales = bitcast[Ptr[U32]](scales_raw)
+
+  # Pass 1: collect anchored logical rects, native physical dimensions, and per-output scales.
+  i: Usize = 0
+  while i < output_count
+    scale = output_effective_scale_120(&outs[i])
+    log_x = outs[i].logical_x + topo.anchor_offset_x
+    log_y = outs[i].logical_y + topo.anchor_offset_y
+    log_w = output_effective_logical_width(&outs[i])
+    if log_w < 1
+      log_w = 1
+    end
+    log_h = output_effective_logical_height(&outs[i])
+    if log_h < 1
+      log_h = 1
+    end
+    phys_w = output_oriented_physical_width(&outs[i])
+    if phys_w < 1
+      phys_w = 1
+    end
+    phys_h = output_oriented_physical_height(&outs[i])
+    if phys_h < 1
+      phys_h = 1
+    end
+    lrects[i] = WlRect.new(log_x, log_y, log_w, log_h)
+    prects[i] = WlRect.new(0, 0, phys_w, phys_h)
+    scales[i] = scale
+    i += 1
+  end
+
+  # Pass 2: solve unified non-overlapping physical layout anchored at primary (0, 0).
+  dc_solve_physical_layout(
+    bitcast[Ptr[HRect]?](lrects),
+    bitcast[Ptr[HRect]?](prects),
+    scales,
+    output_count,
+    pidx
+  )
+
+  # Pass 3: emit DISPLAYCONFIG paths/modes, DEVMODEW physical modes, and MONITORINFO descriptors.
+  adapter = Luid.new(0x00010000, 0)
+  default_dm_fields = dm_position | dm_bitsperpel | dm_pelswidth | dm_pelsheight | dm_displayfrequency
+
+  idx: Usize = 0
+  while idx < output_count
+    scale = scales[idx]
+    lr = lrects[idx]
+    pr = prects[idx]
+    phys_w = pr.width.to_u32
+    phys_h = pr.height.to_u32
+    log_w = lr.width.to_u32
+    log_h = lr.height.to_u32
+
+    mhz: U32 = 60000
+    if refresh_mhz != nil and idx < refresh_count
+      rf_p: Ptr[U32] = refresh_mhz
+      if rf_p[idx] > 0
+        mhz = rf_p[idx]
+      elsif outs[idx].refresh_mhz > 0
+        mhz = outs[idx].refresh_mhz
+      end
+    elsif outs[idx].refresh_mhz > 0
+      mhz = outs[idx].refresh_mhz
+    end
+    hz: U32 = (mhz + 500) / 1000
+    if hz < 1
+      hz = 1
+    end
+    dpi_val = scale_120_to_dpi(scale)
+
+    src_mode_idx = (idx * 2).to_u32
+    tgt_mode_idx = (idx * 2 + 1).to_u32
+
+    src_m = DisplayConfigModeInfo.zero()
+    src_m.info_type = displayconfig_mode_info_type_source
+    src_m.id = idx.to_u32
+    src_m.adapter_id = adapter
+    src_m.source_mode = DisplayConfigSourceMode.new(
+      phys_w,
+      phys_h,
+      displayconfig_pixelformat_32bpp,
+      PointL.new(pr.x, pr.y)
+    )
+    modes[src_mode_idx.to_usize] = src_m
+
+    tgt_m = DisplayConfigModeInfo.zero()
+    tgt_m.info_type = displayconfig_mode_info_type_target
+    tgt_m.id = outs[idx].global_id
+    tgt_m.adapter_id = adapter
+    tgt_m.target_mode = DisplayConfigTargetMode.new(
+      0,
+      Rational.new(60000, 1000),
+      Rational.new(mhz, 1000),
+      phys_w,
+      phys_h,
+      phys_w,
+      phys_h,
+      255,
+      displayconfig_scanline_ordering_progressive
+    )
+    modes[tgt_mode_idx.to_usize] = tgt_m
+
+    paths[idx] = DisplayConfigPathInfo.new(
+      DisplayConfigPathSourceInfo.new(adapter, idx.to_u32, src_mode_idx, 1),
+      DisplayConfigPathTargetInfo.new(
+        adapter,
+        outs[idx].global_id,
+        tgt_mode_idx,
+        displayconfig_output_technology_displayport_external,
+        displayconfig_rotation_identity,
+        displayconfig_scaling_identity,
+        Rational.new(mhz, 1000),
+        displayconfig_scanline_ordering_progressive,
+        1,
+        1
+      ),
+      displayconfig_path_active
+    )
+
+    is_primary = idx == pidx
+    dm = DevModeW.zero()
+    format_display_device_name(&dm.device_name[0], idx + 1)
+    dm.fields = default_dm_fields
+    dm.position = PointL.new(pr.x, pr.y)
+    dm.bits_per_pel = 32
+    dm.pels_width = phys_w
+    dm.pels_height = phys_h
+    dm.display_frequency = hz
+    dm.dpi = dpi_val
+    dm.scale_120 = scale
+    dm.is_primary = is_primary
+    dm.logical_position = PointL.new(lr.x, lr.y)
+    dm.logical_width = log_w
+    dm.logical_height = log_h
+    devmodes[idx] = dm
+
+    rc_phys = win32_rect_from_wl(pr)
+    mi = MonitorInfo.zero()
+    mi.cb_size = 104
+    mi.rc_monitor = rc_phys
+    mi.rc_work = rc_phys
+    if is_primary
+      mi.flags = monitorinfof_primary
+    end
+    mi.device_name = dm.device_name
+    mi.dpi_x = dpi_val
+    mi.dpi_y = dpi_val
+    mi.scale_120 = scale
+    minfos[idx] = mi
+
+    idx += 1
+  end
+
+  topo.paths = paths
+  topo.paths_len = output_count
+  topo.modes = modes
+  topo.modes_len = output_count * 2
+  topo.devmodes = devmodes
+  topo.devmodes_len = output_count
+  topo.monitor_infos = minfos
+  topo.monitor_infos_len = output_count
+  topo.logical_rects = lrects
+  topo.physical_rects = prects
+  topo.scales_120 = scales
+  out_topo.* = topo
+  true
+end
+
+@[nogc]
+def topology_monitor_at_logical_point(topo: Ptr[MonitorTopology], x: I32, y: I32) -> I64
+  if topo.count == 0 or topo.logical_rects == nil
+    return -1
+  end
+  dc_monitor_at_point(bitcast[Ptr[HRect]?](topo.logical_rects), topo.count, x, y)
+end
+
+@[nogc]
+def topology_monitor_at_physical_point(topo: Ptr[MonitorTopology], x: I32, y: I32) -> I64
+  if topo.count == 0 or topo.physical_rects == nil
+    return -1
+  end
+  dc_monitor_at_point(bitcast[Ptr[HRect]?](topo.physical_rects), topo.count, x, y)
+end
+
+@[nogc]
+def topology_monitor_info(topo: Ptr[MonitorTopology], idx: Usize, out_info: Ptr[MonitorInfo]) -> Bool
+  mi_opt = topo.monitor_infos
+  if idx >= topo.monitor_infos_len or mi_opt == nil
+    return false
+  end
+  arr: Ptr[MonitorInfo] = mi_opt
+  out_info.* = arr[idx]
+  true
+end
+
+@[nogc]
+def topology_bounding_rect(rects: Ptr[WlRect]?, count: Usize) -> WlRect
+  if rects == nil or count == 0
+    return WlRect.zero()
+  end
+  r = dc_bounding_rect(bitcast[Ptr[HRect]?](rects), count)
+  WlRect.new(r.x, r.y, r.width, r.height)
+end
+
+@[nogc]
+def topology_physical_virtual_desktop(topo: Ptr[MonitorTopology]) -> WlRect
+  topology_bounding_rect(topo.physical_rects, topo.count)
+end
+
+@[nogc]
+def topology_logical_virtual_desktop(topo: Ptr[MonitorTopology]) -> WlRect
+  topology_bounding_rect(topo.logical_rects, topo.count)
+end
+
+@[nogc]
+def topology_has_overlapping_physical_monitors(topo: Ptr[MonitorTopology]) -> Bool
+  if topo.count < 2 or topo.physical_rects == nil
+    return false
+  end
+  dc_has_overlapping_rects(bitcast[Ptr[HRect]?](topo.physical_rects), topo.count)
+end
+
+@[nogc]
+def topology_logical_to_physical(topo: Ptr[MonitorTopology], x: I32, y: I32) -> PointL
+  if topo.count == 0
+    return PointL.new(x, y)
+  end
+  p = dc_logical_point_to_physical(
+    bitcast[Ptr[HRect]?](topo.logical_rects),
+    bitcast[Ptr[HRect]?](topo.physical_rects),
+    topo.scales_120,
+    topo.count,
+    topo.primary_index,
+    x,
+    y
+  )
+  PointL.new(p.x, p.y)
+end
+
+@[nogc]
+def topology_physical_to_logical(topo: Ptr[MonitorTopology], phys_x: I32, phys_y: I32) -> PointL
+  if topo.count == 0
+    return PointL.new(phys_x, phys_y)
+  end
+  p = dc_physical_point_to_logical(
+    bitcast[Ptr[HRect]?](topo.logical_rects),
+    bitcast[Ptr[HRect]?](topo.physical_rects),
+    topo.scales_120,
+    topo.count,
+    topo.primary_index,
+    phys_x,
+    phys_y
+  )
+  PointL.new(p.x, p.y)
+end
+
+@[nogc]
+def topology_physical_point_to_logical(topo: Ptr[MonitorTopology], monitor_idx: Usize, phys_x: I32, phys_y: I32) -> PointL
+  lr_opt = topo.logical_rects
+  pr_opt = topo.physical_rects
+  sc_opt = topo.scales_120
+  if monitor_idx >= topo.count or lr_opt == nil or pr_opt == nil or sc_opt == nil
+    return PointL.new(phys_x, phys_y)
+  end
+  lrs: Ptr[WlRect] = lr_opt
+  prs: Ptr[WlRect] = pr_opt
+  scs: Ptr[U32] = sc_opt
+  lr = lrs[monitor_idx]
+  pr = prs[monitor_idx]
+  scale = scs[monitor_idx]
+  PointL.new(
+    lr.x + dc_physical_to_logical_scalar(phys_x - pr.x, scale),
+    lr.y + dc_physical_to_logical_scalar(phys_y - pr.y, scale)
+  )
+end

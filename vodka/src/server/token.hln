@@ -1,0 +1,460 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Security Token, SID, LUID, Privilege, and DACL/ACE access-check engine.
+# Implements standard NT SIDs (Everyone, Users, Administrators, LocalSystem),
+# privilege enable/disable/check, primary & impersonation token duplication,
+# and ordered Allow/Deny ACE evaluation.
+# Security tokens: velvet-rope bouncers checking SIDs with a miniature clipboard.
+
+import "std/str" as str
+
+const max_sub_authorities: Usize = 15
+
+struct Luid
+  low_part: U32
+  high_part: I32
+
+  def ==(other: Luid) -> Bool
+    @low_part == other.low_part and @high_part == other.high_part
+  end
+end
+
+# Well-known NT Privilege LUIDs
+def se_tcb_privilege() -> Luid
+  Luid.new(7, 0)
+end
+
+def se_security_privilege() -> Luid
+  Luid.new(8, 0)
+end
+
+def se_take_ownership_privilege() -> Luid
+  Luid.new(9, 0)
+end
+
+def se_backup_privilege() -> Luid
+  Luid.new(17, 0)
+end
+
+def se_restore_privilege() -> Luid
+  Luid.new(18, 0)
+end
+
+def se_shutdown_privilege() -> Luid
+  Luid.new(19, 0)
+end
+
+def se_debug_privilege() -> Luid
+  Luid.new(20, 0)
+end
+
+def se_change_notify_privilege() -> Luid
+  Luid.new(23, 0)
+end
+
+def se_impersonate_privilege() -> Luid
+  Luid.new(29, 0)
+end
+
+def se_increase_working_set_privilege() -> Luid
+  Luid.new(33, 0)
+end
+
+const se_privilege_enabled_by_default: U32 = 0x00000001
+const se_privilege_enabled: U32 = 0x00000002
+const se_privilege_removed: U32 = 0x00000004
+
+class Privilege
+  luid: Luid
+  attributes: U32
+
+  def initialize(@luid: Luid, @attributes: U32)
+  end
+
+  def is_enabled() -> Bool
+    (@attributes & se_privilege_enabled) != 0
+  end
+end
+
+struct Sid
+  revision: U8
+  sub_authority_count: U8
+  identifier_authority: StaticArray[U8, 6]
+  sub_authorities: StaticArray[U32, 15]
+
+  def ==(other: Sid) -> Bool
+    if @revision != other.revision or @sub_authority_count != other.sub_authority_count
+      return false
+    end
+    ai: Usize = 0
+    while ai < 6
+      if @identifier_authority[ai] != other.identifier_authority[ai]
+        return false
+      end
+      ai += 1
+    end
+    si: Usize = 0
+    cnt = @sub_authority_count.to_usize
+    while si < cnt
+      if @sub_authorities[si] != other.sub_authorities[si]
+        return false
+      end
+      si += 1
+    end
+    true
+  end
+
+  def format() -> String
+    auth: U64 = 0
+    ai: Usize = 0
+    while ai < 6
+      auth = (auth << 8) | @identifier_authority[ai].to_u64
+      ai += 1
+    end
+    parts = Array[String].new()
+    parts.push("S-#{@revision}-#{auth}")
+    si: Usize = 0
+    cnt = @sub_authority_count.to_usize
+    while si < cnt
+      parts.push("-#{@sub_authorities[si]}")
+      si += 1
+    end
+    str.join(parts, "")
+  end
+end
+
+def make_sid(auth5: U8, subs: Slice[U32]) -> Sid
+  s = Sid.zero()
+  s.revision = 1
+  cnt = subs.len
+  if cnt > max_sub_authorities
+    cnt = max_sub_authorities
+  end
+  s.sub_authority_count = cnt.to_u8
+  s.identifier_authority[5] = auth5
+  i: Usize = 0
+  while i < cnt
+    s.sub_authorities[i] = subs[i]
+    i += 1
+  end
+  s
+end
+
+def sid_everyone() -> Sid
+  subs = StaticArray[U32, 1].zero()
+  subs[0] = 0
+  make_sid(1, subs.as_slice)
+end
+
+def sid_authenticated_users() -> Sid
+  subs = StaticArray[U32, 1].zero()
+  subs[0] = 11
+  make_sid(5, subs.as_slice)
+end
+
+def sid_local_system() -> Sid
+  subs = StaticArray[U32, 1].zero()
+  subs[0] = 18
+  make_sid(5, subs.as_slice)
+end
+
+def sid_builtin_administrators() -> Sid
+  subs = StaticArray[U32, 2].zero()
+  subs[0] = 32
+  subs[1] = 544
+  make_sid(5, subs.as_slice)
+end
+
+def sid_builtin_users() -> Sid
+  subs = StaticArray[U32, 2].zero()
+  subs[0] = 32
+  subs[1] = 545
+  make_sid(5, subs.as_slice)
+end
+
+def sid_default_user(rid: U32) -> Sid
+  subs = StaticArray[U32, 5].zero()
+  subs[0] = 21
+  subs[1] = 0
+  subs[2] = 0
+  subs[3] = 0
+  subs[4] = rid
+  make_sid(5, subs.as_slice)
+end
+
+@[repr(U8)]
+enum AceType
+  access_allowed = 0
+  access_denied = 1
+end
+
+struct Ace
+  kind: AceType
+  flags: U8
+  access_mask: U32
+  sid: Sid
+end
+
+class Acl
+  aces: Array[Ace]
+
+  def initialize()
+    @aces = Array[Ace].new()
+  end
+
+  def add_allowed_ace(sid: Sid, access_mask: U32) -> Void
+    @aces.push(Ace.new(AceType.access_allowed, 0, access_mask, sid))
+  end
+
+  def add_denied_ace(sid: Sid, access_mask: U32) -> Void
+    @aces.push(Ace.new(AceType.access_denied, 0, access_mask, sid))
+  end
+end
+
+const se_group_mandatory: U32 = 0x00000001
+const se_group_enabled_by_default: U32 = 0x00000002
+const se_group_enabled: U32 = 0x00000004
+const se_group_owner: U32 = 0x00000008
+const se_group_use_for_deny_only: U32 = 0x00000010
+
+struct GroupEntry
+  sid: Sid
+  attributes: U32
+end
+
+@[repr(U8)]
+enum TokenType
+  primary = 1
+  impersonation = 2
+end
+
+@[repr(U8)]
+enum ImpersonationLevel
+  anonymous = 0
+  identification = 1
+  impersonation = 2
+  delegation = 3
+end
+
+const maximum_allowed: U32 = 0x02000000
+const read_control: U32 = 0x00020000
+const write_dac: U32 = 0x00040000
+const write_owner: U32 = 0x00080000
+
+struct AccessCheckResult
+  granted_access: U32
+  allowed: Bool
+end
+
+class Token
+  token_id: Luid
+  token_type: TokenType
+  impersonation_level: ImpersonationLevel
+  session_id: U32
+  elevated: Bool
+  user: Sid
+  primary_group: Sid
+  groups: Array[GroupEntry]
+  privileges: Array[Privilege]
+
+  def initialize(
+    @token_id: Luid,
+    @token_type: TokenType,
+    @impersonation_level: ImpersonationLevel,
+    @session_id: U32,
+    @elevated: Bool,
+    @user: Sid,
+    @primary_group: Sid
+  )
+    @groups = Array[GroupEntry].new()
+    @privileges = Array[Privilege].new()
+  end
+
+  def duplicate(new_type: TokenType, level: ImpersonationLevel) -> Token
+    next_id = Luid.new(@token_id.low_part + 1, @token_id.high_part)
+    copy = Token.new(next_id, new_type, level, @session_id, @elevated, @user, @primary_group)
+    gi: Usize = 0
+    while gi < @groups.len
+      copy.groups.push(@groups[gi])
+      gi += 1
+    end
+    pi: Usize = 0
+    while pi < @privileges.len
+      p = @privileges[pi]
+      copy.privileges.push(Privilege.new(p.luid, p.attributes))
+      pi += 1
+    end
+    copy
+  end
+
+  def adjust_privilege(luid: Luid, enable: Bool) -> Bool
+    i: Usize = 0
+    while i < @privileges.len
+      p = @privileges[i]
+      if p.luid == luid
+        if enable
+          p.attributes = p.attributes | se_privilege_enabled
+        else
+          p.attributes = p.attributes & (0xFFFFFFFF ^ se_privilege_enabled)
+        end
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def disable_all_privileges() -> Void
+    mask: U32 = 0xFFFFFFFF ^ se_privilege_enabled
+    i: Usize = 0
+    while i < @privileges.len
+      @privileges[i].attributes = @privileges[i].attributes & mask
+      i += 1
+    end
+  end
+
+  def has_privilege(luid: Luid) -> Bool
+    i: Usize = 0
+    while i < @privileges.len
+      p = @privileges[i]
+      if p.luid == luid and p.is_enabled()
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def matches_sid_for_allow(sid: Sid) -> Bool
+    if @user == sid
+      return true
+    end
+    i: Usize = 0
+    while i < @groups.len
+      g = @groups[i]
+      if (g.attributes & se_group_enabled) != 0 and (g.attributes & se_group_use_for_deny_only) == 0 and g.sid == sid
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def matches_sid_for_deny(sid: Sid) -> Bool
+    if @user == sid
+      return true
+    end
+    i: Usize = 0
+    while i < @groups.len
+      g = @groups[i]
+      if ((g.attributes & se_group_enabled) != 0 or (g.attributes & se_group_use_for_deny_only) != 0) and g.sid == sid
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def is_administrator() -> Bool
+    self.matches_sid_for_allow(sid_builtin_administrators())
+  end
+
+  # Standard NT DACL access check (nil DACL grants all requested rights; empty DACL denies all).
+  def access_check(owner: Sid?, dacl: Acl?, desired_access: U32) -> AccessCheckResult
+    want_max = (desired_access & maximum_allowed) != 0
+    remaining: U32 = desired_access & (0xFFFFFFFF ^ maximum_allowed)
+    granted: U32 = 0
+    denied: U32 = 0
+
+    if owner != nil
+      if self.matches_sid_for_allow(owner)
+        own_bits: U32 = read_control | write_dac
+        granted = granted | own_bits
+        remaining = remaining & (0xFFFFFFFF ^ own_bits)
+      end
+    end
+
+    if dacl == nil
+      final_mask = desired_access
+      if want_max
+        final_mask = 0x001FFFFF
+      end
+      return AccessCheckResult.new(final_mask, true)
+    end
+
+    i: Usize = 0
+    while i < dacl.aces.len
+      ace = dacl.aces[i]
+      match ace.kind
+      when .access_denied
+        if self.matches_sid_for_deny(ace.sid)
+          newly_denied = ace.access_mask & (0xFFFFFFFF ^ granted)
+          denied = denied | newly_denied
+          if !want_max and (remaining & newly_denied) != 0
+            return AccessCheckResult.new(0, false)
+          end
+        end
+      when .access_allowed
+        if self.matches_sid_for_allow(ace.sid)
+          newly_granted = ace.access_mask & (0xFFFFFFFF ^ denied)
+          granted = granted | newly_granted
+          remaining = remaining & (0xFFFFFFFF ^ newly_granted)
+          if !want_max and remaining == 0
+            return AccessCheckResult.new(desired_access, true)
+          end
+        end
+      end
+      i += 1
+    end
+
+    if want_max
+      return AccessCheckResult.new(granted, granted != 0)
+    end
+    if remaining == 0
+      return AccessCheckResult.new(desired_access, true)
+    end
+    AccessCheckResult.new(0, false)
+  end
+end
+
+def create_default_admin() -> Token
+  tok = Token.new(
+    Luid.new(0x1001, 0),
+    TokenType.primary,
+    ImpersonationLevel.impersonation,
+    1,
+    true,
+    sid_default_user(1000),
+    sid_builtin_users()
+  )
+  tok.groups.push(GroupEntry.new(sid_everyone(), se_group_mandatory | se_group_enabled))
+  tok.groups.push(GroupEntry.new(sid_authenticated_users(), se_group_mandatory | se_group_enabled))
+  tok.groups.push(GroupEntry.new(sid_builtin_users(), se_group_mandatory | se_group_enabled))
+  tok.groups.push(GroupEntry.new(sid_builtin_administrators(), se_group_enabled | se_group_enabled_by_default | se_group_owner))
+
+  tok.privileges.push(Privilege.new(se_change_notify_privilege(), se_privilege_enabled | se_privilege_enabled_by_default))
+  tok.privileges.push(Privilege.new(se_debug_privilege(), 0))
+  tok.privileges.push(Privilege.new(se_backup_privilege(), 0))
+  tok.privileges.push(Privilege.new(se_restore_privilege(), 0))
+  tok.privileges.push(Privilege.new(se_shutdown_privilege(), 0))
+  tok.privileges.push(Privilege.new(se_impersonate_privilege(), se_privilege_enabled))
+  tok
+end
+
+def create_default_user() -> Token
+  tok = Token.new(
+    Luid.new(0x1002, 0),
+    TokenType.primary,
+    ImpersonationLevel.impersonation,
+    1,
+    false,
+    sid_default_user(1001),
+    sid_builtin_users()
+  )
+  tok.groups.push(GroupEntry.new(sid_everyone(), se_group_mandatory | se_group_enabled))
+  tok.groups.push(GroupEntry.new(sid_authenticated_users(), se_group_mandatory | se_group_enabled))
+  tok.groups.push(GroupEntry.new(sid_builtin_users(), se_group_mandatory | se_group_enabled))
+  tok.privileges.push(Privilege.new(se_change_notify_privilege(), se_privilege_enabled | se_privilege_enabled_by_default))
+  tok
+end

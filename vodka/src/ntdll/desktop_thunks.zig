@@ -20,6 +20,8 @@ extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn free(ptr: ?*anyopaque) void;
+extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
 
 pub const Guid = extern struct {
     data1: u32,
@@ -113,8 +115,41 @@ fn folderPathForCsidl(csidl: i32) []const u8 {
 }
 
 fn ensureWinFolderExists(win_path: []const u8) void {
-    if (path_mod.win32ToPosixAlloc(std.heap.c_allocator, win_path, null)) |posix| {
-        defer std.heap.c_allocator.free(posix);
+    const alloc = std.heap.c_allocator;
+    if (std.mem.eql(u8, win_path, "C:\\users\\steamuser\\AppData\\Roaming")) {
+        // Keep legacy Windows "Application Data" junction and modern "AppData\Roaming" unified
+        // so Steam AutoCloud synced saves in either location resolve to the same directory.
+        const roaming_p = path_mod.win32ToPosixAlloc(alloc, win_path, null) catch null;
+        defer if (roaming_p) |p| alloc.free(p);
+        const legacy_p = path_mod.win32ToPosixAlloc(alloc, "C:\\users\\steamuser\\Application Data", null) catch null;
+        defer if (legacy_p) |p| alloc.free(p);
+
+        if (roaming_p != null and legacy_p != null) {
+            const r_z = alloc.dupeSentinel(u8, roaming_p.?, 0) catch null;
+            defer if (r_z) |z| alloc.free(z);
+            const l_z = alloc.dupeSentinel(u8, legacy_p.?, 0) catch null;
+            defer if (l_z) |z| alloc.free(z);
+
+            if (r_z != null and l_z != null) {
+                const r_exists = access(r_z.?.ptr, 0) == 0;
+                const l_exists = access(l_z.?.ptr, 0) == 0;
+                if (l_exists and !r_exists) {
+                    if (path_mod.win32ToPosixAlloc(alloc, "C:\\users\\steamuser\\AppData", null)) |appdata_p| {
+                        defer alloc.free(appdata_p);
+                        path_mod.ensurePosixDirTree(appdata_p);
+                        _ = symlink("../Application Data", r_z.?.ptr);
+                        return;
+                    } else |_| {}
+                } else if (!l_exists) {
+                    path_mod.ensurePosixDirTree(roaming_p.?);
+                    _ = symlink("./AppData/Roaming", l_z.?.ptr);
+                    return;
+                }
+            }
+        }
+    }
+    if (path_mod.win32ToPosixAlloc(alloc, win_path, null)) |posix| {
+        defer alloc.free(posix);
         path_mod.ensurePosixDirTree(posix);
     } else |_| {}
 }
@@ -151,14 +186,8 @@ pub fn thunkGetProcessMemoryInfo(_: usize, counters: ?*ProcessMemoryCounters, cb
     return 1;
 }
 
-pub fn thunkGetModuleFileNameExW(_: usize, _: usize, out_buf: ?[*]u16, size: u32) callconv(win64_cc) u32 {
-    const dst = out_buf orelse return 0;
-    if (size == 0) return 0;
-    const p = "C:\\vodka.exe";
-    const n: usize = @min(p.len, size - 1);
-    for (p[0..n], 0..) |c, i| dst[i] = c;
-    dst[n] = 0;
-    return @intCast(n);
+pub fn thunkGetModuleFileNameExW(_: usize, h_mod: usize, out_buf: ?[*]u16, size: u32) callconv(win64_cc) u32 {
+    return @import("crt_win32_thunks.zig").thunkGetModuleFileNameW(h_mod, out_buf, size);
 }
 
 const dll_domain = @import("dll_domain.zig");

@@ -1,0 +1,858 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding Native H DXBC MD5 digest, HLSL comment stripper & macro preprocessor,
+# shader target parser, DXBC container builder/parser, and chunk builders for Vodka.
+
+const fourcc_dxbc: U32 = 0x43425844
+
+@[repr(C)]
+struct HD3DShaderMacro
+  name: Ptr[U8]?
+  definition: Ptr[U8]?
+end
+
+@[repr(C)]
+struct HDxbcTarget
+  stage: U16
+  major: U8
+  minor: U8
+end
+
+@[repr(C)]
+struct HDxbcChunkRef
+  fourcc: U32
+  pad0: U32
+  data: Ptr[U8]?
+  len: Usize
+end
+
+@[repr(C)]
+struct HDxbcChunkSpan
+  fourcc: U32
+  data_off: U32
+  data_len: U32
+end
+
+@[repr(C)]
+struct HMacroEntry
+  name: StaticArray[U8, 64]
+  val: StaticArray[U8, 128]
+  name_len: Usize
+  val_len: Usize
+  active: Bool
+  pad0: U8
+  pad1: U16
+  pad2: U32
+end
+
+@[nogc]
+def read_u32_le(base: Ptr[U8], off: Usize) -> U32
+  b0: U32 = base[off].to_u32
+  b1: U32 = base[off + 1].to_u32
+  b2: U32 = base[off + 2].to_u32
+  b3: U32 = base[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def write_u32_le(base: Ptr[U8], off: Usize, v: U32) -> Void
+  base[off] = (v & 0xFF).to_u8
+  base[off + 1] = ((v >> 8) & 0xFF).to_u8
+  base[off + 2] = ((v >> 16) & 0xFF).to_u8
+  base[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def append_u32(buf: Ptr[U8], cap: Usize, off: Ptr[Usize], v: U32) -> Void
+  cur: Usize = off.*
+  if cur + 4 <= cap
+    write_u32_le(buf, cur, v)
+    off.* = cur + 4
+  end
+end
+
+@[nogc]
+def append_bytes(buf: Ptr[U8], cap: Usize, off: Ptr[Usize], src: Ptr[U8]?, len: Usize) -> Void
+  if src == nil or len == 0
+    return
+  end
+  cur: Usize = off.*
+  if cur >= cap
+    return
+  end
+  n: Usize = len
+  if n > cap - cur
+    n = cap - cur
+  end
+  sp: Ptr[U8] = src
+  i: Usize = 0
+  while i < n
+    buf[cur + i] = sp[i]
+    i += 1
+  end
+  off.* = cur + n
+end
+
+@[nogc]
+def rotl32(x: U32, r: U32) -> U32
+  (x << r) | (x >> (32 - r))
+end
+
+@[nogc]
+def md5_shift(i: Usize) -> U32
+  m: Usize = i & 3
+  if i < 16
+    if m == 0
+      return 7
+    elsif m == 1
+      return 12
+    elsif m == 2
+      return 17
+    end
+    return 22
+  elsif i < 32
+    if m == 0
+      return 5
+    elsif m == 1
+      return 9
+    elsif m == 2
+      return 14
+    end
+    return 20
+  elsif i < 48
+    if m == 0
+      return 4
+    elsif m == 1
+      return 11
+    elsif m == 2
+      return 16
+    end
+    return 23
+  end
+  if m == 0
+    return 6
+  elsif m == 1
+    return 10
+  elsif m == 2
+    return 15
+  end
+  21
+end
+
+const md5_k_tbl: StaticArray[U32, 64] = [
+  0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+  0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+  0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+  0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+  0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+  0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+  0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+  0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+  0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+  0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+  0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+  0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+  0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+  0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+  0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+  0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+]
+
+@[nogc]
+def md5_compress(state: Ptr[U32], block: Ptr[U8]) -> Void
+  m = StaticArray[U32, 16].zero()
+  wi: Usize = 0
+  while wi < 16
+    m[wi] = read_u32_le(block, wi * 4)
+    wi += 1
+  end
+  a: U32 = state[0]
+  b: U32 = state[1]
+  c: U32 = state[2]
+  d: U32 = state[3]
+  i: Usize = 0
+  while i < 64
+    f: U32 = 0
+    g: Usize = 0
+    if i < 16
+      f = (b & c) | ((~b) & d)
+      g = i
+    elsif i < 32
+      f = (d & b) | ((~d) & c)
+      g = (5 * i + 1) & 15
+    elsif i < 48
+      f = b ^ c ^ d
+      g = (3 * i + 5) & 15
+    else
+      f = c ^ (b | (~d))
+      g = (7 * i) & 15
+    end
+    tmp: U32 = d
+    d = c
+    c = b
+    sum: U32 = a + f + md5_k_tbl[i] + m[g]
+    b = b + rotl32(sum, md5_shift(i))
+    a = tmp
+    i += 1
+  end
+  state[0] = state[0] + a
+  state[1] = state[1] + b
+  state[2] = state[2] + c
+  state[3] = state[3] + d
+end
+
+# Computes the 16-byte DXBC MD5 digest over container bytes [20..total_size].
+@[nogc]
+def dxbc_compute_hash(payload: Ptr[U8]?, payload_len: Usize, out_hash: Ptr[U8]) -> Void
+  state = StaticArray[U32, 4].zero()
+  state[0] = 0x67452301
+  state[1] = 0xefcdab89
+  state[2] = 0x98badcfe
+  state[3] = 0x10325476
+
+  total_len: U32 = payload_len.to_u32
+  bit_len: U32 = total_len << 3
+  dxbc_tail_word: U32 = (total_len >> 2) | 1
+
+  off: Usize = 0
+  if payload != nil
+    p: Ptr[U8] = payload
+    while off + 64 <= payload_len
+      md5_compress(state.as_slice.ptr, p.offset(off.to_i64))
+      off += 64
+    end
+  end
+
+  rem: Usize = payload_len - off
+  block = StaticArray[U8, 64].zero()
+  bp = block.as_slice.ptr
+  if payload != nil and rem > 0
+    p2: Ptr[U8] = payload
+    k: Usize = 0
+    while k < rem
+      bp[k] = p2[off + k]
+      k += 1
+    end
+  end
+
+  if rem >= 56
+    bp[rem] = 0x80
+    md5_compress(state.as_slice.ptr, bp)
+    zi: Usize = 0
+    while zi < 64
+      bp[zi] = 0
+      zi += 1
+    end
+    write_u32_le(bp, 0, bit_len)
+    write_u32_le(bp, 60, dxbc_tail_word)
+    md5_compress(state.as_slice.ptr, bp)
+  else
+    bp[rem] = 0x80
+    write_u32_le(bp, 56, bit_len)
+    write_u32_le(bp, 60, dxbc_tail_word)
+    md5_compress(state.as_slice.ptr, bp)
+  end
+
+  oi: Usize = 0
+  while oi < 4
+    write_u32_le(out_hash, oi * 4, state[oi])
+    oi += 1
+  end
+end
+
+@[nogc]
+def dxbc_verify_hash(container: Ptr[U8]?, container_len: Usize) -> Bool
+  if container == nil or container_len < 32
+    return false
+  end
+  c: Ptr[U8] = container
+  if read_u32_le(c, 0) != fourcc_dxbc
+    return false
+  end
+  expected = StaticArray[U8, 16].zero()
+  dxbc_compute_hash(c.offset(20), container_len - 20, expected.as_slice.ptr)
+  i: Usize = 0
+  while i < 16
+    if c[4 + i] != expected[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def dxbc_parse_shader_target(target: Ptr[U8]?, target_len: Usize) -> HDxbcTarget
+  stage: U16 = 1
+  major: U8 = 5
+  minor: U8 = 0
+  if target != nil and target_len >= 2
+    t: Ptr[U8] = target
+    if t[0] == 112 and t[1] == 115
+      stage = 0
+    elsif t[0] == 118 and t[1] == 115
+      stage = 1
+    elsif t[0] == 103 and t[1] == 115
+      stage = 2
+    elsif t[0] == 104 and t[1] == 115
+      stage = 3
+    elsif t[0] == 100 and t[1] == 115
+      stage = 4
+    elsif t[0] == 99 and t[1] == 115
+      stage = 5
+    end
+    i: Usize = 0
+    while i < target_len
+      ch: U8 = t[i]
+      if ch >= 49 and ch <= 54
+        major = ch - 48
+        if i + 2 < target_len and t[i + 1] == 95 and t[i + 2] >= 48 and t[i + 2] <= 57
+          minor = t[i + 2] - 48
+        end
+        break
+      end
+      i += 1
+    end
+  end
+  HDxbcTarget.new(stage, major, minor)
+end
+
+@[nogc]
+def is_ident_start(c: U8) -> Bool
+  (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+end
+
+@[nogc]
+def is_ident_char(c: U8) -> Bool
+  is_ident_start(c) or (c >= 48 and c <= 57)
+end
+
+@[nogc]
+def cstr_len_raw(p: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while i < 4096 and p[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def bytes_eql_raw(a: Ptr[U8], alen: Usize, b: Ptr[U8], blen: Usize) -> Bool
+  if alen != blen
+    return false
+  end
+  i: Usize = 0
+  while i < alen
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def starts_with_lit(p: Ptr[U8], start: Usize, stop: Usize, lit: String) -> Bool
+  if stop - start < lit.len
+    return false
+  end
+  i: Usize = 0
+  while i < lit.len
+    if p[start + i] != lit[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def set_macro(macros: Ptr[HMacroEntry], name: Ptr[U8], name_len: Usize, val: Ptr[U8], val_len: Usize) -> Void
+  i: Usize = 0
+  while i < 32
+    if macros[i].active and bytes_eql_raw(macros[i].name.as_slice.ptr, macros[i].name_len, name, name_len)
+      vl: Usize = val_len
+      if vl > 128
+        vl = 128
+      end
+      k: Usize = 0
+      while k < vl
+        macros[i].val[k] = val[k]
+        k += 1
+      end
+      macros[i].val_len = vl
+      return
+    end
+    i += 1
+  end
+  i = 0
+  while i < 32
+    if !macros[i].active
+      nl: Usize = name_len
+      if nl > 64
+        nl = 64
+      end
+      vl2: Usize = val_len
+      if vl2 > 128
+        vl2 = 128
+      end
+      k: Usize = 0
+      while k < nl
+        macros[i].name[k] = name[k]
+        k += 1
+      end
+      k = 0
+      while k < vl2
+        macros[i].val[k] = val[k]
+        k += 1
+      end
+      macros[i].name_len = nl
+      macros[i].val_len = vl2
+      macros[i].active = true
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def unset_macro(macros: Ptr[HMacroEntry], name: Ptr[U8], name_len: Usize) -> Void
+  i: Usize = 0
+  while i < 32
+    if macros[i].active and bytes_eql_raw(macros[i].name.as_slice.ptr, macros[i].name_len, name, name_len)
+      macros[i].active = false
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def find_macro_idx(macros: Ptr[HMacroEntry], name: Ptr[U8], name_len: Usize) -> I64
+  i: Usize = 0
+  while i < 32
+    if macros[i].active and bytes_eql_raw(macros[i].name.as_slice.ptr, macros[i].name_len, name, name_len)
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def dxbc_preprocess_hlsl(
+  src: Ptr[U8]?,
+  src_len: Usize,
+  caller_macros: Ptr[HD3DShaderMacro]?,
+  out_buf: Ptr[U8]?,
+  out_cap: Usize
+) -> Usize
+  if src == nil or out_buf == nil or out_cap == 0
+    return 0
+  end
+  s: Ptr[U8] = src
+  ob: Ptr[U8] = out_buf
+
+  macros = StaticArray[HMacroEntry, 32].zero()
+  mptr = macros.as_slice.ptr
+  def_name = "__VODKA_HLSL__"
+  def_one = "1"
+  set_macro(mptr, def_name.cstr, def_name.len, def_one.cstr, 1)
+
+  if caller_macros != nil
+    cm: Ptr[HD3DShaderMacro] = caller_macros
+    idx: Usize = 0
+    while idx < 28
+      np = cm[idx].name
+      if np == nil
+        break
+      end
+      n_len = cstr_len_raw(np)
+      dp = cm[idx].definition
+      if dp != nil
+        set_macro(mptr, np, n_len, dp, cstr_len_raw(dp))
+      else
+        set_macro(mptr, np, n_len, def_one.cstr, 1)
+      end
+      idx += 1
+    end
+  end
+
+  # Pass 1: Strip // and /* */ comments into stack buffer
+  stripped = StaticArray[U8, 16384].zero()
+  sp = stripped.as_slice.ptr
+  s_len: Usize = 0
+  i: Usize = 0
+  while i < src_len and s_len < 16384
+    if i + 1 < src_len and s[i] == 47 and s[i + 1] == 47
+      i += 2
+      while i < src_len and s[i] != 10
+        i += 1
+      end
+    elsif i + 1 < src_len and s[i] == 47 and s[i + 1] == 42
+      i += 2
+      while i + 1 < src_len and !(s[i] == 42 and s[i + 1] == 47)
+        i += 1
+      end
+      if i + 1 < src_len
+        i += 2
+      end
+    else
+      sp[s_len] = s[i]
+      s_len += 1
+      i += 1
+    end
+  end
+
+  # Pass 2: Process directives and expand identifier macros
+  out_len: Usize = 0
+  cond_stack = StaticArray[Bool, 16].zero()
+  ci0: Usize = 0
+  while ci0 < 16
+    cond_stack[ci0] = true
+    ci0 += 1
+  end
+  cond_depth: Usize = 0
+
+  line_start: Usize = 0
+  while line_start < s_len
+    line_end: Usize = line_start
+    while line_end < s_len and sp[line_end] != 10
+      line_end += 1
+    end
+    raw_start: Usize = line_start
+    raw_end: Usize = line_end
+    if line_end < s_len
+      line_start = line_end + 1
+    else
+      line_start = s_len
+    end
+
+    ts: Usize = raw_start
+    te: Usize = raw_end
+    while ts < te and (sp[ts] == 32 or sp[ts] == 9 or sp[ts] == 13)
+      ts += 1
+    end
+    while te > ts and (sp[te - 1] == 32 or sp[te - 1] == 9 or sp[te - 1] == 13)
+      te -= 1
+    end
+
+    active = true
+    di: Usize = 0
+    while di < cond_depth
+      if !cond_stack[di]
+        active = false
+        break
+      end
+      di += 1
+    end
+
+    if ts < te and sp[ts] == 35
+      ds: Usize = ts + 1
+      while ds < te and (sp[ds] == 32 or sp[ds] == 9)
+        ds += 1
+      end
+      if starts_with_lit(sp, ds, te, "ifdef")
+        ss: Usize = ds + 5
+        se: Usize = te
+        while ss < se and (sp[ss] == 32 or sp[ss] == 9)
+          ss += 1
+        end
+        while se > ss and (sp[se - 1] == 32 or sp[se - 1] == 9)
+          se -= 1
+        end
+        if cond_depth < 16
+          cond_stack[cond_depth] = active and (find_macro_idx(mptr, sp.offset(ss.to_i64), se - ss) >= 0)
+          cond_depth += 1
+        end
+      elsif starts_with_lit(sp, ds, te, "ifndef")
+        ss: Usize = ds + 6
+        se: Usize = te
+        while ss < se and (sp[ss] == 32 or sp[ss] == 9)
+          ss += 1
+        end
+        while se > ss and (sp[se - 1] == 32 or sp[se - 1] == 9)
+          se -= 1
+        end
+        if cond_depth < 16
+          cond_stack[cond_depth] = active and (find_macro_idx(mptr, sp.offset(ss.to_i64), se - ss) < 0)
+          cond_depth += 1
+        end
+      elsif starts_with_lit(sp, ds, te, "else")
+        if cond_depth > 0
+          parent_active = true
+          pd: Usize = 0
+          while pd + 1 < cond_depth
+            if !cond_stack[pd]
+              parent_active = false
+            end
+            pd += 1
+          end
+          cond_stack[cond_depth - 1] = parent_active and !cond_stack[cond_depth - 1]
+        end
+      elsif starts_with_lit(sp, ds, te, "endif")
+        if cond_depth > 0
+          cond_depth -= 1
+        end
+      elsif active and starts_with_lit(sp, ds, te, "define")
+        rs: Usize = ds + 6
+        while rs < te and (sp[rs] == 32 or sp[rs] == 9)
+          rs += 1
+        end
+        ne: Usize = rs
+        while ne < te and is_ident_char(sp[ne])
+          ne += 1
+        end
+        if ne > rs
+          vs: Usize = ne
+          ve: Usize = te
+          while vs < ve and (sp[vs] == 32 or sp[vs] == 9)
+            vs += 1
+          end
+          while ve > vs and (sp[ve - 1] == 32 or sp[ve - 1] == 9)
+            ve -= 1
+          end
+          set_macro(mptr, sp.offset(rs.to_i64), ne - rs, sp.offset(vs.to_i64), ve - vs)
+        end
+      elsif active and starts_with_lit(sp, ds, te, "undef")
+        ss: Usize = ds + 5
+        se: Usize = te
+        while ss < se and (sp[ss] == 32 or sp[ss] == 9)
+          ss += 1
+        end
+        while se > ss and (sp[se - 1] == 32 or sp[se - 1] == 9)
+          se -= 1
+        end
+        unset_macro(mptr, sp.offset(ss.to_i64), se - ss)
+      end
+      next
+    end
+
+    if !active
+      next
+    end
+
+    k: Usize = raw_start
+    while k < raw_end and out_len < out_cap
+      if is_ident_start(sp[k])
+        id_start: Usize = k
+        while k < raw_end and is_ident_char(sp[k])
+          k += 1
+        end
+        id_len: Usize = k - id_start
+        mi = find_macro_idx(mptr, sp.offset(id_start.to_i64), id_len)
+        if mi >= 0
+          idx_u = mi.to_usize
+          rlen: Usize = macros[idx_u].val_len
+          if rlen > out_cap - out_len
+            rlen = out_cap - out_len
+          end
+          ri: Usize = 0
+          while ri < rlen
+            ob[out_len + ri] = macros[idx_u].val[ri]
+            ri += 1
+          end
+          out_len += rlen
+        else
+          clen: Usize = id_len
+          if clen > out_cap - out_len
+            clen = out_cap - out_len
+          end
+          ci2: Usize = 0
+          while ci2 < clen
+            ob[out_len + ci2] = sp[id_start + ci2]
+            ci2 += 1
+          end
+          out_len += clen
+        end
+      else
+        ob[out_len] = sp[k]
+        out_len += 1
+        k += 1
+      end
+    end
+    if out_len < out_cap
+      ob[out_len] = 10
+      out_len += 1
+    end
+  end
+  out_len
+end
+
+@[nogc]
+def dxbc_build_sig_chunk(buf: Ptr[U8], cap: Usize, sem: Ptr[U8], sem_len: Usize, sys_val: U32, mask: U8) -> Usize
+  off: Usize = 0
+  append_u32(buf, cap, &off, 1)
+  append_u32(buf, cap, &off, 8)
+  append_u32(buf, cap, &off, 32)
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, sys_val)
+  append_u32(buf, cap, &off, 3)
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, mask.to_u32 | (mask.to_u32 << 8))
+  append_bytes(buf, cap, &off, sem, sem_len)
+  if off < cap
+    buf[off] = 0
+    off += 1
+  end
+  while (off & 3) != 0 and off < cap
+    buf[off] = 0xAB
+    off += 1
+  end
+  off
+end
+
+@[nogc]
+def dxbc_build_rdef_chunk(buf: Ptr[U8], cap: Usize, stage: U16, major: U8, minor: U8) -> Usize
+  off: Usize = 0
+  creator = "Vodka HLSL Compiler 1.0 (Grand Line)"
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, 0)
+  ver_word: U32 = (stage.to_u32 << 16) | (major.to_u32 << 8) | minor.to_u32
+  append_u32(buf, cap, &off, ver_word)
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, 28)
+  append_bytes(buf, cap, &off, creator.cstr, creator.len)
+  if off < cap
+    buf[off] = 0
+    off += 1
+  end
+  while (off & 3) != 0 and off < cap
+    buf[off] = 0xAB
+    off += 1
+  end
+  off
+end
+
+@[nogc]
+def dxbc_build_shader_code_chunk(buf: Ptr[U8], cap: Usize, stage: U16, major: U8, minor: U8) -> Usize
+  off: Usize = 0
+  ver_tok: U32 = (stage.to_u32 << 16) | (major.to_u32 << 4) | minor.to_u32
+  append_u32(buf, cap, &off, ver_tok)
+  append_u32(buf, cap, &off, 5)
+  dcl_tok: U32 = 0x02000068
+  ret_tok: U32 = 0x0100003E
+  append_u32(buf, cap, &off, dcl_tok)
+  append_u32(buf, cap, &off, 1)
+  append_u32(buf, cap, &off, ret_tok)
+  off
+end
+
+@[nogc]
+def dxbc_build_stat_chunk(buf: Ptr[U8], cap: Usize) -> Usize
+  off: Usize = 0
+  append_u32(buf, cap, &off, 2)
+  append_u32(buf, cap, &off, 1)
+  append_u32(buf, cap, &off, 0)
+  append_u32(buf, cap, &off, 1)
+  i: Usize = 0
+  while i < 25
+    append_u32(buf, cap, &off, 0)
+    i += 1
+  end
+  off
+end
+
+# Assembles a DXBC container with computed MD5 digest. Returns total byte size or 0 if out_buf too small.
+@[nogc]
+def dxbc_build_container(chunks: Ptr[HDxbcChunkRef]?, chunk_count: Usize, out_buf: Ptr[U8]?, out_cap: Usize) -> Usize
+  if out_buf == nil
+    return 0
+  end
+  header_size: Usize = 32 + chunk_count * 4
+  total_size: Usize = header_size
+  if chunks != nil
+    ch: Ptr[HDxbcChunkRef] = chunks
+    ci: Usize = 0
+    while ci < chunk_count
+      total_size += 8 + ch[ci].len
+      ci += 1
+    end
+  end
+  if total_size > out_cap
+    return 0
+  end
+
+  ob: Ptr[U8] = out_buf
+  off: Usize = 0
+  append_u32(ob, out_cap, &off, fourcc_dxbc)
+  zi: Usize = 4
+  while zi < 20
+    ob[zi] = 0
+    zi += 1
+  end
+  off = 20
+  append_u32(ob, out_cap, &off, 1)
+  append_u32(ob, out_cap, &off, total_size.to_u32)
+  append_u32(ob, out_cap, &off, chunk_count.to_u32)
+
+  chunk_pos: Usize = header_size
+  if chunks != nil
+    ch2: Ptr[HDxbcChunkRef] = chunks
+    ci2: Usize = 0
+    while ci2 < chunk_count
+      append_u32(ob, out_cap, &off, chunk_pos.to_u32)
+      chunk_pos += 8 + ch2[ci2].len
+      ci2 += 1
+    end
+    ci2 = 0
+    while ci2 < chunk_count
+      append_u32(ob, out_cap, &off, ch2[ci2].fourcc)
+      append_u32(ob, out_cap, &off, ch2[ci2].len.to_u32)
+      append_bytes(ob, out_cap, &off, ch2[ci2].data, ch2[ci2].len)
+      ci2 += 1
+    end
+  end
+
+  dxbc_compute_hash(ob.offset(20), total_size - 20, ob.offset(4))
+  total_size
+end
+
+@[nogc]
+def dxbc_parse_container(
+  bytes: Ptr[U8]?,
+  len: Usize,
+  out_chunks: Ptr[HDxbcChunkSpan],
+  out_count: Ptr[Usize],
+  out_total: Ptr[U32],
+  out_hash_valid: Ptr[Bool]
+) -> Bool
+  if bytes == nil or len < 32
+    return false
+  end
+  b: Ptr[U8] = bytes
+  if read_u32_le(b, 0) != fourcc_dxbc
+    return false
+  end
+  total_size: U32 = read_u32_le(b, 24)
+  count: U32 = read_u32_le(b, 28)
+  if total_size.to_usize > len or count > 16
+    return false
+  end
+  if 32 + count.to_usize * 4 > len
+    return false
+  end
+
+  out_total.* = total_size
+  out_hash_valid.* = dxbc_verify_hash(b, total_size.to_usize)
+
+  ci: Usize = 0
+  while ci < count.to_usize
+    ch_off: U32 = read_u32_le(b, 32 + ci * 4)
+    if ch_off.to_usize + 8 > total_size.to_usize
+      return false
+    end
+    tag: U32 = read_u32_le(b, ch_off.to_usize)
+    ch_len: U32 = read_u32_le(b, ch_off.to_usize + 4)
+    if ch_off.to_usize + 8 + ch_len.to_usize > total_size.to_usize
+      return false
+    end
+    out_chunks[ci] = HDxbcChunkSpan.new(tag, ch_off + 8, ch_len)
+    ci += 1
+  end
+  out_count.* = count.to_usize
+  true
+end

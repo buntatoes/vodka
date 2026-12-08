@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 wordpad.exe (H).
+# WordPad RTF/TXT Document Viewer supporting /p, --dump <file>,
+# {\rtf1 header detection with RTF control-word stripping to plain text,
+# and interactive GUI window presentation.
+
+import "win_rt"
+
+g_raw_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_plain_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka WordPad")
+  println_cstr("Usage: wordpad.exe [/p] [--dump <file>] [<file>]")
+end
+
+@[nogc]
+def is_alpha(ch: U8) -> Bool
+  (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122)
+end
+
+@[nogc]
+def is_digit(ch: U8) -> Bool
+  ch >= 48 and ch <= 57
+end
+
+@[nogc]
+def trim_start_ws(data: ByteView) -> ByteView
+  s: Usize = 0
+  while s < data.len
+    c = data.ptr[s]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      s += 1
+    else
+      break
+    end
+  end
+  bv_sub(data, s, data.len)
+end
+
+@[nogc]
+def trim_crlf(data: ByteView) -> ByteView
+  s: Usize = 0
+  while s < data.len and (data.ptr[s] == 13 or data.ptr[s] == 10)
+    s += 1
+  end
+  e = data.len
+  while e > s and (data.ptr[e - 1] == 13 or data.ptr[e - 1] == 10)
+    e -= 1
+  end
+  bv_sub(data, s, e)
+end
+
+@[nogc]
+def is_rtf_document(data: ByteView) -> Bool
+  trimmed = trim_start_ws(data)
+  starts_with_icase_cstr(trimmed, "{\\rtf1") or starts_with_icase_cstr(trimmed, "{\\rtf")
+end
+
+@[nogc]
+def hex_nibble(ch: U8) -> I32
+  if ch >= 48 and ch <= 57
+    return (ch - 48).to_i32
+  end
+  if ch >= 97 and ch <= 102
+    return (ch - 97 + 10).to_i32
+  end
+  if ch >= 65 and ch <= 70
+    return (ch - 65 + 10).to_i32
+  end
+  -1
+end
+
+@[nogc]
+def is_skip_destination(word: ByteView) -> Bool
+  eql_bv(word, bv_cstr("fonttbl")) \
+    or eql_bv(word, bv_cstr("colortbl")) \
+    or eql_bv(word, bv_cstr("stylesheet")) \
+    or eql_bv(word, bv_cstr("info")) \
+    or eql_bv(word, bv_cstr("pict")) \
+    or eql_bv(word, bv_cstr("header")) \
+    or eql_bv(word, bv_cstr("footer")) \
+    or eql_bv(word, bv_cstr("listtable")) \
+    or eql_bv(word, bv_cstr("listoverridetable")) \
+    or eql_bv(word, bv_cstr("generator"))
+end
+
+@[nogc]
+def strip_rtf_to_plain(src: ByteView, dst: Ptr[U8], dst_cap: Usize) -> ByteView
+  out: Usize = 0
+  i: Usize = 0
+  depth: Usize = 0
+  skip_depth: Usize = 0
+
+  while i < src.len and out < dst_cap
+    ch = src.ptr[i]
+    if ch == 123
+      depth += 1
+      i += 1
+      next
+    end
+    if ch == 125
+      if skip_depth != 0 and depth == skip_depth
+        skip_depth = 0
+      end
+      if depth > 0
+        depth -= 1
+      end
+      i += 1
+      next
+    end
+    if ch == 13 or ch == 10
+      i += 1
+      next
+    end
+    if ch == 92
+      i += 1
+      if i >= src.len
+        break
+      end
+      esc = src.ptr[i]
+      if esc == 92 or esc == 123 or esc == 125
+        if skip_depth == 0
+          dst[out] = esc
+          out += 1
+        end
+        i += 1
+        next
+      end
+      if esc == 42
+        if skip_depth == 0
+          skip_depth = depth
+        end
+        i += 1
+        next
+      end
+      if esc == 126
+        if skip_depth == 0
+          dst[out] = 32
+          out += 1
+        end
+        i += 1
+        next
+      end
+      if esc == 39 and i + 2 < src.len
+        hi = hex_nibble(src.ptr[i + 1])
+        lo = hex_nibble(src.ptr[i + 2])
+        if hi >= 0 and lo >= 0 and skip_depth == 0
+          b = ((hi << 4) | lo).to_u8
+          if b >= 0x20 and b <= 0x7E
+            dst[out] = b
+            out += 1
+          end
+        end
+        i += 3
+        next
+      end
+      if esc == 13 or esc == 10
+        if skip_depth == 0 and out + 1 < dst_cap
+          dst[out] = 13
+          dst[out + 1] = 10
+          out += 2
+        end
+        i += 1
+        next
+      end
+
+      word_start = i
+      while i < src.len and is_alpha(src.ptr[i])
+        i += 1
+      end
+      word = bv_sub(src, word_start, i)
+      if i < src.len and (src.ptr[i] == 45 or is_digit(src.ptr[i]))
+        if src.ptr[i] == 45
+          i += 1
+        end
+        while i < src.len and is_digit(src.ptr[i])
+          i += 1
+        end
+      end
+      if i < src.len and src.ptr[i] == 32
+        i += 1
+      end
+
+      if word.len == 0
+        if i < src.len
+          i += 1
+        end
+        next
+      end
+      if is_skip_destination(word)
+        if skip_depth == 0
+          skip_depth = depth
+        end
+        next
+      end
+      if skip_depth == 0
+        if eql_bv(word, bv_cstr("par")) or eql_bv(word, bv_cstr("line"))
+          if out + 1 < dst_cap
+            dst[out] = 13
+            dst[out + 1] = 10
+            out += 2
+          end
+        elsif eql_bv(word, bv_cstr("tab"))
+          dst[out] = 9
+          out += 1
+        end
+      end
+      next
+    end
+
+    if skip_depth == 0
+      dst[out] = ch
+      out += 1
+    end
+    i += 1
+  end
+
+  trim_crlf(ByteView.new(dst, out))
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  mode_print = false
+  mode_dump = false
+  has_file = false
+  file_path = bv_cstr("")
+
+  while true
+    arg = arg_iter_next(&it)
+    if arg == nil
+      break
+    end
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help") or eql_icase_cstr(arg, "-h")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/p") or eql_icase_cstr(arg, "/pt")
+      mode_print = true
+    elsif eql_icase_cstr(arg, "--dump")
+      mode_dump = true
+      p = arg_iter_next(&it)
+      if p != nil
+        file_path = p
+        has_file = true
+      end
+    elsif !has_file
+      file_path = arg
+      has_file = true
+    end
+  end
+
+  if has_file
+    n_read = read_file_into(file_path, &g_raw_buf[0], 65536)
+    if n_read < 0
+      eprint_cstr("wordpad: unable to open document: ")
+      eprintln_bv(file_path)
+      k32_exit_process(1)
+      return
+    end
+    raw = ByteView.new(&g_raw_buf[0], n_read.to_usize)
+    is_rtf = is_rtf_document(raw)
+    plain = raw
+    if is_rtf
+      plain = strip_rtf_to_plain(raw, &g_plain_buf[0], 65536)
+    end
+
+    if mode_dump
+      print_bv(plain)
+      if plain.len > 0 and plain.ptr[plain.len - 1] != 10
+        println_cstr("")
+      end
+      k32_exit_process(0)
+      return
+    end
+
+    if mode_print
+      print_cstr("WordPad Print Job: ")
+      println_bv(file_path)
+      println_cstr("----------------------------------------")
+      print_bv(plain)
+      if plain.len > 0 and plain.ptr[plain.len - 1] != 10
+        println_cstr("")
+      end
+      println_cstr("----------------------------------------")
+      k32_exit_process(0)
+      return
+    end
+
+    print_cstr("WordPad Document: ")
+    println_bv(file_path)
+    print_cstr("  Format    : ")
+    if is_rtf
+      println_cstr("Rich Text Format (RTF)")
+    else
+      println_cstr("Plain Text")
+    end
+    print_cstr("  Raw Size  : ")
+    print_u64(raw.len.to_u64)
+    println_cstr(" bytes")
+    print_cstr("  Text Size : ")
+    print_u64(plain.len.to_u64)
+    println_cstr(" bytes")
+    if plain.len > 0
+      println_cstr("  Preview   :")
+      preview_len = plain.len
+      if preview_len > 512
+        preview_len = 512
+      end
+      println_bv(bv_sub(plain, 0, preview_len))
+    end
+
+    title_buf = StaticArray[U8, 128].zero()
+    sfx = bv_cstr(" - WordPad")
+    title = bv_cstr("WordPad")
+    if file_path.len + sfx.len <= 128
+      i: Usize = 0
+      while i < file_path.len
+        title_buf[i] = file_path.ptr[i]
+        i += 1
+      end
+      j: Usize = 0
+      while j < sfx.len
+        title_buf[file_path.len + j] = sfx.ptr[j]
+        j += 1
+      end
+      title = ByteView.new(&title_buf[0], file_path.len + sfx.len)
+    end
+    _ = present_gui_window(title, 900, 660)
+    k32_exit_process(0)
+    return
+  end
+
+  if mode_dump
+    eprintln_cstr("wordpad: --dump requires a file path")
+    k32_exit_process(1)
+    return
+  end
+
+  println_cstr("WordPad: New Document")
+  _ = present_gui_window(bv_cstr("Document - WordPad"), 900, 660)
+  k32_exit_process(0)
+end

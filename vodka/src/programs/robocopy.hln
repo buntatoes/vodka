@@ -1,0 +1,345 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 robocopy.exe.
+# Directory copy & mirror engine supporting:
+#   robocopy <source> <dest> [files...] [/S] [/E] [/MIR] [/L] [/NFL] [/NDL] [/R:n] [/W:n]
+# Emits standard Robocopy summary table and standard exit codes (0 = no files copied, 1 = files copied).
+
+import "win_rt"
+
+struct CopyOpts
+  subdirs: Bool
+  empty_subdirs: Bool
+  mirror: Bool
+  list_only: Bool
+  no_file_list: Bool
+  no_dir_list: Bool
+  retries: U32
+  wait_sec: U32
+  filter: ByteView
+end
+
+struct CopyStats
+  dirs_total: U64
+  dirs_copied: U64
+  files_total: U64
+  files_copied: U64
+  files_skipped: U64
+  files_failed: U64
+  bytes_copied: U64
+end
+
+@[nogc]
+def join_path(buf: Ptr[U8], base: ByteView, child: ByteView) -> ByteView
+  blen = base.len
+  if blen > 200
+    blen = 200
+  end
+  i: Usize = 0
+  while i < blen
+    buf[i] = base.ptr[i]
+    i += 1
+  end
+  k = blen
+  if k > 0 and buf[k - 1] != 92 and buf[k - 1] != 47
+    buf[k] = 92
+    k += 1
+  end
+  clen = child.len
+  if clen > 259 - k
+    clen = 259 - k
+  end
+  j: Usize = 0
+  while j < clen
+    buf[k + j] = child.ptr[j]
+    j += 1
+  end
+  k += clen
+  buf[k] = 0
+  ByteView.new(buf, k)
+end
+
+@[nogc]
+def is_dot_entry(name: ByteView) -> Bool
+  if name.len == 1 and name.ptr[0] == 46
+    return true
+  end
+  if name.len == 2 and name.ptr[0] == 46 and name.ptr[1] == 46
+    return true
+  end
+  false
+end
+
+@[nogc]
+def find_data_name(fdata: Ptr[Win32FindDataA]) -> ByteView
+  nlen: Usize = 0
+  while nlen < 260 and fdata.c_file_name[nlen] != 0
+    nlen += 1
+  end
+  ByteView.new(&fdata.c_file_name[0], nlen)
+end
+
+@[nogc]
+def copy_one_file(src_z: Ptr[U8], dst_z: Ptr[U8], out_bytes: Ptr[U64]) -> Bool
+  rh = k32_create_file_a(src_z, c_generic_read(), 1, nil, c_open_existing(), 0, 0)
+  if rh == c_invalid_handle()
+    return false
+  end
+  wh = k32_create_file_a(dst_z, c_generic_write(), 0, nil, c_create_always(), 0, 0)
+  if wh == c_invalid_handle()
+    _ = k32_close_handle(rh)
+    return false
+  end
+
+  buf = StaticArray[U8, 2048].zero()
+  copied: U64 = 0
+  ok = true
+  while true
+    nr: U32 = 0
+    if k32_read_file(rh, &buf[0], 2048, &nr, nil) == 0 or nr == 0
+      break
+    end
+    nw: U32 = 0
+    if k32_write_file(wh, &buf[0], nr, &nw, nil) == 0
+      ok = false
+      break
+    end
+    copied = copied + nw.to_u64
+  end
+  _ = k32_close_handle(wh)
+  _ = k32_close_handle(rh)
+  if ok
+    out_bytes.* = copied
+  end
+  ok
+end
+
+@[nogc]
+def copy_dir_files(src_dir: ByteView, dst_dir: ByteView, opts: Ptr[CopyOpts], stats: Ptr[CopyStats]) -> Void
+  pat_buf = StaticArray[U8, 260].zero()
+  _ = join_path(&pat_buf[0], src_dir, opts.filter)
+
+  fdata = Win32FindDataA.zero()
+  fh = k32_find_first_file_a(&pat_buf[0], &fdata)
+  if fh == c_invalid_handle()
+    return
+  end
+
+  s_buf = StaticArray[U8, 260].zero()
+  d_buf = StaticArray[U8, 260].zero()
+  while true
+    fname = find_data_name(&fdata)
+    if (not is_dot_entry(fname)) and (fdata.dw_file_attributes & c_file_attr_dir()) == 0
+      stats.files_total = stats.files_total + 1
+      _ = join_path(&s_buf[0], src_dir, fname)
+      _ = join_path(&d_buf[0], dst_dir, fname)
+      if not opts.no_file_list
+        print_cstr("    New File        ")
+        print_bv(fname)
+        print_cstr("\r\n")
+      end
+      if not opts.list_only
+        b: U64 = 0
+        if copy_one_file(&s_buf[0], &d_buf[0], &b)
+          stats.files_copied = stats.files_copied + 1
+          stats.bytes_copied = stats.bytes_copied + b
+        else
+          stats.files_failed = stats.files_failed + 1
+        end
+      else
+        stats.files_skipped = stats.files_skipped + 1
+      end
+    end
+    if k32_find_next_file_a(fh, &fdata) == 0
+      break
+    end
+  end
+  _ = k32_find_close(fh)
+end
+
+@[nogc]
+def purge_mirror_dir(src_dir: ByteView, dst_dir: ByteView) -> Void
+  dpat = StaticArray[U8, 260].zero()
+  _ = join_path(&dpat[0], dst_dir, bv_cstr("*"))
+  dfd = Win32FindDataA.zero()
+  dh = k32_find_first_file_a(&dpat[0], &dfd)
+  if dh == c_invalid_handle()
+    return
+  end
+  check_s = StaticArray[U8, 260].zero()
+  del_d = StaticArray[U8, 260].zero()
+  while true
+    fname = find_data_name(&dfd)
+    if (dfd.dw_file_attributes & c_file_attr_dir()) == 0 and (not is_dot_entry(fname))
+      _ = join_path(&check_s[0], src_dir, fname)
+      probe = k32_create_file_a(&check_s[0], c_generic_read(), 1, nil, c_open_existing(), 0, 0)
+      if probe == c_invalid_handle()
+        _ = join_path(&del_d[0], dst_dir, fname)
+        _ = k32_delete_file_a(&del_d[0])
+      else
+        _ = k32_close_handle(probe)
+      end
+    end
+    if k32_find_next_file_a(dh, &dfd) == 0
+      break
+    end
+  end
+  _ = k32_find_close(dh)
+end
+
+@[nogc]
+def copy_dir(src_dir: ByteView, dst_dir: ByteView, opts: Ptr[CopyOpts], stats: Ptr[CopyStats], depth: U32) -> Void
+  if depth > 16
+    return
+  end
+  stats.dirs_total = stats.dirs_total + 1
+
+  zdst = StaticArray[U8, 260].zero()
+  _ = copy_z(&zdst[0], 260, dst_dir)
+  if not opts.list_only
+    if k32_create_directory_a(&zdst[0], nil) != 0
+      stats.dirs_copied = stats.dirs_copied + 1
+    end
+  end
+  if not opts.no_dir_list
+    print_cstr("  ")
+    print_bv(src_dir)
+    print_cstr("\r\n")
+  end
+
+  copy_dir_files(src_dir, dst_dir, opts, stats)
+
+  if opts.subdirs or opts.empty_subdirs or opts.mirror
+    all_buf = StaticArray[U8, 260].zero()
+    _ = join_path(&all_buf[0], src_dir, bv_cstr("*"))
+    subdata = Win32FindDataA.zero()
+    sh = k32_find_first_file_a(&all_buf[0], &subdata)
+    if sh != c_invalid_handle()
+      ns = StaticArray[U8, 260].zero()
+      nd = StaticArray[U8, 260].zero()
+      while true
+        dname = find_data_name(&subdata)
+        if (not is_dot_entry(dname)) and (subdata.dw_file_attributes & c_file_attr_dir()) != 0
+          sub_s = join_path(&ns[0], src_dir, dname)
+          sub_d = join_path(&nd[0], dst_dir, dname)
+          copy_dir(sub_s, sub_d, opts, stats, depth + 1)
+        end
+        if k32_find_next_file_a(sh, &subdata) == 0
+          break
+        end
+      end
+      _ = k32_find_close(sh)
+    end
+  end
+
+  if opts.mirror and (not opts.list_only)
+    purge_mirror_dir(src_dir, dst_dir)
+  end
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  has_src = false
+  src = bv_cstr("")
+  has_dst = false
+  dst = bv_cstr("")
+  opts = CopyOpts.new(false, false, false, false, false, false, 3, 1, bv_cstr("*"))
+
+  while true
+    tok_opt = arg_iter_next(&it)
+    if tok_opt == nil
+      break
+    end
+    tok = tok_opt
+    if eql_icase_cstr(tok, "/S")
+      opts.subdirs = true
+    elsif eql_icase_cstr(tok, "/E")
+      opts.subdirs = true
+      opts.empty_subdirs = true
+    elsif eql_icase_cstr(tok, "/MIR")
+      opts.subdirs = true
+      opts.empty_subdirs = true
+      opts.mirror = true
+    elsif eql_icase_cstr(tok, "/L")
+      opts.list_only = true
+    elsif eql_icase_cstr(tok, "/NFL")
+      opts.no_file_list = true
+    elsif eql_icase_cstr(tok, "/NDL")
+      opts.no_dir_list = true
+    elsif starts_with_icase_cstr(tok, "/R:")
+      opts.retries = 1
+    elsif starts_with_icase_cstr(tok, "/W:")
+      opts.wait_sec = 0
+    elsif tok.len > 0 and tok.ptr[0] == 47
+      next
+    elsif not has_src
+      has_src = true
+      src = tok
+    elsif not has_dst
+      has_dst = true
+      dst = tok
+    else
+      opts.filter = tok
+    end
+  end
+
+  if not has_src
+    print_cstr("Usage: ROBOCOPY source destination [file] [/S] [/E] [/MIR] [/L] [/NFL] [/NDL] [/R:n] [/W:n]\r\n")
+    k32_exit_process(0)
+    return
+  end
+  if not has_dst
+    print_cstr("ROBOCOPY: missing destination directory.\r\n")
+    k32_exit_process(16)
+    return
+  end
+
+  print_cstr("\r\n-------------------------------------------------------------------------------\r\n")
+  print_cstr("   ROBOCOPY     ::     Vodka Robust File Copy for Windows\r\n")
+  print_cstr("-------------------------------------------------------------------------------\r\n")
+  print_cstr("   Source : ")
+  print_bv(src)
+  print_cstr("\r\n     Dest : ")
+  print_bv(dst)
+  print_cstr("\r\n    Files : ")
+  print_bv(opts.filter)
+  print_cstr("\r\n-------------------------------------------------------------------------------\r\n")
+
+  stats = CopyStats.zero()
+  copy_dir(src, dst, &opts, &stats, 0)
+
+  print_cstr("-------------------------------------------------------------------------------\r\n")
+  print_cstr("               Total    Copied   Skipped    Failed\r\n")
+  print_cstr("    Dirs : ")
+  print_u64(stats.dirs_total)
+  print_cstr("         ")
+  print_u64(stats.dirs_copied)
+  print_cstr("         0         0\r\n")
+  print_cstr("   Files : ")
+  print_u64(stats.files_total)
+  print_cstr("         ")
+  print_u64(stats.files_copied)
+  print_cstr("         ")
+  print_u64(stats.files_skipped)
+  print_cstr("         ")
+  print_u64(stats.files_failed)
+  print_cstr("\r\n   Bytes : ")
+  print_u64(stats.bytes_copied)
+  print_cstr("         ")
+  print_u64(stats.bytes_copied)
+  print_cstr("         0         0\r\n")
+
+  if stats.files_failed > 0
+    k32_exit_process(8)
+    return
+  end
+  if stats.files_copied > 0
+    k32_exit_process(1)
+    return
+  end
+  k32_exit_process(0)
+end

@@ -1,0 +1,648 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 msiexec.exe (standalone freestanding H).
+# Windows Installer CLI supporting /i, /x, /a, /j, /f, /p, /q[n|b|r|f],
+# /l*v <log>, /norestart, PROP=VAL properties, OLE Compound File header
+# validation, install logging, and Uninstall registry updates.
+
+import "win_rt"
+
+const act_none: U32 = 0
+const act_install: U32 = 1
+const act_uninstall: U32 = 2
+const act_admin: U32 = 3
+const act_advertise: U32 = 4
+const act_repair: U32 = 5
+const act_patch: U32 = 6
+
+const cfb_ok: U32 = 0
+const cfb_open_failed: U32 = 1
+const cfb_invalid: U32 = 2
+
+struct Prop
+  name: ByteView
+  val: ByteView
+end
+
+struct CfbResult
+  status: U32
+  major_ver: U16
+  minor_ver: U16
+  sector_size: U32
+  bytes_read: Usize
+end
+
+g_hdr_buf: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+g_log_buf: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+g_log_len: Usize = 0
+
+@[nogc]
+def uninstall_root() -> ByteView
+  bv_cstr("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
+end
+
+@[nogc]
+def log_append(s: ByteView) -> Void
+  avail = 16384 - g_log_len
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    g_log_buf[g_log_len + i] = s.ptr[i]
+    i += 1
+  end
+  g_log_len = g_log_len + n
+end
+
+@[nogc]
+def log_append_cstr(s: Ptr[U8]) -> Void
+  log_append(bv_cstr(s))
+end
+
+@[nogc]
+def log_line(s: ByteView) -> Void
+  log_append_cstr("MSI (s) : ")
+  log_append(s)
+  log_append_cstr("\r\n")
+end
+
+@[nogc]
+def log_line_cstr(s: Ptr[U8]) -> Void
+  log_line(bv_cstr(s))
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and pos.* < cap
+    dst[pos.*] = s.ptr[i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def append_cstr(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: Ptr[U8]) -> Void
+  append_bv(dst, cap, pos, bv_cstr(s))
+end
+
+@[nogc]
+def append_u64(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64) -> Void
+  if val == 0
+    if pos.* < cap
+      dst[pos.*] = 48
+      pos.* = pos.* + 1
+    end
+    return
+  end
+  tmp = StaticArray[U8, 32].zero()
+  p: Usize = 32
+  v = val
+  while v > 0
+    p -= 1
+    tmp[p] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  append_bv(dst, cap, pos, ByteView.new(&tmp[p], 32 - p))
+end
+
+@[nogc]
+def append_hex_upper(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64, digits: Usize) -> Void
+  i: Usize = 0
+  while i < digits and pos.* < cap
+    shift = ((digits - 1 - i) * 4).to_u64
+    d = ((val >> shift) & 0xF).to_u8
+    if d < 10
+      dst[pos.*] = 48 + d
+    else
+      dst[pos.*] = 55 + d
+    end
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def read_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def reg_set_dword(root: Usize, subkey: ByteView, name: ByteView, value: U32) -> Bool
+  adv = k32_load_library_a("advapi32.dll")
+  if adv == 0
+    return false
+  end
+  p_create = k32_get_proc_address(adv, "RegCreateKeyExA")
+  p_set = k32_get_proc_address(adv, "RegSetValueExA")
+  p_close = k32_get_proc_address(adv, "RegCloseKey")
+  if p_create == nil or p_set == nil or p_close == nil
+    return false
+  end
+  reg_create = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, Ptr[U8]?, U32, U32, Ptr[U8]?, Ptr[Usize], Ptr[U32]?) -> I32](p_create)
+  reg_set = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8]?, U32, U32, Ptr[U8], U32) -> I32](p_set)
+  reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+
+  sk_buf = StaticArray[U8, 512].zero()
+  nm_buf = StaticArray[U8, 256].zero()
+  hkey: Usize = 0
+  if reg_create(root, copy_z(&sk_buf[0], 512, subkey), 0, nil, 0, c_key_all_access(), nil, &hkey, nil) != 0
+    return false
+  end
+  raw = StaticArray[U8, 4].zero()
+  write_u32_le(&raw[0], 0, value)
+  ok = reg_set(hkey, copy_z(&nm_buf[0], 256, name), 0, c_reg_dword(), &raw[0], 4) == 0
+  _ = reg_close(hkey)
+  ok
+end
+
+@[nogc]
+def reg_delete_subkey(root: Usize, parent: ByteView, child: ByteView) -> Bool
+  adv = k32_load_library_a("advapi32.dll")
+  if adv == 0
+    return false
+  end
+  p_open = k32_get_proc_address(adv, "RegOpenKeyExA")
+  p_del = k32_get_proc_address(adv, "RegDeleteKeyA")
+  p_close = k32_get_proc_address(adv, "RegCloseKey")
+  if p_open == nil or p_del == nil or p_close == nil
+    return false
+  end
+  reg_open = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, U32, Ptr[Usize]) -> I32](p_open)
+  reg_del = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8]) -> I32](p_del)
+  reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+
+  p_buf = StaticArray[U8, 512].zero()
+  c_buf = StaticArray[U8, 256].zero()
+  hkey: Usize = 0
+  if reg_open(root, copy_z(&p_buf[0], 512, parent), 0, c_key_all_access(), &hkey) != 0
+    return false
+  end
+  ok = reg_del(hkey, copy_z(&c_buf[0], 256, child)) == 0
+  _ = reg_close(hkey)
+  ok
+end
+
+@[nogc]
+def is_guid_like(s: ByteView) -> Bool
+  s.len >= 32 and s.ptr[0] == 123 and s.ptr[s.len - 1] == 125
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  start: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    ch = path.ptr[i]
+    if ch == 92 or ch == 47
+      start = i + 1
+    end
+    i += 1
+  end
+  bv_sub(path, start, path.len)
+end
+
+@[nogc]
+def strip_ext(name: ByteView) -> ByteView
+  i = name.len
+  while i > 0
+    i -= 1
+    if name.ptr[i] == 46
+      return bv_sub(name, 0, i)
+    end
+  end
+  name
+end
+
+@[nogc]
+def derive_product_guid(seed: ByteView, out: Ptr[U8]) -> ByteView
+  h_a: U64 = 0xcbf29ce484222325
+  h_b: U64 = 0x9e3779b97f4a7c15
+  i: Usize = 0
+  while i < seed.len
+    lc = ascii_lower(seed.ptr[i]).to_u64
+    h_a = (h_a ^ lc) * 0x100000001b3
+    h_b = (h_b ^ (lc << 8)) * 0xbf58476d1ce4e5b9
+    i += 1
+  end
+  p0 = (h_a >> 32) & 0xFFFFFFFF
+  p1 = (h_a >> 16) & 0xFFFF
+  p2 = (h_a & 0x0FFF) | 0x4000
+  p3 = ((h_b >> 48) & 0x3FFF) | 0x8000
+  p4 = h_b & 0xFFFFFFFFFFFF
+
+  pos: Usize = 0
+  append_cstr(out, 38, &pos, "{")
+  append_hex_upper(out, 38, &pos, p0, 8)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p1, 4)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p2, 4)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p3, 4)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p4, 12)
+  append_cstr(out, 38, &pos, "}")
+  ByteView.new(out, pos)
+end
+
+@[nogc]
+def has_cfb_magic(p: Ptr[U8]) -> Bool
+  p[0] == 0xD0 and p[1] == 0xCF and p[2] == 0x11 and p[3] == 0xE0 and \
+  p[4] == 0xA1 and p[5] == 0xB1 and p[6] == 0x1A and p[7] == 0xE1
+end
+
+@[nogc]
+def validate_msi_file(path: ByteView) -> CfbResult
+  res = CfbResult.zero()
+  n_read = read_file_into(path, &g_hdr_buf[0], 4096)
+  if n_read < 0
+    res.status = cfb_open_failed
+    return res
+  end
+  data_len = n_read.to_usize
+  if data_len < 64 or not has_cfb_magic(&g_hdr_buf[0])
+    res.status = cfb_invalid
+    return res
+  end
+  minor_ver = read_u16_le(&g_hdr_buf[0], 24)
+  major_ver = read_u16_le(&g_hdr_buf[0], 26)
+  byte_order = read_u16_le(&g_hdr_buf[0], 28)
+  if byte_order != 0xFFFE
+    res.status = cfb_invalid
+    return res
+  end
+  sector_shift = read_u16_le(&g_hdr_buf[0], 30)
+  if sector_shift < 7 or sector_shift > 16
+    res.status = cfb_invalid
+    return res
+  end
+  res.status = cfb_ok
+  res.major_ver = major_ver
+  res.minor_ver = minor_ver
+  res.sector_size = 1.to_u32 << sector_shift.to_u32
+  res.bytes_read = data_len
+  res
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("Windows Installer V 5.0.19041.1")
+  println_cstr("")
+  println_cstr("Usage: msiexec <action> [options] [PROPERTY=VALUE ...]")
+  println_cstr("")
+  println_cstr("Install Options:")
+  println_cstr("  /i <Package.msi>        Installs or configures a product")
+  println_cstr("  /a <Package.msi>        Administrative install")
+  println_cstr("  /j[u|m] <Package.msi>   Advertises a product")
+  println_cstr("  /x <Package|GUID>       Uninstalls the product")
+  println_cstr("  /f[p|o|e|d|c|a|u|m|s|v] <Package|GUID>  Repairs a product")
+  println_cstr("  /p <Patch.msp>          Applies a patch")
+  println_cstr("")
+  println_cstr("Display & Restart Options:")
+  println_cstr("  /q[n|b|r|f]             Sets user interface level (quiet/basic/reduced/full)")
+  println_cstr("  /norestart              Do not restart after installation")
+  println_cstr("  /forcerestart           Always restart after installation")
+  println_cstr("")
+  println_cstr("Logging Options:")
+  println_cstr("  /l[*|i|w|e|a|r|u|c|m|o|p|v|x|+|!] <LogFile>  Writes logging information")
+  println_cstr("")
+  println_cstr("Help:")
+  println_cstr("  /?                      Displays this help message")
+end
+
+@[nogc]
+def action_name(a: U32) -> Ptr[U8]
+  if a == act_install
+    return "INSTALL"
+  elsif a == act_uninstall
+    return "UNINSTALL"
+  elsif a == act_admin
+    return "ADMIN"
+  elsif a == act_advertise
+    return "ADVERTISE"
+  elsif a == act_repair
+    return "REPAIR"
+  elsif a == act_patch
+    return "PATCH"
+  end
+  "NONE"
+end
+
+@[nogc]
+def index_of_byte(s: ByteView, ch: U8) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if s.ptr[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  action: U32 = act_none
+  target: ByteView? = nil
+  log_path: ByteView? = nil
+  quiet = false
+  norestart = false
+  ui_level = bv_cstr("f")
+  props = StaticArray[Prop, 32].zero()
+  prop_count: Usize = 0
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "/h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif arg.len >= 2 and (arg.ptr[0] == 47 or arg.ptr[0] == 45)
+      flag = ascii_lower(arg.ptr[1])
+      if flag == 105
+        action = act_install
+        if arg.len > 2
+          target = bv_sub(arg, 2, arg.len)
+        else
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            target = nxt
+          end
+        end
+      elsif flag == 120
+        action = act_uninstall
+        if arg.len > 2
+          target = bv_sub(arg, 2, arg.len)
+        else
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            target = nxt
+          end
+        end
+      elsif flag == 97
+        action = act_admin
+        if arg.len > 2
+          target = bv_sub(arg, 2, arg.len)
+        else
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            target = nxt
+          end
+        end
+      elsif flag == 106
+        action = act_advertise
+        nxt = arg_iter_next(&it)
+        if nxt != nil
+          target = nxt
+        end
+      elsif flag == 102
+        action = act_repair
+        nxt = arg_iter_next(&it)
+        if nxt != nil
+          target = nxt
+        end
+      elsif flag == 112
+        action = act_patch
+        if arg.len > 2
+          target = bv_sub(arg, 2, arg.len)
+        else
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            target = nxt
+          end
+        end
+      elsif flag == 113
+        quiet = true
+        if arg.len > 2
+          ui_level = bv_sub(arg, 2, arg.len)
+        else
+          ui_level = bv_cstr("n")
+        end
+      elsif flag == 108
+        nxt = arg_iter_next(&it)
+        if nxt != nil
+          log_path = nxt
+        end
+      else
+        tail = bv_sub(arg, 1, arg.len)
+        if eql_icase_cstr(tail, "norestart")
+          norestart = true
+        elsif eql_icase_cstr(tail, "package")
+          action = act_install
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            target = nxt
+          end
+        elsif eql_icase_cstr(tail, "uninstall")
+          action = act_uninstall
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            target = nxt
+          end
+        elsif eql_icase_cstr(tail, "quiet") or eql_icase_cstr(tail, "passive")
+          quiet = true
+        end
+      end
+    else
+      eq_opt = index_of_byte(arg, 61)
+      if eq_opt != nil
+        eq_pos = eq_opt
+        if eq_pos > 0 and prop_count < 32
+          props[prop_count] = Prop.new(bv_sub(arg, 0, eq_pos), bv_sub(arg, eq_pos + 1, arg.len))
+          prop_count += 1
+        end
+      elsif target == nil
+        target = arg
+        if action == act_none
+          action = act_install
+        end
+      end
+    end
+  end
+
+  if action == act_none or target == nil
+    print_help()
+    k32_exit_process(0)
+    return
+  end
+
+  pkg = target
+  tmp_line = StaticArray[U8, 512].zero()
+  tp: Usize = 0
+
+  log_append_cstr("=== Verbose logging started (PID ")
+  tp = 0
+  append_u64(&tmp_line[0], 512, &tp, k32_get_current_process_id().to_u64)
+  log_append(ByteView.new(&tmp_line[0], tp))
+  log_append_cstr(") ===\r\n")
+
+  tp = 0
+  append_cstr(&tmp_line[0], 512, &tp, "Action=")
+  append_cstr(&tmp_line[0], 512, &tp, action_name(action))
+  append_cstr(&tmp_line[0], 512, &tp, " Target=")
+  append_bv(&tmp_line[0], 512, &tp, pkg)
+  append_cstr(&tmp_line[0], 512, &tp, " UILevel=")
+  append_bv(&tmp_line[0], 512, &tp, ui_level)
+  log_line(ByteView.new(&tmp_line[0], tp))
+
+  pi: Usize = 0
+  while pi < prop_count
+    tp = 0
+    append_cstr(&tmp_line[0], 512, &tp, "PROPERTY CHANGE: Adding ")
+    append_bv(&tmp_line[0], 512, &tp, props[pi].name)
+    append_cstr(&tmp_line[0], 512, &tp, " property. Its value is '")
+    append_bv(&tmp_line[0], 512, &tp, props[pi].val)
+    append_cstr(&tmp_line[0], 512, &tp, "'.")
+    log_line(ByteView.new(&tmp_line[0], tp))
+    pi += 1
+  end
+
+  target_is_guid = is_guid_like(pkg)
+  if not target_is_guid
+    vr = validate_msi_file(pkg)
+    if vr.status == cfb_open_failed
+      log_line_cstr("ERROR 1619: This installation package could not be opened.")
+      if log_path != nil
+        _ = write_file_from(log_path, ByteView.new(&g_log_buf[0], g_log_len))
+      end
+      if not quiet
+        eprint_cstr("msiexec: Failed to open installation package: ")
+        eprintln_bv(pkg)
+      end
+      k32_exit_process(1619)
+      return
+    elsif vr.status == cfb_invalid
+      log_line_cstr("ERROR 1620: Invalid OLE Compound File header (expected D0 CF 11 E0 A1 B1 1A E1).")
+      if log_path != nil
+        _ = write_file_from(log_path, ByteView.new(&g_log_buf[0], g_log_len))
+      end
+      if not quiet
+        eprint_cstr("msiexec: Invalid MSI package (bad OLE CFB header): ")
+        eprintln_bv(pkg)
+      end
+      k32_exit_process(1620)
+      return
+    else
+      tp = 0
+      append_cstr(&tmp_line[0], 512, &tp, "Validated OLE CFB v")
+      append_u64(&tmp_line[0], 512, &tp, vr.major_ver.to_u64)
+      append_cstr(&tmp_line[0], 512, &tp, ".")
+      append_u64(&tmp_line[0], 512, &tp, vr.minor_ver.to_u64)
+      append_cstr(&tmp_line[0], 512, &tp, " header (sector=")
+      append_u64(&tmp_line[0], 512, &tp, vr.sector_size.to_u64)
+      append_cstr(&tmp_line[0], 512, &tp, " bytes)")
+      log_line(ByteView.new(&tmp_line[0], tp))
+    end
+  end
+
+  guid_buf = StaticArray[U8, 38].zero()
+  product_guid = pkg
+  if not target_is_guid
+    product_guid = derive_product_guid(base_name(pkg), &guid_buf[0])
+  end
+
+  display_name = pkg
+  if not target_is_guid
+    display_name = strip_ext(base_name(pkg))
+  end
+  display_ver = bv_cstr("1.0.0")
+  publisher = bv_cstr("Windows Installer")
+  target_dir = bv_cstr("C:\\Program Files\\")
+
+  pi = 0
+  while pi < prop_count
+    if eql_icase_cstr(props[pi].name, "PRODUCTNAME")
+      display_name = props[pi].val
+    elsif eql_icase_cstr(props[pi].name, "PRODUCTVERSION")
+      display_ver = props[pi].val
+    elsif eql_icase_cstr(props[pi].name, "MANUFACTURER")
+      publisher = props[pi].val
+    elsif eql_icase_cstr(props[pi].name, "TARGETDIR") or eql_icase_cstr(props[pi].name, "INSTALLDIR")
+      target_dir = props[pi].val
+    end
+    pi += 1
+  end
+
+  reg_subkey_buf = StaticArray[U8, 512].zero()
+  rp: Usize = 0
+  append_bv(&reg_subkey_buf[0], 512, &rp, uninstall_root())
+  append_cstr(&reg_subkey_buf[0], 512, &rp, "\\")
+  append_bv(&reg_subkey_buf[0], 512, &rp, product_guid)
+  reg_subkey = ByteView.new(&reg_subkey_buf[0], rp)
+
+  if action == act_uninstall
+    _ = reg_delete_value(c_hkey_lm(), reg_subkey, bv_cstr("DisplayName"))
+    _ = reg_delete_value(c_hkey_lm(), reg_subkey, bv_cstr("UninstallString"))
+    _ = reg_delete_subkey(c_hkey_lm(), uninstall_root(), product_guid)
+    log_line_cstr("Removed Uninstall registry registration.")
+    if not quiet
+      print_cstr("msiexec: Uninstalled ")
+      println_bv(product_guid)
+    end
+  else
+    uninst_cmd_buf = StaticArray[U8, 256].zero()
+    up: Usize = 0
+    append_cstr(&uninst_cmd_buf[0], 256, &up, "MsiExec.exe /X")
+    append_bv(&uninst_cmd_buf[0], 256, &up, product_guid)
+    uninst_cmd = ByteView.new(&uninst_cmd_buf[0], up)
+
+    _ = reg_set_string(c_hkey_lm(), reg_subkey, bv_cstr("DisplayName"), display_name)
+    _ = reg_set_string(c_hkey_lm(), reg_subkey, bv_cstr("DisplayVersion"), display_ver)
+    _ = reg_set_string(c_hkey_lm(), reg_subkey, bv_cstr("Publisher"), publisher)
+    _ = reg_set_string(c_hkey_lm(), reg_subkey, bv_cstr("InstallLocation"), target_dir)
+    _ = reg_set_string(c_hkey_lm(), reg_subkey, bv_cstr("InstallSource"), pkg)
+    _ = reg_set_string(c_hkey_lm(), reg_subkey, bv_cstr("UninstallString"), uninst_cmd)
+    _ = reg_set_dword(c_hkey_lm(), reg_subkey, bv_cstr("WindowsInstaller"), 1)
+
+    pi = 0
+    while pi < prop_count
+      _ = reg_set_string(c_hkey_lm(), reg_subkey, props[pi].name, props[pi].val)
+      pi += 1
+    end
+
+    log_line_cstr("Updated HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall.")
+    if not quiet
+      print_cstr("msiexec: ")
+      print_cstr(action_name(action))
+      print_cstr(" succeeded for ")
+      print_bv(display_name)
+      print_cstr(" ")
+      println_bv(product_guid)
+    end
+  end
+
+  if norestart
+    log_line_cstr("Reboot suppressed (/norestart).")
+  end
+  log_line_cstr("MainEngineThread is returning 0.")
+  log_append_cstr("=== Logging stopped ===\r\n")
+
+  if log_path != nil
+    if not write_file_from(log_path, ByteView.new(&g_log_buf[0], g_log_len)) and not quiet
+      eprint_cstr("msiexec: Warning: failed to write log file: ")
+      eprintln_bv(log_path)
+    end
+  end
+
+  k32_exit_process(0)
+end

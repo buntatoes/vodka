@@ -1,0 +1,1157 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka IDL Compiler (vodka-idl) -- Recursive-descent MIDL/IDL parser.
+# Untangles COM interface brackets so downstream headers do not have to.
+
+import "std/result" as result
+import "std/str" as str
+import "ast" as ast
+import "lexer" as lexer
+
+struct ParsedExpr
+  text: String
+  int_val: I64?
+end
+
+def is_preprocessor_token(k: TokenKind) -> Bool
+  match k
+  when .tk_pp_include, .tk_pp_define, .tk_pp_ifdef, .tk_pp_ifndef, .tk_pp_else, .tk_pp_endif, .tk_pp_pragma, .tk_pp_other
+    true
+  else
+    false
+  end
+end
+
+def is_calling_conv(word: String) -> Bool
+  word == "__stdcall" or word == "_stdcall" or word == "STDMETHODCALLTYPE" or word == "__cdecl" or word == "WINAPI" or word == "CALLBACK"
+end
+
+def parse_u16_dec(s: String) -> U16?
+  v = str.parse_u64(s)
+  if v == nil or v > 65535
+    return nil
+  end
+  v.to_u16
+end
+
+def clamp_nonneg_u16(v: I64) -> U16
+  if v <= 0
+    return 0
+  end
+  v.to_u16
+end
+
+def clamp_nonneg_u32(v: I64) -> U32
+  if v <= 0
+    return 0
+  end
+  v.to_u32
+end
+
+class Parser
+  tokens: Array[Token]
+  pos: Usize
+
+  def initialize(tokens: Array[Token])
+    @tokens = tokens
+    @pos = 0
+  end
+
+  def peek() -> Token
+    idx = @pos
+    while idx < @tokens.len and is_preprocessor_token(@tokens[idx].kind)
+      idx += 1
+    end
+    if idx >= @tokens.len
+      return @tokens[@tokens.len - 1]
+    end
+    @tokens[idx]
+  end
+
+  def peek_at(offset: Usize) -> Token
+    idx = @pos
+    seen: Usize = 0
+    while idx < @tokens.len
+      if is_preprocessor_token(@tokens[idx].kind)
+        idx += 1
+        next
+      end
+      if seen == offset
+        return @tokens[idx]
+      end
+      seen += 1
+      idx += 1
+    end
+    @tokens[@tokens.len - 1]
+  end
+
+  def advance() -> Token
+    while @pos < @tokens.len and is_preprocessor_token(@tokens[@pos].kind)
+      @pos += 1
+    end
+    if @pos >= @tokens.len
+      return @tokens[@tokens.len - 1]
+    end
+    tok = @tokens[@pos]
+    if tok.kind != TokenKind.tk_eof
+      @pos += 1
+    end
+    tok
+  end
+
+  def consume(kind: TokenKind) -> Bool
+    if self.peek().kind == kind
+      _ = self.advance()
+      return true
+    end
+    false
+  end
+
+  def expect(kind: TokenKind) -> Result[Token, String]
+    tok = self.peek()
+    if tok.kind != kind
+      return Result[Token, String].err("UnexpectedToken")
+    end
+    Result[Token, String].ok(self.advance())
+  end
+
+  def expect_ident_like() -> Result[Token, String]
+    tok = self.peek()
+    if tok.kind == TokenKind.tk_ident or tok.is_type_keyword() or tok.kind == TokenKind.tk_kw_default or tok.kind == TokenKind.tk_kw_module or tok.kind == TokenKind.tk_kw_properties or tok.kind == TokenKind.tk_kw_methods or tok.kind == TokenKind.tk_kw_interface or tok.kind == TokenKind.tk_kw_library
+      return Result[Token, String].ok(self.advance())
+    end
+    Result[Token, String].err("UnexpectedToken")
+  end
+
+  def parse_unit() -> Result[IdlUnit, String]
+    unit = IdlUnit.new()
+    while self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+      _ = self.parse_decl_into(unit.decls)?
+    end
+    Result[IdlUnit, String].ok(unit)
+  end
+
+  def parse_decl_into(dest: Array[Decl]) -> Result[Bool, String]
+    attrs = self.parse_attr_blocks()?
+    tok = self.peek()
+    match tok.kind
+    when .tk_kw_import
+      _ = self.advance()
+      while true
+        str_tok = self.expect(TokenKind.tk_string_lit)?
+        dest.push(Decl.import_stmt(str_tok.string_value()))
+        if !self.consume(TokenKind.tk_comma)
+          break
+        end
+      end
+      _ = self.expect(TokenKind.tk_semicolon)?
+    when .tk_kw_importlib
+      _ = self.advance()
+      _ = self.expect(TokenKind.tk_lparen)?
+      str_tok = self.expect(TokenKind.tk_string_lit)?
+      _ = self.expect(TokenKind.tk_rparen)?
+      _ = self.consume(TokenKind.tk_semicolon)
+      dest.push(Decl.importlib_stmt(str_tok.string_value()))
+    when .tk_kw_cpp_quote
+      _ = self.advance()
+      _ = self.expect(TokenKind.tk_lparen)?
+      str_tok = self.expect(TokenKind.tk_string_lit)?
+      _ = self.expect(TokenKind.tk_rparen)?
+      _ = self.consume(TokenKind.tk_semicolon)
+      dest.push(Decl.cpp_quote(str_tok.string_value()))
+    when .tk_kw_interface
+      iface = self.parse_interface(attrs, false)?
+      dest.push(Decl.interface_def(iface))
+    when .tk_kw_dispinterface
+      iface = self.parse_interface(attrs, true)?
+      dest.push(Decl.interface_def(iface))
+    when .tk_kw_coclass
+      cc = self.parse_coclass(attrs)?
+      dest.push(Decl.coclass_def(cc))
+    when .tk_kw_library
+      lib = self.parse_library(attrs)?
+      dest.push(Decl.library_def(lib))
+    when .tk_kw_module
+      mod = self.parse_module(attrs)?
+      dest.push(Decl.module_def(mod))
+    when .tk_kw_typedef
+      _ = self.parse_typedef_into(attrs, dest)?
+    when .tk_kw_struct
+      st = self.parse_struct(attrs, nil)?
+      _ = self.consume(TokenKind.tk_semicolon)
+      dest.push(Decl.struct_def(st))
+    when .tk_kw_enum
+      en = self.parse_enum(attrs, nil)?
+      _ = self.consume(TokenKind.tk_semicolon)
+      dest.push(Decl.enum_def(en))
+    when .tk_kw_union
+      un = self.parse_union(attrs, nil)?
+      _ = self.consume(TokenKind.tk_semicolon)
+      dest.push(Decl.union_def(un))
+    when .tk_kw_const
+      cd = self.parse_const(attrs)?
+      dest.push(Decl.const_def(cd))
+    else
+      return Result[Bool, String].err("UnexpectedToken")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_attr_blocks() -> Result[Array[Attr], String]
+    list = Array[Attr].new()
+    while self.consume(TokenKind.tk_lbracket)
+      while self.peek().kind != TokenKind.tk_rbracket and self.peek().kind != TokenKind.tk_eof
+        attr = self.parse_single_attr()?
+        list.push(attr)
+        if !self.consume(TokenKind.tk_comma)
+          break
+        end
+      end
+      _ = self.expect(TokenKind.tk_rbracket)?
+    end
+    Result[Array[Attr], String].ok(list)
+  end
+
+  def parse_balanced_paren_text() -> Result[String, String]
+    _ = self.expect(TokenKind.tk_lparen)?
+    buf = Array[U8].new()
+    depth: Usize = 1
+    prev_was_ident = false
+    while depth > 0 and self.peek().kind != TokenKind.tk_eof
+      tok = self.advance()
+      if tok.kind == TokenKind.tk_lparen
+        depth += 1
+        buf.push('(')
+        prev_was_ident = false
+        next
+      end
+      if tok.kind == TokenKind.tk_rparen
+        depth -= 1
+        if depth > 0
+          buf.push(')')
+        end
+        prev_was_ident = false
+        next
+      end
+      cur_ident = tok.kind == TokenKind.tk_ident or tok.is_type_keyword() or tok.kind == TokenKind.tk_int_lit
+      if prev_was_ident and cur_ident
+        buf.push(' ')
+      end
+      if tok.kind == TokenKind.tk_string_lit
+        buf.push('"')
+        ast.push_str(buf, tok.text)
+        buf.push('"')
+      else
+        ast.push_str(buf, tok.text)
+      end
+      prev_was_ident = cur_ident
+    end
+    if depth != 0
+      return Result[String, String].err("UnexpectedEof")
+    end
+    Result[String, String].ok(buf.as_slice.to_string)
+  end
+
+  def parse_single_attr() -> Result[Attr, String]
+    name_tok = self.expect_ident_like()?
+    name = name_tok.text
+
+    if name == "uuid"
+      _ = self.expect(TokenKind.tk_lparen)?
+      val_tok = self.advance()
+      _ = self.expect(TokenKind.tk_rparen)?
+      raw = val_tok.text
+      if val_tok.kind == TokenKind.tk_string_lit
+        raw = val_tok.string_value()
+      end
+      guid = ast.guid_parse(raw)?
+      return Result[Attr, String].ok(Attr.uuid(guid))
+    end
+
+    if name == "version"
+      _ = self.expect(TokenKind.tk_lparen)?
+      maj: U16 = 0
+      min: U16 = 0
+      vtok = self.advance()
+      if vtok.kind == TokenKind.tk_float_lit
+        dot_idx = str.index_of(vtok.text, ".")
+        if dot_idx != nil
+          maj_opt = parse_u16_dec(vtok.text.slice(0, dot_idx).to_string)
+          min_opt = parse_u16_dec(vtok.text.slice(dot_idx + 1, vtok.text.len).to_string)
+          if maj_opt == nil or min_opt == nil
+            return Result[Attr, String].err("InvalidVersion")
+          end
+          maj = maj_opt
+          min = min_opt
+        end
+      elsif vtok.kind == TokenKind.tk_int_lit
+        maj = clamp_nonneg_u16(vtok.int_val)
+        if self.consume(TokenKind.tk_dot)
+          mtok = self.expect(TokenKind.tk_int_lit)?
+          min = clamp_nonneg_u16(mtok.int_val)
+        end
+      else
+        return Result[Attr, String].err("InvalidVersion")
+      end
+      _ = self.expect(TokenKind.tk_rparen)?
+      return Result[Attr, String].ok(Attr.version(Version.new(maj, min)))
+    end
+
+    if name == "object"
+      return Result[Attr, String].ok(Attr.object)
+    elsif name == "local"
+      return Result[Attr, String].ok(Attr.local)
+    elsif name == "dual"
+      return Result[Attr, String].ok(Attr.dual)
+    elsif name == "oleautomation"
+      return Result[Attr, String].ok(Attr.oleautomation)
+    elsif name == "hidden"
+      return Result[Attr, String].ok(Attr.hidden)
+    elsif name == "restricted"
+      return Result[Attr, String].ok(Attr.restricted)
+    elsif name == "nonextensible"
+      return Result[Attr, String].ok(Attr.nonextensible)
+    elsif name == "control"
+      return Result[Attr, String].ok(Attr.control)
+    elsif name == "appobject"
+      return Result[Attr, String].ok(Attr.appobject)
+    elsif name == "licensed"
+      return Result[Attr, String].ok(Attr.licensed)
+    elsif name == "aggregatable"
+      return Result[Attr, String].ok(Attr.aggregatable)
+    elsif name == "noncreatable"
+      return Result[Attr, String].ok(Attr.noncreatable)
+    elsif name == "public"
+      return Result[Attr, String].ok(Attr.public_attr)
+    elsif name == "in"
+      return Result[Attr, String].ok(Attr.in_attr)
+    elsif name == "out"
+      return Result[Attr, String].ok(Attr.out_attr)
+    elsif name == "retval"
+      return Result[Attr, String].ok(Attr.retval)
+    elsif name == "optional"
+      return Result[Attr, String].ok(Attr.optional_attr)
+    elsif name == "default"
+      return Result[Attr, String].ok(Attr.default_attr)
+    elsif name == "source"
+      return Result[Attr, String].ok(Attr.source_attr)
+    elsif name == "unique"
+      return Result[Attr, String].ok(Attr.unique)
+    elsif name == "ref"
+      return Result[Attr, String].ok(Attr.ref)
+    elsif name == "ptr"
+      return Result[Attr, String].ok(Attr.ptr)
+    elsif name == "string"
+      return Result[Attr, String].ok(Attr.string_attr)
+    elsif name == "v1_enum"
+      return Result[Attr, String].ok(Attr.v1_enum)
+    elsif name == "propget"
+      return Result[Attr, String].ok(Attr.propget)
+    elsif name == "propput"
+      return Result[Attr, String].ok(Attr.propput)
+    elsif name == "propputref"
+      return Result[Attr, String].ok(Attr.propputref)
+    elsif name == "vararg"
+      return Result[Attr, String].ok(Attr.vararg)
+    end
+
+    if name == "pointer_default"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.pointer_default(txt))
+    elsif name == "size_is"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.size_is(txt))
+    elsif name == "length_is"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.length_is(txt))
+    elsif name == "max_is"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.max_is(txt))
+    elsif name == "iid_is"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.iid_is(txt))
+    elsif name == "switch_type"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.switch_type(txt))
+    elsif name == "switch_is"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.switch_is(txt))
+    elsif name == "defaultvalue"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.defaultvalue(txt))
+    elsif name == "call_as"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.call_as(txt))
+    elsif name == "helpstring"
+      _ = self.expect(TokenKind.tk_lparen)?
+      s = self.expect(TokenKind.tk_string_lit)?
+      _ = self.expect(TokenKind.tk_rparen)?
+      return Result[Attr, String].ok(Attr.helpstring(s.string_value()))
+    elsif name == "dllname"
+      _ = self.expect(TokenKind.tk_lparen)?
+      s = self.expect(TokenKind.tk_string_lit)?
+      _ = self.expect(TokenKind.tk_rparen)?
+      return Result[Attr, String].ok(Attr.dllname(s.string_value()))
+    elsif name == "entry"
+      txt = self.parse_balanced_paren_text()?
+      return Result[Attr, String].ok(Attr.entry(txt))
+    elsif name == "id"
+      _ = self.expect(TokenKind.tk_lparen)?
+      val = self.parse_signed_int_expr()?
+      _ = self.expect(TokenKind.tk_rparen)?
+      return Result[Attr, String].ok(Attr.id(val))
+    elsif name == "lcid"
+      if self.peek().kind == TokenKind.tk_lparen
+        _ = self.advance()
+        val = self.parse_signed_int_expr()?
+        _ = self.expect(TokenKind.tk_rparen)?
+        return Result[Attr, String].ok(Attr.lcid(clamp_nonneg_u32(val)))
+      end
+      return Result[Attr, String].ok(Attr.lcid(0))
+    elsif name == "helpcontext"
+      _ = self.expect(TokenKind.tk_lparen)?
+      val = self.parse_signed_int_expr()?
+      _ = self.expect(TokenKind.tk_rparen)?
+      return Result[Attr, String].ok(Attr.helpcontext(val))
+    elsif name == "custom"
+      _ = self.expect(TokenKind.tk_lparen)?
+      guid_tok = self.advance()
+      guid_text = guid_tok.text
+      if guid_tok.kind == TokenKind.tk_string_lit
+        guid_text = guid_tok.string_value()
+      end
+      _ = self.expect(TokenKind.tk_comma)?
+      val_buf = Array[U8].new()
+      while self.peek().kind != TokenKind.tk_rparen and self.peek().kind != TokenKind.tk_eof
+        vt = self.advance()
+        if vt.kind == TokenKind.tk_string_lit
+          ast.push_str(val_buf, vt.string_value())
+        else
+          ast.push_str(val_buf, vt.text)
+        end
+      end
+      _ = self.expect(TokenKind.tk_rparen)?
+      return Result[Attr, String].ok(Attr.custom(CustomAttr.new(guid_text, val_buf.as_slice.to_string)))
+    end
+
+    # Generic unknown attribute
+    arg: String? = nil
+    if self.peek().kind == TokenKind.tk_lparen
+      arg = self.parse_balanced_paren_text()?
+    end
+    Result[Attr, String].ok(Attr.raw(RawAttr.new(name, arg)))
+  end
+
+  def parse_signed_int_expr() -> Result[I64, String]
+    neg = false
+    if self.consume(TokenKind.tk_minus)
+      neg = true
+    else
+      _ = self.consume(TokenKind.tk_plus)
+    end
+    tok = self.advance()
+    if tok.kind == TokenKind.tk_int_lit or tok.kind == TokenKind.tk_char_lit
+      if neg
+        return Result[I64, String].ok(-tok.int_val)
+      end
+      return Result[I64, String].ok(tok.int_val)
+    end
+    # Known DISPID symbolic constants
+    if tok.kind == TokenKind.tk_ident
+      if tok.text == "DISPID_VALUE"
+        return Result[I64, String].ok(0)
+      elsif tok.text == "DISPID_NEWENUM"
+        return Result[I64, String].ok(-4)
+      elsif tok.text == "DISPID_EVALUATE"
+        return Result[I64, String].ok(-5)
+      elsif tok.text == "DISPID_UNKNOWN"
+        return Result[I64, String].ok(-1)
+      end
+      return Result[I64, String].ok(0)
+    end
+    Result[I64, String].err("UnexpectedToken")
+  end
+
+  def parse_type_ref() -> Result[TypeRef, String]
+    is_const = false
+    base_buf = Array[U8].new()
+
+    while true
+      t = self.peek()
+      if t.kind == TokenKind.tk_kw_const
+        is_const = true
+        _ = self.advance()
+        next
+      end
+      if t.kind == TokenKind.tk_kw_struct or t.kind == TokenKind.tk_kw_enum or t.kind == TokenKind.tk_kw_union
+        if base_buf.len > 0
+          base_buf.push(' ')
+        end
+        ast.push_str(base_buf, self.advance().text)
+        tag_tok = self.expect_ident_like()?
+        base_buf.push(' ')
+        ast.push_str(base_buf, tag_tok.text)
+        break
+      end
+      if t.kind == TokenKind.tk_kw_unsigned or t.kind == TokenKind.tk_kw_signed or t.kind == TokenKind.tk_kw_long or t.kind == TokenKind.tk_kw_short or t.kind == TokenKind.tk_kw_hyper or t.kind == TokenKind.tk_kw_small
+        if base_buf.len > 0
+          base_buf.push(' ')
+        end
+        ast.push_str(base_buf, self.advance().text)
+        next
+      end
+      if t.is_type_keyword()
+        if base_buf.len > 0
+          base_buf.push(' ')
+        end
+        ast.push_str(base_buf, self.advance().text)
+        # Handle SAFEARRAY(ElementType)
+        if t.kind == TokenKind.tk_kw_safearray and self.peek().kind == TokenKind.tk_lparen
+          inner = self.parse_balanced_paren_text()?
+          base_buf.push('(')
+          ast.push_str(base_buf, inner)
+          base_buf.push(')')
+        end
+        break
+      end
+      if t.kind == TokenKind.tk_ident
+        if base_buf.len == 0
+          ast.push_str(base_buf, self.advance().text)
+        end
+        break
+      end
+      break
+    end
+
+    if base_buf.len == 0
+      return Result[TypeRef, String].err("UnexpectedToken")
+    end
+
+    # Trailing const before pointers (e.g. wchar_t const *)
+    if self.consume(TokenKind.tk_kw_const)
+      is_const = true
+    end
+
+    ptr_depth: U8 = 0
+    while self.consume(TokenKind.tk_star)
+      if ptr_depth < 255
+        ptr_depth += 1
+      end
+      _ = self.consume(TokenKind.tk_kw_const)
+    end
+
+    Result[TypeRef, String].ok(TypeRef.new(base_buf.as_slice.to_string, is_const, ptr_depth, Array[String].new()))
+  end
+
+  def parse_array_dims() -> Result[Array[String], String]
+    dims = Array[String].new()
+    while self.consume(TokenKind.tk_lbracket)
+      expr_buf = Array[U8].new()
+      while self.peek().kind != TokenKind.tk_rbracket and self.peek().kind != TokenKind.tk_eof
+        tk = self.advance()
+        if expr_buf.len > 0
+          expr_buf.push(' ')
+        end
+        ast.push_str(expr_buf, tk.text)
+      end
+      _ = self.expect(TokenKind.tk_rbracket)?
+      dims.push(expr_buf.as_slice.to_string)
+    end
+    Result[Array[String], String].ok(dims)
+  end
+
+  def parse_interface(attrs: Array[Attr], is_disp: Bool) -> Result[InterfaceDef, String]
+    _ = self.advance()
+    name_tok = self.expect_ident_like()?
+    name = name_tok.text
+
+    # Forward declaration: interface IFoo;
+    if self.consume(TokenKind.tk_semicolon)
+      return Result[InterfaceDef, String].ok(InterfaceDef.new(attrs, name, nil, true, is_disp, Array[ParamDef].new(), Array[MethodDef].new(), Array[Decl].new()))
+    end
+
+    base: String? = nil
+    if self.consume(TokenKind.tk_colon)
+      base_tok = self.expect_ident_like()?
+      base = base_tok.text
+    end
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+
+    props = Array[ParamDef].new()
+    methods = Array[MethodDef].new()
+    decls = Array[Decl].new()
+
+    in_props = false
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+
+      if is_disp and self.peek().kind == TokenKind.tk_kw_properties and self.peek_at(1).kind == TokenKind.tk_colon
+        _ = self.advance()
+        _ = self.advance()
+        in_props = true
+        next
+      end
+      if is_disp and self.peek().kind == TokenKind.tk_kw_methods and self.peek_at(1).kind == TokenKind.tk_colon
+        _ = self.advance()
+        _ = self.advance()
+        in_props = false
+        next
+      end
+      # Dispinterface wrapping a dual interface: dispinterface D { interface IFoo; };
+      if is_disp and self.peek().kind == TokenKind.tk_kw_interface
+        _ = self.advance()
+        ref_tok = self.expect_ident_like()?
+        base = ref_tok.text
+        _ = self.expect(TokenKind.tk_semicolon)?
+        next
+      end
+
+      if self.peek().kind == TokenKind.tk_kw_cpp_quote or self.peek().kind == TokenKind.tk_kw_import
+        _ = self.parse_decl_into(decls)?
+        next
+      end
+
+      member_attrs = self.parse_attr_blocks()?
+      next_k = self.peek().kind
+      if next_k == TokenKind.tk_kw_typedef
+        _ = self.parse_typedef_into(member_attrs, decls)?
+        next
+      end
+      if next_k == TokenKind.tk_kw_struct
+        st = self.parse_struct(member_attrs, nil)?
+        _ = self.consume(TokenKind.tk_semicolon)
+        decls.push(Decl.struct_def(st))
+        next
+      end
+      if next_k == TokenKind.tk_kw_enum
+        en = self.parse_enum(member_attrs, nil)?
+        _ = self.consume(TokenKind.tk_semicolon)
+        decls.push(Decl.enum_def(en))
+        next
+      end
+      if next_k == TokenKind.tk_kw_union
+        un = self.parse_union(member_attrs, nil)?
+        _ = self.consume(TokenKind.tk_semicolon)
+        decls.push(Decl.union_def(un))
+        next
+      end
+      if next_k == TokenKind.tk_kw_const
+        cd = self.parse_const(member_attrs)?
+        decls.push(Decl.const_def(cd))
+        next
+      end
+
+      if in_props
+        ptype = self.parse_type_ref()?
+        pname_tok = self.expect_ident_like()?
+        ptype.array_dims = self.parse_array_dims()?
+        _ = self.expect(TokenKind.tk_semicolon)?
+        props.push(ParamDef.new(member_attrs, ptype, pname_tok.text))
+      else
+        m = self.parse_method(member_attrs)?
+        methods.push(m)
+      end
+    end
+
+    _ = self.expect(TokenKind.tk_rbrace)?
+    _ = self.consume(TokenKind.tk_semicolon)
+
+    Result[InterfaceDef, String].ok(InterfaceDef.new(attrs, name, base, false, is_disp, props, methods, decls))
+  end
+
+  def parse_method(attrs: Array[Attr]) -> Result[MethodDef, String]
+    ret_type = self.parse_type_ref()?
+
+    calling_conv: String? = nil
+    if self.peek().kind == TokenKind.tk_ident and is_calling_conv(self.peek().text)
+      calling_conv = self.advance().text
+    end
+
+    name_tok = self.expect_ident_like()?
+    name = name_tok.text
+
+    _ = self.expect(TokenKind.tk_lparen)?
+    params = Array[ParamDef].new()
+
+    # Handle (void) or ()
+    if self.peek().kind == TokenKind.tk_kw_void and self.peek_at(1).kind == TokenKind.tk_rparen
+      _ = self.advance()
+    else
+      anon_idx: Usize = 0
+      while self.peek().kind != TokenKind.tk_rparen and self.peek().kind != TokenKind.tk_eof
+        pattrs = self.parse_attr_blocks()?
+        ptype = self.parse_type_ref()?
+
+        pname = ""
+        pk = self.peek().kind
+        if pk != TokenKind.tk_comma and pk != TokenKind.tk_rparen and pk != TokenKind.tk_lbracket
+          ptok = self.expect_ident_like()?
+          pname = ptok.text
+        else
+          pname = "arg#{anon_idx}"
+        end
+        anon_idx += 1
+
+        ptype.array_dims = self.parse_array_dims()?
+        params.push(ParamDef.new(pattrs, ptype, pname))
+
+        if !self.consume(TokenKind.tk_comma)
+          break
+        end
+      end
+    end
+    _ = self.expect(TokenKind.tk_rparen)?
+    _ = self.expect(TokenKind.tk_semicolon)?
+
+    Result[MethodDef, String].ok(MethodDef.new(attrs, ret_type, calling_conv, name, params))
+  end
+
+  def parse_coclass(attrs: Array[Attr]) -> Result[CoclassDef, String]
+    _ = self.advance()
+    name_tok = self.expect_ident_like()?
+    name = name_tok.text
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+    ifaces = Array[CoclassInterface].new()
+
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+      iattrs = self.parse_attr_blocks()?
+      is_disp = false
+      if self.consume(TokenKind.tk_kw_dispinterface)
+        is_disp = true
+      else
+        _ = self.expect(TokenKind.tk_kw_interface)?
+      end
+      iname = self.expect_ident_like()?
+      _ = self.expect(TokenKind.tk_semicolon)?
+      ifaces.push(CoclassInterface.new(iattrs, is_disp, iname.text))
+    end
+    _ = self.expect(TokenKind.tk_rbrace)?
+    _ = self.consume(TokenKind.tk_semicolon)
+
+    Result[CoclassDef, String].ok(CoclassDef.new(attrs, name, ifaces))
+  end
+
+  def parse_library(attrs: Array[Attr]) -> Result[LibraryDef, String]
+    _ = self.advance()
+    name_tok = self.expect_ident_like()?
+    name = name_tok.text
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+    importlibs = Array[String].new()
+    decls = Array[Decl].new()
+
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+      if self.peek().kind == TokenKind.tk_kw_importlib
+        _ = self.advance()
+        _ = self.expect(TokenKind.tk_lparen)?
+        s = self.expect(TokenKind.tk_string_lit)?
+        _ = self.expect(TokenKind.tk_rparen)?
+        _ = self.consume(TokenKind.tk_semicolon)
+        importlibs.push(s.string_value())
+        next
+      end
+      _ = self.parse_decl_into(decls)?
+    end
+    _ = self.expect(TokenKind.tk_rbrace)?
+    _ = self.consume(TokenKind.tk_semicolon)
+
+    Result[LibraryDef, String].ok(LibraryDef.new(attrs, name, importlibs, decls))
+  end
+
+  def parse_module(attrs: Array[Attr]) -> Result[ModuleDef, String]
+    _ = self.advance()
+    name_tok = self.expect_ident_like()?
+    name = name_tok.text
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+    consts = Array[ConstDef].new()
+    methods = Array[MethodDef].new()
+
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+      mattrs = self.parse_attr_blocks()?
+      if self.peek().kind == TokenKind.tk_kw_const
+        cd = self.parse_const(mattrs)?
+        consts.push(cd)
+      else
+        md = self.parse_method(mattrs)?
+        methods.push(md)
+      end
+    end
+    _ = self.expect(TokenKind.tk_rbrace)?
+    _ = self.consume(TokenKind.tk_semicolon)
+
+    Result[ModuleDef, String].ok(ModuleDef.new(attrs, name, consts, methods))
+  end
+
+  def parse_struct(attrs: Array[Attr], typedef_name: String?) -> Result[StructDef, String]
+    _ = self.advance()
+    tag: String? = nil
+    if self.peek().kind != TokenKind.tk_lbrace
+      ttok = self.expect_ident_like()?
+      tag = ttok.text
+    end
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+    fields = Array[StructField].new()
+
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+      fattrs = self.parse_attr_blocks()?
+      ftype = self.parse_type_ref()?
+      fname_tok = self.expect_ident_like()?
+      ftype.array_dims = self.parse_array_dims()?
+
+      bitfield: U32? = nil
+      if self.consume(TokenKind.tk_colon)
+        btok = self.expect(TokenKind.tk_int_lit)?
+        bitfield = clamp_nonneg_u32(btok.int_val)
+      end
+      _ = self.expect(TokenKind.tk_semicolon)?
+
+      fields.push(StructField.new(fattrs, ftype, fname_tok.text, bitfield))
+    end
+    _ = self.expect(TokenKind.tk_rbrace)?
+
+    Result[StructDef, String].ok(StructDef.new(attrs, tag, typedef_name, fields))
+  end
+
+  def parse_enum(attrs: Array[Attr], typedef_name: String?) -> Result[EnumDef, String]
+    _ = self.advance()
+    tag: String? = nil
+    if self.peek().kind != TokenKind.tk_lbrace
+      ttok = self.expect_ident_like()?
+      tag = ttok.text
+    end
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+    items = Array[EnumItem].new()
+
+    next_int: I64 = 0
+    enum_terms = Array[TokenKind].new()
+    enum_terms.push(TokenKind.tk_comma)
+    enum_terms.push(TokenKind.tk_rbrace)
+
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      itok = self.expect_ident_like()?
+      val_str: String? = nil
+      int_val: I64? = next_int
+
+      if self.consume(TokenKind.tk_equal)
+        expr = self.parse_expr_until(enum_terms)?
+        val_str = expr.text
+        iv = expr.int_val
+        if iv != nil
+          int_val = iv
+          next_int = iv + 1
+        else
+          next_int += 1
+        end
+      else
+        next_int += 1
+      end
+
+      items.push(EnumItem.new(itok.text, val_str, int_val))
+      if !self.consume(TokenKind.tk_comma)
+        break
+      end
+    end
+    _ = self.expect(TokenKind.tk_rbrace)?
+
+    Result[EnumDef, String].ok(EnumDef.new(attrs, tag, typedef_name, items))
+  end
+
+  def parse_union(attrs: Array[Attr], typedef_name: String?) -> Result[UnionDef, String]
+    _ = self.advance()
+    tag: String? = nil
+    if self.peek().kind != TokenKind.tk_lbrace and self.peek().kind != TokenKind.tk_kw_switch
+      ttok = self.expect_ident_like()?
+      tag = ttok.text
+    end
+
+    switch_type: TypeRef? = nil
+    switch_name: String? = nil
+
+    if self.consume(TokenKind.tk_kw_switch)
+      _ = self.expect(TokenKind.tk_lparen)?
+      switch_type = self.parse_type_ref()?
+      sn = self.expect_ident_like()?
+      switch_name = sn.text
+      _ = self.expect(TokenKind.tk_rparen)?
+      if self.peek().kind != TokenKind.tk_lbrace
+        u_tok = self.advance()
+        if tag == nil
+          tag = u_tok.text
+        end
+      end
+    end
+
+    _ = self.expect(TokenKind.tk_lbrace)?
+    cases = Array[UnionCase].new()
+    fields = Array[StructField].new()
+
+    colon_terms = Array[TokenKind].new()
+    colon_terms.push(TokenKind.tk_colon)
+
+    while self.peek().kind != TokenKind.tk_rbrace and self.peek().kind != TokenKind.tk_eof
+      if self.consume(TokenKind.tk_semicolon)
+        next
+      end
+      if self.peek().kind == TokenKind.tk_lbracket
+        cattrs = self.parse_attr_blocks()?
+        if self.consume(TokenKind.tk_semicolon)
+          cases.push(UnionCase.new(nil, nil))
+          next
+        end
+        ftype = self.parse_type_ref()?
+        fname = self.expect_ident_like()?
+        ftype.array_dims = self.parse_array_dims()?
+        _ = self.expect(TokenKind.tk_semicolon)?
+        fields.push(StructField.new(cattrs, ftype, fname.text, nil))
+        next
+      end
+      if self.consume(TokenKind.tk_kw_case)
+        expr = self.parse_expr_until(colon_terms)?
+        _ = self.expect(TokenKind.tk_colon)?
+        field: StructField? = nil
+        if !self.consume(TokenKind.tk_semicolon)
+          ftype = self.parse_type_ref()?
+          fname = self.expect_ident_like()?
+          ftype.array_dims = self.parse_array_dims()?
+          _ = self.expect(TokenKind.tk_semicolon)?
+          field = StructField.new(Array[Attr].new(), ftype, fname.text, nil)
+        end
+        cases.push(UnionCase.new(expr.text, field))
+        next
+      end
+      if self.consume(TokenKind.tk_kw_default)
+        _ = self.expect(TokenKind.tk_colon)?
+        field: StructField? = nil
+        if !self.consume(TokenKind.tk_semicolon)
+          ftype = self.parse_type_ref()?
+          fname = self.expect_ident_like()?
+          ftype.array_dims = self.parse_array_dims()?
+          _ = self.expect(TokenKind.tk_semicolon)?
+          field = StructField.new(Array[Attr].new(), ftype, fname.text, nil)
+        end
+        cases.push(UnionCase.new(nil, field))
+        next
+      end
+
+      ftype = self.parse_type_ref()?
+      fname = self.expect_ident_like()?
+      ftype.array_dims = self.parse_array_dims()?
+      _ = self.expect(TokenKind.tk_semicolon)?
+      fields.push(StructField.new(Array[Attr].new(), ftype, fname.text, nil))
+    end
+    _ = self.expect(TokenKind.tk_rbrace)?
+
+    Result[UnionDef, String].ok(UnionDef.new(attrs, tag, typedef_name, switch_type, switch_name, cases, fields))
+  end
+
+  def parse_typedef_into(attrs: Array[Attr], dest: Array[Decl]) -> Result[Bool, String]
+    _ = self.advance()
+    inner_attrs = self.parse_attr_blocks()?
+
+    merged_attrs = attrs
+    if inner_attrs.len > 0
+      combined = Array[Attr].new()
+      ai: Usize = 0
+      while ai < attrs.len
+        combined.push(attrs[ai])
+        ai += 1
+      end
+      ii: Usize = 0
+      while ii < inner_attrs.len
+        combined.push(inner_attrs[ii])
+        ii += 1
+      end
+      merged_attrs = combined
+    end
+
+    if self.peek().kind == TokenKind.tk_kw_struct and (self.peek_at(1).kind == TokenKind.tk_lbrace or self.peek_at(2).kind == TokenKind.tk_lbrace)
+      st = self.parse_struct(merged_attrs, nil)?
+      alias_tok = self.expect_ident_like()?
+      primary = alias_tok.text
+      st.typedef_name = primary
+      dest.push(Decl.struct_def(st))
+
+      while self.consume(TokenKind.tk_comma)
+        pdepth: U8 = 0
+        while self.consume(TokenKind.tk_star)
+          if pdepth < 255
+            pdepth += 1
+          end
+        end
+        extra = self.expect_ident_like()?
+        dest.push(Decl.typedef_def(TypedefDef.new(Array[Attr].new(), TypeRef.new(primary, false, pdepth, Array[String].new()), extra.text)))
+      end
+      _ = self.expect(TokenKind.tk_semicolon)?
+      return Result[Bool, String].ok(true)
+    end
+
+    if self.peek().kind == TokenKind.tk_kw_enum and (self.peek_at(1).kind == TokenKind.tk_lbrace or self.peek_at(2).kind == TokenKind.tk_lbrace)
+      en = self.parse_enum(merged_attrs, nil)?
+      alias_tok = self.expect_ident_like()?
+      primary = alias_tok.text
+      en.typedef_name = primary
+      dest.push(Decl.enum_def(en))
+
+      while self.consume(TokenKind.tk_comma)
+        pdepth: U8 = 0
+        while self.consume(TokenKind.tk_star)
+          if pdepth < 255
+            pdepth += 1
+          end
+        end
+        extra = self.expect_ident_like()?
+        dest.push(Decl.typedef_def(TypedefDef.new(Array[Attr].new(), TypeRef.new(primary, false, pdepth, Array[String].new()), extra.text)))
+      end
+      _ = self.expect(TokenKind.tk_semicolon)?
+      return Result[Bool, String].ok(true)
+    end
+
+    if self.peek().kind == TokenKind.tk_kw_union and (self.peek_at(1).kind == TokenKind.tk_lbrace or self.peek_at(2).kind == TokenKind.tk_lbrace or self.peek_at(1).kind == TokenKind.tk_kw_switch or self.peek_at(2).kind == TokenKind.tk_kw_switch)
+      un = self.parse_union(merged_attrs, nil)?
+      alias_tok = self.expect_ident_like()?
+      primary = alias_tok.text
+      un.typedef_name = primary
+      dest.push(Decl.union_def(un))
+
+      while self.consume(TokenKind.tk_comma)
+        pdepth: U8 = 0
+        while self.consume(TokenKind.tk_star)
+          if pdepth < 255
+            pdepth += 1
+          end
+        end
+        extra = self.expect_ident_like()?
+        dest.push(Decl.typedef_def(TypedefDef.new(Array[Attr].new(), TypeRef.new(primary, false, pdepth, Array[String].new()), extra.text)))
+      end
+      _ = self.expect(TokenKind.tk_semicolon)?
+      return Result[Bool, String].ok(true)
+    end
+
+    base_type = self.parse_type_ref()?
+    first_alias = self.expect_ident_like()?
+    base_type.array_dims = self.parse_array_dims()?
+    saved_base = base_type.base
+    saved_const = base_type.is_const
+
+    dest.push(Decl.typedef_def(TypedefDef.new(merged_attrs, base_type, first_alias.text)))
+
+    while self.consume(TokenKind.tk_comma)
+      pdepth: U8 = 0
+      while self.consume(TokenKind.tk_star)
+        if pdepth < 255
+          pdepth += 1
+        end
+      end
+      extra = self.expect_ident_like()?
+      extra_dims = self.parse_array_dims()?
+      dest.push(Decl.typedef_def(TypedefDef.new(Array[Attr].new(), TypeRef.new(saved_base, saved_const, pdepth, extra_dims), extra.text)))
+    end
+    _ = self.expect(TokenKind.tk_semicolon)?
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_const(attrs: Array[Attr]) -> Result[ConstDef, String]
+    _ = self.advance()
+    ctype = self.parse_type_ref()?
+    name_tok = self.expect_ident_like()?
+    _ = self.expect(TokenKind.tk_equal)?
+    semi_terms = Array[TokenKind].new()
+    semi_terms.push(TokenKind.tk_semicolon)
+    expr = self.parse_expr_until(semi_terms)?
+    _ = self.expect(TokenKind.tk_semicolon)?
+    Result[ConstDef, String].ok(ConstDef.new(attrs, ctype, name_tok.text, expr.text))
+  end
+
+  def parse_expr_until(terminators: Array[TokenKind]) -> Result[ParsedExpr, String]
+    buf = Array[U8].new()
+    paren_depth: Usize = 0
+    token_count: Usize = 0
+    single_int: I64? = nil
+    saw_minus = false
+
+    while self.peek().kind != TokenKind.tk_eof
+      tk = self.peek()
+      if paren_depth == 0
+        stop = false
+        ti: Usize = 0
+        while ti < terminators.len
+          if tk.kind == terminators[ti]
+            stop = true
+            break
+          end
+          ti += 1
+        end
+        if stop
+          break
+        end
+      end
+      cur = self.advance()
+      if cur.kind == TokenKind.tk_lparen
+        paren_depth += 1
+      end
+      if cur.kind == TokenKind.tk_rparen and paren_depth > 0
+        paren_depth -= 1
+      end
+
+      if token_count == 0 and cur.kind == TokenKind.tk_minus
+        saw_minus = true
+      elsif (token_count == 0 and cur.kind == TokenKind.tk_int_lit) or (token_count == 1 and saw_minus and cur.kind == TokenKind.tk_int_lit)
+        if saw_minus
+          single_int = -cur.int_val
+        else
+          single_int = cur.int_val
+        end
+      else
+        single_int = nil
+      end
+      token_count += 1
+
+      if cur.kind == TokenKind.tk_string_lit
+        buf.push('"')
+        ast.push_str(buf, cur.text)
+        buf.push('"')
+      else
+        if buf.len > 0 and cur.kind != TokenKind.tk_rparen and buf[buf.len - 1] != '(' and buf[buf.len - 1] != '-'
+          buf.push(' ')
+        end
+        ast.push_str(buf, cur.text)
+      end
+    end
+
+    Result[ParsedExpr, String].ok(ParsedExpr.new(buf.as_slice.to_string, single_int))
+  end
+end
+
+def parse_tokens(tokens: Array[Token]) -> Result[IdlUnit, String]
+  p = Parser.new(tokens)
+  p.parse_unit()
+end
+
+def parse_source(source: String, pp_opts: PreprocessOptions) -> Result[IdlUnit, String]
+  pp = lexer.preprocess(source, pp_opts)?
+  tokens = lexer.tokenize(pp)?
+  parse_tokens(tokens)
+end

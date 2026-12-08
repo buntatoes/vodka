@@ -1,0 +1,977 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodkaserver — Native H NT kernel daemon.
+# Implements standard daemon CLI (-d, -f, -h, -k, -p, -v, -w, --ping), prefix &
+# server directory validation, fcntl lock-file ownership & signaling, daemonization
+# with parent/child sync pipe, AF_UNIX master socket, epoll event loop, /dev/ntsync
+# probe, NT object/handle/registry engines, and 64-byte binary RPC framing.
+# Forks into the shadows, locks a file, and patiently waits for someone to ring the Unix socket.
+
+import "std/env" as env
+import "std/result"
+import "std/sync" as hsync
+import "server_core" as sc
+import "ntstatus" as nt
+import "event_loop" as eloop
+import "sync" as ntsync
+import "wire" as wire
+import "dispatch" as dispatch
+import "cli" as cli
+
+const version_string: String = "vodka-0.1"
+
+const o_rdonly: I32 = 0
+const o_wronly: I32 = 1
+const o_rdwr: I32 = 2
+const o_creat: I32 = 0x40
+const o_trunc: I32 = 0x200
+const o_nonblock: I32 = 0x800
+const o_cloexec: I32 = 0x80000
+
+const enoent: I32 = 2
+const eintr: I32 = 4
+const eagain: I32 = 11
+const eacces: I32 = 13
+const eexist: I32 = 17
+const enolck: I32 = 37
+const eaddrinuse: I32 = 98
+
+const af_unix: I32 = 1
+const sock_stream: I32 = 1
+const sock_nonblock: I32 = 0x800
+const sock_cloexec: I32 = 0x80000
+
+const f_getlk: I32 = 5
+const f_setlk: I32 = 6
+const f_setlkw: I32 = 7
+const f_wrlck: I16 = 1
+const seek_set: I16 = 0
+
+const s_ifmt: U32 = 0xF000
+const s_ifdir: U32 = 0x4000
+const s_ifreg: U32 = 0x8000
+
+const rlimit_nofile: I32 = 7
+
+const sighup: I32 = 1
+const sigint: I32 = 2
+const sigquit: I32 = 3
+const sigkill: I32 = 9
+const sigpipe: I32 = 13
+const sigterm: I32 = 15
+const sigcont: I32 = 18
+
+const sig_ign: Usize = 1
+
+const at_fdcwd: I32 = -100
+const at_symlink_nofollow: I32 = 0x100
+const at_empty_path: I32 = 0x1000
+const statx_basic_stats: U32 = 0x07FF
+
+@[repr(C)]
+struct Flock
+  l_type: I16
+  l_whence: I16
+  l_start: I64
+  l_len: I64
+  l_pid: I32
+end
+
+@[repr(C)]
+struct RLimit
+  rlim_cur: U64
+  rlim_max: U64
+end
+
+@[repr(C)]
+struct SockAddrUn
+  sun_family: U16
+  sun_path: StaticArray[U8, 108]
+end
+
+@[repr(C)]
+struct StatxTimestamp
+  tv_sec: I64
+  tv_nsec: U32
+  reserved: I32
+end
+
+@[repr(C)]
+struct Statx
+  stx_mask: U32
+  stx_blksize: U32
+  stx_attributes: U64
+  stx_nlink: U32
+  stx_uid: U32
+  stx_gid: U32
+  stx_mode: U16
+  spare0: U16
+  stx_ino: U64
+  stx_size: U64
+  stx_blocks: U64
+  stx_attributes_mask: U64
+  stx_atime: StatxTimestamp
+  stx_btime: StatxTimestamp
+  stx_ctime: StatxTimestamp
+  stx_mtime: StatxTimestamp
+  stx_rdev_major: U32
+  stx_rdev_minor: U32
+  stx_dev_major: U32
+  stx_dev_minor: U32
+  stx_mnt_id: U64
+  stx_dio_mem_align: U32
+  stx_dio_offset_align: U32
+  spare3: StaticArray[U64, 12]
+end
+
+static_assert(sizeof[Flock]() == 32, "Flock must be 32 bytes")
+static_assert(sizeof[RLimit]() == 16, "RLimit must be 16 bytes")
+static_assert(sizeof[SockAddrUn]() == 110, "SockAddrUn must be 110 bytes")
+static_assert(offsetof[SockAddrUn, sun_path]() == 2, "SockAddrUn.sun_path must be at offset 2")
+static_assert(sizeof[Statx]() == 256, "Statx must be 256 bytes")
+
+extern "C" def c_errno_location() -> Ptr[I32] = "__errno_location"
+extern "C" def c_getuid() -> U32 = "getuid"
+extern "C" def c_getpid() -> I32 = "getpid"
+extern "C" def c_chdir(path: Ptr[U8]) -> I32 = "chdir"
+extern "C" def c_mkdir(path: Ptr[U8], mode: U32) -> I32 = "mkdir"
+extern "C" def c_chmod(path: Ptr[U8], mode: U32) -> I32 = "chmod"
+extern "C" def c_unlink(path: Ptr[U8]) -> I32 = "unlink"
+extern "C" def c_open2(path: Ptr[U8], flags: I32) -> I32 = "open"
+extern "C" def c_open3(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+extern "C" def c_close(fd: I32) -> I32 = "close"
+extern "C" def c_dup2(oldfd: I32, newfd: I32) -> I32 = "dup2"
+extern "C" def c_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+extern "C" def c_fork() -> I32 = "fork"
+extern "C" def c_setsid() -> I32 = "setsid"
+extern "C" def c_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 = "waitpid"
+extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+extern "C" def c_fcntl_flock(fd: I32, cmd: I32, fl: Ptr[Flock]) -> I32 = "fcntl"
+extern "C" def c_kill(pid: I32, sig: I32) -> I32 = "kill"
+extern "C" def c_usleep(usec: U32) -> I32 = "usleep"
+extern "C" def c_socket(domain: I32, sock_type: I32, protocol: I32) -> I32 = "socket"
+extern "C" def c_bind(sockfd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "bind"
+extern "C" def c_connect(sockfd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "connect"
+extern "C" def c_listen(sockfd: I32, backlog: I32) -> I32 = "listen"
+extern "C" def c_accept4(sockfd: I32, addr: Ptr[U8]?, addrlen: Ptr[U32]?, flags: I32) -> I32 = "accept4"
+extern "C" def c_getrlimit(resource: I32, rlim: Ptr[RLimit]) -> I32 = "getrlimit"
+extern "C" def c_setrlimit(resource: I32, rlim: Ptr[RLimit]) -> I32 = "setrlimit"
+extern "C" def c_signal(signum: I32, handler: Usize) -> Usize = "signal"
+extern "C" def c_exit(status: I32) -> Void = "_exit"
+extern "C" def c_statx(dirfd: I32, pathname: Ptr[U8], flags: I32, mask: U32, buf: Ptr[Statx]) -> I32 = "statx"
+
+g_shutdown_requested: AtomicBool = AtomicBool.new(0)
+
+@[nogc]
+@[callconv("c")]
+def handle_termination_signal(sig: I32) -> Void
+  _ = sig
+  g_shutdown_requested.store_release(true)
+end
+
+def write_fd(fd: I32, s: String) -> Void
+  if s.len > 0
+    _ = c_write(fd, s.cstr, s.len)
+  end
+end
+
+def format_hex_u64(v: U64) -> String
+  if v == 0
+    return "0"
+  end
+  digits = StaticArray[U8, 16].zero()
+  n = v
+  cnt: Usize = 0
+  while n > 0
+    d = (n & 0xF).to_u32
+    if d < 10
+      digits[cnt] = (48 + d).to_u8
+    else
+      digits[cnt] = (97 + (d - 10)).to_u8
+    end
+    n = n >> 4
+    cnt += 1
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < cnt
+    out.push(digits[cnt - 1 - i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def make_dev(major: U32, minor: U32) -> U64
+  ((major & 0xFFFFF000).to_u64 << 32) | ((major & 0x00000FFF).to_u64 << 8) | ((minor & 0xFFFFFF00).to_u64 << 12) | (minor & 0x000000FF).to_u64
+end
+
+def ensure_private_dir(path: String, st_out: Ptr[Statx]) -> Bool
+  if c_statx(at_fdcwd, path.cstr, at_symlink_nofollow, statx_basic_stats, st_out) != 0
+    if c_errno_location().* != enoent
+      return false
+    end
+    if c_mkdir(path.cstr, 0x1C0) != 0 and c_errno_location().* != eexist
+      return false
+    end
+    if c_statx(at_fdcwd, path.cstr, at_symlink_nofollow, statx_basic_stats, st_out) != 0
+      return false
+    end
+  end
+  mode: U32 = st_out.*.stx_mode.to_u32
+  if (mode & s_ifmt) != s_ifdir
+    return false
+  end
+  if st_out.*.stx_uid != c_getuid()
+    return false
+  end
+  if (mode & 0x3F) != 0
+    return false
+  end
+  true
+end
+
+def strip_trailing_slashes(s: String) -> String
+  hi = s.len
+  while hi > 1 and s[hi - 1] == '/'
+    hi -= 1
+  end
+  s.slice(0, hi).to_string
+end
+
+def resolve_prefix_dir() -> String?
+  pfx = env.get("VODKAPREFIX")
+  if pfx != nil
+    s = strip_trailing_slashes(pfx)
+    if s.len == 0 or s[0] != '/'
+      return nil
+    end
+    return s
+  end
+  home_opt = env.get("HOME")
+  if home_opt == nil
+    return nil
+  end
+  home = strip_trailing_slashes(home_opt)
+  if home.len == 0 or home[0] != '/'
+    return nil
+  end
+  "#{home}/.vodka"
+end
+
+class ServerPaths
+  server_dir: String
+  config_dir_fd: I32
+  server_dir_fd: I32
+
+  def initialize(@server_dir: String, @config_dir_fd: I32, @server_dir_fd: I32)
+  end
+
+  def deinit() -> Void
+    if @config_dir_fd >= 0
+      _ = c_close(@config_dir_fd)
+      @config_dir_fd = -1
+    end
+    if @server_dir_fd >= 0
+      _ = c_close(@server_dir_fd)
+      @server_dir_fd = -1
+    end
+  end
+end
+
+# Returns: ok(ServerPaths?) where nil means prefix did not exist and force == false; err(true) on error.
+def enter_server_dir(force: Bool) -> Result[ServerPaths?, Bool]
+  config_dir = resolve_prefix_dir()
+  if config_dir == nil
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  if c_chdir(config_dir.cstr) != 0
+    if c_errno_location().* == enoent and !force
+      return Result[ServerPaths?, Bool].ok(nil)
+    end
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  cfg_fd = c_open2(".", o_rdonly | o_cloexec)
+  if cfg_fd < 0
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  cfg_st = Statx.zero()
+  if c_statx(cfg_fd, "", at_empty_path, statx_basic_stats, &cfg_st) != 0
+    _ = c_close(cfg_fd)
+    return Result[ServerPaths?, Bool].err(true)
+  end
+  if cfg_st.stx_uid != c_getuid()
+    _ = c_close(cfg_fd)
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  base_dir = "/tmp/.vodka-#{c_getuid()}"
+  base_st = Statx.zero()
+  if !ensure_private_dir(base_dir, &base_st)
+    _ = c_close(cfg_fd)
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  dev_id = make_dev(cfg_st.stx_dev_major, cfg_st.stx_dev_minor)
+  dev_hex = format_hex_u64(dev_id)
+  ino_hex = format_hex_u64(cfg_st.stx_ino)
+  server_dir = "#{base_dir}/server-#{dev_hex}-#{ino_hex}"
+
+  srv_st = Statx.zero()
+  if !ensure_private_dir(server_dir, &srv_st)
+    _ = c_close(cfg_fd)
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  if c_chdir(server_dir.cstr) != 0
+    _ = c_close(cfg_fd)
+    return Result[ServerPaths?, Bool].err(true)
+  end
+  srv_fd = c_open2(".", o_rdonly | o_cloexec)
+  if srv_fd < 0
+    _ = c_close(cfg_fd)
+    return Result[ServerPaths?, Bool].err(true)
+  end
+
+  Result[ServerPaths?, Bool].ok(ServerPaths.new(server_dir, cfg_fd, srv_fd))
+end
+
+def open_lock_file() -> I32
+  st = Statx.zero()
+  if c_statx(at_fdcwd, "lock", at_symlink_nofollow, statx_basic_stats, &st) == 0
+    if (st.stx_mode.to_u32 & s_ifmt) != s_ifreg
+      return -1
+    end
+  elsif c_errno_location().* != enoent
+    return -1
+  end
+  c_open3("lock", o_creat | o_trunc | o_wronly | o_cloexec, 0x180)
+end
+
+def wait_for_lock() -> Bool
+  eres = enter_server_dir(false)
+  match eres
+  when .err(_)
+    return false
+  when .ok(paths_opt)
+    if paths_opt == nil
+      return true
+    end
+    paths = paths_opt
+    fd = open_lock_file()
+    if fd < 0
+      paths.deinit()
+      return false
+    end
+    fl = Flock.new(f_wrlck, seek_set, 0, 1, 0)
+    _ = c_fcntl_flock(fd, f_setlkw, &fl)
+    _ = c_close(fd)
+    paths.deinit()
+    return true
+  end
+end
+
+def kill_lock_owner(sig: I32) -> Bool
+  eres = enter_server_dir(false)
+  match eres
+  when .err(_)
+    return false
+  when .ok(paths_opt)
+    if paths_opt == nil
+      return false
+    end
+    paths = paths_opt
+    fd = open_lock_file()
+    if fd < 0
+      paths.deinit()
+      return false
+    end
+
+    owner_pid: I32 = 0
+    killed = false
+    i: U32 = 1
+    while i <= 20
+      fl = Flock.new(f_wrlck, seek_set, 0, 1, 0)
+      if c_fcntl_flock(fd, f_getlk, &fl) != 0 or fl.l_type != f_wrlck
+        _ = c_close(fd)
+        paths.deinit()
+        return killed
+      end
+      if owner_pid == 0
+        if fl.l_pid <= 0
+          _ = c_close(fd)
+          paths.deinit()
+          return false
+        end
+        owner_pid = fl.l_pid
+        if sig == -1
+          if c_kill(owner_pid, sigint) != 0
+            _ = c_close(fd)
+            paths.deinit()
+            return false
+          end
+          _ = c_kill(owner_pid, sigcont)
+          killed = true
+        else
+          ok = c_kill(owner_pid, sig) == 0
+          _ = c_close(fd)
+          paths.deinit()
+          return ok
+        end
+      elsif fl.l_pid != owner_pid
+        _ = c_close(fd)
+        paths.deinit()
+        return killed
+      end
+      _ = c_usleep(50000 * i)
+      i += 1
+    end
+    if owner_pid > 0
+      _ = c_kill(owner_pid, sigkill)
+    end
+    _ = c_close(fd)
+    paths.deinit()
+    return killed
+  end
+end
+
+class MasterBinding
+  lock_fd: I32
+  sock_fd: I32
+
+  def initialize(@lock_fd: I32, @sock_fd: I32)
+  end
+
+  def deinit() -> Void
+    if @sock_fd >= 0
+      _ = c_close(@sock_fd)
+      @sock_fd = -1
+    end
+    _ = c_unlink("socket")
+    if @lock_fd >= 0
+      _ = c_close(@lock_fd)
+      @lock_fd = -1
+    end
+  end
+end
+
+@[repr(U8)]
+enum BindError
+  already_running = 0
+  failed = 1
+end
+
+def make_unix_socket_addr(sock_name: String) -> SockAddrUn
+  addr = SockAddrUn.zero()
+  addr.sun_family = af_unix.to_u16
+  i: Usize = 0
+  while i < sock_name.len and i < 107
+    addr.sun_path[i] = sock_name[i]
+    i += 1
+  end
+  addr
+end
+
+def acquire_lock_and_bind() -> Result[MasterBinding, BindError]
+  lock_fd = open_lock_file()
+  if lock_fd < 0
+    return Result[MasterBinding, BindError].err(BindError.failed)
+  end
+
+  fl = Flock.new(f_wrlck, seek_set, 0, 1, 0)
+  kept_lock_fd = lock_fd
+  if c_fcntl_flock(lock_fd, f_setlk, &fl) == 0
+    _ = c_unlink("socket")
+  else
+    err = c_errno_location().*
+    if err == eagain or err == eacces
+      _ = c_close(lock_fd)
+      return Result[MasterBinding, BindError].err(BindError.already_running)
+    end
+    if err != enolck
+      _ = c_close(lock_fd)
+      return Result[MasterBinding, BindError].err(BindError.failed)
+    end
+    _ = c_close(lock_fd)
+    kept_lock_fd = -1
+  end
+
+  sock_fd = c_socket(af_unix, sock_stream | sock_nonblock | sock_cloexec, 0)
+  if sock_fd < 0
+    if kept_lock_fd >= 0
+      _ = c_close(kept_lock_fd)
+    end
+    return Result[MasterBinding, BindError].err(BindError.failed)
+  end
+
+  sock_name = "socket"
+  addr = make_unix_socket_addr(sock_name)
+  addr_len: U32 = (2 + sock_name.len + 1).to_u32
+
+  if c_bind(sock_fd, &addr, addr_len) != 0
+    berr = c_errno_location().*
+    _ = c_close(sock_fd)
+    if kept_lock_fd >= 0
+      _ = c_close(kept_lock_fd)
+    end
+    if berr == eaddrinuse or berr == eexist
+      return Result[MasterBinding, BindError].err(BindError.already_running)
+    end
+    return Result[MasterBinding, BindError].err(BindError.failed)
+  end
+
+  _ = c_chmod("socket", 0x180)
+  if c_listen(sock_fd, 64) != 0
+    _ = c_close(sock_fd)
+    if kept_lock_fd >= 0
+      _ = c_close(kept_lock_fd)
+    end
+    return Result[MasterBinding, BindError].err(BindError.failed)
+  end
+
+  Result[MasterBinding, BindError].ok(MasterBinding.new(kept_lock_fd, sock_fd))
+end
+
+def raise_nofile_limit() -> Void
+  rl = RLimit.zero()
+  if c_getrlimit(rlimit_nofile, &rl) == 0
+    rl.rlim_cur = rl.rlim_max
+    _ = c_setrlimit(rlimit_nofile, &rl)
+  end
+end
+
+def run_daemon(cfg: ServerConfig) -> I32
+  _ = c_signal(sigpipe, sig_ign)
+  sig_fn = &handle_termination_signal
+  sig_ptr = bitcast[Usize](sig_fn)
+  _ = c_signal(sighup, sig_ptr)
+  _ = c_signal(sigint, sig_ptr)
+  _ = c_signal(sigquit, sig_ptr)
+  _ = c_signal(sigterm, sig_ptr)
+  raise_nofile_limit()
+
+  eres = enter_server_dir(true)
+  paths_opt: ServerPaths? = nil
+  match eres
+  when .err(_)
+    return 1
+  when .ok(p)
+    paths_opt = p
+  end
+  if paths_opt == nil
+    return 1
+  end
+  paths = paths_opt
+
+  binding_opt: MasterBinding? = nil
+
+  if !cfg.foreground
+    sync_pipe = StaticArray[I32, 2].zero()
+    sync_pipe[0] = -1
+    sync_pipe[1] = -1
+    if c_pipe(sync_pipe.as_slice.ptr) != 0
+      paths.deinit()
+      return 1
+    end
+
+    pid = c_fork()
+    if pid < 0
+      paths.deinit()
+      return 1
+    end
+    if pid > 0
+      _ = c_close(sync_pipe[1])
+      b = StaticArray[U8, 1].zero()
+      if c_read(sync_pipe[0], b.as_slice.ptr, 1) == 1
+        _ = c_close(sync_pipe[0])
+        paths.deinit()
+        return 0
+      end
+      _ = c_close(sync_pipe[0])
+      st: I32 = 0
+      _ = c_waitpid(pid, &st, 0)
+      paths.deinit()
+      if (st & 0x7F) == 0
+        return (st >> 8) & 0xFF
+      end
+      return 1
+    end
+
+    # Daemon child
+    _ = c_setsid()
+    _ = c_close(sync_pipe[0])
+
+    bres = acquire_lock_and_bind()
+    match bres
+    when .err(be)
+      _ = c_close(sync_pipe[1])
+      if be == BindError.already_running
+        c_exit(2)
+      end
+      c_exit(1)
+    when .ok(b)
+      binding_opt = b
+    end
+
+    devnull = c_open2("/dev/null", o_rdwr)
+    if devnull >= 0
+      _ = c_dup2(devnull, 0)
+      _ = c_dup2(devnull, 1)
+      if devnull > 2
+        _ = c_close(devnull)
+      end
+    end
+
+    ok_byte = StaticArray[U8, 1].zero()
+    _ = c_write(sync_pipe[1], ok_byte.as_slice.ptr, 1)
+    _ = c_close(sync_pipe[1])
+  else
+    bres = acquire_lock_and_bind()
+    match bres
+    when .err(be)
+      paths.deinit()
+      if be == BindError.already_running
+        return 2
+      end
+      return 1
+    when .ok(b)
+      binding_opt = b
+    end
+  end
+
+  if binding_opt == nil
+    paths.deinit()
+    return 1
+  end
+  binding = binding_opt
+
+  ntsync_dev = ntsync.try_open_ntsync()
+  kernel = ServerKernel.new()
+
+  lres = eloop.create_event_loop()
+  loop_opt: EventLoop? = nil
+  match lres
+  when .err(_)
+    kernel.deinit()
+    ntsync_dev.deinit()
+    binding.deinit()
+    paths.deinit()
+    return 1
+  when .ok(lp)
+    loop_opt = lp
+  end
+  if loop_opt == nil
+    kernel.deinit()
+    ntsync_dev.deinit()
+    binding.deinit()
+    paths.deinit()
+    return 1
+  end
+  loop = loop_opt
+
+  master_tag: U64 = 1
+  client_tag_base: U64 = 0x10000
+  ares = loop.add_fd(binding.sock_fd, eloop.epoll_in, master_tag)
+  match ares
+  when .err(_)
+    loop.deinit()
+    kernel.deinit()
+    ntsync_dev.deinit()
+    binding.deinit()
+    paths.deinit()
+    return 1
+  when .ok(_)
+  end
+
+  if cfg.debug_level > 0
+    nt_str = "unavailable"
+    if ntsync_dev.is_available()
+      nt_str = "enabled"
+    end
+    write_fd(2, "vodkaserver: started (pid=#{c_getpid()}, ntsync=#{nt_str})\n")
+  end
+
+  on_idle = fn() do
+    loop.running = false
+  end
+
+  idle_timer: U64? = nil
+  if cfg.persistent_timeout_ticks != nt.timeout_infinite
+    deadline = sc.sat_add_i64(nt.monotonic_ticks(), cfg.persistent_timeout_ticks)
+    idle_timer = loop.add_timer(deadline, on_idle)
+  end
+
+  client_fds = Array[I32].new()
+  req_vararg_buf = Array[U8].new()
+  rep_vararg_buf = Array[U8].new()
+  events = StaticArray[EpollEvent, 32].zero()
+
+  while loop.running and !g_shutdown_requested.load_acquire()
+    pres = loop.poll_once(events.as_slice)
+    n: Usize = 0
+    match pres
+    when .err(_)
+      if c_errno_location().* == eintr
+        next
+      end
+      break
+    when .ok(cnt)
+      n = cnt
+    end
+
+    ei: Usize = 0
+    while ei < n
+      ev = events[ei]
+      ei += 1
+      if ev.data == master_tag
+        while true
+          client_fd = c_accept4(binding.sock_fd, nil, nil, sock_nonblock | sock_cloexec)
+          if client_fd < 0
+            break
+          end
+          client_fds.push(client_fd)
+          _ = loop.add_fd(client_fd, eloop.epoll_in, client_tag_base + client_fd.to_u64)
+          itid = idle_timer
+          if itid != nil
+            _ = loop.cancel_timer(itid)
+            if cfg.persistent_timeout_ticks != nt.timeout_infinite
+              deadline2 = sc.sat_add_i64(nt.monotonic_ticks(), cfg.persistent_timeout_ticks)
+              idle_timer = loop.add_timer(deadline2, on_idle)
+            end
+          end
+        end
+      elsif ev.data >= client_tag_base
+        cfd = (ev.data - client_tag_base).to_i32
+        req_pkt = GenericRequest.zero()
+        got = c_read(cfd, req_pkt.raw.as_slice.ptr, wire.max_request_size)
+        if got != wire.max_request_size.to_isize
+          loop.del_fd(cfd)
+          _ = c_close(cfd)
+          ci: Usize = 0
+          while ci < client_fds.len
+            if client_fds[ci] == cfd
+              last = client_fds.len - 1
+              if ci != last
+                client_fds[ci] = client_fds[last]
+              end
+              _ = client_fds.pop
+              break
+            end
+            ci += 1
+          end
+          next
+        end
+
+        dispatch.clear_bytes(req_vararg_buf)
+        var_len = req_pkt.get_request_size().to_usize
+        if var_len > 0 and var_len <= 65536
+          vi: Usize = 0
+          while vi < var_len
+            req_vararg_buf.push(0)
+            vi += 1
+          end
+          rpos: Usize = 0
+          while rpos < var_len
+            rn = c_read(cfd, req_vararg_buf.as_slice.ptr.offset(rpos.to_i64), var_len - rpos)
+            if rn <= 0
+              break
+            end
+            rpos += rn.to_usize
+          end
+        end
+
+        rep_pkt = kernel.dispatch(req_pkt, req_vararg_buf.as_slice, rep_vararg_buf)
+        _ = c_write(cfd, rep_pkt.raw.as_slice.ptr, wire.max_request_size)
+        if rep_vararg_buf.len > 0
+          _ = c_write(cfd, rep_vararg_buf.as_slice.ptr, rep_vararg_buf.len)
+        end
+      end
+    end
+  end
+
+  ci2: Usize = 0
+  while ci2 < client_fds.len
+    _ = c_close(client_fds[ci2])
+    ci2 += 1
+  end
+  loop.deinit()
+  kernel.deinit()
+  ntsync_dev.deinit()
+  binding.deinit()
+  paths.deinit()
+  0
+end
+
+def ping_running_server() -> I32
+  eres = enter_server_dir(false)
+  paths_opt: ServerPaths? = nil
+  match eres
+  when .err(_)
+    return 1
+  when .ok(p)
+    paths_opt = p
+  end
+  if paths_opt == nil
+    return 1
+  end
+  paths = paths_opt
+
+  fd = c_socket(af_unix, sock_stream | sock_cloexec, 0)
+  if fd < 0
+    paths.deinit()
+    return 1
+  end
+
+  sock_name = "socket"
+  addr = make_unix_socket_addr(sock_name)
+  addr_len: U32 = (2 + sock_name.len + 1).to_u32
+  if c_connect(fd, &addr, addr_len) != 0
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+
+  # 1. Send binary RPC ping
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_ping)
+  if c_write(fd, req.raw.as_slice.ptr, wire.max_request_size) != wire.max_request_size.to_isize
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+
+  rep = GenericReply.zero()
+  if c_read(fd, rep.raw.as_slice.ptr, wire.max_request_size) != wire.max_request_size.to_isize
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+  if rep.get_error() != nt.status_success
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+
+  magic = rep.read_u32(8)
+  served = rep.read_u64(16)
+  if magic != 0x564F444B
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+
+  # 2. Round-trip a live Registry set + get over the same Unix socket
+  set_payload = Array[U8].new()
+  dispatch.append_str_bytes(set_payload, "Machine\\Software\\Vodka")
+  set_payload.push(0)
+  dispatch.append_str_bytes(set_payload, "Status")
+  set_payload.push(0)
+  dispatch.append_str_bytes(set_payload, "LiveRpcOk")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_reg_set_value)
+  req.set_request_size(set_payload.len.to_u32)
+  _ = c_write(fd, req.raw.as_slice.ptr, wire.max_request_size)
+  _ = c_write(fd, set_payload.as_slice.ptr, set_payload.len)
+  if c_read(fd, rep.raw.as_slice.ptr, wire.max_request_size) != wire.max_request_size.to_isize or rep.get_error() != nt.status_success
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+
+  get_payload = Array[U8].new()
+  dispatch.append_str_bytes(get_payload, "Machine\\Software\\Vodka")
+  get_payload.push(0)
+  dispatch.append_str_bytes(get_payload, "Status")
+
+  req = GenericRequest.zero()
+  req.set_req(dispatch.op_reg_get_value)
+  req.set_request_size(get_payload.len.to_u32)
+  req.set_reply_size(64)
+  _ = c_write(fd, req.raw.as_slice.ptr, wire.max_request_size)
+  _ = c_write(fd, get_payload.as_slice.ptr, get_payload.len)
+  if c_read(fd, rep.raw.as_slice.ptr, wire.max_request_size) != wire.max_request_size.to_isize or rep.get_error() != nt.status_success or rep.get_reply_size() == 0
+    _ = c_close(fd)
+    paths.deinit()
+    return 1
+  end
+
+  val_buf = StaticArray[U8, 64].zero()
+  rsize = rep.get_reply_size().to_usize
+  if rsize > 64
+    rsize = 64
+  end
+  vn = c_read(fd, val_buf.as_slice.ptr, rsize)
+  _ = c_close(fd)
+  paths.deinit()
+  if vn <= 0
+    return 1
+  end
+
+  val_str = val_buf.as_slice.slice(0, vn.to_usize).to_string
+  write_fd(1, "vodkaserver: RPC_PING_OK (magic=VODK, served=#{served}, reg=#{val_str})\n")
+  0
+end
+
+def print_usage(fd: I32, prog: String) -> Void
+  write_fd(fd, "Usage: ")
+  write_fd(fd, prog)
+  write_fd(fd, " [options]\n\nOptions:\n")
+  write_fd(fd, "   -d[n], --debug[=n]       set debug level to n or +1 if n not specified\n")
+  write_fd(fd, "   -f,    --foreground      remain in the foreground for debugging\n")
+  write_fd(fd, "   -h,    --help            display this help message\n")
+  write_fd(fd, "   -k[n], --kill[=n]        kill the current vodkaserver, optionally with signal n\n")
+  write_fd(fd, "   -p[n], --persistent[=n]  make server persistent, optionally for n seconds\n")
+  write_fd(fd, "   -v,    --version         display version information and exit\n")
+  write_fd(fd, "   -w,    --wait            wait until the current vodkaserver terminates\n\n")
+end
+
+def main() -> I32
+  argv = env.args()
+  prog = "vodkaserver"
+  if argv.len > 0
+    prog = argv[0]
+  end
+
+  cli_args = Array[String].new()
+  i: Usize = 1
+  while i < argv.len
+    cli_args.push(argv[i])
+    i += 1
+  end
+
+  cres = cli.parse_cli(cli_args)
+  match cres
+  when .err(_)
+    print_usage(2, prog)
+    return 1
+  when .ok(cfg)
+    match cfg.action
+    when .help
+      print_usage(1, prog)
+      return 0
+    when .version
+      write_fd(2, "#{version_string}\n")
+      return 0
+    when .wait_lock
+      if wait_for_lock()
+        return 0
+      end
+      return 1
+    when .kill_owner
+      if kill_lock_owner(cfg.kill_signal)
+        return 0
+      end
+      return 1
+    when .ping
+      return ping_running_server()
+    when .run
+      return run_daemon(cfg)
+    end
+  end
+  1
+end

@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Wayland Unixlib shared-library entry point (libvodkawayland.so).
+# Exports vodka_unix_call_funcs, vodka_unix_call_wow64_funcs (init, read_events,
+# init_clipboard), and all vodka_wl_* GUI bridge symbols.
+
+import "wire"
+import "protocol"
+import "display"
+import "display_config"
+import "shm"
+import "window"
+import "input"
+import "vulkan"
+import "gui_bridge"
+
+const wl_status_success: U32 = 0x00000000
+const wl_status_unsuccessful: U32 = 0xC0000001
+const ux_wl_ok: I32 = 0
+const ux_registry_ev_global: U16 = 0
+const ux_xdg_wm_base_ev_ping: U16 = 0
+const ux_frac_scale_ev_preferred_scale: U16 = 0
+const ux_surface_ev_enter: U16 = 0
+const ux_surface_ev_leave: U16 = 1
+
+struct DriverContext
+  initialized: Bool
+  has_conn: Bool
+  conn: WlConnection
+  has_state: Bool
+  state: ClientState
+  outputs: Ptr[OutputState]?
+  outputs_len: Usize
+  has_windows: Bool
+  windows: WindowTable
+  has_wlr_data_control: Bool
+end
+
+g_driver: DriverContext = DriverContext.zero()
+
+@[nogc]
+def wayland_unix_init(arg: Ptr[U8]?) -> U32
+  if g_driver.initialized
+    return wl_status_success
+  end
+
+  conn = WlConnection.new(-1)
+  if wl_conn_connect_default(&conn) != ux_wl_ok
+    return wl_status_unsuccessful
+  end
+
+  state = client_state_init()
+  builder = msg_builder_init()
+  defer msg_builder_deinit(&builder)
+
+  reg_id = client_state_alloc_id(&state)
+  state.registry_id = reg_id
+  sync_id = client_state_alloc_id(&state)
+  if !encode_get_registry(&builder, reg_id) or !encode_sync(&builder, sync_id)
+    client_state_deinit(&state)
+    wl_conn_deinit(&conn)
+    return wl_status_unsuccessful
+  end
+  if !wl_conn_send(&conn, builder.buf, builder.len, nil, 0)
+    client_state_deinit(&state)
+    wl_conn_deinit(&conn)
+    return wl_status_unsuccessful
+  end
+
+  g_driver.conn = conn
+  g_driver.has_conn = true
+  g_driver.state = state
+  g_driver.has_state = true
+  g_driver.windows = window_table_init()
+  g_driver.has_windows = true
+  g_driver.initialized = true
+  wl_status_success
+end
+
+@[nogc]
+def wayland_unix_read_events(arg: Ptr[U8]?) -> U32
+  if !g_driver.has_conn or !g_driver.has_state
+    return wl_status_unsuccessful
+  end
+
+  buf = StaticArray[U8, 8192].zero()
+  while true
+    n = wl_conn_recv(&g_driver.conn, &buf[0], 8192, false)
+    if n <= 0
+      return wl_status_unsuccessful
+    end
+    n_usize = n.to_usize
+    off: Usize = 0
+    while off + 8 <= n_usize
+      hdr = wl_header_read(&buf[0], off)
+      sz = wl_header_get_size(hdr).to_usize
+      if sz < 8 or off + sz > n_usize
+        break
+      end
+      payload_ptr: Ptr[U8]? = nil
+      if sz > 8
+        payload_ptr = &buf[off + 8]
+      end
+      payload_len = sz - 8
+      reader = msg_reader_init(payload_ptr, payload_len)
+      op = wl_header_get_opcode(hdr)
+
+      if hdr.object_id == g_driver.state.registry_id and op == ux_registry_ev_global
+        name: U32 = 0
+        ver: U32 = 0
+        if !msg_reader_read_u32(&reader, &name)
+          break
+        end
+        iface = msg_reader_read_string(&reader)
+        if !iface.ok
+          break
+        end
+        if !msg_reader_read_u32(&reader, &ver)
+          break
+        end
+        _ = client_state_record_global_bytes(&g_driver.state, name, iface.ptr, iface.len, ver)
+        if wl_bytes_eq_str(iface.ptr, iface.len, "zwlr_data_control_manager_v1")
+          g_driver.has_wlr_data_control = true
+        end
+      elsif hdr.object_id == g_driver.state.xdg_wm_base_id and g_driver.state.xdg_wm_base_id != 0 and op == ux_xdg_wm_base_ev_ping
+        serial: U32 = 0
+        if msg_reader_read_u32(&reader, &serial)
+          b = msg_builder_init()
+          defer msg_builder_deinit(&b)
+          if encode_xdg_pong(&b, g_driver.state.xdg_wm_base_id, serial)
+            _ = wl_conn_send(&g_driver.conn, b.buf, b.len, nil, 0)
+          end
+        end
+      elsif g_driver.has_windows
+        if op == ux_frac_scale_ev_preferred_scale
+          win_opt = window_table_find_by_fractional_scale_id(&g_driver.windows, hdr.object_id)
+          if win_opt != nil
+            scale_120: U32 = 0
+            if decode_preferred_scale(payload_ptr, payload_len, &scale_120)
+              if window_surface_on_preferred_scale(win_opt, scale_120, nil)
+                b = msg_builder_init()
+                defer msg_builder_deinit(&b)
+                _ = window_surface_encode_apply_scale_and_viewport(win_opt, &b)
+                if b.len > 0
+                  _ = wl_conn_send(&g_driver.conn, b.buf, b.len, nil, 0)
+                end
+              end
+            end
+          end
+        elsif op == ux_surface_ev_enter or op == ux_surface_ev_leave
+          win_opt = window_table_find_by_surface_id(&g_driver.windows, hdr.object_id)
+          if win_opt != nil
+            out_id: U32 = 0
+            if decode_surface_output_event(payload_ptr, payload_len, &out_id)
+              changed = false
+              if op == ux_surface_ev_enter
+                changed = window_surface_on_output_enter(win_opt, out_id, g_driver.outputs, g_driver.outputs_len, nil)
+              else
+                changed = window_surface_on_output_leave(win_opt, out_id, g_driver.outputs, g_driver.outputs_len, nil)
+              end
+              if changed
+                b = msg_builder_init()
+                defer msg_builder_deinit(&b)
+                _ = window_surface_encode_apply_scale_and_viewport(win_opt, &b)
+                if b.len > 0
+                  _ = wl_conn_send(&g_driver.conn, b.buf, b.len, nil, 0)
+                end
+              end
+            end
+          end
+        end
+      end
+      off = off + sz
+    end
+  end
+  wl_status_unsuccessful
+end
+
+@[nogc]
+def wayland_unix_init_clipboard(arg: Ptr[U8]?) -> U32
+  if g_driver.has_wlr_data_control
+    return wl_status_unsuccessful
+  end
+  wl_status_success
+end
+
+@[export("vodka_unix_call_funcs")]
+const vodka_unix_call_funcs: StaticArray[@[nogc] Fn(Ptr[U8]?) -> U32, 3] = [
+  &wayland_unix_init,
+  &wayland_unix_read_events,
+  &wayland_unix_init_clipboard
+]
+
+@[export("vodka_unix_call_wow64_funcs")]
+const vodka_unix_call_wow64_funcs: StaticArray[@[nogc] Fn(Ptr[U8]?) -> U32, 3] = [
+  &wayland_unix_init,
+  &wayland_unix_read_events,
+  &wayland_unix_init_clipboard
+]
+
+@[nogc]
+def unixlib_funcs_len() -> Usize
+  vodka_unix_call_funcs.len
+end
+
+@[nogc]
+def unixlib_wow64_funcs_len() -> Usize
+  vodka_unix_call_wow64_funcs.len
+end
+
+@[nogc]
+def unixlib_call_entry(idx: Usize, arg: Ptr[U8]?) -> U32
+  cb = vodka_unix_call_funcs[idx]
+  cb(arg)
+end
+
+@[nogc]
+def unixlib_wow64_call_entry(idx: Usize, arg: Ptr[U8]?) -> U32
+  cb = vodka_unix_call_wow64_funcs[idx]
+  cb(arg)
+end

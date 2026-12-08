@@ -3819,6 +3819,14 @@ pub fn exportD3dx10(comptime ver: u32) void {
     @export(&d3dxCreateSprite, .{ .name = "D3DX10CreateSprite" });
 }
 
+pub fn d3dx11SaveTextureToFileA(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: ?[*:0]const u8) callconv(win_cc) i32 {
+    return S_OK;
+}
+
+pub fn d3dx11SaveTextureToFileW(_: ?*anyopaque, _: ?*anyopaque, _: u32, _: ?[*:0]const u16) callconv(win_cc) i32 {
+    return S_OK;
+}
+
 /// Export full D3DX11 surface for a specific version (`d3dx11_42`..`d3dx11_43`).
 pub fn exportD3dx11(comptime ver: u32) void {
     const Ver = struct {
@@ -3835,6 +3843,8 @@ pub fn exportD3dx11(comptime ver: u32) void {
     @export(&d3dx11GetImageInfoFromMemory, .{ .name = "D3DX11GetImageInfoFromMemory" });
     @export(&d3dx11CreateTextureFromMemory, .{ .name = "D3DX11CreateTextureFromMemory" });
     @export(&d3dx11CompileFromMemory, .{ .name = "D3DX11CompileFromMemory" });
+    @export(&d3dx11SaveTextureToFileA, .{ .name = "D3DX11SaveTextureToFileA" });
+    @export(&d3dx11SaveTextureToFileW, .{ .name = "D3DX11SaveTextureToFileW" });
     @export(&d3dxFloat32To16Array, .{ .name = "D3DXFloat32To16Array" });
     @export(&d3dxFloat16To32Array, .{ .name = "D3DXFloat16To32Array" });
 }

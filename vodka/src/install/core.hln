@@ -1,0 +1,590 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka atomic build installer core (standalone H).
+# Supports -b, -c, -d/--directory, -g/--group, -L (symlink), -m/--mode,
+# -o/--owner, -p/--preserve-timestamps, -s/--strip, --strip-program,
+# -S/--suffix, -t/--target-directory, and -v/--verbose.
+# Rename-over-target: the filesystem equivalent of swapping a tablecloth without spilling the soup.
+
+import "std/str" as str
+
+const o_rdonly: I32 = 0
+const o_wronly: I32 = 1
+const o_rdwr: I32 = 2
+const o_creat: I32 = 64
+const o_excl: I32 = 128
+const o_trunc: I32 = 512
+const err_eexist: I32 = 17
+const err_eintr: I32 = 4
+const f_ok: I32 = 0
+
+extern "C" def c_errno_location() -> Ptr[I32] = "__errno_location"
+extern "C" def c_open2(path: Ptr[U8], flags: I32) -> I32 = "open"
+extern "C" def c_open3(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+extern "C" def c_close(fd: I32) -> I32 = "close"
+extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+extern "C" def c_mkdir(path: Ptr[U8], mode: U32) -> I32 = "mkdir"
+extern "C" def c_rmdir(path: Ptr[U8]) -> I32 = "rmdir"
+extern "C" def c_unlink(path: Ptr[U8]) -> I32 = "unlink"
+extern "C" def c_rename(oldpath: Ptr[U8], newpath: Ptr[U8]) -> I32 = "rename"
+extern "C" def c_symlink(target: Ptr[U8], linkpath: Ptr[U8]) -> I32 = "symlink"
+extern "C" def c_readlink(path: Ptr[U8], buf: Ptr[U8], bufsiz: Usize) -> Isize = "readlink"
+extern "C" def c_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+extern "C" def c_umask(mask: U32) -> U32 = "umask"
+extern "C" def c_getpid() -> I32 = "getpid"
+extern "C" def c_fork() -> I32 = "fork"
+extern "C" def c_execvp(file: Ptr[U8], argv: Ptr[Ptr[U8]?]) -> I32 = "execvp"
+extern "C" def c_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 = "waitpid"
+extern "C" def c_exit_now(status: I32) -> Void = "_exit"
+extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+class InstallOptions
+  backup: Bool
+  create_symlink: Bool
+  directories: Bool
+  preserve_timestamps: Bool
+  strip: Bool
+  verbose: Bool
+  group: String?
+  mode: String?
+  strip_program: String?
+  suffix: String
+  target_dir: String?
+  user: String?
+
+  def initialize()
+    @backup = false
+    @create_symlink = false
+    @directories = false
+    @preserve_timestamps = false
+    @strip = false
+    @verbose = false
+    @group = nil
+    @mode = nil
+    @strip_program = nil
+    @suffix = "~"
+    @target_dir = nil
+    @user = nil
+  end
+end
+
+class ParseResult
+  opts: InstallOptions
+  files: Array[String]
+  err: String?
+
+  def initialize(@opts: InstallOptions, @files: Array[String], @err: String?)
+  end
+end
+
+def write_fd(fd: I32, msg: String) -> Void
+  if msg.len > 0
+    _ = c_write(fd, msg.cstr, msg.len)
+  end
+end
+
+def trim_trailing_slashes(p: String) -> String
+  end_i = p.len
+  while end_i > 1 and p[end_i - 1] == 47
+    end_i -= 1
+  end
+  if end_i == p.len
+    return p
+  end
+  p.slice(0, end_i).to_string
+end
+
+def basename_of(p: String) -> String
+  trimmed = trim_trailing_slashes(p)
+  i = trimmed.len
+  while i > 0
+    i -= 1
+    if trimmed[i] == 47
+      return trimmed.slice(i + 1, trimmed.len).to_string
+    end
+  end
+  trimmed
+end
+
+def dirname_of(p: String) -> String
+  trimmed = trim_trailing_slashes(p)
+  i = trimmed.len
+  while i > 0
+    i -= 1
+    if trimmed[i] == 47
+      if i == 0
+        return "/"
+      end
+      return trimmed.slice(0, i).to_string
+    end
+  end
+  "."
+end
+
+def index_of_byte(s: String, ch: U8) -> I64
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def parse_args(args: Array[String]) -> ParseResult
+  opts = InstallOptions.new()
+  files = Array[String].new()
+
+  i: Usize = 0
+  stop_opts = false
+  while i < args.len
+    arg = args[i]
+    if !stop_opts and arg == "--"
+      stop_opts = true
+      i += 1
+      next
+    end
+    if !stop_opts and arg.len > 2 and arg[0] == 45 and arg[1] == 45
+      eq = index_of_byte(arg, 61)
+      name = arg.slice(2, arg.len).to_string
+      inline_val: String? = nil
+      if eq >= 0
+        eq_u = eq.to_usize
+        name = arg.slice(2, eq_u).to_string
+        inline_val = arg.slice(eq_u + 1, arg.len).to_string
+      end
+
+      if name == "directory"
+        opts.directories = true
+      elsif name == "preserve-timestamps"
+        opts.preserve_timestamps = true
+      elsif name == "strip"
+        opts.strip = true
+      elsif name == "verbose"
+        opts.verbose = true
+      elsif name == "strip-program" or name == "group" or name == "mode" or name == "owner" or name == "suffix" or name == "target-directory"
+        val = ""
+        if inline_val != nil
+          val = inline_val
+        else
+          i += 1
+          if i >= args.len
+            return ParseResult.new(opts, files, "MissingOptionArgument")
+          end
+          val = args[i]
+        end
+        if name == "strip-program"
+          opts.strip_program = val
+        elsif name == "group"
+          opts.group = val
+        elsif name == "mode"
+          opts.mode = val
+        elsif name == "owner"
+          opts.user = val
+        elsif name == "suffix"
+          opts.suffix = val
+        elsif name == "target-directory"
+          opts.target_dir = val
+        end
+      else
+        return ParseResult.new(opts, files, "UnknownOption")
+      end
+      i += 1
+      next
+    end
+
+    if !stop_opts and arg.len >= 2 and arg[0] == 45
+      j: Usize = 1
+      while j < arg.len
+        ch = arg[j]
+        if ch == 98
+          opts.backup = true
+        elsif ch == 99
+          # -c ignored for BSD compatibility
+        elsif ch == 100
+          opts.directories = true
+        elsif ch == 76
+          opts.create_symlink = true
+        elsif ch == 112
+          opts.preserve_timestamps = true
+        elsif ch == 115
+          opts.strip = true
+        elsif ch == 118
+          opts.verbose = true
+        elsif ch == 103 or ch == 109 or ch == 111 or ch == 83 or ch == 116
+          val = ""
+          if j + 1 < arg.len
+            val = arg.slice(j + 1, arg.len).to_string
+          else
+            i += 1
+            if i >= args.len
+              return ParseResult.new(opts, files, "MissingOptionArgument")
+            end
+            val = args[i]
+          end
+          if ch == 103
+            opts.group = val
+          elsif ch == 109
+            opts.mode = val
+          elsif ch == 111
+            opts.user = val
+          elsif ch == 83
+            opts.suffix = val
+          elsif ch == 116
+            opts.target_dir = val
+          end
+          break
+        else
+          return ParseResult.new(opts, files, "UnknownOption")
+        end
+        j += 1
+      end
+      i += 1
+      next
+    end
+
+    files.push(arg)
+    i += 1
+  end
+
+  ParseResult.new(opts, files, nil)
+end
+
+def mkdir_p(dir: String) -> String?
+  if dir.len == 0 or dir == "." or dir == "/"
+    return nil
+  end
+  i: Usize = 1
+  while i <= dir.len
+    if i == dir.len or dir[i] == 47
+      part = dir.slice(0, i).to_string
+      if c_mkdir(part.cstr, 511) != 0
+        if c_errno_location().* != err_eexist
+          return "MkdirFailed"
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def make_temp_dir(parent: String) -> String?
+  pid = c_getpid()
+  attempt: U32 = 0
+  while attempt < 1000
+    cand = "#{parent}/.vodka-inst-#{pid}-#{attempt}"
+    if c_mkdir(cand.cstr, 448) == 0
+      return cand
+    end
+    if c_errno_location().* != err_eexist
+      return nil
+    end
+    attempt += 1
+  end
+  nil
+end
+
+def copy_file(src: String, dst: String, verbose: Bool) -> String?
+  if verbose
+    write_fd(1, "#{src} -> #{dst}\n")
+  end
+  in_fd = c_open2(src.cstr, o_rdonly)
+  if in_fd < 0
+    return "OpenSrcFailed"
+  end
+  defer c_close(in_fd)
+
+  out_fd = c_open3(dst.cstr, o_rdwr | o_creat | o_excl, 493)
+  if out_fd < 0
+    return "OpenDstFailed"
+  end
+  defer c_close(out_fd)
+
+  buf = Heap.alloc_slice[U8](65536)
+  defer Heap.free_slice(buf)
+  while true
+    n = c_read(in_fd, buf.ptr, 65536)
+    if n < 0
+      if c_errno_location().* == err_eintr
+        next
+      end
+      return "ReadFailed"
+    end
+    if n == 0
+      break
+    end
+    written: Usize = 0
+    total = n.to_usize
+    while written < total
+      w = c_write(out_fd, buf.ptr.offset(written.to_isize), total - written)
+      if w < 0
+        if c_errno_location().* == err_eintr
+          next
+        end
+        return "WriteFailed"
+      end
+      if w == 0
+        return "WriteFailed"
+      end
+      written += w.to_usize
+    end
+  end
+  nil
+end
+
+def spawn_program(prog_spec: String, extra_arg: String?, files: Array[String]) -> String?
+  toks = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i <= prog_spec.len
+    if i == prog_spec.len or prog_spec[i] == 32
+      if i > start
+        toks.push(prog_spec.slice(start, i).to_string)
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  if toks.len == 0
+    return "SubprocessFailed"
+  end
+  if extra_arg != nil
+    toks.push(extra_arg)
+  end
+  fi: Usize = 0
+  while fi < files.len
+    toks.push(files[fi])
+    fi += 1
+  end
+
+  argv = Heap.alloc_slice[Ptr[U8]?](toks.len + 1)
+  defer Heap.free_slice(argv)
+  ai: Usize = 0
+  while ai < toks.len
+    argv[ai] = toks[ai].cstr
+    ai += 1
+  end
+  argv[toks.len] = nil
+
+  pid = c_fork()
+  if pid < 0
+    return "ForkFailed"
+  end
+  if pid == 0
+    _ = c_execvp(toks[0].cstr, argv.ptr)
+    c_exit_now(127)
+  end
+  status: I32 = 0
+  while c_waitpid(pid, &status, 0) < 0
+    if c_errno_location().* != err_eintr
+      return "WaitFailed"
+    end
+  end
+  if !((status & 0x7F) == 0 and ((status >> 8) & 0xFF) == 0)
+    return "SubprocessFailed"
+  end
+  nil
+end
+
+def get_env_str(name: String) -> String?
+  p = c_getenv(name.cstr)
+  if p == nil
+    return nil
+  end
+  String.from_cstr(p)
+end
+
+def apply_file_permissions(opts: InstallOptions, files: Array[String]) -> String?
+  if opts.user != nil
+    prog = get_env_str("CHOWNPROG") ?? "chown"
+    e = spawn_program(prog, opts.user, files)
+    if e != nil
+      return e
+    end
+  end
+  if opts.group != nil
+    prog = get_env_str("CHGRPPROG") ?? "chgrp"
+    e = spawn_program(prog, opts.group, files)
+    if e != nil
+      return e
+    end
+  end
+  if opts.strip
+    prog = opts.strip_program ?? (get_env_str("STRIPPROG") ?? "strip")
+    e = spawn_program(prog, nil, files)
+    if e != nil
+      return e
+    end
+  end
+  if opts.mode != nil
+    prog = get_env_str("CHMODPROG") ?? "chmod"
+    e = spawn_program(prog, opts.mode, files)
+    if e != nil
+      return e
+    end
+  end
+  nil
+end
+
+def rename_file(src: String, dst: String, opts: InstallOptions) -> String?
+  if opts.backup
+    bak = "#{dst}#{opts.suffix}"
+    _ = c_unlink(bak.cstr)
+    if c_rename(dst.cstr, bak.cstr) == 0 and opts.verbose
+      write_fd(1, "#{dst} -> #{bak}\n")
+    end
+  end
+  if opts.verbose
+    write_fd(1, "#{src} -> #{dst}\n")
+  end
+  _ = c_unlink(dst.cstr)
+  if c_rename(src.cstr, dst.cstr) != 0
+    return "RenameFailed"
+  end
+  nil
+end
+
+def cleanup_staged(staged: Array[String], tmp_dir: String) -> Void
+  si: Usize = 0
+  while si < staged.len
+    _ = c_unlink(staged[si].cstr)
+    si += 1
+  end
+  _ = c_rmdir(tmp_dir.cstr)
+end
+
+def execute(opts: InstallOptions, files_in: Array[String]) -> String?
+  _ = c_umask(18)
+
+  if files_in.len == 0
+    return "NoInputFiles"
+  end
+
+  if opts.directories
+    di: Usize = 0
+    while di < files_in.len
+      e = mkdir_p(files_in[di])
+      if e != nil
+        return e
+      end
+      di += 1
+    end
+    return nil
+  end
+
+  if opts.create_symlink
+    if files_in.len != 2
+      return "InvalidSymlinkArgs"
+    end
+    dst = files_in[1]
+    dir = dirname_of(files_in[1])
+    td_opt = opts.target_dir
+    if td_opt != nil
+      td: String = td_opt
+      dst = "#{td}/#{basename_of(files_in[1])}"
+      dir = td
+    end
+    e = mkdir_p(dir)
+    if e != nil
+      return e
+    end
+    if opts.verbose
+      write_fd(1, "symlink #{files_in[0]} -> #{dst}\n")
+    end
+    _ = c_unlink(dst.cstr)
+    if c_symlink(files_in[0].cstr, dst.cstr) != 0
+      return "SymlinkFailed"
+    end
+    return nil
+  end
+
+  dest_dir = ""
+  dest_file: String? = nil
+  src_files = Array[String].new()
+  td_opt2 = opts.target_dir
+  if td_opt2 != nil
+    dest_dir = td_opt2
+    fi: Usize = 0
+    while fi < files_in.len
+      src_files.push(files_in[fi])
+      fi += 1
+    end
+  else
+    if files_in.len < 2
+      return "NoInputFiles"
+    end
+    if files_in.len > 2
+      return "MultipleFilesNeedTargetDir"
+    end
+    dest_file = files_in[1]
+    dest_dir = dirname_of(files_in[1])
+    src_files.push(files_in[0])
+  end
+
+  em = mkdir_p(dest_dir)
+  if em != nil
+    return em
+  end
+
+  tmp_opt = make_temp_dir(dest_dir)
+  if tmp_opt == nil
+    return "TempDirFailed"
+  end
+  tmp_dir: String = tmp_opt
+  staged = Array[String].new()
+  defer cleanup_staged(staged, tmp_dir)
+
+  si: Usize = 0
+  while si < src_files.len
+    src = src_files[si]
+    base_src = src
+    if dest_file != nil
+      base_src = dest_file
+    end
+    tmp_path = "#{tmp_dir}/#{basename_of(base_src)}"
+    ec = copy_file(src, tmp_path, opts.verbose)
+    if ec != nil
+      return ec
+    end
+    staged.push(tmp_path)
+    si += 1
+  end
+
+  ep = apply_file_permissions(opts, staged)
+  if ep != nil
+    return ep
+  end
+
+  ri: Usize = 0
+  while ri < staged.len
+    tmp_path = staged[ri]
+    final_path = "#{dest_dir}/#{basename_of(tmp_path)}"
+    er = rename_file(tmp_path, final_path, opts)
+    if er != nil
+      return er
+    end
+    ri += 1
+  end
+  nil
+end
+
+def run_install(args: Array[String]) -> I32
+  parsed = parse_args(args)
+  perr = parsed.err
+  if perr != nil
+    err_s: String = perr
+    write_fd(2, "vodka-install: argument error: #{err_s}\n")
+    return 1
+  end
+  ex_err = execute(parsed.opts, parsed.files)
+  if ex_err != nil
+    err_s: String = ex_err
+    write_fd(2, "vodka-install: error: #{err_s}\n")
+    return 1
+  end
+  0
+end

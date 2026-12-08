@@ -88,12 +88,38 @@ fn dirnameOf(p: []const u8) ?[]const u8 {
     return null;
 }
 
-fn joinArgsAlloc(allocator: std.mem.Allocator, argv: []const [*:0]const u8) ![]u8 {
+pub fn joinArgsAlloc(allocator: std.mem.Allocator, argv: []const [*:0]const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     for (argv, 0..) |a, idx| {
         if (idx > 0) try out.append(allocator, ' ');
-        try out.appendSlice(allocator, std.mem.span(a));
+        const s = std.mem.span(a);
+        const needs_quote = s.len == 0 or std.mem.indexOfAny(u8, s, " \t\"") != null;
+        if (!needs_quote) {
+            try out.appendSlice(allocator, s);
+            continue;
+        }
+        try out.append(allocator, '"');
+        var backslashes: usize = 0;
+        for (s) |c| {
+            if (c == '\\') {
+                backslashes += 1;
+            } else if (c == '"') {
+                try out.appendNTimes(allocator, '\\', backslashes * 2 + 1);
+                try out.append(allocator, '"');
+                backslashes = 0;
+            } else {
+                if (backslashes > 0) {
+                    try out.appendNTimes(allocator, '\\', backslashes);
+                    backslashes = 0;
+                }
+                try out.append(allocator, c);
+            }
+        }
+        if (backslashes > 0) {
+            try out.appendNTimes(allocator, '\\', backslashes * 2);
+        }
+        try out.append(allocator, '"');
     }
     return try out.toOwnedSlice(allocator);
 }
@@ -448,6 +474,7 @@ test "import all vodka-ntdll subsystem unit tests" {
     std.testing.refAllDecls(@import("dll_domain.zig"));
     std.testing.refAllDecls(@import("dll_dispatch.zig"));
     std.testing.refAllDecls(@import("user32/lifecycle.zig"));
+    std.testing.refAllDecls(@import("user32/cursor.zig"));
     std.testing.refAllDecls(@import("host/window_icon.zig"));
     std.testing.refAllDecls(@import("contracts_test.zig"));
 }

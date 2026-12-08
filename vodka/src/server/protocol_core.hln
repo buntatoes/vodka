@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka server protocol parser and Zig wire-protocol generator core.
+# Parses vodka/src/server/protocol.def (@REQ / @REPLY / @END / VARARG) into
+# structured request/reply metadata and emits ABI-compatible Zig enums and
+# protocol constants for vodkaserver.
+
+import "std/result"
+import "std/str" as str
+
+class ProtoField
+  raw_type: String
+  name: String
+  is_vararg: Bool
+  vararg_type: String
+  vararg_len_field: String?
+
+  def initialize(
+    @raw_type: String,
+    @name: String,
+    @is_vararg: Bool,
+    @vararg_type: String,
+    @vararg_len_field: String?
+  ) -> Void
+  end
+end
+
+class RequestDef
+  name: String
+  req_fields: Array[ProtoField]
+  reply_fields: Array[ProtoField]
+
+  def initialize(@name: String) -> Void
+    @req_fields = Array[ProtoField].new()
+    @reply_fields = Array[ProtoField].new()
+  end
+end
+
+class ProtocolSpec
+  requests: Array[RequestDef]
+
+  def initialize() -> Void
+    @requests = Array[RequestDef].new()
+  end
+end
+
+def trim_spaces_tabs(s: String) -> String
+  lo: Usize = 0
+  while lo < s.len and (s[lo] == ' ' or s[lo] == '\t')
+    lo += 1
+  end
+  hi = s.len
+  while hi > lo and (s[hi - 1] == ' ' or s[hi - 1] == '\t')
+    hi -= 1
+  end
+  s.slice(lo, hi).to_string
+end
+
+def trim_line_ws(s: String) -> String
+  lo: Usize = 0
+  while lo < s.len and (s[lo] == ' ' or s[lo] == '\t' or s[lo] == '\r')
+    lo += 1
+  end
+  hi = s.len
+  while hi > lo and (s[hi - 1] == ' ' or s[hi - 1] == '\t' or s[hi - 1] == '\r')
+    hi -= 1
+  end
+  s.slice(lo, hi).to_string
+end
+
+def index_of_byte(s: String, ch: U8) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def last_index_of_byte(s: String, ch: U8) -> Usize?
+  i = s.len
+  while i > 0
+    i -= 1
+    if s[i] == ch
+      return i
+    end
+  end
+  nil
+end
+
+def strip_block_comments(input: String) -> String
+  parts = Array[String].new()
+  seg_start: Usize = 0
+  i: Usize = 0
+  while i < input.len
+    if i + 1 < input.len and input[i] == '/' and input[i + 1] == '*'
+      if i > seg_start
+        parts.push(input.slice(seg_start, i).to_string)
+      end
+      i += 2
+      while i + 1 < input.len and !(input[i] == '*' and input[i + 1] == '/')
+        if input[i] == '\n'
+          parts.push("\n")
+        end
+        i += 1
+      end
+      if i + 1 < input.len
+        i += 2
+      end
+      seg_start = i
+    elsif i + 1 < input.len and input[i] == '/' and input[i + 1] == '/'
+      if i > seg_start
+        parts.push(input.slice(seg_start, i).to_string)
+      end
+      while i < input.len and input[i] != '\n'
+        i += 1
+      end
+      seg_start = i
+    else
+      i += 1
+    end
+  end
+  if seg_start < input.len
+    parts.push(input.slice(seg_start, input.len).to_string)
+  end
+  str.join(parts, "")
+end
+
+def parse_vararg(line: String) -> ProtoField?
+  start_p = index_of_byte(line, '(')
+  end_p = last_index_of_byte(line, ')')
+  if start_p == nil or end_p == nil
+    return nil
+  end
+  if end_p <= start_p + 1
+    return nil
+  end
+  inner = line.slice(start_p + 1, end_p).to_string
+  parts = str.split(inner, ',')
+  if parts.len < 2
+    return nil
+  end
+  name = trim_spaces_tabs(parts[0])
+  vtype = trim_spaces_tabs(parts[1])
+  len_part: String? = nil
+  if parts.len >= 3
+    len_part = trim_spaces_tabs(parts[2])
+  end
+  ProtoField.new("VARARG", name, true, vtype, len_part)
+end
+
+def parse_fixed_field(line: String) -> ProtoField?
+  semi = index_of_byte(line, ';')
+  if semi == nil
+    return nil
+  end
+  decl = trim_spaces_tabs(line.slice(0, semi).to_string)
+  if decl.len == 0
+    return nil
+  end
+  split_idx: Usize? = nil
+  i: Usize = 0
+  while i < decl.len
+    if decl[i] == ' ' or decl[i] == '\t'
+      split_idx = i
+    end
+    i += 1
+  end
+  if split_idx == nil
+    return nil
+  end
+  raw_type = trim_spaces_tabs(decl.slice(0, split_idx).to_string)
+  name = trim_spaces_tabs(decl.slice(split_idx + 1, decl.len).to_string)
+  if raw_type.len == 0 or name.len == 0
+    return nil
+  end
+  ProtoField.new(raw_type, name, false, "", nil)
+end
+
+def parse_protocol_def(cleaned: String) -> Result[ProtocolSpec, String]
+  spec = ProtocolSpec.new()
+  # state: 0 = outside, 1 = in_req, 2 = in_reply
+  state: I32 = 0
+  current: RequestDef? = nil
+
+  lines = str.split(cleaned, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = trim_line_ws(lines[li])
+    li += 1
+    if line.len == 0
+      next
+    end
+
+    if str.starts_with(line, "@REQ(")
+      close_idx = index_of_byte(line, ')')
+      if close_idx == nil
+        return Result[ProtocolSpec, String].err("MalformedReq")
+      end
+      req_name = trim_spaces_tabs(line.slice(5, close_idx).to_string)
+      current = RequestDef.new(req_name)
+      state = 1
+      next
+    end
+    if line == "@REPLY"
+      if state != 1
+        return Result[ProtocolSpec, String].err("UnexpectedReply")
+      end
+      state = 2
+      next
+    end
+    if line == "@END"
+      cur = current
+      if cur != nil
+        spec.requests.push(cur)
+        current = nil
+      end
+      state = 0
+      next
+    end
+
+    if state == 0
+      next
+    end
+
+    field_opt: ProtoField? = nil
+    if str.starts_with(line, "VARARG")
+      field_opt = parse_vararg(line)
+    else
+      field_opt = parse_fixed_field(line)
+    end
+    if field_opt != nil
+      cur2 = current
+      if cur2 != nil
+        if state == 1
+          cur2.req_fields.push(field_opt)
+        else
+          cur2.reply_fields.push(field_opt)
+        end
+      end
+    end
+  end
+
+  Result[ProtocolSpec, String].ok(spec)
+end
+
+def emit_zig_protocol(spec: ProtocolSpec) -> String
+  parts = Array[String].new()
+  parts.push("// SPDX-License-Identifier: Apache-2.0\n")
+  parts.push("// Copyright (c) 2026 buntatoes\n")
+  parts.push("// Generated by vodka-proto from vodka/src/server/protocol.def. Do not edit manually.\n\n")
+  parts.push("pub const RequestHeader = extern struct {\n")
+  parts.push("    req: i32,\n")
+  parts.push("    request_size: u32,\n")
+  parts.push("    reply_size: u32,\n")
+  parts.push("};\n\n")
+  parts.push("pub const ReplyHeader = extern struct {\n")
+  parts.push("    @\"error\": u32,\n")
+  parts.push("    reply_size: u32,\n")
+  parts.push("};\n\n")
+  parts.push("pub const RequestCode = enum(i32) {\n")
+
+  i: Usize = 0
+  while i < spec.requests.len
+    parts.push("    #{spec.requests[i].name} = #{i},\n")
+    i += 1
+  end
+
+  parts.push("};\n\npub const request_count: usize = #{spec.requests.len};\n")
+  str.join(parts, "")
+end

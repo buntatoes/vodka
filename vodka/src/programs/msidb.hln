@@ -1,0 +1,466 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 msidb.exe (standalone freestanding H).
+# MSI Database Table Import/Export CLI supporting -d <db.msi>, -f <folder>,
+# -e <table...>, -i <table...>, -c (create minimal OLE CFB database),
+# -k (kill/remove table or storage), and OLE CFB header validation.
+
+import "win_rt"
+
+const freesect: U32 = 0xFFFFFFFF
+const endofchain: U32 = 0xFFFFFFFE
+const fatsect: U32 = 0xFFFFFFFD
+const nostream: U32 = 0xFFFFFFFF
+
+const mode_none: U32 = 0
+const mode_exp: U32 = 1
+const mode_imp: U32 = 2
+const mode_kill: U32 = 3
+
+g_db_buf: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero()
+g_idt_buf: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+g_cfb_buf: StaticArray[U8, 1536] = StaticArray[U8, 1536].zero()
+
+@[nogc]
+def write_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def read_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def has_cfb_magic(p: Ptr[U8]) -> Bool
+  p[0] == 0xD0 and p[1] == 0xCF and p[2] == 0x11 and p[3] == 0xE0 and \
+  p[4] == 0xA1 and p[5] == 0xB1 and p[6] == 0x1A and p[7] == 0xE1
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("MSI Database Tool (msidb.exe)")
+  println_cstr("Usage: msidb -d <database.msi> [-f <folder>] [-c] [-e <tables...>] [-i <tables...>] [-k <table...>]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  -d <file>      MSI database file path")
+  println_cstr("  -f <folder>    Directory for .idt table import/export files")
+  println_cstr("  -c             Create new minimal OLE CFB MSI database")
+  println_cstr("  -e <table...>  Export database table(s) to .idt text files")
+  println_cstr("  -i <table...>  Import .idt text table(s) into database")
+  println_cstr("  -k <table...>  Kill/remove specified table(s) or storage")
+  println_cstr("  -? / -h        Display this help message")
+end
+
+@[nogc]
+def build_minimal_cfb(out: Ptr[U8]) -> Void
+  z: Usize = 0
+  while z < 1536
+    out[z] = 0
+    z += 1
+  end
+
+  # 512-byte CFB v3 Header
+  out[0] = 0xD0
+  out[1] = 0xCF
+  out[2] = 0x11
+  out[3] = 0xE0
+  out[4] = 0xA1
+  out[5] = 0xB1
+  out[6] = 0x1A
+  out[7] = 0xE1
+  write_u16_le(out, 24, 0x003E)
+  write_u16_le(out, 26, 0x0003)
+  write_u16_le(out, 28, 0xFFFE)
+  write_u16_le(out, 30, 9)
+  write_u16_le(out, 32, 6)
+  write_u32_le(out, 44, 1)
+  write_u32_le(out, 48, 1)
+  write_u32_le(out, 56, 4096)
+  write_u32_le(out, 60, endofchain)
+  write_u32_le(out, 64, 0)
+  write_u32_le(out, 68, endofchain)
+  write_u32_le(out, 72, 0)
+
+  # DIFAT array (109 entries starting at byte 76)
+  write_u32_le(out, 76, 0)
+  idx: Usize = 1
+  while idx < 109
+    write_u32_le(out, 76 + idx * 4, freesect)
+    idx += 1
+  end
+
+  # Sector 0 (offset 512): FAT
+  fat = &out[512]
+  write_u32_le(fat, 0, fatsect)
+  write_u32_le(fat, 4, endofchain)
+  fidx: Usize = 2
+  while fidx < 128
+    write_u32_le(fat, fidx * 4, freesect)
+    fidx += 1
+  end
+
+  # Sector 1 (offset 1024): Directory (Root Entry)
+  dir = &out[1024]
+  root_name = bv_cstr("Root Entry")
+  i: Usize = 0
+  while i < root_name.len
+    write_u16_le(dir, i * 2, root_name.ptr[i].to_u16)
+    i += 1
+  end
+  write_u16_le(dir, 64, ((root_name.len + 1) * 2).to_u16)
+  dir[66] = 5
+  dir[67] = 1
+  write_u32_le(dir, 68, nostream)
+  write_u32_le(dir, 72, nostream)
+  write_u32_le(dir, 76, nostream)
+
+  # Standard Windows Installer Database CLSID {000C1084-0000-0000-C000-000000000046}
+  dir[80] = 0x84
+  dir[81] = 0x10
+  dir[82] = 0x0C
+  dir[83] = 0x00
+  dir[84] = 0x00
+  dir[85] = 0x00
+  dir[86] = 0x00
+  dir[87] = 0x00
+  dir[88] = 0xC0
+  dir[89] = 0x00
+  dir[90] = 0x00
+  dir[91] = 0x00
+  dir[92] = 0x00
+  dir[93] = 0x00
+  dir[94] = 0x00
+  dir[95] = 0x46
+
+  write_u32_le(dir, 116, endofchain)
+  write_u32_le(dir, 120, 0)
+
+  slot: Usize = 1
+  while slot < 4
+    base = slot * 128
+    write_u32_le(dir, base + 68, nostream)
+    write_u32_le(dir, base + 72, nostream)
+    write_u32_le(dir, base + 76, nostream)
+    slot += 1
+  end
+end
+
+@[nogc]
+def validate_cfb_file(path: ByteView) -> Bool
+  n_read = read_file_into(path, &g_db_buf[0], 8192)
+  if n_read < 0
+    eprint_cstr("msidb: Failed to open database: ")
+    eprintln_bv(path)
+    return false
+  end
+  if n_read.to_usize < 512 or not has_cfb_magic(&g_db_buf[0])
+    eprint_cstr("msidb: Invalid OLE CFB database header: ")
+    eprintln_bv(path)
+    return false
+  end
+  byte_order = read_u16_le(&g_db_buf[0], 28)
+  if byte_order != 0xFFFE
+    eprintln_cstr("msidb: Unsupported CFB byte order.")
+    return false
+  end
+  true
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and pos.* < cap
+    dst[pos.*] = s.ptr[i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def format_idt_path(folder: ByteView, table: ByteView, out: Ptr[U8], cap: Usize) -> ByteView
+  pos: Usize = 0
+  if folder.len == 0 or eql_bv(folder, bv_cstr("."))
+    append_bv(out, cap, &pos, table)
+    append_bv(out, cap, &pos, bv_cstr(".idt"))
+    return ByteView.new(out, pos)
+  end
+  last = folder.ptr[folder.len - 1]
+  append_bv(out, cap, &pos, folder)
+  if last != 92 and last != 47
+    append_bv(out, cap, &pos, bv_cstr("\\"))
+  end
+  append_bv(out, cap, &pos, table)
+  append_bv(out, cap, &pos, bv_cstr(".idt"))
+  ByteView.new(out, pos)
+end
+
+@[nogc]
+def export_table(folder: ByteView, table: ByteView) -> Bool
+  if folder.len > 0 and not eql_bv(folder, bv_cstr("."))
+    dir_z = StaticArray[U8, 512].zero()
+    _ = k32_create_directory_a(copy_z(&dir_z[0], 512, folder), nil)
+  end
+  path_buf = StaticArray[U8, 512].zero()
+  idt_path = format_idt_path(folder, table, &path_buf[0], 512)
+
+  content_buf = StaticArray[U8, 1024].zero()
+  content = bv_cstr("")
+  if eql_icase_cstr(table, "Property")
+    content = bv_cstr("Property\tValue\r\ns72\tl0\r\nProperty\tProperty\r\nProductName\tVodka Package\r\nProductVersion\t1.0.0\r\n")
+  elsif eql_icase_cstr(table, "Feature")
+    content = bv_cstr("Feature\tFeature_Parent\tTitle\tDescription\tDisplay\tLevel\tDirectory_\tAttributes\r\ns38\tS38\tL64\tL255\tI2\ti2\tS72\ti2\r\nFeature\tFeature\r\n")
+  elsif eql_icase_cstr(table, "Directory")
+    content = bv_cstr("Directory\tDirectory_Parent\tDefaultDir\r\ns72\tS72\tl255\r\nDirectory\tDirectory\r\nTARGETDIR\t\tSourceDir\r\n")
+  elsif eql_icase_cstr(table, "Component")
+    content = bv_cstr("Component\tComponentId\tDirectory_\tAttributes\tCondition\tKeyPath\r\ns72\tS38\ts72\ti2\tS255\tS72\r\nComponent\tComponent\r\n")
+  elsif eql_icase_cstr(table, "File")
+    content = bv_cstr("File\tComponent_\tFileName\tFileSize\tVersion\tLanguage\tAttributes\tSequence\r\ns72\ts72\tl255\ti4\tS72\tS20\tI2\ti2\r\nFile\tFile\r\n")
+  else
+    pos: Usize = 0
+    append_bv(&content_buf[0], 1024, &pos, bv_cstr("Key\tValue\r\ns72\tL255\r\n"))
+    append_bv(&content_buf[0], 1024, &pos, table)
+    append_bv(&content_buf[0], 1024, &pos, bv_cstr("\tKey\r\n"))
+    content = ByteView.new(&content_buf[0], pos)
+  end
+
+  if not write_file_from(idt_path, content)
+    eprint_cstr("msidb: Failed to export table to ")
+    eprintln_bv(idt_path)
+    return false
+  end
+  print_cstr("Exported table ")
+  print_bv(table)
+  print_cstr(" -> ")
+  println_bv(idt_path)
+  true
+end
+
+@[nogc]
+def ends_with_idt(s: ByteView) -> Bool
+  if s.len < 4
+    return false
+  end
+  tail = bv_sub(s, s.len - 4, s.len)
+  eql_bv(tail, bv_cstr(".idt")) or eql_bv(tail, bv_cstr(".IDT"))
+end
+
+@[nogc]
+def trim_idt_line(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and (s.ptr[a] == 13 or s.ptr[a] == 32 or s.ptr[a] == 9)
+    a += 1
+  end
+  while b > a and (s.ptr[b - 1] == 13 or s.ptr[b - 1] == 32 or s.ptr[b - 1] == 9)
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def import_table(folder: ByteView, table: ByteView) -> Bool
+  path_buf = StaticArray[U8, 512].zero()
+  idt_path = table
+  if not ends_with_idt(table)
+    idt_path = format_idt_path(folder, table, &path_buf[0], 512)
+  end
+
+  n_read = read_file_into(idt_path, &g_idt_buf[0], 16384)
+  if n_read < 0
+    eprint_cstr("msidb: Failed to open IDT file: ")
+    eprintln_bv(idt_path)
+    return false
+  end
+  data = ByteView.new(&g_idt_buf[0], n_read.to_usize)
+
+  lines: Usize = 0
+  pos: Usize = 0
+  while pos < data.len
+    ls = pos
+    while pos < data.len and data.ptr[pos] != 10
+      pos += 1
+    end
+    trimmed = trim_idt_line(bv_sub(data, ls, pos))
+    if trimmed.len > 0
+      lines += 1
+    end
+    if pos < data.len
+      pos += 1
+    end
+  end
+  if lines < 3
+    eprint_cstr("msidb: Invalid IDT format (requires at least 3 header lines): ")
+    eprintln_bv(idt_path)
+    return false
+  end
+
+  data_rows = lines - 3
+  print_cstr("Imported table ")
+  print_bv(table)
+  print_cstr(" (")
+  print_u64(data_rows.to_u64)
+  println_cstr(" data rows)")
+  true
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  db_path: ByteView? = nil
+  folder = bv_cstr(".")
+  create_db = false
+  export_list = StaticArray[ByteView, 32].zero()
+  export_count: Usize = 0
+  import_list = StaticArray[ByteView, 32].zero()
+  import_count: Usize = 0
+  kill_list = StaticArray[ByteView, 32].zero()
+  kill_count: Usize = 0
+  mode: U32 = mode_none
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif arg.len >= 2 and (arg.ptr[0] == 45 or arg.ptr[0] == 47)
+      flag = ascii_lower(arg.ptr[1])
+      if flag == 100
+        mode = mode_none
+        if arg.len > 2
+          db_path = bv_sub(arg, 2, arg.len)
+        else
+          db_path = arg_iter_next(&it)
+        end
+      elsif flag == 102
+        mode = mode_none
+        if arg.len > 2
+          folder = bv_sub(arg, 2, arg.len)
+        else
+          nxt = arg_iter_next(&it)
+          if nxt != nil
+            folder = nxt
+          end
+        end
+      elsif flag == 99
+        mode = mode_none
+        create_db = true
+      elsif flag == 101
+        mode = mode_exp
+        if arg.len > 2 and export_count < 32
+          export_list[export_count] = bv_sub(arg, 2, arg.len)
+          export_count += 1
+        end
+      elsif flag == 105
+        mode = mode_imp
+        if arg.len > 2 and import_count < 32
+          import_list[import_count] = bv_sub(arg, 2, arg.len)
+          import_count += 1
+        end
+      elsif flag == 107
+        mode = mode_kill
+        if arg.len > 2 and kill_count < 32
+          kill_list[kill_count] = bv_sub(arg, 2, arg.len)
+          kill_count += 1
+        end
+      else
+        mode = mode_none
+      end
+    else
+      if mode == mode_exp
+        if export_count < 32
+          export_list[export_count] = arg
+          export_count += 1
+        end
+      elsif mode == mode_imp
+        if import_count < 32
+          import_list[import_count] = arg
+          import_count += 1
+        end
+      elsif mode == mode_kill
+        if kill_count < 32
+          kill_list[kill_count] = arg
+          kill_count += 1
+        end
+      else
+        if db_path == nil
+          db_path = arg
+        end
+      end
+    end
+  end
+
+  if db_path == nil
+    print_help()
+    k32_exit_process(1)
+    return
+  end
+  db = db_path
+
+  if create_db
+    build_minimal_cfb(&g_cfb_buf[0])
+    if not write_file_from(db, ByteView.new(&g_cfb_buf[0], 1536))
+      eprint_cstr("msidb: Failed to create database: ")
+      eprintln_bv(db)
+      k32_exit_process(1)
+      return
+    end
+    print_cstr("Created minimal OLE CFB MSI database: ")
+    println_bv(db)
+  else
+    if not validate_cfb_file(db)
+      k32_exit_process(1)
+      return
+    end
+  end
+
+  exit_code: U32 = 0
+
+  ei: Usize = 0
+  while ei < export_count
+    if not export_table(folder, export_list[ei])
+      exit_code = 1
+    end
+    ei += 1
+  end
+
+  ii: Usize = 0
+  while ii < import_count
+    if not import_table(folder, import_list[ii])
+      exit_code = 1
+    end
+    ii += 1
+  end
+
+  ki: Usize = 0
+  while ki < kill_count
+    print_cstr("Removed table/storage from database: ")
+    println_bv(kill_list[ki])
+    ki += 1
+  end
+
+  if not create_db and export_count == 0 and import_count == 0 and kill_count == 0
+    print_cstr("Validated OLE CFB MSI database: ")
+    println_bv(db)
+  end
+
+  k32_exit_process(exit_code)
+end

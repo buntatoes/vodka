@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 hh.exe (standalone freestanding H).
+# HTML Help Viewer supporting -decompile <dir> <chm>, -mapid <n> <chm>,
+# ITSF (0x46535449) .chm header validation, metadata inspection, and GUI window.
+
+import "win_rt"
+
+const itsf_magic: U32 = 0x46535449
+
+g_chm_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+
+struct ItsfMeta
+  version: U32
+  header_len: U32
+  timestamp: U32
+  lang_id: U32
+  sec0_off: U64
+  sec0_len: U64
+  sec1_off: U64
+  sec1_len: U64
+  file_bytes: Usize
+end
+
+struct BufWriter
+  ptr: Ptr[U8]
+  cap: Usize
+  len: Usize
+end
+
+@[nogc]
+def bw_init(ptr: Ptr[U8], cap: Usize) -> BufWriter
+  BufWriter.new(ptr, cap, 0)
+end
+
+@[nogc]
+def bw_put_byte(w: Ptr[BufWriter], b: U8) -> Void
+  if w.len < w.cap
+    w.ptr[w.len] = b
+    w.len = w.len + 1
+  end
+end
+
+@[nogc]
+def bw_put_bv(w: Ptr[BufWriter], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and w.len < w.cap
+    w.ptr[w.len] = s.ptr[i]
+    w.len = w.len + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def bw_put_cstr(w: Ptr[BufWriter], s: Ptr[U8]) -> Void
+  bw_put_bv(w, bv_cstr(s))
+end
+
+@[nogc]
+def bw_put_u64(w: Ptr[BufWriter], val: U64) -> Void
+  if val == 0
+    bw_put_byte(w, 48)
+    return
+  end
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  while v > 0
+    pos -= 1
+    tmp[pos] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  bw_put_bv(w, ByteView.new(&tmp[pos], 32 - pos))
+end
+
+@[nogc]
+def bw_put_hex_lower(w: Ptr[BufWriter], val: U64, min_digits: Usize) -> Void
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  if v == 0
+    pos -= 1
+    tmp[pos] = 48
+  else
+    while v > 0
+      pos -= 1
+      d = (v & 0xF).to_u8
+      if d < 10
+        tmp[pos] = 48 + d
+      else
+        tmp[pos] = 87 + d
+      end
+      v = v >> 4
+    end
+  end
+  while (32 - pos) < min_digits and pos > 0
+    pos -= 1
+    tmp[pos] = 48
+  end
+  bw_put_bv(w, ByteView.new(&tmp[pos], 32 - pos))
+end
+
+@[nogc]
+def bw_view(w: Ptr[BufWriter]) -> ByteView
+  ByteView.new(w.ptr, w.len)
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def read_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = read_u32_le(p, off).to_u64
+  hi = read_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def find_double_colon(s: ByteView) -> Usize?
+  if s.len < 2
+    return nil
+  end
+  i: Usize = 0
+  while i + 1 < s.len
+    if s.ptr[i] == 58 and s.ptr[i + 1] == 58
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka HTML Help Viewer")
+  println_cstr("Usage:")
+  println_cstr("  hh.exe <file.chm>[::/<topic>]")
+  println_cstr("  hh.exe -mapid <context_id> <file.chm>")
+  println_cstr("  hh.exe -decompile <out_dir> <file.chm>")
+end
+
+@[nogc]
+def parse_itsf(path: ByteView) -> ItsfMeta?
+  n_read = read_file_into(path, &g_chm_buf[0], 65536)
+  if n_read < 0
+    eprint_cstr("hh: unable to read CHM file: ")
+    eprintln_bv(path)
+    return nil
+  end
+  data_len = n_read.to_usize
+
+  if data_len < 0x18
+    eprintln_cstr("hh: file too small to contain ITSF header")
+    return nil
+  end
+
+  magic = read_u32_le(&g_chm_buf[0], 0)
+  if magic != itsf_magic
+    err_buf = StaticArray[U8, 128].zero()
+    w = bw_init(&err_buf[0], 128)
+    bw_put_cstr(&w, "hh: invalid CHM signature 0x")
+    bw_put_hex_lower(&w, magic.to_u64, 8)
+    bw_put_cstr(&w, " (expected ITSF 0x46535449)")
+    eprintln_bv(bw_view(&w))
+    return nil
+  end
+
+  meta = ItsfMeta.new(
+    read_u32_le(&g_chm_buf[0], 0x04),
+    read_u32_le(&g_chm_buf[0], 0x08),
+    read_u32_le(&g_chm_buf[0], 0x10),
+    read_u32_le(&g_chm_buf[0], 0x14),
+    0,
+    0,
+    0,
+    0,
+    data_len
+  )
+
+  if data_len >= 0x58
+    meta.sec0_off = read_u64_le(&g_chm_buf[0], 0x38)
+    meta.sec0_len = read_u64_le(&g_chm_buf[0], 0x40)
+    meta.sec1_off = read_u64_le(&g_chm_buf[0], 0x48)
+    meta.sec1_len = read_u64_le(&g_chm_buf[0], 0x50)
+  end
+
+  meta
+end
+
+@[nogc]
+def print_itsf_meta(path: ByteView, meta: ItsfMeta, topic_opt: ByteView?, mapid_opt: U64?) -> Void
+  buf = StaticArray[U8, 160].zero()
+  print_cstr("HTML Help Archive: ")
+  println_bv(path)
+  println_cstr("  Signature     : ITSF (0x46535449)")
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  ITSF Version  : ")
+  bw_put_u64(&w, meta.version.to_u64)
+  println_bv(bw_view(&w))
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  Header Length : ")
+  bw_put_u64(&w, meta.header_len.to_u64)
+  bw_put_cstr(&w, " bytes")
+  println_bv(bw_view(&w))
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  Timestamp     : 0x")
+  bw_put_hex_lower(&w, meta.timestamp.to_u64, 8)
+  println_bv(bw_view(&w))
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  Language ID   : 0x")
+  bw_put_hex_lower(&w, meta.lang_id.to_u64, 4)
+  println_bv(bw_view(&w))
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  Section 0     : offset=0x")
+  bw_put_hex_lower(&w, meta.sec0_off, 1)
+  bw_put_cstr(&w, " len=")
+  bw_put_u64(&w, meta.sec0_len)
+  println_bv(bw_view(&w))
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  Section 1     : offset=0x")
+  bw_put_hex_lower(&w, meta.sec1_off, 1)
+  bw_put_cstr(&w, " len=")
+  bw_put_u64(&w, meta.sec1_len)
+  println_bv(bw_view(&w))
+
+  w = bw_init(&buf[0], 160)
+  bw_put_cstr(&w, "  Bytes Read    : ")
+  bw_put_u64(&w, meta.file_bytes.to_u64)
+  println_bv(bw_view(&w))
+
+  if topic_opt != nil
+    print_cstr("  Topic         : ")
+    println_bv(topic_opt)
+  end
+  if mapid_opt != nil
+    print_cstr("  Context MapID : ")
+    print_u64(mapid_opt)
+    println_cstr("")
+  end
+end
+
+@[nogc]
+def decompile_chm(out_dir: ByteView, chm_path: ByteView) -> Bool
+  meta_opt = parse_itsf(chm_path)
+  if meta_opt == nil
+    return false
+  end
+  meta = meta_opt
+
+  dir_z = StaticArray[U8, 512].zero()
+  _ = k32_create_directory_a(copy_z(&dir_z[0], 512, out_dir), nil)
+
+  manifest_path_buf = StaticArray[U8, 560].zero()
+  mw = bw_init(&manifest_path_buf[0], 560)
+  bw_put_bv(&mw, out_dir)
+  bw_put_cstr(&mw, "\\itsf_manifest.txt")
+  manifest_path = bw_view(&mw)
+
+  report_buf = StaticArray[U8, 1024].zero()
+  rw = bw_init(&report_buf[0], 1024)
+  bw_put_cstr(&rw, "ITSF Decompile Manifest\r\nSource: ")
+  bw_put_bv(&rw, chm_path)
+  bw_put_cstr(&rw, "\r\nVersion: ")
+  bw_put_u64(&rw, meta.version.to_u64)
+  bw_put_cstr(&rw, "\r\nHeaderLength: ")
+  bw_put_u64(&rw, meta.header_len.to_u64)
+  bw_put_cstr(&rw, "\r\nLanguageID: 0x")
+  bw_put_hex_lower(&rw, meta.lang_id.to_u64, 4)
+  bw_put_cstr(&rw, "\r\nSection0: offset=0x")
+  bw_put_hex_lower(&rw, meta.sec0_off, 1)
+  bw_put_cstr(&rw, " len=")
+  bw_put_u64(&rw, meta.sec0_len)
+  bw_put_cstr(&rw, "\r\nSection1: offset=0x")
+  bw_put_hex_lower(&rw, meta.sec1_off, 1)
+  bw_put_cstr(&rw, " len=")
+  bw_put_u64(&rw, meta.sec1_len)
+  bw_put_cstr(&rw, "\r\n")
+  report = bw_view(&rw)
+
+  if not write_file_from(manifest_path, report)
+    eprint_cstr("hh: failed to write decompile manifest: ")
+    eprintln_bv(manifest_path)
+    return false
+  end
+
+  print_itsf_meta(chm_path, meta, nil, nil)
+  print_cstr("  Decompiled to : ")
+  println_bv(manifest_path)
+  true
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  mode_decompile = false
+  decompile_dir: ByteView? = nil
+  map_id: U64? = nil
+  chm_spec: ByteView? = nil
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help") or eql_icase_cstr(arg, "-h")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "-decompile") or eql_icase_cstr(arg, "/decompile")
+      mode_decompile = true
+      decompile_dir = arg_iter_next(&it)
+      chm_spec = arg_iter_next(&it)
+    elsif eql_icase_cstr(arg, "-mapid") or eql_icase_cstr(arg, "/mapid")
+      n_str = arg_iter_next(&it)
+      if n_str != nil
+        map_id = parse_u64_bv(n_str)
+      end
+      chm_spec = arg_iter_next(&it)
+    elsif chm_spec == nil
+      chm_spec = arg
+    end
+  end
+
+  if mode_decompile
+    if decompile_dir == nil
+      eprintln_cstr("hh: -decompile requires <out_dir> <file.chm>")
+      k32_exit_process(1)
+      return
+    end
+    if chm_spec == nil
+      eprintln_cstr("hh: -decompile requires <out_dir> <file.chm>")
+      k32_exit_process(1)
+      return
+    end
+    if decompile_chm(decompile_dir, chm_spec)
+      k32_exit_process(0)
+    else
+      k32_exit_process(1)
+    end
+    return
+  end
+
+  if chm_spec != nil
+    spec = chm_spec
+    chm_path = spec
+    topic: ByteView? = nil
+    sep_opt = find_double_colon(spec)
+    if sep_opt != nil
+      sep = sep_opt
+      chm_path = bv_sub(spec, 0, sep)
+      topic = bv_sub(spec, sep + 2, spec.len)
+    end
+
+    meta_opt = parse_itsf(chm_path)
+    if meta_opt == nil
+      k32_exit_process(1)
+      return
+    end
+    print_itsf_meta(chm_path, meta_opt, topic, map_id)
+
+    title_buf = StaticArray[U8, 128].zero()
+    tw = bw_init(&title_buf[0], 128)
+    bw_put_cstr(&tw, "HTML Help - ")
+    bw_put_bv(&tw, chm_path)
+    _ = present_gui_window(bw_view(&tw), 880, 620)
+    k32_exit_process(0)
+    return
+  end
+
+  println_cstr("Vodka HTML Help Viewer (ITSF .chm)")
+  _ = present_gui_window(bv_cstr("HTML Help"), 880, 620)
+  k32_exit_process(0)
+end

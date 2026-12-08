@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka IDL Compiler (vodka-idl) -- CLI entry point and compilation driver.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+import "ast" as ast
+import "lexer" as lexer
+import "parser" as parser
+import "header_gen" as header_gen
+import "guid_gen" as guid_gen
+import "typelib" as typelib
+
+def last_index_of_byte(s: String, target: U8) -> Usize?
+  i = s.len
+  while i > 0
+    i -= 1
+    if s[i] == target
+      return i
+    end
+  end
+  nil
+end
+
+def path_basename(path: String) -> String
+  idx = last_index_of_byte(path, '/')
+  if idx != nil
+    return path.slice(idx + 1, path.len).to_string
+  end
+  path
+end
+
+def stem_without_ext(path: String) -> String
+  base = path_basename(path)
+  dot = last_index_of_byte(base, '.')
+  if dot != nil and dot > 0
+    return base.slice(0, dot).to_string
+  end
+  base
+end
+
+class CliConfig
+  in_path: String?
+  emit_header: Bool
+  header_out: String?
+  emit_guids: Bool
+  guids_out: String?
+  emit_typelib: Bool
+  typelib_out: String?
+  emit_proxy: Bool
+  proxy_out: String?
+  generic_out: String?
+  include_dirs: Array[String]
+  defines: Array[DefineInit]
+  show_help: Bool
+  show_version: Bool
+
+  def initialize()
+    @in_path = nil
+    @emit_header = false
+    @header_out = nil
+    @emit_guids = false
+    @guids_out = nil
+    @emit_typelib = false
+    @typelib_out = nil
+    @emit_proxy = false
+    @proxy_out = nil
+    @generic_out = nil
+    @include_dirs = Array[String].new()
+    @defines = Array[DefineInit].new()
+    @show_help = false
+    @show_version = false
+  end
+end
+
+def parse_define_arg(arg: String) -> DefineInit
+  eq = str.index_of(arg, "=")
+  if eq != nil
+    return DefineInit.new(arg.slice(0, eq).to_string, arg.slice(eq + 1, arg.len).to_string)
+  end
+  DefineInit.new(arg, "1")
+end
+
+def parse_cli_args(args: Array[String]) -> Result[CliConfig, String]
+  cfg = CliConfig.new()
+
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    if arg == "--help"
+      cfg.show_help = true
+      return Result[CliConfig, String].ok(cfg)
+    elsif arg == "--version"
+      cfg.show_version = true
+      return Result[CliConfig, String].ok(cfg)
+    elsif arg == "-h"
+      cfg.emit_header = true
+    elsif arg == "-H"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.emit_header = true
+      cfg.header_out = args[i]
+    elsif arg == "-u"
+      cfg.emit_guids = true
+    elsif arg == "-U"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.emit_guids = true
+      cfg.guids_out = args[i]
+    elsif arg == "-t"
+      cfg.emit_typelib = true
+    elsif arg == "-T"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.emit_typelib = true
+      cfg.typelib_out = args[i]
+    elsif arg == "-p"
+      cfg.emit_proxy = true
+    elsif arg == "-P"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.emit_proxy = true
+      cfg.proxy_out = args[i]
+    elsif arg == "-o"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.generic_out = args[i]
+    elsif arg == "-I"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.include_dirs.push(args[i])
+    elsif str.starts_with(arg, "-I") and arg.len > 2
+      cfg.include_dirs.push(arg.slice(2, arg.len).to_string)
+    elsif arg == "-D"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.defines.push(parse_define_arg(args[i]))
+    elsif str.starts_with(arg, "-D") and arg.len > 2
+      cfg.defines.push(parse_define_arg(arg.slice(2, arg.len).to_string))
+    elsif arg.len > 0 and arg[0] != '-'
+      cfg.in_path = arg
+    else
+      return Result[CliConfig, String].err("UnknownOption")
+    end
+    i += 1
+  end
+
+  # Apply -o override if a single output mode was selected or infer from extension
+  out_p = cfg.generic_out
+  if out_p != nil
+    mode_count: Usize = 0
+    if cfg.emit_header
+      mode_count += 1
+    end
+    if cfg.emit_guids
+      mode_count += 1
+    end
+    if cfg.emit_typelib
+      mode_count += 1
+    end
+    if cfg.emit_proxy
+      mode_count += 1
+    end
+    if mode_count == 1
+      if cfg.emit_header and cfg.header_out == nil
+        cfg.header_out = out_p
+      end
+      if cfg.emit_guids and cfg.guids_out == nil
+        cfg.guids_out = out_p
+      end
+      if cfg.emit_typelib and cfg.typelib_out == nil
+        cfg.typelib_out = out_p
+      end
+      if cfg.emit_proxy and cfg.proxy_out == nil
+        cfg.proxy_out = out_p
+      end
+    elsif mode_count == 0
+      if str.ends_with(out_p, ".tlb")
+        cfg.emit_typelib = true
+        cfg.typelib_out = out_p
+      elsif str.ends_with(out_p, "_i.c")
+        cfg.emit_guids = true
+        cfg.guids_out = out_p
+      elsif str.ends_with(out_p, "_p.c")
+        cfg.emit_proxy = true
+        cfg.proxy_out = out_p
+      else
+        cfg.emit_header = true
+        cfg.header_out = out_p
+      end
+    end
+  end
+
+  if !cfg.emit_header and !cfg.emit_guids and !cfg.emit_typelib and !cfg.emit_proxy
+    cfg.emit_header = true
+  end
+
+  Result[CliConfig, String].ok(cfg)
+end
+
+class CompileResult
+  header: String?
+  guids: String?
+  proxy: String?
+  typelib_bin: Array[U8]?
+
+  def initialize()
+    @header = nil
+    @guids = nil
+    @proxy = nil
+    @typelib_bin = nil
+  end
+end
+
+class CompileOptions
+  stem: String
+  header_name: String
+  emit_header: Bool
+  emit_guids: Bool
+  emit_proxy: Bool
+  emit_typelib: Bool
+  pp_opts: PreprocessOptions
+
+  def initialize()
+    @stem = "output"
+    @header_name = "output.h"
+    @emit_header = true
+    @emit_guids = false
+    @emit_proxy = false
+    @emit_typelib = false
+    @pp_opts = PreprocessOptions.new()
+  end
+end
+
+# End-to-end COM/MIDL compilation pipeline.
+def compile_idl(source: String, opts: CompileOptions) -> Result[CompileResult, String]
+  unit = parser.parse_source(source, opts.pp_opts)?
+  res = CompileResult.new()
+
+  if opts.emit_header
+    res.header = header_gen.emit_header(unit, opts.header_name)
+  end
+  if opts.emit_guids
+    res.guids = guid_gen.emit_guid_source(unit)
+  end
+  if opts.emit_proxy
+    res.proxy = guid_gen.emit_proxy_stub_source(unit, opts.stem, opts.header_name)
+  end
+  if opts.emit_typelib
+    res.typelib_bin = typelib.serialize_typelib(unit)
+  end
+
+  Result[CompileResult, String].ok(res)
+end
+
+def print_help() -> Void
+  puts("Usage: vodka-idl [OPTIONS] <input.idl>")
+  puts("Vodka COM/MIDL/TypeLib Compiler (.idl -> .h, _i.c, _p.c, .tlb).")
+  puts("")
+  puts("Options:")
+  puts("  -h              Generate C/C++ COM header (<stem>.h)")
+  puts("  -H <file.h>     Generate C/C++ COM header to <file.h>")
+  puts("  -u              Generate IID/CLSID/LIBID definitions (<stem>_i.c)")
+  puts("  -U <file_i.c>   Generate GUID definitions to <file_i.c>")
+  puts("  -t              Generate binary MSFT TypeLib (<stem>.tlb)")
+  puts("  -T <file.tlb>   Generate binary MSFT TypeLib to <file.tlb>")
+  puts("  -p              Generate RPC proxy/stub source (<stem>_p.c)")
+  puts("  -P <file_p.c>   Generate RPC proxy/stub source to <file_p.c>")
+  puts("  -I <incdir>     Add preprocessor include directory")
+  puts("  -D <macro[=v]>  Define preprocessor macro")
+  puts("  -o <out>        Override output path")
+  puts("  --help          Display this help message")
+  puts("  --version       Display version information")
+end
+
+def main() -> I32
+  raw = env.args()
+  arg_list = Array[String].new()
+  i: Usize = 1
+  while i < raw.len
+    arg_list.push(raw[i])
+    i += 1
+  end
+
+  match parse_cli_args(arg_list)
+  when .err(e)
+    process.eputs("vodka-idl: argument error: #{e}")
+    return 2
+  when .ok(cfg)
+    if cfg.show_help
+      print_help()
+      return 0
+    end
+    if cfg.show_version
+      puts("vodka-idl 1.0.0 (Vodka COM/MIDL/TypeLib compiler)")
+      return 0
+    end
+
+    in_path = cfg.in_path
+    if in_path == nil
+      process.eputs("vodka-idl: missing input .idl file (use --help for usage)")
+      return 1
+    end
+
+    src_opt = fs.read_file(in_path)
+    if src_opt == nil
+      process.eputs("vodka-idl: failed to read input file")
+      return 1
+    end
+    source = src_opt
+
+    stem = stem_without_ext(in_path)
+    hdr_path = cfg.header_out ?? "#{stem}.h"
+
+    opts = CompileOptions.new()
+    opts.stem = stem
+    opts.header_name = path_basename(hdr_path)
+    opts.emit_header = cfg.emit_header
+    opts.emit_guids = cfg.emit_guids
+    opts.emit_proxy = cfg.emit_proxy
+    opts.emit_typelib = cfg.emit_typelib
+    opts.pp_opts.defines = cfg.defines
+    opts.pp_opts.include_dirs = cfg.include_dirs
+
+    match compile_idl(source, opts)
+    when .err(e)
+      process.eputs("vodka-idl: compile error: #{e}")
+      return 1
+    when .ok(res)
+      hdata = res.header
+      if hdata != nil
+        if !fs.write_file(hdr_path, hdata)
+          process.eputs("vodka-idl: failed to write header file")
+          return 1
+        end
+      end
+
+      gdata = res.guids
+      if gdata != nil
+        gpath = cfg.guids_out ?? "#{stem}_i.c"
+        if !fs.write_file(gpath, gdata)
+          process.eputs("vodka-idl: failed to write GUID source file")
+          return 1
+        end
+      end
+
+      pdata = res.proxy
+      if pdata != nil
+        ppath = cfg.proxy_out ?? "#{stem}_p.c"
+        if !fs.write_file(ppath, pdata)
+          process.eputs("vodka-idl: failed to write proxy/stub source file")
+          return 1
+        end
+      end
+
+      tdata = res.typelib_bin
+      if tdata != nil
+        tpath = cfg.typelib_out ?? "#{stem}.tlb"
+        sl = tdata.as_slice
+        if fs.c_write_file(tpath.cstr, sl.ptr, sl.len) != 0
+          process.eputs("vodka-idl: failed to write TypeLib file")
+          return 1
+        end
+      end
+
+      return 0
+    end
+  end
+  1
+end

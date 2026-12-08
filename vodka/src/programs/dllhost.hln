@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 COM+ Surrogate Process Host (dllhost.exe, standalone freestanding H).
+# Handles /Processid:{CLSID}, queries HKCR\CLSID\<id>\InprocServer32,
+# and loads the surrogate DLL when present.
+
+import "win_rt"
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka COM+ Surrogate Host (dllhost.exe)")
+  println_cstr("Usage: dllhost.exe /Processid:{CLSID} [--status] [--once]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  /Processid:<CLSID>  COM AppID/CLSID to host in a surrogate process")
+  println_cstr("  --status            Display COM+ surrogate host status")
+  println_cstr("  --once              Initialize surrogate once and exit")
+  println_cstr("  /?, --help          Show this help message")
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, len_ptr: Ptr[Usize], s: ByteView) -> Void
+  cur = len_ptr.*
+  if cur >= cap
+    return
+  end
+  avail = cap - cur
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    dst[cur + i] = s.ptr[i]
+    i += 1
+  end
+  len_ptr.* = cur + n
+end
+
+@[nogc]
+def format_u64_into(val: U64, buf: Ptr[U8]) -> ByteView
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  if v == 0
+    pos -= 1
+    tmp[pos] = 48
+  else
+    while v > 0
+      pos -= 1
+      tmp[pos] = (48 + (v % 10)).to_u8
+      v = v / 10
+    end
+  end
+  n = 32 - pos
+  i: Usize = 0
+  while i < n
+    buf[i] = tmp[pos + i]
+    i += 1
+  end
+  ByteView.new(buf, n)
+end
+
+@[nogc]
+def load_surrogate(clsid: ByteView) -> U32
+  if clsid.len == 0
+    eprintln_cstr("dllhost.exe: empty CLSID provided to /Processid.")
+    return 1
+  end
+
+  pid_buf = StaticArray[U8, 32].zero()
+  pid_str = format_u64_into(k32_get_current_process_id().to_u64, &pid_buf[0])
+
+  surr_key_buf = StaticArray[U8, 256].zero()
+  surr_key_len: Usize = 0
+  append_bv(&surr_key_buf[0], 256, &surr_key_len, bv_cstr("SYSTEM\\CurrentControlSet\\Control\\COM3\\Surrogates\\"))
+  append_bv(&surr_key_buf[0], 256, &surr_key_len, clsid)
+  surr_key = ByteView.new(&surr_key_buf[0], surr_key_len)
+
+  if surr_key.len > 0
+    _ = reg_set_string(c_hkey_lm(), surr_key, bv_cstr("HostPid"), pid_str)
+    _ = reg_set_string(c_hkey_lm(), surr_key, bv_cstr("State"), bv_cstr("ACTIVE"))
+  end
+
+  print_cstr("dllhost.exe: COM+ surrogate for ")
+  println_bv(clsid)
+
+  inproc_key_buf = StaticArray[U8, 256].zero()
+  inproc_len: Usize = 0
+  append_bv(&inproc_key_buf[0], 256, &inproc_len, bv_cstr("CLSID\\"))
+  append_bv(&inproc_key_buf[0], 256, &inproc_len, clsid)
+  append_bv(&inproc_key_buf[0], 256, &inproc_len, bv_cstr("\\InprocServer32"))
+  inproc_key = ByteView.new(&inproc_key_buf[0], inproc_len)
+
+  dll_buf = StaticArray[U8, 512].zero()
+  dll_len = reg_query_string(c_hkey_cr(), inproc_key, bv_cstr(""), &dll_buf[0], 512)
+  if dll_len <= 0
+    dll_len = reg_query_string(c_hkey_cr(), inproc_key, bv_cstr("DllPath"), &dll_buf[0], 512)
+  end
+
+  if dll_len <= 0
+    appid_key_buf = StaticArray[U8, 256].zero()
+    appid_len: Usize = 0
+    append_bv(&appid_key_buf[0], 256, &appid_len, bv_cstr("AppID\\"))
+    append_bv(&appid_key_buf[0], 256, &appid_len, clsid)
+    if appid_len > 0
+      dll_len = reg_query_string(c_hkey_cr(), ByteView.new(&appid_key_buf[0], appid_len), bv_cstr("DllSurrogate"), &dll_buf[0], 512)
+    end
+  end
+
+  if dll_len > 0
+    path = ByteView.new(&dll_buf[0], dll_len.to_usize)
+    print_cstr("  InprocServer32 : ")
+    println_bv(path)
+    zbuf = StaticArray[U8, 512].zero()
+    mod = k32_load_library_a(copy_z(&zbuf[0], 512, path))
+    if mod != 0
+      has_factory = k32_get_proc_address(mod, "DllGetClassObject") != nil
+      has_unload = k32_get_proc_address(mod, "DllCanUnloadNow") != nil
+      print_cstr("  Surrogate DLL  : LOADED (DllGetClassObject=")
+      if has_factory
+        print_cstr("yes")
+      else
+        print_cstr("no")
+      end
+      print_cstr(", DllCanUnloadNow=")
+      if has_unload
+        print_cstr("yes")
+      else
+        print_cstr("no")
+      end
+      println_cstr(")")
+      if surr_key.len > 0
+        _ = reg_set_string(c_hkey_lm(), surr_key, bv_cstr("Module"), path)
+      end
+    else
+      println_cstr("  Surrogate DLL  : registered (module not loaded in current environment)")
+    end
+    return 0
+  end
+
+  println_cstr("  InprocServer32 : not registered in HKCR\\CLSID")
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  has_pid = false
+  process_id = bv_cstr("")
+  show_status = false
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif starts_with_icase_cstr(arg, "/Processid:") or starts_with_icase_cstr(arg, "-Processid:")
+      process_id = bv_sub(arg, 11, arg.len)
+      has_pid = true
+    elsif eql_icase_cstr(arg, "/Processid") or eql_icase_cstr(arg, "-Processid")
+      nxt = arg_iter_next(&args)
+      if nxt == nil
+        eprintln_cstr("dllhost.exe: /Processid requires a CLSID value.")
+        k32_exit_process(1)
+        return
+      end
+      process_id = nxt
+      has_pid = true
+    elsif eql_icase_cstr(arg, "--status") or eql_icase_cstr(arg, "/status")
+      show_status = true
+    elsif eql_icase_cstr(arg, "--once") or eql_icase_cstr(arg, "/once")
+      # Single-pass exit mode.
+    else
+      eprint_cstr("dllhost.exe: unrecognized argument: ")
+      eprintln_bv(arg)
+      k32_exit_process(1)
+      return
+    end
+  end
+
+  if has_pid
+    k32_exit_process(load_surrogate(process_id))
+    return
+  end
+
+  if show_status
+    println_cstr("COM+ Surrogate Host (dllhost.exe)")
+    print_cstr("  State    : READY\r\n  Host PID : ")
+    print_u64(k32_get_current_process_id().to_u64)
+    println_cstr("")
+    k32_exit_process(0)
+    return
+  end
+
+  println_cstr("COM+ Surrogate Host (dllhost.exe) ready. Specify /Processid:{CLSID} to host a component.")
+  k32_exit_process(0)
+end
