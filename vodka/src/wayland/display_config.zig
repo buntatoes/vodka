@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const display = @import("display.zig");
+const dc_h = @import("display_config_core_h");
 
 // Win32 DEVMODEW field flags
 pub const DM_POSITION: u32 = 0x00000020;
@@ -159,65 +160,9 @@ pub const DevModeW = struct {
     logical_height: u32 = 0,
 };
 
-fn rectsOverlapStrictly(a: display.Rect, b: display.Rect) bool {
-    return a.x < b.x + b.width and b.x < a.x + a.width and
-        a.y < b.y + b.height and b.y < a.y + a.height;
-}
-
-fn alignPerpendicular(
-    u_pos: i32,
-    u_size: i32,
-    p_pos: i32,
-    p_size: i32,
-    p_phys_pos: i32,
-    p_phys_size: i32,
-    u_phys_size: i32,
-    p_scale_120: u32,
-) i32 {
-    if (u_pos == p_pos) return p_phys_pos;
-    if (u_pos + u_size == p_pos + p_size) return p_phys_pos + p_phys_size - u_phys_size;
-    // Detect centered alignment along the shared edge (within 2 logical pixels for fractional rounding)
-    const center_diff = (2 * (u_pos - p_pos) + u_size) - p_size;
-    if (@abs(center_diff) <= 2) {
-        return p_phys_pos + @divTrunc(p_phys_size - u_phys_size, 2);
-    }
-    return p_phys_pos + display.logicalToPhysical(u_pos - p_pos, p_scale_120);
-}
-
-fn edgeAdjacencyDistance(lu: display.Rect, lp: display.Rect) struct {
-    side: enum { none, right, left, bottom, top },
-    manhattan: i64,
-} {
-    const tol: i32 = 2;
-    const vert_overlap = lu.y < lp.y + lp.height and lp.y < lu.y + lu.height;
-    const horiz_overlap = lu.x < lp.x + lp.width and lp.x < lu.x + lu.width;
-
-    if (vert_overlap and @abs(lu.x - (lp.x + lp.width)) <= tol) {
-        return .{ .side = .right, .manhattan = 0 };
-    }
-    if (vert_overlap and @abs((lu.x + lu.width) - lp.x) <= tol) {
-        return .{ .side = .left, .manhattan = 0 };
-    }
-    if (horiz_overlap and @abs(lu.y - (lp.y + lp.height)) <= tol) {
-        return .{ .side = .bottom, .manhattan = 0 };
-    }
-    if (horiz_overlap and @abs((lu.y + lu.height) - lp.y) <= tol) {
-        return .{ .side = .top, .manhattan = 0 };
-    }
-
-    const dx: i64 = if (lu.x >= lp.x + lp.width)
-        @as(i64, lu.x) - @as(i64, lp.x + lp.width)
-    else if (lp.x >= lu.x + lu.width)
-        @as(i64, lp.x) - @as(i64, lu.x + lu.width)
-    else
-        0;
-    const dy: i64 = if (lu.y >= lp.y + lp.height)
-        @as(i64, lu.y) - @as(i64, lp.y + lp.height)
-    else if (lp.y >= lu.y + lu.height)
-        @as(i64, lp.y) - @as(i64, lu.y + lu.height)
-    else
-        0;
-    return .{ .side = .none, .manhattan = dx + dy };
+comptime {
+    std.debug.assert(@sizeOf(display.Rect) == @sizeOf(dc_h.HRect));
+    std.debug.assert(@sizeOf(PointL) == @sizeOf(dc_h.HPointL));
 }
 
 pub const MonitorTopology = struct {
@@ -285,129 +230,13 @@ pub const MonitorTopology = struct {
 
         // Pass 2: place all monitors in unified physical-pixel space anchored at primary (0, 0),
         // preserving logical adjacency without overlaps or gaps across heterogeneous DPIs.
-        const placed = try allocator.alloc(bool, outputs.len);
-        defer allocator.free(placed);
-        @memset(placed, false);
-        placed[topo.primary_index] = true;
-
-        var placed_count: usize = 1;
-        while (placed_count < outputs.len) {
-            var best_u: usize = 0;
-            var best_p: usize = topo.primary_index;
-            var best_side: @TypeOf(edgeAdjacencyDistance(.{}, .{}).side) = .none;
-            var best_dist: i64 = std.math.maxInt(i64);
-            var found = false;
-
-            for (0..outputs.len) |u| {
-                if (placed[u]) continue;
-                for (0..outputs.len) |p| {
-                    if (!placed[p]) continue;
-                    const adj = edgeAdjacencyDistance(topo.logical_rects.items[u], topo.logical_rects.items[p]);
-                    if (adj.side != .none) {
-                        if (!found or best_side == .none) {
-                            best_u = u;
-                            best_p = p;
-                            best_side = adj.side;
-                            best_dist = 0;
-                            found = true;
-                        }
-                    } else if (!found or (best_side == .none and adj.manhattan < best_dist)) {
-                        best_u = u;
-                        best_p = p;
-                        best_side = .none;
-                        best_dist = adj.manhattan;
-                        found = true;
-                    }
-                }
-            }
-
-            const lu = topo.logical_rects.items[best_u];
-            const lp = topo.logical_rects.items[best_p];
-            const pp = topo.physical_rects.items[best_p];
-            const p_scale = topo.scales_120.items[best_p];
-            var pu = topo.physical_rects.items[best_u];
-
-            switch (best_side) {
-                .right => {
-                    pu.x = pp.x + pp.width;
-                    pu.y = alignPerpendicular(lu.y, lu.height, lp.y, lp.height, pp.y, pp.height, pu.height, p_scale);
-                },
-                .left => {
-                    pu.x = pp.x - pu.width;
-                    pu.y = alignPerpendicular(lu.y, lu.height, lp.y, lp.height, pp.y, pp.height, pu.height, p_scale);
-                },
-                .bottom => {
-                    pu.y = pp.y + pp.height;
-                    pu.x = alignPerpendicular(lu.x, lu.width, lp.x, lp.width, pp.x, pp.width, pu.width, p_scale);
-                },
-                .top => {
-                    pu.y = pp.y - pu.height;
-                    pu.x = alignPerpendicular(lu.x, lu.width, lp.x, lp.width, pp.x, pp.width, pu.width, p_scale);
-                },
-                .none => {
-                    const dx_right = lu.x - (lp.x + lp.width);
-                    const dx_left = lp.x - (lu.x + lu.width);
-                    const dy_bottom = lu.y - (lp.y + lp.height);
-                    const dy_top = lp.y - (lu.y + lu.height);
-                    const sep_x = @max(dx_right, dx_left);
-                    const sep_y = @max(dy_bottom, dy_top);
-
-                    if (sep_x >= sep_y) {
-                        if (dx_right >= dx_left) {
-                            pu.x = pp.x + pp.width + display.logicalToPhysical(@max(0, dx_right), p_scale);
-                        } else {
-                            pu.x = pp.x - pu.width - display.logicalToPhysical(@max(0, dx_left), p_scale);
-                        }
-                        pu.y = alignPerpendicular(lu.y, lu.height, lp.y, lp.height, pp.y, pp.height, pu.height, p_scale);
-                    } else {
-                        if (dy_bottom >= dy_top) {
-                            pu.y = pp.y + pp.height + display.logicalToPhysical(@max(0, dy_bottom), p_scale);
-                        } else {
-                            pu.y = pp.y - pu.height - display.logicalToPhysical(@max(0, dy_top), p_scale);
-                        }
-                        pu.x = alignPerpendicular(lu.x, lu.width, lp.x, lp.width, pp.x, pp.width, pu.width, p_scale);
-                    }
-                },
-            }
-
-            // Guarantee strict non-overlap against every already-placed monitor.
-            var attempts: usize = 0;
-            while (attempts < outputs.len * 2) : (attempts += 1) {
-                var collided = false;
-                for (0..outputs.len) |q| {
-                    if (!placed[q]) continue;
-                    const pq = topo.physical_rects.items[q];
-                    if (rectsOverlapStrictly(pu, pq)) {
-                        collided = true;
-                        const push_right = (pq.x + pq.width) - pu.x;
-                        const push_left = (pu.x + pu.width) - pq.x;
-                        const push_down = (pq.y + pq.height) - pu.y;
-                        const push_up = (pu.y + pu.height) - pq.y;
-                        const min_x = @min(push_right, push_left);
-                        const min_y = @min(push_down, push_up);
-                        if (min_x <= min_y) {
-                            if (push_right <= push_left) {
-                                pu.x = pq.x + pq.width;
-                            } else {
-                                pu.x = pq.x - pu.width;
-                            }
-                        } else {
-                            if (push_down <= push_up) {
-                                pu.y = pq.y + pq.height;
-                            } else {
-                                pu.y = pq.y - pu.height;
-                            }
-                        }
-                        break;
-                    }
-                }
-                if (!collided) break;
-            }
-
-            topo.physical_rects.items[best_u] = pu;
-            placed[best_u] = true;
-            placed_count += 1;
-        }
+        dc_h.display_config_core_h__dc_solve_physical_layout(
+            @ptrCast(topo.logical_rects.items.ptr),
+            @ptrCast(topo.physical_rects.items.ptr),
+            topo.scales_120.items.ptr,
+            outputs.len,
+            topo.primary_index,
+        );
 
         // Pass 3: emit DISPLAYCONFIG paths/modes, DEVMODEW physical modes, and MONITORINFO descriptors.
         const adapter = Luid{ .low_part = 0x00010000, .high_part = 0 };
@@ -506,12 +335,9 @@ pub const MonitorTopology = struct {
     }
 
     pub fn monitorAtLogicalPoint(self: *const MonitorTopology, x: i32, y: i32) ?usize {
-        for (self.logical_rects.items, 0..) |r, idx| {
-            if (x >= r.x and x < r.x + r.width and y >= r.y and y < r.y + r.height) {
-                return idx;
-            }
-        }
-        return null;
+        if (self.logical_rects.items.len == 0) return null;
+        const idx = dc_h.display_config_core_h__dc_monitor_at_point(@constCast(@ptrCast(self.logical_rects.items.ptr)), self.logical_rects.items.len, x, y);
+        return if (idx < 0) null else @intCast(idx);
     }
 
     pub fn monitorIndexAtLogical(self: *const MonitorTopology, x: i32, y: i32) ?usize {
@@ -519,12 +345,9 @@ pub const MonitorTopology = struct {
     }
 
     pub fn monitorAtPhysicalPoint(self: *const MonitorTopology, x: i32, y: i32) ?usize {
-        for (self.physical_rects.items, 0..) |r, idx| {
-            if (x >= r.x and x < r.x + r.width and y >= r.y and y < r.y + r.height) {
-                return idx;
-            }
-        }
-        return null;
+        if (self.physical_rects.items.len == 0) return null;
+        const idx = dc_h.display_config_core_h__dc_monitor_at_point(@constCast(@ptrCast(self.physical_rects.items.ptr)), self.physical_rects.items.len, x, y);
+        return if (idx < 0) null else @intCast(idx);
     }
 
     pub fn monitorInfo(self: *const MonitorTopology, idx: usize) ?MonitorInfo {
@@ -541,33 +364,23 @@ pub const MonitorTopology = struct {
     }
 
     pub fn hasOverlappingPhysicalMonitors(self: *const MonitorTopology) bool {
-        const rects = self.physical_rects.items;
-        for (rects, 0..) |a, i| {
-            for (rects[i + 1 ..]) |b| {
-                if (rectsOverlapStrictly(a, b)) return true;
-            }
-        }
-        return false;
+        if (self.physical_rects.items.len < 2) return false;
+        return dc_h.display_config_core_h__dc_has_overlapping_rects(@constCast(@ptrCast(self.physical_rects.items.ptr)), self.physical_rects.items.len);
     }
 
     /// Convert an anchored Wayland logical point to unified Win32 physical virtual screen coordinates.
     pub fn logicalToPhysical(self: *const MonitorTopology, x: i32, y: i32) PointL {
-        const hit = self.monitorAtLogicalPoint(x, y);
-        const idx = hit orelse self.primary_index;
-        if (idx >= self.logical_rects.items.len) return .{ .x = x, .y = y };
-        const lr = self.logical_rects.items[idx];
-        const pr = self.physical_rects.items[idx];
-        const scale = self.scales_120.items[idx];
-        var local_px = display.logicalToPhysical(x - lr.x, scale);
-        var local_py = display.logicalToPhysical(y - lr.y, scale);
-        if (hit != null) {
-            local_px = std.math.clamp(local_px, 0, pr.width - 1);
-            local_py = std.math.clamp(local_py, 0, pr.height - 1);
-        }
-        return .{
-            .x = pr.x + local_px,
-            .y = pr.y + local_py,
-        };
+        if (self.logical_rects.items.len == 0) return .{ .x = x, .y = y };
+        const p = dc_h.display_config_core_h__dc_logical_point_to_physical(
+            @constCast(@ptrCast(self.logical_rects.items.ptr)),
+            @constCast(@ptrCast(self.physical_rects.items.ptr)),
+            @constCast(self.scales_120.items.ptr),
+            self.logical_rects.items.len,
+            self.primary_index,
+            x,
+            y,
+        );
+        return .{ .x = p.x, .y = p.y };
     }
 
     pub fn logicalPointToPhysical(self: *const MonitorTopology, x: i32, y: i32) PointL {
@@ -576,22 +389,17 @@ pub const MonitorTopology = struct {
 
     /// Convert a unified Win32 physical virtual screen point back to anchored Wayland logical coordinates.
     pub fn physicalToLogical(self: *const MonitorTopology, phys_x: i32, phys_y: i32) PointL {
-        const hit = self.monitorAtPhysicalPoint(phys_x, phys_y);
-        const idx = hit orelse self.primary_index;
-        if (idx >= self.logical_rects.items.len) return .{ .x = phys_x, .y = phys_y };
-        const lr = self.logical_rects.items[idx];
-        const pr = self.physical_rects.items[idx];
-        const scale = self.scales_120.items[idx];
-        var local_lx = display.physicalToLogical(phys_x - pr.x, scale);
-        var local_ly = display.physicalToLogical(phys_y - pr.y, scale);
-        if (hit != null) {
-            local_lx = std.math.clamp(local_lx, 0, lr.width - 1);
-            local_ly = std.math.clamp(local_ly, 0, lr.height - 1);
-        }
-        return .{
-            .x = lr.x + local_lx,
-            .y = lr.y + local_ly,
-        };
+        if (self.logical_rects.items.len == 0) return .{ .x = phys_x, .y = phys_y };
+        const p = dc_h.display_config_core_h__dc_physical_point_to_logical(
+            @constCast(@ptrCast(self.logical_rects.items.ptr)),
+            @constCast(@ptrCast(self.physical_rects.items.ptr)),
+            @constCast(self.scales_120.items.ptr),
+            self.logical_rects.items.len,
+            self.primary_index,
+            phys_x,
+            phys_y,
+        );
+        return .{ .x = p.x, .y = p.y };
     }
 
     /// Convert a physical coordinate on monitor `monitor_idx` back to anchored Win32 logical coordinates.
@@ -601,29 +409,15 @@ pub const MonitorTopology = struct {
         const pr = self.physical_rects.items[monitor_idx];
         const scale = self.scales_120.items[monitor_idx];
         return .{
-            .x = lr.x + display.physicalToLogical(phys_x - pr.x, scale),
-            .y = lr.y + display.physicalToLogical(phys_y - pr.y, scale),
+            .x = lr.x + dc_h.display_config_core_h__dc_physical_to_logical_scalar(phys_x - pr.x, scale),
+            .y = lr.y + dc_h.display_config_core_h__dc_physical_to_logical_scalar(phys_y - pr.y, scale),
         };
     }
 
     fn boundingRect(rects: []const display.Rect) display.Rect {
         if (rects.len == 0) return .{};
-        var min_x: i32 = std.math.maxInt(i32);
-        var min_y: i32 = std.math.maxInt(i32);
-        var max_x: i32 = std.math.minInt(i32);
-        var max_y: i32 = std.math.minInt(i32);
-        for (rects) |r| {
-            if (r.x < min_x) min_x = r.x;
-            if (r.y < min_y) min_y = r.y;
-            if (r.x + r.width > max_x) max_x = r.x + r.width;
-            if (r.y + r.height > max_y) max_y = r.y + r.height;
-        }
-        return .{
-            .x = min_x,
-            .y = min_y,
-            .width = max_x - min_x,
-            .height = max_y - min_y,
-        };
+        const r = dc_h.display_config_core_h__dc_bounding_rect(@constCast(@ptrCast(rects.ptr)), rects.len);
+        return .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height };
     }
 };
 

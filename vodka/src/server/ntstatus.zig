@@ -55,19 +55,19 @@ extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 pub fn currentNtTime() i64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     _ = clock_gettime(CLOCK_REALTIME, &ts);
-    return srv_h.F_srv_nt_current_time(ts.tv_sec, ts.tv_nsec);
+    return srv_h.server_core_h__srv_nt_current_time(ts.tv_sec, ts.tv_nsec);
 }
 
 /// Monotonic server clock in 100ns NT ticks.
 pub fn monotonicTicks() i64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     _ = clock_gettime(CLOCK_MONOTONIC, &ts);
-    return srv_h.F_srv_nt_monotonic_ticks(ts.tv_sec, ts.tv_nsec);
+    return srv_h.server_core_h__srv_nt_monotonic_ticks(ts.tv_sec, ts.tv_nsec);
 }
 
 /// Convert a relative (negative) or absolute (positive) NT timeout to an absolute monotonic deadline.
 pub fn timeoutToDeadline(timeout: i64, now_mono: i64, now_wall: i64) i64 {
-    return srv_h.F_srv_timeout_to_deadline(timeout, now_mono, now_wall);
+    return srv_h.server_core_h__srv_timeout_to_deadline(timeout, now_mono, now_wall);
 }
 
 test "NT clock and timeout conversions" {

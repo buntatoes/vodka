@@ -1,0 +1,272 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for vodka-mc (lexer, escapes, parser, header/rc/bin emitters, UTF-16LE, CLI).
+
+import "std/str" as str
+import "std/test" as t
+import "core" as mc
+
+def expect_tok_kind(lex: Lexer, expected: String, msg: String) -> Token
+  match lex.next_token()
+  when .err(e)
+    t.assert(false, "#{msg}: lex error #{e}")
+    return Token.new(TokenKind.tk_eof, "", 0, 0)
+  when .ok(tok)
+    t.assert_eq(mc.token_kind_label(tok.kind), expected, msg)
+    return tok
+  end
+  Token.new(TokenKind.tk_eof, "", 0, 0)
+end
+
+def test_lexer_tokens_and_numbers() -> Void
+  src = ";// Header doc comment\n"
+  src = src + "; Regular comment\n"
+  src = src + "MessageIdTypedef=DWORD\n"
+  src = src + "SeverityNames=(Success=0x0:STATUS_SEVERITY_SUCCESS)\n"
+  src = src + "OutputBase=16\n"
+
+  lex = Lexer.new(src)
+  t0 = expect_tok_kind(lex, "comment_copy", "comment_copy")
+  t.assert_eq(t0.text, " Header doc comment", "doc comment text")
+  _ = expect_tok_kind(lex, "newline", "nl1")
+  _ = expect_tok_kind(lex, "comment", "comment")
+  _ = expect_tok_kind(lex, "newline", "nl2")
+
+  _ = expect_tok_kind(lex, "kw_message_id_typedef", "typedef kw")
+  _ = expect_tok_kind(lex, "equals", "eq1")
+  td = expect_tok_kind(lex, "identifier", "DWORD id")
+  t.assert_eq(td.text, "DWORD", "DWORD text")
+  _ = expect_tok_kind(lex, "newline", "nl3")
+
+  _ = expect_tok_kind(lex, "kw_severity_names", "sev kw")
+  _ = expect_tok_kind(lex, "equals", "eq2")
+  _ = expect_tok_kind(lex, "lparen", "lparen")
+  _ = expect_tok_kind(lex, "identifier", "Success")
+  _ = expect_tok_kind(lex, "equals", "eq3")
+  num = expect_tok_kind(lex, "number", "0x0")
+  match mc.parse_number(num.text)
+  when .err(e)
+    t.assert(false, "parse_number failed: #{e}")
+  when .ok(v)
+    t.assert_eq(v, 0.to_u32, "0x0 value")
+  end
+  _ = expect_tok_kind(lex, "colon", "colon")
+  _ = expect_tok_kind(lex, "identifier", "sym")
+  _ = expect_tok_kind(lex, "rparen", "rparen")
+
+  match mc.parse_number("0x409")
+  when .ok(v)
+    t.assert_eq(v, 0x409.to_u32, "hex 0x409")
+  when .err(_)
+    t.assert(false, "0x409")
+  end
+  match mc.parse_number("0XFFF")
+  when .ok(v)
+    t.assert_eq(v, 0xFFF.to_u32, "hex 0XFFF")
+  when .err(_)
+    t.assert(false, "0XFFF")
+  end
+  match mc.parse_number("42")
+  when .ok(v)
+    t.assert_eq(v, 42.to_u32, "dec 42")
+  when .err(_)
+    t.assert(false, "42")
+  end
+  match mc.parse_number("077")
+  when .ok(v)
+    t.assert_eq(v, 63.to_u32, "oct 077")
+  when .err(_)
+    t.assert(false, "077")
+  end
+end
+
+def test_lexer_message_body_escapes() -> Void
+  body_src = "Hello %1!s!%tWorld%b\n"
+  body_src = body_src + "%.Leading dot and %! bang%nNext%rCR%%pct%0\n"
+  body_src = body_src + ".\n"
+  body_src = body_src + "Trailing"
+
+  lex = Lexer.new(body_src)
+  match lex.read_message_body()
+  when .err(e)
+    t.assert(false, "read_message_body failed: #{e}")
+  when .ok(body)
+    t.assert_eq(body, "Hello %1!s!\tWorld \r\n.Leading dot and ! bang\r\nNext\rCR%pct", "escaped body")
+  end
+  after = expect_tok_kind(lex, "identifier", "trailing token")
+  t.assert_eq(after.text, "Trailing", "trailing text")
+end
+
+def test_parser_codes_and_duplicates() -> Void
+  src = "MessageIdTypedef=NTSTATUS\n"
+  src = src + "SeverityNames=(\n    Success=0x0:STATUS_SEVERITY_SUCCESS\n    Informational=0x1:STATUS_SEVERITY_INFORMATIONAL\n    Warning=0x2:STATUS_SEVERITY_WARNING\n    Error=0x3:STATUS_SEVERITY_ERROR\n)\n"
+  src = src + "FacilityNames=(\n    System=0x0:FACILITY_SYSTEM\n    Runtime=0x2:FACILITY_RUNTIME\n)\n"
+  src = src + "LanguageNames=(\n    English=0x409:MSG00001\n    French=0x40C:MSG00002\n)\n\n"
+  src = src + "MessageId=0x100\nSeverity=Error\nFacility=Runtime\nSymbolicName=MSG_BAD_COMMAND\n"
+  src = src + "Language=English\nThe command %1 is invalid.%0\n.\n"
+  src = src + "Language=French\nLa commande %1 est invalide.%0\n.\n\n"
+  src = src + "MessageId=+1\nSymbolicName=MSG_NEXT_ERR\nLanguage=English\nNext error message.\n.\n\n"
+  src = src + "MessageId=\nSeverity=Informational\nSymbolicName=MSG_AUTO_INFO\nLanguage=English\nAuto incremented info.%0\n.\n"
+
+  match mc.parse_mc(src, true)
+  when .err(e)
+    t.assert(false, "parse_mc failed: #{e}")
+  when .ok(parsed)
+    td = parsed.typedef_name
+    t.assert(td != nil, "typedef set")
+    if td != nil
+      t.assert_eq(td, "NTSTATUS", "typedef NTSTATUS")
+    end
+    t.assert_eq(parsed.messages.len, 3.to_usize, "3 messages")
+
+    m0 = parsed.messages[0]
+    t.assert_eq(m0.code, 0xE0020100.to_u32, "m0 code")
+    s0 = m0.symbolic_name
+    t.assert(s0 != nil, "m0 sym set")
+    if s0 != nil
+      t.assert_eq(s0, "MSG_BAD_COMMAND", "m0 sym")
+    end
+    t.assert_eq(m0.blocks.len, 2.to_usize, "m0 2 languages")
+    t.assert_eq(m0.blocks[0].lang_id, 0x409.to_u16, "m0 en")
+    t.assert_eq(m0.blocks[1].lang_id, 0x40C.to_u16, "m0 fr")
+
+    t.assert_eq(parsed.messages[1].code, 0xE0020101.to_u32, "m1 +1 code")
+    t.assert_eq(parsed.messages[2].code, 0x60020102.to_u32, "m2 auto code")
+  end
+
+  dup_sym = "MessageId=1\nSymbolicName=DUP_NAME\nLanguage=English\nOne\n.\nMessageId=2\nSymbolicName=DUP_NAME\nLanguage=English\nTwo\n.\n"
+  match mc.parse_mc(dup_sym, false)
+  when .err(e)
+    t.assert_eq(e, "DuplicateSymbolicName", "dup sym error")
+  when .ok(_)
+    t.assert(false, "expected DuplicateSymbolicName")
+  end
+
+  dup_lang = "MessageId=1\nSymbolicName=ONE\nLanguage=English\nFirst\n.\nLanguage=English\nSecond\n.\n"
+  match mc.parse_mc(dup_lang, false)
+  when .err(e)
+    t.assert_eq(e, "DuplicateMessageLanguage", "dup lang error")
+  when .ok(_)
+    t.assert(false, "expected DuplicateMessageLanguage")
+  end
+end
+
+def test_emitter_header_rc_and_bins() -> Void
+  src = "MessageIdTypedef=DWORD\n"
+  src = src + "SeverityNames=(Success=0x0:STATUS_SEVERITY_SUCCESS Error=0x3:STATUS_SEVERITY_ERROR)\n"
+  src = src + "FacilityNames=(System=0x0:FACILITY_SYSTEM)\n"
+  src = src + "LanguageNames=(English=0x409:MSG00001)\n\n"
+  src = src + "MessageId=0x1\nSeverity=Success\nFacility=System\nSymbolicName=MSG_OK\nLanguage=English\nOK%0\n.\n\n"
+  src = src + "MessageId=0x2\nSymbolicName=MSG_SECOND\nLanguage=English\nHi%0\n.\n\n"
+  src = src + "MessageId=0x10\nSeverity=Error\nSymbolicName=MSG_ERR\nLanguage=English\nFail%0\n.\n"
+
+  match mc.parse_mc(src, false)
+  when .err(e)
+    t.assert(false, "parse_mc failed: #{e}")
+  when .ok(parsed)
+    hdr = mc.emit_header(parsed, false)
+    t.assert(str.contains(hdr, "#define FACILITY_SYSTEM 0x0"), "hdr facility")
+    t.assert(str.contains(hdr, "#define STATUS_SEVERITY_ERROR 0x3"), "hdr severity")
+    t.assert(str.contains(hdr, "#define MSG_OK ((DWORD)0x00000001L)"), "hdr MSG_OK")
+    t.assert(str.contains(hdr, "#define MSG_ERR ((DWORD)0xC0000010L)"), "hdr MSG_ERR")
+
+    rc = mc.emit_rc(parsed, nil)
+    t.assert(str.contains(rc, "LANGUAGE 0x9, 0x1"), "rc language")
+    t.assert(str.contains(rc, "1 11 \"MSG00001.bin\""), "rc bin ref")
+
+    match mc.emit_message_table_bin(parsed, 0x409, true)
+    when .err(e)
+      t.assert(false, "emit unicode bin failed: #{e}")
+    when .ok(ubin)
+      t.assert_eq(mc.read_u32_le(ubin, 0), 2.to_u32, "2 blocks")
+      t.assert_eq(mc.read_u32_le(ubin, 4), 1.to_u32, "blk0 low")
+      t.assert_eq(mc.read_u32_le(ubin, 8), 2.to_u32, "blk0 high")
+      off0 = mc.read_u32_le(ubin, 12).to_usize
+      t.assert_eq(off0, 28.to_usize, "blk0 off 28")
+      t.assert_eq(mc.read_u32_le(ubin, 16), 0xC0000010.to_u32, "blk1 low")
+      t.assert_eq(mc.read_u32_le(ubin, 20), 0xC0000010.to_u32, "blk1 high")
+      off1 = mc.read_u32_le(ubin, 24)
+      t.assert_eq(off1 & 3, 0.to_u32, "blk1 aligned")
+
+      t.assert_eq(mc.read_u16_le(ubin, off0), 12.to_u16, "entry0 len 12")
+      t.assert_eq(mc.read_u16_le(ubin, off0 + 2), 1.to_u16, "entry0 unicode flag")
+      t.assert_eq(mc.read_u16_le(ubin, off0 + 4), 'O'.to_u16, "entry0 O")
+      t.assert_eq(mc.read_u16_le(ubin, off0 + 6), 'K'.to_u16, "entry0 K")
+      t.assert_eq(mc.read_u16_le(ubin, off0 + 8), 0.to_u16, "entry0 nul")
+    end
+
+    match mc.emit_message_table_bin(parsed, 0x409, false)
+    when .err(e)
+      t.assert(false, "emit ansi bin failed: #{e}")
+    when .ok(abin)
+      a_off0 = mc.read_u32_le(abin, 12).to_usize
+      t.assert_eq(mc.read_u16_le(abin, a_off0), 8.to_u16, "ansi entry0 len 8")
+      t.assert_eq(mc.read_u16_le(abin, a_off0 + 2), 0.to_u16, "ansi entry0 flag 0")
+      t.assert_eq(abin[a_off0 + 4], 'O', "ansi O")
+      t.assert_eq(abin[a_off0 + 5], 'K', "ansi K")
+      t.assert_eq(abin[a_off0 + 6], 0.to_u8, "ansi nul")
+    end
+  end
+end
+
+def test_cli_and_utf16le() -> Void
+  argv = Array[String].new()
+  argv.push("-c")
+  argv.push("-d")
+  argv.push("-U")
+  argv.push("-v")
+  argv.push("-H")
+  argv.push("out.h")
+  argv.push("-o")
+  argv.push("out.rc")
+  argv.push("-r")
+  argv.push("build")
+  argv.push("errors.mc")
+
+  match mc.parse_cli_args(argv)
+  when .err(e)
+    t.assert(false, "parse_cli_args failed: #{e}")
+  when .ok(cfg)
+    t.assert(cfg.customer_bit, "customer_bit")
+    t.assert(cfg.decimal_values, "decimal_values")
+    t.assert(cfg.unicode_output, "unicode_output")
+    t.assert(cfg.verbose, "verbose")
+    ho = cfg.hdr_out
+    t.assert(ho != nil, "hdr_out set")
+    if ho != nil
+      t.assert_eq(ho, "out.h", "hdr_out")
+    end
+    ro = cfg.rc_out
+    t.assert(ro != nil, "rc_out set")
+    if ro != nil
+      t.assert_eq(ro, "out.rc", "rc_out")
+    end
+    rd = cfg.rc_dir
+    t.assert(rd != nil, "rc_dir set")
+    if rd != nil
+      t.assert_eq(rd, "build", "rc_dir")
+    end
+    ip = cfg.in_path
+    t.assert(ip != nil, "in_path set")
+    if ip != nil
+      t.assert_eq(ip, "errors.mc", "in_path")
+    end
+  end
+
+  utf16_in = Array[U8].new()
+  utf16_in.push(0xFF)
+  utf16_in.push(0xFE)
+  utf16_in.push('M')
+  utf16_in.push(0)
+  utf16_in.push('C')
+  utf16_in.push(0)
+  utf16_in.push('\n')
+  utf16_in.push(0)
+  match mc.decode_utf16le_to_utf8(utf16_in)
+  when .err(e)
+    t.assert(false, "decode_utf16le_to_utf8 failed: #{e}")
+  when .ok(utf8_out)
+    t.assert_eq(utf8_out, "MC\n", "utf16le decoded")
+  end
+end

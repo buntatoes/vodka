@@ -4,8 +4,8 @@
 // Host Vulkan ICD detection and Wayland WSI quirk selection for AMD (RADV),
 // NVIDIA Pascal GTX 1000+ through Blackwell (proprietary & NVK), and
 // Intel Gen9.5 / Gen11 / Gen12 Xe / Arc / Xe2 / Xe3 (ANV).
-// Core logic lives in vk_vendor_quirks.hln and is emitted to zero-std Zig
-// by `hlc --no-gc --freestanding --emit-zig` during build.
+// Core logic lives in vk_vendor_quirks.hln and is compiled to a native LLVM object
+// with a C11 header (`--emit-c-header`) during build.
 
 const std = @import("std");
 const h = @import("vk_vendor_quirks_h");
@@ -39,7 +39,7 @@ pub const HostGpuVendor = enum(u8) {
     other,
 
     pub fn fromVendorId(vendor_id: u32) HostGpuVendor {
-        return @enumFromInt(@intFromEnum(h.vodka_vendor_from_id(vendor_id)));
+        return @enumFromInt(h.vodka_vendor_from_id(vendor_id));
     }
 };
 
@@ -94,12 +94,12 @@ pub const WsiQuirks = struct {
     ) PresentMode {
         const res = h.vodka_resolve_present_mode_for_surface(
             self.prefer_fifo_on_wayland,
-            @enumFromInt(@intFromEnum(requested)),
+            @intFromEnum(requested),
             is_wayland,
             explicit_sync_active,
             tearing_allowed,
         );
-        return @enumFromInt(@intFromEnum(res));
+        return @enumFromInt(res);
     }
 
     pub fn resolveSwapchainImageCount(
@@ -134,12 +134,12 @@ pub fn isIntelGen9_5OrNewer(device_id: u32) bool {
 }
 
 pub fn detectIcdDriverWithId(vendor_id: u32, driver_id: u32, driver_name: []const u8) IcdDriver {
-    return @enumFromInt(@intFromEnum(h.vodka_detect_icd_driver_with_id(
+    return @enumFromInt(h.vodka_detect_icd_driver_with_id(
         vendor_id,
         driver_id,
         slicePtr(driver_name),
         driver_name.len,
-    )));
+    ));
 }
 
 pub fn detectIcdDriver(vendor_id: u32, driver_name: []const u8) IcdDriver {
@@ -162,9 +162,9 @@ pub fn detectWsiQuirksWithDriverId(
         is_integrated_gpu,
     );
     return .{
-        .vendor = @enumFromInt(@intFromEnum(q.vendor)),
-        .icd = @enumFromInt(@intFromEnum(q.icd)),
-        .support_tier = @enumFromInt(@intFromEnum(q.support_tier)),
+        .vendor = @enumFromInt(q.vendor),
+        .icd = @enumFromInt(q.icd),
+        .support_tier = @enumFromInt(q.support_tier),
         .prefer_fifo_on_wayland = q.prefer_fifo_on_wayland,
         .use_linux_drm_syncobj = q.use_linux_drm_syncobj,
         .clamp_swapchain_count = q.clamp_swapchain_count,

@@ -1,0 +1,390 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka target-triple detector and GNU/Zig triple canonicalizer core in pure H.
+# Combines inline-assembly x86 CPUID probing with POSIX uname host detection.
+
+import "std/str" as str
+import "std/result" as result
+
+const tool_version: String = "1.0.0"
+
+extern "C" def c_uname(buf: Ptr[U8]) -> I32 = "uname"
+
+@[repr(C)]
+struct CpuidRegs
+  eax: U32
+  ebx: U32
+  ecx: U32
+  edx: U32
+end
+
+class CpuProbe
+  vendor: String
+  max_leaf: U32
+  long_mode: Bool
+
+  def initialize(@vendor: String, @max_leaf: U32, @long_mode: Bool)
+  end
+end
+
+class CanonicalTriple
+  arch: String
+  vendor: String
+  os: String
+  abi: String
+  gnu_triple: String
+  zig_triple: String
+
+  def initialize(
+    @arch: String,
+    @vendor: String,
+    @os: String,
+    @abi: String,
+    @gnu_triple: String,
+    @zig_triple: String
+  )
+  end
+end
+
+class ArchPair
+  gnu: String
+  zig: String
+
+  def initialize(@gnu: String, @zig: String)
+  end
+end
+
+def ascii_lower(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b >= 65 and b <= 90
+      out.push(b + 32)
+    else
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def eql_ci(a: String, b: String) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    ca = a[i]
+    cb = b[i]
+    if ca >= 65 and ca <= 90
+      ca = ca + 32
+    end
+    if cb >= 65 and cb <= 90
+      cb = cb + 32
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def starts_with_ci(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  i: Usize = 0
+  while i < prefix.len
+    ca = s[i]
+    cb = prefix[i]
+    if ca >= 65 and ca <= 90
+      ca = ca + 32
+    end
+    if cb >= 65 and cb <= 90
+      cb = cb + 32
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def append_u32_le(dst: Array[U8], v: U32) -> Void
+  dst.push((v & 0xFF).to_u8)
+  dst.push(((v >> 8) & 0xFF).to_u8)
+  dst.push(((v >> 16) & 0xFF).to_u8)
+  dst.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def probe_cpu() -> CpuProbe
+  if Target.arch() == "x86_64"
+    l0 = asm[CpuidRegs]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", 0.to_u32, 0.to_u32)
+    vbytes = Array[U8].new()
+    append_u32_le(vbytes, l0.ebx)
+    append_u32_le(vbytes, l0.edx)
+    append_u32_le(vbytes, l0.ecx)
+    vendor_s = vbytes.as_slice.to_string
+
+    long_mode = false
+    ext0 = asm[CpuidRegs]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", 0x80000000.to_u32, 0.to_u32)
+    if ext0.eax >= 0x80000001
+      ext1 = asm[CpuidRegs]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", 0x80000001.to_u32, 0.to_u32)
+      long_mode = (ext1.edx & 0x20000000) != 0
+    end
+    return CpuProbe.new(vendor_s, l0.eax, long_mode)
+  end
+  CpuProbe.new("", 0, false)
+end
+
+def cstr_from_buf(buf: Slice[U8], off: Usize, max_len: Usize) -> String
+  end_i: Usize = 0
+  while end_i < max_len and off + end_i < buf.len
+    if buf[off + end_i] == 0
+      break
+    end
+    end_i += 1
+  end
+  buf.slice(off, off + end_i).to_string
+end
+
+def guess_host_triple() -> Result[String, String]
+  uts = StaticArray[U8, 512].zero()
+  if c_uname(uts.as_slice.ptr) != 0
+    return Result[String, String].err("uname failed")
+  end
+  sl = uts.as_slice
+  sysname = cstr_from_buf(sl, 0, 65)
+  machine = cstr_from_buf(sl, 260, 65)
+  cpu_info = probe_cpu()
+
+  arch = machine
+  if eql_ci(machine, "x86_64") or eql_ci(machine, "amd64")
+    arch = "x86_64"
+  elsif eql_ci(machine, "arm64") or eql_ci(machine, "aarch64")
+    arch = "aarch64"
+  elsif eql_ci(machine, "i386") or eql_ci(machine, "i486") or eql_ci(machine, "i586") or eql_ci(machine, "i686")
+    if cpu_info.long_mode and Target.is_64bit()
+      arch = "x86_64"
+    else
+      arch = "i686"
+    end
+  elsif starts_with_ci(machine, "armv7")
+    arch = "arm"
+  elsif eql_ci(machine, "riscv64")
+    arch = "riscv64"
+  end
+
+  is_x86_family = (arch == "x86_64") or (arch == "i686")
+  is_known_x86_vendor = cpu_info.vendor.len == 12 and (cpu_info.vendor == "GenuineIntel" or cpu_info.vendor == "AuthenticAMD" or cpu_info.vendor == "HygonGenuine" or cpu_info.vendor == "CentaurHauls")
+
+  if eql_ci(sysname, "Linux")
+    vendor = "unknown"
+    if is_x86_family or is_known_x86_vendor
+      vendor = "pc"
+    end
+    abi = "gnu"
+    if Target.abi() == "musl"
+      abi = "musl"
+    elsif Target.abi() == "android"
+      abi = "android"
+    elsif arch == "arm"
+      abi = "gnueabihf"
+    end
+    return Result[String, String].ok("#{arch}-#{vendor}-linux-#{abi}")
+  elsif eql_ci(sysname, "Darwin")
+    return Result[String, String].ok("#{arch}-apple-darwin")
+  elsif eql_ci(sysname, "FreeBSD")
+    return Result[String, String].ok("#{arch}-unknown-freebsd")
+  elsif eql_ci(sysname, "OpenBSD")
+    return Result[String, String].ok("#{arch}-unknown-openbsd")
+  elsif eql_ci(sysname, "NetBSD")
+    return Result[String, String].ok("#{arch}-unknown-netbsd")
+  end
+
+  Result[String, String].ok("#{arch}-unknown-#{ascii_lower(sysname)}")
+end
+
+def normalize_arch(tok: String) -> ArchPair?
+  if eql_ci(tok, "x86_64") or eql_ci(tok, "amd64") or eql_ci(tok, "x64") or eql_ci(tok, "x86-64")
+    return ArchPair.new("x86_64", "x86_64")
+  elsif eql_ci(tok, "i386") or eql_ci(tok, "i486") or eql_ci(tok, "i586") or eql_ci(tok, "i686") or eql_ci(tok, "x86") or eql_ci(tok, "ia32")
+    return ArchPair.new("i686", "x86")
+  elsif eql_ci(tok, "aarch64") or eql_ci(tok, "arm64")
+    return ArchPair.new("aarch64", "aarch64")
+  elsif eql_ci(tok, "arm") or eql_ci(tok, "armv7") or eql_ci(tok, "armv7a") or eql_ci(tok, "armv7l") or eql_ci(tok, "armhf")
+    return ArchPair.new("arm", "arm")
+  elsif eql_ci(tok, "riscv64")
+    return ArchPair.new("riscv64", "riscv64")
+  elsif eql_ci(tok, "powerpc64le") or eql_ci(tok, "ppc64le")
+    return ArchPair.new("powerpc64le", "powerpc64le")
+  end
+  nil
+end
+
+def is_known_vendor(tok: String) -> Bool
+  eql_ci(tok, "pc") or eql_ci(tok, "unknown") or eql_ci(tok, "w64") or eql_ci(tok, "apple") or eql_ci(tok, "redhat") or eql_ci(tok, "suse") or eql_ci(tok, "debian") or eql_ci(tok, "ubuntu") or eql_ci(tok, "alpine") or eql_ci(tok, "ibm")
+end
+
+def build_canonical(
+  arch_info: ArchPair,
+  vendor_str: String,
+  os_str: String,
+  abi_str: String,
+  zig_os: String,
+  zig_abi: String
+) -> Result[CanonicalTriple, String]
+  gnu_triple = "#{arch_info.gnu}-#{vendor_str}-#{os_str}"
+  if os_str == "mingw32"
+    gnu_triple = "#{arch_info.gnu}-#{vendor_str}-mingw32"
+  elsif abi_str.len > 0
+    gnu_triple = "#{arch_info.gnu}-#{vendor_str}-#{os_str}-#{abi_str}"
+  end
+
+  zig_triple = "#{arch_info.zig}-#{zig_os}"
+  if zig_abi.len > 0
+    zig_triple = "#{arch_info.zig}-#{zig_os}-#{zig_abi}"
+  end
+
+  Result[CanonicalTriple, String].ok(
+    CanonicalTriple.new(arch_info.gnu, vendor_str, os_str, abi_str, gnu_triple, zig_triple)
+  )
+end
+
+def canonicalize_triple(input: String) -> Result[CanonicalTriple, String]
+  trimmed = str.trim(input)
+  if trimmed.len == 0
+    return Result[CanonicalTriple, String].err("invalid triple")
+  end
+
+  # Single-token shorthands
+  if eql_ci(trimmed, "mingw64") or eql_ci(trimmed, "win64")
+    return build_canonical(ArchPair.new("x86_64", "x86_64"), "w64", "mingw32", "gnu", "windows", "gnu")
+  elsif eql_ci(trimmed, "mingw32") or eql_ci(trimmed, "win32")
+    return build_canonical(ArchPair.new("i686", "x86"), "w64", "mingw32", "gnu", "windows", "gnu")
+  elsif eql_ci(trimmed, "linux") or eql_ci(trimmed, "linux-gnu")
+    return build_canonical(ArchPair.new("x86_64", "x86_64"), "pc", "linux", "gnu", "linux", "gnu")
+  elsif eql_ci(trimmed, "linux-musl")
+    return build_canonical(ArchPair.new("x86_64", "x86_64"), "pc", "linux", "musl", "linux", "musl")
+  elsif eql_ci(trimmed, "darwin") or eql_ci(trimmed, "macos")
+    return build_canonical(ArchPair.new("x86_64", "x86_64"), "apple", "darwin", "", "macos", "")
+  elsif eql_ci(trimmed, "freebsd")
+    return build_canonical(ArchPair.new("x86_64", "x86_64"), "unknown", "freebsd", "", "freebsd", "")
+  elsif eql_ci(trimmed, "android")
+    return build_canonical(ArchPair.new("aarch64", "aarch64"), "unknown", "linux", "android", "linux", "android")
+  end
+
+  parts = str.split(trimmed, '-')
+  if parts.len < 2 or parts.len > 6
+    return Result[CanonicalTriple, String].err("invalid triple")
+  end
+  pi: Usize = 0
+  while pi < parts.len
+    if parts[pi].len == 0
+      return Result[CanonicalTriple, String].err("invalid triple")
+    end
+    pi += 1
+  end
+
+  arch_opt: ArchPair? = nil
+  idx: Usize = 0
+  if parts.len >= 3 and eql_ci(parts[0], "x86") and parts[1] == "64"
+    arch_opt = ArchPair.new("x86_64", "x86_64")
+    idx = 2
+  else
+    arch_opt = normalize_arch(parts[0])
+    idx = 1
+  end
+
+  if arch_opt == nil
+    return Result[CanonicalTriple, String].err("unsupported arch")
+  end
+  arch_info = arch_opt
+  if idx >= parts.len
+    return Result[CanonicalTriple, String].err("invalid triple")
+  end
+
+  vendor_opt: String? = nil
+  if idx + 1 < parts.len and is_known_vendor(parts[idx])
+    vendor_opt = parts[idx]
+    idx += 1
+  end
+
+  os_tok = parts[idx]
+  abi_tok: String? = nil
+  if idx + 1 < parts.len
+    abi_tok = parts[idx + 1]
+  end
+  if idx + 2 < parts.len
+    return Result[CanonicalTriple, String].err("invalid triple")
+  end
+
+  is_x86 = (arch_info.gnu == "x86_64") or (arch_info.gnu == "i686")
+
+  if eql_ci(os_tok, "mingw64") or eql_ci(os_tok, "win64")
+    return build_canonical(ArchPair.new("x86_64", "x86_64"), "w64", "mingw32", "gnu", "windows", "gnu")
+  elsif eql_ci(os_tok, "mingw32") or eql_ci(os_tok, "mingw") or eql_ci(os_tok, "win32")
+    return build_canonical(arch_info, "w64", "mingw32", "gnu", "windows", "gnu")
+  elsif eql_ci(os_tok, "windows")
+    if abi_tok != nil
+      if eql_ci(abi_tok, "msvc")
+        return build_canonical(arch_info, "pc", "windows", "msvc", "windows", "msvc")
+      elsif eql_ci(abi_tok, "gnu") or eql_ci(abi_tok, "mingw")
+        return build_canonical(arch_info, "w64", "mingw32", "gnu", "windows", "gnu")
+      end
+      return Result[CanonicalTriple, String].err("unsupported abi")
+    end
+    return build_canonical(arch_info, "w64", "mingw32", "gnu", "windows", "gnu")
+  end
+
+  if starts_with_ci(os_tok, "darwin") or starts_with_ci(os_tok, "macos") or starts_with_ci(os_tok, "macosx")
+    return build_canonical(arch_info, "apple", "darwin", "", "macos", "")
+  end
+
+  if eql_ci(os_tok, "linux")
+    vendor_str = "unknown"
+    if vendor_opt != nil
+      if eql_ci(vendor_opt, "pc")
+        vendor_str = "pc"
+      end
+    elsif is_x86
+      vendor_str = "pc"
+    end
+
+    if abi_tok != nil
+      if eql_ci(abi_tok, "gnu")
+        return build_canonical(arch_info, vendor_str, "linux", "gnu", "linux", "gnu")
+      elsif eql_ci(abi_tok, "musl")
+        return build_canonical(arch_info, vendor_str, "linux", "musl", "linux", "musl")
+      elsif eql_ci(abi_tok, "android") or eql_ci(abi_tok, "androideabi")
+        return build_canonical(arch_info, vendor_str, "linux", "android", "linux", "android")
+      elsif eql_ci(abi_tok, "gnueabihf")
+        return build_canonical(arch_info, vendor_str, "linux", "gnueabihf", "linux", "gnueabihf")
+      elsif eql_ci(abi_tok, "gnueabi")
+        return build_canonical(arch_info, vendor_str, "linux", "gnueabi", "linux", "gnueabi")
+      end
+      return Result[CanonicalTriple, String].err("unsupported abi")
+    end
+    default_abi = "gnu"
+    if arch_info.gnu == "arm"
+      default_abi = "gnueabihf"
+    end
+    return build_canonical(arch_info, vendor_str, "linux", default_abi, "linux", default_abi)
+  end
+
+  if starts_with_ci(os_tok, "android")
+    return build_canonical(arch_info, "unknown", "linux", "android", "linux", "android")
+  elsif starts_with_ci(os_tok, "freebsd")
+    return build_canonical(arch_info, "unknown", "freebsd", "", "freebsd", "")
+  elsif starts_with_ci(os_tok, "openbsd")
+    return build_canonical(arch_info, "unknown", "openbsd", "", "openbsd", "")
+  elsif starts_with_ci(os_tok, "netbsd")
+    return build_canonical(arch_info, "unknown", "netbsd", "", "netbsd", "")
+  end
+
+  Result[CanonicalTriple, String].err("unsupported os")
+end

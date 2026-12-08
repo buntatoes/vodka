@@ -3,7 +3,7 @@
 //
 // Windows DLL domain classification and API-set forwarding map for strict per-DLL
 // symbol and ordinal dispatch. Core implementation lives in dll_domain.hln and is
-// emitted to zero-std Zig by `hlc --no-gc --freestanding --emit-zig` during build.
+// compiled to a native LLVM object with a C11 header (`--emit-c-header`) during build.
 
 const std = @import("std");
 const h = @import("dll_domain_h");
@@ -61,7 +61,7 @@ pub fn mapApiSetDll(dll_name: []const u8) []const u8 {
 
 /// Classifies a Windows DLL name into its strict dispatch domain, or `.unknown` for non-system DLLs.
 pub fn classifyDll(dll_name: []const u8) DllDomain {
-    return @enumFromInt(@intFromEnum(h.vodka_classify_dll(slicePtr(dll_name), dll_name.len)));
+    return @enumFromInt(h.vodka_classify_dll(slicePtr(dll_name), dll_name.len));
 }
 
 test "classifyDll maps Windows system DLLs to exact domains and rejects third-party DLLs" {

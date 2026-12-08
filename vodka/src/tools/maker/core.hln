@@ -1,0 +1,1358 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-maker: MSVC project parser (.vcxproj/.vcproj/.dsp/.sln),
+# case-insensitive include scanner, MSVC flag mapper, and GNU Makefile /
+# Zig build.zig generator.
+
+import "std/result" as result
+import "std/str" as str
+
+@[repr(U8)]
+enum TargetType
+  tt_gui_exe = 0
+  tt_cui_exe = 1
+  tt_dll = 2
+  tt_static_lib = 3
+end
+
+def target_type_label(t: TargetType) -> String
+  match t
+  when .tt_gui_exe
+    return "gui_exe"
+  when .tt_cui_exe
+    return "cui_exe"
+  when .tt_dll
+    return "dll"
+  when .tt_static_lib
+    return "static_lib"
+  end
+  "gui_exe"
+end
+
+struct IncludeFixup
+  file_path: String
+  line: U32
+  original_include: String
+  resolved_include: String
+end
+
+class ProjectSpec
+  name: String
+  target_type: TargetType
+  c_sources: Array[String]
+  cxx_sources: Array[String]
+  headers: Array[String]
+  rc_sources: Array[String]
+  idl_sources: Array[String]
+  include_dirs: Array[String]
+  lib_dirs: Array[String]
+  defines: Array[String]
+  libraries: Array[String]
+  cflags: Array[String]
+  cxxflags: Array[String]
+  ldflags: Array[String]
+  use_msvcrt: Bool
+  include_fixups: Array[IncludeFixup]
+
+  def initialize(name: String) -> Void
+    @name = name
+    @target_type = TargetType.tt_gui_exe
+    @c_sources = Array[String].new()
+    @cxx_sources = Array[String].new()
+    @headers = Array[String].new()
+    @rc_sources = Array[String].new()
+    @idl_sources = Array[String].new()
+    @include_dirs = Array[String].new()
+    @lib_dirs = Array[String].new()
+    @defines = Array[String].new()
+    @libraries = Array[String].new()
+    @cflags = Array[String].new()
+    @cxxflags = Array[String].new()
+    @ldflags = Array[String].new()
+    @use_msvcrt = true
+    @include_fixups = Array[IncludeFixup].new()
+  end
+end
+
+struct SolutionProject
+  name: String
+  path: String
+  guid: String
+end
+
+class SolutionSpec
+  name: String
+  projects: Array[SolutionProject]
+
+  def initialize(name: String) -> Void
+    @name = name
+    @projects = Array[SolutionProject].new()
+  end
+end
+
+class CliConfig
+  input_path: String?
+  out_dir: String?
+  lower_uppercase: Bool
+  no_backup: Bool
+  no_msvcrt: Bool
+  target_override: TargetType?
+  emit_zig: Bool
+  extra_libs: Array[String]
+  extra_include_dirs: Array[String]
+  extra_lib_dirs: Array[String]
+  extra_defines: Array[String]
+  show_help: Bool
+  show_version: Bool
+
+  def initialize() -> Void
+    @input_path = nil
+    @out_dir = nil
+    @lower_uppercase = false
+    @no_backup = false
+    @no_msvcrt = false
+    @target_override = nil
+    @emit_zig = false
+    @extra_libs = Array[String].new()
+    @extra_include_dirs = Array[String].new()
+    @extra_lib_dirs = Array[String].new()
+    @extra_defines = Array[String].new()
+    @show_help = false
+    @show_version = false
+  end
+end
+
+struct ConvertOutput
+  makefile: String
+  build_zig: String?
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def is_alnum(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+end
+
+def contains_byte(chars: String, ch: U8) -> Bool
+  i: Usize = 0
+  while i < chars.len
+    if chars[i] == ch
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def trim_chars(s: String, chars: String) -> String
+  st: Usize = 0
+  while st < s.len and contains_byte(chars, s[st])
+    st += 1
+  end
+  en: Usize = s.len
+  while en > st and contains_byte(chars, s[en - 1])
+    en -= 1
+  end
+  s.slice(st, en).to_string
+end
+
+def trim_start_chars(s: String, chars: String) -> String
+  st: Usize = 0
+  while st < s.len and contains_byte(chars, s[st])
+    st += 1
+  end
+  s.slice(st, s.len).to_string
+end
+
+def trim_end_chars(s: String, chars: String) -> String
+  en: Usize = s.len
+  while en > 0 and contains_byte(chars, s[en - 1])
+    en -= 1
+  end
+  s.slice(0, en).to_string
+end
+
+def find_byte_from(s: String, start: Usize, ch: U8) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def find_any_from(s: String, start: Usize, chars: String) -> Usize?
+  i = start
+  while i < s.len
+    if contains_byte(chars, s[i])
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def last_byte(s: String, ch: U8) -> Usize?
+  found: Usize? = nil
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      found = i
+    end
+    i += 1
+  end
+  found
+end
+
+def last_any(s: String, chars: String) -> Usize?
+  found: Usize? = nil
+  i: Usize = 0
+  while i < s.len
+    if contains_byte(chars, s[i])
+      found = i
+    end
+    i += 1
+  end
+  found
+end
+
+def index_of_from(s: String, start: Usize, needle: String) -> Usize?
+  if start >= s.len
+    return nil
+  end
+  sub = s.slice(start, s.len).to_string
+  idx = str.index_of(sub, needle)
+  if idx == nil
+    return nil
+  end
+  start + idx
+end
+
+def split_by_any(s: String, seps: String) -> Array[String]
+  out = Array[String].new()
+  st: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    if contains_byte(seps, s[i])
+      out.push(s.slice(st, i).to_string)
+      st = i + 1
+    end
+    i += 1
+  end
+  out.push(s.slice(st, s.len).to_string)
+  out
+end
+
+def ends_with_ci(haystack: String, suffix: String) -> Bool
+  if haystack.len < suffix.len
+    return false
+  end
+  str.equal_fold(haystack.slice(haystack.len - suffix.len, haystack.len).to_string, suffix)
+end
+
+def starts_with_ci(haystack: String, prefix: String) -> Bool
+  if haystack.len < prefix.len
+    return false
+  end
+  str.equal_fold(haystack.slice(0, prefix.len).to_string, prefix)
+end
+
+def add_unique(list: Array[String], item: String) -> Void
+  if item.len == 0
+    return
+  end
+  i: Usize = 0
+  while i < list.len
+    if list[i] == item
+      return
+    end
+    i += 1
+  end
+  list.push(item)
+end
+
+def normalize_rel_path(raw: String) -> String
+  trimmed = trim_chars(raw, " \t\r\n\"'")
+  if str.starts_with(trimmed, ".\\") or str.starts_with(trimmed, "./")
+    trimmed = trimmed.slice(2, trimmed.len).to_string
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < trimmed.len
+    c = trimmed[i]
+    if c == '\\'
+      out.push('/')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def add_source_by_ext(spec: ProjectSpec, raw_path: String) -> Void
+  norm = normalize_rel_path(raw_path)
+  if norm.len == 0
+    return
+  end
+  if ends_with_ci(norm, ".c")
+    add_unique(spec.c_sources, norm)
+  elsif ends_with_ci(norm, ".cpp") or ends_with_ci(norm, ".cxx") or ends_with_ci(norm, ".cc")
+    add_unique(spec.cxx_sources, norm)
+  elsif ends_with_ci(norm, ".h") or ends_with_ci(norm, ".hpp") or ends_with_ci(norm, ".hxx") or ends_with_ci(norm, ".inl")
+    add_unique(spec.headers, norm)
+  elsif ends_with_ci(norm, ".rc")
+    add_unique(spec.rc_sources, norm)
+  elsif ends_with_ci(norm, ".idl") or ends_with_ci(norm, ".odl")
+    add_unique(spec.idl_sources, norm)
+  end
+end
+
+def is_msbuild_placeholder(token: String) -> Bool
+  str.starts_with(token, "%(") or str.starts_with(token, "$(") or token == "$(NoInherit)"
+end
+
+def strip_lib_ext_lower(raw: String) -> String
+  s = trim_chars(raw, " \t\r\n\"'")
+  sep = last_any(s, "/\\")
+  if sep != nil
+    s = s.slice(sep + 1, s.len).to_string
+  end
+  if ends_with_ci(s, ".lib")
+    s = s.slice(0, s.len - 4).to_string
+  end
+  str.to_lower(s)
+end
+
+struct TokenRead
+  tok: String
+  next_pos: Usize
+end
+
+def read_shell_token(s: String, start_pos: Usize) -> TokenRead
+  pos = start_pos
+  if pos >= s.len
+    return TokenRead.new("", pos)
+  end
+  if s[pos] == '"'
+    pos += 1
+    st = pos
+    while pos < s.len and s[pos] != '"'
+      pos += 1
+    end
+    tok = s.slice(st, pos).to_string
+    if pos < s.len and s[pos] == '"'
+      pos += 1
+    end
+    return TokenRead.new(tok, pos)
+  end
+  st = pos
+  while pos < s.len and s[pos] != ' ' and s[pos] != '\t' and s[pos] != '\r' and s[pos] != '\n'
+    pos += 1
+  end
+  TokenRead.new(s.slice(st, pos).to_string, pos)
+end
+
+def map_msvc_flags(flags_str: String, spec: ProjectSpec) -> Void
+  pos: Usize = 0
+  while pos < flags_str.len
+    while pos < flags_str.len and contains_byte(" \t\r\n", flags_str[pos])
+      pos += 1
+    end
+    if pos >= flags_str.len
+      break
+    end
+
+    tr = read_shell_token(flags_str, pos)
+    tok = tr.tok
+    pos = tr.next_pos
+    if tok.len == 0
+      next
+    end
+
+    if tok == "/D" or tok == "-D"
+      while pos < flags_str.len and (flags_str[pos] == ' ' or flags_str[pos] == '\t')
+        pos += 1
+      end
+      tr2 = read_shell_token(flags_str, pos)
+      pos = tr2.next_pos
+      if tr2.tok.len > 0
+        add_unique(spec.defines, tr2.tok)
+      end
+      next
+    end
+
+    if tok == "/I" or tok == "-I"
+      while pos < flags_str.len and (flags_str[pos] == ' ' or flags_str[pos] == '\t')
+        pos += 1
+      end
+      tr2 = read_shell_token(flags_str, pos)
+      pos = tr2.next_pos
+      add_unique(spec.include_dirs, normalize_rel_path(tr2.tok))
+      next
+    end
+
+    if (str.starts_with(tok, "/D") or str.starts_with(tok, "-D")) and tok.len > 2
+      add_unique(spec.defines, tok.slice(2, tok.len).to_string)
+    elsif (str.starts_with(tok, "/I") or str.starts_with(tok, "-I")) and tok.len > 2
+      add_unique(spec.include_dirs, normalize_rel_path(tok.slice(2, tok.len).to_string))
+    elsif starts_with_ci(tok, "/LIBPATH:")
+      add_unique(spec.lib_dirs, normalize_rel_path(tok.slice(9, tok.len).to_string))
+    elsif str.equal_fold(tok, "/W0")
+      add_unique(spec.cflags, "-w")
+    elsif str.equal_fold(tok, "/W1") or str.equal_fold(tok, "/W2") or str.equal_fold(tok, "/W3")
+      add_unique(spec.cflags, "-Wall")
+    elsif str.equal_fold(tok, "/W4")
+      add_unique(spec.cflags, "-Wall")
+      add_unique(spec.cflags, "-Wextra")
+    elsif str.equal_fold(tok, "/WX")
+      add_unique(spec.cflags, "-Werror")
+    elsif str.equal_fold(tok, "/Od")
+      add_unique(spec.cflags, "-O0")
+    elsif str.equal_fold(tok, "/O1")
+      add_unique(spec.cflags, "-Os")
+    elsif str.equal_fold(tok, "/O2")
+      add_unique(spec.cflags, "-O2")
+    elsif str.equal_fold(tok, "/Ox")
+      add_unique(spec.cflags, "-O3")
+    elsif str.equal_fold(tok, "/Zi") or str.equal_fold(tok, "/Z7") or str.equal_fold(tok, "/ZI")
+      add_unique(spec.cflags, "-g")
+    elsif str.equal_fold(tok, "/MD") or str.equal_fold(tok, "/MT")
+      spec.use_msvcrt = true
+    elsif str.equal_fold(tok, "/MDd") or str.equal_fold(tok, "/MTd")
+      spec.use_msvcrt = true
+      add_unique(spec.defines, "_DEBUG")
+    elsif starts_with_ci(tok, "/SUBSYSTEM:")
+      sub = tok.slice(11, tok.len).to_string
+      if starts_with_ci(sub, "CONSOLE")
+        spec.target_type = TargetType.tt_cui_exe
+      elsif starts_with_ci(sub, "WINDOWS")
+        spec.target_type = TargetType.tt_gui_exe
+      end
+    elsif str.equal_fold(tok, "/DLL")
+      spec.target_type = TargetType.tt_dll
+    elsif ends_with_ci(tok, ".lib")
+      add_unique(spec.libraries, strip_lib_ext_lower(tok))
+    end
+  end
+end
+
+def extract_xml_attr(tag_body: String, attr_name: String) -> String?
+  search_pos: Usize = 0
+  while search_pos < tag_body.len
+    idx = index_of_from(tag_body, search_pos, attr_name)
+    if idx == nil
+      return nil
+    end
+    if idx > 0 and is_alnum(tag_body[idx - 1])
+      search_pos = idx + 1
+      next
+    end
+    p = idx + attr_name.len
+    while p < tag_body.len and (tag_body[p] == ' ' or tag_body[p] == '\t')
+      p += 1
+    end
+    if p >= tag_body.len or tag_body[p] != '='
+      search_pos = idx + 1
+      next
+    end
+    p += 1
+    while p < tag_body.len and (tag_body[p] == ' ' or tag_body[p] == '\t')
+      p += 1
+    end
+    if p >= tag_body.len
+      return nil
+    end
+    quote = tag_body[p]
+    if quote != '"' and quote != '\''
+      search_pos = idx + 1
+      next
+    end
+    p += 1
+    val_start = p
+    val_end = find_byte_from(tag_body, val_start, quote)
+    if val_end == nil
+      return nil
+    end
+    return tag_body.slice(val_start, val_end).to_string
+  end
+  nil
+end
+
+def parse_vcxproj(xml: String, fallback_name: String) -> ProjectSpec
+  spec = ProjectSpec.new(fallback_name)
+  pos: Usize = 0
+  while pos < xml.len
+    lt = find_byte_from(xml, pos, '<')
+    if lt == nil
+      break
+    end
+    if lt + 1 >= xml.len
+      break
+    end
+    if xml[lt + 1] == '!' or xml[lt + 1] == '?'
+      rem = xml.slice(lt, xml.len).to_string
+      if str.starts_with(rem, "<!--")
+        cend = index_of_from(xml, lt + 4, "-->")
+        if cend != nil
+          pos = cend + 3
+        else
+          pos = xml.len
+        end
+      else
+        gend = find_byte_from(xml, lt + 1, '>')
+        if gend != nil
+          pos = gend + 1
+        else
+          pos = xml.len
+        end
+      end
+      next
+    end
+
+    gt = find_byte_from(xml, lt + 1, '>')
+    if gt == nil
+      break
+    end
+    tag_inner = trim_chars(xml.slice(lt + 1, gt).to_string, " \t\r\n")
+    pos = gt + 1
+
+    if tag_inner.len == 0 or tag_inner[0] == '/'
+      next
+    end
+    self_closing = tag_inner[tag_inner.len - 1] == '/'
+    name_end_opt = find_any_from(tag_inner, 0, " \t\r\n/")
+    name_end: Usize = tag_inner.len
+    if name_end_opt != nil
+      name_end = name_end_opt
+    end
+    tag_name = tag_inner.slice(0, name_end).to_string
+
+    if tag_name == "ClCompile"
+      inc = extract_xml_attr(tag_inner, "Include")
+      if inc != nil
+        add_source_by_ext(spec, inc)
+      end
+    elsif tag_name == "ClInclude"
+      inc = extract_xml_attr(tag_inner, "Include")
+      if inc != nil
+        add_unique(spec.headers, normalize_rel_path(inc))
+      end
+    elsif tag_name == "ResourceCompile"
+      inc = extract_xml_attr(tag_inner, "Include")
+      if inc != nil
+        add_unique(spec.rc_sources, normalize_rel_path(inc))
+      end
+    elsif tag_name == "Midl"
+      inc = extract_xml_attr(tag_inner, "Include")
+      if inc != nil
+        add_unique(spec.idl_sources, normalize_rel_path(inc))
+      end
+    elsif !self_closing
+      close_start = find_byte_from(xml, pos, '<')
+      if close_start == nil
+        next
+      end
+      text = trim_chars(xml.slice(pos, close_start).to_string, " \t\r\n")
+
+      if tag_name == "ProjectName" or tag_name == "RootNamespace"
+        if text.len > 0
+          spec.name = text
+        end
+      elsif tag_name == "ConfigurationType"
+        if str.equal_fold(text, "DynamicLibrary")
+          spec.target_type = TargetType.tt_dll
+        elsif str.equal_fold(text, "StaticLibrary")
+          spec.target_type = TargetType.tt_static_lib
+        elsif str.equal_fold(text, "Application")
+          if spec.target_type == TargetType.tt_dll or spec.target_type == TargetType.tt_static_lib
+            spec.target_type = TargetType.tt_gui_exe
+          end
+        end
+      elsif tag_name == "SubSystem"
+        if str.equal_fold(text, "Console")
+          spec.target_type = TargetType.tt_cui_exe
+        elsif str.equal_fold(text, "Windows")
+          spec.target_type = TargetType.tt_gui_exe
+        end
+      elsif tag_name == "PreprocessorDefinitions"
+        parts = str.split(text, ';')
+        pi: Usize = 0
+        while pi < parts.len
+          d = trim_chars(parts[pi], " \t\r\n")
+          if d.len > 0 and !is_msbuild_placeholder(d)
+            add_unique(spec.defines, d)
+          end
+          pi += 1
+        end
+      elsif tag_name == "AdditionalIncludeDirectories"
+        parts = str.split(text, ';')
+        pi: Usize = 0
+        while pi < parts.len
+          d = trim_chars(parts[pi], " \t\r\n")
+          if d.len > 0 and !is_msbuild_placeholder(d)
+            add_unique(spec.include_dirs, normalize_rel_path(d))
+          end
+          pi += 1
+        end
+      elsif tag_name == "AdditionalLibraryDirectories"
+        parts = str.split(text, ';')
+        pi: Usize = 0
+        while pi < parts.len
+          d = trim_chars(parts[pi], " \t\r\n")
+          if d.len > 0 and !is_msbuild_placeholder(d)
+            add_unique(spec.lib_dirs, normalize_rel_path(d))
+          end
+          pi += 1
+        end
+      elsif tag_name == "AdditionalDependencies"
+        parts = str.split(text, ';')
+        pi: Usize = 0
+        while pi < parts.len
+          l = trim_chars(parts[pi], " \t\r\n")
+          if l.len > 0 and !is_msbuild_placeholder(l)
+            add_unique(spec.libraries, strip_lib_ext_lower(l))
+          end
+          pi += 1
+        end
+      elsif tag_name == "AdditionalOptions"
+        map_msvc_flags(text, spec)
+      end
+    end
+  end
+  spec
+end
+
+def parse_vcproj(xml: String, fallback_name: String) -> ProjectSpec
+  spec = ProjectSpec.new(fallback_name)
+  pos: Usize = 0
+  while pos < xml.len
+    lt = find_byte_from(xml, pos, '<')
+    if lt == nil
+      break
+    end
+    gt = find_byte_from(xml, lt + 1, '>')
+    if gt == nil
+      break
+    end
+    tag_inner = trim_chars(xml.slice(lt + 1, gt).to_string, " \t\r\n")
+    pos = gt + 1
+    if tag_inner.len == 0 or tag_inner[0] == '/' or tag_inner[0] == '!' or tag_inner[0] == '?'
+      next
+    end
+
+    name_end_opt = find_any_from(tag_inner, 0, " \t\r\n/")
+    name_end: Usize = tag_inner.len
+    if name_end_opt != nil
+      name_end = name_end_opt
+    end
+    tag_name = tag_inner.slice(0, name_end).to_string
+
+    if tag_name == "VisualStudioProject"
+      pname = extract_xml_attr(tag_inner, "Name")
+      if pname != nil and pname.len > 0
+        spec.name = pname
+      end
+    elsif tag_name == "Configuration"
+      ct = extract_xml_attr(tag_inner, "ConfigurationType")
+      if ct != nil
+        if ct == "2"
+          spec.target_type = TargetType.tt_dll
+        elsif ct == "4"
+          spec.target_type = TargetType.tt_static_lib
+        end
+      end
+    elsif tag_name == "File"
+      rp = extract_xml_attr(tag_inner, "RelativePath")
+      if rp != nil
+        add_source_by_ext(spec, rp)
+      end
+    elsif tag_name == "Tool"
+      defs = extract_xml_attr(tag_inner, "PreprocessorDefinitions")
+      if defs != nil
+        parts = str.split(defs, ';')
+        pi: Usize = 0
+        while pi < parts.len
+          d = trim_chars(parts[pi], " \t")
+          if d.len > 0 and !is_msbuild_placeholder(d)
+            add_unique(spec.defines, d)
+          end
+          pi += 1
+        end
+      end
+      dirs = extract_xml_attr(tag_inner, "AdditionalIncludeDirectories")
+      if dirs != nil
+        parts = split_by_any(dirs, ";,")
+        pi: Usize = 0
+        while pi < parts.len
+          d = trim_chars(parts[pi], " \t\"")
+          if d.len > 0 and !is_msbuild_placeholder(d)
+            add_unique(spec.include_dirs, normalize_rel_path(d))
+          end
+          pi += 1
+        end
+      end
+      libs = extract_xml_attr(tag_inner, "AdditionalDependencies")
+      if libs != nil
+        parts = split_by_any(libs, " \t;")
+        pi: Usize = 0
+        while pi < parts.len
+          l = trim_chars(parts[pi], " \t\"")
+          if l.len > 0 and !is_msbuild_placeholder(l)
+            add_unique(spec.libraries, strip_lib_ext_lower(l))
+          end
+          pi += 1
+        end
+      end
+      sub = extract_xml_attr(tag_inner, "SubSystem")
+      if sub != nil
+        if sub == "1"
+          spec.target_type = TargetType.tt_cui_exe
+        elsif sub == "2"
+          spec.target_type = TargetType.tt_gui_exe
+        end
+      end
+    end
+  end
+  spec
+end
+
+def parse_dsp(content: String, fallback_name: String) -> ProjectSpec
+  spec = ProjectSpec.new(fallback_name)
+  lines = str.split(content, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = trim_chars(lines[li], " \t\r")
+    li += 1
+    if str.starts_with(line, "# TARGTYPE")
+      if str.contains(line, "Dynamic-Link Library")
+        spec.target_type = TargetType.tt_dll
+      elsif str.contains(line, "Console Application")
+        spec.target_type = TargetType.tt_cui_exe
+      elsif str.contains(line, "Static Library")
+        spec.target_type = TargetType.tt_static_lib
+      elsif str.contains(line, "Application")
+        spec.target_type = TargetType.tt_gui_exe
+      end
+    elsif str.starts_with(line, "SOURCE=")
+      add_source_by_ext(spec, line.slice(7, line.len).to_string)
+    elsif str.starts_with(line, "# ADD CPP ")
+      map_msvc_flags(line.slice(10, line.len).to_string, spec)
+    elsif str.starts_with(line, "# ADD BASE CPP ")
+      map_msvc_flags(line.slice(15, line.len).to_string, spec)
+    elsif str.starts_with(line, "# ADD LINK32 ")
+      map_msvc_flags(line.slice(13, line.len).to_string, spec)
+    elsif str.starts_with(line, "# ADD BASE LINK32 ")
+      map_msvc_flags(line.slice(18, line.len).to_string, spec)
+    elsif str.starts_with(line, "# ADD RSC ")
+      map_msvc_flags(line.slice(10, line.len).to_string, spec)
+    end
+  end
+  spec
+end
+
+def parse_sln(content: String, fallback_name: String) -> SolutionSpec
+  sln = SolutionSpec.new(fallback_name)
+  lines = str.split(content, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = trim_chars(lines[li], " \t\r")
+    li += 1
+    if !str.starts_with(line, "Project(")
+      next
+    end
+    eq = find_byte_from(line, 0, '=')
+    if eq == nil
+      next
+    end
+    rhs = line.slice(eq + 1, line.len).to_string
+
+    parts = Array[String].new()
+    pos: Usize = 0
+    while parts.len < 3 and pos < rhs.len
+      q1 = find_byte_from(rhs, pos, '"')
+      if q1 == nil
+        break
+      end
+      q2 = find_byte_from(rhs, q1 + 1, '"')
+      if q2 == nil
+        break
+      end
+      parts.push(rhs.slice(q1 + 1, q2).to_string)
+      pos = q2 + 1
+    end
+    if parts.len == 3
+      sln.projects.push(SolutionProject.new(parts[0], normalize_rel_path(parts[1]), parts[2]))
+    end
+  end
+  sln
+end
+
+def scan_source_includes(source_path: String, content: String, available_files: Array[String]) -> Array[IncludeFixup]
+  fixups = Array[IncludeFixup].new()
+  lines = str.split(content, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line_no = (li + 1).to_u32
+    line = trim_start_chars(lines[li], " \t")
+    li += 1
+
+    if line.len == 0 or line[0] != '#'
+      next
+    end
+    after_hash = trim_start_chars(line.slice(1, line.len).to_string, " \t")
+    if !str.starts_with(after_hash, "include")
+      next
+    end
+    after_inc = trim_start_chars(after_hash.slice(7, after_hash.len).to_string, " \t")
+    if after_inc.len < 3
+      next
+    end
+    open_ch = after_inc[0]
+    if open_ch != '"' and open_ch != '<'
+      next
+    end
+    close_ch: U8 = '>'
+    if open_ch == '"'
+      close_ch = '"'
+    end
+    end_idx = find_byte_from(after_inc, 1, close_ch)
+    if end_idx == nil
+      next
+    end
+    raw_inc = after_inc.slice(1, end_idx).to_string
+    norm_inc = normalize_rel_path(raw_inc)
+
+    exact_found = false
+    ai: Usize = 0
+    while ai < available_files.len
+      if available_files[ai] == norm_inc
+        exact_found = true
+        break
+      end
+      ai += 1
+    end
+    if exact_found
+      next
+    end
+
+    ai = 0
+    while ai < available_files.len
+      if str.equal_fold(available_files[ai], norm_inc)
+        fixups.push(IncludeFixup.new(source_path, line_no, raw_inc, available_files[ai]))
+        break
+      end
+      ai += 1
+    end
+  end
+  fixups
+end
+
+def apply_include_fixups(content: String, fixups: Array[IncludeFixup]) -> String
+  out = Array[U8].new()
+  lines = str.split(content, '\n')
+  li: Usize = 0
+  while li < lines.len
+    if li > 0
+      out.push('\n')
+    end
+    line = lines[li]
+    line_no = (li + 1).to_u32
+    li += 1
+
+    replaced = false
+    fi: Usize = 0
+    while fi < fixups.len
+      fx = fixups[fi]
+      if fx.line == line_no
+        idx = str.index_of(line, fx.original_include)
+        if idx != nil
+          push_str(out, line.slice(0, idx).to_string)
+          push_str(out, fx.resolved_include)
+          push_str(out, line.slice(idx + fx.original_include.len, line.len).to_string)
+          replaced = true
+          break
+        end
+      end
+      fi += 1
+    end
+    if !replaced
+      push_str(out, line)
+    end
+  end
+  out.as_slice.to_string
+end
+
+def lowercase_if_all_upper(name: String) -> String
+  has_alpha = false
+  i: Usize = 0
+  while i < name.len
+    c = name[i]
+    if c >= 'a' and c <= 'z'
+      return name
+    end
+    if c >= 'A' and c <= 'Z'
+      has_alpha = true
+    end
+    i += 1
+  end
+  if !has_alpha
+    return name
+  end
+  str.to_lower(name)
+end
+
+def target_filename(spec: ProjectSpec) -> String
+  match spec.target_type
+  when .tt_gui_exe
+    return "#{spec.name}.exe"
+  when .tt_cui_exe
+    return "#{spec.name}.exe"
+  when .tt_dll
+    return "#{spec.name}.dll"
+  when .tt_static_lib
+    return "lib#{spec.name}.a"
+  end
+  "#{spec.name}.exe"
+end
+
+def emit_makefile(spec: ProjectSpec) -> String
+  out = Array[U8].new()
+  target = target_filename(spec)
+
+  push_str(out, "# Autogenerated by vodka-maker -- Vodka project build rules\n\n")
+  push_str(out, "CC      = vodka-gcc\n")
+  push_str(out, "CXX     = vodka-g++\n")
+  push_str(out, "RC      = vodka-rc\n")
+  push_str(out, "IDL     = vodka-idl\n")
+  push_str(out, "AR      = ar\n\n")
+  push_str(out, "TARGET  = #{target}\n")
+
+  push_str(out, "DEFINES =")
+  i: Usize = 0
+  while i < spec.defines.len
+    push_str(out, " -D#{spec.defines[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "INCLUDES =")
+  i = 0
+  while i < spec.include_dirs.len
+    push_str(out, " -I#{spec.include_dirs[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "CFLAGS  = $(DEFINES) $(INCLUDES)")
+  i = 0
+  while i < spec.cflags.len
+    push_str(out, " #{spec.cflags[i]}")
+    i += 1
+  end
+  if !spec.use_msvcrt
+    push_str(out, " -mno-msvcrt")
+  end
+  out.push('\n')
+
+  push_str(out, "CXXFLAGS = $(CFLAGS)")
+  i = 0
+  while i < spec.cxxflags.len
+    push_str(out, " #{spec.cxxflags[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "RCFLAGS = $(DEFINES) $(INCLUDES)\n")
+  push_str(out, "IDLFLAGS = $(DEFINES) $(INCLUDES)\n")
+
+  push_str(out, "LDFLAGS =")
+  match spec.target_type
+  when .tt_dll
+    push_str(out, " -shared")
+  when .tt_gui_exe
+    push_str(out, " -mwindows")
+  when .tt_cui_exe
+    push_str(out, " -mconsole")
+  when .tt_static_lib
+  end
+  if !spec.use_msvcrt
+    push_str(out, " -mno-msvcrt")
+  end
+  i = 0
+  while i < spec.lib_dirs.len
+    push_str(out, " -L#{spec.lib_dirs[i]}")
+    i += 1
+  end
+  i = 0
+  while i < spec.ldflags.len
+    push_str(out, " #{spec.ldflags[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "LIBS    =")
+  i = 0
+  while i < spec.libraries.len
+    push_str(out, " -l#{spec.libraries[i]}")
+    i += 1
+  end
+  push_str(out, "\n\n")
+
+  push_str(out, "C_SRCS  =")
+  i = 0
+  while i < spec.c_sources.len
+    push_str(out, " #{spec.c_sources[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "CXX_SRCS =")
+  i = 0
+  while i < spec.cxx_sources.len
+    push_str(out, " #{spec.cxx_sources[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "RC_SRCS =")
+  i = 0
+  while i < spec.rc_sources.len
+    push_str(out, " #{spec.rc_sources[i]}")
+    i += 1
+  end
+  out.push('\n')
+
+  push_str(out, "IDL_SRCS =")
+  i = 0
+  while i < spec.idl_sources.len
+    push_str(out, " #{spec.idl_sources[i]}")
+    i += 1
+  end
+  push_str(out, "\n\n")
+
+  push_str(out, "IDL_HDRS = $(IDL_SRCS:.idl=.h)\n")
+  push_str(out, "OBJS     = $(C_SRCS:.c=.o) $(CXX_SRCS:.cpp=.o) $(RC_SRCS:.rc=.res)\n\n")
+  push_str(out, ".PHONY: all clean\n\n")
+  push_str(out, "all: $(IDL_HDRS) $(TARGET)\n")
+
+  if spec.target_type == TargetType.tt_static_lib
+    push_str(out, "$(TARGET): $(OBJS)\n\t$(AR) rcs $@ $(OBJS)\n")
+  elsif spec.cxx_sources.len > 0
+    push_str(out, "$(TARGET): $(OBJS)\n\t$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)\n")
+  else
+    push_str(out, "$(TARGET): $(OBJS)\n\t$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)\n")
+  end
+
+  push_str(out, "\n%.h: %.idl\n\t$(IDL) $(IDLFLAGS) -h -H $@ $<\n")
+  push_str(out, "\n%.res: %.rc\n\t$(RC) $(RCFLAGS) -o $@ $<\n")
+  push_str(out, "\n%.o: %.c $(IDL_HDRS)\n\t$(CC) $(CFLAGS) -c -o $@ $<\n")
+  push_str(out, "\n%.o: %.cpp $(IDL_HDRS)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<\n")
+  push_str(out, "\nclean:\n\trm -f $(OBJS) $(IDL_HDRS) $(TARGET)\n")
+
+  out.as_slice.to_string
+end
+
+def emit_build_zig(spec: ProjectSpec) -> String
+  out = Array[U8].new()
+
+  push_str(out, "// Autogenerated by vodka-maker -- native Zig build configuration\n")
+  push_str(out, "const std = @import(\"std\");\n\n")
+  push_str(out, "pub fn build(b: *std.Build) void {\n")
+  push_str(out, "    const target = b.standardTargetOptions(.{});\n")
+  push_str(out, "    const optimize = b.standardOptimizeOption(.{});\n\n")
+  push_str(out, "    const mod = b.createModule(.{\n")
+  push_str(out, "        .target = target,\n")
+  push_str(out, "        .optimize = optimize,\n")
+  push_str(out, "        .link_libc = true,\n")
+  push_str(out, "    });\n")
+
+  i: Usize = 0
+  while i < spec.include_dirs.len
+    push_str(out, "    mod.addIncludePath(b.path(\"#{spec.include_dirs[i]}\"));\n")
+    i += 1
+  end
+
+  i = 0
+  while i < spec.lib_dirs.len
+    push_str(out, "    mod.addLibraryPath(b.path(\"#{spec.lib_dirs[i]}\"));\n")
+    i += 1
+  end
+
+  push_str(out, "\n    const c_flags = [_][]const u8{\n")
+  i = 0
+  while i < spec.defines.len
+    push_str(out, "        \"-D#{spec.defines[i]}\",\n")
+    i += 1
+  end
+  i = 0
+  while i < spec.cflags.len
+    push_str(out, "        \"#{spec.cflags[i]}\",\n")
+    i += 1
+  end
+  push_str(out, "    };\n")
+
+  if spec.c_sources.len > 0
+    push_str(out, "    mod.addCSourceFiles(.{\n        .files = &.{\n")
+    i = 0
+    while i < spec.c_sources.len
+      push_str(out, "            \"#{spec.c_sources[i]}\",\n")
+      i += 1
+    end
+    push_str(out, "        },\n        .flags = &c_flags,\n    });\n")
+  end
+
+  if spec.cxx_sources.len > 0
+    push_str(out, "    mod.addCSourceFiles(.{\n        .files = &.{\n")
+    i = 0
+    while i < spec.cxx_sources.len
+      push_str(out, "            \"#{spec.cxx_sources[i]}\",\n")
+      i += 1
+    end
+    push_str(out, "        },\n        .flags = &c_flags,\n    });\n    mod.link_libcpp = true;\n")
+  end
+
+  i = 0
+  while i < spec.libraries.len
+    push_str(out, "    mod.linkSystemLibrary(\"#{spec.libraries[i]}\", .{});\n")
+    i += 1
+  end
+
+  out.push('\n')
+  match spec.target_type
+  when .tt_gui_exe
+    push_str(out, "    const artifact = b.addExecutable(.{\n")
+    push_str(out, "        .name = \"#{spec.name}\",\n")
+    push_str(out, "        .root_module = mod,\n")
+    push_str(out, "    });\n")
+    push_str(out, "    artifact.subsystem = .Windows;\n")
+  when .tt_cui_exe
+    push_str(out, "    const artifact = b.addExecutable(.{\n")
+    push_str(out, "        .name = \"#{spec.name}\",\n")
+    push_str(out, "        .root_module = mod,\n")
+    push_str(out, "    });\n")
+    push_str(out, "    artifact.subsystem = .Console;\n")
+  when .tt_dll
+    push_str(out, "    const artifact = b.addLibrary(.{\n")
+    push_str(out, "        .linkage = .dynamic,\n")
+    push_str(out, "        .name = \"#{spec.name}\",\n")
+    push_str(out, "        .root_module = mod,\n")
+    push_str(out, "    });\n")
+  when .tt_static_lib
+    push_str(out, "    const artifact = b.addLibrary(.{\n")
+    push_str(out, "        .linkage = .static,\n")
+    push_str(out, "        .name = \"#{spec.name}\",\n")
+    push_str(out, "        .root_module = mod,\n")
+    push_str(out, "    });\n")
+  end
+
+  i = 0
+  while i < spec.idl_sources.len
+    push_str(out, "    const idl_cmd_#{i} = b.addSystemCommand(&.{ \"vodka-idl\", \"-h\", \"#{spec.idl_sources[i]}\" });\n")
+    push_str(out, "    artifact.step.dependOn(&idl_cmd_#{i}.step);\n")
+    i += 1
+  end
+  i = 0
+  while i < spec.rc_sources.len
+    push_str(out, "    const rc_cmd_#{i} = b.addSystemCommand(&.{ \"vodka-rc\", \"#{spec.rc_sources[i]}\" });\n")
+    push_str(out, "    artifact.step.dependOn(&rc_cmd_#{i}.step);\n")
+    i += 1
+  end
+
+  push_str(out, "    b.installArtifact(artifact);\n}\n")
+  out.as_slice.to_string
+end
+
+def emit_solution_makefile(sln: SolutionSpec) -> String
+  out = Array[U8].new()
+  push_str(out, "# Autogenerated by vodka-maker -- Solution Makefile\n\nSUBDIRS =")
+  i: Usize = 0
+  while i < sln.projects.len
+    p = sln.projects[i]
+    sep = last_byte(p.path, '/')
+    sub = "."
+    if sep != nil
+      sub = p.path.slice(0, sep).to_string
+    end
+    push_str(out, " #{sub}")
+    i += 1
+  end
+  push_str(out, "\n\n.PHONY: all clean $(SUBDIRS)\n\nall: $(SUBDIRS)\n\n")
+  push_str(out, "$(SUBDIRS):\n\t$(MAKE) -C $@\n\n")
+  push_str(out, "clean:\n\tfor d in $(SUBDIRS); do $(MAKE) -C $$d clean; done\n")
+  out.as_slice.to_string
+end
+
+def stem_without_ext(path: String) -> String
+  slash = last_byte(path, '/')
+  base = path
+  if slash != nil
+    base = path.slice(slash + 1, path.len).to_string
+  end
+  dot = last_byte(base, '.')
+  if dot != nil and dot > 0
+    return base.slice(0, dot).to_string
+  end
+  base
+end
+
+def join_out_path(dir: String?, file: String) -> String
+  if dir != nil and dir.len > 0
+    trimmed = trim_end_chars(dir, "/")
+    return "#{trimmed}/#{file}"
+  end
+  file
+end
+
+def parse_cli_args(args: Array[String]) -> Result[CliConfig, String]
+  cfg = CliConfig.new()
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    if arg == "--help" or arg == "-h"
+      cfg.show_help = true
+      return Result[CliConfig, String].ok(cfg)
+    elsif arg == "--version" or arg == "-v"
+      cfg.show_version = true
+      return Result[CliConfig, String].ok(cfg)
+    elsif arg == "--lower-uppercase"
+      cfg.lower_uppercase = true
+    elsif arg == "--nobackup"
+      cfg.no_backup = true
+    elsif arg == "--nomsvcrt"
+      cfg.no_msvcrt = true
+    elsif arg == "--dll"
+      cfg.target_override = TargetType.tt_dll
+    elsif arg == "--guiexe"
+      cfg.target_override = TargetType.tt_gui_exe
+    elsif arg == "--cuiexe"
+      cfg.target_override = TargetType.tt_cui_exe
+    elsif arg == "--emit-zig"
+      cfg.emit_zig = true
+    elsif arg == "-i"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.extra_libs.push(args[i])
+    elsif str.starts_with(arg, "-i") and arg.len > 2
+      cfg.extra_libs.push(arg.slice(2, arg.len).to_string)
+    elsif arg == "-I"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.extra_include_dirs.push(args[i])
+    elsif str.starts_with(arg, "-I") and arg.len > 2
+      cfg.extra_include_dirs.push(arg.slice(2, arg.len).to_string)
+    elsif arg == "-L"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.extra_lib_dirs.push(args[i])
+    elsif str.starts_with(arg, "-L") and arg.len > 2
+      cfg.extra_lib_dirs.push(arg.slice(2, arg.len).to_string)
+    elsif arg == "-D"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.extra_defines.push(args[i])
+    elsif str.starts_with(arg, "-D") and arg.len > 2
+      cfg.extra_defines.push(arg.slice(2, arg.len).to_string)
+    elsif arg == "-o"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.out_dir = args[i]
+    elsif arg.len > 0 and arg[0] != '-'
+      cfg.input_path = arg
+    else
+      return Result[CliConfig, String].err("UnknownOption")
+    end
+    i += 1
+  end
+  Result[CliConfig, String].ok(cfg)
+end
+
+def lower_list_in_place(list: Array[String]) -> Void
+  i: Usize = 0
+  while i < list.len
+    list[i] = lowercase_if_all_upper(list[i])
+    i += 1
+  end
+end
+
+def apply_cli_overrides(cfg: CliConfig, spec: ProjectSpec) -> Void
+  ov = cfg.target_override
+  if ov != nil
+    spec.target_type = ov
+  end
+  if cfg.no_msvcrt
+    spec.use_msvcrt = false
+  end
+  i: Usize = 0
+  while i < cfg.extra_libs.len
+    add_unique(spec.libraries, cfg.extra_libs[i])
+    i += 1
+  end
+  i = 0
+  while i < cfg.extra_include_dirs.len
+    add_unique(spec.include_dirs, cfg.extra_include_dirs[i])
+    i += 1
+  end
+  i = 0
+  while i < cfg.extra_lib_dirs.len
+    add_unique(spec.lib_dirs, cfg.extra_lib_dirs[i])
+    i += 1
+  end
+  i = 0
+  while i < cfg.extra_defines.len
+    add_unique(spec.defines, cfg.extra_defines[i])
+    i += 1
+  end
+  if cfg.lower_uppercase
+    lower_list_in_place(spec.c_sources)
+    lower_list_in_place(spec.cxx_sources)
+    lower_list_in_place(spec.headers)
+    lower_list_in_place(spec.rc_sources)
+    lower_list_in_place(spec.idl_sources)
+  end
+end
+
+def convert_project_content(path_hint: String, content: String, cfg: CliConfig) -> Result[ConvertOutput, String]
+  fallback_name = stem_without_ext(path_hint)
+  spec: ProjectSpec? = nil
+  if ends_with_ci(path_hint, ".vcxproj")
+    spec = parse_vcxproj(content, fallback_name)
+  elsif ends_with_ci(path_hint, ".vcproj")
+    spec = parse_vcproj(content, fallback_name)
+  elsif ends_with_ci(path_hint, ".dsp")
+    spec = parse_dsp(content, fallback_name)
+  else
+    return Result[ConvertOutput, String].err("UnsupportedProjectFormat")
+  end
+
+  if spec == nil
+    return Result[ConvertOutput, String].err("UnsupportedProjectFormat")
+  end
+  apply_cli_overrides(cfg, spec)
+
+  mk = emit_makefile(spec)
+  bz: String? = nil
+  if cfg.emit_zig
+    bz = emit_build_zig(spec)
+  end
+  Result[ConvertOutput, String].ok(ConvertOutput.new(mk, bz))
+end

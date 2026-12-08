@@ -48,17 +48,17 @@ extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 
 pub fn winProtectToUnix(protect: u32) !c_int {
-    const prot = vm_h.F_vm_win_protect_to_unix(protect);
+    const prot = vm_h.vm_core_h__vm_win_protect_to_unix(protect);
     if (prot < 0) return error.InvalidPageProtection;
     return @intCast(prot);
 }
 
 pub inline fn alignUp(val: usize, alignment: usize) usize {
-    return vm_h.F_vm_align_up(val, alignment);
+    return vm_h.vm_core_h__vm_align_up(val, alignment);
 }
 
 pub inline fn alignDown(val: usize, alignment: usize) usize {
-    return vm_h.F_vm_align_down(val, alignment);
+    return vm_h.vm_core_h__vm_align_down(val, alignment);
 }
 
 pub const MemoryRegion = struct {

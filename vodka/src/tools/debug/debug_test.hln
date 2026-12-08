@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for vodka-dbg (PE64 .pdata/.xdata decoding, virtual stack unwind,
+# chained unwind, machine frame, inline-asm context capture, GDB/LLDB scripts, CLI dump).
+
+import "std/str" as str
+import "std/test" as t
+import "core" as dbg
+
+def test_pe64_pdata_and_xdata_decode() -> Void
+  pe_bytes = dbg.build_synthetic_pe64()
+  match dbg.parse_pe64(pe_bytes)
+  when .err(e)
+    t.assert(false, "parse_pe64 failed: #{e}")
+  when .ok(pe)
+    t.assert_eq(pe.machine, 0x8664.to_u16, "amd64 machine")
+    t.assert_eq(pe.image_base, 0x0000000140000000.to_u64, "image base")
+    t.assert_eq(pe.runtime_functions.len, 3.to_usize, "3 runtime functions")
+
+    t.assert(pe.lookup_runtime_function(0x0FFF) == nil, "miss before")
+    t.assert(pe.lookup_runtime_function(0x1080) == nil, "miss at end0")
+    t.assert(pe.lookup_runtime_function(0x1240) == nil, "miss at end2")
+
+    rf0 = pe.lookup_runtime_function(0x1000)
+    t.assert(rf0 != nil, "rf0 hit")
+    if rf0 != nil
+      t.assert_eq(rf0.begin_address, 0x1000.to_u32, "rf0 begin")
+      match pe.decode_unwind_info(rf0)
+      when .err(e)
+        t.assert(false, "decode_unwind_info failed: #{e}")
+      when .ok(info0)
+        t.assert_eq(info0.version, 1.to_u8, "version 1")
+        t.assert(info0.has_exception_handler(), "has ehandler")
+        t.assert(!info0.is_chained(), "not chained")
+        t.assert_eq(info0.frame_register, 5.to_u8, "frame reg rbp")
+        t.assert_eq(info0.frame_offset_bytes(), 0x10.to_u64, "frame offset 0x10")
+        eh = info0.exception_handler_rva
+        t.assert(eh != nil, "eh rva set")
+        if eh != nil
+          t.assert_eq(eh, 0x10F0.to_u32, "eh rva")
+        end
+        t.assert_eq(info0.ops.len, 6.to_usize, "6 unwind ops")
+        t.assert_eq(info0.ops[0].op_raw, 8.to_u8, "op0 save_xmm128")
+        t.assert_eq(info0.ops[1].op_raw, 4.to_u8, "op1 save_nonvol")
+        t.assert_eq(info0.ops[1].stack_offset, 0x18.to_u64, "op1 stack offset")
+        t.assert_eq(info0.ops[2].op_raw, 3.to_u8, "op2 set_fpreg")
+        t.assert_eq(info0.ops[3].op_raw, 2.to_u8, "op3 alloc_small")
+        t.assert_eq(info0.ops[3].alloc_size, 0x28.to_u64, "op3 alloc 0x28")
+
+        formatted = dbg.format_unwind_op(info0.ops[1])
+        t.assert(str.contains(formatted, "UWOP_SAVE_NONVOL r12"), "formatted op1")
+      end
+    end
+
+    rf1 = pe.lookup_runtime_function(0x1150)
+    t.assert(rf1 != nil, "rf1 hit")
+    if rf1 != nil
+      t.assert_eq(rf1.begin_address, 0x1100.to_u32, "rf1 begin")
+    end
+    rf2 = pe.lookup_runtime_function(0x123F)
+    t.assert(rf2 != nil, "rf2 hit")
+    if rf2 != nil
+      t.assert_eq(rf2.begin_address, 0x1200.to_u32, "rf2 begin")
+    end
+  end
+end
+
+def test_chained_unwind_and_machframe() -> Void
+  pe_bytes = dbg.build_synthetic_pe64()
+  match dbg.parse_pe64(pe_bytes)
+  when .err(e)
+    t.assert(false, "parse_pe64 failed: #{e}")
+  when .ok(pe)
+    stack_base: U64 = 0x60000000
+    stack_mem = Array[U8].new()
+    k: Usize = 0
+    while k < 0x240
+      stack_mem.push(0)
+      k += 1
+    end
+    dbg.put_u64_at(stack_mem, 0x000, 0xAA01)
+    dbg.put_u64_at(stack_mem, 0x208, 0xBB02)
+    dbg.put_u64_at(stack_mem, 0x210, 0x0000000140009999)
+
+    reader = StackReader.new(stack_base, stack_mem)
+    ctx = X64Context.new()
+    ctx.rsp = stack_base
+    ctx.rip = pe.image_base + 0x1210
+
+    match dbg.unwind_frame_in_image(pe, ctx, 0x1210, reader)
+    when .err(e)
+      t.assert(false, "unwind_frame_in_image failed: #{e}")
+    when .ok(ok)
+      t.assert(ok, "chained unwind ok")
+      t.assert_eq(ctx.rdi, 0xAA01.to_u64, "restored rdi")
+      t.assert_eq(ctx.r15, 0xBB02.to_u64, "restored r15")
+      t.assert_eq(ctx.rip, 0x0000000140009999.to_u64, "restored rip")
+      t.assert_eq(ctx.rsp, stack_base + 0x218, "restored rsp")
+    end
+  end
+
+  mach_info = DecodedUnwindInfo.new(1, 0, 0, 1, 0, 0)
+  mach_info.func_begin_rva = 0x5000
+  mach_info.ops.push(DecodedUnwindOp.new(0, 10, 1, 1, 0, 0, 0, true))
+
+  trap_mem = Array[U8].new()
+  k: Usize = 0
+  while k < 0x40
+    trap_mem.push(0)
+    k += 1
+  end
+  dbg.put_u64_at(trap_mem, 0x00, 0x0000000E)
+  dbg.put_u64_at(trap_mem, 0x08, 0x14007777)
+  dbg.put_u64_at(trap_mem, 0x10, 0x0033)
+  dbg.put_u64_at(trap_mem, 0x18, 0x0246)
+  dbg.put_u64_at(trap_mem, 0x20, 0x70008000)
+  dbg.put_u64_at(trap_mem, 0x28, 0x002B)
+
+  trap_reader = StackReader.new(0x70000000, trap_mem)
+  trap_ctx = X64Context.new()
+  trap_ctx.rsp = 0x70000000
+  trap_ctx.rip = 0x14005000
+
+  match dbg.unwind_step(trap_ctx, 0x14000000, 0x5000, mach_info, trap_reader)
+  when .err(e)
+    t.assert(false, "machframe unwind_step failed: #{e}")
+  when .ok(trap_ok)
+    t.assert(trap_ok, "machframe ok")
+    t.assert_eq(trap_ctx.rip, 0x14007777.to_u64, "trap rip")
+    t.assert_eq(trap_ctx.eflags, 0x0246.to_u64, "trap eflags")
+    t.assert_eq(trap_ctx.rsp, 0x70008000.to_u64, "trap rsp")
+  end
+end
+
+def test_inline_asm_selftest_and_scripts() -> Void
+  match dbg.run_self_test()
+  when .err(e)
+    t.assert(false, "run_self_test failed: #{e}")
+  when .ok(ok)
+    t.assert(ok, "selftest ok")
+  end
+
+  gdb = dbg.emit_gdb_init()
+  t.assert(str.contains(gdb, "libvodka_ntdll.so"), "gdb ntdll")
+  t.assert(str.contains(gdb, "libvodkawayland.so"), "gdb wayland")
+  t.assert(str.contains(gdb, "libvodka_audio.so"), "gdb audio")
+  t.assert(str.contains(gdb, "handle SIGUSR1 nostop noprint pass"), "gdb sigusr1")
+  t.assert(str.contains(gdb, "handle SIGSEGV nostop noprint pass"), "gdb sigsegv")
+  t.assert(str.contains(gdb, "VodkaPeUnwinder"), "gdb unwinder")
+  t.assert(str.contains(gdb, "vodka-dbg"), "gdb vodka-dbg")
+
+  lldb = dbg.emit_lldb_init()
+  t.assert(str.contains(lldb, "libvodka_ntdll.so"), "lldb ntdll")
+  t.assert(str.contains(lldb, "libvodkawayland.so"), "lldb wayland")
+  t.assert(str.contains(lldb, "libvodka_audio.so"), "lldb audio")
+  t.assert(str.contains(lldb, "SIGUSR1"), "lldb sigusr1")
+  t.assert(str.contains(lldb, "SIGSEGV"), "lldb sigsegv")
+  t.assert(str.contains(lldb, "vodka-pdata"), "lldb pdata")
+  t.assert(str.contains(lldb, "vodka-pe-maps"), "lldb pe-maps")
+end
+
+def test_pdata_and_lookup_formatting() -> Void
+  pe_bytes = dbg.build_synthetic_pe64()
+  match dbg.parse_pe64(pe_bytes)
+  when .err(e)
+    t.assert(false, "parse_pe64 failed: #{e}")
+  when .ok(pe)
+    pdata_txt = dbg.format_pdata_dump(pe, 8)
+    t.assert(str.contains(pdata_txt, "runtime_functions:  3"), "pdata count")
+    t.assert(str.contains(pdata_txt, "UWOP_SET_FPREG"), "pdata fpreg")
+    t.assert(str.contains(pdata_txt, "chained_function="), "pdata chained")
+
+    match dbg.format_lookup_dump(pe, 0x1010)
+    when .err(e)
+      t.assert(false, "format_lookup_dump failed: #{e}")
+    when .ok(lookup_txt)
+      t.assert(str.contains(lookup_txt, "Lookup RVA 0x00001010"), "lookup rva")
+      t.assert(str.contains(lookup_txt, "exception_handler_rva=0x000010f0"), "lookup eh")
+    end
+
+    match dbg.format_lookup_dump(pe, 0x9999)
+    when .err(e)
+      t.assert(false, "format_lookup_dump miss failed: #{e}")
+    when .ok(miss_txt)
+      t.assert(str.contains(miss_txt, "no enclosing RUNTIME_FUNCTION"), "lookup miss")
+    end
+  end
+
+  match dbg.parse_hex_rva("0x1020")
+  when .err(_)
+    t.assert(false, "parse 0x1020")
+  when .ok(v)
+    t.assert_eq(v, 0x1020.to_u32, "0x1020")
+  end
+  match dbg.parse_hex_rva("ABCD")
+  when .err(_)
+    t.assert(false, "parse ABCD")
+  when .ok(v)
+    t.assert_eq(v, 0xABCD.to_u32, "ABCD")
+  end
+end

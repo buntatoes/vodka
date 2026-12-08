@@ -102,11 +102,11 @@ pub const DeadKey = enum(u8) {
     tilde = 5, // ~
 
     pub fn spacingChar(self: DeadKey) u16 {
-        return xkb_h.F_xkb_dead_key_spacing_char(@intFromEnum(self));
+        return xkb_h.xkb_core_h__xkb_dead_key_spacing_char(@intFromEnum(self));
     }
 
     pub fn combine(self: DeadKey, base: u16) ?u16 {
-        const res = xkb_h.F_xkb_dead_key_combine(@intFromEnum(self), base);
+        const res = xkb_h.xkb_core_h__xkb_dead_key_combine(@intFromEnum(self), base);
         return if (res == 0) null else res;
     }
 };
@@ -128,7 +128,7 @@ pub const RepeatState = struct {
     next_repeat_ms: u64 = 0,
 
     pub fn intervalMs(self: RepeatState) u64 {
-        return xkb_h.F_xkb_repeat_interval_ms(self.rate_hz);
+        return xkb_h.xkb_core_h__xkb_repeat_interval_ms(self.rate_hz);
     }
 
     pub fn onKeyDown(self: *RepeatState, evdev: u32, now_ms: u64) void {
@@ -156,7 +156,7 @@ pub const RepeatState = struct {
 
 /// Map a Linux evdev keycode to Win32 Virtual-Key code (full US QWERTY + numpad + nav + OEM).
 pub fn evdevToVirtualKey(evdev: u32, num_lock: bool) struct { vkey: u16, extended: bool } {
-    const r = xkb_h.F_xkb_evdev_to_vkey(evdev, num_lock);
+    const r = xkb_h.xkb_core_h__xkb_evdev_to_vkey(evdev, num_lock);
     return .{ .vkey = r.vkey, .extended = r.extended };
 }
 
@@ -176,7 +176,7 @@ pub const KeyboardTranslator = struct {
     }
 
     fn baseCharForVk(vk: u16, mods: Modifiers) ?u16 {
-        const ch = xkb_h.F_xkb_base_char_for_vk(vk, mods.shift(), mods.ctrl(), mods.alt(), mods.caps_lock);
+        const ch = xkb_h.xkb_core_h__xkb_base_char_for_vk(vk, mods.shift(), mods.ctrl(), mods.alt(), mods.caps_lock);
         return if (ch == 0) null else ch;
     }
 
@@ -253,7 +253,7 @@ pub const KeyboardTranslator = struct {
     }
 
     fn isModifierEvdev(evdev: u32) bool {
-        return xkb_h.F_xkb_is_modifier_evdev(evdev);
+        return xkb_h.xkb_core_h__xkb_is_modifier_evdev(evdev);
     }
 };
 

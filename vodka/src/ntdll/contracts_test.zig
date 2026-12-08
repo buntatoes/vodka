@@ -2614,14 +2614,14 @@ test "contract: freestanding H core modules parity across PE, VM/KUSER_SHARED_DA
     try std.testing.expectEqual(@as(usize, 65536), virtual_mod.alignUp(1, 65536));
     try std.testing.expectEqual(@as(usize, 65536), virtual_mod.alignDown(65537, 65536));
 
-    const delay = vm_h.F_vm_nt_delay_to_timespec(-15_000_000);
+    const delay = vm_h.vm_core_h__vm_nt_delay_to_timespec(-15_000_000);
     try std.testing.expect(delay.should_sleep);
     try std.testing.expectEqual(@as(i64, 1), delay.tv_sec);
     try std.testing.expectEqual(@as(i64, 500_000_000), delay.tv_nsec);
-    try std.testing.expect(!vm_h.F_vm_nt_delay_to_timespec(0).should_sleep);
+    try std.testing.expect(!vm_h.vm_core_h__vm_nt_delay_to_timespec(0).should_sleep);
 
     var kusd: [4096]u8 = undefined;
-    vm_h.F_vm_kusd_populate_static(&kusd, 8);
+    vm_h.vm_core_h__vm_kusd_populate_static(&kusd, 8);
     try std.testing.expectEqual(@as(u32, 0x0100_0000), std.mem.readInt(u32, kusd[0x004..0x008], .little));
     try std.testing.expectEqual(@as(u32, 19045), std.mem.readInt(u32, kusd[0x260..0x264], .little));
     try std.testing.expectEqual(@as(u32, 10), std.mem.readInt(u32, kusd[0x26C..0x270], .little));
@@ -2630,18 +2630,18 @@ test "contract: freestanding H core modules parity across PE, VM/KUSER_SHARED_DA
 
     // 2. Win32 / NT path prefix stripping, slash normalization, and UTF-16 surrogate decoding
     const nt_path = "\\??\\D:\\Games\\Bin\\app.exe";
-    const parsed_p = path_h.F_path_parse_win32_prefix(@constCast(nt_path.ptr), nt_path.len);
+    const parsed_p = path_h.path_core_h__path_parse_win32_prefix(@constCast(nt_path.ptr), nt_path.len);
     try std.testing.expect(parsed_p.has_drive);
     try std.testing.expectEqual(@as(u8, 'd'), parsed_p.drive_lower);
     try std.testing.expectEqualStrings("Games\\Bin\\app.exe", nt_path[parsed_p.rest_offset..]);
 
     var norm_buf: [17]u8 = undefined;
     const sub_p = nt_path[parsed_p.rest_offset..];
-    path_h.F_path_normalize_to_posix(&norm_buf, @constCast(sub_p.ptr), sub_p.len);
+    path_h.path_core_h__path_normalize_to_posix(&norm_buf, @constCast(sub_p.ptr), sub_p.len);
     try std.testing.expectEqualStrings("Games/Bin/app.exe", &norm_buf);
 
     const surr = [_]u16{ 0xD83D, 0xDE00, 0 }; // U+1F600
-    const step = path_h.F_path_decode_utf16_step(@constCast(&surr), 0);
+    const step = path_h.path_core_h__path_decode_utf16_step(@constCast(&surr), 0);
     try std.testing.expectEqual(@as(u32, 0x1F600), step.codepoint);
     try std.testing.expectEqual(@as(usize, 2), step.units_consumed);
 
@@ -2653,8 +2653,82 @@ test "contract: freestanding H core modules parity across PE, VM/KUSER_SHARED_DA
     std.mem.writeInt(u32, reloc_img[0x100..0x104], 0x0, .little);
     std.mem.writeInt(u32, reloc_img[0x104..0x108], 12, .little);
     std.mem.writeInt(u16, reloc_img[0x108..0x10A], (@as(u16, pe_mod.IMAGE_REL_BASED_DIR64) << 12) | 0x010, .little);
-    const rel_res = pe_h.F_pe_apply_base_relocations(&reloc_img, reloc_img.len, 0x100, 12, 0x180000000, 0x140000000);
+    const rel_res = pe_h.pe_core_h__pe_apply_base_relocations(&reloc_img, reloc_img.len, 0x100, 12, 0x180000000, 0x140000000);
     try std.testing.expectEqual(@as(u32, 0), rel_res.status);
     try std.testing.expectEqual(@as(usize, 1), rel_res.applied);
     try std.testing.expectEqual(@as(u64, 0x140001234), std.mem.readInt(u64, reloc_img[0x010..0x018], .little));
+}
+
+test "contract: WASAPI IAudioClock::GetPosition stays monotonic and Reset clears submitted frames" {
+    const win64_cc: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+    const ComGuid = extern struct { d1: u32, d2: u16, d3: u16, d4: [8]u8 };
+    const IID_IAudioClient = ComGuid{ .d1 = 0x1cb9ad4c, .d2 = 0xdbfa, .d3 = 0x4c32, .d4 = .{ 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+    const IID_IAudioRenderClient = ComGuid{ .d1 = 0xf294acfc, .d2 = 0x3146, .d3 = 0x4483, .d4 = .{ 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+    const IID_IAudioClock = ComGuid{ .d1 = 0xcd63314f, .d2 = 0x3fba, .d3 = 0x4a1b, .d4 = .{ 0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7 } };
+    const IMMDevEnumVtbl = extern struct {
+        qi: *const anyopaque,
+        ar: *const anyopaque,
+        rel: *const anyopaque,
+        enum_ep: *const anyopaque,
+        get_def: *const fn (*anyopaque, u32, u32, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const IMMDevVtbl = extern struct {
+        qi: *const anyopaque,
+        ar: *const anyopaque,
+        rel: *const anyopaque,
+        activate: *const fn (*anyopaque, ?*const anyopaque, u32, ?*anyopaque, *?*anyopaque) callconv(win64_cc) i32,
+    };
+    const IAudioClockObj = extern struct { lpVtbl: *const audio_thunks.IAudioClockVtbl };
+    const ObjEnum = extern struct { lpVtbl: *const IMMDevEnumVtbl };
+    const ObjDev = extern struct { lpVtbl: *const IMMDevVtbl };
+
+    const dev_enum: *ObjEnum = @ptrCast(@alignCast(audio_thunks.getMMDeviceEnumerator()));
+    var dev_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev_enum.lpVtbl.get_def(dev_enum, 0, 0, &dev_raw));
+    const dev: *ObjDev = @ptrCast(@alignCast(dev_raw.?));
+
+    var ac_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), dev.lpVtbl.activate(dev_raw.?, &IID_IAudioClient, 0x17, null, &ac_raw));
+    const ac: *audio_thunks.AudioClientObj = @ptrCast(@alignCast(ac_raw.?));
+    defer _ = ac.lpVtbl.Release(ac_raw.?);
+
+    var fmt: ?*audio_thunks.WaveFormatEx = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetMixFormat(ac_raw.?, &fmt));
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Initialize(ac_raw.?, 0, 0, 200_000, 0, fmt, null));
+
+    var rc_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(ac_raw.?, &IID_IAudioRenderClient, &rc_raw));
+    const rc: *audio_thunks.AudioRenderClientObj = @ptrCast(@alignCast(rc_raw.?));
+
+    var clk_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.GetService(ac_raw.?, &IID_IAudioClock, &clk_raw));
+    const clk: *IAudioClockObj = @ptrCast(@alignCast(clk_raw.?));
+
+    // Submitting audio before Start must not report unplayed frames as already played (no backwards jump later).
+    var p: ?[*]u8 = null;
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.GetBuffer(rc_raw.?, 480, &p));
+    try std.testing.expectEqual(@as(i32, 0), rc.lpVtbl.ReleaseBuffer(rc_raw.?, 480, 0));
+
+    var pos: u64 = 999;
+    try std.testing.expectEqual(@as(i32, 0), clk.lpVtbl.GetPosition(clk_raw.?, &pos, null));
+    try std.testing.expectEqual(@as(u64, 0), pos);
+
+    try std.testing.expectEqual(@as(i32, 0), ac.lpVtbl.Reset(ac_raw.?));
+    try std.testing.expectEqual(@as(i32, 0), clk.lpVtbl.GetPosition(clk_raw.?, &pos, null));
+    try std.testing.expectEqual(@as(u64, 0), pos);
+}
+
+test "contract: audio_thunks H engine preserves 80ms ALSA cushion, 10ms blocking drain chunk, and non-starving event pump" {
+    const audio_h = @import("audio_thunks_h");
+    // 80ms ALSA/PipeWire high-water calculation at 48kHz / 44.1kHz.
+    try std.testing.expectEqual(@as(u64, 4000), audio_h.audio_thunks_h__audio_alsa_high_water(48000));
+    try std.testing.expectEqual(@as(u64, 3840), audio_h.audio_thunks_h__audio_alsa_high_water(44100));
+    // Playback drain targets ~10ms per blocking snd_pcm_writei call so PipeWire/ALSA paces the DAC clock cleanly.
+    try std.testing.expectEqual(@as(usize, 480), audio_h.audio_thunks_h__audio_alsa_period_chunk(48000, 1920));
+    try std.testing.expectEqual(@as(usize, 441), audio_h.audio_thunks_h__audio_alsa_period_chunk(44100, 1920));
+    try std.testing.expectEqual(@as(usize, 960), audio_h.audio_thunks_h__audio_alsa_period_chunk(96000, 1920));
+    try std.testing.expectEqual(@as(usize, 200), audio_h.audio_thunks_h__audio_alsa_period_chunk(48000, 200));
+    // Event pump must continue signaling while running even when queued == buffer_frames to prevent client starvation.
+    try std.testing.expect(audio_h.audio_thunks_h__audio_should_signal_event(true, false, false, 960, 0, 960));
+    try std.testing.expect(!audio_h.audio_thunks_h__audio_should_signal_event(false, false, false, 0, 0, 960));
 }

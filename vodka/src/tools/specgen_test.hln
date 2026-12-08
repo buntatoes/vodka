@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/str" as str
+import "std/test" as t
+import "specgen_core" as sg
+
+extern "C" def c_getpid() -> I32 = "getpid"
+
+def test_parse_and_emit_spec() -> Void
+  sample = "# Sample export specification\n1 stdcall -arch=x86_64 -ret64 CreateFileW(wstr long long ptr long long ptr)\n@ cdecl -norelay printf(str) msvcrt.printf\n@ stub -private ObsoleteExport\n42 forward HeapAlloc ntdll.RtlAllocateHeap\n@ extern GlobalTable\n@ equate VersionMagic 0x0100\n"
+
+  match sg.parse_spec_text(sample)
+  when .err(_)
+    t.assert(false, "expected valid spec parse")
+  when .ok(entries)
+    t.assert_eq(entries.len.to_i64, 6, "expected 6 entries")
+
+    e0 = entries[0]
+    t.assert_eq(e0.explicit_ordinal.to_i64, 1, "expected ordinal 1")
+    t.assert_eq(sg.calling_conv_name(e0.conv), "stdcall", "expected stdcall")
+    a0 = e0.arch
+    t.assert(a0 != nil, "expected arch")
+    if a0 != nil
+      t.assert_eq(a0, "x86_64", "expected x86_64")
+    end
+    t.assert(e0.ret64, "expected ret64")
+    t.assert_eq(e0.name, "CreateFileW", "expected CreateFileW")
+    t.assert_eq(e0.args.len.to_i64, 7, "expected 7 args")
+    t.assert_eq(e0.args[0], "wstr", "expected first arg wstr")
+
+    e1 = entries[1]
+    t.assert_eq(e1.explicit_ordinal.to_i64, 0, "expected auto ordinal")
+    t.assert(e1.norelay, "expected norelay")
+    t1 = e1.target
+    t.assert(t1 != nil, "expected target on printf")
+    if t1 != nil
+      t.assert_eq(t1, "msvcrt.printf", "expected msvcrt.printf")
+    end
+
+    e2 = entries[2]
+    t.assert_eq(sg.calling_conv_name(e2.conv), "stub", "expected stub")
+    t.assert(e2.is_private, "expected private")
+
+    emitted = sg.emit_spec_text(entries)
+    match sg.parse_spec_text(emitted)
+    when .err(_)
+      t.assert(false, "expected round-trip reparse")
+    when .ok(reparsed)
+      t.assert_eq(reparsed.len.to_i64, 6, "expected 6 reparsed entries")
+      t.assert_eq(reparsed[3].name, "HeapAlloc", "expected HeapAlloc")
+      t3 = reparsed[3].target
+      t.assert(t3 != nil, "expected forward target")
+      if t3 != nil
+        t.assert_eq(t3, "ntdll.RtlAllocateHeap", "expected ntdll.RtlAllocateHeap")
+      end
+    end
+  end
+end
+
+def test_sync_spec_group() -> Void
+  base_txt = "@ stdcall -ret64 GetTickCount64()\n@ cdecl -norelay memcpy(ptr ptr long)\n@ stdcall BaseOnlyFunc(long)\n"
+  derived_txt = "@ stub GetTickCount64\n@ cdecl memcpy(ptr ptr)\n@ stdcall DerivedOnlyFunc(ptr)\n"
+
+  match sg.parse_spec_text(base_txt)
+  when .err(_)
+    t.assert(false, "expected base parse")
+  when .ok(base_spec)
+    match sg.parse_spec_text(derived_txt)
+    when .err(_)
+      t.assert(false, "expected derived parse")
+    when .ok(derived_spec)
+      report = sg.sync_spec_group(base_spec, derived_spec)
+      t.assert_eq(report.matched.to_i64, 2, "expected 2 matched")
+      t.assert_eq(report.updated.to_i64, 2, "expected 2 updated")
+      t.assert_eq(report.base_only.to_i64, 1, "expected 1 base_only")
+      t.assert_eq(report.derived_only.to_i64, 1, "expected 1 derived_only")
+      t.assert_eq(sg.calling_conv_name(derived_spec[0].conv), "stdcall", "expected promoted stdcall")
+      t.assert(derived_spec[0].ret64, "expected ret64 synced")
+      t.assert(derived_spec[1].norelay, "expected norelay synced")
+      t.assert_eq(derived_spec[1].args.len.to_i64, 3, "expected 3 synced args")
+    end
+  end
+end
+
+def test_scan_zig_modules_and_release_notes() -> Void
+  pid = c_getpid()
+  root = "/tmp/vodka-specgen-h-scan-#{pid}"
+  sub = "#{root}/sub"
+  _ = fs.mkdir_all(sub)
+  _ = fs.write_file("#{root}/b_mod.zig", "pub fn main() void {}\n")
+  _ = fs.write_file("#{sub}/a_api.spec", "@ stdcall Foo()\n")
+
+  match sg.scan_zig_modules(root)
+  when .err(_)
+    t.assert(false, "expected scan success")
+  when .ok(inv)
+    t.assert_eq(inv.entries.len.to_i64, 2, "expected 2 scanned files")
+    t.assert_eq(inv.zig_count.to_i64, 1, "expected 1 zig file")
+    t.assert_eq(inv.spec_count.to_i64, 1, "expected 1 spec file")
+    t.assert_eq(inv.entries[0].rel_path, "b_mod.zig", "expected sorted entry 0")
+    t.assert_eq(inv.entries[1].rel_path, "sub/a_api.spec", "expected sorted entry 1")
+    rep = sg.format_manifest_report(inv)
+    t.assert(str.contains(rep, "sub/a_api.spec"), "expected sub/a_api.spec in report")
+  end
+  _ = fs.remove_all(root)
+
+  hl = Array[String].new()
+  hl.push("Native H host tool suite")
+  hl.push("Faster spec validation")
+  cm = Array[String].new()
+  cm.push("- Add vodka-triple CLI")
+  cm.push("Add vodka-specgen manifest scanner")
+  notes = sg.generate_release_notes("0.2.0", "2026-11-28", hl, cm)
+  t.assert(str.contains(notes, "# Vodka 0.2.0"), "expected heading")
+  t.assert(str.contains(notes, "Release date: 2026-11-28"), "expected release date")
+  t.assert(str.contains(notes, "- Native H host tool suite"), "expected highlight")
+  t.assert(str.contains(notes, "- Add vodka-triple CLI"), "expected commit line")
+end

@@ -32,7 +32,7 @@ pub fn utf16ZToUtf8Alloc(allocator: std.mem.Allocator, wstr: [*:0]const u16) ![]
 
     var i: usize = 0;
     while (wstr[i] != 0) {
-        const step = path_h.F_path_decode_utf16_step(@constCast(wstr), i);
+        const step = path_h.path_core_h__path_decode_utf16_step(@constCast(wstr), i);
         i += step.units_consumed;
         const cp: u21 = @intCast(@min(step.codepoint, 0x10FFFF));
         var buf: [4]u8 = undefined;
@@ -174,13 +174,13 @@ fn resolveCaseInsensitiveUnderRootAlloc(
 /// Convert a Win32 path (e.g. `C:\Windows\foo.txt` or `Z:\tmp\bar.txt`) to a NUL-terminated POSIX path.
 pub fn win32ToPosixAlloc(allocator: std.mem.Allocator, win_path: []const u8, prefix_override: ?[]const u8) ![:0]u8 {
     const wp: [*c]u8 = if (win_path.len == 0) null else @constCast(win_path.ptr);
-    const parsed = path_h.F_path_parse_win32_prefix(wp, win_path.len);
+    const parsed = path_h.path_core_h__path_parse_win32_prefix(wp, win_path.len);
     const rest = win_path[parsed.rest_offset..];
 
     if (parsed.has_drive) {
         const norm_rest = try allocator.alloc(u8, rest.len);
         defer allocator.free(norm_rest);
-        if (rest.len > 0) path_h.F_path_normalize_to_posix(norm_rest.ptr, @constCast(rest.ptr), rest.len);
+        if (rest.len > 0) path_h.path_core_h__path_normalize_to_posix(norm_rest.ptr, @constCast(rest.ptr), rest.len);
 
         if (parsed.drive_lower == 'z') {
             return try resolveCaseInsensitiveUnderRootAlloc(allocator, "", norm_rest);
@@ -195,7 +195,7 @@ pub fn win32ToPosixAlloc(allocator: std.mem.Allocator, win_path: []const u8, pre
 
     const norm = try allocator.alloc(u8, rest.len);
     defer allocator.free(norm);
-    if (rest.len > 0) path_h.F_path_normalize_to_posix(norm.ptr, @constCast(rest.ptr), rest.len);
+    if (rest.len > 0) path_h.path_core_h__path_normalize_to_posix(norm.ptr, @constCast(rest.ptr), rest.len);
     if (norm.len > 0 and norm[0] == '/') {
         return try resolveCaseInsensitiveUnderRootAlloc(allocator, "", norm[1..]);
     }

@@ -1,0 +1,1653 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Standalone Native H Spatial Audio, DSP & XACT Core Engine.
+# Freestanding, zero-GC, zero-libm, 32-bit x86 / 64-bit x86_64 / AArch64 safe.
+# Implements:
+#   1. XAudio2 PCM decoder (8/16/24/32-bit PCM + f32), TPT SVF filters,
+#      channel matrix mixer, master output clamper, and WASAPI quantum pacing.
+#   2. X3DAudio 3D spatial math engine (orthonormal basis, distance curves,
+#      directional cones, Doppler shift, LPF cutoffs, VBAP mono..7.1 panning,
+#      inner-radius omnidirectional blend, and inter-speaker propagation delays).
+#   3. XAPOFX real-time DSP processors (4-band parametric biquad EQ, lookahead
+#      mastering limiter, Schroeder/Moorer comb+allpass reverb, stereo feedback
+#      echo, and peak/RMS volume meter).
+#   4. XACT3 binary WaveBank ("WBND"/"DNBW") & SoundBank ("SDBK"/"KBDS") parsers.
+
+const pi_f32: F32 = 3.141592653589793
+const two_pi_f32: F32 = 6.283185307179586
+const half_pi_f32: F32 = 1.5707963267948966
+const quarter_pi_f32: F32 = 0.7853981633974483
+const ln2_half_f32: F32 = 0.34657359027997264
+
+const wave_format_pcm: U16 = 1
+const wave_format_ieee_float: U16 = 3
+const wave_format_extensible: U16 = 0xFFFE
+
+const xaudio2_max_channels: Usize = 8
+
+const hr_s_ok: I32 = 0
+const hr_e_invalidarg: I32 = -2147024809
+const hr_xact_invaliddata: I32 = -1966669802
+
+# ============================================================================
+# 1. Portable Zero-Libm IEEE-754 F32 Math Primitives
+# ============================================================================
+
+@[nogc]
+def clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def abs_f32(v: F32) -> F32
+  bits: U32 = bitcast[U32](v) & 0x7FFFFFFF
+  bitcast[F32](bits)
+end
+
+@[nogc]
+def is_nan_f32(v: F32) -> Bool
+  bits: U32 = bitcast[U32](v)
+  exp: U32 = (bits >> 23) & 0xFF
+  mant: U32 = bits & 0x7FFFFF
+  exp == 0xFF and mant != 0
+end
+
+@[nogc]
+def max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def min_f32(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def fast_sqrt_f32(x: F32) -> F32
+  if x <= 0.0
+    return 0.0
+  end
+  bits: U32 = bitcast[U32](x)
+  guess_bits: U32 = (bits >> 1) + 0x1FC00000
+  y: F32 = bitcast[F32](guess_bits)
+  half: F32 = 0.5
+  y = half * (y + x / y)
+  y = half * (y + x / y)
+  y = half * (y + x / y)
+  y = half * (y + x / y)
+  y
+end
+
+# Range-reduced minimax sine/cosine accurate to < 2e-6 on [-inf, +inf].
+@[nogc]
+def wrap_pi_f32(x_in: F32) -> F32
+  x: F32 = x_in
+  # Coarse reduction for large inputs
+  if x > two_pi_f32 or x < -two_pi_f32
+    k: I32 = (x / two_pi_f32).to_i32
+    x = x - k.to_f32 * two_pi_f32
+  end
+  while x > pi_f32
+    x = x - two_pi_f32
+  end
+  while x < -pi_f32
+    x = x + two_pi_f32
+  end
+  x
+end
+
+@[nogc]
+def fast_sin_f32(x_in: F32) -> F32
+  x: F32 = wrap_pi_f32(x_in)
+  if x > half_pi_f32
+    x = pi_f32 - x
+  elsif x < -half_pi_f32
+    x = -pi_f32 - x
+  end
+  x2: F32 = x * x
+  # 9th-order Taylor polynomial on [-pi/2, pi/2] (max error ~3.5e-7)
+  x * (1.0 - x2 * (0.16666667 - x2 * (0.008333333 - x2 * (0.0001984127 - x2 * 0.000002755732))))
+end
+
+@[nogc]
+def fast_cos_f32(x_in: F32) -> F32
+  fast_sin_f32(x_in + half_pi_f32)
+end
+
+@[nogc]
+def fast_atan_unit_f32(z: F32) -> F32
+  # Accurate on [-1, 1] (max error < 1e-5)
+  z2: F32 = z * z
+  z * (0.99997726 + z2 * (-0.33262347 + z2 * (0.19354346 + z2 * (-0.11643287 + z2 * (0.05265332 - z2 * 0.01172120)))))
+end
+
+@[nogc]
+def fast_atan2_f32(y: F32, x: F32) -> F32
+  ax: F32 = abs_f32(x)
+  ay: F32 = abs_f32(y)
+  if ax < 0.0000001 and ay < 0.0000001
+    return 0.0
+  end
+  a: F32 = 0.0
+  if ax >= ay
+    a = fast_atan_unit_f32(ay / ax)
+  else
+    a = half_pi_f32 - fast_atan_unit_f32(ax / ay)
+  end
+  if x < 0.0
+    a = pi_f32 - a
+  end
+  if y < 0.0
+    a = -a
+  end
+  a
+end
+
+@[nogc]
+def fast_acos_f32(x_in: F32) -> F32
+  x: F32 = clamp_f32(x_in, -1.0, 1.0)
+  s: F32 = fast_sqrt_f32(max_f32(1.0 - x * x, 0.0))
+  fast_atan2_f32(s, x)
+end
+
+@[nogc]
+def fast_exp_f32(x_in: F32) -> F32
+  x: F32 = clamp_f32(x_in, -80.0, 80.0)
+  # Range reduction: e^x = 2^k * e^r, r in [-ln2/2, ln2/2]
+  inv_ln2: F32 = 1.44269504
+  ln2: F32 = 0.69314718
+  kf: F32 = x * inv_ln2
+  k: I32 = 0
+  if kf >= 0.0
+    k = (kf + 0.5).to_i32
+  else
+    k = (kf - 0.5).to_i32
+  end
+  r: F32 = x - k.to_f32 * ln2
+  # 6th-order polynomial for e^r
+  er: F32 = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.04166667 + r * (0.008333333 + r * 0.001388889)))))
+  # Multiply by 2^k via IEEE-754 exponent construction
+  exp_i: I32 = k + 127
+  if exp_i <= 0
+    return 0.0
+  end
+  if exp_i >= 255
+    return 3.4e38
+  end
+  scale_bits: U32 = exp_i.to_u32 << 23
+  er * bitcast[F32](scale_bits)
+end
+
+@[nogc]
+def fast_sinh_f32(x: F32) -> F32
+  ep: F32 = fast_exp_f32(x)
+  em: F32 = fast_exp_f32(-x)
+  (ep - em) * 0.5
+end
+
+# ============================================================================
+# 2. XAudio2 DSP, PCM Decoding, TPT SVF Filter, Matrix Mixer & WASAPI Pacing
+# ============================================================================
+
+@[repr(C)]
+struct SvfState
+  ic1eq: F32
+  ic2eq: F32
+end
+
+@[nogc]
+def xaudio_wasapi_can_submit(buf_frames: U32, padding: U32, quantum_frames: U32) -> Bool
+  if buf_frames <= padding
+    return false
+  end
+  (buf_frames - padding) >= quantum_frames
+end
+
+@[nogc]
+def xaudio_quantum_frames(sample_rate: U32, max_frames: U32) -> U32
+  q: U32 = sample_rate / 100
+  if q < 128
+    q = 128
+  end
+  if q > max_frames
+    q = max_frames
+  end
+  q
+end
+
+@[nogc]
+def xaudio_clamp_master_f32(buf: Ptr[F32], total_samples: Usize) -> Void
+  i: Usize = 0
+  while i < total_samples
+    s: F32 = buf[i]
+    bits: U32 = bitcast[U32](s)
+    exp: U32 = (bits >> 23) & 0xFF
+    if exp == 0xFF
+      buf[i] = 0.0
+    else
+      buf[i] = clamp_f32(s, -1.0, 1.0)
+    end
+    i = i + 1
+  end
+end
+
+@[nogc]
+def xaudio_decode_pcm_sample(
+  data: Ptr[U8],
+  frame_idx: Usize,
+  ch: Usize,
+  channels: Usize,
+  format_tag: U16,
+  bits_per_sample: U16
+) -> F32
+  sample_idx: Usize = frame_idx * channels + ch
+  if format_tag == wave_format_ieee_float and bits_per_sample == 32
+    off: Usize = sample_idx * 4
+    bits: U32 = data[off].to_u32 | (data[off + 1].to_u32 << 8) | (data[off + 2].to_u32 << 16) | (data[off + 3].to_u32 << 24)
+    return bitcast[F32](bits)
+  end
+  if format_tag == wave_format_pcm or format_tag == wave_format_extensible
+    if bits_per_sample == 16
+      off: Usize = sample_idx * 2
+      u16v: U16 = data[off].to_u16 | (data[off + 1].to_u16 << 8)
+      s16: I16 = bitcast[I16](u16v)
+      return s16.to_f32 / 32768.0
+    end
+    if bits_per_sample == 8
+      u8v: U8 = data[sample_idx]
+      return (u8v.to_f32 - 128.0) / 128.0
+    end
+    if bits_per_sample == 24
+      off: Usize = sample_idx * 3
+      b0: I32 = data[off].to_i32
+      b1: I32 = data[off + 1].to_i32
+      b2_s: I8 = bitcast[I8](data[off + 2])
+      b2: I32 = b2_s.to_i32
+      s24: I32 = b0 | (b1 << 8) | (b2 << 16)
+      return s24.to_f32 / 8388608.0
+    end
+    if bits_per_sample == 32
+      off: Usize = sample_idx * 4
+      u32v: U32 = data[off].to_u32 | (data[off + 1].to_u32 << 8) | (data[off + 2].to_u32 << 16) | (data[off + 3].to_u32 << 24)
+      s32: I32 = bitcast[I32](u32v)
+      return s32.to_f32 / 2147483648.0
+    end
+  end
+  0.0
+end
+
+@[nogc]
+def xaudio_svf_process(state: Ptr[SvfState], x: F32, filter_type: U32, frequency: F32, one_over_q: F32) -> F32
+  if filter_type == 0 and frequency >= 0.9999
+    return x
+  end
+  f: F32 = clamp_f32(frequency, 0.0001, 0.9999)
+  s: F32 = f * 0.5
+  rad: F32 = 1.0 - s * s
+  if rad < 0.000001
+    rad = 0.000001
+  end
+  c: F32 = fast_sqrt_f32(rad)
+  g: F32 = clamp_f32(s / c, 0.0001, 20.0)
+
+  ic1: F32 = state.ic1eq
+  if filter_type == 4
+    v: F32 = (x - ic1) * (g / (1.0 + g))
+    y: F32 = v + ic1
+    state.ic1eq = y + v
+    return y
+  end
+  if filter_type == 5
+    v: F32 = (x - ic1) * (g / (1.0 + g))
+    lp: F32 = v + ic1
+    state.ic1eq = lp + v
+    return x - lp
+  end
+
+  k: F32 = clamp_f32(one_over_q, 0.01, 2.0)
+  a1: F32 = 1.0 / (1.0 + g * (g + k))
+  a2: F32 = g * a1
+  a3: F32 = g * a2
+
+  ic2: F32 = state.ic2eq
+  v3: F32 = x - ic2
+  v1: F32 = a1 * ic1 + a2 * v3
+  v2: F32 = ic2 + a2 * ic1 + a3 * v3
+  state.ic1eq = 2.0 * v1 - ic1
+  state.ic2eq = 2.0 * v2 - ic2
+
+  if filter_type == 0
+    return v2
+  elsif filter_type == 1
+    return v1
+  elsif filter_type == 2
+    return x - k * v1 - v2
+  elsif filter_type == 3
+    return x - k * v1
+  end
+  v2
+end
+
+@[nogc]
+def xaudio_mix_matrix(src: Ptr[F32], matrix: Ptr[F32], mat_sc: Usize, mat_dc: Usize, dst: Ptr[F32]) -> Void
+  dc: Usize = 0
+  while dc < mat_dc
+    acc: F32 = 0.0
+    sc: Usize = 0
+    while sc < mat_sc
+      acc = acc + src[sc] * matrix[dc * mat_sc + sc]
+      sc = sc + 1
+    end
+    dst[dc] = acc
+    dc = dc + 1
+  end
+end
+
+# ============================================================================
+# 3. X3DAudio 3D Spatial Audio Engine
+# ============================================================================
+
+const speaker_front_left: U32 = 0x01
+const speaker_front_right: U32 = 0x02
+const speaker_front_center: U32 = 0x04
+const speaker_low_frequency: U32 = 0x08
+const speaker_back_left: U32 = 0x10
+const speaker_back_right: U32 = 0x20
+const speaker_side_left: U32 = 0x200
+const speaker_side_right: U32 = 0x400
+const speaker_stereo: U32 = 0x03
+
+const x3d_calc_matrix: U32 = 0x00000001
+const x3d_calc_delay: U32 = 0x00000002
+const x3d_calc_lpf_direct: U32 = 0x00000004
+const x3d_calc_lpf_reverb: U32 = 0x00000008
+const x3d_calc_reverb: U32 = 0x00000010
+const x3d_calc_doppler: U32 = 0x00000020
+const x3d_calc_emitter_angle: U32 = 0x00000040
+const x3d_calc_zerocenter: U32 = 0x00010000
+const x3d_calc_redirect_lfe: U32 = 0x00020000
+
+const x3d_magic: U32 = 0x58334441
+const x3d_speed_of_sound: F32 = 343.5
+
+@[repr(C)]
+struct X3dVector
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[repr(C)]
+struct X3dCone
+  inner_angle: F32
+  outer_angle: F32
+  inner_volume: F32
+  outer_volume: F32
+  inner_lpf: F32
+  outer_lpf: F32
+  inner_reverb: F32
+  outer_reverb: F32
+end
+
+@[repr(C)]
+struct X3dCurvePoint
+  distance: F32
+  dsp_setting: F32
+end
+
+@[repr(C)]
+struct X3dDistanceCurve
+  points: Ptr[X3dCurvePoint]?
+  point_count: U32
+end
+
+@[repr(C)]
+struct X3dListener
+  orient_front: X3dVector
+  orient_top: X3dVector
+  position: X3dVector
+  velocity: X3dVector
+  cone: Ptr[X3dCone]?
+end
+
+@[repr(C)]
+struct X3dEmitter
+  cone: Ptr[X3dCone]?
+  orient_front: X3dVector
+  orient_top: X3dVector
+  position: X3dVector
+  velocity: X3dVector
+  inner_radius: F32
+  inner_radius_angle: F32
+  channel_count: U32
+  channel_radius: F32
+  channel_azimuths: Ptr[F32]?
+  volume_curve: Ptr[X3dDistanceCurve]?
+  lfe_curve: Ptr[X3dDistanceCurve]?
+  lpf_direct_curve: Ptr[X3dDistanceCurve]?
+  lpf_reverb_curve: Ptr[X3dDistanceCurve]?
+  reverb_curve: Ptr[X3dDistanceCurve]?
+  curve_distance_scaler: F32
+  doppler_scaler: F32
+end
+
+@[repr(C)]
+struct X3dDspSettings
+  matrix_coefficients: Ptr[F32]?
+  delay_times: Ptr[F32]?
+  src_channel_count: U32
+  dst_channel_count: U32
+  lpf_direct_coefficient: F32
+  lpf_reverb_coefficient: F32
+  reverb_level: F32
+  doppler_factor: F32
+  emitter_to_listener_angle: F32
+  emitter_to_listener_distance: F32
+  emitter_velocity_component: F32
+  listener_velocity_component: F32
+end
+
+@[repr(C)]
+struct X3dHandleState
+  magic: U32
+  speaker_mask: U32
+  speed_of_sound: F32
+  channel_count: U32
+  flags: U32
+end
+
+@[repr(C)]
+struct X3dConeEval
+  vol: F32
+  lpf: F32
+  rev: F32
+end
+
+@[repr(C)]
+struct X3dSpeakerLayout
+  count: Usize
+  is_lfe: StaticArray[U8, 8]
+  is_center: StaticArray[U8, 8]
+  azimuth: StaticArray[F32, 8]
+end
+
+@[nogc]
+def popcount_u32(v_in: U32) -> U32
+  v: U32 = v_in
+  c: U32 = 0
+  while v != 0
+    c = c + (v & 1)
+    v = v >> 1
+  end
+  c
+end
+
+@[nogc]
+def default_channel_mask(ch: U32) -> U32
+  if ch <= 1
+    return speaker_front_center
+  elsif ch == 2
+    return speaker_stereo
+  elsif ch == 4
+    return speaker_front_left | speaker_front_right | speaker_back_left | speaker_back_right
+  elsif ch == 6
+    return speaker_front_left | speaker_front_right | speaker_front_center | speaker_low_frequency | speaker_back_left | speaker_back_right
+  elsif ch >= 8
+    return speaker_front_left | speaker_front_right | speaker_front_center | speaker_low_frequency | speaker_back_left | speaker_back_right | speaker_side_left | speaker_side_right
+  end
+  speaker_stereo
+end
+
+@[nogc]
+def vec_sub(a: X3dVector, b: X3dVector) -> X3dVector
+  X3dVector.new(a.x - b.x, a.y - b.y, a.z - b.z)
+end
+
+@[nogc]
+def vec_dot(a: X3dVector, b: X3dVector) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def vec_cross(a: X3dVector, b: X3dVector) -> X3dVector
+  X3dVector.new(
+    a.y * b.z - a.z * b.y,
+    a.z * b.x - a.x * b.z,
+    a.x * b.y - a.y * b.x
+  )
+end
+
+@[nogc]
+def vec_len(v: X3dVector) -> F32
+  fast_sqrt_f32(vec_dot(v, v))
+end
+
+@[nogc]
+def vec_norm(v: X3dVector, fallback: X3dVector) -> X3dVector
+  l: F32 = vec_len(v)
+  if l < 0.000001
+    return fallback
+  end
+  X3dVector.new(v.x / l, v.y / l, v.z / l)
+end
+
+@[nogc]
+def x3d_eval_curve(curve_opt: Ptr[X3dDistanceCurve]?, norm_dist: F32, default_val: F32) -> F32
+  if curve_opt == nil
+    return default_val
+  end
+  curve: Ptr[X3dDistanceCurve] = curve_opt
+  pts_opt: Ptr[X3dCurvePoint]? = curve.points
+  if curve.point_count == 0 or pts_opt == nil
+    return default_val
+  end
+  pts: Ptr[X3dCurvePoint] = pts_opt
+  if curve.point_count == 1
+    return pts[0].dsp_setting
+  end
+  if norm_dist <= pts[0].distance
+    return pts[0].dsp_setting
+  end
+  last: Usize = (curve.point_count - 1).to_usize
+  if norm_dist >= pts[last].distance
+    return pts[last].dsp_setting
+  end
+  i: Usize = 0
+  while i < last
+    a = pts[i]
+    b = pts[i + 1]
+    if norm_dist >= a.distance and norm_dist <= b.distance
+      span: F32 = b.distance - a.distance
+      if span <= 0.000001
+        return b.dsp_setting
+      end
+      t: F32 = (norm_dist - a.distance) / span
+      return a.dsp_setting + (b.dsp_setting - a.dsp_setting) * t
+    end
+    i = i + 1
+  end
+  pts[last].dsp_setting
+end
+
+@[nogc]
+def x3d_eval_cone(cone_opt: Ptr[X3dCone]?, angle: F32) -> X3dConeEval
+  if cone_opt == nil
+    return X3dConeEval.new(1.0, 0.0, 1.0)
+  end
+  c: Ptr[X3dCone] = cone_opt
+  half_inner: F32 = c.inner_angle * 0.5
+  half_outer: F32 = c.outer_angle * 0.5
+  if angle <= half_inner
+    return X3dConeEval.new(c.inner_volume, c.inner_lpf, c.inner_reverb)
+  end
+  if angle >= half_outer or half_outer <= half_inner + 0.000001
+    return X3dConeEval.new(c.outer_volume, c.outer_lpf, c.outer_reverb)
+  end
+  t: F32 = (angle - half_inner) / (half_outer - half_inner)
+  X3dConeEval.new(
+    c.inner_volume + (c.outer_volume - c.inner_volume) * t,
+    c.inner_lpf + (c.outer_lpf - c.inner_lpf) * t,
+    c.inner_reverb + (c.outer_reverb - c.inner_reverb) * t
+  )
+end
+
+@[nogc]
+def x3d_add_speaker(layout: Ptr[X3dSpeakerLayout], mask: U32, bit: U32, az: F32, is_lfe: U8, is_ctr: U8, dst_ch: Usize) -> Void
+  if (mask & bit) != 0 and layout.count < dst_ch and layout.count < xaudio2_max_channels
+    idx = layout.count
+    layout.is_lfe[idx] = is_lfe
+    layout.is_center[idx] = is_ctr
+    layout.azimuth[idx] = az
+    layout.count = idx + 1
+  end
+end
+
+@[nogc]
+def x3d_build_speaker_layout(mask: U32, dst_ch: Usize, out: Ptr[X3dSpeakerLayout]) -> Void
+  out.* = X3dSpeakerLayout.zero()
+  is_stereo_only: Bool = (mask == speaker_stereo) or (dst_ch == 2 and mask == 0)
+  has_sides: Bool = (mask & (speaker_side_left | speaker_side_right)) != 0
+
+  fl_az: F32 = -pi_f32 / 6.0
+  fr_az: F32 = pi_f32 / 6.0
+  if is_stereo_only
+    fl_az = -half_pi_f32
+    fr_az = half_pi_f32
+  end
+  bl_az: F32 = -2.0 * pi_f32 / 3.0
+  br_az: F32 = 2.0 * pi_f32 / 3.0
+  if has_sides
+    bl_az = -5.0 * pi_f32 / 6.0
+    br_az = 5.0 * pi_f32 / 6.0
+  end
+
+  x3d_add_speaker(out, mask, speaker_front_left, fl_az, 0, 0, dst_ch)
+  x3d_add_speaker(out, mask, speaker_front_right, fr_az, 0, 0, dst_ch)
+  x3d_add_speaker(out, mask, speaker_front_center, 0.0, 0, 1, dst_ch)
+  x3d_add_speaker(out, mask, speaker_low_frequency, 0.0, 1, 0, dst_ch)
+  x3d_add_speaker(out, mask, speaker_back_left, bl_az, 0, 0, dst_ch)
+  x3d_add_speaker(out, mask, speaker_back_right, br_az, 0, 0, dst_ch)
+  x3d_add_speaker(out, mask, speaker_side_left, -half_pi_f32, 0, 0, dst_ch)
+  x3d_add_speaker(out, mask, speaker_side_right, half_pi_f32, 0, 0, dst_ch)
+
+  if out.count == 0
+    n: Usize = dst_ch
+    if n > xaudio2_max_channels
+      n = xaudio2_max_channels
+    end
+    out.count = n
+    if n == 1
+      out.azimuth[0] = 0.0
+    elsif n == 2
+      out.azimuth[0] = -half_pi_f32
+      out.azimuth[1] = half_pi_f32
+    else
+      i: Usize = 0
+      while i < n
+        frac: F32 = i.to_f32 / n.to_f32
+        out.azimuth[i] = -pi_f32 + frac * two_pi_f32
+        i = i + 1
+      end
+    end
+  end
+end
+
+@[nogc]
+def x3d_compute_pan_gains(layout: Ptr[X3dSpeakerLayout], az: F32, zero_center: Bool, out_gains: Ptr[F32]) -> Void
+  ci: Usize = 0
+  while ci < xaudio2_max_channels
+    out_gains[ci] = 0.0
+    ci = ci + 1
+  end
+
+  idxs: StaticArray[Usize, 8] = StaticArray[Usize, 8].zero()
+  azs: StaticArray[F32, 8] = StaticArray[F32, 8].zero()
+  n: Usize = 0
+  i: Usize = 0
+  while i < layout.count
+    if layout.is_lfe[i] == 0 and !(zero_center and layout.is_center[i] != 0)
+      idxs[n] = i
+      azs[n] = layout.azimuth[i]
+      n = n + 1
+    end
+    i = i + 1
+  end
+  if n == 0
+    return
+  end
+  if n == 1
+    out_gains[idxs[0]] = 1.0
+    return
+  end
+
+  # Insertion sort by azimuth ascending
+  si: Usize = 1
+  while si < n
+    key_az = azs[si]
+    key_idx = idxs[si]
+    j: Usize = si
+    while j > 0 and azs[j - 1] > key_az
+      azs[j] = azs[j - 1]
+      idxs[j] = idxs[j - 1]
+      j = j - 1
+    end
+    azs[j] = key_az
+    idxs[j] = key_idx
+    si = si + 1
+  end
+
+  # Clean stereo cosine/sine panner when n == 2 at -pi/2 and +pi/2
+  if n == 2 and abs_f32(azs[0] + half_pi_f32) < 0.001 and abs_f32(azs[1] - half_pi_f32) < 0.001
+    pan: F32 = clamp_f32(fast_sin_f32(az), -1.0, 1.0)
+    theta: F32 = (pan + 1.0) * quarter_pi_f32
+    out_gains[idxs[0]] = fast_cos_f32(theta)
+    out_gains[idxs[1]] = fast_sin_f32(theta)
+    return
+  end
+
+  # Pairwise angular VBAP around the circle
+  k: Usize = 0
+  while k < n
+    nxt: Usize = (k + 1) % n
+    a0: F32 = azs[k]
+    a1: F32 = azs[nxt]
+    target: F32 = az
+    if nxt == 0
+      a1 = a1 + two_pi_f32
+      if target < a0
+        target = target + two_pi_f32
+      end
+    end
+    if target >= a0 and target <= a1
+      span: F32 = max_f32(a1 - a0, 0.00001)
+      t: F32 = clamp_f32((target - a0) / span, 0.0, 1.0)
+      out_gains[idxs[k]] = fast_cos_f32(t * half_pi_f32)
+      out_gains[idxs[nxt]] = fast_sin_f32(t * half_pi_f32)
+      return
+    end
+    k = k + 1
+  end
+
+  # Fallback: nearest speaker
+  best: Usize = 0
+  best_d: F32 = 1000000000.0
+  bi: Usize = 0
+  while bi < n
+    d: F32 = abs_f32(wrap_pi_f32(az - azs[bi]))
+    if d < best_d
+      best_d = d
+      best = bi
+    end
+    bi = bi + 1
+  end
+  out_gains[idxs[best]] = 1.0
+end
+
+@[nogc]
+def x3d_initialize(speaker_mask: U32, speed_of_sound: F32, out_handle: Ptr[X3dHandleState]?) -> I32
+  if out_handle == nil
+    return hr_e_invalidarg
+  end
+  if speed_of_sound <= 0.0 or is_nan_f32(speed_of_sound)
+    return hr_e_invalidarg
+  end
+  h: Ptr[X3dHandleState] = out_handle
+  ch: U32 = popcount_u32(speaker_mask)
+  if ch < 1
+    ch = 1
+  end
+  mask: U32 = speaker_mask
+  if mask == 0
+    mask = speaker_stereo
+  end
+  h.magic = x3d_magic
+  h.speaker_mask = mask
+  h.speed_of_sound = speed_of_sound
+  h.channel_count = ch
+  h.flags = 0
+  hr_s_ok
+end
+
+@[nogc]
+def x3d_calculate(
+  inst_opt: Ptr[X3dHandleState]?,
+  listener_opt: Ptr[X3dListener]?,
+  emitter_opt: Ptr[X3dEmitter]?,
+  flags: U32,
+  dsp_opt: Ptr[X3dDspSettings]?
+) -> Void
+  if inst_opt == nil or listener_opt == nil or emitter_opt == nil or dsp_opt == nil
+    return
+  end
+  inst: Ptr[X3dHandleState] = inst_opt
+  listener: Ptr[X3dListener] = listener_opt
+  emitter: Ptr[X3dEmitter] = emitter_opt
+  dsp: Ptr[X3dDspSettings] = dsp_opt
+
+  speed_of_sound: F32 = x3d_speed_of_sound
+  speaker_mask: U32 = default_channel_mask(dsp.dst_channel_count)
+  if inst.magic == x3d_magic
+    if inst.speed_of_sound > 0.0
+      speed_of_sound = inst.speed_of_sound
+    end
+    speaker_mask = inst.speaker_mask
+  end
+
+  l_to_e = vec_sub(emitter.position, listener.position)
+  dist: F32 = vec_len(l_to_e)
+  dsp.emitter_to_listener_distance = dist
+
+  l_front = vec_norm(listener.orient_front, X3dVector.new(0.0, 0.0, 1.0))
+  l_up_raw = vec_norm(listener.orient_top, X3dVector.new(0.0, 1.0, 0.0))
+  l_right = vec_norm(vec_cross(l_up_raw, l_front), X3dVector.new(1.0, 0.0, 0.0))
+
+  dir_l_to_e = l_front
+  if dist > 0.000001
+    dir_l_to_e = X3dVector.new(l_to_e.x / dist, l_to_e.y / dist, l_to_e.z / dist)
+  end
+  dir_e_to_l = X3dVector.new(-dir_l_to_e.x, -dir_l_to_e.y, -dir_l_to_e.z)
+
+  local_x: F32 = vec_dot(dir_l_to_e, l_right)
+  local_z: F32 = vec_dot(dir_l_to_e, l_front)
+  azimuth: F32 = fast_atan2_f32(local_x, local_z)
+
+  e_front = vec_norm(emitter.orient_front, X3dVector.new(0.0, 0.0, 1.0))
+  e_angle: F32 = fast_acos_f32(clamp_f32(vec_dot(e_front, dir_e_to_l), -1.0, 1.0))
+  l_angle: F32 = fast_acos_f32(clamp_f32(vec_dot(l_front, dir_l_to_e), -1.0, 1.0))
+  if (flags & x3d_calc_emitter_angle) != 0
+    dsp.emitter_to_listener_angle = e_angle
+  end
+
+  e_cone = x3d_eval_cone(emitter.cone, e_angle)
+  l_cone = x3d_eval_cone(listener.cone, l_angle)
+
+  dist_scaler: F32 = 1.0
+  if emitter.curve_distance_scaler > 0.000001
+    dist_scaler = emitter.curve_distance_scaler
+  end
+  norm_dist: F32 = dist / dist_scaler
+
+  default_vol_atten: F32 = 1.0
+  if norm_dist > 1.0
+    default_vol_atten = 1.0 / norm_dist
+  end
+  vol_atten: F32 = clamp_f32(x3d_eval_curve(emitter.volume_curve, norm_dist, default_vol_atten) * e_cone.vol * l_cone.vol, 0.0, 100.0)
+
+  v_listener: F32 = vec_dot(listener.velocity, dir_e_to_l)
+  v_emitter: F32 = vec_dot(emitter.velocity, dir_e_to_l)
+  dsp.listener_velocity_component = v_listener
+  dsp.emitter_velocity_component = v_emitter
+  if (flags & x3d_calc_doppler) != 0
+    d_scale: F32 = emitter.doppler_scaler
+    if d_scale <= 0.0
+      dsp.doppler_factor = 1.0
+    else
+      vl: F32 = v_listener * d_scale
+      ve: F32 = v_emitter * d_scale
+      num: F32 = max_f32(speed_of_sound - vl, speed_of_sound * 0.01)
+      den: F32 = max_f32(speed_of_sound - ve, speed_of_sound * 0.01)
+      dsp.doppler_factor = clamp_f32(num / den, 0.03125, 32.0)
+    end
+  end
+
+  if (flags & x3d_calc_lpf_direct) != 0
+    default_lpf: F32 = clamp_f32(1.0 / (1.0 + norm_dist * 0.05), 0.05, 1.0)
+    curve_lpf: F32 = x3d_eval_curve(emitter.lpf_direct_curve, norm_dist, default_lpf)
+    dsp.lpf_direct_coefficient = clamp_f32(curve_lpf * (1.0 - e_cone.lpf * 0.5) * (1.0 - l_cone.lpf * 0.5), 0.0, 1.0)
+  end
+  if (flags & x3d_calc_lpf_reverb) != 0
+    default_rev_lpf: F32 = clamp_f32(0.75 / (1.0 + norm_dist * 0.08), 0.05, 1.0)
+    dsp.lpf_reverb_coefficient = clamp_f32(x3d_eval_curve(emitter.lpf_reverb_curve, norm_dist, default_rev_lpf), 0.0, 1.0)
+  end
+  if (flags & x3d_calc_reverb) != 0
+    default_rev: F32 = clamp_f32(0.5 * default_vol_atten, 0.0, 1.0)
+    dsp.reverb_level = clamp_f32(x3d_eval_curve(emitter.reverb_curve, norm_dist, default_rev) * e_cone.rev * l_cone.rev, 0.0, 1.0)
+  end
+
+  mat_opt: Ptr[F32]? = dsp.matrix_coefficients
+  if (flags & x3d_calc_matrix) != 0 and mat_opt != nil
+    mat: Ptr[F32] = mat_opt
+    src_ch: Usize = dsp.src_channel_count.to_usize
+    if src_ch < 1
+      src_ch = 1
+    end
+    if src_ch > xaudio2_max_channels
+      src_ch = xaudio2_max_channels
+    end
+    dst_ch: Usize = dsp.dst_channel_count.to_usize
+    if dst_ch < 1
+      dst_ch = 1
+    end
+    if dst_ch > xaudio2_max_channels
+      dst_ch = xaudio2_max_channels
+    end
+
+    layout: X3dSpeakerLayout = X3dSpeakerLayout.zero()
+    x3d_build_speaker_layout(speaker_mask, dst_ch, &layout)
+    zero_center: Bool = (flags & x3d_calc_zerocenter) != 0
+    redirect_lfe: Bool = (flags & x3d_calc_redirect_lfe) != 0
+    lfe_def: F32 = 0.0
+    if redirect_lfe
+      lfe_def = vol_atten
+    end
+    lfe_gain: F32 = x3d_eval_curve(emitter.lfe_curve, norm_dist, lfe_def)
+
+    omni_blend: F32 = 0.0
+    if emitter.inner_radius > 0.000001 and dist < emitter.inner_radius
+      omni_blend = 1.0 - (dist / emitter.inner_radius)
+    end
+
+    dir_speakers: Usize = 0
+    di: Usize = 0
+    while di < layout.count
+      if layout.is_lfe[di] == 0 and !(zero_center and layout.is_center[di] != 0)
+        dir_speakers = dir_speakers + 1
+      end
+      di = di + 1
+    end
+    omni_gain: F32 = 0.0
+    if dir_speakers > 0
+      omni_gain = 1.0 / fast_sqrt_f32(dir_speakers.to_f32)
+    end
+
+    ch_az_opt: Ptr[F32]? = emitter.channel_azimuths
+    gains: StaticArray[F32, 8] = StaticArray[F32, 8].zero()
+    sc: Usize = 0
+    while sc < src_ch
+      ch_az: F32 = azimuth
+      if src_ch > 1 and ch_az_opt != nil
+        ch_az_ptr: Ptr[F32] = ch_az_opt
+        offset_az: F32 = ch_az_ptr[sc]
+        ch_x: F32 = emitter.position.x + emitter.channel_radius * fast_sin_f32(offset_az)
+        ch_z: F32 = emitter.position.z + emitter.channel_radius * fast_cos_f32(offset_az)
+        ch_vec = X3dVector.new(ch_x - listener.position.x, emitter.position.y - listener.position.y, ch_z - listener.position.z)
+        cx: F32 = vec_dot(ch_vec, l_right)
+        cz: F32 = vec_dot(ch_vec, l_front)
+        ch_az = fast_atan2_f32(cx, cz)
+      end
+      x3d_compute_pan_gains(&layout, ch_az, zero_center, &gains[0])
+      dc: Usize = 0
+      while dc < dst_ch
+        idx: Usize = dc * src_ch + sc
+        if dc < layout.count and layout.is_lfe[dc] != 0
+          mat[idx] = lfe_gain
+        elsif dc < layout.count and zero_center and layout.is_center[dc] != 0
+          mat[idx] = 0.0
+        else
+          blended: F32 = gains[dc] * (1.0 - omni_blend) + omni_gain * omni_blend
+          mat[idx] = blended * vol_atten
+        end
+        dc = dc + 1
+      end
+      sc = sc + 1
+    end
+  end
+
+  del_opt: Ptr[F32]? = dsp.delay_times
+  if (flags & x3d_calc_delay) != 0 and del_opt != nil
+    delays: Ptr[F32] = del_opt
+    dst_ch2: Usize = dsp.dst_channel_count.to_usize
+    if dst_ch2 < 1
+      dst_ch2 = 1
+    end
+    if dst_ch2 > xaudio2_max_channels
+      dst_ch2 = xaudio2_max_channels
+    end
+    layout2: X3dSpeakerLayout = X3dSpeakerLayout.zero()
+    x3d_build_speaker_layout(speaker_mask, dst_ch2, &layout2)
+    base_delay_ms: F32 = (dist / speed_of_sound) * 1000.0
+    dc2: Usize = 0
+    while dc2 < dst_ch2
+      ang_diff: F32 = abs_f32(wrap_pi_f32(azimuth - layout2.azimuth[dc2]))
+      delays[dc2] = base_delay_ms + (ang_diff / pi_f32) * 0.65
+      dc2 = dc2 + 1
+    end
+  end
+end
+
+# ============================================================================
+# 4. XAPOFX Real-Time DSP Processors (EQ, Limiter, Reverb, Echo, VolumeMeter)
+# ============================================================================
+
+@[repr(C)]
+struct FxEqParameters
+  frequency_center_0: F32
+  gain_0: F32
+  bandwidth_0: F32
+  frequency_center_1: F32
+  gain_1: F32
+  bandwidth_1: F32
+  frequency_center_2: F32
+  gain_2: F32
+  bandwidth_2: F32
+  frequency_center_3: F32
+  gain_3: F32
+  bandwidth_3: F32
+end
+
+@[repr(C)]
+struct BiquadState
+  z1: F32
+  z2: F32
+end
+
+@[repr(C)]
+struct BiquadCoeffs
+  b0: F32
+  b1: F32
+  b2: F32
+  a1: F32
+  a2: F32
+end
+
+@[nogc]
+def xapo_compute_peaking_biquad(fc: F32, gain_linear: F32, bw_octaves: F32, fs: F32) -> BiquadCoeffs
+  if abs_f32(gain_linear - 1.0) < 0.0001 or fs <= 0.0
+    return BiquadCoeffs.new(1.0, 0.0, 0.0, 0.0, 0.0)
+  end
+  freq: F32 = clamp_f32(fc, 20.0, fs * 0.45)
+  w0: F32 = two_pi_f32 * freq / fs
+  cos_w0: F32 = fast_cos_f32(w0)
+  sin_w0: F32 = max_f32(fast_sin_f32(w0), 0.00001)
+  bw: F32 = clamp_f32(bw_octaves, 0.1, 4.0)
+  a_gain: F32 = fast_sqrt_f32(clamp_f32(gain_linear, 0.01, 100.0))
+  alpha: F32 = sin_w0 * fast_sinh_f32(ln2_half_f32 * bw * (w0 / sin_w0))
+
+  b0: F32 = 1.0 + alpha * a_gain
+  b1: F32 = -2.0 * cos_w0
+  b2: F32 = 1.0 - alpha * a_gain
+  a0: F32 = 1.0 + alpha / a_gain
+  a1: F32 = -2.0 * cos_w0
+  a2: F32 = 1.0 - alpha / a_gain
+  BiquadCoeffs.new(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+end
+
+@[nogc]
+def xapo_process_biquad(s: Ptr[BiquadState], c: BiquadCoeffs, x: F32) -> F32
+  y: F32 = c.b0 * x + s.z1
+  s.z1 = c.b1 * x - c.a1 * y + s.z2
+  s.z2 = c.b2 * x - c.a2 * y
+  y
+end
+
+# Processes 4-band parametric EQ in place. `states` points to [4 * 8] BiquadState.
+@[nogc]
+def xapo_eq_process_buffer(
+  buf: Ptr[F32],
+  frames: Usize,
+  channels: Usize,
+  sample_rate: U32,
+  params: Ptr[FxEqParameters],
+  states: Ptr[BiquadState]
+) -> Void
+  sr_u: U32 = sample_rate
+  if sr_u < 8000
+    sr_u = 8000
+  end
+  fs: F32 = sr_u.to_f32
+  c0 = xapo_compute_peaking_biquad(params.frequency_center_0, params.gain_0, params.bandwidth_0, fs)
+  c1 = xapo_compute_peaking_biquad(params.frequency_center_1, params.gain_1, params.bandwidth_1, fs)
+  c2 = xapo_compute_peaking_biquad(params.frequency_center_2, params.gain_2, params.bandwidth_2, fs)
+  c3 = xapo_compute_peaking_biquad(params.frequency_center_3, params.gain_3, params.bandwidth_3, fs)
+
+  ch: Usize = channels
+  if ch > xaudio2_max_channels
+    ch = xaudio2_max_channels
+  end
+  f: Usize = 0
+  while f < frames
+    c: Usize = 0
+    while c < ch
+      idx: Usize = f * channels + c
+      x: F32 = buf[idx]
+      x = xapo_process_biquad(states.offset(c.to_isize), c0, x)
+      x = xapo_process_biquad(states.offset((c + 8).to_isize), c1, x)
+      x = xapo_process_biquad(states.offset((c + 16).to_isize), c2, x)
+      x = xapo_process_biquad(states.offset((c + 24).to_isize), c3, x)
+      buf[idx] = x
+      c = c + 1
+    end
+    f = f + 1
+  end
+end
+
+# Processes mastering limiter in place, updating `lim_env`.
+@[nogc]
+def xapo_limiter_process_buffer(
+  buf: Ptr[F32],
+  frames: Usize,
+  channels: Usize,
+  sample_rate: U32,
+  release_ms_u: U32,
+  loudness: U32,
+  lim_env: Ptr[F32]
+) -> Void
+  sr_u: U32 = sample_rate
+  if sr_u < 8000
+    sr_u = 8000
+  end
+  fs: F32 = sr_u.to_f32
+  rel_u: U32 = release_ms_u
+  if rel_u < 1
+    rel_u = 1
+  end
+  rel_ms: F32 = clamp_f32(rel_u.to_f32, 1.0, 20.0)
+  rel_coeff: F32 = fast_exp_f32(-1.0 / (rel_ms * 0.001 * fs))
+  ceiling: F32 = clamp_f32(loudness.to_f32 / 1000.0, 0.05, 1.0)
+  threshold: F32 = ceiling * 0.85
+
+  env_v: F32 = lim_env.*
+  f: Usize = 0
+  while f < frames
+    peak: F32 = 0.0
+    c: Usize = 0
+    while c < channels
+      a: F32 = abs_f32(buf[f * channels + c])
+      if a > peak
+        peak = a
+      end
+      c = c + 1
+    end
+    if peak > env_v
+      env_v = peak
+    else
+      env_v = env_v * rel_coeff + peak * (1.0 - rel_coeff)
+    end
+    gain: F32 = 1.0
+    if env_v > threshold and env_v > 0.000001
+      gain = min_f32(ceiling / env_v, 1.0)
+    end
+    c = 0
+    while c < channels
+      idx: Usize = f * channels + c
+      buf[idx] = clamp_f32(buf[idx] * gain, -ceiling, ceiling)
+      c = c + 1
+    end
+    f = f + 1
+  end
+  lim_env.* = env_v
+end
+
+# Computes per-channel peak and RMS levels for AudioVolumeMeter.
+@[nogc]
+def xapo_volume_meter_process_buffer(
+  buf: Ptr[F32],
+  frames: Usize,
+  channels: Usize,
+  out_peaks: Ptr[F32],
+  out_rms: Ptr[F32]
+) -> Void
+  ch: Usize = channels
+  if ch > xaudio2_max_channels
+    ch = xaudio2_max_channels
+  end
+  sum_sq: StaticArray[F32, 8] = StaticArray[F32, 8].zero()
+  peaks: StaticArray[F32, 8] = StaticArray[F32, 8].zero()
+  f: Usize = 0
+  while f < frames
+    c: Usize = 0
+    while c < ch
+      s: F32 = buf[f * channels + c]
+      a: F32 = abs_f32(s)
+      if a > peaks[c]
+        peaks[c] = a
+      end
+      sum_sq[c] = sum_sq[c] + s * s
+      c = c + 1
+    end
+    f = f + 1
+  end
+  inv_f: F32 = 1.0
+  if frames > 0
+    inv_f = 1.0 / frames.to_f32
+  end
+  c2: Usize = 0
+  while c2 < ch
+    out_peaks[c2] = peaks[c2]
+    out_rms[c2] = fast_sqrt_f32(sum_sq[c2] * inv_f)
+    c2 = c2 + 1
+  end
+end
+
+const reverb_max_comb: Usize = 1400
+const reverb_max_ap: Usize = 600
+const echo_max_frames: Usize = 16384
+
+@[repr(C)]
+struct ReverbDspState
+  diffusion: F32
+  room_size: F32
+  comb_buf: StaticArray[F32, 11200]
+  comb_pos: StaticArray[Usize, 8]
+  comb_lp: StaticArray[F32, 8]
+  ap_buf: StaticArray[F32, 2400]
+  ap_pos: StaticArray[Usize, 4]
+end
+
+@[nogc]
+def xapo_reverb_comb_len(k: Usize, c_idx: Usize) -> Usize
+  base: Usize = 1116
+  if k == 1
+    base = 1188
+  elsif k == 2
+    base = 1277
+  elsif k == 3
+    base = 1356
+  end
+  l: Usize = base + c_idx * 23
+  if l > reverb_max_comb
+    return reverb_max_comb
+  end
+  l
+end
+
+@[nogc]
+def xapo_reverb_ap_len(k: Usize, c_idx: Usize) -> Usize
+  base: Usize = 225
+  if k == 1
+    base = 556
+  end
+  l: Usize = base + c_idx * 13
+  if l > reverb_max_ap
+    return reverb_max_ap
+  end
+  l
+end
+
+@[nogc]
+def xapo_reverb_process_sample(rev: Ptr[ReverbDspState], ch: Usize, x: F32) -> F32
+  c_idx: Usize = ch & 1
+  room: F32 = clamp_f32(rev.room_size, 0.0001, 1.0)
+  diff: F32 = clamp_f32(rev.diffusion, 0.0, 1.0)
+  fb: F32 = 0.60 + 0.34 * room
+  damp: F32 = 0.25
+
+  sum: F32 = 0.0
+  k: Usize = 0
+  while k < 4
+    slot: Usize = c_idx * 4 + k
+    len: Usize = xapo_reverb_comb_len(k, c_idx)
+    pos: Usize = rev.comb_pos[slot] % len
+    bidx: Usize = slot * reverb_max_comb + pos
+    delayed: F32 = rev.comb_buf[bidx]
+    lp: F32 = delayed * (1.0 - damp) + rev.comb_lp[slot] * damp
+    rev.comb_lp[slot] = lp
+    rev.comb_buf[bidx] = x + lp * fb
+    rev.comb_pos[slot] = (pos + 1) % len
+    sum = sum + delayed
+    k = k + 1
+  end
+  wet: F32 = sum * 0.25
+
+  ap_g: F32 = 0.35 + 0.35 * diff
+  ak: Usize = 0
+  while ak < 2
+    aslot: Usize = c_idx * 2 + ak
+    alen: Usize = xapo_reverb_ap_len(ak, c_idx)
+    apos: Usize = rev.ap_pos[aslot] % alen
+    abidx: Usize = aslot * reverb_max_ap + apos
+    buf_out: F32 = rev.ap_buf[abidx]
+    y: F32 = -wet * ap_g + buf_out
+    rev.ap_buf[abidx] = wet + buf_out * ap_g
+    rev.ap_pos[aslot] = (apos + 1) % alen
+    wet = y
+    ak = ak + 1
+  end
+  x * 0.65 + wet * 0.55
+end
+
+@[nogc]
+def xapo_reverb_process_buffer(rev: Ptr[ReverbDspState], buf: Ptr[F32], frames: Usize, channels: Usize) -> Void
+  f: Usize = 0
+  while f < frames
+    c: Usize = 0
+    while c < channels
+      idx: Usize = f * channels + c
+      buf[idx] = xapo_reverb_process_sample(rev, c, buf[idx])
+      c = c + 1
+    end
+    f = f + 1
+  end
+end
+
+@[repr(C)]
+struct EchoDspState
+  wet_dry_mix: F32
+  feedback: F32
+  delay_ms: F32
+  delay_buf: StaticArray[F32, 32768]
+  write_pos: Usize
+end
+
+@[nogc]
+def xapo_echo_process_buffer(echo: Ptr[EchoDspState], buf: Ptr[F32], frames: Usize, channels: Usize, sample_rate: U32) -> Void
+  sr_u: U32 = sample_rate
+  if sr_u < 8000
+    sr_u = 8000
+  end
+  sr: F32 = sr_u.to_f32
+  max_d: F32 = (echo_max_frames - 1).to_f32
+  delay_samples_f: F32 = clamp_f32(echo.delay_ms * 0.001 * sr, 1.0, max_d)
+  delay_samples: Usize = delay_samples_f.to_usize
+  wet: F32 = clamp_f32(echo.wet_dry_mix, 0.0, 1.0)
+  fb: F32 = clamp_f32(echo.feedback, 0.0, 0.99)
+
+  f: Usize = 0
+  while f < frames
+    wp: Usize = echo.write_pos
+    rp: Usize = (wp + echo_max_frames - delay_samples) % echo_max_frames
+    c: Usize = 0
+    while c < channels
+      idx: Usize = f * channels + c
+      x: F32 = buf[idx]
+      dc: Usize = c & 1
+      delayed: F32 = echo.delay_buf[dc * echo_max_frames + rp]
+      if c < 2
+        echo.delay_buf[dc * echo_max_frames + wp] = x + delayed * fb
+      end
+      buf[idx] = x * (1.0 - wet) + delayed * wet
+      c = c + 1
+    end
+    echo.write_pos = (wp + 1) % echo_max_frames
+    f = f + 1
+  end
+end
+
+# ============================================================================
+# 5. XACT3 Binary WaveBank ("WBND"/"DNBW") & SoundBank ("SDBK"/"KBDS") Parsers
+# ============================================================================
+
+@[repr(C)]
+struct XactWaveBankEntry
+  name: StaticArray[U8, 64]
+  format_tag: U16
+  channels: U16
+  sample_rate: U32
+  bits_per_sample: U16
+  pad0: U16
+  duration_samples: U32
+  play_offset: U32
+  play_length: U32
+  loop_start: U32
+  loop_length: U32
+end
+
+@[repr(C)]
+struct XactParsedWaveBank
+  big_endian: Bool
+  pad0: U8
+  pad1: U16
+  version: U32
+  header_version: U32
+  flags: U32
+  bank_name: StaticArray[U8, 64]
+  entry_count: U32
+  entries: StaticArray[XactWaveBankEntry, 64]
+end
+
+@[repr(C)]
+struct XactSoundBankCue
+  name: StaticArray[U8, 64]
+  is_complex: Bool
+  max_instances: U8
+  pad0: U16
+  sound_offset: U32
+end
+
+@[repr(C)]
+struct XactParsedSoundBank
+  big_endian: Bool
+  num_wavebanks: U8
+  tool_version: U16
+  format_version: U16
+  simple_cues: U16
+  complex_cues: U16
+  total_cues: U16
+  num_sounds: U16
+  pad0: U16
+  bank_name: StaticArray[U8, 64]
+  cues: StaticArray[XactSoundBankCue, 64]
+end
+
+@[repr(C)]
+struct MiniWaveFmt
+  tag: U16
+  ch: U16
+  rate: U32
+  bits: U16
+end
+
+@[nogc]
+def read_u16_e(data: Ptr[U8], len: Usize, off: Usize, be: Bool) -> U16
+  if off + 2 > len
+    return 0
+  end
+  b0: U16 = data[off].to_u16
+  b1: U16 = data[off + 1].to_u16
+  if be
+    return (b0 << 8) | b1
+  end
+  b0 | (b1 << 8)
+end
+
+@[nogc]
+def read_u32_e(data: Ptr[U8], len: Usize, off: Usize, be: Bool) -> U32
+  if off + 4 > len
+    return 0
+  end
+  b0: U32 = data[off].to_u32
+  b1: U32 = data[off + 1].to_u32
+  b2: U32 = data[off + 2].to_u32
+  b3: U32 = data[off + 3].to_u32
+  if be
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+  end
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def xact_decode_mini_wave_format(mini: U32) -> MiniWaveFmt
+  fmt_code: U32 = mini & 0x3
+  ch_u: U32 = (mini >> 2) & 0x7
+  if ch_u < 1
+    ch_u = 1
+  end
+  rate: U32 = (mini >> 5) & 0x3FFFF
+  if rate < 8000
+    rate = 8000
+  end
+  bits: U16 = 8
+  if ((mini >> 31) & 1) != 0
+    bits = 16
+  end
+  tag: U16 = wave_format_pcm
+  if fmt_code == 1
+    tag = 0x0165
+  elsif fmt_code == 2
+    tag = 0x0002
+  elsif fmt_code == 3
+    tag = 0x0161
+  end
+  MiniWaveFmt.new(tag, ch_u.to_u16, rate, bits)
+end
+
+@[nogc]
+def copy_cstr_64(dst: Ptr[U8], src: Ptr[U8], src_len: Usize) -> Void
+  z: Usize = 0
+  while z < 64
+    dst[z] = 0
+    z = z + 1
+  end
+  n: Usize = src_len
+  if n > 63
+    n = 63
+  end
+  i: Usize = 0
+  while i < n
+    b: U8 = src[i]
+    if b == 0
+      break
+    end
+    dst[i] = b
+    i = i + 1
+  end
+end
+
+@[nogc]
+def xact_parse_wavebank(data_opt: Ptr[U8]?, data_len: Usize, out: Ptr[XactParsedWaveBank]) -> I32
+  if data_opt == nil or data_len < 52
+    return hr_xact_invaliddata
+  end
+  data: Ptr[U8] = data_opt
+  be: Bool = false
+  if data[0] == 87 and data[1] == 66 and data[2] == 78 and data[3] == 68
+    be = false
+  elsif data[0] == 68 and data[1] == 78 and data[2] == 66 and data[3] == 87
+    be = true
+  else
+    return hr_xact_invaliddata
+  end
+
+  out.* = XactParsedWaveBank.zero()
+  out.big_endian = be
+  out.version = read_u32_e(data, data_len, 4, be)
+
+  seg_base: Usize = 12
+  if out.version >= 42
+    out.header_version = read_u32_e(data, data_len, 8, be)
+    seg_base = 12
+  else
+    out.header_version = out.version
+    seg_base = 8
+  end
+  if seg_base + 40 > data_len
+    return hr_xact_invaliddata
+  end
+
+  bank_off: Usize = read_u32_e(data, data_len, seg_base + 0, be).to_usize
+  bank_len: Usize = read_u32_e(data, data_len, seg_base + 4, be).to_usize
+  meta_off: Usize = read_u32_e(data, data_len, seg_base + 8, be).to_usize
+  meta_len: Usize = read_u32_e(data, data_len, seg_base + 12, be).to_usize
+  names_off: Usize = read_u32_e(data, data_len, seg_base + 24, be).to_usize
+  names_len: Usize = read_u32_e(data, data_len, seg_base + 28, be).to_usize
+
+  if bank_off + 88 > data_len or bank_len < 88
+    return hr_xact_invaliddata
+  end
+
+  out.flags = read_u32_e(data, data_len, bank_off + 0, be)
+  out.entry_count = read_u32_e(data, data_len, bank_off + 4, be)
+  bname_len: Usize = 64
+  if bank_off + 72 > data_len
+    bname_len = data_len - (bank_off + 8)
+  end
+  copy_cstr_64(&out.bank_name[0], data.offset((bank_off + 8).to_isize), bname_len)
+
+  meta_elem_size: Usize = read_u32_e(data, data_len, bank_off + 72, be).to_usize
+  name_elem_size: Usize = read_u32_e(data, data_len, bank_off + 76, be).to_usize
+  compact_fmt: U32 = read_u32_e(data, data_len, bank_off + 84, be)
+  default_fmt = xact_decode_mini_wave_format(compact_fmt)
+
+  parsed_n: Usize = out.entry_count.to_usize
+  if parsed_n > 64
+    parsed_n = 64
+  end
+  i: Usize = 0
+  while i < parsed_n
+    entry = &out.entries[i]
+    entry.format_tag = default_fmt.tag
+    entry.channels = default_fmt.ch
+    entry.sample_rate = default_fmt.rate
+    entry.bits_per_sample = default_fmt.bits
+
+    if meta_elem_size >= 24 and meta_len >= (i + 1) * meta_elem_size
+      eoff: Usize = meta_off + i * meta_elem_size
+      if eoff + 24 <= data_len
+        flags_and_dur: U32 = read_u32_e(data, data_len, eoff + 0, be)
+        entry.duration_samples = flags_and_dur >> 4
+        mini: U32 = read_u32_e(data, data_len, eoff + 4, be)
+        if mini != 0
+          df = xact_decode_mini_wave_format(mini)
+          entry.format_tag = df.tag
+          entry.channels = df.ch
+          entry.sample_rate = df.rate
+          entry.bits_per_sample = df.bits
+        end
+        entry.play_offset = read_u32_e(data, data_len, eoff + 8, be)
+        entry.play_length = read_u32_e(data, data_len, eoff + 12, be)
+        entry.loop_start = read_u32_e(data, data_len, eoff + 16, be)
+        entry.loop_length = read_u32_e(data, data_len, eoff + 20, be)
+      end
+    end
+
+    nstep: Usize = 64
+    if name_elem_size > 0
+      nstep = name_elem_size
+    end
+    if names_len >= (i + 1) * nstep and names_off + (i + 1) * nstep <= data_len
+      noff: Usize = names_off + i * nstep
+      copy_cstr_64(&entry.name[0], data.offset(noff.to_isize), nstep)
+    end
+    i = i + 1
+  end
+  hr_s_ok
+end
+
+@[nogc]
+def xact_parse_soundbank(data_opt: Ptr[U8]?, data_len: Usize, out: Ptr[XactParsedSoundBank]) -> I32
+  if data_opt == nil or data_len < 46
+    return hr_xact_invaliddata
+  end
+  data: Ptr[U8] = data_opt
+  be: Bool = false
+  if data[0] == 83 and data[1] == 68 and data[2] == 66 and data[3] == 75
+    be = false
+  elsif data[0] == 75 and data[1] == 66 and data[2] == 68 and data[3] == 83
+    be = true
+  else
+    return hr_xact_invaliddata
+  end
+
+  out.* = XactParsedSoundBank.zero()
+  out.big_endian = be
+  out.tool_version = read_u16_e(data, data_len, 4, be)
+  out.format_version = read_u16_e(data, data_len, 6, be)
+  out.simple_cues = read_u16_e(data, data_len, 19, be)
+  out.complex_cues = read_u16_e(data, data_len, 21, be)
+  out.total_cues = read_u16_e(data, data_len, 25, be)
+  if out.total_cues == 0
+    out.total_cues = out.simple_cues + out.complex_cues
+  end
+  out.num_wavebanks = data[27]
+  out.num_sounds = read_u16_e(data, data_len, 28, be)
+  simple_off: Usize = read_u32_e(data, data_len, 32, be).to_usize
+  complex_off: Usize = read_u32_e(data, data_len, 36, be).to_usize
+  names_off: Usize = read_u32_e(data, data_len, 40, be).to_usize
+
+  if data_len >= 110
+    b0: U8 = data[46]
+    if b0 >= 0x20 and b0 <= 0x7E
+      copy_cstr_64(&out.bank_name[0], data.offset(46), 64)
+    end
+  end
+
+  total_n: Usize = out.total_cues.to_usize
+  if total_n > 64
+    total_n = 64
+  end
+  i: Usize = 0
+  while i < total_n
+    cue = &out.cues[i]
+    cue.max_instances = 255
+    if i < out.simple_cues.to_usize
+      cue.is_complex = false
+      off: Usize = simple_off + i * 5
+      if simple_off > 0 and off + 5 <= data_len
+        cue.sound_offset = read_u32_e(data, data_len, off + 1, be)
+      end
+    else
+      cue.is_complex = true
+      ci: Usize = i - out.simple_cues.to_usize
+      off: Usize = complex_off + ci * 15
+      if complex_off > 0 and off + 15 <= data_len
+        cue.sound_offset = read_u32_e(data, data_len, off + 1, be)
+        cue.max_instances = data[off + 11]
+      end
+    end
+    i = i + 1
+  end
+
+  if names_off > 0 and names_off < data_len
+    cursor: Usize = names_off
+    ni: Usize = 0
+    while ni < total_n
+      if cursor >= data_len
+        break
+      end
+      end_p: Usize = cursor
+      while end_p < data_len and data[end_p] != 0
+        end_p = end_p + 1
+      end
+      copy_cstr_64(&out.cues[ni].name[0], data.offset(cursor.to_isize), end_p - cursor)
+      if end_p < data_len
+        cursor = end_p + 1
+      else
+        cursor = data_len
+      end
+      ni = ni + 1
+    end
+  end
+  hr_s_ok
+end

@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka developer utilities CLI (vodka-dev).
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/process" as process
+import "std/str" as str
+import "devutils_core" as dv
+
+extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+
+def write_fd(fd: I32, s: String) -> Void
+  _ = c_write(fd, s.cstr, s.len)
+end
+
+def read_all_stdin() -> String
+  out = Array[U8].new()
+  with_arena(4096) do |a|
+    buf = a.alloc_slice[U8](4096)
+    while true
+      n = c_read(0, buf.ptr, 4096)
+      if n <= 0
+        break
+      end
+      i: Usize = 0
+      while i < n.to_usize
+        out.push(buf[i])
+        i += 1
+      end
+    end
+  end
+  out.as_slice.to_string
+end
+
+def print_help() -> Void
+  puts("Usage: vodka-dev <command> [args...]")
+  puts("")
+  puts("Commands:")
+  puts("  buildimage -o <file.ico|file.bmp> [--sizes 16,32,48] [--script <file>] [--bmp]")
+  puts("      Generate a Windows .ico or .bmp image from a shape script or emblem")
+  puts("  findfunc <symbol> <dir>")
+  puts("      Search .zig, .spec, and .def files for export definitions of <symbol>")
+  puts("  runtest <binary> [args...]")
+  puts("      Execute a test binary, capture output, and report PASS/FAIL status")
+  puts("  relay <file|-> [--top N]")
+  puts("      Analyze Win32 API relay trace logs for call depth, errors, and hot calls")
+  puts("  --version    Display version information and exit")
+  puts("  --help       Display this help message and exit")
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len <= 1
+    print_help()
+    return 1
+  end
+
+  cmd = argv[1]
+  if cmd == "-h" or cmd == "--help"
+    print_help()
+    return 0
+  end
+  if cmd == "-v" or cmd == "--version"
+    puts("vodka-dev #{dv.tool_version}")
+    return 0
+  end
+
+  if cmd == "buildimage"
+    out_path: String? = nil
+    script_path: String? = nil
+    sizes_arg = "16,32,48"
+    force_bmp = false
+
+    i: Usize = 2
+    while i < argv.len
+      arg = argv[i]
+      if arg == "-o" and i + 1 < argv.len
+        i += 1
+        out_path = argv[i]
+      elsif arg == "--script" and i + 1 < argv.len
+        i += 1
+        script_path = argv[i]
+      elsif arg == "--sizes" and i + 1 < argv.len
+        i += 1
+        sizes_arg = argv[i]
+      elsif arg == "--bmp"
+        force_bmp = true
+      end
+      i += 1
+    end
+
+    if out_path == nil
+      process.eputs("vodka-dev: buildimage requires -o <output>")
+      return 2
+    end
+
+    script_buf: String? = nil
+    if script_path != nil
+      s = fs.read_file(script_path)
+      if s == nil
+        process.eputs("vodka-dev: failed to read shape script")
+        return 1
+      end
+      script_buf = s
+    end
+
+    is_bmp = force_bmp or str.equal_fold(dv.extension_of(out_path), ".bmp")
+    size_parts = str.split(sizes_arg, ',')
+
+    if is_bmp
+      dim: U32 = 32
+      if size_parts.len > 0
+        parsed = str.parse_u64(str.trim(size_parts[0]))
+        if parsed != nil and parsed > 0 and parsed <= 256
+          dim = parsed.to_u32
+        end
+      end
+      img_res = dv.rasterize_default_emblem(dim)
+      if script_buf != nil
+        img_res = dv.rasterize_script(dim, dim, script_buf)
+      end
+      match img_res
+      when .err(_)
+        return 1
+      when .ok(img)
+        match dv.encode_bmp(img)
+        when .err(_)
+          return 1
+        when .ok(bmp)
+          if !fs.write_bytes(out_path, bmp.as_slice)
+            return 1
+          end
+          return 0
+        end
+      end
+    end
+
+    imgs = Array[RgbaImage].new()
+    si: Usize = 0
+    while si < size_parts.len
+      parsed = str.parse_u64(str.trim(size_parts[si]))
+      if parsed != nil and parsed > 0 and parsed <= 256
+        dim = parsed.to_u32
+        img_res = dv.rasterize_default_emblem(dim)
+        if script_buf != nil
+          img_res = dv.rasterize_script(dim, dim, script_buf)
+        end
+        match img_res
+        when .err(_)
+          return 1
+        when .ok(img)
+          imgs.push(img)
+        end
+      end
+      si += 1
+    end
+
+    if imgs.len == 0
+      process.eputs("vodka-dev: no valid icon sizes specified")
+      return 2
+    end
+
+    match dv.encode_ico(imgs)
+    when .err(_)
+      return 1
+    when .ok(ico)
+      match dv.validate_ico(ico.as_slice)
+      when .err(_)
+        return 1
+      when .ok(_)
+        if !fs.write_bytes(out_path, ico.as_slice)
+          return 1
+        end
+        return 0
+      end
+    end
+  end
+
+  if cmd == "findfunc"
+    if argv.len < 4
+      process.eputs("vodka-dev: findfunc requires <symbol> <dir>")
+      return 2
+    end
+    sym = argv[2]
+    dir = argv[3]
+    match dv.find_func_in_dir(sym, dir)
+    when .err(_)
+      process.eputs("vodka-dev: failed to scan directory")
+      return 1
+    when .ok(matches)
+      mi: Usize = 0
+      while mi < matches.len
+        m = matches[mi]
+        puts("#{m.file_path}:#{m.line_number}: [#{dv.match_kind_label(m.kind)}] #{m.line_text}")
+        mi += 1
+      end
+      if matches.len > 0
+        return 0
+      end
+      return 1
+    end
+  end
+
+  if cmd == "runtest"
+    if argv.len < 3
+      process.eputs("vodka-dev: runtest requires <binary> [args...]")
+      return 2
+    end
+    bin = argv[2]
+    extra = Array[String].new()
+    i: Usize = 3
+    while i < argv.len
+      extra.push(argv[i])
+      i += 1
+    end
+    match dv.run_test_binary(bin, extra)
+    when .err(_)
+      process.eputs("vodka-dev: failed to launch test binary")
+      return 1
+    when .ok(res)
+      if res.stdout.len > 0
+        write_fd(1, res.stdout)
+      end
+      if res.stderr.len > 0
+        write_fd(2, res.stderr)
+      end
+      status_word = "FAIL"
+      if res.passed
+        status_word = "PASS"
+      end
+      puts("#{status_word} #{bin} (exit=#{res.exit_code}, signal=#{res.term_signal}, elapsed=#{res.elapsed_ms}ms)")
+      if res.passed
+        return 0
+      end
+      return 1
+    end
+  end
+
+  if cmd == "relay"
+    if argv.len < 3
+      process.eputs("vodka-dev: relay requires <file|->")
+      return 2
+    end
+    source = argv[2]
+    top_n: Usize = 20
+    i: Usize = 3
+    while i < argv.len
+      if argv[i] == "--top" and i + 1 < argv.len
+        i += 1
+        p = str.parse_u64(argv[i])
+        if p != nil
+          top_n = p.to_usize
+        end
+      end
+      i += 1
+    end
+
+    log_data = ""
+    if source == "-"
+      log_data = read_all_stdin()
+    else
+      raw = fs.read_file(source)
+      if raw == nil
+        process.eputs("vodka-dev: failed to read relay log")
+        return 1
+      end
+      log_data = raw
+    end
+
+    stats = dv.analyze_relay_log(log_data)
+    write_fd(1, dv.format_relay_report(stats, top_n))
+    return 0
+  end
+
+  process.eputs("vodka-dev: unknown command")
+  2
+end

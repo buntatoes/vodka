@@ -28,24 +28,24 @@ pub const MAX_HANDLE_ENTRIES: usize = 0x00ffffff;
 pub const HANDLE_OBFUSCATOR: u32 = 0x544a4def;
 
 pub inline fn indexToHandle(index: usize) Handle {
-    return srv_h.F_srv_index_to_handle(index);
+    return srv_h.server_core_h__srv_index_to_handle(index);
 }
 
 pub inline fn handleToIndex(handle: Handle) ?usize {
-    const r = srv_h.F_srv_handle_to_index(handle);
+    const r = srv_h.server_core_h__srv_handle_to_index(handle);
     return if (r.valid) r.index else null;
 }
 
 pub inline fn handleLocalToGlobal(handle: Handle) Handle {
-    return srv_h.F_srv_handle_local_to_global(handle);
+    return srv_h.server_core_h__srv_handle_local_to_global(handle);
 }
 
 pub inline fn handleGlobalToLocal(handle: Handle) Handle {
-    return srv_h.F_srv_handle_global_to_local(handle);
+    return srv_h.server_core_h__srv_handle_global_to_local(handle);
 }
 
 pub inline fn handleIsGlobal(handle: Handle) bool {
-    return srv_h.F_srv_handle_is_global(handle);
+    return srv_h.server_core_h__srv_handle_is_global(handle);
 }
 
 pub const Entry = struct {
@@ -92,7 +92,7 @@ pub const HandleTable = struct {
             try self.entries.append(self.allocator, .{});
         }
 
-        const encoded_access = srv_h.F_srv_encode_handle_access(access, flags);
+        const encoded_access = srv_h.server_core_h__srv_encode_handle_access(access, flags);
 
         obj.handle_count += 1;
         self.entries.items[idx] = .{
@@ -130,7 +130,7 @@ pub const HandleTable = struct {
 
     pub fn getHandleFlags(self: *const HandleTable, handle: Handle) HandleError!u32 {
         const entry = self.getEntry(handle) orelse return error.InvalidHandle;
-        return srv_h.F_srv_decode_handle_flags(entry.access);
+        return srv_h.server_core_h__srv_decode_handle_flags(entry.access);
     }
 
     pub fn setHandleFlags(self: *HandleTable, handle: Handle, mask: u32, flags: u32) HandleError!void {
@@ -138,7 +138,7 @@ pub const HandleTable = struct {
         if (idx >= self.entries.items.len or self.entries.items[idx].ptr == null) {
             return error.InvalidHandle;
         }
-        self.entries.items[idx].access = srv_h.F_srv_update_handle_flags(self.entries.items[idx].access, mask, flags);
+        self.entries.items[idx].access = srv_h.server_core_h__srv_update_handle_flags(self.entries.items[idx].access, mask, flags);
     }
 
     pub fn closeHandle(self: *HandleTable, handle: Handle) HandleError!void {

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const obj_mod = @import("object.zig");
+const srv_h = @import("server_core_h");
 
 pub const Atom = u16;
 
@@ -33,24 +34,18 @@ pub const AtomEntry = struct {
 };
 
 pub inline fn isIntegerAtom(atom: Atom) bool {
-    return atom >= MIN_INT_ATOM and atom <= MAX_INT_ATOM;
+    return srv_h.server_core_h__srv_atom_is_int(atom);
 }
 
 pub inline fn isStringAtom(atom: Atom) bool {
-    return atom >= MIN_STRING_ATOM;
+    return srv_h.server_core_h__srv_atom_is_str(atom);
 }
 
 /// Parse a Win32 integer atom string of the form "#12345" (decimal, 1..49151).
 pub fn parseIntegerAtomString(name: []const u16) ?Atom {
-    if (name.len < 2 or name[0] != '#') return null;
-    var value: u32 = 0;
-    for (name[1..]) |ch| {
-        if (ch < '0' or ch > '9') return null;
-        value = value * 10 + (ch - '0');
-        if (value > MAX_INT_ATOM) return null;
-    }
-    if (value < MIN_INT_ATOM) return null;
-    return @intCast(value);
+    const ptr: [*c]u16 = if (name.len > 0) @constCast(name.ptr) else null;
+    const parsed = srv_h.server_core_h__srv_atom_parse_int_utf16(ptr, name.len);
+    return if (parsed != 0) parsed else null;
 }
 
 pub const AtomTable = struct {
@@ -168,11 +163,10 @@ pub const AtomTable = struct {
     pub fn getAtomName(self: *const AtomTable, atom: Atom, out: []u16) AtomError!usize {
         if (atom == 0) return error.InvalidAtom;
         if (isIntegerAtom(atom)) {
-            var ascii_buf: [16]u8 = undefined;
-            const formatted = std.fmt.bufPrint(&ascii_buf, "#{d}", .{atom}) catch return error.BufferTooSmall;
-            if (out.len < formatted.len) return error.BufferTooSmall;
-            for (formatted, 0..) |b, i| out[i] = b;
-            return formatted.len;
+            const out_ptr: [*c]u16 = if (out.len > 0) out.ptr else null;
+            const written = srv_h.server_core_h__srv_atom_format_int_utf16(atom, out_ptr, out.len);
+            if (written == 0) return error.BufferTooSmall;
+            return written;
         }
 
         const idx: usize = atom - MIN_STRING_ATOM;

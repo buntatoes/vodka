@@ -123,9 +123,9 @@ fn mapPeStatus(status: u32) PeError {
 }
 
 pub fn parsePeHeaders(bytes: []const u8) PeError!PeImageInfo {
-    var raw_dirs: [16]pe_h.T_PeDataDirRaw = @splat(.{ .virtual_address = 0, .size = 0 });
+    var raw_dirs: [16]pe_h.PeDataDirRaw = @splat(.{ .virtual_address = 0, .size = 0 });
     const bp: [*c]u8 = if (bytes.len == 0) null else @constCast(bytes.ptr);
-    const res = pe_h.F_pe_parse_headers(bp, bytes.len, &raw_dirs);
+    const res = pe_h.pe_core_h__pe_parse_headers(bp, bytes.len, &raw_dirs);
     if (res.status != 0) return mapPeStatus(res.status);
 
     var dirs: [16]DataDirectory = undefined;
@@ -162,7 +162,7 @@ pub fn getSection(bytes: []const u8, info: *const PeImageInfo, index: usize) PeE
 
 pub fn rvaToFileOffset(bytes: []const u8, info: *const PeImageInfo, rva: u32) PeError!usize {
     const bp: [*c]u8 = if (bytes.len == 0) null else @constCast(bytes.ptr);
-    const res = pe_h.F_pe_rva_to_file_offset(bp, bytes.len, info.size_of_headers, info.section_count, info.sections_offset, rva);
+    const res = pe_h.pe_core_h__pe_rva_to_file_offset(bp, bytes.len, info.size_of_headers, info.section_count, info.sections_offset, rva);
     if (res.status != 0) return mapPeStatus(res.status);
     return res.offset;
 }
@@ -192,7 +192,7 @@ pub fn mapIntoBuffer(allocator: std.mem.Allocator, raw: []const u8, info: *const
 pub fn applyBaseRelocations(mapped: []u8, info: *const PeImageInfo, actual_base: u64) PeError!usize {
     const dir = info.data_dirs[DIR_BASERELOC];
     const mp: [*c]u8 = if (mapped.len == 0) null else mapped.ptr;
-    const res = pe_h.F_pe_apply_base_relocations(mp, mapped.len, dir.virtual_address, dir.size, info.image_base, actual_base);
+    const res = pe_h.pe_core_h__pe_apply_base_relocations(mp, mapped.len, dir.virtual_address, dir.size, info.image_base, actual_base);
     if (res.status != 0) return mapPeStatus(res.status);
     return res.applied;
 }
@@ -207,7 +207,7 @@ pub fn resolveExport(mapped: []const u8, info: *const PeImageInfo, sym_name: []c
     const dir = info.data_dirs[DIR_EXPORT];
     const mp: [*c]u8 = if (mapped.len == 0) null else @constCast(mapped.ptr);
     const sp: [*c]u8 = if (sym_name.len == 0) null else @constCast(sym_name.ptr);
-    const res = pe_h.F_pe_resolve_export(mp, mapped.len, dir.virtual_address, dir.size, sp, sym_name.len);
+    const res = pe_h.pe_core_h__pe_resolve_export(mp, mapped.len, dir.virtual_address, dir.size, sp, sym_name.len);
     if (res.status != 0) return mapPeStatus(res.status);
     if (res.kind == 1) return .{ .rva = res.rva };
     if (res.kind == 2) return .{ .forwarder = mapped[res.fwd_offset .. res.fwd_offset + res.fwd_len] };

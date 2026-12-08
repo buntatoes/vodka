@@ -1,0 +1,456 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding Native H multi-monitor unified physical-pixel layout solver,
+# fractional-scale coordinate conversion, overlap resolution, and bounding-box math
+# for Vodka Wayland DISPLAYCONFIG / DEVMODEW / MONITORINFOEXW.
+
+const frac_scale_denom: I64 = 120
+
+const side_none: I32 = 0
+const side_right: I32 = 1
+const side_left: I32 = 2
+const side_bottom: I32 = 3
+const side_top: I32 = 4
+
+@[repr(C)]
+struct HRect
+  x: I32
+  y: I32
+  width: I32
+  height: I32
+end
+
+@[repr(C)]
+struct HPointL
+  x: I32
+  y: I32
+end
+
+@[repr(C)]
+struct HAdjResult
+  side: I32
+  pad0: I32
+  manhattan: I64
+end
+
+@[nogc]
+def abs_i32(v: I32) -> I32
+  if v < 0
+    return 0 - v
+  end
+  v
+end
+
+@[nogc]
+def clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def dc_logical_to_physical_scalar(logical: I32, scale_120: U32) -> I32
+  s: I64 = scale_120.to_i64
+  if s == 0
+    s = frac_scale_denom
+  end
+  v: I64 = logical.to_i64 * s
+  if v >= 0
+    return ((v + 60) / 120).to_i32
+  end
+  ((v - 60) / 120).to_i32
+end
+
+@[nogc]
+def dc_physical_to_logical_scalar(physical: I32, scale_120: U32) -> I32
+  s: I64 = scale_120.to_i64
+  if s == 0
+    s = frac_scale_denom
+  end
+  v: I64 = physical.to_i64 * 120
+  half: I64 = s / 2
+  if v >= 0
+    return ((v + half) / s).to_i32
+  end
+  ((v - half) / s).to_i32
+end
+
+@[nogc]
+def dc_rects_overlap_strictly(a: HRect, b: HRect) -> Bool
+  a.x < b.x + b.width and b.x < a.x + a.width and a.y < b.y + b.height and b.y < a.y + a.height
+end
+
+@[nogc]
+def dc_has_overlapping_rects(rects: Ptr[HRect]?, count: Usize) -> Bool
+  if rects == nil or count < 2
+    return false
+  end
+  r: Ptr[HRect] = rects
+  i: Usize = 0
+  while i < count
+    j: Usize = i + 1
+    while j < count
+      if dc_rects_overlap_strictly(r[i], r[j])
+        return true
+      end
+      j += 1
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def dc_bounding_rect(rects: Ptr[HRect]?, count: Usize) -> HRect
+  if rects == nil or count == 0
+    return HRect.new(0, 0, 0, 0)
+  end
+  r: Ptr[HRect] = rects
+  min_x: I32 = r[0].x
+  min_y: I32 = r[0].y
+  max_x: I32 = r[0].x + r[0].width
+  max_y: I32 = r[0].y + r[0].height
+  i: Usize = 1
+  while i < count
+    if r[i].x < min_x
+      min_x = r[i].x
+    end
+    if r[i].y < min_y
+      min_y = r[i].y
+    end
+    if r[i].x + r[i].width > max_x
+      max_x = r[i].x + r[i].width
+    end
+    if r[i].y + r[i].height > max_y
+      max_y = r[i].y + r[i].height
+    end
+    i += 1
+  end
+  HRect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+end
+
+@[nogc]
+def dc_monitor_at_point(rects: Ptr[HRect]?, count: Usize, x: I32, y: I32) -> I64
+  if rects == nil or count == 0
+    return -1
+  end
+  r: Ptr[HRect] = rects
+  i: Usize = 0
+  while i < count
+    if x >= r[i].x and x < r[i].x + r[i].width and y >= r[i].y and y < r[i].y + r[i].height
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def align_perpendicular(
+  u_pos: I32,
+  u_size: I32,
+  p_pos: I32,
+  p_size: I32,
+  p_phys_pos: I32,
+  p_phys_size: I32,
+  u_phys_size: I32,
+  p_scale_120: U32
+) -> I32
+  if u_pos == p_pos
+    return p_phys_pos
+  end
+  if u_pos + u_size == p_pos + p_size
+    return p_phys_pos + p_phys_size - u_phys_size
+  end
+  center_diff: I32 = (2 * (u_pos - p_pos) + u_size) - p_size
+  if abs_i32(center_diff) <= 2
+    return p_phys_pos + (p_phys_size - u_phys_size) / 2
+  end
+  p_phys_pos + dc_logical_to_physical_scalar(u_pos - p_pos, p_scale_120)
+end
+
+@[nogc]
+def edge_adjacency_distance(lu: HRect, lp: HRect) -> HAdjResult
+  tol: I32 = 2
+  vert_overlap = lu.y < lp.y + lp.height and lp.y < lu.y + lu.height
+  horiz_overlap = lu.x < lp.x + lp.width and lp.x < lu.x + lu.width
+
+  if vert_overlap and abs_i32(lu.x - (lp.x + lp.width)) <= tol
+    return HAdjResult.new(side_right, 0, 0)
+  end
+  if vert_overlap and abs_i32((lu.x + lu.width) - lp.x) <= tol
+    return HAdjResult.new(side_left, 0, 0)
+  end
+  if horiz_overlap and abs_i32(lu.y - (lp.y + lp.height)) <= tol
+    return HAdjResult.new(side_bottom, 0, 0)
+  end
+  if horiz_overlap and abs_i32((lu.y + lu.height) - lp.y) <= tol
+    return HAdjResult.new(side_top, 0, 0)
+  end
+
+  dx: I64 = 0
+  if lu.x >= lp.x + lp.width
+    dx = lu.x.to_i64 - (lp.x + lp.width).to_i64
+  elsif lp.x >= lu.x + lu.width
+    dx = lp.x.to_i64 - (lu.x + lu.width).to_i64
+  end
+  dy: I64 = 0
+  if lu.y >= lp.y + lp.height
+    dy = lu.y.to_i64 - (lp.y + lp.height).to_i64
+  elsif lp.y >= lu.y + lu.height
+    dy = lp.y.to_i64 - (lu.y + lu.height).to_i64
+  end
+  HAdjResult.new(side_none, 0, dx + dy)
+end
+
+# Places all monitors in unified physical-pixel space anchored at primary (0, 0),
+# preserving logical adjacency without overlaps or gaps across heterogeneous DPIs.
+@[nogc]
+def dc_solve_physical_layout(
+  logical_rects: Ptr[HRect]?,
+  physical_rects: Ptr[HRect]?,
+  scales_120: Ptr[U32]?,
+  count: Usize,
+  primary_idx: Usize
+) -> Void
+  if logical_rects == nil or physical_rects == nil or scales_120 == nil or count <= 1
+    return
+  end
+  n: Usize = count
+  if n > 64
+    n = 64
+  end
+  lr: Ptr[HRect] = logical_rects
+  pr: Ptr[HRect] = physical_rects
+  sc: Ptr[U32] = scales_120
+
+  placed = StaticArray[Bool, 64].zero()
+  p0: Usize = primary_idx
+  if p0 >= n
+    p0 = 0
+  end
+  placed[p0] = true
+
+  placed_count: Usize = 1
+  while placed_count < n
+    best_u: Usize = 0
+    best_p: Usize = p0
+    best_side: I32 = side_none
+    best_dist: I64 = 9223372036854775807
+    found = false
+
+    u: Usize = 0
+    while u < n
+      if !placed[u]
+        p: Usize = 0
+        while p < n
+          if placed[p]
+            adj = edge_adjacency_distance(lr[u], lr[p])
+            if adj.side != side_none
+              if !found or best_side == side_none
+                best_u = u
+                best_p = p
+                best_side = adj.side
+                best_dist = 0
+                found = true
+              end
+            elsif !found or (best_side == side_none and adj.manhattan < best_dist)
+              best_u = u
+              best_p = p
+              best_side = side_none
+              best_dist = adj.manhattan
+              found = true
+            end
+          end
+          p += 1
+        end
+      end
+      u += 1
+    end
+
+    lu = lr[best_u]
+    lp = lr[best_p]
+    pp = pr[best_p]
+    p_scale = sc[best_p]
+    pu = pr[best_u]
+
+    if best_side == side_right
+      pu.x = pp.x + pp.width
+      pu.y = align_perpendicular(lu.y, lu.height, lp.y, lp.height, pp.y, pp.height, pu.height, p_scale)
+    elsif best_side == side_left
+      pu.x = pp.x - pu.width
+      pu.y = align_perpendicular(lu.y, lu.height, lp.y, lp.height, pp.y, pp.height, pu.height, p_scale)
+    elsif best_side == side_bottom
+      pu.y = pp.y + pp.height
+      pu.x = align_perpendicular(lu.x, lu.width, lp.x, lp.width, pp.x, pp.width, pu.width, p_scale)
+    elsif best_side == side_top
+      pu.y = pp.y - pu.height
+      pu.x = align_perpendicular(lu.x, lu.width, lp.x, lp.width, pp.x, pp.width, pu.width, p_scale)
+    else
+      dx_right: I32 = lu.x - (lp.x + lp.width)
+      dx_left: I32 = lp.x - (lu.x + lu.width)
+      dy_bottom: I32 = lu.y - (lp.y + lp.height)
+      dy_top: I32 = lp.y - (lu.y + lu.height)
+      sep_x: I32 = dx_right
+      if dx_left > sep_x
+        sep_x = dx_left
+      end
+      sep_y: I32 = dy_bottom
+      if dy_top > sep_y
+        sep_y = dy_top
+      end
+
+      if sep_x >= sep_y
+        if dx_right >= dx_left
+          gap_r: I32 = dx_right
+          if gap_r < 0
+            gap_r = 0
+          end
+          pu.x = pp.x + pp.width + dc_logical_to_physical_scalar(gap_r, p_scale)
+        else
+          gap_l: I32 = dx_left
+          if gap_l < 0
+            gap_l = 0
+          end
+          pu.x = pp.x - pu.width - dc_logical_to_physical_scalar(gap_l, p_scale)
+        end
+        pu.y = align_perpendicular(lu.y, lu.height, lp.y, lp.height, pp.y, pp.height, pu.height, p_scale)
+      else
+        if dy_bottom >= dy_top
+          gap_b: I32 = dy_bottom
+          if gap_b < 0
+            gap_b = 0
+          end
+          pu.y = pp.y + pp.height + dc_logical_to_physical_scalar(gap_b, p_scale)
+        else
+          gap_t: I32 = dy_top
+          if gap_t < 0
+            gap_t = 0
+          end
+          pu.y = pp.y - pu.height - dc_logical_to_physical_scalar(gap_t, p_scale)
+        end
+        pu.x = align_perpendicular(lu.x, lu.width, lp.x, lp.width, pp.x, pp.width, pu.width, p_scale)
+      end
+    end
+
+    # Guarantee strict non-overlap against every already-placed monitor
+    attempts: Usize = 0
+    while attempts < n * 2
+      collided = false
+      q: Usize = 0
+      while q < n
+        if placed[q]
+          pq = pr[q]
+          if dc_rects_overlap_strictly(pu, pq)
+            collided = true
+            push_right: I32 = (pq.x + pq.width) - pu.x
+            push_left: I32 = (pu.x + pu.width) - pq.x
+            push_down: I32 = (pq.y + pq.height) - pu.y
+            push_up: I32 = (pu.y + pu.height) - pq.y
+            min_x: I32 = push_right
+            if push_left < min_x
+              min_x = push_left
+            end
+            min_y: I32 = push_down
+            if push_up < min_y
+              min_y = push_up
+            end
+            if min_x <= min_y
+              if push_right <= push_left
+                pu.x = pq.x + pq.width
+              else
+                pu.x = pq.x - pu.width
+              end
+            else
+              if push_down <= push_up
+                pu.y = pq.y + pq.height
+              else
+                pu.y = pq.y - pu.height
+              end
+            end
+            break
+          end
+        end
+        q += 1
+      end
+      if !collided
+        break
+      end
+      attempts += 1
+    end
+
+    pr[best_u] = pu
+    placed[best_u] = true
+    placed_count += 1
+  end
+end
+
+@[nogc]
+def dc_logical_point_to_physical(
+  logical_rects: Ptr[HRect]?,
+  physical_rects: Ptr[HRect]?,
+  scales_120: Ptr[U32]?,
+  count: Usize,
+  primary_idx: Usize,
+  x: I32,
+  y: I32
+) -> HPointL
+  if logical_rects == nil or physical_rects == nil or scales_120 == nil or count == 0
+    return HPointL.new(x, y)
+  end
+  hit: I64 = dc_monitor_at_point(logical_rects, count, x, y)
+  idx: Usize = primary_idx
+  if hit >= 0
+    idx = hit.to_usize
+  end
+  if idx >= count
+    return HPointL.new(x, y)
+  end
+  lr: Ptr[HRect] = logical_rects
+  pr: Ptr[HRect] = physical_rects
+  sc: Ptr[U32] = scales_120
+  local_px: I32 = dc_logical_to_physical_scalar(x - lr[idx].x, sc[idx])
+  local_py: I32 = dc_logical_to_physical_scalar(y - lr[idx].y, sc[idx])
+  if hit >= 0
+    local_px = clamp_i32(local_px, 0, pr[idx].width - 1)
+    local_py = clamp_i32(local_py, 0, pr[idx].height - 1)
+  end
+  HPointL.new(pr[idx].x + local_px, pr[idx].y + local_py)
+end
+
+@[nogc]
+def dc_physical_point_to_logical(
+  logical_rects: Ptr[HRect]?,
+  physical_rects: Ptr[HRect]?,
+  scales_120: Ptr[U32]?,
+  count: Usize,
+  primary_idx: Usize,
+  phys_x: I32,
+  phys_y: I32
+) -> HPointL
+  if logical_rects == nil or physical_rects == nil or scales_120 == nil or count == 0
+    return HPointL.new(phys_x, phys_y)
+  end
+  hit: I64 = dc_monitor_at_point(physical_rects, count, phys_x, phys_y)
+  idx: Usize = primary_idx
+  if hit >= 0
+    idx = hit.to_usize
+  end
+  if idx >= count
+    return HPointL.new(phys_x, phys_y)
+  end
+  lr: Ptr[HRect] = logical_rects
+  pr: Ptr[HRect] = physical_rects
+  sc: Ptr[U32] = scales_120
+  local_lx: I32 = dc_physical_to_logical_scalar(phys_x - pr[idx].x, sc[idx])
+  local_ly: I32 = dc_physical_to_logical_scalar(phys_y - pr[idx].y, sc[idx])
+  if hit >= 0
+    local_lx = clamp_i32(local_lx, 0, lr[idx].width - 1)
+    local_ly = clamp_i32(local_ly, 0, lr[idx].height - 1)
+  end
+  HPointL.new(lr[idx].x + local_lx, lr[idx].y + local_ly)
+end

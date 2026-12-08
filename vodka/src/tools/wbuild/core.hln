@@ -1,0 +1,1525 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-build: .spec file parser, Windows .def / ELF version script generator,
+# COFF short import library (.a / .lib) builder, and x86_64/i386/aarch64 relay,
+# stub, and syscall table emitter.
+
+import "std/result" as result
+import "std/str" as str
+
+const import_object_hdr_sig1: U16 = 0x0000
+const import_object_hdr_sig2: U16 = 0xFFFF
+
+@[repr(U8)]
+enum TargetArch
+  ta_x86_64 = 0
+  ta_i386 = 1
+  ta_aarch64 = 2
+end
+
+def target_arch_from_string(s: String) -> TargetArch?
+  if str.equal_fold(s, "x86_64") or str.equal_fold(s, "amd64") or str.equal_fold(s, "win64") or str.starts_with(s, "x86_64-")
+    return TargetArch.ta_x86_64
+  end
+  if str.equal_fold(s, "i386") or str.equal_fold(s, "i686") or str.equal_fold(s, "x86") or str.starts_with(s, "i386-") or str.starts_with(s, "i686-")
+    return TargetArch.ta_i386
+  end
+  if str.equal_fold(s, "aarch64") or str.equal_fold(s, "arm64") or str.starts_with(s, "aarch64-") or str.starts_with(s, "arm64-")
+    return TargetArch.ta_aarch64
+  end
+  nil
+end
+
+def arch_coff_machine(a: TargetArch) -> U16
+  match a
+  when .ta_x86_64
+    return 0x8664
+  when .ta_i386
+    return 0x014C
+  when .ta_aarch64
+    return 0xAA64
+  end
+  0x8664
+end
+
+def arch_is_64bit(a: TargetArch) -> Bool
+  match a
+  when .ta_x86_64
+    return true
+  when .ta_aarch64
+    return true
+  when .ta_i386
+    return false
+  end
+  true
+end
+
+def arch_name(a: TargetArch) -> String
+  match a
+  when .ta_x86_64
+    return "x86_64"
+  when .ta_i386
+    return "i386"
+  when .ta_aarch64
+    return "aarch64"
+  end
+  "x86_64"
+end
+
+@[repr(U8)]
+enum CallConv
+  cc_stdcall = 0
+  cc_cdecl = 1
+  cc_fastcall = 2
+  cc_thiscall = 3
+  cc_varargs = 4
+  cc_pascal = 5
+  cc_stub = 6
+  cc_extern = 7
+  cc_equate = 8
+end
+
+def call_conv_from_string(s: String) -> CallConv?
+  if s == "stdcall"
+    return CallConv.cc_stdcall
+  elsif s == "cdecl"
+    return CallConv.cc_cdecl
+  elsif s == "fastcall"
+    return CallConv.cc_fastcall
+  elsif s == "thiscall"
+    return CallConv.cc_thiscall
+  elsif s == "varargs"
+    return CallConv.cc_varargs
+  elsif s == "pascal"
+    return CallConv.cc_pascal
+  elsif s == "stub"
+    return CallConv.cc_stub
+  elsif s == "extern"
+    return CallConv.cc_extern
+  elsif s == "equate"
+    return CallConv.cc_equate
+  end
+  nil
+end
+
+def call_conv_label(cc: CallConv) -> String
+  match cc
+  when .cc_stdcall
+    return "stdcall"
+  when .cc_cdecl
+    return "cdecl"
+  when .cc_fastcall
+    return "fastcall"
+  when .cc_thiscall
+    return "thiscall"
+  when .cc_varargs
+    return "varargs"
+  when .cc_pascal
+    return "pascal"
+  when .cc_stub
+    return "stub"
+  when .cc_extern
+    return "extern"
+  when .cc_equate
+    return "equate"
+  end
+  "stdcall"
+end
+
+def call_conv_is_callable(cc: CallConv) -> Bool
+  match cc
+  when .cc_stdcall
+    return true
+  when .cc_cdecl
+    return true
+  when .cc_fastcall
+    return true
+  when .cc_thiscall
+    return true
+  when .cc_varargs
+    return true
+  when .cc_pascal
+    return true
+  when .cc_stub
+    return false
+  when .cc_extern
+    return false
+  when .cc_equate
+    return false
+  end
+  false
+end
+
+@[repr(U8)]
+enum ArgType
+  at_long = 0
+  at_s_long = 1
+  at_ptr = 2
+  at_str = 3
+  at_wstr = 4
+  at_int64 = 5
+  at_int128 = 6
+  at_float = 7
+  at_double = 8
+  at_segptr = 9
+  at_word = 10
+  at_s_word = 11
+end
+
+def arg_type_from_string(s: String) -> ArgType?
+  if s == "long"
+    return ArgType.at_long
+  elsif s == "s_long"
+    return ArgType.at_s_long
+  elsif s == "ptr"
+    return ArgType.at_ptr
+  elsif s == "str"
+    return ArgType.at_str
+  elsif s == "wstr"
+    return ArgType.at_wstr
+  elsif s == "int64"
+    return ArgType.at_int64
+  elsif s == "int128"
+    return ArgType.at_int128
+  elsif s == "float"
+    return ArgType.at_float
+  elsif s == "double"
+    return ArgType.at_double
+  elsif s == "segptr"
+    return ArgType.at_segptr
+  elsif s == "word"
+    return ArgType.at_word
+  elsif s == "s_word"
+    return ArgType.at_s_word
+  end
+  nil
+end
+
+def arg_stack_bytes32(a: ArgType) -> U32
+  match a
+  when .at_int64
+    return 8
+  when .at_double
+    return 8
+  when .at_int128
+    return 16
+  else
+    return 4
+  end
+  4
+end
+
+def arg_c_type(a: ArgType) -> String
+  match a
+  when .at_long
+    return "uint32_t"
+  when .at_s_long
+    return "int32_t"
+  when .at_ptr
+    return "void *"
+  when .at_str
+    return "const char *"
+  when .at_wstr
+    return "const uint16_t *"
+  when .at_int64
+    return "uint64_t"
+  when .at_int128
+    return "__int128"
+  when .at_float
+    return "float"
+  when .at_double
+    return "double"
+  when .at_segptr
+    return "uint32_t"
+  when .at_word
+    return "uint16_t"
+  when .at_s_word
+    return "int16_t"
+  end
+  "uint32_t"
+end
+
+class EntryFlags
+  arch_filter: String?
+  norelay: Bool
+  private_flag: Bool
+  noname: Bool
+  ret16: Bool
+  ret64: Bool
+  i386: Bool
+  register_flag: Bool
+  syscall: Bool
+  import_flag: Bool
+  stub: Bool
+
+  def initialize() -> Void
+    @arch_filter = nil
+    @norelay = false
+    @private_flag = false
+    @noname = false
+    @ret16 = false
+    @ret64 = false
+    @i386 = false
+    @register_flag = false
+    @syscall = false
+    @import_flag = false
+    @stub = false
+  end
+end
+
+class SpecEntry
+  line: U32
+  ordinal: U16?
+  call_conv: CallConv
+  flags: EntryFlags
+  export_name: String
+  args: Array[ArgType]
+  target: String?
+
+  def initialize(line: U32, ordinal: U16?, call_conv: CallConv, flags: EntryFlags, export_name: String) -> Void
+    @line = line
+    @ordinal = ordinal
+    @call_conv = call_conv
+    @flags = flags
+    @export_name = export_name
+    @args = Array[ArgType].new()
+    @target = nil
+  end
+end
+
+class SpecFile
+  entries: Array[SpecEntry]
+
+  def initialize() -> Void
+    @entries = Array[SpecEntry].new()
+  end
+end
+
+@[repr(U8)]
+enum OutputMode
+  om_dll = 0
+  om_exe = 1
+end
+
+def output_mode_label(m: OutputMode) -> String
+  match m
+  when .om_dll
+    return "dll"
+  when .om_exe
+    return "exe"
+  end
+  "dll"
+end
+
+@[repr(U8)]
+enum ImportType
+  it_code = 0
+  it_data = 1
+  it_const = 2
+end
+
+@[repr(U8)]
+enum ImportNameType
+  int_ordinal = 0
+  int_name = 1
+  int_name_no_prefix = 2
+  int_name_undecorate = 3
+end
+
+struct ShortImportSpec
+  symbol_name: String
+  dll_name: String
+  machine: U16
+  ordinal_or_hint: U16
+  import_type: ImportType
+  name_type: ImportNameType
+end
+
+@[repr(U8)]
+enum Action
+  act_none = 0
+  act_def = 1
+  act_version_script = 2
+  act_implib = 3
+  act_dll = 4
+  act_exe = 5
+end
+
+def action_label(a: Action) -> String
+  match a
+  when .act_none
+    return "none"
+  when .act_def
+    return "def"
+  when .act_version_script
+    return "version_script"
+  when .act_implib
+    return "implib"
+  when .act_dll
+    return "dll"
+  when .act_exe
+    return "exe"
+  end
+  "none"
+end
+
+class CliConfig
+  action: Action
+  target: TargetArch
+  spec_path: String?
+  module_name: String?
+  out_path: String?
+  show_help: Bool
+
+  def initialize() -> Void
+    @action = Action.act_none
+    @target = TargetArch.ta_x86_64
+    @spec_path = nil
+    @module_name = nil
+    @out_path = nil
+    @show_help = false
+  end
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def push_bytes(out: Array[U8], src: Array[U8]) -> Void
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+end
+
+def put_u16_le(out: Array[U8], val: U16) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+end
+
+def put_u32_le(out: Array[U8], val: U32) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def put_u32_be(out: Array[U8], val: U32) -> Void
+  out.push(((val >> 24) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push((val & 0xFF).to_u8)
+end
+
+def read_u16_le(buf: Array[U8], off: Usize) -> U16
+  b0 = buf[off].to_u16
+  b1 = buf[off + 1].to_u16
+  b0 | (b1 << 8)
+end
+
+def read_u32_be(buf: Array[U8], off: Usize) -> U32
+  b0 = buf[off].to_u32
+  b1 = buf[off + 1].to_u32
+  b2 = buf[off + 2].to_u32
+  b3 = buf[off + 3].to_u32
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+end
+
+def slice_bytes_str(buf: Array[U8], start: Usize, len: Usize) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < len and start + i < buf.len
+    out.push(buf[start + i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def contains_byte(chars: String, ch: U8) -> Bool
+  i: Usize = 0
+  while i < chars.len
+    if chars[i] == ch
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def trim_chars(s: String, chars: String) -> String
+  st: Usize = 0
+  while st < s.len and contains_byte(chars, s[st])
+    st += 1
+  end
+  en: Usize = s.len
+  while en > st and contains_byte(chars, s[en - 1])
+    en -= 1
+  end
+  s.slice(st, en).to_string
+end
+
+def find_byte_from(s: String, start: Usize, ch: U8) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def last_byte(s: String, ch: U8) -> Usize?
+  found: Usize? = nil
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      found = i
+    end
+    i += 1
+  end
+  found
+end
+
+def is_alnum(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+end
+
+def sanitize_ident(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if is_alnum(c) or c == '_'
+      out.push(c)
+    else
+      out.push('_')
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def entry_is_forwarder(entry: SpecEntry) -> Bool
+  if entry.call_conv == CallConv.cc_equate
+    return false
+  end
+  tgt = entry.target
+  if tgt == nil
+    return false
+  end
+  find_byte_from(tgt, 0, '.') != nil
+end
+
+def entry_handler_name(entry: SpecEntry) -> String
+  tgt = entry.target
+  if tgt != nil and !entry_is_forwarder(entry)
+    return tgt
+  end
+  entry.export_name
+end
+
+def entry_stack_bytes32(entry: SpecEntry) -> U32
+  total: U32 = 0
+  i: Usize = 0
+  while i < entry.args.len
+    total += arg_stack_bytes32(entry.args[i])
+    i += 1
+  end
+  total
+end
+
+def matches_arch_token(tok: String, arch: TargetArch) -> Bool
+  if str.equal_fold(tok, "win32")
+    return arch == TargetArch.ta_i386
+  end
+  if str.equal_fold(tok, "win64")
+    return arch == TargetArch.ta_x86_64 or arch == TargetArch.ta_aarch64
+  end
+  if str.equal_fold(tok, "i386") or str.equal_fold(tok, "x86")
+    return arch == TargetArch.ta_i386
+  end
+  if str.equal_fold(tok, "x86_64") or str.equal_fold(tok, "amd64")
+    return arch == TargetArch.ta_x86_64
+  end
+  if str.equal_fold(tok, "arm64") or str.equal_fold(tok, "aarch64")
+    return arch == TargetArch.ta_aarch64
+  end
+  false
+end
+
+def entry_applies_to_arch(entry: SpecEntry, arch: TargetArch) -> Bool
+  if entry.flags.i386 and arch != TargetArch.ta_i386
+    return false
+  end
+  filter = entry.flags.arch_filter
+  if filter == nil
+    return true
+  end
+
+  has_positive = false
+  positive_match = false
+  parts = str.split(filter, ',')
+  i: Usize = 0
+  while i < parts.len
+    item = trim_chars(parts[i], " \t")
+    i += 1
+    if item.len == 0
+      next
+    end
+    negated = item[0] == '!'
+    spec_arch = item
+    if negated
+      spec_arch = item.slice(1, item.len).to_string
+    end
+    matched = matches_arch_token(spec_arch, arch)
+    if negated
+      if matched
+        return false
+      end
+    else
+      has_positive = true
+      if matched
+        positive_match = true
+      end
+    end
+  end
+  if has_positive
+    return positive_match
+  end
+  true
+end
+
+struct WordRead
+  word: String
+  next_pos: Usize
+end
+
+def skip_spaces(s: String, pos: Usize) -> Usize
+  p = pos
+  while p < s.len and (s[p] == ' ' or s[p] == '\t')
+    p += 1
+  end
+  p
+end
+
+def read_word(s: String, pos: Usize) -> WordRead
+  p = skip_spaces(s, pos)
+  st = p
+  while p < s.len and s[p] != ' ' and s[p] != '\t' and s[p] != '(' and s[p] != ')'
+    p += 1
+  end
+  WordRead.new(s.slice(st, p).to_string, p)
+end
+
+def parse_u16_decimal(s: String) -> U16?
+  if s.len == 0
+    return nil
+  end
+  val: U64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    val = val * 10 + (c - '0').to_u64
+    if val > 65535
+      return nil
+    end
+    i += 1
+  end
+  val.to_u16
+end
+
+def tokenize_any(s: String, seps: String) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < s.len
+    while i < s.len and contains_byte(seps, s[i])
+      i += 1
+    end
+    if i >= s.len
+      break
+    end
+    st = i
+    while i < s.len and !contains_byte(seps, s[i])
+      i += 1
+    end
+    out.push(s.slice(st, i).to_string)
+  end
+  out
+end
+
+def parse_spec_line(raw_line: String, line_no: U32) -> Result[SpecEntry?, String]
+  line = raw_line
+  hash_idx = find_byte_from(line, 0, '#')
+  if hash_idx != nil
+    scan: Usize = hash_idx
+    while scan < line.len
+      if line[scan] == '#'
+        if scan > 0 and line[scan - 1] == '.'
+          scan += 1
+          next
+        end
+        line = line.slice(0, scan).to_string
+        break
+      end
+      scan += 1
+    end
+  end
+  line = trim_chars(line, " \t\r\n")
+  if line.len == 0
+    return Result[SpecEntry?, String].ok(nil)
+  end
+
+  idx: Usize = 0
+
+  wr_ord = read_word(line, idx)
+  ord_tok = wr_ord.word
+  idx = wr_ord.next_pos
+  if ord_tok.len == 0
+    return Result[SpecEntry?, String].ok(nil)
+  end
+
+  ordinal: U16? = nil
+  if ord_tok != "@"
+    num = parse_u16_decimal(ord_tok)
+    if num == nil or num == 0
+      return Result[SpecEntry?, String].err("InvalidOrdinal")
+    end
+    ordinal = num
+  end
+
+  wr_cc = read_word(line, idx)
+  cc_tok = wr_cc.word
+  idx = wr_cc.next_pos
+  if cc_tok.len == 0
+    return Result[SpecEntry?, String].err("MissingCallConv")
+  end
+  call_conv_opt = call_conv_from_string(cc_tok)
+  if call_conv_opt == nil
+    return Result[SpecEntry?, String].err("UnknownCallConv")
+  end
+  call_conv = call_conv_opt
+
+  flags = EntryFlags.new()
+  export_name = ""
+  while true
+    wr = read_word(line, idx)
+    tok = wr.word
+    idx = wr.next_pos
+    if tok.len == 0
+      return Result[SpecEntry?, String].err("MissingExportName")
+    end
+    if tok[0] == '-' and tok.len > 1
+      if str.starts_with(tok, "-arch=")
+        flags.arch_filter = tok.slice(6, tok.len).to_string
+      elsif tok == "-norelay"
+        flags.norelay = true
+      elsif tok == "-private"
+        flags.private_flag = true
+      elsif tok == "-noname"
+        flags.noname = true
+      elsif tok == "-ret16"
+        flags.ret16 = true
+      elsif tok == "-ret64"
+        flags.ret64 = true
+      elsif tok == "-i386"
+        flags.i386 = true
+      elsif tok == "-register"
+        flags.register_flag = true
+      elsif tok == "-syscall"
+        flags.syscall = true
+      elsif tok == "-import"
+        flags.import_flag = true
+      elsif tok == "-stub"
+        flags.stub = true
+      elsif str.starts_with(tok, "-version=")
+      else
+        return Result[SpecEntry?, String].err("UnknownFlag")
+      end
+      next
+    end
+    export_name = tok
+    break
+  end
+
+  if export_name == "@"
+    flags.noname = true
+  end
+
+  entry = SpecEntry.new(line_no, ordinal, call_conv, flags, export_name)
+
+  idx = skip_spaces(line, idx)
+  if idx < line.len and line[idx] == '('
+    idx += 1
+    close_pos = find_byte_from(line, idx, ')')
+    if close_pos == nil
+      return Result[SpecEntry?, String].err("UnterminatedArgList")
+    end
+    arg_section = line.slice(idx, close_pos).to_string
+    idx = close_pos + 1
+
+    arg_toks = tokenize_any(arg_section, " \t,")
+    ai: Usize = 0
+    while ai < arg_toks.len
+      at = arg_toks[ai]
+      ai += 1
+      if at == "..."
+        next
+      end
+      parsed_arg = arg_type_from_string(at)
+      if parsed_arg == nil
+        return Result[SpecEntry?, String].err("UnknownArgType")
+      end
+      entry.args.push(parsed_arg)
+    end
+  end
+
+  idx = skip_spaces(line, idx)
+  if idx < line.len
+    rest = trim_chars(line.slice(idx, line.len).to_string, " \t")
+    if rest.len > 0
+      entry.target = rest
+    end
+  end
+
+  if call_conv == CallConv.cc_equate and entry.target == nil
+    return Result[SpecEntry?, String].err("MissingEquateValue")
+  end
+
+  Result[SpecEntry?, String].ok(entry)
+end
+
+def parse_spec(source: String) -> Result[SpecFile, String]
+  spec = SpecFile.new()
+  lines = str.split(source, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line_no = (li + 1).to_u32
+    match parse_spec_line(lines[li], line_no)
+    when .err(e)
+      return Result[SpecFile, String].err(e)
+    when .ok(entry_opt)
+      if entry_opt != nil
+        spec.entries.push(entry_opt)
+      end
+    end
+    li += 1
+  end
+  Result[SpecFile, String].ok(spec)
+end
+
+def emit_def(spec: SpecFile, module_name: String, arch: TargetArch, decorate_stdcall_i386: Bool) -> String
+  out = Array[U8].new()
+  push_str(out, "; Generated by vodka-build\n\n")
+  push_str(out, "LIBRARY #{module_name}\n\nEXPORTS\n")
+
+  i: Usize = 0
+  while i < spec.entries.len
+    entry = spec.entries[i]
+    i += 1
+    if !entry_applies_to_arch(entry, arch)
+      next
+    end
+    if entry.call_conv == CallConv.cc_equate
+      next
+    end
+
+    push_str(out, "  ")
+    is_unnamed = entry.export_name == "@"
+    if is_unnamed
+      tgt = entry.target
+      if tgt != nil
+        push_str(out, tgt)
+      else
+        ord_num: U16 = 0
+        ord_opt = entry.ordinal
+        if ord_opt != nil
+          ord_num = ord_opt
+        end
+        push_str(out, "__vodka_ord_#{ord_num}")
+      end
+    else
+      push_str(out, entry.export_name)
+      tgt = entry.target
+      if tgt != nil and tgt != entry.export_name
+        if !entry_is_forwarder(entry) and decorate_stdcall_i386 and arch == TargetArch.ta_i386 and entry.call_conv == CallConv.cc_stdcall
+          push_str(out, "=#{tgt}@#{entry_stack_bytes32(entry)}")
+        else
+          push_str(out, "=#{tgt}")
+        end
+      end
+    end
+
+    ord_opt = entry.ordinal
+    if ord_opt != nil
+      push_str(out, " @#{ord_opt}")
+    end
+    if entry.flags.noname or is_unnamed
+      push_str(out, " NONAME")
+    end
+    if entry.flags.private_flag
+      push_str(out, " PRIVATE")
+    end
+    if entry.call_conv == CallConv.cc_extern
+      push_str(out, " DATA")
+    end
+    out.push('\n')
+  end
+  out.as_slice.to_string
+end
+
+def emit_version_script(spec: SpecFile, module_name: String, arch: TargetArch) -> String
+  out = Array[U8].new()
+  push_str(out, "/* Generated by vodka-build for #{module_name} (#{arch_name(arch)}) */\n")
+  push_str(out, "VODKA_1.0 {\n  global:\n")
+
+  i: Usize = 0
+  while i < spec.entries.len
+    entry = spec.entries[i]
+    i += 1
+    if !entry_applies_to_arch(entry, arch)
+      next
+    end
+    if entry.call_conv == CallConv.cc_equate or entry.flags.private_flag or entry_is_forwarder(entry)
+      next
+    end
+    sym = entry_handler_name(entry)
+    if sym == "@"
+      next
+    end
+    push_str(out, "    #{sym};\n")
+  end
+
+  push_str(out, "  local:\n    *;\n};\n")
+  out.as_slice.to_string
+end
+
+def emit_calling_conv_attr(arch: TargetArch, cc: CallConv) -> String
+  match arch
+  when .ta_x86_64
+    return "__attribute__((ms_abi)) "
+  when .ta_aarch64
+    return ""
+  when .ta_i386
+    match cc
+    when .cc_stdcall
+      return "__attribute__((stdcall)) "
+    when .cc_pascal
+      return "__attribute__((stdcall)) "
+    when .cc_fastcall
+      return "__attribute__((fastcall)) "
+    when .cc_thiscall
+      return "__attribute__((thiscall)) "
+    else
+      return "__attribute__((cdecl)) "
+    end
+  end
+  ""
+end
+
+def emit_c_arg_list(out: Array[U8], entry: SpecEntry) -> Void
+  if entry.args.len == 0
+    if entry.call_conv == CallConv.cc_varargs
+      push_str(out, "...")
+    else
+      push_str(out, "void")
+    end
+    return
+  end
+  i: Usize = 0
+  while i < entry.args.len
+    if i > 0
+      push_str(out, ", ")
+    end
+    push_str(out, "#{arg_c_type(entry.args[i])} a#{i}")
+    i += 1
+  end
+  if entry.call_conv == CallConv.cc_varargs
+    push_str(out, ", ...")
+  end
+end
+
+def emit_relay_asm(out: Array[U8], sym_name: String, handler_name: String, entry: SpecEntry, arch: TargetArch) -> Void
+  match arch
+  when .ta_x86_64
+    push_str(out, "__asm__(\n")
+    push_str(out, "    \".text\\n\"\n")
+    push_str(out, "    \".globl __vodka_relay_#{sym_name}\\n\"\n")
+    push_str(out, "    \"__vodka_relay_#{sym_name}:\\n\"\n")
+    push_str(out, "    \"    subq $0x28, %%rsp\\n\"\n")
+    push_str(out, "    \"    movq %%rcx, 0x20(%%rsp)\\n\"\n")
+    push_str(out, "    \"    call __vodka_relay_enter\\n\"\n")
+    push_str(out, "    \"    movq 0x20(%%rsp), %%rcx\\n\"\n")
+    push_str(out, "    \"    call #{handler_name}\\n\"\n")
+    push_str(out, "    \"    addq $0x28, %%rsp\\n\"\n")
+    push_str(out, "    \"    ret\\n\"\n")
+    push_str(out, ");\n")
+  when .ta_i386
+    ret_insn = "ret"
+    if entry.call_conv == CallConv.cc_stdcall or entry.call_conv == CallConv.cc_pascal
+      ret_insn = "ret $#{entry_stack_bytes32(entry)}"
+    end
+    push_str(out, "__asm__(\n")
+    push_str(out, "    \".text\\n\"\n")
+    push_str(out, "    \".globl ___vodka_relay_#{sym_name}\\n\"\n")
+    push_str(out, "    \"___vodka_relay_#{sym_name}:\\n\"\n")
+    push_str(out, "    \"    pushl %%ebp\\n\"\n")
+    push_str(out, "    \"    movl %%esp, %%ebp\\n\"\n")
+    push_str(out, "    \"    call ___vodka_relay_enter\\n\"\n")
+    push_str(out, "    \"    call _#{handler_name}\\n\"\n")
+    push_str(out, "    \"    popl %%ebp\\n\"\n")
+    push_str(out, "    \"    #{ret_insn}\\n\"\n")
+    push_str(out, ");\n")
+  when .ta_aarch64
+    push_str(out, "__asm__(\n")
+    push_str(out, "    \".text\\n\"\n")
+    push_str(out, "    \".globl __vodka_relay_#{sym_name}\\n\"\n")
+    push_str(out, "    \"__vodka_relay_#{sym_name}:\\n\"\n")
+    push_str(out, "    \"    stp x29, x30, [sp, #-16]!\\n\"\n")
+    push_str(out, "    \"    mov x29, sp\\n\"\n")
+    push_str(out, "    \"    bl __vodka_relay_enter\\n\"\n")
+    push_str(out, "    \"    bl #{handler_name}\\n\"\n")
+    push_str(out, "    \"    ldp x29, x30, [sp], #16\\n\"\n")
+    push_str(out, "    \"    ret\\n\"\n")
+    push_str(out, ");\n")
+  end
+end
+
+def emit_syscall_asm(out: Array[U8], sym_name: String, syscall_num: U32, entry: SpecEntry, arch: TargetArch) -> Void
+  match arch
+  when .ta_x86_64
+    push_str(out, "__asm__(\n")
+    push_str(out, "    \".text\\n\"\n")
+    push_str(out, "    \".globl __vodka_syscall_#{sym_name}\\n\"\n")
+    push_str(out, "    \"__vodka_syscall_#{sym_name}:\\n\"\n")
+    push_str(out, "    \"    movq %%rcx, %%r10\\n\"\n")
+    push_str(out, "    \"    movl $#{syscall_num}, %%eax\\n\"\n")
+    push_str(out, "    \"    syscall\\n\"\n")
+    push_str(out, "    \"    ret\\n\"\n")
+    push_str(out, ");\n")
+  when .ta_i386
+    stack_bytes = entry_stack_bytes32(entry)
+    push_str(out, "__asm__(\n")
+    push_str(out, "    \".text\\n\"\n")
+    push_str(out, "    \".globl ___vodka_syscall_#{sym_name}\\n\"\n")
+    push_str(out, "    \"___vodka_syscall_#{sym_name}:\\n\"\n")
+    push_str(out, "    \"    movl $#{syscall_num}, %%eax\\n\"\n")
+    push_str(out, "    \"    leal 4(%%esp), %%edx\\n\"\n")
+    push_str(out, "    \"    int $0x2e\\n\"\n")
+    push_str(out, "    \"    ret $#{stack_bytes}\\n\"\n")
+    push_str(out, ");\n")
+  when .ta_aarch64
+    push_str(out, "__asm__(\n")
+    push_str(out, "    \".text\\n\"\n")
+    push_str(out, "    \".globl __vodka_syscall_#{sym_name}\\n\"\n")
+    push_str(out, "    \"__vodka_syscall_#{sym_name}:\\n\"\n")
+    push_str(out, "    \"    mov x8, ##{syscall_num}\\n\"\n")
+    push_str(out, "    \"    svc #0\\n\"\n")
+    push_str(out, "    \"    ret\\n\"\n")
+    push_str(out, ");\n")
+  end
+end
+
+struct SyscallRecord
+  num: U32
+  name: String
+  ident: String
+  argc: U8
+end
+
+def emit_relay(spec: SpecFile, module_name: String, arch: TargetArch, mode: OutputMode) -> String
+  out = Array[U8].new()
+  mod_ident = sanitize_ident(module_name)
+
+  push_str(out, "/* Generated by vodka-build (#{arch_name(arch)}, mode=#{output_mode_label(mode)}) for #{module_name} */\n")
+  push_str(out, "#include <stdint.h>\n")
+  push_str(out, "#include <stddef.h>\n\n")
+  push_str(out, "extern void __vodka_stub_warn(const char *dll, const char *func);\n")
+  push_str(out, "extern void __vodka_relay_enter(void);\n\n")
+  push_str(out, "struct vodka_syscall_entry {\n")
+  push_str(out, "    uint32_t number;\n")
+  push_str(out, "    const char *name;\n")
+  push_str(out, "    uint8_t arg_count;\n")
+  push_str(out, "    const void *thunk;\n")
+  push_str(out, "};\n\n")
+
+  # 1. Stub entry points
+  i: Usize = 0
+  while i < spec.entries.len
+    entry = spec.entries[i]
+    i += 1
+    if !entry_applies_to_arch(entry, arch)
+      next
+    end
+    if entry.call_conv != CallConv.cc_stub and !entry.flags.stub
+      next
+    end
+    if entry_is_forwarder(entry)
+      next
+    end
+
+    ident = sanitize_ident(entry.export_name)
+    ret_type = "uintptr_t"
+    if entry.flags.ret64
+      ret_type = "uint64_t"
+    elsif entry.flags.ret16
+      ret_type = "uint16_t"
+    end
+    eff_cc = entry.call_conv
+    if eff_cc == CallConv.cc_stub
+      eff_cc = CallConv.cc_stdcall
+    end
+    attr = emit_calling_conv_attr(arch, eff_cc)
+    push_str(out, "#{attr}#{ret_type} __vodka_stub_#{ident}(")
+    emit_c_arg_list(out, entry)
+    push_str(out, ") {\n")
+    push_str(out, "    __vodka_stub_warn(\"#{module_name}\", \"#{entry.export_name}\");\n")
+    push_str(out, "    return 0;\n")
+    push_str(out, "}\n\n")
+  end
+
+  # 2. Relay thunks
+  i = 0
+  while i < spec.entries.len
+    entry = spec.entries[i]
+    i += 1
+    if !entry_applies_to_arch(entry, arch)
+      next
+    end
+    if !call_conv_is_callable(entry.call_conv)
+      next
+    end
+    if entry.flags.norelay or entry.flags.stub or entry.flags.syscall or entry_is_forwarder(entry)
+      next
+    end
+
+    hname = entry_handler_name(entry)
+    sym_ident = sanitize_ident(hname)
+    emit_relay_asm(out, sym_ident, hname, entry, arch)
+    out.push('\n')
+  end
+
+  # 3. Syscall thunks + dispatcher table
+  syscalls = Array[SyscallRecord].new()
+  next_sc: U32 = 0
+  i = 0
+  while i < spec.entries.len
+    entry = spec.entries[i]
+    i += 1
+    if !entry_applies_to_arch(entry, arch) or !entry.flags.syscall
+      next
+    end
+
+    ident = sanitize_ident(entry.export_name)
+    emit_syscall_asm(out, ident, next_sc, entry, arch)
+    push_str(out, "extern void __vodka_syscall_#{ident}(void);\n\n")
+
+    argc_val: Usize = entry.args.len
+    if argc_val > 255
+      argc_val = 255
+    end
+    syscalls.push(SyscallRecord.new(next_sc, entry.export_name, ident, argc_val.to_u8))
+    next_sc += 1
+  end
+
+  push_str(out, "const struct vodka_syscall_entry __vodka_syscalls_#{mod_ident}[] = {\n")
+  i = 0
+  while i < syscalls.len
+    sc = syscalls[i]
+    push_str(out, "    { #{sc.num}U, \"#{sc.name}\", #{sc.argc}U, (const void *)&__vodka_syscall_#{sc.ident} },\n")
+    i += 1
+  end
+  push_str(out, "    { 0U, NULL, 0U, NULL }\n};\n\n")
+  push_str(out, "const size_t __vodka_syscall_count_#{mod_ident} = #{syscalls.len}U;\n")
+
+  # 4. Module entry scaffolding
+  if mode == OutputMode.om_exe
+    push_str(out, "\nextern int __vodka_exe_entry(const char *module_name, int argc, char **argv);\n")
+    push_str(out, "int __vodka_start_#{mod_ident}(int argc, char **argv) {\n")
+    push_str(out, "    return __vodka_exe_entry(\"#{module_name}\", argc, argv);\n")
+    push_str(out, "}\n")
+  else
+    push_str(out, "\nconst char *__vodka_module_name_#{mod_ident}(void) {\n")
+    push_str(out, "    return \"#{module_name}\";\n")
+    push_str(out, "}\n")
+  end
+
+  out.as_slice.to_string
+end
+
+def emit_short_import_obj(desc: ShortImportSpec) -> Array[U8]
+  out = Array[U8].new()
+  size_of_data = (desc.symbol_name.len + 1 + desc.dll_name.len + 1).to_u32
+  type_field: U16 = desc.import_type.to_u16 | (desc.name_type.to_u16 << 2)
+
+  put_u16_le(out, import_object_hdr_sig1)
+  put_u16_le(out, import_object_hdr_sig2)
+  put_u16_le(out, 0)
+  put_u16_le(out, desc.machine)
+  put_u32_le(out, 0)
+  put_u32_le(out, size_of_data)
+  put_u16_le(out, desc.ordinal_or_hint)
+  put_u16_le(out, type_field)
+
+  push_str(out, desc.symbol_name)
+  out.push(0)
+  push_str(out, desc.dll_name)
+  out.push(0)
+  out
+end
+
+class ArMember
+  name: String
+  data: Array[U8]
+  symbols: Array[String]
+  longname_offset: Usize?
+
+  def initialize(name: String, data: Array[U8]) -> Void
+    @name = name
+    @data = data
+    @symbols = Array[String].new()
+    @longname_offset = nil
+  end
+end
+
+def write_ar_header(out: Array[U8], name_field: String, size: Usize, is_special: Bool) -> Result[Bool, String]
+  size_str = "#{size}"
+  if size_str.len > 10
+    return Result[Bool, String].err("ArchiveMemberTooLarge")
+  end
+
+  hdr = Array[U8].new()
+  k: Usize = 0
+  while k < 60
+    hdr.push(' ')
+    k += 1
+  end
+
+  nlen = name_field.len
+  if nlen > 16
+    nlen = 16
+  end
+  k = 0
+  while k < nlen
+    hdr[k] = name_field[k]
+    k += 1
+  end
+
+  hdr[16] = '0'
+  hdr[28] = '0'
+  hdr[34] = '0'
+  mode_str = "100644"
+  if is_special
+    mode_str = "0"
+  end
+  k = 0
+  while k < mode_str.len
+    hdr[40 + k] = mode_str[k]
+    k += 1
+  end
+
+  k = 0
+  while k < size_str.len
+    hdr[48 + k] = size_str[k]
+    k += 1
+  end
+
+  hdr[58] = '`'
+  hdr[59] = '\n'
+  push_bytes(out, hdr)
+  Result[Bool, String].ok(true)
+end
+
+struct DecoratedSym
+  sym: String
+  name_type: ImportNameType
+end
+
+def format_decorated_symbol(entry: SpecEntry, arch: TargetArch, is_unnamed: Bool) -> DecoratedSym
+  base_name = entry.export_name
+  if is_unnamed
+    ord_num: U16 = 0
+    ord_opt = entry.ordinal
+    if ord_opt != nil
+      ord_num = ord_opt
+    end
+    base_name = "__vodka_ord_#{ord_num}"
+  end
+
+  if entry.flags.noname or is_unnamed
+    if arch == TargetArch.ta_i386
+      if entry.call_conv == CallConv.cc_stdcall
+        return DecoratedSym.new("_#{base_name}@#{entry_stack_bytes32(entry)}", ImportNameType.int_ordinal)
+      end
+      return DecoratedSym.new("_#{base_name}", ImportNameType.int_ordinal)
+    end
+    return DecoratedSym.new(base_name, ImportNameType.int_ordinal)
+  end
+
+  if arch == TargetArch.ta_i386
+    match entry.call_conv
+    when .cc_stdcall
+      return DecoratedSym.new("_#{base_name}@#{entry_stack_bytes32(entry)}", ImportNameType.int_name_undecorate)
+    when .cc_pascal
+      return DecoratedSym.new("_#{base_name}@#{entry_stack_bytes32(entry)}", ImportNameType.int_name_undecorate)
+    when .cc_fastcall
+      return DecoratedSym.new("@#{base_name}@#{entry_stack_bytes32(entry)}", ImportNameType.int_name_undecorate)
+    else
+      return DecoratedSym.new("_#{base_name}", ImportNameType.int_name_no_prefix)
+    end
+  end
+
+  DecoratedSym.new(base_name, ImportNameType.int_name)
+end
+
+def emit_import_lib(spec: SpecFile, dll_name: String, arch: TargetArch) -> Result[Array[U8], String]
+  members = Array[ArMember].new()
+  longnames = Array[U8].new()
+  auto_hint: U16 = 1
+  member_idx: Usize = 0
+
+  i: Usize = 0
+  while i < spec.entries.len
+    entry = spec.entries[i]
+    i += 1
+    if !entry_applies_to_arch(entry, arch)
+      next
+    end
+    if entry.call_conv == CallConv.cc_equate or entry.flags.private_flag
+      next
+    end
+
+    is_unnamed = entry.export_name == "@"
+    ord_or_hint: U16 = 0
+    ord_opt = entry.ordinal
+    if ord_opt != nil
+      ord_or_hint = ord_opt
+    else
+      ord_or_hint = auto_hint
+      if auto_hint == 65535
+        auto_hint = 0
+      else
+        auto_hint += 1
+      end
+    end
+
+    dec = format_decorated_symbol(entry, arch, is_unnamed)
+    imp_type = ImportType.it_code
+    if entry.call_conv == CallConv.cc_extern
+      imp_type = ImportType.it_data
+    end
+
+    obj_bytes = emit_short_import_obj(ShortImportSpec.new(dec.sym, dll_name, arch_coff_machine(arch), ord_or_hint, imp_type, dec.name_type))
+    member_name = "#{dll_name}_#{member_idx}.o"
+    member_idx += 1
+
+    m = ArMember.new(member_name, obj_bytes)
+    m.symbols.push("__imp_#{dec.sym}")
+    if imp_type == ImportType.it_code
+      m.symbols.push(dec.sym)
+    end
+
+    if m.name.len + 1 > 16
+      m.longname_offset = longnames.len
+      push_str(longnames, m.name)
+      push_str(longnames, "/\n")
+    end
+    members.push(m)
+  end
+
+  total_symbols: Usize = 0
+  strtab_len: Usize = 0
+  i = 0
+  while i < members.len
+    m = members[i]
+    si: Usize = 0
+    while si < m.symbols.len
+      total_symbols += 1
+      strtab_len += m.symbols[si].len + 1
+      si += 1
+    end
+    i += 1
+  end
+
+  symtab_data_size: Usize = total_symbols * 4 + strtab_len + 4
+  symtab_padded_size: Usize = symtab_data_size + (symtab_data_size & 1)
+
+  has_longnames = longnames.len > 0
+  longnames_padded_size: Usize = 0
+  if has_longnames
+    longnames_padded_size = longnames.len + (longnames.len & 1) + 60
+  end
+
+  cur_offset: Usize = symtab_padded_size + longnames_padded_size + 68
+  member_offsets = Array[U32].new()
+  i = 0
+  while i < members.len
+    member_offsets.push(cur_offset.to_u32)
+    m_len = members[i].data.len
+    cur_offset += m_len + (m_len & 1) + 60
+    i += 1
+  end
+
+  out = Array[U8].new()
+  push_str(out, "!<arch>\n")
+
+  match write_ar_header(out, "/", symtab_data_size, true)
+  when .err(e)
+    return Result[Array[U8], String].err(e)
+  when .ok(_)
+  end
+
+  put_u32_be(out, total_symbols.to_u32)
+  i = 0
+  while i < members.len
+    m = members[i]
+    si: Usize = 0
+    while si < m.symbols.len
+      put_u32_be(out, member_offsets[i])
+      si += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < members.len
+    m = members[i]
+    si: Usize = 0
+    while si < m.symbols.len
+      push_str(out, m.symbols[si])
+      out.push(0)
+      si += 1
+    end
+    i += 1
+  end
+  if (symtab_data_size & 1) != 0
+    out.push('\n')
+  end
+
+  if has_longnames
+    match write_ar_header(out, "//", longnames.len, true)
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(_)
+    end
+    push_bytes(out, longnames)
+    if (longnames.len & 1) != 0
+      out.push('\n')
+    end
+  end
+
+  i = 0
+  while i < members.len
+    m = members[i]
+    loff = m.longname_offset
+    hdr_name = "#{m.name}/"
+    if loff != nil
+      hdr_name = "/#{loff}"
+    end
+    match write_ar_header(out, hdr_name, m.data.len, false)
+    when .err(e)
+      return Result[Array[U8], String].err(e)
+    when .ok(_)
+    end
+    push_bytes(out, m.data)
+    if (m.data.len & 1) != 0
+      out.push('\n')
+    end
+    i += 1
+  end
+
+  Result[Array[U8], String].ok(out)
+end
+
+def parse_cli_args(args: Array[String]) -> Result[CliConfig, String]
+  cfg = CliConfig.new()
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    if arg == "-h" or arg == "--help"
+      cfg.show_help = true
+      return Result[CliConfig, String].ok(cfg)
+    elsif arg == "--def"
+      cfg.action = Action.act_def
+    elsif arg == "--version-script"
+      cfg.action = Action.act_version_script
+    elsif arg == "--implib"
+      cfg.action = Action.act_implib
+    elsif arg == "--dll"
+      cfg.action = Action.act_dll
+    elsif arg == "--exe"
+      cfg.action = Action.act_exe
+    elsif arg == "--target"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      t_opt = target_arch_from_string(args[i])
+      if t_opt == nil
+        return Result[CliConfig, String].err("UnsupportedTarget")
+      end
+      cfg.target = t_opt
+    elsif str.starts_with(arg, "--target=")
+      t_opt = target_arch_from_string(arg.slice(9, arg.len).to_string)
+      if t_opt == nil
+        return Result[CliConfig, String].err("UnsupportedTarget")
+      end
+      cfg.target = t_opt
+    elsif arg == "-m32"
+      cfg.target = TargetArch.ta_i386
+    elsif arg == "-m64"
+      cfg.target = TargetArch.ta_x86_64
+    elsif arg == "-o"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.out_path = args[i]
+    elsif arg == "-E"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.spec_path = args[i]
+    elsif arg == "-F"
+      i += 1
+      if i >= args.len
+        return Result[CliConfig, String].err("MissingOptionArgument")
+      end
+      cfg.module_name = args[i]
+    elsif arg.len > 0 and arg[0] != '-'
+      cfg.spec_path = arg
+    else
+      return Result[CliConfig, String].err("UnknownOption")
+    end
+    i += 1
+  end
+  Result[CliConfig, String].ok(cfg)
+end
+
+def infer_module_name(spec_path: String, is_exe: Bool) -> String
+  slash = last_byte(spec_path, '/')
+  base = spec_path
+  if slash != nil
+    base = spec_path.slice(slash + 1, spec_path.len).to_string
+  end
+  stem = base
+  if str.ends_with(base, ".spec")
+    stem = base.slice(0, base.len - 5).to_string
+  end
+  if str.ends_with(stem, ".dll") or str.ends_with(stem, ".exe")
+    return stem
+  end
+  if is_exe
+    return "#{stem}.exe"
+  end
+  "#{stem}.dll"
+end

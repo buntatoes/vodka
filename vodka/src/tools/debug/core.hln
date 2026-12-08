@@ -1,0 +1,1638 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-dbg: PE64 Exception Directory (.pdata / .xdata) parser, x64 SEH virtual
+# stack-frame unwinder, inline-assembly register context capture, and GDB/LLDB
+# initialization script generator.
+
+import "std/result" as result
+import "std/str" as str
+
+const dos_magic: U16 = 0x5A4D
+const pe_signature: U32 = 0x00004550
+const image_file_machine_amd64: U16 = 0x8664
+const pe32plus_magic: U16 = 0x020B
+const dir_exception: Usize = 3
+
+const unw_flag_nhandler: U8 = 0x0
+const unw_flag_ehandler: U8 = 0x1
+const unw_flag_uhandler: U8 = 0x2
+const unw_flag_chaininfo: U8 = 0x4
+
+const uwop_push_nonvol: U8 = 0
+const uwop_alloc_large: U8 = 1
+const uwop_alloc_small: U8 = 2
+const uwop_set_fpreg: U8 = 3
+const uwop_save_nonvol: U8 = 4
+const uwop_save_nonvol_far: U8 = 5
+const uwop_epilog: U8 = 6
+const uwop_spare_code: U8 = 7
+const uwop_save_xmm128: U8 = 8
+const uwop_save_xmm128_far: U8 = 9
+const uwop_push_machframe: U8 = 10
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def hex_lower_u64(val: U64, min_digits: Usize) -> String
+  digits = "0123456789abcdef"
+  rev = Array[U8].new()
+  v = val
+  if v == 0
+    rev.push('0')
+  else
+    while v > 0
+      d = (v & 0xF).to_usize
+      rev.push(digits[d])
+      v = v >> 4
+    end
+  end
+  while rev.len < min_digits
+    rev.push('0')
+  end
+  out = Array[U8].new()
+  k = rev.len
+  while k > 0
+    k -= 1
+    out.push(rev[k])
+  end
+  out.as_slice.to_string
+end
+
+def hex_lower_u32(val: U32, min_digits: Usize) -> String
+  hex_lower_u64(val.to_u64, min_digits)
+end
+
+def hex_lower_u8(val: U8, min_digits: Usize) -> String
+  hex_lower_u64(val.to_u64, min_digits)
+end
+
+def read_u16_le(data: Array[U8], off: Usize) -> Result[U16, String]
+  if off + 2 > data.len
+    return Result[U16, String].err("TruncatedImage")
+  end
+  b0 = data[off].to_u16
+  b1 = data[off + 1].to_u16
+  Result[U16, String].ok(b0 | (b1 << 8))
+end
+
+def read_u32_le(data: Array[U8], off: Usize) -> Result[U32, String]
+  if off + 4 > data.len
+    return Result[U32, String].err("TruncatedImage")
+  end
+  b0 = data[off].to_u32
+  b1 = data[off + 1].to_u32
+  b2 = data[off + 2].to_u32
+  b3 = data[off + 3].to_u32
+  Result[U32, String].ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+end
+
+def read_u64_le(data: Array[U8], off: Usize) -> Result[U64, String]
+  if off + 8 > data.len
+    return Result[U64, String].err("TruncatedImage")
+  end
+  lo: U64 = 0
+  hi: U64 = 0
+  match read_u32_le(data, off)
+  when .err(e)
+    return Result[U64, String].err(e)
+  when .ok(v)
+    lo = v.to_u64
+  end
+  match read_u32_le(data, off + 4)
+  when .err(e)
+    return Result[U64, String].err(e)
+  when .ok(v)
+    hi = v.to_u64
+  end
+  Result[U64, String].ok(lo | (hi << 32))
+end
+
+def put_u16_at(buf: Array[U8], off: Usize, v: U16) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+def put_u32_at(buf: Array[U8], off: Usize, v: U32) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+def put_u64_at(buf: Array[U8], off: Usize, v: U64) -> Void
+  put_u32_at(buf, off, (v & 0xFFFFFFFF).to_u32)
+  put_u32_at(buf, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+def gp_reg_name(reg: U8) -> String
+  if reg == 0
+    return "rax"
+  elsif reg == 1
+    return "rcx"
+  elsif reg == 2
+    return "rdx"
+  elsif reg == 3
+    return "rbx"
+  elsif reg == 4
+    return "rsp"
+  elsif reg == 5
+    return "rbp"
+  elsif reg == 6
+    return "rsi"
+  elsif reg == 7
+    return "rdi"
+  elsif reg == 8
+    return "r8"
+  elsif reg == 9
+    return "r9"
+  elsif reg == 10
+    return "r10"
+  elsif reg == 11
+    return "r11"
+  elsif reg == 12
+    return "r12"
+  elsif reg == 13
+    return "r13"
+  elsif reg == 14
+    return "r14"
+  elsif reg == 15
+    return "r15"
+  end
+  "rax"
+end
+
+struct SectionHeader
+  name: String
+  virtual_size: U32
+  virtual_address: U32
+  raw_data_size: U32
+  raw_data_ptr: U32
+  characteristics: U32
+end
+
+struct RuntimeFunction
+  begin_address: U32
+  end_address: U32
+  unwind_data: U32
+end
+
+struct DecodedUnwindOp
+  code_offset: U8
+  op_raw: U8
+  op_info: U8
+  slots_consumed: U8
+  reg: U8
+  alloc_size: U64
+  stack_offset: U64
+  has_error_code: Bool
+end
+
+def format_unwind_op(op: DecodedUnwindOp) -> String
+  off_s = hex_lower_u8(op.code_offset, 2)
+  if op.op_raw == uwop_push_nonvol
+    return "+0x#{off_s}: UWOP_PUSH_NONVOL #{gp_reg_name(op.reg)}"
+  elsif op.op_raw == uwop_alloc_large
+    return "+0x#{off_s}: UWOP_ALLOC_LARGE 0x#{hex_lower_u64(op.alloc_size, 1)} (#{op.alloc_size} bytes)"
+  elsif op.op_raw == uwop_alloc_small
+    return "+0x#{off_s}: UWOP_ALLOC_SMALL 0x#{hex_lower_u64(op.alloc_size, 1)} (#{op.alloc_size} bytes)"
+  elsif op.op_raw == uwop_set_fpreg
+    return "+0x#{off_s}: UWOP_SET_FPREG"
+  elsif op.op_raw == uwop_save_nonvol
+    return "+0x#{off_s}: UWOP_SAVE_NONVOL #{gp_reg_name(op.reg)} [rsp+0x#{hex_lower_u64(op.stack_offset, 1)}]"
+  elsif op.op_raw == uwop_save_nonvol_far
+    return "+0x#{off_s}: UWOP_SAVE_NONVOL_FAR #{gp_reg_name(op.reg)} [rsp+0x#{hex_lower_u64(op.stack_offset, 1)}]"
+  elsif op.op_raw == uwop_epilog
+    return "+0x#{off_s}: UWOP_EPILOG (flags=0x#{hex_lower_u8(op.op_info, 1)})"
+  elsif op.op_raw == uwop_spare_code
+    return "+0x#{off_s}: UWOP_SPARE_CODE (info=0x#{hex_lower_u8(op.op_info, 1)})"
+  elsif op.op_raw == uwop_save_xmm128
+    return "+0x#{off_s}: UWOP_SAVE_XMM128 xmm#{op.reg} [rsp+0x#{hex_lower_u64(op.stack_offset, 1)}]"
+  elsif op.op_raw == uwop_save_xmm128_far
+    return "+0x#{off_s}: UWOP_SAVE_XMM128_FAR xmm#{op.reg} [rsp+0x#{hex_lower_u64(op.stack_offset, 1)}]"
+  elsif op.op_raw == uwop_push_machframe
+    ec = "no"
+    if op.has_error_code
+      ec = "yes"
+    end
+    return "+0x#{off_s}: UWOP_PUSH_MACHFRAME (error_code=#{ec})"
+  end
+  "+0x#{off_s}: UWOP_UNKNOWN(#{op.op_raw}) info=0x#{hex_lower_u8(op.op_info, 1)}"
+end
+
+class DecodedUnwindInfo
+  func_begin_rva: U32
+  version: U8
+  flags: U8
+  size_of_prolog: U8
+  count_of_codes: U8
+  frame_register: U8
+  frame_offset: U8
+  ops: Array[DecodedUnwindOp]
+  exception_handler_rva: U32?
+  chained_function: RuntimeFunction?
+
+  def initialize(version: U8, flags: U8, size_of_prolog: U8, count_of_codes: U8, frame_register: U8, frame_offset: U8) -> Void
+    @func_begin_rva = 0
+    @version = version
+    @flags = flags
+    @size_of_prolog = size_of_prolog
+    @count_of_codes = count_of_codes
+    @frame_register = frame_register
+    @frame_offset = frame_offset
+    @ops = Array[DecodedUnwindOp].new()
+    @exception_handler_rva = nil
+    @chained_function = nil
+  end
+
+  def has_exception_handler() -> Bool
+    (@flags & unw_flag_ehandler) != 0
+  end
+
+  def has_unwind_handler() -> Bool
+    (@flags & unw_flag_uhandler) != 0
+  end
+
+  def is_chained() -> Bool
+    (@flags & unw_flag_chaininfo) != 0
+  end
+
+  def frame_offset_bytes() -> U64
+    @frame_offset.to_u64 * 16
+  end
+end
+
+struct Xmm128
+  lo: U64
+  hi: U64
+end
+
+class X64Context
+  rax: U64
+  rcx: U64
+  rdx: U64
+  rbx: U64
+  rsp: U64
+  rbp: U64
+  rsi: U64
+  rdi: U64
+  r8: U64
+  r9: U64
+  r10: U64
+  r11: U64
+  r12: U64
+  r13: U64
+  r14: U64
+  r15: U64
+  rip: U64
+  eflags: U64
+  xmm: Array[Xmm128]
+
+  def initialize() -> Void
+    @rax = 0
+    @rcx = 0
+    @rdx = 0
+    @rbx = 0
+    @rsp = 0
+    @rbp = 0
+    @rsi = 0
+    @rdi = 0
+    @r8 = 0
+    @r9 = 0
+    @r10 = 0
+    @r11 = 0
+    @r12 = 0
+    @r13 = 0
+    @r14 = 0
+    @r15 = 0
+    @rip = 0
+    @eflags = 0
+    @xmm = Array[Xmm128].new()
+    i: Usize = 0
+    while i < 16
+      @xmm.push(Xmm128.new(0, 0))
+      i += 1
+    end
+  end
+
+  def get_gp(reg: U8) -> U64
+    if reg == 0
+      return @rax
+    elsif reg == 1
+      return @rcx
+    elsif reg == 2
+      return @rdx
+    elsif reg == 3
+      return @rbx
+    elsif reg == 4
+      return @rsp
+    elsif reg == 5
+      return @rbp
+    elsif reg == 6
+      return @rsi
+    elsif reg == 7
+      return @rdi
+    elsif reg == 8
+      return @r8
+    elsif reg == 9
+      return @r9
+    elsif reg == 10
+      return @r10
+    elsif reg == 11
+      return @r11
+    elsif reg == 12
+      return @r12
+    elsif reg == 13
+      return @r13
+    elsif reg == 14
+      return @r14
+    elsif reg == 15
+      return @r15
+    end
+    0
+  end
+
+  def set_gp(reg: U8, val: U64) -> Void
+    if reg == 0
+      @rax = val
+    elsif reg == 1
+      @rcx = val
+    elsif reg == 2
+      @rdx = val
+    elsif reg == 3
+      @rbx = val
+    elsif reg == 4
+      @rsp = val
+    elsif reg == 5
+      @rbp = val
+    elsif reg == 6
+      @rsi = val
+    elsif reg == 7
+      @rdi = val
+    elsif reg == 8
+      @r8 = val
+    elsif reg == 9
+      @r9 = val
+    elsif reg == 10
+      @r10 = val
+    elsif reg == 11
+      @r11 = val
+    elsif reg == 12
+      @r12 = val
+    elsif reg == 13
+      @r13 = val
+    elsif reg == 14
+      @r14 = val
+    elsif reg == 15
+      @r15 = val
+    end
+  end
+end
+
+class StackReader
+  base: U64
+  bytes: Array[U8]
+
+  def initialize(base: U64, bytes: Array[U8]) -> Void
+    @base = base
+    @bytes = bytes
+  end
+
+  def read_u64(addr: U64) -> Result[U64, String]
+    if addr < @base
+      return Result[U64, String].err("MemoryReadFailed")
+    end
+    off = (addr - @base).to_usize
+    if off + 8 > @bytes.len
+      return Result[U64, String].err("MemoryReadFailed")
+    end
+    read_u64_le(@bytes, off)
+  end
+
+  def read_xmm128(addr: U64) -> Result[Xmm128, String]
+    lo: U64 = 0
+    hi: U64 = 0
+    match self.read_u64(addr)
+    when .err(e)
+      return Result[Xmm128, String].err(e)
+    when .ok(v)
+      lo = v
+    end
+    match self.read_u64(addr + 8)
+    when .err(e)
+      return Result[Xmm128, String].err(e)
+    when .ok(v)
+      hi = v
+    end
+    Result[Xmm128, String].ok(Xmm128.new(lo, hi))
+  end
+end
+
+def extract_section_name(data: Array[U8], off: Usize) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < 8 and off + i < data.len
+    c = data[off + i]
+    if c == 0
+      break
+    end
+    out.push(c)
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+class Pe64Image
+  data: Array[U8]
+  machine: U16
+  image_base: U64
+  entry_point_rva: U32
+  size_of_image: U32
+  exception_dir_rva: U32
+  exception_dir_size: U32
+  sections: Array[SectionHeader]
+  runtime_functions: Array[RuntimeFunction]
+
+  def initialize(data: Array[U8], machine: U16, image_base: U64, entry_point_rva: U32, size_of_image: U32, exc_rva: U32, exc_size: U32) -> Void
+    @data = data
+    @machine = machine
+    @image_base = image_base
+    @entry_point_rva = entry_point_rva
+    @size_of_image = size_of_image
+    @exception_dir_rva = exc_rva
+    @exception_dir_size = exc_size
+    @sections = Array[SectionHeader].new()
+    @runtime_functions = Array[RuntimeFunction].new()
+  end
+
+  def rva_to_file_offset(rva: U32) -> Usize?
+    i: Usize = 0
+    while i < @sections.len
+      sec = @sections[i]
+      span = sec.virtual_size
+      if sec.raw_data_size > span
+        span = sec.raw_data_size
+      end
+      if rva >= sec.virtual_address and (rva - sec.virtual_address) < span
+        delta = (rva - sec.virtual_address).to_usize
+        if delta >= sec.raw_data_size.to_usize
+          return nil
+        end
+        file_off = sec.raw_data_ptr.to_usize + delta
+        if file_off >= @data.len
+          return nil
+        end
+        return file_off
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def lookup_runtime_function(rva: U32) -> RuntimeFunction?
+    if @runtime_functions.len == 0
+      return nil
+    end
+    lo: Usize = 0
+    hi: Usize = @runtime_functions.len
+    while lo < hi
+      mid = lo + (hi - lo) / 2
+      rf = @runtime_functions[mid]
+      if rva < rf.begin_address
+        hi = mid
+      elsif rva >= rf.end_address
+        lo = mid + 1
+      else
+        return rf
+      end
+    end
+    nil
+  end
+
+  def decode_unwind_info(rf: RuntimeFunction) -> Result[DecodedUnwindInfo, String]
+    current = rf
+    hops: Usize = 0
+    while (current.unwind_data & 1) != 0
+      if hops >= 16
+        return Result[DecodedUnwindInfo, String].err("ChainedUnwindCycle")
+      end
+      target_rva = current.unwind_data - 1
+      off = self.rva_to_file_offset(target_rva)
+      if off == nil or off + 12 > @data.len
+        return Result[DecodedUnwindInfo, String].err("UnwindInfoOutOfBounds")
+      end
+      ba: U32 = 0
+      ea: U32 = 0
+      ud: U32 = 0
+      match read_u32_le(@data, off)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        ba = v
+      end
+      match read_u32_le(@data, off + 4)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        ea = v
+      end
+      match read_u32_le(@data, off + 8)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        ud = v
+      end
+      current = RuntimeFunction.new(ba, ea, ud)
+      hops += 1
+    end
+
+    xdata_off = self.rva_to_file_offset(current.unwind_data)
+    if xdata_off == nil
+      return Result[DecodedUnwindInfo, String].err("UnwindInfoOutOfBounds")
+    end
+    match parse_unwind_info_at(@data, xdata_off)
+    when .err(e)
+      return Result[DecodedUnwindInfo, String].err(e)
+    when .ok(decoded)
+      decoded.func_begin_rva = rf.begin_address
+      return Result[DecodedUnwindInfo, String].ok(decoded)
+    end
+    Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+  end
+end
+
+def parse_pe64(data: Array[U8]) -> Result[Pe64Image, String]
+  if data.len < 0x40
+    return Result[Pe64Image, String].err("TruncatedImage")
+  end
+  dm: U16 = 0
+  match read_u16_le(data, 0)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    dm = v
+  end
+  if dm != dos_magic
+    return Result[Pe64Image, String].err("InvalidDosSignature")
+  end
+
+  pe_off: Usize = 0
+  match read_u32_le(data, 0x3C)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    pe_off = v.to_usize
+  end
+  if pe_off + 24 > data.len
+    return Result[Pe64Image, String].err("TruncatedImage")
+  end
+
+  psig: U32 = 0
+  match read_u32_le(data, pe_off)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    psig = v
+  end
+  if psig != pe_signature
+    return Result[Pe64Image, String].err("InvalidPeSignature")
+  end
+
+  coff_off = pe_off + 4
+  machine: U16 = 0
+  num_sections: U16 = 0
+  opt_hdr_size: U16 = 0
+  match read_u16_le(data, coff_off)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    machine = v
+  end
+  match read_u16_le(data, coff_off + 2)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    num_sections = v
+  end
+  match read_u16_le(data, coff_off + 16)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    opt_hdr_size = v
+  end
+
+  opt_off = coff_off + 20
+  if opt_hdr_size < 112 or opt_off + opt_hdr_size.to_usize > data.len
+    return Result[Pe64Image, String].err("NotPe64Image")
+  end
+
+  opt_magic: U16 = 0
+  match read_u16_le(data, opt_off)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    opt_magic = v
+  end
+  if opt_magic != pe32plus_magic
+    return Result[Pe64Image, String].err("NotPe64Image")
+  end
+
+  entry_point_rva: U32 = 0
+  image_base: U64 = 0
+  size_of_image: U32 = 0
+  num_rva_and_sizes: U32 = 0
+  match read_u32_le(data, opt_off + 16)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    entry_point_rva = v
+  end
+  match read_u64_le(data, opt_off + 24)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    image_base = v
+  end
+  match read_u32_le(data, opt_off + 56)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    size_of_image = v
+  end
+  match read_u32_le(data, opt_off + 108)
+  when .err(e)
+    return Result[Pe64Image, String].err(e)
+  when .ok(v)
+    num_rva_and_sizes = v
+  end
+
+  exc_rva: U32 = 0
+  exc_size: U32 = 0
+  data_dirs_off = opt_off + 112
+  if num_rva_and_sizes.to_usize > dir_exception
+    exc_off = data_dirs_off + dir_exception * 8
+    if exc_off + 8 <= opt_off + opt_hdr_size.to_usize and exc_off + 8 <= data.len
+      match read_u32_le(data, exc_off)
+      when .err(e)
+        return Result[Pe64Image, String].err(e)
+      when .ok(v)
+        exc_rva = v
+      end
+      match read_u32_le(data, exc_off + 4)
+      when .err(e)
+        return Result[Pe64Image, String].err(e)
+      when .ok(v)
+        exc_size = v
+      end
+    end
+  end
+
+  sec_table_off = opt_off + opt_hdr_size.to_usize
+  sec_table_bytes = num_sections.to_usize * 40
+  if sec_table_off + sec_table_bytes > data.len
+    return Result[Pe64Image, String].err("InvalidSectionTable")
+  end
+
+  img = Pe64Image.new(data, machine, image_base, entry_point_rva, size_of_image, exc_rva, exc_size)
+
+  idx: Usize = 0
+  while idx < num_sections.to_usize
+    off = sec_table_off + idx * 40
+    vs: U32 = 0
+    va: U32 = 0
+    rs: U32 = 0
+    rp: U32 = 0
+    ch: U32 = 0
+    match read_u32_le(data, off + 8)
+    when .err(e)
+      return Result[Pe64Image, String].err(e)
+    when .ok(v)
+      vs = v
+    end
+    match read_u32_le(data, off + 12)
+    when .err(e)
+      return Result[Pe64Image, String].err(e)
+    when .ok(v)
+      va = v
+    end
+    match read_u32_le(data, off + 16)
+    when .err(e)
+      return Result[Pe64Image, String].err(e)
+    when .ok(v)
+      rs = v
+    end
+    match read_u32_le(data, off + 20)
+    when .err(e)
+      return Result[Pe64Image, String].err(e)
+    when .ok(v)
+      rp = v
+    end
+    match read_u32_le(data, off + 36)
+    when .err(e)
+      return Result[Pe64Image, String].err(e)
+    when .ok(v)
+      ch = v
+    end
+    img.sections.push(SectionHeader.new(extract_section_name(data, off), vs, va, rs, rp, ch))
+    idx += 1
+  end
+
+  if exc_rva != 0 and exc_size >= 12
+    pdata_off = img.rva_to_file_offset(exc_rva)
+    if pdata_off != nil
+      max_avail: Usize = 0
+      if pdata_off < data.len
+        max_avail = data.len - pdata_off
+      end
+      bounded = exc_size.to_usize
+      if max_avail < bounded
+        bounded = max_avail
+      end
+      total_entries = bounded / 12
+      ei: Usize = 0
+      while ei < total_entries
+        eoff = pdata_off + ei * 12
+        ba: U32 = 0
+        ea: U32 = 0
+        ud: U32 = 0
+        match read_u32_le(data, eoff)
+        when .err(e)
+          return Result[Pe64Image, String].err(e)
+        when .ok(v)
+          ba = v
+        end
+        match read_u32_le(data, eoff + 4)
+        when .err(e)
+          return Result[Pe64Image, String].err(e)
+        when .ok(v)
+          ea = v
+        end
+        match read_u32_le(data, eoff + 8)
+        when .err(e)
+          return Result[Pe64Image, String].err(e)
+        when .ok(v)
+          ud = v
+        end
+        if ba != 0 or ea != 0 or ud != 0
+          img.runtime_functions.push(RuntimeFunction.new(ba, ea, ud))
+        end
+        ei += 1
+      end
+    end
+  end
+
+  Result[Pe64Image, String].ok(img)
+end
+
+def parse_unwind_info_at(data: Array[U8], offset: Usize) -> Result[DecodedUnwindInfo, String]
+  if offset + 4 > data.len
+    return Result[DecodedUnwindInfo, String].err("UnwindInfoOutOfBounds")
+  end
+  ver_flags = data[offset]
+  version: U8 = ver_flags & 0x07
+  flags: U8 = (ver_flags >> 3) & 0x1F
+  size_of_prolog = data[offset + 1]
+  count_of_codes = data[offset + 2]
+  frame_byte = data[offset + 3]
+  frame_register: U8 = frame_byte & 0x0F
+  frame_offset: U8 = (frame_byte >> 4) & 0x0F
+
+  if version == 0 or version > 2
+    return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+  end
+
+  codes_off = offset + 4
+  codes_bytes = count_of_codes.to_usize * 2
+  if codes_off + codes_bytes > data.len
+    return Result[DecodedUnwindInfo, String].err("UnwindInfoOutOfBounds")
+  end
+
+  info = DecodedUnwindInfo.new(version, flags, size_of_prolog, count_of_codes, frame_register, frame_offset)
+
+  slot_idx: Usize = 0
+  while slot_idx < count_of_codes.to_usize
+    slot_off = codes_off + slot_idx * 2
+    code_offset = data[slot_off]
+    op_byte = data[slot_off + 1]
+    op_raw: U8 = op_byte & 0x0F
+    op_info: U8 = (op_byte >> 4) & 0x0F
+
+    if op_raw == uwop_push_nonvol
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 1, op_info, 0, 0, false))
+      slot_idx += 1
+    elsif op_raw == uwop_alloc_large
+      if op_info == 0
+        if slot_idx + 2 > count_of_codes.to_usize
+          return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+        end
+        scaled: U16 = 0
+        match read_u16_le(data, codes_off + (slot_idx + 1) * 2)
+        when .err(e)
+          return Result[DecodedUnwindInfo, String].err(e)
+        when .ok(v)
+          scaled = v
+        end
+        info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 2, 0, scaled.to_u64 * 8, 0, false))
+        slot_idx += 2
+      elsif op_info == 1
+        if slot_idx + 3 > count_of_codes.to_usize
+          return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+        end
+        raw_sz: U32 = 0
+        match read_u32_le(data, codes_off + (slot_idx + 1) * 2)
+        when .err(e)
+          return Result[DecodedUnwindInfo, String].err(e)
+        when .ok(v)
+          raw_sz = v
+        end
+        info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 3, 0, raw_sz.to_u64, 0, false))
+        slot_idx += 3
+      else
+        return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+      end
+    elsif op_raw == uwop_alloc_small
+      sz: U64 = op_info.to_u64 * 8 + 8
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 1, 0, sz, 0, false))
+      slot_idx += 1
+    elsif op_raw == uwop_set_fpreg
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 1, frame_register, 0, 0, false))
+      slot_idx += 1
+    elsif op_raw == uwop_save_nonvol
+      if slot_idx + 2 > count_of_codes.to_usize
+        return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+      end
+      scaled: U16 = 0
+      match read_u16_le(data, codes_off + (slot_idx + 1) * 2)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        scaled = v
+      end
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 2, op_info, 0, scaled.to_u64 * 8, false))
+      slot_idx += 2
+    elsif op_raw == uwop_save_nonvol_far
+      if slot_idx + 3 > count_of_codes.to_usize
+        return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+      end
+      raw_off: U32 = 0
+      match read_u32_le(data, codes_off + (slot_idx + 1) * 2)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        raw_off = v
+      end
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 3, op_info, 0, raw_off.to_u64, false))
+      slot_idx += 3
+    elsif op_raw == uwop_epilog
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 1, 0, 0, 0, false))
+      slot_idx += 1
+    elsif op_raw == uwop_spare_code
+      if slot_idx + 2 > count_of_codes.to_usize
+        return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+      end
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 2, 0, 0, 0, false))
+      slot_idx += 2
+    elsif op_raw == uwop_save_xmm128
+      if slot_idx + 2 > count_of_codes.to_usize
+        return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+      end
+      scaled: U16 = 0
+      match read_u16_le(data, codes_off + (slot_idx + 1) * 2)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        scaled = v
+      end
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 2, op_info, 0, scaled.to_u64 * 16, false))
+      slot_idx += 2
+    elsif op_raw == uwop_save_xmm128_far
+      if slot_idx + 3 > count_of_codes.to_usize
+        return Result[DecodedUnwindInfo, String].err("MalformedUnwindInfo")
+      end
+      raw_off: U32 = 0
+      match read_u32_le(data, codes_off + (slot_idx + 1) * 2)
+      when .err(e)
+        return Result[DecodedUnwindInfo, String].err(e)
+      when .ok(v)
+        raw_off = v
+      end
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 3, op_info, 0, raw_off.to_u64, false))
+      slot_idx += 3
+    elsif op_raw == uwop_push_machframe
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 1, 0, 0, 0, op_info != 0))
+      slot_idx += 1
+    else
+      info.ops.push(DecodedUnwindOp.new(code_offset, op_raw, op_info, 1, 0, 0, 0, false))
+      slot_idx += 1
+    end
+  end
+
+  aligned_slots: Usize = count_of_codes.to_usize
+  if (aligned_slots & 1) != 0
+    aligned_slots += 1
+  end
+  tail_off = codes_off + aligned_slots * 2
+
+  if (flags & unw_flag_chaininfo) != 0
+    if tail_off + 12 > data.len
+      return Result[DecodedUnwindInfo, String].err("UnwindInfoOutOfBounds")
+    end
+    ba: U32 = 0
+    ea: U32 = 0
+    ud: U32 = 0
+    match read_u32_le(data, tail_off)
+    when .err(e)
+      return Result[DecodedUnwindInfo, String].err(e)
+    when .ok(v)
+      ba = v
+    end
+    match read_u32_le(data, tail_off + 4)
+    when .err(e)
+      return Result[DecodedUnwindInfo, String].err(e)
+    when .ok(v)
+      ea = v
+    end
+    match read_u32_le(data, tail_off + 8)
+    when .err(e)
+      return Result[DecodedUnwindInfo, String].err(e)
+    when .ok(v)
+      ud = v
+    end
+    info.chained_function = RuntimeFunction.new(ba, ea, ud)
+  elsif (flags & (unw_flag_ehandler | unw_flag_uhandler)) != 0
+    if tail_off + 4 > data.len
+      return Result[DecodedUnwindInfo, String].err("UnwindInfoOutOfBounds")
+    end
+    match read_u32_le(data, tail_off)
+    when .err(e)
+      return Result[DecodedUnwindInfo, String].err(e)
+    when .ok(v)
+      info.exception_handler_rva = v
+    end
+  end
+
+  Result[DecodedUnwindInfo, String].ok(info)
+end
+
+def unwind_step(ctx: X64Context, image_base: U64, rva: U32, unwind_info: DecodedUnwindInfo, reader: StackReader) -> Result[Bool, String]
+  _ = image_base
+  prolog_offset: U32 = unwind_info.size_of_prolog.to_u32
+  if unwind_info.func_begin_rva != 0 and rva >= unwind_info.func_begin_rva
+    prolog_offset = rva - unwind_info.func_begin_rva
+  end
+
+  establisher_sp = ctx.rsp
+  if unwind_info.frame_register != 0
+    i: Usize = 0
+    while i < unwind_info.ops.len
+      op = unwind_info.ops[i]
+      if op.op_raw == uwop_set_fpreg and prolog_offset >= op.code_offset.to_u32
+        fp_val = ctx.get_gp(unwind_info.frame_register)
+        off_bytes = unwind_info.frame_offset_bytes()
+        if fp_val >= off_bytes
+          establisher_sp = fp_val - off_bytes
+        end
+        break
+      end
+      i += 1
+    end
+  end
+
+  machine_frame_unwound = false
+  i: Usize = 0
+  while i < unwind_info.ops.len
+    op = unwind_info.ops[i]
+    i += 1
+    if prolog_offset < op.code_offset.to_u32
+      next
+    end
+
+    if op.op_raw == uwop_push_nonvol
+      match reader.read_u64(ctx.rsp)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(saved)
+        ctx.set_gp(op.reg, saved)
+        ctx.rsp += 8
+      end
+    elsif op.op_raw == uwop_alloc_large or op.op_raw == uwop_alloc_small
+      ctx.rsp += op.alloc_size
+    elsif op.op_raw == uwop_set_fpreg
+      if unwind_info.frame_register != 0
+        fp_val = ctx.get_gp(unwind_info.frame_register)
+        off_bytes = unwind_info.frame_offset_bytes()
+        ctx.rsp = fp_val - off_bytes
+      end
+    elsif op.op_raw == uwop_save_nonvol or op.op_raw == uwop_save_nonvol_far
+      match reader.read_u64(establisher_sp + op.stack_offset)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(saved)
+        ctx.set_gp(op.reg, saved)
+      end
+    elsif op.op_raw == uwop_save_xmm128 or op.op_raw == uwop_save_xmm128_far
+      match reader.read_xmm128(establisher_sp + op.stack_offset)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(xv)
+        ctx.xmm[op.reg.to_usize] = xv
+      end
+    elsif op.op_raw == uwop_push_machframe
+      base = ctx.rsp
+      if op.has_error_code
+        base += 8
+      end
+      saved_rip: U64 = 0
+      saved_eflags: U64 = 0
+      saved_rsp: U64 = 0
+      match reader.read_u64(base)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        saved_rip = v
+      end
+      match reader.read_u64(base + 16)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        saved_eflags = v
+      end
+      match reader.read_u64(base + 24)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        saved_rsp = v
+      end
+      ctx.rip = saved_rip
+      ctx.eflags = saved_eflags
+      ctx.rsp = saved_rsp
+      machine_frame_unwound = true
+    end
+  end
+
+  if unwind_info.is_chained()
+    return Result[Bool, String].ok(true)
+  end
+
+  if !machine_frame_unwound
+    match reader.read_u64(ctx.rsp)
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(ret_addr)
+      ctx.rip = ret_addr
+      ctx.rsp += 8
+    end
+  end
+
+  Result[Bool, String].ok(ctx.rip != 0)
+end
+
+def unwind_frame_in_image(image: Pe64Image, ctx: X64Context, rva: U32, reader: StackReader) -> Result[Bool, String]
+  initial_rf = image.lookup_runtime_function(rva)
+  if initial_rf == nil
+    match reader.read_u64(ctx.rsp)
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(ret_addr)
+      ctx.rip = ret_addr
+      ctx.rsp += 8
+      return Result[Bool, String].ok(ctx.rip != 0)
+    end
+    return Result[Bool, String].ok(false)
+  end
+
+  current_rf = RuntimeFunction.new(initial_rf.begin_address, initial_rf.end_address, initial_rf.unwind_data)
+  current_rva = rva
+  chain_depth: Usize = 0
+
+  while true
+    if chain_depth >= 16
+      return Result[Bool, String].err("ChainedUnwindCycle")
+    end
+    info_res = image.decode_unwind_info(current_rf)
+    match info_res
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(info)
+      cont = false
+      match unwind_step(ctx, image.image_base, current_rva, info, reader)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(v)
+        cont = v
+      end
+      next_rf = info.chained_function
+      if next_rf != nil
+        current_rf = RuntimeFunction.new(next_rf.begin_address, next_rf.end_address, next_rf.unwind_data)
+        current_rva = next_rf.end_address
+        chain_depth += 1
+        next
+      end
+      return Result[Bool, String].ok(cont)
+    end
+  end
+  Result[Bool, String].ok(false)
+end
+
+@[cfg(arch = "x86_64")]
+def capture_current_context() -> X64Context
+  ctx = X64Context.new()
+  ctx.rsp = asm[U64]("movq %rsp, $0", "=r")
+  ctx.rbp = asm[U64]("movq %rbp, $0", "=r")
+  ctx.rip = asm[U64]("leaq (%rip), $0", "=r")
+  ctx.rbx = asm[U64]("movq %rbx, $0", "=r")
+  ctx.rsi = asm[U64]("movq %rsi, $0", "=r")
+  ctx.rdi = asm[U64]("movq %rdi, $0", "=r")
+  ctx.r12 = asm[U64]("movq %r12, $0", "=r")
+  ctx.r13 = asm[U64]("movq %r13, $0", "=r")
+  ctx.r14 = asm[U64]("movq %r14, $0", "=r")
+  ctx.r15 = asm[U64]("movq %r15, $0", "=r")
+  ctx
+end
+
+@[cfg(arch = "aarch64")]
+def capture_current_context() -> X64Context
+  ctx = X64Context.new()
+  ctx.rsp = asm[U64]("mov $0, sp", "=r")
+  ctx.rbp = asm[U64]("mov $0, x29", "=r")
+  ctx.rip = asm[U64]("mov $0, x30", "=r")
+  ctx
+end
+
+def write_section_header(buf: Array[U8], off: Usize, name: String, vsize: U32, vaddr: U32, raw_size: U32, raw_ptr: U32, chars: U32) -> Void
+  i: Usize = 0
+  while i < 8
+    if i < name.len
+      buf[off + i] = name[i]
+    else
+      buf[off + i] = 0
+    end
+    i += 1
+  end
+  put_u32_at(buf, off + 8, vsize)
+  put_u32_at(buf, off + 12, vaddr)
+  put_u32_at(buf, off + 16, raw_size)
+  put_u32_at(buf, off + 20, raw_ptr)
+  put_u32_at(buf, off + 36, chars)
+end
+
+def build_synthetic_pe64() -> Array[U8]
+  img = Array[U8].new()
+  i: Usize = 0
+  while i < 0x800
+    img.push(0)
+    i += 1
+  end
+
+  put_u16_at(img, 0x00, dos_magic)
+  put_u32_at(img, 0x3C, 0x80)
+
+  pe_off: Usize = 0x80
+  put_u32_at(img, pe_off, pe_signature)
+  coff_off = pe_off + 4
+  put_u16_at(img, coff_off, image_file_machine_amd64)
+  put_u16_at(img, coff_off + 2, 3)
+  put_u16_at(img, coff_off + 16, 240)
+  put_u16_at(img, coff_off + 18, 0x0022)
+
+  opt_off = coff_off + 20
+  put_u16_at(img, opt_off, pe32plus_magic)
+  put_u32_at(img, opt_off + 16, 0x1000)
+  put_u64_at(img, opt_off + 24, 0x0000000140000000)
+  put_u32_at(img, opt_off + 56, 0x4000)
+  put_u32_at(img, opt_off + 108, 16)
+
+  dir3_off = opt_off + 112 + dir_exception * 8
+  put_u32_at(img, dir3_off, 0x2000)
+  put_u32_at(img, dir3_off + 4, 36)
+
+  sec_off = opt_off + 240
+  write_section_header(img, sec_off, ".text", 0x200, 0x1000, 0x200, 0x200, 0x60000020)
+  write_section_header(img, sec_off + 40, ".pdata", 0x200, 0x2000, 0x200, 0x400, 0x40000040)
+  write_section_header(img, sec_off + 80, ".xdata", 0x200, 0x3000, 0x200, 0x600, 0x40000040)
+
+  # .pdata at 0x400
+  put_u32_at(img, 0x400, 0x1000)
+  put_u32_at(img, 0x404, 0x1080)
+  put_u32_at(img, 0x408, 0x3000)
+
+  put_u32_at(img, 0x40C, 0x1100)
+  put_u32_at(img, 0x410, 0x1190)
+  put_u32_at(img, 0x414, 0x3040)
+
+  put_u32_at(img, 0x418, 0x1200)
+  put_u32_at(img, 0x41C, 0x1240)
+  put_u32_at(img, 0x420, 0x3060)
+
+  # .xdata[0] at 0x600 (RVA 0x3000)
+  x0: Usize = 0x600
+  img[x0] = (unw_flag_ehandler << 3) | 1
+  img[x0 + 1] = 0x16
+  img[x0 + 2] = 8
+  img[x0 + 3] = 0x15
+  img[x0 + 4] = 0x16
+  img[x0 + 5] = uwop_save_xmm128 | 0x60
+  put_u16_at(img, x0 + 6, 0)
+  img[x0 + 8] = 0x0F
+  img[x0 + 9] = uwop_save_nonvol | 0xC0
+  put_u16_at(img, x0 + 10, 3)
+  img[x0 + 12] = 0x0A
+  img[x0 + 13] = uwop_set_fpreg
+  img[x0 + 14] = 0x06
+  img[x0 + 15] = uwop_alloc_small | 0x40
+  img[x0 + 16] = 0x02
+  img[x0 + 17] = uwop_push_nonvol | 0x30
+  img[x0 + 18] = 0x01
+  img[x0 + 19] = uwop_push_nonvol | 0x50
+  put_u32_at(img, x0 + 20, 0x10F0)
+
+  # .xdata[1] at 0x640 (RVA 0x3040)
+  x1: Usize = 0x640
+  img[x1] = 1
+  img[x1 + 1] = 0x08
+  img[x1 + 2] = 3
+  img[x1 + 3] = 0
+  img[x1 + 4] = 0x08
+  img[x1 + 5] = uwop_alloc_large
+  put_u16_at(img, x1 + 6, 0x40)
+  img[x1 + 8] = 0x02
+  img[x1 + 9] = uwop_push_nonvol | 0xF0
+
+  # .xdata[2] at 0x660 (RVA 0x3060)
+  x2: Usize = 0x660
+  img[x2] = (unw_flag_chaininfo << 3) | 1
+  img[x2 + 1] = 0x01
+  img[x2 + 2] = 1
+  img[x2 + 3] = 0
+  img[x2 + 4] = 0x01
+  img[x2 + 5] = uwop_push_nonvol | 0x70
+  put_u32_at(img, x2 + 8, 0x1100)
+  put_u32_at(img, x2 + 12, 0x1190)
+  put_u32_at(img, x2 + 16, 0x3040)
+
+  img
+end
+
+def run_self_test() -> Result[Bool, String]
+  host_ctx = capture_current_context()
+  if host_ctx.rsp == 0 or host_ctx.rip == 0
+    return Result[Bool, String].err("ContextCaptureFailed")
+  end
+
+  pe_bytes = build_synthetic_pe64()
+  match parse_pe64(pe_bytes)
+  when .err(e)
+    return Result[Bool, String].err(e)
+  when .ok(pe)
+    if pe.runtime_functions.len != 3
+      return Result[Bool, String].err("SelfTestMismatch")
+    end
+    rf = pe.lookup_runtime_function(0x1020)
+    if rf == nil or rf.begin_address != 0x1000 or rf.end_address != 0x1080
+      return Result[Bool, String].err("SelfTestMismatch")
+    end
+    match pe.decode_unwind_info(rf)
+    when .err(e)
+      return Result[Bool, String].err(e)
+    when .ok(info)
+      eh = info.exception_handler_rva
+      if info.ops.len != 6 or eh == nil or eh != 0x10F0
+        return Result[Bool, String].err("SelfTestMismatch")
+      end
+
+      stack_base: U64 = 0x7FFF0000
+      stack_mem = Array[U8].new()
+      k: Usize = 0
+      while k < 0x80
+        stack_mem.push(0)
+        k += 1
+      end
+      put_u64_at(stack_mem, 0x00, 0x1122334455667788)
+      put_u64_at(stack_mem, 0x08, 0x99AABBCCDDEEFF00)
+      put_u64_at(stack_mem, 0x18, 0xCAFEBABE12345678)
+      put_u64_at(stack_mem, 0x28, 0xDEADBEEF00000001)
+      put_u64_at(stack_mem, 0x30, 0x7FFF0100)
+      put_u64_at(stack_mem, 0x38, 0x0000000140005555)
+
+      reader = StackReader.new(stack_base, stack_mem)
+      ctx = X64Context.new()
+      ctx.rsp = stack_base - 0x20
+      ctx.rbp = stack_base + 0x10
+      ctx.rip = pe.image_base + 0x1020
+      ctx.rbx = 0x1111
+      ctx.r12 = 0x2222
+
+      match unwind_step(ctx, pe.image_base, 0x1020, info, reader)
+      when .err(e)
+        return Result[Bool, String].err(e)
+      when .ok(has_caller)
+        if !has_caller
+          return Result[Bool, String].err("SelfTestMismatch")
+        end
+        if ctx.rip != 0x0000000140005555 or ctx.rsp != stack_base + 0x40 or ctx.rbp != 0x7FFF0100 or ctx.rbx != 0xDEADBEEF00000001 or ctx.r12 != 0xCAFEBABE12345678
+          return Result[Bool, String].err("SelfTestMismatch")
+        end
+        if ctx.xmm[6].lo != 0x1122334455667788 or ctx.xmm[6].hi != 0x99AABBCCDDEEFF00
+          return Result[Bool, String].err("SelfTestMismatch")
+        end
+        return Result[Bool, String].ok(true)
+      end
+    end
+  end
+  Result[Bool, String].err("SelfTestMismatch")
+end
+
+def parse_hex_rva(text: String) -> Result[U32, String]
+  s = text
+  if s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')
+    s = s.slice(2, s.len).to_string
+  end
+  if s.len == 0
+    return Result[U32, String].err("InvalidHexRva")
+  end
+  val: U64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    d: U64 = 0
+    if c >= '0' and c <= '9'
+      d = (c - '0').to_u64
+    elsif c >= 'a' and c <= 'f'
+      d = (c - 'a').to_u64 + 10
+    elsif c >= 'A' and c <= 'F'
+      d = (c - 'A').to_u64 + 10
+    else
+      return Result[U32, String].err("InvalidHexRva")
+    end
+    val = val * 16 + d
+    if val > 0xFFFFFFFF
+      return Result[U32, String].err("InvalidHexRva")
+    end
+    i += 1
+  end
+  Result[U32, String].ok(val.to_u32)
+end
+
+def yes_no(b: Bool) -> String
+  if b
+    return "yes"
+  end
+  "no"
+end
+
+def append_unwind_details(out: Array[U8], rf: RuntimeFunction, info: DecodedUnwindInfo) -> Void
+  push_str(out, "  RUNTIME_FUNCTION [0x#{hex_lower_u32(rf.begin_address, 8)}..0x#{hex_lower_u32(rf.end_address, 8)}) unwind_rva=0x#{hex_lower_u32(rf.unwind_data, 8)}\n")
+  push_str(out, "    version=#{info.version} flags=0x#{hex_lower_u8(info.flags, 2)} (EHANDLER=#{yes_no(info.has_exception_handler())} UHANDLER=#{yes_no(info.has_unwind_handler())} CHAININFO=#{yes_no(info.is_chained())}) prolog=0x#{hex_lower_u8(info.size_of_prolog, 2)} codes=#{info.count_of_codes}\n")
+
+  if info.frame_register != 0
+    push_str(out, "    frame_register=#{gp_reg_name(info.frame_register)} frame_offset=0x#{hex_lower_u64(info.frame_offset_bytes(), 1)}\n")
+  end
+  hrva = info.exception_handler_rva
+  if hrva != nil
+    push_str(out, "    exception_handler_rva=0x#{hex_lower_u32(hrva, 8)}\n")
+  end
+  cf = info.chained_function
+  if cf != nil
+    push_str(out, "    chained_function=[0x#{hex_lower_u32(cf.begin_address, 8)}..0x#{hex_lower_u32(cf.end_address, 8)}) unwind_rva=0x#{hex_lower_u32(cf.unwind_data, 8)}\n")
+  end
+
+  i: Usize = 0
+  while i < info.ops.len
+    push_str(out, "    ")
+    push_str(out, format_unwind_op(info.ops[i]))
+    out.push('\n')
+    i += 1
+  end
+end
+
+def format_pdata_dump(pe: Pe64Image, max_samples: Usize) -> String
+  out = Array[U8].new()
+  push_str(out, "PE64 Exception Directory (.pdata)\n")
+  push_str(out, "  image_base:         0x#{hex_lower_u64(pe.image_base, 16)}\n")
+  push_str(out, "  entry_point_rva:    0x#{hex_lower_u32(pe.entry_point_rva, 8)}\n")
+  push_str(out, "  exception_dir_rva:  0x#{hex_lower_u32(pe.exception_dir_rva, 8)} (size=#{pe.exception_dir_size} bytes)\n")
+  push_str(out, "  runtime_functions:  #{pe.runtime_functions.len}\n")
+
+  sample_count = pe.runtime_functions.len
+  if max_samples < sample_count
+    sample_count = max_samples
+  end
+  i: Usize = 0
+  while i < sample_count
+    rf = pe.runtime_functions[i]
+    match pe.decode_unwind_info(rf)
+    when .err(_)
+      push_str(out, "  RUNTIME_FUNCTION [0x#{hex_lower_u32(rf.begin_address, 8)}..0x#{hex_lower_u32(rf.end_address, 8)}) unwind_rva=0x#{hex_lower_u32(rf.unwind_data, 8)} (unreadable .xdata)\n")
+    when .ok(info)
+      append_unwind_details(out, rf, info)
+    end
+    i += 1
+  end
+  if pe.runtime_functions.len > sample_count
+    rem = pe.runtime_functions.len - sample_count
+    push_str(out, "  ... (#{rem} additional RUNTIME_FUNCTION entries omitted)\n")
+  end
+  out.as_slice.to_string
+end
+
+def format_lookup_dump(pe: Pe64Image, rva: U32) -> Result[String, String]
+  out = Array[U8].new()
+  rf = pe.lookup_runtime_function(rva)
+  if rf == nil
+    push_str(out, "RVA 0x#{hex_lower_u32(rva, 8)}: no enclosing RUNTIME_FUNCTION (leaf function or outside .pdata)\n")
+    return Result[String, String].ok(out.as_slice.to_string)
+  end
+  match pe.decode_unwind_info(rf)
+  when .err(e)
+    return Result[String, String].err(e)
+  when .ok(info)
+    push_str(out, "Lookup RVA 0x#{hex_lower_u32(rva, 8)} (offset +0x#{hex_lower_u32(rva - rf.begin_address, 1)} into function):\n")
+    append_unwind_details(out, rf, info)
+    return Result[String, String].ok(out.as_slice.to_string)
+  end
+  Result[String, String].err("MalformedUnwindInfo")
+end
+
+def emit_gdb_init() -> String
+  out = Array[U8].new()
+  push_str(out, "# Vodka GDB Initialization Script (generated by vodka-dbg)\n")
+  push_str(out, "# Usage: gdb -x vodka.gdb --args vodka64 <app.exe>\n\n")
+  push_str(out, "set pagination off\nset confirm off\nset print asm-demangle on\n\n")
+  push_str(out, "# Pass through signals used by the Vodka runtime and Win32 SEH dispatch.\n")
+  push_str(out, "handle SIGUSR1 nostop noprint pass\n")
+  push_str(out, "handle SIGSEGV nostop noprint pass\n")
+  push_str(out, "handle SIGBUS  nostop noprint pass\n")
+  push_str(out, "handle SIGALRM nostop noprint pass\n\n")
+  push_str(out, "python\nimport gdb\nimport os\nimport re\nimport subprocess\nfrom gdb.unwinder import Unwinder\n\n")
+  push_str(out, "VODKA_CORE_LIBS = (\n    \"libvodka_ntdll.so\",\n    \"libvodkawayland.so\",\n    \"libvodka_audio.so\",\n)\n\n")
+  push_str(out, "def _read_proc_maps(pid):\n")
+  push_str(out, "    modules = {}\n")
+  push_str(out, "    maps_path = f\"/proc/{pid}/maps\"\n")
+  push_str(out, "    if not os.path.exists(maps_path):\n        return modules\n")
+  push_str(out, "    with open(maps_path, \"r\", encoding=\"utf-8\", errors=\"replace\") as f:\n")
+  push_str(out, "        for line in f:\n")
+  push_str(out, "            parts = re.split(r\"\\s+\", line.strip(), maxsplit=5)\n")
+  push_str(out, "            if len(parts) < 6:\n                continue\n")
+  push_str(out, "            addr_range, perms, _off, _dev, inode, path = parts\n")
+  push_str(out, "            if inode == \"0\" or not path.startswith(\"/\"):\n                continue\n")
+  push_str(out, "            start_s, end_s = addr_range.split(\"-\", 1)\n")
+  push_str(out, "            start = int(start_s, 16)\n            end = int(end_s, 16)\n")
+  push_str(out, "            if path not in modules:\n                modules[path] = [start, end]\n")
+  push_str(out, "            else:\n                if start < modules[path][0]:\n                    modules[path][0] = start\n")
+  push_str(out, "                if end > modules[path][1]:\n                    modules[path][1] = end\n")
+  push_str(out, "    return modules\n\n")
+  push_str(out, "class VodkaLoadSymbols(gdb.Command):\n")
+  push_str(out, "    \"\"\"Load debug symbols for Vodka runtime libraries and mapped PE modules.\"\"\"\n\n")
+  push_str(out, "    def __init__(self):\n        super().__init__(\"vodka-load-symbols\", gdb.COMMAND_FILES)\n")
+  push_str(out, "        self._loaded = {}\n        gdb.execute(\"alias -a vls = vodka-load-symbols\", to_string=True)\n\n")
+  push_str(out, "    def invoke(self, arg, from_tty):\n        inf = gdb.selected_inferior()\n")
+  push_str(out, "        if inf is None or inf.pid == 0:\n            print(\"vodka-dbg: no active inferior process\")\n            return\n")
+  push_str(out, "        pid = inf.pid\n        pattern = arg.strip()\n        loaded = self._loaded.setdefault(pid, {})\n        modules = _read_proc_maps(pid)\n\n")
+  push_str(out, "        for path, (base, _end) in sorted(modules.items()):\n")
+  push_str(out, "            base_name = os.path.basename(path)\n")
+  push_str(out, "            is_core = base_name in VODKA_CORE_LIBS\n")
+  push_str(out, "            is_pe = base_name.lower().endswith((\".exe\", \".dll\", \".drv\", \".sys\"))\n")
+  push_str(out, "            if pattern:\n                if re.search(pattern, path) is None:\n                    continue\n")
+  push_str(out, "            elif not (is_core or is_pe):\n                continue\n")
+  push_str(out, "            if loaded.get(path) == base:\n                continue\n")
+  push_str(out, "            try:\n                gdb.execute(f'add-symbol-file \"{path}\" -o 0x{base:x}', from_tty=False, to_string=True)\n")
+  push_str(out, "                loaded[path] = base\n                print(f\"vodka-dbg: loaded symbols {base_name} @ 0x{base:x}\")\n")
+  push_str(out, "            except gdb.error:\n                pass\n\n")
+  push_str(out, "class VodkaPeMaps(gdb.Command):\n")
+  push_str(out, "    \"\"\"List mapped PE64 modules (.exe/.dll) and core Vodka shared libraries.\"\"\"\n\n")
+  push_str(out, "    def __init__(self):\n        super().__init__(\"vodka-pe-maps\", gdb.COMMAND_STATUS)\n")
+  push_str(out, "        gdb.execute(\"alias -a vpm = vodka-pe-maps\", to_string=True)\n\n")
+  push_str(out, "    def invoke(self, arg, from_tty):\n        inf = gdb.selected_inferior()\n")
+  push_str(out, "        if inf is None or inf.pid == 0:\n            print(\"vodka-dbg: no active inferior process\")\n            return\n")
+  push_str(out, "        modules = _read_proc_maps(inf.pid)\n")
+  push_str(out, "        for path, (base, end) in sorted(modules.items(), key=lambda kv: kv[1][0]):\n")
+  push_str(out, "            name = os.path.basename(path)\n            lower = name.lower()\n")
+  push_str(out, "            if name in VODKA_CORE_LIBS or lower.endswith((\".exe\", \".dll\", \".drv\", \".sys\")):\n")
+  push_str(out, "                print(f\"0x{base:016x}-0x{end:016x}  {path}\")\n\n")
+  push_str(out, "class VodkaPdataLookup(gdb.Command):\n")
+  push_str(out, "    \"\"\"Invoke vodka-dbg to inspect PE64 .pdata/.xdata unwind info for an address.\"\"\"\n\n")
+  push_str(out, "    def __init__(self):\n        super().__init__(\"vodka-pdata\", gdb.COMMAND_STACK)\n\n")
+  push_str(out, "    def invoke(self, arg, from_tty):\n        inf = gdb.selected_inferior()\n")
+  push_str(out, "        if inf is None or inf.pid == 0:\n            print(\"vodka-dbg: no active inferior process\")\n            return\n")
+  push_str(out, "        addr = int(gdb.parse_and_eval(arg.strip() or \"$rip\"))\n")
+  push_str(out, "        modules = _read_proc_maps(inf.pid)\n")
+  push_str(out, "        for path, (base, end) in modules.items():\n")
+  push_str(out, "            if base <= addr < end and path.lower().endswith((\".exe\", \".dll\", \".drv\", \".sys\")):\n")
+  push_str(out, "                rva = addr - base\n")
+  push_str(out, "                out = subprocess.check_output(\n                    [\"vodka-dbg\", \"lookup\", path, f\"0x{rva:x}\"],\n                    stderr=subprocess.STDOUT,\n                ).decode(\"utf-8\", errors=\"replace\")\n")
+  push_str(out, "                print(out, end=\"\")\n                return\n")
+  push_str(out, "        print(f\"vodka-dbg: address 0x{addr:x} is not inside a mapped PE module\")\n\n")
+  push_str(out, "class _VodkaFrameId:\n    def __init__(self, sp, pc):\n        self.sp = sp\n        self.pc = pc\n\n")
+  push_str(out, "class VodkaPeUnwinder(Unwinder):\n")
+  push_str(out, "    \"\"\"PE64 .pdata/.xdata & Vodka syscall boundary frame unwinder.\"\"\"\n\n")
+  push_str(out, "    def __init__(self):\n        super().__init__(\"VodkaPeUnwinder\")\n")
+  push_str(out, "        self._syscall_re = re.compile(r\"(__vodka_syscall|__vodka_unix_call|KiUserCallbackDispatcher)\")\n\n")
+  push_str(out, "    def __call__(self, pending_frame):\n")
+  push_str(out, "        arch = pending_frame.architecture().name()\n")
+  push_str(out, "        if \"x86-64\" not in arch and \"i386:x86-64\" not in arch:\n            return None\n")
+  push_str(out, "        pc = int(pending_frame.read_register(\"rip\"))\n")
+  push_str(out, "        sp = int(pending_frame.read_register(\"rsp\"))\n")
+  push_str(out, "        pc_sym = str(pending_frame.read_register(\"rip\"))\n")
+  push_str(out, "        if self._syscall_re.search(pc_sym) is not None:\n")
+  push_str(out, "            rbp = int(pending_frame.read_register(\"rbp\"))\n")
+  push_str(out, "            frame_id = _VodkaFrameId(sp, pc)\n")
+  push_str(out, "            ui = pending_frame.create_unwind_info(frame_id)\n")
+  push_str(out, "            void_pp = gdb.lookup_type(\"void\").pointer().pointer()\n")
+  push_str(out, "            saved_rbp = gdb.Value(rbp).cast(void_pp).dereference()\n")
+  push_str(out, "            saved_rip = gdb.Value(rbp + 8).cast(void_pp).dereference()\n")
+  push_str(out, "            ui.add_saved_register(\"rbp\", saved_rbp)\n")
+  push_str(out, "            ui.add_saved_register(\"rip\", saved_rip)\n")
+  push_str(out, "            ui.add_saved_register(\"rsp\", gdb.Value(rbp + 16).cast(gdb.lookup_type(\"void\").pointer()))\n")
+  push_str(out, "            return ui\n")
+  push_str(out, "        return None\n\n")
+  push_str(out, "VodkaLoadSymbols()\nVodkaPeMaps()\nVodkaPdataLookup()\n")
+  push_str(out, "gdb.unwinder.register_unwinder(None, VodkaPeUnwinder(), replace=True)\n")
+  push_str(out, "print(\"vodka-dbg: GDB runtime helpers loaded (commands: vodka-load-symbols, vodka-pe-maps, vodka-pdata)\")\nend\n")
+  out.as_slice.to_string
+end
+
+def emit_lldb_init() -> String
+  out = Array[U8].new()
+  push_str(out, "# Vodka LLDB Initialization Script (generated by vodka-dbg)\n")
+  push_str(out, "# Usage: lldb -s vodka.lldb -- vodka64 <app.exe>\n\n")
+  push_str(out, "settings set target.x86-disassembly-flavor intel\nsettings set auto-confirm true\n\n")
+  push_str(out, "# Pass through runtime and Win32 SEH signals without stopping the debugger.\n")
+  push_str(out, "process handle -p true -s false -n false SIGUSR1\n")
+  push_str(out, "process handle -p true -s false -n false SIGSEGV\n")
+  push_str(out, "process handle -p true -s false -n false SIGBUS\n")
+  push_str(out, "process handle -p true -s false -n false SIGALRM\n\n")
+  push_str(out, "script\nimport lldb\nimport os\nimport re\nimport subprocess\n\n")
+  push_str(out, "VODKA_CORE_LIBS = (\n    \"libvodka_ntdll.so\",\n    \"libvodkawayland.so\",\n    \"libvodka_audio.so\",\n)\n\n")
+  push_str(out, "def _vodka_proc_maps(pid):\n    modules = {}\n    maps_path = f\"/proc/{pid}/maps\"\n")
+  push_str(out, "    if not os.path.exists(maps_path):\n        return modules\n")
+  push_str(out, "    with open(maps_path, \"r\", encoding=\"utf-8\", errors=\"replace\") as f:\n")
+  push_str(out, "        for line in f:\n            parts = re.split(r\"\\s+\", line.strip(), maxsplit=5)\n")
+  push_str(out, "            if len(parts) < 6:\n                continue\n")
+  push_str(out, "            addr_range, _perms, _off, _dev, inode, path = parts\n")
+  push_str(out, "            if inode == \"0\" or not path.startswith(\"/\"):\n                continue\n")
+  push_str(out, "            s_hex, e_hex = addr_range.split(\"-\", 1)\n")
+  push_str(out, "            start, end = int(s_hex, 16), int(e_hex, 16)\n")
+  push_str(out, "            if path not in modules:\n                modules[path] = [start, end]\n")
+  push_str(out, "            else:\n                modules[path][0] = min(modules[path][0], start)\n                modules[path][1] = max(modules[path][1], end)\n")
+  push_str(out, "    return modules\n\n")
+  push_str(out, "def vodka_load_symbols(debugger, command, result, internal_dict):\n")
+  push_str(out, "    target = debugger.GetSelectedTarget()\n    process = target.GetProcess() if target else None\n")
+  push_str(out, "    if not process or not process.IsValid():\n        result.PutCString(\"vodka-dbg: no active LLDB process\")\n        return\n")
+  push_str(out, "    pattern = command.strip()\n    modules = _vodka_proc_maps(process.GetProcessID())\n")
+  push_str(out, "    for path, (base, _end) in sorted(modules.items()):\n")
+  push_str(out, "        name = os.path.basename(path)\n        is_core = name in VODKA_CORE_LIBS\n")
+  push_str(out, "        is_pe = name.lower().endswith((\".exe\", \".dll\", \".drv\", \".sys\"))\n")
+  push_str(out, "        if pattern:\n            if re.search(pattern, path) is None:\n                continue\n")
+  push_str(out, "        elif not (is_core or is_pe):\n            continue\n")
+  push_str(out, "        mod = target.AddModule(path, target.GetTriple(), None)\n")
+  push_str(out, "        if mod and mod.IsValid():\n            target.SetModuleLoadAddress(mod, base)\n            result.PutCString(f\"vodka-dbg: mapped {name} @ 0x{base:x}\")\n\n")
+  push_str(out, "def vodka_pe_maps(debugger, command, result, internal_dict):\n")
+  push_str(out, "    target = debugger.GetSelectedTarget()\n    process = target.GetProcess() if target else None\n")
+  push_str(out, "    if not process or not process.IsValid():\n        result.PutCString(\"vodka-dbg: no active LLDB process\")\n        return\n")
+  push_str(out, "    modules = _vodka_proc_maps(process.GetProcessID())\n")
+  push_str(out, "    for path, (base, end) in sorted(modules.items(), key=lambda kv: kv[1][0]):\n")
+  push_str(out, "        name = os.path.basename(path)\n")
+  push_str(out, "        if name in VODKA_CORE_LIBS or name.lower().endswith((\".exe\", \".dll\", \".drv\", \".sys\")):\n")
+  push_str(out, "            result.PutCString(f\"0x{base:016x}-0x{end:016x}  {path}\")\n\n")
+  push_str(out, "def vodka_pdata(debugger, command, result, internal_dict):\n")
+  push_str(out, "    target = debugger.GetSelectedTarget()\n    process = target.GetProcess() if target else None\n")
+  push_str(out, "    if not process or not process.IsValid():\n        result.PutCString(\"vodka-dbg: no active LLDB process\")\n        return\n")
+  push_str(out, "    thread = process.GetSelectedThread()\n    frame = thread.GetSelectedFrame() if thread else None\n")
+  push_str(out, "    arg = command.strip()\n    addr = int(arg, 0) if arg else (frame.GetPC() if frame else 0)\n")
+  push_str(out, "    modules = _vodka_proc_maps(process.GetProcessID())\n")
+  push_str(out, "    for path, (base, end) in modules.items():\n")
+  push_str(out, "        if base <= addr < end and path.lower().endswith((\".exe\", \".dll\", \".drv\", \".sys\")):\n")
+  push_str(out, "            rva = addr - base\n")
+  push_str(out, "            out = subprocess.check_output(\n                [\"vodka-dbg\", \"lookup\", path, f\"0x{rva:x}\"],\n                stderr=subprocess.STDOUT,\n            ).decode(\"utf-8\", errors=\"replace\")\n")
+  push_str(out, "            result.PutCString(out)\n            return\n")
+  push_str(out, "    result.PutCString(f\"vodka-dbg: address 0x{addr:x} is not inside a mapped PE module\")\n\n")
+  push_str(out, "lldb.debugger.HandleCommand(\"command script add -f vodka_load_symbols vodka-load-symbols\")\n")
+  push_str(out, "lldb.debugger.HandleCommand(\"command script add -f vodka_pe_maps vodka-pe-maps\")\n")
+  push_str(out, "lldb.debugger.HandleCommand(\"command script add -f vodka_pdata vodka-pdata\")\n")
+  push_str(out, "print(\"vodka-dbg: LLDB runtime helpers loaded (commands: vodka-load-symbols, vodka-pe-maps, vodka-pdata)\")\nquit\n")
+  out.as_slice.to_string
+end
+
+def parse_optional_output_flag(args: Array[String], start_idx: Usize) -> Result[String?, String]
+  out_path: String? = nil
+  idx = start_idx
+  while idx < args.len
+    arg = args[idx]
+    if arg == "-o" or arg == "--output"
+      idx += 1
+      if idx >= args.len
+        return Result[String?, String].err("MissingOutputPath")
+      end
+      out_path = args[idx]
+    else
+      return Result[String?, String].err("UnknownOption")
+    end
+    idx += 1
+  end
+  Result[String?, String].ok(out_path)
+end

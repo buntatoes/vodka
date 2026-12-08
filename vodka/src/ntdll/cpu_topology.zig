@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const cpu_h = @import("cpu_topology_core_h");
 
 pub const MAX_CPUS: usize = 64;
 pub const MAX_CORES: usize = 64;
@@ -109,20 +110,13 @@ pub const CpuIdFeatures = struct {
 };
 
 pub fn parseCpuIdSignature(eax: u32) struct { level: u16, revision: u16, family: u16, model: u16, stepping: u8 } {
-    const stepping: u8 = @intCast(eax & 0xF);
-    const base_model: u16 = @intCast((eax >> 4) & 0xF);
-    const base_family: u16 = @intCast((eax >> 8) & 0xF);
-    const ext_model: u16 = @intCast((eax >> 16) & 0xF);
-    const ext_family: u16 = @intCast((eax >> 20) & 0xFF);
-    const family: u16 = if (base_family == 0xF) base_family + ext_family else base_family;
-    const model: u16 = if (base_family == 6 or base_family == 0xF) (ext_model << 4) | base_model else base_model;
-    const level: u16 = if (family != 0) family else 6;
+    const s = cpu_h.cpu_topology_core_h__cpu_parse_signature(eax);
     return .{
-        .level = level,
-        .revision = (model << 8) | @as(u16, stepping),
-        .family = level,
-        .model = model,
-        .stepping = stepping,
+        .level = s.level,
+        .revision = s.revision,
+        .family = s.family,
+        .model = s.model,
+        .stepping = s.stepping,
     };
 }
 
@@ -222,104 +216,91 @@ pub fn probeHostCpuInfo() CpuIdFeatures {
 }
 
 pub fn evalProcessorFeature(cpu: CpuIdFeatures, feature: u32) i32 {
-    return switch (feature) {
-        6 => if ((cpu.leaf1_edx & (1 << 25)) != 0) 1 else 0, // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
-        8 => if ((cpu.leaf1_edx & (1 << 4)) != 0) 1 else 0, // PF_RDTSC_INSTRUCTION_AVAILABLE
-        10 => if ((cpu.leaf1_edx & (1 << 26)) != 0) 1 else 0, // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
-        12 => 1, // PF_NX_ENABLED
-        13 => if ((cpu.leaf1_ecx & (1 << 0)) != 0) 1 else 0, // PF_SSE3_INSTRUCTIONS_AVAILABLE
-        14 => if ((cpu.leaf1_ecx & (1 << 13)) != 0) 1 else 0, // PF_COMPARE_EXCHANGE128
-        17 => if (cpu.hasOsXSave()) 1 else 0, // PF_XSAVE_ENABLED
-        23 => 1, // PF_FASTFAIL_AVAILABLE
-        32 => if ((cpu.ext1_edx & (1 << 27)) != 0) 1 else 0, // PF_RDTSCP_INSTRUCTION_AVAILABLE
-        36 => if ((cpu.leaf1_ecx & (1 << 9)) != 0) 1 else 0, // PF_SSSE3_INSTRUCTIONS_AVAILABLE
-        37 => if ((cpu.leaf1_ecx & (1 << 19)) != 0) 1 else 0, // PF_SSE4_1_INSTRUCTIONS_AVAILABLE
-        38 => if ((cpu.leaf1_ecx & (1 << 20)) != 0) 1 else 0, // PF_SSE4_2_INSTRUCTIONS_AVAILABLE
-        39 => if ((cpu.leaf1_ecx & (1 << 28)) != 0 and cpu.hasAvxOsState()) 1 else 0, // PF_AVX_INSTRUCTIONS_AVAILABLE
-        40 => if ((cpu.leaf7_ebx & (1 << 5)) != 0 and cpu.hasAvxOsState()) 1 else 0, // PF_AVX2_INSTRUCTIONS_AVAILABLE
-        41 => if ((cpu.leaf7_ebx & (1 << 16)) != 0 and cpu.hasAvx512OsState()) 1 else 0, // PF_AVX512F_INSTRUCTIONS_AVAILABLE
-        else => 0,
-    };
+    return cpu_h.cpu_topology_core_h__cpu_eval_feature(
+        cpu.leaf1_ecx,
+        cpu.leaf1_edx,
+        cpu.leaf7_ebx,
+        cpu.ext1_edx,
+        cpu.xcr0,
+        feature,
+    );
 }
 
 pub fn getEnabledXStateFeatures(cpu: CpuIdFeatures) u64 {
-    if (cpu.hasOsXSave() and cpu.xcr0 != 0) {
-        var mask: u64 = cpu.xcr0 & (XSTATE_MASK_LEGACY_FLOATING_POINT | XSTATE_MASK_LEGACY_SSE);
-        if (cpu.hasAvxOsState() and (cpu.leaf1_ecx & (1 << 28)) != 0) {
-            mask |= XSTATE_MASK_AVX;
-        }
-        if (cpu.hasAvx512OsState() and (cpu.leaf7_ebx & (1 << 16)) != 0) {
-            mask |= XSTATE_MASK_AVX512;
-        }
-        return mask;
-    }
-    var base_mask: u64 = 0;
-    if ((cpu.leaf1_edx & (1 << 0)) != 0) base_mask |= XSTATE_MASK_LEGACY_FLOATING_POINT;
-    if ((cpu.leaf1_edx & (1 << 25)) != 0) base_mask |= XSTATE_MASK_LEGACY_SSE;
-    return base_mask;
+    return cpu_h.cpu_topology_core_h__cpu_enabled_xstate(
+        cpu.leaf1_ecx,
+        cpu.leaf1_edx,
+        cpu.leaf7_ebx,
+        cpu.xcr0,
+    );
 }
 
 // ============================================================================
 // Linux Sysfs CPU Topology Representation & Parser
 // ============================================================================
 
-pub const LogicalCpu = struct {
-    id: u8 = 0,
+pub const LogicalCpu = extern struct {
+    thread_siblings_mask: u64 = 0,
     core_id: u16 = 0,
     package_id: u16 = 0,
-    numa_node: u8 = 0,
     cluster_id: u16 = 0,
-    thread_siblings_mask: u64 = 0,
+    id: u8 = 0,
+    numa_node: u8 = 0,
     efficiency_class: u8 = 0,
     scheduling_class: u8 = 128,
     llc_index: u8 = 0,
     core_index: u8 = 0,
     online: bool = false,
+    _pad0: u8 = 0,
+    _pad1: u16 = 0,
 };
 
-pub const CoreEntry = struct {
+pub const CoreEntry = extern struct {
     mask: u64 = 0,
+    package_id: u16 = 0,
     flags: u8 = 0,
     efficiency_class: u8 = 0,
-    package_id: u16 = 0,
+    _pad0: u32 = 0,
 };
 
-pub const CacheEntry = struct {
-    level: u8 = 1,
-    cache_type: u32 = CACHE_DATA,
-    associativity: u8 = 8,
-    line_size: u16 = 64,
-    size_bytes: u32 = 32768,
+pub const CacheEntry = extern struct {
     shared_mask: u64 = 0,
+    cache_type: u32 = CACHE_DATA,
+    size_bytes: u32 = 32768,
+    line_size: u16 = 64,
+    level: u8 = 1,
+    associativity: u8 = 8,
+    _pad0: u32 = 0,
 };
 
-pub const PackageEntry = struct {
+pub const PackageEntry = extern struct {
+    mask: u64 = 0,
     package_id: u16 = 0,
-    mask: u64 = 0,
+    _pad0: u16 = 0,
+    _pad1: u32 = 0,
 };
 
-pub const NumaNodeEntry = struct {
+pub const NumaNodeEntry = extern struct {
+    mask: u64 = 0,
     node_id: u32 = 0,
-    mask: u64 = 0,
+    _pad0: u32 = 0,
 };
 
-pub const Topology = struct {
+pub const Topology = extern struct {
     cpus: [MAX_CPUS]LogicalCpu = @splat(.{}),
-    logical_count: u32 = 0,
-    all_online_mask: u64 = 0,
-    is_hybrid: bool = false,
-
     cores: [MAX_CORES]CoreEntry = @splat(.{}),
-    core_count: u32 = 0,
-
     caches: [MAX_CACHES]CacheEntry = @splat(.{}),
-    cache_count: u32 = 0,
-
     packages: [MAX_PACKAGES]PackageEntry = @splat(.{}),
-    package_count: u32 = 0,
-
     numa_nodes: [MAX_NUMA_NODES]NumaNodeEntry = @splat(.{}),
+    all_online_mask: u64 = 0,
+    logical_count: u32 = 0,
+    core_count: u32 = 0,
+    cache_count: u32 = 0,
+    package_count: u32 = 0,
     numa_count: u32 = 0,
+    is_hybrid: bool = false,
+    _pad0: u8 = 0,
+    _pad1: u16 = 0,
 
     pub fn logicalSlice(self: *const Topology) []const LogicalCpu {
         return self.cpus[0..self.logical_count];
@@ -342,59 +323,28 @@ pub const Topology = struct {
     }
 };
 
+comptime {
+    std.debug.assert(@sizeOf(LogicalCpu) == @sizeOf(cpu_h.HLogicalCpu));
+    std.debug.assert(@sizeOf(CoreEntry) == @sizeOf(cpu_h.HCoreEntry));
+    std.debug.assert(@sizeOf(CacheEntry) == @sizeOf(cpu_h.HCacheEntry));
+    std.debug.assert(@sizeOf(PackageEntry) == @sizeOf(cpu_h.HPackageEntry));
+    std.debug.assert(@sizeOf(NumaNodeEntry) == @sizeOf(cpu_h.HNumaNodeEntry));
+    std.debug.assert(@sizeOf(Topology) == @sizeOf(cpu_h.HTopology));
+}
+
 pub fn parseCpuList(text: []const u8) u64 {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return 0;
-    var mask: u64 = 0;
-    var it = std.mem.splitScalar(u8, trimmed, ',');
-    while (it.next()) |part_raw| {
-        const part = std.mem.trim(u8, part_raw, " \t");
-        if (part.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, part, '-')) |dash| {
-            const start = std.fmt.parseInt(u32, part[0..dash], 10) catch continue;
-            const end = std.fmt.parseInt(u32, part[dash + 1 ..], 10) catch continue;
-            if (start > end) continue;
-            var cpu = start;
-            while (cpu <= end and cpu < MAX_CPUS) : (cpu += 1) {
-                mask |= @as(u64, 1) << @intCast(cpu);
-            }
-        } else {
-            const cpu = std.fmt.parseInt(u32, part, 10) catch continue;
-            if (cpu < MAX_CPUS) {
-                mask |= @as(u64, 1) << @intCast(cpu);
-            }
-        }
-    }
-    return mask;
+    if (text.len == 0) return 0;
+    return cpu_h.cpu_topology_core_h__cpu_parse_list(@constCast(text.ptr), text.len);
 }
 
 pub fn parseCacheSize(text: []const u8) u32 {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return 0;
-    const last = trimmed[trimmed.len - 1];
-    var mult: u64 = 1;
-    var num_str = trimmed;
-    if (last == 'K' or last == 'k') {
-        mult = 1024;
-        num_str = trimmed[0 .. trimmed.len - 1];
-    } else if (last == 'M' or last == 'm') {
-        mult = 1024 * 1024;
-        num_str = trimmed[0 .. trimmed.len - 1];
-    } else if (last == 'G' or last == 'g') {
-        mult = 1024 * 1024 * 1024;
-        num_str = trimmed[0 .. trimmed.len - 1];
-    }
-    const val = std.fmt.parseInt(u64, num_str, 10) catch return 0;
-    return @intCast(@min(val *| mult, std.math.maxInt(u32)));
+    if (text.len == 0) return 0;
+    return cpu_h.cpu_topology_core_h__cpu_parse_cache_size(@constCast(text.ptr), text.len);
 }
 
 pub fn parseCacheType(text: []const u8) u32 {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(trimmed, "Unified")) return CACHE_UNIFIED;
-    if (std.ascii.eqlIgnoreCase(trimmed, "Instruction")) return CACHE_INSTRUCTION;
-    if (std.ascii.eqlIgnoreCase(trimmed, "Data")) return CACHE_DATA;
-    if (std.ascii.eqlIgnoreCase(trimmed, "Trace")) return CACHE_TRACE;
-    return CACHE_UNIFIED;
+    if (text.len == 0) return CACHE_UNIFIED;
+    return cpu_h.cpu_topology_core_h__cpu_parse_cache_type(@constCast(text.ptr), text.len);
 }
 
 fn readSmallFile(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
@@ -437,19 +387,15 @@ fn readSysfsU32(comptime fmt: []const u8, args: anytype) ?u32 {
 }
 
 fn addUniqueCache(topo: *Topology, entry: CacheEntry) void {
-    if (entry.shared_mask == 0 or entry.size_bytes == 0) return;
-    for (topo.caches[0..topo.cache_count]) |existing| {
-        if (existing.level == entry.level and
-            existing.cache_type == entry.cache_type and
-            existing.shared_mask == entry.shared_mask)
-        {
-            return;
-        }
-    }
-    if (topo.cache_count < MAX_CACHES) {
-        topo.caches[topo.cache_count] = entry;
-        topo.cache_count += 1;
-    }
+    cpu_h.cpu_topology_core_h__cpu_add_unique_cache(
+        @ptrCast(topo),
+        entry.level,
+        entry.cache_type,
+        entry.associativity,
+        entry.line_size,
+        entry.size_bytes,
+        entry.shared_mask,
+    );
 }
 
 pub fn parseFromSysfs(sysfs_root: []const u8, fallback_cpu_count: u32) Topology {
@@ -547,152 +493,13 @@ pub fn parseFromSysfs(sysfs_root: []const u8, fallback_cpu_count: u32) Topology 
         return buildFallbackTopology(fallback_cpu_count);
     }
 
-    // Clamp sibling and cache masks to online CPUs, then aggregate physical cores, packages, and NUMA nodes.
-    for (topo.cpus[0..topo.logical_count]) |*cpu| {
-        const bit = @as(u64, 1) << @intCast(cpu.id);
-        cpu.thread_siblings_mask = (cpu.thread_siblings_mask & topo.all_online_mask) | bit;
-
-        // Deduplicate physical cores by sibling mask.
-        var found_core: ?u8 = null;
-        for (topo.cores[0..topo.core_count], 0..) |core, ci| {
-            if (core.mask == cpu.thread_siblings_mask) {
-                found_core = @intCast(ci);
-                break;
-            }
-        }
-        if (found_core) |ci| {
-            cpu.core_index = ci;
-        } else if (topo.core_count < MAX_CORES) {
-            const ci: u8 = @intCast(topo.core_count);
-            topo.cores[topo.core_count] = .{
-                .mask = cpu.thread_siblings_mask,
-                .flags = if (@popCount(cpu.thread_siblings_mask) > 1) LTP_PC_SMT else 0,
-                .efficiency_class = cpu.efficiency_class,
-                .package_id = cpu.package_id,
-            };
-            topo.core_count += 1;
-            cpu.core_index = ci;
-        }
-
-        // Aggregate packages.
-        var pkg_found = false;
-        for (topo.packages[0..topo.package_count]) |*pkg| {
-            if (pkg.package_id == cpu.package_id) {
-                pkg.mask |= bit;
-                pkg_found = true;
-                break;
-            }
-        }
-        if (!pkg_found and topo.package_count < MAX_PACKAGES) {
-            topo.packages[topo.package_count] = .{ .package_id = cpu.package_id, .mask = bit };
-            topo.package_count += 1;
-        }
-
-        // Aggregate NUMA nodes.
-        var numa_found = false;
-        for (topo.numa_nodes[0..topo.numa_count]) |*node| {
-            if (node.node_id == cpu.numa_node) {
-                node.mask |= bit;
-                numa_found = true;
-                break;
-            }
-        }
-        if (!numa_found and topo.numa_count < MAX_NUMA_NODES) {
-            topo.numa_nodes[topo.numa_count] = .{ .node_id = cpu.numa_node, .mask = bit };
-            topo.numa_count += 1;
-        }
-    }
-
-    // Clamp cache masks to online CPUs and assign LastLevelCacheIndex per logical CPU.
-    var max_cache_level: u8 = 0;
-    for (topo.caches[0..topo.cache_count]) |*c| {
-        c.shared_mask &= topo.all_online_mask;
-        if (c.shared_mask != 0 and c.level > max_cache_level) {
-            max_cache_level = c.level;
-        }
-    }
-
-    if (max_cache_level > 0) {
-        var llc_masks: [MAX_CPUS]u64 = @splat(0);
-        var llc_count: u8 = 0;
-        for (topo.caches[0..topo.cache_count]) |c| {
-            if (c.level != max_cache_level or c.shared_mask == 0) continue;
-            var dup = false;
-            for (llc_masks[0..llc_count]) |m| {
-                if (m == c.shared_mask) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup and llc_count < MAX_CPUS) {
-                llc_masks[llc_count] = c.shared_mask;
-                llc_count += 1;
-            }
-        }
-        for (topo.cpus[0..topo.logical_count]) |*cpu| {
-            const bit = @as(u64, 1) << @intCast(cpu.id);
-            for (llc_masks[0..llc_count], 0..) |m, li| {
-                if ((m & bit) != 0) {
-                    cpu.llc_index = @intCast(li);
-                    break;
-                }
-            }
-        }
-    } else {
-        // Synthesize minimal L1d cache if sysfs cache hierarchy was absent.
-        addUniqueCache(&topo, .{
-            .level = 1,
-            .cache_type = CACHE_DATA,
-            .associativity = 8,
-            .line_size = 64,
-            .size_bytes = 32768,
-            .shared_mask = topo.all_online_mask,
-        });
-    }
-
+    cpu_h.cpu_topology_core_h__cpu_finalize_topology(@ptrCast(&topo));
     return topo;
 }
 
 pub fn buildFallbackTopology(cpu_count_raw: u32) Topology {
     var topo = Topology{};
-    const n: u32 = @max(@as(u32, 1), @min(cpu_count_raw, @as(u32, MAX_CPUS)));
-    topo.logical_count = n;
-    topo.core_count = n;
-    topo.all_online_mask = if (n >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(n)) - 1;
-    for (0..n) |i| {
-        const bit = @as(u64, 1) << @intCast(i);
-        topo.cpus[i] = .{
-            .id = @intCast(i),
-            .core_id = @intCast(i),
-            .package_id = 0,
-            .numa_node = 0,
-            .thread_siblings_mask = bit,
-            .efficiency_class = 0,
-            .scheduling_class = 128,
-            .llc_index = 0,
-            .core_index = @intCast(i),
-            .online = true,
-        };
-        topo.cores[i] = .{
-            .mask = bit,
-            .flags = 0,
-            .efficiency_class = 0,
-            .package_id = 0,
-        };
-    }
-    topo.packages[0] = .{ .package_id = 0, .mask = topo.all_online_mask };
-    topo.package_count = 1;
-    topo.numa_nodes[0] = .{ .node_id = 0, .mask = topo.all_online_mask };
-    topo.numa_count = 1;
-    topo.caches[0] = .{
-        .level = 1,
-        .cache_type = CACHE_DATA,
-        .associativity = 8,
-        .line_size = 64,
-        .size_bytes = 32768,
-        .shared_mask = topo.all_online_mask,
-    };
-    topo.cache_count = 1;
+    cpu_h.cpu_topology_core_h__cpu_build_fallback_topology(@ptrCast(&topo), cpu_count_raw);
     return topo;
 }
 
@@ -827,111 +634,13 @@ pub fn writeLogicalProcessorInfoEx(
     buf_opt: ?[*]u8,
     ret_len: *u32,
 ) WriteStatus {
-    var needed: u32 = 0;
-    if (rel_type == RELATION_PROCESSOR_CORE or rel_type == RELATION_ALL) {
-        needed += topo.core_count * @sizeOf(ProcessorRelationshipEx);
-    }
-    if (rel_type == RELATION_NUMA_NODE or rel_type == RELATION_ALL) {
-        needed += topo.numa_count * @sizeOf(NumaNodeRelationshipEx);
-    }
-    if (rel_type == RELATION_CACHE or rel_type == RELATION_ALL) {
-        needed += topo.cache_count * @sizeOf(CacheRelationshipEx);
-    }
-    if (rel_type == RELATION_PROCESSOR_PACKAGE or rel_type == RELATION_ALL) {
-        needed += topo.package_count * @sizeOf(ProcessorRelationshipEx);
-    }
-    if (rel_type == RELATION_GROUP or rel_type == RELATION_ALL) {
-        needed += @sizeOf(GroupRelationshipEx);
-    }
-
-    const avail = ret_len.*;
-    ret_len.* = needed;
-    if (buf_opt == null or avail < needed) {
-        return .insufficient_buffer;
-    }
-
-    const dst = buf_opt.?;
-    var off: usize = 0;
-
-    if (rel_type == RELATION_PROCESSOR_CORE or rel_type == RELATION_ALL) {
-        for (topo.coreSlice()) |core| {
-            const rec = ProcessorRelationshipEx{
-                .Relationship = RELATION_PROCESSOR_CORE,
-                .Size = @sizeOf(ProcessorRelationshipEx),
-                .Flags = core.flags,
-                .EfficiencyClass = core.efficiency_class,
-                .GroupCount = 1,
-                .GroupMask = .{ .Mask = core.mask, .Group = 0 },
-            };
-            @memcpy(dst[off .. off + @sizeOf(ProcessorRelationshipEx)], std.mem.asBytes(&rec));
-            off += @sizeOf(ProcessorRelationshipEx);
-        }
-    }
-
-    if (rel_type == RELATION_NUMA_NODE or rel_type == RELATION_ALL) {
-        for (topo.numaSlice()) |node| {
-            const rec = NumaNodeRelationshipEx{
-                .Relationship = RELATION_NUMA_NODE,
-                .Size = @sizeOf(NumaNodeRelationshipEx),
-                .NodeNumber = node.node_id,
-                .GroupCount = 1,
-                .GroupMask = .{ .Mask = node.mask, .Group = 0 },
-            };
-            @memcpy(dst[off .. off + @sizeOf(NumaNodeRelationshipEx)], std.mem.asBytes(&rec));
-            off += @sizeOf(NumaNodeRelationshipEx);
-        }
-    }
-
-    if (rel_type == RELATION_CACHE or rel_type == RELATION_ALL) {
-        for (topo.cacheSlice()) |cache| {
-            const rec = CacheRelationshipEx{
-                .Relationship = RELATION_CACHE,
-                .Size = @sizeOf(CacheRelationshipEx),
-                .Level = cache.level,
-                .Associativity = cache.associativity,
-                .LineSize = cache.line_size,
-                .CacheSize = cache.size_bytes,
-                .CacheType = cache.cache_type,
-                .GroupCount = 1,
-                .GroupMask = .{ .Mask = cache.shared_mask, .Group = 0 },
-            };
-            @memcpy(dst[off .. off + @sizeOf(CacheRelationshipEx)], std.mem.asBytes(&rec));
-            off += @sizeOf(CacheRelationshipEx);
-        }
-    }
-
-    if (rel_type == RELATION_PROCESSOR_PACKAGE or rel_type == RELATION_ALL) {
-        for (topo.packageSlice()) |pkg| {
-            const rec = ProcessorRelationshipEx{
-                .Relationship = RELATION_PROCESSOR_PACKAGE,
-                .Size = @sizeOf(ProcessorRelationshipEx),
-                .Flags = 0,
-                .EfficiencyClass = 0,
-                .GroupCount = 1,
-                .GroupMask = .{ .Mask = pkg.mask, .Group = 0 },
-            };
-            @memcpy(dst[off .. off + @sizeOf(ProcessorRelationshipEx)], std.mem.asBytes(&rec));
-            off += @sizeOf(ProcessorRelationshipEx);
-        }
-    }
-
-    if (rel_type == RELATION_GROUP or rel_type == RELATION_ALL) {
-        const ncpu: u8 = @intCast(@min(topo.logical_count, 64));
-        const rec = GroupRelationshipEx{
-            .Relationship = RELATION_GROUP,
-            .Size = @sizeOf(GroupRelationshipEx),
-            .MaximumGroupCount = 1,
-            .ActiveGroupCount = 1,
-            .GroupInfo = .{
-                .MaximumProcessorCount = ncpu,
-                .ActiveProcessorCount = ncpu,
-                .ActiveProcessorMask = topo.all_online_mask,
-            },
-        };
-        @memcpy(dst[off .. off + @sizeOf(GroupRelationshipEx)], std.mem.asBytes(&rec));
-    }
-
-    return .ok;
+    const rc = cpu_h.cpu_topology_core_h__cpu_write_logical_info_ex(
+        @constCast(@ptrCast(topo)),
+        rel_type,
+        if (buf_opt) |b| b else null,
+        ret_len,
+    );
+    return if (rc == 0) .ok else .insufficient_buffer;
 }
 
 pub fn writeLogicalProcessorInfo(
@@ -939,66 +648,12 @@ pub fn writeLogicalProcessorInfo(
     buf_opt: ?[*]u8,
     ret_len: *u32,
 ) WriteStatus {
-    const entry_sz: u32 = @sizeOf(SystemLogicalProcessorInformation);
-    const total_entries: u32 = topo.core_count + topo.numa_count + topo.cache_count + topo.package_count;
-    const needed: u32 = total_entries * entry_sz;
-
-    const avail = ret_len.*;
-    ret_len.* = needed;
-    if (buf_opt == null or avail < needed) {
-        return .insufficient_buffer;
-    }
-
-    const dst = buf_opt.?;
-    var off: usize = 0;
-
-    for (topo.coreSlice()) |core| {
-        var rec = SystemLogicalProcessorInformation{
-            .ProcessorMask = core.mask,
-            .Relationship = RELATION_PROCESSOR_CORE,
-        };
-        rec.Data[0] = core.flags;
-        @memcpy(dst[off .. off + entry_sz], std.mem.asBytes(&rec));
-        off += entry_sz;
-    }
-
-    for (topo.numaSlice()) |node| {
-        var rec = SystemLogicalProcessorInformation{
-            .ProcessorMask = node.mask,
-            .Relationship = RELATION_NUMA_NODE,
-        };
-        @memcpy(rec.Data[0..4], std.mem.asBytes(&node.node_id));
-        @memcpy(dst[off .. off + entry_sz], std.mem.asBytes(&rec));
-        off += entry_sz;
-    }
-
-    for (topo.cacheSlice()) |cache| {
-        var rec = SystemLogicalProcessorInformation{
-            .ProcessorMask = cache.shared_mask,
-            .Relationship = RELATION_CACHE,
-        };
-        const cd = CacheDescriptorLegacy{
-            .Level = cache.level,
-            .Associativity = cache.associativity,
-            .LineSize = cache.line_size,
-            .Size = cache.size_bytes,
-            .Type = cache.cache_type,
-        };
-        @memcpy(rec.Data[0..@sizeOf(CacheDescriptorLegacy)], std.mem.asBytes(&cd));
-        @memcpy(dst[off .. off + entry_sz], std.mem.asBytes(&rec));
-        off += entry_sz;
-    }
-
-    for (topo.packageSlice()) |pkg| {
-        const rec = SystemLogicalProcessorInformation{
-            .ProcessorMask = pkg.mask,
-            .Relationship = RELATION_PROCESSOR_PACKAGE,
-        };
-        @memcpy(dst[off .. off + entry_sz], std.mem.asBytes(&rec));
-        off += entry_sz;
-    }
-
-    return .ok;
+    const rc = cpu_h.cpu_topology_core_h__cpu_write_logical_info(
+        @constCast(@ptrCast(topo)),
+        if (buf_opt) |b| b else null,
+        ret_len,
+    );
+    return if (rc == 0) .ok else .insufficient_buffer;
 }
 
 pub fn writeSystemCpuSetInfo(
@@ -1007,49 +662,20 @@ pub fn writeSystemCpuSetInfo(
     buf_len: u32,
     ret_len: *u32,
 ) WriteStatus {
-    const entry_sz: u32 = @sizeOf(SystemCpuSetInformation);
-    const needed: u32 = topo.logical_count * entry_sz;
-    ret_len.* = needed;
-    if (buf_opt == null or buf_len < needed) {
-        return .insufficient_buffer;
-    }
-
-    const dst = buf_opt.?;
-    var off: usize = 0;
-    for (topo.logicalSlice()) |cpu| {
-        const rec = SystemCpuSetInformation{
-            .Size = entry_sz,
-            .Type = 0,
-            .Id = CPU_SET_ID_BASE + @as(u32, cpu.id),
-            .Group = 0,
-            .LogicalProcessorIndex = cpu.id,
-            .CoreIndex = cpu.core_index,
-            .LastLevelCacheIndex = cpu.llc_index,
-            .NumaNodeIndex = cpu.numa_node,
-            .EfficiencyClass = cpu.efficiency_class,
-            .AllFlags = 0,
-            .SchedulingClass = cpu.scheduling_class,
-            .AllocationTag = 0,
-        };
-        @memcpy(dst[off .. off + entry_sz], std.mem.asBytes(&rec));
-        off += entry_sz;
-    }
-    return .ok;
+    const rc = cpu_h.cpu_topology_core_h__cpu_write_cpuset_info(
+        @constCast(@ptrCast(topo)),
+        if (buf_opt) |b| b else null,
+        buf_len,
+        ret_len,
+    );
+    return if (rc == 0) .ok else .insufficient_buffer;
 }
 
 pub fn cpuSetIdsToMask(topo: *const Topology, ids: []const u32) ?u64 {
-    if (ids.len == 0) return topo.all_online_mask;
     var mask: u64 = 0;
-    for (ids) |id| {
-        var matched = false;
-        for (topo.logicalSlice()) |cpu| {
-            if (id == CPU_SET_ID_BASE + @as(u32, cpu.id) or id == @as(u32, cpu.id)) {
-                mask |= @as(u64, 1) << @intCast(cpu.id);
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) return null;
+    const ptr: [*c]u32 = if (ids.len > 0) @constCast(ids.ptr) else null;
+    if (!cpu_h.cpu_topology_core_h__cpu_set_ids_to_mask(@constCast(@ptrCast(topo)), ptr, ids.len, &mask)) {
+        return null;
     }
     return mask;
 }

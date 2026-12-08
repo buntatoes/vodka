@@ -11,7 +11,7 @@ const protocol = @import("protocol.zig");
 pub const FRACTIONAL_SCALE_DENOM: u32 = 120;
 pub const BASE_DPI: u32 = 96;
 
-pub const Rect = struct {
+pub const Rect = extern struct {
     x: i32 = 0,
     y: i32 = 0,
     width: i32 = 0,

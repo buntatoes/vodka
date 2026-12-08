@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding Native H x86_64 Windows Structured Exception Handling (SEH)
+# .pdata binary search, .xdata UNWIND_INFO opcode interpreter (RtlVirtualUnwind),
+# and _JUMP_BUFFER longjmp context restoration core for Vodka.
+
+const unw_flag_ehandler: U8 = 0x1
+const unw_flag_uhandler: U8 = 0x2
+const unw_flag_chaininfo: U8 = 0x4
+
+const uwop_push_nonvol: U8 = 0
+const uwop_alloc_large: U8 = 1
+const uwop_alloc_small: U8 = 2
+const uwop_set_fpreg: U8 = 3
+const uwop_save_nonvol: U8 = 4
+const uwop_save_nonvol_far: U8 = 5
+const uwop_save_xmm128: U8 = 8
+const uwop_save_xmm128_far: U8 = 9
+const uwop_push_machframe: U8 = 10
+
+const ctx_off_mxcsr: Usize = 0x34
+const ctx_off_gp_base: Usize = 0x78
+const ctx_off_rbx: Usize = 0x90
+const ctx_off_rsp: Usize = 0x98
+const ctx_off_rbp: Usize = 0xA0
+const ctx_off_rsi: Usize = 0xA8
+const ctx_off_rdi: Usize = 0xB0
+const ctx_off_r12: Usize = 0xD8
+const ctx_off_r13: Usize = 0xE0
+const ctx_off_r14: Usize = 0xE8
+const ctx_off_r15: Usize = 0xF0
+const ctx_off_rip: Usize = 0xF8
+const ctx_off_xmm_base: Usize = 0x1A0
+const ctx_off_xmm6: Usize = 0x200
+
+const jb_off_rbx: Usize = 0x08
+const jb_off_rsp: Usize = 0x10
+const jb_off_rbp: Usize = 0x18
+const jb_off_rsi: Usize = 0x20
+const jb_off_rdi: Usize = 0x28
+const jb_off_r12: Usize = 0x30
+const jb_off_r13: Usize = 0x38
+const jb_off_r14: Usize = 0x40
+const jb_off_r15: Usize = 0x48
+const jb_off_rip: Usize = 0x50
+const jb_off_mxcsr: Usize = 0x58
+const jb_off_xmm6_15: Usize = 0x60
+
+const min_valid_va: U64 = 0x10000
+
+@[repr(C)]
+struct SehUnwindResult
+  handler_addr: U64
+  handler_data_addr: U64
+  establisher_frame: U64
+end
+
+@[nogc]
+def read_u16_le(base: Ptr[U8], off: Usize) -> U16
+  b0: U16 = base[off].to_u16
+  b1: U16 = base[off + 1].to_u16
+  b0 | (b1 << 8)
+end
+
+@[nogc]
+def read_u32_le(base: Ptr[U8], off: Usize) -> U32
+  b0: U32 = base[off].to_u32
+  b1: U32 = base[off + 1].to_u32
+  b2: U32 = base[off + 2].to_u32
+  b3: U32 = base[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def write_u32_le(base: Ptr[U8], off: Usize, v: U32) -> Void
+  base[off] = (v & 0xFF).to_u8
+  base[off + 1] = ((v >> 8) & 0xFF).to_u8
+  base[off + 2] = ((v >> 16) & 0xFF).to_u8
+  base[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def read_u64_le(base: Ptr[U8], off: Usize) -> U64
+  lo: U64 = read_u32_le(base, off).to_u64
+  hi: U64 = read_u32_le(base, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def write_u64_le(base: Ptr[U8], off: Usize, v: U64) -> Void
+  write_u32_le(base, off, (v & 0xFFFFFFFF).to_u32)
+  write_u32_le(base, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def copy_bytes_small(dst: Ptr[U8], dst_off: Usize, src: Ptr[U8], src_off: Usize, count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    dst[dst_off + i] = src[src_off + i]
+    i += 1
+  end
+end
+
+@[nogc]
+def seh_read_gp_reg(ctx: Ptr[U8], reg_idx: U8) -> U64
+  idx: Usize = (reg_idx & 0xF).to_usize
+  read_u64_le(ctx, ctx_off_gp_base + idx * 8)
+end
+
+@[nogc]
+def seh_write_gp_reg(ctx: Ptr[U8], reg_idx: U8, val: U64) -> Void
+  idx: Usize = (reg_idx & 0xF).to_usize
+  write_u64_le(ctx, ctx_off_gp_base + idx * 8, val)
+end
+
+# Binary search a sorted PE64 .pdata RUNTIME_FUNCTION array (12 bytes per entry) for `rva`.
+# Returns matching entry index, or -1 if not found.
+@[nogc]
+def seh_lookup_pdata_index(entries: Ptr[U8], entry_count: Usize, rva: U32) -> I64
+  lo: Usize = 0
+  hi: Usize = entry_count
+  while lo < hi
+    mid: Usize = lo + (hi - lo) / 2
+    off: Usize = mid * 12
+    begin_rva: U32 = read_u32_le(entries, off)
+    end_rva: U32 = read_u32_le(entries, off + 4)
+    if rva < begin_rva
+      hi = mid
+    elsif rva >= end_rva
+      lo = mid + 1
+    else
+      return mid.to_i64
+    end
+  end
+  -1
+end
+
+# Applies a Windows x64 _JUMP_BUFFER (STATUS_LONGJUMP) onto a 1232-byte Context64.
+@[nogc]
+def seh_apply_longjmp(ctx: Ptr[U8], jb: Ptr[U8]) -> Void
+  write_u64_le(ctx, ctx_off_rbx, read_u64_le(jb, jb_off_rbx))
+  write_u64_le(ctx, ctx_off_rsp, read_u64_le(jb, jb_off_rsp))
+  write_u64_le(ctx, ctx_off_rbp, read_u64_le(jb, jb_off_rbp))
+  write_u64_le(ctx, ctx_off_rsi, read_u64_le(jb, jb_off_rsi))
+  write_u64_le(ctx, ctx_off_rdi, read_u64_le(jb, jb_off_rdi))
+  write_u64_le(ctx, ctx_off_r12, read_u64_le(jb, jb_off_r12))
+  write_u64_le(ctx, ctx_off_r13, read_u64_le(jb, jb_off_r13))
+  write_u64_le(ctx, ctx_off_r14, read_u64_le(jb, jb_off_r14))
+  write_u64_le(ctx, ctx_off_r15, read_u64_le(jb, jb_off_r15))
+  write_u64_le(ctx, ctx_off_rip, read_u64_le(jb, jb_off_rip))
+  write_u32_le(ctx, ctx_off_mxcsr, read_u32_le(jb, jb_off_mxcsr))
+  copy_bytes_small(ctx, ctx_off_xmm6, jb, jb_off_xmm6_15, 160)
+end
+
+# Decodes PE64 .xdata UNWIND_INFO opcodes (including XMM128 and UNW_FLAG_CHAININFO)
+# and unwinds a single x86_64 stack frame in-place on `ctx` (1232-byte Context64).
+@[nogc]
+def seh_virtual_unwind(
+  handler_type: U32,
+  image_base: U64,
+  control_pc: U64,
+  func_entry_addr: U64,
+  ctx: Ptr[U8]
+) -> SehUnwindResult
+  rsp0: U64 = read_u64_le(ctx, ctx_off_rsp)
+  if image_base < min_valid_va or func_entry_addr < min_valid_va or rsp0 < min_valid_va
+    write_u64_le(ctx, ctx_off_rip, 0)
+    return SehUnwindResult.new(0, 0, 0)
+  end
+
+  cur_fe_addr: U64 = func_entry_addr
+  primary_uw_addr: U64 = 0
+  primary_flags: U8 = 0
+  primary_count: Usize = 0
+  establisher_set = false
+  establisher: U64 = rsp0
+  is_chained = false
+  chain_depth: Usize = 0
+
+  while chain_depth < 16
+    fe_ptr = bitcast[Ptr[U8]](cur_fe_addr.to_usize)
+    fe_begin: U32 = read_u32_le(fe_ptr, 0)
+    fe_unwind: U32 = read_u32_le(fe_ptr, 8)
+    uw_addr: U64 = image_base + (fe_unwind & 0xFFFFFFFE).to_u64
+    if uw_addr < min_valid_va
+      write_u64_le(ctx, ctx_off_rip, 0)
+      return SehUnwindResult.new(0, 0, establisher)
+    end
+    uw_ptr = bitcast[Ptr[U8]](uw_addr.to_usize)
+    ver_flags: U8 = uw_ptr[0]
+    flags: U8 = (ver_flags >> 3) & 0x1F
+    count_codes: Usize = uw_ptr[2].to_usize
+    freg_foff: U8 = uw_ptr[3]
+    frame_reg: U8 = freg_foff & 0xF
+    frame_off: U64 = ((freg_foff >> 4) & 0xF).to_u64
+
+    if !is_chained
+      primary_uw_addr = uw_addr
+      primary_flags = flags
+      primary_count = count_codes
+    end
+
+    z64: U64 = 0
+    func_offset: U64 = ~z64
+    if !is_chained
+      fn_start: U64 = image_base + fe_begin.to_u64
+      if control_pc >= fn_start
+        func_offset = control_pc - fn_start
+      else
+        func_offset = 0
+      end
+    end
+
+    cur_rsp: U64 = read_u64_le(ctx, ctx_off_rsp)
+    cur_establisher: U64 = cur_rsp
+    if frame_reg != 0
+      cur_establisher = seh_read_gp_reg(ctx, frame_reg) - (frame_off * 16)
+    end
+    if !establisher_set
+      establisher = cur_establisher
+      establisher_set = true
+    end
+
+    codes_ptr = bitcast[Ptr[U8]]((uw_addr + 4).to_usize)
+    i: Usize = 0
+    while i < count_codes
+      code_off: U64 = codes_ptr[i * 2].to_u64
+      op_info: U8 = codes_ptr[i * 2 + 1]
+      op: U8 = op_info & 0xF
+      info: U8 = (op_info >> 4) & 0xF
+      in_prolog = func_offset >= code_off
+
+      if op == uwop_push_nonvol
+        if in_prolog
+          rsp = read_u64_le(ctx, ctx_off_rsp)
+          if rsp < min_valid_va
+            write_u64_le(ctx, ctx_off_rip, 0)
+            return SehUnwindResult.new(0, 0, establisher)
+          end
+          val_ptr = bitcast[Ptr[U8]](rsp.to_usize)
+          seh_write_gp_reg(ctx, info, read_u64_le(val_ptr, 0))
+          write_u64_le(ctx, ctx_off_rsp, rsp + 8)
+        end
+        i += 1
+      elsif op == uwop_alloc_large
+        if info == 0 and i + 1 < count_codes
+          slots: U64 = read_u16_le(codes_ptr, (i + 1) * 2).to_u64
+          if in_prolog
+            write_u64_le(ctx, ctx_off_rsp, read_u64_le(ctx, ctx_off_rsp) + slots * 8)
+          end
+          i += 2
+        elsif info == 1 and i + 2 < count_codes
+          bytes: U64 = read_u32_le(codes_ptr, (i + 1) * 2).to_u64
+          if in_prolog
+            write_u64_le(ctx, ctx_off_rsp, read_u64_le(ctx, ctx_off_rsp) + bytes)
+          end
+          i += 3
+        else
+          i += 1
+        end
+      elsif op == uwop_alloc_small
+        if in_prolog
+          write_u64_le(ctx, ctx_off_rsp, read_u64_le(ctx, ctx_off_rsp) + (info.to_u64 + 1) * 8)
+        end
+        i += 1
+      elsif op == uwop_set_fpreg
+        if in_prolog and frame_reg != 0
+          write_u64_le(ctx, ctx_off_rsp, seh_read_gp_reg(ctx, frame_reg) - (frame_off * 16))
+        end
+        i += 1
+      elsif op == uwop_save_nonvol
+        if i + 1 < count_codes
+          if in_prolog
+            off_slots: U64 = read_u16_le(codes_ptr, (i + 1) * 2).to_u64
+            addr: U64 = read_u64_le(ctx, ctx_off_rsp) + off_slots * 8
+            if addr >= min_valid_va
+              src_p = bitcast[Ptr[U8]](addr.to_usize)
+              seh_write_gp_reg(ctx, info, read_u64_le(src_p, 0))
+            end
+          end
+          i += 2
+        else
+          i += 1
+        end
+      elsif op == uwop_save_nonvol_far
+        if i + 2 < count_codes
+          if in_prolog
+            off_bytes: U64 = read_u32_le(codes_ptr, (i + 1) * 2).to_u64
+            addr: U64 = read_u64_le(ctx, ctx_off_rsp) + off_bytes
+            if addr >= min_valid_va
+              src_p = bitcast[Ptr[U8]](addr.to_usize)
+              seh_write_gp_reg(ctx, info, read_u64_le(src_p, 0))
+            end
+          end
+          i += 3
+        else
+          i += 1
+        end
+      elsif op == uwop_save_xmm128
+        if i + 1 < count_codes
+          if in_prolog
+            off_slots: U64 = read_u16_le(codes_ptr, (i + 1) * 2).to_u64
+            addr: U64 = read_u64_le(ctx, ctx_off_rsp) + off_slots * 16
+            if addr >= min_valid_va
+              src_p = bitcast[Ptr[U8]](addr.to_usize)
+              copy_bytes_small(ctx, ctx_off_xmm_base + info.to_usize * 16, src_p, 0, 16)
+            end
+          end
+          i += 2
+        else
+          i += 1
+        end
+      elsif op == uwop_save_xmm128_far
+        if i + 2 < count_codes
+          if in_prolog
+            off_bytes: U64 = read_u32_le(codes_ptr, (i + 1) * 2).to_u64
+            addr: U64 = read_u64_le(ctx, ctx_off_rsp) + off_bytes
+            if addr >= min_valid_va
+              src_p = bitcast[Ptr[U8]](addr.to_usize)
+              copy_bytes_small(ctx, ctx_off_xmm_base + info.to_usize * 16, src_p, 0, 16)
+            end
+          end
+          i += 3
+        else
+          i += 1
+        end
+      elsif op == uwop_push_machframe
+        if in_prolog
+          err_off: U64 = 0
+          if info != 0
+            err_off = 8
+          end
+          frame_addr: U64 = read_u64_le(ctx, ctx_off_rsp) + err_off
+          if frame_addr >= min_valid_va
+            fp = bitcast[Ptr[U8]](frame_addr.to_usize)
+            write_u64_le(ctx, ctx_off_rip, read_u64_le(fp, 0))
+            write_u64_le(ctx, ctx_off_rsp, read_u64_le(fp, 24))
+          end
+        end
+        return SehUnwindResult.new(0, 0, establisher)
+      else
+        i += 1
+      end
+    end
+
+    padded_codes: Usize = (count_codes + 1) & 0xFFFFFFFFFFFFFFFE
+    tail_addr: U64 = uw_addr + 4 + (padded_codes * 2).to_u64
+    if (flags & unw_flag_chaininfo) != 0
+      cur_fe_addr = tail_addr
+      is_chained = true
+      chain_depth += 1
+      next
+    end
+    primary_uw_addr = uw_addr
+    primary_flags = flags
+    primary_count = count_codes
+    break
+  end
+
+  final_rsp: U64 = read_u64_le(ctx, ctx_off_rsp)
+  if final_rsp < min_valid_va
+    write_u64_le(ctx, ctx_off_rip, 0)
+    return SehUnwindResult.new(0, 0, establisher)
+  end
+  ret_p = bitcast[Ptr[U8]](final_rsp.to_usize)
+  write_u64_le(ctx, ctx_off_rip, read_u64_le(ret_p, 0))
+  write_u64_le(ctx, ctx_off_rsp, final_rsp + 8)
+
+  p_padded: Usize = (primary_count + 1) & 0xFFFFFFFFFFFFFFFE
+  handler_rva_addr: U64 = primary_uw_addr + 4 + (p_padded * 2).to_u64
+  want_eh = ((handler_type & unw_flag_ehandler.to_u32) != 0) and ((primary_flags & unw_flag_ehandler) != 0)
+  want_uh = ((handler_type & unw_flag_uhandler.to_u32) != 0) and ((primary_flags & unw_flag_uhandler) != 0)
+
+  if want_eh or want_uh
+    hr_ptr = bitcast[Ptr[U8]](handler_rva_addr.to_usize)
+    handler_rva: U32 = read_u32_le(hr_ptr, 0)
+    hdata_addr: U64 = handler_rva_addr + 4
+    if handler_rva != 0
+      return SehUnwindResult.new(image_base + handler_rva.to_u64, hdata_addr, establisher)
+    end
+    return SehUnwindResult.new(0, hdata_addr, establisher)
+  end
+  SehUnwindResult.new(0, 0, establisher)
+end

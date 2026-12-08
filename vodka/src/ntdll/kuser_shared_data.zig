@@ -90,8 +90,8 @@ pub fn refreshTimesOnce() void {
 
     var mono: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
-        const interrupt_100ns = vm_h.F_vm_kusd_interrupt_time(mono.tv_sec, mono.tv_nsec);
-        const tick_ms = vm_h.F_vm_kusd_tick_ms(mono.tv_sec, mono.tv_nsec);
+        const interrupt_100ns = vm_h.vm_core_h__vm_kusd_interrupt_time(mono.tv_sec, mono.tv_nsec);
+        const tick_ms = vm_h.vm_core_h__vm_kusd_tick_ms(mono.tv_sec, mono.tv_nsec);
         storeKSystemTime(view, 0x008, interrupt_100ns); // InterruptTime
         storeKSystemTime(view, 0x320, tick_ms); // TickCountQuad / TickCount
         const p_unbiased: *u64 = @ptrCast(@alignCast(view + 0x340));
@@ -100,7 +100,7 @@ pub fn refreshTimesOnce() void {
 
     var real_tp: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     if (clock_gettime(CLOCK_REALTIME, &real_tp) == 0) {
-        const sys_100ns = vm_h.F_vm_kusd_system_time(real_tp.tv_sec, real_tp.tv_nsec);
+        const sys_100ns = vm_h.vm_core_h__vm_kusd_system_time(real_tp.tv_sec, real_tp.tv_nsec);
         storeKSystemTime(view, 0x014, sys_100ns); // SystemTime
     }
 }
@@ -116,7 +116,7 @@ fn tickerThreadMain(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 }
 
 fn populateStaticFields(view: []u8, active_cpus: u32) void {
-    vm_h.F_vm_kusd_populate_static(view.ptr, active_cpus);
+    vm_h.vm_core_h__vm_kusd_populate_static(view.ptr, active_cpus);
 }
 
 /// Ensures `0x7FFE0000` is mapped as `KUSER_SHARED_DATA` and starts the 1ms ticker thread.

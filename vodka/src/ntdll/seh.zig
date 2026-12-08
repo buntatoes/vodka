@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const seh_h = @import("seh_core_h");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
@@ -337,20 +338,11 @@ pub fn thunkRtlLookupFunctionEntry(control_pc: usize, image_base_out: ?*usize, _
         const rva: u32 = @intCast(rva_usize);
         const entries = slot.entries_ptr orelse continue;
 
-        // Binary search sorted .pdata RuntimeFunction table
-        var lo: usize = 0;
-        var hi: usize = slot.entry_count;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const rf = &entries[mid];
-            if (rva < rf.BeginAddress) {
-                hi = mid;
-            } else if (rva >= rf.EndAddress) {
-                lo = mid + 1;
-            } else {
-                if (image_base_out) |out| out.* = slot.image_base;
-                return rf;
-            }
+        // Binary search sorted .pdata RuntimeFunction table via freestanding native H
+        const idx = seh_h.seh_core_h__seh_lookup_pdata_index(@constCast(@ptrCast(entries)), slot.entry_count, rva);
+        if (idx >= 0) {
+            if (image_base_out) |out| out.* = slot.image_base;
+            return &entries[@intCast(idx)];
         }
     }
     if (image_base_out) |out| out.* = 0;
@@ -369,187 +361,19 @@ pub fn thunkRtlVirtualUnwind(
     _: ?*anyopaque,
 ) callconv(win64_cc) ?*anyopaque {
     const ctx = ctx_opt orelse return null;
-    var fe = func_entry_opt orelse return null;
-    if (image_base < 0x10000 or @intFromPtr(fe) < 0x10000 or ctx.Rsp < 0x10000) {
-        ctx.Rip = 0;
-        return null;
+    const fe = func_entry_opt orelse return null;
+    const res = seh_h.seh_core_h__seh_virtual_unwind(
+        handler_type,
+        @intCast(image_base),
+        @intCast(control_pc),
+        @intCast(@intFromPtr(fe)),
+        @ptrCast(ctx),
+    );
+    if (establisher_frame_out) |ef| ef.* = @intCast(res.establisher_frame);
+    if (handler_data_out) |hd| {
+        hd.* = if (res.handler_data_addr != 0) @ptrFromInt(@as(usize, @intCast(res.handler_data_addr))) else null;
     }
-
-    var primary_hdr: *const UnwindInfoHeader = @ptrFromInt(image_base + (fe.UnwindData & ~@as(u32, 1)));
-    var primary_uw_addr: usize = image_base + (fe.UnwindData & ~@as(u32, 1));
-    var establisher_set = false;
-    var establisher: u64 = ctx.Rsp;
-    var is_chained = false;
-    var chain_depth: usize = 0;
-
-    while (chain_depth < 16) : (chain_depth += 1) {
-        const uw_addr = image_base + (fe.UnwindData & ~@as(u32, 1));
-        const hdr: *const UnwindInfoHeader = @ptrFromInt(uw_addr);
-        const codes: [*]const UnwindCode = @ptrFromInt(uw_addr + @sizeOf(UnwindInfoHeader));
-        if (!is_chained) {
-            primary_hdr = hdr;
-            primary_uw_addr = uw_addr;
-        }
-
-        const func_offset: usize = if (is_chained) std.math.maxInt(usize) else (control_pc -| (image_base + fe.BeginAddress));
-        const frame_reg = hdr.frameRegister();
-        const cur_establisher: u64 = if (frame_reg != 0)
-            ctx.gpRegPtr(frame_reg).* -% (@as(u64, hdr.frameOffset()) * 16)
-        else
-            ctx.Rsp;
-        if (!establisher_set) {
-            establisher = cur_establisher;
-            establisher_set = true;
-        }
-
-        var i: usize = 0;
-        while (i < hdr.count_of_codes) {
-            const code = codes[i];
-            const op = code.op();
-            const info = code.info();
-            const in_prolog_executed = func_offset >= code.code_offset;
-
-            switch (op) {
-                UWOP_PUSH_NONVOL => {
-                    if (in_prolog_executed) {
-                        if (ctx.Rsp < 0x10000) {
-                            ctx.Rip = 0;
-                            return null;
-                        }
-                        const val: *const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rsp)));
-                        ctx.gpRegPtr(info).* = val.*;
-                        ctx.Rsp +%= 8;
-                    }
-                    i += 1;
-                },
-                UWOP_ALLOC_LARGE => {
-                    if (info == 0 and i + 1 < hdr.count_of_codes) {
-                        const slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
-                        if (in_prolog_executed) ctx.Rsp +%= @as(u64, slots.*) * 8;
-                        i += 2;
-                    } else if (info == 1 and i + 2 < hdr.count_of_codes) {
-                        const bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
-                        if (in_prolog_executed) ctx.Rsp +%= bytes.*;
-                        i += 3;
-                    } else {
-                        i += 1;
-                    }
-                },
-                UWOP_ALLOC_SMALL => {
-                    if (in_prolog_executed) ctx.Rsp +%= (@as(u64, info) + 1) * 8;
-                    i += 1;
-                },
-                UWOP_SET_FPREG => {
-                    if (in_prolog_executed and frame_reg != 0) {
-                        ctx.Rsp = ctx.gpRegPtr(frame_reg).* -% (@as(u64, hdr.frameOffset()) * 16);
-                    }
-                    i += 1;
-                },
-                UWOP_SAVE_NONVOL => {
-                    if (i + 1 < hdr.count_of_codes) {
-                        if (in_prolog_executed) {
-                            const off_slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
-                            const addr: usize = @intCast(ctx.Rsp +% @as(u64, off_slots.*) * 8);
-                            if (addr >= 0x10000) {
-                                const val: *const u64 = @ptrFromInt(addr);
-                                ctx.gpRegPtr(info).* = val.*;
-                            }
-                        }
-                        i += 2;
-                    } else i += 1;
-                },
-                UWOP_SAVE_NONVOL_FAR => {
-                    if (i + 2 < hdr.count_of_codes) {
-                        if (in_prolog_executed) {
-                            const off_bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
-                            const addr: usize = @intCast(ctx.Rsp +% off_bytes.*);
-                            if (addr >= 0x10000) {
-                                const val: *const u64 = @ptrFromInt(addr);
-                                ctx.gpRegPtr(info).* = val.*;
-                            }
-                        }
-                        i += 3;
-                    } else i += 1;
-                },
-                UWOP_SAVE_XMM128 => {
-                    if (i + 1 < hdr.count_of_codes) {
-                        if (in_prolog_executed) {
-                            const off_slots: *const align(1) u16 = @ptrCast(&codes[i + 1]);
-                            const addr: usize = @intCast(ctx.Rsp +% @as(u64, off_slots.*) * 16);
-                            if (addr >= 0x10000) {
-                                const src: [*]const u8 = @ptrFromInt(addr);
-                                @memcpy(ctx.FltSave[0xA0 + @as(usize, info) * 16 ..][0..16], src[0..16]);
-                            }
-                        }
-                        i += 2;
-                    } else i += 1;
-                },
-                UWOP_SAVE_XMM128_FAR => {
-                    if (i + 2 < hdr.count_of_codes) {
-                        if (in_prolog_executed) {
-                            const off_bytes: *const align(1) u32 = @ptrCast(&codes[i + 1]);
-                            const addr: usize = @intCast(ctx.Rsp +% off_bytes.*);
-                            if (addr >= 0x10000) {
-                                const src: [*]const u8 = @ptrFromInt(addr);
-                                @memcpy(ctx.FltSave[0xA0 + @as(usize, info) * 16 ..][0..16], src[0..16]);
-                            }
-                        }
-                        i += 3;
-                    } else i += 1;
-                },
-                UWOP_PUSH_MACHFRAME => {
-                    if (in_prolog_executed) {
-                        const err_off: u64 = if (info != 0) 8 else 0;
-                        const frame_ptr: usize = @intCast(ctx.Rsp +% err_off);
-                        const rip_p: *const u64 = @ptrFromInt(frame_ptr);
-                        const rsp_p: *const u64 = @ptrFromInt(frame_ptr + 24);
-                        ctx.Rip = rip_p.*;
-                        ctx.Rsp = rsp_p.*;
-                    }
-                    if (establisher_frame_out) |ef| ef.* = @intCast(establisher);
-                    if (handler_data_out) |hd| hd.* = null;
-                    return null;
-                },
-                else => i += 1,
-            }
-        }
-
-        const padded_codes = (hdr.count_of_codes + 1) & ~@as(usize, 1);
-        const tail_addr = uw_addr + @sizeOf(UnwindInfoHeader) + padded_codes * @sizeOf(UnwindCode);
-        if ((hdr.flags() & UNW_FLAG_CHAININFO) != 0) {
-            fe = @ptrFromInt(tail_addr);
-            is_chained = true;
-            continue;
-        }
-        primary_hdr = hdr;
-        primary_uw_addr = uw_addr;
-        break;
-    }
-
-    if (establisher_frame_out) |ef| ef.* = @intCast(establisher);
-
-    // Pop return address from unwound stack
-    if (ctx.Rsp < 0x10000) {
-        ctx.Rip = 0;
-        return null;
-    }
-    const ret_ptr: *const u64 = @ptrFromInt(@as(usize, @intCast(ctx.Rsp)));
-    ctx.Rip = ret_ptr.*;
-    ctx.Rsp +%= 8;
-
-    const padded_codes = (primary_hdr.count_of_codes + 1) & ~@as(usize, 1);
-    const handler_rva_addr = primary_uw_addr + @sizeOf(UnwindInfoHeader) + padded_codes * @sizeOf(UnwindCode);
-    const fl = primary_hdr.flags();
-    const want_handler = ((handler_type & UNW_FLAG_EHANDLER) != 0 and (fl & UNW_FLAG_EHANDLER) != 0) or
-        ((handler_type & UNW_FLAG_UHANDLER) != 0 and (fl & UNW_FLAG_UHANDLER) != 0);
-
-    if (want_handler) {
-        const handler_rva: *const align(1) u32 = @ptrFromInt(handler_rva_addr);
-        if (handler_data_out) |hd| hd.* = @ptrFromInt(handler_rva_addr + 4);
-        if (handler_rva.* != 0) return @ptrFromInt(image_base + handler_rva.*);
-    }
-    if (handler_data_out) |hd| hd.* = null;
-    return null;
+    return if (res.handler_addr != 0) @ptrFromInt(@as(usize, @intCast(res.handler_addr))) else null;
 }
 
 // ============================================================================
@@ -690,18 +514,7 @@ pub fn thunkRtlRestoreContext(ctx_opt: ?*Context64, exc_opt: ?*ExceptionRecord) 
     if (exc_opt) |er| {
         if (er.ExceptionCode == STATUS_LONGJUMP and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
             const jb: *const JumpBuffer64 = @ptrFromInt(er.ExceptionInformation[0]);
-            ctx.Rbx = jb.Rbx;
-            ctx.Rsp = jb.Rsp;
-            ctx.Rbp = jb.Rbp;
-            ctx.Rsi = jb.Rsi;
-            ctx.Rdi = jb.Rdi;
-            ctx.R12 = jb.R12;
-            ctx.R13 = jb.R13;
-            ctx.R14 = jb.R14;
-            ctx.R15 = jb.R15;
-            ctx.Rip = jb.Rip;
-            ctx.MxCsr = jb.MxCsr;
-            @memcpy(ctx.FltSave[0x100..0x1A0], &jb.Xmm6_15);
+            seh_h.seh_core_h__seh_apply_longjmp(@ptrCast(ctx), @constCast(@ptrCast(jb)));
         } else if (er.ExceptionCode == STATUS_UNWIND_CONSOLIDATE and er.NumberParameters >= 1 and er.ExceptionInformation[0] != 0) {
             const ConsolidateFn = *const fn (*ExceptionRecord) callconv(win64_cc) u64;
             const cb: ConsolidateFn = @ptrFromInt(er.ExceptionInformation[0]);

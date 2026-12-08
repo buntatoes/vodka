@@ -6,6 +6,7 @@
 // conflict checks, exact-range unlock, and per-process/per-handle cleanup.
 
 const std = @import("std");
+const srv_h = @import("server_core_h");
 
 pub const LockError = error{
     LockConflict,
@@ -13,21 +14,25 @@ pub const LockError = error{
     OutOfMemory,
 };
 
-pub const ByteRangeLock = struct {
+pub const ByteRangeLock = extern struct {
     file_id: u64,
-    owner_pid: u32,
-    owner_handle: u32,
     offset: u64,
     length: u64, // 0-length lock is valid in NT and never conflicts with non-empty ranges
+    owner_pid: u32,
+    owner_handle: u32,
     exclusive: bool,
+    _pad0: u8 = 0,
+    _pad1: u16 = 0,
+    _pad2: u32 = 0,
 
     pub fn overlaps(self: ByteRangeLock, offset: u64, length: u64) bool {
-        if (self.length == 0 or length == 0) return false;
-        const a_end = self.offset +| self.length;
-        const b_end = offset +| length;
-        return self.offset < b_end and offset < a_end;
+        return srv_h.server_core_h__srv_lock_overlaps(self.offset, self.length, offset, length);
     }
 };
+
+comptime {
+    std.debug.assert(@sizeOf(ByteRangeLock) == @sizeOf(srv_h.SrvByteRangeLock));
+}
 
 pub const FileLockTable = struct {
     allocator: std.mem.Allocator,
@@ -52,12 +57,9 @@ pub const FileLockTable = struct {
         length: u64,
         exclusive: bool,
     ) LockError!void {
-        for (self.locks.items) |existing| {
-            if (existing.file_id != file_id) continue;
-            if (!existing.overlaps(offset, length)) continue;
-            if (existing.exclusive or exclusive) {
-                return error.LockConflict;
-            }
+        const ptr: [*c]srv_h.SrvByteRangeLock = if (self.locks.items.len > 0) @ptrCast(self.locks.items.ptr) else null;
+        if (srv_h.server_core_h__srv_lock_has_conflict(ptr, self.locks.items.len, file_id, offset, length, exclusive)) {
+            return error.LockConflict;
         }
         try self.locks.append(self.allocator, .{
             .file_id = file_id,
@@ -78,16 +80,11 @@ pub const FileLockTable = struct {
         offset: u64,
         length: u64,
     ) LockError!void {
-        for (self.locks.items, 0..) |existing, idx| {
-            if (existing.file_id == file_id and
-                existing.owner_pid == owner_pid and
-                existing.owner_handle == owner_handle and
-                existing.offset == offset and
-                existing.length == length)
-            {
-                _ = self.locks.swapRemove(idx);
-                return;
-            }
+        const ptr: [*c]srv_h.SrvByteRangeLock = if (self.locks.items.len > 0) @ptrCast(self.locks.items.ptr) else null;
+        const idx = srv_h.server_core_h__srv_lock_find_exact(ptr, self.locks.items.len, file_id, owner_pid, owner_handle, offset, length);
+        if (idx >= 0) {
+            _ = self.locks.swapRemove(@intCast(idx));
+            return;
         }
         return error.RangeNotLocked;
     }
@@ -103,19 +100,8 @@ pub const FileLockTable = struct {
         length: u64,
         is_write: bool,
     ) bool {
-        if (length == 0) return true;
-        for (self.locks.items) |existing| {
-            if (existing.file_id != file_id) continue;
-            if (!existing.overlaps(offset, length)) continue;
-            const same_owner = existing.owner_pid == pid and existing.owner_handle == handle;
-            if (same_owner) {
-                // In NT, a shared lock still blocks writes even from the same handle unless exclusive
-                if (is_write and !existing.exclusive) return false;
-                continue;
-            }
-            if (is_write or existing.exclusive) return false;
-        }
-        return true;
+        const ptr: [*c]srv_h.SrvByteRangeLock = if (self.locks.items.len > 0) @constCast(@ptrCast(self.locks.items.ptr)) else null;
+        return srv_h.server_core_h__srv_lock_check_io_allowed(ptr, self.locks.items.len, file_id, pid, handle, offset, length, is_write);
     }
 
     /// Unlock all locks held on a specific handle (called on NtClose).

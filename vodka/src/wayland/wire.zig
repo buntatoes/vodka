@@ -6,6 +6,7 @@
 // (32-bit little-endian words, 24.8 wl_fixed_t, padded strings/arrays, SCM_RIGHTS fds).
 
 const std = @import("std");
+const wire_h = @import("wire_core_h");
 
 pub const ObjectId = u32;
 pub const NewId = u32;
@@ -20,16 +21,16 @@ pub const Header = extern struct {
     pub inline fn init(object_id: u32, op: u16, msg_size: u16) Header {
         return .{
             .object_id = object_id,
-            .size_and_opcode = (@as(u32, msg_size) << 16) | @as(u32, op),
+            .size_and_opcode = wire_h.wire_core_h__wl_header_pack_size_op(op, msg_size),
         };
     }
 
     pub inline fn opcode(self: Header) u16 {
-        return @truncate(self.size_and_opcode & 0xffff);
+        return wire_h.wire_core_h__wl_header_opcode(self.size_and_opcode);
     }
 
     pub inline fn size(self: Header) u16 {
-        return @truncate(self.size_and_opcode >> 16);
+        return wire_h.wire_core_h__wl_header_size(self.size_and_opcode);
     }
 };
 
@@ -38,15 +39,15 @@ comptime {
 }
 
 pub inline fn fixedToF64(f: Fixed) f64 {
-    return @as(f64, @floatFromInt(f)) / 256.0;
+    return wire_h.wire_core_h__wl_fixed_to_f64(f);
 }
 
 pub inline fn f64ToFixed(v: f64) Fixed {
-    return @intFromFloat(@round(v * 256.0));
+    return wire_h.wire_core_h__wl_f64_to_fixed(v);
 }
 
 pub inline fn align4(len: usize) usize {
-    return (len + 3) & ~@as(usize, 3);
+    return wire_h.wire_core_h__wl_align4(len);
 }
 
 pub const MessageBuilder = struct {
@@ -110,11 +111,9 @@ pub const MessageBuilder = struct {
 
     pub fn finish(self: *MessageBuilder, start: usize) !void {
         const total = self.buf.items.len - start;
-        if (total < 8 or total > std.math.maxInt(u16) or (total & 3) != 0) {
+        if (self.buf.items.len == 0 or !wire_h.wire_core_h__wl_finish_header_bytes(self.buf.items.ptr, start, total)) {
             return error.InvalidMessageSize;
         }
-        const hdr_ptr: *align(1) Header = @ptrCast(&self.buf.items[start]);
-        hdr_ptr.* = Header.init(hdr_ptr.object_id, hdr_ptr.opcode(), @intCast(total));
     }
 };
 
@@ -127,10 +126,11 @@ pub const MessageReader = struct {
     }
 
     pub fn readU32(self: *MessageReader) !u32 {
-        if (self.pos + 4 > self.payload.len) return error.UnexpectedEof;
-        const val = std.mem.readInt(u32, self.payload[self.pos..][0..4], .little);
-        self.pos += 4;
-        return val;
+        const ptr: [*c]u8 = if (self.payload.len > 0) @constCast(self.payload.ptr) else null;
+        const r = wire_h.wire_core_h__wl_read_u32(ptr, self.payload.len, self.pos);
+        if (!r.ok) return error.UnexpectedEof;
+        self.pos = r.next_pos;
+        return r.val;
     }
 
     pub fn readI32(self: *MessageReader) !i32 {
@@ -142,22 +142,20 @@ pub const MessageReader = struct {
     }
 
     pub fn readString(self: *MessageReader) ![]const u8 {
-        const len_with_nul = try self.readU32();
-        if (len_with_nul == 0) return "";
-        const padded = align4(len_with_nul);
-        if (self.pos + padded > self.payload.len) return error.UnexpectedEof;
-        const raw = self.payload[self.pos .. self.pos + len_with_nul];
-        self.pos += padded;
-        return if (raw[raw.len - 1] == 0) raw[0 .. raw.len - 1] else raw;
+        const ptr: [*c]u8 = if (self.payload.len > 0) @constCast(self.payload.ptr) else null;
+        const r = wire_h.wire_core_h__wl_read_string_bounds(ptr, self.payload.len, self.pos);
+        if (!r.ok) return error.UnexpectedEof;
+        self.pos = r.next_pos;
+        if (r.len == 0) return "";
+        return self.payload[r.start .. r.start + r.len];
     }
 
     pub fn readArray(self: *MessageReader) ![]const u8 {
-        const len = try self.readU32();
-        const padded = align4(len);
-        if (self.pos + padded > self.payload.len) return error.UnexpectedEof;
-        const slice = self.payload[self.pos .. self.pos + len];
-        self.pos += padded;
-        return slice;
+        const ptr: [*c]u8 = if (self.payload.len > 0) @constCast(self.payload.ptr) else null;
+        const r = wire_h.wire_core_h__wl_read_array_bounds(ptr, self.payload.len, self.pos);
+        if (!r.ok) return error.UnexpectedEof;
+        self.pos = r.next_pos;
+        return self.payload[r.start .. r.start + r.len];
     }
 };
 

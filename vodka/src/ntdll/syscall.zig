@@ -65,20 +65,20 @@ pub const PerfCounterArgs = extern struct {
 pub fn ntQuerySystemTime(out_ticks: *i64) Status {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return STATUS_INVALID_PARAMETER;
-    out_ticks.* = vm_h.F_vm_nt_system_time(ts.tv_sec, ts.tv_nsec);
+    out_ticks.* = vm_h.vm_core_h__vm_nt_system_time(ts.tv_sec, ts.tv_nsec);
     return STATUS_SUCCESS;
 }
 
 pub fn ntQueryPerformanceCounter(counter: *i64, frequency: ?*i64) Status {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return STATUS_INVALID_PARAMETER;
-    counter.* = vm_h.F_vm_nt_perf_counter(ts.tv_sec, ts.tv_nsec);
+    counter.* = vm_h.vm_core_h__vm_nt_perf_counter(ts.tv_sec, ts.tv_nsec);
     if (frequency) |f| f.* = TICKS_PER_SEC;
     return STATUS_SUCCESS;
 }
 
 pub fn ntDelayExecution(interval_100ns: i64) Status {
-    const d = vm_h.F_vm_nt_delay_to_timespec(interval_100ns);
+    const d = vm_h.vm_core_h__vm_nt_delay_to_timespec(interval_100ns);
     if (!d.should_sleep) return STATUS_SUCCESS;
     const req = Timespec{
         .tv_sec = d.tv_sec,
