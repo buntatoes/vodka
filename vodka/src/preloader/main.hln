@@ -1,0 +1,1496 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka freestanding ELF preloader (zero-libc H + inline assembly).
+# Reserves Win32 virtual address space ranges before ld.so runs, maps the target
+# ELF loader binary and its PT_INTERP dynamic linker, exposes GDB _r_debug hooks,
+# injects vodka_r_debug and vodka_main_preload_info via DT_GNU_HASH/DT_HASH,
+# rewrites the ELF auxiliary vector, shifts argv, and hands control cleanly to ld-linux.
+
+import "elf_util"
+
+const pt_load: U32 = 1
+const pt_dynamic: U32 = 2
+const pt_interp: U32 = 3
+const pt_phdr: U32 = 6
+
+const pf_x: U32 = 1
+const pf_w: U32 = 2
+const pf_r: U32 = 4
+
+const et_dyn: U16 = 3
+const em_386: U16 = 3
+const em_x86_64: U16 = 62
+const em_aarch64: U16 = 183
+
+const dt_null: Isize = 0
+const dt_hash: Isize = 4
+const dt_strtab: Isize = 5
+const dt_symtab: Isize = 6
+const dt_rela: Isize = 7
+const dt_relasz: Isize = 8
+const dt_relaent: Isize = 9
+const dt_debug: Isize = 21
+const dt_gnu_hash: Isize = 0x6ffffef5
+
+const r_x86_64_relative: Usize = 8
+const r_aarch64_relative: Usize = 1027
+
+const stb_global: U8 = 1
+const stt_object: U8 = 1
+
+const prot_none: Usize = 0x0
+const prot_read: Usize = 0x1
+const prot_write: Usize = 0x2
+const prot_exec: Usize = 0x4
+
+const map_private: Usize = 0x02
+const map_fixed: Usize = 0x10
+const map_anonymous: Usize = 0x20
+const map_noreserve: Usize = 0x4000
+const map_failed: Usize = (~0.to_usize)
+
+const o_rdonly: Usize = 0
+const at_fdcwd: Isize = -100
+const pr_set_name: Usize = 15
+
+const at_null: Usize = 0
+const at_phdr: Usize = 3
+const at_phent: Usize = 4
+const at_phnum: Usize = 5
+const at_pagesz: Usize = 6
+const at_base: Usize = 7
+const at_flags: Usize = 8
+const at_entry: Usize = 9
+const at_sysinfo: Usize = 32
+const at_sysinfo_ehdr: Usize = 33
+
+@[repr(C)]
+struct ElfRela
+  r_offset: Usize
+  r_info: Usize
+  r_addend: Isize
+end
+
+@[repr(C)]
+struct ElfEhdr
+  e_ident: StaticArray[U8, 16]
+  e_type: U16
+  e_machine: U16
+  e_version: U32
+  e_entry: Usize
+  e_phoff: Usize
+  e_shoff: Usize
+  e_flags: U32
+  e_ehsize: U16
+  e_phentsize: U16
+  e_phnum: U16
+  e_shentsize: U16
+  e_shnum: U16
+  e_shstrndx: U16
+end
+
+@[cfg(ptr_bits = 64)]
+@[repr(C)]
+struct ElfPhdr
+  p_type: U32
+  p_flags: U32
+  p_offset: U64
+  p_vaddr: U64
+  p_paddr: U64
+  p_filesz: U64
+  p_memsz: U64
+  p_align: U64
+end
+
+@[cfg(ptr_bits = 32)]
+@[repr(C)]
+struct ElfPhdr
+  p_type: U32
+  p_offset: U32
+  p_vaddr: U32
+  p_paddr: U32
+  p_filesz: U32
+  p_memsz: U32
+  p_flags: U32
+  p_align: U32
+end
+
+@[repr(C)]
+struct ElfDyn
+  d_tag: Isize
+  d_val: Usize
+end
+
+@[cfg(ptr_bits = 64)]
+@[repr(C)]
+struct ElfSym
+  st_name: U32
+  st_info: U8
+  st_other: U8
+  st_shndx: U16
+  st_value: U64
+  st_size: U64
+end
+
+@[cfg(ptr_bits = 32)]
+@[repr(C)]
+struct ElfSym
+  st_name: U32
+  st_value: U32
+  st_size: U32
+  st_info: U8
+  st_other: U8
+  st_shndx: U16
+end
+
+@[repr(C)]
+struct VodkaPreloadInfo
+  addr: Usize
+  size: Usize
+end
+
+struct LinkMap
+  l_addr: Usize
+  l_ld: Usize
+  l_phdr: Usize
+  l_entry: Usize
+  l_ldnum: Usize
+  l_phnum: U16
+  l_map_start: Usize
+  l_map_end: Usize
+  l_interp: Usize
+end
+
+@[repr(C)]
+struct Auxv
+  a_type: Usize
+  a_val: Usize
+end
+
+@[repr(C)]
+struct RDebug
+  r_version: I32
+  r_map: Ptr[Void]?
+  r_brk: Usize
+  r_state: I32
+  r_ldbase: Usize
+end
+
+@[repr(C)]
+struct RDebugExtended
+  base: RDebug
+  r_next: Ptr[RDebugExtended]?
+end
+
+@[export("_r_debug_state")]
+@[used]
+@[nogc]
+def r_debug_state_fn() -> Void
+end
+
+@[export("_r_debug")]
+@[used]
+_r_debug: RDebugExtended = RDebugExtended.new(RDebug.new(0, nil, 0, 0, 0), nil)
+
+preload_info: StaticArray[VodkaPreloadInfo, 6] = StaticArray[VodkaPreloadInfo, 6].zero()
+page_size: Usize = 4096
+page_mask: Usize = 4095
+preloader_start: Usize = 0
+preloader_end: Usize = 0
+
+# Temporary TLS scratch buffer installed before calling wld_start.
+@[export("vodka_thread_data")]
+@[used]
+@[align(16)]
+vodka_thread_data: StaticArray[Usize, 256] = StaticArray[Usize, 256].zero()
+
+@[cfg(arch = "x86_64")]
+global_asm("
+.text
+.globl _start
+.type _start, @function
+_start:
+  .cfi_startproc
+  .cfi_undefined %rip
+  movq %rsp, %rax
+  leaq -144(%rsp), %rsp
+  movq %rax, (%rsp)
+  leaq vodka_thread_data(%rip), %rsi
+  movq $0x1002, %rdi
+  movq $158, %rax
+  syscall
+  movq %rsp, %rdi
+  call wld_start
+  movq (%rsp), %rsp
+  pushq %rax
+  xorq %rax, %rax
+  xorq %rcx, %rcx
+  xorq %rdx, %rdx
+  xorq %rsi, %rsi
+  xorq %rdi, %rdi
+  xorq %r8, %r8
+  xorq %r9, %r9
+  xorq %r10, %r10
+  xorq %r11, %r11
+  ret
+  .cfi_endproc
+")
+
+@[cfg(arch = "x86")]
+global_asm("
+.data
+.balign 4
+.globl vodka_thread_ldt
+.type vodka_thread_ldt, @object
+vodka_thread_ldt:
+  .long 0xffffffff
+  .long 0
+  .long 0xfffff
+  .long 0x51
+.text
+.globl _start
+.type _start, @function
+_start:
+  .cfi_startproc
+  .cfi_undefined %eip
+  movl $vodka_thread_data, %eax
+  movl $vodka_thread_ldt, %ebx
+  movl %eax, 4(%ebx)
+  movl $243, %eax
+  int $0x80
+  orl %eax, %eax
+  jl 1f
+  movl (%ebx), %eax
+  shl $3, %eax
+  orl $3, %eax
+  mov %ax, %gs
+  mov %ax, %fs
+1:
+  movl %esp, %eax
+  leal -136(%esp), %esp
+  pushl %eax
+  pushl %esp
+  call wld_start
+  popl %ecx
+  popl %esp
+  push %eax
+  xor %eax, %eax
+  xor %ecx, %ecx
+  xor %edx, %edx
+  mov %ax, %gs
+  ret
+  .cfi_endproc
+")
+
+@[cfg(arch = "aarch64")]
+global_asm("
+.text
+.globl _start
+.type _start, @function
+_start:
+  mov x0, sp
+  sub sp, sp, #144
+  str x0, [sp]
+  adrp x0, vodka_thread_data
+  add x0, x0, :lo12:vodka_thread_data
+  msr tpidr_el0, x0
+  mov x0, sp
+  bl wld_start
+  ldr x1, [sp]
+  mov sp, x1
+  mov x30, x0
+  mov x0, #0
+  mov x1, #0
+  mov x2, #0
+  mov x3, #0
+  mov x4, #0
+  mov x5, #0
+  mov x6, #0
+  mov x7, #0
+  mov x8, #0
+  mov x9, #0
+  mov x10, #0
+  mov x11, #0
+  mov x12, #0
+  mov x13, #0
+  mov x14, #0
+  mov x15, #0
+  mov x16, #0
+  mov x17, #0
+  mov x18, #0
+  ret
+")
+
+extern "C" def start_sym() -> Void = "_start"
+
+@[nogc]
+def is_syscall_error(ret: Usize) -> Bool
+  err_lim: Isize = -4095
+  ret >= bitcast[Usize](err_lim)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def syscall1(nr: Usize, a1: Usize) -> Usize
+  asm[Usize]("syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}", nr, a1)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def syscall2(nr: Usize, a1: Usize, a2: Usize) -> Usize
+  asm[Usize]("syscall", "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}", nr, a1, a2)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def syscall3(nr: Usize, a1: Usize, a2: Usize, a3: Usize) -> Usize
+  asm[Usize]("syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}", nr, a1, a2, a3)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def syscall6(nr: Usize, a1: Usize, a2: Usize, a3: Usize, a4: Usize, a5: Usize, a6: Usize) -> Usize
+  asm[Usize]("syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}", nr, a1, a2, a3, a4, a5, a6)
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def syscall1(nr: Usize, a1: Usize) -> Usize
+  asm[Usize]("pushl %ebx\nmovl $2, %ebx\nint $$0x80\npopl %ebx", "={eax},{eax},r,~{memory}", nr, a1)
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def syscall2(nr: Usize, a1: Usize, a2: Usize) -> Usize
+  asm[Usize]("pushl %ebx\nmovl $2, %ebx\nint $$0x80\npopl %ebx", "={eax},{eax},r,{ecx},~{memory}", nr, a1, a2)
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def syscall3(nr: Usize, a1: Usize, a2: Usize, a3: Usize) -> Usize
+  asm[Usize]("pushl %ebx\nmovl $2, %ebx\nint $$0x80\npopl %ebx", "={eax},{eax},r,{ecx},{edx},~{memory}", nr, a1, a2, a3)
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def syscall6(nr: Usize, a1: Usize, a2: Usize, a3: Usize, a4: Usize, a5: Usize, a6: Usize) -> Usize
+  args = StaticArray[U32, 7].zero()
+  args[0] = a1.to_u32
+  args[1] = a2.to_u32
+  args[2] = a3.to_u32
+  args[3] = a4.to_u32
+  args[4] = a5.to_u32
+  args[5] = a6.to_u32
+  args[6] = nr.to_u32
+  asm[Usize](
+    "pushl %ebp\npushl %ebx\nmovl 0(%eax), %ebx\nmovl 4(%eax), %ecx\nmovl 8(%eax), %edx\nmovl 12(%eax), %esi\nmovl 16(%eax), %edi\nmovl 20(%eax), %ebp\nmovl 24(%eax), %eax\nint $$0x80\npopl %ebx\npopl %ebp",
+    "={eax},{eax},~{ecx},~{edx},~{esi},~{edi},~{memory}",
+    bitcast[Usize](&args[0])
+  )
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def syscall1(nr: Usize, a1: Usize) -> Usize
+  asm[Usize]("svc #0", "={x0},{x8},{x0},~{memory}", nr, a1)
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def syscall2(nr: Usize, a1: Usize, a2: Usize) -> Usize
+  asm[Usize]("svc #0", "={x0},{x8},{x0},{x1},~{memory}", nr, a1, a2)
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def syscall3(nr: Usize, a1: Usize, a2: Usize, a3: Usize) -> Usize
+  asm[Usize]("svc #0", "={x0},{x8},{x0},{x1},{x2},~{memory}", nr, a1, a2, a3)
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def syscall6(nr: Usize, a1: Usize, a2: Usize, a3: Usize, a4: Usize, a5: Usize, a6: Usize) -> Usize
+  asm[Usize]("svc #0", "={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5},~{memory}", nr, a1, a2, a3, a4, a5, a6)
+end
+
+@[nogc]
+def wld_exit(code: Usize) -> Void
+  nr: Usize = 60
+  if Target.arch == "x86"
+    nr = 1
+  elsif Target.arch == "aarch64"
+    nr = 93
+  end
+  while true
+    _ = syscall1(nr, code)
+  end
+end
+
+@[nogc]
+def wld_read(fd: Isize, buf: Ptr[U8], len: Usize) -> Isize
+  nr: Usize = 0
+  if Target.arch == "x86"
+    nr = 3
+  elsif Target.arch == "aarch64"
+    nr = 63
+  end
+  r = syscall3(nr, bitcast[Usize](fd), bitcast[Usize](buf), len)
+  if is_syscall_error(r)
+    return -1
+  end
+  bitcast[Isize](r)
+end
+
+@[nogc]
+def wld_write(fd: Isize, buf: Ptr[U8], len: Usize) -> Isize
+  nr: Usize = 1
+  if Target.arch == "x86"
+    nr = 4
+  elsif Target.arch == "aarch64"
+    nr = 64
+  end
+  r = syscall3(nr, bitcast[Usize](fd), bitcast[Usize](buf), len)
+  if is_syscall_error(r)
+    return -1
+  end
+  bitcast[Isize](r)
+end
+
+@[nogc]
+def wld_open(name: Ptr[U8], flags: Usize) -> Isize
+  r: Usize = 0
+  if Target.arch == "x86_64"
+    r = syscall2(2, bitcast[Usize](name), flags)
+  elsif Target.arch == "x86"
+    r = syscall2(5, bitcast[Usize](name), flags)
+  else
+    r = syscall3(56, bitcast[Usize](at_fdcwd), bitcast[Usize](name), flags)
+  end
+  if is_syscall_error(r)
+    return -1
+  end
+  bitcast[Isize](r)
+end
+
+@[nogc]
+def wld_close(fd: Isize) -> Isize
+  nr: Usize = 3
+  if Target.arch == "x86"
+    nr = 6
+  elsif Target.arch == "aarch64"
+    nr = 57
+  end
+  r = syscall1(nr, bitcast[Usize](fd))
+  if is_syscall_error(r)
+    return -1
+  end
+  bitcast[Isize](r)
+end
+
+@[nogc]
+def wld_mmap(start: Usize, len: Usize, prot: Usize, flags: Usize, fd: Isize, offset: Usize) -> Usize
+  r: Usize = 0
+  if Target.arch == "x86_64"
+    r = syscall6(9, start, len, prot, flags, bitcast[Usize](fd), offset)
+  elsif Target.arch == "x86"
+    r = syscall6(192, start, len, prot, flags, bitcast[Usize](fd), offset >> 12)
+  else
+    r = syscall6(222, start, len, prot, flags, bitcast[Usize](fd), offset)
+  end
+  if is_syscall_error(r)
+    return map_failed
+  end
+  r
+end
+
+@[nogc]
+def wld_mprotect(addr: Usize, len: Usize, prot: Usize) -> Isize
+  nr: Usize = 10
+  if Target.arch == "x86"
+    nr = 125
+  elsif Target.arch == "aarch64"
+    nr = 226
+  end
+  r = syscall3(nr, addr, len, prot)
+  if is_syscall_error(r)
+    return -1
+  end
+  bitcast[Isize](r)
+end
+
+@[nogc]
+def wld_prctl(code: Usize, arg: Usize) -> Isize
+  nr: Usize = 157
+  if Target.arch == "x86"
+    nr = 172
+  elsif Target.arch == "aarch64"
+    nr = 167
+  end
+  r = syscall2(nr, code, arg)
+  if is_syscall_error(r)
+    return -1
+  end
+  bitcast[Isize](r)
+end
+
+@[nogc]
+def write_err(s: String) -> Void
+  if s.len > 0
+    _ = wld_write(2, s.cstr, s.len)
+  end
+end
+
+@[nogc]
+def write_err_z(s: Ptr[U8]) -> Void
+  n = c_str_len(s)
+  if n > 0
+    _ = wld_write(2, s, n)
+  end
+end
+
+@[nogc]
+def write_err_hex(val: Usize) -> Void
+  hex = "0123456789abcdef"
+  buf = StaticArray[U8, 16].zero()
+  digits = sizeof[Usize]() * 2
+  i = digits
+  v = val
+  while i > 0
+    i -= 1
+    buf[i] = hex[(v & 0xF).to_usize]
+    v = v >> 4
+  end
+  _ = wld_write(2, &buf[0], digits)
+end
+
+@[nogc]
+def fatal(msg: String) -> Void
+  write_err("vodka-preloader: ")
+  write_err(msg)
+  write_err("\n")
+  wld_exit(1)
+end
+
+@[nogc]
+def fatal_with_name(name: Ptr[U8], msg: String) -> Void
+  write_err_z(name)
+  write_err(": ")
+  write_err(msg)
+  write_err("\n")
+  wld_exit(1)
+end
+
+@[nogc]
+def zero_bytes(addr: Usize, len: Usize) -> Void
+  dst = bitcast[Ptr[U8]](addr)
+  i: Usize = 0
+  while i < len
+    p = &dst[i]
+    p.volatile_store(0.to_u8)
+    i += 1
+  end
+end
+
+@[export("memset")]
+@[used]
+@[nogc]
+def wld_memset(dst: Ptr[U8], val: I32, count: Usize) -> Ptr[U8]
+  b = (val & 0xFF).to_u8
+  i: Usize = 0
+  while i < count
+    p = &dst[i]
+    p.volatile_store(b)
+    i += 1
+  end
+  dst
+end
+
+@[export("memcpy")]
+@[used]
+@[nogc]
+def wld_memcpy(dst: Ptr[U8], src: Ptr[U8], count: Usize) -> Ptr[U8]
+  i: Usize = 0
+  while i < count
+    p = &dst[i]
+    p.volatile_store(src[i])
+    i += 1
+  end
+  dst
+end
+
+@[export("strlen")]
+@[used]
+@[nogc]
+def wld_strlen(s: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while true
+    p = &s[i]
+    if p.volatile_load() == 0
+      break
+    end
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def get_auxiliary(av: Ptr[Auxv], kind: Usize, default_val: Usize) -> Usize
+  i: Usize = 0
+  while av[i].a_type != at_null
+    if av[i].a_type == kind
+      return av[i].a_val
+    end
+    i += 1
+  end
+  default_val
+end
+
+@[nogc]
+def set_auxiliary_values(
+  av_in: Ptr[Auxv],
+  new_av: Ptr[Auxv],
+  new_av_len: Usize,
+  delete_types: Ptr[Usize],
+  delete_len: Usize,
+  stack_ptr: Ptr[Usize]
+) -> Void
+  av = av_in
+  av_count: Usize = 0
+  while av[av_count].a_type != at_null
+    av_count += 1
+  end
+
+  delete_count: Usize = 0
+  di: Usize = 0
+  while di < delete_len
+    del_type = delete_types[di]
+    i: Usize = 0
+    while i < av_count
+      if av[i].a_type == del_type
+        av[i] = av[av_count - 1]
+        av_count -= 1
+        av[av_count].a_type = at_null
+        delete_count += 1
+        break
+      end
+      i += 1
+    end
+    di += 1
+  end
+
+  new_count: Usize = 0
+  ni: Usize = 0
+  while ni < new_av_len
+    entry = new_av[ni]
+    found = false
+    j: Usize = 0
+    while j < av_count
+      if av[j].a_type == entry.a_type
+        found = true
+        break
+      end
+      j += 1
+    end
+    if !found
+      new_count += 1
+    end
+    ni += 1
+  end
+
+  src_addr = stack_ptr.*
+  delta_entries = new_count.to_isize - delete_count.to_isize
+  delta_bytes = delta_entries * sizeof[Auxv]().to_isize
+  unaligned_dst = bitcast[Usize](bitcast[Isize](src_addr) - delta_bytes)
+  dst_addr = unaligned_dst & (~15.to_usize)
+
+  av_end_addr = bitcast[Usize](&av[av_count + 1])
+  copy_len = av_end_addr - src_addr
+  src_bytes = bitcast[Ptr[U8]](src_addr)
+  dst_bytes = bitcast[Ptr[U8]](dst_addr)
+
+  if dst_addr < src_addr
+    ci: Usize = 0
+    while ci < copy_len
+      dst_bytes[ci] = src_bytes[ci]
+      ci += 1
+    end
+  elsif dst_addr > src_addr
+    ci = copy_len
+    while ci > 0
+      ci -= 1
+      dst_bytes[ci] = src_bytes[ci]
+    end
+  end
+
+  stack_ptr.* = dst_addr
+  av_addr = bitcast[Usize](av)
+  shifted_av = bitcast[Usize](bitcast[Isize](av_addr) + (bitcast[Isize](dst_addr) - bitcast[Isize](src_addr)))
+  av = bitcast[Ptr[Auxv]](shifted_av)
+
+  ui: Usize = 0
+  while ui < new_av_len
+    entry = new_av[ui]
+    idx: Usize = 0
+    while idx < av_count and av[idx].a_type != entry.a_type
+      idx += 1
+    end
+    if idx < av_count
+      av[idx].a_val = entry.a_val
+    else
+      av[av_count] = entry
+      av_count += 1
+    end
+    ui += 1
+  end
+  av[av_count] = Auxv.new(at_null, 0)
+end
+
+struct LoadCmd
+  mapstart: Usize
+  mapend: Usize
+  dataend: Usize
+  allocend: Usize
+  mapoff: Usize
+  prot: Usize
+end
+
+@[nogc]
+def map_so_lib(name: Ptr[U8], l: Ptr[LinkMap]) -> Void
+  fd = wld_open(name, o_rdonly)
+  if fd < 0
+    fatal_with_name(name, "could not open")
+  end
+
+  buf = StaticArray[U8, 2048].zero()
+  if wld_read(fd, &buf[0], 2048) != 2048.to_isize
+    fatal_with_name(name, "failed to read ELF header")
+  end
+
+  header = bitcast[Ptr[ElfEhdr]](&buf[0])
+  if header.e_ident[0] != 0x7F or header.e_ident[1] != 69 or header.e_ident[2] != 76 or header.e_ident[3] != 70
+    fatal_with_name(name, "not an ELF binary")
+  end
+
+  expected_machine: U16 = em_x86_64
+  if Target.arch == "x86"
+    expected_machine = em_386
+  elsif Target.arch == "aarch64"
+    expected_machine = em_aarch64
+  end
+  if header.e_machine != expected_machine
+    fatal_with_name(name, "ELF architecture mismatch")
+  end
+
+  loadcmds = StaticArray[LoadCmd, 16].zero()
+  nloadcmds: Usize = 0
+  if header.e_phnum.to_usize > 16
+    fatal_with_name(name, "too many ELF program headers")
+  end
+  ph_table_size = header.e_phnum.to_usize * sizeof[ElfPhdr]()
+  if header.e_phoff + ph_table_size > 2048
+    fatal_with_name(name, "ELF program headers exceed read buffer")
+  end
+
+  phdrs = bitcast[Ptr[ElfPhdr]](&buf[header.e_phoff])
+
+  l.* = LinkMap.new(0, 0, 0, header.e_entry, 0, header.e_phnum, 0, 0, 0)
+
+  not_page_mask = (~page_mask)
+  phi: Usize = 0
+  while phi < header.e_phnum.to_usize
+    ph = phdrs[phi]
+    if ph.p_type == pt_dynamic
+      l.l_ld = ph.p_vaddr.to_usize
+      l.l_ldnum = ph.p_memsz.to_usize / sizeof[ElfDyn]()
+    elsif ph.p_type == pt_phdr
+      l.l_phdr = ph.p_vaddr.to_usize
+    elsif ph.p_type == pt_interp
+      l.l_interp = ph.p_vaddr.to_usize
+    elsif ph.p_type == pt_load
+      align_val: Usize = page_size
+      if ph.p_align.to_usize > 0
+        align_val = ph.p_align.to_usize
+      end
+      if (align_val & page_mask) != 0
+        fatal_with_name(name, "ELF PT_LOAD alignment not page-aligned")
+      end
+      if ((ph.p_vaddr.to_usize - ph.p_offset.to_usize) & (align_val - 1)) != 0
+        fatal_with_name(name, "ELF PT_LOAD vaddr/offset misaligned")
+      end
+
+      prot: Usize = 0
+      if (ph.p_flags & pf_r) != 0
+        prot = prot | prot_read
+      end
+      if (ph.p_flags & pf_w) != 0
+        prot = prot | prot_write
+      end
+      if (ph.p_flags & pf_x) != 0
+        prot = prot | prot_exec
+      end
+
+      pv = ph.p_vaddr.to_usize
+      po = ph.p_offset.to_usize
+      pf = ph.p_filesz.to_usize
+      pm = ph.p_memsz.to_usize
+      loadcmds[nloadcmds] = LoadCmd.new(
+        pv & (~(align_val - 1)),
+        (pv + pf + page_mask) & not_page_mask,
+        pv + pf,
+        pv + pm,
+        po & (~(align_val - 1)),
+        prot
+      )
+      nloadcmds += 1
+    end
+    phi += 1
+  end
+
+  if nloadcmds == 0
+    fatal_with_name(name, "no PT_LOAD segments")
+  end
+
+  maplength = loadcmds[nloadcmds - 1].allocend - loadcmds[0].mapstart
+  first_already_mapped = false
+
+  if header.e_type == et_dyn
+    mapped = wld_mmap(loadcmds[0].mapstart, maplength, loadcmds[0].prot, map_private, fd, loadcmds[0].mapoff)
+    if mapped == map_failed
+      fatal_with_name(name, "failed to mmap ET_DYN image")
+    end
+    l.l_map_start = mapped
+    l.l_map_end = mapped + maplength
+    l.l_addr = mapped - loadcmds[0].mapstart
+    if loadcmds[nloadcmds - 1].allocend > loadcmds[0].mapend
+      _ = wld_mprotect(
+        l.l_addr + loadcmds[0].mapend,
+        loadcmds[nloadcmds - 1].allocend - loadcmds[0].mapend,
+        prot_none
+      )
+    end
+    first_already_mapped = true
+  else
+    if loadcmds[0].mapstart + maplength > preloader_start and loadcmds[0].mapstart <= preloader_end
+      fatal_with_name(name, "binary overlaps vodka-preloader")
+    end
+    l.l_map_start = loadcmds[0].mapstart
+    l.l_map_end = l.l_map_start + maplength
+    l.l_addr = 0
+  end
+
+  idx: Usize = 0
+  while idx < nloadcmds
+    c = loadcmds[idx]
+    if !(idx == 0 and first_already_mapped)
+      if c.mapend > c.mapstart
+        res = wld_mmap(
+          l.l_addr + c.mapstart,
+          c.mapend - c.mapstart,
+          c.prot,
+          map_fixed | map_private,
+          fd,
+          c.mapoff
+        )
+        if res == map_failed
+          fatal_with_name(name, "failed to mmap PT_LOAD segment")
+        end
+      end
+    end
+
+    if l.l_phdr == 0 and c.mapoff <= header.e_phoff and (c.mapend - c.mapstart + c.mapoff) >= (header.e_phoff + ph_table_size)
+      l.l_phdr = c.mapstart + header.e_phoff - c.mapoff
+    end
+
+    if c.allocend > c.dataend
+      zero = l.l_addr + c.dataend
+      zeroend = (l.l_addr + c.allocend + page_mask) & not_page_mask
+      zeropage = (zero + page_mask) & not_page_mask
+      if zeroend < zeropage
+        zeropage = zeroend
+      end
+
+      if zeropage > zero
+        if (c.prot & prot_write) == 0
+          _ = wld_mprotect(zero & not_page_mask, page_size, c.prot | prot_write)
+        end
+        zero_bytes(zero, zeropage - zero)
+        if (c.prot & prot_write) == 0
+          _ = wld_mprotect(zero & not_page_mask, page_size, c.prot)
+        end
+      end
+
+      if zeroend > zeropage
+        _ = wld_mmap(
+          zeropage,
+          zeroend - zeropage,
+          c.prot,
+          map_anonymous | map_private | map_fixed,
+          -1,
+          0
+        )
+      end
+    end
+    idx += 1
+  end
+
+  if l.l_phdr == 0
+    fatal_with_name(name, "no program header mapped")
+  end
+
+  l.l_phdr = l.l_phdr + l.l_addr
+  l.l_entry = l.l_entry + l.l_addr
+  _ = wld_close(fd)
+end
+
+@[nogc]
+def sym_is_global_type(sym: ElfSym, sym_type: U8) -> Bool
+  ((sym.st_info >> 4) & 0xF) == stb_global and (sym.st_info & 0xF) == sym_type
+end
+
+@[nogc]
+def find_symbol(map: Ptr[LinkMap], name: Ptr[U8], sym_type: U8) -> Usize
+  phdrs = bitcast[Ptr[ElfPhdr]](map.l_phdr)
+  dyn_addr: Usize = 0
+  phi: Usize = 0
+  while phi < map.l_phnum.to_usize
+    if phdrs[phi].p_type == pt_dynamic
+      dyn_addr = phdrs[phi].p_vaddr.to_usize + map.l_addr
+      break
+    end
+    phi += 1
+  end
+  if dyn_addr == 0
+    return 0
+  end
+
+  strings_addr: Usize = 0
+  symtab_addr: Usize = 0
+  hashtab_addr: Usize = 0
+  gnu_hashtab_addr: Usize = 0
+
+  dyn = bitcast[Ptr[ElfDyn]](dyn_addr)
+  di: Usize = 0
+  while dyn[di].d_tag != dt_null
+    tag = dyn[di].d_tag
+    val = dyn[di].d_val
+    if tag == dt_strtab
+      strings_addr = val + map.l_addr
+    elsif tag == dt_symtab
+      symtab_addr = val + map.l_addr
+    elsif tag == dt_hash
+      hashtab_addr = val + map.l_addr
+    elsif tag == dt_gnu_hash
+      gnu_hashtab_addr = val + map.l_addr
+    end
+    di += 1
+  end
+
+  if strings_addr == 0 or symtab_addr == 0
+    return 0
+  end
+  strs = bitcast[Ptr[U8]](strings_addr)
+  syms = bitcast[Ptr[ElfSym]](symtab_addr)
+
+  if gnu_hashtab_addr != 0
+    gh = bitcast[Ptr[U32]](gnu_hashtab_addr)
+    hash = gnu_hash(name)
+    nbuckets = gh[0]
+    symbias = gh[1]
+    nwords = gh[2]
+    if nbuckets == 0
+      return 0
+    end
+
+    bitmask_addr = bitcast[Usize](&gh[4])
+    buckets_addr = bitmask_addr + (nwords.to_usize * sizeof[Usize]())
+    buckets = bitcast[Ptr[U32]](buckets_addr)
+    chains_base_addr = buckets_addr + (nbuckets.to_usize * sizeof[U32]())
+
+    idx = buckets[(hash % nbuckets).to_usize]
+    if idx == 0
+      return 0
+    end
+    while true
+      chain_ptr = bitcast[Ptr[U32]](chains_base_addr + ((idx - symbias).to_usize * sizeof[U32]()))
+      chain_val = chain_ptr.*
+      if (chain_val & (~1.to_u32)) == (hash & (~1.to_u32)) and sym_is_global_type(syms[idx.to_usize], sym_type)
+        sym_name = &strs[syms[idx.to_usize].st_name.to_usize]
+        if c_str_eql(sym_name, name)
+          return syms[idx.to_usize].st_value.to_usize + map.l_addr
+        end
+      end
+      if (chain_val & 1) != 0
+        break
+      end
+      idx += 1
+    end
+  elsif hashtab_addr != 0
+    ht = bitcast[Ptr[U32]](hashtab_addr)
+    hash = elf_hash(name)
+    nbuckets = ht[0]
+    if nbuckets == 0
+      return 0
+    end
+    buckets = &ht[2]
+    chains = &buckets[nbuckets.to_usize]
+
+    idx = buckets[(hash % nbuckets).to_usize]
+    while idx != 0
+      if sym_is_global_type(syms[idx.to_usize], sym_type)
+        sym_name = &strs[syms[idx.to_usize].st_name.to_usize]
+        if c_str_eql(sym_name, name)
+          return syms[idx.to_usize].st_value.to_usize + map.l_addr
+        end
+      end
+      idx = chains[idx.to_usize]
+    end
+  end
+
+  0
+end
+
+@[nogc]
+def init_default_preload_ranges() -> Void
+  if Target.ptr_bits == 32
+    preload_info[0] = VodkaPreloadInfo.new(0x00000000, 0x00010000)
+    preload_info[1] = VodkaPreloadInfo.new(0x00010000, 0x00100000)
+    preload_info[2] = VodkaPreloadInfo.new(0x00110000, 0x67EF0000)
+    preload_info[3] = VodkaPreloadInfo.new(0x7F000000, 0x03000000)
+  else
+    preload_info[0] = VodkaPreloadInfo.new(0x000000010000, 0x00100000)
+    preload_info[1] = VodkaPreloadInfo.new(0x000000110000, 0x67EF0000)
+    preload_info[2] = VodkaPreloadInfo.new(0x00007F000000, 0x00FF0000)
+    preload_info[3] = VodkaPreloadInfo.new(0x7FFFFE000000, 0x01FF0000)
+  end
+  preload_info[4] = VodkaPreloadInfo.new(0, 0)
+  preload_info[5] = VodkaPreloadInfo.new(0, 0)
+end
+
+@[nogc]
+def compute_preloader_bounds(av: Ptr[Auxv]) -> Void
+  not_page_mask = (~page_mask)
+  phnum = get_auxiliary(av, at_phnum, 0)
+  phdr_addr = get_auxiliary(av, at_phdr, 0)
+  if phnum != 0 and phdr_addr != 0
+    phdrs = bitcast[Ptr[ElfPhdr]](phdr_addr)
+    bias: Usize = 0
+    i: Usize = 0
+    while i < phnum
+      if phdrs[i].p_type == pt_phdr
+        bias = phdr_addr - phdrs[i].p_vaddr.to_usize
+        break
+      end
+      i += 1
+    end
+    lo: Usize = (~0.to_usize)
+    hi: Usize = 0
+    j: Usize = 0
+    while j < phnum
+      if phdrs[j].p_type == pt_load
+        pv = phdrs[j].p_vaddr.to_usize
+        pm = phdrs[j].p_memsz.to_usize
+        seg_lo = (bias + pv) & not_page_mask
+        seg_hi = (bias + pv + pm + page_mask) & not_page_mask
+        if seg_lo < lo
+          lo = seg_lo
+        end
+        if seg_hi > hi
+          hi = seg_hi
+        end
+      end
+      j += 1
+    end
+    if lo < hi
+      preloader_start = lo
+      preloader_end = hi
+      return
+    end
+  end
+  preloader_start = bitcast[Usize](&start_sym) & not_page_mask
+  preloader_end = preloader_start + 0x40000
+end
+
+@[nogc]
+def preload_reserve(res_str: Ptr[U8]) -> Void
+  parsed = parse_preload_reserve(res_str, page_mask)
+  if !parsed.ok
+    write_err("vodka-preloader: invalid VODKAPRELOADRESERVE value '")
+    write_err_z(res_str)
+    write_err("'\n")
+    wld_exit(1)
+  end
+
+  start: Usize = 0
+  end_v: Usize = 0
+  if parsed.has_range
+    start = parsed.start_addr
+    end_v = parsed.end_addr
+  end
+
+  if end_v > start and end_v > preloader_start and start <= preloader_end
+    write_err("vodka-preloader: VODKAPRELOADRESERVE range ")
+    write_err_hex(start)
+    write_err("-")
+    write_err_hex(end_v)
+    write_err(" overlaps preloader\n")
+    start = 0
+    end_v = 0
+  end
+
+  i: Usize = 0
+  while preload_info[i].size != 0
+    if preload_info[i].addr > 0x00110000
+      break
+    end
+    range_end = preload_info[i].addr + preload_info[i].size
+    if end_v <= range_end
+      start = 0
+      end_v = 0
+      break
+    end
+    if start < range_end
+      start = range_end
+    end
+    i += 1
+  end
+
+  while preload_info[i].size != 0
+    i += 1
+  end
+  if i + 1 < 6 and end_v > start
+    preload_info[i] = VodkaPreloadInfo.new(start, end_v - start)
+  end
+end
+
+@[nogc]
+def is_addr_reserved(addr: Usize) -> Bool
+  i: Usize = 0
+  while preload_info[i].size != 0
+    if addr >= preload_info[i].addr and addr < preload_info[i].addr + preload_info[i].size
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def remove_preload_range(start_idx: Usize) -> Void
+  i = start_idx
+  while preload_info[i].size != 0
+    preload_info[i] = preload_info[i + 1]
+    i += 1
+  end
+end
+
+@[nogc]
+def is_in_preload_range(av: Ptr[Auxv], kind: Usize) -> Bool
+  i: Usize = 0
+  while av[i].a_type != at_null
+    if av[i].a_type == kind
+      return is_addr_reserved(av[i].a_val)
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def set_process_name(argc: Usize, argv: Ptr[Ptr[U8]]) -> Void
+  name = argv[1]
+  p = name
+  while p[0] != 0
+    if p[0] == 47 and p[1] != 0
+      name = &p[1]
+    end
+    p = &p[1]
+  end
+  if wld_prctl(pr_set_name, bitcast[Usize](name)) == -1
+    return
+  end
+
+  a0 = bitcast[Usize](argv[0])
+  a1 = bitcast[Usize](argv[1])
+  if a1 <= a0
+    return
+  end
+  off = a1 - a0
+
+  last = argv[argc - 1]
+  end_addr = bitcast[Usize](last) + c_str_len(last)
+  if end_addr < a1
+    return
+  end
+
+  cur = a1
+  while cur <= end_addr
+    src = bitcast[Ptr[U8]](cur)
+    dst = bitcast[Ptr[U8]](cur - off)
+    dst.* = src.*
+    cur += 1
+  end
+  zero_bytes(end_addr - off + 1, off - 1)
+
+  i: Usize = 1
+  while i < argc
+    old_addr = bitcast[Usize](argv[i])
+    argv[i] = bitcast[Ptr[U8]](old_addr - off)
+    i += 1
+  end
+end
+
+@[nogc]
+def apply_self_relocations(av: Ptr[Auxv]) -> Void
+  if Target.ptr_bits != 64
+    return
+  end
+  phnum = get_auxiliary(av, at_phnum, 0)
+  phdr_addr = get_auxiliary(av, at_phdr, 0)
+  if phnum == 0 or phdr_addr == 0
+    return
+  end
+
+  phdrs = bitcast[Ptr[ElfPhdr]](phdr_addr)
+  bias = phdr_addr - sizeof[ElfEhdr]()
+  dyn_vaddr: Usize = 0
+  has_dyn = false
+  phi: Usize = 0
+  while phi < phnum
+    if phdrs[phi].p_type == pt_phdr
+      bias = phdr_addr - phdrs[phi].p_vaddr.to_usize
+    elsif phdrs[phi].p_type == pt_dynamic
+      dyn_vaddr = phdrs[phi].p_vaddr.to_usize
+      has_dyn = true
+    end
+    phi += 1
+  end
+  if !has_dyn or bias == 0
+    return
+  end
+
+  dyn = bitcast[Ptr[ElfDyn]](dyn_vaddr + bias)
+  rela_addr: Usize = 0
+  rela_sz: Usize = 0
+  rela_ent: Usize = sizeof[ElfRela]()
+  di: Usize = 0
+  while dyn[di].d_tag != dt_null
+    if dyn[di].d_tag == dt_rela
+      rela_addr = dyn[di].d_val + bias
+    end
+    if dyn[di].d_tag == dt_relasz
+      rela_sz = dyn[di].d_val
+    end
+    if dyn[di].d_tag == dt_relaent and dyn[di].d_val != 0
+      rela_ent = dyn[di].d_val
+    end
+    di += 1
+  end
+  if rela_addr == 0 or rela_sz == 0
+    return
+  end
+
+  expected_reloc: Usize = r_x86_64_relative
+  if Target.arch == "aarch64"
+    expected_reloc = r_aarch64_relative
+  elsif Target.arch != "x86_64"
+    return
+  end
+
+  off: Usize = 0
+  while off + sizeof[ElfRela]() <= rela_sz
+    rel = bitcast[Ptr[ElfRela]](rela_addr + off)
+    r_type = rel.r_info & 0xFFFFFFFF
+    if r_type == expected_reloc
+      slot = bitcast[Ptr[Usize]](bias + rel.r_offset)
+      val = bitcast[Usize](bitcast[Isize](bias) + rel.r_addend)
+      slot.* = val
+    end
+    off += rela_ent
+  end
+end
+
+@[nogc]
+def init_r_debug(av: Ptr[Auxv]) -> Void
+  _r_debug.base.r_version = 2
+  _r_debug.base.r_brk = bitcast[Usize](&r_debug_state_fn)
+
+  phnum = get_auxiliary(av, at_phnum, 0)
+  phdr_addr = get_auxiliary(av, at_phdr, 0)
+  if phnum == 0 or phdr_addr == 0
+    return
+  end
+
+  l_addr = phdr_addr - sizeof[ElfEhdr]()
+  _r_debug.base.r_ldbase = l_addr
+
+  phdrs = bitcast[Ptr[ElfPhdr]](phdr_addr)
+  dyn_vaddr: Usize = 0
+  found = false
+  phi: Usize = 0
+  while phi < phnum
+    if phdrs[phi].p_type == pt_dynamic
+      dyn_vaddr = phdrs[phi].p_vaddr.to_usize
+      found = true
+      break
+    end
+    phi += 1
+  end
+  if !found
+    return
+  end
+
+  dyn = bitcast[Ptr[ElfDyn]](dyn_vaddr + l_addr)
+  di: Usize = 0
+  while dyn[di].d_tag != dt_null
+    if dyn[di].d_tag == dt_debug
+      dyn[di].d_val = bitcast[Usize](&_r_debug)
+      break
+    end
+    di += 1
+  end
+end
+
+@[export("wld_start")]
+@[used]
+@[nogc]
+def wld_start(stack_slot: Ptr[Usize]) -> Usize
+  pargc = bitcast[Ptr[Usize]](stack_slot.*)
+  argc = pargc[0]
+  argv = bitcast[Ptr[Ptr[U8]]](bitcast[Usize](pargc) + sizeof[Usize]())
+  raw_ptrs = bitcast[Ptr[Ptr[U8]?]](argv)
+
+  # Find envp end -> auxv first, before relocating/initializing globals.
+  env_end_idx = argc + 1
+  while raw_ptrs[env_end_idx] != nil
+    env_end_idx += 1
+  end
+
+  av = bitcast[Ptr[Auxv]](&raw_ptrs[env_end_idx + 1])
+  apply_self_relocations(av)
+  init_default_preload_ranges()
+
+  if argc < 2
+    write_err("Usage: ")
+    write_err_z(argv[0])
+    write_err(" vodka_binary [args]\n")
+    wld_exit(1)
+  end
+
+  reserve_addr: Usize = 0
+  env_idx = argc + 1
+  vodka_prefix = "VODKAPRELOADRESERVE="
+  while raw_ptrs[env_idx] != nil
+    env_str = bitcast[Ptr[U8]](raw_ptrs[env_idx])
+    if c_str_starts_with(env_str, vodka_prefix)
+      reserve_addr = bitcast[Usize](&env_str[vodka_prefix.len])
+    end
+    env_idx += 1
+  end
+
+  page_size = get_auxiliary(av, at_pagesz, 4096)
+  page_mask = page_size - 1
+  compute_preloader_bounds(av)
+  init_r_debug(av)
+
+  if reserve_addr != 0
+    preload_reserve(bitcast[Ptr[U8]](reserve_addr))
+  end
+
+  i: Usize = 0
+  while preload_info[i].size != 0
+    range_start = preload_info[i].addr
+    range_end = range_start + preload_info[i].size
+    stack_lo = bitcast[Usize](pargc)
+    stack_hi = bitcast[Usize](av)
+
+    if stack_hi >= range_start and stack_lo <= range_end
+      remove_preload_range(i)
+      next
+    end
+
+    mapped = wld_mmap(
+      range_start,
+      preload_info[i].size,
+      prot_none,
+      map_fixed | map_private | map_anonymous | map_noreserve,
+      -1,
+      0
+    )
+    if mapped == map_failed
+      should_warn = false
+      if Target.arch == "aarch64"
+        should_warn = (range_start >= 0x10000 and range_start < 0x7FFFFFFFFF)
+      else
+        should_warn = (range_start >= 0x10000)
+      end
+      if should_warn
+        write_err("vodka-preloader: Warning: failed to reserve range ")
+        write_err_hex(range_start)
+        write_err("-")
+        write_err_hex(range_end)
+        write_err("\n")
+      end
+      remove_preload_range(i)
+      next
+    end
+    i += 1
+  end
+
+  if is_addr_reserved(0x80000000.to_usize - page_size)
+    _ = wld_mprotect(0x80000000.to_usize - page_size, page_size, prot_exec | prot_read)
+  end
+
+  main_map = LinkMap.new(0, 0, 0, 0, 0, 0, 0, 0, 0)
+  map_so_lib(argv[1], &main_map)
+
+  if main_map.l_interp == 0
+    fatal_with_name(argv[1], "no PT_INTERP dynamic linker segment")
+  end
+
+  interp_path = bitcast[Ptr[U8]](main_map.l_addr + main_map.l_interp)
+  ld_map = LinkMap.new(0, 0, 0, 0, 0, 0, 0, 0, 0)
+  map_so_lib(interp_path, &ld_map)
+
+  ld_r_debug = find_symbol(&ld_map, "_r_debug".cstr, stt_object)
+  if ld_r_debug != 0
+    _r_debug.r_next = bitcast[Ptr[RDebugExtended]?](ld_r_debug)
+  end
+  r_debug_state_fn()
+
+  r_debug_sym = find_symbol(&main_map, "vodka_r_debug".cstr, stt_object)
+  if r_debug_sym != 0
+    dst_r = bitcast[Ptr[Ptr[RDebug]]](r_debug_sym)
+    dst_r.* = &_r_debug.base
+  end
+
+  preload_sym = find_symbol(&main_map, "vodka_main_preload_info".cstr, stt_object)
+  if preload_sym != 0
+    dst_p = bitcast[Ptr[Ptr[VodkaPreloadInfo]]](preload_sym)
+    dst_p.* = &preload_info[0]
+  end
+
+  new_av = StaticArray[Auxv, 7].zero()
+  new_av[0] = Auxv.new(at_phdr, main_map.l_phdr)
+  new_av[1] = Auxv.new(at_phent, sizeof[ElfPhdr]())
+  new_av[2] = Auxv.new(at_phnum, main_map.l_phnum.to_usize)
+  new_av[3] = Auxv.new(at_pagesz, page_size)
+  new_av[4] = Auxv.new(at_base, ld_map.l_addr)
+  new_av[5] = Auxv.new(at_flags, get_auxiliary(av, at_flags, 0))
+  new_av[6] = Auxv.new(at_entry, main_map.l_entry)
+
+  delete_buf = StaticArray[Usize, 2].zero()
+  delete_len: Usize = 0
+  if is_in_preload_range(av, at_sysinfo) or is_in_preload_range(av, at_sysinfo_ehdr)
+    delete_buf[0] = at_sysinfo
+    delete_buf[1] = at_sysinfo_ehdr
+    delete_len = 2
+  end
+
+  set_process_name(argc, argv)
+  pargc[1] = argc - 1
+  stack_slot.* = bitcast[Usize](&pargc[1])
+
+  set_auxiliary_values(av, &new_av[0], 7, &delete_buf[0], delete_len, stack_slot)
+  ld_map.l_entry
+end

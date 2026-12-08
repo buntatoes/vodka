@@ -27,14 +27,14 @@ pub fn build(b: *std.Build) void {
 
     const host_target = resolveGnuTarget(b, default_target, glibc_compat);
 
-    // 1. vodka-loader & vodka64 (host) — Native Zig + inline-asm loaders (replaces loader/ & loader64/)
+    // 1. vodka-loader & vodka64 (host) — Freestanding H loaders
     const host_loader = addVodkaLoader(b, "vodka-loader", host_target, optimize);
     b.installArtifact(host_loader);
 
     const host_loader64 = addVodkaLoader64(b, "vodka64", host_target, optimize);
     b.installArtifact(host_loader64);
 
-    // 2. vodka-preloader & vodka64-preloader (host) — Freestanding zero-libc Zig + asm preloaders
+    // 2. vodka-preloader & vodka64-preloader (host) — Freestanding zero-libc H + asm preloaders
     if (default_target.result.os.tag == .linux) {
         const host_preloader = addVodkaPreloader(b, "vodka-preloader", default_target.result.cpu.arch, x86_64_cpu_model, optimize);
         b.installArtifact(host_preloader);
@@ -313,19 +313,34 @@ pub fn build(b: *std.Build) void {
             );
             for (dll_manifest.all_dlls) |ds| {
                 if (!dll_manifest.includesTier(dll_set, ds.tier)) continue;
+                const is_h = std.mem.endsWith(u8, ds.src, ".hln");
                 const dll_mod = b.createModule(.{
-                    .root_source_file = b.path(ds.src),
+                    .root_source_file = if (is_h) null else b.path(ds.src),
                     .target = win_target,
                     .optimize = optimize,
                     .link_libc = false,
                     .strip = (optimize != .debug),
                 });
-                dll_mod.addImport("vodka_dll_common", dll_common_mod);
-                if (std.mem.indexOf(u8, ds.src, "xaudio") != null) {
-                    dll_mod.addImport("xaudio_dsp_core_h", xaudio_dsp_core_h_win);
-                }
-                if (needsDxbcCoreH(ds.src)) {
-                    dll_mod.addImport("dxbc_core_h", dxbc_core_h_win);
+                if (is_h) {
+                    const h_cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--target", hWindowsTargetTriple(wa.arch) });
+                    if (wa.arch == .x86_64) {
+                        h_cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+                    }
+                    h_cmd.addArg(hOptFlag(optimize));
+                    h_cmd.addArg("-I");
+                    h_cmd.addDirectoryArg(b.path("vodka/src/dlls"));
+                    h_cmd.addFileArg(b.path(ds.src));
+                    h_cmd.addArg("-o");
+                    const obj_file = h_cmd.addOutputFileArg(b.fmt("{s}_{s}.obj", .{ ds.name, @tagName(wa.arch) }));
+                    dll_mod.addObjectFile(obj_file);
+                } else {
+                    dll_mod.addImport("vodka_dll_common", dll_common_mod);
+                    if (std.mem.indexOf(u8, ds.src, "xaudio") != null) {
+                        dll_mod.addImport("xaudio_dsp_core_h", xaudio_dsp_core_h_win);
+                    }
+                    if (needsDxbcCoreH(ds.src)) {
+                        dll_mod.addImport("dxbc_core_h", dxbc_core_h_win);
+                    }
                 }
                 if (std.mem.startsWith(u8, ds.name, "xaudio2_")) {
                     dll_mod.linkSystemLibrary("kernel32", .{});
@@ -338,6 +353,9 @@ pub fn build(b: *std.Build) void {
                     .linkage = .dynamic,
                     .root_module = dll_mod,
                 });
+                if (is_h) {
+                    dll_lib.entry = .{ .symbol_name = if (wa.arch == .x86) "DllMain@12" else "DllMain" };
+                }
                 const out_name = ds.out_file orelse b.fmt("{s}.dll", .{ds.name});
                 const inst = b.addInstallFileWithDir(
                     dll_lib.getEmittedBin(),
@@ -361,29 +379,29 @@ pub fn build(b: *std.Build) void {
             libs: []const []const u8,
         };
         const win_test_exes = [_]WinTestExe{
-            .{ .name = "vodka_smoke", .src = "vodka/src/dlls/vodka_smoke.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_dll_test", .src = "vodka/src/dlls/vodka_dll_test.zig", .libs = &.{ "kernel32", "ntdll" } },
-            .{ .name = "vodka_os_test", .src = "vodka/src/dlls/vodka_os_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_gui_smoke", .src = "vodka/src/dlls/vodka_gui_smoke.zig", .libs = &.{ "kernel32", "gdi32", "user32" } },
-            .{ .name = "vodka_reg_test", .src = "vodka/src/dlls/vodka_reg_test.zig", .libs = &.{ "kernel32", "advapi32" } },
-            .{ .name = "vodka_vk_test", .src = "vodka/src/dlls/vodka_vk_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_net_test", .src = "vodka/src/dlls/vodka_net_test.zig", .libs = &.{ "kernel32", "ws2_32", "winmm", "xinput1_4" } },
-            .{ .name = "vodka_desktop_test", .src = "vodka/src/dlls/vodka_desktop_test.zig", .libs = &.{ "kernel32", "bcrypt", "ole32", "shell32", "shlwapi", "psapi" } },
-            .{ .name = "vodka_wave8_test", .src = "vodka/src/dlls/vodka_wave8_test.zig", .libs = &.{ "kernel32", "crypt32", "iphlpapi", "setupapi", "winhttp" } },
-            .{ .name = "vodka_vk_compute", .src = "vodka/src/dlls/vodka_vk_compute.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_vk_triangle", .src = "vodka/src/dlls/vodka_vk_triangle.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_vk_3d", .src = "vodka/src/dlls/vodka_vk_3d.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_server_rpc_test", .src = "vodka/src/dlls/vodka_server_rpc_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_dxgi_d3d11_test", .src = "vodka/src/dlls/vodka_dxgi_d3d11_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase1_dll_test", .src = "vodka/src/dlls/vodka_phase1_dll_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase2_nt_test", .src = "vodka/src/dlls/vodka_phase2_nt_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase3_crt_test", .src = "vodka/src/dlls/vodka_phase3_crt_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase4_gfx_test", .src = "vodka/src/dlls/vodka_phase4_gfx_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase5_media_test", .src = "vodka/src/dlls/vodka_phase5_media_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase6_sys_test", .src = "vodka/src/dlls/vodka_phase6_sys_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase7_winrt_web_test", .src = "vodka/src/dlls/vodka_phase7_winrt_web_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_phase8_final_dll_test", .src = "vodka/src/dlls/vodka_phase8_final_dll_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodka_wave9_test", .src = "vodka/src/dlls/vodka_wave9_test.zig", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_smoke", .src = "vodka/src/dlls/vodka_smoke.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_dll_test", .src = "vodka/src/dlls/vodka_dll_test.hln", .libs = &.{ "kernel32", "ntdll" } },
+            .{ .name = "vodka_os_test", .src = "vodka/src/dlls/vodka_os_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_gui_smoke", .src = "vodka/src/dlls/vodka_gui_smoke.hln", .libs = &.{ "kernel32", "gdi32", "user32" } },
+            .{ .name = "vodka_reg_test", .src = "vodka/src/dlls/vodka_reg_test.hln", .libs = &.{ "kernel32", "advapi32" } },
+            .{ .name = "vodka_vk_test", .src = "vodka/src/dlls/vodka_vk_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_net_test", .src = "vodka/src/dlls/vodka_net_test.hln", .libs = &.{ "kernel32", "ws2_32", "winmm", "xinput1_4" } },
+            .{ .name = "vodka_desktop_test", .src = "vodka/src/dlls/vodka_desktop_test.hln", .libs = &.{ "kernel32", "bcrypt", "ole32", "shell32", "shlwapi", "psapi" } },
+            .{ .name = "vodka_wave8_test", .src = "vodka/src/dlls/vodka_wave8_test.hln", .libs = &.{ "kernel32", "crypt32", "iphlpapi", "setupapi", "winhttp" } },
+            .{ .name = "vodka_vk_compute", .src = "vodka/src/dlls/vodka_vk_compute.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_vk_triangle", .src = "vodka/src/dlls/vodka_vk_triangle.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_vk_3d", .src = "vodka/src/dlls/vodka_vk_3d.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_server_rpc_test", .src = "vodka/src/dlls/vodka_server_rpc_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_dxgi_d3d11_test", .src = "vodka/src/dlls/vodka_dxgi_d3d11_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase1_dll_test", .src = "vodka/src/dlls/vodka_phase1_dll_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase2_nt_test", .src = "vodka/src/dlls/vodka_phase2_nt_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase3_crt_test", .src = "vodka/src/dlls/vodka_phase3_crt_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase4_gfx_test", .src = "vodka/src/dlls/vodka_phase4_gfx_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase5_media_test", .src = "vodka/src/dlls/vodka_phase5_media_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase6_sys_test", .src = "vodka/src/dlls/vodka_phase6_sys_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase7_winrt_web_test", .src = "vodka/src/dlls/vodka_phase7_winrt_web_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_phase8_final_dll_test", .src = "vodka/src/dlls/vodka_phase8_final_dll_test.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodka_wave9_test", .src = "vodka/src/dlls/vodka_wave9_test.hln", .libs = &.{"kernel32"} },
             .{ .name = "hostname", .src = "vodka/src/programs/hostname.hln", .libs = &.{"kernel32"} },
             .{ .name = "whoami", .src = "vodka/src/programs/whoami.hln", .libs = &.{ "kernel32", "advapi32" } },
             .{ .name = "cmd", .src = "vodka/src/programs/cmd.hln", .libs = &.{"kernel32"} },
@@ -503,36 +521,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vodkatest", .src = "vodka/src/programs/vodkatest.hln", .libs = &.{"kernel32"} },
         };
         for (win_test_exes) |wte| {
-            const is_h = std.mem.endsWith(u8, wte.src, ".hln");
-            const exe_mod = b.createModule(.{
-                .root_source_file = if (is_h) null else b.path(wte.src),
-                .target = win64_target,
-                .optimize = optimize,
-                .link_libc = false,
-                .strip = (optimize != .debug),
-            });
-            if (is_h) {
-                const h_cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--target", "x86_64-w64-windows-gnu", "--cpu", "x86-64-v2" });
-                switch (optimize) {
-                    .Debug => h_cmd.addArg("-O0"),
-                    .ReleaseSafe, .ReleaseSmall => h_cmd.addArg("-O2"),
-                    .ReleaseFast => h_cmd.addArg("-O3"),
-                }
-                h_cmd.addFileArg(b.path(wte.src));
-                h_cmd.addFileInput(b.path("vodka/src/programs/win_rt.hln"));
-                h_cmd.addArg("-o");
-                const obj_file = h_cmd.addOutputFileArg(b.fmt("{s}.obj", .{wte.name}));
-                exe_mod.addObjectFile(obj_file);
-            }
-            for (wte.libs) |lib| exe_mod.linkSystemLibrary(lib, .{});
-            const win_exe = b.addExecutable(.{
-                .name = wte.name,
-                .root_module = exe_mod,
-            });
-            if (is_h) {
-                win_exe.entry = .{ .symbol_name = "wWinMainCRTStartup" };
-            }
-            win_exe.subsystem = .console;
+            const win_exe = addHWindowsExecutable(b, wte.name, wte.src, wte.libs, win64_target, optimize);
             const inst_exe = b.addInstallFileWithDir(
                 win_exe.getEmittedBin(),
                 .{ .custom = "lib/vodka/x86_64-windows" },
@@ -547,19 +536,15 @@ pub fn build(b: *std.Build) void {
             .os_tag = .windows,
             .abi = .gnu,
         });
-        const wow64_smoke_mod = b.createModule(.{
-            .root_source_file = b.path("vodka/src/dlls/vodka_wow64_smoke.zig"),
-            .target = win32_target,
-            .optimize = optimize,
-            .link_libc = false,
-            .strip = (optimize != .debug),
-        });
-        wow64_smoke_mod.linkSystemLibrary("kernel32", .{});
-        const wow64_smoke_exe = b.addExecutable(.{
-            .name = "vodka_wow64_smoke",
-            .root_module = wow64_smoke_mod,
-        });
-        wow64_smoke_exe.subsystem = .console;
+        const wow64_libs = [_][]const u8{"kernel32"};
+        const wow64_smoke_exe = addHWindowsExecutable(
+            b,
+            "vodka_wow64_smoke",
+            "vodka/src/dlls/vodka_wow64_smoke.hln",
+            &wow64_libs,
+            win32_target,
+            optimize,
+        );
         const inst_wow64_exe = b.addInstallFileWithDir(
             wow64_smoke_exe.getEmittedBin(),
             .{ .custom = "lib/vodka/i386-windows" },
@@ -664,23 +649,12 @@ pub fn build(b: *std.Build) void {
     // Unit tests
     const test_step = b.step("test", "Run Vodka Zig unit tests");
 
-    const loader_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/loader/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    loader_test_mod.linkSystemLibrary("pthread", .{});
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = loader_test_mod })).step);
-
-    const loader64_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/loader/loader64.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    loader64_test_mod.linkSystemLibrary("pthread", .{});
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = loader64_test_mod })).step);
+    const loader_test_cmd = b.addSystemCommand(&.{ "hlc", "test", "-I" });
+    loader_test_cmd.addDirectoryArg(b.path("vodka/src/loader"));
+    loader_test_cmd.addFileArg(b.path("vodka/src/loader/loader_test.hln"));
+    loader_test_cmd.addFileInput(b.path("vodka/src/loader/loader_core.hln"));
+    loader_test_cmd.addFileInput(b.path("vodka/src/loader/cpu64.hln"));
+    test_step.dependOn(&loader_test_cmd.step);
 
     const inf_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
     inf_test_cmd.addFileArg(b.path("vodka/src/loader/inf_engine_test.hln"));
@@ -701,12 +675,11 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = unix_bridge_test_mod })).step);
 
-    const preloader_elf_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/preloader/elf_util.zig"),
-        .target = host_target,
-        .optimize = optimize,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = preloader_elf_test_mod })).step);
+    const preloader_test_cmd = b.addSystemCommand(&.{ "hlc", "test", "-I" });
+    preloader_test_cmd.addDirectoryArg(b.path("vodka/src/preloader"));
+    preloader_test_cmd.addFileArg(b.path("vodka/src/preloader/preloader_test.hln"));
+    preloader_test_cmd.addFileInput(b.path("vodka/src/preloader/elf_util.hln"));
+    test_step.dependOn(&preloader_test_cmd.step);
 
     const cli_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
     cli_test_cmd.addFileArg(b.path("vodka/src/cli/cli_test.hln"));
@@ -808,6 +781,15 @@ pub fn build(b: *std.Build) void {
     for (dll_manifest.all_dlls) |ds| {
         if (!ds.has_test) continue;
         if (!dll_manifest.includesTier(dll_set, ds.tier)) continue;
+        if (std.mem.endsWith(u8, ds.src, ".hln")) {
+            const test_src = b.fmt("{s}_test.hln", .{ds.src[0 .. ds.src.len - 4]});
+            const cmd = b.addSystemCommand(&.{ "hlc", "test", "-I" });
+            cmd.addDirectoryArg(b.path("vodka/src/dlls"));
+            cmd.addFileArg(b.path(test_src));
+            cmd.addFileInput(b.path(ds.src));
+            test_step.dependOn(&cmd.step);
+            continue;
+        }
         const mod = b.createModule(.{
             .root_source_file = b.path(ds.src),
             .target = host_target,
@@ -910,20 +892,105 @@ fn resolveGnuTarget(
     return default_target;
 }
 
-fn addVodkaLoader(
+fn hLinuxTargetTriple(arch: std.Target.Cpu.Arch) []const u8 {
+    return switch (arch) {
+        .x86_64 => "x86_64-linux-gnu",
+        .x86 => "i686-linux-gnu",
+        .aarch64 => "aarch64-linux-gnu",
+        .arm => "armv7a-linux-gnueabihf",
+        else => "x86_64-linux-gnu",
+    };
+}
+
+fn hOptFlag(optimize: std.builtin.OptimizeMode) []const u8 {
+    return switch (optimize) {
+        .debug => "-O0",
+        .safe, .small => "-O2",
+        .fast => "-O3",
+    };
+}
+
+fn hWindowsTargetTriple(arch: std.Target.Cpu.Arch) []const u8 {
+    return switch (arch) {
+        .x86_64 => "x86_64-w64-windows-gnu",
+        .x86 => "i686-w64-windows-gnu",
+        .aarch64 => "aarch64-w64-windows-gnu",
+        else => "x86_64-w64-windows-gnu",
+    };
+}
+
+fn addHWindowsExecutable(
     b: *std.Build,
     name: []const u8,
+    src_path: []const u8,
+    libs: []const []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
+    const h_cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--target", hWindowsTargetTriple(target.result.cpu.arch) });
+    if (target.result.cpu.arch == .x86_64) {
+        h_cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+    }
+    h_cmd.addArg(hOptFlag(optimize));
+    h_cmd.addArg("-I");
+    h_cmd.addDirectoryArg(b.path("vodka/src/programs"));
+    h_cmd.addArg("-I");
+    h_cmd.addDirectoryArg(b.path("vodka/src/dlls"));
+    h_cmd.addFileArg(b.path(src_path));
+    h_cmd.addFileInput(b.path("vodka/src/programs/win_rt.hln"));
+    h_cmd.addFileInput(b.path("vodka/src/dlls/win_test_rt.hln"));
+    h_cmd.addFileInput(b.path("vodka/src/dlls/vk_test_rt.hln"));
+    h_cmd.addArg("-o");
+    const obj_file = h_cmd.addOutputFileArg(b.fmt("{s}.obj", .{name}));
+
+    const exe_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .strip = (optimize != .debug),
+    });
+    exe_mod.addObjectFile(obj_file);
+    for (libs) |lib| exe_mod.linkSystemLibrary(lib, .{});
+    const win_exe = b.addExecutable(.{
+        .name = name,
+        .root_module = exe_mod,
+    });
+    win_exe.entry = .{ .symbol_name = if (target.result.cpu.arch == .x86) "wWinMainCRTStartup@0" else "wWinMainCRTStartup" };
+    win_exe.subsystem = .console;
+    return win_exe;
+}
+
+fn addHLoaderExecutable(
+    b: *std.Build,
+    name: []const u8,
+    entry_src: []const u8,
+    dep_srcs: []const []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--pic" });
+    cmd.addArg(hOptFlag(optimize));
+    cmd.addArgs(&.{ "--target", hLinuxTargetTriple(target.result.cpu.arch) });
+    if (target.result.cpu.arch == .x86_64) {
+        cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+    }
+    cmd.addArg("-I");
+    cmd.addDirectoryArg(b.path("vodka/src/loader"));
+    cmd.addFileArg(b.path(entry_src));
+    for (dep_srcs) |dep| {
+        cmd.addFileInput(b.path(dep));
+    }
+    cmd.addArg("-o");
+    const obj_file = cmd.addOutputFileArg(b.fmt("{s}.o", .{name}));
+
     const mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/loader/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .pic = true,
         .strip = (optimize != .debug),
     });
+    mod.addObjectFile(obj_file);
     mod.linkSystemLibrary("pthread", .{});
     const exe = b.addExecutable(.{
         .name = name,
@@ -934,28 +1001,34 @@ fn addVodkaLoader(
     return exe;
 }
 
+fn addVodkaLoader(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const deps = [_][]const u8{"vodka/src/loader/loader_core.hln"};
+    return addHLoaderExecutable(b, name, "vodka/src/loader/main.hln", &deps, target, optimize);
+}
+
 fn addVodkaLoader64(
     b: *std.Build,
     name: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
-    const mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/loader/loader64.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .pic = true,
-        .strip = (optimize != .debug),
-    });
-    mod.linkSystemLibrary("pthread", .{});
-    const exe = b.addExecutable(.{
-        .name = name,
-        .root_module = mod,
-    });
-    exe.pie = true;
-    exe.rdynamic = true;
-    return exe;
+    const deps = [_][]const u8{ "vodka/src/loader/loader_core.hln", "vodka/src/loader/cpu64.hln" };
+    return addHLoaderExecutable(b, name, "vodka/src/loader/loader64.hln", &deps, target, optimize);
+}
+
+fn hFreestandingLinuxTriple(arch: std.Target.Cpu.Arch) []const u8 {
+    return switch (arch) {
+        .x86_64 => "x86_64-linux-none",
+        .x86 => "i686-linux-none",
+        .aarch64 => "aarch64-linux-none",
+        .arm => "armv7a-linux-none",
+        else => "x86_64-linux-none",
+    };
 }
 
 fn addVodkaPreloader(
@@ -972,10 +1045,24 @@ fn addVodkaPreloader(
         .abi = .none,
     });
     const is_32bit_fixed = (arch == .x86 or arch == .arm);
+    const effective_opt: std.builtin.OptimizeMode = if (optimize == .debug) .small else optimize;
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding" });
+    cmd.addArg(if (is_32bit_fixed) "--no-pic" else "--pic");
+    cmd.addArg(hOptFlag(effective_opt));
+    cmd.addArgs(&.{ "--target", hFreestandingLinuxTriple(arch) });
+    if (arch == .x86_64) {
+        cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+    }
+    cmd.addArg("-I");
+    cmd.addDirectoryArg(b.path("vodka/src/preloader"));
+    cmd.addFileArg(b.path("vodka/src/preloader/main.hln"));
+    cmd.addFileInput(b.path("vodka/src/preloader/elf_util.hln"));
+    cmd.addArg("-o");
+    const obj_file = cmd.addOutputFileArg(b.fmt("{s}.o", .{name}));
+
     const mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/preloader/main.zig"),
         .target = freestanding_target,
-        .optimize = if (optimize == .debug) .small else optimize,
+        .optimize = effective_opt,
         .link_libc = false,
         .pic = !is_32bit_fixed,
         .stack_protector = false,
@@ -984,6 +1071,7 @@ fn addVodkaPreloader(
         .omit_frame_pointer = false,
         .strip = (optimize != .debug),
     });
+    mod.addObjectFile(obj_file);
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = mod,

@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - 3-tier layered compatibility architecture (`Game -> Engine -> Core`) with isolated per-game profiles for 9 Kings, Balatro, Deep Rock Galactic, Phasmophobia, and DARK SOULS III, plus contract and audio regression tests.
 
 ### Changed
+- Replaced Zig ELF loaders (`vodka-loader`, `vodka64`), zero-libc ELF preloaders (`vodka-preloader`, `vodka64-preloader`), `psapi.dll`, and 24 Windows PE verification executables (including `i386` WoW64 `vodka_wow64_smoke.exe`) with standalone freestanding H modules compiled via `hlc`.
 - Replaced `vodka/src/server/protocol.zig` with native H `vodka-proto` and backed `dll_domain.zig` and `vk_vendor_quirks.zig` with emitted H modules in `build.zig`.
 - Updated `VODKADLLPATH` lookup priority and strict per-DLL override routing.
 - Isolated per-game compatibility hooks and overrides from Tier 1 core runtime paths to prevent cross-title regressions.

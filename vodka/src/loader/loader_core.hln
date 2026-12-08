@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared Vodka ELF runtime loader core (freestanding H).
+# Exports vodka_r_debug / vodka_main_preload_info for vodka-preloader / vodka64-preloader,
+# resolves libvodka_ntdll.so / ntdll.so search paths, and hands off to vodka_main(argc, argv).
+
+@[repr(C)]
+struct PreloadInfo
+  addr: Ptr[Void]?
+  size: Usize
+end
+
+# Exported global ABI symbols patched in-place by vodka-preloader / vodka64-preloader
+# via DT_GNU_HASH / DT_HASH lookup before ld.so transfers control to main.
+@[export("vodka_r_debug")]
+@[used]
+vodka_r_debug: Ptr[Void]? = nil
+
+@[export("vodka_main_preload_info")]
+@[used]
+vodka_main_preload_info: Ptr[Void]? = nil
+
+const rtld_now: I32 = 2
+const path_buf_cap: Usize = 4096
+
+extern "C" def c_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[Void]? = "dlopen"
+extern "C" def c_dlsym(handle: Ptr[Void]?, symbol: Ptr[U8]) -> Ptr[Void]? = "dlsym"
+extern "C" def c_dlerror() -> Ptr[U8]? = "dlerror"
+extern "C" def c_realpath(path: Ptr[U8], resolved_path: Ptr[U8]?) -> Ptr[U8]? = "realpath"
+extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def c_free(ptr: Ptr[Void]?) -> Void = "free"
+extern "C" def c_pthread_self() -> Usize = "pthread_self"
+extern "C" def c_pthread_detach(thread: Usize) -> I32 = "pthread_detach"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+
+@[nogc]
+def cstr_len(s: Ptr[U8]?) -> Usize
+  if s == nil
+    return 0
+  end
+  i: Usize = 0
+  while s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def cstr_eql_lit(a: Ptr[U8]?, lit: String) -> Bool
+  if a == nil
+    return false
+  end
+  i: Usize = 0
+  while i < lit.len
+    if a[i] != lit[i]
+      return false
+    end
+    i += 1
+  end
+  a[lit.len] == 0
+end
+
+@[nogc]
+def bytes_ends_with(s: Ptr[U8], slen: Usize, tail: Ptr[U8], tlen: Usize) -> Bool
+  if slen < tlen
+    return false
+  end
+  start = slen - tlen
+  i: Usize = 0
+  while i < tlen
+    if s[start + i] != tail[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def write_fd(fd: I32, buf: Ptr[U8], len: Usize) -> Void
+  if len > 0
+    _ = c_write(fd, buf, len)
+  end
+end
+
+@[nogc]
+def write_cstr_fd(fd: I32, s: Ptr[U8]) -> Void
+  write_fd(fd, s, cstr_len(s))
+end
+
+@[nogc]
+def buf_append_bytes(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], src: Ptr[U8], slen: Usize) -> Bool
+  cur = pos.*
+  if slen >= cap or cur + slen >= cap
+    return false
+  end
+  i: Usize = 0
+  while i < slen
+    buf[cur + i] = src[i]
+    i += 1
+  end
+  cur += slen
+  buf[cur] = 0
+  pos.* = cur
+  true
+end
+
+@[nogc]
+def buf_append_cstr(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: Ptr[U8]?) -> Bool
+  if s == nil
+    return true
+  end
+  buf_append_bytes(buf, cap, pos, s, cstr_len(s))
+end
+
+@[nogc]
+def buf_append_u64(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64) -> Bool
+  if val == 0
+    zero: StaticArray[U8, 1] = [48]
+    return buf_append_bytes(buf, cap, pos, &zero[0], 1)
+  end
+  tmp = StaticArray[U8, 24].zero()
+  n: Usize = 0
+  v = val
+  while v > 0
+    tmp[n] = (48 + (v % 10)).to_u8
+    n += 1
+    v = v / 10
+  end
+  rev = StaticArray[U8, 24].zero()
+  i: Usize = 0
+  while i < n
+    rev[i] = tmp[n - 1 - i]
+    i += 1
+  end
+  buf_append_bytes(buf, cap, pos, &rev[0], n)
+end
+
+@[nogc]
+def buf_append_bool(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], v: Bool) -> Bool
+  if v
+    t = "true"
+    return buf_append_bytes(buf, cap, pos, t.cstr, t.len)
+  end
+  f = "false"
+  buf_append_bytes(buf, cap, pos, f.cstr, f.len)
+end
+
+@[nogc]
+def buf_copy_z(src: Ptr[U8], slen: Usize, out: Ptr[U8], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  n = slen
+  if n >= cap
+    n = cap - 1
+  end
+  i: Usize = 0
+  while i < n
+    out[i] = src[i]
+    i += 1
+  end
+  out[n] = 0
+  n
+end
+
+@[nogc]
+def build_path_z(
+  dir: Ptr[U8],
+  dir_len: Usize,
+  name: Ptr[U8],
+  name_len: Usize,
+  out: Ptr[U8],
+  cap: Usize
+) -> Usize
+  if cap == 0
+    return 0
+  end
+  pos: Usize = 0
+  if dir_len > 0
+    if !buf_append_bytes(out, cap, &pos, dir, dir_len)
+      return 0
+    end
+    if dir[dir_len - 1] != 47
+      slash: StaticArray[U8, 1] = [47]
+      if !buf_append_bytes(out, cap, &pos, &slash[0], 1)
+        return 0
+      end
+    end
+  end
+  if !buf_append_bytes(out, cap, &pos, name, name_len)
+    return 0
+  end
+  pos
+end
+
+@[nogc]
+def resolve_dir_from_fullpath(
+  fullpath: Ptr[U8],
+  full_len: Usize,
+  empty_to_dot: Bool,
+  out: Ptr[U8],
+  cap: Usize
+) -> Usize
+  tail1 = "i386-unix/vodka64-preloader"
+  tail2 = "i386-unix/vodka64"
+  x64_dir = "x86_64-unix"
+
+  if bytes_ends_with(fullpath, full_len, tail1.cstr, tail1.len)
+    pfx_len = full_len - tail1.len
+    return build_path_z(fullpath, pfx_len, x64_dir.cstr, x64_dir.len, out, cap)
+  end
+  if bytes_ends_with(fullpath, full_len, tail2.cstr, tail2.len)
+    pfx_len = full_len - tail2.len
+    return build_path_z(fullpath, pfx_len, x64_dir.cstr, x64_dir.len, out, cap)
+  end
+
+  i = full_len
+  while i > 0
+    i -= 1
+    if fullpath[i] == 47
+      end_len = i
+      if i == 0
+        end_len = 1
+      end
+      return buf_copy_z(fullpath, end_len, out, cap)
+    end
+  end
+  if empty_to_dot
+    dot = "."
+    return buf_copy_z(dot.cstr, dot.len, out, cap)
+  end
+  buf_copy_z(fullpath, full_len, out, cap)
+end
+
+@[nogc]
+def compute_sibling_lib_path(
+  dir: Ptr[U8],
+  dir_len: Usize,
+  lib_name: Ptr[U8],
+  lib_len: Usize,
+  out: Ptr[U8],
+  cap: Usize
+) -> Usize
+  trimmed_len = dir_len
+  while trimmed_len > 0 and dir[trimmed_len - 1] == 47
+    trimmed_len -= 1
+  end
+  lib_seg = "lib"
+  root_lib = "/lib"
+  if trimmed_len == 0
+    return build_path_z(root_lib.cstr, root_lib.len, lib_name, lib_len, out, cap)
+  end
+
+  i = trimmed_len
+  while i > 0
+    i -= 1
+    if dir[i] == 47
+      parent_len = i
+      if i == 0
+        parent_len = 1
+      end
+      lib_dir = StaticArray[U8, 4096].zero()
+      ld_len = build_path_z(dir, parent_len, lib_seg.cstr, lib_seg.len, &lib_dir[0], 4096)
+      return build_path_z(&lib_dir[0], ld_len, lib_name, lib_len, out, cap)
+    end
+  end
+  build_path_z(lib_seg.cstr, lib_seg.len, lib_name, lib_len, out, cap)
+end
+
+@[nogc]
+def compute_ntdll_path(
+  dir: Ptr[U8],
+  dir_len: Usize,
+  check_loader64: Bool,
+  out: Ptr[U8],
+  cap: Usize
+) -> Usize
+  rel_ntdll = "dlls/ntdll/ntdll.so"
+  ntdll_so = "ntdll.so"
+  if check_loader64
+    t64 = "/loader64"
+    if bytes_ends_with(dir, dir_len, t64.cstr, t64.len)
+      return build_path_z(dir, dir_len - t64.len, rel_ntdll.cstr, rel_ntdll.len, out, cap)
+    end
+  end
+  t32 = "/loader"
+  if bytes_ends_with(dir, dir_len, t32.cstr, t32.len)
+    return build_path_z(dir, dir_len - t32.len, rel_ntdll.cstr, rel_ntdll.len, out, cap)
+  end
+  build_path_z(dir, dir_len, ntdll_so.cstr, ntdll_so.len, out, cap)
+end
+
+@[nogc]
+def next_dll_path_candidate(
+  env_ptr: Ptr[U8],
+  env_len: Usize,
+  cursor: Ptr[Usize],
+  lib_name: Ptr[U8],
+  lib_len: Usize,
+  out: Ptr[U8],
+  cap: Usize
+) -> Usize
+  pos = cursor.*
+  while pos < env_len
+    start = pos
+    while pos < env_len and env_ptr[pos] != 58
+      pos += 1
+    end
+    seg_len = pos - start
+    if pos < env_len and env_ptr[pos] == 58
+      pos += 1
+    end
+    cursor.* = pos
+    if seg_len > 0
+      cand_len = build_path_z(&env_ptr[start], seg_len, lib_name, lib_len, out, cap)
+      if cand_len > 0
+        return cand_len
+      end
+    end
+  end
+  cursor.* = pos
+  0
+end
+
+@[nogc]
+def try_dlopen_from_vodka_dll_path(lib_name: Ptr[U8], lib_len: Usize) -> Ptr[Void]?
+  env_key = "VODKADLLPATH"
+  env_c = c_getenv(env_key.cstr)
+  if env_c == nil
+    return nil
+  end
+  elen = cstr_len(env_c)
+  cursor: Usize = 0
+  cand = StaticArray[U8, 4096].zero()
+  while cursor < elen
+    clen = next_dll_path_candidate(env_c, elen, &cursor, lib_name, lib_len, &cand[0], 4096)
+    if clen > 0
+      h = c_dlopen(&cand[0], rtld_now)
+      if h != nil
+        return h
+      end
+    end
+  end
+  nil
+end
+
+@[nogc]
+def resolve_realpath_dir(path_z: Ptr[U8]?, empty_to_dot: Bool, dir_out: Ptr[U8], cap: Usize) -> Usize
+  if path_z == nil
+    return 0
+  end
+  resolved_c = c_realpath(path_z, nil)
+  if resolved_c == nil
+    return 0
+  end
+  dlen = resolve_dir_from_fullpath(resolved_c, cstr_len(resolved_c), empty_to_dot, dir_out, cap)
+  c_free(bitcast[Ptr[Void]?](resolved_c))
+  dlen
+end
+
+@[nogc]
+def try_dlopen_named(path_z: Ptr[U8]?, empty_to_dot: Bool, lib_name: Ptr[U8], lib_len: Usize) -> Ptr[Void]?
+  dir_buf = StaticArray[U8, 4096].zero()
+  dlen = resolve_realpath_dir(path_z, empty_to_dot, &dir_buf[0], 4096)
+  if dlen == 0
+    return nil
+  end
+  full_buf = StaticArray[U8, 4096].zero()
+  if build_path_z(&dir_buf[0], dlen, lib_name, lib_len, &full_buf[0], 4096) == 0
+    return nil
+  end
+  c_dlopen(&full_buf[0], rtld_now)
+end
+
+@[nogc]
+def try_dlopen_sibling_lib(path_z: Ptr[U8]?, empty_to_dot: Bool, lib_name: Ptr[U8], lib_len: Usize) -> Ptr[Void]?
+  dir_buf = StaticArray[U8, 4096].zero()
+  dlen = resolve_realpath_dir(path_z, empty_to_dot, &dir_buf[0], 4096)
+  if dlen == 0
+    return nil
+  end
+  sib_buf = StaticArray[U8, 4096].zero()
+  if compute_sibling_lib_path(&dir_buf[0], dlen, lib_name, lib_len, &sib_buf[0], 4096) == 0
+    return nil
+  end
+  c_dlopen(&sib_buf[0], rtld_now)
+end
+
+@[nogc]
+def try_dlopen_fallback_ntdll(path_z: Ptr[U8]?, empty_to_dot: Bool, check_loader64: Bool) -> Ptr[Void]?
+  dir_buf = StaticArray[U8, 4096].zero()
+  dlen = resolve_realpath_dir(path_z, empty_to_dot, &dir_buf[0], 4096)
+  if dlen == 0
+    return nil
+  end
+  nt_buf = StaticArray[U8, 4096].zero()
+  if compute_ntdll_path(&dir_buf[0], dlen, check_loader64, &nt_buf[0], 4096) == 0
+    return nil
+  end
+  c_dlopen(&nt_buf[0], rtld_now)
+end
+
+@[nogc]
+def self_exe_path() -> Ptr[U8]?
+  if Target.os == "linux" or Target.os == "netbsd"
+    return "/proc/self/exe".cstr
+  end
+  nil
+end
+
+@[nogc]
+def count_preload_ranges(info_ptr: Ptr[Void]?) -> Usize
+  if info_ptr == nil
+    return 0
+  end
+  items = bitcast[Ptr[PreloadInfo]](info_ptr)
+  count: Usize = 0
+  while items[count].size != 0
+    count += 1
+  end
+  count
+end
+
+@[nogc]
+def loader_keep_exports() -> Void
+  _ = &vodka_r_debug
+  _ = &vodka_main_preload_info
+end
+
+@[nogc]
+def get_vodka_r_debug() -> Ptr[Void]?
+  vodka_r_debug
+end
+
+@[nogc]
+def get_vodka_main_preload_info() -> Ptr[Void]?
+  vodka_main_preload_info
+end
+
+@[nogc]
+def loader_run_vodka_main(
+  argc: I32,
+  argv: Ptr[Ptr[U8]?],
+  empty_to_dot: Bool,
+  check_loader64: Bool,
+  log_pfx: String
+) -> I32
+  loader_keep_exports()
+  argv0: Ptr[U8]? = nil
+  if argc > 0
+    argv0 = argv[0]
+  end
+  self_exe = self_exe_path()
+  lib_vodka = "libvodka_ntdll.so"
+
+  vodka_h = try_dlopen_from_vodka_dll_path(lib_vodka.cstr, lib_vodka.len)
+  if vodka_h == nil
+    vodka_h = try_dlopen_named(self_exe, empty_to_dot, lib_vodka.cstr, lib_vodka.len)
+  end
+  if vodka_h == nil
+    vodka_h = try_dlopen_named(argv0, empty_to_dot, lib_vodka.cstr, lib_vodka.len)
+  end
+  if vodka_h == nil
+    vodka_h = try_dlopen_sibling_lib(self_exe, empty_to_dot, lib_vodka.cstr, lib_vodka.len)
+  end
+  if vodka_h == nil
+    vodka_h = try_dlopen_sibling_lib(argv0, empty_to_dot, lib_vodka.cstr, lib_vodka.len)
+  end
+
+  entry_sym = "vodka_main"
+  if vodka_h != nil
+    sym = c_dlsym(vodka_h, entry_sym.cstr)
+    if sym != nil
+      init_fn = bitcast[@[nogc] Fn(I32, Ptr[Ptr[U8]?]) -> Void](sym)
+      init_fn(argc, argv)
+      return 0
+    end
+    write_cstr_fd(2, log_pfx.cstr)
+    write_cstr_fd(2, "vodka_main entry function not found in libvodka_ntdll.so\n".cstr)
+    return 1
+  end
+
+  fb_h = try_dlopen_fallback_ntdll(self_exe, empty_to_dot, check_loader64)
+  if fb_h == nil
+    fb_h = try_dlopen_fallback_ntdll(argv0, empty_to_dot, check_loader64)
+  end
+  if fb_h != nil
+    sym_fb = c_dlsym(fb_h, entry_sym.cstr)
+    if sym_fb != nil
+      init_fn_fb = bitcast[@[nogc] Fn(I32, Ptr[Ptr[U8]?]) -> Void](sym_fb)
+      init_fn_fb(argc, argv)
+      return 0
+    end
+    write_cstr_fd(2, log_pfx.cstr)
+    write_cstr_fd(2, "entry function not found in ntdll library\n".cstr)
+    return 1
+  end
+
+  write_cstr_fd(2, log_pfx.cstr)
+  write_cstr_fd(2, "could not load libvodka_ntdll.so / ntdll.so: ".cstr)
+  err_c = c_dlerror()
+  if err_c != nil
+    write_cstr_fd(2, err_c)
+  else
+    write_cstr_fd(2, "unknown error".cstr)
+  end
+  write_cstr_fd(2, "\n".cstr)
+
+  # Keep libpthread linked cleanly for host OpenGL/Vulkan drivers.
+  _ = c_pthread_detach(c_pthread_self())
+  1
+end

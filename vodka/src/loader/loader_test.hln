@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka standalone H runtime loaders (loader_core + cpu64).
+
+import "std/test" as t
+import "loader_core"
+import "cpu64"
+
+def check_resolve_dir(input: String, empty_to_dot: Bool) -> String
+  out = StaticArray[U8, 512].zero()
+  n = resolve_dir_from_fullpath(input.cstr, input.len, empty_to_dot, &out[0], 512)
+  String.from_bytes(&out[0], n)
+end
+
+def check_sibling_lib(dir: String, lib: String) -> String
+  out = StaticArray[U8, 512].zero()
+  n = compute_sibling_lib_path(dir.cstr, dir.len, lib.cstr, lib.len, &out[0], 512)
+  String.from_bytes(&out[0], n)
+end
+
+def check_ntdll_path(dir: String, check_l64: Bool) -> String
+  out = StaticArray[U8, 512].zero()
+  n = compute_ntdll_path(dir.cstr, dir.len, check_l64, &out[0], 512)
+  String.from_bytes(&out[0], n)
+end
+
+def test_resolve_dir_and_multiarch() -> Void
+  t.assert_eq_str(
+    check_resolve_dir("/opt/vodka/lib/vodka/x86_64-unix/vodka", false),
+    "/opt/vodka/lib/vodka/x86_64-unix",
+    "standard fullpath resolves parent dir"
+  )
+  t.assert_eq_str(
+    check_resolve_dir("/opt/vodka/lib/vodka/i386-unix/vodka64-preloader", true),
+    "/opt/vodka/lib/vodka/x86_64-unix",
+    "i386-unix/vodka64-preloader remaps to x86_64-unix"
+  )
+  t.assert_eq_str(
+    check_resolve_dir("/opt/vodka/lib/vodka/i386-unix/vodka64", true),
+    "/opt/vodka/lib/vodka/x86_64-unix",
+    "i386-unix/vodka64 remaps to x86_64-unix"
+  )
+  t.assert_eq_str(check_resolve_dir("/vodka", false), "/", "root path dirname is /")
+  t.assert_eq_str(check_resolve_dir("vodka64", true), ".", "bare binary remaps to dot")
+end
+
+def test_ntdll_and_sibling_paths() -> Void
+  t.assert_eq_str(
+    check_ntdll_path("/build/vodka/loader", false),
+    "/build/vodka/dlls/ntdll/ntdll.so",
+    "in-tree loader dir resolves dlls/ntdll/ntdll.so"
+  )
+  t.assert_eq_str(
+    check_ntdll_path("/build/vodka/loader64", true),
+    "/build/vodka/dlls/ntdll/ntdll.so",
+    "in-tree loader64 dir resolves dlls/ntdll/ntdll.so"
+  )
+  t.assert_eq_str(
+    check_ntdll_path("/opt/vodka/lib/vodka/x86_64-unix", true),
+    "/opt/vodka/lib/vodka/x86_64-unix/ntdll.so",
+    "installed unix dir resolves ntdll.so"
+  )
+  t.assert_eq_str(
+    check_sibling_lib("/opt/vodka/zig-out/bin", "libvodka_ntdll.so"),
+    "/opt/vodka/zig-out/lib/libvodka_ntdll.so",
+    "sibling ../lib/libvodka_ntdll.so from zig-out/bin"
+  )
+  t.assert_eq_str(
+    check_sibling_lib("bin", "libvodka_ntdll.so"),
+    "lib/libvodka_ntdll.so",
+    "relative bin resolves lib/libvodka_ntdll.so"
+  )
+  t.assert_eq_str(
+    check_sibling_lib("/bin", "libvodka_ntdll.so"),
+    "/lib/libvodka_ntdll.so",
+    "/bin resolves /lib/libvodka_ntdll.so"
+  )
+end
+
+def test_dll_path_candidates_and_preload_ranges() -> Void
+  env_s = "/tmp/a::/tmp/b/"
+  lib_s = "libvodka_ntdll.so"
+  cursor: Usize = 0
+  out = StaticArray[U8, 512].zero()
+  cands = Array[String].new()
+  while cursor < env_s.len
+    n = next_dll_path_candidate(env_s.cstr, env_s.len, &cursor, lib_s.cstr, lib_s.len, &out[0], 512)
+    if n > 0
+      cands.push(String.from_bytes(&out[0], n))
+    end
+  end
+  t.assert_eq_i64(cands.len.to_i64, 2, "VODKADLLPATH skips empty segments")
+  t.assert_eq_str(cands[0], "/tmp/a/libvodka_ntdll.so", "first VODKADLLPATH candidate")
+  t.assert_eq_str(cands[1], "/tmp/b/libvodka_ntdll.so", "second VODKADLLPATH candidate")
+
+  t.assert(get_vodka_r_debug() == nil, "vodka_r_debug initialized nil")
+  t.assert(get_vodka_main_preload_info() == nil, "vodka_main_preload_info initialized nil")
+  t.assert_eq_i64(count_preload_ranges(nil).to_i64, 0, "null preload ranges count 0")
+
+  ranges = StaticArray[PreloadInfo, 3].zero()
+  ranges[0] = PreloadInfo.new(bitcast[Ptr[Void]?](0x10000.to_usize), 0x100000)
+  ranges[1] = PreloadInfo.new(bitcast[Ptr[Void]?](0x110000.to_usize), 0x67ef0000)
+  ranges[2] = PreloadInfo.new(nil, 0)
+  t.assert_eq_i64(count_preload_ranges(bitcast[Ptr[Void]?](&ranges[0])).to_i64, 2, "two preload ranges counted")
+end
+
+def test_probe_cpu64_inline_asm() -> Void
+  cpu = probe_cpu64()
+  t.assert_eq_str(cpu.arch_name, Target.arch, "probe_cpu64 matches Target.arch")
+  t.assert(cpu.vendor_len > 0, "probe_cpu64 populates vendor string")
+  if Target.ptr_bits == 64
+    t.assert(cpu.long_mode, "64-bit target reports long_mode")
+  end
+  if Target.arch == "x86_64"
+    t.assert_eq_i64(cpu.vendor_len.to_i64, 12, "x86_64 cpuid vendor length is 12")
+    t.assert(cpu.has_sse, "x86_64 cpuid reports sse")
+    t.assert(cpu.has_sse2, "x86_64 cpuid reports sse2")
+  end
+end

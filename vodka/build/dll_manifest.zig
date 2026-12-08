@@ -56,7 +56,7 @@ pub const core_and_gaming_dlls = [_]DllSpec{
     .{ .name = "rpcrt4", .src = "vodka/src/dlls/rpcrt4.zig", .tier = .core },
     .{ .name = "shell32", .src = "vodka/src/dlls/shell32.zig", .tier = .core },
     .{ .name = "shlwapi", .src = "vodka/src/dlls/shlwapi.zig", .tier = .core },
-    .{ .name = "psapi", .src = "vodka/src/dlls/psapi.zig", .tier = .core },
+    .{ .name = "psapi", .src = "vodka/src/dlls/psapi.hln", .tier = .core },
     .{ .name = "ws2_32", .src = "vodka/src/dlls/ws2_32.zig", .tier = .core },
     .{ .name = "iphlpapi", .src = "vodka/src/dlls/iphlpapi.zig", .tier = .core },
     .{ .name = "setupapi", .src = "vodka/src/dlls/setupapi.zig", .tier = .core },
