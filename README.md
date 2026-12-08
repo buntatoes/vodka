@@ -63,7 +63,7 @@ Vodka serves as the standalone Windows/NT runtime core of the BSD-3-Clause Pisco
 - **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher & regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
 - **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8–12 & DXGI to Vulkan 1.3/1.4 translation layer in Zig and H.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW ASR engine in H.
-- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `BlueOak-1.0.0`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `BlueOak-1.0.0`) libraries.
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `BSD-3-Clause`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `BSD-3-Clause`) libraries.
 
 ## Documentation & Issue Reporting
 
