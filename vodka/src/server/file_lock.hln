@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Byte-Range File Lock engine: shared vs exclusive byte-range
+# conflict detection (NtLockFile / NtUnlockFile semantics), read/write I/O
+# conflict checks, exact-range unlock, and per-process/per-handle cleanup.
+# Byte-range locks: putting masking tape down the middle of a file and daring anyone to cross.
+
+import "std/result"
+import "server_core" as sc
+
+@[repr(U8)]
+enum LockError
+  lock_conflict = 0
+  range_not_locked = 1
+end
+
+def lock_overlaps(a: SrvByteRangeLock, offset: U64, length: U64) -> Bool
+  sc.srv_lock_overlaps(a.offset, a.length, offset, length)
+end
+
+class FileLockTable
+  locks: Array[SrvByteRangeLock]
+
+  def initialize()
+    @locks = Array[SrvByteRangeLock].new()
+  end
+
+  # Acquire a shared or exclusive byte-range lock on file_id.
+  def lock_range(
+    file_id: U64,
+    owner_pid: U32,
+    owner_handle: U32,
+    offset: U64,
+    length: U64,
+    exclusive: Bool
+  ) -> Result[Bool, LockError]
+    p: Ptr[SrvByteRangeLock]? = nil
+    if @locks.len > 0
+      p = @locks.as_slice.ptr
+    end
+    if sc.srv_lock_has_conflict(p, @locks.len, file_id, offset, length, exclusive)
+      return Result[Bool, LockError].err(LockError.lock_conflict)
+    end
+    @locks.push(SrvByteRangeLock.new(file_id, offset, length, owner_pid, owner_handle, exclusive, 0, 0, 0))
+    Result[Bool, LockError].ok(true)
+  end
+
+  # Release an exact matching byte-range lock owned by (owner_pid, owner_handle).
+  def unlock_range(
+    file_id: U64,
+    owner_pid: U32,
+    owner_handle: U32,
+    offset: U64,
+    length: U64
+  ) -> Result[Bool, LockError]
+    p: Ptr[SrvByteRangeLock]? = nil
+    if @locks.len > 0
+      p = @locks.as_slice.ptr
+    end
+    idx = sc.srv_lock_find_exact(p, @locks.len, file_id, owner_pid, owner_handle, offset, length)
+    if idx >= 0
+      ui = idx.to_usize
+      last = @locks.len - 1
+      if ui != last
+        @locks[ui] = @locks[last]
+      end
+      _ = @locks.pop
+      return Result[Bool, LockError].ok(true)
+    end
+    Result[Bool, LockError].err(LockError.range_not_locked)
+  end
+
+  # Check whether a read or write I/O operation on [offset, offset + length) is allowed.
+  def check_io_allowed(
+    file_id: U64,
+    pid: U32,
+    handle: U32,
+    offset: U64,
+    length: U64,
+    is_write: Bool
+  ) -> Bool
+    p: Ptr[SrvByteRangeLock]? = nil
+    if @locks.len > 0
+      p = @locks.as_slice.ptr
+    end
+    sc.srv_lock_check_io_allowed(p, @locks.len, file_id, pid, handle, offset, length, is_write)
+  end
+
+  # Unlock all locks held on a specific handle (called on NtClose).
+  def release_handle_locks(owner_pid: U32, owner_handle: U32) -> Usize
+    removed: Usize = 0
+    i: Usize = 0
+    while i < @locks.len
+      l = @locks[i]
+      if l.owner_pid == owner_pid and l.owner_handle == owner_handle
+        last = @locks.len - 1
+        if i != last
+          @locks[i] = @locks[last]
+        end
+        _ = @locks.pop
+        removed += 1
+      else
+        i += 1
+      end
+    end
+    removed
+  end
+
+  # Unlock all locks owned by a terminating process.
+  def release_process_locks(owner_pid: U32) -> Usize
+    removed: Usize = 0
+    i: Usize = 0
+    while i < @locks.len
+      if @locks[i].owner_pid == owner_pid
+        last = @locks.len - 1
+        if i != last
+          @locks[i] = @locks[last]
+        end
+        _ = @locks.pop
+        removed += 1
+      else
+        i += 1
+      end
+    end
+    removed
+  end
+
+  def count() -> Usize
+    @locks.len
+  end
+end

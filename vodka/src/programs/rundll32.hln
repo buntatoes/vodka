@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 rundll32.exe.
+# Parses <dll>,<entrypoint> [cmdline] (handling quotes and spaces), loads DLL via
+# LoadLibraryA, resolves <entrypoint>, <entrypoint>W, or <entrypoint>A via
+# GetProcAddress, and invokes EntryPoint(HWND, HINSTANCE, LPSTR/LPWSTR, int).
+
+import "win_rt"
+
+extern "win64" def k32_free_library(mod: Usize) -> I32 = "FreeLibrary"
+
+@[nogc]
+def skip_spaces(s: Ptr[U8], len: Usize, pos: Ptr[Usize]) -> Void
+  while pos.* < len and (s[pos.*] == 32 or s[pos.*] == 9)
+    pos.* = pos.* + 1
+  end
+end
+
+@[nogc]
+def invoke_entry(hmod: Usize, ep_buf: Ptr[U8], ep_len: Usize, rest: ByteView) -> U32
+  ep_w_buf = StaticArray[U8, 128].zero()
+  ep_a_buf = StaticArray[U8, 128].zero()
+  i: Usize = 0
+  while i < ep_len
+    ep_w_buf[i] = ep_buf[i]
+    ep_a_buf[i] = ep_buf[i]
+    i += 1
+  end
+  ep_w_buf[ep_len] = 87
+  ep_w_buf[ep_len + 1] = 0
+  ep_a_buf[ep_len] = 65
+  ep_a_buf[ep_len + 1] = 0
+
+  arg_a = StaticArray[U8, 1024].zero()
+  alen = rest.len
+  if alen > 1023
+    alen = 1023
+  end
+  j: Usize = 0
+  while j < alen
+    arg_a[j] = rest.ptr[j]
+    j += 1
+  end
+  arg_a[alen] = 0
+
+  pw = k32_get_proc_address(hmod, &ep_w_buf[0])
+  if pw != nil
+    arg_w = StaticArray[U16, 1024].zero()
+    k: Usize = 0
+    while k < alen
+      arg_w[k] = arg_a[k].to_u16
+      k += 1
+    end
+    arg_w[alen] = 0
+    func_w = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Usize, Ptr[U16], I32) -> Void](pw)
+    func_w(0, hmod, &arg_w[0], 1)
+    return 0
+  end
+
+  pa = k32_get_proc_address(hmod, ep_buf)
+  if pa == nil
+    pa = k32_get_proc_address(hmod, &ep_a_buf[0])
+  end
+  if pa == nil
+    print_cstr("rundll32: missing entry: ")
+    print_bv(ByteView.new(ep_buf, ep_len))
+    print_cstr("\r\n")
+    return 1
+  end
+
+  func_a = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Usize, Ptr[U8], I32) -> Void](pa)
+  func_a(0, hmod, &arg_a[0], 1)
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  cmd = k32_get_command_line_a()
+  cmd_len = cstr_len(cmd)
+  pos: Usize = 0
+
+  skip_spaces(cmd, cmd_len, &pos)
+  if pos < cmd_len and cmd[pos] == 34
+    pos += 1
+    while pos < cmd_len and cmd[pos] != 34
+      pos += 1
+    end
+    if pos < cmd_len
+      pos += 1
+    end
+  else
+    while pos < cmd_len and cmd[pos] != 32 and cmd[pos] != 9
+      pos += 1
+    end
+  end
+  skip_spaces(cmd, cmd_len, &pos)
+
+  if pos >= cmd_len
+    print_cstr("Usage: rundll32 <dllname>,<entrypoint> [arguments]\r\n")
+    k32_exit_process(0)
+    return
+  end
+
+  dll_buf = StaticArray[U8, 260].zero()
+  dll_len: Usize = 0
+  if cmd[pos] == 34
+    pos += 1
+    start = pos
+    while pos < cmd_len and cmd[pos] != 34
+      pos += 1
+    end
+    dll_len = pos - start
+    if dll_len > 259
+      dll_len = 259
+    end
+    i: Usize = 0
+    while i < dll_len
+      dll_buf[i] = cmd[start + i]
+      i += 1
+    end
+    if pos < cmd_len and cmd[pos] == 34
+      pos += 1
+    end
+    skip_spaces(cmd, cmd_len, &pos)
+    if pos < cmd_len and cmd[pos] == 44
+      pos += 1
+    end
+  else
+    start = pos
+    while pos < cmd_len and cmd[pos] != 44 and cmd[pos] != 32 and cmd[pos] != 9
+      pos += 1
+    end
+    dll_len = pos - start
+    if dll_len > 259
+      dll_len = 259
+    end
+    i: Usize = 0
+    while i < dll_len
+      dll_buf[i] = cmd[start + i]
+      i += 1
+    end
+    if pos < cmd_len and cmd[pos] == 44
+      pos += 1
+    end
+  end
+  skip_spaces(cmd, cmd_len, &pos)
+
+  ep_buf = StaticArray[U8, 128].zero()
+  ep_start = pos
+  while pos < cmd_len and cmd[pos] != 32 and cmd[pos] != 9
+    pos += 1
+  end
+  ep_len = pos - ep_start
+  if ep_len > 125
+    ep_len = 125
+  end
+  j: Usize = 0
+  while j < ep_len
+    ep_buf[j] = cmd[ep_start + j]
+    j += 1
+  end
+  ep_buf[ep_len] = 0
+
+  skip_spaces(cmd, cmd_len, &pos)
+  rest = ByteView.new(&cmd[pos], cmd_len - pos)
+
+  if dll_len == 0 or ep_len == 0
+    print_cstr("rundll32: invalid command line syntax.\r\n")
+    k32_exit_process(1)
+    return
+  end
+
+  hmod = k32_load_library_a(&dll_buf[0])
+  if hmod == 0
+    print_cstr("rundll32: error loading ")
+    print_bv(ByteView.new(&dll_buf[0], dll_len))
+    print_cstr("\r\n")
+    k32_exit_process(1)
+    return
+  end
+
+  rc = invoke_entry(hmod, &ep_buf[0], ep_len, rest)
+  _ = k32_free_library(hmod)
+  k32_exit_process(rc)
+end

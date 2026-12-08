@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 conhost.exe (standalone freestanding H).
+# Windows Console Host supporting --headless, --width <w>, --height <h>,
+# -- <cmd>, VT100/ANSI screen buffer emulation, and child process launching.
+
+import "win_rt"
+
+extern "win64" def k32_get_process_heap() -> Usize = "GetProcessHeap"
+extern "win64" def k32_heap_alloc(heap: Usize, flags: U32, bytes: Usize) -> Ptr[U8]? = "HeapAlloc"
+extern "win64" def k32_heap_free(heap: Usize, flags: U32, ptr: Ptr[U8]?) -> I32 = "HeapFree"
+
+const max_w: Usize = 160
+const max_h: Usize = 60
+const still_active: U32 = 259
+
+struct VtScreen
+  width: Usize
+  height: Usize
+  cx: Usize
+  cy: Usize
+  attr: U8
+  cells: Ptr[U8]
+end
+
+@[nogc]
+def vt_clear(s: Ptr[VtScreen]) -> Void
+  total = max_w * max_h
+  i: Usize = 0
+  while i < total
+    s.cells[i] = 32
+    i += 1
+  end
+  s.cx = 0
+  s.cy = 0
+end
+
+@[nogc]
+def vt_scroll_up(s: Ptr[VtScreen]) -> Void
+  if s.height <= 1
+    return
+  end
+  row: Usize = 0
+  while row < s.height - 1
+    dst = row * s.width
+    src = (row + 1) * s.width
+    col: Usize = 0
+    while col < s.width
+      s.cells[dst + col] = s.cells[src + col]
+      col += 1
+    end
+    row += 1
+  end
+  last = (s.height - 1) * s.width
+  col: Usize = 0
+  while col < s.width
+    s.cells[last + col] = 32
+    col += 1
+  end
+end
+
+@[nogc]
+def vt_put_char(s: Ptr[VtScreen], ch: U8) -> Void
+  if ch == 13
+    s.cx = 0
+    return
+  end
+  if ch == 10
+    s.cy = s.cy + 1
+    if s.cy >= s.height
+      vt_scroll_up(s)
+      s.cy = s.height - 1
+    end
+    return
+  end
+  if s.cx < s.width and s.cy < s.height
+    s.cells[s.cy * s.width + s.cx] = ch
+  end
+  s.cx = s.cx + 1
+  if s.cx >= s.width
+    s.cx = 0
+    s.cy = s.cy + 1
+    if s.cy >= s.height
+      vt_scroll_up(s)
+      s.cy = s.height - 1
+    end
+  end
+end
+
+@[nogc]
+def vt_feed(s: Ptr[VtScreen], data: ByteView) -> Void
+  i: Usize = 0
+  while i < data.len
+    if data.ptr[i] == 0x1B and i + 1 < data.len and data.ptr[i + 1] == 91
+      i += 2
+      p0: Usize = 0
+      p1: Usize = 0
+      seen_semi = false
+      while i < data.len and ((data.ptr[i] >= 48 and data.ptr[i] <= 57) or data.ptr[i] == 59)
+        if data.ptr[i] == 59
+          seen_semi = true
+        elsif not seen_semi
+          p0 = p0 * 10 + (data.ptr[i] - 48).to_usize
+        else
+          p1 = p1 * 10 + (data.ptr[i] - 48).to_usize
+        end
+        i += 1
+      end
+      if i < data.len
+        final_ch = data.ptr[i]
+        i += 1
+        if final_ch == 74
+          if p0 == 2
+            vt_clear(s)
+          end
+        elsif final_ch == 72 or final_ch == 102
+          ny: Usize = 0
+          if p0 > 0
+            ny = p0 - 1
+          end
+          if ny >= s.height
+            ny = s.height - 1
+          end
+          nx: Usize = 0
+          if p1 > 0
+            nx = p1 - 1
+          end
+          if nx >= s.width
+            nx = s.width - 1
+          end
+          s.cy = ny
+          s.cx = nx
+        elsif final_ch == 109
+          if p0 == 0
+            s.attr = 0x07
+          else
+            s.attr = (p0 & 0xFF).to_u8
+          end
+        end
+      end
+      next
+    end
+    vt_put_char(s, data.ptr[i])
+    i += 1
+  end
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  headless = false
+  has_child = false
+  child_cmd = bv_cstr("")
+  scr_w: Usize = 80
+  scr_h: Usize = 25
+
+  while true
+    tok_opt = arg_iter_next(&it)
+    if tok_opt == nil
+      break
+    end
+    tok = tok_opt
+    if eql_icase_cstr(tok, "--headless")
+      headless = true
+    elsif eql_icase_cstr(tok, "--width")
+      ws = arg_iter_next(&it)
+      if ws != nil
+        wv = parse_u64_bv(ws)
+        if wv != nil
+          w = wv.to_usize
+          if w < 20
+            w = 20
+          end
+          if w > max_w
+            w = max_w
+          end
+          scr_w = w
+        end
+      end
+    elsif eql_icase_cstr(tok, "--height")
+      hs = arg_iter_next(&it)
+      if hs != nil
+        hv = parse_u64_bv(hs)
+        if hv != nil
+          h = hv.to_usize
+          if h < 5
+            h = 5
+          end
+          if h > max_h
+            h = max_h
+          end
+          scr_h = h
+        end
+      end
+    elsif eql_bv(tok, bv_cstr("--"))
+      rem = arg_iter_rest(&it)
+      if rem.len > 0
+        child_cmd = rem
+        has_child = true
+      end
+      break
+    elsif eql_icase_cstr(tok, "/?") or eql_icase_cstr(tok, "--help")
+      print_cstr("Usage: conhost [--headless] [--width W] [--height H] [-- <command>]\r\n")
+      k32_exit_process(0)
+      return
+    else
+      child_cmd = tok
+      has_child = true
+      break
+    end
+  end
+
+  heap = k32_get_process_heap()
+  cells = k32_heap_alloc(heap, 0, max_w * max_h)
+  if cells != nil
+    screen = VtScreen.new(scr_w, scr_h, 0, 0, 0x07, cells)
+    vt_clear(&screen)
+    banner = StaticArray[U8, 16].zero()
+    banner[0] = 0x1B
+    banner[1] = 91
+    banner[2] = 50
+    banner[3] = 74
+    banner[4] = 0x1B
+    banner[5] = 91
+    banner[6] = 49
+    banner[7] = 59
+    banner[8] = 49
+    banner[9] = 72
+    vt_feed(&screen, ByteView.new(&banner[0], 10))
+    vt_feed(&screen, bv_cstr("Vodka Console Host Ready\r\n"))
+    _ = k32_heap_free(heap, 0, cells)
+  end
+
+  if has_child
+    zcmd = StaticArray[U8, 512].zero()
+    _ = copy_z(&zcmd[0], 512, child_cmd)
+
+    si = StartupInfoA.zero()
+    si.cb = sizeof[StartupInfoA]().to_u32
+    pi = ProcessInformation.zero()
+    if k32_create_process_a(nil, &zcmd[0], nil, nil, 1, 0, nil, nil, &si, &pi) == 0
+      if not headless
+        print_cstr("conhost: failed to launch child process.\r\n")
+      end
+      k32_exit_process(1)
+      return
+    end
+    code: U32 = still_active
+    tries: U32 = 0
+    while tries < 600
+      if k32_get_exit_code_process(pi.h_process, &code) == 0
+        break
+      end
+      if code != still_active
+        break
+      end
+      k32_sleep(10)
+      tries += 1
+    end
+    _ = k32_close_handle(pi.h_process)
+    _ = k32_close_handle(pi.h_thread)
+    if code == still_active
+      k32_exit_process(0)
+    else
+      k32_exit_process(code)
+    end
+    return
+  end
+
+  if not headless
+    print_cstr("Vodka Console Host (VT100 Screen Buffer Active)\r\n")
+  end
+  k32_exit_process(0)
+end

@@ -1,0 +1,510 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-winapi: Static WinAPI ABI & Quality Checker, Markdown API Reference
+# Extractor, and Compiler/Linker Build Log Filter.
+# Sternly shakes a ruler at mismatched calling conventions and suspiciously wide structs.
+
+import "std/str" as str
+import "std/io" as io
+import "types" as types
+import "parser" as parser
+
+enum DiagnosticSeverity
+  err
+  warning
+  info
+end
+
+def diagnostic_severity_label(sev: DiagnosticSeverity) -> String
+  match sev
+  when .err
+    "error"
+  when .warning
+    "warning"
+  when .info
+    "info"
+  end
+end
+
+struct Diagnostic
+  severity: DiagnosticSeverity
+  file: String
+  line: U32
+  symbol: String
+  code: String
+  message: String
+
+  def format_line() -> String
+    lbl = diagnostic_severity_label(@severity)
+    "#{@file}:#{@line}: #{lbl}[#{@code}] (#{@symbol}): #{@message}\n"
+  end
+end
+
+struct CheckOptions
+  strict: Bool
+  target_abi: TargetAbi
+end
+
+class CheckReport
+  files_scanned: Usize
+  exports_checked: Usize
+  diagnostics: Array[Diagnostic]
+
+  def initialize()
+    @files_scanned = 0
+    @exports_checked = 0
+    @diagnostics = Array[Diagnostic].new()
+  end
+
+  def add_diagnostic(
+    severity: DiagnosticSeverity,
+    file: String,
+    line: U32,
+    symbol: String,
+    code: String,
+    message: String
+  ) -> Void
+    @diagnostics.push(Diagnostic.new(severity, file, line, symbol, code, message))
+  end
+
+  def count_by_severity(sev: DiagnosticSeverity) -> Usize
+    n: Usize = 0
+    i: Usize = 0
+    while i < @diagnostics.len
+      if @diagnostics[i].severity == sev
+        n += 1
+      end
+      i += 1
+    end
+    n
+  end
+
+  def error_count() -> Usize
+    self.count_by_severity(DiagnosticSeverity.err)
+  end
+
+  def warning_count() -> Usize
+    self.count_by_severity(DiagnosticSeverity.warning)
+  end
+
+  def info_count() -> Usize
+    self.count_by_severity(DiagnosticSeverity.info)
+  end
+end
+
+# Returns true if a symbol looks like a standard C runtime function where `.c` / `cdecl` is expected.
+def is_likely_crt_symbol(name: String) -> Bool
+  if name.len == 0
+    return false
+  end
+  if name[0] == '_' or name[0] == '?'
+    return true
+  end
+  i: Usize = 0
+  while i < name.len
+    ch = name[i]
+    if ch >= 'A' and ch <= 'Z'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_pointer_hazard_param_name(name: String) -> Bool
+  if name.len == 0 or name == "_"
+    return false
+  end
+  if str.equal_fold(name, "hwnd") or str.equal_fold(name, "hdc") or str.equal_fold(name, "hkey") or str.equal_fold(name, "hinst")
+    return true
+  end
+  if str.equal_fold(name, "hinstance") or str.equal_fold(name, "hmodule") or str.equal_fold(name, "handle") or str.equal_fold(name, "hfile")
+    return true
+  end
+  if str.equal_fold(name, "hprocess") or str.equal_fold(name, "hthread") or str.equal_fold(name, "hbrush") or str.equal_fold(name, "hfont")
+    return true
+  end
+  if str.equal_fold(name, "hbitmap") or str.equal_fold(name, "hpen") or str.equal_fold(name, "hicon") or str.equal_fold(name, "hcursor")
+    return true
+  end
+  if str.equal_fold(name, "hmenu") or str.equal_fold(name, "hrgn") or str.equal_fold(name, "lparam") or str.equal_fold(name, "wparam")
+    return true
+  end
+  if str.equal_fold(name, "lresult") or str.equal_fold(name, "ptr") or str.equal_fold(name, "pvoid") or str.equal_fold(name, "lpvoid")
+    return true
+  end
+  if str.equal_fold(name, "base_addr") or str.equal_fold(name, "addr") or str.equal_fold(name, "address") or str.equal_fold(name, "size_t")
+    return true
+  end
+  false
+end
+
+# Runs static ABI & quality checks over a list of parsed exports (from one or more modules).
+# Duplicate symbol detection is scoped per source file (module).
+def check_exports(exports: Array[ExportDecl], opts: CheckOptions) -> CheckReport
+  report = CheckReport.new()
+  report.exports_checked = exports.len
+
+  i: Usize = 0
+  while i < exports.len
+    decl = exports[i]
+
+    # 1. WAPI001: Duplicate export within same file/module
+    j: Usize = 0
+    while j < i
+      prev = exports[j]
+      if prev.file == decl.file and prev.name == decl.name
+        msg = "duplicate exported symbol '#{decl.name}' (previously declared at line #{prev.line})"
+        report.add_diagnostic(DiagnosticSeverity.err, decl.file, decl.line, decl.name, "WAPI001", msg)
+        break
+      end
+      j += 1
+    end
+
+    # 2. WAPI002: Calling convention check for Windows DLL exports
+    if decl.source_kind == SourceKind.zig and decl.calling_conv == CallingConv.c and !decl.is_varargs and !is_likely_crt_symbol(decl.name)
+      sev = DiagnosticSeverity.warning
+      if opts.strict
+        sev = DiagnosticSeverity.err
+      end
+      msg = "Win32 export uses calling convention '#{decl.raw_cc}'; expected 'win_cc' / '.winapi' for x86/x64 PE ABI safety"
+      report.add_diagnostic(sev, decl.file, decl.line, decl.name, "WAPI002", msg)
+    end
+
+    # 3. WAPI003: 32-bit vs 64-bit pointer/handle truncation hazards
+    pi: Usize = 0
+    while pi < decl.params.len
+      param = decl.params[pi]
+      if (param.type_info.kind == TypeKind.uint_t or param.type_info.kind == TypeKind.int_t) and param.type_info.size_64 == 4 and is_pointer_hazard_param_name(param.name)
+        msg = "parameter '#{param.name}' has 32-bit type '#{param.type_name}'; potential 64-bit pointer/handle truncation (use usize/HANDLE/LPARAM/WPARAM)"
+        report.add_diagnostic(DiagnosticSeverity.warning, decl.file, decl.line, decl.name, "WAPI003", msg)
+      end
+      pi += 1
+    end
+
+    i += 1
+  end
+
+  report
+end
+
+# Cross-checks parsed `.spec` export entries against parsed Zig/C implementations,
+# appending diagnostics to `report`.
+def cross_check_spec(
+  spec_exports: Array[ExportDecl],
+  impl_exports: Array[ExportDecl],
+  report: CheckReport
+) -> Void
+  si: Usize = 0
+  while si < spec_exports.len
+    sp = spec_exports[si]
+    si += 1
+
+    if sp.is_stub
+      report.add_diagnostic(
+        DiagnosticSeverity.info,
+        sp.file,
+        sp.line,
+        sp.name,
+        "WAPI007",
+        "stub export has no native implementation"
+      )
+      next
+    end
+
+    # Forwarded exports (e.g. `ntdll.RtlZeroMemory`) are resolved in another DLL
+    ts = sp.target_symbol
+    if ts != nil
+      if types.index_of_byte(ts, '.') != nil
+        next
+      end
+    end
+
+    lookup_name = sp.name
+    if ts != nil
+      lookup_name = ts
+    end
+
+    found: ExportDecl? = nil
+    ii: Usize = 0
+    while ii < impl_exports.len
+      cand = impl_exports[ii]
+      if cand.name == lookup_name or cand.name == sp.name
+        found = cand
+        break
+      end
+      ii += 1
+    end
+
+    if found == nil
+      msg = ".spec export '#{sp.name}' has no matching Zig/C implementation"
+      report.add_diagnostic(DiagnosticSeverity.err, sp.file, sp.line, sp.name, "WAPI005", msg)
+      next
+    end
+
+    impl = found
+
+    # Check calling convention compatibility
+    spec_is_std = (sp.calling_conv == CallingConv.stdcall or sp.calling_conv == CallingConv.winapi)
+    impl_is_std = (impl.calling_conv == CallingConv.stdcall or impl.calling_conv == CallingConv.winapi)
+    if spec_is_std != impl_is_std and !sp.is_varargs
+      sp_cc = types.calling_conv_name(sp.calling_conv)
+      im_cc = types.calling_conv_name(impl.calling_conv)
+      msg = "calling convention mismatch: .spec declares '#{sp_cc}' but implementation uses '#{im_cc}'"
+      report.add_diagnostic(DiagnosticSeverity.warning, sp.file, sp.line, sp.name, "WAPI008", msg)
+    end
+
+    # Check argument count
+    if !sp.is_varargs and sp.params.len != impl.params.len
+      msg = "argument count mismatch: .spec declares #{sp.params.len} args, implementation at #{impl.file}:#{impl.line} has #{impl.params.len}"
+      report.add_diagnostic(DiagnosticSeverity.err, sp.file, sp.line, sp.name, "WAPI004", msg)
+      next
+    end
+
+    # Check per-argument ABI type class compatibility
+    n = sp.params.len
+    if impl.params.len < n
+      n = impl.params.len
+    end
+    idx: Usize = 0
+    while idx < n
+      sp_arg = sp.params[idx].type_info.spec_arg_type
+      impl_arg = impl.params[idx].type_info.spec_arg_type
+      if !types.spec_arg_is_compatible_with(sp_arg, impl_arg)
+        sp_lbl = types.spec_arg_type_name(sp_arg)
+        im_lbl = types.spec_arg_type_name(impl_arg)
+        arg_num = idx + 1
+        msg = "argument ##{arg_num} type mismatch: .spec expects '#{sp_lbl}', implementation has '#{impl.params[idx].type_name}' (class '#{im_lbl}')"
+        report.add_diagnostic(DiagnosticSeverity.err, sp.file, sp.line, sp.name, "WAPI004", msg)
+      end
+      idx += 1
+    end
+  end
+
+  # Check for orphan implementations missing from `.spec` (ignoring DllMain)
+  oi: Usize = 0
+  while oi < impl_exports.len
+    impl = impl_exports[oi]
+    oi += 1
+    if impl.name == "DllMain"
+      next
+    end
+    in_spec = false
+    sj: Usize = 0
+    while sj < spec_exports.len
+      sp = spec_exports[sj]
+      if sp.name == impl.name
+        in_spec = true
+        break
+      end
+      ts = sp.target_symbol
+      if ts != nil and ts == impl.name
+        in_spec = true
+        break
+      end
+      sj += 1
+    end
+    if !in_spec
+      msg = "exported implementation '#{impl.name}' is not listed in .spec table"
+      report.add_diagnostic(DiagnosticSeverity.warning, impl.file, impl.line, impl.name, "WAPI006", msg)
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Markdown API Documentation Extractor
+# ---------------------------------------------------------------------------
+
+def extract_api_docs(exports: Array[ExportDecl], title: String) -> String
+  out = ByteBuf.new()
+  out.write_str("# #{title}\n\n")
+  out.write_str("Total exported symbols: **#{exports.len}**\n\n")
+
+  # Collect distinct module files preserving order
+  modules = Array[String].new()
+  ei: Usize = 0
+  while ei < exports.len
+    e = exports[ei]
+    seen = false
+    mi: Usize = 0
+    while mi < modules.len
+      if modules[mi] == e.file
+        seen = true
+        break
+      end
+      mi += 1
+    end
+    if !seen
+      modules.push(e.file)
+    end
+    ei += 1
+  end
+
+  mj: Usize = 0
+  while mj < modules.len
+    mod = modules[mj]
+    base = mod
+    slash_opt = types.last_index_of_byte(mod, '/')
+    if slash_opt != nil
+      base = mod.slice(slash_opt + 1, mod.len).to_string
+    end
+    out.write_str("## `#{base}`\n\n")
+    out.write_str("| Symbol | CallConv | Return | Parameters | Line | Notes |\n")
+    out.write_str("| --- | --- | --- | --- | ---: | --- |\n")
+
+    ek: Usize = 0
+    while ek < exports.len
+      e = exports[ek]
+      ek += 1
+      if e.file != mod
+        next
+      end
+      ret_str = "void"
+      if e.return_type.len > 0
+        ret_str = e.return_type
+      end
+      cc_str = types.calling_conv_name(e.calling_conv)
+      out.write_str("| `#{e.name}` | `#{cc_str}` | `#{ret_str}` | ")
+
+      if e.params.len == 0
+        out.write_str("`()`")
+      else
+        out.write_byte('`')
+        pi: Usize = 0
+        while pi < e.params.len
+          p = e.params[pi]
+          if pi > 0
+            out.write_str(", ")
+          end
+          if p.name.len > 0 and p.name != "_"
+            out.write_str("#{p.name}: #{p.type_name}")
+          else
+            out.write_str(p.type_name)
+          end
+          pi += 1
+        end
+        if e.is_varargs
+          out.write_str(", ...")
+        end
+        out.write_byte('`')
+      end
+
+      notes = "-"
+      if e.doc_comment.len > 0
+        notes = e.doc_comment
+      elsif e.is_stub
+        notes = "stub"
+      end
+      out.write_str(" | #{e.line} | #{notes} |\n")
+    end
+    out.write_byte('\n')
+    mj += 1
+  end
+
+  out.to_string()
+end
+
+# ---------------------------------------------------------------------------
+# Build Log Filter
+# ---------------------------------------------------------------------------
+
+struct FilterOptions
+  errors_only: Bool
+  module_filter: String?
+  deduplicate: Bool
+end
+
+struct FilterSummary
+  output: String
+  errors: Usize
+  warnings: Usize
+  notes: Usize
+  kept_lines: Usize
+end
+
+enum LineClass
+  lc_err
+  lc_warning
+  lc_note
+  lc_noise
+end
+
+def classify_build_line(line: String) -> LineClass
+  if str.contains(line, ": error:") or str.contains(line, ": fatal error:") or str.contains(line, "error[") or str.contains(line, "error LNK") or str.contains(line, "error C") or str.contains(line, "undefined reference to") or str.contains(line, "undefined symbol:") or str.contains(line, "FAILED:") or str.contains(line, "*** [")
+    return LineClass.lc_err
+  end
+  if str.contains(line, ": warning:") or str.contains(line, "warning[") or str.contains(line, "warning C") or str.contains(line, "warning LNK")
+    return LineClass.lc_warning
+  end
+  if str.contains(line, ": note:")
+    return LineClass.lc_note
+  end
+  LineClass.lc_noise
+end
+
+# Filters noisy compiler/linker/make build logs cleanly by severity and module.
+def filter_build_output(log_text: String, opts: FilterOptions) -> FilterSummary
+  out = ByteBuf.new()
+  seen = Array[String].new()
+  errors: Usize = 0
+  warnings: Usize = 0
+  notes: Usize = 0
+  kept_lines: Usize = 0
+
+  lines = str.split(log_text, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = str.trim_right(lines[li], "\r")
+    li += 1
+    if line.len == 0
+      next
+    end
+
+    mod = opts.module_filter
+    if mod != nil
+      if !str.contains(line, mod)
+        next
+      end
+    end
+
+    cls = classify_build_line(line)
+    if cls == LineClass.lc_err
+      errors += 1
+    elsif cls == LineClass.lc_warning
+      warnings += 1
+      if opts.errors_only
+        next
+      end
+    elsif cls == LineClass.lc_note
+      notes += 1
+      if opts.errors_only
+        next
+      end
+    else
+      next
+    end
+
+    if opts.deduplicate
+      dup = false
+      si: Usize = 0
+      while si < seen.len
+        if seen[si] == line
+          dup = true
+          break
+        end
+        si += 1
+      end
+      if dup
+        next
+      end
+      seen.push(line)
+    end
+
+    out.write_str(line)
+    out.write_byte('\n')
+    kept_lines += 1
+  end
+
+  FilterSummary.new(out.to_string(), errors, warnings, notes, kept_lines)
+end

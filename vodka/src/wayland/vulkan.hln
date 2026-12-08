@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vulkan Wayland WSI bridge (VK_KHR_win32_surface <-> VK_KHR_wayland_surface,
+# Win32 external memory/semaphore/fence <-> Linux FD extension mapping,
+# vendor quirk swapchain resolution, fractional swapchain extent math, and
+# explicit sync + tearing control frame encoding).
+
+import "vk_vendor_quirks"
+import "display"
+import "protocol"
+import "wire"
+import "window"
+
+const vk_structure_type_wayland_surface_create_info_khr: U32 = 1000006000
+const vk_structure_type_swapchain_create_info_khr: U32 = 1000001000
+const vk_success: I32 = 0
+const vk_error_out_of_host_memory: I32 = -1
+const vk_frac_scale_denom: U32 = 120
+const vk_tearing_hint_vsync: U32 = 0
+const vk_tearing_hint_async: U32 = 1
+
+@[repr(C)]
+struct VkExtent2D
+  width: U32
+  height: U32
+end
+
+struct FractionalSwapchainExtent
+  swapchain_extent: VkExtent2D
+  viewport_dest_width: I32
+  viewport_dest_height: I32
+  buffer_scale: I32
+  scale_120: U32
+  dpi: U32
+  uses_viewporter: Bool
+end
+
+@[repr(C)]
+struct VkWaylandSurfaceCreateInfoKHR
+  s_type: U32
+  p_next: Ptr[U8]?
+  flags: U32
+  display: Ptr[U8]?
+  surface: Ptr[U8]?
+end
+
+struct SwapchainRequest
+  present_mode: PresentMode
+  min_image_count: U32
+  surface_min_images: U32
+  surface_max_images: U32
+  is_wayland: Bool
+  explicit_sync_active: Bool
+  tearing_allowed: Bool
+end
+
+@[nogc]
+def swapchain_request_default() -> SwapchainRequest
+  SwapchainRequest.new(PresentMode.fifo, 2, 2, 8, true, false, false)
+end
+
+struct ResolvedSwapchainConfig
+  present_mode: PresentMode
+  min_image_count: U32
+  use_linux_drm_syncobj: Bool
+  allow_tearing: Bool
+  warn_legacy_gpu: Bool
+  support_tier: SupportTier
+end
+
+struct ExplicitSyncFrame
+  syncobj_surface_id: U32
+  acquire_timeline_id: U32
+  acquire_point: U64
+  release_timeline_id: U32
+  release_point: U64
+  tearing_control_id: U32
+  prefer_async_tearing: Bool
+end
+
+struct InstanceExtensions
+  has_win32_surface: Bool
+  has_wayland_surface: Bool
+end
+
+struct DeviceExtensions
+  has_external_memory_win32: Bool
+  has_external_memory_fd: Bool
+  has_external_semaphore_win32: Bool
+  has_external_semaphore_fd: Bool
+  has_external_fence_win32: Bool
+  has_external_fence_fd: Bool
+end
+
+@[nogc]
+def detect_wsi_quirks(vendor_id: U32, device_id: U32, name: String, is_integrated_gpu: Bool) -> WsiQuirks
+  detect_wsi_quirks_with_driver_id(vendor_id, device_id, 0, name.cstr, name.len, is_integrated_gpu)
+end
+
+@[nogc]
+def encode_explicit_sync_frame(b: Ptr[MessageBuilder], frame: ExplicitSyncFrame) -> Bool
+  if frame.syncobj_surface_id != 0
+    if frame.acquire_timeline_id != 0
+      if !encode_linux_drm_syncobj_set_acquire_point(b, frame.syncobj_surface_id, frame.acquire_timeline_id, frame.acquire_point)
+        return false
+      end
+    end
+    if frame.release_timeline_id != 0
+      if !encode_linux_drm_syncobj_set_release_point(b, frame.syncobj_surface_id, frame.release_timeline_id, frame.release_point)
+        return false
+      end
+    end
+  end
+  if frame.tearing_control_id != 0
+    hint = vk_tearing_hint_vsync
+    if frame.prefer_async_tearing
+      hint = vk_tearing_hint_async
+    end
+    if !encode_tearing_control_set_presentation_hint(b, frame.tearing_control_id, hint)
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def map_instance_extensions(ext: Ptr[InstanceExtensions]) -> Void
+  if ext.has_win32_surface
+    ext.has_wayland_surface = true
+  end
+  if ext.has_wayland_surface
+    ext.has_win32_surface = true
+  end
+end
+
+@[nogc]
+def map_device_extensions(ext: Ptr[DeviceExtensions]) -> Void
+  if ext.has_external_memory_win32
+    ext.has_external_memory_fd = true
+  end
+  if ext.has_external_memory_fd
+    ext.has_external_memory_win32 = true
+  end
+  if ext.has_external_semaphore_win32
+    ext.has_external_semaphore_fd = true
+  end
+  if ext.has_external_semaphore_fd
+    ext.has_external_semaphore_win32 = true
+  end
+  if ext.has_external_fence_win32
+    ext.has_external_fence_fd = true
+  end
+  if ext.has_external_fence_fd
+    ext.has_external_fence_win32 = true
+  end
+end
+
+@[nogc]
+def make_surface_create_info(wl_display: Ptr[U8]?, wl_surface: Ptr[U8]?) -> VkWaylandSurfaceCreateInfoKHR
+  VkWaylandSurfaceCreateInfoKHR.new(
+    vk_structure_type_wayland_surface_create_info_khr,
+    nil,
+    0,
+    wl_display,
+    wl_surface
+  )
+end
+
+@[nogc]
+def resolve_swapchain_config(quirks: WsiQuirks, req: SwapchainRequest) -> ResolvedSwapchainConfig
+  resolved_mode = resolve_present_mode_for_surface(
+    quirks.prefer_fifo_on_wayland,
+    req.present_mode,
+    req.is_wayland,
+    req.explicit_sync_active,
+    req.tearing_allowed
+  )
+  img_count = resolve_swapchain_image_count(
+    quirks.clamp_swapchain_count,
+    req.min_image_count,
+    req.surface_min_images,
+    req.surface_max_images
+  )
+  ResolvedSwapchainConfig.new(
+    resolved_mode,
+    img_count,
+    quirks.use_linux_drm_syncobj,
+    req.tearing_allowed and resolved_mode == PresentMode.immediate,
+    quirks.warn_legacy_gpu,
+    quirks.support_tier
+  )
+end
+
+@[nogc]
+def clamp_u32(v: U32, lo: U32, hi: U32) -> U32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def resolve_swapchain_extent(
+  logical_width: I32,
+  logical_height: I32,
+  scale_120: U32,
+  has_viewporter: Bool,
+  min_extent: VkExtent2D,
+  max_extent: VkExtent2D
+) -> FractionalSwapchainExtent
+  lw = logical_width
+  if lw < 1
+    lw = 1
+  end
+  lh = logical_height
+  if lh < 1
+    lh = 1
+  end
+  s = scale_120
+  if s == 0
+    s = vk_frac_scale_denom
+  end
+  int_scale = (s + vk_frac_scale_denom - 1) / vk_frac_scale_denom
+  if int_scale < 1
+    int_scale = 1
+  end
+  backing_scale = int_scale * vk_frac_scale_denom
+  if has_viewporter
+    backing_scale = s
+  end
+
+  raw_w = logical_size_to_physical_ceil(lw, backing_scale)
+  raw_h = logical_size_to_physical_ceil(lh, backing_scale)
+
+  clamp_min_w = min_extent.width
+  if clamp_min_w < 1
+    clamp_min_w = 1
+  end
+  clamp_min_h = min_extent.height
+  if clamp_min_h < 1
+    clamp_min_h = 1
+  end
+  clamp_max_w = raw_w
+  if max_extent.width >= clamp_min_w
+    clamp_max_w = max_extent.width
+  end
+  clamp_max_h = raw_h
+  if max_extent.height >= clamp_min_h
+    clamp_max_h = max_extent.height
+  end
+
+  buf_scale: I32 = int_scale.to_i32
+  if has_viewporter
+    buf_scale = 1
+  end
+
+  FractionalSwapchainExtent.new(
+    VkExtent2D.new(clamp_u32(raw_w, clamp_min_w, clamp_max_w), clamp_u32(raw_h, clamp_min_h, clamp_max_h)),
+    lw,
+    lh,
+    buf_scale,
+    s,
+    scale_120_to_dpi(s),
+    has_viewporter
+  )
+end
+
+@[nogc]
+def resolve_window_swapchain_extent(
+  win: Ptr[WindowSurface],
+  min_extent: VkExtent2D,
+  max_extent: VkExtent2D
+) -> FractionalSwapchainExtent
+  has_vp = win.wp_viewport_id != 0 or !win.use_integer_scale_fallback
+  scale = win.scale_120
+  if win.dpi_awareness == DpiAwareness.unaware
+    scale = vk_frac_scale_denom
+  end
+  resolve_swapchain_extent(
+    win.window_rect.width,
+    win.window_rect.height,
+    scale,
+    has_vp,
+    min_extent,
+    max_extent
+  )
+end

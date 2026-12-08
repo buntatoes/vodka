@@ -1,0 +1,468 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 msinfo32.exe (standalone freestanding H).
+# System Information Reporter: queries computer name, OS version/build,
+# environment, and live DXGI adapter via LoadLibraryA("dxgi.dll") +
+# CreateDXGIFactory1 -> EnumAdapters1 -> GetDesc1.
+# Supports /report <out.txt>, /nfo <out.xml>, /categories, and /showcategories.
+
+import "win_rt"
+
+@[repr(C)]
+struct DxgiAdapterDesc1
+  description: StaticArray[U16, 128]
+  vendor_id: U32
+  device_id: U32
+  subsys_id: U32
+  revision: U32
+  dedicated_video_memory: Usize
+  dedicated_system_memory: Usize
+  shared_system_memory: Usize
+  adapter_luid_low: U32
+  adapter_luid_high: I32
+  flags: U32
+end
+
+struct AdapterInfo
+  name: StaticArray[U8, 128]
+  name_len: Usize
+  vendor_id: U32
+  device_id: U32
+  subsys_id: U32
+  revision: U32
+  vram_mb: U64
+  shared_mb: U64
+  dxgi_ok: Bool
+end
+
+g_report_buf: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+g_report_len: Usize = 0
+
+@[nogc]
+def rep_put(s: ByteView) -> Void
+  avail = 16384 - g_report_len
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    g_report_buf[g_report_len + i] = s.ptr[i]
+    i += 1
+  end
+  g_report_len = g_report_len + n
+end
+
+@[nogc]
+def rep_put_cstr(s: Ptr[U8]) -> Void
+  rep_put(bv_cstr(s))
+end
+
+@[nogc]
+def rep_put_line(s: ByteView) -> Void
+  rep_put(s)
+  rep_put_cstr("\r\n")
+end
+
+@[nogc]
+def rep_put_line_cstr(s: Ptr[U8]) -> Void
+  rep_put_cstr(s)
+  rep_put_cstr("\r\n")
+end
+
+@[nogc]
+def rep_put_u64(val: U64) -> Void
+  if val == 0
+    rep_put_cstr("0")
+    return
+  end
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  while v > 0
+    pos -= 1
+    tmp[pos] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  rep_put(ByteView.new(&tmp[pos], 32 - pos))
+end
+
+@[nogc]
+def hex_upper_char(nibble: U32) -> U8
+  d = (nibble & 0xF).to_u8
+  if d < 10
+    return 48 + d
+  end
+  55 + d
+end
+
+@[nogc]
+def rep_put_hex4(val: U32) -> Void
+  out = StaticArray[U8, 4].zero()
+  out[0] = hex_upper_char(val >> 12)
+  out[1] = hex_upper_char(val >> 8)
+  out[2] = hex_upper_char(val >> 4)
+  out[3] = hex_upper_char(val)
+  rep_put(ByteView.new(&out[0], 4))
+end
+
+@[nogc]
+def rep_put_xml_escaped(s: ByteView) -> Void
+  one = StaticArray[U8, 1].zero()
+  i: Usize = 0
+  while i < s.len
+    ch = s.ptr[i]
+    if ch == 38
+      rep_put_cstr("&amp;")
+    elsif ch == 60
+      rep_put_cstr("&lt;")
+    elsif ch == 62
+      rep_put_cstr("&gt;")
+    elsif ch == 34
+      rep_put_cstr("&quot;")
+    else
+      one[0] = ch
+      rep_put(ByteView.new(&one[0], 1))
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def query_dxgi_adapter() -> AdapterInfo
+  info = AdapterInfo.zero()
+  def_name = bv_cstr("Vodka Standard Display Adapter")
+  k: Usize = 0
+  while k < def_name.len
+    info.name[k] = def_name.ptr[k]
+    k += 1
+  end
+  info.name_len = def_name.len
+
+  h_dxgi = k32_load_library_a("dxgi.dll")
+  if h_dxgi == 0
+    return info
+  end
+  p_fn = k32_get_proc_address(h_dxgi, "CreateDXGIFactory1")
+  if p_fn == nil
+    return info
+  end
+  create_factory = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8]?, Ptr[Usize]) -> I32](p_fn)
+
+  fac_ptr: Usize = 0
+  if create_factory(nil, &fac_ptr) != 0 or fac_ptr == 0
+    return info
+  end
+  fac_vptr = bitcast[Ptr[Usize]](fac_ptr)[0]
+  fvtbl = bitcast[Ptr[Usize]](fac_vptr)
+  fac_release = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> U32](fvtbl[2])
+  fac_enum1 = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, U32, Ptr[Usize]) -> I32](fvtbl[12])
+
+  adp_ptr: Usize = 0
+  if fac_enum1(fac_ptr, 0, &adp_ptr) != 0 or adp_ptr == 0
+    _ = fac_release(fac_ptr)
+    return info
+  end
+  adp_vptr = bitcast[Ptr[Usize]](adp_ptr)[0]
+  avtbl = bitcast[Ptr[Usize]](adp_vptr)
+  adp_release = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> U32](avtbl[2])
+  adp_get_desc1 = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[DxgiAdapterDesc1]) -> I32](avtbl[10])
+
+  desc = DxgiAdapterDesc1.zero()
+  rc = adp_get_desc1(adp_ptr, &desc)
+  _ = adp_release(adp_ptr)
+  _ = fac_release(fac_ptr)
+  if rc != 0
+    return info
+  end
+
+  n: Usize = 0
+  while n < 127 and desc.description[n] != 0
+    if desc.description[n] < 128
+      info.name[n] = desc.description[n].to_u8
+    else
+      info.name[n] = 63
+    end
+    n += 1
+  end
+  if n > 0
+    info.name_len = n
+  end
+  info.vendor_id = desc.vendor_id
+  info.device_id = desc.device_id
+  info.subsys_id = desc.subsys_id
+  info.revision = desc.revision
+  info.vram_mb = desc.dedicated_video_memory.to_u64 / (1024 * 1024)
+  info.shared_mb = desc.shared_system_memory.to_u64 / (1024 * 1024)
+  info.dxgi_ok = true
+  info
+end
+
+@[nogc]
+def get_env_or_default(name: Ptr[U8], buf: Ptr[U8], cap: Usize, fallback: Ptr[U8]) -> ByteView
+  got = k32_get_environment_variable_a(name, buf, (cap - 1).to_u32)
+  if got > 0 and got.to_usize < cap
+    return ByteView.new(buf, got.to_usize)
+  end
+  fb = bv_cstr(fallback)
+  n = fb.len
+  if n > cap - 1
+    n = cap - 1
+  end
+  i: Usize = 0
+  while i < n
+    buf[i] = fb.ptr[i]
+    i += 1
+  end
+  ByteView.new(buf, n)
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("System Information (msinfo32.exe - Vodka From-Scratch)")
+  println_cstr("Usage: msinfo32 [/report <file.txt>] [/nfo <file.xml>] [/categories <list>] [/showcategories]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  /report <path>       Save plain-text system information report")
+  println_cstr("  /nfo <path>          Save structured XML system information file")
+  println_cstr("  /categories <list>   Filter categories (SystemSummary, ComponentsDisplay, SWEnv)")
+  println_cstr("  /showcategories      List all available category IDs")
+  println_cstr("  /?                   Display this help message")
+end
+
+@[nogc]
+def show_categories() -> Void
+  println_cstr("Available System Information Categories:")
+  println_cstr("  SystemSummary        System Summary")
+  println_cstr("  Resources            Hardware Resources")
+  println_cstr("  Components           Hardware Components")
+  println_cstr("  ComponentsDisplay    Components - Display (DXGI)")
+  println_cstr("  SWEnv                Software Environment")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  out_txt: ByteView? = nil
+  out_nfo: ByteView? = nil
+  cat_filter: ByteView? = nil
+  list_cats = false
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/report") or eql_icase_cstr(arg, "-report")
+      out_txt = arg_iter_next(&it)
+    elsif eql_icase_cstr(arg, "/nfo") or eql_icase_cstr(arg, "-nfo")
+      out_nfo = arg_iter_next(&it)
+    elsif eql_icase_cstr(arg, "/categories") or eql_icase_cstr(arg, "-categories") or eql_icase_cstr(arg, "/category")
+      c_opt = arg_iter_next(&it)
+      if c_opt != nil
+        cat_filter = c_opt
+      else
+        list_cats = true
+      end
+    elsif eql_icase_cstr(arg, "/showcategories") or eql_icase_cstr(arg, "-showcategories")
+      list_cats = true
+    end
+  end
+
+  if list_cats
+    show_categories()
+    k32_exit_process(0)
+    return
+  end
+
+  host_buf = StaticArray[U8, 256].zero()
+  host_len: U32 = 255
+  if k32_get_computer_name_a(&host_buf[0], &host_len) == 0
+    host_buf[0] = 86
+    host_buf[1] = 79
+    host_buf[2] = 68
+    host_buf[3] = 75
+    host_buf[4] = 65
+    host_len = 5
+  end
+  host = ByteView.new(&host_buf[0], host_len.to_usize)
+
+  cpu_buf = StaticArray[U8, 32].zero()
+  cpus = get_env_or_default("NUMBER_OF_PROCESSORS", &cpu_buf[0], 32, "8")
+  arch_buf = StaticArray[U8, 64].zero()
+  arch = get_env_or_default("PROCESSOR_ARCHITECTURE", &arch_buf[0], 64, "AMD64")
+  user_buf = StaticArray[U8, 128].zero()
+  user = get_env_or_default("USERNAME", &user_buf[0], 128, "User")
+  win_buf = StaticArray[U8, 256].zero()
+  windir = get_env_or_default("SYSTEMROOT", &win_buf[0], 256, "C:\\Windows")
+
+  ver = k32_get_version()
+  major = (ver & 0xFF).to_u64
+  minor = ((ver >> 8) & 0xFF).to_u64
+  build = ((ver >> 16) & 0xFFFF).to_u64
+  pid = k32_get_current_process_id().to_u64
+
+  adp = query_dxgi_adapter()
+  gpu_name = ByteView.new(&adp.name[0], adp.name_len)
+
+  inc_summary = true
+  inc_display = true
+  inc_swenv = true
+  if cat_filter != nil
+    cf = cat_filter
+    inc_summary = contains_icase_cstr(cf, "SystemSummary") or contains_icase_cstr(cf, "all")
+    inc_display = contains_icase_cstr(cf, "Display") or contains_icase_cstr(cf, "Components") or contains_icase_cstr(cf, "all")
+    inc_swenv = contains_icase_cstr(cf, "SWEnv") or contains_icase_cstr(cf, "all")
+  end
+
+  if out_nfo != nil
+    rep_put_line_cstr("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    rep_put_line_cstr("<MsInfo>")
+    rep_put_line_cstr("  <Metadata>")
+    rep_put_cstr("    <Version>10.0</Version><ProcessId>")
+    rep_put_u64(pid)
+    rep_put_line_cstr("</ProcessId>")
+    rep_put_line_cstr("  </Metadata>")
+    if inc_summary
+      rep_put_line_cstr("  <Category name=\"System Summary\">")
+      rep_put_cstr("    <Data><Item>OS Name</Item><Value>Vodka Windows Compatibility Runtime 64-bit</Value></Data>\r\n")
+      rep_put_cstr("    <Data><Item>Version</Item><Value>")
+      rep_put_u64(major)
+      rep_put_cstr(".")
+      rep_put_u64(minor)
+      rep_put_cstr(".")
+      rep_put_u64(build)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_cstr("    <Data><Item>System Name</Item><Value>")
+      rep_put_xml_escaped(host)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_cstr("    <Data><Item>System Type</Item><Value>")
+      rep_put_xml_escaped(arch)
+      rep_put_cstr("-based PC (")
+      rep_put_xml_escaped(cpus)
+      rep_put_line_cstr(" logical processors)</Value></Data>")
+      rep_put_cstr("    <Data><Item>Windows Directory</Item><Value>")
+      rep_put_xml_escaped(windir)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_line_cstr("  </Category>")
+    end
+    if inc_display
+      rep_put_line_cstr("  <Category name=\"Display\">")
+      rep_put_cstr("    <Data><Item>Name</Item><Value>")
+      rep_put_xml_escaped(gpu_name)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_cstr("    <Data><Item>Vendor ID</Item><Value>0x")
+      rep_put_hex4(adp.vendor_id)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_cstr("    <Data><Item>Device ID</Item><Value>0x")
+      rep_put_hex4(adp.device_id)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_cstr("    <Data><Item>Adapter RAM</Item><Value>")
+      rep_put_u64(adp.vram_mb)
+      rep_put_line_cstr(" MB</Value></Data>")
+      rep_put_cstr("    <Data><Item>Shared System Memory</Item><Value>")
+      rep_put_u64(adp.shared_mb)
+      rep_put_line_cstr(" MB</Value></Data>")
+      rep_put_line_cstr("  </Category>")
+    end
+    if inc_swenv
+      rep_put_line_cstr("  <Category name=\"Software Environment\">")
+      rep_put_cstr("    <Data><Item>User Name</Item><Value>")
+      rep_put_xml_escaped(user)
+      rep_put_line_cstr("</Value></Data>")
+      rep_put_line_cstr("    <Data><Item>DXGI Enumeration</Item><Value>Active</Value></Data>")
+      rep_put_line_cstr("  </Category>")
+    end
+    rep_put_line_cstr("</MsInfo>")
+  else
+    rep_put_line_cstr("System Information report written by Vodka msinfo32")
+    if inc_summary
+      rep_put_line_cstr("")
+      rep_put_line_cstr("[System Summary]")
+      rep_put_line_cstr("Item\tValue")
+      rep_put_line_cstr("OS Name\tVodka Windows Compatibility Runtime 64-bit")
+      rep_put_cstr("Version\t")
+      rep_put_u64(major)
+      rep_put_cstr(".")
+      rep_put_u64(minor)
+      rep_put_cstr(".")
+      rep_put_u64(build)
+      rep_put_cstr(" Build ")
+      rep_put_u64(build)
+      rep_put_line_cstr("")
+      rep_put_cstr("System Name\t")
+      rep_put_line(host)
+      rep_put_cstr("System Type\t")
+      rep_put(arch)
+      rep_put_line_cstr("-based PC")
+      rep_put_cstr("Processor\tx86_64 Compatible (")
+      rep_put(cpus)
+      rep_put_line_cstr(" Logical Processors)")
+      rep_put_cstr("Windows Directory\t")
+      rep_put_line(windir)
+      rep_put_cstr("User Name\t")
+      rep_put_line(user)
+    end
+    if inc_display
+      rep_put_line_cstr("")
+      rep_put_line_cstr("[Display]")
+      rep_put_line_cstr("Item\tValue")
+      rep_put_cstr("Name\t")
+      rep_put_line(gpu_name)
+      rep_put_cstr("PNP Device ID\tPCI\\VEN_")
+      rep_put_hex4(adp.vendor_id)
+      rep_put_cstr("&DEV_")
+      rep_put_hex4(adp.device_id)
+      rep_put_line_cstr("")
+      rep_put_cstr("Dedicated Video Memory\t")
+      rep_put_u64(adp.vram_mb)
+      rep_put_line_cstr(" MB")
+      rep_put_cstr("Shared System Memory\t")
+      rep_put_u64(adp.shared_mb)
+      rep_put_line_cstr(" MB")
+      rep_put_cstr("DXGI Query Status\t")
+      if adp.dxgi_ok
+        rep_put_line_cstr("Live DXGI Adapter Enumerated")
+      else
+        rep_put_line_cstr("Fallback Adapter Descriptor")
+      end
+    end
+    if inc_swenv
+      rep_put_line_cstr("")
+      rep_put_line_cstr("[Software Environment]")
+      rep_put_line_cstr("Item\tValue")
+      rep_put_cstr("Reporter PID\t")
+      rep_put_u64(pid)
+      rep_put_line_cstr("")
+      rep_put_cstr("SystemRoot\t")
+      rep_put_line(windir)
+    end
+  end
+
+  data = ByteView.new(&g_report_buf[0], g_report_len)
+  out_path: ByteView? = out_nfo
+  if out_path == nil
+    out_path = out_txt
+  end
+  if out_path != nil
+    if not write_file_from(out_path, data)
+      eprint_cstr("msinfo32: failed to write output file: ")
+      eprintln_bv(out_path)
+      k32_exit_process(1)
+      return
+    end
+    print_cstr("System information report written to ")
+    println_bv(out_path)
+  else
+    print_bv(data)
+  end
+  k32_exit_process(0)
+end

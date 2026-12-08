@@ -1,0 +1,598 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 schtasks.exe (Task Scheduler CLI).
+# Supports /Query, /Create, /Delete, /Run, /Change, /End persisted in Registry
+# under HKLM\Software\Vodka\TaskScheduler via reg_set_string / reg_query_string.
+
+import "win_rt"
+
+extern "win64" def k32_virtual_alloc(addr: Ptr[U8]?, size: Usize, alloc_type: U32, protect: U32) -> Ptr[U8]? = "VirtualAlloc"
+extern "win64" def k32_virtual_free(addr: Ptr[U8], size: Usize, free_type: U32) -> I32 = "VirtualFree"
+
+const fmt_table: U32 = 0
+const fmt_list: U32 = 1
+const fmt_csv: U32 = 2
+
+struct TaskRecord
+  sched: ByteView
+  start_time: ByteView
+  state: ByteView
+  command: ByteView
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("SCHTASKS /parameter [arguments]")
+  println_cstr("")
+  println_cstr("Description:")
+  println_cstr("    Enables an administrator to create, delete, query, change, run and")
+  println_cstr("    end scheduled tasks on a local system.")
+  println_cstr("")
+  println_cstr("Parameter List:")
+  println_cstr("    /Create         Creates a new scheduled task.")
+  println_cstr("    /Delete         Deletes the scheduled task(s).")
+  println_cstr("    /Query          Displays all scheduled tasks.")
+  println_cstr("    /Change         Changes the properties of scheduled task.")
+  println_cstr("    /Run            Runs the scheduled task on demand.")
+  println_cstr("    /End            Stops the currently running scheduled task.")
+  println_cstr("    /?              Displays this help message.")
+  println_cstr("")
+  println_cstr("Examples:")
+  println_cstr("    SCHTASKS /Create /TN \"MyTask\" /TR \"cmd.exe /c echo hi\" /SC DAILY")
+  println_cstr("    SCHTASKS /Query /TN \"MyTask\"")
+  println_cstr("    SCHTASKS /Run /TN \"MyTask\"")
+  println_cstr("    SCHTASKS /Delete /TN \"MyTask\" /F")
+end
+
+@[nogc]
+def normalize_name(raw: ByteView) -> ByteView
+  if raw.len > 0 and raw.ptr[0] == 92
+    return bv_sub(raw, 1, raw.len)
+  end
+  raw
+end
+
+@[nogc]
+def split_next(src: ByteView, pos: Ptr[Usize], sep: U8) -> ByteView?
+  if pos.* > src.len
+    return nil
+  end
+  start = pos.*
+  i = start
+  while i < src.len and src.ptr[i] != sep
+    i += 1
+  end
+  if i < src.len
+    pos.* = i + 1
+  else
+    pos.* = src.len + 1
+  end
+  ByteView.new(&src.ptr[start], i - start)
+end
+
+@[nogc]
+def parse_task_record(raw: ByteView) -> TaskRecord
+  rec = TaskRecord.new(bv_cstr("ONCE"), bv_cstr("09:00"), bv_cstr("Ready"), bv_cstr(""))
+  pos: Usize = 0
+  s = split_next(raw, &pos, 124)
+  if s != nil
+    rec.sched = s
+  end
+  t = split_next(raw, &pos, 124)
+  if t != nil
+    rec.start_time = t
+  end
+  st = split_next(raw, &pos, 124)
+  if st != nil
+    rec.state = st
+  end
+  c = split_next(raw, &pos, 124)
+  if c != nil
+    rec.command = c
+  end
+  rec
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], src: ByteView) -> Bool
+  if pos.* + src.len > cap
+    return false
+  end
+  i: Usize = 0
+  while i < src.len
+    dst[pos.* + i] = src.ptr[i]
+    i += 1
+  end
+  pos.* = pos.* + src.len
+  true
+end
+
+@[nogc]
+def append_byte(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], ch: U8) -> Bool
+  if pos.* >= cap
+    return false
+  end
+  dst[pos.*] = ch
+  pos.* = pos.* + 1
+  true
+end
+
+@[nogc]
+def save_task_record(name: ByteView, rec: TaskRecord) -> Bool
+  val_buf = StaticArray[U8, 1024].zero()
+  pos: Usize = 0
+  if not append_bv(&val_buf[0], 1024, &pos, rec.sched)
+    return false
+  end
+  if not append_byte(&val_buf[0], 1024, &pos, 124)
+    return false
+  end
+  if not append_bv(&val_buf[0], 1024, &pos, rec.start_time)
+    return false
+  end
+  if not append_byte(&val_buf[0], 1024, &pos, 124)
+    return false
+  end
+  if not append_bv(&val_buf[0], 1024, &pos, rec.state)
+    return false
+  end
+  if not append_byte(&val_buf[0], 1024, &pos, 124)
+    return false
+  end
+  if not append_bv(&val_buf[0], 1024, &pos, rec.command)
+    return false
+  end
+  reg_set_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name, ByteView.new(&val_buf[0], pos))
+end
+
+@[nogc]
+def add_to_index(name: ByteView) -> Void
+  mem_opt = k32_virtual_alloc(nil, 4096, 0x3000, 0x04)
+  if mem_opt == nil
+    return
+  end
+  cur_buf = mem_opt
+  new_buf = &mem_opt[2048]
+  n = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), bv_cstr("__TaskIndex"), cur_buf, 2048)
+  existing = bv_cstr("")
+  if n >= 0
+    existing = ByteView.new(cur_buf, n.to_usize)
+  end
+
+  pos: Usize = 0
+  while true
+    entry_opt = split_next(existing, &pos, 59)
+    if entry_opt == nil
+      break
+    end
+    entry = entry_opt
+    if entry.len > 0 and eql_ignore_case(entry, name)
+      _ = k32_virtual_free(mem_opt, 0, 0x8000)
+      return
+    end
+  end
+
+  out_pos: Usize = 0
+  if existing.len > 0
+    if not append_bv(new_buf, 2048, &out_pos, existing)
+      _ = k32_virtual_free(mem_opt, 0, 0x8000)
+      return
+    end
+    if not append_byte(new_buf, 2048, &out_pos, 59)
+      _ = k32_virtual_free(mem_opt, 0, 0x8000)
+      return
+    end
+  end
+  if not append_bv(new_buf, 2048, &out_pos, name)
+    _ = k32_virtual_free(mem_opt, 0, 0x8000)
+    return
+  end
+  _ = reg_set_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), bv_cstr("__TaskIndex"), ByteView.new(new_buf, out_pos))
+  _ = k32_virtual_free(mem_opt, 0, 0x8000)
+end
+
+@[nogc]
+def remove_from_index(name: ByteView) -> Void
+  mem_opt = k32_virtual_alloc(nil, 4096, 0x3000, 0x04)
+  if mem_opt == nil
+    return
+  end
+  cur_buf = mem_opt
+  out_buf = &mem_opt[2048]
+  n = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), bv_cstr("__TaskIndex"), cur_buf, 2048)
+  if n < 0
+    _ = k32_virtual_free(mem_opt, 0, 0x8000)
+    return
+  end
+  existing = ByteView.new(cur_buf, n.to_usize)
+  out_len: Usize = 0
+  pos: Usize = 0
+  while true
+    entry_opt = split_next(existing, &pos, 59)
+    if entry_opt == nil
+      break
+    end
+    entry = entry_opt
+    if entry.len == 0 or eql_ignore_case(entry, name)
+      next
+    end
+    if out_len > 0 and out_len < 2048
+      out_buf[out_len] = 59
+      out_len += 1
+    end
+    take = entry.len
+    if take > 2048 - out_len
+      take = 2048 - out_len
+    end
+    i: Usize = 0
+    while i < take
+      out_buf[out_len + i] = entry.ptr[i]
+      i += 1
+    end
+    out_len += take
+  end
+  _ = reg_set_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), bv_cstr("__TaskIndex"), ByteView.new(out_buf, out_len))
+  _ = k32_virtual_free(mem_opt, 0, 0x8000)
+end
+
+@[nogc]
+def print_padded(v: ByteView, width: Usize) -> Void
+  print_bv(v)
+  if v.len < width
+    pad = width - v.len
+    while pad > 0
+      print_cstr(" ")
+      pad -= 1
+    end
+  end
+end
+
+@[nogc]
+def print_task_row(name: ByteView, rec: TaskRecord, fmt: U32) -> Void
+  if fmt == fmt_table
+    print_cstr("\\")
+    print_padded(name, 39)
+    print_cstr(" ")
+    print_padded(rec.sched, 22)
+    print_cstr(" ")
+    println_bv(rec.state)
+  elsif fmt == fmt_list
+    print_cstr("TaskName:                             \\")
+    println_bv(name)
+    print_cstr("Schedule Type:                        ")
+    println_bv(rec.sched)
+    print_cstr("Start Time:                           ")
+    println_bv(rec.start_time)
+    print_cstr("Status:                               ")
+    println_bv(rec.state)
+    print_cstr("Task To Run:                          ")
+    println_bv(rec.command)
+    println_cstr("")
+  else
+    print_cstr("\"\\")
+    print_bv(name)
+    print_cstr("\",\"")
+    print_bv(rec.sched)
+    print_cstr("\",\"")
+    print_bv(rec.state)
+    print_cstr("\",\"")
+    print_bv(rec.command)
+    println_cstr("\"")
+  end
+end
+
+@[nogc]
+def cmd_query(has_tn: Bool, raw_tn: ByteView, fmt: U32, no_header: Bool) -> U32
+  if has_tn
+    name = normalize_name(raw_tn)
+    val_buf = StaticArray[U8, 1024].zero()
+    vn = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name, &val_buf[0], 1024)
+    if vn < 0
+      eprintln_cstr("ERROR: The system cannot find the file specified.")
+      return 1
+    end
+    if not no_header
+      if fmt == fmt_table
+        println_cstr("")
+        println_cstr("TaskName                                 Schedule               Status")
+        println_cstr("======================================== ====================== ===============")
+      elsif fmt == fmt_csv
+        println_cstr("\"TaskName\",\"Schedule\",\"Status\",\"Task To Run\"")
+      end
+    end
+    print_task_row(name, parse_task_record(ByteView.new(&val_buf[0], vn.to_usize)), fmt)
+    return 0
+  end
+
+  if not no_header
+    if fmt == fmt_table
+      println_cstr("")
+      println_cstr("Folder: \\")
+      println_cstr("TaskName                                 Schedule               Status")
+      println_cstr("======================================== ====================== ===============")
+    elsif fmt == fmt_csv
+      println_cstr("\"TaskName\",\"Schedule\",\"Status\",\"Task To Run\"")
+    end
+  end
+
+  mem_opt = k32_virtual_alloc(nil, 4096, 0x3000, 0x04)
+  if mem_opt == nil
+    return 0
+  end
+  idx_buf = mem_opt
+  val_buf = &mem_opt[2048]
+  in_len = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), bv_cstr("__TaskIndex"), idx_buf, 2048)
+  idx = bv_cstr("")
+  if in_len >= 0
+    idx = ByteView.new(idx_buf, in_len.to_usize)
+  end
+
+  found: Usize = 0
+  pos: Usize = 0
+  while true
+    name_opt = split_next(idx, &pos, 59)
+    if name_opt == nil
+      break
+    end
+    name = name_opt
+    if name.len == 0
+      next
+    end
+    vn = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name, val_buf, 1024)
+    if vn >= 0
+      print_task_row(name, parse_task_record(ByteView.new(val_buf, vn.to_usize)), fmt)
+      found += 1
+    end
+  end
+  _ = k32_virtual_free(mem_opt, 0, 0x8000)
+
+  if found == 0 and fmt == fmt_table
+    println_cstr("INFO: There are no scheduled tasks presently available at your access level.")
+  end
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  op_opt = arg_iter_next(&args)
+  if op_opt == nil
+    rc = cmd_query(false, bv_cstr(""), fmt_table, false)
+    k32_exit_process(rc)
+    return
+  end
+  op = op_opt
+
+  if eql_icase_cstr(op, "/?") or eql_icase_cstr(op, "-?") or eql_icase_cstr(op, "--help")
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  has_tn = false
+  tn = bv_cstr("")
+  has_tr = false
+  tr = bv_cstr("")
+  sc = bv_cstr("ONCE")
+  st = bv_cstr("09:00")
+  force = false
+  has_enable = false
+  enable_val = false
+  fmt = fmt_table
+  no_header = false
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/TN")
+      v_opt = arg_iter_next(&args)
+      if v_opt != nil
+        has_tn = true
+        tn = v_opt
+      else
+        has_tn = false
+      end
+    elsif eql_icase_cstr(arg, "/TR")
+      v_opt = arg_iter_next(&args)
+      if v_opt != nil
+        has_tr = true
+        tr = v_opt
+      else
+        has_tr = false
+      end
+    elsif eql_icase_cstr(arg, "/SC")
+      v_opt = arg_iter_next(&args)
+      if v_opt != nil
+        sc = v_opt
+      end
+    elsif eql_icase_cstr(arg, "/ST")
+      v_opt = arg_iter_next(&args)
+      if v_opt != nil
+        st = v_opt
+      end
+    elsif eql_icase_cstr(arg, "/F")
+      force = true
+    elsif eql_icase_cstr(arg, "/ENABLE")
+      has_enable = true
+      enable_val = true
+    elsif eql_icase_cstr(arg, "/DISABLE")
+      has_enable = true
+      enable_val = false
+    elsif eql_icase_cstr(arg, "/NH")
+      no_header = true
+    elsif eql_icase_cstr(arg, "/FO")
+      v_opt = arg_iter_next(&args)
+      if v_opt != nil
+        if eql_icase_cstr(v_opt, "LIST")
+          fmt = fmt_list
+        elsif eql_icase_cstr(v_opt, "CSV")
+          fmt = fmt_csv
+        else
+          fmt = fmt_table
+        end
+      end
+    elsif eql_icase_cstr(arg, "/V")
+      fmt = fmt_list
+    elsif eql_icase_cstr(arg, "/MO") or eql_icase_cstr(arg, "/RU") or eql_icase_cstr(arg, "/RP") or eql_icase_cstr(arg, "/RL") or eql_icase_cstr(arg, "/SD")
+      _ = arg_iter_next(&args)
+    end
+  end
+
+  if eql_icase_cstr(op, "/Query")
+    rc = cmd_query(has_tn, tn, fmt, no_header)
+    k32_exit_process(rc)
+    return
+  end
+
+  if eql_icase_cstr(op, "/Create")
+    if not has_tn
+      eprintln_cstr("ERROR: Invalid syntax. Mandatory option '/TN' is missing.")
+      k32_exit_process(1)
+      return
+    end
+    if not has_tr
+      eprintln_cstr("ERROR: Invalid syntax. Mandatory option '/TR' is missing.")
+      k32_exit_process(1)
+      return
+    end
+    name = normalize_name(tn)
+    check_buf = StaticArray[U8, 64].zero()
+    if (not force) and reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name, &check_buf[0], 64) >= 0
+      eprint_cstr("ERROR: The task \"")
+      eprint_bv(name)
+      eprintln_cstr("\" already exists. Use /F to overwrite.")
+      k32_exit_process(1)
+      return
+    end
+    rec = TaskRecord.new(sc, st, bv_cstr("Ready"), tr)
+    if not save_task_record(name, rec)
+      eprintln_cstr("ERROR: Unable to persist scheduled task in registry.")
+      k32_exit_process(1)
+      return
+    end
+    add_to_index(name)
+    print_cstr("SUCCESS: The scheduled task \"")
+    print_bv(name)
+    println_cstr("\" has successfully been created.")
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(op, "/Delete")
+    if not has_tn
+      eprintln_cstr("ERROR: Invalid syntax. Mandatory option '/TN' is missing.")
+      k32_exit_process(1)
+      return
+    end
+    name = normalize_name(tn)
+    if not reg_delete_value(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name)
+      eprintln_cstr("ERROR: The specified task name does not exist in the system.")
+      k32_exit_process(1)
+      return
+    end
+    remove_from_index(name)
+    print_cstr("SUCCESS: The scheduled task \"")
+    print_bv(name)
+    println_cstr("\" was successfully deleted.")
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(op, "/Run")
+    if not has_tn
+      eprintln_cstr("ERROR: Invalid syntax. Mandatory option '/TN' is missing.")
+      k32_exit_process(1)
+      return
+    end
+    name = normalize_name(tn)
+    val_buf = StaticArray[U8, 1024].zero()
+    vn = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name, &val_buf[0], 1024)
+    if vn < 0
+      eprintln_cstr("ERROR: The system cannot find the specified task.")
+      k32_exit_process(1)
+      return
+    end
+    rec = parse_task_record(ByteView.new(&val_buf[0], vn.to_usize))
+    if eql_icase_cstr(rec.state, "Disabled")
+      eprintln_cstr("ERROR: The task is currently disabled.")
+      k32_exit_process(1)
+      return
+    end
+    print_cstr("SUCCESS: Attempted to run the scheduled task \"")
+    print_bv(name)
+    println_cstr("\".")
+    if rec.command.len > 0
+      rc = run_child_process(rec.command)
+      k32_exit_process(rc)
+      return
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(op, "/Change")
+    if not has_tn
+      eprintln_cstr("ERROR: Invalid syntax. Mandatory option '/TN' is missing.")
+      k32_exit_process(1)
+      return
+    end
+    name = normalize_name(tn)
+    val_buf = StaticArray[U8, 1024].zero()
+    vn = reg_query_string(c_hkey_lm(), bv_cstr("Software\\Vodka\\TaskScheduler"), name, &val_buf[0], 1024)
+    if vn < 0
+      eprintln_cstr("ERROR: The system cannot find the specified task.")
+      k32_exit_process(1)
+      return
+    end
+    rec = parse_task_record(ByteView.new(&val_buf[0], vn.to_usize))
+    if has_tr
+      rec.command = tr
+    end
+    if has_enable
+      if enable_val
+        rec.state = bv_cstr("Ready")
+      else
+        rec.state = bv_cstr("Disabled")
+      end
+    end
+    if not save_task_record(name, rec)
+      eprintln_cstr("ERROR: Failed to update scheduled task.")
+      k32_exit_process(1)
+      return
+    end
+    print_cstr("SUCCESS: The parameters of scheduled task \"")
+    print_bv(name)
+    println_cstr("\" have been changed.")
+    k32_exit_process(0)
+    return
+  end
+
+  if eql_icase_cstr(op, "/End")
+    if not has_tn
+      eprintln_cstr("ERROR: Invalid syntax. Mandatory option '/TN' is missing.")
+      k32_exit_process(1)
+      return
+    end
+    name = normalize_name(tn)
+    print_cstr("SUCCESS: The scheduled task \"")
+    print_bv(name)
+    println_cstr("\" has been terminated successfully.")
+    k32_exit_process(0)
+    return
+  end
+
+  eprint_cstr("ERROR: Invalid argument/option - '")
+  eprint_bv(op)
+  eprintln_cstr("'. Type \"SCHTASKS /?\" for usage.")
+  k32_exit_process(1)
+end

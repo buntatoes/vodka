@@ -1,0 +1,565 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native WASAPI audio engine (EndpointRegistry, AudioSession, and AudioClient).
+# Implements shared/exclusive stream initialization, buffer padding, render/capture
+# buffer acquire/release cycles, per-session volume/mute ramps, and event signals.
+# Shares audio endpoints politely, unlike whoever keeps microwaving fish in the break room.
+
+import "ringbuf"
+
+const ord_acquire_w: I32 = 1
+const ord_release_w: I32 = 2
+const ord_acq_rel_w: I32 = 3
+
+const audclnt_bufferflags_silent: U32 = 0x2
+
+@[repr(U32)]
+enum AudioDataFlow
+  render = 0
+  capture = 1
+  all = 2
+end
+
+@[repr(U32)]
+enum AudioShareMode
+  shared = 0
+  exclusive = 1
+end
+
+@[repr(U32)]
+enum StreamState
+  uninitialized = 0
+  stopped = 1
+  running = 2
+  paused = 3
+  reset = 4
+end
+
+struct AudioEndpoint
+  id: StaticArray[U8, 64]
+  id_len: Usize
+  name: StaticArray[U8, 128]
+  name_len: Usize
+  flow: AudioDataFlow
+  is_default: Bool
+  active: Bool
+  mix_format: AudioFormat
+  backend_tag: StaticArray[U8, 16]
+  backend_tag_len: Usize
+end
+
+@[nogc]
+def audio_endpoint_init(
+  id_str: Ptr[U8],
+  name_str: Ptr[U8],
+  flow: AudioDataFlow,
+  is_default: Bool,
+  mix_format: AudioFormat,
+  backend_tag: Ptr[U8]
+) -> AudioEndpoint
+  ep = AudioEndpoint.zero()
+  ep.flow = flow
+  ep.is_default = is_default
+  ep.active = true
+  ep.mix_format = mix_format
+  ep.id_len = copy_str_to_buf(&ep.id[0], 64, id_str)
+  ep.name_len = copy_str_to_buf(&ep.name[0], 128, name_str)
+  ep.backend_tag_len = copy_str_to_buf(&ep.backend_tag[0], 16, backend_tag)
+  ep
+end
+
+struct EndpointRegistry
+  items: Ptr[AudioEndpoint]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def endpoint_registry_init() -> EndpointRegistry
+  EndpointRegistry.new(nil, 0, 0)
+end
+
+@[nogc]
+def endpoint_registry_deinit(reg: Ptr[EndpointRegistry]) -> Void
+  if reg.items != nil
+    mem_free(bitcast[Ptr[U8]?](reg.items))
+    reg.items = nil
+  end
+  reg.len = 0
+  reg.cap = 0
+end
+
+@[nogc]
+def endpoint_registry_register(reg: Ptr[EndpointRegistry], ep: AudioEndpoint) -> Bool
+  if ep.is_default
+    items_opt = reg.items
+    if items_opt != nil
+      arr: Ptr[AudioEndpoint] = items_opt
+      i: Usize = 0
+      while i < reg.len
+        if arr[i].flow == ep.flow
+          arr[i].is_default = false
+        end
+        i += 1
+      end
+    end
+  end
+
+  if reg.len >= reg.cap
+    new_cap: Usize = 8
+    if reg.cap > 0
+      new_cap = reg.cap * 2
+    end
+    elem_size = sizeof[AudioEndpoint]()
+    raw = mem_calloc(new_cap, elem_size)
+    if raw == nil
+      return false
+    end
+    new_ptr: Ptr[AudioEndpoint] = bitcast[Ptr[AudioEndpoint]](raw)
+    old_opt = reg.items
+    if old_opt != nil
+      old_ptr: Ptr[AudioEndpoint] = old_opt
+      if reg.len > 0
+        mem_copy(bitcast[Ptr[U8]](new_ptr), bitcast[Ptr[U8]](old_ptr), reg.len * elem_size)
+      end
+      mem_free(bitcast[Ptr[U8]?](old_ptr))
+    end
+    reg.items = new_ptr
+    reg.cap = new_cap
+  end
+
+  items_opt2 = reg.items
+  if items_opt2 == nil
+    return false
+  end
+  dst: Ptr[AudioEndpoint] = items_opt2
+  dst[reg.len] = ep
+  reg.len = reg.len + 1
+  true
+end
+
+@[nogc]
+def endpoint_registry_populate_defaults(reg: Ptr[EndpointRegistry], backend_name: Ptr[U8]) -> Bool
+  default_fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  ep_out = audio_endpoint_init(
+    "vodka-render-default",
+    "Vodka Default Audio Output",
+    AudioDataFlow.render,
+    true,
+    default_fmt,
+    backend_name
+  )
+  if !endpoint_registry_register(reg, ep_out)
+    return false
+  end
+  ep_in = audio_endpoint_init(
+    "vodka-capture-default",
+    "Vodka Default Audio Input",
+    AudioDataFlow.capture,
+    true,
+    default_fmt,
+    backend_name
+  )
+  endpoint_registry_register(reg, ep_in)
+end
+
+@[nogc]
+def endpoint_registry_get_default(reg: Ptr[EndpointRegistry], flow: AudioDataFlow) -> Ptr[AudioEndpoint]?
+  items_opt = reg.items
+  if items_opt == nil
+    return nil
+  end
+  arr: Ptr[AudioEndpoint] = items_opt
+  i: Usize = 0
+  while i < reg.len
+    if arr[i].flow == flow and arr[i].is_default and arr[i].active
+      return &arr[i]
+    end
+    i += 1
+  end
+  i = 0
+  while i < reg.len
+    if arr[i].flow == flow and arr[i].active
+      return &arr[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def endpoint_registry_find_by_id(reg: Ptr[EndpointRegistry], id: Ptr[U8]) -> Ptr[AudioEndpoint]?
+  items_opt = reg.items
+  if items_opt == nil
+    return nil
+  end
+  arr: Ptr[AudioEndpoint] = items_opt
+  id_len = cstr_len(id)
+  i: Usize = 0
+  while i < reg.len
+    if bytes_eq(&arr[i].id[0], arr[i].id_len, id, id_len)
+      return &arr[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def endpoint_registry_count(reg: Ptr[EndpointRegistry], flow: AudioDataFlow) -> Usize
+  if flow == AudioDataFlow.all
+    return reg.len
+  end
+  items_opt = reg.items
+  if items_opt == nil
+    return 0
+  end
+  arr: Ptr[AudioEndpoint] = items_opt
+  n: Usize = 0
+  i: Usize = 0
+  while i < reg.len
+    if arr[i].flow == flow
+      n += 1
+    end
+    i += 1
+  end
+  n
+end
+
+struct AudioSession
+  session_id: U32
+  volume: F32
+  muted: Bool
+  channel_volumes: StaticArray[F32, 8]
+  gain_ramp: GainRamp
+end
+
+@[nogc]
+def audio_session_init() -> AudioSession
+  ch = StaticArray[F32, 8].zero()
+  i: Usize = 0
+  while i < 8
+    ch[i] = 1.0.to_f32
+    i += 1
+  end
+  AudioSession.new(1, 1.0.to_f32, false, ch, gain_ramp_init(1.0.to_f32, 128))
+end
+
+@[nogc]
+def audio_session_set_master_volume(sess: Ptr[AudioSession], vol: F32) -> Void
+  sess.volume = clamp_f32(vol, 0.0.to_f32, 1.0.to_f32)
+  gain_ramp_set_gain(&sess.gain_ramp, sess.volume)
+end
+
+@[nogc]
+def audio_session_set_mute(sess: Ptr[AudioSession], mute: Bool) -> Void
+  sess.muted = mute
+  gain_ramp_set_muted(&sess.gain_ramp, mute)
+end
+
+@[nogc]
+def audio_session_set_channel_volume(sess: Ptr[AudioSession], ch: Usize, vol: F32) -> Void
+  if ch < 8
+    sess.channel_volumes[ch] = clamp_f32(vol, 0.0.to_f32, 1.0.to_f32)
+  end
+end
+
+@[nogc]
+def audio_session_effective_gain(sess: Ptr[AudioSession]) -> F32
+  if sess.muted
+    return 0.0.to_f32
+  end
+  sess.volume
+end
+
+struct CapturePacket
+  data: Ptr[U8]?
+  data_len: Usize
+  frames: U32
+  ok: Bool
+end
+
+struct AudioClient
+  state: StreamState
+  share_mode: AudioShareMode
+  flow: AudioDataFlow
+  format: AudioFormat
+  event_driven: Bool
+  event_pending: U32
+  event_callback: Ptr[U8]?
+  event_user_data: Ptr[U8]?
+  session: AudioSession
+  has_ring: Bool
+  ring: PcmRingBuffer
+  staging_buf: Ptr[U8]?
+  staging_len: Usize
+  locked_render_frames: Usize
+  locked_capture_frames: Usize
+  frames_rendered: U64
+  frames_captured: U64
+end
+
+@[nogc]
+def audio_client_init() -> AudioClient
+  AudioClient.new(
+    StreamState.uninitialized,
+    AudioShareMode.shared,
+    AudioDataFlow.render,
+    audio_format_default(),
+    false,
+    0,
+    nil,
+    nil,
+    audio_session_init(),
+    false,
+    ringbuf_empty(),
+    nil,
+    0,
+    0,
+    0,
+    0,
+    0
+  )
+end
+
+@[nogc]
+def audio_client_deinit(c: Ptr[AudioClient]) -> Void
+  if c.has_ring
+    ringbuf_deinit(&c.ring)
+    c.has_ring = false
+  end
+  if c.staging_buf != nil
+    mem_free(c.staging_buf)
+    c.staging_buf = nil
+    c.staging_len = 0
+  end
+  c.state = StreamState.uninitialized
+end
+
+@[nogc]
+def audio_client_set_event_callback(c: Ptr[AudioClient], cb: Ptr[U8]?, user_data: Ptr[U8]?) -> Void
+  c.event_callback = cb
+  c.event_user_data = user_data
+end
+
+@[nogc]
+def audio_client_signal_event(c: Ptr[AudioClient]) -> Void
+  if !c.event_driven
+    return
+  end
+  (&c.event_pending).atomic_store(1, ord_release_w)
+  cb_opt = c.event_callback
+  if cb_opt != nil
+    f = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](cb_opt)
+    f(c.event_user_data)
+  end
+end
+
+@[nogc]
+def audio_client_poll_event_signal(c: Ptr[AudioClient]) -> Bool
+  prev = (&c.event_pending).atomic_xchg(0, ord_acq_rel_w)
+  prev != 0
+end
+
+@[nogc]
+def audio_client_initialize(
+  c: Ptr[AudioClient],
+  share_mode: AudioShareMode,
+  flow: AudioDataFlow,
+  fmt: AudioFormat,
+  buffer_duration_100ns: U64,
+  event_driven: Bool
+) -> Bool
+  if c.state != StreamState.uninitialized
+    return false
+  end
+  dur = buffer_duration_100ns
+  if dur < 100000
+    dur = 100000
+  end
+  min_frames = audio_format_frames_for_100ns(fmt, dur)
+  if !ringbuf_init(&c.ring, fmt, min_frames)
+    return false
+  end
+
+  staging_bytes = ringbuf_capacity_frames(&c.ring) * audio_format_bytes_per_frame(fmt)
+  staging = mem_calloc(staging_bytes, 1)
+  if staging == nil
+    ringbuf_deinit(&c.ring)
+    return false
+  end
+
+  c.share_mode = share_mode
+  c.flow = flow
+  c.format = fmt
+  c.event_driven = event_driven
+  c.has_ring = true
+  c.staging_buf = staging
+  c.staging_len = staging_bytes
+  c.state = StreamState.stopped
+  if event_driven and flow == AudioDataFlow.render
+    audio_client_signal_event(c)
+  end
+  true
+end
+
+@[nogc]
+def audio_client_get_buffer_size(c: Ptr[AudioClient]) -> I32
+  if !c.has_ring
+    return -1
+  end
+  ringbuf_capacity_frames(&c.ring).to_i32
+end
+
+@[nogc]
+def audio_client_get_current_padding(c: Ptr[AudioClient]) -> I32
+  if !c.has_ring
+    return -1
+  end
+  ringbuf_available_read(&c.ring).to_i32
+end
+
+@[nogc]
+def audio_client_start(c: Ptr[AudioClient]) -> Bool
+  if c.state == StreamState.uninitialized or c.state == StreamState.running
+    return false
+  end
+  c.state = StreamState.running
+  if c.event_driven and c.flow == AudioDataFlow.render
+    audio_client_signal_event(c)
+  end
+  true
+end
+
+@[nogc]
+def audio_client_stop(c: Ptr[AudioClient]) -> Bool
+  if c.state == StreamState.uninitialized
+    return false
+  end
+  c.state = StreamState.stopped
+  true
+end
+
+@[nogc]
+def audio_client_reset(c: Ptr[AudioClient]) -> Bool
+  if c.state == StreamState.uninitialized or c.state == StreamState.running
+    return false
+  end
+  if c.has_ring
+    ringbuf_reset(&c.ring)
+  end
+  c.locked_render_frames = 0
+  c.locked_capture_frames = 0
+  c.frames_rendered = 0
+  c.frames_captured = 0
+  c.state = StreamState.reset
+  true
+end
+
+@[nogc]
+def audio_client_get_render_buffer(c: Ptr[AudioClient], num_frames: U32) -> Ptr[U8]?
+  if c.state == StreamState.uninitialized
+    return nil
+  end
+  if c.flow != AudioDataFlow.render
+    return nil
+  end
+  if c.locked_render_frames != 0 or !c.has_ring
+    return nil
+  end
+  if num_frames.to_usize > ringbuf_available_write(&c.ring)
+    return nil
+  end
+  c.locked_render_frames = num_frames.to_usize
+  c.staging_buf
+end
+
+@[nogc]
+def audio_client_release_render_buffer(c: Ptr[AudioClient], num_frames: U32, flags: U32) -> Bool
+  if c.state == StreamState.uninitialized or !c.has_ring
+    return false
+  end
+  if num_frames.to_usize > c.locked_render_frames
+    return false
+  end
+  c.locked_render_frames = 0
+  if num_frames == 0
+    return true
+  end
+  stg_opt = c.staging_buf
+  if stg_opt == nil
+    return false
+  end
+  stg: Ptr[U8] = stg_opt
+  byte_len = audio_format_frames_to_bytes(c.format, num_frames.to_usize)
+
+  if (flags & audclnt_bufferflags_silent) != 0
+    mem_zero(stg, byte_len)
+  elsif c.format.sample_format == SampleFormat.f32_le
+    f32_ptr = bitcast[Ptr[F32]](stg)
+    sample_count = num_frames.to_usize * c.format.channels.to_usize
+    gain_ramp_process_in_place(&c.session.gain_ramp, f32_ptr, sample_count, c.format.channels)
+  end
+
+  written = ringbuf_write_frames(&c.ring, stg, byte_len)
+  c.frames_rendered = c.frames_rendered + written.to_u64
+  true
+end
+
+@[nogc]
+def audio_client_get_capture_buffer(c: Ptr[AudioClient]) -> CapturePacket
+  if c.state == StreamState.uninitialized or c.flow != AudioDataFlow.capture or c.locked_capture_frames != 0 or !c.has_ring
+    return CapturePacket.new(nil, 0, 0, false)
+  end
+  avail = ringbuf_available_read(&c.ring)
+  if avail == 0
+    return CapturePacket.new(nil, 0, 0, true)
+  end
+  stg_opt = c.staging_buf
+  if stg_opt == nil
+    return CapturePacket.new(nil, 0, 0, false)
+  end
+  stg: Ptr[U8] = stg_opt
+  byte_len = audio_format_frames_to_bytes(c.format, avail)
+  got = ringbuf_read_frames(&c.ring, stg, byte_len)
+  c.locked_capture_frames = got
+  CapturePacket.new(stg, got * audio_format_bytes_per_frame(c.format), got.to_u32, true)
+end
+
+@[nogc]
+def audio_client_release_capture_buffer(c: Ptr[AudioClient], num_frames: U32) -> Bool
+  if c.state == StreamState.uninitialized
+    return false
+  end
+  if num_frames.to_usize > c.locked_capture_frames
+    return false
+  end
+  c.frames_captured = c.frames_captured + num_frames.to_u64
+  c.locked_capture_frames = 0
+  true
+end
+
+@[nogc]
+def audio_client_drain_render_f32(c: Ptr[AudioClient], out_f32: Ptr[F32], sample_count: Usize) -> Usize
+  if !c.has_ring
+    return 0
+  end
+  got = ringbuf_read_f32(&c.ring, out_f32, sample_count)
+  if got > 0 and c.event_driven and ringbuf_available_write(&c.ring) >= (ringbuf_capacity_frames(&c.ring) / 2)
+    audio_client_signal_event(c)
+  end
+  got
+end
+
+@[nogc]
+def audio_client_feed_capture_f32(c: Ptr[AudioClient], in_f32: Ptr[F32], sample_count: Usize) -> Usize
+  if !c.has_ring
+    return 0
+  end
+  put = ringbuf_write_f32(&c.ring, in_f32, sample_count)
+  if put > 0 and c.event_driven
+    audio_client_signal_event(c)
+  end
+  put
+end

@@ -1,0 +1,1414 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Resource Compiler (`vodka-rc`) - Preprocessor.
+# Supports #define (object-like and function-like), #undef, #include with -I paths,
+# #ifdef/#ifndef/#if/#elif/#else/#endif with full constant integer expression evaluator,
+# #pragma code_page(...), C/C++ comment stripping, and backslash line continuations.
+# Expands C macros until either the tokens settle down or the universe runs out of hashtags.
+
+import "std/fs" as fs
+import "std/map" as map
+import "std/result" as res
+import "std/str" as str
+
+struct DefineInit
+  name: String
+  value: String
+end
+
+struct VirtualFile
+  path: String
+  content: String
+  bytes: Array[U8]?
+end
+
+def virtual_file_str(path: String, content: String) -> VirtualFile
+  VirtualFile.new(path, content, nil)
+end
+
+def virtual_file_bytes(path: String, data: Array[U8]) -> VirtualFile
+  VirtualFile.new(path, data.as_slice.to_string, data)
+end
+
+struct PreprocOptions
+  include_paths: Array[String]
+  defines: Array[DefineInit]
+  undefs: Array[String]
+  current_dir: String?
+  virtual_files: Array[VirtualFile]
+  max_include_depth: Usize
+end
+
+def default_options() -> PreprocOptions
+  PreprocOptions.new(
+    Array[String].new(),
+    Array[DefineInit].new(),
+    Array[String].new(),
+    nil,
+    Array[VirtualFile].new(),
+    32
+  )
+end
+
+struct PreprocResult
+  output: String
+  code_page: U32
+end
+
+class Macro
+  name: String
+  params: Array[String]?
+  body: String
+
+  def initialize(@name: String, @params: Array[String]?, @body: String)
+  end
+end
+
+class CondFrame
+  parent_active: Bool
+  branch_taken: Bool
+  currently_active: Bool
+  saw_else: Bool
+
+  def initialize(@parent_active: Bool, @branch_taken: Bool, @currently_active: Bool, @saw_else: Bool)
+  end
+end
+
+struct LoadedFile
+  content: String
+  dir: String?
+end
+
+struct MacroCallArgs
+  args: Array[String]
+  next_pos: Usize
+end
+
+def is_ident_start(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+end
+
+def is_ident_cont(c: U8) -> Bool
+  is_ident_start(c) or (c >= '0' and c <= '9')
+end
+
+def is_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+def is_alnum(c: U8) -> Bool
+  is_ident_start(c) or is_digit(c)
+end
+
+def first_ident(s: String) -> String
+  i: Usize = 0
+  while i < s.len and is_ident_cont(s[i])
+    i += 1
+  end
+  s.slice(0, i).to_string
+end
+
+def trim_hws(s: String) -> String
+  start: Usize = 0
+  while start < s.len and (s[start] == ' ' or s[start] == '\t' or s[start] == '\r')
+    start += 1
+  end
+  stop = s.len
+  while stop > start and (s[stop - 1] == ' ' or s[stop - 1] == '\t' or s[stop - 1] == '\r')
+    stop -= 1
+  end
+  s.slice(start, stop).to_string
+end
+
+def trim_start_hws(s: String) -> String
+  start: Usize = 0
+  while start < s.len and (s[start] == ' ' or s[start] == '\t')
+    start += 1
+  end
+  s.slice(start, s.len).to_string
+end
+
+def trim_spaces_tabs(s: String) -> String
+  start: Usize = 0
+  while start < s.len and (s[start] == ' ' or s[start] == '\t')
+    start += 1
+  end
+  stop = s.len
+  while stop > start and (s[stop - 1] == ' ' or s[stop - 1] == '\t')
+    stop -= 1
+  end
+  s.slice(start, stop).to_string
+end
+
+def index_of_byte_from(s: String, start: Usize, ch: U8) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def last_index_of_byte(s: String, ch: U8) -> Usize?
+  if s.len == 0
+    return nil
+  end
+  i = s.len
+  while i > 0
+    i -= 1
+    if s[i] == ch
+      return i
+    end
+  end
+  nil
+end
+
+def append_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def join_path(dir: String, file: String) -> String
+  if dir.len == 0
+    return file
+  end
+  if dir[dir.len - 1] == '/'
+    return "#{dir}#{file}"
+  end
+  "#{dir}/#{file}"
+end
+
+def dir_name_opt(p: String) -> String?
+  idx = last_index_of_byte(p, '/')
+  if idx == nil
+    return nil
+  end
+  if idx == 0
+    return "/"
+  end
+  p.slice(0, idx).to_string
+end
+
+def read_file_optional(p: String) -> String?
+  fs.read_file(p)
+end
+
+def read_file_bytes_optional(p: String) -> Array[U8]?
+  match fs.read_bytes(p)
+  when .ok(data)
+    data
+  when .err(_)
+    nil
+  end
+end
+
+def parse_u64_radix(s: String, radix: U64) -> U64?
+  if s.len == 0
+    return nil
+  end
+  acc: U64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    d: U64 = 255
+    if c >= '0' and c <= '9'
+      d = (c - '0').to_u64
+    elsif c >= 'a' and c <= 'f'
+      d = (c - 'a' + 10).to_u64
+    elsif c >= 'A' and c <= 'F'
+      d = (c - 'A' + 10).to_u64
+    end
+    if d >= radix
+      return nil
+    end
+    if acc > (0xFFFFFFFFFFFFFFFF - d) / radix
+      return nil
+    end
+    acc = acc * radix + d
+    i += 1
+  end
+  acc
+end
+
+def parse_c_int(tok: String) -> I64?
+  stop = tok.len
+  while stop > 0
+    c = tok[stop - 1]
+    if c == 'u' or c == 'U' or c == 'l' or c == 'L'
+      stop -= 1
+    else
+      break
+    end
+  end
+  if stop == 0
+    return nil
+  end
+  digits = tok.slice(0, stop).to_string
+  uopt: U64? = nil
+  if digits.len >= 2 and digits[0] == '0' and (digits[1] == 'x' or digits[1] == 'X')
+    uopt = parse_u64_radix(digits.slice(2, digits.len).to_string, 16)
+  elsif digits.len >= 2 and digits[0] == '0' and (digits[1] == 'b' or digits[1] == 'B')
+    uopt = parse_u64_radix(digits.slice(2, digits.len).to_string, 2)
+  elsif digits.len > 1 and digits[0] == '0'
+    uopt = parse_u64_radix(digits.slice(1, digits.len).to_string, 8)
+  else
+    uopt = parse_u64_radix(digits, 10)
+  end
+  if uopt == nil
+    return nil
+  end
+  bitcast[I64](uopt)
+end
+
+def parse_u32_auto(s: String) -> U32?
+  v = parse_c_int(s)
+  if v == nil
+    return nil
+  end
+  u = bitcast[U64](v)
+  if u > 0xFFFFFFFF
+    return nil
+  end
+  u.to_u32
+end
+
+# Remove backslash line continuations and strip C (`/* */`) & C++ (`//`) comments
+# while preserving string/character literals and line numbering.
+def strip_comments_and_continuations(input: String) -> String
+  # Pass 1: splice backslash-newline continuations.
+  spliced = Array[U8].new()
+  i: Usize = 0
+  while i < input.len
+    if input[i] == '\\'
+      if i + 1 < input.len and input[i + 1] == '\n'
+        i += 2
+        next
+      end
+      if i + 2 < input.len and input[i + 1] == '\r' and input[i + 2] == '\n'
+        i += 3
+        next
+      end
+    end
+    spliced.push(input[i])
+    i += 1
+  end
+
+  # Pass 2: strip comments while preserving strings and char literals.
+  src = spliced.as_slice
+  out = Array[U8].new()
+  i = 0
+  while i < src.len
+    ch = src[i]
+    if ch == '"' or ch == '\''
+      q = ch
+      out.push(q)
+      i += 1
+      while i < src.len
+        if src[i] == '\\' and i + 1 < src.len
+          out.push(src[i])
+          out.push(src[i + 1])
+          i += 2
+        elsif src[i] == q
+          out.push(q)
+          i += 1
+          break
+        else
+          out.push(src[i])
+          i += 1
+        end
+      end
+      next
+    end
+    if ch == '/' and i + 1 < src.len and src[i + 1] == '/'
+      i += 2
+      while i < src.len and src[i] != '\n'
+        i += 1
+      end
+      next
+    end
+    if ch == '/' and i + 1 < src.len and src[i + 1] == '*'
+      i += 2
+      out.push(' ')
+      while i + 1 < src.len
+        if src[i] == '*' and src[i + 1] == '/'
+          i += 2
+          break
+        end
+        if src[i] == '\n'
+          out.push('\n')
+        end
+        i += 1
+      end
+      next
+    end
+    out.push(ch)
+    i += 1
+  end
+
+  out.as_slice.to_string
+end
+
+def find_param(params: Array[String], name: String) -> Usize?
+  i: Usize = 0
+  while i < params.len
+    if params[i] == name
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def parse_macro_call_args(input: String, open_paren_pos: Usize) -> Result[MacroCallArgs, String]
+  i = open_paren_pos + 1
+  args = Array[String].new()
+
+  # Check empty argument list `()`
+  chk = i
+  while chk < input.len and (input[chk] == ' ' or input[chk] == '\t')
+    chk += 1
+  end
+  if chk < input.len and input[chk] == ')'
+    return Result[MacroCallArgs, String].ok(MacroCallArgs.new(args, chk + 1))
+  end
+
+  depth: Usize = 0
+  arg_start = i
+  while i < input.len
+    ch = input[i]
+    if ch == '"' or ch == '\''
+      q = ch
+      i += 1
+      while i < input.len
+        if input[i] == '\\' and i + 1 < input.len
+          i += 2
+        elsif input[i] == q
+          i += 1
+          break
+        else
+          i += 1
+        end
+      end
+      next
+    end
+    if ch == '('
+      depth += 1
+      i += 1
+    elsif ch == ')'
+      if depth == 0
+        sl = trim_spaces_tabs(input.slice(arg_start, i).to_string)
+        args.push(sl)
+        return Result[MacroCallArgs, String].ok(MacroCallArgs.new(args, i + 1))
+      end
+      depth -= 1
+      i += 1
+    elsif ch == ',' and depth == 0
+      sl = trim_spaces_tabs(input.slice(arg_start, i).to_string)
+      args.push(sl)
+      i += 1
+      arg_start = i
+    else
+      i += 1
+    end
+  end
+
+  Result[MacroCallArgs, String].err("UnterminatedMacroArgs")
+end
+
+class ExprEvaluator
+  src: String
+  pos: Usize
+
+  def initialize(@src: String)
+    @pos = 0
+  end
+
+  def skip_ws() -> Void
+    while @pos < @src.len and (@src[@pos] == ' ' or @src[@pos] == '\t' or @src[@pos] == '\r')
+      @pos += 1
+    end
+  end
+
+  def match_str(s: String) -> Bool
+    self.skip_ws()
+    if @pos + s.len <= @src.len
+      i: Usize = 0
+      while i < s.len
+        if @src[@pos + i] != s[i]
+          return false
+        end
+        i += 1
+      end
+      @pos += s.len
+      return true
+    end
+    false
+  end
+
+  def eval_ternary() -> Result[I64, String]
+    cond = self.eval_log_or()?
+    if self.match_str("?")
+      t_val = self.eval_ternary()?
+      if !self.match_str(":")
+        return Result[I64, String].err("InvalidExpression")
+      end
+      f_val = self.eval_ternary()?
+      if cond != 0
+        return Result[I64, String].ok(t_val)
+      end
+      return Result[I64, String].ok(f_val)
+    end
+    Result[I64, String].ok(cond)
+  end
+
+  def eval_log_or() -> Result[I64, String]
+    lhs = self.eval_log_and()?
+    while self.match_str("||")
+      rhs = self.eval_log_and()?
+      if lhs != 0 or rhs != 0
+        lhs = 1
+      else
+        lhs = 0
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_log_and() -> Result[I64, String]
+    lhs = self.eval_bit_or()?
+    while self.match_str("&&")
+      rhs = self.eval_bit_or()?
+      if lhs != 0 and rhs != 0
+        lhs = 1
+      else
+        lhs = 0
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_bit_or() -> Result[I64, String]
+    lhs = self.eval_bit_xor()?
+    while true
+      self.skip_ws()
+      if @pos < @src.len and @src[@pos] == '|' and !(@pos + 1 < @src.len and @src[@pos + 1] == '|')
+        @pos += 1
+        rhs = self.eval_bit_xor()?
+        lhs = lhs | rhs
+      else
+        break
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_bit_xor() -> Result[I64, String]
+    lhs = self.eval_bit_and()?
+    while self.match_str("^")
+      rhs = self.eval_bit_and()?
+      lhs = lhs ^ rhs
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_bit_and() -> Result[I64, String]
+    lhs = self.eval_equality()?
+    while true
+      self.skip_ws()
+      if @pos < @src.len and @src[@pos] == '&' and !(@pos + 1 < @src.len and @src[@pos + 1] == '&')
+        @pos += 1
+        rhs = self.eval_equality()?
+        lhs = lhs & rhs
+      else
+        break
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_equality() -> Result[I64, String]
+    lhs = self.eval_relational()?
+    while true
+      if self.match_str("==")
+        rhs = self.eval_relational()?
+        if lhs == rhs
+          lhs = 1
+        else
+          lhs = 0
+        end
+      elsif self.match_str("!=")
+        rhs = self.eval_relational()?
+        if lhs != rhs
+          lhs = 1
+        else
+          lhs = 0
+        end
+      else
+        break
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_relational() -> Result[I64, String]
+    lhs = self.eval_shift()?
+    while true
+      if self.match_str("<=")
+        rhs = self.eval_shift()?
+        if lhs <= rhs
+          lhs = 1
+        else
+          lhs = 0
+        end
+      elsif self.match_str(">=")
+        rhs = self.eval_shift()?
+        if lhs >= rhs
+          lhs = 1
+        else
+          lhs = 0
+        end
+      else
+        self.skip_ws()
+        if @pos < @src.len and @src[@pos] == '<' and !(@pos + 1 < @src.len and @src[@pos + 1] == '<')
+          @pos += 1
+          rhs = self.eval_shift()?
+          if lhs < rhs
+            lhs = 1
+          else
+            lhs = 0
+          end
+        elsif @pos < @src.len and @src[@pos] == '>' and !(@pos + 1 < @src.len and @src[@pos + 1] == '>')
+          @pos += 1
+          rhs = self.eval_shift()?
+          if lhs > rhs
+            lhs = 1
+          else
+            lhs = 0
+          end
+        else
+          break
+        end
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_shift() -> Result[I64, String]
+    lhs = self.eval_additive()?
+    while true
+      if self.match_str("<<")
+        rhs = self.eval_additive()?
+        sh = (bitcast[U64](rhs) & 63).to_i64
+        lhs = lhs << sh
+      elsif self.match_str(">>")
+        rhs = self.eval_additive()?
+        sh = (bitcast[U64](rhs) & 63).to_i64
+        lhs = lhs >> sh
+      else
+        break
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_additive() -> Result[I64, String]
+    lhs = self.eval_multiplicative()?
+    while true
+      if self.match_str("+")
+        rhs = self.eval_multiplicative()?
+        lhs = lhs + rhs
+      elsif self.match_str("-")
+        rhs = self.eval_multiplicative()?
+        lhs = lhs - rhs
+      else
+        break
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_multiplicative() -> Result[I64, String]
+    lhs = self.eval_unary()?
+    while true
+      if self.match_str("*")
+        rhs = self.eval_unary()?
+        lhs = lhs * rhs
+      elsif self.match_str("/")
+        rhs = self.eval_unary()?
+        if rhs == 0
+          return Result[I64, String].err("DivisionByZero")
+        end
+        lhs = lhs / rhs
+      elsif self.match_str("%")
+        rhs = self.eval_unary()?
+        if rhs == 0
+          return Result[I64, String].err("DivisionByZero")
+        end
+        lhs = lhs % rhs
+      else
+        break
+      end
+    end
+    Result[I64, String].ok(lhs)
+  end
+
+  def eval_unary() -> Result[I64, String]
+    if self.match_str("+")
+      return self.eval_unary()
+    end
+    if self.match_str("-")
+      v = self.eval_unary()?
+      return Result[I64, String].ok(0 - v)
+    end
+    if self.match_str("~")
+      v = self.eval_unary()?
+      return Result[I64, String].ok(v ^ -1)
+    end
+    if self.match_str("!")
+      v = self.eval_unary()?
+      if v == 0
+        return Result[I64, String].ok(1)
+      end
+      return Result[I64, String].ok(0)
+    end
+    self.eval_primary()
+  end
+
+  def eval_primary() -> Result[I64, String]
+    self.skip_ws()
+    if @pos >= @src.len
+      return Result[I64, String].err("InvalidExpression")
+    end
+
+    if @src[@pos] == '('
+      @pos += 1
+      v = self.eval_ternary()?
+      if !self.match_str(")")
+        return Result[I64, String].err("InvalidExpression")
+      end
+      return Result[I64, String].ok(v)
+    end
+
+    # Character literal
+    if @src[@pos] == '\''
+      @pos += 1
+      if @pos >= @src.len
+        return Result[I64, String].err("InvalidExpression")
+      end
+      val: I64 = 0
+      if @src[@pos] == '\\' and @pos + 1 < @src.len
+        @pos += 1
+        ec = @src[@pos]
+        if ec == 'n'
+          val = 10
+        elsif ec == 'r'
+          val = 13
+        elsif ec == 't'
+          val = 9
+        elsif ec == '0'
+          val = 0
+        elsif ec == '\\'
+          val = 92
+        elsif ec == '\''
+          val = 39
+        else
+          val = ec.to_i64
+        end
+        @pos += 1
+      else
+        val = @src[@pos].to_i64
+        @pos += 1
+      end
+      if @pos < @src.len and @src[@pos] == '\''
+        @pos += 1
+      end
+      return Result[I64, String].ok(val)
+    end
+
+    # Integer literal
+    if is_digit(@src[@pos])
+      start = @pos
+      while @pos < @src.len and (is_alnum(@src[@pos]) or @src[@pos] == '_')
+        @pos += 1
+      end
+      tok = @src.slice(start, @pos).to_string
+      parsed = parse_c_int(tok)
+      if parsed == nil
+        return Result[I64, String].err("InvalidExpression")
+      end
+      return Result[I64, String].ok(parsed)
+    end
+
+    # Undefined identifier in #if evaluates to 0 per C/RC rules.
+    if is_ident_start(@src[@pos])
+      while @pos < @src.len and is_ident_cont(@src[@pos])
+        @pos += 1
+      end
+      return Result[I64, String].ok(0)
+    end
+
+    Result[I64, String].err("InvalidExpression")
+  end
+end
+
+class Preprocessor
+  options: PreprocOptions
+  macros: StrKeyMap[Macro]
+  cond_stack: Array[CondFrame]
+  out: Array[U8]
+  code_page: U32
+  include_depth: Usize
+
+  def initialize(@options: PreprocOptions)
+    @macros = StrKeyMap[Macro].new()
+    @cond_stack = Array[CondFrame].new()
+    @out = Array[U8].new()
+    @code_page = 65001
+    @include_depth = 0
+
+    # Standard Win32 RC predefine.
+    self.define_object("RC_INVOKED", "1")
+
+    i: Usize = 0
+    while i < @options.defines.len
+      d = @options.defines[i]
+      self.define_object(d.name, d.value)
+      i += 1
+    end
+    i = 0
+    while i < @options.undefs.len
+      self.undef_macro(@options.undefs[i])
+      i += 1
+    end
+  end
+
+  def is_active() -> Bool
+    if @cond_stack.len == 0
+      return true
+    end
+    @cond_stack[@cond_stack.len - 1].currently_active
+  end
+
+  def define_object(name: String, body: String) -> Void
+    @macros.set(name, Macro.new(name, nil, body))
+  end
+
+  def define_func(name: String, params: Array[String], body: String) -> Void
+    @macros.set(name, Macro.new(name, params, body))
+  end
+
+  def undef_macro(name: String) -> Void
+    _ = @macros.remove(name)
+  end
+
+  def process_buffer(source: String, current_dir: String?) -> Result[Bool, String]
+    cleaned = strip_comments_and_continuations(source)
+
+    line_start: Usize = 0
+    while line_start <= cleaned.len
+      nl = index_of_byte_from(cleaned, line_start, '\n')
+      line_end = cleaned.len
+      if nl != nil
+        line_end = nl
+      end
+      raw_line = cleaned.slice(line_start, line_end).to_string
+      trimmed = trim_hws(raw_line)
+
+      if trimmed.len > 0 and trimmed[0] == '#'
+        _ = self.process_directive(trimmed.slice(1, trimmed.len).to_string, current_dir)?
+        @out.push('\n')
+      elsif self.is_active()
+        if trimmed.len > 0
+          active_set = Set[String].new()
+          expanded = self.expand_line(raw_line, active_set, false)?
+          append_str(@out, expanded)
+        end
+        if nl != nil
+          @out.push('\n')
+        end
+      else
+        if nl != nil
+          @out.push('\n')
+        end
+      end
+
+      if nl == nil
+        break
+      end
+      line_start = line_end + 1
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def process_directive(rest_in: String, current_dir: String?) -> Result[Bool, String]
+    rest = trim_start_hws(rest_in)
+    if rest.len == 0
+      return Result[Bool, String].ok(true)
+    end
+
+    end_kw: Usize = 0
+    while end_kw < rest.len and is_ident_cont(rest[end_kw])
+      end_kw += 1
+    end
+    kw = rest.slice(0, end_kw).to_string
+    args = trim_hws(rest.slice(end_kw, rest.len).to_string)
+
+    # Conditional directives are processed even in inactive branches.
+    if kw == "ifdef"
+      parent = self.is_active()
+      sym = first_ident(args)
+      cond = parent and sym.len > 0 and @macros.has(sym)
+      @cond_stack.push(CondFrame.new(parent, cond, cond, false))
+      return Result[Bool, String].ok(true)
+    end
+    if kw == "ifndef"
+      parent = self.is_active()
+      sym = first_ident(args)
+      cond = parent and sym.len > 0 and !@macros.has(sym)
+      @cond_stack.push(CondFrame.new(parent, cond, cond, false))
+      return Result[Bool, String].ok(true)
+    end
+    if kw == "if"
+      parent = self.is_active()
+      cond = false
+      if parent
+        ev = self.eval_if_expr(args)?
+        cond = ev != 0
+      end
+      @cond_stack.push(CondFrame.new(parent, cond, cond, false))
+      return Result[Bool, String].ok(true)
+    end
+    if kw == "elif"
+      if @cond_stack.len == 0
+        return Result[Bool, String].err("UnexpectedElif")
+      end
+      top = @cond_stack[@cond_stack.len - 1]
+      if top.saw_else
+        return Result[Bool, String].err("UnexpectedElif")
+      end
+      if !top.parent_active or top.branch_taken
+        top.currently_active = false
+      else
+        ev = self.eval_if_expr(args)?
+        cond = ev != 0
+        top.currently_active = cond
+        if cond
+          top.branch_taken = true
+        end
+      end
+      return Result[Bool, String].ok(true)
+    end
+    if kw == "else"
+      if @cond_stack.len == 0
+        return Result[Bool, String].err("UnexpectedElse")
+      end
+      top = @cond_stack[@cond_stack.len - 1]
+      if top.saw_else
+        return Result[Bool, String].err("UnexpectedElse")
+      end
+      top.saw_else = true
+      top.currently_active = top.parent_active and !top.branch_taken
+      if top.currently_active
+        top.branch_taken = true
+      end
+      return Result[Bool, String].ok(true)
+    end
+    if kw == "endif"
+      if @cond_stack.len == 0
+        return Result[Bool, String].err("UnexpectedEndif")
+      end
+      _ = @cond_stack.pop()
+      return Result[Bool, String].ok(true)
+    end
+
+    if !self.is_active()
+      return Result[Bool, String].ok(true)
+    end
+
+    if kw == "define"
+      return self.handle_define(args)
+    elsif kw == "undef"
+      sym = first_ident(args)
+      if sym.len > 0
+        self.undef_macro(sym)
+      end
+    elsif kw == "include"
+      return self.handle_include(args, current_dir)
+    elsif kw == "pragma"
+      self.handle_pragma(args)
+    elsif kw == "line"
+      # Ignored cleanly.
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def handle_define(args: String) -> Result[Bool, String]
+    if args.len == 0 or !is_ident_start(args[0])
+      return Result[Bool, String].err("InvalidDirective")
+    end
+    i: Usize = 0
+    while i < args.len and is_ident_cont(args[i])
+      i += 1
+    end
+    name = args.slice(0, i).to_string
+
+    if i < args.len and args[i] == '('
+      # Function-like macro: no whitespace between name and '('
+      i += 1
+      param_list = Array[String].new()
+      while i < args.len
+        while i < args.len and (args[i] == ' ' or args[i] == '\t')
+          i += 1
+        end
+        if i < args.len and args[i] == ')'
+          i += 1
+          break
+        end
+        pstart = i
+        while i < args.len and (is_ident_cont(args[i]) or args[i] == '.')
+          i += 1
+        end
+        if i == pstart
+          return Result[Bool, String].err("InvalidDirective")
+        end
+        param_list.push(args.slice(pstart, i).to_string)
+        while i < args.len and (args[i] == ' ' or args[i] == '\t')
+          i += 1
+        end
+        if i < args.len and args[i] == ','
+          i += 1
+        elsif i < args.len and args[i] == ')'
+          i += 1
+          break
+        else
+          return Result[Bool, String].err("InvalidDirective")
+        end
+      end
+      body = trim_hws(args.slice(i, args.len).to_string)
+      self.define_func(name, param_list, body)
+    else
+      body = trim_hws(args.slice(i, args.len).to_string)
+      self.define_object(name, body)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def handle_include(raw_args: String, current_dir: String?) -> Result[Bool, String]
+    if @include_depth >= @options.max_include_depth
+      return Result[Bool, String].err("IncludeDepthExceeded")
+    end
+
+    args = raw_args
+    if !(raw_args.len > 0 and (raw_args[0] == '"' or raw_args[0] == '<'))
+      active_set = Set[String].new()
+      exp = self.expand_line(raw_args, active_set, false)?
+      args = trim_hws(exp)
+    end
+
+    if args.len < 2
+      return Result[Bool, String].err("InvalidDirective")
+    end
+    is_angled = args[0] == '<'
+    close_ch: U8 = '"'
+    if is_angled
+      close_ch = '>'
+    end
+    if args[0] != '"' and args[0] != '<'
+      return Result[Bool, String].err("InvalidDirective")
+    end
+    end_idx = index_of_byte_from(args, 1, close_ch)
+    if end_idx == nil
+      return Result[Bool, String].err("InvalidDirective")
+    end
+    inc_name = args.slice(1, end_idx).to_string
+
+    loaded = self.load_include_file(inc_name, is_angled, current_dir)?
+    next_dir = loaded.dir
+    if next_dir == nil
+      next_dir = current_dir
+    end
+
+    @include_depth += 1
+    proc_res = self.process_buffer(loaded.content, next_dir)
+    @include_depth -= 1
+    proc_res
+  end
+
+  def load_include_file(inc_name: String, is_angled: Bool, current_dir: String?) -> Result[LoadedFile, String]
+    # 1. Check virtual files first (exact match or joined with current_dir / include_paths).
+    vi: Usize = 0
+    while vi < @options.virtual_files.len
+      vf = @options.virtual_files[vi]
+      if vf.path == inc_name
+        return Result[LoadedFile, String].ok(LoadedFile.new(vf.content, dir_name_opt(vf.path)))
+      end
+      vi += 1
+    end
+    if current_dir != nil
+      cand = join_path(current_dir, inc_name)
+      vi = 0
+      while vi < @options.virtual_files.len
+        vf = @options.virtual_files[vi]
+        if vf.path == cand
+          return Result[LoadedFile, String].ok(LoadedFile.new(vf.content, dir_name_opt(vf.path)))
+        end
+        vi += 1
+      end
+    end
+    ii: Usize = 0
+    while ii < @options.include_paths.len
+      cand = join_path(@options.include_paths[ii], inc_name)
+      vi = 0
+      while vi < @options.virtual_files.len
+        vf = @options.virtual_files[vi]
+        if vf.path == cand
+          return Result[LoadedFile, String].ok(LoadedFile.new(vf.content, dir_name_opt(vf.path)))
+        end
+        vi += 1
+      end
+      ii += 1
+    end
+
+    # 2. Real filesystem search.
+    if !is_angled and current_dir != nil
+      cand = join_path(current_dir, inc_name)
+      content = read_file_optional(cand)
+      if content != nil
+        return Result[LoadedFile, String].ok(LoadedFile.new(content, dir_name_opt(cand)))
+      end
+    end
+
+    ii = 0
+    while ii < @options.include_paths.len
+      cand = join_path(@options.include_paths[ii], inc_name)
+      content = read_file_optional(cand)
+      if content != nil
+        return Result[LoadedFile, String].ok(LoadedFile.new(content, dir_name_opt(cand)))
+      end
+      ii += 1
+    end
+
+    if is_angled and current_dir != nil
+      cand = join_path(current_dir, inc_name)
+      content = read_file_optional(cand)
+      if content != nil
+        return Result[LoadedFile, String].ok(LoadedFile.new(content, dir_name_opt(cand)))
+      end
+    end
+
+    # Direct path fallback.
+    direct = read_file_optional(inc_name)
+    if direct != nil
+      return Result[LoadedFile, String].ok(LoadedFile.new(direct, dir_name_opt(inc_name)))
+    end
+
+    Result[LoadedFile, String].err("IncludeNotFound")
+  end
+
+  def handle_pragma(args: String) -> Void
+    trimmed = trim_hws(args)
+    if str.starts_with(trimmed, "code_page")
+      after = trim_start_hws(trimmed.slice(9, trimmed.len).to_string)
+      if after.len >= 2 and after[0] == '('
+        close_idx = index_of_byte_from(after, 1, ')')
+        if close_idx != nil
+          inner = trim_spaces_tabs(after.slice(1, close_idx).to_string)
+          if str.equal_fold(inner, "default")
+            @code_page = 1252
+          else
+            cp = parse_u32_auto(inner)
+            if cp != nil
+              @code_page = cp
+            end
+          end
+        end
+      end
+    end
+  end
+
+  def expand_line(input: String, active: Set[String], for_if_expr: Bool) -> Result[String, String]
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < input.len
+      ch = input[i]
+
+      # Preserve string and character literals without macro expansion.
+      if ch == '"' or ch == '\''
+        quote = ch
+        start = i
+        i += 1
+        while i < input.len
+          if input[i] == '\\' and i + 1 < input.len
+            i += 2
+          elsif input[i] == quote
+            i += 1
+            break
+          else
+            i += 1
+          end
+        end
+        append_str(out, input.slice(start, i).to_string)
+        next
+      end
+
+      # Wide string literal L"..."
+      if ch == 'L' and i + 1 < input.len and input[i + 1] == '"'
+        start = i
+        i += 2
+        while i < input.len
+          if input[i] == '\\' and i + 1 < input.len
+            i += 2
+          elsif input[i] == '"'
+            i += 1
+            break
+          else
+            i += 1
+          end
+        end
+        append_str(out, input.slice(start, i).to_string)
+        next
+      end
+
+      if is_ident_start(ch)
+        start = i
+        while i < input.len and is_ident_cont(input[i])
+          i += 1
+        end
+        ident = input.slice(start, i).to_string
+
+        # Handle defined(X) / defined X in #if expressions before expanding X.
+        if for_if_expr and ident == "defined"
+          j = i
+          while j < input.len and (input[j] == ' ' or input[j] == '\t')
+            j += 1
+          end
+          has_paren = false
+          if j < input.len and input[j] == '('
+            has_paren = true
+            j += 1
+            while j < input.len and (input[j] == ' ' or input[j] == '\t')
+              j += 1
+            end
+          end
+          sym_start = j
+          while j < input.len and is_ident_cont(input[j])
+            j += 1
+          end
+          sym = input.slice(sym_start, j).to_string
+          if has_paren
+            while j < input.len and (input[j] == ' ' or input[j] == '\t')
+              j += 1
+            end
+            if j < input.len and input[j] == ')'
+              j += 1
+            end
+          end
+          i = j
+          if sym.len > 0 and @macros.has(sym)
+            out.push('1')
+          else
+            out.push('0')
+          end
+          next
+        end
+
+        if !active.has(ident)
+          macro_opt = @macros.get(ident)
+          if macro_opt != nil
+            params_opt = macro_opt.params
+            if params_opt != nil
+              # Function-like macro requires '(' next (skipping whitespace).
+              j = i
+              while j < input.len and (input[j] == ' ' or input[j] == '\t')
+                j += 1
+              end
+              if j < input.len and input[j] == '('
+                parsed_args = parse_macro_call_args(input, j)?
+                i = parsed_args.next_pos
+
+                substituted = self.substitute_func_macro(macro_opt.body, params_opt, parsed_args.args, active, for_if_expr)?
+
+                _ = active.add(ident)
+                reexpanded_res = self.expand_line(substituted, active, for_if_expr)
+                _ = active.remove(ident)
+                reexpanded = reexpanded_res?
+                append_str(out, reexpanded)
+                next
+              end
+            else
+              # Object-like macro.
+              _ = active.add(ident)
+              reexpanded_res = self.expand_line(macro_opt.body, active, for_if_expr)
+              _ = active.remove(ident)
+              reexpanded = reexpanded_res?
+              append_str(out, reexpanded)
+              next
+            end
+          end
+        end
+
+        append_str(out, ident)
+        next
+      end
+
+      out.push(ch)
+      i += 1
+    end
+
+    Result[String, String].ok(out.as_slice.to_string)
+  end
+
+  def substitute_func_macro(
+    body: String,
+    params: Array[String],
+    raw_args: Array[String],
+    active: Set[String],
+    for_if_expr: Bool
+  ) -> Result[String, String]
+    expanded_args = Array[String].new()
+    ai: Usize = 0
+    while ai < raw_args.len
+      ea = self.expand_line(raw_args[ai], active, for_if_expr)?
+      expanded_args.push(ea)
+      ai += 1
+    end
+
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < body.len
+      # Token pasting ##
+      if i + 1 < body.len and body[i] == '#' and body[i + 1] == '#'
+        while out.len > 0 and (out[out.len - 1] == ' ' or out[out.len - 1] == '\t')
+          _ = out.pop()
+        end
+        i += 2
+        while i < body.len and (body[i] == ' ' or body[i] == '\t')
+          i += 1
+        end
+        if i < body.len and is_ident_start(body[i])
+          s = i
+          while i < body.len and is_ident_cont(body[i])
+            i += 1
+          end
+          tok = body.slice(s, i).to_string
+          pidx = find_param(params, tok)
+          if pidx != nil
+            if pidx < raw_args.len
+              append_str(out, raw_args[pidx])
+            end
+          else
+            append_str(out, tok)
+          end
+        end
+        next
+      end
+
+      # Stringification #param
+      if body[i] == '#'
+        j = i + 1
+        while j < body.len and (body[j] == ' ' or body[j] == '\t')
+          j += 1
+        end
+        if j < body.len and is_ident_start(body[j])
+          s = j
+          while j < body.len and is_ident_cont(body[j])
+            j += 1
+          end
+          tok = body.slice(s, j).to_string
+          pidx = find_param(params, tok)
+          if pidx != nil
+            out.push('"')
+            if pidx < raw_args.len
+              ra = raw_args[pidx]
+              k: Usize = 0
+              while k < ra.len
+                c = ra[k]
+                if c == '"' or c == '\\'
+                  out.push('\\')
+                end
+                out.push(c)
+                k += 1
+              end
+            end
+            out.push('"')
+            i = j
+            next
+          end
+        end
+      end
+
+      # Preserve string/char literals inside macro body.
+      if body[i] == '"' or body[i] == '\''
+        q = body[i]
+        s = i
+        i += 1
+        while i < body.len
+          if body[i] == '\\' and i + 1 < body.len
+            i += 2
+          elsif body[i] == q
+            i += 1
+            break
+          else
+            i += 1
+          end
+        end
+        append_str(out, body.slice(s, i).to_string)
+        next
+      end
+
+      if is_ident_start(body[i])
+        s = i
+        while i < body.len and is_ident_cont(body[i])
+          i += 1
+        end
+        tok = body.slice(s, i).to_string
+        pidx = find_param(params, tok)
+        if pidx != nil
+          k = i
+          while k < body.len and (body[k] == ' ' or body[k] == '\t')
+            k += 1
+          end
+          pasted = k + 1 < body.len and body[k] == '#' and body[k + 1] == '#'
+          if pidx < raw_args.len
+            if pasted
+              append_str(out, raw_args[pidx])
+            else
+              append_str(out, expanded_args[pidx])
+            end
+          end
+        else
+          append_str(out, tok)
+        end
+        next
+      end
+
+      out.push(body[i])
+      i += 1
+    end
+
+    Result[String, String].ok(out.as_slice.to_string)
+  end
+
+  def eval_if_expr(raw_expr: String) -> Result[I64, String]
+    active = Set[String].new()
+    expanded = self.expand_line(raw_expr, active, true)?
+    ev = ExprEvaluator.new(expanded)
+    ev.eval_ternary()
+  end
+end
+
+# Preprocess a `.rc` source string into a macro-expanded, comment-free string.
+def preprocess(source: String, options: PreprocOptions) -> Result[PreprocResult, String]
+  pp = Preprocessor.new(options)
+  _ = pp.process_buffer(source, options.current_dir)?
+  if pp.cond_stack.len != 0
+    return Result[PreprocResult, String].err("UnterminatedConditional")
+  end
+  Result[PreprocResult, String].ok(PreprocResult.new(pp.out.as_slice.to_string, pp.code_page))
+end

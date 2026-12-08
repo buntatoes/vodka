@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT per-process handle table.
+# Implements NT's exact handle numbering (multiples of 4 starting at 0x0004),
+# access rights validation, inheritance, close protection, and global handle encoding.
+# Handle table numbers are multiples of four because odd numbers make NT kernels sneeze.
+
+import "std/result"
+import "server_core" as sc
+import "object" as obj_mod
+
+const handle_flag_inherit: U32 = 0x00000001
+const handle_flag_protect_from_close: U32 = 0x00000002
+
+const duplicate_close_source: U32 = 0x00000001
+const duplicate_same_access: U32 = 0x00000002
+
+const reserved_inherit: U32 = 0x04000000
+const reserved_close_protect: U32 = 0x08000000
+const reserved_all: U32 = 0x0C000000
+
+const max_handle_entries: Usize = 0x00FFFFFF
+const handle_obfuscator: U32 = 0x544A4DEF
+
+def index_to_handle(index: Usize) -> U32
+  sc.srv_index_to_handle(index)
+end
+
+def handle_to_index(handle: U32) -> Usize?
+  r = sc.srv_handle_to_index(handle)
+  if r.valid
+    return r.index
+  end
+  nil
+end
+
+def handle_local_to_global(handle: U32) -> U32
+  sc.srv_handle_local_to_global(handle)
+end
+
+def handle_global_to_local(handle: U32) -> U32
+  sc.srv_handle_global_to_local(handle)
+end
+
+def handle_is_global(handle: U32) -> Bool
+  sc.srv_handle_is_global(handle)
+end
+
+@[repr(U8)]
+enum HandleError
+  invalid_handle = 0
+  access_denied = 1
+  type_mismatch = 2
+  not_closable = 3
+  table_full = 4
+end
+
+class HandleEntry
+  obj: KernelObject?
+  access: U32
+
+  def initialize()
+    @obj = nil
+    @access = 0
+  end
+end
+
+class HandleTable
+  entries: Array[HandleEntry]
+  first_free: Usize
+
+  def initialize()
+    @entries = Array[HandleEntry].new()
+    @first_free = 0
+  end
+
+  def deinit() -> Void
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      o = e.obj
+      if o != nil
+        if o.handle_count > 0
+          o.handle_count -= 1
+        end
+        o.release()
+        e.obj = nil
+        e.access = 0
+      end
+      i += 1
+    end
+    @entries = Array[HandleEntry].new()
+    @first_free = 0
+  end
+
+  def active_count() -> U32
+    c: U32 = 0
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].obj != nil
+        c += 1
+      end
+      i += 1
+    end
+    c
+  end
+
+  def alloc_handle(obj: KernelObject, access: U32, flags: U32) -> Result[U32, HandleError]
+    idx = @first_free
+    while idx < @entries.len and @entries[idx].obj != nil
+      idx += 1
+    end
+    if idx >= max_handle_entries
+      return Result[U32, HandleError].err(HandleError.table_full)
+    end
+    if idx == @entries.len
+      @entries.push(HandleEntry.new())
+    end
+    encoded_access = sc.srv_encode_handle_access(access, flags)
+    obj.handle_count += 1
+    slot = @entries[idx]
+    slot.obj = obj.grab()
+    slot.access = encoded_access
+    @first_free = idx + 1
+    Result[U32, HandleError].ok(index_to_handle(idx))
+  end
+
+  def get_entry(handle: U32) -> HandleEntry?
+    idx_opt = handle_to_index(handle)
+    if idx_opt == nil
+      return nil
+    end
+    idx = idx_opt
+    if idx >= @entries.len
+      return nil
+    end
+    entry = @entries[idx]
+    if entry.obj == nil
+      return nil
+    end
+    entry
+  end
+
+  def get_object(
+    handle: U32,
+    required_access: U32,
+    expected_type: ObjectType?
+  ) -> Result[KernelObject, HandleError]
+    entry = self.get_entry(handle)
+    if entry == nil
+      return Result[KernelObject, HandleError].err(HandleError.invalid_handle)
+    end
+    o = entry.obj
+    if o == nil
+      return Result[KernelObject, HandleError].err(HandleError.invalid_handle)
+    end
+    if expected_type != nil
+      if o.kind != expected_type
+        return Result[KernelObject, HandleError].err(HandleError.type_mismatch)
+      end
+    end
+    if (entry.access & required_access) != required_access
+      return Result[KernelObject, HandleError].err(HandleError.access_denied)
+    end
+    Result[KernelObject, HandleError].ok(o)
+  end
+
+  def get_handle_flags(handle: U32) -> Result[U32, HandleError]
+    entry = self.get_entry(handle)
+    if entry == nil
+      return Result[U32, HandleError].err(HandleError.invalid_handle)
+    end
+    Result[U32, HandleError].ok(sc.srv_decode_handle_flags(entry.access))
+  end
+
+  def set_handle_flags(handle: U32, mask: U32, flags: U32) -> Result[Bool, HandleError]
+    idx_opt = handle_to_index(handle)
+    if idx_opt == nil
+      return Result[Bool, HandleError].err(HandleError.invalid_handle)
+    end
+    idx = idx_opt
+    if idx >= @entries.len or @entries[idx].obj == nil
+      return Result[Bool, HandleError].err(HandleError.invalid_handle)
+    end
+    @entries[idx].access = sc.srv_update_handle_flags(@entries[idx].access, mask, flags)
+    Result[Bool, HandleError].ok(true)
+  end
+
+  def close_handle(handle: U32) -> Result[Bool, HandleError]
+    idx_opt = handle_to_index(handle)
+    if idx_opt == nil
+      return Result[Bool, HandleError].err(HandleError.invalid_handle)
+    end
+    idx = idx_opt
+    if idx >= @entries.len
+      return Result[Bool, HandleError].err(HandleError.invalid_handle)
+    end
+    entry = @entries[idx]
+    o = entry.obj
+    if o == nil
+      return Result[Bool, HandleError].err(HandleError.invalid_handle)
+    end
+    if (entry.access & reserved_close_protect) != 0
+      return Result[Bool, HandleError].err(HandleError.not_closable)
+    end
+    entry.obj = nil
+    entry.access = 0
+    if idx < @first_free
+      @first_free = idx
+    end
+    if o.handle_count > 0
+      o.handle_count -= 1
+    end
+    o.release()
+    Result[Bool, HandleError].ok(true)
+  end
+
+  def duplicate_handle(
+    handle: U32,
+    dst: HandleTable,
+    desired_access: U32,
+    flags: U32,
+    options: U32
+  ) -> Result[U32, HandleError]
+    entry = self.get_entry(handle)
+    if entry == nil
+      return Result[U32, HandleError].err(HandleError.invalid_handle)
+    end
+    o = entry.obj
+    if o == nil
+      return Result[U32, HandleError].err(HandleError.invalid_handle)
+    end
+    clear_mask: U32 = 0xFFFFFFFF ^ reserved_all
+    new_access: U32 = desired_access & clear_mask
+    if (options & duplicate_same_access) != 0
+      new_access = entry.access & clear_mask
+    end
+    res = dst.alloc_handle(o, new_access, flags)
+    match res
+    when .err(e)
+      return Result[U32, HandleError].err(e)
+    when .ok(new_h)
+      if (options & duplicate_close_source) != 0
+        _ = self.close_handle(handle)
+      end
+      return Result[U32, HandleError].ok(new_h)
+    end
+  end
+
+  def copy_inheritable_from(parent: HandleTable) -> Result[Bool, HandleError]
+    clear_mask: U32 = 0xFFFFFFFF ^ reserved_all
+    i: Usize = 0
+    while i < parent.entries.len
+      entry = parent.entries[i]
+      o = entry.obj
+      if o != nil
+        if (entry.access & reserved_inherit) != 0
+          res = self.alloc_handle(o, entry.access & clear_mask, handle_flag_inherit)
+          match res
+          when .err(e)
+            return Result[Bool, HandleError].err(e)
+          when .ok(_)
+          end
+        end
+      end
+      i += 1
+    end
+    Result[Bool, HandleError].ok(true)
+  end
+end

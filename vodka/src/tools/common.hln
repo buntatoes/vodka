@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Shared standalone H host-tool utility module for Vodka build and developer utilities.
+# Utility drawer containing path knives, string tape, and three suspiciously neat endian spoons.
+
+import "std/map"
+import "std/str" as str
+
+const o_rdonly: I32 = 0
+const o_wronly: I32 = 1
+const o_creat: I32 = 64
+const o_trunc: I32 = 512
+const o_excl: I32 = 128
+
+extern "C" def c_open_common(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+extern "C" def c_read_common(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def c_write_common(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+extern "C" def c_close_common(fd: I32) -> I32 = "close"
+extern "C" def c_rename_common(oldpath: Ptr[U8], newpath: Ptr[U8]) -> I32 = "rename"
+extern "C" def c_unlink_common(path: Ptr[U8]) -> I32 = "unlink"
+extern "C" def c_getpid_common() -> I32 = "getpid"
+
+g_atomic_tmp_counter: U64 = 0
+
+def write_fd(fd: I32, data: Slice[U8]) -> Void
+  written: Usize = 0
+  while written < data.len
+    res = c_write_common(fd, &data.ptr[written], data.len - written)
+    if res <= 0
+      break
+    end
+    written = written + res.to_usize
+  end
+end
+
+def write_all_fd(fd: I32, data: Slice[U8]) -> Bool
+  written: Usize = 0
+  while written < data.len
+    res = c_write_common(fd, &data.ptr[written], data.len - written)
+    if res <= 0
+      return false
+    end
+    written = written + res.to_usize
+  end
+  true
+end
+
+def read_fd_alloc(fd: I32) -> Array[U8]?
+  out = Array[U8].new()
+  chunk = StaticArray[U8, 4096].zero()
+  while true
+    n = c_read_common(fd, &chunk[0], 4096)
+    if n < 0
+      return nil
+    end
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    un = n.to_usize
+    while i < un
+      out.push(chunk[i])
+      i += 1
+    end
+  end
+  out
+end
+
+def read_file_alloc(path: String) -> Array[U8]?
+  fd = c_open_common(path.cstr, o_rdonly, 0)
+  if fd < 0
+    return nil
+  end
+  defer c_close_common(fd)
+  read_fd_alloc(fd)
+end
+
+def write_file_atomic(path: String, data: Slice[U8]) -> Bool
+  seq = (&g_atomic_tmp_counter).atomic_add(1, 0)
+  pid = c_getpid_common()
+  tmp_path = "#{path}.tmp.#{pid}.#{seq}"
+  fd = c_open_common(tmp_path.cstr, o_wronly | o_creat | o_trunc, 420)
+  if fd < 0
+    return false
+  end
+  if !write_all_fd(fd, data)
+    _ = c_close_common(fd)
+    _ = c_unlink_common(tmp_path.cstr)
+    return false
+  end
+  if c_close_common(fd) != 0
+    _ = c_unlink_common(tmp_path.cstr)
+    return false
+  end
+  if c_rename_common(tmp_path.cstr, path.cstr) != 0
+    _ = c_unlink_common(tmp_path.cstr)
+    return false
+  end
+  true
+end
+
+def is_slash(c: U8) -> Bool
+  c == 47 or c == 92
+end
+
+def join_path(dir: String, name: String) -> String
+  if dir.len == 0
+    return name
+  end
+  if name.len == 0
+    return dir
+  end
+
+  d_end = dir.len
+  while d_end > 1 and is_slash(dir[d_end - 1])
+    d_end -= 1
+  end
+
+  n_start: Usize = 0
+  while n_start < name.len and is_slash(name[n_start])
+    n_start += 1
+  end
+
+  trimmed_dir = dir.slice(0, d_end).to_string
+  if n_start >= name.len
+    return trimmed_dir
+  end
+  trimmed_name = name.slice(n_start, name.len).to_string
+  if trimmed_dir.len == 1 and is_slash(trimmed_dir[0])
+    return "#{trimmed_dir}#{trimmed_name}"
+  end
+  "#{trimmed_dir}/#{trimmed_name}"
+end
+
+def normalize_slashes(path: String) -> String
+  out = Array[U8].new()
+  prev_slash = false
+  i: Usize = 0
+  while i < path.len
+    ch = path[i]
+    norm = ch
+    if ch == 92
+      norm = 47
+    end
+    if norm == 47
+      if !prev_slash
+        out.push(47)
+        prev_slash = true
+      end
+    else
+      out.push(norm)
+      prev_slash = false
+    end
+    i += 1
+  end
+
+  while out.len > 1 and out[out.len - 1] == 47
+    _ = out.pop()
+  end
+  out.as_slice.to_string
+end
+
+def dirname_of(path: String) -> String
+  if path.len == 0
+    return "."
+  end
+  end_idx = path.len
+  while end_idx > 1 and is_slash(path[end_idx - 1])
+    end_idx -= 1
+  end
+  if end_idx == 1 and is_slash(path[0])
+    return path.slice(0, 1).to_string
+  end
+  idx = end_idx
+  while idx > 0
+    idx -= 1
+    if is_slash(path[idx])
+      dir_end = idx
+      while dir_end > 1 and is_slash(path[dir_end - 1])
+        dir_end -= 1
+      end
+      if dir_end == 0
+        return path.slice(0, 1).to_string
+      end
+      return path.slice(0, dir_end).to_string
+    end
+  end
+  "."
+end
+
+def basename_of(path: String) -> String
+  if path.len == 0
+    return ""
+  end
+  end_idx = path.len
+  while end_idx > 1 and is_slash(path[end_idx - 1])
+    end_idx -= 1
+  end
+  if end_idx == 1 and is_slash(path[0])
+    return path.slice(0, 1).to_string
+  end
+  idx = end_idx
+  while idx > 0
+    idx -= 1
+    if is_slash(path[idx])
+      return path.slice(idx + 1, end_idx).to_string
+    end
+  end
+  path.slice(0, end_idx).to_string
+end
+
+def extension_of(path: String) -> String
+  base = basename_of(path)
+  if base.len <= 1
+    return ""
+  end
+  idx = base.len
+  while idx > 0
+    idx -= 1
+    if base[idx] == 46
+      if idx == 0
+        return ""
+      end
+      return base.slice(idx, base.len).to_string
+    end
+  end
+  ""
+end
+
+def ascii_to_lower(c: U8) -> U8
+  if c >= 65 and c <= 90
+    return c + 32
+  end
+  c
+end
+
+def ascii_eql_ignore_case(a: String, b: String) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if ascii_to_lower(a[i]) != ascii_to_lower(b[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def ascii_starts_with_ignore_case(haystack: String, prefix: String) -> Bool
+  if haystack.len < prefix.len
+    return false
+  end
+  ascii_eql_ignore_case(haystack.slice(0, prefix.len).to_string, prefix)
+end
+
+def is_ascii_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+def trim_whitespace(s: String) -> String
+  start: Usize = 0
+  while start < s.len and is_ascii_ws(s[start])
+    start += 1
+  end
+  end_idx = s.len
+  while end_idx > start and is_ascii_ws(s[end_idx - 1])
+    end_idx -= 1
+  end
+  s.slice(start, end_idx).to_string
+end
+
+class StringPool
+  index: StrIntMap
+  strings: Array[String]
+
+  def initialize()
+    @index = StrIntMap.new()
+    @strings = Array[String].new()
+  end
+
+  def intern(s: String) -> U32
+    existing = @index.get(s)
+    if existing != nil
+      return existing.to_u32
+    end
+    id = @strings.len.to_u32
+    @strings.push(s)
+    @index.set(s, id.to_i64)
+    id
+  end
+
+  def get(id: U32) -> String?
+    if id.to_usize >= @strings.len
+      return nil
+    end
+    @strings[id.to_usize]
+  end
+
+  def contains(s: String) -> Bool
+    @index.has(s)
+  end
+
+  def count() -> Usize
+    @strings.len
+  end
+end
+
+def put_u16_le(buf: Ptr[U8], buf_len: Usize, offset: Usize, val: U16) -> Bool
+  if offset > buf_len or buf_len - offset < 2
+    return false
+  end
+  buf[offset] = (val & 0xFF).to_u8
+  buf[offset + 1] = ((val >> 8) & 0xFF).to_u8
+  true
+end
+
+def put_u32_le(buf: Ptr[U8], buf_len: Usize, offset: Usize, val: U32) -> Bool
+  if offset > buf_len or buf_len - offset < 4
+    return false
+  end
+  buf[offset] = (val & 0xFF).to_u8
+  buf[offset + 1] = ((val >> 8) & 0xFF).to_u8
+  buf[offset + 2] = ((val >> 16) & 0xFF).to_u8
+  buf[offset + 3] = ((val >> 24) & 0xFF).to_u8
+  true
+end
+
+def put_u64_le(buf: Ptr[U8], buf_len: Usize, offset: Usize, val: U64) -> Bool
+  if offset > buf_len or buf_len - offset < 8
+    return false
+  end
+  i: Usize = 0
+  while i < 8
+    shift = (i * 8).to_u64
+    buf[offset + i] = ((val >> shift) & 0xFF).to_u8
+    i += 1
+  end
+  true
+end
+
+def get_u16_le(buf: Ptr[U8], buf_len: Usize, offset: Usize) -> U16?
+  if offset > buf_len or buf_len - offset < 2
+    return nil
+  end
+  buf[offset].to_u16 | (buf[offset + 1].to_u16 << 8)
+end
+
+def get_u32_le(buf: Ptr[U8], buf_len: Usize, offset: Usize) -> U32?
+  if offset > buf_len or buf_len - offset < 4
+    return nil
+  end
+  buf[offset].to_u32 | (buf[offset + 1].to_u32 << 8) | (buf[offset + 2].to_u32 << 16) | (buf[offset + 3].to_u32 << 24)
+end
+
+def get_u64_le(buf: Ptr[U8], buf_len: Usize, offset: Usize) -> U64?
+  if offset > buf_len or buf_len - offset < 8
+    return nil
+  end
+  res: U64 = 0
+  i: Usize = 0
+  while i < 8
+    shift = (i * 8).to_u64
+    res = res | (buf[offset + i].to_u64 << shift)
+    i += 1
+  end
+  res
+end
+
+def append_u16_le(out: Array[U8], val: U16) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+end
+
+def append_u32_le(out: Array[U8], val: U32) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def append_u64_le(out: Array[U8], val: U64) -> Void
+  i: Usize = 0
+  while i < 8
+    shift = (i * 8).to_u64
+    out.push(((val >> shift) & 0xFF).to_u8)
+    i += 1
+  end
+end

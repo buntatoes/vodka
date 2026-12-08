@@ -22,12 +22,10 @@ pub fn build(b: *std.Build) void {
     const dll_set = b.option(dll_manifest.DllTier, "dll-set", "Windows PE DLL tier to build (core, gaming, full)") orelse .full;
     const bindir = b.option([]const u8, "bindir", "Configured installation bindir for vodka CLI") orelse "/usr/local/bin";
     const libdir = b.option([]const u8, "libdir", "Configured installation libdir for vodka CLI") orelse "/usr/local/lib";
+    _ = bindir;
+    _ = libdir;
 
     const host_target = resolveGnuTarget(b, default_target, glibc_compat);
-
-    const cli_options = b.addOptions();
-    cli_options.addOption([]const u8, "bindir", bindir);
-    cli_options.addOption([]const u8, "libdir", libdir);
 
     // 1. vodka-loader & vodka64 (host) — Native Zig + inline-asm loaders (replaces loader/ & loader64/)
     const host_loader = addVodkaLoader(b, "vodka-loader", host_target, optimize);
@@ -115,34 +113,11 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // 3. vodka — Top-level CLI launcher
-    const cli_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/cli/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = (optimize != .debug),
-    });
-    cli_mod.addOptions("build_options", cli_options);
-    const cli_exe = b.addExecutable(.{
-        .name = "vodka",
-        .root_module = cli_mod,
-    });
-    b.installArtifact(cli_exe);
+    // 3. vodka — Top-level CLI launcher (standalone H)
+    b.installArtifact(addHExecutable(b, "vodka", "vodka/src/cli/main.hln", "vodka/src/cli/core.hln", host_target, optimize));
 
-    // 4. vodka-install — Atomic build installer
-    const install_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/install/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = (optimize != .debug),
-    });
-    const install_exe = b.addExecutable(.{
-        .name = "vodka-install",
-        .root_module = install_mod,
-    });
-    b.installArtifact(install_exe);
+    // 4. vodka-install — Atomic build installer (standalone H)
+    b.installArtifact(addHExecutable(b, "vodka-install", "vodka/src/install/main.hln", "vodka/src/install/core.hln", host_target, optimize));
 
     // 5. vodka-proto — Native H protocol compiler: server/protocol.def parser & Zig generator
     b.installArtifact(addHExecutable(b, "vodka-proto", "vodka/src/server/protocol.hln", "vodka/src/server/protocol_core.hln", host_target, optimize));
@@ -162,25 +137,31 @@ pub fn build(b: *std.Build) void {
     const cpu_topology_core_h_mod = addHModule(b, "cpu_topology_core_h", "cpu_topology_core_h", "vodka/src/ntdll/cpu_topology_core.hln", host_target, optimize);
     const xaudio_dsp_core_h_host = addHModule(b, "xaudio_dsp_core_h", "xaudio_dsp_core_h", "vodka/src/dlls/xaudio/xaudio_dsp_core.hln", host_target, optimize);
     const dxbc_core_h_host = addHModule(b, "dxbc_core_h", "dxbc_core_h", "vodka/src/dlls/gfx/dxbc_core.hln", host_target, optimize);
-    const xkb_core_h_mod = addHModule(b, "xkb_core_h", "xkb_core_h", "vodka/src/wayland/xkb_core.hln", host_target, optimize);
-    const wire_core_h_mod = addHModule(b, "wire_core_h", "wire_core_h", "vodka/src/wayland/wire_core.hln", host_target, optimize);
-    const display_config_core_h_mod = addHModule(b, "display_config_core_h", "display_config_core_h", "vodka/src/wayland/display_config_core.hln", host_target, optimize);
-    const server_core_h_mod = addHModule(b, "server_core_h", "server_core_h", "vodka/src/server/server_core.hln", host_target, optimize);
 
-    // 6. vodkaserver — Native Zig NT kernel daemon
-    const server_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/server/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = (optimize != .debug),
-    });
-    server_mod.addImport("server_core_h", server_core_h_mod);
-    const server_exe = b.addExecutable(.{
-        .name = "vodkaserver",
-        .root_module = server_mod,
-    });
-    b.installArtifact(server_exe);
+    // 6. vodkaserver — Standalone H NT kernel daemon
+    const server_h_deps = [_][]const u8{
+        "vodka/src/server/server_core.hln",
+        "vodka/src/server/ntstatus.hln",
+        "vodka/src/server/wire.hln",
+        "vodka/src/server/object.hln",
+        "vodka/src/server/handle.hln",
+        "vodka/src/server/event_loop.hln",
+        "vodka/src/server/sync.hln",
+        "vodka/src/server/registry.hln",
+        "vodka/src/server/process.hln",
+        "vodka/src/server/atom.hln",
+        "vodka/src/server/pipe.hln",
+        "vodka/src/server/iocp.hln",
+        "vodka/src/server/mapping.hln",
+        "vodka/src/server/job.hln",
+        "vodka/src/server/token.hln",
+        "vodka/src/server/winstation.hln",
+        "vodka/src/server/file_lock.hln",
+        "vodka/src/server/mailslot.hln",
+        "vodka/src/server/dispatch.hln",
+        "vodka/src/server/cli.hln",
+    };
+    b.installArtifact(addHExecutableDeps(b, "vodkaserver", "vodka/src/server/main.hln", &server_h_deps, host_target, optimize));
 
     const vk_vendor_quirks_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/vk_vendor_quirks.zig"),
@@ -190,43 +171,29 @@ pub fn build(b: *std.Build) void {
     });
     vk_vendor_quirks_mod.addImport("vk_vendor_quirks_h", vk_vendor_quirks_h_mod);
 
-    // 7. vodka-wayland — Pure-Zig Wayland display driver & compositor engine
-    const wayland_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/wayland/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = (optimize != .debug),
-    });
-    wayland_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
-    wayland_mod.addImport("xkb_core_h", xkb_core_h_mod);
-    wayland_mod.addImport("wire_core_h", wire_core_h_mod);
-    wayland_mod.addImport("display_config_core_h", display_config_core_h_mod);
-    const wayland_exe = b.addExecutable(.{
-        .name = "vodka-wayland",
-        .root_module = wayland_mod,
-    });
-    b.installArtifact(wayland_exe);
-
-    // 8. libvodkawayland.so — Wayland Unixlib shared library
-    const wayland_so_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/wayland/unixlib.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .pic = true,
-        .strip = (optimize != .debug),
-    });
-    wayland_so_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
-    wayland_so_mod.addImport("xkb_core_h", xkb_core_h_mod);
-    wayland_so_mod.addImport("wire_core_h", wire_core_h_mod);
-    wayland_so_mod.addImport("display_config_core_h", display_config_core_h_mod);
-    const wayland_so = b.addLibrary(.{
-        .name = "vodkawayland",
-        .linkage = .dynamic,
-        .root_module = wayland_so_mod,
-    });
-    b.installArtifact(wayland_so);
+    // 7-8. vodka-wayland & libvodkawayland.so — Standalone H Wayland display driver & Unixlib
+    const wayland_h_deps = [_][]const u8{
+        "vodka/src/vk_vendor_quirks.hln",
+        "vodka/src/wayland/wire_core.hln",
+        "vodka/src/wayland/xkb_core.hln",
+        "vodka/src/wayland/display_config_core.hln",
+        "vodka/src/wayland/wire.hln",
+        "vodka/src/wayland/protocol.hln",
+        "vodka/src/wayland/display.hln",
+        "vodka/src/wayland/display_config.hln",
+        "vodka/src/wayland/shm.hln",
+        "vodka/src/wayland/window.hln",
+        "vodka/src/wayland/input.hln",
+        "vodka/src/wayland/clipboard.hln",
+        "vodka/src/wayland/pointer_constraints.hln",
+        "vodka/src/wayland/xkb.hln",
+        "vodka/src/wayland/cursor.hln",
+        "vodka/src/wayland/surface_pool.hln",
+        "vodka/src/wayland/vulkan.hln",
+        "vodka/src/wayland/gui_bridge.hln",
+    };
+    b.installArtifact(addHExecutableDeps(b, "vodka-wayland", "vodka/src/wayland/main.hln", &wayland_h_deps, host_target, optimize));
+    b.installArtifact(addHSharedLibrary(b, "vodkawayland", "vodka/src/wayland/unixlib.hln", &wayland_h_deps, host_target, optimize));
 
     // 9. libvodka_ntdll.so — ntdll Unix boundary shared library (PE loader, VM, TEB asm, syscalls)
     const ntdll_so_mod = b.createModule(.{
@@ -265,34 +232,23 @@ pub fn build(b: *std.Build) void {
     );
     b.getInstallStep().dependOn(&inst_ntdll_unix.step);
 
-    // 9b. vodka-audio & libvodka_audio.so — Native PipeWire + ALSA WASAPI audio engine
-    const audio_exe_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/audio/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = (optimize != .debug),
-    });
-    const audio_exe = b.addExecutable(.{
-        .name = "vodka-audio",
-        .root_module = audio_exe_mod,
-    });
-    b.installArtifact(audio_exe);
+    // 9b. vodka-audio & libvodka_audio.so — Native PipeWire + ALSA WASAPI audio engine (standalone H)
+    const audio_h_deps = [_][]const u8{
+        "vodka/src/audio/ringbuf.hln",
+        "vodka/src/audio/wasapi.hln",
+        "vodka/src/audio/pipewire.hln",
+        "vodka/src/audio/alsa.hln",
+        "vodka/src/audio/unixlib.hln",
+    };
+    b.installArtifact(addHExecutableDeps(b, "vodka-audio", "vodka/src/audio/main.hln", &audio_h_deps, host_target, optimize));
 
-    const audio_so_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/audio/unixlib.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .pic = true,
-        .strip = (optimize != .debug),
-    });
-    const audio_so = b.addLibrary(.{
-        .name = "vodka_audio",
-        .linkage = .dynamic,
-        .root_module = audio_so_mod,
-    });
-    b.installArtifact(audio_so);
+    const audio_so_deps = [_][]const u8{
+        "vodka/src/audio/ringbuf.hln",
+        "vodka/src/audio/wasapi.hln",
+        "vodka/src/audio/pipewire.hln",
+        "vodka/src/audio/alsa.hln",
+    };
+    b.installArtifact(addHSharedLibrary(b, "vodka_audio", "vodka/src/audio/unixlib.hln", &audio_so_deps, host_target, optimize));
 
     // 10. vodka-pe — Windows PE32/PE64 inspector & export resolver CLI
     const pe_cli_mod = b.createModule(.{
@@ -428,137 +384,154 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vodka_phase7_winrt_web_test", .src = "vodka/src/dlls/vodka_phase7_winrt_web_test.zig", .libs = &.{"kernel32"} },
             .{ .name = "vodka_phase8_final_dll_test", .src = "vodka/src/dlls/vodka_phase8_final_dll_test.zig", .libs = &.{"kernel32"} },
             .{ .name = "vodka_wave9_test", .src = "vodka/src/dlls/vodka_wave9_test.zig", .libs = &.{"kernel32"} },
-            .{ .name = "hostname", .src = "vodka/src/programs/hostname.zig", .libs = &.{"kernel32"} },
-            .{ .name = "whoami", .src = "vodka/src/programs/whoami.zig", .libs = &.{ "kernel32", "advapi32" } },
-            .{ .name = "cmd", .src = "vodka/src/programs/cmd.zig", .libs = &.{"kernel32"} },
-            .{ .name = "timeout", .src = "vodka/src/programs/timeout.zig", .libs = &.{"kernel32"} },
-            .{ .name = "where", .src = "vodka/src/programs/where.zig", .libs = &.{"kernel32"} },
-            .{ .name = "find", .src = "vodka/src/programs/find.zig", .libs = &.{"kernel32"} },
-            .{ .name = "sort", .src = "vodka/src/programs/sort.zig", .libs = &.{"kernel32"} },
-            .{ .name = "reg", .src = "vodka/src/programs/reg.zig", .libs = &.{ "kernel32", "advapi32" } },
-            .{ .name = "attrib", .src = "vodka/src/programs/attrib.zig", .libs = &.{"kernel32"} },
-            .{ .name = "fc", .src = "vodka/src/programs/fc.zig", .libs = &.{"kernel32"} },
-            .{ .name = "tasklist", .src = "vodka/src/programs/tasklist.zig", .libs = &.{"kernel32"} },
-            .{ .name = "taskkill", .src = "vodka/src/programs/taskkill.zig", .libs = &.{"kernel32"} },
-            .{ .name = "xcopy", .src = "vodka/src/programs/xcopy.zig", .libs = &.{"kernel32"} },
-            .{ .name = "setx", .src = "vodka/src/programs/setx.zig", .libs = &.{ "kernel32", "advapi32" } },
-            .{ .name = "shutdown", .src = "vodka/src/programs/shutdown.zig", .libs = &.{"kernel32"} },
-            .{ .name = "subst", .src = "vodka/src/programs/subst.zig", .libs = &.{"kernel32"} },
-            .{ .name = "systeminfo", .src = "vodka/src/programs/systeminfo.zig", .libs = &.{"kernel32"} },
-            .{ .name = "ipconfig", .src = "vodka/src/programs/ipconfig.zig", .libs = &.{ "kernel32", "iphlpapi" } },
-            .{ .name = "ping", .src = "vodka/src/programs/ping.zig", .libs = &.{ "kernel32", "ws2_32", "winmm" } },
-            .{ .name = "arp", .src = "vodka/src/programs/arp.zig", .libs = &.{"kernel32"} },
-            .{ .name = "chcp", .src = "vodka/src/programs/chcp.zig", .libs = &.{"kernel32"} },
-            .{ .name = "eject", .src = "vodka/src/programs/eject.zig", .libs = &.{"kernel32"} },
-            .{ .name = "expand", .src = "vodka/src/programs/expand.zig", .libs = &.{"kernel32"} },
-            .{ .name = "findstr", .src = "vodka/src/programs/findstr.zig", .libs = &.{"kernel32"} },
-            .{ .name = "fsutil", .src = "vodka/src/programs/fsutil.zig", .libs = &.{"kernel32"} },
-            .{ .name = "netstat", .src = "vodka/src/programs/netstat.zig", .libs = &.{"kernel32"} },
-            .{ .name = "regini", .src = "vodka/src/programs/regini.zig", .libs = &.{"kernel32"} },
-            .{ .name = "start", .src = "vodka/src/programs/start.zig", .libs = &.{"kernel32"} },
-            .{ .name = "winver", .src = "vodka/src/programs/winver.zig", .libs = &.{"kernel32"} },
-            .{ .name = "cacls", .src = "vodka/src/programs/cacls.zig", .libs = &.{"kernel32"} },
-            .{ .name = "icacls", .src = "vodka/src/programs/icacls.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dxdiag", .src = "vodka/src/programs/dxdiag.zig", .libs = &.{"kernel32"} },
-            .{ .name = "certutil", .src = "vodka/src/programs/certutil.zig", .libs = &.{"kernel32"} },
-            .{ .name = "cabarc", .src = "vodka/src/programs/cabarc.zig", .libs = &.{"kernel32"} },
-            .{ .name = "makecab", .src = "vodka/src/programs/makecab.zig", .libs = &.{"kernel32"} },
-            .{ .name = "extrac32", .src = "vodka/src/programs/extrac32.zig", .libs = &.{"kernel32"} },
-            .{ .name = "robocopy", .src = "vodka/src/programs/robocopy.zig", .libs = &.{"kernel32"} },
-            .{ .name = "rundll32", .src = "vodka/src/programs/rundll32.zig", .libs = &.{"kernel32"} },
-            .{ .name = "regsvr32", .src = "vodka/src/programs/regsvr32.zig", .libs = &.{"kernel32"} },
-            .{ .name = "sc", .src = "vodka/src/programs/sc.zig", .libs = &.{ "kernel32", "advapi32" } },
-            .{ .name = "net", .src = "vodka/src/programs/net.zig", .libs = &.{ "kernel32", "advapi32" } },
-            .{ .name = "conhost", .src = "vodka/src/programs/conhost.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wmic", .src = "vodka/src/programs/wmic.zig", .libs = &.{"kernel32"} },
+            .{ .name = "hostname", .src = "vodka/src/programs/hostname.hln", .libs = &.{"kernel32"} },
+            .{ .name = "whoami", .src = "vodka/src/programs/whoami.hln", .libs = &.{ "kernel32", "advapi32" } },
+            .{ .name = "cmd", .src = "vodka/src/programs/cmd.hln", .libs = &.{"kernel32"} },
+            .{ .name = "timeout", .src = "vodka/src/programs/timeout.hln", .libs = &.{"kernel32"} },
+            .{ .name = "where", .src = "vodka/src/programs/where.hln", .libs = &.{"kernel32"} },
+            .{ .name = "find", .src = "vodka/src/programs/find.hln", .libs = &.{"kernel32"} },
+            .{ .name = "sort", .src = "vodka/src/programs/sort.hln", .libs = &.{"kernel32"} },
+            .{ .name = "reg", .src = "vodka/src/programs/reg.hln", .libs = &.{ "kernel32", "advapi32" } },
+            .{ .name = "attrib", .src = "vodka/src/programs/attrib.hln", .libs = &.{"kernel32"} },
+            .{ .name = "fc", .src = "vodka/src/programs/fc.hln", .libs = &.{"kernel32"} },
+            .{ .name = "tasklist", .src = "vodka/src/programs/tasklist.hln", .libs = &.{"kernel32"} },
+            .{ .name = "taskkill", .src = "vodka/src/programs/taskkill.hln", .libs = &.{"kernel32"} },
+            .{ .name = "xcopy", .src = "vodka/src/programs/xcopy.hln", .libs = &.{"kernel32"} },
+            .{ .name = "setx", .src = "vodka/src/programs/setx.hln", .libs = &.{ "kernel32", "advapi32" } },
+            .{ .name = "shutdown", .src = "vodka/src/programs/shutdown.hln", .libs = &.{"kernel32"} },
+            .{ .name = "subst", .src = "vodka/src/programs/subst.hln", .libs = &.{"kernel32"} },
+            .{ .name = "systeminfo", .src = "vodka/src/programs/systeminfo.hln", .libs = &.{"kernel32"} },
+            .{ .name = "ipconfig", .src = "vodka/src/programs/ipconfig.hln", .libs = &.{ "kernel32", "iphlpapi" } },
+            .{ .name = "ping", .src = "vodka/src/programs/ping.hln", .libs = &.{ "kernel32", "ws2_32", "winmm" } },
+            .{ .name = "arp", .src = "vodka/src/programs/arp.hln", .libs = &.{"kernel32"} },
+            .{ .name = "chcp", .src = "vodka/src/programs/chcp.hln", .libs = &.{"kernel32"} },
+            .{ .name = "eject", .src = "vodka/src/programs/eject.hln", .libs = &.{"kernel32"} },
+            .{ .name = "expand", .src = "vodka/src/programs/expand.hln", .libs = &.{"kernel32"} },
+            .{ .name = "findstr", .src = "vodka/src/programs/findstr.hln", .libs = &.{"kernel32"} },
+            .{ .name = "fsutil", .src = "vodka/src/programs/fsutil.hln", .libs = &.{"kernel32"} },
+            .{ .name = "netstat", .src = "vodka/src/programs/netstat.hln", .libs = &.{"kernel32"} },
+            .{ .name = "regini", .src = "vodka/src/programs/regini.hln", .libs = &.{"kernel32"} },
+            .{ .name = "start", .src = "vodka/src/programs/start.hln", .libs = &.{"kernel32"} },
+            .{ .name = "winver", .src = "vodka/src/programs/winver.hln", .libs = &.{"kernel32"} },
+            .{ .name = "cacls", .src = "vodka/src/programs/cacls.hln", .libs = &.{"kernel32"} },
+            .{ .name = "icacls", .src = "vodka/src/programs/icacls.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dxdiag", .src = "vodka/src/programs/dxdiag.hln", .libs = &.{"kernel32"} },
+            .{ .name = "certutil", .src = "vodka/src/programs/certutil.hln", .libs = &.{"kernel32"} },
+            .{ .name = "cabarc", .src = "vodka/src/programs/cabarc.hln", .libs = &.{"kernel32"} },
+            .{ .name = "makecab", .src = "vodka/src/programs/makecab.hln", .libs = &.{"kernel32"} },
+            .{ .name = "extrac32", .src = "vodka/src/programs/extrac32.hln", .libs = &.{"kernel32"} },
+            .{ .name = "robocopy", .src = "vodka/src/programs/robocopy.hln", .libs = &.{"kernel32"} },
+            .{ .name = "rundll32", .src = "vodka/src/programs/rundll32.hln", .libs = &.{"kernel32"} },
+            .{ .name = "regsvr32", .src = "vodka/src/programs/regsvr32.hln", .libs = &.{"kernel32"} },
+            .{ .name = "sc", .src = "vodka/src/programs/sc.hln", .libs = &.{ "kernel32", "advapi32" } },
+            .{ .name = "net", .src = "vodka/src/programs/net.hln", .libs = &.{ "kernel32", "advapi32" } },
+            .{ .name = "conhost", .src = "vodka/src/programs/conhost.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wmic", .src = "vodka/src/programs/wmic.hln", .libs = &.{"kernel32"} },
             // Extended system & utility suite (73 native PE64 programs)
-            .{ .name = "powershell", .src = "vodka/src/programs/powershell.zig", .libs = &.{"kernel32"} },
-            .{ .name = "cscript", .src = "vodka/src/programs/cscript.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wscript", .src = "vodka/src/programs/wscript.zig", .libs = &.{"kernel32"} },
-            .{ .name = "mshta", .src = "vodka/src/programs/mshta.zig", .libs = &.{"kernel32"} },
-            .{ .name = "netsh", .src = "vodka/src/programs/netsh.zig", .libs = &.{"kernel32"} },
-            .{ .name = "schtasks", .src = "vodka/src/programs/schtasks.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wevtutil", .src = "vodka/src/programs/wevtutil.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dism", .src = "vodka/src/programs/dism.zig", .libs = &.{"kernel32"} },
-            .{ .name = "pnputil", .src = "vodka/src/programs/pnputil.zig", .libs = &.{"kernel32"} },
-            .{ .name = "secedit", .src = "vodka/src/programs/secedit.zig", .libs = &.{"kernel32"} },
-            .{ .name = "runas", .src = "vodka/src/programs/runas.zig", .libs = &.{"kernel32"} },
-            .{ .name = "klist", .src = "vodka/src/programs/klist.zig", .libs = &.{"kernel32"} },
-            .{ .name = "msiexec", .src = "vodka/src/programs/msiexec.zig", .libs = &.{"kernel32"} },
-            .{ .name = "msidb", .src = "vodka/src/programs/msidb.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkamsibuilder", .src = "vodka/src/programs/vodkamsibuilder.zig", .libs = &.{"kernel32"} },
-            .{ .name = "uninstaller", .src = "vodka/src/programs/uninstaller.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wusa", .src = "vodka/src/programs/wusa.zig", .libs = &.{"kernel32"} },
-            .{ .name = "sdbinst", .src = "vodka/src/programs/sdbinst.zig", .libs = &.{"kernel32"} },
-            .{ .name = "aspnet_regiis", .src = "vodka/src/programs/aspnet_regiis.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dotnetfx35", .src = "vodka/src/programs/dotnetfx35.zig", .libs = &.{"kernel32"} },
-            .{ .name = "ngen", .src = "vodka/src/programs/ngen.zig", .libs = &.{"kernel32"} },
-            .{ .name = "regasm", .src = "vodka/src/programs/regasm.zig", .libs = &.{"kernel32"} },
-            .{ .name = "regsvcs", .src = "vodka/src/programs/regsvcs.zig", .libs = &.{"kernel32"} },
-            .{ .name = "servicemodelreg", .src = "vodka/src/programs/servicemodelreg.zig", .libs = &.{"kernel32"} },
-            .{ .name = "services", .src = "vodka/src/programs/services.zig", .libs = &.{"kernel32"} },
-            .{ .name = "svchost", .src = "vodka/src/programs/svchost.zig", .libs = &.{"kernel32"} },
-            .{ .name = "rpcss", .src = "vodka/src/programs/rpcss.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dllhost", .src = "vodka/src/programs/dllhost.zig", .libs = &.{"kernel32"} },
-            .{ .name = "spoolsv", .src = "vodka/src/programs/spoolsv.zig", .libs = &.{"kernel32"} },
-            .{ .name = "plugplay", .src = "vodka/src/programs/plugplay.zig", .libs = &.{"kernel32"} },
-            .{ .name = "termsv", .src = "vodka/src/programs/termsv.zig", .libs = &.{"kernel32"} },
-            .{ .name = "winmgmt", .src = "vodka/src/programs/winmgmt.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wuauserv", .src = "vodka/src/programs/wuauserv.zig", .libs = &.{"kernel32"} },
-            .{ .name = "presentationfontcache", .src = "vodka/src/programs/presentationfontcache.zig", .libs = &.{"kernel32"} },
-            .{ .name = "lodctr", .src = "vodka/src/programs/lodctr.zig", .libs = &.{"kernel32"} },
-            .{ .name = "unlodctr", .src = "vodka/src/programs/unlodctr.zig", .libs = &.{"kernel32"} },
-            .{ .name = "mofcomp", .src = "vodka/src/programs/mofcomp.zig", .libs = &.{"kernel32"} },
-            .{ .name = "msinfo32", .src = "vodka/src/programs/msinfo32.zig", .libs = &.{"kernel32"} },
-            .{ .name = "getminidump", .src = "vodka/src/programs/getminidump.zig", .libs = &.{"kernel32"} },
-            .{ .name = "icinfo", .src = "vodka/src/programs/icinfo.zig", .libs = &.{"kernel32"} },
-            .{ .name = "belauncher", .src = "vodka/src/programs/belauncher.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dplaysvr", .src = "vodka/src/programs/dplaysvr.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dpnsvr", .src = "vodka/src/programs/dpnsvr.zig", .libs = &.{"kernel32"} },
-            .{ .name = "dpvsetup", .src = "vodka/src/programs/dpvsetup.zig", .libs = &.{"kernel32"} },
-            .{ .name = "rundll16", .src = "vodka/src/programs/rundll16.zig", .libs = &.{"kernel32"} },
-            .{ .name = "winhelp16", .src = "vodka/src/programs/winhelp16.zig", .libs = &.{"kernel32"} },
-            .{ .name = "winoldap16", .src = "vodka/src/programs/winoldap16.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkavdm", .src = "vodka/src/programs/vodkavdm.zig", .libs = &.{"kernel32"} },
-            .{ .name = "explorer", .src = "vodka/src/programs/explorer.zig", .libs = &.{"kernel32"} },
-            .{ .name = "control", .src = "vodka/src/programs/control.zig", .libs = &.{"kernel32"} },
-            .{ .name = "regedit", .src = "vodka/src/programs/regedit.zig", .libs = &.{"kernel32"} },
-            .{ .name = "taskmgr", .src = "vodka/src/programs/taskmgr.zig", .libs = &.{"kernel32"} },
-            .{ .name = "notepad", .src = "vodka/src/programs/notepad.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wordpad", .src = "vodka/src/programs/wordpad.zig", .libs = &.{"kernel32"} },
-            .{ .name = "write", .src = "vodka/src/programs/write.zig", .libs = &.{"kernel32"} },
-            .{ .name = "clock", .src = "vodka/src/programs/clock.zig", .libs = &.{"kernel32"} },
-            .{ .name = "progman", .src = "vodka/src/programs/progman.zig", .libs = &.{"kernel32"} },
-            .{ .name = "oleview", .src = "vodka/src/programs/oleview.zig", .libs = &.{"kernel32"} },
-            .{ .name = "hh", .src = "vodka/src/programs/hh.zig", .libs = &.{"kernel32"} },
-            .{ .name = "winhlp32", .src = "vodka/src/programs/winhlp32.zig", .libs = &.{"kernel32"} },
-            .{ .name = "iexplore", .src = "vodka/src/programs/iexplore.zig", .libs = &.{"kernel32"} },
-            .{ .name = "wmplayer", .src = "vodka/src/programs/wmplayer.zig", .libs = &.{"kernel32"} },
-            .{ .name = "view", .src = "vodka/src/programs/view.zig", .libs = &.{"kernel32"} },
-            .{ .name = "tabtip", .src = "vodka/src/programs/tabtip.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkabrowser", .src = "vodka/src/programs/vodkabrowser.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkacfg", .src = "vodka/src/programs/vodkacfg.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkaconsole", .src = "vodka/src/programs/vodkaconsole.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkadbg", .src = "vodka/src/programs/vodkadbg.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkadevice", .src = "vodka/src/programs/vodkadevice.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkafile", .src = "vodka/src/programs/vodkafile.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkamenubuilder", .src = "vodka/src/programs/vodkamenubuilder.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkamine", .src = "vodka/src/programs/vodkamine.zig", .libs = &.{"kernel32"} },
-            .{ .name = "vodkatest", .src = "vodka/src/programs/vodkatest.zig", .libs = &.{"kernel32"} },
+            .{ .name = "powershell", .src = "vodka/src/programs/powershell.hln", .libs = &.{"kernel32"} },
+            .{ .name = "cscript", .src = "vodka/src/programs/cscript.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wscript", .src = "vodka/src/programs/wscript.hln", .libs = &.{"kernel32"} },
+            .{ .name = "mshta", .src = "vodka/src/programs/mshta.hln", .libs = &.{"kernel32"} },
+            .{ .name = "netsh", .src = "vodka/src/programs/netsh.hln", .libs = &.{"kernel32"} },
+            .{ .name = "schtasks", .src = "vodka/src/programs/schtasks.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wevtutil", .src = "vodka/src/programs/wevtutil.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dism", .src = "vodka/src/programs/dism.hln", .libs = &.{"kernel32"} },
+            .{ .name = "pnputil", .src = "vodka/src/programs/pnputil.hln", .libs = &.{"kernel32"} },
+            .{ .name = "secedit", .src = "vodka/src/programs/secedit.hln", .libs = &.{"kernel32"} },
+            .{ .name = "runas", .src = "vodka/src/programs/runas.hln", .libs = &.{"kernel32"} },
+            .{ .name = "klist", .src = "vodka/src/programs/klist.hln", .libs = &.{"kernel32"} },
+            .{ .name = "msiexec", .src = "vodka/src/programs/msiexec.hln", .libs = &.{"kernel32"} },
+            .{ .name = "msidb", .src = "vodka/src/programs/msidb.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkamsibuilder", .src = "vodka/src/programs/vodkamsibuilder.hln", .libs = &.{"kernel32"} },
+            .{ .name = "uninstaller", .src = "vodka/src/programs/uninstaller.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wusa", .src = "vodka/src/programs/wusa.hln", .libs = &.{"kernel32"} },
+            .{ .name = "sdbinst", .src = "vodka/src/programs/sdbinst.hln", .libs = &.{"kernel32"} },
+            .{ .name = "aspnet_regiis", .src = "vodka/src/programs/aspnet_regiis.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dotnetfx35", .src = "vodka/src/programs/dotnetfx35.hln", .libs = &.{"kernel32"} },
+            .{ .name = "ngen", .src = "vodka/src/programs/ngen.hln", .libs = &.{"kernel32"} },
+            .{ .name = "regasm", .src = "vodka/src/programs/regasm.hln", .libs = &.{"kernel32"} },
+            .{ .name = "regsvcs", .src = "vodka/src/programs/regsvcs.hln", .libs = &.{"kernel32"} },
+            .{ .name = "servicemodelreg", .src = "vodka/src/programs/servicemodelreg.hln", .libs = &.{"kernel32"} },
+            .{ .name = "services", .src = "vodka/src/programs/services.hln", .libs = &.{"kernel32"} },
+            .{ .name = "svchost", .src = "vodka/src/programs/svchost.hln", .libs = &.{"kernel32"} },
+            .{ .name = "rpcss", .src = "vodka/src/programs/rpcss.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dllhost", .src = "vodka/src/programs/dllhost.hln", .libs = &.{"kernel32"} },
+            .{ .name = "spoolsv", .src = "vodka/src/programs/spoolsv.hln", .libs = &.{"kernel32"} },
+            .{ .name = "plugplay", .src = "vodka/src/programs/plugplay.hln", .libs = &.{"kernel32"} },
+            .{ .name = "termsv", .src = "vodka/src/programs/termsv.hln", .libs = &.{"kernel32"} },
+            .{ .name = "winmgmt", .src = "vodka/src/programs/winmgmt.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wuauserv", .src = "vodka/src/programs/wuauserv.hln", .libs = &.{"kernel32"} },
+            .{ .name = "presentationfontcache", .src = "vodka/src/programs/presentationfontcache.hln", .libs = &.{"kernel32"} },
+            .{ .name = "lodctr", .src = "vodka/src/programs/lodctr.hln", .libs = &.{"kernel32"} },
+            .{ .name = "unlodctr", .src = "vodka/src/programs/unlodctr.hln", .libs = &.{"kernel32"} },
+            .{ .name = "mofcomp", .src = "vodka/src/programs/mofcomp.hln", .libs = &.{"kernel32"} },
+            .{ .name = "msinfo32", .src = "vodka/src/programs/msinfo32.hln", .libs = &.{"kernel32"} },
+            .{ .name = "getminidump", .src = "vodka/src/programs/getminidump.hln", .libs = &.{"kernel32"} },
+            .{ .name = "icinfo", .src = "vodka/src/programs/icinfo.hln", .libs = &.{"kernel32"} },
+            .{ .name = "belauncher", .src = "vodka/src/programs/belauncher.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dplaysvr", .src = "vodka/src/programs/dplaysvr.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dpnsvr", .src = "vodka/src/programs/dpnsvr.hln", .libs = &.{"kernel32"} },
+            .{ .name = "dpvsetup", .src = "vodka/src/programs/dpvsetup.hln", .libs = &.{"kernel32"} },
+            .{ .name = "rundll16", .src = "vodka/src/programs/rundll16.hln", .libs = &.{"kernel32"} },
+            .{ .name = "winhelp16", .src = "vodka/src/programs/winhelp16.hln", .libs = &.{"kernel32"} },
+            .{ .name = "winoldap16", .src = "vodka/src/programs/winoldap16.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkavdm", .src = "vodka/src/programs/vodkavdm.hln", .libs = &.{"kernel32"} },
+            .{ .name = "explorer", .src = "vodka/src/programs/explorer.hln", .libs = &.{"kernel32"} },
+            .{ .name = "control", .src = "vodka/src/programs/control.hln", .libs = &.{"kernel32"} },
+            .{ .name = "regedit", .src = "vodka/src/programs/regedit.hln", .libs = &.{"kernel32"} },
+            .{ .name = "taskmgr", .src = "vodka/src/programs/taskmgr.hln", .libs = &.{"kernel32"} },
+            .{ .name = "notepad", .src = "vodka/src/programs/notepad.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wordpad", .src = "vodka/src/programs/wordpad.hln", .libs = &.{"kernel32"} },
+            .{ .name = "write", .src = "vodka/src/programs/write.hln", .libs = &.{"kernel32"} },
+            .{ .name = "clock", .src = "vodka/src/programs/clock.hln", .libs = &.{"kernel32"} },
+            .{ .name = "progman", .src = "vodka/src/programs/progman.hln", .libs = &.{"kernel32"} },
+            .{ .name = "oleview", .src = "vodka/src/programs/oleview.hln", .libs = &.{"kernel32"} },
+            .{ .name = "hh", .src = "vodka/src/programs/hh.hln", .libs = &.{"kernel32"} },
+            .{ .name = "winhlp32", .src = "vodka/src/programs/winhlp32.hln", .libs = &.{"kernel32"} },
+            .{ .name = "iexplore", .src = "vodka/src/programs/iexplore.hln", .libs = &.{"kernel32"} },
+            .{ .name = "wmplayer", .src = "vodka/src/programs/wmplayer.hln", .libs = &.{"kernel32"} },
+            .{ .name = "view", .src = "vodka/src/programs/view.hln", .libs = &.{"kernel32"} },
+            .{ .name = "tabtip", .src = "vodka/src/programs/tabtip.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkabrowser", .src = "vodka/src/programs/vodkabrowser.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkacfg", .src = "vodka/src/programs/vodkacfg.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkaconsole", .src = "vodka/src/programs/vodkaconsole.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkadbg", .src = "vodka/src/programs/vodkadbg.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkadevice", .src = "vodka/src/programs/vodkadevice.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkafile", .src = "vodka/src/programs/vodkafile.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkamenubuilder", .src = "vodka/src/programs/vodkamenubuilder.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkamine", .src = "vodka/src/programs/vodkamine.hln", .libs = &.{"kernel32"} },
+            .{ .name = "vodkatest", .src = "vodka/src/programs/vodkatest.hln", .libs = &.{"kernel32"} },
         };
         for (win_test_exes) |wte| {
+            const is_h = std.mem.endsWith(u8, wte.src, ".hln");
             const exe_mod = b.createModule(.{
-                .root_source_file = b.path(wte.src),
+                .root_source_file = if (is_h) null else b.path(wte.src),
                 .target = win64_target,
                 .optimize = optimize,
                 .link_libc = false,
                 .strip = (optimize != .debug),
             });
+            if (is_h) {
+                const h_cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--target", "x86_64-w64-windows-gnu", "--cpu", "x86-64-v2" });
+                switch (optimize) {
+                    .Debug => h_cmd.addArg("-O0"),
+                    .ReleaseSafe, .ReleaseSmall => h_cmd.addArg("-O2"),
+                    .ReleaseFast => h_cmd.addArg("-O3"),
+                }
+                h_cmd.addFileArg(b.path(wte.src));
+                h_cmd.addFileInput(b.path("vodka/src/programs/win_rt.hln"));
+                h_cmd.addArg("-o");
+                const obj_file = h_cmd.addOutputFileArg(b.fmt("{s}.obj", .{wte.name}));
+                exe_mod.addObjectFile(obj_file);
+            }
             for (wte.libs) |lib| exe_mod.linkSystemLibrary(lib, .{});
             const win_exe = b.addExecutable(.{
                 .name = wte.name,
                 .root_module = exe_mod,
             });
+            if (is_h) {
+                win_exe.entry = .{ .symbol_name = "wWinMainCRTStartup" };
+            }
             win_exe.subsystem = .console;
             const inst_exe = b.addInstallFileWithDir(
                 win_exe.getEmittedBin(),
@@ -617,36 +590,57 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(addHExecutable(b, ht.name, ht.entry, ht.core, host_target, optimize));
     }
 
-    // 16-30. Pure-Zig Windows build, analysis, Unicode/NLS, debug, and CI toolchain
-    const HostToolSpec = struct { name: []const u8, src: []const u8 };
-    const toolchain_tools = [_]HostToolSpec{
-        .{ .name = "vodka-rc", .src = "vodka/src/tools/rc/main.zig" },
-        .{ .name = "vodka-dump", .src = "vodka/src/tools/dump/main.zig" },
-        .{ .name = "vodka-idl", .src = "vodka/src/tools/idl/main.zig" },
-        .{ .name = "vodka-unicode", .src = "vodka/src/tools/unicode/main.zig" },
-        .{ .name = "vodka-winapi", .src = "vodka/src/tools/winapi/main.zig" },
+    const winapi_h_deps = [_][]const u8{
+        "vodka/src/tools/winapi/types.hln",
+        "vodka/src/tools/winapi/parser.hln",
+        "vodka/src/tools/winapi/checker.hln",
+        "vodka/src/tools/winapi/testgen.hln",
+        "vodka/src/tools/winapi/cli.hln",
     };
-    var unicode_exe: ?*std.Build.Step.Compile = null;
-    for (toolchain_tools) |tool| {
-        const mod = b.createModule(.{
-            .root_source_file = b.path(tool.src),
-            .target = host_target,
-            .optimize = optimize,
-            .link_libc = true,
-            .strip = (optimize != .debug),
-        });
-        const exe = b.addExecutable(.{
-            .name = tool.name,
-            .root_module = mod,
-        });
-        b.installArtifact(exe);
-        if (std.mem.eql(u8, tool.name, "vodka-unicode")) {
-            unicode_exe = exe;
-        }
-    }
+    b.installArtifact(addHExecutableDeps(b, "vodka-winapi", "vodka/src/tools/winapi/main.hln", &winapi_h_deps, host_target, optimize));
 
-    // 13. Standalone Windows .nls binary tables compiled directly by vodka-unicode
-    if (unicode_exe) |uexe| {
+    const unicode_h_deps = [_][]const u8{
+        "vodka/src/tools/unicode/ucd.hln",
+        "vodka/src/tools/unicode/nls_compiler.hln",
+    };
+    const unicode_exe = addHExecutableDeps(b, "vodka-unicode", "vodka/src/tools/unicode/main.hln", &unicode_h_deps, host_target, optimize);
+    b.installArtifact(unicode_exe);
+
+    const idl_h_deps = [_][]const u8{
+        "vodka/src/tools/idl/ast.hln",
+        "vodka/src/tools/idl/lexer.hln",
+        "vodka/src/tools/idl/parser.hln",
+        "vodka/src/tools/idl/header_gen.hln",
+        "vodka/src/tools/idl/guid_gen.hln",
+        "vodka/src/tools/idl/typelib.hln",
+    };
+    b.installArtifact(addHExecutableDeps(b, "vodka-idl", "vodka/src/tools/idl/main.hln", &idl_h_deps, host_target, optimize));
+
+    const dump_h_deps = [_][]const u8{
+        "vodka/src/tools/dump/dump_util.hln",
+        "vodka/src/tools/dump/pe_dump.hln",
+        "vodka/src/tools/dump/coff_dump.hln",
+        "vodka/src/tools/dump/ne_le_dump.hln",
+        "vodka/src/tools/dump/res_dump.hln",
+        "vodka/src/tools/dump/lnk_dump.hln",
+        "vodka/src/tools/dump/emf_dump.hln",
+        "vodka/src/tools/dump/pdb_dump.hln",
+        "vodka/src/tools/dump/minidump.hln",
+        "vodka/src/tools/dump/dump_core.hln",
+    };
+    b.installArtifact(addHExecutableDeps(b, "vodka-dump", "vodka/src/tools/dump/main.hln", &dump_h_deps, host_target, optimize));
+
+    const rc_h_deps = [_][]const u8{
+        "vodka/src/tools/rc/ast.hln",
+        "vodka/src/tools/rc/lexer.hln",
+        "vodka/src/tools/rc/preproc.hln",
+        "vodka/src/tools/rc/parser.hln",
+        "vodka/src/tools/rc/res_writer.hln",
+    };
+    b.installArtifact(addHExecutableDeps(b, "vodka-rc", "vodka/src/tools/rc/main.hln", &rc_h_deps, host_target, optimize));
+
+    // 13. Standalone Windows .nls binary tables compiled directly by standalone H vodka-unicode
+    {
         const NlsSpec = struct { flag: []const u8, arg: ?[]const u8 = null, out: []const u8 };
         const nls_tables = [_]NlsSpec{
             .{ .flag = "--emit-casemap", .out = "l_intl.nls" },
@@ -658,7 +652,7 @@ pub fn build(b: *std.Build) void {
             .{ .flag = "--emit-collation", .out = "sortdefault.nls" },
         };
         for (nls_tables) |spec| {
-            const run_u = b.addRunArtifact(uexe);
+            const run_u = b.addRunArtifact(unicode_exe);
             run_u.addArg(spec.flag);
             if (spec.arg) |a| run_u.addArg(a);
             const out_file = run_u.addOutputFileArg(spec.out);
@@ -688,19 +682,16 @@ pub fn build(b: *std.Build) void {
     loader64_test_mod.linkSystemLibrary("pthread", .{});
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = loader64_test_mod })).step);
 
-    const inf_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/loader/inf_engine.zig"),
-        .target = host_target,
-        .optimize = optimize,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = inf_test_mod })).step);
+    const inf_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    inf_test_cmd.addFileArg(b.path("vodka/src/loader/inf_engine_test.hln"));
+    inf_test_cmd.addFileInput(b.path("vodka/src/loader/inf_engine.hln"));
+    inf_test_cmd.addFileInput(b.path("vodka/src/loader/vodka.inf"));
+    test_step.dependOn(&inf_test_cmd.step);
 
-    const bundle_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/loader/desktop_bundle.zig"),
-        .target = host_target,
-        .optimize = optimize,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bundle_test_mod })).step);
+    const bundle_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    bundle_test_cmd.addFileArg(b.path("vodka/src/loader/desktop_bundle_test.hln"));
+    bundle_test_cmd.addFileInput(b.path("vodka/src/loader/desktop_bundle.hln"));
+    test_step.dependOn(&bundle_test_cmd.step);
 
     const unix_bridge_test_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/ntdll/unix_bridge.zig"),
@@ -717,22 +708,22 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = preloader_elf_test_mod })).step);
 
-    const cli_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/cli/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    cli_test_mod.addOptions("build_options", cli_options);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli_test_mod })).step);
+    const cli_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    cli_test_cmd.addFileArg(b.path("vodka/src/cli/cli_test.hln"));
+    cli_test_cmd.addFileInput(b.path("vodka/src/cli/core.hln"));
+    test_step.dependOn(&cli_test_cmd.step);
 
-    const install_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/install/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = install_test_mod })).step);
+    const install_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    install_test_cmd.addFileArg(b.path("vodka/src/install/install_test.hln"));
+    install_test_cmd.addFileInput(b.path("vodka/src/install/core.hln"));
+    test_step.dependOn(&install_test_cmd.step);
+
+    const audio_engine_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    audio_engine_test_cmd.addFileArg(b.path("vodka/src/audio/audio_test.hln"));
+    for (audio_h_deps) |dep| {
+        audio_engine_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&audio_engine_test_cmd.step);
 
     const audio_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
     audio_test_cmd.addFileArg(b.path("vodka/src/ntdll/audio_thunks_test.hln"));
@@ -749,40 +740,23 @@ pub fn build(b: *std.Build) void {
     triple_test_cmd.addFileInput(b.path("vodka/src/tools/target_triple_core.hln"));
     test_step.dependOn(&triple_test_cmd.step);
 
-    const server_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/server/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    server_test_mod.addImport("server_core_h", server_core_h_mod);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_test_mod })).step);
+    const server_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    server_test_cmd.addFileArg(b.path("vodka/src/server/server_test.hln"));
+    for (server_h_deps) |dep| {
+        server_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&server_test_cmd.step);
 
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = vk_vendor_quirks_mod })).step);
 
-    const wayland_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/wayland/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    wayland_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
-    wayland_test_mod.addImport("xkb_core_h", xkb_core_h_mod);
-    wayland_test_mod.addImport("wire_core_h", wire_core_h_mod);
-    wayland_test_mod.addImport("display_config_core_h", display_config_core_h_mod);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wayland_test_mod })).step);
-
-    const wayland_unixlib_test_mod = b.createModule(.{
-        .root_source_file = b.path("vodka/src/wayland/unixlib.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    wayland_unixlib_test_mod.addImport("vk_vendor_quirks", vk_vendor_quirks_mod);
-    wayland_unixlib_test_mod.addImport("xkb_core_h", xkb_core_h_mod);
-    wayland_unixlib_test_mod.addImport("wire_core_h", wire_core_h_mod);
-    wayland_unixlib_test_mod.addImport("display_config_core_h", display_config_core_h_mod);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wayland_unixlib_test_mod })).step);
+    const wayland_test_cmd = b.addSystemCommand(&.{ "hlc", "test", "-I" });
+    wayland_test_cmd.addDirectoryArg(b.path("vodka/src"));
+    wayland_test_cmd.addFileArg(b.path("vodka/src/wayland/wayland_test.hln"));
+    wayland_test_cmd.addFileInput(b.path("vodka/src/wayland/unixlib.hln"));
+    for (wayland_h_deps) |dep| {
+        wayland_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&wayland_test_cmd.step);
 
     const ntdll_test_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/ntdll/main.zig"),
@@ -864,6 +838,7 @@ pub fn build(b: *std.Build) void {
         .{ .test_src = "vodka/src/tools/wbuild/wbuild_test.hln", .core = "vodka/src/tools/wbuild/core.hln" },
         .{ .test_src = "vodka/src/tools/mc/mc_test.hln", .core = "vodka/src/tools/mc/core.hln" },
         .{ .test_src = "vodka/src/tools/debug/debug_test.hln", .core = "vodka/src/tools/debug/core.hln" },
+        .{ .test_src = "vodka/src/tools/common_test.hln", .core = "vodka/src/tools/common.hln" },
     };
     for (h_tool_tests) |ht| {
         const cmd = b.addSystemCommand(&.{ "hlc", "test" });
@@ -872,50 +847,40 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&cmd.step);
     }
 
-    const toolchain_test_srcs = [_][]const u8{
-        "vodka/src/tools/rc/main.zig",
-        "vodka/src/tools/dump/main.zig",
-        "vodka/src/tools/idl/main.zig",
-        "vodka/src/tools/common.zig",
-        "vodka/src/tools/unicode/main.zig",
-        "vodka/src/tools/winapi/main.zig",
-        "vodka/src/audio/main.zig",
-        "vodka/src/audio/unixlib.zig",
-        "vodka/src/server/dispatch.zig",
-        "vodka/src/server/process.zig",
-        "vodka/src/server/atom.zig",
-        "vodka/src/server/pipe.zig",
-        "vodka/src/server/iocp.zig",
-        "vodka/src/server/mapping.zig",
-        "vodka/src/server/job.zig",
-        "vodka/src/server/token.zig",
-        "vodka/src/server/winstation.zig",
-        "vodka/src/server/file_lock.zig",
-        "vodka/src/server/mailslot.zig",
-        "vodka/src/wayland/clipboard.zig",
-        "vodka/src/wayland/pointer_constraints.zig",
-        "vodka/src/wayland/xkb.zig",
-        "vodka/src/wayland/display_config.zig",
-        "vodka/src/wayland/cursor.zig",
-        "vodka/src/wayland/surface_pool.zig",
-    };
-    for (toolchain_test_srcs) |src| {
-        const mod = b.createModule(.{
-            .root_source_file = b.path(src),
-            .target = host_target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        if (std.mem.startsWith(u8, src, "vodka/src/server/")) {
-            mod.addImport("server_core_h", server_core_h_mod);
-        }
-        if (std.mem.startsWith(u8, src, "vodka/src/wayland/")) {
-            mod.addImport("xkb_core_h", xkb_core_h_mod);
-            mod.addImport("wire_core_h", wire_core_h_mod);
-            mod.addImport("display_config_core_h", display_config_core_h_mod);
-        }
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+    const winapi_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    winapi_test_cmd.addFileArg(b.path("vodka/src/tools/winapi/winapi_test.hln"));
+    for (winapi_h_deps) |dep| {
+        winapi_test_cmd.addFileInput(b.path(dep));
     }
+    test_step.dependOn(&winapi_test_cmd.step);
+
+    const unicode_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    unicode_test_cmd.addFileArg(b.path("vodka/src/tools/unicode/unicode_test.hln"));
+    for (unicode_h_deps) |dep| {
+        unicode_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&unicode_test_cmd.step);
+
+    const idl_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    idl_test_cmd.addFileArg(b.path("vodka/src/tools/idl/idl_test.hln"));
+    for (idl_h_deps) |dep| {
+        idl_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&idl_test_cmd.step);
+
+    const dump_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    dump_test_cmd.addFileArg(b.path("vodka/src/tools/dump/dump_test.hln"));
+    for (dump_h_deps) |dep| {
+        dump_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&dump_test_cmd.step);
+
+    const rc_test_cmd = b.addSystemCommand(&.{ "hlc", "test" });
+    rc_test_cmd.addFileArg(b.path("vodka/src/tools/rc/rc_test.hln"));
+    for (rc_h_deps) |dep| {
+        rc_test_cmd.addFileInput(b.path(dep));
+    }
+    test_step.dependOn(&rc_test_cmd.step);
 }
 
 fn needsDxbcCoreH(src: []const u8) bool {
@@ -1100,13 +1065,28 @@ fn addHExecutable(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
+    const deps = [_][]const u8{core_src};
+    return addHExecutableDeps(b, name, entry_src, &deps, target, optimize);
+}
+
+fn addHExecutableDeps(
+    b: *std.Build,
+    name: []const u8,
+    entry_src: []const u8,
+    dep_srcs: []const []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
     const h_rt_obj = resolveHRuntimeObj(b);
-    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "-O2" });
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "-O2", "-I" });
+    cmd.addDirectoryArg(b.path("vodka/src"));
     if (target.result.cpu.arch == .x86_64) {
         cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
     }
     cmd.addFileArg(b.path(entry_src));
-    cmd.addFileInput(b.path(core_src));
+    for (dep_srcs) |dep| {
+        cmd.addFileInput(b.path(dep));
+    }
     cmd.addArg("-o");
     const obj_file = cmd.addOutputFileArg(b.fmt("{s}.o", .{name}));
 
@@ -1124,6 +1104,48 @@ fn addHExecutable(
 
     return b.addExecutable(.{
         .name = name,
+        .root_module = mod,
+    });
+}
+
+fn addHSharedLibrary(
+    b: *std.Build,
+    name: []const u8,
+    entry_src: []const u8,
+    dep_srcs: []const []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--pic", "-I" });
+    cmd.addDirectoryArg(b.path("vodka/src"));
+    switch (optimize) {
+        .Debug => cmd.addArg("-O0"),
+        .ReleaseSafe, .ReleaseSmall => cmd.addArg("-O2"),
+        .ReleaseFast => cmd.addArg("-O3"),
+    }
+    if (target.result.cpu.arch == .x86_64) {
+        cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+    }
+    cmd.addFileArg(b.path(entry_src));
+    for (dep_srcs) |dep| {
+        cmd.addFileInput(b.path(dep));
+    }
+    cmd.addArg("-o");
+    const obj_file = cmd.addOutputFileArg(b.fmt("lib{s}.o", .{name}));
+
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+        .strip = (optimize != .debug),
+    });
+    mod.addObjectFile(obj_file);
+    mod.linkSystemLibrary("dl", .{});
+
+    return b.addLibrary(.{
+        .name = name,
+        .linkage = .dynamic,
         .root_module = mod,
     });
 }

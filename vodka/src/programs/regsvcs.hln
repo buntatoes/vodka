@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 regsvcs.exe - .NET COM+ Services Registration Tool.
+# Supports /fc, /c, /u, /tlb:<file>, /appname:<name>, /quiet, inspects the PE
+# assembly header, writes optional MSFT TypeLib output, and registers COM+
+# application metadata in HKLM\Software\Microsoft\COM3\Applications & HKCR\AppID.
+
+import "win_rt"
+
+extern "win64" def k32_virtual_alloc(addr: Ptr[U8]?, size: Usize, alloc_type: U32, protect: U32) -> Ptr[U8]? = "VirtualAlloc"
+extern "win64" def k32_virtual_free(addr: Ptr[U8], size: Usize, free_type: U32) -> I32 = "VirtualFree"
+
+const mode_find_or_create: U32 = 0
+const mode_create_new: U32 = 1
+const mode_uninstall: U32 = 2
+
+const pe_ok: U32 = 0
+const pe_open_failed: U32 = 1
+const pe_invalid: U32 = 2
+
+struct PeInfo
+  status: U32
+  machine: U16
+  is_pe64: Bool
+  has_clr: Bool
+end
+
+@[nogc]
+def read_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def write_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def hex_upper_digit(d: U8) -> U8
+  if d < 10
+    return 48 + d
+  end
+  55 + d
+end
+
+@[nogc]
+def write_hex_upper(dst: Ptr[U8], off: Usize, val: U64, digits: Usize) -> Void
+  i: Usize = 0
+  while i < digits
+    shift = ((digits - 1 - i) * 4).to_u64
+    d = ((val >> shift) & 0xF).to_u8
+    dst[off + i] = hex_upper_digit(d)
+    i += 1
+  end
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("Microsoft (R) .NET Framework Services Installation Utility (regsvcs.exe)")
+  println_cstr("Usage: regsvcs [options] <AssemblyName>")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  /fc               Find or create target COM+ application (default)")
+  println_cstr("  /c                Create a new COM+ application")
+  println_cstr("  /u                Uninstall / unregister COM+ application")
+  println_cstr("  /tlb:<file>       Export type library to the specified file")
+  println_cstr("  /appname:<name>   Use the specified COM+ application name")
+  println_cstr("  /quiet, /q        Suppress banner and informational output")
+  println_cstr("  /?, /h            Display this help message")
+end
+
+@[nogc]
+def inspect_pe(path: ByteView) -> PeInfo
+  res = PeInfo.zero()
+  buf_opt = k32_virtual_alloc(nil, 8192, 0x3000, 0x04)
+  if buf_opt == nil
+    res.status = pe_open_failed
+    return res
+  end
+  buf = buf_opt
+  n = read_file_into(path, buf, 8192)
+  if n < 0
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = pe_open_failed
+    return res
+  end
+  data_len = n.to_usize
+  if data_len < 64 or buf[0] != 77 or buf[1] != 90
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = pe_invalid
+    return res
+  end
+  pe_off = read_u32_le(buf, 0x3C).to_usize
+  if pe_off + 48 > data_len
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = pe_invalid
+    return res
+  end
+  if buf[pe_off] != 80 or buf[pe_off + 1] != 69 or buf[pe_off + 2] != 0 or buf[pe_off + 3] != 0
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = pe_invalid
+    return res
+  end
+
+  coff_off = pe_off + 4
+  machine = read_u16_le(buf, coff_off)
+  opt_size = read_u16_le(buf, coff_off + 16).to_usize
+  opt_off = pe_off + 24
+  if opt_size < 2 or opt_off + 2 > data_len
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = pe_invalid
+    return res
+  end
+  opt_magic = read_u16_le(buf, opt_off)
+  is_pe64 = (opt_magic == 0x020B)
+  if (not is_pe64) and opt_magic != 0x010B
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    res.status = pe_invalid
+    return res
+  end
+
+  clr_delta: Usize = 208
+  if is_pe64
+    clr_delta = 224
+  end
+  clr_off = opt_off + clr_delta
+  has_clr = false
+  if clr_off + 8 <= data_len and clr_off + 8 <= opt_off + opt_size
+    rva = read_u32_le(buf, clr_off)
+    sz = read_u32_le(buf, clr_off + 4)
+    has_clr = (rva != 0 and sz >= 72)
+  end
+
+  _ = k32_virtual_free(buf, 0, 0x8000)
+  res.status = pe_ok
+  res.machine = machine
+  res.is_pe64 = is_pe64
+  res.has_clr = has_clr
+  res
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  start: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    ch = path.ptr[i]
+    if ch == 92 or ch == 47
+      start = i + 1
+    end
+    i += 1
+  end
+  bv_sub(path, start, path.len)
+end
+
+@[nogc]
+def strip_ext(name: ByteView) -> ByteView
+  i = name.len
+  while i > 0
+    i -= 1
+    if name.ptr[i] == 46
+      return bv_sub(name, 0, i)
+    end
+  end
+  name
+end
+
+@[nogc]
+def derive_app_id(seed: ByteView, out: Ptr[U8]) -> ByteView
+  ha: U64 = 0x811c9dc512345678
+  hb: U64 = 0x517cc1b727220a95
+  i: Usize = 0
+  while i < seed.len
+    lc = ascii_lower(seed.ptr[i]).to_u64
+    ha = (ha ^ lc) * 0x100000001b3
+    hb = (hb ^ (lc << 3)) * 0x9e3779b97f4a7c15
+    i += 1
+  end
+  p0 = (ha >> 32) & 0xFFFFFFFF
+  p1 = (ha >> 16) & 0xFFFF
+  p2 = (ha & 0x0FFF) | 0x4000
+  p3 = ((hb >> 48) & 0x3FFF) | 0x8000
+  p4 = hb & 0xFFFFFFFFFFFF
+
+  out[0] = 123
+  write_hex_upper(out, 1, p0, 8)
+  out[9] = 45
+  write_hex_upper(out, 10, p1, 4)
+  out[14] = 45
+  write_hex_upper(out, 15, p2, 4)
+  out[19] = 45
+  write_hex_upper(out, 20, p3, 4)
+  out[24] = 45
+  write_hex_upper(out, 25, p4, 12)
+  out[37] = 125
+  ByteView.new(out, 38)
+end
+
+@[nogc]
+def write_minimal_tlb(path: ByteView, name: ByteView) -> Bool
+  buf = StaticArray[U8, 128].zero()
+  buf[0] = 77
+  buf[1] = 83
+  buf[2] = 70
+  buf[3] = 84
+  write_u16_le(&buf[0], 4, 2)
+  write_u32_le(&buf[0], 12, 0x0409)
+  write_u32_le(&buf[0], 20, 3)
+  n = name.len
+  if n > 60
+    n = 60
+  end
+  i: Usize = 0
+  while i < n
+    buf[64 + i] = name.ptr[i]
+    i += 1
+  end
+  write_file_from(path, ByteView.new(&buf[0], 128))
+end
+
+@[nogc]
+def join_key(dst: Ptr[U8], cap: Usize, prefix: Ptr[U8], suffix: ByteView) -> ByteView
+  plen = cstr_len(prefix)
+  pos: Usize = 0
+  i: Usize = 0
+  while i < plen and pos < cap
+    dst[pos] = prefix[i]
+    pos += 1
+    i += 1
+  end
+  if pos < cap
+    dst[pos] = 92
+    pos += 1
+  end
+  j: Usize = 0
+  while j < suffix.len and pos < cap
+    dst[pos] = suffix.ptr[j]
+    pos += 1
+    j += 1
+  end
+  ByteView.new(dst, pos)
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  mode = mode_find_or_create
+  quiet = false
+  has_asm = false
+  asm_path = bv_cstr("")
+  has_tlb = false
+  tlb_path = bv_cstr("")
+  has_app_override = false
+  app_override = bv_cstr("")
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "/h") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/fc") or eql_icase_cstr(arg, "-fc")
+      mode = mode_find_or_create
+    elsif eql_icase_cstr(arg, "/c") or eql_icase_cstr(arg, "-c")
+      mode = mode_create_new
+    elsif eql_icase_cstr(arg, "/u") or eql_icase_cstr(arg, "-u")
+      mode = mode_uninstall
+    elsif eql_icase_cstr(arg, "/quiet") or eql_icase_cstr(arg, "-quiet") or eql_icase_cstr(arg, "/q") or eql_icase_cstr(arg, "-q") or eql_icase_cstr(arg, "/nologo")
+      quiet = true
+    elsif starts_with_icase_cstr(arg, "/tlb:") or starts_with_icase_cstr(arg, "-tlb:")
+      has_tlb = true
+      tlb_path = bv_sub(arg, 5, arg.len)
+    elsif starts_with_icase_cstr(arg, "/appname:") or starts_with_icase_cstr(arg, "-appname:")
+      has_app_override = true
+      app_override = bv_sub(arg, 9, arg.len)
+    elsif arg.len > 0 and arg.ptr[0] != 47 and arg.ptr[0] != 45 and (not has_asm)
+      has_asm = true
+      asm_path = arg
+    end
+  end
+
+  if not quiet
+    println_cstr("Microsoft (R) .NET Framework Services Installation Utility Version 4.8.4084.0")
+  end
+
+  if not has_asm
+    print_help()
+    k32_exit_process(1)
+    return
+  end
+
+  pe_info = inspect_pe(asm_path)
+  if pe_info.status == pe_open_failed
+    if not quiet
+      eprint_cstr("regsvcs: Failed to open assembly: ")
+      eprintln_bv(asm_path)
+    end
+    k32_exit_process(1)
+    return
+  elsif pe_info.status == pe_invalid
+    if not quiet
+      eprint_cstr("regsvcs: Input file is not a valid PE assembly: ")
+      eprintln_bv(asm_path)
+    end
+    k32_exit_process(1)
+    return
+  end
+
+  stem = strip_ext(base_name(asm_path))
+  app_name = stem
+  if has_app_override
+    app_name = app_override
+  end
+
+  appid_buf = StaticArray[U8, 40].zero()
+  app_id = derive_app_id(app_name, &appid_buf[0])
+
+  com3_key_buf = StaticArray[U8, 512].zero()
+  appid_key_buf = StaticArray[U8, 256].zero()
+  com3_key = join_key(&com3_key_buf[0], 512, "Software\\Microsoft\\COM3\\Applications", app_name)
+  appid_key = join_key(&appid_key_buf[0], 256, "AppID", app_id)
+
+  if mode == mode_uninstall
+    _ = reg_delete_value(c_hkey_lm(), com3_key, bv_cstr("AppID"))
+    _ = reg_delete_value(c_hkey_lm(), com3_key, bv_cstr("Assembly"))
+    _ = reg_delete_value(c_hkey_lm(), com3_key, bv_cstr("TypeLib"))
+    _ = reg_delete_value(c_hkey_cr(), appid_key, bv_cstr(""))
+    if not quiet
+      print_cstr("Uninstalled COM+ application '")
+      print_bv(app_name)
+      println_cstr("'.")
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  _ = reg_set_string(c_hkey_lm(), com3_key, bv_cstr("AppID"), app_id)
+  _ = reg_set_string(c_hkey_lm(), com3_key, bv_cstr("Assembly"), asm_path)
+  _ = reg_set_string(c_hkey_lm(), com3_key, bv_cstr("RuntimeVersion"), bv_cstr("v4.0.30319"))
+  _ = reg_set_string(c_hkey_lm(), com3_key, bv_cstr("Activation"), bv_cstr("Library"))
+  _ = reg_set_string(c_hkey_cr(), appid_key, bv_cstr(""), app_name)
+
+  if has_tlb
+    if not write_minimal_tlb(tlb_path, stem)
+      if not quiet
+        eprint_cstr("regsvcs: Failed to write TypeLib: ")
+        eprintln_bv(tlb_path)
+      end
+      k32_exit_process(1)
+      return
+    end
+    _ = reg_set_string(c_hkey_lm(), com3_key, bv_cstr("TypeLib"), tlb_path)
+  end
+
+  if not quiet
+    println_cstr("Installed Assembly:")
+    print_cstr("    Assembly: ")
+    print_bv(asm_path)
+    print_cstr(" (")
+    if pe_info.is_pe64
+      print_cstr("PE32+")
+    else
+      print_cstr("PE32")
+    end
+    if pe_info.has_clr
+      print_cstr(", CLR")
+    end
+    println_cstr(")")
+    print_cstr("    Application: ")
+    print_bv(app_name)
+    print_cstr(" ")
+    println_bv(app_id)
+    if has_tlb
+      print_cstr("    TypeLib: ")
+      println_bv(tlb_path)
+    end
+  end
+
+  k32_exit_process(0)
+end

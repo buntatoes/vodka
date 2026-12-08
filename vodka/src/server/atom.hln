@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Win32 Global & Local Atom Table: integer atoms (0x0001..0xBFFF),
+# string atoms (0xC000..0xFFFF), reference counting, pinned atoms, and
+# case-insensitive UTF-16LE lookup.
+# Interns strings into 16-bit atoms; please do not attempt to split them with a hammer.
+
+import "std/result"
+import "server_core" as sc
+import "object" as obj_mod
+
+const min_int_atom: U16 = 0x0001
+const max_int_atom: U16 = 0xBFFF
+const min_string_atom: U16 = 0xC000
+const max_string_atom: U16 = 0xFFFF
+const max_atom_name_chars: Usize = 255
+
+@[repr(U8)]
+enum AtomError
+  invalid_atom = 0
+  atom_not_found = 1
+  atom_name_too_long = 2
+  atom_table_full = 3
+  buffer_too_small = 4
+end
+
+class AtomEntry
+  name: Array[U16]?
+  refcount: U32
+  pinned: Bool
+
+  def initialize()
+    @name = nil
+    @refcount = 0
+    @pinned = false
+  end
+end
+
+def is_integer_atom(atom: U16) -> Bool
+  sc.srv_atom_is_int(atom)
+end
+
+def is_string_atom(atom: U16) -> Bool
+  sc.srv_atom_is_str(atom)
+end
+
+# Parse a Win32 integer atom string of the form "#12345" (decimal, 1..49151).
+def parse_integer_atom_string(name: Slice[U16]) -> U16?
+  p: Ptr[U16]? = nil
+  if name.len > 0
+    p = name.ptr
+  end
+  parsed = sc.srv_atom_parse_int_utf16(p, name.len)
+  if parsed != 0
+    return parsed
+  end
+  nil
+end
+
+class AtomTable
+  entries: Array[AtomEntry]
+
+  def initialize()
+    @entries = Array[AtomEntry].new()
+  end
+
+  def add_atom(name: Slice[U16]) -> Result[U16, AtomError]
+    if name.len == 0
+      return Result[U16, AtomError].err(AtomError.invalid_atom)
+    end
+    if name.len > max_atom_name_chars
+      return Result[U16, AtomError].err(AtomError.atom_name_too_long)
+    end
+
+    int_atom = parse_integer_atom_string(name)
+    if int_atom != nil
+      return Result[U16, AtomError].ok(int_atom)
+    end
+
+    free_idx: Usize? = nil
+    i: Usize = 0
+    while i < @entries.len
+      entry = @entries[i]
+      existing = entry.name
+      if existing != nil
+        if obj_mod.utf16_eql(existing.as_slice, name, true)
+          if !entry.pinned and entry.refcount < 0xFFFFFFFF
+            entry.refcount += 1
+          end
+          return Result[U16, AtomError].ok((min_string_atom.to_usize + i).to_u16)
+        end
+      elsif free_idx == nil
+        free_idx = i
+      end
+      i += 1
+    end
+
+    slot_idx: Usize = 0
+    if free_idx != nil
+      slot_idx = free_idx
+    else
+      idx = @entries.len
+      if idx > (max_string_atom.to_usize - min_string_atom.to_usize)
+        return Result[U16, AtomError].err(AtomError.atom_table_full)
+      end
+      @entries.push(AtomEntry.new())
+      slot_idx = idx
+    end
+
+    slot = @entries[slot_idx]
+    slot.name = obj_mod.clone_u16_slice(name)
+    slot.refcount = 1
+    slot.pinned = false
+    Result[U16, AtomError].ok((min_string_atom.to_usize + slot_idx).to_u16)
+  end
+
+  def add_atom_utf8(utf8: String) -> Result[U16, AtomError]
+    w = obj_mod.utf8_to_utf16(utf8)
+    self.add_atom(w.as_slice)
+  end
+
+  def find_atom(name: Slice[U16]) -> Result[U16, AtomError]
+    if name.len == 0
+      return Result[U16, AtomError].err(AtomError.invalid_atom)
+    end
+    if name.len > max_atom_name_chars
+      return Result[U16, AtomError].err(AtomError.atom_name_too_long)
+    end
+
+    int_atom = parse_integer_atom_string(name)
+    if int_atom != nil
+      return Result[U16, AtomError].ok(int_atom)
+    end
+
+    i: Usize = 0
+    while i < @entries.len
+      existing = @entries[i].name
+      if existing != nil
+        if obj_mod.utf16_eql(existing.as_slice, name, true)
+          return Result[U16, AtomError].ok((min_string_atom.to_usize + i).to_u16)
+        end
+      end
+      i += 1
+    end
+    Result[U16, AtomError].err(AtomError.atom_not_found)
+  end
+
+  def find_atom_utf8(utf8: String) -> Result[U16, AtomError]
+    w = obj_mod.utf8_to_utf16(utf8)
+    self.find_atom(w.as_slice)
+  end
+
+  def pin_atom(atom: U16) -> Result[Bool, AtomError]
+    if is_integer_atom(atom)
+      return Result[Bool, AtomError].ok(true)
+    end
+    if !is_string_atom(atom)
+      return Result[Bool, AtomError].err(AtomError.invalid_atom)
+    end
+    idx: Usize = (atom - min_string_atom).to_usize
+    if idx >= @entries.len or @entries[idx].name == nil
+      return Result[Bool, AtomError].err(AtomError.atom_not_found)
+    end
+    @entries[idx].pinned = true
+    Result[Bool, AtomError].ok(true)
+  end
+
+  def delete_atom(atom: U16) -> Result[Bool, AtomError]
+    if atom == 0
+      return Result[Bool, AtomError].err(AtomError.invalid_atom)
+    end
+    if is_integer_atom(atom)
+      return Result[Bool, AtomError].ok(true)
+    end
+    idx: Usize = (atom - min_string_atom).to_usize
+    if idx >= @entries.len
+      return Result[Bool, AtomError].err(AtomError.atom_not_found)
+    end
+    entry = @entries[idx]
+    if entry.name == nil
+      return Result[Bool, AtomError].err(AtomError.atom_not_found)
+    end
+    if entry.pinned
+      return Result[Bool, AtomError].ok(true)
+    end
+    if entry.refcount > 1
+      entry.refcount -= 1
+      return Result[Bool, AtomError].ok(true)
+    end
+    entry.name = nil
+    entry.refcount = 0
+    entry.pinned = false
+    Result[Bool, AtomError].ok(true)
+  end
+
+  def get_atom_name(atom: U16, out: Slice[U16]) -> Result[Usize, AtomError]
+    if atom == 0
+      return Result[Usize, AtomError].err(AtomError.invalid_atom)
+    end
+    if is_integer_atom(atom)
+      out_ptr: Ptr[U16]? = nil
+      if out.len > 0
+        out_ptr = out.ptr
+      end
+      written = sc.srv_atom_format_int_utf16(atom, out_ptr, out.len)
+      if written == 0
+        return Result[Usize, AtomError].err(AtomError.buffer_too_small)
+      end
+      return Result[Usize, AtomError].ok(written)
+    end
+
+    idx: Usize = (atom - min_string_atom).to_usize
+    if idx >= @entries.len
+      return Result[Usize, AtomError].err(AtomError.atom_not_found)
+    end
+    name = @entries[idx].name
+    if name == nil
+      return Result[Usize, AtomError].err(AtomError.atom_not_found)
+    end
+    if out.len < name.len
+      return Result[Usize, AtomError].err(AtomError.buffer_too_small)
+    end
+    i: Usize = 0
+    while i < name.len
+      out[i] = name[i]
+      i += 1
+    end
+    Result[Usize, AtomError].ok(name.len)
+  end
+
+  def get_ref_count(atom: U16) -> U32?
+    if !is_string_atom(atom)
+      return nil
+    end
+    idx: Usize = (atom - min_string_atom).to_usize
+    if idx >= @entries.len or @entries[idx].name == nil
+      return nil
+    end
+    @entries[idx].refcount
+  end
+
+  def active_string_atom_count() -> Usize
+    count: Usize = 0
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].name != nil
+        count += 1
+      end
+      i += 1
+    end
+    count
+  end
+end

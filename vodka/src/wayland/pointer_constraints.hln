@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Wayland zwp_pointer_constraints_v1 (locked and confined pointer) and
+# zwp_relative_pointer_v1 (raw unaccelerated mouse deltas) wire protocol
+# encoders, event decoders, and state machine.
+
+import "wire_core"
+import "wire"
+import "protocol"
+import "display"
+
+const ptr_constraints_op_destroy: U16 = 0
+const ptr_constraints_op_lock_pointer: U16 = 1
+const ptr_constraints_op_confine_pointer: U16 = 2
+
+@[repr(U32)]
+enum ConstraintLifetime
+  oneshot = 1
+  persistent = 2
+end
+
+const locked_ptr_op_destroy: U16 = 0
+const locked_ptr_op_set_cursor_position_hint: U16 = 1
+const locked_ptr_op_set_region: U16 = 2
+
+const locked_ptr_ev_locked: U16 = 0
+const locked_ptr_ev_unlocked: U16 = 1
+
+const confined_ptr_op_destroy: U16 = 0
+const confined_ptr_op_set_region: U16 = 1
+
+const confined_ptr_ev_confined: U16 = 0
+const confined_ptr_ev_unconfined: U16 = 1
+
+const rel_ptr_mgr_op_destroy: U16 = 0
+const rel_ptr_mgr_op_get_relative_pointer: U16 = 1
+
+const rel_ptr_op_destroy: U16 = 0
+const rel_ptr_ev_relative_motion: U16 = 0
+
+@[repr(U8)]
+enum ConstraintMode
+  none = 0
+  locked = 1
+  confined = 2
+end
+
+struct RelativeMotionEvent
+  timestamp_us: U64
+  dx: F64
+  dy: F64
+  dx_unaccel: F64
+  dy_unaccel: F64
+end
+
+struct RawMouseDelta
+  dx: I32
+  dy: I32
+end
+
+@[nogc]
+def decode_relative_motion(payload: Ptr[U8]?, len: Usize, out_ev: Ptr[RelativeMotionEvent]) -> Bool
+  r = msg_reader_init(payload, len)
+  utime_hi: U32 = 0
+  utime_lo: U32 = 0
+  dx: I32 = 0
+  dy: I32 = 0
+  dx_u: I32 = 0
+  dy_u: I32 = 0
+  if !msg_reader_read_u32(&r, &utime_hi)
+    return false
+  end
+  if !msg_reader_read_u32(&r, &utime_lo)
+    return false
+  end
+  if !msg_reader_read_fixed(&r, &dx)
+    return false
+  end
+  if !msg_reader_read_fixed(&r, &dy)
+    return false
+  end
+  if !msg_reader_read_fixed(&r, &dx_u)
+    return false
+  end
+  if !msg_reader_read_fixed(&r, &dy_u)
+    return false
+  end
+  out_ev.* = RelativeMotionEvent.new(
+    (utime_hi.to_u64 << 32) | utime_lo.to_u64,
+    wl_fixed_to_f64(dx),
+    wl_fixed_to_f64(dy),
+    wl_fixed_to_f64(dx_u),
+    wl_fixed_to_f64(dy_u)
+  )
+  true
+end
+
+struct PointerConstraintState
+  constraints_mgr_id: U32
+  relative_mgr_id: U32
+  wl_pointer_id: U32
+
+  relative_pointer_id: U32
+  constraint_obj_id: U32
+  target_surface_id: U32
+  mode: ConstraintMode
+  active: Bool
+  has_confine_rect: Bool
+  confine_rect: WlRect
+
+  raw_accum_x: F64
+  raw_accum_y: F64
+  last_timestamp_us: U64
+end
+
+@[nogc]
+def pointer_constraints_init(constraints_mgr_id: U32, relative_mgr_id: U32, wl_pointer_id: U32) -> PointerConstraintState
+  pc = PointerConstraintState.zero()
+  pc.constraints_mgr_id = constraints_mgr_id
+  pc.relative_mgr_id = relative_mgr_id
+  pc.wl_pointer_id = wl_pointer_id
+  pc.mode = ConstraintMode.none
+  pc
+end
+
+@[nogc]
+def pc_encode_bind_relative_pointer(
+  pc: Ptr[PointerConstraintState],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder]
+) -> U32
+  if pc.relative_mgr_id == 0 or pc.wl_pointer_id == 0
+    return 0
+  end
+  if pc.relative_pointer_id != 0
+    return pc.relative_pointer_id
+  end
+  id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, pc.relative_mgr_id, rel_ptr_mgr_op_get_relative_pointer, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, id) or !msg_builder_put_u32(b, pc.wl_pointer_id) or !msg_builder_finish(b, start)
+    return 0
+  end
+  pc.relative_pointer_id = id
+  id
+end
+
+@[nogc]
+def pc_encode_release_constraint(pc: Ptr[PointerConstraintState], b: Ptr[MessageBuilder]) -> Bool
+  if pc.constraint_obj_id == 0
+    return true
+  end
+  op: U16 = 0
+  if pc.mode == ConstraintMode.locked
+    op = locked_ptr_op_destroy
+  elsif pc.mode == ConstraintMode.confined
+    op = confined_ptr_op_destroy
+  else
+    return true
+  end
+  start: Usize = 0
+  if !msg_builder_begin(b, pc.constraint_obj_id, op, &start) or !msg_builder_finish(b, start)
+    return false
+  end
+  pc.constraint_obj_id = 0
+  pc.target_surface_id = 0
+  pc.mode = ConstraintMode.none
+  pc.active = false
+  pc.has_confine_rect = false
+  pc.confine_rect = WlRect.zero()
+  true
+end
+
+@[nogc]
+def pc_encode_lock_pointer(
+  pc: Ptr[PointerConstraintState],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  surface_id: U32,
+  region_id: U32,
+  lifetime: ConstraintLifetime
+) -> U32
+  if pc.constraints_mgr_id == 0 or pc.wl_pointer_id == 0
+    return 0
+  end
+  if pc.constraint_obj_id != 0
+    if !pc_encode_release_constraint(pc, b)
+      return 0
+    end
+  end
+  lock_id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, pc.constraints_mgr_id, ptr_constraints_op_lock_pointer, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, lock_id) or !msg_builder_put_u32(b, surface_id) or !msg_builder_put_u32(b, pc.wl_pointer_id) or !msg_builder_put_u32(b, region_id) or !msg_builder_put_u32(b, lifetime.to_u32) or !msg_builder_finish(b, start)
+    return 0
+  end
+  pc.constraint_obj_id = lock_id
+  pc.target_surface_id = surface_id
+  pc.mode = ConstraintMode.locked
+  pc.active = false
+  pc.has_confine_rect = false
+  pc.confine_rect = WlRect.zero()
+  lock_id
+end
+
+@[nogc]
+def pc_encode_confine_pointer(
+  pc: Ptr[PointerConstraintState],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  surface_id: U32,
+  region_id: U32,
+  has_rect: Bool,
+  rect: WlRect,
+  lifetime: ConstraintLifetime
+) -> U32
+  if pc.constraints_mgr_id == 0 or pc.wl_pointer_id == 0
+    return 0
+  end
+  if pc.constraint_obj_id != 0
+    if !pc_encode_release_constraint(pc, b)
+      return 0
+    end
+  end
+  conf_id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, pc.constraints_mgr_id, ptr_constraints_op_confine_pointer, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, conf_id) or !msg_builder_put_u32(b, surface_id) or !msg_builder_put_u32(b, pc.wl_pointer_id) or !msg_builder_put_u32(b, region_id) or !msg_builder_put_u32(b, lifetime.to_u32) or !msg_builder_finish(b, start)
+    return 0
+  end
+  pc.constraint_obj_id = conf_id
+  pc.target_surface_id = surface_id
+  pc.mode = ConstraintMode.confined
+  pc.active = false
+  pc.has_confine_rect = has_rect
+  pc.confine_rect = rect
+  conf_id
+end
+
+@[nogc]
+def pc_encode_set_cursor_position_hint(pc: Ptr[PointerConstraintState], b: Ptr[MessageBuilder], x: F64, y: F64) -> Bool
+  if pc.mode != ConstraintMode.locked or pc.constraint_obj_id == 0
+    return false
+  end
+  start: Usize = 0
+  if !msg_builder_begin(b, pc.constraint_obj_id, locked_ptr_op_set_cursor_position_hint, &start)
+    return false
+  end
+  if !msg_builder_put_fixed(b, wl_f64_to_fixed(x)) or !msg_builder_put_fixed(b, wl_f64_to_fixed(y))
+    return false
+  end
+  msg_builder_finish(b, start)
+end
+
+@[nogc]
+def pc_on_constraint_event(pc: Ptr[PointerConstraintState], object_id: U32, opcode: U16) -> Bool
+  if object_id != pc.constraint_obj_id or object_id == 0
+    return false
+  end
+  if pc.mode == ConstraintMode.locked
+    if opcode == locked_ptr_ev_locked
+      pc.active = true
+      return true
+    elsif opcode == locked_ptr_ev_unlocked
+      pc.active = false
+      return true
+    end
+  elsif pc.mode == ConstraintMode.confined
+    if opcode == confined_ptr_ev_confined
+      pc.active = true
+      return true
+    elsif opcode == confined_ptr_ev_unconfined
+      pc.active = false
+      return true
+    end
+  end
+  false
+end
+
+@[nogc]
+def pc_consume_relative_motion(pc: Ptr[PointerConstraintState], ev: RelativeMotionEvent) -> RawMouseDelta
+  pc.last_timestamp_us = ev.timestamp_us
+  pc.raw_accum_x = pc.raw_accum_x + ev.dx_unaccel
+  pc.raw_accum_y = pc.raw_accum_y + ev.dy_unaccel
+  ix = pc.raw_accum_x.to_i32
+  iy = pc.raw_accum_y.to_i32
+  pc.raw_accum_x = pc.raw_accum_x - ix.to_f64
+  pc.raw_accum_y = pc.raw_accum_y - iy.to_f64
+  RawMouseDelta.new(ix, iy)
+end

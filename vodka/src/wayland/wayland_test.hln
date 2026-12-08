@@ -1,0 +1,1461 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka's standalone H Wayland subsystem:
+# wire, protocol, display, display_config, shm, window, input, clipboard,
+# pointer_constraints, xkb, cursor, surface_pool, vulkan, gui_bridge, unixlib.
+
+import "std/test" as t
+import "wire_core"
+import "wire"
+import "protocol"
+import "display"
+import "display_config_core"
+import "display_config"
+import "shm"
+import "window"
+import "input"
+import "clipboard"
+import "pointer_constraints"
+import "xkb_core"
+import "xkb"
+import "cursor"
+import "surface_pool"
+import "vk_vendor_quirks"
+import "vulkan"
+import "gui_bridge"
+import "unixlib"
+
+def approx_eq_f64(a: F64, b: F64, tol: F64) -> Bool
+  diff = a - b
+  if diff < 0.0
+    diff = 0.0 - diff
+  end
+  diff <= tol
+end
+
+# 1. wire.hln
+def test_wire_builder_and_reader_roundtrip() -> Void
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  start: Usize = 0
+  t.assert(msg_builder_begin(&b, 1, 1.to_u16, &start), "begin")
+  t.assert(msg_builder_put_u32(&b, 42), "put_u32")
+  t.assert(msg_builder_put_string(&b, "wp_fractional_scale_manager_v1"), "put_string")
+  t.assert(msg_builder_put_fixed(&b, wl_f64_to_fixed(1.5)), "put_fixed")
+  arr = StaticArray[U8, 5].zero()
+  arr[0] = 1
+  arr[1] = 2
+  arr[2] = 3
+  arr[3] = 4
+  arr[4] = 5
+  t.assert(msg_builder_put_array(&b, &arr[0], 5), "put_array")
+  t.assert(msg_builder_finish(&b, start), "finish")
+
+  buf_opt = b.buf
+  if buf_opt == nil
+    t.assert(false, "buf non-nil")
+    return
+  end
+  p: Ptr[U8] = buf_opt
+  hdr = wl_header_read(p, 0)
+  t.assert_eq(hdr.object_id, 1.to_u32, "display id")
+  t.assert_eq(wl_header_get_opcode(hdr), 1.to_u16, "opcode 1")
+  t.assert_eq(wl_header_get_size(hdr).to_usize, b.len, "size match")
+
+  r = msg_reader_init(&p[8], b.len - 8)
+  v_u32: U32 = 0
+  t.assert(msg_reader_read_u32(&r, &v_u32), "read_u32")
+  t.assert_eq(v_u32, 42.to_u32, "val 42")
+  s_span = msg_reader_read_string(&r)
+  t.assert(s_span.ok, "read_string ok")
+  t.assert(wl_bytes_eq_str(s_span.ptr, s_span.len, "wp_fractional_scale_manager_v1"), "string match")
+  v_fx: I32 = 0
+  t.assert(msg_reader_read_fixed(&r, &v_fx), "read_fixed")
+  t.assert(approx_eq_f64(wl_fixed_to_f64(v_fx), 1.5, 0.001), "fixed 1.5")
+  a_span = msg_reader_read_array(&r)
+  t.assert(a_span.ok, "read_array ok")
+  t.assert(wl_bytes_eq(a_span.ptr, a_span.len, &arr[0], 5), "array match")
+end
+
+# 2. protocol.hln (3 tests)
+def test_protocol_client_state_and_requests() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+
+  t.assert(client_state_record_global(&state, 1, "wl_compositor", 6), "rec compositor")
+  t.assert(client_state_record_global(&state, 2, "wp_fractional_scale_manager_v1", 1), "rec frac scale")
+  t.assert(client_state_record_global(&state, 3, "wp_viewporter", 1), "rec viewporter")
+  t.assert(client_state_record_global(&state, 4, "zxdg_output_manager_v1", 3), "rec xdg_output")
+
+  fs_opt = client_state_find_global(&state, "wp_fractional_scale_manager_v1")
+  if fs_opt == nil
+    t.assert(false, "find frac scale")
+    return
+  end
+  fs: Ptr[GlobalEntry] = fs_opt
+  t.assert_eq(fs.name, 2.to_u32, "fs name 2")
+  t.assert_eq(fs.version, 1.to_u32, "fs ver 1")
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+  reg_id = client_state_alloc_id(&state)
+  t.assert(encode_get_registry(&b, reg_id), "encode get_registry")
+  cb_id = client_state_alloc_id(&state)
+  t.assert(encode_sync(&b, cb_id), "encode sync")
+  t.assert_eq(b.len, 24.to_usize, "24 bytes total")
+
+  client_state_remove_global(&state, 2)
+  t.assert(client_state_find_global(&state, "wp_fractional_scale_manager_v1") == nil, "removed global")
+end
+
+def test_protocol_fractional_scale_viewporter_output_wire() -> Void
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  t.assert(encode_get_fractional_scale(&b, 10, 11, 20), "get_frac_scale")
+  t.assert(encode_get_viewport(&b, 12, 13, 20), "get_viewport")
+  t.assert(encode_surface_set_buffer_scale(&b, 20, 1), "set_buffer_scale")
+  t.assert(encode_viewport_set_source(&b, 13, wl_f64_to_fixed(0.0), wl_f64_to_fixed(0.0), wl_f64_to_fixed(3840.0), wl_f64_to_fixed(2160.0)), "set_source")
+  t.assert(encode_viewport_set_destination(&b, 13, 2560, 1440), "set_destination")
+  t.assert(encode_get_xdg_output(&b, 14, 15, 30), "get_xdg_output")
+
+  buf_opt = b.buf
+  if buf_opt == nil
+    t.assert(false, "b.buf non-nil")
+    return
+  end
+  p: Ptr[U8] = buf_opt
+  off: Usize = 0
+  h0 = wl_header_read(p, off)
+  t.assert_eq(h0.object_id, 10.to_u32, "h0 obj")
+  t.assert_eq(wl_header_get_opcode(h0), 1.to_u16, "h0 op")
+  off = off + wl_header_get_size(h0).to_usize
+
+  h1 = wl_header_read(p, off)
+  t.assert_eq(h1.object_id, 12.to_u32, "h1 obj")
+  t.assert_eq(wl_header_get_opcode(h1), 1.to_u16, "h1 op")
+  off = off + wl_header_get_size(h1).to_usize
+
+  h2 = wl_header_read(p, off)
+  t.assert_eq(h2.object_id, 20.to_u32, "h2 obj")
+  t.assert_eq(wl_header_get_opcode(h2), 8.to_u16, "h2 op")
+  r2 = msg_reader_init(&p[off + 8], wl_header_get_size(h2).to_usize - 8)
+  bs: I32 = 0
+  t.assert(msg_reader_read_i32(&r2, &bs), "read scale")
+  t.assert_eq(bs, 1, "scale 1")
+  off = off + wl_header_get_size(h2).to_usize
+
+  h3 = wl_header_read(p, off)
+  t.assert_eq(h3.object_id, 13.to_u32, "h3 obj")
+  t.assert_eq(wl_header_get_opcode(h3), 1.to_u16, "h3 op")
+  off = off + wl_header_get_size(h3).to_usize
+
+  h4 = wl_header_read(p, off)
+  t.assert_eq(h4.object_id, 13.to_u32, "h4 obj")
+  t.assert_eq(wl_header_get_opcode(h4), 2.to_u16, "h4 op")
+  r4 = msg_reader_init(&p[off + 8], wl_header_get_size(h4).to_usize - 8)
+  dw: I32 = 0
+  dh: I32 = 0
+  t.assert(msg_reader_read_i32(&r4, &dw), "read dw")
+  t.assert(msg_reader_read_i32(&r4, &dh), "read dh")
+  t.assert_eq(dw, 2560, "dw 2560")
+  t.assert_eq(dh, 1440, "dh 1440")
+  off = off + wl_header_get_size(h4).to_usize
+
+  h5 = wl_header_read(p, off)
+  t.assert_eq(h5.object_id, 14.to_u32, "h5 obj")
+  t.assert_eq(wl_header_get_opcode(h5), 1.to_u16, "h5 op")
+  off = off + wl_header_get_size(h5).to_usize
+  t.assert_eq(off, b.len, "consumed all bytes")
+
+  # Decode preferred_scale(180)
+  msg_builder_reset(&b)
+  t.assert(msg_builder_put_u32(&b, 180), "put 180")
+  ps: U32 = 0
+  t.assert(decode_preferred_scale(b.buf, b.len, &ps), "decode pref scale")
+  t.assert_eq(ps, 180.to_u32, "pref scale 180")
+
+  # Decode wl_output.mode
+  msg_builder_reset(&b)
+  t.assert(msg_builder_put_u32(&b, 0x3), "mode flags")
+  t.assert(msg_builder_put_i32(&b, 3840), "mode w")
+  t.assert(msg_builder_put_i32(&b, 2160), "mode h")
+  t.assert(msg_builder_put_i32(&b, 144000), "mode hz")
+  mode = OutputModeEvent.zero()
+  t.assert(decode_output_mode(b.buf, b.len, &mode), "decode mode")
+  t.assert(output_mode_is_current(mode), "is current")
+  t.assert_eq(mode.width, 3840, "mode width")
+  t.assert_eq(mode.height, 2160, "mode height")
+  t.assert_eq(mode.refresh_mhz, 144000, "mode refresh")
+
+  # Decode wl_output.geometry
+  msg_builder_reset(&b)
+  t.assert(msg_builder_put_i32(&b, 0), "gx")
+  t.assert(msg_builder_put_i32(&b, 0), "gy")
+  t.assert(msg_builder_put_i32(&b, 600), "pw")
+  t.assert(msg_builder_put_i32(&b, 340), "ph")
+  t.assert(msg_builder_put_i32(&b, 0), "subpixel")
+  t.assert(msg_builder_put_string(&b, "LG"), "make")
+  t.assert(msg_builder_put_string(&b, "UltraGear 4K"), "model")
+  t.assert(msg_builder_put_i32(&b, 0), "transform")
+  geom = OutputGeometryEvent.zero()
+  t.assert(decode_output_geometry(b.buf, b.len, &geom), "decode geom")
+  t.assert(wl_bytes_eq_str(geom.make_ptr, geom.make_len, "LG"), "make LG")
+  t.assert(wl_bytes_eq_str(geom.model_ptr, geom.model_len, "UltraGear 4K"), "model UltraGear 4K")
+  t.assert_eq(geom.transform, 0, "transform normal")
+
+  # Decode zxdg_output_v1.logical_position & logical_size
+  msg_builder_reset(&b)
+  t.assert(msg_builder_put_i32(&b, 2560), "px")
+  t.assert(msg_builder_put_i32(&b, 0), "py")
+  pos = XdgOutputPosition.zero()
+  t.assert(decode_xdg_output_position(b.buf, b.len, &pos), "decode pos")
+  t.assert_eq(pos.x, 2560, "pos x")
+  t.assert_eq(pos.y, 0, "pos y")
+
+  msg_builder_reset(&b)
+  t.assert(msg_builder_put_i32(&b, 2560), "sw")
+  t.assert(msg_builder_put_i32(&b, 1440), "sh")
+  sz = XdgOutputSize.zero()
+  t.assert(decode_xdg_output_size(b.buf, b.len, &sz), "decode sz")
+  t.assert_eq(sz.width, 2560, "sz w")
+  t.assert_eq(sz.height, 1440, "sz h")
+end
+
+def test_protocol_drm_syncobj_and_tearing_control_wire() -> Void
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  sync_mgr_id: U32 = 40
+  sync_surf_id: U32 = 41
+  timeline_id: U32 = 42
+  surface_id: U32 = 20
+  tear_mgr_id: U32 = 50
+  tear_ctrl_id: U32 = 51
+
+  t.assert(encode_linux_drm_syncobj_get_surface(&b, sync_mgr_id, sync_surf_id, surface_id), "get_surface")
+  t.assert(encode_linux_drm_syncobj_import_timeline(&b, sync_mgr_id, timeline_id, 17), "import_timeline")
+  t.assert(encode_linux_drm_syncobj_set_acquire_point(&b, sync_surf_id, timeline_id, 0x000000020000000A), "set_acquire")
+  t.assert(encode_linux_drm_syncobj_set_release_point(&b, sync_surf_id, timeline_id, 0x000000020000000B), "set_release")
+  t.assert(encode_linux_drm_syncobj_timeline_destroy(&b, timeline_id), "timeline_destroy")
+  t.assert(encode_linux_drm_syncobj_surface_destroy(&b, sync_surf_id), "surface_destroy")
+  t.assert(encode_linux_drm_syncobj_manager_destroy(&b, sync_mgr_id), "mgr_destroy")
+
+  t.assert(encode_get_tearing_control(&b, tear_mgr_id, tear_ctrl_id, surface_id), "get_tearing")
+  t.assert(encode_tearing_control_set_presentation_hint(&b, tear_ctrl_id, 1), "set_hint async")
+  t.assert(encode_tearing_control_destroy(&b, tear_ctrl_id), "tearing_destroy")
+  t.assert(encode_tearing_control_manager_destroy(&b, tear_mgr_id), "tearing_mgr_destroy")
+
+  t.assert_eq(b.fds_len, 1.to_usize, "1 scm fd")
+  fds_opt = b.fds
+  if fds_opt == nil
+    t.assert(false, "fds non-nil")
+    return
+  end
+  fds_p: Ptr[I32] = fds_opt
+  t.assert_eq(fds_p[0], 17, "fd 17")
+
+  buf_opt = b.buf
+  if buf_opt == nil
+    t.assert(false, "buf non-nil")
+    return
+  end
+  p: Ptr[U8] = buf_opt
+  off: Usize = 0
+
+  # 1. get_surface
+  h0 = wl_header_read(p, off)
+  t.assert_eq(h0.object_id, sync_mgr_id, "h0 obj")
+  t.assert_eq(wl_header_get_opcode(h0), 1.to_u16, "h0 op")
+  r0 = msg_reader_init(&p[off + 8], wl_header_get_size(h0).to_usize - 8)
+  v0: U32 = 0
+  v1: U32 = 0
+  t.assert(msg_reader_read_u32(&r0, &v0) and msg_reader_read_u32(&r0, &v1), "r0")
+  t.assert_eq(v0, sync_surf_id, "sync_surf_id")
+  t.assert_eq(v1, surface_id, "surface_id")
+  off = off + wl_header_get_size(h0).to_usize
+
+  # 2. import_timeline
+  h1 = wl_header_read(p, off)
+  t.assert_eq(h1.object_id, sync_mgr_id, "h1 obj")
+  t.assert_eq(wl_header_get_opcode(h1), 2.to_u16, "h1 op")
+  r1 = msg_reader_init(&p[off + 8], wl_header_get_size(h1).to_usize - 8)
+  t.assert(msg_reader_read_u32(&r1, &v0), "r1")
+  t.assert_eq(v0, timeline_id, "timeline_id")
+  off = off + wl_header_get_size(h1).to_usize
+
+  # 3. set_acquire_point
+  h2 = wl_header_read(p, off)
+  t.assert_eq(h2.object_id, sync_surf_id, "h2 obj")
+  t.assert_eq(wl_header_get_opcode(h2), 1.to_u16, "h2 op")
+  r2 = msg_reader_init(&p[off + 8], wl_header_get_size(h2).to_usize - 8)
+  v2: U32 = 0
+  t.assert(msg_reader_read_u32(&r2, &v0) and msg_reader_read_u32(&r2, &v1) and msg_reader_read_u32(&r2, &v2), "r2")
+  t.assert_eq(v0, timeline_id, "acq timeline")
+  t.assert_eq(v1, 2.to_u32, "acq hi")
+  t.assert_eq(v2, 0xA.to_u32, "acq lo")
+  off = off + wl_header_get_size(h2).to_usize
+
+  # 4. set_release_point
+  h3 = wl_header_read(p, off)
+  t.assert_eq(h3.object_id, sync_surf_id, "h3 obj")
+  t.assert_eq(wl_header_get_opcode(h3), 2.to_u16, "h3 op")
+  r3 = msg_reader_init(&p[off + 8], wl_header_get_size(h3).to_usize - 8)
+  t.assert(msg_reader_read_u32(&r3, &v0) and msg_reader_read_u32(&r3, &v1) and msg_reader_read_u32(&r3, &v2), "r3")
+  t.assert_eq(v0, timeline_id, "rel timeline")
+  t.assert_eq(v1, 2.to_u32, "rel hi")
+  t.assert_eq(v2, 0xB.to_u32, "rel lo")
+  off = off + wl_header_get_size(h3).to_usize
+
+  # 5..7 destroys
+  h4 = wl_header_read(p, off)
+  t.assert_eq(wl_header_get_opcode(h4), 0.to_u16, "h4 op")
+  off = off + wl_header_get_size(h4).to_usize
+  h5 = wl_header_read(p, off)
+  t.assert_eq(wl_header_get_opcode(h5), 0.to_u16, "h5 op")
+  off = off + wl_header_get_size(h5).to_usize
+  h6 = wl_header_read(p, off)
+  t.assert_eq(wl_header_get_opcode(h6), 0.to_u16, "h6 op")
+  off = off + wl_header_get_size(h6).to_usize
+
+  # 8. get_tearing_control
+  h7 = wl_header_read(p, off)
+  t.assert_eq(h7.object_id, tear_mgr_id, "h7 obj")
+  t.assert_eq(wl_header_get_opcode(h7), 1.to_u16, "h7 op")
+  r7 = msg_reader_init(&p[off + 8], wl_header_get_size(h7).to_usize - 8)
+  t.assert(msg_reader_read_u32(&r7, &v0) and msg_reader_read_u32(&r7, &v1), "r7")
+  t.assert_eq(v0, tear_ctrl_id, "tear_ctrl_id")
+  t.assert_eq(v1, surface_id, "tear surface_id")
+  off = off + wl_header_get_size(h7).to_usize
+
+  # 9. set_presentation_hint(async)
+  h8 = wl_header_read(p, off)
+  t.assert_eq(h8.object_id, tear_ctrl_id, "h8 obj")
+  t.assert_eq(wl_header_get_opcode(h8), 0.to_u16, "h8 op")
+  r8 = msg_reader_init(&p[off + 8], wl_header_get_size(h8).to_usize - 8)
+  t.assert(msg_reader_read_u32(&r8, &v0), "r8")
+  t.assert_eq(v0, 1.to_u32, "hint async")
+  off = off + wl_header_get_size(h8).to_usize
+
+  # 10..11 destroys
+  h9 = wl_header_read(p, off)
+  t.assert_eq(wl_header_get_opcode(h9), 1.to_u16, "h9 op")
+  off = off + wl_header_get_size(h9).to_usize
+  h10 = wl_header_read(p, off)
+  t.assert_eq(wl_header_get_opcode(h10), 0.to_u16, "h10 op")
+  off = off + wl_header_get_size(h10).to_usize
+  t.assert_eq(off, b.len, "consumed all")
+end
+
+# 3. display.hln (3 tests)
+def test_display_fractional_scale_and_dpi_math() -> Void
+  t.assert_eq(scale_120_to_dpi(120), 96.to_u32, "100% -> 96")
+  t.assert_eq(scale_120_to_dpi(150), 120.to_u32, "125% -> 120")
+  t.assert_eq(scale_120_to_dpi(180), 144.to_u32, "150% -> 144")
+  t.assert_eq(scale_120_to_dpi(210), 168.to_u32, "175% -> 168")
+  t.assert_eq(scale_120_to_dpi(240), 192.to_u32, "200% -> 192")
+
+  t.assert_eq(logical_to_physical(1920, 150), 2400, "1920 @ 125%")
+  t.assert_eq(physical_to_logical(2400, 150), 1920, "2400 @ 125%")
+  t.assert_eq(logical_size_to_physical_ceil(1280, 150), 1600.to_u32, "1280 @ 125%")
+  t.assert_eq(logical_size_to_physical_ceil(720, 150), 900.to_u32, "720 @ 125%")
+
+  t.assert_eq(logical_to_physical(2560, 180), 3840, "2560 @ 150%")
+  t.assert_eq(physical_to_logical(3840, 180), 2560, "3840 @ 150%")
+  t.assert_eq(logical_size_to_physical_ceil(2560, 180), 3840.to_u32, "2560 ceil @ 150%")
+  t.assert_eq(logical_size_to_physical_ceil(1440, 180), 2160.to_u32, "1440 ceil @ 150%")
+  t.assert_eq(logical_size_to_physical_ceil(101, 150), 127.to_u32, "101 ceil @ 125%")
+
+  out = output_state_init(1)
+  out.logical_w = 2560
+  out.logical_h = 1440
+  out.fractional_scale_120 = 180
+  t.assert_eq(output_dpi(&out), 144.to_u32, "out dpi 144")
+end
+
+def test_display_output_state_scale_derivation() -> Void
+  out_4k = output_state_init(1)
+  out_4k.wl_output_id = 10
+  out_4k.xdg_output_id = 20
+  output_apply_mode(&out_4k, OutputModeEvent.new(1, 3840, 2160, 144000))
+  output_apply_scale(&out_4k, 2)
+  output_apply_xdg_logical_position(&out_4k, XdgOutputPosition.new(0, 0))
+  output_apply_xdg_logical_size(&out_4k, XdgOutputSize.new(2560, 1440))
+  output_apply_name(&out_4k, "DP-1")
+  output_mark_done(&out_4k)
+
+  t.assert_eq(output_effective_scale_120(&out_4k), 180.to_u32, "4k scale 180")
+  t.assert_eq(output_dpi(&out_4k), 144.to_u32, "4k dpi 144")
+  t.assert(wl_bytes_eq_str(&out_4k.name[0], out_4k.name_len, "DP-1"), "name DP-1")
+
+  out_1080p = output_state_init(2)
+  out_1080p.wl_output_id = 11
+  out_1080p.xdg_output_id = 21
+  output_apply_mode(&out_1080p, OutputModeEvent.new(1, 1920, 1080, 60000))
+  output_apply_scale(&out_1080p, 1)
+  output_apply_xdg_logical_position(&out_1080p, XdgOutputPosition.new(2560, 0))
+  output_apply_xdg_logical_size(&out_1080p, XdgOutputSize.new(1920, 1080))
+  output_mark_done(&out_1080p)
+
+  t.assert_eq(output_effective_scale_120(&out_1080p), 120.to_u32, "1080p scale 120")
+  t.assert_eq(output_dpi(&out_1080p), 96.to_u32, "1080p dpi 96")
+
+  output_set_fractional_scale(&out_4k, 210)
+  t.assert_eq(output_effective_scale_120(&out_4k), 210.to_u32, "explicit 210")
+  t.assert_eq(output_dpi(&out_4k), 168.to_u32, "explicit dpi 168")
+
+  out_no_xdg = output_state_init(3)
+  output_apply_mode(&out_no_xdg, OutputModeEvent.new(1, 3840, 2160, 60000))
+  output_apply_scale(&out_no_xdg, 2)
+  t.assert_eq(output_effective_scale_120(&out_no_xdg), 240.to_u32, "fallback 240")
+  t.assert_eq(output_dpi(&out_no_xdg), 192.to_u32, "fallback dpi 192")
+end
+
+def test_display_virtual_desktop_bounding_box() -> Void
+  mons = StaticArray[OutputState, 2].zero()
+  mons[0] = output_state_init(1)
+  mons[0].logical_x = -1920
+  mons[0].logical_y = 0
+  mons[0].logical_w = 1920
+  mons[0].logical_h = 1080
+  mons[1] = output_state_init(2)
+  mons[1].logical_x = 0
+  mons[1].logical_y = 0
+  mons[1].logical_w = 2560
+  mons[1].logical_h = 1440
+
+  vd = compute_virtual_desktop(&mons[0], 2)
+  t.assert_eq(vd.x, -1920, "vd x")
+  t.assert_eq(vd.y, 0, "vd y")
+  t.assert_eq(vd.width, 4480, "vd w")
+  t.assert_eq(vd.height, 1440, "vd h")
+end
+
+# 4. display_config.hln (3 tests)
+def test_display_config_primary_anchor_and_coords() -> Void
+  outs = StaticArray[OutputState, 2].zero()
+  outs[0] = output_state_init(10)
+  outs[0].logical_x = 0
+  outs[0].logical_y = 180
+  outs[0].logical_w = 1920
+  outs[0].logical_h = 1080
+  outs[0].physical_w = 1920
+  outs[0].physical_h = 1080
+  outs[0].fractional_scale_120 = 120
+
+  outs[1] = output_state_init(20)
+  outs[1].logical_x = 1920
+  outs[1].logical_y = 0
+  outs[1].logical_w = 2560
+  outs[1].logical_h = 1440
+  outs[1].physical_w = 3840
+  outs[1].physical_h = 2160
+  outs[1].fractional_scale_120 = 180
+
+  refreshes = StaticArray[U32, 2].zero()
+  refreshes[0] = 60000
+  refreshes[1] = 144000
+
+  topo = monitor_topology_empty()
+  t.assert(monitor_topology_build_from_outputs(&outs[0], 2, &refreshes[0], 2, 1, &topo), "build topo")
+  defer monitor_topology_deinit(&topo)
+
+  t.assert(!topology_has_overlapping_physical_monitors(&topo), "no overlap")
+  t.assert_eq(topo.paths_len, 2.to_usize, "2 paths")
+  t.assert_eq(topo.modes_len, 4.to_usize, "4 modes")
+
+  dms_opt = topo.devmodes
+  lrs_opt = topo.logical_rects
+  paths_opt = topo.paths
+  modes_opt = topo.modes
+  if dms_opt == nil or lrs_opt == nil or paths_opt == nil or modes_opt == nil
+    t.assert(false, "topo arrays non-nil")
+    return
+  end
+  dms: Ptr[DevModeW] = dms_opt
+  lrs: Ptr[WlRect] = lrs_opt
+  paths: Ptr[DisplayConfigPathInfo] = paths_opt
+  modes: Ptr[DisplayConfigModeInfo] = modes_opt
+
+  t.assert(dms[1].is_primary, "primary 1")
+  t.assert_eq(dms[1].position.x, 0, "p1 x 0")
+  t.assert_eq(dms[1].position.y, 0, "p1 y 0")
+  t.assert_eq(dms[1].pels_width, 3840.to_u32, "p1 w")
+  t.assert_eq(dms[1].pels_height, 2160.to_u32, "p1 h")
+  t.assert_eq(dms[1].display_frequency, 144.to_u32, "p1 hz")
+  t.assert_eq(dms[1].dpi, 144.to_u32, "p1 dpi")
+
+  t.assert_eq(dms[0].position.x, -1920, "p0 x -1920")
+  t.assert_eq(dms[0].pels_width, 1920.to_u32, "p0 w")
+  t.assert_eq(dms[0].pels_height, 1080.to_u32, "p0 h")
+  t.assert_eq(dms[0].dpi, 96.to_u32, "p0 dpi")
+  t.assert_eq(lrs[0].x, -1920, "lr0 x")
+  t.assert_eq(lrs[0].y, 180, "lr0 y")
+
+  tgt_idx = paths[1].target_info.mode_info_idx.to_usize
+  t.assert_eq(modes[tgt_idx].target_mode.active_width, 3840.to_u32, "tgt w")
+  t.assert_eq(modes[tgt_idx].target_mode.active_height, 2160.to_u32, "tgt h")
+
+  phys = topology_logical_to_physical(&topo, 1000, 500)
+  t.assert_eq(phys.x, 1500, "phys x")
+  t.assert_eq(phys.y, 750, "phys y")
+  t.assert_eq(topology_monitor_at_physical_point(&topo, phys.x, phys.y), 1.to_i64, "at phys 1")
+  back = topology_physical_to_logical(&topo, phys.x, phys.y)
+  t.assert_eq(back.x, 1000, "back x")
+  t.assert_eq(back.y, 500, "back y")
+end
+
+def test_display_config_4k_and_1080p_side_by_side() -> Void
+  outs = StaticArray[OutputState, 2].zero()
+  outs[0] = output_state_init(1)
+  outs[0].logical_x = 0
+  outs[0].logical_y = 0
+  outs[0].logical_w = 2560
+  outs[0].logical_h = 1440
+  outs[0].physical_w = 3840
+  outs[0].physical_h = 2160
+  outs[0].integer_scale = 2
+  outs[0].refresh_mhz = 144000
+
+  outs[1] = output_state_init(2)
+  outs[1].logical_x = 2560
+  outs[1].logical_y = 0
+  outs[1].logical_w = 1920
+  outs[1].logical_h = 1080
+  outs[1].physical_w = 1920
+  outs[1].physical_h = 1080
+  outs[1].integer_scale = 1
+  outs[1].refresh_mhz = 60000
+
+  topo = monitor_topology_empty()
+  t.assert(monitor_topology_build_from_outputs(&outs[0], 2, nil, 0, 0, &topo), "build side by side")
+  defer monitor_topology_deinit(&topo)
+
+  scs_opt = topo.scales_120
+  dms_opt = topo.devmodes
+  prs_opt = topo.physical_rects
+  if scs_opt == nil or dms_opt == nil or prs_opt == nil
+    t.assert(false, "topo2 arrays non-nil")
+    return
+  end
+  scs: Ptr[U32] = scs_opt
+  dms: Ptr[DevModeW] = dms_opt
+  prs: Ptr[WlRect] = prs_opt
+
+  t.assert_eq(scs[0], 180.to_u32, "s0 180")
+  t.assert_eq(scs[1], 120.to_u32, "s1 120")
+  t.assert_eq(dms[0].dpi, 144.to_u32, "d0 144")
+  t.assert_eq(dms[1].dpi, 96.to_u32, "d1 96")
+
+  t.assert(!topology_has_overlapping_physical_monitors(&topo), "no overlap")
+  t.assert_eq(prs[0].x, 0, "pr0 x")
+  t.assert_eq(prs[0].width, 3840, "pr0 w")
+  t.assert_eq(prs[0].height, 2160, "pr0 h")
+  t.assert_eq(prs[1].x, 3840, "pr1 x")
+  t.assert_eq(prs[1].y, 0, "pr1 y")
+  t.assert_eq(prs[1].width, 1920, "pr1 w")
+  t.assert_eq(prs[1].height, 1080, "pr1 h")
+
+  phys_vd = topology_physical_virtual_desktop(&topo)
+  t.assert_eq(phys_vd.x, 0, "pvd x")
+  t.assert_eq(phys_vd.y, 0, "pvd y")
+  t.assert_eq(phys_vd.width, 5760, "pvd w")
+  t.assert_eq(phys_vd.height, 2160, "pvd h")
+
+  log_vd = topology_logical_virtual_desktop(&topo)
+  t.assert_eq(log_vd.width, 4480, "lvd w")
+  t.assert_eq(log_vd.height, 1440, "lvd h")
+
+  mi0 = MonitorInfo.zero()
+  t.assert(topology_monitor_info(&topo, 0, &mi0), "mi0")
+  t.assert(monitor_info_is_primary(mi0), "mi0 primary")
+  t.assert_eq(mi0.rc_monitor.right, 3840, "mi0 right")
+  t.assert_eq(mi0.rc_monitor.bottom, 2160, "mi0 bottom")
+  t.assert_eq(mi0.dpi_x, 144.to_u32, "mi0 dpi")
+
+  mi1 = MonitorInfo.zero()
+  t.assert(topology_monitor_info(&topo, 1, &mi1), "mi1")
+  t.assert(!monitor_info_is_primary(mi1), "mi1 not primary")
+  t.assert_eq(mi1.rc_monitor.left, 3840, "mi1 left")
+  t.assert_eq(mi1.rc_monitor.right, 5760, "mi1 right")
+  t.assert_eq(mi1.rc_monitor.bottom, 1080, "mi1 bottom")
+  t.assert_eq(mi1.dpi_x, 96.to_u32, "mi1 dpi")
+
+  t.assert_eq(topology_monitor_at_logical_point(&topo, 2559, 1439), 0.to_i64, "log hit 0")
+  t.assert_eq(topology_monitor_at_logical_point(&topo, 2560, 0), 1.to_i64, "log hit 1")
+
+  edge_4k = topology_logical_to_physical(&topo, 2559, 1439)
+  t.assert_eq(edge_4k.x, 3839, "edge x")
+  t.assert_eq(edge_4k.y, 2159, "edge y")
+  t.assert_eq(topology_monitor_at_physical_point(&topo, edge_4k.x, edge_4k.y), 0.to_i64, "edge phys 0")
+
+  start_1080 = topology_logical_to_physical(&topo, 2560, 0)
+  t.assert_eq(start_1080.x, 3840, "start1080 x")
+  t.assert_eq(start_1080.y, 0, "start1080 y")
+  t.assert_eq(topology_monitor_at_physical_point(&topo, start_1080.x, start_1080.y), 1.to_i64, "start1080 phys 1")
+
+  mid_1080 = topology_logical_to_physical(&topo, 3520, 540)
+  t.assert_eq(mid_1080.x, 4800, "mid x")
+  t.assert_eq(mid_1080.y, 540, "mid y")
+  back_1080 = topology_physical_to_logical(&topo, 4800, 540)
+  t.assert_eq(back_1080.x, 3520, "back1080 x")
+  t.assert_eq(back_1080.y, 540, "back1080 y")
+end
+
+def test_display_config_vertical_and_mixed_scales() -> Void
+  vert = StaticArray[OutputState, 2].zero()
+  vert[0] = output_state_init(1)
+  vert[0].logical_w = 2560
+  vert[0].logical_h = 1440
+  vert[0].physical_w = 3840
+  vert[0].physical_h = 2160
+  vert[0].fractional_scale_120 = 180
+
+  vert[1] = output_state_init(2)
+  vert[1].logical_x = 320
+  vert[1].logical_y = 1440
+  vert[1].logical_w = 1920
+  vert[1].logical_h = 1080
+  vert[1].physical_w = 1920
+  vert[1].physical_h = 1080
+  vert[1].fractional_scale_120 = 120
+
+  vtopo = monitor_topology_empty()
+  t.assert(monitor_topology_build_from_outputs(&vert[0], 2, nil, 0, 0, &vtopo), "build vert")
+  defer monitor_topology_deinit(&vtopo)
+  vprs_opt = vtopo.physical_rects
+  if vprs_opt == nil
+    t.assert(false, "vprs non-nil")
+    return
+  end
+  vprs: Ptr[WlRect] = vprs_opt
+  t.assert(!topology_has_overlapping_physical_monitors(&vtopo), "vert no overlap")
+  t.assert_eq(vprs[1].y, 2160, "v1 y")
+  t.assert_eq(vprs[1].x, 960, "v1 x centered")
+  t.assert_eq(topology_physical_virtual_desktop(&vtopo).height, 3240, "v height")
+
+  mixed = StaticArray[OutputState, 4].zero()
+  mixed[0] = output_state_init(1)
+  mixed[0].logical_x = 0
+  mixed[0].logical_w = 3072
+  mixed[0].logical_h = 1728
+  mixed[0].physical_w = 3840
+  mixed[0].physical_h = 2160
+  mixed[0].fractional_scale_120 = 150
+
+  mixed[1] = output_state_init(2)
+  mixed[1].logical_x = 3072
+  mixed[1].logical_w = 2560
+  mixed[1].logical_h = 1440
+  mixed[1].physical_w = 3840
+  mixed[1].physical_h = 2160
+  mixed[1].fractional_scale_120 = 180
+
+  mixed[2] = output_state_init(3)
+  mixed[2].logical_x = 5632
+  mixed[2].logical_w = 2194
+  mixed[2].logical_h = 1234
+  mixed[2].physical_w = 3840
+  mixed[2].physical_h = 2160
+  mixed[2].fractional_scale_120 = 210
+
+  mixed[3] = output_state_init(4)
+  mixed[3].logical_x = 7826
+  mixed[3].logical_w = 1920
+  mixed[3].logical_h = 1080
+  mixed[3].physical_w = 3840
+  mixed[3].physical_h = 2160
+  mixed[3].fractional_scale_120 = 240
+
+  mtopo = monitor_topology_empty()
+  t.assert(monitor_topology_build_from_outputs(&mixed[0], 4, nil, 0, 0, &mtopo), "build mixed")
+  defer monitor_topology_deinit(&mtopo)
+  mdms_opt = mtopo.devmodes
+  mprs_opt = mtopo.physical_rects
+  if mdms_opt == nil or mprs_opt == nil
+    t.assert(false, "mtopo arrays non-nil")
+    return
+  end
+  mdms: Ptr[DevModeW] = mdms_opt
+  mprs: Ptr[WlRect] = mprs_opt
+  t.assert(!topology_has_overlapping_physical_monitors(&mtopo), "mixed no overlap")
+  t.assert_eq(mdms[0].dpi, 120.to_u32, "m0 dpi")
+  t.assert_eq(mdms[1].dpi, 144.to_u32, "m1 dpi")
+  t.assert_eq(mdms[2].dpi, 168.to_u32, "m2 dpi")
+  t.assert_eq(mdms[3].dpi, 192.to_u32, "m3 dpi")
+  t.assert_eq(mprs[0].x, 0, "m0 x")
+  t.assert_eq(mprs[1].x, 3840, "m1 x")
+  t.assert_eq(mprs[2].x, 7680, "m2 x")
+  t.assert_eq(mprs[3].x, 11520, "m3 x")
+  t.assert_eq(topology_physical_virtual_desktop(&mtopo).width, 15360, "m width")
+end
+
+# 5. shm.hln
+def test_shm_buffer_memfd_and_pixels() -> Void
+  buf = shm_buffer_empty()
+  t.assert(shm_buffer_create(64, 32, &buf), "shm create")
+  defer shm_buffer_deinit(&buf)
+
+  t.assert_eq(buf.stride, 256.to_u32, "stride 256")
+  t.assert_eq(buf.byte_len, (64 * 32 * 4).to_usize, "byte_len")
+  shm_buffer_fill_argb(&buf, 0xFF38BDF8)
+  px_opt = buf.pixels
+  if px_opt == nil
+    t.assert(false, "pixels non-nil")
+    return
+  end
+  p: Ptr[U8] = px_opt
+  first_px = wl_read_u32_le(p, 0)
+  t.assert_eq(first_px, 0xFF38BDF8.to_u32, "first pixel argb")
+end
+
+# 6. window.hln (2 tests)
+def test_window_table_and_toplevel_encoding() -> Void
+  tbl = window_table_init()
+  defer window_table_deinit(&tbl)
+
+  state = client_state_init()
+  defer client_state_deinit(&state)
+  state.compositor_id = client_state_alloc_id(&state)
+  state.xdg_wm_base_id = client_state_alloc_id(&state)
+  state.fractional_scale_mgr_id = client_state_alloc_id(&state)
+  state.viewporter_id = client_state_alloc_id(&state)
+
+  win_opt = window_table_get_or_create(&tbl, 0x10040, WlRect.new(0, 0, 1280, 720))
+  if win_opt == nil
+    t.assert(false, "get_or_create")
+    return
+  end
+  win: Ptr[WindowSurface] = win_opt
+  win.scale_120 = 180
+  t.assert_eq(window_surface_physical_width(win), 1920.to_u32, "pw 1920")
+  t.assert_eq(window_surface_physical_height(win), 1080.to_u32, "ph 1080")
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+  t.assert(window_surface_encode_create_toplevel(win, &state, &b, "Vodka Test Window", "vodka.app"), "create toplevel")
+  t.assert(win.role == SurfaceRole.toplevel, "role toplevel")
+  t.assert(win.wl_surface_id != 0, "wl_surface_id")
+  t.assert(win.wp_fractional_scale_id != 0, "frac_scale_id")
+  t.assert(win.wp_viewport_id != 0, "viewport_id")
+  t.assert(!win.use_integer_scale_fallback, "no int fallback")
+  by_surf = window_table_find_by_surface_id(&tbl, win.wl_surface_id)
+  t.assert(by_surf != nil, "find by surf non-nil")
+  if by_surf != nil
+    t.assert_eq(by_surf.hwnd, win.hwnd, "find by surf match")
+  end
+  by_scale = window_table_find_by_fractional_scale_id(&tbl, win.wp_fractional_scale_id)
+  t.assert(by_scale != nil, "find by scale non-nil")
+  if by_scale != nil
+    t.assert_eq(by_scale.hwnd, win.hwnd, "find by scale match")
+  end
+  t.assert(b.len >= 64, "encoded len >= 64")
+
+  msg_builder_reset(&b)
+  t.assert(window_surface_encode_ack_and_viewport(win, &b, 77), "ack & vp")
+  t.assert(win.configured, "configured")
+  t.assert_eq(win.pending_configure_serial, 77.to_u32, "serial 77")
+  t.assert_eq(win.last_buffer_scale, 1, "last_buffer_scale 1")
+
+  buf_opt = b.buf
+  if buf_opt == nil
+    t.assert(false, "b.buf non-nil")
+    return
+  end
+  p: Ptr[U8] = buf_opt
+  off: Usize = 0
+  h_ack = wl_header_read(p, off)
+  t.assert_eq(h_ack.object_id, win.xdg_surface_id, "ack obj")
+  t.assert_eq(wl_header_get_opcode(h_ack), 4.to_u16, "ack op")
+  off = off + wl_header_get_size(h_ack).to_usize
+
+  h_sc = wl_header_read(p, off)
+  t.assert_eq(h_sc.object_id, win.wl_surface_id, "sc obj")
+  t.assert_eq(wl_header_get_opcode(h_sc), 8.to_u16, "sc op")
+  rsc = msg_reader_init(&p[off + 8], wl_header_get_size(h_sc).to_usize - 8)
+  s_val: I32 = 0
+  t.assert(msg_reader_read_i32(&rsc, &s_val), "read sc")
+  t.assert_eq(s_val, 1, "sc 1")
+  off = off + wl_header_get_size(h_sc).to_usize
+
+  h_vp = wl_header_read(p, off)
+  t.assert_eq(h_vp.object_id, win.wp_viewport_id, "vp obj")
+  t.assert_eq(wl_header_get_opcode(h_vp), 2.to_u16, "vp op")
+  rvp = msg_reader_init(&p[off + 8], wl_header_get_size(h_vp).to_usize - 8)
+  vw: I32 = 0
+  vh: I32 = 0
+  t.assert(msg_reader_read_i32(&rvp, &vw) and msg_reader_read_i32(&rvp, &vh), "read vp")
+  t.assert_eq(vw, 1280, "vp w 1280")
+  t.assert_eq(vh, 720, "vp h 720")
+  off = off + wl_header_get_size(h_vp).to_usize
+  t.assert_eq(off, b.len, "consumed all")
+
+  t.assert(window_table_destroy(&tbl, 0x10040), "destroy hwnd")
+  t.assert_eq(window_table_count(&tbl), 0.to_usize, "count 0")
+end
+
+def test_window_drag_between_4k_and_1080p_dpi_changed() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+  state.compositor_id = client_state_alloc_id(&state)
+  state.xdg_wm_base_id = client_state_alloc_id(&state)
+  state.fractional_scale_mgr_id = client_state_alloc_id(&state)
+  state.viewporter_id = client_state_alloc_id(&state)
+
+  outs = StaticArray[OutputState, 2].zero()
+  outs[0] = output_state_init(1)
+  outs[0].wl_output_id = 100
+  outs[0].logical_w = 2560
+  outs[0].logical_h = 1440
+  outs[0].physical_w = 3840
+  outs[0].physical_h = 2160
+  outs[0].fractional_scale_120 = 180
+
+  outs[1] = output_state_init(2)
+  outs[1].wl_output_id = 101
+  outs[1].logical_x = 2560
+  outs[1].logical_w = 1920
+  outs[1].logical_h = 1080
+  outs[1].physical_w = 1920
+  outs[1].physical_h = 1080
+  outs[1].fractional_scale_120 = 120
+
+  win = window_surface_init(0x20080, WlRect.new(0, 0, 2560, 1440))
+  defer window_surface_deinit(&win)
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+  t.assert(window_surface_encode_create_toplevel(&win, &state, &b, "4K Game", "vodka.game"), "create 4k")
+
+  _ = window_surface_on_output_enter(&win, 100, &outs[0], 2, nil)
+  t.assert(!window_surface_on_preferred_scale(&win, 180, nil), "already 180")
+  t.assert_eq(win.scale_120, 180.to_u32, "scale 180")
+  t.assert_eq(win.dpi, 144.to_u32, "dpi 144")
+  t.assert_eq(window_surface_physical_width(&win), 3840.to_u32, "pw 3840")
+  t.assert_eq(window_surface_physical_height(&win), 2160.to_u32, "ph 2160")
+
+  init_ev = DpiChangedEvent.zero()
+  t.assert(window_surface_take_pending_dpi_change(&win, &init_ev), "take init dpi")
+  t.assert_eq(init_ev.old_dpi, 96.to_u32, "old 96")
+  t.assert_eq(init_ev.new_dpi, 144.to_u32, "new 144")
+  t.assert_eq(dpi_changed_wparam(init_ev), ((144 << 16) | 144).to_usize, "wparam 144")
+
+  _ = window_surface_on_output_enter(&win, 101, &outs[0], 2, nil)
+  _ = window_surface_on_output_leave(&win, 100, &outs[0], 2, nil)
+  down_ev = DpiChangedEvent.zero()
+  t.assert(window_surface_on_preferred_scale(&win, 120, &down_ev), "scale down 120")
+  t.assert_eq(down_ev.old_dpi, 144.to_u32, "down old 144")
+  t.assert_eq(down_ev.new_dpi, 96.to_u32, "down new 96")
+  t.assert_eq(down_ev.old_scale_120, 180.to_u32, "down old 180")
+  t.assert_eq(down_ev.new_scale_120, 120.to_u32, "down new 120")
+  t.assert_eq(down_ev.physical_width, 2560.to_u32, "down pw 2560")
+  t.assert_eq(down_ev.physical_height, 1440.to_u32, "down ph 1440")
+  t.assert_eq(down_ev.suggested_rect.width, 2560, "sugg w")
+  t.assert_eq(down_ev.suggested_rect.height, 1440, "sugg h")
+  t.assert_eq(dpi_changed_wparam(down_ev), ((96 << 16) | 96).to_usize, "wparam 96")
+  t.assert(win.needs_viewport_update, "needs vp update")
+
+  msg_builder_reset(&b)
+  t.assert(window_surface_encode_apply_scale_and_viewport(&win, &b), "apply vp")
+  t.assert_eq(win.last_buffer_scale, 1, "buf scale 1")
+  t.assert(!win.needs_viewport_update, "vp clean")
+
+  # Fallback path without wp_viewporter
+  state_no_vp = client_state_init()
+  defer client_state_deinit(&state_no_vp)
+  state_no_vp.compositor_id = client_state_alloc_id(&state_no_vp)
+  state_no_vp.xdg_wm_base_id = client_state_alloc_id(&state_no_vp)
+
+  fb_win = window_surface_init(0x20081, WlRect.new(0, 0, 1280, 720))
+  defer window_surface_deinit(&fb_win)
+  msg_builder_reset(&b)
+  t.assert(window_surface_encode_create_toplevel(&fb_win, &state_no_vp, &b, "Fallback", "vodka.fb"), "create fb")
+  t.assert(fb_win.use_integer_scale_fallback, "use int fallback")
+  t.assert_eq(fb_win.wp_viewport_id, 0.to_u32, "no vp id")
+
+  fb_ev = DpiChangedEvent.zero()
+  t.assert(window_surface_on_output_enter(&fb_win, 100, &outs[0], 2, &fb_ev), "fb enter 100")
+  t.assert_eq(fb_ev.new_scale_120, 180.to_u32, "fb scale 180")
+  t.assert_eq(window_surface_integer_buffer_scale(&fb_win), 2.to_u32, "fb int scale 2")
+  t.assert_eq(window_surface_physical_width(&fb_win), 2560.to_u32, "fb pw 2560")
+  t.assert_eq(window_surface_physical_height(&fb_win), 1440.to_u32, "fb ph 1440")
+
+  msg_builder_reset(&b)
+  t.assert(window_surface_encode_apply_scale_and_viewport(&fb_win, &b), "fb apply")
+  t.assert_eq(fb_win.last_buffer_scale, 2, "fb buf scale 2")
+  p_fb_opt = b.buf
+  if p_fb_opt == nil
+    t.assert(false, "p_fb non-nil")
+    return
+  end
+  p_fb: Ptr[U8] = p_fb_opt
+  h_fb = wl_header_read(p_fb, 0)
+  t.assert_eq(wl_header_get_opcode(h_fb), 8.to_u16, "fb set_buffer_scale op")
+  r_fb = msg_reader_init(&p_fb[8], wl_header_get_size(h_fb).to_usize - 8)
+  fb_sc: I32 = 0
+  t.assert(msg_reader_read_i32(&r_fb, &fb_sc), "read fb sc")
+  t.assert_eq(fb_sc, 2, "fb sc 2")
+
+  _ = window_surface_on_output_enter(&fb_win, 101, &outs[0], 2, nil)
+  lv_ev = DpiChangedEvent.zero()
+  t.assert(window_surface_on_output_leave(&fb_win, 100, &outs[0], 2, &lv_ev), "fb leave 100")
+  t.assert_eq(lv_ev.new_scale_120, 120.to_u32, "fb drop to 120")
+  t.assert_eq(window_surface_integer_buffer_scale(&fb_win), 1.to_u32, "fb int scale 1")
+end
+
+# 7. input.hln (2 tests)
+def test_input_button_evdev_relative_and_wheel() -> Void
+  left_down = translate_pointer_button(0x110, true)
+  t.assert(left_down.valid, "left valid")
+  t.assert_eq(left_down.flags, 0x0002.to_u32, "leftdown")
+  x1_up = translate_pointer_button(0x113, false)
+  t.assert(x1_up.valid, "x1 valid")
+  t.assert_eq(x1_up.flags, 0x0100.to_u32, "xup")
+  t.assert_eq(x1_up.data, 0x0001.to_u32, "xbutton1")
+
+  t.assert_eq(input_evdev_to_virtual_key(17), 87.to_u16, "W")
+  t.assert_eq(input_evdev_to_virtual_key(30), 65.to_u16, "A")
+  t.assert_eq(input_evdev_to_virtual_key(31), 83.to_u16, "S")
+  t.assert_eq(input_evdev_to_virtual_key(32), 68.to_u16, "D")
+  t.assert_eq(input_evdev_to_virtual_key(57), 0x20.to_u16, "SPACE")
+  t.assert_eq(input_evdev_to_virtual_key(59), 0x70.to_u16, "F1")
+  t.assert_eq(input_evdev_to_virtual_key(88), 0x7B.to_u16, "F12")
+
+  ptr = pointer_state_init()
+  d1 = pointer_accumulate_relative(&ptr, 0.6, -0.4)
+  t.assert_eq(d1.ix, 0, "d1 ix 0")
+  d2 = pointer_accumulate_relative(&ptr, 0.7, -0.8)
+  t.assert_eq(d2.ix, 1, "d2 ix 1")
+  t.assert_eq(d2.iy, -1, "d2 iy -1")
+
+  t.assert_eq(wayland_axis_to_wheel_delta(wl_f64_to_fixed(-10.0)), 120, "wheel +120")
+  t.assert_eq(wayland_axis_to_wheel_delta(wl_f64_to_fixed(10.0)), -120, "wheel -120")
+end
+
+def test_input_fractional_scale_pointer_and_touch() -> Void
+  t.assert_eq(fixed_logical_to_physical_px(wl_f64_to_fixed(1000.0), 180), 1500, "1000@150%")
+  t.assert_eq(fixed_logical_to_physical_px(wl_f64_to_fixed(500.0), 180), 750, "500@150%")
+  t.assert_eq(fixed_logical_to_physical_px(171, 180), 1, "subpixel 171@150%")
+  t.assert_eq(fixed_logical_to_physical_px(wl_f64_to_fixed(2560.0), 180), 3840, "2560@150%")
+  t.assert_eq(fixed_logical_to_physical_px(wl_f64_to_fixed(1440.0), 180), 2160, "1440@150%")
+  t.assert_eq(fixed_logical_to_physical_px(wl_f64_to_fixed(1920.0), 120), 1920, "1920@100%")
+  t.assert_eq(fixed_logical_to_physical_px(wl_f64_to_fixed(1080.0), 120), 1080, "1080@100%")
+
+  win_pm = window_surface_init(0x101, WlRect.zero())
+  win_pm.dpi_awareness = DpiAwareness.per_monitor_v2
+  win_pm.scale_120 = 180
+  ptr = pointer_state_init()
+  pointer_update_motion_for_window(&ptr, wl_f64_to_fixed(800.0), wl_f64_to_fixed(600.0), &win_pm, 180)
+  t.assert_eq(ptr.phys_x, 1200, "pm phys_x")
+  t.assert_eq(ptr.phys_y, 900, "pm phys_y")
+  t.assert_eq(ptr.client_x, 1200, "pm client_x")
+  t.assert_eq(ptr.client_y, 900, "pm client_y")
+
+  win_pm.scale_120 = 120
+  pointer_update_motion_for_window(&ptr, wl_f64_to_fixed(800.0), wl_f64_to_fixed(600.0), &win_pm, 180)
+  t.assert_eq(ptr.phys_x, 800, "pm100 phys_x")
+  t.assert_eq(ptr.phys_y, 600, "pm100 phys_y")
+  t.assert_eq(ptr.client_x, 800, "pm100 client_x")
+  t.assert_eq(ptr.client_y, 600, "pm100 client_y")
+
+  win_un = window_surface_init(0x102, WlRect.zero())
+  win_un.dpi_awareness = DpiAwareness.unaware
+  win_un.scale_120 = 180
+  pointer_update_motion_for_window(&ptr, wl_f64_to_fixed(800.0), wl_f64_to_fixed(600.0), &win_un, 180)
+  t.assert_eq(ptr.phys_x, 1200, "un phys_x")
+  t.assert_eq(ptr.phys_y, 900, "un phys_y")
+  t.assert_eq(ptr.client_x, 800, "un client_x")
+  t.assert_eq(ptr.client_y, 600, "un client_y")
+
+  screen_pt = map_surface_pointer_to_screen(wl_f64_to_fixed(500.0), wl_f64_to_fixed(300.0), 3840, 0, 120)
+  t.assert_eq(screen_pt.x_px, 4340, "screen x")
+  t.assert_eq(screen_pt.y_px, 300, "screen y")
+
+  phys_clip = WlRect.new(150, 300, 1920, 1080)
+  log_clip = physical_rect_to_logical_surface(phys_clip, 180)
+  t.assert_eq(log_clip.x, 100, "clip lx")
+  t.assert_eq(log_clip.y, 200, "clip ly")
+  t.assert_eq(log_clip.width, 1280, "clip lw")
+  t.assert_eq(log_clip.height, 720, "clip lh")
+  back_clip = logical_rect_to_physical_surface(log_clip, 180)
+  t.assert_eq(back_clip.x, phys_clip.x, "clip bx")
+  t.assert_eq(back_clip.y, phys_clip.y, "clip by")
+  t.assert_eq(back_clip.width, phys_clip.width, "clip bw")
+  t.assert_eq(back_clip.height, phys_clip.height, "clip bh")
+
+  touch = touch_state_init()
+  t0 = TouchPoint.zero()
+  t.assert(touch_on_down(&touch, 1, 0x101, wl_f64_to_fixed(640.0), wl_f64_to_fixed(360.0), 180, DpiAwareness.per_monitor_v2, 180, &t0), "touch down")
+  t.assert_eq(t0.phys_x, 960, "t0 px")
+  t.assert_eq(t0.phys_y, 540, "t0 py")
+  t1 = TouchPoint.zero()
+  t.assert(touch_on_motion(&touch, 1, wl_f64_to_fixed(1280.0), wl_f64_to_fixed(720.0), 180, DpiAwareness.per_monitor_v2, 180, &t1), "touch motion")
+  t.assert_eq(t1.client_x, 1920, "t1 cx")
+  t.assert_eq(t1.client_y, 1080, "t1 cy")
+  t.assert(touch_on_up(&touch, 1), "touch up")
+end
+
+# 8. clipboard.hln
+def test_clipboard_mime_cf_selection_dnd_and_wire() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+  clip = clipboard_init()
+  defer clipboard_deinit(&clip)
+
+  clip.data_device_mgr_id = client_state_alloc_id(&state)
+  seat_id = client_state_alloc_id(&state)
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+  dev_id = clipboard_encode_get_data_device(&clip, &state, &b, seat_id)
+  t.assert(dev_id != 0, "dev_id")
+
+  t.assert_eq(mime_to_win32_format("text/plain;charset=utf-8"), 13.to_u32, "CF_UNICODETEXT")
+  t.assert_eq(mime_to_win32_format("text/plain"), 1.to_u32, "CF_TEXT")
+  t.assert_eq(mime_to_win32_format("text/uri-list"), 15.to_u32, "CF_HDROP")
+  t.assert_eq(mime_to_win32_format("image/bmp"), 8.to_u32, "CF_DIB")
+  t.assert_eq(win32_format_to_mime(15), "text/uri-list", "HDROP -> uri-list")
+
+  offer_id: U32 = 0xFF000001
+  t.assert(clipboard_record_offer_mime(&clip, offer_id, "text/plain;charset=utf-8"), "rec utf8")
+  t.assert(clipboard_record_offer_mime(&clip, offer_id, "image/bmp"), "rec bmp")
+  clipboard_set_selection_offer(&clip, offer_id)
+
+  sel_opt = clipboard_current_selection_offer(&clip)
+  if sel_opt == nil
+    t.assert(false, "sel offer")
+    return
+  end
+  sel: Ptr[DataOffer] = sel_opt
+  t.assert(data_offer_has_win32_format(sel, 13), "has unicode")
+  t.assert(data_offer_has_win32_format(sel, 8), "has dib")
+  t.assert(!data_offer_has_win32_format(sel, 15), "no hdrop")
+
+  msg_builder_reset(&b)
+  cfs = StaticArray[U32, 2].zero()
+  cfs[0] = 13
+  cfs[1] = 1
+  src_id = clipboard_encode_publish_selection(&clip, &state, &b, &cfs[0], 2, 99)
+  t.assert(src_id != 0, "src_id")
+  t.assert(b.len >= 48, "publish len >= 48")
+
+  msg_builder_reset(&b)
+  t.assert(clipboard_encode_offer_receive(&b, offer_id, "text/plain;charset=utf-8", 42), "offer receive")
+  t.assert_eq(b.fds_len, 1.to_usize, "1 fd")
+  fds_opt = b.fds
+  if fds_opt == nil
+    t.assert(false, "clip fds non-nil")
+    return
+  end
+  fds_p: Ptr[I32] = fds_opt
+  t.assert_eq(fds_p[0], 42, "fd 42")
+
+  dnd_offer: U32 = 0xFF000002
+  t.assert(clipboard_record_offer_mime(&clip, dnd_offer, "text/uri-list"), "dnd uri")
+  clipboard_on_dnd_enter(&clip, 7, 10, wl_f64_to_fixed(100.5), wl_f64_to_fixed(200.25), dnd_offer)
+  t.assert(clip.dnd.active, "dnd active")
+  t.assert(approx_eq_f64(clip.dnd.x, 100.5, 0.01), "dnd x")
+  clipboard_on_dnd_motion(&clip, wl_f64_to_fixed(150.0), wl_f64_to_fixed(250.0))
+  clipboard_on_dnd_drop(&clip)
+  t.assert(clip.dnd.dropped, "dnd dropped")
+  clipboard_on_dnd_leave(&clip)
+  t.assert(!clip.dnd.active, "dnd left")
+end
+
+# 9. pointer_constraints.hln
+def test_pointer_constraints_lock_confine_and_relative() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+
+  pc = pointer_constraints_init(
+    client_state_alloc_id(&state),
+    client_state_alloc_id(&state),
+    client_state_alloc_id(&state)
+  )
+  surf_id = client_state_alloc_id(&state)
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  rel_id = pc_encode_bind_relative_pointer(&pc, &state, &b)
+  t.assert(rel_id != 0, "rel_id")
+
+  lock_id = pc_encode_lock_pointer(&pc, &state, &b, surf_id, 0, ConstraintLifetime.persistent)
+  t.assert(pc.mode == ConstraintMode.locked, "mode locked")
+  t.assert(!pc.active, "not yet active")
+  t.assert(pc_on_constraint_event(&pc, lock_id, 0.to_u16), "locked ev")
+  t.assert(pc.active, "now active")
+
+  t.assert(pc_encode_set_cursor_position_hint(&pc, &b, 640.0, 360.0), "pos hint")
+
+  conf_id = pc_encode_confine_pointer(&pc, &state, &b, surf_id, 0, true, WlRect.new(0, 0, 1280, 720), ConstraintLifetime.oneshot)
+  t.assert(pc.mode == ConstraintMode.confined, "mode confined")
+  t.assert(pc_on_constraint_event(&pc, conf_id, 0.to_u16), "confined ev")
+  t.assert(pc.active, "confined active")
+
+  ev_b = msg_builder_init()
+  defer msg_builder_deinit(&ev_b)
+  t.assert(msg_builder_put_u32(&ev_b, 0x00000001), "utime hi")
+  t.assert(msg_builder_put_u32(&ev_b, 0x00000020), "utime lo")
+  t.assert(msg_builder_put_fixed(&ev_b, wl_f64_to_fixed(1.5)), "dx")
+  t.assert(msg_builder_put_fixed(&ev_b, wl_f64_to_fixed(-2.25)), "dy")
+  t.assert(msg_builder_put_fixed(&ev_b, wl_f64_to_fixed(1.75)), "dx_u")
+  t.assert(msg_builder_put_fixed(&ev_b, wl_f64_to_fixed(-2.5)), "dy_u")
+
+  ev = RelativeMotionEvent.zero()
+  t.assert(decode_relative_motion(ev_b.buf, ev_b.len, &ev), "decode rel motion")
+  t.assert_eq(ev.timestamp_us, 0x0000000100000020.to_u64, "timestamp")
+  t.assert(approx_eq_f64(ev.dx_unaccel, 1.75, 0.01), "dx_unaccel")
+
+  d1 = pc_consume_relative_motion(&pc, ev)
+  t.assert_eq(d1.dx, 1, "d1 dx")
+  t.assert_eq(d1.dy, -2, "d1 dy")
+  d2 = pc_consume_relative_motion(&pc, ev)
+  t.assert_eq(d2.dx, 2, "d2 dx")
+  t.assert_eq(d2.dy, -3, "d2 dy")
+
+  t.assert(pc_encode_release_constraint(&pc, &b), "release")
+  t.assert(pc.mode == ConstraintMode.none, "mode none")
+end
+
+# 10. xkb.hln
+def test_xkb_qwerty_modifiers_dead_keys_and_repeat() -> Void
+  kb = kb_translator_init()
+  kb_set_repeat_info(&kb, 20, 500)
+
+  a_low = kb_process_key(&kb, 30, true, 100)
+  t.assert_eq(a_low.vkey, 65.to_u16, "VK_A")
+  t.assert_eq(a_low.char_len, 1.to_u8, "len 1")
+  t.assert_eq(a_low.chars[0], 97.to_u16, "'a'")
+
+  _ = kb_process_key(&kb, 42, true, 110)
+  bang = kb_process_key(&kb, 2, true, 120)
+  t.assert_eq(bang.chars[0], 33.to_u16, "'!'")
+  _ = kb_process_key(&kb, 42, false, 130)
+
+  _ = kb_process_key(&kb, 58, true, 140)
+  t.assert_eq(kb_process_key(&kb, 16, true, 150).chars[0], 81.to_u16, "'Q'")
+  t.assert_eq(kb_process_key(&kb, 3, true, 160).chars[0], 50.to_u16, "'2'")
+  _ = kb_process_key(&kb, 58, true, 170)
+
+  _ = kb_process_key(&kb, 29, true, 180)
+  t.assert_eq(kb_process_key(&kb, 46, true, 190).chars[0], 0x03.to_u16, "Ctrl+C")
+  _ = kb_process_key(&kb, 29, false, 200)
+
+  t.assert_eq(kb_process_key(&kb, 71, true, 210).vkey, 0x24.to_u16, "VK_HOME")
+  _ = kb_process_key(&kb, 69, true, 220)
+  kp7 = kb_process_key(&kb, 71, true, 230)
+  t.assert_eq(kp7.vkey, 0x67.to_u16, "VK_NUMPAD7")
+  t.assert_eq(kp7.chars[0], 55.to_u16, "'7'")
+
+  kb_trigger_dead_key(&kb, DeadKey.acute)
+  e_acute = kb_process_key(&kb, 18, true, 300)
+  t.assert_eq(e_acute.char_len, 1.to_u8, "e_acute len")
+  t.assert_eq(e_acute.chars[0], 0x00E9.to_u16, "U+00E9")
+
+  kb_trigger_dead_key(&kb, DeadKey.tilde)
+  fb = kb_process_key(&kb, 44, true, 310)
+  t.assert_eq(fb.char_len, 2.to_u8, "fallback len")
+  t.assert_eq(fb.chars[0], 126.to_u16, "'~'")
+  t.assert_eq(fb.chars[1], 122.to_u16, "'z'")
+
+  _ = kb_process_key(&kb, 17, true, 1000)
+  t.assert_eq(repeat_poll(&kb.repeat, 1400), 0.to_u32, "no repeat yet")
+  t.assert_eq(repeat_poll(&kb.repeat, 1500), 17.to_u32, "repeat at 1500")
+  t.assert_eq(repeat_poll(&kb.repeat, 1520), 0.to_u32, "no repeat 1520")
+  t.assert_eq(repeat_poll(&kb.repeat, 1550), 17.to_u32, "repeat at 1550")
+  _ = kb_process_key(&kb, 17, false, 1560)
+  t.assert_eq(repeat_poll(&kb.repeat, 2000), 0.to_u32, "stopped repeat")
+end
+
+# 11. cursor.hln
+def test_cursor_idc_shape_and_custom_rgba() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+  state.compositor_id = client_state_alloc_id(&state)
+  state.shm_id = client_state_alloc_id(&state)
+
+  mgr = cursor_manager_init(client_state_alloc_id(&state), client_state_alloc_id(&state))
+  defer cursor_manager_deinit(&mgr)
+
+  t.assert(win32_idc_to_cursor_shape(32513) == CursorShape.text, "ibeam -> text")
+  t.assert(win32_idc_to_cursor_shape(32649) == CursorShape.pointer, "hand -> pointer")
+  t.assert(win32_idc_to_cursor_shape(32642) == CursorShape.nwse_resize, "sizenwse")
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  dev_id = cursor_encode_init_shape_device(&mgr, &state, &b)
+  t.assert(dev_id != 0, "shape dev id")
+  shape = CursorShape.default
+  t.assert(cursor_encode_set_standard_cursor(&mgr, &b, 55, 32515, &shape), "set cross")
+  t.assert(shape == CursorShape.crosshair, "crosshair")
+
+  rgba = StaticArray[U8, 16].zero()
+  rgba[0] = 255
+  rgba[3] = 128
+  rgba[5] = 255
+  rgba[7] = 255
+  rgba[10] = 255
+  rgba[11] = 255
+  msg_builder_reset(&b)
+  t.assert(cursor_encode_set_custom_cursor(&mgr, &state, &b, 56, 2, 2, 1, 1, &rgba[0], 16), "set custom")
+  t.assert_eq(b.fds_len, 1.to_usize, "1 cursor fd")
+  t.assert(mgr.has_custom_cursor, "has custom")
+  px_opt = mgr.custom_cursor.shm_buf.pixels
+  if px_opt == nil
+    t.assert(false, "cursor pixels non-nil")
+    return
+  end
+  px0: Ptr[U8] = px_opt
+  t.assert_eq(px0[0], 0.to_u8, "B 0")
+  t.assert_eq(px0[1], 0.to_u8, "G 0")
+  t.assert_eq(px0[2], 128.to_u8, "R 128 premul")
+  t.assert_eq(px0[3], 128.to_u8, "A 128")
+
+  t.assert(cursor_encode_hide_cursor(&mgr, &b, 57), "hide")
+  t.assert(mgr.hidden, "is hidden")
+end
+
+# 12. surface_pool.hln
+def test_surface_pool_triple_buffer_damage_release_resize() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+  state.shm_id = client_state_alloc_id(&state)
+  surface_id = client_state_alloc_id(&state)
+
+  pool = SurfacePool.zero()
+  t.assert(surface_pool_init(3, 1, &pool), "pool init")
+  defer surface_pool_deinit(&pool)
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+
+  t.assert(surface_pool_ensure_size(&pool, &state, &b, 64, 64), "ensure 64x64")
+  t.assert_eq(b.fds_len, 3.to_usize, "3 fds")
+  t.assert_eq(surface_pool_busy_count(&pool), 0.to_usize, "0 busy")
+
+  s0_i = surface_pool_acquire_back_buffer(&pool)
+  t.assert(s0_i >= 0, "s0")
+  s0 = s0_i.to_usize
+  sb0 = surface_pool_slot_buffer(&pool, s0)
+  if sb0 == nil
+    t.assert(false, "sb0")
+    return
+  end
+  shm_buffer_fill_argb(sb0, 0xFF112233)
+  msg_builder_reset(&b)
+  t.assert(surface_pool_encode_present(&pool, &b, surface_id, s0), "present s0")
+  t.assert_eq(surface_pool_busy_count(&pool), 1.to_usize, "1 busy")
+
+  s1_i = surface_pool_acquire_back_buffer(&pool)
+  t.assert(s1_i >= 0, "s1")
+  s1 = s1_i.to_usize
+  t.assert(s1 != s0, "s1 != s0")
+  surface_pool_add_damage(&pool, WlRect.new(0, 0, 16, 16))
+  surface_pool_add_damage(&pool, WlRect.new(16, 0, 16, 16))
+  t.assert_eq(pool.damage.count, 1.to_usize, "merged damage")
+  t.assert_eq(pool.damage.rects[0].width, 32, "merged w 32")
+  t.assert(surface_pool_encode_present(&pool, &b, surface_id, s1), "present s1")
+
+  s2_i = surface_pool_acquire_back_buffer(&pool)
+  t.assert(s2_i >= 0, "s2")
+  t.assert(surface_pool_encode_present(&pool, &b, surface_id, s2_i.to_usize), "present s2")
+  t.assert_eq(surface_pool_busy_count(&pool), 3.to_usize, "3 busy")
+  t.assert_eq(surface_pool_acquire_back_buffer(&pool), -1.to_i64, "all busy")
+
+  buf0_id = pool.slots[s0].wl_buffer_id
+  t.assert(surface_pool_on_buffer_release(&pool, buf0_id), "release s0")
+  t.assert_eq(surface_pool_acquire_back_buffer(&pool), s0_i, "reacquire s0")
+
+  msg_builder_reset(&b)
+  t.assert(surface_pool_ensure_size(&pool, &state, &b, 128, 96), "resize 128x96")
+  t.assert_eq(pool.width, 128.to_u32, "w 128")
+  t.assert_eq(pool.height, 96.to_u32, "h 96")
+  t.assert_eq(surface_pool_busy_count(&pool), 0.to_usize, "0 busy after resize")
+end
+
+# 13. vulkan.hln (3 tests)
+def test_vulkan_wsi_extension_mapping_and_create_info() -> Void
+  inst = InstanceExtensions.new(true, false)
+  map_instance_extensions(&inst)
+  t.assert(inst.has_wayland_surface, "win32 -> wayland")
+
+  dev = DeviceExtensions.new(false, true, true, false, false, true)
+  map_device_extensions(&dev)
+  t.assert(dev.has_external_memory_win32, "mem fd -> win32")
+  t.assert(dev.has_external_semaphore_fd, "sem win32 -> fd")
+  t.assert(dev.has_external_fence_win32, "fence fd -> win32")
+
+  ci = make_surface_create_info(nil, nil)
+  t.assert_eq(ci.s_type, 1000006000.to_u32, "sType wayland surface")
+end
+
+def test_vulkan_wsi_fractional_scale_swapchain_extent() -> Void
+  min_e = VkExtent2D.new(1, 1)
+  max_e = VkExtent2D.new(16384, 16384)
+
+  sc_4k = resolve_swapchain_extent(2560, 1440, 180, true, min_e, max_e)
+  t.assert_eq(sc_4k.swapchain_extent.width, 3840.to_u32, "4k w")
+  t.assert_eq(sc_4k.swapchain_extent.height, 2160.to_u32, "4k h")
+  t.assert_eq(sc_4k.viewport_dest_width, 2560, "4k vdw")
+  t.assert_eq(sc_4k.viewport_dest_height, 1440, "4k vdh")
+  t.assert_eq(sc_4k.buffer_scale, 1, "4k bs 1")
+  t.assert_eq(sc_4k.dpi, 144.to_u32, "4k dpi 144")
+
+  sc_1080 = resolve_swapchain_extent(1920, 1080, 120, true, min_e, max_e)
+  t.assert_eq(sc_1080.swapchain_extent.width, 1920.to_u32, "1080 w")
+  t.assert_eq(sc_1080.swapchain_extent.height, 1080.to_u32, "1080 h")
+  t.assert_eq(sc_1080.buffer_scale, 1, "1080 bs 1")
+  t.assert_eq(sc_1080.dpi, 96.to_u32, "1080 dpi 96")
+
+  sc_125 = resolve_swapchain_extent(1280, 720, 150, true, min_e, max_e)
+  t.assert_eq(sc_125.swapchain_extent.width, 1600.to_u32, "125 w")
+  t.assert_eq(sc_125.swapchain_extent.height, 900.to_u32, "125 h")
+  t.assert_eq(sc_125.buffer_scale, 1, "125 bs 1")
+
+  sc_fb = resolve_swapchain_extent(1280, 720, 180, false, min_e, max_e)
+  t.assert_eq(sc_fb.swapchain_extent.width, 2560.to_u32, "fb w")
+  t.assert_eq(sc_fb.swapchain_extent.height, 1440.to_u32, "fb h")
+  t.assert_eq(sc_fb.buffer_scale, 2, "fb bs 2")
+  t.assert(!sc_fb.uses_viewporter, "fb no vp")
+end
+
+def test_vulkan_wsi_vendor_quirks_and_explicit_sync() -> Void
+  req = SwapchainRequest.new(PresentMode.mailbox, 5, 2, 8, true, false, false)
+
+  radv = resolve_swapchain_config(detect_wsi_quirks(0x1002, 0x744C, "radv", false), req)
+  t.assert(radv.present_mode == PresentMode.mailbox, "radv mailbox")
+  t.assert_eq(radv.min_image_count, 5.to_u32, "radv 5 imgs")
+  t.assert(!radv.use_linux_drm_syncobj, "radv no syncobj")
+  t.assert(radv.support_tier == SupportTier.verified, "radv verified")
+
+  rtx = resolve_swapchain_config(detect_wsi_quirks(0x10DE, 0x2684, "nvidia", false), req)
+  t.assert(rtx.present_mode == PresentMode.fifo, "rtx fifo without sync")
+  t.assert_eq(rtx.min_image_count, 3.to_u32, "rtx 3 imgs")
+  t.assert(rtx.use_linux_drm_syncobj, "rtx syncobj")
+  t.assert(!rtx.warn_legacy_gpu, "rtx not legacy")
+  t.assert(rtx.support_tier == SupportTier.experimental, "rtx experimental")
+
+  arc = resolve_swapchain_config(detect_wsi_quirks(0x8086, 0x56A0, "anv", false), req)
+  t.assert(arc.present_mode == PresentMode.mailbox, "arc mailbox")
+  t.assert_eq(arc.min_image_count, 3.to_u32, "arc 3 imgs")
+  t.assert(!arc.use_linux_drm_syncobj, "arc no syncobj")
+  t.assert(arc.support_tier == SupportTier.experimental, "arc experimental")
+
+  req_sync = SwapchainRequest.new(PresentMode.immediate, 2, 4, 8, true, true, true)
+  rtx_sync = resolve_swapchain_config(detect_wsi_quirks(0x10DE, 0x1B80, "nvidia", false), req_sync)
+  t.assert(rtx_sync.present_mode == PresentMode.immediate, "rtx sync immediate")
+  t.assert(rtx_sync.allow_tearing, "rtx allow tearing")
+  t.assert_eq(rtx_sync.min_image_count, 4.to_u32, "rtx sync 4 imgs")
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+  frame = ExplicitSyncFrame.new(31, 32, 100, 33, 101, 34, true)
+  t.assert(encode_explicit_sync_frame(&b, frame), "encode sync frame")
+  t.assert(b.len >= 24, "sync frame len >= 24")
+end
+
+# 14. gui_bridge.hln (3 tests)
+def test_gui_bridge_window_lifecycle() -> Void
+  id = vodka_wl_create_window("Vodka Test", 320, 200)
+  t.assert(id != 0, "create id != 0")
+  t.assert_eq(vodka_wl_fill_rect(id, 0, 0, 320, 200, 0xFF0D1117), 1, "fill bg")
+  t.assert_eq(vodka_wl_fill_rect(id, 20, 20, 100, 40, 0xFF38BDF8), 1, "fill rect")
+
+  t.assert_eq(vodka_wl_set_window_scale_120(id, 180), 1, "set scale 180")
+  t.assert_eq(vodka_wl_get_window_dpi(id), 144.to_u32, "dpi 144")
+  t.assert_eq(vodka_wl_get_window_scale_120(id), 180.to_u32, "scale 180")
+  pw: U32 = 0
+  ph: U32 = 0
+  t.assert_eq(vodka_wl_get_window_physical_size(id, &pw, &ph), 1, "get phys size 180")
+  t.assert_eq(pw, 480.to_u32, "pw 480")
+  t.assert_eq(ph, 300.to_u32, "ph 300")
+
+  t.assert_eq(vodka_wl_set_window_scale_120(id, 120), 1, "set scale 120")
+  t.assert_eq(vodka_wl_get_window_dpi(id), 96.to_u32, "dpi 96")
+  t.assert_eq(vodka_wl_get_window_physical_size(id, &pw, &ph), 1, "get phys size 120")
+  t.assert_eq(pw, 320.to_u32, "pw 320")
+  t.assert_eq(ph, 200.to_u32, "ph 200")
+
+  t.assert_eq(vodka_wl_present(id), 1, "present")
+  t.assert_eq(vodka_wl_destroy_window(id), 1, "destroy")
+end
+
+def test_gui_bridge_event_dispatch() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+  state.compositor_id = client_state_alloc_id(&state)
+  state.xdg_wm_base_id = client_state_alloc_id(&state)
+  state.fractional_scale_mgr_id = client_state_alloc_id(&state)
+  state.viewporter_id = client_state_alloc_id(&state)
+
+  outs = StaticArray[OutputState, 2].zero()
+  outs[0] = output_state_init(1)
+  outs[0].wl_output_id = 50
+  outs[0].xdg_output_id = 60
+  outs[1] = output_state_init(2)
+  outs[1].wl_output_id = 51
+  outs[1].xdg_output_id = 61
+
+  wins = StaticArray[GuiWindow, 1].zero()
+  wins[0] = GuiWindow.new(1, 1280, 720, 0, 0, window_surface_init(1, WlRect.new(0, 0, 1280, 720)), 0, 0, false)
+  defer window_surface_deinit(&wins[0].surface)
+
+  out_b = msg_builder_init()
+  defer msg_builder_deinit(&out_b)
+  t.assert(window_surface_encode_create_toplevel(&wins[0].surface, &state, &out_b, "Bridge Test", "vodka.test"), "create bridge")
+
+  ev_b = msg_builder_init()
+  defer msg_builder_deinit(&ev_b)
+  t.assert(msg_builder_put_u32(&ev_b, 1), "mode current")
+  t.assert(msg_builder_put_i32(&ev_b, 3840), "mode w")
+  t.assert(msg_builder_put_i32(&ev_b, 2160), "mode h")
+  t.assert(msg_builder_put_i32(&ev_b, 144000), "mode hz")
+  msg_builder_reset(&out_b)
+  t.assert(dispatch_event_message(&state, &outs[0], 2, &wins[0], 1, &out_b, 50, 1.to_u16, ev_b.buf, ev_b.len), "dispatch mode")
+
+  msg_builder_reset(&ev_b)
+  t.assert(msg_builder_put_i32(&ev_b, 2560), "xdg w")
+  t.assert(msg_builder_put_i32(&ev_b, 1440), "xdg h")
+  t.assert(dispatch_event_message(&state, &outs[0], 2, &wins[0], 1, &out_b, 60, 1.to_u16, ev_b.buf, ev_b.len), "dispatch xdg size")
+  t.assert_eq(output_effective_scale_120(&outs[0]), 180.to_u32, "out0 scale 180")
+  t.assert_eq(output_dpi(&outs[0]), 144.to_u32, "out0 dpi 144")
+
+  msg_builder_reset(&ev_b)
+  t.assert(msg_builder_put_u32(&ev_b, 150), "pref scale 150")
+  msg_builder_reset(&out_b)
+  t.assert(dispatch_event_message(&state, &outs[0], 2, &wins[0], 1, &out_b, wins[0].surface.wp_fractional_scale_id, 0.to_u16, ev_b.buf, ev_b.len), "dispatch pref scale")
+  t.assert_eq(wins[0].surface.scale_120, 150.to_u32, "win scale 150")
+  t.assert_eq(wins[0].surface.dpi, 120.to_u32, "win dpi 120")
+  t.assert_eq(window_surface_physical_width(&wins[0].surface), 1600.to_u32, "win pw 1600")
+  t.assert_eq(window_surface_physical_height(&wins[0].surface), 900.to_u32, "win ph 900")
+  t.assert(out_b.len > 0, "vp update emitted")
+end
+
+def test_gui_bridge_bind_optional_sync_globals() -> Void
+  state = client_state_init()
+  defer client_state_deinit(&state)
+
+  t.assert(client_state_record_global(&state, 11, "wp_linux_drm_syncobj_manager_v1", 1), "rec syncobj")
+  t.assert(client_state_record_global(&state, 12, "wp_tearing_control_manager_v1", 1), "rec tearing")
+
+  b = msg_builder_init()
+  defer msg_builder_deinit(&b)
+  reg_id = client_state_alloc_id(&state)
+  t.assert(encode_bind_optional_sync_globals(&state, reg_id, &b), "bind optional")
+
+  t.assert(state.drm_syncobj_mgr_id != 0, "drm_syncobj_mgr_id")
+  t.assert(state.tearing_control_mgr_id != 0, "tearing_control_mgr_id")
+  t.assert(b.len > 0, "encoded bytes")
+end
+
+# 15. unixlib.hln
+def test_unixlib_export_tables() -> Void
+  t.assert_eq(unixlib_funcs_len(), 3.to_usize, "3 unix entries")
+  t.assert_eq(unixlib_wow64_funcs_len(), 3.to_usize, "3 wow64 entries")
+  t.assert_eq(unixlib_call_entry(2, nil), 0.to_u32, "init_clipboard returns STATUS_SUCCESS")
+  t.assert_eq(unixlib_wow64_call_entry(2, nil), 0.to_u32, "wow64 init_clipboard returns STATUS_SUCCESS")
+end

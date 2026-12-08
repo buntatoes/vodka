@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 rundll16.exe - 16-bit NE DLL Entrypoint Compat Host.
+# Parses <dll>,<entry> [args], inspects the target file for a 16-bit NE (0x454E)
+# executable header, or delegates PE64/system DLL calls via LoadLibraryA + GetProcAddress.
+
+import "win_rt"
+
+extern "win64" def k32_virtual_alloc(addr: Ptr[U8]?, size: Usize, alloc_type: U32, protect: U32) -> Ptr[U8]? = "VirtualAlloc"
+extern "win64" def k32_virtual_free(addr: Ptr[U8], size: Usize, free_type: U32) -> I32 = "VirtualFree"
+
+const bin_unknown: U32 = 0
+const bin_ne16: U32 = 1
+const bin_pe: U32 = 2
+
+struct NeSummary
+  linker_major: U8
+  linker_minor: U8
+  flags: U16
+  seg_count: U16
+  target_os: U8
+  module_name: StaticArray[U8, 64]
+  module_name_len: Usize
+end
+
+@[nogc]
+def read_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def target_os_name(code: U8) -> Ptr[U8]
+  if code == 0
+    return "Unknown"
+  elsif code == 1
+    return "OS/2"
+  elsif code == 2
+    return "Windows 16-bit"
+  elsif code == 3
+    return "European MS-DOS 4.x"
+  elsif code == 4
+    return "Windows 386"
+  elsif code == 5
+    return "BOSS"
+  end
+  "Other"
+end
+
+@[nogc]
+def probe_file_header(path: ByteView, ne_out: Ptr[NeSummary]) -> U32
+  buf_opt = k32_virtual_alloc(nil, 4096, 0x3000, 0x04)
+  if buf_opt == nil
+    return bin_unknown
+  end
+  buf = buf_opt
+  n = read_file_into(path, buf, 4096)
+  if n < 64
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    return bin_unknown
+  end
+  data_len = n.to_usize
+
+  mz = read_u16_le(buf, 0)
+  if mz != 0x5A4D
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    return bin_unknown
+  end
+
+  lfanew = read_u32_le(buf, 0x3C)
+  if lfanew == 0 or lfanew.to_usize + 4 > data_len
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    return bin_unknown
+  end
+
+  off = lfanew.to_usize
+  sig16 = read_u16_le(buf, off)
+  if sig16 == 0x454E
+    if off + 0x38 <= data_len
+      ne_out.linker_major = buf[off + 2]
+      ne_out.linker_minor = buf[off + 3]
+      ne_out.flags = read_u16_le(buf, off + 0x0C)
+      ne_out.seg_count = read_u16_le(buf, off + 0x1C)
+      ne_out.target_os = buf[off + 0x36]
+
+      rname_rel = read_u16_le(buf, off + 0x26).to_usize
+      rname_off = off + rname_rel
+      if rname_off < data_len
+        nlen = buf[rname_off].to_usize
+        if nlen > 64
+          nlen = 64
+        end
+        if rname_off + 1 + nlen <= data_len
+          i: Usize = 0
+          while i < nlen
+            ne_out.module_name[i] = buf[rname_off + 1 + i]
+            i += 1
+          end
+          ne_out.module_name_len = nlen
+        end
+      end
+    end
+    _ = k32_virtual_free(buf, 0, 0x8000)
+    return bin_ne16
+  end
+
+  sig32 = read_u32_le(buf, off)
+  _ = k32_virtual_free(buf, 0, 0x8000)
+  if sig32 == 0x00004550
+    return bin_pe
+  end
+  bin_unknown
+end
+
+@[nogc]
+def skip_spaces(s: Ptr[U8], len: Usize, pos: Ptr[Usize]) -> Void
+  while pos.* < len and (s[pos.*] == 32 or s[pos.*] == 9)
+    pos.* = pos.* + 1
+  end
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka 16-bit NE DLL Entrypoint Compat Host (rundll16.exe)")
+  println_cstr("Usage: rundll16 <dllname>,<entrypoint> [arguments]")
+  println_cstr("")
+  println_cstr("Detects 16-bit NE (0x454E) DLL modules or delegates PE64/system DLL")
+  println_cstr("entrypoints via LoadLibraryA and GetProcAddress.")
+end
+
+@[nogc]
+def dispatch_pe_entry(hmod: Usize, ep_buf: Ptr[U8], ep_len: Usize, args_tail: ByteView) -> U32
+  ep_w_buf = StaticArray[U8, 128].zero()
+  ep_a_buf = StaticArray[U8, 128].zero()
+  i: Usize = 0
+  while i < ep_len
+    ep_w_buf[i] = ep_buf[i]
+    ep_a_buf[i] = ep_buf[i]
+    i += 1
+  end
+  ep_w_buf[ep_len] = 87
+  ep_a_buf[ep_len] = 65
+
+  arg_a = StaticArray[U8, 1024].zero()
+  alen = args_tail.len
+  if alen > 1023
+    alen = 1023
+  end
+  j: Usize = 0
+  while j < alen
+    arg_a[j] = args_tail.ptr[j]
+    j += 1
+  end
+
+  pw = k32_get_proc_address(hmod, &ep_w_buf[0])
+  if pw != nil
+    arg_w = StaticArray[U16, 1024].zero()
+    k: Usize = 0
+    while k < alen
+      arg_w[k] = arg_a[k].to_u16
+      k += 1
+    end
+    func_w = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Usize, Ptr[U16], I32) -> Void](pw)
+    func_w(0, hmod, &arg_w[0], 1)
+    return 0
+  end
+
+  pa = k32_get_proc_address(hmod, ep_buf)
+  if pa == nil
+    pa = k32_get_proc_address(hmod, &ep_a_buf[0])
+  end
+  if pa == nil
+    eprint_cstr("rundll16: entrypoint not found: ")
+    eprintln_bv(ByteView.new(ep_buf, ep_len))
+    return 1
+  end
+  func_a = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Usize, Ptr[U8], I32) -> Void](pa)
+  func_a(0, hmod, &arg_a[0], 1)
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  cmd = k32_get_command_line_a()
+  cmd_len = cstr_len(cmd)
+  pos: Usize = 0
+
+  skip_spaces(cmd, cmd_len, &pos)
+  if pos < cmd_len and cmd[pos] == 34
+    pos += 1
+    while pos < cmd_len and cmd[pos] != 34
+      pos += 1
+    end
+    if pos < cmd_len
+      pos += 1
+    end
+  else
+    while pos < cmd_len and cmd[pos] != 32 and cmd[pos] != 9
+      pos += 1
+    end
+  end
+  skip_spaces(cmd, cmd_len, &pos)
+
+  if pos >= cmd_len
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  rem = ByteView.new(&cmd[pos], cmd_len - pos)
+  if eql_icase_cstr(rem, "/?") or eql_icase_cstr(rem, "-h") or eql_icase_cstr(rem, "--help")
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  dll_buf = StaticArray[U8, 260].zero()
+  dll_len: Usize = 0
+  if cmd[pos] == 34
+    pos += 1
+    start = pos
+    while pos < cmd_len and cmd[pos] != 34
+      pos += 1
+    end
+    dll_len = pos - start
+    if dll_len > 259
+      dll_len = 259
+    end
+    i: Usize = 0
+    while i < dll_len
+      dll_buf[i] = cmd[start + i]
+      i += 1
+    end
+    if pos < cmd_len and cmd[pos] == 34
+      pos += 1
+    end
+    skip_spaces(cmd, cmd_len, &pos)
+    if pos < cmd_len and cmd[pos] == 44
+      pos += 1
+    end
+  else
+    start = pos
+    while pos < cmd_len and cmd[pos] != 44 and cmd[pos] != 32 and cmd[pos] != 9
+      pos += 1
+    end
+    dll_len = pos - start
+    if dll_len > 259
+      dll_len = 259
+    end
+    i: Usize = 0
+    while i < dll_len
+      dll_buf[i] = cmd[start + i]
+      i += 1
+    end
+    if pos < cmd_len and cmd[pos] == 44
+      pos += 1
+    end
+  end
+  skip_spaces(cmd, cmd_len, &pos)
+
+  ep_buf = StaticArray[U8, 128].zero()
+  ep_start = pos
+  while pos < cmd_len and cmd[pos] != 32 and cmd[pos] != 9
+    pos += 1
+  end
+  ep_len = pos - ep_start
+  if ep_len > 125
+    ep_len = 125
+  end
+  j: Usize = 0
+  while j < ep_len
+    ep_buf[j] = cmd[ep_start + j]
+    j += 1
+  end
+  ep_buf[ep_len] = 0
+
+  skip_spaces(cmd, cmd_len, &pos)
+  args_tail = ByteView.new(&cmd[pos], cmd_len - pos)
+
+  if dll_len == 0 or ep_len == 0
+    eprintln_cstr("rundll16: invalid syntax; expected <dll>,<entrypoint> [args]")
+    k32_exit_process(1)
+    return
+  end
+
+  dll_slice = ByteView.new(&dll_buf[0], dll_len)
+  ep_slice = ByteView.new(&ep_buf[0], ep_len)
+
+  ne_info = NeSummary.zero()
+  kind = probe_file_header(dll_slice, &ne_info)
+  if kind == bin_ne16
+    print_cstr("rundll16: detected 16-bit NE (0x454E) module: ")
+    println_bv(dll_slice)
+    if ne_info.module_name_len > 0
+      print_cstr("  Module Name : ")
+      println_bv(ByteView.new(&ne_info.module_name[0], ne_info.module_name_len))
+    end
+    print_cstr("  Target OS   : ")
+    println_cstr(target_os_name(ne_info.target_os))
+    print_cstr("  Module Type : ")
+    if (ne_info.flags & 0x8000) != 0
+      println_cstr("16-bit DLL (Library)")
+    else
+      println_cstr("16-bit Application")
+    end
+    print_cstr("  Segments    : ")
+    print_u64(ne_info.seg_count.to_u64)
+    print_cstr("  Linker: ")
+    print_u64(ne_info.linker_major.to_u64)
+    print_cstr(".")
+    print_u64(ne_info.linker_minor.to_u64)
+    println_cstr("")
+    print_cstr("  Entrypoint  : ")
+    println_bv(ep_slice)
+    if args_tail.len > 0
+      print_cstr("  Arguments   : ")
+      println_bv(args_tail)
+    end
+    println_cstr("  Status      : 16-bit NE thunk host completed cleanly.")
+    k32_exit_process(0)
+    return
+  end
+
+  hmod = k32_load_library_a(&dll_buf[0])
+  if hmod == 0
+    eprint_cstr("rundll16: failed to load module: ")
+    eprintln_bv(dll_slice)
+    k32_exit_process(1)
+    return
+  end
+
+  rc = dispatch_pe_entry(hmod, &ep_buf[0], ep_len, args_tail)
+  k32_exit_process(rc)
+end

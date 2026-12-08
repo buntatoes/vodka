@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Job Object manager: process membership list, active-process/memory/CPU
+# limit enforcement, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, termination, and
+# I/O Completion Port notifications.
+# Job objects herd child processes together so none of them wander off into the woods.
+
+import "std/result"
+import "server_core" as sc
+import "ntstatus" as nt
+import "iocp" as iocp_mod
+
+# Win32 Job Object limit flags
+const job_object_limit_workingset: U32 = 0x00000001
+const job_object_limit_process_time: U32 = 0x00000002
+const job_object_limit_job_time: U32 = 0x00000004
+const job_object_limit_active_process: U32 = 0x00000008
+const job_object_limit_affinity: U32 = 0x00000010
+const job_object_limit_priority_class: U32 = 0x00000020
+const job_object_limit_process_memory: U32 = 0x00000100
+const job_object_limit_job_memory: U32 = 0x00000200
+const job_object_limit_die_on_unhandled_exception: U32 = 0x00000400
+const job_object_limit_breakaway_ok: U32 = 0x00000800
+const job_object_limit_silent_breakaway_ok: U32 = 0x00001000
+const job_object_limit_kill_on_job_close: U32 = 0x00002000
+
+# Job notification message IDs posted to associated IOCP
+const job_object_msg_end_of_job_time: U32 = 1
+const job_object_msg_end_of_process_time: U32 = 2
+const job_object_msg_active_process_limit: U32 = 3
+const job_object_msg_active_process_zero: U32 = 4
+const job_object_msg_new_process: U32 = 6
+const job_object_msg_exit_process: U32 = 7
+const job_object_msg_abnormal_exit_process: U32 = 8
+const job_object_msg_process_memory_limit: U32 = 9
+const job_object_msg_job_memory_limit: U32 = 10
+
+struct JobLimits
+  flags: U32
+  active_process_limit: U32
+  process_memory_limit: U64
+  job_memory_limit: U64
+  per_process_user_time_limit: I64
+  per_job_user_time_limit: I64
+  affinity_mask: Usize
+  priority_class: U8
+end
+
+class JobMember
+  pid: U32
+  memory_used: U64
+  user_time_ticks: I64
+  active: Bool
+
+  def initialize(@pid: U32)
+    @memory_used = 0
+    @user_time_ticks = 0
+    @active = true
+  end
+end
+
+@[repr(U8)]
+enum JobError
+  job_terminated = 0
+  already_in_job = 1
+  not_in_job = 2
+  active_process_limit_exceeded = 3
+  process_memory_limit_exceeded = 4
+  job_memory_limit_exceeded = 5
+end
+
+class JobObject
+  limits: JobLimits
+  members: Array[JobMember]
+  total_processes_ever: U32
+  active_processes: U32
+  total_terminated: U32
+  total_user_time_ticks: I64
+  peak_job_memory: U64
+  terminated: Bool
+  termination_exit_code: U32
+  completion_port: IoCompletionPort?
+  completion_key: Usize
+
+  def initialize()
+    @limits = JobLimits.zero()
+    @members = Array[JobMember].new()
+    @total_processes_ever = 0
+    @active_processes = 0
+    @total_terminated = 0
+    @total_user_time_ticks = 0
+    @peak_job_memory = 0
+    @terminated = false
+    @termination_exit_code = 0
+    @completion_port = nil
+    @completion_key = 0
+  end
+
+  def set_completion_port(port: IoCompletionPort?, key: Usize) -> Void
+    @completion_port = port
+    @completion_key = key
+  end
+
+  def notify(msg_id: U32, pid_or_zero: Usize) -> Void
+    p = @completion_port
+    if p != nil
+      _ = p.post_status(@completion_key, pid_or_zero, nt.status_success, msg_id.to_usize)
+    end
+  end
+
+  def set_limits(limits: JobLimits) -> Void
+    @limits = limits
+  end
+
+  def kill_on_close() -> Bool
+    (@limits.flags & job_object_limit_kill_on_job_close) != 0
+  end
+
+  def contains_process(pid: U32) -> Bool
+    i: Usize = 0
+    while i < @members.len
+      m = @members[i]
+      if m.pid == pid and m.active
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def assign_process(pid: U32) -> Result[Bool, JobError]
+    if @terminated
+      return Result[Bool, JobError].err(JobError.job_terminated)
+    end
+    if self.contains_process(pid)
+      return Result[Bool, JobError].err(JobError.already_in_job)
+    end
+    if (@limits.flags & job_object_limit_active_process) != 0 and @active_processes >= @limits.active_process_limit
+      self.notify(job_object_msg_active_process_limit, pid.to_usize)
+      return Result[Bool, JobError].err(JobError.active_process_limit_exceeded)
+    end
+
+    @members.push(JobMember.new(pid))
+    @total_processes_ever += 1
+    @active_processes += 1
+    self.notify(job_object_msg_new_process, pid.to_usize)
+    Result[Bool, JobError].ok(true)
+  end
+
+  def current_job_memory() -> U64
+    total: U64 = 0
+    i: Usize = 0
+    while i < @members.len
+      m = @members[i]
+      if m.active
+        total = sc.sat_add_u64(total, m.memory_used)
+      end
+      i += 1
+    end
+    total
+  end
+
+  def charge_memory(pid: U32, new_process_bytes: U64) -> Result[Bool, JobError]
+    found: JobMember? = nil
+    i: Usize = 0
+    while i < @members.len
+      m = @members[i]
+      if m.pid == pid and m.active
+        found = m
+        break
+      end
+      i += 1
+    end
+    if found == nil
+      return Result[Bool, JobError].err(JobError.not_in_job)
+    end
+    member = found
+
+    if (@limits.flags & job_object_limit_process_memory) != 0 and new_process_bytes > @limits.process_memory_limit
+      self.notify(job_object_msg_process_memory_limit, pid.to_usize)
+      return Result[Bool, JobError].err(JobError.process_memory_limit_exceeded)
+    end
+
+    projected_job = sc.sat_add_u64(self.current_job_memory() - member.memory_used, new_process_bytes)
+    if (@limits.flags & job_object_limit_job_memory) != 0 and projected_job > @limits.job_memory_limit
+      self.notify(job_object_msg_job_memory_limit, pid.to_usize)
+      return Result[Bool, JobError].err(JobError.job_memory_limit_exceeded)
+    end
+
+    member.memory_used = new_process_bytes
+    if projected_job > @peak_job_memory
+      @peak_job_memory = projected_job
+    end
+    Result[Bool, JobError].ok(true)
+  end
+
+  # Record CPU time ticks for a member process; returns true if a CPU limit was exceeded.
+  def record_cpu_time(pid: U32, delta_ticks: I64) -> Result[Bool, JobError]
+    if delta_ticks <= 0
+      return Result[Bool, JobError].ok(false)
+    end
+    i: Usize = 0
+    while i < @members.len
+      m = @members[i]
+      if m.pid == pid and m.active
+        m.user_time_ticks = sc.sat_add_i64(m.user_time_ticks, delta_ticks)
+        @total_user_time_ticks = sc.sat_add_i64(@total_user_time_ticks, delta_ticks)
+
+        exceeded = false
+        if (@limits.flags & job_object_limit_process_time) != 0 and m.user_time_ticks >= @limits.per_process_user_time_limit
+          self.notify(job_object_msg_end_of_process_time, pid.to_usize)
+          exceeded = true
+        end
+        if (@limits.flags & job_object_limit_job_time) != 0 and @total_user_time_ticks >= @limits.per_job_user_time_limit
+          self.notify(job_object_msg_end_of_job_time, 0)
+          exceeded = true
+        end
+        return Result[Bool, JobError].ok(exceeded)
+      end
+      i += 1
+    end
+    Result[Bool, JobError].err(JobError.not_in_job)
+  end
+
+  def notify_process_exit(pid: U32, abnormal: Bool) -> Bool
+    i: Usize = 0
+    while i < @members.len
+      m = @members[i]
+      if m.pid == pid and m.active
+        m.active = false
+        m.memory_used = 0
+        if @active_processes > 0
+          @active_processes -= 1
+        end
+        if abnormal
+          self.notify(job_object_msg_abnormal_exit_process, pid.to_usize)
+        else
+          self.notify(job_object_msg_exit_process, pid.to_usize)
+        end
+        if @active_processes == 0
+          self.notify(job_object_msg_active_process_zero, 0)
+        end
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  # Terminate all active member processes, appending killed PIDs to killed_pids.
+  def terminate_all(exit_code: U32, killed_pids: Array[U32]) -> Usize
+    @terminated = true
+    @termination_exit_code = exit_code
+    count: Usize = 0
+    i: Usize = 0
+    while i < @members.len
+      m = @members[i]
+      if m.active
+        m.active = false
+        m.memory_used = 0
+        killed_pids.push(m.pid)
+        count += 1
+        @total_terminated += 1
+      end
+      i += 1
+    end
+    @active_processes = 0
+    if count > 0
+      self.notify(job_object_msg_active_process_zero, 0)
+    end
+    count
+  end
+
+  # Handle last handle close on the job object: kills members if KILL_ON_JOB_CLOSE is set.
+  def on_last_handle_closed(killed_pids: Array[U32]) -> Usize
+    if self.kill_on_close()
+      return self.terminate_all(0, killed_pids)
+    end
+    0
+  end
+end

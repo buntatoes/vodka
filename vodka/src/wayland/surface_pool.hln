@@ -1,0 +1,365 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Double/triple-buffered Wayland wl_shm swap-buffer pool with damage-rect
+# accumulation, wl_buffer.release tracking, resize handling, and frame
+# presentation encoding.
+
+import "wire"
+import "protocol"
+import "display"
+import "shm"
+
+const max_swap_buffers: Usize = 3
+const max_damage_rects: Usize = 16
+
+const buffer_op_destroy: U16 = 0
+const buffer_ev_release: U16 = 0
+const sp_shm_op_create_pool: U16 = 0
+const sp_shm_pool_op_create_buffer: U16 = 0
+const sp_shm_pool_op_destroy: U16 = 1
+const sp_shm_format_argb8888: U32 = 0
+
+@[nogc]
+def damage_rects_overlap_or_touch(a: WlRect, b: WlRect) -> Bool
+  a_r = a.x + a.width
+  a_b = a.y + a.height
+  b_r = b.x + b.width
+  b_b = b.y + b.height
+  a.x <= b_r and b.x <= a_r and a.y <= b_b and b.y <= a_b
+end
+
+@[nogc]
+def damage_union_rect(a: WlRect, b: WlRect) -> WlRect
+  x1 = a.x
+  if b.x < x1
+    x1 = b.x
+  end
+  y1 = a.y
+  if b.y < y1
+    y1 = b.y
+  end
+  x2 = a.x + a.width
+  if b.x + b.width > x2
+    x2 = b.x + b.width
+  end
+  y2 = a.y + a.height
+  if b.y + b.height > y2
+    y2 = b.y + b.height
+  end
+  WlRect.new(x1, y1, x2 - x1, y2 - y1)
+end
+
+struct DamageTracker
+  rects: StaticArray[WlRect, 16]
+  count: Usize
+  full_damage: Bool
+end
+
+@[nogc]
+def damage_tracker_init() -> DamageTracker
+  DamageTracker.zero()
+end
+
+@[nogc]
+def damage_add_rect(dt: Ptr[DamageTracker], rect: WlRect) -> Void
+  if rect.width <= 0 or rect.height <= 0
+    return
+  end
+  if dt.full_damage
+    return
+  end
+
+  i: Usize = 0
+  while i < dt.count
+    if damage_rects_overlap_or_touch(dt.rects[i], rect)
+      dt.rects[i] = damage_union_rect(dt.rects[i], rect)
+      return
+    end
+    i += 1
+  end
+
+  if dt.count < max_damage_rects
+    dt.rects[dt.count] = rect
+    dt.count = dt.count + 1
+  else
+    merged = dt.rects[0]
+    j: Usize = 1
+    while j < dt.count
+      merged = damage_union_rect(merged, dt.rects[j])
+      j += 1
+    end
+    merged = damage_union_rect(merged, rect)
+    dt.rects[0] = merged
+    dt.count = 1
+  end
+end
+
+@[nogc]
+def damage_mark_full(dt: Ptr[DamageTracker]) -> Void
+  dt.full_damage = true
+  dt.count = 0
+end
+
+@[nogc]
+def damage_reset(dt: Ptr[DamageTracker]) -> Void
+  dt.count = 0
+  dt.full_damage = false
+end
+
+@[nogc]
+def damage_is_empty(dt: Ptr[DamageTracker]) -> Bool
+  !dt.full_damage and dt.count == 0
+end
+
+struct SwapSlot
+  active: Bool
+  shm_buf: ShmBuffer
+  wl_buffer_id: U32
+  busy: Bool
+  age: U32
+  pixel_format: U32
+end
+
+@[nogc]
+def swap_slot_empty() -> SwapSlot
+  SwapSlot.new(false, shm_buffer_empty(), 0, false, 0, sp_shm_format_argb8888)
+end
+
+@[nogc]
+def swap_slot_deinit(slot: Ptr[SwapSlot]) -> Void
+  if slot.active
+    shm_buffer_deinit(&slot.shm_buf)
+    slot.* = swap_slot_empty()
+  end
+end
+
+struct SurfacePool
+  buffer_count: Usize
+  width: U32
+  height: U32
+  pixel_format: U32
+  slots: StaticArray[SwapSlot, 3]
+  damage: DamageTracker
+  frame_number: U64
+  has_last_presented_slot: Bool
+  last_presented_slot: Usize
+end
+
+@[nogc]
+def surface_pool_init(buffer_count: Usize, pixel_format: U32, out_pool: Ptr[SurfacePool]) -> Bool
+  if buffer_count < 2 or buffer_count > max_swap_buffers
+    return false
+  end
+  p = SurfacePool.zero()
+  p.buffer_count = buffer_count
+  p.pixel_format = pixel_format
+  i: Usize = 0
+  while i < max_swap_buffers
+    p.slots[i] = swap_slot_empty()
+    i += 1
+  end
+  out_pool.* = p
+  true
+end
+
+@[nogc]
+def surface_pool_deinit(p: Ptr[SurfacePool]) -> Void
+  i: Usize = 0
+  while i < max_swap_buffers
+    swap_slot_deinit(&p.slots[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def surface_pool_ensure_size(
+  p: Ptr[SurfacePool],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  width: U32,
+  height: U32
+) -> Bool
+  if width == 0 or height == 0
+    return false
+  end
+  if p.width == width and p.height == height and p.slots[0].active
+    return true
+  end
+
+  # Destroy existing buffers on resize
+  i: Usize = 0
+  while i < p.buffer_count
+    if p.slots[i].active
+      if p.slots[i].wl_buffer_id != 0
+        start_d: Usize = 0
+        if !msg_builder_begin(b, p.slots[i].wl_buffer_id, buffer_op_destroy, &start_d) or !msg_builder_finish(b, start_d)
+          return false
+        end
+      end
+      swap_slot_deinit(&p.slots[i])
+    end
+    i += 1
+  end
+
+  if state.shm_id == 0
+    return false
+  end
+
+  j: Usize = 0
+  while j < p.buffer_count
+    shm_buf = shm_buffer_empty()
+    if !shm_buffer_create(width, height, &shm_buf)
+      return false
+    end
+
+    start: Usize = 0
+    pool_id = client_state_alloc_id(state)
+    if !msg_builder_begin(b, state.shm_id, sp_shm_op_create_pool, &start) or !msg_builder_put_u32(b, pool_id) or !msg_builder_put_fd(b, shm_buf.fd) or !msg_builder_put_i32(b, shm_buf.byte_len.to_i32) or !msg_builder_finish(b, start)
+      shm_buffer_deinit(&shm_buf)
+      return false
+    end
+
+    buf_id = client_state_alloc_id(state)
+    if !msg_builder_begin(b, pool_id, sp_shm_pool_op_create_buffer, &start) or !msg_builder_put_u32(b, buf_id) or !msg_builder_put_i32(b, 0) or !msg_builder_put_i32(b, width.to_i32) or !msg_builder_put_i32(b, height.to_i32) or !msg_builder_put_i32(b, shm_buf.stride.to_i32) or !msg_builder_put_u32(b, p.pixel_format) or !msg_builder_finish(b, start)
+      shm_buffer_deinit(&shm_buf)
+      return false
+    end
+
+    if !msg_builder_begin(b, pool_id, sp_shm_pool_op_destroy, &start) or !msg_builder_finish(b, start)
+      shm_buffer_deinit(&shm_buf)
+      return false
+    end
+
+    p.slots[j] = SwapSlot.new(true, shm_buf, buf_id, false, 0, p.pixel_format)
+    j += 1
+  end
+
+  p.width = width
+  p.height = height
+  p.has_last_presented_slot = false
+  p.last_presented_slot = 0
+  damage_mark_full(&p.damage)
+  true
+end
+
+# Acquire a free (non-busy) back-buffer slot index for CPU rendering. Returns -1 if all busy.
+@[nogc]
+def surface_pool_acquire_back_buffer(p: Ptr[SurfacePool]) -> I64
+  found = false
+  best: Usize = 0
+  i: Usize = 0
+  while i < p.buffer_count
+    if p.slots[i].active and !p.slots[i].busy
+      if !found
+        best = i
+        found = true
+      else
+        if p.slots[i].age > 0 and (p.slots[best].age == 0 or p.slots[i].age < p.slots[best].age)
+          best = i
+        end
+      end
+    end
+    i += 1
+  end
+  if !found
+    return -1
+  end
+  best.to_i64
+end
+
+@[nogc]
+def surface_pool_slot_buffer(p: Ptr[SurfacePool], slot_idx: Usize) -> Ptr[ShmBuffer]?
+  if slot_idx >= p.buffer_count or !p.slots[slot_idx].active
+    return nil
+  end
+  &p.slots[slot_idx].shm_buf
+end
+
+@[nogc]
+def surface_pool_add_damage(p: Ptr[SurfacePool], rect: WlRect) -> Void
+  damage_add_rect(&p.damage, rect)
+end
+
+@[nogc]
+def surface_pool_encode_present(
+  p: Ptr[SurfacePool],
+  b: Ptr[MessageBuilder],
+  surface_id: U32,
+  slot_idx: Usize
+) -> Bool
+  if surface_id == 0 or slot_idx >= p.buffer_count or !p.slots[slot_idx].active
+    return false
+  end
+  if p.slots[slot_idx].busy
+    return false
+  end
+
+  if !encode_surface_attach(b, surface_id, p.slots[slot_idx].wl_buffer_id, 0, 0)
+    return false
+  end
+
+  if p.damage.full_damage or damage_is_empty(&p.damage)
+    if !encode_surface_damage_buffer(b, surface_id, 0, 0, p.width.to_i32, p.height.to_i32)
+      return false
+    end
+  else
+    i: Usize = 0
+    while i < p.damage.count
+      r = p.damage.rects[i]
+      if !encode_surface_damage_buffer(b, surface_id, r.x, r.y, r.width, r.height)
+        return false
+      end
+      i += 1
+    end
+  end
+
+  if !encode_surface_commit(b, surface_id)
+    return false
+  end
+
+  j: Usize = 0
+  while j < p.buffer_count
+    if p.slots[j].active
+      if j == slot_idx
+        p.slots[j].busy = true
+        p.slots[j].age = 1
+      elsif p.slots[j].age > 0
+        p.slots[j].age = p.slots[j].age + 1
+      end
+    end
+    j += 1
+  end
+
+  damage_reset(&p.damage)
+  p.frame_number = p.frame_number + 1
+  p.has_last_presented_slot = true
+  p.last_presented_slot = slot_idx
+  true
+end
+
+@[nogc]
+def surface_pool_on_buffer_release(p: Ptr[SurfacePool], wl_buffer_id: U32) -> Bool
+  i: Usize = 0
+  while i < p.buffer_count
+    if p.slots[i].active and p.slots[i].wl_buffer_id == wl_buffer_id
+      p.slots[i].busy = false
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def surface_pool_busy_count(p: Ptr[SurfacePool]) -> Usize
+  n: Usize = 0
+  i: Usize = 0
+  while i < p.buffer_count
+    if p.slots[i].active and p.slots[i].busy
+      n += 1
+    end
+    i += 1
+  end
+  n
+end

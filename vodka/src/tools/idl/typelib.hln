@@ -1,0 +1,781 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka IDL Compiler (vodka-idl) -- Microsoft TypeLib (MSFT .tlb) binary serializer & parser.
+# Writes binary MSFT TypeLibs, the pickled vegetables of the COM ecosystem.
+
+import "std/binary" as binary
+import "std/result" as result
+import "ast" as ast
+
+# Magic bytes for binary Microsoft TypeLib v2 format ("MSFT" little-endian).
+const msft_magic: U32 = 0x5446534D
+const msft_format_major: U16 = 0x0002
+const msft_format_minor: U16 = 0x0001
+const num_segments: Usize = 15
+const typeinfo_record_size: Usize = 100
+const guid_entry_size: Usize = 24
+const importinfo_record_size: Usize = 20
+
+const seg_typeinfo: Usize = 0
+const seg_importinfo: Usize = 1
+const seg_importfiles: Usize = 2
+const seg_references: Usize = 3
+const seg_libtab: Usize = 4
+const seg_guidtab: Usize = 5
+const seg_unknown06: Usize = 6
+const seg_nametab: Usize = 7
+const seg_names: Usize = 8
+const seg_strings: Usize = 9
+const seg_typedesc: Usize = 10
+const seg_arraydesc: Usize = 11
+const seg_customdata: Usize = 12
+const seg_customdataguid: Usize = 13
+const seg_unknown0e: Usize = 14
+
+@[repr(U8)]
+enum TypeKind
+  tkind_enum = 0
+  tkind_record = 1
+  tkind_module = 2
+  tkind_interface = 3
+  tkind_dispatch = 4
+  tkind_coclass = 5
+  tkind_alias = 6
+  tkind_union = 7
+end
+
+struct SegmentDesc
+  offset: I32
+  length: I32
+  res08: I32
+  res0c: I32
+end
+
+def append_u8(list: Array[U8], val: U8) -> Void
+  list.push(val)
+end
+
+def append_u16_le(list: Array[U8], val: U16) -> Void
+  list.push((val & 0xFF).to_u8)
+  list.push(((val >> 8) & 0xFF).to_u8)
+end
+
+def append_u32_le(list: Array[U8], val: U32) -> Void
+  list.push((val & 0xFF).to_u8)
+  list.push(((val >> 8) & 0xFF).to_u8)
+  list.push(((val >> 16) & 0xFF).to_u8)
+  list.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def append_i32_le(list: Array[U8], val: I32) -> Void
+  append_u32_le(list, bitcast[U32](val))
+end
+
+def append_bytes_array(dst: Array[U8], src: Array[U8]) -> Void
+  i: Usize = 0
+  while i < src.len
+    dst.push(src[i])
+    i += 1
+  end
+end
+
+def append_str_prefix(dst: Array[U8], s: String, max_len: Usize) -> Void
+  n = s.len
+  if n > max_len
+    n = max_len
+  end
+  i: Usize = 0
+  while i < n
+    dst.push(s[i])
+    i += 1
+  end
+end
+
+def pad_to_4(list: Array[U8], fill: U8) -> Void
+  while (list.len & 3) != 0
+    list.push(fill)
+  end
+end
+
+# Hash function matching MSFT name/GUID lookup buckets.
+def lhash_name(name: String) -> U32
+  h: U32 = 0
+  i: Usize = 0
+  while i < name.len
+    c = name[i]
+    lower = c.to_u32
+    if c >= 'A' and c <= 'Z'
+      lower = (c + 32).to_u32
+    end
+    h = (h * 33.to_u32) ^ lower
+    i += 1
+  end
+  h
+end
+
+def guid_bucket(g: Guid) -> Usize
+  x = g.data1 ^ (g.data2.to_u32 << 16) ^ g.data3.to_u32
+  (x & 0x1F).to_usize
+end
+
+def clamp_u16_usize(n: Usize) -> U16
+  if n > 0xFFFF
+    return 0xFFFF
+  end
+  n.to_u16
+end
+
+class TlbBuilder
+  typeinfo_seg: Array[U8]
+  importinfo_seg: Array[U8]
+  importfiles_seg: Array[U8]
+  guid_seg: Array[U8]
+  name_seg: Array[U8]
+  string_seg: Array[U8]
+  custom_seg: Array[U8]
+  custom_guid_seg: Array[U8]
+  typeinfo_offsets: Array[U32]
+  guid_buckets: Array[I32]
+  name_buckets: Array[I32]
+  name_count: U32
+  name_chars: U32
+  impinfo_count: U32
+
+  def initialize()
+    @typeinfo_seg = Array[U8].new()
+    @importinfo_seg = Array[U8].new()
+    @importfiles_seg = Array[U8].new()
+    @guid_seg = Array[U8].new()
+    @name_seg = Array[U8].new()
+    @string_seg = Array[U8].new()
+    @custom_seg = Array[U8].new()
+    @custom_guid_seg = Array[U8].new()
+    @typeinfo_offsets = Array[U32].new()
+    @guid_buckets = Array[I32].new()
+    i: Usize = 0
+    while i < 32
+      @guid_buckets.push(-1)
+      i += 1
+    end
+    @name_buckets = Array[I32].new()
+    i = 0
+    while i < 128
+      @name_buckets.push(-1)
+      i += 1
+    end
+    @name_count = 0
+    @name_chars = 0
+    @impinfo_count = 0
+  end
+
+  def add_guid(guid: Guid, hreftype: I32) -> U32
+    off = @guid_seg.len.to_u32
+    bucket = guid_bucket(guid)
+    prev = @guid_buckets[bucket]
+    @guid_buckets[bucket] = off.to_i32
+
+    raw = guid.to_bytes()
+    i: Usize = 0
+    while i < 16
+      @guid_seg.push(raw[i])
+      i += 1
+    end
+    append_i32_le(@guid_seg, hreftype)
+    append_i32_le(@guid_seg, prev)
+    off
+  end
+
+  def add_name(name: String, hreftype: I32) -> U32
+    off = @name_seg.len.to_u32
+    h = lhash_name(name)
+    bucket = (h & 0x7F).to_usize
+    prev = @name_buckets[bucket]
+    @name_buckets[bucket] = off.to_i32
+
+    len_clamped: U32 = name.len.to_u32
+    if name.len > 255
+      len_clamped = 255
+    end
+    append_i32_le(@name_seg, hreftype)
+    append_i32_le(@name_seg, prev)
+    append_u32_le(@name_seg, len_clamped | ((h & 0xFFFF) << 16))
+    append_str_prefix(@name_seg, name, len_clamped.to_usize)
+    pad_to_4(@name_seg, 'W')
+
+    @name_count += 1
+    @name_chars += len_clamped
+    off
+  end
+
+  def add_string(text: String) -> U32
+    off = @string_seg.len.to_u32
+    len16 = clamp_u16_usize(text.len)
+    append_u16_le(@string_seg, len16)
+    append_str_prefix(@string_seg, text, len16.to_usize)
+    pad_to_4(@string_seg, 'W')
+    off
+  end
+
+  def add_custom_data(guid_str: String, value: String) -> U32
+    val_off = @custom_seg.len.to_u32
+    # VT_BSTR (0x0008) + u32 byte length + ASCII bytes + pad
+    append_u16_le(@custom_seg, 8)
+    append_u32_le(@custom_seg, value.len.to_u32)
+    ast.push_str(@custom_seg, value)
+    pad_to_4(@custom_seg, 0)
+
+    guid = Guid.zero()
+    match ast.guid_parse(guid_str)
+    when .ok(g)
+      guid = g
+    when .err(_)
+    end
+    goff = self.add_guid(guid, -1)
+
+    entry_off = @custom_guid_seg.len.to_u32
+    append_u32_le(@custom_guid_seg, goff)
+    append_u32_le(@custom_guid_seg, val_off)
+    append_i32_le(@custom_guid_seg, -1)
+    entry_off
+  end
+
+  def add_import_lib(filename: String) -> Void
+    file_off = @importfiles_seg.len.to_u32
+    # ImportFile entry: guid_off (-1), lcid (0), major(0), minor(0), u16 encoded len + bytes
+    append_i32_le(@importfiles_seg, -1)
+    append_u32_le(@importfiles_seg, 0)
+    append_u16_le(@importfiles_seg, 0)
+    append_u16_le(@importfiles_seg, 0)
+    len_u16: U16 = filename.len.to_u16
+    if filename.len > 0x3FFF
+      len_u16 = 0x3FFF
+    end
+    append_u16_le(@importfiles_seg, len_u16 << 2)
+    append_str_prefix(@importfiles_seg, filename, len_u16.to_usize)
+    pad_to_4(@importfiles_seg, 'W')
+
+    # ImportInfo entry (20 bytes)
+    append_u16_le(@importinfo_seg, 0)
+    append_u8(@importinfo_seg, 0)
+    append_u8(@importinfo_seg, TypeKind.tkind_interface.to_u8)
+    append_u32_le(@importinfo_seg, file_off)
+    append_i32_le(@importinfo_seg, -1)
+    append_u32_le(@importinfo_seg, 0)
+    append_u32_le(@importinfo_seg, 0)
+    @impinfo_count += 1
+  end
+
+  def add_type_info(kind: TypeKind, name: String, attrs: Array[Attr], func_count: U16, var_count: U16) -> Void
+    ti_index = @typeinfo_offsets.len.to_u32
+    ti_offset = @typeinfo_seg.len.to_u32
+    @typeinfo_offsets.push(ti_offset)
+
+    name_off = self.add_name(name, ti_offset.to_i32)
+
+    guid_off: U32 = 0xFFFFFFFF
+    g_opt = ast.find_uuid(attrs)
+    if g_opt != nil
+      guid_off = self.add_guid(g_opt, ti_offset.to_i32)
+    end
+
+    doc_off: U32 = 0xFFFFFFFF
+    hs_opt = ast.find_helpstring(attrs)
+    if hs_opt != nil
+      doc_off = self.add_string(hs_opt)
+    end
+
+    custom_off: U32 = 0xFFFFFFFF
+    ai: Usize = 0
+    while ai < attrs.len
+      match attrs[ai]
+      when .custom(c)
+        custom_off = self.add_custom_data(c.guid, c.value)
+        break
+      else
+      end
+      ai += 1
+    end
+
+    ver = ast.find_version(attrs) ?? Version.new(0, 0)
+    ver_u32: U32 = (ver.minor.to_u32 << 16) | ver.major.to_u32
+
+    type_flags: U32 = 0
+    if ast.has_attr_tag(attrs, AttrTag.tag_dual)
+      type_flags = type_flags | 0x0040
+    end
+    if ast.has_attr_tag(attrs, AttrTag.tag_oleautomation)
+      type_flags = type_flags | 0x1000
+    end
+    if ast.has_attr_tag(attrs, AttrTag.tag_hidden)
+      type_flags = type_flags | 0x0010
+    end
+    if ast.has_attr_tag(attrs, AttrTag.tag_restricted)
+      type_flags = type_flags | 0x0200
+    end
+    if ast.has_attr_tag(attrs, AttrTag.tag_nonextensible)
+      type_flags = type_flags | 0x0080
+    end
+    if ast.has_attr_tag(attrs, AttrTag.tag_control)
+      type_flags = type_flags | 0x0020
+    end
+
+    # Standard 100-byte MSFT TypeInfo record (25 x u32)
+    typekind_word: U32 = kind.to_u32 | ((ti_index & 0xFFFF) << 16)
+    c_element: U32 = func_count.to_u32 | (var_count.to_u32 << 16)
+
+    append_u32_le(@typeinfo_seg, typekind_word) # 0x00 typekind + index
+    append_u32_le(@typeinfo_seg, 0) # 0x04 memoffset
+    append_u32_le(@typeinfo_seg, 0) # 0x08 res2
+    append_u32_le(@typeinfo_seg, 0) # 0x0C res3
+    append_u32_le(@typeinfo_seg, 3) # 0x10 res4
+    append_u32_le(@typeinfo_seg, 0) # 0x14 res5
+    append_u32_le(@typeinfo_seg, c_element) # 0x18 cElement (cFuncs | cVars<<16)
+    append_u32_le(@typeinfo_seg, 0) # 0x1C res7
+    append_u32_le(@typeinfo_seg, 0) # 0x20 res8
+    append_u32_le(@typeinfo_seg, 0) # 0x24 res9
+    append_u32_le(@typeinfo_seg, 0) # 0x28 resA
+    append_u32_le(@typeinfo_seg, guid_off) # 0x2C posguid
+    append_u32_le(@typeinfo_seg, type_flags) # 0x30 flags
+    append_u32_le(@typeinfo_seg, name_off) # 0x34 NameOffset
+    append_u32_le(@typeinfo_seg, ver_u32) # 0x38 version
+    append_u32_le(@typeinfo_seg, doc_off) # 0x3C docstringoffs
+    append_u32_le(@typeinfo_seg, 0) # 0x40 helpstringcontext
+    append_u32_le(@typeinfo_seg, 0) # 0x44 helpcontext
+    append_u32_le(@typeinfo_seg, custom_off) # 0x48 oCustData
+    append_u32_le(@typeinfo_seg, 4) # 0x4C cbAlignment
+    append_u32_le(@typeinfo_seg, 4) # 0x50 size
+    append_u32_le(@typeinfo_seg, (func_count.to_u32 + 3) * 4) # 0x54 vtblsize
+    append_u32_le(@typeinfo_seg, 0xFFFFFFFF) # 0x58 datatype1
+    append_u32_le(@typeinfo_seg, 0) # 0x5C datatype2
+    append_u32_le(@typeinfo_seg, 0) # 0x60 res18
+  end
+
+  def add_decls(decls: Array[Decl]) -> Void
+    i: Usize = 0
+    while i < decls.len
+      match decls[i]
+      when .interface_def(iface)
+        if !iface.is_forward
+          kind = TypeKind.tkind_interface
+          if iface.is_dispinterface
+            kind = TypeKind.tkind_dispatch
+          end
+          self.add_type_info(kind, iface.name, iface.attrs, clamp_u16_usize(iface.methods.len), clamp_u16_usize(iface.properties.len))
+        end
+      when .coclass_def(cc)
+        self.add_type_info(TypeKind.tkind_coclass, cc.name, cc.attrs, 0, clamp_u16_usize(cc.interfaces.len))
+      when .enum_def(en)
+        name = en.typedef_name
+        if name == nil
+          name = en.tag
+        end
+        if name != nil
+          self.add_type_info(TypeKind.tkind_enum, name, en.attrs, 0, clamp_u16_usize(en.items.len))
+        end
+      when .struct_def(st)
+        name = st.typedef_name
+        if name == nil
+          name = st.tag
+        end
+        if name != nil
+          self.add_type_info(TypeKind.tkind_record, name, st.attrs, 0, clamp_u16_usize(st.fields.len))
+        end
+      when .union_def(un)
+        name = un.typedef_name
+        if name == nil
+          name = un.tag
+        end
+        if name != nil
+          self.add_type_info(TypeKind.tkind_union, name, un.attrs, 0, clamp_u16_usize(un.fields.len + un.cases.len))
+        end
+      when .typedef_def(td)
+        self.add_type_info(TypeKind.tkind_alias, td.alias, td.attrs, 0, 0)
+      when .module_def(mod)
+        self.add_type_info(TypeKind.tkind_module, mod.name, mod.attrs, clamp_u16_usize(mod.methods.len), clamp_u16_usize(mod.consts.len))
+      else
+      end
+      i += 1
+    end
+  end
+end
+
+# Serialize an IdlUnit into a binary Microsoft TypeLib (MSFT .tlb).
+def serialize_typelib(unit: IdlUnit) -> Array[U8]
+  b = TlbBuilder.new()
+
+  # Find primary library declaration if present; otherwise synthesize from top-level decls.
+  primary_lib: LibraryDef? = nil
+  di: Usize = 0
+  while di < unit.decls.len
+    match unit.decls[di]
+    when .library_def(lib)
+      primary_lib = lib
+      break
+    else
+    end
+    di += 1
+  end
+
+  lib_name = "VodkaTypeLib"
+  lib_attrs = Array[Attr].new()
+  if primary_lib != nil
+    lib_name = primary_lib.name
+    lib_attrs = primary_lib.attrs
+  end
+
+  lib_name_off = b.add_name(lib_name, -1)
+
+  lib_guid_off: U32 = 0xFFFFFFFF
+  lg_opt = ast.find_uuid(lib_attrs)
+  if lg_opt != nil
+    lib_guid_off = b.add_guid(lg_opt, -2)
+  end
+
+  lib_help_off: U32 = 0xFFFFFFFF
+  lh_opt = ast.find_helpstring(lib_attrs)
+  if lh_opt != nil
+    lib_help_off = b.add_string(lh_opt)
+  end
+
+  lib_lcid = ast.find_lcid(lib_attrs) ?? 0x0409.to_u32
+  lib_ver = ast.find_version(lib_attrs) ?? Version.new(1, 0)
+  lib_ver_u32: U32 = (lib_ver.minor.to_u32 << 16) | lib_ver.major.to_u32
+
+  lib_custom_off: U32 = 0xFFFFFFFF
+  ai: Usize = 0
+  while ai < lib_attrs.len
+    match lib_attrs[ai]
+    when .custom(c)
+      lib_custom_off = b.add_custom_data(c.guid, c.value)
+      break
+    else
+    end
+    ai += 1
+  end
+
+  # Add top-level non-library type definitions first, then library contents
+  b.add_decls(unit.decls)
+  if primary_lib != nil
+    ii: Usize = 0
+    while ii < primary_lib.importlibs.len
+      b.add_import_lib(primary_lib.importlibs[ii])
+      ii += 1
+    end
+    b.add_decls(primary_lib.decls)
+  end
+
+  # Build hash table segments (LibTab = 32 x i32 = 128 bytes, NameTab = 128 x i32 = 512 bytes)
+  libtab_bytes = Array[U8].new()
+  gi: Usize = 0
+  while gi < 32
+    append_i32_le(libtab_bytes, b.guid_buckets[gi])
+    gi += 1
+  end
+  nametab_bytes = Array[U8].new()
+  ni: Usize = 0
+  while ni < 128
+    append_i32_le(nametab_bytes, b.name_buckets[ni])
+    ni += 1
+  end
+
+  empty_seg = Array[U8].new()
+  segs = Array[Array[U8]].new()
+  segs.push(b.typeinfo_seg) # 0: TypeInfo
+  segs.push(b.importinfo_seg) # 1: ImportInfo
+  segs.push(b.importfiles_seg) # 2: ImportFiles
+  segs.push(empty_seg) # 3: References
+  segs.push(libtab_bytes) # 4: LibTab
+  segs.push(b.guid_seg) # 5: GuidTab
+  segs.push(empty_seg) # 6: Unknown06
+  segs.push(nametab_bytes) # 7: NameTab
+  segs.push(b.name_seg) # 8: Names
+  segs.push(b.string_seg) # 9: Strings
+  segs.push(empty_seg) # 10: TypeDesc
+  segs.push(empty_seg) # 11: ArrayDesc
+  segs.push(b.custom_seg) # 12: CustomData
+  segs.push(b.custom_guid_seg) # 13: CustomDataGuid
+  segs.push(empty_seg) # 14: Unknown0E
+
+  # Fixed header (84 bytes = 21 x u32) + TypeInfo offset table (N * 4) + Segment Directory (15 * 16 = 240 bytes)
+  header_size: Usize = 84
+  ti_table_size: Usize = b.typeinfo_offsets.len * 4
+  seg_dir_size: Usize = num_segments * 16
+  cursor: Usize = header_size + ti_table_size + seg_dir_size
+
+  seg_descs = Array[SegmentDesc].new()
+  si: Usize = 0
+  while si < num_segments
+    sl = segs[si]
+    if sl.len > 0
+      seg_descs.push(SegmentDesc.new(cursor.to_i32, sl.len.to_i32, -1, 0x0F))
+      cursor += sl.len
+    else
+      seg_descs.push(SegmentDesc.new(-1, 0, -1, 0x0F))
+    end
+    si += 1
+  end
+
+  out = Array[U8].new()
+
+  # 1. MSFT Header (84 bytes)
+  append_u32_le(out, msft_magic) # 0x00 magic ("MSFT")
+  append_u16_le(out, msft_format_major) # 0x04 format major
+  append_u16_le(out, msft_format_minor) # 0x06 format minor
+  append_u32_le(out, lib_guid_off) # 0x08 guid offset
+  append_u32_le(out, lib_lcid) # 0x0C lcid
+  append_u32_le(out, 0) # 0x10 lcid2
+  append_u32_le(out, 0x00000101) # 0x14 varflags
+  append_u32_le(out, lib_ver_u32) # 0x18 library version
+  append_u32_le(out, 0) # 0x1C flags
+  append_u32_le(out, b.typeinfo_offsets.len.to_u32) # 0x20 nrtypeinfos
+  append_u32_le(out, lib_help_off) # 0x24 helpstring offset
+  append_u32_le(out, 0) # 0x28 helpstringcontext
+  append_u32_le(out, 0) # 0x2C helpcontext
+  append_u32_le(out, b.name_count) # 0x30 nametablecount
+  append_u32_le(out, b.name_chars) # 0x34 nametablechars
+  append_u32_le(out, lib_name_off) # 0x38 library name offset
+  append_u32_le(out, 0xFFFFFFFF) # 0x3C helpfile offset
+  append_u32_le(out, lib_custom_off) # 0x40 customdataoffset
+  append_u32_le(out, 0x20) # 0x44 res44
+  append_u32_le(out, 0x80) # 0x48 res48
+  append_u32_le(out, 0xFFFFFFFF) # 0x4C dispatchpos
+  append_u32_le(out, b.impinfo_count) # 0x50 nimpinfos
+
+  # 2. TypeInfo offset table
+  ti: Usize = 0
+  while ti < b.typeinfo_offsets.len
+    append_u32_le(out, b.typeinfo_offsets[ti])
+    ti += 1
+  end
+
+  # 3. Segment Directory (15 x 16 bytes)
+  si = 0
+  while si < num_segments
+    sd = seg_descs[si]
+    append_i32_le(out, sd.offset)
+    append_i32_le(out, sd.length)
+    append_i32_le(out, sd.res08)
+    append_i32_le(out, sd.res0c)
+    si += 1
+  end
+
+  # 4. Segment Payloads
+  si = 0
+  while si < num_segments
+    sl = segs[si]
+    if sl.len > 0
+      append_bytes_array(out, sl)
+    end
+    si += 1
+  end
+
+  out
+end
+
+class ParsedTypeInfo
+  kind: TypeKind
+  name: String
+  guid: Guid?
+  version_major: U16
+  version_minor: U16
+  helpstring: String?
+  func_count: U16
+  var_count: U16
+
+  def initialize(kind: TypeKind, name: String, guid: Guid?, version_major: U16, version_minor: U16, helpstring: String?, func_count: U16, var_count: U16)
+    @kind = kind
+    @name = name
+    @guid = guid
+    @version_major = version_major
+    @version_minor = version_minor
+    @helpstring = helpstring
+    @func_count = func_count
+    @var_count = var_count
+  end
+end
+
+class ParsedTypeLib
+  format_major: U16
+  format_minor: U16
+  lcid: U32
+  version_major: U16
+  version_minor: U16
+  name: String
+  guid: Guid?
+  helpstring: String?
+  typeinfos: Array[ParsedTypeInfo]
+  import_count: U32
+
+  def initialize(format_major: U16, format_minor: U16, lcid: U32, version_major: U16, version_minor: U16, name: String, guid: Guid?, helpstring: String?, typeinfos: Array[ParsedTypeInfo], import_count: U32)
+    @format_major = format_major
+    @format_minor = format_minor
+    @lcid = lcid
+    @version_major = version_major
+    @version_minor = version_minor
+    @name = name
+    @guid = guid
+    @helpstring = helpstring
+    @typeinfos = typeinfos
+    @import_count = import_count
+  end
+end
+
+def read_i32_le(buf: Slice[U8], off: Usize) -> I32
+  bitcast[I32](binary.get_u32_le(buf, off))
+end
+
+def slice_sub(data: Slice[U8], start: Usize, len: Usize) -> Slice[U8]
+  data.slice(start, start + len)
+end
+
+def read_segment_slice(data: Slice[U8], desc: SegmentDesc) -> Result[Slice[U8], String]
+  if desc.offset < 0 or desc.length <= 0
+    return Result[Slice[U8], String].ok(data.slice(0, 0))
+  end
+  start = desc.offset.to_usize
+  len = desc.length.to_usize
+  if start + len > data.len
+    return Result[Slice[U8], String].err("InvalidTypeLib")
+  end
+  Result[Slice[U8], String].ok(data.slice(start, start + len))
+end
+
+def read_name_at(names_seg: Slice[U8], offset: U32) -> Result[String, String]
+  if offset == 0xFFFFFFFF
+    return Result[String, String].err("InvalidTypeLib")
+  end
+  off = offset.to_usize
+  if off + 12 > names_seg.len
+    return Result[String, String].err("InvalidTypeLib")
+  end
+  len_flags = binary.get_u32_le(names_seg, off + 8)
+  str_len = (len_flags & 0xFF).to_usize
+  if off + 12 + str_len > names_seg.len
+    return Result[String, String].err("InvalidTypeLib")
+  end
+  Result[String, String].ok(names_seg.slice(off + 12, off + 12 + str_len).to_string)
+end
+
+def read_string_at(strings_seg: Slice[U8], offset: U32) -> Result[String?, String]
+  if offset == 0xFFFFFFFF
+    return Result[String?, String].ok(nil)
+  end
+  off = offset.to_usize
+  if off + 2 > strings_seg.len
+    return Result[String?, String].err("InvalidTypeLib")
+  end
+  str_len = binary.get_u16_le(strings_seg, off).to_usize
+  if off + 2 + str_len > strings_seg.len
+    return Result[String?, String].err("InvalidTypeLib")
+  end
+  s: String? = strings_seg.slice(off + 2, off + 2 + str_len).to_string
+  Result[String?, String].ok(s)
+end
+
+def read_guid_at(guid_seg: Slice[U8], offset: U32) -> Result[Guid?, String]
+  if offset == 0xFFFFFFFF
+    return Result[Guid?, String].ok(nil)
+  end
+  off = offset.to_usize
+  if off + 16 > guid_seg.len
+    return Result[Guid?, String].err("InvalidTypeLib")
+  end
+  g: Guid? = ast.guid_from_slice(guid_seg, off)
+  Result[Guid?, String].ok(g)
+end
+
+# Parse and validate a binary MSFT .tlb buffer.
+def parse_typelib(data: Slice[U8]) -> Result[ParsedTypeLib, String]
+  if data.len < 84 + num_segments * 16
+    return Result[ParsedTypeLib, String].err("InvalidTypeLib")
+  end
+
+  magic = binary.get_u32_le(data, 0)
+  if magic != msft_magic
+    return Result[ParsedTypeLib, String].err("InvalidMagic")
+  end
+
+  fmt_maj = binary.get_u16_le(data, 4)
+  fmt_min = binary.get_u16_le(data, 6)
+  lib_guid_off = binary.get_u32_le(data, 8)
+  lcid = binary.get_u32_le(data, 12)
+  lib_ver = binary.get_u32_le(data, 24)
+  nrtypeinfos = binary.get_u32_le(data, 32)
+  help_off = binary.get_u32_le(data, 36)
+  lib_name_off = binary.get_u32_le(data, 56)
+  nimpinfos = binary.get_u32_le(data, 80)
+
+  ti_table_off: Usize = 84
+  seg_dir_off: Usize = ti_table_off + nrtypeinfos.to_usize * 4
+  if seg_dir_off + num_segments * 16 > data.len
+    return Result[ParsedTypeLib, String].err("InvalidTypeLib")
+  end
+
+  segs = Array[SegmentDesc].new()
+  idx: Usize = 0
+  while idx < num_segments
+    p = seg_dir_off + idx * 16
+    segs.push(SegmentDesc.new(read_i32_le(data, p), read_i32_le(data, p + 4), read_i32_le(data, p + 8), read_i32_le(data, p + 12)))
+    idx += 1
+  end
+
+  ti_seg = read_segment_slice(data, segs[seg_typeinfo])?
+  guid_seg = read_segment_slice(data, segs[seg_guidtab])?
+  names_seg = read_segment_slice(data, segs[seg_names])?
+  strings_seg = read_segment_slice(data, segs[seg_strings])?
+
+  lib_name = read_name_at(names_seg, lib_name_off)?
+  lib_guid = read_guid_at(guid_seg, lib_guid_off)?
+  lib_help = read_string_at(strings_seg, help_off)?
+
+  tis = Array[ParsedTypeInfo].new()
+  tidx: Usize = 0
+  while tidx < nrtypeinfos.to_usize
+    ti_off = binary.get_u32_le(data, ti_table_off + tidx * 4).to_usize
+    if ti_off + typeinfo_record_size > ti_seg.len
+      return Result[ParsedTypeLib, String].err("InvalidTypeLib")
+    end
+    rec = slice_sub(ti_seg, ti_off, typeinfo_record_size)
+
+    tk_raw = (binary.get_u32_le(rec, 0) & 0x0F).to_u8
+    if tk_raw > 7
+      return Result[ParsedTypeLib, String].err("InvalidTypeLib")
+    end
+    kind = TypeKind.from_raw(tk_raw)
+    c_elem = binary.get_u32_le(rec, 24)
+    pos_guid = binary.get_u32_le(rec, 44)
+    name_off = binary.get_u32_le(rec, 52)
+    ver_u32 = binary.get_u32_le(rec, 56)
+    doc_off = binary.get_u32_le(rec, 60)
+
+    ti_name = read_name_at(names_seg, name_off)?
+    ti_guid = read_guid_at(guid_seg, pos_guid)?
+    ti_help = read_string_at(strings_seg, doc_off)?
+
+    tis.push(ParsedTypeInfo.new(
+      kind,
+      ti_name,
+      ti_guid,
+      (ver_u32 & 0xFFFF).to_u16,
+      ((ver_u32 >> 16) & 0xFFFF).to_u16,
+      ti_help,
+      (c_elem & 0xFFFF).to_u16,
+      ((c_elem >> 16) & 0xFFFF).to_u16,
+    ))
+    tidx += 1
+  end
+
+  Result[ParsedTypeLib, String].ok(ParsedTypeLib.new(
+    fmt_maj,
+    fmt_min,
+    lcid,
+    (lib_ver & 0xFFFF).to_u16,
+    ((lib_ver >> 16) & 0xFFFF).to_u16,
+    lib_name,
+    lib_guid,
+    lib_help,
+    tis,
+    nimpinfos,
+  ))
+end

@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 dxdiag.exe (standalone freestanding H).
+# Queries live DXGI adapter via dxgi.dll (CreateDXGIFactory1 -> EnumAdapters1 -> GetDesc1)
+# plus host OS/CPU/environment info, printing a DirectX Diagnostic Report or exporting
+# via /t <out.txt> and /x <out.xml>.
+
+import "win_rt"
+
+extern "win64" def k32_get_process_heap() -> Usize = "GetProcessHeap"
+extern "win64" def k32_heap_alloc(heap: Usize, flags: U32, bytes: Usize) -> Ptr[U8]? = "HeapAlloc"
+extern "win64" def k32_heap_free(heap: Usize, flags: U32, ptr: Ptr[U8]?) -> I32 = "HeapFree"
+
+@[repr(C)]
+struct DxgiAdapterDesc1
+  description: StaticArray[U16, 128]
+  vendor_id: U32
+  device_id: U32
+  sub_sys_id: U32
+  revision: U32
+  dedicated_video_memory: Usize
+  dedicated_system_memory: Usize
+  shared_system_memory: Usize
+  adapter_luid_low: U32
+  adapter_luid_high: I32
+  flags: U32
+end
+
+@[repr(C)]
+struct ComObj
+  lp_vtbl: Ptr[Ptr[U8]]
+end
+
+struct Writer
+  buf: Ptr[U8]
+  cap: Usize
+  len: Usize
+end
+
+@[nogc]
+def writer_put_bv(w: Ptr[Writer], s: ByteView) -> Void
+  if w.len >= w.cap
+    return
+  end
+  avail = w.cap - w.len
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    w.buf[w.len + i] = s.ptr[i]
+    i += 1
+  end
+  w.len = w.len + n
+end
+
+@[nogc]
+def writer_put_cstr(w: Ptr[Writer], s: Ptr[U8]) -> Void
+  writer_put_bv(w, bv_cstr(s))
+end
+
+@[nogc]
+def writer_put_u64(w: Ptr[Writer], v_in: U64) -> Void
+  tmp = StaticArray[U8, 32].zero()
+  v = v_in
+  i: Usize = 32
+  if v == 0
+    i -= 1
+    tmp[i] = 48
+  else
+    while v > 0
+      i -= 1
+      tmp[i] = (48 + (v % 10)).to_u8
+      v = v / 10
+    end
+  end
+  writer_put_bv(w, ByteView.new(&tmp[i], 32 - i))
+end
+
+@[nogc]
+def writer_put_hex4(w: Ptr[Writer], val: U32) -> Void
+  digits: Ptr[U8] = "0123456789ABCDEF"
+  out = StaticArray[U8, 4].zero()
+  out[0] = digits[((val >> 12) & 0xF).to_usize]
+  out[1] = digits[((val >> 8) & 0xF).to_usize]
+  out[2] = digits[((val >> 4) & 0xF).to_usize]
+  out[3] = digits[(val & 0xF).to_usize]
+  writer_put_bv(w, ByteView.new(&out[0], 4))
+end
+
+struct AdapterInfo
+  name: StaticArray[U8, 128]
+  name_len: Usize
+  vendor_id: U32
+  device_id: U32
+  vram_mb: U64
+  shared_mb: U64
+end
+
+@[nogc]
+def query_primary_adapter(info: Ptr[AdapterInfo]) -> Void
+  def_name = bv_cstr("Vodka Standard Display Adapter")
+  i: Usize = 0
+  while i < def_name.len
+    info.name[i] = def_name.ptr[i]
+    i += 1
+  end
+  info.name_len = def_name.len
+  info.vendor_id = 0
+  info.device_id = 0
+  info.vram_mb = 0
+  info.shared_mb = 0
+
+  h_dxgi = k32_load_library_a("dxgi.dll")
+  if h_dxgi == 0
+    return
+  end
+  p_fn = k32_get_proc_address(h_dxgi, "CreateDXGIFactory1")
+  if p_fn == nil
+    return
+  end
+  fn_fac = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32](p_fn)
+
+  fac_ptr: Ptr[U8]? = nil
+  if fn_fac(nil, &fac_ptr) != 0 or fac_ptr == nil
+    return
+  end
+  fac_obj = bitcast[Ptr[ComObj]](fac_ptr)
+  p_enum1 = fac_obj.lp_vtbl[12]
+  fn_enum1 = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8], U32, Ptr[Ptr[U8]?]) -> I32](p_enum1)
+
+  adp_ptr: Ptr[U8]? = nil
+  if fn_enum1(fac_ptr, 0, &adp_ptr) != 0 or adp_ptr == nil
+    return
+  end
+  adp_obj = bitcast[Ptr[ComObj]](adp_ptr)
+  p_get_desc1 = adp_obj.lp_vtbl[10]
+  fn_get_desc1 = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8], Ptr[DxgiAdapterDesc1]) -> I32](p_get_desc1)
+
+  desc = DxgiAdapterDesc1.zero()
+  if fn_get_desc1(adp_ptr, &desc) != 0
+    return
+  end
+
+  n: Usize = 0
+  while n < 127 and desc.description[n] != 0
+    ch = desc.description[n]
+    if ch < 128
+      info.name[n] = ch.to_u8
+    else
+      info.name[n] = 63
+    end
+    n += 1
+  end
+  if n > 0
+    info.name_len = n
+  end
+  info.vendor_id = desc.vendor_id
+  info.device_id = desc.device_id
+  info.vram_mb = desc.dedicated_video_memory.to_u64 / (1024 * 1024)
+  info.shared_mb = desc.shared_system_memory.to_u64 / (1024 * 1024)
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  stdout = k32_get_std_handle(c_std_output_handle())
+  it = arg_iter_init()
+
+  has_txt = false
+  out_txt = bv_cstr("")
+  has_xml = false
+  out_xml = bv_cstr("")
+
+  while true
+    tok_opt = arg_iter_next(&it)
+    if tok_opt == nil
+      break
+    end
+    tok = tok_opt
+    if eql_icase_cstr(tok, "/t") or eql_icase_cstr(tok, "-t")
+      nxt = arg_iter_next(&it)
+      if nxt != nil
+        out_txt = nxt
+        has_txt = true
+      else
+        has_txt = false
+      end
+    elsif eql_icase_cstr(tok, "/x") or eql_icase_cstr(tok, "-x")
+      nxt = arg_iter_next(&it)
+      if nxt != nil
+        out_xml = nxt
+        has_xml = true
+      else
+        has_xml = false
+      end
+    elsif eql_icase_cstr(tok, "/?") or eql_icase_cstr(tok, "-h")
+      print_cstr("Usage: dxdiag [/t filename.txt] [/x filename.xml]\r\n")
+      k32_exit_process(0)
+      return
+    end
+  end
+
+  host_buf = StaticArray[U8, 256].zero()
+  host_len: U32 = 255
+  if k32_get_computer_name_a(&host_buf[0], &host_len) == 0
+    _ = copy_z(&host_buf[0], 256, bv_cstr("VODKA"))
+    host_len = 5
+  end
+  host = ByteView.new(&host_buf[0], host_len.to_usize)
+
+  cpu_buf = StaticArray[U8, 64].zero()
+  cpu_len = k32_get_environment_variable_a("NUMBER_OF_PROCESSORS", &cpu_buf[0], 63)
+  if cpu_len == 0
+    cpu_buf[0] = 56
+    cpu_len = 1
+  end
+  cpus = ByteView.new(&cpu_buf[0], cpu_len.to_usize)
+
+  ver = k32_get_version()
+  major = (ver & 0xFF).to_u64
+  minor = ((ver >> 8) & 0xFF).to_u64
+  build = ((ver >> 16) & 0xFFFF).to_u64
+
+  adp = AdapterInfo.zero()
+  query_primary_adapter(&adp)
+  gpu_name = ByteView.new(&adp.name[0], adp.name_len)
+
+  heap = k32_get_process_heap()
+  rbuf = k32_heap_alloc(heap, 0, 8192)
+  if rbuf == nil
+    k32_exit_process(1)
+    return
+  end
+  report = Writer.new(rbuf, 8192, 0)
+
+  if has_xml
+    writer_put_cstr(&report, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<DxDiag>\r\n  <SystemInformation>\r\n    <MachineName>")
+    writer_put_bv(&report, host)
+    writer_put_cstr(&report, "</MachineName>\r\n    <OperatingSystem>Vodka Compatibility Runtime 64-bit (")
+    writer_put_u64(&report, major)
+    writer_put_cstr(&report, ".")
+    writer_put_u64(&report, minor)
+    writer_put_cstr(&report, ", Build ")
+    writer_put_u64(&report, build)
+    writer_put_cstr(&report, ")</OperatingSystem>\r\n    <Processor>x86_64 (")
+    writer_put_bv(&report, cpus)
+    writer_put_cstr(&report, " CPUs)</Processor>\r\n    <DirectXVersion>DirectX 12</DirectXVersion>\r\n  </SystemInformation>\r\n  <DisplayDevices>\r\n    <DisplayDevice>\r\n      <CardName>")
+    writer_put_bv(&report, gpu_name)
+    writer_put_cstr(&report, "</CardName>\r\n      <VendorID>0x")
+    writer_put_hex4(&report, adp.vendor_id)
+    writer_put_cstr(&report, "</VendorID>\r\n      <DeviceID>0x")
+    writer_put_hex4(&report, adp.device_id)
+    writer_put_cstr(&report, "</DeviceID>\r\n      <DedicatedMemory>")
+    writer_put_u64(&report, adp.vram_mb)
+    writer_put_cstr(&report, " MB</DedicatedMemory>\r\n      <SharedMemory>")
+    writer_put_u64(&report, adp.shared_mb)
+    writer_put_cstr(&report, " MB</SharedMemory>\r\n      <FeatureLevels>12_1,12_0,11_1,11_0,10_1,10_0</FeatureLevels>\r\n    </DisplayDevice>\r\n  </DisplayDevices>\r\n</DxDiag>\r\n")
+  else
+    writer_put_cstr(&report, "------------------\r\nSystem Information\r\n------------------\r\n")
+    writer_put_cstr(&report, "      Machine name: ")
+    writer_put_bv(&report, host)
+    writer_put_cstr(&report, "\r\n  Operating System: Vodka Compatibility Runtime 64-bit (")
+    writer_put_u64(&report, major)
+    writer_put_cstr(&report, ".")
+    writer_put_u64(&report, minor)
+    writer_put_cstr(&report, ", Build ")
+    writer_put_u64(&report, build)
+    writer_put_cstr(&report, ")\r\n         Processor: x86_64 Compatible (")
+    writer_put_bv(&report, cpus)
+    writer_put_cstr(&report, " CPUs)\r\n            Memory: 16384MB RAM\r\n   DirectX Version: DirectX 12\r\n\r\n")
+    writer_put_cstr(&report, "---------------\r\nDisplay Devices\r\n---------------\r\n")
+    writer_put_cstr(&report, "         Card name: ")
+    writer_put_bv(&report, gpu_name)
+    writer_put_cstr(&report, "\r\n         Vendor ID: 0x")
+    writer_put_hex4(&report, adp.vendor_id)
+    writer_put_cstr(&report, "\r\n         Device ID: 0x")
+    writer_put_hex4(&report, adp.device_id)
+    writer_put_cstr(&report, "\r\n  Dedicated Memory: ")
+    writer_put_u64(&report, adp.vram_mb)
+    writer_put_cstr(&report, " MB\r\n     Shared Memory: ")
+    writer_put_u64(&report, adp.shared_mb)
+    writer_put_cstr(&report, " MB\r\n    Feature Levels: 12_1,12_0,11_1,11_0,10_1,10_0\r\n      Driver Model: WDDM 3.0 (Vulkan ICD Bridge)\r\n")
+  end
+
+  if has_xml or has_txt
+    out_path = out_txt
+    if has_xml
+      out_path = out_xml
+    end
+    zpath = StaticArray[U8, 260].zero()
+    fh = k32_create_file_a(copy_z(&zpath[0], 260, out_path), c_generic_write(), 0, nil, c_create_always(), 0, 0)
+    if fh == c_invalid_handle()
+      _ = k32_heap_free(heap, 0, rbuf)
+      k32_exit_process(1)
+      return
+    end
+    write_handle_raw(fh, report.buf, report.len)
+    _ = k32_close_handle(fh)
+  else
+    write_handle_raw(stdout, report.buf, report.len)
+  end
+
+  _ = k32_heap_free(heap, 0, rbuf)
+  k32_exit_process(0)
+end

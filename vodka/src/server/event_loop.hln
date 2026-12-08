@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Linux epoll event loop and monotonic NT-tick timer queue.
+# Epoll sits in a dark room listening to file descriptors like a Victorian submarine captain.
+
+import "std/result"
+import "ntstatus" as nt
+
+const epoll_in: U32 = 0x001
+const epoll_out: U32 = 0x004
+const epoll_err: U32 = 0x008
+const epoll_hup: U32 = 0x010
+
+const epoll_cloexec: I32 = 0x80000
+const epoll_ctl_add: I32 = 1
+const epoll_ctl_del: I32 = 2
+const epoll_ctl_mod: I32 = 3
+const eintr: I32 = 4
+
+@[repr(C)]
+@[packed]
+struct EpollEvent
+  events: U32
+  data: U64
+end
+
+static_assert(sizeof[EpollEvent]() == 12, "EpollEvent must be 12 bytes on Linux x86_64")
+static_assert(offsetof[EpollEvent, data]() == 4, "EpollEvent.data must be at offset 4")
+
+extern "C" def c_epoll_create1(flags: I32) -> I32 = "epoll_create1"
+extern "C" def c_epoll_ctl(epfd: I32, op: I32, fd: I32, ev: Ptr[EpollEvent]?) -> I32 = "epoll_ctl"
+extern "C" def c_epoll_wait(epfd: I32, events: Ptr[EpollEvent], maxevents: I32, timeout_ms: I32) -> I32 = "epoll_wait"
+extern "C" def c_close(fd: I32) -> I32 = "close"
+extern "C" def c_errno_location() -> Ptr[I32] = "__errno_location"
+
+@[repr(U8)]
+enum LoopError
+  epoll_create_failed = 0
+  epoll_add_failed = 1
+  epoll_mod_failed = 2
+  epoll_wait_failed = 3
+end
+
+class TimerEntry
+  id: U64
+  deadline_ticks: I64
+  callback: Fn() -> Void
+
+  def initialize(@id: U64, @deadline_ticks: I64, @callback: Fn() -> Void)
+  end
+end
+
+class EventLoop
+  epfd: I32
+  timers: Array[TimerEntry]
+  next_timer_id: U64
+  running: Bool
+
+  def initialize(@epfd: I32)
+    @timers = Array[TimerEntry].new()
+    @next_timer_id = 1
+    @running = true
+  end
+
+  def deinit() -> Void
+    if @epfd >= 0
+      _ = c_close(@epfd)
+      @epfd = -1
+    end
+    @timers = Array[TimerEntry].new()
+  end
+
+  def add_fd(fd: I32, events: U32, tag: U64) -> Result[Bool, LoopError]
+    ev = EpollEvent.new(events, tag)
+    if c_epoll_ctl(@epfd, epoll_ctl_add, fd, &ev) != 0
+      return Result[Bool, LoopError].err(LoopError.epoll_add_failed)
+    end
+    Result[Bool, LoopError].ok(true)
+  end
+
+  def mod_fd(fd: I32, events: U32, tag: U64) -> Result[Bool, LoopError]
+    ev = EpollEvent.new(events, tag)
+    if c_epoll_ctl(@epfd, epoll_ctl_mod, fd, &ev) != 0
+      return Result[Bool, LoopError].err(LoopError.epoll_mod_failed)
+    end
+    Result[Bool, LoopError].ok(true)
+  end
+
+  def del_fd(fd: I32) -> Void
+    _ = c_epoll_ctl(@epfd, epoll_ctl_del, fd, nil)
+  end
+
+  def add_timer(deadline_ticks: I64, callback: Fn() -> Void) -> U64
+    id = @next_timer_id
+    @next_timer_id += 1
+    @timers.push(TimerEntry.new(id, deadline_ticks, callback))
+    id
+  end
+
+  def cancel_timer(id: U64) -> Bool
+    i: Usize = 0
+    while i < @timers.len
+      if @timers[i].id == id
+        last = @timers.len - 1
+        if i != last
+          @timers[i] = @timers[last]
+        end
+        _ = @timers.pop
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def fire_due_timers(now_ticks: I64) -> Usize
+    fired: Usize = 0
+    i: Usize = 0
+    while i < @timers.len
+      if @timers[i].deadline_ticks <= now_ticks
+        entry = @timers[i]
+        last = @timers.len - 1
+        if i != last
+          @timers[i] = @timers[last]
+        end
+        _ = @timers.pop
+        cb = entry.callback
+        cb()
+        fired += 1
+      else
+        i += 1
+      end
+    end
+    fired
+  end
+
+  def next_timeout_ms(now_ticks: I64) -> I32
+    if @timers.len == 0
+      return -1
+    end
+    earliest: I64 = nt.timeout_infinite
+    i: Usize = 0
+    while i < @timers.len
+      if @timers[i].deadline_ticks < earliest
+        earliest = @timers[i].deadline_ticks
+      end
+      i += 1
+    end
+    if earliest <= now_ticks
+      return 0
+    end
+    diff_ticks = earliest - now_ticks
+    ms = (diff_ticks + 9999) / 10000
+    if ms > 2147483647
+      return 2147483647
+    end
+    ms.to_i32
+  end
+
+  def poll_once(out_events: Slice[EpollEvent]) -> Result[Usize, LoopError]
+    now = nt.monotonic_ticks()
+    _ = self.fire_due_timers(now)
+    if !@running
+      return Result[Usize, LoopError].ok(0)
+    end
+    timeout_ms = self.next_timeout_ms(nt.monotonic_ticks())
+    n = c_epoll_wait(@epfd, out_events.ptr, out_events.len.to_i32, timeout_ms)
+    if n < 0
+      if c_errno_location().* == eintr
+        return Result[Usize, LoopError].ok(0)
+      end
+      return Result[Usize, LoopError].err(LoopError.epoll_wait_failed)
+    end
+    Result[Usize, LoopError].ok(n.to_usize)
+  end
+end
+
+def create_event_loop() -> Result[EventLoop, LoopError]
+  fd = c_epoll_create1(epoll_cloexec)
+  if fd < 0
+    return Result[EventLoop, LoopError].err(LoopError.epoll_create_failed)
+  end
+  Result[EventLoop, LoopError].ok(EventLoop.new(fd))
+end

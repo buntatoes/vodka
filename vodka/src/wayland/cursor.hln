@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Wayland cursor surface and Win32 IDC_* standard cursor shape mapper.
+# Implements wp_cursor_shape_v1 protocol encoding, wl_pointer.set_cursor for
+# custom RGBA cursor buffers, hotspot tracking, and cursor hiding.
+
+import "wire"
+import "protocol"
+import "shm"
+
+# Win32 standard cursor resource IDs (IDC_*)
+const idc_arrow: U32 = 32512
+const idc_ibeam: U32 = 32513
+const idc_wait: U32 = 32514
+const idc_cross: U32 = 32515
+const idc_uparrow: U32 = 32516
+const idc_sizenwse: U32 = 32642
+const idc_sizenesw: U32 = 32643
+const idc_sizewe: U32 = 32644
+const idc_sizens: U32 = 32645
+const idc_sizeall: U32 = 32646
+const idc_no: U32 = 32648
+const idc_hand: U32 = 32649
+const idc_appstarting: U32 = 32650
+const idc_help: U32 = 32651
+
+# Wayland wp_cursor_shape_v1 and wl_pointer opcodes
+const cursor_shape_mgr_op_destroy: U16 = 0
+const cursor_shape_mgr_op_get_pointer: U16 = 1
+
+const cursor_shape_dev_op_destroy: U16 = 0
+const cursor_shape_dev_op_set_shape: U16 = 1
+
+const pointer_op_set_cursor: U16 = 0
+const cur_compositor_op_create_surface: U16 = 0
+const cur_shm_op_create_pool: U16 = 0
+const cur_shm_pool_op_create_buffer: U16 = 0
+const cur_shm_pool_op_destroy: U16 = 1
+const cur_shm_format_argb8888: U32 = 0
+
+@[repr(U32)]
+enum CursorShape
+  default = 1
+  context_menu = 2
+  help = 3
+  pointer = 4
+  progress = 5
+  wait = 6
+  cell = 7
+  crosshair = 8
+  text = 9
+  vertical_text = 10
+  alias = 11
+  copy = 12
+  move = 13
+  no_drop = 14
+  not_allowed = 15
+  grab = 16
+  grabbing = 17
+  e_resize = 18
+  n_resize = 19
+  ne_resize = 20
+  nw_resize = 21
+  s_resize = 22
+  se_resize = 23
+  sw_resize = 24
+  w_resize = 25
+  ew_resize = 26
+  ns_resize = 27
+  nesw_resize = 28
+  nwse_resize = 29
+  col_resize = 30
+  row_resize = 31
+  all_scroll = 32
+  zoom_in = 33
+  zoom_out = 34
+end
+
+@[nogc]
+def win32_idc_to_cursor_shape(idc: U32) -> CursorShape
+  if idc == idc_arrow
+    return CursorShape.default
+  elsif idc == idc_ibeam
+    return CursorShape.text
+  elsif idc == idc_wait
+    return CursorShape.wait
+  elsif idc == idc_cross
+    return CursorShape.crosshair
+  elsif idc == idc_sizenwse
+    return CursorShape.nwse_resize
+  elsif idc == idc_sizenesw
+    return CursorShape.nesw_resize
+  elsif idc == idc_sizewe
+    return CursorShape.ew_resize
+  elsif idc == idc_sizens
+    return CursorShape.ns_resize
+  elsif idc == idc_sizeall
+    return CursorShape.move
+  elsif idc == idc_no
+    return CursorShape.not_allowed
+  elsif idc == idc_hand
+    return CursorShape.pointer
+  elsif idc == idc_appstarting
+    return CursorShape.progress
+  elsif idc == idc_help
+    return CursorShape.help
+  end
+  CursorShape.default
+end
+
+struct CustomCursorBuffer
+  shm_buf: ShmBuffer
+  hotspot_x: I32
+  hotspot_y: I32
+end
+
+@[nogc]
+def custom_cursor_from_rgba(
+  width: U32,
+  height: U32,
+  hotspot_x: I32,
+  hotspot_y: I32,
+  rgba: Ptr[U8]?,
+  rgba_len: Usize,
+  out_cursor: Ptr[CustomCursorBuffer]
+) -> Bool
+  expected = width.to_usize * height.to_usize * 4
+  if width == 0 or height == 0 or rgba == nil or rgba_len < expected
+    return false
+  end
+  buf = shm_buffer_empty()
+  if !shm_buffer_create(width, height, &buf)
+    return false
+  end
+  dst_opt = buf.pixels
+  if dst_opt == nil
+    shm_buffer_deinit(&buf)
+    return false
+  end
+  dst: Ptr[U8] = dst_opt
+  src: Ptr[U8] = rgba
+  i: Usize = 0
+  while i < expected
+    r = src[i].to_u32
+    g = src[i + 1].to_u32
+    b = src[i + 2].to_u32
+    a = src[i + 3].to_u32
+    # WL_SHM_FORMAT_ARGB8888 expects premultiplied alpha in little-endian BGRA byte order.
+    pr = ((r * a + 127) / 255).to_u8
+    pg = ((g * a + 127) / 255).to_u8
+    pb = ((b * a + 127) / 255).to_u8
+    dst[i] = pb
+    dst[i + 1] = pg
+    dst[i + 2] = pr
+    dst[i + 3] = a.to_u8
+    i += 4
+  end
+  out_cursor.* = CustomCursorBuffer.new(buf, hotspot_x, hotspot_y)
+  true
+end
+
+@[nogc]
+def custom_cursor_deinit(cc: Ptr[CustomCursorBuffer]) -> Void
+  shm_buffer_deinit(&cc.shm_buf)
+end
+
+struct CursorManager
+  cursor_shape_mgr_id: U32
+  cursor_shape_dev_id: U32
+  wl_pointer_id: U32
+  cursor_surface_id: U32
+  has_current_shape: Bool
+  current_shape: CursorShape
+  hidden: Bool
+  has_custom_cursor: Bool
+  custom_cursor: CustomCursorBuffer
+end
+
+@[nogc]
+def cursor_manager_init(cursor_shape_mgr_id: U32, wl_pointer_id: U32) -> CursorManager
+  mgr = CursorManager.zero()
+  mgr.cursor_shape_mgr_id = cursor_shape_mgr_id
+  mgr.wl_pointer_id = wl_pointer_id
+  mgr.has_current_shape = true
+  mgr.current_shape = CursorShape.default
+  mgr.custom_cursor = CustomCursorBuffer.new(shm_buffer_empty(), 0, 0)
+  mgr
+end
+
+@[nogc]
+def cursor_manager_deinit(mgr: Ptr[CursorManager]) -> Void
+  if mgr.has_custom_cursor
+    custom_cursor_deinit(&mgr.custom_cursor)
+    mgr.has_custom_cursor = false
+  end
+end
+
+@[nogc]
+def cursor_encode_init_shape_device(
+  mgr: Ptr[CursorManager],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder]
+) -> U32
+  if mgr.cursor_shape_mgr_id == 0 or mgr.wl_pointer_id == 0
+    return 0
+  end
+  if mgr.cursor_shape_dev_id != 0
+    return mgr.cursor_shape_dev_id
+  end
+  dev_id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, mgr.cursor_shape_mgr_id, cursor_shape_mgr_op_get_pointer, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, dev_id) or !msg_builder_put_u32(b, mgr.wl_pointer_id) or !msg_builder_finish(b, start)
+    return 0
+  end
+  mgr.cursor_shape_dev_id = dev_id
+  dev_id
+end
+
+@[nogc]
+def cursor_encode_set_standard_cursor(
+  mgr: Ptr[CursorManager],
+  b: Ptr[MessageBuilder],
+  enter_serial: U32,
+  idc: U32,
+  out_shape: Ptr[CursorShape]?
+) -> Bool
+  if mgr.cursor_shape_dev_id == 0
+    return false
+  end
+  shape = win32_idc_to_cursor_shape(idc)
+  start: Usize = 0
+  if !msg_builder_begin(b, mgr.cursor_shape_dev_id, cursor_shape_dev_op_set_shape, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, enter_serial) or !msg_builder_put_u32(b, shape.to_u32) or !msg_builder_finish(b, start)
+    return false
+  end
+  mgr.has_current_shape = true
+  mgr.current_shape = shape
+  mgr.hidden = false
+  if out_shape != nil
+    dst: Ptr[CursorShape] = out_shape
+    dst.* = shape
+  end
+  true
+end
+
+@[nogc]
+def cursor_encode_hide_cursor(mgr: Ptr[CursorManager], b: Ptr[MessageBuilder], enter_serial: U32) -> Bool
+  if mgr.wl_pointer_id == 0
+    return false
+  end
+  start: Usize = 0
+  if !msg_builder_begin(b, mgr.wl_pointer_id, pointer_op_set_cursor, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, enter_serial) or !msg_builder_put_u32(b, 0) or !msg_builder_put_i32(b, 0) or !msg_builder_put_i32(b, 0) or !msg_builder_finish(b, start)
+    return false
+  end
+  mgr.hidden = true
+  true
+end
+
+@[nogc]
+def cursor_encode_set_custom_cursor(
+  mgr: Ptr[CursorManager],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  enter_serial: U32,
+  width: U32,
+  height: U32,
+  hotspot_x: I32,
+  hotspot_y: I32,
+  rgba: Ptr[U8]?,
+  rgba_len: Usize
+) -> Bool
+  if mgr.wl_pointer_id == 0 or state.compositor_id == 0 or state.shm_id == 0
+    return false
+  end
+  next_buf = CustomCursorBuffer.new(shm_buffer_empty(), 0, 0)
+  if !custom_cursor_from_rgba(width, height, hotspot_x, hotspot_y, rgba, rgba_len, &next_buf)
+    return false
+  end
+
+  start: Usize = 0
+  if mgr.cursor_surface_id == 0
+    mgr.cursor_surface_id = client_state_alloc_id(state)
+    if !msg_builder_begin(b, state.compositor_id, cur_compositor_op_create_surface, &start) or !msg_builder_put_u32(b, mgr.cursor_surface_id) or !msg_builder_finish(b, start)
+      custom_cursor_deinit(&next_buf)
+      return false
+    end
+  end
+
+  pool_id = client_state_alloc_id(state)
+  if !msg_builder_begin(b, state.shm_id, cur_shm_op_create_pool, &start) or !msg_builder_put_u32(b, pool_id) or !msg_builder_put_fd(b, next_buf.shm_buf.fd) or !msg_builder_put_i32(b, next_buf.shm_buf.byte_len.to_i32) or !msg_builder_finish(b, start)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  buf_id = client_state_alloc_id(state)
+  if !msg_builder_begin(b, pool_id, cur_shm_pool_op_create_buffer, &start) or !msg_builder_put_u32(b, buf_id) or !msg_builder_put_i32(b, 0) or !msg_builder_put_i32(b, width.to_i32) or !msg_builder_put_i32(b, height.to_i32) or !msg_builder_put_i32(b, next_buf.shm_buf.stride.to_i32) or !msg_builder_put_u32(b, cur_shm_format_argb8888) or !msg_builder_finish(b, start)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  if !msg_builder_begin(b, pool_id, cur_shm_pool_op_destroy, &start) or !msg_builder_finish(b, start)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  if !encode_surface_attach(b, mgr.cursor_surface_id, buf_id, 0, 0)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  if !encode_surface_damage_buffer(b, mgr.cursor_surface_id, 0, 0, width.to_i32, height.to_i32)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  if !encode_surface_commit(b, mgr.cursor_surface_id)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  if !msg_builder_begin(b, mgr.wl_pointer_id, pointer_op_set_cursor, &start) or !msg_builder_put_u32(b, enter_serial) or !msg_builder_put_u32(b, mgr.cursor_surface_id) or !msg_builder_put_i32(b, hotspot_x) or !msg_builder_put_i32(b, hotspot_y) or !msg_builder_finish(b, start)
+    custom_cursor_deinit(&next_buf)
+    return false
+  end
+
+  if mgr.has_custom_cursor
+    custom_cursor_deinit(&mgr.custom_cursor)
+  end
+  mgr.custom_cursor = next_buf
+  mgr.has_custom_cursor = true
+  mgr.has_current_shape = false
+  mgr.hidden = false
+  true
+end

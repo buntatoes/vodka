@@ -1,0 +1,677 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and end-to-end test suite for vodka-idl.
+
+import "std/binary" as binary
+import "std/str" as str
+import "std/test" as t
+import "ast" as ast
+import "lexer" as lexer
+import "parser" as parser
+import "header_gen" as header_gen
+import "guid_gen" as guid_gen
+import "typelib" as typelib
+import "main" as idl
+
+def test_ast_guid_roundtrip() -> Void
+  match ast.guid_parse("{12345678-9ABC-DEF0-1234-56789ABCDEF0}")
+  when .err(e)
+    t.fail("guid_parse failed: #{e}")
+  when .ok(g)
+    t.assert_eq(g.data1, 0x12345678.to_u32, "guid data1")
+    t.assert_eq(g.data2, 0x9ABC.to_u16, "guid data2")
+    t.assert_eq(g.data3, 0xDEF0.to_u16, "guid data3")
+    t.assert_eq(g.data4[0], 0x12.to_u8, "guid data4[0]")
+    t.assert_eq(g.data4[7], 0xF0.to_u8, "guid data4[7]")
+
+    t.assert_eq_str(g.format_canonical(), "12345678-9abc-def0-1234-56789abcdef0", "guid canonical")
+
+    bytes = g.to_bytes()
+    g2 = ast.guid_from_bytes(bytes)
+    t.assert(g.eql(g2), "guid binary round-trip")
+
+    c_args = g.format_c_args()
+    t.assert_eq_str(
+      c_args,
+      "0x12345678, 0x9abc, 0xdef0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0",
+      "guid C args",
+    )
+  end
+
+  match ast.guid_parse("not-a-guid")
+  when .ok(_)
+    t.fail("invalid guid should fail")
+  when .err(e)
+    t.assert_eq_str(e, "InvalidGuid", "invalid guid error")
+  end
+end
+
+def test_lexer_tokens_and_preprocess() -> Void
+  src = "#pragma midl_echo(\"hi\")\n"
+  src = src + "#define FOO 1\n"
+  src = src + "// line comment\n"
+  src = src + "/* block\n"
+  src = src + "   comment */\n"
+  src = src + "[uuid(12345678-9abc-def0-1234-56789abcdef0), version(1.0)]\n"
+  src = src + "interface ITest : IUnknown {\n"
+  src = src + "    HRESULT DoWork([in] BSTR name, [out] unsigned long *count);\n"
+  src = src + "}\n"
+
+  match lexer.tokenize(src)
+  when .err(e)
+    t.fail("tokenize failed: #{e}")
+  when .ok(tokens)
+    t.assert_eq(tokens[0].kind.to_u8, TokenKind.tk_pp_pragma.to_u8, "tok0 pp_pragma")
+    t.assert_eq(tokens[1].kind.to_u8, TokenKind.tk_pp_define.to_u8, "tok1 pp_define")
+    t.assert_eq(tokens[2].kind.to_u8, TokenKind.tk_lbracket.to_u8, "tok2 lbracket")
+    t.assert_eq(tokens[3].kind.to_u8, TokenKind.tk_ident.to_u8, "tok3 ident")
+    t.assert_eq(tokens[4].kind.to_u8, TokenKind.tk_lparen.to_u8, "tok4 lparen")
+    t.assert_eq(tokens[5].kind.to_u8, TokenKind.tk_uuid_lit.to_u8, "tok5 uuid_lit")
+    t.assert_eq_str(tokens[5].text, "12345678-9abc-def0-1234-56789abcdef0", "tok5 uuid text")
+  end
+
+  # Check preprocessor conditional stripping
+  pp_src = "#ifdef ENABLE_EXTRA\n"
+  pp_src = pp_src + "const int EXTRA = 0x10;\n"
+  pp_src = pp_src + "#else\n"
+  pp_src = pp_src + "const int BASE = 42;\n"
+  pp_src = pp_src + "#endif\n"
+
+  pp_opts = PreprocessOptions.new()
+  pp_opts.defines.push(DefineInit.new("ENABLE_EXTRA", "1"))
+  match lexer.preprocess(pp_src, pp_opts)
+  when .err(e)
+    t.fail("preprocess failed: #{e}")
+  when .ok(pp_out)
+    t.assert(str.contains(pp_out, "EXTRA = 0x10"), "pp includes active branch")
+    t.assert(!str.contains(pp_out, "BASE"), "pp strips inactive branch")
+  end
+end
+
+def test_lexer_escapes_macros_and_errors() -> Void
+  src = "L\"hello\\n\\t\\x41\" 'Z' '\\n' 0x1A 3.14 ... << >> == != <= >= && ||"
+  match lexer.tokenize(src)
+  when .err(e)
+    t.fail("tokenize literals failed: #{e}")
+  when .ok(tokens)
+    t.assert_eq(tokens[0].kind.to_u8, TokenKind.tk_string_lit.to_u8, "wide string")
+    t.assert_eq_str(tokens[0].string_value(), "hello\n\tA", "unescaped string")
+    t.assert_eq(tokens[1].kind.to_u8, TokenKind.tk_char_lit.to_u8, "char lit")
+    t.assert_eq_i64(tokens[1].int_val, 'Z'.to_i64, "char val Z")
+    t.assert_eq_i64(tokens[2].int_val, '\n'.to_i64, "char val newline")
+    t.assert_eq(tokens[3].kind.to_u8, TokenKind.tk_int_lit.to_u8, "hex int")
+    t.assert_eq_i64(tokens[3].int_val, 0x1A, "hex val")
+    t.assert_eq(tokens[4].kind.to_u8, TokenKind.tk_float_lit.to_u8, "float lit")
+    t.assert_eq(tokens[5].kind.to_u8, TokenKind.tk_ellipsis.to_u8, "ellipsis")
+    t.assert_eq(tokens[6].kind.to_u8, TokenKind.tk_lshift.to_u8, "lshift")
+    t.assert_eq(tokens[7].kind.to_u8, TokenKind.tk_rshift.to_u8, "rshift")
+  end
+
+  pp_src = "#define VAL 99\n"
+  pp_src = pp_src + "const long A = VAL;\n"
+  pp_src = pp_src + "#undef VAL\n"
+  pp_src = pp_src + "#ifndef VAL\n"
+  pp_src = pp_src + "const long B = 7;\n"
+  pp_src = pp_src + "#endif\n"
+  match lexer.preprocess(pp_src, PreprocessOptions.new())
+  when .err(e)
+    t.fail("preprocess define/undef failed: #{e}")
+  when .ok(pp_out)
+    t.assert(str.contains(pp_out, "A = 99;"), "macro expanded")
+    t.assert(str.contains(pp_out, "B = 7;"), "ifndef after undef active")
+  end
+
+  match lexer.tokenize("/* unclosed")
+  when .ok(_)
+    t.fail("unterminated comment should error")
+  when .err(e)
+    t.assert_eq_str(e, "UnterminatedComment", "unterminated comment err")
+  end
+
+  match lexer.tokenize("\"unclosed")
+  when .ok(_)
+    t.fail("unterminated string should error")
+  when .err(e)
+    t.assert_eq_str(e, "UnterminatedString", "unterminated string err")
+  end
+end
+
+def test_parser_full_idl() -> Void
+  src = "import \"unknwn.idl\";\n"
+  src = src + "cpp_quote(\"#define VODKA_COM_READY 1\")\n"
+  src = src + "\n"
+  src = src + "typedef [v1_enum] enum _Color {\n"
+  src = src + "    ColorRed = 1,\n"
+  src = src + "    ColorGreen,\n"
+  src = src + "    ColorBlue = 0x10\n"
+  src = src + "} Color;\n"
+  src = src + "\n"
+  src = src + "typedef struct _Point {\n"
+  src = src + "    long x;\n"
+  src = src + "    long y;\n"
+  src = src + "} Point, *PPoint;\n"
+  src = src + "\n"
+  src = src + "typedef union _Data switch (long kind) u {\n"
+  src = src + "    case 1: long i;\n"
+  src = src + "    default: double d;\n"
+  src = src + "} Data;\n"
+  src = src + "\n"
+  src = src + "const long MAX_ITEMS = 256;\n"
+  src = src + "\n"
+  src = src + "interface IWidget;\n"
+  src = src + "\n"
+  src = src + "[\n"
+  src = src + "    object,\n"
+  src = src + "    dual,\n"
+  src = src + "    oleautomation,\n"
+  src = src + "    uuid(11223344-5566-7788-99aa-bbccddeeff00),\n"
+  src = src + "    pointer_default(unique)\n"
+  src = src + "]\n"
+  src = src + "interface IWidget : IDispatch {\n"
+  src = src + "    [propget, id(1), helpstring(\"Widget name\")]\n"
+  src = src + "    HRESULT Name([out, retval] BSTR *outName);\n"
+  src = src + "    [id(2)]\n"
+  src = src + "    HRESULT SetItems([in] long count, [in, size_is(count)] long *items);\n"
+  src = src + "};\n"
+  src = src + "\n"
+  src = src + "[\n"
+  src = src + "    uuid(aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee),\n"
+  src = src + "    version(1.2),\n"
+  src = src + "    helpstring(\"Widget Type Library\")\n"
+  src = src + "]\n"
+  src = src + "library WidgetLib {\n"
+  src = src + "    importlib(\"stdole2.tlb\");\n"
+  src = src + "    [uuid(99999999-8888-7777-6666-555555555555)]\n"
+  src = src + "    dispinterface DWidgetEvents {\n"
+  src = src + "        properties:\n"
+  src = src + "            [id(1)] long Ready;\n"
+  src = src + "        methods:\n"
+  src = src + "            [id(2)] void OnChanged([in] long code);\n"
+  src = src + "    };\n"
+  src = src + "    [uuid(fedcba98-7654-3210-fedc-ba9876543210)]\n"
+  src = src + "    coclass Widget {\n"
+  src = src + "        [default] interface IWidget;\n"
+  src = src + "        [default, source] dispinterface DWidgetEvents;\n"
+  src = src + "    };\n"
+  src = src + "};\n"
+
+  match parser.parse_source(src, PreprocessOptions.new())
+  when .err(e)
+    t.fail("parse_source failed: #{e}")
+  when .ok(unit)
+    t.assert_eq(unit.decls.len, 10.to_usize, "decl count 10")
+
+    match unit.decls[0]
+    when .import_stmt(imp)
+      t.assert_eq_str(imp, "unknwn.idl", "decl0 import")
+    else
+      t.fail("decl0 expected import_stmt")
+    end
+
+    match unit.decls[1]
+    when .cpp_quote(_)
+    else
+      t.fail("decl1 expected cpp_quote")
+    end
+
+    match unit.decls[2]
+    when .enum_def(en)
+      t.assert_eq(en.items.len, 3.to_usize, "enum item count")
+      iv = en.items[1].int_value
+      t.assert(iv != nil, "enum item1 int_value present")
+      if iv != nil
+        t.assert_eq_i64(iv, 2, "enum item1 auto-increment")
+      end
+    else
+      t.fail("decl2 expected enum_def")
+    end
+
+    match unit.decls[3]
+    when .struct_def(_)
+    else
+      t.fail("decl3 expected struct_def")
+    end
+
+    match unit.decls[4]
+    when .typedef_def(td)
+      t.assert_eq_str(td.alias, "PPoint", "decl4 typedef PPoint")
+    else
+      t.fail("decl4 expected typedef_def")
+    end
+
+    match unit.decls[5]
+    when .union_def(_)
+    else
+      t.fail("decl5 expected union_def")
+    end
+
+    match unit.decls[6]
+    when .const_def(_)
+    else
+      t.fail("decl6 expected const_def")
+    end
+
+    match unit.decls[7]
+    when .interface_def(fwd)
+      t.assert(fwd.is_forward, "decl7 forward interface")
+    else
+      t.fail("decl7 expected interface_def")
+    end
+
+    match unit.decls[8]
+    when .interface_def(iw)
+      t.assert_eq(iw.methods.len, 2.to_usize, "IWidget method count")
+    else
+      t.fail("decl8 expected interface_def")
+    end
+
+    match unit.decls[9]
+    when .library_def(lib)
+      t.assert_eq(lib.importlibs.len, 1.to_usize, "library importlib count")
+      t.assert_eq(lib.decls.len, 2.to_usize, "library decl count")
+    else
+      t.fail("decl9 expected library_def")
+    end
+  end
+end
+
+def test_header_gen_com_interface() -> Void
+  src = "cpp_quote(\"/* Custom header banner */\")\n"
+  src = src + "typedef struct _MyRect { long left; long top; } MyRect;\n"
+  src = src + "[object, uuid(01020304-0506-0708-090a-0b0c0d0e0f10)]\n"
+  src = src + "interface ICalc : IUnknown {\n"
+  src = src + "    HRESULT Add([in] long a, [in] long b, [out, retval] long *sum);\n"
+  src = src + "};\n"
+
+  match parser.parse_source(src, PreprocessOptions.new())
+  when .err(e)
+    t.fail("parse_source failed: #{e}")
+  when .ok(unit)
+    hdr = header_gen.emit_header(unit, "calc.h")
+    t.assert(str.contains(hdr, "#ifndef __CALC_H__"), "include guard")
+    t.assert(str.contains(hdr, "/* Custom header banner */"), "cpp_quote")
+    t.assert(str.contains(hdr, "EXTERN_C const IID IID_ICalc;"), "extern IID")
+    t.assert(str.contains(hdr, "MIDL_INTERFACE(\"01020304-0506-0708-090a-0b0c0d0e0f10\")"), "MIDL_INTERFACE")
+    t.assert(str.contains(hdr, "virtual HRESULT STDMETHODCALLTYPE Add(long a, long b, long *sum) = 0;"), "virtual method")
+    t.assert(str.contains(hdr, "typedef struct ICalcVtbl"), "C vtbl")
+    t.assert(str.contains(hdr, "#define ICalc_QueryInterface(This, riid, ppvObject)"), "COBJMACROS QueryInterface")
+    t.assert(str.contains(hdr, "#define ICalc_Add(This, a, b, sum) (This)->lpVtbl->Add(This, a, b, sum)"), "COBJMACROS Add")
+  end
+end
+
+def test_header_gen_inheritance_union_module() -> Void
+  src = "[object, uuid(11111111-1111-1111-1111-111111111111)]\n"
+  src = src + "interface IBase : IUnknown {\n"
+  src = src + "    HRESULT BaseOp([in] long v);\n"
+  src = src + "};\n"
+  src = src + "[object, uuid(22222222-2222-2222-2222-222222222222)]\n"
+  src = src + "interface IDerived : IBase {\n"
+  src = src + "    HRESULT ChildOp(void);\n"
+  src = src + "};\n"
+  src = src + "typedef union _Val switch (long tag) u {\n"
+  src = src + "    case 1: long i;\n"
+  src = src + "    default: double d;\n"
+  src = src + "} Val;\n"
+  src = src + "[dllname(\"foo.dll\")]\n"
+  src = src + "module FooMod {\n"
+  src = src + "    const long MOD_VER = 3;\n"
+  src = src + "    long Helper([in] long x);\n"
+  src = src + "};\n"
+
+  match parser.parse_source(src, PreprocessOptions.new())
+  when .err(e)
+    t.fail("parse_source failed: #{e}")
+  when .ok(unit)
+    hdr = header_gen.emit_header(unit, "inh.h")
+    t.assert(str.contains(hdr, "#define IDerived_BaseOp(This, v) (This)->lpVtbl->BaseOp(This, v)"), "inherited COBJMACRO")
+    t.assert(str.contains(hdr, "#define IDerived_ChildOp(This) (This)->lpVtbl->ChildOp(This)"), "child COBJMACRO")
+    t.assert(str.contains(hdr, "} tagged_union;"), "tagged union")
+    t.assert(str.contains(hdr, "#define MOD_VER (3)"), "module const")
+    t.assert(str.contains(hdr, "long STDMETHODCALLTYPE Helper(long x);"), "module method")
+  end
+end
+
+def test_guid_gen_emits_guids_and_proxy() -> Void
+  src = "[object, uuid(11111111-2222-3333-4444-555555555555)]\n"
+  src = src + "interface IService : IUnknown {\n"
+  src = src + "    HRESULT Ping([in] long val);\n"
+  src = src + "};\n"
+  src = src + "[uuid(aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee), version(1.0)]\n"
+  src = src + "library ServiceLib {\n"
+  src = src + "    [uuid(99999999-8888-7777-6666-555555555555)]\n"
+  src = src + "    coclass ServiceObj {\n"
+  src = src + "        [default] interface IService;\n"
+  src = src + "    };\n"
+  src = src + "};\n"
+
+  match parser.parse_source(src, PreprocessOptions.new())
+  when .err(e)
+    t.fail("parse_source failed: #{e}")
+  when .ok(unit)
+    guid_c = guid_gen.emit_guid_source(unit)
+    t.assert(str.contains(guid_c, "MIDL_DEFINE_GUID(IID, IID_IService, 0x11111111"), "IID_IService")
+    t.assert(str.contains(guid_c, "MIDL_DEFINE_GUID(GUID, LIBID_ServiceLib, 0xaaaaaaaa"), "LIBID_ServiceLib")
+    t.assert(str.contains(guid_c, "MIDL_DEFINE_GUID(CLSID, CLSID_ServiceObj, 0x99999999"), "CLSID_ServiceObj")
+
+    proxy_c = guid_gen.emit_proxy_stub_source(unit, "service", "service.h")
+    t.assert(str.contains(proxy_c, "CINTERFACE_PROXY_VTABLE(4) _IServiceProxyVtbl"), "proxy vtable 4")
+    t.assert(str.contains(proxy_c, "CInterfaceStubVtbl _IServiceStubVtbl"), "stub vtbl")
+    t.assert(str.contains(proxy_c, "const ExtendedProxyFileInfo service_ProxyFileInfo"), "ExtendedProxyFileInfo")
+    t.assert(str.contains(proxy_c, "const ProxyFileInfo * const aProxyFileList[]"), "aProxyFileList")
+  end
+end
+
+def test_typelib_binary_roundtrip() -> Void
+  src = "[\n"
+  src = src + "    uuid(12345678-1111-2222-3333-444455556666),\n"
+  src = src + "    version(2.3),\n"
+  src = src + "    lcid(0x0409),\n"
+  src = src + "    helpstring(\"Vodka Sample Library\"),\n"
+  src = src + "    custom(abcdef01-2345-6789-abcd-ef0123456789, \"meta-v1\")\n"
+  src = src + "]\n"
+  src = src + "library SampleLib {\n"
+  src = src + "    importlib(\"stdole2.tlb\");\n"
+  src = src + "    [object, dual, uuid(aaaa1111-bbbb-cccc-dddd-eeeeffff0001), helpstring(\"Main interface\")]\n"
+  src = src + "    interface ISample : IDispatch {\n"
+  src = src + "        [id(1)] HRESULT Run([in] long x);\n"
+  src = src + "        [id(2)] HRESULT Stop(void);\n"
+  src = src + "    };\n"
+  src = src + "    [uuid(aaaa1111-bbbb-cccc-dddd-eeeeffff0002)]\n"
+  src = src + "    coclass SampleClass {\n"
+  src = src + "        [default] interface ISample;\n"
+  src = src + "    };\n"
+  src = src + "};\n"
+
+  match parser.parse_source(src, PreprocessOptions.new())
+  when .err(e)
+    t.fail("parse_source failed: #{e}")
+  when .ok(unit)
+    tlb_bytes = typelib.serialize_typelib(unit)
+    sl = tlb_bytes.as_slice
+    t.assert_eq(binary.get_u32_le(sl, 0), typelib.msft_magic, "MSFT magic")
+
+    match typelib.parse_typelib(sl)
+    when .err(e)
+      t.fail("parse_typelib failed: #{e}")
+    when .ok(decoded)
+      t.assert_eq(decoded.format_major, typelib.msft_format_major, "format major")
+      t.assert_eq(decoded.format_minor, typelib.msft_format_minor, "format minor")
+      t.assert_eq(decoded.lcid, 0x0409.to_u32, "lcid")
+      t.assert_eq(decoded.version_major, 2.to_u16, "version major")
+      t.assert_eq(decoded.version_minor, 3.to_u16, "version minor")
+      t.assert_eq_str(decoded.name, "SampleLib", "lib name")
+
+      hs = decoded.helpstring
+      t.assert(hs != nil, "lib helpstring present")
+      if hs != nil
+        t.assert_eq_str(hs, "Vodka Sample Library", "lib helpstring")
+      end
+      t.assert_eq(decoded.import_count, 1.to_u32, "import count")
+
+      match ast.guid_parse("12345678-1111-2222-3333-444455556666")
+      when .err(_)
+        t.fail("expected guid parse failed")
+      when .ok(exp_guid)
+        dg = decoded.guid
+        t.assert(dg != nil, "decoded lib guid present")
+        if dg != nil
+          t.assert(dg.eql(exp_guid), "decoded lib guid matches")
+        end
+      end
+
+      t.assert_eq(decoded.typeinfos.len, 2.to_usize, "typeinfo count 2")
+      t.assert_eq(decoded.typeinfos[0].kind.to_u8, TypeKind.tkind_interface.to_u8, "ti0 interface")
+      t.assert_eq_str(decoded.typeinfos[0].name, "ISample", "ti0 name")
+      t.assert_eq(decoded.typeinfos[0].func_count, 2.to_u16, "ti0 func_count")
+      ti0_hs = decoded.typeinfos[0].helpstring
+      t.assert(ti0_hs != nil, "ti0 helpstring present")
+      if ti0_hs != nil
+        t.assert_eq_str(ti0_hs, "Main interface", "ti0 helpstring")
+      end
+
+      t.assert_eq(decoded.typeinfos[1].kind.to_u8, TypeKind.tkind_coclass.to_u8, "ti1 coclass")
+      t.assert_eq_str(decoded.typeinfos[1].name, "SampleClass", "ti1 name")
+    end
+  end
+end
+
+def test_typelib_error_cases() -> Void
+  short_buf = Array[U8].new()
+  short_buf.push(0)
+  match typelib.parse_typelib(short_buf.as_slice)
+  when .ok(_)
+    t.fail("truncated typelib should fail")
+  when .err(e)
+    t.assert_eq_str(e, "InvalidTypeLib", "truncated typelib error")
+  end
+
+  bad_magic = Array[U8].new()
+  i: Usize = 0
+  while i < 400
+    bad_magic.push(0)
+    i += 1
+  end
+  match typelib.parse_typelib(bad_magic.as_slice)
+  when .ok(_)
+    t.fail("bad magic typelib should fail")
+  when .err(e)
+    t.assert_eq_str(e, "InvalidMagic", "bad magic error")
+  end
+end
+
+def test_cli_parser_all_flags() -> Void
+  argv = Array[String].new()
+  argv.push("-H")
+  argv.push("out/foo.h")
+  argv.push("-U")
+  argv.push("out/foo_i.c")
+  argv.push("-P")
+  argv.push("out/foo_p.c")
+  argv.push("-T")
+  argv.push("out/foo.tlb")
+  argv.push("-I")
+  argv.push("include")
+  argv.push("-DFOO=42")
+  argv.push("foo.idl")
+
+  match idl.parse_cli_args(argv)
+  when .err(e)
+    t.fail("parse_cli_args failed: #{e}")
+  when .ok(cfg)
+    t.assert(cfg.emit_header, "emit_header")
+    ho = cfg.header_out
+    t.assert(ho != nil, "header_out present")
+    if ho != nil
+      t.assert_eq_str(ho, "out/foo.h", "header_out")
+    end
+
+    t.assert(cfg.emit_guids, "emit_guids")
+    go = cfg.guids_out
+    t.assert(go != nil, "guids_out present")
+    if go != nil
+      t.assert_eq_str(go, "out/foo_i.c", "guids_out")
+    end
+
+    t.assert(cfg.emit_proxy, "emit_proxy")
+    po = cfg.proxy_out
+    t.assert(po != nil, "proxy_out present")
+    if po != nil
+      t.assert_eq_str(po, "out/foo_p.c", "proxy_out")
+    end
+
+    t.assert(cfg.emit_typelib, "emit_typelib")
+    to = cfg.typelib_out
+    t.assert(to != nil, "typelib_out present")
+    if to != nil
+      t.assert_eq_str(to, "out/foo.tlb", "typelib_out")
+    end
+
+    t.assert_eq(cfg.include_dirs.len, 1.to_usize, "include_dirs len")
+    t.assert_eq_str(cfg.defines[0].name, "FOO", "define name")
+    t.assert_eq_str(cfg.defines[0].value, "42", "define value")
+    ip = cfg.in_path
+    t.assert(ip != nil, "in_path present")
+    if ip != nil
+      t.assert_eq_str(ip, "foo.idl", "in_path")
+    end
+  end
+end
+
+def test_cli_o_inference_and_errors() -> Void
+  # Infer .tlb from -o
+  a1 = Array[String].new()
+  a1.push("-o")
+  a1.push("out.tlb")
+  a1.push("in.idl")
+  match idl.parse_cli_args(a1)
+  when .err(e)
+    t.fail("parse -o .tlb failed: #{e}")
+  when .ok(cfg)
+    t.assert(cfg.emit_typelib, "inferred typelib")
+    t.assert(!cfg.emit_header, "not header")
+  end
+
+  # Infer _i.c from -o
+  a2 = Array[String].new()
+  a2.push("-o")
+  a2.push("out_i.c")
+  a2.push("in.idl")
+  match idl.parse_cli_args(a2)
+  when .err(e)
+    t.fail("parse -o _i.c failed: #{e}")
+  when .ok(cfg)
+    t.assert(cfg.emit_guids, "inferred guids")
+  end
+
+  # Infer _p.c from -o
+  a3 = Array[String].new()
+  a3.push("-o")
+  a3.push("out_p.c")
+  a3.push("in.idl")
+  match idl.parse_cli_args(a3)
+  when .err(e)
+    t.fail("parse -o _p.c failed: #{e}")
+  when .ok(cfg)
+    t.assert(cfg.emit_proxy, "inferred proxy")
+  end
+
+  # Unknown option error
+  a4 = Array[String].new()
+  a4.push("--bogus")
+  match idl.parse_cli_args(a4)
+  when .ok(_)
+    t.fail("unknown option should error")
+  when .err(e)
+    t.assert_eq_str(e, "UnknownOption", "unknown option err")
+  end
+
+  # Missing option argument
+  a5 = Array[String].new()
+  a5.push("-H")
+  match idl.parse_cli_args(a5)
+  when .ok(_)
+    t.fail("missing option arg should error")
+  when .err(e)
+    t.assert_eq_str(e, "MissingOptionArgument", "missing arg err")
+  end
+end
+
+def test_end_to_end_idl_compilation() -> Void
+  idl_source = "#ifdef INCLUDE_EXTRA\n"
+  idl_source = idl_source + "const long EXTRA_FLAG = 1;\n"
+  idl_source = idl_source + "#endif\n"
+  idl_source = idl_source + "import \"oaidl.idl\";\n"
+  idl_source = idl_source + "cpp_quote(\"#define AUDIO_API_VERSION 2\")\n"
+  idl_source = idl_source + "\n"
+  idl_source = idl_source + "typedef enum _AudioState {\n"
+  idl_source = idl_source + "    AudioStopped = 0,\n"
+  idl_source = idl_source + "    AudioPlaying = 1\n"
+  idl_source = idl_source + "} AudioState;\n"
+  idl_source = idl_source + "\n"
+  idl_source = idl_source + "[\n"
+  idl_source = idl_source + "    object,\n"
+  idl_source = idl_source + "    dual,\n"
+  idl_source = idl_source + "    oleautomation,\n"
+  idl_source = idl_source + "    uuid(22222222-3333-4444-5555-666677778888),\n"
+  idl_source = idl_source + "    pointer_default(unique)\n"
+  idl_source = idl_source + "]\n"
+  idl_source = idl_source + "interface IAudioEngine : IDispatch {\n"
+  idl_source = idl_source + "    [propget, id(1)] HRESULT State([out, retval] AudioState *state);\n"
+  idl_source = idl_source + "    [id(2)] HRESULT Play([in] BSTR uri, [in] long volume);\n"
+  idl_source = idl_source + "};\n"
+  idl_source = idl_source + "\n"
+  idl_source = idl_source + "[\n"
+  idl_source = idl_source + "    uuid(77777777-8888-9999-aaaa-bbbbccccdddd),\n"
+  idl_source = idl_source + "    version(1.0),\n"
+  idl_source = idl_source + "    helpstring(\"Vodka Audio TypeLib\")\n"
+  idl_source = idl_source + "]\n"
+  idl_source = idl_source + "library AudioLib {\n"
+  idl_source = idl_source + "    importlib(\"stdole2.tlb\");\n"
+  idl_source = idl_source + "    [uuid(10101010-2020-3030-4040-505060607070)]\n"
+  idl_source = idl_source + "    coclass AudioEngine {\n"
+  idl_source = idl_source + "        [default] interface IAudioEngine;\n"
+  idl_source = idl_source + "    };\n"
+  idl_source = idl_source + "};\n"
+
+  opts = CompileOptions.new()
+  opts.stem = "audio"
+  opts.header_name = "audio.h"
+  opts.emit_header = true
+  opts.emit_guids = true
+  opts.emit_proxy = true
+  opts.emit_typelib = true
+  opts.pp_opts.defines.push(DefineInit.new("INCLUDE_EXTRA", "1"))
+
+  match idl.compile_idl(idl_source, opts)
+  when .err(e)
+    t.fail("compile_idl failed: #{e}")
+  when .ok(res)
+    # Verify .h
+    hdr = res.header
+    t.assert(hdr != nil, "header emitted")
+    if hdr != nil
+      t.assert(str.contains(hdr, "#include \"oaidl.h\""), "import -> include")
+      t.assert(str.contains(hdr, "#define EXTRA_FLAG (1)"), "ifdef macro const")
+      t.assert(str.contains(hdr, "#define AUDIO_API_VERSION 2"), "cpp_quote")
+      t.assert(str.contains(hdr, "IAudioEngine : public IDispatch"), "C++ inheritance")
+      t.assert(str.contains(hdr, "#define IAudioEngine_GetIDsOfNames("), "IDispatch COBJMACRO")
+      t.assert(str.contains(hdr, "#define IAudioEngine_Play(This, uri, volume)"), "Play COBJMACRO")
+    end
+
+    # Verify _i.c
+    guids = res.guids
+    t.assert(guids != nil, "guids emitted")
+    if guids != nil
+      t.assert(str.contains(guids, "IID_IAudioEngine"), "IID_IAudioEngine")
+      t.assert(str.contains(guids, "LIBID_AudioLib"), "LIBID_AudioLib")
+      t.assert(str.contains(guids, "CLSID_AudioEngine"), "CLSID_AudioEngine")
+    end
+
+    # Verify _p.c (IDispatch = 7 methods + 2 own = 9 total)
+    proxy = res.proxy
+    t.assert(proxy != nil, "proxy emitted")
+    if proxy != nil
+      t.assert(str.contains(proxy, "CINTERFACE_PROXY_VTABLE(9) _IAudioEngineProxyVtbl"), "proxy vtable 9")
+      t.assert(str.contains(proxy, "audio_ProxyFileInfo"), "ProxyFileInfo")
+    end
+
+    # Verify .tlb round-trip
+    tlb = res.typelib_bin
+    t.assert(tlb != nil, "typelib emitted")
+    if tlb != nil
+      match typelib.parse_typelib(tlb.as_slice)
+      when .err(e)
+        t.fail("parse_typelib e2e failed: #{e}")
+      when .ok(parsed_tlb)
+        t.assert_eq_str(parsed_tlb.name, "AudioLib", "e2e lib name")
+        hs = parsed_tlb.helpstring
+        t.assert(hs != nil, "e2e helpstring present")
+        if hs != nil
+          t.assert_eq_str(hs, "Vodka Audio TypeLib", "e2e helpstring")
+        end
+        t.assert_eq(parsed_tlb.typeinfos.len, 3.to_usize, "e2e 3 typeinfos")
+      end
+    end
+  end
+end

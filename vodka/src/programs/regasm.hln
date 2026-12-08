@@ -1,0 +1,508 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 regasm.exe (standalone freestanding H).
+# .NET Assembly COM Registration Tool supporting /codebase, /tlb[:file],
+# /regfile:<file>, /unregister (/u), /silent, PE DOS/NT + CLR header
+# inspection, and COM registration in the Registry or an exported .reg file.
+
+import "win_rt"
+
+const pe_ok: U32 = 0
+const pe_open_failed: U32 = 1
+const pe_invalid: U32 = 2
+
+g_pe_buf: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero()
+g_reg_buf: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero()
+g_progid_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_asm_full_buf: StaticArray[U8, 300] = StaticArray[U8, 300].zero()
+g_codebase_buf: StaticArray[U8, 540] = StaticArray[U8, 540].zero()
+g_clsid_key_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_inproc_key_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_progid_clsid_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_def_tlb_buf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+g_tlb_key_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+
+struct PeResult
+  status: U32
+  machine: U16
+  is_pe64: Bool
+  has_clr_header: Bool
+  clr_rva: U32
+end
+
+@[nogc]
+def runtime_ver() -> ByteView
+  bv_cstr("v4.0.30319")
+end
+
+@[nogc]
+def read_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def write_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and pos.* < cap
+    dst[pos.*] = s.ptr[i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def append_cstr(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: Ptr[U8]) -> Void
+  append_bv(dst, cap, pos, bv_cstr(s))
+end
+
+@[nogc]
+def append_hex_upper(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64, digits: Usize) -> Void
+  i: Usize = 0
+  while i < digits and pos.* < cap
+    shift = ((digits - 1 - i) * 4).to_u64
+    d = ((val >> shift) & 0xF).to_u8
+    if d < 10
+      dst[pos.*] = 48 + d
+    else
+      dst[pos.*] = 55 + d
+    end
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("Microsoft .NET Framework Assembly Registration Utility (regasm.exe)")
+  println_cstr("Usage: regasm <AssemblyPath> [Options]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  /unregister, /u       Unregister types")
+  println_cstr("  /tlb[:FileName]       Export the assembly to the specified type library")
+  println_cstr("  /regfile:<FileName>   Generate a .reg file instead of updating the Registry")
+  println_cstr("  /codebase             Set the CodeBase in the Registry")
+  println_cstr("  /silent, /s           Silent mode; suppress success messages")
+  println_cstr("  /nologo               Suppress copyright banner")
+  println_cstr("  /verbose              Display extra information")
+  println_cstr("  /?, /h                Display this help message")
+end
+
+@[nogc]
+def inspect_pe(path: ByteView) -> PeResult
+  res = PeResult.zero()
+  n_read = read_file_into(path, &g_pe_buf[0], 8192)
+  if n_read < 0
+    res.status = pe_open_failed
+    return res
+  end
+  data_len = n_read.to_usize
+  if data_len < 64 or g_pe_buf[0] != 77 or g_pe_buf[1] != 90
+    res.status = pe_invalid
+    return res
+  end
+  pe_off = read_u32_le(&g_pe_buf[0], 0x3C).to_usize
+  if pe_off + 48 > data_len
+    res.status = pe_invalid
+    return res
+  end
+  if g_pe_buf[pe_off] != 80 or g_pe_buf[pe_off + 1] != 69 or g_pe_buf[pe_off + 2] != 0 or g_pe_buf[pe_off + 3] != 0
+    res.status = pe_invalid
+    return res
+  end
+
+  machine = read_u16_le(&g_pe_buf[0], pe_off + 4)
+  opt_size = read_u16_le(&g_pe_buf[0], pe_off + 20).to_usize
+  opt_off = pe_off + 24
+  if opt_size < 2 or opt_off + 2 > data_len
+    res.status = pe_invalid
+    return res
+  end
+
+  opt_magic = read_u16_le(&g_pe_buf[0], opt_off)
+  is_pe64 = (opt_magic == 0x020B)
+  if not is_pe64 and opt_magic != 0x010B
+    res.status = pe_invalid
+    return res
+  end
+
+  clr_dir_off = opt_off + 208
+  if is_pe64
+    clr_dir_off = opt_off + 224
+  end
+  clr_rva: U32 = 0
+  clr_sz: U32 = 0
+  if clr_dir_off + 8 <= data_len and clr_dir_off + 8 <= opt_off + opt_size
+    clr_rva = read_u32_le(&g_pe_buf[0], clr_dir_off)
+    clr_sz = read_u32_le(&g_pe_buf[0], clr_dir_off + 4)
+  end
+
+  res.status = pe_ok
+  res.machine = machine
+  res.is_pe64 = is_pe64
+  res.has_clr_header = (clr_rva != 0 and clr_sz >= 72)
+  res.clr_rva = clr_rva
+  res
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  start: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    ch = path.ptr[i]
+    if ch == 92 or ch == 47
+      start = i + 1
+    end
+    i += 1
+  end
+  bv_sub(path, start, path.len)
+end
+
+@[nogc]
+def strip_ext(name: ByteView) -> ByteView
+  i = name.len
+  while i > 0
+    i -= 1
+    if name.ptr[i] == 46
+      return bv_sub(name, 0, i)
+    end
+  end
+  name
+end
+
+@[nogc]
+def derive_guid(salt: U64, seed: ByteView, out: Ptr[U8]) -> ByteView
+  ha: U64 = 0xcbf29ce484222325 ^ salt
+  hb: U64 = 0x9e3779b97f4a7c15 ^ (salt * 31)
+  i: Usize = 0
+  while i < seed.len
+    lc = ascii_lower(seed.ptr[i]).to_u64
+    ha = (ha ^ lc) * 0x100000001b3
+    hb = (hb ^ (lc << 5)) * 0xbf58476d1ce4e5b9
+    i += 1
+  end
+  p0 = (ha >> 32) & 0xFFFFFFFF
+  p1 = (ha >> 16) & 0xFFFF
+  p2 = (ha & 0x0FFF) | 0x4000
+  p3 = ((hb >> 48) & 0x3FFF) | 0x8000
+  p4 = hb & 0xFFFFFFFFFFFF
+
+  pos: Usize = 0
+  append_cstr(out, 38, &pos, "{")
+  append_hex_upper(out, 38, &pos, p0, 8)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p1, 4)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p2, 4)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p3, 4)
+  append_cstr(out, 38, &pos, "-")
+  append_hex_upper(out, 38, &pos, p4, 12)
+  append_cstr(out, 38, &pos, "}")
+  ByteView.new(out, pos)
+end
+
+@[nogc]
+def write_minimal_tlb(tlb_path: ByteView, asm_stem: ByteView) -> Bool
+  hdr = StaticArray[U8, 128].zero()
+  hdr[0] = 77
+  hdr[1] = 83
+  hdr[2] = 70
+  hdr[3] = 84
+  write_u16_le(&hdr[0], 4, 2)
+  write_u16_le(&hdr[0], 6, 0)
+  write_u32_le(&hdr[0], 12, 0x0409)
+  write_u32_le(&hdr[0], 20, 3)
+  n = asm_stem.len
+  if n > 60
+    n = 60
+  end
+  i: Usize = 0
+  while i < n
+    hdr[64 + i] = asm_stem.ptr[i]
+    i += 1
+  end
+  write_file_from(tlb_path, ByteView.new(&hdr[0], 128))
+end
+
+@[nogc]
+def write_reg_file(reg_path: ByteView, prog_id: ByteView, clsid: ByteView, asm_stem: ByteView, asm_path: ByteView, codebase: Bool) -> Bool
+  escaped_path = StaticArray[U8, 512].zero()
+  elen: Usize = 0
+  i: Usize = 0
+  while i < asm_path.len
+    if elen + 2 >= 512
+      break
+    end
+    ch = asm_path.ptr[i]
+    if ch == 92
+      escaped_path[elen] = 92
+      escaped_path[elen + 1] = 92
+      elen += 2
+    else
+      escaped_path[elen] = ch
+      elen += 1
+    end
+    i += 1
+  end
+  esc = ByteView.new(&escaped_path[0], elen)
+
+  pos: Usize = 0
+  append_cstr(&g_reg_buf[0], 8192, &pos, "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CLASSES_ROOT\\")
+  append_bv(&g_reg_buf[0], 8192, &pos, prog_id)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "]\r\n@=\"")
+  append_bv(&g_reg_buf[0], 8192, &pos, prog_id)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\"\r\n\r\n[HKEY_CLASSES_ROOT\\")
+  append_bv(&g_reg_buf[0], 8192, &pos, prog_id)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\\CLSID]\r\n@=\"")
+  append_bv(&g_reg_buf[0], 8192, &pos, clsid)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\"\r\n\r\n[HKEY_CLASSES_ROOT\\CLSID\\")
+  append_bv(&g_reg_buf[0], 8192, &pos, clsid)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "]\r\n@=\"")
+  append_bv(&g_reg_buf[0], 8192, &pos, prog_id)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\"\r\n\r\n[HKEY_CLASSES_ROOT\\CLSID\\")
+  append_bv(&g_reg_buf[0], 8192, &pos, clsid)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\\InprocServer32]\r\n@=\"mscoree.dll\"\r\n\"ThreadingModel\"=\"Both\"\r\n\"Class\"=\"")
+  append_bv(&g_reg_buf[0], 8192, &pos, prog_id)
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\"\r\n\"Assembly\"=\"")
+  append_bv(&g_reg_buf[0], 8192, &pos, asm_stem)
+  append_cstr(&g_reg_buf[0], 8192, &pos, ", Version=1.0.0.0, Culture=neutral, PublicKeyToken=null\"\r\n\"RuntimeVersion\"=\"")
+  append_bv(&g_reg_buf[0], 8192, &pos, runtime_ver())
+  append_cstr(&g_reg_buf[0], 8192, &pos, "\"\r\n")
+  if codebase
+    append_cstr(&g_reg_buf[0], 8192, &pos, "\"CodeBase\"=\"file:///")
+    append_bv(&g_reg_buf[0], 8192, &pos, esc)
+    append_cstr(&g_reg_buf[0], 8192, &pos, "\"\r\n")
+  end
+
+  write_file_from(reg_path, ByteView.new(&g_reg_buf[0], pos))
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  asm_path: ByteView? = nil
+  codebase = false
+  unregister = false
+  silent = false
+  nologo = false
+  verbose = false
+  export_tlb = false
+  tlb_path: ByteView? = nil
+  regfile_path: ByteView? = nil
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "/h") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/codebase") or eql_icase_cstr(arg, "-codebase")
+      codebase = true
+    elsif eql_icase_cstr(arg, "/unregister") or eql_icase_cstr(arg, "-unregister") or eql_icase_cstr(arg, "/u") or eql_icase_cstr(arg, "-u")
+      unregister = true
+    elsif eql_icase_cstr(arg, "/silent") or eql_icase_cstr(arg, "-silent") or eql_icase_cstr(arg, "/s") or eql_icase_cstr(arg, "-s")
+      silent = true
+    elsif eql_icase_cstr(arg, "/nologo") or eql_icase_cstr(arg, "-nologo")
+      nologo = true
+    elsif eql_icase_cstr(arg, "/verbose") or eql_icase_cstr(arg, "-verbose")
+      verbose = true
+    elsif eql_icase_cstr(arg, "/tlb") or eql_icase_cstr(arg, "-tlb")
+      export_tlb = true
+    elsif starts_with_icase_cstr(arg, "/tlb:") or starts_with_icase_cstr(arg, "-tlb:")
+      export_tlb = true
+      tlb_path = bv_sub(arg, 5, arg.len)
+    elsif starts_with_icase_cstr(arg, "/regfile:") or starts_with_icase_cstr(arg, "-regfile:")
+      regfile_path = bv_sub(arg, 9, arg.len)
+    elsif eql_icase_cstr(arg, "/regfile")
+      regfile_path = arg_iter_next(&it)
+    elsif arg.len > 0 and arg.ptr[0] != 47 and arg.ptr[0] != 45 and asm_path == nil
+      asm_path = arg
+    end
+  end
+
+  if not nologo and not silent
+    println_cstr("Microsoft .NET Framework Assembly Registration Utility version 4.8.4084.0")
+  end
+
+  if asm_path == nil
+    print_help()
+    k32_exit_process(100)
+    return
+  end
+  target = asm_path
+
+  pe_info = inspect_pe(target)
+  if pe_info.status == pe_open_failed
+    eprint_cstr("RegAsm : error RA0000 : Unable to locate input assembly '")
+    eprint_bv(target)
+    eprintln_cstr("'.")
+    k32_exit_process(100)
+    return
+  elsif pe_info.status == pe_invalid
+    eprint_cstr("RegAsm : error RA0000 : Failed to load '")
+    eprint_bv(target)
+    eprintln_cstr("' because it is not a valid PE assembly.")
+    k32_exit_process(100)
+    return
+  end
+
+  if verbose and not silent
+    print_cstr("PE Image: ")
+    if pe_info.is_pe64
+      print_cstr("PE32+ (64-bit)")
+    else
+      print_cstr("PE32 (32-bit)")
+    end
+    print_cstr(", Machine=")
+    print_hex(pe_info.machine.to_u64)
+    print_cstr(", CLR=")
+    if pe_info.has_clr_header
+      println_cstr("Present")
+    else
+      println_cstr("Native/None")
+    end
+  end
+
+  stem = strip_ext(base_name(target))
+  clsid_buf = StaticArray[U8, 38].zero()
+  tlb_guid_buf = StaticArray[U8, 38].zero()
+  clsid = derive_guid(0x52454741, stem, &clsid_buf[0])
+  tlb_guid = derive_guid(0x544C4231, stem, &tlb_guid_buf[0])
+
+  pp: Usize = 0
+  append_bv(&g_progid_buf[0], 256, &pp, stem)
+  append_cstr(&g_progid_buf[0], 256, &pp, ".ComClass")
+  prog_id = ByteView.new(&g_progid_buf[0], pp)
+
+  ap: Usize = 0
+  append_bv(&g_asm_full_buf[0], 300, &ap, stem)
+  append_cstr(&g_asm_full_buf[0], 300, &ap, ", Version=1.0.0.0, Culture=neutral, PublicKeyToken=null")
+  asm_full = ByteView.new(&g_asm_full_buf[0], ap)
+
+  cp: Usize = 0
+  append_cstr(&g_codebase_buf[0], 540, &cp, "file:///")
+  append_bv(&g_codebase_buf[0], 540, &cp, target)
+  codebase_uri = ByteView.new(&g_codebase_buf[0], cp)
+
+  if regfile_path != nil
+    rf = regfile_path
+    if not write_reg_file(rf, prog_id, clsid, stem, target, codebase)
+      eprint_cstr("RegAsm : error RA0000 : Failed to write regfile '")
+      eprint_bv(rf)
+      eprintln_cstr("'.")
+      k32_exit_process(100)
+      return
+    end
+    if not silent
+      print_cstr("Registry script '")
+      print_bv(rf)
+      println_cstr("' generated successfully")
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  ckp: Usize = 0
+  append_cstr(&g_clsid_key_buf[0], 256, &ckp, "CLSID\\")
+  append_bv(&g_clsid_key_buf[0], 256, &ckp, clsid)
+  clsid_key = ByteView.new(&g_clsid_key_buf[0], ckp)
+
+  ikp: Usize = 0
+  append_cstr(&g_inproc_key_buf[0], 256, &ikp, "CLSID\\")
+  append_bv(&g_inproc_key_buf[0], 256, &ikp, clsid)
+  append_cstr(&g_inproc_key_buf[0], 256, &ikp, "\\InprocServer32")
+  inproc_key = ByteView.new(&g_inproc_key_buf[0], ikp)
+
+  pkp: Usize = 0
+  append_bv(&g_progid_clsid_buf[0], 256, &pkp, prog_id)
+  append_cstr(&g_progid_clsid_buf[0], 256, &pkp, "\\CLSID")
+  progid_clsid_key = ByteView.new(&g_progid_clsid_buf[0], pkp)
+
+  if unregister
+    _ = reg_delete_value(c_hkey_cr(), inproc_key, bv_cstr("Class"))
+    _ = reg_delete_value(c_hkey_cr(), inproc_key, bv_cstr("Assembly"))
+    _ = reg_delete_value(c_hkey_cr(), inproc_key, bv_cstr("RuntimeVersion"))
+    _ = reg_delete_value(c_hkey_cr(), inproc_key, bv_cstr("CodeBase"))
+    _ = reg_delete_value(c_hkey_cr(), inproc_key, bv_cstr("ThreadingModel"))
+    _ = reg_delete_value(c_hkey_cr(), clsid_key, bv_cstr(""))
+    _ = reg_delete_value(c_hkey_cr(), progid_clsid_key, bv_cstr(""))
+    if not silent
+      println_cstr("Types un-registered successfully")
+    end
+  else
+    _ = reg_set_string(c_hkey_cr(), prog_id, bv_cstr(""), prog_id)
+    _ = reg_set_string(c_hkey_cr(), progid_clsid_key, bv_cstr(""), clsid)
+    _ = reg_set_string(c_hkey_cr(), clsid_key, bv_cstr(""), prog_id)
+    _ = reg_set_string(c_hkey_cr(), inproc_key, bv_cstr(""), bv_cstr("mscoree.dll"))
+    _ = reg_set_string(c_hkey_cr(), inproc_key, bv_cstr("ThreadingModel"), bv_cstr("Both"))
+    _ = reg_set_string(c_hkey_cr(), inproc_key, bv_cstr("Class"), prog_id)
+    _ = reg_set_string(c_hkey_cr(), inproc_key, bv_cstr("Assembly"), asm_full)
+    _ = reg_set_string(c_hkey_cr(), inproc_key, bv_cstr("RuntimeVersion"), runtime_ver())
+    if codebase
+      _ = reg_set_string(c_hkey_cr(), inproc_key, bv_cstr("CodeBase"), codebase_uri)
+    end
+    if not silent
+      println_cstr("Types registered successfully")
+    end
+
+    if export_tlb
+      out_tlb = bv_cstr("out.tlb")
+      if tlb_path != nil
+        out_tlb = tlb_path
+      else
+        dp: Usize = 0
+        append_bv(&g_def_tlb_buf[0], 512, &dp, strip_ext(target))
+        append_cstr(&g_def_tlb_buf[0], 512, &dp, ".tlb")
+        out_tlb = ByteView.new(&g_def_tlb_buf[0], dp)
+      end
+      if not write_minimal_tlb(out_tlb, stem)
+        eprint_cstr("RegAsm : error RA0000 : Failed to export TypeLib '")
+        eprint_bv(out_tlb)
+        eprintln_cstr("'.")
+        k32_exit_process(100)
+        return
+      end
+      tkp: Usize = 0
+      append_cstr(&g_tlb_key_buf[0], 256, &tkp, "TypeLib\\")
+      append_bv(&g_tlb_key_buf[0], 256, &tkp, tlb_guid)
+      append_cstr(&g_tlb_key_buf[0], 256, &tkp, "\\1.0\\0\\win64")
+      tlb_key = ByteView.new(&g_tlb_key_buf[0], tkp)
+      _ = reg_set_string(c_hkey_cr(), tlb_key, bv_cstr(""), out_tlb)
+      if not silent
+        print_cstr("Assembly exported to '")
+        print_bv(out_tlb)
+        println_cstr("', and the type library was registered successfully")
+      end
+    end
+  end
+
+  k32_exit_process(0)
+end

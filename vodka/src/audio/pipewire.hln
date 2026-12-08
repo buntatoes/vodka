@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Dynamic PipeWire audio backend (dlopen("libpipewire-0.3.so.0")).
+# Probes PipeWire runtime library & daemon socket, manages pw_thread_loop lifecycle
+# when available, and falls back to software ring buffer when headless.
+# Politely knocks on PipeWire's socket; if nobody answers, hums the soundtrack manually.
+
+import "ringbuf"
+import "wasapi"
+
+const rtld_now_pw: I32 = 2
+const rtld_local_pw: I32 = 0
+const f_ok_pw: I32 = 0
+
+extern "C" def dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+extern "C" def dlsym(handle: Ptr[U8]?, symbol: Ptr[U8]) -> Ptr[U8]?
+extern "C" def getenv(name: Ptr[U8]) -> Ptr[U8]?
+extern "C" def access(pathname: Ptr[U8], mode: I32) -> I32
+
+@[nogc]
+def dyn_open(name: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+  dlopen(name, flags)
+end
+
+@[nogc]
+def dyn_sym(handle: Ptr[U8]?, sym: Ptr[U8]) -> Ptr[U8]?
+  dlsym(handle, sym)
+end
+
+struct PipeWireLib
+  loaded: Bool
+  handle: Ptr[U8]?
+  pw_initialized: Bool
+  daemon_available: Bool
+  version_buf: StaticArray[U8, 64]
+  version_len: Usize
+  pw_init: Ptr[U8]?
+  pw_deinit: Ptr[U8]?
+  pw_get_library_version: Ptr[U8]?
+  pw_thread_loop_new: Ptr[U8]?
+  pw_thread_loop_destroy: Ptr[U8]?
+  pw_thread_loop_start: Ptr[U8]?
+  pw_thread_loop_stop: Ptr[U8]?
+  pw_thread_loop_lock: Ptr[U8]?
+  pw_thread_loop_unlock: Ptr[U8]?
+  pw_thread_loop_get_loop: Ptr[U8]?
+  pw_stream_destroy: Ptr[U8]?
+  pw_stream_set_active: Ptr[U8]?
+end
+
+g_pw: PipeWireLib = PipeWireLib.zero()
+
+@[nogc]
+def pw_check_daemon_socket() -> Bool
+  dir_opt = getenv("PIPEWIRE_RUNTIME_DIR")
+  if dir_opt == nil
+    dir_opt = getenv("XDG_RUNTIME_DIR")
+  end
+  if dir_opt == nil
+    return false
+  end
+  dir: Ptr[U8] = dir_opt
+  dir_len = cstr_len(dir)
+  suffix_ptr: Ptr[U8] = "/pipewire-0"
+  suffix_len = cstr_len(suffix_ptr)
+  if dir_len + suffix_len + 1 > 512
+    return false
+  end
+  path_buf = StaticArray[U8, 512].zero()
+  mem_copy(&path_buf[0], dir, dir_len)
+  mem_copy(&path_buf[dir_len], suffix_ptr, suffix_len)
+  path_buf[dir_len + suffix_len] = 0
+  access(&path_buf[0], f_ok_pw) == 0
+end
+
+@[nogc]
+def pw_probe() -> Ptr[PipeWireLib]
+  if g_pw.loaded
+    return &g_pw
+  end
+  g_pw.loaded = true
+  g_pw.daemon_available = pw_check_daemon_socket()
+
+  h = dlopen("libpipewire-0.3.so.0", rtld_now_pw | rtld_local_pw)
+  if h == nil
+    h = dlopen("libpipewire-0.3.so", rtld_now_pw | rtld_local_pw)
+  end
+  if h == nil
+    return &g_pw
+  end
+  g_pw.handle = h
+
+  g_pw.pw_init = dlsym(h, "pw_init")
+  g_pw.pw_deinit = dlsym(h, "pw_deinit")
+  g_pw.pw_get_library_version = dlsym(h, "pw_get_library_version")
+  g_pw.pw_thread_loop_new = dlsym(h, "pw_thread_loop_new")
+  g_pw.pw_thread_loop_destroy = dlsym(h, "pw_thread_loop_destroy")
+  g_pw.pw_thread_loop_start = dlsym(h, "pw_thread_loop_start")
+  g_pw.pw_thread_loop_stop = dlsym(h, "pw_thread_loop_stop")
+  g_pw.pw_thread_loop_lock = dlsym(h, "pw_thread_loop_lock")
+  g_pw.pw_thread_loop_unlock = dlsym(h, "pw_thread_loop_unlock")
+  g_pw.pw_thread_loop_get_loop = dlsym(h, "pw_thread_loop_get_loop")
+  g_pw.pw_stream_destroy = dlsym(h, "pw_stream_destroy")
+  g_pw.pw_stream_set_active = dlsym(h, "pw_stream_set_active")
+
+  ver_fn_opt = g_pw.pw_get_library_version
+  if ver_fn_opt != nil
+    get_ver = bitcast[@[nogc] Fn() -> Ptr[U8]?](ver_fn_opt)
+    ver_opt = get_ver()
+    if ver_opt != nil
+      ver_ptr: Ptr[U8] = ver_opt
+      g_pw.version_len = copy_cstr_to_buf(&g_pw.version_buf[0], 64, ver_ptr)
+    end
+  end
+
+  init_fn_opt = g_pw.pw_init
+  if init_fn_opt != nil and !g_pw.pw_initialized
+    init_fn = bitcast[@[nogc] Fn(Ptr[I32]?, Ptr[U8]?) -> Void](init_fn_opt)
+    init_fn(nil, nil)
+    g_pw.pw_initialized = true
+  end
+
+  &g_pw
+end
+
+@[nogc]
+def pw_is_available() -> Bool
+  pw_probe().handle != nil
+end
+
+@[nogc]
+def pw_is_daemon_reachable() -> Bool
+  pw_probe().daemon_available
+end
+
+@[nogc]
+def pw_version_ptr() -> Ptr[U8]
+  lib = pw_probe()
+  &lib.version_buf[0]
+end
+
+@[nogc]
+def pw_version_len() -> Usize
+  pw_probe().version_len
+end
+
+struct PipeWireStream
+  flow: AudioDataFlow
+  format: AudioFormat
+  ring: PcmRingBuffer
+  thread_loop: Ptr[U8]?
+  active: Bool
+  software_fallback: Bool
+  frames_processed: U64
+end
+
+@[nogc]
+def pw_stream_empty() -> PipeWireStream
+  PipeWireStream.new(AudioDataFlow.render, audio_format_default(), ringbuf_empty(), nil, false, true, 0)
+end
+
+@[nogc]
+def pw_stream_create(out_s: Ptr[PipeWireStream], flow: AudioDataFlow, fmt: AudioFormat, buffer_frames: Usize) -> Bool
+  lib = pw_probe()
+  if !ringbuf_init(&out_s.ring, fmt, buffer_frames)
+    return false
+  end
+
+  loop_ptr: Ptr[U8]? = nil
+  soft_fb = true
+  if lib.handle != nil and lib.daemon_available
+    new_fn_opt = lib.pw_thread_loop_new
+    if new_fn_opt != nil
+      new_loop = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?) -> Ptr[U8]?](new_fn_opt)
+      loop_ptr = new_loop("vodka-audio", nil)
+      if loop_ptr != nil
+        soft_fb = false
+      end
+    end
+  end
+
+  out_s.flow = flow
+  out_s.format = fmt
+  out_s.thread_loop = loop_ptr
+  out_s.active = false
+  out_s.software_fallback = soft_fb
+  out_s.frames_processed = 0
+  true
+end
+
+@[nogc]
+def pw_stream_start(s: Ptr[PipeWireStream]) -> Bool
+  if s.active
+    return true
+  end
+  lib = pw_probe()
+  tl_opt = s.thread_loop
+  if tl_opt != nil
+    start_fn_opt = lib.pw_thread_loop_start
+    if start_fn_opt != nil
+      start_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](start_fn_opt)
+      if start_fn(tl_opt) != 0
+        s.software_fallback = true
+      end
+    end
+  end
+  s.active = true
+  true
+end
+
+@[nogc]
+def pw_stream_stop(s: Ptr[PipeWireStream]) -> Void
+  if !s.active
+    return
+  end
+  lib = pw_probe()
+  tl_opt = s.thread_loop
+  if tl_opt != nil
+    stop_fn_opt = lib.pw_thread_loop_stop
+    if stop_fn_opt != nil
+      stop_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](stop_fn_opt)
+      stop_fn(tl_opt)
+    end
+  end
+  s.active = false
+end
+
+@[nogc]
+def pw_stream_write_f32(s: Ptr[PipeWireStream], samples: Ptr[F32], sample_count: Usize) -> Usize
+  lib = pw_probe()
+  tl_opt = s.thread_loop
+  if tl_opt != nil
+    lock_opt = lib.pw_thread_loop_lock
+    if lock_opt != nil
+      lock_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](lock_opt)
+      lock_fn(tl_opt)
+    end
+  end
+  written = ringbuf_write_f32(&s.ring, samples, sample_count)
+  s.frames_processed = s.frames_processed + written.to_u64
+  if tl_opt != nil
+    unlock_opt = lib.pw_thread_loop_unlock
+    if unlock_opt != nil
+      unlock_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](unlock_opt)
+      unlock_fn(tl_opt)
+    end
+  end
+  written
+end
+
+@[nogc]
+def pw_stream_read_f32(s: Ptr[PipeWireStream], out_samples: Ptr[F32], sample_count: Usize) -> Usize
+  lib = pw_probe()
+  tl_opt = s.thread_loop
+  if tl_opt != nil
+    lock_opt = lib.pw_thread_loop_lock
+    if lock_opt != nil
+      lock_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](lock_opt)
+      lock_fn(tl_opt)
+    end
+  end
+  read_n = ringbuf_read_f32(&s.ring, out_samples, sample_count)
+  s.frames_processed = s.frames_processed + read_n.to_u64
+  if tl_opt != nil
+    unlock_opt = lib.pw_thread_loop_unlock
+    if unlock_opt != nil
+      unlock_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](unlock_opt)
+      unlock_fn(tl_opt)
+    end
+  end
+  read_n
+end
+
+@[nogc]
+def pw_stream_padding_frames(s: Ptr[PipeWireStream]) -> Usize
+  ringbuf_available_read(&s.ring)
+end
+
+@[nogc]
+def pw_stream_destroy(s: Ptr[PipeWireStream]) -> Void
+  pw_stream_stop(s)
+  lib = pw_probe()
+  tl_opt = s.thread_loop
+  if tl_opt != nil
+    destroy_opt = lib.pw_thread_loop_destroy
+    if destroy_opt != nil
+      destroy_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> Void](destroy_opt)
+      destroy_fn(tl_opt)
+    end
+    s.thread_loop = nil
+  end
+  ringbuf_deinit(&s.ring)
+end
+
+@[nogc]
+def pw_populate_endpoints(reg: Ptr[EndpointRegistry]) -> Bool
+  tag: Ptr[U8] = "software"
+  if pw_is_available()
+    tag = "pipewire"
+  end
+  out_name: Ptr[U8] = "PipeWire Audio Sink (Fallback)"
+  in_name: Ptr[U8] = "PipeWire Audio Source (Fallback)"
+  if pw_is_daemon_reachable()
+    out_name = "PipeWire Default Audio Sink"
+    in_name = "PipeWire Default Audio Source"
+  end
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  ep_out = audio_endpoint_init("pw-sink-default", out_name, AudioDataFlow.render, true, fmt, tag)
+  if !endpoint_registry_register(reg, ep_out)
+    return false
+  end
+  ep_in = audio_endpoint_init("pw-source-default", in_name, AudioDataFlow.capture, true, fmt, tag)
+  endpoint_registry_register(reg, ep_in)
+end

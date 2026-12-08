@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 mshta.exe (standalone freestanding H).
+# Microsoft HTML Application Host: reads .hta/.html files or inline
+# javascript:/vbscript: URIs, extracts <title> and <script> blocks,
+# evaluates document.write / alert / close, and supports --headless or GUI window.
+
+import "win_rt"
+
+g_doc_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("HTML Application Host (mshta.exe)")
+  println_cstr("")
+  println_cstr("Usage: mshta [options] <file.hta | file.html | javascript:... | vbscript:...>")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  --headless, /headless   Run without creating a GUI window")
+  println_cstr("  --help, /?              Display this help message")
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == 32 or c == 9 or c == 13 or c == 10
+end
+
+@[nogc]
+def trim_ws(s: ByteView) -> ByteView
+  a: Usize = 0
+  b = s.len
+  while a < b and is_ws(s.ptr[a])
+    a += 1
+  end
+  while b > a and is_ws(s.ptr[b - 1])
+    b -= 1
+  end
+  bv_sub(s, a, b)
+end
+
+@[nogc]
+def strip_quotes(s: ByteView) -> ByteView
+  t = trim_ws(s)
+  if t.len >= 2 and ((t.ptr[0] == 34 and t.ptr[t.len - 1] == 34) or (t.ptr[0] == 39 and t.ptr[t.len - 1] == 39))
+    return bv_sub(t, 1, t.len - 1)
+  end
+  t
+end
+
+@[nogc]
+def index_of_ignore_case(hay: ByteView, needle: ByteView, start: Usize) -> Usize?
+  if needle.len == 0 or start + needle.len > hay.len
+    return nil
+  end
+  i = start
+  while i + needle.len <= hay.len
+    if eql_ignore_case(bv_sub(hay, i, i + needle.len), needle)
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def index_of_byte_pos(hay: ByteView, start: Usize, ch: U8) -> Usize?
+  i = start
+  while i < hay.len
+    if hay.ptr[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def extract_title(doc: ByteView) -> ByteView
+  open_opt = index_of_ignore_case(doc, bv_cstr("<title"), 0)
+  if open_opt != nil
+    gt_opt = index_of_byte_pos(doc, open_opt, 62)
+    if gt_opt != nil
+      close_opt = index_of_ignore_case(doc, bv_cstr("</title>"), gt_opt + 1)
+      if close_opt != nil
+        t = trim_ws(bv_sub(doc, gt_opt + 1, close_opt))
+        if t.len > 0
+          return t
+        end
+      end
+    end
+  end
+  bv_cstr("HTML Application")
+end
+
+@[nogc]
+def starts_with_exact(s: ByteView, prefix: Ptr[U8]) -> Bool
+  p = bv_cstr(prefix)
+  if s.len < p.len
+    return false
+  end
+  eql_bv(bv_sub(s, 0, p.len), p)
+end
+
+@[nogc]
+def eval_script_statement(raw: ByteView, closed: Ptr[Bool]) -> Void
+  stmt = trim_ws(raw)
+  if stmt.len == 0
+    return
+  end
+  if starts_with_exact(stmt, "//") or stmt.ptr[0] == 39 or starts_with_exact(stmt, "<!--")
+    return
+  end
+  if stmt.ptr[stmt.len - 1] == 59
+    stmt = trim_ws(bv_sub(stmt, 0, stmt.len - 1))
+  end
+  if stmt.len == 0
+    return
+  end
+
+  if starts_with_icase_cstr(stmt, "document.writeln(") and stmt.ptr[stmt.len - 1] == 41
+    println_bv(strip_quotes(bv_sub(stmt, 17, stmt.len - 1)))
+    return
+  end
+  if starts_with_icase_cstr(stmt, "document.write(") and stmt.ptr[stmt.len - 1] == 41
+    print_bv(strip_quotes(bv_sub(stmt, 15, stmt.len - 1)))
+    return
+  end
+  if starts_with_icase_cstr(stmt, "alert(") and stmt.ptr[stmt.len - 1] == 41
+    println_bv(strip_quotes(bv_sub(stmt, 6, stmt.len - 1)))
+    return
+  end
+  if starts_with_icase_cstr(stmt, "window.alert(") and stmt.ptr[stmt.len - 1] == 41
+    println_bv(strip_quotes(bv_sub(stmt, 13, stmt.len - 1)))
+    return
+  end
+  if starts_with_icase_cstr(stmt, "MsgBox")
+    rest = trim_ws(bv_sub(stmt, 6, stmt.len))
+    if rest.len >= 2 and rest.ptr[0] == 40 and rest.ptr[rest.len - 1] == 41
+      rest = bv_sub(rest, 1, rest.len - 1)
+    end
+    println_bv(strip_quotes(rest))
+    return
+  end
+  if eql_icase_cstr(stmt, "close()") or eql_icase_cstr(stmt, "window.close()") or \
+     eql_icase_cstr(stmt, "self.close()") or eql_icase_cstr(stmt, "close") or \
+     eql_icase_cstr(stmt, "window.close")
+    closed.* = true
+    return
+  end
+end
+
+@[nogc]
+def eval_script_block(block: ByteView, closed: Ptr[Bool]) -> Void
+  pos: Usize = 0
+  while pos < block.len
+    if closed.*
+      return
+    end
+    ls = pos
+    while pos < block.len and block.ptr[pos] != 10
+      pos += 1
+    end
+    line = trim_ws(bv_sub(block, ls, pos))
+    if pos < block.len
+      pos += 1
+    end
+    if line.len == 0
+      next
+    end
+
+    in_dq = false
+    in_sq = false
+    start: Usize = 0
+    idx: Usize = 0
+    while idx < line.len
+      c = line.ptr[idx]
+      if c == 34 and not in_sq
+        in_dq = not in_dq
+      elsif c == 39 and not in_dq
+        in_sq = not in_sq
+      elsif c == 59 and not in_dq and not in_sq
+        eval_script_statement(bv_sub(line, start, idx), closed)
+        if closed.*
+          return
+        end
+        start = idx + 1
+      end
+      idx += 1
+    end
+    if not closed.* and start <= line.len
+      eval_script_statement(bv_sub(line, start, line.len), closed)
+    end
+  end
+end
+
+@[nogc]
+def execute_html_document(doc: ByteView, headless: Bool) -> Void
+  title = extract_title(doc)
+  if not headless
+    _ = present_gui_window(title, 640, 480)
+  end
+
+  closed = false
+  pos: Usize = 0
+  while not closed and pos < doc.len
+    open_opt = index_of_ignore_case(doc, bv_cstr("<script"), pos)
+    if open_opt == nil
+      break
+    end
+    gt_opt = index_of_byte_pos(doc, open_opt, 62)
+    if gt_opt == nil
+      break
+    end
+    close_opt = index_of_ignore_case(doc, bv_cstr("</script>"), gt_opt + 1)
+    close_idx = doc.len
+    if close_opt != nil
+      close_idx = close_opt
+    end
+    eval_script_block(bv_sub(doc, gt_opt + 1, close_idx), &closed)
+    if close_idx < doc.len
+      pos = close_idx + 9
+    else
+      pos = doc.len
+    end
+  end
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  headless = false
+  target: ByteView? = nil
+
+  while true
+    arg_opt = arg_iter_next(&args)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    end
+    if eql_icase_cstr(arg, "--headless") or eql_icase_cstr(arg, "/headless")
+      headless = true
+      next
+    end
+    if target == nil
+      target = arg
+    end
+  end
+
+  if target == nil
+    print_usage()
+    k32_exit_process(1)
+    return
+  end
+  src = target
+
+  if starts_with_icase_cstr(src, "javascript:")
+    if not headless
+      _ = present_gui_window(bv_cstr("HTML Application"), 640, 480)
+    end
+    closed = false
+    eval_script_block(bv_sub(src, 11, src.len), &closed)
+    k32_exit_process(0)
+    return
+  end
+  if starts_with_icase_cstr(src, "vbscript:")
+    if not headless
+      _ = present_gui_window(bv_cstr("HTML Application"), 640, 480)
+    end
+    closed = false
+    eval_script_block(bv_sub(src, 9, src.len), &closed)
+    k32_exit_process(0)
+    return
+  end
+
+  n_read = read_file_into(src, &g_doc_buf[0], 65536)
+  if n_read < 0
+    eprint_cstr("mshta: Cannot open HTA/HTML file '")
+    eprint_bv(src)
+    eprintln_cstr("'.")
+    k32_exit_process(1)
+    return
+  end
+
+  execute_html_document(ByteView.new(&g_doc_buf[0], n_read.to_usize), headless)
+  k32_exit_process(0)
+end

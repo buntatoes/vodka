@@ -1,0 +1,876 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Resource Compiler (`vodka-rc`) - Win32 32-bit `.res` binary serializer.
+# Emits standard Microsoft 32-bit `.res` files starting with the 32-byte empty sentinel
+# header followed by 4-byte-aligned RESOURCEHEADER + payload records for RT_STRING,
+# RT_VERSION (VS_VERSIONINFO + VS_FIXEDFILEINFO + StringFileInfo + VarFileInfo),
+# RT_DIALOG (DLGTEMPLATE & DLGTEMPLATEEX), RT_MENU (MENU & MENUEX), RT_ACCELERATOR,
+# RT_RCDATA, RT_MANIFEST, RT_ICON, RT_BITMAP, RT_CURSOR, and custom resources.
+# Emits 4-byte-aligned .res records because unaligned resources upset the ceremonial linker.
+
+import "std/result" as res
+import "ast" as ast
+import "preproc" as preproc
+import "lexer" as lexer
+import "parser" as parser
+
+struct WriteOptions
+  base_dir: String?
+  include_paths: Array[String]
+  virtual_files: Array[VirtualFile]
+end
+
+def default_write_options() -> WriteOptions
+  WriteOptions.new(nil, Array[String].new(), Array[VirtualFile].new())
+end
+
+struct CompileOptions
+  include_paths: Array[String]
+  defines: Array[DefineInit]
+  undefs: Array[String]
+  current_dir: String?
+  virtual_files: Array[VirtualFile]
+  default_language: LanguageId
+end
+
+def default_compile_options() -> CompileOptions
+  CompileOptions.new(
+    Array[String].new(),
+    Array[DefineInit].new(),
+    Array[String].new(),
+    nil,
+    Array[VirtualFile].new(),
+    ast.lang_default()
+  )
+end
+
+# Exact 32-byte Win32 32-bit `.res` empty sentinel header.
+def res_sentinel_header() -> Array[U8]
+  h = Array[U8].new()
+  # DataSize = 0
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  # HeaderSize = 32
+  h.push(0x20)
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  # TYPE = 0xFFFF, 0x0000
+  h.push(0xFF)
+  h.push(0xFF)
+  h.push(0x00)
+  h.push(0x00)
+  # NAME = 0xFFFF, 0x0000
+  h.push(0xFF)
+  h.push(0xFF)
+  h.push(0x00)
+  h.push(0x00)
+  # DataVersion = 0
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  # MemoryFlags = 0, LanguageId = 0
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  # Version = 0
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  # Characteristics = 0
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  h.push(0x00)
+  h
+end
+
+def put_u16(out: Array[U8], v: U16) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+end
+
+def put_i16(out: Array[U8], v: I16) -> Void
+  u = bitcast[U16](v)
+  put_u16(out, u)
+end
+
+def put_u32(out: Array[U8], v: U32) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def patch_u16(out: Array[U8], off: Usize, v: U16) -> Void
+  out[off] = (v & 0xFF).to_u8
+  out[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+def patch_u32(out: Array[U8], off: Usize, v: U32) -> Void
+  out[off] = (v & 0xFF).to_u8
+  out[off + 1] = ((v >> 8) & 0xFF).to_u8
+  out[off + 2] = ((v >> 16) & 0xFF).to_u8
+  out[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+def append_bytes(out: Array[U8], data: Array[U8]) -> Void
+  i: Usize = 0
+  while i < data.len
+    out.push(data[i])
+    i += 1
+  end
+end
+
+def append_bytes_from(out: Array[U8], data: Array[U8], start: Usize) -> Void
+  i = start
+  while i < data.len
+    out.push(data[i])
+    i += 1
+  end
+end
+
+def str_to_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def pad4(out: Array[U8]) -> Void
+  rem = out.len & 3
+  if rem != 0
+    pad = 4 - rem
+    i: Usize = 0
+    while i < pad
+      out.push(0)
+      i += 1
+    end
+  end
+end
+
+# Convert UTF-8 string to UTF-16LE code units and append to `out`.
+# Returns number of UTF-16 code units written.
+def append_utf16le(out: Array[U8], s: String, uppercase: Bool) -> U16
+  units: U16 = 0
+  i: Usize = 0
+  while i < s.len
+    b0 = s[i].to_u32
+    cp: U32 = b0
+    step: Usize = 1
+    if b0 < 0x80
+      cp = b0
+      step = 1
+    elsif (b0 & 0xE0) == 0xC0 and i + 1 < s.len
+      b1 = s[i + 1].to_u32
+      if (b1 & 0xC0) == 0x80
+        c2 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        if c2 >= 0x80
+          cp = c2
+          step = 2
+        end
+      end
+    elsif (b0 & 0xF0) == 0xE0 and i + 2 < s.len
+      b1 = s[i + 1].to_u32
+      b2 = s[i + 2].to_u32
+      if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
+        c3 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        if c3 >= 0x800 and !(c3 >= 0xD800 and c3 <= 0xDFFF)
+          cp = c3
+          step = 3
+        end
+      end
+    elsif (b0 & 0xF8) == 0xF0 and i + 3 < s.len
+      b1 = s[i + 1].to_u32
+      b2 = s[i + 2].to_u32
+      b3 = s[i + 3].to_u32
+      if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
+        c4 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        if c4 >= 0x10000 and c4 <= 0x10FFFF
+          cp = c4
+          step = 4
+        end
+      end
+    end
+    i += step
+
+    out_cp = cp
+    if uppercase and out_cp >= 97 and out_cp <= 122
+      out_cp = out_cp - 32
+    end
+
+    if out_cp <= 0xFFFF
+      put_u16(out, out_cp.to_u16)
+      units += 1
+    else
+      adj = out_cp - 0x10000
+      high = (0xD800 + (adj >> 10)).to_u16
+      low = (0xDC00 + (adj & 0x3FF)).to_u16
+      put_u16(out, high)
+      put_u16(out, low)
+      units += 2
+    end
+  end
+  units
+end
+
+# Append null-terminated UTF-16LE string. Returns number of UTF-16 code units INCLUDING NUL terminator.
+def append_utf16le_z(out: Array[U8], s: String, uppercase: Bool) -> U16
+  units = append_utf16le(out, s, uppercase)
+  put_u16(out, 0)
+  units + 1
+end
+
+def append_name_or_id(out: Array[U8], nid: ResourceNameOrId, uppercase: Bool) -> Void
+  match nid
+  when .id(val)
+    put_u16(out, 0xFFFF)
+    put_u16(out, val)
+  when .name(n)
+    _ = append_utf16le_z(out, n, uppercase)
+  end
+end
+
+# Append a 4-byte-aligned Win32 RESOURCEHEADER + payload + trailing 4-byte padding.
+def write_resource_record(
+  out: Array[U8],
+  res_type: ResourceNameOrId,
+  res_name: ResourceNameOrId,
+  mem_flags: U16,
+  lang_id: U16,
+  payload: Array[U8]
+) -> Void
+  pad4(out)
+
+  hdr = Array[U8].new()
+  put_u32(hdr, payload.len.to_u32)
+  put_u32(hdr, 0)
+  append_name_or_id(hdr, res_type, true)
+  append_name_or_id(hdr, res_name, true)
+  # Win32 .res spec: align before DataVersion to 4-byte boundary.
+  pad4(hdr)
+  put_u32(hdr, 0)
+  put_u16(hdr, mem_flags)
+  put_u16(hdr, lang_id)
+  put_u32(hdr, 0)
+  put_u32(hdr, 0)
+
+  patch_u32(hdr, 4, hdr.len.to_u32)
+
+  append_bytes(out, hdr)
+  append_bytes(out, payload)
+  pad4(out)
+end
+
+# ---- RT_STRING (type 6) ----
+
+class StringBundle
+  lang_word: U16
+  block_id: U16
+  mem_flags: U16
+  slots: Array[String?]
+
+  def initialize(@lang_word: U16, @block_id: U16, @mem_flags: U16)
+    @slots = Array[String?].new()
+    i: Usize = 0
+    while i < 16
+      @slots.push(nil)
+      i += 1
+    end
+  end
+end
+
+def bundle_less(a: StringBundle, b: StringBundle) -> Bool
+  if a.lang_word != b.lang_word
+    return a.lang_word < b.lang_word
+  end
+  a.block_id < b.block_id
+end
+
+def serialize_string_tables(out: Array[U8], resources: Array[Resource]) -> Void
+  bundles = Array[StringBundle].new()
+
+  ri: Usize = 0
+  while ri < resources.len
+    match resources[ri]
+    when .string_table(st)
+      lang_word = st.language.to_word()
+      ei: Usize = 0
+      while ei < st.entries.len
+        entry = st.entries[ei]
+        block_id = ((entry.id / 16) + 1).to_u16
+        slot = (entry.id % 16).to_usize
+
+        found_idx: I64 = -1
+        bi: Usize = 0
+        while bi < bundles.len
+          if bundles[bi].lang_word == lang_word and bundles[bi].block_id == block_id
+            found_idx = bi.to_i64
+            break
+          end
+          bi += 1
+        end
+
+        if found_idx >= 0
+          bundles[found_idx.to_usize].slots[slot] = entry.text
+        else
+          nb = StringBundle.new(lang_word, block_id, st.mem_flags)
+          nb.slots[slot] = entry.text
+          bundles.push(nb)
+        end
+        ei += 1
+      end
+    else
+    end
+    ri += 1
+  end
+
+  # Sort bundles deterministically by (lang_word, block_id).
+  si: Usize = 1
+  while si < bundles.len
+    cur = bundles[si]
+    sj = si
+    while sj > 0 and bundle_less(cur, bundles[sj - 1])
+      bundles[sj] = bundles[sj - 1]
+      sj -= 1
+    end
+    bundles[sj] = cur
+    si += 1
+  end
+
+  bi: Usize = 0
+  while bi < bundles.len
+    bundle = bundles[bi]
+    payload = Array[U8].new()
+    k: Usize = 0
+    while k < 16
+      maybe_text = bundle.slots[k]
+      if maybe_text != nil
+        utf16_tmp = Array[U8].new()
+        count = append_utf16le(utf16_tmp, maybe_text, false)
+        put_u16(payload, count)
+        append_bytes(payload, utf16_tmp)
+      else
+        put_u16(payload, 0)
+      end
+      k += 1
+    end
+
+    write_resource_record(
+      out,
+      ResourceNameOrId.id(ast.rt_string),
+      ResourceNameOrId.id(bundle.block_id),
+      bundle.mem_flags,
+      bundle.lang_word,
+      payload
+    )
+    bi += 1
+  end
+end
+
+# ---- RT_VERSION (type 16) ----
+
+def serialize_version_info_payload(vi: VersionInfo) -> Array[U8]
+  buf = Array[U8].new()
+
+  # Root VS_VERSIONINFO node
+  root_start = buf.len
+  put_u16(buf, 0)
+  put_u16(buf, 52)
+  put_u16(buf, 0)
+  _ = append_utf16le_z(buf, "VS_VERSION_INFO", false)
+  pad4(buf)
+
+  # VS_FIXEDFILEINFO (52 bytes)
+  put_u32(buf, 0xFEEF04BD)
+  put_u32(buf, 0x00010000)
+  put_u32(buf, (vi.file_version.v0.to_u32 << 16) | vi.file_version.v1.to_u32)
+  put_u32(buf, (vi.file_version.v2.to_u32 << 16) | vi.file_version.v3.to_u32)
+  put_u32(buf, (vi.product_version.v0.to_u32 << 16) | vi.product_version.v1.to_u32)
+  put_u32(buf, (vi.product_version.v2.to_u32 << 16) | vi.product_version.v3.to_u32)
+  put_u32(buf, vi.file_flags_mask)
+  put_u32(buf, vi.file_flags)
+  put_u32(buf, vi.file_os)
+  put_u32(buf, vi.file_type)
+  put_u32(buf, vi.file_subtype)
+  put_u32(buf, 0)
+  put_u32(buf, 0)
+
+  # Child 1: StringFileInfo
+  if vi.string_tables.len > 0
+    pad4(buf)
+    sfi_start = buf.len
+    put_u16(buf, 0)
+    put_u16(buf, 0)
+    put_u16(buf, 1)
+    _ = append_utf16le_z(buf, "StringFileInfo", false)
+
+    sti: Usize = 0
+    while sti < vi.string_tables.len
+      st = vi.string_tables[sti]
+      pad4(buf)
+      st_start = buf.len
+      put_u16(buf, 0)
+      put_u16(buf, 0)
+      put_u16(buf, 1)
+      _ = append_utf16le_z(buf, st.lang_charset, false)
+
+      ei: Usize = 0
+      while ei < st.entries.len
+        entry = st.entries[ei]
+        pad4(buf)
+        str_start = buf.len
+        put_u16(buf, 0)
+        put_u16(buf, 0)
+        put_u16(buf, 1)
+        _ = append_utf16le_z(buf, entry.key, false)
+        pad4(buf)
+        val_units = append_utf16le_z(buf, entry.value, false)
+        str_len = (buf.len - str_start).to_u16
+        patch_u16(buf, str_start, str_len)
+        patch_u16(buf, str_start + 2, val_units)
+        ei += 1
+      end
+
+      st_len = (buf.len - st_start).to_u16
+      patch_u16(buf, st_start, st_len)
+      sti += 1
+    end
+
+    sfi_len = (buf.len - sfi_start).to_u16
+    patch_u16(buf, sfi_start, sfi_len)
+  end
+
+  # Child 2: VarFileInfo
+  if vi.var_entries.len > 0
+    pad4(buf)
+    vfi_start = buf.len
+    put_u16(buf, 0)
+    put_u16(buf, 0)
+    put_u16(buf, 1)
+    _ = append_utf16le_z(buf, "VarFileInfo", false)
+
+    vei: Usize = 0
+    while vei < vi.var_entries.len
+      ve = vi.var_entries[vei]
+      pad4(buf)
+      var_start = buf.len
+      val_bytes = (ve.values.len * 2).to_u16
+      put_u16(buf, 0)
+      put_u16(buf, val_bytes)
+      put_u16(buf, 0)
+      _ = append_utf16le_z(buf, ve.key, false)
+      pad4(buf)
+      wi: Usize = 0
+      while wi < ve.values.len
+        put_u16(buf, ve.values[wi])
+        wi += 1
+      end
+      var_len = (buf.len - var_start).to_u16
+      patch_u16(buf, var_start, var_len)
+      vei += 1
+    end
+
+    vfi_len = (buf.len - vfi_start).to_u16
+    patch_u16(buf, vfi_start, vfi_len)
+  end
+
+  root_len = (buf.len - root_start).to_u16
+  patch_u16(buf, root_start, root_len)
+  buf
+end
+
+# ---- RT_DIALOG (type 5) ----
+
+def append_dialog_opt_name_or_id(out: Array[U8], opt: ResourceNameOrId?) -> Void
+  if opt != nil
+    append_name_or_id(out, opt, false)
+  else
+    put_u16(out, 0x0000)
+  end
+end
+
+def serialize_dialog_payload(dlg: Dialog) -> Array[U8]
+  buf = Array[U8].new()
+  style = dlg.style
+  if dlg.font != nil
+    style = style | 0x0040
+  end
+
+  if dlg.is_ex
+    # DLGTEMPLATEEX
+    put_u16(buf, 1)
+    put_u16(buf, 0xFFFF)
+    put_u32(buf, dlg.help_id)
+    put_u32(buf, dlg.ex_style)
+    put_u32(buf, style)
+    put_u16(buf, dlg.controls.len.to_u16)
+    put_i16(buf, dlg.x)
+    put_i16(buf, dlg.y)
+    put_i16(buf, dlg.cx)
+    put_i16(buf, dlg.cy)
+
+    append_dialog_opt_name_or_id(buf, dlg.menu)
+    append_dialog_opt_name_or_id(buf, dlg.wnd_class)
+    cap = dlg.caption
+    if cap != nil
+      _ = append_utf16le_z(buf, cap, false)
+    else
+      put_u16(buf, 0)
+    end
+
+    fnt = dlg.font
+    if fnt != nil
+      put_u16(buf, fnt.point_size)
+      put_u16(buf, fnt.weight)
+      if fnt.italic
+        buf.push(1)
+      else
+        buf.push(0)
+      end
+      buf.push(fnt.charset)
+      _ = append_utf16le_z(buf, fnt.face_name, false)
+    end
+
+    ci: Usize = 0
+    while ci < dlg.controls.len
+      ctrl = dlg.controls[ci]
+      pad4(buf)
+      # DLGITEMTEMPLATEEX
+      put_u32(buf, ctrl.help_id)
+      put_u32(buf, ctrl.ex_style)
+      put_u32(buf, ctrl.style)
+      put_i16(buf, ctrl.x)
+      put_i16(buf, ctrl.y)
+      put_i16(buf, ctrl.cx)
+      put_i16(buf, ctrl.cy)
+      put_u32(buf, ctrl.id)
+      append_name_or_id(buf, ctrl.wnd_class, false)
+      append_name_or_id(buf, ctrl.text, false)
+      put_u16(buf, 0)
+      ci += 1
+    end
+  else
+    # DLGTEMPLATE
+    put_u32(buf, style)
+    put_u32(buf, dlg.ex_style)
+    put_u16(buf, dlg.controls.len.to_u16)
+    put_i16(buf, dlg.x)
+    put_i16(buf, dlg.y)
+    put_i16(buf, dlg.cx)
+    put_i16(buf, dlg.cy)
+
+    append_dialog_opt_name_or_id(buf, dlg.menu)
+    append_dialog_opt_name_or_id(buf, dlg.wnd_class)
+    cap = dlg.caption
+    if cap != nil
+      _ = append_utf16le_z(buf, cap, false)
+    else
+      put_u16(buf, 0)
+    end
+
+    fnt = dlg.font
+    if fnt != nil
+      put_u16(buf, fnt.point_size)
+      _ = append_utf16le_z(buf, fnt.face_name, false)
+    end
+
+    ci: Usize = 0
+    while ci < dlg.controls.len
+      ctrl = dlg.controls[ci]
+      pad4(buf)
+      # DLGITEMTEMPLATE
+      put_u32(buf, ctrl.style)
+      put_u32(buf, ctrl.ex_style)
+      put_i16(buf, ctrl.x)
+      put_i16(buf, ctrl.y)
+      put_i16(buf, ctrl.cx)
+      put_i16(buf, ctrl.cy)
+      put_u16(buf, (ctrl.id & 0xFFFF).to_u16)
+      append_name_or_id(buf, ctrl.wnd_class, false)
+      append_name_or_id(buf, ctrl.text, false)
+      put_u16(buf, 0)
+      ci += 1
+    end
+  end
+
+  buf
+end
+
+# ---- RT_MENU (type 4) ----
+
+def write_menu_items_std(buf: Array[U8], items: Array[MenuItem]) -> Void
+  idx: Usize = 0
+  while idx < items.len
+    item = items[idx]
+    end_flag: U16 = 0
+    if idx + 1 == items.len
+      end_flag = ast.mf_end
+    end
+    match item.kind
+    when .popup
+      put_u16(buf, item.flags | ast.mf_popup | end_flag)
+      _ = append_utf16le_z(buf, item.text, false)
+      write_menu_items_std(buf, item.children)
+    when .separator
+      put_u16(buf, item.flags | end_flag)
+      put_u16(buf, 0)
+      put_u16(buf, 0)
+    when .item
+      put_u16(buf, item.flags | end_flag)
+      put_u16(buf, (item.id & 0xFFFF).to_u16)
+      _ = append_utf16le_z(buf, item.text, false)
+    end
+    idx += 1
+  end
+end
+
+def write_menu_items_ex(buf: Array[U8], items: Array[MenuItem]) -> Void
+  idx: Usize = 0
+  while idx < items.len
+    item = items[idx]
+    pad4(buf)
+    is_last = idx + 1 == items.len
+    is_popup = item.kind == MenuItemKind.popup
+    res_info: U16 = 0
+    if is_popup
+      res_info = res_info | 0x0001
+    end
+    if is_last
+      res_info = res_info | 0x0080
+    end
+
+    put_u32(buf, item.ex_type)
+    put_u32(buf, item.ex_state)
+    put_u32(buf, item.id)
+    put_u16(buf, res_info)
+    _ = append_utf16le_z(buf, item.text, false)
+    pad4(buf)
+
+    if is_popup
+      put_u32(buf, item.help_id)
+      write_menu_items_ex(buf, item.children)
+    end
+    idx += 1
+  end
+end
+
+def serialize_menu_payload(menu: Menu) -> Array[U8]
+  buf = Array[U8].new()
+  if menu.is_ex
+    # MENUEX_TEMPLATE_HEADER
+    put_u16(buf, 1)
+    put_u16(buf, 4)
+    put_u32(buf, menu.help_id)
+    write_menu_items_ex(buf, menu.items)
+  else
+    # MENUHEADER
+    put_u16(buf, 0)
+    put_u16(buf, 0)
+    write_menu_items_std(buf, menu.items)
+  end
+  buf
+end
+
+# ---- RT_ACCELERATOR (type 9) ----
+
+def serialize_accelerators_payload(acc: Accelerators) -> Array[U8]
+  buf = Array[U8].new()
+  idx: Usize = 0
+  while idx < acc.entries.len
+    entry = acc.entries[idx]
+    flags = entry.flags
+    if idx + 1 == acc.entries.len
+      flags = flags | ast.accel_last
+    end
+    put_u16(buf, flags)
+    put_u16(buf, entry.key)
+    put_u16(buf, entry.id)
+    put_u16(buf, 0)
+    idx += 1
+  end
+  buf
+end
+
+# ---- Binary Assets (RT_ICON, RT_BITMAP, RT_CURSOR, RT_MANIFEST, RT_RCDATA, RT_HTML) ----
+
+def virtual_file_to_bytes(vf: VirtualFile) -> Array[U8]
+  b = vf.bytes
+  if b != nil
+    out = Array[U8].new()
+    append_bytes(out, b)
+    return out
+  end
+  str_to_bytes(vf.content)
+end
+
+def load_asset_bytes(asset: BinaryAsset, options: WriteOptions) -> Result[Array[U8], String]
+  inline_d = asset.inline_data
+  if inline_d != nil
+    out = Array[U8].new()
+    append_bytes(out, inline_d)
+    return Result[Array[U8], String].ok(out)
+  end
+
+  fpath = asset.file_path
+  if fpath == nil
+    return Result[Array[U8], String].err("AssetNotFound")
+  end
+
+  vi: Usize = 0
+  while vi < options.virtual_files.len
+    vf = options.virtual_files[vi]
+    if vf.path == fpath
+      return Result[Array[U8], String].ok(virtual_file_to_bytes(vf))
+    end
+    vi += 1
+  end
+
+  bd = options.base_dir
+  if bd != nil
+    joined = "#{bd}/#{fpath}"
+    vi = 0
+    while vi < options.virtual_files.len
+      vf = options.virtual_files[vi]
+      if vf.path == joined
+        return Result[Array[U8], String].ok(virtual_file_to_bytes(vf))
+      end
+      vi += 1
+    end
+    disk = preproc.read_file_bytes_optional(joined)
+    if disk != nil
+      return Result[Array[U8], String].ok(disk)
+    end
+  end
+
+  ii: Usize = 0
+  while ii < options.include_paths.len
+    joined = "#{options.include_paths[ii]}/#{fpath}"
+    disk = preproc.read_file_bytes_optional(joined)
+    if disk != nil
+      return Result[Array[U8], String].ok(disk)
+    end
+    ii += 1
+  end
+
+  direct = preproc.read_file_bytes_optional(fpath)
+  if direct != nil
+    return Result[Array[U8], String].ok(direct)
+  end
+
+  Result[Array[U8], String].err("AssetNotFound")
+end
+
+# Serialize a parsed `ResourceScript` into a complete Win32 32-bit `.res` byte buffer.
+def write_res(script: ResourceScript, options: WriteOptions) -> Result[Array[U8], String]
+  out = Array[U8].new()
+
+  # 1. Emit mandatory 32-byte Win32 `.res` sentinel header.
+  append_bytes(out, res_sentinel_header())
+
+  # 2. Pack all STRINGTABLE entries into 16-entry RT_STRING bundles.
+  serialize_string_tables(out, script.resources)
+
+  # 3. Emit all other resources in script order.
+  ri: Usize = 0
+  while ri < script.resources.len
+    match script.resources[ri]
+    when .string_table(_)
+      # Already emitted in step 2.
+    when .version_info(vi)
+      payload = serialize_version_info_payload(vi)
+      write_resource_record(
+        out,
+        ResourceNameOrId.id(ast.rt_version),
+        vi.name,
+        vi.mem_flags,
+        vi.language.to_word(),
+        payload
+      )
+    when .dialog(dlg)
+      payload = serialize_dialog_payload(dlg)
+      write_resource_record(
+        out,
+        ResourceNameOrId.id(ast.rt_dialog),
+        dlg.name,
+        dlg.mem_flags,
+        dlg.language.to_word(),
+        payload
+      )
+    when .menu(menu)
+      payload = serialize_menu_payload(menu)
+      write_resource_record(
+        out,
+        ResourceNameOrId.id(ast.rt_menu),
+        menu.name,
+        menu.mem_flags,
+        menu.language.to_word(),
+        payload
+      )
+    when .accelerators(acc)
+      payload = serialize_accelerators_payload(acc)
+      write_resource_record(
+        out,
+        ResourceNameOrId.id(ast.rt_accelerator),
+        acc.name,
+        acc.mem_flags,
+        acc.language.to_word(),
+        payload
+      )
+    when .raw_data(raw)
+      write_resource_record(
+        out,
+        raw.res_type,
+        raw.name,
+        raw.mem_flags,
+        raw.language.to_word(),
+        raw.data
+      )
+    when .binary_asset(asset)
+      raw_bytes = load_asset_bytes(asset, options)?
+      # For RT_BITMAP, strip 14-byte BITMAPFILEHEADER ("BM") if present.
+      payload = raw_bytes
+      if asset.kind == BinaryAssetKind.bitmap and raw_bytes.len >= 14 and raw_bytes[0] == 'B' and raw_bytes[1] == 'M'
+        stripped = Array[U8].new()
+        append_bytes_from(stripped, raw_bytes, 14)
+        payload = stripped
+      end
+      write_resource_record(
+        out,
+        ResourceNameOrId.id(asset.resource_type_id()),
+        asset.name,
+        asset.mem_flags,
+        asset.language.to_word(),
+        payload
+      )
+    end
+    ri += 1
+  end
+
+  Result[Array[U8], String].ok(out)
+end
+
+# Full pipeline: preprocess -> lex -> parse -> serialize `.res`.
+def compile_rc(source: String, options: CompileOptions) -> Result[Array[U8], String]
+  pp_opts = PreprocOptions.new(
+    options.include_paths,
+    options.defines,
+    options.undefs,
+    options.current_dir,
+    options.virtual_files,
+    32
+  )
+  pp = preproc.preprocess(source, pp_opts)?
+  tokens = lexer.tokenize(pp.output)?
+  script = parser.parse(tokens, ParseOptions.new(options.default_language))?
+  write_res(script, WriteOptions.new(options.current_dir, options.include_paths, options.virtual_files))
+end

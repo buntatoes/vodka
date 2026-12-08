@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Wayland wl_data_device / wl_data_source / wl_data_offer clipboard and
+# drag-and-drop engine. Maps MIME types <-> Win32 clipboard formats (CF_TEXT,
+# CF_UNICODETEXT, CF_HDROP, CF_DIB, CF_DIBV5), tracks selection and DnD offers,
+# and encodes Wayland data-device wire requests.
+
+import "wire_core"
+import "wire"
+import "protocol"
+
+# Win32 standard clipboard formats
+const cf_none: U32 = 0
+const cf_text: U32 = 1
+const cf_bitmap: U32 = 2
+const cf_oemtext: U32 = 7
+const cf_dib: U32 = 8
+const cf_unicodetext: U32 = 13
+const cf_hdrop: U32 = 15
+const cf_dibv5: U32 = 17
+
+# Wayland wl_data_device_manager / source / offer / device opcodes and events
+const data_device_mgr_op_create_data_source: U16 = 0
+const data_device_mgr_op_get_data_device: U16 = 1
+
+const data_source_op_offer: U16 = 0
+const data_source_op_destroy: U16 = 1
+const data_source_op_set_actions: U16 = 2
+
+const data_source_ev_target: U16 = 0
+const data_source_ev_send: U16 = 1
+const data_source_ev_cancelled: U16 = 2
+const data_source_ev_dnd_drop_performed: U16 = 3
+const data_source_ev_dnd_finished: U16 = 4
+const data_source_ev_action: U16 = 5
+
+const data_offer_op_accept: U16 = 0
+const data_offer_op_receive: U16 = 1
+const data_offer_op_destroy: U16 = 2
+const data_offer_op_finish: U16 = 3
+const data_offer_op_set_actions: U16 = 4
+
+const data_offer_ev_offer: U16 = 0
+const data_offer_ev_source_actions: U16 = 1
+const data_offer_ev_action: U16 = 2
+
+const data_device_op_start_drag: U16 = 0
+const data_device_op_set_selection: U16 = 1
+const data_device_op_release: U16 = 2
+
+const data_device_ev_data_offer: U16 = 0
+const data_device_ev_enter: U16 = 1
+const data_device_ev_leave: U16 = 2
+const data_device_ev_motion: U16 = 3
+const data_device_ev_drop: U16 = 4
+const data_device_ev_selection: U16 = 5
+
+const dnd_action_none: U32 = 0
+const dnd_action_copy: U32 = 1
+const dnd_action_move: U32 = 2
+const dnd_action_ask: U32 = 4
+
+@[nogc]
+def mime_bytes_to_win32_format(mime_ptr: Ptr[U8]?, mime_len: Usize) -> U32
+  if wl_bytes_eq_str(mime_ptr, mime_len, "text/plain;charset=utf-8") or wl_bytes_eq_str(mime_ptr, mime_len, "UTF8_STRING")
+    return cf_unicodetext
+  elsif wl_bytes_eq_str(mime_ptr, mime_len, "text/plain") or wl_bytes_eq_str(mime_ptr, mime_len, "STRING")
+    return cf_text
+  elsif wl_bytes_eq_str(mime_ptr, mime_len, "text/uri-list")
+    return cf_hdrop
+  elsif wl_bytes_eq_str(mime_ptr, mime_len, "image/bmp") or wl_bytes_eq_str(mime_ptr, mime_len, "image/x-bmp")
+    return cf_dib
+  elsif wl_bytes_eq_str(mime_ptr, mime_len, "image/png")
+    return cf_dibv5
+  end
+  cf_none
+end
+
+@[nogc]
+def mime_to_win32_format(mime: String) -> U32
+  mime_bytes_to_win32_format(mime.cstr, mime.len)
+end
+
+@[nogc]
+def win32_format_to_mime(cf_format: U32) -> String
+  if cf_format == cf_unicodetext
+    return "text/plain;charset=utf-8"
+  elsif cf_format == cf_text
+    return "text/plain"
+  elsif cf_format == cf_hdrop
+    return "text/uri-list"
+  elsif cf_format == cf_dib
+    return "image/bmp"
+  elsif cf_format == cf_dibv5
+    return "image/png"
+  end
+  ""
+end
+
+struct MimeEntry
+  ptr: Ptr[U8]?
+  len: Usize
+end
+
+struct DataOffer
+  object_id: U32
+  mimes: Ptr[MimeEntry]?
+  mimes_len: Usize
+  mimes_cap: Usize
+  source_actions: U32
+  chosen_action: U32
+end
+
+@[nogc]
+def data_offer_init(object_id: U32) -> DataOffer
+  DataOffer.new(object_id, nil, 0, 0, dnd_action_none, dnd_action_none)
+end
+
+@[nogc]
+def data_offer_deinit(offer: Ptr[DataOffer]) -> Void
+  m_opt = offer.mimes
+  if m_opt != nil
+    arr: Ptr[MimeEntry] = m_opt
+    i: Usize = 0
+    while i < offer.mimes_len
+      wl_mem_free(arr[i].ptr)
+      i += 1
+    end
+    wl_mem_free(bitcast[Ptr[U8]?](arr))
+  end
+  offer.mimes = nil
+  offer.mimes_len = 0
+  offer.mimes_cap = 0
+end
+
+@[nogc]
+def data_offer_add_mime_bytes(offer: Ptr[DataOffer], mime_ptr: Ptr[U8]?, mime_len: Usize) -> Bool
+  m_opt = offer.mimes
+  if m_opt != nil
+    arr: Ptr[MimeEntry] = m_opt
+    i: Usize = 0
+    while i < offer.mimes_len
+      if wl_bytes_eq(arr[i].ptr, arr[i].len, mime_ptr, mime_len)
+        return true
+      end
+      i += 1
+    end
+  end
+  if offer.mimes_len >= offer.mimes_cap
+    new_cap: Usize = 8
+    if offer.mimes_cap > 0
+      new_cap = offer.mimes_cap * 2
+    end
+    raw = wl_mem_realloc(bitcast[Ptr[U8]?](offer.mimes), new_cap * sizeof[MimeEntry]())
+    if raw == nil
+      return false
+    end
+    offer.mimes = bitcast[Ptr[MimeEntry]?](raw)
+    offer.mimes_cap = new_cap
+  end
+  dup = wl_mem_calloc(mime_len + 1, 1)
+  if dup == nil
+    return false
+  end
+  dup_p: Ptr[U8] = dup
+  if mime_len > 0 and mime_ptr != nil
+    wl_mem_copy(dup_p, mime_ptr, mime_len)
+  end
+  dup_p[mime_len] = 0
+  m2_opt = offer.mimes
+  if m2_opt == nil
+    return false
+  end
+  arr2: Ptr[MimeEntry] = m2_opt
+  arr2[offer.mimes_len] = MimeEntry.new(dup_p, mime_len)
+  offer.mimes_len = offer.mimes_len + 1
+  true
+end
+
+@[nogc]
+def data_offer_add_mime(offer: Ptr[DataOffer], mime: String) -> Bool
+  data_offer_add_mime_bytes(offer, mime.cstr, mime.len)
+end
+
+@[nogc]
+def data_offer_has_win32_format(offer: Ptr[DataOffer], cf_format: U32) -> Bool
+  m_opt = offer.mimes
+  if m_opt == nil
+    return false
+  end
+  arr: Ptr[MimeEntry] = m_opt
+  i: Usize = 0
+  while i < offer.mimes_len
+    cf = mime_bytes_to_win32_format(arr[i].ptr, arr[i].len)
+    if cf != cf_none and cf == cf_format
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def data_offer_best_mime_for_format(offer: Ptr[DataOffer], cf_format: U32) -> WlBytesSpan
+  m_opt = offer.mimes
+  if m_opt == nil
+    return WlBytesSpan.new(false, nil, 0)
+  end
+  arr: Ptr[MimeEntry] = m_opt
+  i: Usize = 0
+  while i < offer.mimes_len
+    cf = mime_bytes_to_win32_format(arr[i].ptr, arr[i].len)
+    if cf != cf_none and cf == cf_format
+      return WlBytesSpan.new(true, arr[i].ptr, arr[i].len)
+    end
+    i += 1
+  end
+  WlBytesSpan.new(false, nil, 0)
+end
+
+struct DndSession
+  active: Bool
+  serial: U32
+  surface_id: U32
+  offer_id: U32
+  x: F64
+  y: F64
+  dropped: Bool
+end
+
+struct OfferMapEntry
+  id: U32
+  offer: Ptr[DataOffer]
+end
+
+struct ClipboardEngine
+  data_device_mgr_id: U32
+  data_device_id: U32
+  active_source_id: U32
+  selection_offer_id: U32
+  offers: Ptr[OfferMapEntry]?
+  offers_len: Usize
+  offers_cap: Usize
+  dnd: DndSession
+  sequence_number: U32
+end
+
+@[nogc]
+def clipboard_init() -> ClipboardEngine
+  c = ClipboardEngine.zero()
+  c.sequence_number = 1
+  c
+end
+
+@[nogc]
+def clipboard_deinit(c: Ptr[ClipboardEngine]) -> Void
+  o_opt = c.offers
+  if o_opt != nil
+    arr: Ptr[OfferMapEntry] = o_opt
+    i: Usize = 0
+    while i < c.offers_len
+      data_offer_deinit(arr[i].offer)
+      wl_mem_free(bitcast[Ptr[U8]?](arr[i].offer))
+      i += 1
+    end
+    wl_mem_free(bitcast[Ptr[U8]?](arr))
+  end
+  c.offers = nil
+  c.offers_len = 0
+  c.offers_cap = 0
+end
+
+@[nogc]
+def clipboard_get_offer(c: Ptr[ClipboardEngine], offer_id: U32) -> Ptr[DataOffer]?
+  o_opt = c.offers
+  if o_opt == nil
+    return nil
+  end
+  arr: Ptr[OfferMapEntry] = o_opt
+  i: Usize = 0
+  while i < c.offers_len
+    if arr[i].id == offer_id
+      return arr[i].offer
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def clipboard_register_offer(c: Ptr[ClipboardEngine], offer_id: U32) -> Ptr[DataOffer]?
+  existing = clipboard_get_offer(c, offer_id)
+  if existing != nil
+    return existing
+  end
+  if c.offers_len >= c.offers_cap
+    new_cap: Usize = 8
+    if c.offers_cap > 0
+      new_cap = c.offers_cap * 2
+    end
+    raw = wl_mem_realloc(bitcast[Ptr[U8]?](c.offers), new_cap * sizeof[OfferMapEntry]())
+    if raw == nil
+      return nil
+    end
+    c.offers = bitcast[Ptr[OfferMapEntry]?](raw)
+    c.offers_cap = new_cap
+  end
+  offer_raw = wl_mem_calloc(1, sizeof[DataOffer]())
+  if offer_raw == nil
+    return nil
+  end
+  offer = bitcast[Ptr[DataOffer]](offer_raw)
+  offer.* = data_offer_init(offer_id)
+  o_opt = c.offers
+  if o_opt == nil
+    return nil
+  end
+  arr: Ptr[OfferMapEntry] = o_opt
+  arr[c.offers_len] = OfferMapEntry.new(offer_id, offer)
+  c.offers_len = c.offers_len + 1
+  offer
+end
+
+@[nogc]
+def clipboard_record_offer_mime(c: Ptr[ClipboardEngine], offer_id: U32, mime: String) -> Bool
+  offer_opt = clipboard_register_offer(c, offer_id)
+  if offer_opt == nil
+    return false
+  end
+  data_offer_add_mime(offer_opt, mime)
+end
+
+@[nogc]
+def clipboard_destroy_offer(c: Ptr[ClipboardEngine], offer_id: U32) -> Void
+  o_opt = c.offers
+  if o_opt == nil
+    return
+  end
+  arr: Ptr[OfferMapEntry] = o_opt
+  i: Usize = 0
+  while i < c.offers_len
+    if arr[i].id == offer_id
+      data_offer_deinit(arr[i].offer)
+      wl_mem_free(bitcast[Ptr[U8]?](arr[i].offer))
+      last = c.offers_len - 1
+      if i != last
+        arr[i] = arr[last]
+      end
+      c.offers_len = last
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def clipboard_set_selection_offer(c: Ptr[ClipboardEngine], offer_id: U32) -> Void
+  if c.selection_offer_id != 0 and c.selection_offer_id != offer_id and c.selection_offer_id != c.dnd.offer_id
+    clipboard_destroy_offer(c, c.selection_offer_id)
+  end
+  c.selection_offer_id = offer_id
+  c.sequence_number = c.sequence_number + 1
+end
+
+@[nogc]
+def clipboard_current_selection_offer(c: Ptr[ClipboardEngine]) -> Ptr[DataOffer]?
+  if c.selection_offer_id == 0
+    return nil
+  end
+  clipboard_get_offer(c, c.selection_offer_id)
+end
+
+@[nogc]
+def clipboard_on_dnd_enter(
+  c: Ptr[ClipboardEngine],
+  serial: U32,
+  surface_id: U32,
+  sx: I32,
+  sy: I32,
+  offer_id: U32
+) -> Void
+  c.dnd = DndSession.new(
+    true,
+    serial,
+    surface_id,
+    offer_id,
+    wl_fixed_to_f64(sx),
+    wl_fixed_to_f64(sy),
+    false
+  )
+end
+
+@[nogc]
+def clipboard_on_dnd_motion(c: Ptr[ClipboardEngine], sx: I32, sy: I32) -> Void
+  if !c.dnd.active
+    return
+  end
+  c.dnd.x = wl_fixed_to_f64(sx)
+  c.dnd.y = wl_fixed_to_f64(sy)
+end
+
+@[nogc]
+def clipboard_on_dnd_drop(c: Ptr[ClipboardEngine]) -> Void
+  if c.dnd.active
+    c.dnd.dropped = true
+  end
+end
+
+@[nogc]
+def clipboard_on_dnd_leave(c: Ptr[ClipboardEngine]) -> Void
+  if c.dnd.offer_id != 0 and c.dnd.offer_id != c.selection_offer_id
+    clipboard_destroy_offer(c, c.dnd.offer_id)
+  end
+  c.dnd = DndSession.zero()
+end
+
+@[nogc]
+def clipboard_encode_get_data_device(
+  c: Ptr[ClipboardEngine],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  seat_id: U32
+) -> U32
+  if c.data_device_mgr_id == 0 or seat_id == 0
+    return 0
+  end
+  dev_id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, c.data_device_mgr_id, data_device_mgr_op_get_data_device, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, dev_id) or !msg_builder_put_u32(b, seat_id) or !msg_builder_finish(b, start)
+    return 0
+  end
+  c.data_device_id = dev_id
+  dev_id
+end
+
+@[nogc]
+def clipboard_encode_publish_selection(
+  c: Ptr[ClipboardEngine],
+  state: Ptr[ClientState],
+  b: Ptr[MessageBuilder],
+  cf_formats: Ptr[U32]?,
+  cf_count: Usize,
+  serial: U32
+) -> U32
+  if c.data_device_mgr_id == 0 or c.data_device_id == 0
+    return 0
+  end
+  src_id = client_state_alloc_id(state)
+  start: Usize = 0
+  if !msg_builder_begin(b, c.data_device_mgr_id, data_device_mgr_op_create_data_source, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, src_id) or !msg_builder_finish(b, start)
+    return 0
+  end
+
+  if cf_formats != nil
+    cfs: Ptr[U32] = cf_formats
+    i: Usize = 0
+    while i < cf_count
+      mime = win32_format_to_mime(cfs[i])
+      if mime.len > 0
+        if !msg_builder_begin(b, src_id, data_source_op_offer, &start)
+          return 0
+        end
+        if !msg_builder_put_string(b, mime) or !msg_builder_finish(b, start)
+          return 0
+        end
+      end
+      i += 1
+    end
+  end
+
+  if !msg_builder_begin(b, c.data_device_id, data_device_op_set_selection, &start)
+    return 0
+  end
+  if !msg_builder_put_u32(b, src_id) or !msg_builder_put_u32(b, serial) or !msg_builder_finish(b, start)
+    return 0
+  end
+  c.active_source_id = src_id
+  c.sequence_number = c.sequence_number + 1
+  src_id
+end
+
+@[nogc]
+def clipboard_encode_offer_receive(b: Ptr[MessageBuilder], offer_id: U32, mime: String, write_fd: I32) -> Bool
+  start: Usize = 0
+  if !msg_builder_begin(b, offer_id, data_offer_op_receive, &start)
+    return false
+  end
+  if !msg_builder_put_string(b, mime) or !msg_builder_put_fd(b, write_fd)
+    return false
+  end
+  msg_builder_finish(b, start)
+end
+
+@[nogc]
+def clipboard_encode_offer_accept(b: Ptr[MessageBuilder], offer_id: U32, serial: U32, mime: String) -> Bool
+  start: Usize = 0
+  if !msg_builder_begin(b, offer_id, data_offer_op_accept, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, serial)
+    return false
+  end
+  if mime.len > 0
+    if !msg_builder_put_string(b, mime)
+      return false
+    end
+  else
+    if !msg_builder_put_u32(b, 0)
+      return false
+    end
+  end
+  msg_builder_finish(b, start)
+end
+
+@[nogc]
+def clipboard_encode_offer_set_actions(b: Ptr[MessageBuilder], offer_id: U32, dnd_actions: U32, preferred: U32) -> Bool
+  start: Usize = 0
+  if !msg_builder_begin(b, offer_id, data_offer_op_set_actions, &start)
+    return false
+  end
+  if !msg_builder_put_u32(b, dnd_actions) or !msg_builder_put_u32(b, preferred)
+    return false
+  end
+  msg_builder_finish(b, start)
+end

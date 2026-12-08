@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-winapi: Standalone H Win32/NT API Static Analyzer, Signature Checker,
+# Documentation Extractor, Build Log Filter, and Struct-Layout Test Generator.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/io" as io
+import "std/result" as result
+import "types" as types
+import "parser" as parser
+import "checker" as checker
+import "testgen" as testgen
+import "cli" as cli
+
+def write_std_str(which: I32, s: String) -> Void
+  if s.len == 0
+    return
+  end
+  h = fs.c_file_std_handle(which)
+  off: Usize = 0
+  p = s.cstr
+  while off < s.len
+    n = fs.c_file_write(h, &p[off], s.len - off)
+    if n <= 0
+      break
+    end
+    off += n.to_usize
+  end
+end
+
+def read_stdin_all() -> String?
+  f = fs.stdin_file()
+  out = ByteBuf.new()
+  buf = Heap.alloc_slice[U8](4096)
+  defer Heap.free_slice(buf)
+  while true
+    match f.read(buf)
+    when .err(_)
+      return nil
+    when .ok(n)
+      if n == 0
+        break
+      end
+      out.write_slice(buf.slice(0, n))
+    end
+  end
+  out.to_string()
+end
+
+def main() -> I32
+  raw = env.args()
+  arg_list = Array[String].new()
+  idx: Usize = 1
+  while idx < raw.len
+    arg_list.push(raw[idx])
+    idx += 1
+  end
+
+  match cli.parse_cli_args(arg_list)
+  when .err(e)
+    write_std_str(2, "vodka-winapi: argument error: #{e}\n")
+    write_std_str(2, cli.usage_text())
+    return 1
+  when .ok(cfg)
+    match cfg.cmd
+    when .cmd_help
+      write_std_str(1, cli.usage_text())
+      return 0
+    when .cmd_version
+      write_std_str(1, "vodka-winapi 0.1.0 (Vodka WinAPI static analyzer)\n")
+      return 0
+    when .cmd_selftest
+      match cli.run_self_test()
+      when .err(_)
+        write_std_str(2, "VODKA_WINAPI_SELFTEST_FAILED\n")
+        return 1
+      when .ok(_)
+        write_std_str(1, "VODKA_WINAPI_SELFTEST_OK\n")
+        return 0
+      end
+    when .cmd_check
+      path_opt = cfg.target_path
+      if path_opt == nil
+        write_std_str(2, "vodka-winapi check: missing <dir|file>\n")
+        return 1
+      end
+      path = path_opt
+      impls = Array[ExportDecl].new()
+      specs = Array[ExportDecl].new()
+      files_scanned = cli.scan_path_exports(path, impls, specs)
+
+      sp_opt = cfg.spec_path
+      if sp_opt != nil
+        sp_src_opt = fs.read_file(sp_opt)
+        if sp_src_opt == nil
+          write_std_str(2, "vodka-winapi check: failed to read spec file\n")
+          return 1
+        end
+        extra = parser.parse_spec_exports(sp_src_opt, sp_opt)
+        ei: Usize = 0
+        while ei < extra.len
+          specs.push(extra[ei])
+          ei += 1
+        end
+      end
+
+      report = checker.check_exports(impls, CheckOptions.new(cfg.strict, cfg.target_abi))
+      report.files_scanned = files_scanned
+      if specs.len > 0
+        checker.cross_check_spec(specs, impls, report)
+      end
+
+      di: Usize = 0
+      while di < report.diagnostics.len
+        write_std_str(1, report.diagnostics[di].format_line())
+        di += 1
+      end
+
+      errs = report.error_count()
+      warns = report.warning_count()
+      infos = report.info_count()
+      write_std_str(1, "vodka-winapi: checked #{report.exports_checked} exports across #{report.files_scanned} files (#{errs} errors, #{warns} warnings, #{infos} info)\n")
+
+      if errs > 0 or (cfg.strict and warns > 0)
+        return 1
+      end
+      return 0
+    when .cmd_extract
+      path_opt = cfg.target_path
+      if path_opt == nil
+        write_std_str(2, "vodka-winapi extract: missing <dir|file>\n")
+        return 1
+      end
+      path = path_opt
+      impls = Array[ExportDecl].new()
+      specs = Array[ExportDecl].new()
+      _ = cli.scan_path_exports(path, impls, specs)
+
+      all_items = specs
+      if impls.len > 0
+        all_items = impls
+      end
+      md = checker.extract_api_docs(all_items, cfg.title)
+
+      out_p = cfg.out_path
+      if out_p != nil
+        if !fs.write_file(out_p, md)
+          write_std_str(2, "vodka-winapi extract: failed to write output file\n")
+          return 1
+        end
+      else
+        write_std_str(1, md)
+      end
+      return 0
+    when .cmd_gen_tests
+      output = ""
+      if cfg.emit_def
+        path_opt = cfg.target_path
+        if path_opt == nil
+          write_std_str(2, "vodka-winapi gen-tests --def: missing <dir|file>\n")
+          return 1
+        end
+        path = path_opt
+        impls = Array[ExportDecl].new()
+        specs = Array[ExportDecl].new()
+        _ = cli.scan_path_exports(path, impls, specs)
+        base = path
+        slash_opt = types.last_index_of_byte(path, '/')
+        if slash_opt != nil
+          base = path.slice(slash_opt + 1, path.len).to_string
+        end
+        output = testgen.generate_export_manifest(base, impls, ManifestFormat.fmt_def)
+      else
+        output = testgen.generate_layout_tests(testgen.core_win32_structs())
+      end
+
+      out_p = cfg.out_path
+      if out_p != nil
+        if !fs.write_file(out_p, output)
+          write_std_str(2, "vodka-winapi gen-tests: failed to write output file\n")
+          return 1
+        end
+      else
+        write_std_str(1, output)
+      end
+      return 0
+    when .cmd_filter
+      src_path = cfg.target_path ?? "-"
+      log_data_opt: String? = nil
+      if src_path == "-"
+        log_data_opt = read_stdin_all()
+      else
+        log_data_opt = fs.read_file(src_path)
+      end
+      if log_data_opt == nil
+        write_std_str(2, "vodka-winapi filter: failed to open log file\n")
+        return 1
+      end
+      filtered = checker.filter_build_output(
+        log_data_opt,
+        FilterOptions.new(cfg.errors_only, cfg.module_filter, cfg.deduplicate)
+      )
+      write_std_str(1, filtered.output)
+      if filtered.errors > 0
+        return 1
+      end
+      return 0
+    end
+  end
+  0
+end

@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Dynamic ALSA PCM audio backend (dlopen("libasound.so.2")).
+# Supports snd_asoundlib_version, snd_pcm_open/set_params/writei/readi/drain/close,
+# device enumeration, and ring-buffer fallback when hardware PCM is unavailable.
+# Speaks fluent ALSA PCM, a dialect mostly consisting of quiet clicks and sudden bravery.
+
+import "ringbuf"
+import "wasapi"
+import "pipewire"
+
+const rtld_now_alsa: I32 = 2
+const rtld_local_alsa: I32 = 0
+
+const snd_pcm_stream_playback: I32 = 0
+const snd_pcm_stream_capture: I32 = 1
+const snd_pcm_nonblock: I32 = 1
+const snd_pcm_format_s16_le: I32 = 2
+const snd_pcm_format_s32_le: I32 = 10
+const snd_pcm_format_float_le: I32 = 14
+const snd_pcm_access_rw_interleaved: I32 = 3
+
+struct AlsaLib
+  loaded: Bool
+  handle: Ptr[U8]?
+  version_buf: StaticArray[U8, 64]
+  version_len: Usize
+  snd_asoundlib_version: Ptr[U8]?
+  snd_pcm_open: Ptr[U8]?
+  snd_pcm_close: Ptr[U8]?
+  snd_pcm_set_params: Ptr[U8]?
+  snd_pcm_writei: Ptr[U8]?
+  snd_pcm_readi: Ptr[U8]?
+  snd_pcm_drain: Ptr[U8]?
+  snd_pcm_drop: Ptr[U8]?
+  snd_pcm_prepare: Ptr[U8]?
+  snd_pcm_recover: Ptr[U8]?
+end
+
+g_alsa: AlsaLib = AlsaLib.zero()
+
+@[nogc]
+def alsa_probe() -> Ptr[AlsaLib]
+  if g_alsa.loaded
+    return &g_alsa
+  end
+  g_alsa.loaded = true
+
+  h = dyn_open("libasound.so.2", rtld_now_alsa | rtld_local_alsa)
+  if h == nil
+    h = dyn_open("libasound.so", rtld_now_alsa | rtld_local_alsa)
+  end
+  if h == nil
+    return &g_alsa
+  end
+  g_alsa.handle = h
+
+  g_alsa.snd_asoundlib_version = dyn_sym(h, "snd_asoundlib_version")
+  g_alsa.snd_pcm_open = dyn_sym(h, "snd_pcm_open")
+  g_alsa.snd_pcm_close = dyn_sym(h, "snd_pcm_close")
+  g_alsa.snd_pcm_set_params = dyn_sym(h, "snd_pcm_set_params")
+  g_alsa.snd_pcm_writei = dyn_sym(h, "snd_pcm_writei")
+  g_alsa.snd_pcm_readi = dyn_sym(h, "snd_pcm_readi")
+  g_alsa.snd_pcm_drain = dyn_sym(h, "snd_pcm_drain")
+  g_alsa.snd_pcm_drop = dyn_sym(h, "snd_pcm_drop")
+  g_alsa.snd_pcm_prepare = dyn_sym(h, "snd_pcm_prepare")
+  g_alsa.snd_pcm_recover = dyn_sym(h, "snd_pcm_recover")
+
+  ver_fn_opt = g_alsa.snd_asoundlib_version
+  if ver_fn_opt != nil
+    ver_fn = bitcast[@[nogc] Fn() -> Ptr[U8]?](ver_fn_opt)
+    ver_opt = ver_fn()
+    if ver_opt != nil
+      ver_ptr: Ptr[U8] = ver_opt
+      g_alsa.version_len = copy_cstr_to_buf(&g_alsa.version_buf[0], 64, ver_ptr)
+    end
+  end
+
+  &g_alsa
+end
+
+@[nogc]
+def alsa_is_available() -> Bool
+  alsa_probe().handle != nil
+end
+
+@[nogc]
+def alsa_version_ptr() -> Ptr[U8]
+  lib = alsa_probe()
+  &lib.version_buf[0]
+end
+
+@[nogc]
+def alsa_version_len() -> Usize
+  alsa_probe().version_len
+end
+
+@[nogc]
+def alsa_populate_endpoints(reg: Ptr[EndpointRegistry]) -> Bool
+  tag: Ptr[U8] = "software"
+  if alsa_is_available()
+    tag = "alsa"
+  end
+  fmt = AudioFormat.new(48000, 2, SampleFormat.f32_le)
+  ep_out = audio_endpoint_init("alsa-default-out", "ALSA Default Playback Device", AudioDataFlow.render, true, fmt, tag)
+  if !endpoint_registry_register(reg, ep_out)
+    return false
+  end
+  ep_in = audio_endpoint_init("alsa-default-in", "ALSA Default Capture Device", AudioDataFlow.capture, true, fmt, tag)
+  endpoint_registry_register(reg, ep_in)
+end
+
+struct AlsaStream
+  flow: AudioDataFlow
+  format: AudioFormat
+  ring: PcmRingBuffer
+  pcm: Ptr[U8]?
+  active: Bool
+  software_fallback: Bool
+  frames_processed: U64
+end
+
+@[nogc]
+def alsa_stream_empty() -> AlsaStream
+  AlsaStream.new(AudioDataFlow.render, audio_format_default(), ringbuf_empty(), nil, false, true, 0)
+end
+
+@[nogc]
+def alsa_stream_open(
+  out_s: Ptr[AlsaStream],
+  device_name: Ptr[U8],
+  flow: AudioDataFlow,
+  fmt: AudioFormat,
+  buffer_frames: Usize,
+  try_hardware: Bool
+) -> Bool
+  if !ringbuf_init(&out_s.ring, fmt, buffer_frames)
+    return false
+  end
+
+  pcm: Ptr[U8]? = nil
+  soft_fb = true
+
+  if try_hardware
+    lib = alsa_probe()
+    open_opt = lib.snd_pcm_open
+    if open_opt != nil
+      open_fn = bitcast[@[nogc] Fn(Ptr[Ptr[U8]?], Ptr[U8], I32, I32) -> I32](open_opt)
+      dir: I32 = snd_pcm_stream_playback
+      if flow == AudioDataFlow.capture
+        dir = snd_pcm_stream_capture
+      end
+      if open_fn(&pcm, device_name, dir, snd_pcm_nonblock) == 0 and pcm != nil
+        alsa_fmt: I32 = snd_pcm_format_float_le
+        match fmt.sample_format
+        when SampleFormat.i16_le
+          alsa_fmt = snd_pcm_format_s16_le
+        when SampleFormat.i24_le
+          alsa_fmt = snd_pcm_format_s32_le
+        when SampleFormat.i32_le
+          alsa_fmt = snd_pcm_format_s32_le
+        else
+          alsa_fmt = snd_pcm_format_float_le
+        end
+        dur_us = audio_format_duration_us(fmt, buffer_frames)
+        if dur_us < 20000
+          dur_us = 20000
+        end
+        set_opt = lib.snd_pcm_set_params
+        if set_opt != nil
+          set_fn = bitcast[@[nogc] Fn(Ptr[U8]?, I32, I32, U32, U32, I32, U32) -> I32](set_opt)
+          if set_fn(pcm, alsa_fmt, snd_pcm_access_rw_interleaved, fmt.channels.to_u32, fmt.sample_rate, 1, dur_us.to_u32) == 0
+            soft_fb = false
+          else
+            close_opt = lib.snd_pcm_close
+            if close_opt != nil
+              close_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](close_opt)
+              _ = close_fn(pcm)
+            end
+            pcm = nil
+          end
+        end
+      end
+    end
+  end
+
+  out_s.flow = flow
+  out_s.format = fmt
+  out_s.pcm = pcm
+  out_s.active = false
+  out_s.software_fallback = soft_fb
+  out_s.frames_processed = 0
+  true
+end
+
+@[nogc]
+def alsa_stream_start(s: Ptr[AlsaStream]) -> Void
+  lib = alsa_probe()
+  p_opt = s.pcm
+  if p_opt != nil
+    prep_opt = lib.snd_pcm_prepare
+    if prep_opt != nil
+      prep_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](prep_opt)
+      _ = prep_fn(p_opt)
+    end
+  end
+  s.active = true
+end
+
+@[nogc]
+def alsa_stream_stop(s: Ptr[AlsaStream]) -> Void
+  lib = alsa_probe()
+  p_opt = s.pcm
+  if p_opt != nil
+    drop_opt = lib.snd_pcm_drop
+    if drop_opt != nil
+      drop_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](drop_opt)
+      _ = drop_fn(p_opt)
+    end
+  end
+  s.active = false
+end
+
+@[nogc]
+def alsa_stream_drain(s: Ptr[AlsaStream]) -> Void
+  lib = alsa_probe()
+  p_opt = s.pcm
+  if p_opt != nil
+    drain_opt = lib.snd_pcm_drain
+    if drain_opt != nil
+      drain_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](drain_opt)
+      _ = drain_fn(p_opt)
+    end
+  end
+end
+
+@[nogc]
+def alsa_stream_write_f32(s: Ptr[AlsaStream], samples: Ptr[F32], sample_count: Usize) -> Usize
+  ch = s.format.channels.to_usize
+  if ch == 0
+    return 0
+  end
+  frames = sample_count / ch
+  if frames == 0
+    return 0
+  end
+
+  if !s.software_fallback and s.pcm != nil and s.format.sample_format == SampleFormat.f32_le
+    lib = alsa_probe()
+    w_opt = lib.snd_pcm_writei
+    if w_opt != nil
+      write_fn = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], Usize) -> Isize](w_opt)
+      rc = write_fn(s.pcm, bitcast[Ptr[U8]](samples), frames)
+      if rc >= 0
+        n = rc.to_usize
+        s.frames_processed = s.frames_processed + n.to_u64
+        return n
+      end
+      rec_opt = lib.snd_pcm_recover
+      if rec_opt != nil
+        rec_fn = bitcast[@[nogc] Fn(Ptr[U8]?, I32, I32) -> I32](rec_opt)
+        _ = rec_fn(s.pcm, rc.to_i32, 1)
+      end
+    end
+  end
+
+  w = ringbuf_write_f32(&s.ring, samples, sample_count)
+  s.frames_processed = s.frames_processed + w.to_u64
+  w
+end
+
+@[nogc]
+def alsa_stream_read_f32(s: Ptr[AlsaStream], out_samples: Ptr[F32], sample_count: Usize) -> Usize
+  ch = s.format.channels.to_usize
+  if ch == 0
+    return 0
+  end
+  frames = sample_count / ch
+  if frames == 0
+    return 0
+  end
+
+  if !s.software_fallback and s.pcm != nil and s.format.sample_format == SampleFormat.f32_le
+    lib = alsa_probe()
+    r_opt = lib.snd_pcm_readi
+    if r_opt != nil
+      read_fn = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], Usize) -> Isize](r_opt)
+      rc = read_fn(s.pcm, bitcast[Ptr[U8]](out_samples), frames)
+      if rc >= 0
+        n = rc.to_usize
+        s.frames_processed = s.frames_processed + n.to_u64
+        return n
+      end
+    end
+  end
+
+  r = ringbuf_read_f32(&s.ring, out_samples, sample_count)
+  s.frames_processed = s.frames_processed + r.to_u64
+  r
+end
+
+@[nogc]
+def alsa_stream_padding_frames(s: Ptr[AlsaStream]) -> Usize
+  ringbuf_available_read(&s.ring)
+end
+
+@[nogc]
+def alsa_stream_close(s: Ptr[AlsaStream]) -> Void
+  alsa_stream_stop(s)
+  lib = alsa_probe()
+  p_opt = s.pcm
+  if p_opt != nil
+    close_opt = lib.snd_pcm_close
+    if close_opt != nil
+      close_fn = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](close_opt)
+      _ = close_fn(p_opt)
+    end
+    s.pcm = nil
+  end
+  ringbuf_deinit(&s.ring)
+end

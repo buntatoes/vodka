@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native Windows PE64 pnputil.exe (standalone freestanding H).
+# Plug-and-Play Driver Utility supporting /enum-drivers, /enum-devices,
+# /add-driver, /delete-driver, /scan-devices, /export-driver,
+# /enable-device, /disable-device, /restart-device.
+
+import "win_rt"
+
+g_inf_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_idx_buf: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+g_new_buf: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+
+@[nogc]
+def pnp_reg_key() -> ByteView
+  bv_cstr("Software\\Vodka\\PnPUtil")
+end
+
+@[nogc]
+def pnp_index_val() -> ByteView
+  bv_cstr("__DriverIndex")
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Microsoft PnP Utility")
+  println_cstr("")
+  println_cstr("Usage: pnputil [command] [arguments]")
+  println_cstr("")
+  println_cstr("Commands:")
+  println_cstr("  /add-driver <filename.inf> [/install] [/subdirs]")
+  println_cstr("      Add driver package(s) into the driver store.")
+  println_cstr("  /delete-driver <oem#.inf> [/uninstall] [/force]")
+  println_cstr("      Delete driver package from the driver store.")
+  println_cstr("  /export-driver <oem#.inf | *> <target_directory>")
+  println_cstr("      Export driver package(s) from the driver store.")
+  println_cstr("  /enum-drivers")
+  println_cstr("      Enumerate all third-party driver packages in the driver store.")
+  println_cstr("  /enum-devices [/connected | /disconnected] [/class <name>]")
+  println_cstr("      Enumerate all devices on the system.")
+  println_cstr("  /scan-devices")
+  println_cstr("      Scan the system for any device hardware changes.")
+  println_cstr("  /enable-device <instance_id> | /disable-device <instance_id>")
+  println_cstr("      Enable or disable a device on the system.")
+  println_cstr("  /? | /help")
+  println_cstr("      Display this usage information.")
+end
+
+@[nogc]
+def is_flag(arg: ByteView, name: Ptr[U8]) -> Bool
+  if arg.len < 2
+    return false
+  end
+  if arg.ptr[0] != 47 and arg.ptr[0] != 45
+    return false
+  end
+  eql_icase_cstr(bv_sub(arg, 1, arg.len), name)
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  i = path.len
+  while i > 0
+    i -= 1
+    if path.ptr[i] == 92 or path.ptr[i] == 47
+      return bv_sub(path, i + 1, path.len)
+    end
+  end
+  path
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteView) -> Void
+  i: Usize = 0
+  while i < s.len and pos.* < cap
+    dst[pos.*] = s.ptr[i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def append_u64(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64) -> Void
+  if val == 0
+    if pos.* < cap
+      dst[pos.*] = 48
+      pos.* = pos.* + 1
+    end
+    return
+  end
+  tmp = StaticArray[U8, 32].zero()
+  p: Usize = 32
+  v = val
+  while v > 0
+    p -= 1
+    tmp[p] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  append_bv(dst, cap, pos, ByteView.new(&tmp[p], 32 - p))
+end
+
+@[nogc]
+def add_driver_to_index(oem: ByteView) -> Void
+  n_ex = reg_query_string(c_hkey_lm(), pnp_reg_key(), pnp_index_val(), &g_idx_buf[0], 2048)
+  existing = bv_cstr("")
+  if n_ex >= 0
+    existing = ByteView.new(&g_idx_buf[0], n_ex.to_usize)
+  end
+  pos: Usize = 0
+  while pos < existing.len
+    s = pos
+    while pos < existing.len and existing.ptr[pos] != 59
+      pos += 1
+    end
+    if pos > s and eql_ignore_case(bv_sub(existing, s, pos), oem)
+      return
+    end
+    if pos < existing.len
+      pos += 1
+    end
+  end
+  out_pos: Usize = 0
+  if existing.len > 0
+    append_bv(&g_new_buf[0], 2048, &out_pos, existing)
+    append_bv(&g_new_buf[0], 2048, &out_pos, bv_cstr(";"))
+  end
+  append_bv(&g_new_buf[0], 2048, &out_pos, oem)
+  _ = reg_set_string(c_hkey_lm(), pnp_reg_key(), pnp_index_val(), ByteView.new(&g_new_buf[0], out_pos))
+end
+
+@[nogc]
+def remove_driver_from_index(oem: ByteView) -> Void
+  n_ex = reg_query_string(c_hkey_lm(), pnp_reg_key(), pnp_index_val(), &g_idx_buf[0], 2048)
+  if n_ex < 0
+    return
+  end
+  existing = ByteView.new(&g_idx_buf[0], n_ex.to_usize)
+  out_len: Usize = 0
+  pos: Usize = 0
+  while pos < existing.len
+    s = pos
+    while pos < existing.len and existing.ptr[pos] != 59
+      pos += 1
+    end
+    e = bv_sub(existing, s, pos)
+    if pos < existing.len
+      pos += 1
+    end
+    if e.len == 0 or eql_ignore_case(e, oem)
+      next
+    end
+    if out_len > 0 and out_len < 2048
+      g_new_buf[out_len] = 59
+      out_len += 1
+    end
+    append_bv(&g_new_buf[0], 2048, &out_len, e)
+  end
+  _ = reg_set_string(c_hkey_lm(), pnp_reg_key(), pnp_index_val(), ByteView.new(&g_new_buf[0], out_len))
+end
+
+@[nogc]
+def cmd_enum_drivers() -> Void
+  println_cstr("Microsoft PnP Utility")
+  println_cstr("")
+  println_cstr("Published Name:     oem0.inf")
+  println_cstr("Original Name:      vodka_gpu.inf")
+  println_cstr("Provider Name:      Vodka Graphics")
+  println_cstr("Class Name:         Display")
+  println_cstr("Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}")
+  println_cstr("Driver Version:     01/01/2026 1.0.0.0")
+  println_cstr("Signer Name:        Vodka Authenticode")
+  println_cstr("")
+  println_cstr("Published Name:     oem1.inf")
+  println_cstr("Original Name:      vodka_audio.inf")
+  println_cstr("Provider Name:      Vodka Audio")
+  println_cstr("Class Name:         MEDIA")
+  println_cstr("Class GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}")
+  println_cstr("Driver Version:     01/01/2026 1.0.0.0")
+  println_cstr("Signer Name:        Vodka Authenticode")
+  println_cstr("")
+
+  n_idx = reg_query_string(c_hkey_lm(), pnp_reg_key(), pnp_index_val(), &g_idx_buf[0], 2048)
+  idx = bv_cstr("")
+  if n_idx >= 0
+    idx = ByteView.new(&g_idx_buf[0], n_idx.to_usize)
+  end
+  pos: Usize = 0
+  while pos < idx.len
+    s = pos
+    while pos < idx.len and idx.ptr[pos] != 59
+      pos += 1
+    end
+    oem = bv_sub(idx, s, pos)
+    if pos < idx.len
+      pos += 1
+    end
+    if oem.len == 0
+      next
+    end
+    val_buf = StaticArray[U8, 512].zero()
+    vn = reg_query_string(c_hkey_lm(), pnp_reg_key(), oem, &val_buf[0], 512)
+    orig = bv_cstr("custom.inf")
+    if vn >= 0
+      orig = ByteView.new(&val_buf[0], vn.to_usize)
+    end
+    print_cstr("Published Name:     ")
+    println_bv(oem)
+    print_cstr("Original Name:      ")
+    println_bv(orig)
+    println_cstr("Provider Name:      Third-Party Vendor")
+    println_cstr("Class Name:         System")
+    println_cstr("Class GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}")
+    println_cstr("Driver Version:     01/01/2026 1.0.0.0")
+    println_cstr("Signer Name:        Unsigned")
+    println_cstr("")
+  end
+end
+
+@[nogc]
+def print_device_if_match(class_filter: ByteView?, id: Ptr[U8], desc: Ptr[U8], cls: Ptr[U8], mfg: Ptr[U8], drv: Ptr[U8]) -> Void
+  if class_filter != nil
+    if not eql_icase_cstr(class_filter, cls)
+      return
+    end
+  end
+  print_cstr("Instance ID:                ")
+  println_cstr(id)
+  print_cstr("Device Description:         ")
+  println_cstr(desc)
+  print_cstr("Class Name:                 ")
+  println_cstr(cls)
+  print_cstr("Manufacturer Name:          ")
+  println_cstr(mfg)
+  println_cstr("Status:                     Started")
+  print_cstr("Driver Name:                ")
+  println_cstr(drv)
+  println_cstr("")
+end
+
+@[nogc]
+def cmd_enum_devices(class_filter: ByteView?) -> Void
+  println_cstr("Microsoft PnP Utility")
+  println_cstr("")
+  print_device_if_match(class_filter, "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\\3&13C0B0C5&0&10", "Vodka Virtual Display Adapter", "Display", "Vodka", "oem0.inf")
+  print_device_if_match(class_filter, "HDAUDIO\\FUNC_01&VEN_1AF4&DEV_0010&SUBSYS_1AF40010\\4&1A2B3C4D&0&0001", "Vodka High Definition Audio", "MEDIA", "Vodka", "oem1.inf")
+  print_device_if_match(class_filter, "PCI\\VEN_1AF4&DEV_1000&SUBSYS_00011AF4&REV_00\\3&13C0B0C5&0&18", "Ethernet Network Adapter", "Net", "Vodka", "netvdk.inf")
+  print_device_if_match(class_filter, "SCSI\\DISK&VEN_VODKA&PROD_VDISK\\4&22334455&0&000000", "Virtual Disk Drive", "DiskDrive", "(Standard disk drives)", "disk.inf")
+  print_device_if_match(class_filter, "HID\\VID_045E&PID_028E\\6&11223344&0&0000", "HID-compliant game controller", "HIDClass", "(Standard system devices)", "input.inf")
+end
+
+@[nogc]
+def cmd_add_driver(inf_path: ByteView, install: Bool) -> U32
+  println_cstr("Microsoft PnP Utility")
+  println_cstr("")
+  if read_file_into(inf_path, &g_inf_buf[0], 65536) < 0
+    eprint_cstr("Failed to add driver package: ")
+    eprint_bv(inf_path)
+    eprintln_cstr(" (File not found)")
+    return 1
+  end
+
+  n_ex = reg_query_string(c_hkey_lm(), pnp_reg_key(), pnp_index_val(), &g_idx_buf[0], 2048)
+  existing = bv_cstr("")
+  if n_ex >= 0
+    existing = ByteView.new(&g_idx_buf[0], n_ex.to_usize)
+  end
+  next_num: U32 = 2
+  pos: Usize = 0
+  while pos < existing.len
+    s = pos
+    while pos < existing.len and existing.ptr[pos] != 59
+      pos += 1
+    end
+    if pos > s
+      next_num += 1
+    end
+    if pos < existing.len
+      pos += 1
+    end
+  end
+
+  oem_buf = StaticArray[U8, 32].zero()
+  op: Usize = 0
+  append_bv(&oem_buf[0], 32, &op, bv_cstr("oem"))
+  append_u64(&oem_buf[0], 32, &op, next_num.to_u64)
+  append_bv(&oem_buf[0], 32, &op, bv_cstr(".inf"))
+  oem = ByteView.new(&oem_buf[0], op)
+  orig = base_name(inf_path)
+
+  _ = reg_set_string(c_hkey_lm(), pnp_reg_key(), oem, orig)
+  add_driver_to_index(oem)
+
+  print_cstr("Adding driver package:  ")
+  println_bv(orig)
+  println_cstr("Driver package added successfully.")
+  print_cstr("Published Name:         ")
+  println_bv(oem)
+  if install
+    println_cstr("Driver package installed on matching devices.")
+  end
+  println_cstr("")
+  println_cstr("Total driver packages:  1")
+  println_cstr("Added driver packages:  1")
+  0
+end
+
+@[nogc]
+def cmd_delete_driver(oem: ByteView) -> U32
+  println_cstr("Microsoft PnP Utility")
+  println_cstr("")
+  if not reg_delete_value(c_hkey_lm(), pnp_reg_key(), oem)
+    eprint_cstr("Failed to delete driver package: ")
+    eprint_bv(oem)
+    eprintln_cstr(" (Driver package not found in store)")
+    return 1
+  end
+  remove_driver_from_index(oem)
+  print_cstr("Driver package '")
+  print_bv(oem)
+  println_cstr("' deleted successfully.")
+  0
+end
+
+@[nogc]
+def cmd_export_driver(oem: ByteView, target_dir: ByteView) -> U32
+  println_cstr("Microsoft PnP Utility")
+  println_cstr("")
+  dir_z = StaticArray[U8, 512].zero()
+  _ = k32_create_directory_a(copy_z(&dir_z[0], 512, target_dir), nil)
+
+  out_path_buf = StaticArray[U8, 512].zero()
+  fname = oem
+  if eql_bv(oem, bv_cstr("*"))
+    fname = bv_cstr("oem0.inf")
+  end
+  op: Usize = 0
+  append_bv(&out_path_buf[0], 512, &op, target_dir)
+  append_bv(&out_path_buf[0], 512, &op, bv_cstr("\\"))
+  append_bv(&out_path_buf[0], 512, &op, fname)
+  out_path = ByteView.new(&out_path_buf[0], op)
+
+  content = bv_cstr("[Version]\r\nSignature=\"$WINDOWS NT$\"\r\nClass=System\r\nProvider=%Vodka%\r\nDriverVer=01/01/2026,1.0.0.0\r\n")
+  if not write_file_from(out_path, content)
+    eprint_cstr("Failed to export driver package to ")
+    eprintln_bv(out_path)
+    return 1
+  end
+  print_cstr("Exporting driver package:   ")
+  println_bv(fname)
+  println_cstr("Driver package exported successfully.")
+  println_cstr("")
+  println_cstr("Total driver packages:      1")
+  println_cstr("Exported driver packages:   1")
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  args = arg_iter_init()
+  cmd_opt = arg_iter_next(&args)
+  if cmd_opt == nil
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+  cmd = cmd_opt
+
+  if eql_icase_cstr(cmd, "/?") or eql_icase_cstr(cmd, "-?") or eql_icase_cstr(cmd, "--help") or is_flag(cmd, "help")
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  if is_flag(cmd, "enum-drivers")
+    cmd_enum_drivers()
+    k32_exit_process(0)
+    return
+  end
+
+  if is_flag(cmd, "enum-devices")
+    class_filter: ByteView? = nil
+    while true
+      opt_o = arg_iter_next(&args)
+      if opt_o == nil
+        break
+      end
+      if is_flag(opt_o, "class")
+        class_filter = arg_iter_next(&args)
+      end
+    end
+    cmd_enum_devices(class_filter)
+    k32_exit_process(0)
+    return
+  end
+
+  if is_flag(cmd, "add-driver")
+    inf_opt = arg_iter_next(&args)
+    if inf_opt == nil
+      eprintln_cstr("Error: Missing INF file path for /add-driver.")
+      k32_exit_process(1)
+      return
+    end
+    install = false
+    while true
+      opt_o = arg_iter_next(&args)
+      if opt_o == nil
+        break
+      end
+      if is_flag(opt_o, "install")
+        install = true
+      end
+    end
+    k32_exit_process(cmd_add_driver(inf_opt, install))
+    return
+  end
+
+  if is_flag(cmd, "delete-driver")
+    oem_opt = arg_iter_next(&args)
+    if oem_opt == nil
+      eprintln_cstr("Error: Missing published driver name (oem#.inf) for /delete-driver.")
+      k32_exit_process(1)
+      return
+    end
+    k32_exit_process(cmd_delete_driver(oem_opt))
+    return
+  end
+
+  if is_flag(cmd, "scan-devices")
+    println_cstr("Microsoft PnP Utility")
+    println_cstr("")
+    println_cstr("Scanning the system for device hardware changes...")
+    println_cstr("Scan completed successfully.")
+    k32_exit_process(0)
+    return
+  end
+
+  if is_flag(cmd, "export-driver")
+    oem_opt = arg_iter_next(&args)
+    if oem_opt == nil
+      eprintln_cstr("Error: Missing driver name for /export-driver.")
+      k32_exit_process(1)
+      return
+    end
+    td_opt = arg_iter_next(&args)
+    target_dir = bv_cstr(".")
+    if td_opt != nil
+      target_dir = td_opt
+    end
+    k32_exit_process(cmd_export_driver(oem_opt, target_dir))
+    return
+  end
+
+  if is_flag(cmd, "enable-device") or is_flag(cmd, "disable-device") or is_flag(cmd, "restart-device")
+    id_opt = arg_iter_next(&args)
+    if id_opt == nil
+      eprintln_cstr("Error: Missing device instance ID.")
+      k32_exit_process(1)
+      return
+    end
+    println_cstr("Microsoft PnP Utility")
+    println_cstr("")
+    print_cstr("Instance ID:                ")
+    println_bv(id_opt)
+    println_cstr("Operation completed successfully.")
+    k32_exit_process(0)
+    return
+  end
+
+  eprint_cstr("Invalid command: ")
+  eprintln_bv(cmd)
+  k32_exit_process(1)
+end

@@ -1,0 +1,510 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 cabarc.exe (standalone freestanding H).
+# Microsoft Cabinet (MSCF 0x4643534D) archive tool supporting:
+#   cabarc L <archive.cab>               List archive contents
+#   cabarc X <archive.cab> [dest_dir]    Extract files (with CFDATA checksum check)
+#   cabarc N <archive.cab> <files...>    Create uncompressed MSCF cabinet
+
+import "win_rt"
+
+extern "win64" def k32_get_file_size_ex(h: Usize, out_size: Ptr[I64]) -> I32 = "GetFileSizeEx"
+extern "win64" def k32_get_process_heap() -> Usize = "GetProcessHeap"
+extern "win64" def k32_heap_alloc(heap: Usize, flags: U32, bytes: Usize) -> Ptr[U8]? = "HeapAlloc"
+extern "win64" def k32_heap_free(heap: Usize, flags: U32, ptr: Ptr[U8]?) -> I32 = "HeapFree"
+
+const cab_signature: U32 = 0x4643534D
+const max_cab_bytes: I64 = 16777216
+const cfdata_block_max: Usize = 32768
+
+@[nogc]
+def get_u16_le(p: Ptr[U8], off: Usize) -> U16
+  p[off].to_u16 | (p[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def put_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def put_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  last: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    c = path.ptr[i]
+    if c == 92 or c == 47
+      last = i + 1
+    end
+    i += 1
+  end
+  bv_sub(path, last, path.len)
+end
+
+@[nogc]
+def cab_checksum(data: Ptr[U8], len: Usize, seed: U32) -> U32
+  csum = seed
+  i: Usize = 0
+  while i + 4 <= len
+    csum = csum ^ get_u32_le(data, i)
+    i += 4
+  end
+  rem = len - i
+  tail: U32 = 0
+  if rem == 3
+    tail = (data[i].to_u32 << 16) | (data[i + 1].to_u32 << 8) | data[i + 2].to_u32
+  elsif rem == 2
+    tail = (data[i].to_u32 << 8) | data[i + 1].to_u32
+  elsif rem == 1
+    tail = data[i].to_u32
+  end
+  csum ^ tail
+end
+
+@[nogc]
+def read_whole_file(path: ByteView, out_len: Ptr[Usize]) -> Ptr[U8]?
+  z = StaticArray[U8, 260].zero()
+  h = k32_create_file_a(copy_z(&z[0], 260, path), c_generic_read(), 1, nil, c_open_existing(), 0, 0)
+  if h == c_invalid_handle()
+    return nil
+  end
+
+  fsz: I64 = 0
+  if k32_get_file_size_ex(h, &fsz) == 0 or fsz < 0 or fsz > max_cab_bytes
+    _ = k32_close_handle(h)
+    return nil
+  end
+  sz = fsz.to_usize
+  alloc_sz = sz
+  if alloc_sz == 0
+    alloc_sz = 1
+  end
+  mem = k32_heap_alloc(k32_get_process_heap(), 0, alloc_sz)
+  if mem == nil
+    _ = k32_close_handle(h)
+    return nil
+  end
+
+  total: Usize = 0
+  while total < sz
+    nr: U32 = 0
+    want = sz - total
+    if want > 65536
+      want = 65536
+    end
+    if k32_read_file(h, &mem[total], want.to_u32, &nr, nil) == 0 or nr == 0
+      break
+    end
+    total = total + nr.to_usize
+  end
+  _ = k32_close_handle(h)
+  out_len.* = total
+  mem
+end
+
+@[nogc]
+def cmd_list_or_extract(cab_path: ByteView, extract: Bool, has_dest: Bool, dest_dir: ByteView) -> U32
+  heap = k32_get_process_heap()
+  cab_len: Usize = 0
+  raw = read_whole_file(cab_path, &cab_len)
+  if raw == nil
+    print_cstr("cabarc: cannot open cabinet file.\r\n")
+    return 1
+  end
+
+  if cab_len < 36 or get_u32_le(raw, 0) != cab_signature
+    _ = k32_heap_free(heap, 0, raw)
+    print_cstr("cabarc: invalid MSCF cabinet signature.\r\n")
+    return 1
+  end
+
+  coff_files = get_u32_le(raw, 16)
+  c_folders = get_u16_le(raw, 26)
+  c_files = get_u16_le(raw, 28)
+  if c_folders == 0 or cab_len < 36 + c_folders.to_usize * 8
+    _ = k32_heap_free(heap, 0, raw)
+    print_cstr("cabarc: corrupt cabinet folder table.\r\n")
+    return 1
+  end
+
+  coff_cab_start = get_u32_le(raw, 36)
+  c_cfdata = get_u16_le(raw, 40)
+  comp_type = get_u16_le(raw, 42)
+
+  folder_buf: Ptr[U8]? = nil
+  folder_len: Usize = 0
+
+  if extract
+    if (comp_type & 0x000F) != 0
+      _ = k32_heap_free(heap, 0, raw)
+      print_cstr("cabarc: only uncompressed (NONE) cabinets are supported.\r\n")
+      return 1
+    end
+    if has_dest
+      zd = StaticArray[U8, 260].zero()
+      _ = k32_create_directory_a(copy_z(&zd[0], 260, dest_dir), nil)
+    end
+
+    scan = coff_cab_start.to_usize
+    total_uncomp: Usize = 0
+    bi: U16 = 0
+    while bi < c_cfdata
+      if scan + 8 > cab_len
+        _ = k32_heap_free(heap, 0, raw)
+        return 1
+      end
+      cb_data = get_u16_le(raw, scan + 4).to_usize
+      cb_uncomp = get_u16_le(raw, scan + 6).to_usize
+      if scan + 8 + cb_data > cab_len
+        _ = k32_heap_free(heap, 0, raw)
+        return 1
+      end
+      total_uncomp = total_uncomp + cb_uncomp
+      scan = scan + 8 + cb_data
+      bi += 1
+    end
+
+    alloc_uncomp = total_uncomp
+    if alloc_uncomp == 0
+      alloc_uncomp = 1
+    end
+    fmem = k32_heap_alloc(heap, 0, alloc_uncomp)
+    if fmem == nil
+      _ = k32_heap_free(heap, 0, raw)
+      return 1
+    end
+    folder_buf = fmem
+
+    scan = coff_cab_start.to_usize
+    out_off: Usize = 0
+    bi = 0
+    while bi < c_cfdata
+      csum_stored = get_u32_le(raw, scan)
+      cb_data = get_u16_le(raw, scan + 4).to_usize
+      payload = &raw[scan + 8]
+      if csum_stored != 0
+        hdr_seed = cab_checksum(&raw[scan + 4], 4, 0)
+        calc = cab_checksum(payload, cb_data, hdr_seed)
+        if calc != csum_stored
+          _ = k32_heap_free(heap, 0, fmem)
+          _ = k32_heap_free(heap, 0, raw)
+          print_cstr("cabarc: CFDATA checksum mismatch.\r\n")
+          return 1
+        end
+      end
+      ci: Usize = 0
+      while ci < cb_data
+        fmem[out_off + ci] = payload[ci]
+        ci += 1
+      end
+      out_off = out_off + cb_data
+      scan = scan + 8 + cb_data
+      bi += 1
+    end
+    folder_len = out_off
+  end
+
+  fpos = coff_files.to_usize
+  fi: U16 = 0
+  while fi < c_files
+    if fpos + 16 >= cab_len
+      break
+    end
+    cb_file = get_u32_le(raw, fpos)
+    uoff = get_u32_le(raw, fpos + 4)
+    fpos = fpos + 16
+    name_start = fpos
+    while fpos < cab_len and raw[fpos] != 0
+      fpos += 1
+    end
+    fname = ByteView.new(&raw[name_start], fpos - name_start)
+    if fpos < cab_len
+      fpos += 1
+    end
+
+    if not extract
+      print_bv(fname)
+      print_cstr("  ")
+      print_u64(cb_file.to_u64)
+      print_cstr(" bytes\r\n")
+    else
+      if uoff.to_usize + cb_file.to_usize > folder_len or folder_buf == nil
+        if folder_buf != nil
+          _ = k32_heap_free(heap, 0, folder_buf)
+        end
+        _ = k32_heap_free(heap, 0, raw)
+        print_cstr("cabarc: file bounds exceed folder stream.\r\n")
+        return 1
+      end
+      out_path = StaticArray[U8, 260].zero()
+      k: Usize = 0
+      if has_dest
+        dlen = dest_dir.len
+        if dlen > 180
+          dlen = 180
+        end
+        di: Usize = 0
+        while di < dlen
+          out_path[di] = dest_dir.ptr[di]
+          di += 1
+        end
+        k = dlen
+        if k > 0 and out_path[k - 1] != 92 and out_path[k - 1] != 47
+          out_path[k] = 92
+          k += 1
+        end
+      end
+      clean_name = base_name(fname)
+      nlen = clean_name.len
+      if nlen > 259 - k
+        nlen = 259 - k
+      end
+      ni: Usize = 0
+      while ni < nlen
+        out_path[k + ni] = clean_name.ptr[ni]
+        ni += 1
+      end
+      out_path[k + nlen] = 0
+
+      wh = k32_create_file_a(&out_path[0], c_generic_write(), 0, nil, c_create_always(), 0, 0)
+      if wh == c_invalid_handle()
+        if folder_buf != nil
+          _ = k32_heap_free(heap, 0, folder_buf)
+        end
+        _ = k32_heap_free(heap, 0, raw)
+        print_cstr("cabarc: failed to write extracted file.\r\n")
+        return 1
+      end
+      if cb_file > 0
+        nw: U32 = 0
+        _ = k32_write_file(wh, &folder_buf[uoff.to_usize], cb_file, &nw, nil)
+      end
+      _ = k32_close_handle(wh)
+      print_cstr("  extracting: ")
+      print_bv(clean_name)
+      print_cstr("\r\n")
+    end
+    fi += 1
+  end
+
+  if folder_buf != nil
+    _ = k32_heap_free(heap, 0, folder_buf)
+  end
+  _ = k32_heap_free(heap, 0, raw)
+  print_cstr("Completed successfully.\r\n")
+  0
+end
+
+@[nogc]
+def free_file_ptrs(heap: Usize, ptrs: Ptr[Ptr[U8]?], count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    p = ptrs[i]
+    if p != nil
+      _ = k32_heap_free(heap, 0, p)
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def cmd_create(cab_path: ByteView, files: Ptr[ByteView], num_files: Usize) -> U32
+  if num_files == 0 or num_files > 64
+    print_cstr("cabarc: specify 1..64 input files.\r\n")
+    return 1
+  end
+
+  heap = k32_get_process_heap()
+  file_ptrs = StaticArray[Ptr[U8]?, 64].zero()
+  file_lens = StaticArray[Usize, 64].zero()
+
+  total_payload: Usize = 0
+  cffile_bytes: Usize = 0
+  i: Usize = 0
+  while i < num_files
+    flen: Usize = 0
+    ptr = read_whole_file(files[i], &flen)
+    if ptr == nil
+      free_file_ptrs(heap, &file_ptrs[0], num_files)
+      print_cstr("cabarc: cannot read input file.\r\n")
+      return 1
+    end
+    file_ptrs[i] = ptr
+    file_lens[i] = flen
+    total_payload = total_payload + flen
+    cffile_bytes = cffile_bytes + 16 + base_name(files[i]).len + 1
+    i += 1
+  end
+
+  num_blocks: Usize = 1
+  if total_payload > 0
+    num_blocks = (total_payload + cfdata_block_max - 1) / cfdata_block_max
+  end
+  coff_files: U32 = 44
+  coff_data = coff_files + cffile_bytes.to_u32
+  total_cab_size = coff_data + (num_blocks * 8 + total_payload).to_u32
+
+  zcab = StaticArray[U8, 260].zero()
+  wh = k32_create_file_a(copy_z(&zcab[0], 260, cab_path), c_generic_write(), 0, nil, c_create_always(), 0, 0)
+  if wh == c_invalid_handle()
+    free_file_ptrs(heap, &file_ptrs[0], num_files)
+    print_cstr("cabarc: cannot create cabinet output.\r\n")
+    return 1
+  end
+
+  hdr = StaticArray[U8, 36].zero()
+  put_u32_le(&hdr[0], 0, cab_signature)
+  put_u32_le(&hdr[0], 8, total_cab_size)
+  put_u32_le(&hdr[0], 16, coff_files)
+  hdr[24] = 3
+  hdr[25] = 1
+  put_u16_le(&hdr[0], 26, 1)
+  put_u16_le(&hdr[0], 28, num_files.to_u16)
+  put_u16_le(&hdr[0], 32, 0x1234)
+  nw: U32 = 0
+  _ = k32_write_file(wh, &hdr[0], 36, &nw, nil)
+
+  fld = StaticArray[U8, 8].zero()
+  put_u32_le(&fld[0], 0, coff_data)
+  put_u16_le(&fld[0], 4, num_blocks.to_u16)
+  put_u16_le(&fld[0], 6, 0)
+  _ = k32_write_file(wh, &fld[0], 8, &nw, nil)
+
+  running_off: U32 = 0
+  nul = StaticArray[U8, 1].zero()
+  i = 0
+  while i < num_files
+    fe = StaticArray[U8, 16].zero()
+    put_u32_le(&fe[0], 0, file_lens[i].to_u32)
+    put_u32_le(&fe[0], 4, running_off)
+    put_u16_le(&fe[0], 10, 0x5A21)
+    put_u16_le(&fe[0], 14, 0x20)
+    _ = k32_write_file(wh, &fe[0], 16, &nw, nil)
+    bn = base_name(files[i])
+    _ = k32_write_file(wh, bn.ptr, bn.len.to_u32, &nw, nil)
+    _ = k32_write_file(wh, &nul[0], 1, &nw, nil)
+    running_off = running_off + file_lens[i].to_u32
+    i += 1
+  end
+
+  alloc_merged = total_payload
+  if alloc_merged == 0
+    alloc_merged = 1
+  end
+  merged = k32_heap_alloc(heap, 0, alloc_merged)
+  if merged == nil
+    _ = k32_close_handle(wh)
+    free_file_ptrs(heap, &file_ptrs[0], num_files)
+    return 1
+  end
+
+  mpos: Usize = 0
+  i = 0
+  while i < num_files
+    flen = file_lens[i]
+    fp = file_ptrs[i]
+    if flen > 0 and fp != nil
+      ci: Usize = 0
+      while ci < flen
+        merged[mpos + ci] = fp[ci]
+        ci += 1
+      end
+      mpos = mpos + flen
+    end
+    i += 1
+  end
+
+  boff: Usize = 0
+  bi: Usize = 0
+  while bi < num_blocks
+    chunk_len = total_payload - boff
+    if chunk_len > cfdata_block_max
+      chunk_len = cfdata_block_max
+    end
+    dhdr = StaticArray[U8, 8].zero()
+    put_u16_le(&dhdr[0], 4, chunk_len.to_u16)
+    put_u16_le(&dhdr[0], 6, chunk_len.to_u16)
+    seed = cab_checksum(&dhdr[4], 4, 0)
+    csum = cab_checksum(&merged[boff], chunk_len, seed)
+    put_u32_le(&dhdr[0], 0, csum)
+    _ = k32_write_file(wh, &dhdr[0], 8, &nw, nil)
+    if chunk_len > 0
+      _ = k32_write_file(wh, &merged[boff], chunk_len.to_u32, &nw, nil)
+    end
+    boff = boff + chunk_len
+    bi += 1
+  end
+
+  _ = k32_heap_free(heap, 0, merged)
+  _ = k32_close_handle(wh)
+  free_file_ptrs(heap, &file_ptrs[0], num_files)
+  print_cstr("Created cabinet successfully.\r\n")
+  0
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  op_opt = arg_iter_next(&it)
+  if op_opt == nil
+    print_cstr("Usage: cabarc <L|X|N> <archive.cab> [files_or_dest...]\r\n")
+    k32_exit_process(0)
+    return
+  end
+  op = op_opt
+  cab_opt = arg_iter_next(&it)
+  if cab_opt == nil
+    print_cstr("cabarc: missing cabinet filename.\r\n")
+    k32_exit_process(1)
+    return
+  end
+  cab = cab_opt
+
+  if op.len == 1 and (op.ptr[0] == 76 or op.ptr[0] == 108)
+    k32_exit_process(cmd_list_or_extract(cab, false, false, bv_cstr("")))
+    return
+  elsif op.len == 1 and (op.ptr[0] == 88 or op.ptr[0] == 120)
+    dest_opt = arg_iter_next(&it)
+    if dest_opt != nil
+      k32_exit_process(cmd_list_or_extract(cab, true, true, dest_opt))
+    else
+      k32_exit_process(cmd_list_or_extract(cab, true, false, bv_cstr("")))
+    end
+    return
+  elsif op.len == 1 and (op.ptr[0] == 78 or op.ptr[0] == 110)
+    files = StaticArray[ByteView, 64].zero()
+    nf: Usize = 0
+    while true
+      f_opt = arg_iter_next(&it)
+      if f_opt == nil
+        break
+      end
+      if nf < 64
+        files[nf] = f_opt
+        nf += 1
+      end
+    end
+    k32_exit_process(cmd_create(cab, &files[0], nf))
+    return
+  end
+
+  print_cstr("cabarc: unknown command (use L, X, or N).\r\n")
+  k32_exit_process(1)
+end

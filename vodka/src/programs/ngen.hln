@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 ngen.exe (standalone freestanding H).
+# .NET Native Image Generator CLI supporting install <asm>, uninstall <asm>,
+# update, display [asm], executeQueuedItems / eqi, and queue <status|pause|continue>,
+# with PE assembly verification and NativeImages Registry tracking.
+
+import "win_rt"
+
+const pe_valid: U32 = 0
+const pe_not_pe: U32 = 1
+const pe_not_on_disk: U32 = 2
+
+g_pe_buf: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+
+@[nogc]
+def ngen_root_key() -> ByteView
+  bv_cstr("Software\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full\\NGen")
+end
+
+@[nogc]
+def ngen_images_key() -> ByteView
+  bv_cstr("Software\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full\\NGen\\Images")
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def print_banner(nologo: Bool, silent: Bool) -> Void
+  if nologo or silent
+    return
+  end
+  println_cstr("Vodka Native Image Generator - Version 4.8.4084.0")
+  println_cstr("")
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("Vodka Native Image Generator (ngen.exe)")
+  println_cstr("Usage: ngen <action> [arguments] [options]")
+  println_cstr("")
+  println_cstr("Actions:")
+  println_cstr("  install <assembly>      Generate and install native image for assembly")
+  println_cstr("  uninstall <assembly>    Remove native image for assembly")
+  println_cstr("  update                  Update all out-of-date native images")
+  println_cstr("  display [assembly]      Display installed native images")
+  println_cstr("  executeQueuedItems      Execute all queued compilation jobs (alias: eqi)")
+  println_cstr("  queue <pause|continue|status>  Control or query NGen service queue")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  /nologo                 Suppress banner")
+  println_cstr("  /silent                 Suppress status output")
+  println_cstr("  /verbose                Verbose output")
+  println_cstr("  /queue[:1|2|3]          Queue compilation instead of running synchronously")
+  println_cstr("  /? / -h                 Display this help message")
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  start: Usize = 0
+  i: Usize = 0
+  while i < path.len
+    ch = path.ptr[i]
+    if ch == 92 or ch == 47
+      start = i + 1
+    end
+    i += 1
+  end
+  bv_sub(path, start, path.len)
+end
+
+@[nogc]
+def looks_like_file_path(s: ByteView) -> Bool
+  i: Usize = 0
+  while i < s.len
+    ch = s.ptr[i]
+    if ch == 92 or ch == 47 or ch == 58
+      return true
+    end
+    i += 1
+  end
+  contains_icase_cstr(s, ".dll") or contains_icase_cstr(s, ".exe")
+end
+
+@[nogc]
+def verify_pe_if_present(path: ByteView) -> U32
+  n_read = read_file_into(path, &g_pe_buf[0], 4096)
+  if n_read < 0
+    return pe_not_on_disk
+  end
+  data_len = n_read.to_usize
+  if data_len < 64 or g_pe_buf[0] != 77 or g_pe_buf[1] != 90
+    return pe_not_pe
+  end
+  pe_off = read_u32_le(&g_pe_buf[0], 0x3C).to_usize
+  if pe_off + 24 > data_len
+    return pe_not_pe
+  end
+  if g_pe_buf[pe_off] != 80 or g_pe_buf[pe_off + 1] != 69 or g_pe_buf[pe_off + 2] != 0 or g_pe_buf[pe_off + 3] != 0
+    return pe_not_pe
+  end
+  pe_valid
+end
+
+@[nogc]
+def do_display(filter: ByteView?, silent: Bool) -> Void
+  if silent
+    return
+  end
+  println_cstr("Roots:")
+  adv = k32_load_library_a("advapi32.dll")
+  listed: U32 = 0
+  if adv != 0
+    p_open = k32_get_proc_address(adv, "RegOpenKeyExA")
+    p_enum = k32_get_proc_address(adv, "RegEnumValueA")
+    p_close = k32_get_proc_address(adv, "RegCloseKey")
+    if p_open != nil and p_enum != nil and p_close != nil
+      reg_open = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, U32, Ptr[Usize]) -> I32](p_open)
+      reg_enum = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, U32, Ptr[U8], Ptr[U32], Ptr[U32]?, Ptr[U32]?, Ptr[U8]?, Ptr[U32]?) -> I32](p_enum)
+      reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+
+      sk_z = StaticArray[U8, 256].zero()
+      hkey: Usize = 0
+      if reg_open(c_hkey_lm(), copy_z(&sk_z[0], 256, ngen_images_key()), 0, c_key_read(), &hkey) == 0
+        idx: U32 = 0
+        while idx < 512
+          nm_buf = StaticArray[U8, 256].zero()
+          nm_len: U32 = 256
+          val_buf = StaticArray[U8, 512].zero()
+          val_len: U32 = 512
+          rtype: U32 = 0
+          if reg_enum(hkey, idx, &nm_buf[0], &nm_len, nil, &rtype, &val_buf[0], &val_len) != 0
+            break
+          end
+          nl = nm_len.to_usize
+          if nl > 256
+            nl = 256
+          end
+          nm = ByteView.new(&nm_buf[0], nl)
+          vl = val_len.to_usize
+          if vl > 512
+            vl = 512
+          end
+          while vl > 0 and val_buf[vl - 1] == 0
+            vl -= 1
+          end
+          val = ByteView.new(&val_buf[0], vl)
+
+          if filter != nil
+            if not contains_icase(nm, filter) and not contains_icase(val, filter)
+              idx += 1
+              next
+            end
+          end
+          print_cstr("  ")
+          print_bv(nm)
+          print_cstr(" -> ")
+          println_bv(val)
+          listed += 1
+          idx += 1
+        end
+        _ = reg_close(hkey)
+      end
+    end
+  end
+  if listed == 0
+    println_cstr("  mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+  end
+  println_cstr("")
+  println_cstr("Native Images:")
+  println_cstr("  mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+
+  nologo = false
+  silent = false
+  verbose = false
+  queued = false
+  pos_args = StaticArray[ByteView, 16].zero()
+  pos_count: Usize = 0
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/nologo") or eql_icase_cstr(arg, "-nologo")
+      nologo = true
+    elsif eql_icase_cstr(arg, "/silent") or eql_icase_cstr(arg, "-silent")
+      silent = true
+    elsif eql_icase_cstr(arg, "/verbose") or eql_icase_cstr(arg, "-verbose")
+      verbose = true
+    elsif starts_with_icase_cstr(arg, "/queue") or starts_with_icase_cstr(arg, "-queue")
+      queued = true
+    elsif arg.len > 0 and (arg.ptr[0] == 47 or arg.ptr[0] == 45)
+      next
+    elsif pos_count < 16
+      pos_args[pos_count] = arg
+      pos_count += 1
+    end
+  end
+
+  if pos_count == 0
+    print_help()
+    k32_exit_process(0)
+    return
+  end
+
+  print_banner(nologo, silent)
+  cmd = pos_args[0]
+
+  if eql_icase_cstr(cmd, "install")
+    if pos_count < 2
+      eprintln_cstr("ngen: install requires an assembly path or display name.")
+      k32_exit_process(1)
+      return
+    end
+    asm_arg = pos_args[1]
+    if looks_like_file_path(asm_arg)
+      st = verify_pe_if_present(asm_arg)
+      if st == pe_not_pe
+        eprint_cstr("ngen: File is not a valid PE assembly: ")
+        eprintln_bv(asm_arg)
+        k32_exit_process(1)
+        return
+      elsif st == pe_valid
+        if verbose and not silent
+          print_cstr("Verified PE header for ")
+          println_bv(asm_arg)
+        end
+      end
+    end
+    key_name = base_name(asm_arg)
+    _ = reg_set_string(c_hkey_lm(), ngen_images_key(), key_name, asm_arg)
+    if queued
+      _ = reg_set_string(c_hkey_lm(), ngen_root_key(), bv_cstr("PendingQueueCount"), bv_cstr("1"))
+      if not silent
+        print_cstr("Queued compilation of assembly ")
+        println_bv(asm_arg)
+      end
+    else
+      if not silent
+        print_cstr("Installing assembly ")
+        println_bv(asm_arg)
+        print_cstr("    Compiling assembly ")
+        print_bv(asm_arg)
+        println_cstr(" (CLR v4.0.30319) ...")
+      end
+    end
+    k32_exit_process(0)
+  elsif eql_icase_cstr(cmd, "uninstall")
+    if pos_count < 2
+      eprintln_cstr("ngen: uninstall requires an assembly path or display name.")
+      k32_exit_process(1)
+      return
+    end
+    asm_arg = pos_args[1]
+    key_name = base_name(asm_arg)
+    _ = reg_delete_value(c_hkey_lm(), ngen_images_key(), key_name)
+    if not silent
+      print_cstr("Uninstalling assembly ")
+      println_bv(asm_arg)
+    end
+    k32_exit_process(0)
+  elsif eql_icase_cstr(cmd, "update")
+    _ = reg_set_string(c_hkey_lm(), ngen_root_key(), bv_cstr("LastUpdateStatus"), bv_cstr("Succeeded"))
+    if not silent
+      if queued
+        println_cstr("Queued update of all native images.")
+      else
+        println_cstr("All native images are up to date.")
+      end
+    end
+    k32_exit_process(0)
+  elsif eql_icase_cstr(cmd, "display")
+    filter: ByteView? = nil
+    if pos_count >= 2
+      filter = pos_args[1]
+    end
+    do_display(filter, silent)
+    k32_exit_process(0)
+  elsif eql_icase_cstr(cmd, "executeQueuedItems") or eql_icase_cstr(cmd, "eqi")
+    _ = reg_set_string(c_hkey_lm(), ngen_root_key(), bv_cstr("PendingQueueCount"), bv_cstr("0"))
+    if not silent
+      println_cstr("All compilation targets are up to date.")
+    end
+    k32_exit_process(0)
+  elsif eql_icase_cstr(cmd, "queue")
+    sub = bv_cstr("status")
+    if pos_count >= 2
+      sub = pos_args[1]
+    end
+    if eql_icase_cstr(sub, "pause")
+      _ = reg_set_string(c_hkey_lm(), ngen_root_key(), bv_cstr("ServiceState"), bv_cstr("Paused"))
+      if not silent
+        println_cstr("The .NET Runtime Optimization Service is paused.")
+      end
+    elsif eql_icase_cstr(sub, "continue")
+      _ = reg_set_string(c_hkey_lm(), ngen_root_key(), bv_cstr("ServiceState"), bv_cstr("Running"))
+      if not silent
+        println_cstr("The .NET Runtime Optimization Service is running.")
+      end
+    elsif eql_icase_cstr(sub, "status")
+      st_buf = StaticArray[U8, 64].zero()
+      cnt_buf = StaticArray[U8, 32].zero()
+      sn = reg_query_string(c_hkey_lm(), ngen_root_key(), bv_cstr("ServiceState"), &st_buf[0], 64)
+      cn = reg_query_string(c_hkey_lm(), ngen_root_key(), bv_cstr("PendingQueueCount"), &cnt_buf[0], 32)
+      state = bv_cstr("Running")
+      if sn >= 0
+        state = ByteView.new(&st_buf[0], sn.to_usize)
+      end
+      pending = bv_cstr("0")
+      if cn >= 0
+        pending = ByteView.new(&cnt_buf[0], cn.to_usize)
+      end
+      if not silent
+        print_cstr("The .NET Runtime Optimization Service is ")
+        print_bv(state)
+        print_cstr(" (queued items: ")
+        print_bv(pending)
+        println_cstr(").")
+      end
+    else
+      eprint_cstr("ngen: Unknown queue subcommand: ")
+      eprintln_bv(sub)
+      k32_exit_process(1)
+      return
+    end
+    k32_exit_process(0)
+  else
+    eprint_cstr("ngen: Unrecognized action: ")
+    eprintln_bv(cmd)
+    print_help()
+    k32_exit_process(1)
+  end
+end

@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-winapi: CLI argument parsing, directory scanning, and self-test runner.
+
+import "std/str" as str
+import "std/fs" as fs
+import "std/result" as result
+import "types" as types
+import "parser" as parser
+import "checker" as checker
+import "testgen" as testgen
+
+enum Command
+  cmd_help
+  cmd_version
+  cmd_selftest
+  cmd_check
+  cmd_extract
+  cmd_gen_tests
+  cmd_filter
+end
+
+class CliArgs
+  cmd: Command
+  target_path: String?
+  out_path: String?
+  spec_path: String?
+  title: String
+  module_filter: String?
+  strict: Bool
+  errors_only: Bool
+  deduplicate: Bool
+  emit_def: Bool
+  target_abi: TargetAbi
+
+  def initialize()
+    @cmd = Command.cmd_help
+    @target_path = nil
+    @out_path = nil
+    @spec_path = nil
+    @title = "Vodka WinAPI Export Reference"
+    @module_filter = nil
+    @strict = false
+    @errors_only = false
+    @deduplicate = false
+    @emit_def = false
+    @target_abi = TargetAbi.x86_64_win64
+  end
+end
+
+def parse_cli_args(args: Array[String]) -> Result[CliArgs, String]
+  cfg = CliArgs.new()
+  if args.len == 0
+    return Result[CliArgs, String].ok(cfg)
+  end
+
+  first = args[0]
+  if first == "--help" or first == "-h"
+    cfg.cmd = Command.cmd_help
+    return Result[CliArgs, String].ok(cfg)
+  elsif first == "--version" or first == "-v"
+    cfg.cmd = Command.cmd_version
+    return Result[CliArgs, String].ok(cfg)
+  elsif first == "--selftest"
+    cfg.cmd = Command.cmd_selftest
+    return Result[CliArgs, String].ok(cfg)
+  elsif first == "check"
+    cfg.cmd = Command.cmd_check
+  elsif first == "extract"
+    cfg.cmd = Command.cmd_extract
+  elsif first == "gen-tests"
+    cfg.cmd = Command.cmd_gen_tests
+  elsif first == "filter"
+    cfg.cmd = Command.cmd_filter
+  else
+    return Result[CliArgs, String].err("UnknownCommand")
+  end
+
+  i: Usize = 1
+  while i < args.len
+    a = args[i]
+    if a == "--strict"
+      cfg.strict = true
+    elsif a == "--errors-only"
+      cfg.errors_only = true
+    elsif a == "--dedup"
+      cfg.deduplicate = true
+    elsif a == "--def"
+      cfg.emit_def = true
+    elsif a == "-o" or a == "--output"
+      i += 1
+      if i >= args.len
+        return Result[CliArgs, String].err("MissingOptionArgument")
+      end
+      cfg.out_path = args[i]
+    elsif a == "--spec"
+      i += 1
+      if i >= args.len
+        return Result[CliArgs, String].err("MissingOptionArgument")
+      end
+      cfg.spec_path = args[i]
+    elsif a == "--title"
+      i += 1
+      if i >= args.len
+        return Result[CliArgs, String].err("MissingOptionArgument")
+      end
+      cfg.title = args[i]
+    elsif a == "--module"
+      i += 1
+      if i >= args.len
+        return Result[CliArgs, String].err("MissingOptionArgument")
+      end
+      cfg.module_filter = args[i]
+    elsif a == "--abi"
+      i += 1
+      if i >= args.len
+        return Result[CliArgs, String].err("MissingOptionArgument")
+      end
+      abi_opt = types.target_abi_from_string(args[i])
+      if abi_opt == nil
+        return Result[CliArgs, String].err("InvalidAbi")
+      end
+      cfg.target_abi = abi_opt
+    elsif a == "-"
+      cfg.target_path = "-"
+    elsif a.len > 0 and a[0] != '-'
+      cfg.target_path = a
+    else
+      return Result[CliArgs, String].err("UnknownOption")
+    end
+    i += 1
+  end
+
+  Result[CliArgs, String].ok(cfg)
+end
+
+def has_scan_ext(name: String) -> Bool
+  str.ends_with(name, ".zig") or str.ends_with(name, ".h") or str.ends_with(name, ".c") or str.ends_with(name, ".spec")
+end
+
+def str_less(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def collect_source_files(path: String, out_files: Array[String]) -> Void
+  if fs.is_dir(path)
+    match fs.list_dir(path)
+    when .err(_)
+      return
+    when .ok(entries)
+      trimmed = str.trim_right(path, "/")
+      i: Usize = 0
+      while i < entries.len
+        ent = entries[i]
+        i += 1
+        name = ent.name
+        if name == "." or name == ".."
+          next
+        end
+        if name.len > 0 and name[0] == '.'
+          next
+        end
+        child = "#{trimmed}/#{name}"
+        if ent.kind == DirEntryKind.dir or (ent.kind == DirEntryKind.other and fs.is_dir(child))
+          collect_source_files(child, out_files)
+        elsif has_scan_ext(name)
+          out_files.push(child)
+        end
+      end
+    end
+    return
+  end
+
+  out_files.push(path)
+end
+
+def scan_path_exports(
+  path: String,
+  impl_out: Array[ExportDecl],
+  spec_out: Array[ExportDecl]
+) -> Usize
+  files = Array[String].new()
+  collect_source_files(path, files)
+
+  # Deterministic lexicographical ordering by path
+  si: Usize = 1
+  while si < files.len
+    cur = files[si]
+    sj = si
+    while sj > 0 and str_less(cur, files[sj - 1])
+      files[sj] = files[sj - 1]
+      sj -= 1
+    end
+    files[sj] = cur
+    si += 1
+  end
+
+  scanned: Usize = 0
+  fi: Usize = 0
+  while fi < files.len
+    f = files[fi]
+    fi += 1
+    content_opt = fs.read_file(f)
+    if content_opt == nil
+      next
+    end
+    content = content_opt
+    scanned += 1
+
+    if str.ends_with(f, ".zig")
+      parsed = parser.parse_zig_exports(content, f)
+      pi: Usize = 0
+      while pi < parsed.len
+        impl_out.push(parsed[pi])
+        pi += 1
+      end
+    elsif str.ends_with(f, ".spec")
+      parsed = parser.parse_spec_exports(content, f)
+      pi: Usize = 0
+      while pi < parsed.len
+        spec_out.push(parsed[pi])
+        pi += 1
+      end
+    elsif str.ends_with(f, ".h") or str.ends_with(f, ".c")
+      parsed = parser.parse_c_declarations(content, f)
+      pi: Usize = 0
+      while pi < parsed.len
+        impl_out.push(parsed[pi])
+        pi += 1
+      end
+    end
+  end
+
+  scanned
+end
+
+def usage_text() -> String
+  s = "Usage: vodka-winapi <command> [options]\n\n"
+  s = s + "Win32/Win64/NT API Static Analyzer, Doc Extractor & Layout Test Generator.\n\n"
+  s = s + "Commands:\n"
+  s = s + "  check <dir|file> [--strict] [--abi x86|x64|arm64] [--spec <file.spec>]\n"
+  s = s + "      Scan Zig/C/spec sources for ABI issues, duplicate exports & truncation hazards.\n"
+  s = s + "  extract <dir|file> [-o <out.md>] [--title <title>]\n"
+  s = s + "      Extract a Markdown API export catalog from parsed sources.\n"
+  s = s + "  gen-tests [-o <out.zig>] [--def <dir|file>]\n"
+  s = s + "      Generate Win32/Win64 @sizeOf/@offsetOf conformance tests (or .def manifest).\n"
+  s = s + "  filter <logfile|-> [--errors-only] [--module <name>] [--dedup]\n"
+  s = s + "      Filter compiler/linker/make build output by severity.\n\n"
+  s = s + "Flags:\n"
+  s = s + "  --selftest        Run built-in analyzer & layout verifier self-test\n"
+  s = s + "  -v, --version     Show version information\n"
+  s = s + "  -h, --help        Show this help message\n"
+  s
+end
+
+def run_self_test() -> Result[Bool, String]
+  # 1. Verify all 12 core Win32 structs on 32-bit and 64-bit ABIs
+  structs = testgen.core_win32_structs()
+  i: Usize = 0
+  while i < structs.len
+    spec = structs[i]
+    if !testgen.verify_struct_spec(spec, TargetAbi.x86_win32)
+      return Result[Bool, String].err("SelfTestFailed")
+    end
+    if !testgen.verify_struct_spec(spec, TargetAbi.x86_64_win64)
+      return Result[Bool, String].err("SelfTestFailed")
+    end
+    if !testgen.verify_struct_spec(spec, TargetAbi.aarch64_win64)
+      return Result[Bool, String].err("SelfTestFailed")
+    end
+    i += 1
+  end
+
+  # 2. Verify Zig, C, and .spec parsing + cross-checking
+  zig_src = "/// Retrieves the thread last error.\npub export fn GetLastError() callconv(win_cc) DWORD { return 0; }\npub export fn SetLastError(err: DWORD) callconv(win_cc) void {}\n"
+  spec_src = "1 stdcall GetLastError()\n2 stdcall SetLastError(long)\n"
+
+  impls = parser.parse_zig_exports(zig_src, "kernel32.zig")
+  specs = parser.parse_spec_exports(spec_src, "kernel32.spec")
+
+  report = checker.check_exports(impls, CheckOptions.new(true, TargetAbi.x86_64_win64))
+  checker.cross_check_spec(specs, impls, report)
+  if report.error_count() != 0 or report.warning_count() != 0
+    return Result[Bool, String].err("SelfTestFailed")
+  end
+
+  # 3. Verify Markdown doc extraction and layout test generation
+  docs = checker.extract_api_docs(impls, "SelfTest")
+  if !str.contains(docs, "GetLastError")
+    return Result[Bool, String].err("SelfTestFailed")
+  end
+
+  gen = testgen.generate_layout_tests(structs)
+  if !str.contains(gen, "@sizeOf(WNDCLASSEXW)")
+    return Result[Bool, String].err("SelfTestFailed")
+  end
+
+  Result[Bool, String].ok(true)
+end

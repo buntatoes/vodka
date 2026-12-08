@@ -1,0 +1,792 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Lock-free SPSC audio PCM ring buffer, sample format conversion (i16/i24/i32/f32),
+# multi-channel mixer (mono/stereo/5.1), and soft-clipping gain/mute ramp processor.
+# Circular buffer: where audio samples chase their own tails at 48,000 laps per second.
+
+const ord_monotonic: I32 = 0
+const ord_acquire: I32 = 1
+const ord_release: I32 = 2
+const ord_acq_rel: I32 = 3
+
+extern "C" def calloc(nmemb: Usize, size: Usize) -> Ptr[U8]?
+extern "C" def free(ptr: Ptr[U8]?) -> Void
+extern "C" def memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8]
+extern "C" def memset(dst: Ptr[U8], c: I32, n: Usize) -> Ptr[U8]
+
+@[nogc]
+def mem_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]?
+  calloc(nmemb, size)
+end
+
+@[nogc]
+def mem_free(ptr: Ptr[U8]?) -> Void
+  free(ptr)
+end
+
+@[nogc]
+def mem_copy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  if n > 0
+    _ = memcpy(dst, src, n)
+  end
+end
+
+@[nogc]
+def mem_zero(dst: Ptr[U8], n: Usize) -> Void
+  if n > 0
+    _ = memset(dst, 0, n)
+  end
+end
+
+@[nogc]
+def cstr_len(p: Ptr[U8]) -> Usize
+  n: Usize = 0
+  while p[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+def copy_str_to_buf(dst: Ptr[U8], cap: Usize, src: Ptr[U8]) -> Usize
+  copy_cstr_to_buf(dst, cap, src)
+end
+
+@[nogc]
+def copy_cstr_to_buf(dst: Ptr[U8], cap: Usize, src: Ptr[U8]) -> Usize
+  if cap == 0
+    return 0
+  end
+  max_n = cap - 1
+  n = cstr_len(src)
+  if n > max_n
+    n = max_n
+  end
+  mem_copy(dst, src, n)
+  dst[n] = 0
+  n
+end
+
+@[nogc]
+def bytes_eq(a: Ptr[U8], a_len: Usize, b: Ptr[U8], b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[repr(U32)]
+enum SampleFormat
+  i16_le = 0
+  i24_le = 1
+  i32_le = 2
+  f32_le = 3
+end
+
+@[nogc]
+def sample_format_bytes(fmt: SampleFormat) -> Usize
+  match fmt
+  when SampleFormat.i16_le
+    2
+  when SampleFormat.i24_le
+    3
+  when SampleFormat.i32_le
+    4
+  when SampleFormat.f32_le
+    4
+  else
+    4
+  end
+end
+
+@[nogc]
+def sample_format_name(fmt: SampleFormat) -> String
+  match fmt
+  when SampleFormat.i16_le
+    "S16_LE"
+  when SampleFormat.i24_le
+    "S24_3LE"
+  when SampleFormat.i32_le
+    "S32_LE"
+  when SampleFormat.f32_le
+    "F32_LE"
+  else
+    "F32_LE"
+  end
+end
+
+struct AudioFormat
+  sample_rate: U32
+  channels: U16
+  sample_format: SampleFormat
+end
+
+@[nogc]
+def audio_format_default() -> AudioFormat
+  AudioFormat.new(48000, 2, SampleFormat.f32_le)
+end
+
+@[nogc]
+def audio_format_bytes_per_frame(fmt: AudioFormat) -> Usize
+  fmt.channels.to_usize * sample_format_bytes(fmt.sample_format)
+end
+
+@[nogc]
+def audio_format_frames_to_bytes(fmt: AudioFormat, frames: Usize) -> Usize
+  frames * audio_format_bytes_per_frame(fmt)
+end
+
+@[nogc]
+def audio_format_bytes_to_frames(fmt: AudioFormat, bytes: Usize) -> Usize
+  bpf = audio_format_bytes_per_frame(fmt)
+  if bpf == 0
+    return 0
+  end
+  bytes / bpf
+end
+
+@[nogc]
+def audio_format_duration_us(fmt: AudioFormat, frames: Usize) -> U64
+  if fmt.sample_rate == 0
+    return 0
+  end
+  (frames.to_u64 * 1000000) / fmt.sample_rate.to_u64
+end
+
+@[nogc]
+def audio_format_frames_for_100ns(fmt: AudioFormat, duration_100ns: U64) -> Usize
+  frames = (duration_100ns * fmt.sample_rate.to_u64) / 10000000
+  if frames < 1
+    return 1
+  end
+  frames.to_usize
+end
+
+@[nogc]
+def ceil_pow2_usize(target: Usize) -> Usize
+  if target <= 1
+    return 1
+  end
+  cap: Usize = 1
+  limit: Usize = 0x40000000
+  while cap < target
+    if cap >= limit
+      return 0
+    end
+    cap = cap * 2
+  end
+  cap
+end
+
+@[nogc]
+def clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def clamp_f64(x: F64, lo: F64, hi: F64) -> F64
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def round_f32_to_i32(x: F32) -> I32
+  if x >= 0.0.to_f32
+    return (x + 0.5.to_f32).to_i32
+  end
+  (x - 0.5.to_f32).to_i32
+end
+
+@[nogc]
+def round_f64_to_i32(x: F64) -> I32
+  if x >= 0.0
+    return (x + 0.5).to_i32
+  end
+  (x - 0.5).to_i32
+end
+
+@[nogc]
+def soft_clip(x: F32) -> F32
+  abs_x: F32 = x
+  if abs_x < 0.0.to_f32
+    abs_x = 0.0.to_f32 - abs_x
+  end
+  thresh = 0.75.to_f32
+  if abs_x <= thresh
+    return x
+  end
+  excess = abs_x - thresh
+  quarter = 0.25.to_f32
+  compressed = thresh + quarter * (excess / (quarter + excess))
+  if x < 0.0.to_f32
+    return 0.0.to_f32 - compressed
+  end
+  compressed
+end
+
+@[nogc]
+def convert_to_f32(src: Ptr[U8], src_len: Usize, src_fmt: SampleFormat, dst: Ptr[F32], dst_len: Usize) -> Usize
+  bps = sample_format_bytes(src_fmt)
+  if bps == 0
+    return 0
+  end
+  count = src_len / bps
+  if dst_len < count
+    count = dst_len
+  end
+
+  i: Usize = 0
+  match src_fmt
+  when SampleFormat.i16_le
+    while i < count
+      off = i * 2
+      lo = src[off].to_u16
+      hi = src[off + 1].to_u16
+      raw: U16 = lo | (hi << 8)
+      v: I16 = bitcast[I16](raw)
+      dst[i] = v.to_f32 / 32768.0.to_f32
+      i += 1
+    end
+  when SampleFormat.i24_le
+    while i < count
+      off = i * 3
+      b0 = src[off].to_u32
+      b1 = src[off + 1].to_u32
+      b2 = src[off + 2].to_u32
+      raw: U32 = b0 | (b1 << 8) | (b2 << 16)
+      shifted: I32 = bitcast[I32](raw << 8)
+      signed24: I32 = shifted >> 8
+      dst[i] = signed24.to_f32 / 8388608.0.to_f32
+      i += 1
+    end
+  when SampleFormat.i32_le
+    while i < count
+      off = i * 4
+      b0 = src[off].to_u32
+      b1 = src[off + 1].to_u32
+      b2 = src[off + 2].to_u32
+      b3 = src[off + 3].to_u32
+      raw: U32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+      v: I32 = bitcast[I32](raw)
+      dst[i] = (v.to_f64 / 2147483648.0).to_f32
+      i += 1
+    end
+  when SampleFormat.f32_le
+    while i < count
+      off = i * 4
+      b0 = src[off].to_u32
+      b1 = src[off + 1].to_u32
+      b2 = src[off + 2].to_u32
+      b3 = src[off + 3].to_u32
+      bits: U32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+      dst[i] = bitcast[F32](bits)
+      i += 1
+    end
+  end
+  count
+end
+
+@[nogc]
+def convert_from_f32(src: Ptr[F32], src_len: Usize, dst: Ptr[U8], dst_len: Usize, dst_fmt: SampleFormat) -> Usize
+  bps = sample_format_bytes(dst_fmt)
+  if bps == 0
+    return 0
+  end
+  count = src_len
+  max_dst = dst_len / bps
+  if max_dst < count
+    count = max_dst
+  end
+
+  i: Usize = 0
+  match dst_fmt
+  when SampleFormat.i16_le
+    while i < count
+      clamped = clamp_f32(src[i], -1.0.to_f32, 1.0.to_f32)
+      scaled = clamp_f32(clamped * 32767.0.to_f32, -32768.0.to_f32, 32767.0.to_f32)
+      v32 = round_f32_to_i32(scaled)
+      u16v = (v32 & 0xFFFF).to_u16
+      off = i * 2
+      dst[off] = (u16v & 0xFF).to_u8
+      dst[off + 1] = ((u16v >> 8) & 0xFF).to_u8
+      i += 1
+    end
+  when SampleFormat.i24_le
+    while i < count
+      clamped = clamp_f32(src[i], -1.0.to_f32, 1.0.to_f32)
+      scaled = clamp_f32(clamped * 8388607.0.to_f32, -8388608.0.to_f32, 8388607.0.to_f32)
+      v = round_f32_to_i32(scaled)
+      u = bitcast[U32](v)
+      off = i * 3
+      dst[off] = (u & 0xFF).to_u8
+      dst[off + 1] = ((u >> 8) & 0xFF).to_u8
+      dst[off + 2] = ((u >> 16) & 0xFF).to_u8
+      i += 1
+    end
+  when SampleFormat.i32_le
+    while i < count
+      clamped = clamp_f32(src[i], -1.0.to_f32, 1.0.to_f32)
+      scaled = clamp_f64(clamped.to_f64 * 2147483647.0, -2147483648.0, 2147483647.0)
+      v = round_f64_to_i32(scaled)
+      u = bitcast[U32](v)
+      off = i * 4
+      dst[off] = (u & 0xFF).to_u8
+      dst[off + 1] = ((u >> 8) & 0xFF).to_u8
+      dst[off + 2] = ((u >> 16) & 0xFF).to_u8
+      dst[off + 3] = ((u >> 24) & 0xFF).to_u8
+      i += 1
+    end
+  when SampleFormat.f32_le
+    while i < count
+      bits = bitcast[U32](src[i])
+      off = i * 4
+      dst[off] = (bits & 0xFF).to_u8
+      dst[off + 1] = ((bits >> 8) & 0xFF).to_u8
+      dst[off + 2] = ((bits >> 16) & 0xFF).to_u8
+      dst[off + 3] = ((bits >> 24) & 0xFF).to_u8
+      i += 1
+    end
+  end
+  count
+end
+
+@[nogc]
+def mix_channels(
+  src: Ptr[F32],
+  src_len: Usize,
+  src_channels: U16,
+  dst: Ptr[F32],
+  dst_len: Usize,
+  dst_channels: U16
+) -> Usize
+  if src_channels == 0 or dst_channels == 0
+    return 0
+  end
+  sc = src_channels.to_usize
+  dc = dst_channels.to_usize
+  frames = src_len / sc
+  dst_frames = dst_len / dc
+  if dst_frames < frames
+    frames = dst_frames
+  end
+
+  if sc == dc
+    mem_copy(bitcast[Ptr[U8]](dst), bitcast[Ptr[U8]](src), frames * dc * 4)
+    return frames
+  end
+
+  inv_sqrt2 = 0.70710678.to_f32
+  half = 0.5.to_f32
+  zero = 0.0.to_f32
+  f: Usize = 0
+  while f < frames
+    so = f * sc
+    do_off = f * dc
+    if sc == 1 and dc == 2
+      dst[do_off] = src[so]
+      dst[do_off + 1] = src[so]
+    elsif sc == 2 and dc == 1
+      dst[do_off] = half * (src[so] + src[so + 1])
+    elsif sc == 6 and dc == 2
+      fl = src[so]
+      fr = src[so + 1]
+      fc = src[so + 2]
+      rl = src[so + 4]
+      rr = src[so + 5]
+      dst[do_off] = soft_clip(fl + inv_sqrt2 * fc + inv_sqrt2 * rl)
+      dst[do_off + 1] = soft_clip(fr + inv_sqrt2 * fc + inv_sqrt2 * rr)
+    elsif sc == 2 and dc == 6
+      dst[do_off] = src[so]
+      dst[do_off + 1] = src[so + 1]
+      dst[do_off + 2] = half * (src[so] + src[so + 1]) * half
+      dst[do_off + 3] = zero
+      dst[do_off + 4] = src[so] * half
+      dst[do_off + 5] = src[so + 1] * half
+    elsif sc == 6 and dc == 1
+      val = 0.35.to_f32 * (src[so] + src[so + 1]) + half * src[so + 2] + 0.25.to_f32 * (src[so + 4] + src[so + 5])
+      dst[do_off] = soft_clip(val)
+    else
+      c: Usize = 0
+      while c < dc
+        if c < sc
+          dst[do_off + c] = src[so + c]
+        else
+          dst[do_off + c] = zero
+        end
+        c += 1
+      end
+    end
+    f += 1
+  end
+  frames
+end
+
+struct GainRamp
+  current_gain: F32
+  target_gain: F32
+  step_per_frame: F32
+  muted: Bool
+end
+
+@[nogc]
+def gain_ramp_init(initial_gain: F32, ramp_frames: U32) -> GainRamp
+  g = clamp_f32(initial_gain, 0.0.to_f32, 4.0.to_f32)
+  step: F32 = 1.0.to_f32
+  if ramp_frames != 0
+    step = 1.0.to_f32 / ramp_frames.to_f32
+  end
+  GainRamp.new(g, g, step, false)
+end
+
+@[nogc]
+def gain_ramp_set_gain(ramp: Ptr[GainRamp], gain: F32) -> Void
+  ramp.target_gain = clamp_f32(gain, 0.0.to_f32, 4.0.to_f32)
+end
+
+@[nogc]
+def gain_ramp_set_muted(ramp: Ptr[GainRamp], muted: Bool) -> Void
+  ramp.muted = muted
+end
+
+@[nogc]
+def gain_ramp_effective_target(ramp: Ptr[GainRamp]) -> F32
+  if ramp.muted
+    return 0.0.to_f32
+  end
+  ramp.target_gain
+end
+
+@[nogc]
+def gain_ramp_process_in_place(ramp: Ptr[GainRamp], samples: Ptr[F32], sample_count: Usize, channels: U16) -> Void
+  if channels == 0
+    return
+  end
+  ch = channels.to_usize
+  frames = sample_count / ch
+  goal = gain_ramp_effective_target(ramp)
+
+  f: Usize = 0
+  while f < frames
+    diff = goal - ramp.current_gain
+    abs_diff = diff
+    if abs_diff < 0.0.to_f32
+      abs_diff = 0.0.to_f32 - abs_diff
+    end
+    if abs_diff <= ramp.step_per_frame
+      ramp.current_gain = goal
+    elsif diff > 0.0.to_f32
+      ramp.current_gain = ramp.current_gain + ramp.step_per_frame
+    else
+      ramp.current_gain = ramp.current_gain - ramp.step_per_frame
+    end
+
+    g = ramp.current_gain
+    c: Usize = 0
+    while c < ch
+      idx = f * ch + c
+      samples[idx] = soft_clip(samples[idx] * g)
+      c += 1
+    end
+    f += 1
+  end
+end
+
+struct PcmRingBuffer
+  format: AudioFormat
+  capacity_frames: Usize
+  mask: Usize
+  data: Ptr[U8]?
+  data_len: Usize
+  read_pos: Usize
+  write_pos: Usize
+  underruns: U64
+  overruns: U64
+end
+
+@[nogc]
+def ringbuf_empty() -> PcmRingBuffer
+  PcmRingBuffer.new(audio_format_default(), 0, 0, nil, 0, 0, 0, 0, 0)
+end
+
+@[nogc]
+def ringbuf_init(out_rb: Ptr[PcmRingBuffer], fmt: AudioFormat, min_frames: Usize) -> Bool
+  bpf = audio_format_bytes_per_frame(fmt)
+  if bpf == 0 or fmt.channels == 0 or fmt.sample_rate == 0
+    return false
+  end
+  target = min_frames
+  if target < 64
+    target = 64
+  end
+  cap = ceil_pow2_usize(target)
+  if cap == 0
+    return false
+  end
+  total_bytes = cap * bpf
+  buf = mem_calloc(total_bytes, 1)
+  if buf == nil
+    return false
+  end
+  out_rb.format = fmt
+  out_rb.capacity_frames = cap
+  out_rb.mask = cap - 1
+  out_rb.data = buf
+  out_rb.data_len = total_bytes
+  (&out_rb.read_pos).atomic_store(0, ord_release)
+  (&out_rb.write_pos).atomic_store(0, ord_release)
+  (&out_rb.underruns).atomic_store(0, ord_release)
+  (&out_rb.overruns).atomic_store(0, ord_release)
+  true
+end
+
+@[nogc]
+def ringbuf_deinit(rb: Ptr[PcmRingBuffer]) -> Void
+  if rb.data != nil
+    mem_free(rb.data)
+    rb.data = nil
+  end
+  rb.data_len = 0
+  rb.capacity_frames = 0
+  rb.mask = 0
+end
+
+@[nogc]
+def ringbuf_capacity_frames(rb: Ptr[PcmRingBuffer]) -> Usize
+  rb.capacity_frames
+end
+
+@[nogc]
+def ringbuf_available_read(rb: Ptr[PcmRingBuffer]) -> Usize
+  w = (&rb.write_pos).atomic_load(ord_acquire)
+  r = (&rb.read_pos).atomic_load(ord_monotonic)
+  w - r
+end
+
+@[nogc]
+def ringbuf_available_write(rb: Ptr[PcmRingBuffer]) -> Usize
+  used = ringbuf_available_read(rb)
+  if used >= rb.capacity_frames
+    return 0
+  end
+  rb.capacity_frames - used
+end
+
+@[nogc]
+def ringbuf_reset(rb: Ptr[PcmRingBuffer]) -> Void
+  (&rb.read_pos).atomic_store(0, ord_release)
+  (&rb.write_pos).atomic_store(0, ord_release)
+end
+
+@[nogc]
+def ringbuf_underrun_count(rb: Ptr[PcmRingBuffer]) -> U64
+  (&rb.underruns).atomic_load(ord_monotonic)
+end
+
+@[nogc]
+def ringbuf_overrun_count(rb: Ptr[PcmRingBuffer]) -> U64
+  (&rb.overruns).atomic_load(ord_monotonic)
+end
+
+@[nogc]
+def ringbuf_write_frames(rb: Ptr[PcmRingBuffer], src: Ptr[U8], src_len: Usize) -> Usize
+  bpf = audio_format_bytes_per_frame(rb.format)
+  if bpf == 0 or rb.capacity_frames == 0
+    return 0
+  end
+  data_opt = rb.data
+  if data_opt == nil
+    return 0
+  end
+  data: Ptr[U8] = data_opt
+
+  req_frames = src_len / bpf
+  if req_frames == 0
+    return 0
+  end
+
+  w = (&rb.write_pos).atomic_load(ord_monotonic)
+  r = (&rb.read_pos).atomic_load(ord_acquire)
+  used = w - r
+  avail: Usize = 0
+  if used < rb.capacity_frames
+    avail = rb.capacity_frames - used
+  end
+  to_write = req_frames
+  if avail < to_write
+    to_write = avail
+  end
+  if to_write < req_frames
+    _ = (&rb.overruns).atomic_add(1, ord_monotonic)
+  end
+  if to_write == 0
+    return 0
+  end
+
+  start_idx = w & rb.mask
+  first = rb.capacity_frames - start_idx
+  if to_write < first
+    first = to_write
+  end
+  first_bytes = first * bpf
+  mem_copy(&data[start_idx * bpf], src, first_bytes)
+
+  second = to_write - first
+  if second > 0
+    second_bytes = second * bpf
+    mem_copy(data, &src[first_bytes], second_bytes)
+  end
+
+  (&rb.write_pos).atomic_store(w + to_write, ord_release)
+  to_write
+end
+
+@[nogc]
+def ringbuf_read_frames(rb: Ptr[PcmRingBuffer], dst: Ptr[U8], dst_len: Usize) -> Usize
+  bpf = audio_format_bytes_per_frame(rb.format)
+  if bpf == 0 or rb.capacity_frames == 0
+    return 0
+  end
+  data_opt = rb.data
+  if data_opt == nil
+    return 0
+  end
+  data: Ptr[U8] = data_opt
+
+  req_frames = dst_len / bpf
+  if req_frames == 0
+    return 0
+  end
+
+  r = (&rb.read_pos).atomic_load(ord_monotonic)
+  w = (&rb.write_pos).atomic_load(ord_acquire)
+  avail = w - r
+  to_read = req_frames
+  if avail < to_read
+    to_read = avail
+  end
+  if to_read < req_frames
+    _ = (&rb.underruns).atomic_add(1, ord_monotonic)
+  end
+  if to_read == 0
+    return 0
+  end
+
+  start_idx = r & rb.mask
+  first = rb.capacity_frames - start_idx
+  if to_read < first
+    first = to_read
+  end
+  first_bytes = first * bpf
+  mem_copy(dst, &data[start_idx * bpf], first_bytes)
+
+  second = to_read - first
+  if second > 0
+    second_bytes = second * bpf
+    mem_copy(&dst[first_bytes], data, second_bytes)
+  end
+
+  (&rb.read_pos).atomic_store(r + to_read, ord_release)
+  to_read
+end
+
+@[nogc]
+def ringbuf_write_f32(rb: Ptr[PcmRingBuffer], samples: Ptr[F32], sample_count: Usize) -> Usize
+  ch = rb.format.channels.to_usize
+  if ch == 0
+    return 0
+  end
+  if rb.format.sample_format == SampleFormat.f32_le
+    frames = sample_count / ch
+    return ringbuf_write_frames(rb, bitcast[Ptr[U8]](samples), frames * ch * 4)
+  end
+
+  scratch = StaticArray[U8, 1024].zero()
+  bpf = audio_format_bytes_per_frame(rb.format)
+  if bpf == 0
+    return 0
+  end
+  chunk_frames = 1024 / bpf
+  if chunk_frames < 1
+    chunk_frames = 1
+  end
+  total_frames = sample_count / ch
+  written_total: Usize = 0
+
+  while written_total < total_frames
+    n = total_frames - written_total
+    if chunk_frames < n
+      n = chunk_frames
+    end
+    s_off = written_total * ch
+    byte_len = n * bpf
+    _ = convert_from_f32(&samples[s_off], n * ch, &scratch[0], byte_len, rb.format.sample_format)
+    w = ringbuf_write_frames(rb, &scratch[0], byte_len)
+    written_total += w
+    if w < n
+      break
+    end
+  end
+  written_total
+end
+
+@[nogc]
+def ringbuf_read_f32(rb: Ptr[PcmRingBuffer], out_samples: Ptr[F32], sample_count: Usize) -> Usize
+  ch = rb.format.channels.to_usize
+  if ch == 0
+    return 0
+  end
+  if rb.format.sample_format == SampleFormat.f32_le
+    frames = sample_count / ch
+    return ringbuf_read_frames(rb, bitcast[Ptr[U8]](out_samples), frames * ch * 4)
+  end
+
+  scratch = StaticArray[U8, 1024].zero()
+  bpf = audio_format_bytes_per_frame(rb.format)
+  if bpf == 0
+    return 0
+  end
+  chunk_frames = 1024 / bpf
+  if chunk_frames < 1
+    chunk_frames = 1
+  end
+  total_frames = sample_count / ch
+  read_total: Usize = 0
+
+  while read_total < total_frames
+    n = total_frames - read_total
+    if chunk_frames < n
+      n = chunk_frames
+    end
+    byte_len = n * bpf
+    r = ringbuf_read_frames(rb, &scratch[0], byte_len)
+    if r == 0
+      break
+    end
+    d_off = read_total * ch
+    _ = convert_to_f32(&scratch[0], r * bpf, rb.format.sample_format, &out_samples[d_off], r * ch)
+    read_total += r
+    if r < n
+      break
+    end
+  end
+  read_total
+end

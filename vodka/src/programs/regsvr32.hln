@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 regsvr32.exe.
+# Parses /s (silent), /u (unregister), /n (no DllRegisterServer),
+# /i[:cmdline] (DllInstall), and <dll>, invoking the DLL's COM registration
+# entry points and reporting HRESULT status.
+
+import "win_rt"
+
+extern "win64" def k32_free_library(mod: Usize) -> I32 = "FreeLibrary"
+
+@[nogc]
+def write_hex8(h: Usize, val: U32) -> Void
+  buf = StaticArray[U8, 10].zero()
+  buf[0] = 48
+  buf[1] = 120
+  i: Usize = 0
+  while i < 8
+    shift = ((7 - i) * 4).to_u32
+    d = ((val >> shift) & 0xF).to_u8
+    if d < 10
+      buf[2 + i] = 48 + d
+    else
+      buf[2 + i] = 55 + d
+    end
+    i += 1
+  end
+  write_handle_raw(h, &buf[0], 10)
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  stdout = k32_get_std_handle(c_std_output_handle())
+  it = arg_iter_init()
+
+  silent = false
+  unregister = false
+  no_register = false
+  call_install = false
+  has_install_cmd = false
+  install_cmd = bv_cstr("")
+  has_dll = false
+  dll_name = bv_cstr("")
+
+  while true
+    tok_opt = arg_iter_next(&it)
+    if tok_opt == nil
+      break
+    end
+    tok = tok_opt
+    if eql_icase_cstr(tok, "/s") or eql_icase_cstr(tok, "-s")
+      silent = true
+    elsif eql_icase_cstr(tok, "/u") or eql_icase_cstr(tok, "-u")
+      unregister = true
+    elsif eql_icase_cstr(tok, "/n") or eql_icase_cstr(tok, "-n")
+      no_register = true
+    elsif eql_icase_cstr(tok, "/i") or eql_icase_cstr(tok, "-i")
+      call_install = true
+    elsif starts_with_icase_cstr(tok, "/i:") or starts_with_icase_cstr(tok, "-i:")
+      call_install = true
+      has_install_cmd = true
+      install_cmd = bv_sub(tok, 3, tok.len)
+    elsif eql_icase_cstr(tok, "/?") or eql_icase_cstr(tok, "-h")
+      print_cstr("Usage: regsvr32 [/u] [/s] [/n] [/i[:cmdline]] <dllname>\r\n")
+      k32_exit_process(0)
+      return
+    elsif not has_dll
+      has_dll = true
+      dll_name = tok
+    end
+  end
+
+  if not has_dll
+    if not silent
+      print_cstr("Usage: regsvr32 [/u] [/s] [/n] [/i[:cmdline]] <dllname>\r\n")
+    end
+    k32_exit_process(1)
+    return
+  end
+
+  zdll = StaticArray[U8, 260].zero()
+  hmod = k32_load_library_a(copy_z(&zdll[0], 260, dll_name))
+  if hmod == 0
+    if not silent
+      print_cstr("RegSvr32: The module \"")
+      print_bv(dll_name)
+      print_cstr("\" failed to load.\r\n")
+    end
+    k32_exit_process(3)
+    return
+  end
+
+  if not no_register
+    entry_name: Ptr[U8] = "DllRegisterServer"
+    if unregister
+      entry_name = "DllUnregisterServer"
+    end
+    pfn = k32_get_proc_address(hmod, entry_name)
+    if pfn == nil
+      if not silent
+        print_cstr("RegSvr32: Entry point ")
+        print_cstr(entry_name)
+        print_cstr(" was not found in ")
+        print_bv(dll_name)
+        print_cstr(".\r\n")
+      end
+      _ = k32_free_library(hmod)
+      k32_exit_process(4)
+      return
+    end
+    reg_fn = bitcast[@[nogc] @[callconv("win64")] Fn() -> I32](pfn)
+    hr = reg_fn()
+    if hr < 0
+      if not silent
+        print_cstr("RegSvr32: ")
+        print_cstr(entry_name)
+        print_cstr(" failed with HRESULT ")
+        write_hex8(stdout, bitcast[U32](hr))
+        print_cstr(".\r\n")
+      end
+      _ = k32_free_library(hmod)
+      k32_exit_process(5)
+      return
+    end
+    if not silent
+      print_cstr("RegSvr32: ")
+      print_cstr(entry_name)
+      print_cstr(" in ")
+      print_bv(dll_name)
+      print_cstr(" succeeded.\r\n")
+    end
+  end
+
+  if call_install
+    pfn = k32_get_proc_address(hmod, "DllInstall")
+    if pfn == nil
+      if not silent
+        print_cstr("RegSvr32: DllInstall was not found.\r\n")
+      end
+      _ = k32_free_library(hmod)
+      k32_exit_process(4)
+      return
+    end
+    inst_fn = bitcast[@[nogc] @[callconv("win64")] Fn(I32, Ptr[U16]?) -> I32](pfn)
+    wcmd = StaticArray[U16, 256].zero()
+    wptr: Ptr[U16]? = nil
+    if has_install_cmd
+      n = install_cmd.len
+      if n > 255
+        n = 255
+      end
+      i: Usize = 0
+      while i < n
+        wcmd[i] = install_cmd.ptr[i].to_u16
+        i += 1
+      end
+      wcmd[n] = 0
+      wptr = &wcmd[0]
+    end
+    inst_flag: I32 = 1
+    if unregister
+      inst_flag = 0
+    end
+    hr = inst_fn(inst_flag, wptr)
+    if hr < 0
+      if not silent
+        print_cstr("RegSvr32: DllInstall failed with HRESULT ")
+        write_hex8(stdout, bitcast[U32](hr))
+        print_cstr(".\r\n")
+      end
+      _ = k32_free_library(hmod)
+      k32_exit_process(5)
+      return
+    end
+    if not silent
+      print_cstr("RegSvr32: DllInstall in ")
+      print_bv(dll_name)
+      print_cstr(" succeeded.\r\n")
+    end
+  end
+
+  _ = k32_free_library(hmod)
+  k32_exit_process(0)
+end

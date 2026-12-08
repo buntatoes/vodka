@@ -1,0 +1,646 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Standalone H Wayland binary wire protocol codec and AF_UNIX socket transport.
+# Encodes and decodes native Wayland wire messages (32-bit little-endian words,
+# 24.8 wl_fixed_t, 4-byte padded strings/arrays, and SCM_RIGHTS fd passing).
+
+import "wire_core"
+
+const wl_display_id: U32 = 1
+
+const wl_af_unix: I32 = 1
+const wl_sock_stream: I32 = 1
+const wl_sock_cloexec: I32 = 0x80000
+const wl_msg_nosignal: I32 = 0x4000
+const wl_msg_dontwait: I32 = 0x40
+const wl_sol_socket: I32 = 1
+const wl_scm_rights: I32 = 1
+
+const wl_ok: I32 = 0
+const wl_err_no_xdg_runtime_dir: I32 = -1
+const wl_err_path_too_long: I32 = -2
+const wl_err_socket_failed: I32 = -3
+const wl_err_connect_failed: I32 = -4
+const wl_err_send_failed: I32 = -5
+const wl_err_recv_failed: I32 = -6
+const wl_err_protocol: I32 = -7
+const wl_err_oom: I32 = -8
+
+extern "C" def wl_c_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def wl_c_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def wl_c_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def wl_c_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def wl_c_memmove(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memmove"
+extern "C" def wl_c_memset(dst: Ptr[U8], c: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def wl_c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def wl_c_socket(domain: I32, sock_type: I32, protocol: I32) -> I32 = "socket"
+extern "C" def wl_c_connect(sockfd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "connect"
+extern "C" def wl_c_sendmsg(sockfd: I32, msg: Ptr[MsgHdr], flags: I32) -> Isize = "sendmsg"
+extern "C" def wl_c_recvmsg(sockfd: I32, msg: Ptr[MsgHdr], flags: I32) -> Isize = "recvmsg"
+extern "C" def wl_c_close(fd: I32) -> I32 = "close"
+
+@[repr(C)]
+struct WlHeader
+  object_id: U32
+  size_and_opcode: U32
+end
+
+static_assert(sizeof[WlHeader]() == 8, "Wayland wire WlHeader must be 8 bytes")
+
+@[repr(C)]
+struct SockAddrUn
+  sun_family: U16
+  sun_path: StaticArray[U8, 108]
+end
+
+@[repr(C)]
+struct IoVec
+  iov_base: Ptr[U8]?
+  iov_len: Usize
+end
+
+@[repr(C)]
+struct MsgHdr
+  msg_name: Ptr[U8]?
+  msg_namelen: U32
+  msg_iov: Ptr[IoVec]?
+  msg_iovlen: Usize
+  msg_control: Ptr[U8]?
+  msg_controllen: Usize
+  msg_flags: I32
+end
+
+@[repr(C)]
+struct CMsgHdr
+  cmsg_len: Usize
+  cmsg_level: I32
+  cmsg_type: I32
+end
+
+static_assert(sizeof[CMsgHdr]() == 16, "Linux x86_64 CMsgHdr must be 16 bytes")
+
+struct WlBytesSpan
+  ok: Bool
+  ptr: Ptr[U8]?
+  len: Usize
+end
+
+@[nogc]
+def wl_mem_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]?
+  wl_c_calloc(nmemb, size)
+end
+
+@[nogc]
+def wl_mem_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]?
+  wl_c_realloc(ptr, size)
+end
+
+@[nogc]
+def wl_mem_free(ptr: Ptr[U8]?) -> Void
+  if ptr != nil
+    wl_c_free(ptr)
+  end
+end
+
+@[nogc]
+def wl_mem_copy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  if n > 0
+    _ = wl_c_memcpy(dst, src, n)
+  end
+end
+
+@[nogc]
+def wl_mem_move(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  if n > 0
+    _ = wl_c_memmove(dst, src, n)
+  end
+end
+
+@[nogc]
+def wl_mem_zero(dst: Ptr[U8], n: Usize) -> Void
+  if n > 0
+    _ = wl_c_memset(dst, 0, n)
+  end
+end
+
+@[nogc]
+def wl_cstr_len(p: Ptr[U8]) -> Usize
+  n: Usize = 0
+  while p[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+def wl_bytes_eq(a: Ptr[U8]?, a_len: Usize, b: Ptr[U8]?, b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a == nil or b == nil
+    return false
+  end
+  pa: Ptr[U8] = a
+  pb: Ptr[U8] = b
+  i: Usize = 0
+  while i < a_len
+    if pa[i] != pb[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def wl_bytes_eq_str(a: Ptr[U8]?, a_len: Usize, s: String) -> Bool
+  if a_len != s.len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a == nil
+    return false
+  end
+  pa: Ptr[U8] = a
+  i: Usize = 0
+  while i < a_len
+    if pa[i] != s[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def wl_header_init(object_id: U32, op: U16, msg_size: U16) -> WlHeader
+  WlHeader.new(object_id, wl_header_pack_size_op(op, msg_size))
+end
+
+@[nogc]
+def wl_header_get_opcode(hdr: WlHeader) -> U16
+  wl_header_opcode(hdr.size_and_opcode)
+end
+
+@[nogc]
+def wl_header_get_size(hdr: WlHeader) -> U16
+  wl_header_size(hdr.size_and_opcode)
+end
+
+@[nogc]
+def wl_read_u32_le(buf: Ptr[U8], off: Usize) -> U32
+  b0: U32 = buf[off].to_u32
+  b1: U32 = buf[off + 1].to_u32
+  b2: U32 = buf[off + 2].to_u32
+  b3: U32 = buf[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def wl_header_read(buf: Ptr[U8], off: Usize) -> WlHeader
+  oid = wl_read_u32_le(buf, off)
+  sz_op = wl_read_u32_le(buf, off + 4)
+  WlHeader.new(oid, sz_op)
+end
+
+struct MessageBuilder
+  buf: Ptr[U8]?
+  len: Usize
+  cap: Usize
+  fds: Ptr[I32]?
+  fds_len: Usize
+  fds_cap: Usize
+end
+
+@[nogc]
+def msg_builder_init() -> MessageBuilder
+  MessageBuilder.new(nil, 0, 0, nil, 0, 0)
+end
+
+@[nogc]
+def msg_builder_deinit(b: Ptr[MessageBuilder]) -> Void
+  wl_mem_free(b.buf)
+  b.buf = nil
+  b.len = 0
+  b.cap = 0
+  wl_mem_free(bitcast[Ptr[U8]?](b.fds))
+  b.fds = nil
+  b.fds_len = 0
+  b.fds_cap = 0
+end
+
+@[nogc]
+def msg_builder_reset(b: Ptr[MessageBuilder]) -> Void
+  b.len = 0
+  b.fds_len = 0
+end
+
+@[nogc]
+def msg_builder_reserve_bytes(b: Ptr[MessageBuilder], extra: Usize) -> Bool
+  needed = b.len + extra
+  if needed <= b.cap
+    return true
+  end
+  new_cap: Usize = 64
+  if b.cap > 0
+    new_cap = b.cap * 2
+  end
+  while new_cap < needed
+    new_cap = new_cap * 2
+  end
+  raw = wl_mem_realloc(b.buf, new_cap)
+  if raw == nil
+    return false
+  end
+  b.buf = raw
+  b.cap = new_cap
+  true
+end
+
+@[nogc]
+def msg_builder_put_u8(b: Ptr[MessageBuilder], val: U8) -> Bool
+  if !msg_builder_reserve_bytes(b, 1)
+    return false
+  end
+  buf_opt = b.buf
+  if buf_opt == nil
+    return false
+  end
+  p: Ptr[U8] = buf_opt
+  p[b.len] = val
+  b.len = b.len + 1
+  true
+end
+
+@[nogc]
+def msg_builder_put_bytes(b: Ptr[MessageBuilder], data: Ptr[U8]?, data_len: Usize) -> Bool
+  if data_len == 0
+    return true
+  end
+  if data == nil
+    return false
+  end
+  if !msg_builder_reserve_bytes(b, data_len)
+    return false
+  end
+  buf_opt = b.buf
+  if buf_opt == nil
+    return false
+  end
+  dst: Ptr[U8] = buf_opt
+  src: Ptr[U8] = data
+  wl_mem_copy(&dst[b.len], src, data_len)
+  b.len = b.len + data_len
+  true
+end
+
+@[nogc]
+def msg_builder_put_u32(b: Ptr[MessageBuilder], val: U32) -> Bool
+  if !msg_builder_reserve_bytes(b, 4)
+    return false
+  end
+  buf_opt = b.buf
+  if buf_opt == nil
+    return false
+  end
+  p: Ptr[U8] = buf_opt
+  p[b.len] = (val & 0xFF).to_u8
+  p[b.len + 1] = ((val >> 8) & 0xFF).to_u8
+  p[b.len + 2] = ((val >> 16) & 0xFF).to_u8
+  p[b.len + 3] = ((val >> 24) & 0xFF).to_u8
+  b.len = b.len + 4
+  true
+end
+
+@[nogc]
+def msg_builder_put_i32(b: Ptr[MessageBuilder], val: I32) -> Bool
+  msg_builder_put_u32(b, bitcast[U32](val))
+end
+
+@[nogc]
+def msg_builder_put_fixed(b: Ptr[MessageBuilder], val: I32) -> Bool
+  msg_builder_put_i32(b, val)
+end
+
+@[nogc]
+def msg_builder_begin(b: Ptr[MessageBuilder], object_id: U32, opcode: U16, out_start: Ptr[Usize]) -> Bool
+  out_start.* = b.len
+  hdr = wl_header_init(object_id, opcode, 8.to_u16)
+  if !msg_builder_put_u32(b, hdr.object_id)
+    return false
+  end
+  msg_builder_put_u32(b, hdr.size_and_opcode)
+end
+
+@[nogc]
+def msg_builder_put_string_bytes(b: Ptr[MessageBuilder], ptr: Ptr[U8]?, str_len: Usize) -> Bool
+  len_with_nul: Usize = str_len + 1
+  if !msg_builder_put_u32(b, len_with_nul.to_u32)
+    return false
+  end
+  if str_len > 0
+    if !msg_builder_put_bytes(b, ptr, str_len)
+      return false
+    end
+  end
+  if !msg_builder_put_u8(b, 0.to_u8)
+    return false
+  end
+  pad: Usize = wl_align4(len_with_nul) - len_with_nul
+  i: Usize = 0
+  while i < pad
+    if !msg_builder_put_u8(b, 0.to_u8)
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def msg_builder_put_string(b: Ptr[MessageBuilder], s: String) -> Bool
+  msg_builder_put_string_bytes(b, s.cstr, s.len)
+end
+
+@[nogc]
+def msg_builder_put_array(b: Ptr[MessageBuilder], ptr: Ptr[U8]?, arr_len: Usize) -> Bool
+  if !msg_builder_put_u32(b, arr_len.to_u32)
+    return false
+  end
+  if arr_len > 0
+    if !msg_builder_put_bytes(b, ptr, arr_len)
+      return false
+    end
+  end
+  pad: Usize = wl_align4(arr_len) - arr_len
+  i: Usize = 0
+  while i < pad
+    if !msg_builder_put_u8(b, 0.to_u8)
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def msg_builder_put_fd(b: Ptr[MessageBuilder], fd: I32) -> Bool
+  if b.fds_len >= b.fds_cap
+    new_cap: Usize = 8
+    if b.fds_cap > 0
+      new_cap = b.fds_cap * 2
+    end
+    raw = wl_mem_realloc(bitcast[Ptr[U8]?](b.fds), new_cap * sizeof[I32]())
+    if raw == nil
+      return false
+    end
+    b.fds = bitcast[Ptr[I32]?](raw)
+    b.fds_cap = new_cap
+  end
+  fds_opt = b.fds
+  if fds_opt == nil
+    return false
+  end
+  fds_p: Ptr[I32] = fds_opt
+  fds_p[b.fds_len] = fd
+  b.fds_len = b.fds_len + 1
+  true
+end
+
+@[nogc]
+def msg_builder_finish(b: Ptr[MessageBuilder], start: Usize) -> Bool
+  if b.len == 0 or start > b.len
+    return false
+  end
+  buf_opt = b.buf
+  if buf_opt == nil
+    return false
+  end
+  p: Ptr[U8] = buf_opt
+  total = b.len - start
+  wl_finish_header_bytes(p, start, total)
+end
+
+struct MessageReader
+  payload: Ptr[U8]?
+  len: Usize
+  pos: Usize
+end
+
+@[nogc]
+def msg_reader_init(payload: Ptr[U8]?, len: Usize) -> MessageReader
+  MessageReader.new(payload, len, 0)
+end
+
+@[nogc]
+def msg_reader_read_u32(r: Ptr[MessageReader], out: Ptr[U32]) -> Bool
+  res = wl_read_u32(r.payload, r.len, r.pos)
+  if !res.ok
+    return false
+  end
+  r.pos = res.next_pos
+  out.* = res.val
+  true
+end
+
+@[nogc]
+def msg_reader_read_i32(r: Ptr[MessageReader], out: Ptr[I32]) -> Bool
+  u: U32 = 0
+  if !msg_reader_read_u32(r, &u)
+    return false
+  end
+  out.* = bitcast[I32](u)
+  true
+end
+
+@[nogc]
+def msg_reader_read_fixed(r: Ptr[MessageReader], out: Ptr[I32]) -> Bool
+  msg_reader_read_i32(r, out)
+end
+
+@[nogc]
+def msg_reader_read_string(r: Ptr[MessageReader]) -> WlBytesSpan
+  res = wl_read_string_bounds(r.payload, r.len, r.pos)
+  if !res.ok
+    return WlBytesSpan.new(false, nil, 0)
+  end
+  r.pos = res.next_pos
+  if res.len == 0
+    return WlBytesSpan.new(true, nil, 0)
+  end
+  p_opt = r.payload
+  if p_opt == nil
+    return WlBytesSpan.new(false, nil, 0)
+  end
+  p: Ptr[U8] = p_opt
+  WlBytesSpan.new(true, &p[res.start], res.len)
+end
+
+@[nogc]
+def msg_reader_read_array(r: Ptr[MessageReader]) -> WlBytesSpan
+  res = wl_read_array_bounds(r.payload, r.len, r.pos)
+  if !res.ok
+    return WlBytesSpan.new(false, nil, 0)
+  end
+  r.pos = res.next_pos
+  if res.len == 0
+    return WlBytesSpan.new(true, nil, 0)
+  end
+  p_opt = r.payload
+  if p_opt == nil
+    return WlBytesSpan.new(false, nil, 0)
+  end
+  p: Ptr[U8] = p_opt
+  WlBytesSpan.new(true, &p[res.start], res.len)
+end
+
+struct WlConnection
+  fd: I32
+end
+
+@[nogc]
+def wl_resolve_socket_path(out_buf: Ptr[U8], cap: Usize) -> I32
+  disp_opt = wl_c_getenv("WAYLAND_DISPLAY")
+  disp_ptr: Ptr[U8] = "wayland-0"
+  if disp_opt != nil
+    disp_ptr = disp_opt
+  end
+  disp_len = wl_cstr_len(disp_ptr)
+  if disp_len > 0 and disp_ptr[0] == '/'
+    if disp_len + 1 > cap
+      return wl_err_path_too_long
+    end
+    wl_mem_copy(out_buf, disp_ptr, disp_len)
+    out_buf[disp_len] = 0
+    return disp_len.to_i32
+  end
+
+  rt_opt = wl_c_getenv("XDG_RUNTIME_DIR")
+  if rt_opt == nil
+    return wl_err_no_xdg_runtime_dir
+  end
+  rt_ptr: Ptr[U8] = rt_opt
+  rt_len = wl_cstr_len(rt_ptr)
+  total = rt_len + 1 + disp_len
+  if total + 1 > cap
+    return wl_err_path_too_long
+  end
+  wl_mem_copy(out_buf, rt_ptr, rt_len)
+  out_buf[rt_len] = '/'
+  wl_mem_copy(&out_buf[rt_len + 1], disp_ptr, disp_len)
+  out_buf[total] = 0
+  total.to_i32
+end
+
+@[nogc]
+def wl_conn_connect_path(path: Ptr[U8], path_len: Usize, out_conn: Ptr[WlConnection]) -> I32
+  if path_len >= 108
+    return wl_err_path_too_long
+  end
+  fd = wl_c_socket(wl_af_unix, wl_sock_stream | wl_sock_cloexec, 0)
+  if fd < 0
+    return wl_err_socket_failed
+  end
+  addr = SockAddrUn.zero()
+  addr.sun_family = wl_af_unix.to_u16
+  if path_len > 0
+    wl_mem_copy(&addr.sun_path[0], path, path_len)
+  end
+  addr_len: U32 = (offsetof[SockAddrUn, sun_path]() + path_len + 1).to_u32
+  if wl_c_connect(fd, &addr, addr_len) != 0
+    _ = wl_c_close(fd)
+    return wl_err_connect_failed
+  end
+  out_conn.* = WlConnection.new(fd)
+  wl_ok
+end
+
+@[nogc]
+def wl_conn_connect_default(out_conn: Ptr[WlConnection]) -> I32
+  path_buf = StaticArray[U8, 256].zero()
+  plen = wl_resolve_socket_path(&path_buf[0], 256)
+  if plen < 0
+    return plen
+  end
+  wl_conn_connect_path(&path_buf[0], plen.to_usize, out_conn)
+end
+
+@[nogc]
+def wl_conn_deinit(conn: Ptr[WlConnection]) -> Void
+  if conn.fd >= 0
+    _ = wl_c_close(conn.fd)
+    conn.fd = -1
+  end
+end
+
+@[nogc]
+def wl_conn_send(conn: Ptr[WlConnection], data: Ptr[U8]?, data_len: Usize, fds: Ptr[I32]?, fds_len: Usize) -> Bool
+  iov = IoVec.new(data, data_len)
+  ctrl_words = StaticArray[U64, 32].zero()
+  ctrl_bytes = bitcast[Ptr[U8]](&ctrl_words[0])
+
+  msg = MsgHdr.zero()
+  msg.msg_iov = &iov
+  msg.msg_iovlen = 1
+
+  if fds_len > 0
+    if fds == nil
+      return false
+    end
+    fds_bytes = fds_len * sizeof[I32]()
+    hdr_size = sizeof[CMsgHdr]()
+    if hdr_size + fds_bytes > 256
+      return false
+    end
+    cmsg = bitcast[Ptr[CMsgHdr]](ctrl_bytes)
+    cmsg.* = CMsgHdr.new(hdr_size + fds_bytes, wl_sol_socket, wl_scm_rights)
+    wl_mem_copy(&ctrl_bytes[hdr_size], bitcast[Ptr[U8]](fds), fds_bytes)
+    msg.msg_control = ctrl_bytes
+    align_sz = sizeof[Usize]()
+    msg.msg_controllen = (hdr_size + fds_bytes + align_sz - 1) & (0.to_usize - align_sz)
+  end
+
+  n = wl_c_sendmsg(conn.fd, &msg, wl_msg_nosignal)
+  n >= 0 and n.to_usize == data_len
+end
+
+@[nogc]
+def wl_conn_recv(conn: Ptr[WlConnection], out_buf: Ptr[U8], out_cap: Usize, nonblocking: Bool) -> Isize
+  iov = IoVec.new(out_buf, out_cap)
+  msg = MsgHdr.zero()
+  msg.msg_iov = &iov
+  msg.msg_iovlen = 1
+  flags: I32 = 0
+  if nonblocking
+    flags = wl_msg_dontwait
+  end
+  wl_c_recvmsg(conn.fd, &msg, flags)
+end
+
+@[nogc]
+def wl_err_name(code: I32) -> String
+  if code == wl_err_no_xdg_runtime_dir
+    return "NoXdgRuntimeDir"
+  elsif code == wl_err_path_too_long
+    return "PathTooLong"
+  elsif code == wl_err_socket_failed
+    return "SocketFailed"
+  elsif code == wl_err_connect_failed
+    return "ConnectFailed"
+  elsif code == wl_err_send_failed
+    return "SendFailed"
+  elsif code == wl_err_recv_failed
+    return "RecvFailed"
+  elsif code == wl_err_protocol
+    return "WaylandProtocolError"
+  elsif code == wl_err_oom
+    return "OutOfMemory"
+  end
+  "UnknownError"
+end

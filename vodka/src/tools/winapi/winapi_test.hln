@@ -1,0 +1,367 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and integration tests for vodka-winapi (types, parser, checker, testgen, cli).
+
+import "std/str" as str
+import "std/test" as t
+import "types" as types
+import "parser" as parser
+import "checker" as checker
+import "testgen" as testgen
+import "cli" as cli
+
+def test_builtin_type_registry() -> Void
+  table = types.builtin_types()
+  t.assert(table.len >= 75, "builtin type registry covers 75+ entries")
+
+  dword = types.resolve_type("DWORD")
+  t.assert(dword.kind == TypeKind.uint_t, "DWORD kind")
+  t.assert_eq(dword.size_for(TargetAbi.x86_win32), 4.to_u32, "DWORD size32")
+  t.assert_eq(dword.size_for(TargetAbi.x86_64_win64), 4.to_u32, "DWORD size64")
+  t.assert(dword.spec_arg_type == SpecArgType.spec_long, "DWORD spec arg")
+
+  hwnd = types.resolve_type("HWND")
+  t.assert(hwnd.kind == TypeKind.handle_t, "HWND kind")
+  t.assert_eq(hwnd.size_for(TargetAbi.x86_win32), 4.to_u32, "HWND size32")
+  t.assert_eq(hwnd.size_for(TargetAbi.x86_64_win64), 8.to_u32, "HWND size64")
+  t.assert_eq(hwnd.size_for(TargetAbi.aarch64_win64), 8.to_u32, "HWND arm64 size")
+  t.assert(hwnd.is_pointer_sized(), "HWND pointer sized")
+
+  hr = types.resolve_type("HRESULT")
+  t.assert(hr.kind == TypeKind.hresult_t, "HRESULT kind")
+  t.assert_eq(hr.size_for(TargetAbi.x86_64_win64), 4.to_u32, "HRESULT size64")
+
+  nts = types.resolve_type("NTSTATUS")
+  t.assert(nts.kind == TypeKind.ntstatus_t, "NTSTATUS kind")
+end
+
+def test_resolve_type_pointers_and_strings() -> Void
+  zig_str_a = types.resolve_type("?[*:0]const u8")
+  t.assert(zig_str_a.kind == TypeKind.str_a, "zig str_a kind")
+  t.assert(zig_str_a.spec_arg_type == SpecArgType.spec_str, "zig str_a spec")
+
+  zig_str_w = types.resolve_type("?[*:0]const WCHAR")
+  t.assert(zig_str_w.kind == TypeKind.str_w, "zig str_w kind")
+  t.assert(zig_str_w.spec_arg_type == SpecArgType.spec_wstr, "zig str_w spec")
+
+  zig_ptr = types.resolve_type("?*anyopaque")
+  t.assert(zig_ptr.kind == TypeKind.ptr_t, "zig ptr kind")
+  t.assert(zig_ptr.spec_arg_type == SpecArgType.spec_ptr, "zig ptr spec")
+
+  c_str_a = types.resolve_type("const char *")
+  t.assert(c_str_a.kind == TypeKind.str_a, "c str_a kind")
+
+  c_str_w = types.resolve_type("const WCHAR *")
+  t.assert(c_str_w.kind == TypeKind.str_w, "c str_w kind")
+
+  c_pp = types.resolve_type("void **")
+  t.assert(c_pp.kind == TypeKind.ptr_t, "c void** kind")
+end
+
+def test_struct_layout_size_align() -> Void
+  msg_fields = Array[FieldDef].new()
+  msg_fields.push(FieldDef.new("hwnd", "HWND", 1))
+  msg_fields.push(FieldDef.new("message", "UINT", 1))
+  msg_fields.push(FieldDef.new("wParam", "WPARAM", 1))
+  msg_fields.push(FieldDef.new("lParam", "LPARAM", 1))
+  msg_fields.push(FieldDef.new("time", "DWORD", 1))
+  msg_fields.push(FieldDef.new("pt", "POINT", 1))
+
+  lay32 = types.struct_layout_size_align(msg_fields, TargetAbi.x86_win32, 0)
+  t.assert_eq(lay32.total_size, 28.to_u32, "MSG size32")
+  t.assert_eq(lay32.fields[2].offset, 8.to_u32, "MSG wParam off32")
+  t.assert_eq(lay32.fields[5].offset, 20.to_u32, "MSG pt off32")
+
+  lay64 = types.struct_layout_size_align(msg_fields, TargetAbi.x86_64_win64, 0)
+  t.assert_eq(lay64.total_size, 48.to_u32, "MSG size64")
+  t.assert_eq(lay64.fields[2].offset, 16.to_u32, "MSG wParam off64")
+  t.assert_eq(lay64.fields[5].offset, 36.to_u32, "MSG pt off64")
+
+  packed_fields = Array[FieldDef].new()
+  packed_fields.push(FieldDef.new("tag", "BYTE", 1))
+  packed_fields.push(FieldDef.new("value", "DWORD", 1))
+  packed_fields.push(FieldDef.new("ptr", "PVOID", 1))
+
+  pack1 = types.struct_layout_size_align(packed_fields, TargetAbi.x86_64_win64, 1)
+  t.assert_eq(pack1.total_size, 13.to_u32, "pack1 size")
+  t.assert_eq(pack1.fields[1].offset, 1.to_u32, "pack1 value off")
+  t.assert_eq(pack1.fields[2].offset, 5.to_u32, "pack1 ptr off")
+end
+
+def test_parse_zig_exports() -> Void
+  sample = "/// Returns the last thread error code.\n"
+  sample = sample + "/// Thread-safe via TEB.\n"
+  sample = sample + "pub export fn GetLastError() callconv(win_cc) DWORD {\n"
+  sample = sample + "    return 0;\n"
+  sample = sample + "}\n\n"
+  sample = sample + "/// Converts UTF-8 to UTF-16.\n"
+  sample = sample + "pub export fn MultiByteToWideChar(\n"
+  sample = sample + "    cp: u32,\n"
+  sample = sample + "    flags: u32,\n"
+  sample = sample + "    src: ?[*:0]const u8,\n"
+  sample = sample + "    dst: ?[*:0]const WCHAR,\n"
+  sample = sample + ") callconv(win_cc) i32 {\n"
+  sample = sample + "    return 0;\n"
+  sample = sample + "}\n"
+
+  list = parser.parse_zig_exports(sample, "kernel32.zig")
+  t.assert_eq(list.len, 2.to_usize, "zig export count")
+  t.assert_eq_str(list[0].name, "GetLastError", "first export name")
+  t.assert(list[0].calling_conv == CallingConv.winapi, "first export cc")
+  t.assert_eq_str(list[0].return_type, "DWORD", "first export ret")
+  t.assert_eq_str(list[0].doc_comment, "Returns the last thread error code. Thread-safe via TEB.", "first export doc")
+
+  t.assert_eq_str(list[1].name, "MultiByteToWideChar", "second export name")
+  t.assert_eq(list[1].params.len, 4.to_usize, "second export param count")
+  t.assert(list[1].params[2].type_info.spec_arg_type == SpecArgType.spec_str, "param 2 str")
+  t.assert(list[1].params[3].type_info.spec_arg_type == SpecArgType.spec_wstr, "param 3 wstr")
+end
+
+def test_parse_c_declarations() -> Void
+  sample = "/// Opens a registry key.\n"
+  sample = sample + "WINADVAPI LSTATUS WINAPI RegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD ulOptions, REGSAM samDesired, PHKEY phkResult);\n"
+  sample = sample + "NTSYSAPI NTSTATUS NTAPI NtClose(HANDLE Handle);\n"
+
+  list = parser.parse_c_declarations(sample, "winreg.h")
+  t.assert_eq(list.len, 2.to_usize, "c decl count")
+  t.assert_eq_str(list[0].name, "RegOpenKeyExW", "c decl 0 name")
+  t.assert_eq(list[0].params.len, 5.to_usize, "c decl 0 params")
+  t.assert_eq_str(list[0].return_type, "LSTATUS", "c decl 0 ret")
+  t.assert_eq_str(list[0].doc_comment, "Opens a registry key.", "c decl 0 doc")
+  t.assert_eq_str(list[1].name, "NtClose", "c decl 1 name")
+  t.assert(list[1].return_info.kind == TypeKind.ntstatus_t, "c decl 1 ntstatus")
+end
+
+def test_parse_spec_exports() -> Void
+  sample = "# Export table\n"
+  sample = sample + "1 stdcall GetLastError()\n"
+  sample = sample + "@ stdcall -ret64 GetTickCount64()\n"
+  sample = sample + "@ stdcall MultiByteToWideChar(long long str long ptr long)\n"
+  sample = sample + "@ stub UnimplementedApi\n"
+  sample = sample + "@ stdcall RtlZeroMemory(ptr long) ntdll.RtlZeroMemory\n"
+
+  list = parser.parse_spec_exports(sample, "kernel32.spec")
+  t.assert_eq(list.len, 5.to_usize, "spec count")
+  o0 = list[0].ordinal
+  t.assert(o0 != nil, "spec 0 ordinal present")
+  if o0 != nil
+    t.assert_eq(o0, 1.to_u16, "spec 0 ordinal 1")
+  end
+  t.assert_eq_str(list[0].name, "GetLastError", "spec 0 name")
+  t.assert_eq_str(list[1].return_type, "INT64", "spec 1 ret64")
+  t.assert_eq(list[2].params.len, 6.to_usize, "spec 2 params")
+  t.assert(list[3].is_stub, "spec 3 stub")
+  ts4 = list[4].target_symbol
+  t.assert(ts4 != nil, "spec 4 target present")
+  if ts4 != nil
+    t.assert_eq_str(ts4, "ntdll.RtlZeroMemory", "spec 4 forward")
+  end
+end
+
+def test_parse_api_database() -> Void
+  sample = "struct RECT {\n"
+  sample = sample + "    LONG left;\n"
+  sample = sample + "    LONG top;\n"
+  sample = sample + "    LONG right;\n"
+  sample = sample + "    LONG bottom;\n"
+  sample = sample + "}\n"
+  sample = sample + "struct PACKED_HDR pack=1 {\n"
+  sample = sample + "    BYTE magic[4];\n"
+  sample = sample + "    DWORD size;\n"
+  sample = sample + "}\n"
+  sample = sample + "fn winapi BOOL CloseHandle(HANDLE hObject)\n"
+
+  db = parser.parse_api_database(sample)
+  t.assert_eq(db.structs.len, 2.to_usize, "db struct count")
+  t.assert_eq_str(db.structs[0].name, "RECT", "db struct 0 name")
+  t.assert_eq(db.structs[0].fields.len, 4.to_usize, "db struct 0 fields")
+  t.assert_eq(db.structs[1].pack_align, 1.to_u32, "db struct 1 pack")
+  t.assert_eq(db.structs[1].fields[0].array_len, 4.to_u32, "db struct 1 array_len")
+  t.assert_eq(db.functions.len, 1.to_usize, "db fn count")
+  t.assert_eq_str(db.functions[0].name, "CloseHandle", "db fn 0 name")
+end
+
+def test_check_exports() -> Void
+  sample = "pub export fn BadExport(hwnd: u32) callconv(.c) i32 { return 0; }\n"
+  sample = sample + "pub export fn BadExport(hwnd: usize) callconv(win_cc) i32 { return 0; }\n"
+  sample = sample + "pub export fn GoodExport(hwnd: usize, flags: u32) callconv(win_cc) u32 { return 0; }\n"
+
+  list = parser.parse_zig_exports(sample, "user32.zig")
+  report = checker.check_exports(list, CheckOptions.new(false, TargetAbi.x86_64_win64))
+
+  t.assert_eq(report.exports_checked, 3.to_usize, "exports checked")
+  t.assert_eq(report.error_count(), 1.to_usize, "WAPI001 duplicate")
+  t.assert_eq(report.warning_count(), 2.to_usize, "WAPI002 + WAPI003")
+end
+
+def test_cross_check_spec() -> Void
+  spec_src = "@ stdcall GoodApi(long ptr)\n"
+  spec_src = spec_src + "@ stdcall WrongCount(long long)\n"
+  spec_src = spec_src + "@ stdcall WrongType(wstr)\n"
+  spec_src = spec_src + "@ stdcall MissingApi()\n"
+  spec_src = spec_src + "@ stub StubApi\n"
+
+  zig_src = "pub export fn GoodApi(a: u32, p: ?*anyopaque) callconv(win_cc) i32 { return 0; }\n"
+  zig_src = zig_src + "pub export fn WrongCount(a: u32) callconv(win_cc) i32 { return 0; }\n"
+  zig_src = zig_src + "pub export fn WrongType(s: ?[*:0]const u8) callconv(win_cc) i32 { return 0; }\n"
+  zig_src = zig_src + "pub export fn OrphanApi() callconv(win_cc) void {}\n"
+
+  sp = parser.parse_spec_exports(spec_src, "mod.spec")
+  impl = parser.parse_zig_exports(zig_src, "mod.zig")
+
+  report = CheckReport.new()
+  checker.cross_check_spec(sp, impl, report)
+
+  t.assert_eq(report.error_count(), 3.to_usize, "3 spec errors")
+  t.assert_eq(report.warning_count(), 1.to_usize, "1 orphan warning")
+  t.assert_eq(report.info_count(), 1.to_usize, "1 stub info")
+end
+
+def test_extract_api_docs() -> Void
+  sample = "/// Closes an open handle.\n"
+  sample = sample + "pub export fn CloseHandle(h: usize) callconv(win_cc) i32 { return 1; }\n"
+
+  list = parser.parse_zig_exports(sample, "kernel32.zig")
+  md = checker.extract_api_docs(list, "Vodka API Reference")
+
+  t.assert(str.contains(md, "# Vodka API Reference"), "md title")
+  t.assert(str.contains(md, "| `CloseHandle` | `winapi` | `i32` | `h: usize` |"), "md row")
+  t.assert(str.contains(md, "Closes an open handle."), "md doc comment")
+end
+
+def test_filter_build_output() -> Void
+  log = "Compiling kernel32.zig...\n"
+  log = log + "kernel32.zig:42:5: warning: unused local variable\n"
+  log = log + "user32.zig:18:10: error: expected type 'usize', found 'u32'\n"
+  log = log + "user32.zig:18:10: error: expected type 'usize', found 'u32'\n"
+  log = log + "Linking vodka.exe...\n"
+
+  all = checker.filter_build_output(log, FilterOptions.new(false, nil, true))
+  t.assert_eq(all.errors, 2.to_usize, "filter error count")
+  t.assert_eq(all.warnings, 1.to_usize, "filter warning count")
+  t.assert_eq(all.kept_lines, 2.to_usize, "filter dedup kept lines")
+
+  errs = checker.filter_build_output(log, FilterOptions.new(true, nil, true))
+  t.assert_eq(errs.kept_lines, 1.to_usize, "errors_only kept lines")
+  t.assert(!str.contains(errs.output, "warning:"), "errors_only omits warning")
+end
+
+def test_core_win32_structs_abi() -> Void
+  structs = testgen.core_win32_structs()
+  t.assert_eq(structs.len, 12.to_usize, "12 core win32 structs")
+  i: Usize = 0
+  while i < structs.len
+    spec = structs[i]
+    t.assert(testgen.verify_struct_spec(spec, TargetAbi.x86_win32), "win32 #{spec.name}")
+    t.assert(testgen.verify_struct_spec(spec, TargetAbi.x86_64_win64), "win64 #{spec.name}")
+    t.assert(testgen.verify_struct_spec(spec, TargetAbi.aarch64_win64), "arm64 #{spec.name}")
+    i += 1
+  end
+end
+
+def test_generate_layout_tests() -> Void
+  code = testgen.generate_layout_tests(testgen.core_win32_structs())
+  t.assert(str.contains(code, "pub const WNDCLASSEXW = extern struct"), "WNDCLASSEXW struct")
+  t.assert(str.contains(code, "pub const DXGI_ADAPTER_DESC1 = extern struct"), "DXGI_ADAPTER_DESC1 struct")
+  t.assert(str.contains(code, "@offsetOf(MEMORY_BASIC_INFORMATION, \"RegionSize\")"), "MBI RegionSize offsetOf")
+  t.assert(str.contains(code, "@sizeOf(OVERLAPPED)"), "OVERLAPPED sizeOf")
+end
+
+def test_generate_export_manifest() -> Void
+  sample = "pub export fn DllMain(_: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) i32 { return 1; }\n"
+  sample = sample + "pub export fn GetLastError() callconv(win_cc) DWORD { return 0; }\n"
+  sample = sample + "pub export fn SetLastError(err: DWORD) callconv(win_cc) void {}\n"
+
+  list = parser.parse_zig_exports(sample, "kernel32.zig")
+
+  def_out = testgen.generate_export_manifest("kernel32.dll", list, ManifestFormat.fmt_def)
+  t.assert(str.contains(def_out, "LIBRARY kernel32.dll"), "def library")
+  t.assert(str.contains(def_out, "GetLastError @1"), "def ordinal 1")
+  t.assert(!str.contains(def_out, "DllMain"), "def excludes DllMain")
+
+  zig_out = testgen.generate_export_manifest("kernel32.dll", list, ManifestFormat.fmt_zig_harness)
+  t.assert(str.contains(zig_out, ".name = \"SetLastError\""), "zig harness entry")
+end
+
+def test_parse_cli_args() -> Void
+  a1 = Array[String].new()
+  a1.push("check")
+  a1.push("vodka/src/dlls")
+  a1.push("--strict")
+  a1.push("--abi")
+  a1.push("x64")
+  match cli.parse_cli_args(a1)
+  when .err(e)
+    t.fail("c1 failed: #{e}")
+  when .ok(c1)
+    t.assert(c1.cmd == Command.cmd_check, "c1 cmd check")
+    t.assert(c1.strict, "c1 strict")
+    t.assert(c1.target_abi == TargetAbi.x86_64_win64, "c1 abi x64")
+    tp = c1.target_path
+    t.assert(tp != nil, "c1 target_path")
+    if tp != nil
+      t.assert_eq_str(tp, "vodka/src/dlls", "c1 target_path value")
+    end
+  end
+
+  a2 = Array[String].new()
+  a2.push("extract")
+  a2.push("vodka/src/dlls")
+  a2.push("-o")
+  a2.push("api.md")
+  match cli.parse_cli_args(a2)
+  when .err(e)
+    t.fail("c2 failed: #{e}")
+  when .ok(c2)
+    t.assert(c2.cmd == Command.cmd_extract, "c2 cmd extract")
+    op = c2.out_path
+    t.assert(op != nil, "c2 out_path")
+    if op != nil
+      t.assert_eq_str(op, "api.md", "c2 out_path value")
+    end
+  end
+
+  a3 = Array[String].new()
+  a3.push("gen-tests")
+  a3.push("-o")
+  a3.push("layout_test.zig")
+  match cli.parse_cli_args(a3)
+  when .err(e)
+    t.fail("c3 failed: #{e}")
+  when .ok(c3)
+    t.assert(c3.cmd == Command.cmd_gen_tests, "c3 cmd gen_tests")
+  end
+
+  a4 = Array[String].new()
+  a4.push("filter")
+  a4.push("-")
+  a4.push("--errors-only")
+  a4.push("--dedup")
+  match cli.parse_cli_args(a4)
+  when .err(e)
+    t.fail("c4 failed: #{e}")
+  when .ok(c4)
+    t.assert(c4.cmd == Command.cmd_filter, "c4 cmd filter")
+    t.assert(c4.errors_only, "c4 errors_only")
+    t.assert(c4.deduplicate, "c4 deduplicate")
+  end
+
+  a5 = Array[String].new()
+  a5.push("--selftest")
+  match cli.parse_cli_args(a5)
+  when .err(e)
+    t.fail("c5 failed: #{e}")
+  when .ok(c5)
+    t.assert(c5.cmd == Command.cmd_selftest, "c5 cmd selftest")
+  end
+end
+
+def test_run_self_test() -> Void
+  match cli.run_self_test()
+  when .err(e)
+    t.fail("run_self_test failed: #{e}")
+  when .ok(ok)
+    t.assert(ok, "run_self_test ok")
+  end
+end

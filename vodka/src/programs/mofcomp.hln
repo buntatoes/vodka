@@ -1,0 +1,627 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 mofcomp.exe (standalone freestanding H).
+# WMI Managed Object Format (.mof) compiler: parses #pragma namespace(...),
+# class <Name>, and instance of <Name> blocks, validates balanced delimiters,
+# strings, and comments, and checks or compiles MOF files.
+
+import "win_rt"
+
+g_file_buf: StaticArray[U8, 262144] = StaticArray[U8, 262144].zero()
+
+const mode_default: U32 = 0
+const mode_forceupdate: U32 = 1
+const mode_createonly: U32 = 2
+const mode_updateonly: U32 = 3
+const mode_safeupdate: U32 = 4
+
+struct ParseStats
+  namespace_buf: StaticArray[U8, 256]
+  namespace_len: Usize
+  classes: U32
+  instances: U32
+  pragmas: U32
+  autorecover: Bool
+  err_line: U32
+  err_msg: Ptr[U8]
+end
+
+@[nogc]
+def stats_set_namespace(stats: Ptr[ParseStats], ns: ByteView) -> Void
+  out_len: Usize = 0
+  idx: Usize = 0
+  while idx < ns.len and out_len < 256
+    if ns.ptr[idx] == 92 and idx + 1 < ns.len and ns.ptr[idx + 1] == 92
+      stats.namespace_buf[out_len] = 92
+      out_len += 1
+      idx += 2
+    else
+      stats.namespace_buf[out_len] = ns.ptr[idx]
+      out_len += 1
+      idx += 1
+    end
+  end
+  stats.namespace_len = out_len
+end
+
+@[nogc]
+def stats_get_namespace(stats: Ptr[ParseStats]) -> ByteView
+  ByteView.new(&stats.namespace_buf[0], stats.namespace_len)
+end
+
+@[nogc]
+def is_ident_start(c: U8) -> Bool
+  (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+end
+
+@[nogc]
+def is_ident_char(c: U8) -> Bool
+  is_ident_start(c) or (c >= 48 and c <= 57) or c == 36
+end
+
+@[nogc]
+def skip_ws_and_comments(src: ByteView, pos: Ptr[Usize], line: Ptr[U32], stats: Ptr[ParseStats]) -> Bool
+  while pos.* < src.len
+    c = src.ptr[pos.*]
+    if c == 32 or c == 9 or c == 13
+      pos.* = pos.* + 1
+    elsif c == 10
+      pos.* = pos.* + 1
+      line.* = line.* + 1
+    elsif c == 47 and pos.* + 1 < src.len and src.ptr[pos.* + 1] == 47
+      pos.* = pos.* + 2
+      while pos.* < src.len and src.ptr[pos.*] != 10
+        pos.* = pos.* + 1
+      end
+    elsif c == 47 and pos.* + 1 < src.len and src.ptr[pos.* + 1] == 42
+      start_line = line.*
+      pos.* = pos.* + 2
+      closed = false
+      while pos.* + 1 < src.len
+        if src.ptr[pos.*] == 10
+          line.* = line.* + 1
+        end
+        if src.ptr[pos.*] == 42 and src.ptr[pos.* + 1] == 47
+          pos.* = pos.* + 2
+          closed = true
+          break
+        end
+        pos.* = pos.* + 1
+      end
+      if not closed
+        stats.err_line = start_line
+        stats.err_msg = "unterminated block comment"
+        return false
+      end
+    else
+      break
+    end
+  end
+  true
+end
+
+@[nogc]
+def read_ident(src: ByteView, pos: Ptr[Usize]) -> ByteView
+  start = pos.*
+  if pos.* < src.len and is_ident_start(src.ptr[pos.*])
+    pos.* = pos.* + 1
+    while pos.* < src.len and is_ident_char(src.ptr[pos.*])
+      pos.* = pos.* + 1
+    end
+  end
+  bv_sub(src, start, pos.*)
+end
+
+@[nogc]
+def read_string_literal(src: ByteView, pos: Ptr[Usize], line: Ptr[U32], stats: Ptr[ParseStats]) -> ByteView?
+  if pos.* >= src.len or src.ptr[pos.*] != 34
+    return nil
+  end
+  start_line = line.*
+  pos.* = pos.* + 1
+  start = pos.*
+  while pos.* < src.len
+    c = src.ptr[pos.*]
+    if c == 92 and pos.* + 1 < src.len
+      pos.* = pos.* + 2
+      next
+    end
+    if c == 10
+      stats.err_line = start_line
+      stats.err_msg = "unterminated string literal"
+      return nil
+    end
+    if c == 34
+      sl = bv_sub(src, start, pos.*)
+      pos.* = pos.* + 1
+      return sl
+    end
+    pos.* = pos.* + 1
+  end
+  stats.err_line = start_line
+  stats.err_msg = "unterminated string literal at EOF"
+  nil
+end
+
+@[nogc]
+def parse_pragma(src: ByteView, pos: Ptr[Usize], line: Ptr[U32], stats: Ptr[ParseStats]) -> Bool
+  pos.* = pos.* + 1
+  while pos.* < src.len and (src.ptr[pos.*] == 32 or src.ptr[pos.*] == 9)
+    pos.* = pos.* + 1
+  end
+  kw = read_ident(src, pos)
+  if not eql_icase_cstr(kw, "pragma")
+    while pos.* < src.len and src.ptr[pos.*] != 10
+      pos.* = pos.* + 1
+    end
+    return true
+  end
+  stats.pragmas = stats.pragmas + 1
+  while pos.* < src.len and (src.ptr[pos.*] == 32 or src.ptr[pos.*] == 9)
+    pos.* = pos.* + 1
+  end
+  directive = read_ident(src, pos)
+  if eql_icase_cstr(directive, "autorecover")
+    stats.autorecover = true
+  elsif eql_icase_cstr(directive, "namespace")
+    while pos.* < src.len and (src.ptr[pos.*] == 32 or src.ptr[pos.*] == 9)
+      pos.* = pos.* + 1
+    end
+    if pos.* >= src.len or src.ptr[pos.*] != 40
+      stats.err_line = line.*
+      stats.err_msg = "expected '(' after #pragma namespace"
+      return false
+    end
+    pos.* = pos.* + 1
+    while pos.* < src.len and (src.ptr[pos.*] == 32 or src.ptr[pos.*] == 9)
+      pos.* = pos.* + 1
+    end
+    ns_opt = read_string_literal(src, pos, line, stats)
+    if ns_opt == nil
+      if cstr_len(stats.err_msg) == 0
+        stats.err_line = line.*
+        stats.err_msg = "expected quoted namespace string in #pragma namespace"
+      end
+      return false
+    end
+    while pos.* < src.len and (src.ptr[pos.*] == 32 or src.ptr[pos.*] == 9)
+      pos.* = pos.* + 1
+    end
+    if pos.* >= src.len or src.ptr[pos.*] != 41
+      stats.err_line = line.*
+      stats.err_msg = "expected ')' closing #pragma namespace"
+      return false
+    end
+    pos.* = pos.* + 1
+    stats_set_namespace(stats, ns_opt)
+  end
+  while pos.* < src.len and src.ptr[pos.*] != 10
+    pos.* = pos.* + 1
+  end
+  true
+end
+
+@[nogc]
+def skip_balanced_block(src: ByteView, pos: Ptr[Usize], line: Ptr[U32], open_ch: U8, close_ch: U8, stats: Ptr[ParseStats]) -> Bool
+  if pos.* >= src.len or src.ptr[pos.*] != open_ch
+    stats.err_line = line.*
+    stats.err_msg = "expected opening delimiter"
+    return false
+  end
+  start_line = line.*
+  depth: I32 = 0
+  while pos.* < src.len
+    if not skip_ws_and_comments(src, pos, line, stats)
+      return false
+    end
+    if pos.* >= src.len
+      break
+    end
+    c = src.ptr[pos.*]
+    if c == 34
+      if read_string_literal(src, pos, line, stats) == nil
+        return false
+      end
+      next
+    end
+    if c == 39
+      pos.* = pos.* + 1
+      if pos.* < src.len and src.ptr[pos.*] == 92
+        pos.* = pos.* + 1
+      end
+      if pos.* < src.len
+        pos.* = pos.* + 1
+      end
+      if pos.* >= src.len or src.ptr[pos.*] != 39
+        stats.err_line = line.*
+        stats.err_msg = "unterminated character literal"
+        return false
+      end
+      pos.* = pos.* + 1
+      next
+    end
+    if c == open_ch
+      depth += 1
+      pos.* = pos.* + 1
+    elsif c == close_ch
+      depth -= 1
+      pos.* = pos.* + 1
+      if depth == 0
+        return true
+      end
+    else
+      pos.* = pos.* + 1
+    end
+  end
+  stats.err_line = start_line
+  if open_ch == 123
+    stats.err_msg = "unbalanced '{' - missing closing '}'"
+  else
+    stats.err_msg = "unbalanced '[' - missing closing ']'"
+  end
+  false
+end
+
+@[nogc]
+def parse_mof(src: ByteView, stats: Ptr[ParseStats]) -> Bool
+  pos: Usize = 0
+  line: U32 = 1
+
+  if src.len >= 3 and src.ptr[0] == 0xEF and src.ptr[1] == 0xBB and src.ptr[2] == 0xBF
+    pos = 3
+  end
+
+  while pos < src.len
+    if not skip_ws_and_comments(src, &pos, &line, stats)
+      return false
+    end
+    if pos >= src.len
+      break
+    end
+
+    c = src.ptr[pos]
+    if c == 35
+      if not parse_pragma(src, &pos, &line, stats)
+        return false
+      end
+      next
+    end
+    if c == 91
+      if not skip_balanced_block(src, &pos, &line, 91, 93, stats)
+        return false
+      end
+      next
+    end
+    if c == 125
+      stats.err_line = line
+      stats.err_msg = "unexpected '}' without matching '{'"
+      return false
+    end
+    if c == 59
+      pos += 1
+      next
+    end
+
+    kw = read_ident(src, &pos)
+    if kw.len == 0
+      stats.err_line = line
+      stats.err_msg = "unexpected token at top level"
+      return false
+    end
+
+    if eql_icase_cstr(kw, "class")
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      cls_name = read_ident(src, &pos)
+      if cls_name.len == 0
+        stats.err_line = line
+        stats.err_msg = "expected class identifier after 'class'"
+        return false
+      end
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      if pos < src.len and src.ptr[pos] == 58
+        pos += 1
+        if not skip_ws_and_comments(src, &pos, &line, stats)
+          return false
+        end
+        base_name = read_ident(src, &pos)
+        if base_name.len == 0
+          stats.err_line = line
+          stats.err_msg = "expected base class identifier after ':'"
+          return false
+        end
+        if not skip_ws_and_comments(src, &pos, &line, stats)
+          return false
+        end
+      end
+      if pos >= src.len or src.ptr[pos] != 123
+        stats.err_line = line
+        stats.err_msg = "expected '{' for class body"
+        return false
+      end
+      if not skip_balanced_block(src, &pos, &line, 123, 125, stats)
+        return false
+      end
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      if pos >= src.len or src.ptr[pos] != 59
+        stats.err_line = line
+        stats.err_msg = "expected ';' after class declaration"
+        return false
+      end
+      pos += 1
+      stats.classes = stats.classes + 1
+    elsif eql_icase_cstr(kw, "instance")
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      of_kw = read_ident(src, &pos)
+      if not eql_icase_cstr(of_kw, "of")
+        stats.err_line = line
+        stats.err_msg = "expected 'of' after 'instance'"
+        return false
+      end
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      cls_name = read_ident(src, &pos)
+      if cls_name.len == 0
+        stats.err_line = line
+        stats.err_msg = "expected class name after 'instance of'"
+        return false
+      end
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      if pos + 2 <= src.len and starts_with_icase_cstr(bv_sub(src, pos, src.len), "as")
+        save = pos
+        as_kw = read_ident(src, &pos)
+        if eql_icase_cstr(as_kw, "as")
+          if not skip_ws_and_comments(src, &pos, &line, stats)
+            return false
+          end
+          if pos < src.len and src.ptr[pos] == 36
+            pos += 1
+            _ = read_ident(src, &pos)
+          end
+          if not skip_ws_and_comments(src, &pos, &line, stats)
+            return false
+          end
+        else
+          pos = save
+        end
+      end
+      if pos >= src.len or src.ptr[pos] != 123
+        stats.err_line = line
+        stats.err_msg = "expected '{' for instance body"
+        return false
+      end
+      if not skip_balanced_block(src, &pos, &line, 123, 125, stats)
+        return false
+      end
+      if not skip_ws_and_comments(src, &pos, &line, stats)
+        return false
+      end
+      if pos >= src.len or src.ptr[pos] != 59
+        stats.err_line = line
+        stats.err_msg = "expected ';' after instance declaration"
+        return false
+      end
+      pos += 1
+      stats.instances = stats.instances + 1
+    elsif eql_icase_cstr(kw, "qualifier")
+      while pos < src.len and src.ptr[pos] != 59
+        if src.ptr[pos] == 10
+          line += 1
+        end
+        pos += 1
+      end
+      if pos < src.len
+        pos += 1
+      end
+    else
+      stats.err_line = line
+      stats.err_msg = "unrecognized top-level keyword (expected class, instance, or #pragma)"
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def eprint_u64(val: U64) -> Void
+  buf = StaticArray[U8, 32].zero()
+  if val == 0
+    eprint_cstr("0")
+    return
+  end
+  pos: Usize = 32
+  v = val
+  while v > 0
+    pos -= 1
+    buf[pos] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  eprint_bv(ByteView.new(&buf[pos], 32 - pos))
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Microsoft (R) MOF Compiler Version 10.0 (Vodka From-Scratch)")
+  println_cstr("Usage: mofcomp [options] <mof-file>")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  -check                Syntax check only; do not update repository")
+  println_cstr("  -N:<namespace>        Load into specified WMI namespace (default: root\\cimv2)")
+  println_cstr("  -class:forceupdate    Force update of existing classes")
+  println_cstr("  -class:createonly     Create classes only; fail if existing")
+  println_cstr("  -class:updateonly     Update existing classes only")
+  println_cstr("  -class:safeupdate     Update classes without data loss")
+  println_cstr("  -autorecover          Add MOF file to WMI autorecover list")
+  println_cstr("  -B:<filename>         Write binary MOF summary to <filename>")
+  println_cstr("  /?                    Display this help message")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  check_only = false
+  autorecover = false
+  class_mode: U32 = mode_default
+  cli_namespace: ByteView? = nil
+  bin_out: ByteView? = nil
+  input_path: ByteView? = nil
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "-check") or eql_icase_cstr(arg, "/check")
+      check_only = true
+    elsif eql_icase_cstr(arg, "-autorecover") or eql_icase_cstr(arg, "/autorecover")
+      autorecover = true
+    elsif starts_with_icase_cstr(arg, "-N:") or starts_with_icase_cstr(arg, "/N:")
+      cli_namespace = bv_sub(arg, 3, arg.len)
+    elsif starts_with_icase_cstr(arg, "-B:") or starts_with_icase_cstr(arg, "/B:")
+      bin_out = bv_sub(arg, 3, arg.len)
+    elsif eql_icase_cstr(arg, "-class:forceupdate") or eql_icase_cstr(arg, "/class:forceupdate")
+      class_mode = mode_forceupdate
+    elsif eql_icase_cstr(arg, "-class:createonly") or eql_icase_cstr(arg, "/class:createonly")
+      class_mode = mode_createonly
+    elsif eql_icase_cstr(arg, "-class:updateonly") or eql_icase_cstr(arg, "/class:updateonly")
+      class_mode = mode_updateonly
+    elsif eql_icase_cstr(arg, "-class:safeupdate") or eql_icase_cstr(arg, "/class:safeupdate")
+      class_mode = mode_safeupdate
+    elsif starts_with_icase_cstr(arg, "-instance:") or starts_with_icase_cstr(arg, "/instance:")
+      next
+    elsif arg.len > 0 and arg.ptr[0] != 45 and arg.ptr[0] != 47
+      input_path = arg
+    end
+  end
+
+  if input_path == nil
+    print_usage()
+    k32_exit_process(1)
+    return
+  end
+  path = input_path
+
+  n_read = read_file_into(path, &g_file_buf[0], 262144)
+  if n_read < 0
+    eprint_cstr("mofcomp: cannot open input file: ")
+    eprintln_bv(path)
+    k32_exit_process(1)
+    return
+  end
+  data = ByteView.new(&g_file_buf[0], n_read.to_usize)
+
+  stats = ParseStats.zero()
+  stats.err_msg = ""
+  if cli_namespace != nil
+    stats_set_namespace(&stats, cli_namespace)
+  else
+    stats_set_namespace(&stats, bv_cstr("root\\cimv2"))
+  end
+  stats.autorecover = autorecover
+
+  print_cstr("Parsing MOF file: ")
+  println_bv(path)
+
+  if not parse_mof(data, &stats)
+    eprint_cstr("An error occurred while parsing ")
+    eprint_bv(path)
+    eprint_cstr(" near line ")
+    eprint_u64(stats.err_line.to_u64)
+    eprint_cstr(": ")
+    eprintln_cstr(stats.err_msg)
+    k32_exit_process(1)
+    return
+  end
+
+  println_cstr("MOF file has been successfully parsed")
+  print_cstr("  Namespace : ")
+  println_bv(stats_get_namespace(&stats))
+  print_cstr("  Classes   : ")
+  print_u64(stats.classes.to_u64)
+  println_cstr("")
+  print_cstr("  Instances : ")
+  print_u64(stats.instances.to_u64)
+  println_cstr("")
+  print_cstr("  Pragmas   : ")
+  print_u64(stats.pragmas.to_u64)
+  println_cstr("")
+
+  if check_only
+    println_cstr("Syntax check succeeded (-check specified; repository not modified).")
+    k32_exit_process(0)
+    return
+  end
+
+  if bin_out != nil
+    out_file = bin_out
+    hdr = StaticArray[U8, 64].zero()
+    write_u32_le(&hdr[0], 0, 0x464F4D42)
+    write_u32_le(&hdr[0], 4, 1)
+    write_u32_le(&hdr[0], 8, stats.classes)
+    write_u32_le(&hdr[0], 12, stats.instances)
+    nlen = stats.namespace_len
+    if nlen > 47
+      nlen = 47
+    end
+    k: Usize = 0
+    while k < nlen
+      hdr[16 + k] = stats.namespace_buf[k]
+      k += 1
+    end
+    if not write_file_from(out_file, ByteView.new(&hdr[0], 64))
+      eprint_cstr("mofcomp: failed to write binary output: ")
+      eprintln_bv(out_file)
+      k32_exit_process(1)
+      return
+    end
+    print_cstr("Binary MOF written to ")
+    println_bv(out_file)
+  else
+    mode_str = bv_cstr("default")
+    if class_mode == mode_forceupdate
+      mode_str = bv_cstr("forceupdate")
+    elsif class_mode == mode_createonly
+      mode_str = bv_cstr("createonly")
+    elsif class_mode == mode_updateonly
+      mode_str = bv_cstr("updateonly")
+    elsif class_mode == mode_safeupdate
+      mode_str = bv_cstr("safeupdate")
+    end
+    cimom = bv_cstr("Software\\Microsoft\\Wbem\\CIMOM")
+    _ = reg_set_string(c_hkey_lm(), cimom, bv_cstr("LastCompiledNamespace"), stats_get_namespace(&stats))
+    _ = reg_set_string(c_hkey_lm(), cimom, bv_cstr("LastClassMode"), mode_str)
+    if stats.autorecover
+      _ = reg_set_string(c_hkey_lm(), cimom, bv_cstr("AutorecoverMofs"), path)
+    end
+    println_cstr("Storing data in the repository...")
+  end
+
+  println_cstr("Done!")
+  k32_exit_process(0)
+end

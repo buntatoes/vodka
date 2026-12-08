@@ -1,0 +1,456 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 wusa.exe — Windows Update Standalone Installer (H).
+
+import "win_rt"
+
+const mscf_signature: U32 = 0x4643534D
+
+g_cab_buf: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+g_manifest_buf: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero()
+
+struct CabHeader
+  cb_cabinet: U32
+  coff_files: U32
+  ver_minor: U8
+  ver_major: U8
+  c_folders: U16
+  c_files: U16
+  flags: U16
+end
+
+@[nogc]
+def cbs_packages_key() -> ByteView
+  bv_cstr("Software\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages")
+end
+
+@[nogc]
+def read_u16_le(ptr: Ptr[U8], off: Usize) -> U16
+  ptr[off].to_u16 | (ptr[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u32_le(ptr: Ptr[U8], off: Usize) -> U32
+  ptr[off].to_u32 | (ptr[off + 1].to_u32 << 8) | (ptr[off + 2].to_u32 << 16) | (ptr[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def is_digit(ch: U8) -> Bool
+  ch >= 48 and ch <= 57
+end
+
+@[nogc]
+def buf_append_bv(dst: Ptr[U8], cap: Usize, pos_ptr: Ptr[Usize], s: ByteView) -> Void
+  pos = pos_ptr.*
+  avail = cap - pos
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    dst[pos + i] = s.ptr[i]
+    i += 1
+  end
+  pos_ptr.* = pos + n
+end
+
+@[nogc]
+def buf_append_cstr(dst: Ptr[U8], cap: Usize, pos_ptr: Ptr[Usize], s: Ptr[U8]) -> Void
+  buf_append_bv(dst, cap, pos_ptr, bv_cstr(s))
+end
+
+@[nogc]
+def buf_append_u64(dst: Ptr[U8], cap: Usize, pos_ptr: Ptr[Usize], val: U64) -> Void
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  if val == 0
+    pos -= 1
+    tmp[pos] = 48
+  else
+    v = val
+    while v > 0
+      pos -= 1
+      tmp[pos] = (48 + (v % 10)).to_u8
+      v = v / 10
+    end
+  end
+  buf_append_bv(dst, cap, pos_ptr, ByteView.new(&tmp[pos], 32 - pos))
+end
+
+@[nogc]
+def print_help() -> Void
+  println_cstr("Windows Update Standalone Installer (wusa.exe)")
+  println_cstr("Usage: wusa <update.msu> [/quiet] [/norestart] [/extract:<dir>] [/log:<file>]")
+  println_cstr("       wusa /uninstall [/kb:<id> | <update.msu>] [/quiet] [/norestart]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  /quiet, /q          Quiet mode, no user interaction")
+  println_cstr("  /norestart          Do not restart after update installation")
+  println_cstr("  /extract:<dir>      Extract package contents to destination directory")
+  println_cstr("  /uninstall          Uninstall the specified update package")
+  println_cstr("  /kb:<id>            Knowledge Base article ID to uninstall (e.g. /kb:5001234)")
+  println_cstr("  /log:<file>         Write execution log to file")
+  println_cstr("  /?, /h              Display this help message")
+end
+
+@[nogc]
+def reg_set_dword(root: Usize, subkey: ByteView, name: ByteView, value: U32) -> Bool
+  adv = k32_load_library_a("advapi32.dll")
+  if adv == 0
+    return false
+  end
+  p_create = k32_get_proc_address(adv, "RegCreateKeyExA")
+  p_set = k32_get_proc_address(adv, "RegSetValueExA")
+  p_close = k32_get_proc_address(adv, "RegCloseKey")
+  if p_create == nil or p_set == nil or p_close == nil
+    return false
+  end
+  reg_create = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8], U32, Ptr[U8]?, U32, U32, Ptr[U8]?, Ptr[Usize], Ptr[U32]?) -> I32](p_create)
+  reg_set = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8]?, U32, U32, Ptr[U8], U32) -> I32](p_set)
+  reg_close = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](p_close)
+
+  sk_buf = StaticArray[U8, 512].zero()
+  nm_buf = StaticArray[U8, 256].zero()
+  hkey: Usize = 0
+  if reg_create(root, copy_z(&sk_buf[0], 512, subkey), 0, nil, 0, c_key_all_access(), nil, &hkey, nil) != 0
+    return false
+  end
+  raw = StaticArray[U8, 4].zero()
+  raw[0] = (value & 0xFF).to_u8
+  raw[1] = ((value >> 8) & 0xFF).to_u8
+  raw[2] = ((value >> 16) & 0xFF).to_u8
+  raw[3] = ((value >> 24) & 0xFF).to_u8
+  ok = reg_set(hkey, copy_z(&nm_buf[0], 256, name), 0, c_reg_dword(), &raw[0], 4) == 0
+  _ = reg_close(hkey)
+  ok
+end
+
+@[nogc]
+def parse_cab_header(data: ByteView) -> CabHeader?
+  if data.len < 36
+    return nil
+  end
+  sig = read_u32_le(data.ptr, 0)
+  if sig != mscf_signature
+    return nil
+  end
+  CabHeader.new(
+    read_u32_le(data.ptr, 8),
+    read_u32_le(data.ptr, 16),
+    data.ptr[24],
+    data.ptr[25],
+    read_u16_le(data.ptr, 26),
+    read_u16_le(data.ptr, 28),
+    read_u16_le(data.ptr, 30)
+  )
+end
+
+@[nogc]
+def derive_kb_from_path(path: ByteView, out: Ptr[U8], cap: Usize) -> ByteView
+  i: Usize = 0
+  while i + 3 <= path.len
+    c0 = path.ptr[i]
+    c1 = path.ptr[i + 1]
+    if (c0 == 107 or c0 == 75) and (c1 == 98 or c1 == 66) and is_digit(path.ptr[i + 2])
+      end_i = i + 2
+      while end_i < path.len and is_digit(path.ptr[end_i])
+        end_i += 1
+      end
+      digits = bv_sub(path, i + 2, end_i)
+      if 2 + digits.len > cap
+        return bv_cstr("KB0000000")
+      end
+      pos: Usize = 0
+      buf_append_cstr(out, cap, &pos, "KB")
+      buf_append_bv(out, cap, &pos, digits)
+      return ByteView.new(out, pos)
+    end
+    i += 1
+  end
+
+  base_start: Usize = 0
+  idx: Usize = 0
+  while idx < path.len
+    if path.ptr[idx] == 92 or path.ptr[idx] == 47
+      base_start = idx + 1
+    end
+    idx += 1
+  end
+  base = bv_sub(path, base_start, path.len)
+  if base.len > cap
+    return bv_cstr("UpdatePackage")
+  end
+  pos: Usize = 0
+  buf_append_bv(out, cap, &pos, base)
+  ByteView.new(out, pos)
+end
+
+@[nogc]
+def normalize_kb_id(raw: ByteView, out: Ptr[U8], cap: Usize) -> ByteView
+  rest = raw
+  if starts_with_icase_cstr(raw, "KB")
+    rest = bv_sub(raw, 2, raw.len)
+  end
+  if 2 + rest.len > cap
+    return raw
+  end
+  pos: Usize = 0
+  buf_append_cstr(out, cap, &pos, "KB")
+  buf_append_bv(out, cap, &pos, rest)
+  ByteView.new(out, pos)
+end
+
+@[nogc]
+def extract_cab(data: ByteView, hdr: CabHeader, dest_dir: ByteView, quiet: Bool) -> Bool
+  dir_z = StaticArray[U8, 512].zero()
+  _ = k32_create_directory_a(copy_z(&dir_z[0], 512, dest_dir), nil)
+
+  m_len: Usize = 0
+  line_buf = StaticArray[U8, 256].zero()
+  lpos: Usize = 0
+  buf_append_cstr(&line_buf[0], 256, &lpos, "MSU Cabinet v")
+  buf_append_u64(&line_buf[0], 256, &lpos, hdr.ver_major.to_u64)
+  buf_append_cstr(&line_buf[0], 256, &lpos, ".")
+  buf_append_u64(&line_buf[0], 256, &lpos, hdr.ver_minor.to_u64)
+  buf_append_cstr(&line_buf[0], 256, &lpos, " size=")
+  buf_append_u64(&line_buf[0], 256, &lpos, hdr.cb_cabinet.to_u64)
+  buf_append_cstr(&line_buf[0], 256, &lpos, " folders=")
+  buf_append_u64(&line_buf[0], 256, &lpos, hdr.c_folders.to_u64)
+  buf_append_cstr(&line_buf[0], 256, &lpos, " files=")
+  buf_append_u64(&line_buf[0], 256, &lpos, hdr.c_files.to_u64)
+  buf_append_cstr(&line_buf[0], 256, &lpos, "\r\n")
+  buf_append_bv(&g_manifest_buf[0], 8192, &m_len, ByteView.new(&line_buf[0], lpos))
+
+  pos = hdr.coff_files.to_usize
+  f_idx: U16 = 0
+  while f_idx < hdr.c_files and pos + 16 < data.len
+    cb_file = read_u32_le(data.ptr, pos)
+    name_start = pos + 16
+    name_end = name_start
+    while name_end < data.len and data.ptr[name_end] != 0
+      name_end += 1
+    end
+    if name_end >= data.len
+      break
+    end
+    fname = bv_sub(data, name_start, name_end)
+    pos = name_end + 1
+
+    lpos = 0
+    buf_append_cstr(&line_buf[0], 256, &lpos, "  ")
+    buf_append_bv(&line_buf[0], 256, &lpos, fname)
+    buf_append_cstr(&line_buf[0], 256, &lpos, " (")
+    buf_append_u64(&line_buf[0], 256, &lpos, cb_file.to_u64)
+    buf_append_cstr(&line_buf[0], 256, &lpos, " bytes)\r\n")
+    line_bv = ByteView.new(&line_buf[0], lpos)
+    buf_append_bv(&g_manifest_buf[0], 8192, &m_len, line_bv)
+    if !quiet
+      print_bv(line_bv)
+    end
+    f_idx += 1
+  end
+
+  man_path_buf = StaticArray[U8, 512].zero()
+  mpos: Usize = 0
+  has_sep = dest_dir.len > 0 and (dest_dir.ptr[dest_dir.len - 1] == 92 or dest_dir.ptr[dest_dir.len - 1] == 47)
+  extra: Usize = 18
+  if has_sep
+    extra = 17
+  end
+  if dest_dir.len + extra > 512
+    return false
+  end
+  buf_append_bv(&man_path_buf[0], 512, &mpos, dest_dir)
+  if !has_sep
+    buf_append_cstr(&man_path_buf[0], 512, &mpos, "\\")
+  end
+  buf_append_cstr(&man_path_buf[0], 512, &mpos, "wusa_manifest.txt")
+  write_file_from(ByteView.new(&man_path_buf[0], mpos), ByteView.new(&g_manifest_buf[0], m_len))
+end
+
+@[nogc]
+def make_pkg_subkey(buf: Ptr[U8], cap: Usize, pkg_kb: ByteView) -> ByteView
+  base = cbs_packages_key()
+  mid = bv_cstr("\\Package_for_")
+  if base.len + mid.len + pkg_kb.len > cap
+    return base
+  end
+  pos: Usize = 0
+  buf_append_bv(buf, cap, &pos, base)
+  buf_append_bv(buf, cap, &pos, mid)
+  buf_append_bv(buf, cap, &pos, pkg_kb)
+  ByteView.new(buf, pos)
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  has_msu = false
+  msu_path = bv_cstr("")
+  has_extract = false
+  extract_dir = bv_cstr("")
+  has_kb = false
+  kb_id = bv_cstr("")
+  has_log = false
+  log_file = bv_cstr("")
+  quiet = false
+  norestart = false
+  uninstall = false
+
+  while true
+    arg = arg_iter_next(&it)
+    if arg == nil
+      break
+    end
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-?") or eql_icase_cstr(arg, "/h") or eql_icase_cstr(arg, "--help")
+      print_help()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "/quiet") or eql_icase_cstr(arg, "/q") or eql_icase_cstr(arg, "-q")
+      quiet = true
+    elsif eql_icase_cstr(arg, "/norestart") or eql_icase_cstr(arg, "-norestart")
+      norestart = true
+    elsif eql_icase_cstr(arg, "/uninstall") or eql_icase_cstr(arg, "-uninstall")
+      uninstall = true
+    elsif starts_with_icase_cstr(arg, "/extract:")
+      extract_dir = bv_sub(arg, 9, arg.len)
+      has_extract = true
+    elsif eql_icase_cstr(arg, "/extract")
+      d = arg_iter_next(&it)
+      if d != nil
+        extract_dir = d
+        has_extract = true
+      end
+    elsif starts_with_icase_cstr(arg, "/kb:")
+      kb_id = bv_sub(arg, 4, arg.len)
+      has_kb = true
+    elsif starts_with_icase_cstr(arg, "/log:")
+      log_file = bv_sub(arg, 5, arg.len)
+      has_log = true
+    elsif arg.len > 0 and arg.ptr[0] != 47 and arg.ptr[0] != 45 and !has_msu
+      msu_path = arg
+      has_msu = true
+    end
+  end
+
+  if !has_msu and !(uninstall and has_kb)
+    print_help()
+    k32_exit_process(1)
+    return
+  end
+
+  has_hdr = false
+  cab_hdr = CabHeader.zero()
+  file_data = bv_cstr("")
+
+  if has_msu
+    n_read = read_file_into(msu_path, &g_cab_buf[0], 65536)
+    if n_read < 0
+      if !quiet
+        eprint_cstr("wusa: Failed to open update package: ")
+        eprintln_bv(msu_path)
+      end
+      k32_exit_process(2)
+      return
+    end
+    file_data = ByteView.new(&g_cab_buf[0], n_read.to_usize)
+    parsed = parse_cab_header(file_data)
+    if parsed == nil
+      if !quiet
+        eprint_cstr("wusa: Invalid MSU/CAB package (missing MSCF 0x4643534D signature): ")
+        eprintln_bv(msu_path)
+      end
+      k32_exit_process(13)
+      return
+    end
+    cab_hdr = parsed
+    has_hdr = true
+  end
+
+  kb_buf = StaticArray[U8, 128].zero()
+  pkg_kb = bv_cstr("KB0000000")
+  if has_kb
+    pkg_kb = normalize_kb_id(kb_id, &kb_buf[0], 128)
+  elsif has_msu
+    pkg_kb = derive_kb_from_path(msu_path, &kb_buf[0], 128)
+  end
+
+  status_buf = StaticArray[U8, 512].zero()
+  spos: Usize = 0
+  status_msg = bv_cstr("")
+
+  if has_extract
+    if !has_hdr
+      if !quiet
+        eprintln_cstr("wusa: /extract requires an <update.msu> package.")
+      end
+      k32_exit_process(1)
+      return
+    end
+    if !extract_cab(file_data, cab_hdr, extract_dir, quiet)
+      if !quiet
+        eprintln_cstr("wusa: Failed to extract cabinet contents.")
+      end
+      k32_exit_process(1)
+      return
+    end
+    buf_append_cstr(&status_buf[0], 512, &spos, "Extracted ")
+    buf_append_bv(&status_buf[0], 512, &spos, msu_path)
+    buf_append_cstr(&status_buf[0], 512, &spos, " (")
+    buf_append_u64(&status_buf[0], 512, &spos, cab_hdr.c_files.to_u64)
+    buf_append_cstr(&status_buf[0], 512, &spos, " files) to ")
+    buf_append_bv(&status_buf[0], 512, &spos, extract_dir)
+    buf_append_cstr(&status_buf[0], 512, &spos, "\r\n")
+    status_msg = ByteView.new(&status_buf[0], spos)
+    if !quiet
+      print_bv(status_msg)
+    end
+  elsif uninstall
+    sub_buf = StaticArray[U8, 512].zero()
+    subkey = make_pkg_subkey(&sub_buf[0], 512, pkg_kb)
+    _ = reg_set_dword(c_hkey_lm(), subkey, bv_cstr("CurrentState"), 0)
+    _ = reg_delete_value(c_hkey_lm(), subkey, bv_cstr("InstallSource"))
+    buf_append_cstr(&status_buf[0], 512, &spos, "Uninstalled Windows Update ")
+    buf_append_bv(&status_buf[0], 512, &spos, pkg_kb)
+    buf_append_cstr(&status_buf[0], 512, &spos, "\r\n")
+    status_msg = ByteView.new(&status_buf[0], spos)
+    if !quiet
+      print_bv(status_msg)
+    end
+  else
+    sub_buf = StaticArray[U8, 512].zero()
+    subkey = make_pkg_subkey(&sub_buf[0], 512, pkg_kb)
+    _ = reg_set_dword(c_hkey_lm(), subkey, bv_cstr("CurrentState"), 112)
+    _ = reg_set_string(c_hkey_lm(), subkey, bv_cstr("InstallSource"), msu_path)
+    _ = reg_set_string(c_hkey_lm(), subkey, bv_cstr("Visibility"), bv_cstr("1"))
+    buf_append_cstr(&status_buf[0], 512, &spos, "Installed Windows Update ")
+    buf_append_bv(&status_buf[0], 512, &spos, pkg_kb)
+    buf_append_cstr(&status_buf[0], 512, &spos, " (MSCF v")
+    buf_append_u64(&status_buf[0], 512, &spos, cab_hdr.ver_major.to_u64)
+    buf_append_cstr(&status_buf[0], 512, &spos, ".")
+    buf_append_u64(&status_buf[0], 512, &spos, cab_hdr.ver_minor.to_u64)
+    buf_append_cstr(&status_buf[0], 512, &spos, ", ")
+    buf_append_u64(&status_buf[0], 512, &spos, cab_hdr.c_folders.to_u64)
+    buf_append_cstr(&status_buf[0], 512, &spos, " folders, ")
+    buf_append_u64(&status_buf[0], 512, &spos, cab_hdr.c_files.to_u64)
+    buf_append_cstr(&status_buf[0], 512, &spos, " files)")
+    if norestart
+      buf_append_cstr(&status_buf[0], 512, &spos, " [norestart]")
+    end
+    buf_append_cstr(&status_buf[0], 512, &spos, "\r\n")
+    status_msg = ByteView.new(&status_buf[0], spos)
+    if !quiet
+      print_bv(status_msg)
+    end
+  end
+
+  if has_log
+    _ = write_file_from(log_file, status_msg)
+  end
+
+  k32_exit_process(0)
+end

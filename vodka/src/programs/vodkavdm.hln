@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 vodkavdm.exe — From-Scratch 16-bit DOS MZ / Win16 NE
+# Virtual DOS Machine Launcher (H).
+
+import "win_rt"
+
+const mz_magic_val: U16 = 0x5A4D
+const ne_magic_val: U16 = 0x454E
+const le_magic_val: U16 = 0x454C
+const lx_magic_val: U16 = 0x584C
+const pe_magic_val: U32 = 0x00004550
+
+hdr_buf: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+
+@[nogc]
+def read_u16_le(ptr: Ptr[U8], off: Usize) -> U16
+  ptr[off].to_u16 | (ptr[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u32_le(ptr: Ptr[U8], off: Usize) -> U32
+  ptr[off].to_u32 | (ptr[off + 1].to_u32 << 8) | (ptr[off + 2].to_u32 << 16) | (ptr[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def hex_digit_upper(nibble: U8) -> U8
+  if nibble < 10
+    return 48 + nibble
+  end
+  55 + nibble
+end
+
+@[nogc]
+def eprint_hex_u16_upper(v: U16) -> Void
+  buf = StaticArray[U8, 6].zero()
+  buf[0] = 48
+  buf[1] = 120
+  buf[2] = hex_digit_upper(((v >> 12) & 0xF).to_u8)
+  buf[3] = hex_digit_upper(((v >> 8) & 0xF).to_u8)
+  buf[4] = hex_digit_upper(((v >> 4) & 0xF).to_u8)
+  buf[5] = hex_digit_upper((v & 0xF).to_u8)
+  eprint_bv(ByteView.new(&buf[0], 6))
+end
+
+@[nogc]
+def machine_name(machine: U16) -> Ptr[U8]
+  if machine == 0x014C
+    return "x86 (IMAGE_FILE_MACHINE_I386)"
+  elsif machine == 0x8664
+    return "x86_64 (IMAGE_FILE_MACHINE_AMD64)"
+  elsif machine == 0xAA64
+    return "ARM64 (IMAGE_FILE_MACHINE_ARM64)"
+  end
+  "Unknown"
+end
+
+@[nogc]
+def target_os_name(code: U8) -> Ptr[U8]
+  if code == 0
+    return "Unknown"
+  elsif code == 1
+    return "OS/2"
+  elsif code == 2
+    return "Windows 16-bit"
+  elsif code == 3
+    return "European MS-DOS 4.x"
+  elsif code == 4
+    return "Windows 386"
+  end
+  "Other"
+end
+
+@[nogc]
+def append_str(buf: Ptr[U8], cap: Usize, len_ptr: Ptr[Usize], s: ByteView) -> Void
+  pos = len_ptr.*
+  avail = cap - pos
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    buf[pos + i] = s.ptr[i]
+    i += 1
+  end
+  len_ptr.* = pos + n
+end
+
+@[nogc]
+def append_quoted_if_needed(buf: Ptr[U8], cap: Usize, len_ptr: Ptr[Usize], arg: ByteView) -> Void
+  needs_quote = false
+  i: Usize = 0
+  while i < arg.len
+    if arg.ptr[i] == 32 or arg.ptr[i] == 9
+      needs_quote = true
+      break
+    end
+    i += 1
+  end
+  if needs_quote
+    append_str(buf, cap, len_ptr, bv_cstr("\""))
+  end
+  append_str(buf, cap, len_ptr, arg)
+  if needs_quote
+    append_str(buf, cap, len_ptr, bv_cstr("\""))
+  end
+end
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Virtual DOS Machine Launcher (vodkavdm.exe)")
+  println_cstr("Usage: vodkavdm [--app-name <name>] [--inspect] <executable> [args...]")
+  println_cstr("")
+  println_cstr("Options:")
+  println_cstr("  --app-name <name>   Specify application display name")
+  println_cstr("  --inspect           Inspect MZ/NE/PE headers only without executing")
+  println_cstr("  --version           Display launcher version")
+  println_cstr("  /?                  Display this help message")
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  has_app_name = false
+  app_name = bv_cstr("")
+  inspect_only = false
+  has_target = false
+  exe = bv_cstr("")
+  args_tail = bv_cstr("")
+
+  while true
+    arg = arg_iter_next(&it)
+    if arg == nil
+      break
+    end
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "-h") or eql_icase_cstr(arg, "--help")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "--version") or eql_icase_cstr(arg, "-v")
+      println_cstr("vodkavdm.exe 1.0.0 — Vodka From-Scratch DOS MZ / Win16 NE Launcher")
+      k32_exit_process(0)
+      return
+    elsif eql_icase_cstr(arg, "--app-name") or eql_icase_cstr(arg, "-a")
+      v = arg_iter_next(&it)
+      if v != nil
+        app_name = v
+        has_app_name = true
+      end
+    elsif eql_icase_cstr(arg, "--inspect") or eql_icase_cstr(arg, "-i")
+      inspect_only = true
+    else
+      exe = arg
+      has_target = true
+      args_tail = arg_iter_rest(&it)
+      break
+    end
+  end
+
+  if !has_target
+    print_usage()
+    k32_exit_process(0)
+    return
+  end
+
+  display_name = exe
+  if has_app_name
+    display_name = app_name
+  end
+
+  n_read = read_file_into(exe, &hdr_buf[0], 4096)
+  if n_read < 0
+    eprint_cstr("vodkavdm: cannot open executable: ")
+    eprintln_bv(exe)
+    k32_exit_process(1)
+    return
+  end
+  dlen = n_read.to_usize
+  data = &hdr_buf[0]
+
+  if dlen < 28
+    eprintln_cstr("vodkavdm: file is too small to be a valid DOS/Windows executable.")
+    k32_exit_process(1)
+    return
+  end
+
+  mz_magic = read_u16_le(data, 0)
+  if mz_magic != mz_magic_val
+    eprint_cstr("vodkavdm: invalid MZ signature ")
+    eprint_hex_u16_upper(mz_magic)
+    eprintln_cstr(" (expected 0x5A4D)")
+    k32_exit_process(1)
+    return
+  end
+
+  e_cblp = read_u16_le(data, 2)
+  e_cp = read_u16_le(data, 4)
+  e_crlc = read_u16_le(data, 6)
+  e_cparhdr = read_u16_le(data, 8)
+  e_ss = read_u16_le(data, 14)
+  e_sp = read_u16_le(data, 16)
+  e_ip = read_u16_le(data, 20)
+  e_cs = read_u16_le(data, 22)
+
+  lfanew: U32 = 0
+  if dlen >= 64
+    lfanew = read_u32_le(data, 0x3C)
+  end
+
+  if lfanew >= 0x40 and lfanew.to_usize + 4 <= dlen
+    off = lfanew.to_usize
+    sig32 = read_u32_le(data, off)
+    sig16 = read_u16_le(data, off)
+
+    if sig32 == pe_magic_val
+      if !inspect_only
+        cmd_buf = StaticArray[U8, 1024].zero()
+        cmd_len: Usize = 0
+        append_quoted_if_needed(&cmd_buf[0], 1024, &cmd_len, exe)
+        if args_tail.len > 0
+          append_str(&cmd_buf[0], 1024, &cmd_len, bv_cstr(" "))
+          append_str(&cmd_buf[0], 1024, &cmd_len, args_tail)
+        end
+        code = run_child_process(ByteView.new(&cmd_buf[0], cmd_len))
+        k32_exit_process(code)
+        return
+      end
+
+      print_cstr("vodkavdm: PE Executable: ")
+      println_bv(display_name)
+      print_cstr("  MZ Header     : 0x5A4D (e_lfanew=")
+      print_hex(lfanew.to_u64)
+      println_cstr(")")
+      println_cstr("  Extended Sig  : PE\\0\\0 (0x00004550)")
+      if off + 24 <= dlen
+        machine = read_u16_le(data, off + 4)
+        sections = read_u16_le(data, off + 6)
+        chars = read_u16_le(data, off + 22)
+        print_cstr("  Machine       : ")
+        println_cstr(machine_name(machine))
+        print_cstr("  Sections      : ")
+        print_u64(sections.to_u64)
+        print_cstr("  Characteristics: ")
+        print_hex(chars.to_u64)
+        println_cstr("")
+      end
+      k32_exit_process(0)
+      return
+    end
+
+    if sig16 == ne_magic_val
+      print_cstr("vodkavdm: Win16 NE Executable: ")
+      println_bv(display_name)
+      print_cstr("  MZ Header     : 0x5A4D (e_lfanew=")
+      print_hex(lfanew.to_u64)
+      println_cstr(")")
+      println_cstr("  Extended Sig  : NE (0x454E) — 16-bit New Executable")
+      if off + 0x40 <= dlen
+        lver = data[off + 2]
+        lrev = data[off + 3]
+        flags = read_u16_le(data, off + 0x0C)
+        init_ip = read_u16_le(data, off + 0x14)
+        init_cs = read_u16_le(data, off + 0x16)
+        init_sp = read_u16_le(data, off + 0x18)
+        init_ss = read_u16_le(data, off + 0x1A)
+        segs = read_u16_le(data, off + 0x1C)
+        target_os = data[off + 0x36]
+        exp_min = data[off + 0x3E]
+        exp_maj = data[off + 0x3F]
+
+        print_cstr("  Target OS     : ")
+        println_cstr(target_os_name(target_os))
+        print_cstr("  Linker        : ")
+        print_u64(lver.to_u64)
+        print_cstr(".")
+        print_u64(lrev.to_u64)
+        print_cstr("  Expected WinVer: ")
+        print_u64(exp_maj.to_u64)
+        print_cstr(".")
+        print_u64(exp_min.to_u64)
+        println_cstr("")
+        print_cstr("  Module Flags  : ")
+        print_hex(flags.to_u64)
+        if (flags & 0x8000) != 0
+          println_cstr(" (DLL)")
+        else
+          println_cstr(" (Application)")
+        end
+        print_cstr("  Segments      : ")
+        print_u64(segs.to_u64)
+        println_cstr("")
+        print_cstr("  Entry CS:IP   : ")
+        print_hex(init_cs.to_u64)
+        print_cstr(":")
+        print_hex(init_ip.to_u64)
+        print_cstr("  Stack SS:SP: ")
+        print_hex(init_ss.to_u64)
+        print_cstr(":")
+        print_hex(init_sp.to_u64)
+        println_cstr("")
+      end
+      k32_exit_process(0)
+      return
+    end
+
+    if sig16 == le_magic_val or sig16 == lx_magic_val
+      print_cstr("vodkavdm: 32-bit Linear Executable (")
+      if sig16 == le_magic_val
+        print_cstr("LE")
+      else
+        print_cstr("LX")
+      end
+      print_cstr("): ")
+      println_bv(display_name)
+      print_cstr("  e_lfanew      : ")
+      print_hex(lfanew.to_u64)
+      println_cstr("")
+      k32_exit_process(0)
+      return
+    end
+  end
+
+  # Pure 16-bit DOS MZ executable
+  image_bytes: U64 = 0
+  if e_cp > 0
+    rem: U64 = 512
+    if e_cblp != 0
+      rem = e_cblp.to_u64
+    end
+    image_bytes = (e_cp.to_u64 - 1) * 512 + rem
+  end
+  hdr_bytes = e_cparhdr.to_u64 * 16
+
+  print_cstr("vodkavdm: 16-bit DOS MZ Executable: ")
+  println_bv(display_name)
+  println_cstr("  Signature     : MZ (0x5A4D)")
+  print_cstr("  Header Size   : ")
+  print_u64(hdr_bytes)
+  print_cstr(" bytes (")
+  print_u64(e_cparhdr.to_u64)
+  println_cstr(" paragraphs)")
+  print_cstr("  Image Size    : ")
+  print_u64(image_bytes)
+  print_cstr(" bytes (")
+  print_u64(e_cp.to_u64)
+  println_cstr(" pages)")
+  print_cstr("  Relocations   : ")
+  print_u64(e_crlc.to_u64)
+  println_cstr("")
+  print_cstr("  Initial CS:IP : ")
+  print_hex(e_cs.to_u64)
+  print_cstr(":")
+  print_hex(e_ip.to_u64)
+  print_cstr("  SS:SP: ")
+  print_hex(e_ss.to_u64)
+  print_cstr(":")
+  print_hex(e_sp.to_u64)
+  println_cstr("")
+  k32_exit_process(0)
+end

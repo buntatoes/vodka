@@ -1,0 +1,416 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE64 explorer.exe (standalone freestanding H).
+# Windows Explorer & Virtual Desktop Shell supporting /desktop=<name>,<WxH>,
+# /root,<path>, /select,<path>, /e, /n, directory enumeration, child command
+# execution, and interactive GUI window presentation.
+
+import "win_rt"
+
+@[nogc]
+def print_usage() -> Void
+  println_cstr("Vodka Windows Explorer")
+  println_cstr("Usage: explorer.exe [/desktop=<name>[,<WxH>] [cmd]] [/root,<path>] [/select,<path>] [/e] [/n] [<path>]")
+end
+
+@[nogc]
+def parse_desktop_spec(spec: ByteView, name_out: Ptr[ByteView], w_out: Ptr[I32], h_out: Ptr[I32]) -> Void
+  comma: I64 = -1
+  i: Usize = 0
+  while i < spec.len
+    if spec.ptr[i] == 44
+      comma = i.to_i64
+      break
+    end
+    i += 1
+  end
+
+  if comma >= 0
+    c_idx = comma.to_usize
+    name_out.* = bv_sub(spec, 0, c_idx)
+    dims = bv_sub(spec, c_idx + 1, spec.len)
+    x_idx: I64 = -1
+    j: Usize = 0
+    while j < dims.len
+      if dims.ptr[j] == 120 or dims.ptr[j] == 88
+        x_idx = j.to_i64
+        break
+      end
+      j += 1
+    end
+    if x_idx >= 0
+      xi = x_idx.to_usize
+      wv = parse_u64_bv(bv_sub(dims, 0, xi))
+      if wv != nil
+        if wv >= 320 and wv <= 7680
+          w_out.* = wv.to_i32
+        end
+      end
+      hv = parse_u64_bv(bv_sub(dims, xi + 1, dims.len))
+      if hv != nil
+        if hv >= 200 and hv <= 4320
+          h_out.* = hv.to_i32
+        end
+      end
+    end
+  else
+    name_out.* = spec
+  end
+
+  if name_out.*.len == 0
+    name_out.* = bv_cstr("default")
+  end
+end
+
+@[nogc]
+def parent_directory(path: ByteView) -> ByteView
+  i = path.len
+  while i > 0
+    i -= 1
+    if path.ptr[i] == 92 or path.ptr[i] == 47
+      if i == 2 and path.ptr[1] == 58
+        return bv_sub(path, 0, 3)
+      end
+      if i == 0
+        return bv_sub(path, 0, 1)
+      end
+      return bv_sub(path, 0, i)
+    end
+  end
+  bv_cstr(".")
+end
+
+@[nogc]
+def base_name(path: ByteView) -> ByteView
+  i = path.len
+  while i > 0
+    i -= 1
+    if path.ptr[i] == 92 or path.ptr[i] == 47
+      return bv_sub(path, i + 1, path.len)
+    end
+  end
+  path
+end
+
+@[nogc]
+def print_size_right12(val: U64) -> Void
+  buf = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  v = val
+  if v == 0
+    pos -= 1
+    buf[pos] = 48
+  else
+    while v > 0
+      pos -= 1
+      buf[pos] = (48 + (v % 10)).to_u8
+      v = v / 10
+    end
+  end
+  digits = 32 - pos
+  pad: Usize = 0
+  if digits < 12
+    pad = 12 - digits
+  end
+  k: Usize = 0
+  while k < pad
+    print_cstr(" ")
+    k += 1
+  end
+  write_handle_raw(k32_get_std_handle(c_std_output_handle()), &buf[pos], digits)
+  print_cstr("   ")
+end
+
+@[nogc]
+def list_directory(dir_path: ByteView, has_hl: Bool, highlight_name: ByteView) -> Bool
+  pattern_buf = StaticArray[U8, 520].zero()
+  base_len = dir_path.len
+  if base_len > 512
+    base_len = 512
+  end
+  i: Usize = 0
+  while i < base_len
+    pattern_buf[i] = dir_path.ptr[i]
+    i += 1
+  end
+  len = base_len
+  if len > 0 and pattern_buf[len - 1] != 92 and pattern_buf[len - 1] != 47
+    pattern_buf[len] = 92
+    len += 1
+  end
+  pattern_buf[len] = 42
+  len += 1
+  pattern_buf[len] = 0
+
+  fd = Win32FindDataA.zero()
+  h = k32_find_first_file_a(&pattern_buf[0], &fd)
+  if h == c_invalid_handle()
+    eprint_cstr("explorer: unable to enumerate directory: ")
+    eprintln_bv(dir_path)
+    return false
+  end
+
+  print_cstr("Directory of ")
+  println_bv(dir_path)
+  println_cstr("")
+
+  dir_count: U64 = 0
+  file_count: U64 = 0
+  total_bytes: U64 = 0
+
+  while true
+    name_len: Usize = 0
+    while name_len < 260 and fd.c_file_name[name_len] != 0
+      name_len += 1
+    end
+    name = ByteView.new(&fd.c_file_name[0], name_len)
+    is_dir = (fd.dw_file_attributes & c_file_attr_dir()) != 0
+    size = (fd.n_file_size_high.to_u64 << 32) | fd.n_file_size_low.to_u64
+    selected = has_hl and eql_ignore_case(name, highlight_name)
+
+    if selected
+      print_cstr("* ")
+    else
+      print_cstr("  ")
+    end
+    if is_dir
+      dir_count += 1
+      print_cstr("<DIR>          ")
+    else
+      file_count += 1
+      total_bytes += size
+      print_size_right12(size)
+    end
+    println_bv(name)
+
+    if k32_find_next_file_a(h, &fd) == 0
+      break
+    end
+  end
+  _ = k32_find_close(h)
+
+  println_cstr("")
+  print_cstr("  ")
+  print_u64(file_count)
+  print_cstr(" File(s)  ")
+  print_u64(total_bytes)
+  println_cstr(" bytes")
+  print_cstr("  ")
+  print_u64(dir_count)
+  println_cstr(" Dir(s)")
+  true
+end
+
+@[nogc]
+def append_bv(dst: Ptr[U8], cap: Usize, len_ptr: Ptr[Usize], s: ByteView) -> Void
+  cur = len_ptr.*
+  if cur >= cap
+    return
+  end
+  avail = cap - cur
+  n = s.len
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    dst[cur + i] = s.ptr[i]
+    i += 1
+  end
+  len_ptr.* = cur + n
+end
+
+@[nogc]
+def append_i32(dst: Ptr[U8], cap: Usize, len_ptr: Ptr[Usize], val: I32) -> Void
+  v: U64 = 0
+  if val < 0
+    append_bv(dst, cap, len_ptr, bv_cstr("-"))
+    v = (0 - val).to_u64
+  else
+    v = val.to_u64
+  end
+  tmp = StaticArray[U8, 32].zero()
+  pos: Usize = 32
+  if v == 0
+    pos -= 1
+    tmp[pos] = 48
+  else
+    while v > 0
+      pos -= 1
+      tmp[pos] = (48 + (v % 10)).to_u8
+      v = v / 10
+    end
+  end
+  append_bv(dst, cap, len_ptr, ByteView.new(&tmp[pos], 32 - pos))
+end
+
+@[export("wWinMainCRTStartup")]
+@[callconv("win64")]
+@[nogc]
+def wwin_main_crt_startup() -> Void
+  it = arg_iter_init()
+  desktop_mode = false
+  desktop_name = bv_cstr("default")
+  desktop_w: I32 = 1024
+  desktop_h: I32 = 768
+  explore_pane = false
+  new_window = false
+
+  has_root = false
+  root_path = bv_cstr("")
+  has_select = false
+  select_path = bv_cstr("")
+  has_target = false
+  target_path = bv_cstr("")
+
+  child_cmd_buf = StaticArray[U8, 1024].zero()
+  child_cmd_len: Usize = 0
+
+  while true
+    arg_opt = arg_iter_next(&it)
+    if arg_opt == nil
+      break
+    end
+    arg = arg_opt
+    if eql_icase_cstr(arg, "/?") or eql_icase_cstr(arg, "--help") or eql_icase_cstr(arg, "-h")
+      print_usage()
+      k32_exit_process(0)
+      return
+    elsif starts_with_icase_cstr(arg, "/desktop=")
+      desktop_mode = true
+      parse_desktop_spec(bv_sub(arg, 9, arg.len), &desktop_name, &desktop_w, &desktop_h)
+      rem = arg_iter_rest(&it)
+      if rem.len > 0
+        append_bv(&child_cmd_buf[0], 1023, &child_cmd_len, rem)
+      end
+      break
+    elsif eql_icase_cstr(arg, "/desktop")
+      desktop_mode = true
+      spec = arg_iter_next(&it)
+      if spec != nil
+        parse_desktop_spec(spec, &desktop_name, &desktop_w, &desktop_h)
+      end
+    elsif starts_with_icase_cstr(arg, "/root,")
+      root_path = bv_sub(arg, 6, arg.len)
+      has_root = true
+    elsif eql_icase_cstr(arg, "/root")
+      nxt = arg_iter_next(&it)
+      if nxt != nil
+        root_path = nxt
+        has_root = true
+      else
+        has_root = false
+      end
+    elsif starts_with_icase_cstr(arg, "/select,")
+      select_path = bv_sub(arg, 8, arg.len)
+      has_select = true
+    elsif eql_icase_cstr(arg, "/select")
+      nxt = arg_iter_next(&it)
+      if nxt != nil
+        select_path = nxt
+        has_select = true
+      else
+        has_select = false
+      end
+    elsif eql_icase_cstr(arg, "/e") or eql_icase_cstr(arg, "/e,")
+      explore_pane = true
+    elsif eql_icase_cstr(arg, "/n") or eql_icase_cstr(arg, "/n,")
+      new_window = true
+    elsif eql_icase_cstr(arg, "/separate")
+      new_window = true
+    elsif arg.len > 0 and arg.ptr[0] == 44
+      if arg.len > 1
+        target_path = bv_sub(arg, 1, arg.len)
+        has_target = true
+      end
+    else
+      target_path = arg
+      has_target = true
+    end
+  end
+
+  if desktop_mode
+    title_buf = StaticArray[U8, 128].zero()
+    tlen: Usize = 0
+    append_bv(&title_buf[0], 128, &tlen, bv_cstr("Vodka Desktop - "))
+    append_bv(&title_buf[0], 128, &tlen, desktop_name)
+    append_bv(&title_buf[0], 128, &tlen, bv_cstr(" ("))
+    append_i32(&title_buf[0], 128, &tlen, desktop_w)
+    append_bv(&title_buf[0], 128, &tlen, bv_cstr("x"))
+    append_i32(&title_buf[0], 128, &tlen, desktop_h)
+    append_bv(&title_buf[0], 128, &tlen, bv_cstr(")"))
+    title = ByteView.new(&title_buf[0], tlen)
+    println_bv(title)
+    _ = present_gui_window(title, desktop_w, desktop_h)
+    if child_cmd_len > 0
+      rc = run_child_process(ByteView.new(&child_cmd_buf[0], child_cmd_len))
+      k32_exit_process(rc)
+      return
+    end
+    k32_exit_process(0)
+    return
+  end
+
+  cwd_buf = StaticArray[U8, 512].zero()
+  cwd_len = k32_get_current_directory_a(512, &cwd_buf[0])
+  cwd = bv_cstr(".")
+  if cwd_len > 0 and cwd_len < 512
+    cwd = ByteView.new(&cwd_buf[0], cwd_len.to_usize)
+  end
+
+  has_hl = false
+  highlight = bv_cstr("")
+  enum_dir = cwd
+
+  if has_select
+    if not file_exists(select_path)
+      eprint_cstr("explorer: selected path not found: ")
+      eprintln_bv(select_path)
+      k32_exit_process(1)
+      return
+    end
+    highlight = base_name(select_path)
+    has_hl = true
+    enum_dir = parent_directory(select_path)
+  elsif has_root
+    enum_dir = root_path
+  elsif has_target
+    enum_dir = target_path
+  end
+
+  print_cstr("Vodka Explorer")
+  if explore_pane
+    print_cstr(" [Tree View]")
+  end
+  if new_window
+    print_cstr(" [New Window]")
+  end
+  println_cstr("")
+
+  path_z = StaticArray[U8, 520].zero()
+  attrs = k32_get_file_attributes_a(copy_z(&path_z[0], 520, enum_dir))
+  if attrs == c_invalid_file_attrs()
+    eprint_cstr("explorer: path not found: ")
+    eprintln_bv(enum_dir)
+    k32_exit_process(1)
+    return
+  end
+
+  if (attrs & c_file_attr_dir()) != 0
+    if not list_directory(enum_dir, has_hl, highlight)
+      k32_exit_process(1)
+      return
+    end
+  else
+    print_cstr("File: ")
+    println_bv(enum_dir)
+  end
+
+  win_title_buf = StaticArray[U8, 128].zero()
+  wtlen: Usize = 0
+  append_bv(&win_title_buf[0], 128, &wtlen, bv_cstr("File Explorer - "))
+  append_bv(&win_title_buf[0], 128, &wtlen, enum_dir)
+  _ = present_gui_window(ByteView.new(&win_title_buf[0], wtlen), 960, 640)
+  k32_exit_process(0)
+end

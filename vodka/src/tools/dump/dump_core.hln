@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vodka multi-format Windows binary & debug inspector core dispatcher.
+
+import "std/result" as result
+import "std/str" as str
+import "dump_util" as u
+import "pe_dump" as pe_dump
+import "coff_dump" as coff_dump
+import "res_dump" as res_dump
+import "lnk_dump" as lnk_dump
+import "emf_dump" as emf_dump
+import "minidump" as minidump
+import "pdb_dump" as pdb_dump
+import "ne_le_dump" as ne_le_dump
+
+@[repr(U8)]
+enum DumpFormat
+  pe = 0
+  ne_le = 1
+  archive = 2
+  coff = 3
+  res = 4
+  lnk = 5
+  emf = 6
+  wmf = 7
+  minidump = 8
+  pdb = 9
+  codeview = 10
+  unknown = 11
+end
+
+struct DumpCliOptions
+  pe_opts: PeDumpOptions
+  headers_only: Bool
+  hex_dump: Bool
+end
+
+def cli_options_default() -> DumpCliOptions
+  DumpCliOptions.new(pe_dump.pe_options_all(), false, false)
+end
+
+def detect_format(data: Slice[U8]) -> DumpFormat
+  if coff_dump.is_archive(data)
+    return DumpFormat.archive
+  end
+  if minidump.is_minidump(data)
+    return DumpFormat.minidump
+  end
+  if pdb_dump.is_msf7(data)
+    return DumpFormat.pdb
+  end
+  if pdb_dump.is_codeview(data)
+    return DumpFormat.codeview
+  end
+  if pe_dump.is_pe(data)
+    return DumpFormat.pe
+  end
+  if ne_le_dump.find_header_offset(data) != nil
+    return DumpFormat.ne_le
+  end
+  if lnk_dump.is_lnk(data)
+    return DumpFormat.lnk
+  end
+  if emf_dump.is_emf(data)
+    return DumpFormat.emf
+  end
+  if emf_dump.is_wmf(data)
+    return DumpFormat.wmf
+  end
+  if res_dump.is_res(data)
+    return DumpFormat.res
+  end
+  if coff_dump.is_short_import_object(data) or coff_dump.is_coff_obj(data)
+    return DumpFormat.coff
+  end
+  DumpFormat.unknown
+end
+
+def append_hex_dump(data: Slice[U8], max_bytes: Usize, out: Array[U8]) -> Void
+  limit = u.min_usize(data.len, max_bytes)
+  u.push_str(out, "\nHex Dump (#{limit} of #{data.len} bytes):\n")
+  off: Usize = 0
+  while off < limit
+    u.push_str(out, "  #{u.hex_upper(off.to_u64, 8)}  ")
+    line_end = u.min_usize(off + 16, limit)
+    col: Usize = 0
+    while col < 16
+      if off + col < line_end
+        u.push_str(out, "#{u.hex_u8(data[off + col])} ")
+      else
+        u.push_str(out, "   ")
+      end
+      if col == 7
+        u.push_byte(out, ' ')
+      end
+      col += 1
+    end
+    u.push_str(out, " |")
+    p = off
+    while p < line_end
+      b = data[p]
+      if b >= 0x20 and b <= 0x7E
+        u.push_byte(out, b)
+      else
+        u.push_byte(out, '.')
+      end
+      p += 1
+    end
+    u.push_str(out, "|\n")
+    off += 16
+  end
+end
+
+def inspect_buffer(data: Slice[U8], opts: DumpCliOptions) -> Result[String, String]
+  out = Array[U8].new()
+  fmt = detect_format(data)
+  match fmt
+  when .pe
+    pe_o = opts.pe_opts
+    if opts.headers_only
+      pe_o = pe_dump.pe_options_headers_only()
+    end
+    _ = pe_dump.dump_pe(data, pe_o, out)?
+  when .ne_le
+    _ = ne_le_dump.dump_ne_le(data, out)?
+  when .archive
+    _ = coff_dump.dump_archive(data, out)?
+  when .coff
+    _ = coff_dump.dump_coff(data, out)?
+  when .res
+    _ = res_dump.dump_res(data, out)?
+  when .lnk
+    _ = lnk_dump.dump_lnk(data, out)?
+  when .emf
+    _ = emf_dump.dump_emf(data, out)?
+  when .wmf
+    _ = emf_dump.dump_wmf(data, out)?
+  when .minidump
+    _ = minidump.dump_minidump(data, out)?
+  when .pdb
+    _ = pdb_dump.dump_pdb(data, out)?
+  when .codeview
+    _ = pdb_dump.dump_pdb(data, out)?
+  when .unknown
+    u.push_str(out, "Unknown binary format (#{data.len} bytes)\n")
+  end
+
+  if opts.hex_dump
+    append_hex_dump(data, 4096, out)
+  end
+
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+def apply_section_filter(base: PeDumpOptions, filter: String) -> PeDumpOptions?
+  cur = base
+  tokens = str.split(filter, ',')
+  i: Usize = 0
+  while i < tokens.len
+    tok = tokens[i]
+    if tok == "all"
+      cur = pe_dump.pe_options_all()
+    elsif tok == "import"
+      cur.imports = true
+    elsif tok == "export"
+      cur.exports = true
+    elsif tok == "section"
+      cur.sections = true
+    elsif tok == "reloc"
+      cur.relocs = true
+    elsif tok == "debug"
+      cur.debug = true
+    elsif tok == "resource"
+      cur.resources = true
+    elsif tok == "tls"
+      cur.tls = true
+    elsif tok == "pdata"
+      cur.pdata = true
+    else
+      return nil
+    end
+    i += 1
+  end
+  cur
+end
+
+class ParsedCli
+  opts: DumpCliOptions
+  files: Array[String]
+  show_help: Bool
+
+  def initialize(@opts: DumpCliOptions, @files: Array[String], @show_help: Bool)
+  end
+end
+
+def parse_cli_args(args: Array[String]) -> Result[ParsedCli, String]
+  opts = cli_options_default()
+  custom_j = false
+  files = Array[String].new()
+
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    if arg == "-h" or arg == "--help"
+      return Result[ParsedCli, String].ok(ParsedCli.new(opts, files, true))
+    elsif arg == "-f"
+      opts.headers_only = true
+    elsif arg == "-x"
+      opts.hex_dump = true
+    elsif arg == "-j"
+      if i + 1 >= args.len
+        return Result[ParsedCli, String].err("vodka-dump: -j requires an argument")
+      end
+      i += 1
+      mode = args[i]
+      if !custom_j
+        opts.pe_opts = pe_dump.pe_options_none()
+        opts.pe_opts.headers = true
+        custom_j = true
+      end
+      updated = apply_section_filter(opts.pe_opts, mode)
+      if updated == nil
+        return Result[ParsedCli, String].err("vodka-dump: unknown -j mode")
+      end
+      opts.pe_opts = updated
+    elsif arg.len > 0 and arg[0] == '-'
+      return Result[ParsedCli, String].err("vodka-dump: unknown option")
+    else
+      files.push(arg)
+    end
+    i += 1
+  end
+
+  Result[ParsedCli, String].ok(ParsedCli.new(opts, files, false))
+end

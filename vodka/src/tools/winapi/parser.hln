@@ -1,0 +1,1143 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# vodka-winapi: Multi-format source & API signature parser
+# (Zig exports, C Win32 headers, .spec export tables, and .api/.dat databases).
+# Reads C headers, Zig exports, and .spec files without flinching once.
+
+import "std/str" as str
+import "std/io" as io
+import "types" as types
+
+enum SourceKind
+  zig
+  c_header
+  spec
+  api_db
+end
+
+struct Param
+  name: String
+  type_name: String
+  type_info: WinTypeInfo
+end
+
+class ExportDecl
+  name: String
+  file: String
+  line: U32
+  source_kind: SourceKind
+  calling_conv: CallingConv
+  raw_cc: String
+  return_type: String
+  return_info: WinTypeInfo
+  params: Array[Param]
+  doc_comment: String
+  ordinal: U16?
+  target_symbol: String?
+  is_stub: Bool
+  is_varargs: Bool
+
+  def initialize(
+    @name: String,
+    @file: String,
+    @line: U32,
+    @source_kind: SourceKind,
+    @calling_conv: CallingConv,
+    @raw_cc: String,
+    @return_type: String,
+    @return_info: WinTypeInfo,
+    @doc_comment: String,
+    @ordinal: U16? = nil,
+    @target_symbol: String? = nil,
+    @is_stub: Bool = false,
+    @is_varargs: Bool = false
+  )
+    @params = Array[Param].new()
+  end
+end
+
+class ApiStructDef
+  name: String
+  pack_align: U32
+  fields: Array[FieldDef]
+
+  def initialize(@name: String, @pack_align: U32 = 0)
+    @fields = Array[FieldDef].new()
+  end
+end
+
+class ApiDatabase
+  structs: Array[ApiStructDef]
+  functions: Array[ExportDecl]
+
+  def initialize()
+    @structs = Array[ApiStructDef].new()
+    @functions = Array[ExportDecl].new()
+  end
+end
+
+struct CCallConvMatch
+  start_pos: Usize
+  end_pos: Usize
+  token: String
+end
+
+struct CParamSplit
+  type_name: String
+  name: String
+end
+
+def is_ident_char(ch: U8) -> Bool
+  (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_'
+end
+
+def starts_with_at(s: String, pos: Usize, needle: String) -> Bool
+  if pos + needle.len > s.len
+    return false
+  end
+  i: Usize = 0
+  while i < needle.len
+    if s[pos + i] != needle[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def index_of_from(s: String, start: Usize, needle: String) -> Usize?
+  if needle.len == 0
+    if start <= s.len
+      return start
+    end
+    return nil
+  end
+  if start + needle.len > s.len
+    return nil
+  end
+  limit = s.len - needle.len
+  i = start
+  while i <= limit
+    if starts_with_at(s, i, needle)
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def index_of_any(s: String, chars: String) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if types.byte_in_str(s[i], chars)
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def last_index_of_any(s: String, chars: String) -> Usize?
+  if s.len == 0
+    return nil
+  end
+  i = s.len
+  while i > 0
+    i -= 1
+    if types.byte_in_str(s[i], chars)
+      return i
+    end
+  end
+  nil
+end
+
+def tokenize_any(s: String, delims: String) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < s.len
+    while i < s.len and types.byte_in_str(s[i], delims)
+      i += 1
+    end
+    start = i
+    while i < s.len and !types.byte_in_str(s[i], delims)
+      i += 1
+    end
+    if i > start
+      out.push(s.slice(start, i).to_string)
+    end
+  end
+  out
+end
+
+def parse_u16_dec(s: String) -> U16?
+  v_opt = str.parse_u64(s)
+  if v_opt == nil
+    return nil
+  end
+  if v_opt > 65535
+    return nil
+  end
+  v_opt.to_u16
+end
+
+def parse_u32_dec(s: String) -> U32?
+  v_opt = str.parse_u64(s)
+  if v_opt == nil
+    return nil
+  end
+  if v_opt > 4294967295
+    return nil
+  end
+  v_opt.to_u32
+end
+
+def count_line_at(source: String, byte_idx: Usize) -> U32
+  line: U32 = 1
+  limit = byte_idx
+  if source.len < limit
+    limit = source.len
+  end
+  i: Usize = 0
+  while i < limit
+    if source[i] == '\n'
+      line += 1
+    end
+    i += 1
+  end
+  line
+end
+
+def skip_ws(s: String, start: Usize) -> Usize
+  i = start
+  while i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\r' or s[i] == '\n')
+    i += 1
+  end
+  i
+end
+
+def find_matching_paren(s: String, open_pos: Usize) -> Usize?
+  if open_pos >= s.len or s[open_pos] != '('
+    return nil
+  end
+  depth: Usize = 0
+  i = open_pos
+  in_str = false
+  while i < s.len
+    ch = s[i]
+    if ch == '"' and (i == 0 or s[i - 1] != '\\')
+      in_str = !in_str
+      i += 1
+      next
+    end
+    if in_str
+      i += 1
+      next
+    end
+    if ch == '('
+      depth += 1
+    elsif ch == ')'
+      depth -= 1
+      if depth == 0
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+# Extracts consecutive `///` doc-comment lines immediately preceding `decl_offset`.
+def extract_preceding_doc_comment(source: String, decl_offset: Usize) -> String
+  line_start = decl_offset
+  while line_start > 0 and source[line_start - 1] != '\n'
+    line_start -= 1
+  end
+
+  doc_lines = Array[String].new()
+  cur_end = line_start
+  while cur_end > 0
+    prev_end = cur_end - 1
+    if prev_end > 0 and source[prev_end - 1] == '\r'
+      prev_end -= 1
+    end
+    prev_start = prev_end
+    while prev_start > 0 and source[prev_start - 1] != '\n'
+      prev_start -= 1
+    end
+
+    trimmed = types.trim_chars(source.slice(prev_start, prev_end).to_string, " \t")
+    if str.starts_with(trimmed, "///")
+      text = types.trim_chars(trimmed.slice(3, trimmed.len).to_string, " \t")
+      doc_lines.push(text)
+      cur_end = prev_start
+    else
+      break
+    end
+  end
+
+  if doc_lines.len == 0
+    return ""
+  end
+
+  buf = ByteBuf.new()
+  idx = doc_lines.len
+  while idx > 0
+    idx -= 1
+    if !buf.is_empty()
+      buf.write_byte(' ')
+    end
+    buf.write_str(doc_lines[idx])
+  end
+  buf.to_string()
+end
+
+# ---------------------------------------------------------------------------
+# 1. Zig Export Scanner
+# ---------------------------------------------------------------------------
+
+def strip_inline_comment(s: String) -> String
+  idx_opt = str.index_of(s, "//")
+  if idx_opt != nil
+    return s.slice(0, idx_opt).to_string
+  end
+  s
+end
+
+def parse_zig_param_list(raw: String, decl: ExportDecl) -> Void
+  start: Usize = 0
+  depth: Usize = 0
+  i: Usize = 0
+  while i <= raw.len
+    at_end = (i == raw.len)
+    ch: U8 = ','
+    if !at_end
+      ch = raw[i]
+      if ch == '(' or ch == '[' or ch == '{'
+        depth += 1
+      elsif (ch == ')' or ch == ']' or ch == '}') and depth > 0
+        depth -= 1
+      end
+    end
+    if ch == ',' and depth == 0
+      seg = strip_inline_comment(raw.slice(start, i).to_string)
+      trimmed = str.trim(seg)
+      if trimmed.len > 0
+        if trimmed == "..."
+          decl.is_varargs = true
+        else
+          colon_opt = types.index_of_byte(trimmed, ':')
+          if colon_opt != nil
+            pname = str.trim(trimmed.slice(0, colon_opt).to_string)
+            if str.starts_with(pname, "noalias ")
+              pname = types.trim_chars(pname.slice(8, pname.len).to_string, " \t")
+            end
+            ptype = str.trim(trimmed.slice(colon_opt + 1, trimmed.len).to_string)
+            decl.params.push(Param.new(pname, ptype, types.resolve_type(ptype)))
+          end
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+end
+
+# Parses all `pub export fn Name(param: Type, ...) callconv(cc) RetType` declarations
+# in a Zig source file, including immediately preceding `///` doc comments.
+def parse_zig_exports(source: String, filename: String) -> Array[ExportDecl]
+  result = Array[ExportDecl].new()
+
+  pos: Usize = 0
+  while pos < source.len
+    # Skip single-line comments
+    if pos + 1 < source.len and source[pos] == '/' and source[pos + 1] == '/'
+      while pos < source.len and source[pos] != '\n'
+        pos += 1
+      end
+      next
+    end
+    # Skip double-quoted string literals
+    if source[pos] == '"'
+      pos += 1
+      while pos < source.len
+        if source[pos] == '\\' and pos + 1 < source.len
+          pos += 2
+          next
+        end
+        if source[pos] == '"'
+          pos += 1
+          break
+        end
+        pos += 1
+      end
+      next
+    end
+
+    # Look for `pub export fn` or `export fn` at word boundary
+    is_pub_export = starts_with_at(source, pos, "pub export fn")
+    is_plain_export = !is_pub_export and starts_with_at(source, pos, "export fn")
+    if is_pub_export or is_plain_export
+      kw_len: Usize = 9
+      if is_pub_export
+        kw_len = 13
+      end
+      boundary_before = (pos == 0 or !is_ident_char(source[pos - 1]))
+      boundary_after = (pos + kw_len < source.len and !is_ident_char(source[pos + kw_len]))
+      if boundary_before and boundary_after
+        decl_start = pos
+        line_no = count_line_at(source, decl_start)
+        cur = skip_ws(source, pos + kw_len)
+
+        # Parse function name (supports @"name" too)
+        fn_name = ""
+        if cur + 2 < source.len and source[cur] == '@' and source[cur + 1] == '"'
+          cur += 2
+          name_start = cur
+          while cur < source.len and source[cur] != '"'
+            cur += 1
+          end
+          fn_name = source.slice(name_start, cur).to_string
+          if cur < source.len
+            cur += 1
+          end
+        else
+          name_start = cur
+          while cur < source.len and is_ident_char(source[cur])
+            cur += 1
+          end
+          fn_name = source.slice(name_start, cur).to_string
+        end
+
+        cur = skip_ws(source, cur)
+        if fn_name.len == 0 or cur >= source.len or source[cur] != '('
+          pos += kw_len
+          next
+        end
+
+        close_paren_opt = find_matching_paren(source, cur)
+        if close_paren_opt == nil
+          pos += kw_len
+          next
+        end
+        close_paren = close_paren_opt
+        param_slice = source.slice(cur + 1, close_paren).to_string
+        cur = skip_ws(source, close_paren + 1)
+
+        # Optional `callconv(...)`
+        raw_cc = "c"
+        cc = CallingConv.c
+        if starts_with_at(source, cur, "callconv")
+          cc_open = skip_ws(source, cur + 8)
+          if cc_open < source.len and source[cc_open] == '('
+            cc_close_opt = find_matching_paren(source, cc_open)
+            if cc_close_opt != nil
+              raw_cc = str.trim(source.slice(cc_open + 1, cc_close_opt).to_string)
+              cc = types.calling_conv_from_string(raw_cc) ?? CallingConv.c
+              cur = skip_ws(source, cc_close_opt + 1)
+            end
+          end
+        end
+
+        # Return type extends until `{` or `;`
+        ret_start = cur
+        ret_end = cur
+        while ret_end < source.len and source[ret_end] != '{' and source[ret_end] != ';'
+          ret_end += 1
+        end
+        ret_raw = str.trim(source.slice(ret_start, ret_end).to_string)
+        doc = extract_preceding_doc_comment(source, decl_start)
+
+        decl = ExportDecl.new(
+          fn_name,
+          filename,
+          line_no,
+          SourceKind.zig,
+          cc,
+          raw_cc,
+          ret_raw,
+          types.resolve_type(ret_raw),
+          doc
+        )
+        parse_zig_param_list(param_slice, decl)
+        result.push(decl)
+
+        pos = ret_end
+        next
+      end
+    end
+    pos += 1
+  end
+
+  result
+end
+
+# ---------------------------------------------------------------------------
+# 2. C Header / Function Prototype Parser
+# ---------------------------------------------------------------------------
+
+def c_cc_tokens() -> Array[String]
+  out = Array[String].new()
+  out.push("WINAPI")
+  out.push("CALLBACK")
+  out.push("NTAPI")
+  out.push("APIENTRY")
+  out.push("STDMETHODCALLTYPE")
+  out.push("__stdcall")
+  out.push("__cdecl")
+  out.push("__fastcall")
+  out.push("WINAPIV")
+  out.push("CDECL")
+  out.push("PASCAL")
+  out
+end
+
+def find_c_call_conv_token(prefix: String) -> CCallConvMatch?
+  toks = c_cc_tokens()
+  best_pos: Usize? = nil
+  best_end: Usize = 0
+  best_tok = ""
+
+  ti: Usize = 0
+  while ti < toks.len
+    tok = toks[ti]
+    search_from: Usize = 0
+    while true
+      idx_opt = index_of_from(prefix, search_from, tok)
+      if idx_opt == nil
+        break
+      end
+      idx = idx_opt
+      before_ok = (idx == 0 or !is_ident_char(prefix[idx - 1]))
+      after_ok = (idx + tok.len == prefix.len or !is_ident_char(prefix[idx + tok.len]))
+      if before_ok and after_ok
+        bp = best_pos
+        if bp == nil or idx > bp
+          best_pos = idx
+          best_end = idx + tok.len
+          best_tok = tok
+        end
+      end
+      search_from = idx + tok.len
+    end
+    ti += 1
+  end
+
+  p = best_pos
+  if p != nil
+    return CCallConvMatch.new(p, best_end, best_tok)
+  end
+  nil
+end
+
+def clean_c_return_type(raw: String) -> String
+  s = str.trim(raw)
+  prefixes = Array[String].new()
+  prefixes.push("extern \"C\" ")
+  prefixes.push("extern ")
+  prefixes.push("WINBASEAPI ")
+  prefixes.push("WINUSERAPI ")
+  prefixes.push("WINGDIAPI ")
+  prefixes.push("WINADVAPI ")
+  prefixes.push("NTSYSAPI ")
+  prefixes.push("NTSYSCALLAPI ")
+  prefixes.push("DECLSPEC_IMPORT ")
+  prefixes.push("DECLSPEC_EXPORT ")
+  prefixes.push("STDAPI ")
+  prefixes.push("static ")
+  prefixes.push("inline ")
+
+  changed = true
+  while changed
+    changed = false
+    i: Usize = 0
+    while i < prefixes.len
+      pfx = prefixes[i]
+      if str.starts_with(s, pfx)
+        s = str.trim(s.slice(pfx.len, s.len).to_string)
+        changed = true
+      end
+      i += 1
+    end
+  end
+  s
+end
+
+def split_c_param_type_and_name(raw: String) -> CParamSplit
+  s = str.trim(raw)
+  # Strip common SAL annotations
+  while true
+    sp_opt = index_of_any(s, " \t")
+    if sp_opt == nil
+      break
+    end
+    first = s.slice(0, sp_opt).to_string
+    if first == "IN" or first == "OUT" or first == "OPTIONAL" or (first.len >= 3 and first[0] == '_' and first[first.len - 1] == '_')
+      s = types.trim_chars(s.slice(sp_opt + 1, s.len).to_string, " \t")
+    else
+      break
+    end
+  end
+
+  end_idx = s.len
+  while end_idx > 0 and s[end_idx - 1] == ']'
+    lb_opt = types.last_index_of_byte(s.slice(0, end_idx).to_string, '[')
+    if lb_opt != nil
+      end_idx = lb_opt
+    else
+      break
+    end
+  end
+
+  base = str.trim_right(s.slice(0, end_idx).to_string, " \t")
+  if base.len == 0
+    return CParamSplit.new(s, "")
+  end
+
+  if base[base.len - 1] == '*'
+    return CParamSplit.new(base, "")
+  end
+
+  id_start = base.len
+  while id_start > 0 and is_ident_char(base[id_start - 1])
+    id_start -= 1
+  end
+  tail = base.slice(id_start, base.len).to_string
+  head = types.trim_chars(base.slice(0, id_start).to_string, " \t")
+  if head.len == 0
+    return CParamSplit.new(tail, "")
+  end
+  CParamSplit.new(head, tail)
+end
+
+def try_parse_c_statement(
+  source: String,
+  stmt_start: Usize,
+  stmt_end: Usize,
+  filename: String,
+  out: Array[ExportDecl]
+) -> Void
+  stmt = str.trim(source.slice(stmt_start, stmt_end).to_string)
+  if stmt.len == 0
+    return
+  end
+  if str.starts_with(stmt, "typedef ")
+    return
+  end
+
+  open_paren_opt = types.index_of_byte(stmt, '(')
+  if open_paren_opt == nil
+    return
+  end
+  open_paren = open_paren_opt
+  close_paren_opt = find_matching_paren(stmt, open_paren)
+  if close_paren_opt == nil
+    return
+  end
+  close_paren = close_paren_opt
+
+  prefix = str.trim(stmt.slice(0, open_paren).to_string)
+  cc_match_opt = find_c_call_conv_token(prefix)
+  if cc_match_opt == nil
+    return
+  end
+  cc_match = cc_match_opt
+
+  after_cc = str.trim(prefix.slice(cc_match.end_pos, prefix.len).to_string)
+  if after_cc.len == 0
+    return
+  end
+  ci: Usize = 0
+  while ci < after_cc.len
+    if !is_ident_char(after_cc[ci])
+      return
+    end
+    ci += 1
+  end
+
+  ret_raw = clean_c_return_type(prefix.slice(0, cc_match.start_pos).to_string)
+  if ret_raw.len == 0
+    return
+  end
+
+  cc = CallingConv.winapi
+  if str.equal_fold(cc_match.token, "WINAPIV")
+    cc = CallingConv.varargs
+  else
+    cc = types.calling_conv_from_string(cc_match.token) ?? CallingConv.winapi
+  end
+
+  decl_offset = skip_ws(source, stmt_start)
+  line_no = count_line_at(source, decl_offset)
+  doc = extract_preceding_doc_comment(source, decl_offset)
+
+  decl = ExportDecl.new(
+    after_cc,
+    filename,
+    line_no,
+    SourceKind.c_header,
+    cc,
+    cc_match.token,
+    ret_raw,
+    types.resolve_type(ret_raw),
+    doc
+  )
+
+  param_str = str.trim(stmt.slice(open_paren + 1, close_paren).to_string)
+  if param_str.len > 0 and param_str != "void" and param_str != "VOID"
+    parts = str.split(param_str, ',')
+    pi: Usize = 0
+    while pi < parts.len
+      p = str.trim(parts[pi])
+      if p.len == 0
+        pi += 1
+        next
+      end
+      if p == "..."
+        decl.is_varargs = true
+        pi += 1
+        next
+      end
+      split = split_c_param_type_and_name(p)
+      decl.params.push(Param.new(split.name, split.type_name, types.resolve_type(split.type_name)))
+      pi += 1
+    end
+  end
+
+  out.push(decl)
+end
+
+# Parses C Win32/NT function declarations containing calling convention macros
+# (WINAPI, CALLBACK, NTAPI, APIENTRY, __stdcall, __cdecl, etc.).
+def parse_c_declarations(source: String, filename: String) -> Array[ExportDecl]
+  result = Array[ExportDecl].new()
+
+  pos: Usize = 0
+  stmt_start: Usize = 0
+  brace_depth: Usize = 0
+
+  while pos < source.len
+    # Line comment
+    if pos + 1 < source.len and source[pos] == '/' and source[pos + 1] == '/'
+      while pos < source.len and source[pos] != '\n'
+        pos += 1
+      end
+      if brace_depth == 0
+        stmt_start = pos
+      end
+      next
+    end
+    # Block comment
+    if pos + 1 < source.len and source[pos] == '/' and source[pos + 1] == '*'
+      pos += 2
+      while pos + 1 < source.len and !(source[pos] == '*' and source[pos + 1] == '/')
+        pos += 1
+      end
+      if pos + 1 < source.len
+        pos += 2
+      end
+      if brace_depth == 0
+        stmt_start = pos
+      end
+      next
+    end
+    # Preprocessor line at top level
+    if brace_depth == 0 and source[pos] == '#'
+      while pos < source.len and source[pos] != '\n'
+        pos += 1
+      end
+      stmt_start = pos
+      next
+    end
+
+    ch = source[pos]
+    if ch == '{'
+      if brace_depth == 0
+        try_parse_c_statement(source, stmt_start, pos, filename, result)
+      end
+      brace_depth += 1
+      pos += 1
+      next
+    end
+    if ch == '}'
+      if brace_depth > 0
+        brace_depth -= 1
+      end
+      pos += 1
+      if brace_depth == 0
+        stmt_start = pos
+      end
+      next
+    end
+    if ch == ';' and brace_depth == 0
+      try_parse_c_statement(source, stmt_start, pos, filename, result)
+      pos += 1
+      stmt_start = pos
+      next
+    end
+    pos += 1
+  end
+
+  result
+end
+
+# ---------------------------------------------------------------------------
+# 3. `.spec` Export Table Parser
+# ---------------------------------------------------------------------------
+
+def spec_arg_type_info(at: String, spec_t: SpecArgType) -> WinTypeInfo
+  match spec_t
+  when .spec_ptr
+    WinTypeInfo.new(at, TypeKind.ptr_t, 4, 4, 8, 8, SpecArgType.spec_ptr)
+  when .spec_str
+    WinTypeInfo.new(at, TypeKind.str_a, 4, 4, 8, 8, SpecArgType.spec_str)
+  when .spec_wstr
+    WinTypeInfo.new(at, TypeKind.str_w, 4, 4, 8, 8, SpecArgType.spec_wstr)
+  when .spec_int64
+    WinTypeInfo.new(at, TypeKind.int_t, 8, 8, 8, 8, SpecArgType.spec_int64)
+  when .spec_float
+    WinTypeInfo.new(at, TypeKind.float_t, 4, 4, 4, 4, SpecArgType.spec_float)
+  when .spec_double
+    WinTypeInfo.new(at, TypeKind.float_t, 8, 8, 8, 8, SpecArgType.spec_double)
+  else
+    WinTypeInfo.new(at, TypeKind.int_t, 4, 4, 4, 4, SpecArgType.spec_long)
+  end
+end
+
+# Parses `.spec` export table lines (`ordinal/@ cc [-flags] name(args) [target]`).
+def parse_spec_exports(source: String, filename: String) -> Array[ExportDecl]
+  result = Array[ExportDecl].new()
+
+  lines = str.split(source, '\n')
+  li: Usize = 0
+  while li < lines.len
+    raw_line = lines[li]
+    line_no = (li + 1).to_u32
+    li += 1
+
+    no_comment = raw_line
+    hash_opt = types.index_of_byte(raw_line, '#')
+    if hash_opt != nil
+      no_comment = raw_line.slice(0, hash_opt).to_string
+    end
+    line = types.trim_chars(no_comment, " \t\r")
+    if line.len == 0
+      next
+    end
+
+    # Tokenize preserving `(args)` together with symbol name or separate
+    toks = Array[String].new()
+    idx: Usize = 0
+    while idx < line.len
+      while idx < line.len and (line[idx] == ' ' or line[idx] == '\t')
+        idx += 1
+      end
+      if idx >= line.len
+        break
+      end
+      start = idx
+      paren_depth: Usize = 0
+      while idx < line.len
+        c = line[idx]
+        if c == '('
+          paren_depth += 1
+        elsif c == ')' and paren_depth > 0
+          paren_depth -= 1
+        elsif (c == ' ' or c == '\t') and paren_depth == 0
+          break
+        end
+        idx += 1
+      end
+      toks.push(line.slice(start, idx).to_string)
+    end
+
+    if toks.len < 3
+      next
+    end
+
+    # Token 0: `@` or numeric ordinal
+    ord: U16? = nil
+    if toks[0] != "@"
+      parsed_ord = parse_u16_dec(toks[0])
+      if parsed_ord == nil
+        next
+      end
+      ord = parsed_ord
+    end
+
+    # Token 1: calling convention or `stub`/`extern`/`equate`
+    cc_tok = toks[1]
+    is_stub = false
+    is_varargs = false
+    cc = CallingConv.winapi
+    if cc_tok == "stub"
+      is_stub = true
+      cc = CallingConv.stdcall
+    elsif cc_tok == "extern" or cc_tok == "equate"
+      next
+    elsif cc_tok == "varargs"
+      cc = CallingConv.varargs
+      is_varargs = true
+    else
+      parsed_cc = types.calling_conv_from_string(cc_tok)
+      if parsed_cc == nil
+        next
+      end
+      cc = parsed_cc
+    end
+
+    # Skip optional `-flag` tokens
+    ti: Usize = 2
+    ret64 = false
+    while ti < toks.len and toks[ti].len > 0 and toks[ti][0] == '-'
+      if toks[ti] == "-ret64"
+        ret64 = true
+      end
+      ti += 1
+    end
+    if ti >= toks.len
+      next
+    end
+
+    # Symbol name and optional `(args...)`
+    sym_tok = toks[ti]
+    ti += 1
+
+    sym_name = sym_tok
+    arg_slice = ""
+    lp_opt = types.index_of_byte(sym_tok, '(')
+    if lp_opt != nil
+      sym_name = sym_tok.slice(0, lp_opt).to_string
+      rp_opt = types.last_index_of_byte(sym_tok, ')')
+      if rp_opt != nil and rp_opt > lp_opt
+        arg_slice = sym_tok.slice(lp_opt + 1, rp_opt).to_string
+      end
+    elsif ti < toks.len and toks[ti].len > 0 and toks[ti][0] == '('
+      ptok = toks[ti]
+      ti += 1
+      if ptok.len >= 2 and ptok[ptok.len - 1] == ')'
+        arg_slice = ptok.slice(1, ptok.len - 1).to_string
+      end
+    end
+
+    if sym_name.len == 0
+      next
+    end
+
+    target_sym: String? = nil
+    if ti < toks.len
+      target_sym = toks[ti]
+    end
+
+    ret_name = "LONG"
+    if ret64
+      ret_name = "INT64"
+    end
+
+    decl = ExportDecl.new(
+      sym_name,
+      filename,
+      line_no,
+      SourceKind.spec,
+      cc,
+      cc_tok,
+      ret_name,
+      types.resolve_type(ret_name),
+      "",
+      ord,
+      target_sym,
+      is_stub,
+      is_varargs
+    )
+
+    arg_toks = tokenize_any(arg_slice, " \t")
+    ai: Usize = 0
+    while ai < arg_toks.len
+      at = arg_toks[ai]
+      spec_t = types.spec_arg_type_from_string(at) ?? SpecArgType.spec_long
+      info = spec_arg_type_info(at, spec_t)
+      decl.params.push(Param.new("arg#{ai}", at, info))
+      ai += 1
+    end
+
+    result.push(decl)
+  end
+
+  result
+end
+
+# ---------------------------------------------------------------------------
+# 4. `.api` / `.dat` Type & Function Database Parser
+# ---------------------------------------------------------------------------
+
+def parse_api_field_line(line: String) -> FieldDef?
+  trimmed = types.trim_chars(line, " \t")
+  if str.starts_with(trimmed, "field ")
+    trimmed = types.trim_chars(trimmed.slice(6, trimmed.len).to_string, " \t")
+  end
+  sp_opt = last_index_of_any(trimmed, " \t")
+  if sp_opt == nil
+    return nil
+  end
+  ftype = types.trim_chars(trimmed.slice(0, sp_opt).to_string, " \t")
+  fname = types.trim_chars(trimmed.slice(sp_opt + 1, trimmed.len).to_string, " \t")
+  if ftype.len == 0 or fname.len == 0
+    return nil
+  end
+
+  arr_len: U32 = 1
+  lb_opt = types.index_of_byte(fname, '[')
+  if lb_opt != nil
+    rb_opt = types.index_of_byte_from(fname, lb_opt, ']')
+    if rb_opt != nil
+      arr_len = parse_u32_dec(fname.slice(lb_opt + 1, rb_opt).to_string) ?? 1
+      fname = fname.slice(0, lb_opt).to_string
+    end
+  end
+
+  FieldDef.new(fname, ftype, arr_len)
+end
+
+def parse_api_fn_line(line: String, line_no: U32) -> ExportDecl?
+  lp_opt = types.index_of_byte(line, '(')
+  if lp_opt == nil
+    return nil
+  end
+  lp = lp_opt
+  rp_opt = find_matching_paren(line, lp)
+  if rp_opt == nil
+    return nil
+  end
+  rp = rp_opt
+  head = types.trim_chars(line.slice(0, lp).to_string, " \t")
+
+  last_sp_opt = last_index_of_any(head, " \t")
+  if last_sp_opt == nil
+    return nil
+  end
+  fname = types.trim_chars(head.slice(last_sp_opt + 1, head.len).to_string, " \t")
+  before_name = types.trim_chars(head.slice(0, last_sp_opt).to_string, " \t")
+
+  cc = CallingConv.winapi
+  raw_cc = "winapi"
+  first_sp_opt = index_of_any(before_name, " \t")
+  if first_sp_opt != nil
+    first_tok = before_name.slice(0, first_sp_opt).to_string
+    parsed_cc = types.calling_conv_from_string(first_tok)
+    if parsed_cc != nil
+      cc = parsed_cc
+      raw_cc = first_tok
+      before_name = types.trim_chars(before_name.slice(first_sp_opt + 1, before_name.len).to_string, " \t")
+    end
+  end
+
+  decl = ExportDecl.new(
+    fname,
+    "<api-db>",
+    line_no,
+    SourceKind.api_db,
+    cc,
+    raw_cc,
+    before_name,
+    types.resolve_type(before_name),
+    ""
+  )
+
+  pslice = types.trim_chars(line.slice(lp + 1, rp).to_string, " \t")
+  if pslice.len > 0 and pslice != "void"
+    parts = str.split(pslice, ',')
+    pi: Usize = 0
+    while pi < parts.len
+      p = types.trim_chars(parts[pi], " \t")
+      if p.len == 0
+        pi += 1
+        next
+      end
+      split = split_c_param_type_and_name(p)
+      decl.params.push(Param.new(split.name, split.type_name, types.resolve_type(split.type_name)))
+      pi += 1
+    end
+  end
+
+  decl
+end
+
+# Parses `.api` / `.dat` struct and function database definitions.
+def parse_api_database(source: String) -> ApiDatabase
+  db = ApiDatabase.new()
+  current_struct: ApiStructDef? = nil
+
+  lines = str.split(source, '\n')
+  li: Usize = 0
+  while li < lines.len
+    raw_line = lines[li]
+    line_no = (li + 1).to_u32
+    li += 1
+
+    no_c1 = raw_line
+    hash_opt = types.index_of_byte(raw_line, '#')
+    if hash_opt != nil
+      no_c1 = raw_line.slice(0, hash_opt).to_string
+    end
+    no_c2 = no_c1
+    slash_opt = str.index_of(no_c1, "//")
+    if slash_opt != nil
+      no_c2 = no_c1.slice(0, slash_opt).to_string
+    end
+    line = types.trim_chars(no_c2, " \t\r")
+    if line.len == 0
+      next
+    end
+
+    cs = current_struct
+    if cs != nil
+      if line == "}" or line == "};" or line == "end"
+        db.structs.push(cs)
+        current_struct = nil
+        next
+      end
+      field_line = str.trim_right(line, "; \t")
+      fdef_opt = parse_api_field_line(field_line)
+      if fdef_opt != nil
+        cs.fields.push(fdef_opt)
+      end
+      next
+    end
+
+    if str.starts_with(line, "struct ")
+      rest = types.trim_chars(line.slice(7, line.len).to_string, " \t")
+      toks = tokenize_any(rest, " \t{")
+      if toks.len == 0
+        next
+      end
+      sname = toks[0]
+      pack: U32 = 0
+      ti: Usize = 1
+      while ti < toks.len
+        tok = toks[ti]
+        if str.starts_with(tok, "pack=")
+          pack = parse_u32_dec(tok.slice(5, tok.len).to_string) ?? 0
+        end
+        ti += 1
+      end
+      current_struct = ApiStructDef.new(sname, pack)
+      next
+    end
+
+    if str.starts_with(line, "fn ")
+      rest = types.trim_chars(line.slice(3, line.len).to_string, " \t;")
+      fdecl_opt = parse_api_fn_line(rest, line_no)
+      if fdecl_opt != nil
+        db.functions.push(fdecl_opt)
+      end
+      next
+    end
+  end
+
+  cs_final = current_struct
+  if cs_final != nil
+    db.structs.push(cs_final)
+  end
+
+  db
+end
