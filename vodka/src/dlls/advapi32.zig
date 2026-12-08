@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE advapi32.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// From-scratch Apache-2.0 Security, Registry, SCM, ETW, EventLog, Credential Manager,
+// From-scratch BSD-3-Clause Security, Registry, SCM, ETW, EventLog, Credential Manager,
 // LSA, and CryptoAPI exports backed by core/sec_core.zig.
 
 const std = @import("std");

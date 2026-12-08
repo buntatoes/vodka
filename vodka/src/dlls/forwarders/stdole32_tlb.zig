@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // From-scratch Standard OLE 1.0 TypeLib DLL (stdole32.tlb) for Vodka.

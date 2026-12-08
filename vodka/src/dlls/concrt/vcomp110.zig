@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka from-scratch vcomp110.dll — Microsoft VC++ 2012 OpenMP 11.0 runtime.

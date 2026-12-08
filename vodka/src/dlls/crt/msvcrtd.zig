@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE msvcrtd.dll (Debug CRT version 60; x86_64, i386, aarch64).

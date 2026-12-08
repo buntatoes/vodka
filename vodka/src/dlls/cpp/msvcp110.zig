@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka from-scratch msvcp110.dll — Visual C++ 11.0 (2012) Standard C++ Library runtime.

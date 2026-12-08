@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Live PE64 Windowing, Drivers, XAudio2/X3DAudio, ACM/HID/Input & Media Foundation

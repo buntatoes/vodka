@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Per-thread Win32 message queue subsystem (`USER32` thread-affinity model) backed by Linux futexes.

@@ -126,7 +126,7 @@ The 3-tier layout provides a safe pipeline for maturing fixes without regressing
 1. Create `vodka/src/ntdll/games/g123456_example.zig`:
 
 ```zig
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 
 const std = @import("std");

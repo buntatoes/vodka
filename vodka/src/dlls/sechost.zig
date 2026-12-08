@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE sechost.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// From-scratch Apache-2.0 SCM, SDDL, Local Account Lookup, LSA, Credential Manager,
+// From-scratch BSD-3-Clause SCM, SDDL, Local Account Lookup, LSA, Credential Manager,
 // and ETW Trace Controller exports backed by core/sec_core.zig.
 
 const std = @import("std");

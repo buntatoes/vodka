@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka OpenGL / WGL Bridge (WGL -> host Linux GLX + Win64 -> SysV x86_64 OpenGL ABI

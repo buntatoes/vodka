@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Live PE64 NT/Security/WoW64/Kernel/Driver verification binary (vodka_phase2_nt_test.exe).

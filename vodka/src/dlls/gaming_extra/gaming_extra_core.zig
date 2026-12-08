@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Unified from-scratch Vodka Gaming/AMD GPU, DirectX/MF Extras, Speech/TTS,

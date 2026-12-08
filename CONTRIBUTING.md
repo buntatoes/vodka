@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **Vodka**! Testing and contributi
 
 ## Original Code & Licensing Rules
 
-1. **Apache License 2.0**: All contributions to Vodka's Zig, assembly, build, and documentation files (`build.zig`, `vodka/`, docs) are licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
+1. **BSD 3-Clause License**: All contributions to Vodka's Zig, assembly, H, build, and documentation files (`build.zig`, `vodka/`, docs) are licensed under the **BSD 3-Clause License** ([LICENSE](LICENSE)).
 2. **Original Code Only**: Vodka is a 100% standalone codebase built from scratch in Zig and inline assembly. Implement against public specifications (ELF, Linux syscalls, Wayland XML protocols, Vulkan, Win32/NT ABI behavior) and original tests; do not copy third-party LGPL/GPL C source code.
 3. **Verify Live Behavior**: New runtime capabilities should include unit tests and, where applicable, live cross-compiled PE32/PE64 verification tests.
 4. **Trademark**: The **Vodka** name, wordmark, and logo (`assets/vodka-logo.png`) are **All Rights Reserved**.
@@ -41,7 +41,7 @@ If you are reporting an issue with a specific game, please open a GitHub issue o
 
 ## Pull Request Checklist
 
-- Include SPDX headers (`// SPDX-License-Identifier: Apache-2.0`) on new source files.
+- Include SPDX headers (`// SPDX-License-Identifier: BSD-3-Clause`) on new source files.
 - Keep `vodka-preloader` freestanding (`link_libc = false`) with zero dynamic dependencies and zero ELF relocations.
 - Follow the 3-tier compatibility architecture ([docs/GAME_HOOKS.md](docs/GAME_HOOKS.md)): place universal Win32/NT/WSI fixes in Core, shared engine hooks in `vodka/src/ntdll/engines/`, and title-specific flags or direct `GameHooks` strictly in isolated `vodka/src/ntdll/games/g<appid>_<slug>.zig` modules.
 - Add unit tests for every new parser, wire codec, kernel primitive, or math helper.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // From-scratch Windows PE lz32.dll — Microsoft SZDD LZSS ring-buffer decompression and LZ file API.
