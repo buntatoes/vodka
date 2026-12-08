@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Universal Win32, UCRT, MSVCP140 (C++14/17/20 STL), OLEAUT32, and WLDAP32

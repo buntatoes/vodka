@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // From-scratch Vodka native Windows PE d3d12core.dll (Direct3D 12 Agility SDK Core).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Tier 3 Isolated Vodka Runtime Profile: 9 Kings (Steam AppID 2784470).

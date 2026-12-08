@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Unified from-scratch Vodka Audio, ACM Codec, DirectSound, DirectMusic, MCI,
@@ -1123,7 +1123,7 @@ pub fn acmDriverDetailsAImpl(hadid: usize, padd: ?*AcmDriverDetailsA, _: u32) u3
             _ = copyAscii(drv.short_name, &out.szShortName);
             _ = copyAscii(drv.long_name, &out.szLongName);
             _ = copyAscii("Copyright (c) 2026 buntatoes", &out.szCopyright);
-            _ = copyAscii("Apache-2.0", &out.szLicensing);
+            _ = copyAscii("BSD-3-Clause", &out.szLicensing);
             _ = copyAscii("From-scratch Vodka ACM audio codec", &out.szFeatures);
             return MMSYSERR_NOERROR;
         }
@@ -1148,7 +1148,7 @@ pub fn acmDriverDetailsWImpl(hadid: usize, padd: ?*AcmDriverDetailsW, _: u32) u3
             _ = copyUtf16(drv.short_name, &out.szShortName);
             _ = copyUtf16(drv.long_name, &out.szLongName);
             _ = copyUtf16("Copyright (c) 2026 buntatoes", &out.szCopyright);
-            _ = copyUtf16("Apache-2.0", &out.szLicensing);
+            _ = copyUtf16("BSD-3-Clause", &out.szLicensing);
             _ = copyUtf16("From-scratch Vodka ACM audio codec", &out.szFeatures);
             return MMSYSERR_NOERROR;
         }

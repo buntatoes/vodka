@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="assets/badges/license-apache2.svg" /></a>
+  <a href="LICENSE"><img alt="License: BSD-3-Clause" src="assets/badges/license-bsd3.svg" /></a>
   <img alt="Language: Zig" src="assets/badges/language-zig.svg" />
   <img alt="API: Vulkan 1.4" src="assets/badges/api-vulkan14.svg" />
 </p>
@@ -25,7 +25,7 @@
 
 ## Overview
 
-**Vodka** is an early-alpha, standalone Windows compatibility runtime built from scratch in **Zig**, **inline assembly**, and **H** under the **Apache License 2.0**, with zero external C/LGPL runtime dependencies.
+**Vodka** is an early-alpha, standalone Windows compatibility runtime built from scratch in **Zig**, **inline assembly**, and **H** under the **BSD 3-Clause License**, with zero external C/LGPL runtime dependencies.
 
 ### Architecture & Key Capabilities
 
@@ -58,12 +58,12 @@ VODKAPREFIX=~/.vodka ./zig-out/bin/vodka hostname.exe
 
 ## Ecosystem
 
-Vodka serves as the standalone Windows/NT runtime core of the Apache-2.0 Pisco compatibility stack:
+Vodka serves as the standalone Windows/NT runtime core of the BSD-3-Clause Pisco compatibility stack:
 
 - **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher & regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
 - **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8–12 & DXGI to Vulkan 1.3/1.4 translation layer in Zig and H.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW ASR engine in H.
-- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion Apache-2.0 geometry/math (`libgraphene-1.0` in H), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly) libraries.
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `Apache-2.0`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `Apache-2.0`) libraries.
 
 ## Documentation & Issue Reporting
 
@@ -72,8 +72,8 @@ Vodka serves as the standalone Windows/NT runtime core of the Apache-2.0 Pisco c
 
 ## Licensing & Trademark
 
-- **Code License (Apache License 2.0):** All original source code in this repository is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE), `Copyright (c) 2026 buntatoes`.
-- **Name & Logo (All Rights Reserved):** The **Vodka** name, wordmark, and logo (`assets/vodka-logo.png`) are `Copyright (c) 2026 buntatoes. All rights reserved.` The Apache License 2.0 does not grant rights to use the Vodka name or logo except as required for reasonable and customary attribution.
+- **Code License (BSD 3-Clause):** All original source code in this repository is licensed under the **BSD 3-Clause License** — see [LICENSE](LICENSE), `Copyright (c) 2026 buntatoes`.
+- **Name & Logo (All Rights Reserved):** The **Vodka** name, wordmark, and logo (`assets/vodka-logo.png`) are `Copyright (c) 2026 buntatoes. All rights reserved.` The BSD 3-Clause License does not grant rights to use the Vodka name or logo except as required for reasonable and customary attribution.
 
 ## Trademarks & Non-Affiliation
 

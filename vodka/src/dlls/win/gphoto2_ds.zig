@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka from-scratch gphoto2.ds (TWAIN 2.x PTP/Digital Camera Data Source).

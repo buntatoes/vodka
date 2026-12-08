@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Win32 Registry & Security thunks (advapi32.dll -> libvodka_ntdll.so -> vodkaserver).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Unified from-scratch Vodka Web, XML, HTML Help, Scripting, URI, and MIME Engine (web_core.zig).

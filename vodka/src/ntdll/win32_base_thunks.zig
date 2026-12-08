@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Core Win32, Advapi32, WinRT, CRT, VC++ runtime, OLE32/OLEAUT32, Shell32,

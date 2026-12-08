@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Unified from-scratch Vodka Vulkan/Direct3D Graphics Core (gfx_core.zig).

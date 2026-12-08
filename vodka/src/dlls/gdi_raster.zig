@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka pure-Zig GDI32 2D software rasterizer, BitBlt/StretchBlt ROP3 engine,

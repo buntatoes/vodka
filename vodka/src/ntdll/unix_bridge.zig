@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka PE-to-Unix host module ABI bridge (`unix_bridge.zig`).
 //
-// Provides a clean, from-scratch Apache-2.0 registry and Win64-to-SysV
+// Provides a clean, from-scratch BSD-3-Clause registry and Win64-to-SysV
 // calling-convention boundary so Windows PE modules (including Vodka-native
 // bridges like Campari/Potato or locally installed host compatibility modules
 // resolved from VODKADLLPATH) can load a companion Linux `.so` and invoke its

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Live PE64 CRT/C++/ConcRT/OpenMP verification binary (vodka_phase3_crt_test.exe).

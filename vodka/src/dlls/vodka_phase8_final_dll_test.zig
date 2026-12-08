@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Live PE64 Enterprise, System Services & 16-Bit/VxD verification binary (vodka_phase8_final_dll_test.exe).

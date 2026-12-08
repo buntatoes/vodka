@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Live 32-bit x86 (i386-windows) PE32 WoW64 verification executable (vodka_wow64_smoke.exe).

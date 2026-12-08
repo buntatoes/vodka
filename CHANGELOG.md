@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Updated `VODKADLLPATH` lookup priority and strict per-DLL override routing.
 - Isolated per-game compatibility hooks and overrides from Tier 1 core runtime paths to prevent cross-title regressions.
 - Standardized repository licensing, CLI banners, badges, and static documentation.
+- Relicensed Vodka from `Apache-2.0` to `BSD-3-Clause` across `LICENSE`, `NOTICE`, badges, documentation, `szLicensing`, and source SPDX headers.
 
 ### Fixed
 - Fresh host source-build launch failure when launching games through Pisco.

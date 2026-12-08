@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vodka native Windows PE ntdll.dll (cross-compiled to x86_64, i386, aarch64 Windows PE).
-// From-scratch Apache-2.0 implementation of NT runtime library (Rtl*, Nt*, Zw*, Tp*, Ldr*).
+// From-scratch BSD-3-Clause implementation of NT runtime library (Rtl*, Nt*, Zw*, Tp*, Ldr*).
 
 const std = @import("std");
 const builtin = @import("builtin");
