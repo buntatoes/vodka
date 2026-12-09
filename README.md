@@ -5,7 +5,7 @@
 <h1 align="center">Vodka</h1>
 
 <p align="center">
-  A standalone Windows compatibility runtime built from scratch in <strong>Zig</strong>, <strong>inline assembly</strong>, and <strong>H</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>. This tool is aimed as an alternative for Linux/FreeBSD without many dependencies compared to Valve's Proton.
+  A standalone Windows compatibility runtime built from scratch in <strong>Zig</strong>, <strong>inline assembly</strong>, and <strong>H</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>. This tool is aimed as an alternative for Linux/FreeBSD without many dependencies compared to Valve's Proton or Wine which it uses
 </p>
 
 <p align="center">
