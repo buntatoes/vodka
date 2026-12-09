@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "kernel/kdrv_core" as core
+
+@[callconv("winapi")]
+@[nogc]
+def test_device_dispatch(_dev: Ptr[core.DeviceObject], pkt: Ptr[core.Irp]) -> I32
+  pkt.io_status.status = abi.status_success
+  pkt.io_status.information = 42
+  core.io_complete_request(bitcast[Ptr[core.Irp]?](pkt), 0)
+  abi.status_success
+end
+
+def test_kdrv_core() -> Void
+  tag: U32 = 0x52444B56
+  mem = core.ex_allocate_pool_with_tag(0, 256, tag)
+  t.assert(mem != nil, "pool alloc")
+  stats_before = core.ex_query_pool_usage(tag)
+  t.assert_eq(stats_before.allocated_bytes, 256.to_usize, "pool bytes")
+  t.assert_eq(stats_before.allocation_count, 1.to_usize, "pool count")
+  core.ex_free_pool_with_tag(mem, tag)
+  stats_after = core.ex_query_pool_usage(tag)
+  t.assert_eq(stats_after.allocation_count, 0.to_usize, "pool freed")
+
+  la = core.NpagedLookasideList.zero()
+  core.ex_initialize_npaged_lookaside_list(&la, nil, nil, 0, 64, tag, 4)
+  a1 = core.ex_allocate_from_npaged_lookaside_list(&la)
+  t.assert(a1 != nil, "la alloc")
+  core.ex_free_to_npaged_lookaside_list(&la, a1)
+  a2 = core.ex_allocate_from_npaged_lookaside_list(&la)
+  t.assert_eq(bitcast[Usize](a1), bitcast[Usize](a2), "lookaside reuse")
+  core.ex_free_to_npaged_lookaside_list(&la, a2)
+  core.ex_delete_npaged_lookaside_list(&la)
+
+  drv = core.DriverObject.zero()
+  drv.major_function[core.irp_mj_device_control.to_usize] = bitcast[Ptr[Void]?](&test_device_dispatch)
+
+  dev_w = StaticArray[U16, 32].zero()
+  dn_len = utf16.str_to_utf16_buf("\\Device\\HoxxesDrill0", &dev_w[0], 32)
+  dev_name = core.KernelUnicodeString.new((dn_len * 2).to_u16, ((dn_len + 1) * 2).to_u16, bitcast[Ptr[U16]?](&dev_w[0]))
+
+  sym_w = StaticArray[U16, 32].zero()
+  sn_len = utf16.str_to_utf16_buf("\\DosDevices\\Hoxxes0", &sym_w[0], 32)
+  sym_name = core.KernelUnicodeString.new((sn_len * 2).to_u16, ((sn_len + 1) * 2).to_u16, bitcast[Ptr[U16]?](&sym_w[0]))
+
+  dev_ptr: Ptr[core.DeviceObject]? = nil
+  t.assert_eq(core.io_create_device(bitcast[Ptr[core.DriverObject]?](&drv), 64, bitcast[Ptr[core.KernelUnicodeString]?](&dev_name), 0x22, 0, 0, &dev_ptr), abi.status_success, "io create device")
+  t.assert(dev_ptr != nil, "dev_ptr")
+  t.assert_eq(core.io_create_symbolic_link(&sym_name, &dev_name), abi.status_success, "symlink")
+
+  resolved: Ptr[core.DeviceObject]? = nil
+  t.assert_eq(core.io_get_device_object_pointer(&sym_name, 0x80000000.to_u32, nil, &resolved), abi.status_success, "resolve symlink")
+  t.assert_eq(bitcast[Usize](dev_ptr), bitcast[Usize](resolved), "resolved match")
+
+  irp_opt = core.io_allocate_irp(2, 0)
+  t.assert(irp_opt != nil, "irp alloc")
+  pkt = bitcast[Ptr[core.Irp]](irp_opt)
+  ev = core.KEvent.zero()
+  core.ke_initialize_event(&ev, 0, 0)
+  pkt.user_event = bitcast[Ptr[core.KEvent]?](&ev)
+  next_loc = bitcast[Ptr[core.IoStackLocation]](core.io_get_next_irp_stack_location(pkt))
+  next_loc.major_function = core.irp_mj_device_control
+  t.assert_eq(core.io_call_driver(dev_ptr, irp_opt), abi.status_success, "call driver")
+  t.assert_eq(pkt.io_status.information, 42.to_usize, "irp info")
+  t.assert_eq(core.ke_read_state_event(&ev), 1, "event signaled")
+  t.assert_eq(core.ke_wait_for_single_object(bitcast[Ptr[Void]?](&ev), 0, 0, 0, nil), core.status_wait_0, "wait event")
+  core.io_free_irp(irp_opt)
+
+  t.assert_eq(core.io_delete_symbolic_link(&sym_name), abi.status_success, "del symlink")
+  core.io_delete_device(dev_ptr)
+
+  sl: Usize = 0
+  core.ke_initialize_spin_lock(&sl)
+  old_irql: U8 = core.passive_level
+  core.ke_acquire_spin_lock(&sl, &old_irql)
+  t.assert_eq(core.ke_get_current_irql(), core.dispatch_level, "irql raised")
+  core.ke_release_spin_lock(&sl, old_irql)
+  t.assert_eq(core.ke_get_current_irql(), core.passive_level, "irql restored")
+
+  kh: Usize = 0
+  t.assert_eq(core.zw_create_or_open_key(&kh, bitcast[Ptr[core.KernelUnicodeString]?](&dev_name), true), abi.status_success, "zw key")
+  vbytes: StaticArray[U8, 4] = [1, 2, 3, 4]
+  t.assert_eq(core.zw_set_value_key(kh, &sym_name, 4, bitcast[Ptr[U8]?](&vbytes[0]), 4), abi.status_success, "zw set")
+  out_buf = StaticArray[U8, 64].zero()
+  res_len: U32 = 0
+  t.assert_eq(core.zw_query_value_key(kh, &sym_name, 2, bitcast[Ptr[U8]?](&out_buf[0]), 64, &res_len), abi.status_success, "zw query")
+  t.assert_eq(res_len, 16.to_u32, "zw res len")
+  t.assert_eq(core.zw_close(kh), abi.status_success, "zw close")
+end

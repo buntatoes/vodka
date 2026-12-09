@@ -1,0 +1,2035 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Window manager core state, classes, HWNDs, message queue, timers, caret, clipboard, menus, monitors, DPI.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "win/win_types" as wt
+import "win/win_gdi" as wg
+
+const max_classes: Usize = 64
+const max_windows: Usize = 64
+const max_props_per_win: Usize = 16
+const max_msg_queue: Usize = 256
+const max_timers: Usize = 32
+const max_clipboard_slots: Usize = 16
+const max_clipboard_formats: Usize = 32
+const max_menus: Usize = 32
+const max_menu_items: Usize = 32
+
+struct WndClassSlot
+  used: Bool
+  atom: U16
+  style: U32
+  wndproc: Usize
+  cls_extra: I32
+  wnd_extra: I32
+  instance: Usize
+  icon: Usize
+  icon_sm: Usize
+  cursor: Usize
+  bg_brush: Usize
+  name_len: Usize
+  name: StaticArray[U8, 64]
+end
+
+struct WinPropSlot
+  used: Bool
+  name_len: Usize
+  name: StaticArray[U8, 48]
+  value: Usize
+end
+
+struct WindowSlot
+  used: Bool
+  hwnd: Usize
+  class_atom: U16
+  parent: Usize
+  menu: Usize
+  instance: Usize
+  style: U32
+  ex_style: U32
+  wndproc: Usize
+  userdata: Isize
+  control_id: Isize
+  rect: Rect
+  visible: Bool
+  enabled: Bool
+  needs_paint: Bool
+  dirty_rect: Rect
+  dpi: U32
+  title_len: Usize
+  title: StaticArray[U16, 128]
+  props: StaticArray[WinPropSlot, 16]
+  dwm_margins: Margins
+  dwm_dark_mode: U32
+  dwm_corner_pref: U32
+  dwm_border_color: U32
+  dwm_caption_color: U32
+  dwm_text_color: U32
+  dwm_backdrop: U32
+  dwm_nc_rendering: U32
+  window_dc: Usize
+end
+
+struct TimerSlot
+  used: Bool
+  hwnd: Usize
+  id: Usize
+  elapse_ms: U32
+  proc: Usize
+  fired: Bool
+end
+
+struct ClipboardEntry
+  used: Bool
+  format: U32
+  handle: Usize
+end
+
+struct CustomClipFormat
+  used: Bool
+  id: U32
+  name_len: Usize
+  name: StaticArray[U8, 64]
+end
+
+struct MenuItem
+  used: Bool
+  flags: U32
+  id_or_submenu: Usize
+  text_len: Usize
+  text: StaticArray[U8, 64]
+end
+
+struct MenuSlot
+  used: Bool
+  handle: Usize
+  is_popup: Bool
+  count: Usize
+  items: StaticArray[MenuItem, 32]
+end
+
+struct CaretState
+  hwnd: Usize
+  width: I32
+  height: I32
+  pos: Point
+  visible: Bool
+end
+
+g_wm_initialized: Bool = false
+g_classes: StaticArray[WndClassSlot, 64] = StaticArray[WndClassSlot, 64].zero()
+g_next_atom: U16 = 0xC001
+
+g_windows: StaticArray[WindowSlot, 64] = StaticArray[WindowSlot, 64].zero()
+g_zorder: StaticArray[Usize, 64] = StaticArray[Usize, 64].zero()
+g_zorder_len: Usize = 0
+g_next_hwnd: Usize = 0x00010010
+
+g_focus_hwnd: Usize = 0
+g_foreground_hwnd: Usize = 0
+g_capture_hwnd: Usize = 0
+
+g_msg_queue: StaticArray[Msg, 256] = StaticArray[Msg, 256].zero()
+g_msg_head: Usize = 0
+g_msg_count: Usize = 0
+g_quit_posted: Bool = false
+g_quit_code: Usize = 0
+g_tick_counter: U32 = 1000
+
+g_timers: StaticArray[TimerSlot, 32] = StaticArray[TimerSlot, 32].zero()
+g_caret: CaretState = CaretState.new(0, 2, 16, Point.zero(), false)
+
+g_clip_open: Bool = false
+g_clip_owner: Usize = 0
+g_clip_entries: StaticArray[ClipboardEntry, 16] = StaticArray[ClipboardEntry, 16].zero()
+g_clip_formats: StaticArray[CustomClipFormat, 32] = StaticArray[CustomClipFormat, 32].zero()
+g_next_clip_format: U32 = 0xC000
+
+g_menus: StaticArray[MenuSlot, 32] = StaticArray[MenuSlot, 32].zero()
+g_next_menu_handle: Usize = 0x00030001
+
+g_cursor_pos: Point = Point.new(960, 540)
+g_current_cursor: Usize = 0x00040001
+g_key_state: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_dpi_aware: Bool = false
+g_dpi_context: Isize = -1
+
+@[nogc]
+@[callconv("winapi")]
+def default_wnd_proc(hwnd: Usize, message: U32, w_param: Usize, l_param: Isize) -> Isize
+  def_window_proc(hwnd, message, w_param, l_param)
+end
+
+@[nogc]
+def find_class_locked(name: ByteSpan) -> Ptr[WndClassSlot]?
+  i: Usize = 0
+  while i < max_classes
+    c = &g_classes[i]
+    if c.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&c.name[0]), c.name_len), name)
+      return c
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_class_by_atom_locked(atom: U16) -> Ptr[WndClassSlot]?
+  i: Usize = 0
+  while i < max_classes
+    c = &g_classes[i]
+    if c.used and c.atom == atom
+      return c
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_window_locked_ptr(hwnd: Usize) -> Ptr[WindowSlot]?
+  if hwnd == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < max_windows
+    w = &g_windows[i]
+    if w.used and w.hwnd == hwnd
+      return w
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def register_class_locked(
+  name: ByteSpan,
+  style: U32,
+  wndproc: Usize,
+  cls_extra: I32,
+  wnd_extra: I32,
+  instance: Usize,
+  icon: Usize,
+  icon_sm: Usize,
+  cursor: Usize,
+  bg_brush: Usize
+) -> U16
+  if name.len == 0
+    return 0
+  end
+  existing = find_class_locked(name)
+  if existing != nil
+    return bitcast[Ptr[WndClassSlot]](existing).atom
+  end
+  i: Usize = 0
+  while i < max_classes
+    c = &g_classes[i]
+    if !c.used
+      atom = g_next_atom
+      next_a = g_next_atom.to_u32 + 1
+      if next_a > 0xFFFF or next_a < 0xC001
+        g_next_atom = 0xC001
+      else
+        g_next_atom = next_a.to_u16
+      end
+      c.used = true
+      c.atom = atom
+      c.style = style
+      c.wndproc = wndproc
+      c.cls_extra = cls_extra
+      c.wnd_extra = wnd_extra
+      c.instance = instance
+      c.icon = icon
+      c.icon_sm = icon_sm
+      c.cursor = cursor
+      c.bg_brush = bg_brush
+      c.name_len = wt.copy_name_ascii(name, &c.name[0], 64)
+      return atom
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def register_builtin_class(name_str: String, proc_addr: Usize) -> Void
+  _ = register_class_locked(wt.span_from_str(name_str), 0, proc_addr, 0, 0, 0, 0, 0, 0, 0)
+end
+
+@[nogc]
+def ensure_wm_init_locked() -> Void
+  if g_wm_initialized
+    return
+  end
+  g_wm_initialized = true
+  proc_addr = bitcast[Usize](&default_wnd_proc)
+  register_builtin_class("VodkaDesktop", proc_addr)
+  register_builtin_class("BUTTON", proc_addr)
+  register_builtin_class("EDIT", proc_addr)
+  register_builtin_class("STATIC", proc_addr)
+  register_builtin_class("LISTBOX", proc_addr)
+  register_builtin_class("COMBOBOX", proc_addr)
+  register_builtin_class("SCROLLBAR", proc_addr)
+  register_builtin_class("MDICLIENT", proc_addr)
+  register_builtin_class("#32770", proc_addr)
+end
+
+@[nogc]
+def enqueue_msg_locked(msg_in: Msg) -> Void
+  if g_msg_count >= max_msg_queue
+    g_msg_head = (g_msg_head + 1) % max_msg_queue
+    g_msg_count -= 1
+  end
+  idx = (g_msg_head + g_msg_count) % max_msg_queue
+  m = msg_in
+  g_tick_counter += 1
+  if m.time == 0
+    m.time = g_tick_counter
+  end
+  m.pt = g_cursor_pos
+  g_msg_queue[idx] = m
+  g_msg_count += 1
+end
+
+@[nogc]
+def compute_client_rect(w: Ptr[WindowSlot]) -> Rect
+  width = w.rect.right - w.rect.left
+  height = w.rect.bottom - w.rect.top
+  if (w.style & wt.ws_caption) == wt.ws_caption
+    height = wt.max_i32(0, height - 23)
+  end
+  if (w.style & wt.ws_thickframe) != 0
+    width = wt.max_i32(0, width - 16)
+    height = wt.max_i32(0, height - 16)
+  elsif (w.style & wt.ws_border) != 0
+    width = wt.max_i32(0, width - 2)
+    height = wt.max_i32(0, height - 2)
+  end
+  Rect.new(0, 0, wt.max_i32(0, width), wt.max_i32(0, height))
+end
+
+@[nogc]
+def get_window_dc_locked(w: Ptr[WindowSlot]) -> Usize
+  if w.window_dc == 0
+    w.window_dc = wg.create_dc_locked(w.hwnd, false)
+  end
+  w.window_dc
+end
+
+@[nogc]
+def bring_to_top_locked(hwnd: Usize) -> Void
+  found: Bool = false
+  found_idx: Usize = 0
+  i: Usize = 0
+  while i < g_zorder_len
+    if g_zorder[i] == hwnd
+      found = true
+      found_idx = i
+      break
+    end
+    i += 1
+  end
+  if found
+    j = found_idx
+    while j + 1 < g_zorder_len
+      g_zorder[j] = g_zorder[j + 1]
+      j += 1
+    end
+    g_zorder[g_zorder_len - 1] = hwnd
+  elsif g_zorder_len < max_windows
+    g_zorder[g_zorder_len] = hwnd
+    g_zorder_len += 1
+  end
+end
+
+@[nogc]
+def remove_from_zorder_locked(hwnd: Usize) -> Void
+  i: Usize = 0
+  while i < g_zorder_len
+    if g_zorder[i] == hwnd
+      j = i
+      while j + 1 < g_zorder_len
+        g_zorder[j] = g_zorder[j + 1]
+        j += 1
+      end
+      g_zorder_len -= 1
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def register_class_span(
+  name: ByteSpan,
+  style: U32,
+  wndproc: Usize,
+  cls_extra: I32,
+  wnd_extra: I32,
+  instance: Usize,
+  icon: Usize,
+  icon_sm: Usize,
+  cursor: Usize,
+  bg_brush: Usize
+) -> U16
+  abi.spin_lock(&wt.g_lock)
+  ensure_wm_init_locked()
+  atom = register_class_locked(name, style, wndproc, cls_extra, wnd_extra, instance, icon, icon_sm, cursor, bg_brush)
+  abi.spin_unlock(&wt.g_lock)
+  atom
+end
+
+@[nogc]
+def unregister_class_span(name: ByteSpan) -> I32
+  abi.spin_lock(&wt.g_lock)
+  ensure_wm_init_locked()
+  cp = find_class_locked(name)
+  if cp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  bitcast[Ptr[WndClassSlot]](cp).used = false
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def create_window(
+  ex_style: U32,
+  use_atom: Bool,
+  class_atom: U16,
+  class_name: ByteSpan,
+  title_w: Ptr[U16]?,
+  title_len: Usize,
+  style: U32,
+  x_in: I32,
+  y_in: I32,
+  w_in: I32,
+  h_in: I32,
+  parent: Usize,
+  menu: Usize,
+  instance: Usize
+) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  ensure_wm_init_locked()
+  cp: Ptr[WndClassSlot]? = nil
+  if use_atom
+    cp = find_class_by_atom_locked(class_atom)
+  else
+    cp = find_class_locked(class_name)
+  end
+  if cp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  cls = bitcast[Ptr[WndClassSlot]](cp)
+
+  cw_usedefault: I32 = bitcast[I32](0x80000000.to_u32)
+  x = x_in
+  if x_in == cw_usedefault
+    x = 100
+  end
+  y = y_in
+  if y_in == cw_usedefault
+    y = 100
+  end
+  width = w_in
+  if w_in == cw_usedefault or w_in <= 0
+    width = 640
+  end
+  height = h_in
+  if h_in == cw_usedefault or h_in <= 0
+    height = 480
+  end
+
+  hwnd: Usize = 0
+  wndproc: Usize = 0
+  i: Usize = 0
+  while i < max_windows
+    slot = &g_windows[i]
+    if !slot.used
+      hwnd = g_next_hwnd
+      g_next_hwnd += 4
+      vis = (style & wt.ws_visible) != 0
+      slot.used = true
+      slot.hwnd = hwnd
+      slot.class_atom = cls.atom
+      slot.parent = parent
+      slot.menu = menu
+      slot.instance = instance
+      slot.style = style
+      slot.ex_style = ex_style
+      slot.wndproc = cls.wndproc
+      slot.userdata = 0
+      slot.control_id = bitcast[Isize](menu)
+      slot.rect = Rect.new(x, y, x + width, y + height)
+      slot.visible = vis
+      slot.enabled = (style & wt.ws_disabled) == 0
+      slot.needs_paint = vis
+      slot.dirty_rect = Rect.new(0, 0, width, height)
+      slot.dpi = 96
+      slot.dwm_margins = Margins.zero()
+      slot.dwm_dark_mode = 0
+      slot.dwm_corner_pref = 0
+      slot.dwm_border_color = 0xFFFFFFFF
+      slot.dwm_caption_color = 0xFFFFFFFF
+      slot.dwm_text_color = 0xFFFFFFFF
+      slot.dwm_backdrop = 0
+      slot.dwm_nc_rendering = 1
+      slot.window_dc = 0
+      pi: Usize = 0
+      while pi < max_props_per_win
+        slot.props[pi].used = false
+        pi += 1
+      end
+      tlen = wt.min_usize(title_len, 127)
+      if tlen > 0 and title_w != nil
+        wt.copy_u16(&slot.title[0], bitcast[Ptr[U16]](title_w), tlen)
+      end
+      slot.title[tlen] = 0
+      slot.title_len = tlen
+      bring_to_top_locked(hwnd)
+      if vis
+        g_foreground_hwnd = hwnd
+        g_focus_hwnd = hwnd
+      end
+      wndproc = cls.wndproc
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+
+  if hwnd == 0
+    return 0
+  end
+  if wndproc != 0
+    proc = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, U32, Usize, Isize) -> Isize](wndproc)
+    _ = proc(hwnd, wt.wm_nccreate, 0, 0)
+    _ = proc(hwnd, wt.wm_create, 0, 0)
+  end
+  hwnd
+end
+
+@[nogc]
+def destroy_window(hwnd: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  wndproc = bitcast[Ptr[WindowSlot]](wp).wndproc
+  abi.spin_unlock(&wt.g_lock)
+
+  if wndproc != 0
+    proc = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, U32, Usize, Isize) -> Isize](wndproc)
+    _ = proc(hwnd, wt.wm_destroy, 0, 0)
+    _ = proc(hwnd, wt.wm_ncdestroy, 0, 0)
+  end
+
+  abi.spin_lock(&wt.g_lock)
+  wp2 = find_window_locked_ptr(hwnd)
+  if wp2 == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp2)
+  if w.window_dc != 0
+    _ = wg.delete_dc_locked(w.window_dc)
+  end
+  w.used = false
+  remove_from_zorder_locked(hwnd)
+  if g_focus_hwnd == hwnd
+    g_focus_hwnd = 0
+  end
+  if g_foreground_hwnd == hwnd
+    g_foreground_hwnd = 0
+  end
+  if g_capture_hwnd == hwnd
+    g_capture_hwnd = 0
+  end
+  ti: Usize = 0
+  while ti < max_timers
+    if g_timers[ti].used and g_timers[ti].hwnd == hwnd
+      g_timers[ti].used = false
+    end
+    ti += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def is_window(hwnd: Usize) -> I32
+  if hwnd == 0
+    return 0
+  end
+  if hwnd == wt.desktop_hwnd
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  found = find_window_locked_ptr(hwnd) != nil
+  abi.spin_unlock(&wt.g_lock)
+  if found
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def is_window_visible(hwnd: Usize) -> I32
+  if hwnd == wt.desktop_hwnd
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  vis = bitcast[Ptr[WindowSlot]](wp).visible
+  abi.spin_unlock(&wt.g_lock)
+  if vis
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def show_window(hwnd: Usize, cmd: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  prev: I32 = 0
+  if w.visible
+    prev = 1
+  end
+  make_vis = cmd != wt.sw_hide
+  w.visible = make_vis
+  if make_vis
+    w.style = w.style | wt.ws_visible
+    w.needs_paint = true
+    w.dirty_rect = compute_client_rect(w)
+    bring_to_top_locked(hwnd)
+    g_foreground_hwnd = hwnd
+  else
+    w.style = w.style & (0xFFFFFFFF.to_u32 ^ wt.ws_visible)
+  end
+  vis_wparam: Usize = 0
+  if make_vis
+    vis_wparam = 1
+  end
+  enqueue_msg_locked(Msg.new(hwnd, wt.wm_showwindow, vis_wparam, 0, 0, Point.zero()))
+  abi.spin_unlock(&wt.g_lock)
+  prev
+end
+
+@[nogc]
+def update_window(hwnd: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  needs_paint = w.needs_paint
+  wndproc = w.wndproc
+  abi.spin_unlock(&wt.g_lock)
+  if needs_paint and wndproc != 0
+    proc = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, U32, Usize, Isize) -> Isize](wndproc)
+    _ = proc(hwnd, wt.wm_paint, 0, 0)
+  end
+  1
+end
+
+@[nogc]
+def enable_window(hwnd: Usize, enable: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  was_disabled: I32 = 0
+  if !w.enabled
+    was_disabled = 1
+  end
+  w.enabled = enable != 0
+  if w.enabled
+    w.style = w.style & (0xFFFFFFFF.to_u32 ^ wt.ws_disabled)
+  else
+    w.style = w.style | wt.ws_disabled
+  end
+  en_wp: Usize = 0
+  if w.enabled
+    en_wp = 1
+  end
+  enqueue_msg_locked(Msg.new(hwnd, wt.wm_enable, en_wp, 0, 0, Point.zero()))
+  abi.spin_unlock(&wt.g_lock)
+  was_disabled
+end
+
+@[nogc]
+def get_window_rect(hwnd: Usize, rect_in: Ptr[Rect]?) -> I32
+  if rect_in == nil
+    return 0
+  end
+  out = bitcast[Ptr[Rect]](rect_in)
+  if hwnd == wt.desktop_hwnd
+    out[0] = Rect.new(0, 0, 1920, 1080)
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  out[0] = bitcast[Ptr[WindowSlot]](wp).rect
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def get_client_rect(hwnd: Usize, rect_in: Ptr[Rect]?) -> I32
+  if rect_in == nil
+    return 0
+  end
+  out = bitcast[Ptr[Rect]](rect_in)
+  if hwnd == wt.desktop_hwnd
+    out[0] = Rect.new(0, 0, 1920, 1080)
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  out[0] = compute_client_rect(bitcast[Ptr[WindowSlot]](wp))
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def move_window(hwnd: Usize, x: I32, y: I32, width: I32, height: I32, repaint: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  cw = wt.max_i32(0, width)
+  ch = wt.max_i32(0, height)
+  w.rect = Rect.new(x, y, x + cw, y + ch)
+  if repaint != 0
+    w.needs_paint = true
+    w.dirty_rect = compute_client_rect(w)
+  end
+  lp_size = (ch.to_usize << 16) | (cw.to_usize & 0xFFFF)
+  enqueue_msg_locked(Msg.new(hwnd, wt.wm_size, 0, bitcast[Isize](lp_size), 0, Point.zero()))
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_window_pos(hwnd: Usize, _after: Usize, x: I32, y: I32, cx: I32, cy: I32, flags: U32) -> I32
+  swp_nosize: U32 = 0x0001
+  swp_nomove: U32 = 0x0002
+  swp_nozorder: U32 = 0x0004
+  swp_showwindow: U32 = 0x0040
+  swp_hidewindow: U32 = 0x0080
+
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  left = w.rect.left
+  top = w.rect.top
+  width = w.rect.right - w.rect.left
+  height = w.rect.bottom - w.rect.top
+  if (flags & swp_nomove) == 0
+    left = x
+    top = y
+  end
+  if (flags & swp_nosize) == 0
+    width = wt.max_i32(0, cx)
+    height = wt.max_i32(0, cy)
+  end
+  w.rect = Rect.new(left, top, left + width, top + height)
+  if (flags & swp_nozorder) == 0
+    bring_to_top_locked(hwnd)
+  end
+  if (flags & swp_showwindow) != 0
+    w.visible = true
+    w.style = w.style | wt.ws_visible
+    w.needs_paint = true
+  end
+  if (flags & swp_hidewindow) != 0
+    w.visible = false
+    w.style = w.style & (0xFFFFFFFF.to_u32 ^ wt.ws_visible)
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_window_text_w(hwnd: Usize, text: Ptr[U16]?) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  tlen = utf16.len_w(text)
+  n = wt.min_usize(tlen, 127)
+  if n > 0 and text != nil
+    wt.copy_u16(&w.title[0], bitcast[Ptr[U16]](text), n)
+  end
+  w.title[n] = 0
+  w.title_len = n
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_window_text_a(hwnd: Usize, text: Ptr[U8]?) -> I32
+  wbuf: StaticArray[U16, 128] = StaticArray[U16, 128].zero()
+  if text != nil
+    alen = utf16.len_a(text)
+    _ = utf16.ascii_to_utf16_buf(bitcast[Ptr[U8]](text), alen, &wbuf[0], 128)
+  end
+  set_window_text_w(hwnd, bitcast[Ptr[U16]?](&wbuf[0]))
+end
+
+@[nogc]
+def get_window_text_w(hwnd: Usize, buf: Ptr[U16]?, max_count: I32) -> I32
+  if buf == nil or max_count <= 0
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](buf)
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    dst[0] = 0
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  cap = (max_count - 1).to_usize
+  n = wt.min_usize(w.title_len, cap)
+  if n > 0
+    wt.copy_u16(dst, &w.title[0], n)
+  end
+  dst[n] = 0
+  abi.spin_unlock(&wt.g_lock)
+  n.to_i32
+end
+
+@[nogc]
+def get_window_text_a(hwnd: Usize, buf: Ptr[U8]?, max_count: I32) -> I32
+  if buf == nil or max_count <= 0
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    dst[0] = 0
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  n = utf16.utf16_to_ascii_buf(&w.title[0], w.title_len, dst, max_count.to_usize)
+  abi.spin_unlock(&wt.g_lock)
+  n.to_i32
+end
+
+@[nogc]
+def get_window_long_ptr(hwnd: Usize, index: I32) -> Isize
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  res: Isize = 0
+  if index == wt.gwl_wndproc
+    res = bitcast[Isize](w.wndproc)
+  elsif index == wt.gwl_hinstance
+    res = bitcast[Isize](w.instance)
+  elsif index == wt.gwl_hwndparent
+    res = bitcast[Isize](w.parent)
+  elsif index == wt.gwl_id
+    res = w.control_id
+  elsif index == wt.gwl_style
+    res = bitcast[I32](w.style).to_isize
+  elsif index == wt.gwl_exstyle
+    res = bitcast[I32](w.ex_style).to_isize
+  elsif index == wt.gwl_userdata
+    res = w.userdata
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def set_window_long_ptr(hwnd: Usize, index: I32, new_val: Isize) -> Isize
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  prev: Isize = 0
+  if index == wt.gwl_wndproc
+    prev = bitcast[Isize](w.wndproc)
+    w.wndproc = bitcast[Usize](new_val)
+  elsif index == wt.gwl_hinstance
+    prev = bitcast[Isize](w.instance)
+    w.instance = bitcast[Usize](new_val)
+  elsif index == wt.gwl_hwndparent
+    prev = bitcast[Isize](w.parent)
+    w.parent = bitcast[Usize](new_val)
+  elsif index == wt.gwl_id
+    prev = w.control_id
+    w.control_id = new_val
+  elsif index == wt.gwl_style
+    prev = bitcast[I32](w.style).to_isize
+    w.style = (bitcast[Usize](new_val) & 0xFFFFFFFF).to_u32
+    w.visible = (w.style & wt.ws_visible) != 0
+  elsif index == wt.gwl_exstyle
+    prev = bitcast[I32](w.ex_style).to_isize
+    w.ex_style = (bitcast[Usize](new_val) & 0xFFFFFFFF).to_u32
+  elsif index == wt.gwl_userdata
+    prev = w.userdata
+    w.userdata = new_val
+  end
+  abi.spin_unlock(&wt.g_lock)
+  prev
+end
+
+@[nogc]
+def set_prop_span(hwnd: Usize, name: ByteSpan, data: Usize) -> I32
+  if name.len == 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  i: Usize = 0
+  while i < max_props_per_win
+    p = &w.props[i]
+    if p.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&p.name[0]), p.name_len), name)
+      p.value = data
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_props_per_win
+    p = &w.props[i]
+    if !p.used
+      p.used = true
+      p.name_len = wt.copy_name_ascii(name, &p.name[0], 48)
+      p.value = data
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def get_prop_span(hwnd: Usize, name: ByteSpan) -> Usize
+  if name.len == 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  i: Usize = 0
+  while i < max_props_per_win
+    p = &w.props[i]
+    if p.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&p.name[0]), p.name_len), name)
+      val = p.value
+      abi.spin_unlock(&wt.g_lock)
+      return val
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def remove_prop_span(hwnd: Usize, name: ByteSpan) -> Usize
+  if name.len == 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  i: Usize = 0
+  while i < max_props_per_win
+    p = &w.props[i]
+    if p.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&p.name[0]), p.name_len), name)
+      old = p.value
+      p.used = false
+      abi.spin_unlock(&wt.g_lock)
+      return old
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def def_window_proc(hwnd: Usize, message: U32, _w_param: Usize, _l_param: Isize) -> Isize
+  if message == wt.wm_nccreate
+    return 1
+  elsif message == wt.wm_close
+    _ = destroy_window(hwnd)
+    return 0
+  elsif message == wt.wm_erasebkgnd
+    return 1
+  elsif message == wt.wm_paint
+    abi.spin_lock(&wt.g_lock)
+    wp = find_window_locked_ptr(hwnd)
+    if wp != nil
+      bitcast[Ptr[WindowSlot]](wp).needs_paint = false
+    end
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  0
+end
+
+@[nogc]
+def post_message(hwnd: Usize, message: U32, w_param: Usize, l_param: Isize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  enqueue_msg_locked(Msg.new(hwnd, message, w_param, l_param, 0, Point.zero()))
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def post_quit_message(exit_code: I32) -> Void
+  abi.spin_lock(&wt.g_lock)
+  g_quit_posted = true
+  g_quit_code = bitcast[Usize](exit_code.to_isize)
+  abi.spin_unlock(&wt.g_lock)
+end
+
+@[nogc]
+def peek_message(out_msg: Ptr[Msg]?, hwnd_filter: Usize, min_f: U32, max_f: U32, remove_flags: U32) -> I32
+  if out_msg == nil
+    return 0
+  end
+  dst = bitcast[Ptr[Msg]](out_msg)
+  remove = (remove_flags & wt.pm_remove) != 0
+
+  abi.spin_lock(&wt.g_lock)
+
+  i: Usize = 0
+  while i < g_msg_count
+    idx = (g_msg_head + i) % max_msg_queue
+    m = g_msg_queue[idx]
+    hwnd_ok = hwnd_filter == 0 or m.hwnd == hwnd_filter
+    range_ok = (min_f == 0 and max_f == 0) or (m.message >= min_f and m.message <= max_f)
+    if hwnd_ok and range_ok
+      dst[0] = m
+      if remove
+        j = i
+        while j + 1 < g_msg_count
+          cur = (g_msg_head + j) % max_msg_queue
+          nxt = (g_msg_head + j + 1) % max_msg_queue
+          g_msg_queue[cur] = g_msg_queue[nxt]
+          j += 1
+        end
+        g_msg_count -= 1
+      end
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+
+  if (min_f == 0 and max_f == 0) or (wt.wm_paint >= min_f and wt.wm_paint <= max_f)
+    wi: Usize = 0
+    while wi < max_windows
+      w = &g_windows[wi]
+      if w.used and w.visible and w.needs_paint and (hwnd_filter == 0 or w.hwnd == hwnd_filter)
+        if remove
+          w.needs_paint = false
+        end
+        g_tick_counter += 1
+        dst[0] = Msg.new(w.hwnd, wt.wm_paint, 0, 0, g_tick_counter, g_cursor_pos)
+        abi.spin_unlock(&wt.g_lock)
+        return 1
+      end
+      wi += 1
+    end
+  end
+
+  if (min_f == 0 and max_f == 0) or (wt.wm_timer >= min_f and wt.wm_timer <= max_f)
+    ti: Usize = 0
+    while ti < max_timers
+      t = &g_timers[ti]
+      if t.used and !t.fired and (hwnd_filter == 0 or t.hwnd == hwnd_filter)
+        if remove
+          t.fired = true
+        end
+        g_tick_counter += 1
+        dst[0] = Msg.new(t.hwnd, wt.wm_timer, t.id, bitcast[Isize](t.proc), g_tick_counter, g_cursor_pos)
+        abi.spin_unlock(&wt.g_lock)
+        return 1
+      end
+      ti += 1
+    end
+  end
+
+  if g_quit_posted
+    if remove
+      g_quit_posted = false
+    end
+    g_tick_counter += 1
+    dst[0] = Msg.new(0, wt.wm_quit, g_quit_code, 0, g_tick_counter, g_cursor_pos)
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def get_message(out_msg: Ptr[Msg]?, hwnd_filter: Usize, min_f: U32, max_f: U32) -> I32
+  if out_msg == nil
+    return -1
+  end
+  dst = bitcast[Ptr[Msg]](out_msg)
+  if peek_message(out_msg, hwnd_filter, min_f, max_f, wt.pm_remove) == 0
+    dst[0] = Msg.new(0, wt.wm_quit, 0, 0, 0, Point.zero())
+    return 0
+  end
+  if dst.message == wt.wm_quit
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def translate_message(msg_in: Ptr[Msg]?) -> I32
+  if msg_in == nil
+    return 0
+  end
+  m = bitcast[Ptr[Msg]](msg_in)
+  if m.message == wt.wm_keydown
+    if m.w_param >= 0x20 and m.w_param <= 0x7E
+      _ = post_message(m.hwnd, wt.wm_char, m.w_param, m.l_param)
+      return 1
+    end
+  end
+  0
+end
+
+@[nogc]
+def dispatch_message(msg_in: Ptr[Msg]?) -> Isize
+  if msg_in == nil
+    return 0
+  end
+  m = bitcast[Ptr[Msg]](msg_in)
+  if m.message == wt.wm_timer and m.l_param != 0
+    tp = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, U32, Usize, U32) -> Void](bitcast[Usize](m.l_param))
+    tp(m.hwnd, wt.wm_timer, m.w_param, m.time)
+    return 0
+  end
+  send_message(m.hwnd, m.message, m.w_param, m.l_param)
+end
+
+@[nogc]
+def send_message(hwnd: Usize, message: U32, w_param: Usize, l_param: Isize) -> Isize
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  wndproc = bitcast[Ptr[WindowSlot]](wp).wndproc
+  abi.spin_unlock(&wt.g_lock)
+  if wndproc != 0
+    proc = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, U32, Usize, Isize) -> Isize](wndproc)
+    return proc(hwnd, message, w_param, l_param)
+  end
+  def_window_proc(hwnd, message, w_param, l_param)
+end
+
+@[nogc]
+def invalidate_rect(hwnd: Usize, rect_in: Ptr[Rect]?, _erase: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  w.needs_paint = true
+  if rect_in != nil
+    w.dirty_rect = bitcast[Ptr[Rect]](rect_in)[0]
+  else
+    w.dirty_rect = compute_client_rect(w)
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def begin_paint(hwnd: Usize, ps_in: Ptr[PaintStruct]?) -> Usize
+  if ps_in == nil
+    return 0
+  end
+  out = bitcast[Ptr[PaintStruct]](ps_in)
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  w = bitcast[Ptr[WindowSlot]](wp)
+  hdc = get_window_dc_locked(w)
+  w.needs_paint = false
+  out[0] = PaintStruct.zero()
+  out.hdc = hdc
+  out.f_erase = 1
+  if wt.rect_is_empty(w.dirty_rect)
+    out.rc_paint = compute_client_rect(w)
+  else
+    out.rc_paint = w.dirty_rect
+  end
+  abi.spin_unlock(&wt.g_lock)
+  hdc
+end
+
+@[nogc]
+def end_paint(hwnd: Usize, _ps: Ptr[PaintStruct]?) -> I32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp != nil
+    bitcast[Ptr[WindowSlot]](wp).needs_paint = false
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def get_dc(hwnd: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  if hwnd == 0 or hwnd == wt.desktop_hwnd
+    h = wg.create_dc_locked(0, false)
+    abi.spin_unlock(&wt.g_lock)
+    return h
+  end
+  wp = find_window_locked_ptr(hwnd)
+  if wp == nil
+    h = wg.create_dc_locked(0, false)
+    abi.spin_unlock(&wt.g_lock)
+    return h
+  end
+  h = get_window_dc_locked(bitcast[Ptr[WindowSlot]](wp))
+  abi.spin_unlock(&wt.g_lock)
+  h
+end
+
+@[nogc]
+def release_dc(hwnd: Usize, hdc: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  if hwnd != 0 and hwnd != wt.desktop_hwnd
+    wp = find_window_locked_ptr(hwnd)
+    if wp != nil and bitcast[Ptr[WindowSlot]](wp).window_dc == hdc
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+  end
+  ok = wg.delete_dc_locked(hdc)
+  abi.spin_unlock(&wt.g_lock)
+  if ok
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def set_timer(hwnd: Usize, id: Usize, elapse_ms: U32, proc: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  tid = id
+  if tid == 0
+    tid = 1
+  end
+  i: Usize = 0
+  while i < max_timers
+    t = &g_timers[i]
+    if t.used and t.hwnd == hwnd and t.id == tid
+      t.elapse_ms = elapse_ms
+      t.proc = proc
+      t.fired = false
+      abi.spin_unlock(&wt.g_lock)
+      return tid
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_timers
+    t = &g_timers[i]
+    if !t.used
+      t.used = true
+      t.hwnd = hwnd
+      t.id = tid
+      t.elapse_ms = elapse_ms
+      t.proc = proc
+      t.fired = false
+      abi.spin_unlock(&wt.g_lock)
+      return tid
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def kill_timer(hwnd: Usize, id: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_timers
+    t = &g_timers[i]
+    if t.used and t.hwnd == hwnd and t.id == id
+      t.used = false
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def create_caret(hwnd: Usize, width: I32, height: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_caret = CaretState.new(hwnd, wt.max_i32(1, width), wt.max_i32(1, height), Point.zero(), false)
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def destroy_caret() -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_caret = CaretState.zero()
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_caret_pos(x: I32, y: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_caret.pos = Point.new(x, y)
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def get_caret_pos(pt: Ptr[Point]?) -> I32
+  if pt == nil
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  bitcast[Ptr[Point]](pt)[0] = g_caret.pos
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def open_clipboard(hwnd: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_clip_open = true
+  g_clip_owner = hwnd
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def close_clipboard() -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_clip_open = false
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def empty_clipboard() -> I32
+  abi.spin_lock(&wt.g_lock)
+  if !g_clip_open
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  i: Usize = 0
+  while i < max_clipboard_slots
+    g_clip_entries[i].used = false
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_clipboard_data(format: U32, data_handle: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  if !g_clip_open
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  i: Usize = 0
+  while i < max_clipboard_slots
+    e = &g_clip_entries[i]
+    if e.used and e.format == format
+      e.handle = data_handle
+      abi.spin_unlock(&wt.g_lock)
+      return data_handle
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_clipboard_slots
+    e = &g_clip_entries[i]
+    if !e.used
+      e.used = true
+      e.format = format
+      e.handle = data_handle
+      abi.spin_unlock(&wt.g_lock)
+      return data_handle
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def get_clipboard_data(format: U32) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_clipboard_slots
+    e = &g_clip_entries[i]
+    if e.used and e.format == format
+      h = e.handle
+      abi.spin_unlock(&wt.g_lock)
+      return h
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def is_clipboard_format_available(format: U32) -> I32
+  if get_clipboard_data(format) != 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def register_clipboard_format_span(name: ByteSpan) -> U32
+  if name.len == 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_clipboard_formats
+    f = &g_clip_formats[i]
+    if f.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&f.name[0]), f.name_len), name)
+      id = f.id
+      abi.spin_unlock(&wt.g_lock)
+      return id
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_clipboard_formats
+    f = &g_clip_formats[i]
+    if !f.used
+      id = g_next_clip_format
+      g_next_clip_format += 1
+      f.used = true
+      f.id = id
+      f.name_len = wt.copy_name_ascii(name, &f.name[0], 64)
+      abi.spin_unlock(&wt.g_lock)
+      return id
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def set_key_state(vk: U8, pressed: Bool) -> Void
+  abi.spin_lock(&wt.g_lock)
+  if pressed
+    g_key_state[vk.to_usize] = 0x80
+  else
+    g_key_state[vk.to_usize] = 0x00
+  end
+  abi.spin_unlock(&wt.g_lock)
+end
+
+@[nogc]
+def get_key_state(vk: I32) -> I16
+  if vk < 0 or vk >= 256
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  s = g_key_state[vk.to_usize]
+  abi.spin_unlock(&wt.g_lock)
+  if (s & 0x80) != 0
+    return bitcast[I16](0x8000.to_u16)
+  end
+  0
+end
+
+@[nogc]
+def get_async_key_state(vk: I32) -> I16
+  get_key_state(vk)
+end
+
+@[nogc]
+def get_cursor_pos(pt: Ptr[Point]?) -> I32
+  if pt == nil
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  bitcast[Ptr[Point]](pt)[0] = g_cursor_pos
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_cursor_pos(x: I32, y: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_cursor_pos = Point.new(x, y)
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_cursor(hcursor: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  prev = g_current_cursor
+  g_current_cursor = hcursor
+  abi.spin_unlock(&wt.g_lock)
+  prev
+end
+
+@[nogc]
+def get_foreground_window() -> Usize
+  abi.spin_lock(&wt.g_lock)
+  fg = g_foreground_hwnd
+  abi.spin_unlock(&wt.g_lock)
+  if fg != 0
+    return fg
+  end
+  wt.desktop_hwnd
+end
+
+@[nogc]
+def set_foreground_window(hwnd: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  if hwnd != wt.desktop_hwnd and find_window_locked_ptr(hwnd) == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  g_foreground_hwnd = hwnd
+  if hwnd != wt.desktop_hwnd
+    bring_to_top_locked(hwnd)
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def get_focus() -> Usize
+  abi.spin_lock(&wt.g_lock)
+  f = g_focus_hwnd
+  abi.spin_unlock(&wt.g_lock)
+  f
+end
+
+@[nogc]
+def set_focus(hwnd: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  prev = g_focus_hwnd
+  if prev != hwnd
+    if prev != 0
+      enqueue_msg_locked(Msg.new(prev, wt.wm_killfocus, hwnd, 0, 0, Point.zero()))
+    end
+    g_focus_hwnd = hwnd
+    if hwnd != 0
+      enqueue_msg_locked(Msg.new(hwnd, wt.wm_setfocus, prev, 0, 0, Point.zero()))
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  prev
+end
+
+@[nogc]
+def set_capture(hwnd: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  prev = g_capture_hwnd
+  g_capture_hwnd = hwnd
+  abi.spin_unlock(&wt.g_lock)
+  prev
+end
+
+@[nogc]
+def release_capture() -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_capture_hwnd = 0
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def enum_windows(cb: Usize, l_param: Isize) -> I32
+  if cb == 0
+    return 0
+  end
+  snapshot: StaticArray[Usize, 64] = StaticArray[Usize, 64].zero()
+  count: Usize = 0
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < g_zorder_len
+    h = g_zorder[i]
+    wp = find_window_locked_ptr(h)
+    if wp != nil
+      if bitcast[Ptr[WindowSlot]](wp).parent == 0
+        snapshot[count] = h
+        count += 1
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+
+  func = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, Isize) -> I32](cb)
+  i = 0
+  while i < count
+    if func(snapshot[i], l_param) == 0
+      return 0
+    end
+    i += 1
+  end
+  1
+end
+
+@[nogc]
+def find_window_span(has_class: Bool, class_name: ByteSpan, has_title: Bool, title_name: ByteSpan) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_windows
+    w = &g_windows[i]
+    if w.used
+      ok: Bool = true
+      if has_class
+        cp = find_class_by_atom_locked(w.class_atom)
+        if cp == nil
+          ok = false
+        else
+          cls = bitcast[Ptr[WndClassSlot]](cp)
+          if !wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&cls.name[0]), cls.name_len), class_name)
+            ok = false
+          end
+        end
+      end
+      if ok and has_title
+        if title_name.len == 0 or title_name.ptr == nil
+          if w.title_len != 0
+            ok = false
+          end
+        elsif !utf16.eql_utf16_ignore_case_ascii(&w.title[0], w.title_len, bitcast[Ptr[U8]](title_name.ptr), title_name.len)
+          ok = false
+        end
+      end
+      if ok
+        res = w.hwnd
+        abi.spin_unlock(&wt.g_lock)
+        return res
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def create_menu(is_popup: Bool) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_menus
+    m = &g_menus[i]
+    if !m.used
+      h = g_next_menu_handle
+      g_next_menu_handle += 4
+      m.used = true
+      m.handle = h
+      m.is_popup = is_popup
+      m.count = 0
+      abi.spin_unlock(&wt.g_lock)
+      return h
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def append_menu_span(hmenu: Usize, flags: U32, id: Usize, text: ByteSpan) -> I32
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_menus
+    m = &g_menus[i]
+    if m.used and m.handle == hmenu
+      if m.count >= max_menu_items
+        abi.spin_unlock(&wt.g_lock)
+        return 0
+      end
+      item = &m.items[m.count]
+      item.used = true
+      item.flags = flags
+      item.id_or_submenu = id
+      item.text_len = wt.copy_name_ascii(text, &item.text[0], 64)
+      m.count += 1
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def destroy_menu(hmenu: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_menus
+    m = &g_menus[i]
+    if m.used and m.handle == hmenu
+      m.used = false
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def fill_display_device_a(dst: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 32
+    dst[i] = 0
+    i += 1
+  end
+  dev = "\\\\.\\DISPLAY1"
+  wt.mem_copy(dst, bitcast[Ptr[U8]](dev.cstr), dev.len)
+end
+
+@[nogc]
+def get_monitor_info_a(hmon: Usize, info: Ptr[MonitorInfo]?) -> I32
+  if info == nil
+    return 0
+  end
+  if hmon != wt.primary_hmonitor and hmon != 0
+    return 0
+  end
+  out = bitcast[Ptr[MonitorInfo]](info)
+  out.rc_monitor = Rect.new(0, 0, 1920, 1080)
+  out.rc_work = Rect.new(0, 0, 1920, 1040)
+  out.dw_flags = 1
+  if out.cb_size >= sizeof[MonitorInfoExA]().to_u32
+    ex = bitcast[Ptr[MonitorInfoExA]](out)
+    fill_display_device_a(&ex.sz_device[0])
+  end
+  1
+end
+
+@[nogc]
+def get_monitor_info_w(hmon: Usize, info: Ptr[MonitorInfo]?) -> I32
+  if info == nil
+    return 0
+  end
+  if hmon != wt.primary_hmonitor and hmon != 0
+    return 0
+  end
+  out = bitcast[Ptr[MonitorInfo]](info)
+  out.rc_monitor = Rect.new(0, 0, 1920, 1080)
+  out.rc_work = Rect.new(0, 0, 1920, 1040)
+  out.dw_flags = 1
+  if out.cb_size >= sizeof[MonitorInfoExW]().to_u32
+    ex = bitcast[Ptr[MonitorInfoExW]](out)
+    _ = utf16.str_to_utf16_buf("\\\\.\\DISPLAY1", &ex.sz_device[0], 32)
+  end
+  1
+end
+
+@[nogc]
+def enum_display_monitors(hdc: Usize, clip: Ptr[Rect]?, cb: Usize, data: Isize) -> I32
+  if cb == 0
+    return 0
+  end
+  mon_rect = Rect.new(0, 0, 1920, 1080)
+  if clip != nil
+    mon_rect = wt.rect_intersect(mon_rect, bitcast[Ptr[Rect]](clip)[0])
+    if wt.rect_is_empty(mon_rect)
+      return 1
+    end
+  end
+  func = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, Usize, Ptr[Rect], Isize) -> I32](cb)
+  func(wt.primary_hmonitor, hdc, &mon_rect, data)
+end
+
+@[nogc]
+def lookup_display_mode(mode_num: U32, out_w: Ptr[U32], out_h: Ptr[U32]) -> Bool
+  enum_current: U32 = 0xFFFFFFFF
+  enum_registry: U32 = 0xFFFFFFFE
+  idx: U32 = mode_num
+  if mode_num == enum_current or mode_num == enum_registry
+    idx = 0
+  end
+  if idx == 0
+    out_w[0] = 1920
+    out_h[0] = 1080
+    return true
+  elsif idx == 1
+    out_w[0] = 1280
+    out_h[0] = 720
+    return true
+  elsif idx == 2
+    out_w[0] = 2560
+    out_h[0] = 1440
+    return true
+  elsif idx == 3
+    out_w[0] = 3840
+    out_h[0] = 2160
+    return true
+  end
+  false
+end
+
+@[nogc]
+def enum_display_settings_a(mode_num: U32, dm: Ptr[DevModeA]?) -> I32
+  if dm == nil
+    return 0
+  end
+  w: U32 = 0
+  h: U32 = 0
+  if !lookup_display_mode(mode_num, &w, &h)
+    return 0
+  end
+  out = bitcast[Ptr[DevModeA]](dm)
+  out.dm_spec_version = 0x0401
+  out.dm_size = sizeof[DevModeA]().to_u16
+  out.dm_fields = 0x005C0000
+  out.dm_bits_per_pel = 32
+  out.dm_pels_width = w
+  out.dm_pels_height = h
+  out.dm_display_frequency = 60
+  out.dm_log_pixels = 96
+  fill_display_device_a(&out.dm_device_name[0])
+  1
+end
+
+@[nogc]
+def enum_display_settings_w(mode_num: U32, dm: Ptr[DevModeW]?) -> I32
+  if dm == nil
+    return 0
+  end
+  w: U32 = 0
+  h: U32 = 0
+  if !lookup_display_mode(mode_num, &w, &h)
+    return 0
+  end
+  out = bitcast[Ptr[DevModeW]](dm)
+  out.dm_spec_version = 0x0401
+  out.dm_size = sizeof[DevModeW]().to_u16
+  out.dm_fields = 0x005C0000
+  out.dm_bits_per_pel = 32
+  out.dm_pels_width = w
+  out.dm_pels_height = h
+  out.dm_display_frequency = 60
+  out.dm_log_pixels = 96
+  _ = utf16.str_to_utf16_buf("\\\\.\\DISPLAY1", &out.dm_device_name[0], 32)
+  1
+end
+
+@[nogc]
+def set_process_dpi_aware() -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_dpi_aware = true
+  g_dpi_context = -2
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def set_process_dpi_awareness_context(ctx: Isize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  g_dpi_context = ctx
+  g_dpi_aware = ctx != -1
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def get_dpi_for_window(hwnd: Usize) -> U32
+  abi.spin_lock(&wt.g_lock)
+  wp = find_window_locked_ptr(hwnd)
+  if wp != nil
+    d = bitcast[Ptr[WindowSlot]](wp).dpi
+    abi.spin_unlock(&wt.g_lock)
+    return d
+  end
+  abi.spin_unlock(&wt.g_lock)
+  96
+end
+
+@[nogc]
+def get_system_metrics(index: I32) -> I32
+  if index == 0
+    return 1920
+  elsif index == 1
+    return 1080
+  elsif index == 2 or index == 3
+    return 17
+  elsif index == 4
+    return 23
+  elsif index == 5 or index == 6
+    return 1
+  elsif index == 7 or index == 8
+    return 3
+  elsif index == 9 or index == 10
+    return 17
+  elsif index == 11 or index == 12 or index == 13 or index == 14
+    return 32
+  elsif index == 15
+    return 20
+  elsif index == 16
+    return 1920
+  elsif index == 17
+    return 1040
+  elsif index == 19
+    return 1
+  elsif index == 20 or index == 21
+    return 17
+  elsif index == 23
+    return 0
+  elsif index == 28
+    return 136
+  elsif index == 29
+    return 39
+  elsif index == 30
+    return 36
+  elsif index == 31
+    return 22
+  elsif index == 32 or index == 33
+    return 8
+  elsif index == 34
+    return 136
+  elsif index == 35
+    return 39
+  elsif index == 36 or index == 37
+    return 4
+  elsif index == 38 or index == 39
+    return 75
+  elsif index == 43
+    return 5
+  elsif index == 45 or index == 46
+    return 2
+  elsif index == 49 or index == 50
+    return 16
+  elsif index == 51 or index == 52 or index == 53
+    return 22
+  elsif index == 54 or index == 55
+    return 19
+  elsif index == 59
+    return 1936
+  elsif index == 60
+    return 1096
+  elsif index == 61
+    return 1936
+  elsif index == 62
+    return 1056
+  elsif index == 63
+    return 3
+  elsif index == 67
+    return 0
+  elsif index == 68 or index == 69
+    return 4
+  elsif index == 71 or index == 72
+    return 15
+  elsif index == 75
+    return 1
+  elsif index == 76 or index == 77
+    return 0
+  elsif index == 78
+    return 1920
+  elsif index == 79
+    return 1080
+  elsif index >= 80 and index <= 84
+    return 1
+  elsif index == 92
+    return 4
+  end
+  0
+end

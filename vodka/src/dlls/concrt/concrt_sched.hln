@@ -1,0 +1,1133 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ConcRT 512 KiB suballocator, SchedulerPolicy, ResourceManager, Scheduler, Context, Sync primitives.
+
+import "common/pe_abi" as abi
+import "concrt/concrt_types" as ct
+
+# =============================================================================
+# Fixed-Pool 512 KiB Suballocator (16-Byte Aligned, Coalescing)
+# =============================================================================
+
+const pool_capacity: Usize = 524288
+const block_magic: U32 = 0x56435254
+const block_align: Usize = 16
+
+@[repr(C)]
+struct BlockHeader
+  magic: U32
+  size: U32
+  in_use: U32
+  reserved: U32
+end
+
+g_pool_lock: U32 = 0
+g_pool_initialized: Bool = false
+@[align(16)]
+g_pool_mem: StaticArray[U8, 524288] = StaticArray[U8, 524288].zero()
+g_pool_allocated_bytes: Usize = 0
+g_pool_active_blocks: U32 = 0
+g_pool_total_allocs: U32 = 0
+g_pool_total_frees: U32 = 0
+
+@[nogc]
+def pool_init_locked() -> Void
+  if g_pool_initialized
+    return
+  end
+  hdr = bitcast[Ptr[BlockHeader]](&g_pool_mem[0])
+  hdr.magic = block_magic
+  hdr.size = (pool_capacity - sizeof[BlockHeader]()).to_u32
+  hdr.in_use = 0
+  hdr.reserved = 0
+  g_pool_allocated_bytes = 0
+  g_pool_active_blocks = 0
+  g_pool_initialized = true
+end
+
+@[nogc]
+def align_up_16(n: Usize) -> Usize
+  req = n
+  if req == 0
+    req = block_align
+  end
+  (req + (block_align - 1)) & (0xFFFFFFFF.to_usize ^ (block_align - 1))
+end
+
+@[nogc]
+def coalesce_free_blocks_locked() -> Void
+  hdr_sz = sizeof[BlockHeader]()
+  offset: Usize = 0
+  while offset + hdr_sz <= pool_capacity
+    hdr = bitcast[Ptr[BlockHeader]](&g_pool_mem[offset])
+    if hdr.magic != block_magic
+      break
+    end
+    step = hdr_sz + hdr.size.to_usize
+    next_off = offset + step
+    merged: Bool = false
+    if hdr.in_use == 0 and next_off + hdr_sz <= pool_capacity
+      nh = bitcast[Ptr[BlockHeader]](&g_pool_mem[next_off])
+      if nh.magic == block_magic and nh.in_use == 0
+        hdr.size += hdr_sz.to_u32 + nh.size
+        nh.magic = 0
+        merged = true
+      end
+    end
+    if !merged
+      if step == 0
+        break
+      end
+      offset = next_off
+    end
+  end
+end
+
+@[nogc]
+def concrt_alloc(num_bytes: Usize) -> Ptr[Void]?
+  hdr_sz = sizeof[BlockHeader]()
+  if num_bytes > pool_capacity - hdr_sz
+    return nil
+  end
+  aligned_req = align_up_16(num_bytes)
+  if aligned_req > pool_capacity - hdr_sz
+    return nil
+  end
+  abi.spin_lock(&g_pool_lock)
+  pool_init_locked()
+  offset: Usize = 0
+  while offset + hdr_sz <= pool_capacity
+    hdr = bitcast[Ptr[BlockHeader]](&g_pool_mem[offset])
+    if hdr.magic != block_magic
+      break
+    end
+    blk_size = hdr.size.to_usize
+    if hdr.in_use == 0 and blk_size >= aligned_req
+      leftover = blk_size - aligned_req
+      if leftover >= hdr_sz + block_align
+        split_off = offset + hdr_sz + aligned_req
+        sh = bitcast[Ptr[BlockHeader]](&g_pool_mem[split_off])
+        sh.magic = block_magic
+        sh.size = (leftover - hdr_sz).to_u32
+        sh.in_use = 0
+        sh.reserved = 0
+        hdr.size = aligned_req.to_u32
+      end
+      hdr.in_use = 1
+      g_pool_allocated_bytes += hdr.size.to_usize
+      g_pool_active_blocks += 1
+      g_pool_total_allocs += 1
+      res = bitcast[Ptr[Void]?](&g_pool_mem[offset + hdr_sz])
+      abi.spin_unlock(&g_pool_lock)
+      return res
+    end
+    offset += hdr_sz + blk_size
+  end
+  abi.spin_unlock(&g_pool_lock)
+  nil
+end
+
+@[nogc]
+def concrt_free(ptr: Ptr[Void]?) -> Void
+  if ptr == nil
+    return
+  end
+  hdr_sz = sizeof[BlockHeader]()
+  addr = bitcast[Usize](ptr)
+  base = bitcast[Usize](&g_pool_mem[0])
+  limit = base + pool_capacity
+  if addr < base + hdr_sz or addr >= limit
+    return
+  end
+  rel = addr - base
+  if (rel & (block_align - 1)) != 0
+    return
+  end
+  abi.spin_lock(&g_pool_lock)
+  if !g_pool_initialized
+    abi.spin_unlock(&g_pool_lock)
+    return
+  end
+  hdr = bitcast[Ptr[BlockHeader]](&g_pool_mem[rel - hdr_sz])
+  if hdr.magic != block_magic or hdr.in_use == 0
+    abi.spin_unlock(&g_pool_lock)
+    return
+  end
+  hdr.in_use = 0
+  if g_pool_allocated_bytes >= hdr.size.to_usize
+    g_pool_allocated_bytes -= hdr.size.to_usize
+  else
+    g_pool_allocated_bytes = 0
+  end
+  if g_pool_active_blocks > 0
+    g_pool_active_blocks -= 1
+  end
+  g_pool_total_frees += 1
+  coalesce_free_blocks_locked()
+  abi.spin_unlock(&g_pool_lock)
+end
+
+@[nogc]
+def get_allocator_stats() -> AllocatorStats
+  abi.spin_lock(&g_pool_lock)
+  pool_init_locked()
+  st = AllocatorStats.new(pool_capacity, g_pool_allocated_bytes, g_pool_active_blocks, g_pool_total_allocs, g_pool_total_frees)
+  abi.spin_unlock(&g_pool_lock)
+  st
+end
+
+# =============================================================================
+# Resource Manager, Topology & Tracing
+# =============================================================================
+
+g_processor_count: U32 = ct.default_processor_count
+g_node_count: U32 = 1
+g_next_scheduler_id: U32 = 1
+g_next_context_id: U32 = 1
+g_resource_manager: ResourceManager = ResourceManager.new(0, ct.os_win8, ct.default_processor_count, 1, 0)
+g_shared_timer_queue: U32 = 0x54494D51
+g_tracing_enabled: U32 = 0
+g_trace_count: U32 = 0
+g_last_trace_event: U32 = 0
+
+@[nogc]
+def get_processor_count() -> U32
+  cnt = (&g_processor_count).atomic_load()
+  if cnt == 0
+    return 1
+  end
+  cnt
+end
+
+@[nogc]
+def get_processor_node_count() -> U32
+  cnt = (&g_node_count).atomic_load()
+  if cnt == 0
+    return 1
+  end
+  cnt
+end
+
+@[nogc]
+def get_os_version() -> U32
+  ct.os_win8
+end
+
+@[nogc]
+def create_resource_manager() -> Ptr[ResourceManager]
+  _ = (&g_resource_manager.ref_count).atomic_add(1)
+  g_resource_manager.processor_count = get_processor_count()
+  g_resource_manager.node_count = get_processor_node_count()
+  &g_resource_manager
+end
+
+@[nogc]
+def get_execution_context_id() -> U32
+  (&g_next_context_id).atomic_add(1)
+end
+
+@[nogc]
+def get_scheduler_id() -> U32
+  (&g_next_scheduler_id).atomic_add(1)
+end
+
+@[nogc]
+def get_shared_timer_queue() -> Ptr[Void]?
+  bitcast[Ptr[Void]?](&g_shared_timer_queue)
+end
+
+@[nogc]
+def enable_tracing() -> I32
+  (&g_tracing_enabled).atomic_store(1)
+  ct.concrt_ok
+end
+
+@[nogc]
+def disable_tracing() -> I32
+  (&g_tracing_enabled).atomic_store(0)
+  ct.concrt_ok
+end
+
+@[nogc]
+def concrt_trace(event_type: I32, level: U8) -> Void
+  if (&g_tracing_enabled).atomic_load() == 0
+    return
+  end
+  encoded = (bitcast[U32](event_type) & 0x00FFFFFF) | (level.to_u32 << 24)
+  (&g_last_trace_event).atomic_store(encoded)
+  _ = (&g_trace_count).atomic_add(1)
+end
+
+@[nogc]
+def is_tracing_enabled() -> Bool
+  (&g_tracing_enabled).atomic_load() != 0
+end
+
+@[nogc]
+def get_trace_count() -> U32
+  (&g_trace_count).atomic_load()
+end
+
+# =============================================================================
+# SchedulerPolicy
+# =============================================================================
+
+@[nogc]
+def policy_init_default() -> SchedulerPolicy
+  p = SchedulerPolicy.zero()
+  p.values[0] = 1
+  p.values[1] = get_processor_count()
+  p.values[2] = 1
+  p.values[3] = 8
+  p.values[4] = 0
+  p.values[5] = ct.inherit_thread_priority
+  p.values[6] = ct.enhance_schedule_group_locality
+  p.values[7] = ct.dynamic_progress_feedback_enabled
+  p.values[8] = ct.do_not_initialize_winrt
+  p
+end
+
+@[nogc]
+def scheduler_policy_init(policy: Ptr[SchedulerPolicy]?) -> Void
+  if policy == nil
+    return
+  end
+  bitcast[Ptr[SchedulerPolicy]](policy)[0] = policy_init_default()
+end
+
+@[nogc]
+def scheduler_policy_get_value(policy: Ptr[SchedulerPolicy]?, key: U32) -> U32
+  if policy == nil or key.to_usize >= ct.max_policy_element_key
+    return ct.policy_invalid_value
+  end
+  bitcast[Ptr[SchedulerPolicy]](policy).values[key.to_usize]
+end
+
+@[nogc]
+def scheduler_policy_set_value(policy: Ptr[SchedulerPolicy]?, key: U32, value: U32) -> U32
+  if policy == nil or key.to_usize >= ct.max_policy_element_key
+    return ct.policy_invalid_value
+  end
+  if key == ct.key_target_oversubscription_factor and value == 0
+    return ct.policy_invalid_value
+  elsif key == ct.key_scheduling_protocol and value > ct.enhance_forward_progress
+    return ct.policy_invalid_value
+  elsif key == ct.key_dynamic_progress_feedback and value > ct.dynamic_progress_feedback_enabled
+    return ct.policy_invalid_value
+  elsif key == ct.key_winrt_initialization and value > ct.initialize_winrt_as_mta
+    return ct.policy_invalid_value
+  end
+  p = bitcast[Ptr[SchedulerPolicy]](policy)
+  prev = p.values[key.to_usize]
+  p.values[key.to_usize] = value
+  p.set_mask = p.set_mask | (1.to_u32 << key)
+  prev
+end
+
+@[nogc]
+def scheduler_policy_set_concurrency_limits(policy: Ptr[SchedulerPolicy]?, min_conc: U32, max_conc: U32) -> I32
+  if policy == nil or max_conc == 0
+    return 0
+  end
+  if max_conc != ct.max_execution_resources and min_conc > max_conc
+    return 0
+  end
+  p = bitcast[Ptr[SchedulerPolicy]](policy)
+  p.values[0] = min_conc
+  p.values[1] = max_conc
+  p.set_mask = p.set_mask | (1.to_u32 << 0) | (1.to_u32 << 1)
+  1
+end
+
+# =============================================================================
+# Scheduler & Context State
+# =============================================================================
+
+const max_schedulers: Usize = 64
+const max_shutdown_events: Usize = 16
+const max_attach_stack: Usize = 32
+
+g_sched_lock: U32 = 0
+g_default_policy: SchedulerPolicy = SchedulerPolicy.zero()
+g_default_policy_set: Bool = false
+g_schedulers: StaticArray[Scheduler, 64] = StaticArray[Scheduler, 64].zero()
+g_default_scheduler: Ptr[Scheduler]? = nil
+g_current_scheduler: Ptr[Scheduler]? = nil
+g_attach_stack: StaticArray[Ptr[Scheduler]?, 32] = StaticArray[Ptr[Scheduler]?, 32].zero()
+g_attach_depth: Usize = 0
+
+g_ctx_lock: U32 = 0
+g_default_context: Context = Context.zero()
+g_ctx_initialized: Bool = false
+
+@[nogc]
+def ensure_current_context_locked() -> Ptr[Context]
+  if !g_ctx_initialized
+    g_default_context.id = get_execution_context_id()
+    if g_current_scheduler != nil
+      cs = bitcast[Ptr[Scheduler]](g_current_scheduler)
+      g_default_context.scheduler_id = cs.id
+      g_default_context.schedule_group_id = cs.default_schedule_group_id
+    else
+      g_default_context.scheduler_id = 1
+      g_default_context.schedule_group_id = 17
+    end
+    g_default_context.virtual_processor_id = 0
+    g_default_context.blocked = 0
+    g_default_context.unblock_pending = 0
+    g_default_context.block_count = 0
+    g_default_context.yield_count = 0
+    g_default_context.oversubscribe_depth = 0
+    g_default_context.canceling = 0
+    g_default_context.in_use = 1
+    g_ctx_initialized = true
+  end
+  &g_default_context
+end
+
+@[nogc]
+def sync_current_context_scheduler(sched: Ptr[Scheduler]) -> Void
+  abi.spin_lock(&g_ctx_lock)
+  ctx = ensure_current_context_locked()
+  ctx.scheduler_id = sched.id
+  ctx.schedule_group_id = sched.default_schedule_group_id
+  abi.spin_unlock(&g_ctx_lock)
+end
+
+@[nogc]
+def effective_vprocs(policy: Ptr[SchedulerPolicy]) -> U32
+  hw = get_processor_count()
+  max_c = policy.values[1]
+  if max_c == ct.max_execution_resources or max_c == 0
+    return hw
+  end
+  ct.min_u32(max_c, ct.max_virtual_processors)
+end
+
+@[nogc]
+def ensure_default_policy_locked() -> Void
+  if !g_default_policy_set
+    g_default_policy = policy_init_default()
+    g_default_policy_set = true
+  end
+end
+
+@[nogc]
+def create_scheduler_locked(policy: Ptr[SchedulerPolicy]) -> Ptr[Scheduler]?
+  i: Usize = 0
+  while i < max_schedulers
+    slot = &g_schedulers[i]
+    if slot.in_use == 0
+      sid = get_scheduler_id()
+      slot.id = sid
+      slot.in_use = 1
+      slot.ref_count = 1
+      slot.attached_count = 0
+      slot.virtual_processors = effective_vprocs(policy)
+      slot.default_schedule_group_id = sid * 16 + 1
+      slot.tasks_scheduled = 0
+      slot.tasks_executed = 0
+      slot.shutdown_event_count = 0
+      slot.shutdown_signaled_count = 0
+      slot.policy = policy[0]
+      j: Usize = 0
+      while j < max_shutdown_events
+        slot.shutdown_events[j] = nil
+        j += 1
+      end
+      _ = (&g_resource_manager.scheduler_registrations).atomic_add(1)
+      return bitcast[Ptr[Scheduler]?](slot)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def ensure_current_scheduler_locked() -> Ptr[Scheduler]?
+  if g_current_scheduler != nil
+    return g_current_scheduler
+  end
+  if g_default_scheduler != nil
+    g_current_scheduler = g_default_scheduler
+    return g_default_scheduler
+  end
+  ensure_default_policy_locked()
+  created = create_scheduler_locked(&g_default_policy)
+  if created == nil
+    return nil
+  end
+  bitcast[Ptr[Scheduler]](created).attached_count = 1
+  g_default_scheduler = created
+  g_current_scheduler = created
+  created
+end
+
+@[nogc]
+def scheduler_set_default_policy(policy: Ptr[SchedulerPolicy]?) -> Void
+  if policy == nil
+    return
+  end
+  abi.spin_lock(&g_sched_lock)
+  g_default_policy = bitcast[Ptr[SchedulerPolicy]](policy)[0]
+  g_default_policy_set = true
+  abi.spin_unlock(&g_sched_lock)
+end
+
+@[nogc]
+def scheduler_reset_default_policy() -> Void
+  abi.spin_lock(&g_sched_lock)
+  g_default_policy = policy_init_default()
+  g_default_policy_set = true
+  abi.spin_unlock(&g_sched_lock)
+end
+
+@[nogc]
+def scheduler_create(policy: Ptr[SchedulerPolicy]?) -> Ptr[Scheduler]?
+  abi.spin_lock(&g_sched_lock)
+  ensure_default_policy_locked()
+  eff = &g_default_policy
+  if policy != nil
+    eff = bitcast[Ptr[SchedulerPolicy]](policy)
+  end
+  res = create_scheduler_locked(eff)
+  abi.spin_unlock(&g_sched_lock)
+  res
+end
+
+@[nogc]
+def scheduler_reference(sched: Ptr[Scheduler]?) -> U32
+  if sched == nil
+    return 0
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  abi.spin_lock(&g_sched_lock)
+  if s.in_use == 0
+    abi.spin_unlock(&g_sched_lock)
+    return 0
+  end
+  s.ref_count += 1
+  rc = s.ref_count
+  abi.spin_unlock(&g_sched_lock)
+  rc
+end
+
+@[nogc]
+def scheduler_release(sched: Ptr[Scheduler]?) -> U32
+  if sched == nil
+    return 0
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  s_addr = bitcast[Usize](s)
+  abi.spin_lock(&g_sched_lock)
+  if s.in_use == 0 or s.ref_count == 0
+    abi.spin_unlock(&g_sched_lock)
+    return 0
+  end
+  s.ref_count -= 1
+  if s.ref_count == 0
+    s.shutdown_signaled_count = s.shutdown_event_count
+    if g_current_scheduler != nil and bitcast[Usize](g_current_scheduler) == s_addr
+      g_current_scheduler = g_default_scheduler
+    end
+    if g_default_scheduler != nil and bitcast[Usize](g_default_scheduler) == s_addr
+      g_default_scheduler = nil
+    end
+    s.in_use = 0
+    abi.spin_unlock(&g_sched_lock)
+    return 0
+  end
+  rc = s.ref_count
+  abi.spin_unlock(&g_sched_lock)
+  rc
+end
+
+@[nogc]
+def scheduler_attach(sched: Ptr[Scheduler]?) -> Void
+  if sched == nil
+    return
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  abi.spin_lock(&g_sched_lock)
+  if s.in_use == 0
+    abi.spin_unlock(&g_sched_lock)
+    return
+  end
+  if g_attach_depth < max_attach_stack
+    g_attach_stack[g_attach_depth] = g_current_scheduler
+    g_attach_depth += 1
+  end
+  s.attached_count += 1
+  s.ref_count += 1
+  g_current_scheduler = sched
+  abi.spin_unlock(&g_sched_lock)
+  sync_current_context_scheduler(s)
+end
+
+@[nogc]
+def current_scheduler_create(policy: Ptr[SchedulerPolicy]?) -> Void
+  created = scheduler_create(policy)
+  if created != nil
+    scheduler_attach(created)
+  end
+end
+
+@[nogc]
+def current_scheduler_detach() -> Void
+  abi.spin_lock(&g_sched_lock)
+  if g_current_scheduler == nil
+    abi.spin_unlock(&g_sched_lock)
+    return
+  end
+  cur = bitcast[Ptr[Scheduler]](g_current_scheduler)
+  cur_addr = bitcast[Usize](cur)
+  if cur.attached_count > 0
+    cur.attached_count -= 1
+  end
+  if cur.ref_count > 0
+    cur.ref_count -= 1
+    if cur.ref_count == 0
+      cur.shutdown_signaled_count = cur.shutdown_event_count
+      if g_default_scheduler != nil and bitcast[Usize](g_default_scheduler) == cur_addr
+        g_default_scheduler = nil
+      end
+      cur.in_use = 0
+    end
+  end
+  if g_attach_depth > 0
+    g_attach_depth -= 1
+    g_current_scheduler = g_attach_stack[g_attach_depth]
+    g_attach_stack[g_attach_depth] = nil
+  else
+    g_current_scheduler = g_default_scheduler
+  end
+  restored = g_current_scheduler
+  abi.spin_unlock(&g_sched_lock)
+  if restored != nil
+    sync_current_context_scheduler(bitcast[Ptr[Scheduler]](restored))
+  end
+end
+
+@[nogc]
+def current_scheduler_get() -> Ptr[Scheduler]?
+  abi.spin_lock(&g_sched_lock)
+  res = ensure_current_scheduler_locked()
+  abi.spin_unlock(&g_sched_lock)
+  res
+end
+
+@[nogc]
+def scheduler_id(sched: Ptr[Scheduler]?) -> U32
+  if sched == nil
+    return 0xFFFFFFFF
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  if s.in_use != 0
+    return s.id
+  end
+  0xFFFFFFFF
+end
+
+@[nogc]
+def current_scheduler_id() -> U32
+  cur = current_scheduler_get()
+  if cur == nil
+    return 0xFFFFFFFF
+  end
+  bitcast[Ptr[Scheduler]](cur).id
+end
+
+@[nogc]
+def scheduler_get_number_of_virtual_processors(sched: Ptr[Scheduler]?) -> U32
+  if sched == nil
+    return 0xFFFFFFFF
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  if s.in_use != 0
+    return s.virtual_processors
+  end
+  0xFFFFFFFF
+end
+
+@[nogc]
+def current_scheduler_get_number_of_virtual_processors() -> U32
+  cur = current_scheduler_get()
+  if cur == nil
+    return 0xFFFFFFFF
+  end
+  bitcast[Ptr[Scheduler]](cur).virtual_processors
+end
+
+@[nogc]
+def scheduler_register_shutdown_event(sched: Ptr[Scheduler]?, event_handle: Ptr[Void]?) -> Void
+  if sched == nil
+    return
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  abi.spin_lock(&g_sched_lock)
+  if s.in_use != 0 and s.shutdown_event_count.to_usize < max_shutdown_events
+    s.shutdown_events[s.shutdown_event_count.to_usize] = event_handle
+    s.shutdown_event_count += 1
+  end
+  abi.spin_unlock(&g_sched_lock)
+end
+
+@[nogc]
+def current_scheduler_register_shutdown_event(event_handle: Ptr[Void]?) -> Void
+  cur = current_scheduler_get()
+  if cur != nil
+    scheduler_register_shutdown_event(cur, event_handle)
+  end
+end
+
+@[nogc]
+def current_scheduler_get_policy(out_policy: Ptr[SchedulerPolicy]?) -> Void
+  if out_policy == nil
+    return
+  end
+  dst = bitcast[Ptr[SchedulerPolicy]](out_policy)
+  cur = current_scheduler_get()
+  if cur == nil
+    dst[0] = policy_init_default()
+    return
+  end
+  dst[0] = bitcast[Ptr[Scheduler]](cur).policy
+end
+
+@[nogc]
+def scheduler_schedule_task(sched: Ptr[Scheduler]?, proc_ptr: Usize, data: Ptr[Void]?) -> Void
+  if sched == nil or proc_ptr == 0
+    return
+  end
+  s = bitcast[Ptr[Scheduler]](sched)
+  _ = (&s.tasks_scheduled).atomic_add(1)
+  fn_p = bitcast[@[nogc] @[callconv("c")] Fn(Ptr[Void]?) -> Void](proc_ptr)
+  fn_p(data)
+  _ = (&s.tasks_executed).atomic_add(1)
+end
+
+@[nogc]
+def current_scheduler_schedule_task(proc_ptr: Usize, data: Ptr[Void]?) -> Void
+  cur = current_scheduler_get()
+  if cur != nil
+    scheduler_schedule_task(cur, proc_ptr, data)
+  end
+end
+
+# =============================================================================
+# Context Lifecycle
+# =============================================================================
+
+@[nogc]
+def context_current_context() -> Ptr[Context]
+  abi.spin_lock(&g_ctx_lock)
+  ctx = ensure_current_context_locked()
+  abi.spin_unlock(&g_ctx_lock)
+  ctx
+end
+
+@[nogc]
+def context_block() -> Void
+  ctx = context_current_context()
+  _ = (&ctx.block_count).atomic_add(1)
+  pending = (&ctx.unblock_pending).atomic_load()
+  if pending > 0
+    _ = (&ctx.unblock_pending).atomic_sub(1)
+    return
+  end
+  (&ctx.blocked).atomic_store(1)
+  ct.cpu_pause()
+  (&ctx.blocked).atomic_store(0)
+end
+
+@[nogc]
+def context_unblock(ctx: Ptr[Context]?) -> Void
+  if ctx == nil
+    return
+  end
+  c = bitcast[Ptr[Context]](ctx)
+  if (&c.blocked).atomic_load() != 0
+    (&c.blocked).atomic_store(0)
+  else
+    _ = (&c.unblock_pending).atomic_add(1)
+  end
+end
+
+@[nogc]
+def context_yield() -> Void
+  ctx = context_current_context()
+  _ = (&ctx.yield_count).atomic_add(1)
+  ct.cpu_pause()
+end
+
+@[nogc]
+def context_oversubscribe(begin_oversubscription: I32) -> Void
+  ctx = context_current_context()
+  if begin_oversubscription != 0
+    _ = (&ctx.oversubscribe_depth).atomic_add(1)
+  else
+    abi.spin_lock(&g_ctx_lock)
+    if ctx.oversubscribe_depth > 0
+      ctx.oversubscribe_depth -= 1
+    end
+    abi.spin_unlock(&g_ctx_lock)
+  end
+end
+
+@[nogc]
+def context_id() -> U32
+  context_current_context().id
+end
+
+@[nogc]
+def context_schedule_group_id() -> U32
+  context_current_context().schedule_group_id
+end
+
+@[nogc]
+def context_virtual_processor_id() -> U32
+  context_current_context().virtual_processor_id
+end
+
+@[nogc]
+def context_is_current_task_collection_canceling() -> I32
+  ctx = context_current_context()
+  if (&ctx.canceling).atomic_load() != 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def context_is_synchronously_blocked(ctx: Ptr[Context]?) -> I32
+  if ctx == nil
+    return 0
+  end
+  c = bitcast[Ptr[Context]](ctx)
+  if (&c.blocked).atomic_load() != 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def concrt_wait(milliseconds: U32) -> Void
+  if milliseconds == 0
+    context_yield()
+    return
+  end
+  _ = ct.clock_advance_micros(milliseconds.to_u64 * 1000)
+  spins = ct.min_u32(milliseconds, 64)
+  i: U32 = 0
+  while i < spins
+    ct.cpu_pause()
+    i += 1
+  end
+end
+
+# =============================================================================
+# Sync Primitives: critical_section, reader_writer_lock, event
+# =============================================================================
+
+@[nogc]
+def critical_section_init(cs: Ptr[ConcRtCriticalSection]?) -> Void
+  if cs == nil
+    return
+  end
+  c = bitcast[Ptr[ConcRtCriticalSection]](cs)
+  c.locked = 0
+  c.owner_context_id = 0
+  c.acquire_count = 0
+  c.magic = 0x43524353
+end
+
+@[nogc]
+def critical_section_lock(cs: Ptr[ConcRtCriticalSection]?) -> Void
+  if cs == nil
+    return
+  end
+  c = bitcast[Ptr[ConcRtCriticalSection]](cs)
+  while !(&c.locked).atomic_cas(0, 1)
+    ct.cpu_pause()
+  end
+  c.owner_context_id = context_id()
+  c.acquire_count += 1
+end
+
+@[nogc]
+def critical_section_try_lock(cs: Ptr[ConcRtCriticalSection]?) -> I32
+  if cs == nil
+    return 0
+  end
+  c = bitcast[Ptr[ConcRtCriticalSection]](cs)
+  if (&c.locked).atomic_cas(0, 1)
+    c.owner_context_id = context_id()
+    c.acquire_count += 1
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def critical_section_try_lock_for(cs: Ptr[ConcRtCriticalSection]?, timeout_ms: U32) -> I32
+  if cs == nil
+    return 0
+  end
+  if critical_section_try_lock(cs) != 0
+    return 1
+  end
+  if timeout_ms == 0
+    return 0
+  end
+  max_spins = ct.min_u32(timeout_ms * 4, 256)
+  i: U32 = 0
+  while i < max_spins
+    ct.cpu_pause()
+    if critical_section_try_lock(cs) != 0
+      return 1
+    end
+    i += 1
+  end
+  _ = ct.clock_advance_micros(timeout_ms.to_u64 * 1000)
+  0
+end
+
+@[nogc]
+def critical_section_unlock(cs: Ptr[ConcRtCriticalSection]?) -> Void
+  if cs == nil
+    return
+  end
+  c = bitcast[Ptr[ConcRtCriticalSection]](cs)
+  c.owner_context_id = 0
+  (&c.locked).atomic_store(0)
+end
+
+@[nogc]
+def critical_section_destroy(cs: Ptr[ConcRtCriticalSection]?) -> Void
+  if cs == nil
+    return
+  end
+  critical_section_unlock(cs)
+  bitcast[Ptr[ConcRtCriticalSection]](cs).magic = 0
+end
+
+const rw_writer_bit: U32 = 0x80000000
+const rw_reader_mask: U32 = 0x7FFFFFFF
+
+@[nogc]
+def rw_lock_init(rw: Ptr[ConcRtReaderWriterLock]?) -> Void
+  if rw == nil
+    return
+  end
+  r = bitcast[Ptr[ConcRtReaderWriterLock]](rw)
+  r.state = 0
+  r.owner_context_id = 0
+  r.magic = 0x43525257
+end
+
+@[nogc]
+def rw_lock_destroy(rw: Ptr[ConcRtReaderWriterLock]?) -> Void
+  if rw == nil
+    return
+  end
+  r = bitcast[Ptr[ConcRtReaderWriterLock]](rw)
+  (&r.state).atomic_store(0)
+  r.magic = 0
+end
+
+@[nogc]
+def rw_lock_try_lock(rw: Ptr[ConcRtReaderWriterLock]?) -> I32
+  if rw == nil
+    return 0
+  end
+  r = bitcast[Ptr[ConcRtReaderWriterLock]](rw)
+  if (&r.state).atomic_cas(0, rw_writer_bit)
+    r.owner_context_id = context_id()
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def rw_lock_lock(rw: Ptr[ConcRtReaderWriterLock]?) -> Void
+  if rw == nil
+    return
+  end
+  while rw_lock_try_lock(rw) == 0
+    ct.cpu_pause()
+  end
+end
+
+@[nogc]
+def rw_lock_try_lock_read(rw: Ptr[ConcRtReaderWriterLock]?) -> I32
+  if rw == nil
+    return 0
+  end
+  r = bitcast[Ptr[ConcRtReaderWriterLock]](rw)
+  while true
+    cur = (&r.state).atomic_load()
+    if (cur & rw_writer_bit) != 0 or (cur & rw_reader_mask) == rw_reader_mask
+      return 0
+    end
+    if (&r.state).atomic_cas(cur, cur + 1)
+      return 1
+    end
+  end
+  0
+end
+
+@[nogc]
+def rw_lock_lock_read(rw: Ptr[ConcRtReaderWriterLock]?) -> Void
+  if rw == nil
+    return
+  end
+  while rw_lock_try_lock_read(rw) == 0
+    ct.cpu_pause()
+  end
+end
+
+@[nogc]
+def rw_lock_unlock(rw: Ptr[ConcRtReaderWriterLock]?) -> Void
+  if rw == nil
+    return
+  end
+  r = bitcast[Ptr[ConcRtReaderWriterLock]](rw)
+  cur = (&r.state).atomic_load()
+  if (cur & rw_writer_bit) != 0
+    r.owner_context_id = 0
+    (&r.state).atomic_store(0)
+  elsif (cur & rw_reader_mask) > 0
+    _ = (&r.state).atomic_sub(1)
+  end
+end
+
+const cooperative_timeout_infinite: U32 = 0xFFFFFFFF
+
+@[nogc]
+def cooperative_wait_timeout() -> Usize
+  if Target.ptr_bits == 64
+    return 0xFFFFFFFFFFFFFFFF.to_usize
+  end
+  0xFFFFFFFF.to_usize
+end
+
+@[nogc]
+def event_init(ev: Ptr[ConcRtEvent]?) -> Void
+  if ev == nil
+    return
+  end
+  e = bitcast[Ptr[ConcRtEvent]](ev)
+  e.signaled = 0
+  e.wait_count = 0
+  e.magic = 0x43524556
+end
+
+@[nogc]
+def event_destroy(ev: Ptr[ConcRtEvent]?) -> Void
+  if ev == nil
+    return
+  end
+  e = bitcast[Ptr[ConcRtEvent]](ev)
+  (&e.signaled).atomic_store(0)
+  e.magic = 0
+end
+
+@[nogc]
+def event_set(ev: Ptr[ConcRtEvent]?) -> Void
+  if ev == nil
+    return
+  end
+  (&bitcast[Ptr[ConcRtEvent]](ev).signaled).atomic_store(1)
+end
+
+@[nogc]
+def event_reset(ev: Ptr[ConcRtEvent]?) -> Void
+  if ev == nil
+    return
+  end
+  (&bitcast[Ptr[ConcRtEvent]](ev).signaled).atomic_store(0)
+end
+
+@[nogc]
+def event_wait(ev: Ptr[ConcRtEvent]?, timeout_ms: U32) -> Usize
+  if ev == nil
+    return cooperative_wait_timeout()
+  end
+  e = bitcast[Ptr[ConcRtEvent]](ev)
+  _ = (&e.wait_count).atomic_add(1)
+  if (&e.signaled).atomic_load() != 0
+    return 0
+  end
+  if timeout_ms == 0
+    return cooperative_wait_timeout()
+  end
+  max_spins: U32 = ct.min_u32(timeout_ms * 4, 256)
+  if timeout_ms == cooperative_timeout_infinite
+    max_spins = 64
+  end
+  i: U32 = 0
+  while i < max_spins
+    ct.cpu_pause()
+    if (&e.signaled).atomic_load() != 0
+      return 0
+    end
+    i += 1
+  end
+  if timeout_ms != cooperative_timeout_infinite
+    _ = ct.clock_advance_micros(timeout_ms.to_u64 * 1000)
+  end
+  cooperative_wait_timeout()
+end
+
+@[nogc]
+def event_wait_for_multiple(events: Ptr[Ptr[ConcRtEvent]?]?, count: Usize, wait_all: I32, timeout_ms: U32) -> Usize
+  if count == 0
+    return 0
+  end
+  if events == nil
+    return cooperative_wait_timeout()
+  end
+  ev_list = bitcast[Ptr[Ptr[ConcRtEvent]?]](events)
+  max_polls: U32 = 1
+  if timeout_ms == cooperative_timeout_infinite
+    max_polls = 64
+  elsif timeout_ms > 0
+    max_polls = ct.min_u32(timeout_ms * 4, 256)
+  end
+  p: U32 = 0
+  while p < max_polls
+    if wait_all != 0
+      all_set: Bool = true
+      i: Usize = 0
+      while i < count
+        ep = ev_list[i]
+        if ep != nil and (&bitcast[Ptr[ConcRtEvent]](ep).signaled).atomic_load() == 0
+          all_set = false
+          break
+        end
+        i += 1
+      end
+      if all_set
+        return 0
+      end
+    else
+      i: Usize = 0
+      while i < count
+        ep = ev_list[i]
+        if ep != nil and (&bitcast[Ptr[ConcRtEvent]](ep).signaled).atomic_load() != 0
+          return i
+        end
+        i += 1
+      end
+    end
+    if max_polls > 1
+      ct.cpu_pause()
+    end
+    p += 1
+  end
+  if timeout_ms != 0 and timeout_ms != cooperative_timeout_infinite
+    _ = ct.clock_advance_micros(timeout_ms.to_u64 * 1000)
+  end
+  cooperative_wait_timeout()
+end

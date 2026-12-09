@@ -1,0 +1,2693 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka shared freestanding CRT compatibility core for versioned Windows CRT DLLs
+# (crtdll, msvcrt20, msvcrtd, msvcr70, msvcr71, msvcr80, msvcr90, msvcr100,
+# msvcr110, msvcr120). Portable across x86_64, i386, aarch64 Windows PE & host tests.
+
+import "common/pe_abi" as abi
+import "common/hl_math" as hm
+import "crt_impl" as ci
+
+const crt_ver_msvcrt20: U32 = 20
+const crt_ver_crtdll: U32 = 40
+const crt_ver_msvcrtd: U32 = 60
+const crt_ver_msvcr70: U32 = 70
+const crt_ver_msvcr71: U32 = 71
+const crt_ver_msvcr80: U32 = 80
+const crt_ver_msvcr90: U32 = 90
+const crt_ver_msvcr100: U32 = 100
+const crt_ver_msvcr110: U32 = 110
+const crt_ver_msvcr120: U32 = 120
+
+const err_eperm: I32 = 1
+const err_enoent: I32 = 2
+const err_esrch: I32 = 3
+const err_eintr: I32 = 4
+const err_eio: I32 = 5
+const err_enxio: I32 = 6
+const err_e2big: I32 = 7
+const err_enoexec: I32 = 8
+const err_ebadf: I32 = 9
+const err_echild: I32 = 10
+const err_eagain: I32 = 11
+const err_enomem: I32 = 12
+const err_eacces: I32 = 13
+const err_efault: I32 = 14
+const err_ebusy: I32 = 16
+const err_eexist: I32 = 17
+const err_exdev: I32 = 18
+const err_enodev: I32 = 19
+const err_enotdir: I32 = 20
+const err_eisdir: I32 = 21
+const err_einval: I32 = 22
+const err_enfile: I32 = 23
+const err_emfile: I32 = 24
+const err_enotty: I32 = 25
+const err_efbig: I32 = 27
+const err_enospc: I32 = 28
+const err_espipe: I32 = 29
+const err_erofs: I32 = 30
+const err_emlink: I32 = 31
+const err_epipe: I32 = 32
+const err_edom: I32 = 33
+const err_erange: I32 = 34
+const err_edeadlk: I32 = 36
+const err_enametoolong: I32 = 38
+const err_enolck: I32 = 39
+const err_enosys: I32 = 40
+const err_enotempty: I32 = 41
+const err_eilseq: I32 = 42
+const err_struncate: I32 = 80
+
+@[repr(C)]
+struct DivT
+  quot: I32
+  rem: I32
+end
+
+@[repr(C)]
+struct LDivT
+  quot: I32
+  rem: I32
+end
+
+@[repr(C)]
+struct CriticalSection
+  debug_info: Ptr[Void]?
+  lock_count: I32
+  recursion_count: I32
+  owning_thread: Ptr[Void]?
+  lock_semaphore: Ptr[Void]?
+  spin_count: Usize
+end
+
+# ============================================================================
+# Per-Thread CRT State (TEB-keyed on Windows PE; thread_local on host tests)
+# ============================================================================
+
+struct ThreadCrtState
+  teb_key: Usize
+  errno_val: I32
+  doserrno_val: U32
+  rand_seed: U32
+  rand_inited: Bool
+  sec_handler: Usize
+end
+
+@[cfg(all(arch = "x86_64", os = "windows"))]
+@[nogc]
+def win_teb_key() -> Usize
+  asm[Usize]("movq %gs:0x30, $0", "=r")
+end
+
+@[cfg(all(arch = "x86", os = "windows"))]
+@[nogc]
+def win_teb_key() -> Usize
+  asm[Usize]("movl %fs:0x18, $0", "=r")
+end
+
+@[cfg(all(arch = "aarch64", os = "windows"))]
+@[nogc]
+def win_teb_key() -> Usize
+  asm[Usize]("mov $0, x18", "=r")
+end
+
+@[cfg(os = "windows")]
+g_crt_tls_lock: U32 = 0
+
+@[cfg(os = "windows")]
+g_crt_thread_count: Usize = 1
+
+@[cfg(os = "windows")]
+g_crt_threads: StaticArray[ThreadCrtState, 64] = StaticArray[ThreadCrtState, 64].zero()
+
+@[cfg(os = "windows")]
+@[nogc]
+def get_crt_tls() -> Ptr[ThreadCrtState]
+  key = win_teb_key()
+  if key == 0
+    if !g_crt_threads[0].rand_inited
+      g_crt_threads[0].rand_seed = 1
+      g_crt_threads[0].rand_inited = true
+    end
+    return &g_crt_threads[0]
+  end
+  abi.spin_lock(&g_crt_tls_lock)
+  count = g_crt_thread_count
+  i: Usize = 1
+  while i < count
+    if g_crt_threads[i].teb_key == key
+      abi.spin_unlock(&g_crt_tls_lock)
+      return &g_crt_threads[i]
+    end
+    i += 1
+  end
+  if count < 64
+    g_crt_threads[count].teb_key = key
+    g_crt_threads[count].rand_seed = 1
+    g_crt_threads[count].rand_inited = true
+    g_crt_thread_count = count + 1
+    abi.spin_unlock(&g_crt_tls_lock)
+    return &g_crt_threads[count]
+  end
+  abi.spin_unlock(&g_crt_tls_lock)
+  &g_crt_threads[0]
+end
+
+@[cfg(not(os = "windows"))]
+@[thread_local]
+g_crt_tls: ThreadCrtState = ThreadCrtState { rand_seed: 1, rand_inited: true }
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def get_crt_tls() -> Ptr[ThreadCrtState]
+  &g_crt_tls
+end
+
+# ============================================================================
+# 4 MiB Coalescing Slab/Block Heap (zero syscalls)
+# ============================================================================
+
+const heap_bytes: Usize = 4194304
+const block_align: Usize = 16
+const block_magic: U32 = 0x56444B31
+const block_freed: U32 = 0x56444630
+
+@[repr(C)]
+struct BlockHeader
+  magic: U32
+  in_use: U32
+  block_size: U64
+  req_size: U64
+  debug_req_id: U32
+  debug_line: U32
+end
+
+static_assert(sizeof[BlockHeader]() == 32, "BlockHeader must be 32 bytes (2x 16-byte align)")
+
+@[align(16)]
+struct AlignedHeapMem
+  data: StaticArray[U8, 4194304]
+end
+
+g_heap_lock: U32 = 0
+g_heap_inited: U32 = 0
+g_heap_mem: AlignedHeapMem = AlignedHeapMem {}
+g_heap_alloc_count: U32 = 0
+g_heap_alloc_bytes: Usize = 0
+g_heap_next_req_id: U32 = 1
+
+@[nogc]
+def align_up(n: Usize, a: Usize) -> Usize
+  (n + (a - 1)) & (~(a - 1))
+end
+
+@[nogc]
+def heap_base() -> Usize
+  bitcast[Usize](&g_heap_mem.data[0])
+end
+
+@[nogc]
+def heap_end() -> Usize
+  heap_base() + heap_bytes
+end
+
+@[nogc]
+def ensure_heap_init_locked() -> Void
+  if g_heap_inited != 0
+    return
+  end
+  first = bitcast[Ptr[BlockHeader]](heap_base())
+  first.magic = block_freed
+  first.in_use = 0
+  first.block_size = heap_bytes.to_u64
+  first.req_size = 0
+  first.debug_req_id = 0
+  first.debug_line = 0
+  g_heap_inited = 1
+end
+
+@[nogc]
+def header_from_payload(ptr: Ptr[Void]) -> Ptr[BlockHeader]?
+  addr = bitcast[Usize](ptr)
+  base = heap_base()
+  end_a = heap_end()
+  hdr_sz = sizeof[BlockHeader]()
+  if addr < base + hdr_sz or addr >= end_a
+    return nil
+  end
+  if (addr - base) % block_align != 0
+    return nil
+  end
+  hdr = (addr - hdr_sz).as_ptr[BlockHeader]
+  if hdr.magic != block_magic or hdr.in_use == 0
+    return nil
+  end
+  bsz = hdr.block_size.to_usize
+  if bsz < hdr_sz or (addr - hdr_sz) + bsz > end_a
+    return nil
+  end
+  hdr
+end
+
+@[nogc]
+def coalesce_locked() -> Void
+  cursor = heap_base()
+  end_a = heap_end()
+  hdr_sz = sizeof[BlockHeader]()
+  while cursor < end_a
+    cur = cursor.as_ptr[BlockHeader]
+    bsz = cur.block_size.to_usize
+    if bsz < hdr_sz or cursor + bsz > end_a
+      break
+    end
+    next_addr = cursor + bsz
+    if cur.in_use == 0 and next_addr < end_a
+      nxt = next_addr.as_ptr[BlockHeader]
+      nsz = nxt.block_size.to_usize
+      if nxt.in_use == 0 and nsz >= hdr_sz and next_addr + nsz <= end_a
+        cur.block_size += nxt.block_size
+      else
+        cursor = next_addr
+      end
+    else
+      cursor = next_addr
+    end
+  end
+end
+
+@[nogc]
+def errno_ptr_impl() -> Ptr[I32]
+  &get_crt_tls().errno_val
+end
+
+@[nogc]
+def set_errno_val(err: I32) -> Void
+  get_crt_tls().errno_val = err
+end
+
+@[nogc]
+def doserrno_ptr_impl() -> Ptr[U32]
+  &get_crt_tls().doserrno_val
+end
+
+@[nogc]
+def malloc_dbg_impl(size_in: Usize, line: U32) -> Ptr[Void]?
+  req: Usize = size_in
+  if req == 0
+    req = 1
+  end
+  payload_aligned = align_up(req, block_align)
+  hdr_sz = sizeof[BlockHeader]()
+  needed = hdr_sz + payload_aligned
+  if needed > heap_bytes or payload_aligned < req
+    errno_ptr_impl().* = err_enomem
+    return nil
+  end
+  abi.spin_lock(&g_heap_lock)
+  ensure_heap_init_locked()
+  cursor = heap_base()
+  end_a = heap_end()
+  while cursor < end_a
+    hdr = cursor.as_ptr[BlockHeader]
+    bsz = hdr.block_size.to_usize
+    if bsz < hdr_sz or cursor + bsz > end_a
+      break
+    end
+    if hdr.in_use == 0 and bsz >= needed
+      rem = bsz - needed
+      if rem >= hdr_sz + block_align
+        split = (cursor + needed).as_ptr[BlockHeader]
+        split.magic = block_freed
+        split.in_use = 0
+        split.block_size = rem.to_u64
+        split.req_size = 0
+        split.debug_req_id = 0
+        split.debug_line = 0
+        hdr.block_size = needed.to_u64
+      end
+      hdr.magic = block_magic
+      hdr.in_use = 1
+      hdr.req_size = size_in.to_u64
+      hdr.debug_req_id = g_heap_next_req_id
+      hdr.debug_line = line
+      g_heap_next_req_id += 1
+      g_heap_alloc_count += 1
+      g_heap_alloc_bytes += size_in
+      abi.spin_unlock(&g_heap_lock)
+      return bitcast[Ptr[Void]?](cursor + hdr_sz)
+    end
+    cursor += bsz
+  end
+  abi.spin_unlock(&g_heap_lock)
+  errno_ptr_impl().* = err_enomem
+  nil
+end
+
+@[nogc]
+def malloc_impl(size: Usize) -> Ptr[Void]?
+  malloc_dbg_impl(size, 0)
+end
+
+@[nogc]
+def calloc_impl(count: Usize, size: Usize) -> Ptr[Void]?
+  if count != 0 and size > ((~0.to_usize) / count)
+    errno_ptr_impl().* = err_enomem
+    return nil
+  end
+  total = count * size
+  ptr = malloc_impl(total)
+  if ptr == nil
+    return nil
+  end
+  _ = ci.memset_impl(bitcast[Ptr[U8]](ptr), 0, total)
+  ptr
+end
+
+@[nogc]
+def free_impl(ptr_opt: Ptr[Void]?) -> Void
+  if ptr_opt == nil
+    return
+  end
+  ptr = bitcast[Ptr[Void]](ptr_opt)
+  abi.spin_lock(&g_heap_lock)
+  if g_heap_inited != 0
+    hdr_opt = header_from_payload(ptr)
+    if hdr_opt != nil
+      hdr = bitcast[Ptr[BlockHeader]](hdr_opt)
+      if g_heap_alloc_count > 0
+        g_heap_alloc_count -= 1
+      end
+      rsz = hdr.req_size.to_usize
+      if g_heap_alloc_bytes >= rsz
+        g_heap_alloc_bytes -= rsz
+      else
+        g_heap_alloc_bytes = 0
+      end
+      hdr.magic = block_freed
+      hdr.in_use = 0
+      hdr.req_size = 0
+      coalesce_locked()
+    end
+  end
+  abi.spin_unlock(&g_heap_lock)
+end
+
+@[nogc]
+def msize_impl(ptr_opt: Ptr[Void]?) -> Usize
+  if ptr_opt == nil
+    return 0
+  end
+  ptr = bitcast[Ptr[Void]](ptr_opt)
+  abi.spin_lock(&g_heap_lock)
+  res: Usize = 0
+  if g_heap_inited != 0
+    hdr_opt = header_from_payload(ptr)
+    if hdr_opt != nil
+      res = bitcast[Ptr[BlockHeader]](hdr_opt).req_size.to_usize
+    end
+  end
+  abi.spin_unlock(&g_heap_lock)
+  res
+end
+
+@[nogc]
+def expand_impl(ptr_opt: Ptr[Void]?, new_size: Usize) -> Ptr[Void]?
+  if ptr_opt == nil
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  req = new_size
+  if req == 0
+    req = 1
+  end
+  payload_aligned = align_up(req, block_align)
+  hdr_sz = sizeof[BlockHeader]()
+  needed = hdr_sz + payload_aligned
+  if needed > heap_bytes or payload_aligned < req
+    errno_ptr_impl().* = err_enomem
+    return nil
+  end
+  ptr = bitcast[Ptr[Void]](ptr_opt)
+  abi.spin_lock(&g_heap_lock)
+  if g_heap_inited == 0
+    abi.spin_unlock(&g_heap_lock)
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  hdr_opt = header_from_payload(ptr)
+  if hdr_opt == nil
+    abi.spin_unlock(&g_heap_lock)
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  hdr = bitcast[Ptr[BlockHeader]](hdr_opt)
+  cur_addr = bitcast[Usize](hdr)
+  bsz = hdr.block_size.to_usize
+  old_req = hdr.req_size.to_usize
+  if bsz >= needed
+    rem = bsz - needed
+    if rem >= hdr_sz + block_align
+      split = (cur_addr + needed).as_ptr[BlockHeader]
+      split.magic = block_freed
+      split.in_use = 0
+      split.block_size = rem.to_u64
+      split.req_size = 0
+      split.debug_req_id = 0
+      split.debug_line = 0
+      hdr.block_size = needed.to_u64
+      coalesce_locked()
+    end
+    hdr.req_size = new_size.to_u64
+    if g_heap_alloc_bytes >= old_req
+      g_heap_alloc_bytes = g_heap_alloc_bytes - old_req + new_size
+    end
+    abi.spin_unlock(&g_heap_lock)
+    return ptr_opt
+  end
+  next_addr = cur_addr + bsz
+  end_a = heap_end()
+  if next_addr < end_a
+    nxt = next_addr.as_ptr[BlockHeader]
+    nsz = nxt.block_size.to_usize
+    if nxt.in_use == 0 and nxt.magic == block_freed and nsz >= hdr_sz and next_addr + nsz <= end_a
+      combined = bsz + nsz
+      if combined >= needed
+        rem = combined - needed
+        if rem >= hdr_sz + block_align
+          split = (cur_addr + needed).as_ptr[BlockHeader]
+          split.magic = block_freed
+          split.in_use = 0
+          split.block_size = rem.to_u64
+          split.req_size = 0
+          split.debug_req_id = 0
+          split.debug_line = 0
+          hdr.block_size = needed.to_u64
+        else
+          hdr.block_size = combined.to_u64
+        end
+        hdr.req_size = new_size.to_u64
+        if g_heap_alloc_bytes >= old_req
+          g_heap_alloc_bytes = g_heap_alloc_bytes - old_req + new_size
+        end
+        abi.spin_unlock(&g_heap_lock)
+        return ptr_opt
+      end
+    end
+  end
+  abi.spin_unlock(&g_heap_lock)
+  errno_ptr_impl().* = err_enomem
+  nil
+end
+
+@[nogc]
+def realloc_impl(ptr_opt: Ptr[Void]?, new_size: Usize) -> Ptr[Void]?
+  if ptr_opt == nil
+    return malloc_impl(new_size)
+  end
+  if new_size == 0
+    free_impl(ptr_opt)
+    return nil
+  end
+  old_size = msize_impl(ptr_opt)
+  fresh = malloc_impl(new_size)
+  if fresh == nil
+    return nil
+  end
+  if old_size > 0
+    copy_n = old_size
+    if new_size < copy_n
+      copy_n = new_size
+    end
+    _ = ci.memcpy_impl(bitcast[Ptr[U8]](fresh), bitcast[Ptr[U8]](ptr_opt), copy_n)
+  end
+  free_impl(ptr_opt)
+  fresh
+end
+
+@[nogc]
+def recalloc_impl(ptr_opt: Ptr[Void]?, count: Usize, size: Usize) -> Ptr[Void]?
+  if count != 0 and size > ((~0.to_usize) / count)
+    errno_ptr_impl().* = err_enomem
+    return nil
+  end
+  total = count * size
+  old_size: Usize = 0
+  if ptr_opt != nil
+    old_size = msize_impl(ptr_opt)
+  end
+  res = realloc_impl(ptr_opt, total)
+  if res == nil
+    return nil
+  end
+  if total > old_size
+    bp = bitcast[Ptr[U8]](res)
+    _ = ci.memset_impl(&bp[old_size], 0, total - old_size)
+  end
+  res
+end
+
+@[nogc]
+def aligned_malloc_impl(size: Usize, alignment_in: Usize) -> Ptr[Void]?
+  ptr_sz = sizeof[Usize]()
+  al = alignment_in
+  if al < ptr_sz
+    al = ptr_sz
+  end
+  if (al & (al - 1)) != 0
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  extra = al + ptr_sz
+  if size > ((~0.to_usize) - extra)
+    errno_ptr_impl().* = err_enomem
+    return nil
+  end
+  total = size + extra
+  raw = malloc_impl(total)
+  if raw == nil
+    return nil
+  end
+  raw_addr = bitcast[Usize](raw)
+  aligned_addr = align_up(raw_addr + ptr_sz, al)
+  backptr = (aligned_addr - ptr_sz).as_ptr[Usize]
+  backptr.* = raw_addr
+  bitcast[Ptr[Void]?](aligned_addr)
+end
+
+@[nogc]
+def aligned_free_impl(ptr_opt: Ptr[Void]?) -> Void
+  if ptr_opt == nil
+    return
+  end
+  addr = bitcast[Usize](ptr_opt)
+  ptr_sz = sizeof[Usize]()
+  if addr < ptr_sz
+    return
+  end
+  raw_addr = (addr - ptr_sz).as_ptr[Usize].*
+  if raw_addr < heap_base() or raw_addr >= heap_end()
+    return
+  end
+  free_impl(bitcast[Ptr[Void]?](raw_addr))
+end
+
+@[nogc]
+def aligned_realloc_impl(ptr_opt: Ptr[Void]?, size: Usize, alignment_in: Usize) -> Ptr[Void]?
+  if ptr_opt == nil
+    return aligned_malloc_impl(size, alignment_in)
+  end
+  if size == 0
+    aligned_free_impl(ptr_opt)
+    return nil
+  end
+  addr = bitcast[Usize](ptr_opt)
+  ptr_sz = sizeof[Usize]()
+  if addr < heap_base() + sizeof[BlockHeader]() + ptr_sz or addr >= heap_end()
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  raw_addr = (addr - ptr_sz).as_ptr[Usize].*
+  if raw_addr < heap_base() or raw_addr >= addr
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  raw_total = msize_impl(bitcast[Ptr[Void]?](raw_addr))
+  if raw_total == 0
+    errno_ptr_impl().* = err_einval
+    return nil
+  end
+  offset = addr - raw_addr
+  old_avail: Usize = 0
+  if raw_total > offset
+    old_avail = raw_total - offset
+  end
+  fresh = aligned_malloc_impl(size, alignment_in)
+  if fresh == nil
+    return nil
+  end
+  copy_n = old_avail
+  if size < copy_n
+    copy_n = size
+  end
+  if copy_n > 0
+    _ = ci.memcpy_impl(bitcast[Ptr[U8]](fresh), bitcast[Ptr[U8]](ptr_opt), copy_n)
+  end
+  aligned_free_impl(ptr_opt)
+  fresh
+end
+
+@[nogc]
+def is_valid_heap_pointer_impl(ptr_opt: Ptr[Void]?) -> I32
+  if ptr_opt == nil
+    return 0
+  end
+  ptr = bitcast[Ptr[Void]](ptr_opt)
+  abi.spin_lock(&g_heap_lock)
+  ok: I32 = 0
+  if g_heap_inited != 0 and header_from_payload(ptr) != nil
+    ok = 1
+  end
+  abi.spin_unlock(&g_heap_lock)
+  ok
+end
+
+@[nogc]
+def check_heap_integrity_impl() -> I32
+  abi.spin_lock(&g_heap_lock)
+  if g_heap_inited == 0
+    abi.spin_unlock(&g_heap_lock)
+    return 1
+  end
+  cursor = heap_base()
+  end_a = heap_end()
+  hdr_sz = sizeof[BlockHeader]()
+  while cursor < end_a
+    hdr = cursor.as_ptr[BlockHeader]
+    bsz = hdr.block_size.to_usize
+    if bsz < hdr_sz or cursor + bsz > end_a
+      abi.spin_unlock(&g_heap_lock)
+      return 0
+    end
+    if hdr.in_use != 0 and hdr.magic != block_magic
+      abi.spin_unlock(&g_heap_lock)
+      return 0
+    end
+    if hdr.in_use == 0 and hdr.magic != block_freed
+      abi.spin_unlock(&g_heap_lock)
+      return 0
+    end
+    cursor += bsz
+  end
+  abi.spin_unlock(&g_heap_lock)
+  if cursor == end_a
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def heap_active_blocks() -> U32
+  abi.spin_lock(&g_heap_lock)
+  c = g_heap_alloc_count
+  abi.spin_unlock(&g_heap_lock)
+  c
+end
+
+@[nogc]
+def strdup_impl(s_opt: Ptr[U8]?) -> Ptr[U8]?
+  if s_opt == nil
+    return nil
+  end
+  s = bitcast[Ptr[U8]](s_opt)
+  slen = ci.strlen_impl(s)
+  mem = malloc_impl(slen + 1)
+  if mem == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](mem)
+  _ = ci.memcpy_impl(dst, s, slen + 1)
+  bitcast[Ptr[U8]?](dst)
+end
+
+@[nogc]
+def wcsdup_impl(s_opt: Ptr[U16]?) -> Ptr[U16]?
+  if s_opt == nil
+    return nil
+  end
+  s = bitcast[Ptr[U16]](s_opt)
+  slen = ci.wcslen_impl(s)
+  mem = malloc_impl((slen + 1) * 2)
+  if mem == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U16]](mem)
+  i: Usize = 0
+  while i <= slen
+    dst[i] = s[i]
+    i += 1
+  end
+  bitcast[Ptr[U16]?](dst)
+end
+
+# ============================================================================
+# Memory, Narrow String, Wide String & Secure `_s` Routines
+# ============================================================================
+
+@[nogc]
+def memchr_impl(ptr: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8]?
+  target = (bitcast[U32](ch) & 0xFF).to_u8
+  i: Usize = 0
+  while i < n
+    if ptr[i] == target
+      return bitcast[Ptr[U8]?](&ptr[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def memccpy_impl(dst: Ptr[U8], src: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8]?
+  target = (bitcast[U32](ch) & 0xFF).to_u8
+  i: Usize = 0
+  while i < n
+    b = src[i]
+    (&dst[i]).volatile_store(b)
+    if b == target
+      return bitcast[Ptr[U8]?](&dst[i + 1])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def strnlen_impl(s: Ptr[U8], max_len: Usize) -> Usize
+  i: Usize = 0
+  while i < max_len and s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def strcat_impl(dst: Ptr[U8], src: Ptr[U8]) -> Ptr[U8]
+  dlen = ci.strlen_impl(dst)
+  _ = ci.strcpy_impl(&dst[dlen], src)
+  dst
+end
+
+@[nogc]
+def strncat_impl(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8]
+  dlen = ci.strlen_impl(dst)
+  i: Usize = 0
+  while i < n and src[i] != 0
+    dst[dlen + i] = src[i]
+    i += 1
+  end
+  dst[dlen + i] = 0
+  dst
+end
+
+@[nogc]
+def ascii_lower(c: U8) -> U8
+  if c >= 'A' and c <= 'Z'
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def ascii_upper(c: U8) -> U8
+  if c >= 'a' and c <= 'z'
+    return c - 32
+  end
+  c
+end
+
+@[nogc]
+def stricmp_impl(a: Ptr[U8], b: Ptr[U8]) -> I32
+  i: Usize = 0
+  while true
+    ca = ascii_lower(a[i])
+    cb = ascii_lower(b[i])
+    if ca != cb or ca == 0
+      return ca.to_i32 - cb.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def strnicmp_impl(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32
+  i: Usize = 0
+  while i < n
+    ca = ascii_lower(a[i])
+    cb = ascii_lower(b[i])
+    if ca != cb or ca == 0
+      return ca.to_i32 - cb.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def strlwr_impl(s: Ptr[U8]) -> Ptr[U8]
+  i: Usize = 0
+  while s[i] != 0
+    s[i] = ascii_lower(s[i])
+    i += 1
+  end
+  s
+end
+
+@[nogc]
+def strupr_impl(s: Ptr[U8]) -> Ptr[U8]
+  i: Usize = 0
+  while s[i] != 0
+    s[i] = ascii_upper(s[i])
+    i += 1
+  end
+  s
+end
+
+@[nogc]
+def strrev_impl(s: Ptr[U8]) -> Ptr[U8]
+  len = ci.strlen_impl(s)
+  if len < 2
+    return s
+  end
+  lo: Usize = 0
+  hi = len - 1
+  while lo < hi
+    tmp = s[lo]
+    s[lo] = s[hi]
+    s[hi] = tmp
+    lo += 1
+    hi -= 1
+  end
+  s
+end
+
+@[nogc]
+def strrchr_impl(s: Ptr[U8], ch: I32) -> Ptr[U8]?
+  target = (bitcast[U32](ch) & 0xFF).to_u8
+  last: Ptr[U8]? = nil
+  i: Usize = 0
+  while true
+    if s[i] == target
+      last = bitcast[Ptr[U8]?](&s[i])
+    end
+    if s[i] == 0
+      return last
+    end
+    i += 1
+  end
+  last
+end
+
+@[nogc]
+def strstr_impl(haystack: Ptr[U8], needle: Ptr[U8]) -> Ptr[U8]?
+  if needle[0] == 0
+    return bitcast[Ptr[U8]?](haystack)
+  end
+  i: Usize = 0
+  while haystack[i] != 0
+    j: Usize = 0
+    while needle[j] != 0 and haystack[i + j] == needle[j]
+      j += 1
+    end
+    if needle[j] == 0
+      return bitcast[Ptr[U8]?](&haystack[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def char_in_set(ch: U8, set: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while set[i] != 0
+    if set[i] == ch
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def strpbrk_impl(s: Ptr[U8], accept: Ptr[U8]) -> Ptr[U8]?
+  i: Usize = 0
+  while s[i] != 0
+    if char_in_set(s[i], accept)
+      return bitcast[Ptr[U8]?](&s[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def strspn_impl(s: Ptr[U8], accept: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while s[i] != 0 and char_in_set(s[i], accept)
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def strcspn_impl(s: Ptr[U8], reject: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while s[i] != 0 and !char_in_set(s[i], reject)
+    i += 1
+  end
+  i
+end
+
+# Wide strings
+@[nogc]
+def wcsnlen_impl(s: Ptr[U16], max_len: Usize) -> Usize
+  i: Usize = 0
+  while i < max_len and s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def wcscpy_impl(dst: Ptr[U16], src: Ptr[U16]) -> Ptr[U16]
+  i: Usize = 0
+  while true
+    dst[i] = src[i]
+    if src[i] == 0
+      break
+    end
+    i += 1
+  end
+  dst
+end
+
+@[nogc]
+def wcsncpy_impl(dst: Ptr[U16], src: Ptr[U16], n: Usize) -> Ptr[U16]
+  i: Usize = 0
+  while i < n and src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  while i < n
+    dst[i] = 0
+    i += 1
+  end
+  dst
+end
+
+@[nogc]
+def wcscat_impl(dst: Ptr[U16], src: Ptr[U16]) -> Ptr[U16]
+  dlen = ci.wcslen_impl(dst)
+  _ = wcscpy_impl(&dst[dlen], src)
+  dst
+end
+
+@[nogc]
+def wide_lower(c: U16) -> U16
+  if c >= 'A'.to_u16 and c <= 'Z'.to_u16
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def wcsicmp_impl(a: Ptr[U16], b: Ptr[U16]) -> I32
+  i: Usize = 0
+  while true
+    ca = wide_lower(a[i])
+    cb = wide_lower(b[i])
+    if ca != cb or ca == 0
+      return ca.to_i32 - cb.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def wcschr_impl(s: Ptr[U16], ch: U16) -> Ptr[U16]?
+  i: Usize = 0
+  while true
+    if s[i] == ch
+      return bitcast[Ptr[U16]?](&s[i])
+    end
+    if s[i] == 0
+      return nil
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def wcsrchr_impl(s: Ptr[U16], ch: U16) -> Ptr[U16]?
+  last: Ptr[U16]? = nil
+  i: Usize = 0
+  while true
+    if s[i] == ch
+      last = bitcast[Ptr[U16]?](&s[i])
+    end
+    if s[i] == 0
+      return last
+    end
+    i += 1
+  end
+  last
+end
+
+@[nogc]
+def wcsstr_impl(haystack: Ptr[U16], needle: Ptr[U16]) -> Ptr[U16]?
+  if needle[0] == 0
+    return bitcast[Ptr[U16]?](haystack)
+  end
+  i: Usize = 0
+  while haystack[i] != 0
+    j: Usize = 0
+    while needle[j] != 0 and haystack[i + j] == needle[j]
+      j += 1
+    end
+    if needle[j] == 0
+      return bitcast[Ptr[U16]?](&haystack[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+# Secure `_s` functions
+@[nogc]
+def strcpy_s_impl(dst_opt: Ptr[U8]?, dst_size: Usize, src_opt: Ptr[U8]?) -> I32
+  if dst_opt == nil or dst_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  src = bitcast[Ptr[U8]](src_opt)
+  slen = ci.strlen_impl(src)
+  if slen + 1 > dst_size
+    dst[0] = 0
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  _ = ci.memcpy_impl(dst, src, slen + 1)
+  0
+end
+
+@[nogc]
+def strncpy_s_impl(dst_opt: Ptr[U8]?, dst_size: Usize, src_opt: Ptr[U8]?, count: Usize) -> I32
+  if dst_opt == nil or dst_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  src = bitcast[Ptr[U8]](src_opt)
+  truncate_mode = (count == (~0.to_usize))
+  max_copy = dst_size
+  if !truncate_mode
+    max_copy = count
+  end
+  slen = strnlen_impl(src, max_copy)
+  if slen >= dst_size
+    if truncate_mode
+      _ = ci.memcpy_impl(dst, src, dst_size - 1)
+      dst[dst_size - 1] = 0
+      return err_struncate
+    end
+    dst[0] = 0
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  _ = ci.memcpy_impl(dst, src, slen)
+  dst[slen] = 0
+  0
+end
+
+@[nogc]
+def strcat_s_impl(dst_opt: Ptr[U8]?, dst_size: Usize, src_opt: Ptr[U8]?) -> I32
+  if dst_opt == nil or dst_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dlen = strnlen_impl(dst, dst_size)
+  if dlen == dst_size
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  src = bitcast[Ptr[U8]](src_opt)
+  slen = ci.strlen_impl(src)
+  if dlen + slen + 1 > dst_size
+    dst[0] = 0
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  _ = ci.memcpy_impl(&dst[dlen], src, slen + 1)
+  0
+end
+
+@[nogc]
+def memcpy_s_impl(dst_opt: Ptr[U8]?, dst_size: Usize, src_opt: Ptr[U8]?, count: Usize) -> I32
+  if count == 0
+    return 0
+  end
+  if dst_opt == nil
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  if src_opt == nil
+    _ = ci.memset_impl(dst, 0, dst_size)
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  if count > dst_size
+    _ = ci.memset_impl(dst, 0, dst_size)
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  _ = ci.memcpy_impl(dst, bitcast[Ptr[U8]](src_opt), count)
+  0
+end
+
+@[nogc]
+def memmove_s_impl(dst_opt: Ptr[U8]?, dst_size: Usize, src_opt: Ptr[U8]?, count: Usize) -> I32
+  if count == 0
+    return 0
+  end
+  if dst_opt == nil or src_opt == nil
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  if count > dst_size
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  _ = ci.memmove_impl(bitcast[Ptr[U8]](dst_opt), bitcast[Ptr[U8]](src_opt), count)
+  0
+end
+
+@[nogc]
+def wcscpy_s_impl(dst_opt: Ptr[U16]?, dst_size: Usize, src_opt: Ptr[U16]?) -> I32
+  if dst_opt == nil or dst_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  slen = ci.wcslen_impl(src)
+  if slen + 1 > dst_size
+    dst[0] = 0
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  i: Usize = 0
+  while i <= slen
+    dst[i] = src[i]
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def wcsncpy_s_impl(dst_opt: Ptr[U16]?, dst_size: Usize, src_opt: Ptr[U16]?, count: Usize) -> I32
+  if dst_opt == nil or dst_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  truncate_mode = (count == (~0.to_usize))
+  max_copy = dst_size
+  if !truncate_mode
+    max_copy = count
+  end
+  slen = wcsnlen_impl(src, max_copy)
+  if slen >= dst_size
+    if truncate_mode
+      i: Usize = 0
+      while i < dst_size - 1
+        dst[i] = src[i]
+        i += 1
+      end
+      dst[dst_size - 1] = 0
+      return err_struncate
+    end
+    dst[0] = 0
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  i: Usize = 0
+  while i < slen
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[slen] = 0
+  0
+end
+
+@[nogc]
+def wcscat_s_impl(dst_opt: Ptr[U16]?, dst_size: Usize, src_opt: Ptr[U16]?) -> I32
+  if dst_opt == nil or dst_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  dlen = wcsnlen_impl(dst, dst_size)
+  if dlen == dst_size
+    dst[0] = 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  slen = ci.wcslen_impl(src)
+  if dlen + slen + 1 > dst_size
+    dst[0] = 0
+    errno_ptr_impl().* = err_erange
+    return err_erange
+  end
+  i: Usize = 0
+  while i <= slen
+    dst[dlen + i] = src[i]
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def strerror_impl(errnum: I32) -> Ptr[U8]
+  match errnum
+  when 0
+    return "No error".cstr
+  when 1
+    return "Operation not permitted".cstr
+  when 2
+    return "No such file or directory".cstr
+  when 3
+    return "No such process".cstr
+  when 4
+    return "Interrupted function call".cstr
+  when 5
+    return "Input/output error".cstr
+  when 6
+    return "No such device or address".cstr
+  when 7
+    return "Arg list too long".cstr
+  when 8
+    return "Exec format error".cstr
+  when 9
+    return "Bad file descriptor".cstr
+  when 10
+    return "No child processes".cstr
+  when 11
+    return "Resource temporarily unavailable".cstr
+  when 12
+    return "Not enough space".cstr
+  when 13
+    return "Permission denied".cstr
+  when 14
+    return "Bad address".cstr
+  when 16
+    return "Resource device".cstr
+  when 17
+    return "File exists".cstr
+  when 18
+    return "Improper link".cstr
+  when 19
+    return "No such device".cstr
+  when 20
+    return "Not a directory".cstr
+  when 21
+    return "Is a directory".cstr
+  when 22
+    return "Invalid argument".cstr
+  when 23
+    return "Too many open files in system".cstr
+  when 24
+    return "Too many open files".cstr
+  when 25
+    return "Inappropriate I/O control operation".cstr
+  when 27
+    return "File too large".cstr
+  when 28
+    return "No space left on device".cstr
+  when 29
+    return "Invalid seek".cstr
+  when 30
+    return "Read-only file system".cstr
+  when 31
+    return "Too many links".cstr
+  when 32
+    return "Broken pipe".cstr
+  when 33
+    return "Domain error".cstr
+  when 34
+    return "Result too large".cstr
+  when 36
+    return "Resource deadlock avoided".cstr
+  when 38
+    return "Filename too long".cstr
+  when 39
+    return "No locks available".cstr
+  when 40
+    return "Function not implemented".cstr
+  when 41
+    return "Directory not empty".cstr
+  when 42
+    return "Illegal byte sequence".cstr
+  else
+    return "Unknown error".cstr
+  end
+end
+
+@[nogc]
+def strerror_s_impl(buf_opt: Ptr[U8]?, buf_size: Usize, errnum: I32) -> I32
+  if buf_opt == nil or buf_size == 0
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  buf = bitcast[Ptr[U8]](buf_opt)
+  msg = strerror_impl(errnum)
+  copy_n = ci.strlen_impl(msg)
+  if buf_size - 1 < copy_n
+    copy_n = buf_size - 1
+  end
+  _ = ci.memcpy_impl(buf, msg, copy_n)
+  buf[copy_n] = 0
+  0
+end
+
+# ============================================================================
+# Numeric Parsing, Conversion, Sorting & PRNG (32-bit safe U64 division)
+# ============================================================================
+
+@[nogc]
+def u64_divmod(n: U64, d: U64, out_rem: Ptr[U64]?) -> U64
+  if d == 0
+    if out_rem != nil
+      bitcast[Ptr[U64]](out_rem).* = 0
+    end
+    return 0
+  end
+  if n < d
+    if out_rem != nil
+      bitcast[Ptr[U64]](out_rem).* = n
+    end
+    return 0
+  end
+  q: U64 = 0
+  r: U64 = 0
+  shift: I32 = 63
+  while shift >= 0
+    r = (r << 1) | ((n >> shift.to_u64) & 1)
+    if r >= d
+      r -= d
+      q |= (1.to_u64 << shift.to_u64)
+    end
+    shift -= 1
+  end
+  if out_rem != nil
+    bitcast[Ptr[U64]](out_rem).* = r
+  end
+  q
+end
+
+@[nogc]
+def is_space_byte(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C
+end
+
+@[nogc]
+def digit_val(c: U8) -> I32
+  if c >= '0' and c <= '9'
+    return (c - '0').to_i32
+  end
+  if c >= 'a' and c <= 'z'
+    return 10 + (c - 'a').to_i32
+  end
+  if c >= 'A' and c <= 'Z'
+    return 10 + (c - 'A').to_i32
+  end
+  -1
+end
+
+@[nogc]
+def parse_u64_core(
+  s: Ptr[U8],
+  base_in: I32,
+  out_neg: Ptr[Bool],
+  out_ovf: Ptr[Bool],
+  endptr: Ptr[Ptr[U8]]?
+) -> U64
+  i: Usize = 0
+  while is_space_byte(s[i])
+    i += 1
+  end
+  neg = false
+  if s[i] == '-'
+    neg = true
+    i += 1
+  elsif s[i] == '+'
+    i += 1
+  end
+  out_neg.* = neg
+
+  base: U32 = base_in.to_u32
+  if base_in == 0
+    if s[i] == '0' and (s[i + 1] == 'x' or s[i + 1] == 'X')
+      i += 2
+      base = 16
+    elsif s[i] == '0'
+      base = 8
+    else
+      base = 10
+    end
+  end
+  if base == 16 and s[i] == '0' and (s[i + 1] == 'x' or s[i + 1] == 'X')
+    i += 2
+  end
+  if base < 2 or base > 36
+    if endptr != nil
+      bitcast[Ptr[Ptr[U8]]](endptr).* = s
+    end
+    errno_ptr_impl().* = err_einval
+    out_ovf.* = false
+    return 0
+  end
+
+  b64 = base.to_u64
+  max_u64 = ~0.to_u64
+  cutoff = u64_divmod(max_u64, b64, nil)
+  cutlim = max_u64 - cutoff * b64
+  acc: U64 = 0
+  overflow = false
+  start_digits = i
+  while s[i] != 0
+    dv = digit_val(s[i])
+    if dv < 0 or dv.to_u32 >= base
+      break
+    end
+    dvu = dv.to_u64
+    if acc > cutoff or (acc == cutoff and dvu > cutlim)
+      overflow = true
+    else
+      acc = acc * b64 + dvu
+    end
+    i += 1
+  end
+  if endptr != nil
+    if i == start_digits
+      bitcast[Ptr[Ptr[U8]]](endptr).* = s
+    else
+      bitcast[Ptr[Ptr[U8]]](endptr).* = &s[i]
+    end
+  end
+  out_ovf.* = overflow
+  acc
+end
+
+@[nogc]
+def strtoll_impl(s: Ptr[U8], endptr: Ptr[Ptr[U8]]?, base_in: I32) -> I64
+  neg = false
+  overflow = false
+  acc = parse_u64_core(s, base_in, &neg, &overflow, endptr)
+  limit_neg = 1.to_u64 << 63
+  min_i64 = bitcast[I64](limit_neg)
+  max_i64 = bitcast[I64](limit_neg - 1)
+  if neg
+    if overflow or acc >= limit_neg
+      if overflow or acc > limit_neg
+        errno_ptr_impl().* = err_erange
+      end
+      return min_i64
+    end
+    return bitcast[I64]((~acc) + 1)
+  end
+  if overflow or acc >= limit_neg
+    errno_ptr_impl().* = err_erange
+    return max_i64
+  end
+  bitcast[I64](acc)
+end
+
+@[nogc]
+def strtoull_impl(s: Ptr[U8], endptr: Ptr[Ptr[U8]]?, base_in: I32) -> U64
+  neg = false
+  overflow = false
+  acc = parse_u64_core(s, base_in, &neg, &overflow, endptr)
+  if overflow
+    errno_ptr_impl().* = err_erange
+    return ~0.to_u64
+  end
+  if neg
+    return (~acc) + 1
+  end
+  acc
+end
+
+@[nogc]
+def strtol_impl(s: Ptr[U8], endptr: Ptr[Ptr[U8]]?, base: I32) -> I32
+  v = strtoll_impl(s, endptr, base)
+  min_l: I64 = -2147483648
+  max_l: I64 = 2147483647
+  if v < min_l
+    errno_ptr_impl().* = err_erange
+    return -2147483648
+  end
+  if v > max_l
+    errno_ptr_impl().* = err_erange
+    return 2147483647
+  end
+  v.to_i32
+end
+
+@[nogc]
+def strtoul_impl(s: Ptr[U8], endptr: Ptr[Ptr[U8]]?, base: I32) -> U32
+  v = strtoull_impl(s, endptr, base)
+  if v > 0xFFFFFFFF.to_u64
+    errno_ptr_impl().* = err_erange
+    return 0xFFFFFFFF
+  end
+  v.to_u32
+end
+
+@[nogc]
+def atoi_impl(s: Ptr[U8]) -> I32
+  v = strtoll_impl(s, nil, 10)
+  if v < -2147483648
+    return -2147483648
+  end
+  if v > 2147483647
+    return 2147483647
+  end
+  v.to_i32
+end
+
+@[nogc]
+def atol_impl(s: Ptr[U8]) -> I32
+  strtol_impl(s, nil, 10)
+end
+
+@[nogc]
+def atoll_impl(s: Ptr[U8]) -> I64
+  strtoll_impl(s, nil, 10)
+end
+
+@[nogc]
+def pow10_f64(exp_in: I32) -> F64
+  if exp_in == 0
+    return 1.0
+  end
+  neg = exp_in < 0
+  e: U32 = exp_in.to_u32
+  if neg
+    e = ((~bitcast[U32](exp_in)) + 1)
+  end
+  base = 10.0
+  res = 1.0
+  while e > 0
+    if (e & 1) != 0
+      res *= base
+    end
+    base *= base
+    e >>= 1
+  end
+  if neg
+    return 1.0 / res
+  end
+  res
+end
+
+@[nogc]
+def strtod_impl(s: Ptr[U8], endptr: Ptr[Ptr[U8]]?) -> F64
+  i: Usize = 0
+  while is_space_byte(s[i])
+    i += 1
+  end
+  neg = false
+  if s[i] == '-'
+    neg = true
+    i += 1
+  elsif s[i] == '+'
+    i += 1
+  end
+  val = 0.0
+  any = false
+  while s[i] >= '0' and s[i] <= '9'
+    val = val * 10.0 + (s[i] - '0').to_f64
+    any = true
+    i += 1
+  end
+  if s[i] == '.'
+    i += 1
+    scale = 0.1
+    while s[i] >= '0' and s[i] <= '9'
+      val += (s[i] - '0').to_f64 * scale
+      scale *= 0.1
+      any = true
+      i += 1
+    end
+  end
+  if any and (s[i] == 'e' or s[i] == 'E')
+    i += 1
+    eneg = false
+    if s[i] == '-'
+      eneg = true
+      i += 1
+    elsif s[i] == '+'
+      i += 1
+    end
+    exp_v: I32 = 0
+    while s[i] >= '0' and s[i] <= '9'
+      if exp_v < 1000
+        exp_v = exp_v * 10 + (s[i] - '0').to_i32
+      end
+      i += 1
+    end
+    if eneg
+      exp_v = -exp_v
+    end
+    val *= pow10_f64(exp_v)
+  end
+  if endptr != nil
+    if !any
+      bitcast[Ptr[Ptr[U8]]](endptr).* = s
+    else
+      bitcast[Ptr[Ptr[U8]]](endptr).* = &s[i]
+    end
+  end
+  if neg
+    return -val
+  end
+  val
+end
+
+@[nogc]
+def atof_impl(s: Ptr[U8]) -> F64
+  strtod_impl(s, nil)
+end
+
+@[nogc]
+def format_u64_to_dst(val: U64, base: U64, dst: Ptr[U8], start_pos: Usize) -> Usize
+  alpha = "0123456789abcdefghijklmnopqrstuvwxyz"
+  if val == 0
+    dst[start_pos] = '0'
+    dst[start_pos + 1] = 0
+    return start_pos + 1
+  end
+  tmp = StaticArray[U8, 65].zero()
+  v = val
+  n: Usize = 0
+  rem: U64 = 0
+  while v > 0 and n < 65
+    v = u64_divmod(v, base, &rem)
+    tmp[n] = alpha[rem.to_usize]
+    n += 1
+  end
+  pos = start_pos
+  while n > 0
+    n -= 1
+    dst[pos] = tmp[n]
+    pos += 1
+  end
+  dst[pos] = 0
+  pos
+end
+
+@[nogc]
+def ltoa_impl(val: I32, dst: Ptr[U8], radix_in: I32) -> Ptr[U8]
+  radix = radix_in
+  if radix < 2 or radix > 36
+    radix = 10
+  end
+  pos: Usize = 0
+  mag: U64 = 0
+  if val < 0 and radix == 10
+    dst[0] = '-'
+    pos = 1
+    mag = ((~bitcast[U32](val)) + 1).to_u64
+  else
+    mag = bitcast[U32](val).to_u64
+  end
+  _ = format_u64_to_dst(mag, radix.to_u64, dst, pos)
+  dst
+end
+
+@[nogc]
+def itoa_impl(val: I32, dst: Ptr[U8], radix_in: I32) -> Ptr[U8]
+  ltoa_impl(val, dst, radix_in)
+end
+
+@[nogc]
+def ultoa_impl(val: U32, dst: Ptr[U8], radix_in: I32) -> Ptr[U8]
+  radix = radix_in
+  if radix < 2 or radix > 36
+    radix = 10
+  end
+  _ = format_u64_to_dst(val.to_u64, radix.to_u64, dst, 0)
+  dst
+end
+
+@[nogc]
+def abs_impl(x: I32) -> I32
+  if x < 0
+    return bitcast[I32]((~bitcast[U32](x)) + 1)
+  end
+  x
+end
+
+@[nogc]
+def labs_impl(x: I32) -> I32
+  abs_impl(x)
+end
+
+@[nogc]
+def div_impl(numer: I32, denom: I32) -> DivT
+  DivT { quot: numer / denom, rem: numer % denom }
+end
+
+@[nogc]
+def ldiv_impl(numer: I32, denom: I32) -> LDivT
+  LDivT { quot: numer / denom, rem: numer % denom }
+end
+
+@[nogc]
+def swap_bytes(a: Ptr[U8], b: Ptr[U8], size: Usize) -> Void
+  i: Usize = 0
+  while i < size
+    tmp = a[i]
+    a[i] = b[i]
+    b[i] = tmp
+    i += 1
+  end
+end
+
+@[nogc]
+def sift_down(
+  base_ptr: Ptr[U8],
+  root_in: Usize,
+  end_idx: Usize,
+  size: Usize,
+  cmp: @[nogc] Fn(Ptr[Void], Ptr[Void]) -> I32
+) -> Void
+  root = root_in
+  while root * 2 + 1 < end_idx
+    left = root * 2 + 1
+    swap_idx = root
+    if cmp(bitcast[Ptr[Void]](&base_ptr[swap_idx * size]), bitcast[Ptr[Void]](&base_ptr[left * size])) < 0
+      swap_idx = left
+    end
+    if left + 1 < end_idx and cmp(bitcast[Ptr[Void]](&base_ptr[swap_idx * size]), bitcast[Ptr[Void]](&base_ptr[(left + 1) * size])) < 0
+      swap_idx = left + 1
+    end
+    if swap_idx == root
+      return
+    end
+    swap_bytes(&base_ptr[root * size], &base_ptr[swap_idx * size], size)
+    root = swap_idx
+  end
+end
+
+@[nogc]
+def qsort_impl(base_opt: Ptr[Void]?, count: Usize, size: Usize, cmp_opt: Ptr[Void]?) -> Void
+  if count < 2 or size == 0 or base_opt == nil or cmp_opt == nil
+    return
+  end
+  base_ptr = bitcast[Ptr[U8]](base_opt)
+  cmp = bitcast[Ptr[Void]](cmp_opt).as_fn[@[nogc] Fn(Ptr[Void], Ptr[Void]) -> I32]()
+  start = count / 2
+  while start > 0
+    start -= 1
+    sift_down(base_ptr, start, count, size, cmp)
+  end
+  end_i = count
+  while end_i > 1
+    end_i -= 1
+    swap_bytes(base_ptr, &base_ptr[end_i * size], size)
+    sift_down(base_ptr, 0, end_i, size, cmp)
+  end
+end
+
+@[nogc]
+def bsearch_impl(
+  key_opt: Ptr[Void]?,
+  base_opt: Ptr[Void]?,
+  count: Usize,
+  size: Usize,
+  cmp_opt: Ptr[Void]?
+) -> Ptr[Void]?
+  if count == 0 or size == 0 or key_opt == nil or base_opt == nil or cmp_opt == nil
+    return nil
+  end
+  key = bitcast[Ptr[Void]](key_opt)
+  base_ptr = bitcast[Ptr[U8]](base_opt)
+  cmp = bitcast[Ptr[Void]](cmp_opt).as_fn[@[nogc] Fn(Ptr[Void], Ptr[Void]) -> I32]()
+  lo: Usize = 0
+  hi = count
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    elem = bitcast[Ptr[Void]](&base_ptr[mid * size])
+    c = cmp(key, elem)
+    if c == 0
+      return bitcast[Ptr[Void]?](elem)
+    end
+    if c < 0
+      hi = mid
+    else
+      lo = mid + 1
+    end
+  end
+  nil
+end
+
+@[nogc]
+def srand_impl(seed: U32) -> Void
+  tls = get_crt_tls()
+  tls.rand_seed = seed
+  tls.rand_inited = true
+end
+
+@[nogc]
+def rand_impl() -> I32
+  tls = get_crt_tls()
+  if !tls.rand_inited
+    tls.rand_seed = 1
+    tls.rand_inited = true
+  end
+  tls.rand_seed = tls.rand_seed * 214013 + 2531011
+  ((tls.rand_seed >> 16) & 0x7FFF).to_i32
+end
+
+# ============================================================================
+# Pure IEEE-754 & Intrinsic Math Routines
+# ============================================================================
+
+const ln2_hi: F64 = 0.69314718036912381649
+const ln2_lo: F64 = 0.00000000019082149292705877
+const ln2_f64: F64 = 0.69314718055994530942
+const inv_ln2_f64: F64 = 1.44269504088896340736
+const log10_e_f64: F64 = 0.43429448190325182765
+const sqrt1_2_f64: F64 = 0.70710678118654752440
+
+@[nogc]
+def f64_pos_inf() -> F64
+  bitcast[F64](0x7FF0000000000000.to_u64)
+end
+
+@[nogc]
+def f64_neg_inf() -> F64
+  bitcast[F64]((1.to_u64 << 63) | 0x7FF0000000000000.to_u64)
+end
+
+@[nogc]
+def f64_nan() -> F64
+  bitcast[F64](0x7FF8000000000000.to_u64)
+end
+
+@[nogc]
+def f64_is_nan(x: F64) -> Bool
+  x != x
+end
+
+@[nogc]
+def f64_is_finite(x: F64) -> Bool
+  ((bitcast[U64](x) >> 52) & 0x7FF) != 0x7FF
+end
+
+@[nogc]
+def f64_is_inf(x: F64) -> Bool
+  bits = bitcast[U64](x)
+  ((bits >> 52) & 0x7FF) == 0x7FF and (bits & 0x000FFFFFFFFFFFFF.to_u64) == 0
+end
+
+@[nogc]
+def isnan_impl(x: F64) -> I32
+  if f64_is_nan(x)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def finite_impl(x: F64) -> I32
+  if f64_is_finite(x)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def frexp_impl(x_in: F64, exp_out: Ptr[I32]?) -> F64
+  if x_in == 0.0 or !f64_is_finite(x_in)
+    if exp_out != nil
+      bitcast[Ptr[I32]](exp_out).* = 0
+    end
+    return x_in
+  end
+  x = x_in
+  bits = bitcast[U64](x)
+  exp_b = ((bits >> 52) & 0x7FF).to_i32
+  exp_adj: I32 = 0
+  if exp_b == 0
+    x *= 18014398509481984.0
+    bits = bitcast[U64](x)
+    exp_b = ((bits >> 52) & 0x7FF).to_i32
+    exp_adj = -54
+  end
+  if exp_out != nil
+    bitcast[Ptr[I32]](exp_out).* = exp_b - 1022 + exp_adj
+  end
+  mant_mask = (1.to_u64 << 63) | 0x000FFFFFFFFFFFFF.to_u64
+  bitcast[F64]((bits & mant_mask) | (1022.to_u64 << 52))
+end
+
+@[nogc]
+def ldexp_impl(x_in: F64, exp_in: I32) -> F64
+  if x_in == 0.0 or !f64_is_finite(x_in) or exp_in == 0
+    return x_in
+  end
+  x = x_in
+  e = exp_in
+  scale_hi = bitcast[F64](2046.to_u64 << 52)
+  scale_lo = bitcast[F64](1.to_u64 << 52)
+  while e > 1023
+    x *= scale_hi
+    e -= 1023
+    if f64_is_inf(x)
+      return x
+    end
+  end
+  while e < -1022
+    x *= scale_lo
+    e += 1022
+    if x == 0.0
+      return x
+    end
+  end
+  x * bitcast[F64]((e + 1023).to_u64 << 52)
+end
+
+@[nogc]
+def modf_impl(x: F64, ipart_out: Ptr[F64]?) -> F64
+  if f64_is_nan(x)
+    if ipart_out != nil
+      bitcast[Ptr[F64]](ipart_out).* = x
+    end
+    return x
+  end
+  ipart = x.trunc()
+  if ipart_out != nil
+    bitcast[Ptr[F64]](ipart_out).* = ipart
+  end
+  if f64_is_inf(x)
+    return (0.0).copysign(x)
+  end
+  x - ipart
+end
+
+@[nogc]
+def fmod_impl(x: F64, y: F64) -> F64
+  if y == 0.0 or !f64_is_finite(x) or f64_is_nan(y)
+    return f64_nan()
+  end
+  if f64_is_inf(y)
+    return x
+  end
+  ax = x.fabs()
+  ay = y.fabs()
+  if ax < ay
+    return x
+  end
+  if ax == ay
+    return (0.0).copysign(x)
+  end
+  ux = bitcast[U64](ax)
+  uy = bitcast[U64](ay)
+  ex = ((ux >> 52) & 0x7FF).to_i32
+  ey = ((uy >> 52) & 0x7FF).to_i32
+  mx = ux & 0x000FFFFFFFFFFFFF.to_u64
+  my = uy & 0x000FFFFFFFFFFFFF.to_u64
+  hidden = 1.to_u64 << 52
+  if ex == 0
+    ex = 1
+    while (mx & hidden) == 0
+      mx <<= 1
+      ex -= 1
+    end
+  else
+    mx |= hidden
+  end
+  if ey == 0
+    ey = 1
+    while (my & hidden) == 0
+      my <<= 1
+      ey -= 1
+    end
+  else
+    my |= hidden
+  end
+  diff = ex - ey
+  while diff > 0
+    if mx >= my
+      mx -= my
+    end
+    mx <<= 1
+    diff -= 1
+  end
+  if mx >= my
+    mx -= my
+  end
+  if mx == 0
+    return (0.0).copysign(x)
+  end
+  res_exp = ey
+  while (mx & hidden) == 0
+    mx <<= 1
+    res_exp -= 1
+  end
+  out_bits: U64 = 0
+  if res_exp <= 0
+    rs = 1 - res_exp
+    if rs > 63
+      rs = 63
+    end
+    out_bits = mx >> rs.to_u64
+  else
+    out_bits = (res_exp.to_u64 << 52) | (mx & 0x000FFFFFFFFFFFFF.to_u64)
+  end
+  sign_bit = bitcast[U64](x) & (1.to_u64 << 63)
+  bitcast[F64](out_bits | sign_bit)
+end
+
+@[nogc]
+def cbrt_impl(x: F64) -> F64
+  if x == 0.0 or !f64_is_finite(x)
+    return x
+  end
+  a = x.fabs()
+  e: I32 = 0
+  m = frexp_impl(a, &e)
+  while true
+    rem_m = e % 3
+    if rem_m == 0
+      break
+    end
+    m *= 0.5
+    e += 1
+  end
+  g = 0.5 + 0.5 * m
+  i: I32 = 0
+  while i < 8
+    g = (2.0 * g + m / (g * g)) / 3.0
+    i += 1
+  end
+  ldexp_impl(g, e / 3).copysign(x)
+end
+
+@[nogc]
+def cbrtf_impl(x: F32) -> F32
+  cbrt_impl(x.to_f64).to_f32
+end
+
+@[nogc]
+def hypot_impl(x: F64, y: F64) -> F64
+  if f64_is_inf(x) or f64_is_inf(y)
+    return f64_pos_inf()
+  end
+  if f64_is_nan(x) or f64_is_nan(y)
+    return f64_nan()
+  end
+  ax = x.fabs()
+  ay = y.fabs()
+  hi = ax.max(ay)
+  lo = ax.min(ay)
+  if hi == 0.0
+    return 0.0
+  end
+  r = lo / hi
+  hi * (1.0 + r * r).sqrt()
+end
+
+@[nogc]
+def hypotf_impl(x: F32, y: F32) -> F32
+  hypot_impl(x.to_f64, y.to_f64).to_f32
+end
+
+@[nogc]
+def exp_impl(x: F64) -> F64
+  if f64_is_nan(x)
+    return x
+  end
+  if x > 709.782712893384
+    return f64_pos_inf()
+  end
+  if x < -745.1332191019412
+    return 0.0
+  end
+  kf = (x * inv_ln2_f64).round()
+  k = kf.to_i32
+  r = (x - kf * ln2_hi) - kf * ln2_lo
+  p = 1.0 / 6227020800.0
+  p = p * r + 1.0 / 479001600.0
+  p = p * r + 1.0 / 39916800.0
+  p = p * r + 1.0 / 3628800.0
+  p = p * r + 1.0 / 362880.0
+  p = p * r + 1.0 / 40320.0
+  p = p * r + 1.0 / 5040.0
+  p = p * r + 1.0 / 720.0
+  p = p * r + 1.0 / 120.0
+  p = p * r + 1.0 / 24.0
+  p = p * r + 1.0 / 6.0
+  p = p * r + 0.5
+  p = p * r + 1.0
+  p = p * r + 1.0
+  ldexp_impl(p, k)
+end
+
+@[nogc]
+def log_impl(x: F64) -> F64
+  if f64_is_nan(x) or x < 0.0
+    return f64_nan()
+  end
+  if x == 0.0
+    return f64_neg_inf()
+  end
+  if f64_is_inf(x)
+    return f64_pos_inf()
+  end
+  e: I32 = 0
+  m = frexp_impl(x, &e)
+  if m < sqrt1_2_f64
+    m *= 2.0
+    e -= 1
+  end
+  u = (m - 1.0) / (m + 1.0)
+  usq = u * u
+  p = 1.0 / 23.0
+  p = p * usq + 1.0 / 21.0
+  p = p * usq + 1.0 / 19.0
+  p = p * usq + 1.0 / 17.0
+  p = p * usq + 1.0 / 15.0
+  p = p * usq + 1.0 / 13.0
+  p = p * usq + 1.0 / 11.0
+  p = p * usq + 1.0 / 9.0
+  p = p * usq + 1.0 / 7.0
+  p = p * usq + 1.0 / 5.0
+  p = p * usq + 1.0 / 3.0
+  p = p * usq + 1.0
+  2.0 * u * p + e.to_f64 * ln2_f64
+end
+
+@[nogc]
+def log10_impl(x: F64) -> F64
+  log_impl(x) * log10_e_f64
+end
+
+@[nogc]
+def pow_impl(x: F64, y: F64) -> F64
+  if y == 0.0 or x == 1.0
+    return 1.0
+  end
+  if f64_is_nan(x) or f64_is_nan(y)
+    return f64_nan()
+  end
+  y_is_int = (y == y.trunc()) and f64_is_finite(y)
+  if y_is_int and y.fabs() <= 1024.0
+    yi = y.to_i32
+    exp_abs: U32 = yi.to_u32
+    if yi < 0
+      exp_abs = (~bitcast[U32](yi)) + 1
+    end
+    base = x
+    acc = 1.0
+    while exp_abs > 0
+      if (exp_abs & 1) != 0
+        acc *= base
+      end
+      base *= base
+      exp_abs >>= 1
+    end
+    if yi < 0
+      return 1.0 / acc
+    end
+    return acc
+  end
+  if x < 0.0
+    if !y_is_int
+      return f64_nan()
+    end
+    odd = (fmod_impl(y.fabs(), 2.0) == 1.0)
+    mag = exp_impl(y * log_impl(-x))
+    if odd
+      return -mag
+    end
+    return mag
+  end
+  if x == 0.0
+    if y > 0.0
+      return 0.0
+    end
+    return f64_pos_inf()
+  end
+  exp_impl(y * log_impl(x))
+end
+
+@[nogc]
+def asin_impl(x: F64) -> F64
+  if f64_is_nan(x) or x.fabs() > 1.0
+    return f64_nan()
+  end
+  hm.f64_atan2(x, (1.0 - x * x).sqrt())
+end
+
+@[nogc]
+def acos_impl(x: F64) -> F64
+  if f64_is_nan(x) or x.fabs() > 1.0
+    return f64_nan()
+  end
+  hm.f64_atan2((1.0 - x * x).sqrt(), x)
+end
+
+@[nogc]
+def sinh_impl(x: F64) -> F64
+  if !f64_is_finite(x)
+    return x
+  end
+  if x.fabs() < 0.0001
+    x2 = x * x
+    return x * (1.0 + x2 * (1.0 / 6.0 + x2 / 120.0))
+  end
+  0.5 * (exp_impl(x) - exp_impl(-x))
+end
+
+@[nogc]
+def cosh_impl(x: F64) -> F64
+  if f64_is_nan(x)
+    return x
+  end
+  if f64_is_inf(x)
+    return f64_pos_inf()
+  end
+  0.5 * (exp_impl(x) + exp_impl(-x))
+end
+
+@[nogc]
+def tanh_impl(x: F64) -> F64
+  if f64_is_nan(x)
+    return x
+  end
+  if x > 20.0
+    return 1.0
+  end
+  if x < -20.0
+    return -1.0
+  end
+  if x.fabs() < 0.0001
+    x2 = x * x
+    return x * (1.0 - x2 * (1.0 / 3.0 - 2.0 * x2 / 15.0))
+  end
+  e2 = exp_impl(2.0 * x)
+  (e2 - 1.0) / (e2 + 1.0)
+end
+
+@[nogc]
+def fmax_impl(x: F64, y: F64) -> F64
+  if f64_is_nan(x)
+    return y
+  end
+  x.max(y)
+end
+
+@[nogc]
+def fmaxf_impl(x: F32, y: F32) -> F32
+  if x != x
+    return y
+  end
+  x.max(y)
+end
+
+@[nogc]
+def fmin_impl(x: F64, y: F64) -> F64
+  if f64_is_nan(x)
+    return y
+  end
+  x.min(y)
+end
+
+@[nogc]
+def fminf_impl(x: F32, y: F32) -> F32
+  if x != x
+    return y
+  end
+  x.min(y)
+end
+
+# ============================================================================
+# ctype Classification & Conversion
+# ============================================================================
+
+@[nogc]
+def isalpha_impl(c: I32) -> I32
+  if (c >= 'A'.to_i32 and c <= 'Z'.to_i32) or (c >= 'a'.to_i32 and c <= 'z'.to_i32)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isdigit_impl(c: I32) -> I32
+  if c >= '0'.to_i32 and c <= '9'.to_i32
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isalnum_impl(c: I32) -> I32
+  if isalpha_impl(c) != 0 or isdigit_impl(c) != 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isspace_impl(c: I32) -> I32
+  if c == ' '.to_i32 or c == '\t'.to_i32 or c == '\n'.to_i32 or c == '\r'.to_i32 or c == 0x0B or c == 0x0C
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isupper_impl(c: I32) -> I32
+  if c >= 'A'.to_i32 and c <= 'Z'.to_i32
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def islower_impl(c: I32) -> I32
+  if c >= 'a'.to_i32 and c <= 'z'.to_i32
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isxdigit_impl(c: I32) -> I32
+  if isdigit_impl(c) != 0 or (c >= 'a'.to_i32 and c <= 'f'.to_i32) or (c >= 'A'.to_i32 and c <= 'F'.to_i32)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isprint_impl(c: I32) -> I32
+  if c >= 0x20 and c <= 0x7E
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def tolower_impl(c: I32) -> I32
+  if c >= 'A'.to_i32 and c <= 'Z'.to_i32
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def toupper_impl(c: I32) -> I32
+  if c >= 'a'.to_i32 and c <= 'z'.to_i32
+    return c - 32
+  end
+  c
+end
+
+# ============================================================================
+# Errno, Lifecycle, Security, EH & Operator New/Delete
+# ============================================================================
+
+@[nogc]
+def get_errno_impl(out_opt: Ptr[I32]?) -> I32
+  if out_opt == nil
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  bitcast[Ptr[I32]](out_opt).* = errno_ptr_impl().*
+  0
+end
+
+@[nogc]
+def set_errno_impl(val: I32) -> I32
+  errno_ptr_impl().* = val
+  0
+end
+
+@[nogc]
+def get_doserrno_impl(out_opt: Ptr[U32]?) -> I32
+  if out_opt == nil
+    errno_ptr_impl().* = err_einval
+    return err_einval
+  end
+  bitcast[Ptr[U32]](out_opt).* = doserrno_ptr_impl().*
+  0
+end
+
+@[nogc]
+def set_doserrno_impl(val: U32) -> I32
+  doserrno_ptr_impl().* = val
+  0
+end
+
+@[nogc]
+def initterm_impl(start_opt: Ptr[Ptr[Void]?]?, end_opt: Ptr[Ptr[Void]?]?) -> Void
+  if start_opt == nil or end_opt == nil
+    return
+  end
+  p = bitcast[Usize](start_opt)
+  e = bitcast[Usize](end_opt)
+  step = sizeof[Usize]()
+  while p < e
+    fp_opt = p.as_ptr[Ptr[Void]?].*
+    if fp_opt != nil
+      bitcast[Ptr[Void]](fp_opt).as_fn[@[nogc] Fn() -> Void]()()
+    end
+    p += step
+  end
+end
+
+@[nogc]
+def initterm_e_impl(start_opt: Ptr[Ptr[Void]?]?, end_opt: Ptr[Ptr[Void]?]?) -> I32
+  if start_opt == nil or end_opt == nil
+    return 0
+  end
+  p = bitcast[Usize](start_opt)
+  e = bitcast[Usize](end_opt)
+  step = sizeof[Usize]()
+  while p < e
+    fp_opt = p.as_ptr[Ptr[Void]?].*
+    if fp_opt != nil
+      rc = bitcast[Ptr[Void]](fp_opt).as_fn[@[nogc] Fn() -> I32]()()
+      if rc != 0
+        return rc
+      end
+    end
+    p += step
+  end
+  0
+end
+
+const max_atexit: Usize = 256
+g_atexit_lock: U32 = 0
+g_atexit_count: Usize = 0
+g_atexit_fns: StaticArray[Ptr[Void]?, 256] = StaticArray[Ptr[Void]?, 256].zero()
+g_onexit_is_cint: StaticArray[Bool, 256] = StaticArray[Bool, 256].zero()
+
+@[nogc]
+def atexit_impl(func_opt: Ptr[Void]?) -> I32
+  if func_opt == nil
+    return -1
+  end
+  abi.spin_lock(&g_atexit_lock)
+  if g_atexit_count >= max_atexit
+    abi.spin_unlock(&g_atexit_lock)
+    return -1
+  end
+  g_atexit_fns[g_atexit_count] = func_opt
+  g_onexit_is_cint[g_atexit_count] = false
+  g_atexit_count += 1
+  abi.spin_unlock(&g_atexit_lock)
+  0
+end
+
+@[nogc]
+def onexit_impl(func_opt: Ptr[Void]?) -> Ptr[Void]?
+  if func_opt == nil
+    return nil
+  end
+  abi.spin_lock(&g_atexit_lock)
+  if g_atexit_count >= max_atexit
+    abi.spin_unlock(&g_atexit_lock)
+    return nil
+  end
+  g_atexit_fns[g_atexit_count] = func_opt
+  g_onexit_is_cint[g_atexit_count] = true
+  g_atexit_count += 1
+  abi.spin_unlock(&g_atexit_lock)
+  func_opt
+end
+
+@[nogc]
+def run_atexit_handlers() -> Void
+  while true
+    abi.spin_lock(&g_atexit_lock)
+    if g_atexit_count == 0
+      abi.spin_unlock(&g_atexit_lock)
+      break
+    end
+    g_atexit_count -= 1
+    is_cint = g_onexit_is_cint[g_atexit_count]
+    fn_opt = g_atexit_fns[g_atexit_count]
+    g_atexit_fns[g_atexit_count] = nil
+    abi.spin_unlock(&g_atexit_lock)
+    if fn_opt != nil
+      if is_cint
+        _ = bitcast[Ptr[Void]](fn_opt).as_fn[@[nogc] Fn() -> I32]()()
+      else
+        bitcast[Ptr[Void]](fn_opt).as_fn[@[nogc] Fn() -> Void]()()
+      end
+    end
+  end
+end
+
+@[nogc]
+def default_security_cookie() -> Usize
+  if Target.ptr_bits == 64
+    return 0x00002B992DDFA232.to_usize
+  end
+  0xBB40E64E.to_usize
+end
+
+@[nogc]
+def pointer_encode_key() -> Usize
+  if Target.ptr_bits == 64
+    return 0x564F444B41313337.to_usize
+  end
+  0x564F444B.to_usize
+end
+
+g_security_cookie: Usize = 0
+g_cookie_failures: U32 = 0
+g_invalid_params: U32 = 0
+
+@[nogc]
+def ensure_security_cookie() -> Usize
+  cur = (&g_security_cookie).atomic_load()
+  if cur != 0
+    return cur
+  end
+  def_c = default_security_cookie()
+  _ = (&g_security_cookie).atomic_cas(0, def_c)
+  (&g_security_cookie).atomic_load()
+end
+
+@[nogc]
+def security_check_cookie_impl(cookie: Usize) -> Void
+  if cookie != ensure_security_cookie()
+    _ = (&g_cookie_failures).atomic_add(1)
+  end
+end
+
+@[nogc]
+def invalid_param_noinfo_impl() -> Void
+  _ = (&g_invalid_params).atomic_add(1)
+  errno_ptr_impl().* = err_einval
+end
+
+@[nogc]
+def encode_pointer_impl(ptr_opt: Ptr[Void]?) -> Ptr[Void]?
+  if ptr_opt == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](bitcast[Usize](ptr_opt) ^ pointer_encode_key())
+end
+
+@[nogc]
+def decode_pointer_impl(ptr_opt: Ptr[Void]?) -> Ptr[Void]?
+  if ptr_opt == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](bitcast[Usize](ptr_opt) ^ pointer_encode_key())
+end
+
+@[nogc]
+def purecall_impl() -> I32
+  0
+end
+
+@[nogc]
+def cxx_frame_handler3_impl(
+  _a: Ptr[Void]?,
+  _b: Ptr[Void]?,
+  _c: Ptr[Void]?,
+  _d: Ptr[Void]?
+) -> U32
+  1
+end
+
+@[nogc]
+def set_security_error_handler_impl(handler: Ptr[Void]?) -> Ptr[Void]?
+  tls = get_crt_tls()
+  prev = bitcast[Ptr[Void]?](tls.sec_handler)
+  tls.sec_handler = bitcast[Usize](handler)
+  prev
+end
+
+@[nogc]
+def security_error_handler_impl(code: I32, data: Ptr[Void]?) -> Void
+  tls = get_crt_tls()
+  if tls.sec_handler != 0
+    bitcast[Ptr[Void]](tls.sec_handler).as_fn[@[nogc] Fn(I32, Ptr[Void]?) -> Void]()(code, data)
+  end
+end
+
+@[nogc]
+def init_critical_section_ex_impl(cs_opt: Ptr[CriticalSection]?, spin_count: U32, _flags: U32) -> I32
+  if cs_opt == nil
+    return 0
+  end
+  cs = bitcast[Ptr[CriticalSection]](cs_opt)
+  cs.debug_info = nil
+  cs.lock_count = -1
+  cs.recursion_count = 0
+  cs.owning_thread = nil
+  cs.lock_semaphore = nil
+  cs.spin_count = (spin_count & 0x00FFFFFF).to_usize
+  1
+end

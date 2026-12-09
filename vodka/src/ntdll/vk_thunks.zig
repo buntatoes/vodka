@@ -20,7 +20,7 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_PRIVATE: c_int = 2;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = if (builtin.os.tag == .freebsd) 0x1000 else 0x20;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) usize;
 
@@ -471,7 +471,18 @@ fn sym(handle: *anyopaque, comptime T: type, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(p));
 }
 
-const multiarch_lib_dirs = switch (builtin.cpu.arch) {
+const multiarch_lib_dirs = if (builtin.os.tag == .freebsd) switch (builtin.cpu.arch) {
+    .aarch64 => [_][]const u8{
+        "/usr/local/lib/",
+        "/usr/lib/",
+        "/usr/local/lib64/",
+    },
+    else => [_][]const u8{
+        "/usr/local/lib/",
+        "/usr/lib/",
+        "/usr/local/lib/nvidia/",
+    },
+} else switch (builtin.cpu.arch) {
     .x86 => [_][]const u8{
         "/usr/lib32/",
         "/usr/lib/i386-linux-gnu/",
@@ -2544,7 +2555,7 @@ test "vk_thunks Vulkan 1.4 dispatch, WSI surface queries, and live GPU info" {
     g_queue_devices = @splat(.{});
 
     // Verify dynamic x86_64 Win64 -> SysV 10-argument trampoline generator
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+    if (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .linux or builtin.os.tag == .freebsd)) {
         const hostSum10 = struct {
             fn f(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {
                 return a0 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6 + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10;

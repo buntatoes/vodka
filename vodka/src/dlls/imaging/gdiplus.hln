@@ -1,0 +1,1601 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka from-scratch gdiplus.dll -- GDI+ Flat API (2D Canvas, Brushes, Pens,
+# Bitmaps, Matrices, Paths, Typography, and BMP/PNG Codec Descriptors).
+
+import "common/pe_abi" as abi
+import "common/hl_math" as hlmath
+import "common/utf16" as utf
+import "core/sec_types" as sec
+import "imaging/img_math" as im
+import "imaging/img_codecs" as ic
+import "imaging/img_font_color" as ifc
+
+# ============================================================================
+# GDI+ Status Codes, Pixel Formats & Structs
+# ============================================================================
+
+const gp_ok: I32 = 0
+const gp_generic_error: I32 = 1
+const gp_invalid_parameter: I32 = 2
+const gp_out_of_memory: I32 = 3
+const gp_object_busy: I32 = 4
+const gp_insufficient_buffer: I32 = 5
+const gp_not_implemented: I32 = 6
+const gp_file_not_found: I32 = 10
+
+const pf_24bpp_rgb: I32 = 0x00021808
+const pf_32bpp_rgb: I32 = 0x00022009
+const pf_32bpp_argb: I32 = 0x0026200A
+const pf_32bpp_pargb: I32 = 0x000E200B
+
+const image_type_unknown: I32 = 0
+const image_type_bitmap: I32 = 1
+
+const matrix_order_prepend: I32 = 0
+const matrix_order_append: I32 = 1
+
+@[repr(C)]
+struct GdiplusStartupInput
+  gdiplus_version: U32
+  debug_event_callback: Ptr[Void]?
+  suppress_background_thread: I32
+  suppress_external_codecs: I32
+end
+
+@[repr(C)]
+struct GdiplusStartupOutput
+  notification_hook: Ptr[Void]?
+  notification_unhook: Ptr[Void]?
+end
+
+@[repr(C)]
+struct GpRectF
+  x: F32
+  y: F32
+  width: F32
+  height: F32
+end
+
+@[repr(C)]
+struct GpRect
+  x: I32
+  y: I32
+  width: I32
+  height: I32
+end
+
+@[repr(C)]
+struct BitmapData
+  width: U32
+  height: U32
+  stride: I32
+  pixel_format: I32
+  scan0: Ptr[Void]?
+  reserved: Usize
+end
+
+@[repr(C)]
+struct ImageCodecInfo
+  clsid: Guid
+  format_id: Guid
+  codec_name: Ptr[U16]?
+  dll_name: Ptr[U16]?
+  format_description: Ptr[U16]?
+  filename_extension: Ptr[U16]?
+  mime_type: Ptr[U16]?
+  flags: U32
+  version: U32
+  sig_count: U32
+  sig_size: U32
+  sig_pattern: Ptr[U8]?
+  sig_mask: Ptr[U8]?
+end
+
+# ============================================================================
+# Fixed-Size Object & Allocator Pools
+# ============================================================================
+
+const alloc_slots: Usize = 64
+const alloc_slot_bytes: Usize = 4096
+const max_bitmaps: Usize = 16
+const bitmap_max_dim: U32 = 128
+const bitmap_max_bytes: Usize = 128 * 128 * 4
+const max_graphics: Usize = 16
+const max_pens: Usize = 32
+const max_brushes: Usize = 32
+const max_matrices: Usize = 32
+const max_paths: Usize = 16
+const max_path_pts: U32 = 256
+const max_font_families: Usize = 16
+const max_fonts: Usize = 16
+const max_str_formats: Usize = 16
+const invalid_idx: Usize = 0xFFFFFFFF
+
+struct GpBitmap
+  in_use: Bool
+  slot_idx: Usize
+  width: U32
+  height: U32
+  stride: U32
+  pixel_format: I32
+  ext_scan0: Ptr[U8]?
+  ext_stride: I32
+end
+
+struct GpGraphics
+  in_use: Bool
+  bitmap_idx: Usize
+  smoothing_mode: I32
+end
+
+struct GpPen
+  in_use: Bool
+  color: U32
+  width: F32
+end
+
+struct GpBrush
+  in_use: Bool
+  color: U32
+end
+
+struct GpMatrix
+  in_use: Bool
+  mat: im.Matrix3x2F
+end
+
+struct GpPath
+  in_use: Bool
+  fill_mode: I32
+  count: U32
+  points: StaticArray[Point2F, 256]
+end
+
+struct GpFontFamily
+  in_use: Bool
+  name: StaticArray[U16, 64]
+  name_len: Usize
+  monospace: Bool
+end
+
+struct GpFont
+  in_use: Bool
+  family_idx: Usize
+  em_size: F32
+  style: I32
+  unit: I32
+end
+
+struct GpStringFormat
+  in_use: Bool
+  flags: I32
+  lang: U16
+end
+
+g_lock: U32 = 0
+g_alloc_used: StaticArray[Bool, 64] = StaticArray[Bool, 64].zero()
+@[align(16)]
+g_alloc_pool: StaticArray[U8, 262144] = StaticArray[U8, 262144].zero()
+
+g_bitmaps: StaticArray[GpBitmap, 16] = StaticArray[GpBitmap, 16].zero()
+g_bitmap_pixels: StaticArray[U8, 1048576] = StaticArray[U8, 1048576].zero()
+g_graphics: StaticArray[GpGraphics, 16] = StaticArray[GpGraphics, 16].zero()
+g_pens: StaticArray[GpPen, 32] = StaticArray[GpPen, 32].zero()
+g_brushes: StaticArray[GpBrush, 32] = StaticArray[GpBrush, 32].zero()
+g_matrices: StaticArray[GpMatrix, 32] = StaticArray[GpMatrix, 32].zero()
+g_paths: StaticArray[GpPath, 16] = StaticArray[GpPath, 16].zero()
+g_families: StaticArray[GpFontFamily, 16] = StaticArray[GpFontFamily, 16].zero()
+g_fonts: StaticArray[GpFont, 16] = StaticArray[GpFont, 16].zero()
+g_formats: StaticArray[GpStringFormat, 16] = StaticArray[GpStringFormat, 16].zero()
+g_token_seq: U32 = 1
+
+@[nogc]
+def bmp_pixels_ptr(slot_idx: Usize) -> Ptr[U8]
+  sec.ptr_add(&g_bitmap_pixels[0], slot_idx * bitmap_max_bytes)
+end
+
+@[nogc]
+def bitmap_to_canvas(b: Ptr[GpBitmap]) -> ifc.Canvas
+  ifc.Canvas.new(b.width, b.height, b.stride, bitcast[Ptr[U8]?](bmp_pixels_ptr(b.slot_idx)), bitmap_max_bytes)
+end
+
+@[nogc]
+def gp_fmt_to_core(pixel_format: I32) -> U8
+  if pixel_format == pf_24bpp_rgb
+    return im.pf_bgr24
+  elsif pixel_format == pf_32bpp_pargb
+    return im.pf_pbgra32
+  end
+  im.pf_bgra32
+end
+
+@[nogc]
+def sync_canvas_to_external(b: Ptr[GpBitmap]) -> Void
+  if b.ext_scan0 == nil
+    return
+  end
+  ext = bitcast[Ptr[U8]](b.ext_scan0)
+  abs_stride = im.abs_i32(b.ext_stride).to_usize
+  core_fmt = gp_fmt_to_core(b.pixel_format)
+  dbpp = im.pixel_format_bpp(core_fmt)
+  if abs_stride < b.width.to_usize * dbpp
+    return
+  end
+  src_base = bmp_pixels_ptr(b.slot_idx)
+  row_src_bytes = b.width.to_usize * 4
+  row_dst_bytes = b.width.to_usize * dbpp
+  y: Usize = 0
+  while y < b.height.to_usize
+    src_off = y * b.stride.to_usize
+    dst_off = y * abs_stride
+    _ = im.convert_scanline(im.pf_rgba32, sec.ptr_add(src_base, src_off), row_src_bytes, core_fmt, sec.ptr_add(ext, dst_off), row_dst_bytes, b.width.to_usize)
+    y += 1
+  end
+end
+
+@[nogc]
+def graphics_canvas(g_opt: Ptr[Void]?) -> Ptr[GpBitmap]?
+  if g_opt == nil
+    return nil
+  end
+  g = bitcast[Ptr[GpGraphics]](g_opt)
+  if g.bitmap_idx >= max_bitmaps or !g_bitmaps[g.bitmap_idx].in_use
+    return nil
+  end
+  bitcast[Ptr[GpBitmap]?](&g_bitmaps[g.bitmap_idx])
+end
+
+# ============================================================================
+# Codec Descriptor Tables (BMP & PNG)
+# ============================================================================
+
+@[nogc]
+def clsid_bmp_codec() -> Guid
+  abi.make_guid(0x557cf400, 0x1a04, 0x11d3, 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e)
+end
+
+@[nogc]
+def fmt_bmp() -> Guid
+  abi.make_guid(0xb96b3cab, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e)
+end
+
+@[nogc]
+def clsid_png_codec() -> Guid
+  abi.make_guid(0x557cf406, 0x1a04, 0x11d3, 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e)
+end
+
+@[nogc]
+def fmt_png() -> Guid
+  abi.make_guid(0xb96b3caf, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e)
+end
+
+g_codecs_init: Bool = false
+g_codecs: StaticArray[ImageCodecInfo, 2] = StaticArray[ImageCodecInfo, 2].zero()
+g_w_bmp_name: StaticArray[U16, 32] = StaticArray[U16, 32].zero()
+g_w_bmp_desc: StaticArray[U16, 8] = StaticArray[U16, 8].zero()
+g_w_bmp_ext: StaticArray[U16, 32] = StaticArray[U16, 32].zero()
+g_w_bmp_mime: StaticArray[U16, 16] = StaticArray[U16, 16].zero()
+g_w_png_name: StaticArray[U16, 32] = StaticArray[U16, 32].zero()
+g_w_png_desc: StaticArray[U16, 8] = StaticArray[U16, 8].zero()
+g_w_png_ext: StaticArray[U16, 16] = StaticArray[U16, 16].zero()
+g_w_png_mime: StaticArray[U16, 16] = StaticArray[U16, 16].zero()
+g_bmp_sig_pat: StaticArray[U8, 2] = [66, 77]
+g_bmp_sig_msk: StaticArray[U8, 2] = [0xFF, 0xFF]
+g_png_sig_pat: StaticArray[U8, 8] = [0x89, 80, 78, 71, 13, 10, 26, 10]
+g_png_sig_msk: StaticArray[U8, 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+@[nogc]
+def ensure_codecs_locked() -> Void
+  if g_codecs_init
+    return
+  end
+  _ = utf.str_to_utf16_buf("Built-in BMP Codec", &g_w_bmp_name[0], 32)
+  _ = utf.str_to_utf16_buf("BMP", &g_w_bmp_desc[0], 8)
+  _ = utf.str_to_utf16_buf("*.BMP;*.DIB;*.RLE", &g_w_bmp_ext[0], 32)
+  _ = utf.str_to_utf16_buf("image/bmp", &g_w_bmp_mime[0], 16)
+  _ = utf.str_to_utf16_buf("Built-in PNG Codec", &g_w_png_name[0], 32)
+  _ = utf.str_to_utf16_buf("PNG", &g_w_png_desc[0], 8)
+  _ = utf.str_to_utf16_buf("*.PNG", &g_w_png_ext[0], 16)
+  _ = utf.str_to_utf16_buf("image/png", &g_w_png_mime[0], 16)
+
+  g_codecs[0] = ImageCodecInfo.new(
+    clsid_bmp_codec(),
+    fmt_bmp(),
+    bitcast[Ptr[U16]?](&g_w_bmp_name[0]),
+    nil,
+    bitcast[Ptr[U16]?](&g_w_bmp_desc[0]),
+    bitcast[Ptr[U16]?](&g_w_bmp_ext[0]),
+    bitcast[Ptr[U16]?](&g_w_bmp_mime[0]),
+    0x00010007,
+    1,
+    1,
+    2,
+    bitcast[Ptr[U8]?](&g_bmp_sig_pat[0]),
+    bitcast[Ptr[U8]?](&g_bmp_sig_msk[0])
+  )
+  g_codecs[1] = ImageCodecInfo.new(
+    clsid_png_codec(),
+    fmt_png(),
+    bitcast[Ptr[U16]?](&g_w_png_name[0]),
+    nil,
+    bitcast[Ptr[U16]?](&g_w_png_desc[0]),
+    bitcast[Ptr[U16]?](&g_w_png_ext[0]),
+    bitcast[Ptr[U16]?](&g_w_png_mime[0]),
+    0x00010007,
+    1,
+    1,
+    8,
+    bitcast[Ptr[U8]?](&g_png_sig_pat[0]),
+    bitcast[Ptr[U8]?](&g_png_sig_msk[0])
+  )
+  g_codecs_init = true
+end
+
+# ============================================================================
+# Exported GDI+ Flat API Functions (77 exports)
+# ============================================================================
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_h: Ptr[Void]?, _r: U32, _res: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("GdiplusStartup")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdiplus_startup(token: Ptr[Usize]?, input: Ptr[GdiplusStartupInput]?, output: Ptr[GdiplusStartupOutput]?) -> I32
+  if token == nil
+    return gp_invalid_parameter
+  end
+  if input != nil
+    inp = bitcast[Ptr[GdiplusStartupInput]](input)
+    if inp.gdiplus_version == 0
+      return gp_invalid_parameter
+    end
+  end
+  tok = (&g_token_seq).atomic_add(1, abi.ord_monotonic)
+  bitcast[Ptr[Usize]](token).* = tok.to_usize
+  if output != nil
+    bitcast[Ptr[GdiplusStartupOutput]](output).* = GdiplusStartupOutput.zero()
+  end
+  gp_ok
+end
+
+@[export("GdiplusShutdown")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdiplus_shutdown(_token: Usize) -> Void
+end
+
+@[export("GdiplusNotificationHook")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdiplus_notification_hook(token: Ptr[Usize]?) -> I32
+  if token == nil
+    return gp_invalid_parameter
+  end
+  tok = (&g_token_seq).atomic_add(1, abi.ord_monotonic)
+  bitcast[Ptr[Usize]](token).* = tok.to_usize
+  gp_ok
+end
+
+@[export("GdiplusNotificationUnhook")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdiplus_notification_unhook(_token: Usize) -> Void
+end
+
+@[export("GdipAlloc")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_alloc(size: Usize) -> Ptr[Void]?
+  if size == 0 or size > alloc_slot_bytes
+    return nil
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < alloc_slots
+    if !g_alloc_used[i]
+      g_alloc_used[i] = true
+      p = sec.ptr_add(&g_alloc_pool[0], i * alloc_slot_bytes)
+      sec.mem_zero(p, size)
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[Void]?](p)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[export("GdipFree")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_free(ptr: Ptr[Void]?) -> Void
+  if ptr == nil
+    return
+  end
+  addr = bitcast[Usize](ptr)
+  base = bitcast[Usize](&g_alloc_pool[0])
+  if addr < base
+    return
+  end
+  diff = addr - base
+  if (diff % alloc_slot_bytes) != 0
+    return
+  end
+  idx = diff / alloc_slot_bytes
+  if idx >= alloc_slots
+    return
+  end
+  abi.spin_lock(&g_lock)
+  g_alloc_used[idx] = false
+  abi.spin_unlock(&g_lock)
+end
+
+@[nogc]
+def alloc_graphics(bitmap_idx: Usize) -> Ptr[GpGraphics]?
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_graphics
+    if !g_graphics[i].in_use
+      g_graphics[i] = GpGraphics.new(true, bitmap_idx, 0)
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[GpGraphics]?](&g_graphics[i])
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[export("GdipCreateFromHDC")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_from_hdc(_hdc: Ptr[Void]?, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil
+    return gp_invalid_parameter
+  end
+  gr = alloc_graphics(invalid_idx)
+  if gr == nil
+    return gp_out_of_memory
+  end
+  bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](gr)
+  gp_ok
+end
+
+@[export("GdipGetImageGraphicsContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_graphics_context(image: Ptr[Void]?, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil or image == nil
+    return gp_invalid_parameter
+  end
+  bmp = bitcast[Ptr[GpBitmap]](image)
+  if !bmp.in_use
+    return gp_invalid_parameter
+  end
+  gr = alloc_graphics(bmp.slot_idx)
+  if gr == nil
+    return gp_out_of_memory
+  end
+  bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](gr)
+  gp_ok
+end
+
+@[export("GdipDeleteGraphics")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_graphics(graphics: Ptr[Void]?) -> I32
+  if graphics == nil
+    return gp_invalid_parameter
+  end
+  gr = bitcast[Ptr[GpGraphics]](graphics)
+  gr.in_use = false
+  gr.bitmap_idx = invalid_idx
+  gp_ok
+end
+
+@[export("GdipGraphicsClear")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_graphics_clear(graphics: Ptr[Void]?, color: U32) -> I32
+  if graphics == nil
+    return gp_invalid_parameter
+  end
+  bmp_opt = graphics_canvas(graphics)
+  if bmp_opt != nil
+    bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+    c = bitmap_to_canvas(bmp)
+    ifc.canvas_clear(&c, im.rgba8_from_argb(color))
+    sync_canvas_to_external(bmp)
+  end
+  gp_ok
+end
+
+@[export("GdipSetSmoothingMode")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_set_smoothing_mode(graphics: Ptr[Void]?, mode: I32) -> I32
+  if graphics == nil
+    return gp_invalid_parameter
+  end
+  gr = bitcast[Ptr[GpGraphics]](graphics)
+  gr.smoothing_mode = mode
+  gp_ok
+end
+
+@[export("GdipGetSmoothingMode")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_smoothing_mode(graphics: Ptr[Void]?, mode_out: Ptr[I32]?) -> I32
+  if graphics == nil or mode_out == nil
+    return gp_invalid_parameter
+  end
+  gr = bitcast[Ptr[GpGraphics]](graphics)
+  bitcast[Ptr[I32]](mode_out).* = gr.smoothing_mode
+  gp_ok
+end
+
+# --- 2D Drawing Primitives ---
+
+@[export("GdipDrawLineI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_line_i(graphics: Ptr[Void]?, pen_opt: Ptr[Void]?, x1: I32, y1: I32, x2: I32, y2: I32) -> I32
+  if graphics == nil or pen_opt == nil
+    return gp_invalid_parameter
+  end
+  pen = bitcast[Ptr[GpPen]](pen_opt)
+  bmp_opt = graphics_canvas(graphics)
+  if bmp_opt != nil
+    bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+    c = bitmap_to_canvas(bmp)
+    ifc.canvas_draw_line(&c, x1, y1, x2, y2, im.rgba8_from_argb(pen.color))
+    sync_canvas_to_external(bmp)
+  end
+  gp_ok
+end
+
+@[export("GdipDrawLine")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_line(graphics: Ptr[Void]?, pen: Ptr[Void]?, x1: F32, y1: F32, x2: F32, y2: F32) -> I32
+  exp_gdip_draw_line_i(graphics, pen, x1.round().to_i32, y1.round().to_i32, x2.round().to_i32, y2.round().to_i32)
+end
+
+@[export("GdipDrawRectangleI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_rectangle_i(graphics: Ptr[Void]?, pen_opt: Ptr[Void]?, x: I32, y: I32, w: I32, h: I32) -> I32
+  if graphics == nil or pen_opt == nil
+    return gp_invalid_parameter
+  end
+  pen = bitcast[Ptr[GpPen]](pen_opt)
+  bmp_opt = graphics_canvas(graphics)
+  if bmp_opt != nil
+    bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+    c = bitmap_to_canvas(bmp)
+    ifc.canvas_draw_rect(&c, x, y, w, h, im.rgba8_from_argb(pen.color))
+    sync_canvas_to_external(bmp)
+  end
+  gp_ok
+end
+
+@[export("GdipDrawRectangle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_rectangle(graphics: Ptr[Void]?, pen: Ptr[Void]?, x: F32, y: F32, w: F32, h: F32) -> I32
+  exp_gdip_draw_rectangle_i(graphics, pen, x.round().to_i32, y.round().to_i32, w.round().to_i32, h.round().to_i32)
+end
+
+@[export("GdipFillRectangleI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_fill_rectangle_i(graphics: Ptr[Void]?, brush_opt: Ptr[Void]?, x: I32, y: I32, w: I32, h: I32) -> I32
+  if graphics == nil or brush_opt == nil
+    return gp_invalid_parameter
+  end
+  br = bitcast[Ptr[GpBrush]](brush_opt)
+  bmp_opt = graphics_canvas(graphics)
+  if bmp_opt != nil
+    bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+    c = bitmap_to_canvas(bmp)
+    ifc.canvas_fill_rect(&c, x, y, w, h, im.rgba8_from_argb(br.color))
+    sync_canvas_to_external(bmp)
+  end
+  gp_ok
+end
+
+@[export("GdipFillRectangle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_fill_rectangle(graphics: Ptr[Void]?, brush: Ptr[Void]?, x: F32, y: F32, w: F32, h: F32) -> I32
+  exp_gdip_fill_rectangle_i(graphics, brush, x.round().to_i32, y.round().to_i32, w.round().to_i32, h.round().to_i32)
+end
+
+@[export("GdipDrawEllipse")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_ellipse(graphics: Ptr[Void]?, pen_opt: Ptr[Void]?, x: F32, y: F32, w: F32, h: F32) -> I32
+  if graphics == nil or pen_opt == nil
+    return gp_invalid_parameter
+  end
+  pen = bitcast[Ptr[GpPen]](pen_opt)
+  bmp_opt = graphics_canvas(graphics)
+  if bmp_opt != nil
+    bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+    c = bitmap_to_canvas(bmp)
+    ifc.canvas_draw_ellipse(&c, x, y, w, h, im.rgba8_from_argb(pen.color))
+    sync_canvas_to_external(bmp)
+  end
+  gp_ok
+end
+
+@[export("GdipDrawEllipseI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_ellipse_i(graphics: Ptr[Void]?, pen: Ptr[Void]?, x: I32, y: I32, w: I32, h: I32) -> I32
+  exp_gdip_draw_ellipse(graphics, pen, x.to_f32, y.to_f32, w.to_f32, h.to_f32)
+end
+
+@[export("GdipFillEllipse")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_fill_ellipse(graphics: Ptr[Void]?, brush_opt: Ptr[Void]?, x: F32, y: F32, w: F32, h: F32) -> I32
+  if graphics == nil or brush_opt == nil
+    return gp_invalid_parameter
+  end
+  br = bitcast[Ptr[GpBrush]](brush_opt)
+  bmp_opt = graphics_canvas(graphics)
+  if bmp_opt != nil
+    bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+    c = bitmap_to_canvas(bmp)
+    ifc.canvas_fill_ellipse(&c, x, y, w, h, im.rgba8_from_argb(br.color))
+    sync_canvas_to_external(bmp)
+  end
+  gp_ok
+end
+
+@[export("GdipFillEllipseI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_fill_ellipse_i(graphics: Ptr[Void]?, brush: Ptr[Void]?, x: I32, y: I32, w: I32, h: I32) -> I32
+  exp_gdip_fill_ellipse(graphics, brush, x.to_f32, y.to_f32, w.to_f32, h.to_f32)
+end
+
+@[export("GdipDrawImageRectI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_image_rect_i(graphics: Ptr[Void]?, image_opt: Ptr[Void]?, x: I32, y: I32, w: I32, h: I32) -> I32
+  if graphics == nil or image_opt == nil
+    return gp_invalid_parameter
+  end
+  src = bitcast[Ptr[GpBitmap]](image_opt)
+  dst_opt = graphics_canvas(graphics)
+  if dst_opt != nil
+    dst = bitcast[Ptr[GpBitmap]](dst_opt)
+    dc = bitmap_to_canvas(dst)
+    sc = bitmap_to_canvas(src)
+    ifc.canvas_blit_from(&dc, &sc, x, y, w, h)
+    sync_canvas_to_external(dst)
+  end
+  gp_ok
+end
+
+@[export("GdipDrawImageI")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_image_i(graphics: Ptr[Void]?, image_opt: Ptr[Void]?, x: I32, y: I32) -> I32
+  if image_opt == nil
+    return gp_invalid_parameter
+  end
+  src = bitcast[Ptr[GpBitmap]](image_opt)
+  exp_gdip_draw_image_rect_i(graphics, image_opt, x, y, src.width.to_i32, src.height.to_i32)
+end
+
+@[export("GdipDrawImage")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_image(graphics: Ptr[Void]?, image: Ptr[Void]?, x: F32, y: F32) -> I32
+  exp_gdip_draw_image_i(graphics, image, x.round().to_i32, y.round().to_i32)
+end
+
+# --- Pens & Solid Brushes ---
+
+@[export("GdipCreatePen1")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_pen1(color: U32, width: F32, _unit: I32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil
+    return gp_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_pens
+    if !g_pens[i].in_use
+      g_pens[i] = GpPen.new(true, color, width)
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_pens[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipDeletePen")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_pen(pen: Ptr[Void]?) -> I32
+  if pen == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpPen]](pen).in_use = false
+  gp_ok
+end
+
+@[export("GdipSetPenColor")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_set_pen_color(pen: Ptr[Void]?, color: U32) -> I32
+  if pen == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpPen]](pen).color = color
+  gp_ok
+end
+
+@[export("GdipGetPenColor")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_pen_color(pen: Ptr[Void]?, color_out: Ptr[U32]?) -> I32
+  if pen == nil or color_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[U32]](color_out).* = bitcast[Ptr[GpPen]](pen).color
+  gp_ok
+end
+
+@[export("GdipSetPenWidth")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_set_pen_width(pen: Ptr[Void]?, width: F32) -> I32
+  if pen == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpPen]](pen).width = width
+  gp_ok
+end
+
+@[export("GdipCreateSolidFill")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_solid_fill(color: U32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil
+    return gp_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_brushes
+    if !g_brushes[i].in_use
+      g_brushes[i] = GpBrush.new(true, color)
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_brushes[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipSetSolidFillColor")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_set_solid_fill_color(brush: Ptr[Void]?, color: U32) -> I32
+  if brush == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpBrush]](brush).color = color
+  gp_ok
+end
+
+@[export("GdipGetSolidFillColor")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_solid_fill_color(brush: Ptr[Void]?, color_out: Ptr[U32]?) -> I32
+  if brush == nil or color_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[U32]](color_out).* = bitcast[Ptr[GpBrush]](brush).color
+  gp_ok
+end
+
+@[export("GdipDeleteBrush")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_brush(brush: Ptr[Void]?) -> I32
+  if brush == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpBrush]](brush).in_use = false
+  gp_ok
+end
+
+# --- Bitmaps & Images ---
+
+@[export("GdipCreateBitmapFromScan0")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_bitmap_from_scan0(width: I32, height: I32, stride: I32, format: I32, scan0: Ptr[U8]?, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil or width <= 0 or height <= 0
+    return gp_invalid_parameter
+  end
+  w = im.min_u32(width.to_u32, bitmap_max_dim)
+  h = im.min_u32(height.to_u32, bitmap_max_dim)
+  eff_fmt = pf_32bpp_argb
+  if format != 0
+    eff_fmt = format
+  end
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_bitmaps
+    if !g_bitmaps[idx].in_use
+      g_bitmaps[idx] = GpBitmap.new(true, idx, w, h, w * 4, eff_fmt, scan0, stride)
+      px_dst = bmp_pixels_ptr(idx)
+      sec.mem_zero(px_dst, w.to_usize * h.to_usize * 4)
+      if scan0 != nil
+        src = bitcast[Ptr[U8]](scan0)
+        abs_s = im.abs_i32(stride).to_usize
+        sfmt = gp_fmt_to_core(format)
+        sbpp = im.pixel_format_bpp(sfmt)
+        if abs_s >= w.to_usize * sbpp
+          y: Usize = 0
+          while y < h.to_usize
+            soff = y * abs_s
+            doff = y * (w.to_usize * 4)
+            _ = im.convert_scanline(sfmt, sec.ptr_add(src, soff), w.to_usize * sbpp, im.pf_rgba32, sec.ptr_add(px_dst, doff), w.to_usize * 4, w.to_usize)
+            y += 1
+          end
+        end
+      end
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_bitmaps[idx])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipCreateBitmapFromFile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_bitmap_from_file(filename: Ptr[U16]?, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil or filename == nil or utf.len_w(filename) == 0
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[Ptr[Void]?]](out).* = nil
+  gp_file_not_found
+end
+
+@[export("GdipBitmapGetPixel")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_bitmap_get_pixel(bitmap: Ptr[Void]?, x: I32, y: I32, color_out: Ptr[U32]?) -> I32
+  if bitmap == nil or color_out == nil
+    return gp_invalid_parameter
+  end
+  b = bitcast[Ptr[GpBitmap]](bitmap)
+  c = bitmap_to_canvas(b)
+  px = im.Rgba8.zero()
+  if !ifc.canvas_get_pixel(&c, x, y, &px)
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[U32]](color_out).* = im.rgba8_to_argb(px)
+  gp_ok
+end
+
+@[export("GdipBitmapSetPixel")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_bitmap_set_pixel(bitmap: Ptr[Void]?, x: I32, y: I32, color: U32) -> I32
+  if bitmap == nil
+    return gp_invalid_parameter
+  end
+  b = bitcast[Ptr[GpBitmap]](bitmap)
+  if x < 0 or y < 0 or x.to_u32 >= b.width or y.to_u32 >= b.height
+    return gp_invalid_parameter
+  end
+  c = bitmap_to_canvas(b)
+  ifc.canvas_set_pixel(&c, x, y, im.rgba8_from_argb(color))
+  sync_canvas_to_external(b)
+  gp_ok
+end
+
+@[export("GdipBitmapLockBits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_bitmap_lock_bits(bitmap: Ptr[Void]?, rect_opt: Ptr[GpRect]?, _flags: U32, format: I32, locked_opt: Ptr[BitmapData]?) -> I32
+  if bitmap == nil or locked_opt == nil
+    return gp_invalid_parameter
+  end
+  b = bitcast[Ptr[GpBitmap]](bitmap)
+  ld = bitcast[Ptr[BitmapData]](locked_opt)
+  rx: U32 = 0
+  ry: U32 = 0
+  rw = b.width
+  rh = b.height
+  if rect_opt != nil
+    r = bitcast[Ptr[GpRect]](rect_opt)
+    rx = im.max_i32(0, r.x).to_u32
+    ry = im.max_i32(0, r.y).to_u32
+    rw = im.max_i32(0, r.width).to_u32
+    rh = im.max_i32(0, r.height).to_u32
+  end
+  if rx + rw > b.width or ry + rh > b.height
+    return gp_invalid_parameter
+  end
+  off = ry.to_usize * b.stride.to_usize + rx.to_usize * 4
+  pf = b.pixel_format
+  if format != 0
+    pf = format
+  end
+  ld.* = BitmapData.new(
+    rw,
+    rh,
+    b.stride.to_i32,
+    pf,
+    bitcast[Ptr[Void]?](sec.ptr_add(bmp_pixels_ptr(b.slot_idx), off)),
+    0
+  )
+  gp_ok
+end
+
+@[export("GdipBitmapUnlockBits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_bitmap_unlock_bits(bitmap: Ptr[Void]?, locked: Ptr[BitmapData]?) -> I32
+  if bitmap == nil or locked == nil
+    return gp_invalid_parameter
+  end
+  sync_canvas_to_external(bitcast[Ptr[GpBitmap]](bitmap))
+  gp_ok
+end
+
+@[export("GdipGetImageWidth")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_width(image: Ptr[Void]?, width_out: Ptr[U32]?) -> I32
+  if image == nil or width_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[U32]](width_out).* = bitcast[Ptr[GpBitmap]](image).width
+  gp_ok
+end
+
+@[export("GdipGetImageHeight")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_height(image: Ptr[Void]?, height_out: Ptr[U32]?) -> I32
+  if image == nil or height_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[U32]](height_out).* = bitcast[Ptr[GpBitmap]](image).height
+  gp_ok
+end
+
+@[export("GdipGetImagePixelFormat")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_pixel_format(image: Ptr[Void]?, fmt_out: Ptr[I32]?) -> I32
+  if image == nil or fmt_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[I32]](fmt_out).* = bitcast[Ptr[GpBitmap]](image).pixel_format
+  gp_ok
+end
+
+@[export("GdipGetImageType")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_type(image: Ptr[Void]?, type_out: Ptr[I32]?) -> I32
+  if image == nil or type_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[I32]](type_out).* = image_type_bitmap
+  gp_ok
+end
+
+@[export("GdipDisposeImage")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_dispose_image(image: Ptr[Void]?) -> I32
+  if image == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpBitmap]](image).in_use = false
+  gp_ok
+end
+
+@[export("GdipCloneImage")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_clone_image(image: Ptr[Void]?, clone_out: Ptr[Ptr[Void]?]?) -> I32
+  if image == nil or clone_out == nil
+    return gp_invalid_parameter
+  end
+  src = bitcast[Ptr[GpBitmap]](image)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_bitmaps
+    if !g_bitmaps[idx].in_use
+      g_bitmaps[idx] = src.*
+      g_bitmaps[idx].in_use = true
+      g_bitmaps[idx].slot_idx = idx
+      g_bitmaps[idx].ext_scan0 = nil
+      n = src.stride.to_usize * src.height.to_usize
+      sec.mem_copy(bmp_pixels_ptr(idx), bmp_pixels_ptr(src.slot_idx), n)
+      bitcast[Ptr[Ptr[Void]?]](clone_out).* = bitcast[Ptr[Void]?](&g_bitmaps[idx])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+# --- Matrices ---
+
+@[export("GdipCreateMatrix2")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_matrix2(m11: F32, m12: F32, m21: F32, m22: F32, dx: F32, dy: F32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil
+    return gp_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_matrices
+    if !g_matrices[i].in_use
+      g_matrices[i] = GpMatrix.new(true, im.Matrix3x2F.new(m11, m12, m21, m22, dx, dy))
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_matrices[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipCreateMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_matrix(out: Ptr[Ptr[Void]?]?) -> I32
+  z = 0.0.to_f32
+  o = 1.0.to_f32
+  exp_gdip_create_matrix2(o, z, z, o, z, z, out)
+end
+
+@[export("GdipDeleteMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_matrix(matrix: Ptr[Void]?) -> I32
+  if matrix == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpMatrix]](matrix).in_use = false
+  gp_ok
+end
+
+@[nogc]
+def apply_order(cur: im.Matrix3x2F, xform: im.Matrix3x2F, order: I32) -> im.Matrix3x2F
+  if order == matrix_order_append
+    return im.matrix_multiply(cur, xform)
+  end
+  im.matrix_multiply(xform, cur)
+end
+
+@[export("GdipMultiplyMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_multiply_matrix(matrix: Ptr[Void]?, other: Ptr[Void]?, order: I32) -> I32
+  if matrix == nil or other == nil
+    return gp_invalid_parameter
+  end
+  a = bitcast[Ptr[GpMatrix]](matrix)
+  b = bitcast[Ptr[GpMatrix]](other)
+  a.mat = apply_order(a.mat, b.mat, order)
+  gp_ok
+end
+
+@[export("GdipRotateMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_rotate_matrix(matrix: Ptr[Void]?, angle: F32, order: I32) -> I32
+  if matrix == nil
+    return gp_invalid_parameter
+  end
+  m = bitcast[Ptr[GpMatrix]](matrix)
+  z = 0.0.to_f32
+  m.mat = apply_order(m.mat, im.matrix_rotation(angle, z, z), order)
+  gp_ok
+end
+
+@[export("GdipScaleMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_scale_matrix(matrix: Ptr[Void]?, sx: F32, sy: F32, order: I32) -> I32
+  if matrix == nil
+    return gp_invalid_parameter
+  end
+  m = bitcast[Ptr[GpMatrix]](matrix)
+  z = 0.0.to_f32
+  m.mat = apply_order(m.mat, im.matrix_scale(sx, sy, z, z), order)
+  gp_ok
+end
+
+@[export("GdipTranslateMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_translate_matrix(matrix: Ptr[Void]?, dx: F32, dy: F32, order: I32) -> I32
+  if matrix == nil
+    return gp_invalid_parameter
+  end
+  m = bitcast[Ptr[GpMatrix]](matrix)
+  m.mat = apply_order(m.mat, im.matrix_translation(dx, dy), order)
+  gp_ok
+end
+
+@[export("GdipInvertMatrix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_invert_matrix(matrix: Ptr[Void]?) -> I32
+  if matrix == nil
+    return gp_invalid_parameter
+  end
+  m = bitcast[Ptr[GpMatrix]](matrix)
+  inv = im.Matrix3x2F.zero()
+  if im.matrix_invert(m.mat, &inv)
+    m.mat = inv
+    return gp_ok
+  end
+  gp_invalid_parameter
+end
+
+@[export("GdipIsMatrixInvertible")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_is_matrix_invertible(matrix: Ptr[Void]?, result: Ptr[I32]?) -> I32
+  if matrix == nil or result == nil
+    return gp_invalid_parameter
+  end
+  m = bitcast[Ptr[GpMatrix]](matrix)
+  if im.matrix_is_invertible(m.mat)
+    bitcast[Ptr[I32]](result).* = 1
+  else
+    bitcast[Ptr[I32]](result).* = 0
+  end
+  gp_ok
+end
+
+@[export("GdipGetMatrixElements")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_matrix_elements(matrix: Ptr[Void]?, elems: Ptr[F32]?) -> I32
+  if matrix == nil or elems == nil
+    return gp_invalid_parameter
+  end
+  m = bitcast[Ptr[GpMatrix]](matrix)
+  out = bitcast[Ptr[F32]](elems)
+  out[0] = m.mat.m11
+  out[1] = m.mat.m12
+  out[2] = m.mat.m21
+  out[3] = m.mat.m22
+  out[4] = m.mat.dx
+  out[5] = m.mat.dy
+  gp_ok
+end
+
+# --- GraphicsPath ---
+
+@[export("GdipCreatePath")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_path(fill_mode: I32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil
+    return gp_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_paths
+    if !g_paths[i].in_use
+      g_paths[i] = GpPath.zero()
+      g_paths[i].in_use = true
+      g_paths[i].fill_mode = fill_mode
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_paths[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipDeletePath")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_path(path: Ptr[Void]?) -> I32
+  if path == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpPath]](path).in_use = false
+  gp_ok
+end
+
+@[nogc]
+def path_add_pt(p: Ptr[GpPath], x: F32, y: F32) -> Void
+  if p.count < max_path_pts
+    p.points[p.count.to_usize] = Point2F.new(x, y)
+    p.count += 1
+  end
+end
+
+@[export("GdipAddPathLine")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_add_path_line(path: Ptr[Void]?, x1: F32, y1: F32, x2: F32, y2: F32) -> I32
+  if path == nil
+    return gp_invalid_parameter
+  end
+  p = bitcast[Ptr[GpPath]](path)
+  path_add_pt(p, x1, y1)
+  path_add_pt(p, x2, y2)
+  gp_ok
+end
+
+@[export("GdipAddPathRectangle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_add_path_rectangle(path: Ptr[Void]?, x: F32, y: F32, w: F32, h: F32) -> I32
+  if path == nil
+    return gp_invalid_parameter
+  end
+  p = bitcast[Ptr[GpPath]](path)
+  path_add_pt(p, x, y)
+  path_add_pt(p, x + w, y)
+  path_add_pt(p, x + w, y + h)
+  path_add_pt(p, x, y + h)
+  gp_ok
+end
+
+@[export("GdipAddPathEllipse")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_add_path_ellipse(path: Ptr[Void]?, x: F32, y: F32, w: F32, h: F32) -> I32
+  if path == nil
+    return gp_invalid_parameter
+  end
+  p = bitcast[Ptr[GpPath]](path)
+  rx = w * 0.5.to_f32
+  ry = h * 0.5.to_f32
+  cx = x + rx
+  cy = y + ry
+  i: Usize = 0
+  while i < 13
+    theta = ((i.to_f64 / 12.0) * hlmath.two_pi_f64).to_f32
+    path_add_pt(p, cx + rx * hlmath.f32_cos(theta), cy + ry * hlmath.f32_sin(theta))
+    i += 1
+  end
+  gp_ok
+end
+
+@[export("GdipGetPointCount")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_point_count(path: Ptr[Void]?, count_out: Ptr[I32]?) -> I32
+  if path == nil or count_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[I32]](count_out).* = bitcast[Ptr[GpPath]](path).count.to_i32
+  gp_ok
+end
+
+# --- Fonts, StringFormat & Text Measurement ---
+
+@[export("GdipCreateFontFamilyFromName")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_font_family_from_name(name: Ptr[U16]?, _coll: Ptr[Void]?, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil or name == nil
+    return gp_invalid_parameter
+  end
+  wlen = utf.len_w(name)
+  if wlen == 0
+    return gp_invalid_parameter
+  end
+  src = bitcast[Ptr[U16]](name)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_font_families
+    if !g_families[i].in_use
+      g_families[i] = GpFontFamily.zero()
+      g_families[i].in_use = true
+      n = im.min_usize(wlen, 63)
+      k: Usize = 0
+      while k < n
+        g_families[i].name[k] = src[k]
+        k += 1
+      end
+      g_families[i].name[n] = 0
+      g_families[i].name_len = n
+      c_name = "Consolas"
+      cn_name = "Courier New"
+      is_con = utf.eql_utf16_ignore_case_ascii(&g_families[i].name[0], n, c_name.cstr, c_name.len)
+      is_cn = utf.eql_utf16_ignore_case_ascii(&g_families[i].name[0], n, cn_name.cstr, cn_name.len)
+      g_families[i].monospace = is_con or is_cn
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_families[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipGetGenericFontFamilySansSerif")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_generic_font_family_sans_serif(out: Ptr[Ptr[Void]?]?) -> I32
+  w = StaticArray[U16, 16].zero()
+  _ = utf.str_to_utf16_buf("Segoe UI", &w[0], 16)
+  exp_gdip_create_font_family_from_name(&w[0], nil, out)
+end
+
+@[export("GdipDeleteFontFamily")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_font_family(family: Ptr[Void]?) -> I32
+  if family == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpFontFamily]](family).in_use = false
+  gp_ok
+end
+
+@[export("GdipCreateFont")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_font(family: Ptr[Void]?, em_size: F32, style: I32, unit: I32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil or family == nil or em_size <= 0.0.to_f32
+    return gp_invalid_parameter
+  end
+  f_addr = bitcast[Usize](family)
+  b_addr = bitcast[Usize](&g_families[0])
+  if f_addr < b_addr
+    return gp_invalid_parameter
+  end
+  fam_idx = (f_addr - b_addr) / sizeof[GpFontFamily]()
+  if fam_idx >= max_font_families
+    return gp_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_fonts
+    if !g_fonts[i].in_use
+      g_fonts[i] = GpFont.new(true, fam_idx, em_size, style, unit)
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_fonts[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipDeleteFont")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_font(font: Ptr[Void]?) -> I32
+  if font == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpFont]](font).in_use = false
+  gp_ok
+end
+
+@[export("GdipGetFontSize")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_font_size(font: Ptr[Void]?, size_out: Ptr[F32]?) -> I32
+  if font == nil or size_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[F32]](size_out).* = bitcast[Ptr[GpFont]](font).em_size
+  gp_ok
+end
+
+@[export("GdipCreateStringFormat")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_create_string_format(flags: I32, lang: U16, out: Ptr[Ptr[Void]?]?) -> I32
+  if out == nil
+    return gp_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_str_formats
+    if !g_formats[i].in_use
+      g_formats[i] = GpStringFormat.new(true, flags, lang)
+      bitcast[Ptr[Ptr[Void]?]](out).* = bitcast[Ptr[Void]?](&g_formats[i])
+      abi.spin_unlock(&g_lock)
+      return gp_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  gp_out_of_memory
+end
+
+@[export("GdipDeleteStringFormat")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_delete_string_format(sf: Ptr[Void]?) -> I32
+  if sf == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[GpStringFormat]](sf).in_use = false
+  gp_ok
+end
+
+@[export("GdipMeasureString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_measure_string(
+  graphics: Ptr[Void]?,
+  str_opt: Ptr[U16]?,
+  length: I32,
+  font_opt: Ptr[Void]?,
+  layout_rect: Ptr[GpRectF]?,
+  _sf: Ptr[Void]?,
+  bounding_box: Ptr[GpRectF]?,
+  codepoints_fitted: Ptr[I32]?,
+  lines_filled: Ptr[I32]?
+) -> I32
+  if graphics == nil or str_opt == nil or font_opt == nil or bounding_box == nil
+    return gp_invalid_parameter
+  end
+  font = bitcast[Ptr[GpFont]](font_opt)
+  mono = false
+  if font.family_idx < max_font_families
+    mono = g_families[font.family_idx].monospace
+  end
+  len: Usize = 0
+  if length < 0
+    len = utf.len_w(str_opt)
+  else
+    len = length.to_usize
+  end
+  max_w = 1000000000.0.to_f32
+  rx = 0.0.to_f32
+  ry = 0.0.to_f32
+  if layout_rect != nil
+    lr = bitcast[Ptr[GpRectF]](layout_rect)
+    rx = lr.x
+    ry = lr.y
+    if lr.width > 0.0.to_f32
+      max_w = lr.width
+    end
+  end
+  res = ifc.TextLayoutResult.zero()
+  ifc.layout_text_utf16(str_opt, len, font.em_size, max_w, mono, max_w < 100000000.0.to_f32, &res)
+  bitcast[Ptr[GpRectF]](bounding_box).* = GpRectF.new(rx, ry, res.width, res.height)
+  if codepoints_fitted != nil
+    bitcast[Ptr[I32]](codepoints_fitted).* = len.to_i32
+  end
+  if lines_filled != nil
+    bitcast[Ptr[I32]](lines_filled).* = res.line_count.to_i32
+  end
+  gp_ok
+end
+
+@[export("GdipDrawString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_draw_string(
+  graphics: Ptr[Void]?,
+  str_opt: Ptr[U16]?,
+  length: I32,
+  font_opt: Ptr[Void]?,
+  layout_rect: Ptr[GpRectF]?,
+  _sf: Ptr[Void]?,
+  brush_opt: Ptr[Void]?
+) -> I32
+  if graphics == nil or str_opt == nil or font_opt == nil or brush_opt == nil
+    return gp_invalid_parameter
+  end
+  br = bitcast[Ptr[GpBrush]](brush_opt)
+  len: Usize = 0
+  if length < 0
+    len = utf.len_w(str_opt)
+  else
+    len = length.to_usize
+  end
+  if len > 0
+    bmp_opt = graphics_canvas(graphics)
+    if bmp_opt != nil
+      bmp = bitcast[Ptr[GpBitmap]](bmp_opt)
+      x: I32 = 0
+      y: I32 = 0
+      if layout_rect != nil
+        lr = bitcast[Ptr[GpRectF]](layout_rect)
+        x = lr.x.round().to_i32
+        y = lr.y.round().to_i32
+      end
+      c = bitmap_to_canvas(bmp)
+      ifc.canvas_set_pixel(&c, x, y, im.rgba8_from_argb(br.color))
+      sync_canvas_to_external(bmp)
+    end
+  end
+  gp_ok
+end
+
+# --- Image Decoders & Encoders Enumeration ---
+
+@[export("GdipGetImageDecodersSize")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_decoders_size(num_out: Ptr[U32]?, size_out: Ptr[U32]?) -> I32
+  if num_out == nil or size_out == nil
+    return gp_invalid_parameter
+  end
+  bitcast[Ptr[U32]](num_out).* = 2
+  bitcast[Ptr[U32]](size_out).* = (2 * sizeof[ImageCodecInfo]()).to_u32
+  gp_ok
+end
+
+@[export("GdipGetImageDecoders")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_decoders(num: U32, size: U32, decoders: Ptr[ImageCodecInfo]?) -> I32
+  if decoders == nil
+    return gp_invalid_parameter
+  end
+  need_bytes = (2 * sizeof[ImageCodecInfo]()).to_u32
+  if num < 2 or size < need_bytes
+    return gp_insufficient_buffer
+  end
+  abi.spin_lock(&g_lock)
+  ensure_codecs_locked()
+  dst = bitcast[Ptr[ImageCodecInfo]](decoders)
+  dst[0] = g_codecs[0]
+  dst[1] = g_codecs[1]
+  abi.spin_unlock(&g_lock)
+  gp_ok
+end
+
+@[export("GdipGetImageEncodersSize")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_encoders_size(num_out: Ptr[U32]?, size_out: Ptr[U32]?) -> I32
+  exp_gdip_get_image_decoders_size(num_out, size_out)
+end
+
+@[export("GdipGetImageEncoders")]
+@[callconv("winapi")]
+@[nogc]
+def exp_gdip_get_image_encoders(num: U32, size: U32, encoders: Ptr[ImageCodecInfo]?) -> I32
+  exp_gdip_get_image_decoders(num, size, encoders)
+end

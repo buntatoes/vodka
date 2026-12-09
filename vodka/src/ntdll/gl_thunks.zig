@@ -30,7 +30,7 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_PRIVATE: c_int = 0x02;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = os_thunks.POSIX_MAP_ANON;
 
 // ============================================================================
 // Host GLX / X11 Dynamic Function Table
@@ -187,7 +187,18 @@ fn loadInterposableSym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) 
     return loadSym(T, lib, name);
 }
 
-const multiarch_lib_dirs = switch (builtin.cpu.arch) {
+const multiarch_lib_dirs = if (builtin.os.tag == .freebsd) switch (builtin.cpu.arch) {
+    .aarch64 => [_][]const u8{
+        "/usr/local/lib/",
+        "/usr/lib/",
+        "/usr/local/lib64/",
+    },
+    else => [_][]const u8{
+        "/usr/local/lib/",
+        "/usr/lib/",
+        "/usr/local/lib/nvidia/",
+    },
+} else switch (builtin.cpu.arch) {
     .x86 => [_][]const u8{
         "/usr/lib32/",
         "/usr/lib/i386-linux-gnu/",

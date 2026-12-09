@@ -1,0 +1,1986 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE ntdll.dll (standalone freestanding H across x86_64, i386, aarch64).
+
+import "common/pe_abi" as abi
+import "core/nt_types" as ntt
+import "core/nt_heap" as nth
+import "core/nt_sync" as nts
+import "core/nt_fiber" as ntf
+import "core/nt_sys" as ntsys
+
+@[repr(C)]
+struct SystemBasicInformation
+  reserved: U32
+  timer_resolution: U32
+  page_size: U32
+  number_of_physical_pages: U32
+  lowest_physical_page_number: U32
+  highest_physical_page_number: U32
+  allocation_granularity: U32
+  minimum_user_mode_address: Usize
+  maximum_user_mode_address: Usize
+  active_processors_affinity_mask: Usize
+  number_of_processors: U8
+end
+
+g_loader_lock: U32 = 0
+g_nt_tick_counter: U32 = 1000
+
+@[nogc]
+def nt_timeout_to_ms(timeout_nt: Ptr[I64]?) -> U32
+  if timeout_nt == nil
+    return nts.infinite
+  end
+  v = bitcast[Ptr[I64]](timeout_nt).*
+  if v == 0
+    return 0
+  end
+  if v < 0
+    rel_100ns = (0 - v).to_u64
+    ms = rel_100ns / 10000
+    if ms > 0xFFFFFFFE.to_u64
+      return 0xFFFFFFFE
+    end
+    return ms.to_u32
+  end
+  1
+end
+
+@[nogc]
+def utf16_eq_ascii_icase(buf: Ptr[U16], count: Usize, ascii: String) -> Bool
+  if count != ascii.len
+    return false
+  end
+  sp = ascii.cstr
+  i: Usize = 0
+  while i < count
+    if ntsys.downcase_char(buf[i]) != ntsys.ascii_lower(sp[i]).to_u16
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# =============================================================================
+# Entry & Core Runtime Exports
+# =============================================================================
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(inst: Ptr[Void]?, reason: U32, reserved: Ptr[Void]?) -> I32
+  _ = inst
+  _ = reason
+  _ = reserved
+  abi.dll_true
+end
+
+@[export("VodkaGetRuntimeVersion")]
+@[callconv("winapi")]
+@[nogc]
+def exp_vodka_get_runtime_version() -> Ptr[U8]
+  "Vodka 0.1".cstr
+end
+
+# =============================================================================
+# String & Memory Exports
+# =============================================================================
+
+@[export("RtlInitUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_init_unicode_string(dest: Ptr[UnicodeString], source: Ptr[U16]?) -> Void
+  if source != nil
+    src = bitcast[Ptr[U16]](source)
+    len: Usize = 0
+    while src[len] != 0 and len < 32766
+      len += 1
+    end
+    dest.length = (len * 2).to_u16
+    dest.maximum_length = ((len + 1) * 2).to_u16
+    dest.buffer = source
+  else
+    dest.length = 0
+    dest.maximum_length = 0
+    dest.buffer = nil
+  end
+end
+
+@[export("RtlInitUnicodeStringEx")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_init_unicode_string_ex(dest: Ptr[UnicodeString], source: Ptr[U16]?) -> U32
+  if source != nil
+    src = bitcast[Ptr[U16]](source)
+    len: Usize = 0
+    while src[len] != 0
+      if len >= 32766
+        return ntt.status_name_too_long
+      end
+      len += 1
+    end
+    dest.length = (len * 2).to_u16
+    dest.maximum_length = ((len + 1) * 2).to_u16
+    dest.buffer = source
+  else
+    dest.length = 0
+    dest.maximum_length = 0
+    dest.buffer = nil
+  end
+  ntt.status_success
+end
+
+@[export("RtlInitAnsiString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_init_ansi_string(dest: Ptr[AnsiString], source: Ptr[U8]?) -> Void
+  if source != nil
+    src = bitcast[Ptr[U8]](source)
+    len: Usize = 0
+    while src[len] != 0 and len < 65534
+      len += 1
+    end
+    dest.length = len.to_u16
+    dest.maximum_length = (len + 1).to_u16
+    dest.buffer = source
+  else
+    dest.length = 0
+    dest.maximum_length = 0
+    dest.buffer = nil
+  end
+end
+
+@[export("RtlUpcaseUnicodeChar")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_upcase_unicode_char(ch: U16) -> U16
+  ntsys.upcase_char(ch)
+end
+
+@[export("RtlDowncaseUnicodeChar")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_downcase_unicode_char(ch: U16) -> U16
+  ntsys.downcase_char(ch)
+end
+
+@[export("RtlEqualUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_equal_unicode_string(a: Ptr[UnicodeString], b: Ptr[UnicodeString], case_insensitive: U8) -> U8
+  if a.length != b.length
+    return 0
+  end
+  count = (a.length / 2).to_usize
+  if count == 0
+    return 1
+  end
+  if a.buffer == nil or b.buffer == nil
+    return 0
+  end
+  ba = bitcast[Ptr[U16]](a.buffer)
+  bb = bitcast[Ptr[U16]](b.buffer)
+  i: Usize = 0
+  while i < count
+    ca = ba[i]
+    cb = bb[i]
+    if case_insensitive != 0
+      ca = ntsys.downcase_char(ca)
+      cb = ntsys.downcase_char(cb)
+    end
+    if ca != cb
+      return 0
+    end
+    i += 1
+  end
+  1
+end
+
+@[export("RtlCompareUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_compare_unicode_string(a: Ptr[UnicodeString], b: Ptr[UnicodeString], case_insensitive: U8) -> I32
+  la = (a.length / 2).to_usize
+  lb = (b.length / 2).to_usize
+  min_len = la
+  if lb < min_len
+    min_len = lb
+  end
+  if min_len > 0
+    if a.buffer == nil
+      return -1
+    end
+    if b.buffer == nil
+      return 1
+    end
+    ba = bitcast[Ptr[U16]](a.buffer)
+    bb = bitcast[Ptr[U16]](b.buffer)
+    i: Usize = 0
+    while i < min_len
+      ca = ba[i]
+      cb = bb[i]
+      if case_insensitive != 0
+        ca = ntsys.upcase_char(ca)
+        cb = ntsys.upcase_char(cb)
+      end
+      if ca != cb
+        return ca.to_i32 - cb.to_i32
+      end
+      i += 1
+    end
+  end
+  if la < lb
+    return -1
+  elsif la > lb
+    return 1
+  end
+  0
+end
+
+@[export("RtlPrefixUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_prefix_unicode_string(prefix: Ptr[UnicodeString], s: Ptr[UnicodeString], case_insensitive: U8) -> U8
+  if prefix.length > s.length
+    return 0
+  end
+  count = (prefix.length / 2).to_usize
+  if count == 0
+    return 1
+  end
+  if prefix.buffer == nil or s.buffer == nil
+    return 0
+  end
+  bp = bitcast[Ptr[U16]](prefix.buffer)
+  bs = bitcast[Ptr[U16]](s.buffer)
+  i: Usize = 0
+  while i < count
+    cp = bp[i]
+    cs = bs[i]
+    if case_insensitive != 0
+      cp = ntsys.upcase_char(cp)
+      cs = ntsys.upcase_char(cs)
+    end
+    if cp != cs
+      return 0
+    end
+    i += 1
+  end
+  1
+end
+
+@[export("RtlAppendUnicodeStringToString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_append_unicode_string_to_string(dest: Ptr[UnicodeString], src: Ptr[UnicodeString]) -> U32
+  if src.length == 0
+    return ntt.status_success
+  end
+  if dest.length.to_u32 + src.length.to_u32 > dest.maximum_length.to_u32
+    return ntt.status_buffer_too_small
+  end
+  if dest.buffer == nil or src.buffer == nil
+    return ntt.status_invalid_parameter
+  end
+  bd = bitcast[Ptr[U16]](dest.buffer)
+  bs = bitcast[Ptr[U16]](src.buffer)
+  d_chars = (dest.length / 2).to_usize
+  s_chars = (src.length / 2).to_usize
+  i: Usize = 0
+  while i < s_chars
+    bd[d_chars + i] = bs[i]
+    i += 1
+  end
+  dest.length += src.length
+  if dest.length.to_u32 + 2 <= dest.maximum_length.to_u32
+    bd[d_chars + s_chars] = 0
+  end
+  ntt.status_success
+end
+
+@[export("RtlAppendUnicodeToString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_append_unicode_to_string(dest: Ptr[UnicodeString], src_opt: Ptr[U16]?) -> U32
+  if src_opt == nil
+    return ntt.status_success
+  end
+  us = UnicodeString.zero()
+  exp_rtl_init_unicode_string(&us, src_opt)
+  exp_rtl_append_unicode_string_to_string(dest, &us)
+end
+
+@[export("RtlCopyUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_copy_unicode_string(dest: Ptr[UnicodeString], src_opt: Ptr[UnicodeString]?) -> Void
+  if src_opt == nil or dest.buffer == nil
+    dest.length = 0
+    return
+  end
+  src = bitcast[Ptr[UnicodeString]](src_opt)
+  if src.buffer == nil
+    dest.length = 0
+    return
+  end
+  bd = bitcast[Ptr[U16]](dest.buffer)
+  bs = bitcast[Ptr[U16]](src.buffer)
+  copy_bytes = dest.maximum_length.to_usize
+  if src.length.to_usize < copy_bytes
+    copy_bytes = src.length.to_usize
+  end
+  copy_chars = copy_bytes / 2
+  i: Usize = 0
+  while i < copy_chars
+    bd[i] = bs[i]
+    i += 1
+  end
+  dest.length = (copy_chars * 2).to_u16
+  if dest.length.to_u32 + 2 <= dest.maximum_length.to_u32
+    bd[copy_chars] = 0
+  end
+end
+
+@[export("RtlUpcaseUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_upcase_unicode_string(dest: Ptr[UnicodeString], src: Ptr[UnicodeString], alloc_dest: U8) -> U32
+  count = (src.length / 2).to_usize
+  if alloc_dest != 0
+    bytes = (count + 1) * 2
+    mem = nth.allocate_heap(nth.get_process_heap(), nth.heap_zero_memory, bytes)
+    if mem == nil
+      return ntt.status_no_memory
+    end
+    dest.buffer = bitcast[Ptr[U16]?](mem)
+    dest.maximum_length = bytes.to_u16
+  end
+  if dest.maximum_length < src.length
+    return ntt.status_buffer_too_small
+  end
+  if dest.buffer == nil
+    return ntt.status_invalid_parameter
+  end
+  if src.buffer == nil
+    dest.length = 0
+    return ntt.status_success
+  end
+  bd = bitcast[Ptr[U16]](dest.buffer)
+  bs = bitcast[Ptr[U16]](src.buffer)
+  i: Usize = 0
+  while i < count
+    bd[i] = ntsys.upcase_char(bs[i])
+    i += 1
+  end
+  dest.length = src.length
+  if dest.length.to_u32 + 2 <= dest.maximum_length.to_u32
+    bd[count] = 0
+  end
+  ntt.status_success
+end
+
+@[export("RtlDowncaseUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_downcase_unicode_string(dest: Ptr[UnicodeString], src: Ptr[UnicodeString], alloc_dest: U8) -> U32
+  count = (src.length / 2).to_usize
+  if alloc_dest != 0
+    bytes = (count + 1) * 2
+    mem = nth.allocate_heap(nth.get_process_heap(), nth.heap_zero_memory, bytes)
+    if mem == nil
+      return ntt.status_no_memory
+    end
+    dest.buffer = bitcast[Ptr[U16]?](mem)
+    dest.maximum_length = bytes.to_u16
+  end
+  if dest.maximum_length < src.length
+    return ntt.status_buffer_too_small
+  end
+  if dest.buffer == nil
+    return ntt.status_invalid_parameter
+  end
+  if src.buffer == nil
+    dest.length = 0
+    return ntt.status_success
+  end
+  bd = bitcast[Ptr[U16]](dest.buffer)
+  bs = bitcast[Ptr[U16]](src.buffer)
+  i: Usize = 0
+  while i < count
+    bd[i] = ntsys.downcase_char(bs[i])
+    i += 1
+  end
+  dest.length = src.length
+  if dest.length.to_u32 + 2 <= dest.maximum_length.to_u32
+    bd[count] = 0
+  end
+  ntt.status_success
+end
+
+@[export("RtlHashUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_hash_unicode_string(s: Ptr[UnicodeString], case_insensitive: U8, hash_alg: U32, hash_out: Ptr[U32]) -> U32
+  if hash_alg > 1
+    return ntt.status_invalid_parameter
+  end
+  h: U32 = 0
+  count = (s.length / 2).to_usize
+  if s.buffer != nil
+    buf = bitcast[Ptr[U16]](s.buffer)
+    i: Usize = 0
+    while i < count
+      ch = buf[i]
+      if case_insensitive != 0
+        ch = ntsys.upcase_char(ch)
+      end
+      h = h * 65599 + ch.to_u32
+      i += 1
+    end
+  end
+  hash_out.* = h
+  ntt.status_success
+end
+
+@[export("RtlFreeUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_free_unicode_string(s: Ptr[UnicodeString]) -> Void
+  if s.buffer != nil
+    _ = nth.free_heap(nth.get_process_heap(), 0, bitcast[Ptr[Void]?](s.buffer))
+  end
+  s.buffer = nil
+  s.length = 0
+  s.maximum_length = 0
+end
+
+@[export("RtlFreeAnsiString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_free_ansi_string(s: Ptr[AnsiString]) -> Void
+  if s.buffer != nil
+    _ = nth.free_heap(nth.get_process_heap(), 0, bitcast[Ptr[Void]?](s.buffer))
+  end
+  s.buffer = nil
+  s.length = 0
+  s.maximum_length = 0
+end
+
+@[export("RtlAnsiStringToUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_ansi_string_to_unicode_string(dest: Ptr[UnicodeString], src: Ptr[AnsiString], alloc_dest: U8) -> U32
+  count = src.length.to_usize
+  bytes_needed = (count + 1) * 2
+  if alloc_dest != 0
+    mem = nth.allocate_heap(nth.get_process_heap(), nth.heap_zero_memory, bytes_needed)
+    if mem == nil
+      return ntt.status_no_memory
+    end
+    dest.buffer = bitcast[Ptr[U16]?](mem)
+    dest.maximum_length = bytes_needed.to_u16
+  end
+  if dest.maximum_length.to_usize < count * 2
+    return ntt.status_buffer_overflow
+  end
+  if dest.buffer == nil
+    return ntt.status_invalid_parameter
+  end
+  bd = bitcast[Ptr[U16]](dest.buffer)
+  if src.buffer != nil
+    bs = bitcast[Ptr[U8]](src.buffer)
+    i: Usize = 0
+    while i < count
+      bd[i] = bs[i].to_u16
+      i += 1
+    end
+  end
+  dest.length = (count * 2).to_u16
+  if dest.length.to_u32 + 2 <= dest.maximum_length.to_u32
+    bd[count] = 0
+  end
+  ntt.status_success
+end
+
+@[export("RtlUnicodeStringToAnsiString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_unicode_string_to_ansi_string(dest: Ptr[AnsiString], src: Ptr[UnicodeString], alloc_dest: U8) -> U32
+  count = (src.length / 2).to_usize
+  bytes_needed = count + 1
+  if alloc_dest != 0
+    mem = nth.allocate_heap(nth.get_process_heap(), nth.heap_zero_memory, bytes_needed)
+    if mem == nil
+      return ntt.status_no_memory
+    end
+    dest.buffer = bitcast[Ptr[U8]?](mem)
+    dest.maximum_length = bytes_needed.to_u16
+  end
+  if dest.maximum_length.to_usize < count
+    return ntt.status_buffer_overflow
+  end
+  if dest.buffer == nil
+    return ntt.status_invalid_parameter
+  end
+  bd = bitcast[Ptr[U8]](dest.buffer)
+  if src.buffer != nil
+    bs = bitcast[Ptr[U16]](src.buffer)
+    i: Usize = 0
+    while i < count
+      if bs[i] < 0x80
+        bd[i] = bs[i].to_u8
+      else
+        bd[i] = 63
+      end
+      i += 1
+    end
+  end
+  dest.length = count.to_u16
+  if dest.length.to_u32 + 1 <= dest.maximum_length.to_u32
+    bd[count] = 0
+  end
+  ntt.status_success
+end
+
+@[export("RtlUTF8ToUnicodeN")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_utf8_to_unicode_n(
+  dst_opt: Ptr[U16]?,
+  dst_max_bytes: U32,
+  actual_bytes: Ptr[U32],
+  src_opt: Ptr[U8]?,
+  src_bytes: U32
+) -> U32
+  if src_opt == nil
+    return ntt.status_invalid_parameter
+  end
+  src = bitcast[Ptr[U8]](src_opt)
+  max_chars = (dst_max_bytes / 2).to_usize
+  out_chars: Usize = 0
+  i: Usize = 0
+  overflow = false
+  sb = src_bytes.to_usize
+
+  while i < sb
+    b0 = src[i].to_u32
+    cp: U32 = 0xFFFD
+    if b0 < 0x80
+      cp = b0
+      i += 1
+    elsif (b0 & 0xE0) == 0xC0 and i + 1 < sb
+      cp = ((b0 & 0x1F) << 6) | (src[i + 1].to_u32 & 0x3F)
+      i += 2
+    elsif (b0 & 0xF0) == 0xE0 and i + 2 < sb
+      cp = ((b0 & 0x0F) << 12) | ((src[i + 1].to_u32 & 0x3F) << 6) | (src[i + 2].to_u32 & 0x3F)
+      i += 3
+    elsif (b0 & 0xF8) == 0xF0 and i + 3 < sb
+      cp = ((b0 & 0x07) << 18) | ((src[i + 1].to_u32 & 0x3F) << 12) | ((src[i + 2].to_u32 & 0x3F) << 6) | (src[i + 3].to_u32 & 0x3F)
+      i += 4
+    else
+      i += 1
+    end
+
+    if cp <= 0xFFFF
+      if dst_opt != nil
+        if out_chars < max_chars
+          bitcast[Ptr[U16]](dst_opt)[out_chars] = cp.to_u16
+        else
+          overflow = true
+        end
+      end
+      out_chars += 1
+    else
+      adj = cp - 0x10000
+      if dst_opt != nil
+        if out_chars + 2 <= max_chars
+          dst = bitcast[Ptr[U16]](dst_opt)
+          dst[out_chars] = (0xD800 | (adj >> 10)).to_u16
+          dst[out_chars + 1] = (0xDC00 | (adj & 0x3FF)).to_u16
+        else
+          overflow = true
+        end
+      end
+      out_chars += 2
+    end
+  end
+  actual_bytes.* = (out_chars * 2).to_u32
+  if overflow
+    return ntt.status_buffer_overflow
+  end
+  ntt.status_success
+end
+
+@[export("RtlUnicodeToUTF8N")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_unicode_to_utf8_n(
+  dst_opt: Ptr[U8]?,
+  dst_max_bytes: U32,
+  actual_bytes: Ptr[U32],
+  src_opt: Ptr[U16]?,
+  src_bytes: U32
+) -> U32
+  if src_opt == nil
+    return ntt.status_invalid_parameter
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  src_chars = (src_bytes / 2).to_usize
+  out_bytes: Usize = 0
+  i: Usize = 0
+  overflow = false
+  enc: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
+
+  while i < src_chars
+    cp: U32 = src[i].to_u32
+    i += 1
+    if cp >= 0xD800 and cp <= 0xDBFF and i < src_chars
+      lo = src[i].to_u32
+      if lo >= 0xDC00 and lo <= 0xDFFF
+        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00))
+        i += 1
+      end
+    end
+    enc_len: Usize = 0
+    if cp < 0x80
+      enc[0] = cp.to_u8
+      enc_len = 1
+    elsif cp < 0x800
+      enc[0] = (0xC0 | (cp >> 6)).to_u8
+      enc[1] = (0x80 | (cp & 0x3F)).to_u8
+      enc_len = 2
+    elsif cp < 0x10000
+      enc[0] = (0xE0 | (cp >> 12)).to_u8
+      enc[1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+      enc[2] = (0x80 | (cp & 0x3F)).to_u8
+      enc_len = 3
+    else
+      enc[0] = (0xF0 | (cp >> 18)).to_u8
+      enc[1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8
+      enc[2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+      enc[3] = (0x80 | (cp & 0x3F)).to_u8
+      enc_len = 4
+    end
+    if dst_opt != nil
+      if out_bytes + enc_len <= dst_max_bytes.to_usize
+        dst = bitcast[Ptr[U8]](dst_opt)
+        k: Usize = 0
+        while k < enc_len
+          dst[out_bytes + k] = enc[k]
+          k += 1
+        end
+      else
+        overflow = true
+      end
+    end
+    out_bytes += enc_len
+  end
+  actual_bytes.* = out_bytes.to_u32
+  if overflow
+    return ntt.status_buffer_overflow
+  end
+  ntt.status_success
+end
+
+@[export("RtlMultiByteToUnicodeN")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_multi_byte_to_unicode_n(
+  dst: Ptr[U16],
+  dst_max_bytes: U32,
+  bytes_in_unicode: Ptr[U32]?,
+  src: Ptr[U8],
+  src_bytes: U32
+) -> U32
+  n = (dst_max_bytes / 2).to_usize
+  if src_bytes.to_usize < n
+    n = src_bytes.to_usize
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i].to_u16
+    i += 1
+  end
+  if bytes_in_unicode != nil
+    bitcast[Ptr[U32]](bytes_in_unicode).* = (n * 2).to_u32
+  end
+  ntt.status_success
+end
+
+@[export("RtlUnicodeToMultiByteN")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_unicode_to_multi_byte_n(
+  dst: Ptr[U8],
+  dst_max_bytes: U32,
+  bytes_in_mb: Ptr[U32]?,
+  src: Ptr[U16],
+  src_bytes: U32
+) -> U32
+  src_chars = (src_bytes / 2).to_usize
+  n = dst_max_bytes.to_usize
+  if src_chars < n
+    n = src_chars
+  end
+  i: Usize = 0
+  while i < n
+    if src[i] < 0x80
+      dst[i] = src[i].to_u8
+    else
+      dst[i] = 63
+    end
+    i += 1
+  end
+  if bytes_in_mb != nil
+    bitcast[Ptr[U32]](bytes_in_mb).* = n.to_u32
+  end
+  ntt.status_success
+end
+
+@[export("RtlIntegerToUnicodeString")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_integer_to_unicode_string(value: U32, base_in: U32, s: Ptr[UnicodeString]) -> U32
+  base = base_in
+  if base == 0
+    base = 10
+  end
+  if base != 2 and base != 8 and base != 10 and base != 16
+    return ntt.status_invalid_parameter
+  end
+  digits = "0123456789ABCDEF".cstr
+  rev: StaticArray[U16, 34] = StaticArray[U16, 34].zero()
+  len: Usize = 0
+  v = value
+  if v == 0
+    rev[0] = 48
+    len = 1
+  else
+    while v != 0
+      rev[len] = digits[(v % base).to_usize].to_u16
+      v /= base
+      len += 1
+    end
+  end
+  if s.maximum_length.to_usize < len * 2
+    return ntt.status_buffer_overflow
+  end
+  if s.buffer == nil
+    return ntt.status_invalid_parameter
+  end
+  dst = bitcast[Ptr[U16]](s.buffer)
+  i: Usize = 0
+  while i < len
+    dst[i] = rev[len - 1 - i]
+    i += 1
+  end
+  s.length = (len * 2).to_u16
+  if s.length.to_u32 + 2 <= s.maximum_length.to_u32
+    dst[len] = 0
+  end
+  ntt.status_success
+end
+
+@[export("RtlUnicodeStringToInteger")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_unicode_string_to_integer(s: Ptr[UnicodeString], base_in: U32, out_val: Ptr[U32]) -> U32
+  if s.buffer == nil
+    out_val.* = 0
+    return ntt.status_success
+  end
+  buf = bitcast[Ptr[U16]](s.buffer)
+  count = (s.length / 2).to_usize
+  i: Usize = 0
+  while i < count and (buf[i] == 32 or buf[i] == 9)
+    i += 1
+  end
+  neg = false
+  if i < count and (buf[i] == 45 or buf[i] == 43)
+    neg = (buf[i] == 45)
+    i += 1
+  end
+  base = base_in
+  if base == 0
+    base = 10
+    if i + 1 < count and buf[i] == 48
+      p = ntsys.downcase_char(buf[i + 1])
+      if p == 120
+        base = 16
+        i += 2
+      elsif p == 98
+        base = 2
+        i += 2
+      elsif p == 111
+        base = 8
+        i += 2
+      end
+    end
+  end
+  if base != 2 and base != 8 and base != 10 and base != 16
+    return ntt.status_invalid_parameter
+  end
+  acc: U32 = 0
+  while i < count
+    c = buf[i]
+    d: U32 = 99
+    if c >= 48 and c <= 57
+      d = (c - 48).to_u32
+    elsif c >= 97 and c <= 102
+      d = 10 + (c - 97).to_u32
+    elsif c >= 65 and c <= 70
+      d = 10 + (c - 65).to_u32
+    else
+      break
+    end
+    if d >= base
+      break
+    end
+    acc = acc * base + d
+    i += 1
+  end
+  if neg
+    out_val.* = 0.to_u32 - acc
+  else
+    out_val.* = acc
+  end
+  ntt.status_success
+end
+
+@[export("RtlCopyMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_copy_memory(dst: Ptr[U8], src: Ptr[U8], len: Usize) -> Void
+  i: Usize = 0
+  while i < len
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[export("RtlMoveMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_move_memory(dst: Ptr[U8], src: Ptr[U8], len: Usize) -> Void
+  d_addr = bitcast[Usize](dst)
+  s_addr = bitcast[Usize](src)
+  if d_addr < s_addr or d_addr >= s_addr + len
+    i: Usize = 0
+    while i < len
+      dst[i] = src[i]
+      i += 1
+    end
+  else
+    i = len
+    while i > 0
+      i -= 1
+      dst[i] = src[i]
+    end
+  end
+end
+
+@[export("RtlZeroMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_zero_memory(dst: Ptr[U8], len: Usize) -> Void
+  i: Usize = 0
+  while i < len
+    dst[i] = 0
+    i += 1
+  end
+end
+
+@[export("RtlFillMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_fill_memory(dst: Ptr[U8], len: Usize, fill: U8) -> Void
+  i: Usize = 0
+  while i < len
+    dst[i] = fill
+    i += 1
+  end
+end
+
+@[export("RtlCompareMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_compare_memory(a: Ptr[U8], b: Ptr[U8], len: Usize) -> Usize
+  i: Usize = 0
+  while i < len and a[i] == b[i]
+    i += 1
+  end
+  i
+end
+
+# =============================================================================
+# Status, Error & Version Exports
+# =============================================================================
+
+@[export("RtlNtStatusToDosError")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_nt_status_to_dos_error(status: U32) -> U32
+  dos = ntt.rtl_nt_status_to_dos_error(status)
+  ntt.set_last_error(dos)
+  dos
+end
+
+@[export("RtlNtStatusToDosErrorNoTeb")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_nt_status_to_dos_error_no_teb(status: U32) -> U32
+  ntt.rtl_nt_status_to_dos_error(status)
+end
+
+@[export("RtlSetLastWin32ErrorAndNtStatusFromNtStatus")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_set_last_win32_error_and_nt_status(status: U32) -> Void
+  ntt.set_last_error(ntt.rtl_nt_status_to_dos_error(status))
+end
+
+@[export("RtlGetLastWin32Error")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_last_win32_error() -> U32
+  ntt.get_last_error()
+end
+
+@[export("RtlSetLastWin32Error")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_set_last_win32_error(err: U32) -> Void
+  ntt.set_last_error(err)
+end
+
+@[export("RtlGetVersion")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_version(info: Ptr[RtlOsVersionInfoW]) -> U32
+  if !ntsys.get_version_ex_w(info)
+    return ntt.status_invalid_parameter
+  end
+  ntt.status_success
+end
+
+@[export("RtlGetNtVersionNumbers")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_nt_version_numbers(major: Ptr[U32]?, minor: Ptr[U32]?, build: Ptr[U32]?) -> Void
+  if major != nil
+    bitcast[Ptr[U32]](major).* = 10
+  end
+  if minor != nil
+    bitcast[Ptr[U32]](minor).* = 0
+  end
+  if build != nil
+    bitcast[Ptr[U32]](build).* = 0xF0000000.to_u32 | 19045
+  end
+end
+
+@[export("VerSetConditionMask")]
+@[callconv("winapi")]
+@[nogc]
+def exp_ver_set_condition_mask(condition_mask: U64, type_mask: U32, condition: U8) -> U64
+  ntsys.ver_set_condition_mask(condition_mask, type_mask, condition)
+end
+
+@[export("RtlVerifyVersionInfo")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_verify_version_info(ver: Ptr[RtlOsVersionInfoExW], type_mask: U32, condition_mask: U64) -> U32
+  ntsys.rtl_verify_version_info(ver, type_mask, condition_mask)
+end
+
+@[export("RtlGetCurrentPeb")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_current_peb() -> Ptr[Peb]
+  nth.get_current_peb()
+end
+
+@[export("RtlGetCurrentProcessorNumber")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_current_processor_number() -> U32
+  0
+end
+
+# =============================================================================
+# Heap Exports
+# =============================================================================
+
+@[export("RtlCreateHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_create_heap(flags: U32, heap_base: Ptr[Void]?, reserve_size: Usize, commit_size: Usize, lock: Ptr[Void]?, params: Ptr[Void]?) -> Ptr[Void]?
+  nth.create_heap(flags, heap_base, reserve_size, commit_size, lock, params)
+end
+
+@[export("RtlDestroyHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_destroy_heap(heap: Ptr[Void]?) -> Ptr[Void]?
+  if nth.destroy_heap(heap)
+    return nil
+  end
+  heap
+end
+
+@[export("RtlAllocateHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_allocate_heap(heap: Ptr[Void]?, flags: U32, size: Usize) -> Ptr[Void]?
+  nth.allocate_heap(heap, flags, size)
+end
+
+@[export("RtlReAllocateHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_re_allocate_heap(heap: Ptr[Void]?, flags: U32, mem: Ptr[Void]?, size: Usize) -> Ptr[Void]?
+  nth.reallocate_heap(heap, flags, mem, size)
+end
+
+@[export("RtlFreeHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_free_heap(heap: Ptr[Void]?, flags: U32, mem: Ptr[Void]?) -> U8
+  if nth.free_heap(heap, flags, mem)
+    return 1
+  end
+  0
+end
+
+@[export("RtlSizeHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_size_heap(heap: Ptr[Void]?, flags: U32, mem: Ptr[Void]?) -> Usize
+  nth.size_heap(heap, flags, mem)
+end
+
+@[export("RtlValidateHeap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_validate_heap(heap: Ptr[Void]?, flags: U32, mem: Ptr[Void]?) -> U8
+  if nth.validate_heap(heap, flags, mem)
+    return 1
+  end
+  0
+end
+
+@[export("RtlGetProcessHeaps")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_process_heaps(count: U32, heaps: Ptr[Ptr[Void]?]?) -> U32
+  nth.get_process_heaps(count, heaps)
+end
+
+# =============================================================================
+# Synchronization Exports
+# =============================================================================
+
+@[export("RtlInitializeSRWLock")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_initialize_srw_lock(lock: Ptr[SrwLock]) -> Void
+  nts.initialize_srw_lock(lock)
+end
+
+@[export("RtlAcquireSRWLockExclusive")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_acquire_srw_lock_exclusive(lock: Ptr[SrwLock]) -> Void
+  nts.acquire_srw_lock_exclusive(lock)
+end
+
+@[export("RtlReleaseSRWLockExclusive")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_release_srw_lock_exclusive(lock: Ptr[SrwLock]) -> Void
+  nts.release_srw_lock_exclusive(lock)
+end
+
+@[export("RtlTryAcquireSRWLockExclusive")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_try_acquire_srw_lock_exclusive(lock: Ptr[SrwLock]) -> U8
+  if nts.try_acquire_srw_lock_exclusive(lock)
+    return 1
+  end
+  0
+end
+
+@[export("RtlAcquireSRWLockShared")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_acquire_srw_lock_shared(lock: Ptr[SrwLock]) -> Void
+  nts.acquire_srw_lock_shared(lock)
+end
+
+@[export("RtlReleaseSRWLockShared")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_release_srw_lock_shared(lock: Ptr[SrwLock]) -> Void
+  nts.release_srw_lock_shared(lock)
+end
+
+@[export("RtlTryAcquireSRWLockShared")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_try_acquire_srw_lock_shared(lock: Ptr[SrwLock]) -> U8
+  if nts.try_acquire_srw_lock_shared(lock)
+    return 1
+  end
+  0
+end
+
+@[export("RtlInitializeConditionVariable")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_initialize_condition_variable(cv: Ptr[ConditionVariable]) -> Void
+  nts.initialize_condition_variable(cv)
+end
+
+@[export("RtlWakeConditionVariable")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_wake_condition_variable(cv: Ptr[ConditionVariable]) -> Void
+  nts.wake_condition_variable(cv)
+end
+
+@[export("RtlWakeAllConditionVariable")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_wake_all_condition_variable(cv: Ptr[ConditionVariable]) -> Void
+  nts.wake_all_condition_variable(cv)
+end
+
+@[export("RtlSleepConditionVariableSRW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_sleep_condition_variable_srw(cv: Ptr[ConditionVariable], srw: Ptr[SrwLock], timeout: Ptr[I64]?, flags: U32) -> U32
+  if nts.sleep_condition_variable_srw(cv, srw, nt_timeout_to_ms(timeout), flags)
+    return ntt.status_success
+  end
+  ntt.status_timeout
+end
+
+@[export("RtlSleepConditionVariableCS")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_sleep_condition_variable_cs(cv: Ptr[ConditionVariable], cs: Ptr[RtlCriticalSection], timeout: Ptr[I64]?) -> U32
+  if nts.sleep_condition_variable_cs(cv, cs, nt_timeout_to_ms(timeout))
+    return ntt.status_success
+  end
+  ntt.status_timeout
+end
+
+@[export("RtlInitializeCriticalSection")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_initialize_critical_section(cs: Ptr[RtlCriticalSection]) -> U32
+  nts.initialize_critical_section(cs)
+  ntt.status_success
+end
+
+@[export("RtlInitializeCriticalSectionAndSpinCount")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_initialize_critical_section_and_spin_count(cs: Ptr[RtlCriticalSection], spin_count: U32) -> U32
+  _ = nts.initialize_critical_section_and_spin_count(cs, spin_count)
+  ntt.status_success
+end
+
+@[export("RtlInitializeCriticalSectionEx")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_initialize_critical_section_ex(cs: Ptr[RtlCriticalSection], spin_count: U32, flags: U32) -> U32
+  _ = flags
+  _ = nts.initialize_critical_section_and_spin_count(cs, spin_count)
+  ntt.status_success
+end
+
+@[export("RtlEnterCriticalSection")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_enter_critical_section(cs: Ptr[RtlCriticalSection]) -> U32
+  nts.enter_critical_section(cs)
+  ntt.status_success
+end
+
+@[export("RtlTryEnterCriticalSection")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_try_enter_critical_section(cs: Ptr[RtlCriticalSection]) -> U8
+  if nts.try_enter_critical_section(cs)
+    return 1
+  end
+  0
+end
+
+@[export("RtlLeaveCriticalSection")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_leave_critical_section(cs: Ptr[RtlCriticalSection]) -> U32
+  nts.leave_critical_section(cs)
+  ntt.status_success
+end
+
+@[export("RtlDeleteCriticalSection")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_delete_critical_section(cs: Ptr[RtlCriticalSection]) -> U32
+  nts.delete_critical_section(cs)
+  ntt.status_success
+end
+
+@[export("RtlRunOnceInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_run_once_initialize(once: Ptr[InitOnce]) -> Void
+  nts.init_once_initialize(once)
+end
+
+@[export("RtlRunOnceBeginInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_run_once_begin_initialize(once: Ptr[InitOnce], flags: U32, context: Ptr[Ptr[Void]?]?) -> U32
+  pending: I32 = 0
+  nts.init_once_begin_initialize(once, flags, &pending, context)
+end
+
+@[export("RtlRunOnceComplete")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_run_once_complete(once: Ptr[InitOnce], flags: U32, context: Ptr[Void]?) -> U32
+  nts.init_once_complete(once, flags, context)
+end
+
+@[export("RtlRunOnceExecuteOnce")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_run_once_execute_once(once: Ptr[InitOnce], init_fn: Ptr[Void]?, param: Ptr[Void]?, context: Ptr[Ptr[Void]?]?) -> U32
+  if nts.init_once_execute_once(once, init_fn, param, context)
+    return ntt.status_success
+  end
+  ntt.status_unsuccessful
+end
+
+@[export("RtlWaitOnAddress")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_wait_on_address(address: Ptr[Void]?, compare_address: Ptr[Void]?, address_size: Usize, timeout: Ptr[I64]?) -> U32
+  if address == nil or compare_address == nil or (address_size != 1 and address_size != 2 and address_size != 4 and address_size != 8)
+    return ntt.status_invalid_parameter
+  end
+  if nts.wait_on_address(address, compare_address, address_size, nt_timeout_to_ms(timeout))
+    return ntt.status_success
+  end
+  ntt.status_timeout
+end
+
+@[export("RtlWakeAddressSingle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_wake_address_single(address: Ptr[Void]?) -> Void
+  nts.wake_by_address_single(address)
+end
+
+@[export("RtlWakeAddressAll")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_wake_address_all(address: Ptr[Void]?) -> Void
+  nts.wake_by_address_all(address)
+end
+
+# =============================================================================
+# ThreadPool Exports
+# =============================================================================
+
+@[export("TpAllocWork")]
+@[callconv("winapi")]
+@[nogc]
+def exp_tp_alloc_work(out_work: Ptr[Ptr[Void]?], callback: Ptr[Void]?, context: Ptr[Void]?, env: Ptr[Void]?) -> U32
+  ntf.tp_alloc_work(out_work, callback, context, env)
+end
+
+@[export("TpPostWork")]
+@[callconv("winapi")]
+@[nogc]
+def exp_tp_post_work(work: Ptr[Void]?) -> Void
+  ntf.tp_post_work(work)
+end
+
+@[export("TpWaitForWork")]
+@[callconv("winapi")]
+@[nogc]
+def exp_tp_wait_for_work(work: Ptr[Void]?, cancel_pending: U8) -> Void
+  ntf.tp_wait_for_work(work, cancel_pending)
+end
+
+@[export("TpReleaseWork")]
+@[callconv("winapi")]
+@[nogc]
+def exp_tp_release_work(work: Ptr[Void]?) -> Void
+  ntf.tp_release_work(work)
+end
+
+@[export("TpAllocCleanupGroup")]
+@[callconv("winapi")]
+@[nogc]
+def exp_tp_alloc_cleanup_group(out_group: Ptr[Ptr[Void]?]) -> U32
+  ntf.tp_alloc_cleanup_group(out_group)
+end
+
+@[export("TpReleaseCleanupGroup")]
+@[callconv("winapi")]
+@[nogc]
+def exp_tp_release_cleanup_group(group: Ptr[Void]?) -> Void
+  ntf.tp_release_cleanup_group(group)
+end
+
+# =============================================================================
+# VEH, Context, Bitmap, CRC32, PRNG, Time, Paths
+# =============================================================================
+
+@[export("RtlAddVectoredExceptionHandler")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_add_vectored_exception_handler(first: U32, handler: Ptr[Void]?) -> Ptr[Void]?
+  ntsys.rtl_add_vectored_exception_handler(first, handler)
+end
+
+@[export("RtlRemoveVectoredExceptionHandler")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_remove_vectored_exception_handler(handle: Ptr[Void]?) -> U32
+  ntsys.rtl_remove_vectored_exception_handler(handle)
+end
+
+@[export("RtlCaptureContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_capture_context(ctx: Ptr[Context]) -> Void
+  ntsys.rtl_capture_context(ctx)
+end
+
+@[export("RtlCaptureStackBackTrace")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_capture_stack_back_trace(skip: U32, capture: U32, trace: Ptr[Ptr[Void]?]?, hash: Ptr[U32]?) -> U16
+  ntsys.rtl_capture_stack_back_trace(skip, capture, trace, hash)
+end
+
+@[export("RtlUnwind")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_unwind(target_frame: Ptr[Void]?, target_ip: Ptr[Void]?, rec: Ptr[ExceptionRecord]?, ret_val: Ptr[Void]?) -> Void
+  ntsys.rtl_unwind(target_frame, target_ip, rec, ret_val)
+end
+
+@[export("RtlInitializeBitMap")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_initialize_bitmap(bm: Ptr[RtlBitmap], buffer: Ptr[U32]?, size_in_bits: U32) -> Void
+  ntsys.initialize_bitmap(bm, buffer, size_in_bits)
+end
+
+@[export("RtlSetBits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_set_bits(bm: Ptr[RtlBitmap], start_idx: U32, count: U32) -> Void
+  ntsys.set_bits(bm, start_idx, count)
+end
+
+@[export("RtlClearBits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_clear_bits(bm: Ptr[RtlBitmap], start_idx: U32, count: U32) -> Void
+  ntsys.clear_bits(bm, start_idx, count)
+end
+
+@[export("RtlAreBitsSet")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_are_bits_set(bm: Ptr[RtlBitmap], start_idx: U32, length: U32) -> U8
+  ntsys.are_bits_set(bm, start_idx, length)
+end
+
+@[export("RtlAreBitsClear")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_are_bits_clear(bm: Ptr[RtlBitmap], start_idx: U32, length: U32) -> U8
+  ntsys.are_bits_clear(bm, start_idx, length)
+end
+
+@[export("RtlNumberOfSetBits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_number_of_set_bits(bm: Ptr[RtlBitmap]) -> U32
+  ntsys.number_of_set_bits(bm)
+end
+
+@[export("RtlFindClearBitsAndSet")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_find_clear_bits_and_set(bm: Ptr[RtlBitmap], count: U32, hint: U32) -> U32
+  ntsys.find_clear_bits_and_set(bm, count, hint)
+end
+
+@[export("RtlComputeCrc32")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_compute_crc32(partial_crc: U32, buffer: Ptr[U8]?, length: Usize) -> U32
+  ntsys.rtl_compute_crc32(partial_crc, buffer, length)
+end
+
+@[export("RtlRandom")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_random(seed: Ptr[U32]) -> U32
+  ntsys.rtl_uniform(seed)
+end
+
+@[export("RtlRandomEx")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_random_ex(seed: Ptr[U32]) -> U32
+  ntsys.rtl_random_ex(seed)
+end
+
+@[export("RtlUniform")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_uniform(seed: Ptr[U32]) -> U32
+  ntsys.rtl_uniform(seed)
+end
+
+@[export("RtlExtendedLargeIntegerDivide")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_extended_large_integer_divide(dividend: U64, divisor: U32, remainder: Ptr[U32]?) -> U64
+  ntsys.rtl_extended_large_integer_divide(dividend, divisor, remainder)
+end
+
+@[export("RtlTimeToTimeFields")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_time_to_time_fields(t: Ptr[I64], fields: Ptr[TimeFields]) -> Void
+  ntsys.rtl_time_to_time_fields(t, fields)
+end
+
+@[export("RtlTimeFieldsToTime")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_time_fields_to_time(fields: Ptr[TimeFields], t: Ptr[I64]) -> U8
+  ntsys.rtl_time_fields_to_time(fields, t)
+end
+
+@[export("RtlSystemTimeToLocalTime")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_system_time_to_local_time(sys_time: Ptr[I64], local_time: Ptr[I64]) -> U32
+  local_time.* = sys_time.*
+  ntt.status_success
+end
+
+@[export("RtlLocalTimeToSystemTime")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_local_time_to_system_time(local_time: Ptr[I64], sys_time: Ptr[I64]) -> U32
+  sys_time.* = local_time.*
+  ntt.status_success
+end
+
+@[export("RtlQueryPerformanceCounter")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_query_performance_counter(counter: Ptr[I64]) -> U8
+  if ntsys.query_performance_counter(counter)
+    return 1
+  end
+  0
+end
+
+@[export("RtlQueryPerformanceFrequency")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_query_performance_frequency(freq: Ptr[I64]) -> U8
+  if ntsys.query_performance_frequency(freq)
+    return 1
+  end
+  0
+end
+
+@[export("RtlDetermineDosPathNameType_U")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_determine_dos_path_name_type_u(path_opt: Ptr[U16]?) -> U32
+  if path_opt == nil
+    return ntsys.rtl_path_type_unknown
+  end
+  p = bitcast[Ptr[U16]](path_opt)
+  len: Usize = 0
+  while p[len] != 0
+    len += 1
+  end
+  ntsys.rtl_determine_dos_path_name_type(p, len)
+end
+
+@[export("RtlIsDosDeviceName_U")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_is_dos_device_name_u(path_opt: Ptr[U16]?) -> U32
+  if path_opt == nil
+    return 0
+  end
+  p = bitcast[Ptr[U16]](path_opt)
+  len: Usize = 0
+  while p[len] != 0
+    len += 1
+  end
+  ntsys.rtl_is_dos_device_name(p, len)
+end
+
+@[export("RtlGetFullPathName_U")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_get_full_path_name_u(name_opt: Ptr[U16]?, buf_bytes: U32, dst_opt: Ptr[U16]?, file_part: Ptr[Ptr[U16]?]?) -> U32
+  if name_opt == nil
+    return 0
+  end
+  name = bitcast[Ptr[U16]](name_opt)
+  len: Usize = 0
+  while name[len] != 0
+    len += 1
+  end
+  dst_chars = (buf_bytes / 2).to_usize
+  ntsys.rtl_get_full_path_name(name, len, dst_opt, dst_chars, file_part)
+end
+
+@[export("RtlDosPathNameToNtPathName_U")]
+@[callconv("winapi")]
+@[nogc]
+def exp_rtl_dos_path_name_to_nt_path_name_u(
+  dos_name_opt: Ptr[U16]?,
+  nt_name: Ptr[UnicodeString],
+  file_part: Ptr[Ptr[U16]?]?,
+  reserved: Ptr[Void]?
+) -> U8
+  _ = reserved
+  if dos_name_opt == nil
+    return 0
+  end
+  dos = bitcast[Ptr[U16]](dos_name_opt)
+  len: Usize = 0
+  while dos[len] != 0
+    len += 1
+  end
+  tmp: StaticArray[U16, 520] = StaticArray[U16, 520].zero()
+  out_len_i = ntsys.rtl_dos_path_name_to_nt_path_name(dos, len, &tmp[0], 520)
+  if out_len_i < 0
+    return 0
+  end
+  out_len = out_len_i.to_usize
+  alloc_bytes = (out_len + 1) * 2
+  mem = nth.allocate_heap(nth.get_process_heap(), nth.heap_zero_memory, alloc_bytes)
+  if mem == nil
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](mem)
+  i: Usize = 0
+  while i < out_len
+    dst[i] = tmp[i]
+    i += 1
+  end
+  dst[out_len] = 0
+  nt_name.buffer = bitcast[Ptr[U16]?](dst)
+  nt_name.length = (out_len * 2).to_u16
+  nt_name.maximum_length = alloc_bytes.to_u16
+  if file_part != nil
+    fp = bitcast[Ptr[Ptr[U16]?]](file_part)
+    last_sep = out_len
+    while last_sep > 0 and dst[last_sep - 1] != 92
+      last_sep -= 1
+    end
+    if last_sep < out_len
+      fp.* = bitcast[Ptr[U16]?](&dst[last_sep])
+    else
+      fp.* = nil
+    end
+  end
+  1
+end
+
+# =============================================================================
+# Nt* / Zw* / Ldr* Exports
+# =============================================================================
+
+@[export("NtClose")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_close(handle: Ptr[Void]?) -> U32
+  nts.nt_close(handle)
+end
+
+@[export("NtQuerySystemTime")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_query_system_time(sys_time: Ptr[I64]) -> U32
+  sys_time.* = ntsys.query_system_time_ticks()
+  ntt.status_success
+end
+
+@[export("NtQueryPerformanceCounter")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_query_performance_counter(counter: Ptr[I64], freq: Ptr[I64]?) -> U32
+  _ = ntsys.query_performance_counter(counter)
+  if freq != nil
+    _ = ntsys.query_performance_frequency(bitcast[Ptr[I64]](freq))
+  end
+  ntt.status_success
+end
+
+@[export("NtDelayExecution")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_delay_execution(alertable: U8, delay_interval: Ptr[I64]?) -> U32
+  _ = alertable
+  if delay_interval != nil
+    v = bitcast[Ptr[I64]](delay_interval).*
+    if v < 0
+      spins = ((0 - v) / 10000).to_usize
+      if spins > 1024
+        spins = 1024
+      end
+      i: Usize = 0
+      while i < spins
+        Atomic.pause()
+        i += 1
+      end
+    end
+  end
+  ntt.status_success
+end
+
+@[export("NtYieldExecution")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_yield_execution() -> U32
+  Atomic.pause()
+  ntt.status_success
+end
+
+@[export("NtQuerySystemInformation")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_query_system_information(info_class: U32, info_buf: Ptr[Void]?, info_len: U32, ret_len: Ptr[U32]?) -> U32
+  if info_class == 0
+    needed = sizeof[SystemBasicInformation]().to_u32
+    if ret_len != nil
+      bitcast[Ptr[U32]](ret_len).* = needed
+    end
+    if info_len < needed or info_buf == nil
+      return ntt.status_info_length_mismatch
+    end
+    max_addr: Usize = 0x7ffeffff.to_usize
+    if Target.ptr_bits == 64
+      max_addr = 0x00007ffffffeffff.to_usize
+    end
+    sbi = bitcast[Ptr[SystemBasicInformation]](info_buf)
+    sbi.reserved = 0
+    sbi.timer_resolution = 156250
+    sbi.page_size = 4096
+    sbi.number_of_physical_pages = 1048576
+    sbi.lowest_physical_page_number = 1
+    sbi.highest_physical_page_number = 1048576
+    sbi.allocation_granularity = 65536
+    sbi.minimum_user_mode_address = 0x10000
+    sbi.maximum_user_mode_address = max_addr
+    sbi.active_processors_affinity_mask = 0xF
+    sbi.number_of_processors = 4
+    return ntt.status_success
+  end
+  ntt.status_not_implemented
+end
+
+@[export("NtAllocateVirtualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_allocate_virtual_memory(proc: Ptr[Void]?, base_address: Ptr[Ptr[Void]?], zero_bits: Usize, region_size: Ptr[Usize], allocation_type: U32, protect: U32) -> U32
+  _ = proc
+  _ = zero_bits
+  nth.nt_allocate_virtual_memory(base_address, region_size, allocation_type, protect)
+end
+
+@[export("NtFreeVirtualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_free_virtual_memory(proc: Ptr[Void]?, base_address: Ptr[Ptr[Void]?], region_size: Ptr[Usize], free_type: U32) -> U32
+  _ = proc
+  nth.nt_free_virtual_memory(base_address, region_size, free_type)
+end
+
+@[export("NtProtectVirtualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_protect_virtual_memory(proc: Ptr[Void]?, base_address: Ptr[Ptr[Void]?], region_size: Ptr[Usize], new_protect: U32, old_protect: Ptr[U32]) -> U32
+  _ = proc
+  nth.nt_protect_virtual_memory(base_address, region_size, new_protect, old_protect)
+end
+
+@[export("NtQueryVirtualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_query_virtual_memory(proc: Ptr[Void]?, base_address: Ptr[Void]?, info_class: U32, mem_info: Ptr[Void]?, mem_info_len: Usize, ret_len: Ptr[Usize]?) -> U32
+  _ = proc
+  if info_class != 0
+    return ntt.status_invalid_info_class
+  end
+  needed = sizeof[MemoryBasicInformation]()
+  if ret_len != nil
+    bitcast[Ptr[Usize]](ret_len).* = needed
+  end
+  if mem_info_len < needed or mem_info == nil
+    return ntt.status_info_length_mismatch
+  end
+  nth.nt_query_virtual_memory(base_address, bitcast[Ptr[MemoryBasicInformation]](mem_info))
+end
+
+@[export("NtCreateEvent")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_create_event(event_handle: Ptr[Ptr[Void]?], access: U32, obj_attr: Ptr[Void]?, event_type: U32, initial_state: U8) -> U32
+  _ = access
+  _ = obj_attr
+  nts.nt_create_event(event_handle, event_type, initial_state)
+end
+
+@[export("NtSetEvent")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_set_event(event_handle: Ptr[Void]?, prev_state: Ptr[I32]?) -> U32
+  nts.nt_set_event(event_handle, prev_state)
+end
+
+@[export("NtResetEvent")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_reset_event(event_handle: Ptr[Void]?, prev_state: Ptr[I32]?) -> U32
+  nts.nt_reset_event(event_handle, prev_state)
+end
+
+@[export("NtClearEvent")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_clear_event(event_handle: Ptr[Void]?) -> U32
+  nts.nt_reset_event(event_handle, nil)
+end
+
+@[export("NtWaitForSingleObject")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_wait_for_single_object(handle: Ptr[Void]?, alertable: U8, timeout: Ptr[I64]?) -> U32
+  nts.nt_wait_for_single_object(handle, alertable, timeout)
+end
+
+@[export("NtGetTickCount")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_get_tick_count() -> U32
+  (&g_nt_tick_counter).atomic_add(1.to_u32, abi.ord_monotonic)
+end
+
+@[export("NtCreateMutant")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_create_mutant(mutant_handle: Ptr[Ptr[Void]?], access: U32, obj_attr: Ptr[Void]?, initial_owner: U8) -> U32
+  _ = access
+  _ = obj_attr
+  nts.nt_create_mutant(mutant_handle, initial_owner)
+end
+
+@[export("NtReleaseMutant")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_release_mutant(mutant_handle: Ptr[Void]?, prev_count: Ptr[I32]?) -> U32
+  nts.nt_release_mutant(mutant_handle, prev_count)
+end
+
+@[export("NtCreateSemaphore")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_create_semaphore(sem_handle: Ptr[Ptr[Void]?], access: U32, obj_attr: Ptr[Void]?, initial_count: I32, max_count: I32) -> U32
+  _ = access
+  _ = obj_attr
+  nts.nt_create_semaphore(sem_handle, initial_count, max_count)
+end
+
+@[export("NtReleaseSemaphore")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_release_semaphore(sem_handle: Ptr[Void]?, release_count: I32, prev_count: Ptr[I32]?) -> U32
+  nts.nt_release_semaphore(sem_handle, release_count, prev_count)
+end
+
+@[export("NtDuplicateObject")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_duplicate_object(src_proc: Ptr[Void]?, source_handle: Ptr[Void]?, dst_proc: Ptr[Void]?, target_handle: Ptr[Ptr[Void]?]?, access: U32, attrs: U32, opts: U32) -> U32
+  _ = src_proc
+  _ = dst_proc
+  _ = access
+  _ = attrs
+  _ = opts
+  nts.nt_duplicate_object(source_handle, target_handle)
+end
+
+@[export("NtTerminateProcess")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_terminate_process(proc: Ptr[Void]?, status: U32) -> U32
+  _ = proc
+  _ = status
+  ntt.status_success
+end
+
+@[export("NtTerminateThread")]
+@[callconv("winapi")]
+@[nogc]
+def exp_nt_terminate_thread(thread: Ptr[Void]?, status: U32) -> U32
+  _ = thread
+  _ = status
+  ntt.status_success
+end
+
+@[export("LdrGetDllHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_ldr_get_dll_handle(path: Ptr[U16]?, chars: Ptr[U32]?, module_name: Ptr[UnicodeString], module_handle: Ptr[Ptr[Void]?]) -> U32
+  _ = path
+  _ = chars
+  count = (module_name.length / 2).to_usize
+  if module_name.buffer != nil
+    buf = bitcast[Ptr[U16]](module_name.buffer)
+    if utf16_eq_ascii_icase(buf, count, "ntdll.dll") or utf16_eq_ascii_icase(buf, count, "ntdll")
+      module_handle.* = bitcast[Ptr[Void]?](nth.get_current_peb())
+      return ntt.status_success
+    end
+  end
+  module_handle.* = nil
+  ntt.status_dll_not_found
+end
+
+@[export("LdrGetProcedureAddress")]
+@[callconv("winapi")]
+@[nogc]
+def exp_ldr_get_procedure_address(hmod: Ptr[Void]?, func_name: Ptr[AnsiString]?, ordinal: U32, out_addr: Ptr[Ptr[Void]?]) -> U32
+  _ = hmod
+  _ = func_name
+  _ = ordinal
+  out_addr.* = nil
+  ntt.status_entrypoint_not_found
+end
+
+@[export("LdrAddRefDll")]
+@[callconv("winapi")]
+@[nogc]
+def exp_ldr_add_ref_dll(flags: U32, base_address: Ptr[Void]?) -> U32
+  _ = flags
+  if base_address != nil
+    return ntt.status_success
+  end
+  ntt.status_invalid_parameter
+end
+
+@[export("LdrLockLoaderLock")]
+@[callconv("winapi")]
+@[nogc]
+def exp_ldr_lock_loader_lock(flags: U32, disposition: Ptr[U32]?, cookie: Ptr[Usize]?) -> U32
+  try_only = (flags & 0x2) != 0
+  lp = &g_loader_lock
+  if try_only
+    if !lp.atomic_cas(0.to_u32, 1.to_u32, abi.ord_acquire, abi.ord_monotonic)
+      if disposition != nil
+        bitcast[Ptr[U32]](disposition).* = 2
+      end
+      return ntt.status_success
+    end
+  else
+    while !lp.atomic_cas(0.to_u32, 1.to_u32, abi.ord_acquire, abi.ord_monotonic)
+      Atomic.pause()
+    end
+  end
+  if disposition != nil
+    bitcast[Ptr[U32]](disposition).* = 1
+  end
+  if cookie != nil
+    bitcast[Ptr[Usize]](cookie).* = 0x56444B4C.to_usize
+  end
+  ntt.status_success
+end
+
+@[export("LdrUnlockLoaderLock")]
+@[callconv("winapi")]
+@[nogc]
+def exp_ldr_unlock_loader_lock(flags: U32, cookie: Usize) -> U32
+  _ = flags
+  if cookie != 0x56444B4C.to_usize
+    return ntt.status_invalid_parameter
+  end
+  (&g_loader_lock).atomic_store(0.to_u32, abi.ord_release)
+  ntt.status_success
+end
+
+@[export("ZwClose")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_close(handle: Ptr[Void]?) -> U32
+  exp_nt_close(handle)
+end
+
+@[export("ZwQuerySystemTime")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_query_system_time(sys_time: Ptr[I64]) -> U32
+  exp_nt_query_system_time(sys_time)
+end
+
+@[export("ZwQueryPerformanceCounter")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_query_performance_counter(counter: Ptr[I64], freq: Ptr[I64]?) -> U32
+  exp_nt_query_performance_counter(counter, freq)
+end
+
+@[export("ZwQuerySystemInformation")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_query_system_information(info_class: U32, info_buf: Ptr[Void]?, info_len: U32, ret_len: Ptr[U32]?) -> U32
+  exp_nt_query_system_information(info_class, info_buf, info_len, ret_len)
+end
+
+@[export("ZwAllocateVirtualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_allocate_virtual_memory(proc: Ptr[Void]?, base: Ptr[Ptr[Void]?], zero_bits: Usize, size: Ptr[Usize], alloc_type: U32, prot: U32) -> U32
+  exp_nt_allocate_virtual_memory(proc, base, zero_bits, size, alloc_type, prot)
+end
+
+@[export("ZwFreeVirtualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_free_virtual_memory(proc: Ptr[Void]?, base: Ptr[Ptr[Void]?], size: Ptr[Usize], free_type: U32) -> U32
+  exp_nt_free_virtual_memory(proc, base, size, free_type)
+end
+
+@[export("ZwWaitForSingleObject")]
+@[callconv("winapi")]
+@[nogc]
+def exp_zw_wait_for_single_object(handle: Ptr[Void]?, alertable: U8, timeout: Ptr[I64]?) -> U32
+  exp_nt_wait_for_single_object(handle, alertable, timeout)
+end

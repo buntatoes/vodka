@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     const glibc_compat = b.option(bool, "glibc-compat", "Target glibc 2.31 for broad SteamRT/Linux compatibility") orelse false;
     const multi_arch = b.option(bool, "multi-arch", "Cross-compile loader and preloader for x86_64, i386, and aarch64") orelse true;
     const with_pe_dlls = b.option(bool, "with-pe-dlls", "Cross-compile native Zig Windows PE DLLs (x86_64, i386, aarch64)") orelse true;
+    const h_runtime_override = b.option([]const u8, "h-runtime", "Override path to libhl_runtime_h.o for cross-OS builds");
     const dll_set = b.option(dll_manifest.DllTier, "dll-set", "Windows PE DLL tier to build (core, gaming, full)") orelse .full;
     const bindir = b.option([]const u8, "bindir", "Configured installation bindir for vodka CLI") orelse "/usr/local/bin";
     const libdir = b.option([]const u8, "libdir", "Configured installation libdir for vodka CLI") orelse "/usr/local/lib";
@@ -35,12 +36,14 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(host_loader64);
 
     // 2. vodka-preloader & vodka64-preloader (host) — Freestanding zero-libc H + asm preloaders
-    if (default_target.result.os.tag == .linux) {
-        const host_preloader = addVodkaPreloader(b, "vodka-preloader", default_target.result.cpu.arch, x86_64_cpu_model, optimize);
-        b.installArtifact(host_preloader);
+    if (default_target.result.os.tag == .linux or default_target.result.os.tag == .freebsd) {
+        const host_preloader = addVodkaPreloader(b, "vodka-preloader", default_target.result.cpu.arch, default_target.result.os.tag, x86_64_cpu_model, optimize);
+        const inst_host_preloader = b.addInstallBinFile(host_preloader, "vodka-preloader");
+        b.getInstallStep().dependOn(&inst_host_preloader.step);
 
-        const host_preloader64 = addVodkaPreloader(b, "vodka64-preloader", .x86_64, x86_64_cpu_model, optimize);
-        b.installArtifact(host_preloader64);
+        const host_preloader64 = addVodkaPreloader(b, "vodka64-preloader", .x86_64, default_target.result.os.tag, x86_64_cpu_model, optimize);
+        const inst_host_preloader64 = b.addInstallBinFile(host_preloader64, "vodka64-preloader");
+        b.getInstallStep().dependOn(&inst_host_preloader64.step);
     }
 
     // Install Vodka prefix INF, XDG desktop entry, and bundle metadata
@@ -52,25 +55,31 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&inst_plist.step);
 
     // Multi-arch loader + preloader artifacts under lib/vodka/<arch>-unix/
-    if (multi_arch) {
+    if (multi_arch and (default_target.result.os.tag == .linux or default_target.result.os.tag == .freebsd)) {
         const ArchSpec = struct {
             arch: std.Target.Cpu.Arch,
             dir: []const u8,
         };
-        const arches = [_]ArchSpec{
+        const unix_os = default_target.result.os.tag;
+        const arches_linux = [_]ArchSpec{
             .{ .arch = .x86_64, .dir = "x86_64-unix" },
             .{ .arch = .x86, .dir = "i386-unix" },
             .{ .arch = .aarch64, .dir = "aarch64-unix" },
         };
+        const arches_bsd = [_]ArchSpec{
+            .{ .arch = .x86_64, .dir = "x86_64-unix" },
+            .{ .arch = .aarch64, .dir = "aarch64-unix" },
+        };
+        const arches: []const ArchSpec = if (unix_os == .freebsd) &arches_bsd else &arches_linux;
         for (arches) |spec| {
-            const arch_gnu = b.resolveTargetQuery(.{
+            const arch_target = b.resolveTargetQuery(.{
                 .cpu_arch = spec.arch,
                 .cpu_model = if (spec.arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
-                .os_tag = .linux,
-                .abi = .gnu,
-                .glibc_version = if (glibc_compat) .{ .major = 2, .minor = 31, .patch = 0 } else null,
+                .os_tag = unix_os,
+                .abi = if (unix_os == .linux) .gnu else .none,
+                .glibc_version = if (glibc_compat and unix_os == .linux) .{ .major = 2, .minor = 31, .patch = 0 } else null,
             });
-            const loader_exe = addVodkaLoader(b, b.fmt("vodka-loader-{s}", .{spec.dir}), arch_gnu, optimize);
+            const loader_exe = addVodkaLoader(b, b.fmt("vodka-loader-{s}", .{spec.dir}), arch_target, optimize);
             const install_loader = b.addInstallFileWithDir(
                 loader_exe.getEmittedBin(),
                 .{ .custom = b.fmt("lib/vodka/{s}", .{spec.dir}) },
@@ -78,9 +87,9 @@ pub fn build(b: *std.Build) void {
             );
             b.getInstallStep().dependOn(&install_loader.step);
 
-            const preloader_exe = addVodkaPreloader(b, b.fmt("vodka-preloader-{s}", .{spec.dir}), spec.arch, x86_64_cpu_model, optimize);
+            const preloader_bin = addVodkaPreloader(b, b.fmt("vodka-preloader-{s}", .{spec.dir}), spec.arch, unix_os, x86_64_cpu_model, optimize);
             const install_preloader = b.addInstallFileWithDir(
-                preloader_exe.getEmittedBin(),
+                preloader_bin,
                 .{ .custom = b.fmt("lib/vodka/{s}", .{spec.dir}) },
                 "vodka-preloader",
             );
@@ -88,14 +97,14 @@ pub fn build(b: *std.Build) void {
 
             // Install 64-bit vodka64 + vodka64-preloader for 64-bit arches and dual-arch i386-unix bridge
             const loader64_arch: std.Target.Cpu.Arch = if (spec.arch == .aarch64) .aarch64 else .x86_64;
-            const loader64_gnu = b.resolveTargetQuery(.{
+            const loader64_target = b.resolveTargetQuery(.{
                 .cpu_arch = loader64_arch,
                 .cpu_model = if (loader64_arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
-                .os_tag = .linux,
-                .abi = .gnu,
-                .glibc_version = if (glibc_compat) .{ .major = 2, .minor = 31, .patch = 0 } else null,
+                .os_tag = unix_os,
+                .abi = if (unix_os == .linux) .gnu else .none,
+                .glibc_version = if (glibc_compat and unix_os == .linux) .{ .major = 2, .minor = 31, .patch = 0 } else null,
             });
-            const loader64_exe = addVodkaLoader64(b, b.fmt("vodka64-{s}", .{spec.dir}), loader64_gnu, optimize);
+            const loader64_exe = addVodkaLoader64(b, b.fmt("vodka64-{s}", .{spec.dir}), loader64_target, optimize);
             const install_loader64 = b.addInstallFileWithDir(
                 loader64_exe.getEmittedBin(),
                 .{ .custom = b.fmt("lib/vodka/{s}", .{spec.dir}) },
@@ -103,9 +112,9 @@ pub fn build(b: *std.Build) void {
             );
             b.getInstallStep().dependOn(&install_loader64.step);
 
-            const preloader64_exe = addVodkaPreloader(b, b.fmt("vodka64-preloader-{s}", .{spec.dir}), loader64_arch, x86_64_cpu_model, optimize);
+            const preloader64_bin = addVodkaPreloader(b, b.fmt("vodka64-preloader-{s}", .{spec.dir}), loader64_arch, unix_os, x86_64_cpu_model, optimize);
             const install_preloader64 = b.addInstallFileWithDir(
-                preloader64_exe.getEmittedBin(),
+                preloader64_bin,
                 .{ .custom = b.fmt("lib/vodka/{s}", .{spec.dir}) },
                 "vodka64-preloader",
             );
@@ -114,16 +123,16 @@ pub fn build(b: *std.Build) void {
     }
 
     // 3. vodka — Top-level CLI launcher (standalone H)
-    b.installArtifact(addHExecutable(b, "vodka", "vodka/src/cli/main.hln", "vodka/src/cli/core.hln", host_target, optimize));
+    b.installArtifact(addHExecutable(b, "vodka", "vodka/src/cli/main.hln", "vodka/src/cli/core.hln", host_target, optimize, h_runtime_override));
 
     // 4. vodka-install — Atomic build installer (standalone H)
-    b.installArtifact(addHExecutable(b, "vodka-install", "vodka/src/install/main.hln", "vodka/src/install/core.hln", host_target, optimize));
+    b.installArtifact(addHExecutable(b, "vodka-install", "vodka/src/install/main.hln", "vodka/src/install/core.hln", host_target, optimize, h_runtime_override));
 
     // 5. vodka-proto — Native H protocol compiler: server/protocol.def parser & Zig generator
-    b.installArtifact(addHExecutable(b, "vodka-proto", "vodka/src/server/protocol.hln", "vodka/src/server/protocol_core.hln", host_target, optimize));
+    b.installArtifact(addHExecutable(b, "vodka-proto", "vodka/src/server/protocol.hln", "vodka/src/server/protocol_core.hln", host_target, optimize, h_runtime_override));
 
     // 5b. vodka-triple — Native H target triple detector & canonicalizer
-    b.installArtifact(addHExecutable(b, "vodka-triple", "vodka/src/tools/target_triple.hln", "vodka/src/tools/target_triple_core.hln", host_target, optimize));
+    b.installArtifact(addHExecutable(b, "vodka-triple", "vodka/src/tools/target_triple.hln", "vodka/src/tools/target_triple_core.hln", host_target, optimize, h_runtime_override));
 
     // Shared host Vulkan ICD & Wayland WSI vendor quirks + core freestanding H modules
     // Core logic compiled from H (.hln) to native LLVM objects alongside C11 headers (`--emit-c-header`).
@@ -135,8 +144,6 @@ pub fn build(b: *std.Build) void {
     const audio_thunks_h_mod = addHModule(b, "audio_thunks_h", "audio_thunks_h", "vodka/src/ntdll/audio_thunks.hln", host_target, optimize);
     const seh_core_h_mod = addHModule(b, "seh_core_h", "seh_core_h", "vodka/src/ntdll/seh_core.hln", host_target, optimize);
     const cpu_topology_core_h_mod = addHModule(b, "cpu_topology_core_h", "cpu_topology_core_h", "vodka/src/ntdll/cpu_topology_core.hln", host_target, optimize);
-    const xaudio_dsp_core_h_host = addHModule(b, "xaudio_dsp_core_h", "xaudio_dsp_core_h", "vodka/src/dlls/xaudio/xaudio_dsp_core.hln", host_target, optimize);
-    const dxbc_core_h_host = addHModule(b, "dxbc_core_h", "dxbc_core_h", "vodka/src/dlls/gfx/dxbc_core.hln", host_target, optimize);
 
     // 6. vodkaserver — Standalone H NT kernel daemon
     const server_h_deps = [_][]const u8{
@@ -161,7 +168,7 @@ pub fn build(b: *std.Build) void {
         "vodka/src/server/dispatch.hln",
         "vodka/src/server/cli.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodkaserver", "vodka/src/server/main.hln", &server_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodkaserver", "vodka/src/server/main.hln", &server_h_deps, host_target, optimize, h_runtime_override));
 
     const vk_vendor_quirks_mod = b.createModule(.{
         .root_source_file = b.path("vodka/src/vk_vendor_quirks.zig"),
@@ -192,7 +199,7 @@ pub fn build(b: *std.Build) void {
         "vodka/src/wayland/vulkan.hln",
         "vodka/src/wayland/gui_bridge.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodka-wayland", "vodka/src/wayland/main.hln", &wayland_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodka-wayland", "vodka/src/wayland/main.hln", &wayland_h_deps, host_target, optimize, h_runtime_override));
     b.installArtifact(addHSharedLibrary(b, "vodkawayland", "vodka/src/wayland/unixlib.hln", &wayland_h_deps, host_target, optimize));
 
     // 9. libvodka_ntdll.so — ntdll Unix boundary shared library (PE loader, VM, TEB asm, syscalls)
@@ -240,7 +247,7 @@ pub fn build(b: *std.Build) void {
         "vodka/src/audio/alsa.hln",
         "vodka/src/audio/unixlib.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodka-audio", "vodka/src/audio/main.hln", &audio_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodka-audio", "vodka/src/audio/main.hln", &audio_h_deps, host_target, optimize, h_runtime_override));
 
     const audio_so_deps = [_][]const u8{
         "vodka/src/audio/ringbuf.hln",
@@ -282,6 +289,12 @@ pub fn build(b: *std.Build) void {
             .{ .arch = .aarch64, .dir = "aarch64-windows" },
         };
 
+        const h_dll_common_deps = [_][]const u8{
+            "vodka/src/dlls/common/pe_abi.hln",
+            "vodka/src/dlls/common/utf16.hln",
+            "vodka/src/dlls/common/com_base.hln",
+            "vodka/src/dlls/common/forwarder.hln",
+        };
         for (win_arches) |wa| {
             const win_target = b.resolveTargetQuery(.{
                 .cpu_arch = wa.arch,
@@ -295,22 +308,6 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .link_libc = false,
             });
-            const xaudio_dsp_core_h_win = addHModule(
-                b,
-                b.fmt("xaudio_dsp_core_h_{s}", .{@tagName(wa.arch)}),
-                "xaudio_dsp_core_h",
-                "vodka/src/dlls/xaudio/xaudio_dsp_core.hln",
-                win_target,
-                optimize,
-            );
-            const dxbc_core_h_win = addHModule(
-                b,
-                b.fmt("dxbc_core_h_{s}", .{@tagName(wa.arch)}),
-                "dxbc_core_h",
-                "vodka/src/dlls/gfx/dxbc_core.hln",
-                win_target,
-                optimize,
-            );
             for (dll_manifest.all_dlls) |ds| {
                 if (!dll_manifest.includesTier(dll_set, ds.tier)) continue;
                 const is_h = std.mem.endsWith(u8, ds.src, ".hln");
@@ -330,22 +327,22 @@ pub fn build(b: *std.Build) void {
                     h_cmd.addArg("-I");
                     h_cmd.addDirectoryArg(b.path("vodka/src/dlls"));
                     h_cmd.addFileArg(b.path(ds.src));
+                    for (h_dll_common_deps) |dep| {
+                        h_cmd.addFileInput(b.path(dep));
+                    }
+                    for (ds.deps) |dep| {
+                        h_cmd.addFileInput(b.path(dep));
+                    }
                     h_cmd.addArg("-o");
                     const obj_file = h_cmd.addOutputFileArg(b.fmt("{s}_{s}.obj", .{ ds.name, @tagName(wa.arch) }));
                     dll_mod.addObjectFile(obj_file);
                 } else {
                     dll_mod.addImport("vodka_dll_common", dll_common_mod);
-                    if (std.mem.indexOf(u8, ds.src, "xaudio") != null) {
-                        dll_mod.addImport("xaudio_dsp_core_h", xaudio_dsp_core_h_win);
-                    }
-                    if (needsDxbcCoreH(ds.src)) {
-                        dll_mod.addImport("dxbc_core_h", dxbc_core_h_win);
-                    }
                 }
-                if (std.mem.startsWith(u8, ds.name, "xaudio2_")) {
-                    dll_mod.linkSystemLibrary("kernel32", .{});
-                    dll_mod.linkSystemLibrary("ole32", .{});
-                } else if (std.mem.eql(u8, ds.name, "nvapi64") or std.mem.eql(u8, ds.name, "nvapi")) {
+                for (ds.libs) |lib| {
+                    dll_mod.linkSystemLibrary(lib, .{});
+                }
+                if (std.mem.eql(u8, ds.name, "nvapi64") or std.mem.eql(u8, ds.name, "nvapi")) {
                     dll_mod.linkSystemLibrary("kernel32", .{});
                 }
                 const dll_lib = b.addLibrary(.{
@@ -572,7 +569,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "vodka-audio-diag", .entry = "vodka/src/tools/audio_diag/main.hln", .core = "vodka/src/ntdll/audio_thunks.hln" },
     };
     for (h_standalone_tools) |ht| {
-        b.installArtifact(addHExecutable(b, ht.name, ht.entry, ht.core, host_target, optimize));
+        b.installArtifact(addHExecutable(b, ht.name, ht.entry, ht.core, host_target, optimize, h_runtime_override));
     }
 
     const winapi_h_deps = [_][]const u8{
@@ -582,13 +579,13 @@ pub fn build(b: *std.Build) void {
         "vodka/src/tools/winapi/testgen.hln",
         "vodka/src/tools/winapi/cli.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodka-winapi", "vodka/src/tools/winapi/main.hln", &winapi_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodka-winapi", "vodka/src/tools/winapi/main.hln", &winapi_h_deps, host_target, optimize, h_runtime_override));
 
     const unicode_h_deps = [_][]const u8{
         "vodka/src/tools/unicode/ucd.hln",
         "vodka/src/tools/unicode/nls_compiler.hln",
     };
-    const unicode_exe = addHExecutableDeps(b, "vodka-unicode", "vodka/src/tools/unicode/main.hln", &unicode_h_deps, host_target, optimize);
+    const unicode_exe = addHExecutableDeps(b, "vodka-unicode", "vodka/src/tools/unicode/main.hln", &unicode_h_deps, host_target, optimize, h_runtime_override);
     b.installArtifact(unicode_exe);
 
     const idl_h_deps = [_][]const u8{
@@ -599,7 +596,7 @@ pub fn build(b: *std.Build) void {
         "vodka/src/tools/idl/guid_gen.hln",
         "vodka/src/tools/idl/typelib.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodka-idl", "vodka/src/tools/idl/main.hln", &idl_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodka-idl", "vodka/src/tools/idl/main.hln", &idl_h_deps, host_target, optimize, h_runtime_override));
 
     const dump_h_deps = [_][]const u8{
         "vodka/src/tools/dump/dump_util.hln",
@@ -613,7 +610,7 @@ pub fn build(b: *std.Build) void {
         "vodka/src/tools/dump/minidump.hln",
         "vodka/src/tools/dump/dump_core.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodka-dump", "vodka/src/tools/dump/main.hln", &dump_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodka-dump", "vodka/src/tools/dump/main.hln", &dump_h_deps, host_target, optimize, h_runtime_override));
 
     const rc_h_deps = [_][]const u8{
         "vodka/src/tools/rc/ast.hln",
@@ -622,10 +619,15 @@ pub fn build(b: *std.Build) void {
         "vodka/src/tools/rc/parser.hln",
         "vodka/src/tools/rc/res_writer.hln",
     };
-    b.installArtifact(addHExecutableDeps(b, "vodka-rc", "vodka/src/tools/rc/main.hln", &rc_h_deps, host_target, optimize));
+    b.installArtifact(addHExecutableDeps(b, "vodka-rc", "vodka/src/tools/rc/main.hln", &rc_h_deps, host_target, optimize, h_runtime_override));
 
     // 13. Standalone Windows .nls binary tables compiled directly by standalone H vodka-unicode
     {
+        const is_cross_host = (host_target.result.os.tag != builtin.os.tag) or (host_target.result.cpu.arch != builtin.cpu.arch);
+        const unicode_gen_exe = if (is_cross_host)
+            addHExecutableDeps(b, "vodka-unicode-hostgen", "vodka/src/tools/unicode/main.hln", &unicode_h_deps, b.graph.host, optimize, null)
+        else
+            unicode_exe;
         const NlsSpec = struct { flag: []const u8, arg: ?[]const u8 = null, out: []const u8 };
         const nls_tables = [_]NlsSpec{
             .{ .flag = "--emit-casemap", .out = "l_intl.nls" },
@@ -637,7 +639,7 @@ pub fn build(b: *std.Build) void {
             .{ .flag = "--emit-collation", .out = "sortdefault.nls" },
         };
         for (nls_tables) |spec| {
-            const run_u = b.addRunArtifact(unicode_exe);
+            const run_u = b.addRunArtifact(unicode_gen_exe);
             run_u.addArg(spec.flag);
             if (spec.arg) |a| run_u.addArg(a);
             const out_file = run_u.addOutputFileArg(spec.out);
@@ -770,13 +772,16 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         mod.addImport("vodka_dll_common", host_dll_common_mod);
-        if (std.mem.indexOf(u8, src, "xaudio") != null) {
-            mod.addImport("xaudio_dsp_core_h", xaudio_dsp_core_h_host);
-        }
-        if (needsDxbcCoreH(src)) {
-            mod.addImport("dxbc_core_h", dxbc_core_h_host);
-        }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+    }
+    for (dll_manifest.h_core_test_srcs) |ht| {
+        const cmd = b.addSystemCommand(&.{ "hlc", "test", "-I" });
+        cmd.addDirectoryArg(b.path("vodka/src/dlls"));
+        cmd.addFileArg(b.path(ht.test_src));
+        for (ht.deps) |dep| {
+            cmd.addFileInput(b.path(dep));
+        }
+        test_step.dependOn(&cmd.step);
     }
     for (dll_manifest.all_dlls) |ds| {
         if (!ds.has_test) continue;
@@ -787,6 +792,13 @@ pub fn build(b: *std.Build) void {
             cmd.addDirectoryArg(b.path("vodka/src/dlls"));
             cmd.addFileArg(b.path(test_src));
             cmd.addFileInput(b.path(ds.src));
+            cmd.addFileInput(b.path("vodka/src/dlls/common/pe_abi.hln"));
+            cmd.addFileInput(b.path("vodka/src/dlls/common/utf16.hln"));
+            cmd.addFileInput(b.path("vodka/src/dlls/common/com_base.hln"));
+            cmd.addFileInput(b.path("vodka/src/dlls/common/forwarder.hln"));
+            for (ds.deps) |dep| {
+                cmd.addFileInput(b.path(dep));
+            }
             test_step.dependOn(&cmd.step);
             continue;
         }
@@ -796,12 +808,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         mod.addImport("vodka_dll_common", host_dll_common_mod);
-        if (std.mem.indexOf(u8, ds.src, "xaudio") != null) {
-            mod.addImport("xaudio_dsp_core_h", xaudio_dsp_core_h_host);
-        }
-        if (needsDxbcCoreH(ds.src)) {
-            mod.addImport("dxbc_core_h", dxbc_core_h_host);
-        }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 
@@ -865,14 +871,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&rc_test_cmd.step);
 }
 
-fn needsDxbcCoreH(src: []const u8) bool {
-    return std.mem.indexOf(u8, src, "dxbc_compiler") != null or
-        std.mem.indexOf(u8, src, "d3dcompiler") != null or
-        std.mem.endsWith(u8, src, "/d3d10.zig") or
-        std.mem.endsWith(u8, src, "/d3d10_1.zig") or
-        std.mem.endsWith(u8, src, "/d3d12.zig");
-}
-
 fn resolveGnuTarget(
     b: *std.Build,
     default_target: std.Build.ResolvedTarget,
@@ -892,13 +890,26 @@ fn resolveGnuTarget(
     return default_target;
 }
 
-fn hLinuxTargetTriple(arch: std.Target.Cpu.Arch) []const u8 {
-    return switch (arch) {
-        .x86_64 => "x86_64-linux-gnu",
-        .x86 => "i686-linux-gnu",
-        .aarch64 => "aarch64-linux-gnu",
-        .arm => "armv7a-linux-gnueabihf",
-        else => "x86_64-linux-gnu",
+fn hUnixTargetTriple(target: std.Build.ResolvedTarget) []const u8 {
+    const arch = target.result.cpu.arch;
+    return switch (target.result.os.tag) {
+        .freebsd => switch (arch) {
+            .x86_64 => "x86_64-unknown-freebsd",
+            .aarch64 => "aarch64-unknown-freebsd",
+            .x86 => "i686-unknown-freebsd",
+            else => "x86_64-unknown-freebsd",
+        },
+        .macos => switch (arch) {
+            .aarch64 => "aarch64-apple-darwin",
+            else => "x86_64-apple-darwin",
+        },
+        else => switch (arch) {
+            .x86_64 => "x86_64-linux-gnu",
+            .x86 => "i686-linux-gnu",
+            .aarch64 => "aarch64-linux-gnu",
+            .arm => "armv7a-linux-gnueabihf",
+            else => "x86_64-linux-gnu",
+        },
     };
 }
 
@@ -970,7 +981,7 @@ fn addHLoaderExecutable(
 ) *std.Build.Step.Compile {
     const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--pic" });
     cmd.addArg(hOptFlag(optimize));
-    cmd.addArgs(&.{ "--target", hLinuxTargetTriple(target.result.cpu.arch) });
+    cmd.addArgs(&.{ "--target", hUnixTargetTriple(target) });
     if (target.result.cpu.arch == .x86_64) {
         cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
     }
@@ -1021,7 +1032,15 @@ fn addVodkaLoader64(
     return addHLoaderExecutable(b, name, "vodka/src/loader/loader64.hln", &deps, target, optimize);
 }
 
-fn hFreestandingLinuxTriple(arch: std.Target.Cpu.Arch) []const u8 {
+fn hFreestandingUnixTriple(arch: std.Target.Cpu.Arch, os_tag: std.Target.Os.Tag) []const u8 {
+    if (os_tag == .freebsd) {
+        return switch (arch) {
+            .x86_64 => "x86_64-freebsd-none",
+            .aarch64 => "aarch64-freebsd-none",
+            .x86 => "i686-freebsd-none",
+            else => "x86_64-freebsd-none",
+        };
+    }
     return switch (arch) {
         .x86_64 => "x86_64-linux-none",
         .x86 => "i686-linux-none",
@@ -1035,21 +1054,16 @@ fn addVodkaPreloader(
     b: *std.Build,
     name: []const u8,
     arch: std.Target.Cpu.Arch,
+    os_tag: std.Target.Os.Tag,
     x86_64_cpu_model: std.Target.Query.CpuModel,
     optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const freestanding_target = b.resolveTargetQuery(.{
-        .cpu_arch = arch,
-        .cpu_model = if (arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
-        .os_tag = .linux,
-        .abi = .none,
-    });
+) std.Build.LazyPath {
     const is_32bit_fixed = (arch == .x86 or arch == .arm);
     const effective_opt: std.builtin.OptimizeMode = if (optimize == .debug) .small else optimize;
     const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding" });
     cmd.addArg(if (is_32bit_fixed) "--no-pic" else "--pic");
     cmd.addArg(hOptFlag(effective_opt));
-    cmd.addArgs(&.{ "--target", hFreestandingLinuxTriple(arch) });
+    cmd.addArgs(&.{ "--target", hFreestandingUnixTriple(arch, os_tag) });
     if (arch == .x86_64) {
         cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
     }
@@ -1060,6 +1074,41 @@ fn addVodkaPreloader(
     cmd.addArg("-o");
     const obj_file = cmd.addOutputFileArg(b.fmt("{s}.o", .{name}));
 
+    if (os_tag == .freebsd) {
+        const emul = switch (arch) {
+            .x86_64 => "elf_x86_64_fbsd",
+            .aarch64 => "aarch64elf_fbsd",
+            else => @panic("unsupported FreeBSD preloader architecture"),
+        };
+        const ld_cmd = b.addSystemCommand(&.{
+            "ld.lld",
+            "-m",
+            emul,
+            "-e",
+            "_start",
+            "-static",
+            "-pie",
+            "--no-dynamic-linker",
+            "-z",
+            "text",
+            "-z",
+            "noexecstack",
+        });
+        if (optimize != .debug) {
+            ld_cmd.addArg("-s");
+        }
+        ld_cmd.addArg("-o");
+        const out_bin = ld_cmd.addOutputFileArg(name);
+        ld_cmd.addFileArg(obj_file);
+        return out_bin;
+    }
+
+    const freestanding_target = b.resolveTargetQuery(.{
+        .cpu_arch = arch,
+        .cpu_model = if (arch == .x86_64) x86_64_cpu_model else .determined_by_arch_os,
+        .os_tag = os_tag,
+        .abi = .none,
+    });
     const mod = b.createModule(.{
         .target = freestanding_target,
         .optimize = effective_opt,
@@ -1084,7 +1133,7 @@ fn addVodkaPreloader(
     } else {
         exe.pie = true;
     }
-    return exe;
+    return exe.getEmittedBin();
 }
 
 fn addHModule(
@@ -1098,7 +1147,7 @@ fn addHModule(
     const is_win = target.result.os.tag == .windows;
     const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding" });
     if (!is_win) {
-        cmd.addArg("--pic");
+        cmd.addArgs(&.{ "--pic", "--target", hUnixTargetTriple(target) });
     } else {
         const triple: []const u8 = switch (target.result.cpu.arch) {
             .x86_64 => "x86_64-w64-windows-gnu",
@@ -1135,13 +1184,47 @@ fn addHModule(
     return mod;
 }
 
-fn resolveHRuntimeObj(b: *std.Build) []const u8 {
+fn hArchName(arch: std.Target.Cpu.Arch) []const u8 {
+    return switch (arch) {
+        .x86_64 => "x86_64",
+        .x86 => "x86",
+        .aarch64 => "aarch64",
+        .arm => "arm",
+        else => "x86_64",
+    };
+}
+
+fn hOsName(os_tag: std.Target.Os.Tag) []const u8 {
+    return switch (os_tag) {
+        .freebsd => "freebsd",
+        .macos => "macos",
+        .linux => "linux",
+        else => @tagName(os_tag),
+    };
+}
+
+fn resolveHRuntimeObj(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    override: ?[]const u8,
+) []const u8 {
+    if (override) |p| {
+        if (p.len > 0) return p;
+    }
+    const is_cross = (target.result.os.tag != builtin.os.tag) or (target.result.cpu.arch != builtin.cpu.arch);
+    const os_name = hOsName(target.result.os.tag);
+    const arch_name = hArchName(target.result.cpu.arch);
     if (b.graph.environ_map.get("H_HOME")) |h_home| {
-        if (h_home.len > 0) return b.fmt("{s}/libhl_runtime_h.o", .{h_home});
+        if (h_home.len > 0) {
+            if (is_cross) return b.fmt("{s}/libhl_runtime_{s}_{s}.o", .{ h_home, os_name, arch_name });
+            return b.fmt("{s}/libhl_runtime_h.o", .{h_home});
+        }
     }
     if (b.graph.environ_map.get("HOME")) |home| {
+        if (is_cross) return b.fmt("{s}/.local/share/h/libhl_runtime_{s}_{s}.o", .{ home, os_name, arch_name });
         return b.fmt("{s}/.local/share/h/libhl_runtime_h.o", .{home});
     }
+    if (is_cross) return b.fmt("/usr/local/share/h/libhl_runtime_{s}_{s}.o", .{ os_name, arch_name });
     return "/usr/local/share/h/libhl_runtime_h.o";
 }
 
@@ -1152,9 +1235,10 @@ fn addHExecutable(
     core_src: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    h_runtime_override: ?[]const u8,
 ) *std.Build.Step.Compile {
     const deps = [_][]const u8{core_src};
-    return addHExecutableDeps(b, name, entry_src, &deps, target, optimize);
+    return addHExecutableDeps(b, name, entry_src, &deps, target, optimize, h_runtime_override);
 }
 
 fn addHExecutableDeps(
@@ -1164,9 +1248,10 @@ fn addHExecutableDeps(
     dep_srcs: []const []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    h_runtime_override: ?[]const u8,
 ) *std.Build.Step.Compile {
-    const h_rt_obj = resolveHRuntimeObj(b);
-    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "-O2", "-I" });
+    const h_rt_obj = resolveHRuntimeObj(b, target, h_runtime_override);
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "-O2", "--target", hUnixTargetTriple(target), "-I" });
     cmd.addDirectoryArg(b.path("vodka/src"));
     if (target.result.cpu.arch == .x86_64) {
         cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
@@ -1188,7 +1273,9 @@ fn addHExecutableDeps(
     mod.addObjectFile(.{ .cwd_relative = h_rt_obj });
     mod.linkSystemLibrary("m", .{});
     mod.linkSystemLibrary("pthread", .{});
-    mod.linkSystemLibrary("dl", .{});
+    if (target.result.os.tag == .linux) {
+        mod.linkSystemLibrary("dl", .{});
+    }
 
     return b.addExecutable(.{
         .name = name,
@@ -1204,7 +1291,7 @@ fn addHSharedLibrary(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
-    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--pic", "-I" });
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding", "--pic", "--target", hUnixTargetTriple(target), "-I" });
     cmd.addDirectoryArg(b.path("vodka/src"));
     switch (optimize) {
         .Debug => cmd.addArg("-O0"),
@@ -1229,7 +1316,9 @@ fn addHSharedLibrary(
         .strip = (optimize != .debug),
     });
     mod.addObjectFile(obj_file);
-    mod.linkSystemLibrary("dl", .{});
+    if (target.result.os.tag == .linux) {
+        mod.linkSystemLibrary("dl", .{});
+    }
 
     return b.addLibrary(.{
         .name = name,

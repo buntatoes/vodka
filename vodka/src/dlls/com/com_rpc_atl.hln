@@ -1,0 +1,2118 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# COM apartments, class object registry, OLE clipboard/drag-drop,
+# WinRT HSTRING/Ro* runtime, RPC strings/bindings/server registry,
+# ATL helpers/thunks, and MSAA accessibility.
+
+import "common/pe_abi" as abi
+import "com/com_abi" as ca
+import "com/com_storage" as cs
+
+# ============================================================================
+# COM Apartments & Process Lifetime
+# ============================================================================
+
+const coinit_multithreaded: U32 = 0x0
+const coinit_apartmentthreaded: U32 = 0x2
+
+const apttype_current: I32 = -1
+const apttype_sta: I32 = 0
+const apttype_mta: I32 = 1
+const apttype_na: I32 = 2
+const apttype_mainsta: I32 = 3
+
+const apttypequalifier_none: I32 = 0
+const apttypequalifier_implicit_mta: I32 = 1
+
+g_com_lock: U32 = 0
+g_com_init_count: U32 = 0
+g_com_apt_type: I32 = 0
+g_mta_usage_count: U32 = 0
+g_mta_cookie_seq: U32 = 0x4D540001
+g_ole_init_count: U32 = 0
+g_ro_init_count: U32 = 0
+g_server_process_refs: U32 = 0
+g_process_id_counter: U32 = 0x564F0001
+
+@[nogc]
+def co_initialize_ex(reserved: Ptr[Void]?, coinit: U32) -> I32
+  if reserved != nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_com_lock)
+  want_apt: I32 = apttype_mta
+  if (coinit & coinit_apartmentthreaded) != 0
+    want_apt = apttype_sta
+  end
+  if g_com_init_count == 0
+    g_com_apt_type = want_apt
+    g_com_init_count = 1
+    abi.spin_unlock(&g_com_lock)
+    return abi.s_ok
+  end
+  g_com_init_count += 1
+  abi.spin_unlock(&g_com_lock)
+  abi.s_false
+end
+
+@[nogc]
+def co_uninitialize() -> Void
+  abi.spin_lock(&g_com_lock)
+  if g_com_init_count > 0
+    g_com_init_count -= 1
+  end
+  abi.spin_unlock(&g_com_lock)
+end
+
+@[nogc]
+def co_get_apartment_type(apt_type: Ptr[I32]?, apt_qual: Ptr[I32]?) -> I32
+  if apt_type == nil or apt_qual == nil
+    return abi.e_invalidarg
+  end
+  out_t = bitcast[Ptr[I32]](apt_type)
+  out_q = bitcast[Ptr[I32]](apt_qual)
+  abi.spin_lock(&g_com_lock)
+  if g_com_init_count == 0
+    if g_mta_usage_count > 0
+      out_t.* = apttype_mta
+      out_q.* = apttypequalifier_implicit_mta
+      abi.spin_unlock(&g_com_lock)
+      return abi.s_ok
+    end
+    abi.spin_unlock(&g_com_lock)
+    return ca.co_e_notinitialized
+  end
+  out_t.* = g_com_apt_type
+  out_q.* = apttypequalifier_none
+  abi.spin_unlock(&g_com_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def co_get_current_process() -> U32
+  g_process_id_counter
+end
+
+@[nogc]
+def co_increment_mta_usage(cookie: Ptr[Usize]?) -> I32
+  if cookie == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_com_lock)
+  g_mta_usage_count += 1
+  c = g_mta_cookie_seq
+  g_mta_cookie_seq += 1
+  abi.spin_unlock(&g_com_lock)
+  bitcast[Ptr[Usize]](cookie).* = c.to_usize
+  abi.s_ok
+end
+
+@[nogc]
+def co_decrement_mta_usage(cookie: Usize) -> I32
+  if cookie == 0
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_com_lock)
+  if g_mta_usage_count > 0
+    g_mta_usage_count -= 1
+  end
+  abi.spin_unlock(&g_com_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def co_wait_for_multiple_handles(_flags: U32, _timeout: U32, c_handles: U32, p_handles: Ptr[Usize]?, lp_index: Ptr[U32]?) -> I32
+  if lp_index == nil
+    return abi.e_pointer
+  end
+  if c_handles == 0 or p_handles == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](lp_index).* = 0
+  abi.s_ok
+end
+
+@[nogc]
+def co_add_ref_server_process() -> U32
+  abi.spin_lock(&g_com_lock)
+  g_server_process_refs += 1
+  r = g_server_process_refs
+  abi.spin_unlock(&g_com_lock)
+  r
+end
+
+@[nogc]
+def co_release_server_process() -> U32
+  abi.spin_lock(&g_com_lock)
+  if g_server_process_refs > 0
+    g_server_process_refs -= 1
+  end
+  r = g_server_process_refs
+  abi.spin_unlock(&g_com_lock)
+  r
+end
+
+# ============================================================================
+# Class Object Registry & Activation
+# ============================================================================
+
+const max_reg_classes: Usize = 64
+
+@[repr(C)]
+struct RegClassEntry
+  in_use: Bool
+  suspended: Bool
+  cookie: U32
+  clsid: Guid
+  cls_ctx: U32
+  flags: U32
+  unk: Ptr[Void]?
+end
+
+g_cls_lock: U32 = 0
+g_cls_table: StaticArray[RegClassEntry, 64] = StaticArray[RegClassEntry, 64].zero()
+g_cls_cookie_seq: U32 = 0x1000
+
+@[nogc]
+def co_register_class_object(rclsid: Ptr[Guid]?, p_unk: Ptr[Void]?, dw_cls_context: U32, flags: U32, lpdw_register: Ptr[U32]?) -> I32
+  if lpdw_register == nil or rclsid == nil or p_unk == nil
+    return abi.e_invalidarg
+  end
+  clsid = bitcast[Ptr[Guid]](rclsid).*
+  abi.spin_lock(&g_cls_lock)
+  i: Usize = 0
+  while i < max_reg_classes
+    if !g_cls_table[i].in_use
+      c = g_cls_cookie_seq
+      g_cls_cookie_seq += 1
+      g_cls_table[i].in_use = true
+      g_cls_table[i].suspended = (flags & 4) != 0
+      g_cls_table[i].cookie = c
+      g_cls_table[i].clsid = clsid
+      g_cls_table[i].cls_ctx = dw_cls_context
+      g_cls_table[i].flags = flags
+      g_cls_table[i].unk = p_unk
+      _ = ca.unk_add_ref(p_unk)
+      bitcast[Ptr[U32]](lpdw_register).* = c
+      abi.spin_unlock(&g_cls_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cls_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def co_revoke_class_object(dw_register: U32) -> I32
+  abi.spin_lock(&g_cls_lock)
+  released: Ptr[Void]? = nil
+  found = false
+  i: Usize = 0
+  while i < max_reg_classes
+    if g_cls_table[i].in_use and g_cls_table[i].cookie == dw_register
+      released = g_cls_table[i].unk
+      g_cls_table[i] = RegClassEntry.zero()
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cls_lock)
+  if !found
+    return abi.e_invalidarg
+  end
+  _ = ca.unk_release(released)
+  abi.s_ok
+end
+
+@[nogc]
+def co_resume_class_objects() -> I32
+  abi.spin_lock(&g_cls_lock)
+  i: Usize = 0
+  while i < max_reg_classes
+    if g_cls_table[i].in_use
+      g_cls_table[i].suspended = false
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cls_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def co_suspend_class_objects() -> I32
+  abi.spin_lock(&g_cls_lock)
+  i: Usize = 0
+  while i < max_reg_classes
+    if g_cls_table[i].in_use
+      g_cls_table[i].suspended = true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cls_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def co_get_class_object(rclsid: Ptr[Guid]?, _ctx: U32, _res: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if rclsid == nil or riid == nil
+    return abi.e_invalidarg
+  end
+  clsid = bitcast[Ptr[Guid]](rclsid).*
+  abi.spin_lock(&g_cls_lock)
+  target: Ptr[Void]? = nil
+  i: Usize = 0
+  while i < max_reg_classes
+    if g_cls_table[i].in_use and !g_cls_table[i].suspended and abi.guid_eql_val(g_cls_table[i].clsid, clsid)
+      target = g_cls_table[i].unk
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cls_lock)
+  if target != nil
+    return ca.unk_query_interface(target, riid, out)
+  end
+  ca.regdb_e_classnotreg
+end
+
+@[repr(C)]
+struct MultiQi
+  p_iid: Ptr[Guid]?
+  p_itf: Ptr[Void]?
+  hr: I32
+end
+
+@[nogc]
+def co_create_instance(rclsid: Ptr[Guid]?, p_unk_outer: Ptr[Void]?, dw_cls_context: U32, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if rclsid == nil or riid == nil
+    return abi.e_invalidarg
+  end
+  cf_ptr: Ptr[Void]? = nil
+  g_icf = ca.iid_iclass_factory
+  hr = co_get_class_object(rclsid, dw_cls_context, nil, &g_icf, &cf_ptr)
+  if hr != abi.s_ok
+    return hr
+  end
+  if cf_ptr == nil
+    return abi.class_e_classnotavailable
+  end
+  cf = bitcast[Ptr[Void]](cf_ptr)
+  obj = bitcast[Ptr[ca.ComObject]](cf)
+  vtbl = bitcast[Ptr[ca.IClassFactoryVtbl]](obj.lp_vtbl)
+  res = vtbl.create_instance(cf, p_unk_outer, riid, out)
+  _ = ca.unk_release(cf_ptr)
+  res
+end
+
+@[nogc]
+def co_create_instance_ex(rclsid: Ptr[Guid]?, p_unk_outer: Ptr[Void]?, dw_cls_context: U32, _srv: Ptr[Void]?, dw_count: U32, p_results: Ptr[MultiQi]?) -> I32
+  if p_results == nil or dw_count == 0
+    return abi.e_invalidarg
+  end
+  results = bitcast[Ptr[MultiQi]](p_results)
+  unk_ptr: Ptr[Void]? = nil
+  g_unk = ca.iid_iunknown
+  hr = co_create_instance(rclsid, p_unk_outer, dw_cls_context, &g_unk, &unk_ptr)
+  if hr != abi.s_ok
+    i: Usize = 0
+    while i < dw_count.to_usize
+      results[i].p_itf = nil
+      results[i].hr = hr
+      i += 1
+    end
+    return hr
+  end
+  if unk_ptr == nil
+    return abi.e_fail
+  end
+  ok_count: U32 = 0
+  i: Usize = 0
+  while i < dw_count.to_usize
+    results[i].p_itf = nil
+    if results[i].p_iid != nil
+      qhr = ca.unk_query_interface(unk_ptr, results[i].p_iid, &results[i].p_itf)
+      results[i].hr = qhr
+      if qhr == abi.s_ok
+        ok_count += 1
+      end
+    else
+      results[i].hr = abi.e_invalidarg
+    end
+    i += 1
+  end
+  _ = ca.unk_release(unk_ptr)
+  if ok_count == dw_count
+    return abi.s_ok
+  end
+  if ok_count == 0
+    return abi.e_nointerface
+  end
+  ca.co_s_notallinterfaces
+end
+
+# ============================================================================
+# OLE Lifecycle, Clipboard & DragDrop
+# ============================================================================
+
+const max_dragdrop: Usize = 32
+
+@[repr(C)]
+struct DragDropSlot
+  in_use: Bool
+  hwnd: Usize
+  target: Ptr[Void]?
+end
+
+g_ole_lock: U32 = 0
+g_clip_data_obj: Ptr[Void]? = nil
+g_dragdrop: StaticArray[DragDropSlot, 32] = StaticArray[DragDropSlot, 32].zero()
+
+@[nogc]
+def ole_initialize(reserved: Ptr[Void]?) -> I32
+  if reserved != nil
+    return abi.e_invalidarg
+  end
+  hr = co_initialize_ex(nil, coinit_apartmentthreaded)
+  abi.spin_lock(&g_ole_lock)
+  g_ole_init_count += 1
+  abi.spin_unlock(&g_ole_lock)
+  hr
+end
+
+@[nogc]
+def ole_uninitialize() -> Void
+  abi.spin_lock(&g_ole_lock)
+  if g_ole_init_count > 0
+    g_ole_init_count -= 1
+  end
+  abi.spin_unlock(&g_ole_lock)
+  co_uninitialize()
+end
+
+@[nogc]
+def ole_set_clipboard(p_data_obj: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_ole_lock)
+  old = g_clip_data_obj
+  _ = ca.unk_add_ref(p_data_obj)
+  g_clip_data_obj = p_data_obj
+  abi.spin_unlock(&g_ole_lock)
+  _ = ca.unk_release(old)
+  abi.s_ok
+end
+
+@[nogc]
+def ole_get_clipboard(pp_data_obj: Ptr[Ptr[Void]?]?) -> I32
+  if pp_data_obj == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_ole_lock)
+  cur = g_clip_data_obj
+  _ = ca.unk_add_ref(cur)
+  abi.spin_unlock(&g_ole_lock)
+  bitcast[Ptr[Ptr[Void]?]](pp_data_obj).* = cur
+  abi.s_ok
+end
+
+@[nogc]
+def ole_flush_clipboard() -> I32
+  ole_set_clipboard(nil)
+end
+
+@[nogc]
+def ole_is_current_clipboard(p_data_obj: Ptr[Void]?) -> I32
+  if p_data_obj == nil
+    return abi.s_false
+  end
+  abi.spin_lock(&g_ole_lock)
+  eq = bitcast[Usize](g_clip_data_obj) == bitcast[Usize](p_data_obj)
+  abi.spin_unlock(&g_ole_lock)
+  if eq
+    return abi.s_ok
+  end
+  abi.s_false
+end
+
+@[nogc]
+def register_drag_drop(hwnd: Usize, p_drop_target: Ptr[Void]?) -> I32
+  if hwnd == 0
+    return ca.dragdrop_e_notregistered
+  end
+  if p_drop_target == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_ole_lock)
+  i: Usize = 0
+  while i < max_dragdrop
+    if g_dragdrop[i].in_use and g_dragdrop[i].hwnd == hwnd
+      abi.spin_unlock(&g_ole_lock)
+      return ca.dragdrop_e_alreadyregistered
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_dragdrop
+    if !g_dragdrop[i].in_use
+      g_dragdrop[i].in_use = true
+      g_dragdrop[i].hwnd = hwnd
+      g_dragdrop[i].target = p_drop_target
+      _ = ca.unk_add_ref(p_drop_target)
+      abi.spin_unlock(&g_ole_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ole_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def revoke_drag_drop(hwnd: Usize) -> I32
+  abi.spin_lock(&g_ole_lock)
+  old: Ptr[Void]? = nil
+  found = false
+  i: Usize = 0
+  while i < max_dragdrop
+    if g_dragdrop[i].in_use and g_dragdrop[i].hwnd == hwnd
+      old = g_dragdrop[i].target
+      g_dragdrop[i] = DragDropSlot.zero()
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ole_lock)
+  if !found
+    return ca.dragdrop_e_notregistered
+  end
+  _ = ca.unk_release(old)
+  abi.s_ok
+end
+
+@[nogc]
+def do_drag_drop(p_data_obj: Ptr[Void]?, p_drop_source: Ptr[Void]?, _ok_eff: U32, pdw_effect: Ptr[U32]?) -> I32
+  if p_data_obj == nil or p_drop_source == nil
+    return abi.e_invalidarg
+  end
+  if pdw_effect != nil
+    bitcast[Ptr[U32]](pdw_effect).* = 0
+  end
+  ca.dragdrop_s_cancel
+end
+
+# ============================================================================
+# WinRT Runtime & HSTRING
+# ============================================================================
+
+@[repr(C)]
+struct HStringHeader
+  flags: U32
+  length: U32
+  padding1: U32
+  padding2: U32
+  data: Ptr[U16]?
+end
+
+const hstring_magic: U32 = 0x48535452 # 'HSTR'
+const hstring_flag_reference: U32 = 0x00000001
+
+@[repr(C)]
+struct HStringImpl
+  magic: U32
+  flags: U32
+  length: U32
+  ref_count: U32
+  data: Ptr[U16]
+end
+
+g_hstr_empty_w: StaticArray[U16, 1] = StaticArray[U16, 1].zero()
+
+@[nogc]
+def ro_initialize(init_type: U32) -> I32
+  abi.spin_lock(&g_com_lock)
+  g_ro_init_count += 1
+  abi.spin_unlock(&g_com_lock)
+  if init_type == 0
+    return co_initialize_ex(nil, coinit_apartmentthreaded)
+  end
+  co_initialize_ex(nil, coinit_multithreaded)
+end
+
+@[nogc]
+def ro_uninitialize() -> Void
+  abi.spin_lock(&g_com_lock)
+  if g_ro_init_count > 0
+    g_ro_init_count -= 1
+  end
+  abi.spin_unlock(&g_com_lock)
+  co_uninitialize()
+end
+
+@[nogc]
+def windows_create_string(source: Ptr[U16]?, length: U32, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  if length == 0
+    return abi.s_ok
+  end
+  if source == nil
+    return abi.e_pointer
+  end
+  total = sizeof[HStringImpl]() + (length.to_usize + 1) * 2
+  mem = ca.heap_alloc(total)
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  hdr = bitcast[Ptr[HStringImpl]](mem)
+  buf = bitcast[Ptr[U16]](bitcast[Usize](mem) + sizeof[HStringImpl]())
+  ca.copy_u16(buf, bitcast[Ptr[U16]](source), length.to_usize)
+  buf[length.to_usize] = 0
+  hdr.magic = hstring_magic
+  hdr.flags = 0
+  hdr.length = length
+  hdr.ref_count = 1
+  hdr.data = buf
+  out.* = bitcast[Ptr[Void]?](hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_create_string_reference(source: Ptr[U16]?, length: U32, header: Ptr[HStringHeader]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil or header == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  hdr = bitcast[Ptr[HStringHeader]](header)
+  if length == 0
+    hdr.* = HStringHeader.zero()
+    return abi.s_ok
+  end
+  if source == nil
+    return abi.e_pointer
+  end
+  src = bitcast[Ptr[U16]](source)
+  if src[length.to_usize] != 0
+    return abi.e_invalidarg
+  end
+  hdr.flags = hstring_flag_reference
+  hdr.length = length
+  hdr.padding1 = hstring_magic
+  hdr.padding2 = 1
+  hdr.data = source
+  out.* = bitcast[Ptr[Void]?](hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_delete_string(hstr: Ptr[Void]?) -> I32
+  if hstr == nil
+    return abi.s_ok
+  end
+  ref_hdr = bitcast[Ptr[HStringHeader]](hstr)
+  if ref_hdr.flags == hstring_flag_reference and ref_hdr.padding1 == hstring_magic
+    return abi.s_ok
+  end
+  impl = bitcast[Ptr[HStringImpl]](hstr)
+  if impl.magic != hstring_magic
+    return abi.s_ok
+  end
+  abi.spin_lock(&g_com_lock)
+  if impl.ref_count > 1
+    impl.ref_count -= 1
+    abi.spin_unlock(&g_com_lock)
+    return abi.s_ok
+  end
+  abi.spin_unlock(&g_com_lock)
+  ca.heap_free(hstr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_get_string_raw_buffer(hstr: Ptr[Void]?, length_out: Ptr[U32]?) -> Ptr[U16]
+  if hstr == nil
+    if length_out != nil
+      bitcast[Ptr[U32]](length_out).* = 0
+    end
+    return &g_hstr_empty_w[0]
+  end
+  ref_hdr = bitcast[Ptr[HStringHeader]](hstr)
+  if ref_hdr.flags == hstring_flag_reference and ref_hdr.padding1 == hstring_magic
+    if length_out != nil
+      bitcast[Ptr[U32]](length_out).* = ref_hdr.length
+    end
+    if ref_hdr.data != nil
+      return bitcast[Ptr[U16]](ref_hdr.data)
+    end
+    return &g_hstr_empty_w[0]
+  end
+  impl = bitcast[Ptr[HStringImpl]](hstr)
+  if impl.magic != hstring_magic
+    if length_out != nil
+      bitcast[Ptr[U32]](length_out).* = 0
+    end
+    return &g_hstr_empty_w[0]
+  end
+  if length_out != nil
+    bitcast[Ptr[U32]](length_out).* = impl.length
+  end
+  impl.data
+end
+
+@[nogc]
+def windows_get_string_len(hstr: Ptr[Void]?) -> U32
+  l: U32 = 0
+  _ = windows_get_string_raw_buffer(hstr, &l)
+  l
+end
+
+@[nogc]
+def windows_is_string_empty(hstr: Ptr[Void]?) -> I32
+  if windows_get_string_len(hstr) == 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def windows_duplicate_string(hstr: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  if hstr == nil
+    return abi.s_ok
+  end
+  ref_hdr = bitcast[Ptr[HStringHeader]](hstr)
+  if ref_hdr.flags == hstring_flag_reference and ref_hdr.padding1 == hstring_magic
+    return windows_create_string(ref_hdr.data, ref_hdr.length, out)
+  end
+  impl = bitcast[Ptr[HStringImpl]](hstr)
+  if impl.magic != hstring_magic
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_com_lock)
+  impl.ref_count += 1
+  abi.spin_unlock(&g_com_lock)
+  out.* = hstr
+  abi.s_ok
+end
+
+@[nogc]
+def windows_compare_string_ordinal(s1: Ptr[Void]?, s2: Ptr[Void]?, result: Ptr[I32]?) -> I32
+  if result == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[I32]](result)
+  l1: U32 = 0
+  l2: U32 = 0
+  p1 = windows_get_string_raw_buffer(s1, &l1)
+  p2 = windows_get_string_raw_buffer(s2, &l2)
+  min_l = l1
+  if l2 < min_l
+    min_l = l2
+  end
+  i: Usize = 0
+  while i < min_l.to_usize
+    if p1[i] != p2[i]
+      if p1[i] < p2[i]
+        out.* = -1
+      else
+        out.* = 1
+      end
+      return abi.s_ok
+    end
+    i += 1
+  end
+  if l1 < l2
+    out.* = -1
+  elsif l1 > l2
+    out.* = 1
+  else
+    out.* = 0
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def windows_concat_string(s1: Ptr[Void]?, s2: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  l1: U32 = 0
+  l2: U32 = 0
+  p1 = windows_get_string_raw_buffer(s1, &l1)
+  p2 = windows_get_string_raw_buffer(s2, &l2)
+  total_len = l1 + l2
+  if total_len == 0
+    return abi.s_ok
+  end
+  total_bytes = sizeof[HStringImpl]() + (total_len.to_usize + 1) * 2
+  mem = ca.heap_alloc(total_bytes)
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  hdr = bitcast[Ptr[HStringImpl]](mem)
+  buf = bitcast[Ptr[U16]](bitcast[Usize](mem) + sizeof[HStringImpl]())
+  if l1 > 0
+    ca.copy_u16(buf, p1, l1.to_usize)
+  end
+  if l2 > 0
+    ca.copy_u16(&buf[l1.to_usize], p2, l2.to_usize)
+  end
+  buf[total_len.to_usize] = 0
+  hdr.magic = hstring_magic
+  hdr.flags = 0
+  hdr.length = total_len
+  hdr.ref_count = 1
+  hdr.data = buf
+  out.* = bitcast[Ptr[Void]?](hdr)
+  abi.s_ok
+end
+
+# ============================================================================
+# RPC Runtime (UUID Strings, Binding Strings, Server Interfaces)
+# ============================================================================
+
+@[nogc]
+def uuid_to_string_a(uuid: Ptr[Guid]?, out_str: Ptr[Ptr[U8]?]?) -> I32
+  if out_str == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Ptr[U8]?]](out_str)
+  out.* = nil
+  g = ca.guid_null
+  if uuid != nil
+    g = bitcast[Ptr[Guid]](uuid).*
+  end
+  mem = ca.heap_alloc(37)
+  if mem == nil
+    return ca.rpc_s_out_of_memory
+  end
+  p = bitcast[Ptr[U8]](mem)
+  tmp: StaticArray[U8, 38] = StaticArray[U8, 38].zero()
+  n = ca.format_guid_ascii(&g, &tmp[0], false, false)
+  ca.copy_bytes(p, &tmp[0], n)
+  p[n] = 0
+  out.* = mem
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def uuid_to_string_w(uuid: Ptr[Guid]?, out_str: Ptr[Ptr[U16]?]?) -> I32
+  if out_str == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](out_str)
+  out.* = nil
+  g = ca.guid_null
+  if uuid != nil
+    g = bitcast[Ptr[Guid]](uuid).*
+  end
+  mem = ca.heap_alloc(37 * 2)
+  if mem == nil
+    return ca.rpc_s_out_of_memory
+  end
+  wptr = bitcast[Ptr[U16]](mem)
+  tmp: StaticArray[U8, 38] = StaticArray[U8, 38].zero()
+  n = ca.format_guid_ascii(&g, &tmp[0], false, false)
+  i: Usize = 0
+  while i < n
+    wptr[i] = tmp[i].to_u16
+    i += 1
+  end
+  wptr[n] = 0
+  out.* = bitcast[Ptr[U16]?](wptr)
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def uuid_from_string_a(str: Ptr[U8]?, uuid: Ptr[Guid]?) -> I32
+  if uuid == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Guid]](uuid)
+  if str == nil
+    out.* = ca.guid_null
+    return ca.rpc_s_ok
+  end
+  n = ca.len_a(str)
+  if n == 0
+    out.* = ca.guid_null
+    return ca.rpc_s_ok
+  end
+  if ca.parse_guid_slice_a(bitcast[Ptr[U8]](str), n, false, out)
+    return ca.rpc_s_ok
+  end
+  ca.rpc_s_invalid_string_uuid
+end
+
+@[nogc]
+def uuid_from_string_w(str: Ptr[U16]?, uuid: Ptr[Guid]?) -> I32
+  if uuid == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Guid]](uuid)
+  if str == nil
+    out.* = ca.guid_null
+    return ca.rpc_s_ok
+  end
+  n = ca.len_w(str)
+  if n == 0
+    out.* = ca.guid_null
+    return ca.rpc_s_ok
+  end
+  if ca.parse_guid_slice_w(bitcast[Ptr[U16]](str), n, false, out)
+    return ca.rpc_s_ok
+  end
+  ca.rpc_s_invalid_string_uuid
+end
+
+@[nogc]
+def rpc_string_free_a(pstr: Ptr[Ptr[U8]?]?) -> I32
+  if pstr == nil
+    return ca.rpc_s_invalid_arg
+  end
+  slot = bitcast[Ptr[Ptr[U8]?]](pstr)
+  if slot.* != nil
+    ca.heap_free(bitcast[Ptr[Void]?](slot.*))
+    slot.* = nil
+  end
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_string_free_w(pstr: Ptr[Ptr[U16]?]?) -> I32
+  if pstr == nil
+    return ca.rpc_s_invalid_arg
+  end
+  slot = bitcast[Ptr[Ptr[U16]?]](pstr)
+  if slot.* != nil
+    ca.heap_free(bitcast[Ptr[Void]?](slot.*))
+    slot.* = nil
+  end
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def alloc_rpc_str_a(s: Ptr[U8], slen: Usize) -> Ptr[U8]?
+  mem = ca.heap_alloc(slen + 1)
+  if mem == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](mem)
+  if slen > 0
+    ca.copy_bytes(p, s, slen)
+  end
+  p[slen] = 0
+  mem
+end
+
+@[nogc]
+def alloc_rpc_str_w_from_ascii(s: Ptr[U8], slen: Usize) -> Ptr[U16]?
+  mem = ca.heap_alloc((slen + 1) * 2)
+  if mem == nil
+    return nil
+  end
+  w = bitcast[Ptr[U16]](mem)
+  i: Usize = 0
+  while i < slen
+    w[i] = s[i].to_u16
+    i += 1
+  end
+  w[slen] = 0
+  bitcast[Ptr[U16]?](w)
+end
+
+@[nogc]
+def rpc_append_bytes(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], src: Ptr[U8], slen: Usize) -> Bool
+  if pos.* + slen >= cap
+    return false
+  end
+  if slen > 0
+    ca.copy_bytes(&buf[pos.*], src, slen)
+  end
+  pos.* += slen
+  true
+end
+
+@[nogc]
+def rpc_append_char(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], ch: U8) -> Bool
+  if pos.* + 1 >= cap
+    return false
+  end
+  buf[pos.*] = ch
+  pos.* += 1
+  true
+end
+
+@[nogc]
+def rpc_string_binding_compose_a(obj_uuid: Ptr[U8]?, protseq: Ptr[U8]?, net_addr: Ptr[U8]?, endpoint: Ptr[U8]?, options: Ptr[U8]?, out_binding: Ptr[Ptr[U8]?]?) -> I32
+  if out_binding == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Ptr[U8]?]](out_binding)
+  out.* = nil
+  buf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  idx: Usize = 0
+
+  if obj_uuid != nil
+    n = ca.len_a(obj_uuid)
+    if n > 0
+      if !rpc_append_bytes(&buf[0], 512, &idx, bitcast[Ptr[U8]](obj_uuid), n) or !rpc_append_char(&buf[0], 512, &idx, '@')
+        return ca.rpc_s_out_of_memory
+      end
+    end
+  end
+  if protseq != nil
+    n = ca.len_a(protseq)
+    if n > 0
+      if !rpc_append_bytes(&buf[0], 512, &idx, bitcast[Ptr[U8]](protseq), n) or !rpc_append_char(&buf[0], 512, &idx, ':')
+        return ca.rpc_s_out_of_memory
+      end
+    end
+  end
+  if net_addr != nil
+    n = ca.len_a(net_addr)
+    if n > 0
+      if !rpc_append_bytes(&buf[0], 512, &idx, bitcast[Ptr[U8]](net_addr), n)
+        return ca.rpc_s_out_of_memory
+      end
+    end
+  end
+  ep_len = ca.len_a(endpoint)
+  opt_len = ca.len_a(options)
+  if ep_len > 0 or opt_len > 0
+    if !rpc_append_char(&buf[0], 512, &idx, '[')
+      return ca.rpc_s_out_of_memory
+    end
+    if ep_len > 0
+      if !rpc_append_bytes(&buf[0], 512, &idx, bitcast[Ptr[U8]](endpoint), ep_len)
+        return ca.rpc_s_out_of_memory
+      end
+    end
+    if opt_len > 0
+      if ep_len > 0
+        if !rpc_append_char(&buf[0], 512, &idx, ',')
+          return ca.rpc_s_out_of_memory
+        end
+      end
+      if !rpc_append_bytes(&buf[0], 512, &idx, bitcast[Ptr[U8]](options), opt_len)
+        return ca.rpc_s_out_of_memory
+      end
+    end
+    if !rpc_append_char(&buf[0], 512, &idx, ']')
+      return ca.rpc_s_out_of_memory
+    end
+  end
+  mem = alloc_rpc_str_a(&buf[0], idx)
+  if mem == nil
+    return ca.rpc_s_out_of_memory
+  end
+  out.* = mem
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_string_binding_compose_w(obj_uuid: Ptr[U16]?, protseq: Ptr[U16]?, net_addr: Ptr[U16]?, endpoint: Ptr[U16]?, options: Ptr[U16]?, out_binding: Ptr[Ptr[U16]?]?) -> I32
+  if out_binding == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](out_binding)
+  out.* = nil
+  a_uuid: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  a_prot: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  a_addr: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  a_ep: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  a_opt: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+
+  p_uuid: Ptr[U8]? = nil
+  p_prot: Ptr[U8]? = nil
+  p_addr: Ptr[U8]? = nil
+  p_ep: Ptr[U8]? = nil
+  p_opt: Ptr[U8]? = nil
+  if obj_uuid != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](obj_uuid), ca.len_w(obj_uuid), &a_uuid[0], 64)
+    p_uuid = bitcast[Ptr[U8]?](&a_uuid[0])
+  end
+  if protseq != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](protseq), ca.len_w(protseq), &a_prot[0], 64)
+    p_prot = bitcast[Ptr[U8]?](&a_prot[0])
+  end
+  if net_addr != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](net_addr), ca.len_w(net_addr), &a_addr[0], 128)
+    p_addr = bitcast[Ptr[U8]?](&a_addr[0])
+  end
+  if endpoint != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](endpoint), ca.len_w(endpoint), &a_ep[0], 128)
+    p_ep = bitcast[Ptr[U8]?](&a_ep[0])
+  end
+  if options != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](options), ca.len_w(options), &a_opt[0], 128)
+    p_opt = bitcast[Ptr[U8]?](&a_opt[0])
+  end
+
+  tmp_a: Ptr[U8]? = nil
+  st = rpc_string_binding_compose_a(p_uuid, p_prot, p_addr, p_ep, p_opt, &tmp_a)
+  if st != ca.rpc_s_ok
+    return st
+  end
+  n = ca.len_a(tmp_a)
+  wres = alloc_rpc_str_w_from_ascii(bitcast[Ptr[U8]](tmp_a), n)
+  _ = rpc_string_free_a(&tmp_a)
+  if wres == nil
+    return ca.rpc_s_out_of_memory
+  end
+  out.* = wres
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def find_byte(s: Ptr[U8], slen: Usize, ch: U8) -> Isize
+  i: Usize = 0
+  while i < slen
+    if s[i] == ch
+      return i.to_isize
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def rpc_string_binding_parse_a(binding_str: Ptr[U8]?, obj_uuid: Ptr[Ptr[U8]?]?, protseq: Ptr[Ptr[U8]?]?, net_addr: Ptr[Ptr[U8]?]?, endpoint: Ptr[Ptr[U8]?]?, options: Ptr[Ptr[U8]?]?) -> I32
+  if binding_str == nil
+    return ca.rpc_s_invalid_string_binding
+  end
+  s = bitcast[Ptr[U8]](binding_str)
+  slen = ca.len_a(binding_str)
+  if slen == 0
+    return ca.rpc_s_invalid_string_binding
+  end
+
+  uuid_p = s
+  uuid_l: Usize = 0
+  prot_p = s
+  prot_l: Usize = 0
+  addr_p = s
+  addr_l: Usize = 0
+  ep_p = s
+  ep_l: Usize = 0
+  opt_p = s
+  opt_l: Usize = 0
+
+  at = find_byte(s, slen, '@')
+  if at >= 0
+    uuid_p = s
+    uuid_l = at.to_usize
+    s = &s[at.to_usize + 1]
+    slen -= at.to_usize + 1
+  end
+  colon = find_byte(s, slen, ':')
+  if colon < 0
+    return ca.rpc_s_invalid_string_binding
+  end
+  prot_p = s
+  prot_l = colon.to_usize
+  s = &s[colon.to_usize + 1]
+  slen -= colon.to_usize + 1
+
+  lb = find_byte(s, slen, '[')
+  if lb >= 0
+    addr_p = s
+    addr_l = lb.to_usize
+    rest = &s[lb.to_usize + 1]
+    rest_len = slen - lb.to_usize - 1
+    rb = find_byte(rest, rest_len, ']')
+    if rb < 0
+      return ca.rpc_s_invalid_string_binding
+    end
+    inner_len = rb.to_usize
+    comma = find_byte(rest, inner_len, ',')
+    if comma >= 0
+      ep_p = rest
+      ep_l = comma.to_usize
+      opt_p = &rest[comma.to_usize + 1]
+      opt_l = inner_len - comma.to_usize - 1
+    else
+      ep_p = rest
+      ep_l = inner_len
+    end
+  else
+    addr_p = s
+    addr_l = slen
+  end
+
+  if obj_uuid != nil
+    m = alloc_rpc_str_a(uuid_p, uuid_l)
+    if m == nil
+      return ca.rpc_s_out_of_memory
+    end
+    bitcast[Ptr[Ptr[U8]?]](obj_uuid).* = m
+  end
+  if protseq != nil
+    m = alloc_rpc_str_a(prot_p, prot_l)
+    if m == nil
+      return ca.rpc_s_out_of_memory
+    end
+    bitcast[Ptr[Ptr[U8]?]](protseq).* = m
+  end
+  if net_addr != nil
+    m = alloc_rpc_str_a(addr_p, addr_l)
+    if m == nil
+      return ca.rpc_s_out_of_memory
+    end
+    bitcast[Ptr[Ptr[U8]?]](net_addr).* = m
+  end
+  if endpoint != nil
+    m = alloc_rpc_str_a(ep_p, ep_l)
+    if m == nil
+      return ca.rpc_s_out_of_memory
+    end
+    bitcast[Ptr[Ptr[U8]?]](endpoint).* = m
+  end
+  if options != nil
+    m = alloc_rpc_str_a(opt_p, opt_l)
+    if m == nil
+      return ca.rpc_s_out_of_memory
+    end
+    bitcast[Ptr[Ptr[U8]?]](options).* = m
+  end
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_string_binding_parse_w(binding_str: Ptr[U16]?, obj_uuid: Ptr[Ptr[U16]?]?, protseq: Ptr[Ptr[U16]?]?, net_addr: Ptr[Ptr[U16]?]?, endpoint: Ptr[Ptr[U16]?]?, options: Ptr[Ptr[U16]?]?) -> I32
+  if binding_str == nil
+    return ca.rpc_s_invalid_string_binding
+  end
+  abuf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](binding_str), ca.len_w(binding_str), &abuf[0], 512)
+  u_a: Ptr[U8]? = nil
+  p_a: Ptr[U8]? = nil
+  a_a: Ptr[U8]? = nil
+  e_a: Ptr[U8]? = nil
+  o_a: Ptr[U8]? = nil
+  st = rpc_string_binding_parse_a(bitcast[Ptr[U8]?](&abuf[0]), &u_a, &p_a, &a_a, &e_a, &o_a)
+  if st != ca.rpc_s_ok
+    return st
+  end
+  res_hr = ca.rpc_s_ok
+  if obj_uuid != nil
+    w = alloc_rpc_str_w_from_ascii(bitcast[Ptr[U8]](u_a), ca.len_a(u_a))
+    if w == nil
+      res_hr = ca.rpc_s_out_of_memory
+    else
+      bitcast[Ptr[Ptr[U16]?]](obj_uuid).* = w
+    end
+  end
+  if res_hr == ca.rpc_s_ok and protseq != nil
+    w = alloc_rpc_str_w_from_ascii(bitcast[Ptr[U8]](p_a), ca.len_a(p_a))
+    if w == nil
+      res_hr = ca.rpc_s_out_of_memory
+    else
+      bitcast[Ptr[Ptr[U16]?]](protseq).* = w
+    end
+  end
+  if res_hr == ca.rpc_s_ok and net_addr != nil
+    w = alloc_rpc_str_w_from_ascii(bitcast[Ptr[U8]](a_a), ca.len_a(a_a))
+    if w == nil
+      res_hr = ca.rpc_s_out_of_memory
+    else
+      bitcast[Ptr[Ptr[U16]?]](net_addr).* = w
+    end
+  end
+  if res_hr == ca.rpc_s_ok and endpoint != nil
+    w = alloc_rpc_str_w_from_ascii(bitcast[Ptr[U8]](e_a), ca.len_a(e_a))
+    if w == nil
+      res_hr = ca.rpc_s_out_of_memory
+    else
+      bitcast[Ptr[Ptr[U16]?]](endpoint).* = w
+    end
+  end
+  if res_hr == ca.rpc_s_ok and options != nil
+    w = alloc_rpc_str_w_from_ascii(bitcast[Ptr[U8]](o_a), ca.len_a(o_a))
+    if w == nil
+      res_hr = ca.rpc_s_out_of_memory
+    else
+      bitcast[Ptr[Ptr[U16]?]](options).* = w
+    end
+  end
+  _ = rpc_string_free_a(&u_a)
+  _ = rpc_string_free_a(&p_a)
+  _ = rpc_string_free_a(&a_a)
+  _ = rpc_string_free_a(&e_a)
+  _ = rpc_string_free_a(&o_a)
+  res_hr
+end
+
+const rpc_binding_magic: U32 = 0x52504342 # 'RPCB'
+
+@[repr(C)]
+struct RpcBindingImpl
+  magic: U32
+  obj_uuid: Guid
+  authn_level: U32
+  authn_svc: U32
+  protseq: StaticArray[U8, 32]
+  net_addr: StaticArray[U8, 64]
+  endpoint: StaticArray[U8, 64]
+  server_princ: StaticArray[U8, 64]
+end
+
+@[nogc]
+def rpc_binding_from_string_binding_a(str: Ptr[U8]?, out_binding: Ptr[Ptr[Void]?]?) -> I32
+  if out_binding == nil
+    return ca.rpc_s_invalid_arg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_binding)
+  out.* = nil
+  u_a: Ptr[U8]? = nil
+  p_a: Ptr[U8]? = nil
+  a_a: Ptr[U8]? = nil
+  e_a: Ptr[U8]? = nil
+  o_a: Ptr[U8]? = nil
+  st = rpc_string_binding_parse_a(str, &u_a, &p_a, &a_a, &e_a, &o_a)
+  if st != ca.rpc_s_ok
+    return st
+  end
+  mem = ca.heap_alloc(sizeof[RpcBindingImpl]())
+  if mem == nil
+    _ = rpc_string_free_a(&u_a)
+    _ = rpc_string_free_a(&p_a)
+    _ = rpc_string_free_a(&a_a)
+    _ = rpc_string_free_a(&e_a)
+    _ = rpc_string_free_a(&o_a)
+    return ca.rpc_s_out_of_memory
+  end
+  b = bitcast[Ptr[RpcBindingImpl]](mem)
+  b.* = RpcBindingImpl.zero()
+  b.magic = rpc_binding_magic
+  b.obj_uuid = ca.guid_null
+  if u_a != nil
+    _ = uuid_from_string_a(u_a, &b.obj_uuid)
+  end
+  ca.copy_ascii_buf(&b.protseq[0], 32, p_a)
+  ca.copy_ascii_buf(&b.net_addr[0], 64, a_a)
+  ca.copy_ascii_buf(&b.endpoint[0], 64, e_a)
+  _ = rpc_string_free_a(&u_a)
+  _ = rpc_string_free_a(&p_a)
+  _ = rpc_string_free_a(&a_a)
+  _ = rpc_string_free_a(&e_a)
+  _ = rpc_string_free_a(&o_a)
+  out.* = bitcast[Ptr[Void]?](b)
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_binding_from_string_binding_w(str: Ptr[U16]?, out_binding: Ptr[Ptr[Void]?]?) -> I32
+  if str == nil
+    return ca.rpc_s_invalid_string_binding
+  end
+  abuf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](str), ca.len_w(str), &abuf[0], 512)
+  rpc_binding_from_string_binding_a(bitcast[Ptr[U8]?](&abuf[0]), out_binding)
+end
+
+@[nogc]
+def rpc_binding_free(binding: Ptr[Ptr[Void]?]?) -> I32
+  if binding == nil
+    return ca.rpc_s_invalid_binding
+  end
+  slot = bitcast[Ptr[Ptr[Void]?]](binding)
+  if slot.* == nil
+    return ca.rpc_s_ok
+  end
+  b = bitcast[Ptr[RpcBindingImpl]](slot.*)
+  if b.magic != rpc_binding_magic
+    return ca.rpc_s_invalid_binding
+  end
+  ca.heap_free(slot.*)
+  slot.* = nil
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_binding_set_auth_info_a(binding: Ptr[Void]?, princ: Ptr[U8]?, level: U32, svc: U32, _id: Ptr[Void]?, _authz: U32) -> I32
+  if binding == nil
+    return ca.rpc_s_invalid_binding
+  end
+  b = bitcast[Ptr[RpcBindingImpl]](binding)
+  if b.magic != rpc_binding_magic
+    return ca.rpc_s_invalid_binding
+  end
+  b.authn_level = level
+  b.authn_svc = svc
+  ca.copy_ascii_buf(&b.server_princ[0], 64, princ)
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_binding_set_auth_info_w(binding: Ptr[Void]?, princ: Ptr[U16]?, level: U32, svc: U32, auth_id: Ptr[Void]?, authz: U32) -> I32
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  p_a: Ptr[U8]? = nil
+  if princ != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](princ), ca.len_w(princ), &abuf[0], 64)
+    p_a = bitcast[Ptr[U8]?](&abuf[0])
+  end
+  rpc_binding_set_auth_info_a(binding, p_a, level, svc, auth_id, authz)
+end
+
+@[nogc]
+def rpc_binding_to_string_binding_a(binding: Ptr[Void]?, out_str: Ptr[Ptr[U8]?]?) -> I32
+  if binding == nil
+    return ca.rpc_s_invalid_binding
+  end
+  b = bitcast[Ptr[RpcBindingImpl]](binding)
+  if b.magic != rpc_binding_magic
+    return ca.rpc_s_invalid_binding
+  end
+  u_str: Ptr[U8]? = nil
+  if !ca.guid_is_nil(b.obj_uuid)
+    _ = uuid_to_string_a(&b.obj_uuid, &u_str)
+  end
+  st = rpc_string_binding_compose_a(u_str, bitcast[Ptr[U8]?](&b.protseq[0]), bitcast[Ptr[U8]?](&b.net_addr[0]), bitcast[Ptr[U8]?](&b.endpoint[0]), nil, out_str)
+  _ = rpc_string_free_a(&u_str)
+  st
+end
+
+const max_rpc_ifs: Usize = 32
+const max_rpc_eps: Usize = 16
+
+@[repr(C)]
+struct RpcIfSlot
+  in_use: Bool
+  if_spec: Ptr[Void]?
+  flags: U32
+end
+
+@[repr(C)]
+struct RpcEpSlot
+  in_use: Bool
+  protseq: StaticArray[U8, 32]
+  endpoint: StaticArray[U8, 64]
+end
+
+g_rpc_lock: U32 = 0
+g_rpc_ifs: StaticArray[RpcIfSlot, 32] = StaticArray[RpcIfSlot, 32].zero()
+g_rpc_eps: StaticArray[RpcEpSlot, 16] = StaticArray[RpcEpSlot, 16].zero()
+g_rpc_listening: Bool = false
+
+@[nogc]
+def rpc_server_register_if(if_spec: Ptr[Void]?, _mgr_uuid: Ptr[Guid]?, _mgr_epv: Ptr[Void]?, flags: U32) -> I32
+  if if_spec == nil
+    return ca.rpc_s_invalid_arg
+  end
+  spec_addr = bitcast[Usize](if_spec)
+  abi.spin_lock(&g_rpc_lock)
+  i: Usize = 0
+  while i < max_rpc_ifs
+    if g_rpc_ifs[i].in_use and bitcast[Usize](g_rpc_ifs[i].if_spec) == spec_addr
+      abi.spin_unlock(&g_rpc_lock)
+      return ca.rpc_s_type_already_registered
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_rpc_ifs
+    if !g_rpc_ifs[i].in_use
+      g_rpc_ifs[i].in_use = true
+      g_rpc_ifs[i].if_spec = if_spec
+      g_rpc_ifs[i].flags = flags
+      abi.spin_unlock(&g_rpc_lock)
+      return ca.rpc_s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rpc_lock)
+  ca.rpc_s_out_of_resources
+end
+
+@[nogc]
+def rpc_server_unregister_if(if_spec: Ptr[Void]?, _mgr_uuid: Ptr[Guid]?, _wait: U32) -> I32
+  abi.spin_lock(&g_rpc_lock)
+  if if_spec == nil
+    i: Usize = 0
+    while i < max_rpc_ifs
+      g_rpc_ifs[i] = RpcIfSlot.zero()
+      i += 1
+    end
+    abi.spin_unlock(&g_rpc_lock)
+    return ca.rpc_s_ok
+  end
+  spec_addr = bitcast[Usize](if_spec)
+  i: Usize = 0
+  while i < max_rpc_ifs
+    if g_rpc_ifs[i].in_use and bitcast[Usize](g_rpc_ifs[i].if_spec) == spec_addr
+      g_rpc_ifs[i] = RpcIfSlot.zero()
+      abi.spin_unlock(&g_rpc_lock)
+      return ca.rpc_s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rpc_lock)
+  ca.rpc_s_unknown_if
+end
+
+@[nogc]
+def rpc_server_use_protseq_ep_a(protseq: Ptr[U8]?, _max_calls: U32, endpoint: Ptr[U8]?, _sec: Ptr[Void]?) -> I32
+  if protseq == nil or ca.len_a(protseq) == 0
+    return ca.rpc_s_invalid_rpc_protseq
+  end
+  abi.spin_lock(&g_rpc_lock)
+  i: Usize = 0
+  while i < max_rpc_eps
+    if !g_rpc_eps[i].in_use
+      g_rpc_eps[i].in_use = true
+      ca.copy_ascii_buf(&g_rpc_eps[i].protseq[0], 32, protseq)
+      ca.copy_ascii_buf(&g_rpc_eps[i].endpoint[0], 64, endpoint)
+      abi.spin_unlock(&g_rpc_lock)
+      return ca.rpc_s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rpc_lock)
+  ca.rpc_s_out_of_resources
+end
+
+@[nogc]
+def rpc_server_use_protseq_ep_w(protseq: Ptr[U16]?, max_calls: U32, endpoint: Ptr[U16]?, sec_desc: Ptr[Void]?) -> I32
+  if protseq == nil
+    return ca.rpc_s_invalid_rpc_protseq
+  end
+  a_ps: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  a_ep: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](protseq), ca.len_w(protseq), &a_ps[0], 32)
+  p_ep: Ptr[U8]? = nil
+  if endpoint != nil
+    _ = ca.utf16_to_ascii(bitcast[Ptr[U16]](endpoint), ca.len_w(endpoint), &a_ep[0], 64)
+    p_ep = bitcast[Ptr[U8]?](&a_ep[0])
+  end
+  rpc_server_use_protseq_ep_a(bitcast[Ptr[U8]?](&a_ps[0]), max_calls, p_ep, sec_desc)
+end
+
+@[nogc]
+def rpc_server_listen(_min: U32, _max: U32, _dont_wait: U32) -> I32
+  abi.spin_lock(&g_rpc_lock)
+  if g_rpc_listening
+    abi.spin_unlock(&g_rpc_lock)
+    return ca.rpc_s_already_listening
+  end
+  g_rpc_listening = true
+  abi.spin_unlock(&g_rpc_lock)
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_mgmt_stop_server_listening(_binding: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_rpc_lock)
+  g_rpc_listening = false
+  abi.spin_unlock(&g_rpc_lock)
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_mgmt_wait_server_listen() -> I32
+  abi.spin_lock(&g_rpc_lock)
+  if !g_rpc_listening
+    abi.spin_unlock(&g_rpc_lock)
+    return ca.rpc_s_not_listening
+  end
+  g_rpc_listening = false
+  abi.spin_unlock(&g_rpc_lock)
+  ca.rpc_s_ok
+end
+
+@[nogc]
+def rpc_mgmt_is_server_listening(_binding: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_rpc_lock)
+  l = g_rpc_listening
+  abi.spin_unlock(&g_rpc_lock)
+  if l
+    return ca.rpc_s_ok
+  end
+  ca.rpc_s_not_listening
+end
+
+@[nogc]
+def i_rpc_map_win32_status(status: I32) -> I32
+  if status == 0
+    return ca.rpc_s_ok
+  elsif status == bitcast[I32](0xC0000017.to_u32)
+    return ca.rpc_s_out_of_memory
+  elsif status == bitcast[I32](0xC000000D.to_u32)
+    return ca.rpc_s_invalid_arg
+  elsif status == bitcast[I32](0xC0000022.to_u32)
+    return 5
+  end
+  status
+end
+
+# ============================================================================
+# ATL Runtime, ATL Thunk & MSAA Accessibility
+# ============================================================================
+
+@[repr(C)]
+struct Size
+  cx: I32
+  cy: I32
+end
+
+g_atl_lock: U32 = 0
+g_atl_ax_inited: Bool = false
+g_atl_per_user_reg: Bool = false
+
+@[nogc]
+def atl_ax_win_init() -> I32
+  abi.spin_lock(&g_atl_lock)
+  g_atl_ax_inited = true
+  abi.spin_unlock(&g_atl_lock)
+  1
+end
+
+@[nogc]
+def atl_hi_metric_to_pixel(lp_hi: Ptr[Size]?, lp_px: Ptr[Size]?) -> Void
+  if lp_hi == nil or lp_px == nil
+    return
+  end
+  src = bitcast[Ptr[Size]](lp_hi)
+  dst = bitcast[Ptr[Size]](lp_px)
+  dst.cx = (src.cx * 96 + 1270) / 2540
+  dst.cy = (src.cy * 96 + 1270) / 2540
+end
+
+@[nogc]
+def atl_pixel_to_hi_metric(lp_px: Ptr[Size]?, lp_hi: Ptr[Size]?) -> Void
+  if lp_px == nil or lp_hi == nil
+    return
+  end
+  src = bitcast[Ptr[Size]](lp_px)
+  dst = bitcast[Ptr[Size]](lp_hi)
+  dst.cx = (src.cx * 2540 + 48) / 96
+  dst.cy = (src.cy * 2540 + 48) / 96
+end
+
+@[nogc]
+def atl_com_ptr_assign(pp: Ptr[Ptr[Void]?]?, lp: Ptr[Void]?) -> Ptr[Void]?
+  if pp == nil
+    return nil
+  end
+  slot = bitcast[Ptr[Ptr[Void]?]](pp)
+  _ = ca.unk_add_ref(lp)
+  _ = ca.unk_release(slot.*)
+  slot.* = lp
+  lp
+end
+
+@[nogc]
+def atl_com_qi_ptr_assign(pp: Ptr[Ptr[Void]?]?, lp: Ptr[Void]?, riid: Ptr[Guid]?) -> Ptr[Void]?
+  if pp == nil
+    return nil
+  end
+  slot = bitcast[Ptr[Ptr[Void]?]](pp)
+  old = slot.*
+  slot.* = nil
+  if lp != nil
+    _ = ca.unk_query_interface(lp, riid, slot)
+  end
+  _ = ca.unk_release(old)
+  slot.*
+end
+
+@[nogc]
+def atl_set_per_user_registration(enable: I32) -> I32
+  abi.spin_lock(&g_atl_lock)
+  g_atl_per_user_reg = (enable != 0)
+  abi.spin_unlock(&g_atl_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def atl_get_per_user_registration(out_enable: Ptr[I32]?) -> I32
+  if out_enable == nil
+    return abi.e_pointer
+  end
+  abi.spin_lock(&g_atl_lock)
+  v = g_atl_per_user_reg
+  abi.spin_unlock(&g_atl_lock)
+  if v
+    bitcast[Ptr[I32]](out_enable).* = 1
+  else
+    bitcast[Ptr[I32]](out_enable).* = 0
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def atl_internal_query_interface(p_this: Ptr[Void]?, _entries: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if p_this == nil or riid == nil
+    return abi.e_invalidarg
+  end
+  if abi.guid_eql_val(bitcast[Ptr[Guid]](riid).*, ca.iid_iunknown)
+    out.* = p_this
+    _ = ca.unk_add_ref(p_this)
+    return abi.s_ok
+  end
+  abi.e_nointerface
+end
+
+@[nogc]
+def atl_advise(_cp: Ptr[Void]?, _unk: Ptr[Void]?, _iid: Ptr[Guid]?, pdw: Ptr[U32]?) -> I32
+  if pdw != nil
+    bitcast[Ptr[U32]](pdw).* = 1
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def atl_free_marshal_stream(pstm: Ptr[Void]?) -> I32
+  _ = ca.unk_release(pstm)
+  abi.s_ok
+end
+
+@[nogc]
+def atl_marshal_ptr_in_proc(p_unk: Ptr[Void]?, _riid: Ptr[Guid]?, ppstm: Ptr[Ptr[Void]?]?) -> I32
+  if ppstm == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppstm)
+  hr = cs.create_stream_on_hglobal(0, 1, out)
+  if hr != abi.s_ok
+    return hr
+  end
+  _ = ca.unk_add_ref(p_unk)
+  abi.s_ok
+end
+
+@[nogc]
+def atl_unmarshal_ptr(pstm: Ptr[Void]?, _riid: Ptr[Guid]?, pp_unk: Ptr[Ptr[Void]?]?) -> I32
+  if pp_unk != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_unk).* = nil
+  end
+  if pstm == nil
+    return abi.e_invalidarg
+  end
+  abi.e_nointerface
+end
+
+@[nogc]
+def atl_get_object_source_interface(_unk: Ptr[Void]?, plibid: Ptr[Guid]?, piid: Ptr[Guid]?, pdw_maj: Ptr[U16]?, pdw_min: Ptr[U16]?) -> I32
+  if plibid != nil
+    bitcast[Ptr[Guid]](plibid).* = ca.guid_null
+  end
+  if piid != nil
+    bitcast[Ptr[Guid]](piid).* = ca.guid_null
+  end
+  if pdw_maj != nil
+    bitcast[Ptr[U16]](pdw_maj).* = 0
+  end
+  if pdw_min != nil
+    bitcast[Ptr[U16]](pdw_min).* = 0
+  end
+  abi.e_nointerface
+end
+
+@[nogc]
+def atl_load_type_lib(pbstr_path: Ptr[Ptr[U16]?]?, pptlib: Ptr[Ptr[Void]?]?) -> I32
+  if pbstr_path != nil
+    bitcast[Ptr[Ptr[U16]?]](pbstr_path).* = nil
+  end
+  if pptlib != nil
+    bitcast[Ptr[Ptr[Void]?]](pptlib).* = nil
+  end
+  ca.type_e_cantloadlibrary
+end
+
+const atl_thunk_magic: U32 = 0x41544C54 # 'ATLT'
+
+@[repr(C)]
+struct AtlThunkData
+  magic: U32
+  proc: Ptr[Void]?
+  context: Usize
+end
+
+@[nogc]
+def atl_thunk_allocate_data() -> Ptr[AtlThunkData]?
+  mem = ca.heap_alloc(sizeof[AtlThunkData]())
+  if mem == nil
+    return nil
+  end
+  td = bitcast[Ptr[AtlThunkData]](mem)
+  td.* = AtlThunkData.zero()
+  td.magic = atl_thunk_magic
+  bitcast[Ptr[AtlThunkData]?](td)
+end
+
+@[nogc]
+def atl_thunk_init_data(thunk: Ptr[AtlThunkData]?, proc: Ptr[Void]?, first_ctx: Usize) -> Void
+  if thunk == nil
+    return
+  end
+  td = bitcast[Ptr[AtlThunkData]](thunk)
+  td.magic = atl_thunk_magic
+  td.proc = proc
+  td.context = first_ctx
+end
+
+@[nogc]
+def atl_thunk_data_to_code(thunk: Ptr[AtlThunkData]?) -> Ptr[Void]?
+  if thunk == nil
+    return nil
+  end
+  bitcast[Ptr[AtlThunkData]](thunk).proc
+end
+
+@[nogc]
+def atl_thunk_free_data(thunk: Ptr[AtlThunkData]?) -> Void
+  ca.heap_free(bitcast[Ptr[Void]?](thunk))
+end
+
+# MSAA Accessibility
+
+const accessible_magic: U32 = 0x4D534141 # 'MSAA'
+
+@[repr(C)]
+struct AccessibleImpl
+  hdr: cs.SimpleRefHeader
+  magic: U32
+  obj_id: I32
+  hwnd: Usize
+end
+
+@[nogc]
+def create_std_accessible_object(hwnd: Usize, id_object: I32, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  mem = ca.heap_alloc(sizeof[AccessibleImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  acc = bitcast[Ptr[AccessibleImpl]](mem)
+  acc.* = AccessibleImpl.zero()
+  acc.hdr.lp_vtbl = bitcast[Ptr[Void]](&cs.g_simple_ref_vtbl)
+  acc.hdr.ref_count = 1
+  acc.hdr.extra_iid = ca.iid_iaccessible
+  acc.magic = accessible_magic
+  acc.hwnd = hwnd
+  acc.obj_id = id_object
+  hr = ca.unk_query_interface(bitcast[Ptr[Void]?](acc), riid, out)
+  _ = ca.unk_release(bitcast[Ptr[Void]?](acc))
+  hr
+end
+
+@[nogc]
+def window_from_accessible_object(pacc: Ptr[Void]?, phwnd: Ptr[Usize]?) -> I32
+  if phwnd == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Usize]](phwnd)
+  out.* = 0
+  if pacc == nil
+    return abi.e_invalidarg
+  end
+  obj = bitcast[Ptr[ca.ComObject]](pacc)
+  if bitcast[Usize](obj.lp_vtbl) == bitcast[Usize](&cs.g_simple_ref_vtbl)
+    acc = bitcast[Ptr[AccessibleImpl]](pacc)
+    if acc.magic == accessible_magic
+      out.* = acc.hwnd
+    end
+  end
+  abi.s_ok
+end
+
+const max_lresult_refs: Usize = 32
+
+@[repr(C)]
+struct LresultSlot
+  in_use: Bool
+  token: Isize
+  iid: Guid
+  obj: Ptr[Void]?
+end
+
+g_acc_lock: U32 = 0
+g_lresults: StaticArray[LresultSlot, 32] = StaticArray[LresultSlot, 32].zero()
+g_lresult_seq: U32 = 1
+
+@[nogc]
+def lresult_from_object(riid: Ptr[Guid]?, _wp: Usize, punk: Ptr[Void]?) -> Isize
+  if riid == nil or punk == nil
+    return abi.e_invalidarg.to_isize
+  end
+  iid = bitcast[Ptr[Guid]](riid).*
+  abi.spin_lock(&g_acc_lock)
+  i: Usize = 0
+  while i < max_lresult_refs
+    if !g_lresults[i].in_use
+      tok = g_lresult_seq.to_isize
+      g_lresult_seq += 1
+      g_lresults[i].in_use = true
+      g_lresults[i].token = tok
+      g_lresults[i].iid = iid
+      g_lresults[i].obj = punk
+      _ = ca.unk_add_ref(punk)
+      abi.spin_unlock(&g_acc_lock)
+      return tok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_acc_lock)
+  abi.e_outofmemory.to_isize
+end
+
+@[nogc]
+def object_from_lresult(lresult: Isize, riid: Ptr[Guid]?, _wp: Usize, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if riid == nil or lresult <= 0
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_acc_lock)
+  target: Ptr[Void]? = nil
+  i: Usize = 0
+  while i < max_lresult_refs
+    if g_lresults[i].in_use and g_lresults[i].token == lresult
+      target = g_lresults[i].obj
+      g_lresults[i] = LresultSlot.zero()
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_acc_lock)
+  if target == nil
+    return abi.e_invalidarg
+  end
+  hr = ca.unk_query_interface(target, riid, out)
+  _ = ca.unk_release(target)
+  hr
+end
+
+@[nogc]
+def role_text_str(role: U32) -> String
+  if role == 1
+    return "title bar"
+  elsif role == 2
+    return "menu bar"
+  elsif role == 3
+    return "scroll bar"
+  elsif role == 4
+    return "grip"
+  elsif role == 5
+    return "sound"
+  elsif role == 6
+    return "cursor"
+  elsif role == 7
+    return "caret"
+  elsif role == 8
+    return "alert"
+  elsif role == 9
+    return "window"
+  elsif role == 10
+    return "client"
+  elsif role == 11
+    return "popup menu"
+  elsif role == 12
+    return "menu item"
+  elsif role == 13
+    return "tool tip"
+  elsif role == 14
+    return "application"
+  elsif role == 15
+    return "document"
+  elsif role == 16
+    return "pane"
+  elsif role == 17
+    return "chart"
+  elsif role == 18
+    return "dialog"
+  elsif role == 19
+    return "border"
+  elsif role == 20
+    return "grouping"
+  elsif role == 21
+    return "separator"
+  elsif role == 22
+    return "tool bar"
+  elsif role == 23
+    return "status bar"
+  elsif role == 24
+    return "table"
+  elsif role == 25
+    return "column header"
+  elsif role == 26
+    return "row header"
+  elsif role == 27
+    return "column"
+  elsif role == 28
+    return "row"
+  elsif role == 29
+    return "cell"
+  elsif role == 30
+    return "link"
+  elsif role == 33
+    return "list"
+  elsif role == 34
+    return "list item"
+  elsif role == 35
+    return "outline"
+  elsif role == 36
+    return "outline item"
+  elsif role == 37
+    return "page tab"
+  elsif role == 38
+    return "property page"
+  elsif role == 40
+    return "graphic"
+  elsif role == 41
+    return "text"
+  elsif role == 42
+    return "editable text"
+  elsif role == 43
+    return "push button"
+  elsif role == 44
+    return "check box"
+  elsif role == 45
+    return "radio button"
+  elsif role == 46
+    return "combo box"
+  elsif role == 48
+    return "progress bar"
+  elsif role == 51
+    return "slider"
+  elsif role == 52
+    return "spin button"
+  elsif role == 60
+    return "page tab list"
+  end
+  "unknown"
+end
+
+@[nogc]
+def state_text_str(state_bit: U32) -> String
+  if state_bit == 0x00000000
+    return "normal"
+  elsif state_bit == 0x00000001
+    return "unavailable"
+  elsif state_bit == 0x00000002
+    return "selected"
+  elsif state_bit == 0x00000004
+    return "focused"
+  elsif state_bit == 0x00000008
+    return "pressed"
+  elsif state_bit == 0x00000010
+    return "checked"
+  elsif state_bit == 0x00000020
+    return "mixed"
+  elsif state_bit == 0x00000040
+    return "read only"
+  elsif state_bit == 0x00000080
+    return "hot tracked"
+  elsif state_bit == 0x00000100
+    return "default"
+  elsif state_bit == 0x00000200
+    return "expanded"
+  elsif state_bit == 0x00000400
+    return "collapsed"
+  elsif state_bit == 0x00000800
+    return "busy"
+  elsif state_bit == 0x00008000
+    return "invisible"
+  elsif state_bit == 0x00010000
+    return "offscreen"
+  elsif state_bit == 0x00020000
+    return "sizeable"
+  elsif state_bit == 0x00040000
+    return "moveable"
+  elsif state_bit == 0x00100000
+    return "focusable"
+  elsif state_bit == 0x00200000
+    return "selectable"
+  elsif state_bit == 0x00400000
+    return "linked"
+  end
+  ""
+end
+
+@[nogc]
+def copy_acc_text_a(s: String, buf: Ptr[U8]?, max_chars: U32) -> U32
+  if buf == nil
+    return s.len.to_u32
+  end
+  if max_chars == 0
+    return 0
+  end
+  n = s.len.to_usize
+  if n > max_chars.to_usize - 1
+    n = max_chars.to_usize - 1
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  if n > 0
+    ca.copy_bytes(dst, s.cstr, n)
+  end
+  dst[n] = 0
+  n.to_u32
+end
+
+@[nogc]
+def copy_acc_text_w(s: String, buf: Ptr[U16]?, max_chars: U32) -> U32
+  if buf == nil
+    return s.len.to_u32
+  end
+  if max_chars == 0
+    return 0
+  end
+  ca.ascii_to_utf16(s.cstr, s.len.to_usize, bitcast[Ptr[U16]](buf), max_chars.to_usize).to_u32
+end
+
+@[nogc]
+def get_role_text_a(role: U32, buf: Ptr[U8]?, max_chars: U32) -> U32
+  copy_acc_text_a(role_text_str(role), buf, max_chars)
+end
+
+@[nogc]
+def get_role_text_w(role: U32, buf: Ptr[U16]?, max_chars: U32) -> U32
+  copy_acc_text_w(role_text_str(role), buf, max_chars)
+end
+
+@[nogc]
+def get_state_text_a(state_bit: U32, buf: Ptr[U8]?, max_chars: U32) -> U32
+  copy_acc_text_a(state_text_str(state_bit), buf, max_chars)
+end
+
+@[nogc]
+def get_state_text_w(state_bit: U32, buf: Ptr[U16]?, max_chars: U32) -> U32
+  copy_acc_text_w(state_text_str(state_bit), buf, max_chars)
+end

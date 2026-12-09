@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Virtual HID / Gamepad / evdev Bus Driver (vodkabus.sys).
+# Manages virtual HID bus device nodes, input report queues, and bus IOCTLs.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const ioctl_vodkabus_get_device_count: U32 = 0x00222000
+const ioctl_vodkabus_enum_devices: U32 = 0x00222004
+const ioctl_vodkabus_read_latest_report: U32 = 0x00222008
+
+@[repr(C)]
+struct VodkaBusDeviceInfo
+  device_id: U32
+  vendor_id: U16
+  product_id: U16
+  version: U16
+  is_gamepad: U8
+  active: U8
+  report_count: U32
+end
+
+const max_bus_devices: Usize = 16
+const max_report_len: Usize = 64
+
+struct BusDeviceSlot
+  info: VodkaBusDeviceInfo
+  last_report_len: U32
+  last_report: StaticArray[U8, 64]
+end
+
+g_lock: U32 = 0
+g_devices: StaticArray[BusDeviceSlot, 16] = StaticArray[BusDeviceSlot, 16].zero()
+g_next_id: U32 = 1
+
+@[nogc]
+def find_by_id_locked(device_id: U32) -> Ptr[BusDeviceSlot]?
+  i: Usize = 0
+  while i < max_bus_devices
+    slot = &g_devices[i]
+    if slot.info.active != 0 and slot.info.device_id == device_id
+      return bitcast[Ptr[BusDeviceSlot]?](slot)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaBusAddDevice")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bus_add_device(
+  vendor_id: U16,
+  product_id: U16,
+  version: U16,
+  is_gamepad: U8,
+  out_device_id: Ptr[U32]?
+) -> I32
+  if out_device_id == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[U32]](out_device_id)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_bus_devices
+    slot = &g_devices[i]
+    if slot.info.active == 0
+      id = g_next_id
+      g_next_id += 1
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[BusDeviceSlot]())
+      slot.info.device_id = id
+      slot.info.vendor_id = vendor_id
+      slot.info.product_id = product_id
+      slot.info.version = version
+      slot.info.is_gamepad = is_gamepad
+      slot.info.active = 1
+      slot.info.report_count = 0
+      out.* = id
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("VodkaBusRemoveDevice")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bus_remove_device(device_id: U32) -> I32
+  abi.spin_lock(&g_lock)
+  sp = find_by_id_locked(device_id)
+  if sp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_not_found
+  end
+  st.mem_zero(bitcast[Ptr[U8]](sp), sizeof[BusDeviceSlot]())
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaBusGetDeviceCount")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bus_get_device_count() -> U32
+  abi.spin_lock(&g_lock)
+  count: U32 = 0
+  i: Usize = 0
+  while i < max_bus_devices
+    if g_devices[i].info.active != 0
+      count += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  count
+end
+
+@[export("VodkaBusSubmitInputReport")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bus_submit_input_report(device_id: U32, report: Ptr[U8]?, report_len: U32) -> I32
+  if report == nil or report_len == 0 or report_len.to_usize > max_report_len
+    return drv.status_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  sp = find_by_id_locked(device_id)
+  if sp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_not_found
+  end
+  slot = bitcast[Ptr[BusDeviceSlot]](sp)
+  st.mem_copy(&slot.last_report[0], bitcast[Ptr[U8]](report), report_len.to_usize)
+  slot.last_report_len = report_len
+  slot.info.report_count += 1
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaBusDispatchIoctl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bus_dispatch_ioctl(
+  ioctl_code: U32,
+  in_buf: Ptr[U8]?,
+  in_len: U32,
+  out_buf: Ptr[U8]?,
+  out_len: U32,
+  bytes_returned: Ptr[U32]?
+) -> I32
+  if ioctl_code == ioctl_vodkabus_get_device_count
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    if out_len < 4
+      return drv.status_buffer_too_small
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](out_buf), vodka_bus_get_device_count())
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 4
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_vodkabus_enum_devices
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    dst = bitcast[Ptr[U8]](out_buf)
+    info_sz = sizeof[VodkaBusDeviceInfo]()
+    abi.spin_lock(&g_lock)
+    off: Usize = 0
+    i: Usize = 0
+    while i < max_bus_devices
+      slot = &g_devices[i]
+      if slot.info.active != 0
+        if off + info_sz > out_len.to_usize
+          break
+        end
+        st.mem_copy(st.ptr_add(dst, off), bitcast[Ptr[U8]](&slot.info), info_sz)
+        off += info_sz
+      end
+      i += 1
+    end
+    abi.spin_unlock(&g_lock)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = off.to_u32
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_vodkabus_read_latest_report
+    if in_buf == nil or out_buf == nil or in_len < 4
+      return drv.status_invalid_parameter
+    end
+    dev_id = st.read_u32_le(bitcast[Ptr[U8]](in_buf))
+    abi.spin_lock(&g_lock)
+    sp = find_by_id_locked(dev_id)
+    if sp == nil
+      abi.spin_unlock(&g_lock)
+      return drv.status_not_found
+    end
+    slot = bitcast[Ptr[BusDeviceSlot]](sp)
+    n = st.min_usize(slot.last_report_len.to_usize, out_len.to_usize)
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), &slot.last_report[0], n)
+    abi.spin_unlock(&g_lock)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = n.to_u32
+    end
+    return drv.status_success
+  end
+  drv.status_invalid_device_request
+end

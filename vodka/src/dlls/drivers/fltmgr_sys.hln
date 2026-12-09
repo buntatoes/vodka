@@ -1,0 +1,1127 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows kernel Filter Manager driver (fltmgr.sys).
+# Implements in-memory minifilter registration, reference-counted contexts,
+# volume/instance context attachment, file name parsing, virtual file I/O,
+# communication ports, push locks, and aligned tagged pool allocation.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const flt_volume_context: U16 = 0x0001
+const flt_instance_context: U16 = 0x0002
+const flt_file_context: U16 = 0x0004
+const flt_stream_context: U16 = 0x0008
+const flt_streamhandle_context: U16 = 0x0010
+
+@[repr(C)]
+struct FltRegistration
+  size: U16
+  version: U16
+  flags: U32
+  context_registration: Ptr[Void]?
+  operation_registration: Ptr[Void]?
+  filter_unload_callback: Ptr[Void]?
+  instance_setup_callback: Ptr[Void]?
+  instance_query_teardown_callback: Ptr[Void]?
+  instance_teardown_start_callback: Ptr[Void]?
+  instance_teardown_complete_callback: Ptr[Void]?
+end
+
+@[repr(C)]
+struct FltFileNameInformation
+  size: U16
+  names_parsed: U16
+  format: U32
+  name: drv.DrvUnicodeString
+  volume: drv.DrvUnicodeString
+  share: drv.DrvUnicodeString
+  extension: drv.DrvUnicodeString
+  stream: drv.DrvUnicodeString
+  final_component: drv.DrvUnicodeString
+  parent_dir: drv.DrvUnicodeString
+end
+
+const max_filters: Usize = 32
+const max_contexts: Usize = 64
+const max_ports: Usize = 32
+const max_files: Usize = 32
+const max_file_data: Usize = 512
+const max_volumes: Usize = 4
+const max_name_infos: Usize = 32
+
+struct FilterEntry
+  in_use: Bool
+  filtering: Bool
+  ref_count: I32
+  driver: Ptr[Void]?
+  flags: U32
+  version: U16
+end
+
+struct ContextEntry
+  owner_filter: Ptr[Void]?
+  attached_target: Ptr[Void]?
+  size: Usize
+  ref_count: I32
+  context_type: U16
+  in_use: Bool
+  pad0: U8
+  data: StaticArray[U8, 256]
+end
+
+struct CommPortEntry
+  in_use: Bool
+  closed: Bool
+  filter: Ptr[Void]?
+  name_len: Usize
+  name: StaticArray[U16, 64]
+  messages_sent: U32
+  last_msg_len: U32
+end
+
+struct VirtualFileEntry
+  in_use: Bool
+  path_len: Usize
+  path: StaticArray[U16, 128]
+  data_len: Usize
+  data: StaticArray[U8, 512]
+end
+
+struct NameInfoSlot
+  in_use: Bool
+  ref_count: I32
+  info: FltFileNameInformation
+  buf: StaticArray[U16, 128]
+end
+
+g_lock: U32 = 0
+g_filters: StaticArray[FilterEntry, 32] = StaticArray[FilterEntry, 32].zero()
+g_contexts: StaticArray[ContextEntry, 64] = StaticArray[ContextEntry, 64].zero()
+g_ports: StaticArray[CommPortEntry, 32] = StaticArray[CommPortEntry, 32].zero()
+g_files: StaticArray[VirtualFileEntry, 32] = StaticArray[VirtualFileEntry, 32].zero()
+g_name_infos: StaticArray[NameInfoSlot, 32] = StaticArray[NameInfoSlot, 32].zero()
+
+const pool_slot_size: Usize = 4096
+const pool_slot_count: Usize = 32
+g_pool_guard: U32 = 0
+g_pool_in_use: StaticArray[Bool, 32] = StaticArray[Bool, 32].zero()
+g_pool_tags: StaticArray[U32, 32] = StaticArray[U32, 32].zero()
+g_pool_sizes: StaticArray[Usize, 32] = StaticArray[Usize, 32].zero()
+g_pool_storage: StaticArray[U8, 131072] = StaticArray[U8, 131072].zero()
+
+g_volumes: StaticArray[U32, 4] = [0x564F4C01, 0x564F4C02, 0, 0]
+const g_volume_count: Usize = 2
+
+@[align(8)]
+g_default_sd: StaticArray[U8, 32] = [
+  0x01, 0x00, 0x04, 0x80, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x14, 0x00, 0x00, 0x00, 0x02, 0x00, 0x08, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]
+
+@[nogc]
+def find_context_by_data_ptr(ptr: Ptr[Void]?) -> Ptr[ContextEntry]?
+  if ptr == nil
+    return nil
+  end
+  addr = bitcast[Usize](ptr)
+  i: Usize = 0
+  while i < max_contexts
+    ctx = &g_contexts[i]
+    if ctx.in_use and bitcast[Usize](&ctx.data[0]) == addr
+      return bitcast[Ptr[ContextEntry]?](ctx)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_filter_by_ptr(ptr: Ptr[Void]?) -> Ptr[FilterEntry]?
+  if ptr == nil
+    return nil
+  end
+  addr = bitcast[Usize](ptr)
+  i: Usize = 0
+  while i < max_filters
+    f = &g_filters[i]
+    if f.in_use and bitcast[Usize](f) == addr
+      return bitcast[Ptr[FilterEntry]?](f)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_port_by_ptr(ptr: Ptr[Void]?) -> Ptr[CommPortEntry]?
+  if ptr == nil
+    return nil
+  end
+  addr = bitcast[Usize](ptr)
+  i: Usize = 0
+  while i < max_ports
+    port = &g_ports[i]
+    if port.in_use and bitcast[Usize](port) == addr
+      return bitcast[Ptr[CommPortEntry]?](port)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_file_by_handle(handle: Ptr[Void]?) -> Ptr[VirtualFileEntry]?
+  if handle == nil
+    return nil
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x46490001
+    return nil
+  end
+  idx = raw - 0x46490001
+  if idx >= max_files or !g_files[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[VirtualFileEntry]?](&g_files[idx])
+end
+
+@[nogc]
+def find_file_by_handle_or_ptr(file_object: Ptr[Void]?) -> Ptr[VirtualFileEntry]?
+  by_h = find_file_by_handle(file_object)
+  if by_h != nil
+    return by_h
+  end
+  if file_object == nil
+    return nil
+  end
+  addr = bitcast[Usize](file_object)
+  i: Usize = 0
+  while i < max_files
+    if g_files[i].in_use and bitcast[Usize](&g_files[i]) == addr
+      return bitcast[Ptr[VirtualFileEntry]?](&g_files[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def set_target_context(
+  target: Ptr[Void]?,
+  ctx_type: U16,
+  set_operation: U32,
+  new_ctx: Ptr[Void]?,
+  old_ctx_out: Ptr[Ptr[Void]?]?
+) -> I32
+  if target == nil or new_ctx == nil
+    return drv.status_invalid_parameter
+  end
+  tgt_addr = bitcast[Usize](target)
+
+  abi.spin_lock(&g_lock)
+  ncp = find_context_by_data_ptr(new_ctx)
+  if ncp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  nc = bitcast[Ptr[ContextEntry]](ncp)
+
+  existing: Ptr[ContextEntry]? = nil
+  i: Usize = 0
+  while i < max_contexts
+    c = &g_contexts[i]
+    if c.in_use and c.context_type == ctx_type and c.attached_target != nil and bitcast[Usize](c.attached_target) == tgt_addr
+      existing = bitcast[Ptr[ContextEntry]?](c)
+      break
+    end
+    i += 1
+  end
+
+  if existing != nil
+    old = bitcast[Ptr[ContextEntry]](existing)
+    if old_ctx_out != nil
+      old.ref_count += 1
+      bitcast[Ptr[Ptr[Void]?]](old_ctx_out).* = bitcast[Ptr[Void]?](&old.data[0])
+    end
+    if set_operation == 1
+      abi.spin_unlock(&g_lock)
+      return drv.status_object_name_collision
+    end
+    old.attached_target = nil
+    old.ref_count -= 1
+    if old.ref_count <= 0
+      old.in_use = false
+    end
+  elsif old_ctx_out != nil
+    bitcast[Ptr[Ptr[Void]?]](old_ctx_out).* = nil
+  end
+
+  nc.context_type = ctx_type
+  nc.attached_target = target
+  nc.ref_count += 1
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[nogc]
+def get_target_context(target: Ptr[Void]?, ctx_type: U16, out_ctx: Ptr[Ptr[Void]?]?) -> I32
+  if target == nil or out_ctx == nil
+    return drv.status_invalid_parameter
+  end
+  tgt_addr = bitcast[Usize](target)
+  out = bitcast[Ptr[Ptr[Void]?]](out_ctx)
+
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_contexts
+    c = &g_contexts[i]
+    if c.in_use and c.context_type == ctx_type and c.attached_target != nil and bitcast[Usize](c.attached_target) == tgt_addr
+      c.ref_count += 1
+      out.* = bitcast[Ptr[Void]?](&c.data[0])
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  out.* = nil
+  abi.spin_unlock(&g_lock)
+  drv.status_not_found
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("DllInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def dll_initialize(_reg_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.status_success
+end
+
+@[export("DllUnload")]
+@[callconv("winapi")]
+@[nogc]
+def dll_unload() -> I32
+  drv.status_success
+end
+
+@[export("FltRegisterFilter")]
+@[callconv("winapi")]
+@[nogc]
+def flt_register_filter(driver: Ptr[Void]?, registration: Ptr[FltRegistration]?, ret_filter: Ptr[Ptr[Void]?]?) -> I32
+  if registration == nil or ret_filter == nil
+    return drv.status_invalid_parameter
+  end
+  reg = bitcast[Ptr[FltRegistration]](registration)
+  out = bitcast[Ptr[Ptr[Void]?]](ret_filter)
+
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_filters
+    f = &g_filters[i]
+    if !f.in_use
+      st.mem_zero(bitcast[Ptr[U8]](f), sizeof[FilterEntry]())
+      f.in_use = true
+      f.filtering = false
+      f.ref_count = 1
+      f.driver = driver
+      f.flags = reg.flags
+      f.version = reg.version
+      out.* = bitcast[Ptr[Void]?](f)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("FltUnregisterFilter")]
+@[callconv("winapi")]
+@[nogc]
+def flt_unregister_filter(filter: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_lock)
+  fp = find_filter_by_ptr(filter)
+  if fp != nil
+    f = bitcast[Ptr[FilterEntry]](fp)
+    f.filtering = false
+    f.in_use = false
+    f.ref_count = 0
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("FltStartFiltering")]
+@[callconv("winapi")]
+@[nogc]
+def flt_start_filtering(filter: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_lock)
+  fp = find_filter_by_ptr(filter)
+  if fp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  bitcast[Ptr[FilterEntry]](fp).filtering = true
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("FltAllocateContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_allocate_context(
+  filter: Ptr[Void]?,
+  context_type: U16,
+  context_size: Usize,
+  _pool_type: U32,
+  returned_context: Ptr[Ptr[Void]?]?
+) -> I32
+  if returned_context == nil or context_size == 0 or context_size > 256
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](returned_context)
+
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_contexts
+    ctx = &g_contexts[i]
+    if !ctx.in_use
+      st.mem_zero(bitcast[Ptr[U8]](ctx), sizeof[ContextEntry]())
+      ctx.in_use = true
+      ctx.context_type = context_type
+      ctx.ref_count = 1
+      ctx.size = context_size
+      ctx.owner_filter = filter
+      ctx.attached_target = nil
+      out.* = bitcast[Ptr[Void]?](&ctx.data[0])
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("FltReferenceContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_reference_context(context: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_lock)
+  cp = find_context_by_data_ptr(context)
+  if cp != nil
+    bitcast[Ptr[ContextEntry]](cp).ref_count += 1
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("FltReleaseContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_release_context(context: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_lock)
+  cp = find_context_by_data_ptr(context)
+  if cp != nil
+    ctx = bitcast[Ptr[ContextEntry]](cp)
+    ctx.ref_count -= 1
+    if ctx.ref_count <= 0
+      ctx.in_use = false
+      ctx.attached_target = nil
+      ctx.ref_count = 0
+    end
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("FltSetVolumeContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_set_volume_context(volume: Ptr[Void]?, set_operation: U32, new_context: Ptr[Void]?, old_context: Ptr[Ptr[Void]?]?) -> I32
+  set_target_context(volume, flt_volume_context, set_operation, new_context, old_context)
+end
+
+@[export("FltGetVolumeContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_get_volume_context(_filter: Ptr[Void]?, volume: Ptr[Void]?, context: Ptr[Ptr[Void]?]?) -> I32
+  get_target_context(volume, flt_volume_context, context)
+end
+
+@[export("FltSetInstanceContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_set_instance_context(instance: Ptr[Void]?, set_operation: U32, new_context: Ptr[Void]?, old_context: Ptr[Ptr[Void]?]?) -> I32
+  set_target_context(instance, flt_instance_context, set_operation, new_context, old_context)
+end
+
+@[export("FltGetInstanceContext")]
+@[callconv("winapi")]
+@[nogc]
+def flt_get_instance_context(instance: Ptr[Void]?, context: Ptr[Ptr[Void]?]?) -> I32
+  get_target_context(instance, flt_instance_context, context)
+end
+
+@[export("FltGetFileNameInformation")]
+@[callconv("winapi")]
+@[nogc]
+def flt_get_file_name_information(_callback_data: Ptr[Void]?, name_options: U32, file_name_info: Ptr[Ptr[FltFileNameInformation]?]?) -> I32
+  if file_name_info == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[FltFileNameInformation]?]](file_name_info)
+
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_name_infos
+    slot = &g_name_infos[i]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[NameInfoSlot]())
+      slot.in_use = true
+      slot.ref_count = 1
+      sample = "\\Device\\HarddiskVolume1\\Vodka\\minifilter.dat"
+      n = utf16.str_to_utf16_buf(sample, &slot.buf[0], 128)
+      slot.info.size = sizeof[FltFileNameInformation]().to_u16
+      slot.info.format = name_options & 0x00FF
+      slot.info.name = drv.unicode_from_slice(&slot.buf[0], 128, n)
+      out.* = bitcast[Ptr[FltFileNameInformation]?](&slot.info)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("FltParseFileNameInformation")]
+@[callconv("winapi")]
+@[nogc]
+def flt_parse_file_name_information(file_name_info: Ptr[FltFileNameInformation]?) -> I32
+  if file_name_info == nil
+    return drv.status_invalid_parameter
+  end
+  info = bitcast[Ptr[FltFileNameInformation]](file_name_info)
+  unit_len = drv.unicode_unit_len(&info.name)
+  if unit_len == 0 or info.name.buffer == nil
+    return drv.status_invalid_parameter
+  end
+  base_ptr = bitcast[Ptr[U16]](info.name.buffer)
+  base_bytes = bitcast[Ptr[U8]](base_ptr)
+
+  slash_count: Usize = 0
+  vol_end: Usize = 0
+  last_slash: Usize = 0
+  has_dot = false
+  last_dot: Usize = 0
+
+  idx: Usize = 0
+  while idx < unit_len
+    ch = base_ptr[idx]
+    if ch == 92
+      slash_count += 1
+      if slash_count == 3 and vol_end == 0
+        vol_end = idx
+      end
+      last_slash = idx
+      has_dot = false
+    elsif ch == 46
+      has_dot = true
+      last_dot = idx
+    end
+    idx += 1
+  end
+
+  if vol_end > 0
+    info.volume = drv.DrvUnicodeString.new((vol_end * 2).to_u16, (vol_end * 2).to_u16, bitcast[Ptr[U16]?](base_ptr))
+  end
+  if last_slash >= vol_end and last_slash < unit_len
+    parent_len = (last_slash + 1) - vol_end
+    info.parent_dir = drv.DrvUnicodeString.new(
+      (parent_len * 2).to_u16,
+      (parent_len * 2).to_u16,
+      bitcast[Ptr[U16]?](st.ptr_add(base_bytes, vol_end * 2))
+    )
+    comp_start = last_slash + 1
+    comp_len = unit_len - comp_start
+    info.final_component = drv.DrvUnicodeString.new(
+      (comp_len * 2).to_u16,
+      (comp_len * 2).to_u16,
+      bitcast[Ptr[U16]?](st.ptr_add(base_bytes, comp_start * 2))
+    )
+  end
+  if has_dot and last_dot + 1 < unit_len
+    ext_start = last_dot + 1
+    ext_len = unit_len - ext_start
+    info.extension = drv.DrvUnicodeString.new(
+      (ext_len * 2).to_u16,
+      (ext_len * 2).to_u16,
+      bitcast[Ptr[U16]?](st.ptr_add(base_bytes, ext_start * 2))
+    )
+  end
+  info.names_parsed = 0x000F
+  drv.status_success
+end
+
+@[export("FltReleaseFileNameInformation")]
+@[callconv("winapi")]
+@[nogc]
+def flt_release_file_name_information(file_name_info: Ptr[FltFileNameInformation]?) -> Void
+  if file_name_info == nil
+    return
+  end
+  addr = bitcast[Usize](file_name_info)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_name_infos
+    slot = &g_name_infos[i]
+    if slot.in_use and bitcast[Usize](&slot.info) == addr
+      slot.ref_count -= 1
+      if slot.ref_count <= 0
+        slot.in_use = false
+        slot.ref_count = 0
+      end
+      abi.spin_unlock(&g_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("FltCreateFileEx")]
+@[callconv("winapi")]
+@[nogc]
+def flt_create_file_ex(
+  _filter: Ptr[Void]?,
+  _instance: Ptr[Void]?,
+  file_handle: Ptr[Ptr[Void]?]?,
+  file_object: Ptr[Ptr[Void]?]?,
+  _desired_access: U32,
+  object_attributes: Ptr[drv.ObjectAttributes]?,
+  io_status_block: Ptr[drv.IoStatusBlock]?,
+  _alloc_size: Ptr[I64]?,
+  _file_attrs: U32,
+  _share_access: U32,
+  _create_disp: U32,
+  _create_opts: U32,
+  _ea_buf: Ptr[Void]?,
+  _ea_len: U32,
+  _flags: U32
+) -> I32
+  if file_handle == nil
+    return drv.status_invalid_parameter
+  end
+  out_h = bitcast[Ptr[Ptr[Void]?]](file_handle)
+
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_files
+    slot = &g_files[idx]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[VirtualFileEntry]())
+      slot.in_use = true
+      if object_attributes != nil
+        oa = bitcast[Ptr[drv.ObjectAttributes]](object_attributes)
+        if oa.object_name != nil
+          uname = bitcast[Ptr[drv.DrvUnicodeString]](oa.object_name)
+          if uname.buffer != nil
+            units = drv.unicode_unit_len(uname)
+            n = st.min_usize(units, 128)
+            ub = bitcast[Ptr[U16]](uname.buffer)
+            k: Usize = 0
+            while k < n
+              slot.path[k] = ub[k]
+              k += 1
+            end
+            slot.path_len = n
+          end
+        end
+      end
+      out_h.* = bitcast[Ptr[Void]?](0x46490001 + idx)
+      if file_object != nil
+        bitcast[Ptr[Ptr[Void]?]](file_object).* = bitcast[Ptr[Void]?](slot)
+      end
+      if io_status_block != nil
+        iosb = bitcast[Ptr[drv.IoStatusBlock]](io_status_block)
+        iosb.u.status = drv.status_success
+        iosb.information = 1
+      end
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("FltCreateFile")]
+@[callconv("winapi")]
+@[nogc]
+def flt_create_file(
+  _filter: Ptr[Void]?,
+  _instance: Ptr[Void]?,
+  file_handle: Ptr[Ptr[Void]?]?,
+  _desired_access: U32,
+  object_attributes: Ptr[drv.ObjectAttributes]?,
+  io_status_block: Ptr[drv.IoStatusBlock]?,
+  _alloc_size: Ptr[I64]?,
+  _file_attrs: U32,
+  _share_access: U32,
+  _create_disp: U32,
+  _create_opts: U32,
+  _ea_buf: Ptr[Void]?,
+  _ea_len: U32,
+  _flags: U32
+) -> I32
+  flt_create_file_ex(nil, nil, file_handle, nil, 0, object_attributes, io_status_block, nil, 0, 0, 0, 0, nil, 0, 0)
+end
+
+@[export("FltClose")]
+@[callconv("winapi")]
+@[nogc]
+def flt_close(file_handle: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_lock)
+  fp = find_file_by_handle(file_handle)
+  if fp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  f = bitcast[Ptr[VirtualFileEntry]](fp)
+  f.in_use = false
+  f.data_len = 0
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("FltReadFile")]
+@[callconv("winapi")]
+@[nogc]
+def flt_read_file(
+  _instance: Ptr[Void]?,
+  file_object: Ptr[Void]?,
+  byte_offset: Ptr[I64]?,
+  length: U32,
+  buffer: Ptr[U8]?,
+  _flags: U32,
+  bytes_read: Ptr[U32]?,
+  _cb_routine: Ptr[Void]?,
+  _cb_ctx: Ptr[Void]?
+) -> I32
+  if buffer == nil
+    return drv.status_invalid_parameter
+  end
+  dst = bitcast[Ptr[U8]](buffer)
+  abi.spin_lock(&g_lock)
+  fp = find_file_by_handle_or_ptr(file_object)
+  if fp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  f = bitcast[Ptr[VirtualFileEntry]](fp)
+  off: Usize = 0
+  if byte_offset != nil
+    bo = bitcast[Ptr[I64]](byte_offset).*
+    if bo > 0
+      off = bo.to_usize
+    end
+  end
+  if off >= f.data_len
+    if bytes_read != nil
+      bitcast[Ptr[U32]](bytes_read).* = 0
+    end
+    abi.spin_unlock(&g_lock)
+    return drv.status_end_of_file
+  end
+  avail = f.data_len - off
+  n = st.min_usize(avail, length.to_usize)
+  st.mem_copy(dst, &f.data[off], n)
+  if bytes_read != nil
+    bitcast[Ptr[U32]](bytes_read).* = n.to_u32
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("FltWriteFile")]
+@[callconv("winapi")]
+@[nogc]
+def flt_write_file(
+  _instance: Ptr[Void]?,
+  file_object: Ptr[Void]?,
+  byte_offset: Ptr[I64]?,
+  length: U32,
+  buffer: Ptr[U8]?,
+  _flags: U32,
+  bytes_written: Ptr[U32]?,
+  _cb_routine: Ptr[Void]?,
+  _cb_ctx: Ptr[Void]?
+) -> I32
+  if buffer == nil
+    return drv.status_invalid_parameter
+  end
+  src = bitcast[Ptr[U8]](buffer)
+  abi.spin_lock(&g_lock)
+  fp = find_file_by_handle_or_ptr(file_object)
+  if fp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  f = bitcast[Ptr[VirtualFileEntry]](fp)
+  off: Usize = 0
+  if byte_offset != nil
+    bo = bitcast[Ptr[I64]](byte_offset).*
+    if bo > 0
+      off = bo.to_usize
+    end
+  end
+  if off >= max_file_data
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_overflow
+  end
+  cap = max_file_data - off
+  n = st.min_usize(cap, length.to_usize)
+  st.mem_copy(&f.data[off], src, n)
+  if off + n > f.data_len
+    f.data_len = off + n
+  end
+  if bytes_written != nil
+    bitcast[Ptr[U32]](bytes_written).* = n.to_u32
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("FltQueryInformationFile")]
+@[callconv("winapi")]
+@[nogc]
+def flt_query_information_file(
+  _instance: Ptr[Void]?,
+  file_object: Ptr[Void]?,
+  file_information: Ptr[U8]?,
+  length: U32,
+  _file_info_class: U32,
+  length_returned: Ptr[U32]?
+) -> I32
+  if file_information == nil
+    return drv.status_invalid_parameter
+  end
+  if length < 24
+    return drv.status_buffer_too_small
+  end
+  dst = bitcast[Ptr[U8]](file_information)
+  abi.spin_lock(&g_lock)
+  fsize: U64 = 0
+  fp = find_file_by_handle_or_ptr(file_object)
+  if fp != nil
+    fsize = bitcast[Ptr[VirtualFileEntry]](fp).data_len.to_u64
+  end
+  abi.spin_unlock(&g_lock)
+
+  st.mem_zero(dst, 24)
+  st.write_u64_le(dst, fsize)
+  st.write_u64_le(st.ptr_add(dst, 8), fsize)
+  st.write_u32_le(st.ptr_add(dst, 16), 1)
+  if length_returned != nil
+    bitcast[Ptr[U32]](length_returned).* = 24
+  end
+  drv.status_success
+end
+
+@[export("FltCreateCommunicationPort")]
+@[callconv("winapi")]
+@[nogc]
+def flt_create_communication_port(
+  filter: Ptr[Void]?,
+  server_port: Ptr[Ptr[Void]?]?,
+  object_attributes: Ptr[drv.ObjectAttributes]?,
+  _security_desc: Ptr[Void]?,
+  _connect_cb: Ptr[Void]?,
+  _disconnect_cb: Ptr[Void]?,
+  _message_cb: Ptr[Void]?,
+  _max_connections: I32
+) -> I32
+  if server_port == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](server_port)
+
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_ports
+    p = &g_ports[i]
+    if !p.in_use
+      st.mem_zero(bitcast[Ptr[U8]](p), sizeof[CommPortEntry]())
+      p.in_use = true
+      p.filter = filter
+      if object_attributes != nil
+        oa = bitcast[Ptr[drv.ObjectAttributes]](object_attributes)
+        if oa.object_name != nil
+          uname = bitcast[Ptr[drv.DrvUnicodeString]](oa.object_name)
+          if uname.buffer != nil
+            u = drv.unicode_unit_len(uname)
+            n = st.min_usize(u, 64)
+            ub = bitcast[Ptr[U16]](uname.buffer)
+            k: Usize = 0
+            while k < n
+              p.name[k] = ub[k]
+              k += 1
+            end
+            p.name_len = n
+          end
+        end
+      end
+      out.* = bitcast[Ptr[Void]?](p)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("FltCloseCommunicationPort")]
+@[callconv("winapi")]
+@[nogc]
+def flt_close_communication_port(server_port: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_lock)
+  pp = find_port_by_ptr(server_port)
+  if pp != nil
+    p = bitcast[Ptr[CommPortEntry]](pp)
+    p.closed = true
+    p.in_use = false
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("FltCloseClientPort")]
+@[callconv("winapi")]
+@[nogc]
+def flt_close_client_port(_filter: Ptr[Void]?, client_port: Ptr[Ptr[Void]?]?) -> Void
+  if client_port != nil
+    cp = bitcast[Ptr[Ptr[Void]?]](client_port)
+    flt_close_communication_port(cp.*)
+    cp.* = nil
+  end
+end
+
+@[export("FltSendMessage")]
+@[callconv("winapi")]
+@[nogc]
+def flt_send_message(
+  _filter: Ptr[Void]?,
+  client_port: Ptr[Ptr[Void]?]?,
+  sender_buffer: Ptr[Void]?,
+  sender_buffer_length: U32,
+  reply_buffer: Ptr[U8]?,
+  reply_length: Ptr[U32]?,
+  _timeout: Ptr[I64]?
+) -> I32
+  if client_port == nil
+    return drv.status_invalid_parameter
+  end
+  cp = bitcast[Ptr[Ptr[Void]?]](client_port)
+  abi.spin_lock(&g_lock)
+  pp = find_port_by_ptr(cp.*)
+  if pp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  port = bitcast[Ptr[CommPortEntry]](pp)
+  port.messages_sent += 1
+  port.last_msg_len = sender_buffer_length
+  if reply_buffer != nil and reply_length != nil
+    rl = bitcast[Ptr[U32]](reply_length)
+    if sender_buffer != nil
+      n = st.min_usize(sender_buffer_length.to_usize, rl.*.to_usize)
+      st.mem_copy(bitcast[Ptr[U8]](reply_buffer), bitcast[Ptr[U8]](sender_buffer), n)
+      rl.* = n.to_u32
+    else
+      rl.* = 0
+    end
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("FltAcquirePushLockExclusive")]
+@[callconv("winapi")]
+@[nogc]
+def flt_acquire_push_lock_exclusive(push_lock: Ptr[Usize]?) -> Void
+  if push_lock != nil
+    bitcast[Ptr[Usize]](push_lock).* = 1
+  end
+end
+
+@[export("FltAcquirePushLockShared")]
+@[callconv("winapi")]
+@[nogc]
+def flt_acquire_push_lock_shared(push_lock: Ptr[Usize]?) -> Void
+  if push_lock != nil
+    pl = bitcast[Ptr[Usize]](push_lock)
+    if pl.* <= 0xFFFFFFFF - 2
+      pl.* = pl.* + 2
+    end
+  end
+end
+
+@[export("FltReleasePushLock")]
+@[callconv("winapi")]
+@[nogc]
+def flt_release_push_lock(push_lock: Ptr[Usize]?) -> Void
+  if push_lock != nil
+    bitcast[Ptr[Usize]](push_lock).* = 0
+  end
+end
+
+@[export("FltBuildDefaultSecurityDescriptor")]
+@[callconv("winapi")]
+@[nogc]
+def flt_build_default_security_descriptor(security_descriptor: Ptr[Ptr[Void]?]?, _desired_access: U32) -> I32
+  if security_descriptor == nil
+    return drv.status_invalid_parameter
+  end
+  bitcast[Ptr[Ptr[Void]?]](security_descriptor).* = bitcast[Ptr[Void]?](&g_default_sd[0])
+  drv.status_success
+end
+
+@[export("FltFreeSecurityDescriptor")]
+@[callconv("winapi")]
+@[nogc]
+def flt_free_security_descriptor(_sd: Ptr[Void]?) -> Void
+end
+
+@[export("FltAllocatePoolAlignedWithTag")]
+@[callconv("winapi")]
+@[nogc]
+def flt_allocate_pool_aligned_with_tag(_instance: Ptr[Void]?, _pool_type: U32, number_of_bytes: Usize, tag: U32) -> Ptr[Void]?
+  raw = drv.fixed_pool_alloc(&g_pool_guard, &g_pool_in_use[0], &g_pool_tags[0], &g_pool_sizes[0], &g_pool_storage[0], pool_slot_size, pool_slot_count, number_of_bytes, tag)
+  if raw == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](raw)
+end
+
+@[export("FltFreePoolAlignedWithTag")]
+@[callconv("winapi")]
+@[nogc]
+def flt_free_pool_aligned_with_tag(_instance: Ptr[Void]?, buffer: Ptr[Void]?, _tag: U32) -> Void
+  _ = drv.fixed_pool_free(&g_pool_guard, &g_pool_in_use[0], &g_pool_tags[0], &g_pool_sizes[0], &g_pool_storage[0], pool_slot_size, pool_slot_count, buffer)
+end
+
+@[export("FltEnumerateVolumes")]
+@[callconv("winapi")]
+@[nogc]
+def flt_enumerate_volumes(
+  _filter: Ptr[Void]?,
+  volume_list: Ptr[Ptr[Void]?]?,
+  volume_list_size: U32,
+  number_volumes_returned: Ptr[U32]?
+) -> I32
+  if number_volumes_returned == nil
+    return drv.status_invalid_parameter
+  end
+  bitcast[Ptr[U32]](number_volumes_returned).* = g_volume_count.to_u32
+  if volume_list == nil or volume_list_size.to_usize < g_volume_count
+    return drv.status_buffer_too_small
+  end
+  list = bitcast[Ptr[Ptr[Void]?]](volume_list)
+  i: Usize = 0
+  while i < g_volume_count
+    list[i] = bitcast[Ptr[Void]?](&g_volumes[i])
+    i += 1
+  end
+  drv.status_success
+end
+
+@[export("FltGetRoutineAddress")]
+@[callconv("winapi")]
+@[nogc]
+def flt_get_routine_address(routine_name: Ptr[U8]?) -> Ptr[Void]?
+  if routine_name == nil
+    return nil
+  end
+  rn = bitcast[Ptr[U8]](routine_name)
+  len = utf16.len_a(routine_name)
+  if len == 17 and st.mem_eql(rn, "FltRegisterFilter".cstr, 17)
+    return bitcast[Ptr[Void]?](&flt_register_filter)
+  elsif len == 17 and st.mem_eql(rn, "FltStartFiltering".cstr, 17)
+    return bitcast[Ptr[Void]?](&flt_start_filtering)
+  elsif len == 18 and st.mem_eql(rn, "FltAllocateContext".cstr, 18)
+    return bitcast[Ptr[Void]?](&flt_allocate_context)
+  elsif len == 15 and st.mem_eql(rn, "FltCreateFileEx".cstr, 15)
+    return bitcast[Ptr[Void]?](&flt_create_file_ex)
+  elsif len == 26 and st.mem_eql(rn, "FltCreateCommunicationPort".cstr, 26)
+    return bitcast[Ptr[Void]?](&flt_create_communication_port)
+  elsif len == 19 and st.mem_eql(rn, "FltEnumerateVolumes".cstr, 19)
+    return bitcast[Ptr[Void]?](&flt_enumerate_volumes)
+  end
+  nil
+end
+
+@[export("FltObjectReference")]
+@[callconv("winapi")]
+@[nogc]
+def flt_object_reference(flt_object: Ptr[Void]?) -> I32
+  if flt_object == nil
+    return drv.status_invalid_handle
+  end
+  abi.spin_lock(&g_lock)
+  fp = find_filter_by_ptr(flt_object)
+  if fp != nil
+    bitcast[Ptr[FilterEntry]](fp).ref_count += 1
+    abi.spin_unlock(&g_lock)
+    return drv.status_success
+  end
+  cp = find_context_by_data_ptr(flt_object)
+  if cp != nil
+    bitcast[Ptr[ContextEntry]](cp).ref_count += 1
+    abi.spin_unlock(&g_lock)
+    return drv.status_success
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("FltObjectDereference")]
+@[callconv("winapi")]
+@[nogc]
+def flt_object_dereference(flt_object: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_lock)
+  fp = find_filter_by_ptr(flt_object)
+  if fp != nil
+    f = bitcast[Ptr[FilterEntry]](fp)
+    if f.ref_count > 0
+      f.ref_count -= 1
+    end
+    abi.spin_unlock(&g_lock)
+    return
+  end
+  cp = find_context_by_data_ptr(flt_object)
+  if cp != nil
+    c = bitcast[Ptr[ContextEntry]](cp)
+    if c.ref_count > 0
+      c.ref_count -= 1
+    end
+  end
+  abi.spin_unlock(&g_lock)
+end

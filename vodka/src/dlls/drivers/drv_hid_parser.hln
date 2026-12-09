@@ -1,0 +1,541 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# HID 1.11 Report Descriptor Parser Core & Bit-Level Report Accessors.
+
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const hid_preparsed_magic: U32 = 0x56484944
+const max_hid_items: Usize = 64
+const max_hid_collections: Usize = 24
+const max_hid_usages: Usize = 32
+
+@[repr(C)]
+struct HidFieldEntry
+  report_type: U8
+  report_id: U8
+  is_button: U8
+  is_range: U8
+  is_absolute: U8
+  has_null: U8
+  bit_field: U16
+  usage_page: U16
+  usage_min: U16
+  usage_max: U16
+  bit_offset: U16
+  bit_size: U16
+  report_count: U16
+  link_collection: U16
+  link_usage: U16
+  link_usage_page: U16
+  data_index_min: U16
+  data_index_max: U16
+  logical_min: I32
+  logical_max: I32
+  physical_min: I32
+  physical_max: I32
+  units: U32
+  units_exp: U32
+end
+
+@[repr(C)]
+struct HidPreparsedData
+  magic: U32
+  version: U32
+  uses_report_ids: U8
+  reserved: StaticArray[U8, 3]
+  caps: drv.HidpCaps
+  field_count: U32
+  collection_count: U32
+  fields: StaticArray[HidFieldEntry, 64]
+  collections: StaticArray[drv.HidpLinkCollectionNode, 24]
+end
+
+struct HidGlobalState
+  usage_page: U16
+  logical_min: I32
+  logical_max: I32
+  physical_min: I32
+  physical_max: I32
+  units_exp: U32
+  units: U32
+  report_size: U16
+  report_id: U8
+  report_count: U16
+end
+
+@[nogc]
+def is_preparsed_valid(ppd: Ptr[HidPreparsedData]) -> Bool
+  ppd.magic == hid_preparsed_magic and ppd.version == 1
+end
+
+@[nogc]
+def decode_signed_item(data: Ptr[U8], len: Usize) -> I32
+  if len == 1
+    return bitcast[I8](data[0]).to_i32
+  elsif len == 2
+    return bitcast[I16](st.read_u16_le(data)).to_i32
+  elsif len == 4
+    return bitcast[I32](st.read_u32_le(data))
+  end
+  0
+end
+
+@[nogc]
+def decode_unsigned_item(data: Ptr[U8], len: Usize) -> U32
+  if len == 1
+    return data[0].to_u32
+  elsif len == 2
+    return st.read_u16_le(data).to_u32
+  elsif len == 4
+    return st.read_u32_le(data)
+  end
+  0
+end
+
+@[nogc]
+def sat_add_u16(a: U16, b: U16) -> U16
+  sum = a.to_u32 + b.to_u32
+  if sum > 0xFFFF
+    return 0xFFFF.to_u16
+  end
+  sum.to_u16
+end
+
+@[nogc]
+def sat_sub_u16(a: U16, b: U16) -> U16
+  if a <= b
+    return 0
+  end
+  (a - b).to_u16
+end
+
+@[nogc]
+def add_caps_counter(out: Ptr[HidPreparsedData], rtype: Usize, is_btn: Bool) -> Void
+  if is_btn
+    if rtype == 0
+      out.caps.number_input_button_caps += 1
+    elsif rtype == 1
+      out.caps.number_output_button_caps += 1
+    else
+      out.caps.number_feature_button_caps += 1
+    end
+  else
+    if rtype == 0
+      out.caps.number_input_value_caps += 1
+    elsif rtype == 1
+      out.caps.number_output_value_caps += 1
+    else
+      out.caps.number_feature_value_caps += 1
+    end
+  end
+end
+
+@[nogc]
+def make_hid_field(
+  g: Ptr[HidGlobalState],
+  rtype: Usize,
+  is_button: U8,
+  is_range: U8,
+  flags: U32,
+  umin: U16,
+  umax: U16,
+  bit_offset: U16,
+  bit_size: U16,
+  rep_count: U16,
+  cur_coll: U16,
+  link_u: U16,
+  link_up: U16,
+  dmin: U16,
+  dmax: U16
+) -> HidFieldEntry
+  f = HidFieldEntry.zero()
+  f.report_type = rtype.to_u8
+  f.report_id = g.report_id
+  f.is_button = is_button
+  f.is_range = is_range
+  if (flags & 0x04) == 0
+    f.is_absolute = 1
+  end
+  if (flags & 0x40) != 0
+    f.has_null = 1
+  end
+  f.bit_field = (flags & 0xFFFF).to_u16
+  f.usage_page = g.usage_page
+  f.usage_min = umin
+  f.usage_max = umax
+  f.bit_offset = bit_offset
+  f.bit_size = bit_size
+  f.report_count = rep_count
+  f.link_collection = cur_coll
+  f.link_usage = link_u
+  f.link_usage_page = link_up
+  f.data_index_min = dmin
+  f.data_index_max = dmax
+  f.logical_min = g.logical_min
+  f.logical_max = g.logical_max
+  f.physical_min = g.physical_min
+  f.physical_max = g.physical_max
+  f.units = g.units
+  f.units_exp = g.units_exp
+  f
+end
+
+@[nogc]
+def parse_hid_report_descriptor(desc: Ptr[U8], desc_len: Usize, out: Ptr[HidPreparsedData]) -> I32
+  out.* = HidPreparsedData.zero()
+  out.magic = hid_preparsed_magic
+  out.version = 1
+  if desc_len == 0
+    return drv.hidp_status_invalid_preparsed_data
+  end
+
+  g = HidGlobalState.zero()
+  g_stack = StaticArray[HidGlobalState, 8].zero()
+  g_sp: Usize = 0
+
+  local_usages = StaticArray[U32, 32].zero()
+  local_usage_count: Usize = 0
+  local_usage_min: U32 = 0
+  local_usage_max: U32 = 0
+  has_usage_range = false
+
+  coll_stack = StaticArray[U16, 24].zero()
+  coll_sp: Usize = 0
+
+  bit_pos = StaticArray[U32, 768].zero() # 3 * 256
+  max_bits = StaticArray[U32, 3].zero()
+  next_data_idx = StaticArray[U16, 3].zero()
+
+  i: Usize = 0
+  while i < desc_len
+    prefix = desc[i]
+    i += 1
+    if prefix == 0xFE
+      if i + 2 > desc_len
+        break
+      end
+      ldata = desc[i].to_usize
+      i += 2
+      if i + ldata > desc_len
+        break
+      end
+      i += ldata
+      next
+    end
+
+    size_code = (prefix & 0x03).to_usize
+    data_len = size_code
+    if size_code == 3
+      data_len = 4
+    end
+    if i + data_len > desc_len
+      return drv.hidp_status_invalid_preparsed_data
+    end
+    payload = st.ptr_add(desc, i)
+    i += data_len
+
+    item_type = (prefix >> 2) & 0x03
+    item_tag = (prefix >> 4) & 0x0F
+
+    if item_type == 0
+      if item_tag == 8 or item_tag == 9 or item_tag == 11
+        rtype: Usize = 2
+        if item_tag == 8
+          rtype = 0
+        elsif item_tag == 9
+          rtype = 1
+        end
+        flags = decode_unsigned_item(payload, data_len)
+        is_constant = (flags & 0x01) != 0
+        is_variable = (flags & 0x02) != 0
+
+        total_bits = g.report_size.to_u32 * g.report_count.to_u32
+        bp_idx = rtype * 256 + g.report_id.to_usize
+        start_bit = bit_pos[bp_idx]
+        bit_pos[bp_idx] = start_bit + total_bits
+        if bit_pos[bp_idx] > max_bits[rtype]
+          max_bits[rtype] = bit_pos[bp_idx]
+        end
+
+        if !is_constant and g.report_size > 0 and g.report_count > 0
+          cur_coll: U16 = 0
+          if coll_sp > 0
+            cur_coll = coll_stack[coll_sp - 1]
+          end
+          link_u: U16 = 0
+          link_up: U16 = 0
+          if cur_coll.to_u32 < out.collection_count
+            link_u = out.collections[cur_coll.to_usize].link_usage
+            link_up = out.collections[cur_coll.to_usize].link_usage_page
+          end
+
+          if g.report_size == 1 and is_variable
+            if out.field_count.to_usize < max_hid_items
+              umin: U16 = 0
+              if has_usage_range
+                umin = (local_usage_min & 0xFFFF).to_u16
+              elsif local_usage_count > 0
+                umin = (local_usages[0] & 0xFFFF).to_u16
+              end
+              umax = umin
+              if has_usage_range
+                umax = (local_usage_max & 0xFFFF).to_u16
+              elsif local_usage_count > 0
+                umax = (local_usages[local_usage_count - 1] & 0xFFFF).to_u16
+              end
+              is_rng: U8 = 0
+              if has_usage_range or umax > umin
+                is_rng = 1
+              end
+              dmin = next_data_idx[rtype]
+              dcount = g.report_count
+              next_data_idx[rtype] = sat_add_u16(dmin, dcount)
+              dmax = sat_add_u16(dmin, sat_sub_u16(dcount, 1))
+              out.fields[out.field_count.to_usize] = make_hid_field(
+                &g, rtype, 1, is_rng, flags, umin, umax,
+                start_bit.to_u16, 1, g.report_count,
+                cur_coll, link_u, link_up, dmin, dmax
+              )
+              out.field_count += 1
+              add_caps_counter(out, rtype, true)
+            end
+          elsif !is_variable
+            if out.field_count.to_usize < max_hid_items
+              umin: U16 = 0
+              if has_usage_range
+                umin = (local_usage_min & 0xFFFF).to_u16
+              elsif local_usage_count > 0
+                umin = (local_usages[0] & 0xFFFF).to_u16
+              end
+              umax = umin
+              if has_usage_range
+                umax = (local_usage_max & 0xFFFF).to_u16
+              end
+              span: U16 = 1
+              if umax >= umin
+                span = sat_add_u16((umax - umin).to_u16, 1)
+              end
+              dmin = next_data_idx[rtype]
+              next_data_idx[rtype] = sat_add_u16(dmin, span)
+              dmax = sat_add_u16(dmin, sat_sub_u16(span, 1))
+              out.fields[out.field_count.to_usize] = make_hid_field(
+                &g, rtype, 1, 1, flags, umin, umax,
+                start_bit.to_u16, g.report_size, g.report_count,
+                cur_coll, link_u, link_up, dmin, dmax
+              )
+              out.field_count += 1
+              add_caps_counter(out, rtype, true)
+            end
+          else
+            cnt = g.report_count.to_usize
+            if local_usage_count > 1 and !has_usage_range
+              k: Usize = 0
+              while k < cnt
+                if out.field_count.to_usize >= max_hid_items
+                  break
+                end
+                lu_idx = st.min_usize(k, local_usage_count - 1)
+                u_val = (local_usages[lu_idx] & 0xFFFF).to_u16
+                dmin = next_data_idx[rtype]
+                next_data_idx[rtype] = sat_add_u16(dmin, 1)
+                bit_off = (start_bit + k.to_u32 * g.report_size.to_u32).to_u16
+                out.fields[out.field_count.to_usize] = make_hid_field(
+                  &g, rtype, 0, 0, flags, u_val, u_val,
+                  bit_off, g.report_size, 1,
+                  cur_coll, link_u, link_up, dmin, dmin
+                )
+                out.field_count += 1
+                add_caps_counter(out, rtype, false)
+                k += 1
+              end
+            elsif out.field_count.to_usize < max_hid_items
+              umin: U16 = 0
+              if has_usage_range
+                umin = (local_usage_min & 0xFFFF).to_u16
+              elsif local_usage_count > 0
+                umin = (local_usages[0] & 0xFFFF).to_u16
+              end
+              umax = umin
+              if has_usage_range
+                umax = (local_usage_max & 0xFFFF).to_u16
+              end
+              is_rng: U8 = 0
+              if has_usage_range and umax > umin
+                is_rng = 1
+              end
+              dmin = next_data_idx[rtype]
+              next_data_idx[rtype] = sat_add_u16(dmin, 1)
+              out.fields[out.field_count.to_usize] = make_hid_field(
+                &g, rtype, 0, is_rng, flags, umin, umax,
+                start_bit.to_u16, g.report_size, g.report_count,
+                cur_coll, link_u, link_up, dmin, dmin
+              )
+              out.field_count += 1
+              add_caps_counter(out, rtype, false)
+            end
+          end
+        end
+      elsif item_tag == 10
+        coll_type = decode_unsigned_item(payload, data_len) & 0xFF
+        coll_usage: U16 = 0
+        if local_usage_count > 0
+          coll_usage = (local_usages[0] & 0xFFFF).to_u16
+        end
+        if out.collection_count == 0
+          out.caps.usage = coll_usage
+          out.caps.usage_page = g.usage_page
+        end
+        if out.collection_count.to_usize < max_hid_collections
+          idx = out.collection_count.to_u16
+          parent: U16 = 0
+          if coll_sp > 0
+            parent = coll_stack[coll_sp - 1]
+          end
+          node = drv.HidpLinkCollectionNode.zero()
+          node.link_usage = coll_usage
+          node.link_usage_page = g.usage_page
+          node.parent = parent
+          node.flags = coll_type
+          out.collections[idx.to_usize] = node
+          if coll_sp > 0
+            pnode = &out.collections[parent.to_usize]
+            out.collections[idx.to_usize].next_sibling = pnode.first_child
+            pnode.first_child = idx
+            pnode.number_of_children += 1
+          end
+          out.collection_count += 1
+          if coll_sp < max_hid_collections
+            coll_stack[coll_sp] = idx
+            coll_sp += 1
+          end
+        end
+      elsif item_tag == 12
+        if coll_sp > 0
+          coll_sp -= 1
+        end
+      end
+      local_usage_count = 0
+      local_usage_min = 0
+      local_usage_max = 0
+      has_usage_range = false
+    elsif item_type == 1
+      if item_tag == 0
+        g.usage_page = (decode_unsigned_item(payload, data_len) & 0xFFFF).to_u16
+      elsif item_tag == 1
+        g.logical_min = decode_signed_item(payload, data_len)
+      elsif item_tag == 2
+        g.logical_max = decode_signed_item(payload, data_len)
+      elsif item_tag == 3
+        g.physical_min = decode_signed_item(payload, data_len)
+      elsif item_tag == 4
+        g.physical_max = decode_signed_item(payload, data_len)
+      elsif item_tag == 5
+        g.units_exp = decode_unsigned_item(payload, data_len)
+      elsif item_tag == 6
+        g.units = decode_unsigned_item(payload, data_len)
+      elsif item_tag == 7
+        g.report_size = (decode_unsigned_item(payload, data_len) & 0xFFFF).to_u16
+      elsif item_tag == 8
+        g.report_id = (decode_unsigned_item(payload, data_len) & 0xFF).to_u8
+        if g.report_id != 0
+          out.uses_report_ids = 1
+        end
+      elsif item_tag == 9
+        g.report_count = (decode_unsigned_item(payload, data_len) & 0xFFFF).to_u16
+      elsif item_tag == 10
+        if g_sp < 8
+          g_stack[g_sp] = g
+          g_sp += 1
+        end
+      elsif item_tag == 11
+        if g_sp > 0
+          g_sp -= 1
+          g = g_stack[g_sp]
+        end
+      end
+    elsif item_type == 2
+      if item_tag == 0
+        if local_usage_count < max_hid_usages
+          local_usages[local_usage_count] = decode_unsigned_item(payload, data_len)
+          local_usage_count += 1
+        end
+      elsif item_tag == 1
+        local_usage_min = decode_unsigned_item(payload, data_len)
+        has_usage_range = true
+      elsif item_tag == 2
+        local_usage_max = decode_unsigned_item(payload, data_len)
+        has_usage_range = true
+      end
+    end
+  end
+
+  if max_bits[0] > 0
+    out.caps.input_report_byte_length = (1 + (max_bits[0] + 7) / 8).to_u16
+  end
+  if max_bits[1] > 0
+    out.caps.output_report_byte_length = (1 + (max_bits[1] + 7) / 8).to_u16
+  end
+  if max_bits[2] > 0
+    out.caps.feature_report_byte_length = (1 + (max_bits[2] + 7) / 8).to_u16
+  end
+  out.caps.number_link_collection_nodes = out.collection_count.to_u16
+  out.caps.number_input_data_indices = next_data_idx[0]
+  out.caps.number_output_data_indices = next_data_idx[1]
+  out.caps.number_feature_data_indices = next_data_idx[2]
+  drv.hidp_status_success
+end
+
+@[nogc]
+def read_hid_bits(report: Ptr[U8], report_len: Usize, bit_offset: Usize, bit_size: Usize) -> U32
+  if bit_size == 0 or bit_size > 32
+    return 0
+  end
+  val: U32 = 0
+  b: Usize = 0
+  while b < bit_size
+    pos = bit_offset + b
+    byte_idx = pos / 8
+    bit_idx = (pos % 8).to_u32
+    if byte_idx < report_len
+      bit = ((report[byte_idx].to_u32 >> bit_idx) & 1)
+      val = val | (bit << b.to_u32)
+    end
+    b += 1
+  end
+  val
+end
+
+@[nogc]
+def write_hid_bits(report: Ptr[U8], report_len: Usize, bit_offset: Usize, bit_size: Usize, value: U32) -> Void
+  if bit_size == 0 or bit_size > 32
+    return
+  end
+  b: Usize = 0
+  while b < bit_size
+    pos = bit_offset + b
+    byte_idx = pos / 8
+    bit_idx = (pos % 8).to_u8
+    if byte_idx < report_len
+      bit = ((value >> b.to_u32) & 1)
+      mask = (1.to_u8 << bit_idx).to_u8
+      if bit != 0
+        report[byte_idx] = report[byte_idx] | mask
+      else
+        report[byte_idx] = report[byte_idx] & (mask ^ 0xFF.to_u8)
+      end
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def sign_extend_hid(raw: U32, bit_size: Usize) -> I32
+  if bit_size == 0 or bit_size >= 32
+    return bitcast[I32](raw)
+  end
+  shift = (32 - bit_size).to_i32
+  signed_v = bitcast[I32](raw << shift.to_u32)
+  signed_v >> shift
+end

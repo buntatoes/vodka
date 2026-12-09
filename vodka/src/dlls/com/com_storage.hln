@@ -1,0 +1,1589 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# OLE structured storage, in-memory IStream / ILockBytes / IStorage,
+# Monikers, BindCtx, Running Object Table (ROT), and STGMEDIUM support.
+
+import "common/pe_abi" as abi
+import "com/com_abi" as ca
+
+# ============================================================================
+# Storage Types & Constants
+# ============================================================================
+
+@[repr(C)]
+struct FileTime
+  dw_low_date_time: U32
+  dw_high_date_time: U32
+end
+
+@[repr(C)]
+struct StatStg
+  pwcs_name: Ptr[U16]?
+  stg_type: U32
+  cb_size: U64
+  mtime: FileTime
+  ctime: FileTime
+  atime: FileTime
+  grf_mode: U32
+  grf_locks_supported: U32
+  clsid: Guid
+  grf_state_bits: U32
+  reserved: U32
+end
+
+const stgty_storage: U32 = 1
+const stgty_stream: U32 = 2
+const stgty_lockbytes: U32 = 3
+
+const stream_seek_set: U32 = 0
+const stream_seek_cur: U32 = 1
+const stream_seek_end: U32 = 2
+
+const tymed_null: U32 = 0
+const tymed_hglobal: U32 = 1
+const tymed_file: U32 = 2
+const tymed_istream: U32 = 4
+const tymed_istorage: U32 = 8
+
+@[repr(C)]
+struct StgMedium
+  tymed: U32
+  handle: Usize
+  p_unk_for_release: Ptr[Void]?
+end
+
+# ============================================================================
+# Shared Simple Single-IID Refcounted COM Object Base
+# ============================================================================
+
+@[repr(C)]
+struct SimpleRefHeader
+  lp_vtbl: Ptr[Void]
+  ref_count: U32
+  extra_iid: Guid
+end
+
+@[callconv("winapi")]
+@[nogc]
+def simple_ref_add_ref(self_p: Ptr[Void]) -> U32
+  h = bitcast[Ptr[SimpleRefHeader]](self_p)
+  h.ref_count += 1
+  h.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def simple_ref_release(self_p: Ptr[Void]) -> U32
+  h = bitcast[Ptr[SimpleRefHeader]](self_p)
+  if h.ref_count > 1
+    h.ref_count -= 1
+    return h.ref_count
+  end
+  ca.heap_free(bitcast[Ptr[Void]?](self_p))
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def simple_ref_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  h = bitcast[Ptr[SimpleRefHeader]](self_p)
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, h.extra_iid)
+    _ = simple_ref_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+g_simple_ref_vtbl: ca.IUnknownVtbl = ca.IUnknownVtbl {
+  query_interface: &simple_ref_qi,
+  add_ref: &simple_ref_add_ref,
+  release: &simple_ref_release,
+}
+
+# ============================================================================
+# In-Memory IStream
+# ============================================================================
+
+@[repr(C)]
+struct IStreamVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  read: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  write: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  seek: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I64, U32, Ptr[U64]?) -> I32
+  set_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64) -> I32
+  copy_to: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U64, Ptr[U64]?, Ptr[U64]?) -> I32
+  commit: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  revert: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  lock_region: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64, U64, U32) -> I32
+  unlock_region: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64, U64, U32) -> I32
+  stat: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[StatStg]?, U32) -> I32
+  clone: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct MemStream
+  lp_vtbl: Ptr[Void]
+  ref_count: U32
+  delete_on_release: U32
+  hglobal: Usize
+  buf: Ptr[U8]?
+  len: Usize
+  cap: Usize
+  pos: Usize
+  clsid: Guid
+end
+
+@[nogc]
+def stream_ensure_cap(st: Ptr[MemStream], needed: Usize) -> Bool
+  if needed <= st.cap
+    return true
+  end
+  new_cap: Usize = st.cap * 2
+  if new_cap < 256
+    new_cap = 256
+  end
+  if new_cap < needed
+    new_cap = needed
+  end
+  new_mem = ca.heap_realloc(bitcast[Ptr[Void]?](st.buf), new_cap)
+  if new_mem == nil
+    return false
+  end
+  old_buf_addr = bitcast[Usize](st.buf)
+  st.buf = new_mem
+  st.cap = new_cap
+  if st.hglobal == 0 or st.hglobal == old_buf_addr
+    st.hglobal = bitcast[Usize](new_mem)
+  end
+  true
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_add_ref(self_p: Ptr[Void]) -> U32
+  st = bitcast[Ptr[MemStream]](self_p)
+  st.ref_count += 1
+  st.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_release(self_p: Ptr[Void]) -> U32
+  st = bitcast[Ptr[MemStream]](self_p)
+  if st.ref_count > 1
+    st.ref_count -= 1
+    return st.ref_count
+  end
+  if st.delete_on_release != 0 and st.buf != nil
+    ca.heap_free(bitcast[Ptr[Void]?](st.buf))
+  end
+  ca.heap_free(bitcast[Ptr[Void]?](self_p))
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, ca.iid_isequential_stream) or abi.guid_eql_val(id, ca.iid_istream)
+    _ = stream_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_read(self_p: Ptr[Void], pv: Ptr[Void]?, cb: U32, pcb_read: Ptr[U32]?) -> I32
+  if pv == nil
+    return ca.stg_e_invalidpointer
+  end
+  st = bitcast[Ptr[MemStream]](self_p)
+  if st.pos >= st.len or cb == 0
+    if pcb_read != nil
+      bitcast[Ptr[U32]](pcb_read).* = 0
+    end
+    if cb == 0
+      return abi.s_ok
+    end
+    return abi.s_false
+  end
+  avail = st.len - st.pos
+  n = cb.to_usize
+  if n > avail
+    n = avail
+  end
+  if st.buf != nil and n > 0
+    src = bitcast[Ptr[U8]](st.buf)
+    dst = bitcast[Ptr[U8]](pv)
+    ca.copy_bytes(dst, &src[st.pos], n)
+  end
+  st.pos += n
+  if pcb_read != nil
+    bitcast[Ptr[U32]](pcb_read).* = n.to_u32
+  end
+  if n < cb.to_usize
+    return abi.s_false
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_write(self_p: Ptr[Void], pv: Ptr[Void]?, cb: U32, pcb_written: Ptr[U32]?) -> I32
+  if pv == nil
+    return ca.stg_e_invalidpointer
+  end
+  st = bitcast[Ptr[MemStream]](self_p)
+  if cb == 0
+    if pcb_written != nil
+      bitcast[Ptr[U32]](pcb_written).* = 0
+    end
+    return abi.s_ok
+  end
+  end_pos = st.pos + cb.to_usize
+  if !stream_ensure_cap(st, end_pos)
+    return abi.e_outofmemory
+  end
+  if st.buf != nil
+    dst = bitcast[Ptr[U8]](st.buf)
+    src = bitcast[Ptr[U8]](pv)
+    ca.copy_bytes(&dst[st.pos], src, cb.to_usize)
+  end
+  st.pos = end_pos
+  if end_pos > st.len
+    st.len = end_pos
+  end
+  if pcb_written != nil
+    bitcast[Ptr[U32]](pcb_written).* = cb
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_seek(self_p: Ptr[Void], move: I64, origin: U32, new_pos: Ptr[U64]?) -> I32
+  st = bitcast[Ptr[MemStream]](self_p)
+  base: I64 = 0
+  if origin == stream_seek_set
+    base = 0
+  elsif origin == stream_seek_cur
+    base = st.pos.to_i64
+  elsif origin == stream_seek_end
+    base = st.len.to_i64
+  else
+    return ca.stg_e_invalidfunction
+  end
+  target = base + move
+  if target < 0
+    return ca.stg_e_seekerror
+  end
+  st.pos = target.to_usize
+  if new_pos != nil
+    bitcast[Ptr[U64]](new_pos).* = target.to_u64
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_set_size(self_p: Ptr[Void], lib_new_size: U64) -> I32
+  st = bitcast[Ptr[MemStream]](self_p)
+  sz = lib_new_size.to_usize
+  if sz > st.cap
+    if !stream_ensure_cap(st, sz)
+      return abi.e_outofmemory
+    end
+  end
+  if sz > st.len and st.buf != nil
+    b = bitcast[Ptr[U8]](st.buf)
+    ca.zero_bytes(&b[st.len], sz - st.len)
+  end
+  st.len = sz
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_copy_to(self_p: Ptr[Void], pstm: Ptr[Void]?, cb: U64, pcb_read: Ptr[U64]?, pcb_written: Ptr[U64]?) -> I32
+  if pstm == nil
+    return ca.stg_e_invalidpointer
+  end
+  dst_stm = bitcast[Ptr[Void]](pstm)
+  dst_obj = bitcast[Ptr[ca.ComObject]](dst_stm)
+  dst_vtbl = bitcast[Ptr[IStreamVtbl]](dst_obj.lp_vtbl)
+
+  tmp: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  total_r: U64 = 0
+  total_w: U64 = 0
+  rem = cb
+  while rem > 0
+    chunk_u64 = rem
+    if chunk_u64 > 256
+      chunk_u64 = 256
+    end
+    chunk = chunk_u64.to_u32
+    got: U32 = 0
+    rhr = stream_read(self_p, bitcast[Ptr[Void]?](&tmp[0]), chunk, &got)
+    if got == 0
+      break
+    end
+    total_r += got.to_u64
+    put: U32 = 0
+    whr = dst_vtbl.write(dst_stm, bitcast[Ptr[Void]?](&tmp[0]), got, &put)
+    total_w += put.to_u64
+    if whr != abi.s_ok
+      if pcb_read != nil
+        bitcast[Ptr[U64]](pcb_read).* = total_r
+      end
+      if pcb_written != nil
+        bitcast[Ptr[U64]](pcb_written).* = total_w
+      end
+      return whr
+    end
+    rem -= got.to_u64
+    if rhr == abi.s_false
+      break
+    end
+  end
+  if pcb_read != nil
+    bitcast[Ptr[U64]](pcb_read).* = total_r
+  end
+  if pcb_written != nil
+    bitcast[Ptr[U64]](pcb_written).* = total_w
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_commit(_self_p: Ptr[Void], _grf: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_revert(_self_p: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_lock_region(_self_p: Ptr[Void], _off: U64, _cb: U64, _typ: U32) -> I32
+  ca.stg_e_invalidfunction
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_unlock_region(_self_p: Ptr[Void], _off: U64, _cb: U64, _typ: U32) -> I32
+  ca.stg_e_invalidfunction
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_stat(self_p: Ptr[Void], pstatstg: Ptr[StatStg]?, _grf: U32) -> I32
+  if pstatstg == nil
+    return ca.stg_e_invalidpointer
+  end
+  stat = bitcast[Ptr[StatStg]](pstatstg)
+  st = bitcast[Ptr[MemStream]](self_p)
+  stat.* = StatStg.zero()
+  stat.stg_type = stgty_stream
+  stat.cb_size = st.len.to_u64
+  stat.clsid = st.clsid
+  abi.s_ok
+end
+
+g_stream_vtbl: IStreamVtbl = IStreamVtbl {
+  query_interface: &stream_qi,
+  add_ref: &stream_add_ref,
+  release: &stream_release,
+  read: &stream_read,
+  write: &stream_write,
+  seek: &stream_seek,
+  set_size: &stream_set_size,
+  copy_to: &stream_copy_to,
+  commit: &stream_commit,
+  revert: &stream_revert,
+  lock_region: &stream_lock_region,
+  unlock_region: &stream_unlock_region,
+  stat: &stream_stat,
+  clone: &stream_clone,
+}
+
+@[nogc]
+def create_stream_on_hglobal(hglobal: Usize, delete_on_release: I32, ppstm: Ptr[Ptr[Void]?]?) -> I32
+  if ppstm == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppstm)
+  out.* = nil
+  mem = ca.heap_alloc(sizeof[MemStream]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  st = bitcast[Ptr[MemStream]](mem)
+  st.* = MemStream.zero()
+  st.lp_vtbl = bitcast[Ptr[Void]](&g_stream_vtbl)
+  st.ref_count = 1
+  if delete_on_release != 0
+    st.delete_on_release = 1
+  end
+  st.hglobal = hglobal
+  st.clsid = ca.guid_null
+  if hglobal == 0
+    _ = stream_ensure_cap(st, 256)
+  else
+    hg_ptr = bitcast[Ptr[Void]?](hglobal)
+    if ca.heap_did_alloc(hg_ptr) == 1
+      sz = ca.heap_size(hg_ptr)
+      st.buf = bitcast[Ptr[U8]?](hg_ptr)
+      st.len = sz
+      st.cap = sz
+    end
+  end
+  out.* = bitcast[Ptr[Void]?](st)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_clone(self_p: Ptr[Void], ppstm: Ptr[Ptr[Void]?]) -> I32
+  ppstm.* = nil
+  st = bitcast[Ptr[MemStream]](self_p)
+  out: Ptr[Void]? = nil
+  hr = create_stream_on_hglobal(0, 1, &out)
+  if hr != abi.s_ok
+    return hr
+  end
+  cloned = bitcast[Ptr[MemStream]](out)
+  if st.len > 0 and st.buf != nil
+    if !stream_ensure_cap(cloned, st.len)
+      _ = stream_release(bitcast[Ptr[Void]](out))
+      return abi.e_outofmemory
+    end
+    ca.copy_bytes(bitcast[Ptr[U8]](cloned.buf), bitcast[Ptr[U8]](st.buf), st.len)
+    cloned.len = st.len
+  end
+  cloned.pos = st.pos
+  cloned.clsid = st.clsid
+  ppstm.* = out
+  abi.s_ok
+end
+
+@[nogc]
+def get_hglobal_from_stream(pstm: Ptr[Void]?, phglobal: Ptr[Usize]?) -> I32
+  if phglobal == nil or pstm == nil
+    return abi.e_invalidarg
+  end
+  obj = bitcast[Ptr[ca.ComObject]](pstm)
+  if bitcast[Usize](obj.lp_vtbl) != bitcast[Usize](&g_stream_vtbl)
+    return abi.e_invalidarg
+  end
+  st = bitcast[Ptr[MemStream]](pstm)
+  out = bitcast[Ptr[Usize]](phglobal)
+  if st.hglobal != 0
+    out.* = st.hglobal
+  elsif st.buf != nil
+    out.* = bitcast[Usize](st.buf)
+  else
+    out.* = 0
+  end
+  abi.s_ok
+end
+
+# ============================================================================
+# ILockBytes
+# ============================================================================
+
+@[repr(C)]
+struct ILockBytesVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  read_at: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64, Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  write_at: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64, Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  flush: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  set_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64) -> I32
+  lock_region: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64, U64, U32) -> I32
+  unlock_region: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U64, U64, U32) -> I32
+  stat: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[StatStg]?, U32) -> I32
+end
+
+@[repr(C)]
+struct MemLockBytes
+  lp_vtbl: Ptr[Void]
+  ref_count: U32
+  delete_on_release: U32
+  hglobal: Usize
+  buf: Ptr[U8]?
+  len: Usize
+  cap: Usize
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_add_ref(self_p: Ptr[Void]) -> U32
+  lb = bitcast[Ptr[MemLockBytes]](self_p)
+  lb.ref_count += 1
+  lb.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_release(self_p: Ptr[Void]) -> U32
+  lb = bitcast[Ptr[MemLockBytes]](self_p)
+  if lb.ref_count > 1
+    lb.ref_count -= 1
+    return lb.ref_count
+  end
+  if lb.delete_on_release != 0 and lb.buf != nil
+    ca.heap_free(bitcast[Ptr[Void]?](lb.buf))
+  end
+  ca.heap_free(bitcast[Ptr[Void]?](self_p))
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, ca.iid_ilock_bytes)
+    _ = lb_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_read_at(self_p: Ptr[Void], offset: U64, pv: Ptr[Void]?, cb: U32, pcb_read: Ptr[U32]?) -> I32
+  if pv == nil
+    return ca.stg_e_invalidpointer
+  end
+  lb = bitcast[Ptr[MemLockBytes]](self_p)
+  off = offset.to_usize
+  if off >= lb.len or cb == 0
+    if pcb_read != nil
+      bitcast[Ptr[U32]](pcb_read).* = 0
+    end
+    return abi.s_ok
+  end
+  n = cb.to_usize
+  if n > lb.len - off
+    n = lb.len - off
+  end
+  if lb.buf != nil and n > 0
+    b = bitcast[Ptr[U8]](lb.buf)
+    ca.copy_bytes(bitcast[Ptr[U8]](pv), &b[off], n)
+  end
+  if pcb_read != nil
+    bitcast[Ptr[U32]](pcb_read).* = n.to_u32
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_write_at(self_p: Ptr[Void], offset: U64, pv: Ptr[Void]?, cb: U32, pcb_written: Ptr[U32]?) -> I32
+  if pv == nil
+    return ca.stg_e_invalidpointer
+  end
+  lb = bitcast[Ptr[MemLockBytes]](self_p)
+  off = offset.to_usize
+  end_pos = off + cb.to_usize
+  if end_pos > lb.cap
+    new_cap = lb.cap * 2
+    if new_cap < 256
+      new_cap = 256
+    end
+    if new_cap < end_pos
+      new_cap = end_pos
+    end
+    mem = ca.heap_realloc(bitcast[Ptr[Void]?](lb.buf), new_cap)
+    if mem == nil
+      return abi.e_outofmemory
+    end
+    lb.buf = mem
+    lb.cap = new_cap
+    lb.hglobal = bitcast[Usize](mem)
+  end
+  if lb.buf != nil and cb > 0
+    b = bitcast[Ptr[U8]](lb.buf)
+    ca.copy_bytes(&b[off], bitcast[Ptr[U8]](pv), cb.to_usize)
+  end
+  if end_pos > lb.len
+    lb.len = end_pos
+  end
+  if pcb_written != nil
+    bitcast[Ptr[U32]](pcb_written).* = cb
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_flush(_self_p: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_set_size(self_p: Ptr[Void], sz64: U64) -> I32
+  lb = bitcast[Ptr[MemLockBytes]](self_p)
+  sz = sz64.to_usize
+  if sz > lb.cap
+    mem = ca.heap_realloc(bitcast[Ptr[Void]?](lb.buf), sz)
+    if mem == nil
+      return abi.e_outofmemory
+    end
+    lb.buf = mem
+    lb.cap = sz
+    lb.hglobal = bitcast[Usize](mem)
+  end
+  lb.len = sz
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_lock(_self_p: Ptr[Void], _off: U64, _cb: U64, _typ: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_unlock(_self_p: Ptr[Void], _off: U64, _cb: U64, _typ: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def lb_stat(self_p: Ptr[Void], pstat: Ptr[StatStg]?, _grf: U32) -> I32
+  if pstat == nil
+    return ca.stg_e_invalidpointer
+  end
+  s = bitcast[Ptr[StatStg]](pstat)
+  lb = bitcast[Ptr[MemLockBytes]](self_p)
+  s.* = StatStg.zero()
+  s.stg_type = stgty_lockbytes
+  s.cb_size = lb.len.to_u64
+  abi.s_ok
+end
+
+g_lb_vtbl: ILockBytesVtbl = ILockBytesVtbl {
+  query_interface: &lb_qi,
+  add_ref: &lb_add_ref,
+  release: &lb_release,
+  read_at: &lb_read_at,
+  write_at: &lb_write_at,
+  flush: &lb_flush,
+  set_size: &lb_set_size,
+  lock_region: &lb_lock,
+  unlock_region: &lb_unlock,
+  stat: &lb_stat,
+}
+
+@[nogc]
+def create_ilock_bytes_on_hglobal(hglobal: Usize, delete_on_release: I32, pplkbyt: Ptr[Ptr[Void]?]?) -> I32
+  if pplkbyt == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pplkbyt)
+  out.* = nil
+  mem = ca.heap_alloc(sizeof[MemLockBytes]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  lb = bitcast[Ptr[MemLockBytes]](mem)
+  lb.* = MemLockBytes.zero()
+  lb.lp_vtbl = bitcast[Ptr[Void]](&g_lb_vtbl)
+  lb.ref_count = 1
+  if delete_on_release != 0
+    lb.delete_on_release = 1
+  end
+  lb.hglobal = hglobal
+  if hglobal == 0
+    b = ca.heap_alloc(256)
+    if b != nil
+      lb.buf = b
+      lb.cap = 256
+      lb.hglobal = bitcast[Usize](b)
+    end
+  end
+  out.* = bitcast[Ptr[Void]?](lb)
+  abi.s_ok
+end
+
+@[nogc]
+def get_hglobal_from_ilock_bytes(plkbyt: Ptr[Void]?, phglobal: Ptr[Usize]?) -> I32
+  if phglobal == nil or plkbyt == nil
+    return abi.e_invalidarg
+  end
+  obj = bitcast[Ptr[ca.ComObject]](plkbyt)
+  if bitcast[Usize](obj.lp_vtbl) != bitcast[Usize](&g_lb_vtbl)
+    return abi.e_invalidarg
+  end
+  lb = bitcast[Ptr[MemLockBytes]](plkbyt)
+  bitcast[Ptr[Usize]](phglobal).* = lb.hglobal
+  abi.s_ok
+end
+
+# ============================================================================
+# In-Memory Compound IStorage
+# ============================================================================
+
+@[repr(C)]
+struct IStorageVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  create_stream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, U32, U32, U32, Ptr[Ptr[Void]?]) -> I32
+  open_stream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[Void]?, U32, U32, Ptr[Ptr[Void]?]) -> I32
+  create_storage: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, U32, U32, U32, Ptr[Ptr[Void]?]) -> I32
+  open_storage: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[Void]?, U32, Ptr[Void]?, U32, Ptr[Ptr[Void]?]) -> I32
+  copy_to: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Guid]?, Ptr[Void]?, Ptr[Void]?) -> I32
+  move_element_to: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[Void]?, Ptr[U16]?, U32) -> I32
+  commit: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  revert: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  enum_elements: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?, U32, Ptr[Ptr[Void]?]) -> I32
+  destroy_element: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?) -> I32
+  rename_element: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[U16]?) -> I32
+  set_element_times: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[FileTime]?, Ptr[FileTime]?, Ptr[FileTime]?) -> I32
+  set_class: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?) -> I32
+  set_state_bits: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> I32
+  stat: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[StatStg]?, U32) -> I32
+end
+
+const max_stg_children: Usize = 16
+
+@[repr(C)]
+struct StgChild
+  used: U32
+  is_storage: U32
+  name: StaticArray[U16, 32]
+  obj: Ptr[Void]?
+end
+
+@[repr(C)]
+struct MemStorage
+  lp_vtbl: Ptr[Void]
+  ref_count: U32
+  clsid: Guid
+  state_bits: U32
+  name: StaticArray[U16, 64]
+  children: StaticArray[StgChild, 16]
+end
+
+@[repr(C)]
+struct DocfileSlot
+  in_use: Bool
+  name: StaticArray[U16, 64]
+  stg: Ptr[Void]?
+end
+
+const max_docfiles: Usize = 16
+g_stg_lock: U32 = 0
+g_docfiles: StaticArray[DocfileSlot, 16] = StaticArray[DocfileSlot, 16].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def stg_add_ref(self_p: Ptr[Void]) -> U32
+  s = bitcast[Ptr[MemStorage]](self_p)
+  s.ref_count += 1
+  s.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_release(self_p: Ptr[Void]) -> U32
+  s = bitcast[Ptr[MemStorage]](self_p)
+  if s.ref_count > 1
+    s.ref_count -= 1
+    return s.ref_count
+  end
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used != 0
+      _ = ca.unk_release(s.children[i].obj)
+    end
+    i += 1
+  end
+  ca.heap_free(bitcast[Ptr[Void]?](self_p))
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, ca.iid_istorage)
+    _ = stg_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_create_stream(self_p: Ptr[Void], name: Ptr[U16]?, _grf: U32, _r1: U32, _r2: U32, ppstm: Ptr[Ptr[Void]?]) -> I32
+  ppstm.* = nil
+  if name == nil
+    return ca.stg_e_invalidparameter
+  end
+  s = bitcast[Ptr[MemStorage]](self_p)
+  stm: Ptr[Void]? = nil
+  hr = create_stream_on_hglobal(0, 1, &stm)
+  if hr != abi.s_ok
+    return hr
+  end
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used == 0
+      s.children[i].used = 1
+      s.children[i].is_storage = 0
+      ca.copy_name_w(&s.children[i].name[0], 32, name)
+      s.children[i].obj = stm
+      _ = ca.unk_add_ref(stm)
+      ppstm.* = stm
+      return abi.s_ok
+    end
+    i += 1
+  end
+  _ = ca.unk_release(stm)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_open_stream(self_p: Ptr[Void], name: Ptr[U16]?, _res: Ptr[Void]?, _grf: U32, _r2: U32, ppstm: Ptr[Ptr[Void]?]) -> I32
+  ppstm.* = nil
+  s = bitcast[Ptr[MemStorage]](self_p)
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used != 0 and s.children[i].is_storage == 0 and ca.eql_name_w(&s.children[i].name[0], 32, name)
+      if s.children[i].obj != nil
+        _ = ca.unk_add_ref(s.children[i].obj)
+        ppstm.* = s.children[i].obj
+        return abi.s_ok
+      end
+    end
+    i += 1
+  end
+  ca.stg_e_filenotfound
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_open_sub_storage(self_p: Ptr[Void], name: Ptr[U16]?, _pri: Ptr[Void]?, _grf: U32, _snb: Ptr[Void]?, _res: U32, ppstg: Ptr[Ptr[Void]?]) -> I32
+  ppstg.* = nil
+  s = bitcast[Ptr[MemStorage]](self_p)
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used != 0 and s.children[i].is_storage != 0 and ca.eql_name_w(&s.children[i].name[0], 32, name)
+      if s.children[i].obj != nil
+        _ = ca.unk_add_ref(s.children[i].obj)
+        ppstg.* = s.children[i].obj
+        return abi.s_ok
+      end
+    end
+    i += 1
+  end
+  ca.stg_e_filenotfound
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_copy_to(_self_p: Ptr[Void], _c: U32, _r: Ptr[Guid]?, _s: Ptr[Void]?, _d: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_move_element_to(_self_p: Ptr[Void], _n: Ptr[U16]?, _d: Ptr[Void]?, _dn: Ptr[U16]?, _f: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_commit(_self_p: Ptr[Void], _f: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_revert(_self_p: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_enum_elements(_self_p: Ptr[Void], _r1: U32, _res: Ptr[Void]?, _r2: U32, ppenum: Ptr[Ptr[Void]?]) -> I32
+  ppenum.* = nil
+  abi.e_notimpl
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_destroy_element(self_p: Ptr[Void], name: Ptr[U16]?) -> I32
+  s = bitcast[Ptr[MemStorage]](self_p)
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used != 0 and ca.eql_name_w(&s.children[i].name[0], 32, name)
+      _ = ca.unk_release(s.children[i].obj)
+      s.children[i] = StgChild.zero()
+      return abi.s_ok
+    end
+    i += 1
+  end
+  ca.stg_e_filenotfound
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_rename_element(self_p: Ptr[Void], old_name: Ptr[U16]?, new_name: Ptr[U16]?) -> I32
+  s = bitcast[Ptr[MemStorage]](self_p)
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used != 0 and ca.eql_name_w(&s.children[i].name[0], 32, old_name)
+      ca.copy_name_w(&s.children[i].name[0], 32, new_name)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  ca.stg_e_filenotfound
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_set_element_times(_self_p: Ptr[Void], _n: Ptr[U16]?, _c: Ptr[FileTime]?, _a: Ptr[FileTime]?, _m: Ptr[FileTime]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_set_class(self_p: Ptr[Void], clsid: Ptr[Guid]?) -> I32
+  s = bitcast[Ptr[MemStorage]](self_p)
+  if clsid != nil
+    s.clsid = bitcast[Ptr[Guid]](clsid).*
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_set_state_bits(self_p: Ptr[Void], bits: U32, mask: U32) -> I32
+  s = bitcast[Ptr[MemStorage]](self_p)
+  s.state_bits = (s.state_bits & (~mask)) | (bits & mask)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_stat(self_p: Ptr[Void], pstat: Ptr[StatStg]?, _grf: U32) -> I32
+  if pstat == nil
+    return ca.stg_e_invalidpointer
+  end
+  stat = bitcast[Ptr[StatStg]](pstat)
+  s = bitcast[Ptr[MemStorage]](self_p)
+  stat.* = StatStg.zero()
+  stat.stg_type = stgty_storage
+  stat.clsid = s.clsid
+  stat.grf_state_bits = s.state_bits
+  abi.s_ok
+end
+
+g_stg_vtbl: IStorageVtbl = IStorageVtbl {
+  query_interface: &stg_qi,
+  add_ref: &stg_add_ref,
+  release: &stg_release,
+  create_stream: &stg_create_stream,
+  open_stream: &stg_open_stream,
+  create_storage: &stg_create_sub_storage,
+  open_storage: &stg_open_sub_storage,
+  copy_to: &stg_copy_to,
+  move_element_to: &stg_move_element_to,
+  commit: &stg_commit,
+  revert: &stg_revert,
+  enum_elements: &stg_enum_elements,
+  destroy_element: &stg_destroy_element,
+  rename_element: &stg_rename_element,
+  set_element_times: &stg_set_element_times,
+  set_class: &stg_set_class,
+  set_state_bits: &stg_set_state_bits,
+  stat: &stg_stat,
+}
+
+@[nogc]
+def stg_create_docfile(pwcs_name: Ptr[U16]?, _grf: U32, _res: U32, ppstg_open: Ptr[Ptr[Void]?]?) -> I32
+  if ppstg_open == nil
+    return ca.stg_e_invalidpointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppstg_open)
+  out.* = nil
+  mem = ca.heap_alloc(sizeof[MemStorage]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  s = bitcast[Ptr[MemStorage]](mem)
+  s.* = MemStorage.zero()
+  s.lp_vtbl = bitcast[Ptr[Void]](&g_stg_vtbl)
+  s.ref_count = 1
+  s.clsid = ca.guid_null
+  ca.copy_name_w(&s.name[0], 64, pwcs_name)
+
+  if pwcs_name != nil and ca.len_w(pwcs_name) > 0
+    abi.spin_lock(&g_stg_lock)
+    i: Usize = 0
+    while i < max_docfiles
+      if !g_docfiles[i].in_use or ca.eql_name_w(&g_docfiles[i].name[0], 64, pwcs_name)
+        if g_docfiles[i].in_use
+          _ = ca.unk_release(g_docfiles[i].stg)
+        end
+        g_docfiles[i].in_use = true
+        ca.copy_name_w(&g_docfiles[i].name[0], 64, pwcs_name)
+        g_docfiles[i].stg = bitcast[Ptr[Void]?](s)
+        _ = ca.unk_add_ref(bitcast[Ptr[Void]?](s))
+        break
+      end
+      i += 1
+    end
+    abi.spin_unlock(&g_stg_lock)
+  end
+
+  out.* = bitcast[Ptr[Void]?](s)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stg_create_sub_storage(self_p: Ptr[Void], name: Ptr[U16]?, _grf: U32, _r1: U32, _r2: U32, ppstg: Ptr[Ptr[Void]?]) -> I32
+  ppstg.* = nil
+  s = bitcast[Ptr[MemStorage]](self_p)
+  sub: Ptr[Void]? = nil
+  hr = stg_create_docfile(name, 0, 0, &sub)
+  if hr != abi.s_ok
+    return hr
+  end
+  i: Usize = 0
+  while i < max_stg_children
+    if s.children[i].used == 0
+      s.children[i].used = 1
+      s.children[i].is_storage = 1
+      ca.copy_name_w(&s.children[i].name[0], 32, name)
+      s.children[i].obj = sub
+      _ = ca.unk_add_ref(sub)
+      ppstg.* = sub
+      return abi.s_ok
+    end
+    i += 1
+  end
+  _ = ca.unk_release(sub)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def stg_open_storage(pwcs_name: Ptr[U16]?, _pri: Ptr[Void]?, _grf: U32, _snb: Ptr[Void]?, _res: U32, ppstg_open: Ptr[Ptr[Void]?]?) -> I32
+  if ppstg_open == nil
+    return ca.stg_e_invalidpointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppstg_open)
+  out.* = nil
+  if pwcs_name == nil
+    return ca.stg_e_invalidparameter
+  end
+  abi.spin_lock(&g_stg_lock)
+  found: Ptr[Void]? = nil
+  i: Usize = 0
+  while i < max_docfiles
+    if g_docfiles[i].in_use and ca.eql_name_w(&g_docfiles[i].name[0], 64, pwcs_name)
+      found = g_docfiles[i].stg
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_stg_lock)
+  if found != nil
+    _ = ca.unk_add_ref(found)
+    out.* = found
+    return abi.s_ok
+  end
+  ca.stg_e_filenotfound
+end
+
+@[nogc]
+def stg_is_storage_file(pwcs_name: Ptr[U16]?) -> I32
+  if pwcs_name == nil
+    return ca.stg_e_invalidparameter
+  end
+  abi.spin_lock(&g_stg_lock)
+  found = false
+  i: Usize = 0
+  while i < max_docfiles
+    if g_docfiles[i].in_use and ca.eql_name_w(&g_docfiles[i].name[0], 64, pwcs_name)
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_stg_lock)
+  if found
+    return abi.s_ok
+  end
+  abi.s_false
+end
+
+@[nogc]
+def read_class_stg(pstg: Ptr[Void]?, pclsid: Ptr[Guid]?) -> I32
+  if pclsid == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Guid]](pclsid)
+  out.* = ca.guid_null
+  if pstg == nil
+    return abi.e_invalidarg
+  end
+  p = bitcast[Ptr[Void]](pstg)
+  obj = bitcast[Ptr[ca.ComObject]](p)
+  vtbl = bitcast[Ptr[IStorageVtbl]](obj.lp_vtbl)
+  stat = StatStg.zero()
+  hr = vtbl.stat(p, &stat, 1)
+  if hr == abi.s_ok
+    out.* = stat.clsid
+  end
+  hr
+end
+
+@[nogc]
+def write_class_stg(pstg: Ptr[Void]?, rclsid: Ptr[Guid]?) -> I32
+  if pstg == nil or rclsid == nil
+    return abi.e_invalidarg
+  end
+  p = bitcast[Ptr[Void]](pstg)
+  obj = bitcast[Ptr[ca.ComObject]](p)
+  vtbl = bitcast[Ptr[IStorageVtbl]](obj.lp_vtbl)
+  vtbl.set_class(p, rclsid)
+end
+
+@[nogc]
+def read_class_stm(pstm: Ptr[Void]?, pclsid: Ptr[Guid]?) -> I32
+  if pclsid == nil or pstm == nil
+    return abi.e_invalidarg
+  end
+  p = bitcast[Ptr[Void]](pstm)
+  obj = bitcast[Ptr[ca.ComObject]](p)
+  vtbl = bitcast[Ptr[IStreamVtbl]](obj.lp_vtbl)
+  got: U32 = 0
+  hr = vtbl.read(p, bitcast[Ptr[Void]?](pclsid), sizeof[Guid]().to_u32, &got)
+  if hr != abi.s_ok or got != sizeof[Guid]().to_u32
+    return ca.stg_e_seekerror
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def write_class_stm(pstm: Ptr[Void]?, rclsid: Ptr[Guid]?) -> I32
+  if pstm == nil or rclsid == nil
+    return abi.e_invalidarg
+  end
+  p = bitcast[Ptr[Void]](pstm)
+  obj = bitcast[Ptr[ca.ComObject]](p)
+  vtbl = bitcast[Ptr[IStreamVtbl]](obj.lp_vtbl)
+  put: U32 = 0
+  vtbl.write(p, bitcast[Ptr[Void]?](rclsid), sizeof[Guid]().to_u32, &put)
+end
+
+# ============================================================================
+# Monikers, BindCtx & Running Object Table (ROT)
+# ============================================================================
+
+@[repr(C)]
+struct BindCtxImpl
+  hdr: SimpleRefHeader
+end
+
+@[repr(C)]
+struct MonikerImpl
+  hdr: SimpleRefHeader
+  kind: U32
+  name: StaticArray[U16, 128]
+end
+
+@[nogc]
+def create_bind_ctx(reserved: U32, ppbc: Ptr[Ptr[Void]?]?) -> I32
+  if reserved != 0
+    return abi.e_invalidarg
+  end
+  if ppbc == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppbc)
+  out.* = nil
+  mem = ca.heap_alloc(sizeof[BindCtxImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  bc = bitcast[Ptr[BindCtxImpl]](mem)
+  bc.* = BindCtxImpl.zero()
+  bc.hdr.lp_vtbl = bitcast[Ptr[Void]](&g_simple_ref_vtbl)
+  bc.hdr.ref_count = 1
+  bc.hdr.extra_iid = ca.iid_ibind_ctx
+  out.* = bitcast[Ptr[Void]?](bc)
+  abi.s_ok
+end
+
+@[nogc]
+def create_file_moniker(path: Ptr[U16]?, ppmk: Ptr[Ptr[Void]?]?) -> I32
+  if ppmk == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppmk)
+  out.* = nil
+  if path == nil or ca.len_w(path) == 0
+    return ca.mk_e_syntax
+  end
+  mem = ca.heap_alloc(sizeof[MonikerImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  mk = bitcast[Ptr[MonikerImpl]](mem)
+  mk.* = MonikerImpl.zero()
+  mk.hdr.lp_vtbl = bitcast[Ptr[Void]](&g_simple_ref_vtbl)
+  mk.hdr.ref_count = 1
+  mk.hdr.extra_iid = ca.iid_imoniker
+  mk.kind = 1
+  ca.copy_name_w(&mk.name[0], 128, path)
+  out.* = bitcast[Ptr[Void]?](mk)
+  abi.s_ok
+end
+
+@[nogc]
+def create_item_moniker(_delim: Ptr[U16]?, item: Ptr[U16]?, ppmk: Ptr[Ptr[Void]?]?) -> I32
+  if ppmk == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppmk)
+  out.* = nil
+  if item == nil
+    return abi.e_invalidarg
+  end
+  mem = ca.heap_alloc(sizeof[MonikerImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  mk = bitcast[Ptr[MonikerImpl]](mem)
+  mk.* = MonikerImpl.zero()
+  mk.hdr.lp_vtbl = bitcast[Ptr[Void]](&g_simple_ref_vtbl)
+  mk.hdr.ref_count = 1
+  mk.hdr.extra_iid = ca.iid_imoniker
+  mk.kind = 2
+  ca.copy_name_w(&mk.name[0], 128, item)
+  out.* = bitcast[Ptr[Void]?](mk)
+  abi.s_ok
+end
+
+@[repr(C)]
+struct IRunningObjectTableVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  register: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?, Ptr[Void]?, Ptr[U32]?) -> I32
+  revoke: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  is_running: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?) -> I32
+  get_object: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  note_change_time: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[FileTime]?) -> I32
+  get_time_of_last_change: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[FileTime]?) -> I32
+  enum_running: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> I32
+end
+
+const max_rot_entries: Usize = 32
+
+@[repr(C)]
+struct RotEntry
+  in_use: Bool
+  cookie: U32
+  obj: Ptr[Void]?
+  mk: Ptr[Void]?
+  ft: FileTime
+end
+
+g_rot_lock: U32 = 0
+g_rot_table: StaticArray[RotEntry, 32] = StaticArray[RotEntry, 32].zero()
+g_rot_seq: U32 = 0x2000
+
+@[callconv("winapi")]
+@[nogc]
+def rot_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, ca.iid_irunning_object_table)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_add_ref(_self_p: Ptr[Void]) -> U32
+  1
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_release(_self_p: Ptr[Void]) -> U32
+  1
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_register(_self_p: Ptr[Void], _grf: U32, punk: Ptr[Void]?, pmk: Ptr[Void]?, pdw_reg: Ptr[U32]?) -> I32
+  if pdw_reg == nil
+    return abi.e_pointer
+  end
+  if punk == nil or pmk == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_rot_lock)
+  i: Usize = 0
+  while i < max_rot_entries
+    if !g_rot_table[i].in_use
+      c = g_rot_seq
+      g_rot_seq += 1
+      g_rot_table[i] = RotEntry.zero()
+      g_rot_table[i].in_use = true
+      g_rot_table[i].cookie = c
+      g_rot_table[i].obj = punk
+      g_rot_table[i].mk = pmk
+      _ = ca.unk_add_ref(punk)
+      _ = ca.unk_add_ref(pmk)
+      bitcast[Ptr[U32]](pdw_reg).* = c
+      abi.spin_unlock(&g_rot_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rot_lock)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_revoke(_self_p: Ptr[Void], cookie: U32) -> I32
+  abi.spin_lock(&g_rot_lock)
+  obj: Ptr[Void]? = nil
+  mk: Ptr[Void]? = nil
+  found = false
+  i: Usize = 0
+  while i < max_rot_entries
+    if g_rot_table[i].in_use and g_rot_table[i].cookie == cookie
+      obj = g_rot_table[i].obj
+      mk = g_rot_table[i].mk
+      g_rot_table[i] = RotEntry.zero()
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rot_lock)
+  if !found
+    return abi.e_invalidarg
+  end
+  _ = ca.unk_release(obj)
+  _ = ca.unk_release(mk)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_is_running(_self_p: Ptr[Void], pmk: Ptr[Void]?) -> I32
+  if pmk == nil
+    return abi.e_invalidarg
+  end
+  mk_addr = bitcast[Usize](pmk)
+  abi.spin_lock(&g_rot_lock)
+  found = false
+  i: Usize = 0
+  while i < max_rot_entries
+    if g_rot_table[i].in_use and bitcast[Usize](g_rot_table[i].mk) == mk_addr
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rot_lock)
+  if found
+    return abi.s_ok
+  end
+  abi.s_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_get_object(_self_p: Ptr[Void], pmk: Ptr[Void]?, ppunk: Ptr[Ptr[Void]?]) -> I32
+  ppunk.* = nil
+  if pmk == nil
+    return abi.e_invalidarg
+  end
+  mk_addr = bitcast[Usize](pmk)
+  abi.spin_lock(&g_rot_lock)
+  found: Ptr[Void]? = nil
+  i: Usize = 0
+  while i < max_rot_entries
+    if g_rot_table[i].in_use and bitcast[Usize](g_rot_table[i].mk) == mk_addr
+      found = g_rot_table[i].obj
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rot_lock)
+  if found != nil
+    _ = ca.unk_add_ref(found)
+    ppunk.* = found
+    return abi.s_ok
+  end
+  ca.mk_e_unavailable
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_note_change_time(_self_p: Ptr[Void], cookie: U32, pft: Ptr[FileTime]?) -> I32
+  if pft == nil
+    return abi.e_invalidarg
+  end
+  ft = bitcast[Ptr[FileTime]](pft).*
+  abi.spin_lock(&g_rot_lock)
+  found = false
+  i: Usize = 0
+  while i < max_rot_entries
+    if g_rot_table[i].in_use and g_rot_table[i].cookie == cookie
+      g_rot_table[i].ft = ft
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rot_lock)
+  if found
+    return abi.s_ok
+  end
+  abi.e_invalidarg
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_get_time_of_last_change(_self_p: Ptr[Void], pmk: Ptr[Void]?, pft: Ptr[FileTime]?) -> I32
+  if pft == nil or pmk == nil
+    return abi.e_invalidarg
+  end
+  mk_addr = bitcast[Usize](pmk)
+  abi.spin_lock(&g_rot_lock)
+  found = false
+  out_ft = FileTime.zero()
+  i: Usize = 0
+  while i < max_rot_entries
+    if g_rot_table[i].in_use and bitcast[Usize](g_rot_table[i].mk) == mk_addr
+      out_ft = g_rot_table[i].ft
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rot_lock)
+  if found
+    bitcast[Ptr[FileTime]](pft).* = out_ft
+    return abi.s_ok
+  end
+  ca.mk_e_unavailable
+end
+
+@[callconv("winapi")]
+@[nogc]
+def rot_enum_running(_self_p: Ptr[Void], ppenum: Ptr[Ptr[Void]?]) -> I32
+  ppenum.* = nil
+  abi.e_notimpl
+end
+
+g_rot_vtbl: IRunningObjectTableVtbl = IRunningObjectTableVtbl {
+  query_interface: &rot_qi,
+  add_ref: &rot_add_ref,
+  release: &rot_release,
+  register: &rot_register,
+  revoke: &rot_revoke,
+  is_running: &rot_is_running,
+  get_object: &rot_get_object,
+  note_change_time: &rot_note_change_time,
+  get_time_of_last_change: &rot_get_time_of_last_change,
+  enum_running: &rot_enum_running,
+}
+
+g_rot_singleton: ca.ComObject = ca.ComObject {
+  lp_vtbl: bitcast[Ptr[Void]](&g_rot_vtbl),
+}
+
+@[nogc]
+def get_running_object_table(reserved: U32, pprot: Ptr[Ptr[Void]?]?) -> I32
+  if reserved != 0
+    return abi.e_invalidarg
+  end
+  if pprot == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](pprot).* = bitcast[Ptr[Void]?](&g_rot_singleton)
+  abi.s_ok
+end
+
+@[nogc]
+def release_stg_medium(p_med: Ptr[StgMedium]?) -> Void
+  if p_med == nil
+    return
+  end
+  m = bitcast[Ptr[StgMedium]](p_med)
+  if m.p_unk_for_release != nil
+    _ = ca.unk_release(m.p_unk_for_release)
+  elsif m.tymed == tymed_hglobal or m.tymed == tymed_file
+    if m.handle != 0
+      hp = bitcast[Ptr[Void]?](m.handle)
+      if ca.heap_did_alloc(hp) == 1
+        ca.heap_free(hp)
+      end
+    end
+  elsif m.tymed == tymed_istream or m.tymed == tymed_istorage
+    if m.handle != 0
+      _ = ca.unk_release(bitcast[Ptr[Void]?](m.handle))
+    end
+  end
+  m.* = StgMedium.zero()
+end

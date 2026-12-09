@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone GDI software rasterizer, ROP3 BitBlt/StretchBlt, and BMP v3 encoder tests.
+
+import "std/test" as t
+import "win/win_types" as wt
+
+const rop_srccopy: U32 = 0x00CC0020
+const rop_notsrccopy: U32 = 0x00330008
+const rop_srcinvert: U32 = 0x00660046
+const rop_blackness: U32 = 0x00000042
+const rop_whiteness: U32 = 0x00FF0062
+
+# 64x64 surface buffers kept in static storage so test stack frames stay small.
+g_surf_a: StaticArray[U32, 4096] = StaticArray[U32, 4096].zero()
+g_surf_b: StaticArray[U32, 4096] = StaticArray[U32, 4096].zero()
+g_bmp_out: StaticArray[U8, 16438] = StaticArray[U8, 16438].zero()
+
+struct RasterSurface
+  width: U32
+  height: U32
+  pixels: Ptr[U32]
+end
+
+@[nogc]
+def surf_clear(s: Ptr[RasterSurface], argb: U32) -> Void
+  total = s.width.to_usize * s.height.to_usize
+  i: Usize = 0
+  while i < total
+    s.pixels[i] = argb
+    i += 1
+  end
+end
+
+@[nogc]
+def surf_put_pixel(s: Ptr[RasterSurface], x: I32, y: I32, argb: U32) -> Void
+  if x < 0 or y < 0
+    return
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= s.width or uy >= s.height
+    return
+  end
+  s.pixels[uy.to_usize * s.width.to_usize + ux.to_usize] = argb
+end
+
+@[nogc]
+def surf_get_pixel(s: Ptr[RasterSurface], x: I32, y: I32) -> U32
+  if x < 0 or y < 0
+    return 0
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= s.width or uy >= s.height
+    return 0
+  end
+  s.pixels[uy.to_usize * s.width.to_usize + ux.to_usize]
+end
+
+@[nogc]
+def surf_blend_pixel(s: Ptr[RasterSurface], x: I32, y: I32, src: U32) -> Void
+  if x < 0 or y < 0
+    return
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= s.width or uy >= s.height
+    return
+  end
+  sa = (src >> 24) & 0xFF
+  if sa == 0
+    return
+  end
+  idx = uy.to_usize * s.width.to_usize + ux.to_usize
+  if sa == 255
+    s.pixels[idx] = src
+    return
+  end
+  dst = s.pixels[idx]
+  inv = 255 - sa
+  r = (((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * inv) / 255
+  g = (((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * inv) / 255
+  b = ((src & 0xFF) * sa + (dst & 0xFF) * inv) / 255
+  s.pixels[idx] = 0xFF000000 | (r << 16) | (g << 8) | b
+end
+
+@[nogc]
+def edge_fn(ax: I32, ay: I32, bx: I32, by: I32, px: I32, py: I32) -> I64
+  (px - ax).to_i64 * (by - ay).to_i64 - (py - ay).to_i64 * (bx - ax).to_i64
+end
+
+@[nogc]
+def surf_fill_triangle(s: Ptr[RasterSurface], x0: I32, y0: I32, x1: I32, y1: I32, x2: I32, y2: I32, argb: U32) -> Void
+  min_x = wt.max_i32(0, wt.min_i32(x0, wt.min_i32(x1, x2)))
+  min_y = wt.max_i32(0, wt.min_i32(y0, wt.min_i32(y1, y2)))
+  max_x = wt.min_i32(s.width.to_i32 - 1, wt.max_i32(x0, wt.max_i32(x1, x2)))
+  max_y = wt.min_i32(s.height.to_i32 - 1, wt.max_i32(y0, wt.max_i32(y1, y2)))
+  if max_x < min_x or max_y < min_y
+    return
+  end
+  area = edge_fn(x0, y0, x1, y1, x2, y2)
+  if area == 0
+    return
+  end
+  sign: I64 = -1
+  if area > 0
+    sign = 1
+  end
+  py = min_y
+  while py <= max_y
+    px = min_x
+    while px <= max_x
+      w0 = edge_fn(x1, y1, x2, y2, px, py) * sign
+      w1 = edge_fn(x2, y2, x0, y0, px, py) * sign
+      w2 = edge_fn(x0, y0, x1, y1, px, py) * sign
+      if w0 >= 0 and w1 >= 0 and w2 >= 0
+        surf_put_pixel(s, px, py, argb)
+      end
+      px += 1
+    end
+    py += 1
+  end
+end
+
+@[nogc]
+def surf_bit_blt(dst: Ptr[RasterSurface], dx: I32, dy: I32, w: I32, h: I32, src: Ptr[RasterSurface], sx: I32, sy: I32, rop: U32) -> Void
+  row: I32 = 0
+  while row < h
+    col: I32 = 0
+    while col < w
+      sp = surf_get_pixel(src, sx + col, sy + row)
+      dp = surf_get_pixel(dst, dx + col, dy + row)
+      out = sp
+      if rop == rop_notsrccopy
+        out = 0xFF000000 | ((0xFFFFFFFF.to_u32 ^ sp) & 0x00FFFFFF)
+      elsif rop == rop_srcinvert
+        out = 0xFF000000 | ((sp ^ dp) & 0x00FFFFFF)
+      elsif rop == rop_blackness
+        out = 0xFF000000
+      elsif rop == rop_whiteness
+        out = 0xFFFFFFFF
+      end
+      surf_put_pixel(dst, dx + col, dy + row, out)
+      col += 1
+    end
+    row += 1
+  end
+end
+
+@[nogc]
+def write_u16_le(dst: Ptr[U8], off: Usize, v: U16) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def write_u32_le(dst: Ptr[U8], off: Usize, v: U32) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+  dst[off + 2] = ((v >> 16) & 0xFF).to_u8
+  dst[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def surf_encode_bmp(s: Ptr[RasterSurface], out: Ptr[U8], cap: Usize) -> Usize
+  pixel_bytes = s.width.to_usize * s.height.to_usize * 4
+  total = 54 + pixel_bytes
+  if cap < total
+    return 0
+  end
+  i: Usize = 0
+  while i < 54
+    out[i] = 0
+    i += 1
+  end
+  out[0] = 'B'
+  out[1] = 'M'
+  write_u32_le(out, 2, total.to_u32)
+  write_u32_le(out, 10, 54)
+  write_u32_le(out, 14, 40)
+  write_u32_le(out, 18, s.width)
+  write_u32_le(out, 22, bitcast[U32](0 - s.height.to_i32))
+  write_u16_le(out, 26, 1)
+  write_u16_le(out, 28, 32)
+  write_u32_le(out, 34, pixel_bytes.to_u32)
+  px_count = s.width.to_usize * s.height.to_usize
+  pi: Usize = 0
+  while pi < px_count
+    write_u32_le(out, 54 + pi * 4, s.pixels[pi])
+    pi += 1
+  end
+  total
+end
+
+def test_gdi_raster_shapes_triangle_blend_rop3_and_bmp_encode() -> Void
+  s = RasterSurface.new(64, 64, &g_surf_a[0])
+  surf_clear(&s, 0xFF000080)
+  surf_fill_triangle(&s, 32, 8, 56, 56, 8, 56, 0xFFFF4020)
+  t.assert_eq_i64(0xFF000080, surf_get_pixel(&s, 0, 0).to_i64, "background clear")
+  t.assert_eq_i64(0xFFFF4020, surf_get_pixel(&s, 32, 32).to_i64, "triangle interior")
+
+  surf_blend_pixel(&s, 32, 32, 0x80000000)
+  t.assert(((surf_get_pixel(&s, 32, 32) >> 16) & 0xFF) < 200, "alpha darkened red channel")
+
+  dst = RasterSurface.new(64, 64, &g_surf_b[0])
+  surf_bit_blt(&dst, 0, 0, 64, 64, &s, 0, 0, rop_notsrccopy)
+  t.assert_eq_i64(0xFFFFFF7F, surf_get_pixel(&dst, 0, 0).to_i64, "NOTSRCCOPY")
+
+  bmp_len = surf_encode_bmp(&s, &g_bmp_out[0], 16438)
+  t.assert_eq_i64(16438, bmp_len.to_i64, "bmp byte count")
+  t.assert(g_bmp_out[0] == 'B' and g_bmp_out[1] == 'M', "BM signature")
+end

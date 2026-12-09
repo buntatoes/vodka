@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for core/sec_*.hln security, registry, SCM, CryptoAPI, ETW, Creds, LSA modules.
+
+import "std/test" as t
+import "core/sec_types" as st
+import "core/sec_sid" as ssid
+import "core/sec_token" as stok
+import "core/sec_reg" as sreg
+import "core/sec_scm" as sscm
+import "core/sec_crypto" as scry
+import "core/sec_etw" as setw
+import "core/sec_lsa" as slsa
+
+def test_sec_core_sid_acl_and_security_descriptor_round_trip() -> Void
+  admin_words = StaticArray[U32, 8].zero()
+  admin_sid = bitcast[Ptr[U8]](&admin_words[0])
+  admin_cb: U32 = 32
+  t.assert(ssid.create_well_known_sid(ssid.win_builtin_administrators_sid, nil, bitcast[Ptr[U8]?](admin_sid), &admin_cb), "create admin sid")
+  t.assert_eq_u64(admin_cb.to_u64, 16, "admin sid size")
+  t.assert(ssid.is_valid_sid(bitcast[Ptr[Void]?](admin_sid)), "valid admin sid")
+
+  sid_str: Ptr[U8]? = nil
+  t.assert(ssid.convert_sid_to_string_sid_a(bitcast[Ptr[Void]?](admin_sid), &sid_str), "sid to string a")
+  t.assert(sid_str != nil, "sid str non-nil")
+  sp = bitcast[Ptr[U8]](sid_str)
+  exp = "S-1-5-32-544"
+  t.assert(st.mem_eql(sp, exp.cstr, exp.len) and sp[exp.len] == 0, "sid string matches S-1-5-32-544")
+
+  parsed_sid: Ptr[Void]? = nil
+  t.assert(ssid.convert_string_sid_to_sid_a(bitcast[Ptr[U8]?](exp.cstr), &parsed_sid), "string to sid a")
+  t.assert(ssid.equal_sid(bitcast[Ptr[Void]?](admin_sid), parsed_sid), "parsed sid equals admin sid")
+  _ = ssid.free_sid(parsed_sid)
+
+  users_words = StaticArray[U32, 8].zero()
+  users_sid = bitcast[Ptr[U8]](&users_words[0])
+  users_cb: U32 = 32
+  t.assert(ssid.create_well_known_sid(ssid.win_builtin_users_sid, nil, bitcast[Ptr[U8]?](users_sid), &users_cb), "create users sid")
+  t.assert(ssid.equal_prefix_sid(bitcast[Ptr[Void]?](admin_sid), bitcast[Ptr[Void]?](users_sid)), "equal prefix sid")
+  t.assert(!ssid.equal_sid(bitcast[Ptr[Void]?](admin_sid), bitcast[Ptr[Void]?](users_sid)), "unequal sid")
+
+  acl_words = StaticArray[U32, 32].zero()
+  acl_buf = bitcast[Ptr[U8]](&acl_words[0])
+  t.assert(ssid.initialize_acl(bitcast[Ptr[U8]?](acl_buf), 128, ssid.acl_revision.to_u32), "init acl")
+  t.assert(ssid.is_valid_acl(bitcast[Ptr[Void]?](acl_buf)), "valid acl")
+  t.assert(ssid.add_access_allowed_ace(bitcast[Ptr[Void]?](acl_buf), ssid.acl_revision.to_u32, 0x10000000, bitcast[Ptr[Void]?](admin_sid)), "add allowed ace")
+  t.assert(ssid.add_access_denied_ace(bitcast[Ptr[Void]?](acl_buf), ssid.acl_revision.to_u32, 0x40000000, bitcast[Ptr[Void]?](users_sid)), "add denied ace")
+
+  size_info = AclSizeInformation.zero()
+  t.assert(ssid.get_acl_information(bitcast[Ptr[Void]?](acl_buf), bitcast[Ptr[Void]?](&size_info), sizeof[AclSizeInformation]().to_u32, ssid.acl_size_information), "get acl info")
+  t.assert_eq_u64(size_info.ace_count.to_u64, 2, "ace count 2")
+
+  ace0: Ptr[Void]? = nil
+  t.assert(ssid.get_ace(bitcast[Ptr[Void]?](acl_buf), 0, &ace0), "get ace 0")
+  hdr0 = bitcast[Ptr[AceHeader]](ace0)
+  t.assert_eq_u64(hdr0.ace_type.to_u64, ssid.access_allowed_ace_type.to_u64, "ace0 allowed")
+
+  sd = SecurityDescriptor.zero()
+  t.assert(ssid.initialize_security_descriptor(bitcast[Ptr[Void]?](&sd), ssid.security_descriptor_revision), "init sd")
+  t.assert(ssid.set_security_descriptor_owner(bitcast[Ptr[Void]?](&sd), bitcast[Ptr[Void]?](admin_sid), false), "set owner")
+  t.assert(ssid.set_security_descriptor_group(bitcast[Ptr[Void]?](&sd), bitcast[Ptr[Void]?](users_sid), false), "set group")
+  t.assert(ssid.set_security_descriptor_dacl(bitcast[Ptr[Void]?](&sd), true, bitcast[Ptr[AclHeader]?](acl_buf), false), "set dacl")
+  t.assert(ssid.is_valid_security_descriptor(bitcast[Ptr[Void]?](&sd)), "valid abs sd")
+
+  rel_words = StaticArray[U32, 64].zero()
+  rel_buf = bitcast[Ptr[U8]](&rel_words[0])
+  rel_len: U32 = 256
+  t.assert(ssid.make_self_relative_sd(bitcast[Ptr[Void]?](&sd), bitcast[Ptr[U8]?](rel_buf), &rel_len), "make self relative sd")
+  t.assert(ssid.is_valid_security_descriptor(bitcast[Ptr[Void]?](rel_buf)), "valid rel sd")
+
+  rel_owner: Ptr[Void]? = nil
+  def_flag: I32 = 0
+  t.assert(ssid.get_security_descriptor_owner(bitcast[Ptr[Void]?](rel_buf), &rel_owner, &def_flag), "get rel owner")
+  t.assert(ssid.equal_sid(bitcast[Ptr[Void]?](admin_sid), rel_owner), "rel owner equals admin")
+end
+
+def test_sec_core_registry_hierarchy_and_aw_interop() -> Void
+  cv_key: Usize = 0
+  rc = sreg.reg_open_key_ex_span(sreg.hkey_local_machine, st.span_from_str("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), 0, &cv_key)
+  t.assert_eq_i64(rc.to_i64, st.error_success.to_i64, "open HKLM CurrentVersion")
+
+  prod = StaticArray[U8, 64].zero()
+  prod_len: U32 = 64
+  val_type: U32 = 0
+  rc2 = sreg.reg_query_value_ex_span(cv_key, st.span_from_str("ProductName"), &val_type, bitcast[Ptr[U8]?](&prod[0]), &prod_len, false)
+  t.assert_eq_i64(rc2.to_i64, st.error_success.to_i64, "query ProductName")
+  t.assert_eq_u64(val_type.to_u64, sreg.reg_sz.to_u64, "REG_SZ")
+  win10 = "Windows 10"
+  t.assert(prod_len.to_usize == win10.len + 1 and st.mem_eql(&prod[0], win10.cstr, win10.len), "ProductName == Windows 10")
+  _ = sreg.reg_close_key(cv_key)
+
+  shelby_key: Usize = 0
+  disp: U32 = 0
+  rc3 = sreg.reg_create_key_ex_span(sreg.hkey_current_user, st.span_from_str("Software\\ShelbyCompany\\Garrison"), st.span_empty(), 0, &shelby_key, &disp)
+  t.assert_eq_i64(rc3.to_i64, st.error_success.to_i64, "create Shelby key")
+  t.assert_eq_u64(disp.to_u64, sreg.reg_created_new_key.to_u64, "created new key")
+
+  dir_val = "Thomas Shelby"
+  t.assert_eq_i64(sreg.reg_set_value_ex_span(shelby_key, st.span_from_str("Director"), sreg.reg_sz, bitcast[Ptr[U8]?](dir_val.cstr), 14, false).to_i64, st.error_success.to_i64, "set Director")
+
+  wbuf = StaticArray[U8, 64].zero()
+  wlen: U32 = 64
+  t.assert_eq_i64(sreg.reg_query_value_ex_span(shelby_key, st.span_from_str("Director"), &val_type, bitcast[Ptr[U8]?](&wbuf[0]), &wlen, true).to_i64, st.error_success.to_i64, "query Director W")
+  t.assert_eq_u64(wlen.to_u64, 28, "wlen 28")
+  t.assert_eq_u64(st.read_u16_le(&wbuf[0]).to_u64, 84, "first char T")
+  t.assert_eq_u64(st.read_u16_le(&wbuf[24]).to_u64, 121, "last char y")
+  t.assert_eq_u64(st.read_u16_le(&wbuf[26]).to_u64, 0, "nul term")
+
+  t.assert_eq_i64(sreg.reg_delete_value_span(shelby_key, st.span_from_str("Director")).to_i64, st.error_success.to_i64, "del value")
+  _ = sreg.reg_close_key(shelby_key)
+  t.assert_eq_i64(sreg.reg_delete_key_span(sreg.hkey_current_user, st.span_from_str("Software\\ShelbyCompany\\Garrison")).to_i64, st.error_success.to_i64, "del key")
+end
+
+def test_sec_core_scm_lifecycle_and_seeded_services() -> Void
+  scm = sscm.open_sc_manager(0xF003F)
+  t.assert(scm != 0, "open sc manager")
+
+  rpcss = sscm.open_service_span(scm, st.span_from_str("RpcSs"), 0x0004)
+  t.assert(rpcss != 0, "open RpcSs")
+  st_val = ServiceStatus.zero()
+  t.assert(sscm.query_service_status(rpcss, &st_val), "query RpcSs")
+  t.assert_eq_u64(st_val.current_state.to_u64, sscm.service_running.to_u64, "RpcSs running")
+  t.assert(sscm.close_service_handle(rpcss), "close RpcSs")
+
+  svc = sscm.create_service_span(
+    scm,
+    st.span_from_str("TolucaLakeSvc"),
+    st.span_from_str("Silent Hill Fog Daemon"),
+    0xF01FF,
+    sscm.service_win32_own_process,
+    sscm.service_demand_start,
+    sscm.service_error_normal,
+    st.span_from_str("C:\\Windows\\toluca.exe"),
+    st.span_from_str("LocalSystem")
+  )
+  t.assert(svc != 0, "create TolucaLakeSvc")
+  t.assert(sscm.start_service(svc), "start service")
+  t.assert(sscm.control_service(svc, sscm.service_control_pause, &st_val), "pause service")
+  t.assert_eq_u64(st_val.current_state.to_u64, sscm.service_paused.to_u64, "state paused")
+  t.assert(sscm.control_service(svc, sscm.service_control_continue, &st_val), "continue service")
+  t.assert_eq_u64(st_val.current_state.to_u64, sscm.service_running.to_u64, "state running")
+  t.assert(sscm.control_service(svc, sscm.service_control_stop, &st_val), "stop service")
+  t.assert_eq_u64(st_val.current_state.to_u64, sscm.service_stopped.to_u64, "state stopped")
+  t.assert(sscm.delete_service(svc), "delete service")
+  t.assert(sscm.close_service_handle(svc), "close svc")
+  t.assert(sscm.close_service_handle(scm), "close scm")
+end
+
+def test_sec_core_cryptoapi_nist_vectors_and_csprng() -> Void
+  prov: Usize = 0
+  t.assert(scry.crypt_acquire_context_span(&prov, st.span_from_str("TestContainer"), 24), "acquire ctx")
+
+  h256: Usize = 0
+  t.assert(scry.crypt_create_hash(prov, scry.calg_sha_256, &h256), "create sha256")
+  ab_str = "ab"
+  c_str = "c"
+  t.assert(scry.crypt_hash_data(h256, bitcast[Ptr[U8]?](ab_str.cstr), 2), "hash ab")
+  h256_dup: Usize = 0
+  t.assert(scry.crypt_duplicate_hash(h256, &h256_dup), "dup sha256")
+  t.assert(scry.crypt_hash_data(h256_dup, bitcast[Ptr[U8]?](c_str.cstr), 1), "hash c")
+
+  digest = StaticArray[U8, 32].zero()
+  dlen: U32 = 32
+  t.assert(scry.crypt_get_hash_param(h256_dup, scry.hp_hashval, bitcast[Ptr[U8]?](&digest[0]), &dlen), "get hashval")
+  t.assert_eq_u64(dlen.to_u64, 32, "sha256 len 32")
+  exp_sha256: StaticArray[U8, 32] = [
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+  ]
+  t.assert(st.mem_eql(&digest[0], &exp_sha256[0], 32), "SHA-256 NIST vector")
+  _ = scry.crypt_destroy_hash(h256_dup)
+  _ = scry.crypt_destroy_hash(h256)
+
+  abc = "abc"
+  md5_ctx = Md5Ctx.zero()
+  scry.md5_init(&md5_ctx)
+  scry.md5_update(&md5_ctx, bitcast[Ptr[U8]?](abc.cstr), 3)
+  scry.md5_final(&md5_ctx)
+  exp_md5: StaticArray[U8, 16] = [
+    0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72
+  ]
+  t.assert(st.mem_eql(&md5_ctx.digest[0], &exp_md5[0], 16), "MD5 NIST vector")
+
+  sha_ctx = AShaCtx.zero()
+  scry.sha_init(&sha_ctx)
+  scry.sha_update(&sha_ctx, bitcast[Ptr[U8]?](abc.cstr), 3)
+  sha1_out = StaticArray[U8, 20].zero()
+  scry.sha_final(&sha_ctx, bitcast[Ptr[U8]?](&sha1_out[0]))
+  exp_sha1: StaticArray[U8, 20] = [
+    0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
+    0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+  ]
+  t.assert(st.mem_eql(&sha1_out[0], &exp_sha1[0], 20), "SHA-1 NIST vector")
+
+  r1 = StaticArray[U8, 32].zero()
+  r2 = StaticArray[U8, 32].zero()
+  t.assert(scry.crypt_gen_random(prov, 32, bitcast[Ptr[U8]?](&r1[0])), "gen random 1")
+  t.assert(scry.crypt_gen_random(prov, 32, bitcast[Ptr[U8]?](&r2[0])), "gen random 2")
+  t.assert(!st.mem_eql(&r1[0], &r2[0], 32), "CSPRNG draws differ")
+  _ = scry.crypt_release_context(prov)
+end
+
+def test_sec_core_tokens_privs_etw_creds_and_lsa() -> Void
+  l1 = Luid.zero()
+  l2 = Luid.zero()
+  t.assert(stok.allocate_locally_unique_id(&l1), "alloc luid 1")
+  t.assert(stok.allocate_locally_unique_id(&l2), "alloc luid 2")
+  t.assert(l1.low_part != l2.low_part, "distinct luids")
+
+  dbg = Luid.zero()
+  t.assert(stok.lookup_privilege_value_span(st.span_from_str("SeDebugPrivilege"), &dbg), "lookup SeDebugPrivilege")
+  t.assert_eq_u64(dbg.low_part.to_u64, 20, "SeDebugPrivilege LUID 20")
+
+  tok: Usize = 0
+  t.assert(stok.open_process_token(0xFFFFFFFF.to_usize, 0x000F01FF, &tok), "open process token")
+  elev = StaticArray[U8, 4].zero()
+  rl: U32 = 0
+  t.assert(stok.get_token_information(tok, stok.token_elevation, bitcast[Ptr[U8]?](&elev[0]), 4, &rl), "get elevation")
+  t.assert_eq_u64(st.read_u32_le(&elev[0]).to_u64, 1, "elevated == 1")
+
+  is_admin: I32 = 0
+  t.assert(stok.check_token_membership(tok, bitcast[Ptr[Void]?](ssid.admin_sid()), &is_admin), "check admin membership")
+  t.assert_eq_i64(is_admin.to_i64, 1, "member of admins")
+  _ = stok.close_token_handle(tok)
+
+  t.assert(slsa.cred_write_span(0, 1, st.span_from_str("VodkaVault"), st.span_from_str("vodka"), st.span_from_str("session"), st.span_from_str("secret123"), 2), "cred write")
+  out_cred: Ptr[Void]? = nil
+  t.assert(slsa.cred_read_span(st.span_from_str("VodkaVault"), 1, false, &out_cred), "cred read")
+  ca = bitcast[Ptr[CredentialA]](out_cred)
+  t.assert_eq_u64(ca.credential_blob_size.to_u64, 9, "cred blob len 9")
+  slsa.cred_free(out_cred)
+  t.assert(slsa.cred_delete_span(st.span_from_str("VodkaVault"), 1), "cred delete")
+
+  pol: Usize = 0
+  t.assert_eq_i64(slsa.lsa_open_policy(&pol).to_i64, st.status_success.to_i64, "lsa open policy")
+  t.assert_eq_u64(slsa.lsa_nt_status_to_win_error(st.status_success).to_u64, 0, "status to win error")
+  t.assert_eq_i64(slsa.lsa_close(pol).to_i64, st.status_success.to_i64, "lsa close")
+end

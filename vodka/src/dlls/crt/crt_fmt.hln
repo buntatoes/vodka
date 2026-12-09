@@ -1,0 +1,1121 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# C11 printf/scanf formatting and parsing using native H VaList and variadics.
+
+import "crt_impl" as ci
+import "crt/crt_compat" as crt
+import "crt/crt_core" as core
+import "crt/crt_stdio" as stdio
+
+const lmod_none: I32 = 0
+const lmod_hh: I32 = 1
+const lmod_h: I32 = 2
+const lmod_l: I32 = 3
+const lmod_ll: I32 = 4
+const lmod_z: I32 = 5
+
+struct FmtWriter
+  buf: Ptr[U8]?
+  cap: Usize
+  pos: Usize
+end
+
+@[nogc]
+def fw_put(w: Ptr[FmtWriter], ch: U8) -> Void
+  if w.buf != nil
+    dst = bitcast[Ptr[U8]](w.buf)
+    if w.cap > 0 and w.pos + 1 < w.cap
+      dst[w.pos] = ch
+    end
+  end
+  w.pos += 1
+end
+
+@[nogc]
+def fw_put_n(w: Ptr[FmtWriter], s: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    fw_put(w, s[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def fw_put_cstr(w: Ptr[FmtWriter], s: Ptr[U8]) -> Void
+  fw_put_n(w, s, ci.strlen_impl(s))
+end
+
+@[nogc]
+def fw_pad(w: Ptr[FmtWriter], ch: U8, count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    fw_put(w, ch)
+    i += 1
+  end
+end
+
+@[nogc]
+def fw_finish(w: Ptr[FmtWriter]) -> Void
+  if w.buf != nil and w.cap > 0
+    dst = bitcast[Ptr[U8]](w.buf)
+    idx = w.pos
+    if w.cap - 1 < idx
+      idx = w.cap - 1
+    end
+    dst[idx] = 0
+  end
+end
+
+@[nogc]
+def format_unsigned_digits(val: U64, base: U32, upper: Bool, out: Ptr[U8]) -> Usize
+  digs = "0123456789abcdef".cstr
+  if upper
+    digs = "0123456789ABCDEF".cstr
+  end
+  tmp = StaticArray[U8, 68].zero()
+  n: Usize = 0
+  v = val
+  if v == 0
+    out[0] = '0'
+    return 1
+  end
+  rem: U64 = 0
+  b64 = base.to_u64
+  while v != 0
+    v = crt.u64_divmod(v, b64, &rem)
+    tmp[n] = digs[rem.to_usize]
+    n += 1
+  end
+  i: Usize = 0
+  while i < n
+    out[i] = tmp[n - 1 - i]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def format_float_to_buf(val_in: F64, spec: U8, prec_in: I32, alt_form: Bool, out: Ptr[U8]) -> Usize
+  upper = (spec == 'E' or spec == 'F' or spec == 'G')
+  if crt.f64_is_nan(val_in)
+    s = "nan".cstr
+    if upper
+      s = "NAN".cstr
+    end
+    out[0] = s[0]
+    out[1] = s[1]
+    out[2] = s[2]
+    return 3
+  end
+  if !crt.f64_is_finite(val_in)
+    s = "inf".cstr
+    if upper
+      s = "INF".cstr
+    end
+    out[0] = s[0]
+    out[1] = s[1]
+    out[2] = s[2]
+    return 3
+  end
+
+  ax = val_in.fabs()
+  prec: Usize = 6
+  if prec_in >= 0
+    pv = prec_in.to_usize
+    if pv > 18
+      pv = 18
+    end
+    prec = pv
+  end
+
+  use_exp = (spec == 'e' or spec == 'E')
+  trim_zeros = false
+  exp10: I32 = 0
+  if ax != 0.0
+    exp10 = crt.log10_impl(ax).floor().to_i32
+  end
+  if spec == 'g' or spec == 'G'
+    p = prec.to_i32
+    if p == 0
+      p = 1
+    end
+    if exp10 < -4 or exp10 >= p
+      use_exp = true
+      np = p - 1
+      if np < 0
+        np = 0
+      end
+      prec = np.to_usize
+    else
+      use_exp = false
+      np = p - 1 - exp10
+      if np < 0
+        np = 0
+      end
+      prec = np.to_usize
+    end
+    trim_zeros = !alt_form
+  end
+
+  idx: Usize = 0
+  scaled = ax
+  if use_exp and ax != 0.0
+    scaled = ax / crt.pow_impl(10.0, exp10.to_f64)
+    if scaled >= 10.0
+      scaled /= 10.0
+      exp10 += 1
+    elsif scaled < 1.0
+      scaled *= 10.0
+      exp10 -= 1
+    end
+  end
+
+  scale10: F64 = 1.0
+  si: Usize = 0
+  while si < prec
+    scale10 *= 10.0
+    si += 1
+  end
+  rounded = (scaled * scale10 + 0.5).floor()
+  int_part_f = (rounded / scale10).floor()
+  frac_part_f = rounded - int_part_f * scale10
+  if use_exp and int_part_f >= 10.0
+    int_part_f = 1.0
+    frac_part_f = 0.0
+    exp10 += 1
+  end
+
+  if int_part_f < 18446744000000000000.0
+    iv = core.f64_to_u64_trunc(int_part_f)
+    ibuf = StaticArray[U8, 68].zero()
+    ilen = format_unsigned_digits(iv, 10, false, &ibuf[0])
+    k: Usize = 0
+    while k < ilen
+      out[idx] = ibuf[k]
+      idx += 1
+      k += 1
+    end
+  else
+    e_big = crt.log10_impl(int_part_f).floor().to_i32
+    mant = int_part_f / crt.pow_impl(10.0, e_big.to_f64)
+    mv = core.f64_to_u64_trunc(mant * 1000000000000000.0)
+    mbuf = StaticArray[U8, 68].zero()
+    mlen = format_unsigned_digits(mv, 10, false, &mbuf[0])
+    keep = mlen
+    if keep > 16
+      keep = 16
+    end
+    k: Usize = 0
+    while k < keep
+      out[idx] = mbuf[k]
+      idx += 1
+      k += 1
+    end
+    zc = e_big - keep.to_i32 + 1
+    while zc > 0 and idx < 96
+      out[idx] = '0'
+      idx += 1
+      zc -= 1
+    end
+  end
+
+  if prec > 0 or alt_form
+    frac_digits = StaticArray[U8, 24].zero()
+    di: Usize = 0
+    while di < 24
+      frac_digits[di] = '0'
+      di += 1
+    end
+    fv = core.f64_to_u64_trunc(frac_part_f)
+    rem_d: U64 = 0
+    k = prec
+    while k > 0
+      k -= 1
+      fv = crt.u64_divmod(fv, 10, &rem_d)
+      frac_digits[k] = ('0'.to_u64 + rem_d).to_u8
+    end
+    eff_prec = prec
+    if trim_zeros
+      while eff_prec > 0 and frac_digits[eff_prec - 1] == '0'
+        eff_prec -= 1
+      end
+    end
+    if eff_prec > 0 or alt_form
+      out[idx] = '.'
+      idx += 1
+      fi: Usize = 0
+      while fi < eff_prec
+        out[idx] = frac_digits[fi]
+        idx += 1
+        fi += 1
+      end
+    end
+  end
+
+  if use_exp
+    if upper
+      out[idx] = 'E'
+    else
+      out[idx] = 'e'
+    end
+    idx += 1
+    if exp10 < 0
+      out[idx] = '-'
+      exp10 = -exp10
+    else
+      out[idx] = '+'
+    end
+    idx += 1
+    if exp10 >= 100
+      out[idx] = ('0'.to_i32 + exp10 / 100).to_u8
+      idx += 1
+      exp10 = exp10 % 100
+    end
+    out[idx] = ('0'.to_i32 + exp10 / 10).to_u8
+    idx += 1
+    out[idx] = ('0'.to_i32 + exp10 % 10).to_u8
+    idx += 1
+  end
+  idx
+end
+
+@[nogc]
+def vsnprintf_buf(buf_opt: Ptr[U8]?, cap: Usize, fmt: Ptr[U8], ap: VaList) -> I32
+  w = FmtWriter { buf: buf_opt, cap: cap, pos: 0 }
+  i: Usize = 0
+  while fmt[i] != 0
+    if fmt[i] != '%'
+      fw_put(&w, fmt[i])
+      i += 1
+      next
+    end
+    i += 1
+    if fmt[i] == '%'
+      fw_put(&w, '%')
+      i += 1
+      next
+    end
+
+    flag_left = false
+    flag_plus = false
+    flag_space = false
+    flag_alt = false
+    flag_zero = false
+    while true
+      ch = fmt[i]
+      if ch == '-'
+        flag_left = true
+      elsif ch == '+'
+        flag_plus = true
+      elsif ch == ' '
+        flag_space = true
+      elsif ch == '#'
+        flag_alt = true
+      elsif ch == '0'
+        flag_zero = true
+      else
+        break
+      end
+      i += 1
+    end
+    if flag_left
+      flag_zero = false
+    end
+
+    width: Usize = 0
+    if fmt[i] == '*'
+      i += 1
+      wv = va_arg[I32](ap)
+      if wv < 0
+        flag_left = true
+        flag_zero = false
+        width = (-wv).to_usize
+      else
+        width = wv.to_usize
+      end
+    else
+      while fmt[i] >= '0' and fmt[i] <= '9'
+        width = width * 10 + (fmt[i] - '0').to_usize
+        i += 1
+      end
+    end
+
+    prec: I32 = -1
+    if fmt[i] == '.'
+      i += 1
+      if fmt[i] == '*'
+        i += 1
+        prec = va_arg[I32](ap)
+        if prec < 0
+          prec = -1
+        end
+      else
+        prec = 0
+        while fmt[i] >= '0' and fmt[i] <= '9'
+          prec = prec * 10 + (fmt[i] - '0').to_i32
+          i += 1
+        end
+      end
+    end
+
+    lmod = lmod_none
+    if fmt[i] == 'h'
+      i += 1
+      if fmt[i] == 'h'
+        i += 1
+        lmod = lmod_hh
+      else
+        lmod = lmod_h
+      end
+    elsif fmt[i] == 'l'
+      i += 1
+      if fmt[i] == 'l'
+        i += 1
+        lmod = lmod_ll
+      else
+        lmod = lmod_l
+      end
+    elsif fmt[i] == 'z' or fmt[i] == 't'
+      i += 1
+      lmod = lmod_z
+    elsif fmt[i] == 'j'
+      i += 1
+      lmod = lmod_ll
+    elsif fmt[i] == 'I'
+      i += 1
+      if fmt[i] == '6' and fmt[i + 1] == '4'
+        i += 2
+        lmod = lmod_ll
+      elsif fmt[i] == '3' and fmt[i + 1] == '2'
+        i += 2
+        lmod = lmod_none
+      else
+        lmod = lmod_z
+      end
+    end
+
+    spec = fmt[i]
+    if spec == 0
+      break
+    end
+    i += 1
+
+    if spec == 'd' or spec == 'i'
+      sv: I64 = 0
+      if lmod == lmod_ll
+        sv = va_arg[I64](ap)
+      elsif lmod == lmod_z
+        sv = va_arg[Isize](ap).to_i64
+      elsif lmod == lmod_hh
+        sv = va_arg[I32](ap).to_i8.to_i64
+      elsif lmod == lmod_h
+        sv = va_arg[I32](ap).to_i16.to_i64
+      else
+        sv = va_arg[I32](ap).to_i64
+      end
+      sign_ch: U8 = 0
+      mag: U64 = 0
+      if sv < 0
+        sign_ch = '-'
+        mag = 0.to_u64 - bitcast[U64](sv)
+      else
+        mag = bitcast[U64](sv)
+        if flag_plus
+          sign_ch = '+'
+        elsif flag_space
+          sign_ch = ' '
+        end
+      end
+      dbuf = StaticArray[U8, 68].zero()
+      dlen: Usize = 0
+      if !(mag == 0 and prec == 0)
+        dlen = format_unsigned_digits(mag, 10, false, &dbuf[0])
+      end
+      prec_zeros: Usize = 0
+      if prec > 0 and prec.to_usize > dlen
+        prec_zeros = prec.to_usize - dlen
+      end
+      sign_len: Usize = 0
+      if sign_ch != 0
+        sign_len = 1
+      end
+      total = sign_len + prec_zeros + dlen
+      pad_len: Usize = 0
+      if width > total
+        pad_len = width - total
+      end
+      use_zero_pad = flag_zero and prec < 0
+      if !flag_left and !use_zero_pad
+        fw_pad(&w, ' ', pad_len)
+      end
+      if sign_ch != 0
+        fw_put(&w, sign_ch)
+      end
+      if !flag_left and use_zero_pad
+        fw_pad(&w, '0', pad_len)
+      end
+      fw_pad(&w, '0', prec_zeros)
+      fw_put_n(&w, &dbuf[0], dlen)
+      if flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+    elsif spec == 'u' or spec == 'x' or spec == 'X' or spec == 'o' or spec == 'p'
+      is_ptr = (spec == 'p')
+      uv: U64 = 0
+      if is_ptr
+        pv = va_arg[Ptr[Void]?](ap)
+        uv = bitcast[Usize](pv).to_u64
+      elsif lmod == lmod_ll
+        uv = va_arg[U64](ap)
+      elsif lmod == lmod_z
+        uv = va_arg[Usize](ap).to_u64
+      elsif lmod == lmod_hh
+        uv = va_arg[U32](ap).to_u8.to_u64
+      elsif lmod == lmod_h
+        uv = va_arg[U32](ap).to_u16.to_u64
+      else
+        uv = va_arg[U32](ap).to_u64
+      end
+      base: U32 = 10
+      if spec == 'o'
+        base = 8
+      elsif spec == 'x' or spec == 'X' or spec == 'p'
+        base = 16
+      end
+      upper = (spec == 'X')
+      dbuf = StaticArray[U8, 68].zero()
+      dlen: Usize = 0
+      if !(uv == 0 and prec == 0 and !is_ptr)
+        dlen = format_unsigned_digits(uv, base, upper, &dbuf[0])
+      end
+      prefix = "".cstr
+      if is_ptr or (flag_alt and uv != 0 and spec == 'x')
+        prefix = "0x".cstr
+      elsif flag_alt and uv != 0 and spec == 'X'
+        prefix = "0X".cstr
+      elsif flag_alt and uv != 0 and spec == 'o'
+        prefix = "0".cstr
+      end
+      prefix_len = ci.strlen_impl(prefix)
+      eff_prec: Usize = 0
+      if is_ptr and prec < 0
+        eff_prec = sizeof[Usize]() * 2
+      elsif prec > 0
+        eff_prec = prec.to_usize
+      end
+      prec_zeros: Usize = 0
+      if eff_prec > dlen
+        prec_zeros = eff_prec - dlen
+      end
+      total = prefix_len + prec_zeros + dlen
+      pad_len: Usize = 0
+      if width > total
+        pad_len = width - total
+      end
+      use_zero_pad = flag_zero and prec < 0
+      if !flag_left and !use_zero_pad
+        fw_pad(&w, ' ', pad_len)
+      end
+      fw_put_n(&w, prefix, prefix_len)
+      if !flag_left and use_zero_pad
+        fw_pad(&w, '0', pad_len)
+      end
+      fw_pad(&w, '0', prec_zeros)
+      fw_put_n(&w, &dbuf[0], dlen)
+      if flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+    elsif spec == 'c'
+      ch = (bitcast[U32](va_arg[I32](ap)) & 0xFF).to_u8
+      pad_len: Usize = 0
+      if width > 1
+        pad_len = width - 1
+      end
+      if !flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+      fw_put(&w, ch)
+      if flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+    elsif spec == 's'
+      raw = va_arg[Ptr[U8]?](ap)
+      s = "(null)".cstr
+      if raw != nil
+        s = bitcast[Ptr[U8]](raw)
+      end
+      max_len = (~0.to_usize)
+      if prec >= 0
+        max_len = prec.to_usize
+      end
+      slen = crt.strnlen_impl(s, max_len)
+      pad_len: Usize = 0
+      if width > slen
+        pad_len = width - slen
+      end
+      if !flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+      fw_put_n(&w, s, slen)
+      if flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+    elsif spec == 'S'
+      raw = va_arg[Ptr[U16]?](ap)
+      if raw != nil
+        ws = bitcast[Ptr[U16]](raw)
+        max_len = (~0.to_usize)
+        if prec >= 0
+          max_len = prec.to_usize
+        end
+        slen = core.wcsnlen_impl(ws, max_len)
+        pad_len: Usize = 0
+        if width > slen
+          pad_len = width - slen
+        end
+        if !flag_left
+          fw_pad(&w, ' ', pad_len)
+        end
+        k: Usize = 0
+        while k < slen
+          if ws[k] < 128
+            fw_put(&w, ws[k].to_u8)
+          else
+            fw_put(&w, '?')
+          end
+          k += 1
+        end
+        if flag_left
+          fw_pad(&w, ' ', pad_len)
+        end
+      else
+        fw_put_cstr(&w, "(null)".cstr)
+      end
+    elsif spec == 'f' or spec == 'F' or spec == 'e' or spec == 'E' or spec == 'g' or spec == 'G'
+      fv = va_arg[F64](ap)
+      is_neg = ((bitcast[U64](fv) >> 63) != 0) and !crt.f64_is_nan(fv)
+      sign_ch: U8 = 0
+      if is_neg
+        sign_ch = '-'
+      elsif flag_plus
+        sign_ch = '+'
+      elsif flag_space
+        sign_ch = ' '
+      end
+      fbuf = StaticArray[U8, 128].zero()
+      flen = format_float_to_buf(fv, spec, prec, flag_alt, &fbuf[0])
+      sign_len: Usize = 0
+      if sign_ch != 0
+        sign_len = 1
+      end
+      total = sign_len + flen
+      pad_len: Usize = 0
+      if width > total
+        pad_len = width - total
+      end
+      use_zero_pad = flag_zero and crt.f64_is_finite(fv)
+      if !flag_left and !use_zero_pad
+        fw_pad(&w, ' ', pad_len)
+      end
+      if sign_ch != 0
+        fw_put(&w, sign_ch)
+      end
+      if !flag_left and use_zero_pad
+        fw_pad(&w, '0', pad_len)
+      end
+      fw_put_n(&w, &fbuf[0], flen)
+      if flag_left
+        fw_pad(&w, ' ', pad_len)
+      end
+    elsif spec == 'n'
+      p = va_arg[Ptr[I32]?](ap)
+      if p != nil
+        bitcast[Ptr[I32]](p).* = w.pos.to_i32
+      end
+    else
+      fw_put(&w, '%')
+      fw_put(&w, spec)
+    end
+  end
+  fw_finish(&w)
+  w.pos.to_i32
+end
+
+@[nogc]
+def vsnwprintf_buf(buf_opt: Ptr[U16]?, cap: Usize, fmt: Ptr[U16], ap: VaList) -> I32
+  nfmt = StaticArray[U8, 512].zero()
+  ni: Usize = 0
+  wi: Usize = 0
+  in_spec = false
+  while fmt[wi] != 0 and ni + 2 < 512
+    wc = fmt[wi]
+    ch: U8 = '?'
+    if wc < 128
+      ch = wc.to_u8
+    end
+    if !in_spec
+      if ch == '%'
+        in_spec = true
+      end
+    else
+      if ch == '%'
+        in_spec = false
+      elsif ch == 's'
+        ch = 'S'
+        in_spec = false
+      elsif ch == 'S'
+        ch = 's'
+        in_spec = false
+      elsif ((ch >= 'a' and ch <= 'z' and ch != 'h' and ch != 'l' and ch != 'z' and ch != 't' and ch != 'j') or (ch >= 'A' and ch <= 'Z' and ch != 'I'))
+        in_spec = false
+      end
+    end
+    nfmt[ni] = ch
+    ni += 1
+    wi += 1
+  end
+  nfmt[ni] = 0
+  narrow_out = StaticArray[U8, 1024].zero()
+  written = vsnprintf_buf(bitcast[Ptr[U8]?](&narrow_out[0]), 1024, &nfmt[0], ap)
+  if written < 0
+    return written
+  end
+  if buf_opt != nil and cap > 0
+    dst = bitcast[Ptr[U16]](buf_opt)
+    copy_n = written.to_usize
+    if copy_n > 1023
+      copy_n = 1023
+    end
+    if cap - 1 < copy_n
+      copy_n = cap - 1
+    end
+    k: Usize = 0
+    while k < copy_n
+      dst[k] = narrow_out[k].to_u16
+      k += 1
+    end
+    dst[copy_n] = 0
+  end
+  written
+end
+
+@[nogc]
+def vsscanf_buf(str: Ptr[U8], fmt: Ptr[U8], ap: VaList) -> I32
+  si: Usize = 0
+  fi: Usize = 0
+  assigned: I32 = 0
+  while fmt[fi] != 0
+    if crt.isspace_impl(fmt[fi].to_i32) != 0
+      while crt.isspace_impl(fmt[fi].to_i32) != 0
+        fi += 1
+      end
+      while crt.isspace_impl(str[si].to_i32) != 0
+        si += 1
+      end
+      next
+    end
+    if fmt[fi] != '%'
+      if str[si] != fmt[fi]
+        break
+      end
+      si += 1
+      fi += 1
+      next
+    end
+    fi += 1
+    if fmt[fi] == '%'
+      if str[si] != '%'
+        break
+      end
+      si += 1
+      fi += 1
+      next
+    end
+
+    suppress = false
+    if fmt[fi] == '*'
+      suppress = true
+      fi += 1
+    end
+    width: Usize = 0
+    while fmt[fi] >= '0' and fmt[fi] <= '9'
+      width = width * 10 + (fmt[fi] - '0').to_usize
+      fi += 1
+    end
+
+    lmod = lmod_none
+    if fmt[fi] == 'h'
+      fi += 1
+      if fmt[fi] == 'h'
+        fi += 1
+        lmod = lmod_hh
+      else
+        lmod = lmod_h
+      end
+    elsif fmt[fi] == 'l'
+      fi += 1
+      if fmt[fi] == 'l'
+        fi += 1
+        lmod = lmod_ll
+      else
+        lmod = lmod_l
+      end
+    elsif fmt[fi] == 'z'
+      fi += 1
+      lmod = lmod_z
+    end
+
+    spec = fmt[fi]
+    if spec == 0
+      break
+    end
+    fi += 1
+
+    if spec == 'n'
+      if !suppress
+        p = va_arg[Ptr[I32]?](ap)
+        if p != nil
+          bitcast[Ptr[I32]](p).* = si.to_i32
+        end
+      end
+      next
+    end
+
+    if spec != 'c'
+      while crt.isspace_impl(str[si].to_i32) != 0
+        si += 1
+      end
+    end
+    if str[si] == 0
+      if assigned == 0
+        return -1
+      end
+      return assigned
+    end
+
+    if spec == 'd' or spec == 'i' or spec == 'u' or spec == 'x' or spec == 'X' or spec == 'o' or spec == 'p'
+      max_w: Usize = 127
+      if width > 0 and width < 127
+        max_w = width
+      end
+      tok = StaticArray[U8, 128].zero()
+      ti: Usize = 0
+      while ti < max_w and str[si + ti] != 0 and crt.isspace_impl(str[si + ti].to_i32) == 0
+        tok[ti] = str[si + ti]
+        ti += 1
+      end
+      tok[ti] = 0
+      base: I32 = 0
+      if spec == 'd' or spec == 'u'
+        base = 10
+      elsif spec == 'x' or spec == 'X' or spec == 'p'
+        base = 16
+      elsif spec == 'o'
+        base = 8
+      end
+      endp = &tok[0]
+      if spec == 'd' or spec == 'i'
+        v = crt.strtoll_impl(&tok[0], bitcast[Ptr[Ptr[U8]]?](&endp), base)
+        consumed = bitcast[Usize](endp) - bitcast[Usize](&tok[0])
+        if consumed == 0
+          return assigned
+        end
+        si += consumed
+        if !suppress
+          if lmod == lmod_ll
+            p64 = va_arg[Ptr[I64]?](ap)
+            if p64 != nil
+              bitcast[Ptr[I64]](p64).* = v
+            end
+          elsif lmod == lmod_z
+            pz = va_arg[Ptr[Isize]?](ap)
+            if pz != nil
+              bitcast[Ptr[Isize]](pz).* = v.to_isize
+            end
+          elsif lmod == lmod_h
+            p16 = va_arg[Ptr[I16]?](ap)
+            if p16 != nil
+              bitcast[Ptr[I16]](p16).* = v.to_i16
+            end
+          elsif lmod == lmod_hh
+            p8 = va_arg[Ptr[I8]?](ap)
+            if p8 != nil
+              bitcast[Ptr[I8]](p8).* = v.to_i8
+            end
+          else
+            p32 = va_arg[Ptr[I32]?](ap)
+            if p32 != nil
+              bitcast[Ptr[I32]](p32).* = v.to_i32
+            end
+          end
+          assigned += 1
+        end
+      else
+        uv = crt.strtoull_impl(&tok[0], bitcast[Ptr[Ptr[U8]]?](&endp), base)
+        consumed = bitcast[Usize](endp) - bitcast[Usize](&tok[0])
+        if consumed == 0
+          return assigned
+        end
+        si += consumed
+        if !suppress
+          if spec == 'p'
+            pp = va_arg[Ptr[Ptr[Void]?]?](ap)
+            if pp != nil
+              bitcast[Ptr[Ptr[Void]?]](pp).* = bitcast[Ptr[Void]?](uv.to_usize)
+            end
+          elsif lmod == lmod_ll
+            pu64 = va_arg[Ptr[U64]?](ap)
+            if pu64 != nil
+              bitcast[Ptr[U64]](pu64).* = uv
+            end
+          elsif lmod == lmod_z
+            puz = va_arg[Ptr[Usize]?](ap)
+            if puz != nil
+              bitcast[Ptr[Usize]](puz).* = uv.to_usize
+            end
+          elsif lmod == lmod_h
+            pu16 = va_arg[Ptr[U16]?](ap)
+            if pu16 != nil
+              bitcast[Ptr[U16]](pu16).* = uv.to_u16
+            end
+          elsif lmod == lmod_hh
+            pu8 = va_arg[Ptr[U8]?](ap)
+            if pu8 != nil
+              bitcast[Ptr[U8]](pu8).* = uv.to_u8
+            end
+          else
+            pu32 = va_arg[Ptr[U32]?](ap)
+            if pu32 != nil
+              bitcast[Ptr[U32]](pu32).* = uv.to_u32
+            end
+          end
+          assigned += 1
+        end
+      end
+    elsif spec == 'f' or spec == 'e' or spec == 'E' or spec == 'g' or spec == 'G'
+      max_w: Usize = 127
+      if width > 0 and width < 127
+        max_w = width
+      end
+      tok = StaticArray[U8, 128].zero()
+      ti: Usize = 0
+      while ti < max_w and str[si + ti] != 0 and crt.isspace_impl(str[si + ti].to_i32) == 0
+        tok[ti] = str[si + ti]
+        ti += 1
+      end
+      tok[ti] = 0
+      endp = &tok[0]
+      fv = crt.strtod_impl(&tok[0], bitcast[Ptr[Ptr[U8]]?](&endp))
+      consumed = bitcast[Usize](endp) - bitcast[Usize](&tok[0])
+      if consumed == 0
+        return assigned
+      end
+      si += consumed
+      if !suppress
+        if lmod == lmod_l or lmod == lmod_ll
+          pf64 = va_arg[Ptr[F64]?](ap)
+          if pf64 != nil
+            bitcast[Ptr[F64]](pf64).* = fv
+          end
+        else
+          pf32 = va_arg[Ptr[F32]?](ap)
+          if pf32 != nil
+            bitcast[Ptr[F32]](pf32).* = fv.to_f32
+          end
+        end
+        assigned += 1
+      end
+    elsif spec == 's'
+      max_w = (~0.to_usize)
+      if width > 0
+        max_w = width
+      end
+      dst_opt: Ptr[U8]? = nil
+      if !suppress
+        dst_opt = va_arg[Ptr[U8]?](ap)
+      end
+      count: Usize = 0
+      while count < max_w and str[si] != 0 and crt.isspace_impl(str[si].to_i32) == 0
+        if dst_opt != nil
+          bitcast[Ptr[U8]](dst_opt)[count] = str[si]
+        end
+        si += 1
+        count += 1
+      end
+      if count == 0
+        return assigned
+      end
+      if dst_opt != nil
+        bitcast[Ptr[U8]](dst_opt)[count] = 0
+      end
+      if !suppress
+        assigned += 1
+      end
+    elsif spec == 'c'
+      count: Usize = 1
+      if width > 0
+        count = width
+      end
+      dst_opt: Ptr[U8]? = nil
+      if !suppress
+        dst_opt = va_arg[Ptr[U8]?](ap)
+      end
+      k: Usize = 0
+      while k < count and str[si] != 0
+        if dst_opt != nil
+          bitcast[Ptr[U8]](dst_opt)[k] = str[si]
+        end
+        si += 1
+        k += 1
+      end
+      if k < count
+        return assigned
+      end
+      if !suppress
+        assigned += 1
+      end
+    else
+      break
+    end
+  end
+  assigned
+end
+
+@[nogc]
+def vsnprintf_c(buf: Ptr[U8]?, cap: Usize, fmt: Ptr[U8], ap: VaList) -> I32
+  cp = VaList.zero()
+  va_copy(cp, ap)
+  r = vsnprintf_buf(buf, cap, fmt, cp)
+  va_end(cp)
+  r
+end
+
+@[nogc]
+def vsprintf_c(buf: Ptr[U8], fmt: Ptr[U8], ap: VaList) -> I32
+  vsnprintf_c(bitcast[Ptr[U8]?](buf), ((~0.to_usize) >> 1), fmt, ap)
+end
+
+@[nogc]
+def vsprintf_s_c(buf: Ptr[U8]?, cap: Usize, fmt_opt: Ptr[U8]?, ap: VaList) -> I32
+  if buf == nil or cap == 0 or fmt_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  vsnprintf_c(buf, cap, bitcast[Ptr[U8]](fmt_opt), ap)
+end
+
+@[nogc]
+def vsnwprintf_c(buf: Ptr[U16]?, cap: Usize, fmt: Ptr[U16], ap: VaList) -> I32
+  cp = VaList.zero()
+  va_copy(cp, ap)
+  r = vsnwprintf_buf(buf, cap, fmt, cp)
+  va_end(cp)
+  r
+end
+
+@[nogc]
+def vsscanf_c(str: Ptr[U8], fmt: Ptr[U8], ap: VaList) -> I32
+  cp = VaList.zero()
+  va_copy(cp, ap)
+  r = vsscanf_buf(str, fmt, cp)
+  va_end(cp)
+  r
+end
+
+@[nogc]
+def vfprintf_c(stream_opt: Ptr[stdio.CrtFile]?, fmt: Ptr[U8], ap: VaList) -> I32
+  tmp = StaticArray[U8, 1024].zero()
+  cp = VaList.zero()
+  va_copy(cp, ap)
+  n = vsnprintf_buf(bitcast[Ptr[U8]?](&tmp[0]), 1024, fmt, cp)
+  va_end(cp)
+  if n > 0
+    w = n.to_usize
+    if w > 1023
+      w = 1023
+    end
+    _ = stdio.fwrite_impl(bitcast[Ptr[Void]?](&tmp[0]), 1, w, stream_opt)
+  end
+  n
+end
+
+@[nogc]
+def vprintf_c(fmt: Ptr[U8], ap: VaList) -> I32
+  vfprintf_c(bitcast[Ptr[stdio.CrtFile]?](stdio.std_file_ptr(1)), fmt, ap)
+end
+
+# C variadic exports (guarded to Windows on export layer in crt_core_common / DLLs)
+@[nogc]
+@[callconv("c")]
+def snprintf_entry(buf: Ptr[U8]?, cap: Usize, fmt: Ptr[U8], ...) -> I32
+  ap = VaList.zero()
+  va_start(ap)
+  r = vsnprintf_buf(buf, cap, fmt, ap)
+  va_end(ap)
+  r
+end
+
+@[nogc]
+@[callconv("c")]
+def sprintf_entry(buf: Ptr[U8], fmt: Ptr[U8], ...) -> I32
+  ap = VaList.zero()
+  va_start(ap)
+  r = vsnprintf_buf(bitcast[Ptr[U8]?](buf), ((~0.to_usize) >> 1), fmt, ap)
+  va_end(ap)
+  r
+end
+
+@[nogc]
+@[callconv("c")]
+def sprintf_s_entry(buf: Ptr[U8]?, cap: Usize, fmt_opt: Ptr[U8]?, ...) -> I32
+  if buf == nil or cap == 0 or fmt_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  ap = VaList.zero()
+  va_start(ap)
+  r = vsnprintf_buf(buf, cap, bitcast[Ptr[U8]](fmt_opt), ap)
+  va_end(ap)
+  r
+end
+
+@[nogc]
+@[callconv("c")]
+def snwprintf_entry(buf: Ptr[U16]?, cap: Usize, fmt: Ptr[U16], ...) -> I32
+  ap = VaList.zero()
+  va_start(ap)
+  r = vsnwprintf_buf(buf, cap, fmt, ap)
+  va_end(ap)
+  r
+end
+
+@[nogc]
+@[callconv("c")]
+def sscanf_entry(str: Ptr[U8], fmt: Ptr[U8], ...) -> I32
+  ap = VaList.zero()
+  va_start(ap)
+  r = vsscanf_buf(str, fmt, ap)
+  va_end(ap)
+  r
+end
+
+@[nogc]
+@[callconv("c")]
+def printf_entry(fmt: Ptr[U8], ...) -> I32
+  ap = VaList.zero()
+  va_start(ap)
+  r = vprintf_c(fmt, ap)
+  va_end(ap)
+  r
+end
+
+@[nogc]
+@[callconv("c")]
+def fprintf_entry(stream_opt: Ptr[stdio.CrtFile]?, fmt: Ptr[U8], ...) -> I32
+  ap = VaList.zero()
+  va_start(ap)
+  r = vfprintf_c(stream_opt, fmt, ap)
+  va_end(ap)
+  r
+end

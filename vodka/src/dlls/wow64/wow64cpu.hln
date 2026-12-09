@@ -1,0 +1,359 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka from-scratch wow64cpu.dll — CPU mode transition bridge, architecture
+# helpers (x86_64/x86/aarch64 inline asm), WOW64_CONTEXT save/restore, and
+# instruction cache synchronization.
+
+import "common/pe_abi" as abi
+import "core/nt_types" as nt
+import "wow64/wow64_types" as wt
+
+const status_invalid_handle: I32 = bitcast[I32](0xC0000008.to_u32)
+
+const pf_floating_point_precision_errata: U32 = 0
+const pf_floating_point_emulated: U32 = 1
+const pf_compare_exchange_double: U32 = 2
+const pf_mmx_instructions_available: U32 = 3
+const pf_xmmi_instructions_available: U32 = 6
+const pf_rdtsc_instruction_available: U32 = 8
+const pf_pae_enabled: U32 = 9
+const pf_xmmi64_instructions_available: U32 = 10
+const pf_nx_enabled: U32 = 12
+const pf_sse3_instructions_available: U32 = 13
+const pf_compare_exchange128: U32 = 14
+const pf_fastfail_available: U32 = 23
+
+const vodka_unix_opcode_magic: U32 = 0x56444B55
+
+@[repr(C)]
+struct CpuidResult
+  eax: U32
+  ebx: U32
+  ecx: U32
+  edx: U32
+end
+
+@[nogc]
+def cpu_pause() -> Void
+  Atomic.pause()
+end
+
+@[cfg(any(arch = "x86_64", arch = "x86"))]
+@[nogc]
+def cpu_barrier() -> Void
+  asm("lfence", "~{memory}")
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def cpu_barrier() -> Void
+  asm("dsb sy\nisb", "~{memory}")
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "x86", arch = "aarch64")))]
+@[nogc]
+def cpu_barrier() -> Void
+  Atomic.fence(abi.ord_acq_rel)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def cpu_cpuid(leaf: U32, subleaf: U32) -> CpuidResult
+  asm[CpuidResult]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", leaf, subleaf)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def cpu_cpuid(_leaf: U32, _subleaf: U32) -> CpuidResult
+  CpuidResult.zero()
+end
+
+g_bop_transition_stub: StaticArray[U8, 8] = [
+  0xEA, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0xC3
+]
+
+struct CpuThreadState
+  teb_key: Usize
+  inited_slot: Bool
+  initialized: Bool
+  ctx: wt.Wow64Context
+  simulate_steps: U64
+  suspend_count: U32
+  dirty_notifications: U32
+  icache_flushes: U32
+end
+
+g_process_initialized: U32 = 0
+g_turbo_thunk_state: U32 = 1
+g_total_icache_flushes: U32 = 0
+g_total_dirty_ranges: U32 = 0
+
+@[cfg(os = "windows")]
+g_cpu_lock: U32 = 0
+@[cfg(os = "windows")]
+g_cpu_count: Usize = 1
+@[cfg(os = "windows")]
+g_cpu_threads: StaticArray[CpuThreadState, 64] = StaticArray[CpuThreadState, 64].zero()
+
+@[cfg(not(os = "windows"))]
+@[thread_local]
+tls_cpu: CpuThreadState = CpuThreadState.zero()
+
+@[nogc]
+def ensure_cpu_slot(st: Ptr[CpuThreadState]) -> Ptr[CpuThreadState]
+  if !st.inited_slot
+    st.inited_slot = true
+    wt.init_default_wow64_context(&st.ctx)
+  end
+  st
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def get_cpu_state() -> Ptr[CpuThreadState]
+  key = nt.win_teb_key()
+  if key == 0
+    return ensure_cpu_slot(&g_cpu_threads[0])
+  end
+  abi.spin_lock(&g_cpu_lock)
+  count = g_cpu_count
+  i: Usize = 1
+  while i < count
+    if g_cpu_threads[i].teb_key == key
+      abi.spin_unlock(&g_cpu_lock)
+      return ensure_cpu_slot(&g_cpu_threads[i])
+    end
+    i += 1
+  end
+  if count < 64
+    g_cpu_threads[count].teb_key = key
+    g_cpu_count = count + 1
+    abi.spin_unlock(&g_cpu_lock)
+    return ensure_cpu_slot(&g_cpu_threads[count])
+  end
+  abi.spin_unlock(&g_cpu_lock)
+  ensure_cpu_slot(&g_cpu_threads[0])
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def get_cpu_state() -> Ptr[CpuThreadState]
+  ensure_cpu_slot(&tls_cpu)
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("BTCpuProcessInit")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_process_init() -> I32
+  cpu_barrier()
+  (&g_process_initialized).atomic_store(1.to_u32, abi.ord_release)
+  abi.status_success
+end
+
+@[export("BTCpuThreadInit")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_thread_init() -> I32
+  st = get_cpu_state()
+  st.initialized = true
+  wt.init_default_wow64_context(&st.ctx)
+  st.simulate_steps = 0
+  st.suspend_count = 0
+  abi.status_success
+end
+
+@[export("BTCpuThreadTerm")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_thread_term() -> Void
+  st = get_cpu_state()
+  st.initialized = false
+end
+
+@[export("BTCpuSimulate")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_simulate() -> Void
+  st = get_cpu_state()
+  if !st.initialized
+    _ = bt_cpu_thread_init()
+  end
+  cpu_barrier()
+  cpu_pause()
+  st.simulate_steps += 1
+end
+
+@[export("BTCpuResetToConsistentState")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_reset_to_consistent_state(_exception_pointers: Ptr[Void]?) -> I32
+  st = get_cpu_state()
+  tf_mask = 0x00000100.to_u32 ^ 0xFFFFFFFF.to_u32
+  st.ctx.eflags = (st.ctx.eflags & tf_mask) | 0x00000202
+  st.ctx.seg_cs = 0x23
+  st.ctx.seg_ds = 0x2B
+  st.ctx.seg_es = 0x2B
+  st.ctx.seg_fs = 0x53
+  st.ctx.seg_gs = 0x2B
+  st.ctx.seg_ss = 0x2B
+  cpu_barrier()
+  abi.status_success
+end
+
+@[export("BTCpuGetContext")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_get_context(
+  thread_handle: Usize,
+  _process_handle: Usize,
+  _unknown: Ptr[Void]?,
+  context: Ptr[wt.Wow64Context]?
+) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  if context == nil
+    return abi.status_invalid_parameter
+  end
+  dst = bitcast[Ptr[wt.Wow64Context]](context)
+  src = &get_cpu_state().ctx
+  wt.copy_wow64_context_masked(dst, src, dst.context_flags)
+  abi.status_success
+end
+
+@[export("BTCpuSetContext")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_set_context(
+  thread_handle: Usize,
+  _process_handle: Usize,
+  _unknown: Ptr[Void]?,
+  context: Ptr[wt.Wow64Context]?
+) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  if context == nil
+    return abi.status_invalid_parameter
+  end
+  src = bitcast[Ptr[wt.Wow64Context]](context)
+  dst = &get_cpu_state().ctx
+  wt.copy_wow64_context_masked(dst, src, src.context_flags)
+  abi.status_success
+end
+
+@[export("BTCpuGetBopCode")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_get_bop_code() -> Ptr[U8]
+  &g_bop_transition_stub[0]
+end
+
+@[nogc]
+def u32_bit(val: U32, bit: U32) -> U8
+  ((val >> bit) & 1).to_u8
+end
+
+@[export("BTCpuIsProcessorFeaturePresent")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_is_processor_feature_present(feature: U32) -> U8
+  if Target.arch == "x86_64"
+    info = cpu_cpuid(1, 0)
+    match feature
+      when 0, 1
+        return 0
+      when 2
+        return u32_bit(info.edx, 8)
+      when 3
+        return u32_bit(info.edx, 23)
+      when 6
+        return u32_bit(info.edx, 25)
+      when 8
+        return u32_bit(info.edx, 4)
+      when 9
+        return u32_bit(info.edx, 6)
+      when 10
+        return u32_bit(info.edx, 26)
+      when 12, 23
+        return 1
+      when 13
+        return u32_bit(info.ecx, 0)
+      when 14
+        return u32_bit(info.ecx, 13)
+      else
+        return 0
+    end
+  end
+  match feature
+    when 2, 3, 6, 8, 10, 12, 23
+      1
+    else
+      0
+  end
+end
+
+@[export("BTCpuTurboThunkControl")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_turbo_thunk_control(enable: U32) -> I32
+  v: U32 = 0
+  if enable != 0
+    v = 1
+  end
+  (&g_turbo_thunk_state).atomic_store(v, abi.ord_release)
+  abi.status_success
+end
+
+@[export("BTCpuFlushInstructionCache2")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_flush_instruction_cache2(_base_address: Ptr[Void]?, _size: Usize) -> Void
+  cpu_barrier()
+  st = get_cpu_state()
+  st.icache_flushes += 1
+  _ = (&g_total_icache_flushes).atomic_add(1.to_u32, abi.ord_monotonic)
+end
+
+@[export("BTCpuNotifyMemoryDirty")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_notify_memory_dirty(_base_address: Ptr[Void]?, _size: Usize) -> Void
+  cpu_barrier()
+  st = get_cpu_state()
+  st.dirty_notifications += 1
+  _ = (&g_total_dirty_ranges).atomic_add(1.to_u32, abi.ord_monotonic)
+end
+
+@[export("BTCpuSuspendLocalThread")]
+@[callconv("winapi")]
+@[nogc]
+def bt_cpu_suspend_local_thread(thread_handle: Usize, previous_suspend_count: Ptr[U32]?) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  st = get_cpu_state()
+  prev = st.suspend_count
+  if st.suspend_count < 0xFFFFFFFF.to_u32
+    st.suspend_count += 1
+  end
+  if previous_suspend_count != nil
+    bitcast[Ptr[U32]](previous_suspend_count).* = prev
+  end
+  abi.status_success
+end
+
+@[export("VodkaGetUnixOpcode")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_get_unix_opcode() -> U32
+  vodka_unix_opcode_magic
+end

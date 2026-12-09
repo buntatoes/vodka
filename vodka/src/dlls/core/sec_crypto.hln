@@ -1,0 +1,1278 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding CryptoAPI (MD5, SHA-1, SHA-256, SHA-384, SHA-512, Blake3 CSPRNG)
+# for advapi32.dll across x86_64, i386, and aarch64 Windows PE.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+
+const calg_md5: U32 = 0x00008003
+const calg_sha1: U32 = 0x00008004
+const calg_sha_256: U32 = 0x0000800C
+const calg_sha_384: U32 = 0x0000800D
+const calg_sha_512: U32 = 0x0000800E
+const calg_aes_128: U32 = 0x0000660E
+const calg_aes_256: U32 = 0x00006610
+
+const hp_algid: U32 = 0x0001
+const hp_hashval: U32 = 0x0002
+const hp_hashsize: U32 = 0x0004
+
+const pp_imptype: U32 = 3
+const pp_name: U32 = 4
+const pp_version: U32 = 5
+const pp_container: U32 = 6
+const pp_provtype: U32 = 16
+
+const max_crypto_provs: Usize = 32
+const max_crypto_hashes: Usize = 64
+const max_crypto_keys: Usize = 64
+const prov_handle_base: Usize = 0x5A000001
+const hash_handle_base: Usize = 0x5A100001
+const key_handle_base: Usize = 0x5A200001
+
+const hash_kind_none: U32 = 0
+const hash_kind_md5: U32 = 1
+const hash_kind_sha1: U32 = 2
+const hash_kind_sha256: U32 = 3
+const hash_kind_sha384: U32 = 4
+const hash_kind_sha512: U32 = 5
+
+@[repr(C)]
+struct Md5Ctx
+  i: StaticArray[U32, 2]
+  buf: StaticArray[U32, 4]
+  in_buf: StaticArray[U8, 64]
+  digest: StaticArray[U8, 16]
+end
+
+@[repr(C)]
+struct AShaCtx
+  buffer: StaticArray[U8, 64]
+  state: StaticArray[U32, 5]
+  count: StaticArray[U32, 2]
+end
+
+struct Sha256Ctx
+  state: StaticArray[U32, 8]
+  buf: StaticArray[U8, 64]
+  count: U64
+  buf_len: U32
+end
+
+struct Sha512Ctx
+  state: StaticArray[U64, 8]
+  buf: StaticArray[U8, 128]
+  count_lo: U64
+  count_hi: U64
+  buf_len: U32
+  is_384: Bool
+end
+
+struct CryptoProvSlot
+  in_use: Bool
+  prov_type: U32
+  container_len: U8
+  container: StaticArray[U8, 64]
+end
+
+struct CryptoHashSlot
+  in_use: Bool
+  alg_id: U32
+  kind: U32
+  md5: Md5Ctx
+  sha1: AShaCtx
+  sha256: Sha256Ctx
+  sha512: Sha512Ctx
+end
+
+struct CryptoKeySlot
+  in_use: Bool
+  alg_id: U32
+  key_len: U8
+  key_bytes: StaticArray[U8, 64]
+end
+
+g_crypto_lock: U32 = 0
+g_crypto_provs: StaticArray[CryptoProvSlot, 32] = StaticArray[CryptoProvSlot, 32].zero()
+g_crypto_hashes: StaticArray[CryptoHashSlot, 64] = StaticArray[CryptoHashSlot, 64].zero()
+g_crypto_keys: StaticArray[CryptoKeySlot, 64] = StaticArray[CryptoKeySlot, 64].zero()
+
+g_prng_counter: U32 = 1
+g_prng_inited: Bool = false
+g_prng_state: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+
+@[nogc]
+def ensure_prng_seed_locked() -> Void
+  if g_prng_inited
+    return
+  end
+  g_prng_inited = true
+  seed: StaticArray[U8, 32] = [
+    0x56, 0x6F, 0x64, 0x6B, 0x61, 0x53, 0x65, 0x63,
+    0x32, 0x30, 0x32, 0x36, 0x9E, 0x37, 0x79, 0xB9,
+    0x7F, 0x4A, 0x7C, 0x15, 0xC6, 0xA4, 0xA7, 0x93,
+    0x5B, 0xD1, 0xE9, 0x95, 0xD1, 0xB5, 0x4A, 0x32
+  ]
+  i: Usize = 0
+  while i < 32
+    g_prng_state[i] = seed[i]
+    i += 1
+  end
+end
+
+@[repr(C)]
+struct RdtscPair
+  lo: U32
+  hi: U32
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def read_hardware_entropy() -> U64
+  asm[U64]("rdtsc\nshlq $$32, %rdx\norq %rdx, %rax", "={rax},~{rdx},~{dirflag},~{fpsr},~{flags}")
+end
+
+@[cfg(arch = "i386")]
+@[nogc]
+def read_hardware_entropy() -> U64
+  p = asm[RdtscPair]("rdtsc", "={eax},={edx},~{dirflag},~{fpsr},~{flags}")
+  (p.hi.to_u64 << 32) | p.lo.to_u64
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def read_hardware_entropy() -> U64
+  asm[U64]("mrs $0, cntvct_el0", "=r")
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "i386", arch = "aarch64")))]
+@[nogc]
+def read_hardware_entropy() -> U64
+  0xA5A55A5A12345678
+end
+
+@[nogc]
+def blake3_g(v: Ptr[U32], a: Usize, b: Usize, c: Usize, d: Usize, mx: U32, my: U32) -> Void
+  v[a] = v[a] + v[b] + mx
+  v[d] = st.rotr32(v[d] ^ v[a], 16)
+  v[c] = v[c] + v[d]
+  v[b] = st.rotr32(v[b] ^ v[c], 12)
+  v[a] = v[a] + v[b] + my
+  v[d] = st.rotr32(v[d] ^ v[a], 8)
+  v[c] = v[c] + v[d]
+  v[b] = st.rotr32(v[b] ^ v[c], 7)
+end
+
+@[nogc]
+def blake3_round(v: Ptr[U32], m: Ptr[U32]) -> Void
+  blake3_g(v, 0, 4, 8, 12, m[0], m[1])
+  blake3_g(v, 1, 5, 9, 13, m[2], m[3])
+  blake3_g(v, 2, 6, 10, 14, m[4], m[5])
+  blake3_g(v, 3, 7, 11, 15, m[6], m[7])
+  blake3_g(v, 0, 5, 10, 15, m[8], m[9])
+  blake3_g(v, 1, 6, 11, 12, m[10], m[11])
+  blake3_g(v, 2, 7, 8, 13, m[12], m[13])
+  blake3_g(v, 3, 4, 9, 14, m[14], m[15])
+end
+
+@[nogc]
+def blake3_permute(m: Ptr[U32]) -> Void
+  tmp = StaticArray[U32, 16].zero()
+  perm: StaticArray[Usize, 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+  i: Usize = 0
+  while i < 16
+    tmp[i] = m[perm[i]]
+    i += 1
+  end
+  i = 0
+  while i < 16
+    m[i] = tmp[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def blake3_one_block_64(msg: Ptr[U8], msg_len: Usize, out64: Ptr[U8]) -> Void
+  block = StaticArray[U8, 64].zero()
+  st.mem_copy(&block[0], msg, st.min_usize(msg_len, 64))
+  m = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 16
+    m[i] = st.read_u32_le(&block[i * 4])
+    i += 1
+  end
+  iv: StaticArray[U32, 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+  ]
+  v = StaticArray[U32, 16].zero()
+  i = 0
+  while i < 8
+    v[i] = iv[i]
+    v[i + 8] = iv[i]
+    i += 1
+  end
+  v[12] = 0
+  v[13] = 0
+  v[14] = msg_len.to_u32
+  v[15] = 11 # CHUNK_START | CHUNK_END | ROOT
+  r: Usize = 0
+  while r < 7
+    blake3_round(&v[0], &m[0])
+    if r < 6
+      blake3_permute(&m[0])
+    end
+    r += 1
+  end
+  i = 0
+  while i < 8
+    st.write_u32_le(st.ptr_add(out64, i * 4), v[i] ^ v[i + 8])
+    st.write_u32_le(st.ptr_add(out64, (i + 8) * 4), v[i + 8] ^ iv[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def fill_crypto_random(buf: Ptr[U8], len: Usize) -> Void
+  if len == 0
+    return
+  end
+  seq = (&g_prng_counter).atomic_add(1.to_u32, abi.ord_monotonic).to_u64
+  tsc = read_hardware_entropy()
+  stack_addr = bitcast[Usize](&seq).to_u64
+
+  abi.spin_lock(&g_crypto_lock)
+  ensure_prng_seed_locked()
+  seed_in = StaticArray[U8, 56].zero()
+  st.mem_copy(&seed_in[0], &g_prng_state[0], 32)
+  st.write_u64_le(&seed_in[32], tsc)
+  st.write_u64_le(&seed_in[40], seq)
+  st.write_u64_le(&seed_in[48], stack_addr)
+  block_key = StaticArray[U8, 64].zero()
+  blake3_one_block_64(&seed_in[0], 56, &block_key[0])
+  st.mem_copy(&g_prng_state[0], &block_key[0], 32)
+  abi.spin_unlock(&g_crypto_lock)
+
+  offset: Usize = 0
+  blk_idx: U64 = 0
+  stream_in = StaticArray[U8, 40].zero()
+  st.mem_copy(&stream_in[0], &block_key[32], 32)
+  chunk = StaticArray[U8, 64].zero()
+  while offset < len
+    st.write_u64_le(&stream_in[32], blk_idx)
+    blake3_one_block_64(&stream_in[0], 40, &chunk[0])
+    take = st.min_usize(len - offset, 64)
+    st.mem_copy(st.ptr_add(buf, offset), &chunk[0], take)
+    offset += take
+    blk_idx += 1
+  end
+end
+
+# --- MD5 ---
+
+@[nogc]
+def md5_transform(state: Ptr[U32], block: Ptr[U8]) -> Void
+  k: StaticArray[U32, 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+  ]
+  s: StaticArray[U32, 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+  ]
+  m = StaticArray[U32, 16].zero()
+  idx: Usize = 0
+  while idx < 16
+    m[idx] = st.read_u32_le(st.ptr_add(block, idx * 4))
+    idx += 1
+  end
+  a = state[0]
+  b = state[1]
+  c = state[2]
+  d = state[3]
+  idx = 0
+  while idx < 64
+    f: U32 = 0
+    g: Usize = 0
+    if idx < 16
+      f = (b & c) | ((0xFFFFFFFF.to_u32 ^ b) & d)
+      g = idx
+    elsif idx < 32
+      f = (d & b) | ((0xFFFFFFFF.to_u32 ^ d) & c)
+      g = (5 * idx + 1) % 16
+    elsif idx < 48
+      f = b ^ c ^ d
+      g = (3 * idx + 5) % 16
+    else
+      f = c ^ (b | (0xFFFFFFFF.to_u32 ^ d))
+      g = (7 * idx) % 16
+    end
+    tmp = d
+    d = c
+    c = b
+    b = b + st.rotl32(a + f + k[idx] + m[g], s[idx])
+    a = tmp
+    idx += 1
+  end
+  state[0] = state[0] + a
+  state[1] = state[1] + b
+  state[2] = state[2] + c
+  state[3] = state[3] + d
+end
+
+@[nogc]
+def md5_init(ctx: Ptr[Md5Ctx]?) -> Void
+  if ctx == nil
+    return
+  end
+  c = bitcast[Ptr[Md5Ctx]](ctx)
+  c.* = Md5Ctx.zero()
+  c.buf[0] = 0x67452301
+  c.buf[1] = 0xefcdab89
+  c.buf[2] = 0x98badcfe
+  c.buf[3] = 0x10325476
+end
+
+@[nogc]
+def md5_update(ctx: Ptr[Md5Ctx]?, input: Ptr[U8]?, len: U32) -> Void
+  if ctx == nil or len == 0 or input == nil
+    return
+  end
+  c = bitcast[Ptr[Md5Ctx]](ctx)
+  data = bitcast[Ptr[U8]](input)
+  index = ((c.i[0] >> 3) & 0x3F).to_usize
+  bit_lo = c.i[0] + (len << 3)
+  if bit_lo < c.i[0]
+    c.i[1] = c.i[1] + 1
+  end
+  c.i[0] = bit_lo
+  c.i[1] = c.i[1] + (len >> 29)
+  off: Usize = 0
+  total = len.to_usize
+  if index > 0
+    take = st.min_usize(64 - index, total)
+    st.mem_copy(&c.in_buf[index], data, take)
+    index += take
+    off += take
+    if index == 64
+      md5_transform(&c.buf[0], &c.in_buf[0])
+    end
+  end
+  while off + 64 <= total
+    md5_transform(&c.buf[0], st.ptr_add(data, off))
+    off += 64
+  end
+  if off < total
+    st.mem_copy(&c.in_buf[0], st.ptr_add(data, off), total - off)
+  end
+end
+
+@[nogc]
+def md5_final(ctx: Ptr[Md5Ctx]?) -> Void
+  if ctx == nil
+    return
+  end
+  c = bitcast[Ptr[Md5Ctx]](ctx)
+  bits = StaticArray[U8, 8].zero()
+  st.write_u32_le(&bits[0], c.i[0])
+  st.write_u32_le(&bits[4], c.i[1])
+  index = ((c.i[0] >> 3) & 0x3F).to_usize
+  pad_len: U32 = 120 - index.to_u32
+  if index < 56
+    pad_len = 56 - index.to_u32
+  end
+  pad = StaticArray[U8, 64].zero()
+  pad[0] = 0x80
+  md5_update(ctx, bitcast[Ptr[U8]?](&pad[0]), pad_len)
+  md5_update(ctx, bitcast[Ptr[U8]?](&bits[0]), 8)
+  idx: Usize = 0
+  while idx < 4
+    st.write_u32_le(&c.digest[idx * 4], c.buf[idx])
+    idx += 1
+  end
+end
+
+# --- SHA-1 ---
+
+@[nogc]
+def sha1_transform(state: Ptr[U32], block: Ptr[U8]) -> Void
+  w = StaticArray[U32, 80].zero()
+  i: Usize = 0
+  while i < 16
+    w[i] = st.read_u32_be(st.ptr_add(block, i * 4))
+    i += 1
+  end
+  while i < 80
+    w[i] = st.rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+    i += 1
+  end
+  a = state[0]
+  b = state[1]
+  c = state[2]
+  d = state[3]
+  e = state[4]
+  i = 0
+  while i < 80
+    f: U32 = 0
+    k: U32 = 0
+    if i < 20
+      f = (b & c) | ((0xFFFFFFFF.to_u32 ^ b) & d)
+      k = 0x5A827999
+    elsif i < 40
+      f = b ^ c ^ d
+      k = 0x6ED9EBA1
+    elsif i < 60
+      f = (b & c) | (b & d) | (c & d)
+      k = 0x8F1BBCDC
+    else
+      f = b ^ c ^ d
+      k = 0xCA62C1D6
+    end
+    temp = st.rotl32(a, 5) + f + e + k + w[i]
+    e = d
+    d = c
+    c = st.rotl32(b, 30)
+    b = a
+    a = temp
+    i += 1
+  end
+  state[0] = state[0] + a
+  state[1] = state[1] + b
+  state[2] = state[2] + c
+  state[3] = state[3] + d
+  state[4] = state[4] + e
+end
+
+@[nogc]
+def sha_init(ctx: Ptr[AShaCtx]?) -> Void
+  if ctx == nil
+    return
+  end
+  c = bitcast[Ptr[AShaCtx]](ctx)
+  c.* = AShaCtx.zero()
+  c.state[0] = 0x67452301
+  c.state[1] = 0xEFCDAB89
+  c.state[2] = 0x98BADCFE
+  c.state[3] = 0x10325476
+  c.state[4] = 0xC3D2E1F0
+end
+
+@[nogc]
+def sha_update(ctx: Ptr[AShaCtx]?, input: Ptr[U8]?, len: U32) -> Void
+  if ctx == nil or len == 0 or input == nil
+    return
+  end
+  c = bitcast[Ptr[AShaCtx]](ctx)
+  data = bitcast[Ptr[U8]](input)
+  index = ((c.count[0] >> 3) & 0x3F).to_usize
+  bit_lo = c.count[0] + (len << 3)
+  if bit_lo < c.count[0]
+    c.count[1] = c.count[1] + 1
+  end
+  c.count[0] = bit_lo
+  c.count[1] = c.count[1] + (len >> 29)
+  off: Usize = 0
+  total = len.to_usize
+  if index > 0
+    take = st.min_usize(64 - index, total)
+    st.mem_copy(&c.buffer[index], data, take)
+    index += take
+    off += take
+    if index == 64
+      sha1_transform(&c.state[0], &c.buffer[0])
+    end
+  end
+  while off + 64 <= total
+    sha1_transform(&c.state[0], st.ptr_add(data, off))
+    off += 64
+  end
+  if off < total
+    st.mem_copy(&c.buffer[0], st.ptr_add(data, off), total - off)
+  end
+end
+
+@[nogc]
+def sha_final(ctx: Ptr[AShaCtx]?, out_digest: Ptr[U8]?) -> Void
+  if ctx == nil or out_digest == nil
+    return
+  end
+  c = bitcast[Ptr[AShaCtx]](ctx)
+  out = bitcast[Ptr[U8]](out_digest)
+  bits = StaticArray[U8, 8].zero()
+  st.write_u32_be(&bits[0], c.count[1])
+  st.write_u32_be(&bits[4], c.count[0])
+  index = ((c.count[0] >> 3) & 0x3F).to_usize
+  pad_len: U32 = 120 - index.to_u32
+  if index < 56
+    pad_len = 56 - index.to_u32
+  end
+  pad = StaticArray[U8, 64].zero()
+  pad[0] = 0x80
+  sha_update(ctx, bitcast[Ptr[U8]?](&pad[0]), pad_len)
+  sha_update(ctx, bitcast[Ptr[U8]?](&bits[0]), 8)
+  i: Usize = 0
+  while i < 5
+    st.write_u32_be(st.ptr_add(out, i * 4), c.state[i])
+    i += 1
+  end
+end
+
+# --- SHA-256 ---
+
+@[nogc]
+def sha256_init(ctx: Ptr[Sha256Ctx]) -> Void
+  ctx.* = Sha256Ctx.zero()
+  ctx.state[0] = 0x6a09e667
+  ctx.state[1] = 0xbb67ae85
+  ctx.state[2] = 0x3c6ef372
+  ctx.state[3] = 0xa54ff53a
+  ctx.state[4] = 0x510e527f
+  ctx.state[5] = 0x9b05688c
+  ctx.state[6] = 0x1f83d9ab
+  ctx.state[7] = 0x5be0cd19
+end
+
+@[nogc]
+def sha256_transform(state: Ptr[U32], block: Ptr[U8]) -> Void
+  k: StaticArray[U32, 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]
+  w = StaticArray[U32, 64].zero()
+  i: Usize = 0
+  while i < 16
+    w[i] = st.read_u32_be(st.ptr_add(block, i * 4))
+    i += 1
+  end
+  while i < 64
+    s0 = st.rotr32(w[i - 15], 7) ^ st.rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+    s1 = st.rotr32(w[i - 2], 17) ^ st.rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    i += 1
+  end
+  a = state[0]
+  b = state[1]
+  c = state[2]
+  d = state[3]
+  e = state[4]
+  f = state[5]
+  g = state[6]
+  h = state[7]
+  i = 0
+  while i < 64
+    ep1 = st.rotr32(e, 6) ^ st.rotr32(e, 11) ^ st.rotr32(e, 25)
+    ch = (e & f) ^ ((0xFFFFFFFF.to_u32 ^ e) & g)
+    temp1 = h + ep1 + ch + k[i] + w[i]
+    ep0 = st.rotr32(a, 2) ^ st.rotr32(a, 13) ^ st.rotr32(a, 22)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    temp2 = ep0 + maj
+    h = g
+    g = f
+    f = e
+    e = d + temp1
+    d = c
+    c = b
+    b = a
+    a = temp1 + temp2
+    i += 1
+  end
+  state[0] = state[0] + a
+  state[1] = state[1] + b
+  state[2] = state[2] + c
+  state[3] = state[3] + d
+  state[4] = state[4] + e
+  state[5] = state[5] + f
+  state[6] = state[6] + g
+  state[7] = state[7] + h
+end
+
+@[nogc]
+def sha256_update(ctx: Ptr[Sha256Ctx], data: Ptr[U8], len: Usize) -> Void
+  ctx.count += len.to_u64
+  off: Usize = 0
+  if ctx.buf_len > 0
+    bl = ctx.buf_len.to_usize
+    take = st.min_usize(64 - bl, len)
+    st.mem_copy(&ctx.buf[bl], data, take)
+    ctx.buf_len = (bl + take).to_u32
+    off += take
+    if ctx.buf_len == 64
+      sha256_transform(&ctx.state[0], &ctx.buf[0])
+      ctx.buf_len = 0
+    end
+  end
+  while off + 64 <= len
+    sha256_transform(&ctx.state[0], st.ptr_add(data, off))
+    off += 64
+  end
+  if off < len
+    rem = len - off
+    st.mem_copy(&ctx.buf[0], st.ptr_add(data, off), rem)
+    ctx.buf_len = rem.to_u32
+  end
+end
+
+@[nogc]
+def sha256_final(ctx: Ptr[Sha256Ctx], out32: Ptr[U8]) -> Void
+  bit_len = ctx.count * 8
+  pad_byte: U8 = 0x80
+  sha256_update(ctx, &pad_byte, 1)
+  zero_b: U8 = 0
+  while ctx.buf_len != 56
+    sha256_update(ctx, &zero_b, 1)
+  end
+  bits = StaticArray[U8, 8].zero()
+  st.write_u64_be(&bits[0], bit_len)
+  sha256_update(ctx, &bits[0], 8)
+  i: Usize = 0
+  while i < 8
+    st.write_u32_be(st.ptr_add(out32, i * 4), ctx.state[i])
+    i += 1
+  end
+end
+
+# --- SHA-384 / SHA-512 ---
+
+@[nogc]
+def sha384_init(ctx: Ptr[Sha512Ctx]) -> Void
+  ctx.* = Sha512Ctx.zero()
+  ctx.is_384 = true
+  ctx.state[0] = 0xcbbb9d5dc1059ed8.to_u64
+  ctx.state[1] = 0x629a292a367cd507.to_u64
+  ctx.state[2] = 0x9159015a3070dd17.to_u64
+  ctx.state[3] = 0x152fecd8f70e5939.to_u64
+  ctx.state[4] = 0x67332667ffc00b31.to_u64
+  ctx.state[5] = 0x8eb44a8768581511.to_u64
+  ctx.state[6] = 0xdb0c2e0d64f98fa7.to_u64
+  ctx.state[7] = 0x47b5481dbefa4fa4.to_u64
+end
+
+@[nogc]
+def sha512_init(ctx: Ptr[Sha512Ctx]) -> Void
+  ctx.* = Sha512Ctx.zero()
+  ctx.is_384 = false
+  ctx.state[0] = 0x6a09e667f3bcc908.to_u64
+  ctx.state[1] = 0xbb67ae8584caa73b.to_u64
+  ctx.state[2] = 0x3c6ef372fe94f82b.to_u64
+  ctx.state[3] = 0xa54ff53a5f1d36f1.to_u64
+  ctx.state[4] = 0x510e527fade682d1.to_u64
+  ctx.state[5] = 0x9b05688c2b3e6c1f.to_u64
+  ctx.state[6] = 0x1f83d9abfb41bd6b.to_u64
+  ctx.state[7] = 0x5be0cd19137e2179.to_u64
+end
+
+@[nogc]
+def sha512_transform(state: Ptr[U64], block: Ptr[U8]) -> Void
+  k: StaticArray[U64, 80] = [
+    0x428a2f98d728ae22.to_u64, 0x7137449123ef65cd.to_u64, 0xb5c0fbcfec4d3b2f.to_u64, 0xe9b5dba58189dbbc.to_u64,
+    0x3956c25bf348b538.to_u64, 0x59f111f1b605d019.to_u64, 0x923f82a4af194f9b.to_u64, 0xab1c5ed5da6d8118.to_u64,
+    0xd807aa98a3030242.to_u64, 0x12835b0145706fbe.to_u64, 0x243185be4ee4b28c.to_u64, 0x550c7dc3d5ffb4e2.to_u64,
+    0x72be5d74f27b896f.to_u64, 0x80deb1fe3b1696b1.to_u64, 0x9bdc06a725c71235.to_u64, 0xc19bf174cf692694.to_u64,
+    0xe49b69c19ef14ad2.to_u64, 0xefbe4786384f25e3.to_u64, 0x0fc19dc68b8cd5b5.to_u64, 0x240ca1cc77ac9c65.to_u64,
+    0x2de92c6f592b0275.to_u64, 0x4a7484aa6ea6e483.to_u64, 0x5cb0a9dcbd41fbd4.to_u64, 0x76f988da831153b5.to_u64,
+    0x983e5152ee66dfab.to_u64, 0xa831c66d2db43210.to_u64, 0xb00327c898fb213f.to_u64, 0xbf597fc7beef0ee4.to_u64,
+    0xc6e00bf33da88fc2.to_u64, 0xd5a79147930aa725.to_u64, 0x06ca6351e003826f.to_u64, 0x142929670a0e6e70.to_u64,
+    0x27b70a8546d22ffc.to_u64, 0x2e1b21385c26c926.to_u64, 0x4d2c6dfc5ac42aed.to_u64, 0x53380d139d95b3df.to_u64,
+    0x650a73548baf63de.to_u64, 0x766a0abb3c77b2a8.to_u64, 0x81c2c92e47edaee6.to_u64, 0x92722c851482353b.to_u64,
+    0xa2bfe8a14cf10364.to_u64, 0xa81a664bbc423001.to_u64, 0xc24b8b70d0f89791.to_u64, 0xc76c51a30654be30.to_u64,
+    0xd192e819d6ef5218.to_u64, 0xd69906245565a910.to_u64, 0xf40e35855771202a.to_u64, 0x106aa07032bbd1b8.to_u64,
+    0x19a4c116b8d2d0c8.to_u64, 0x1e376c085141ab53.to_u64, 0x2748774cdf8eeb99.to_u64, 0x34b0bcb5e19b48a8.to_u64,
+    0x391c0cb3c5c95a63.to_u64, 0x4ed8aa4ae3418acb.to_u64, 0x5b9cca4f7763e373.to_u64, 0x682e6ff3d6b2b8a3.to_u64,
+    0x748f82ee5defb2fc.to_u64, 0x78a5636f43172f60.to_u64, 0x84c87814a1f0ab72.to_u64, 0x8cc702081a6439ec.to_u64,
+    0x90befffa23631e28.to_u64, 0xa4506cebde82bde9.to_u64, 0xbef9a3f7b2c67915.to_u64, 0xc67178f2e372532b.to_u64,
+    0xca273eceea26619c.to_u64, 0xd186b8c721c0c207.to_u64, 0xeada7dd6cde0eb1e.to_u64, 0xf57d4f7fee6ed178.to_u64,
+    0x06f067aa72176fba.to_u64, 0x0a637dc5a2c898a6.to_u64, 0x113f9804bef90dae.to_u64, 0x1b710b35131c471b.to_u64,
+    0x28db77f523047d84.to_u64, 0x32caab7b40c72493.to_u64, 0x3c9ebe0a15c9bebc.to_u64, 0x431d67c49c100d4c.to_u64,
+    0x4cc5d4becb3e42b6.to_u64, 0x597f299cfc657e2a.to_u64, 0x5fcb6fab3ad6faec.to_u64, 0x6c44198c4a475817.to_u64
+  ]
+  w = StaticArray[U64, 80].zero()
+  i: Usize = 0
+  while i < 16
+    w[i] = st.read_u64_be(st.ptr_add(block, i * 8))
+    i += 1
+  end
+  while i < 80
+    s0 = st.rotr64(w[i - 15], 1) ^ st.rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7)
+    s1 = st.rotr64(w[i - 2], 19) ^ st.rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    i += 1
+  end
+  a = state[0]
+  b = state[1]
+  c = state[2]
+  d = state[3]
+  e = state[4]
+  f = state[5]
+  g = state[6]
+  h = state[7]
+  i = 0
+  while i < 80
+    s1 = st.rotr64(e, 14) ^ st.rotr64(e, 18) ^ st.rotr64(e, 41)
+    ch = (e & f) ^ ((0xFFFFFFFFFFFFFFFF.to_u64 ^ e) & g)
+    temp1 = h + s1 + ch + k[i] + w[i]
+    s0 = st.rotr64(a, 28) ^ st.rotr64(a, 34) ^ st.rotr64(a, 39)
+    maj = (a & b) ^ (a & c) ^ (b & c)
+    temp2 = s0 + maj
+    h = g
+    g = f
+    f = e
+    e = d + temp1
+    d = c
+    c = b
+    b = a
+    a = temp1 + temp2
+    i += 1
+  end
+  state[0] = state[0] + a
+  state[1] = state[1] + b
+  state[2] = state[2] + c
+  state[3] = state[3] + d
+  state[4] = state[4] + e
+  state[5] = state[5] + f
+  state[6] = state[6] + g
+  state[7] = state[7] + h
+end
+
+@[nogc]
+def sha512_update_raw(ctx: Ptr[Sha512Ctx], data: Ptr[U8], len: Usize, add_count: Bool) -> Void
+  if add_count
+    inc = len.to_u64
+    prev = ctx.count_lo
+    ctx.count_lo = prev + inc
+    if ctx.count_lo < prev
+      ctx.count_hi = ctx.count_hi + 1
+    end
+  end
+  off: Usize = 0
+  if ctx.buf_len > 0
+    bl = ctx.buf_len.to_usize
+    take = st.min_usize(128 - bl, len)
+    st.mem_copy(&ctx.buf[bl], data, take)
+    ctx.buf_len = (bl + take).to_u32
+    off += take
+    if ctx.buf_len == 128
+      sha512_transform(&ctx.state[0], &ctx.buf[0])
+      ctx.buf_len = 0
+    end
+  end
+  while off + 128 <= len
+    sha512_transform(&ctx.state[0], st.ptr_add(data, off))
+    off += 128
+  end
+  if off < len
+    rem = len - off
+    st.mem_copy(&ctx.buf[0], st.ptr_add(data, off), rem)
+    ctx.buf_len = rem.to_u32
+  end
+end
+
+@[nogc]
+def sha512_final(ctx: Ptr[Sha512Ctx], out_buf: Ptr[U8]) -> Void
+  bits_hi = (ctx.count_hi << 3) | (ctx.count_lo >> 61)
+  bits_lo = ctx.count_lo << 3
+  pad_byte: U8 = 0x80
+  sha512_update_raw(ctx, &pad_byte, 1, false)
+  zero_b: U8 = 0
+  while ctx.buf_len != 112
+    sha512_update_raw(ctx, &zero_b, 1, false)
+  end
+  bits = StaticArray[U8, 16].zero()
+  st.write_u64_be(&bits[0], bits_hi)
+  st.write_u64_be(&bits[8], bits_lo)
+  sha512_update_raw(ctx, &bits[0], 16, false)
+  words: Usize = 8
+  if ctx.is_384
+    words = 6
+  end
+  i: Usize = 0
+  while i < words
+    st.write_u64_be(st.ptr_add(out_buf, i * 8), ctx.state[i])
+    i += 1
+  end
+end
+
+# --- CryptoAPI Provider / Hash / Key Handles ---
+
+@[nogc]
+def crypt_acquire_context_span(out_prov: Ptr[Usize]?, container: ByteSpan, prov_type: U32) -> Bool
+  if out_prov == nil
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  i: Usize = 0
+  while i < max_crypto_provs
+    if !g_crypto_provs[i].in_use
+      p = &g_crypto_provs[i]
+      p.* = CryptoProvSlot.zero()
+      p.in_use = true
+      if prov_type != 0
+        p.prov_type = prov_type
+      else
+        p.prov_type = 24
+      end
+      src = st.span_from_str("VodkaDefaultContainer")
+      if container.len > 0
+        src = container
+      end
+      n = st.min_usize(src.len, 64)
+      if n > 0 and src.ptr != nil
+        st.mem_copy(&p.container[0], bitcast[Ptr[U8]](src.ptr), n)
+      end
+      p.container_len = n.to_u8
+      bitcast[Ptr[Usize]](out_prov).* = prov_handle_base + i
+      abi.spin_unlock(&g_crypto_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  false
+end
+
+@[nogc]
+def crypt_release_context(hprov: Usize) -> Bool
+  if hprov < prov_handle_base
+    return false
+  end
+  idx = hprov - prov_handle_base
+  if idx >= max_crypto_provs
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_provs[idx].in_use
+    g_crypto_provs[idx].in_use = false
+    res = true
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_get_prov_param_locked(slot: Ptr[CryptoProvSlot], param: U32, out_data: Ptr[U8]?, dl: Ptr[U32]) -> Bool
+  match param
+  when 4 # PP_NAME
+    pname = "Vodka Enhanced RSA and AES Cryptographic Provider"
+    needed = (pname.len + 1).to_u32
+    if out_data == nil or dl.* < needed
+      dl.* = needed
+      return out_data == nil
+    end
+    dst = bitcast[Ptr[U8]](out_data)
+    st.mem_copy(dst, pname.cstr, pname.len)
+    dst[pname.len] = 0
+    dl.* = needed
+    return true
+  when 6 # PP_CONTAINER
+    needed = slot.container_len.to_u32 + 1
+    if out_data == nil or dl.* < needed
+      dl.* = needed
+      return out_data == nil
+    end
+    dst = bitcast[Ptr[U8]](out_data)
+    if slot.container_len > 0
+      st.mem_copy(dst, &slot.container[0], slot.container_len.to_usize)
+    end
+    dst[slot.container_len.to_usize] = 0
+    dl.* = needed
+    return true
+  when 16 # PP_PROVTYPE
+    if out_data == nil or dl.* < 4
+      dl.* = 4
+      return out_data == nil
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](out_data), slot.prov_type)
+    dl.* = 4
+    return true
+  when 5 # PP_VERSION
+    if out_data == nil or dl.* < 4
+      dl.* = 4
+      return out_data == nil
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](out_data), 0x00000200)
+    dl.* = 4
+    return true
+  when 3 # PP_IMPTYPE
+    if out_data == nil or dl.* < 4
+      dl.* = 4
+      return out_data == nil
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](out_data), 2)
+    dl.* = 4
+    return true
+  else
+    return false
+  end
+end
+
+@[nogc]
+def crypt_get_prov_param(hprov: Usize, param: U32, out_data: Ptr[U8]?, data_len: Ptr[U32]?) -> Bool
+  if data_len == nil or hprov < prov_handle_base
+    return false
+  end
+  idx = hprov - prov_handle_base
+  if idx >= max_crypto_provs
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_provs[idx].in_use
+    res = crypt_get_prov_param_locked(&g_crypto_provs[idx], param, out_data, bitcast[Ptr[U32]](data_len))
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_gen_random(hprov: Usize, len: U32, buf: Ptr[U8]?) -> Bool
+  if buf == nil
+    return false
+  end
+  if hprov != 0
+    if hprov < prov_handle_base
+      return false
+    end
+    idx = hprov - prov_handle_base
+    if idx >= max_crypto_provs
+      return false
+    end
+    abi.spin_lock(&g_crypto_lock)
+    ok = g_crypto_provs[idx].in_use
+    abi.spin_unlock(&g_crypto_lock)
+    if !ok
+      return false
+    end
+  end
+  if len > 0
+    fill_crypto_random(bitcast[Ptr[U8]](buf), len.to_usize)
+  end
+  true
+end
+
+@[nogc]
+def alg_id_to_kind(alg_id: U32) -> U32
+  match alg_id
+  when 0x00008003
+    return hash_kind_md5
+  when 0x00008004
+    return hash_kind_sha1
+  when 0x0000800C
+    return hash_kind_sha256
+  when 0x0000800D
+    return hash_kind_sha384
+  when 0x0000800E
+    return hash_kind_sha512
+  else
+    return hash_kind_none
+  end
+end
+
+@[nogc]
+def crypt_create_hash(hprov: Usize, alg_id: U32, out_hash: Ptr[Usize]?) -> Bool
+  if out_hash == nil or hprov < prov_handle_base
+    return false
+  end
+  pidx = hprov - prov_handle_base
+  if pidx >= max_crypto_provs
+    return false
+  end
+  kind = alg_id_to_kind(alg_id)
+  if kind == hash_kind_none
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_provs[pidx].in_use
+    i: Usize = 0
+    while i < max_crypto_hashes
+      if !g_crypto_hashes[i].in_use
+        slot = &g_crypto_hashes[i]
+        slot.* = CryptoHashSlot.zero()
+        slot.in_use = true
+        slot.alg_id = alg_id
+        slot.kind = kind
+        match kind
+        when 1
+          md5_init(bitcast[Ptr[Md5Ctx]?](&slot.md5))
+        when 2
+          sha_init(bitcast[Ptr[AShaCtx]?](&slot.sha1))
+        when 3
+          sha256_init(&slot.sha256)
+        when 4
+          sha384_init(&slot.sha512)
+        when 5
+          sha512_init(&slot.sha512)
+        else
+          kind = 0
+        end
+        bitcast[Ptr[Usize]](out_hash).* = hash_handle_base + i
+        res = true
+        break
+      end
+      i += 1
+    end
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_hash_data(hhash: Usize, data: Ptr[U8]?, data_len: U32) -> Bool
+  if hhash < hash_handle_base
+    return false
+  end
+  idx = hhash - hash_handle_base
+  if idx >= max_crypto_hashes
+    return false
+  end
+  if data_len > 0 and data == nil
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  slot = &g_crypto_hashes[idx]
+  res = false
+  if slot.in_use
+    if data_len == 0
+      res = true
+    else
+      dp = bitcast[Ptr[U8]](data)
+      match slot.kind
+      when 1
+        md5_update(bitcast[Ptr[Md5Ctx]?](&slot.md5), data, data_len)
+        res = true
+      when 2
+        sha_update(bitcast[Ptr[AShaCtx]?](&slot.sha1), data, data_len)
+        res = true
+      when 3
+        sha256_update(&slot.sha256, dp, data_len.to_usize)
+        res = true
+      when 4
+        sha512_update_raw(&slot.sha512, dp, data_len.to_usize, true)
+        res = true
+      when 5
+        sha512_update_raw(&slot.sha512, dp, data_len.to_usize, true)
+        res = true
+      else
+        res = false
+      end
+    end
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def hash_digest_size(kind: U32) -> U32
+  match kind
+  when 1
+    return 16
+  when 2
+    return 20
+  when 3
+    return 32
+  when 4
+    return 48
+  when 5
+    return 64
+  else
+    return 0
+  end
+end
+
+@[nogc]
+def crypt_get_hash_param_locked(slot: Ptr[CryptoHashSlot], param: U32, out_data: Ptr[U8]?, dl: Ptr[U32]) -> Bool
+  dsize = hash_digest_size(slot.kind)
+  if dsize == 0
+    return false
+  end
+  match param
+  when 0x0001 # HP_ALGID
+    if out_data == nil or dl.* < 4
+      dl.* = 4
+      return out_data == nil
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](out_data), slot.alg_id)
+    dl.* = 4
+    return true
+  when 0x0004 # HP_HASHSIZE
+    if out_data == nil or dl.* < 4
+      dl.* = 4
+      return out_data == nil
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](out_data), dsize)
+    dl.* = 4
+    return true
+  when 0x0002 # HP_HASHVAL
+    if out_data == nil
+      dl.* = dsize
+      return true
+    end
+    if dl.* < dsize
+      dl.* = dsize
+      return false
+    end
+    digest = StaticArray[U8, 64].zero()
+    match slot.kind
+    when 1
+      c = slot.md5
+      md5_final(bitcast[Ptr[Md5Ctx]?](&c))
+      st.mem_copy(&digest[0], &c.digest[0], 16)
+    when 2
+      c = slot.sha1
+      sha_final(bitcast[Ptr[AShaCtx]?](&c), bitcast[Ptr[U8]?](&digest[0]))
+    when 3
+      c = slot.sha256
+      sha256_final(&c, &digest[0])
+    when 4
+      c = slot.sha512
+      sha512_final(&c, &digest[0])
+    when 5
+      c = slot.sha512
+      sha512_final(&c, &digest[0])
+    else
+      return false
+    end
+    st.mem_copy(bitcast[Ptr[U8]](out_data), &digest[0], dsize.to_usize)
+    dl.* = dsize
+    return true
+  else
+    return false
+  end
+end
+
+@[nogc]
+def crypt_get_hash_param(hhash: Usize, param: U32, out_data: Ptr[U8]?, data_len: Ptr[U32]?) -> Bool
+  if data_len == nil or hhash < hash_handle_base
+    return false
+  end
+  idx = hhash - hash_handle_base
+  if idx >= max_crypto_hashes
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_hashes[idx].in_use
+    res = crypt_get_hash_param_locked(&g_crypto_hashes[idx], param, out_data, bitcast[Ptr[U32]](data_len))
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_duplicate_hash(hhash: Usize, out_hash: Ptr[Usize]?) -> Bool
+  if out_hash == nil or hhash < hash_handle_base
+    return false
+  end
+  idx = hhash - hash_handle_base
+  if idx >= max_crypto_hashes
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_hashes[idx].in_use
+    i: Usize = 0
+    while i < max_crypto_hashes
+      if !g_crypto_hashes[i].in_use
+        g_crypto_hashes[i] = g_crypto_hashes[idx]
+        bitcast[Ptr[Usize]](out_hash).* = hash_handle_base + i
+        res = true
+        break
+      end
+      i += 1
+    end
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_destroy_hash(hhash: Usize) -> Bool
+  if hhash < hash_handle_base
+    return false
+  end
+  idx = hhash - hash_handle_base
+  if idx >= max_crypto_hashes
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_hashes[idx].in_use
+    g_crypto_hashes[idx] = CryptoHashSlot.zero()
+    res = true
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_gen_key(hprov: Usize, alg_id: U32, out_key: Ptr[Usize]?) -> Bool
+  if out_key == nil or hprov < prov_handle_base
+    return false
+  end
+  pidx = hprov - prov_handle_base
+  if pidx >= max_crypto_provs
+    return false
+  end
+  key_material = StaticArray[U8, 64].zero()
+  fill_crypto_random(&key_material[0], 64)
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_provs[pidx].in_use
+    i: Usize = 0
+    while i < max_crypto_keys
+      if !g_crypto_keys[i].in_use
+        k = &g_crypto_keys[i]
+        k.* = CryptoKeySlot.zero()
+        k.in_use = true
+        k.alg_id = alg_id
+        k.key_len = 32
+        if alg_id == calg_aes_128
+          k.key_len = 16
+        end
+        k.key_bytes = key_material
+        bitcast[Ptr[Usize]](out_key).* = key_handle_base + i
+        res = true
+        break
+      end
+      i += 1
+    end
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end
+
+@[nogc]
+def crypt_destroy_key(hkey: Usize) -> Bool
+  if hkey < key_handle_base
+    return false
+  end
+  idx = hkey - key_handle_base
+  if idx >= max_crypto_keys
+    return false
+  end
+  abi.spin_lock(&g_crypto_lock)
+  res = false
+  if g_crypto_keys[idx].in_use
+    st.mem_zero(&g_crypto_keys[idx].key_bytes[0], 64)
+    g_crypto_keys[idx].in_use = false
+    res = true
+  end
+  abi.spin_unlock(&g_crypto_lock)
+  res
+end

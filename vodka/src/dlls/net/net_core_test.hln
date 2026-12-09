@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka Networking Core (Winsock2, IPHelper, DNS, URL/HTTP, NetAPI).
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "net/net_abi" as na
+import "net/net_winsock" as ws
+import "net/net_iphlp_dns" as iph
+import "net/net_http" as nh
+import "net/net_netapi" as netapi
+
+def test_winsock_byte_order_and_address_parsing() -> Void
+  t.assert_eq_i64(ws.htons_val(80).to_i64, 0x5000, "htons(80)")
+  t.assert_eq_i64(ws.ntohs_val(ws.htons_val(80)).to_i64, 80, "ntohs roundtrip")
+  t.assert_eq_i64(ws.htonl_val(0x7F000001).to_i64, 0x0100007F, "htonl(127.0.0.1)")
+  t.assert_eq_i64(ws.inet_addr(bitcast[Ptr[U8]?]("127.0.0.1".cstr)).to_i64, 0x0100007F, "inet_addr valid")
+  t.assert_eq_i64(ws.inet_addr(bitcast[Ptr[U8]?]("999.0.0.1".cstr)).to_i64, 0xFFFFFFFF, "inet_addr invalid")
+
+  s_ntoa = ws.inet_ntoa(0x0100007F)
+  ntoa_len = utf16.len_a(bitcast[Ptr[U8]?](s_ntoa))
+  t.assert(na.eql_str_bytes("127.0.0.1", s_ntoa, ntoa_len), "inet_ntoa(127.0.0.1)")
+
+  ip4: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
+  t.assert_eq_i64(ws.inet_pton_a(ws.af_inet, bitcast[Ptr[U8]?]("10.0.2.15".cstr), bitcast[Ptr[Void]?](&ip4[0])).to_i64, 1, "inet_pton_a v4")
+  t.assert(ip4[0] == 10 and ip4[1] == 0 and ip4[2] == 2 and ip4[3] == 15, "v4 octets")
+  out4: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  p4 = ws.inet_ntop_a(ws.af_inet, bitcast[Ptr[Void]?](&ip4[0]), bitcast[Ptr[U8]?](&out4[0]), 32)
+  t.assert(p4 != nil, "inet_ntop_a v4 non-nil")
+  t.assert(na.eql_str_bytes("10.0.2.15", bitcast[Ptr[U8]](p4), utf16.len_a(p4)), "inet_ntop_a v4 string")
+
+  ip6: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  t.assert_eq_i64(ws.inet_pton_a(ws.af_inet6, bitcast[Ptr[U8]?]("2001:db8::1".cstr), bitcast[Ptr[Void]?](&ip6[0])).to_i64, 1, "inet_pton_a v6")
+  t.assert(ip6[0] == 0x20 and ip6[1] == 0x01 and ip6[2] == 0x0d and ip6[3] == 0xb8 and ip6[15] == 0x01, "v6 bytes")
+  out6: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  p6 = ws.inet_ntop_a(ws.af_inet6, bitcast[Ptr[Void]?](&ip6[0]), bitcast[Ptr[U8]?](&out6[0]), 64)
+  t.assert(p6 != nil, "inet_ntop_a v6 non-nil")
+  t.assert(na.eql_str_bytes("2001:db8::1", bitcast[Ptr[U8]](p6), utf16.len_a(p6)), "inet_ntop_a v6 string")
+
+  mapped6: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  t.assert_eq_i64(ws.inet_pton_a(ws.af_inet6, bitcast[Ptr[U8]?]("::ffff:127.0.0.1".cstr), bitcast[Ptr[Void]?](&mapped6[0])).to_i64, 1, "mapped v6")
+  t.assert(mapped6[10] == 0xFF and mapped6[12] == 127, "mapped v6 octets")
+
+  sa_in = ws.SockAddrIn.zero()
+  salen: I32 = sizeof[ws.SockAddrIn]().to_i32
+  t.assert_eq_i64(ws.wsa_string_to_address_a(bitcast[Ptr[U8]?]("127.0.0.1:8080".cstr), ws.af_inet, bitcast[Ptr[ws.SockAddr]?](&sa_in), &salen).to_i64, 0, "WSAStringToAddressA")
+  t.assert_eq_i64(ws.ntohs_val(sa_in.sin_port).to_i64, 8080, "parsed port 8080")
+  str_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  str_len: U32 = 64
+  t.assert_eq_i64(ws.wsa_address_to_string_a(bitcast[Ptr[ws.SockAddr]?](&sa_in), sizeof[ws.SockAddrIn]().to_u32, bitcast[Ptr[U8]?](&str_buf[0]), &str_len).to_i64, 0, "WSAAddressToStringA")
+  t.assert(na.eql_str_bytes("127.0.0.1:8080", &str_buf[0], (str_len - 1).to_usize), "address string roundtrip")
+end
+
+def test_winsock_tcp_loopback_select_ioctl_and_addrinfo() -> Void
+  wd = ws.WsaData.zero()
+  t.assert_eq_i64(ws.wsa_startup(0x0202, &wd).to_i64, 0, "WSAStartup")
+
+  srv = ws.wsa_socket_create(ws.af_inet, ws.sock_stream, ws.ipproto_tcp)
+  t.assert(srv != ws.invalid_socket, "server socket")
+
+  bind_addr = ws.SockAddrIn.zero()
+  bind_addr.sin_family = ws.af_inet.to_u16
+  bind_addr.sin_port = ws.htons_val(18080)
+  bind_addr.sin_addr = [127, 0, 0, 1]
+  t.assert_eq_i64(ws.wsa_bind(srv, bitcast[Ptr[ws.SockAddr]?](&bind_addr), sizeof[ws.SockAddrIn]().to_i32).to_i64, 0, "bind")
+  t.assert_eq_i64(ws.wsa_listen(srv, 4).to_i64, 0, "listen")
+
+  cli = ws.wsa_socket_create(ws.af_inet, ws.sock_stream, ws.ipproto_tcp)
+  t.assert(cli != ws.invalid_socket, "client socket")
+  t.assert_eq_i64(ws.wsa_connect(cli, bitcast[Ptr[ws.SockAddr]?](&bind_addr), sizeof[ws.SockAddrIn]().to_i32).to_i64, 0, "connect")
+
+  rfds = ws.FdSet.zero()
+  rfds.fd_count = 1
+  rfds.fd_array[0] = srv
+  t.assert_eq_i64(ws.wsa_select(0, &rfds, nil, nil, nil).to_i64, 1, "select accept ready")
+  t.assert_eq_i64(ws.wsa_fd_is_set(srv, &rfds).to_i64, 1, "FD_ISSET")
+
+  acc = ws.wsa_accept(srv, nil, nil)
+  t.assert(acc != ws.invalid_socket, "accept")
+
+  msg = "HELLO_VODKA_NET"
+  t.assert_eq_i64(ws.wsa_send(cli, bitcast[Ptr[U8]?](msg.cstr), msg.len.to_i32, 0).to_i64, msg.len.to_i64, "send")
+  avail: U32 = 0
+  t.assert_eq_i64(ws.wsa_ioctl_socket(acc, ws.fionread, &avail).to_i64, 0, "FIONREAD")
+  t.assert_eq_i64(avail.to_i64, msg.len.to_i64, "avail len")
+
+  rbuf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  n = ws.wsa_recv(acc, bitcast[Ptr[U8]?](&rbuf[0]), 32, 0)
+  t.assert_eq_i64(n.to_i64, msg.len.to_i64, "recv len")
+  t.assert(na.eql_str_bytes(msg, &rbuf[0], n.to_usize), "recv payload")
+
+  ext_ptr: Usize = 0
+  ret_bytes: U32 = 0
+  g_acc = ws.wsaid_acceptex()
+  t.assert_eq_i64(ws.wsa_ioctl(srv, ws.sio_get_extension_function_pointer, bitcast[Ptr[Void]?](&g_acc), sizeof[Guid]().to_u32, bitcast[Ptr[Void]?](&ext_ptr), sizeof[Usize]().to_u32, &ret_bytes).to_i64, 0, "WSAIoctl AcceptEx")
+  t.assert(ext_ptr == bitcast[Usize](&ws.ext_accept_ex), "AcceptEx pointer match")
+
+  ai: Ptr[ws.AddrInfoA]? = nil
+  t.assert_eq_i64(ws.wsa_get_addr_info_a(bitcast[Ptr[U8]?]("localhost".cstr), bitcast[Ptr[U8]?]("https".cstr), nil, &ai).to_i64, 0, "getaddrinfo")
+  t.assert(ai != nil, "addrinfo non-nil")
+  aip = bitcast[Ptr[ws.AddrInfoA]](ai)
+  sin = bitcast[Ptr[ws.SockAddrIn]](aip.ai_addr)
+  t.assert_eq_i64(ws.ntohs_val(sin.sin_port).to_i64, 443, "https port 443")
+  ws.wsa_free_addr_info_a(ai)
+
+  _ = ws.wsa_close_socket(acc)
+  _ = ws.wsa_close_socket(cli)
+  _ = ws.wsa_close_socket(srv)
+  _ = ws.wsa_cleanup()
+end
+
+def test_url_crack_and_create_roundtrip() -> Void
+  comps = nh.UrlComponentsA.zero()
+  comps.dw_struct_size = sizeof[nh.UrlComponentsA]().to_u32
+  scheme: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  host: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  user: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  pass: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  path: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  extra: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  comps.lpsz_scheme = bitcast[Ptr[U8]?](&scheme[0])
+  comps.dw_scheme_length = 16
+  comps.lpsz_host_name = bitcast[Ptr[U8]?](&host[0])
+  comps.dw_host_name_length = 64
+  comps.lpsz_user_name = bitcast[Ptr[U8]?](&user[0])
+  comps.dw_user_name_length = 32
+  comps.lpsz_password = bitcast[Ptr[U8]?](&pass[0])
+  comps.dw_password_length = 32
+  comps.lpsz_url_path = bitcast[Ptr[U8]?](&path[0])
+  comps.dw_url_path_length = 64
+  comps.lpsz_extra_info = bitcast[Ptr[U8]?](&extra[0])
+  comps.dw_extra_info_length = 64
+
+  url = "https://alice:secret@example.org:8443/api/v1/status?ok=1#top"
+  t.assert_eq_i64(nh.crack_url_a(bitcast[Ptr[U8]?](url.cstr), 0, &comps).to_i64, 1, "crack_url_a")
+  t.assert_eq_i64(comps.n_scheme.to_i64, nh.internet_scheme_https.to_i64, "https scheme")
+  t.assert_eq_i64(comps.n_port.to_i64, 8443, "port 8443")
+  t.assert(na.eql_str_bytes("https", &scheme[0], comps.dw_scheme_length.to_usize), "scheme")
+  t.assert(na.eql_str_bytes("example.org", &host[0], comps.dw_host_name_length.to_usize), "host")
+  t.assert(na.eql_str_bytes("alice", &user[0], comps.dw_user_name_length.to_usize), "user")
+  t.assert(na.eql_str_bytes("secret", &pass[0], comps.dw_password_length.to_usize), "pass")
+  t.assert(na.eql_str_bytes("/api/v1/status", &path[0], comps.dw_url_path_length.to_usize), "path")
+  t.assert(na.eql_str_bytes("?ok=1#top", &extra[0], comps.dw_extra_info_length.to_usize), "extra")
+
+  rebuilt: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  rlen: U32 = 256
+  t.assert_eq_i64(nh.create_url_a(&comps, bitcast[Ptr[U8]?](&rebuilt[0]), &rlen).to_i64, 1, "create_url_a")
+  t.assert(na.eql_str_bytes(url, &rebuilt[0], rlen.to_usize), "rebuilt url match")
+end
+
+def test_winhttp_wininet_cookies_and_mime_sniffer() -> Void
+  sess = nh.http_open_session("VodkaTest/1.0".cstr, "VodkaTest/1.0".len, 0)
+  t.assert(sess != 0, "http_open_session")
+  conn = nh.http_connect(sess, "example.org".cstr, "example.org".len, 443, 0)
+  t.assert(conn != 0, "http_connect")
+  req = nh.http_open_request(conn, "POST".cstr, "POST".len, "/echo".cstr, "/echo".len, 0)
+  t.assert(req != 0, "http_open_request")
+  hdr = "X-Test: 1\r\n"
+  payload = "payload42"
+  t.assert_eq_i64(nh.http_send_request(req, hdr.cstr, hdr.len, payload.cstr, payload.len).to_i64, 1, "http_send_request")
+  t.assert_eq_i64(nh.http_receive_response(req).to_i64, 1, "http_receive_response")
+
+  status: U32 = 0
+  slen: U32 = 4
+  t.assert_eq_i64(nh.http_query_header_info(req, 19 | 0x20000000, bitcast[Ptr[U8]?](&status), &slen, false).to_i64, 1, "query status")
+  t.assert_eq_i64(status.to_i64, 200, "status == 200")
+
+  avail: U32 = 0
+  t.assert_eq_i64(nh.http_query_data_available(req, &avail).to_i64, 1, "query avail")
+  t.assert_eq_i64(avail.to_i64, 9, "avail == 9")
+
+  body: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  read_n: U32 = 0
+  t.assert_eq_i64(nh.http_read_data(req, bitcast[Ptr[U8]?](&body[0]), 16, &read_n).to_i64, 1, "http_read_data")
+  t.assert(na.eql_str_bytes("payload42", &body[0], read_n.to_usize), "body match")
+
+  t.assert_eq_i64(nh.http_close_handle(req).to_i64, 1, "close req")
+  t.assert_eq_i64(nh.http_close_handle(conn).to_i64, 1, "close conn")
+  t.assert_eq_i64(nh.http_close_handle(sess).to_i64, 1, "close sess")
+
+  u1 = "https://example.org/app"
+  ck = "sid"
+  cv = "abc123; Path=/"
+  t.assert_eq_i64(nh.internet_set_cookie(u1.cstr, u1.len, ck.cstr, ck.len, cv.cstr, cv.len).to_i64, 1, "set cookie")
+  u2 = "https://example.org/other"
+  cbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  clen: Usize = 0
+  t.assert(nh.internet_get_cookie(u2.cstr, u2.len, "".cstr, 0, &cbuf[0], 128, &clen), "get cookie")
+  t.assert(na.eql_str_bytes("sid=abc123", &cbuf[0], clen), "cookie value match")
+
+  png_sig: StaticArray[U8, 12] = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 'x', 'x', 'x', 'x']
+  m1 = nh.sniff_mime_type("".cstr, 0, &png_sig[0], 12)
+  t.assert(na.eql_str_bytes("image/png", m1.cstr, m1.len), "png sniff")
+  ju = "https://a/b.json"
+  m2 = nh.sniff_mime_type(ju.cstr, ju.len, "".cstr, 0)
+  t.assert(na.eql_str_bytes("application/json", m2.cstr, m2.len), "json sniff")
+end
+
+def test_iphlp_dns_and_netapi_buffers() -> Void
+  nif: U32 = 0
+  t.assert_eq_i64(iph.iph_get_number_of_interfaces(&nif).to_i64, abi.error_success.to_i64, "num ifaces")
+  t.assert_eq_i64(nif.to_i64, 2, "2 ifaces")
+
+  best: U32 = 0
+  t.assert_eq_i64(iph.iph_get_best_interface(0x0100007F, &best).to_i64, abi.error_success.to_i64, "best loopback")
+  t.assert_eq_i64(best.to_i64, 1, "loopback idx 1")
+  t.assert_eq_i64(iph.iph_get_best_interface(0x08080808, &best).to_i64, abi.error_success.to_i64, "best external")
+  t.assert_eq_i64(best.to_i64, 2, "eth idx 2")
+
+  luid = iph.Luid.zero()
+  t.assert_eq_i64(iph.iph_convert_index_to_luid(2, &luid).to_i64, abi.error_success.to_i64, "idx->luid")
+  name: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  t.assert_eq_i64(iph.iph_convert_luid_to_name_a(&luid, bitcast[Ptr[U8]?](&name[0]), 32).to_i64, abi.error_success.to_i64, "luid->name")
+  t.assert(na.eql_str_bytes("ethernet_0", &name[0], utf16.len_a(bitcast[Ptr[U8]?](&name[0]))), "ethernet_0 match")
+
+  mask: U32 = 0
+  t.assert_eq_i64(iph.iph_convert_length_to_ipv4_mask(24, &mask).to_i64, abi.error_success.to_i64, "cidr /24")
+  t.assert_eq_i64(mask.to_i64, 0x00FFFFFF, "mask 255.255.255.0")
+
+  d1 = "api.example.org"
+  t.assert_eq_i64(iph.dns_validate_name_ascii(d1.cstr, d1.len).to_i64, abi.error_success.to_i64, "dns valid")
+  d2 = "-bad.example"
+  t.assert_eq_i64(iph.dns_validate_name_ascii(d2.cstr, d2.len).to_i64, na.err_invalid_name.to_i64, "dns invalid")
+  c1 = "LOCALHOST."
+  c2 = "localhost"
+  t.assert_eq_i64(iph.dns_name_compare_ascii(c1.cstr, c1.len, c2.cstr, c2.len).to_i64, 1, "dns name compare")
+
+  drec: Ptr[iph.DnsRecordA]? = nil
+  t.assert_eq_i64(iph.dns_query_a(bitcast[Ptr[U8]?]("localhost".cstr), iph.dns_type_a, &drec).to_i64, 0, "dns query localhost")
+  t.assert(drec != nil, "drec non-nil")
+  dr = bitcast[Ptr[iph.DnsRecordA]](drec)
+  t.assert(dr.data[0] == 127 and dr.data[1] == 0 and dr.data[2] == 0 and dr.data[3] == 1, "127.0.0.1 record")
+  iph.dns_free_record_list(bitcast[Ptr[Void]?](drec))
+
+  p: Ptr[Void]? = nil
+  t.assert_eq_i64(netapi.net_api_buffer_allocate(128, &p).to_i64, abi.error_success.to_i64, "netapi alloc")
+  sz: U32 = 0
+  t.assert_eq_i64(netapi.net_api_buffer_size(p, &sz).to_i64, abi.error_success.to_i64, "netapi size")
+  t.assert_eq_i64(sz.to_i64, 128, "sz == 128")
+  t.assert_eq_i64(netapi.net_api_buffer_reallocate(p, 256, &p).to_i64, abi.error_success.to_i64, "netapi realloc")
+  t.assert_eq_i64(netapi.net_api_buffer_size(p, &sz).to_i64, abi.error_success.to_i64, "netapi size 2")
+  t.assert_eq_i64(sz.to_i64, 256, "sz == 256")
+  t.assert_eq_i64(netapi.net_api_buffer_free(p).to_i64, abi.error_success.to_i64, "netapi free")
+
+  wk: Ptr[Void]? = nil
+  t.assert_eq_i64(netapi.net_wksta_get_info(100, &wk).to_i64, abi.error_success.to_i64, "NetWkstaGetInfo")
+  info = bitcast[Ptr[netapi.WkstaInfo100]](wk)
+  t.assert_eq_i64(info.wki100_platform_id.to_i64, 500, "platform_id == 500")
+  _ = netapi.net_api_buffer_free(wk)
+end

@@ -1,0 +1,1108 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch HLSL Preprocessor, DXBC Container Compiler/Parser/Stripper/Disassembler,
+# Shader Reflection, and Minimal SPIR-V (0x07230203) Emitter in pure freestanding H.
+# Imports gfx/dxbc_core directly (zero C header bridge).
+
+import "common/pe_abi" as abi
+import "gfx/gfx_pool" as pool
+import "gfx/dxbc_core" as dxbc_c
+
+# D3D_BLOB_PART constants
+const d3d_blob_input_signature_blob: U32 = 0
+const d3d_blob_output_signature_blob: U32 = 1
+const d3d_blob_input_and_output_signature_blob: U32 = 2
+const d3d_blob_patch_constant_signature_blob: U32 = 3
+const d3d_blob_all_signature_blob: U32 = 4
+const d3d_blob_debug_info: U32 = 5
+const d3d_blob_legacy_shader: U32 = 6
+const d3d_blob_xna_prepass_shader: U32 = 7
+const d3d_blob_xna_shader: U32 = 8
+const d3d_blob_pdb: U32 = 9
+const d3d_blob_private_data: U32 = 0x8003
+
+# D3DCOMPILER_STRIP_FLAGS
+const d3dcompiler_strip_reflection_data: U32 = 0x00000001
+const d3dcompiler_strip_debug_info: U32 = 0x00000002
+const d3dcompiler_strip_test_blobs: U32 = 0x00000004
+const d3dcompiler_strip_private_data: U32 = 0x00000008
+
+@[nogc]
+def fourcc(a: U8, b: U8, c: U8, d: U8) -> U32
+  a.to_u32 | (b.to_u32 << 8) | (c.to_u32 << 16) | (d.to_u32 << 24)
+end
+
+const fourcc_dxbc: U32 = 0x43425844
+const fourcc_rdef: U32 = 0x46454452
+const fourcc_isgn: U32 = 0x4E475349
+const fourcc_osgn: U32 = 0x4E47534F
+const fourcc_shdr: U32 = 0x52444853
+const fourcc_shex: U32 = 0x58454853
+const fourcc_stat: U32 = 0x54415453
+const fourcc_sdbg: U32 = 0x47424453
+const fourcc_spdb: U32 = 0x42445053
+const fourcc_priv: U32 = 0x56495250
+const comp_magic: U32 = 0x43485356 # 'VSHC'
+
+const spirv_magic: U32 = 0x07230203
+const spirv_version_1_3: U32 = 0x00010300
+
+# 1. ID3DBlob COM Interface & 48 x 32 KiB Thread-Safe Slab Pool
+
+@[repr(C)]
+struct ID3DBlobVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_buffer_pointer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Ptr[Void]?
+  get_buffer_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Usize
+end
+
+@[repr(C)]
+struct D3DBlobObject
+  lp_vtbl: Ptr[ID3DBlobVtbl]
+  ref_count: U32
+  slot_idx: U32
+  size: Usize
+  data_ptr: Ptr[U8]?
+end
+
+const max_blobs: Usize = 48
+const blob_capacity: Usize = 32768
+
+g_blob_lock: U32 = 0
+g_blob_objs: StaticArray[D3DBlobObject, 48] = StaticArray[D3DBlobObject, 48].zero()
+g_blob_used: StaticArray[U8, 48] = StaticArray[U8, 48].zero()
+g_blob_mem: StaticArray[U8, 1572864] = StaticArray[U8, 1572864].zero() # 48 * 32768
+g_dxbc_scratch: StaticArray[U8, 32768] = StaticArray[U8, 32768].zero()
+g_dxbc_pp_scratch: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def blob_add_ref(self_p: Ptr[Void]) -> U32
+  abi.spin_lock(&g_blob_lock)
+  obj = bitcast[Ptr[D3DBlobObject]](self_p)
+  if obj.ref_count < 0xFFFFFFFF
+    obj.ref_count += 1
+  end
+  r = obj.ref_count
+  abi.spin_unlock(&g_blob_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def blob_query_interface(self_p: Ptr[Void], riid: Ptr[Void]?, out: Ptr[Ptr[Void]?]) -> I32
+  _ = blob_add_ref(self_p)
+  out.* = bitcast[Ptr[Void]?](self_p)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def blob_release(self_p: Ptr[Void]) -> U32
+  abi.spin_lock(&g_blob_lock)
+  obj = bitcast[Ptr[D3DBlobObject]](self_p)
+  if obj.ref_count > 1
+    obj.ref_count -= 1
+    r = obj.ref_count
+    abi.spin_unlock(&g_blob_lock)
+    return r
+  end
+  slot = obj.slot_idx.to_usize
+  obj.ref_count = 0
+  obj.size = 0
+  if slot < max_blobs
+    g_blob_used[slot] = 0
+  end
+  abi.spin_unlock(&g_blob_lock)
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def blob_get_ptr(self_p: Ptr[Void]) -> Ptr[Void]?
+  obj = bitcast[Ptr[D3DBlobObject]](self_p)
+  bitcast[Ptr[Void]?](obj.data_ptr)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def blob_get_size(self_p: Ptr[Void]) -> Usize
+  obj = bitcast[Ptr[D3DBlobObject]](self_p)
+  obj.size
+end
+
+g_blob_vtbl: ID3DBlobVtbl = ID3DBlobVtbl.new(
+  &blob_query_interface,
+  &blob_add_ref,
+  &blob_release,
+  &blob_get_ptr,
+  &blob_get_size
+)
+
+@[nogc]
+def get_blob_vtbl() -> Ptr[ID3DBlobVtbl]
+  &g_blob_vtbl
+end
+
+@[nogc]
+def alloc_blob(size: Usize) -> Ptr[D3DBlobObject]?
+  if size > blob_capacity
+    return nil
+  end
+  abi.spin_lock(&g_blob_lock)
+  i: Usize = 0
+  while i < max_blobs
+    if g_blob_used[i] == 0
+      g_blob_used[i] = 1
+      mem_p = &g_blob_mem[i * blob_capacity]
+      if size > 0
+        pool.zero_bytes(mem_p, size)
+      end
+      g_blob_objs[i] = D3DBlobObject.new(&g_blob_vtbl, 1, i.to_u32, size, bitcast[Ptr[U8]?](mem_p))
+      abi.spin_unlock(&g_blob_lock)
+      return &g_blob_objs[i]
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_blob_lock)
+  nil
+end
+
+@[nogc]
+def create_blob_from_bytes(data: Ptr[U8]?, len: Usize) -> Ptr[D3DBlobObject]?
+  b = alloc_blob(len)
+  if b == nil
+    return nil
+  end
+  bp = bitcast[Ptr[D3DBlobObject]](b)
+  if len > 0 and data != nil and bp.data_ptr != nil
+    pool.copy_bytes(bitcast[Ptr[U8]](bp.data_ptr), bitcast[Ptr[U8]](data), len)
+  end
+  bp
+end
+
+@[nogc]
+def create_blob_from_str(s: String) -> Ptr[D3DBlobObject]?
+  create_blob_from_bytes(bitcast[Ptr[U8]?](s.cstr), s.len)
+end
+
+@[nogc]
+def blob_data_ptr(blob_p: Ptr[Void]) -> Ptr[U8]?
+  bitcast[Ptr[D3DBlobObject]](blob_p).data_ptr
+end
+
+@[nogc]
+def blob_data_len(blob_p: Ptr[Void]) -> Usize
+  bitcast[Ptr[D3DBlobObject]](blob_p).size
+end
+
+# 2. DXBC Digest, Parsing, & Compilation Wrappers via dxbc_core
+
+struct ParsedDxbc
+  spans: StaticArray[HDxbcChunkSpan, 16]
+  chunk_count: Usize
+  total_size: U32
+  hash_valid: Bool
+  valid: Bool
+end
+
+@[nogc]
+def dxbc_verify_bytes(container: Ptr[U8]?, len: Usize) -> Bool
+  dxbc_c.dxbc_verify_hash(container, len)
+end
+
+@[nogc]
+def parse_dxbc_bytes(bytes: Ptr[U8]?, len: Usize) -> ParsedDxbc
+  res = ParsedDxbc.zero()
+  count: Usize = 0
+  total_size: U32 = 0
+  hash_valid = false
+  ok = dxbc_c.dxbc_parse_container(bytes, len, &res.spans[0], &count, &total_size, &hash_valid)
+  if !ok
+    return res
+  end
+  res.chunk_count = count
+  res.total_size = total_size
+  res.hash_valid = hash_valid
+  res.valid = true
+  res
+end
+
+@[nogc]
+def parsed_find_span(parsed: Ptr[ParsedDxbc], tag: U32) -> Ptr[HDxbcChunkSpan]?
+  i: Usize = 0
+  while i < parsed.chunk_count
+    if parsed.spans[i].fourcc == tag
+      return &parsed.spans[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+# 3. Minimal SPIR-V (0x07230203) Module Emitter
+
+@[nogc]
+def spv_word(buf: Ptr[U32], cap: Usize, len: Ptr[Usize], w: U32) -> Void
+  cur = len.*
+  if cur < cap
+    buf[cur] = w
+    len.* = cur + 1
+  end
+end
+
+@[nogc]
+def spv_inst(buf: Ptr[U32], cap: Usize, len: Ptr[Usize], opcode: U16, word_count: U16) -> Void
+  spv_word(buf, cap, len, (word_count.to_u32 << 16) | opcode.to_u32)
+end
+
+@[nogc]
+def emit_spirv_module(tgt: HDxbcTarget, entry: Ptr[U8]?, entry_len: Usize, out_words: Ptr[U32], cap: Usize) -> Usize
+  len: Usize = 0
+  exec_model: U32 = 0
+  if tgt.stage == 0
+    exec_model = 4 # Fragment
+  elsif tgt.stage == 1
+    exec_model = 0 # Vertex
+  elsif tgt.stage == 2
+    exec_model = 3 # Geometry
+  elsif tgt.stage == 3
+    exec_model = 1 # TessellationControl
+  elsif tgt.stage == 4
+    exec_model = 2 # TessellationEvaluation
+  else
+    exec_model = 5 # GLCompute
+  end
+
+  ep = "main".cstr
+  elen: Usize = 4
+  if entry != nil and entry_len > 0
+    ep = bitcast[Ptr[U8]](entry)
+    elen = entry_len
+  end
+  name_words: U16 = ((elen + 4) / 4).to_u16
+
+  # Header (5 words)
+  spv_word(out_words, cap, &len, spirv_magic)
+  spv_word(out_words, cap, &len, spirv_version_1_3)
+  spv_word(out_words, cap, &len, 0x0056444B) # Vodka generator ("VDK")
+  spv_word(out_words, cap, &len, 6) # Bound = 6
+  spv_word(out_words, cap, &len, 0) # Schema = 0
+
+  # OpCapability Shader
+  spv_inst(out_words, cap, &len, 17, 2)
+  spv_word(out_words, cap, &len, 1)
+
+  # OpMemoryModel Logical GLSL450
+  spv_inst(out_words, cap, &len, 14, 3)
+  spv_word(out_words, cap, &len, 0)
+  spv_word(out_words, cap, &len, 1)
+
+  # OpEntryPoint <exec_model> %4 "<entry>"
+  spv_inst(out_words, cap, &len, 15, (3 + name_words).to_u16)
+  spv_word(out_words, cap, &len, exec_model)
+  spv_word(out_words, cap, &len, 4)
+  wi: Usize = 0
+  while wi < name_words.to_usize
+    w: U32 = 0
+    bi: Usize = 0
+    while bi < 4
+      idx = wi * 4 + bi
+      if idx < elen
+        w = w | (ep[idx].to_u32 << (bi.to_u32 * 8))
+      end
+      bi += 1
+    end
+    spv_word(out_words, cap, &len, w)
+    wi += 1
+  end
+
+  if tgt.stage == 0
+    spv_inst(out_words, cap, &len, 16, 3)
+    spv_word(out_words, cap, &len, 4)
+    spv_word(out_words, cap, &len, 7) # OriginUpperLeft
+  end
+
+  # %1 = OpTypeVoid
+  spv_inst(out_words, cap, &len, 19, 2)
+  spv_word(out_words, cap, &len, 1)
+
+  # %2 = OpTypeFunction %1
+  spv_inst(out_words, cap, &len, 33, 3)
+  spv_word(out_words, cap, &len, 2)
+  spv_word(out_words, cap, &len, 1)
+
+  # %4 = OpFunction %1 None %2
+  spv_inst(out_words, cap, &len, 54, 5)
+  spv_word(out_words, cap, &len, 1)
+  spv_word(out_words, cap, &len, 4)
+  spv_word(out_words, cap, &len, 0)
+  spv_word(out_words, cap, &len, 2)
+
+  # %5 = OpLabel
+  spv_inst(out_words, cap, &len, 248, 2)
+  spv_word(out_words, cap, &len, 5)
+
+  # OpReturn + OpFunctionEnd
+  spv_inst(out_words, cap, &len, 253, 1)
+  spv_inst(out_words, cap, &len, 56, 1)
+  len
+end
+
+# 4. ID3D11ShaderReflection COM Object
+
+@[repr(C)]
+struct D3D11ShaderDesc
+  version: U32
+  creator: Ptr[U8]?
+  flags: U32
+  constant_buffers: U32
+  bound_resources: U32
+  input_parameters: U32
+  output_parameters: U32
+  instruction_count: U32
+  temp_register_count: U32
+  temp_array_count: U32
+  def_count: U32
+  dcl_count: U32
+  texture_normal_instructions: U32
+  texture_load_instructions: U32
+  texture_comp_instructions: U32
+  texture_bias_instructions: U32
+  texture_gradient_instructions: U32
+  float_instruction_count: U32
+  int_instruction_count: U32
+  uint_instruction_count: U32
+  static_flow_control_count: U32
+  dynamic_flow_control_count: U32
+  macro_instruction_count: U32
+  array_instruction_count: U32
+  cut_instruction_count: U32
+  emit_instruction_count: U32
+  gs_output_topology: U32
+  gs_max_output_vertex_count: U32
+  input_primitive: U32
+  patch_constant_parameters: U32
+  c_gs_instance_count: U32
+  c_control_points: U32
+  hs_output_primitive: U32
+  hs_partitioning: U32
+  tessellator_domain: U32
+  c_barrier_instructions: U32
+  c_interlocked_instructions: U32
+  c_texture_store_instructions: U32
+end
+
+@[repr(C)]
+struct ID3D11ShaderReflectionVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_desc: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3D11ShaderDesc]) -> I32
+  get_constant_buffer_by_index: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> Ptr[Void]?
+  get_constant_buffer_by_name: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U8]?) -> Ptr[Void]?
+  get_resource_binding_desc: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32
+  get_input_parameter_desc: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32
+  get_output_parameter_desc: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32
+end
+
+@[repr(C)]
+struct ReflectionObj
+  lp_vtbl: Ptr[ID3D11ShaderReflectionVtbl]
+  ref_count: U32
+  slot_idx: U32
+  version: U32
+  inst_count: U32
+  input_count: U32
+  output_count: U32
+end
+
+const max_refl_objs: Usize = 16
+g_refl_objs: StaticArray[ReflectionObj, 16] = StaticArray[ReflectionObj, 16].zero()
+g_refl_used: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def refl_add_ref(self_p: Ptr[Void]) -> U32
+  abi.spin_lock(&g_blob_lock)
+  o = bitcast[Ptr[ReflectionObj]](self_p)
+  if o.ref_count < 0xFFFFFFFF
+    o.ref_count += 1
+  end
+  r = o.ref_count
+  abi.spin_unlock(&g_blob_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def refl_query_interface(self_p: Ptr[Void], riid: Ptr[Void]?, out: Ptr[Ptr[Void]?]) -> I32
+  _ = refl_add_ref(self_p)
+  out.* = bitcast[Ptr[Void]?](self_p)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def refl_release(self_p: Ptr[Void]) -> U32
+  abi.spin_lock(&g_blob_lock)
+  o = bitcast[Ptr[ReflectionObj]](self_p)
+  if o.ref_count > 1
+    o.ref_count -= 1
+    r = o.ref_count
+    abi.spin_unlock(&g_blob_lock)
+    return r
+  end
+  slot = o.slot_idx.to_usize
+  o.ref_count = 0
+  if slot < max_refl_objs
+    g_refl_used[slot] = 0
+  end
+  abi.spin_unlock(&g_blob_lock)
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def refl_get_desc(self_p: Ptr[Void], desc: Ptr[D3D11ShaderDesc]) -> I32
+  o = bitcast[Ptr[ReflectionObj]](self_p)
+  desc.* = D3D11ShaderDesc.zero()
+  desc.version = o.version
+  desc.creator = bitcast[Ptr[U8]?]("Vodka HLSL Compiler 1.0".cstr)
+  desc.input_parameters = o.input_count
+  desc.output_parameters = o.output_count
+  desc.instruction_count = o.inst_count
+  desc.temp_register_count = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def refl_get_cb_idx(self_p: Ptr[Void], idx: U32) -> Ptr[Void]?
+  nil
+end
+
+@[callconv("winapi")]
+@[nogc]
+def refl_get_cb_name(self_p: Ptr[Void], name: Ptr[U8]?) -> Ptr[Void]?
+  nil
+end
+
+@[callconv("winapi")]
+@[nogc]
+def refl_get_param(self_p: Ptr[Void], idx: U32, out: Ptr[Void]?) -> I32
+  abi.e_invalidarg
+end
+
+g_refl_vtbl: ID3D11ShaderReflectionVtbl = ID3D11ShaderReflectionVtbl.new(
+  &refl_query_interface,
+  &refl_add_ref,
+  &refl_release,
+  &refl_get_desc,
+  &refl_get_cb_idx,
+  &refl_get_cb_name,
+  &refl_get_param,
+  &refl_get_param,
+  &refl_get_param
+)
+
+# 5. Public D3DCompiler Implementations
+
+@[repr(C)]
+struct D3DShaderData
+  p_bytecode: Ptr[Void]?
+  bytecode_length: Usize
+end
+
+@[nogc]
+def d3d_create_blob_impl(size: Usize, pp_blob: Ptr[Ptr[Void]?]?) -> I32
+  if pp_blob == nil
+    return abi.e_invalidarg
+  end
+  b = alloc_blob(size)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_blob).* = bitcast[Ptr[Void]?](b)
+  abi.s_ok
+end
+
+@[nogc]
+def d3d_preprocess_impl(
+  src_data: Ptr[Void]?,
+  src_len: Usize,
+  defines: Ptr[Void]?,
+  pp_code_text: Ptr[Ptr[Void]?]?,
+  pp_err: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_err != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_err).* = nil
+  end
+  if pp_code_text == nil or src_data == nil
+    return abi.e_invalidarg
+  end
+  clamped = pool.min_usize(src_len, 16384)
+  macros = bitcast[Ptr[HD3DShaderMacro]?](defines)
+
+  abi.spin_lock(&g_blob_lock)
+  written = dxbc_c.dxbc_preprocess_hlsl(bitcast[Ptr[U8]?](src_data), clamped, macros, bitcast[Ptr[U8]?](&g_dxbc_pp_scratch[0]), 16384)
+  i: Usize = 0
+  blob_slot: I32 = -1
+  while i < max_blobs
+    if g_blob_used[i] == 0
+      g_blob_used[i] = 1
+      blob_slot = i.to_i32
+      break
+    end
+    i += 1
+  end
+  if blob_slot < 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  mem_p = &g_blob_mem[blob_slot.to_usize * blob_capacity]
+  if written > 0
+    pool.copy_bytes(mem_p, &g_dxbc_pp_scratch[0], written)
+  end
+  g_blob_objs[blob_slot.to_usize] = D3DBlobObject.new(&g_blob_vtbl, 1, blob_slot.to_u32, written, bitcast[Ptr[U8]?](mem_p))
+  abi.spin_unlock(&g_blob_lock)
+
+  bitcast[Ptr[Ptr[Void]?]](pp_code_text).* = bitcast[Ptr[Void]?](&g_blob_objs[blob_slot.to_usize])
+  abi.s_ok
+end
+
+@[nogc]
+def d3d_compile2_impl(
+  src_data: Ptr[Void]?,
+  src_len: Usize,
+  defines: Ptr[Void]?,
+  target_str: Ptr[U8]?,
+  priv_data: Ptr[Void]?,
+  priv_data_size: Usize,
+  pp_code: Ptr[Ptr[Void]?]?,
+  pp_err: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_err != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_err).* = nil
+  end
+  if pp_code == nil
+    return abi.e_invalidarg
+  end
+  if src_data == nil or src_len == 0
+    if pp_err != nil
+      bitcast[Ptr[Ptr[Void]?]](pp_err).* = bitcast[Ptr[Void]?](create_blob_from_str("error X3000: empty shader source\n"))
+    end
+    return abi.e_fail
+  end
+
+  clamped = pool.min_usize(src_len, 16384)
+  macros = bitcast[Ptr[HD3DShaderMacro]?](defines)
+  abi.spin_lock(&g_blob_lock)
+  _ = dxbc_c.dxbc_preprocess_hlsl(bitcast[Ptr[U8]?](src_data), clamped, macros, bitcast[Ptr[U8]?](&g_dxbc_pp_scratch[0]), 16384)
+  abi.spin_unlock(&g_blob_lock)
+
+  tgt_ptr = "vs_5_0".cstr
+  tgt_len: Usize = 6
+  if target_str != nil
+    tp = bitcast[Ptr[U8]](target_str)
+    tgt_ptr = tp
+    tgt_len = dxbc_c.cstr_len_raw(tp)
+  end
+  parsed_tgt = dxbc_c.dxbc_parse_shader_target(bitcast[Ptr[U8]?](tgt_ptr), tgt_len)
+
+  rdef_buf = StaticArray[U8, 128].zero()
+  rdef_len = dxbc_c.dxbc_build_rdef_chunk(&rdef_buf[0], 128, parsed_tgt.stage, parsed_tgt.major, parsed_tgt.minor)
+
+  isgn_buf = StaticArray[U8, 128].zero()
+  in_sem = "POSITION"
+  in_sv: U32 = 0
+  if parsed_tgt.stage == 0
+    in_sem = "SV_POSITION"
+    in_sv = 1
+  end
+  isgn_len = dxbc_c.dxbc_build_sig_chunk(&isgn_buf[0], 128, in_sem.cstr, in_sem.len, in_sv, 0x0F)
+
+  osgn_buf = StaticArray[U8, 128].zero()
+  out_sem = "SV_POSITION"
+  out_sv: U32 = 1
+  if parsed_tgt.stage == 0
+    out_sem = "SV_TARGET"
+    out_sv = 0
+  end
+  osgn_len = dxbc_c.dxbc_build_sig_chunk(&osgn_buf[0], 128, out_sem.cstr, out_sem.len, out_sv, 0x0F)
+
+  code_buf = StaticArray[U8, 128].zero()
+  code_len = dxbc_c.dxbc_build_shader_code_chunk(&code_buf[0], 128, parsed_tgt.stage, parsed_tgt.major, parsed_tgt.minor)
+  code_tag = fourcc_shdr
+  if parsed_tgt.major >= 5
+    code_tag = fourcc_shex
+  end
+
+  stat_buf = StaticArray[U8, 128].zero()
+  stat_len = dxbc_c.dxbc_build_stat_chunk(&stat_buf[0], 128)
+
+  chunks = StaticArray[HDxbcChunkRef, 6].zero()
+  chunks[0] = HDxbcChunkRef.new(fourcc_rdef, 0, bitcast[Ptr[U8]?](&rdef_buf[0]), rdef_len)
+  chunks[1] = HDxbcChunkRef.new(fourcc_isgn, 0, bitcast[Ptr[U8]?](&isgn_buf[0]), isgn_len)
+  chunks[2] = HDxbcChunkRef.new(fourcc_osgn, 0, bitcast[Ptr[U8]?](&osgn_buf[0]), osgn_len)
+  chunks[3] = HDxbcChunkRef.new(code_tag, 0, bitcast[Ptr[U8]?](&code_buf[0]), code_len)
+  chunks[4] = HDxbcChunkRef.new(fourcc_stat, 0, bitcast[Ptr[U8]?](&stat_buf[0]), stat_len)
+  chunk_n: Usize = 5
+
+  if priv_data != nil and priv_data_size > 0
+    pd_len = pool.min_usize(priv_data_size, 4096)
+    chunks[5] = HDxbcChunkRef.new(fourcc_priv, 0, bitcast[Ptr[U8]?](priv_data), pd_len)
+    chunk_n = 6
+  end
+
+  abi.spin_lock(&g_blob_lock)
+  total = dxbc_c.dxbc_build_container(&chunks[0], chunk_n, bitcast[Ptr[U8]?](&g_dxbc_scratch[0]), 8192)
+  if total == 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  abi.spin_unlock(&g_blob_lock)
+
+  b = alloc_blob(total)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bp = bitcast[Ptr[D3DBlobObject]](b)
+  abi.spin_lock(&g_blob_lock)
+  total2 = dxbc_c.dxbc_build_container(&chunks[0], chunk_n, bp.data_ptr, total)
+  abi.spin_unlock(&g_blob_lock)
+  if total2 == 0
+    _ = blob_release(bitcast[Ptr[Void]](bp))
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_code).* = bitcast[Ptr[Void]?](bp)
+  abi.s_ok
+end
+
+@[nogc]
+def append_str_buf(buf: Ptr[U8], cap: Usize, off: Ptr[Usize], s: String) -> Void
+  dxbc_c.append_bytes(buf, cap, off, bitcast[Ptr[U8]?](s.cstr), s.len)
+end
+
+@[nogc]
+def d3d_disassemble_impl(
+  src_data: Ptr[Void]?,
+  src_len: Usize,
+  comments: Ptr[U8]?,
+  pp_disasm: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_disasm == nil or src_data == nil
+    return abi.e_invalidarg
+  end
+  bytes = bitcast[Ptr[U8]](src_data)
+  parsed = parse_dxbc_bytes(bitcast[Ptr[U8]?](bytes), src_len)
+  if !parsed.valid
+    return abi.e_fail
+  end
+
+  text = StaticArray[U8, 2048].zero()
+  off: Usize = 0
+  append_str_buf(&text[0], 2048, &off, "// Generated by Vodka DXBC Disassembler\n")
+  if comments != nil
+    cp = bitcast[Ptr[U8]](comments)
+    append_str_buf(&text[0], 2048, &off, "// ")
+    dxbc_c.append_bytes(&text[0], 2048, &off, bitcast[Ptr[U8]?](cp), dxbc_c.cstr_len_raw(cp))
+    append_str_buf(&text[0], 2048, &off, "\n")
+  end
+
+  shdr = parsed_find_span(&parsed, fourcc_shex)
+  if shdr == nil
+    shdr = parsed_find_span(&parsed, fourcc_shdr)
+  end
+  if shdr != nil
+    sp = bitcast[Ptr[HDxbcChunkSpan]](shdr)
+    if sp.data_len >= 4
+      ver = dxbc_c.read_u32_le(bytes, sp.data_off.to_usize)
+      stage = ver >> 16
+      stage_name = "vs_4_0"
+      if stage == 0
+        stage_name = "ps_5_0"
+      elsif stage == 1
+        stage_name = "vs_5_0"
+      elsif stage == 2
+        stage_name = "gs_5_0"
+      elsif stage == 3
+        stage_name = "hs_5_0"
+      elsif stage == 4
+        stage_name = "ds_5_0"
+      elsif stage == 5
+        stage_name = "cs_5_0"
+      end
+      append_str_buf(&text[0], 2048, &off, stage_name)
+      append_str_buf(&text[0], 2048, &off, "\ndcl_temps 1\nret\n")
+    else
+      append_str_buf(&text[0], 2048, &off, "vs_5_0\nret\n")
+    end
+  else
+    append_str_buf(&text[0], 2048, &off, "vs_5_0\nret\n")
+  end
+
+  b = create_blob_from_bytes(bitcast[Ptr[U8]?](&text[0]), off)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_disasm).* = bitcast[Ptr[Void]?](b)
+  abi.s_ok
+end
+
+@[nogc]
+def d3d_reflect_impl(src_data: Ptr[Void]?, src_len: Usize, pp_refl: Ptr[Ptr[Void]?]?) -> I32
+  if pp_refl == nil or src_data == nil
+    return abi.e_invalidarg
+  end
+  bytes = bitcast[Ptr[U8]](src_data)
+  parsed = parse_dxbc_bytes(bitcast[Ptr[U8]?](bytes), src_len)
+  if !parsed.valid
+    return abi.e_fail
+  end
+
+  ver: U32 = 0x00010500
+  rdef = parsed_find_span(&parsed, fourcc_rdef)
+  if rdef != nil
+    rs = bitcast[Ptr[HDxbcChunkSpan]](rdef)
+    if rs.data_len >= 20
+      ver = dxbc_c.read_u32_le(bytes, rs.data_off.to_usize + 16)
+    end
+  end
+
+  inst_cnt: U32 = 2
+  st = parsed_find_span(&parsed, fourcc_stat)
+  if st != nil
+    ss = bitcast[Ptr[HDxbcChunkSpan]](st)
+    if ss.data_len >= 4
+      inst_cnt = dxbc_c.read_u32_le(bytes, ss.data_off.to_usize)
+    end
+  end
+
+  in_cnt: U32 = 0
+  isg = parsed_find_span(&parsed, fourcc_isgn)
+  if isg != nil
+    igs = bitcast[Ptr[HDxbcChunkSpan]](isg)
+    if igs.data_len >= 4
+      in_cnt = dxbc_c.read_u32_le(bytes, igs.data_off.to_usize)
+    end
+  end
+
+  out_cnt: U32 = 0
+  osg = parsed_find_span(&parsed, fourcc_osgn)
+  if osg != nil
+    ogs = bitcast[Ptr[HDxbcChunkSpan]](osg)
+    if ogs.data_len >= 4
+      out_cnt = dxbc_c.read_u32_le(bytes, ogs.data_off.to_usize)
+    end
+  end
+
+  abi.spin_lock(&g_blob_lock)
+  i: Usize = 0
+  while i < max_refl_objs
+    if g_refl_used[i] == 0
+      g_refl_used[i] = 1
+      g_refl_objs[i] = ReflectionObj.new(&g_refl_vtbl, 1, i.to_u32, ver, inst_cnt, in_cnt, out_cnt)
+      bitcast[Ptr[Ptr[Void]?]](pp_refl).* = bitcast[Ptr[Void]?](&g_refl_objs[i])
+      abi.spin_unlock(&g_blob_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_blob_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def d3d_strip_shader_impl(
+  bytecode: Ptr[Void]?,
+  len: Usize,
+  strip_flags: U32,
+  pp_stripped: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_stripped == nil or bytecode == nil
+    return abi.e_invalidarg
+  end
+  bytes = bitcast[Ptr[U8]](bytecode)
+  parsed = parse_dxbc_bytes(bitcast[Ptr[U8]?](bytes), len)
+  if !parsed.valid
+    return abi.e_fail
+  end
+
+  kept = StaticArray[HDxbcChunkRef, 16].zero()
+  kept_n: Usize = 0
+  i: Usize = 0
+  while i < parsed.chunk_count
+    sp = parsed.spans[i]
+    drop_rdef = (strip_flags & d3dcompiler_strip_reflection_data) != 0 and sp.fourcc == fourcc_rdef
+    drop_dbg = (strip_flags & d3dcompiler_strip_debug_info) != 0 and (sp.fourcc == fourcc_sdbg or sp.fourcc == fourcc_spdb)
+    drop_stat = (strip_flags & d3dcompiler_strip_test_blobs) != 0 and sp.fourcc == fourcc_stat
+    drop_priv = (strip_flags & d3dcompiler_strip_private_data) != 0 and sp.fourcc == fourcc_priv
+    drop = drop_rdef or drop_dbg or drop_stat or drop_priv
+    if !drop
+      kept[kept_n] = HDxbcChunkRef.new(sp.fourcc, 0, bitcast[Ptr[U8]?](bytes.offset(sp.data_off.to_i64)), sp.data_len.to_usize)
+      kept_n += 1
+    end
+    i += 1
+  end
+
+  abi.spin_lock(&g_blob_lock)
+  total = dxbc_c.dxbc_build_container(&kept[0], kept_n, bitcast[Ptr[U8]?](&g_dxbc_scratch[0]), blob_capacity)
+  if total == 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  bi: Usize = 0
+  bslot: I32 = -1
+  while bi < max_blobs
+    if g_blob_used[bi] == 0
+      g_blob_used[bi] = 1
+      bslot = bi.to_i32
+      break
+    end
+    bi += 1
+  end
+  if bslot < 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  mem_p = &g_blob_mem[bslot.to_usize * blob_capacity]
+  pool.copy_bytes(mem_p, &g_dxbc_scratch[0], total)
+  g_blob_objs[bslot.to_usize] = D3DBlobObject.new(&g_blob_vtbl, 1, bslot.to_u32, total, bitcast[Ptr[U8]?](mem_p))
+  abi.spin_unlock(&g_blob_lock)
+
+  bitcast[Ptr[Ptr[Void]?]](pp_stripped).* = bitcast[Ptr[Void]?](&g_blob_objs[bslot.to_usize])
+  abi.s_ok
+end
+
+@[nogc]
+def part_to_fourcc(part: U32) -> U32
+  if part == d3d_blob_input_signature_blob
+    return fourcc_isgn
+  elsif part == d3d_blob_output_signature_blob
+    return fourcc_osgn
+  elsif part == d3d_blob_debug_info
+    return fourcc_sdbg
+  elsif part == d3d_blob_pdb
+    return fourcc_spdb
+  elsif part == d3d_blob_private_data
+    return fourcc_priv
+  end
+  0
+end
+
+@[nogc]
+def d3d_get_blob_part_impl(
+  src_data: Ptr[Void]?,
+  src_len: Usize,
+  part: U32,
+  pp_part: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_part == nil or src_data == nil
+    return abi.e_invalidarg
+  end
+  bytes = bitcast[Ptr[U8]](src_data)
+  parsed = parse_dxbc_bytes(bitcast[Ptr[U8]?](bytes), src_len)
+  if !parsed.valid
+    return abi.e_fail
+  end
+  tag = part_to_fourcc(part)
+  if tag == 0
+    return abi.e_invalidarg
+  end
+  sp_opt = parsed_find_span(&parsed, tag)
+  if sp_opt == nil
+    return abi.e_fail
+  end
+  sp = bitcast[Ptr[HDxbcChunkSpan]](sp_opt)
+  b = create_blob_from_bytes(bitcast[Ptr[U8]?](bytes.offset(sp.data_off.to_i64)), sp.data_len.to_usize)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_part).* = bitcast[Ptr[Void]?](b)
+  abi.s_ok
+end
+
+@[nogc]
+def d3d_set_blob_part_impl(
+  src_data: Ptr[Void]?,
+  src_len: Usize,
+  part: U32,
+  part_data: Ptr[Void]?,
+  part_len: Usize,
+  pp_new_shader: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_new_shader == nil or src_data == nil or part_data == nil
+    return abi.e_invalidarg
+  end
+  bytes = bitcast[Ptr[U8]](src_data)
+  parsed = parse_dxbc_bytes(bitcast[Ptr[U8]?](bytes), src_len)
+  if !parsed.valid
+    return abi.e_fail
+  end
+  tag = part_to_fourcc(part)
+  if tag == 0
+    return abi.e_invalidarg
+  end
+
+  chunks = StaticArray[HDxbcChunkRef, 16].zero()
+  n: Usize = 0
+  replaced = false
+  i: Usize = 0
+  while i < parsed.chunk_count
+    sp = parsed.spans[i]
+    if sp.fourcc == tag
+      chunks[n] = HDxbcChunkRef.new(tag, 0, bitcast[Ptr[U8]?](part_data), part_len)
+      replaced = true
+    else
+      chunks[n] = HDxbcChunkRef.new(sp.fourcc, 0, bitcast[Ptr[U8]?](bytes.offset(sp.data_off.to_i64)), sp.data_len.to_usize)
+    end
+    n += 1
+    i += 1
+  end
+  if !replaced and n < 16
+    chunks[n] = HDxbcChunkRef.new(tag, 0, bitcast[Ptr[U8]?](part_data), part_len)
+    n += 1
+  end
+
+  abi.spin_lock(&g_blob_lock)
+  total = dxbc_c.dxbc_build_container(&chunks[0], n, bitcast[Ptr[U8]?](&g_dxbc_scratch[0]), blob_capacity)
+  if total == 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  bi: Usize = 0
+  bslot: I32 = -1
+  while bi < max_blobs
+    if g_blob_used[bi] == 0
+      g_blob_used[bi] = 1
+      bslot = bi.to_i32
+      break
+    end
+    bi += 1
+  end
+  if bslot < 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  mem_p = &g_blob_mem[bslot.to_usize * blob_capacity]
+  pool.copy_bytes(mem_p, &g_dxbc_scratch[0], total)
+  g_blob_objs[bslot.to_usize] = D3DBlobObject.new(&g_blob_vtbl, 1, bslot.to_u32, total, bitcast[Ptr[U8]?](mem_p))
+  abi.spin_unlock(&g_blob_lock)
+
+  bitcast[Ptr[Ptr[Void]?]](pp_new_shader).* = bitcast[Ptr[Void]?](&g_blob_objs[bslot.to_usize])
+  abi.s_ok
+end
+
+@[nogc]
+def d3d_compress_shaders_impl(
+  num_shaders: U32,
+  shader_data: Ptr[D3DShaderData]?,
+  pp_compressed: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_compressed == nil or shader_data == nil
+    return abi.e_invalidarg
+  end
+  arr = bitcast[Ptr[D3DShaderData]](shader_data)
+
+  abi.spin_lock(&g_blob_lock)
+  off: Usize = 0
+  dxbc_c.append_u32(&g_dxbc_scratch[0], blob_capacity, &off, comp_magic)
+  dxbc_c.append_u32(&g_dxbc_scratch[0], blob_capacity, &off, num_shaders)
+  i: Usize = 0
+  while i < num_shaders.to_usize
+    slen = pool.min_usize(arr[i].bytecode_length, blob_capacity)
+    if off + 4 + slen > blob_capacity
+      abi.spin_unlock(&g_blob_lock)
+      return abi.e_outofmemory
+    end
+    dxbc_c.append_u32(&g_dxbc_scratch[0], blob_capacity, &off, slen.to_u32)
+    if slen > 0
+      if arr[i].p_bytecode == nil
+        abi.spin_unlock(&g_blob_lock)
+        return abi.e_invalidarg
+      end
+      dxbc_c.append_bytes(&g_dxbc_scratch[0], blob_capacity, &off, bitcast[Ptr[U8]?](arr[i].p_bytecode), slen)
+    end
+    i += 1
+  end
+
+  bi: Usize = 0
+  bslot: I32 = -1
+  while bi < max_blobs
+    if g_blob_used[bi] == 0
+      g_blob_used[bi] = 1
+      bslot = bi.to_i32
+      break
+    end
+    bi += 1
+  end
+  if bslot < 0
+    abi.spin_unlock(&g_blob_lock)
+    return abi.e_outofmemory
+  end
+  mem_p = &g_blob_mem[bslot.to_usize * blob_capacity]
+  pool.copy_bytes(mem_p, &g_dxbc_scratch[0], off)
+  g_blob_objs[bslot.to_usize] = D3DBlobObject.new(&g_blob_vtbl, 1, bslot.to_u32, off, bitcast[Ptr[U8]?](mem_p))
+  abi.spin_unlock(&g_blob_lock)
+
+  bitcast[Ptr[Ptr[Void]?]](pp_compressed).* = bitcast[Ptr[Void]?](&g_blob_objs[bslot.to_usize])
+  abi.s_ok
+end
+
+@[nogc]
+def d3d_decompress_shaders_impl(
+  src_data: Ptr[Void]?,
+  src_len: Usize,
+  num_shaders: U32,
+  start_idx: U32,
+  pp_shaders: Ptr[Ptr[Void]?]?,
+  p_total_shaders: Ptr[U32]?
+) -> I32
+  if src_data == nil
+    return abi.e_invalidarg
+  end
+  if src_len < 8
+    return abi.e_fail
+  end
+  p = bitcast[Ptr[U8]](src_data)
+  if dxbc_c.read_u32_le(p, 0) != comp_magic
+    return abi.e_fail
+  end
+  total = dxbc_c.read_u32_le(p, 4)
+  if p_total_shaders != nil
+    bitcast[Ptr[U32]](p_total_shaders).* = total
+  end
+  if pp_shaders == nil
+    return abi.s_ok
+  end
+  out_arr = bitcast[Ptr[Ptr[Void]?]](pp_shaders)
+
+  off: Usize = 8
+  out_i: Usize = 0
+  i: U32 = 0
+  while i < total
+    if off + 4 > src_len
+      return abi.e_fail
+    end
+    slen = dxbc_c.read_u32_le(p, off).to_usize
+    off += 4
+    if off + slen > src_len
+      return abi.e_fail
+    end
+    if i >= start_idx and out_i < num_shaders.to_usize
+      b = create_blob_from_bytes(bitcast[Ptr[U8]?](p.offset(off.to_i64)), slen)
+      if b == nil
+        return abi.e_outofmemory
+      end
+      out_arr[out_i] = bitcast[Ptr[Void]?](b)
+      out_i += 1
+    end
+    off += slen
+    i += 1
+  end
+  abi.s_ok
+end

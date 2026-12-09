@@ -1,0 +1,1797 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka D3DX9 / D3DX10 / D3DX11 resource pool, image header parsers, FVF/Decl
+# calculators, COM Buffer/Mesh/Sprite/Texture objects, and shader helpers in pure H.
+
+import "common/pe_abi" as abi
+import "common/hl_math" as m
+import "d3dx/d3dx_math" as dm
+
+const pool_capacity: Usize = 524288
+const block_align: Usize = 16
+const block_magic: U32 = 0x44334458
+
+@[repr(C)]
+struct D3DXBlockHeader
+  magic: U32
+  size: U32
+  in_use: U32
+  reserved: U32
+end
+
+g_pool_lock: U32 = 0
+g_pool_initialized: U32 = 0
+g_pool_words: StaticArray[U64, 65538] = StaticArray[U64, 65538].zero()
+
+@[nogc]
+def pool_base_addr() -> Usize
+  raw = bitcast[Usize](&g_pool_words[0])
+  (raw + 15.to_usize) & (~15.to_usize)
+end
+
+@[nogc]
+def align_up16(n: Usize) -> Usize
+  (n + 15.to_usize) & (~15.to_usize)
+end
+
+@[nogc]
+def pool_init_locked() -> Void
+  if g_pool_initialized != 0
+    return
+  end
+  hdr = bitcast[Ptr[D3DXBlockHeader]](pool_base_addr())
+  hdr.* = D3DXBlockHeader.new(block_magic, (pool_capacity - 16.to_usize).to_u32, 0, 0)
+  g_pool_initialized = 1
+end
+
+@[nogc]
+def pool_zero_bytes(ptr: Ptr[U8], count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    ptr[i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def pool_alloc_locked(req_bytes: Usize) -> Ptr[U8]?
+  pool_init_locked()
+  req = req_bytes
+  if req == 0
+    req = block_align
+  end
+  aligned_req = align_up16(req)
+  base = pool_base_addr()
+  offset: Usize = 0
+  while offset + 16.to_usize <= pool_capacity
+    hdr = bitcast[Ptr[D3DXBlockHeader]](base + offset)
+    if hdr.magic != block_magic
+      return nil
+    end
+    blk_size = hdr.size.to_usize
+    if hdr.in_use == 0 and blk_size >= aligned_req
+      rem = blk_size - aligned_req
+      if rem >= 32.to_usize
+        next_off = offset + 16.to_usize + aligned_req
+        next_hdr = bitcast[Ptr[D3DXBlockHeader]](base + next_off)
+        next_hdr.* = D3DXBlockHeader.new(block_magic, (rem - 16.to_usize).to_u32, 0, 0)
+        hdr.size = aligned_req.to_u32
+      end
+      hdr.in_use = 1
+      payload_ptr = bitcast[Ptr[U8]](base + offset + 16.to_usize)
+      pool_zero_bytes(payload_ptr, hdr.size.to_usize)
+      return bitcast[Ptr[U8]?](payload_ptr)
+    end
+    offset += 16.to_usize + blk_size
+  end
+  nil
+end
+
+@[nogc]
+def pool_free_locked(ptr_opt: Ptr[Void]?) -> Void
+  if ptr_opt == nil or g_pool_initialized == 0
+    return
+  end
+  base = pool_base_addr()
+  addr = bitcast[Usize](ptr_opt)
+  if addr < base + 16.to_usize or addr >= base + pool_capacity
+    return
+  end
+  hdr_off = (addr - base) - 16.to_usize
+  if (hdr_off & 15.to_usize) != 0
+    return
+  end
+  hdr = bitcast[Ptr[D3DXBlockHeader]](base + hdr_off)
+  if hdr.magic != block_magic or hdr.in_use == 0
+    return
+  end
+  hdr.in_use = 0
+
+  offset: Usize = 0
+  while offset + 16.to_usize <= pool_capacity
+    cur = bitcast[Ptr[D3DXBlockHeader]](base + offset)
+    if cur.magic != block_magic
+      break
+    end
+    next_off = offset + 16.to_usize + cur.size.to_usize
+    if cur.in_use == 0 and next_off + 16.to_usize <= pool_capacity
+      nxt = bitcast[Ptr[D3DXBlockHeader]](base + next_off)
+      if nxt.magic == block_magic and nxt.in_use == 0
+        cur.size = (cur.size.to_usize + 16.to_usize + nxt.size.to_usize).to_u32
+        nxt.magic = 0
+        next
+      end
+    end
+    offset = next_off
+  end
+end
+
+@[nogc]
+def pool_alloc(req_bytes: Usize) -> Ptr[U8]?
+  abi.spin_lock(&g_pool_lock)
+  p = pool_alloc_locked(req_bytes)
+  abi.spin_unlock(&g_pool_lock)
+  p
+end
+
+@[nogc]
+def pool_free(ptr_opt: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_pool_lock)
+  pool_free_locked(ptr_opt)
+  abi.spin_unlock(&g_pool_lock)
+end
+
+# ============================================================================
+# GUIDs & Memory / C-String Utilities
+# ============================================================================
+
+@[nogc]
+def iid_id3dx_buffer() -> Guid
+  abi.make_guid(0x8BA5FB08, 0x5195.to_u16, 0x40E2.to_u16, 0xAC, 0x58, 0x0D, 0x98, 0x9C, 0x3A, 0x01, 0x02)
+end
+
+@[nogc]
+def iid_id3dx_mesh() -> Guid
+  abi.make_guid(0x4020E5C2, 0x1403.to_u16, 0x4929.to_u16, 0x88, 0x3F, 0xE2, 0xE8, 0x49, 0xFA, 0xC1, 0x95)
+end
+
+@[nogc]
+def iid_id3dx_sprite() -> Guid
+  abi.make_guid(0xBA0B762D, 0x7D28.to_u16, 0x43EC.to_u16, 0xB9, 0xDC, 0x2F, 0x84, 0x44, 0x3B, 0x06, 0x14)
+end
+
+@[nogc]
+def copy_bytes(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def cstr_len(s: Ptr[U8]) -> Usize
+  n: Usize = 0
+  while s[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+def mem_find(hay: Ptr[U8], hay_len: Usize, needle: Ptr[U8], needle_len: Usize) -> Bool
+  if needle_len == 0
+    return true
+  end
+  if hay_len < needle_len
+    return false
+  end
+  limit = hay_len - needle_len
+  i: Usize = 0
+  while i <= limit
+    matched = true
+    j: Usize = 0
+    while j < needle_len
+      if hay[i + j] != needle[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def read_u16_le(b: Ptr[U8], off: Usize) -> U16
+  (b[off].to_u16) | (b[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def read_u16_be(b: Ptr[U8], off: Usize) -> U16
+  (b[off].to_u16 << 8) | b[off + 1].to_u16
+end
+
+@[nogc]
+def read_u32_le(b: Ptr[U8], off: Usize) -> U32
+  b[off].to_u32 | (b[off + 1].to_u32 << 8) | (b[off + 2].to_u32 << 16) | (b[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def read_u32_be(b: Ptr[U8], off: Usize) -> U32
+  (b[off].to_u32 << 24) | (b[off + 1].to_u32 << 16) | (b[off + 2].to_u32 << 8) | b[off + 3].to_u32
+end
+
+@[nogc]
+def read_i32_le(b: Ptr[U8], off: Usize) -> I32
+  bitcast[I32](read_u32_le(b, off))
+end
+
+# ============================================================================
+# Binary Image Header Parsers (PNG, BMP, DDS, JPEG, TGA)
+# ============================================================================
+
+struct ParsedImage
+  valid: Bool
+  is_cube: Bool
+  is_volume: Bool
+  pad0: U8
+  width: U32
+  height: U32
+  depth: U32
+  mip_levels: U32
+  array_size: U32
+  d3d9_fmt: U32
+  dxgi_fmt: U32
+  file_fmt: U32
+end
+
+@[nogc]
+def parsed_image_invalid() -> ParsedImage
+  ParsedImage.new(false, false, false, 0, 0, 0, 1, 1, 1, dm.d3dfmt_unknown, dm.dxgi_format_unknown, dm.d3dxiff_bmp)
+end
+
+@[nogc]
+def d3d9_to_dxgi_format(fmt: U32) -> U32
+  if fmt == dm.d3dfmt_a8r8g8b8
+    return dm.dxgi_format_b8g8r8a8_unorm
+  elsif fmt == dm.d3dfmt_x8r8g8b8 or fmt == dm.d3dfmt_r8g8b8
+    return dm.dxgi_format_b8g8r8x8_unorm
+  elsif fmt == dm.d3dfmt_a8b8g8r8 or fmt == dm.d3dfmt_x8b8g8r8
+    return dm.dxgi_format_r8g8b8a8_unorm
+  elsif fmt == dm.d3dfmt_r5g6b5
+    return dm.dxgi_format_b5g6r5_unorm
+  elsif fmt == dm.d3dfmt_a1r5g5b5 or fmt == dm.d3dfmt_x1r5g5b5
+    return dm.dxgi_format_b5g5r5a1_unorm
+  elsif fmt == dm.d3dfmt_l8 or fmt == dm.d3dfmt_a8 or fmt == dm.d3dfmt_p8
+    return dm.dxgi_format_r8_unorm
+  elsif fmt == dm.d3dfmt_a8l8
+    return dm.dxgi_format_r8g8_unorm
+  elsif fmt == dm.d3dfmt_dxt1
+    return dm.dxgi_format_bc1_unorm
+  elsif fmt == dm.d3dfmt_dxt2 or fmt == dm.d3dfmt_dxt3
+    return dm.dxgi_format_bc2_unorm
+  elsif fmt == dm.d3dfmt_dxt4 or fmt == dm.d3dfmt_dxt5
+    return dm.dxgi_format_bc3_unorm
+  end
+  dm.dxgi_format_r8g8b8a8_unorm
+end
+
+@[nogc]
+def parse_png_header(data: Ptr[U8], len: Usize) -> ParsedImage
+  if len < 26
+    return parsed_image_invalid()
+  end
+  if data[0] != 0x89 or data[1] != 0x50 or data[2] != 0x4E or data[3] != 0x47
+    return parsed_image_invalid()
+  end
+  if data[4] != 0x0D or data[5] != 0x0A or data[6] != 0x1A or data[7] != 0x0A
+    return parsed_image_invalid()
+  end
+  if data[12] != 0x49 or data[13] != 0x48 or data[14] != 0x44 or data[15] != 0x52
+    return parsed_image_invalid()
+  end
+  width = read_u32_be(data, 16)
+  height = read_u32_be(data, 20)
+  if width == 0 or height == 0
+    return parsed_image_invalid()
+  end
+  ct = data[25]
+  fmt = dm.d3dfmt_a8r8g8b8
+  if ct == 0
+    fmt = dm.d3dfmt_l8
+  elsif ct == 2
+    fmt = dm.d3dfmt_x8r8g8b8
+  elsif ct == 3
+    fmt = dm.d3dfmt_p8
+  elsif ct == 4
+    fmt = dm.d3dfmt_a8l8
+  end
+  ParsedImage.new(true, false, false, 0, width, height, 1, 1, 1, fmt, d3d9_to_dxgi_format(fmt), dm.d3dxiff_png)
+end
+
+@[nogc]
+def parse_bmp_header(data: Ptr[U8], len: Usize) -> ParsedImage
+  if len < 26 or data[0] != 0x42 or data[1] != 0x4D
+    return parsed_image_invalid()
+  end
+  dib_size = read_u32_le(data, 14)
+  width: U32 = 0
+  height: U32 = 0
+  bpp: U16 = 24
+  if dib_size == 12
+    width = read_u16_le(data, 18).to_u32
+    height = read_u16_le(data, 20).to_u32
+    bpp = read_u16_le(data, 24)
+  elsif dib_size >= 40 and len >= 30
+    wi = read_i32_le(data, 18)
+    hi = read_i32_le(data, 22)
+    if wi <= 0 or hi == 0
+      return parsed_image_invalid()
+    end
+    width = wi.to_u32
+    if hi < 0
+      height = (-hi.to_i64).to_u32
+    else
+      height = hi.to_u32
+    end
+    bpp = read_u16_le(data, 28)
+  else
+    return parsed_image_invalid()
+  end
+  if width == 0 or height == 0
+    return parsed_image_invalid()
+  end
+  fmt = dm.d3dfmt_x8r8g8b8
+  if bpp == 8
+    fmt = dm.d3dfmt_p8
+  elsif bpp == 16
+    fmt = dm.d3dfmt_r5g6b5
+  elsif bpp == 24
+    fmt = dm.d3dfmt_r8g8b8
+  elsif bpp == 32
+    fmt = dm.d3dfmt_a8r8g8b8
+  end
+  ParsedImage.new(true, false, false, 0, width, height, 1, 1, 1, fmt, d3d9_to_dxgi_format(fmt), dm.d3dxiff_bmp)
+end
+
+@[nogc]
+def parse_dds_header(data: Ptr[U8], len: Usize) -> ParsedImage
+  if len < 128
+    return parsed_image_invalid()
+  end
+  if data[0] != 0x44 or data[1] != 0x44 or data[2] != 0x53 or data[3] != 0x20
+    return parsed_image_invalid()
+  end
+  hdr_size = read_u32_le(data, 4)
+  if hdr_size != 124
+    return parsed_image_invalid()
+  end
+  height = read_u32_le(data, 12)
+  width = read_u32_le(data, 16)
+  if width == 0 or height == 0
+    return parsed_image_invalid()
+  end
+  raw_depth = read_u32_le(data, 24)
+  raw_mips = read_u32_le(data, 28)
+  pf_flags = read_u32_le(data, 80)
+  fourcc = read_u32_le(data, 84)
+  rgb_bits = read_u32_le(data, 88)
+  r_mask = read_u32_le(data, 92)
+  caps2 = read_u32_le(data, 112)
+
+  is_cube = (caps2 & 0x0200) != 0
+  is_volume = ((caps2 & 0x200000) != 0) and (raw_depth > 1)
+  depth: U32 = 1
+  if is_volume
+    depth = raw_depth
+  end
+  mips: U32 = 1
+  if raw_mips > 0
+    mips = raw_mips
+  end
+  array_size: U32 = 1
+  if is_cube
+    array_size = 6
+  end
+
+  d3d9_fmt = dm.d3dfmt_a8r8g8b8
+  dxgi_fmt = dm.dxgi_format_b8g8r8a8_unorm
+
+  if (pf_flags & 0x4) != 0
+    if fourcc == dm.fourcc_dx10 and len >= 148
+      dxgi_fmt = read_u32_le(data, 128)
+      arr = read_u32_le(data, 140)
+      if arr > 0
+        if is_cube
+          array_size = arr * 6
+        else
+          array_size = arr
+        end
+      end
+      if dxgi_fmt == dm.dxgi_format_bc1_unorm
+        d3d9_fmt = dm.d3dfmt_dxt1
+      elsif dxgi_fmt == dm.dxgi_format_bc2_unorm
+        d3d9_fmt = dm.d3dfmt_dxt3
+      elsif dxgi_fmt == dm.dxgi_format_bc3_unorm
+        d3d9_fmt = dm.d3dfmt_dxt5
+      elsif dxgi_fmt == dm.dxgi_format_r8g8b8a8_unorm
+        d3d9_fmt = dm.d3dfmt_a8b8g8r8
+      else
+        d3d9_fmt = dm.d3dfmt_a8r8g8b8
+      end
+    else
+      d3d9_fmt = fourcc
+      dxgi_fmt = d3d9_to_dxgi_format(fourcc)
+    end
+  else
+    if rgb_bits == 8
+      d3d9_fmt = dm.d3dfmt_l8
+    elsif rgb_bits == 16
+      d3d9_fmt = dm.d3dfmt_r5g6b5
+    elsif rgb_bits == 24
+      d3d9_fmt = dm.d3dfmt_r8g8b8
+    elsif rgb_bits == 32
+      if r_mask == 0x000000FF
+        d3d9_fmt = dm.d3dfmt_a8b8g8r8
+      else
+        d3d9_fmt = dm.d3dfmt_a8r8g8b8
+      end
+    end
+    dxgi_fmt = d3d9_to_dxgi_format(d3d9_fmt)
+  end
+
+  ParsedImage.new(true, is_cube, is_volume, 0, width, height, depth, mips, array_size, d3d9_fmt, dxgi_fmt, dm.d3dxiff_dds)
+end
+
+@[nogc]
+def parse_jpeg_header(data: Ptr[U8], len: Usize) -> ParsedImage
+  if len < 4 or data[0] != 0xFF or data[1] != 0xD8
+    return parsed_image_invalid()
+  end
+  i: Usize = 2
+  while i + 1 < len
+    if data[i] != 0xFF
+      return parsed_image_invalid()
+    end
+    while i < len and data[i] == 0xFF
+      i += 1
+    end
+    if i >= len
+      return parsed_image_invalid()
+    end
+    marker = data[i]
+    i += 1
+    if marker == 0xD9 or marker == 0xDA
+      break
+    end
+    if marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)
+      next
+    end
+    if i + 2 > len
+      return parsed_image_invalid()
+    end
+    seg_len = read_u16_be(data, i).to_usize
+    if seg_len < 2 or i + seg_len > len
+      return parsed_image_invalid()
+    end
+    is_sof = (marker >= 0xC0 and marker <= 0xCF) and (marker != 0xC4) and (marker != 0xC8) and (marker != 0xCC)
+    if is_sof and seg_len >= 8
+      height = read_u16_be(data, i + 3).to_u32
+      width = read_u16_be(data, i + 5).to_u32
+      comps = data[i + 7]
+      if width == 0 or height == 0
+        return parsed_image_invalid()
+      end
+      fmt = dm.d3dfmt_x8r8g8b8
+      if comps == 1
+        fmt = dm.d3dfmt_l8
+      end
+      return ParsedImage.new(true, false, false, 0, width, height, 1, 1, 1, fmt, d3d9_to_dxgi_format(fmt), dm.d3dxiff_jpg)
+    end
+    i += seg_len
+  end
+  parsed_image_invalid()
+end
+
+@[nogc]
+def parse_tga_header(data: Ptr[U8], len: Usize) -> ParsedImage
+  if len < 18
+    return parsed_image_invalid()
+  end
+  cm_type = data[1]
+  img_type = data[2]
+  if cm_type > 1
+    return parsed_image_invalid()
+  end
+  valid_t = (img_type == 1) or (img_type == 2) or (img_type == 3) or (img_type == 9) or (img_type == 10) or (img_type == 11)
+  if !valid_t
+    return parsed_image_invalid()
+  end
+  width = read_u16_le(data, 12).to_u32
+  height = read_u16_le(data, 14).to_u32
+  bpp = data[16]
+  if width == 0 or height == 0
+    return parsed_image_invalid()
+  end
+  fmt = dm.d3dfmt_a8r8g8b8
+  if bpp == 8
+    if img_type == 3 or img_type == 11
+      fmt = dm.d3dfmt_l8
+    else
+      fmt = dm.d3dfmt_p8
+    end
+  elsif bpp == 15 or bpp == 16
+    fmt = dm.d3dfmt_a1r5g5b5
+  elsif bpp == 24
+    fmt = dm.d3dfmt_r8g8b8
+  elsif bpp == 32
+    fmt = dm.d3dfmt_a8r8g8b8
+  else
+    return parsed_image_invalid()
+  end
+  ParsedImage.new(true, false, false, 0, width, height, 1, 1, 1, fmt, d3d9_to_dxgi_format(fmt), dm.d3dxiff_tga)
+end
+
+@[nogc]
+def parse_image_from_memory(data: Ptr[U8], len: Usize) -> ParsedImage
+  p = parse_png_header(data, len)
+  if p.valid
+    return p
+  end
+  p = parse_dds_header(data, len)
+  if p.valid
+    return p
+  end
+  p = parse_bmp_header(data, len)
+  if p.valid
+    return p
+  end
+  p = parse_jpeg_header(data, len)
+  if p.valid
+    return p
+  end
+  p = parse_tga_header(data, len)
+  p
+end
+
+@[nogc]
+def get_image_info_from_file_in_memory(psrc: Ptr[Void]?, src_size: U32, pinfo: Ptr[D3DXImageInfo]?) -> I32
+  if psrc == nil or pinfo == nil
+    return dm.d3derr_invalidcall
+  end
+  if src_size < 4
+    return dm.d3dxerr_invaliddata
+  end
+  parsed = parse_image_from_memory(bitcast[Ptr[U8]](psrc), src_size.to_usize)
+  if !parsed.valid
+    return dm.d3dxerr_invaliddata
+  end
+  rtype = dm.d3drtype_texture
+  if parsed.is_cube
+    rtype = dm.d3drtype_cubetexture
+  elsif parsed.is_volume
+    rtype = dm.d3drtype_volumetexture
+  end
+  bitcast[Ptr[D3DXImageInfo]](pinfo).* = D3DXImageInfo.new(
+    parsed.width, parsed.height, parsed.depth, parsed.mip_levels, parsed.d3d9_fmt, rtype, parsed.file_fmt
+  )
+  abi.s_ok
+end
+
+# ============================================================================
+# FVF & Declaration Vertex Sizes
+# ============================================================================
+
+@[nogc]
+def get_fvf_vertex_size(fvf: U32) -> U32
+  size: U32 = 0
+  pos = fvf & dm.d3dfvf_position_mask
+  if pos == dm.d3dfvf_xyz
+    size = 12
+  elsif pos == dm.d3dfvf_xyzrhw or pos == dm.d3dfvf_xyzw or pos == dm.d3dfvf_xyzb1
+    size = 16
+  elsif pos == dm.d3dfvf_xyzb2
+    size = 20
+  elsif pos == dm.d3dfvf_xyzb3
+    size = 24
+  elsif pos == dm.d3dfvf_xyzb4
+    size = 28
+  elsif pos == dm.d3dfvf_xyzb5
+    size = 32
+  end
+  if (fvf & dm.d3dfvf_normal) != 0
+    size += 12
+  end
+  if (fvf & dm.d3dfvf_psize) != 0
+    size += 4
+  end
+  if (fvf & dm.d3dfvf_diffuse) != 0
+    size += 4
+  end
+  if (fvf & dm.d3dfvf_specular) != 0
+    size += 4
+  end
+  tex_count = (fvf & dm.d3dfvf_texcount_mask) >> dm.d3dfvf_texcount_shift
+  if tex_count > 8
+    tex_count = 8
+  end
+  i: U32 = 0
+  while i < tex_count
+    shift = 16 + i * 2
+    fmt = (fvf >> shift) & 0x3
+    if fmt == 0
+      size += 8
+    elsif fmt == 1
+      size += 12
+    elsif fmt == 2
+      size += 16
+    else
+      size += 4
+    end
+    i += 1
+  end
+  size
+end
+
+@[nogc]
+def decl_type_size(dtype: U8) -> U32
+  if dtype == 0 or dtype == 4 or dtype == 5 or dtype == 6 or dtype == 8 or dtype == 9 or dtype == 11 or dtype == 13 or dtype == 14 or dtype == 15
+    return 4
+  elsif dtype == 1 or dtype == 7 or dtype == 10 or dtype == 12 or dtype == 16
+    return 8
+  elsif dtype == 2
+    return 12
+  elsif dtype == 3
+    return 16
+  end
+  0
+end
+
+@[nogc]
+def get_decl_vertex_size(pdecl: Ptr[D3DVertexElement9]?, stream: U32) -> U32
+  if pdecl == nil
+    return 0
+  end
+  decl = bitcast[Ptr[D3DVertexElement9]](pdecl)
+  max_end: U32 = 0
+  i: Usize = 0
+  while i < 65
+    elem = decl[i]
+    if elem.stream == 0xFF or elem.dtype == 17
+      break
+    end
+    if elem.stream.to_u32 == stream
+      end_off = elem.offset.to_u32 + decl_type_size(elem.dtype)
+      if end_off > max_end
+        max_end = end_off
+      end
+    end
+    i += 1
+  end
+  max_end
+end
+
+# ============================================================================
+# COM Objects: ID3DXBuffer, ID3DXMesh, ID3DXSprite, ID3DTexture
+# ============================================================================
+
+@[repr(C)]
+struct ID3DXBufferVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_buffer_pointer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Ptr[Void]?
+  get_buffer_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+end
+
+@[repr(C)]
+struct D3DXBufferObj
+  lp_vtbl: Ptr[ID3DXBufferVtbl]
+  ref_count: U32
+  size: U32
+  data: Ptr[U8]?
+end
+
+@[callconv("winapi")]
+@[nogc]
+def buf_add_ref(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DXBufferObj]](self_raw)
+  obj.ref_count += 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def buf_query_interface(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ib = iid_id3dx_buffer()
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ib)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    _ = buf_add_ref(self_raw)
+    return abi.s_ok
+  end
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def buf_release(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DXBufferObj]](self_raw)
+  if obj.ref_count <= 1
+    obj.ref_count = 0
+    if obj.data != nil
+      pool_free_locked(bitcast[Ptr[Void]?](obj.data))
+      obj.data = nil
+    end
+    pool_free_locked(bitcast[Ptr[Void]?](self_raw))
+    abi.spin_unlock(&g_pool_lock)
+    return 0
+  end
+  obj.ref_count -= 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def buf_get_buffer_pointer(self_raw: Ptr[Void]) -> Ptr[Void]?
+  obj = bitcast[Ptr[D3DXBufferObj]](self_raw)
+  bitcast[Ptr[Void]?](obj.data)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def buf_get_buffer_size(self_raw: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[D3DXBufferObj]](self_raw)
+  obj.size
+end
+
+g_buffer_vtbl: ID3DXBufferVtbl = ID3DXBufferVtbl.new(
+  &buf_query_interface,
+  &buf_add_ref,
+  &buf_release,
+  &buf_get_buffer_pointer,
+  &buf_get_buffer_size
+)
+
+@[nogc]
+def create_buffer_with_bytes(bytes: Ptr[U8]?, num_bytes: Usize) -> Ptr[D3DXBufferObj]?
+  obj_opt = pool_alloc(32.to_usize) # >= sizeof(D3DXBufferObj)
+  if obj_opt == nil
+    return nil
+  end
+  alloc_len = num_bytes
+  data_req = alloc_len
+  if data_req == 0
+    data_req = 16
+  end
+  data_opt = pool_alloc(data_req)
+  if data_opt == nil
+    pool_free(bitcast[Ptr[Void]?](obj_opt))
+    return nil
+  end
+  data_ptr = bitcast[Ptr[U8]](data_opt)
+  if bytes != nil and alloc_len > 0
+    copy_bytes(data_ptr, bitcast[Ptr[U8]](bytes), alloc_len)
+  end
+  obj = bitcast[Ptr[D3DXBufferObj]](obj_opt)
+  obj.* = D3DXBufferObj.new(&g_buffer_vtbl, 1, alloc_len.to_u32, data_opt)
+  bitcast[Ptr[D3DXBufferObj]?](obj)
+end
+
+@[nogc]
+def create_buffer_cstr(msg: Ptr[U8]) -> Ptr[Void]?
+  len = cstr_len(msg) + 1
+  bitcast[Ptr[Void]?](create_buffer_with_bytes(bitcast[Ptr[U8]?](msg), len))
+end
+
+@[nogc]
+def create_buffer(num_bytes: U32, pp_buffer: Ptr[Ptr[Void]?]?) -> I32
+  if pp_buffer == nil
+    return dm.d3derr_invalidcall
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_buffer)
+  out.* = nil
+  buf = create_buffer_with_bytes(nil, num_bytes.to_usize)
+  if buf == nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](buf)
+  abi.s_ok
+end
+
+# --- ID3DXMesh ---
+
+@[repr(C)]
+struct ID3DXMeshVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  draw_subset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  get_num_faces: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_num_vertices: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_fvf: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_declaration: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3DVertexElement9]?) -> I32
+  get_num_bytes_per_vertex: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_options: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_device: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]?) -> I32
+  lock_vb: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]?) -> I32
+  unlock_vb: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  lock_ib: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]?) -> I32
+  unlock_ib: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+end
+
+@[repr(C)]
+struct D3DXMeshObj
+  lp_vtbl: Ptr[ID3DXMeshVtbl]
+  ref_count: U32
+  num_faces: U32
+  num_vertices: U32
+  options: U32
+  fvf: U32
+  vertex_stride: U32
+  vb_size: U32
+  ib_size: U32
+  device: Ptr[Void]?
+  vb_data: Ptr[U8]?
+  ib_data: Ptr[U8]?
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_add_ref(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DXMeshObj]](self_raw)
+  obj.ref_count += 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_query_interface(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  im = iid_id3dx_mesh()
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &im)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    _ = mesh_add_ref(self_raw)
+    return abi.s_ok
+  end
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_release(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DXMeshObj]](self_raw)
+  if obj.ref_count <= 1
+    obj.ref_count = 0
+    if obj.vb_data != nil
+      pool_free_locked(bitcast[Ptr[Void]?](obj.vb_data))
+      obj.vb_data = nil
+    end
+    if obj.ib_data != nil
+      pool_free_locked(bitcast[Ptr[Void]?](obj.ib_data))
+      obj.ib_data = nil
+    end
+    pool_free_locked(bitcast[Ptr[Void]?](self_raw))
+    abi.spin_unlock(&g_pool_lock)
+    return 0
+  end
+  obj.ref_count -= 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_draw_subset(_self: Ptr[Void], _subset: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_num_faces(self_raw: Ptr[Void]) -> U32
+  bitcast[Ptr[D3DXMeshObj]](self_raw).num_faces
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_num_vertices(self_raw: Ptr[Void]) -> U32
+  bitcast[Ptr[D3DXMeshObj]](self_raw).num_vertices
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_fvf(self_raw: Ptr[Void]) -> U32
+  bitcast[Ptr[D3DXMeshObj]](self_raw).fvf
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_declaration(self_raw: Ptr[Void], decl_out: Ptr[D3DVertexElement9]?) -> I32
+  if decl_out == nil
+    return dm.d3derr_invalidcall
+  end
+  self_obj = bitcast[Ptr[D3DXMeshObj]](self_raw)
+  out = bitcast[Ptr[D3DVertexElement9]](decl_out)
+  idx: Usize = 0
+  off: U16 = 0
+  if (self_obj.fvf & dm.d3dfvf_xyz) != 0
+    out[idx] = D3DVertexElement9.new(0, off, 2, 0, 0, 0)
+    idx += 1
+    off += 12
+  end
+  if (self_obj.fvf & dm.d3dfvf_normal) != 0
+    out[idx] = D3DVertexElement9.new(0, off, 2, 0, 3, 0)
+    idx += 1
+    off += 12
+  end
+  out[idx] = D3DVertexElement9.new(0xFF, 0, 17, 0, 0, 0)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_num_bytes_per_vertex(self_raw: Ptr[Void]) -> U32
+  bitcast[Ptr[D3DXMeshObj]](self_raw).vertex_stride
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_options(self_raw: Ptr[Void]) -> U32
+  bitcast[Ptr[D3DXMeshObj]](self_raw).options
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_get_device(self_raw: Ptr[Void], pp_dev: Ptr[Ptr[Void]?]?) -> I32
+  if pp_dev == nil
+    return dm.d3derr_invalidcall
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_dev).* = bitcast[Ptr[D3DXMeshObj]](self_raw).device
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_lock_vb(self_raw: Ptr[Void], _flags: U32, pp_data: Ptr[Ptr[Void]?]?) -> I32
+  if pp_data == nil
+    return dm.d3derr_invalidcall
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_data).* = bitcast[Ptr[Void]?](bitcast[Ptr[D3DXMeshObj]](self_raw).vb_data)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_unlock_vb(_self: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_lock_ib(self_raw: Ptr[Void], _flags: U32, pp_data: Ptr[Ptr[Void]?]?) -> I32
+  if pp_data == nil
+    return dm.d3derr_invalidcall
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_data).* = bitcast[Ptr[Void]?](bitcast[Ptr[D3DXMeshObj]](self_raw).ib_data)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mesh_unlock_ib(_self: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+g_mesh_vtbl: ID3DXMeshVtbl = ID3DXMeshVtbl.new(
+  &mesh_query_interface,
+  &mesh_add_ref,
+  &mesh_release,
+  &mesh_draw_subset,
+  &mesh_get_num_faces,
+  &mesh_get_num_vertices,
+  &mesh_get_fvf,
+  &mesh_get_declaration,
+  &mesh_get_num_bytes_per_vertex,
+  &mesh_get_options,
+  &mesh_get_device,
+  &mesh_lock_vb,
+  &mesh_unlock_vb,
+  &mesh_lock_ib,
+  &mesh_unlock_ib
+)
+
+@[repr(C)]
+struct PosNormalVertex
+  pos: D3DXVector3
+  norm: D3DXVector3
+end
+
+@[nogc]
+def create_mesh_internal(num_faces: U32, num_vertices: U32, options: U32, fvf: U32, stride: U32, device: Ptr[Void]?) -> Ptr[D3DXMeshObj]?
+  if num_faces == 0 or num_vertices == 0 or stride == 0
+    return nil
+  end
+  idx_elem_size: Usize = 2
+  if (options & dm.d3dxmesh_32bit) != 0
+    idx_elem_size = 4
+  end
+  vb_bytes = num_vertices.to_usize * stride.to_usize
+  ib_bytes = num_faces.to_usize * 3 * idx_elem_size
+  obj_opt = pool_alloc(80.to_usize) # >= sizeof(D3DXMeshObj)
+  if obj_opt == nil
+    return nil
+  end
+  vb_opt = pool_alloc(vb_bytes)
+  if vb_opt == nil
+    pool_free(bitcast[Ptr[Void]?](obj_opt))
+    return nil
+  end
+  ib_opt = pool_alloc(ib_bytes)
+  if ib_opt == nil
+    pool_free(bitcast[Ptr[Void]?](vb_opt))
+    pool_free(bitcast[Ptr[Void]?](obj_opt))
+    return nil
+  end
+  obj = bitcast[Ptr[D3DXMeshObj]](obj_opt)
+  obj.* = D3DXMeshObj.new(
+    &g_mesh_vtbl, 1, num_faces, num_vertices, options, fvf, stride,
+    vb_bytes.to_u32, ib_bytes.to_u32, device, vb_opt, ib_opt
+  )
+  bitcast[Ptr[D3DXMeshObj]?](obj)
+end
+
+@[nogc]
+def create_mesh(num_faces: U32, num_vertices: U32, options: U32, pdecl: Ptr[D3DVertexElement9]?, pdev: Ptr[Void]?, pp_mesh: Ptr[Ptr[Void]?]?) -> I32
+  if pp_mesh == nil
+    return dm.d3derr_invalidcall
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_mesh)
+  out.* = nil
+  stride: U32 = 24
+  if pdecl != nil
+    stride = get_decl_vertex_size(pdecl, 0)
+  end
+  if num_faces == 0 or num_vertices == 0 or stride == 0
+    return dm.d3derr_invalidcall
+  end
+  mesh = create_mesh_internal(num_faces, num_vertices, options, 0, stride, pdev)
+  if mesh == nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](mesh)
+  abi.s_ok
+end
+
+@[nogc]
+def create_mesh_fvf(num_faces: U32, num_vertices: U32, options: U32, fvf: U32, pdev: Ptr[Void]?, pp_mesh: Ptr[Ptr[Void]?]?) -> I32
+  if pp_mesh == nil
+    return dm.d3derr_invalidcall
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_mesh)
+  out.* = nil
+  stride = get_fvf_vertex_size(fvf)
+  if num_faces == 0 or num_vertices == 0 or stride == 0
+    return dm.d3derr_invalidcall
+  end
+  mesh = create_mesh_internal(num_faces, num_vertices, options, fvf, stride, pdev)
+  if mesh == nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](mesh)
+  abi.s_ok
+end
+
+@[nogc]
+def write_box_face(verts: Ptr[PosNormalVertex], indices: Ptr[U16], fi: Usize, nx: F32, ny: F32, nz: F32, c0: D3DXVector3, c1: D3DXVector3, c2: D3DXVector3, c3: D3DXVector3) -> Void
+  n = D3DXVector3.new(nx, ny, nz)
+  vb = fi * 4
+  ib = fi * 6
+  verts[vb + 0] = PosNormalVertex.new(c0, n)
+  verts[vb + 1] = PosNormalVertex.new(c1, n)
+  verts[vb + 2] = PosNormalVertex.new(c2, n)
+  verts[vb + 3] = PosNormalVertex.new(c3, n)
+  v0 = vb.to_u16
+  indices[ib + 0] = v0
+  indices[ib + 1] = v0 + 1
+  indices[ib + 2] = v0 + 2
+  indices[ib + 3] = v0
+  indices[ib + 4] = v0 + 2
+  indices[ib + 5] = v0 + 3
+end
+
+@[nogc]
+def fill_adjacency_ffff(pp_adj: Ptr[Ptr[Void]?]?, num_faces: U32) -> Void
+  if pp_adj == nil
+    return
+  end
+  adj_out = bitcast[Ptr[Ptr[Void]?]](pp_adj)
+  cnt = num_faces.to_usize * 3
+  buf_opt = create_buffer_with_bytes(nil, cnt * 4)
+  if buf_opt == nil
+    adj_out.* = nil
+    return
+  end
+  b = bitcast[Ptr[D3DXBufferObj]](buf_opt)
+  arr = bitcast[Ptr[U32]](b.data)
+  i: Usize = 0
+  while i < cnt
+    arr[i] = 0xFFFFFFFF.to_u32
+    i += 1
+  end
+  adj_out.* = bitcast[Ptr[Void]?](buf_opt)
+end
+
+@[nogc]
+def create_box(pdev: Ptr[Void]?, width: F32, height: F32, depth: F32, pp_mesh: Ptr[Ptr[Void]?]?, pp_adj: Ptr[Ptr[Void]?]?) -> I32
+  if pp_mesh == nil
+    return dm.d3derr_invalidcall
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_mesh)
+  out.* = nil
+  z = 0.0.to_f32
+  if width <= z or height <= z or depth <= z
+    return dm.d3derr_invalidcall
+  end
+  fvf = dm.d3dfvf_xyz | dm.d3dfvf_normal
+  mesh_opt = create_mesh_internal(12, 24, 0, fvf, 24, pdev)
+  if mesh_opt == nil
+    return abi.e_outofmemory
+  end
+  mesh = bitcast[Ptr[D3DXMeshObj]](mesh_opt)
+  hx = width * 0.5.to_f32
+  hy = height * 0.5.to_f32
+  hz = depth * 0.5.to_f32
+  verts = bitcast[Ptr[PosNormalVertex]](mesh.vb_data)
+  indices = bitcast[Ptr[U16]](mesh.ib_data)
+
+  one = 1.0.to_f32
+  mone = -1.0.to_f32
+  p_nnn = D3DXVector3.new(-hx, -hy, -hz)
+  p_npn = D3DXVector3.new(-hx, hy, -hz)
+  p_ppn = D3DXVector3.new(hx, hy, -hz)
+  p_pnn = D3DXVector3.new(hx, -hy, -hz)
+  p_pnp = D3DXVector3.new(hx, -hy, hz)
+  p_ppp = D3DXVector3.new(hx, hy, hz)
+  p_npp = D3DXVector3.new(-hx, hy, hz)
+  p_nnp = D3DXVector3.new(-hx, -hy, hz)
+
+  write_box_face(verts, indices, 0, z, z, mone, p_nnn, p_npn, p_ppn, p_pnn)
+  write_box_face(verts, indices, 1, z, z, one, p_pnp, p_ppp, p_npp, p_nnp)
+  write_box_face(verts, indices, 2, mone, z, z, p_nnp, p_npp, p_npn, p_nnn)
+  write_box_face(verts, indices, 3, one, z, z, p_pnn, p_ppn, p_ppp, p_pnp)
+  write_box_face(verts, indices, 4, z, one, z, p_npn, p_npp, p_ppp, p_ppn)
+  write_box_face(verts, indices, 5, z, mone, z, p_nnp, p_nnn, p_pnn, p_pnp)
+
+  fill_adjacency_ffff(pp_adj, 12)
+  out.* = bitcast[Ptr[Void]?](mesh)
+  abi.s_ok
+end
+
+@[nogc]
+def create_sphere(pdev: Ptr[Void]?, radius: F32, slices: U32, stacks: U32, pp_mesh: Ptr[Ptr[Void]?]?, pp_adj: Ptr[Ptr[Void]?]?) -> I32
+  if pp_mesh == nil
+    return dm.d3derr_invalidcall
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_mesh)
+  out.* = nil
+  if radius < 0.0.to_f32 or slices < 2 or stacks < 2
+    return dm.d3derr_invalidcall
+  end
+  ring_verts = slices + 1
+  num_vertices = (stacks + 1) * ring_verts
+  num_faces = stacks * slices * 2
+  fvf = dm.d3dfvf_xyz | dm.d3dfvf_normal
+  mesh_opt = create_mesh_internal(num_faces, num_vertices, 0, fvf, 24, pdev)
+  if mesh_opt == nil
+    return abi.e_outofmemory
+  end
+  mesh = bitcast[Ptr[D3DXMeshObj]](mesh_opt)
+  verts = bitcast[Ptr[PosNormalVertex]](mesh.vb_data)
+  indices = bitcast[Ptr[U16]](mesh.ib_data)
+
+  stacks_f = stacks.to_f64
+  slices_f = slices.to_f64
+  rad_f = radius.to_f64
+  vi: Usize = 0
+  st: Usize = 0
+  while st <= stacks.to_usize
+    phi = m.pi_f64 * (st.to_f64 / stacks_f)
+    sin_phi = m.f64_sin(phi)
+    cos_phi = m.f64_cos(phi)
+    sl: Usize = 0
+    while sl <= slices.to_usize
+      theta = m.two_pi_f64 * (sl.to_f64 / slices_f)
+      nx = (sin_phi * m.f64_cos(theta)).to_f32
+      ny = cos_phi.to_f32
+      nz = (sin_phi * m.f64_sin(theta)).to_f32
+      px = (sin_phi * m.f64_cos(theta) * rad_f).to_f32
+      py = (cos_phi * rad_f).to_f32
+      pz = (sin_phi * m.f64_sin(theta) * rad_f).to_f32
+      verts[vi] = PosNormalVertex.new(D3DXVector3.new(px, py, pz), D3DXVector3.new(nx, ny, nz))
+      vi += 1
+      sl += 1
+    end
+    st += 1
+  end
+
+  ii: Usize = 0
+  st = 0
+  rv = ring_verts.to_usize
+  while st < stacks.to_usize
+    sl: Usize = 0
+    while sl < slices.to_usize
+      r0 = (st * rv + sl).to_u16
+      r1 = ((st + 1) * rv + sl).to_u16
+      indices[ii + 0] = r0
+      indices[ii + 1] = r1
+      indices[ii + 2] = r0 + 1
+      indices[ii + 3] = r0 + 1
+      indices[ii + 4] = r1
+      indices[ii + 5] = r1 + 1
+      ii += 6
+      sl += 1
+    end
+    st += 1
+  end
+
+  fill_adjacency_ffff(pp_adj, num_faces)
+  out.* = bitcast[Ptr[Void]?](mesh)
+  abi.s_ok
+end
+
+# --- ID3DXSprite ---
+
+@[repr(C)]
+struct ID3DXSpriteVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_device: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]?) -> I32
+  get_transform: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3DXMatrix]?) -> I32
+  set_transform: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3DXMatrix]?) -> I32
+  set_world_view_rh: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3DXMatrix]?, Ptr[D3DXMatrix]?) -> I32
+  set_world_view_lh: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3DXMatrix]?, Ptr[D3DXMatrix]?) -> I32
+  begin_sprite: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  draw: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Void]?, Ptr[D3DXVector3]?, Ptr[D3DXVector3]?, U32) -> I32
+  flush: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  end_sprite: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  on_lost_device: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  on_reset_device: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+end
+
+@[repr(C)]
+struct D3DXSpriteObj
+  lp_vtbl: Ptr[ID3DXSpriteVtbl]
+  ref_count: U32
+  in_begin: U32
+  begin_flags: U32
+  draw_count: U32
+  device: Ptr[Void]?
+  transform: D3DXMatrix
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_add_ref(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DXSpriteObj]](self_raw)
+  obj.ref_count += 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_query_interface(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ispr = iid_id3dx_sprite()
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ispr)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    _ = sprite_add_ref(self_raw)
+    return abi.s_ok
+  end
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_release(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DXSpriteObj]](self_raw)
+  if obj.ref_count <= 1
+    obj.ref_count = 0
+    pool_free_locked(bitcast[Ptr[Void]?](self_raw))
+    abi.spin_unlock(&g_pool_lock)
+    return 0
+  end
+  obj.ref_count -= 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_get_device(self_raw: Ptr[Void], pp_dev: Ptr[Ptr[Void]?]?) -> I32
+  if pp_dev == nil
+    return dm.d3derr_invalidcall
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_dev).* = bitcast[Ptr[D3DXSpriteObj]](self_raw).device
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_get_transform(self_raw: Ptr[Void], p_out: Ptr[D3DXMatrix]?) -> I32
+  if p_out == nil
+    return dm.d3derr_invalidcall
+  end
+  bitcast[Ptr[D3DXMatrix]](p_out).* = bitcast[Ptr[D3DXSpriteObj]](self_raw).transform
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_set_transform(self_raw: Ptr[Void], p_in: Ptr[D3DXMatrix]?) -> I32
+  if p_in == nil
+    return dm.d3derr_invalidcall
+  end
+  bitcast[Ptr[D3DXSpriteObj]](self_raw).transform = bitcast[Ptr[D3DXMatrix]](p_in).*
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_set_world_view(_self: Ptr[Void], _w: Ptr[D3DXMatrix]?, _v: Ptr[D3DXMatrix]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_begin(self_raw: Ptr[Void], flags: U32) -> I32
+  obj = bitcast[Ptr[D3DXSpriteObj]](self_raw)
+  if obj.in_begin != 0
+    return dm.d3derr_invalidcall
+  end
+  obj.in_begin = 1
+  obj.begin_flags = flags
+  obj.draw_count = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_draw(self_raw: Ptr[Void], _t: Ptr[Void]?, _r: Ptr[Void]?, _c: Ptr[D3DXVector3]?, _p: Ptr[D3DXVector3]?, _col: U32) -> I32
+  obj = bitcast[Ptr[D3DXSpriteObj]](self_raw)
+  if obj.in_begin == 0
+    return dm.d3derr_invalidcall
+  end
+  obj.draw_count += 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_flush(self_raw: Ptr[Void]) -> I32
+  obj = bitcast[Ptr[D3DXSpriteObj]](self_raw)
+  if obj.in_begin == 0
+    return dm.d3derr_invalidcall
+  end
+  obj.draw_count = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_end(self_raw: Ptr[Void]) -> I32
+  obj = bitcast[Ptr[D3DXSpriteObj]](self_raw)
+  if obj.in_begin == 0
+    return dm.d3derr_invalidcall
+  end
+  obj.in_begin = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sprite_noop(_self: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+g_sprite_vtbl: ID3DXSpriteVtbl = ID3DXSpriteVtbl.new(
+  &sprite_query_interface,
+  &sprite_add_ref,
+  &sprite_release,
+  &sprite_get_device,
+  &sprite_get_transform,
+  &sprite_set_transform,
+  &sprite_set_world_view,
+  &sprite_set_world_view,
+  &sprite_begin,
+  &sprite_draw,
+  &sprite_flush,
+  &sprite_end,
+  &sprite_noop,
+  &sprite_noop
+)
+
+@[nogc]
+def create_sprite(pdev: Ptr[Void]?, pp_sprite: Ptr[Ptr[Void]?]?) -> I32
+  if pp_sprite == nil
+    return dm.d3derr_invalidcall
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_sprite)
+  out.* = nil
+  mem = pool_alloc(112.to_usize) # >= sizeof(D3DXSpriteObj)
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  obj = bitcast[Ptr[D3DXSpriteObj]](mem)
+  obj.* = D3DXSpriteObj.new(&g_sprite_vtbl, 1, 0, 0, 0, pdev, dm.mat_identity_val())
+  out.* = bitcast[Ptr[Void]?](obj)
+  abi.s_ok
+end
+
+# --- ID3DTexture (D3DX10 / D3DX11) ---
+
+@[repr(C)]
+struct ID3DTextureVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+end
+
+@[repr(C)]
+struct D3DTextureObj
+  lp_vtbl: Ptr[ID3DTextureVtbl]
+  ref_count: U32
+  device: Ptr[Void]?
+  info: D3DX10ImageInfo
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tex_add_ref(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DTextureObj]](self_raw)
+  obj.ref_count += 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tex_query_interface(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  if abi.guid_eql(id, &iu)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    _ = tex_add_ref(self_raw)
+    return abi.s_ok
+  end
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tex_release(self_raw: Ptr[Void]) -> U32
+  abi.spin_lock(&g_pool_lock)
+  obj = bitcast[Ptr[D3DTextureObj]](self_raw)
+  if obj.ref_count <= 1
+    obj.ref_count = 0
+    pool_free_locked(bitcast[Ptr[Void]?](self_raw))
+    abi.spin_unlock(&g_pool_lock)
+    return 0
+  end
+  obj.ref_count -= 1
+  r = obj.ref_count
+  abi.spin_unlock(&g_pool_lock)
+  r
+end
+
+g_texture_vtbl: ID3DTextureVtbl = ID3DTextureVtbl.new(
+  &tex_query_interface,
+  &tex_add_ref,
+  &tex_release
+)
+
+# ============================================================================
+# Shader Assembly & Compilation Helpers + D3DX10 / D3DX11 Bridges
+# ============================================================================
+
+@[nogc]
+def fnv1a_32(data: Ptr[U8], len: Usize) -> U32
+  h: U32 = 0x811C9DC5.to_u32
+  i: Usize = 0
+  while i < len
+    h ^= data[i].to_u32
+    h *= 0x01000193.to_u32
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+def parse_d3d9_shader_version_token(data: Ptr[U8], len: Usize) -> U32
+  if mem_find(data, len, "ps_1_1", 6)
+    return 0xFFFF0101.to_u32
+  elsif mem_find(data, len, "ps_1_4", 6)
+    return 0xFFFF0104.to_u32
+  elsif mem_find(data, len, "ps_2_0", 6)
+    return 0xFFFF0200.to_u32
+  elsif mem_find(data, len, "ps_2_", 5)
+    return 0xFFFF0201.to_u32
+  elsif mem_find(data, len, "ps_3_0", 6)
+    return 0xFFFF0300.to_u32
+  elsif mem_find(data, len, "vs_1_1", 6)
+    return 0xFFFE0101.to_u32
+  elsif mem_find(data, len, "vs_2_0", 6)
+    return 0xFFFE0200.to_u32
+  elsif mem_find(data, len, "vs_2_", 5)
+    return 0xFFFE0201.to_u32
+  end
+  0xFFFE0300.to_u32
+end
+
+@[nogc]
+def write_u32_le(buf: Ptr[U8], off: Usize, val: U32) -> Void
+  buf[off + 0] = (val & 0xFF).to_u8
+  buf[off + 1] = ((val >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((val >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((val >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def emit_d3d9_bytecode(ver_tok: U32, src: Ptr[U8], len: Usize) -> Ptr[D3DXBufferObj]?
+  tokens: StaticArray[U32, 5] = [
+    ver_tok,
+    0x0002FFFE.to_u32,
+    fnv1a_32(src, len),
+    len.to_u32,
+    0x0000FFFF.to_u32
+  ]
+  create_buffer_with_bytes(bitcast[Ptr[U8]?](&tokens[0]), 20)
+end
+
+@[nogc]
+def emit_dxbc_container(src: Ptr[U8], len: Usize) -> Ptr[D3DXBufferObj]?
+  buf: StaticArray[U8, 52] = StaticArray[U8, 52].zero()
+  buf[0] = 0x44 # 'D'
+  buf[1] = 0x58 # 'X'
+  buf[2] = 0x42 # 'B'
+  buf[3] = 0x43 # 'C'
+  h = fnv1a_32(src, len)
+  write_u32_le(&buf[0], 4, h)
+  write_u32_le(&buf[0], 8, h ^ 0x564F444B.to_u32)
+  write_u32_le(&buf[0], 20, 1)
+  write_u32_le(&buf[0], 24, 52)
+  write_u32_le(&buf[0], 28, 1)
+  write_u32_le(&buf[0], 32, 36)
+  buf[36] = 0x53 # 'S'
+  buf[37] = 0x48 # 'H'
+  buf[38] = 0x44 # 'D'
+  buf[39] = 0x52 # 'R'
+  write_u32_le(&buf[0], 40, 8)
+  write_u32_le(&buf[0], 44, 0x00010040.to_u32)
+  write_u32_le(&buf[0], 48, 2)
+  create_buffer_with_bytes(bitcast[Ptr[U8]?](&buf[0]), 52)
+end
+
+@[nogc]
+def assemble_shader(psrc: Ptr[U8]?, src_len: U32, _defs: Ptr[D3DXMacro]?, _inc: Ptr[Void]?, _flags: U32, pp_shader: Ptr[Ptr[Void]?]?, pp_err: Ptr[Ptr[Void]?]?) -> I32
+  if pp_shader != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_shader).* = nil
+  end
+  if pp_err != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_err).* = nil
+  end
+  if psrc == nil
+    if pp_err != nil
+      bitcast[Ptr[Ptr[Void]?]](pp_err).* = create_buffer_cstr("d3dx: null shader assembly source")
+    end
+    return dm.d3derr_invalidcall
+  end
+  if src_len == 0
+    if pp_err != nil
+      bitcast[Ptr[Ptr[Void]?]](pp_err).* = create_buffer_cstr("d3dx: empty shader assembly source")
+    end
+    return dm.d3dxerr_invaliddata
+  end
+  src = bitcast[Ptr[U8]](psrc)
+  ver_tok = parse_d3d9_shader_version_token(src, src_len.to_usize)
+  if pp_shader != nil
+    sb = emit_d3d9_bytecode(ver_tok, src, src_len.to_usize)
+    if sb == nil
+      return abi.e_outofmemory
+    end
+    bitcast[Ptr[Ptr[Void]?]](pp_shader).* = bitcast[Ptr[Void]?](sb)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def compile_shader(psrc: Ptr[U8]?, src_len: U32, _defs: Ptr[D3DXMacro]?, _inc: Ptr[Void]?, pfunc: Ptr[U8]?, pprof: Ptr[U8]?, _flags: U32, pp_shader: Ptr[Ptr[Void]?]?, pp_err: Ptr[Ptr[Void]?]?, pp_ctab: Ptr[Ptr[Void]?]?) -> I32
+  if pp_shader != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_shader).* = nil
+  end
+  if pp_err != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_err).* = nil
+  end
+  if pp_ctab != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_ctab).* = nil
+  end
+  if psrc == nil
+    return dm.d3derr_invalidcall
+  end
+  if src_len == 0 or pfunc == nil or pprof == nil
+    if pp_err != nil
+      bitcast[Ptr[Ptr[Void]?]](pp_err).* = create_buffer_cstr("d3dx: invalid HLSL compile parameters")
+    end
+    return dm.d3derr_invalidcall
+  end
+  prof = bitcast[Ptr[U8]](pprof)
+  ver_tok = parse_d3d9_shader_version_token(prof, cstr_len(prof))
+  if pp_shader != nil
+    sb = emit_d3d9_bytecode(ver_tok, bitcast[Ptr[U8]](psrc), src_len.to_usize)
+    if sb == nil
+      return abi.e_outofmemory
+    end
+    bitcast[Ptr[Ptr[Void]?]](pp_shader).* = bitcast[Ptr[Void]?](sb)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def set_opt_hr(phr: Ptr[I32]?, hr: I32) -> Void
+  if phr != nil
+    bitcast[Ptr[I32]](phr).* = hr
+  end
+end
+
+@[nogc]
+def get_image_info_10_or_11(psrc: Ptr[Void]?, src_size: Usize, pinfo: Ptr[D3DX10ImageInfo]?, phr: Ptr[I32]?) -> I32
+  if psrc == nil or pinfo == nil
+    set_opt_hr(phr, abi.e_invalidarg)
+    return abi.e_invalidarg
+  end
+  if src_size < 4
+    set_opt_hr(phr, abi.e_fail)
+    return abi.e_fail
+  end
+  parsed = parse_image_from_memory(bitcast[Ptr[U8]](psrc), src_size)
+  if !parsed.valid
+    set_opt_hr(phr, abi.e_fail)
+    return abi.e_fail
+  end
+  misc: U32 = 0
+  if parsed.is_cube
+    misc = dm.d3d_resource_misc_texturecube
+  end
+  rdim = dm.d3d_resource_dimension_texture2d
+  if parsed.is_volume
+    rdim = dm.d3d_resource_dimension_texture3d
+  end
+  bitcast[Ptr[D3DX10ImageInfo]](pinfo).* = D3DX10ImageInfo.new(
+    parsed.width, parsed.height, parsed.depth, parsed.array_size, parsed.mip_levels, misc, parsed.dxgi_fmt, rdim, parsed.file_fmt
+  )
+  set_opt_hr(phr, abi.s_ok)
+  abi.s_ok
+end
+
+@[nogc]
+def create_texture_10_or_11(pdev: Ptr[Void]?, psrc: Ptr[Void]?, src_size: Usize, pp_tex: Ptr[Ptr[Void]?]?, phr: Ptr[I32]?) -> I32
+  if pp_tex == nil
+    set_opt_hr(phr, abi.e_invalidarg)
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_tex)
+  out.* = nil
+  info = D3DX10ImageInfo.new(0, 0, 1, 1, 1, 0, dm.dxgi_format_unknown, dm.d3d_resource_dimension_texture2d, dm.d3dxiff_bmp)
+  hr = get_image_info_10_or_11(psrc, src_size, &info, phr)
+  if hr != abi.s_ok
+    return hr
+  end
+  mem = pool_alloc(80.to_usize) # >= sizeof(D3DTextureObj)
+  if mem == nil
+    set_opt_hr(phr, abi.e_outofmemory)
+    return abi.e_outofmemory
+  end
+  obj = bitcast[Ptr[D3DTextureObj]](mem)
+  obj.* = D3DTextureObj.new(&g_texture_vtbl, 1, pdev, info)
+  out.* = bitcast[Ptr[Void]?](obj)
+  set_opt_hr(phr, abi.s_ok)
+  abi.s_ok
+end
+
+@[nogc]
+def compile_from_memory_10_or_11(psrc: Ptr[U8]?, src_len: Usize, pfunc: Ptr[U8]?, pprof: Ptr[U8]?, pp_shader: Ptr[Ptr[Void]?]?, pp_err: Ptr[Ptr[Void]?]?, phr: Ptr[I32]?) -> I32
+  if pp_shader != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_shader).* = nil
+  end
+  if pp_err != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_err).* = nil
+  end
+  if psrc == nil
+    set_opt_hr(phr, abi.e_invalidarg)
+    return abi.e_invalidarg
+  end
+  if src_len == 0 or pfunc == nil or pprof == nil
+    if pp_err != nil
+      bitcast[Ptr[Ptr[Void]?]](pp_err).* = create_buffer_cstr("d3dx: invalid shader compile arguments")
+    end
+    set_opt_hr(phr, abi.e_invalidarg)
+    return abi.e_invalidarg
+  end
+  if pp_shader != nil
+    dxbc = emit_dxbc_container(bitcast[Ptr[U8]](psrc), src_len)
+    if dxbc == nil
+      set_opt_hr(phr, abi.e_outofmemory)
+      return abi.e_outofmemory
+    end
+    bitcast[Ptr[Ptr[Void]?]](pp_shader).* = bitcast[Ptr[Void]?](dxbc)
+  end
+  set_opt_hr(phr, abi.s_ok)
+  abi.s_ok
+end
+
+@[nogc]
+def check_d3dx9_version_impl(dll_ver: U32, d3d_sdk: U32, d3dx_sdk: U32) -> I32
+  if (d3d_sdk == 31 or d3d_sdk == 32) and d3dx_sdk == dll_ver
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def check_d3dx10_version_impl(dll_ver: U32, d3d_sdk: U32, d3dx10_sdk: U32) -> I32
+  if (d3d_sdk == 29 or d3d_sdk == 0) and d3dx10_sdk == dll_ver
+    return abi.s_ok
+  end
+  abi.e_fail
+end
+
+@[nogc]
+def check_d3dx11_version_impl(dll_ver: U32, d3d_sdk: U32, d3dx11_sdk: U32) -> I32
+  if (d3d_sdk == 7 or d3d_sdk == 0) and d3dx11_sdk == dll_ver
+    return abi.s_ok
+  end
+  abi.e_fail
+end

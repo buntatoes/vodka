@@ -17,7 +17,26 @@ const cpu_topology = @import("cpu_topology.zig");
 const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
-const linux = std.os.linux;
+
+const O_RDONLY_HOST: c_int = 0;
+const O_WRONLY_HOST: c_int = 1;
+const O_CREAT_HOST: c_int = os_thunks.POSIX_O_CREAT;
+const O_TRUNC_HOST: c_int = os_thunks.POSIX_O_TRUNC;
+const O_EXCL_HOST: c_int = os_thunks.POSIX_O_EXCL;
+const posix_c = struct {
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn unlink(path: [*:0]const u8) c_int;
+    extern "c" fn dup(oldfd: c_int) c_int;
+    extern "c" fn sched_yield() c_int;
+    extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
+    extern "c" fn _exit(status: c_int) noreturn;
+    const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
+    extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+    extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+};
 
 const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
 const ERROR_SUCCESS: u32 = 0;
@@ -72,41 +91,30 @@ fn utf16Len(s: [*:0]const u16) usize {
 }
 
 fn copyFilePosix(src_path: [*:0]const u8, dst_path: [*:0]const u8, fail_if_exists: bool) bool {
-    const src_rc = linux.open(src_path, .{ .ACCMODE = .RDONLY }, 0);
-    const src_signed: isize = @bitCast(src_rc);
-    if (src_signed < 0) {
+    const src_fd = posix_c.open(src_path, O_RDONLY_HOST, @as(c_uint, 0));
+    if (src_fd < 0) {
         os_thunks.thunkSetLastError(ERROR_FILE_NOT_FOUND);
         return false;
     }
-    const src_fd: i32 = @intCast(src_signed);
-    defer _ = linux.close(src_fd);
+    defer _ = posix_c.close(src_fd);
 
-    const flags: linux.O = .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .TRUNC = !fail_if_exists,
-        .EXCL = fail_if_exists,
-    };
-    const dst_rc = linux.open(dst_path, flags, 0o644);
-    const dst_signed: isize = @bitCast(dst_rc);
-    if (dst_signed < 0) {
+    const flags: c_int = O_WRONLY_HOST | O_CREAT_HOST | (if (fail_if_exists) O_EXCL_HOST else O_TRUNC_HOST);
+    const dst_fd = posix_c.open(dst_path, flags, @as(c_uint, 0o644));
+    if (dst_fd < 0) {
         os_thunks.thunkSetLastError(if (fail_if_exists) ERROR_FILE_EXISTS else ERROR_FILE_NOT_FOUND);
         return false;
     }
-    const dst_fd: i32 = @intCast(dst_signed);
-    defer _ = linux.close(dst_fd);
+    defer _ = posix_c.close(dst_fd);
 
     var buf: [16384]u8 = undefined;
     while (true) {
-        const r = linux.read(src_fd, &buf, buf.len);
-        const rs: isize = @bitCast(r);
+        const rs = posix_c.read(src_fd, &buf, buf.len);
         if (rs < 0) return false;
         if (rs == 0) break;
         var off: usize = 0;
         const total: usize = @intCast(rs);
         while (off < total) {
-            const w = linux.write(dst_fd, buf[off..total].ptr, total - off);
-            const ws: isize = @bitCast(w);
+            const ws = posix_c.write(dst_fd, buf[off..total].ptr, total - off);
             if (ws <= 0) return false;
             off += @intCast(ws);
         }
@@ -531,7 +539,7 @@ pub fn thunkMoveFileW(src_w: ?[*:0]const u16, dst_w: ?[*:0]const u16) callconv(w
         return 1;
     }
     if (copyFilePosix(ps.ptr, pd.ptr, false)) {
-        _ = linux.unlink(ps.ptr);
+        _ = posix_c.unlink(ps.ptr);
         return 1;
     }
     return 0;
@@ -588,9 +596,9 @@ pub fn thunkGetProcessHandleCount(_: usize, count_opt: ?*u32) callconv(win64_cc)
 const FileTime = extern struct { low: u32, high: u32 };
 
 pub fn thunkGetProcessTimes(_: usize, creation: ?*FileTime, exit_t: ?*FileTime, kernel_t: ?*FileTime, user_t: ?*FileTime) callconv(win64_cc) i32 {
-    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = linux.clock_gettime(.REALTIME, &ts);
-    const ft: u64 = (@as(u64, @intCast(@max(ts.sec, 0))) + 11644473600) * 10_000_000;
+    var ts: posix_c.Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = posix_c.clock_gettime(0, &ts);
+    const ft: u64 = (@as(u64, @intCast(@max(ts.tv_sec, 0))) + 11644473600) * 10_000_000;
     if (creation) |c| c.* = .{ .low = @truncate(ft), .high = @truncate(ft >> 32) };
     if (exit_t) |e| e.* = .{ .low = 0, .high = 0 };
     if (kernel_t) |k| k.* = .{ .low = 10000, .high = 0 };
@@ -602,21 +610,19 @@ pub fn thunkQueryFullProcessImageNameW(_: usize, _: u32, out_opt: ?[*]u16, size_
     const out = out_opt orelse return 0;
     const sz = size_opt orelse return 0;
     if (sz.* == 0) return 0;
-    var link_buf: [512]u8 = undefined;
-    const rc = linux.readlink("/proc/self/exe", &link_buf, link_buf.len - 1);
-    const rs: isize = @bitCast(rc);
-    if (rs <= 0) {
+    var link_buf: [4096]u8 = undefined;
+    const se = os_thunks.selfExePathZ(&link_buf) orelse {
         const n = writeUtf16Ascii(out, sz.*, "Z:\\app.exe");
         sz.* = @intCast(n);
         return 1;
-    }
-    const len: usize = @intCast(rs);
+    };
+    const len = se.len;
     var win_buf: [520]u8 = undefined;
     win_buf[0] = 'Z';
     win_buf[1] = ':';
     const copy_n = @min(len, win_buf.len - 2);
     for (0..copy_n) |i| {
-        win_buf[2 + i] = if (link_buf[i] == '/') '\\' else link_buf[i];
+        win_buf[2 + i] = if (se[i] == '/') '\\' else se[i];
     }
     const total = 2 + copy_n;
     if (sz.* <= total) {
@@ -633,10 +639,9 @@ pub fn thunkReOpenFile(orig: usize, _: u32, _: u32, _: u32) callconv(win64_cc) u
         os_thunks.thunkSetLastError(ERROR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     };
-    const dup_rc = linux.dup(fd);
-    const ds: isize = @bitCast(dup_rc);
+    const ds = posix_c.dup(fd);
     if (ds < 0) return INVALID_HANDLE_VALUE;
-    return os_thunks.wrapPosixFd(@intCast(ds));
+    return os_thunks.wrapPosixFd(ds);
 }
 
 pub fn thunkGetDllDirectoryW(buf_len: u32, buf_opt: ?[*]u16) callconv(win64_cc) u32 {
@@ -695,7 +700,7 @@ pub fn thunkSetConsoleWindowInfo(_: usize, _: i32, _: ?*const anyopaque) callcon
 pub fn thunkWriteConsoleA(handle: usize, buf_opt: ?[*]const u8, len: u32, written_opt: ?*u32, _: ?*anyopaque) callconv(win64_cc) i32 {
     const buf = buf_opt orelse return 0;
     const fd: i32 = os_thunks.unwrapPosixFd(handle) orelse 1;
-    if (len > 0) _ = linux.write(fd, buf, len);
+    if (len > 0) _ = posix_c.write(fd, buf, len);
     if (written_opt) |w| w.* = len;
     return 1;
 }
@@ -883,22 +888,21 @@ const WinStat64i32 = extern struct {
 pub fn thunkFstat64i32(fd: c_int, st_opt: ?*WinStat64i32) callconv(win64_cc) c_int {
     const st = st_opt orelse return -1;
     if (fd < 0) return -1;
-    var lst = std.mem.zeroes(linux.Statx);
-    const rc = linux.statx(fd, "", 0x1000, .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .GID = true, .ATIME = true, .MTIME = true, .CTIME = true, .INO = true, .SIZE = true }, &lst);
-    if (@as(isize, @bitCast(rc)) < 0) return -1;
+    var lst = std.mem.zeroes(os_thunks.PosixStatx);
+    if (os_thunks.posixStatx(fd, "", 0x1000, 0x07ff, &lst) != 0) return -1;
     st.* = .{
         .st_dev = 0,
-        .st_ino = @truncate(lst.ino),
-        .st_mode = lst.mode,
-        .st_nlink = @truncate(@as(isize, @intCast(lst.nlink))),
-        .st_uid = @truncate(@as(isize, @intCast(lst.uid))),
-        .st_gid = @truncate(@as(isize, @intCast(lst.gid))),
+        .st_ino = @truncate(lst.stx_ino),
+        .st_mode = lst.stx_mode,
+        .st_nlink = @truncate(@as(isize, @intCast(lst.stx_nlink))),
+        .st_uid = @truncate(@as(isize, @intCast(lst.stx_uid))),
+        .st_gid = @truncate(@as(isize, @intCast(lst.stx_gid))),
         ._pad0 = 0,
         .st_rdev = 0,
-        .st_size = @truncate(@as(i64, @intCast(lst.size))),
-        .st_atime = lst.atime.sec,
-        .st_mtime = lst.mtime.sec,
-        .st_ctime = lst.ctime.sec,
+        .st_size = @truncate(@as(i64, @intCast(lst.stx_size))),
+        .st_atime = lst.stx_atime.tv_sec,
+        .st_mtime = lst.stx_mtime.tv_sec,
+        .st_ctime = lst.stx_ctime.tv_sec,
     };
     return 0;
 }
@@ -974,19 +978,19 @@ pub fn thunkWfsopen(filename: ?[*:0]const u16, mode: ?[*:0]const u16, _: c_int) 
 }
 pub fn thunkRegisterThreadLocalExeAtexitCallback(_: usize) callconv(win64_cc) void {}
 pub fn thunkWassert(_: ?[*:0]const u16, _: ?[*:0]const u16, _: u32) callconv(win64_cc) void {
-    linux.exit_group(3);
+    posix_c._exit(3);
 }
 pub fn thunkAssert(expr: ?[*:0]const u8, file: ?[*:0]const u8, line: u32) callconv(win64_cc) void {
     _ = expr;
     _ = file;
     _ = line;
-    linux.exit_group(3);
+    posix_c._exit(3);
 }
 pub fn thunkInvokeWatson(_: ?[*:0]const u16, _: ?[*:0]const u16, _: ?[*:0]const u16, _: u32, _: usize) callconv(win64_cc) void {
-    linux.exit_group(3);
+    posix_c._exit(3);
 }
 pub fn thunkTerminate() callconv(win64_cc) void {
-    linux.exit_group(3);
+    posix_c._exit(3);
 }
 
 // ============================================================================
@@ -1359,21 +1363,12 @@ const MsvcpCndImp = extern struct {
     _pad: [3]u32 = .{ 0, 0, 0 },
 };
 
-fn msvcpFutexWait(addr: *const u32, expected: u32, timeout: ?*const linux.timespec) usize {
-    return linux.futex_4arg(
-        addr,
-        .{ .cmd = .WAIT, .private = true },
-        expected,
-        timeout,
-    );
+fn msvcpFutexWait(addr: *const u32, expected: u32, timeout_ns: ?u64) i32 {
+    return os_thunks.futexWaitNsRaw(addr, expected, timeout_ns);
 }
 
 fn msvcpFutexWake(addr: *const u32, count: u32) void {
-    _ = linux.futex_3arg(
-        addr,
-        .{ .cmd = .WAKE, .private = true },
-        count,
-    );
+    os_thunks.futexWakeRaw(addr, count);
 }
 
 pub fn thunkMtxInitInSitu(raw: ?*anyopaque, mtype: c_int) callconv(win64_cc) void {
@@ -1456,23 +1451,18 @@ pub fn thunkMtxTimedlock(raw: ?*anyopaque, xt: ?*const MsvcpXtime) callconv(win6
     const owner_ptr: *std.atomic.Value(u32) = @ptrCast(&m.owner_tid);
     const lock_ptr: *std.atomic.Value(u32) = @ptrCast(&m.lock_state);
     while (true) {
-        var now: linux.timespec = undefined;
-        _ = linux.clock_gettime(.REALTIME, &now);
-        const now_ns: i128 = @as(i128, now.sec) * 1_000_000_000 + now.nsec;
+        var now: posix_c.Timespec = undefined;
+        _ = posix_c.clock_gettime(0, &now);
+        const now_ns: i128 = @as(i128, now.tv_sec) * 1_000_000_000 + now.tv_nsec;
         const tgt_ns: i128 = @as(i128, target.sec) * 1_000_000_000 + target.nsec;
         if (tgt_ns <= now_ns) return THRD_TIMEDOUT;
         const diff_ns: u64 = @intCast(@min(tgt_ns - now_ns, std.math.maxInt(i64)));
-        const ts = linux.timespec{
-            .sec = @intCast(diff_ns / 1_000_000_000),
-            .nsec = @intCast(diff_ns % 1_000_000_000),
-        };
         if (lock_ptr.swap(2, .acquire) == 0) {
             owner_ptr.store(tid, .release);
             m.count = 1;
             return THRD_SUCCESS;
         }
-        const rc = msvcpFutexWait(&m.lock_state, 2, &ts);
-        if (linux.errno(rc) == .TIMEDOUT) return THRD_TIMEDOUT;
+        if (msvcpFutexWait(&m.lock_state, 2, diff_ns) == os_thunks.POSIX_ETIMEDOUT) return THRD_TIMEDOUT;
     }
 }
 
@@ -1560,22 +1550,18 @@ pub fn thunkCndWait(cnd_raw: ?*anyopaque, mtx_raw: ?*anyopaque) callconv(win64_c
 pub fn thunkCndTimedwait(cnd_raw: ?*anyopaque, mtx_raw: ?*anyopaque, xt: ?*const MsvcpXtime) callconv(win64_cc) c_int {
     const c: *MsvcpCndImp = @ptrCast(@alignCast(cnd_raw orelse return THRD_ERROR));
     const target = xt orelse return thunkCndWait(cnd_raw, mtx_raw);
-    var now: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &now);
-    const now_ns: i128 = @as(i128, now.sec) * 1_000_000_000 + now.nsec;
+    var now: posix_c.Timespec = undefined;
+    _ = posix_c.clock_gettime(0, &now);
+    const now_ns: i128 = @as(i128, now.tv_sec) * 1_000_000_000 + now.tv_nsec;
     const tgt_ns: i128 = @as(i128, target.sec) * 1_000_000_000 + target.nsec;
     if (tgt_ns <= now_ns) return THRD_TIMEDOUT;
     const diff_ns: u64 = @intCast(@min(tgt_ns - now_ns, std.math.maxInt(i64)));
-    const ts = linux.timespec{
-        .sec = @intCast(diff_ns / 1_000_000_000),
-        .nsec = @intCast(diff_ns % 1_000_000_000),
-    };
     const seq_ptr: *std.atomic.Value(u32) = @ptrCast(&c.seq);
     const snap = seq_ptr.load(.acquire);
     _ = thunkMtxUnlock(mtx_raw);
-    const rc = msvcpFutexWait(&c.seq, snap, &ts);
+    const rc = msvcpFutexWait(&c.seq, snap, diff_ns);
     _ = thunkMtxLock(mtx_raw);
-    return if (linux.errno(rc) == .TIMEDOUT) THRD_TIMEDOUT else THRD_SUCCESS;
+    return if (rc == os_thunks.POSIX_ETIMEDOUT) THRD_TIMEDOUT else THRD_SUCCESS;
 }
 
 pub fn thunkCndRegisterAtThreadExit(_: ?*anyopaque, _: ?*anyopaque, _: ?*c_int) callconv(win64_cc) void {}
@@ -1592,33 +1578,33 @@ pub fn thunkThrdHardwareConcurrency() callconv(win64_cc) u32 {
 
 pub fn thunkThrdSleep(xt: ?*const MsvcpXtime) callconv(win64_cc) void {
     const target = xt orelse return;
-    var now: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &now);
-    const now_ns: i128 = @as(i128, now.sec) * 1_000_000_000 + now.nsec;
+    var now: posix_c.Timespec = undefined;
+    _ = posix_c.clock_gettime(0, &now);
+    const now_ns: i128 = @as(i128, now.tv_sec) * 1_000_000_000 + now.tv_nsec;
     const tgt_ns: i128 = @as(i128, target.sec) * 1_000_000_000 + target.nsec;
     if (tgt_ns <= now_ns) return;
     const diff_ns: u64 = @intCast(@min(tgt_ns - now_ns, std.math.maxInt(i64)));
-    const req = linux.timespec{
-        .sec = @intCast(diff_ns / 1_000_000_000),
-        .nsec = @intCast(diff_ns % 1_000_000_000),
+    const req = posix_c.Timespec{
+        .tv_sec = @intCast(diff_ns / 1_000_000_000),
+        .tv_nsec = @intCast(diff_ns % 1_000_000_000),
     };
-    _ = linux.nanosleep(&req, null);
+    _ = posix_c.nanosleep(&req, null);
 }
 
 pub fn thunkThrdYield() callconv(win64_cc) void {
-    _ = linux.sched_yield();
+    _ = posix_c.sched_yield();
 }
 
 pub fn thunkXtimeGetTicks() callconv(win64_cc) i64 {
-    var now: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &now);
-    return @as(i64, now.sec) * 10_000_000 + @divTrunc(@as(i64, now.nsec), 100);
+    var now: posix_c.Timespec = undefined;
+    _ = posix_c.clock_gettime(0, &now);
+    return @as(i64, now.tv_sec) * 10_000_000 + @divTrunc(@as(i64, now.tv_nsec), 100);
 }
 
 pub fn thunkQueryPerfCounter() callconv(win64_cc) i64 {
-    var now: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &now);
-    return @as(i64, now.sec) * 1_000_000_000 + @as(i64, now.nsec);
+    var now: posix_c.Timespec = undefined;
+    _ = posix_c.clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &now);
+    return @as(i64, now.tv_sec) * 1_000_000_000 + @as(i64, now.tv_nsec);
 }
 
 pub fn thunkQueryPerfFrequency() callconv(win64_cc) i64 {
@@ -1669,15 +1655,14 @@ pub fn thunkAvRevertMmThreadCharacteristics(_: usize) callconv(win64_cc) i32 {
 pub fn thunkSystemFunction036(buf_opt: ?[*]u8, len: u32) callconv(win64_cc) u8 {
     const buf = buf_opt orelse return 0;
     if (len > 0) {
-        if (builtin.os.tag == .linux) {
-            var filled: usize = 0;
-            while (filled < len) {
-                const rc = linux.getrandom(buf + filled, len - filled, 0);
-                if (@as(isize, @bitCast(rc)) <= 0) break;
-                filled += rc;
-            }
-        } else {
-            @memset(buf[0..len], 0x5A);
+        var filled: usize = 0;
+        while (filled < len) {
+            const rc = posix_c.getrandom(buf + filled, len - filled, 0);
+            if (rc <= 0) break;
+            filled += @intCast(rc);
+        }
+        if (filled < len) {
+            @memset(buf[filled..len], 0x5A);
         }
     }
     return 1;
@@ -2062,10 +2047,10 @@ fn msvcpWinerrorMap(err: c_int) callconv(win64_cc) c_int {
     return err;
 }
 fn msvcpAbort() callconv(win64_cc) void {
-    linux.exit_group(3);
+    posix_c._exit(3);
 }
 fn msvcpAbortArg(_: usize) callconv(win64_cc) void {
-    linux.exit_group(3);
+    posix_c._exit(3);
 }
 fn msvcpFiopenW(filename: ?[*:0]const u16, mode: c_int, _: c_int) callconv(win64_cc) ?*anyopaque {
     const f = filename orelse return null;

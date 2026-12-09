@@ -1,0 +1,564 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Transport Driver Interface kernel driver (tdi.sys).
+# Implements TDI PnP/device/address registration, NetBIOS address builders,
+# MDL chain byte-copy helpers, default transport handlers, and CTE primitives.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const tdi_address_type_netbios: U16 = 17
+
+@[repr(C)]
+struct TaNetbiosAddress
+  ta_address_count: I32
+  address_length: U16
+  address_type: U16
+  netbios_name_type: U16
+  netbios_name: StaticArray[U8, 16]
+end
+
+@[repr(C)]
+struct CteEvent
+  ce_scheduled: U32
+  ce_handler: Ptr[Void]?
+  ce_arg: Ptr[Void]?
+end
+
+@[repr(C)]
+struct CteTimer
+  t_running: U32
+  t_due_ms: U32
+  t_handler: Ptr[Void]?
+  t_arg: Ptr[Void]?
+end
+
+@[repr(C)]
+struct CteBlockStruc
+  cbs_status: U32
+  cbs_signaled: U32
+end
+
+const max_regs: Usize = 16
+g_lock: U32 = 0
+g_pnp_handlers: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_dev_objs: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_net_addrs: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+
+@[nogc]
+def alloc_slot(table: Ptr[Bool], base: Usize, out_handle: Ptr[Ptr[Void]?]?) -> I32
+  if out_handle == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_regs
+    if !table[idx]
+      table[idx] = true
+      out.* = bitcast[Ptr[Void]?](base + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[nogc]
+def free_slot(table: Ptr[Bool], base: Usize, handle: Ptr[Void]?) -> I32
+  if handle == nil
+    return drv.status_invalid_handle
+  end
+  raw = bitcast[Usize](handle)
+  if raw < base
+    return drv.status_invalid_handle
+  end
+  idx = raw - base
+  abi.spin_lock(&g_lock)
+  if idx >= max_regs or !table[idx]
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  table[idx] = false
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[nogc]
+def mdl_bytes_ptr(mdl: Ptr[drv.DrvMdl], out_len: Ptr[Usize]) -> Ptr[U8]?
+  va = mdl.mapped_system_va
+  if va == nil
+    va = mdl.start_va
+  end
+  if va == nil
+    out_len.* = 0
+    return nil
+  end
+  out_len.* = mdl.byte_count.to_usize
+  bitcast[Ptr[U8]?](st.ptr_add(bitcast[Ptr[U8]](va), mdl.byte_offset.to_usize))
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("TdiInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_initialize() -> Void
+end
+
+@[export("TdiRegisterPnPHandlers")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_register_pnp_handlers(_handlers: Ptr[Void]?, _len: U32, binding_handle: Ptr[Ptr[Void]?]?) -> I32
+  alloc_slot(&g_pnp_handlers[0], 0x54440001, binding_handle)
+end
+
+@[export("TdiDeregisterPnPHandlers")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_deregister_pnp_handlers(binding_handle: Ptr[Void]?) -> I32
+  free_slot(&g_pnp_handlers[0], 0x54440001, binding_handle)
+end
+
+@[export("TdiRegisterDeviceObject")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_register_device_object(_dev_name: Ptr[drv.DrvUnicodeString]?, registration_handle: Ptr[Ptr[Void]?]?) -> I32
+  alloc_slot(&g_dev_objs[0], 0x54450001, registration_handle)
+end
+
+@[export("TdiDeregisterDeviceObject")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_deregister_device_object(registration_handle: Ptr[Void]?) -> I32
+  free_slot(&g_dev_objs[0], 0x54450001, registration_handle)
+end
+
+@[export("TdiRegisterNetAddress")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_register_net_address(_addr: Ptr[Void]?, _dev: Ptr[drv.DrvUnicodeString]?, _ctx: Ptr[Void]?, registration_handle: Ptr[Ptr[Void]?]?) -> I32
+  alloc_slot(&g_net_addrs[0], 0x54460001, registration_handle)
+end
+
+@[export("TdiDeregisterNetAddress")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_deregister_net_address(registration_handle: Ptr[Void]?) -> I32
+  free_slot(&g_net_addrs[0], 0x54460001, registration_handle)
+end
+
+@[export("TdiMapUserRequest")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_map_user_request(_dev: Ptr[drv.DrvDeviceObject]?, irp: Ptr[drv.DrvIrp]?, _sp: Ptr[Void]?) -> I32
+  if irp == nil
+    return drv.status_invalid_parameter
+  end
+  drv.status_not_implemented
+end
+
+@[export("TdiBuildNetbiosAddress")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_build_netbios_address(netbios_name: Ptr[U8]?, is_group_name: U8, netbios_addr: Ptr[TaNetbiosAddress]?) -> Void
+  if netbios_addr == nil
+    return
+  end
+  out = bitcast[Ptr[TaNetbiosAddress]](netbios_addr)
+  out.* = TaNetbiosAddress.zero()
+  out.ta_address_count = 1
+  out.address_length = 18
+  out.address_type = tdi_address_type_netbios
+  if is_group_name != 0
+    out.netbios_name_type = 1
+  end
+  i: Usize = 0
+  while i < 16
+    out.netbios_name[i] = 32 # ' '
+    i += 1
+  end
+  if netbios_name != nil
+    nm = bitcast[Ptr[U8]](netbios_name)
+    i = 0
+    while i < 16
+      if nm[i] == 0
+        break
+      end
+      out.netbios_name[i] = nm[i]
+      i += 1
+    end
+  end
+end
+
+@[export("TdiBuildNetbiosAddressEa")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_build_netbios_address_ea(buffer: Ptr[U8]?, is_group_name: U8, netbios_name: Ptr[U8]?) -> I32
+  if buffer == nil
+    return drv.status_invalid_parameter
+  end
+  dst = bitcast[Ptr[U8]](buffer)
+  ea_name = "TransportAddress"
+  st.write_u32_le(dst, 0)
+  dst[4] = 0
+  dst[5] = ea_name.len.to_u8
+  st.write_u16_le(st.ptr_add(dst, 6), sizeof[TaNetbiosAddress]().to_u16)
+  st.mem_copy(st.ptr_add(dst, 8), ea_name.cstr, ea_name.len)
+  dst[8 + ea_name.len] = 0
+  ta = TaNetbiosAddress.zero()
+  tdi_build_netbios_address(netbios_name, is_group_name, &ta)
+  val_off = 8 + ea_name.len + 1
+  st.mem_copy(st.ptr_add(dst, val_off), bitcast[Ptr[U8]](&ta), sizeof[TaNetbiosAddress]())
+  drv.status_success
+end
+
+@[export("TdiCopyBufferToMdl")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_copy_buffer_to_mdl(
+  source_buffer: Ptr[U8]?,
+  source_offset: U32,
+  source_bytes_to_copy: U32,
+  destination_mdl_chain: Ptr[drv.DrvMdl]?,
+  destination_offset: U32,
+  bytes_copied: Ptr[U32]?
+) -> I32
+  if source_buffer == nil
+    return drv.status_invalid_parameter
+  end
+  src = bitcast[Ptr[U8]](source_buffer)
+  mdl = destination_mdl_chain
+  dst_skip = destination_offset.to_usize
+  src_pos = source_offset.to_usize
+  remaining = source_bytes_to_copy.to_usize
+  copied: Usize = 0
+
+  while mdl != nil
+    if remaining == 0
+      break
+    end
+    m = bitcast[Ptr[drv.DrvMdl]](mdl)
+    buf_len: Usize = 0
+    bp = mdl_bytes_ptr(m, &buf_len)
+    if bp == nil
+      return drv.status_invalid_parameter
+    end
+    buf = bitcast[Ptr[U8]](bp)
+    if dst_skip >= buf_len
+      dst_skip -= buf_len
+    else
+      avail = buf_len - dst_skip
+      n = st.min_usize(avail, remaining)
+      st.mem_copy(st.ptr_add(buf, dst_skip), st.ptr_add(src, src_pos), n)
+      src_pos += n
+      remaining -= n
+      copied += n
+      dst_skip = 0
+    end
+    mdl = m.next_mdl
+  end
+
+  if bytes_copied != nil
+    bitcast[Ptr[U32]](bytes_copied).* = copied.to_u32
+  end
+  if remaining == 0
+    return drv.status_success
+  end
+  drv.status_buffer_overflow
+end
+
+@[export("TdiCopyMdlToBuffer")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_copy_mdl_to_buffer(
+  source_mdl_chain: Ptr[drv.DrvMdl]?,
+  source_offset: U32,
+  destination_buffer: Ptr[U8]?,
+  destination_offset: U32,
+  destination_buffer_size: U32,
+  bytes_copied: Ptr[U32]?
+) -> I32
+  if destination_buffer == nil
+    return drv.status_invalid_parameter
+  end
+  dst = bitcast[Ptr[U8]](destination_buffer)
+  mdl = source_mdl_chain
+  src_skip = source_offset.to_usize
+  dst_pos = destination_offset.to_usize
+  if dst_pos > destination_buffer_size.to_usize
+    return drv.status_invalid_parameter
+  end
+  remaining = destination_buffer_size.to_usize - dst_pos
+  copied: Usize = 0
+
+  while mdl != nil
+    if remaining == 0
+      break
+    end
+    m = bitcast[Ptr[drv.DrvMdl]](mdl)
+    buf_len: Usize = 0
+    bp = mdl_bytes_ptr(m, &buf_len)
+    if bp == nil
+      return drv.status_invalid_parameter
+    end
+    buf = bitcast[Ptr[U8]](bp)
+    if src_skip >= buf_len
+      src_skip -= buf_len
+    else
+      avail = buf_len - src_skip
+      n = st.min_usize(avail, remaining)
+      st.mem_copy(st.ptr_add(dst, dst_pos), st.ptr_add(buf, src_skip), n)
+      dst_pos += n
+      remaining -= n
+      copied += n
+      src_skip = 0
+    end
+    mdl = m.next_mdl
+  end
+
+  if bytes_copied != nil
+    bitcast[Ptr[U32]](bytes_copied).* = copied.to_u32
+  end
+  drv.status_success
+end
+
+@[export("TdiCopyMdlChainToMdlChain")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_copy_mdl_chain_to_mdl_chain(
+  source_mdl_chain: Ptr[drv.DrvMdl]?,
+  source_offset: U32,
+  destination_mdl_chain: Ptr[drv.DrvMdl]?,
+  destination_offset: U32,
+  bytes_copied: Ptr[U32]?
+) -> I32
+  src_mdl = source_mdl_chain
+  dst_mdl = destination_mdl_chain
+  s_off = source_offset.to_usize
+  d_off = destination_offset.to_usize
+  total: Usize = 0
+
+  while src_mdl != nil and dst_mdl != nil
+    sm = bitcast[Ptr[drv.DrvMdl]](src_mdl)
+    dm = bitcast[Ptr[drv.DrvMdl]](dst_mdl)
+    s_len: Usize = 0
+    d_len: Usize = 0
+    sp = mdl_bytes_ptr(sm, &s_len)
+    dp = mdl_bytes_ptr(dm, &d_len)
+    if sp == nil or dp == nil
+      return drv.status_invalid_parameter
+    end
+    if s_off >= s_len
+      s_off -= s_len
+      src_mdl = sm.next_mdl
+      next
+    end
+    if d_off >= d_len
+      d_off -= d_len
+      dst_mdl = dm.next_mdl
+      next
+    end
+    n = st.min_usize(s_len - s_off, d_len - d_off)
+    st.mem_copy(st.ptr_add(bitcast[Ptr[U8]](dp), d_off), st.ptr_add(bitcast[Ptr[U8]](sp), s_off), n)
+    s_off += n
+    d_off += n
+    total += n
+  end
+
+  if bytes_copied != nil
+    bitcast[Ptr[U32]](bytes_copied).* = total.to_u32
+  end
+  drv.status_success
+end
+
+@[export("TdiDefaultConnectHandler")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_default_connect_handler(
+  _ctx: Ptr[Void]?,
+  _rlen: I32,
+  _raddr: Ptr[Void]?,
+  _ulen: I32,
+  _udata: Ptr[Void]?,
+  _olen: I32,
+  _odata: Ptr[Void]?,
+  _conn_ctx: Ptr[Ptr[Void]?]?,
+  _irp: Ptr[Ptr[drv.DrvIrp]?]?
+) -> I32
+  drv.status_insufficient_resources
+end
+
+@[export("TdiDefaultDisconnectHandler")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_default_disconnect_handler(
+  _ctx: Ptr[Void]?,
+  _cctx: Ptr[Void]?,
+  _dlen: I32,
+  _ddata: Ptr[Void]?,
+  _dinfolen: I32,
+  _dinfo: Ptr[Void]?,
+  _flags: U32
+) -> I32
+  drv.status_success
+end
+
+@[export("TdiDefaultErrorHandler")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_default_error_handler(_ctx: Ptr[Void]?, _status: I32) -> I32
+  drv.status_success
+end
+
+@[export("TdiDefaultReceiveHandler")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_default_receive_handler(
+  _ctx: Ptr[Void]?,
+  _cctx: Ptr[Void]?,
+  _flags: U32,
+  _ind: Usize,
+  _avail: Usize,
+  bytes_taken: Ptr[Usize]?,
+  _tsdu: Ptr[Void]?,
+  io_req_pkt: Ptr[Ptr[drv.DrvIrp]?]?
+) -> I32
+  if bytes_taken != nil
+    bitcast[Ptr[Usize]](bytes_taken).* = 0
+  end
+  if io_req_pkt != nil
+    bitcast[Ptr[Ptr[drv.DrvIrp]?]](io_req_pkt).* = nil
+  end
+  drv.status_data_error
+end
+
+@[export("TdiDefaultRcvDatagramHandler")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_default_rcv_datagram_handler(
+  _ctx: Ptr[Void]?,
+  _alen: I32,
+  _saddr: Ptr[Void]?,
+  _olen: I32,
+  _opt: Ptr[Void]?,
+  _flags: U32,
+  _ind: Usize,
+  _avail: Usize,
+  bytes_taken: Ptr[Usize]?,
+  _tsdu: Ptr[Void]?,
+  io_req_pkt: Ptr[Ptr[drv.DrvIrp]?]?
+) -> I32
+  if bytes_taken != nil
+    bitcast[Ptr[Usize]](bytes_taken).* = 0
+  end
+  if io_req_pkt != nil
+    bitcast[Ptr[Ptr[drv.DrvIrp]?]](io_req_pkt).* = nil
+  end
+  drv.status_data_error
+end
+
+@[export("TdiDefaultChainedReceiveHandler")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_default_chained_receive_handler(
+  _ctx: Ptr[Void]?,
+  _cctx: Ptr[Void]?,
+  _flags: U32,
+  _len: U32,
+  _off: U32,
+  _tsdu: Ptr[drv.DrvMdl]?,
+  _tsdu_desc: Ptr[Void]?
+) -> I32
+  drv.status_data_error
+end
+
+@[export("TdiOpenNetbiosAddress")]
+@[callconv("winapi")]
+@[nogc]
+def tdi_open_netbios_address(file_handle: Ptr[Ptr[Void]?]?, _buf: Ptr[U8]?, _name: Ptr[Void]?, _ea: Ptr[Void]?) -> I32
+  if file_handle != nil
+    bitcast[Ptr[Ptr[Void]?]](file_handle).* = bitcast[Ptr[Void]?](0x544E0001.to_usize)
+  end
+  drv.status_success
+end
+
+@[export("CTEInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def cte_initialize() -> I32
+  1
+end
+
+@[export("CTEInitEvent")]
+@[callconv("winapi")]
+@[nogc]
+def cte_init_event(event: Ptr[CteEvent]?, handler: Ptr[Void]?) -> Void
+  if event != nil
+    e = bitcast[Ptr[CteEvent]](event)
+    e.ce_scheduled = 0
+    e.ce_handler = handler
+    e.ce_arg = nil
+  end
+end
+
+@[export("CTEInitTimer")]
+@[callconv("winapi")]
+@[nogc]
+def cte_init_timer(timer: Ptr[CteTimer]?) -> Void
+  if timer != nil
+    bitcast[Ptr[CteTimer]](timer).* = CteTimer.zero()
+  end
+end
+
+@[export("CTEStartTimer")]
+@[callconv("winapi")]
+@[nogc]
+def cte_start_timer(timer: Ptr[CteTimer]?, due_time_ms: U32, handler: Ptr[Void]?, context: Ptr[Void]?) -> Ptr[Void]?
+  if timer == nil
+    return nil
+  end
+  t = bitcast[Ptr[CteTimer]](timer)
+  t.t_running = 1
+  t.t_due_ms = due_time_ms
+  t.t_handler = handler
+  t.t_arg = context
+  bitcast[Ptr[Void]?](t)
+end
+
+@[export("CTEBlock")]
+@[callconv("winapi")]
+@[nogc]
+def cte_block(block_struct: Ptr[CteBlockStruc]?) -> U32
+  if block_struct == nil
+    return bitcast[U32](drv.status_invalid_parameter)
+  end
+  bitcast[Ptr[CteBlockStruc]](block_struct).cbs_status
+end
+
+@[export("CTESignal")]
+@[callconv("winapi")]
+@[nogc]
+def cte_signal(block_struct: Ptr[CteBlockStruc]?, status: U32) -> Void
+  if block_struct != nil
+    b = bitcast[Ptr[CteBlockStruc]](block_struct)
+    b.cbs_status = status
+    b.cbs_signaled = 1
+  end
+end

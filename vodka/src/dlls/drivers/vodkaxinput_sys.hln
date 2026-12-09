@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka XInput HID Gamepad Filter Driver (vodkaxinput.sys).
+# Manages 4 XInput controller slots (state, rumble vibration, capabilities)
+# and translates XInput gamepad structures into standard 16-byte HID reports.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const error_device_not_connected: U32 = 1167
+
+@[repr(C)]
+struct XinputGamepad
+  buttons: U16
+  left_trigger: U8
+  right_trigger: U8
+  thumb_lx: I16
+  thumb_ly: I16
+  thumb_rx: I16
+  thumb_ry: I16
+end
+
+@[repr(C)]
+struct XinputState
+  packet_number: U32
+  gamepad: XinputGamepad
+end
+
+@[repr(C)]
+struct XinputVibration
+  left_motor_speed: U16
+  right_motor_speed: U16
+end
+
+@[repr(C)]
+struct XinputCapabilities
+  dev_type: U8
+  sub_type: U8
+  flags: U16
+  gamepad: XinputGamepad
+  vibration: XinputVibration
+end
+
+struct ControllerSlot
+  connected: Bool
+  state: XinputState
+  vibration: XinputVibration
+end
+
+g_lock: U32 = 0
+g_inited: Bool = false
+g_slots: StaticArray[ControllerSlot, 4] = StaticArray[ControllerSlot, 4].zero()
+
+@[nogc]
+def ensure_slots_locked() -> Void
+  if g_inited
+    return
+  end
+  g_inited = true
+  g_slots[0].connected = true
+  g_slots[0].state.packet_number = 1
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaXInputGetState")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_xinput_get_state(user_index: U32, state_out: Ptr[XinputState]?) -> U32
+  if state_out == nil
+    return abi.error_invalid_parameter
+  end
+  if user_index >= 4
+    return error_device_not_connected
+  end
+  abi.spin_lock(&g_lock)
+  ensure_slots_locked()
+  if !g_slots[user_index.to_usize].connected
+    abi.spin_unlock(&g_lock)
+    return error_device_not_connected
+  end
+  bitcast[Ptr[XinputState]](state_out).* = g_slots[user_index.to_usize].state
+  abi.spin_unlock(&g_lock)
+  abi.error_success
+end
+
+@[export("VodkaXInputSetVibration")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_xinput_set_vibration(user_index: U32, vibration: Ptr[XinputVibration]?) -> U32
+  if vibration == nil
+    return abi.error_invalid_parameter
+  end
+  if user_index >= 4
+    return error_device_not_connected
+  end
+  abi.spin_lock(&g_lock)
+  ensure_slots_locked()
+  idx = user_index.to_usize
+  if !g_slots[idx].connected
+    abi.spin_unlock(&g_lock)
+    return error_device_not_connected
+  end
+  g_slots[idx].vibration = bitcast[Ptr[XinputVibration]](vibration).*
+  g_slots[idx].state.packet_number += 1
+  abi.spin_unlock(&g_lock)
+  abi.error_success
+end
+
+@[export("VodkaXInputGetCapabilities")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_xinput_get_capabilities(user_index: U32, _flags: U32, caps_out: Ptr[XinputCapabilities]?) -> U32
+  if caps_out == nil
+    return abi.error_invalid_parameter
+  end
+  if user_index >= 4
+    return error_device_not_connected
+  end
+  abi.spin_lock(&g_lock)
+  ensure_slots_locked()
+  connected = g_slots[user_index.to_usize].connected
+  abi.spin_unlock(&g_lock)
+  if !connected
+    return error_device_not_connected
+  end
+  out = bitcast[Ptr[XinputCapabilities]](caps_out)
+  out.* = XinputCapabilities.zero()
+  out.dev_type = 0x01
+  out.sub_type = 0x01
+  out.flags = 0x0004
+  out.gamepad.buttons = 0xF3FF
+  out.gamepad.left_trigger = 0xFF
+  out.gamepad.right_trigger = 0xFF
+  out.gamepad.thumb_lx = -64
+  out.gamepad.thumb_ly = -64
+  out.gamepad.thumb_rx = -64
+  out.gamepad.thumb_ry = -64
+  out.vibration.left_motor_speed = 0xFFFF
+  out.vibration.right_motor_speed = 0xFFFF
+  abi.error_success
+end
+
+@[export("VodkaXInputEncodeHidReport")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_xinput_encode_hid_report(gamepad: Ptr[XinputGamepad]?, out_report: Ptr[U8]?, out_len: U32) -> I32
+  if gamepad == nil or out_report == nil
+    return drv.status_invalid_parameter
+  end
+  if out_len < 16
+    return drv.status_buffer_too_small
+  end
+  gp = bitcast[Ptr[XinputGamepad]](gamepad)
+  dst = bitcast[Ptr[U8]](out_report)
+
+  st.mem_zero(dst, 16)
+  dst[0] = 0x01
+
+  lx_u = (gp.thumb_lx.to_i32 + 32768).to_u16
+  ly_u = (32767 - gp.thumb_ly.to_i32).to_u16
+  rx_u = (gp.thumb_rx.to_i32 + 32768).to_u16
+  ry_u = (32767 - gp.thumb_ry.to_i32).to_u16
+
+  st.write_u16_le(st.ptr_add(dst, 1), lx_u)
+  st.write_u16_le(st.ptr_add(dst, 3), ly_u)
+  st.write_u16_le(st.ptr_add(dst, 5), rx_u)
+  st.write_u16_le(st.ptr_add(dst, 7), ry_u)
+
+  z_signed = 32768 + (gp.left_trigger.to_i32 - gp.right_trigger.to_i32) * 128
+  if z_signed < 0
+    z_signed = 0
+  elsif z_signed > 65535
+    z_signed = 65535
+  end
+  st.write_u16_le(st.ptr_add(dst, 9), z_signed.to_u16)
+
+  b0: U8 = 0
+  if (gp.buttons & 0x1000) != 0
+    b0 = b0 | 0x01
+  end
+  if (gp.buttons & 0x2000) != 0
+    b0 = b0 | 0x02
+  end
+  if (gp.buttons & 0x4000) != 0
+    b0 = b0 | 0x04
+  end
+  if (gp.buttons & 0x8000) != 0
+    b0 = b0 | 0x08
+  end
+  if (gp.buttons & 0x0100) != 0
+    b0 = b0 | 0x10
+  end
+  if (gp.buttons & 0x0200) != 0
+    b0 = b0 | 0x20
+  end
+  if (gp.buttons & 0x0020) != 0
+    b0 = b0 | 0x40
+  end
+  if (gp.buttons & 0x0010) != 0
+    b0 = b0 | 0x80
+  end
+  dst[11] = b0
+
+  up = (gp.buttons & 0x0001) != 0
+  down = (gp.buttons & 0x0002) != 0
+  left = (gp.buttons & 0x0004) != 0
+  right = (gp.buttons & 0x0008) != 0
+  hat: U8 = 0
+  if up and right
+    hat = 2
+  elsif down and right
+    hat = 4
+  elsif down and left
+    hat = 6
+  elsif up and left
+    hat = 8
+  elsif up
+    hat = 1
+  elsif right
+    hat = 3
+  elsif down
+    hat = 5
+  elsif left
+    hat = 7
+  end
+
+  b1: U8 = ((hat & 0x0F) << 2).to_u8
+  if (gp.buttons & 0x0040) != 0
+    b1 = b1 | 0x01
+  end
+  if (gp.buttons & 0x0080) != 0
+    b1 = b1 | 0x02
+  end
+  dst[12] = b1
+  dst[13] = gp.left_trigger
+  dst[14] = gp.right_trigger
+  dst[15] = 0
+  drv.status_success
+end

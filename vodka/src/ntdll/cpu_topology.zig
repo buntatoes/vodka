@@ -347,7 +347,27 @@ pub fn parseCacheType(text: []const u8) u32 {
     return cpu_h.cpu_topology_core_h__cpu_parse_cache_type(@constCast(text.ptr), text.len);
 }
 
+const posix_topo = struct {
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+    extern "c" fn sched_getcpu() c_int;
+    extern "c" fn cpuset_getaffinity(level: c_int, which: c_int, id: i64, setsize: usize, mask: [*]u8) c_int;
+    extern "c" fn cpuset_setaffinity(level: c_int, which: c_int, id: i64, setsize: usize, mask: [*]const u8) c_int;
+};
+
 fn readSmallFile(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (builtin.os.tag == .freebsd) {
+        const O_RDONLY_BSD: c_int = 0;
+        const O_CLOEXEC_BSD: c_int = 0x100000;
+        const fd = posix_topo.open(path_z, O_RDONLY_BSD | O_CLOEXEC_BSD);
+        if (fd < 0) return null;
+        defer _ = posix_topo.close(fd);
+        const nrc = posix_topo.read(fd, buf.ptr, buf.len);
+        if (nrc < 0) return null;
+        return buf[0..@intCast(nrc)];
+    }
     if (builtin.os.tag != .linux) return null;
     const O_RDONLY: usize = 0;
     const O_CLOEXEC: usize = 0o2000000;
@@ -361,6 +381,7 @@ fn readSmallFile(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
 }
 
 fn pathExistsLinux(path_z: [*:0]const u8) bool {
+    if (builtin.os.tag == .freebsd) return posix_topo.access(path_z, 0) == 0;
     if (builtin.os.tag != .linux) return false;
     const rc = std.os.linux.syscall3(.faccessat, @as(usize, @bitCast(@as(isize, -100))), @intFromPtr(path_z), 0);
     return std.os.linux.errno(rc) == .SUCCESS;
@@ -507,6 +528,14 @@ var g_topo_state = std.atomic.Value(u8).init(0);
 var g_host_topo: Topology = .{};
 
 fn fallbackOnlineCpuCount() u32 {
+    if (builtin.os.tag == .freebsd) {
+        const mib = [_]c_int{ 6, 3 }; // CTL_HW, HW_NCPU
+        var ncpu: c_int = 0;
+        var sz: usize = @sizeOf(c_int);
+        if (std.c.sysctl(&mib, mib.len, &ncpu, &sz, null, 0) == 0 and ncpu > 0) {
+            return @intCast(ncpu);
+        }
+    }
     if (getThreadAffinityMaskLinux(0)) |mask| {
         const n = @popCount(mask);
         if (n > 0) return @intCast(n);
@@ -687,6 +716,14 @@ pub fn cpuSetIdsToMask(topo: *const Topology, ids: []const u32) ?u64 {
 const CPU_SET_WORDS = 16; // 128 bytes = 1024 CPUs (standard glibc/Linux cpu_set_t)
 
 pub fn getThreadAffinityMaskLinux(tid: i32) ?u64 {
+    if (builtin.os.tag == .freebsd) {
+        var set: [CPU_SET_WORDS]u64 = @splat(0);
+        const which: c_int = 1; // CPU_WHICH_TID
+        const level: c_int = 3; // CPU_LEVEL_WHICH
+        const id: i64 = if (tid == 0) -1 else tid;
+        if (posix_topo.cpuset_getaffinity(level, which, id, @sizeOf(@TypeOf(set)), @ptrCast(&set)) != 0) return null;
+        return set[0];
+    }
     if (builtin.os.tag != .linux) return null;
     var set: [CPU_SET_WORDS]u64 = @splat(0);
     const rc = std.os.linux.syscall3(
@@ -700,6 +737,15 @@ pub fn getThreadAffinityMaskLinux(tid: i32) ?u64 {
 }
 
 pub fn setThreadAffinityMaskLinux(tid: i32, mask: u64) bool {
+    if (builtin.os.tag == .freebsd) {
+        if (mask == 0) return false;
+        var set: [CPU_SET_WORDS]u64 = @splat(0);
+        set[0] = mask;
+        const which: c_int = 1; // CPU_WHICH_TID
+        const level: c_int = 3; // CPU_LEVEL_WHICH
+        const id: i64 = if (tid == 0) -1 else tid;
+        return posix_topo.cpuset_setaffinity(level, which, id, @sizeOf(@TypeOf(set)), @ptrCast(&set)) == 0;
+    }
     if (builtin.os.tag != .linux) return true;
     if (mask == 0) return false;
     var set: [CPU_SET_WORDS]u64 = @splat(0);
@@ -714,6 +760,10 @@ pub fn setThreadAffinityMaskLinux(tid: i32, mask: u64) bool {
 }
 
 pub fn getCurrentCpuLinux() u32 {
+    if (builtin.os.tag == .freebsd) {
+        const cpu = posix_topo.sched_getcpu();
+        return if (cpu >= 0) @intCast(cpu) else 0;
+    }
     if (builtin.os.tag != .linux) return 0;
     var cpu: u32 = 0;
     const rc = std.os.linux.syscall3(.getcpu, @intFromPtr(&cpu), 0, 0);

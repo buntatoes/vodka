@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka Audio Codecs & MSACM32 Driver/Stream Manager.
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "audio_input/ai_pool" as pool
+import "audio_input/codecs_core" as codecs
+
+def abs_i32(x: I32) -> I32
+  if x < 0
+    return -x
+  end
+  x
+end
+
+@[nogc]
+def sample_hook(aux: U32) -> Void
+  _ = aux
+end
+
+@[callconv("winapi")]
+@[nogc]
+def test_create_inst(_s: Ptr[Void], _o: Ptr[Void]?, _r: Ptr[Void]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+def test_com_pool_lifecycle() -> Void
+  pool.register_release_hook(pool.ck_dsound_buffer, bitcast[Ptr[Void]?](&sample_hook))
+  vtbl = pool.make_class_factory(&test_create_inst)
+  h = pool.alloc_com_object(pool.ck_class_factory, bitcast[Ptr[Void]](&vtbl))
+  t.assert(h != nil, "alloc_com_object returns slot")
+  hp = bitcast[Ptr[AiComHeader]](h)
+  hp.misc0 = 42
+  t.assert_eq_u64(pool.com_add_ref(bitcast[Ptr[Void]](hp)).to_u64, 2, "com_add_ref increments to 2")
+  t.assert_eq_u64(pool.com_release(bitcast[Ptr[Void]](hp)).to_u64, 1, "first release returns 1")
+  t.assert_eq_u64(pool.com_release(bitcast[Ptr[Void]](hp)).to_u64, 0, "final release returns 0")
+end
+
+def test_g711_roundtrip_accuracy() -> Void
+  samples: StaticArray[I16, 9] = [0, 128, -128, 1024, -2048, 8192, -16384, 30000, -30000]
+  i: Usize = 0
+  while i < 9
+    s = samples[i].to_i32
+    u = codecs.pcm16_to_mulaw(samples[i])
+    du = codecs.mulaw_to_pcm16(u).to_i32
+    err_u = abs_i32(s - du)
+    lim = abs_i32(s) / 12
+    if lim < 160
+      lim = 160
+    end
+    t.assert(err_u <= lim, "G.711 mu-law round-trip within tolerance")
+
+    a = codecs.pcm16_to_alaw(samples[i])
+    da = codecs.alaw_to_pcm16(a).to_i32
+    err_a = abs_i32(s - da)
+    t.assert(err_a <= lim, "G.711 A-law round-trip within tolerance")
+    i += 1
+  end
+end
+
+def test_adpcm_and_gsm610_codecs() -> Void
+  src_pcm = StaticArray[I16, 65].zero()
+  i: Usize = 0
+  while i < 65
+    phase = ((i * 1000) % 16000).to_i32
+    src_pcm[i] = (phase - 8000).to_i16
+    i += 1
+  end
+  ima_blk = StaticArray[U8, 36].zero()
+  enc_n = codecs.ima_encode_block_mono(&src_pcm[0], 65, &ima_blk[0], 36)
+  t.assert_eq_u64(enc_n.to_u64, 36, "IMA-ADPCM mono block encode writes 36 bytes")
+
+  dec_pcm = StaticArray[I16, 65].zero()
+  dec_n = codecs.ima_decode_block_mono(&ima_blk[0], enc_n, &dec_pcm[0], 65)
+  t.assert_eq_u64(dec_n.to_u64, 65, "IMA-ADPCM decode outputs 65 samples")
+  t.assert_eq_i64(dec_pcm[0].to_i64, src_pcm[0].to_i64, "IMA-ADPCM preserves seed predictor")
+
+  ms_blk: StaticArray[U8, 9] = [0, 0x20, 0x00, 0x00, 0x04, 0x00, 0x02, 0x12, 0xFE]
+  ms_out = StaticArray[I16, 6].zero()
+  ms_n = codecs.ms_adpcm_decode_block_mono(&ms_blk[0], 9, &ms_out[0], 6)
+  t.assert_eq_u64(ms_n.to_u64, 6, "MS-ADPCM decodes 6 samples")
+  t.assert_eq_i64(ms_out[0].to_i64, 512, "MS-ADPCM samp2")
+  t.assert_eq_i64(ms_out[1].to_i64, 1024, "MS-ADPCM samp1")
+
+  gsm_src = StaticArray[I16, 320].zero()
+  j: Usize = 0
+  while j < 320
+    gsm_src[j] = 4096
+    j += 1
+  end
+  gsm_blk = StaticArray[U8, 65].zero()
+  t.assert_eq_u64(codecs.gsm610_encode_wav_block(&gsm_src[0], 320, &gsm_blk[0], 65).to_u64, 65, "GSM610 encode size")
+  hdr = codecs.gsm610_inspect_frame(&gsm_blk[0], 65)
+  t.assert(hdr.valid and hdr.is_microsoft_dual, "GSM610 inspects Microsoft dual frame")
+  gsm_dec = StaticArray[I16, 320].zero()
+  t.assert_eq_u64(codecs.gsm610_decode_wav_block(&gsm_blk[0], 65, &gsm_dec[0], 320).to_u64, 320, "GSM610 decode 320 samples")
+  t.assert(abs_i32(gsm_dec[10].to_i32 - 4096) < 256, "GSM610 decode envelope within tolerance")
+end
+
+def test_mp3_parser_and_acm_stream() -> Void
+  mp3_hdr: StaticArray[U8, 6] = [0x00, 0x00, 0xFF, 0xFB, 0x90, 0x00]
+  off = codecs.mp3_find_sync(&mp3_hdr[0], 6)
+  t.assert_eq_i64(off, 2, "MP3 sync found at offset 2")
+  info = codecs.mp3_parse_frame_header(&mp3_hdr[2], 4)
+  t.assert(info.valid, "MP3 header valid")
+  t.assert_eq_u64(info.mpeg_version.to_u64, 1, "MP3 version 1")
+  t.assert_eq_u64(info.layer.to_u64, 3, "MP3 layer 3")
+  t.assert_eq_u64(info.bitrate_kbps.to_u64, 128, "MP3 128 kbps")
+  t.assert_eq_u64(info.sample_rate_hz.to_u64, 44100, "MP3 44100 Hz")
+  t.assert_eq_u64(info.channels.to_u64, 2, "MP3 stereo")
+  t.assert_eq_u64(info.frame_size_bytes.to_u64, 417, "MP3 frame size 417")
+  t.assert_eq_u64(info.samples_per_frame.to_u64, 1152, "MP3 1152 samples/frame")
+end
+
+def test_acm_driver_procs_and_mpeg2() -> Void
+  t.assert_eq_i64(codecs.generic_acm_driver_proc(0, 0, 0, codecs.drv_load, 0, 0).to_i64, 1, "DRV_LOAD returns 1")
+  t.assert_eq_i64(codecs.generic_acm_driver_proc(0, 0, 0, codecs.drv_open, 0, 0).to_i64, 0xAC01, "G.711 DRV_OPEN returns 0xAC01")
+  t.assert_eq_i64(codecs.generic_acm_driver_proc(1, 0, 0, codecs.drv_open, 0, 0).to_i64, 0xAC02, "IMA-ADPCM DRV_OPEN returns 0xAC02")
+  t.assert_eq_i64(codecs.generic_acm_driver_proc(2, 0, 0, codecs.drv_open, 0, 0).to_i64, 0xAC03, "MS-ADPCM DRV_OPEN returns 0xAC03")
+  t.assert_eq_i64(codecs.generic_acm_driver_proc(3, 0, 0, codecs.drv_open, 0, 0).to_i64, 0xAC04, "GSM DRV_OPEN returns 0xAC04")
+  t.assert_eq_i64(codecs.generic_acm_driver_proc(4, 0, 0, codecs.drv_open, 0, 0).to_i64, 0xAC05, "MP3 DRV_OPEN returns 0xAC05")
+
+  hdr2: StaticArray[U8, 4] = [0xFF, 0xF3, 0x84, 0xC0]
+  info2 = codecs.mp3_parse_frame_header(&hdr2[0], 4)
+  t.assert(info2.valid, "MPEG2 L3 header valid")
+  t.assert_eq_u64(info2.mpeg_version.to_u64, 2, "MPEG2 version 2")
+  t.assert_eq_u64(info2.bitrate_kbps.to_u64, 64, "MPEG2 64 kbps")
+  t.assert_eq_u64(info2.sample_rate_hz.to_u64, 24000, "MPEG2 24000 Hz")
+  t.assert_eq_u64(info2.channels.to_u64, 1, "MPEG2 mono")
+end

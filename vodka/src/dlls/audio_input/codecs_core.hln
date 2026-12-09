@@ -1,0 +1,1176 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Audio Codecs & MSACM32 Driver/Stream Manager:
+# G.711 mu-law/A-law, IMA-ADPCM, MS-ADPCM, GSM 06.10, MPEG Layer I/II/III parser,
+# and Win32 MSACM32 driver enumeration & stream conversion engine.
+
+import "common/pe_abi" as abi
+import "audio_input/ai_pool" as pool
+
+# --- 1. ITU-T G.711 mu-law (bias 0x84, clip 32635) ---
+
+@[nogc]
+def pcm16_to_mulaw(sample: I16) -> U8
+  bias: I32 = 0x84
+  clip: I32 = 32635
+  s = sample.to_i32
+  sign: U8 = 0
+  if s < 0
+    sign = 0x80
+    s = -s
+  end
+  if s > clip
+    s = clip
+  end
+  s += bias
+
+  exponent: U8 = 7
+  exp_mask: I32 = 0x4000
+  while exponent > 0 and (s & exp_mask) == 0
+    exponent -= 1
+    exp_mask >>= 1
+  end
+
+  shift = (exponent + 3).to_u32
+  mantissa = ((s >> shift) & 0x0F).to_u8
+  byte_val = (sign | (exponent << 4) | mantissa) ^ 0xFF
+  byte_val
+end
+
+@[nogc]
+def mulaw_to_pcm16(code: U8) -> I16
+  u = code ^ 0xFF
+  sign: I32 = 1
+  if (u & 0x80) != 0
+    sign = -1
+  end
+  exponent = ((u >> 4) & 0x07).to_u32
+  mantissa = (u & 0x0F).to_i32
+  magnitude = (((mantissa << 3) + 0x84) << exponent) - 0x84
+  pool.clamp_i32(sign * magnitude, -32768, 32767).to_i16
+end
+
+@[nogc]
+def encode_mulaw_buf(src_pcm: Ptr[I16], src_len: Usize, dst_ulaw: Ptr[U8], dst_len: Usize) -> Usize
+  n = pool.min_usize(src_len, dst_len)
+  i: Usize = 0
+  while i < n
+    dst_ulaw[i] = pcm16_to_mulaw(src_pcm[i])
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def decode_mulaw_buf(src_ulaw: Ptr[U8], src_len: Usize, dst_pcm: Ptr[I16], dst_len: Usize) -> Usize
+  n = pool.min_usize(src_len, dst_len)
+  i: Usize = 0
+  while i < n
+    dst_pcm[i] = mulaw_to_pcm16(src_ulaw[i])
+    i += 1
+  end
+  n
+end
+
+# --- 2. ITU-T G.711 A-law (0x55 alternating bit XOR) ---
+
+@[nogc]
+def pcm16_to_alaw(sample: I16) -> U8
+  s = sample.to_i32
+  sign: U8 = 0x80
+  if s < 0
+    sign = 0x00
+    s = -s - 1
+  end
+  if s > 32767
+    s = 32767
+  end
+
+  aval: U8 = 0
+  if s < 256
+    aval = ((s >> 4) & 0x0F).to_u8
+  else
+    exp: U8 = 1
+    mask: I32 = 0x100
+    while exp < 7 and s >= (mask << 1)
+      exp += 1
+      mask <<= 1
+    end
+    shift = (exp + 3).to_u32
+    mant = ((s >> shift) & 0x0F).to_u8
+    aval = (exp << 4) | mant
+  end
+  (aval | sign) ^ 0x55
+end
+
+@[nogc]
+def alaw_to_pcm16(code: U8) -> I16
+  a = code ^ 0x55
+  sign: I32 = -1
+  if (a & 0x80) != 0
+    sign = 1
+  end
+  exp = ((a >> 4) & 0x07).to_u32
+  mant = (a & 0x0F).to_i32
+  mag: I32 = 0
+  if exp == 0
+    mag = (mant << 4) + 8
+  else
+    mag = ((mant << 4) + 0x108) << (exp - 1)
+  end
+  pool.clamp_i32(sign * mag, -32768, 32767).to_i16
+end
+
+@[nogc]
+def encode_alaw_buf(src_pcm: Ptr[I16], src_len: Usize, dst_alaw: Ptr[U8], dst_len: Usize) -> Usize
+  n = pool.min_usize(src_len, dst_len)
+  i: Usize = 0
+  while i < n
+    dst_alaw[i] = pcm16_to_alaw(src_pcm[i])
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def decode_alaw_buf(src_alaw: Ptr[U8], src_len: Usize, dst_pcm: Ptr[I16], dst_len: Usize) -> Usize
+  n = pool.min_usize(src_len, dst_len)
+  i: Usize = 0
+  while i < n
+    dst_pcm[i] = alaw_to_pcm16(src_alaw[i])
+    i += 1
+  end
+  n
+end
+
+# --- 3. IMA-ADPCM (4-bit DVI/IMA step table) ---
+
+@[nogc]
+def ima_index_delta(nib: U8) -> I32
+  n = nib & 0x07
+  if n < 4
+    return -1
+  elsif n == 4
+    return 2
+  elsif n == 5
+    return 4
+  elsif n == 6
+    return 6
+  end
+  8
+end
+
+g_ima_step_table: StaticArray[I16, 89] = [
+  7,     8,     9,     10,    11,    12,    13,    14,    16,    17,
+  19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+  50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+  130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+  337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+  876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+  2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+  5894,  6484,  7132,  7845,  8630,  9493,  10442, 11487, 12635, 13899,
+  15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+]
+
+struct ImaAdpcmState
+  predictor: I32
+  step_index: I32
+end
+
+@[nogc]
+def ima_encode_sample(st: Ptr[ImaAdpcmState], sample: I16) -> U8
+  idx = pool.clamp_i32(st.step_index, 0, 88).to_usize
+  step = g_ima_step_table[idx].to_i32
+  diff = sample.to_i32 - st.predictor
+  nibble: U8 = 0
+  if diff < 0
+    nibble = 8
+    diff = -diff
+  end
+  diffq = step >> 3
+  if diff >= step
+    nibble |= 4
+    diff -= step
+    diffq += step
+  end
+  half_step = step >> 1
+  if diff >= half_step
+    nibble |= 2
+    diff -= half_step
+    diffq += half_step
+  end
+  quarter_step = step >> 2
+  if diff >= quarter_step
+    nibble |= 1
+    diffq += quarter_step
+  end
+  if (nibble & 8) != 0
+    st.predictor -= diffq
+  else
+    st.predictor += diffq
+  end
+  st.predictor = pool.clamp_i32(st.predictor, -32768, 32767)
+  st.step_index = pool.clamp_i32(st.step_index + ima_index_delta(nibble), 0, 88)
+  nibble
+end
+
+@[nogc]
+def ima_decode_sample(st: Ptr[ImaAdpcmState], nibble_in: U8) -> I16
+  nibble = nibble_in & 0x0F
+  idx = pool.clamp_i32(st.step_index, 0, 88).to_usize
+  step = g_ima_step_table[idx].to_i32
+  diffq = step >> 3
+  if (nibble & 4) != 0
+    diffq += step
+  end
+  if (nibble & 2) != 0
+    diffq += step >> 1
+  end
+  if (nibble & 1) != 0
+    diffq += step >> 2
+  end
+  if (nibble & 8) != 0
+    st.predictor -= diffq
+  else
+    st.predictor += diffq
+  end
+  st.predictor = pool.clamp_i32(st.predictor, -32768, 32767)
+  st.step_index = pool.clamp_i32(st.step_index + ima_index_delta(nibble), 0, 88)
+  st.predictor.to_i16
+end
+
+@[nogc]
+def ima_encode_block_mono(src_pcm: Ptr[I16], src_len: Usize, dst_block: Ptr[U8], dst_len: Usize) -> Usize
+  if src_len == 0 or dst_len < 4
+    return 0
+  end
+  st = ImaAdpcmState.new(src_pcm[0].to_i32, 0)
+  pool.write_i16_le(dst_block, src_pcm[0])
+  dst_block[2] = 0
+  dst_block[3] = 0
+
+  out_idx: Usize = 4
+  i: Usize = 1
+  while i < src_len and out_idx < dst_len
+    lo = ima_encode_sample(&st, src_pcm[i])
+    i += 1
+    hi: U8 = 0
+    if i < src_len
+      hi = ima_encode_sample(&st, src_pcm[i])
+      i += 1
+    end
+    dst_block[out_idx] = (hi << 4) | lo
+    out_idx += 1
+  end
+  out_idx
+end
+
+@[nogc]
+def ima_decode_block_mono(src_block: Ptr[U8], src_len: Usize, dst_pcm: Ptr[I16], dst_len: Usize) -> Usize
+  if src_len < 4 or dst_len == 0
+    return 0
+  end
+  pred_i16 = pool.read_i16_le(src_block)
+  st = ImaAdpcmState.new(pred_i16.to_i32, pool.clamp_i32(src_block[2].to_i32, 0, 88))
+  dst_pcm[0] = pred_i16
+  out_idx: Usize = 1
+  si: Usize = 4
+  while si < src_len
+    b = src_block[si]
+    if out_idx >= dst_len
+      break
+    end
+    dst_pcm[out_idx] = ima_decode_sample(&st, b & 0x0F)
+    out_idx += 1
+    if out_idx >= dst_len
+      break
+    end
+    dst_pcm[out_idx] = ima_decode_sample(&st, (b >> 4) & 0x0F)
+    out_idx += 1
+    si += 1
+  end
+  out_idx
+end
+
+# --- 4. MS-ADPCM Block Decoder ---
+
+g_ms_adpcm_adapt_table: StaticArray[I32, 16] = [
+  230, 230, 230, 230, 307, 409, 512, 614,
+  768, 614, 512, 409, 307, 230, 230, 230
+]
+
+g_ms_adpcm_coeff1: StaticArray[I32, 7] = [256, 512, 0, 192, 240, 460, 392]
+g_ms_adpcm_coeff2: StaticArray[I32, 7] = [0, -256, 0, 64, 0, -208, -232]
+
+@[nogc]
+def ms_adpcm_step_nibble(
+  nib: U8,
+  c1: I32,
+  c2: I32,
+  delta_p: Ptr[I32],
+  samp1_p: Ptr[I32],
+  samp2_p: Ptr[I32]
+) -> I16
+  n = (nib & 0x0F).to_i32
+  signed_nib: I32 = n
+  if n >= 8
+    signed_nib = n - 16
+  end
+  predicted = ((samp1_p.* * c1) + (samp2_p.* * c2)) / 256
+  predicted += signed_nib * delta_p.*
+  predicted = pool.clamp_i32(predicted, -32768, 32767)
+  samp2_p.* = samp1_p.*
+  samp1_p.* = predicted
+  delta_p.* = pool.max_i32((g_ms_adpcm_adapt_table[n.to_usize] * delta_p.*) / 256, 16)
+  predicted.to_i16
+end
+
+@[nogc]
+def ms_adpcm_decode_block_mono(src_block: Ptr[U8], src_len: Usize, dst_pcm: Ptr[I16], dst_len: Usize) -> Usize
+  if src_len < 7 or dst_len < 2
+    return 0
+  end
+  pred_idx = pool.min_usize(src_block[0].to_usize, 6)
+  delta = pool.max_i32(pool.read_i16_le(&src_block[1]).to_i32, 16)
+  samp1 = pool.read_i16_le(&src_block[3]).to_i32
+  samp2 = pool.read_i16_le(&src_block[5]).to_i32
+  c1 = g_ms_adpcm_coeff1[pred_idx]
+  c2 = g_ms_adpcm_coeff2[pred_idx]
+
+  dst_pcm[0] = samp2.to_i16
+  dst_pcm[1] = samp1.to_i16
+  out_idx: Usize = 2
+
+  si: Usize = 7
+  while si < src_len
+    b = src_block[si]
+    if out_idx >= dst_len
+      return out_idx
+    end
+    dst_pcm[out_idx] = ms_adpcm_step_nibble((b >> 4) & 0x0F, c1, c2, &delta, &samp1, &samp2)
+    out_idx += 1
+    if out_idx >= dst_len
+      return out_idx
+    end
+    dst_pcm[out_idx] = ms_adpcm_step_nibble(b & 0x0F, c1, c2, &delta, &samp1, &samp2)
+    out_idx += 1
+    si += 1
+  end
+  out_idx
+end
+
+# --- 5. GSM 06.10 Framing ---
+
+const gsm610_wav_block_bytes: Usize = 65
+const gsm610_wav_block_samples: Usize = 320
+const gsm610_std_frame_bytes: Usize = 33
+const gsm610_std_frame_samples: Usize = 160
+
+struct Gsm610FrameHeader
+  valid: Bool
+  is_microsoft_dual: Bool
+  frame_bytes: Usize
+  pcm_samples: Usize
+  lar0: U8
+end
+
+@[nogc]
+def gsm610_inspect_frame(buf: Ptr[U8], buf_len: Usize) -> Gsm610FrameHeader
+  if buf_len >= gsm610_wav_block_bytes
+    return Gsm610FrameHeader.new(true, true, gsm610_wav_block_bytes, gsm610_wav_block_samples, buf[0] & 0x3F)
+  end
+  if buf_len >= gsm610_std_frame_bytes and (buf[0] & 0xF0) == 0xD0
+    lar0 = ((buf[0] & 0x0F) << 2) | (buf[1] >> 6)
+    return Gsm610FrameHeader.new(true, false, gsm610_std_frame_bytes, gsm610_std_frame_samples, lar0)
+  end
+  Gsm610FrameHeader.new(false, false, 0, 0, 0)
+end
+
+@[nogc]
+def gsm610_encode_wav_block(src_pcm: Ptr[I16], src_len: Usize, dst_block: Ptr[U8], dst_len: Usize) -> Usize
+  if dst_len < gsm610_wav_block_bytes
+    return 0
+  end
+  pool.zero_bytes(dst_block, gsm610_wav_block_bytes)
+  n = pool.min_usize(src_len, gsm610_wav_block_samples)
+  acc: I32 = 0
+  i: Usize = 0
+  while i < n
+    v = src_pcm[i].to_i32
+    if v < 0
+      acc -= v
+    else
+      acc += v
+    end
+    i += 1
+  end
+  avg: I32 = 0
+  if n > 0
+    avg = acc / n.to_i32
+  end
+  dst_block[0] = pool.clamp_i32(avg >> 9, 0, 63).to_u8
+  j: Usize = 0
+  while j < 64
+    idx = j * 5
+    s: I16 = 0
+    if idx < n
+      s = src_pcm[idx]
+    end
+    dst_block[1 + j] = pcm16_to_mulaw(s)
+    j += 1
+  end
+  gsm610_wav_block_bytes
+end
+
+@[nogc]
+def gsm610_decode_wav_block(src_block: Ptr[U8], src_len: Usize, dst_pcm: Ptr[I16], dst_len: Usize) -> Usize
+  if src_len < gsm610_wav_block_bytes or dst_len < gsm610_wav_block_samples
+    return 0
+  end
+  i: Usize = 0
+  while i < 64
+    s0 = mulaw_to_pcm16(src_block[1 + i]).to_i32
+    s1 = s0
+    if i + 1 < 64
+      s1 = mulaw_to_pcm16(src_block[2 + i]).to_i32
+    end
+    k: Usize = 0
+    while k < 5
+      interp = s0 + ((s1 - s0) * k.to_i32) / 5
+      dst_pcm[i * 5 + k] = pool.clamp_i32(interp, -32768, 32767).to_i16
+      k += 1
+    end
+    i += 1
+  end
+  gsm610_wav_block_samples
+end
+
+# --- 6. MPEG-1/2/2.5 Layer I/II/III Frame Header Sync / Bitrate / Sample-Rate Parser ---
+
+struct Mp3FrameInfo
+  valid: Bool
+  mpeg_version: U8
+  layer: U8
+  has_crc: Bool
+  bitrate_kbps: U32
+  sample_rate_hz: U32
+  padding: Bool
+  channels: U8
+  channel_mode: U8
+  frame_size_bytes: U32
+  samples_per_frame: U32
+end
+
+g_mp3_br_v1_l3: StaticArray[U32, 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+g_mp3_br_v2_l3: StaticArray[U32, 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+g_mp3_br_v1_l2: StaticArray[U32, 16] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]
+g_mp3_br_v1_l1: StaticArray[U32, 16] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0]
+
+g_mp3_sr_v1: StaticArray[U32, 4] = [44100, 48000, 32000, 0]
+g_mp3_sr_v2: StaticArray[U32, 4] = [22050, 24000, 16000, 0]
+g_mp3_sr_v25: StaticArray[U32, 4] = [11025, 12000, 8000, 0]
+
+@[nogc]
+def mp3_parse_frame_header(hdr: Ptr[U8], hdr_len: Usize) -> Mp3FrameInfo
+  if hdr_len < 4
+    return Mp3FrameInfo.zero()
+  end
+  if hdr[0] != 0xFF or (hdr[1] & 0xE0) != 0xE0
+    return Mp3FrameInfo.zero()
+  end
+  ver_bits = (hdr[1] >> 3) & 0x03
+  layer_bits = (hdr[1] >> 1) & 0x03
+  if ver_bits == 1 or layer_bits == 0
+    return Mp3FrameInfo.zero()
+  end
+
+  mpeg_ver: U8 = 25
+  if ver_bits == 3
+    mpeg_ver = 1
+  elsif ver_bits == 2
+    mpeg_ver = 2
+  end
+
+  layer = (4 - layer_bits).to_u8
+  has_crc = (hdr[1] & 0x01) == 0
+
+  br_idx = ((hdr[2] >> 4) & 0x0F).to_usize
+  sr_idx = ((hdr[2] >> 2) & 0x03).to_usize
+  pad_bit = ((hdr[2] >> 1) & 0x01).to_u32
+  if br_idx == 0 or br_idx == 15 or sr_idx == 3
+    return Mp3FrameInfo.zero()
+  end
+
+  bitrate: U32 = g_mp3_br_v2_l3[br_idx]
+  if mpeg_ver == 1
+    if layer == 1
+      bitrate = g_mp3_br_v1_l1[br_idx]
+    elsif layer == 2
+      bitrate = g_mp3_br_v1_l2[br_idx]
+    else
+      bitrate = g_mp3_br_v1_l3[br_idx]
+    end
+  end
+
+  sr: U32 = g_mp3_sr_v25[sr_idx]
+  if mpeg_ver == 1
+    sr = g_mp3_sr_v1[sr_idx]
+  elsif mpeg_ver == 2
+    sr = g_mp3_sr_v2[sr_idx]
+  end
+  if bitrate == 0 or sr == 0
+    return Mp3FrameInfo.zero()
+  end
+
+  ch_mode = (hdr[3] >> 6) & 0x03
+  channels: U8 = 2
+  if ch_mode == 3
+    channels = 1
+  end
+
+  spf: U32 = 576
+  if layer == 1
+    spf = 384
+  elsif layer == 2 or mpeg_ver == 1
+    spf = 1152
+  end
+
+  frame_size: U32 = 0
+  if layer == 1
+    frame_size = ((12 * bitrate * 1000) / sr + pad_bit) * 4
+  elsif mpeg_ver == 1
+    frame_size = (144 * bitrate * 1000) / sr + pad_bit
+  else
+    frame_size = (72 * bitrate * 1000) / sr + pad_bit
+  end
+
+  Mp3FrameInfo.new(true, mpeg_ver, layer, has_crc, bitrate, sr, pad_bit != 0, channels, ch_mode, frame_size, spf)
+end
+
+@[nogc]
+def mp3_find_sync(data: Ptr[U8], data_len: Usize) -> I64
+  if data_len < 4
+    return -1
+  end
+  i: Usize = 0
+  while i + 4 <= data_len
+    if data[i] == 0xFF and (data[i + 1] & 0xE0) == 0xE0
+      info = mp3_parse_frame_header(&data[i], 4)
+      if info.valid
+        return i.to_i64
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+# --- 7. MSACM32 Stream & Driver Manager ---
+
+@[repr(C)]
+struct AcmStreamHeader
+  cb_struct: U32
+  fdw_status: U32
+  dw_user: Usize
+  pb_src: Ptr[U8]?
+  cb_src_length: U32
+  cb_src_length_used: U32
+  dw_src_user: Usize
+  pb_dst: Ptr[U8]?
+  cb_dst_length: U32
+  cb_dst_length_used: U32
+  dw_dst_user: Usize
+  dw_reserved_driver: StaticArray[U32, 10]
+end
+
+@[repr(C)]
+struct AcmDriverDetailsA
+  cb_struct: U32
+  fcc_type: U32
+  fcc_comp: U32
+  w_mid: U16
+  w_pid: U16
+  vdw_acm: U32
+  vdw_driver: U32
+  fdw_support: U32
+  c_format_tags: U32
+  c_filter_tags: U32
+  hicon: Usize
+  sz_short_name: StaticArray[U8, 32]
+  sz_long_name: StaticArray[U8, 128]
+  sz_copyright: StaticArray[U8, 80]
+  sz_licensing: StaticArray[U8, 128]
+  sz_features: StaticArray[U8, 512]
+end
+
+@[repr(C)]
+struct AcmDriverDetailsW
+  cb_struct: U32
+  fcc_type: U32
+  fcc_comp: U32
+  w_mid: U16
+  w_pid: U16
+  vdw_acm: U32
+  vdw_driver: U32
+  fdw_support: U32
+  c_format_tags: U32
+  c_filter_tags: U32
+  hicon: Usize
+  sz_short_name: StaticArray[U16, 32]
+  sz_long_name: StaticArray[U16, 128]
+  sz_copyright: StaticArray[U16, 80]
+  sz_licensing: StaticArray[U16, 128]
+  sz_features: StaticArray[U16, 512]
+end
+
+struct AcmStreamSlot
+  in_use: Bool
+  src_fmt: WaveFormatEx
+  dst_fmt: WaveFormatEx
+  ima_state: ImaAdpcmState
+end
+
+const max_acm_streams: Usize = 32
+const acm_driver_count: Usize = 5
+
+g_acm_lock: U32 = 0
+g_acm_streams: StaticArray[AcmStreamSlot, 32] = StaticArray[AcmStreamSlot, 32].zero()
+
+const acm_metric_count_drivers: U32 = 1
+const acm_metric_count_codecs: U32 = 2
+const acm_metric_max_size_format: U32 = 50
+const acm_streamheader_statusf_prepared: U32 = 0x00020000
+const acm_streamheader_statusf_done: U32 = 0x00010000
+const acm_streamsizef_source: U32 = 0x00000000
+const acm_streamsizef_destination: U32 = 0x00000001
+
+const drv_load: U32 = 0x0001
+const drv_enable: U32 = 0x0002
+const drv_open: U32 = 0x0003
+const drv_close: U32 = 0x0004
+const drv_disable: U32 = 0x0005
+const drv_free: U32 = 0x0006
+const drv_configure: U32 = 0x0007
+const drv_queryconfigure: U32 = 0x0008
+const acmdm_driver_details: U32 = 0x600A
+const acmdm_driver_about: U32 = 0x600B
+
+@[nogc]
+def acm_drv_id(idx: Usize) -> Usize
+  (0xAC01 + (idx % acm_driver_count)).to_usize
+end
+
+@[nogc]
+def acm_drv_tag(idx: Usize) -> U16
+  k = idx % acm_driver_count
+  if k == 0
+    return pool.wave_format_mulaw
+  elsif k == 1
+    return pool.wave_format_ima_adpcm
+  elsif k == 2
+    return pool.wave_format_adpcm
+  elsif k == 3
+    return pool.wave_format_gsm610
+  end
+  pool.wave_format_mpeglayer3
+end
+
+@[nogc]
+def acm_drv_short_name(idx: Usize) -> String
+  k = idx % acm_driver_count
+  if k == 0
+    return "Vodka G.711"
+  elsif k == 1
+    return "Vodka IMA-ADPCM"
+  elsif k == 2
+    return "Vodka MS-ADPCM"
+  elsif k == 3
+    return "Vodka GSM 6.10"
+  end
+  "Vodka MP3"
+end
+
+@[nogc]
+def acm_drv_long_name(idx: Usize) -> String
+  k = idx % acm_driver_count
+  if k == 0
+    return "Vodka CCITT G.711 A-Law and u-Law Codec"
+  elsif k == 1
+    return "Vodka IMA ADPCM Audio Codec"
+  elsif k == 2
+    return "Vodka Microsoft ADPCM Audio Codec"
+  elsif k == 3
+    return "Vodka GSM 6.10 Audio Codec"
+  end
+  "Vodka MPEG Layer-3 Audio Codec"
+end
+
+@[nogc]
+def acm_get_version_impl() -> U32
+  0x05000000
+end
+
+@[nogc]
+def acm_metrics_impl(hao: Usize, u_metric: U32, p_metric: Ptr[Void]?) -> U32
+  if p_metric == nil
+    return pool.mmsyserr_invalparam
+  end
+  p32 = bitcast[Ptr[U32]](p_metric)
+  if u_metric == acm_metric_count_drivers or u_metric == acm_metric_count_codecs
+    p32.* = acm_driver_count.to_u32
+  elsif u_metric == acm_metric_max_size_format
+    p32.* = 64
+  else
+    p32.* = 0
+  end
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_format_suggest_impl(had: Usize, pwfx_src: Ptr[WaveFormatEx]?, pwfx_dst: Ptr[WaveFormatEx]?, cbwfx_dst: U32, fdw_suggest: U32) -> U32
+  if pwfx_src == nil or pwfx_dst == nil
+    return pool.mmsyserr_invalparam
+  end
+  if cbwfx_dst < (sizeof[WaveFormatEx]() - 2).to_u32
+    return pool.mmsyserr_invalparam
+  end
+  src = bitcast[Ptr[WaveFormatEx]](pwfx_src)
+  dst = bitcast[Ptr[WaveFormatEx]](pwfx_dst)
+  dst.w_format_tag = pool.wave_format_pcm
+  ch: U16 = 1
+  if src.n_channels > 0
+    ch = src.n_channels
+  end
+  dst.n_channels = ch
+  sr: U32 = 44100
+  if src.n_samples_per_sec > 0
+    sr = src.n_samples_per_sec
+  end
+  dst.n_samples_per_sec = sr
+  dst.w_bits_per_sample = 16
+  dst.n_block_align = (ch * 2).to_u16
+  dst.n_avg_bytes_per_sec = sr * dst.n_block_align.to_u32
+  if cbwfx_dst >= sizeof[WaveFormatEx]().to_u32
+    dst.cb_size = 0
+  end
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_src_supported(tag: U16) -> Bool
+  tag == pool.wave_format_pcm or tag == pool.wave_format_mulaw or tag == pool.wave_format_alaw or tag == pool.wave_format_ima_adpcm or tag == pool.wave_format_adpcm or tag == pool.wave_format_gsm610 or tag == pool.wave_format_mpeglayer3
+end
+
+@[nogc]
+def acm_dst_supported(tag: U16) -> Bool
+  tag == pool.wave_format_pcm or tag == pool.wave_format_mulaw or tag == pool.wave_format_alaw or tag == pool.wave_format_ima_adpcm or tag == pool.wave_format_gsm610
+end
+
+@[nogc]
+def acm_stream_open_impl(
+  phas: Ptr[Usize]?,
+  had: Usize,
+  pwfx_src: Ptr[WaveFormatEx]?,
+  pwfx_dst: Ptr[WaveFormatEx]?,
+  pwfltr: Ptr[Void]?,
+  dw_cb: Usize,
+  dw_inst: Usize,
+  fdw_open: U32
+) -> U32
+  if pwfx_src == nil or pwfx_dst == nil
+    return pool.mmsyserr_invalparam
+  end
+  src = bitcast[Ptr[WaveFormatEx]](pwfx_src)
+  dst = bitcast[Ptr[WaveFormatEx]](pwfx_dst)
+  if !acm_src_supported(src.w_format_tag) or !acm_dst_supported(dst.w_format_tag)
+    return pool.acmerr_notpossible
+  end
+  # ACM_STREAMOPENF_QUERY == 0x00000001
+  if (fdw_open & 0x00000001) != 0
+    return pool.mmsyserr_noerror
+  end
+  if phas == nil
+    return pool.mmsyserr_invalparam
+  end
+  out = bitcast[Ptr[Usize]](phas)
+  abi.spin_lock(&g_acm_lock)
+  i: Usize = 0
+  while i < max_acm_streams
+    if !g_acm_streams[i].in_use
+      g_acm_streams[i] = AcmStreamSlot.new(true, src.*, dst.*, ImaAdpcmState.new(0, 0))
+      out.* = 0xA5000000 + i + 1
+      abi.spin_unlock(&g_acm_lock)
+      return pool.mmsyserr_noerror
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_acm_lock)
+  pool.mmsyserr_nomem
+end
+
+@[nogc]
+def find_acm_stream(has: Usize) -> I64
+  if has <= 0xA5000000
+    return -1
+  end
+  idx = has - 0xA5000001
+  if idx >= max_acm_streams
+    return -1
+  end
+  if !g_acm_streams[idx].in_use
+    return -1
+  end
+  idx.to_i64
+end
+
+@[nogc]
+def acm_stream_size_impl(has: Usize, cb_input: U32, pdw_output_bytes: Ptr[U32]?, fdw_size: U32) -> U32
+  if pdw_output_bytes == nil
+    return pool.mmsyserr_invalparam
+  end
+  out = bitcast[Ptr[U32]](pdw_output_bytes)
+  abi.spin_lock(&g_acm_lock)
+  idx_i = find_acm_stream(has)
+  if idx_i < 0
+    abi.spin_unlock(&g_acm_lock)
+    return pool.mmsyserr_invalhandle
+  end
+  st = &g_acm_streams[idx_i.to_usize]
+  is_src = (fdw_size & 0x0F) == acm_streamsizef_source
+  s_tag = st.src_fmt.w_format_tag
+  d_tag = st.dst_fmt.w_format_tag
+
+  if s_tag == pool.wave_format_pcm and (d_tag == pool.wave_format_mulaw or d_tag == pool.wave_format_alaw)
+    if is_src
+      out.* = cb_input / 2
+    else
+      out.* = cb_input * 2
+    end
+  elsif (s_tag == pool.wave_format_mulaw or s_tag == pool.wave_format_alaw) and d_tag == pool.wave_format_pcm
+    if is_src
+      out.* = cb_input * 2
+    else
+      out.* = cb_input / 2
+    end
+  elsif s_tag == pool.wave_format_pcm and d_tag == pool.wave_format_ima_adpcm
+    if is_src
+      samples = cb_input / 2
+      out.* = 4 + ((samples + 1) / 2)
+    else
+      out.* = cb_input * 4
+    end
+  elsif (s_tag == pool.wave_format_ima_adpcm or s_tag == pool.wave_format_adpcm) and d_tag == pool.wave_format_pcm
+    if is_src
+      out.* = cb_input * 4 + 8
+    else
+      out.* = pool.max_u32(cb_input / 4, 8)
+    end
+  elsif s_tag == pool.wave_format_gsm610 and d_tag == pool.wave_format_pcm
+    gsm_blk_u32 = gsm610_wav_block_bytes.to_u32
+    gsm_pcm_bytes = (gsm610_wav_block_samples * 2).to_u32
+    if is_src
+      out.* = pool.max_u32(cb_input / gsm_blk_u32, 1) * gsm_pcm_bytes
+    else
+      out.* = pool.max_u32(cb_input / gsm_pcm_bytes, 1) * gsm_blk_u32
+    end
+  elsif s_tag == pool.wave_format_pcm and d_tag == pool.wave_format_gsm610
+    gsm_blk_u32 = gsm610_wav_block_bytes.to_u32
+    gsm_pcm_bytes = (gsm610_wav_block_samples * 2).to_u32
+    if is_src
+      out.* = pool.max_u32(cb_input / gsm_pcm_bytes, 1) * gsm_blk_u32
+    else
+      out.* = pool.max_u32(cb_input / gsm_blk_u32, 1) * gsm_pcm_bytes
+    end
+  else
+    out.* = cb_input * 2
+  end
+
+  abi.spin_unlock(&g_acm_lock)
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_stream_prepare_header_impl(has: Usize, pash: Ptr[AcmStreamHeader]?, fdw_prepare: U32) -> U32
+  if pash == nil
+    return pool.mmsyserr_invalparam
+  end
+  hdr = bitcast[Ptr[AcmStreamHeader]](pash)
+  abi.spin_lock(&g_acm_lock)
+  if find_acm_stream(has) < 0
+    abi.spin_unlock(&g_acm_lock)
+    return pool.mmsyserr_invalhandle
+  end
+  hdr.fdw_status |= acm_streamheader_statusf_prepared
+  abi.spin_unlock(&g_acm_lock)
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_stream_unprepare_header_impl(has: Usize, pash: Ptr[AcmStreamHeader]?, fdw_unprepare: U32) -> U32
+  if pash == nil
+    return pool.mmsyserr_invalparam
+  end
+  hdr = bitcast[Ptr[AcmStreamHeader]](pash)
+  abi.spin_lock(&g_acm_lock)
+  if find_acm_stream(has) < 0
+    abi.spin_unlock(&g_acm_lock)
+    return pool.mmsyserr_invalhandle
+  end
+  hdr.fdw_status &= (acm_streamheader_statusf_prepared ^ 0xFFFFFFFF)
+  abi.spin_unlock(&g_acm_lock)
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_stream_convert_impl(has: Usize, pash: Ptr[AcmStreamHeader]?, fdw_convert: U32) -> U32
+  if pash == nil
+    return pool.mmsyserr_invalparam
+  end
+  hdr = bitcast[Ptr[AcmStreamHeader]](pash)
+  if (hdr.fdw_status & acm_streamheader_statusf_prepared) == 0
+    return pool.acmerr_unprepared
+  end
+  if hdr.pb_src == nil or hdr.pb_dst == nil
+    return pool.mmsyserr_invalparam
+  end
+  src_p = bitcast[Ptr[U8]](hdr.pb_src)
+  dst_p = bitcast[Ptr[U8]](hdr.pb_dst)
+  src_len = hdr.cb_src_length.to_usize
+  dst_len = hdr.cb_dst_length.to_usize
+
+  abi.spin_lock(&g_acm_lock)
+  idx_i = find_acm_stream(has)
+  if idx_i < 0
+    abi.spin_unlock(&g_acm_lock)
+    return pool.mmsyserr_invalhandle
+  end
+  st = &g_acm_streams[idx_i.to_usize]
+  s_tag = st.src_fmt.w_format_tag
+  d_tag = st.dst_fmt.w_format_tag
+
+  if s_tag == pool.wave_format_pcm and d_tag == pool.wave_format_mulaw
+    samples = pool.min_usize(src_len / 2, dst_len)
+    i: Usize = 0
+    while i < samples
+      dst_p[i] = pcm16_to_mulaw(pool.read_i16_le(&src_p[i * 2]))
+      i += 1
+    end
+    hdr.cb_src_length_used = (samples * 2).to_u32
+    hdr.cb_dst_length_used = samples.to_u32
+  elsif s_tag == pool.wave_format_mulaw and d_tag == pool.wave_format_pcm
+    samples = pool.min_usize(src_len, dst_len / 2)
+    i: Usize = 0
+    while i < samples
+      pool.write_i16_le(&dst_p[i * 2], mulaw_to_pcm16(src_p[i]))
+      i += 1
+    end
+    hdr.cb_src_length_used = samples.to_u32
+    hdr.cb_dst_length_used = (samples * 2).to_u32
+  elsif s_tag == pool.wave_format_pcm and d_tag == pool.wave_format_alaw
+    samples = pool.min_usize(src_len / 2, dst_len)
+    i: Usize = 0
+    while i < samples
+      dst_p[i] = pcm16_to_alaw(pool.read_i16_le(&src_p[i * 2]))
+      i += 1
+    end
+    hdr.cb_src_length_used = (samples * 2).to_u32
+    hdr.cb_dst_length_used = samples.to_u32
+  elsif s_tag == pool.wave_format_alaw and d_tag == pool.wave_format_pcm
+    samples = pool.min_usize(src_len, dst_len / 2)
+    i: Usize = 0
+    while i < samples
+      pool.write_i16_le(&dst_p[i * 2], alaw_to_pcm16(src_p[i]))
+      i += 1
+    end
+    hdr.cb_src_length_used = samples.to_u32
+    hdr.cb_dst_length_used = (samples * 2).to_u32
+  elsif s_tag == pool.wave_format_pcm and d_tag == pool.wave_format_ima_adpcm
+    tmp_pcm = StaticArray[I16, 1024].zero()
+    samples = pool.min_usize(src_len / 2, 1024)
+    i: Usize = 0
+    while i < samples
+      tmp_pcm[i] = pool.read_i16_le(&src_p[i * 2])
+      i += 1
+    end
+    written = ima_encode_block_mono(&tmp_pcm[0], samples, dst_p, dst_len)
+    hdr.cb_src_length_used = (samples * 2).to_u32
+    hdr.cb_dst_length_used = written.to_u32
+  elsif s_tag == pool.wave_format_ima_adpcm and d_tag == pool.wave_format_pcm
+    tmp_pcm = StaticArray[I16, 1024].zero()
+    cap = pool.min_usize(dst_len / 2, 1024)
+    decoded = ima_decode_block_mono(src_p, src_len, &tmp_pcm[0], cap)
+    i: Usize = 0
+    while i < decoded
+      pool.write_i16_le(&dst_p[i * 2], tmp_pcm[i])
+      i += 1
+    end
+    hdr.cb_src_length_used = hdr.cb_src_length
+    hdr.cb_dst_length_used = (decoded * 2).to_u32
+  elsif s_tag == pool.wave_format_adpcm and d_tag == pool.wave_format_pcm
+    tmp_pcm = StaticArray[I16, 1024].zero()
+    cap = pool.min_usize(dst_len / 2, 1024)
+    decoded = ms_adpcm_decode_block_mono(src_p, src_len, &tmp_pcm[0], cap)
+    i: Usize = 0
+    while i < decoded
+      pool.write_i16_le(&dst_p[i * 2], tmp_pcm[i])
+      i += 1
+    end
+    hdr.cb_src_length_used = hdr.cb_src_length
+    hdr.cb_dst_length_used = (decoded * 2).to_u32
+  elsif s_tag == pool.wave_format_gsm610 and d_tag == pool.wave_format_pcm
+    tmp_pcm = StaticArray[I16, 320].zero()
+    if src_len >= gsm610_wav_block_bytes and dst_len >= gsm610_wav_block_samples * 2
+      decoded = gsm610_decode_wav_block(src_p, src_len, &tmp_pcm[0], gsm610_wav_block_samples)
+      i: Usize = 0
+      while i < decoded
+        pool.write_i16_le(&dst_p[i * 2], tmp_pcm[i])
+        i += 1
+      end
+      hdr.cb_src_length_used = gsm610_wav_block_bytes.to_u32
+      hdr.cb_dst_length_used = (decoded * 2).to_u32
+    else
+      hdr.cb_src_length_used = 0
+      hdr.cb_dst_length_used = 0
+    end
+  elsif s_tag == pool.wave_format_pcm and d_tag == pool.wave_format_gsm610
+    tmp_pcm = StaticArray[I16, 320].zero()
+    samples = pool.min_usize(src_len / 2, gsm610_wav_block_samples)
+    i: Usize = 0
+    while i < samples
+      tmp_pcm[i] = pool.read_i16_le(&src_p[i * 2])
+      i += 1
+    end
+    written = gsm610_encode_wav_block(&tmp_pcm[0], samples, dst_p, dst_len)
+    hdr.cb_src_length_used = (samples * 2).to_u32
+    hdr.cb_dst_length_used = written.to_u32
+  else
+    n = pool.min_usize(src_len, dst_len)
+    if s_tag == pool.wave_format_mpeglayer3
+      pool.zero_bytes(dst_p, n)
+    else
+      pool.copy_bytes(dst_p, src_p, n)
+    end
+    hdr.cb_src_length_used = n.to_u32
+    hdr.cb_dst_length_used = n.to_u32
+  end
+
+  hdr.fdw_status |= acm_streamheader_statusf_done
+  abi.spin_unlock(&g_acm_lock)
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_stream_close_impl(has: Usize, fdw_close: U32) -> U32
+  abi.spin_lock(&g_acm_lock)
+  idx_i = find_acm_stream(has)
+  if idx_i < 0
+    abi.spin_unlock(&g_acm_lock)
+    return pool.mmsyserr_invalhandle
+  end
+  g_acm_streams[idx_i.to_usize].in_use = false
+  abi.spin_unlock(&g_acm_lock)
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_driver_enum_impl(
+  cb: (@[nogc] @[callconv("winapi")] Fn(Usize, Usize, U32) -> I32)?,
+  dw_inst: Usize,
+  fdw_enum: U32
+) -> U32
+  if cb == nil
+    return pool.mmsyserr_invalparam
+  end
+  func = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, Usize, U32) -> I32](cb)
+  i: Usize = 0
+  while i < acm_driver_count
+    if func(acm_drv_id(i), dw_inst, 0x00000001) == 0
+      break
+    end
+    i += 1
+  end
+  pool.mmsyserr_noerror
+end
+
+@[nogc]
+def acm_driver_details_a_impl(hadid: Usize, padd: Ptr[AcmDriverDetailsA]?, fdw_details: U32) -> U32
+  if padd == nil
+    return pool.mmsyserr_invalparam
+  end
+  out = bitcast[Ptr[AcmDriverDetailsA]](padd)
+  i: Usize = 0
+  while i < acm_driver_count
+    if acm_drv_id(i) == hadid or hadid == 0
+      out.fcc_type = 0x63647561
+      out.fcc_comp = 0
+      out.w_mid = 1
+      out.w_pid = acm_drv_tag(i)
+      out.vdw_acm = acm_get_version_impl()
+      out.vdw_driver = 0x01000000
+      out.fdw_support = 0x00000001
+      out.c_format_tags = 2
+      out.c_filter_tags = 0
+      out.hicon = 0
+      _ = pool.copy_ascii(acm_drv_short_name(i), &out.sz_short_name[0], 32)
+      _ = pool.copy_ascii(acm_drv_long_name(i), &out.sz_long_name[0], 128)
+      _ = pool.copy_ascii("Copyright (c) 2026 buntatoes", &out.sz_copyright[0], 80)
+      _ = pool.copy_ascii("BSD-3-Clause", &out.sz_licensing[0], 128)
+      _ = pool.copy_ascii("From-scratch Vodka ACM audio codec", &out.sz_features[0], 512)
+      return pool.mmsyserr_noerror
+    end
+    i += 1
+  end
+  pool.mmsyserr_invalhandle
+end
+
+@[nogc]
+def acm_driver_details_w_impl(hadid: Usize, padd: Ptr[AcmDriverDetailsW]?, fdw_details: U32) -> U32
+  if padd == nil
+    return pool.mmsyserr_invalparam
+  end
+  out = bitcast[Ptr[AcmDriverDetailsW]](padd)
+  i: Usize = 0
+  while i < acm_driver_count
+    if acm_drv_id(i) == hadid or hadid == 0
+      out.fcc_type = 0x63647561
+      out.fcc_comp = 0
+      out.w_mid = 1
+      out.w_pid = acm_drv_tag(i)
+      out.vdw_acm = acm_get_version_impl()
+      out.vdw_driver = 0x01000000
+      out.fdw_support = 0x00000001
+      out.c_format_tags = 2
+      out.c_filter_tags = 0
+      out.hicon = 0
+      _ = pool.copy_utf16(acm_drv_short_name(i), &out.sz_short_name[0], 32)
+      _ = pool.copy_utf16(acm_drv_long_name(i), &out.sz_long_name[0], 128)
+      _ = pool.copy_utf16("Copyright (c) 2026 buntatoes", &out.sz_copyright[0], 80)
+      _ = pool.copy_utf16("BSD-3-Clause", &out.sz_licensing[0], 128)
+      _ = pool.copy_utf16("From-scratch Vodka ACM audio codec", &out.sz_features[0], 512)
+      return pool.mmsyserr_noerror
+    end
+    i += 1
+  end
+  pool.mmsyserr_invalhandle
+end
+
+@[nogc]
+def generic_acm_driver_proc(drv_index: Usize, dw_driver_id: Usize, hdrvr: Usize, u_msg: U32, lparam1: Isize, lparam2: Isize) -> Isize
+  if u_msg == drv_load or u_msg == drv_enable or u_msg == drv_disable or u_msg == drv_free or u_msg == drv_close
+    return 1
+  elsif u_msg == drv_open
+    return acm_drv_id(drv_index).to_isize
+  elsif u_msg == drv_queryconfigure
+    return 0
+  elsif u_msg == acmdm_driver_details
+    if lparam1 != 0
+      p = bitcast[Ptr[AcmDriverDetailsW]](lparam1.to_usize)
+      _ = acm_driver_details_w_impl(acm_drv_id(drv_index), p, 0)
+    end
+    return 0
+  elsif u_msg == acmdm_driver_about
+    return pool.mmsyserr_notsupported.to_isize
+  end
+  0
+end

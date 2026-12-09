@@ -28,7 +28,7 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_PRIVATE: c_int = 2;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = os_thunks.POSIX_MAP_ANON;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 
 extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;

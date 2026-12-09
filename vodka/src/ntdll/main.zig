@@ -131,6 +131,11 @@ fn pathExists(allocator: std.mem.Allocator, p: []const u8) bool {
 }
 
 fn selfBinDirAlloc(allocator: std.mem.Allocator) ?[]u8 {
+    var self_buf: [4096]u8 = undefined;
+    if (os_thunks.selfExePathZ(&self_buf)) |se| {
+        const dir = std.fs.path.dirname(se) orelse ".";
+        return allocator.dupe(u8, dir) catch null;
+    }
     const p = realpath("/proc/self/exe", null) orelse return null;
     defer free(@ptrCast(p));
     const span = std.mem.span(p);

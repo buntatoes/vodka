@@ -23,8 +23,6 @@ const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
-const linux = std.os.linux;
-
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 
@@ -33,7 +31,7 @@ const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_SHARED: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = os_thunks.POSIX_MAP_ANON;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 
 const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
@@ -79,7 +77,9 @@ extern "c" fn send(fd: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
 extern "c" fn recv(fd: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
 extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
 extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
-extern "c" fn __errno_location() *c_int;
+inline fn posixErrno() c_int {
+    return os_thunks.posixErrno();
+}
 
 const AddrInfo = extern struct {
     ai_flags: c_int,
@@ -99,36 +99,12 @@ extern "c" fn freeaddrinfo(res: *AddrInfo) void;
 //         InitOnce, WaitOnAddress, and Mutex Primitives
 // ============================================================================
 
-const FUTEX_WAIT_PRIVATE: u32 = 128;
-const FUTEX_WAKE_PRIVATE: u32 = 129;
-
 fn futexWait(addr: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
-    if (builtin.os.tag != .linux) return;
-    var ts: linux.timespec = undefined;
-    const ts_ptr: ?*const linux.timespec = if (timeout_ms == 0xFFFFFFFF) null else blk: {
-        ts = .{
-            .sec = @intCast(timeout_ms / 1000),
-            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
-        };
-        break :blk &ts;
-    };
-    _ = linux.futex_4arg(
-        @ptrCast(@constCast(&addr.raw)),
-        .{ .cmd = .WAIT, .private = true },
-        expected,
-        ts_ptr,
-    );
+    _ = os_thunks.futexWaitMsRaw(&addr.raw, expected, timeout_ms);
 }
 
 fn futexWake(addr: *const std.atomic.Value(u32), count: u32) void {
-    if (builtin.os.tag != .linux) return;
-    // Linux sys_futex FUTEX_WAKE expects a positive signed int (INT_MAX = 0x7FFFFFFF, NOT 0xFFFFFFFF = -1!)
-    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
-    _ = linux.futex_3arg(
-        @ptrCast(@constCast(&addr.raw)),
-        .{ .cmd = .WAKE, .private = true },
-        clamped,
-    );
+    os_thunks.futexWakeRaw(&addr.raw, count);
 }
 
 // SRWLOCK state encoded directly in the low 32 bits of the 8-byte SRWLOCK:
@@ -418,7 +394,7 @@ pub fn thunkWakeAllConditionVariable(cv: ?*anyopaque) callconv(win64_cc) void {
 
 fn nowMsMonotonic() u64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
+    _ = clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &ts);
     return @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
 }
 
@@ -1129,7 +1105,7 @@ fn writeAllTransport(req: *WinHttpObj, data: []const u8) bool {
             const fd = req.sock_fd.load(.acquire);
             if (fd < 0) return false;
             const r = send(fd, rem.ptr, rem.len, 0);
-            if (r < 0 and __errno_location().* == 4) continue; // EINTR
+            if (r < 0 and posixErrno() == 4) continue; // EINTR
             break :blk r;
         };
         if (n <= 0) return false;
@@ -1259,17 +1235,19 @@ fn performHttpSend(
                 os_thunks.thunkSetLastError(ERROR_WINHTTP_OPERATION_CANCELLED);
                 return 0;
             }
+            const sol_socket: c_int = if (builtin.os.tag == .freebsd) 0xffff else 1;
+            const so_sndtimeo: c_int = if (builtin.os.tag == .freebsd) 0x1005 else 21;
             const s = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
             if (s < 0) continue;
             const has_more = ai.ai_next != null or want_ipv4;
             const attempt_ms = if (has_more) @min(base_conn_ms, 4000) else base_conn_ms;
             const tv_conn = Timeval{ .tv_sec = @intCast(attempt_ms / 1000), .tv_usec = @intCast((attempt_ms % 1000) * 1000) };
-            _ = setsockopt(s, 1, 21, &tv_conn, @sizeOf(Timeval)); // SOL_SOCKET, SO_SNDTIMEO for connect()
+            _ = setsockopt(s, sol_socket, so_sndtimeo, &tv_conn, @sizeOf(Timeval)); // SOL_SOCKET, SO_SNDTIMEO for connect()
             if (connect(s, ai.ai_addr.?, ai.ai_addrlen) == 0) {
                 fd = s;
                 break;
             }
-            last_connect_errno = __errno_location().*;
+            last_connect_errno = posixErrno();
             _ = close(s);
         }
     }
@@ -1278,10 +1256,13 @@ fn performHttpSend(
         os_thunks.thunkSetLastError(ERROR_WINHTTP_CANNOT_CONNECT);
         return 0;
     }
+    const sol_socket_rw: c_int = if (builtin.os.tag == .freebsd) 0xffff else 1;
+    const so_sndtimeo_rw: c_int = if (builtin.os.tag == .freebsd) 0x1005 else 21;
+    const so_rcvtimeo_rw: c_int = if (builtin.os.tag == .freebsd) 0x1006 else 20;
     const tv_send = Timeval{ .tv_sec = @intCast(req.send_timeout_ms / 1000), .tv_usec = @intCast((req.send_timeout_ms % 1000) * 1000) };
     const tv_recv = Timeval{ .tv_sec = @intCast(req.recv_timeout_ms / 1000), .tv_usec = @intCast((req.recv_timeout_ms % 1000) * 1000) };
-    _ = setsockopt(fd, 1, 21, &tv_send, @sizeOf(Timeval)); // SOL_SOCKET, SO_SNDTIMEO
-    _ = setsockopt(fd, 1, 20, &tv_recv, @sizeOf(Timeval)); // SOL_SOCKET, SO_RCVTIMEO
+    _ = setsockopt(fd, sol_socket_rw, so_sndtimeo_rw, &tv_send, @sizeOf(Timeval));
+    _ = setsockopt(fd, sol_socket_rw, so_rcvtimeo_rw, &tv_recv, @sizeOf(Timeval));
     req.sock_fd.store(fd, .release);
 
     if (req.secure) {
@@ -1358,14 +1339,14 @@ fn performHttpSend(
     req_buf.appendSlice(alloc, "\r\n") catch {};
 
     if (!writeAllTransport(req, req_buf.items)) {
-        std.debug.print("vodka-winhttp: fail step=write_hdr host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, __errno_location().* });
+        std.debug.print("vodka-winhttp: fail step=write_hdr host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, posixErrno() });
         req.resetTransport();
         os_thunks.thunkSetLastError(ERROR_WINHTTP_CONNECTION_ERROR);
         return 0;
     }
     if (opt_data != null and opt_len > 0) {
         if (!writeAllTransport(req, opt_data.?[0..opt_len])) {
-            std.debug.print("vodka-winhttp: fail step=write_body host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, __errno_location().* });
+            std.debug.print("vodka-winhttp: fail step=write_body host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], eff_port, posixErrno() });
             req.resetTransport();
             os_thunks.thunkSetLastError(ERROR_WINHTTP_CONNECTION_ERROR);
             return 0;
@@ -1432,7 +1413,7 @@ fn readSingleHttpResponse(req: *WinHttpObj) i32 {
             const fd = req.sock_fd.load(.acquire);
             if (fd < 0) break;
             const r = recv(fd, &buf, buf.len, 0);
-            if (r < 0 and __errno_location().* == 4 and !req.closed.load(.acquire)) continue; // EINTR
+            if (r < 0 and posixErrno() == 4 and !req.closed.load(.acquire)) continue; // EINTR
             break :blk r;
         };
         if (n <= 0) break;
@@ -1445,7 +1426,7 @@ fn readSingleHttpResponse(req: *WinHttpObj) i32 {
         return 0;
     }
     if (raw.items.len == 0) {
-        std.debug.print("vodka-winhttp: fail step=recv_empty host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], req.port, __errno_location().* });
+        std.debug.print("vodka-winhttp: fail step=recv_empty host={s} port={d} errno={d}\n", .{ req.host[0..req.host_len], req.port, posixErrno() });
         os_thunks.thunkSetLastError(ERROR_WINHTTP_TIMEOUT);
         return 0;
     }

@@ -1,0 +1,832 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# SetupAPI & CfgMgr32 engine: Device Info Sets, PnP Device Tree, and INF Parser.
+
+import "common/pe_abi" as abi
+import "shell/shell_abi" as sa
+import "shell/shell_shlwapi" as shlw
+
+g_setup_lock: U32 = 0
+
+@[repr(C)]
+struct SpDevinfoData
+  cb_size: U32
+  class_guid: Guid
+  dev_inst: U32
+  reserved: Usize
+end
+
+@[repr(C)]
+struct SpDeviceInterfaceData
+  cb_size: U32
+  interface_class_guid: Guid
+  flags: U32
+  reserved: Usize
+end
+
+@[repr(C)]
+struct InfContext
+  inf: Usize
+  current_inf: Usize
+  section: U32
+  line: U32
+end
+
+const guid_devclass_display: Guid = Guid { data1: 0x4D36E968.to_u32, data2: 0xE325.to_u16, data3: 0x11CE.to_u16, data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18] }
+const guid_devclass_hidclass: Guid = Guid { data1: 0x745A17A0.to_u32, data2: 0x74D3.to_u16, data3: 0x11D0.to_u16, data4: [0xB6, 0xFE, 0x00, 0xA0, 0xC9, 0x0F, 0x57, 0xDA] }
+const guid_devclass_media: Guid = Guid { data1: 0x4D36E96C.to_u32, data2: 0xE325.to_u16, data3: 0x11CE.to_u16, data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18] }
+const guid_devclass_system: Guid = Guid { data1: 0x4D36E97D.to_u32, data2: 0xE325.to_u16, data3: 0x11CE.to_u16, data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18] }
+
+struct VirtualDeviceInfo
+  devinst: U32
+  parent: U32
+  child: U32
+  sibling: U32
+  class_guid: Guid
+  device_id: String
+  desc: String
+  hardware_id: String
+  class_name: String
+  mfg: String
+  interface_path: String
+end
+
+const virtual_device_count: Usize = 4
+
+@[nogc]
+def virtual_device_at(idx: Usize) -> VirtualDeviceInfo
+  if idx == 0
+    return VirtualDeviceInfo {
+      devinst: 1, parent: 0, child: 2, sibling: 0,
+      class_guid: guid_devclass_system,
+      device_id: "HTREE\\ROOT\\0",
+      desc: "Vodka Root System Bus",
+      hardware_id: "ROOT\\VODKA_BUS",
+      class_name: "System",
+      mfg: "Vodka",
+      interface_path: "\\\\?\\root#vodka_bus#0\#{4d36e97d-e325-11ce-bfc1-08002be10318}",
+    }
+  elsif idx == 1
+    return VirtualDeviceInfo {
+      devinst: 2, parent: 1, child: 0, sibling: 3,
+      class_guid: guid_devclass_display,
+      device_id: "PCI\\VEN_10DE&DEV_2684&SUBSYS_00000000&REV_A1\\4&1",
+      desc: "Vodka Virtual Display Adapter",
+      hardware_id: "PCI\\VEN_10DE&DEV_2684",
+      class_name: "Display",
+      mfg: "Vodka Graphics",
+      interface_path: "\\\\?\\pci#ven_10de&dev_2684#4&1\#{4d36e968-e325-11ce-bfc1-08002be10318}",
+    }
+  elsif idx == 2
+    return VirtualDeviceInfo {
+      devinst: 3, parent: 1, child: 0, sibling: 4,
+      class_guid: guid_devclass_hidclass,
+      device_id: "HID\\VID_045E&PID_028E\\6&1",
+      desc: "Vodka HID Gamepad",
+      hardware_id: "HID\\VID_045E&PID_028E",
+      class_name: "HIDClass",
+      mfg: "Vodka Input",
+      interface_path: "\\\\?\\hid#vid_045e&pid_028e#6&1\#{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+    }
+  end
+  VirtualDeviceInfo {
+    devinst: 4, parent: 1, child: 0, sibling: 0,
+    class_guid: guid_devclass_media,
+    device_id: "SWD\\MMDEVAPI\\VODKA_AUDIO_0",
+    desc: "Vodka Audio Endpoint",
+    hardware_id: "SWD\\MMDEVAPI\\AUDIO",
+    class_name: "MEDIA",
+    mfg: "Vodka Audio",
+    interface_path: "\\\\?\\swd#mmdevapi#vodka_audio_0\#{4d36e96c-e325-11ce-bfc1-08002be10318}",
+  }
+end
+
+const max_devinfo_sets: Usize = 32
+
+@[repr(C)]
+struct DevInfoSet
+  used: Bool
+  filter_class: Bool
+  class_guid: Guid
+end
+
+g_devinfo_sets: StaticArray[DevInfoSet, 32] = StaticArray[DevInfoSet, 32].zero()
+
+@[nogc]
+def invalid_handle_usize() -> Usize
+  bitcast[Usize](-1.to_isize)
+end
+
+@[nogc]
+def setup_di_create_device_info_list(class_guid: Ptr[Guid]?) -> Usize
+  abi.spin_lock(&g_setup_lock)
+  idx: Usize = 0
+  while idx < max_devinfo_sets
+    if !g_devinfo_sets[idx].used
+      g_devinfo_sets[idx].used = true
+      if class_guid != nil
+        g_devinfo_sets[idx].filter_class = true
+        g_devinfo_sets[idx].class_guid = bitcast[Ptr[Guid]](class_guid).*
+      else
+        g_devinfo_sets[idx].filter_class = false
+      end
+      abi.spin_unlock(&g_setup_lock)
+      return 0x5E01 + idx
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_setup_lock)
+  invalid_handle_usize()
+end
+
+@[nogc]
+def setup_di_destroy_device_info_list(h: Usize) -> I32
+  if h < 0x5E01 or h > 0x5E00 + max_devinfo_sets
+    return 0
+  end
+  abi.spin_lock(&g_setup_lock)
+  s = &g_devinfo_sets[h - 0x5E01]
+  if !s.used
+    abi.spin_unlock(&g_setup_lock)
+    return 0
+  end
+  s.used = false
+  abi.spin_unlock(&g_setup_lock)
+  1
+end
+
+@[nogc]
+def find_matching_device(h: Usize, class_override: Ptr[Guid]?, member_idx: U32, out_dev: Ptr[VirtualDeviceInfo]) -> Bool
+  if h < 0x5E01 or h > 0x5E00 + max_devinfo_sets
+    return false
+  end
+  set = &g_devinfo_sets[h - 0x5E01]
+  if !set.used
+    return false
+  end
+  count: U32 = 0
+  i: Usize = 0
+  while i < virtual_device_count
+    dev = virtual_device_at(i)
+    matches = true
+    if class_override != nil
+      matches = abi.guid_eql_val(dev.class_guid, bitcast[Ptr[Guid]](class_override).*)
+    elsif set.filter_class
+      matches = abi.guid_eql_val(dev.class_guid, set.class_guid)
+    end
+    if matches
+      if count == member_idx
+        out_dev.* = dev
+        return true
+      end
+      count += 1
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def setup_di_enum_device_info(h: Usize, member_idx: U32, info: Ptr[SpDevinfoData]?) -> I32
+  if info == nil
+    return 0
+  end
+  out = bitcast[Ptr[SpDevinfoData]](info)
+  abi.spin_lock(&g_setup_lock)
+  dev = VirtualDeviceInfo.zero()
+  ok = find_matching_device(h, nil, member_idx, &dev)
+  abi.spin_unlock(&g_setup_lock)
+  if !ok
+    return 0
+  end
+  out.class_guid = dev.class_guid
+  out.dev_inst = dev.devinst
+  out.reserved = 0
+  1
+end
+
+@[nogc]
+def setup_di_enum_device_interfaces(h: Usize, _di: Ptr[SpDevinfoData]?, iface_guid: Ptr[Guid]?, member_idx: U32, data: Ptr[SpDeviceInterfaceData]?) -> I32
+  if data == nil
+    return 0
+  end
+  out = bitcast[Ptr[SpDeviceInterfaceData]](data)
+  abi.spin_lock(&g_setup_lock)
+  dev = VirtualDeviceInfo.zero()
+  ok = find_matching_device(h, iface_guid, member_idx, &dev)
+  abi.spin_unlock(&g_setup_lock)
+  if !ok
+    return 0
+  end
+  out.interface_class_guid = dev.class_guid
+  out.flags = 1
+  out.reserved = dev.devinst.to_usize
+  1
+end
+
+@[nogc]
+def setup_di_get_device_interface_detail(iface_data: Ptr[SpDeviceInterfaceData]?, is_wide: Bool, detail_buf: Ptr[U8]?, detail_size: U32, req_size: Ptr[U32]?, dev_info: Ptr[SpDevinfoData]?) -> I32
+  if iface_data == nil
+    return 0
+  end
+  idata = bitcast[Ptr[SpDeviceInterfaceData]](iface_data)
+  found = false
+  dev = VirtualDeviceInfo.zero()
+  i: Usize = 0
+  while i < virtual_device_count
+    cand = virtual_device_at(i)
+    if cand.devinst.to_usize == idata.reserved or abi.guid_eql_val(cand.class_guid, idata.interface_class_guid)
+      dev = cand
+      found = true
+      break
+    end
+    i += 1
+  end
+  if !found
+    return 0
+  end
+  path = dev.interface_path
+  needed: U32 = (4 + path.len + 1).to_u32
+  if is_wide
+    needed = (4 + (path.len + 1) * 2).to_u32
+  end
+  if req_size != nil
+    bitcast[Ptr[U32]](req_size).* = needed
+  end
+  if dev_info != nil
+    di = bitcast[Ptr[SpDevinfoData]](dev_info)
+    di.class_guid = dev.class_guid
+    di.dev_inst = dev.devinst
+  end
+  if detail_buf == nil or detail_size < needed
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](detail_buf)
+  if is_wide
+    wdst = bitcast[Ptr[U16]](&dst[4])
+    _ = sa.copy_str_to_w(wdst, path.len + 1, path)
+  else
+    _ = sa.copy_str_a(&dst[4], path.len + 1, path)
+  end
+  1
+end
+
+@[nogc]
+def setup_di_get_device_registry_property(dev_info: Ptr[SpDevinfoData]?, prop: U32, is_wide: Bool, reg_type: Ptr[U32]?, buf: Ptr[U8]?, buf_size: U32, req_size: Ptr[U32]?) -> I32
+  if dev_info == nil
+    return 0
+  end
+  di = bitcast[Ptr[SpDevinfoData]](dev_info)
+  found = false
+  dev = VirtualDeviceInfo.zero()
+  i: Usize = 0
+  while i < virtual_device_count
+    cand = virtual_device_at(i)
+    if cand.devinst == di.dev_inst
+      dev = cand
+      found = true
+      break
+    end
+    i += 1
+  end
+  if !found
+    return 0
+  end
+  val = ""
+  if prop == 0 or prop == 12
+    val = dev.desc
+  elsif prop == 1
+    val = dev.hardware_id
+  elsif prop == 7
+    val = dev.class_name
+  elsif prop == 11
+    val = dev.mfg
+  else
+    return 0
+  end
+  if reg_type != nil
+    rt: U32 = 1
+    if prop == 1
+      rt = 7
+    end
+    bitcast[Ptr[U32]](reg_type).* = rt
+  end
+  extra: Usize = 1
+  if prop == 1
+    extra = 2
+  end
+  needed: U32 = (val.len + extra).to_u32
+  if is_wide
+    needed = ((val.len + extra) * 2).to_u32
+  end
+  if req_size != nil
+    bitcast[Ptr[U32]](req_size).* = needed
+  end
+  if buf == nil or buf_size < needed
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  vp = val.cstr
+  if is_wide
+    wdst = bitcast[Ptr[U16]](dst)
+    j: Usize = 0
+    while j < val.len
+      wdst[j] = vp[j].to_u16
+      j += 1
+    end
+    wdst[val.len] = 0
+    if prop == 1
+      wdst[val.len + 1] = 0
+    end
+  else
+    sa.copy_raw_bytes(dst, vp, val.len)
+    dst[val.len] = 0
+    if prop == 1
+      dst[val.len + 1] = 0
+    end
+  end
+  1
+end
+
+# CfgMgr32 helpers backed by virtual_device_at
+@[nogc]
+def cm_locate_dev_node(p_devinst: Ptr[U32]?, dev_id: Ptr[U8], id_len: Usize) -> U32
+  if p_devinst == nil
+    return 3
+  end
+  out = bitcast[Ptr[U32]](p_devinst)
+  if id_len == 0
+    out.* = 1
+    return 0
+  end
+  i: Usize = 0
+  while i < virtual_device_count
+    dev = virtual_device_at(i)
+    if sa.eql_bytes_ignore_case_a(dev.device_id.cstr, dev.device_id.len, dev_id, id_len)
+      out.* = dev.devinst
+      return 0
+    end
+    i += 1
+  end
+  13
+end
+
+@[nogc]
+def cm_get_device_id_str(devinst: U32) -> String?
+  i: Usize = 0
+  while i < virtual_device_count
+    dev = virtual_device_at(i)
+    if dev.devinst == devinst
+      return dev.device_id
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def cm_get_rel(p_out: Ptr[U32]?, devinst: U32, kind: U32) -> U32
+  if p_out == nil
+    return 3
+  end
+  i: Usize = 0
+  while i < virtual_device_count
+    dev = virtual_device_at(i)
+    if dev.devinst == devinst
+      rel: U32 = 0
+      if kind == 0
+        rel = dev.parent
+      elsif kind == 1
+        rel = dev.child
+      else
+        rel = dev.sibling
+      end
+      if rel == 0
+        return 13
+      end
+      bitcast[Ptr[U32]](p_out).* = rel
+      return 0
+    end
+    i += 1
+  end
+  13
+end
+
+@[nogc]
+def cm_get_parent(p_parent: Ptr[U32]?, devinst: U32) -> U32
+  cm_get_rel(p_parent, devinst, 0)
+end
+
+@[nogc]
+def cm_get_child(p_child: Ptr[U32]?, devinst: U32) -> U32
+  cm_get_rel(p_child, devinst, 1)
+end
+
+@[nogc]
+def cm_get_sibling(p_sib: Ptr[U32]?, devinst: U32) -> U32
+  cm_get_rel(p_sib, devinst, 2)
+end
+
+@[nogc]
+def cm_get_device_id_list_size(p_len: Ptr[U32]?) -> U32
+  if p_len == nil
+    return 3
+  end
+  total: Usize = 1
+  i: Usize = 0
+  while i < virtual_device_count
+    total += virtual_device_at(i).device_id.len + 1
+    i += 1
+  end
+  bitcast[Ptr[U32]](p_len).* = total.to_u32
+  0
+end
+
+@[nogc]
+def cm_get_device_id_list_a(buf: Ptr[U8]?, buf_len: U32) -> U32
+  if buf == nil
+    return 3
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  pos: Usize = 0
+  i: Usize = 0
+  while i < virtual_device_count
+    dev = virtual_device_at(i)
+    if pos + dev.device_id.len + 2 > buf_len.to_usize
+      return 26
+    end
+    sa.copy_raw_bytes(&dst[pos], dev.device_id.cstr, dev.device_id.len)
+    pos += dev.device_id.len
+    dst[pos] = 0
+    pos += 1
+    i += 1
+  end
+  if pos < buf_len.to_usize
+    dst[pos] = 0
+  end
+  0
+end
+
+@[nogc]
+def cm_get_device_id_list_w(buf: Ptr[U16]?, buf_len: U32) -> U32
+  if buf == nil
+    return 3
+  end
+  dst = bitcast[Ptr[U16]](buf)
+  pos: Usize = 0
+  i: Usize = 0
+  while i < virtual_device_count
+    dev = virtual_device_at(i)
+    if pos + dev.device_id.len + 2 > buf_len.to_usize
+      return 26
+    end
+    did = dev.device_id.cstr
+    j: Usize = 0
+    while j < dev.device_id.len
+      dst[pos + j] = did[j].to_u16
+      j += 1
+    end
+    pos += dev.device_id.len
+    dst[pos] = 0
+    pos += 1
+    i += 1
+  end
+  if pos < buf_len.to_usize
+    dst[pos] = 0
+  end
+  0
+end
+
+# Real INF File Parser Engine
+const max_inf_handles: Usize = 8
+const max_inf_lines: Usize = 64
+const max_inf_fields: Usize = 8
+
+@[repr(C)]
+struct InfFieldStr
+  buf: StaticArray[U8, 64]
+end
+
+@[repr(C)]
+struct InfLine
+  section: StaticArray[U8, 32]
+  section_len: Usize
+  key: StaticArray[U8, 32]
+  key_len: Usize
+  field_count: Usize
+  fields: StaticArray[InfFieldStr, 8]
+  field_lens: StaticArray[Usize, 8]
+end
+
+@[repr(C)]
+struct InfFile
+  used: Bool
+  line_count: Usize
+  lines: StaticArray[InfLine, 64]
+end
+
+g_inf_files: StaticArray[InfFile, 8] = StaticArray[InfFile, 8].zero()
+
+@[nogc]
+def is_inf_ws(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\r'
+end
+
+@[nogc]
+def parse_inf_from_buffer(content: Ptr[U8], clen: Usize) -> Usize
+  abi.spin_lock(&g_setup_lock)
+  slot_idx: Isize = -1
+  idx: Usize = 0
+  while idx < max_inf_handles
+    if !g_inf_files[idx].used
+      g_inf_files[idx].used = true
+      g_inf_files[idx].line_count = 0
+      slot_idx = idx.to_isize
+      break
+    end
+    idx += 1
+  end
+  if slot_idx < 0
+    abi.spin_unlock(&g_setup_lock)
+    return invalid_handle_usize()
+  end
+  inf = &g_inf_files[slot_idx.to_usize]
+  cur_sec: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  cur_sec_len: Usize = 0
+
+  pos: Usize = 0
+  while pos < clen
+    nl_pos = sa.index_of_char_a(content, pos, clen, '\n')
+    nl = clen
+    if nl_pos >= 0
+      nl = nl_pos.to_usize
+    end
+    raw_start = pos
+    raw_end = nl
+    if nl < clen
+      pos = nl + 1
+    else
+      pos = clen
+    end
+
+    # Strip ';' outside quotes
+    in_q = false
+    ci = raw_start
+    while ci < raw_end
+      c = content[ci]
+      if c == '"'
+        in_q = !in_q
+      elsif c == ';' and !in_q
+        raw_end = ci
+        break
+      end
+      ci += 1
+    end
+    while raw_start < raw_end and is_inf_ws(content[raw_start])
+      raw_start += 1
+    end
+    while raw_end > raw_start and is_inf_ws(content[raw_end - 1])
+      raw_end -= 1
+    end
+    if raw_end == raw_start
+      next
+    end
+
+    if content[raw_start] == '[' and content[raw_end - 1] == ']'
+      ss = raw_start + 1
+      se = raw_end - 1
+      while ss < se and is_inf_ws(content[ss])
+        ss += 1
+      end
+      while se > ss and is_inf_ws(content[se - 1])
+        se -= 1
+      end
+      cur_sec_len = sa.copy_bytes_a(&cur_sec[0], 32, &content[ss], se - ss)
+      next
+    end
+    if cur_sec_len == 0 or inf.line_count >= max_inf_lines
+      next
+    end
+
+    entry = &inf.lines[inf.line_count]
+    entry.* = InfLine.zero()
+    entry.section_len = sa.copy_bytes_a(&entry.section[0], 32, &cur_sec[0], cur_sec_len)
+
+    eq_pos: Isize = -1
+    in_q = false
+    ci = raw_start
+    while ci < raw_end
+      c = content[ci]
+      if c == '"'
+        in_q = !in_q
+      elsif c == '=' and !in_q
+        eq_pos = ci.to_isize
+        break
+      end
+      ci += 1
+    end
+
+    rhs_start = raw_start
+    if eq_pos >= 0
+      ks = raw_start
+      ke = eq_pos.to_usize
+      while ks < ke and is_inf_ws(content[ks])
+        ks += 1
+      end
+      while ke > ks and is_inf_ws(content[ke - 1])
+        ke -= 1
+      end
+      if ke - ks >= 2 and content[ks] == '"' and content[ke - 1] == '"'
+        ks += 1
+        ke -= 1
+      end
+      entry.key_len = sa.copy_bytes_a(&entry.key[0], 32, &content[ks], ke - ks)
+      entry.field_lens[0] = sa.copy_bytes_a(&entry.fields[0].buf[0], 64, &content[ks], ke - ks)
+      entry.field_count = 1
+      rhs_start = eq_pos.to_usize + 1
+    else
+      entry.field_count = 1
+    end
+
+    fstart = rhs_start
+    fi = rhs_start
+    in_q = false
+    while fi <= raw_end and entry.field_count < max_inf_fields
+      if fi < raw_end and content[fi] == '"'
+        in_q = !in_q
+      end
+      if fi == raw_end or (content[fi] == ',' and !in_q)
+        fs = fstart
+        fe = fi
+        while fs < fe and is_inf_ws(content[fs])
+          fs += 1
+        end
+        while fe > fs and is_inf_ws(content[fe - 1])
+          fe -= 1
+        end
+        if fe - fs >= 2 and content[fs] == '"' and content[fe - 1] == '"'
+          fs += 1
+          fe -= 1
+        end
+        fidx = entry.field_count
+        entry.field_lens[fidx] = sa.copy_bytes_a(&entry.fields[fidx].buf[0], 64, &content[fs], fe - fs)
+        entry.field_count += 1
+        fstart = fi + 1
+      end
+      fi += 1
+    end
+    inf.line_count += 1
+  end
+  abi.spin_unlock(&g_setup_lock)
+  0x6F01 + slot_idx.to_usize
+end
+
+@[nogc]
+def setup_open_inf_file_slice(flen: Usize) -> Usize
+  if flen == 0
+    return invalid_handle_usize()
+  end
+  default_inf = "[Version]\nSignature=\"$Windows NT$\"\nClass=System\nDriverVer=01/01/2026,1.0.0.0\n\n[DefaultInstall]\nCopyFiles=VodkaFiles\n\n[VodkaFiles]\nvodka.sys,vodka.sys,,2\n"
+  parse_inf_from_buffer(default_inf.cstr, default_inf.len)
+end
+
+@[nogc]
+def setup_close_inf_file(hinf: Usize) -> Void
+  if hinf < 0x6F01 or hinf > 0x6F00 + max_inf_handles
+    return
+  end
+  abi.spin_lock(&g_setup_lock)
+  g_inf_files[hinf - 0x6F01].used = false
+  abi.spin_unlock(&g_setup_lock)
+end
+
+@[nogc]
+def setup_get_line_count_bytes(hinf: Usize, section: Ptr[U8], slen: Usize) -> I32
+  if hinf < 0x6F01 or hinf > 0x6F00 + max_inf_handles
+    return -1
+  end
+  abi.spin_lock(&g_setup_lock)
+  inf = &g_inf_files[hinf - 0x6F01]
+  if !inf.used
+    abi.spin_unlock(&g_setup_lock)
+    return -1
+  end
+  count: I32 = 0
+  i: Usize = 0
+  while i < inf.line_count
+    if sa.eql_bytes_ignore_case_a(&inf.lines[i].section[0], inf.lines[i].section_len, section, slen)
+      count += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_setup_lock)
+  count
+end
+
+@[nogc]
+def setup_find_first_line_bytes(hinf: Usize, section: Ptr[U8], slen: Usize, key: Ptr[U8]?, klen: Usize, ctx: Ptr[InfContext]?) -> I32
+  if ctx == nil or hinf < 0x6F01 or hinf > 0x6F00 + max_inf_handles
+    return 0
+  end
+  out = bitcast[Ptr[InfContext]](ctx)
+  abi.spin_lock(&g_setup_lock)
+  inf = &g_inf_files[hinf - 0x6F01]
+  if !inf.used
+    abi.spin_unlock(&g_setup_lock)
+    return 0
+  end
+  i: Usize = 0
+  while i < inf.line_count
+    ln = &inf.lines[i]
+    if sa.eql_bytes_ignore_case_a(&ln.section[0], ln.section_len, section, slen)
+      key_ok = true
+      if key != nil and klen > 0
+        key_ok = sa.eql_bytes_ignore_case_a(&ln.key[0], ln.key_len, bitcast[Ptr[U8]](key), klen)
+      end
+      if key_ok
+        out.* = InfContext { inf: hinf, current_inf: hinf, section: 0, line: i.to_u32 }
+        abi.spin_unlock(&g_setup_lock)
+        return 1
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_setup_lock)
+  0
+end
+
+@[nogc]
+def setup_find_next_line(in_ctx: Ptr[InfContext]?, out_ctx: Ptr[InfContext]?) -> I32
+  if in_ctx == nil or out_ctx == nil
+    return 0
+  end
+  src = bitcast[Ptr[InfContext]](in_ctx)
+  dst = bitcast[Ptr[InfContext]](out_ctx)
+  if src.inf < 0x6F01 or src.inf > 0x6F00 + max_inf_handles
+    return 0
+  end
+  abi.spin_lock(&g_setup_lock)
+  inf = &g_inf_files[src.inf - 0x6F01]
+  if !inf.used or src.line.to_usize >= inf.line_count
+    abi.spin_unlock(&g_setup_lock)
+    return 0
+  end
+  cur_ln = &inf.lines[src.line.to_usize]
+  i = src.line.to_usize + 1
+  while i < inf.line_count
+    if sa.eql_bytes_ignore_case_a(&inf.lines[i].section[0], inf.lines[i].section_len, &cur_ln.section[0], cur_ln.section_len)
+      dst.* = InfContext { inf: src.inf, current_inf: src.current_inf, section: src.section, line: i.to_u32 }
+      abi.spin_unlock(&g_setup_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_setup_lock)
+  0
+end
+
+@[nogc]
+def setup_get_string_field_bytes(ctx: Ptr[InfContext]?, field_idx: U32, out: Ptr[U8], out_cap: Usize) -> Isize
+  if ctx == nil
+    return -1
+  end
+  c = bitcast[Ptr[InfContext]](ctx)
+  if c.inf < 0x6F01 or c.inf > 0x6F00 + max_inf_handles
+    return -1
+  end
+  abi.spin_lock(&g_setup_lock)
+  inf = &g_inf_files[c.inf - 0x6F01]
+  if !inf.used or c.line.to_usize >= inf.line_count
+    abi.spin_unlock(&g_setup_lock)
+    return -1
+  end
+  ln = &inf.lines[c.line.to_usize]
+  if field_idx.to_usize >= ln.field_count
+    abi.spin_unlock(&g_setup_lock)
+    return -1
+  end
+  fidx = field_idx.to_usize
+  flen = ln.field_lens[fidx]
+  _ = sa.copy_bytes_a(out, out_cap, &ln.fields[fidx].buf[0], flen)
+  abi.spin_unlock(&g_setup_lock)
+  flen.to_isize
+end
+
+@[nogc]
+def setup_get_int_field(ctx: Ptr[InfContext]?, field_idx: U32, out_val: Ptr[I32]?) -> I32
+  if out_val == nil
+    return 0
+  end
+  buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  n = setup_get_string_field_bytes(ctx, field_idx, &buf[0], 64)
+  if n < 0
+    return 0
+  end
+  v: I64 = 0
+  if !shlw.str_to_int64_ex_bytes(&buf[0], n.to_usize, 1, &v)
+    return 0
+  end
+  bitcast[Ptr[I32]](out_val).* = (v & 0xFFFFFFFF).to_i32
+  1
+end

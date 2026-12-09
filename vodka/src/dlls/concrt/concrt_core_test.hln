@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for concrt_types, concrt_sched, and concrt_omp.
+
+import "std/test" as t
+import "concrt/concrt_types" as ct
+import "concrt/concrt_sched" as cs
+import "concrt/concrt_omp" as omp
+
+g_sched_task_total: U32 = 0
+g_fork_static_sum: I32 = 0
+g_fork_master_hits: I32 = 0
+g_fork_single_hits: I32 = 0
+g_fork_copy_received: I32 = 0
+g_fork_dynamic_sum: I32 = 0
+g_fork_sections_mask: U32 = 0
+g_fork_broadcast_val: I32 = 777
+g_vect_covered: Usize = 0
+
+@[callconv("c")]
+@[nogc]
+def sched_task_cb(arg: Ptr[Void]?) -> Void
+  if arg != nil
+    g_sched_task_total += bitcast[Ptr[U32]](arg)[0]
+  end
+end
+
+@[callconv("c")]
+@[nogc]
+def fork_test_body(arg_ptr: Usize) -> Void
+  mult = bitcast[Ptr[I32]](arg_ptr)[0]
+  if omp.vcomp_master_begin() != 0
+    g_fork_master_hits += 1
+  end
+  if omp.vcomp_single_begin(0) != 0
+    g_fork_single_hits += 1
+    omp.vcomp_copyprivate_broadcast(bitcast[Ptr[Void]?](&g_fork_broadcast_val))
+    omp.vcomp_single_end()
+  end
+  cp = omp.vcomp_copyprivate_receive()
+  if cp != nil and bitcast[Ptr[I32]](cp)[0] == 777
+    g_fork_copy_received += 1
+  end
+
+  b: I32 = 0
+  e: I32 = 0
+  omp.vcomp_for_static_simple_init(1, 10, 1, 1, &b, &e)
+  i = b
+  while i <= e
+    omp.atomic_i4_op(&g_fork_static_sum, i * mult, 1)
+    i += 1
+  end
+  omp.vcomp_barrier()
+
+  omp.vcomp_for_dynamic_init(0x40, 1, 8, 1, 2)
+  db: U32 = 0
+  de: U32 = 0
+  while omp.vcomp_for_dynamic_next(&db, &de) != 0
+    j = db
+    while j <= de
+      omp.atomic_i4_op(&g_fork_dynamic_sum, j.to_i32, 1)
+      j += 1
+    end
+  end
+
+  omp.vcomp_sections_init(3)
+  while true
+    sec = omp.vcomp_sections_next()
+    if sec < 0
+      break
+    end
+    g_fork_sections_mask = g_fork_sections_mask | (1.to_u32 << sec.to_u32)
+  end
+end
+
+@[callconv("c")]
+@[nogc]
+def vect_test_run(s: Usize, e: Usize, _ctx: Ptr[Void]?) -> Void
+  g_vect_covered = e - s
+end
+
+def test_concrt_suballocator_alignment_and_coalescing() -> Void
+  p1 = cs.concrt_alloc(24)
+  p2 = cs.concrt_alloc(128)
+  p3 = cs.concrt_alloc(0)
+  t.assert(p1 != nil and p2 != nil and p3 != nil, "allocations non-nil")
+  t.assert_eq_i64(0, (bitcast[Usize](p1) % 16).to_i64, "p1 16B aligned")
+  t.assert_eq_i64(0, (bitcast[Usize](p2) % 16).to_i64, "p2 16B aligned")
+  t.assert_eq_i64(0, (bitcast[Usize](p3) % 16).to_i64, "p3 16B aligned")
+  t.assert(bitcast[Usize](p1) != bitcast[Usize](p2), "p1 != p2")
+
+  mid = cs.get_allocator_stats()
+  t.assert(mid.active_blocks >= 3, "active >= 3")
+
+  cs.concrt_free(p2)
+  cs.concrt_free(p1)
+  cs.concrt_free(p3)
+  cs.concrt_free(nil)
+
+  end_st = cs.get_allocator_stats()
+  t.assert_eq_i64(0, end_st.active_blocks.to_i64, "active == 0")
+  t.assert_eq_i64(0, end_st.allocated_bytes.to_i64, "allocated == 0")
+
+  big = cs.concrt_alloc(262144)
+  t.assert(big != nil, "coalesced 256 KiB alloc")
+  cs.concrt_free(big)
+end
+
+def test_concrt_scheduler_policy_and_context_lifecycle() -> Void
+  policy = cs.policy_init_default()
+  t.assert_eq_i64(1, cs.scheduler_policy_get_value(&policy, 0).to_i64, "MinConcurrency 1")
+  t.assert_eq_i64(1, cs.scheduler_policy_set_concurrency_limits(&policy, 2, 4).to_i64, "limits 2..4")
+  t.assert_eq_i64(0, cs.scheduler_policy_set_concurrency_limits(&policy, 6, 4).to_i64, "invalid 6..4")
+  t.assert_eq_i64(4, cs.scheduler_policy_get_value(&policy, 1).to_i64, "MaxConcurrency 4")
+  t.assert_eq_i64(ct.policy_invalid_value.to_i64, cs.scheduler_policy_set_value(&policy, 6, 99).to_i64, "invalid protocol")
+
+  cs.scheduler_set_default_policy(&policy)
+  custom_opt = cs.scheduler_create(&policy)
+  t.assert(custom_opt != nil, "scheduler_create")
+  custom = bitcast[Ptr[Scheduler]](custom_opt)
+  t.assert_eq_i64(4, cs.scheduler_get_number_of_virtual_processors(custom_opt).to_i64, "4 vprocs")
+
+  marker: U32 = 0x1234
+  cs.scheduler_register_shutdown_event(custom_opt, bitcast[Ptr[Void]?](&marker))
+  cs.scheduler_attach(custom_opt)
+  t.assert_eq_i64(custom.id.to_i64, cs.current_scheduler_id().to_i64, "currentSchedulerId")
+  t.assert_eq_i64(4, cs.current_scheduler_get_number_of_virtual_processors().to_i64, "current vprocs")
+
+  payload: U32 = 42
+  g_sched_task_total = 0
+  cs.current_scheduler_schedule_task(bitcast[Usize](&sched_task_cb), bitcast[Ptr[Void]?](&payload))
+  t.assert_eq_i64(42, g_sched_task_total.to_i64, "task ran")
+  t.assert_eq_i64(1, custom.tasks_executed.to_i64, "tasks_executed == 1")
+
+  ctx = cs.context_current_context()
+  t.assert(cs.context_id() > 0, "context_id > 0")
+  t.assert_eq_i64(custom.default_schedule_group_id.to_i64, cs.context_schedule_group_id().to_i64, "schedule_group_id")
+  cs.context_yield()
+  cs.context_oversubscribe(1)
+  t.assert_eq_i64(1, ctx.oversubscribe_depth.to_i64, "oversub 1")
+  cs.context_oversubscribe(0)
+  t.assert_eq_i64(0, ctx.oversubscribe_depth.to_i64, "oversub 0")
+  cs.context_unblock(bitcast[Ptr[Context]?](ctx))
+  cs.context_block()
+  t.assert_eq_i64(0, cs.context_is_synchronously_blocked(bitcast[Ptr[Context]?](ctx)).to_i64, "unblocked")
+  t.assert_eq_i64(0, cs.context_is_current_task_collection_canceling().to_i64, "not canceling")
+
+  cs.current_scheduler_detach()
+  _ = cs.scheduler_release(custom_opt)
+  t.assert_eq_i64(1, custom.shutdown_signaled_count.to_i64, "shutdown signaled")
+  cs.scheduler_reset_default_policy()
+end
+
+def test_concrt_sync_primitives_and_topology() -> Void
+  cs_obj = ConcRtCriticalSection.zero()
+  cs.critical_section_init(&cs_obj)
+  t.assert_eq_i64(1, cs.critical_section_try_lock(&cs_obj).to_i64, "cs lock")
+  t.assert_eq_i64(0, cs.critical_section_try_lock(&cs_obj).to_i64, "cs contended")
+  t.assert_eq_i64(0, cs.critical_section_try_lock_for(&cs_obj, 2).to_i64, "cs timeout")
+  cs.critical_section_unlock(&cs_obj)
+  t.assert_eq_i64(1, cs.critical_section_try_lock_for(&cs_obj, 1).to_i64, "cs relock")
+  cs.critical_section_unlock(&cs_obj)
+
+  rw = ConcRtReaderWriterLock.zero()
+  cs.rw_lock_init(&rw)
+  t.assert_eq_i64(1, cs.rw_lock_try_lock_read(&rw).to_i64, "r1")
+  t.assert_eq_i64(1, cs.rw_lock_try_lock_read(&rw).to_i64, "r2")
+  t.assert_eq_i64(0, cs.rw_lock_try_lock(&rw).to_i64, "w blocked")
+  cs.rw_lock_unlock(&rw)
+  cs.rw_lock_unlock(&rw)
+  t.assert_eq_i64(1, cs.rw_lock_try_lock(&rw).to_i64, "w acquired")
+  t.assert_eq_i64(0, cs.rw_lock_try_lock_read(&rw).to_i64, "r blocked")
+  cs.rw_lock_unlock(&rw)
+
+  e0 = ConcRtEvent.zero()
+  e1 = ConcRtEvent.zero()
+  cs.event_init(&e0)
+  cs.event_init(&e1)
+  t.assert_eq_i64(cs.cooperative_wait_timeout().to_i64, cs.event_wait(&e0, 0).to_i64, "e0 timeout")
+  cs.event_set(&e1)
+  arr: StaticArray[Ptr[ConcRtEvent]?, 2] = [bitcast[Ptr[ConcRtEvent]?](&e0), bitcast[Ptr[ConcRtEvent]?](&e1)]
+  t.assert_eq_i64(1, cs.event_wait_for_multiple(&arr[0], 2, 0, 0).to_i64, "wait_any == 1")
+  t.assert_eq_i64(cs.cooperative_wait_timeout().to_i64, cs.event_wait_for_multiple(&arr[0], 2, 1, 0).to_i64, "wait_all timeout")
+  cs.event_set(&e0)
+  t.assert_eq_i64(0, cs.event_wait_for_multiple(&arr[0], 2, 1, 0).to_i64, "wait_all signaled")
+  cs.event_reset(&e0)
+  t.assert_eq_i64(cs.cooperative_wait_timeout().to_i64, cs.event_wait(&e0, 0).to_i64, "e0 reset")
+
+  t.assert(cs.get_processor_count() >= 1, "proc count >= 1")
+  t.assert(cs.get_processor_node_count() >= 1, "node count >= 1")
+  t.assert_eq_i64(5, cs.get_os_version().to_i64, "OSVersion WIN8")
+  rm = cs.create_resource_manager()
+  t.assert(rm.ref_count >= 1, "RM ref_count")
+  t.assert(cs.get_shared_timer_queue() != nil, "timer queue non-nil")
+  t.assert_eq_i64(0, cs.enable_tracing().to_i64, "enable_tracing")
+  before_tr = cs.get_trace_count()
+  cs.concrt_trace(7, 2)
+  t.assert_eq_i64((before_tr + 1).to_i64, cs.get_trace_count().to_i64, "trace count +1")
+  t.assert_eq_i64(0, cs.disable_tracing().to_i64, "disable_tracing")
+  cs.concrt_wait(1)
+end
+
+def test_concrt_openmp_locks_fork_loops_atomics_and_reductions() -> Void
+  omp.omp_set_num_threads(4)
+  t.assert_eq_i64(4, omp.omp_get_max_threads().to_i64, "max threads 4")
+  t.assert_eq_i64(0, omp.omp_in_parallel().to_i64, "not in parallel")
+  t.assert(omp.omp_get_wtime() > 0.0, "wtime > 0")
+  t.assert(omp.omp_get_wtick() > 0.0, "wtick > 0")
+
+  lk: Ptr[Void]? = nil
+  omp.omp_init_lock(&lk)
+  t.assert(lk != nil, "init lock")
+  t.assert_eq_i64(1, omp.omp_test_lock(&lk).to_i64, "test lock acquire")
+  t.assert_eq_i64(0, omp.omp_test_lock(&lk).to_i64, "test lock busy")
+  omp.omp_unset_lock(&lk)
+  omp.omp_destroy_lock(&lk)
+  t.assert(lk == nil, "destroy lock clears")
+
+  nlk: Ptr[Void]? = nil
+  omp.omp_init_nest_lock(&nlk)
+  t.assert_eq_i64(1, omp.omp_test_nest_lock(&nlk).to_i64, "nest 1")
+  t.assert_eq_i64(2, omp.omp_test_nest_lock(&nlk).to_i64, "nest 2")
+  omp.omp_unset_nest_lock(&nlk)
+  omp.omp_unset_nest_lock(&nlk)
+  omp.omp_destroy_nest_lock(&nlk)
+
+  mult: I32 = 2
+  fork_args: StaticArray[Usize, 1] = [bitcast[Usize](&mult)]
+  g_fork_static_sum = 0
+  g_fork_master_hits = 0
+  g_fork_single_hits = 0
+  g_fork_copy_received = 0
+  g_fork_dynamic_sum = 0
+  g_fork_sections_mask = 0
+  omp.vcomp_set_num_threads(4)
+  omp.vcomp_fork_impl(1, 1, bitcast[Ptr[Void]?](&fork_test_body), &fork_args[0])
+
+  t.assert_eq_i64(110, g_fork_static_sum.to_i64, "static sum 110")
+  t.assert_eq_i64(1, g_fork_master_hits.to_i64, "master hits 1")
+  t.assert_eq_i64(1, g_fork_single_hits.to_i64, "single hits 1")
+  t.assert_eq_i64(4, g_fork_copy_received.to_i64, "copyprivate 4")
+  t.assert_eq_i64(36, g_fork_dynamic_sum.to_i64, "dynamic sum 36")
+  t.assert_eq_i64(7, g_fork_sections_mask.to_i64, "sections 0b111")
+
+  loops: U32 = 0
+  sb64: I64 = 0
+  se64: I64 = 0
+  slast64: I64 = 0
+  sstride64: I64 = 0
+  omp.vcomp_for_static_init_i8(100, 109, 1, 3, &loops, &sb64, &se64, &slast64, &sstride64)
+  t.assert_eq_i64(4, loops.to_i64, "loops == 4")
+  t.assert_eq_i64(100, sb64, "sb64 == 100")
+  t.assert_eq_i64(102, se64, "se64 == 102")
+  t.assert_eq_i64(109, slast64, "slast64 == 109")
+
+  omp.vcomp_for_dynamic_init_i8(0x20, 10, 19, 1, 2)
+  sum64: U64 = 0
+  db64: U64 = 0
+  de64: U64 = 0
+  while omp.vcomp_for_dynamic_next_i8(&db64, &de64) != 0
+    k = db64
+    while k <= de64
+      sum64 += k
+      k += 1
+    end
+  end
+  t.assert_eq_u64(145, sum64, "guided sum 10..19 == 145")
+
+  ai8: I64 = 10
+  omp.atomic_i8_op(&ai8, 5, 1)
+  omp.atomic_i8_op(&ai8, 4, 3)
+  omp.atomic_i8_op(&ai8, 12, 2)
+  omp.atomic_i8_op(&ai8, 6, 4)
+  t.assert_eq_i64(8, ai8, "atomic i8 arithmetic")
+  omp.vcomp_atomic_shl_i8(&ai8, 2)
+  omp.vcomp_atomic_shr_i8(&ai8, 1)
+  t.assert_eq_i64(16, ai8, "atomic i8 shifts")
+
+  af8: F64 = 2.5
+  omp.atomic_r8_op(&af8, 1.5, 1)
+  omp.atomic_r8_op(&af8, 3.0, 3)
+  omp.atomic_r8_op(&af8, 2.0, 4)
+  t.assert(af8 > 5.999 and af8 < 6.001, "atomic r8 == 6.0")
+
+  red_u4: U32 = 0x0F
+  omp.vcomp_reduction_u4(6 << 8, &red_u4, 0xFF)
+  t.assert_eq_i64(0xF0, red_u4.to_i64, "reduction xor 0xF0")
+
+  red_r4: F32 = 1.5.to_f32
+  omp.vcomp_reduction_r4(1 << 8, &red_r4, 2.25.to_f32)
+  t.assert(red_r4 > 3.74.to_f32 and red_r4 < 3.76.to_f32, "reduction r4 == 3.75")
+
+  g_vect_covered = 0
+  omp.c2_vect_parallel(4, 20, 1, 0, bitcast[Ptr[Void]?](&vect_test_run), nil)
+  t.assert_eq_i64(16, g_vect_covered.to_i64, "C2VectParallel 16")
+end

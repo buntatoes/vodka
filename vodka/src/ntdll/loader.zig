@@ -59,7 +59,16 @@ const DlInfo = extern struct {
     dli_saddr: ?*anyopaque = null,
 };
 
-const LinuxDirent = extern struct {
+const LinuxDirent = if (builtin.os.tag == .freebsd) extern struct {
+    d_fileno: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_pad0: u8,
+    d_namlen: u16,
+    d_pad1: u16,
+    d_name: [256]u8,
+} else extern struct {
     d_ino: u64,
     d_off: i64,
     d_reclen: u16,

@@ -1,0 +1,974 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Service Control Manager (SCM) state machine for advapi32.dll and sechost.dll.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+
+const service_stopped: U32 = 1
+const service_start_pending: U32 = 2
+const service_stop_pending: U32 = 3
+const service_running: U32 = 4
+const service_continue_pending: U32 = 5
+const service_pause_pending: U32 = 6
+const service_paused: U32 = 7
+
+const service_control_stop: U32 = 1
+const service_control_pause: U32 = 2
+const service_control_continue: U32 = 3
+const service_control_interrogate: U32 = 4
+const service_control_shutdown: U32 = 5
+
+const service_win32_own_process: U32 = 0x00000010
+const service_win32_share_process: U32 = 0x00000020
+const service_win32: U32 = 0x00000030
+const service_auto_start: U32 = 2
+const service_demand_start: U32 = 3
+const service_error_normal: U32 = 1
+const service_accept_stop: U32 = 0x00000001
+const service_accept_pause_continue: U32 = 0x00000002
+const service_accept_shutdown: U32 = 0x00000004
+const service_no_change: U32 = 0xFFFFFFFF
+
+const service_active: U32 = 1
+const service_inactive: U32 = 2
+const service_state_all: U32 = 3
+
+const max_services: Usize = 64
+const max_scm_handles: Usize = 128
+const scm_mgr_base: Usize = 0x5C000001
+const scm_svc_base: Usize = 0x5C100001
+const scm_status_base: Usize = 0x5C200001
+const scm_lock_handle: Usize = 0x5C300001
+
+@[repr(C)]
+struct ServiceStatus
+  service_type: U32
+  current_state: U32
+  controls_accepted: U32
+  win32_exit_code: U32
+  service_specific_exit_code: U32
+  check_point: U32
+  wait_hint: U32
+end
+
+@[repr(C)]
+struct ServiceStatusProcess
+  service_type: U32
+  current_state: U32
+  controls_accepted: U32
+  win32_exit_code: U32
+  service_specific_exit_code: U32
+  check_point: U32
+  wait_hint: U32
+  process_id: U32
+  service_flags: U32
+end
+
+@[repr(C)]
+struct QueryServiceConfigA
+  service_type: U32
+  start_type: U32
+  error_control: U32
+  binary_path_name: Ptr[U8]?
+  load_order_group: Ptr[U8]?
+  tag_id: U32
+  dependencies: Ptr[U8]?
+  service_start_name: Ptr[U8]?
+  display_name: Ptr[U8]?
+end
+
+@[repr(C)]
+struct QueryServiceConfigW
+  service_type: U32
+  start_type: U32
+  error_control: U32
+  binary_path_name: Ptr[U16]?
+  load_order_group: Ptr[U16]?
+  tag_id: U32
+  dependencies: Ptr[U16]?
+  service_start_name: Ptr[U16]?
+  display_name: Ptr[U16]?
+end
+
+@[repr(C)]
+struct EnumServiceStatusProcessA
+  service_name: Ptr[U8]?
+  display_name: Ptr[U8]?
+  service_status_process: ServiceStatusProcess
+end
+
+@[repr(C)]
+struct EnumServiceStatusProcessW
+  service_name: Ptr[U16]?
+  display_name: Ptr[U16]?
+  service_status_process: ServiceStatusProcess
+end
+
+struct ServiceRecord
+  used: Bool
+  marked_for_delete: Bool
+  name_len: U8
+  name: StaticArray[U8, 64]
+  display_len: U8
+  display_name: StaticArray[U8, 96]
+  binary_len: U8
+  binary_path: StaticArray[U8, 128]
+  desc_len: U8
+  description: StaticArray[U8, 128]
+  account_len: U8
+  account_name: StaticArray[U8, 48]
+  service_type: U32
+  start_type: U32
+  error_control: U32
+  current_state: U32
+  controls_accepted: U32
+  win32_exit_code: U32
+  svc_exit_code: U32
+  check_point: U32
+  wait_hint: U32
+  pid: U32
+end
+
+struct ScmHandleSlot
+  in_use: Bool
+  is_manager: Bool
+  svc_idx: U16
+  access: U32
+end
+
+g_scm_lock: U32 = 0
+g_scm_initialized: Bool = false
+g_scm_db_locked: Bool = false
+g_services: StaticArray[ServiceRecord, 64] = StaticArray[ServiceRecord, 64].zero()
+g_scm_handles: StaticArray[ScmHandleSlot, 128] = StaticArray[ScmHandleSlot, 128].zero()
+
+@[nogc]
+def copy_trunc(dst: Ptr[U8], cap: Usize, src: ByteSpan) -> U8
+  n = st.min_usize(src.len, cap)
+  if n > 0 and src.ptr != nil
+    st.mem_copy(dst, bitcast[Ptr[U8]](src.ptr), n)
+  end
+  n.to_u8
+end
+
+@[nogc]
+def seed_service_locked(idx: Usize, name: String, display: String, bin_path: String, svc_type: U32, pid: U32) -> Void
+  s = &g_services[idx]
+  s.* = ServiceRecord.zero()
+  s.used = true
+  s.name_len = copy_trunc(&s.name[0], 64, st.span_from_str(name))
+  s.display_len = copy_trunc(&s.display_name[0], 96, st.span_from_str(display))
+  s.binary_len = copy_trunc(&s.binary_path[0], 128, st.span_from_str(bin_path))
+  s.account_len = copy_trunc(&s.account_name[0], 48, st.span_from_str("LocalSystem"))
+  s.service_type = svc_type
+  s.start_type = service_auto_start
+  s.error_control = service_error_normal
+  s.current_state = service_running
+  s.controls_accepted = service_accept_stop | service_accept_pause_continue | service_accept_shutdown
+  s.pid = pid
+end
+
+@[nogc]
+def ensure_scm_init_locked() -> Void
+  if g_scm_initialized
+    return
+  end
+  g_scm_initialized = true
+  seed_service_locked(0, "RpcSs", "Remote Procedure Call (RPC)", "C:\\Windows\\system32\\svchost.exe -k rpcss", service_win32_share_process, 404)
+  seed_service_locked(1, "EventLog", "Windows Event Log", "C:\\Windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted", service_win32_share_process, 408)
+  seed_service_locked(2, "PlugPlay", "Plug and Play", "C:\\Windows\\system32\\svchost.exe -k DcomLaunch", service_win32_share_process, 412)
+  seed_service_locked(3, "Spooler", "Print Spooler", "C:\\Windows\\system32\\spoolsv.exe", service_win32_own_process, 416)
+  seed_service_locked(4, "Winmgmt", "Windows Management Instrumentation", "C:\\Windows\\system32\\svchost.exe -k netsvcs", service_win32_share_process, 420)
+  seed_service_locked(5, "Dhcp", "DHCP Client", "C:\\Windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted", service_win32_share_process, 424)
+  seed_service_locked(6, "Dnscache", "DNS Client", "C:\\Windows\\system32\\svchost.exe -k NetworkService", service_win32_share_process, 428)
+  seed_service_locked(7, "Audiosrv", "Windows Audio", "C:\\Windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted", service_win32_own_process, 432)
+  seed_service_locked(8, "LanmanWorkstation", "Workstation", "C:\\Windows\\system32\\svchost.exe -k NetworkService", service_win32_share_process, 436)
+  seed_service_locked(9, "BFE", "Base Filtering Engine", "C:\\Windows\\system32\\svchost.exe -k LocalServiceNoNetwork", service_win32_share_process, 440)
+end
+
+@[nogc]
+def find_service_by_name_locked(name: ByteSpan, out_idx: Ptr[U16]) -> Bool
+  i: Usize = 0
+  while i < max_services
+    s = &g_services[i]
+    if s.used
+      ssp = st.span_new(bitcast[Ptr[U8]?](&s.name[0]), s.name_len.to_usize)
+      if st.span_eql_icase(ssp, name)
+        out_idx.* = i.to_u16
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def resolve_scm_manager_locked(h: Usize) -> Bool
+  if h < scm_mgr_base or h >= scm_svc_base
+    return false
+  end
+  idx = h - scm_mgr_base
+  idx < max_scm_handles and g_scm_handles[idx].in_use and g_scm_handles[idx].is_manager
+end
+
+@[nogc]
+def resolve_service_handle_locked(h: Usize) -> Ptr[ServiceRecord]?
+  if h >= scm_status_base and h < scm_lock_handle
+    idx = h - scm_status_base
+    if idx < max_services and g_services[idx].used
+      return bitcast[Ptr[ServiceRecord]?](&g_services[idx])
+    end
+    return nil
+  end
+  if h < scm_svc_base or h >= scm_status_base
+    return nil
+  end
+  idx = h - scm_svc_base
+  if idx >= max_scm_handles or !g_scm_handles[idx].in_use or g_scm_handles[idx].is_manager
+    return nil
+  end
+  sidx = g_scm_handles[idx].svc_idx.to_usize
+  if sidx >= max_services or !g_services[sidx].used
+    return nil
+  end
+  bitcast[Ptr[ServiceRecord]?](&g_services[sidx])
+end
+
+@[nogc]
+def open_sc_manager(access: U32) -> Usize
+  abi.spin_lock(&g_scm_lock)
+  ensure_scm_init_locked()
+  i: Usize = 0
+  while i < max_scm_handles
+    if !g_scm_handles[i].in_use
+      g_scm_handles[i].in_use = true
+      g_scm_handles[i].is_manager = true
+      g_scm_handles[i].svc_idx = 0
+      g_scm_handles[i].access = access
+      abi.spin_unlock(&g_scm_lock)
+      return scm_mgr_base + i
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_scm_lock)
+  0
+end
+
+@[nogc]
+def create_service_locked(
+  h_scm: Usize,
+  name: ByteSpan,
+  display: ByteSpan,
+  access: U32,
+  service_type: U32,
+  start_type: U32,
+  error_control: U32,
+  binary_path: ByteSpan,
+  start_name: ByteSpan
+) -> Usize
+  ensure_scm_init_locked()
+  if !resolve_scm_manager_locked(h_scm)
+    return 0
+  end
+  dup_idx: U16 = 0
+  if find_service_by_name_locked(name, &dup_idx)
+    return 0
+  end
+  si: U16 = 0
+  found_free = false
+  i: Usize = 0
+  while i < max_services
+    if !g_services[i].used
+      s = &g_services[i]
+      s.* = ServiceRecord.zero()
+      s.used = true
+      s.name_len = copy_trunc(&s.name[0], 64, name)
+      disp_src = name
+      if display.len > 0
+        disp_src = display
+      end
+      s.display_len = copy_trunc(&s.display_name[0], 96, disp_src)
+      s.binary_len = copy_trunc(&s.binary_path[0], 128, binary_path)
+      acct = st.span_from_str("LocalSystem")
+      if start_name.len > 0
+        acct = start_name
+      end
+      s.account_len = copy_trunc(&s.account_name[0], 48, acct)
+      if service_type != 0
+        s.service_type = service_type
+      else
+        s.service_type = service_win32_own_process
+      end
+      s.start_type = start_type
+      s.error_control = error_control
+      s.current_state = service_stopped
+      s.controls_accepted = service_accept_stop | service_accept_pause_continue | service_accept_shutdown
+      s.pid = 0
+      si = i.to_u16
+      found_free = true
+      break
+    end
+    i += 1
+  end
+  if !found_free
+    return 0
+  end
+  i = 0
+  while i < max_scm_handles
+    if !g_scm_handles[i].in_use
+      g_scm_handles[i].in_use = true
+      g_scm_handles[i].is_manager = false
+      g_scm_handles[i].svc_idx = si
+      g_scm_handles[i].access = access
+      return scm_svc_base + i
+    end
+    i += 1
+  end
+  g_services[si.to_usize].used = false
+  0
+end
+
+@[nogc]
+def create_service_span(
+  h_scm: Usize,
+  name: ByteSpan,
+  display: ByteSpan,
+  access: U32,
+  service_type: U32,
+  start_type: U32,
+  error_control: U32,
+  binary_path: ByteSpan,
+  start_name: ByteSpan
+) -> Usize
+  if name.len == 0
+    return 0
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = create_service_locked(h_scm, name, display, access, service_type, start_type, error_control, binary_path, start_name)
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def open_service_locked(h_scm: Usize, name: ByteSpan, access: U32) -> Usize
+  ensure_scm_init_locked()
+  if !resolve_scm_manager_locked(h_scm)
+    return 0
+  end
+  si: U16 = 0
+  if !find_service_by_name_locked(name, &si)
+    return 0
+  end
+  i: Usize = 0
+  while i < max_scm_handles
+    if !g_scm_handles[i].in_use
+      g_scm_handles[i].in_use = true
+      g_scm_handles[i].is_manager = false
+      g_scm_handles[i].svc_idx = si
+      g_scm_handles[i].access = access
+      return scm_svc_base + i
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def open_service_span(h_scm: Usize, name: ByteSpan, access: U32) -> Usize
+  if name.len == 0
+    return 0
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = open_service_locked(h_scm, name, access)
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def start_service(h_svc: Usize) -> Bool
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_svc)
+  res = false
+  if sp != nil
+    s = bitcast[Ptr[ServiceRecord]](sp)
+    if !s.marked_for_delete and s.current_state != service_running
+      s.current_state = service_running
+      if s.pid == 0
+        idx = (bitcast[Usize](s) - bitcast[Usize](&g_services[0])) / sizeof[ServiceRecord]()
+        s.pid = 500 + idx.to_u32 * 4
+      end
+      res = true
+    end
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def control_service_locked(h_svc: Usize, control: U32, out_status: Ptr[ServiceStatus]?) -> Bool
+  sp = resolve_service_handle_locked(h_svc)
+  if sp == nil
+    return false
+  end
+  s = bitcast[Ptr[ServiceRecord]](sp)
+  if control == service_control_stop or control == service_control_shutdown
+    s.current_state = service_stopped
+    s.pid = 0
+  elsif control == service_control_pause
+    if s.current_state != service_running
+      return false
+    end
+    s.current_state = service_paused
+  elsif control == service_control_continue
+    if s.current_state != service_paused
+      return false
+    end
+    s.current_state = service_running
+  end
+  if out_status != nil
+    bitcast[Ptr[ServiceStatus]](out_status).* = ServiceStatus.new(
+      s.service_type,
+      s.current_state,
+      s.controls_accepted,
+      s.win32_exit_code,
+      s.svc_exit_code,
+      s.check_point,
+      s.wait_hint
+    )
+  end
+  true
+end
+
+@[nogc]
+def control_service(h_svc: Usize, control: U32, out_status: Ptr[ServiceStatus]?) -> Bool
+  abi.spin_lock(&g_scm_lock)
+  res = control_service_locked(h_svc, control, out_status)
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def query_service_status(h_svc: Usize, out_status: Ptr[ServiceStatus]?) -> Bool
+  if out_status == nil
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_svc)
+  res = false
+  if sp != nil
+    s = bitcast[Ptr[ServiceRecord]](sp)
+    bitcast[Ptr[ServiceStatus]](out_status).* = ServiceStatus.new(
+      s.service_type,
+      s.current_state,
+      s.controls_accepted,
+      s.win32_exit_code,
+      s.svc_exit_code,
+      s.check_point,
+      s.wait_hint
+    )
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def query_service_status_ex(h_svc: Usize, info_level: U32, out_buf: Ptr[U8]?, buf_size: U32, bytes_needed: Ptr[U32]?) -> Bool
+  if info_level != 0 or bytes_needed == nil
+    return false
+  end
+  ssp_sz = sizeof[ServiceStatusProcess]().to_u32
+  bitcast[Ptr[U32]](bytes_needed).* = ssp_sz
+  if out_buf == nil or buf_size < ssp_sz
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_svc)
+  res = false
+  if sp != nil
+    s = bitcast[Ptr[ServiceRecord]](sp)
+    bitcast[Ptr[ServiceStatusProcess]](out_buf).* = ServiceStatusProcess.new(
+      s.service_type,
+      s.current_state,
+      s.controls_accepted,
+      s.win32_exit_code,
+      s.svc_exit_code,
+      s.check_point,
+      s.wait_hint,
+      s.pid,
+      0
+    )
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def query_service_config_a_locked(h_svc: Usize, out_buf: Ptr[U8]?, buf_size: U32, bn: Ptr[U32]) -> Bool
+  sp = resolve_service_handle_locked(h_svc)
+  if sp == nil
+    return false
+  end
+  s = bitcast[Ptr[ServiceRecord]](sp)
+  hdr_sz = sizeof[QueryServiceConfigA]()
+  needed = hdr_sz + (s.binary_len.to_usize + 1) + (s.account_len.to_usize + 1) + (s.display_len.to_usize + 1) + 2
+  bn.* = needed.to_u32
+  if out_buf == nil or buf_size.to_usize < needed
+    return false
+  end
+  dst = bitcast[Ptr[U8]](out_buf)
+  off = hdr_sz
+  bin_p = st.ptr_add(dst, off)
+  if s.binary_len > 0
+    st.mem_copy(bin_p, &s.binary_path[0], s.binary_len.to_usize)
+  end
+  bin_p[s.binary_len.to_usize] = 0
+  off += s.binary_len.to_usize + 1
+
+  acct_p = st.ptr_add(dst, off)
+  if s.account_len > 0
+    st.mem_copy(acct_p, &s.account_name[0], s.account_len.to_usize)
+  end
+  acct_p[s.account_len.to_usize] = 0
+  off += s.account_len.to_usize + 1
+
+  disp_p = st.ptr_add(dst, off)
+  if s.display_len > 0
+    st.mem_copy(disp_p, &s.display_name[0], s.display_len.to_usize)
+  end
+  disp_p[s.display_len.to_usize] = 0
+  off += s.display_len.to_usize + 1
+
+  empty_p = st.ptr_add(dst, off)
+  empty_p[0] = 0
+  empty_p[1] = 0
+
+  bitcast[Ptr[QueryServiceConfigA]](dst).* = QueryServiceConfigA.new(
+    s.service_type,
+    s.start_type,
+    s.error_control,
+    bitcast[Ptr[U8]?](bin_p),
+    bitcast[Ptr[U8]?](empty_p),
+    0,
+    bitcast[Ptr[U8]?](empty_p),
+    bitcast[Ptr[U8]?](acct_p),
+    bitcast[Ptr[U8]?](disp_p)
+  )
+  true
+end
+
+@[nogc]
+def query_service_config_a(h_svc: Usize, out_buf: Ptr[U8]?, buf_size: U32, bytes_needed: Ptr[U32]?) -> Bool
+  if bytes_needed == nil
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = query_service_config_a_locked(h_svc, out_buf, buf_size, bitcast[Ptr[U32]](bytes_needed))
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def query_service_config_w_locked(h_svc: Usize, out_buf: Ptr[U8]?, buf_size: U32, bn: Ptr[U32]) -> Bool
+  sp = resolve_service_handle_locked(h_svc)
+  if sp == nil
+    return false
+  end
+  s = bitcast[Ptr[ServiceRecord]](sp)
+  hdr_sz = sizeof[QueryServiceConfigW]()
+  needed = hdr_sz + (s.binary_len.to_usize + 1) * 2 + (s.account_len.to_usize + 1) * 2 + (s.display_len.to_usize + 1) * 2 + 4
+  bn.* = needed.to_u32
+  if out_buf == nil or buf_size.to_usize < needed
+    return false
+  end
+  dst = bitcast[Ptr[U8]](out_buf)
+  off = hdr_sz
+  bin_p = bitcast[Ptr[U16]](st.ptr_add(dst, off))
+  _ = utf16.ascii_to_utf16_buf(&s.binary_path[0], s.binary_len.to_usize, bin_p, s.binary_len.to_usize + 1)
+  off += (s.binary_len.to_usize + 1) * 2
+
+  acct_p = bitcast[Ptr[U16]](st.ptr_add(dst, off))
+  _ = utf16.ascii_to_utf16_buf(&s.account_name[0], s.account_len.to_usize, acct_p, s.account_len.to_usize + 1)
+  off += (s.account_len.to_usize + 1) * 2
+
+  disp_p = bitcast[Ptr[U16]](st.ptr_add(dst, off))
+  _ = utf16.ascii_to_utf16_buf(&s.display_name[0], s.display_len.to_usize, disp_p, s.display_len.to_usize + 1)
+  off += (s.display_len.to_usize + 1) * 2
+
+  empty_p = bitcast[Ptr[U16]](st.ptr_add(dst, off))
+  empty_p[0] = 0
+  empty_p[1] = 0
+
+  bitcast[Ptr[QueryServiceConfigW]](dst).* = QueryServiceConfigW.new(
+    s.service_type,
+    s.start_type,
+    s.error_control,
+    bitcast[Ptr[U16]?](bin_p),
+    bitcast[Ptr[U16]?](empty_p),
+    0,
+    bitcast[Ptr[U16]?](empty_p),
+    bitcast[Ptr[U16]?](acct_p),
+    bitcast[Ptr[U16]?](disp_p)
+  )
+  true
+end
+
+@[nogc]
+def query_service_config_w(h_svc: Usize, out_buf: Ptr[U8]?, buf_size: U32, bytes_needed: Ptr[U32]?) -> Bool
+  if bytes_needed == nil
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = query_service_config_w_locked(h_svc, out_buf, buf_size, bitcast[Ptr[U32]](bytes_needed))
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def query_service_config2_locked(h_svc: Usize, info_level: U32, out_buf: Ptr[U8]?, buf_size: U32, bn: Ptr[U32], is_wide: Bool) -> Bool
+  sp = resolve_service_handle_locked(h_svc)
+  if sp == nil
+    return false
+  end
+  s = bitcast[Ptr[ServiceRecord]](sp)
+  if info_level == 1
+    str_bytes = s.desc_len.to_usize + 1
+    if is_wide
+      str_bytes = (s.desc_len.to_usize + 1) * 2
+    end
+    str_off = sizeof[Ptr[Void]?]()
+    needed = str_off + str_bytes
+    bn.* = needed.to_u32
+    if out_buf == nil or buf_size.to_usize < needed
+      return false
+    end
+    dst = bitcast[Ptr[U8]](out_buf)
+    if is_wide
+      w = bitcast[Ptr[U16]](st.ptr_add(dst, str_off))
+      _ = utf16.ascii_to_utf16_buf(&s.description[0], s.desc_len.to_usize, w, s.desc_len.to_usize + 1)
+    else
+      dp = st.ptr_add(dst, str_off)
+      if s.desc_len > 0
+        st.mem_copy(dp, &s.description[0], s.desc_len.to_usize)
+      end
+      dp[s.desc_len.to_usize] = 0
+    end
+    bitcast[Ptr[Ptr[Void]?]](dst).* = bitcast[Ptr[Void]?](st.ptr_add(dst, str_off))
+    return true
+  end
+  bn.* = 4
+  if out_buf == nil or buf_size < 4
+    return false
+  end
+  st.mem_zero(bitcast[Ptr[U8]](out_buf), 4)
+  true
+end
+
+@[nogc]
+def query_service_config2(h_svc: Usize, info_level: U32, out_buf: Ptr[U8]?, buf_size: U32, bytes_needed: Ptr[U32]?, is_wide: Bool) -> Bool
+  if bytes_needed == nil
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = query_service_config2_locked(h_svc, info_level, out_buf, buf_size, bitcast[Ptr[U32]](bytes_needed), is_wide)
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def change_service_config_span(
+  h_svc: Usize,
+  service_type: U32,
+  start_type: U32,
+  error_control: U32,
+  has_bin: Bool,
+  binary_path: ByteSpan,
+  has_disp: Bool,
+  display_name: ByteSpan
+) -> Bool
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_svc)
+  res = false
+  if sp != nil
+    s = bitcast[Ptr[ServiceRecord]](sp)
+    if service_type != service_no_change
+      s.service_type = service_type
+    end
+    if start_type != service_no_change
+      s.start_type = start_type
+    end
+    if error_control != service_no_change
+      s.error_control = error_control
+    end
+    if has_bin
+      s.binary_len = copy_trunc(&s.binary_path[0], 128, binary_path)
+    end
+    if has_disp
+      s.display_len = copy_trunc(&s.display_name[0], 96, display_name)
+    end
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def change_service_config2_span(h_svc: Usize, info_level: U32, has_desc: Bool, desc: ByteSpan) -> Bool
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_svc)
+  res = false
+  if sp != nil
+    s = bitcast[Ptr[ServiceRecord]](sp)
+    if info_level == 1 and has_desc
+      s.desc_len = copy_trunc(&s.description[0], 128, desc)
+    end
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def service_matches_filter(s: Ptr[ServiceRecord], svc_type_mask: U32, svc_state_mask: U32) -> Bool
+  if !s.used
+    return false
+  end
+  if svc_type_mask != 0 and (s.service_type & svc_type_mask) == 0
+    return false
+  end
+  active = s.current_state != service_stopped
+  if svc_state_mask == service_active and !active
+    return false
+  end
+  if svc_state_mask == service_inactive and active
+    return false
+  end
+  true
+end
+
+@[nogc]
+def enum_services_status_ex_locked(
+  h_scm: Usize,
+  svc_type_mask: U32,
+  svc_state_mask: U32,
+  out_buf: Ptr[U8]?,
+  buf_size: U32,
+  bn: Ptr[U32],
+  sr: Ptr[U32],
+  is_wide: Bool
+) -> Bool
+  ensure_scm_init_locked()
+  if !resolve_scm_manager_locked(h_scm)
+    return false
+  end
+  entry_sz = sizeof[EnumServiceStatusProcessA]()
+  mult: Usize = 1
+  if is_wide
+    entry_sz = sizeof[EnumServiceStatusProcessW]()
+    mult = 2
+  end
+  count: Usize = 0
+  str_bytes: Usize = 0
+  i: Usize = 0
+  while i < max_services
+    s = &g_services[i]
+    if service_matches_filter(s, svc_type_mask, svc_state_mask)
+      count += 1
+      str_bytes += (s.name_len.to_usize + 1) * mult + (s.display_len.to_usize + 1) * mult
+    end
+    i += 1
+  end
+  total = count * entry_sz + str_bytes
+  if out_buf == nil or buf_size.to_usize < total
+    bn.* = total.to_u32
+    sr.* = 0
+    return false
+  end
+  dst = bitcast[Ptr[U8]](out_buf)
+  str_off = count * entry_sz
+  idx: Usize = 0
+  i = 0
+  while i < max_services
+    s = &g_services[i]
+    if service_matches_filter(s, svc_type_mask, svc_state_mask)
+      ssp = ServiceStatusProcess.new(
+        s.service_type,
+        s.current_state,
+        s.controls_accepted,
+        s.win32_exit_code,
+        s.svc_exit_code,
+        s.check_point,
+        s.wait_hint,
+        s.pid,
+        0
+      )
+      if is_wide
+        name_w = bitcast[Ptr[U16]](st.ptr_add(dst, str_off))
+        _ = utf16.ascii_to_utf16_buf(&s.name[0], s.name_len.to_usize, name_w, s.name_len.to_usize + 1)
+        str_off += (s.name_len.to_usize + 1) * 2
+        disp_w = bitcast[Ptr[U16]](st.ptr_add(dst, str_off))
+        _ = utf16.ascii_to_utf16_buf(&s.display_name[0], s.display_len.to_usize, disp_w, s.display_len.to_usize + 1)
+        str_off += (s.display_len.to_usize + 1) * 2
+        item_w = bitcast[Ptr[EnumServiceStatusProcessW]](st.ptr_add(dst, idx * entry_sz))
+        item_w.* = EnumServiceStatusProcessW.new(bitcast[Ptr[U16]?](name_w), bitcast[Ptr[U16]?](disp_w), ssp)
+      else
+        name_a = st.ptr_add(dst, str_off)
+        if s.name_len > 0
+          st.mem_copy(name_a, &s.name[0], s.name_len.to_usize)
+        end
+        name_a[s.name_len.to_usize] = 0
+        str_off += s.name_len.to_usize + 1
+        disp_a = st.ptr_add(dst, str_off)
+        if s.display_len > 0
+          st.mem_copy(disp_a, &s.display_name[0], s.display_len.to_usize)
+        end
+        disp_a[s.display_len.to_usize] = 0
+        str_off += s.display_len.to_usize + 1
+        item_a = bitcast[Ptr[EnumServiceStatusProcessA]](st.ptr_add(dst, idx * entry_sz))
+        item_a.* = EnumServiceStatusProcessA.new(bitcast[Ptr[U8]?](name_a), bitcast[Ptr[U8]?](disp_a), ssp)
+      end
+      idx += 1
+    end
+    i += 1
+  end
+  bn.* = 0
+  sr.* = idx.to_u32
+  true
+end
+
+@[nogc]
+def enum_services_status_ex(
+  h_scm: Usize,
+  svc_type_mask: U32,
+  svc_state_mask: U32,
+  out_buf: Ptr[U8]?,
+  buf_size: U32,
+  bytes_needed: Ptr[U32]?,
+  services_returned: Ptr[U32]?,
+  is_wide: Bool
+) -> Bool
+  if bytes_needed == nil or services_returned == nil
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = enum_services_status_ex_locked(h_scm, svc_type_mask, svc_state_mask, out_buf, buf_size, bitcast[Ptr[U32]](bytes_needed), bitcast[Ptr[U32]](services_returned), is_wide)
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def delete_service(h_svc: Usize) -> Bool
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_svc)
+  res = false
+  if sp != nil
+    bitcast[Ptr[ServiceRecord]](sp).marked_for_delete = true
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def close_service_handle(h: Usize) -> Bool
+  if h == 0
+    return false
+  end
+  abi.spin_lock(&g_scm_lock)
+  res = false
+  if h >= scm_mgr_base and h < scm_svc_base
+    idx = h - scm_mgr_base
+    if idx < max_scm_handles and g_scm_handles[idx].in_use and g_scm_handles[idx].is_manager
+      g_scm_handles[idx].in_use = false
+      res = true
+    end
+  elsif h >= scm_svc_base and h < scm_status_base
+    idx = h - scm_svc_base
+    if idx < max_scm_handles and g_scm_handles[idx].in_use and !g_scm_handles[idx].is_manager
+      sidx = g_scm_handles[idx].svc_idx.to_usize
+      g_scm_handles[idx].in_use = false
+      if sidx < max_services and g_services[sidx].used and g_services[sidx].marked_for_delete
+        refs: Usize = 0
+        k: Usize = 0
+        while k < max_scm_handles
+          if g_scm_handles[k].in_use and !g_scm_handles[k].is_manager and g_scm_handles[k].svc_idx.to_usize == sidx
+            refs += 1
+          end
+          k += 1
+        end
+        if refs == 0
+          g_services[sidx].used = false
+        end
+      end
+      res = true
+    end
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def lock_service_database(h_scm: Usize) -> Usize
+  abi.spin_lock(&g_scm_lock)
+  res: Usize = 0
+  if resolve_scm_manager_locked(h_scm) and !g_scm_db_locked
+    g_scm_db_locked = true
+    res = scm_lock_handle
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def unlock_service_database(lock_handle: Usize) -> Bool
+  abi.spin_lock(&g_scm_lock)
+  res = false
+  if lock_handle == scm_lock_handle and g_scm_db_locked
+    g_scm_db_locked = false
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def register_service_ctrl_handler_span(name: ByteSpan) -> Usize
+  abi.spin_lock(&g_scm_lock)
+  ensure_scm_init_locked()
+  si: U16 = 0
+  res = scm_status_base
+  if find_service_by_name_locked(name, &si)
+    res = scm_status_base + si.to_usize
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end
+
+@[nogc]
+def set_service_status(h_status: Usize, status: Ptr[ServiceStatus]?) -> Bool
+  if status == nil
+    return false
+  end
+  st_val = bitcast[Ptr[ServiceStatus]](status)
+  abi.spin_lock(&g_scm_lock)
+  sp = resolve_service_handle_locked(h_status)
+  res = false
+  if sp != nil
+    s = bitcast[Ptr[ServiceRecord]](sp)
+    s.service_type = st_val.service_type
+    s.current_state = st_val.current_state
+    s.controls_accepted = st_val.controls_accepted
+    s.win32_exit_code = st_val.win32_exit_code
+    s.svc_exit_code = st_val.service_specific_exit_code
+    s.check_point = st_val.check_point
+    s.wait_hint = st_val.wait_hint
+    res = true
+  end
+  abi.spin_unlock(&g_scm_lock)
+  res
+end

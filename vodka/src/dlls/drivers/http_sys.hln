@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Kernel HTTP Server driver (http.sys).
+# Implements request queue management, URL reservation/group matching,
+# RFC 9112 HTTP/1.1 request-line parsing, and HTTP IOCTL dispatch.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const ioctl_http_add_url: U32 = 0x00120004
+const ioctl_http_remove_url: U32 = 0x00120008
+const ioctl_http_parse_request: U32 = 0x00120010
+const ioctl_http_query_queue_stats: U32 = 0x00120014
+
+@[repr(C)]
+struct VodkaHttpParsedRequest
+  method_offset: U16
+  method_length: U16
+  target_offset: U16
+  target_length: U16
+  major_version: U16
+  minor_version: U16
+  known_verb: U32
+end
+
+const max_queues: Usize = 16
+const max_urls_per_queue: Usize = 16
+const max_url_len: Usize = 128
+
+struct UrlEntry
+  in_use: Bool
+  len: Usize
+  url: StaticArray[U8, 128]
+end
+
+struct RequestQueue
+  in_use: Bool
+  flags: U32
+  url_count: U32
+  urls: StaticArray[UrlEntry, 16]
+end
+
+g_lock: U32 = 0
+g_queues: StaticArray[RequestQueue, 16] = StaticArray[RequestQueue, 16].zero()
+
+@[nogc]
+def find_queue(handle: Usize) -> Ptr[RequestQueue]?
+  if handle < 0x48540001
+    return nil
+  end
+  idx = handle - 0x48540001
+  if idx >= max_queues
+    return nil
+  end
+  if !g_queues[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[RequestQueue]?](&g_queues[idx])
+end
+
+@[nogc]
+def starts_with_bytes(buf: Ptr[U8], len: Usize, prefix: String) -> Bool
+  if len < prefix.len
+    return false
+  end
+  st.mem_eql(buf, prefix.cstr, prefix.len)
+end
+
+@[nogc]
+def eql_bytes_str(buf: Ptr[U8], len: Usize, s: String) -> Bool
+  if len != s.len
+    return false
+  end
+  st.mem_eql(buf, s.cstr, len)
+end
+
+@[nogc]
+def classify_verb(method: Ptr[U8], mlen: Usize) -> U32
+  if eql_bytes_str(method, mlen, "GET")
+    return 1
+  elsif eql_bytes_str(method, mlen, "HEAD")
+    return 2
+  elsif eql_bytes_str(method, mlen, "POST")
+    return 3
+  elsif eql_bytes_str(method, mlen, "PUT")
+    return 4
+  elsif eql_bytes_str(method, mlen, "DELETE")
+    return 5
+  elsif eql_bytes_str(method, mlen, "OPTIONS")
+    return 6
+  elsif eql_bytes_str(method, mlen, "PATCH")
+    return 7
+  end
+  0
+end
+
+@[nogc]
+def index_of_byte(buf: Ptr[U8], start: Usize, end_pos: Usize, target: U8) -> Usize
+  i = start
+  while i < end_pos
+    if buf[i] == target
+      return i
+    end
+    i += 1
+  end
+  end_pos
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaHttpCreateRequestQueue")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_http_create_request_queue(flags: U32, out_handle: Ptr[Usize]?) -> I32
+  if out_handle == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_handle)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_queues
+    if !g_queues[i].in_use
+      st.mem_zero(bitcast[Ptr[U8]](&g_queues[i]), sizeof[RequestQueue]())
+      g_queues[i].in_use = true
+      g_queues[i].flags = flags
+      out.* = 0x48540001 + i
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("VodkaHttpCloseRequestQueue")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_http_close_request_queue(handle: Usize) -> I32
+  abi.spin_lock(&g_lock)
+  qp = find_queue(handle)
+  if qp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  q = bitcast[Ptr[RequestQueue]](qp)
+  q.in_use = false
+  q.url_count = 0
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaHttpAddUrl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_http_add_url(handle: Usize, url_ptr: Ptr[U8]?, url_len: U32) -> I32
+  if url_ptr == nil or url_len == 0 or url_len.to_usize > max_url_len
+    return drv.status_invalid_parameter
+  end
+  up = bitcast[Ptr[U8]](url_ptr)
+  ulen = url_len.to_usize
+  if !starts_with_bytes(up, ulen, "http://") and !starts_with_bytes(up, ulen, "https://")
+    return drv.status_invalid_parameter
+  end
+
+  abi.spin_lock(&g_lock)
+  qp = find_queue(handle)
+  if qp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  q = bitcast[Ptr[RequestQueue]](qp)
+
+  # Reject duplicate reservation across active queues.
+  qi: Usize = 0
+  while qi < max_queues
+    if g_queues[qi].in_use
+      ui: Usize = 0
+      while ui < max_urls_per_queue
+        e = &g_queues[qi].urls[ui]
+        if e.in_use and e.len == ulen and st.mem_eql(&e.url[0], up, ulen)
+          abi.spin_unlock(&g_lock)
+          return drv.status_object_name_collision
+        end
+        ui += 1
+      end
+    end
+    qi += 1
+  end
+
+  ei: Usize = 0
+  while ei < max_urls_per_queue
+    if !q.urls[ei].in_use
+      q.urls[ei].in_use = true
+      q.urls[ei].len = ulen
+      st.mem_copy(&q.urls[ei].url[0], up, ulen)
+      q.url_count += 1
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    ei += 1
+  end
+
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("VodkaHttpRemoveUrl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_http_remove_url(handle: Usize, url_ptr: Ptr[U8]?, url_len: U32) -> I32
+  if url_ptr == nil or url_len == 0 or url_len.to_usize > max_url_len
+    return drv.status_invalid_parameter
+  end
+  up = bitcast[Ptr[U8]](url_ptr)
+  ulen = url_len.to_usize
+
+  abi.spin_lock(&g_lock)
+  qp = find_queue(handle)
+  if qp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  q = bitcast[Ptr[RequestQueue]](qp)
+
+  ei: Usize = 0
+  while ei < max_urls_per_queue
+    e = &q.urls[ei]
+    if e.in_use and e.len == ulen and st.mem_eql(&e.url[0], up, ulen)
+      e.in_use = false
+      e.len = 0
+      if q.url_count > 0
+        q.url_count -= 1
+      end
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    ei += 1
+  end
+
+  abi.spin_unlock(&g_lock)
+  drv.status_object_name_not_found
+end
+
+@[export("VodkaHttpParseRequestLine")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_http_parse_request_line(line_ptr: Ptr[U8]?, line_len: U32, out_req: Ptr[VodkaHttpParsedRequest]?) -> I32
+  if line_ptr == nil or out_req == nil
+    return drv.status_invalid_parameter
+  end
+  lp = bitcast[Ptr[U8]](line_ptr)
+  out = bitcast[Ptr[VodkaHttpParsedRequest]](out_req)
+  out.* = VodkaHttpParsedRequest.zero()
+
+  end_pos = line_len.to_usize
+  while end_pos > 0 and (lp[end_pos - 1] == 13 or lp[end_pos - 1] == 10)
+    end_pos -= 1
+  end
+  if end_pos < 12
+    return drv.status_data_error
+  end
+
+  sp1 = index_of_byte(lp, 0, end_pos, 32)
+  if sp1 == 0 or sp1 >= end_pos
+    return drv.status_data_error
+  end
+  sp2 = index_of_byte(lp, sp1 + 1, end_pos, 32)
+  if sp2 == sp1 + 1 or sp2 >= end_pos
+    return drv.status_data_error
+  end
+
+  voff = sp2 + 1
+  vlen = end_pos - voff
+  if vlen != 8 or !starts_with_bytes(st.ptr_add(lp, voff), vlen, "HTTP/")
+    return drv.status_data_error
+  end
+  v5 = lp[voff + 5]
+  v6 = lp[voff + 6]
+  v7 = lp[voff + 7]
+  if v5 < 48 or v5 > 57 or v6 != 46 or v7 < 48 or v7 > 57
+    return drv.status_data_error
+  end
+
+  out.method_offset = 0
+  out.method_length = sp1.to_u16
+  out.target_offset = (sp1 + 1).to_u16
+  out.target_length = (sp2 - (sp1 + 1)).to_u16
+  out.major_version = (v5 - 48).to_u16
+  out.minor_version = (v7 - 48).to_u16
+  out.known_verb = classify_verb(lp, sp1)
+  drv.status_success
+end
+
+@[export("VodkaHttpDispatchIoctl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_http_dispatch_ioctl(
+  ioctl_code: U32,
+  queue_handle: Usize,
+  in_buf: Ptr[U8]?,
+  in_len: U32,
+  out_buf: Ptr[U8]?,
+  out_len: U32,
+  bytes_returned: Ptr[U32]?
+) -> I32
+  if ioctl_code == ioctl_http_add_url
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 0
+    end
+    return vodka_http_add_url(queue_handle, in_buf, in_len)
+  elsif ioctl_code == ioctl_http_remove_url
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 0
+    end
+    return vodka_http_remove_url(queue_handle, in_buf, in_len)
+  elsif ioctl_code == ioctl_http_parse_request
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    req_sz = sizeof[VodkaHttpParsedRequest]()
+    if out_len.to_usize < req_sz
+      return drv.status_buffer_too_small
+    end
+    parsed = VodkaHttpParsedRequest.zero()
+    st_code = vodka_http_parse_request_line(in_buf, in_len, &parsed)
+    if st_code != drv.status_success
+      return st_code
+    end
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](&parsed), req_sz)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = req_sz.to_u32
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_http_query_queue_stats
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    if out_len < 4
+      return drv.status_buffer_too_small
+    end
+    abi.spin_lock(&g_lock)
+    qp = find_queue(queue_handle)
+    if qp == nil
+      abi.spin_unlock(&g_lock)
+      return drv.status_invalid_handle
+    end
+    count = bitcast[Ptr[RequestQueue]](qp).url_count
+    abi.spin_unlock(&g_lock)
+    st.write_u32_le(bitcast[Ptr[U8]](out_buf), count)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 4
+    end
+    return drv.status_success
+  end
+  drv.status_invalid_device_request
+end

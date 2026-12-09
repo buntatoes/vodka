@@ -1,0 +1,460 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows SCSI Port Miniport kernel driver (scsiport.sys).
+# Implements miniport registration, logical unit extensions, uncached DMA
+# buffers, virtual port I/O registers, SRB completion, and PCI config stubs.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+@[repr(C)]
+struct ScsiPhysicalAddress
+  low_part: U32
+  high_part: I32
+end
+
+@[repr(C)]
+struct HwInitializationData
+  hw_initialization_data_size: U32
+  adapter_interface_type: U32
+  hw_initialize: Ptr[Void]?
+  hw_start_io: Ptr[Void]?
+  hw_interrupt: Ptr[Void]?
+  hw_find_adapter: Ptr[Void]?
+  hw_reset_bus: Ptr[Void]?
+  hw_dma_started: Ptr[Void]?
+  hw_adapter_state: Ptr[Void]?
+  device_extension_size: U32
+  specific_lu_extension_size: U32
+  srb_extension_size: U32
+  number_of_access_ranges: U32
+end
+
+const max_miniports: Usize = 8
+const max_lus: Usize = 16
+
+struct LuSlot
+  in_use: Bool
+  path_id: U8
+  target_id: U8
+  lun: U8
+  reserved_pad: StaticArray[U32, 3]
+  ext: StaticArray[U8, 128]
+end
+
+g_lock: U32 = 0
+g_miniport_count: U32 = 0
+g_completed_requests: U32 = 0
+g_error_log_count: U32 = 0
+g_lus: StaticArray[LuSlot, 16] = StaticArray[LuSlot, 16].zero()
+
+const uncached_slot_size: Usize = 4096
+const uncached_slot_count: Usize = 8
+g_uncached_guard: U32 = 0
+g_uncached_in_use: StaticArray[Bool, 8] = StaticArray[Bool, 8].zero()
+g_uncached_tags: StaticArray[U32, 8] = StaticArray[U32, 8].zero()
+g_uncached_sizes: StaticArray[Usize, 8] = StaticArray[Usize, 8].zero()
+g_uncached_storage: StaticArray[U8, 32768] = StaticArray[U8, 32768].zero()
+
+g_bus_config: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_bus_config_init: Bool = false
+g_debug_prints: U32 = 0
+
+@[nogc]
+def free_uncached_slot(ptr: Ptr[Void]?) -> Bool
+  drv.fixed_pool_free(&g_uncached_guard, &g_uncached_in_use[0], &g_uncached_tags[0], &g_uncached_sizes[0], &g_uncached_storage[0], uncached_slot_size, uncached_slot_count, ptr)
+end
+
+@[nogc]
+def ensure_bus_config() -> Void
+  if g_bus_config_init
+    return
+  end
+  g_bus_config_init = true
+  # Synthetic virtual SCSI controller PCI header (Vendor 0x1AF4, Device 0x1004).
+  st.write_u16_le(&g_bus_config[0], 0x1AF4)
+  st.write_u16_le(&g_bus_config[2], 0x1004)
+  g_bus_config[0x0A] = 0x00 # Subclass: SCSI
+  g_bus_config[0x0B] = 0x01 # Class: Mass Storage
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def stall_spin_hint() -> Void
+  asm("pause")
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def stall_spin_hint() -> Void
+  asm("pause")
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def stall_spin_hint() -> Void
+  asm("yield")
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DllInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def dll_initialize(_reg_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.status_success
+end
+
+@[export("ScsiPortInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_initialize(
+  _argument1: Ptr[Void]?,
+  _argument2: Ptr[Void]?,
+  hw_init_data: Ptr[HwInitializationData]?,
+  _hw_context: Ptr[Void]?
+) -> U32
+  if hw_init_data == nil
+    return bitcast[U32](drv.status_invalid_parameter)
+  end
+  init = bitcast[Ptr[HwInitializationData]](hw_init_data)
+  if init.hw_initialization_data_size == 0
+    return bitcast[U32](drv.status_invalid_parameter)
+  end
+  abi.spin_lock(&g_lock)
+  if g_miniport_count < max_miniports.to_u32
+    g_miniport_count += 1
+  end
+  abi.spin_unlock(&g_lock)
+  0
+end
+
+@[export("ScsiPortNotification")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_notification(notification_type: U32, _hw_device_extension: Ptr[Void]?, arg: Ptr[Void]?) -> Void
+  if notification_type == 0
+    if arg != nil
+      srb = bitcast[Ptr[drv.ScsiRequestBlock]](arg)
+      if srb.srb_status == 0
+        srb.srb_status = 0x01 # SRB_STATUS_SUCCESS
+      end
+    end
+    abi.spin_lock(&g_lock)
+    g_completed_requests += 1
+    abi.spin_unlock(&g_lock)
+  end
+end
+
+@[export("ScsiPortCompleteRequest")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_complete_request(_hw_dev_ext: Ptr[Void]?, _path_id: U8, _target_id: U8, _lun: U8, _srb_status: U8) -> Void
+  abi.spin_lock(&g_lock)
+  g_completed_requests += 1
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("ScsiPortGetDeviceBase")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_device_base(
+  _hw_dev_ext: Ptr[Void]?,
+  _bus_type: U32,
+  _sys_io_bus_num: U32,
+  io_address: ScsiPhysicalAddress,
+  _num_io_bytes: U32,
+  _in_io_space: U8
+) -> Ptr[Void]?
+  low = io_address.low_part.to_usize
+  if low == 0
+    return nil
+  end
+  bitcast[Ptr[Void]?](low)
+end
+
+@[export("ScsiPortFreeDeviceBase")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_free_device_base(_hw_dev_ext: Ptr[Void]?, _mapped_address: Ptr[Void]?) -> Void
+end
+
+@[export("ScsiPortGetBusData")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_bus_data(
+  _hw_dev_ext: Ptr[Void]?,
+  _bus_data_type: U32,
+  _bus_number: U32,
+  _slot_number: U32,
+  buffer: Ptr[U8]?,
+  length: U32
+) -> U32
+  if buffer == nil
+    return 0
+  end
+  abi.spin_lock(&g_lock)
+  ensure_bus_config()
+  n = st.min_usize(length.to_usize, 256)
+  st.mem_copy(bitcast[Ptr[U8]](buffer), &g_bus_config[0], n)
+  abi.spin_unlock(&g_lock)
+  n.to_u32
+end
+
+@[export("ScsiPortSetBusDataByOffset")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_set_bus_data_by_offset(
+  _hw_dev_ext: Ptr[Void]?,
+  _bus_data_type: U32,
+  _bus_number: U32,
+  _slot_number: U32,
+  buffer: Ptr[U8]?,
+  offset: U32,
+  length: U32
+) -> U32
+  if buffer == nil
+    return 0
+  end
+  off = offset.to_usize
+  if off >= 256
+    return 0
+  end
+  abi.spin_lock(&g_lock)
+  ensure_bus_config()
+  avail = 256 - off
+  n = st.min_usize(avail, length.to_usize)
+  st.mem_copy(st.ptr_add(&g_bus_config[0], off), bitcast[Ptr[U8]](buffer), n)
+  abi.spin_unlock(&g_lock)
+  n.to_u32
+end
+
+@[export("ScsiPortGetLogicalUnit")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_logical_unit(_hw_dev_ext: Ptr[Void]?, path_id: U8, target_id: U8, lun: U8) -> Ptr[Void]?
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_lus
+    slot = &g_lus[i]
+    if slot.in_use and slot.path_id == path_id and slot.target_id == target_id and slot.lun == lun
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[Void]?](&slot.ext[0])
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_lus
+    slot = &g_lus[i]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[LuSlot]())
+      slot.in_use = true
+      slot.path_id = path_id
+      slot.target_id = target_id
+      slot.lun = lun
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[Void]?](&slot.ext[0])
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[export("ScsiPortGetPhysicalAddress")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_physical_address(
+  _hw_dev_ext: Ptr[Void]?,
+  _srb: Ptr[drv.ScsiRequestBlock]?,
+  virtual_address: Ptr[Void]?,
+  length: Ptr[U32]?
+) -> ScsiPhysicalAddress
+  if length != nil
+    bitcast[Ptr[U32]](length).* = 4096
+  end
+  addr: U64 = 0
+  if virtual_address != nil
+    addr = bitcast[Usize](virtual_address).to_u64
+  end
+  ScsiPhysicalAddress.new((addr & 0xFFFFFFFF.to_u64).to_u32, bitcast[I32](((addr >> 32) & 0xFFFFFFFF.to_u64).to_u32))
+end
+
+@[export("ScsiPortGetVirtualAddress")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_virtual_address(_hw_dev_ext: Ptr[Void]?, physical_address: ScsiPhysicalAddress) -> Ptr[Void]?
+  hi = bitcast[U32](physical_address.high_part).to_u64
+  addr = physical_address.low_part.to_u64 | (hi << 32)
+  ptr_int = addr.to_usize
+  if ptr_int == 0
+    return nil
+  end
+  bitcast[Ptr[Void]?](ptr_int)
+end
+
+@[export("ScsiPortGetSrb")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_srb(_hw_dev_ext: Ptr[Void]?, _path_id: U8, _target_id: U8, _lun: U8, _queue_tag: I32) -> Ptr[drv.ScsiRequestBlock]?
+  nil
+end
+
+@[export("ScsiPortGetUncachedExtension")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_get_uncached_extension(_hw_dev_ext: Ptr[Void]?, _config_info: Ptr[Void]?, number_of_bytes: U32) -> Ptr[Void]?
+  raw = drv.fixed_pool_alloc(&g_uncached_guard, &g_uncached_in_use[0], &g_uncached_tags[0], &g_uncached_sizes[0], &g_uncached_storage[0], uncached_slot_size, uncached_slot_count, number_of_bytes.to_usize, 0x53435349)
+  if raw == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](raw)
+end
+
+@[export("ScsiPortFlushDma")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_flush_dma(_hw_dev_ext: Ptr[Void]?) -> Void
+end
+
+@[export("ScsiPortStallExecution")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_stall_execution(delay_us: U32) -> Void
+  limit = delay_us
+  if limit > 1000
+    limit = 1000
+  end
+  i: U32 = 0
+  while i < limit
+    stall_spin_hint()
+    i += 1
+  end
+end
+
+@[export("ScsiPortMoveMemory")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_move_memory(write_buffer: Ptr[U8]?, read_buffer: Ptr[U8]?, length: U32) -> Void
+  if write_buffer == nil or read_buffer == nil or length == 0
+    return
+  end
+  dst = bitcast[Ptr[U8]](write_buffer)
+  src = bitcast[Ptr[U8]](read_buffer)
+  n = length.to_usize
+  d_addr = bitcast[Usize](dst)
+  s_addr = bitcast[Usize](src)
+  if d_addr < s_addr or d_addr >= s_addr + n
+    st.mem_copy(dst, src, n)
+  else
+    i = n
+    while i > 0
+      i -= 1
+      dst[i] = src[i]
+    end
+  end
+end
+
+@[export("ScsiPortConvertUlongToPhysicalAddress")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_convert_ulong_to_physical_address(ulong_address: U32) -> ScsiPhysicalAddress
+  ScsiPhysicalAddress.new(ulong_address, 0)
+end
+
+@[export("ScsiPortConvertPhysicalAddressToUlong")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_convert_physical_address_to_ulong(address: ScsiPhysicalAddress) -> U32
+  address.low_part
+end
+
+@[export("ScsiPortLogError")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_log_error(
+  _hw_dev_ext: Ptr[Void]?,
+  _srb: Ptr[drv.ScsiRequestBlock]?,
+  _path_id: U8,
+  _target_id: U8,
+  _lun: U8,
+  _error_code: U32,
+  _unique_id: U32
+) -> Void
+  abi.spin_lock(&g_lock)
+  g_error_log_count += 1
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("ScsiPortReadPortUchar")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_read_port_uchar(port: Ptr[U8]?) -> U8
+  if port == nil
+    return 0xFF
+  end
+  bitcast[Ptr[U8]](port).volatile_load()
+end
+
+@[export("ScsiPortReadPortUshort")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_read_port_ushort(port: Ptr[U16]?) -> U16
+  if port == nil
+    return 0xFFFF
+  end
+  bitcast[Ptr[U16]](port).volatile_load()
+end
+
+@[export("ScsiPortReadPortUlong")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_read_port_ulong(port: Ptr[U32]?) -> U32
+  if port == nil
+    return 0xFFFFFFFF.to_u32
+  end
+  bitcast[Ptr[U32]](port).volatile_load()
+end
+
+@[export("ScsiPortWritePortUchar")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_write_port_uchar(port: Ptr[U8]?, value: U8) -> Void
+  if port != nil
+    bitcast[Ptr[U8]](port).volatile_store(value)
+  end
+end
+
+@[export("ScsiPortWritePortUshort")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_write_port_ushort(port: Ptr[U16]?, value: U16) -> Void
+  if port != nil
+    bitcast[Ptr[U16]](port).volatile_store(value)
+  end
+end
+
+@[export("ScsiPortWritePortUlong")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_port_write_port_ulong(port: Ptr[U32]?, value: U32) -> Void
+  if port != nil
+    bitcast[Ptr[U32]](port).volatile_store(value)
+  end
+end
+
+@[export("ScsiDebugPrint")]
+@[callconv("winapi")]
+@[nogc]
+def scsi_debug_print(_debug_print_level: U32, _debug_message: Ptr[U8]?) -> Void
+  abi.spin_lock(&g_lock)
+  g_debug_prints += 1
+  abi.spin_unlock(&g_lock)
+end

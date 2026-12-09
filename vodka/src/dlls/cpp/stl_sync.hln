@@ -1,0 +1,1206 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# MSVC C++ STL threading, mutex, condition variable, clock, C++20 atomic wait,
+# parallel threadpool, and chrono TZDB runtime (freestanding, 32-bit safe).
+
+import "common/pe_abi" as abi
+
+const qpc_frequency: I64 = 10000000
+const ticks_per_sec: I64 = 10000000
+const ticks_per_msec: I64 = 10000
+const nsec_per_tick: I64 = 100
+const time_utc: I32 = 1
+
+const thrd_success: I32 = 0
+const thrd_nomem: I32 = 1
+const thrd_timedout: I32 = 2
+const thrd_busy: I32 = 3
+const thrd_error: I32 = 4
+
+const mtx_plain: I32 = 0x01
+const mtx_try: I32 = 0x02
+const mtx_timed: I32 = 0x04
+const mtx_recursive: I32 = 0x100
+
+const mtx_magic: U32 = 0x564D5458
+const cnd_magic: U32 = 0x56434E44
+
+const max_threads: Usize = 64
+const max_pooled_mtx: Usize = 128
+const max_pooled_cnd: Usize = 128
+const max_exit_broadcasts: Usize = 32
+const max_wait_slots: Usize = 64
+const max_shared_mutex_instances: Usize = 64
+const max_tp_works: Usize = 64
+
+@[cfg(any(arch = "x86_64", arch = "i386"))]
+@[nogc]
+def cpu_pause() -> Void
+  asm("pause")
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def cpu_pause() -> Void
+  asm("yield")
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "i386", arch = "aarch64")))]
+@[nogc]
+def cpu_pause() -> Void
+end
+
+# 32-bit-safe U64 division/modulo (avoids __udivdi3/__divdi3 libcalls on i386).
+@[nogc]
+def u64_divmod(n: U64, d: U64, out_rem: Ptr[U64]?) -> U64
+  if d == 0
+    if out_rem != nil
+      bitcast[Ptr[U64]](out_rem).* = 0
+    end
+    return 0
+  end
+  if n < d
+    if out_rem != nil
+      bitcast[Ptr[U64]](out_rem).* = n
+    end
+    return 0
+  end
+  if d == 1
+    if out_rem != nil
+      bitcast[Ptr[U64]](out_rem).* = 0
+    end
+    return n
+  end
+  q: U64 = 0
+  r: U64 = 0
+  bit: I32 = 63
+  while bit >= 0
+    r = (r << 1) | ((n >> bit.to_u64) & 1)
+    if r >= d
+      r = r - d
+      q = q | (1.to_u64 << bit.to_u64)
+    end
+    bit -= 1
+  end
+  if out_rem != nil
+    bitcast[Ptr[U64]](out_rem).* = r
+  end
+  q
+end
+
+@[repr(C)]
+struct ThrdT
+  hnd: Ptr[Void]?
+  id: U32
+end
+
+@[repr(C)]
+struct Xtime
+  sec: I64
+  nsec: I32
+end
+
+@[repr(C)]
+struct MtxInternal
+  mtype: I32
+  lock_state: U32
+  owner_id: U32
+  count: U32
+  magic: U32
+  pool_index: U32
+  concrt_cs: StaticArray[U32, 4]
+end
+
+@[repr(C)]
+struct CndInternal
+  magic: U32
+  seq: U32
+  waiters: U32
+  signaled: U32
+  lock_state: U32
+  pool_index: U32
+  reserved: StaticArray[U32, 2]
+end
+
+@[repr(C)]
+struct ThreadSlot
+  active: U8
+  joined: U8
+  detached: U8
+  _pad: U8
+  id: U32
+  exit_code: I32
+end
+
+@[repr(C)]
+struct ExitBroadcastEntry
+  active: U8
+  _pad: StaticArray[U8, 3]
+  owner_tid: U32
+  cnd: Ptr[CndInternal]?
+  mtx: Ptr[MtxInternal]?
+  res_ptr: Ptr[I32]?
+end
+
+@[repr(C)]
+struct WaitSlot
+  addr: Usize
+  epoch: U32
+end
+
+@[repr(C)]
+struct SharedMutexSlot
+  in_use: U8
+  _pad: StaticArray[U8, 3]
+  ref_count: U32
+  id: Usize
+  srw_lock: Usize
+end
+
+@[repr(C)]
+struct TpWorkItem
+  in_use: U8
+  _pad: StaticArray[U8, 3]
+  completed: U32
+  callback: Ptr[Void]?
+  context: Ptr[Void]?
+end
+
+@[repr(C)]
+struct TzdbTimeZonesInfo
+  err: I32
+  version: Ptr[U8]?
+  num_time_zones: Usize
+  names: Ptr[Ptr[U8]]?
+  links: Ptr[Ptr[U8]]?
+end
+
+@[repr(C)]
+struct TzdbCurrentZoneInfo
+  err: I32
+  tz_name: Ptr[U8]?
+end
+
+g_clock_lock: U32 = 0
+g_ticks_lo: U32 = 1000000000
+g_ticks_hi: U32 = 0
+g_qpc_lo: U32 = 10000000
+g_qpc_hi: U32 = 0
+
+g_thrd_lock: U32 = 0
+g_next_tid: U32 = 100
+g_current_tid: U32 = 1
+g_threads: StaticArray[ThreadSlot, 64] = StaticArray[ThreadSlot, 64].zero()
+
+g_pool_lock: U32 = 0
+g_mtx_pool: StaticArray[MtxInternal, 128] = StaticArray[MtxInternal, 128].zero()
+g_mtx_used: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+g_cnd_pool: StaticArray[CndInternal, 128] = StaticArray[CndInternal, 128].zero()
+g_cnd_used: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+
+g_exit_lock: U32 = 0
+g_exit_entries: StaticArray[ExitBroadcastEntry, 32] = StaticArray[ExitBroadcastEntry, 32].zero()
+
+g_atomic_api_level: U32 = 2
+g_wait_slots: StaticArray[WaitSlot, 64] = StaticArray[WaitSlot, 64].zero()
+
+g_smtx_lock: U32 = 0
+g_smtx_slots: StaticArray[SharedMutexSlot, 64] = StaticArray[SharedMutexSlot, 64].zero()
+
+g_tp_lock: U32 = 0
+g_tp_works: StaticArray[TpWorkItem, 64] = StaticArray[TpWorkItem, 64].zero()
+
+g_tzdb_init: U32 = 0
+g_tz_names: StaticArray[Ptr[U8], 10] = StaticArray[Ptr[U8], 10].zero()
+g_tz_links: StaticArray[Ptr[U8], 10] = StaticArray[Ptr[U8], 10].zero()
+g_tzdb_info: TzdbTimeZonesInfo = TzdbTimeZonesInfo.zero()
+g_tzdb_current: TzdbCurrentZoneInfo = TzdbCurrentZoneInfo.zero()
+
+@[nogc]
+def read_and_bump_clock(lo: Ptr[U32], hi: Ptr[U32], delta: U32) -> I64
+  abi.spin_lock(&g_clock_lock)
+  cur = (hi.*.to_u64 << 32) | lo.*.to_u64
+  next_v = cur + delta.to_u64
+  lo.* = (next_v & 0xFFFFFFFF.to_u64).to_u32
+  hi.* = ((next_v >> 32) & 0xFFFFFFFF.to_u64).to_u32
+  abi.spin_unlock(&g_clock_lock)
+  bitcast[I64](cur)
+end
+
+@[nogc]
+def read_clock(lo: Ptr[U32], hi: Ptr[U32]) -> I64
+  abi.spin_lock(&g_clock_lock)
+  cur = (hi.*.to_u64 << 32) | lo.*.to_u64
+  abi.spin_unlock(&g_clock_lock)
+  bitcast[I64](cur)
+end
+
+@[nogc]
+def advance_clock_by(lo: Ptr[U32], hi: Ptr[U32], delta_u64: U64) -> Void
+  abi.spin_lock(&g_clock_lock)
+  cur = (hi.*.to_u64 << 32) | lo.*.to_u64
+  next_v = cur + delta_u64
+  lo.* = (next_v & 0xFFFFFFFF.to_u64).to_u32
+  hi.* = ((next_v >> 32) & 0xFFFFFFFF.to_u64).to_u32
+  abi.spin_unlock(&g_clock_lock)
+end
+
+# Threading
+
+@[nogc]
+def thrd_id() -> U32
+  (&g_current_tid).atomic_load(abi.ord_monotonic)
+end
+
+@[nogc]
+def thrd_current() -> ThrdT
+  tid = thrd_id()
+  ThrdT.new(bitcast[Ptr[Void]?](tid.to_usize), tid)
+end
+
+@[nogc]
+def thrd_hardware_concurrency() -> U32
+  8
+end
+
+@[nogc]
+def thrd_sleep(xt: Ptr[Xtime]?) -> Void
+  if xt != nil
+    t = bitcast[Ptr[Xtime]](xt)
+    if t.sec > 0 or t.nsec > 0
+      sec_ticks: U64 = 0
+      if t.sec > 0
+        sec_ticks = bitcast[U64](t.sec) * ticks_per_sec.to_u64
+      end
+      nsec_ticks: U64 = 0
+      if t.nsec > 0
+        nsec_ticks = (t.nsec / 100).to_u64
+      end
+      total = sec_ticks + nsec_ticks
+      if total > 0
+        advance_clock_by(&g_ticks_lo, &g_ticks_hi, total)
+      else
+        advance_clock_by(&g_ticks_lo, &g_ticks_hi, 1)
+      end
+    end
+  end
+  cpu_pause()
+end
+
+@[nogc]
+def thrd_yield() -> Void
+  cpu_pause()
+end
+
+@[nogc]
+def thrd_equal(a: ThrdT, b: ThrdT) -> I32
+  if a.id == b.id
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def thrd_start(thr: Ptr[ThrdT]?, func: Ptr[Void]?, arg: Ptr[Void]?) -> I32
+  if thr == nil or func == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[ThrdT]](thr)
+  f = bitcast[@[nogc] @[callconv("c")] Fn(Ptr[Void]?) -> I32](func)
+
+  new_id = (&g_next_tid).atomic_add(1, abi.ord_monotonic)
+  found: I32 = 0
+  idx: Usize = 0
+
+  abi.spin_lock(&g_thrd_lock)
+  i: Usize = 0
+  while i < max_threads
+    if g_threads[i].active == 0 or g_threads[i].joined != 0 or g_threads[i].detached != 0
+      g_threads[i] = ThreadSlot.new(1, 0, 0, 0, new_id, 0)
+      idx = i
+      found = 1
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_thrd_lock)
+
+  if found == 0
+    return thrd_nomem
+  end
+
+  # Run cooperatively under assigned thread ID for deterministic exit codes.
+  prev_tid = (&g_current_tid).atomic_xchg(new_id, abi.ord_acq_rel)
+  result = f(arg)
+  cnd_do_broadcast_at_thread_exit()
+  (&g_current_tid).atomic_store(prev_tid, abi.ord_release)
+
+  abi.spin_lock(&g_thrd_lock)
+  g_threads[idx].exit_code = result
+  abi.spin_unlock(&g_thrd_lock)
+
+  out.* = ThrdT.new(bitcast[Ptr[Void]?](idx + 1), new_id)
+  thrd_success
+end
+
+@[nogc]
+def thrd_join(thr: ThrdT, code: Ptr[I32]?) -> I32
+  abi.spin_lock(&g_thrd_lock)
+  i: Usize = 0
+  while i < max_threads
+    if g_threads[i].active != 0 and g_threads[i].id == thr.id
+      if g_threads[i].joined != 0 or g_threads[i].detached != 0
+        abi.spin_unlock(&g_thrd_lock)
+        return thrd_error
+      end
+      g_threads[i].joined = 1
+      g_threads[i].active = 0
+      ec = g_threads[i].exit_code
+      abi.spin_unlock(&g_thrd_lock)
+      if code != nil
+        bitcast[Ptr[I32]](code).* = ec
+      end
+      return thrd_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_thrd_lock)
+  thrd_error
+end
+
+@[nogc]
+def thrd_detach(thr: ThrdT) -> I32
+  abi.spin_lock(&g_thrd_lock)
+  i: Usize = 0
+  while i < max_threads
+    if g_threads[i].active != 0 and g_threads[i].id == thr.id
+      if g_threads[i].joined != 0 or g_threads[i].detached != 0
+        abi.spin_unlock(&g_thrd_lock)
+        return thrd_error
+      end
+      g_threads[i].detached = 1
+      g_threads[i].active = 0
+      abi.spin_unlock(&g_thrd_lock)
+      return thrd_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_thrd_lock)
+  thrd_error
+end
+
+# Mutexes
+
+@[nogc]
+def mtx_init_in_situ(mtx: Ptr[MtxInternal]?, mtype: I32) -> Void
+  if mtx == nil
+    return
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  m.mtype = mtype
+  m.lock_state = 0
+  m.owner_id = 0
+  m.count = 0
+  m.magic = mtx_magic
+  m.pool_index = 0xFFFFFFFF.to_u32
+  m.concrt_cs[0] = 0
+  m.concrt_cs[1] = 0
+  m.concrt_cs[2] = 0
+  m.concrt_cs[3] = 0
+end
+
+@[nogc]
+def mtx_init(mtx_out: Ptr[Ptr[MtxInternal]?]?, mtype: I32) -> I32
+  if mtx_out == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[Ptr[MtxInternal]?]](mtx_out)
+  abi.spin_lock(&g_pool_lock)
+  i: Usize = 0
+  while i < max_pooled_mtx
+    if g_mtx_used[i] == 0
+      g_mtx_used[i] = 1
+      mtx_init_in_situ(&g_mtx_pool[i], mtype)
+      g_mtx_pool[i].pool_index = i.to_u32
+      out.* = &g_mtx_pool[i]
+      abi.spin_unlock(&g_pool_lock)
+      return thrd_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_pool_lock)
+  out.* = nil
+  thrd_nomem
+end
+
+@[nogc]
+def mtx_destroy_in_situ(mtx: Ptr[MtxInternal]?) -> Void
+  if mtx == nil
+    return
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  m.magic = 0
+  m.lock_state = 0
+  m.owner_id = 0
+  m.count = 0
+end
+
+@[nogc]
+def mtx_destroy(mtx: Ptr[MtxInternal]?) -> Void
+  if mtx == nil
+    return
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  idx = m.pool_index
+  mtx_destroy_in_situ(mtx)
+  if idx.to_usize < max_pooled_mtx
+    abi.spin_lock(&g_pool_lock)
+    g_mtx_used[idx.to_usize] = 0
+    abi.spin_unlock(&g_pool_lock)
+  end
+end
+
+@[nogc]
+def mtx_acquire_internal(m: Ptr[MtxInternal], try_only: Bool) -> I32
+  tid = thrd_id()
+  is_rec = (m.mtype & mtx_recursive) != 0
+  if m.owner_id == tid and m.count > 0
+    if is_rec
+      m.count += 1
+      return thrd_success
+    end
+    return thrd_busy
+  end
+  if try_only
+    if !(&m.lock_state).atomic_cas(0, 1, abi.ord_acquire, abi.ord_monotonic)
+      return thrd_busy
+    end
+  else
+    while !(&m.lock_state).atomic_cas(0, 1, abi.ord_acquire, abi.ord_monotonic)
+      cpu_pause()
+    end
+  end
+  m.owner_id = tid
+  m.count = 1
+  thrd_success
+end
+
+@[nogc]
+def mtx_lock(mtx: Ptr[MtxInternal]?) -> I32
+  if mtx == nil
+    return thrd_error
+  end
+  mtx_acquire_internal(bitcast[Ptr[MtxInternal]](mtx), false)
+end
+
+@[nogc]
+def mtx_trylock(mtx: Ptr[MtxInternal]?) -> I32
+  if mtx == nil
+    return thrd_error
+  end
+  mtx_acquire_internal(bitcast[Ptr[MtxInternal]](mtx), true)
+end
+
+@[nogc]
+def mtx_timedlock(mtx: Ptr[MtxInternal]?, xt: Ptr[Xtime]?) -> I32
+  if mtx == nil
+    return thrd_error
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  if (m.mtype & mtx_timed) == 0
+    return thrd_error
+  end
+  if mtx_acquire_internal(m, true) == thrd_success
+    return thrd_success
+  end
+  if xt != nil
+    wait_ms = xtime_diff_to_millis(xt)
+    if wait_ms > 0
+      spins: U32 = 0
+      while spins < 64
+        cpu_pause()
+        if mtx_acquire_internal(m, true) == thrd_success
+          return thrd_success
+        end
+        spins += 1
+      end
+    end
+  end
+  thrd_timedout
+end
+
+@[nogc]
+def mtx_unlock(mtx: Ptr[MtxInternal]?) -> I32
+  if mtx == nil
+    return thrd_error
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  if m.count == 0
+    return thrd_error
+  end
+  m.count -= 1
+  if m.count == 0
+    m.owner_id = 0
+    (&m.lock_state).atomic_store(0, abi.ord_release)
+  end
+  thrd_success
+end
+
+@[nogc]
+def mtx_current_owns(mtx: Ptr[MtxInternal]?) -> I32
+  if mtx == nil
+    return 0
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  if m.count > 0 and m.owner_id == thrd_id()
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def mtx_clear_owner(mtx: Ptr[MtxInternal]?) -> Void
+  if mtx == nil
+    return
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  m.owner_id = 0
+  m.count = 0
+end
+
+@[nogc]
+def mtx_reset_owner(mtx: Ptr[MtxInternal]?) -> Void
+  if mtx == nil
+    return
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  m.owner_id = thrd_id()
+  if m.count == 0
+    m.count = 1
+  end
+end
+
+@[nogc]
+def mtx_getconcrtcs(mtx: Ptr[MtxInternal]?) -> Ptr[Void]?
+  if mtx == nil
+    return nil
+  end
+  m = bitcast[Ptr[MtxInternal]](mtx)
+  bitcast[Ptr[Void]?](&m.concrt_cs[0])
+end
+
+# Condition Variables
+
+@[nogc]
+def cnd_init_in_situ(cnd: Ptr[CndInternal]?) -> Void
+  if cnd == nil
+    return
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  c.magic = cnd_magic
+  c.seq = 0
+  c.waiters = 0
+  c.signaled = 0
+  c.lock_state = 0
+  c.pool_index = 0xFFFFFFFF.to_u32
+  c.reserved[0] = 0
+  c.reserved[1] = 0
+end
+
+@[nogc]
+def cnd_init(cnd_out: Ptr[Ptr[CndInternal]?]?) -> I32
+  if cnd_out == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[Ptr[CndInternal]?]](cnd_out)
+  abi.spin_lock(&g_pool_lock)
+  i: Usize = 0
+  while i < max_pooled_cnd
+    if g_cnd_used[i] == 0
+      g_cnd_used[i] = 1
+      cnd_init_in_situ(&g_cnd_pool[i])
+      g_cnd_pool[i].pool_index = i.to_u32
+      out.* = &g_cnd_pool[i]
+      abi.spin_unlock(&g_pool_lock)
+      return thrd_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_pool_lock)
+  out.* = nil
+  thrd_nomem
+end
+
+@[nogc]
+def cnd_destroy_in_situ(cnd: Ptr[CndInternal]?) -> Void
+  if cnd == nil
+    return
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  c.magic = 0
+  c.waiters = 0
+  c.signaled = 0
+end
+
+@[nogc]
+def cnd_destroy(cnd: Ptr[CndInternal]?) -> Void
+  if cnd == nil
+    return
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  idx = c.pool_index
+  cnd_destroy_in_situ(cnd)
+  if idx.to_usize < max_pooled_cnd
+    abi.spin_lock(&g_pool_lock)
+    g_cnd_used[idx.to_usize] = 0
+    abi.spin_unlock(&g_pool_lock)
+  end
+end
+
+@[nogc]
+def cnd_signal(cnd: Ptr[CndInternal]?) -> I32
+  if cnd == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  _ = (&c.seq).atomic_add(1, abi.ord_acq_rel)
+  _ = (&c.signaled).atomic_add(1, abi.ord_release)
+  thrd_success
+end
+
+@[nogc]
+def cnd_broadcast(cnd: Ptr[CndInternal]?) -> I32
+  if cnd == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  _ = (&c.seq).atomic_add(1, abi.ord_acq_rel)
+  (&c.signaled).atomic_store(0xFFFF, abi.ord_release)
+  thrd_success
+end
+
+@[nogc]
+def cnd_wait(cnd: Ptr[CndInternal]?, mtx: Ptr[MtxInternal]?) -> I32
+  if cnd == nil or mtx == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  _ = (&c.waiters).atomic_add(1, abi.ord_acq_rel)
+  _ = mtx_unlock(mtx)
+
+  spins: U32 = 0
+  while spins < 32
+    s = (&c.signaled).atomic_load(abi.ord_acquire)
+    if s > 0
+      _ = (&c.signaled).atomic_cas(s, s - 1, abi.ord_acq_rel, abi.ord_monotonic)
+      break
+    end
+    cpu_pause()
+    spins += 1
+  end
+
+  _ = (&c.waiters).atomic_sub(1, abi.ord_acq_rel)
+  mtx_lock(mtx)
+end
+
+@[nogc]
+def cnd_timedwait(cnd: Ptr[CndInternal]?, mtx: Ptr[MtxInternal]?, xt: Ptr[Xtime]?) -> I32
+  if cnd == nil or mtx == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[CndInternal]](cnd)
+  _ = mtx_unlock(mtx)
+
+  s = (&c.signaled).atomic_load(abi.ord_acquire)
+  if s > 0
+    _ = (&c.signaled).atomic_cas(s, s - 1, abi.ord_acq_rel, abi.ord_monotonic)
+    _ = mtx_lock(mtx)
+    return thrd_success
+  end
+
+  if xt != nil
+    wait_ms = xtime_diff_to_millis(xt)
+    if wait_ms > 0
+      cpu_pause()
+    end
+  end
+  _ = mtx_lock(mtx)
+  thrd_timedout
+end
+
+@[nogc]
+def cnd_register_at_thread_exit(cnd: Ptr[CndInternal]?, mtx: Ptr[MtxInternal]?, p: Ptr[I32]?) -> Void
+  tid = thrd_id()
+  abi.spin_lock(&g_exit_lock)
+  i: Usize = 0
+  while i < max_exit_broadcasts
+    if g_exit_entries[i].active == 0
+      g_exit_entries[i] = ExitBroadcastEntry.new(1, StaticArray[U8, 3].zero(), tid, cnd, mtx, p)
+      abi.spin_unlock(&g_exit_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_exit_lock)
+end
+
+@[nogc]
+def cnd_unregister_at_thread_exit(mtx: Ptr[MtxInternal]?) -> Void
+  abi.spin_lock(&g_exit_lock)
+  i: Usize = 0
+  while i < max_exit_broadcasts
+    if g_exit_entries[i].active != 0 and bitcast[Usize](g_exit_entries[i].mtx) == bitcast[Usize](mtx)
+      g_exit_entries[i].active = 0
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_exit_lock)
+end
+
+@[nogc]
+def cnd_do_broadcast_at_thread_exit() -> Void
+  tid = thrd_id()
+  pending = StaticArray[ExitBroadcastEntry, 32].zero()
+  count: Usize = 0
+
+  abi.spin_lock(&g_exit_lock)
+  i: Usize = 0
+  while i < max_exit_broadcasts
+    if g_exit_entries[i].active != 0 and g_exit_entries[i].owner_tid == tid
+      pending[count] = g_exit_entries[i]
+      count += 1
+      g_exit_entries[i].active = 0
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_exit_lock)
+
+  k: Usize = 0
+  while k < count
+    if pending[k].res_ptr != nil
+      bitcast[Ptr[I32]](pending[k].res_ptr).* = 1
+    end
+    if pending[k].cnd != nil
+      _ = cnd_broadcast(pending[k].cnd)
+    end
+    if pending[k].mtx != nil
+      _ = mtx_unlock(pending[k].mtx)
+    end
+    k += 1
+  end
+end
+
+# Clocks
+
+@[nogc]
+def xtime_get_ticks() -> I64
+  read_and_bump_clock(&g_ticks_lo, &g_ticks_hi, 1)
+end
+
+@[nogc]
+def xtime_get(xt: Ptr[Xtime]?, kind: I32) -> I32
+  if kind != time_utc or xt == nil
+    return 0
+  end
+  out = bitcast[Ptr[Xtime]](xt)
+  ticks = xtime_get_ticks()
+  rem: U64 = 0
+  sec_u = u64_divmod(bitcast[U64](ticks), ticks_per_sec.to_u64, &rem)
+  out.sec = bitcast[I64](sec_u)
+  out.nsec = (rem.to_i64 * nsec_per_tick).to_i32
+  time_utc
+end
+
+@[nogc]
+def xtime_diff_to_millis2(xt1: Ptr[Xtime]?, xt2: Ptr[Xtime]?) -> U32
+  if xt1 == nil or xt2 == nil
+    return 0
+  end
+  a = bitcast[Ptr[Xtime]](xt1)
+  b = bitcast[Ptr[Xtime]](xt2)
+  diff_sec = a.sec - b.sec
+  diff_nsec = a.nsec.to_i64 - b.nsec.to_i64
+  total_nsec = diff_sec * 1000000000 + diff_nsec
+  if total_nsec <= 0
+    return 0
+  end
+  ms_u = u64_divmod(bitcast[U64](total_nsec) + 999999, 1000000, nil)
+  if ms_u >= 0xFFFFFFFE.to_u64
+    return 0xFFFFFFFE.to_u32
+  end
+  ms_u.to_u32
+end
+
+@[nogc]
+def xtime_diff_to_millis(xt: Ptr[Xtime]?) -> U32
+  if xt == nil
+    return 0
+  end
+  ticks = read_clock(&g_ticks_lo, &g_ticks_hi)
+  rem: U64 = 0
+  sec_u = u64_divmod(bitcast[U64](ticks), ticks_per_sec.to_u64, &rem)
+  now = Xtime.new(bitcast[I64](sec_u), (rem.to_i64 * nsec_per_tick).to_i32)
+  xtime_diff_to_millis2(xt, &now)
+end
+
+@[nogc]
+def query_perf_counter() -> I64
+  read_and_bump_clock(&g_qpc_lo, &g_qpc_hi, 10)
+end
+
+@[nogc]
+def query_perf_frequency() -> I64
+  qpc_frequency
+end
+
+# C++20 Atomic Wait / Shared Mutex / Threadpool / TZDB
+
+@[nogc]
+def slot_index_for_addr(ptr: Ptr[Void]?) -> Usize
+  addr = bitcast[Usize](ptr)
+  ((addr >> 3) ^ (addr >> 9)) & (max_wait_slots - 1)
+end
+
+@[nogc]
+def bytes_equal(a: Ptr[Void]?, b: Ptr[Void]?, size: Usize) -> Bool
+  if a == nil or b == nil
+    return false
+  end
+  pa = bitcast[Ptr[U8]](a)
+  pb = bitcast[Ptr[U8]](b)
+  i: Usize = 0
+  while i < size
+    if pa[i] != pb[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def atomic_wait_direct(storage: Ptr[Void]?, comparand: Ptr[Void]?, size: Usize, remaining_timeout: U32) -> I32
+  if storage == nil or comparand == nil or size == 0
+    return 0
+  end
+  idx = slot_index_for_addr(storage)
+  start_epoch = (&g_wait_slots[idx].epoch).atomic_load(abi.ord_acquire)
+  if !bytes_equal(storage, comparand, size)
+    return 1
+  end
+  if remaining_timeout == 0
+    return 0
+  end
+  max_spins = remaining_timeout
+  if max_spins > 64
+    max_spins = 64
+  end
+  i: U32 = 0
+  while i < max_spins
+    if !bytes_equal(storage, comparand, size)
+      return 1
+    end
+    if (&g_wait_slots[idx].epoch).atomic_load(abi.ord_acquire) != start_epoch
+      return 1
+    end
+    cpu_pause()
+    i += 1
+  end
+  if !bytes_equal(storage, comparand, size)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def atomic_wait_indirect(storage: Ptr[Void]?, comparand: Ptr[Void]?, size: Usize, _ctx: Ptr[Void]?, cmp_fn: Ptr[Void]?, remaining_timeout: U32) -> I32
+  if storage == nil or comparand == nil
+    return 0
+  end
+  idx = slot_index_for_addr(storage)
+  start_epoch = (&g_wait_slots[idx].epoch).atomic_load(abi.ord_acquire)
+  is_eq = false
+  if cmp_fn != nil
+    f = bitcast[@[nogc] @[callconv("c")] Fn(Ptr[Void]?, Ptr[Void]?, Usize) -> Bool](cmp_fn)
+    is_eq = f(storage, comparand, size)
+  else
+    is_eq = bytes_equal(storage, comparand, size)
+  end
+  if !is_eq
+    return 1
+  end
+  if remaining_timeout == 0
+    return 0
+  end
+  max_spins = remaining_timeout
+  if max_spins > 64
+    max_spins = 64
+  end
+  i: U32 = 0
+  while i < max_spins
+    still_eq = false
+    if cmp_fn != nil
+      f2 = bitcast[@[nogc] @[callconv("c")] Fn(Ptr[Void]?, Ptr[Void]?, Usize) -> Bool](cmp_fn)
+      still_eq = f2(storage, comparand, size)
+    else
+      still_eq = bytes_equal(storage, comparand, size)
+    end
+    if !still_eq
+      return 1
+    end
+    if (&g_wait_slots[idx].epoch).atomic_load(abi.ord_acquire) != start_epoch
+      return 1
+    end
+    cpu_pause()
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def atomic_notify_one_direct(storage: Ptr[Void]?) -> Void
+  if storage == nil
+    return
+  end
+  idx = slot_index_for_addr(storage)
+  _ = (&g_wait_slots[idx].epoch).atomic_add(1, abi.ord_acq_rel)
+end
+
+@[nogc]
+def atomic_notify_all_direct(storage: Ptr[Void]?) -> Void
+  atomic_notify_one_direct(storage)
+end
+
+@[nogc]
+def atomic_notify_one_indirect(storage: Ptr[Void]?) -> Void
+  atomic_notify_one_direct(storage)
+end
+
+@[nogc]
+def atomic_notify_all_indirect(storage: Ptr[Void]?) -> Void
+  atomic_notify_one_direct(storage)
+end
+
+@[nogc]
+def atomic_wait_get_deadline(timeout_ms: U64) -> U64
+  max_u64 = 0xFFFFFFFFFFFFFFFF.to_u64
+  if timeout_ms == 0xFFFFFFFF.to_u64 or timeout_ms == max_u64
+    return max_u64
+  end
+  now_ms = u64_divmod(bitcast[U64](read_clock(&g_ticks_lo, &g_ticks_hi)), ticks_per_msec.to_u64, nil)
+  if max_u64 - now_ms < timeout_ms
+    return max_u64
+  end
+  now_ms + timeout_ms
+end
+
+@[nogc]
+def atomic_wait_get_remaining_timeout(deadline_ms: U64) -> U32
+  max_u64 = 0xFFFFFFFFFFFFFFFF.to_u64
+  if deadline_ms == max_u64
+    return 0xFFFFFFFF.to_u32
+  end
+  now_ms = u64_divmod(bitcast[U64](read_clock(&g_ticks_lo, &g_ticks_hi)), ticks_per_msec.to_u64, nil)
+  if deadline_ms <= now_ms
+    return 0
+  end
+  rem = deadline_ms - now_ms
+  if rem >= 0xFFFFFFFE.to_u64
+    return 0xFFFFFFFE.to_u32
+  end
+  rem.to_u32
+end
+
+@[nogc]
+def atomic_set_api_level(requested: U32) -> U32
+  clamped = requested
+  if clamped > 2
+    clamped = 2
+  end
+  (&g_atomic_api_level).atomic_store(clamped, abi.ord_release)
+  clamped
+end
+
+@[nogc]
+def acquire_shared_mutex_for_instance(id: Usize) -> Ptr[Void]?
+  abi.spin_lock(&g_smtx_lock)
+  has_free = false
+  free_idx: Usize = 0
+  i: Usize = 0
+  while i < max_shared_mutex_instances
+    if g_smtx_slots[i].in_use != 0 and g_smtx_slots[i].id == id
+      g_smtx_slots[i].ref_count += 1
+      res = bitcast[Ptr[Void]?](&g_smtx_slots[i].srw_lock)
+      abi.spin_unlock(&g_smtx_lock)
+      return res
+    end
+    if g_smtx_slots[i].in_use == 0 and !has_free
+      has_free = true
+      free_idx = i
+    end
+    i += 1
+  end
+  if has_free
+    g_smtx_slots[free_idx] = SharedMutexSlot.new(1, StaticArray[U8, 3].zero(), 1, id, 0)
+    res2 = bitcast[Ptr[Void]?](&g_smtx_slots[free_idx].srw_lock)
+    abi.spin_unlock(&g_smtx_lock)
+    return res2
+  end
+  abi.spin_unlock(&g_smtx_lock)
+  nil
+end
+
+@[nogc]
+def release_shared_mutex_for_instance(id: Usize) -> Void
+  abi.spin_lock(&g_smtx_lock)
+  i: Usize = 0
+  while i < max_shared_mutex_instances
+    if g_smtx_slots[i].in_use != 0 and g_smtx_slots[i].id == id
+      if g_smtx_slots[i].ref_count > 1
+        g_smtx_slots[i].ref_count -= 1
+      else
+        g_smtx_slots[i] = SharedMutexSlot.zero()
+      end
+      abi.spin_unlock(&g_smtx_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_smtx_lock)
+end
+
+@[nogc]
+def parallel_algorithms_hw_threads() -> U32
+  thrd_hardware_concurrency()
+end
+
+@[nogc]
+def create_threadpool_work(cb: Ptr[Void]?, ctx: Ptr[Void]?, _env: Ptr[Void]?) -> Ptr[Void]?
+  if cb == nil
+    return nil
+  end
+  abi.spin_lock(&g_tp_lock)
+  i: Usize = 0
+  while i < max_tp_works
+    if g_tp_works[i].in_use == 0
+      g_tp_works[i].in_use = 1
+      g_tp_works[i].completed = 0
+      g_tp_works[i].callback = cb
+      g_tp_works[i].context = ctx
+      res = bitcast[Ptr[Void]?](&g_tp_works[i])
+      abi.spin_unlock(&g_tp_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_tp_lock)
+  nil
+end
+
+@[nogc]
+def submit_threadpool_work(work: Ptr[Void]?) -> Void
+  if work == nil
+    return
+  end
+  item = bitcast[Ptr[TpWorkItem]](work)
+  if item.in_use == 0 or item.callback == nil
+    return
+  end
+  cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> Void](item.callback)
+  cb(nil, item.context, work)
+  _ = (&item.completed).atomic_add(1, abi.ord_acq_rel)
+end
+
+@[nogc]
+def bulk_submit_threadpool_work(work: Ptr[Void]?, submissions: Usize) -> Void
+  if work == nil
+    return
+  end
+  item = bitcast[Ptr[TpWorkItem]](work)
+  if item.in_use == 0 or item.callback == nil
+    return
+  end
+  cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> Void](item.callback)
+  i: Usize = 0
+  while i < submissions
+    cb(nil, item.context, work)
+    _ = (&item.completed).atomic_add(1, abi.ord_acq_rel)
+    i += 1
+  end
+end
+
+@[nogc]
+def wait_for_threadpool_work_callbacks(_work: Ptr[Void]?, _cancel_pending: I32) -> Void
+end
+
+@[nogc]
+def close_threadpool_work(work: Ptr[Void]?) -> Void
+  if work == nil
+    return
+  end
+  item = bitcast[Ptr[TpWorkItem]](work)
+  abi.spin_lock(&g_tp_lock)
+  item.in_use = 0
+  item.callback = nil
+  item.context = nil
+  abi.spin_unlock(&g_tp_lock)
+end
+
+@[nogc]
+def ensure_tzdb_init() -> Void
+  if (&g_tzdb_init).atomic_load(abi.ord_acquire) != 0
+    return
+  end
+  abi.spin_lock(&g_pool_lock)
+  if g_tzdb_init == 0
+    g_tz_names[0] = "UTC".cstr
+    g_tz_names[1] = "Etc/UTC".cstr
+    g_tz_names[2] = "Etc/GMT".cstr
+    g_tz_names[3] = "America/New_York".cstr
+    g_tz_names[4] = "America/Chicago".cstr
+    g_tz_names[5] = "America/Denver".cstr
+    g_tz_names[6] = "America/Los_Angeles".cstr
+    g_tz_names[7] = "Europe/London".cstr
+    g_tz_names[8] = "Europe/Berlin".cstr
+    g_tz_names[9] = "Asia/Tokyo".cstr
+    g_tz_links[0] = "Etc/UTC".cstr
+    g_tz_links[1] = "Etc/UTC".cstr
+    g_tz_links[2] = "Etc/UTC".cstr
+    empty = "".cstr
+    i: Usize = 3
+    while i < 10
+      g_tz_links[i] = empty
+      i += 1
+    end
+    g_tzdb_info.err = 0
+    g_tzdb_info.version = "2026a".cstr
+    g_tzdb_info.num_time_zones = 10
+    g_tzdb_info.names = &g_tz_names[0]
+    g_tzdb_info.links = &g_tz_links[0]
+    g_tzdb_current.err = 0
+    g_tzdb_current.tz_name = "UTC".cstr
+    (&g_tzdb_init).atomic_store(1, abi.ord_release)
+  end
+  abi.spin_unlock(&g_pool_lock)
+end
+
+@[nogc]
+def tzdb_get_time_zones() -> Ptr[TzdbTimeZonesInfo]
+  ensure_tzdb_init()
+  &g_tzdb_info
+end
+
+@[nogc]
+def tzdb_delete_time_zones(_info: Ptr[TzdbTimeZonesInfo]?) -> Void
+end
+
+@[nogc]
+def tzdb_get_current_zone() -> Ptr[TzdbCurrentZoneInfo]
+  ensure_tzdb_init()
+  &g_tzdb_current
+end
+
+@[nogc]
+def tzdb_delete_current_zone(_info: Ptr[TzdbCurrentZoneInfo]?) -> Void
+end

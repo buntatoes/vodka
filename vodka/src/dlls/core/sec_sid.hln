@@ -1,0 +1,1558 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# SID / ACL / SECURITY_DESCRIPTOR engine for advapi32.dll and sechost.dll.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+
+const sid_revision: U8 = 1
+const sid_max_sub_authorities: U8 = 15
+
+const win_null_sid: U32 = 0
+const win_world_sid: U32 = 1
+const win_local_sid: U32 = 2
+const win_creator_owner_sid: U32 = 3
+const win_creator_group_sid: U32 = 4
+const win_nt_authority_sid: U32 = 7
+const win_anonymous_sid: U32 = 13
+const win_authenticated_user_sid: U32 = 17
+const win_local_system_sid: U32 = 22
+const win_local_service_sid: U32 = 23
+const win_network_service_sid: U32 = 24
+const win_builtin_domain_sid: U32 = 25
+const win_builtin_administrators_sid: U32 = 26
+const win_builtin_users_sid: U32 = 27
+const win_builtin_guests_sid: U32 = 28
+const win_medium_label_sid: U32 = 67
+const win_high_label_sid: U32 = 68
+
+const acl_revision: U8 = 2
+const acl_revision_ds: U8 = 4
+const access_allowed_ace_type: U8 = 0
+const access_denied_ace_type: U8 = 1
+
+const acl_revision_information: U32 = 1
+const acl_size_information: U32 = 2
+
+const security_descriptor_revision: U32 = 1
+const se_owner_defaulted: U16 = 0x0001
+const se_group_defaulted: U16 = 0x0002
+const se_dacl_present: U16 = 0x0004
+const se_dacl_defaulted: U16 = 0x0008
+const se_sacl_present: U16 = 0x0010
+const se_sacl_defaulted: U16 = 0x0020
+const se_self_relative: U16 = 0x8000
+
+const max_sid_bytes: Usize = 68
+const sid_pool_count: Usize = 64
+const str_pool_count: Usize = 32
+const sd_pool_count: Usize = 16
+
+@[repr(C)]
+struct SidIdentifierAuthority
+  value: StaticArray[U8, 6]
+end
+
+@[repr(C)]
+struct AclHeader
+  acl_revision: U8
+  sbz1: U8
+  acl_size: U16
+  ace_count: U16
+  sbz2: U16
+end
+
+@[repr(C)]
+struct AceHeader
+  ace_type: U8
+  ace_flags: U8
+  ace_size: U16
+end
+
+@[repr(C)]
+struct AccessAllowedAce
+  header: AceHeader
+  mask: U32
+  sid_start: U32
+end
+
+@[repr(C)]
+struct AclRevisionInformation
+  acl_revision: U32
+end
+
+@[repr(C)]
+struct AclSizeInformation
+  ace_count: U32
+  acl_bytes_in_use: U32
+  acl_bytes_free: U32
+end
+
+@[repr(C)]
+struct SecurityDescriptor
+  revision: U8
+  sbz1: U8
+  control: U16
+  owner: Ptr[Void]?
+  group: Ptr[Void]?
+  sacl: Ptr[AclHeader]?
+  dacl: Ptr[AclHeader]?
+end
+
+@[repr(C)]
+struct SecurityDescriptorRelative
+  revision: U8
+  sbz1: U8
+  control: U16
+  owner: U32
+  group: U32
+  sacl: U32
+  dacl: U32
+end
+
+struct SidPoolSlot
+  in_use: U32
+  bytes: StaticArray[U8, 68]
+end
+
+struct StrABuf
+  chars: StaticArray[U8, 256]
+end
+
+struct StrWBuf
+  chars: StaticArray[U16, 256]
+end
+
+struct SdPoolBuf
+  words: StaticArray[U64, 32]
+end
+
+g_sid_lock: U32 = 0
+g_sid_pool: StaticArray[SidPoolSlot, 64] = StaticArray[SidPoolSlot, 64].zero()
+g_str_a_pool: StaticArray[StrABuf, 32] = StaticArray[StrABuf, 32].zero()
+g_str_w_pool: StaticArray[StrWBuf, 32] = StaticArray[StrWBuf, 32].zero()
+g_str_a_cursor: U32 = 0
+g_str_w_cursor: U32 = 0
+g_sd_pool: StaticArray[SdPoolBuf, 16] = StaticArray[SdPoolBuf, 16].zero()
+g_sd_cursor: U32 = 0
+
+g_wk_init_lock: U32 = 0
+g_wk_inited: U32 = 0
+g_default_user_sid: StaticArray[U32, 7] = StaticArray[U32, 7].zero()
+g_admin_sid: StaticArray[U32, 4] = StaticArray[U32, 4].zero()
+g_users_sid: StaticArray[U32, 4] = StaticArray[U32, 4].zero()
+g_auth_users_sid: StaticArray[U32, 3] = StaticArray[U32, 3].zero()
+g_everyone_sid: StaticArray[U32, 3] = StaticArray[U32, 3].zero()
+g_system_sid: StaticArray[U32, 3] = StaticArray[U32, 3].zero()
+g_high_integrity_sid: StaticArray[U32, 3] = StaticArray[U32, 3].zero()
+
+@[nogc]
+def ensure_well_known_sids() -> Void
+  if (&g_wk_inited).atomic_load(abi.ord_acquire) != 0
+    return
+  end
+  abi.spin_lock(&g_wk_init_lock)
+  if g_wk_inited == 0
+    du = bitcast[Ptr[U8]](&g_default_user_sid[0])
+    du[0] = 1
+    du[1] = 5
+    du[7] = 5
+    st.write_u32_le(st.ptr_add(du, 8), 21)
+    st.write_u32_le(st.ptr_add(du, 12), 1000)
+    st.write_u32_le(st.ptr_add(du, 16), 2000)
+    st.write_u32_le(st.ptr_add(du, 20), 3000)
+    st.write_u32_le(st.ptr_add(du, 24), 1001)
+
+    ad = bitcast[Ptr[U8]](&g_admin_sid[0])
+    ad[0] = 1
+    ad[1] = 2
+    ad[7] = 5
+    st.write_u32_le(st.ptr_add(ad, 8), 32)
+    st.write_u32_le(st.ptr_add(ad, 12), 544)
+
+    us = bitcast[Ptr[U8]](&g_users_sid[0])
+    us[0] = 1
+    us[1] = 2
+    us[7] = 5
+    st.write_u32_le(st.ptr_add(us, 8), 32)
+    st.write_u32_le(st.ptr_add(us, 12), 545)
+
+    au = bitcast[Ptr[U8]](&g_auth_users_sid[0])
+    au[0] = 1
+    au[1] = 1
+    au[7] = 5
+    st.write_u32_le(st.ptr_add(au, 8), 11)
+
+    ev = bitcast[Ptr[U8]](&g_everyone_sid[0])
+    ev[0] = 1
+    ev[1] = 1
+    ev[7] = 1
+    st.write_u32_le(st.ptr_add(ev, 8), 0)
+
+    sy = bitcast[Ptr[U8]](&g_system_sid[0])
+    sy[0] = 1
+    sy[1] = 1
+    sy[7] = 5
+    st.write_u32_le(st.ptr_add(sy, 8), 18)
+
+    hi = bitcast[Ptr[U8]](&g_high_integrity_sid[0])
+    hi[0] = 1
+    hi[1] = 1
+    hi[7] = 16
+    st.write_u32_le(st.ptr_add(hi, 8), 0x3000)
+
+    (&g_wk_inited).atomic_store(1, abi.ord_release)
+  end
+  abi.spin_unlock(&g_wk_init_lock)
+end
+
+@[nogc]
+def default_user_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_default_user_sid[0])
+end
+
+@[nogc]
+def admin_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_admin_sid[0])
+end
+
+@[nogc]
+def users_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_users_sid[0])
+end
+
+@[nogc]
+def auth_users_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_auth_users_sid[0])
+end
+
+@[nogc]
+def everyone_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_everyone_sid[0])
+end
+
+@[nogc]
+def system_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_system_sid[0])
+end
+
+@[nogc]
+def high_integrity_sid() -> Ptr[U8]
+  ensure_well_known_sids()
+  bitcast[Ptr[U8]](&g_high_integrity_sid[0])
+end
+
+@[nogc]
+def is_valid_sid(psid: Ptr[Void]?) -> Bool
+  if psid == nil
+    return false
+  end
+  p = bitcast[Ptr[U8]](psid)
+  p[0] == sid_revision and p[1] <= sid_max_sub_authorities
+end
+
+@[nogc]
+def get_sid_length_required(sub_auth_count: U8) -> U32
+  8.to_u32 + sub_auth_count.to_u32 * 4
+end
+
+@[nogc]
+def get_length_sid(psid: Ptr[Void]?) -> U32
+  if psid == nil
+    return 0
+  end
+  p = bitcast[Ptr[U8]](psid)
+  8.to_u32 + p[1].to_u32 * 4
+end
+
+@[nogc]
+def initialize_sid(sid: Ptr[Void]?, auth: Ptr[SidIdentifierAuthority]?, sub_count: U8) -> Bool
+  if sid == nil or auth == nil or sub_count > sid_max_sub_authorities
+    return false
+  end
+  out = bitcast[Ptr[U8]](sid)
+  a = bitcast[Ptr[SidIdentifierAuthority]](auth)
+  out[0] = sid_revision
+  out[1] = sub_count
+  st.mem_copy(st.ptr_add(out, 2), &a.value[0], 6)
+  sub_bytes = sub_count.to_usize * 4
+  if sub_bytes > 0
+    st.mem_zero(st.ptr_add(out, 8), sub_bytes)
+  end
+  true
+end
+
+@[nogc]
+def allocate_and_initialize_sid(
+  auth: Ptr[SidIdentifierAuthority]?,
+  sub_count: U8,
+  sa0: U32, sa1: U32, sa2: U32, sa3: U32,
+  sa4: U32, sa5: U32, sa6: U32, sa7: U32,
+  out_sid: Ptr[Ptr[Void]?]?
+) -> Bool
+  if auth == nil or out_sid == nil or sub_count > 8
+    return false
+  end
+  a = bitcast[Ptr[SidIdentifierAuthority]](auth)
+  dst = bitcast[Ptr[Ptr[Void]?]](out_sid)
+  subs: StaticArray[U32, 8] = [sa0, sa1, sa2, sa3, sa4, sa5, sa6, sa7]
+  abi.spin_lock(&g_sid_lock)
+  i: Usize = 0
+  while i < sid_pool_count
+    if g_sid_pool[i].in_use == 0
+      g_sid_pool[i].in_use = 1
+      bp = &g_sid_pool[i].bytes[0]
+      bp[0] = sid_revision
+      bp[1] = sub_count
+      st.mem_copy(st.ptr_add(bp, 2), &a.value[0], 6)
+      k: Usize = 0
+      while k < sub_count.to_usize
+        st.write_u32_le(st.ptr_add(bp, 8 + k * 4), subs[k])
+        k += 1
+      end
+      dst.* = bitcast[Ptr[Void]?](bp)
+      abi.spin_unlock(&g_sid_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_sid_lock)
+  false
+end
+
+@[nogc]
+def free_sid(psid: Ptr[Void]?) -> Ptr[Void]?
+  if psid == nil
+    return nil
+  end
+  addr = bitcast[Usize](psid)
+  abi.spin_lock(&g_sid_lock)
+  i: Usize = 0
+  while i < sid_pool_count
+    if g_sid_pool[i].in_use != 0 and bitcast[Usize](&g_sid_pool[i].bytes[0]) == addr
+      g_sid_pool[i].in_use = 0
+      abi.spin_unlock(&g_sid_lock)
+      return nil
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_sid_lock)
+  nil
+end
+
+@[nogc]
+def alloc_pool_sid(bytes: Ptr[U8], len: Usize) -> Ptr[Void]?
+  if len > max_sid_bytes
+    return nil
+  end
+  abi.spin_lock(&g_sid_lock)
+  i: Usize = 0
+  while i < sid_pool_count
+    if g_sid_pool[i].in_use == 0
+      g_sid_pool[i].in_use = 1
+      st.mem_copy(&g_sid_pool[i].bytes[0], bytes, len)
+      res = bitcast[Ptr[Void]?](&g_sid_pool[i].bytes[0])
+      abi.spin_unlock(&g_sid_lock)
+      return res
+    end
+    i += 1
+  end
+  st.mem_copy(&g_sid_pool[0].bytes[0], bytes, len)
+  res = bitcast[Ptr[Void]?](&g_sid_pool[0].bytes[0])
+  abi.spin_unlock(&g_sid_lock)
+  res
+end
+
+@[nogc]
+def copy_sid(dst_len: U32, dst: Ptr[U8]?, src: Ptr[Void]?) -> Bool
+  if dst == nil or !is_valid_sid(src)
+    return false
+  end
+  needed = get_length_sid(src)
+  if dst_len < needed
+    return false
+  end
+  st.mem_copy(bitcast[Ptr[U8]](dst), bitcast[Ptr[U8]](src), needed.to_usize)
+  true
+end
+
+@[nogc]
+def equal_sid(sid1: Ptr[Void]?, sid2: Ptr[Void]?) -> Bool
+  if !is_valid_sid(sid1) or !is_valid_sid(sid2)
+    return false
+  end
+  len1 = get_length_sid(sid1)
+  len2 = get_length_sid(sid2)
+  if len1 != len2
+    return false
+  end
+  st.mem_eql(bitcast[Ptr[U8]](sid1), bitcast[Ptr[U8]](sid2), len1.to_usize)
+end
+
+@[nogc]
+def equal_prefix_sid(sid1: Ptr[Void]?, sid2: Ptr[Void]?) -> Bool
+  if !is_valid_sid(sid1) or !is_valid_sid(sid2)
+    return false
+  end
+  p1 = bitcast[Ptr[U8]](sid1)
+  p2 = bitcast[Ptr[U8]](sid2)
+  if p1[0] != p2[0] or p1[1] != p2[1]
+    return false
+  end
+  if !st.mem_eql(st.ptr_add(p1, 2), st.ptr_add(p2, 2), 6)
+    return false
+  end
+  cnt = p1[1]
+  if cnt <= 1
+    return true
+  end
+  prefix_bytes = (cnt - 1).to_usize * 4
+  st.mem_eql(st.ptr_add(p1, 8), st.ptr_add(p2, 8), prefix_bytes)
+end
+
+@[nogc]
+def get_sid_sub_authority_count(psid: Ptr[Void]?) -> Ptr[U8]?
+  if !is_valid_sid(psid)
+    return nil
+  end
+  bitcast[Ptr[U8]?](st.ptr_add(bitcast[Ptr[U8]](psid), 1))
+end
+
+@[nogc]
+def get_sid_sub_authority(psid: Ptr[Void]?, idx: U32) -> Ptr[U32]?
+  if !is_valid_sid(psid)
+    return nil
+  end
+  p = bitcast[Ptr[U8]](psid)
+  if idx >= p[1].to_u32
+    return nil
+  end
+  bitcast[Ptr[U32]?](st.ptr_add(p, 8 + idx.to_usize * 4))
+end
+
+@[nogc]
+def get_sid_identifier_authority(psid: Ptr[Void]?) -> Ptr[SidIdentifierAuthority]?
+  if !is_valid_sid(psid)
+    return nil
+  end
+  bitcast[Ptr[SidIdentifierAuthority]?](st.ptr_add(bitcast[Ptr[U8]](psid), 2))
+end
+
+@[nogc]
+def build_sid_1(buf: Ptr[U8], cap: Usize, auth_last: U8, sa0: U32) -> Usize
+  needed: Usize = 12
+  if cap < needed
+    return 0
+  end
+  st.mem_zero(buf, needed)
+  buf[0] = sid_revision
+  buf[1] = 1
+  buf[7] = auth_last
+  st.write_u32_le(st.ptr_add(buf, 8), sa0)
+  needed
+end
+
+@[nogc]
+def build_sid_2(buf: Ptr[U8], cap: Usize, auth_last: U8, sa0: U32, sa1: U32) -> Usize
+  needed: Usize = 16
+  if cap < needed
+    return 0
+  end
+  st.mem_zero(buf, needed)
+  buf[0] = sid_revision
+  buf[1] = 2
+  buf[7] = auth_last
+  st.write_u32_le(st.ptr_add(buf, 8), sa0)
+  st.write_u32_le(st.ptr_add(buf, 12), sa1)
+  needed
+end
+
+@[nogc]
+def build_sid_0(buf: Ptr[U8], cap: Usize, auth_last: U8) -> Usize
+  if cap < 8
+    return 0
+  end
+  st.mem_zero(buf, 8)
+  buf[0] = sid_revision
+  buf[1] = 0
+  buf[7] = auth_last
+  8
+end
+
+@[nogc]
+def create_well_known_sid(sid_type: U32, _domain: Ptr[Void]?, out_sid: Ptr[U8]?, cb_sid: Ptr[U32]?) -> Bool
+  if cb_sid == nil
+    return false
+  end
+  cb = bitcast[Ptr[U32]](cb_sid)
+  tmp = StaticArray[U8, 68].zero()
+  tp = &tmp[0]
+  len: Usize = 0
+  match sid_type
+  when 0
+    len = build_sid_1(tp, 68, 0, 0)
+  when 1
+    len = build_sid_1(tp, 68, 1, 0)
+  when 2
+    len = build_sid_1(tp, 68, 2, 0)
+  when 3
+    len = build_sid_1(tp, 68, 3, 0)
+  when 4
+    len = build_sid_1(tp, 68, 3, 1)
+  when 7
+    len = build_sid_0(tp, 68, 5)
+  when 13
+    len = build_sid_1(tp, 68, 5, 7)
+  when 17
+    len = build_sid_1(tp, 68, 5, 11)
+  when 22
+    len = build_sid_1(tp, 68, 5, 18)
+  when 23
+    len = build_sid_1(tp, 68, 5, 19)
+  when 24
+    len = build_sid_1(tp, 68, 5, 20)
+  when 25
+    len = build_sid_1(tp, 68, 5, 32)
+  when 26
+    len = build_sid_2(tp, 68, 5, 32, 544)
+  when 27
+    len = build_sid_2(tp, 68, 5, 32, 545)
+  when 28
+    len = build_sid_2(tp, 68, 5, 32, 546)
+  when 67
+    len = build_sid_1(tp, 68, 16, 0x2000)
+  when 68
+    len = build_sid_1(tp, 68, 16, 0x3000)
+  else
+    return false
+  end
+  needed = len.to_u32
+  if out_sid == nil or cb.* < needed
+    cb.* = needed
+    return false
+  end
+  st.mem_copy(bitcast[Ptr[U8]](out_sid), tp, len)
+  cb.* = needed
+  true
+end
+
+@[nogc]
+def append_dec_u64(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U64) -> Bool
+  digits = StaticArray[U8, 24].zero()
+  n: Usize = 0
+  v = val
+  if v == 0
+    digits[0] = 48
+    n = 1
+  else
+    while v > 0
+      digits[n] = ((v % 10) + 48).to_u8
+      n += 1
+      v = v / 10
+    end
+  end
+  if pos.* + n >= cap
+    return false
+  end
+  i: Usize = 0
+  while i < n
+    buf[pos.*] = digits[n - 1 - i]
+    pos.* = pos.* + 1
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def format_sid_ascii(psid: Ptr[Void]?, buf: Ptr[U8], cap: Usize, out_len: Ptr[Usize]) -> Bool
+  if !is_valid_sid(psid) or cap < 8
+    return false
+  end
+  p = bitcast[Ptr[U8]](psid)
+  pos: Usize = 0
+  buf[pos] = 83 # 'S'
+  pos += 1
+  buf[pos] = 45 # '-'
+  pos += 1
+  if !append_dec_u64(buf, cap, &pos, p[0].to_u64)
+    return false
+  end
+  if pos + 1 >= cap
+    return false
+  end
+  buf[pos] = 45 # '-'
+  pos += 1
+  auth_val: U64 = 0
+  k: Usize = 2
+  while k < 8
+    auth_val = (auth_val << 8) | p[k].to_u64
+    k += 1
+  end
+  if !append_dec_u64(buf, cap, &pos, auth_val)
+    return false
+  end
+  count = p[1].to_usize
+  i: Usize = 0
+  while i < count
+    if pos + 1 >= cap
+      return false
+    end
+    buf[pos] = 45
+    pos += 1
+    sa = st.read_u32_le(st.ptr_add(p, 8 + i * 4))
+    if !append_dec_u64(buf, cap, &pos, sa.to_u64)
+      return false
+    end
+    i += 1
+  end
+  buf[pos] = 0
+  out_len.* = pos
+  true
+end
+
+@[nogc]
+def convert_sid_to_string_sid_a(psid: Ptr[Void]?, out_str: Ptr[Ptr[U8]?]?) -> Bool
+  if out_str == nil
+    return false
+  end
+  slot_idx = ((&g_str_a_cursor).atomic_add(1.to_u32, abi.ord_monotonic) % str_pool_count.to_u32).to_usize
+  slot = &g_str_a_pool[slot_idx].chars[0]
+  n: Usize = 0
+  if !format_sid_ascii(psid, slot, 256, &n)
+    return false
+  end
+  slot[n] = 0
+  bitcast[Ptr[Ptr[U8]?]](out_str).* = bitcast[Ptr[U8]?](slot)
+  true
+end
+
+@[nogc]
+def convert_sid_to_string_sid_w(psid: Ptr[Void]?, out_str: Ptr[Ptr[U16]?]?) -> Bool
+  if out_str == nil
+    return false
+  end
+  tmp = StaticArray[U8, 256].zero()
+  n: Usize = 0
+  if !format_sid_ascii(psid, &tmp[0], 256, &n)
+    return false
+  end
+  slot_idx = ((&g_str_w_cursor).atomic_add(1.to_u32, abi.ord_monotonic) % str_pool_count.to_u32).to_usize
+  slot = &g_str_w_pool[slot_idx].chars[0]
+  _ = utf16.ascii_to_utf16_buf(&tmp[0], n, slot, 256)
+  bitcast[Ptr[Ptr[U16]?]](out_str).* = bitcast[Ptr[U16]?](slot)
+  true
+end
+
+@[nogc]
+def sddl_alias_to_wkt(s: Ptr[U8], len: Usize, out_wkt: Ptr[U32]) -> Bool
+  if len != 2
+    return false
+  end
+  sp = st.span_new(bitcast[Ptr[U8]?](s), len)
+  if st.span_eql_str_icase(sp, "WD")
+    out_wkt.* = win_world_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "SY")
+    out_wkt.* = win_local_system_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "BA")
+    out_wkt.* = win_builtin_administrators_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "BU")
+    out_wkt.* = win_builtin_users_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "AU")
+    out_wkt.* = win_authenticated_user_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "LS")
+    out_wkt.* = win_local_service_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "NS")
+    out_wkt.* = win_network_service_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "CO")
+    out_wkt.* = win_creator_owner_sid
+    return true
+  elsif st.span_eql_str_icase(sp, "CG")
+    out_wkt.* = win_creator_group_sid
+    return true
+  end
+  false
+end
+
+@[nogc]
+def next_dash_part(s: Ptr[U8], len: Usize, pos: Ptr[Usize], out_start: Ptr[Usize], out_len: Ptr[Usize]) -> Bool
+  p = pos.*
+  if p > len
+    return false
+  end
+  if p == len
+    pos.* = len + 1
+    return false
+  end
+  start = p
+  while p < len and s[p] != 45 # '-'
+    p += 1
+  end
+  out_start.* = start
+  out_len.* = p - start
+  if p < len
+    pos.* = p + 1
+  else
+    pos.* = len
+  end
+  true
+end
+
+@[nogc]
+def parse_sid_ascii(s: Ptr[U8], len: Usize, out_buf: Ptr[U8], cap: Usize, out_len: Ptr[Usize]) -> Bool
+  wkt: U32 = 0
+  if sddl_alias_to_wkt(s, len, &wkt)
+    cb = cap.to_u32
+    if create_well_known_sid(wkt, nil, bitcast[Ptr[U8]?](out_buf), &cb)
+      out_len.* = cb.to_usize
+      return true
+    end
+    return false
+  end
+  if len < 5
+    return false
+  end
+  if (s[0] != 83 and s[0] != 115) or s[1] != 45
+    return false
+  end
+  pos: Usize = 2
+  p_start: Usize = 0
+  p_len: Usize = 0
+  if !next_dash_part(s, len, &pos, &p_start, &p_len)
+    return false
+  end
+  ok = false
+  rev = st.parse_u32_dec(st.ptr_add(s, p_start), p_len, &ok)
+  if !ok or rev != sid_revision.to_u32
+    return false
+  end
+  if !next_dash_part(s, len, &pos, &p_start, &p_len)
+    return false
+  end
+  ap = st.ptr_add(s, p_start)
+  auth_val: U64 = 0
+  if p_len > 2 and ap[0] == 48 and (ap[1] == 120 or ap[1] == 88)
+    auth_val = st.parse_u64_hex(st.ptr_add(ap, 2), p_len - 2, &ok)
+  else
+    auth_val = st.parse_u64_dec(ap, p_len, &ok)
+  end
+  if !ok or auth_val > 0x0000FFFFFFFFFFFF.to_u64
+    return false
+  end
+  subs = StaticArray[U32, 15].zero()
+  count: Usize = 0
+  while pos <= len and next_dash_part(s, len, &pos, &p_start, &p_len)
+    if p_len == 0 or count >= sid_max_sub_authorities.to_usize
+      return false
+    end
+    subs[count] = st.parse_u32_dec(st.ptr_add(s, p_start), p_len, &ok)
+    if !ok
+      return false
+    end
+    count += 1
+  end
+  needed = 8 + count * 4
+  if cap < needed
+    return false
+  end
+  st.mem_zero(out_buf, needed)
+  out_buf[0] = sid_revision
+  out_buf[1] = count.to_u8
+  k: Usize = 0
+  while k < 6
+    shift = ((5 - k) * 8).to_u64
+    out_buf[2 + k] = ((auth_val >> shift) & 0xFF).to_u8
+    k += 1
+  end
+  i: Usize = 0
+  while i < count
+    st.write_u32_le(st.ptr_add(out_buf, 8 + i * 4), subs[i])
+    i += 1
+  end
+  out_len.* = needed
+  true
+end
+
+@[nogc]
+def convert_string_sid_to_sid_a(str: Ptr[U8]?, out_sid: Ptr[Ptr[Void]?]?) -> Bool
+  if str == nil or out_sid == nil
+    return false
+  end
+  s = bitcast[Ptr[U8]](str)
+  slen = utf16.len_a(str)
+  tmp = StaticArray[U8, 68].zero()
+  sid_len: Usize = 0
+  if !parse_sid_ascii(s, slen, &tmp[0], 68, &sid_len)
+    return false
+  end
+  p = alloc_pool_sid(&tmp[0], sid_len)
+  if p == nil
+    return false
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_sid).* = p
+  true
+end
+
+@[nogc]
+def convert_string_sid_to_sid_w(str: Ptr[U16]?, out_sid: Ptr[Ptr[Void]?]?) -> Bool
+  if str == nil or out_sid == nil
+    return false
+  end
+  abuf = StaticArray[U8, 256].zero()
+  sp = st.span_from_wide(str, &abuf[0], 256)
+  if sp.ptr == nil
+    return false
+  end
+  tmp = StaticArray[U8, 68].zero()
+  sid_len: Usize = 0
+  if !parse_sid_ascii(&abuf[0], sp.len, &tmp[0], 68, &sid_len)
+    return false
+  end
+  p = alloc_pool_sid(&tmp[0], sid_len)
+  if p == nil
+    return false
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_sid).* = p
+  true
+end
+
+# --- ACL & ACE ---
+
+@[nogc]
+def acl_used_bytes(acl_bytes: Ptr[U8], total_size: U16, ace_count: U16, out_off: Ptr[Usize]) -> Bool
+  off: Usize = sizeof[AclHeader]()
+  i: U16 = 0
+  ace_hdr_sz = sizeof[AceHeader]()
+  while i < ace_count
+    if off + ace_hdr_sz > total_size.to_usize
+      return false
+    end
+    ace_sz = st.read_u16_le(st.ptr_add(acl_bytes, off + 2)).to_usize
+    if ace_sz < ace_hdr_sz or off + ace_sz > total_size.to_usize
+      return false
+    end
+    off += ace_sz
+    i += 1
+  end
+  out_off.* = off
+  true
+end
+
+@[nogc]
+def initialize_acl(acl_buf: Ptr[U8]?, acl_length: U32, acl_rev: U32) -> Bool
+  acl_hdr_sz = sizeof[AclHeader]().to_u32
+  if acl_buf == nil or acl_length < acl_hdr_sz or acl_length > 0xFFFF
+    return false
+  end
+  if acl_rev != acl_revision.to_u32 and acl_rev != acl_revision_ds.to_u32
+    return false
+  end
+  aligned_len = (acl_length & (0xFFFFFFFF.to_u32 ^ 3)).to_u16
+  if aligned_len.to_u32 < acl_hdr_sz
+    return false
+  end
+  b = bitcast[Ptr[U8]](acl_buf)
+  st.mem_zero(b, aligned_len.to_usize)
+  b[0] = acl_rev.to_u8
+  b[1] = 0
+  st.write_u16_le(st.ptr_add(b, 2), aligned_len)
+  st.write_u16_le(st.ptr_add(b, 4), 0)
+  st.write_u16_le(st.ptr_add(b, 6), 0)
+  true
+end
+
+@[nogc]
+def is_valid_acl(acl_ptr: Ptr[Void]?) -> Bool
+  if acl_ptr == nil
+    return false
+  end
+  b = bitcast[Ptr[U8]](acl_ptr)
+  rev = b[0]
+  if rev != acl_revision and rev != acl_revision_ds
+    return false
+  end
+  total_size = st.read_u16_le(st.ptr_add(b, 2))
+  ace_count = st.read_u16_le(st.ptr_add(b, 4))
+  if total_size.to_usize < sizeof[AclHeader]()
+    return false
+  end
+  dummy: Usize = 0
+  acl_used_bytes(b, total_size, ace_count, &dummy)
+end
+
+@[nogc]
+def add_access_ace(acl_ptr: Ptr[Void]?, ace_type: U8, ace_rev: U32, access_mask: U32, psid: Ptr[Void]?) -> Bool
+  if !is_valid_acl(acl_ptr) or !is_valid_sid(psid)
+    return false
+  end
+  if ace_rev != acl_revision.to_u32 and ace_rev != acl_revision_ds.to_u32
+    return false
+  end
+  b = bitcast[Ptr[U8]](acl_ptr)
+  total_size = st.read_u16_le(st.ptr_add(b, 2))
+  ace_count = st.read_u16_le(st.ptr_add(b, 4))
+  used: Usize = 0
+  if !acl_used_bytes(b, total_size, ace_count, &used)
+    return false
+  end
+  sid_len = get_length_sid(psid).to_usize
+  ace_size = (8 + sid_len + 3) & (0xFFFFFFFF.to_usize ^ 3.to_usize)
+  if Target.ptr_bits == 64
+    ace_size = (8 + sid_len + 3) & (0xFFFFFFFFFFFFFFFF.to_usize ^ 3.to_usize)
+  end
+  if used + ace_size > total_size.to_usize
+    return false
+  end
+  b[used] = ace_type
+  b[used + 1] = 0
+  st.write_u16_le(st.ptr_add(b, used + 2), ace_size.to_u16)
+  st.write_u32_le(st.ptr_add(b, used + 4), access_mask)
+  st.mem_copy(st.ptr_add(b, used + 8), bitcast[Ptr[U8]](psid), sid_len)
+  if ace_size > 8 + sid_len
+    st.mem_zero(st.ptr_add(b, used + 8 + sid_len), ace_size - (8 + sid_len))
+  end
+  st.write_u16_le(st.ptr_add(b, 4), ace_count + 1)
+  true
+end
+
+@[nogc]
+def add_access_allowed_ace(acl_ptr: Ptr[Void]?, ace_rev: U32, access_mask: U32, psid: Ptr[Void]?) -> Bool
+  add_access_ace(acl_ptr, access_allowed_ace_type, ace_rev, access_mask, psid)
+end
+
+@[nogc]
+def add_access_denied_ace(acl_ptr: Ptr[Void]?, ace_rev: U32, access_mask: U32, psid: Ptr[Void]?) -> Bool
+  add_access_ace(acl_ptr, access_denied_ace_type, ace_rev, access_mask, psid)
+end
+
+@[nogc]
+def get_ace(acl_ptr: Ptr[Void]?, ace_idx: U32, out_ace: Ptr[Ptr[Void]?]?) -> Bool
+  if out_ace == nil or !is_valid_acl(acl_ptr)
+    return false
+  end
+  b = bitcast[Ptr[U8]](acl_ptr)
+  total_size = st.read_u16_le(st.ptr_add(b, 2))
+  ace_count = st.read_u16_le(st.ptr_add(b, 4))
+  if ace_idx >= ace_count.to_u32
+    return false
+  end
+  off: Usize = sizeof[AclHeader]()
+  i: U32 = 0
+  while i < ace_idx
+    ace_sz = st.read_u16_le(st.ptr_add(b, off + 2)).to_usize
+    if off + ace_sz > total_size.to_usize
+      return false
+    end
+    off += ace_sz
+    i += 1
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_ace).* = bitcast[Ptr[Void]?](st.ptr_add(b, off))
+  true
+end
+
+@[nogc]
+def get_acl_information(acl_ptr: Ptr[Void]?, out_info: Ptr[Void]?, info_len: U32, info_class: U32) -> Bool
+  if !is_valid_acl(acl_ptr) or out_info == nil
+    return false
+  end
+  dst = bitcast[Ptr[U8]](out_info)
+  b = bitcast[Ptr[U8]](acl_ptr)
+  total_size = st.read_u16_le(st.ptr_add(b, 2))
+  ace_count = st.read_u16_le(st.ptr_add(b, 4))
+  used: Usize = 0
+  if !acl_used_bytes(b, total_size, ace_count, &used)
+    return false
+  end
+  if info_class == acl_revision_information
+    if info_len.to_usize < sizeof[AclRevisionInformation]()
+      return false
+    end
+    st.write_u32_le(dst, b[0].to_u32)
+    return true
+  elsif info_class == acl_size_information
+    if info_len.to_usize < sizeof[AclSizeInformation]()
+      return false
+    end
+    st.write_u32_le(dst, ace_count.to_u32)
+    st.write_u32_le(st.ptr_add(dst, 4), used.to_u32)
+    st.write_u32_le(st.ptr_add(dst, 8), (total_size.to_usize - used).to_u32)
+    return true
+  end
+  false
+end
+
+# --- SECURITY_DESCRIPTOR ---
+
+@[nogc]
+def align4(n: Usize) -> Usize
+  (n + 3) & (bitcast[Usize](0.to_isize - 4.to_isize))
+end
+
+@[nogc]
+def acl_total_size(acl_ptr: Ptr[Void]?) -> Usize
+  if acl_ptr == nil
+    return 0
+  end
+  p = bitcast[Ptr[U8]](acl_ptr)
+  st.read_u16_le(st.ptr_add(p, 2)).to_usize
+end
+
+@[nogc]
+def initialize_security_descriptor(sd_ptr: Ptr[Void]?, revision: U32) -> Bool
+  if revision != security_descriptor_revision or sd_ptr == nil
+    return false
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](sd_ptr)
+  sd.revision = security_descriptor_revision.to_u8
+  sd.sbz1 = 0
+  sd.control = 0
+  sd.owner = nil
+  sd.group = nil
+  sd.sacl = nil
+  sd.dacl = nil
+  true
+end
+
+@[nogc]
+def is_valid_security_descriptor(sd_ptr: Ptr[Void]?) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  b = bitcast[Ptr[U8]](sd_ptr)
+  if b[0] != security_descriptor_revision.to_u8
+    return false
+  end
+  ctrl = st.read_u16_le(st.ptr_add(b, 2))
+  if (ctrl & se_self_relative) != 0
+    rel = bitcast[Ptr[SecurityDescriptorRelative]](b)
+    if rel.owner != 0 and !is_valid_sid(bitcast[Ptr[Void]?](st.ptr_add(b, rel.owner.to_usize)))
+      return false
+    end
+    if rel.group != 0 and !is_valid_sid(bitcast[Ptr[Void]?](st.ptr_add(b, rel.group.to_usize)))
+      return false
+    end
+    if rel.dacl != 0 and !is_valid_acl(bitcast[Ptr[Void]?](st.ptr_add(b, rel.dacl.to_usize)))
+      return false
+    end
+    if rel.sacl != 0 and !is_valid_acl(bitcast[Ptr[Void]?](st.ptr_add(b, rel.sacl.to_usize)))
+      return false
+    end
+    return true
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](b)
+  if sd.owner != nil and !is_valid_sid(sd.owner)
+    return false
+  end
+  if sd.group != nil and !is_valid_sid(sd.group)
+    return false
+  end
+  if sd.dacl != nil and !is_valid_acl(bitcast[Ptr[Void]?](sd.dacl))
+    return false
+  end
+  if sd.sacl != nil and !is_valid_acl(bitcast[Ptr[Void]?](sd.sacl))
+    return false
+  end
+  true
+end
+
+@[nogc]
+def set_security_descriptor_owner(sd_ptr: Ptr[Void]?, owner: Ptr[Void]?, defaulted: Bool) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](sd_ptr)
+  if sd.revision != security_descriptor_revision.to_u8 or (sd.control & se_self_relative) != 0
+    return false
+  end
+  if owner != nil and !is_valid_sid(owner)
+    return false
+  end
+  sd.owner = owner
+  if defaulted
+    sd.control = sd.control | se_owner_defaulted
+  else
+    sd.control = sd.control & (0xFFFF.to_u16 ^ se_owner_defaulted)
+  end
+  true
+end
+
+@[nogc]
+def get_security_descriptor_owner(sd_ptr: Ptr[Void]?, out_owner: Ptr[Ptr[Void]?]?, out_def: Ptr[I32]?) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  b = bitcast[Ptr[U8]](sd_ptr)
+  if b[0] != security_descriptor_revision.to_u8
+    return false
+  end
+  ctrl = st.read_u16_le(st.ptr_add(b, 2))
+  if out_def != nil
+    v: I32 = 0
+    if (ctrl & se_owner_defaulted) != 0
+      v = 1
+    end
+    bitcast[Ptr[I32]](out_def).* = v
+  end
+  if out_owner != nil
+    op = bitcast[Ptr[Ptr[Void]?]](out_owner)
+    if (ctrl & se_self_relative) != 0
+      rel = bitcast[Ptr[SecurityDescriptorRelative]](b)
+      if rel.owner != 0
+        op.* = bitcast[Ptr[Void]?](st.ptr_add(b, rel.owner.to_usize))
+      else
+        op.* = nil
+      end
+    else
+      sd = bitcast[Ptr[SecurityDescriptor]](b)
+      op.* = sd.owner
+    end
+  end
+  true
+end
+
+@[nogc]
+def set_security_descriptor_group(sd_ptr: Ptr[Void]?, group: Ptr[Void]?, defaulted: Bool) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](sd_ptr)
+  if sd.revision != security_descriptor_revision.to_u8 or (sd.control & se_self_relative) != 0
+    return false
+  end
+  if group != nil and !is_valid_sid(group)
+    return false
+  end
+  sd.group = group
+  if defaulted
+    sd.control = sd.control | se_group_defaulted
+  else
+    sd.control = sd.control & (0xFFFF.to_u16 ^ se_group_defaulted)
+  end
+  true
+end
+
+@[nogc]
+def get_security_descriptor_group(sd_ptr: Ptr[Void]?, out_group: Ptr[Ptr[Void]?]?, out_def: Ptr[I32]?) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  b = bitcast[Ptr[U8]](sd_ptr)
+  if b[0] != security_descriptor_revision.to_u8
+    return false
+  end
+  ctrl = st.read_u16_le(st.ptr_add(b, 2))
+  if out_def != nil
+    v: I32 = 0
+    if (ctrl & se_group_defaulted) != 0
+      v = 1
+    end
+    bitcast[Ptr[I32]](out_def).* = v
+  end
+  if out_group != nil
+    gp = bitcast[Ptr[Ptr[Void]?]](out_group)
+    if (ctrl & se_self_relative) != 0
+      rel = bitcast[Ptr[SecurityDescriptorRelative]](b)
+      if rel.group != 0
+        gp.* = bitcast[Ptr[Void]?](st.ptr_add(b, rel.group.to_usize))
+      else
+        gp.* = nil
+      end
+    else
+      sd = bitcast[Ptr[SecurityDescriptor]](b)
+      gp.* = sd.group
+    end
+  end
+  true
+end
+
+@[nogc]
+def set_security_descriptor_dacl(sd_ptr: Ptr[Void]?, present: Bool, dacl: Ptr[AclHeader]?, defaulted: Bool) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](sd_ptr)
+  if sd.revision != security_descriptor_revision.to_u8 or (sd.control & se_self_relative) != 0
+    return false
+  end
+  if present
+    if dacl != nil and !is_valid_acl(bitcast[Ptr[Void]?](dacl))
+      return false
+    end
+    sd.control = sd.control | se_dacl_present
+    sd.dacl = dacl
+    if defaulted
+      sd.control = sd.control | se_dacl_defaulted
+    else
+      sd.control = sd.control & (0xFFFF.to_u16 ^ se_dacl_defaulted)
+    end
+  else
+    sd.control = sd.control & (0xFFFF.to_u16 ^ (se_dacl_present | se_dacl_defaulted))
+    sd.dacl = nil
+  end
+  true
+end
+
+@[nogc]
+def get_security_descriptor_dacl(sd_ptr: Ptr[Void]?, out_present: Ptr[I32]?, out_dacl: Ptr[Ptr[AclHeader]?]?, out_def: Ptr[I32]?) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  b = bitcast[Ptr[U8]](sd_ptr)
+  if b[0] != security_descriptor_revision.to_u8
+    return false
+  end
+  ctrl = st.read_u16_le(st.ptr_add(b, 2))
+  present = (ctrl & se_dacl_present) != 0
+  if out_present != nil
+    v: I32 = 0
+    if present
+      v = 1
+    end
+    bitcast[Ptr[I32]](out_present).* = v
+  end
+  if out_def != nil
+    v: I32 = 0
+    if (ctrl & se_dacl_defaulted) != 0
+      v = 1
+    end
+    bitcast[Ptr[I32]](out_def).* = v
+  end
+  if out_dacl != nil
+    dp = bitcast[Ptr[Ptr[AclHeader]?]](out_dacl)
+    if !present
+      dp.* = nil
+    elsif (ctrl & se_self_relative) != 0
+      rel = bitcast[Ptr[SecurityDescriptorRelative]](b)
+      if rel.dacl != 0
+        dp.* = bitcast[Ptr[AclHeader]?](st.ptr_add(b, rel.dacl.to_usize))
+      else
+        dp.* = nil
+      end
+    else
+      sd = bitcast[Ptr[SecurityDescriptor]](b)
+      dp.* = sd.dacl
+    end
+  end
+  true
+end
+
+@[nogc]
+def set_security_descriptor_sacl(sd_ptr: Ptr[Void]?, present: Bool, sacl: Ptr[AclHeader]?, defaulted: Bool) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](sd_ptr)
+  if sd.revision != security_descriptor_revision.to_u8 or (sd.control & se_self_relative) != 0
+    return false
+  end
+  if present
+    if sacl != nil and !is_valid_acl(bitcast[Ptr[Void]?](sacl))
+      return false
+    end
+    sd.control = sd.control | se_sacl_present
+    sd.sacl = sacl
+    if defaulted
+      sd.control = sd.control | se_sacl_defaulted
+    else
+      sd.control = sd.control & (0xFFFF.to_u16 ^ se_sacl_defaulted)
+    end
+  else
+    sd.control = sd.control & (0xFFFF.to_u16 ^ (se_sacl_present | se_sacl_defaulted))
+    sd.sacl = nil
+  end
+  true
+end
+
+@[nogc]
+def get_security_descriptor_sacl(sd_ptr: Ptr[Void]?, out_present: Ptr[I32]?, out_sacl: Ptr[Ptr[AclHeader]?]?, out_def: Ptr[I32]?) -> Bool
+  if sd_ptr == nil
+    return false
+  end
+  b = bitcast[Ptr[U8]](sd_ptr)
+  if b[0] != security_descriptor_revision.to_u8
+    return false
+  end
+  ctrl = st.read_u16_le(st.ptr_add(b, 2))
+  present = (ctrl & se_sacl_present) != 0
+  if out_present != nil
+    v: I32 = 0
+    if present
+      v = 1
+    end
+    bitcast[Ptr[I32]](out_present).* = v
+  end
+  if out_def != nil
+    v: I32 = 0
+    if (ctrl & se_sacl_defaulted) != 0
+      v = 1
+    end
+    bitcast[Ptr[I32]](out_def).* = v
+  end
+  if out_sacl != nil
+    sp = bitcast[Ptr[Ptr[AclHeader]?]](out_sacl)
+    if !present
+      sp.* = nil
+    elsif (ctrl & se_self_relative) != 0
+      rel = bitcast[Ptr[SecurityDescriptorRelative]](b)
+      if rel.sacl != 0
+        sp.* = bitcast[Ptr[AclHeader]?](st.ptr_add(b, rel.sacl.to_usize))
+      else
+        sp.* = nil
+      end
+    else
+      sd = bitcast[Ptr[SecurityDescriptor]](b)
+      sp.* = sd.sacl
+    end
+  end
+  true
+end
+
+@[nogc]
+def get_security_descriptor_length(sd_ptr: Ptr[Void]?) -> U32
+  if !is_valid_security_descriptor(sd_ptr)
+    return 0
+  end
+  b = bitcast[Ptr[U8]](sd_ptr)
+  ctrl = st.read_u16_le(st.ptr_add(b, 2))
+  if (ctrl & se_self_relative) != 0
+    rel = bitcast[Ptr[SecurityDescriptorRelative]](b)
+    end_off: Usize = sizeof[SecurityDescriptorRelative]()
+    if rel.owner != 0
+      sz = get_length_sid(bitcast[Ptr[Void]?](st.ptr_add(b, rel.owner.to_usize))).to_usize
+      end_off = st.max_usize(end_off, rel.owner.to_usize + sz)
+    end
+    if rel.group != 0
+      sz = get_length_sid(bitcast[Ptr[Void]?](st.ptr_add(b, rel.group.to_usize))).to_usize
+      end_off = st.max_usize(end_off, rel.group.to_usize + sz)
+    end
+    if rel.dacl != 0
+      sz = acl_total_size(bitcast[Ptr[Void]?](st.ptr_add(b, rel.dacl.to_usize)))
+      end_off = st.max_usize(end_off, rel.dacl.to_usize + sz)
+    end
+    if rel.sacl != 0
+      sz = acl_total_size(bitcast[Ptr[Void]?](st.ptr_add(b, rel.sacl.to_usize)))
+      end_off = st.max_usize(end_off, rel.sacl.to_usize + sz)
+    end
+    return align4(end_off).to_u32
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](b)
+  total: Usize = sizeof[SecurityDescriptorRelative]()
+  if sd.owner != nil
+    total += align4(get_length_sid(sd.owner).to_usize)
+  end
+  if sd.group != nil
+    total += align4(get_length_sid(sd.group).to_usize)
+  end
+  if sd.sacl != nil
+    total += align4(acl_total_size(bitcast[Ptr[Void]?](sd.sacl)))
+  end
+  if sd.dacl != nil
+    total += align4(acl_total_size(bitcast[Ptr[Void]?](sd.dacl)))
+  end
+  total.to_u32
+end
+
+@[nogc]
+def make_self_relative_sd(abs_sd: Ptr[Void]?, rel_buf: Ptr[U8]?, buf_len: Ptr[U32]?) -> Bool
+  if buf_len == nil or !is_valid_security_descriptor(abs_sd)
+    return false
+  end
+  blen = bitcast[Ptr[U32]](buf_len)
+  needed = get_security_descriptor_length(abs_sd)
+  if rel_buf == nil or blen.* < needed
+    blen.* = needed
+    return false
+  end
+  src_b = bitcast[Ptr[U8]](abs_sd)
+  dst = bitcast[Ptr[U8]](rel_buf)
+  ctrl = st.read_u16_le(st.ptr_add(src_b, 2))
+  if (ctrl & se_self_relative) != 0
+    st.mem_copy(dst, src_b, needed.to_usize)
+    blen.* = needed
+    return true
+  end
+  sd = bitcast[Ptr[SecurityDescriptor]](src_b)
+  st.mem_zero(dst, needed.to_usize)
+  rel = bitcast[Ptr[SecurityDescriptorRelative]](dst)
+  rel.revision = security_descriptor_revision.to_u8
+  rel.sbz1 = 0
+  rel.control = sd.control | se_self_relative
+  rel.owner = 0
+  rel.group = 0
+  rel.sacl = 0
+  rel.dacl = 0
+  off: Usize = sizeof[SecurityDescriptorRelative]()
+  if sd.owner != nil
+    sz = get_length_sid(sd.owner).to_usize
+    st.mem_copy(st.ptr_add(dst, off), bitcast[Ptr[U8]](sd.owner), sz)
+    rel.owner = off.to_u32
+    off += align4(sz)
+  end
+  if sd.group != nil
+    sz = get_length_sid(sd.group).to_usize
+    st.mem_copy(st.ptr_add(dst, off), bitcast[Ptr[U8]](sd.group), sz)
+    rel.group = off.to_u32
+    off += align4(sz)
+  end
+  if sd.sacl != nil
+    sz = acl_total_size(bitcast[Ptr[Void]?](sd.sacl))
+    st.mem_copy(st.ptr_add(dst, off), bitcast[Ptr[U8]](sd.sacl), sz)
+    rel.sacl = off.to_u32
+    off += align4(sz)
+  end
+  if sd.dacl != nil
+    sz = acl_total_size(bitcast[Ptr[Void]?](sd.dacl))
+    st.mem_copy(st.ptr_add(dst, off), bitcast[Ptr[U8]](sd.dacl), sz)
+    rel.dacl = off.to_u32
+    off += align4(sz)
+  end
+  blen.* = off.to_u32
+  true
+end
+
+@[nogc]
+def append_sddl_sid_part(sd_ptr: Ptr[Void]?, is_owner: Bool, abuf: Ptr[U8], cap: Usize, pos: Ptr[Usize]) -> Void
+  sid: Ptr[Void]? = nil
+  def_flag: I32 = 0
+  ok = false
+  if is_owner
+    ok = get_security_descriptor_owner(sd_ptr, &sid, &def_flag)
+  else
+    ok = get_security_descriptor_group(sd_ptr, &sid, &def_flag)
+  end
+  if !ok or sid == nil
+    return
+  end
+  sid_s = StaticArray[U8, 128].zero()
+  sn: Usize = 0
+  if format_sid_ascii(sid, &sid_s[0], 128, &sn)
+    if pos.* + 2 + sn < cap
+      ch: U8 = 79 # 'O'
+      if !is_owner
+        ch = 71 # 'G'
+      end
+      abuf[pos.*] = ch
+      abuf[pos.* + 1] = 58 # ':'
+      pos.* = pos.* + 2
+      st.mem_copy(st.ptr_add(abuf, pos.*), &sid_s[0], sn)
+      pos.* = pos.* + sn
+    end
+  end
+end
+
+@[nogc]
+def convert_sd_to_string_sd_w(sd_ptr: Ptr[Void]?, sddl_rev: U32, sec_info: U32, out_str: Ptr[Ptr[U16]?]?, out_len: Ptr[U32]?) -> Bool
+  if sddl_rev != 1 or !is_valid_security_descriptor(sd_ptr) or out_str == nil
+    return false
+  end
+  abuf = StaticArray[U8, 256].zero()
+  pos: Usize = 0
+  if (sec_info & 0x1) != 0
+    append_sddl_sid_part(sd_ptr, true, &abuf[0], 256, &pos)
+  end
+  if (sec_info & 0x2) != 0
+    append_sddl_sid_part(sd_ptr, false, &abuf[0], 256, &pos)
+  end
+  if (sec_info & 0x4) != 0
+    present: I32 = 0
+    dacl: Ptr[AclHeader]? = nil
+    def_flag: I32 = 0
+    if get_security_descriptor_dacl(sd_ptr, &present, &dacl, &def_flag) and present != 0
+      if pos + 2 < 256
+        abuf[pos] = 68 # 'D'
+        abuf[pos + 1] = 58 # ':'
+        pos += 2
+      end
+    end
+  end
+  slot_idx = ((&g_str_w_cursor).atomic_add(1.to_u32, abi.ord_monotonic) % str_pool_count.to_u32).to_usize
+  slot = &g_str_w_pool[slot_idx].chars[0]
+  wn = utf16.ascii_to_utf16_buf(&abuf[0], pos, slot, 256)
+  bitcast[Ptr[Ptr[U16]?]](out_str).* = bitcast[Ptr[U16]?](slot)
+  if out_len != nil
+    bitcast[Ptr[U32]](out_len).* = wn.to_u32
+  end
+  true
+end
+
+@[nogc]
+def convert_string_sd_to_sd_w(sddl_w: Ptr[U16]?, sddl_rev: U32, out_sd: Ptr[Ptr[Void]?]?, out_size: Ptr[U32]?) -> Bool
+  if sddl_w == nil or out_sd == nil or sddl_rev != 1
+    return false
+  end
+  abuf = StaticArray[U8, 256].zero()
+  sp = st.span_from_wide(sddl_w, &abuf[0], 256)
+  n = sp.len
+  abs_sd = SecurityDescriptor.zero()
+  _ = initialize_security_descriptor(bitcast[Ptr[Void]?](&abs_sd), security_descriptor_revision)
+  owner_words = StaticArray[U32, 17].zero()
+  group_words = StaticArray[U32, 17].zero()
+  dacl_words = StaticArray[U32, 32].zero()
+  owner_buf = bitcast[Ptr[U8]](&owner_words[0])
+  group_buf = bitcast[Ptr[U8]](&group_words[0])
+  dacl_buf = bitcast[Ptr[U8]](&dacl_words[0])
+
+  i: Usize = 0
+  while i + 1 < n
+    if abuf[i + 1] == 58 # ':'
+      tag = abuf[i]
+      i += 2
+      start = i
+      while i < n
+        if i + 1 < n and abuf[i + 1] == 58 and (abuf[i] == 79 or abuf[i] == 71 or abuf[i] == 68 or abuf[i] == 83)
+          break
+        end
+        i += 1
+      end
+      val_len = i - start
+      val_p = st.ptr_add(&abuf[0], start)
+      parsed_len: Usize = 0
+      if tag == 79 # 'O'
+        if parse_sid_ascii(val_p, val_len, owner_buf, 68, &parsed_len)
+          _ = set_security_descriptor_owner(bitcast[Ptr[Void]?](&abs_sd), bitcast[Ptr[Void]?](owner_buf), false)
+        end
+      elsif tag == 71 # 'G'
+        if parse_sid_ascii(val_p, val_len, group_buf, 68, &parsed_len)
+          _ = set_security_descriptor_group(bitcast[Ptr[Void]?](&abs_sd), bitcast[Ptr[Void]?](group_buf), false)
+        end
+      elsif tag == 68 # 'D'
+        _ = initialize_acl(bitcast[Ptr[U8]?](dacl_buf), 128, acl_revision.to_u32)
+        wd = StaticArray[U32, 4].zero()
+        wd_p = bitcast[Ptr[U8]](&wd[0])
+        wd_cb: U32 = 16
+        if create_well_known_sid(win_world_sid, nil, bitcast[Ptr[U8]?](wd_p), &wd_cb)
+          _ = add_access_allowed_ace(bitcast[Ptr[Void]?](dacl_buf), acl_revision.to_u32, 0x10000000, bitcast[Ptr[Void]?](wd_p))
+        end
+        _ = set_security_descriptor_dacl(bitcast[Ptr[Void]?](&abs_sd), true, bitcast[Ptr[AclHeader]?](dacl_buf), false)
+      end
+    else
+      i += 1
+    end
+  end
+
+  slot_idx = ((&g_sd_cursor).atomic_add(1.to_u32, abi.ord_monotonic) % sd_pool_count.to_u32).to_usize
+  slot = bitcast[Ptr[U8]](&g_sd_pool[slot_idx].words[0])
+  sz: U32 = 256
+  if !make_self_relative_sd(bitcast[Ptr[Void]?](&abs_sd), bitcast[Ptr[U8]?](slot), &sz)
+    return false
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_sd).* = bitcast[Ptr[Void]?](slot)
+  if out_size != nil
+    bitcast[Ptr[U32]](out_size).* = sz
+  end
+  true
+end

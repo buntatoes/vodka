@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "core/sec_crypto" as sc
+import "common/hl_crypto" as hc
+
+def test_hmac_pbkdf2_chacha_aes() -> Void
+  # SHA-256("abc") = ba7816bf...f20015ad
+  sha = sc.Sha256Ctx.zero()
+  sc.sha256_init(&sha)
+  sc.sha256_update(&sha, "abc".cstr, 3)
+  dig = StaticArray[U8, 32].zero()
+  sc.sha256_final(&sha, &dig[0])
+  t.assert_eq(dig[0], 0xBA.to_u8, "sha256[0]")
+  t.assert_eq(dig[31], 0xAD.to_u8, "sha256[31]")
+
+  # RFC 6070 PBKDF2-HMAC-SHA256("password", "salt", c=1) = 120fb6cf...
+  dk = StaticArray[U8, 32].zero()
+  t.assert(hc.pbkdf2_hmac_sha256(bitcast[Ptr[U8]?]("password".cstr), 8, bitcast[Ptr[U8]?]("salt".cstr), 4, 1, &dk[0], 32), "pbkdf2")
+  t.assert_eq(dk[0], 0x12.to_u8, "pbkdf2[0]")
+  t.assert_eq(dk[1], 0x0F.to_u8, "pbkdf2[1]")
+  t.assert_eq(dk[2], 0xB6.to_u8, "pbkdf2[2]")
+  t.assert_eq(dk[3], 0xCF.to_u8, "pbkdf2[3]")
+
+  # FIPS-197 Appendix B AES-128 block test vector
+  k128: StaticArray[U8, 16] = [
+    0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6,
+    0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C
+  ]
+  pt128: StaticArray[U8, 16] = [
+    0x32, 0x43, 0xF6, 0xA8, 0x88, 0x5A, 0x30, 0x8D,
+    0x31, 0x31, 0x98, 0xA2, 0xE0, 0x37, 0x07, 0x34
+  ]
+  ct128 = StaticArray[U8, 16].zero()
+  rt128 = StaticArray[U8, 16].zero()
+  actx = hc.AesCtx.zero()
+  t.assert(hc.aes_init(&actx, &k128[0], 16), "aes128 init")
+  hc.aes_encrypt_block(&actx, &pt128[0], &ct128[0])
+  t.assert_eq(ct128[0], 0x39.to_u8, "aes128 enc[0]")
+  t.assert_eq(ct128[1], 0x25.to_u8, "aes128 enc[1]")
+  t.assert_eq(ct128[12], 0x19.to_u8, "aes128 enc[12]")
+  t.assert_eq(ct128[15], 0x32.to_u8, "aes128 enc[15]")
+  hc.aes_decrypt_block(&actx, &ct128[0], &rt128[0])
+  t.assert(hc.timing_safe_eql(&rt128[0], &pt128[0], 16), "aes128 dec roundtrip")
+
+  # AES-128-GCM round-trip + tamper reject
+  key: StaticArray[U8, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  nonce: StaticArray[U8, 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  msg = "Wake up, Tenno."
+  c_out = StaticArray[U8, 15].zero()
+  p_out = StaticArray[U8, 15].zero()
+  tag = StaticArray[U8, 16].zero()
+  t.assert(hc.aes_gcm_encrypt(&key[0], 16, &nonce[0], 12, nil, 0, bitcast[Ptr[U8]?](msg.cstr), bitcast[Ptr[U8]?](&c_out[0]), 15, &tag[0]), "gcm enc")
+  t.assert(hc.aes_gcm_decrypt(&key[0], 16, &nonce[0], 12, nil, 0, bitcast[Ptr[U8]?](&c_out[0]), bitcast[Ptr[U8]?](&p_out[0]), 15, &tag[0], 16), "gcm dec")
+  t.assert(hc.timing_safe_eql(&p_out[0], msg.cstr, 15), "gcm plain match")
+  tag[0] = tag[0] ^ 0xFF.to_u8
+  t.assert(!hc.aes_gcm_decrypt(&key[0], 16, &nonce[0], 12, nil, 0, bitcast[Ptr[U8]?](&c_out[0]), bitcast[Ptr[U8]?](&p_out[0]), 15, &tag[0], 16), "gcm tamper reject")
+
+  # ChaCha20 XOR roundtrip & CSPRNG
+  rng = hc.ChaChaRngState.zero()
+  r1 = StaticArray[U8, 16].zero()
+  r2 = StaticArray[U8, 16].zero()
+  hc.chacha20_prng_fill(&rng, &r1[0], 16)
+  hc.chacha20_prng_fill(&rng, &r2[0], 16)
+  t.assert(!hc.timing_safe_eql(&r1[0], &r2[0], 16), "chacha csprng distinct")
+
+  # AES-128-CBC + PKCS#7 padding size query + round-trip
+  iv_init: StaticArray[U8, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  iv_enc = iv_init
+  iv_dec = iv_init
+  cbc_pt = "Hello AES-CBC world!"
+  cbc_ct = StaticArray[U8, 32].zero()
+  cbc_rt = StaticArray[U8, 32].zero()
+  q_len: U32 = 0
+  st_q = hc.aes_crypt_cbc_ecb(&key[0], 16, true, true, true, bitcast[Ptr[U8]?](&iv_enc[0]), 16, cbc_pt.cstr, 20, nil, 0, &q_len)
+  t.assert_eq(st_q, 0, "cbc query status")
+  t.assert_eq(q_len, 32.to_u32, "cbc padded len")
+
+  c_len: U32 = 0
+  st_e = hc.aes_crypt_cbc_ecb(&key[0], 16, true, true, true, bitcast[Ptr[U8]?](&iv_enc[0]), 16, cbc_pt.cstr, 20, bitcast[Ptr[U8]?](&cbc_ct[0]), 32, &c_len)
+  t.assert_eq(st_e, 0, "cbc enc status")
+  t.assert_eq(c_len, 32.to_u32, "cbc enc len")
+
+  d_len: U32 = 0
+  st_d = hc.aes_crypt_cbc_ecb(&key[0], 16, true, false, true, bitcast[Ptr[U8]?](&iv_dec[0]), 16, &cbc_ct[0], c_len, bitcast[Ptr[U8]?](&cbc_rt[0]), 32, &d_len)
+  t.assert_eq(st_d, 0, "cbc dec status")
+  t.assert_eq(d_len, 20.to_u32, "cbc dec len")
+  t.assert(hc.timing_safe_eql(&cbc_rt[0], cbc_pt.cstr, 20), "cbc roundtrip match")
+end

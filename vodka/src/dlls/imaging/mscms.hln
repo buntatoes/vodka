@@ -1,0 +1,861 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka from-scratch mscms.dll -- Windows Color Management System (ICC v2/v4).
+# Portable across x86_64-windows, i386-windows, aarch64-windows, and H tests.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf
+import "core/sec_types" as sec
+import "imaging/img_math" as im
+import "imaging/img_codecs" as ic
+import "imaging/img_font_color" as ifc
+
+# ============================================================================
+# MSCMS Types & Constants
+# ============================================================================
+
+const profile_filename: U32 = 1
+const profile_membuffer: U32 = 2
+
+const color_gray: U32 = 1
+const color_rgb: U32 = 2
+const color_xyz: U32 = 3
+const color_yxy: U32 = 4
+const color_lab: U32 = 5
+const color_cmyk: U32 = 7
+
+const bm_gray: U32 = 0x0001
+const bm_rgbtriplets: U32 = 0x0002
+const bm_bgrtriplets: U32 = 0x0004
+const bm_xrgbquads: U32 = 0x0008
+const bm_xbgrquads: U32 = 0x0010
+
+@[repr(C)]
+struct ProfileStruct
+  dw_type: U32
+  p_profile_data: Ptr[Void]?
+  cb_data_size: U32
+end
+
+@[repr(C)]
+struct ProfileHeader
+  ph_size: U32
+  ph_cmm_type: U32
+  ph_version: U32
+  ph_class: U32
+  ph_data_color_space: U32
+  ph_connection_space: U32
+  ph_date_time: StaticArray[U32, 3]
+  ph_signature: U32
+  ph_platform: U32
+  ph_profile_flags: U32
+  ph_manufacturer: U32
+  ph_model: U32
+  ph_attributes: StaticArray[U32, 2]
+  ph_rendering_intent: U32
+  ph_illuminant_x: I32
+  ph_illuminant_y: I32
+  ph_illuminant_z: I32
+  ph_creator: U32
+  ph_reserved: StaticArray[U8, 44]
+end
+
+@[repr(C)]
+struct ColorGray
+  gray: U16
+end
+
+@[repr(C)]
+struct ColorRgb
+  red: U16
+  green: U16
+  blue: U16
+end
+
+@[repr(C)]
+struct ColorCmyk
+  cyan: U16
+  magenta: U16
+  yellow: U16
+  black: U16
+end
+
+@[repr(C)]
+struct ColorXyz
+  x: U16
+  y: U16
+  z: U16
+end
+
+@[repr(C)]
+struct ColorLab
+  l: U16
+  a: U16
+  b: U16
+end
+
+@[repr(C)]
+union ColorUnion
+  gray: ColorGray
+  rgb: ColorRgb
+  cmyk: ColorCmyk
+  xyz: ColorXyz
+  lab: ColorLab
+  raw: StaticArray[U16, 4]
+end
+
+const color_dir_a: String = "C:\\Windows\\System32\\spool\\drivers\\color"
+const srgb_profile_a: String = "C:\\Windows\\System32\\spool\\drivers\\color\\sRGB Color Space Profile.icm"
+const srgb_enum_name: String = "sRGB Color Space Profile.icm"
+
+# ============================================================================
+# Profile & Color Transform Pools
+# ============================================================================
+
+const max_profiles: Usize = 16
+const max_profile_bytes: Usize = 4096
+const max_transforms: Usize = 16
+
+struct ProfileSlot
+  in_use: Bool
+  size: Usize
+  data: StaticArray[U8, 4096]
+end
+
+struct TransformSlot
+  in_use: Bool
+  intent: U32
+  src_profile: Usize
+  dst_profile: Usize
+end
+
+g_lock: U32 = 0
+g_profiles: StaticArray[ProfileSlot, 16] = StaticArray[ProfileSlot, 16].zero()
+g_transforms: StaticArray[TransformSlot, 16] = StaticArray[TransformSlot, 16].zero()
+
+@[nogc]
+def handle_to_profile_index(h: Ptr[Void]?, out_idx: Ptr[Usize]) -> Bool
+  if h == nil
+    return false
+  end
+  raw = bitcast[Usize](h)
+  if raw < 0x1000 or raw >= 0x1000 + max_profiles
+    return false
+  end
+  idx = raw - 0x1000
+  if !g_profiles[idx].in_use
+    return false
+  end
+  out_idx.* = idx
+  true
+end
+
+@[nogc]
+def handle_to_transform_index(h: Ptr[Void]?, out_idx: Ptr[Usize]) -> Bool
+  if h == nil
+    return false
+  end
+  raw = bitcast[Usize](h)
+  if raw < 0x2000 or raw >= 0x2000 + max_transforms
+    return false
+  end
+  idx = raw - 0x2000
+  if !g_transforms[idx].in_use
+    return false
+  end
+  out_idx.* = idx
+  true
+end
+
+@[nogc]
+def open_profile_common(p_opt: Ptr[ProfileStruct]?) -> Ptr[Void]?
+  if p_opt == nil
+    return nil
+  end
+  p = bitcast[Ptr[ProfileStruct]](p_opt)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_profiles
+    if !g_profiles[idx].in_use
+      g_profiles[idx].in_use = true
+      if p.dw_type == profile_membuffer and p.p_profile_data != nil and p.cb_data_size > 0
+        src = bitcast[Ptr[U8]](p.p_profile_data)
+        n = im.min_usize(p.cb_data_size.to_usize, max_profile_bytes)
+        sec.mem_copy(&g_profiles[idx].data[0], src, n)
+        g_profiles[idx].size = n
+      else
+        g_profiles[idx].size = ifc.build_minimal_srgb_icc_profile(&g_profiles[idx].data[0], max_profile_bytes)
+      end
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[Void]?](0x1000.to_usize + idx)
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[nogc]
+def alloc_transform(intent: U32) -> Ptr[Void]?
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_transforms
+    if !g_transforms[idx].in_use
+      g_transforms[idx] = TransformSlot.new(true, intent, 0, 0)
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[Void]?](0x2000.to_usize + idx)
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[nogc]
+def u16_to_unit(v: U16) -> F32
+  v.to_f32 / 65535.0.to_f32
+end
+
+@[nogc]
+def unit_to_u16(v: F32) -> U16
+  (im.clamp_f32(v, 0.0.to_f32, 1.0.to_f32) * 65535.0.to_f32).round().to_i32.to_u16
+end
+
+@[nogc]
+def bm_format_to_core(bm: U32, out_pf: Ptr[U8]) -> Bool
+  if bm == bm_rgbtriplets
+    out_pf.* = im.pf_rgb24
+    return true
+  elsif bm == bm_bgrtriplets
+    out_pf.* = im.pf_bgr24
+    return true
+  elsif bm == bm_xrgbquads
+    out_pf.* = im.pf_bgra32
+    return true
+  elsif bm == bm_xbgrquads
+    out_pf.* = im.pf_rgba32
+    return true
+  elsif bm == bm_gray
+    out_pf.* = im.pf_gray8
+    return true
+  end
+  false
+end
+
+# ============================================================================
+# Exported MSCMS Functions (27 exports)
+# ============================================================================
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_h: Ptr[Void]?, _r: U32, _res: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("OpenColorProfileA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_open_color_profile_a(p: Ptr[ProfileStruct]?, _acc: U32, _sh: U32, _cr: U32) -> Ptr[Void]?
+  open_profile_common(p)
+end
+
+@[export("OpenColorProfileW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_open_color_profile_w(p: Ptr[ProfileStruct]?, _acc: U32, _sh: U32, _cr: U32) -> Ptr[Void]?
+  open_profile_common(p)
+end
+
+@[export("CloseColorProfile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_close_color_profile(h: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  g_profiles[idx].in_use = false
+  g_profiles[idx].size = 0
+  abi.spin_unlock(&g_lock)
+  abi.dll_true
+end
+
+@[export("GetColorProfileHeader")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_color_profile_header(h: Ptr[Void]?, out_opt: Ptr[ProfileHeader]?) -> I32
+  if out_opt == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[ProfileHeader]](out_opt)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  hdr = ifc.IccHeader.zero()
+  rc = ifc.parse_icc_header(&g_profiles[idx].data[0], g_profiles[idx].size, &hdr)
+  abi.spin_unlock(&g_lock)
+  if rc != ic.codec_ok
+    return abi.dll_false
+  end
+  out.* = ProfileHeader.zero()
+  out.ph_size = hdr.profile_size
+  out.ph_cmm_type = hdr.preferred_cmm
+  out.ph_version = hdr.version
+  out.ph_class = hdr.device_class
+  out.ph_data_color_space = hdr.color_space
+  out.ph_connection_space = hdr.pcs
+  out.ph_signature = hdr.signature
+  out.ph_platform = hdr.platform
+  out.ph_profile_flags = hdr.flags
+  out.ph_manufacturer = hdr.manufacturer
+  out.ph_model = hdr.model
+  out.ph_rendering_intent = hdr.rendering_intent
+  out.ph_illuminant_x = hdr.illuminant_x
+  out.ph_illuminant_y = hdr.illuminant_y
+  out.ph_illuminant_z = hdr.illuminant_z
+  out.ph_creator = hdr.creator
+  abi.dll_true
+end
+
+@[export("SetColorProfileHeader")]
+@[callconv("winapi")]
+@[nogc]
+def exp_set_color_profile_header(h: Ptr[Void]?, in_opt: Ptr[ProfileHeader]?) -> I32
+  if in_opt == nil
+    return abi.dll_false
+  end
+  hdr = bitcast[Ptr[ProfileHeader]](in_opt)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  if g_profiles[idx].size < 128
+    g_profiles[idx].size = 128
+  end
+  dst = &g_profiles[idx].data[0]
+  im.write_be_u32(dst, 0, hdr.ph_size)
+  im.write_be_u32(dst, 4, hdr.ph_cmm_type)
+  im.write_be_u32(dst, 8, hdr.ph_version)
+  im.write_be_u32(dst, 12, hdr.ph_class)
+  im.write_be_u32(dst, 16, hdr.ph_data_color_space)
+  im.write_be_u32(dst, 20, hdr.ph_connection_space)
+  im.write_be_u32(dst, 36, hdr.ph_signature)
+  im.write_be_u32(dst, 40, hdr.ph_platform)
+  im.write_be_u32(dst, 44, hdr.ph_profile_flags)
+  im.write_be_u32(dst, 48, hdr.ph_manufacturer)
+  im.write_be_u32(dst, 52, hdr.ph_model)
+  im.write_be_u32(dst, 64, hdr.ph_rendering_intent)
+  im.write_be_u32(dst, 68, bitcast[U32](hdr.ph_illuminant_x))
+  im.write_be_u32(dst, 72, bitcast[U32](hdr.ph_illuminant_y))
+  im.write_be_u32(dst, 76, bitcast[U32](hdr.ph_illuminant_z))
+  im.write_be_u32(dst, 80, hdr.ph_creator)
+  abi.spin_unlock(&g_lock)
+  abi.dll_true
+end
+
+@[export("IsColorProfileValid")]
+@[callconv("winapi")]
+@[nogc]
+def exp_is_color_profile_valid(h: Ptr[Void]?, valid_out: Ptr[I32]?) -> I32
+  if valid_out == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[I32]](valid_out)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    out.* = 0
+    return abi.dll_false
+  end
+  ok = ifc.is_valid_icc_profile(&g_profiles[idx].data[0], g_profiles[idx].size)
+  abi.spin_unlock(&g_lock)
+  if ok
+    out.* = 1
+  else
+    out.* = 0
+  end
+  abi.dll_true
+end
+
+@[export("IsColorProfileTagPresent")]
+@[callconv("winapi")]
+@[nogc]
+def exp_is_color_profile_tag_present(h: Ptr[Void]?, tag: U32, present_out: Ptr[I32]?) -> I32
+  if present_out == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[I32]](present_out)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    out.* = 0
+    return abi.dll_false
+  end
+  te = ifc.IccTagEntry.zero()
+  found = ifc.find_icc_tag(&g_profiles[idx].data[0], g_profiles[idx].size, tag, &te)
+  abi.spin_unlock(&g_lock)
+  if found
+    out.* = 1
+  else
+    out.* = 0
+  end
+  abi.dll_true
+end
+
+@[export("GetCountColorProfileElements")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_count_color_profile_elements(h: Ptr[Void]?, count_out: Ptr[U32]?) -> I32
+  if count_out == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[U32]](count_out)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  cnt: U32 = 0
+  rc = ifc.get_icc_tag_count(&g_profiles[idx].data[0], g_profiles[idx].size, &cnt)
+  abi.spin_unlock(&g_lock)
+  if rc != ic.codec_ok
+    return abi.dll_false
+  end
+  out.* = cnt
+  abi.dll_true
+end
+
+@[export("GetColorProfileElement")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_color_profile_element(
+  h: Ptr[Void]?,
+  tag: U32,
+  offset: U32,
+  size_inout: Ptr[U32]?,
+  buf_opt: Ptr[Void]?,
+  ref_out: Ptr[I32]?
+) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz_ptr = bitcast[Ptr[U32]](size_inout)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  data = &g_profiles[idx].data[0]
+  dlen = g_profiles[idx].size
+  entry = ifc.IccTagEntry.zero()
+  if !ifc.find_icc_tag(data, dlen, tag, &entry)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  if offset > entry.size
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  avail = (entry.size - offset).to_usize
+  if ref_out != nil
+    bitcast[Ptr[I32]](ref_out).* = 0
+  end
+  if buf_opt == nil
+    sz_ptr.* = avail.to_u32
+    abi.spin_unlock(&g_lock)
+    return abi.dll_true
+  end
+  to_copy = im.min_usize(sz_ptr.*.to_usize, avail)
+  start = entry.offset.to_usize + offset.to_usize
+  if start + to_copy > dlen
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  sec.mem_copy(dst, sec.ptr_add(data, start), to_copy)
+  sz_ptr.* = to_copy.to_u32
+  abi.spin_unlock(&g_lock)
+  abi.dll_true
+end
+
+@[export("GetColorProfileElementTag")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_color_profile_element_tag(h: Ptr[Void]?, index: U32, tag_out: Ptr[U32]?) -> I32
+  if tag_out == nil or index == 0
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[U32]](tag_out)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_profile_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  entry = ifc.IccTagEntry.zero()
+  rc = ifc.get_icc_tag_by_index(&g_profiles[idx].data[0], g_profiles[idx].size, index - 1, &entry)
+  abi.spin_unlock(&g_lock)
+  if rc != ic.codec_ok
+    return abi.dll_false
+  end
+  out.* = entry.sig
+  abi.dll_true
+end
+
+@[export("GetColorDirectoryA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_color_directory_a(_mach: Ptr[U8]?, buf: Ptr[U8]?, size_inout: Ptr[U32]?) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  need = (color_dir_a.len + 1).to_u32
+  if buf == nil or sz.* < need
+    sz.* = need
+    return abi.dll_false
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  sec.mem_copy(dst, color_dir_a.cstr, color_dir_a.len)
+  dst[color_dir_a.len] = 0
+  sz.* = need
+  abi.dll_true
+end
+
+@[export("GetColorDirectoryW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_color_directory_w(_mach: Ptr[U16]?, buf: Ptr[U16]?, size_inout: Ptr[U32]?) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  need_bytes = ((color_dir_a.len + 1) * 2).to_u32
+  if buf == nil or sz.* < need_bytes
+    sz.* = need_bytes
+    return abi.dll_false
+  end
+  _ = utf.str_to_utf16_buf(color_dir_a, bitcast[Ptr[U16]](buf), (sz.* / 2).to_usize)
+  sz.* = need_bytes
+  abi.dll_true
+end
+
+@[export("GetStandardColorSpaceProfileA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_standard_color_space_profile_a(_mach: Ptr[U8]?, _id: U32, buf: Ptr[U8]?, size_inout: Ptr[U32]?) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  need = (srgb_profile_a.len + 1).to_u32
+  if buf == nil or sz.* < need
+    sz.* = need
+    return abi.dll_false
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  sec.mem_copy(dst, srgb_profile_a.cstr, srgb_profile_a.len)
+  dst[srgb_profile_a.len] = 0
+  sz.* = need
+  abi.dll_true
+end
+
+@[export("GetStandardColorSpaceProfileW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_standard_color_space_profile_w(_mach: Ptr[U16]?, _id: U32, buf: Ptr[U16]?, size_inout: Ptr[U32]?) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  need_bytes = ((srgb_profile_a.len + 1) * 2).to_u32
+  if buf == nil or sz.* < need_bytes
+    sz.* = need_bytes
+    return abi.dll_false
+  end
+  _ = utf.str_to_utf16_buf(srgb_profile_a, bitcast[Ptr[U16]](buf), (sz.* / 2).to_usize)
+  sz.* = need_bytes
+  abi.dll_true
+end
+
+@[export("CreateColorTransformA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_create_color_transform_a(_lcs: Ptr[Void]?, _dest: Ptr[Void]?, _target: Ptr[Void]?, flags: U32) -> Ptr[Void]?
+  alloc_transform(flags)
+end
+
+@[export("CreateColorTransformW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_create_color_transform_w(_lcs: Ptr[Void]?, _dest: Ptr[Void]?, _target: Ptr[Void]?, flags: U32) -> Ptr[Void]?
+  alloc_transform(flags)
+end
+
+@[export("CreateMultiProfileTransform")]
+@[callconv("winapi")]
+@[nogc]
+def exp_create_multi_profile_transform(_profiles: Ptr[Ptr[Void]?]?, n_profiles: U32, intents: Ptr[U32]?, n_intents: U32, _flags: U32, _cmm: U32) -> Ptr[Void]?
+  if n_profiles == 0
+    return nil
+  end
+  intent: U32 = 0
+  if intents != nil and n_intents > 0
+    intent = bitcast[Ptr[U32]](intents)[0]
+  end
+  alloc_transform(intent)
+end
+
+@[export("DeleteColorTransform")]
+@[callconv("winapi")]
+@[nogc]
+def exp_delete_color_transform(h: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  if !handle_to_transform_index(h, &idx)
+    abi.spin_unlock(&g_lock)
+    return abi.dll_false
+  end
+  g_transforms[idx].in_use = false
+  abi.spin_unlock(&g_lock)
+  abi.dll_true
+end
+
+@[export("TranslateColors")]
+@[callconv("winapi")]
+@[nogc]
+def exp_translate_colors(
+  h_xform: Ptr[Void]?,
+  in_colors: Ptr[ColorUnion]?,
+  n_colors: U32,
+  in_type: U32,
+  out_colors: Ptr[ColorUnion]?,
+  out_type: U32
+) -> I32
+  abi.spin_lock(&g_lock)
+  x_idx: Usize = 0
+  valid = handle_to_transform_index(h_xform, &x_idx)
+  abi.spin_unlock(&g_lock)
+  if !valid or in_colors == nil or out_colors == nil
+    return abi.dll_false
+  end
+  src = bitcast[Ptr[ColorUnion]](in_colors)
+  dst = bitcast[Ptr[ColorUnion]](out_colors)
+
+  i: U32 = 0
+  while i < n_colors
+    idx = i.to_usize
+    rgb = ifc.Vec3F.zero()
+    known_in = true
+    if in_type == color_rgb
+      rgb = ifc.Vec3F.new(u16_to_unit(src[idx].rgb.red), u16_to_unit(src[idx].rgb.green), u16_to_unit(src[idx].rgb.blue))
+    elsif in_type == color_gray
+      g = u16_to_unit(src[idx].gray.gray)
+      rgb = ifc.Vec3F.new(g, g, g)
+    elsif in_type == color_xyz
+      rgb = ifc.xyz_d65_to_srgb(u16_to_unit(src[idx].xyz.x), u16_to_unit(src[idx].xyz.y), u16_to_unit(src[idx].xyz.z))
+    elsif in_type == color_lab
+      l = u16_to_unit(src[idx].lab.l) * 100.0.to_f32
+      a = (src[idx].lab.a.to_f32 / 256.0.to_f32) - 128.0.to_f32
+      b = (src[idx].lab.b.to_f32 / 256.0.to_f32) - 128.0.to_f32
+      rgb = ifc.lab_to_srgb(l, a, b)
+    elsif in_type == color_cmyk
+      rgb = ifc.cmyk_to_rgb(u16_to_unit(src[idx].cmyk.cyan), u16_to_unit(src[idx].cmyk.magenta), u16_to_unit(src[idx].cmyk.yellow), u16_to_unit(src[idx].cmyk.black))
+    else
+      dst[idx] = src[idx]
+      known_in = false
+    end
+
+    if known_in
+      dst[idx] = ColorUnion.zero()
+      if out_type == color_rgb
+        dst[idx].rgb = ColorRgb.new(unit_to_u16(rgb.x), unit_to_u16(rgb.y), unit_to_u16(rgb.z))
+      elsif out_type == color_gray
+        luma = 0.2126.to_f32 * rgb.x + 0.7152.to_f32 * rgb.y + 0.0722.to_f32 * rgb.z
+        dst[idx].gray = ColorGray.new(unit_to_u16(luma))
+      elsif out_type == color_xyz
+        xyz = ifc.srgb_to_xyz_d65(rgb.x, rgb.y, rgb.z)
+        dst[idx].xyz = ColorXyz.new(unit_to_u16(xyz.x), unit_to_u16(xyz.y), unit_to_u16(xyz.z))
+      elsif out_type == color_lab
+        lab = ifc.srgb_to_lab(rgb.x, rgb.y, rgb.z)
+        l16 = unit_to_u16(lab.x / 100.0.to_f32)
+        a16 = (im.clamp_f32(lab.y + 128.0.to_f32, 0.0.to_f32, 255.0.to_f32) * 256.0.to_f32).round().to_i32.to_u16
+        b16 = (im.clamp_f32(lab.z + 128.0.to_f32, 0.0.to_f32, 255.0.to_f32) * 256.0.to_f32).round().to_i32.to_u16
+        dst[idx].lab = ColorLab.new(l16, a16, b16)
+      elsif out_type == color_cmyk
+        cm = ifc.rgb_to_cmyk(rgb.x, rgb.y, rgb.z)
+        dst[idx].cmyk = ColorCmyk.new(unit_to_u16(cm.c), unit_to_u16(cm.m), unit_to_u16(cm.y), unit_to_u16(cm.k))
+      else
+        dst[idx] = src[idx]
+      end
+    end
+    i += 1
+  end
+  abi.dll_true
+end
+
+@[export("TranslateBitmapBits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_translate_bitmap_bits(
+  h_xform: Ptr[Void]?,
+  src_bits: Ptr[Void]?,
+  src_format: U32,
+  width: U32,
+  height: U32,
+  src_stride: U32,
+  dst_bits: Ptr[Void]?,
+  dst_format: U32,
+  dst_stride: U32,
+  _cb: Ptr[Void]?,
+  _param: Usize
+) -> I32
+  abi.spin_lock(&g_lock)
+  x_idx: Usize = 0
+  valid = handle_to_transform_index(h_xform, &x_idx)
+  abi.spin_unlock(&g_lock)
+  if !valid or src_bits == nil or dst_bits == nil
+    return abi.dll_false
+  end
+  sf: U8 = 0
+  df: U8 = 0
+  if !bm_format_to_core(src_format, &sf) or !bm_format_to_core(dst_format, &df)
+    return abi.dll_false
+  end
+  sp = bitcast[Ptr[U8]](src_bits)
+  dp = bitcast[Ptr[U8]](dst_bits)
+  sbpp = im.pixel_format_bpp(sf)
+  dbpp = im.pixel_format_bpp(df)
+  s_row = width.to_usize * sbpp
+  if src_stride > 0
+    s_row = src_stride.to_usize
+  end
+  d_row = width.to_usize * dbpp
+  if dst_stride > 0
+    d_row = dst_stride.to_usize
+  end
+
+  y: Usize = 0
+  while y < height.to_usize
+    if !im.convert_scanline(sf, sec.ptr_add(sp, y * s_row), width.to_usize * sbpp, df, sec.ptr_add(dp, y * d_row), width.to_usize * dbpp, width.to_usize)
+      return abi.dll_false
+    end
+    y += 1
+  end
+  abi.dll_true
+end
+
+@[export("CheckColors")]
+@[callconv("winapi")]
+@[nogc]
+def exp_check_colors(h_xform: Ptr[Void]?, _colors: Ptr[ColorUnion]?, n_colors: U32, _ct: U32, results: Ptr[U8]?) -> I32
+  abi.spin_lock(&g_lock)
+  x_idx: Usize = 0
+  valid = handle_to_transform_index(h_xform, &x_idx)
+  abi.spin_unlock(&g_lock)
+  if !valid or results == nil
+    return abi.dll_false
+  end
+  sec.mem_zero(bitcast[Ptr[U8]](results), n_colors.to_usize)
+  abi.dll_true
+end
+
+@[export("ConvertColorNameToIndex")]
+@[callconv("winapi")]
+@[nogc]
+def exp_convert_color_name_to_index(h: Ptr[Void]?, _names: Ptr[Void]?, indices: Ptr[U32]?, count: U32) -> I32
+  abi.spin_lock(&g_lock)
+  p_idx: Usize = 0
+  valid = handle_to_profile_index(h, &p_idx)
+  abi.spin_unlock(&g_lock)
+  if !valid or indices == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[U32]](indices)
+  i: U32 = 0
+  while i < count
+    out[i.to_usize] = i
+    i += 1
+  end
+  abi.dll_true
+end
+
+@[export("InstallColorProfileA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_install_color_profile_a(_mach: Ptr[U8]?, path: Ptr[U8]?) -> I32
+  if path != nil
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[export("InstallColorProfileW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_install_color_profile_w(_mach: Ptr[U16]?, path: Ptr[U16]?) -> I32
+  if path != nil
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[export("EnumColorProfilesA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_enum_color_profiles_a(_mach: Ptr[U8]?, _enum_rec: Ptr[Void]?, buf: Ptr[U8]?, size_inout: Ptr[U32]?, count_out: Ptr[U32]?) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  need = (srgb_enum_name.len + 2).to_u32
+  if count_out != nil
+    bitcast[Ptr[U32]](count_out).* = 1
+  end
+  if buf == nil or sz.* < need
+    sz.* = need
+    return abi.dll_false
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  sec.mem_copy(dst, srgb_enum_name.cstr, srgb_enum_name.len)
+  dst[srgb_enum_name.len] = 0
+  dst[srgb_enum_name.len + 1] = 0
+  sz.* = need
+  abi.dll_true
+end
+
+@[export("EnumColorProfilesW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_enum_color_profiles_w(_mach: Ptr[U16]?, _enum_rec: Ptr[Void]?, buf: Ptr[U16]?, size_inout: Ptr[U32]?, count_out: Ptr[U32]?) -> I32
+  if size_inout == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  need_bytes = ((srgb_enum_name.len + 2) * 2).to_u32
+  if count_out != nil
+    bitcast[Ptr[U32]](count_out).* = 1
+  end
+  if buf == nil or sz.* < need_bytes
+    sz.* = need_bytes
+    return abi.dll_false
+  end
+  dst = bitcast[Ptr[U16]](buf)
+  n = utf.str_to_utf16_buf(srgb_enum_name, dst, (sz.* / 2).to_usize)
+  dst[n + 1] = 0
+  sz.* = need_bytes
+  abi.dll_true
+end

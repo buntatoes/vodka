@@ -6,7 +6,7 @@
 // futex wakeups on message post, WM_QUIT, and process-wide shutdown so worker threads never hang exit.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os_thunks = @import("../os_thunks.zig");
 const u32_types = @import("types.zig");
 
 pub const Msg = u32_types.Msg;
@@ -49,15 +49,11 @@ fn unlock() void {
 }
 
 fn futexWake(addr: *const u32, count: u32) void {
-    _ = linux.futex_3arg(addr, .{ .cmd = .WAKE, .private = true }, @bitCast(count));
+    os_thunks.futexWakeRaw(addr, count);
 }
 
 fn futexWaitTimeout(addr: *const u32, expected: u32, timeout_ns: u64) void {
-    const ts = linux.timespec{
-        .sec = @intCast(timeout_ns / 1_000_000_000),
-        .nsec = @intCast(timeout_ns % 1_000_000_000),
-    };
-    _ = linux.futex_4arg(addr, .{ .cmd = .WAIT, .private = true }, expected, &ts);
+    _ = os_thunks.futexWaitNsRaw(addr, expected, timeout_ns);
 }
 
 fn getOrAllocQueueLocked(tid: u32) ?*ThreadQueue {

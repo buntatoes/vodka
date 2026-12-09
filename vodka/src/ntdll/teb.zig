@@ -204,9 +204,16 @@ comptime {
     if (@offsetOf(NtHeap64, "signature") != 0x98) @compileError("NtHeap64.Signature must be at 0x98");
 }
 
-/// Set the Linux x86_64 user GS base register (ARCH_SET_GS = 0x1001) to point to a TEB64.
+extern "c" fn sysarch(number: c_int, args: ?*anyopaque) c_int;
+
+/// Set the x86_64 user GS base register to point to a TEB64.
 pub fn setUserGsBase(teb: *Teb64) bool {
-    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return false;
+    if (builtin.cpu.arch != .x86_64) return false;
+    if (builtin.os.tag == .freebsd) {
+        var val: usize = @intFromPtr(teb);
+        return sysarch(131, &val) == 0; // AMD64_SET_GSBASE
+    }
+    if (builtin.os.tag != .linux) return false;
     const ARCH_SET_GS: usize = 0x1001;
     const SYS_arch_prctl: usize = 158;
     const ret = asm volatile ("syscall"
@@ -312,7 +319,7 @@ test "TEB64 offsets, GS-base hardware read, and SysV -> Win64 inline-asm bridge"
     const res = callWin64_2(@intFromPtr(&testWin64Add), 4, 2);
     try std.testing.expectEqual(@as(u64, 42), res);
 
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+    if (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .linux or builtin.os.tag == .freebsd)) {
         var teb = Teb64{};
         teb.tib.self = @intFromPtr(&teb);
         if (setUserGsBase(&teb)) {

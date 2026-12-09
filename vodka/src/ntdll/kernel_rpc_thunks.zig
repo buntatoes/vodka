@@ -11,7 +11,6 @@ const rpc = @import("rpc_client.zig");
 const os_thunks = @import("os_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
-const linux = std.os.linux;
 
 const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
 const RPC_HANDLE_TAG: usize = 0x4000_0000;
@@ -86,7 +85,7 @@ inline fn isRpcHandle(h: usize) bool {
 
 fn nowMsMonotonic() u64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    _ = clock_gettime(1, &ts);
+    _ = clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &ts);
     return @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
 }
 
@@ -100,31 +99,11 @@ fn sleepMsShort(ms: u32) void {
 }
 
 fn iocpFutexWait(addr: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
-    if (builtin.os.tag != .linux) return;
-    var ts: linux.timespec = undefined;
-    const ts_ptr: ?*const linux.timespec = if (timeout_ms == 0xFFFFFFFF) null else blk: {
-        ts = .{
-            .sec = @intCast(timeout_ms / 1000),
-            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
-        };
-        break :blk &ts;
-    };
-    _ = linux.futex_4arg(
-        @ptrCast(@constCast(&addr.raw)),
-        .{ .cmd = .WAIT, .private = true },
-        expected,
-        ts_ptr,
-    );
+    _ = os_thunks.futexWaitMsRaw(&addr.raw, expected, timeout_ms);
 }
 
 fn iocpFutexWake(addr: *const std.atomic.Value(u32), count: u32) void {
-    if (builtin.os.tag != .linux) return;
-    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
-    _ = linux.futex_3arg(
-        @ptrCast(@constCast(&addr.raw)),
-        .{ .cmd = .WAKE, .private = true },
-        clamped,
-    );
+    os_thunks.futexWakeRaw(&addr.raw, count);
 }
 
 fn createLocalIocp() usize {

@@ -1,0 +1,944 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka from-scratch wow64.dll — PE32 <-> PE64 thunking, per-thread temp arena,
+# WOW64_CONTEXT marshaling, FS redirection state, exception bridging, and
+# NT system service dispatch.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/nt_types" as nt
+import "core/sec_types" as st
+import "wow64/wow64_types" as wt
+
+const status_info_length_mismatch: I32 = bitcast[I32](0xC0000004.to_u32)
+const status_invalid_system_service: I32 = bitcast[I32](0xC000001C.to_u32)
+const status_invalid_handle: I32 = bitcast[I32](0xC0000008.to_u32)
+
+const temp_arena_size: Usize = 65536
+const thread_heap_size: Usize = 65536
+const thread_heap_slots: Usize = 64
+const global_heap_size: Usize = 262144
+const global_heap_slots: Usize = 128
+const max_wow64_threads: Usize = 16
+
+@[repr(C)]
+struct UnicodeString32
+  length: U16
+  maximum_length: U16
+  buffer: U32
+end
+
+@[repr(C)]
+struct UnicodeString64
+  length: U16
+  maximum_length: U16
+  _pad: U32
+  buffer: U64
+end
+
+@[repr(C)]
+struct ObjectAttributes32
+  length: U32
+  root_directory: U32
+  object_name: U32
+  attributes: U32
+  security_descriptor: U32
+  security_quality_of_service: U32
+end
+
+@[repr(C)]
+struct ObjectAttributes64
+  length: U32
+  _pad0: U32
+  root_directory: U64
+  object_name: U64
+  attributes: U32
+  _pad1: U32
+  security_descriptor: U64
+  security_quality_of_service: U64
+end
+
+@[repr(C)]
+struct SecurityQualityOfService
+  length: U32
+  impersonation_level: U32
+  context_tracking_mode: U8
+  effective_only: U8
+  _pad: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct ExceptionRecord32
+  exception_code: U32
+  exception_flags: U32
+  exception_record: U32
+  exception_address: U32
+  number_parameters: U32
+  exception_information: StaticArray[U32, 15]
+end
+
+@[repr(C)]
+struct ExceptionRecord64
+  exception_code: U32
+  exception_flags: U32
+  exception_record: U64
+  exception_address: U64
+  number_parameters: U32
+  _pad0: U32
+  exception_information: StaticArray[U64, 15]
+end
+
+@[repr(C)]
+struct ClientId
+  unique_process: Usize
+  unique_thread: Usize
+end
+
+@[repr(C)]
+struct ThreadBasicInformation
+  exit_status: I32
+  teb_base_address: Usize
+  client_id: ClientId
+  affinity_mask: Usize
+  priority: I32
+  base_priority: I32
+end
+
+struct HeapSlot
+  in_use: Bool
+  offset: Usize
+  size: Usize
+end
+
+struct Wow64ThreadState
+  teb_key: Usize
+  inited_slot: Bool
+  initialized: Bool
+  temp_buf: StaticArray[U8, 65536]
+  temp_offset: Usize
+  thread_heap_buf: StaticArray[U8, 65536]
+  thread_heap_cursor: Usize
+  thread_heap_slots: StaticArray[HeapSlot, 64]
+  guest_context: wt.Wow64Context
+  suspend_count: U32
+  fs_redirection_disabled: Bool
+  fs_redirection_depth: U32
+  last_exception: ExceptionRecord64
+  exception_prepared: Bool
+  pending_apc_count: U32
+  pending_cross_process_items: U32
+  unsimulate_completed: U32
+  callback_count: U32
+  syscall_count: U64
+  last_syscall_num: U32
+  atl_thunks_emulated: U32
+end
+
+@[cfg(os = "windows")]
+g_w64_lock: U32 = 0
+@[cfg(os = "windows")]
+g_w64_count: Usize = 1
+@[cfg(os = "windows")]
+@[align(16)]
+g_w64_threads: StaticArray[Wow64ThreadState, 16] = StaticArray[Wow64ThreadState, 16].zero()
+
+@[cfg(not(os = "windows"))]
+@[align(16)]
+@[thread_local]
+tls_w64: Wow64ThreadState = Wow64ThreadState.zero()
+
+g_heap_lock: U32 = 0
+@[align(16)]
+g_heap_buf: StaticArray[U8, 262144] = StaticArray[U8, 262144].zero()
+g_heap_cursor: Usize = 0
+g_heap_slots: StaticArray[HeapSlot, 128] = StaticArray[HeapSlot, 128].zero()
+
+g_nx_enabled: U32 = 1
+g_cfg_enforced: U32 = 0
+g_stack_extents_enforced: U32 = 1
+g_image_options: U32 = 0
+g_log_count: U32 = 0
+g_last_log_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_last_log_len: U32 = 0
+g_monotonic_clock: U32 = 1000000
+
+@[nogc]
+def ensure_w64_slot(ws: Ptr[Wow64ThreadState]) -> Ptr[Wow64ThreadState]
+  if !ws.inited_slot
+    ws.inited_slot = true
+    wt.init_default_wow64_context(&ws.guest_context)
+  end
+  ws
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def get_w64_state() -> Ptr[Wow64ThreadState]
+  key = nt.win_teb_key()
+  if key == 0
+    return ensure_w64_slot(&g_w64_threads[0])
+  end
+  abi.spin_lock(&g_w64_lock)
+  count = g_w64_count
+  i: Usize = 1
+  while i < count
+    if g_w64_threads[i].teb_key == key
+      abi.spin_unlock(&g_w64_lock)
+      return ensure_w64_slot(&g_w64_threads[i])
+    end
+    i += 1
+  end
+  if count < max_wow64_threads
+    g_w64_threads[count].teb_key = key
+    g_w64_count = count + 1
+    abi.spin_unlock(&g_w64_lock)
+    return ensure_w64_slot(&g_w64_threads[count])
+  end
+  abi.spin_unlock(&g_w64_lock)
+  ensure_w64_slot(&g_w64_threads[0])
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def get_w64_state() -> Ptr[Wow64ThreadState]
+  ensure_w64_slot(&tls_w64)
+end
+
+@[nogc]
+def align_up_16(val: Usize) -> Usize
+  (val + 15) & (15.to_usize ^ nt.max_usize())
+end
+
+@[nogc]
+def slot_heap_alloc(
+  buf: Ptr[U8],
+  buf_cap: Usize,
+  cursor: Ptr[Usize],
+  slots: Ptr[HeapSlot],
+  slot_cap: Usize,
+  size: Usize
+) -> Ptr[Void]?
+  if size == 0
+    return nil
+  end
+  aligned = align_up_16(size)
+  i: Usize = 0
+  while i < slot_cap
+    if !slots[i].in_use and slots[i].size >= aligned
+      slots[i].in_use = true
+      p = st.ptr_add(buf, slots[i].offset)
+      st.mem_zero(p, aligned)
+      return bitcast[Ptr[Void]?](p)
+    end
+    i += 1
+  end
+  if cursor.* + aligned > buf_cap
+    return nil
+  end
+  i = 0
+  while i < slot_cap
+    if !slots[i].in_use and slots[i].size == 0
+      slots[i].in_use = true
+      slots[i].offset = cursor.*
+      slots[i].size = aligned
+      cursor.* = cursor.* + aligned
+      p = st.ptr_add(buf, slots[i].offset)
+      st.mem_zero(p, aligned)
+      return bitcast[Ptr[Void]?](p)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def slot_heap_free(
+  buf: Ptr[U8],
+  buf_cap: Usize,
+  slots: Ptr[HeapSlot],
+  slot_cap: Usize,
+  ptr: Ptr[Void]?
+) -> Void
+  if ptr == nil
+    return
+  end
+  addr = bitcast[Usize](ptr)
+  base = bitcast[Usize](buf)
+  if addr < base or addr >= base + buf_cap
+    return
+  end
+  rel = addr - base
+  i: Usize = 0
+  while i < slot_cap
+    if slots[i].in_use and slots[i].offset == rel
+      slots[i].in_use = false
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def ptr_in_temp_or_heap(ws: Ptr[Wow64ThreadState], addr: Usize) -> Bool
+  t_base = bitcast[Usize](&ws.temp_buf[0])
+  if addr >= t_base and addr < t_base + temp_arena_size
+    return true
+  end
+  th_base = bitcast[Usize](&ws.thread_heap_buf[0])
+  if addr >= th_base and addr < th_base + thread_heap_size
+    return true
+  end
+  g_base = bitcast[Usize](&g_heap_buf[0])
+  if addr >= g_base and addr < g_base + global_heap_size
+    return true
+  end
+  false
+end
+
+@[nogc]
+def reset_thread_temp_arena() -> Void
+  get_w64_state().temp_offset = 0
+end
+
+@[nogc]
+def thunk_unicode_string_32_to_64(src: Ptr[UnicodeString32]) -> Ptr[UnicodeString64]?
+  raw = wow64_allocate_temp(sizeof[UnicodeString64]())
+  if raw == nil
+    return nil
+  end
+  dst = bitcast[Ptr[UnicodeString64]](raw)
+  dst.* = UnicodeString64.new(src.length, src.maximum_length, 0, src.buffer.to_u64)
+  bitcast[Ptr[UnicodeString64]?](dst)
+end
+
+@[nogc]
+def thunk_nt_close(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  if bitcast[Ptr[U32]](args32)[0] == 0
+    return status_invalid_handle
+  end
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_yield_execution(_args32: Ptr[U32]?) -> I32
+  Atomic.pause()
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_query_system_time(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  if bitcast[Ptr[U32]](args32)[0] == 0
+    return abi.status_invalid_parameter
+  end
+  _ = (&g_monotonic_clock).atomic_add(10000.to_u32, abi.ord_monotonic)
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_query_performance_counter(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  if bitcast[Ptr[U32]](args32)[0] == 0
+    return abi.status_invalid_parameter
+  end
+  _ = (&g_monotonic_clock).atomic_add(100.to_u32, abi.ord_monotonic)
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_delay_execution(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  _ = bitcast[Ptr[U32]](args32)[0]
+  Atomic.pause()
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_alloc_vm(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0 or args[1] == 0
+    return abi.status_invalid_parameter
+  end
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_free_vm(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0 or args[1] == 0
+    return abi.status_invalid_parameter
+  end
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_query_vm(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  if bitcast[Ptr[U32]](args32)[0] == 0
+    return status_invalid_handle
+  end
+  abi.status_success
+end
+
+@[nogc]
+def dispatch_nt_thunk(idx: Usize, args32: Ptr[U32]?) -> I32
+  match idx
+    when 0
+      thunk_nt_close(args32)
+    when 1
+      thunk_nt_yield_execution(args32)
+    when 2
+      thunk_nt_query_system_time(args32)
+    when 3
+      thunk_nt_query_performance_counter(args32)
+    when 4
+      thunk_nt_delay_execution(args32)
+    when 5
+      thunk_nt_alloc_vm(args32)
+    when 6
+      thunk_nt_free_vm(args32)
+    when 7
+      thunk_nt_query_vm(args32)
+    else
+      status_invalid_system_service
+  end
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("Wow64LdrpInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_ldrp_initialize(context: Ptr[Void]?) -> Void
+  ws = get_w64_state()
+  ws.initialized = true
+  ws.temp_offset = 0
+  wt.init_default_wow64_context(&ws.guest_context)
+  if context != nil
+    src = bitcast[Ptr[wt.Wow64Context]](context)
+    if (src.context_flags & wt.wow64_context_i386) != 0
+      ws.guest_context = src.*
+    end
+  end
+end
+
+@[export("Wow64SystemServiceEx")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_system_service_ex(syscall_num: U32, args32: Ptr[U32]?) -> I32
+  ws = get_w64_state()
+  ws.syscall_count += 1
+  ws.last_syscall_num = syscall_num
+
+  table_idx = (syscall_num >> 12) & 3
+  service_idx = (syscall_num & 0x0FFF).to_usize
+
+  if table_idx == 0 and service_idx < 8
+    return dispatch_nt_thunk(service_idx, args32)
+  end
+  if table_idx == 1
+    return abi.status_success
+  end
+  status_invalid_system_service
+end
+
+@[export("Wow64AllocateTemp")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_allocate_temp(size: Usize) -> Ptr[Void]?
+  if size == 0
+    return nil
+  end
+  aligned = align_up_16(size)
+  if aligned > temp_arena_size
+    return nil
+  end
+  ws = get_w64_state()
+  if ws.temp_offset + aligned > temp_arena_size
+    ws.temp_offset = 0
+  end
+  offset = ws.temp_offset
+  ws.temp_offset += aligned
+  p = &ws.temp_buf[offset]
+  st.mem_zero(p, aligned)
+  bitcast[Ptr[Void]?](p)
+end
+
+@[export("Wow64AllocateHeap")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_allocate_heap(size: Usize) -> Ptr[Void]?
+  abi.spin_lock(&g_heap_lock)
+  res = slot_heap_alloc(&g_heap_buf[0], global_heap_size, &g_heap_cursor, &g_heap_slots[0], global_heap_slots, size)
+  abi.spin_unlock(&g_heap_lock)
+  res
+end
+
+@[export("Wow64FreeHeap")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_free_heap(ptr: Ptr[Void]?) -> Void
+  abi.spin_lock(&g_heap_lock)
+  slot_heap_free(&g_heap_buf[0], global_heap_size, &g_heap_slots[0], global_heap_slots, ptr)
+  abi.spin_unlock(&g_heap_lock)
+end
+
+@[export("Wow64AllocThreadHeap")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_alloc_thread_heap(size: Usize) -> Ptr[Void]?
+  ws = get_w64_state()
+  slot_heap_alloc(&ws.thread_heap_buf[0], thread_heap_size, &ws.thread_heap_cursor, &ws.thread_heap_slots[0], thread_heap_slots, size)
+end
+
+@[export("Wow64FreeThreadHeap")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_free_thread_heap(ptr: Ptr[Void]?) -> Void
+  ws = get_w64_state()
+  slot_heap_free(&ws.thread_heap_buf[0], thread_heap_size, &ws.thread_heap_slots[0], thread_heap_slots, ptr)
+end
+
+@[export("Wow64ApcRoutine")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_apc_routine(arg1: Usize, arg2: Usize, arg3: Usize, context: Ptr[wt.Wow64Context]?) -> Void
+  ws = get_w64_state()
+  ws.pending_apc_count += 1
+  if context != nil
+    ctx = bitcast[Ptr[wt.Wow64Context]](context)
+    ctx.eax = (arg1 & 0xFFFFFFFF).to_u32
+    ctx.ecx = (arg2 & 0xFFFFFFFF).to_u32
+    ctx.edx = (arg3 & 0xFFFFFFFF).to_u32
+    ws.guest_context = ctx.*
+  end
+end
+
+@[export("Wow64KiUserCallbackDispatcher")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_ki_user_callback_dispatcher(
+  api_number: U32,
+  _input_buffer: Ptr[Void]?,
+  _input_length: U32
+) -> I32
+  ws = get_w64_state()
+  ws.callback_count += 1
+  ws.guest_context.eax = api_number
+  abi.status_success
+end
+
+@[export("Wow64PassExceptionToGuest")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_pass_exception_to_guest(
+  exception_record: Ptr[ExceptionRecord64]?,
+  context: Ptr[wt.Wow64Context]?
+) -> I32
+  if exception_record == nil
+    return abi.status_invalid_parameter
+  end
+  rec = bitcast[Ptr[ExceptionRecord64]](exception_record)
+  ws = get_w64_state()
+  ws.last_exception = rec.*
+  if context != nil
+    ctx = bitcast[Ptr[wt.Wow64Context]](context)
+    ctx.eip = (rec.exception_address & 0xFFFFFFFF.to_u64).to_u32
+    ctx.eax = rec.exception_code
+    ws.guest_context = ctx.*
+  end
+  abi.status_success
+end
+
+@[export("Wow64RaiseException")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_raise_exception(interrupt_num: U32, exception_record: Ptr[ExceptionRecord64]?) -> I32
+  ws = get_w64_state()
+  if exception_record != nil
+    ws.last_exception = bitcast[Ptr[ExceptionRecord64]](exception_record).*
+  else
+    ws.last_exception = ExceptionRecord64.zero()
+    ws.last_exception.exception_code = interrupt_num
+    ws.last_exception.exception_address = ws.guest_context.eip.to_u64
+  end
+  abi.status_success
+end
+
+@[export("Wow64PrepareForException")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_prepare_for_exception(exception_record: Ptr[ExceptionRecord64]?) -> Void
+  ws = get_w64_state()
+  ws.exception_prepared = true
+  if exception_record != nil
+    ws.last_exception = bitcast[Ptr[ExceptionRecord64]](exception_record).*
+  end
+end
+
+@[export("Wow64ProcessPendingCrossProcessItems")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_process_pending_cross_process_items() -> Void
+  get_w64_state().pending_cross_process_items = 0
+end
+
+@[export("Wow64SuspendLocalThread")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_suspend_local_thread(thread_handle: Usize, previous_suspend_count: Ptr[U32]?) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  ws = get_w64_state()
+  prev = ws.suspend_count
+  if ws.suspend_count < 0xFFFFFFFF.to_u32
+    ws.suspend_count += 1
+  end
+  if previous_suspend_count != nil
+    bitcast[Ptr[U32]](previous_suspend_count).* = prev
+  end
+  abi.status_success
+end
+
+@[export("Wow64QueryBasicInformationThread")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_query_basic_information_thread(
+  thread_handle: Usize,
+  info: Ptr[ThreadBasicInformation]?
+) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  if info == nil
+    return abi.status_invalid_parameter
+  end
+  ws = get_w64_state()
+  out = bitcast[Ptr[ThreadBasicInformation]](info)
+  out.* = ThreadBasicInformation.new(
+    abi.status_success,
+    bitcast[Usize](ws),
+    ClientId.new(0x1000, thread_handle),
+    1,
+    8,
+    8
+  )
+  abi.status_success
+end
+
+@[export("Wow64GetThreadContext")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_get_thread_context(thread_handle: Usize, context: Ptr[wt.Wow64Context]?) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  if context == nil
+    return abi.status_invalid_parameter
+  end
+  dst = bitcast[Ptr[wt.Wow64Context]](context)
+  src = &get_w64_state().guest_context
+  wt.copy_wow64_context_masked(dst, src, dst.context_flags)
+  abi.status_success
+end
+
+@[export("Wow64SetThreadContext")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_set_thread_context(thread_handle: Usize, context: Ptr[wt.Wow64Context]?) -> I32
+  if thread_handle == 0
+    return status_invalid_handle
+  end
+  if context == nil
+    return abi.status_invalid_parameter
+  end
+  src = bitcast[Ptr[wt.Wow64Context]](context)
+  dst = &get_w64_state().guest_context
+  wt.copy_wow64_context_masked(dst, src, src.context_flags)
+  abi.status_success
+end
+
+@[export("Wow64GetWow64ImageOption")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_get_wow64_image_option(option_mask: U32) -> U32
+  (&g_image_options).atomic_load(abi.ord_acquire) & option_mask
+end
+
+@[export("Wow64CheckIfNXEnabled")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_check_if_nx_enabled() -> U8
+  if (&g_nx_enabled).atomic_load(abi.ord_acquire) != 0
+    return 1
+  end
+  0
+end
+
+@[export("Wow64IsControlFlowGuardEnforced")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_is_control_flow_guard_enforced() -> U8
+  if (&g_cfg_enforced).atomic_load(abi.ord_acquire) != 0
+    return 1
+  end
+  0
+end
+
+@[export("Wow64IsStackExtentsCheckEnforced")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_is_stack_extents_check_enforced() -> U8
+  if (&g_stack_extents_enforced).atomic_load(abi.ord_acquire) != 0
+    return 1
+  end
+  0
+end
+
+@[export("Wow64EmulateAtlThunk")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_emulate_atl_thunk(thunk_bytes: Ptr[U8]?, context: Ptr[wt.Wow64Context]?) -> U8
+  if thunk_bytes == nil or context == nil
+    return 0
+  end
+  code = bitcast[Ptr[U8]](thunk_bytes)
+  ctx = bitcast[Ptr[wt.Wow64Context]](context)
+  ws = get_w64_state()
+
+  # Pattern A: MOV DWORD PTR [ESP+4], imm32; JMP rel32
+  if code[0] == 0xC7 and code[1] == 0x44 and code[2] == 0x24 and code[3] == 0x04 and code[8] == 0xE9
+    imm = st.read_u32_le(st.ptr_add(code, 4))
+    rel = bitcast[I32](st.read_u32_le(st.ptr_add(code, 9)))
+    next_eip = ctx.eip + 13
+    ctx.eax = imm
+    ctx.eip = bitcast[U32](bitcast[I32](next_eip) + rel)
+    ws.atl_thunks_emulated += 1
+    return 1
+  end
+
+  # Pattern B: MOV ECX, imm32; JMP rel32
+  if code[0] == 0xB9 and code[5] == 0xE9
+    imm = st.read_u32_le(st.ptr_add(code, 1))
+    rel = bitcast[I32](st.read_u32_le(st.ptr_add(code, 6)))
+    next_eip = ctx.eip + 10
+    ctx.ecx = imm
+    ctx.eip = bitcast[U32](bitcast[I32](next_eip) + rel)
+    ws.atl_thunks_emulated += 1
+    return 1
+  end
+
+  0
+end
+
+@[export("Wow64LogPrint")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_log_print(_flags: U32, message: Ptr[U8]?) -> I32
+  _ = (&g_log_count).atomic_add(1.to_u32, abi.ord_monotonic)
+  if message != nil
+    msg = bitcast[Ptr[U8]](message)
+    mlen = utf16.len_a(message)
+    n = st.min_usize(mlen, 255)
+    st.mem_copy(&g_last_log_buf[0], msg, n)
+    g_last_log_buf[n] = 0
+    (&g_last_log_len).atomic_store(n.to_u32, abi.ord_release)
+  end
+  abi.status_success
+end
+
+@[export("Wow64NotifyUnsimulateComplete")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_notify_unsimulate_complete() -> Void
+  get_w64_state().unsimulate_completed += 1
+end
+
+@[export("Wow64ShallowThunkAllocObjectAttributes32To64_FNC")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_shallow_thunk_oa_32to64(src: Ptr[ObjectAttributes32]?) -> Ptr[ObjectAttributes64]?
+  if src == nil
+    return nil
+  end
+  oa32 = bitcast[Ptr[ObjectAttributes32]](src)
+  if oa32.length != 0 and oa32.length < sizeof[ObjectAttributes32]().to_u32
+    return nil
+  end
+  raw = wow64_allocate_temp(sizeof[ObjectAttributes64]())
+  if raw == nil
+    return nil
+  end
+  oa64 = bitcast[Ptr[ObjectAttributes64]](raw)
+  ws = get_w64_state()
+
+  root64 = oa32.root_directory.to_u64
+  if oa32.root_directory == 0xFFFFFFFF.to_u32
+    root64 = 0xFFFFFFFFFFFFFFFF.to_u64
+  end
+
+  name64 = oa32.object_name.to_u64
+  if oa32.object_name != 0
+    addr = oa32.object_name.to_usize
+    if ptr_in_temp_or_heap(ws, addr)
+      us32 = bitcast[Ptr[UnicodeString32]](addr)
+      us64_opt = thunk_unicode_string_32_to_64(us32)
+      if us64_opt != nil
+        name64 = bitcast[Usize](us64_opt).to_u64
+      end
+    end
+  end
+
+  qos64 = oa32.security_quality_of_service.to_u64
+  if oa32.security_quality_of_service != 0
+    qaddr = oa32.security_quality_of_service.to_usize
+    if ptr_in_temp_or_heap(ws, qaddr)
+      qsrc = bitcast[Ptr[SecurityQualityOfService]?](qaddr)
+      qdst = wow64_shallow_thunk_qos_32to64(qsrc)
+      if qdst != nil
+        qos64 = bitcast[Usize](qdst).to_u64
+      end
+    end
+  end
+
+  oa64.* = ObjectAttributes64.new(
+    sizeof[ObjectAttributes64]().to_u32,
+    0,
+    root64,
+    name64,
+    oa32.attributes,
+    0,
+    oa32.security_descriptor.to_u64,
+    qos64
+  )
+  bitcast[Ptr[ObjectAttributes64]?](oa64)
+end
+
+@[export("Wow64ShallowThunkAllocSecurityQualityOfService32To64_FNC")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_shallow_thunk_qos_32to64(src: Ptr[SecurityQualityOfService]?) -> Ptr[SecurityQualityOfService]?
+  if src == nil
+    return nil
+  end
+  qos = bitcast[Ptr[SecurityQualityOfService]](src)
+  if qos.length != 0 and qos.length < sizeof[SecurityQualityOfService]().to_u32
+    return nil
+  end
+  raw = wow64_allocate_temp(sizeof[SecurityQualityOfService]())
+  if raw == nil
+    return nil
+  end
+  dst = bitcast[Ptr[SecurityQualityOfService]](raw)
+  pad: StaticArray[U8, 2] = [0, 0]
+  dst.* = SecurityQualityOfService.new(
+    sizeof[SecurityQualityOfService]().to_u32,
+    qos.impersonation_level,
+    qos.context_tracking_mode,
+    qos.effective_only,
+    pad
+  )
+  bitcast[Ptr[SecurityQualityOfService]?](dst)
+end
+
+@[export("Wow64ShallowThunkSIZE_T32TO64")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_shallow_thunk_size_t_32to64(src: Ptr[U32]?) -> Ptr[U64]?
+  if src == nil
+    return nil
+  end
+  val32 = bitcast[Ptr[U32]](src)
+  raw = wow64_allocate_temp(sizeof[U64]())
+  if raw == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U64]](raw)
+  dst.* = val32.*.to_u64
+  bitcast[Ptr[U64]?](dst)
+end
+
+@[export("Wow64ShallowThunkSIZE_T64TO32")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_shallow_thunk_size_t_64to32(src: Ptr[U64]?) -> Ptr[U32]?
+  if src == nil
+    return nil
+  end
+  val64 = bitcast[Ptr[U64]](src).*
+  raw = wow64_allocate_temp(sizeof[U32]())
+  if raw == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U32]](raw)
+  if val64 > 0xFFFFFFFF.to_u64
+    dst.* = 0xFFFFFFFF.to_u32
+  else
+    dst.* = val64.to_u32
+  end
+  bitcast[Ptr[U32]?](dst)
+end
+
+@[export("Wow64DisableWow64FsRedirection")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_disable_wow64_fs_redirection(old_value: Ptr[Ptr[U8]?]?) -> U8
+  if old_value == nil
+    return 0
+  end
+  ws = get_w64_state()
+  prev_cookie: Usize = 0
+  if ws.fs_redirection_disabled
+    prev_cookie = 0x1000 + ws.fs_redirection_depth.to_usize
+  end
+  out = bitcast[Ptr[Ptr[U8]?]](old_value)
+  if prev_cookie != 0
+    out.* = bitcast[Ptr[U8]?](prev_cookie)
+  else
+    out.* = nil
+  end
+  ws.fs_redirection_disabled = true
+  ws.fs_redirection_depth += 1
+  1
+end
+
+@[export("Wow64RevertWow64FsRedirection")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_revert_wow64_fs_redirection(old_value: Ptr[U8]?) -> U8
+  ws = get_w64_state()
+  if old_value == nil
+    ws.fs_redirection_disabled = false
+    ws.fs_redirection_depth = 0
+  else
+    if ws.fs_redirection_depth > 0
+      ws.fs_redirection_depth -= 1
+    end
+    ws.fs_redirection_disabled = (ws.fs_redirection_depth > 0)
+  end
+  1
+end

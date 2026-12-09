@@ -1,0 +1,1011 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Buffered FILE* streams and low-level POSIX/MSVC FD table (in-memory virtual FS).
+
+import "common/pe_abi" as abi
+import "crt_impl" as ci
+import "crt/crt_compat" as crt
+import "crt/crt_core" as core
+import "crt/crt_time" as ctime
+
+const seek_set: I32 = 0
+const seek_cur: I32 = 1
+const seek_end: I32 = 2
+const crt_eof: I32 = -1
+
+const o_rdonly: I32 = 0x0000
+const o_wronly: I32 = 0x0001
+const o_rdwr: I32 = 0x0002
+const o_append: I32 = 0x0008
+const o_creat: I32 = 0x0100
+const o_trunc: I32 = 0x0200
+const o_excl: I32 = 0x0400
+const o_binary: I32 = 0x8000
+
+const s_ifreg: U16 = 0x8000
+const s_iread: U16 = 0x0100
+const s_iwrite: U16 = 0x0080
+
+const file_flag_read: I32 = 0x01
+const file_flag_write: I32 = 0x02
+const file_flag_eof: I32 = 0x10
+const file_flag_err: I32 = 0x20
+const file_flag_unget: I32 = 0x40
+const file_flag_inuse: I32 = 0x80
+const file_flag_append: I32 = 0x100
+
+const max_vfiles: Usize = 32
+const max_fds: Usize = 64
+const max_files: Usize = 48
+
+@[repr(C)]
+struct Stat64
+  st_dev: U32
+  st_ino: U16
+  st_mode: U16
+  st_nlink: I16
+  st_uid: I16
+  st_gid: I16
+  st_rdev: U32
+  st_size: I64
+  st_atime: I64
+  st_mtime: I64
+  st_ctime: I64
+end
+
+@[repr(C)]
+struct CrtFile
+  ptr: Ptr[U8]?
+  cnt: I32
+  base: Ptr[U8]?
+  flag: I32
+  file: I32
+  charbuf: I32
+  bufsiz: I32
+  tmpfname: Ptr[U8]?
+end
+
+struct VFile
+  in_use: Bool
+  is_tmp: Bool
+  name: StaticArray[U8, 260]
+  data: Ptr[U8]?
+  len: Usize
+  cap: Usize
+  refcount: U32
+  mtime: I64
+end
+
+struct FdEntry
+  in_use: Bool
+  is_std: Bool
+  vfile_idx: Usize
+  pos: I64
+  oflags: I32
+end
+
+struct ParsedMode
+  oflags: I32
+  fflags: I32
+  ok: Bool
+end
+
+g_io_lock: U32 = 0
+g_io_inited: Bool = false
+g_vfiles: StaticArray[VFile, 32] = StaticArray[VFile, 32].zero()
+g_fds: StaticArray[FdEntry, 64] = StaticArray[FdEntry, 64].zero()
+g_std_files: StaticArray[CrtFile, 3] = StaticArray[CrtFile, 3].zero()
+g_file_pool: StaticArray[CrtFile, 48] = StaticArray[CrtFile, 48].zero()
+g_stdout_ring: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+g_stdout_ring_pos: Usize = 0
+g_tmp_counter: U32 = 0
+
+@[nogc]
+def ensure_io_init_locked() -> Void
+  if g_io_inited
+    return
+  end
+  g_fds[0] = FdEntry { in_use: true, is_std: true, oflags: o_rdonly }
+  g_fds[1] = FdEntry { in_use: true, is_std: true, oflags: o_wronly }
+  g_fds[2] = FdEntry { in_use: true, is_std: true, oflags: o_wronly }
+  g_std_files[0] = CrtFile { flag: file_flag_read | file_flag_inuse, file: 0 }
+  g_std_files[1] = CrtFile { flag: file_flag_write | file_flag_inuse, file: 1 }
+  g_std_files[2] = CrtFile { flag: file_flag_write | file_flag_inuse, file: 2 }
+  g_io_inited = true
+end
+
+@[nogc]
+def iob_func_impl() -> Ptr[CrtFile]
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  abi.spin_unlock(&g_io_lock)
+  &g_std_files[0]
+end
+
+@[nogc]
+def acrt_iob_func_impl(idx: U32) -> Ptr[CrtFile]?
+  if idx >= 3
+    return nil
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  abi.spin_unlock(&g_io_lock)
+  bitcast[Ptr[CrtFile]?](&g_std_files[idx.to_usize])
+end
+
+@[nogc]
+def std_file_ptr(idx: Usize) -> Ptr[CrtFile]
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  abi.spin_unlock(&g_io_lock)
+  &g_std_files[idx]
+end
+
+@[nogc]
+def find_vfile_locked(name: Ptr[U8]) -> Isize
+  i: Usize = 0
+  while i < max_vfiles
+    if g_vfiles[i].in_use and !g_vfiles[i].is_tmp and ci.strcmp_impl(&g_vfiles[i].name[0], name) == 0
+      return i.to_isize
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def alloc_vfile_locked(name: Ptr[U8], is_tmp: Bool) -> Isize
+  i: Usize = 0
+  while i < max_vfiles
+    if !g_vfiles[i].in_use
+      g_vfiles[i] = VFile { in_use: true, is_tmp: is_tmp, mtime: ctime.time64_impl(nil) }
+      slen = ci.strlen_impl(name)
+      copy_n = slen
+      if copy_n > 259
+        copy_n = 259
+      end
+      k: Usize = 0
+      while k < copy_n
+        g_vfiles[i].name[k] = name[k]
+        k += 1
+      end
+      g_vfiles[i].name[copy_n] = 0
+      return i.to_isize
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def alloc_fd_locked() -> Isize
+  i: Usize = 3
+  while i < max_fds
+    if !g_fds[i].in_use
+      return i.to_isize
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def open_impl(path: Ptr[U8], oflags: I32, _pmode: I32) -> I32
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  vf_idx = find_vfile_locked(path)
+  if vf_idx >= 0 and (oflags & o_creat) != 0 and (oflags & o_excl) != 0
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_eexist)
+    return -1
+  end
+  if vf_idx < 0
+    if (oflags & o_creat) == 0
+      abi.spin_unlock(&g_io_lock)
+      crt.set_errno_val(crt.err_enoent)
+      return -1
+    end
+    vf_idx = alloc_vfile_locked(path, false)
+    if vf_idx < 0
+      abi.spin_unlock(&g_io_lock)
+      crt.set_errno_val(crt.err_enfile)
+      return -1
+    end
+  end
+  fd_i = alloc_fd_locked()
+  if fd_i < 0
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_emfile)
+    return -1
+  end
+  vi = vf_idx.to_usize
+  fd = fd_i.to_usize
+  if (oflags & o_trunc) != 0
+    g_vfiles[vi].len = 0
+    g_vfiles[vi].mtime = ctime.time64_impl(nil)
+  end
+  g_vfiles[vi].refcount += 1
+  pos0: I64 = 0
+  if (oflags & o_append) != 0
+    pos0 = g_vfiles[vi].len.to_i64
+  end
+  g_fds[fd] = FdEntry {
+    in_use: true,
+    is_std: false,
+    vfile_idx: vi,
+    pos: pos0,
+    oflags: oflags
+  }
+  abi.spin_unlock(&g_io_lock)
+  fd.to_i32
+end
+
+@[nogc]
+def close_impl(fd: I32) -> I32
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if g_fds[ufd].is_std
+    abi.spin_unlock(&g_io_lock)
+    return 0
+  end
+  vi = g_fds[ufd].vfile_idx
+  if g_vfiles[vi].refcount > 0
+    g_vfiles[vi].refcount -= 1
+  end
+  if g_vfiles[vi].is_tmp and g_vfiles[vi].refcount == 0
+    if g_vfiles[vi].data != nil
+      crt.free_impl(bitcast[Ptr[Void]?](g_vfiles[vi].data))
+    end
+    g_vfiles[vi] = VFile {}
+  end
+  g_fds[ufd] = FdEntry {}
+  abi.spin_unlock(&g_io_lock)
+  0
+end
+
+@[nogc]
+def read_impl(fd: I32, buf_opt: Ptr[Void]?, count: U32) -> I32
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if buf_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if g_fds[ufd].is_std
+    abi.spin_unlock(&g_io_lock)
+    return 0
+  end
+  vi = g_fds[ufd].vfile_idx
+  pos: Usize = 0
+  if g_fds[ufd].pos > 0
+    pos = g_fds[ufd].pos.to_usize
+  end
+  if pos >= g_vfiles[vi].len
+    abi.spin_unlock(&g_io_lock)
+    return 0
+  end
+  avail = g_vfiles[vi].len - pos
+  n = avail
+  if count.to_usize < n
+    n = count.to_usize
+  end
+  if n > 0 and g_vfiles[vi].data != nil
+    src = bitcast[Ptr[U8]](g_vfiles[vi].data)
+    _ = ci.memcpy_impl(dst, &src[pos], n)
+    g_fds[ufd].pos += n.to_i64
+  end
+  abi.spin_unlock(&g_io_lock)
+  n.to_i32
+end
+
+@[nogc]
+def write_impl(fd: I32, buf_opt: Ptr[Void]?, count: U32) -> I32
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if buf_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  src = bitcast[Ptr[U8]](buf_opt)
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if g_fds[ufd].is_std
+    k: Usize = 0
+    while k < count.to_usize
+      g_stdout_ring[g_stdout_ring_pos % 1024] = src[k]
+      g_stdout_ring_pos += 1
+      k += 1
+    end
+    abi.spin_unlock(&g_io_lock)
+    return bitcast[I32](count)
+  end
+  vi = g_fds[ufd].vfile_idx
+  if (g_fds[ufd].oflags & o_append) != 0
+    g_fds[ufd].pos = g_vfiles[vi].len.to_i64
+  end
+  pos: Usize = 0
+  if g_fds[ufd].pos > 0
+    pos = g_fds[ufd].pos.to_usize
+  end
+  need = pos + count.to_usize
+  if need > g_vfiles[vi].cap
+    new_cap = g_vfiles[vi].cap
+    if new_cap == 0
+      new_cap = 256
+    end
+    while new_cap < need
+      new_cap *= 2
+    end
+    new_opt = crt.realloc_impl(bitcast[Ptr[Void]?](g_vfiles[vi].data), new_cap)
+    if new_opt == nil
+      abi.spin_unlock(&g_io_lock)
+      crt.set_errno_val(crt.err_enospc)
+      return -1
+    end
+    np = bitcast[Ptr[U8]](new_opt)
+    if new_cap > g_vfiles[vi].cap
+      _ = ci.memset_impl(&np[g_vfiles[vi].cap], 0, new_cap - g_vfiles[vi].cap)
+    end
+    g_vfiles[vi].data = np
+    g_vfiles[vi].cap = new_cap
+  end
+  if count > 0 and g_vfiles[vi].data != nil
+    dst = bitcast[Ptr[U8]](g_vfiles[vi].data)
+    _ = ci.memcpy_impl(&dst[pos], src, count.to_usize)
+    g_fds[ufd].pos += count.to_i64
+    if need > g_vfiles[vi].len
+      g_vfiles[vi].len = need
+    end
+    g_vfiles[vi].mtime = ctime.time64_impl(nil)
+  end
+  abi.spin_unlock(&g_io_lock)
+  bitcast[I32](count)
+end
+
+@[nogc]
+def lseek64_impl(fd: I32, offset: I64, origin: I32) -> I64
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if g_fds[ufd].is_std
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_espipe)
+    return -1
+  end
+  vi = g_fds[ufd].vfile_idx
+  base_pos: I64 = 0
+  if origin == seek_set
+    base_pos = 0
+  elsif origin == seek_cur
+    base_pos = g_fds[ufd].pos
+  elsif origin == seek_end
+    base_pos = g_vfiles[vi].len.to_i64
+  else
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  next_pos = base_pos + offset
+  if next_pos < 0
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  g_fds[ufd].pos = next_pos
+  abi.spin_unlock(&g_io_lock)
+  next_pos
+end
+
+@[nogc]
+def lseek_impl(fd: I32, offset: I32, origin: I32) -> I32
+  r = lseek64_impl(fd, offset.to_i64, origin)
+  if r < 0
+    return -1
+  end
+  r.to_i32
+end
+
+@[nogc]
+def eof_fd_impl(fd: I32) -> I32
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  if g_fds[ufd].is_std
+    abi.spin_unlock(&g_io_lock)
+    return 1
+  end
+  vi = g_fds[ufd].vfile_idx
+  eof_v: I32 = 0
+  if g_fds[ufd].pos >= g_vfiles[vi].len.to_i64
+    eof_v = 1
+  end
+  abi.spin_unlock(&g_io_lock)
+  eof_v
+end
+
+@[nogc]
+def isatty_impl(fd: I32) -> I32
+  if fd >= 0 and fd <= 2
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def dup_impl(fd: I32) -> I32
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  new_fd_i = alloc_fd_locked()
+  if new_fd_i < 0
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_emfile)
+    return -1
+  end
+  new_fd = new_fd_i.to_usize
+  g_fds[new_fd] = g_fds[ufd]
+  if !g_fds[ufd].is_std
+    g_vfiles[g_fds[ufd].vfile_idx].refcount += 1
+  end
+  abi.spin_unlock(&g_io_lock)
+  new_fd.to_i32
+end
+
+@[nogc]
+def stat64_impl(path: Ptr[U8], st_opt: Ptr[Stat64]?) -> I32
+  if st_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  idx_i = find_vfile_locked(path)
+  if idx_i < 0
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_enoent)
+    return -1
+  end
+  idx = idx_i.to_usize
+  out = bitcast[Ptr[Stat64]](st_opt)
+  out.* = Stat64 {
+    st_ino: (idx + 1).to_u16,
+    st_mode: s_ifreg | s_iread | s_iwrite,
+    st_nlink: 1,
+    st_size: g_vfiles[idx].len.to_i64,
+    st_atime: g_vfiles[idx].mtime,
+    st_mtime: g_vfiles[idx].mtime,
+    st_ctime: g_vfiles[idx].mtime
+  }
+  abi.spin_unlock(&g_io_lock)
+  0
+end
+
+@[nogc]
+def fstat64_impl(fd: I32, st_opt: Ptr[Stat64]?) -> I32
+  if st_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  if fd < 0 or fd.to_usize >= max_fds
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  ufd = fd.to_usize
+  if !g_fds[ufd].in_use
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_ebadf)
+    return -1
+  end
+  out = bitcast[Ptr[Stat64]](st_opt)
+  if g_fds[ufd].is_std
+    out.* = Stat64 { st_mode: (0x2000).to_u16 | s_iread | s_iwrite, st_nlink: 1 }
+    abi.spin_unlock(&g_io_lock)
+    return 0
+  end
+  idx = g_fds[ufd].vfile_idx
+  out.* = Stat64 {
+    st_ino: (idx + 1).to_u16,
+    st_mode: s_ifreg | s_iread | s_iwrite,
+    st_nlink: 1,
+    st_size: g_vfiles[idx].len.to_i64,
+    st_atime: g_vfiles[idx].mtime,
+    st_mtime: g_vfiles[idx].mtime,
+    st_ctime: g_vfiles[idx].mtime
+  }
+  abi.spin_unlock(&g_io_lock)
+  0
+end
+
+@[nogc]
+def parse_mode_flags(mode: Ptr[U8]) -> ParsedMode
+  oflags: I32 = 0
+  fflags: I32 = file_flag_inuse
+  m0 = mode[0]
+  if m0 == 'r'
+    oflags = o_rdonly
+    fflags |= file_flag_read
+  elsif m0 == 'w'
+    oflags = o_wronly | o_creat | o_trunc
+    fflags |= file_flag_write
+  elsif m0 == 'a'
+    oflags = o_wronly | o_creat | o_append
+    fflags |= file_flag_write | file_flag_append
+  else
+    return ParsedMode { ok: false }
+  end
+  i: Usize = 1
+  while mode[i] != 0
+    if mode[i] == '+'
+      oflags = (oflags & (~(o_rdonly | o_wronly))) | o_rdwr
+      fflags |= file_flag_read | file_flag_write
+    elsif mode[i] == 'b'
+      oflags |= o_binary
+    end
+    i += 1
+  end
+  ParsedMode { oflags: oflags, fflags: fflags, ok: true }
+end
+
+@[nogc]
+def alloc_file_slot(fd: I32, fflags: I32) -> Ptr[CrtFile]?
+  abi.spin_lock(&g_io_lock)
+  i: Usize = 0
+  while i < max_files
+    if (g_file_pool[i].flag & file_flag_inuse) == 0
+      g_file_pool[i] = CrtFile { flag: fflags, file: fd }
+      res = &g_file_pool[i]
+      abi.spin_unlock(&g_io_lock)
+      return bitcast[Ptr[CrtFile]?](res)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_io_lock)
+  nil
+end
+
+@[nogc]
+def fopen_impl(path_opt: Ptr[U8]?, mode_opt: Ptr[U8]?) -> Ptr[CrtFile]?
+  if path_opt == nil or mode_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return nil
+  end
+  parsed = parse_mode_flags(bitcast[Ptr[U8]](mode_opt))
+  if !parsed.ok
+    crt.set_errno_val(crt.err_einval)
+    return nil
+  end
+  fd = open_impl(bitcast[Ptr[U8]](path_opt), parsed.oflags, 0x1B6)
+  if fd < 0
+    return nil
+  end
+  f = alloc_file_slot(fd, parsed.fflags)
+  if f == nil
+    _ = close_impl(fd)
+    crt.set_errno_val(crt.err_emfile)
+    return nil
+  end
+  f
+end
+
+@[nogc]
+def fopen_s_impl(out_opt: Ptr[Ptr[CrtFile]?]?, path_opt: Ptr[U8]?, mode_opt: Ptr[U8]?) -> I32
+  if out_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return crt.err_einval
+  end
+  p_out = bitcast[Ptr[Ptr[CrtFile]?]](out_opt)
+  p_out.* = nil
+  f = fopen_impl(path_opt, mode_opt)
+  if f == nil
+    e = crt.errno_ptr_impl().*
+    if e != 0
+      return e
+    end
+    return crt.err_enoent
+  end
+  p_out.* = f
+  0
+end
+
+@[nogc]
+def wfopen_impl(path_opt: Ptr[U16]?, mode_opt: Ptr[U16]?) -> Ptr[CrtFile]?
+  if path_opt == nil or mode_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return nil
+  end
+  np = StaticArray[U8, 260].zero()
+  nm = StaticArray[U8, 32].zero()
+  _ = core.wide_to_narrow_temp(bitcast[Ptr[U16]](path_opt), &np[0], 260)
+  _ = core.wide_to_narrow_temp(bitcast[Ptr[U16]](mode_opt), &nm[0], 32)
+  fopen_impl(&np[0], &nm[0])
+end
+
+@[nogc]
+def tmpfile_impl() -> Ptr[CrtFile]?
+  abi.spin_lock(&g_io_lock)
+  ensure_io_init_locked()
+  g_tmp_counter += 1
+  id = g_tmp_counter
+  name = StaticArray[U8, 32].zero()
+  _ = ci.strcpy_impl(&name[0], "__tmp_".cstr)
+  _ = core.ui64toa_impl(id.to_u64, &name[6], 10)
+  vf_idx = alloc_vfile_locked(&name[0], true)
+  if vf_idx < 0
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_enfile)
+    return nil
+  end
+  fd_i = alloc_fd_locked()
+  if fd_i < 0
+    g_vfiles[vf_idx.to_usize] = VFile {}
+    abi.spin_unlock(&g_io_lock)
+    crt.set_errno_val(crt.err_emfile)
+    return nil
+  end
+  vi = vf_idx.to_usize
+  fd = fd_i.to_usize
+  g_vfiles[vi].refcount = 1
+  g_fds[fd] = FdEntry {
+    in_use: true,
+    is_std: false,
+    vfile_idx: vi,
+    pos: 0,
+    oflags: o_rdwr | o_binary
+  }
+  abi.spin_unlock(&g_io_lock)
+  alloc_file_slot(fd.to_i32, file_flag_inuse | file_flag_read | file_flag_write)
+end
+
+@[nogc]
+def fclose_impl(stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return crt_eof
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  if (f.flag & file_flag_inuse) == 0
+    return crt_eof
+  end
+  fd = f.file
+  rc = close_impl(fd)
+  if fd >= 3
+    abi.spin_lock(&g_io_lock)
+    f.* = CrtFile {}
+    abi.spin_unlock(&g_io_lock)
+  end
+  if rc == 0
+    return 0
+  end
+  crt_eof
+end
+
+@[nogc]
+def fileno_impl(stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  bitcast[Ptr[CrtFile]](stream_opt).file
+end
+
+@[nogc]
+def feof_impl(stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil
+    return 0
+  end
+  if (bitcast[Ptr[CrtFile]](stream_opt).flag & file_flag_eof) != 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def ferror_impl(stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil
+    return 0
+  end
+  if (bitcast[Ptr[CrtFile]](stream_opt).flag & file_flag_err) != 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def clearerr_impl(stream_opt: Ptr[CrtFile]?) -> Void
+  if stream_opt == nil
+    return
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  f.flag &= (~(file_flag_eof | file_flag_err))
+end
+
+@[nogc]
+def fflush_impl(_stream_opt: Ptr[CrtFile]?) -> I32
+  0
+end
+
+@[nogc]
+def setvbuf_impl(stream_opt: Ptr[CrtFile]?, buf_opt: Ptr[U8]?, _mode: I32, size: Usize) -> I32
+  if stream_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  f.base = buf_opt
+  sz = size
+  if sz > 0x7FFFFFFF.to_usize
+    sz = 0x7FFFFFFF.to_usize
+  end
+  f.bufsiz = sz.to_i32
+  0
+end
+
+@[nogc]
+def fread_impl(ptr_opt: Ptr[Void]?, size: Usize, nmemb: Usize, stream_opt: Ptr[CrtFile]?) -> Usize
+  if stream_opt == nil or ptr_opt == nil or size == 0 or nmemb == 0
+    return 0
+  end
+  if nmemb > ((~0.to_usize) / size)
+    return 0
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  dst = bitcast[Ptr[U8]](ptr_opt)
+  total = size * nmemb
+  read_bytes: Usize = 0
+  if (f.flag & file_flag_unget) != 0
+    dst[0] = (bitcast[U32](f.charbuf) & 0xFF).to_u8
+    f.flag &= (~file_flag_unget)
+    read_bytes = 1
+  end
+  if read_bytes < total
+    rem = total - read_bytes
+    chunk = rem
+    if chunk > 0xFFFFFFFF.to_usize
+      chunk = 0xFFFFFFFF.to_usize
+    end
+    r = read_impl(f.file, bitcast[Ptr[Void]?](&dst[read_bytes]), chunk.to_u32)
+    if r < 0
+      f.flag |= file_flag_err
+    else
+      read_bytes += r.to_usize
+      if read_bytes < total
+        f.flag |= file_flag_eof
+      end
+    end
+  end
+  read_bytes / size
+end
+
+@[nogc]
+def fwrite_impl(ptr_opt: Ptr[Void]?, size: Usize, nmemb: Usize, stream_opt: Ptr[CrtFile]?) -> Usize
+  if stream_opt == nil or ptr_opt == nil or size == 0 or nmemb == 0
+    return 0
+  end
+  if nmemb > ((~0.to_usize) / size)
+    return 0
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  total = size * nmemb
+  chunk = total
+  if chunk > 0xFFFFFFFF.to_usize
+    chunk = 0xFFFFFFFF.to_usize
+  end
+  w = write_impl(f.file, ptr_opt, chunk.to_u32)
+  if w < 0
+    f.flag |= file_flag_err
+    return 0
+  end
+  w.to_usize / size
+end
+
+@[nogc]
+def fseeki64_impl(stream_opt: Ptr[CrtFile]?, offset: I64, origin: I32) -> I32
+  if stream_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  adj = offset
+  if origin == seek_cur and (f.flag & file_flag_unget) != 0
+    adj -= 1
+  end
+  f.flag &= (~(file_flag_eof | file_flag_unget))
+  if lseek64_impl(f.file, adj, origin) >= 0
+    return 0
+  end
+  -1
+end
+
+@[nogc]
+def fseek_impl(stream_opt: Ptr[CrtFile]?, offset: I32, origin: I32) -> I32
+  fseeki64_impl(stream_opt, offset.to_i64, origin)
+end
+
+@[nogc]
+def ftelli64_impl(stream_opt: Ptr[CrtFile]?) -> I64
+  if stream_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  pos = lseek64_impl(f.file, 0, seek_cur)
+  if pos < 0
+    return -1
+  end
+  if (f.flag & file_flag_unget) != 0 and pos > 0
+    return pos - 1
+  end
+  pos
+end
+
+@[nogc]
+def ftell_impl(stream_opt: Ptr[CrtFile]?) -> I32
+  r = ftelli64_impl(stream_opt)
+  if r < 0
+    return -1
+  end
+  r.to_i32
+end
+
+@[nogc]
+def rewind_impl(stream_opt: Ptr[CrtFile]?) -> Void
+  if stream_opt == nil
+    return
+  end
+  _ = fseeki64_impl(stream_opt, 0, seek_set)
+  clearerr_impl(stream_opt)
+end
+
+@[nogc]
+def fgetc_impl(stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil
+    return crt_eof
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  if (f.flag & file_flag_unget) != 0
+    f.flag &= (~file_flag_unget)
+    return f.charbuf & 0xFF
+  end
+  b: U8 = 0
+  if fread_impl(bitcast[Ptr[Void]?](&b), 1, 1, stream_opt) != 1
+    return crt_eof
+  end
+  b.to_i32
+end
+
+@[nogc]
+def fputc_impl(ch: I32, stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil
+    return crt_eof
+  end
+  b = (bitcast[U32](ch) & 0xFF).to_u8
+  if fwrite_impl(bitcast[Ptr[Void]?](&b), 1, 1, stream_opt) != 1
+    return crt_eof
+  end
+  b.to_i32
+end
+
+@[nogc]
+def ungetc_impl(ch: I32, stream_opt: Ptr[CrtFile]?) -> I32
+  if stream_opt == nil or ch == crt_eof
+    return crt_eof
+  end
+  f = bitcast[Ptr[CrtFile]](stream_opt)
+  f.charbuf = ch & 0xFF
+  f.flag |= file_flag_unget
+  f.flag &= (~file_flag_eof)
+  f.charbuf
+end
+
+@[nogc]
+def fgets_impl(buf_opt: Ptr[U8]?, n: I32, stream_opt: Ptr[CrtFile]?) -> Ptr[U8]?
+  if buf_opt == nil or n <= 0
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  limit = (n - 1).to_usize
+  i: Usize = 0
+  while i < limit
+    ch = fgetc_impl(stream_opt)
+    if ch == crt_eof
+      if i == 0
+        return nil
+      end
+      break
+    end
+    dst[i] = (bitcast[U32](ch) & 0xFF).to_u8
+    i += 1
+    if ch == 10
+      break
+    end
+  end
+  dst[i] = 0
+  buf_opt
+end
+
+@[nogc]
+def fputs_impl(s_opt: Ptr[U8]?, stream_opt: Ptr[CrtFile]?) -> I32
+  if s_opt == nil
+    return crt_eof
+  end
+  src = bitcast[Ptr[U8]](s_opt)
+  slen = ci.strlen_impl(src)
+  if slen == 0
+    return 0
+  end
+  if fwrite_impl(bitcast[Ptr[Void]?](src), 1, slen, stream_opt) == slen
+    return 0
+  end
+  crt_eof
+end
+
+@[nogc]
+def puts_impl(s_opt: Ptr[U8]?) -> I32
+  stdout_p = bitcast[Ptr[CrtFile]?](std_file_ptr(1))
+  if fputs_impl(s_opt, stdout_p) == crt_eof
+    return crt_eof
+  end
+  if fputc_impl(10, stdout_p) == crt_eof
+    return crt_eof
+  end
+  0
+end

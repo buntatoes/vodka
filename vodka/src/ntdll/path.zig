@@ -7,6 +7,7 @@
 // components case-insensitively on Linux filesystems, and decodes UTF-16LE Win32 paths.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const path_h = @import("path_core_h");
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -16,7 +17,16 @@ extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
 
-const Dirent = extern struct {
+const Dirent = if (builtin.os.tag == .freebsd) extern struct {
+    d_fileno: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_pad0: u8,
+    d_namlen: u16,
+    d_pad1: u16,
+    d_name: [256]u8,
+} else extern struct {
     d_ino: u64,
     d_off: i64,
     d_reclen: u16,

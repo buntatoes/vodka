@@ -12,9 +12,13 @@ const epoll_out: U32 = 0x004
 const epoll_err: U32 = 0x008
 const epoll_hup: U32 = 0x010
 
+@[cfg(not(os = "freebsd"))]
 const epoll_cloexec: I32 = 0x80000
+@[cfg(not(os = "freebsd"))]
 const epoll_ctl_add: I32 = 1
+@[cfg(not(os = "freebsd"))]
 const epoll_ctl_del: I32 = 2
+@[cfg(not(os = "freebsd"))]
 const epoll_ctl_mod: I32 = 3
 const eintr: I32 = 4
 
@@ -25,14 +29,60 @@ struct EpollEvent
   data: U64
 end
 
-static_assert(sizeof[EpollEvent]() == 12, "EpollEvent must be 12 bytes on Linux x86_64")
+static_assert(sizeof[EpollEvent]() == 12, "EpollEvent must be 12 bytes")
 static_assert(offsetof[EpollEvent, data]() == 4, "EpollEvent.data must be at offset 4")
 
+@[cfg(os = "freebsd")]
+const evfilt_read: I16 = -1
+@[cfg(os = "freebsd")]
+const evfilt_write: I16 = -2
+@[cfg(os = "freebsd")]
+const ev_add: U16 = 0x0001
+@[cfg(os = "freebsd")]
+const ev_delete: U16 = 0x0002
+@[cfg(os = "freebsd")]
+const ev_enable: U16 = 0x0004
+@[cfg(os = "freebsd")]
+const ev_eof: U16 = 0x8000
+@[cfg(os = "freebsd")]
+const ev_error: U16 = 0x4000
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct KEvent
+  ident: Usize
+  filter: I16
+  flags: U16
+  fflags: U32
+  data: I64
+  udata: Usize
+  ext: StaticArray[U64, 4]
+end
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct KeTimeout
+  tv_sec: I64
+  tv_nsec: I64
+end
+
+@[cfg(os = "freebsd")]
+extern "C" def c_kqueue() -> I32 = "kqueue"
+@[cfg(os = "freebsd")]
+extern "C" def c_kevent(kq: I32, changelist: Ptr[KEvent]?, nchanges: I32, eventlist: Ptr[KEvent]?, nevents: I32, timeout: Ptr[KeTimeout]?) -> I32 = "kevent"
+@[cfg(os = "freebsd")]
+extern "C" def c_errno_location() -> Ptr[I32] = "__error"
+
+@[cfg(not(os = "freebsd"))]
 extern "C" def c_epoll_create1(flags: I32) -> I32 = "epoll_create1"
+@[cfg(not(os = "freebsd"))]
 extern "C" def c_epoll_ctl(epfd: I32, op: I32, fd: I32, ev: Ptr[EpollEvent]?) -> I32 = "epoll_ctl"
+@[cfg(not(os = "freebsd"))]
 extern "C" def c_epoll_wait(epfd: I32, events: Ptr[EpollEvent], maxevents: I32, timeout_ms: I32) -> I32 = "epoll_wait"
-extern "C" def c_close(fd: I32) -> I32 = "close"
+@[cfg(not(os = "freebsd"))]
 extern "C" def c_errno_location() -> Ptr[I32] = "__errno_location"
+
+extern "C" def c_close(fd: I32) -> I32 = "close"
 
 @[repr(U8)]
 enum LoopError
@@ -71,6 +121,7 @@ class EventLoop
     @timers = Array[TimerEntry].new()
   end
 
+  @[cfg(not(os = "freebsd"))]
   def add_fd(fd: I32, events: U32, tag: U64) -> Result[Bool, LoopError]
     ev = EpollEvent.new(events, tag)
     if c_epoll_ctl(@epfd, epoll_ctl_add, fd, &ev) != 0
@@ -79,6 +130,25 @@ class EventLoop
     Result[Bool, LoopError].ok(true)
   end
 
+  @[cfg(os = "freebsd")]
+  def add_fd(fd: I32, events: U32, tag: U64) -> Result[Bool, LoopError]
+    ch = StaticArray[KEvent, 2].zero()
+    nchanges: I32 = 0
+    if (events & epoll_in) != 0
+      ch[nchanges.to_usize] = KEvent { ident: fd.to_usize, filter: evfilt_read, flags: ev_add | ev_enable, udata: tag.to_usize }
+      nchanges += 1
+    end
+    if (events & epoll_out) != 0
+      ch[nchanges.to_usize] = KEvent { ident: fd.to_usize, filter: evfilt_write, flags: ev_add | ev_enable, udata: tag.to_usize }
+      nchanges += 1
+    end
+    if nchanges > 0 and c_kevent(@epfd, &ch[0], nchanges, nil, 0, nil) < 0
+      return Result[Bool, LoopError].err(LoopError.epoll_add_failed)
+    end
+    Result[Bool, LoopError].ok(true)
+  end
+
+  @[cfg(not(os = "freebsd"))]
   def mod_fd(fd: I32, events: U32, tag: U64) -> Result[Bool, LoopError]
     ev = EpollEvent.new(events, tag)
     if c_epoll_ctl(@epfd, epoll_ctl_mod, fd, &ev) != 0
@@ -87,8 +157,28 @@ class EventLoop
     Result[Bool, LoopError].ok(true)
   end
 
+  @[cfg(os = "freebsd")]
+  def mod_fd(fd: I32, events: U32, tag: U64) -> Result[Bool, LoopError]
+    self.del_fd(fd)
+    match self.add_fd(fd, events, tag)
+    when .err(_)
+      Result[Bool, LoopError].err(LoopError.epoll_mod_failed)
+    when .ok(v)
+      Result[Bool, LoopError].ok(v)
+    end
+  end
+
+  @[cfg(not(os = "freebsd"))]
   def del_fd(fd: I32) -> Void
     _ = c_epoll_ctl(@epfd, epoll_ctl_del, fd, nil)
+  end
+
+  @[cfg(os = "freebsd")]
+  def del_fd(fd: I32) -> Void
+    k_in = KEvent { ident: fd.to_usize, filter: evfilt_read, flags: ev_delete }
+    k_out = KEvent { ident: fd.to_usize, filter: evfilt_write, flags: ev_delete }
+    _ = c_kevent(@epfd, &k_in, 1, nil, 0, nil)
+    _ = c_kevent(@epfd, &k_out, 1, nil, 0, nil)
   end
 
   def add_timer(deadline_ticks: I64, callback: Fn() -> Void) -> U64
@@ -158,6 +248,7 @@ class EventLoop
     ms.to_i32
   end
 
+  @[cfg(not(os = "freebsd"))]
   def poll_once(out_events: Slice[EpollEvent]) -> Result[Usize, LoopError]
     now = nt.monotonic_ticks()
     _ = self.fire_due_timers(now)
@@ -174,10 +265,67 @@ class EventLoop
     end
     Result[Usize, LoopError].ok(n.to_usize)
   end
+
+  @[cfg(os = "freebsd")]
+  def poll_once(out_events: Slice[EpollEvent]) -> Result[Usize, LoopError]
+    now = nt.monotonic_ticks()
+    _ = self.fire_due_timers(now)
+    if !@running
+      return Result[Usize, LoopError].ok(0)
+    end
+    timeout_ms = self.next_timeout_ms(nt.monotonic_ticks())
+    ts = KeTimeout {}
+    ts_ptr: Ptr[KeTimeout]? = nil
+    if timeout_ms >= 0
+      ts = KeTimeout { tv_sec: (timeout_ms / 1000).to_i64, tv_nsec: ((timeout_ms % 1000) * 1000000).to_i64 }
+      ts_ptr = &ts
+    end
+    kbuf = StaticArray[KEvent, 32].zero()
+    cap = out_events.len
+    if cap > 32
+      cap = 32
+    end
+    n = c_kevent(@epfd, nil, 0, &kbuf[0], cap.to_i32, ts_ptr)
+    if n < 0
+      if c_errno_location().* == eintr
+        return Result[Usize, LoopError].ok(0)
+      end
+      return Result[Usize, LoopError].err(LoopError.epoll_wait_failed)
+    end
+    i: Usize = 0
+    while i < n.to_usize
+      kev = kbuf[i]
+      ev_bits: U32 = 0
+      if kev.filter == evfilt_read
+        ev_bits |= epoll_in
+      elsif kev.filter == evfilt_write
+        ev_bits |= epoll_out
+      end
+      if (kev.flags & ev_eof) != 0
+        ev_bits |= epoll_hup
+      end
+      if (kev.flags & ev_error) != 0
+        ev_bits |= epoll_err
+      end
+      out_events[i] = EpollEvent.new(ev_bits, kev.udata.to_u64)
+      i += 1
+    end
+    Result[Usize, LoopError].ok(n.to_usize)
+  end
 end
 
+@[cfg(not(os = "freebsd"))]
 def create_event_loop() -> Result[EventLoop, LoopError]
   fd = c_epoll_create1(epoll_cloexec)
+  if fd < 0
+    return Result[EventLoop, LoopError].err(LoopError.epoll_create_failed)
+  end
+  Result[EventLoop, LoopError].ok(EventLoop.new(fd))
+end
+
+@[cfg(os = "freebsd")]
+def create_event_loop() -> Result[EventLoop, LoopError]
+  fd = c_kqueue()
   if fd < 0
     return Result[EventLoop, LoopError].err(LoopError.epoll_create_failed)
   end

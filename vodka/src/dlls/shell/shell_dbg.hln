@@ -1,0 +1,1061 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# DbgHelp, ImageHlp, DbgEng, DiaSymReader, FaultRep & WER engine:
+# PE headers/RVA/checksums, symbol sessions, MSVC undecorator, MiniDump, and WER.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "shell/shell_abi" as sa
+
+g_dbg_lock: U32 = 0
+
+@[repr(C)]
+struct ImageSectionHeader
+  name: StaticArray[U8, 8]
+  virtual_size: U32
+  virtual_address: U32
+  size_of_raw_data: U32
+  pointer_to_raw_data: U32
+  pointer_to_relocations: U32
+  pointer_to_linenumbers: U32
+  number_of_relocations: U16
+  number_of_linenumbers: U16
+  characteristics: U32
+end
+
+@[repr(C)]
+struct ImageFileHeader
+  machine: U16
+  number_of_sections: U16
+  time_date_stamp: U32
+  pointer_to_symbol_table: U32
+  number_of_symbols: U32
+  size_of_optional_header: U16
+  characteristics: U16
+end
+
+@[repr(C)]
+struct ImageDataDirectory
+  virtual_address: U32
+  size: U32
+end
+
+@[nogc]
+def image_nt_header(base: Ptr[Void]?) -> Ptr[Void]?
+  if base == nil
+    return nil
+  end
+  bytes = bitcast[Ptr[U8]](base)
+  if bytes[0] != 'M' or bytes[1] != 'Z'
+    return nil
+  end
+  e_lfanew = sa.read_i32_le(&bytes[0x3C])
+  if e_lfanew < 0 or e_lfanew > 0x10000000
+    return nil
+  end
+  off = e_lfanew.to_usize
+  if bytes[off] != 'P' or bytes[off + 1] != 'E' or bytes[off + 2] != 0 or bytes[off + 3] != 0
+    return nil
+  end
+  bitcast[Ptr[Void]?](&bytes[off])
+end
+
+@[nogc]
+def image_rva_to_section(nt_headers: Ptr[Void]?, _base: Ptr[Void]?, rva: U32) -> Ptr[ImageSectionHeader]?
+  if nt_headers == nil
+    return nil
+  end
+  nt = bitcast[Ptr[U8]](nt_headers)
+  if nt[0] != 'P' or nt[1] != 'E' or nt[2] != 0 or nt[3] != 0
+    return nil
+  end
+  num_sec = sa.read_u16_le(&nt[6]).to_usize
+  opt_size = sa.read_u16_le(&nt[20]).to_usize
+  sec_base = &nt[4 + 20 + opt_size]
+  i: Usize = 0
+  while i < num_sec
+    s_ptr = bitcast[Ptr[ImageSectionHeader]](&sec_base[i * 40])
+    span = s_ptr.virtual_size
+    if s_ptr.size_of_raw_data > span
+      span = s_ptr.size_of_raw_data
+    end
+    if rva >= s_ptr.virtual_address and rva < s_ptr.virtual_address + span
+      return bitcast[Ptr[ImageSectionHeader]?](s_ptr)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def image_rva_to_va(nt_headers: Ptr[Void]?, base: Ptr[Void]?, rva: U32, last_rva_section: Ptr[Ptr[ImageSectionHeader]?]?) -> Ptr[Void]?
+  if base == nil
+    return nil
+  end
+  sec: Ptr[ImageSectionHeader]? = nil
+  if last_rva_section != nil
+    prev_p = bitcast[Ptr[Ptr[ImageSectionHeader]?]](last_rva_section).*
+    if prev_p != nil
+      prev = bitcast[Ptr[ImageSectionHeader]](prev_p)
+      span = prev.virtual_size
+      if prev.size_of_raw_data > span
+        span = prev.size_of_raw_data
+      end
+      if rva >= prev.virtual_address and rva < prev.virtual_address + span
+        sec = prev_p
+      end
+    end
+  end
+  if sec == nil
+    sec = image_rva_to_section(nt_headers, base, rva)
+    if last_rva_section != nil
+      bitcast[Ptr[Ptr[ImageSectionHeader]?]](last_rva_section).* = sec
+    end
+  end
+  if sec == nil
+    return nil
+  end
+  s = bitcast[Ptr[ImageSectionHeader]](sec)
+  file_off = s.pointer_to_raw_data.to_usize + (rva - s.virtual_address).to_usize
+  bytes = bitcast[Ptr[U8]](base)
+  bitcast[Ptr[Void]?](&bytes[file_off])
+end
+
+@[nogc]
+def image_directory_entry_to_data_ex(base: Ptr[Void]?, mapped_as_image: U8, dir_entry: U16, size_out: Ptr[U32]?, found_header: Ptr[Ptr[ImageSectionHeader]?]?) -> Ptr[Void]?
+  if size_out != nil
+    bitcast[Ptr[U32]](size_out).* = 0
+  end
+  if found_header != nil
+    bitcast[Ptr[Ptr[ImageSectionHeader]?]](found_header).* = nil
+  end
+  nt_ptr = image_nt_header(base)
+  if nt_ptr == nil or base == nil
+    return nil
+  end
+  nt = bitcast[Ptr[U8]](nt_ptr)
+  opt = &nt[24]
+  magic = sa.read_u16_le(&opt[0])
+  dir_offset: Usize = 0
+  if magic == 0x20B
+    dir_offset = 112
+  elsif magic == 0x10B
+    dir_offset = 96
+  else
+    return nil
+  end
+  num_rva = sa.read_u32_le(&opt[dir_offset - 4])
+  if dir_entry.to_u32 >= num_rva or dir_entry >= 16
+    return nil
+  end
+  entry_off = dir_offset + dir_entry.to_usize * 8
+  rva = sa.read_u32_le(&opt[entry_off])
+  dir_sz = sa.read_u32_le(&opt[entry_off + 4])
+  if rva == 0
+    return nil
+  end
+  if size_out != nil
+    bitcast[Ptr[U32]](size_out).* = dir_sz
+  end
+  if mapped_as_image != 0
+    if found_header != nil
+      bitcast[Ptr[Ptr[ImageSectionHeader]?]](found_header).* = image_rva_to_section(nt_ptr, base, rva)
+    end
+    bytes = bitcast[Ptr[U8]](base)
+    return bitcast[Ptr[Void]?](&bytes[rva.to_usize])
+  end
+  image_rva_to_va(nt_ptr, base, rva, found_header)
+end
+
+@[nogc]
+def check_sum_mapped_file(base_address: Ptr[Void]?, file_length: U32, header_sum: Ptr[U32]?, check_sum: Ptr[U32]?) -> Ptr[Void]?
+  if base_address == nil
+    return nil
+  end
+  bytes = bitcast[Ptr[U8]](base_address)
+  nt_ptr = image_nt_header(base_address)
+  has_csum_off = false
+  checksum_off: Usize = 0
+  if nt_ptr != nil
+    off = bitcast[Usize](nt_ptr) - bitcast[Usize](base_address) + 24 + 64
+    if off + 4 <= file_length.to_usize
+      has_csum_off = true
+      checksum_off = off
+      if header_sum != nil
+        bitcast[Ptr[U32]](header_sum).* = sa.read_u32_le(&bytes[off])
+      end
+    end
+  elsif header_sum != nil
+    bitcast[Ptr[U32]](header_sum).* = 0
+  end
+
+  sum: U32 = 0
+  i: Usize = 0
+  flen = file_length.to_usize
+  while i + 1 < flen
+    skip = false
+    if has_csum_off and (i == checksum_off or i == checksum_off + 2)
+      skip = true
+    end
+    word: U32 = 0
+    if !skip
+      word = sa.read_u16_le(&bytes[i]).to_u32
+    end
+    sum += word
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    i += 2
+  end
+  if (flen & 1) != 0
+    sum += bytes[flen - 1].to_u32
+    sum = (sum & 0xFFFF) + (sum >> 16)
+  end
+  sum = (sum & 0xFFFF) + (sum >> 16)
+  if check_sum != nil
+    bitcast[Ptr[U32]](check_sum).* = sum + file_length
+  end
+  nt_ptr
+end
+
+# Symbol / Module Session Engine
+const max_sym_sessions: Usize = 8
+const max_sym_modules: Usize = 32
+const max_sym_entries: Usize = 64
+
+@[repr(C)]
+struct SymModule
+  used: Bool
+  base: U64
+  size: U32
+  name: StaticArray[U8, 64]
+  name_len: Usize
+  image_path: StaticArray[U8, 260]
+  image_path_len: Usize
+end
+
+@[repr(C)]
+struct SymEntry
+  used: Bool
+  addr: U64
+  size: U32
+  name: StaticArray[U8, 128]
+  name_len: Usize
+end
+
+@[repr(C)]
+struct SymSession
+  used: Bool
+  h_proc: Usize
+  search_path: StaticArray[U8, 260]
+  search_path_len: Usize
+  modules: StaticArray[SymModule, 32]
+  symbols: StaticArray[SymEntry, 64]
+end
+
+g_sym_sessions: StaticArray[SymSession, 8] = StaticArray[SymSession, 8].zero()
+g_sym_options: U32 = 0x00000006
+
+@[repr(C)]
+struct SymbolInfo
+  size_of_struct: U32
+  type_index: U32
+  reserved0: U64
+  reserved1: U64
+  index: U32
+  size: U32
+  mod_base: U64
+  flags: U32
+  value: U64
+  address: U64
+  register: U32
+  scope: U32
+  tag: U32
+  name_len: U32
+  max_name_len: U32
+  name: StaticArray[U8, 1]
+end
+
+@[repr(C)]
+struct SymbolInfoW
+  size_of_struct: U32
+  type_index: U32
+  reserved0: U64
+  reserved1: U64
+  index: U32
+  size: U32
+  mod_base: U64
+  flags: U32
+  value: U64
+  address: U64
+  register: U32
+  scope: U32
+  tag: U32
+  name_len: U32
+  max_name_len: U32
+  name: StaticArray[U16, 1]
+end
+
+@[repr(C)]
+struct ImagehlpModule64Head
+  size_of_struct: U32
+  base_of_image: U64
+  image_size: U32
+  time_date_stamp: U32
+  check_sum: U32
+  num_syms: U32
+  sym_type: U32
+  module_name: StaticArray[U8, 32]
+  image_name: StaticArray[U8, 256]
+  loaded_image_name: StaticArray[U8, 256]
+end
+
+@[repr(C)]
+struct ImagehlpLine64
+  size_of_struct: U32
+  key: Ptr[Void]?
+  line_number: U32
+  file_name: Ptr[U8]?
+  address: U64
+end
+
+@[nogc]
+def sym_set_options(opts: U32) -> U32
+  abi.spin_lock(&g_dbg_lock)
+  g_sym_options = opts
+  res = g_sym_options
+  abi.spin_unlock(&g_dbg_lock)
+  res
+end
+
+@[nogc]
+def sym_get_options() -> U32
+  abi.spin_lock(&g_dbg_lock)
+  res = g_sym_options
+  abi.spin_unlock(&g_dbg_lock)
+  res
+end
+
+@[nogc]
+def find_sym_session(h_proc: Usize) -> Ptr[SymSession]?
+  i: Usize = 0
+  while i < max_sym_sessions
+    if g_sym_sessions[i].used and g_sym_sessions[i].h_proc == h_proc
+      return bitcast[Ptr[SymSession]?](&g_sym_sessions[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def sym_initialize_bytes(h_proc: Usize, search_path: Ptr[U8], sp_len: Usize) -> I32
+  abi.spin_lock(&g_dbg_lock)
+  existing = find_sym_session(h_proc)
+  if existing != nil
+    s = bitcast[Ptr[SymSession]](existing)
+    s.search_path_len = sa.copy_bytes_a(&s.search_path[0], 260, search_path, sp_len)
+    abi.spin_unlock(&g_dbg_lock)
+    return 1
+  end
+  i: Usize = 0
+  while i < max_sym_sessions
+    if !g_sym_sessions[i].used
+      s = &g_sym_sessions[i]
+      s.* = SymSession.zero()
+      s.used = true
+      s.h_proc = h_proc
+      if sp_len > 0
+        s.search_path_len = sa.copy_bytes_a(&s.search_path[0], 260, search_path, sp_len)
+      else
+        s.search_path_len = sa.copy_str_a(&s.search_path[0], 260, "C:\\Windows\\System32")
+      end
+      abi.spin_unlock(&g_dbg_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_cleanup(h_proc: Usize) -> I32
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  bitcast[Ptr[SymSession]](sp).used = false
+  abi.spin_unlock(&g_dbg_lock)
+  1
+end
+
+@[nogc]
+def sym_set_search_path_bytes(h_proc: Usize, path: Ptr[U8], plen: Usize) -> I32
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  s.search_path_len = sa.copy_bytes_a(&s.search_path[0], 260, path, plen)
+  abi.spin_unlock(&g_dbg_lock)
+  1
+end
+
+@[nogc]
+def sym_get_search_path_bytes(h_proc: Usize, out: Ptr[U8], out_cap: Usize) -> I32
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  _ = sa.copy_bytes_a(out, out_cap, &s.search_path[0], s.search_path_len)
+  abi.spin_unlock(&g_dbg_lock)
+  1
+end
+
+@[nogc]
+def sym_load_module_bytes(h_proc: Usize, image_name: Ptr[U8], ilen: Usize, mod_name: Ptr[U8], mlen: Usize, base_addr: U64, size: U32) -> U64
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  base = base_addr
+  if base == 0
+    base = 0x10000000
+  end
+  sz = size
+  if sz == 0
+    sz = 0x10000
+  end
+  i: Usize = 0
+  while i < max_sym_modules
+    if s.modules[i].used and s.modules[i].base == base
+      abi.spin_unlock(&g_dbg_lock)
+      return base
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_sym_modules
+    if !s.modules[i].used
+      m = &s.modules[i]
+      m.used = true
+      m.base = base
+      m.size = sz
+      if mlen > 0
+        m.name_len = sa.copy_bytes_a(&m.name[0], 64, mod_name, mlen)
+      else
+        m.name_len = sa.copy_bytes_a(&m.name[0], 64, image_name, ilen)
+      end
+      m.image_path_len = sa.copy_bytes_a(&m.image_path[0], 260, image_name, ilen)
+      abi.spin_unlock(&g_dbg_lock)
+      return base
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_unload_module64(h_proc: Usize, base_addr: U64) -> I32
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  i: Usize = 0
+  while i < max_sym_modules
+    if s.modules[i].used and s.modules[i].base == base_addr
+      s.modules[i].used = false
+      abi.spin_unlock(&g_dbg_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_get_module_base64(h_proc: Usize, addr: U64) -> U64
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  i: Usize = 0
+  while i < max_sym_modules
+    m = &s.modules[i]
+    if m.used and addr >= m.base and addr < m.base + m.size.to_u64
+      b = m.base
+      abi.spin_unlock(&g_dbg_lock)
+      return b
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_get_module_info64(h_proc: Usize, addr: U64, info: Ptr[ImagehlpModule64Head]?) -> I32
+  if info == nil
+    return 0
+  end
+  out = bitcast[Ptr[ImagehlpModule64Head]](info)
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  i: Usize = 0
+  while i < max_sym_modules
+    m = &s.modules[i]
+    if m.used and addr >= m.base and addr < m.base + m.size.to_u64
+      out.base_of_image = m.base
+      out.image_size = m.size
+      out.sym_type = 3
+      _ = sa.copy_bytes_a(&out.module_name[0], 32, &m.name[0], m.name_len)
+      _ = sa.copy_bytes_a(&out.image_name[0], 256, &m.image_path[0], m.image_path_len)
+      _ = sa.copy_bytes_a(&out.loaded_image_name[0], 256, &m.image_path[0], m.image_path_len)
+      abi.spin_unlock(&g_dbg_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_add_symbol_bytes(h_proc: Usize, name: Ptr[U8], nlen: Usize, addr: U64, size: U32) -> I32
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  i: Usize = 0
+  while i < max_sym_entries
+    if !s.symbols[i].used
+      sym = &s.symbols[i]
+      sym.used = true
+      sym.addr = addr
+      if size != 0
+        sym.size = size
+      else
+        sym.size = 16
+      end
+      sym.name_len = sa.copy_bytes_a(&sym.name[0], 128, name, nlen)
+      abi.spin_unlock(&g_dbg_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_from_addr_a(h_proc: Usize, addr: U64, displacement: Ptr[U64]?, sym_info: Ptr[SymbolInfo]?) -> I32
+  if sym_info == nil
+    return 0
+  end
+  out = bitcast[Ptr[SymbolInfo]](sym_info)
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  best_idx: Isize = -1
+  i: Usize = 0
+  while i < max_sym_entries
+    sym = &s.symbols[i]
+    span: U64 = 0x1000
+    if sym.size.to_u64 > span
+      span = sym.size.to_u64
+    end
+    if sym.used and sym.addr <= addr and (addr - sym.addr) < span
+      if best_idx < 0 or sym.addr > s.symbols[best_idx.to_usize].addr
+        best_idx = i.to_isize
+      end
+    end
+    i += 1
+  end
+  max_name: Usize = 1
+  if out.max_name_len > 0
+    max_name = out.max_name_len.to_usize
+  end
+  name_dst = &out.name[0]
+  if best_idx >= 0
+    b = &s.symbols[best_idx.to_usize]
+    out.address = b.addr
+    out.size = b.size
+    out.mod_base = 0
+    mi: Usize = 0
+    while mi < max_sym_modules
+      m = &s.modules[mi]
+      if m.used and addr >= m.base and addr < m.base + m.size.to_u64
+        out.mod_base = m.base
+        break
+      end
+      mi += 1
+    end
+    written = sa.copy_bytes_a(name_dst, max_name, &b.name[0], b.name_len)
+    out.name_len = written.to_u32
+    if displacement != nil
+      bitcast[Ptr[U64]](displacement).* = addr - b.addr
+    end
+    abi.spin_unlock(&g_dbg_lock)
+    return 1
+  end
+  mi: Usize = 0
+  while mi < max_sym_modules
+    m = &s.modules[mi]
+    if m.used and addr >= m.base and addr < m.base + m.size.to_u64
+      out.address = m.base
+      out.mod_base = m.base
+      out.size = m.size
+      written = sa.copy_bytes_a(name_dst, max_name, &m.name[0], m.name_len)
+      out.name_len = written.to_u32
+      if displacement != nil
+        bitcast[Ptr[U64]](displacement).* = addr - m.base
+      end
+      abi.spin_unlock(&g_dbg_lock)
+      return 1
+    end
+    mi += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+@[nogc]
+def sym_from_name_bytes(h_proc: Usize, name: Ptr[U8], nlen: Usize, sym_info: Ptr[SymbolInfo]?) -> I32
+  if sym_info == nil
+    return 0
+  end
+  out = bitcast[Ptr[SymbolInfo]](sym_info)
+  abi.spin_lock(&g_dbg_lock)
+  sp = find_sym_session(h_proc)
+  if sp == nil
+    abi.spin_unlock(&g_dbg_lock)
+    return 0
+  end
+  s = bitcast[Ptr[SymSession]](sp)
+  i: Usize = 0
+  while i < max_sym_entries
+    sym = &s.symbols[i]
+    if sym.used and sa.eql_bytes_ignore_case_a(&sym.name[0], sym.name_len, name, nlen)
+      out.address = sym.addr
+      out.size = sym.size
+      max_name: Usize = 1
+      if out.max_name_len > 0
+        max_name = out.max_name_len.to_usize
+      end
+      out.name_len = sa.copy_bytes_a(&out.name[0], max_name, &sym.name[0], sym.name_len).to_u32
+      abi.spin_unlock(&g_dbg_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  0
+end
+
+# MSVC C++ Symbol Undecorator
+@[nogc]
+def decode_msvc_type(s: Ptr[U8], slen: Usize, pos: Ptr[Usize]) -> String
+  if pos.* >= slen
+    return "void"
+  end
+  c = s[pos.*]
+  pos.* += 1
+  if c == 'X'
+    return "void"
+  elsif c == 'C'
+    return "signed char"
+  elsif c == 'D'
+    return "char"
+  elsif c == 'E'
+    return "unsigned char"
+  elsif c == 'F'
+    return "short"
+  elsif c == 'G'
+    return "unsigned short"
+  elsif c == 'H'
+    return "int"
+  elsif c == 'I'
+    return "unsigned int"
+  elsif c == 'J'
+    return "long"
+  elsif c == 'K'
+    return "unsigned long"
+  elsif c == 'M'
+    return "float"
+  elsif c == 'N'
+    return "double"
+  elsif c == 'O'
+    return "long double"
+  elsif c == '_'
+    if pos.* < slen
+      c2 = s[pos.*]
+      pos.* += 1
+      if c2 == 'N'
+        return "bool"
+      elsif c2 == 'J'
+        return "__int64"
+      elsif c2 == 'K'
+        return "unsigned __int64"
+      elsif c2 == 'W'
+        return "wchar_t"
+      end
+    end
+    return "int"
+  elsif c == 'P' or c == 'Q' or c == 'A'
+    if pos.* < slen and (s[pos.*] == 'E' or s[pos.*] == 'A' or s[pos.*] == 'B')
+      pos.* += 1
+    end
+    if pos.* < slen and (s[pos.*] == 'A' or s[pos.*] == 'B')
+      pos.* += 1
+    end
+    _ = decode_msvc_type(s, slen, pos)
+    if c == 'A'
+      return "void &"
+    end
+    return "void *"
+  end
+  "int"
+end
+
+@[repr(C)]
+struct UndecPart
+  start: Usize
+  len: Usize
+end
+
+@[nogc]
+def un_decorate_symbol_name_bytes(name: Ptr[U8], nlen: Usize, out: Ptr[U8], out_cap: Usize, flags: U32) -> U32
+  if out_cap == 0
+    return 0
+  end
+  if nlen < 2 or name[0] != '?'
+    return sa.copy_bytes_a(out, out_cap, name, nlen).to_u32
+  end
+  pos: Usize = 1
+  is_ctor = false
+  is_dtor = false
+  parts: StaticArray[UndecPart, 16] = StaticArray[UndecPart, 16].zero()
+  part_count: Usize = 0
+
+  if pos + 2 <= nlen and name[pos] == '?'
+    if name[pos + 1] == '0'
+      is_ctor = true
+      pos += 2
+    elsif name[pos + 1] == '1'
+      is_dtor = true
+      pos += 2
+    end
+  end
+
+  while pos < nlen and part_count < 16
+    if name[pos] == '@'
+      pos += 1
+      break
+    end
+    start = pos
+    while pos < nlen and name[pos] != '@'
+      pos += 1
+    end
+    parts[part_count] = UndecPart { start: start, len: pos - start }
+    part_count += 1
+    if pos < nlen and name[pos] == '@'
+      pos += 1
+    end
+  end
+
+  qual_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  qlen: Usize = 0
+  pi = part_count
+  while pi > 0
+    pi -= 1
+    if qlen > 0 and qlen + 2 < 256
+      qual_buf[qlen] = ':'
+      qual_buf[qlen + 1] = ':'
+      qlen += 2
+    end
+    seg = parts[pi]
+    c = seg.len
+    if c > 256 - qlen
+      c = 256 - qlen
+    end
+    if c > 0
+      sa.copy_raw_bytes(&qual_buf[qlen], &name[seg.start], c)
+      qlen += c
+    end
+  end
+
+  if (is_ctor or is_dtor) and part_count > 0
+    cls = parts[0]
+    if qlen + 3 + cls.len < 256
+      qual_buf[qlen] = ':'
+      qual_buf[qlen + 1] = ':'
+      qlen += 2
+      if is_dtor
+        qual_buf[qlen] = '~'
+        qlen += 1
+      end
+      sa.copy_raw_bytes(&qual_buf[qlen], &name[cls.start], cls.len)
+      qlen += cls.len
+    end
+  end
+
+  if (flags & 0x1000) != 0 or pos >= nlen
+    return sa.copy_bytes_a(out, out_cap, &qual_buf[0], qlen).to_u32
+  end
+
+  access = ""
+  cc = "__cdecl"
+  if pos < nlen
+    ac = name[pos]
+    if ac == 'Q'
+      access = "public: "
+      pos += 1
+    elsif ac == 'I'
+      access = "protected: "
+      pos += 1
+    elsif ac == 'A'
+      access = "private: "
+      pos += 1
+    elsif ac == 'Y'
+      pos += 1
+    end
+  end
+  if pos < nlen and name[pos] == 'E'
+    pos += 1
+  end
+  if access.len > 0 and pos < nlen and (name[pos] == 'A' or name[pos] == 'B')
+    pos += 1
+  end
+  if pos < nlen
+    cch = name[pos]
+    if cch == 'A'
+      cc = "__cdecl"
+      pos += 1
+    elsif cch == 'G'
+      cc = "__stdcall"
+      pos += 1
+    elsif cch == 'I'
+      cc = "__fastcall"
+      pos += 1
+    elsif cch == 'E'
+      cc = "__thiscall"
+      pos += 1
+    end
+  end
+
+  ret_type = ""
+  if !is_ctor and !is_dtor
+    ret_type = decode_msvc_type(name, nlen, &pos)
+  end
+
+  args_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  alen: Usize = 0
+  if pos < nlen and name[pos] == 'X'
+    sa.copy_raw_bytes(&args_buf[0], "void".cstr, 4)
+    alen = 4
+  else
+    while pos < nlen and name[pos] != '@' and name[pos] != 'Z'
+      t = decode_msvc_type(name, nlen, &pos)
+      if alen > 0
+        sa.append_str_buf(&args_buf[0], 256, &alen, ", ")
+      end
+      sa.append_str_buf(&args_buf[0], 256, &alen, t)
+    end
+  end
+
+  final_buf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  fpos: Usize = 0
+  sa.append_str_buf(&final_buf[0], 512, &fpos, access)
+  if ret_type.len > 0
+    sa.append_str_buf(&final_buf[0], 512, &fpos, ret_type)
+    sa.append_char_buf(&final_buf[0], 512, &fpos, ' ')
+  end
+  sa.append_str_buf(&final_buf[0], 512, &fpos, cc)
+  sa.append_char_buf(&final_buf[0], 512, &fpos, ' ')
+  sa.append_bytes_buf(&final_buf[0], 512, &fpos, &qual_buf[0], qlen)
+  sa.append_char_buf(&final_buf[0], 512, &fpos, '(')
+  sa.append_bytes_buf(&final_buf[0], 512, &fpos, &args_buf[0], alen)
+  sa.append_char_buf(&final_buf[0], 512, &fpos, ')')
+  sa.copy_bytes_a(out, out_cap, &final_buf[0], fpos).to_u32
+end
+
+@[nogc]
+def build_mini_dump_header(out: Ptr[U8]) -> Void
+  sa.zero_raw_bytes(out, 64)
+  out[0] = 'M'
+  out[1] = 'D'
+  out[2] = 'M'
+  out[3] = 'P'
+  sa.write_u16_le(&out[4], 0xA793.to_u16)
+  sa.write_u16_le(&out[6], 0)
+  sa.write_u32_le(&out[8], 1)
+  sa.write_u32_le(&out[12], 32)
+  sa.write_u32_le(&out[32], 7)
+  sa.write_u32_le(&out[36], 16)
+  sa.write_u32_le(&out[40], 48)
+  sa.write_u16_le(&out[48], 9)
+end
+
+# WER (Windows Error Reporting) handle engine
+const max_wer_reports: Usize = 16
+
+@[repr(C)]
+struct WerReport
+  used: Bool
+  event_type: StaticArray[U16, 64]
+  file_count: U32
+  submitted: Bool
+end
+
+g_wer_reports: StaticArray[WerReport, 16] = StaticArray[WerReport, 16].zero()
+g_wer_mem_blocks: StaticArray[Usize, 32] = StaticArray[Usize, 32].zero()
+
+@[nogc]
+def wer_report_create(event_type: Ptr[U16]?, ph_report: Ptr[Usize]?) -> I32
+  if ph_report == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Usize]](ph_report)
+  out.* = 0
+  if event_type == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_dbg_lock)
+  idx: Usize = 0
+  while idx < max_wer_reports
+    if !g_wer_reports[idx].used
+      g_wer_reports[idx] = WerReport.zero()
+      g_wer_reports[idx].used = true
+      _ = sa.copy_raw_w(&g_wer_reports[idx].event_type[0], 64, bitcast[Ptr[U16]](event_type), utf16.len_w(event_type))
+      out.* = 0x7E01 + idx
+      abi.spin_unlock(&g_dbg_lock)
+      return abi.s_ok
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def wer_report_add_file(h: Usize, path: Ptr[U16]?) -> I32
+  if path == nil or h < 0x7E01 or h > 0x7E00 + max_wer_reports
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_dbg_lock)
+  r = &g_wer_reports[h - 0x7E01]
+  if !r.used
+    abi.spin_unlock(&g_dbg_lock)
+    return abi.e_handle
+  end
+  if r.file_count < 0xFFFFFFFF.to_u32
+    r.file_count += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def wer_report_submit(h: Usize, p_result: Ptr[U32]?) -> I32
+  if h < 0x7E01 or h > 0x7E00 + max_wer_reports
+    return abi.e_handle
+  end
+  abi.spin_lock(&g_dbg_lock)
+  r = &g_wer_reports[h - 0x7E01]
+  if !r.used
+    abi.spin_unlock(&g_dbg_lock)
+    return abi.e_handle
+  end
+  r.submitted = true
+  abi.spin_unlock(&g_dbg_lock)
+  if p_result != nil
+    bitcast[Ptr[U32]](p_result).* = 4
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def wer_report_close_handle(h: Usize) -> I32
+  if h < 0x7E01 or h > 0x7E00 + max_wer_reports
+    return abi.e_handle
+  end
+  abi.spin_lock(&g_dbg_lock)
+  r = &g_wer_reports[h - 0x7E01]
+  if !r.used
+    abi.spin_unlock(&g_dbg_lock)
+    return abi.e_handle
+  end
+  r.used = false
+  abi.spin_unlock(&g_dbg_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def wer_register_memory_block(addr: Ptr[Void]?, size: U32) -> I32
+  if addr == nil or size == 0
+    return abi.e_invalidarg
+  end
+  p = bitcast[Usize](addr)
+  abi.spin_lock(&g_dbg_lock)
+  i: Usize = 0
+  while i < 32
+    if g_wer_mem_blocks[i] == 0
+      g_wer_mem_blocks[i] = p
+      abi.spin_unlock(&g_dbg_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def wer_unregister_memory_block(addr: Ptr[Void]?) -> I32
+  if addr == nil
+    return abi.e_invalidarg
+  end
+  a = bitcast[Usize](addr)
+  abi.spin_lock(&g_dbg_lock)
+  i: Usize = 0
+  while i < 32
+    if g_wer_mem_blocks[i] == a
+      g_wer_mem_blocks[i] = 0
+      abi.spin_unlock(&g_dbg_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dbg_lock)
+  abi.e_invalidarg
+end

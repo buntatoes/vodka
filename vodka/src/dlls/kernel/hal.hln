@@ -1,0 +1,569 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka from-scratch hal.dll — Hardware Abstraction Layer PE module providing
+# IRQL management, spinlocks, queued spinlocks, fast mutexes, performance
+# counter / processor stall, PCI/bus config emulation, DMA common buffers,
+# software interrupts, and I/O port / MMIO register accessors.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "kernel/kdrv_core" as core
+
+const max_queued_locks: Usize = 32
+const pci_config_bytes: Usize = 256
+const io_port_bank_size: Usize = 65536
+
+g_queued_locks: StaticArray[Usize, 32] = StaticArray[Usize, 32].zero()
+g_soft_irq_mask: U32 = 0
+g_pci_lock: Usize = 0
+g_pci_inited: Bool = false
+g_pci_config_space: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_io_port_bank: StaticArray[U8, 65536] = StaticArray[U8, 65536].zero()
+@[align(16)]
+g_dummy_adapter: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+
+@[nogc]
+def ensure_pci_config_locked() -> Void
+  if !g_pci_inited
+    g_pci_inited = true
+    g_pci_config_space[0] = 0x36
+    g_pci_config_space[1] = 0x1B
+    g_pci_config_space[2] = 0x08
+    g_pci_config_space[3] = 0x00
+    g_pci_config_space[8] = 0x01
+    g_pci_config_space[11] = 0x06
+  end
+end
+
+@[nogc]
+def port_index(port: Ptr[Void]?) -> Usize
+  if port == nil
+    return 0
+  end
+  bitcast[Usize](port) & (io_port_bank_size - 1)
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+# ---------------------------------------------------------------------------
+# IRQL & Spinlock Exports
+# ---------------------------------------------------------------------------
+
+@[export("KeGetCurrentIrql")]
+@[callconv("winapi")]
+@[nogc]
+def ke_get_current_irql() -> U8
+  core.ke_get_current_irql()
+end
+
+@[export("KfRaiseIrql")]
+@[callconv("winapi")]
+@[nogc]
+def kf_raise_irql(new_irql: U8) -> U8
+  core.kf_raise_irql(new_irql)
+end
+
+@[export("KfLowerIrql")]
+@[callconv("winapi")]
+@[nogc]
+def kf_lower_irql(new_irql: U8) -> Void
+  core.ke_lower_irql(new_irql)
+end
+
+@[export("KeRaiseIrql")]
+@[callconv("winapi")]
+@[nogc]
+def ke_raise_irql(new_irql: U8, old_irql: Ptr[U8]?) -> Void
+  prev = core.kf_raise_irql(new_irql)
+  if old_irql != nil
+    bitcast[Ptr[U8]](old_irql).* = prev
+  end
+end
+
+@[export("KeLowerIrql")]
+@[callconv("winapi")]
+@[nogc]
+def ke_lower_irql(new_irql: U8) -> Void
+  core.ke_lower_irql(new_irql)
+end
+
+@[export("KeRaiseIrqlToDpcLevel")]
+@[callconv("winapi")]
+@[nogc]
+def ke_raise_irql_to_dpc_level() -> U8
+  core.kf_raise_irql(core.dispatch_level)
+end
+
+@[export("KeAcquireSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_acquire_spin_lock(spin_lock: Ptr[Usize]?, old_irql: Ptr[U8]?) -> Void
+  if spin_lock == nil
+    return
+  end
+  prev: U8 = core.passive_level
+  core.ke_acquire_spin_lock(bitcast[Ptr[Usize]](spin_lock), &prev)
+  if old_irql != nil
+    bitcast[Ptr[U8]](old_irql).* = prev
+  end
+end
+
+@[export("KeReleaseSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_release_spin_lock(spin_lock: Ptr[Usize]?, new_irql: U8) -> Void
+  if spin_lock == nil
+    return
+  end
+  core.ke_release_spin_lock(bitcast[Ptr[Usize]](spin_lock), new_irql)
+end
+
+@[export("KfAcquireSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def kf_acquire_spin_lock(spin_lock: Ptr[Usize]?) -> U8
+  if spin_lock == nil
+    return core.ke_get_current_irql()
+  end
+  prev: U8 = core.passive_level
+  core.ke_acquire_spin_lock(bitcast[Ptr[Usize]](spin_lock), &prev)
+  prev
+end
+
+@[export("KfReleaseSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def kf_release_spin_lock(spin_lock: Ptr[Usize]?, new_irql: U8) -> Void
+  if spin_lock == nil
+    return
+  end
+  core.ke_release_spin_lock(bitcast[Ptr[Usize]](spin_lock), new_irql)
+end
+
+@[export("KeAcquireInStackQueuedSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_acquire_in_stack_queued_spin_lock(
+  spin_lock: Ptr[Usize]?,
+  lock_handle: Ptr[core.KLockQueueHandle]?
+) -> Void
+  if spin_lock == nil or lock_handle == nil
+    return
+  end
+  h = bitcast[Ptr[core.KLockQueueHandle]](lock_handle)
+  h.lock_queue_next = nil
+  h.lock_queue_lock = spin_lock
+  core.ke_acquire_spin_lock(bitcast[Ptr[Usize]](spin_lock), &h.old_irql)
+end
+
+@[export("KeReleaseInStackQueuedSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_release_in_stack_queued_spin_lock(lock_handle: Ptr[core.KLockQueueHandle]?) -> Void
+  if lock_handle == nil
+    return
+  end
+  h = bitcast[Ptr[core.KLockQueueHandle]](lock_handle)
+  if h.lock_queue_lock == nil
+    return
+  end
+  core.ke_release_spin_lock(bitcast[Ptr[Usize]](h.lock_queue_lock), h.old_irql)
+  h.lock_queue_lock = nil
+end
+
+@[export("KeAcquireQueuedSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_acquire_queued_spin_lock(number: Usize) -> U8
+  idx = number % max_queued_locks
+  prev: U8 = core.passive_level
+  core.ke_acquire_spin_lock(&g_queued_locks[idx], &prev)
+  prev
+end
+
+@[export("KeReleaseQueuedSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_release_queued_spin_lock(number: Usize, old_irql: U8) -> Void
+  idx = number % max_queued_locks
+  core.ke_release_spin_lock(&g_queued_locks[idx], old_irql)
+end
+
+@[export("KeTryToAcquireQueuedSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ke_try_to_acquire_queued_spin_lock(number: Usize, old_irql: Ptr[U8]?) -> U8
+  idx = number % max_queued_locks
+  prev = core.kf_raise_irql(core.dispatch_level)
+  if core.ke_try_to_acquire_spin_lock(&g_queued_locks[idx])
+    if old_irql != nil
+      bitcast[Ptr[U8]](old_irql).* = prev
+    end
+    return 1
+  end
+  core.ke_lower_irql(prev)
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Fast Mutexes
+# ---------------------------------------------------------------------------
+
+@[export("ExAcquireFastMutex")]
+@[callconv("winapi")]
+@[nogc]
+def ex_acquire_fast_mutex(fast_mutex: Ptr[core.FastMutex]?) -> Void
+  if fast_mutex == nil
+    return
+  end
+  fm = bitcast[Ptr[core.FastMutex]](fast_mutex)
+  prev = core.kf_raise_irql(core.apc_level)
+  while !(&fm.count).atomic_cas(1, 0, abi.ord_acquire, abi.ord_monotonic)
+    _ = (&fm.contention).atomic_add(1.to_u32, abi.ord_monotonic)
+    Atomic.pause()
+  end
+  fm.old_irql = prev.to_u32
+end
+
+@[export("ExReleaseFastMutex")]
+@[callconv("winapi")]
+@[nogc]
+def ex_release_fast_mutex(fast_mutex: Ptr[core.FastMutex]?) -> Void
+  if fast_mutex == nil
+    return
+  end
+  fm = bitcast[Ptr[core.FastMutex]](fast_mutex)
+  old = (fm.old_irql & 0xFF).to_u8
+  (&fm.count).atomic_store(1, abi.ord_release)
+  core.ke_lower_irql(old)
+end
+
+@[export("ExTryToAcquireFastMutex")]
+@[callconv("winapi")]
+@[nogc]
+def ex_try_to_acquire_fast_mutex(fast_mutex: Ptr[core.FastMutex]?) -> U8
+  if fast_mutex == nil
+    return 0
+  end
+  fm = bitcast[Ptr[core.FastMutex]](fast_mutex)
+  prev = core.kf_raise_irql(core.apc_level)
+  if (&fm.count).atomic_cas(1, 0, abi.ord_acquire, abi.ord_monotonic)
+    fm.old_irql = prev.to_u32
+    return 1
+  end
+  core.ke_lower_irql(prev)
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Timers & Processor Stall
+# ---------------------------------------------------------------------------
+
+@[export("KeQueryPerformanceCounter")]
+@[callconv("winapi")]
+@[nogc]
+def ke_query_performance_counter(perf_freq: Ptr[core.LargeInteger]?) -> core.LargeInteger
+  core.ke_query_performance_counter(perf_freq)
+end
+
+@[export("KeStallExecutionProcessor")]
+@[callconv("winapi")]
+@[nogc]
+def ke_stall_execution_processor(microseconds: U32) -> Void
+  core.ke_stall_execution_processor(microseconds)
+end
+
+# ---------------------------------------------------------------------------
+# Bus Configuration, DMA, Interrupts
+# ---------------------------------------------------------------------------
+
+@[export("HalGetBusDataByOffset")]
+@[callconv("winapi")]
+@[nogc]
+def hal_get_bus_data_by_offset(
+  _bus_data_type: U32,
+  _bus_number: U32,
+  _slot_number: U32,
+  buffer: Ptr[U8]?,
+  offset: U32,
+  length: U32
+) -> U32
+  if buffer == nil or offset.to_usize >= pci_config_bytes or length == 0
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buffer)
+  old_irql: U8 = core.passive_level
+  core.ke_acquire_spin_lock(&g_pci_lock, &old_irql)
+  ensure_pci_config_locked()
+  start = offset.to_usize
+  n = st.min_usize(length.to_usize, pci_config_bytes - start)
+  st.mem_copy(dst, &g_pci_config_space[start], n)
+  core.ke_release_spin_lock(&g_pci_lock, old_irql)
+  n.to_u32
+end
+
+@[export("HalGetBusData")]
+@[callconv("winapi")]
+@[nogc]
+def hal_get_bus_data(
+  bus_data_type: U32,
+  bus_number: U32,
+  slot_number: U32,
+  buffer: Ptr[U8]?,
+  length: U32
+) -> U32
+  hal_get_bus_data_by_offset(bus_data_type, bus_number, slot_number, buffer, 0, length)
+end
+
+@[export("HalSetBusDataByOffset")]
+@[callconv("winapi")]
+@[nogc]
+def hal_set_bus_data_by_offset(
+  _bus_data_type: U32,
+  _bus_number: U32,
+  _slot_number: U32,
+  buffer: Ptr[U8]?,
+  offset: U32,
+  length: U32
+) -> U32
+  if buffer == nil or offset.to_usize >= pci_config_bytes or length == 0
+    return 0
+  end
+  src = bitcast[Ptr[U8]](buffer)
+  old_irql: U8 = core.passive_level
+  core.ke_acquire_spin_lock(&g_pci_lock, &old_irql)
+  ensure_pci_config_locked()
+  start = offset.to_usize
+  n = st.min_usize(length.to_usize, pci_config_bytes - start)
+  st.mem_copy(&g_pci_config_space[start], src, n)
+  core.ke_release_spin_lock(&g_pci_lock, old_irql)
+  n.to_u32
+end
+
+@[export("HalSetBusData")]
+@[callconv("winapi")]
+@[nogc]
+def hal_set_bus_data(
+  bus_data_type: U32,
+  bus_number: U32,
+  slot_number: U32,
+  buffer: Ptr[U8]?,
+  length: U32
+) -> U32
+  hal_set_bus_data_by_offset(bus_data_type, bus_number, slot_number, buffer, 0, length)
+end
+
+@[export("HalTranslateBusAddress")]
+@[callconv("winapi")]
+@[nogc]
+def hal_translate_bus_address(
+  _interface_type: U32,
+  _bus_number: U32,
+  bus_address: core.LargeInteger,
+  address_space: Ptr[U32]?,
+  translated_address: Ptr[core.LargeInteger]?
+) -> U8
+  if translated_address == nil
+    return 0
+  end
+  bitcast[Ptr[core.LargeInteger]](translated_address).quad_part = bus_address.quad_part
+  if address_space != nil
+    bitcast[Ptr[U32]](address_space).* = 0
+  end
+  1
+end
+
+@[export("HalAllocateCommonBuffer")]
+@[callconv("winapi")]
+@[nogc]
+def hal_allocate_common_buffer(
+  _dma_adapter: Ptr[Void]?,
+  length: U32,
+  logical_address: Ptr[core.LargeInteger]?,
+  _cache_enabled: U8
+) -> Ptr[Void]?
+  ptr = core.ex_allocate_pool_with_tag(0, length.to_usize, 0x414D4448)
+  if ptr == nil
+    return nil
+  end
+  if logical_address != nil
+    bitcast[Ptr[core.LargeInteger]](logical_address).* = core.mm_get_physical_address(ptr)
+  end
+  ptr
+end
+
+@[export("HalFreeCommonBuffer")]
+@[callconv("winapi")]
+@[nogc]
+def hal_free_common_buffer(
+  _dma_adapter: Ptr[Void]?,
+  _length: U32,
+  _logical_address: core.LargeInteger,
+  virtual_address: Ptr[Void]?,
+  _cache_enabled: U8
+) -> Void
+  core.ex_free_pool_with_tag(virtual_address, 0x414D4448)
+end
+
+@[export("HalGetAdapter")]
+@[callconv("winapi")]
+@[nogc]
+def hal_get_adapter(_device_description: Ptr[Void]?, number_of_map_registers: Ptr[U32]?) -> Ptr[Void]?
+  if number_of_map_registers != nil
+    bitcast[Ptr[U32]](number_of_map_registers).* = 64
+  end
+  bitcast[Ptr[Void]?](&g_dummy_adapter[0])
+end
+
+@[export("HalGetInterruptVector")]
+@[callconv("winapi")]
+@[nogc]
+def hal_get_interrupt_vector(
+  _interface_type: U32,
+  _bus_number: U32,
+  bus_interrupt_level: U32,
+  bus_interrupt_vector: U32,
+  irql: Ptr[U8]?,
+  affinity: Ptr[Usize]?
+) -> U32
+  if irql != nil
+    clamped = bus_interrupt_level
+    if clamped > 20
+      clamped = 20
+    end
+    bitcast[Ptr[U8]](irql).* = (core.dispatch_level.to_u32 + 1 + clamped).to_u8
+  end
+  if affinity != nil
+    bitcast[Ptr[Usize]](affinity).* = 1
+  end
+  0x30 + (bus_interrupt_vector & 0x7F)
+end
+
+@[export("HalRequestSoftwareInterrupt")]
+@[callconv("winapi")]
+@[nogc]
+def hal_request_software_interrupt(request_irql: U8) -> Void
+  bit = 1.to_u32 << (request_irql.to_u32 & 31)
+  _ = (&g_soft_irq_mask).atomic_or(bit, abi.ord_acq_rel)
+end
+
+@[export("HalClearSoftwareInterrupt")]
+@[callconv("winapi")]
+@[nogc]
+def hal_clear_software_interrupt(request_irql: U8) -> Void
+  mask = (1.to_u32 << (request_irql.to_u32 & 31)) ^ 0xFFFFFFFF.to_u32
+  _ = (&g_soft_irq_mask).atomic_and(mask, abi.ord_acq_rel)
+end
+
+# ---------------------------------------------------------------------------
+# Virtualized I/O Port & Volatile MMIO Register Accessors
+# ---------------------------------------------------------------------------
+
+@[export("READ_PORT_UCHAR")]
+@[callconv("winapi")]
+@[nogc]
+def read_port_uchar(port: Ptr[Void]?) -> U8
+  g_io_port_bank[port_index(port)]
+end
+
+@[export("READ_PORT_USHORT")]
+@[callconv("winapi")]
+@[nogc]
+def read_port_ushort(port: Ptr[Void]?) -> U16
+  idx = port_index(port) & (1.to_usize ^ 0xFFFFFFFF.to_usize)
+  st.read_u16_le(&g_io_port_bank[idx])
+end
+
+@[export("READ_PORT_ULONG")]
+@[callconv("winapi")]
+@[nogc]
+def read_port_ulong(port: Ptr[Void]?) -> U32
+  idx = port_index(port) & (3.to_usize ^ 0xFFFFFFFF.to_usize)
+  st.read_u32_le(&g_io_port_bank[idx])
+end
+
+@[export("WRITE_PORT_UCHAR")]
+@[callconv("winapi")]
+@[nogc]
+def write_port_uchar(port: Ptr[Void]?, value: U8) -> Void
+  g_io_port_bank[port_index(port)] = value
+end
+
+@[export("WRITE_PORT_USHORT")]
+@[callconv("winapi")]
+@[nogc]
+def write_port_ushort(port: Ptr[Void]?, value: U16) -> Void
+  idx = port_index(port) & (1.to_usize ^ 0xFFFFFFFF.to_usize)
+  st.write_u16_le(&g_io_port_bank[idx], value)
+end
+
+@[export("WRITE_PORT_ULONG")]
+@[callconv("winapi")]
+@[nogc]
+def write_port_ulong(port: Ptr[Void]?, value: U32) -> Void
+  idx = port_index(port) & (3.to_usize ^ 0xFFFFFFFF.to_usize)
+  st.write_u32_le(&g_io_port_bank[idx], value)
+end
+
+@[export("READ_REGISTER_UCHAR")]
+@[callconv("winapi")]
+@[nogc]
+def read_register_uchar(reg: Ptr[U8]?) -> U8
+  if reg == nil
+    return 0
+  end
+  bitcast[Ptr[U8]](reg).volatile_load()
+end
+
+@[export("READ_REGISTER_USHORT")]
+@[callconv("winapi")]
+@[nogc]
+def read_register_ushort(reg: Ptr[U16]?) -> U16
+  if reg == nil
+    return 0
+  end
+  bitcast[Ptr[U16]](reg).volatile_load()
+end
+
+@[export("READ_REGISTER_ULONG")]
+@[callconv("winapi")]
+@[nogc]
+def read_register_ulong(reg: Ptr[U32]?) -> U32
+  if reg == nil
+    return 0
+  end
+  bitcast[Ptr[U32]](reg).volatile_load()
+end
+
+@[export("WRITE_REGISTER_UCHAR")]
+@[callconv("winapi")]
+@[nogc]
+def write_register_uchar(reg: Ptr[U8]?, value: U8) -> Void
+  if reg != nil
+    bitcast[Ptr[U8]](reg).volatile_store(value)
+  end
+end
+
+@[export("WRITE_REGISTER_USHORT")]
+@[callconv("winapi")]
+@[nogc]
+def write_register_ushort(reg: Ptr[U16]?, value: U16) -> Void
+  if reg != nil
+    bitcast[Ptr[U16]](reg).volatile_store(value)
+  end
+end
+
+@[export("WRITE_REGISTER_ULONG")]
+@[callconv("winapi")]
+@[nogc]
+def write_register_ulong(reg: Ptr[U32]?, value: U32) -> Void
+  if reg != nil
+    bitcast[Ptr[U32]](reg).volatile_store(value)
+  end
+end

@@ -1,0 +1,1487 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka C11 / MSVCRT / UCRT core extensions building on crt_compat.
+# Provides 32-bit-safe 64-bit conversions/division, wide & MB strings, full ctype,
+# extended sorting/parsing/PRNG, extended IEEE-754 math, and UCRT runtime control.
+
+import "common/pe_abi" as abi
+import "common/hl_math" as hm
+import "crt_impl" as ci
+import "crt/crt_compat" as crt
+
+@[repr(C)]
+struct LLDivT
+  quot: I64
+  rem: I64
+end
+
+@[repr(C)]
+struct Complex64
+  x: F64
+  y: F64
+end
+
+@[repr(C)]
+struct Complex32
+  x: F32
+  y: F32
+end
+
+@[repr(C)]
+struct OnexitTable
+  first: Ptr[Ptr[Void]?]?
+  last: Ptr[Ptr[Void]?]?
+  end_p: Ptr[Ptr[Void]?]?
+end
+
+const fpclass_snan: I32 = 0x0001
+const fpclass_qnan: I32 = 0x0002
+const fpclass_ninf: I32 = 0x0004
+const fpclass_nn: I32 = 0x0008
+const fpclass_nd: I32 = 0x0010
+const fpclass_nz: I32 = 0x0020
+const fpclass_pz: I32 = 0x0040
+const fpclass_pd: I32 = 0x0080
+const fpclass_pn: I32 = 0x0100
+const fpclass_pinf: I32 = 0x0200
+
+const sig_dfl_val: Usize = 0
+const sig_ign_val: Usize = 1
+const max_signals: Usize = 32
+const create_suspended: U32 = 0x00000004
+
+const i64_min: I64 = (-9223372036854775807 - 1)
+const i64_max: I64 = 9223372036854775807
+const u64_max: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+
+const sqrt_pi_f64: F64 = 1.772453850905516027298167483341145183
+
+g_strtok_ctx: Ptr[U8]? = nil
+g_rands_lock: U32 = 0
+g_rands_state: U64 = 0x564F444B20261337.to_u64
+
+g_sig_lock: U32 = 0
+g_sig_handlers: StaticArray[Usize, 32] = StaticArray[Usize, 32].zero()
+
+g_fp_lock: U32 = 0
+g_fp_control: U32 = 0x0008001F
+g_fp_status: U32 = 0
+
+g_thread_lock: U32 = 0
+g_next_tid: U32 = 1000
+g_last_thread_exit: U32 = 0
+
+g_argc: I32 = 1
+g_argv_narrow: StaticArray[Ptr[U8]?, 2] = [nil, nil]
+g_argv_wide: StaticArray[Ptr[U16]?, 2] = [nil, nil]
+g_env_narrow: StaticArray[Ptr[U8]?, 2] = [nil, nil]
+g_env_wide: StaticArray[Ptr[U16]?, 2] = [nil, nil]
+g_argv_wide_buf: StaticArray[U16, 10] = [118, 111, 100, 107, 97, 46, 101, 120, 101, 0]
+g_env_wide_buf: StaticArray[U16, 16] = [86, 79, 68, 75, 65, 95, 82, 85, 78, 84, 73, 77, 69, 61, 49, 0]
+g_argv_narrow_ptr: Ptr[Ptr[U8]?]? = nil
+g_argv_wide_ptr: Ptr[Ptr[U16]?]? = nil
+g_argv_inited: Bool = false
+
+# ============================================================================
+# 32-Bit Freestanding Safe I64/U64 Division & IEEE-754 Bit Conversions
+# ============================================================================
+
+@[nogc]
+def i64_neg_abs(v: I64) -> U64
+  if v < 0
+    return (0.to_u64 - bitcast[U64](v))
+  end
+  bitcast[U64](v)
+end
+
+@[nogc]
+def i64_divtrunc_rem(a: I64, b: I64, out_rem: Ptr[I64]?) -> I64
+  if b == 0
+    if out_rem != nil
+      bitcast[Ptr[I64]](out_rem).* = 0
+    end
+    return 0
+  end
+  if a == i64_min and b == -1
+    if out_rem != nil
+      bitcast[Ptr[I64]](out_rem).* = 0
+    end
+    return i64_min
+  end
+  ua = i64_neg_abs(a)
+  ub = i64_neg_abs(b)
+  urem: U64 = 0
+  uq = crt.u64_divmod(ua, ub, &urem)
+  q = bitcast[I64](uq)
+  if (a < 0) != (b < 0)
+    q = -q
+  end
+  if out_rem != nil
+    r = bitcast[I64](urem)
+    if a < 0
+      r = -r
+    end
+    bitcast[Ptr[I64]](out_rem).* = r
+  end
+  q
+end
+
+@[nogc]
+def i64_divfloor_mod(a: I64, b: I64, out_mod: Ptr[I64]?) -> I64
+  rem: I64 = 0
+  q = i64_divtrunc_rem(a, b, &rem)
+  if rem != 0 and (rem < 0) != (b < 0)
+    q -= 1
+    rem += b
+  end
+  if out_mod != nil
+    bitcast[Ptr[I64]](out_mod).* = rem
+  end
+  q
+end
+
+@[nogc]
+def f64_to_u64_trunc(x: F64) -> U64
+  if crt.f64_is_nan(x) or x <= 0.0
+    return 0
+  end
+  bits = bitcast[U64](x)
+  exp = ((bits >> 52) & 0x7FF).to_i32 - 1023
+  if exp < 0
+    return 0
+  end
+  if exp >= 64
+    return u64_max
+  end
+  mant = (bits & 0x000FFFFFFFFFFFFF.to_u64) | 0x0010000000000000.to_u64
+  if exp >= 52
+    return mant << (exp - 52).to_u64
+  end
+  mant >> (52 - exp).to_u64
+end
+
+@[nogc]
+def f64_to_i64_trunc(x: F64) -> I64
+  if x < 0.0
+    mag = f64_to_u64_trunc(-x)
+    if mag >= 0x8000000000000000.to_u64
+      return i64_min
+    end
+    return -(bitcast[I64](mag))
+  end
+  mag = f64_to_u64_trunc(x)
+  if mag >= 0x7FFFFFFFFFFFFFFF.to_u64
+    return i64_max
+  end
+  bitcast[I64](mag)
+end
+
+@[nogc]
+def u64_to_f64(v_in: U64) -> F64
+  if v_in == 0
+    return 0.0
+  end
+  hi = (v_in >> 32).to_u32
+  lo = (v_in & 0xFFFFFFFF.to_u64).to_u32
+  hi.to_f64 * 4294967296.0 + lo.to_f64
+end
+
+@[nogc]
+def i64_to_f64(v: I64) -> F64
+  if v < 0
+    return -u64_to_f64(0.to_u64 - bitcast[U64](v))
+  end
+  u64_to_f64(bitcast[U64](v))
+end
+
+# ============================================================================
+# Extended Narrow/Wide Strings & UTF-8 <-> UTF-16LE Multibyte
+# ============================================================================
+
+@[nogc]
+def wide_to_narrow_temp(ws: Ptr[U16], buf: Ptr[U8], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  i: Usize = 0
+  while i + 1 < cap and ws[i] != 0
+    c = ws[i]
+    if c < 128
+      buf[i] = c.to_u8
+    else
+      buf[i] = '?'
+    end
+    i += 1
+  end
+  buf[i] = 0
+  i
+end
+
+@[nogc]
+def strtok_s_impl(str_opt: Ptr[U8]?, delim: Ptr[U8], ctx: Ptr[Ptr[U8]?]) -> Ptr[U8]?
+  cur_opt = str_opt
+  if cur_opt == nil
+    cur_opt = ctx.*
+  end
+  if cur_opt == nil
+    return nil
+  end
+  cur = bitcast[Ptr[U8]](cur_opt)
+  while cur[0] != 0 and ci.strchr_impl(delim, cur[0].to_i32) != nil
+    cur = &cur[1]
+  end
+  if cur[0] == 0
+    ctx.* = nil
+    return nil
+  end
+  token_start = cur
+  while cur[0] != 0 and ci.strchr_impl(delim, cur[0].to_i32) == nil
+    cur = &cur[1]
+  end
+  if cur[0] != 0
+    cur[0] = 0
+    ctx.* = bitcast[Ptr[U8]?](&cur[1])
+  else
+    ctx.* = nil
+  end
+  bitcast[Ptr[U8]?](token_start)
+end
+
+@[nogc]
+def strtok_impl(str_opt: Ptr[U8]?, delim: Ptr[U8]) -> Ptr[U8]?
+  strtok_s_impl(str_opt, delim, &g_strtok_ctx)
+end
+
+@[nogc]
+def wcsnlen_impl(s: Ptr[U16], max_len: Usize) -> Usize
+  crt.wcsnlen_impl(s, max_len)
+end
+
+@[nogc]
+def wcscpy_s_impl(dst_opt: Ptr[U16]?, dstsz: Usize, src_opt: Ptr[U16]?) -> I32
+  if dst_opt == nil or dstsz == 0
+    crt.set_errno_val(crt.err_einval)
+    return crt.err_einval
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  if src_opt == nil
+    dst[0] = 0
+    crt.set_errno_val(crt.err_einval)
+    return crt.err_einval
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  slen = ci.wcslen_impl(src)
+  if slen + 1 > dstsz
+    dst[0] = 0
+    crt.set_errno_val(crt.err_erange)
+    return crt.err_erange
+  end
+  i: Usize = 0
+  while i <= slen
+    dst[i] = src[i]
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def wcsnicmp_impl(a: Ptr[U16], b: Ptr[U16], n: Usize) -> I32
+  i: Usize = 0
+  while i < n
+    ca = crt.wide_lower(a[i])
+    cb = crt.wide_lower(b[i])
+    if ca != cb or ca == 0
+      return ca.to_i32 - cb.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def wcstok_s_impl(str_opt: Ptr[U16]?, delim: Ptr[U16], ctx: Ptr[Ptr[U16]?]) -> Ptr[U16]?
+  cur_opt = str_opt
+  if cur_opt == nil
+    cur_opt = ctx.*
+  end
+  if cur_opt == nil
+    return nil
+  end
+  cur = bitcast[Ptr[U16]](cur_opt)
+  while cur[0] != 0 and crt.wcschr_impl(delim, cur[0]) != nil
+    cur = &cur[1]
+  end
+  if cur[0] == 0
+    ctx.* = nil
+    return nil
+  end
+  token_start = cur
+  while cur[0] != 0 and crt.wcschr_impl(delim, cur[0]) == nil
+    cur = &cur[1]
+  end
+  if cur[0] != 0
+    cur[0] = 0
+    ctx.* = bitcast[Ptr[U16]?](&cur[1])
+  else
+    ctx.* = nil
+  end
+  bitcast[Ptr[U16]?](token_start)
+end
+
+@[nogc]
+def mbtowc_impl(pwc_opt: Ptr[U16]?, s_opt: Ptr[U8]?, n: Usize) -> I32
+  if s_opt == nil
+    return 0
+  end
+  if n == 0
+    return -1
+  end
+  src = bitcast[Ptr[U8]](s_opt)
+  b0 = src[0]
+  if b0 == 0
+    if pwc_opt != nil
+      bitcast[Ptr[U16]](pwc_opt).* = 0
+    end
+    return 0
+  end
+  if b0 < 0x80
+    if pwc_opt != nil
+      bitcast[Ptr[U16]](pwc_opt).* = b0.to_u16
+    end
+    return 1
+  end
+  if (b0 & 0xE0) == 0xC0 and n >= 2 and (src[1] & 0xC0) == 0x80
+    cp = ((b0.to_u32 & 0x1F) << 6) | (src[1].to_u32 & 0x3F)
+    if pwc_opt != nil
+      bitcast[Ptr[U16]](pwc_opt).* = cp.to_u16
+    end
+    return 2
+  end
+  if (b0 & 0xF0) == 0xE0 and n >= 3 and (src[1] & 0xC0) == 0x80 and (src[2] & 0xC0) == 0x80
+    cp = ((b0.to_u32 & 0x0F) << 12) | ((src[1].to_u32 & 0x3F) << 6) | (src[2].to_u32 & 0x3F)
+    if pwc_opt != nil
+      bitcast[Ptr[U16]](pwc_opt).* = cp.to_u16
+    end
+    return 3
+  end
+  if pwc_opt != nil
+    bitcast[Ptr[U16]](pwc_opt).* = b0.to_u16
+  end
+  1
+end
+
+@[nogc]
+def wctomb_impl(s_opt: Ptr[U8]?, wc: U16) -> I32
+  if s_opt == nil
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](s_opt)
+  if wc < 0x80
+    dst[0] = wc.to_u8
+    return 1
+  elsif wc < 0x800
+    dst[0] = (0xC0 | (wc >> 6)).to_u8
+    dst[1] = (0x80 | (wc & 0x3F)).to_u8
+    return 2
+  end
+  dst[0] = (0xE0 | (wc >> 12)).to_u8
+  dst[1] = (0x80 | ((wc >> 6) & 0x3F)).to_u8
+  dst[2] = (0x80 | (wc & 0x3F)).to_u8
+  3
+end
+
+@[nogc]
+def mbstowcs_impl(pwcs_opt: Ptr[U16]?, s: Ptr[U8], n: Usize) -> Usize
+  si: Usize = 0
+  di: Usize = 0
+  while s[si] != 0
+    if pwcs_opt != nil and di >= n
+      break
+    end
+    wc: U16 = 0
+    consumed = mbtowc_impl(&wc, bitcast[Ptr[U8]?](&s[si]), 4)
+    if consumed <= 0
+      break
+    end
+    if pwcs_opt != nil
+      dst = bitcast[Ptr[U16]](pwcs_opt)
+      dst[di] = wc
+    end
+    di += 1
+    si += consumed.to_usize
+  end
+  if pwcs_opt != nil and di < n
+    dst = bitcast[Ptr[U16]](pwcs_opt)
+    dst[di] = 0
+  end
+  di
+end
+
+@[nogc]
+def wcstombs_impl(s_opt: Ptr[U8]?, pwcs: Ptr[U16], n: Usize) -> Usize
+  si: Usize = 0
+  di: Usize = 0
+  tmp = StaticArray[U8, 4].zero()
+  while pwcs[si] != 0
+    written = wctomb_impl(&tmp[0], pwcs[si]).to_usize
+    if s_opt != nil and di + written > n
+      break
+    end
+    if s_opt != nil
+      dst = bitcast[Ptr[U8]](s_opt)
+      k: Usize = 0
+      while k < written
+        dst[di + k] = tmp[k]
+        k += 1
+      end
+    end
+    di += written
+    si += 1
+  end
+  if s_opt != nil and di < n
+    dst = bitcast[Ptr[U8]](s_opt)
+    dst[di] = 0
+  end
+  di
+end
+
+# ============================================================================
+# Extended ctype (narrow + wide)
+# ============================================================================
+
+@[nogc]
+def isblank_impl(c: I32) -> I32
+  if c == 32 or c == 9
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def iscntrl_impl(c: I32) -> I32
+  if (c >= 0 and c < 0x20) or c == 0x7F
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isgraph_impl(c: I32) -> I32
+  if c >= 0x21 and c <= 0x7E
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def ispunct_impl(c: I32) -> I32
+  if isgraph_impl(c) != 0 and crt.isalnum_impl(c) == 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def isascii_impl(c: I32) -> I32
+  if c >= 0 and c <= 0x7F
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def iswalpha_impl(c: U16) -> I32
+  crt.isalpha_impl(c.to_i32)
+end
+
+@[nogc]
+def iswupper_impl(c: U16) -> I32
+  crt.isupper_impl(c.to_i32)
+end
+
+@[nogc]
+def iswlower_impl(c: U16) -> I32
+  crt.islower_impl(c.to_i32)
+end
+
+@[nogc]
+def iswdigit_impl(c: U16) -> I32
+  crt.isdigit_impl(c.to_i32)
+end
+
+@[nogc]
+def iswxdigit_impl(c: U16) -> I32
+  crt.isxdigit_impl(c.to_i32)
+end
+
+@[nogc]
+def iswalnum_impl(c: U16) -> I32
+  crt.isalnum_impl(c.to_i32)
+end
+
+@[nogc]
+def iswspace_impl(c: U16) -> I32
+  crt.isspace_impl(c.to_i32)
+end
+
+@[nogc]
+def iswblank_impl(c: U16) -> I32
+  isblank_impl(c.to_i32)
+end
+
+@[nogc]
+def iswcntrl_impl(c: U16) -> I32
+  iscntrl_impl(c.to_i32)
+end
+
+@[nogc]
+def iswprint_impl(c: U16) -> I32
+  crt.isprint_impl(c.to_i32)
+end
+
+@[nogc]
+def iswgraph_impl(c: U16) -> I32
+  isgraph_impl(c.to_i32)
+end
+
+@[nogc]
+def iswpunct_impl(c: U16) -> I32
+  ispunct_impl(c.to_i32)
+end
+
+@[nogc]
+def towlower_impl(c: U16) -> U16
+  crt.wide_lower(c)
+end
+
+@[nogc]
+def towupper_impl(c: U16) -> U16
+  if c >= 'a'.to_u16 and c <= 'z'.to_u16
+    return c - 32
+  end
+  c
+end
+
+# ============================================================================
+# Numeric, Sorting, PRNG & Wide Parsing
+# ============================================================================
+
+@[nogc]
+def ui64toa_impl(val: U64, buf: Ptr[U8], radix: I32) -> Ptr[U8]
+  if radix < 2 or radix > 36
+    buf[0] = 0
+    crt.set_errno_val(crt.err_einval)
+    return buf
+  end
+  r = radix.to_u64
+  digits = "0123456789abcdefghijklmnopqrstuvwxyz".cstr
+  tmp = StaticArray[U8, 68].zero()
+  n: Usize = 0
+  v = val
+  if v == 0
+    tmp[0] = '0'
+    n = 1
+  else
+    rem: U64 = 0
+    while v != 0
+      v = crt.u64_divmod(v, r, &rem)
+      tmp[n] = digits[rem.to_usize]
+      n += 1
+    end
+  end
+  i: Usize = 0
+  while i < n
+    buf[i] = tmp[n - 1 - i]
+    i += 1
+  end
+  buf[n] = 0
+  buf
+end
+
+@[nogc]
+def i64toa_impl(val: I64, buf: Ptr[U8], radix: I32) -> Ptr[U8]
+  if radix == 10 and val < 0
+    buf[0] = '-'
+    mag = 0.to_u64 - bitcast[U64](val)
+    _ = ui64toa_impl(mag, &buf[1], 10)
+    return buf
+  end
+  ui64toa_impl(bitcast[U64](val), buf, radix)
+end
+
+@[nogc]
+def ltoa_impl(val: I32, buf: Ptr[U8], radix: I32) -> Ptr[U8]
+  crt.ltoa_impl(val, buf, radix)
+end
+
+@[nogc]
+def itow_impl(val: I32, buf: Ptr[U16], radix: I32) -> Ptr[U16]
+  narrow = StaticArray[U8, 40].zero()
+  _ = crt.itoa_impl(val, &narrow[0], radix)
+  i: Usize = 0
+  while narrow[i] != 0
+    buf[i] = narrow[i].to_u16
+    i += 1
+  end
+  buf[i] = 0
+  buf
+end
+
+@[nogc]
+def wcstol_impl(s: Ptr[U16], endptr_opt: Ptr[Ptr[U16]?]?, base: I32) -> I32
+  tmp = StaticArray[U8, 256].zero()
+  _ = wide_to_narrow_temp(s, &tmp[0], 256)
+  nep = &tmp[0]
+  res = crt.strtol_impl(&tmp[0], bitcast[Ptr[Ptr[U8]]?](&nep), base)
+  if endptr_opt != nil
+    ep = bitcast[Ptr[Ptr[U16]?]](endptr_opt)
+    off = bitcast[Usize](nep) - bitcast[Usize](&tmp[0])
+    ep.* = bitcast[Ptr[U16]?](bitcast[Usize](s) + off * 2)
+  end
+  res
+end
+
+@[nogc]
+def wcstoul_impl(s: Ptr[U16], endptr_opt: Ptr[Ptr[U16]?]?, base: I32) -> U32
+  tmp = StaticArray[U8, 256].zero()
+  _ = wide_to_narrow_temp(s, &tmp[0], 256)
+  nep = &tmp[0]
+  res = crt.strtoul_impl(&tmp[0], bitcast[Ptr[Ptr[U8]]?](&nep), base)
+  if endptr_opt != nil
+    ep = bitcast[Ptr[Ptr[U16]?]](endptr_opt)
+    off = bitcast[Usize](nep) - bitcast[Usize](&tmp[0])
+    ep.* = bitcast[Ptr[U16]?](bitcast[Usize](s) + off * 2)
+  end
+  res
+end
+
+@[nogc]
+def wcstod_impl(s: Ptr[U16], endptr_opt: Ptr[Ptr[U16]?]?) -> F64
+  tmp = StaticArray[U8, 256].zero()
+  _ = wide_to_narrow_temp(s, &tmp[0], 256)
+  nep = &tmp[0]
+  res = crt.strtod_impl(&tmp[0], bitcast[Ptr[Ptr[U8]]?](&nep))
+  if endptr_opt != nil
+    ep = bitcast[Ptr[Ptr[U16]?]](endptr_opt)
+    off = bitcast[Usize](nep) - bitcast[Usize](&tmp[0])
+    ep.* = bitcast[Ptr[U16]?](bitcast[Usize](s) + off * 2)
+  end
+  res
+end
+
+@[nogc]
+def qsort_s_impl(base_opt: Ptr[Void]?, count: Usize, size: Usize, cmp_opt: Ptr[Void]?, ctx_opt: Ptr[Void]?) -> Void
+  if base_opt == nil or cmp_opt == nil or count < 2 or size == 0
+    return
+  end
+  base = bitcast[Ptr[U8]](base_opt)
+  cmp = bitcast[@[nogc] @[callconv("c")] Fn(Ptr[Void]?, Ptr[Void], Ptr[Void]) -> I32](cmp_opt)
+  start: Usize = count / 2
+  while start > 0
+    start -= 1
+    root = start
+    while root * 2 + 1 < count
+      child = root * 2 + 1
+      if child + 1 < count and cmp(ctx_opt, bitcast[Ptr[Void]](&base[child * size]), bitcast[Ptr[Void]](&base[(child + 1) * size])) < 0
+        child += 1
+      end
+      if cmp(ctx_opt, bitcast[Ptr[Void]](&base[root * size]), bitcast[Ptr[Void]](&base[child * size])) < 0
+        crt.swap_bytes(&base[root * size], &base[child * size], size)
+        root = child
+      else
+        break
+      end
+    end
+  end
+  end_i: Usize = count - 1
+  while end_i > 0
+    crt.swap_bytes(&base[0], &base[end_i * size], size)
+    root: Usize = 0
+    while root * 2 + 1 < end_i
+      child = root * 2 + 1
+      if child + 1 < end_i and cmp(ctx_opt, bitcast[Ptr[Void]](&base[child * size]), bitcast[Ptr[Void]](&base[(child + 1) * size])) < 0
+        child += 1
+      end
+      if cmp(ctx_opt, bitcast[Ptr[Void]](&base[root * size]), bitcast[Ptr[Void]](&base[child * size])) < 0
+        crt.swap_bytes(&base[root * size], &base[child * size], size)
+        root = child
+      else
+        break
+      end
+    end
+    end_i -= 1
+  end
+end
+
+@[nogc]
+def bsearch_s_impl(key_opt: Ptr[Void]?, base_opt: Ptr[Void]?, count: Usize, size: Usize, cmp_opt: Ptr[Void]?, ctx_opt: Ptr[Void]?) -> Ptr[Void]?
+  if key_opt == nil or base_opt == nil or cmp_opt == nil or count == 0 or size == 0
+    return nil
+  end
+  key = bitcast[Ptr[Void]](key_opt)
+  base = bitcast[Ptr[U8]](base_opt)
+  cmp = bitcast[@[nogc] @[callconv("c")] Fn(Ptr[Void]?, Ptr[Void], Ptr[Void]) -> I32](cmp_opt)
+  lo: Usize = 0
+  hi = count
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    elem = bitcast[Ptr[Void]](&base[mid * size])
+    c = cmp(ctx_opt, key, elem)
+    if c == 0
+      return bitcast[Ptr[Void]?](elem)
+    elsif c < 0
+      hi = mid
+    else
+      lo = mid + 1
+    end
+  end
+  nil
+end
+
+@[nogc]
+def llabs_impl(x: I64) -> I64
+  if x < 0
+    return 0 - x
+  end
+  x
+end
+
+@[nogc]
+def lldiv_impl(numer: I64, denom: I64) -> LLDivT
+  rem: I64 = 0
+  quot = i64_divtrunc_rem(numer, denom, &rem)
+  LLDivT { quot: quot, rem: rem }
+end
+
+@[nogc]
+def rand_s_impl(out_opt: Ptr[U32]?) -> I32
+  if out_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return crt.err_einval
+  end
+  abi.spin_lock(&g_rands_lock)
+  z = g_rands_state + 0x9E3779B97F4A7C15.to_u64
+  g_rands_state = z
+  abi.spin_unlock(&g_rands_lock)
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9.to_u64
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EB.to_u64
+  z = z ^ (z >> 31)
+  bitcast[Ptr[U32]](out_opt).* = z.to_u32
+  0
+end
+
+# ============================================================================
+# Extended IEEE-754 Math
+# ============================================================================
+
+@[nogc]
+def fpclass_impl(x: F64) -> I32
+  b = bitcast[U64](x)
+  neg = (b >> 63) != 0
+  exp = ((b >> 52) & 0x7FF)
+  frac = b & 0x000FFFFFFFFFFFFF.to_u64
+  if exp == 0x7FF
+    if frac == 0
+      if neg
+        return fpclass_ninf
+      end
+      return fpclass_pinf
+    end
+    if (frac & 0x0008000000000000.to_u64) != 0
+      return fpclass_qnan
+    end
+    return fpclass_snan
+  end
+  if exp == 0
+    if frac == 0
+      if neg
+        return fpclass_nz
+      end
+      return fpclass_pz
+    end
+    if neg
+      return fpclass_nd
+    end
+    return fpclass_pd
+  end
+  if neg
+    return fpclass_nn
+  end
+  fpclass_pn
+end
+
+@[nogc]
+def fdim_impl(x: F64, y: F64) -> F64
+  if crt.f64_is_nan(x) or crt.f64_is_nan(y)
+    return crt.f64_nan()
+  end
+  if x > y
+    return x - y
+  end
+  0.0
+end
+
+@[nogc]
+def nearbyint_impl(x: F64) -> F64
+  if !crt.f64_is_finite(x)
+    return x
+  end
+  ax = x.fabs()
+  if ax >= 4503599627370496.0
+    return x
+  end
+  fl = ax.floor()
+  diff = ax - fl
+  r = fl
+  if diff > 0.5
+    r = fl + 1.0
+  elsif diff == 0.5
+    fl_int = f64_to_u64_trunc(fl)
+    if (fl_int & 1) != 0
+      r = fl + 1.0
+    end
+  end
+  r.copysign(x)
+end
+
+@[nogc]
+def rint_impl(x: F64) -> F64
+  nearbyint_impl(x)
+end
+
+@[nogc]
+def scalbn_impl(x: F64, n: I32) -> F64
+  crt.ldexp_impl(x, n)
+end
+
+@[nogc]
+def ilogb_impl(x: F64) -> I32
+  if x == 0.0 or crt.f64_is_nan(x)
+    return (-2147483647 - 1)
+  end
+  if !crt.f64_is_finite(x)
+    return 2147483647
+  end
+  e: I32 = 0
+  _ = crt.frexp_impl(x, &e)
+  e - 1
+end
+
+@[nogc]
+def logb_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if x == 0.0
+    return crt.f64_neg_inf()
+  end
+  if !crt.f64_is_finite(x)
+    return crt.f64_pos_inf()
+  end
+  ilogb_impl(x).to_f64
+end
+
+@[nogc]
+def remainder_impl(x: F64, y: F64) -> F64
+  if crt.f64_is_nan(x) or crt.f64_is_nan(y) or !crt.f64_is_finite(x) or y == 0.0
+    return crt.f64_nan()
+  end
+  if !crt.f64_is_finite(y)
+    return x
+  end
+  ay = y.fabs()
+  r = crt.fmod_impl(x, ay)
+  half = ay * 0.5
+  q_int = f64_to_u64_trunc((x.fabs() / ay).floor())
+  odd = (q_int & 1) != 0
+  if r > half or (r == half and odd)
+    r -= ay
+  elsif r < -half or (r == -half and odd)
+    r += ay
+  end
+  r
+end
+
+@[nogc]
+def cabs_impl(z: Complex64) -> F64
+  crt.hypot_impl(z.x, z.y)
+end
+
+@[nogc]
+def cabsf_impl(z: Complex32) -> F32
+  crt.hypotf_impl(z.x, z.y)
+end
+
+@[nogc]
+def fma_impl(x: F64, y: F64, z: F64) -> F64
+  if !crt.f64_is_finite(x) or !crt.f64_is_finite(y) or !crt.f64_is_finite(z)
+    return x * y + z
+  end
+  p = x * y
+  if !crt.f64_is_finite(p)
+    return p + z
+  end
+  split: F64 = 134217729.0
+  cx = split * x
+  xh = cx - (cx - x)
+  xl = x - xh
+  cy = split * y
+  yh = cy - (cy - y)
+  yl = y - yh
+  err = ((xh * yh - p) + xh * yl + xl * yh) + xl * yl
+  (p + z) + err
+end
+
+@[nogc]
+def fmaf_impl(x: F32, y: F32, z: F32) -> F32
+  (x.to_f64 * y.to_f64 + z.to_f64).to_f32
+end
+
+@[nogc]
+def exp2_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if x > 1024.0
+    return crt.f64_pos_inf()
+  end
+  if x < -1075.0
+    return 0.0
+  end
+  kf = x.round()
+  k = kf.to_i32
+  frac = x - kf
+  crt.ldexp_impl(crt.exp_impl(frac * crt.ln2_f64), k)
+end
+
+@[nogc]
+def expm1_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if x.fabs() < 0.0001
+    x2 = x * x
+    return x + x2 * (0.5 + x * ((1.0 / 6.0) + x * ((1.0 / 24.0) + x * (1.0 / 120.0))))
+  end
+  crt.exp_impl(x) - 1.0
+end
+
+@[nogc]
+def log2_impl(x: F64) -> F64
+  crt.log_impl(x) * crt.inv_ln2_f64
+end
+
+@[nogc]
+def log1p_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if x < -1.0
+    crt.set_errno_val(crt.err_edom)
+    return crt.f64_nan()
+  end
+  if x == -1.0
+    crt.set_errno_val(crt.err_erange)
+    return crt.f64_neg_inf()
+  end
+  if x.fabs() < 0.0001
+    s = x / (2.0 + x)
+    s2 = s * s
+    return 2.0 * s * (1.0 + s2 * ((1.0 / 3.0) + s2 * ((1.0 / 5.0) + s2 * (1.0 / 7.0))))
+  end
+  crt.log_impl(1.0 + x)
+end
+
+@[nogc]
+def erfc_positive_large(x: F64) -> F64
+  tiny: F64 = bitcast[F64](0x39B4484CF1166011.to_u64)
+  f: F64 = x
+  c: F64 = x
+  d: F64 = 0.0
+  n: Usize = 1
+  while n < 100
+    an = 0.5 * n.to_f64
+    d = x + an * d
+    if d.fabs() < tiny
+      d = tiny
+    end
+    c = x + an / c
+    if c.fabs() < tiny
+      c = tiny
+    end
+    d = 1.0 / d
+    delta = c * d
+    f *= delta
+    if (delta - 1.0).fabs() < 0.000000000000001
+      break
+    end
+    n += 1
+  end
+  crt.exp_impl(-x * x) / (sqrt_pi_f64 * f)
+end
+
+@[nogc]
+def erf_impl(x: F64) -> F64
+  if crt.f64_is_nan(x) or x == 0.0
+    return x
+  end
+  ax = x.fabs()
+  if ax >= 6.0
+    return 1.0.copysign(x)
+  end
+  if ax <= 2.5
+    term = ax
+    sum = ax
+    x2 = ax * ax
+    k: Usize = 1
+    while k < 60
+      kf = k.to_f64
+      term *= -x2 / kf
+      add = term / (2.0 * kf + 1.0)
+      sum += add
+      if add.fabs() <= 0.0000000000000001 * sum.fabs()
+        break
+      end
+      k += 1
+    end
+    return (sum * (2.0 / sqrt_pi_f64)).copysign(x)
+  end
+  (1.0 - erfc_positive_large(ax)).copysign(x)
+end
+
+@[nogc]
+def erfc_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if x < 0.0
+    return 2.0 - erfc_impl(-x)
+  end
+  if x > 27.5
+    return 0.0
+  end
+  if x <= 2.5
+    return 1.0 - erf_impl(x)
+  end
+  erfc_positive_large(x)
+end
+
+@[nogc]
+def lanczos_sum(z: F64) -> F64
+  acc: F64 = 0.99999999999980993
+  acc += 676.5203681218851 / (z + 1.0)
+  acc += -1259.1392167224028 / (z + 2.0)
+  acc += 771.32342877765313 / (z + 3.0)
+  acc += -176.61502916214059 / (z + 4.0)
+  acc += 12.507343278686905 / (z + 5.0)
+  acc += -0.13857109526572012 / (z + 6.0)
+  acc += 0.0000099843695780195716 / (z + 7.0)
+  acc + 0.00000015056327351493116 / (z + 8.0)
+end
+
+@[nogc]
+def tgamma_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if x == 0.0
+    return crt.f64_pos_inf().copysign(x)
+  end
+  if x < 0.0
+    if !crt.f64_is_finite(x) or x.trunc() == x
+      return crt.f64_nan()
+    end
+    return hm.pi_f64 / (hm.f64_sin(hm.pi_f64 * x) * tgamma_impl(1.0 - x))
+  end
+  if !crt.f64_is_finite(x)
+    return x
+  end
+  if x > 171.624
+    crt.set_errno_val(crt.err_erange)
+    return crt.f64_pos_inf()
+  end
+  if x.trunc() == x and x <= 21.0
+    n = x.to_i32
+    acc: F64 = 1.0
+    k: I32 = 2
+    while k < n
+      acc *= k.to_f64
+      k += 1
+    end
+    return acc
+  end
+  z = x - 1.0
+  acc = lanczos_sum(z)
+  t = z + 7.5
+  sqrt_val = (2.0 * hm.pi_f64).sqrt()
+  sqrt_val * crt.pow_impl(t, z + 0.5) * crt.exp_impl(-t) * acc
+end
+
+@[nogc]
+def lgamma_impl(x: F64) -> F64
+  if crt.f64_is_nan(x)
+    return x
+  end
+  if !crt.f64_is_finite(x)
+    return crt.f64_pos_inf()
+  end
+  if x <= 0.0 and x.trunc() == x
+    return crt.f64_pos_inf()
+  end
+  if x < 0.5
+    s = hm.f64_sin(hm.pi_f64 * x).fabs()
+    return crt.log_impl(hm.pi_f64 / s) - lgamma_impl(1.0 - x)
+  end
+  z = x - 1.0
+  acc = lanczos_sum(z)
+  t = z + 7.5
+  0.5 * crt.log_impl(2.0 * hm.pi_f64) + (z + 0.5) * crt.log_impl(t) - t + crt.log_impl(acc)
+end
+
+@[nogc]
+def modff_impl(x: F32, iptr_opt: Ptr[F32]?) -> F32
+  di: F64 = 0.0
+  df = crt.modf_impl(x.to_f64, bitcast[Ptr[F64]?](&di))
+  if iptr_opt != nil
+    bitcast[Ptr[F32]](iptr_opt).* = di.to_f32
+  end
+  df.to_f32
+end
+
+@[nogc]
+def ldexpf_impl(x: F32, e: I32) -> F32
+  crt.ldexp_impl(x.to_f64, e).to_f32
+end
+
+@[nogc]
+def frexpf_impl(x: F32, exp_opt: Ptr[I32]?) -> F32
+  crt.frexp_impl(x.to_f64, exp_opt).to_f32
+end
+
+@[nogc]
+def fmodf_impl(x: F32, y: F32) -> F32
+  crt.fmod_impl(x.to_f64, y.to_f64).to_f32
+end
+
+@[nogc]
+def sqrtf_impl(x: F32) -> F32
+  if (bitcast[U32](x) & 0x7FFFFFFF.to_u32) == 0
+    return x
+  end
+  if x < 0.0.to_f32
+    crt.set_errno_val(crt.err_edom)
+    return crt.f64_nan().to_f32
+  end
+  x.sqrt()
+end
+
+@[nogc]
+def expf_impl(x: F32) -> F32
+  crt.exp_impl(x.to_f64).to_f32
+end
+
+@[nogc]
+def logf_impl(x: F32) -> F32
+  crt.log_impl(x.to_f64).to_f32
+end
+
+@[nogc]
+def log10f_impl(x: F32) -> F32
+  crt.log10_impl(x.to_f64).to_f32
+end
+
+@[nogc]
+def powf_impl(x: F32, y: F32) -> F32
+  crt.pow_impl(x.to_f64, y.to_f64).to_f32
+end
+
+@[nogc]
+def sinf_impl(x: F32) -> F32
+  hm.f64_sin(x.to_f64).to_f32
+end
+
+@[nogc]
+def cosf_impl(x: F32) -> F32
+  hm.f64_cos(x.to_f64).to_f32
+end
+
+@[nogc]
+def tanf_impl(x: F32) -> F32
+  hm.f64_tan(x.to_f64).to_f32
+end
+
+@[nogc]
+def atanf_impl(x: F32) -> F32
+  hm.f64_atan(x.to_f64).to_f32
+end
+
+@[nogc]
+def atan2f_impl(y: F32, x: F32) -> F32
+  hm.f64_atan2(y.to_f64, x.to_f64).to_f32
+end
+
+@[nogc]
+def asinf_impl(x: F32) -> F32
+  crt.asin_impl(x.to_f64).to_f32
+end
+
+@[nogc]
+def acosf_impl(x: F32) -> F32
+  crt.acos_impl(x.to_f64).to_f32
+end
+
+# ============================================================================
+# Runtime Control: Onexit Tables, Signals, FP Control, Threads, Argv/Env
+# ============================================================================
+
+@[nogc]
+def initialize_onexit_table_impl(table_opt: Ptr[OnexitTable]?) -> I32
+  if table_opt == nil
+    return -1
+  end
+  t = bitcast[Ptr[OnexitTable]](table_opt)
+  cap: Usize = 32
+  ptr_sz = sizeof[Ptr[Void]?]()
+  mem_opt = crt.calloc_impl(cap, ptr_sz)
+  if mem_opt == nil
+    return -1
+  end
+  mem = bitcast[Ptr[Ptr[Void]?]](mem_opt)
+  t.first = mem
+  t.last = mem
+  t.end_p = bitcast[Ptr[Ptr[Void]?]?](bitcast[Usize](mem) + cap * ptr_sz)
+  0
+end
+
+@[nogc]
+def register_onexit_function_impl(table_opt: Ptr[OnexitTable]?, func_opt: Ptr[Void]?) -> I32
+  if table_opt == nil
+    return -1
+  end
+  t = bitcast[Ptr[OnexitTable]](table_opt)
+  if t.first == nil or t.last == nil or t.end_p == nil
+    if initialize_onexit_table_impl(table_opt) != 0
+      return -1
+    end
+  end
+  ptr_sz = sizeof[Ptr[Void]?]()
+  first_a = bitcast[Usize](t.first)
+  last_a = bitcast[Usize](t.last)
+  end_a = bitcast[Usize](t.end_p)
+  count = (last_a - first_a) / ptr_sz
+  cap = (end_a - first_a) / ptr_sz
+  if count >= cap
+    new_cap = cap * 2
+    new_mem_opt = crt.realloc_impl(bitcast[Ptr[Void]?](first_a), new_cap * ptr_sz)
+    if new_mem_opt == nil
+      return -1
+    end
+    nm = bitcast[Usize](new_mem_opt)
+    t.first = bitcast[Ptr[Ptr[Void]?]?](nm)
+    t.last = bitcast[Ptr[Ptr[Void]?]?](nm + count * ptr_sz)
+    t.end_p = bitcast[Ptr[Ptr[Void]?]?](nm + new_cap * ptr_sz)
+    last_a = nm + count * ptr_sz
+  end
+  slot = last_a.as_ptr[Ptr[Void]?]
+  slot.* = func_opt
+  t.last = bitcast[Ptr[Ptr[Void]?]?](last_a + ptr_sz)
+  0
+end
+
+@[nogc]
+def execute_onexit_table_impl(table_opt: Ptr[OnexitTable]?) -> I32
+  if table_opt == nil
+    return -1
+  end
+  t = bitcast[Ptr[OnexitTable]](table_opt)
+  if t.first == nil or t.last == nil
+    return 0
+  end
+  ptr_sz = sizeof[Ptr[Void]?]()
+  first_a = bitcast[Usize](t.first)
+  last_a = bitcast[Usize](t.last)
+  first_p = bitcast[Ptr[Ptr[Void]?]](first_a)
+  count: Usize = 0
+  if last_a > first_a
+    count = (last_a - first_a) / ptr_sz
+  end
+  while count > 0
+    count -= 1
+    fn_opt = first_p[count]
+    if fn_opt != nil
+      cb = bitcast[@[nogc] @[callconv("c")] Fn() -> I32](fn_opt)
+      _ = cb()
+    end
+    first_p[count] = nil
+  end
+  crt.free_impl(bitcast[Ptr[Void]?](first_a))
+  t.first = nil
+  t.last = nil
+  t.end_p = nil
+  0
+end
+
+@[nogc]
+def signal_impl(sig: I32, handler: Usize) -> Usize
+  if sig <= 0 or sig.to_usize >= max_signals
+    crt.set_errno_val(crt.err_einval)
+    return (~0.to_usize)
+  end
+  abi.spin_lock(&g_sig_lock)
+  idx = sig.to_usize
+  prev = g_sig_handlers[idx]
+  g_sig_handlers[idx] = handler
+  abi.spin_unlock(&g_sig_lock)
+  prev
+end
+
+@[nogc]
+def raise_impl(sig: I32) -> I32
+  if sig <= 0 or sig.to_usize >= max_signals
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  abi.spin_lock(&g_sig_lock)
+  idx = sig.to_usize
+  h = g_sig_handlers[idx]
+  if h != sig_dfl_val and h != sig_ign_val
+    g_sig_handlers[idx] = sig_dfl_val
+  end
+  abi.spin_unlock(&g_sig_lock)
+  err_marker = ~0.to_usize
+  if h != sig_dfl_val and h != sig_ign_val and h != err_marker
+    cb = bitcast[@[nogc] @[callconv("c")] Fn(I32) -> Void](h)
+    cb(sig)
+  end
+  0
+end
+
+@[nogc]
+def controlfp_impl(new_val: U32, mask: U32) -> U32
+  abi.spin_lock(&g_fp_lock)
+  g_fp_control = (g_fp_control & (~mask)) | (new_val & mask)
+  res = g_fp_control
+  abi.spin_unlock(&g_fp_lock)
+  res
+end
+
+@[nogc]
+def controlfp_s_impl(cur_opt: Ptr[U32]?, new_val: U32, mask: U32) -> I32
+  updated = controlfp_impl(new_val, mask)
+  if cur_opt != nil
+    bitcast[Ptr[U32]](cur_opt).* = updated
+  end
+  0
+end
+
+@[nogc]
+def clearfp_impl() -> U32
+  abi.spin_lock(&g_fp_lock)
+  prev = g_fp_status
+  g_fp_status = 0
+  abi.spin_unlock(&g_fp_lock)
+  prev
+end
+
+@[nogc]
+def statusfp_impl() -> U32
+  abi.spin_lock(&g_fp_lock)
+  res = g_fp_status
+  abi.spin_unlock(&g_fp_lock)
+  res
+end
+
+@[nogc]
+def beginthreadex_impl(
+  _sec: Ptr[Void]?,
+  _stack_size: U32,
+  start_opt: Ptr[Void]?,
+  arglist: Ptr[Void]?,
+  initflag: U32,
+  thrdaddr_opt: Ptr[U32]?
+) -> Usize
+  if start_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return 0
+  end
+  abi.spin_lock(&g_thread_lock)
+  tid = g_next_tid
+  g_next_tid += 1
+  abi.spin_unlock(&g_thread_lock)
+  if thrdaddr_opt != nil
+    bitcast[Ptr[U32]](thrdaddr_opt).* = tid
+  end
+  if (initflag & create_suspended) == 0
+    proc = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32](start_opt)
+    rc = proc(arglist)
+    abi.spin_lock(&g_thread_lock)
+    g_last_thread_exit = rc
+    abi.spin_unlock(&g_thread_lock)
+  end
+  tid.to_usize + 0x1000
+end
+
+@[nogc]
+def endthreadex_impl(retval: U32) -> Void
+  abi.spin_lock(&g_thread_lock)
+  g_last_thread_exit = retval
+  abi.spin_unlock(&g_thread_lock)
+end
+
+@[nogc]
+def ensure_argv_env_inited() -> Void
+  abi.spin_lock(&g_thread_lock)
+  if !g_argv_inited
+    g_argv_narrow[0] = bitcast[Ptr[U8]?]("vodka.exe".cstr)
+    g_argv_wide[0] = bitcast[Ptr[U16]?](&g_argv_wide_buf[0])
+    g_env_narrow[0] = bitcast[Ptr[U8]?]("VODKA_RUNTIME=1".cstr)
+    g_env_wide[0] = bitcast[Ptr[U16]?](&g_env_wide_buf[0])
+    g_argv_narrow_ptr = &g_argv_narrow[0]
+    g_argv_wide_ptr = &g_argv_wide[0]
+    g_argv_inited = true
+  end
+  abi.spin_unlock(&g_thread_lock)
+end
+
+@[nogc]
+def configure_narrow_argv_impl(_mode: I32) -> I32
+  ensure_argv_env_inited()
+  0
+end
+
+@[nogc]
+def configure_wide_argv_impl(_mode: I32) -> I32
+  ensure_argv_env_inited()
+  0
+end
+
+@[nogc]
+def get_initial_narrow_env_impl() -> Ptr[Ptr[U8]?]
+  ensure_argv_env_inited()
+  &g_env_narrow[0]
+end
+
+@[nogc]
+def get_initial_wide_env_impl() -> Ptr[Ptr[U16]?]
+  ensure_argv_env_inited()
+  &g_env_wide[0]
+end
+
+@[nogc]
+def argc_ptr() -> Ptr[I32]
+  ensure_argv_env_inited()
+  &g_argc
+end
+
+@[nogc]
+def argv_ptr() -> Ptr[Ptr[Ptr[U8]?]?]
+  ensure_argv_env_inited()
+  &g_argv_narrow_ptr
+end
+
+@[nogc]
+def wargv_ptr() -> Ptr[Ptr[Ptr[U16]?]?]
+  ensure_argv_env_inited()
+  &g_argv_wide_ptr
+end

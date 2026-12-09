@@ -1,0 +1,2720 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# NT VEH, Context Capture (inline asm), Bitmap, CRC32, PRNG, 1601 FILETIME/QPC (inline asm),
+# DOS/NT Paths, NLS/Locale/CodePages, Atom Table, Environment Table, Version, and Pointer Encoding.
+
+import "common/pe_abi" as abi
+import "core/nt_types" as ntt
+
+# =============================================================================
+# Bit & Rotation Helpers
+# =============================================================================
+
+@[nogc]
+def rotl_usize(v: Usize, bits: U32) -> Usize
+  w = (sizeof[Usize]() * 8).to_u32
+  s = bits % w
+  if s == 0
+    return v
+  end
+  (v << s) | (v >> (w - s))
+end
+
+@[nogc]
+def rotr_usize(v: Usize, bits: U32) -> Usize
+  w = (sizeof[Usize]() * 8).to_u32
+  s = bits % w
+  if s == 0
+    return v
+  end
+  (v >> s) | (v << (w - s))
+end
+
+@[nogc]
+def ctz_u32(v: U32) -> U32
+  i: U32 = 0
+  while i < 32
+    if (v & (1.to_u32 << i)) != 0
+      return i
+    end
+    i += 1
+  end
+  32
+end
+
+@[nogc]
+def popcount_u32(v: U32) -> U32
+  x = v
+  cnt: U32 = 0
+  while x != 0
+    x &= x - 1
+    cnt += 1
+  end
+  cnt
+end
+
+@[nogc]
+def upcase_char(c: U16) -> U16
+  if c >= 97 and c <= 122
+    return c - 32
+  end
+  c
+end
+
+@[nogc]
+def downcase_char(c: U16) -> U16
+  if c >= 65 and c <= 90
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def ascii_lower(c: U8) -> U8
+  if c >= 65 and c <= 90
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def is_slash(c: U16) -> Bool
+  c == 92 or c == 47
+end
+
+@[nogc]
+def is_ascii_alpha(c: U16) -> Bool
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+# =============================================================================
+# VEH & Context Capture
+# =============================================================================
+
+const exception_continue_search: I32 = 0
+const exception_continue_execution: I32 = -1
+const max_veh: Usize = 32
+
+struct VehNode
+  in_use: Bool
+  handler: Ptr[Void]?
+  order: U64
+end
+
+g_veh_lock: U32 = 0
+g_veh_nodes: StaticArray[VehNode, 32] = StaticArray[VehNode, 32].zero()
+g_veh_seq_hi: U64 = 0x80000000
+g_veh_seq_lo: U64 = 0x80000000
+
+@[nogc]
+def rtl_add_vectored_exception_handler(first: U32, handler: Ptr[Void]?) -> Ptr[Void]?
+  if handler == nil
+    return nil
+  end
+  abi.spin_lock(&g_veh_lock)
+  i: Usize = 0
+  while i < max_veh
+    if !g_veh_nodes[i].in_use
+      ord: U64 = 0
+      if first != 0
+        g_veh_seq_lo -= 1
+        ord = g_veh_seq_lo
+      else
+        g_veh_seq_hi += 1
+        ord = g_veh_seq_hi
+      end
+      g_veh_nodes[i].in_use = true
+      g_veh_nodes[i].handler = handler
+      g_veh_nodes[i].order = ord
+      res = bitcast[Ptr[Void]?](&g_veh_nodes[i])
+      abi.spin_unlock(&g_veh_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_veh_lock)
+  nil
+end
+
+@[nogc]
+def rtl_remove_vectored_exception_handler(handle: Ptr[Void]?) -> U32
+  if handle == nil
+    return 0
+  end
+  base_addr = bitcast[Usize](&g_veh_nodes[0])
+  end_addr = base_addr + max_veh * sizeof[VehNode]()
+  addr = bitcast[Usize](handle)
+  if addr < base_addr or addr >= end_addr
+    return 0
+  end
+  abi.spin_lock(&g_veh_lock)
+  node = bitcast[Ptr[VehNode]](handle)
+  if !node.in_use
+    abi.spin_unlock(&g_veh_lock)
+    return 0
+  end
+  node.in_use = false
+  node.handler = nil
+  abi.spin_unlock(&g_veh_lock)
+  1
+end
+
+@[nogc]
+def rtl_dispatch_vectored_exception(info: Ptr[ExceptionPointers]) -> I32
+  snapshot: StaticArray[VehNode, 32] = StaticArray[VehNode, 32].zero()
+  count: Usize = 0
+
+  abi.spin_lock(&g_veh_lock)
+  idx: Usize = 0
+  while idx < max_veh
+    if g_veh_nodes[idx].in_use and g_veh_nodes[idx].handler != nil
+      snapshot[count] = g_veh_nodes[idx]
+      count += 1
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_veh_lock)
+
+  i: Usize = 1
+  while i < count
+    key = snapshot[i]
+    j = i
+    while j > 0 and snapshot[j - 1].order > key.order
+      snapshot[j] = snapshot[j - 1]
+      j -= 1
+    end
+    snapshot[j] = key
+    i += 1
+  end
+
+  k: Usize = 0
+  while k < count
+    hp = snapshot[k].handler
+    if hp != nil
+      cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[ExceptionPointers]) -> I32](hp)
+      res = cb(info)
+      if res == exception_continue_execution
+        return exception_continue_execution
+      end
+    end
+    k += 1
+  end
+  exception_continue_search
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def capture_arch_context(ctx: Ptr[Context]) -> Void
+  ctx.ip = asm[U64]("leaq (%rip), $0", "=r")
+  ctx.sp = asm[U64]("movq %rsp, $0", "=r")
+  ctx.fp = asm[U64]("movq %rbp, $0", "=r")
+  ctx.regs[0] = asm[U64]("movq %rbx, $0", "=r")
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def capture_arch_context(ctx: Ptr[Context]) -> Void
+  ctx.ip = asm[U64]("adr $0, .", "=r")
+  ctx.sp = asm[U64]("mov $0, sp", "=r")
+  ctx.fp = asm[U64]("mov $0, x29", "=r")
+  ctx.regs[0] = asm[U64]("mov $0, x30", "=r")
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "aarch64")))]
+@[nogc]
+def capture_arch_context(ctx: Ptr[Context]) -> Void
+  ctx.ip = bitcast[Usize](&rtl_capture_context).to_u64
+  ctx.sp = bitcast[Usize](ctx).to_u64
+  ctx.fp = bitcast[Usize](ctx).to_u64
+end
+
+@[nogc]
+def rtl_capture_context(ctx: Ptr[Context]) -> Void
+  p = bitcast[Ptr[U8]](ctx)
+  i: Usize = 0
+  sz = sizeof[Context]()
+  while i < sz
+    p[i] = 0
+    i += 1
+  end
+  ctx.context_flags = 0x0010000F
+  capture_arch_context(ctx)
+end
+
+@[nogc]
+def rtl_unwind(a0: Ptr[Void]?, a1: Ptr[Void]?, a2: Ptr[ExceptionRecord]?, a3: Ptr[Void]?) -> Void
+  _ = a0
+  _ = a1
+  _ = a2
+  _ = a3
+end
+
+@[nogc]
+def rtl_capture_stack_back_trace(
+  frames_to_skip: U32,
+  frames_to_capture: U32,
+  back_trace: Ptr[Ptr[Void]?]?,
+  back_trace_hash: Ptr[U32]?
+) -> U16
+  if back_trace == nil or frames_to_capture == 0
+    return 0
+  end
+  if frames_to_skip > 0
+    if back_trace_hash != nil
+      bitcast[Ptr[U32]](back_trace_hash).* = 0
+    end
+    return 0
+  end
+  ctx = Context.zero()
+  rtl_capture_context(&ctx)
+  ret = ctx.ip.to_usize
+  bitcast[Ptr[Ptr[Void]?]](back_trace)[0] = bitcast[Ptr[Void]?](ret)
+  if back_trace_hash != nil
+    bitcast[Ptr[U32]](back_trace_hash).* = (ret ^ (ret >> 16)).to_u32
+  end
+  1
+end
+
+# =============================================================================
+# RTL_BITMAP, CRC-32, PRNG, 64-by-32 Divide
+# =============================================================================
+
+@[nogc]
+def initialize_bitmap(bm: Ptr[RtlBitmap], buffer: Ptr[U32]?, size_in_bits: U32) -> Void
+  bm.size_of_bitmap = size_in_bits
+  bm.buffer = buffer
+end
+
+@[nogc]
+def set_bits(bm: Ptr[RtlBitmap], start_idx: U32, count: U32) -> Void
+  if bm.buffer == nil or start_idx >= bm.size_of_bitmap
+    return
+  end
+  buf = bitcast[Ptr[U32]](bm.buffer)
+  end_idx = bm.size_of_bitmap
+  if count < bm.size_of_bitmap - start_idx
+    end_idx = start_idx + count
+  end
+  i = start_idx
+  while i < end_idx
+    idx = (i >> 5).to_usize
+    buf[idx] |= (1.to_u32 << (i & 31))
+    i += 1
+  end
+end
+
+@[nogc]
+def clear_bits(bm: Ptr[RtlBitmap], start_idx: U32, count: U32) -> Void
+  if bm.buffer == nil or start_idx >= bm.size_of_bitmap
+    return
+  end
+  buf = bitcast[Ptr[U32]](bm.buffer)
+  end_idx = bm.size_of_bitmap
+  if count < bm.size_of_bitmap - start_idx
+    end_idx = start_idx + count
+  end
+  i = start_idx
+  while i < end_idx
+    idx = (i >> 5).to_usize
+    mask = 0xFFFFFFFF.to_u32 ^ (1.to_u32 << (i & 31))
+    buf[idx] &= mask
+    i += 1
+  end
+end
+
+@[nogc]
+def are_bits_set(bm: Ptr[RtlBitmap], start_idx: U32, length: U32) -> U8
+  if bm.buffer == nil or length == 0
+    return 0
+  end
+  if start_idx >= bm.size_of_bitmap or length > bm.size_of_bitmap - start_idx
+    return 0
+  end
+  buf = bitcast[Ptr[U32]](bm.buffer)
+  i = start_idx
+  end_idx = start_idx + length
+  while i < end_idx
+    if (buf[(i >> 5).to_usize] & (1.to_u32 << (i & 31))) == 0
+      return 0
+    end
+    i += 1
+  end
+  1
+end
+
+@[nogc]
+def are_bits_clear(bm: Ptr[RtlBitmap], start_idx: U32, length: U32) -> U8
+  if bm.buffer == nil or length == 0
+    return 0
+  end
+  if start_idx >= bm.size_of_bitmap or length > bm.size_of_bitmap - start_idx
+    return 0
+  end
+  buf = bitcast[Ptr[U32]](bm.buffer)
+  i = start_idx
+  end_idx = start_idx + length
+  while i < end_idx
+    if (buf[(i >> 5).to_usize] & (1.to_u32 << (i & 31))) != 0
+      return 0
+    end
+    i += 1
+  end
+  1
+end
+
+@[nogc]
+def number_of_set_bits(bm: Ptr[RtlBitmap]) -> U32
+  if bm.buffer == nil
+    return 0
+  end
+  buf = bitcast[Ptr[U32]](bm.buffer)
+  full_words = (bm.size_of_bitmap >> 5).to_usize
+  rem_bits = bm.size_of_bitmap & 31
+  total: U32 = 0
+  w: Usize = 0
+  while w < full_words
+    total += popcount_u32(buf[w])
+    w += 1
+  end
+  if rem_bits != 0
+    mask = (1.to_u32 << rem_bits) - 1
+    total += popcount_u32(buf[full_words] & mask)
+  end
+  total
+end
+
+@[nogc]
+def find_clear_bits_and_set(bm: Ptr[RtlBitmap], number_to_find: U32, hint_index: U32) -> U32
+  if bm.buffer == nil
+    return 0xFFFFFFFF
+  end
+  if number_to_find == 0
+    if hint_index < bm.size_of_bitmap
+      return hint_index
+    end
+    return 0
+  end
+  if number_to_find > bm.size_of_bitmap
+    return 0xFFFFFFFF
+  end
+  buf = bitcast[Ptr[U32]](bm.buffer)
+  start_hint: U32 = 0
+  if hint_index < bm.size_of_bitmap
+    start_hint = hint_index
+  end
+
+  # Pass 1: [start_hint .. size_of_bitmap], Pass 2: [0 .. min(size, start_hint + n - 1)]
+  p1_s = start_hint
+  p1_e = bm.size_of_bitmap
+  p2_s: U32 = 0
+  p2_e = bm.size_of_bitmap
+  if (number_to_find - 1) < bm.size_of_bitmap - start_hint
+    p2_e = start_hint + (number_to_find - 1)
+  end
+
+  pass: Usize = 0
+  while pass < 2
+    rs = p1_s
+    re = p1_e
+    if pass == 1
+      rs = p2_s
+      re = p2_e
+    end
+    run_start = rs
+    run_len: U32 = 0
+    i = rs
+    while i < re
+      bit_is_set = (buf[(i >> 5).to_usize] & (1.to_u32 << (i & 31))) != 0
+      if !bit_is_set
+        if run_len == 0
+          run_start = i
+        end
+        run_len += 1
+        if run_len == number_to_find
+          set_bits(bm, run_start, number_to_find)
+          return run_start
+        end
+      else
+        run_len = 0
+      end
+      i += 1
+    end
+    pass += 1
+  end
+  0xFFFFFFFF
+end
+
+g_crc32_lock: U32 = 0
+g_crc32_inited: U32 = 0
+g_crc32_table: StaticArray[U32, 256] = StaticArray[U32, 256].zero()
+
+@[nogc]
+def ensure_crc32_table() -> Void
+  if (&g_crc32_inited).atomic_load(abi.ord_acquire) != 0
+    return
+  end
+  abi.spin_lock(&g_crc32_lock)
+  if (&g_crc32_inited).atomic_load(abi.ord_monotonic) == 0
+    i: Usize = 0
+    while i < 256
+      c = i.to_u32
+      b: Usize = 0
+      while b < 8
+        if (c & 1) != 0
+          c = (c >> 1) ^ 0xEDB88320
+        else
+          c = c >> 1
+        end
+        b += 1
+      end
+      g_crc32_table[i] = c
+      i += 1
+    end
+    (&g_crc32_inited).atomic_store(1.to_u32, abi.ord_release)
+  end
+  abi.spin_unlock(&g_crc32_lock)
+end
+
+@[nogc]
+def rtl_compute_crc32(partial_crc: U32, buffer: Ptr[U8]?, length: Usize) -> U32
+  if buffer == nil
+    return partial_crc
+  end
+  ensure_crc32_table()
+  ptr = bitcast[Ptr[U8]](buffer)
+  crc: U32 = 0xFFFFFFFF.to_u32 ^ partial_crc
+  i: Usize = 0
+  while i < length
+    idx = ((crc ^ ptr[i].to_u32) & 0xFF).to_usize
+    crc = g_crc32_table[idx] ^ (crc >> 8)
+    i += 1
+  end
+  0xFFFFFFFF.to_u32 ^ crc
+end
+
+@[nogc]
+def rtl_uniform(seed: Ptr[U32]) -> U32
+  prod: U64 = seed.*.to_u64 * 0x7FFFFFED.to_u64 + 0x7FFFFFC3.to_u64
+  nxt: U32 = (prod % 0x7FFFFFFF.to_u64).to_u32
+  seed.* = nxt
+  nxt
+end
+
+@[nogc]
+def rtl_random_ex(seed: Ptr[U32]) -> U32
+  rtl_uniform(seed)
+end
+
+@[nogc]
+def rtl_extended_large_integer_divide(dividend: U64, divisor: U32, remainder: Ptr[U32]?) -> U64
+  if divisor == 0
+    if remainder != nil
+      bitcast[Ptr[U32]](remainder).* = 0
+    end
+    return 0
+  end
+  d64 = divisor.to_u64
+  q = dividend / d64
+  if remainder != nil
+    bitcast[Ptr[U32]](remainder).* = (dividend % d64).to_u32
+  end
+  q
+end
+
+# =============================================================================
+# 1601 FILETIME Calendar Math & High-Res QPC (Inline Asm)
+# =============================================================================
+
+const ticks_per_ms: I64 = 10000
+const ticks_per_sec: I64 = 10000000
+const ticks_per_day: I64 = 864000000000
+const days_1601_to_1970: I64 = 134774
+const base_filetime_2026: I64 = 134116992000000000
+
+@[nogc]
+def div_floor_i64(a: I64, b: I64) -> I64
+  q = a / b
+  r = a % b
+  if r != 0 and ((r < 0) != (b < 0))
+    q -= 1
+  end
+  q
+end
+
+@[nogc]
+def mod_pos_i64(a: I64, b: I64) -> I64
+  r = a % b
+  if r < 0
+    r += b
+  end
+  r
+end
+
+@[nogc]
+def is_leap_year(y: I32) -> Bool
+  (mod_pos_i64(y.to_i64, 4) == 0 and mod_pos_i64(y.to_i64, 100) != 0) or mod_pos_i64(y.to_i64, 400) == 0
+end
+
+@[nogc]
+def days_in_month(y: I32, m: I32) -> I32
+  if m == 1 or m == 3 or m == 5 or m == 7 or m == 8 or m == 10 or m == 12
+    return 31
+  elsif m == 4 or m == 6 or m == 9 or m == 11
+    return 30
+  elsif m == 2
+    if is_leap_year(y)
+      return 29
+    end
+    return 28
+  end
+  0
+end
+
+@[nogc]
+def rtl_time_to_time_fields(time_ptr: Ptr[I64], fields: Ptr[TimeFields]) -> Void
+  ticks: I64 = time_ptr.*
+  if ticks < 0
+    ticks = 0
+  end
+  days_since_1601 = ticks / ticks_per_day
+  rem_day = ticks % ticks_per_day
+
+  total_ms = rem_day / ticks_per_ms
+  ms = (total_ms % 1000).to_i16
+  total_sec = total_ms / 1000
+  sec = (total_sec % 60).to_i16
+  total_min = total_sec / 60
+  minute = (total_min % 60).to_i16
+  hour = (total_min / 60).to_i16
+
+  z: I64 = days_since_1601 - days_1601_to_1970 + 719468
+  era = div_floor_i64(z, 146097)
+  doe = (z - era * 146097).to_u64
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe.to_i64 + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  m = mp - 9
+  if mp < 10
+    m = mp + 3
+  end
+  year = y
+  if m <= 2
+    year = y + 1
+  end
+  weekday = mod_pos_i64(days_since_1601 + 1, 7).to_i16
+
+  fields.year = year.to_i16
+  fields.month = m.to_i16
+  fields.day = d.to_i16
+  fields.hour = hour
+  fields.minute = minute
+  fields.second = sec
+  fields.milliseconds = ms
+  fields.weekday = weekday
+end
+
+@[nogc]
+def rtl_time_fields_to_time(fields: Ptr[TimeFields], time_out: Ptr[I64]) -> U8
+  if fields.year < 1601 or fields.year > 9999
+    return 0
+  end
+  if fields.month < 1 or fields.month > 12
+    return 0
+  end
+  if fields.day < 1 or fields.day.to_i32 > days_in_month(fields.year.to_i32, fields.month.to_i32)
+    return 0
+  end
+  if fields.hour < 0 or fields.hour > 23 or fields.minute < 0 or fields.minute > 59 or fields.second < 0 or fields.second > 59 or fields.milliseconds < 0 or fields.milliseconds > 999
+    return 0
+  end
+  y_adj: I64 = fields.year.to_i64
+  if fields.month <= 2
+    y_adj -= 1
+  end
+  era = div_floor_i64(y_adj, 400)
+  yoe = (y_adj - era * 400).to_u64
+  m_adj: U64 = 0
+  if fields.month > 2
+    m_adj = (fields.month - 3).to_u64
+  else
+    m_adj = (fields.month + 9).to_u64
+  end
+  doy = (153 * m_adj + 2) / 5 + fields.day.to_u64 - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  days_since_1970 = era * 146097 + doe.to_i64 - 719468
+  days_since_1601 = days_since_1970 + days_1601_to_1970
+
+  day_ticks = days_since_1601 * ticks_per_day
+  tod_ms: I64 = (((fields.hour.to_i64 * 60 + fields.minute.to_i64) * 60) + fields.second.to_i64) * 1000 + fields.milliseconds.to_i64
+  time_out.* = day_ticks + tod_ms * ticks_per_ms
+  1
+end
+
+g_qpc_lock: U32 = 0
+g_qpc_last: U64 = 1
+g_qpc_origin: U64 = 0
+
+@[repr(C)]
+struct TscRegs
+  eax: U32
+  edx: U32
+end
+
+@[cfg(any(arch = "x86_64", arch = "i386"))]
+@[nogc]
+def read_hardware_counter() -> U64
+  r = asm[TscRegs]("rdtsc", "={eax},={edx},~{dirflag},~{fpsr},~{flags}")
+  (r.edx.to_u64 << 32) | r.eax.to_u64
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def read_hardware_counter() -> U64
+  asm[U64]("mrs $0, cntvct_el0", "=r")
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "i386", arch = "aarch64")))]
+@[nogc]
+def read_hardware_counter() -> U64
+  0
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def read_arm_cntfrq() -> U64
+  asm[U64]("mrs $0, cntfrq_el0", "=r")
+end
+
+@[cfg(not(arch = "aarch64"))]
+@[nogc]
+def read_arm_cntfrq() -> U64
+  0
+end
+
+@[nogc]
+def query_performance_counter(out: Ptr[I64]) -> Bool
+  raw = read_hardware_counter()
+  abi.spin_lock(&g_qpc_lock)
+  nxt = g_qpc_last + 1
+  if raw > g_qpc_last
+    nxt = raw
+  end
+  g_qpc_last = nxt
+  if g_qpc_origin == 0
+    g_qpc_origin = nxt
+  end
+  abi.spin_unlock(&g_qpc_lock)
+  out.* = (nxt & 0x7FFFFFFFFFFFFFFF.to_u64).to_i64
+  true
+end
+
+@[nogc]
+def query_performance_frequency(out: Ptr[I64]) -> Bool
+  if Target.arch == "aarch64"
+    freq = read_arm_cntfrq()
+    if freq != 0
+      out.* = (freq & 0x7FFFFFFFFFFFFFFF.to_u64).to_i64
+      return true
+    end
+  end
+  out.* = 10000000
+  true
+end
+
+@[nogc]
+def query_system_time_ticks() -> I64
+  qpc: I64 = 0
+  _ = query_performance_counter(&qpc)
+  abi.spin_lock(&g_qpc_lock)
+  origin = g_qpc_origin
+  abi.spin_unlock(&g_qpc_lock)
+  uq = qpc.to_u64
+  delta: I64 = 0
+  if uq > origin
+    delta = ((uq - origin) >> 8).to_i64
+  end
+  base_filetime_2026 + delta
+end
+
+@[nogc]
+def get_system_time_as_file_time(ft: Ptr[FileTime]) -> Void
+  ticks = query_system_time_ticks().to_u64
+  ft.dw_low_date_time = ticks.to_u32
+  ft.dw_high_date_time = (ticks >> 32).to_u32
+end
+
+@[nogc]
+def file_time_to_system_time(ft: Ptr[FileTime], st: Ptr[SystemTime]) -> Bool
+  ticks = ((ft.dw_high_date_time.to_u64 << 32) | ft.dw_low_date_time.to_u64).to_i64
+  if ticks < 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  tf = TimeFields.zero()
+  rtl_time_to_time_fields(&ticks, &tf)
+  st.w_year = tf.year.to_u16
+  st.w_month = tf.month.to_u16
+  st.w_day_of_week = tf.weekday.to_u16
+  st.w_day = tf.day.to_u16
+  st.w_hour = tf.hour.to_u16
+  st.w_minute = tf.minute.to_u16
+  st.w_second = tf.second.to_u16
+  st.w_milliseconds = tf.milliseconds.to_u16
+  true
+end
+
+@[nogc]
+def system_time_to_file_time(st: Ptr[SystemTime], ft: Ptr[FileTime]) -> Bool
+  tf = TimeFields.new(
+    st.w_year.to_i16,
+    st.w_month.to_i16,
+    st.w_day.to_i16,
+    st.w_hour.to_i16,
+    st.w_minute.to_i16,
+    st.w_second.to_i16,
+    st.w_milliseconds.to_i16,
+    st.w_day_of_week.to_i16
+  )
+  ticks: I64 = 0
+  if rtl_time_fields_to_time(&tf, &ticks) == 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  u = ticks.to_u64
+  ft.dw_low_date_time = u.to_u32
+  ft.dw_high_date_time = (u >> 32).to_u32
+  true
+end
+
+@[nogc]
+def get_system_time(st: Ptr[SystemTime]) -> Void
+  ft = FileTime.zero()
+  get_system_time_as_file_time(&ft)
+  _ = file_time_to_system_time(&ft, st)
+end
+
+@[nogc]
+def get_local_time(st: Ptr[SystemTime]) -> Void
+  get_system_time(st)
+end
+
+@[nogc]
+def compare_file_time(a: Ptr[FileTime], b: Ptr[FileTime]) -> I32
+  va = (a.dw_high_date_time.to_u64 << 32) | a.dw_low_date_time.to_u64
+  vb = (b.dw_high_date_time.to_u64 << 32) | b.dw_low_date_time.to_u64
+  if va < vb
+    return -1
+  elsif va > vb
+    return 1
+  end
+  0
+end
+
+# =============================================================================
+# Pointer Encoding
+# =============================================================================
+
+@[nogc]
+def encode_pointer(ptr: Ptr[Void]?) -> Ptr[Void]?
+  v = rotl_usize(bitcast[Usize](ptr) ^ ntt.ptr_cookie(), 5)
+  bitcast[Ptr[Void]?](v)
+end
+
+@[nogc]
+def decode_pointer(ptr: Ptr[Void]?) -> Ptr[Void]?
+  v = rotr_usize(bitcast[Usize](ptr), 5) ^ ntt.ptr_cookie()
+  bitcast[Ptr[Void]?](v)
+end
+
+# =============================================================================
+# DOS / NT Path Helpers
+# =============================================================================
+
+const rtl_path_type_unknown: U32 = 0
+const rtl_path_type_unc_absolute: U32 = 1
+const rtl_path_type_drive_absolute: U32 = 2
+const rtl_path_type_drive_relative: U32 = 3
+const rtl_path_type_rooted: U32 = 4
+const rtl_path_type_relative: U32 = 5
+const rtl_path_type_local_device: U32 = 6
+const rtl_path_type_root_local_device: U32 = 7
+
+@[nogc]
+def rtl_determine_dos_path_name_type(path: Ptr[U16], plen: Usize) -> U32
+  if plen == 0
+    return rtl_path_type_relative
+  end
+  if is_slash(path[0])
+    if plen >= 2 and is_slash(path[1])
+      if plen >= 3 and (path[2] == 46 or path[2] == 63)
+        if plen == 3
+          return rtl_path_type_root_local_device
+        end
+        if is_slash(path[3])
+          return rtl_path_type_local_device
+        end
+      end
+      return rtl_path_type_unc_absolute
+    end
+    return rtl_path_type_rooted
+  end
+  if plen >= 2 and is_ascii_alpha(path[0]) and path[1] == 58
+    if plen >= 3 and is_slash(path[2])
+      return rtl_path_type_drive_absolute
+    end
+    return rtl_path_type_drive_relative
+  end
+  rtl_path_type_relative
+end
+
+@[nogc]
+def match_device_word(word: Ptr[U16], wlen: Usize) -> Bool
+  if wlen == 3
+    c0 = upcase_char(word[0])
+    c1 = upcase_char(word[1])
+    c2 = upcase_char(word[2])
+    if c0 == 67 and c1 == 79 and c2 == 78
+      return true
+    end
+    if c0 == 80 and c1 == 82 and c2 == 78
+      return true
+    end
+    if c0 == 65 and c1 == 85 and c2 == 88
+      return true
+    end
+    if c0 == 78 and c1 == 85 and c2 == 76
+      return true
+    end
+  elsif wlen == 4
+    c0 = upcase_char(word[0])
+    c1 = upcase_char(word[1])
+    c2 = upcase_char(word[2])
+    c3 = word[3]
+    if c3 >= 49 and c3 <= 57
+      if c0 == 67 and c1 == 79 and c2 == 77
+        return true
+      end
+      if c0 == 76 and c1 == 80 and c2 == 84
+        return true
+      end
+    end
+  end
+  false
+end
+
+@[nogc]
+def rtl_is_dos_device_name(path: Ptr[U16], plen: Usize) -> U32
+  if plen == 0
+    return 0
+  end
+  start: Usize = 0
+  i: Usize = 0
+  while i < plen
+    if is_slash(path[i])
+      start = i + 1
+    end
+    i += 1
+  end
+  end_i = plen
+  while end_i > start and (path[end_i - 1] == 58 or path[end_i - 1] == 32)
+    end_i -= 1
+  end
+  dot = start
+  while dot < end_i and path[dot] != 46
+    dot += 1
+  end
+  wlen = dot - start
+  if match_device_word(&path[start], wlen)
+    offset_bytes = (start * 2).to_u32
+    len_bytes = (wlen * 2).to_u32
+    return (offset_bytes << 16) | len_bytes
+  end
+  0
+end
+
+@[nogc]
+def rtl_get_full_path_name(
+  name: Ptr[U16],
+  name_len: Usize,
+  dst: Ptr[U16]?,
+  dst_len: Usize,
+  file_part: Ptr[Ptr[U16]?]?
+) -> U32
+  norm: StaticArray[U16, 512] = StaticArray[U16, 512].zero()
+  nlen: Usize = 0
+  ptype = rtl_determine_dos_path_name_type(name, name_len)
+  src_idx: Usize = 0
+  root_len: Usize = 0
+
+  if ptype == rtl_path_type_drive_absolute
+    norm[0] = upcase_char(name[0])
+    norm[1] = 58
+    norm[2] = 92
+    nlen = 3
+    root_len = 3
+    src_idx = 3
+  elsif ptype == rtl_path_type_drive_relative
+    norm[0] = upcase_char(name[0])
+    norm[1] = 58
+    norm[2] = 92
+    nlen = 3
+    root_len = 3
+    src_idx = 2
+  elsif ptype == rtl_path_type_rooted
+    norm[0] = 67
+    norm[1] = 58
+    norm[2] = 92
+    nlen = 3
+    root_len = 3
+    src_idx = 1
+  elsif ptype == rtl_path_type_unc_absolute
+    norm[0] = 92
+    norm[1] = 92
+    nlen = 2
+    root_len = 2
+    src_idx = 2
+  elsif ptype == rtl_path_type_local_device
+    norm[0] = 92
+    norm[1] = 92
+    norm[2] = name[2]
+    norm[3] = 92
+    nlen = 4
+    root_len = 4
+    src_idx = 4
+  else
+    norm[0] = 67
+    norm[1] = 58
+    norm[2] = 92
+    nlen = 3
+    root_len = 3
+    src_idx = 0
+  end
+
+  while src_idx < name_len
+    while src_idx < name_len and is_slash(name[src_idx])
+      src_idx += 1
+    end
+    if src_idx >= name_len
+      break
+    end
+    seg_start = src_idx
+    while src_idx < name_len and !is_slash(name[src_idx])
+      src_idx += 1
+    end
+    seg_len = src_idx - seg_start
+    if seg_len == 1 and name[seg_start] == 46
+      next
+    end
+    if seg_len == 2 and name[seg_start] == 46 and name[seg_start + 1] == 46
+      if nlen > root_len
+        if norm[nlen - 1] == 92
+          nlen -= 1
+        end
+        while nlen > root_len and norm[nlen - 1] != 92
+          nlen -= 1
+        end
+      end
+      next
+    end
+    if nlen > root_len and norm[nlen - 1] != 92
+      if nlen < 512
+        norm[nlen] = 92
+        nlen += 1
+      end
+    end
+    si: Usize = 0
+    while si < seg_len
+      if nlen < 512
+        norm[nlen] = name[seg_start + si]
+        nlen += 1
+      end
+      si += 1
+    end
+  end
+
+  if dst == nil or dst_len == 0 or dst_len <= nlen
+    return ((nlen + 1) * 2).to_u32
+  end
+  dp = bitcast[Ptr[U16]](dst)
+  k: Usize = 0
+  while k < nlen
+    dp[k] = norm[k]
+    k += 1
+  end
+  dp[nlen] = 0
+
+  if file_part != nil
+    fp = bitcast[Ptr[Ptr[U16]?]](file_part)
+    if nlen > root_len and dp[nlen - 1] != 92
+      last_sep = nlen
+      while last_sep > 0 and dp[last_sep - 1] != 92
+        last_sep -= 1
+      end
+      fp.* = bitcast[Ptr[U16]?](&dp[last_sep])
+    else
+      fp.* = nil
+    end
+  end
+  (nlen * 2).to_u32
+end
+
+@[nogc]
+def rtl_dos_path_name_to_nt_path_name(dos_name: Ptr[U16], dos_len: Usize, out_buf: Ptr[U16], out_cap: Usize) -> Isize
+  if dos_len == 0
+    return -1
+  end
+  ptype = rtl_determine_dos_path_name_type(dos_name, dos_len)
+  out_len: Usize = 0
+
+  if ptype == rtl_path_type_local_device and dos_len >= 4
+    rest_len = dos_len - 4
+    if 4 + rest_len + 1 > out_cap
+      return -1
+    end
+    out_buf[0] = 92
+    out_buf[1] = 63
+    out_buf[2] = 63
+    out_buf[3] = 92
+    out_len = 4
+    i: Usize = 4
+    while i < dos_len
+      c = dos_name[i]
+      if c == 47
+        c = 92
+      end
+      out_buf[out_len] = c
+      out_len += 1
+      i += 1
+    end
+    out_buf[out_len] = 0
+    return out_len.to_isize
+  end
+
+  full: StaticArray[U16, 512] = StaticArray[U16, 512].zero()
+  full_bytes = rtl_get_full_path_name(dos_name, dos_len, bitcast[Ptr[U16]?](&full[0]), 512, nil)
+  full_chars = full_bytes.to_usize / 2
+  if full_chars == 0 or full_chars >= 512
+    return -1
+  end
+
+  if ptype == rtl_path_type_unc_absolute and full_chars >= 2
+    rest_len = full_chars - 2
+    if 8 + rest_len + 1 > out_cap
+      return -1
+    end
+    out_buf[0] = 92
+    out_buf[1] = 63
+    out_buf[2] = 63
+    out_buf[3] = 92
+    out_buf[4] = 85
+    out_buf[5] = 78
+    out_buf[6] = 67
+    out_buf[7] = 92
+    out_len = 8
+    i: Usize = 2
+    while i < full_chars
+      out_buf[out_len] = full[i]
+      out_len += 1
+      i += 1
+    end
+  else
+    if 4 + full_chars + 1 > out_cap
+      return -1
+    end
+    out_buf[0] = 92
+    out_buf[1] = 63
+    out_buf[2] = 63
+    out_buf[3] = 92
+    out_len = 4
+    i: Usize = 0
+    while i < full_chars
+      out_buf[out_len] = full[i]
+      out_len += 1
+      i += 1
+    end
+  end
+  out_buf[out_len] = 0
+  out_len.to_isize
+end
+
+# =============================================================================
+# NLS / Locale / CodePage Engine
+# =============================================================================
+
+const cstr_less_than: I32 = 1
+const cstr_equal: I32 = 2
+const cstr_greater_than: I32 = 3
+
+const norm_ignorecase: U32 = 0x00000001
+const linguistic_ignorecase: U32 = 0x00000010
+
+const lcmap_lowercase: U32 = 0x00000100
+const lcmap_uppercase: U32 = 0x00000200
+const lcmap_titlecase: U32 = 0x00000300
+const lcmap_sortkey: U32 = 0x00000400
+const lcmap_byterev: U32 = 0x00000800
+
+const locale_return_number: U32 = 0x20000000
+const locale_ilanguage: U32 = 0x0001
+const locale_idefaultcodepage: U32 = 0x000B
+const locale_slist: U32 = 0x000C
+const locale_sdecimal: U32 = 0x000E
+const locale_sthousand: U32 = 0x000F
+const locale_scurrency: U32 = 0x0014
+const locale_sshortdate: U32 = 0x001F
+const locale_siso639langname: U32 = 0x0059
+const locale_siso3166ctryname: U32 = 0x005A
+const locale_sname: U32 = 0x005C
+const locale_senglishlanguagename: U32 = 0x1001
+const locale_senglishcountryname: U32 = 0x1002
+const locale_stimeformat: U32 = 0x1003
+const locale_idefaultansicodepage: U32 = 0x1004
+
+@[nogc]
+def slice_len_w(ptr: Ptr[U16], len_in: I32) -> Usize
+  if len_in >= 0
+    return len_in.to_usize
+  end
+  i: Usize = 0
+  while ptr[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def compare_string_ordinal(
+  s1_ptr: Ptr[U16]?,
+  len1_in: I32,
+  s2_ptr: Ptr[U16]?,
+  len2_in: I32,
+  ignore_case: I32
+) -> I32
+  if s1_ptr == nil or s2_ptr == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  p1 = bitcast[Ptr[U16]](s1_ptr)
+  p2 = bitcast[Ptr[U16]](s2_ptr)
+  l1 = slice_len_w(p1, len1_in)
+  l2 = slice_len_w(p2, len2_in)
+  min_len = l1
+  if l2 < min_len
+    min_len = l2
+  end
+  i: Usize = 0
+  while i < min_len
+    c1 = p1[i]
+    c2 = p2[i]
+    if ignore_case != 0
+      c1 = upcase_char(c1)
+      c2 = upcase_char(c2)
+    end
+    if c1 < c2
+      return cstr_less_than
+    elsif c1 > c2
+      return cstr_greater_than
+    end
+    i += 1
+  end
+  if l1 < l2
+    return cstr_less_than
+  elsif l1 > l2
+    return cstr_greater_than
+  end
+  cstr_equal
+end
+
+@[nogc]
+def compare_string_ex(
+  loc: Ptr[U16]?,
+  flags: U32,
+  s1_ptr: Ptr[U16]?,
+  len1_in: I32,
+  s2_ptr: Ptr[U16]?,
+  len2_in: I32
+) -> I32
+  _ = loc
+  ig: I32 = 0
+  if (flags & (norm_ignorecase | linguistic_ignorecase)) != 0
+    ig = 1
+  end
+  compare_string_ordinal(s1_ptr, len1_in, s2_ptr, len2_in, ig)
+end
+
+@[nogc]
+def lc_map_string_ex(
+  loc: Ptr[U16]?,
+  flags: U32,
+  src_ptr: Ptr[U16]?,
+  src_len_in: I32,
+  dst_ptr: Ptr[U16]?,
+  dst_len_in: I32
+) -> I32
+  _ = loc
+  if src_ptr == nil or dst_len_in < 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  src = bitcast[Ptr[U16]](src_ptr)
+  include_nul = (src_len_in < 0)
+  src_len = slice_len_w(src, src_len_in)
+  total_in = src_len
+  if include_nul
+    total_in += 1
+  end
+
+  if (flags & lcmap_sortkey) != 0
+    needed_bytes = src_len + 2
+    if dst_len_in == 0
+      return needed_bytes.to_i32
+    end
+    if dst_len_in.to_usize < needed_bytes
+      ntt.set_last_error(ntt.error_insufficient_buffer)
+      return 0
+    end
+    if dst_ptr == nil
+      ntt.set_last_error(ntt.error_invalid_parameter)
+      return 0
+    end
+    out_bytes = bitcast[Ptr[U8]](dst_ptr)
+    icase = (flags & (norm_ignorecase | linguistic_ignorecase)) != 0
+    i: Usize = 0
+    while i < src_len
+      c = src[i]
+      if icase
+        c = upcase_char(c)
+      end
+      if c < 0xFF and c > 1
+        out_bytes[i] = c.to_u8
+      else
+        out_bytes[i] = 0xFE
+      end
+      i += 1
+    end
+    out_bytes[src_len] = 1
+    out_bytes[src_len + 1] = 0
+    return needed_bytes.to_i32
+  end
+
+  if dst_len_in == 0
+    return total_in.to_i32
+  end
+  if dst_len_in.to_usize < total_in
+    ntt.set_last_error(ntt.error_insufficient_buffer)
+    return 0
+  end
+  if dst_ptr == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](dst_ptr)
+  do_lower = (flags & lcmap_lowercase) != 0
+  do_upper = (flags & lcmap_uppercase) != 0
+  do_title = (flags & lcmap_titlecase) == lcmap_titlecase
+  do_byterev = (flags & lcmap_byterev) != 0
+
+  word_start = true
+  i: Usize = 0
+  while i < src_len
+    ch = src[i]
+    if do_title
+      if word_start
+        ch = upcase_char(ch)
+      else
+        ch = downcase_char(ch)
+      end
+      word_start = (ch == 32 or ch == 9 or ch == 45)
+    elsif do_upper
+      ch = upcase_char(ch)
+    elsif do_lower
+      ch = downcase_char(ch)
+    end
+    if do_byterev
+      ch = ((ch & 0xFF) << 8) | ((ch >> 8) & 0xFF)
+    end
+    dst[i] = ch
+    i += 1
+  end
+  if include_nul
+    dst[src_len] = 0
+  end
+  total_in.to_i32
+end
+
+const loc_en_us: I32 = 0
+const loc_en_gb: I32 = 1
+const loc_ja_jp: I32 = 2
+const loc_inv: I32 = 3
+
+@[nogc]
+def match_locale_ascii(w: Ptr[U16], ascii: String) -> Bool
+  sp = ascii.cstr
+  i: Usize = 0
+  while w[i] != 0
+    if i >= ascii.len
+      return false
+    end
+    if downcase_char(w[i]) != ascii_lower(sp[i]).to_u16
+      return false
+    end
+    i += 1
+  end
+  i == ascii.len
+end
+
+@[nogc]
+def select_locale(locale_name: Ptr[U16]?) -> I32
+  if locale_name == nil
+    return loc_en_us
+  end
+  loc = bitcast[Ptr[U16]](locale_name)
+  if loc[0] == 0
+    return loc_inv
+  end
+  if match_locale_ascii(loc, "en-US") or match_locale_ascii(loc, "!x-sys-default-locale")
+    return loc_en_us
+  elsif match_locale_ascii(loc, "en-GB")
+    return loc_en_gb
+  elsif match_locale_ascii(loc, "ja-JP")
+    return loc_ja_jp
+  end
+  -1
+end
+
+@[nogc]
+def get_locale_info_ex(
+  locale_name: Ptr[U16]?,
+  lc_type: U32,
+  data: Ptr[U16]?,
+  data_len: I32
+) -> I32
+  if data_len < 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  loc = select_locale(locale_name)
+  if loc < 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  ret_num = (lc_type & locale_return_number) != 0
+  field = lc_type & 0x0000FFFF
+
+  if ret_num
+    num_val: U32 = 0
+    if field == locale_idefaultansicodepage
+      if loc == loc_ja_jp
+        num_val = 932
+      else
+        num_val = 1252
+      end
+    elsif field == locale_idefaultcodepage
+      if loc == loc_ja_jp
+        num_val = 932
+      elsif loc == loc_en_gb
+        num_val = 850
+      else
+        num_val = 437
+      end
+    else
+      ntt.set_last_error(ntt.error_invalid_parameter)
+      return 0
+    end
+    if data_len == 0
+      return 2
+    end
+    if data_len < 2 or data == nil
+      ntt.set_last_error(ntt.error_insufficient_buffer)
+      return 0
+    end
+    dst = bitcast[Ptr[U16]](data)
+    dst[0] = (num_val & 0xFFFF).to_u16
+    dst[1] = (num_val >> 16).to_u16
+    return 2
+  end
+
+  s = ""
+  valid = true
+  if field == locale_sname
+    if loc == loc_en_us
+      s = "en-US"
+    elsif loc == loc_en_gb
+      s = "en-GB"
+    elsif loc == loc_ja_jp
+      s = "ja-JP"
+    else
+      s = ""
+    end
+  elsif field == locale_siso639langname
+    if loc == loc_ja_jp
+      s = "ja"
+    elsif loc == loc_inv
+      s = "iv"
+    else
+      s = "en"
+    end
+  elsif field == locale_siso3166ctryname
+    if loc == loc_en_us
+      s = "US"
+    elsif loc == loc_en_gb
+      s = "GB"
+    elsif loc == loc_ja_jp
+      s = "JP"
+    else
+      s = "IV"
+    end
+  elsif field == locale_senglishlanguagename
+    if loc == loc_ja_jp
+      s = "Japanese"
+    elsif loc == loc_inv
+      s = "Invariant Language"
+    else
+      s = "English"
+    end
+  elsif field == locale_senglishcountryname
+    if loc == loc_en_us
+      s = "United States"
+    elsif loc == loc_en_gb
+      s = "United Kingdom"
+    elsif loc == loc_ja_jp
+      s = "Japan"
+    else
+      s = "Invariant Country"
+    end
+  elsif field == locale_sdecimal
+    s = "."
+  elsif field == locale_sthousand or field == locale_slist
+    s = ","
+  elsif field == locale_scurrency
+    if loc == loc_en_gb
+      s = "GBP"
+    elsif loc == loc_ja_jp
+      s = "JPY"
+    else
+      s = "$"
+    end
+  elsif field == locale_sshortdate
+    if loc == loc_en_gb
+      s = "dd/MM/yyyy"
+    elsif loc == loc_ja_jp
+      s = "yyyy/MM/dd"
+    elsif loc == loc_inv
+      s = "MM/dd/yyyy"
+    else
+      s = "M/d/yyyy"
+    end
+  elsif field == locale_stimeformat
+    if loc == loc_en_gb or loc == loc_inv
+      s = "HH:mm:ss"
+    elsif loc == loc_ja_jp
+      s = "H:mm:ss"
+    else
+      s = "h:mm:ss tt"
+    end
+  elsif field == locale_ilanguage
+    if loc == loc_en_gb
+      s = "0809"
+    elsif loc == loc_ja_jp
+      s = "0411"
+    elsif loc == loc_inv
+      s = "007f"
+    else
+      s = "0409"
+    end
+  elsif field == locale_idefaultansicodepage
+    if loc == loc_ja_jp
+      s = "932"
+    else
+      s = "1252"
+    end
+  elsif field == locale_idefaultcodepage
+    if loc == loc_ja_jp
+      s = "932"
+    elsif loc == loc_en_gb
+      s = "850"
+    else
+      s = "437"
+    end
+  else
+    valid = false
+  end
+
+  if !valid
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  needed = (s.len + 1).to_i32
+  if data_len == 0
+    return needed
+  end
+  if data_len < needed or data == nil
+    ntt.set_last_error(ntt.error_insufficient_buffer)
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](data)
+  sp = s.cstr
+  i: Usize = 0
+  while i < s.len
+    dst[i] = sp[i].to_u16
+    i += 1
+  end
+  dst[s.len] = 0
+  needed
+end
+
+@[nogc]
+def is_valid_code_page(cp: U32) -> Bool
+  if cp == 437 or cp == 850 or cp == 852 or cp == 932 or cp == 936 or cp == 949 or cp == 950
+    return true
+  end
+  if cp == 1200 or cp == 1201 or (cp >= 1250 and cp <= 1258) or cp == 20127 or cp == 28591
+    return true
+  end
+  cp == ntt.cp_utf7 or cp == ntt.cp_utf8
+end
+
+@[nogc]
+def resolve_code_page(cp: U32) -> I32
+  resolved = cp
+  if cp == ntt.cp_acp or cp == ntt.cp_thread_acp
+    resolved = 1252
+  elsif cp == ntt.cp_oemcp
+    resolved = 437
+  end
+  if is_valid_code_page(resolved)
+    return resolved.to_i32
+  end
+  -1
+end
+
+@[nogc]
+def get_cp_info(cp_in: U32, info: Ptr[CpInfo]) -> Bool
+  cp_i = resolve_code_page(cp_in)
+  if cp_i < 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  cp = cp_i.to_u32
+  if cp == ntt.cp_utf8
+    info.max_char_size = 4
+  elsif cp == ntt.cp_utf7
+    info.max_char_size = 5
+  elsif cp == 1200 or cp == 1201 or cp == 932 or cp == 936 or cp == 949 or cp == 950
+    info.max_char_size = 2
+  else
+    info.max_char_size = 1
+  end
+  info.default_char[0] = 63
+  info.default_char[1] = 0
+  i: Usize = 0
+  while i < 12
+    info.lead_byte[i] = 0
+    i += 1
+  end
+  if cp == 932
+    info.lead_byte[0] = 0x81
+    info.lead_byte[1] = 0x9F
+    info.lead_byte[2] = 0xE0
+    info.lead_byte[3] = 0xFC
+  end
+  true
+end
+
+@[nogc]
+def get_cp_info_ex(cp_in: U32, flags: U32, info: Ptr[CpInfoExW]) -> Bool
+  _ = flags
+  base_info = CpInfo.zero()
+  if !get_cp_info(cp_in, &base_info)
+    return false
+  end
+  cp = resolve_code_page(cp_in).to_u32
+  info.max_char_size = base_info.max_char_size
+  info.default_char[0] = base_info.default_char[0]
+  info.default_char[1] = base_info.default_char[1]
+  i: Usize = 0
+  while i < 12
+    info.lead_byte[i] = base_info.lead_byte[i]
+    i += 1
+  end
+  info.unicode_default_char = 63
+  info.code_page = cp
+  j: Usize = 0
+  while j < 260
+    info.code_page_name[j] = 0
+    j += 1
+  end
+  desc = "Vodka CodePage"
+  if cp == ntt.cp_utf8
+    desc = "65001 (UTF-8)"
+  elsif cp == 1252
+    desc = "1252  (ANSI - Latin I)"
+  elsif cp == 437
+    desc = "437   (OEM - United States)"
+  elsif cp == 1200
+    desc = "1200  (Unicode UTF-16LE)"
+  elsif cp == 1201
+    desc = "1201  (Unicode UTF-16BE)"
+  elsif cp == 932
+    desc = "932   (ANSI/OEM - Japanese Shift-JIS)"
+  end
+  n = desc.len
+  if n > 259
+    n = 259
+  end
+  sp = desc.cstr
+  k: Usize = 0
+  while k < n
+    info.code_page_name[k] = sp[k].to_u16
+    k += 1
+  end
+  info.code_page_name[n] = 0
+  true
+end
+
+# =============================================================================
+# Atom Table
+# =============================================================================
+
+const max_atoms: Usize = 256
+const max_atom_name: Usize = 255
+const atom_base: U16 = 0xC000
+
+struct AtomEntry
+  in_use: Bool
+  ref_count: U32
+  len: Usize
+  name: StaticArray[U16, 256]
+end
+
+g_atom_lock: U32 = 0
+g_atoms: StaticArray[AtomEntry, 256] = StaticArray[AtomEntry, 256].zero()
+
+@[nogc]
+def eql_atom_name(a: Ptr[U16], alen: Usize, b: Ptr[U16], blen: Usize) -> Bool
+  if alen != blen
+    return false
+  end
+  i: Usize = 0
+  while i < alen
+    if upcase_char(a[i]) != upcase_char(b[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def parse_int_atom(name: Ptr[U16], nlen: Usize) -> U16
+  if nlen < 2 or name[0] != 35
+    return 0
+  end
+  val: U32 = 0
+  i: Usize = 1
+  while i < nlen
+    c = name[i]
+    if c < 48 or c > 57
+      return 0
+    end
+    val = val * 10 + (c - 48).to_u32
+    if val > 0xBFFF
+      return 0
+    end
+    i += 1
+  end
+  val.to_u16
+end
+
+@[nogc]
+def add_atom(name: Ptr[U16], nlen: Usize) -> U16
+  if nlen == 0 or nlen > max_atom_name
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  ia = parse_int_atom(name, nlen)
+  if ia != 0
+    return ia
+  end
+  abi.spin_lock(&g_atom_lock)
+  i: Usize = 0
+  while i < max_atoms
+    if g_atoms[i].in_use and eql_atom_name(&g_atoms[i].name[0], g_atoms[i].len, name, nlen)
+      g_atoms[i].ref_count += 1
+      res = atom_base + i.to_u16
+      abi.spin_unlock(&g_atom_lock)
+      return res
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_atoms
+    if !g_atoms[i].in_use
+      g_atoms[i].in_use = true
+      g_atoms[i].ref_count = 1
+      g_atoms[i].len = nlen
+      k: Usize = 0
+      while k < nlen
+        g_atoms[i].name[k] = name[k]
+        k += 1
+      end
+      g_atoms[i].name[nlen] = 0
+      res = atom_base + i.to_u16
+      abi.spin_unlock(&g_atom_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_atom_lock)
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  0
+end
+
+@[nogc]
+def find_atom(name: Ptr[U16], nlen: Usize) -> U16
+  if nlen == 0 or nlen > max_atom_name
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  ia = parse_int_atom(name, nlen)
+  if ia != 0
+    return ia
+  end
+  abi.spin_lock(&g_atom_lock)
+  i: Usize = 0
+  while i < max_atoms
+    if g_atoms[i].in_use and eql_atom_name(&g_atoms[i].name[0], g_atoms[i].len, name, nlen)
+      res = atom_base + i.to_u16
+      abi.spin_unlock(&g_atom_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_atom_lock)
+  ntt.set_last_error(ntt.error_file_not_found)
+  0
+end
+
+@[nogc]
+def delete_atom(atom: U16) -> U16
+  if atom == 0
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return atom
+  end
+  if atom < atom_base
+    return 0
+  end
+  idx = (atom - atom_base).to_usize
+  if idx >= max_atoms
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return atom
+  end
+  abi.spin_lock(&g_atom_lock)
+  if !g_atoms[idx].in_use
+    abi.spin_unlock(&g_atom_lock)
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return atom
+  end
+  if g_atoms[idx].ref_count > 1
+    g_atoms[idx].ref_count -= 1
+  else
+    g_atoms[idx].in_use = false
+    g_atoms[idx].ref_count = 0
+    g_atoms[idx].len = 0
+  end
+  abi.spin_unlock(&g_atom_lock)
+  0
+end
+
+@[nogc]
+def get_atom_name(atom: U16, dst: Ptr[U16], dst_cap: Usize) -> U32
+  if dst_cap == 0 or atom == 0
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  if atom < atom_base
+    rev: StaticArray[U16, 16] = StaticArray[U16, 16].zero()
+    rcount: Usize = 0
+    v = atom.to_u32
+    while v > 0
+      rev[rcount] = (48 + (v % 10)).to_u16
+      v /= 10
+      rcount += 1
+    end
+    total = 1 + rcount
+    n = total
+    if n > dst_cap - 1
+      n = dst_cap - 1
+    end
+    if n > 0
+      dst[0] = 35
+    end
+    i: Usize = 1
+    while i < n
+      dst[i] = rev[rcount - i]
+      i += 1
+    end
+    dst[n] = 0
+    return n.to_u32
+  end
+  idx = (atom - atom_base).to_usize
+  if idx >= max_atoms
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return 0
+  end
+  abi.spin_lock(&g_atom_lock)
+  if !g_atoms[idx].in_use
+    abi.spin_unlock(&g_atom_lock)
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return 0
+  end
+  n = g_atoms[idx].len
+  if n > dst_cap - 1
+    n = dst_cap - 1
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = g_atoms[idx].name[i]
+    i += 1
+  end
+  dst[n] = 0
+  abi.spin_unlock(&g_atom_lock)
+  n.to_u32
+end
+
+@[nogc]
+def add_atom_a(name_opt: Ptr[U8]?) -> U16
+  if name_opt == nil
+    return 0
+  end
+  addr = bitcast[Usize](name_opt)
+  mask_lo = ntt.max_usize() ^ 0xFFFF.to_usize
+  if (addr & mask_lo) == 0
+    return addr.to_u16
+  end
+  p = bitcast[Ptr[U8]](name_opt)
+  wbuf: StaticArray[U16, 255] = StaticArray[U16, 255].zero()
+  n: Usize = 0
+  while p[n] != 0 and n < max_atom_name
+    wbuf[n] = p[n].to_u16
+    n += 1
+  end
+  add_atom(&wbuf[0], n)
+end
+
+@[nogc]
+def add_atom_w(name_opt: Ptr[U16]?) -> U16
+  if name_opt == nil
+    return 0
+  end
+  addr = bitcast[Usize](name_opt)
+  mask_lo = ntt.max_usize() ^ 0xFFFF.to_usize
+  if (addr & mask_lo) == 0
+    return addr.to_u16
+  end
+  p = bitcast[Ptr[U16]](name_opt)
+  n: Usize = 0
+  while p[n] != 0 and n < max_atom_name
+    n += 1
+  end
+  add_atom(p, n)
+end
+
+@[nogc]
+def find_atom_a(name_opt: Ptr[U8]?) -> U16
+  if name_opt == nil
+    return 0
+  end
+  addr = bitcast[Usize](name_opt)
+  mask_lo = ntt.max_usize() ^ 0xFFFF.to_usize
+  if (addr & mask_lo) == 0
+    return addr.to_u16
+  end
+  p = bitcast[Ptr[U8]](name_opt)
+  wbuf: StaticArray[U16, 255] = StaticArray[U16, 255].zero()
+  n: Usize = 0
+  while p[n] != 0 and n < max_atom_name
+    wbuf[n] = p[n].to_u16
+    n += 1
+  end
+  find_atom(&wbuf[0], n)
+end
+
+@[nogc]
+def find_atom_w(name_opt: Ptr[U16]?) -> U16
+  if name_opt == nil
+    return 0
+  end
+  addr = bitcast[Usize](name_opt)
+  mask_lo = ntt.max_usize() ^ 0xFFFF.to_usize
+  if (addr & mask_lo) == 0
+    return addr.to_u16
+  end
+  p = bitcast[Ptr[U16]](name_opt)
+  n: Usize = 0
+  while p[n] != 0 and n < max_atom_name
+    n += 1
+  end
+  find_atom(p, n)
+end
+
+@[nogc]
+def get_atom_name_a(atom: U16, dst_opt: Ptr[U8]?, size: I32) -> U32
+  if size <= 0 or dst_opt == nil
+    return 0
+  end
+  wbuf: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+  wlen = get_atom_name(atom, &wbuf[0], 256)
+  if wlen == 0
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  n = wlen.to_usize
+  lim = (size - 1).to_usize
+  if n > lim
+    n = lim
+  end
+  i: Usize = 0
+  while i < n
+    if wbuf[i] < 0x80
+      dst[i] = wbuf[i].to_u8
+    else
+      dst[i] = 63
+    end
+    i += 1
+  end
+  dst[n] = 0
+  n.to_u32
+end
+
+@[nogc]
+def get_atom_name_w(atom: U16, dst_opt: Ptr[U16]?, size: I32) -> U32
+  if size <= 0 or dst_opt == nil
+    return 0
+  end
+  get_atom_name(atom, bitcast[Ptr[U16]](dst_opt), size.to_usize)
+end
+
+# =============================================================================
+# Environment Table & Error Mode
+# =============================================================================
+
+const max_env_vars: Usize = 64
+const max_env_key: Usize = 64
+const max_env_val: Usize = 256
+
+struct EnvEntry
+  in_use: Bool
+  key_len: Usize
+  val_len: Usize
+  key: StaticArray[U16, 64]
+  val: StaticArray[U16, 256]
+end
+
+g_env_lock: U32 = 0
+g_env_inited: U32 = 0
+g_env: StaticArray[EnvEntry, 64] = StaticArray[EnvEntry, 64].zero()
+g_error_mode: U32 = 0
+
+@[nogc]
+def seed_env_ascii(key: String, val: String) -> Void
+  i: Usize = 0
+  while i < max_env_vars
+    if !g_env[i].in_use
+      g_env[i].in_use = true
+      kl = key.len
+      if kl > max_env_key - 1
+        kl = max_env_key - 1
+      end
+      vl = val.len
+      if vl > max_env_val - 1
+        vl = max_env_val - 1
+      end
+      kp = key.cstr
+      vp = val.cstr
+      k: Usize = 0
+      while k < kl
+        g_env[i].key[k] = kp[k].to_u16
+        k += 1
+      end
+      g_env[i].key[kl] = 0
+      g_env[i].key_len = kl
+      k = 0
+      while k < vl
+        g_env[i].val[k] = vp[k].to_u16
+        k += 1
+      end
+      g_env[i].val[vl] = 0
+      g_env[i].val_len = vl
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def ensure_env_seeded() -> Void
+  if (&g_env_inited).atomic_load(abi.ord_acquire) != 0
+    return
+  end
+  abi.spin_lock(&g_env_lock)
+  if (&g_env_inited).atomic_load(abi.ord_monotonic) == 0
+    seed_env_ascii("OS", "Windows_NT")
+    seed_env_ascii("SYSTEMROOT", "C:\\Windows")
+    seed_env_ascii("WINDIR", "C:\\Windows")
+    seed_env_ascii("TEMP", "C:\\Windows\\Temp")
+    seed_env_ascii("TMP", "C:\\Windows\\Temp")
+    seed_env_ascii("COMPUTERNAME", "VODKA-PC")
+    seed_env_ascii("USERNAME", "vodka")
+    seed_env_ascii("HOMEDRIVE", "C:")
+    seed_env_ascii("HOMEPATH", "\\Users\\vodka")
+    seed_env_ascii("COMSPEC", "C:\\Windows\\system32\\cmd.exe")
+    seed_env_ascii("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    seed_env_ascii("NUMBER_OF_PROCESSORS", "4")
+    if Target.arch == "i386"
+      seed_env_ascii("PROCESSOR_ARCHITECTURE", "x86")
+    elsif Target.arch == "aarch64"
+      seed_env_ascii("PROCESSOR_ARCHITECTURE", "ARM64")
+    else
+      seed_env_ascii("PROCESSOR_ARCHITECTURE", "AMD64")
+    end
+    (&g_env_inited).atomic_store(1.to_u32, abi.ord_release)
+  end
+  abi.spin_unlock(&g_env_lock)
+end
+
+@[nogc]
+def get_environment_variable(name: Ptr[U16], name_len: Usize, dst: Ptr[U16]?, dst_len: Usize) -> U32
+  ensure_env_seeded()
+  if name_len == 0
+    ntt.set_last_error(ntt.error_envvar_not_found)
+    return 0
+  end
+  abi.spin_lock(&g_env_lock)
+  i: Usize = 0
+  while i < max_env_vars
+    if g_env[i].in_use and eql_atom_name(&g_env[i].key[0], g_env[i].key_len, name, name_len)
+      vlen = g_env[i].val_len
+      if dst == nil or dst_len < vlen + 1
+        abi.spin_unlock(&g_env_lock)
+        return (vlen + 1).to_u32
+      end
+      dp = bitcast[Ptr[U16]](dst)
+      k: Usize = 0
+      while k < vlen
+        dp[k] = g_env[i].val[k]
+        k += 1
+      end
+      dp[vlen] = 0
+      abi.spin_unlock(&g_env_lock)
+      return vlen.to_u32
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_env_lock)
+  ntt.set_last_error(ntt.error_envvar_not_found)
+  0
+end
+
+@[nogc]
+def set_environment_variable(name: Ptr[U16], name_len: Usize, val_ptr: Ptr[U16]?, val_len: Usize) -> Bool
+  ensure_env_seeded()
+  if name_len == 0 or name_len >= max_env_key
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  abi.spin_lock(&g_env_lock)
+  free_slot: I32 = -1
+  i: Usize = 0
+  while i < max_env_vars
+    if g_env[i].in_use
+      if eql_atom_name(&g_env[i].key[0], g_env[i].key_len, name, name_len)
+        if val_ptr != nil
+          vp = bitcast[Ptr[U16]](val_ptr)
+          vl = val_len
+          if vl > max_env_val - 1
+            vl = max_env_val - 1
+          end
+          k: Usize = 0
+          while k < vl
+            g_env[i].val[k] = vp[k]
+            k += 1
+          end
+          g_env[i].val[vl] = 0
+          g_env[i].val_len = vl
+        else
+          g_env[i].in_use = false
+        end
+        abi.spin_unlock(&g_env_lock)
+        return true
+      end
+    elsif free_slot < 0
+      free_slot = i.to_i32
+    end
+    i += 1
+  end
+  if val_ptr == nil
+    abi.spin_unlock(&g_env_lock)
+    return true
+  end
+  if free_slot < 0
+    abi.spin_unlock(&g_env_lock)
+    ntt.set_last_error(ntt.error_not_enough_memory)
+    return false
+  end
+  slot = free_slot.to_usize
+  vp = bitcast[Ptr[U16]](val_ptr)
+  vl = val_len
+  if vl > max_env_val - 1
+    vl = max_env_val - 1
+  end
+  g_env[slot].in_use = true
+  k: Usize = 0
+  while k < name_len
+    g_env[slot].key[k] = name[k]
+    k += 1
+  end
+  g_env[slot].key[name_len] = 0
+  g_env[slot].key_len = name_len
+  k = 0
+  while k < vl
+    g_env[slot].val[k] = vp[k]
+    k += 1
+  end
+  g_env[slot].val[vl] = 0
+  g_env[slot].val_len = vl
+  abi.spin_unlock(&g_env_lock)
+  true
+end
+
+@[nogc]
+def expand_environment_strings(src: Ptr[U16], src_len: Usize, dst: Ptr[U16]?, dst_len: Usize) -> U32
+  ensure_env_seeded()
+  out_len: Usize = 0
+  i: Usize = 0
+  val_buf: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+  while i < src_len
+    if src[i] == 37
+      close = i + 1
+      while close < src_len and src[close] != 37
+        close += 1
+      end
+      if close < src_len and close > i + 1
+        vlen = get_environment_variable(&src[i + 1], close - (i + 1), bitcast[Ptr[U16]?](&val_buf[0]), max_env_val).to_usize
+        if vlen > 0 and vlen < max_env_val
+          k: Usize = 0
+          while k < vlen
+            if dst != nil and dst_len > 0 and out_len + 1 < dst_len
+              bitcast[Ptr[U16]](dst)[out_len] = val_buf[k]
+            end
+            out_len += 1
+            k += 1
+          end
+          i = close + 1
+          next
+        end
+      end
+    end
+    if dst != nil and dst_len > 0 and out_len + 1 < dst_len
+      bitcast[Ptr[U16]](dst)[out_len] = src[i]
+    end
+    out_len += 1
+    i += 1
+  end
+  if dst != nil and dst_len > 0
+    nul_idx = out_len
+    if nul_idx > dst_len - 1
+      nul_idx = dst_len - 1
+    end
+    bitcast[Ptr[U16]](dst)[nul_idx] = 0
+  end
+  (out_len + 1).to_u32
+end
+
+@[nogc]
+def get_environment_variable_a(name_opt: Ptr[U8]?, dst_opt: Ptr[U8]?, size: U32) -> U32
+  if name_opt == nil
+    ntt.set_last_error(ntt.error_envvar_not_found)
+    return 0
+  end
+  name = bitcast[Ptr[U8]](name_opt)
+  kbuf: StaticArray[U16, 64] = StaticArray[U16, 64].zero()
+  klen: Usize = 0
+  while name[klen] != 0 and klen < max_env_key
+    kbuf[klen] = name[klen].to_u16
+    klen += 1
+  end
+  vbuf: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+  vlen = get_environment_variable(&kbuf[0], klen, bitcast[Ptr[U16]?](&vbuf[0]), max_env_val)
+  if vlen == 0
+    return 0
+  end
+  if dst_opt == nil or size <= vlen
+    return vlen + 1
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  i: Usize = 0
+  while i < vlen.to_usize
+    if vbuf[i] < 0x80
+      dst[i] = vbuf[i].to_u8
+    else
+      dst[i] = 63
+    end
+    i += 1
+  end
+  dst[vlen.to_usize] = 0
+  vlen
+end
+
+@[nogc]
+def set_environment_variable_a(name_opt: Ptr[U8]?, val_opt: Ptr[U8]?) -> Bool
+  if name_opt == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  name = bitcast[Ptr[U8]](name_opt)
+  kbuf: StaticArray[U16, 64] = StaticArray[U16, 64].zero()
+  klen: Usize = 0
+  while name[klen] != 0 and klen < max_env_key
+    kbuf[klen] = name[klen].to_u16
+    klen += 1
+  end
+  if val_opt != nil
+    vp = bitcast[Ptr[U8]](val_opt)
+    vbuf: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+    vlen: Usize = 0
+    while vp[vlen] != 0 and vlen < max_env_val
+      vbuf[vlen] = vp[vlen].to_u16
+      vlen += 1
+    end
+    return set_environment_variable(&kbuf[0], klen, bitcast[Ptr[U16]?](&vbuf[0]), vlen)
+  end
+  set_environment_variable(&kbuf[0], klen, nil, 0)
+end
+
+@[nogc]
+def expand_environment_strings_a(src_opt: Ptr[U8]?, dst_opt: Ptr[U8]?, size: U32) -> U32
+  if src_opt == nil
+    return 0
+  end
+  src = bitcast[Ptr[U8]](src_opt)
+  wsrc: StaticArray[U16, 512] = StaticArray[U16, 512].zero()
+  slen: Usize = 0
+  while src[slen] != 0 and slen < 512
+    wsrc[slen] = src[slen].to_u16
+    slen += 1
+  end
+  wdst: StaticArray[U16, 512] = StaticArray[U16, 512].zero()
+  needed = expand_environment_strings(&wsrc[0], slen, bitcast[Ptr[U16]?](&wdst[0]), 512)
+  if dst_opt != nil and size >= needed and needed > 0
+    dst = bitcast[Ptr[U8]](dst_opt)
+    chars = (needed - 1).to_usize
+    i: Usize = 0
+    while i < chars
+      if wdst[i] < 0x80
+        dst[i] = wdst[i].to_u8
+      else
+        dst[i] = 63
+      end
+      i += 1
+    end
+    dst[chars] = 0
+  end
+  needed
+end
+
+@[nogc]
+def set_error_mode(mode: U32) -> U32
+  (&g_error_mode).atomic_xchg(mode, abi.ord_acq_rel)
+end
+
+@[nogc]
+def get_error_mode() -> U32
+  (&g_error_mode).atomic_load(abi.ord_acquire)
+end
+
+# =============================================================================
+# Version, Strings & ComputerName
+# =============================================================================
+
+const ver_equal: U8 = 1
+const ver_greater: U8 = 2
+const ver_greater_equal: U8 = 3
+const ver_less: U8 = 4
+const ver_less_equal: U8 = 5
+const ver_and: U8 = 6
+const ver_or: U8 = 7
+
+const ver_minorversion: U32 = 0x0000001
+const ver_majorversion: U32 = 0x0000002
+const ver_buildnumber: U32 = 0x0000004
+const ver_platformid: U32 = 0x0000008
+const ver_servicepackminor: U32 = 0x0000010
+const ver_servicepackmajor: U32 = 0x0000020
+const ver_suitename: U32 = 0x0000040
+const ver_product_type: U32 = 0x0000080
+
+@[nogc]
+def ver_set_condition_mask(condition_mask: U64, type_mask: U32, condition: U8) -> U64
+  cond = (condition & 0x7).to_u64
+  if type_mask == 0
+    return condition_mask
+  end
+  shift = ctz_u32(type_mask) * 3
+  if shift >= 61
+    return condition_mask
+  end
+  mask = 0xFFFFFFFFFFFFFFFF.to_u64 ^ (0x7.to_u64 << shift)
+  (condition_mask & mask) | (cond << shift)
+end
+
+@[nogc]
+def check_ver_cond(actual: U32, expected: U32, cond: U8) -> Bool
+  if cond == ver_equal
+    return actual == expected
+  elsif cond == ver_greater
+    return actual > expected
+  elsif cond == ver_greater_equal
+    return actual >= expected
+  elsif cond == ver_less
+    return actual < expected
+  elsif cond == ver_less_equal
+    return actual <= expected
+  elsif cond == ver_and
+    return (actual & expected) == expected
+  elsif cond == ver_or
+    return (actual & expected) != 0
+  end
+  true
+end
+
+@[nogc]
+def rtl_verify_version_info(ver: Ptr[RtlOsVersionInfoExW], type_mask: U32, condition_mask: U64) -> U32
+  if (type_mask & ver_majorversion) != 0
+    if !check_ver_cond(10, ver.dw_major_version, ((condition_mask >> 3) & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  if (type_mask & ver_minorversion) != 0
+    if !check_ver_cond(0, ver.dw_minor_version, (condition_mask & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  if (type_mask & ver_buildnumber) != 0
+    if !check_ver_cond(19045, ver.dw_build_number, ((condition_mask >> 6) & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  if (type_mask & ver_platformid) != 0
+    if !check_ver_cond(2, ver.dw_platform_id, ((condition_mask >> 9) & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  if (type_mask & ver_servicepackmajor) != 0
+    if !check_ver_cond(0, ver.w_service_pack_major.to_u32, ((condition_mask >> 15) & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  if (type_mask & ver_servicepackminor) != 0
+    if !check_ver_cond(0, ver.w_service_pack_minor.to_u32, ((condition_mask >> 12) & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  if (type_mask & ver_product_type) != 0
+    if !check_ver_cond(1, ver.w_product_type.to_u32, ((condition_mask >> 21) & 0x7).to_u8)
+      return ntt.status_revision_mismatch
+    end
+  end
+  ntt.status_success
+end
+
+@[nogc]
+def get_version_ex_a(info: Ptr[OsVersionInfoA]) -> Bool
+  if info.dw_os_version_info_size < sizeof[OsVersionInfoA]().to_u32
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  info.dw_major_version = 10
+  info.dw_minor_version = 0
+  info.dw_build_number = 19045
+  info.dw_platform_id = 2
+  i: Usize = 0
+  while i < 128
+    info.sz_csd_version[i] = 0
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def get_version_ex_w(info: Ptr[RtlOsVersionInfoW]) -> Bool
+  if info.dw_os_version_info_size < sizeof[RtlOsVersionInfoW]().to_u32
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  info.dw_major_version = 10
+  info.dw_minor_version = 0
+  info.dw_build_number = 19045
+  info.dw_platform_id = 2
+  i: Usize = 0
+  while i < 128
+    info.sz_csd_version[i] = 0
+    i += 1
+  end
+  if info.dw_os_version_info_size >= sizeof[RtlOsVersionInfoExW]().to_u32
+    ex = bitcast[Ptr[RtlOsVersionInfoExW]](info)
+    ex.w_service_pack_major = 0
+    ex.w_service_pack_minor = 0
+    ex.w_suite_mask = 0x0100
+    ex.w_product_type = 1
+    ex.w_reserved = 0
+  end
+  true
+end
+
+@[nogc]
+def lstrcpy_a(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?) -> Ptr[U8]?
+  if dst_opt == nil or src_opt == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  src = bitcast[Ptr[U8]](src_opt)
+  i: Usize = 0
+  while src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  dst_opt
+end
+
+@[nogc]
+def lstrcpy_w(dst_opt: Ptr[U16]?, src_opt: Ptr[U16]?) -> Ptr[U16]?
+  if dst_opt == nil or src_opt == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  src = bitcast[Ptr[U16]](src_opt)
+  i: Usize = 0
+  while src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  dst_opt
+end
+
+@[nogc]
+def lstrcpyn_a(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?, max_len: I32) -> Ptr[U8]?
+  if dst_opt == nil or src_opt == nil
+    return nil
+  end
+  if max_len <= 0
+    return dst_opt
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  src = bitcast[Ptr[U8]](src_opt)
+  lim = (max_len - 1).to_usize
+  i: Usize = 0
+  while i < lim and src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  dst_opt
+end
+
+@[nogc]
+def lstrcpyn_w(dst_opt: Ptr[U16]?, src_opt: Ptr[U16]?, max_len: I32) -> Ptr[U16]?
+  if dst_opt == nil or src_opt == nil
+    return nil
+  end
+  if max_len <= 0
+    return dst_opt
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  src = bitcast[Ptr[U16]](src_opt)
+  lim = (max_len - 1).to_usize
+  i: Usize = 0
+  while i < lim and src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  dst_opt
+end
+
+@[nogc]
+def lstrcat_a(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?) -> Ptr[U8]?
+  if dst_opt == nil or src_opt == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  src = bitcast[Ptr[U8]](src_opt)
+  dlen: Usize = 0
+  while dst[dlen] != 0
+    dlen += 1
+  end
+  i: Usize = 0
+  while src[i] != 0
+    dst[dlen + i] = src[i]
+    i += 1
+  end
+  dst[dlen + i] = 0
+  dst_opt
+end
+
+@[nogc]
+def lstrcat_w(dst_opt: Ptr[U16]?, src_opt: Ptr[U16]?) -> Ptr[U16]?
+  if dst_opt == nil or src_opt == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  src = bitcast[Ptr[U16]](src_opt)
+  dlen: Usize = 0
+  while dst[dlen] != 0
+    dlen += 1
+  end
+  i: Usize = 0
+  while src[i] != 0
+    dst[dlen + i] = src[i]
+    i += 1
+  end
+  dst[dlen + i] = 0
+  dst_opt
+end
+
+@[nogc]
+def lstrcmpi_a(a_opt: Ptr[U8]?, b_opt: Ptr[U8]?) -> I32
+  if a_opt == nil
+    if b_opt == nil
+      return 0
+    end
+    return -1
+  end
+  if b_opt == nil
+    return 1
+  end
+  a = bitcast[Ptr[U8]](a_opt)
+  b = bitcast[Ptr[U8]](b_opt)
+  i: Usize = 0
+  while true
+    ca = ascii_lower(a[i])
+    cb = ascii_lower(b[i])
+    if ca != cb or ca == 0
+      return ca.to_i32 - cb.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def lstrcmpi_w(a_opt: Ptr[U16]?, b_opt: Ptr[U16]?) -> I32
+  if a_opt == nil
+    if b_opt == nil
+      return 0
+    end
+    return -1
+  end
+  if b_opt == nil
+    return 1
+  end
+  a = bitcast[Ptr[U16]](a_opt)
+  b = bitcast[Ptr[U16]](b_opt)
+  i: Usize = 0
+  while true
+    ca = downcase_char(a[i])
+    cb = downcase_char(b[i])
+    if ca != cb or ca == 0
+      return ca.to_i32 - cb.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def copy_ascii_to_buf_a(src: String, dst_opt: Ptr[U8]?, cap: U32) -> U32
+  if dst_opt == nil or cap.to_usize <= src.len
+    return (src.len + 1).to_u32
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  sp = src.cstr
+  i: Usize = 0
+  while i < src.len
+    dst[i] = sp[i]
+    i += 1
+  end
+  dst[src.len] = 0
+  src.len.to_u32
+end
+
+@[nogc]
+def copy_ascii_to_buf_w(src: String, dst_opt: Ptr[U16]?, cap: U32) -> U32
+  if dst_opt == nil or cap.to_usize <= src.len
+    return (src.len + 1).to_u32
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  sp = src.cstr
+  i: Usize = 0
+  while i < src.len
+    dst[i] = sp[i].to_u16
+    i += 1
+  end
+  dst[src.len] = 0
+  src.len.to_u32
+end
+
+@[nogc]
+def get_computer_name_a(buf_opt: Ptr[U8]?, size_ptr: Ptr[U32]?) -> Bool
+  if size_ptr == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  sp = bitcast[Ptr[U32]](size_ptr)
+  name = "VODKA-PC"
+  if buf_opt == nil or sp.*.to_usize <= name.len
+    sp.* = (name.len + 1).to_u32
+    ntt.set_last_error(ntt.error_insufficient_buffer)
+    return false
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  np = name.cstr
+  i: Usize = 0
+  while i < name.len
+    dst[i] = np[i]
+    i += 1
+  end
+  dst[name.len] = 0
+  sp.* = name.len.to_u32
+  true
+end
+
+@[nogc]
+def get_computer_name_w(buf_opt: Ptr[U16]?, size_ptr: Ptr[U32]?) -> Bool
+  if size_ptr == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  sp = bitcast[Ptr[U32]](size_ptr)
+  name = "VODKA-PC"
+  if buf_opt == nil or sp.*.to_usize <= name.len
+    sp.* = (name.len + 1).to_u32
+    ntt.set_last_error(ntt.error_insufficient_buffer)
+    return false
+  end
+  dst = bitcast[Ptr[U16]](buf_opt)
+  np = name.cstr
+  i: Usize = 0
+  while i < name.len
+    dst[i] = np[i].to_u16
+    i += 1
+  end
+  dst[name.len] = 0
+  sp.* = name.len.to_u32
+  true
+end

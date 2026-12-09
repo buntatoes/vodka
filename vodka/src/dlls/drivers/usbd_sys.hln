@@ -1,0 +1,463 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows USB Class Driver (usbd.sys).
+# Implements USB 2.0/3.0 configuration, interface, and endpoint descriptor
+# parsing, structural validation, bandwidth calculation, and URB configuration builder.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const usb_configuration_descriptor_type: U8 = 0x02
+const usb_interface_descriptor_type: U8 = 0x04
+const usb_endpoint_descriptor_type: U8 = 0x05
+
+@[repr(C)]
+struct UsbdVersionInformation
+  usbdi_version: U32
+  supported_usb_version: U32
+end
+
+@[repr(C)]
+struct UsbdInterfaceListEntry
+  interface_descriptor: Ptr[drv.UsbInterfaceDescriptor]?
+  interface_info: Ptr[Void]?
+end
+
+@[repr(C)]
+struct UsbdPipeInformation
+  maximum_packet_size: U16
+  endpoint_address: U8
+  interval: U8
+  pipe_type: U32
+  pipe_handle: Ptr[Void]?
+  maximum_transfer_size: U32
+  pipe_flags: U32
+end
+
+@[repr(C)]
+struct UsbdInterfaceInformation
+  length: U16
+  interface_number: U8
+  alternate_setting: U8
+  if_class: U8
+  sub_class: U8
+  protocol: U8
+  reserved: U8
+  interface_handle: Ptr[Void]?
+  number_of_pipes: U32
+end
+
+@[repr(C)]
+struct UrbSelectConfiguration
+  length: U16
+  function: U16
+  status: I32
+  usbd_device_handle: Ptr[Void]?
+  usbd_flags: U32
+  configuration_descriptor: Ptr[drv.UsbConfigurationDescriptor]?
+  configuration_handle: Ptr[Void]?
+  interface_info: UsbdInterfaceInformation
+end
+
+const pool_slot_size: Usize = 4096
+const pool_slot_count: Usize = 32
+g_heap_guard: U32 = 0
+g_heap_in_use: StaticArray[Bool, 32] = StaticArray[Bool, 32].zero()
+g_heap_tags: StaticArray[U32, 32] = StaticArray[U32, 32].zero()
+g_heap_sizes: StaticArray[Usize, 32] = StaticArray[Usize, 32].zero()
+g_heap_storage: StaticArray[U8, 131072] = StaticArray[U8, 131072].zero()
+
+g_bus_frame: U32 = 1024
+
+@[nogc]
+def heap_alloc(size: Usize, tag: U32) -> Ptr[U8]?
+  drv.fixed_pool_alloc(&g_heap_guard, &g_heap_in_use[0], &g_heap_tags[0], &g_heap_sizes[0], &g_heap_storage[0], pool_slot_size, pool_slot_count, size, tag)
+end
+
+@[nogc]
+def heap_free(ptr: Ptr[Void]?) -> Bool
+  drv.fixed_pool_free(&g_heap_guard, &g_heap_in_use[0], &g_heap_tags[0], &g_heap_sizes[0], &g_heap_storage[0], pool_slot_size, pool_slot_count, ptr)
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DllInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def dll_initialize(_reg_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.status_success
+end
+
+@[export("DllUnload")]
+@[callconv("winapi")]
+@[nogc]
+def dll_unload() -> I32
+  drv.status_success
+end
+
+@[export("USBD_GetUSBDIVersion")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_get_usbdi_version(version_info: Ptr[UsbdVersionInformation]?) -> Void
+  if version_info != nil
+    vi = bitcast[Ptr[UsbdVersionInformation]](version_info)
+    vi.usbdi_version = 0x00000600
+    vi.supported_usb_version = 0x0200
+  end
+end
+
+@[export("USBD_ParseDescriptors")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_parse_descriptors(
+  descriptor_buffer: Ptr[Void]?,
+  total_length: U32,
+  start_position: Ptr[Void]?,
+  descriptor_type: I32
+) -> Ptr[drv.UsbCommonDescriptor]?
+  if descriptor_buffer == nil
+    return nil
+  end
+  base_addr = bitcast[Usize](descriptor_buffer)
+  start_addr = base_addr
+  if start_position != nil
+    start_addr = bitcast[Usize](start_position)
+  end
+  end_addr = base_addr + total_length.to_usize
+  if start_addr < base_addr or start_addr >= end_addr
+    return nil
+  end
+
+  want_type = (descriptor_type & 0xFF).to_u8
+  cur = start_addr
+  while cur + 2 <= end_addr
+    desc = bitcast[Ptr[drv.UsbCommonDescriptor]](cur)
+    dlen = desc.b_length.to_usize
+    if dlen < 2 or cur + dlen > end_addr
+      return nil
+    end
+    if desc.b_descriptor_type == want_type
+      return bitcast[Ptr[drv.UsbCommonDescriptor]?](desc)
+    end
+    cur += dlen
+  end
+  nil
+end
+
+@[export("USBD_ParseConfigurationDescriptorEx")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_parse_configuration_descriptor_ex(
+  configuration_descriptor: Ptr[drv.UsbConfigurationDescriptor]?,
+  start_position: Ptr[Void]?,
+  interface_number: I32,
+  alternate_setting: I32,
+  interface_class: I32,
+  interface_subclass: I32,
+  interface_protocol: I32
+) -> Ptr[drv.UsbInterfaceDescriptor]?
+  if configuration_descriptor == nil
+    return nil
+  end
+  cfg = bitcast[Ptr[drv.UsbConfigurationDescriptor]](configuration_descriptor)
+  total_len = cfg.w_total_length.to_usize
+  if total_len < sizeof[drv.UsbConfigurationDescriptor]()
+    return nil
+  end
+
+  base_addr = bitcast[Usize](cfg)
+  end_addr = base_addr + total_len
+  cur = base_addr
+  if start_position != nil
+    cur = bitcast[Usize](start_position)
+  end
+  if cur < base_addr or cur >= end_addr
+    return nil
+  end
+
+  iface_min = sizeof[drv.UsbInterfaceDescriptor]()
+  while cur + 2 <= end_addr
+    common = bitcast[Ptr[drv.UsbCommonDescriptor]](cur)
+    dlen = common.b_length.to_usize
+    if dlen < 2 or cur + dlen > end_addr
+      return nil
+    end
+    if common.b_descriptor_type == usb_interface_descriptor_type and dlen >= iface_min
+      iface = bitcast[Ptr[drv.UsbInterfaceDescriptor]](cur)
+      match_num = interface_number == -1 or iface.b_interface_number == (interface_number & 0xFF).to_u8
+      match_alt = alternate_setting == -1 or iface.b_alternate_setting == (alternate_setting & 0xFF).to_u8
+      match_cls = interface_class == -1 or iface.b_interface_class == (interface_class & 0xFF).to_u8
+      match_sub = interface_subclass == -1 or iface.b_interface_sub_class == (interface_subclass & 0xFF).to_u8
+      match_pro = interface_protocol == -1 or iface.b_interface_protocol == (interface_protocol & 0xFF).to_u8
+      if match_num and match_alt and match_cls and match_sub and match_pro
+        return bitcast[Ptr[drv.UsbInterfaceDescriptor]?](iface)
+      end
+    end
+    cur += dlen
+  end
+  nil
+end
+
+@[export("USBD_ParseConfigurationDescriptor")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_parse_configuration_descriptor(
+  configuration_descriptor: Ptr[drv.UsbConfigurationDescriptor]?,
+  interface_number: U8,
+  alternate_setting: U8
+) -> Ptr[drv.UsbInterfaceDescriptor]?
+  usbd_parse_configuration_descriptor_ex(
+    configuration_descriptor,
+    bitcast[Ptr[Void]?](configuration_descriptor),
+    interface_number.to_i32,
+    alternate_setting.to_i32,
+    -1,
+    -1,
+    -1
+  )
+end
+
+@[export("USBD_CreateConfigurationRequestEx")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_create_configuration_request_ex(
+  configuration_descriptor: Ptr[drv.UsbConfigurationDescriptor]?,
+  interface_list: Ptr[UsbdInterfaceListEntry]?
+) -> Ptr[UrbSelectConfiguration]?
+  if configuration_descriptor == nil
+    return nil
+  end
+  urb_sz = sizeof[UrbSelectConfiguration]()
+  raw = heap_alloc(urb_sz, 0x44425355)
+  if raw == nil
+    return nil
+  end
+  urb = bitcast[Ptr[UrbSelectConfiguration]](raw)
+  urb.* = UrbSelectConfiguration.zero()
+  urb.length = urb_sz.to_u16
+  urb.function = 0x0000
+  urb.status = 0
+  urb.configuration_descriptor = configuration_descriptor
+  urb.configuration_handle = bitcast[Ptr[Void]?](0x55534201.to_usize)
+
+  if interface_list != nil
+    list = bitcast[Ptr[UsbdInterfaceListEntry]](interface_list)
+    if list[0].interface_descriptor != nil
+      idesc = bitcast[Ptr[drv.UsbInterfaceDescriptor]](list[0].interface_descriptor)
+      urb.interface_info = UsbdInterfaceInformation.zero()
+      urb.interface_info.length = sizeof[UsbdInterfaceInformation]().to_u16
+      urb.interface_info.interface_number = idesc.b_interface_number
+      urb.interface_info.alternate_setting = idesc.b_alternate_setting
+      urb.interface_info.if_class = idesc.b_interface_class
+      urb.interface_info.sub_class = idesc.b_interface_sub_class
+      urb.interface_info.protocol = idesc.b_interface_protocol
+      urb.interface_info.interface_handle = bitcast[Ptr[Void]?](0x55534210.to_usize)
+      urb.interface_info.number_of_pipes = idesc.b_num_endpoints.to_u32
+      list[0].interface_info = bitcast[Ptr[Void]?](&urb.interface_info)
+    end
+  end
+  bitcast[Ptr[UrbSelectConfiguration]?](urb)
+end
+
+@[export("USBD_CreateConfigurationRequest")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_create_configuration_request(
+  configuration_descriptor: Ptr[drv.UsbConfigurationDescriptor]?,
+  size_out: Ptr[U16]?
+) -> Ptr[UrbSelectConfiguration]?
+  if configuration_descriptor == nil
+    return nil
+  end
+  list = StaticArray[UsbdInterfaceListEntry, 2].zero()
+  list[0].interface_descriptor = usbd_parse_configuration_descriptor_ex(
+    configuration_descriptor,
+    bitcast[Ptr[Void]?](configuration_descriptor),
+    -1, -1, -1, -1, -1
+  )
+  if size_out != nil
+    bitcast[Ptr[U16]](size_out).* = sizeof[UrbSelectConfiguration]().to_u16
+  end
+  usbd_create_configuration_request_ex(configuration_descriptor, &list[0])
+end
+
+@[export("USBD_ValidateConfigurationDescriptor")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_validate_configuration_descriptor(
+  config_desc: Ptr[drv.UsbConfigurationDescriptor]?,
+  buffer_length: U32,
+  _level: U16,
+  offset: Ptr[Ptr[U8]?]?,
+  _tag: U32
+) -> I32
+  if config_desc == nil
+    return drv.status_invalid_parameter
+  end
+  cfg_sz = sizeof[drv.UsbConfigurationDescriptor]()
+  if buffer_length.to_usize < cfg_sz
+    return drv.status_invalid_parameter
+  end
+  cfg = bitcast[Ptr[drv.UsbConfigurationDescriptor]](config_desc)
+  cfg_bytes = bitcast[Ptr[U8]](cfg)
+  if cfg.b_length.to_usize < cfg_sz or cfg.b_descriptor_type != usb_configuration_descriptor_type
+    if offset != nil
+      bitcast[Ptr[Ptr[U8]?]](offset).* = bitcast[Ptr[U8]?](cfg_bytes)
+    end
+    return drv.status_data_error
+  end
+  if cfg.w_total_length.to_u32 > buffer_length or cfg.w_total_length < cfg.b_length.to_u16
+    if offset != nil
+      bitcast[Ptr[Ptr[U8]?]](offset).* = bitcast[Ptr[U8]?](cfg_bytes)
+    end
+    return drv.status_data_error
+  end
+
+  pos = cfg.b_length.to_usize
+  total = cfg.w_total_length.to_usize
+  iface_seen: U32 = 0
+  iface_sz = sizeof[drv.UsbInterfaceDescriptor]()
+  ep_sz = sizeof[drv.UsbEndpointDescriptor]()
+
+  while pos < total
+    if pos + 2 > total
+      if offset != nil
+        bitcast[Ptr[Ptr[U8]?]](offset).* = bitcast[Ptr[U8]?](st.ptr_add(cfg_bytes, pos))
+      end
+      return drv.status_data_error
+    end
+    dlen = cfg_bytes[pos].to_usize
+    dtype = cfg_bytes[pos + 1]
+    if dlen < 2 or pos + dlen > total
+      if offset != nil
+        bitcast[Ptr[Ptr[U8]?]](offset).* = bitcast[Ptr[U8]?](st.ptr_add(cfg_bytes, pos))
+      end
+      return drv.status_data_error
+    end
+    if dtype == usb_interface_descriptor_type
+      if dlen < iface_sz
+        if offset != nil
+          bitcast[Ptr[Ptr[U8]?]](offset).* = bitcast[Ptr[U8]?](st.ptr_add(cfg_bytes, pos))
+        end
+        return drv.status_data_error
+      end
+      iface_seen += 1
+    elsif dtype == usb_endpoint_descriptor_type
+      if dlen < ep_sz
+        if offset != nil
+          bitcast[Ptr[Ptr[U8]?]](offset).* = bitcast[Ptr[U8]?](st.ptr_add(cfg_bytes, pos))
+        end
+        return drv.status_data_error
+      end
+    end
+    pos += dlen
+  end
+
+  if iface_seen < cfg.b_num_interfaces.to_u32
+    return drv.status_data_error
+  end
+  if offset != nil
+    bitcast[Ptr[Ptr[U8]?]](offset).* = nil
+  end
+  drv.status_success
+end
+
+@[export("USBD_QueryBusTime")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_query_bus_time(_hcd: Ptr[Void]?, current_frame: Ptr[U32]?) -> I32
+  if current_frame == nil
+    return drv.status_invalid_parameter
+  end
+  bitcast[Ptr[U32]](current_frame).* = (&g_bus_frame).atomic_add(1.to_u32, abi.ord_acq_rel)
+  drv.status_success
+end
+
+@[export("USBD_CalculateUsbBandwidth")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_calculate_usb_bandwidth(max_packet_size: U32, endpoint_type: U32, low_speed: U8) -> U32
+  if endpoint_type == 0 or endpoint_type == 2
+    return 0
+  end
+  overhead: U32 = 13
+  if endpoint_type == 1
+    overhead = 9
+  end
+  raw_bits = (max_packet_size + overhead) * 8 * 7 / 6
+  if low_speed != 0
+    return raw_bits * 8
+  end
+  raw_bits
+end
+
+@[export("USBD_CompleteRequest")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_complete_request(irp: Ptr[drv.DrvIrp]?, _priority_boost: I8) -> Void
+  if irp != nil
+    bitcast[Ptr[drv.DrvIrp]](irp).io_status.u.status = drv.status_success
+  end
+end
+
+@[export("USBD_Debug_GetHeap")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_debug_get_heap(_w1: U32, _w2: U32, number_of_bytes: U32, tag: U32) -> Ptr[Void]?
+  raw = heap_alloc(number_of_bytes.to_usize, tag)
+  if raw == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](raw)
+end
+
+@[export("USBD_Debug_RetHeap")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_debug_ret_heap(ptr: Ptr[Void]?, _w1: U32, _w2: U32) -> Void
+  _ = heap_free(ptr)
+end
+
+@[export("USBD_AllocateDeviceName")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_allocate_device_name(device_name_out: Ptr[drv.DrvUnicodeString]?) -> I32
+  if device_name_out == nil
+    return drv.status_invalid_parameter
+  end
+  raw = heap_alloc(128, 0x4E445355)
+  if raw == nil
+    return drv.status_insufficient_resources
+  end
+  wbuf = bitcast[Ptr[U16]](raw)
+  n = utf16.str_to_utf16_buf("\\Device\\USBPDO-0", wbuf, 64)
+  out = bitcast[Ptr[drv.DrvUnicodeString]](device_name_out)
+  out.length = (n * 2).to_u16
+  out.maximum_length = 128
+  out.buffer = bitcast[Ptr[U16]?](wbuf)
+  drv.status_success
+end
+
+@[export("USBD_FreeDeviceName")]
+@[callconv("winapi")]
+@[nogc]
+def usbd_free_device_name(device_name: Ptr[drv.DrvUnicodeString]?) -> Void
+  if device_name == nil
+    return
+  end
+  name = bitcast[Ptr[drv.DrvUnicodeString]](device_name)
+  if name.buffer != nil
+    _ = heap_free(bitcast[Ptr[Void]?](name.buffer))
+    name.buffer = nil
+    name.length = 0
+    name.maximum_length = 0
+  end
+end

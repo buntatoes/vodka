@@ -19,7 +19,6 @@ const audio_thunks = @import("audio_thunks.zig");
 const cpu_topology = @import("cpu_topology.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
-const linux = std.os.linux;
 
 // ============================================================================
 // Common Constants & C Library Bindings
@@ -65,13 +64,13 @@ const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_SHARED: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = os_thunks.POSIX_MAP_ANON;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 
 const AT_FDCWD: c_int = -100;
 const AT_EMPTY_PATH: c_int = 0x1000;
 const STATX_BASIC_STATS: u32 = 0x07ff;
-const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_MONOTONIC: c_int = os_thunks.POSIX_CLOCK_MONOTONIC;
 const CLOCK_REALTIME: c_int = 0;
 
 const FILETIME_EPOCH_DIFF_SECS: i64 = 11644473600;
@@ -191,7 +190,9 @@ extern "c" fn readlink(pathname: [*:0]const u8, buf: [*]u8, bufsiz: usize) isize
 extern "c" fn ftruncate(fd: c_int, length: i64) c_int;
 extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
 extern "c" fn isatty(fd: c_int) c_int;
-extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
+inline fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: anytype) c_int {
+    return os_thunks.posixStatx(dirfd, pathname, flags, mask, @ptrCast(buf));
+}
 extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
 extern "c" fn remove(pathname: [*:0]const u8) c_int;
 extern "c" fn putenv(string: [*:0]u8) c_int;
@@ -242,31 +243,11 @@ const SpinLock = struct {
 };
 
 fn futexWaitNs(addr: *const std.atomic.Value(u32), expected: u32, timeout_ns: ?u64) void {
-    if (builtin.os.tag != .linux) return;
-    var ts: linux.timespec = undefined;
-    const ts_ptr: ?*const linux.timespec = if (timeout_ns) |ns| blk: {
-        ts = .{
-            .sec = @intCast(ns / 1_000_000_000),
-            .nsec = @intCast(ns % 1_000_000_000),
-        };
-        break :blk &ts;
-    } else null;
-    _ = linux.futex_4arg(
-        @ptrCast(@constCast(&addr.raw)),
-        .{ .cmd = .WAIT, .private = true },
-        expected,
-        ts_ptr,
-    );
+    _ = os_thunks.futexWaitNsRaw(&addr.raw, expected, timeout_ns);
 }
 
 fn futexWake(addr: *const std.atomic.Value(u32), count: u32) void {
-    if (builtin.os.tag != .linux) return;
-    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
-    _ = linux.futex_3arg(
-        @ptrCast(@constCast(&addr.raw)),
-        .{ .cmd = .WAKE, .private = true },
-        clamped,
-    );
+    os_thunks.futexWakeRaw(&addr.raw, count);
 }
 
 fn monotonicNowNs() u64 {
@@ -3998,13 +3979,8 @@ pub fn thunkGetFinalPathNameByHandleW(
         os_thunks.thunkSetLastError(ERROR_INVALID_HANDLE);
         return 0;
     };
-    var proc_path: [64]u8 = @splat(0);
-    const proc_slice = std.fmt.bufPrint(proc_path[0 .. proc_path.len - 1], "/proc/self/fd/{d}", .{fd}) catch return 0;
-    proc_path[proc_slice.len] = 0;
     var link_buf: [4096]u8 = undefined;
-    const n = readlink(@ptrCast(&proc_path), &link_buf, link_buf.len - 1);
-    if (n <= 0) return 0;
-    const unix_path = link_buf[0..@intCast(n)];
+    const unix_path = os_thunks.fdPathZ(fd, &link_buf) orelse return 0;
     const win_path = path_mod.posixToWin32Alloc(std.heap.c_allocator, unix_path, null) catch return 0;
     defer std.heap.c_allocator.free(win_path);
 

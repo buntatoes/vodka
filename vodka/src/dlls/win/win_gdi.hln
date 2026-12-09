@@ -1,0 +1,2187 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# GDI32 core engine (handle tables, 256 KiB pixel slab, software rasterizer, regions, PFD).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "win/win_types" as wt
+
+const max_gdi_objs: Usize = 128
+const max_dcs: Usize = 64
+const max_dc_saves: Usize = 8
+const max_rgn_rects: Usize = 16
+const pixel_slab_cap: Usize = 65536
+const pixel_slab_blocks: Usize = 1024
+
+const gdi_kind_none: U8 = 0
+const gdi_kind_pen: U8 = 1
+const gdi_kind_brush: U8 = 2
+const gdi_kind_font: U8 = 3
+const gdi_kind_bitmap: U8 = 4
+const gdi_kind_region: U8 = 5
+const gdi_kind_palette: U8 = 6
+const gdi_kind_enhmetafile: U8 = 7
+
+struct GdiObject
+  used: Bool
+  handle: Usize
+  kind: U8
+  color: U32
+  style: U32
+  width: I32
+  font_height: I32
+  font_weight: I32
+  font_italic: U8
+  font_face_len: Usize
+  font_face: StaticArray[U8, 32]
+  bmp_width: U32
+  bmp_height: U32
+  bmp_bpp: U16
+  bmp_top_down: Bool
+  slab_offset: Usize
+  slab_blocks: Usize
+  rgn_count: Usize
+  rgn_rects: StaticArray[Rect, 16]
+end
+
+struct DcSavedState
+  pen: Usize
+  brush: Usize
+  font: Usize
+  bitmap: Usize
+  clip_rgn: Usize
+  text_color: U32
+  bk_color: U32
+  bk_mode: I32
+  cur_pos: Point
+end
+
+struct DcSlot
+  used: Bool
+  handle: Usize
+  is_mem_dc: Bool
+  hwnd: Usize
+  state: DcSavedState
+  save_depth: Usize
+  saves: StaticArray[DcSavedState, 8]
+  pixel_format: I32
+  pfd: PixelFormatDescriptor
+  swap_count: U32
+end
+
+g_pixel_slab: StaticArray[U32, 65536] = StaticArray[U32, 65536].zero()
+g_pixel_slab_used: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+g_gdi_objs: StaticArray[GdiObject, 128] = StaticArray[GdiObject, 128].zero()
+g_next_gdi_handle: Usize = 0x01000010
+g_dcs: StaticArray[DcSlot, 64] = StaticArray[DcSlot, 64].zero()
+g_next_dc_handle: Usize = 0x02000010
+
+@[nogc]
+def default_dc_state() -> DcSavedState
+  DcSavedState.new(
+    wt.stock_handle_tag | wt.black_pen.to_usize,
+    wt.stock_handle_tag | wt.white_brush.to_usize,
+    wt.stock_handle_tag | wt.system_font.to_usize,
+    0,
+    0,
+    0x00000000,
+    0x00FFFFFF,
+    wt.opaque,
+    Point.zero()
+  )
+end
+
+@[nogc]
+def alloc_pixel_slab_locked(pixel_count: Usize, out_offset: Ptr[Usize], out_blocks: Ptr[Usize]) -> Bool
+  if pixel_count == 0 or pixel_count > pixel_slab_cap
+    return false
+  end
+  blocks_needed = (pixel_count + 63) / 64
+  run_start: Usize = 0
+  run_len: Usize = 0
+  i: Usize = 0
+  while i < pixel_slab_blocks
+    if g_pixel_slab_used[i] == 0
+      if run_len == 0
+        run_start = i
+      end
+      run_len += 1
+      if run_len >= blocks_needed
+        k = run_start
+        while k < run_start + blocks_needed
+          g_pixel_slab_used[k] = 1
+          k += 1
+        end
+        offset = run_start * 64
+        p: Usize = 0
+        while p < pixel_count
+          g_pixel_slab[offset + p] = 0xFF000000
+          p += 1
+        end
+        out_offset.* = offset
+        out_blocks.* = blocks_needed
+        return true
+      end
+    else
+      run_len = 0
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def free_pixel_slab_locked(offset: Usize, blocks: Usize) -> Void
+  if blocks == 0
+    return
+  end
+  start_b = offset / 64
+  end_b = wt.min_usize(start_b + blocks, pixel_slab_blocks)
+  k = start_b
+  while k < end_b
+    g_pixel_slab_used[k] = 0
+    k += 1
+  end
+end
+
+@[nogc]
+def is_stock_handle(h: Usize) -> Bool
+  (h & wt.stock_handle_tag) != 0
+end
+
+@[nogc]
+def stock_brush_color(h: Usize, out_cr: Ptr[U32]) -> Bool
+  if !is_stock_handle(h)
+    return false
+  end
+  idx = (h & 0xFF).to_i32
+  match idx
+  when 0
+    out_cr.* = 0x00FFFFFF
+    return true
+  when 1
+    out_cr.* = 0x00C0C0C0
+    return true
+  when 2
+    out_cr.* = 0x00808080
+    return true
+  when 3
+    out_cr.* = 0x00404040
+    return true
+  when 4
+    out_cr.* = 0x00000000
+    return true
+  when 5
+    return false
+  else
+    out_cr.* = 0x00FFFFFF
+    return true
+  end
+end
+
+@[nogc]
+def stock_pen_color(h: Usize, out_cr: Ptr[U32]) -> Bool
+  if !is_stock_handle(h)
+    return false
+  end
+  idx = (h & 0xFF).to_i32
+  match idx
+  when 6
+    out_cr.* = 0x00FFFFFF
+    return true
+  when 7
+    out_cr.* = 0x00000000
+    return true
+  when 8
+    return false
+  else
+    out_cr.* = 0x00000000
+    return true
+  end
+end
+
+@[nogc]
+def find_gdi_obj_locked(h: Usize) -> Ptr[GdiObject]?
+  if h == 0 or is_stock_handle(h)
+    return nil
+  end
+  i: Usize = 0
+  while i < max_gdi_objs
+    if g_gdi_objs[i].used and g_gdi_objs[i].handle == h
+      return bitcast[Ptr[GdiObject]?](&g_gdi_objs[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def alloc_gdi_obj_locked(kind: U8) -> Ptr[GdiObject]?
+  i: Usize = 0
+  while i < max_gdi_objs
+    if !g_gdi_objs[i].used
+      h = g_next_gdi_handle
+      g_next_gdi_handle += 4
+      o = &g_gdi_objs[i]
+      o.* = GdiObject.zero()
+      o.used = true
+      o.handle = h
+      o.kind = kind
+      o.width = 1
+      o.font_height = 16
+      o.font_weight = 400
+      o.bmp_bpp = 32
+      o.bmp_top_down = true
+      return bitcast[Ptr[GdiObject]?](o)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_dc_locked(hdc: Usize) -> Ptr[DcSlot]?
+  if hdc == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < max_dcs
+    if g_dcs[i].used and g_dcs[i].handle == hdc
+      return bitcast[Ptr[DcSlot]?](&g_dcs[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def create_dc_locked(hwnd: Usize, is_mem: Bool) -> Usize
+  i: Usize = 0
+  while i < max_dcs
+    if !g_dcs[i].used
+      h = g_next_dc_handle
+      g_next_dc_handle += 4
+      d = &g_dcs[i]
+      d.* = DcSlot.zero()
+      d.used = true
+      d.handle = h
+      d.is_mem_dc = is_mem
+      d.hwnd = hwnd
+      d.state = default_dc_state()
+      d.pfd = wt.default_pfd()
+      return h
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def delete_dc_locked(hdc: Usize) -> Bool
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    return false
+  end
+  bitcast[Ptr[DcSlot]](dp).used = false
+  true
+end
+
+@[nogc]
+def get_dc_bitmap_locked(dc: Ptr[DcSlot]) -> Ptr[GdiObject]?
+  if dc.state.bitmap == 0
+    return nil
+  end
+  op = find_gdi_obj_locked(dc.state.bitmap)
+  if op == nil
+    return nil
+  end
+  o = bitcast[Ptr[GdiObject]](op)
+  if o.kind != gdi_kind_bitmap or o.slab_blocks == 0
+    return nil
+  end
+  op
+end
+
+@[nogc]
+def get_dc_brush_color_locked(dc: Ptr[DcSlot], out_cr: Ptr[U32]) -> Bool
+  if is_stock_handle(dc.state.brush)
+    return stock_brush_color(dc.state.brush, out_cr)
+  end
+  op = find_gdi_obj_locked(dc.state.brush)
+  if op == nil
+    out_cr.* = 0x00FFFFFF
+    return true
+  end
+  o = bitcast[Ptr[GdiObject]](op)
+  if o.kind != gdi_kind_brush or o.style == 1
+    return false
+  end
+  out_cr.* = o.color
+  true
+end
+
+@[nogc]
+def get_dc_pen_color_locked(dc: Ptr[DcSlot], out_cr: Ptr[U32]) -> Bool
+  if is_stock_handle(dc.state.pen)
+    return stock_pen_color(dc.state.pen, out_cr)
+  end
+  op = find_gdi_obj_locked(dc.state.pen)
+  if op == nil
+    out_cr.* = 0x00000000
+    return true
+  end
+  o = bitcast[Ptr[GdiObject]](op)
+  if o.kind != gdi_kind_pen or o.style == 5
+    return false
+  end
+  out_cr.* = o.color
+  true
+end
+
+@[nogc]
+def pt_in_rgn_obj_locked(rgn: Ptr[GdiObject], x: I32, y: I32) -> Bool
+  i: Usize = 0
+  while i < rgn.rgn_count
+    if wt.rect_contains(rgn.rgn_rects[i], x, y)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def is_point_clipped_locked(dc: Ptr[DcSlot], x: I32, y: I32) -> Bool
+  if dc.state.clip_rgn == 0
+    return false
+  end
+  rp = find_gdi_obj_locked(dc.state.clip_rgn)
+  if rp == nil
+    return false
+  end
+  rgn = bitcast[Ptr[GdiObject]](rp)
+  if rgn.kind != gdi_kind_region
+    return false
+  end
+  !pt_in_rgn_obj_locked(rgn, x, y)
+end
+
+@[nogc]
+def bmp_put_pixel_locked(dc: Ptr[DcSlot], bmp: Ptr[GdiObject], x: I32, y: I32, argb: U32) -> Void
+  if x < 0 or y < 0
+    return
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= bmp.bmp_width or uy >= bmp.bmp_height
+    return
+  end
+  if is_point_clipped_locked(dc, x, y)
+    return
+  end
+  row = (bmp.bmp_height - 1 - uy).to_usize
+  if bmp.bmp_top_down
+    row = uy.to_usize
+  end
+  g_pixel_slab[bmp.slab_offset + row * bmp.bmp_width.to_usize + ux.to_usize] = argb
+end
+
+@[nogc]
+def bmp_get_pixel_locked(bmp: Ptr[GdiObject], x: I32, y: I32) -> U32
+  if x < 0 or y < 0
+    return 0
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= bmp.bmp_width or uy >= bmp.bmp_height
+    return 0
+  end
+  row = (bmp.bmp_height - 1 - uy).to_usize
+  if bmp.bmp_top_down
+    row = uy.to_usize
+  end
+  g_pixel_slab[bmp.slab_offset + row * bmp.bmp_width.to_usize + ux.to_usize]
+end
+
+@[nogc]
+def get_stock_object(idx: I32) -> Usize
+  wt.stock_handle_tag | wt.max_i32(idx, 0).to_usize
+end
+
+@[nogc]
+def create_compatible_dc(_hdc: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  res = create_dc_locked(0, true)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def create_dc() -> Usize
+  abi.spin_lock(&wt.g_lock)
+  res = create_dc_locked(0, false)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def delete_dc(hdc: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  ok = delete_dc_locked(hdc)
+  abi.spin_unlock(&wt.g_lock)
+  if ok
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def save_dc(hdc: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res: I32 = 0
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    if dc.save_depth < max_dc_saves
+      dc.saves[dc.save_depth] = dc.state
+      dc.save_depth += 1
+      res = dc.save_depth.to_i32
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def restore_dc_locked(hdc: Usize, saved_in: I32) -> I32
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  if dc.save_depth == 0
+    return 0
+  end
+  target: Usize = 0
+  if saved_in < 0
+    back = (0 - saved_in).to_usize
+    if back > dc.save_depth
+      return 0
+    end
+    target = dc.save_depth - back
+  elsif saved_in > 0
+    idx = (saved_in - 1).to_usize
+    if idx >= dc.save_depth
+      return 0
+    end
+    target = idx
+  else
+    return 0
+  end
+  dc.state = dc.saves[target]
+  dc.save_depth = target
+  1
+end
+
+@[nogc]
+def restore_dc(hdc: Usize, saved_in: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  res = restore_dc_locked(hdc, saved_in)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def select_object_locked(hdc: Usize, obj: Usize) -> Usize
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    return obj
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  if is_stock_handle(obj)
+    idx = (obj & 0xFF).to_i32
+    if idx <= wt.null_brush or idx == wt.dc_brush
+      prev = dc.state.brush
+      dc.state.brush = obj
+      return prev
+    elsif idx <= wt.null_pen or idx == wt.dc_pen
+      prev = dc.state.pen
+      dc.state.pen = obj
+      return prev
+    else
+      prev = dc.state.font
+      dc.state.font = obj
+      return prev
+    end
+  end
+  op = find_gdi_obj_locked(obj)
+  if op == nil
+    return obj
+  end
+  o = bitcast[Ptr[GdiObject]](op)
+  match o.kind
+  when 1 # pen
+    prev = dc.state.pen
+    dc.state.pen = obj
+    return prev
+  when 2 # brush
+    prev = dc.state.brush
+    dc.state.brush = obj
+    return prev
+  when 3 # font
+    prev = dc.state.font
+    dc.state.font = obj
+    return prev
+  when 4 # bitmap
+    prev = dc.state.bitmap
+    dc.state.bitmap = obj
+    return prev
+  when 5 # region
+    dc.state.clip_rgn = obj
+    if o.rgn_count == 0
+      return wt.nullregion.to_usize
+    elsif o.rgn_count == 1
+      return wt.simpleregion.to_usize
+    end
+    return wt.complexregion.to_usize
+  else
+    return 0
+  end
+end
+
+@[nogc]
+def select_object(hdc: Usize, obj: Usize) -> Usize
+  if obj == 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  res = select_object_locked(hdc, obj)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def delete_object(obj: Usize) -> I32
+  if obj == 0
+    return 0
+  end
+  if is_stock_handle(obj)
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  op = find_gdi_obj_locked(obj)
+  res: I32 = 0
+  if op != nil
+    o = bitcast[Ptr[GdiObject]](op)
+    if o.kind == gdi_kind_bitmap and o.slab_blocks > 0
+      free_pixel_slab_locked(o.slab_offset, o.slab_blocks)
+    end
+    o.used = false
+    res = 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_object_type(h: Usize) -> U32
+  if h == 0
+    return 0
+  end
+  if is_stock_handle(h)
+    idx = (h & 0xFF).to_i32
+    if idx <= wt.null_brush or idx == wt.dc_brush
+      return wt.obj_brush
+    end
+    if idx <= wt.null_pen or idx == wt.dc_pen
+      return wt.obj_pen
+    end
+    if idx == wt.default_palette
+      return wt.obj_pal
+    end
+    return wt.obj_font
+  end
+  abi.spin_lock(&wt.g_lock)
+  res: U32 = 0
+  dp = find_dc_locked(h)
+  if dp != nil
+    if bitcast[Ptr[DcSlot]](dp).is_mem_dc
+      res = wt.obj_memdc
+    else
+      res = wt.obj_dc
+    end
+  else
+    op = find_gdi_obj_locked(h)
+    if op != nil
+      o = bitcast[Ptr[GdiObject]](op)
+      match o.kind
+      when 1
+        res = wt.obj_pen
+      when 2
+        res = wt.obj_brush
+      when 3
+        res = wt.obj_font
+      when 4
+        res = wt.obj_bitmap
+      when 5
+        res = wt.obj_region
+      when 6
+        res = wt.obj_pal
+      when 7
+        res = wt.obj_enhmetafile
+      else
+        res = 0
+      end
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_object_a_locked(h: Usize, cb: I32, pv: Ptr[Void]?) -> I32
+  op = find_gdi_obj_locked(h)
+  if op == nil
+    return 0
+  end
+  o = bitcast[Ptr[GdiObject]](op)
+  match o.kind
+  when 4 # bitmap
+    sz = sizeof[WinBitmap]().to_i32
+    if pv == nil
+      return sz
+    end
+    if cb < sz
+      return 0
+    end
+    bits_p: Ptr[Void]? = nil
+    if o.slab_blocks > 0
+      bits_p = bitcast[Ptr[Void]?](&g_pixel_slab[o.slab_offset])
+    end
+    bitcast[Ptr[WinBitmap]](pv).* = WinBitmap.new(
+      0,
+      o.bmp_width.to_i32,
+      o.bmp_height.to_i32,
+      (o.bmp_width * 4).to_i32,
+      1,
+      o.bmp_bpp,
+      bits_p
+    )
+    return sz
+  when 2 # brush
+    sz = sizeof[LogBrush]().to_i32
+    if pv == nil
+      return sz
+    end
+    if cb < sz
+      return 0
+    end
+    bitcast[Ptr[LogBrush]](pv).* = LogBrush.new(o.style, o.color, 0)
+    return sz
+  when 1 # pen
+    sz = sizeof[LogPen]().to_i32
+    if pv == nil
+      return sz
+    end
+    if cb < sz
+      return 0
+    end
+    bitcast[Ptr[LogPen]](pv).* = LogPen.new(o.style, Point.new(o.width, 0), o.color)
+    return sz
+  when 3 # font
+    sz = sizeof[LogFontA]().to_i32
+    if pv == nil
+      return sz
+    end
+    if cb < sz
+      return 0
+    end
+    lf = bitcast[Ptr[LogFontA]](pv)
+    lf.* = LogFontA.zero()
+    lf.lf_height = o.font_height
+    lf.lf_weight = o.font_weight
+    lf.lf_italic = o.font_italic
+    n = wt.min_usize(o.font_face_len, 31)
+    if n > 0
+      wt.mem_copy(&lf.lf_face_name[0], &o.font_face[0], n)
+    end
+    lf.lf_face_name[n] = 0
+    return sz
+  else
+    return 0
+  end
+end
+
+@[nogc]
+def get_object_a(h: Usize, cb: I32, pv: Ptr[Void]?) -> I32
+  abi.spin_lock(&wt.g_lock)
+  res = get_object_a_locked(h, cb, pv)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_object_w(h: Usize, cb: I32, pv: Ptr[Void]?) -> I32
+  abi.spin_lock(&wt.g_lock)
+  op = find_gdi_obj_locked(h)
+  if op != nil
+    o = bitcast[Ptr[GdiObject]](op)
+    if o.kind == gdi_kind_font
+      sz = sizeof[LogFontW]().to_i32
+      if pv == nil
+        abi.spin_unlock(&wt.g_lock)
+        return sz
+      end
+      if cb < sz
+        abi.spin_unlock(&wt.g_lock)
+        return 0
+      end
+      lf = bitcast[Ptr[LogFontW]](pv)
+      lf.* = LogFontW.zero()
+      lf.lf_height = o.font_height
+      lf.lf_weight = o.font_weight
+      lf.lf_italic = o.font_italic
+      _ = utf16.ascii_to_utf16_buf(&o.font_face[0], o.font_face_len, &lf.lf_face_name[0], 32)
+      abi.spin_unlock(&wt.g_lock)
+      return sz
+    end
+  end
+  res = get_object_a_locked(h, cb, pv)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def create_solid_brush(color: U32) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  op = alloc_gdi_obj_locked(gdi_kind_brush)
+  h: Usize = 0
+  if op != nil
+    o = bitcast[Ptr[GdiObject]](op)
+    o.color = color
+    o.style = 0
+    h = o.handle
+  end
+  abi.spin_unlock(&wt.g_lock)
+  h
+end
+
+@[nogc]
+def create_pen(style: I32, width: I32, color: U32) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  op = alloc_gdi_obj_locked(gdi_kind_pen)
+  h: Usize = 0
+  if op != nil
+    o = bitcast[Ptr[GdiObject]](op)
+    o.style = bitcast[U32](style)
+    o.width = wt.max_i32(1, width)
+    o.color = color
+    h = o.handle
+  end
+  abi.spin_unlock(&wt.g_lock)
+  h
+end
+
+@[nogc]
+def create_font_span(height: I32, weight: I32, italic: U8, face: ByteSpan) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  op = alloc_gdi_obj_locked(gdi_kind_font)
+  h: Usize = 0
+  if op != nil
+    o = bitcast[Ptr[GdiObject]](op)
+    if height != 0
+      o.font_height = height
+    else
+      o.font_height = -16
+    end
+    if weight != 0
+      o.font_weight = weight
+    else
+      o.font_weight = 400
+    end
+    o.font_italic = italic
+    src = wt.span_from_str("Segoe UI")
+    if face.len > 0
+      src = face
+    end
+    o.font_face_len = wt.copy_name_ascii(src, &o.font_face[0], 32)
+    h = o.handle
+  end
+  abi.spin_unlock(&wt.g_lock)
+  h
+end
+
+@[nogc]
+def create_bitmap_surface(width_in: I32, height_in: I32, top_down: Bool, out_bits: Ptr[Ptr[Void]?]?) -> Usize
+  w = wt.max_i32(1, width_in).to_u32
+  h = wt.max_i32(1, wt.abs_i32(height_in)).to_u32
+  count = w.to_usize * h.to_usize
+  abi.spin_lock(&wt.g_lock)
+  slab_off: Usize = 0
+  slab_blk: Usize = 0
+  res: Usize = 0
+  if alloc_pixel_slab_locked(count, &slab_off, &slab_blk)
+    op = alloc_gdi_obj_locked(gdi_kind_bitmap)
+    if op == nil
+      free_pixel_slab_locked(slab_off, slab_blk)
+    else
+      o = bitcast[Ptr[GdiObject]](op)
+      o.bmp_width = w
+      o.bmp_height = h
+      o.bmp_bpp = 32
+      o.bmp_top_down = top_down
+      o.slab_offset = slab_off
+      o.slab_blocks = slab_blk
+      if out_bits != nil
+        bitcast[Ptr[Ptr[Void]?]](out_bits).* = bitcast[Ptr[Void]?](&g_pixel_slab[slab_off])
+      end
+      res = o.handle
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def create_dib_section(pbmi: Ptr[BitmapInfo]?, ppv_bits: Ptr[Ptr[Void]?]?) -> Usize
+  if pbmi == nil
+    return 0
+  end
+  bmi = bitcast[Ptr[BitmapInfo]](pbmi)
+  w = bmi.bmi_header.bi_width
+  h = bmi.bmi_header.bi_height
+  if w <= 0 or h == 0
+    return 0
+  end
+  create_bitmap_surface(w, h, h < 0, ppv_bits)
+end
+
+@[nogc]
+def get_dibits_locked(hbmp: Usize, start: U32, lines: U32, lpv_bits: Ptr[Void]?, bmi: Ptr[BitmapInfo]) -> I32
+  op = find_gdi_obj_locked(hbmp)
+  if op == nil
+    return 0
+  end
+  bmp = bitcast[Ptr[GdiObject]](op)
+  if bmp.kind != gdi_kind_bitmap
+    return 0
+  end
+  bmi.bmi_header.bi_width = bmp.bmp_width.to_i32
+  if bmp.bmp_top_down
+    bmi.bmi_header.bi_height = 0 - bmp.bmp_height.to_i32
+  else
+    bmi.bmi_header.bi_height = bmp.bmp_height.to_i32
+  end
+  bmi.bmi_header.bi_planes = 1
+  bmi.bmi_header.bi_bit_count = 32
+  bmi.bmi_header.bi_compression = 0
+  bmi.bmi_header.bi_size_image = bmp.bmp_width * bmp.bmp_height * 4
+  if lpv_bits == nil
+    return 1
+  end
+  if start >= bmp.bmp_height or lines == 0
+    return 0
+  end
+  copy_lines = wt.min_u32(lines, bmp.bmp_height - start)
+  dst = bitcast[Ptr[U32]](lpv_bits)
+  src_off = bmp.slab_offset + start.to_usize * bmp.bmp_width.to_usize
+  total = copy_lines.to_usize * bmp.bmp_width.to_usize
+  i: Usize = 0
+  while i < total
+    dst[i] = g_pixel_slab[src_off + i]
+    i += 1
+  end
+  copy_lines.to_i32
+end
+
+@[nogc]
+def get_dibits(hbmp: Usize, start: U32, lines: U32, lpv_bits: Ptr[Void]?, lpbmi: Ptr[BitmapInfo]?) -> I32
+  if lpbmi == nil
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  res = get_dibits_locked(hbmp, start, lines, lpv_bits, bitcast[Ptr[BitmapInfo]](lpbmi))
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def set_dibits(hbmp: Usize, start: U32, lines: U32, lpv_bits: Ptr[Void]?) -> I32
+  if lpv_bits == nil
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  op = find_gdi_obj_locked(hbmp)
+  res: I32 = 0
+  if op != nil
+    bmp = bitcast[Ptr[GdiObject]](op)
+    if bmp.kind == gdi_kind_bitmap and start < bmp.bmp_height and lines > 0
+      copy_lines = wt.min_u32(lines, bmp.bmp_height - start)
+      src = bitcast[Ptr[U32]](lpv_bits)
+      dst_off = bmp.slab_offset + start.to_usize * bmp.bmp_width.to_usize
+      total = copy_lines.to_usize * bmp.bmp_width.to_usize
+      i: Usize = 0
+      while i < total
+        g_pixel_slab[dst_off + i] = src[i]
+        i += 1
+      end
+      res = copy_lines.to_i32
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def set_pixel(hdc: Usize, x: I32, y: I32, color: U32) -> U32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return wt.clr_invalid
+  end
+  bp = get_dc_bitmap_locked(bitcast[Ptr[DcSlot]](dp))
+  if bp != nil
+    bmp_put_pixel_locked(bitcast[Ptr[DcSlot]](dp), bitcast[Ptr[GdiObject]](bp), x, y, wt.colorref_to_argb(color))
+  end
+  abi.spin_unlock(&wt.g_lock)
+  color
+end
+
+@[nogc]
+def get_pixel(hdc: Usize, x: I32, y: I32) -> U32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return wt.clr_invalid
+  end
+  bp = get_dc_bitmap_locked(bitcast[Ptr[DcSlot]](dp))
+  if bp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  bmp = bitcast[Ptr[GdiObject]](bp)
+  if x < 0 or y < 0 or x.to_u32 >= bmp.bmp_width or y.to_u32 >= bmp.bmp_height
+    abi.spin_unlock(&wt.g_lock)
+    return wt.clr_invalid
+  end
+  px = bmp_get_pixel_locked(bmp, x, y)
+  abi.spin_unlock(&wt.g_lock)
+  wt.argb_to_colorref(px)
+end
+
+@[nogc]
+def move_to_ex(hdc: Usize, x: I32, y: I32, prev_pt: Ptr[Point]?) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res: I32 = 0
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    if prev_pt != nil
+      bitcast[Ptr[Point]](prev_pt).* = dc.state.cur_pos
+    end
+    dc.state.cur_pos = Point.new(x, y)
+    res = 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def draw_line_locked(dc: Ptr[DcSlot], bmp: Ptr[GdiObject], x0_in: I32, y0_in: I32, x1: I32, y1: I32, argb: U32) -> Void
+  x0 = x0_in
+  y0 = y0_in
+  dx = wt.abs_i32(x1 - x0)
+  sx: I32 = -1
+  if x0 < x1
+    sx = 1
+  end
+  dy = 0 - wt.abs_i32(y1 - y0)
+  sy: I32 = -1
+  if y0 < y1
+    sy = 1
+  end
+  err = dx + dy
+  while true
+    bmp_put_pixel_locked(dc, bmp, x0, y0, argb)
+    if x0 == x1 and y0 == y1
+      break
+    end
+    e2 = 2 * err
+    if e2 >= dy
+      err += dy
+      x0 += sx
+    end
+    if e2 <= dx
+      err += dx
+      y0 += sy
+    end
+  end
+end
+
+@[nogc]
+def line_to(hdc: Usize, x: I32, y: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  start = dc.state.cur_pos
+  dc.state.cur_pos = Point.new(x, y)
+  bp = get_dc_bitmap_locked(dc)
+  if bp != nil
+    pen_cr: U32 = 0
+    if get_dc_pen_color_locked(dc, &pen_cr)
+      draw_line_locked(dc, bitcast[Ptr[GdiObject]](bp), start.x, start.y, x, y, wt.colorref_to_argb(pen_cr))
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def fill_rect_brush_locked(dc: Ptr[DcSlot], bmp: Ptr[GdiObject], r: Rect, hbr: Usize) -> Void
+  cr: U32 = 0
+  has_cr = false
+  if is_stock_handle(hbr)
+    has_cr = stock_brush_color(hbr, &cr)
+  else
+    op = find_gdi_obj_locked(hbr)
+    if op != nil
+      o = bitcast[Ptr[GdiObject]](op)
+      if o.kind == gdi_kind_brush and o.style != 1
+        cr = o.color
+        has_cr = true
+      end
+    end
+  end
+  if !has_cr
+    return
+  end
+  argb = wt.colorref_to_argb(cr)
+  py = r.top
+  while py < r.bottom
+    px = r.left
+    while px < r.right
+      bmp_put_pixel_locked(dc, bmp, px, py, argb)
+      px += 1
+    end
+    py += 1
+  end
+end
+
+@[nogc]
+def fill_rect_brush(hdc: Usize, rect_in: Ptr[Rect]?, hbr: Usize) -> I32
+  if rect_in == nil
+    return 0
+  end
+  r = bitcast[Ptr[Rect]](rect_in).*
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    bp = get_dc_bitmap_locked(dc)
+    if bp != nil
+      fill_rect_brush_locked(dc, bitcast[Ptr[GdiObject]](bp), r, hbr)
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def frame_rect_brush(hdc: Usize, rect_in: Ptr[Rect]?, hbr: Usize) -> I32
+  if rect_in == nil
+    return 0
+  end
+  r = bitcast[Ptr[Rect]](rect_in).*
+  if wt.rect_is_empty(r)
+    return 1
+  end
+  top = Rect.new(r.left, r.top, r.right, r.top + 1)
+  bot = Rect.new(r.left, r.bottom - 1, r.right, r.bottom)
+  lft = Rect.new(r.left, r.top, r.left + 1, r.bottom)
+  rgt = Rect.new(r.right - 1, r.top, r.right, r.bottom)
+  _ = fill_rect_brush(hdc, &top, hbr)
+  _ = fill_rect_brush(hdc, &bot, hbr)
+  _ = fill_rect_brush(hdc, &lft, hbr)
+  _ = fill_rect_brush(hdc, &rgt, hbr)
+  1
+end
+
+@[nogc]
+def rectangle(hdc: Usize, left: I32, top: I32, right: I32, bottom: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  bp = get_dc_bitmap_locked(dc)
+  if bp != nil
+    bmp = bitcast[Ptr[GdiObject]](bp)
+    bcr: U32 = 0
+    if get_dc_brush_color_locked(dc, &bcr)
+      fill_argb = wt.colorref_to_argb(bcr)
+      py = top
+      while py < bottom
+        px = left
+        while px < right
+          bmp_put_pixel_locked(dc, bmp, px, py, fill_argb)
+          px += 1
+        end
+        py += 1
+      end
+    end
+    pcr: U32 = 0
+    if get_dc_pen_color_locked(dc, &pcr) and right > left and bottom > top
+      pen_argb = wt.colorref_to_argb(pcr)
+      draw_line_locked(dc, bmp, left, top, right - 1, top, pen_argb)
+      draw_line_locked(dc, bmp, left, bottom - 1, right - 1, bottom - 1, pen_argb)
+      draw_line_locked(dc, bmp, left, top, left, bottom - 1, pen_argb)
+      draw_line_locked(dc, bmp, right - 1, top, right - 1, bottom - 1, pen_argb)
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def ellipse(hdc: Usize, left: I32, top: I32, right: I32, bottom: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  bp = get_dc_bitmap_locked(dc)
+  if bp != nil and right > left and bottom > top
+    bmp = bitcast[Ptr[GdiObject]](bp)
+    rx = (right - left).to_f64 * 0.5
+    ry = (bottom - top).to_f64 * 0.5
+    cx = left.to_f64 + rx
+    cy = top.to_f64 + ry
+    bcr: U32 = 0
+    pcr: U32 = 0
+    has_fill = get_dc_brush_color_locked(dc, &bcr)
+    has_pen = get_dc_pen_color_locked(dc, &pcr)
+    py = top
+    while py < bottom
+      dy = (py.to_f64 + 0.5 - cy) / ry
+      px = left
+      while px < right
+        dx = (px.to_f64 + 0.5 - cx) / rx
+        d2 = dx * dx + dy * dy
+        if d2 <= 1.0
+          if d2 >= 0.85 and has_pen
+            bmp_put_pixel_locked(dc, bmp, px, py, wt.colorref_to_argb(pcr))
+          elsif has_fill
+            bmp_put_pixel_locked(dc, bmp, px, py, wt.colorref_to_argb(bcr))
+          end
+        end
+        px += 1
+      end
+      py += 1
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def polyline(hdc: Usize, pts: Ptr[Point]?, count: I32) -> I32
+  if pts == nil or count < 2
+    return 0
+  end
+  p = bitcast[Ptr[Point]](pts)
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  bp = get_dc_bitmap_locked(dc)
+  if bp != nil
+    pcr: U32 = 0
+    if get_dc_pen_color_locked(dc, &pcr)
+      argb = wt.colorref_to_argb(pcr)
+      bmp = bitcast[Ptr[GdiObject]](bp)
+      n = count.to_usize
+      i: Usize = 0
+      while i + 1 < n
+        draw_line_locked(dc, bmp, p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, argb)
+        i += 1
+      end
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def polygon(hdc: Usize, pts: Ptr[Point]?, count: I32) -> I32
+  if pts == nil or count < 3
+    return 0
+  end
+  p = bitcast[Ptr[Point]](pts)
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  bp = get_dc_bitmap_locked(dc)
+  if bp != nil
+    bmp = bitcast[Ptr[GdiObject]](bp)
+    n = count.to_usize
+    bcr: U32 = 0
+    if get_dc_brush_color_locked(dc, &bcr)
+      fill_argb = wt.colorref_to_argb(bcr)
+      min_y = p[0].y
+      max_y = p[0].y
+      i: Usize = 1
+      while i < n
+        min_y = wt.min_i32(min_y, p[i].y)
+        max_y = wt.max_i32(max_y, p[i].y)
+        i += 1
+      end
+      xs = StaticArray[I32, 64].zero()
+      py = min_y
+      while py <= max_y
+        xcount: Usize = 0
+        j = n - 1
+        i = 0
+        while i < n
+          yi = p[i].y
+          yj = p[j].y
+          if (yi < py and yj >= py) or (yj < py and yi >= py)
+            if xcount < 64
+              xi = p[i].x
+              xj = p[j].x
+              xs[xcount] = xi + ((py - yi) * (xj - xi)) / (yj - yi)
+              xcount += 1
+            end
+          end
+          j = i
+          i += 1
+        end
+        a: Usize = 1
+        while a < xcount
+          key = xs[a]
+          b = a
+          while b > 0 and xs[b - 1] > key
+            xs[b] = xs[b - 1]
+            b -= 1
+          end
+          xs[b] = key
+          a += 1
+        end
+        k: Usize = 0
+        while k + 1 < xcount
+          px = xs[k]
+          while px <= xs[k + 1]
+            bmp_put_pixel_locked(dc, bmp, px, py, fill_argb)
+            px += 1
+          end
+          k += 2
+        end
+        py += 1
+      end
+    end
+    pcr: U32 = 0
+    if get_dc_pen_color_locked(dc, &pcr)
+      pen_argb = wt.colorref_to_argb(pcr)
+      i: Usize = 0
+      while i < n
+        nxt = (i + 1) % n
+        draw_line_locked(dc, bmp, p[i].x, p[i].y, p[nxt].x, p[nxt].y, pen_argb)
+        i += 1
+      end
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def bit_blt(dst_hdc: Usize, dx: I32, dy: I32, w: I32, h: I32, src_hdc: Usize, sx: I32, sy: I32, rop: U32) -> I32
+  if w <= 0 or h <= 0
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(dst_hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dst_dc = bitcast[Ptr[DcSlot]](dp)
+  dbp = get_dc_bitmap_locked(dst_dc)
+  if dbp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+  dst_bmp = bitcast[Ptr[GdiObject]](dbp)
+  src_bmp: Ptr[GdiObject]? = nil
+  sdp = find_dc_locked(src_hdc)
+  if sdp != nil
+    src_bmp = get_dc_bitmap_locked(bitcast[Ptr[DcSlot]](sdp))
+  end
+  pat_cr: U32 = 0x00FFFFFF
+  _ = get_dc_brush_color_locked(dst_dc, &pat_cr)
+  pat_argb = wt.colorref_to_argb(pat_cr)
+
+  row: I32 = 0
+  while row < h
+    col: I32 = 0
+    while col < w
+      sp: U32 = 0xFF000000
+      if src_bmp != nil
+        sp = bmp_get_pixel_locked(bitcast[Ptr[GdiObject]](src_bmp), sx + col, sy + row)
+      end
+      dpx = bmp_get_pixel_locked(dst_bmp, dx + col, dy + row)
+      out = sp
+      if rop == wt.srcpaint
+        out = 0xFF000000 | ((sp | dpx) & 0x00FFFFFF)
+      elsif rop == wt.srcand
+        out = 0xFF000000 | ((sp & dpx) & 0x00FFFFFF)
+      elsif rop == wt.srcinvert
+        out = 0xFF000000 | ((sp ^ dpx) & 0x00FFFFFF)
+      elsif rop == wt.notsrccopy
+        out = 0xFF000000 | ((0xFFFFFFFF.to_u32 ^ sp) & 0x00FFFFFF)
+      elsif rop == wt.patcopy
+        out = pat_argb
+      elsif rop == wt.patinvert
+        out = 0xFF000000 | ((pat_argb ^ dpx) & 0x00FFFFFF)
+      elsif rop == wt.dstinvert
+        out = 0xFF000000 | ((0xFFFFFFFF.to_u32 ^ dpx) & 0x00FFFFFF)
+      elsif rop == wt.blackness
+        out = 0xFF000000
+      elsif rop == wt.whiteness
+        out = 0xFFFFFFFF
+      end
+      bmp_put_pixel_locked(dst_dc, dst_bmp, dx + col, dy + row, out)
+      col += 1
+    end
+    row += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def stretch_blt(dst_hdc: Usize, dx: I32, dy: I32, dw: I32, dh: I32, src_hdc: Usize, sx: I32, sy: I32, sw: I32, sh: I32, rop: U32) -> I32
+  if dw <= 0 or dh <= 0 or sw <= 0 or sh <= 0
+    return 1
+  end
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(dst_hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dst_dc = bitcast[Ptr[DcSlot]](dp)
+  dbp = get_dc_bitmap_locked(dst_dc)
+  if dbp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+  dst_bmp = bitcast[Ptr[GdiObject]](dbp)
+  src_bmp: Ptr[GdiObject]? = nil
+  sdp = find_dc_locked(src_hdc)
+  if sdp != nil
+    src_bmp = get_dc_bitmap_locked(bitcast[Ptr[DcSlot]](sdp))
+  end
+  row: I32 = 0
+  while row < dh
+    src_y = sy + (row * sh) / dh
+    col: I32 = 0
+    while col < dw
+      src_x = sx + (col * sw) / dw
+      sp: U32 = 0xFF000000
+      if src_bmp != nil
+        sp = bmp_get_pixel_locked(bitcast[Ptr[GdiObject]](src_bmp), src_x, src_y)
+      end
+      out = sp
+      if rop == wt.notsrccopy
+        out = 0xFF000000 | ((0xFFFFFFFF.to_u32 ^ sp) & 0x00FFFFFF)
+      elsif rop == wt.blackness
+        out = 0xFF000000
+      elsif rop == wt.whiteness
+        out = 0xFFFFFFFF
+      end
+      bmp_put_pixel_locked(dst_dc, dst_bmp, dx + col, dy + row, out)
+      col += 1
+    end
+    row += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def pat_blt(hdc: Usize, x: I32, y: I32, w: I32, h: I32, rop: U32) -> I32
+  bit_blt(hdc, x, y, w, h, 0, 0, 0, rop)
+end
+
+@[nogc]
+def alpha_blend(
+  dst_hdc: Usize, dx: I32, dy: I32, dw: I32, dh: I32,
+  src_hdc: Usize, sx: I32, sy: I32, sw: I32, sh: I32,
+  bf: BlendFunction
+) -> I32
+  if dw <= 0 or dh <= 0 or sw <= 0 or sh <= 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(dst_hdc)
+  sp_dc = find_dc_locked(src_hdc)
+  if dp == nil or sp_dc == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dst_dc = bitcast[Ptr[DcSlot]](dp)
+  dbp = get_dc_bitmap_locked(dst_dc)
+  sbp = get_dc_bitmap_locked(bitcast[Ptr[DcSlot]](sp_dc))
+  if dbp == nil or sbp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+  dst_bmp = bitcast[Ptr[GdiObject]](dbp)
+  src_bmp = bitcast[Ptr[GdiObject]](sbp)
+  sca = bf.source_constant_alpha.to_u32
+  use_src_alpha = (bf.alpha_format & wt.ac_src_alpha) != 0
+
+  row: I32 = 0
+  while row < dh
+    src_y = sy + (row * sh) / dh
+    col: I32 = 0
+    while col < dw
+      src_x = sx + (col * sw) / dw
+      sp = bmp_get_pixel_locked(src_bmp, src_x, src_y)
+      dpx = bmp_get_pixel_locked(dst_bmp, dx + col, dy + row)
+      sr = (sp >> 16) & 0xFF
+      sg = (sp >> 8) & 0xFF
+      sb = sp & 0xFF
+      sa_raw: U32 = 255
+      if use_src_alpha
+        sa_raw = (sp >> 24) & 0xFF
+      end
+      dr = (dpx >> 16) & 0xFF
+      dg = (dpx >> 8) & 0xFF
+      db = dpx & 0xFF
+      da = (dpx >> 24) & 0xFF
+      eff_a = (sa_raw * sca) / 255
+      inv_a = 255 - eff_a
+      src_mul = eff_a
+      if use_src_alpha
+        src_mul = sca
+      end
+      out_r = wt.min_u32(255, (sr * src_mul + dr * inv_a) / 255)
+      out_g = wt.min_u32(255, (sg * src_mul + dg * inv_a) / 255)
+      out_b = wt.min_u32(255, (sb * src_mul + db * inv_a) / 255)
+      out_a = wt.min_u32(255, eff_a + (da * inv_a) / 255)
+      bmp_put_pixel_locked(dst_dc, dst_bmp, dx + col, dy + row, (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b)
+      col += 1
+    end
+    row += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def transparent_blt(
+  dst_hdc: Usize, dx: I32, dy: I32, dw: I32, dh: I32,
+  src_hdc: Usize, sx: I32, sy: I32, sw: I32, sh: I32,
+  transparent_cr: U32
+) -> I32
+  if dw <= 0 or dh <= 0 or sw <= 0 or sh <= 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(dst_hdc)
+  sp_dc = find_dc_locked(src_hdc)
+  if dp == nil or sp_dc == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dst_dc = bitcast[Ptr[DcSlot]](dp)
+  dbp = get_dc_bitmap_locked(dst_dc)
+  sbp = get_dc_bitmap_locked(bitcast[Ptr[DcSlot]](sp_dc))
+  if dbp == nil or sbp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+  dst_bmp = bitcast[Ptr[GdiObject]](dbp)
+  src_bmp = bitcast[Ptr[GdiObject]](sbp)
+  key_rgb = wt.colorref_to_argb(transparent_cr) & 0x00FFFFFF
+  row: I32 = 0
+  while row < dh
+    src_y = sy + (row * sh) / dh
+    col: I32 = 0
+    while col < dw
+      src_x = sx + (col * sw) / dw
+      sp = bmp_get_pixel_locked(src_bmp, src_x, src_y)
+      if (sp & 0x00FFFFFF) != key_rgb
+        bmp_put_pixel_locked(dst_dc, dst_bmp, dx + col, dy + row, sp)
+      end
+      col += 1
+    end
+    row += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def gradient_fill(hdc: Usize, verts: Ptr[TriVertex]?, n_vert: U32, mesh: Ptr[Void]?, n_mesh: U32, mode: U32) -> I32
+  if verts == nil or mesh == nil or n_vert == 0 or n_mesh == 0
+    return 0
+  end
+  v = bitcast[Ptr[TriVertex]](verts)
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  bp = get_dc_bitmap_locked(dc)
+  if bp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 1
+  end
+  bmp = bitcast[Ptr[GdiObject]](bp)
+  res: I32 = 0
+  if mode == wt.gradient_fill_rect_h or mode == wt.gradient_fill_rect_v
+    rects = bitcast[Ptr[GradientRect]](mesh)
+    i: Usize = 0
+    while i < n_mesh.to_usize
+      gr = rects[i]
+      if gr.upper_left < n_vert and gr.lower_right < n_vert
+        v0 = v[gr.upper_left.to_usize]
+        v1 = v[gr.lower_right.to_usize]
+        x0 = wt.min_i32(v0.x, v1.x)
+        x1 = wt.max_i32(v0.x, v1.x)
+        y0 = wt.min_i32(v0.y, v1.y)
+        y1 = wt.max_i32(v0.y, v1.y)
+        span_x = wt.max_i32(1, x1 - x0)
+        span_y = wt.max_i32(1, y1 - y0)
+        py = y0
+        while py < y1
+          px = x0
+          while px < x1
+            t_num = (py - y0).to_i64
+            t_den = span_y.to_i64
+            if mode == wt.gradient_fill_rect_h
+              t_num = (px - x0).to_i64
+              t_den = span_x.to_i64
+            end
+            r0 = (v0.red >> 8).to_i64
+            r1 = (v1.red >> 8).to_i64
+            g0 = (v0.green >> 8).to_i64
+            g1 = (v1.green >> 8).to_i64
+            b0 = (v0.blue >> 8).to_i64
+            b1 = (v1.blue >> 8).to_i64
+            r = wt.clamp_u8_i64(r0 + ((r1 - r0) * t_num) / t_den)
+            g = wt.clamp_u8_i64(g0 + ((g1 - g0) * t_num) / t_den)
+            b = wt.clamp_u8_i64(b0 + ((b1 - b0) * t_num) / t_den)
+            bmp_put_pixel_locked(dc, bmp, px, py, 0xFF000000 | (r << 16) | (g << 8) | b)
+            px += 1
+          end
+          py += 1
+        end
+      end
+      i += 1
+    end
+    res = 1
+  elsif mode == wt.gradient_fill_triangle
+    tris = bitcast[Ptr[GradientTriangle]](mesh)
+    i: Usize = 0
+    while i < n_mesh.to_usize
+      gt = tris[i]
+      if gt.vertex1 < n_vert and gt.vertex2 < n_vert and gt.vertex3 < n_vert
+        v0 = v[gt.vertex1.to_usize]
+        v1 = v[gt.vertex2.to_usize]
+        v2 = v[gt.vertex3.to_usize]
+        min_x = wt.min_i32(v0.x, wt.min_i32(v1.x, v2.x))
+        max_x = wt.max_i32(v0.x, wt.max_i32(v1.x, v2.x))
+        min_y = wt.min_i32(v0.y, wt.min_i32(v1.y, v2.y))
+        max_y = wt.max_i32(v0.y, wt.max_i32(v1.y, v2.y))
+        denom = (v1.y - v2.y).to_i64 * (v0.x - v2.x).to_i64 + (v2.x - v1.x).to_i64 * (v0.y - v2.y).to_i64
+        if denom != 0
+          sign: I64 = -1
+          if denom > 0
+            sign = 1
+          end
+          abs_d = denom * sign
+          py = min_y
+          while py <= max_y
+            px = min_x
+            while px <= max_x
+              w0 = ((v1.y - v2.y).to_i64 * (px - v2.x).to_i64 + (v2.x - v1.x).to_i64 * (py - v2.y).to_i64) * sign
+              w1 = ((v2.y - v0.y).to_i64 * (px - v2.x).to_i64 + (v0.x - v2.x).to_i64 * (py - v2.y).to_i64) * sign
+              w2 = abs_d - w0 - w1
+              if w0 >= 0 and w1 >= 0 and w2 >= 0
+                r = wt.clamp_u8_i64((w0 * (v0.red >> 8).to_i64 + w1 * (v1.red >> 8).to_i64 + w2 * (v2.red >> 8).to_i64) / abs_d)
+                g = wt.clamp_u8_i64((w0 * (v0.green >> 8).to_i64 + w1 * (v1.green >> 8).to_i64 + w2 * (v2.green >> 8).to_i64) / abs_d)
+                b = wt.clamp_u8_i64((w0 * (v0.blue >> 8).to_i64 + w1 * (v1.blue >> 8).to_i64 + w2 * (v2.blue >> 8).to_i64) / abs_d)
+                bmp_put_pixel_locked(dc, bmp, px, py, 0xFF000000 | (r << 16) | (g << 8) | b)
+              end
+              px += 1
+            end
+            py += 1
+          end
+        end
+      end
+      i += 1
+    end
+    res = 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+# Text & DC attributes
+
+@[nogc]
+def set_text_color(hdc: Usize, color: U32) -> U32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = wt.clr_invalid
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    res = dc.state.text_color
+    dc.state.text_color = color
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_text_color(hdc: Usize) -> U32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = wt.clr_invalid
+  if dp != nil
+    res = bitcast[Ptr[DcSlot]](dp).state.text_color
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def set_bk_color(hdc: Usize, color: U32) -> U32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = wt.clr_invalid
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    res = dc.state.bk_color
+    dc.state.bk_color = color
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_bk_color(hdc: Usize) -> U32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = wt.clr_invalid
+  if dp != nil
+    res = bitcast[Ptr[DcSlot]](dp).state.bk_color
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def set_bk_mode(hdc: Usize, mode: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = mode
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    res = dc.state.bk_mode
+    dc.state.bk_mode = mode
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_bk_mode(hdc: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = wt.opaque
+  if dp != nil
+    res = bitcast[Ptr[DcSlot]](dp).state.bk_mode
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def glyph_row(ch: U8, row: U32) -> U8
+  if row == 0 or row == 7
+    return 0
+  end
+  h = ((ch * 37) & 0xFF).to_u8 ^ 0x5A
+  match row
+  when 1
+    return 0x3C | (h & 0x42)
+  when 2
+    return 0x42 | ((h >> 1) & 0x3C)
+  when 5
+    return 0x42 | ((h >> 1) & 0x3C)
+  when 3
+    return 0x7E & (0x42 | h)
+  when 4
+    return 0x42 | (((h << 1) & 0xFF).to_u8 & 0x3C)
+  when 6
+    return 0x3C | ((h >> 2) & 0x42)
+  else
+    return 0
+  end
+end
+
+@[nogc]
+def text_out_span(hdc: Usize, x: I32, y: I32, text: ByteSpan) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp == nil
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  dc = bitcast[Ptr[DcSlot]](dp)
+  bp = get_dc_bitmap_locked(dc)
+  if bp != nil and text.ptr != nil
+    bmp = bitcast[Ptr[GdiObject]](bp)
+    tp = bitcast[Ptr[U8]](text.ptr)
+    fg = wt.colorref_to_argb(dc.state.text_color)
+    bg = wt.colorref_to_argb(dc.state.bk_color)
+    draw_bg = dc.state.bk_mode == wt.opaque
+    ci: Usize = 0
+    while ci < text.len
+      ch = tp[ci]
+      gx = x + ci.to_i32 * 8
+      row: U32 = 0
+      while row < 8
+        mask: U8 = 0
+        if ch > 32
+          mask = glyph_row(ch, row)
+        end
+        col: U32 = 0
+        while col < 8
+          bit = (mask >> (7 - col)) & 1
+          if bit != 0
+            bmp_put_pixel_locked(dc, bmp, gx + col.to_i32, y + row.to_i32, fg)
+          elsif draw_bg
+            bmp_put_pixel_locked(dc, bmp, gx + col.to_i32, y + row.to_i32, bg)
+          end
+          col += 1
+        end
+        row += 1
+      end
+      ci += 1
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def get_text_metrics_a(hdc: Usize, tm: Ptr[TextMetricA]?) -> I32
+  if tm == nil
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  height: I32 = 16
+  weight: I32 = 400
+  italic: U8 = 0
+  dp = find_dc_locked(hdc)
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    fp = find_gdi_obj_locked(dc.state.font)
+    if fp != nil
+      f = bitcast[Ptr[GdiObject]](fp)
+      if f.kind == gdi_kind_font
+        height = wt.max_i32(8, wt.abs_i32(f.font_height))
+        weight = f.font_weight
+        italic = f.font_italic
+      end
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  ascent = (height * 4) / 5
+  bitcast[Ptr[TextMetricA]](tm).* = TextMetricA.new(
+    height,
+    ascent,
+    height - ascent,
+    2,
+    0,
+    wt.max_i32(6, height / 2),
+    height,
+    weight,
+    0,
+    96,
+    96,
+    32,
+    255,
+    63,
+    32,
+    italic,
+    0,
+    0,
+    0x22,
+    0
+  )
+  1
+end
+
+@[nogc]
+def get_text_metrics_w(hdc: Usize, tm: Ptr[TextMetricW]?) -> I32
+  if tm == nil
+    return 0
+  end
+  tma = TextMetricA.zero()
+  if get_text_metrics_a(hdc, &tma) == 0
+    return 0
+  end
+  bitcast[Ptr[TextMetricW]](tm).* = TextMetricW.new(
+    tma.tm_height,
+    tma.tm_ascent,
+    tma.tm_descent,
+    tma.tm_internal_leading,
+    tma.tm_external_leading,
+    tma.tm_ave_char_width,
+    tma.tm_max_char_width,
+    tma.tm_weight,
+    tma.tm_overhang,
+    tma.tm_digitized_aspect_x,
+    tma.tm_digitized_aspect_y,
+    32,
+    0xFFFF,
+    63,
+    32,
+    tma.tm_italic,
+    0,
+    0,
+    0x22,
+    0
+  )
+  1
+end
+
+@[nogc]
+def get_text_extent(hdc: Usize, count: I32, sz: Ptr[Size]?) -> I32
+  if sz == nil
+    return 0
+  end
+  tm = TextMetricA.zero()
+  _ = get_text_metrics_a(hdc, &tm)
+  n = wt.max_i32(0, count)
+  bitcast[Ptr[Size]](sz).* = Size.new(n * tm.tm_ave_char_width, tm.tm_height)
+  1
+end
+
+# Region Algebra
+
+@[nogc]
+def create_rect_rgn(left: I32, top: I32, right: I32, bottom: I32) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  op = alloc_gdi_obj_locked(gdi_kind_region)
+  h: Usize = 0
+  if op != nil
+    o = bitcast[Ptr[GdiObject]](op)
+    r = Rect.new(wt.min_i32(left, right), wt.min_i32(top, bottom), wt.max_i32(left, right), wt.max_i32(top, bottom))
+    if !wt.rect_is_empty(r)
+      o.rgn_rects[0] = r
+      o.rgn_count = 1
+    else
+      o.rgn_count = 0
+    end
+    h = o.handle
+  end
+  abi.spin_unlock(&wt.g_lock)
+  h
+end
+
+@[nogc]
+def rgn_add_rect(rects: Ptr[Rect], count: Ptr[Usize], r: Rect) -> Void
+  if wt.rect_is_empty(r) or count.* >= max_rgn_rects
+    return
+  end
+  rects[count.*] = r
+  count.* = count.* + 1
+end
+
+@[nogc]
+def subtract_rect_from_rect(a: Rect, b: Rect, out: Ptr[Rect], count: Ptr[Usize]) -> Void
+  inter = wt.rect_intersect(a, b)
+  if wt.rect_is_empty(inter)
+    rgn_add_rect(out, count, a)
+    return
+  end
+  if inter.top > a.top
+    rgn_add_rect(out, count, Rect.new(a.left, a.top, a.right, inter.top))
+  end
+  if inter.bottom < a.bottom
+    rgn_add_rect(out, count, Rect.new(a.left, inter.bottom, a.right, a.bottom))
+  end
+  if inter.left > a.left
+    rgn_add_rect(out, count, Rect.new(a.left, inter.top, inter.left, inter.bottom))
+  end
+  if inter.right < a.right
+    rgn_add_rect(out, count, Rect.new(inter.right, inter.top, a.right, inter.bottom))
+  end
+end
+
+@[nogc]
+def diff_rect_lists(a: Ptr[Rect], a_len: Usize, b: Ptr[Rect], b_len: Usize, out: Ptr[Rect], out_count: Ptr[Usize]) -> Void
+  cur = StaticArray[Rect, 16].zero()
+  cur_n = wt.min_usize(a_len, max_rgn_rects)
+  i: Usize = 0
+  while i < cur_n
+    cur[i] = a[i]
+    i += 1
+  end
+  bi: Usize = 0
+  while bi < b_len
+    next_arr = StaticArray[Rect, 16].zero()
+    next_n: Usize = 0
+    ci: Usize = 0
+    while ci < cur_n
+      subtract_rect_from_rect(cur[ci], b[bi], &next_arr[0], &next_n)
+      ci += 1
+    end
+    cur = next_arr
+    cur_n = next_n
+    bi += 1
+  end
+  i = 0
+  while i < cur_n
+    rgn_add_rect(out, out_count, cur[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def combine_rgn_locked(hrgn_dst: Usize, hrgn_src1: Usize, hrgn_src2: Usize, mode: I32) -> I32
+  dp = find_gdi_obj_locked(hrgn_dst)
+  s1p = find_gdi_obj_locked(hrgn_src1)
+  if dp == nil or s1p == nil
+    return wt.error_rgn
+  end
+  dst = bitcast[Ptr[GdiObject]](dp)
+  s1 = bitcast[Ptr[GdiObject]](s1p)
+  if dst.kind != gdi_kind_region or s1.kind != gdi_kind_region
+    return wt.error_rgn
+  end
+  s1_copy = s1.rgn_rects
+  s1_n = s1.rgn_count
+  res = StaticArray[Rect, 16].zero()
+  res_n: Usize = 0
+
+  if mode == wt.rgn_copy
+    res = s1_copy
+    res_n = s1_n
+  else
+    s2p = find_gdi_obj_locked(hrgn_src2)
+    if s2p == nil
+      return wt.error_rgn
+    end
+    s2 = bitcast[Ptr[GdiObject]](s2p)
+    if s2.kind != gdi_kind_region
+      return wt.error_rgn
+    end
+    s2_copy = s2.rgn_rects
+    s2_n = s2.rgn_count
+    if mode == wt.rgn_and
+      i: Usize = 0
+      while i < s1_n
+        j: Usize = 0
+        while j < s2_n
+          rgn_add_rect(&res[0], &res_n, wt.rect_intersect(s1_copy[i], s2_copy[j]))
+          j += 1
+        end
+        i += 1
+      end
+    elsif mode == wt.rgn_or
+      i: Usize = 0
+      while i < s1_n
+        rgn_add_rect(&res[0], &res_n, s1_copy[i])
+        i += 1
+      end
+      diff_rect_lists(&s2_copy[0], s2_n, &s1_copy[0], s1_n, &res[0], &res_n)
+    elsif mode == wt.rgn_diff
+      diff_rect_lists(&s1_copy[0], s1_n, &s2_copy[0], s2_n, &res[0], &res_n)
+    elsif mode == wt.rgn_xor
+      diff_rect_lists(&s1_copy[0], s1_n, &s2_copy[0], s2_n, &res[0], &res_n)
+      diff_rect_lists(&s2_copy[0], s2_n, &s1_copy[0], s1_n, &res[0], &res_n)
+    else
+      return wt.error_rgn
+    end
+  end
+  dst.rgn_rects = res
+  dst.rgn_count = res_n
+  if res_n == 0
+    return wt.nullregion
+  elsif res_n == 1
+    return wt.simpleregion
+  end
+  wt.complexregion
+end
+
+@[nogc]
+def combine_rgn(hrgn_dst: Usize, hrgn_src1: Usize, hrgn_src2: Usize, mode: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  res = combine_rgn_locked(hrgn_dst, hrgn_src1, hrgn_src2, mode)
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def pt_in_region(hrgn: Usize, x: I32, y: I32) -> I32
+  abi.spin_lock(&wt.g_lock)
+  rp = find_gdi_obj_locked(hrgn)
+  res: I32 = 0
+  if rp != nil
+    rgn = bitcast[Ptr[GdiObject]](rp)
+    if rgn.kind == gdi_kind_region and pt_in_rgn_obj_locked(rgn, x, y)
+      res = 1
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def select_clip_rgn(hdc: Usize, hrgn: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res = wt.error_rgn
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    dc.state.clip_rgn = hrgn
+    if hrgn == 0
+      res = wt.simpleregion
+    else
+      rp = find_gdi_obj_locked(hrgn)
+      if rp != nil
+        rc = bitcast[Ptr[GdiObject]](rp).rgn_count
+        if rc == 0
+          res = wt.nullregion
+        elsif rc == 1
+          res = wt.simpleregion
+        else
+          res = wt.complexregion
+        end
+      end
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def get_device_caps(_hdc: Usize, index: I32) -> I32
+  match index
+  when 0
+    return 0x0400
+  when 2
+    return 1
+  when 4
+    return 508
+  when 6
+    return 286
+  when 8
+    return 1920
+  when 10
+    return 1080
+  when 12
+    return 32
+  when 14
+    return 1
+  when 24
+    return -1
+  when 88
+    return 96
+  when 90
+    return 96
+  when 104
+    return 24
+  when 116
+    return 60
+  when 117
+    return 1080
+  when 118
+    return 1920
+  else
+    return 0
+  end
+end
+
+@[nogc]
+def choose_pixel_format(_hdc: Usize, _ppfd: Ptr[PixelFormatDescriptor]?) -> I32
+  1
+end
+
+@[nogc]
+def describe_pixel_format(_hdc: Usize, format: I32, nbytes: U32, ppfd: Ptr[PixelFormatDescriptor]?) -> I32
+  if format >= 1 and ppfd != nil and nbytes.to_usize >= sizeof[PixelFormatDescriptor]()
+    bitcast[Ptr[PixelFormatDescriptor]](ppfd).* = wt.default_pfd()
+  end
+  1
+end
+
+@[nogc]
+def set_pixel_format(hdc: Usize, format: I32, ppfd: Ptr[PixelFormatDescriptor]?) -> I32
+  if format < 1
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    dc.pixel_format = format
+    if ppfd != nil
+      dc.pfd = bitcast[Ptr[PixelFormatDescriptor]](ppfd).*
+    end
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end
+
+@[nogc]
+def get_pixel_format(hdc: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  res: I32 = 0
+  if dp != nil
+    res = bitcast[Ptr[DcSlot]](dp).pixel_format
+  end
+  abi.spin_unlock(&wt.g_lock)
+  res
+end
+
+@[nogc]
+def swap_buffers(hdc: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  dp = find_dc_locked(hdc)
+  if dp != nil
+    dc = bitcast[Ptr[DcSlot]](dp)
+    dc.swap_count = dc.swap_count + 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  1
+end

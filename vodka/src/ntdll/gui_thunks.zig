@@ -38,7 +38,7 @@ extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
 fn nowTickMs() u32 {
     var ts = Timespec{ .tv_sec = 0, .tv_nsec = 0 };
-    if (clock_gettime(1, &ts) == 0) { // CLOCK_MONOTONIC
+    if (clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &ts) == 0) {
         const ms: u64 = @intCast(@max(ts.tv_sec, 0) * 1000 + @divTrunc(@max(ts.tv_nsec, 0), 1_000_000));
         return @truncate(ms);
     }

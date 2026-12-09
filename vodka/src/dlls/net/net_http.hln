@@ -1,0 +1,1494 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# URL parser/builder, unified WinHTTP/WinINet handle table, cookie jar,
+# URLMon MIME sniffer, and HTTP.sys server session/group/queue engine.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "net/net_abi" as na
+
+const internet_scheme_default: I32 = 0
+const internet_scheme_ftp: I32 = 1
+const internet_scheme_http: I32 = 3
+const internet_scheme_https: I32 = 4
+const internet_scheme_file: I32 = 5
+
+@[repr(C)]
+struct UrlComponentsA
+  dw_struct_size: U32
+  lpsz_scheme: Ptr[U8]?
+  dw_scheme_length: U32
+  n_scheme: I32
+  lpsz_host_name: Ptr[U8]?
+  dw_host_name_length: U32
+  n_port: U16
+  lpsz_user_name: Ptr[U8]?
+  dw_user_name_length: U32
+  lpsz_password: Ptr[U8]?
+  dw_password_length: U32
+  lpsz_url_path: Ptr[U8]?
+  dw_url_path_length: U32
+  lpsz_extra_info: Ptr[U8]?
+  dw_extra_info_length: U32
+end
+
+@[repr(C)]
+struct UrlComponentsW
+  dw_struct_size: U32
+  lpsz_scheme: Ptr[U16]?
+  dw_scheme_length: U32
+  n_scheme: I32
+  lpsz_host_name: Ptr[U16]?
+  dw_host_name_length: U32
+  n_port: U16
+  lpsz_user_name: Ptr[U16]?
+  dw_user_name_length: U32
+  lpsz_password: Ptr[U16]?
+  dw_password_length: U32
+  lpsz_url_path: Ptr[U16]?
+  dw_url_path_length: U32
+  lpsz_extra_info: Ptr[U16]?
+  dw_extra_info_length: U32
+end
+
+struct ParsedUrlSpan
+  scheme_start: Usize
+  scheme_len: Usize
+  scheme_id: I32
+  user_start: Usize
+  user_len: Usize
+  pass_start: Usize
+  pass_len: Usize
+  host_start: Usize
+  host_len: Usize
+  port: U16
+  path_start: Usize
+  path_len: Usize
+  extra_start: Usize
+  extra_len: Usize
+end
+
+@[nogc]
+def parse_url_spans(url: Ptr[U8], url_len: Usize, res: Ptr[ParsedUrlSpan]) -> Bool
+  if url_len == 0
+    return false
+  end
+  sep_i = na.find_sub_bytes(url, url_len, "://".cstr, 3)
+  if sep_i <= 0
+    return false
+  end
+  sep = sep_i.to_usize
+  res.* = ParsedUrlSpan.zero()
+  res.scheme_start = 0
+  res.scheme_len = sep
+
+  if na.eql_str_ci(url, sep, "http") or na.eql_str_ci(url, sep, "ws")
+    res.scheme_id = internet_scheme_http
+    res.port = 80
+  elsif na.eql_str_ci(url, sep, "https") or na.eql_str_ci(url, sep, "wss")
+    res.scheme_id = internet_scheme_https
+    res.port = 443
+  elsif na.eql_str_ci(url, sep, "ftp")
+    res.scheme_id = internet_scheme_ftp
+    res.port = 21
+  elsif na.eql_str_ci(url, sep, "file")
+    res.scheme_id = internet_scheme_file
+    res.port = 0
+  else
+    res.scheme_id = internet_scheme_default
+    res.port = 0
+  end
+
+  auth_start = sep + 3
+  path_pos = url_len
+  i = auth_start
+  while i < url_len
+    c = url[i]
+    if c == '/' or c == '?' or c == '#'
+      path_pos = i
+      break
+    end
+    i += 1
+  end
+
+  host_begin = auth_start
+  auth_len = path_pos - auth_start
+  at_rel = na.find_char_fwd(&url[auth_start], 0, auth_len, '@')
+  if at_rel >= 0
+    at_u = at_rel.to_usize
+    col_rel = na.find_char_fwd(&url[auth_start], 0, at_u, ':')
+    if col_rel >= 0
+      col_u = col_rel.to_usize
+      res.user_start = auth_start
+      res.user_len = col_u
+      res.pass_start = auth_start + col_u + 1
+      res.pass_len = at_u - (col_u + 1)
+    else
+      res.user_start = auth_start
+      res.user_len = at_u
+    end
+    host_begin = auth_start + at_u + 1
+  end
+
+  hp_len = path_pos - host_begin
+  hp = &url[host_begin]
+  if hp_len > 0 and hp[0] == '['
+    rb_i = na.find_char_fwd(hp, 0, hp_len, ']')
+    if rb_i < 0
+      return false
+    end
+    rb = rb_i.to_usize
+    res.host_start = host_begin
+    res.host_len = rb + 1
+    if rb + 1 < hp_len
+      if hp[rb + 1] != ':'
+        return false
+      end
+      pv: U32 = 0
+      if !na.parse_uint(&hp[rb + 2], hp_len - (rb + 2), &pv) or pv > 65535
+        return false
+      end
+      res.port = pv.to_u16
+    end
+  else
+    col_rev = na.find_char_rev(hp, hp_len, ':')
+    if col_rev >= 0
+      col_u = col_rev.to_usize
+      res.host_start = host_begin
+      res.host_len = col_u
+      pv: U32 = 0
+      if !na.parse_uint(&hp[col_u + 1], hp_len - (col_u + 1), &pv) or pv > 65535
+        return false
+      end
+      res.port = pv.to_u16
+    else
+      res.host_start = host_begin
+      res.host_len = hp_len
+    end
+  end
+
+  if path_pos < url_len
+    extra_pos = url_len
+    j = path_pos
+    while j < url_len
+      if url[j] == '?' or url[j] == '#'
+        extra_pos = j
+        break
+      end
+      j += 1
+    end
+    res.path_start = path_pos
+    res.path_len = extra_pos - path_pos
+    if extra_pos < url_len
+      res.extra_start = extra_pos
+      res.extra_len = url_len - extra_pos
+    end
+  end
+  true
+end
+
+@[nogc]
+def fill_url_comp_field_a(
+  url_ptr: Ptr[U8],
+  start: Usize,
+  flen: Usize,
+  dst_ptr: Ptr[Ptr[U8]?],
+  dst_len: Ptr[U32]
+) -> Bool
+  if dst_ptr.* == nil
+    if dst_len.* != 0
+      if flen > 0
+        dst_ptr.* = bitcast[Ptr[U8]?](&url_ptr[start])
+      else
+        dst_ptr.* = nil
+      end
+      dst_len.* = flen.to_u32
+    end
+    return true
+  end
+  if dst_len.*.to_usize <= flen
+    dst_len.* = (flen + 1).to_u32
+    return false
+  end
+  dp = bitcast[Ptr[U8]](dst_ptr.*)
+  if flen > 0
+    na.copy_raw_bytes(dp, &url_ptr[start], flen)
+  end
+  dp[flen] = 0
+  dst_len.* = flen.to_u32
+  true
+end
+
+@[nogc]
+def fill_url_comp_field_w(
+  url_ptr: Ptr[U16],
+  start: Usize,
+  flen: Usize,
+  dst_ptr: Ptr[Ptr[U16]?],
+  dst_len: Ptr[U32]
+) -> Bool
+  if dst_ptr.* == nil
+    if dst_len.* != 0
+      if flen > 0
+        dst_ptr.* = bitcast[Ptr[U16]?](&url_ptr[start])
+      else
+        dst_ptr.* = nil
+      end
+      dst_len.* = flen.to_u32
+    end
+    return true
+  end
+  if dst_len.*.to_usize <= flen
+    dst_len.* = (flen + 1).to_u32
+    return false
+  end
+  dp = bitcast[Ptr[U16]](dst_ptr.*)
+  if flen > 0
+    na.copy_raw_w(dp, &url_ptr[start], flen)
+  end
+  dp[flen] = 0
+  dst_len.* = flen.to_u32
+  true
+end
+
+@[nogc]
+def crack_url_a(url: Ptr[U8]?, url_len: U32, comps: Ptr[UrlComponentsA]?) -> I32
+  if url == nil or comps == nil
+    return 0
+  end
+  u = bitcast[Ptr[U8]](url)
+  c = bitcast[Ptr[UrlComponentsA]](comps)
+  slen = url_len.to_usize
+  if url_len == 0
+    slen = utf16.len_a(url)
+  end
+  parsed = ParsedUrlSpan.zero()
+  if !parse_url_spans(u, slen, &parsed)
+    return 0
+  end
+  c.n_scheme = parsed.scheme_id
+  c.n_port = parsed.port
+  if !fill_url_comp_field_a(u, parsed.scheme_start, parsed.scheme_len, &c.lpsz_scheme, &c.dw_scheme_length)
+    return 0
+  end
+  if !fill_url_comp_field_a(u, parsed.host_start, parsed.host_len, &c.lpsz_host_name, &c.dw_host_name_length)
+    return 0
+  end
+  if !fill_url_comp_field_a(u, parsed.user_start, parsed.user_len, &c.lpsz_user_name, &c.dw_user_name_length)
+    return 0
+  end
+  if !fill_url_comp_field_a(u, parsed.pass_start, parsed.pass_len, &c.lpsz_password, &c.dw_password_length)
+    return 0
+  end
+  if !fill_url_comp_field_a(u, parsed.path_start, parsed.path_len, &c.lpsz_url_path, &c.dw_url_path_length)
+    return 0
+  end
+  if !fill_url_comp_field_a(u, parsed.extra_start, parsed.extra_len, &c.lpsz_extra_info, &c.dw_extra_info_length)
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def crack_url_w(url: Ptr[U16]?, url_len: U32, comps: Ptr[UrlComponentsW]?) -> I32
+  if url == nil or comps == nil
+    return 0
+  end
+  u = bitcast[Ptr[U16]](url)
+  c = bitcast[Ptr[UrlComponentsW]](comps)
+  wlen = url_len.to_usize
+  if url_len == 0
+    wlen = utf16.len_w(url)
+  end
+  if wlen > 1023
+    wlen = 1023
+  end
+  abuf: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  alen = na.utf16_to_ascii_buf(u, wlen, &abuf[0], 1024)
+  parsed = ParsedUrlSpan.zero()
+  if !parse_url_spans(&abuf[0], alen, &parsed)
+    return 0
+  end
+  c.n_scheme = parsed.scheme_id
+  c.n_port = parsed.port
+  if !fill_url_comp_field_w(u, parsed.scheme_start, parsed.scheme_len, &c.lpsz_scheme, &c.dw_scheme_length)
+    return 0
+  end
+  if !fill_url_comp_field_w(u, parsed.host_start, parsed.host_len, &c.lpsz_host_name, &c.dw_host_name_length)
+    return 0
+  end
+  if !fill_url_comp_field_w(u, parsed.user_start, parsed.user_len, &c.lpsz_user_name, &c.dw_user_name_length)
+    return 0
+  end
+  if !fill_url_comp_field_w(u, parsed.pass_start, parsed.pass_len, &c.lpsz_password, &c.dw_password_length)
+    return 0
+  end
+  if !fill_url_comp_field_w(u, parsed.path_start, parsed.path_len, &c.lpsz_url_path, &c.dw_url_path_length)
+    return 0
+  end
+  if !fill_url_comp_field_w(u, parsed.extra_start, parsed.extra_len, &c.lpsz_extra_info, &c.dw_extra_info_length)
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def comp_len_a(ptr: Ptr[U8]?, flen: U32) -> Usize
+  if ptr == nil
+    return 0
+  end
+  if flen != 0
+    return flen.to_usize
+  end
+  utf16.len_a(ptr)
+end
+
+@[nogc]
+def create_url_a(comps: Ptr[UrlComponentsA]?, out_buf: Ptr[U8]?, out_len: Ptr[U32]?) -> I32
+  if comps == nil or out_len == nil
+    return 0
+  end
+  c = bitcast[Ptr[UrlComponentsA]](comps)
+  lp = bitcast[Ptr[U32]](out_len)
+  tmp: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  pos: Usize = 0
+
+  scheme_len = comp_len_a(c.lpsz_scheme, c.dw_scheme_length)
+  scheme_ptr: Ptr[U8] = "http".cstr
+  if scheme_len > 0
+    scheme_ptr = bitcast[Ptr[U8]](c.lpsz_scheme)
+  elsif c.n_scheme == internet_scheme_https
+    scheme_ptr = "https".cstr
+    scheme_len = 5
+  elsif c.n_scheme == internet_scheme_ftp
+    scheme_ptr = "ftp".cstr
+    scheme_len = 3
+  elsif c.n_scheme == internet_scheme_file
+    scheme_ptr = "file".cstr
+    scheme_len = 4
+  else
+    scheme_ptr = "http".cstr
+    scheme_len = 4
+  end
+
+  if !na.append_bytes_safe(&tmp[0], 1024, &pos, scheme_ptr, scheme_len)
+    return 0
+  end
+  if !na.append_str_safe(&tmp[0], 1024, &pos, "://")
+    return 0
+  end
+
+  user_len = comp_len_a(c.lpsz_user_name, c.dw_user_name_length)
+  if user_len > 0
+    if !na.append_bytes_safe(&tmp[0], 1024, &pos, bitcast[Ptr[U8]](c.lpsz_user_name), user_len)
+      return 0
+    end
+    pass_len = comp_len_a(c.lpsz_password, c.dw_password_length)
+    if pass_len > 0
+      if !na.append_str_safe(&tmp[0], 1024, &pos, ":")
+        return 0
+      end
+      if !na.append_bytes_safe(&tmp[0], 1024, &pos, bitcast[Ptr[U8]](c.lpsz_password), pass_len)
+        return 0
+      end
+    end
+    if !na.append_str_safe(&tmp[0], 1024, &pos, "@")
+      return 0
+    end
+  end
+
+  host_len = comp_len_a(c.lpsz_host_name, c.dw_host_name_length)
+  if host_len > 0
+    if !na.append_bytes_safe(&tmp[0], 1024, &pos, bitcast[Ptr[U8]](c.lpsz_host_name), host_len)
+      return 0
+    end
+  end
+
+  def_port: U16 = 80
+  if na.eql_str_ci(scheme_ptr, scheme_len, "https")
+    def_port = 443
+  elsif na.eql_str_ci(scheme_ptr, scheme_len, "ftp")
+    def_port = 21
+  end
+  if c.n_port != 0 and c.n_port != def_port
+    pbuf: StaticArray[U8, 8] = StaticArray[U8, 8].zero()
+    pn = na.fmt_u32(c.n_port.to_u32, &pbuf[0], 8)
+    if !na.append_str_safe(&tmp[0], 1024, &pos, ":")
+      return 0
+    end
+    if !na.append_bytes_safe(&tmp[0], 1024, &pos, &pbuf[0], pn)
+      return 0
+    end
+  end
+
+  path_len = comp_len_a(c.lpsz_url_path, c.dw_url_path_length)
+  if path_len > 0
+    path_p = bitcast[Ptr[U8]](c.lpsz_url_path)
+    if path_p[0] != '/'
+      if !na.append_str_safe(&tmp[0], 1024, &pos, "/")
+        return 0
+      end
+    end
+    if !na.append_bytes_safe(&tmp[0], 1024, &pos, path_p, path_len)
+      return 0
+    end
+  end
+
+  extra_len = comp_len_a(c.lpsz_extra_info, c.dw_extra_info_length)
+  if extra_len > 0
+    if !na.append_bytes_safe(&tmp[0], 1024, &pos, bitcast[Ptr[U8]](c.lpsz_extra_info), extra_len)
+      return 0
+    end
+  end
+
+  if out_buf == nil or lp.*.to_usize <= pos
+    lp.* = (pos + 1).to_u32
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](out_buf)
+  na.copy_raw_bytes(dst, &tmp[0], pos)
+  dst[pos] = 0
+  lp.* = pos.to_u32
+  1
+end
+
+@[nogc]
+def conv_w_comp(w: Ptr[U16]?, wl: U32, dst: Ptr[U8], dst_cap: Usize, out_len: Ptr[U32]) -> Ptr[U8]?
+  if w == nil
+    out_len.* = 0
+    return nil
+  end
+  n = wl.to_usize
+  if wl == 0
+    n = utf16.len_w(w)
+  end
+  if n > dst_cap - 1
+    n = dst_cap - 1
+  end
+  al = na.utf16_to_ascii_buf(bitcast[Ptr[U16]](w), n, dst, dst_cap)
+  out_len.* = al.to_u32
+  bitcast[Ptr[U8]?](dst)
+end
+
+@[nogc]
+def create_url_w(comps: Ptr[UrlComponentsW]?, out_buf: Ptr[U16]?, out_len: Ptr[U32]?) -> I32
+  if comps == nil or out_len == nil
+    return 0
+  end
+  c = bitcast[Ptr[UrlComponentsW]](comps)
+  lp = bitcast[Ptr[U32]](out_len)
+  s_a: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  h_a: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  u_a: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  pw_a: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  pt_a: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  ex_a: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+
+  sl: U32 = 0
+  hl: U32 = 0
+  ul: U32 = 0
+  pwl: U32 = 0
+  ptl: U32 = 0
+  exl: U32 = 0
+
+  sp = conv_w_comp(c.lpsz_scheme, c.dw_scheme_length, &s_a[0], 32, &sl)
+  hp = conv_w_comp(c.lpsz_host_name, c.dw_host_name_length, &h_a[0], 256, &hl)
+  up = conv_w_comp(c.lpsz_user_name, c.dw_user_name_length, &u_a[0], 64, &ul)
+  pwp = conv_w_comp(c.lpsz_password, c.dw_password_length, &pw_a[0], 64, &pwl)
+  ptp = conv_w_comp(c.lpsz_url_path, c.dw_url_path_length, &pt_a[0], 512, &ptl)
+  exp_p = conv_w_comp(c.lpsz_extra_info, c.dw_extra_info_length, &ex_a[0], 256, &exl)
+
+  ca = UrlComponentsA.new(
+    sizeof[UrlComponentsA]().to_u32,
+    sp, sl, c.n_scheme,
+    hp, hl, c.n_port,
+    up, ul, pwp, pwl, ptp, ptl, exp_p, exl
+  )
+  abuf: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  alen: U32 = 1024
+  if create_url_a(&ca, bitcast[Ptr[U8]?](&abuf[0]), &alen) == 0
+    return 0
+  end
+  if out_buf == nil or lp.* <= alen
+    lp.* = alen + 1
+    return 0
+  end
+  _ = na.ascii_to_utf16_buf(&abuf[0], alen.to_usize, bitcast[Ptr[U16]](out_buf), lp.*.to_usize)
+  lp.* = alen
+  1
+end
+
+# Unified HTTP Handle Table (used by both WinHTTP and WinINet)
+const http_kind_free: U8 = 0
+const http_kind_session: U8 = 1
+const http_kind_connect: U8 = 2
+const http_kind_request: U8 = 3
+const http_kind_websocket: U8 = 4
+
+const max_http_handles: Usize = 64
+const http_handle_base: Usize = 0x4800
+
+struct HttpHandle
+  kind: U8
+  parent: Usize
+  port: U16
+  flags: U32
+  status_code: U32
+  resolve_timeout: I32
+  connect_timeout: I32
+  send_timeout: I32
+  receive_timeout: I32
+  context: Usize
+  callback: Usize
+  response_ready: Bool
+  user_agent: StaticArray[U8, 128]
+  host: StaticArray[U8, 128]
+  verb: StaticArray[U8, 16]
+  path: StaticArray[U8, 256]
+  req_headers: StaticArray[U8, 512]
+  req_headers_len: Usize
+  resp_body: StaticArray[U8, 512]
+  resp_body_len: Usize
+  resp_read_pos: Usize
+  ws_closed: Bool
+  ws_close_status: U16
+end
+
+const max_cookies: Usize = 32
+
+struct CookieEntry
+  in_use: Bool
+  domain: StaticArray[U8, 128]
+  name: StaticArray[U8, 64]
+  value: StaticArray[U8, 192]
+end
+
+g_http_lock: U32 = 0
+g_http_handles: StaticArray[HttpHandle, 64] = StaticArray[HttpHandle, 64].zero()
+g_cookies: StaticArray[CookieEntry, 32] = StaticArray[CookieEntry, 32].zero()
+
+@[nogc]
+def http_slot_locked(h: Usize) -> Isize
+  if h < http_handle_base
+    return -1
+  end
+  idx = h - http_handle_base
+  if idx >= max_http_handles or g_http_handles[idx].kind == http_kind_free
+    return -1
+  end
+  idx.to_isize
+end
+
+@[nogc]
+def alloc_http_handle_locked(kind: U8) -> Isize
+  i: Usize = 0
+  while i < max_http_handles
+    if g_http_handles[i].kind == http_kind_free
+      h = &g_http_handles[i]
+      h.* = HttpHandle.zero()
+      h.kind = kind
+      h.port = 80
+      h.status_code = 200
+      h.connect_timeout = 60000
+      h.send_timeout = 30000
+      h.receive_timeout = 30000
+      h.ws_close_status = 1000
+      return i.to_isize
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def http_open_session(agent: Ptr[U8], agent_len: Usize, flags: U32) -> Usize
+  abi.spin_lock(&g_http_lock)
+  idx_i = alloc_http_handle_locked(http_kind_session)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx = idx_i.to_usize
+  if agent_len > 0
+    _ = na.copy_bytes_to_buf(agent, agent_len, &g_http_handles[idx].user_agent[0], 128)
+  else
+    _ = na.copy_str_to_buf("VodkaHTTP/1.0", &g_http_handles[idx].user_agent[0], 128)
+  end
+  g_http_handles[idx].flags = flags
+  abi.spin_unlock(&g_http_lock)
+  http_handle_base + idx
+end
+
+@[nogc]
+def http_connect(session: Usize, host: Ptr[U8], host_len: Usize, port: U16, flags: U32) -> Usize
+  abi.spin_lock(&g_http_lock)
+  if http_slot_locked(session) < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx_i = alloc_http_handle_locked(http_kind_connect)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx = idx_i.to_usize
+  g_http_handles[idx].parent = session
+  if port != 0
+    g_http_handles[idx].port = port
+  else
+    g_http_handles[idx].port = 80
+  end
+  g_http_handles[idx].flags = flags
+  _ = na.copy_bytes_to_buf(host, host_len, &g_http_handles[idx].host[0], 128)
+  abi.spin_unlock(&g_http_lock)
+  http_handle_base + idx
+end
+
+@[nogc]
+def http_open_request(conn: Usize, verb: Ptr[U8], verb_len: Usize, path: Ptr[U8], path_len: Usize, flags: U32) -> Usize
+  abi.spin_lock(&g_http_lock)
+  if http_slot_locked(conn) < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx_i = alloc_http_handle_locked(http_kind_request)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx = idx_i.to_usize
+  g_http_handles[idx].parent = conn
+  g_http_handles[idx].flags = flags
+  if verb_len > 0
+    _ = na.copy_bytes_to_buf(verb, verb_len, &g_http_handles[idx].verb[0], 16)
+  else
+    _ = na.copy_str_to_buf("GET", &g_http_handles[idx].verb[0], 16)
+  end
+  if path_len > 0
+    _ = na.copy_bytes_to_buf(path, path_len, &g_http_handles[idx].path[0], 256)
+  else
+    _ = na.copy_str_to_buf("/", &g_http_handles[idx].path[0], 256)
+  end
+  abi.spin_unlock(&g_http_lock)
+  http_handle_base + idx
+end
+
+@[nogc]
+def http_add_headers(req: Usize, headers: Ptr[U8], headers_len: Usize) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  space = 511.to_usize - h.req_headers_len
+  n = headers_len
+  if n > space
+    n = space
+  end
+  if n > 0
+    na.copy_raw_bytes(&h.req_headers[h.req_headers_len], headers, n)
+  end
+  h.req_headers_len += n
+  h.req_headers[h.req_headers_len] = 0
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_send_request(req: Usize, headers: Ptr[U8], headers_len: Usize, opt_body: Ptr[U8], opt_len: Usize) -> I32
+  if headers_len > 0
+    _ = http_add_headers(req, headers, headers_len)
+  end
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  h.status_code = 200
+  h.response_ready = true
+  h.resp_read_pos = 0
+  n = opt_len
+  if n > 512
+    n = 512
+  end
+  if n > 0
+    na.copy_raw_bytes(&h.resp_body[0], opt_body, n)
+  end
+  h.resp_body_len = n
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_receive_response(req: Usize) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  g_http_handles[idx_i.to_usize].response_ready = true
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_query_header_info(req: Usize, info_level: U32, buf: Ptr[U8]?, buf_len: Ptr[U32]?, is_wide: Bool) -> I32
+  if buf_len == nil
+    return 0
+  end
+  lp = bitcast[Ptr[U32]](buf_len)
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  query_id = info_level & 0xFFFF
+  as_number = (info_level & 0x20000000) != 0
+
+  if as_number
+    val: U32 = 0
+    if query_id == 19
+      val = h.status_code
+    elsif query_id == 5
+      val = h.resp_body_len.to_u32
+    end
+    if buf == nil or lp.* < 4
+      lp.* = 4
+      abi.spin_unlock(&g_http_lock)
+      return 0
+    end
+    na.write_u32_le(bitcast[Ptr[U8]](buf), val)
+    lp.* = 4
+    abi.spin_unlock(&g_http_lock)
+    return 1
+  end
+
+  text_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  tp: Ptr[U8] = "".cstr
+  tlen: Usize = 0
+  if query_id == 19
+    tlen = na.fmt_u32(h.status_code, &text_buf[0], 256)
+    tp = &text_buf[0]
+  elsif query_id == 20
+    tp = "OK".cstr
+    tlen = "OK".len
+  elsif query_id == 5
+    tlen = na.fmt_u32(h.resp_body_len.to_u32, &text_buf[0], 256)
+    tp = &text_buf[0]
+  elsif query_id == 1
+    tp = "text/plain".cstr
+    tlen = "text/plain".len
+  elsif query_id == 21 or query_id == 22
+    raw_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+    tp = raw_hdr.cstr
+    tlen = raw_hdr.len
+  end
+
+  if is_wide
+    needed = ((tlen + 1) * 2).to_u32
+    if buf == nil or lp.* < needed
+      lp.* = needed
+      abi.spin_unlock(&g_http_lock)
+      return 0
+    end
+    wdst = bitcast[Ptr[U16]](buf)
+    _ = na.ascii_to_utf16_buf(tp, tlen, wdst, (lp.* / 2).to_usize)
+    lp.* = (tlen * 2).to_u32
+  else
+    needed = (tlen + 1).to_u32
+    if buf == nil or lp.* < needed
+      lp.* = needed
+      abi.spin_unlock(&g_http_lock)
+      return 0
+    end
+    _ = na.copy_bytes_to_buf(tp, tlen, bitcast[Ptr[U8]](buf), lp.*.to_usize)
+    lp.* = tlen.to_u32
+  end
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_query_data_available(req: Usize, avail_out: Ptr[U32]?) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  rem = h.resp_body_len - h.resp_read_pos
+  if avail_out != nil
+    bitcast[Ptr[U32]](avail_out).* = rem.to_u32
+  end
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_read_data(req: Usize, buf: Ptr[U8]?, to_read: U32, read_out: Ptr[U32]?) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  rem = h.resp_body_len - h.resp_read_pos
+  n = to_read.to_usize
+  if n > rem
+    n = rem
+  end
+  if n > 0 and buf != nil
+    na.copy_raw_bytes(bitcast[Ptr[U8]](buf), &h.resp_body[h.resp_read_pos], n)
+    h.resp_read_pos += n
+  end
+  if read_out != nil
+    bitcast[Ptr[U32]](read_out).* = n.to_u32
+  end
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_write_data(req: Usize, data: Ptr[U8]?, to_write: U32, written_out: Ptr[U32]?) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(req)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  space = 512.to_usize - h.resp_body_len
+  n = to_write.to_usize
+  if n > space
+    n = space
+  end
+  if n > 0 and data != nil
+    na.copy_raw_bytes(&h.resp_body[h.resp_body_len], bitcast[Ptr[U8]](data), n)
+    h.resp_body_len += n
+  end
+  if written_out != nil
+    bitcast[Ptr[U32]](written_out).* = to_write
+  end
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_close_handle(h: Usize) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(h)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  g_http_handles[idx_i.to_usize] = HttpHandle.zero()
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_set_timeouts(h: Usize, resolve: I32, connect: I32, send_t: I32, recv_t: I32) -> I32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(h)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  ent = &g_http_handles[idx_i.to_usize]
+  ent.resolve_timeout = resolve
+  ent.connect_timeout = connect
+  ent.send_timeout = send_t
+  ent.receive_timeout = recv_t
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_set_option(h: Usize, opt: U32, buf: Ptr[Void]?, len: U32) -> I32
+  abi.spin_lock(&g_http_lock)
+  if h != 0
+    idx_i = http_slot_locked(h)
+    if idx_i < 0
+      abi.spin_unlock(&g_http_lock)
+      return 0
+    end
+    if opt == 45 and buf != nil and len.to_usize >= sizeof[Usize]()
+      g_http_handles[idx_i.to_usize].context = bitcast[Ptr[Usize]](buf).*
+    end
+  end
+  abi.spin_unlock(&g_http_lock)
+  1
+end
+
+@[nogc]
+def http_query_option(h: Usize, opt: U32, buf: Ptr[U8]?, len_ptr: Ptr[U32]?) -> I32
+  if len_ptr == nil
+    return 0
+  end
+  lp = bitcast[Ptr[U32]](len_ptr)
+  abi.spin_lock(&g_http_lock)
+  if h != 0
+    idx_i = http_slot_locked(h)
+    if idx_i < 0
+      abi.spin_unlock(&g_http_lock)
+      return 0
+    end
+    idx = idx_i.to_usize
+    if opt == 9
+      if buf == nil or lp.* < 4
+        lp.* = 4
+        abi.spin_unlock(&g_http_lock)
+        return 0
+      end
+      k = g_http_handles[idx].kind
+      t: U32 = 0
+      if k == http_kind_session
+        t = 1
+      elsif k == http_kind_connect
+        t = 2
+      elsif k == http_kind_request
+        t = 3
+      end
+      na.write_u32_le(bitcast[Ptr[U8]](buf), t)
+      lp.* = 4
+      abi.spin_unlock(&g_http_lock)
+      return 1
+    end
+    if opt == 45
+      usize_sz = sizeof[Usize]().to_u32
+      if buf == nil or lp.* < usize_sz
+        lp.* = usize_sz
+        abi.spin_unlock(&g_http_lock)
+        return 0
+      end
+      bitcast[Ptr[Usize]](buf).* = g_http_handles[idx].context
+      lp.* = usize_sz
+      abi.spin_unlock(&g_http_lock)
+      return 1
+    end
+  end
+  if buf != nil and lp.* >= 4
+    na.write_u32_le(bitcast[Ptr[U8]](buf), 0)
+    lp.* = 4
+    abi.spin_unlock(&g_http_lock)
+    return 1
+  end
+  lp.* = 4
+  abi.spin_unlock(&g_http_lock)
+  0
+end
+
+@[nogc]
+def http_set_status_callback(h: Usize, cb: Usize) -> Usize
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(h)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return bitcast[Usize]((-1).to_isize)
+  end
+  idx = idx_i.to_usize
+  prev = g_http_handles[idx].callback
+  g_http_handles[idx].callback = cb
+  abi.spin_unlock(&g_http_lock)
+  prev
+end
+
+@[nogc]
+def http_web_socket_upgrade(req: Usize, context: Usize) -> Usize
+  abi.spin_lock(&g_http_lock)
+  if http_slot_locked(req) < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx_i = alloc_http_handle_locked(http_kind_websocket)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return 0
+  end
+  idx = idx_i.to_usize
+  g_http_handles[idx].parent = req
+  g_http_handles[idx].context = context
+  abi.spin_unlock(&g_http_lock)
+  http_handle_base + idx
+end
+
+@[nogc]
+def http_web_socket_send(ws: Usize, data: Ptr[U8]?, len: U32) -> U32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(ws)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return abi.error_invalid_handle
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  if h.ws_closed
+    abi.spin_unlock(&g_http_lock)
+    return na.err_internet_incorrect_handle_state
+  end
+  space = 512.to_usize - h.resp_body_len
+  n = len.to_usize
+  if n > space
+    n = space
+  end
+  if n > 0 and data != nil
+    na.copy_raw_bytes(&h.resp_body[h.resp_body_len], bitcast[Ptr[U8]](data), n)
+    h.resp_body_len += n
+  end
+  abi.spin_unlock(&g_http_lock)
+  abi.error_success
+end
+
+@[nogc]
+def http_web_socket_receive(ws: Usize, buf: Ptr[U8]?, len: U32, read_out: Ptr[U32]?, buf_type: Ptr[U32]?) -> U32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(ws)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return abi.error_invalid_handle
+  end
+  h = &g_http_handles[idx_i.to_usize]
+  rem = h.resp_body_len - h.resp_read_pos
+  n = len.to_usize
+  if n > rem
+    n = rem
+  end
+  if n > 0 and buf != nil
+    na.copy_raw_bytes(bitcast[Ptr[U8]](buf), &h.resp_body[h.resp_read_pos], n)
+    h.resp_read_pos += n
+  end
+  if read_out != nil
+    bitcast[Ptr[U32]](read_out).* = n.to_u32
+  end
+  if buf_type != nil
+    bt: U32 = 2
+    if n == 0 and h.ws_closed
+      bt = 4
+    end
+    bitcast[Ptr[U32]](buf_type).* = bt
+  end
+  abi.spin_unlock(&g_http_lock)
+  abi.error_success
+end
+
+@[nogc]
+def http_web_socket_close(ws: Usize, status: U16) -> U32
+  abi.spin_lock(&g_http_lock)
+  idx_i = http_slot_locked(ws)
+  if idx_i < 0
+    abi.spin_unlock(&g_http_lock)
+    return abi.error_invalid_handle
+  end
+  g_http_handles[idx_i.to_usize].ws_closed = true
+  g_http_handles[idx_i.to_usize].ws_close_status = status
+  abi.spin_unlock(&g_http_lock)
+  abi.error_success
+end
+
+# WinINet Cookie Jar
+@[nogc]
+def extract_domain_from_url(url: Ptr[U8], url_len: Usize, out_len: Ptr[Usize]) -> Ptr[U8]
+  sp = ParsedUrlSpan.zero()
+  if parse_url_spans(url, url_len, &sp) and sp.host_len > 0
+    out_len.* = sp.host_len
+    return &url[sp.host_start]
+  end
+  out_len.* = url_len
+  url
+end
+
+@[nogc]
+def trim_ws_span(s: Ptr[U8], start_in: Usize, len_in: Usize, out_len: Ptr[Usize]) -> Ptr[U8]
+  lo: Usize = start_in
+  hi: Usize = start_in + len_in
+  while lo < hi and (s[lo] == ' ' or s[lo] == '\t')
+    lo += 1
+  end
+  while hi > lo and (s[hi - 1] == ' ' or s[hi - 1] == '\t')
+    hi -= 1
+  end
+  out_len.* = hi - lo
+  &s[lo]
+end
+
+@[nogc]
+def internet_set_cookie(url: Ptr[U8], url_len: Usize, name_opt: Ptr[U8], name_len: Usize, data: Ptr[U8], data_len: Usize) -> I32
+  if url_len == 0 or data_len == 0
+    return 0
+  end
+  dom_len: Usize = 0
+  domain = extract_domain_from_url(url, url_len, &dom_len)
+
+  cname = name_opt
+  clen = name_len
+  cval = data
+  vlen = data_len
+  semi = na.find_char_fwd(data, 0, data_len, ';')
+  if semi >= 0
+    cval = trim_ws_span(data, 0, semi.to_usize, &vlen)
+  end
+  if clen == 0
+    eq = na.find_char_fwd(cval, 0, vlen, '=')
+    if eq >= 0
+      eq_u = eq.to_usize
+      cname = trim_ws_span(cval, 0, eq_u, &clen)
+      cval = trim_ws_span(cval, eq_u + 1, vlen - (eq_u + 1), &vlen)
+    else
+      cname = "cookie".cstr
+      clen = "cookie".len
+    end
+  end
+
+  abi.spin_lock(&g_http_lock)
+  free_idx: Isize = -1
+  i: Usize = 0
+  while i < max_cookies
+    c = &g_cookies[i]
+    if c.in_use
+      ed_len = utf16.len_a(bitcast[Ptr[U8]?](&c.domain[0]))
+      en_len = utf16.len_a(bitcast[Ptr[U8]?](&c.name[0]))
+      if na.eql_ascii_ci(&c.domain[0], ed_len, domain, dom_len) and na.eql_bytes_a(&c.name[0], en_len, cname, clen)
+        _ = na.copy_bytes_to_buf(cval, vlen, &c.value[0], 192)
+        abi.spin_unlock(&g_http_lock)
+        return 1
+      end
+    elsif free_idx < 0
+      free_idx = i.to_isize
+    end
+    i += 1
+  end
+  if free_idx >= 0
+    idx = free_idx.to_usize
+    g_cookies[idx] = CookieEntry.zero()
+    g_cookies[idx].in_use = true
+    _ = na.copy_bytes_to_buf(domain, dom_len, &g_cookies[idx].domain[0], 128)
+    _ = na.copy_bytes_to_buf(cname, clen, &g_cookies[idx].name[0], 64)
+    _ = na.copy_bytes_to_buf(cval, vlen, &g_cookies[idx].value[0], 192)
+    abi.spin_unlock(&g_http_lock)
+    return 1
+  end
+  abi.spin_unlock(&g_http_lock)
+  0
+end
+
+@[nogc]
+def internet_get_cookie(url: Ptr[U8], url_len: Usize, name_opt: Ptr[U8], name_len: Usize, out_buf: Ptr[U8], out_cap: Usize, out_len: Ptr[Usize]) -> Bool
+  dom_len: Usize = 0
+  domain = extract_domain_from_url(url, url_len, &dom_len)
+  abi.spin_lock(&g_http_lock)
+  pos: Usize = 0
+  found: Usize = 0
+  i: Usize = 0
+  while i < max_cookies
+    c = &g_cookies[i]
+    if c.in_use
+      ed_len = utf16.len_a(bitcast[Ptr[U8]?](&c.domain[0]))
+      if na.eql_ascii_ci(&c.domain[0], ed_len, domain, dom_len)
+        en_len = utf16.len_a(bitcast[Ptr[U8]?](&c.name[0]))
+        if name_len == 0 or na.eql_bytes_a(&c.name[0], en_len, name_opt, name_len)
+          ev_len = utf16.len_a(bitcast[Ptr[U8]?](&c.value[0]))
+          if found > 0 and pos + 2 < out_cap
+            out_buf[pos] = ';'
+            out_buf[pos + 1] = ' '
+            pos += 2
+          end
+          need = en_len + 1 + ev_len
+          if pos + need < out_cap
+            na.copy_raw_bytes(&out_buf[pos], &c.name[0], en_len)
+            pos += en_len
+            out_buf[pos] = '='
+            pos += 1
+            na.copy_raw_bytes(&out_buf[pos], &c.value[0], ev_len)
+            pos += ev_len
+          end
+          found += 1
+        end
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_http_lock)
+  if found == 0
+    return false
+  end
+  if pos < out_cap
+    out_buf[pos] = 0
+  end
+  out_len.* = pos
+  true
+end
+
+# URLMon MIME Sniffer
+@[nogc]
+def sniff_mime_type(url_opt: Ptr[U8], url_len: Usize, data: Ptr[U8], data_len: Usize) -> String
+  if data_len >= 8 and data[0] == 0x89 and data[1] == 'P' and data[2] == 'N' and data[3] == 'G' and data[4] == 0x0D and data[5] == 0x0A and data[6] == 0x1A and data[7] == 0x0A
+    return "image/png"
+  end
+  if data_len >= 3 and data[0] == 0xFF and data[1] == 0xD8 and data[2] == 0xFF
+    return "image/jpeg"
+  end
+  if data_len >= 6 and (na.eql_str_bytes("GIF87a", data, 6) or na.eql_str_bytes("GIF89a", data, 6))
+    return "image/gif"
+  end
+  if data_len >= 4 and na.eql_str_bytes("%PDF", data, 4)
+    return "application/pdf"
+  end
+  if data_len >= 4 and data[0] == 'P' and data[1] == 'K' and data[2] == 0x03 and data[3] == 0x04
+    return "application/zip"
+  end
+  if data_len >= 5 and (na.starts_with_ci(data, data_len, "<!doc") or na.starts_with_ci(data, data_len, "<html"))
+    return "text/html"
+  end
+  if data_len >= 5 and na.starts_with_ci(data, data_len, "<?xml")
+    return "text/xml"
+  end
+  if url_len > 0
+    dot_i = na.find_char_rev(url_opt, url_len, '.')
+    if dot_i >= 0
+      dot = dot_i.to_usize
+      ext = &url_opt[dot + 1]
+      elen = url_len - (dot + 1)
+      if na.eql_str_ci(ext, elen, "html") or na.eql_str_ci(ext, elen, "htm")
+        return "text/html"
+      elsif na.eql_str_ci(ext, elen, "css")
+        return "text/css"
+      elsif na.eql_str_ci(ext, elen, "js")
+        return "application/javascript"
+      elsif na.eql_str_ci(ext, elen, "json")
+        return "application/json"
+      elsif na.eql_str_ci(ext, elen, "xml")
+        return "text/xml"
+      elsif na.eql_str_ci(ext, elen, "png")
+        return "image/png"
+      elsif na.eql_str_ci(ext, elen, "jpg") or na.eql_str_ci(ext, elen, "jpeg")
+        return "image/jpeg"
+      elsif na.eql_str_ci(ext, elen, "gif")
+        return "image/gif"
+      elsif na.eql_str_ci(ext, elen, "pdf")
+        return "application/pdf"
+      elsif na.eql_str_ci(ext, elen, "txt")
+        return "text/plain"
+      end
+    end
+  end
+  if data_len > 0
+    lim = data_len
+    if lim > 64
+      lim = 64
+    end
+    ascii_only = true
+    i: Usize = 0
+    while i < lim
+      b = data[i]
+      if b == 0 or b < 0x09 or (b > 0x0D and b < 0x20)
+        ascii_only = false
+        break
+      end
+      i += 1
+    end
+    if ascii_only
+      return "text/plain"
+    end
+  end
+  "application/octet-stream"
+end
+
+# HTTP.sys Server Session / URL Group / Request Queue Table
+const max_httpapi_sessions: Usize = 16
+const max_httpapi_groups: Usize = 16
+const max_httpapi_queues: Usize = 16
+
+struct HttpUrlGroup
+  in_use: Bool
+  session_id: U64
+  url_count: U32
+  last_url: StaticArray[U8, 128]
+end
+
+g_httpapi_lock: U32 = 0
+g_httpapi_init: U32 = 0
+g_httpapi_sessions: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_httpapi_groups: StaticArray[HttpUrlGroup, 16] = StaticArray[HttpUrlGroup, 16].zero()
+g_httpapi_queues: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+
+@[nogc]
+def http_api_initialize() -> U32
+  _ = (&g_httpapi_init).atomic_add(1, abi.ord_acq_rel)
+  abi.error_success
+end
+
+@[nogc]
+def http_api_terminate() -> U32
+  if (&g_httpapi_init).atomic_load(abi.ord_acquire) > 0
+    _ = (&g_httpapi_init).atomic_sub(1, abi.ord_acq_rel)
+  end
+  abi.error_success
+end
+
+@[nogc]
+def http_api_create_server_session(id_out: Ptr[U64]?) -> U32
+  if id_out == nil
+    return abi.error_invalid_parameter
+  end
+  out = bitcast[Ptr[U64]](id_out)
+  abi.spin_lock(&g_httpapi_lock)
+  i: Usize = 0
+  while i < max_httpapi_sessions
+    if !g_httpapi_sessions[i]
+      g_httpapi_sessions[i] = true
+      out.* = 0x5000.to_u64 + i.to_u64
+      abi.spin_unlock(&g_httpapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def http_api_close_server_session(id: U64) -> U32
+  if id < 0x5000 or id >= 0x5000.to_u64 + max_httpapi_sessions.to_u64
+    return abi.error_invalid_parameter
+  end
+  idx = (id - 0x5000).to_usize
+  abi.spin_lock(&g_httpapi_lock)
+  if !g_httpapi_sessions[idx]
+    abi.spin_unlock(&g_httpapi_lock)
+    return abi.error_invalid_parameter
+  end
+  g_httpapi_sessions[idx] = false
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_success
+end
+
+@[nogc]
+def http_api_create_url_group(session_id: U64, group_out: Ptr[U64]?) -> U32
+  if group_out == nil
+    return abi.error_invalid_parameter
+  end
+  if session_id < 0x5000 or session_id >= 0x5000.to_u64 + max_httpapi_sessions.to_u64
+    return abi.error_invalid_parameter
+  end
+  sidx = (session_id - 0x5000).to_usize
+  out = bitcast[Ptr[U64]](group_out)
+  abi.spin_lock(&g_httpapi_lock)
+  if !g_httpapi_sessions[sidx]
+    abi.spin_unlock(&g_httpapi_lock)
+    return abi.error_invalid_parameter
+  end
+  i: Usize = 0
+  while i < max_httpapi_groups
+    if !g_httpapi_groups[i].in_use
+      g_httpapi_groups[i] = HttpUrlGroup.zero()
+      g_httpapi_groups[i].in_use = true
+      g_httpapi_groups[i].session_id = session_id
+      out.* = 0x6000.to_u64 + i.to_u64
+      abi.spin_unlock(&g_httpapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def http_api_close_url_group(group_id: U64) -> U32
+  if group_id < 0x6000 or group_id >= 0x6000.to_u64 + max_httpapi_groups.to_u64
+    return abi.error_invalid_parameter
+  end
+  idx = (group_id - 0x6000).to_usize
+  abi.spin_lock(&g_httpapi_lock)
+  if !g_httpapi_groups[idx].in_use
+    abi.spin_unlock(&g_httpapi_lock)
+    return abi.error_invalid_parameter
+  end
+  g_httpapi_groups[idx] = HttpUrlGroup.zero()
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_success
+end
+
+@[nogc]
+def http_api_add_url_to_group(group_id: U64, url_w: Ptr[U16]?) -> U32
+  if url_w == nil
+    return abi.error_invalid_parameter
+  end
+  if group_id < 0x6000 or group_id >= 0x6000.to_u64 + max_httpapi_groups.to_u64
+    return abi.error_invalid_parameter
+  end
+  idx = (group_id - 0x6000).to_usize
+  abi.spin_lock(&g_httpapi_lock)
+  if !g_httpapi_groups[idx].in_use
+    abi.spin_unlock(&g_httpapi_lock)
+    return abi.error_invalid_parameter
+  end
+  _ = na.utf16_to_ascii_buf(bitcast[Ptr[U16]](url_w), utf16.len_w(url_w), &g_httpapi_groups[idx].last_url[0], 128)
+  g_httpapi_groups[idx].url_count += 1
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_success
+end
+
+@[nogc]
+def http_api_remove_url_from_group(group_id: U64) -> U32
+  if group_id < 0x6000 or group_id >= 0x6000.to_u64 + max_httpapi_groups.to_u64
+    return abi.error_invalid_parameter
+  end
+  idx = (group_id - 0x6000).to_usize
+  abi.spin_lock(&g_httpapi_lock)
+  if !g_httpapi_groups[idx].in_use
+    abi.spin_unlock(&g_httpapi_lock)
+    return abi.error_invalid_parameter
+  end
+  if g_httpapi_groups[idx].url_count > 0
+    g_httpapi_groups[idx].url_count -= 1
+  end
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_success
+end
+
+@[nogc]
+def http_api_create_request_queue(handle_out: Ptr[Usize]?) -> U32
+  if handle_out == nil
+    return abi.error_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](handle_out)
+  abi.spin_lock(&g_httpapi_lock)
+  i: Usize = 0
+  while i < max_httpapi_queues
+    if !g_httpapi_queues[i]
+      g_httpapi_queues[i] = true
+      out.* = 0x7000 + i
+      abi.spin_unlock(&g_httpapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def http_api_close_request_queue(handle: Usize) -> U32
+  if handle < 0x7000 or handle >= 0x7000 + max_httpapi_queues
+    return abi.error_invalid_handle
+  end
+  idx = handle - 0x7000
+  abi.spin_lock(&g_httpapi_lock)
+  if !g_httpapi_queues[idx]
+    abi.spin_unlock(&g_httpapi_lock)
+    return abi.error_invalid_handle
+  end
+  g_httpapi_queues[idx] = false
+  abi.spin_unlock(&g_httpapi_lock)
+  abi.error_success
+end

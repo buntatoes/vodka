@@ -6,6 +6,8 @@
 // Ope Ope no Mi: ROOM — carving out clean 64 KiB aligned virtual memory regions.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const os_thunks = @import("os_thunks.zig");
 const vm_h = @import("vm_core_h");
 
 pub const PAGE_SIZE: usize = 4096;
@@ -38,7 +40,7 @@ const PROT_EXEC: c_int = 0x4;
 
 const MAP_PRIVATE: c_int = 0x02;
 const MAP_FIXED: c_int = 0x10;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = if (builtin.os.tag == .freebsd) 0x1000 else 0x20;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 const MADV_DONTNEED: c_int = 4;
 
@@ -302,6 +304,18 @@ pub const VirtualMemory = struct {
     extern "c" fn close(fd: c_int) c_int;
 
     fn queryExternalPageWinProtect(page_addr: usize) ?u32 {
+        if (builtin.os.tag == .freebsd) {
+            const vma = os_thunks.queryExternalVmaFreeBSD(page_addr) orelse return null;
+            const r = (vma.prot & 1) != 0;
+            const w = (vma.prot & 2) != 0;
+            const x = (vma.prot & 4) != 0;
+            if (x and w) return PAGE_EXECUTE_READWRITE;
+            if (x and r) return PAGE_EXECUTE_READ;
+            if (x) return PAGE_EXECUTE;
+            if (w) return PAGE_READWRITE;
+            if (r) return PAGE_READONLY;
+            return PAGE_NOACCESS;
+        }
         const fd = open("/proc/self/maps", 0);
         if (fd < 0) return null;
         defer _ = close(fd);

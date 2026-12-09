@@ -1,0 +1,886 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka MMDevAPI / WASAPI COM Engine ("Vodka PipeWire Audio Output"):
+# IMMDeviceEnumerator, IMMDeviceCollection, IMMDevice, IPropertyStore,
+# IAudioClient, IAudioRenderClient, IAudioCaptureClient, ISimpleAudioVolume.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "audio_input/ai_pool" as pool
+
+const max_audio_clients: Usize = 8
+const audio_ring_bytes: Usize = 4096
+
+struct AudioClientSlot
+  in_use: Bool
+  initialized: Bool
+  started: Bool
+  is_capture: Bool
+  volume: F32
+  muted: Bool
+  buffer_frames: U32
+  padding_frames: U32
+  fmt: WaveFormatEx
+  ring: StaticArray[U8, 4096]
+end
+
+@[repr(C)]
+struct PropVariant
+  vt: U16
+  w_reserved1: U16
+  w_reserved2: U16
+  w_reserved3: U16
+  val_ptr: Ptr[Void]?
+  pad: Usize
+end
+
+@[repr(C)]
+struct ISimpleAudioVolumeVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  set_master_volume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], F32, Ptr[Void]?) -> I32
+  get_master_volume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[F32]) -> I32
+  set_mute: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32, Ptr[Void]?) -> I32
+  get_mute: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I32]) -> I32
+end
+
+@[repr(C)]
+struct IAudioRenderClientVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_buffer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[U8]?]) -> I32
+  release_buffer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> I32
+end
+
+@[repr(C)]
+struct IAudioCaptureClientVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_buffer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[U8]?], Ptr[U32], Ptr[U32], Ptr[U64]?, Ptr[U64]?) -> I32
+  release_buffer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  get_next_packet_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+end
+
+@[repr(C)]
+struct IAudioClientVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  initialize: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, I64, I64, Ptr[WaveFormatEx]?, Ptr[Void]?) -> I32
+  get_buffer_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+  get_stream_latency: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I64]) -> I32
+  get_current_padding: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+  is_format_supported: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[WaveFormatEx]?, Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  get_mix_format: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[WaveFormatEx]?]) -> I32
+  get_device_period: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I64]?, Ptr[I64]?) -> I32
+  start: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  stop: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  reset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  set_event_handle: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Usize) -> I32
+  get_service: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct IPropertyStoreVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_count: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+  get_at: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]) -> I32
+  get_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[PropVariant]) -> I32
+  set_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[PropVariant]?) -> I32
+  commit: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+end
+
+@[repr(C)]
+struct IMMDeviceVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  activate: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, U32, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  open_property_store: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]) -> I32
+  get_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[U16]?]) -> I32
+  get_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+end
+
+@[repr(C)]
+struct IMMDeviceCollectionVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_count: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+  item: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct IMMDeviceEnumeratorVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  enum_audio_endpoints: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?]) -> I32
+  get_default_audio_endpoint: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?]) -> I32
+  get_device: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[Ptr[Void]?]) -> I32
+  register_endpoint_notification_callback: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?) -> I32
+  unregister_endpoint_notification_callback: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?) -> I32
+end
+
+g_wasapi_lock: U32 = 0
+g_wasapi_clients: StaticArray[AudioClientSlot, 8] = StaticArray[AudioClientSlot, 8].zero()
+g_wasapi_mix_fmt: WaveFormatEx = WaveFormatEx.zero()
+g_mm_strs_init: U32 = 0
+g_mm_device_id_out: StaticArray[U16, 48] = StaticArray[U16, 48].zero()
+g_mm_device_id_in: StaticArray[U16, 48] = StaticArray[U16, 48].zero()
+g_mm_device_name_out: StaticArray[U16, 48] = StaticArray[U16, 48].zero()
+g_mm_device_name_in: StaticArray[U16, 48] = StaticArray[U16, 48].zero()
+
+@[nogc]
+def iid_iaudio_client() -> Guid
+  abi.make_guid(0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2)
+end
+
+@[nogc]
+def iid_iaudio_render_client() -> Guid
+  abi.make_guid(0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2)
+end
+
+@[nogc]
+def iid_iaudio_capture_client() -> Guid
+  abi.make_guid(0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17)
+end
+
+@[nogc]
+def iid_isimple_audio_volume() -> Guid
+  abi.make_guid(0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8)
+end
+
+@[nogc]
+def clsid_mm_device_enumerator() -> Guid
+  abi.make_guid(0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E)
+end
+
+@[nogc]
+def default_wasapi_fmt() -> WaveFormatEx
+  WaveFormatEx.new(pool.wave_format_pcm, 2, 48000, 192000, 4, 16, 0)
+end
+
+@[nogc]
+def release_audio_client_slot(slot_id: U32) -> Void
+  abi.spin_lock(&g_wasapi_lock)
+  if slot_id.to_usize < max_audio_clients
+    g_wasapi_clients[slot_id.to_usize].in_use = false
+  end
+  abi.spin_unlock(&g_wasapi_lock)
+end
+
+@[nogc]
+def ensure_mmdev_init() -> Void
+  if (&g_mm_strs_init).atomic_load(abi.ord_acquire) != 0
+    return
+  end
+  abi.spin_lock(&g_wasapi_lock)
+  if g_mm_strs_init == 0
+    g_wasapi_mix_fmt = default_wasapi_fmt()
+    _ = pool.copy_utf16("{0.0.0.00000000}.{vodka-pipewire-output}", &g_mm_device_id_out[0], 48)
+    _ = pool.copy_utf16("{0.0.1.00000000}.{vodka-pipewire-input}", &g_mm_device_id_in[0], 48)
+    _ = pool.copy_utf16("Vodka PipeWire Audio Output", &g_mm_device_name_out[0], 48)
+    _ = pool.copy_utf16("Vodka PipeWire Audio Input", &g_mm_device_name_in[0], 48)
+    pool.register_release_hook(pool.ck_audio_client, bitcast[Ptr[Void]?](&release_audio_client_slot))
+    (&g_mm_strs_init).atomic_store(1, abi.ord_release)
+  end
+  abi.spin_unlock(&g_wasapi_lock)
+end
+
+# ISimpleAudioVolume
+@[callconv("winapi")]
+@[nogc]
+def sav_set_master_volume(self_p: Ptr[Void], level: F32, ctx: Ptr[Void]?) -> I32
+  if level < 0.0 or level > 1.0
+    return abi.e_invalidarg
+  end
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    g_wasapi_clients[idx].volume = level
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sav_get_master_volume(self_p: Ptr[Void], out: Ptr[F32]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    out.* = g_wasapi_clients[idx].volume
+  else
+    out.* = 1.0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sav_set_mute(self_p: Ptr[Void], mute: I32, ctx: Ptr[Void]?) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    g_wasapi_clients[idx].muted = mute != 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sav_get_mute(self_p: Ptr[Void], out: Ptr[I32]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients and g_wasapi_clients[idx].muted
+    out.* = 1
+  else
+    out.* = 0
+  end
+  abi.s_ok
+end
+
+g_simple_audio_volume_vtbl: ISimpleAudioVolumeVtbl = ISimpleAudioVolumeVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &sav_set_master_volume,
+  &sav_get_master_volume,
+  &sav_set_mute,
+  &sav_get_mute
+)
+
+# IAudioRenderClient
+@[callconv("winapi")]
+@[nogc]
+def arc_get_buffer(self_p: Ptr[Void], frames: U32, pp_data: Ptr[Ptr[U8]?]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx >= max_audio_clients
+    return abi.e_fail
+  end
+  cl = &g_wasapi_clients[idx]
+  if frames > cl.buffer_frames
+    return pool.audclnt_e_buffer_too_large
+  end
+  pp_data.* = bitcast[Ptr[U8]?](&cl.ring[0])
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def arc_release_buffer(self_p: Ptr[Void], frames: U32, flags: U32) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx >= max_audio_clients
+    return abi.e_fail
+  end
+  cl = &g_wasapi_clients[idx]
+  if frames < cl.buffer_frames
+    cl.padding_frames = frames
+  else
+    cl.padding_frames = cl.buffer_frames
+  end
+  abi.s_ok
+end
+
+g_audio_render_client_vtbl: IAudioRenderClientVtbl = IAudioRenderClientVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &arc_get_buffer,
+  &arc_release_buffer
+)
+
+# IAudioCaptureClient
+@[callconv("winapi")]
+@[nogc]
+def acc_get_buffer(
+  self_p: Ptr[Void],
+  pp_data: Ptr[Ptr[U8]?],
+  p_frames: Ptr[U32],
+  p_flags: Ptr[U32],
+  p_dev_pos: Ptr[U64]?,
+  p_qpc: Ptr[U64]?
+) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx >= max_audio_clients
+    return abi.e_fail
+  end
+  pp_data.* = bitcast[Ptr[U8]?](&g_wasapi_clients[idx].ring[0])
+  p_frames.* = 0
+  p_flags.* = 2 # AUDCLNT_BUFFERFLAGS_SILENT
+  if p_dev_pos != nil
+    bitcast[Ptr[U64]](p_dev_pos).* = 0
+  end
+  if p_qpc != nil
+    bitcast[Ptr[U64]](p_qpc).* = pool.next_clock_ms().to_u64
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def acc_release_buffer(self_p: Ptr[Void], frames: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def acc_get_next_packet_size(self_p: Ptr[Void], p_frames: Ptr[U32]) -> I32
+  p_frames.* = 0
+  abi.s_ok
+end
+
+g_audio_capture_client_vtbl: IAudioCaptureClientVtbl = IAudioCaptureClientVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &acc_get_buffer,
+  &acc_release_buffer,
+  &acc_get_next_packet_size
+)
+
+# IAudioClient
+@[callconv("winapi")]
+@[nogc]
+def ac_initialize(
+  self_p: Ptr[Void],
+  share_mode: U32,
+  stream_flags: U32,
+  hns_buf_dur: I64,
+  hns_period: I64,
+  p_fmt: Ptr[WaveFormatEx]?,
+  audio_session: Ptr[Void]?
+) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx >= max_audio_clients
+    return abi.e_fail
+  end
+  cl = &g_wasapi_clients[idx]
+  if cl.initialized
+    return pool.audclnt_e_already_initialized
+  end
+  if p_fmt != nil
+    cl.fmt = bitcast[Ptr[WaveFormatEx]](p_fmt).*
+  end
+  cl.initialized = true
+  cl.buffer_frames = 1024
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_get_buffer_size(self_p: Ptr[Void], p_num_frames: Ptr[U32]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    p_num_frames.* = g_wasapi_clients[idx].buffer_frames
+  else
+    p_num_frames.* = 1024
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_get_stream_latency(self_p: Ptr[Void], p_latency: Ptr[I64]) -> I32
+  p_latency.* = 100000
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_get_current_padding(self_p: Ptr[Void], p_pad: Ptr[U32]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    p_pad.* = g_wasapi_clients[idx].padding_frames
+  else
+    p_pad.* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_is_format_supported(
+  self_p: Ptr[Void],
+  share_mode: U32,
+  p_fmt: Ptr[WaveFormatEx]?,
+  pp_closest: Ptr[Ptr[WaveFormatEx]?]?
+) -> I32
+  if p_fmt == nil
+    return abi.e_pointer
+  end
+  if pp_closest != nil
+    bitcast[Ptr[Ptr[WaveFormatEx]?]](pp_closest).* = nil
+  end
+  f = bitcast[Ptr[WaveFormatEx]](p_fmt)
+  if f.w_format_tag == pool.wave_format_pcm or f.w_format_tag == pool.wave_format_ieee_float or f.w_format_tag == pool.wave_format_extensible
+    return abi.s_ok
+  end
+  pool.audclnt_e_unsupported_format
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_get_mix_format(self_p: Ptr[Void], pp_fmt: Ptr[Ptr[WaveFormatEx]?]) -> I32
+  ensure_mmdev_init()
+  pp_fmt.* = bitcast[Ptr[WaveFormatEx]?](&g_wasapi_mix_fmt)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_get_device_period(self_p: Ptr[Void], p_def: Ptr[I64]?, p_min: Ptr[I64]?) -> I32
+  if p_def != nil
+    bitcast[Ptr[I64]](p_def).* = 100000
+  end
+  if p_min != nil
+    bitcast[Ptr[I64]](p_min).* = 30000
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_start(self_p: Ptr[Void]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    g_wasapi_clients[idx].started = true
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_stop(self_p: Ptr[Void]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    g_wasapi_clients[idx].started = false
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_reset(self_p: Ptr[Void]) -> I32
+  idx = pool.header_from_ptr(self_p).misc0.to_usize
+  if idx < max_audio_clients
+    g_wasapi_clients[idx].padding_frames = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_set_event_handle(self_p: Ptr[Void], h_event: Usize) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ac_get_service(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  idx = pool.header_from_ptr(self_p).misc0
+  arc_iid = iid_iaudio_render_client()
+  if abi.guid_eql(id, &arc_iid)
+    obj = pool.alloc_com_object(pool.ck_audio_render_client, bitcast[Ptr[Void]](&g_audio_render_client_vtbl))
+    if obj == nil
+      ppv.* = nil
+      return abi.e_outofmemory
+    end
+    op = bitcast[Ptr[AiComHeader]](obj)
+    op.misc0 = idx
+    ppv.* = bitcast[Ptr[Void]?](op)
+    return abi.s_ok
+  end
+  acc_iid = iid_iaudio_capture_client()
+  if abi.guid_eql(id, &acc_iid)
+    obj = pool.alloc_com_object(pool.ck_audio_capture_client, bitcast[Ptr[Void]](&g_audio_capture_client_vtbl))
+    if obj == nil
+      ppv.* = nil
+      return abi.e_outofmemory
+    end
+    op = bitcast[Ptr[AiComHeader]](obj)
+    op.misc0 = idx
+    ppv.* = bitcast[Ptr[Void]?](op)
+    return abi.s_ok
+  end
+  sav_iid = iid_isimple_audio_volume()
+  if abi.guid_eql(id, &sav_iid)
+    obj = pool.alloc_com_object(pool.ck_simple_audio_volume, bitcast[Ptr[Void]](&g_simple_audio_volume_vtbl))
+    if obj == nil
+      ppv.* = nil
+      return abi.e_outofmemory
+    end
+    op = bitcast[Ptr[AiComHeader]](obj)
+    op.misc0 = idx
+    ppv.* = bitcast[Ptr[Void]?](op)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+g_audio_client_vtbl: IAudioClientVtbl = IAudioClientVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &ac_initialize,
+  &ac_get_buffer_size,
+  &ac_get_stream_latency,
+  &ac_get_current_padding,
+  &ac_is_format_supported,
+  &ac_get_mix_format,
+  &ac_get_device_period,
+  &ac_start,
+  &ac_stop,
+  &ac_reset,
+  &ac_set_event_handle,
+  &ac_get_service
+)
+
+# IPropertyStore
+@[callconv("winapi")]
+@[nogc]
+def ps_get_count(self_p: Ptr[Void], c: Ptr[U32]) -> I32
+  c.* = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_get_at(self_p: Ptr[Void], idx: U32, key: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_get_value(self_p: Ptr[Void], key: Ptr[Void]?, pv: Ptr[PropVariant]) -> I32
+  ensure_mmdev_init()
+  is_cap = pool.header_from_ptr(self_p).misc0 != 0
+  pv.* = PropVariant.zero()
+  pv.vt = 31 # VT_LPWSTR
+  if is_cap
+    pv.val_ptr = bitcast[Ptr[Void]?](&g_mm_device_name_in[0])
+  else
+    pv.val_ptr = bitcast[Ptr[Void]?](&g_mm_device_name_out[0])
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_set_value(self_p: Ptr[Void], key: Ptr[Void]?, pv: Ptr[PropVariant]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_commit(self_p: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+g_prop_store_vtbl: IPropertyStoreVtbl = IPropertyStoreVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &ps_get_count,
+  &ps_get_at,
+  &ps_get_value,
+  &ps_set_value,
+  &ps_commit
+)
+
+# IMMDevice
+@[callconv("winapi")]
+@[nogc]
+def mm_dev_activate(
+  self_p: Ptr[Void],
+  iid: Ptr[Guid]?,
+  cls_ctx: U32,
+  act_params: Ptr[Void]?,
+  pp_iface: Ptr[Ptr[Void]?]
+) -> I32
+  ensure_mmdev_init()
+  is_cap = pool.header_from_ptr(self_p).misc0 != 0
+  abi.spin_lock(&g_wasapi_lock)
+  slot_idx: I64 = -1
+  i: Usize = 0
+  while i < max_audio_clients
+    if !g_wasapi_clients[i].in_use
+      g_wasapi_clients[i] = AudioClientSlot.zero()
+      g_wasapi_clients[i].in_use = true
+      g_wasapi_clients[i].is_capture = is_cap
+      g_wasapi_clients[i].volume = 1.0
+      g_wasapi_clients[i].buffer_frames = 1024
+      g_wasapi_clients[i].fmt = default_wasapi_fmt()
+      slot_idx = i.to_i64
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wasapi_lock)
+  if slot_idx < 0
+    pp_iface.* = nil
+    return abi.e_outofmemory
+  end
+  obj = pool.alloc_com_object(pool.ck_audio_client, bitcast[Ptr[Void]](&g_audio_client_vtbl))
+  if obj == nil
+    release_audio_client_slot(slot_idx.to_u32)
+    pp_iface.* = nil
+    return abi.e_outofmemory
+  end
+  op = bitcast[Ptr[AiComHeader]](obj)
+  op.misc0 = slot_idx.to_u32
+  pp_iface.* = bitcast[Ptr[Void]?](op)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_dev_open_property_store(self_p: Ptr[Void], stgm_access: U32, pp_props: Ptr[Ptr[Void]?]) -> I32
+  ensure_mmdev_init()
+  ps = pool.alloc_com_object(pool.ck_mm_propstore, bitcast[Ptr[Void]](&g_prop_store_vtbl))
+  if ps == nil
+    pp_props.* = nil
+    return abi.e_outofmemory
+  end
+  psp = bitcast[Ptr[AiComHeader]](ps)
+  psp.misc0 = pool.header_from_ptr(self_p).misc0
+  pp_props.* = bitcast[Ptr[Void]?](psp)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_dev_get_id(self_p: Ptr[Void], pp_id: Ptr[Ptr[U16]?]) -> I32
+  ensure_mmdev_init()
+  is_cap = pool.header_from_ptr(self_p).misc0 != 0
+  if is_cap
+    pp_id.* = bitcast[Ptr[U16]?](&g_mm_device_id_in[0])
+  else
+    pp_id.* = bitcast[Ptr[U16]?](&g_mm_device_id_out[0])
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_dev_get_state(self_p: Ptr[Void], pdw_state: Ptr[U32]) -> I32
+  pdw_state.* = 1 # DEVICE_STATE_ACTIVE
+  abi.s_ok
+end
+
+g_mm_device_vtbl: IMMDeviceVtbl = IMMDeviceVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &mm_dev_activate,
+  &mm_dev_open_property_store,
+  &mm_dev_get_id,
+  &mm_dev_get_state
+)
+
+# IMMDeviceCollection
+@[callconv("winapi")]
+@[nogc]
+def mm_col_get_count(self_p: Ptr[Void], pc_devices: Ptr[U32]) -> I32
+  pc_devices.* = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_col_item(self_p: Ptr[Void], n_device: U32, pp_device: Ptr[Ptr[Void]?]) -> I32
+  if n_device > 0
+    return abi.e_invalidarg
+  end
+  dev = pool.alloc_com_object(pool.ck_mm_device, bitcast[Ptr[Void]](&g_mm_device_vtbl))
+  if dev == nil
+    pp_device.* = nil
+    return abi.e_outofmemory
+  end
+  dp = bitcast[Ptr[AiComHeader]](dev)
+  dp.misc0 = pool.header_from_ptr(self_p).misc0
+  pp_device.* = bitcast[Ptr[Void]?](dp)
+  abi.s_ok
+end
+
+g_mm_collection_vtbl: IMMDeviceCollectionVtbl = IMMDeviceCollectionVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &mm_col_get_count,
+  &mm_col_item
+)
+
+# IMMDeviceEnumerator
+@[callconv("winapi")]
+@[nogc]
+def mm_enum_audio_endpoints(self_p: Ptr[Void], data_flow: U32, state_mask: U32, pp_devices: Ptr[Ptr[Void]?]) -> I32
+  ensure_mmdev_init()
+  col = pool.alloc_com_object(pool.ck_mm_collection, bitcast[Ptr[Void]](&g_mm_collection_vtbl))
+  if col == nil
+    pp_devices.* = nil
+    return abi.e_outofmemory
+  end
+  cp = bitcast[Ptr[AiComHeader]](col)
+  if data_flow == 1
+    cp.misc0 = 1
+  else
+    cp.misc0 = 0
+  end
+  pp_devices.* = bitcast[Ptr[Void]?](cp)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_get_default_audio_endpoint(self_p: Ptr[Void], data_flow: U32, role: U32, pp_endpoint: Ptr[Ptr[Void]?]) -> I32
+  ensure_mmdev_init()
+  dev = pool.alloc_com_object(pool.ck_mm_device, bitcast[Ptr[Void]](&g_mm_device_vtbl))
+  if dev == nil
+    pp_endpoint.* = nil
+    return abi.e_outofmemory
+  end
+  dp = bitcast[Ptr[AiComHeader]](dev)
+  if data_flow == 1
+    dp.misc0 = 1
+  else
+    dp.misc0 = 0
+  end
+  pp_endpoint.* = bitcast[Ptr[Void]?](dp)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_get_device(self_p: Ptr[Void], pwstr_id: Ptr[U16]?, pp_device: Ptr[Ptr[Void]?]) -> I32
+  ensure_mmdev_init()
+  dev = pool.alloc_com_object(pool.ck_mm_device, bitcast[Ptr[Void]](&g_mm_device_vtbl))
+  if dev == nil
+    pp_device.* = nil
+    return abi.e_outofmemory
+  end
+  pp_device.* = bitcast[Ptr[Void]?](dev)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_reg_callback(self_p: Ptr[Void], p_client: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mm_unreg_callback(self_p: Ptr[Void], p_client: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+g_mm_enumerator_vtbl: IMMDeviceEnumeratorVtbl = IMMDeviceEnumeratorVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &mm_enum_audio_endpoints,
+  &mm_get_default_audio_endpoint,
+  &mm_get_device,
+  &mm_reg_callback,
+  &mm_unreg_callback
+)
+
+@[nogc]
+def create_mm_device_enumerator() -> Ptr[AiComHeader]?
+  ensure_mmdev_init()
+  pool.alloc_com_object(pool.ck_mm_enumerator, bitcast[Ptr[Void]](&g_mm_enumerator_vtbl))
+end
+
+@[repr(C)]
+struct IActivateAudioInterfaceAsyncOperationVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_activate_result: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I32], Ptr[Ptr[Void]?]) -> I32
+end
+
+@[callconv("winapi")]
+@[nogc]
+def async_get_activate_result(self_p: Ptr[Void], p_hr: Ptr[I32], pp_unk: Ptr[Ptr[Void]?]) -> I32
+  p_hr.* = abi.s_ok
+  ep = pool.header_from_ptr(self_p).extra_ptr
+  pp_unk.* = ep
+  if ep != nil
+    _ = pool.com_add_ref(bitcast[Ptr[Void]](ep))
+  end
+  abi.s_ok
+end
+
+g_async_op_vtbl: IActivateAudioInterfaceAsyncOperationVtbl = IActivateAudioInterfaceAsyncOperationVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &async_get_activate_result
+)
+
+@[callconv("winapi")]
+@[nogc]
+def mm_factory_create_instance(self_p: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Void]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if outer != nil
+    ppv.* = nil
+    return abi.class_e_noaggregation
+  end
+  obj = create_mm_device_enumerator()
+  if obj == nil
+    ppv.* = nil
+    return abi.e_outofmemory
+  end
+  ppv.* = bitcast[Ptr[Void]?](obj)
+  abi.s_ok
+end
+
+g_mm_factory_vtbl: AiClassFactoryVtbl = pool.make_class_factory(&mm_factory_create_instance)
+
+@[nogc]
+def mm_dll_get_class_object(ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  fac = pool.alloc_com_object(pool.ck_class_factory, bitcast[Ptr[Void]](&g_mm_factory_vtbl))
+  if fac == nil
+    out.* = nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](fac)
+  abi.s_ok
+end
+
+@[nogc]
+def activate_audio_interface_async_impl(out_op: Ptr[Ptr[Void]?]?) -> I32
+  ensure_mmdev_init()
+  if out_op == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_op)
+  op = pool.alloc_com_object(pool.ck_async_op, bitcast[Ptr[Void]](&g_async_op_vtbl))
+  if op == nil
+    out.* = nil
+    return abi.e_outofmemory
+  end
+  opp = bitcast[Ptr[AiComHeader]](op)
+  dev = pool.alloc_com_object(pool.ck_mm_device, bitcast[Ptr[Void]](&g_mm_device_vtbl))
+  if dev != nil
+    client: Ptr[Void]? = nil
+    iid_ac = iid_iaudio_client()
+    _ = mm_dev_activate(bitcast[Ptr[Void]](dev), &iid_ac, 0, nil, &client)
+    opp.extra_ptr = client
+    _ = pool.com_release(bitcast[Ptr[Void]](dev))
+  end
+  out.* = bitcast[Ptr[Void]?](opp)
+  abi.s_ok
+end

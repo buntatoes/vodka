@@ -1,0 +1,2090 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared WDM / NT Kernel Driver runtime core for ntoskrnl.exe and hal.dll.
+# Freestanding, zero-GC, zero-libc across x86_64, x86, aarch64 Windows and host tests.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/nt_types" as nt
+import "core/sec_types" as st
+
+const status_alerted: I32 = 0x00000101
+const status_timeout: I32 = 0x00000102
+const status_pending: I32 = 0x00000103
+const status_user_apc: I32 = 0x000000C0
+const status_wait_0: I32 = 0
+const status_buffer_overflow: I32 = bitcast[I32](0x80000005.to_u32)
+const status_no_more_entries: I32 = bitcast[I32](0x8000001A.to_u32)
+const status_unsuccessful: I32 = bitcast[I32](0xC0000001.to_u32)
+const status_not_implemented: I32 = bitcast[I32](0xC0000002.to_u32)
+const status_invalid_info_class: I32 = bitcast[I32](0xC0000003.to_u32)
+const status_info_length_mismatch: I32 = bitcast[I32](0xC0000004.to_u32)
+const status_access_violation: I32 = bitcast[I32](0xC0000005.to_u32)
+const status_invalid_handle: I32 = bitcast[I32](0xC0000008.to_u32)
+const status_invalid_parameter: I32 = bitcast[I32](0xC000000D.to_u32)
+const status_no_such_device: I32 = bitcast[I32](0xC000000E.to_u32)
+const status_no_such_file: I32 = bitcast[I32](0xC000000F.to_u32)
+const status_invalid_device_request: I32 = bitcast[I32](0xC0000010.to_u32)
+const status_end_of_file: I32 = bitcast[I32](0xC0000011.to_u32)
+const status_more_processing_required: I32 = bitcast[I32](0xC0000016.to_u32)
+const status_no_memory: I32 = bitcast[I32](0xC0000017.to_u32)
+const status_conflicting_addresses: I32 = bitcast[I32](0xC0000018.to_u32)
+const status_access_denied: I32 = bitcast[I32](0xC0000022.to_u32)
+const status_buffer_too_small: I32 = bitcast[I32](0xC0000023.to_u32)
+const status_object_type_mismatch: I32 = bitcast[I32](0xC0000024.to_u32)
+const status_object_name_invalid: I32 = bitcast[I32](0xC0000033.to_u32)
+const status_object_name_not_found: I32 = bitcast[I32](0xC0000034.to_u32)
+const status_object_name_collision: I32 = bitcast[I32](0xC0000035.to_u32)
+const status_object_path_not_found: I32 = bitcast[I32](0xC000003A.to_u32)
+const status_insufficient_resources: I32 = bitcast[I32](0xC000009A.to_u32)
+const status_device_not_ready: I32 = bitcast[I32](0xC00000A3.to_u32)
+const status_not_supported: I32 = bitcast[I32](0xC00000BB.to_u32)
+const status_cancelled: I32 = bitcast[I32](0xC0000120.to_u32)
+
+const passive_level: U8 = 0
+const apc_level: U8 = 1
+const dispatch_level: U8 = 2
+const profile_level: U8 = 27
+const clock_level: U8 = 28
+const ipi_level: U8 = 29
+const power_level: U8 = 30
+const high_level: U8 = 31
+
+const disp_notification_event: U8 = 0
+const disp_synchronization_event: U8 = 1
+const disp_mutant: U8 = 2
+const disp_semaphore: U8 = 5
+const disp_timer_notification: U8 = 8
+const disp_timer_synchronization: U8 = 9
+
+const irp_mj_create: U8 = 0x00
+const irp_mj_close: U8 = 0x02
+const irp_mj_read: U8 = 0x03
+const irp_mj_write: U8 = 0x04
+const irp_mj_device_control: U8 = 0x0E
+const irp_mj_internal_device_control: U8 = 0x0F
+const irp_mj_power: U8 = 0x16
+const irp_mj_pnp: U8 = 0x1B
+const irp_mj_maximum_function: Usize = 0x1B
+
+const lookaside_slots: Usize = 32
+const irp_max_stack_locations: Usize = 8
+
+@[repr(C)]
+struct LargeInteger
+  quad_part: I64
+end
+
+@[repr(C)]
+struct KernelUnicodeString
+  length: U16
+  maximum_length: U16
+  buffer: Ptr[U16]?
+end
+
+@[repr(C)]
+struct KernelAnsiString
+  length: U16
+  maximum_length: U16
+  buffer: Ptr[U8]?
+end
+
+@[repr(C)]
+struct ListEntry
+  flink: Ptr[ListEntry]?
+  blink: Ptr[ListEntry]?
+end
+
+@[repr(C)]
+struct IoStatusBlock
+  status: I32
+  information: Usize
+end
+
+@[repr(C)]
+struct ClientId
+  unique_process: Usize
+  unique_thread: Usize
+end
+
+@[repr(C)]
+struct ObjectAttributes
+  length: U32
+  root_directory: Usize
+  object_name: Ptr[KernelUnicodeString]?
+  attributes: U32
+  security_descriptor: Ptr[Void]?
+  security_quality_of_service: Ptr[Void]?
+end
+
+@[repr(C)]
+struct RtlOsVersionInfoW
+  dw_os_version_info_size: U32
+  dw_major_version: U32
+  dw_minor_version: U32
+  dw_build_number: U32
+  dw_platform_id: U32
+  sz_csd_version: StaticArray[U16, 128]
+end
+
+@[repr(C)]
+struct RtlOsVersionInfoExW
+  dw_os_version_info_size: U32
+  dw_major_version: U32
+  dw_minor_version: U32
+  dw_build_number: U32
+  dw_platform_id: U32
+  sz_csd_version: StaticArray[U16, 128]
+  w_service_pack_major: U16
+  w_service_pack_minor: U16
+  w_suite_mask: U16
+  w_product_type: U8
+  w_reserved: U8
+end
+
+@[repr(C)]
+struct DispatcherHeader
+  obj_type: U8
+  flags: U8
+  size: U8
+  reserved: U8
+  signal_state: I32
+  wait_list_head: ListEntry
+end
+
+@[repr(C)]
+struct KEvent
+  header: DispatcherHeader
+end
+
+@[repr(C)]
+struct KMutex
+  header: DispatcherHeader
+  mutant_list_entry: ListEntry
+  owner_thread: Ptr[Void]?
+  abandoned: U8
+  apc_disable: U8
+end
+
+@[repr(C)]
+struct KSemaphore
+  header: DispatcherHeader
+  limit: I32
+end
+
+@[repr(C)]
+struct KLockQueueHandle
+  lock_queue_next: Ptr[Void]?
+  lock_queue_lock: Ptr[Usize]?
+  old_irql: U8
+end
+
+@[repr(C)]
+struct FastMutex
+  count: I32
+  owner: Ptr[Void]?
+  contention: U32
+  event: KEvent
+  old_irql: U32
+end
+
+@[repr(C)]
+struct KDpc
+  obj_type: U8
+  importance: U8
+  number: U16
+  dpc_list_entry: ListEntry
+  deferred_routine: Ptr[Void]?
+  deferred_context: Ptr[Void]?
+  system_argument1: Ptr[Void]?
+  system_argument2: Ptr[Void]?
+  dpc_data: Ptr[Void]?
+end
+
+@[repr(C)]
+struct KTimer
+  header: DispatcherHeader
+  due_time: U64
+  timer_list_entry: ListEntry
+  dpc: Ptr[KDpc]?
+  period: U32
+  inserted: U8
+end
+
+@[repr(C)]
+struct EResource
+  system_resources_list: ListEntry
+  owner_table: Ptr[Void]?
+  active_count: I16
+  flag: U16
+  shared_waiters: Ptr[KSemaphore]?
+  exclusive_waiters: Ptr[KEvent]?
+  active_entries: I32
+  number_of_shared_waiters: U32
+  number_of_exclusive_waiters: U32
+  spin_lock: Usize
+end
+
+@[repr(C)]
+struct NpagedLookasideList
+  depth: U16
+  maximum_depth: U16
+  total_allocates: U32
+  allocate_misses: U32
+  total_frees: U32
+  free_misses: U32
+  pool_type: U32
+  tag: U32
+  size: Usize
+  allocate_fn: Ptr[Void]?
+  free_fn: Ptr[Void]?
+  list_entry: ListEntry
+  lock: Usize
+  free_count: U32
+  free_slots: StaticArray[Ptr[Void]?, 32]
+end
+
+@[repr(C)]
+struct KernelMdl
+  next_mdl: Ptr[KernelMdl]?
+  size: I16
+  mdl_flags: I16
+  process: Ptr[Void]?
+  mapped_system_va: Ptr[Void]?
+  start_va: Ptr[Void]?
+  byte_count: U32
+  byte_offset: U32
+end
+
+@[repr(C)]
+struct IoStackLocation
+  major_function: U8
+  minor_function: U8
+  flags: U8
+  control: U8
+  param_output_buffer_length: U32
+  param_input_buffer_length: U32
+  param_ioctl_code: U32
+  param_extra: Usize
+  device_object: Ptr[DeviceObject]?
+  file_object: Ptr[Void]?
+  completion_routine: Ptr[Void]?
+  context: Ptr[Void]?
+end
+
+@[repr(C)]
+struct Irp
+  obj_type: I16
+  size: U16
+  mdl_address: Ptr[KernelMdl]?
+  flags: U32
+  system_buffer: Ptr[Void]?
+  thread_list_entry: ListEntry
+  io_status: IoStatusBlock
+  requestor_mode: I8
+  pending_returned: U8
+  stack_count: I8
+  current_location: I8
+  cancel: U8
+  cancel_irql: U8
+  apc_environment: I8
+  allocation_flags: U8
+  user_iosb: Ptr[IoStatusBlock]?
+  user_event: Ptr[KEvent]?
+  user_buffer: Ptr[Void]?
+  current_stack_location: Ptr[IoStackLocation]?
+  stack_locations: StaticArray[IoStackLocation, 8]
+end
+
+@[repr(C)]
+struct DeviceObject
+  obj_type: I16
+  size: U16
+  reference_count: I32
+  driver_object: Ptr[DriverObject]?
+  next_device: Ptr[DeviceObject]?
+  attached_device: Ptr[DeviceObject]?
+  current_irp: Ptr[Irp]?
+  flags: U32
+  characteristics: U32
+  device_extension: Ptr[Void]?
+  device_type: U32
+  stack_size: I8
+  alignment_requirement: U32
+  active_thread_count: U32
+end
+
+@[repr(C)]
+struct DriverObject
+  obj_type: I16
+  size: U16
+  device_object: Ptr[DeviceObject]?
+  flags: U32
+  driver_start: Ptr[Void]?
+  driver_size: U32
+  driver_section: Ptr[Void]?
+  driver_extension: Ptr[Void]?
+  driver_name: KernelUnicodeString
+  hardware_database: Ptr[KernelUnicodeString]?
+  fast_io_dispatch: Ptr[Void]?
+  driver_init: Ptr[Void]?
+  driver_start_io: Ptr[Void]?
+  driver_unload: Ptr[Void]?
+  major_function: StaticArray[Ptr[Void]?, 28]
+end
+
+@[repr(C)]
+struct IoWorkItem
+  device_object: Ptr[DeviceObject]?
+  routine: Ptr[Void]?
+  context: Ptr[Void]?
+  queued: U8
+end
+
+@[repr(C)]
+struct CallbackObject
+  signature: U32
+  allow_multiple: U8
+  lock: Usize
+  registration_count: U32
+end
+
+struct CallbackRegistration
+  in_use: Bool
+  callback_object: Ptr[CallbackObject]?
+  func: Ptr[Void]?
+  context: Ptr[Void]?
+end
+
+@[repr(C)]
+struct KapcState
+  apc_list_head: StaticArray[ListEntry, 2]
+  process: Ptr[Void]?
+  kernel_apc_in_progress: U8
+  kernel_apc_pending: U8
+  user_apc_pending: U8
+end
+
+@[repr(C)]
+struct SecuritySubjectContext
+  client_token: Ptr[Void]?
+  impersonation_level: U32
+  primary_token: Ptr[Void]?
+  process_audit_id: Ptr[Void]?
+end
+
+struct PoolUsageStats
+  allocated_bytes: Usize
+  allocation_count: Usize
+  total_pool_bytes: Usize
+  free_bytes: Usize
+end
+
+# ---------------------------------------------------------------------------
+# Per-Thread IRQL & Thread ID State (TEB-keyed on Windows)
+# ---------------------------------------------------------------------------
+
+struct KernelThreadState
+  teb_key: Usize
+  inited: Bool
+  irql: U8
+  thread_id: Usize
+end
+
+@[cfg(os = "windows")]
+g_kthr_lock: U32 = 0
+@[cfg(os = "windows")]
+g_kthr_count: Usize = 1
+@[cfg(os = "windows")]
+g_kthr_slots: StaticArray[KernelThreadState, 64] = StaticArray[KernelThreadState, 64].zero()
+
+@[cfg(not(os = "windows"))]
+@[thread_local]
+tls_kthr: KernelThreadState = KernelThreadState.zero()
+
+@[nogc]
+def ensure_kthr(st: Ptr[KernelThreadState], key: Usize) -> Ptr[KernelThreadState]
+  if !st.inited
+    st.inited = true
+    st.irql = passive_level
+    if key != 0
+      st.thread_id = key
+    else
+      st.thread_id = 0x1004
+    end
+  end
+  st
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def get_kthr() -> Ptr[KernelThreadState]
+  key = nt.win_teb_key()
+  if key == 0
+    return ensure_kthr(&g_kthr_slots[0], 0)
+  end
+  abi.spin_lock(&g_kthr_lock)
+  count = g_kthr_count
+  i: Usize = 1
+  while i < count
+    if g_kthr_slots[i].teb_key == key
+      abi.spin_unlock(&g_kthr_lock)
+      return ensure_kthr(&g_kthr_slots[i], key)
+    end
+    i += 1
+  end
+  if count < 64
+    g_kthr_slots[count].teb_key = key
+    g_kthr_count = count + 1
+    abi.spin_unlock(&g_kthr_lock)
+    return ensure_kthr(&g_kthr_slots[count], key)
+  end
+  abi.spin_unlock(&g_kthr_lock)
+  ensure_kthr(&g_kthr_slots[0], key)
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def get_kthr() -> Ptr[KernelThreadState]
+  ensure_kthr(&tls_kthr, 0x1004)
+end
+
+# ---------------------------------------------------------------------------
+# SpinLock & IRQL Helpers
+# ---------------------------------------------------------------------------
+
+g_time_lock: Usize = 0
+g_perf_counter: I64 = 10000000
+g_system_time: I64 = 133500000000000000
+g_tick_count: I64 = 1000
+
+@[nogc]
+def ke_get_current_irql() -> U8
+  get_kthr().irql
+end
+
+@[nogc]
+def kf_raise_irql(new_irql: U8) -> U8
+  kt = get_kthr()
+  prev = kt.irql
+  if new_irql > kt.irql
+    kt.irql = new_irql
+  end
+  prev
+end
+
+@[nogc]
+def ke_raise_irql(new_irql: U8, old_irql: Ptr[U8]) -> Void
+  old_irql.* = kf_raise_irql(new_irql)
+end
+
+@[nogc]
+def ke_lower_irql(new_irql: U8) -> Void
+  get_kthr().irql = new_irql
+end
+
+@[nogc]
+def ke_initialize_spin_lock(spin_lock: Ptr[Usize]) -> Void
+  spin_lock.atomic_store(0.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def ke_acquire_spin_lock_at_dpc_level(spin_lock: Ptr[Usize]) -> Void
+  while !spin_lock.atomic_cas(0.to_usize, 1.to_usize, abi.ord_acquire, abi.ord_monotonic)
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def ke_release_spin_lock_from_dpc_level(spin_lock: Ptr[Usize]) -> Void
+  spin_lock.atomic_store(0.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def ke_acquire_spin_lock(spin_lock: Ptr[Usize], old_irql: Ptr[U8]) -> Void
+  ke_raise_irql(dispatch_level, old_irql)
+  ke_acquire_spin_lock_at_dpc_level(spin_lock)
+end
+
+@[nogc]
+def ke_release_spin_lock(spin_lock: Ptr[Usize], new_irql: U8) -> Void
+  ke_release_spin_lock_from_dpc_level(spin_lock)
+  ke_lower_irql(new_irql)
+end
+
+@[nogc]
+def ke_try_to_acquire_spin_lock(spin_lock: Ptr[Usize]) -> Bool
+  spin_lock.atomic_cas(0.to_usize, 1.to_usize, abi.ord_acquire, abi.ord_monotonic)
+end
+
+# ---------------------------------------------------------------------------
+# Dispatcher Objects (Event / Mutex / Semaphore / Wait / Time)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def ke_initialize_event(ev: Ptr[KEvent], event_type: U32, state: U8) -> Void
+  ev.* = KEvent.zero()
+  if event_type == 0
+    ev.header.obj_type = disp_notification_event
+  else
+    ev.header.obj_type = disp_synchronization_event
+  end
+  ev.header.size = (sizeof[KEvent]() / 4).to_u8
+  if state != 0
+    ev.header.signal_state = 1
+  end
+end
+
+@[nogc]
+def ke_set_event(ev: Ptr[KEvent], _inc: I32, _wait: U8) -> I32
+  (&ev.header.signal_state).atomic_xchg(1, abi.ord_acq_rel)
+end
+
+@[nogc]
+def ke_reset_event(ev: Ptr[KEvent]) -> I32
+  (&ev.header.signal_state).atomic_xchg(0, abi.ord_acq_rel)
+end
+
+@[nogc]
+def ke_read_state_event(ev: Ptr[KEvent]) -> I32
+  (&ev.header.signal_state).atomic_load(abi.ord_acquire)
+end
+
+@[nogc]
+def ke_initialize_mutex(mtx: Ptr[KMutex], _level: U32) -> Void
+  mtx.* = KMutex.zero()
+  mtx.header.obj_type = disp_mutant
+  mtx.header.size = (sizeof[KMutex]() / 4).to_u8
+  mtx.header.signal_state = 1
+  mtx.apc_disable = 1
+end
+
+@[nogc]
+def ke_release_mutex(mtx: Ptr[KMutex], _wait: U8) -> I32
+  prev = (&mtx.header.signal_state).atomic_load(abi.ord_acquire)
+  next_val = prev + 1
+  if next_val >= 1
+    mtx.owner_thread = nil
+    (&mtx.header.signal_state).atomic_store(1, abi.ord_release)
+  else
+    (&mtx.header.signal_state).atomic_store(next_val, abi.ord_release)
+  end
+  prev
+end
+
+@[nogc]
+def ke_initialize_semaphore(sem: Ptr[KSemaphore], count: I32, limit: I32) -> Void
+  sem.* = KSemaphore.zero()
+  sem.header.obj_type = disp_semaphore
+  sem.header.size = (sizeof[KSemaphore]() / 4).to_u8
+  sem.header.signal_state = count
+  sem.limit = limit
+end
+
+@[nogc]
+def ke_release_semaphore(sem: Ptr[KSemaphore], _inc: I32, adjustment: I32, _wait: U8) -> I32
+  prev = (&sem.header.signal_state).atomic_load(abi.ord_acquire)
+  next_cnt = prev + adjustment
+  if next_cnt > sem.limit
+    next_cnt = sem.limit
+  end
+  (&sem.header.signal_state).atomic_store(next_cnt, abi.ord_release)
+  prev
+end
+
+@[nogc]
+def ke_wait_for_single_object(
+  obj: Ptr[Void]?,
+  _reason: U32,
+  _mode: I8,
+  _alertable: U8,
+  timeout: Ptr[LargeInteger]?
+) -> I32
+  if obj == nil
+    return status_invalid_parameter
+  end
+  hdr = bitcast[Ptr[DispatcherHeader]](obj)
+  max_spins: Usize = 64
+  if timeout != nil
+    if bitcast[Ptr[LargeInteger]](timeout).quad_part == 0
+      max_spins = 1
+    end
+  end
+  self_ptr = bitcast[Ptr[Void]?](get_kthr().thread_id)
+  spin: Usize = 0
+  while spin < max_spins
+    s = (&hdr.signal_state).atomic_load(abi.ord_acquire)
+    if hdr.obj_type == disp_notification_event or hdr.obj_type == disp_timer_notification
+      if s > 0
+        return status_wait_0
+      end
+    elsif hdr.obj_type == disp_synchronization_event or hdr.obj_type == disp_timer_synchronization
+      if s > 0 and (&hdr.signal_state).atomic_cas(s, 0, abi.ord_acq_rel, abi.ord_monotonic)
+        return status_wait_0
+      end
+    elsif hdr.obj_type == disp_mutant
+      mtx = bitcast[Ptr[KMutex]](obj)
+      if s > 0
+        if (&hdr.signal_state).atomic_cas(s, 0, abi.ord_acq_rel, abi.ord_monotonic)
+          mtx.owner_thread = self_ptr
+          return status_wait_0
+        end
+      elsif bitcast[Usize](mtx.owner_thread) == bitcast[Usize](self_ptr)
+        _ = (&hdr.signal_state).atomic_sub(1, abi.ord_acq_rel)
+        return status_wait_0
+      end
+    elsif hdr.obj_type == disp_semaphore
+      if s > 0 and (&hdr.signal_state).atomic_cas(s, s - 1, abi.ord_acq_rel, abi.ord_monotonic)
+        return status_wait_0
+      end
+    else
+      if s > 0
+        return status_wait_0
+      end
+    end
+    Atomic.pause()
+    spin += 1
+  end
+  status_timeout
+end
+
+@[nogc]
+def ke_query_performance_counter(perf_freq: Ptr[LargeInteger]?) -> LargeInteger
+  if perf_freq != nil
+    bitcast[Ptr[LargeInteger]](perf_freq).quad_part = 10000000
+  end
+  ke_acquire_spin_lock_at_dpc_level(&g_time_lock)
+  val = g_perf_counter
+  g_perf_counter += 100
+  ke_release_spin_lock_from_dpc_level(&g_time_lock)
+  LargeInteger.new(val)
+end
+
+@[nogc]
+def ke_query_system_time(current_time: Ptr[LargeInteger]) -> Void
+  ke_acquire_spin_lock_at_dpc_level(&g_time_lock)
+  current_time.quad_part = g_system_time
+  g_system_time += 10000
+  ke_release_spin_lock_from_dpc_level(&g_time_lock)
+end
+
+@[nogc]
+def ke_query_tick_count(tick_count: Ptr[LargeInteger]) -> Void
+  ke_acquire_spin_lock_at_dpc_level(&g_time_lock)
+  tick_count.quad_part = g_tick_count
+  g_tick_count += 1
+  ke_release_spin_lock_from_dpc_level(&g_time_lock)
+end
+
+@[nogc]
+def ke_delay_execution_thread(_mode: I8, _alertable: U8, interval: Ptr[LargeInteger]?) -> I32
+  if interval != nil
+    qp = bitcast[Ptr[LargeInteger]](interval).quad_part
+    delta: I64 = 1000
+    if qp < 0
+      delta = 0 - qp
+    end
+    ke_acquire_spin_lock_at_dpc_level(&g_time_lock)
+    g_system_time += delta
+    ke_release_spin_lock_from_dpc_level(&g_time_lock)
+  end
+  Atomic.pause()
+  abi.status_success
+end
+
+@[nogc]
+def ke_stall_execution_processor(microseconds: U32) -> Void
+  iters = st.min_usize(microseconds.to_usize, 256)
+  i: Usize = 0
+  while i < iters
+    Atomic.pause()
+    i += 1
+  end
+  ke_acquire_spin_lock_at_dpc_level(&g_time_lock)
+  g_perf_counter += microseconds.to_i64 * 10
+  ke_release_spin_lock_from_dpc_level(&g_time_lock)
+end
+
+# ---------------------------------------------------------------------------
+# Tagged Kernel Pool Allocator + Lookaside Lists
+# ---------------------------------------------------------------------------
+
+const kernel_pool_bytes: Usize = 2097152
+const kernel_pool_slots: Usize = 512
+
+struct PoolAllocation
+  in_use: Bool
+  offset: Usize
+  size: Usize
+  capacity: Usize
+  tag: U32
+  pool_type: U32
+end
+
+g_pool_lock: Usize = 0
+@[align(16)]
+g_pool_memory: StaticArray[U8, 2097152] = StaticArray[U8, 2097152].zero()
+g_pool_cursor: Usize = 0
+g_pool_slots: StaticArray[PoolAllocation, 512] = StaticArray[PoolAllocation, 512].zero()
+
+@[nogc]
+def align_up_16(n: Usize) -> Usize
+  (n + 15) & (15.to_usize ^ nt.max_usize())
+end
+
+@[nogc]
+def ex_allocate_pool_with_tag(pool_type: U32, number_of_bytes: Usize, tag: U32) -> Ptr[Void]?
+  if number_of_bytes == 0
+    return nil
+  end
+  aligned = align_up_16(number_of_bytes)
+
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_pool_lock, &old_irql)
+
+  best_idx: Isize = -1
+  best_cap = nt.max_usize()
+  i: Usize = 0
+  while i < kernel_pool_slots
+    if !g_pool_slots[i].in_use and g_pool_slots[i].capacity >= aligned and g_pool_slots[i].capacity < best_cap
+      best_idx = i.to_isize
+      best_cap = g_pool_slots[i].capacity
+    end
+    i += 1
+  end
+
+  if best_idx >= 0
+    idx = best_idx.to_usize
+    g_pool_slots[idx].in_use = true
+    g_pool_slots[idx].size = number_of_bytes
+    g_pool_slots[idx].tag = tag
+    g_pool_slots[idx].pool_type = pool_type
+    p = &g_pool_memory[g_pool_slots[idx].offset]
+    st.mem_zero(p, aligned)
+    ke_release_spin_lock(&g_pool_lock, old_irql)
+    return bitcast[Ptr[Void]?](p)
+  end
+
+  if g_pool_cursor + aligned > kernel_pool_bytes
+    ke_release_spin_lock(&g_pool_lock, old_irql)
+    return nil
+  end
+
+  i = 0
+  while i < kernel_pool_slots
+    if !g_pool_slots[i].in_use and g_pool_slots[i].capacity == 0
+      g_pool_slots[i].in_use = true
+      g_pool_slots[i].offset = g_pool_cursor
+      g_pool_slots[i].size = number_of_bytes
+      g_pool_slots[i].capacity = aligned
+      g_pool_slots[i].tag = tag
+      g_pool_slots[i].pool_type = pool_type
+      g_pool_cursor += aligned
+      p = &g_pool_memory[g_pool_slots[i].offset]
+      st.mem_zero(p, aligned)
+      ke_release_spin_lock(&g_pool_lock, old_irql)
+      return bitcast[Ptr[Void]?](p)
+    end
+    i += 1
+  end
+
+  ke_release_spin_lock(&g_pool_lock, old_irql)
+  nil
+end
+
+@[nogc]
+def ex_free_pool_with_tag(ptr: Ptr[Void]?, _tag: U32) -> Void
+  if ptr == nil
+    return
+  end
+  addr = bitcast[Usize](ptr)
+  base = bitcast[Usize](&g_pool_memory[0])
+  if addr < base or addr >= base + kernel_pool_bytes
+    return
+  end
+  rel = addr - base
+
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_pool_lock, &old_irql)
+  i: Usize = 0
+  while i < kernel_pool_slots
+    if g_pool_slots[i].in_use and g_pool_slots[i].offset == rel
+      g_pool_slots[i].in_use = false
+      g_pool_slots[i].size = 0
+      ke_release_spin_lock(&g_pool_lock, old_irql)
+      return
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_pool_lock, old_irql)
+end
+
+@[nogc]
+def ex_query_pool_usage(tag: U32) -> PoolUsageStats
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_pool_lock, &old_irql)
+  stats = PoolUsageStats.new(0, 0, kernel_pool_bytes, 0)
+  used_all: Usize = 0
+  i: Usize = 0
+  while i < kernel_pool_slots
+    if g_pool_slots[i].in_use
+      used_all += g_pool_slots[i].capacity
+      if tag == 0 or g_pool_slots[i].tag == tag
+        stats.allocated_bytes += g_pool_slots[i].size
+        stats.allocation_count += 1
+      end
+    end
+    i += 1
+  end
+  if kernel_pool_bytes >= used_all
+    stats.free_bytes = kernel_pool_bytes - used_all
+  end
+  ke_release_spin_lock(&g_pool_lock, old_irql)
+  stats
+end
+
+@[nogc]
+def ex_initialize_npaged_lookaside_list(
+  la: Ptr[NpagedLookasideList],
+  alloc_fn: Ptr[Void]?,
+  free_fn: Ptr[Void]?,
+  _flags: U32,
+  size: Usize,
+  tag: U32,
+  depth: U16
+) -> Void
+  la.* = NpagedLookasideList.zero()
+  if depth == 0
+    la.depth = 16
+  elsif depth.to_usize > lookaside_slots
+    la.depth = lookaside_slots.to_u16
+  else
+    la.depth = depth
+  end
+  la.maximum_depth = lookaside_slots.to_u16
+  la.tag = tag
+  la.size = size
+  la.allocate_fn = alloc_fn
+  la.free_fn = free_fn
+end
+
+@[nogc]
+def ex_delete_npaged_lookaside_list(la: Ptr[NpagedLookasideList]) -> Void
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&la.lock, &old_irql)
+  while la.free_count > 0
+    la.free_count -= 1
+    idx = la.free_count.to_usize
+    entry = la.free_slots[idx]
+    la.free_slots[idx] = nil
+    ex_free_pool_with_tag(entry, la.tag)
+  end
+  ke_release_spin_lock(&la.lock, old_irql)
+end
+
+@[nogc]
+def ex_allocate_from_npaged_lookaside_list(la: Ptr[NpagedLookasideList]) -> Ptr[Void]?
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&la.lock, &old_irql)
+  la.total_allocates += 1
+  if la.free_count > 0
+    la.free_count -= 1
+    idx = la.free_count.to_usize
+    entry = la.free_slots[idx]
+    la.free_slots[idx] = nil
+    ke_release_spin_lock(&la.lock, old_irql)
+    return entry
+  end
+  la.allocate_misses += 1
+  ke_release_spin_lock(&la.lock, old_irql)
+  ex_allocate_pool_with_tag(la.pool_type, la.size, la.tag)
+end
+
+@[nogc]
+def ex_free_to_npaged_lookaside_list(la: Ptr[NpagedLookasideList], entry: Ptr[Void]?) -> Void
+  if entry == nil
+    return
+  end
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&la.lock, &old_irql)
+  la.total_frees += 1
+  if la.free_count < la.depth.to_u32 and la.free_count < lookaside_slots.to_u32
+    la.free_slots[la.free_count.to_usize] = entry
+    la.free_count += 1
+    ke_release_spin_lock(&la.lock, old_irql)
+    return
+  end
+  la.free_misses += 1
+  ke_release_spin_lock(&la.lock, old_irql)
+  ex_free_pool_with_tag(entry, la.tag)
+end
+
+@[nogc]
+def ex_initialize_paged_lookaside_list(
+  la: Ptr[NpagedLookasideList],
+  alloc_fn: Ptr[Void]?,
+  free_fn: Ptr[Void]?,
+  flags: U32,
+  size: Usize,
+  tag: U32,
+  depth: U16
+) -> Void
+  ex_initialize_npaged_lookaside_list(la, alloc_fn, free_fn, flags, size, tag, depth)
+  la.pool_type = 1
+end
+
+@[nogc]
+def ex_delete_paged_lookaside_list(la: Ptr[NpagedLookasideList]) -> Void
+  ex_delete_npaged_lookaside_list(la)
+end
+
+# ---------------------------------------------------------------------------
+# Object Reference Counter
+# ---------------------------------------------------------------------------
+
+const max_ref_entries: Usize = 256
+
+struct RefEntry
+  in_use: Bool
+  ptr: Usize
+  count: I32
+end
+
+g_ref_lock: Usize = 0
+g_ref_table: StaticArray[RefEntry, 256] = StaticArray[RefEntry, 256].zero()
+
+@[nogc]
+def ob_reference_object(obj: Ptr[Void]?) -> I32
+  if obj == nil
+    return 0
+  end
+  key = bitcast[Usize](obj)
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_ref_lock, &old_irql)
+  i: Usize = 0
+  while i < max_ref_entries
+    if g_ref_table[i].in_use and g_ref_table[i].ptr == key
+      g_ref_table[i].count += 1
+      res = g_ref_table[i].count
+      ke_release_spin_lock(&g_ref_lock, old_irql)
+      return res
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_ref_entries
+    if !g_ref_table[i].in_use
+      g_ref_table[i].in_use = true
+      g_ref_table[i].ptr = key
+      g_ref_table[i].count = 2
+      ke_release_spin_lock(&g_ref_lock, old_irql)
+      return 2
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_ref_lock, old_irql)
+  1
+end
+
+@[nogc]
+def ob_dereference_object(obj: Ptr[Void]?) -> I32
+  if obj == nil
+    return 0
+  end
+  key = bitcast[Usize](obj)
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_ref_lock, &old_irql)
+  i: Usize = 0
+  while i < max_ref_entries
+    if g_ref_table[i].in_use and g_ref_table[i].ptr == key
+      g_ref_table[i].count -= 1
+      res = g_ref_table[i].count
+      if res <= 0
+        g_ref_table[i].in_use = false
+        g_ref_table[i].ptr = 0
+        g_ref_table[i].count = 0
+      end
+      ke_release_spin_lock(&g_ref_lock, old_irql)
+      return res
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_ref_lock, old_irql)
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Device, Symbolic Link, Interface, IRP, and MDL Manager
+# ---------------------------------------------------------------------------
+
+const max_devices: Usize = 64
+const max_symlinks: Usize = 64
+const max_interfaces: Usize = 64
+const max_name_chars: Usize = 128
+
+struct DeviceEntry
+  in_use: Bool
+  device: DeviceObject
+  name_buf: StaticArray[U16, 128]
+  name_len: Usize
+end
+
+struct SymlinkEntry
+  in_use: Bool
+  link_buf: StaticArray[U16, 128]
+  link_len: Usize
+  target_buf: StaticArray[U16, 128]
+  target_len: Usize
+end
+
+struct InterfaceEntry
+  in_use: Bool
+  enabled: Bool
+  guid: abi.Guid
+  pdo: Ptr[DeviceObject]?
+  name_buf: StaticArray[U16, 128]
+  name_len: Usize
+end
+
+g_io_lock: Usize = 0
+g_devices: StaticArray[DeviceEntry, 64] = StaticArray[DeviceEntry, 64].zero()
+g_symlinks: StaticArray[SymlinkEntry, 64] = StaticArray[SymlinkEntry, 64].zero()
+g_interfaces: StaticArray[InterfaceEntry, 64] = StaticArray[InterfaceEntry, 64].zero()
+g_interface_seq: U32 = 1
+
+@[nogc]
+def copy_unicode_to_fixed(src: Ptr[KernelUnicodeString]?, dst: Ptr[U16], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  if src == nil
+    dst[0] = 0
+    return 0
+  end
+  s = bitcast[Ptr[KernelUnicodeString]](src)
+  if s.buffer == nil
+    dst[0] = 0
+    return 0
+  end
+  buf = bitcast[Ptr[U16]](s.buffer)
+  chars = (s.length / 2).to_usize
+  n = st.min_usize(chars, cap - 1)
+  i: Usize = 0
+  while i < n
+    dst[i] = buf[i]
+    i += 1
+  end
+  dst[n] = 0
+  n
+end
+
+@[nogc]
+def eql_u16_ignore_case(a: Ptr[U16], a_len: Usize, b: Ptr[U16], b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    ca = a[i]
+    cb = b[i]
+    if ca >= 65 and ca <= 90
+      ca += 32
+    end
+    if cb >= 65 and cb <= 90
+      cb += 32
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def io_create_device(
+  driver_object: Ptr[DriverObject]?,
+  device_extension_size: U32,
+  device_name: Ptr[KernelUnicodeString]?,
+  device_type: U32,
+  device_characteristics: U32,
+  _exclusive: U8,
+  device_object: Ptr[Ptr[DeviceObject]?]
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+
+  tmp_name = StaticArray[U16, 128].zero()
+  tmp_len = copy_unicode_to_fixed(device_name, &tmp_name[0], max_name_chars)
+  if tmp_len > 0
+    i: Usize = 0
+    while i < max_devices
+      if g_devices[i].in_use and eql_u16_ignore_case(&g_devices[i].name_buf[0], g_devices[i].name_len, &tmp_name[0], tmp_len)
+        ke_release_spin_lock(&g_io_lock, old_irql)
+        return status_object_name_collision
+      end
+      i += 1
+    end
+  end
+
+  i: Usize = 0
+  while i < max_devices
+    if !g_devices[i].in_use
+      ext: Ptr[Void]? = nil
+      if device_extension_size > 0
+        ext = ex_allocate_pool_with_tag(0, device_extension_size.to_usize, 0x76654456)
+        if ext == nil
+          ke_release_spin_lock(&g_io_lock, old_irql)
+          return status_insufficient_resources
+        end
+      end
+      g_devices[i].in_use = true
+      g_devices[i].name_buf = tmp_name
+      g_devices[i].name_len = tmp_len
+      d = DeviceObject.zero()
+      d.obj_type = 3
+      d.size = sizeof[DeviceObject]().to_u16
+      d.reference_count = 1
+      d.driver_object = driver_object
+      if driver_object != nil
+        d.next_device = bitcast[Ptr[DriverObject]](driver_object).device_object
+      end
+      d.flags = 0x00000080
+      d.characteristics = device_characteristics
+      d.device_extension = ext
+      d.device_type = device_type
+      d.stack_size = 1
+      g_devices[i].device = d
+      if driver_object != nil
+        bitcast[Ptr[DriverObject]](driver_object).device_object = bitcast[Ptr[DeviceObject]?](&g_devices[i].device)
+      end
+      device_object.* = bitcast[Ptr[DeviceObject]?](&g_devices[i].device)
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  status_insufficient_resources
+end
+
+@[nogc]
+def io_delete_device(device_object: Ptr[DeviceObject]?) -> Void
+  if device_object == nil
+    return
+  end
+  dev_addr = bitcast[Usize](device_object)
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+  i: Usize = 0
+  while i < max_devices
+    if g_devices[i].in_use and bitcast[Usize](&g_devices[i].device) == dev_addr
+      if g_devices[i].device.device_extension != nil
+        ex_free_pool_with_tag(g_devices[i].device.device_extension, 0x76654456)
+      end
+      g_devices[i].in_use = false
+      g_devices[i].name_len = 0
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+end
+
+@[nogc]
+def io_create_symbolic_link(
+  symbolic_link_name: Ptr[KernelUnicodeString],
+  device_name: Ptr[KernelUnicodeString]
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+
+  link_tmp = StaticArray[U16, 128].zero()
+  link_len = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](symbolic_link_name), &link_tmp[0], max_name_chars)
+  tgt_tmp = StaticArray[U16, 128].zero()
+  tgt_len = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](device_name), &tgt_tmp[0], max_name_chars)
+  if link_len == 0 or tgt_len == 0
+    ke_release_spin_lock(&g_io_lock, old_irql)
+    return status_object_name_invalid
+  end
+
+  i: Usize = 0
+  while i < max_symlinks
+    if g_symlinks[i].in_use and eql_u16_ignore_case(&g_symlinks[i].link_buf[0], g_symlinks[i].link_len, &link_tmp[0], link_len)
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return status_object_name_collision
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < max_symlinks
+    if !g_symlinks[i].in_use
+      g_symlinks[i].in_use = true
+      g_symlinks[i].link_buf = link_tmp
+      g_symlinks[i].link_len = link_len
+      g_symlinks[i].target_buf = tgt_tmp
+      g_symlinks[i].target_len = tgt_len
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  status_insufficient_resources
+end
+
+@[nogc]
+def io_delete_symbolic_link(symbolic_link_name: Ptr[KernelUnicodeString]) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+  link_tmp = StaticArray[U16, 128].zero()
+  link_len = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](symbolic_link_name), &link_tmp[0], max_name_chars)
+  i: Usize = 0
+  while i < max_symlinks
+    if g_symlinks[i].in_use and eql_u16_ignore_case(&g_symlinks[i].link_buf[0], g_symlinks[i].link_len, &link_tmp[0], link_len)
+      g_symlinks[i].in_use = false
+      g_symlinks[i].link_len = 0
+      g_symlinks[i].target_len = 0
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  status_object_name_not_found
+end
+
+@[nogc]
+def io_get_device_object_pointer(
+  object_name: Ptr[KernelUnicodeString],
+  _desired_access: U32,
+  file_object: Ptr[Ptr[Void]?]?,
+  device_object: Ptr[Ptr[DeviceObject]?]
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+
+  query = StaticArray[U16, 128].zero()
+  query_len = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](object_name), &query[0], max_name_chars)
+  if query_len == 0
+    ke_release_spin_lock(&g_io_lock, old_irql)
+    return status_object_name_invalid
+  end
+
+  i: Usize = 0
+  while i < max_symlinks
+    if g_symlinks[i].in_use and eql_u16_ignore_case(&g_symlinks[i].link_buf[0], g_symlinks[i].link_len, &query[0], query_len)
+      query = g_symlinks[i].target_buf
+      query_len = g_symlinks[i].target_len
+      break
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < max_devices
+    if g_devices[i].in_use and eql_u16_ignore_case(&g_devices[i].name_buf[0], g_devices[i].name_len, &query[0], query_len)
+      g_devices[i].device.reference_count += 1
+      dev_ptr = bitcast[Ptr[DeviceObject]?](&g_devices[i].device)
+      device_object.* = dev_ptr
+      if file_object != nil
+        bitcast[Ptr[Ptr[Void]?]](file_object).* = bitcast[Ptr[Void]?](dev_ptr)
+      end
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  status_object_name_not_found
+end
+
+@[nogc]
+def io_attach_device_to_device_stack(
+  source_device: Ptr[DeviceObject],
+  target_device: Ptr[DeviceObject]
+) -> Ptr[DeviceObject]?
+  top = target_device
+  while top.attached_device != nil
+    top = bitcast[Ptr[DeviceObject]](top.attached_device)
+  end
+  top.attached_device = bitcast[Ptr[DeviceObject]?](source_device)
+  source_device.stack_size = top.stack_size + 1
+  bitcast[Ptr[DeviceObject]?](top)
+end
+
+@[nogc]
+def io_detach_device(target_device: Ptr[DeviceObject]) -> Void
+  target_device.attached_device = nil
+end
+
+@[nogc]
+def io_initialize_irp(pkt: Ptr[Irp], packet_size: U16, stack_size: I8) -> Void
+  clamped = stack_size
+  if clamped < 1
+    clamped = 1
+  elsif clamped > irp_max_stack_locations.to_i8
+    clamped = irp_max_stack_locations.to_i8
+  end
+  pkt.* = Irp.zero()
+  pkt.obj_type = 6
+  pkt.size = packet_size
+  pkt.stack_count = clamped
+  pkt.current_location = clamped + 1
+end
+
+@[nogc]
+def io_allocate_irp(stack_size: I8, _charge_quota: U8) -> Ptr[Irp]?
+  raw = ex_allocate_pool_with_tag(0, sizeof[Irp](), 0x70724956)
+  if raw == nil
+    return nil
+  end
+  pkt = bitcast[Ptr[Irp]](raw)
+  io_initialize_irp(pkt, sizeof[Irp]().to_u16, stack_size)
+  bitcast[Ptr[Irp]?](pkt)
+end
+
+@[nogc]
+def io_free_irp(pkt: Ptr[Irp]?) -> Void
+  ex_free_pool_with_tag(bitcast[Ptr[Void]?](pkt), 0x70724956)
+end
+
+@[nogc]
+def io_get_current_irp_stack_location(pkt: Ptr[Irp]) -> Ptr[IoStackLocation]?
+  if pkt.current_location <= 0 or pkt.current_location > pkt.stack_count
+    return nil
+  end
+  idx = (pkt.current_location - 1).to_usize
+  bitcast[Ptr[IoStackLocation]?](&pkt.stack_locations[idx])
+end
+
+@[nogc]
+def io_get_next_irp_stack_location(pkt: Ptr[Irp]) -> Ptr[IoStackLocation]?
+  next_loc = pkt.current_location - 1
+  if next_loc <= 0 or next_loc > pkt.stack_count
+    return nil
+  end
+  idx = (next_loc - 1).to_usize
+  bitcast[Ptr[IoStackLocation]?](&pkt.stack_locations[idx])
+end
+
+@[nogc]
+def io_call_driver(device_object: Ptr[DeviceObject]?, pkt_opt: Ptr[Irp]?) -> I32
+  if device_object == nil or pkt_opt == nil
+    return status_invalid_parameter
+  end
+  dev = bitcast[Ptr[DeviceObject]](device_object)
+  pkt = bitcast[Ptr[Irp]](pkt_opt)
+
+  pkt.current_location -= 1
+  loc_opt = io_get_current_irp_stack_location(pkt)
+  if loc_opt == nil
+    return status_invalid_parameter
+  end
+  loc = bitcast[Ptr[IoStackLocation]](loc_opt)
+  pkt.current_stack_location = loc_opt
+  loc.device_object = device_object
+
+  if dev.driver_object == nil
+    return status_invalid_device_request
+  end
+  drv = bitcast[Ptr[DriverObject]](dev.driver_object)
+  mj = loc.major_function.to_usize
+  if mj > irp_mj_maximum_function
+    return status_invalid_device_request
+  end
+  handler_opt = drv.major_function[mj]
+  if handler_opt != nil
+    cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[DeviceObject], Ptr[Irp]) -> I32](handler_opt)
+    return cb(dev, pkt)
+  end
+  status_invalid_device_request
+end
+
+@[nogc]
+def io_complete_request(pkt_opt: Ptr[Irp]?, _priority_boost: I8) -> Void
+  if pkt_opt == nil
+    return
+  end
+  pkt = bitcast[Ptr[Irp]](pkt_opt)
+  while pkt.current_location <= pkt.stack_count
+    loc_opt = io_get_current_irp_stack_location(pkt)
+    if loc_opt != nil
+      loc = bitcast[Ptr[IoStackLocation]](loc_opt)
+      if loc.completion_routine != nil
+        cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[DeviceObject]?, Ptr[Irp], Ptr[Void]?) -> I32](loc.completion_routine)
+        st_cb = cb(loc.device_object, pkt, loc.context)
+        if st_cb == status_more_processing_required
+          return
+        end
+      end
+    end
+    pkt.current_location += 1
+  end
+  if pkt.user_iosb != nil
+    bitcast[Ptr[IoStatusBlock]](pkt.user_iosb).* = pkt.io_status
+  end
+  if pkt.user_event != nil
+    _ = ke_set_event(bitcast[Ptr[KEvent]](pkt.user_event), 0, 0)
+  end
+end
+
+@[nogc]
+def append_u32_ascii(dst: Ptr[U8], cap: Usize, val: U32) -> Usize
+  if cap == 0
+    return 0
+  end
+  tmp = StaticArray[U8, 16].zero()
+  digits: Usize = 0
+  v = val
+  if v == 0
+    tmp[0] = 48
+    digits = 1
+  else
+    while v > 0 and digits < 16
+      tmp[digits] = (48 + (v % 10)).to_u8
+      v = v / 10
+      digits += 1
+    end
+  end
+  n = st.min_usize(digits, cap)
+  i: Usize = 0
+  while i < n
+    dst[i] = tmp[digits - 1 - i]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def io_register_device_interface(
+  pdo: Ptr[DeviceObject]?,
+  guid: Ptr[abi.Guid],
+  _ref_string: Ptr[KernelUnicodeString]?,
+  symbolic_link_name: Ptr[KernelUnicodeString]
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+
+  i: Usize = 0
+  while i < max_interfaces
+    if !g_interfaces[i].in_use
+      g_interfaces[i].in_use = true
+      g_interfaces[i].enabled = false
+      g_interfaces[i].guid = guid.*
+      g_interfaces[i].pdo = pdo
+
+      seq = (&g_interface_seq).atomic_add(1.to_u32, abi.ord_monotonic)
+      ascii_buf = StaticArray[U8, 64].zero()
+      pfx = "\\??\\VodkaIf#"
+      st.mem_copy(&ascii_buf[0], pfx.cstr, pfx.len)
+      dlen = append_u32_ascii(&ascii_buf[pfx.len], 64 - pfx.len, seq)
+      total_a = pfx.len + dlen
+      g_interfaces[i].name_len = utf16.ascii_to_utf16_buf(&ascii_buf[0], total_a, &g_interfaces[i].name_buf[0], max_name_chars)
+
+      byte_len = (g_interfaces[i].name_len + 1) * 2
+      out_raw = ex_allocate_pool_with_tag(1, byte_len, 0x66496F49)
+      if out_raw == nil
+        ke_release_spin_lock(&g_io_lock, old_irql)
+        return status_insufficient_resources
+      end
+      out_w = bitcast[Ptr[U16]](out_raw)
+      k: Usize = 0
+      while k <= g_interfaces[i].name_len
+        out_w[k] = g_interfaces[i].name_buf[k]
+        k += 1
+      end
+      symbolic_link_name.length = (g_interfaces[i].name_len * 2).to_u16
+      symbolic_link_name.maximum_length = byte_len.to_u16
+      symbolic_link_name.buffer = bitcast[Ptr[U16]?](out_w)
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  status_insufficient_resources
+end
+
+@[nogc]
+def io_set_device_interface_state(symbolic_link_name: Ptr[KernelUnicodeString], enable: U8) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+  name_tmp = StaticArray[U16, 128].zero()
+  name_len = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](symbolic_link_name), &name_tmp[0], max_name_chars)
+  i: Usize = 0
+  while i < max_interfaces
+    if g_interfaces[i].in_use and eql_u16_ignore_case(&g_interfaces[i].name_buf[0], g_interfaces[i].name_len, &name_tmp[0], name_len)
+      g_interfaces[i].enabled = (enable != 0)
+      ke_release_spin_lock(&g_io_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  status_object_name_not_found
+end
+
+@[nogc]
+def io_get_device_interfaces(
+  guid: Ptr[abi.Guid],
+  pdo: Ptr[DeviceObject]?,
+  _flags: U32,
+  symlink_list: Ptr[Ptr[U16]?]
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_io_lock, &old_irql)
+
+  pdo_addr = bitcast[Usize](pdo)
+  total_chars: Usize = 1
+  i: Usize = 0
+  while i < max_interfaces
+    if g_interfaces[i].in_use and abi.guid_eql(&g_interfaces[i].guid, guid)
+      if pdo == nil or bitcast[Usize](g_interfaces[i].pdo) == pdo_addr
+        total_chars += g_interfaces[i].name_len + 1
+      end
+    end
+    i += 1
+  end
+
+  raw = ex_allocate_pool_with_tag(1, total_chars * 2, 0x66496F49)
+  if raw == nil
+    ke_release_spin_lock(&g_io_lock, old_irql)
+    return status_insufficient_resources
+  end
+  out = bitcast[Ptr[U16]](raw)
+  cursor: Usize = 0
+  i = 0
+  while i < max_interfaces
+    if g_interfaces[i].in_use and abi.guid_eql(&g_interfaces[i].guid, guid)
+      if pdo == nil or bitcast[Usize](g_interfaces[i].pdo) == pdo_addr
+        k: Usize = 0
+        while k < g_interfaces[i].name_len
+          out[cursor] = g_interfaces[i].name_buf[k]
+          cursor += 1
+          k += 1
+        end
+        out[cursor] = 0
+        cursor += 1
+      end
+    end
+    i += 1
+  end
+  out[cursor] = 0
+  symlink_list.* = bitcast[Ptr[U16]?](out)
+  ke_release_spin_lock(&g_io_lock, old_irql)
+  abi.status_success
+end
+
+@[nogc]
+def io_allocate_mdl(
+  virtual_address: Ptr[Void]?,
+  length: U32,
+  secondary_buffer: U8,
+  _charge_quota: U8,
+  pkt_opt: Ptr[Irp]?
+) -> Ptr[KernelMdl]?
+  raw = ex_allocate_pool_with_tag(0, sizeof[KernelMdl](), 0x6C644D56)
+  if raw == nil
+    return nil
+  end
+  mdl = bitcast[Ptr[KernelMdl]](raw)
+  va_int = bitcast[Usize](virtual_address)
+  page_base = va_int & (0xFFF.to_usize ^ nt.max_usize())
+  page_off = (va_int & 0xFFF).to_u32
+  mdl.* = KernelMdl.zero()
+  mdl.size = sizeof[KernelMdl]().to_i16
+  mdl.mapped_system_va = virtual_address
+  mdl.start_va = bitcast[Ptr[Void]?](page_base)
+  mdl.byte_count = length
+  mdl.byte_offset = page_off
+
+  if pkt_opt != nil
+    pkt = bitcast[Ptr[Irp]](pkt_opt)
+    if secondary_buffer != 0 and pkt.mdl_address != nil
+      tail = bitcast[Ptr[KernelMdl]](pkt.mdl_address)
+      while tail.next_mdl != nil
+        tail = bitcast[Ptr[KernelMdl]](tail.next_mdl)
+      end
+      tail.next_mdl = bitcast[Ptr[KernelMdl]?](mdl)
+    else
+      pkt.mdl_address = bitcast[Ptr[KernelMdl]?](mdl)
+    end
+  end
+  bitcast[Ptr[KernelMdl]?](mdl)
+end
+
+@[nogc]
+def io_free_mdl(mdl: Ptr[KernelMdl]?) -> Void
+  ex_free_pool_with_tag(bitcast[Ptr[Void]?](mdl), 0x6C644D56)
+end
+
+# ---------------------------------------------------------------------------
+# In-Memory Kernel Registry & File Handle Manager (Zw*)
+# ---------------------------------------------------------------------------
+
+const max_reg_keys: Usize = 32
+const max_reg_values: Usize = 64
+const max_reg_data: Usize = 128
+const max_zw_files: Usize = 32
+const max_zw_file_data: Usize = 512
+
+struct RegKeyEntry
+  in_use: Bool
+  handle: Usize
+  name_buf: StaticArray[U16, 128]
+  name_len: Usize
+end
+
+struct RegValueEntry
+  in_use: Bool
+  key_index: Usize
+  name_buf: StaticArray[U16, 64]
+  name_len: Usize
+  value_type: U32
+  data: StaticArray[U8, 128]
+  data_len: Usize
+end
+
+struct ZwFileEntry
+  in_use: Bool
+  handle: Usize
+  name_buf: StaticArray[U16, 128]
+  name_len: Usize
+  data: StaticArray[U8, 512]
+  data_len: Usize
+  read_pos: Usize
+end
+
+g_zw_lock: Usize = 0
+g_reg_keys: StaticArray[RegKeyEntry, 32] = StaticArray[RegKeyEntry, 32].zero()
+g_reg_values: StaticArray[RegValueEntry, 64] = StaticArray[RegValueEntry, 64].zero()
+g_zw_files: StaticArray[ZwFileEntry, 32] = StaticArray[ZwFileEntry, 32].zero()
+g_next_zw_handle: Usize = 0x80000100
+
+@[nogc]
+def zw_create_or_open_key(
+  key_handle: Ptr[Usize],
+  name: Ptr[KernelUnicodeString]?,
+  create: Bool
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+
+  key_name = StaticArray[U16, 128].zero()
+  key_len = copy_unicode_to_fixed(name, &key_name[0], max_name_chars)
+  if key_len == 0
+    ke_release_spin_lock(&g_zw_lock, old_irql)
+    return status_object_name_invalid
+  end
+
+  i: Usize = 0
+  while i < max_reg_keys
+    if g_reg_keys[i].in_use and eql_u16_ignore_case(&g_reg_keys[i].name_buf[0], g_reg_keys[i].name_len, &key_name[0], key_len)
+      key_handle.* = g_reg_keys[i].handle
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  if !create
+    ke_release_spin_lock(&g_zw_lock, old_irql)
+    return status_object_name_not_found
+  end
+
+  i = 0
+  while i < max_reg_keys
+    if !g_reg_keys[i].in_use
+      g_reg_keys[i].in_use = true
+      g_reg_keys[i].handle = (&g_next_zw_handle).atomic_add(4.to_usize, abi.ord_monotonic)
+      g_reg_keys[i].name_buf = key_name
+      g_reg_keys[i].name_len = key_len
+      key_handle.* = g_reg_keys[i].handle
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  status_insufficient_resources
+end
+
+@[nogc]
+def zw_set_value_key(
+  key_handle: Usize,
+  value_name: Ptr[KernelUnicodeString],
+  value_type: U32,
+  data: Ptr[U8]?,
+  data_size: U32
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+
+  key_idx: Isize = -1
+  i: Usize = 0
+  while i < max_reg_keys
+    if g_reg_keys[i].in_use and g_reg_keys[i].handle == key_handle
+      key_idx = i.to_isize
+      break
+    end
+    i += 1
+  end
+  if key_idx < 0
+    ke_release_spin_lock(&g_zw_lock, old_irql)
+    return status_invalid_handle
+  end
+  ki = key_idx.to_usize
+
+  vname = StaticArray[U16, 64].zero()
+  vlen = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](value_name), &vname[0], 64)
+  copy_len = st.min_usize(data_size.to_usize, max_reg_data)
+
+  i = 0
+  while i < max_reg_values
+    if g_reg_values[i].in_use and g_reg_values[i].key_index == ki and eql_u16_ignore_case(&g_reg_values[i].name_buf[0], g_reg_values[i].name_len, &vname[0], vlen)
+      g_reg_values[i].value_type = value_type
+      g_reg_values[i].data_len = copy_len
+      if data != nil and copy_len > 0
+        st.mem_copy(&g_reg_values[i].data[0], bitcast[Ptr[U8]](data), copy_len)
+      end
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < max_reg_values
+    if !g_reg_values[i].in_use
+      g_reg_values[i].in_use = true
+      g_reg_values[i].key_index = ki
+      g_reg_values[i].name_buf = vname
+      g_reg_values[i].name_len = vlen
+      g_reg_values[i].value_type = value_type
+      g_reg_values[i].data_len = copy_len
+      if data != nil and copy_len > 0
+        st.mem_copy(&g_reg_values[i].data[0], bitcast[Ptr[U8]](data), copy_len)
+      end
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  status_insufficient_resources
+end
+
+@[nogc]
+def zw_query_value_key(
+  key_handle: Usize,
+  value_name: Ptr[KernelUnicodeString],
+  _info_class: U32,
+  buf: Ptr[U8]?,
+  buf_len: U32,
+  result_len: Ptr[U32]
+) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+
+  key_idx: Isize = -1
+  i: Usize = 0
+  while i < max_reg_keys
+    if g_reg_keys[i].in_use and g_reg_keys[i].handle == key_handle
+      key_idx = i.to_isize
+      break
+    end
+    i += 1
+  end
+  if key_idx < 0
+    ke_release_spin_lock(&g_zw_lock, old_irql)
+    return status_invalid_handle
+  end
+  ki = key_idx.to_usize
+
+  vname = StaticArray[U16, 64].zero()
+  vlen = copy_unicode_to_fixed(bitcast[Ptr[KernelUnicodeString]?](value_name), &vname[0], 64)
+
+  i = 0
+  while i < max_reg_values
+    if g_reg_values[i].in_use and g_reg_values[i].key_index == ki and eql_u16_ignore_case(&g_reg_values[i].name_buf[0], g_reg_values[i].name_len, &vname[0], vlen)
+      needed = 12 + g_reg_values[i].data_len
+      result_len.* = needed.to_u32
+      if buf == nil or buf_len.to_usize < needed
+        ke_release_spin_lock(&g_zw_lock, old_irql)
+        return status_buffer_too_small
+      end
+      out = bitcast[Ptr[U8]](buf)
+      st.write_u32_le(st.ptr_add(out, 0), 0)
+      st.write_u32_le(st.ptr_add(out, 4), g_reg_values[i].value_type)
+      st.write_u32_le(st.ptr_add(out, 8), g_reg_values[i].data_len.to_u32)
+      if g_reg_values[i].data_len > 0
+        st.mem_copy(st.ptr_add(out, 12), &g_reg_values[i].data[0], g_reg_values[i].data_len)
+      end
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  status_object_name_not_found
+end
+
+@[nogc]
+def zw_create_file(file_handle: Ptr[Usize], name: Ptr[KernelUnicodeString]?) -> I32
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+  fname = StaticArray[U16, 128].zero()
+  flen = copy_unicode_to_fixed(name, &fname[0], max_name_chars)
+  i: Usize = 0
+  while i < max_zw_files
+    if !g_zw_files[i].in_use
+      g_zw_files[i].in_use = true
+      g_zw_files[i].handle = (&g_next_zw_handle).atomic_add(4.to_usize, abi.ord_monotonic)
+      g_zw_files[i].name_buf = fname
+      g_zw_files[i].name_len = flen
+      g_zw_files[i].data_len = 0
+      g_zw_files[i].read_pos = 0
+      file_handle.* = g_zw_files[i].handle
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  status_insufficient_resources
+end
+
+@[nogc]
+def zw_write_file(
+  file_handle: Usize,
+  buf: Ptr[U8]?,
+  length: U32,
+  iosb: Ptr[IoStatusBlock]?
+) -> I32
+  if buf == nil
+    return status_invalid_parameter
+  end
+  src = bitcast[Ptr[U8]](buf)
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+  i: Usize = 0
+  while i < max_zw_files
+    if g_zw_files[i].in_use and g_zw_files[i].handle == file_handle
+      avail: Usize = 0
+      if max_zw_file_data > g_zw_files[i].data_len
+        avail = max_zw_file_data - g_zw_files[i].data_len
+      end
+      n = st.min_usize(length.to_usize, avail)
+      if n > 0
+        st.mem_copy(&g_zw_files[i].data[g_zw_files[i].data_len], src, n)
+      end
+      g_zw_files[i].data_len += n
+      if iosb != nil
+        sb = bitcast[Ptr[IoStatusBlock]](iosb)
+        sb.status = abi.status_success
+        sb.information = n
+      end
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  status_invalid_handle
+end
+
+@[nogc]
+def zw_read_file(
+  file_handle: Usize,
+  buf: Ptr[U8]?,
+  length: U32,
+  iosb: Ptr[IoStatusBlock]?
+) -> I32
+  if buf == nil
+    return status_invalid_parameter
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+  i: Usize = 0
+  while i < max_zw_files
+    if g_zw_files[i].in_use and g_zw_files[i].handle == file_handle
+      if g_zw_files[i].read_pos >= g_zw_files[i].data_len
+        if iosb != nil
+          sb = bitcast[Ptr[IoStatusBlock]](iosb)
+          sb.status = status_end_of_file
+          sb.information = 0
+        end
+        ke_release_spin_lock(&g_zw_lock, old_irql)
+        return status_end_of_file
+      end
+      rem = g_zw_files[i].data_len - g_zw_files[i].read_pos
+      n = st.min_usize(length.to_usize, rem)
+      if n > 0
+        st.mem_copy(dst, &g_zw_files[i].data[g_zw_files[i].read_pos], n)
+      end
+      g_zw_files[i].read_pos += n
+      if iosb != nil
+        sb = bitcast[Ptr[IoStatusBlock]](iosb)
+        sb.status = abi.status_success
+        sb.information = n
+      end
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  status_invalid_handle
+end
+
+@[nogc]
+def zw_close(handle: Usize) -> I32
+  if handle == 0
+    return status_invalid_handle
+  end
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_zw_lock, &old_irql)
+  i: Usize = 0
+  while i < max_zw_files
+    if g_zw_files[i].in_use and g_zw_files[i].handle == handle
+      g_zw_files[i].in_use = false
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_reg_keys
+    if g_reg_keys[i].in_use and g_reg_keys[i].handle == handle
+      g_reg_keys[i].in_use = false
+      ke_release_spin_lock(&g_zw_lock, old_irql)
+      return abi.status_success
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_zw_lock, old_irql)
+  abi.status_success
+end
+
+# ---------------------------------------------------------------------------
+# Memory Manager Helpers
+# ---------------------------------------------------------------------------
+
+const max_io_mappings: Usize = 32
+
+struct IoSpaceMapping
+  in_use: Bool
+  phys: I64
+  virt: Ptr[Void]?
+  size: Usize
+end
+
+g_mm_lock: Usize = 0
+g_io_mappings: StaticArray[IoSpaceMapping, 32] = StaticArray[IoSpaceMapping, 32].zero()
+
+@[nogc]
+def mm_allocate_contiguous_memory(number_of_bytes: Usize, _highest: LargeInteger) -> Ptr[Void]?
+  ex_allocate_pool_with_tag(0, number_of_bytes, 0x67746E43)
+end
+
+@[nogc]
+def mm_free_contiguous_memory(base_address: Ptr[Void]?) -> Void
+  ex_free_pool_with_tag(base_address, 0x67746E43)
+end
+
+@[nogc]
+def mm_get_physical_address(base_address: Ptr[Void]?) -> LargeInteger
+  if base_address == nil
+    return LargeInteger.new(0)
+  end
+  va = bitcast[Usize](base_address).to_u64
+  LargeInteger.new(bitcast[I64](va & 0x0000FFFFFFFFFFFF.to_u64))
+end
+
+@[nogc]
+def mm_map_io_space(physical_address: LargeInteger, number_of_bytes: Usize, _cache_type: U32) -> Ptr[Void]?
+  if number_of_bytes == 0
+    return nil
+  end
+  buf = ex_allocate_pool_with_tag(0, number_of_bytes, 0x70536F49)
+  if buf == nil
+    return nil
+  end
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_mm_lock, &old_irql)
+  i: Usize = 0
+  while i < max_io_mappings
+    if !g_io_mappings[i].in_use
+      g_io_mappings[i].in_use = true
+      g_io_mappings[i].phys = physical_address.quad_part
+      g_io_mappings[i].virt = buf
+      g_io_mappings[i].size = number_of_bytes
+      ke_release_spin_lock(&g_mm_lock, old_irql)
+      return buf
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_mm_lock, old_irql)
+  ex_free_pool_with_tag(buf, 0x70536F49)
+  nil
+end
+
+@[nogc]
+def mm_unmap_io_space(base_address: Ptr[Void]?, _number_of_bytes: Usize) -> Void
+  if base_address == nil
+    return
+  end
+  addr = bitcast[Usize](base_address)
+  old_irql: U8 = passive_level
+  ke_acquire_spin_lock(&g_mm_lock, &old_irql)
+  i: Usize = 0
+  while i < max_io_mappings
+    if g_io_mappings[i].in_use and bitcast[Usize](g_io_mappings[i].virt) == addr
+      g_io_mappings[i].in_use = false
+      g_io_mappings[i].virt = nil
+      ke_release_spin_lock(&g_mm_lock, old_irql)
+      ex_free_pool_with_tag(base_address, 0x70536F49)
+      return
+    end
+    i += 1
+  end
+  ke_release_spin_lock(&g_mm_lock, old_irql)
+end
+
+@[nogc]
+def mm_is_address_valid(virtual_address: Ptr[Void]?) -> U8
+  if virtual_address == nil
+    return 0
+  end
+  if bitcast[Usize](virtual_address) >= 0x10000
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def probe_for_read(address: Ptr[Void]?, length: Usize, alignment: U32) -> Bool
+  if length == 0
+    return true
+  end
+  if address == nil
+    return false
+  end
+  addr = bitcast[Usize](address)
+  if addr < 0x10000
+    return false
+  end
+  if alignment > 1 and (addr & (alignment.to_usize - 1)) != 0
+    return false
+  end
+  true
+end
+
+@[nogc]
+def probe_for_write(address: Ptr[Void]?, length: Usize, alignment: U32) -> Bool
+  probe_for_read(address, length, alignment)
+end

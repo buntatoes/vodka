@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "wow64/wow64_types" as wt
+import "wow64/wow64" as w64
+
+def test_wow64_thunk_and_heap() -> Void
+  w64.wow64_ldrp_initialize(nil)
+  w64.reset_thread_temp_arena()
+
+  oa32 = w64.ObjectAttributes32.new(
+    sizeof[w64.ObjectAttributes32]().to_u32,
+    0x00000124,
+    0x00402000,
+    0x40,
+    0x00403000,
+    0
+  )
+  oa64_opt = w64.wow64_shallow_thunk_oa_32to64(&oa32)
+  t.assert(oa64_opt != nil, "oa64 allocated")
+  oa64 = bitcast[Ptr[w64.ObjectAttributes64]](oa64_opt)
+  t.assert_eq(oa64.length, sizeof[w64.ObjectAttributes64]().to_u32, "oa64 len")
+  t.assert_eq(oa64.root_directory, 0x00000124.to_u64, "oa64 root")
+  t.assert_eq(oa64.object_name, 0x00402000.to_u64, "oa64 name")
+  t.assert_eq(oa64.attributes, 0x40.to_u32, "oa64 attr")
+
+  us32 = w64.UnicodeString32.new(12, 14, 0x00408000)
+  us64_opt = w64.thunk_unicode_string_32_to_64(&us32)
+  t.assert(us64_opt != nil, "us64")
+  us64 = bitcast[Ptr[w64.UnicodeString64]](us64_opt)
+  t.assert_eq(us64.length, 12.to_u16, "us64 len")
+  t.assert_eq(us64.buffer, 0x00408000.to_u64, "us64 buf")
+
+  pad2: StaticArray[U8, 2] = [0, 0]
+  qos_in = w64.SecurityQualityOfService.new(sizeof[w64.SecurityQualityOfService]().to_u32, 2, 1, 1, pad2)
+  qos_out_opt = w64.wow64_shallow_thunk_qos_32to64(&qos_in)
+  t.assert(qos_out_opt != nil, "qos out")
+  qos_out = bitcast[Ptr[w64.SecurityQualityOfService]](qos_out_opt)
+  t.assert_eq(qos_out.impersonation_level, 2.to_u32, "impersonation")
+  t.assert_eq(qos_out.effective_only, 1.to_u8, "effective")
+
+  s32_in: U32 = 0x12345678
+  s64_opt = w64.wow64_shallow_thunk_size_t_32to64(&s32_in)
+  t.assert(s64_opt != nil, "size32->64")
+  t.assert_eq(bitcast[Ptr[U64]](s64_opt).*, 0x12345678.to_u64, "size val")
+
+  big64: U64 = 0x0000000200000001.to_u64
+  sat32_opt = w64.wow64_shallow_thunk_size_t_64to32(&big64)
+  t.assert(sat32_opt != nil, "size64->32")
+  t.assert_eq(bitcast[Ptr[U32]](sat32_opt).*, 0xFFFFFFFF.to_u32, "sat32")
+
+  h1 = w64.wow64_allocate_heap(128)
+  t.assert(h1 != nil, "heap1")
+  w64.wow64_free_heap(h1)
+  h2 = w64.wow64_allocate_heap(64)
+  t.assert_eq(bitcast[Usize](h1), bitcast[Usize](h2), "heap reuse")
+  w64.wow64_free_heap(h2)
+
+  th1 = w64.wow64_alloc_thread_heap(96)
+  t.assert(th1 != nil, "theap1")
+  w64.wow64_free_thread_heap(th1)
+
+  old_fs: Ptr[U8]? = nil
+  t.assert_eq(w64.wow64_disable_wow64_fs_redirection(&old_fs), 1.to_u8, "disable fs")
+  t.assert(w64.get_w64_state().fs_redirection_disabled, "fs disabled")
+  t.assert_eq(w64.wow64_revert_wow64_fs_redirection(old_fs), 1.to_u8, "revert fs")
+  t.assert(!w64.get_w64_state().fs_redirection_disabled, "fs enabled")
+end
+
+def test_wow64_context_syscall_atl() -> Void
+  w64.wow64_ldrp_initialize(nil)
+
+  set_ctx = wt.Wow64Context.zero()
+  wt.init_default_wow64_context(&set_ctx)
+  set_ctx.context_flags = wt.wow64_context_control | wt.wow64_context_integer
+  set_ctx.eax = 0xCAFEBABE.to_u32
+  set_ctx.ecx = 0x1337
+  set_ctx.eip = 0x00401000
+  set_ctx.esp = 0x0019FF00
+  t.assert_eq(w64.wow64_set_thread_context(1, &set_ctx), abi.status_success, "set ctx")
+
+  get_ctx = wt.Wow64Context.zero()
+  get_ctx.context_flags = wt.wow64_context_control | wt.wow64_context_integer
+  t.assert_eq(w64.wow64_get_thread_context(1, &get_ctx), abi.status_success, "get ctx")
+  t.assert_eq(get_ctx.eax, 0xCAFEBABE.to_u32, "eax")
+  t.assert_eq(get_ctx.eip, 0x00401000.to_u32, "eip")
+
+  atl_code: StaticArray[U8, 10] = [0xB9, 0x40, 0x30, 0x20, 0x10, 0xE9, 0x20, 0x00, 0x00, 0x00]
+  t.assert_eq(w64.wow64_emulate_atl_thunk(&atl_code[0], &get_ctx), 1.to_u8, "atl thunk")
+  t.assert_eq(get_ctx.ecx, 0x10203040.to_u32, "atl ecx")
+  t.assert_eq(get_ctx.eip, 0x0040102A.to_u32, "atl eip")
+
+  args: StaticArray[U32, 2] = [0x40, 0x1000]
+  t.assert_eq(w64.wow64_system_service_ex(0x0000, &args[0]), abi.status_success, "svc 0")
+  t.assert_eq(w64.wow64_system_service_ex(0x0002, &args[0]), abi.status_success, "svc 2")
+  t.assert_eq(w64.wow64_system_service_ex(0x0FFF, &args[0]), w64.status_invalid_system_service, "svc oob")
+
+  tbi = w64.ThreadBasicInformation.zero()
+  t.assert_eq(w64.wow64_query_basic_information_thread(7, &tbi), abi.status_success, "tbi")
+  t.assert_eq(tbi.client_id.unique_thread, 7.to_usize, "tid")
+
+  prev_susp: U32 = 99
+  t.assert_eq(w64.wow64_suspend_local_thread(7, &prev_susp), abi.status_success, "suspend")
+  t.assert_eq(prev_susp, 0.to_u32, "prev susp")
+
+  t.assert_eq(w64.wow64_check_if_nx_enabled(), 1.to_u8, "nx")
+  t.assert_eq(w64.wow64_is_stack_extents_check_enforced(), 1.to_u8, "stack ext")
+  t.assert_eq(w64.wow64_log_print(1, "WoW64 relay active".cstr), abi.status_success, "log print")
+  w64.wow64_notify_unsimulate_complete()
+  t.assert(w64.get_w64_state().unsimulate_completed >= 1, "unsimulate")
+end

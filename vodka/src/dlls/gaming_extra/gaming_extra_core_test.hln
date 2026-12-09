@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone H unit tests covering all gaming_extra core engines.
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "common/com_base" as cb
+import "gaming_extra/ge_common" as gec
+import "gaming_extra/ge_gpu" as geg
+import "gaming_extra/ge_nvapi" as genv
+import "gaming_extra/ge_media" as gem
+import "gaming_extra/ge_ui" as geui
+
+@[nogc]
+@[callconv("c")]
+def dummy_adl_malloc(_sz: I32) -> Ptr[Void]?
+  nil
+end
+
+@[repr(C)]
+struct TestRtwqCb
+  lp_vtbl: Ptr[IRtwqAsyncCallbackVtbl]
+  invoked: U32
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tcb_qi(self_raw: Ptr[Void], _riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = bitcast[Ptr[Void]?](self_raw)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tcb_ar(_self: Ptr[Void]) -> U32
+  1
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tcb_gp(_self: Ptr[Void], f: Ptr[U32]?, q: Ptr[U32]?) -> I32
+  if f != nil
+    bitcast[Ptr[U32]](f).* = 0
+  end
+  if q != nil
+    bitcast[Ptr[U32]](q).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def tcb_inv(self_raw: Ptr[Void], _ar: Ptr[Void]?) -> I32
+  me = bitcast[Ptr[TestRtwqCb]](self_raw)
+  me.invoked += 1
+  abi.s_ok
+end
+
+g_tcb_vtbl: IRtwqAsyncCallbackVtbl = IRtwqAsyncCallbackVtbl.new(
+  &tcb_qi, &tcb_ar, &tcb_ar, &tcb_gp, &tcb_inv
+)
+
+@[cfg(os = "linux")]
+extern "C" def t_mkdir(path: Ptr[U8], mode: U32) -> I32 = "mkdir"
+@[cfg(os = "linux")]
+extern "C" def t_open3(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+@[cfg(os = "linux")]
+extern "C" def t_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(os = "linux")]
+extern "C" def t_close(fd: I32) -> I32 = "close"
+@[cfg(os = "linux")]
+extern "C" def t_unlink(path: Ptr[U8]) -> I32 = "unlink"
+@[cfg(os = "linux")]
+extern "C" def t_rmdir(path: Ptr[U8]) -> I32 = "rmdir"
+@[cfg(os = "linux")]
+extern "C" def t_getpid() -> I32 = "getpid"
+
+def test_amd_ags_lifecycle_and_rdna3_gpu_profile() -> Void
+  ctx: Ptr[AGSContext]? = nil
+  gpu_info = AGSGPUInfo.new(geg.ags_driver_ver_cstr, geg.ags_radeon_sw_ver_cstr, 0, nil)
+  t.assert_eq_i64(geg.ags_initialize_impl(geg.ags_packed_version, nil, &ctx, &gpu_info).to_i64, geg.ags_success.to_i64, "ags init")
+  t.assert(ctx != nil, "ags ctx non-nil")
+  t.assert_eq_i64(gpu_info.numDevices.to_i64, 1, "ags 1 device")
+  t.assert(gpu_info.devices != nil, "ags devices non-nil")
+  dev = &bitcast[Ptr[AGSDeviceInfo]](gpu_info.devices)[0]
+  t.assert_eq_i64(dev.vendorId.to_i64, 0x1002, "ags vendor 0x1002")
+
+  dx12_ret = AGSDX12ReturnedParams.new(nil, 0)
+  t.assert_eq_i64(geg.ags_create_dx12_device_impl(ctx, nil, nil, &dx12_ret).to_i64, geg.ags_success.to_i64, "ags dx12")
+  t.assert(dx12_ret.pDevice != nil, "ags dx12 pDevice non-nil")
+  t.assert_eq_i64(geg.ags_deinitialize_impl(ctx).to_i64, geg.ags_success.to_i64, "ags deinit")
+end
+
+def test_ati_adl_context_adapter_info_and_active_status() -> Void
+  ctx: Ptr[Void]? = nil
+  t.assert_eq_i64(geg.adl_create_context(&dummy_adl_malloc, 1, &ctx).to_i64, geg.adl_ok.to_i64, "adl create")
+  t.assert(ctx != nil, "adl ctx non-nil")
+
+  info = StaticArray[ADLAdapterInfo, 1].zero()
+  geg.adl_fill_adapter_info(&info[0])
+  t.assert_eq_i64(info[0].iVendorID.to_i64, 0x1002, "adl vendor")
+  t.assert_eq_i64(info[0].iPresent.to_i64, 1, "adl present")
+  t.assert_eq_i64(geg.adl_destroy_context(ctx).to_i64, geg.adl_ok.to_i64, "adl destroy")
+end
+
+def test_dxcore_factory_adapter_list_and_hardware_properties() -> Void
+  fac_raw: Ptr[Void]? = nil
+  ifc = geg.iid_idxcore_adapter_factory()
+  t.assert_eq_i64(geg.dxcore_create_adapter_factory_impl(&ifc, &fac_raw).to_i64, abi.s_ok.to_i64, "dxcore factory")
+  t.assert(fac_raw != nil, "fac_raw non-nil")
+  fac = bitcast[Ptr[ComObject]](fac_raw)
+  fvtbl = bitcast[Ptr[IDXCoreAdapterFactoryVtbl]](fac.lp_vtbl)
+
+  attr = geg.dxcore_attr_d3d12_graphics()
+  il = geg.iid_idxcore_adapter_list()
+  list_raw: Ptr[Void]? = nil
+  t.assert_eq_i64(fvtbl.create_adapter_list(bitcast[Ptr[Void]](fac_raw), 1, &attr, &il, &list_raw).to_i64, abi.s_ok.to_i64, "create list")
+  list = bitcast[Ptr[ComObject]](list_raw)
+  lvtbl = bitcast[Ptr[IDXCoreAdapterListVtbl]](list.lp_vtbl)
+  t.assert_eq_u64(lvtbl.get_adapter_count(bitcast[Ptr[Void]](list_raw)).to_u64, 1, "adapter count 1")
+
+  adp_raw: Ptr[Void]? = nil
+  ia = geg.iid_idxcore_adapter()
+  t.assert_eq_i64(lvtbl.get_adapter(bitcast[Ptr[Void]](list_raw), 0, &ia, &adp_raw).to_i64, abi.s_ok.to_i64, "get adapter")
+  adp = bitcast[Ptr[ComObject]](adp_raw)
+  avtbl = bitcast[Ptr[IDXCoreAdapterVtbl]](adp.lp_vtbl)
+  t.assert(avtbl.is_valid(bitcast[Ptr[Void]](adp_raw)), "adapter valid")
+
+  hw_id = DXCoreHardwareID.new(0, 0, 0, 0)
+  t.assert_eq_i64(
+    avtbl.get_property(bitcast[Ptr[Void]](adp_raw), geg.dxcore_prop_hardware_id, sizeof[DXCoreHardwareID](), bitcast[Ptr[Void]?](&hw_id)).to_i64,
+    abi.s_ok.to_i64,
+    "get hw id"
+  )
+  t.assert_eq_u64(hw_id.vendorID.to_u64, geg.amd_vendor_id.to_u64, "dxcore vendor")
+  t.assert_eq_u64(hw_id.deviceID.to_u64, geg.amd_rdna3_device_id.to_u64, "dxcore device")
+end
+
+def test_rtworkq_startup_shared_queue_async_result_and_callback() -> Void
+  t.assert_eq_i64(gem.rtwq_startup_impl().to_i64, abi.s_ok.to_i64, "rtwq startup")
+
+  qid: U32 = 0
+  task_id: U32 = 0
+  cls_w = StaticArray[U16, 6].zero()
+  cls_w[0] = 71 # 'G'
+  cls_w[1] = 97 # 'a'
+  cls_w[2] = 109 # 'm'
+  cls_w[3] = 101 # 'e'
+  cls_w[4] = 115 # 's'
+  cls_w[5] = 0
+  t.assert_eq_i64(gem.rtwq_lock_shared_work_queue_impl(&cls_w[0], 0, &task_id, &qid).to_i64, abi.s_ok.to_i64, "lock shared")
+  t.assert(qid >= gem.rtwq_queue_base_id, "qid valid")
+  t.assert(task_id > 0, "task_id > 0")
+
+  out_cls = StaticArray[U16, 16].zero()
+  out_cch: U32 = 16
+  t.assert_eq_i64(gem.rtwq_get_work_queue_mmcss_class_impl(qid, &out_cls[0], &out_cch).to_i64, abi.s_ok.to_i64, "get mmcss")
+  t.assert_eq_u64(out_cch.to_u64, 6, "mmcss cch == 6")
+
+  cb_obj = TestRtwqCb.new(&g_tcb_vtbl, 0)
+  ar_raw: Ptr[Void]? = nil
+  t.assert_eq_i64(gem.rtwq_create_async_result_impl(nil, bitcast[Ptr[Void]?](&cb_obj), nil, &ar_raw).to_i64, abi.s_ok.to_i64, "create async res")
+  t.assert_eq_i64(gem.rtwq_put_work_item_impl(qid, 0, ar_raw).to_i64, abi.s_ok.to_i64, "put work item")
+  t.assert_eq_u64(cb_obj.invoked.to_u64, 1, "cb invoked == 1")
+  _ = gec.com_release(bitcast[Ptr[Void]](ar_raw))
+  t.assert_eq_i64(gem.rtwq_unlock_work_queue_impl(qid).to_i64, abi.s_ok.to_i64, "unlock queue")
+  _ = gem.rtwq_shutdown_impl()
+end
+
+def test_wing32_bitmap_and_magnification() -> Void
+  geui.wing_reset_all_for_test()
+  dc1 = geui.wing_create_dc_impl()
+  dc2 = geui.wing_create_dc_impl()
+  t.assert(dc1 != 0 and dc2 != 0, "wing DCs created")
+
+  hdr = BitmapInfoHeader.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  t.assert_eq_i64(geui.wing_recommend_dib_format_impl(&hdr).to_i64, abi.dll_true.to_i64, "recommend dib")
+  hdr.biWidth = 16
+  hdr.biHeight = -16
+  hdr.biBitCount = 8
+
+  bits1: Ptr[Void]? = nil
+  bits2: Ptr[Void]? = nil
+  bm1 = geui.wing_create_bitmap_impl(dc1, &hdr, &bits1)
+  bm2 = geui.wing_create_bitmap_impl(dc2, &hdr, &bits2)
+  t.assert(bm1 != 0 and bm2 != 0, "wing bitmaps created")
+  bitcast[Ptr[U8]](bits1)[0] = 0xA5
+  t.assert_eq_i64(geui.wing_bit_blt_impl(dc2, 0, 0, 16, 16, dc1, 0, 0).to_i64, abi.dll_true.to_i64, "bitblt")
+  t.assert_eq_u64(bitcast[Ptr[U8]](bits2)[0].to_u64, 0xA5, "pixel copied")
+
+  t.assert_eq_i64(geui.mag_initialize_impl().to_i64, abi.dll_true.to_i64, "mag init")
+  t_in = MagTransform.new(StaticArray[F32, 9].zero())
+  geui.init_mag_transform_identity(&t_in)
+  t_in.v[0] = 2.0.to_f32
+  t_in.v[4] = 2.0.to_f32
+  t.assert_eq_i64(geui.mag_set_window_transform_impl(0x1234, &t_in).to_i64, abi.dll_true.to_i64, "mag set xform")
+  t_out = MagTransform.new(StaticArray[F32, 9].zero())
+  t.assert_eq_i64(geui.mag_get_window_transform_impl(0x1234, &t_out).to_i64, abi.dll_true.to_i64, "mag get xform")
+  t.assert(t_out.v[0] > 1.9 and t_out.v[0] < 2.1, "mag scale == 2.0")
+  _ = geui.mag_uninitialize_impl()
+end
+
+@[cfg(os = "linux")]
+def join_tmp_path(dst: Ptr[U8], pid: U32, sub: String) -> Usize
+  pos: Usize = 0
+  pos = gec.append_bytes_buf(dst, pos, 256, "/tmp/vdk_hwmon_".cstr, 15)
+  pos = gec.append_u32_buf(dst, pos, 256, pid)
+  if sub.len > 0
+    pos = gec.append_bytes_buf(dst, pos, 256, "/".cstr, 1)
+    pos = gec.append_bytes_buf(dst, pos, 256, sub.cstr, sub.len)
+  end
+  dst[pos] = 0
+  pos
+end
+
+@[cfg(os = "linux")]
+def test_hwmon_gpu_temp_parsing_and_sysfs_fallback() -> Void
+  mc: I32 = 0
+  s1 = "64500\n"
+  t.assert(gec.parse_hwmon_temp_millideg_c(s1.cstr, s1.len, &mc), "parse 64500")
+  t.assert_eq_i64(mc.to_i64, 64500, "mc == 64500")
+
+  s2 = "  42000 \r\n"
+  t.assert(gec.parse_hwmon_temp_millideg_c(s2.cstr, s2.len, &mc), "parse 42000")
+  t.assert_eq_i64(mc.to_i64, 42000, "mc == 42000")
+
+  t.assert(!gec.parse_hwmon_temp_millideg_c("".cstr, 0, &mc), "reject empty")
+  bad1 = "not_a_number"
+  t.assert(!gec.parse_hwmon_temp_millideg_c(bad1.cstr, bad1.len, &mc), "reject non-num")
+  bad2 = "999999"
+  t.assert(!gec.parse_hwmon_temp_millideg_c(bad2.cstr, bad2.len, &mc), "reject out of range")
+
+  pid = t_getpid().to_u32
+  p_root = StaticArray[U8, 256].zero()
+  p_card = StaticArray[U8, 256].zero()
+  p_dev = StaticArray[U8, 256].zero()
+  p_hw = StaticArray[U8, 256].zero()
+  p_hw2 = StaticArray[U8, 256].zero()
+  p_file = StaticArray[U8, 256].zero()
+
+  root_len = join_tmp_path(&p_root[0], pid, "")
+  _ = join_tmp_path(&p_card[0], pid, "card0")
+  _ = join_tmp_path(&p_dev[0], pid, "card0/device")
+  _ = join_tmp_path(&p_hw[0], pid, "card0/device/hwmon")
+  _ = join_tmp_path(&p_hw2[0], pid, "card0/device/hwmon/hwmon2")
+  _ = join_tmp_path(&p_file[0], pid, "card0/device/hwmon/hwmon2/temp1_input")
+
+  _ = t_unlink(&p_file[0])
+  _ = t_rmdir(&p_hw2[0])
+  _ = t_rmdir(&p_hw[0])
+  _ = t_rmdir(&p_dev[0])
+  _ = t_rmdir(&p_card[0])
+  _ = t_rmdir(&p_root[0])
+
+  t.assert(!gec.read_hwmon_gpu_temp_from_drm_root(&p_root[0], root_len, &mc), "missing root returns false")
+
+  _ = t_mkdir(&p_root[0], 493)
+  _ = t_mkdir(&p_card[0], 493)
+  _ = t_mkdir(&p_dev[0], 493)
+  _ = t_mkdir(&p_hw[0], 493)
+  _ = t_mkdir(&p_hw2[0], 493)
+  # O_WRONLY|O_CREAT|O_TRUNC = 0x241 (577)
+  fd = t_open3(&p_file[0], 577, 420)
+  t.assert(fd >= 0, "create temp1_input")
+  payload = "67250\n"
+  _ = t_write(fd, payload.cstr, payload.len)
+  _ = t_close(fd)
+
+  t.assert(gec.read_hwmon_gpu_temp_from_drm_root(&p_root[0], root_len, &mc), "read temp1_input")
+  t.assert_eq_i64(mc.to_i64, 67250, "mc == 67250")
+  t.assert_eq_i64((mc / 1000).to_i64, 67, "deg == 67")
+
+  _ = t_unlink(&p_file[0])
+  _ = t_rmdir(&p_hw2[0])
+  _ = t_rmdir(&p_hw[0])
+  _ = t_rmdir(&p_dev[0])
+  _ = t_rmdir(&p_card[0])
+  _ = t_rmdir(&p_root[0])
+end

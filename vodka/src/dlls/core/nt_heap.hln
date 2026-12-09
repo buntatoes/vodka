@@ -1,0 +1,866 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Coalescing NT Block Heap, Process PEB, and 4 MiB Virtual Memory Manager.
+
+import "common/pe_abi" as abi
+import "core/nt_types" as ntt
+
+const heap_no_serialize: U32 = 0x00000001
+const heap_generate_exceptions: U32 = 0x00000004
+const heap_zero_memory: U32 = 0x00000008
+const heap_realloc_in_place_only: U32 = 0x00000010
+const heap_create_enable_execute: U32 = 0x00040000
+
+const block_magic_used: U32 = 0x56444B41
+const block_magic_free: U32 = 0x46524545
+const heap_magic: U32 = 0x48454150
+const max_heaps: Usize = 16
+const process_heap_bytes: Usize = 4194304
+const user_heap_bytes: Usize = 524288
+const block_hdr_size: Usize = 16
+
+@[repr(C)]
+struct BlockHeader
+  magic: U32
+  req_size: U32
+  block_size: U32
+  flags: U32
+end
+
+static_assert(sizeof[BlockHeader]() == 16, "BlockHeader must be 16 bytes")
+
+struct NtHeap
+  magic: U32
+  active: Bool
+  flags: U32
+  lock_state: U32
+  base: Ptr[U8]?
+  capacity: Usize
+end
+
+g_heap_table_lock: U32 = 0
+g_process_heap_inited: U32 = 0
+g_heaps: StaticArray[NtHeap, 16] = StaticArray[NtHeap, 16].zero()
+
+@[align(16)]
+g_process_heap_mem: StaticArray[U8, 4194304] = StaticArray[U8, 4194304].zero()
+
+@[align(16)]
+g_user_heap_mem: StaticArray[U8, 7864320] = StaticArray[U8, 7864320].zero()
+
+g_peb_inited: Bool = false
+g_peb: Peb = Peb.zero()
+
+@[nogc]
+def align_up16(n: Usize) -> Usize
+  (n + 15.to_usize) & (ntt.max_usize() ^ 15.to_usize)
+end
+
+@[nogc]
+def copy_mem(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def zero_mem(dst: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def heap_init_buffer(h: Ptr[NtHeap], buf: Ptr[U8], cap: Usize, flags: U32) -> Void
+  h.magic = heap_magic
+  h.active = true
+  h.flags = flags
+  h.lock_state = 0
+  h.base = bitcast[Ptr[U8]?](buf)
+  h.capacity = cap
+  first = bitcast[Ptr[BlockHeader]](buf)
+  first.magic = block_magic_free
+  first.req_size = 0
+  first.block_size = cap.to_u32
+  first.flags = 0
+end
+
+@[nogc]
+def ensure_process_heap() -> Ptr[NtHeap]
+  if (&g_process_heap_inited).atomic_load(abi.ord_acquire) == 0
+    abi.spin_lock(&g_heap_table_lock)
+    if (&g_process_heap_inited).atomic_load(abi.ord_monotonic) == 0
+      heap_init_buffer(&g_heaps[0], &g_process_heap_mem[0], process_heap_bytes, 0)
+      (&g_process_heap_inited).atomic_store(1.to_u32, abi.ord_release)
+    end
+    abi.spin_unlock(&g_heap_table_lock)
+  end
+  &g_heaps[0]
+end
+
+@[nogc]
+def resolve_heap(handle: Ptr[Void]?) -> Ptr[NtHeap]?
+  if handle == nil
+    return nil
+  end
+  addr = bitcast[Usize](handle)
+  base_addr = bitcast[Usize](&g_heaps[0])
+  sz = sizeof[NtHeap]()
+  end_addr = base_addr + max_heaps * sz
+  if addr < base_addr or addr >= end_addr
+    return nil
+  end
+  if ((addr - base_addr) % sz) != 0
+    return nil
+  end
+  h = bitcast[Ptr[NtHeap]](handle)
+  if !h.active or h.magic != heap_magic
+    return nil
+  end
+  bitcast[Ptr[NtHeap]?](h)
+end
+
+@[nogc]
+def get_process_heap() -> Ptr[Void]?
+  bitcast[Ptr[Void]?](ensure_process_heap())
+end
+
+@[nogc]
+def get_current_peb() -> Ptr[Peb]
+  if !g_peb_inited
+    g_peb.os_major_version = 10
+    g_peb.os_minor_version = 0
+    g_peb.os_build_number = 19045
+    g_peb.os_platform_id = 2
+    g_peb.number_of_processors = 4
+    g_peb_inited = true
+  end
+  if g_peb.process_heap == nil
+    g_peb.process_heap = get_process_heap()
+  end
+  &g_peb
+end
+
+@[nogc]
+def create_heap(
+  flags: U32,
+  a1: Ptr[Void]?,
+  a2: Usize,
+  a3: Usize,
+  a4: Ptr[Void]?,
+  a5: Ptr[Void]?
+) -> Ptr[Void]?
+  _ = a1
+  _ = a2
+  _ = a3
+  _ = a4
+  _ = a5
+  _ = ensure_process_heap()
+  abi.spin_lock(&g_heap_table_lock)
+  idx: Usize = 1
+  while idx < max_heaps
+    if !g_heaps[idx].active
+      off = (idx - 1) * user_heap_bytes
+      heap_init_buffer(&g_heaps[idx], &g_user_heap_mem[off], user_heap_bytes, flags)
+      res = bitcast[Ptr[Void]?](&g_heaps[idx])
+      abi.spin_unlock(&g_heap_table_lock)
+      return res
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_heap_table_lock)
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  nil
+end
+
+@[nogc]
+def destroy_heap(handle: Ptr[Void]?) -> Bool
+  h_opt = resolve_heap(handle)
+  if h_opt == nil
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return false
+  end
+  h = bitcast[Ptr[NtHeap]](h_opt)
+  if bitcast[Usize](h) == bitcast[Usize](&g_heaps[0])
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  abi.spin_lock(&g_heap_table_lock)
+  abi.spin_lock(&h.lock_state)
+  h.active = false
+  h.magic = 0
+  abi.spin_unlock(&h.lock_state)
+  abi.spin_unlock(&g_heap_table_lock)
+  true
+end
+
+struct FoundBlock
+  ok: Bool
+  hdr: Ptr[BlockHeader]?
+  offset: Usize
+end
+
+@[nogc]
+def find_block_in_heap(h: Ptr[NtHeap], mem: Ptr[Void]?) -> FoundBlock
+  if mem == nil or h.base == nil
+    return FoundBlock.new(false, nil, 0)
+  end
+  base = bitcast[Ptr[U8]](h.base)
+  p_addr = bitcast[Usize](mem)
+  b_addr = bitcast[Usize](base)
+  if p_addr < b_addr + block_hdr_size or p_addr >= b_addr + h.capacity
+    return FoundBlock.new(false, nil, 0)
+  end
+  hdr_off = (p_addr - b_addr) - block_hdr_size
+  if (hdr_off & 15.to_usize) != 0
+    return FoundBlock.new(false, nil, 0)
+  end
+  hdr = bitcast[Ptr[BlockHeader]](&base[hdr_off])
+  if hdr.magic != block_magic_used
+    return FoundBlock.new(false, nil, 0)
+  end
+  bsz = hdr.block_size.to_usize
+  if bsz < block_hdr_size or hdr_off + bsz > h.capacity
+    return FoundBlock.new(false, nil, 0)
+  end
+  FoundBlock.new(true, bitcast[Ptr[BlockHeader]?](hdr), hdr_off)
+end
+
+@[nogc]
+def coalesce_free_blocks(h: Ptr[NtHeap]) -> Void
+  if h.base == nil
+    return
+  end
+  base = bitcast[Ptr[U8]](h.base)
+  off: Usize = 0
+  while off < h.capacity
+    cur = bitcast[Ptr[BlockHeader]](&base[off])
+    bsz = cur.block_size.to_usize
+    if bsz < block_hdr_size or off + bsz > h.capacity
+      break
+    end
+    if cur.magic == block_magic_free
+      next_off = off + cur.block_size.to_usize
+      while next_off < h.capacity
+        nxt = bitcast[Ptr[BlockHeader]](&base[next_off])
+        nbsz = nxt.block_size.to_usize
+        if nxt.magic != block_magic_free or nbsz < block_hdr_size
+          break
+        end
+        cur.block_size += nxt.block_size
+        next_off = off + cur.block_size.to_usize
+      end
+    end
+    off += cur.block_size.to_usize
+  end
+end
+
+@[nogc]
+def alloc_locked(h: Ptr[NtHeap], flags: U32, size: Usize) -> Ptr[Void]?
+  if h.base == nil or h.capacity < block_hdr_size or size > h.capacity - block_hdr_size
+    ntt.set_last_error(ntt.error_not_enough_memory)
+    return nil
+  end
+  base = bitcast[Ptr[U8]](h.base)
+  alloc_payload: Usize = 16
+  if size != 0
+    alloc_payload = size
+  end
+  needed = align_up16(block_hdr_size + alloc_payload)
+
+  off: Usize = 0
+  while off < h.capacity
+    blk = bitcast[Ptr[BlockHeader]](&base[off])
+    bsz = blk.block_size.to_usize
+    if bsz < block_hdr_size or off + bsz > h.capacity
+      break
+    end
+    if blk.magic == block_magic_free and bsz >= needed
+      rem = bsz - needed
+      if rem >= block_hdr_size + 16
+        split = bitcast[Ptr[BlockHeader]](&base[off + needed])
+        split.magic = block_magic_free
+        split.req_size = 0
+        split.block_size = rem.to_u32
+        split.flags = 0
+        blk.block_size = needed.to_u32
+      end
+      blk.magic = block_magic_used
+      blk.req_size = size.to_u32
+      blk.flags = flags
+      payload = &base[off + block_hdr_size]
+      if (flags & heap_zero_memory) != 0 and size > 0
+        zero_mem(payload, size)
+      end
+      return bitcast[Ptr[Void]?](payload)
+    end
+    off += bsz
+  end
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  nil
+end
+
+@[nogc]
+def allocate_heap(handle: Ptr[Void]?, flags: U32, size: Usize) -> Ptr[Void]?
+  h_opt = resolve_heap(handle)
+  if h_opt == nil
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return nil
+  end
+  h = bitcast[Ptr[NtHeap]](h_opt)
+  no_ser = ((flags | h.flags) & heap_no_serialize) != 0
+  if !no_ser
+    abi.spin_lock(&h.lock_state)
+  end
+  res = alloc_locked(h, flags, size)
+  if !no_ser
+    abi.spin_unlock(&h.lock_state)
+  end
+  res
+end
+
+@[nogc]
+def free_heap_locked(h: Ptr[NtHeap], mem: Ptr[Void]?) -> Bool
+  found = find_block_in_heap(h, mem)
+  if !found.ok or found.hdr == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  hdr = bitcast[Ptr[BlockHeader]](found.hdr)
+  hdr.magic = block_magic_free
+  hdr.req_size = 0
+  hdr.flags = 0
+  coalesce_free_blocks(h)
+  true
+end
+
+@[nogc]
+def free_heap(handle: Ptr[Void]?, flags: U32, mem: Ptr[Void]?) -> Bool
+  h_opt = resolve_heap(handle)
+  if h_opt == nil
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return false
+  end
+  if mem == nil
+    return true
+  end
+  h = bitcast[Ptr[NtHeap]](h_opt)
+  no_ser = ((flags | h.flags) & heap_no_serialize) != 0
+  if !no_ser
+    abi.spin_lock(&h.lock_state)
+  end
+  ok = free_heap_locked(h, mem)
+  if !no_ser
+    abi.spin_unlock(&h.lock_state)
+  end
+  ok
+end
+
+@[nogc]
+def reallocate_heap_locked(h: Ptr[NtHeap], flags: U32, mem: Ptr[Void]?, new_size: Usize) -> Ptr[Void]?
+  found = find_block_in_heap(h, mem)
+  if !found.ok or found.hdr == nil or h.base == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return nil
+  end
+  base = bitcast[Ptr[U8]](h.base)
+  hdr = bitcast[Ptr[BlockHeader]](found.hdr)
+  old_req = hdr.req_size.to_usize
+  alloc_payload: Usize = 16
+  if new_size != 0
+    alloc_payload = new_size
+  end
+  needed = align_up16(block_hdr_size + alloc_payload)
+
+  # Case 1: Fits inside current block
+  if needed <= hdr.block_size.to_usize
+    rem = hdr.block_size.to_usize - needed
+    if rem >= block_hdr_size + 16
+      split = bitcast[Ptr[BlockHeader]](&base[found.offset + needed])
+      split.magic = block_magic_free
+      split.req_size = 0
+      split.block_size = rem.to_u32
+      split.flags = 0
+      hdr.block_size = needed.to_u32
+      coalesce_free_blocks(h)
+    end
+    payload = &base[found.offset + block_hdr_size]
+    if (flags & heap_zero_memory) != 0 and new_size > old_req
+      zero_mem(&payload[old_req], new_size - old_req)
+    end
+    hdr.req_size = new_size.to_u32
+    return mem
+  end
+
+  # Case 2: Grow in place into adjacent free blocks
+  total_size = hdr.block_size.to_usize
+  scan_off = found.offset + total_size
+  while scan_off < h.capacity and total_size < needed
+    nxt = bitcast[Ptr[BlockHeader]](&base[scan_off])
+    nbsz = nxt.block_size.to_usize
+    if nxt.magic != block_magic_free or nbsz < block_hdr_size
+      break
+    end
+    total_size += nbsz
+    scan_off = found.offset + total_size
+  end
+  if total_size >= needed
+    hdr.block_size = total_size.to_u32
+    rem = total_size - needed
+    if rem >= block_hdr_size + 16
+      split = bitcast[Ptr[BlockHeader]](&base[found.offset + needed])
+      split.magic = block_magic_free
+      split.req_size = 0
+      split.block_size = rem.to_u32
+      split.flags = 0
+      hdr.block_size = needed.to_u32
+    end
+    payload = &base[found.offset + block_hdr_size]
+    if (flags & heap_zero_memory) != 0 and new_size > old_req
+      zero_mem(&payload[old_req], new_size - old_req)
+    end
+    hdr.req_size = new_size.to_u32
+    return mem
+  end
+
+  # Case 3: In-place only requested -> fail
+  if (flags & heap_realloc_in_place_only) != 0
+    ntt.set_last_error(ntt.error_not_enough_memory)
+    return nil
+  end
+
+  # Case 4: Relocate
+  alloc_flags = flags & (0xFFFFFFFF.to_u32 ^ heap_zero_memory)
+  new_ptr = alloc_locked(h, alloc_flags, new_size)
+  if new_ptr == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](new_ptr)
+  src = bitcast[Ptr[U8]](mem)
+  copy_len = old_req
+  if new_size < copy_len
+    copy_len = new_size
+  end
+  if copy_len > 0
+    copy_mem(dst, src, copy_len)
+  end
+  if (flags & heap_zero_memory) != 0 and new_size > copy_len
+    zero_mem(&dst[copy_len], new_size - copy_len)
+  end
+  hdr.magic = block_magic_free
+  hdr.req_size = 0
+  hdr.flags = 0
+  coalesce_free_blocks(h)
+  new_ptr
+end
+
+@[nogc]
+def reallocate_heap(handle: Ptr[Void]?, flags: U32, mem: Ptr[Void]?, new_size: Usize) -> Ptr[Void]?
+  h_opt = resolve_heap(handle)
+  if h_opt == nil
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return nil
+  end
+  if mem == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return nil
+  end
+  h = bitcast[Ptr[NtHeap]](h_opt)
+  no_ser = ((flags | h.flags) & heap_no_serialize) != 0
+  if !no_ser
+    abi.spin_lock(&h.lock_state)
+  end
+  res = reallocate_heap_locked(h, flags, mem, new_size)
+  if !no_ser
+    abi.spin_unlock(&h.lock_state)
+  end
+  res
+end
+
+@[nogc]
+def size_heap(handle: Ptr[Void]?, flags: U32, mem: Ptr[Void]?) -> Usize
+  h_opt = resolve_heap(handle)
+  if h_opt == nil
+    ntt.set_last_error(ntt.error_invalid_handle)
+    return ntt.max_usize()
+  end
+  h = bitcast[Ptr[NtHeap]](h_opt)
+  no_ser = ((flags | h.flags) & heap_no_serialize) != 0
+  if !no_ser
+    abi.spin_lock(&h.lock_state)
+  end
+  found = find_block_in_heap(h, mem)
+  res = ntt.max_usize()
+  if !found.ok or found.hdr == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+  else
+    res = bitcast[Ptr[BlockHeader]](found.hdr).req_size.to_usize
+  end
+  if !no_ser
+    abi.spin_unlock(&h.lock_state)
+  end
+  res
+end
+
+@[nogc]
+def validate_heap_locked(h: Ptr[NtHeap], mem: Ptr[Void]?) -> Bool
+  if h.base == nil
+    return false
+  end
+  base = bitcast[Ptr[U8]](h.base)
+  off: Usize = 0
+  found_target = (mem == nil)
+  while off < h.capacity
+    blk = bitcast[Ptr[BlockHeader]](&base[off])
+    if blk.magic != block_magic_used and blk.magic != block_magic_free
+      return false
+    end
+    bsz = blk.block_size.to_usize
+    if bsz < block_hdr_size or (bsz & 15.to_usize) != 0
+      return false
+    end
+    if off + bsz > h.capacity
+      return false
+    end
+    if mem != nil and blk.magic == block_magic_used
+      payload_addr = bitcast[Usize](&base[off + block_hdr_size])
+      if bitcast[Usize](mem) == payload_addr
+        found_target = true
+      end
+    end
+    off += bsz
+  end
+  off == h.capacity and found_target
+end
+
+@[nogc]
+def validate_heap(handle: Ptr[Void]?, flags: U32, mem: Ptr[Void]?) -> Bool
+  h_opt = resolve_heap(handle)
+  if h_opt == nil
+    return false
+  end
+  h = bitcast[Ptr[NtHeap]](h_opt)
+  no_ser = ((flags | h.flags) & heap_no_serialize) != 0
+  if !no_ser
+    abi.spin_lock(&h.lock_state)
+  end
+  ok = validate_heap_locked(h, mem)
+  if !no_ser
+    abi.spin_unlock(&h.lock_state)
+  end
+  ok
+end
+
+@[nogc]
+def get_process_heaps(max_count: U32, out_heaps: Ptr[Ptr[Void]?]?) -> U32
+  _ = ensure_process_heap()
+  abi.spin_lock(&g_heap_table_lock)
+  count: U32 = 0
+  i: Usize = 0
+  while i < max_heaps
+    if g_heaps[i].active
+      if out_heaps != nil and count < max_count
+        bitcast[Ptr[Ptr[Void]?]](out_heaps)[count.to_usize] = bitcast[Ptr[Void]?](&g_heaps[i])
+      end
+      count += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap_table_lock)
+  count
+end
+
+# =============================================================================
+# Virtual Memory Page Pool (1024 x 4 KiB = 4 MiB in .bss)
+# =============================================================================
+
+const mem_commit: U32 = 0x00001000
+const mem_reserve: U32 = 0x00002000
+const mem_decommit: U32 = 0x00004000
+const mem_release: U32 = 0x00008000
+const mem_free: U32 = 0x00010000
+const mem_private: U32 = 0x00020000
+const page_noaccess: U32 = 0x01
+const page_readonly: U32 = 0x02
+const page_readwrite: U32 = 0x04
+
+const vm_page_size: Usize = 4096
+const vm_num_pages: Usize = 1024
+const vm_arena_bytes: Usize = 4194304
+
+struct VmPageMeta
+  state: U32
+  protect: U32
+  alloc_base_page: U16
+  alloc_protect: U32
+  alloc_pages: U16
+end
+
+g_vm_lock: U32 = 0
+g_vm_inited: Bool = false
+g_vm_meta: StaticArray[VmPageMeta, 1024] = StaticArray[VmPageMeta, 1024].zero()
+
+@[align(4096)]
+g_vm_arena: StaticArray[U8, 4194304] = StaticArray[U8, 4194304].zero()
+
+@[nogc]
+def ensure_vm_init() -> Void
+  if g_vm_inited
+    return
+  end
+  i: Usize = 0
+  while i < vm_num_pages
+    g_vm_meta[i].state = mem_free
+    g_vm_meta[i].protect = page_noaccess
+    g_vm_meta[i].alloc_protect = page_noaccess
+    i += 1
+  end
+  g_vm_inited = true
+end
+
+@[nogc]
+def nt_allocate_virtual_memory_locked(
+  base_address: Ptr[Ptr[Void]?],
+  region_size: Ptr[Usize],
+  allocation_type: U32,
+  protect: U32
+) -> U32
+  ensure_vm_init()
+  req_bytes = region_size.*
+  pages_needed = (req_bytes + vm_page_size - 1) / vm_page_size
+  arena_base = bitcast[Usize](&g_vm_arena[0])
+
+  if base_address.* != nil
+    req_addr = bitcast[Usize](base_address.*)
+    if req_addr >= arena_base and req_addr < arena_base + vm_arena_bytes
+      start_page = (req_addr - arena_base) / vm_page_size
+      if start_page + pages_needed > vm_num_pages
+        return ntt.status_conflicting_addresses
+      end
+      if (allocation_type & mem_reserve) == 0 and (allocation_type & mem_commit) != 0
+        p: Usize = start_page
+        while p < start_page + pages_needed
+          g_vm_meta[p].state = mem_commit
+          g_vm_meta[p].protect = protect
+          p += 1
+        end
+        base_address.* = bitcast[Ptr[Void]?](arena_base + start_page * vm_page_size)
+        region_size.* = pages_needed * vm_page_size
+        return ntt.status_success
+      end
+    end
+  end
+
+  run_start: Usize = 0
+  run_len: Usize = 0
+  p: Usize = 0
+  while p < vm_num_pages
+    if g_vm_meta[p].state == mem_free
+      if run_len == 0
+        run_start = p
+      end
+      run_len += 1
+      if run_len == pages_needed
+        new_state = mem_reserve
+        if (allocation_type & mem_commit) != 0
+          new_state = mem_commit
+        end
+        k: Usize = run_start
+        while k < run_start + pages_needed
+          g_vm_meta[k].state = new_state
+          g_vm_meta[k].protect = protect
+          g_vm_meta[k].alloc_base_page = run_start.to_u16
+          g_vm_meta[k].alloc_protect = protect
+          g_vm_meta[k].alloc_pages = pages_needed.to_u16
+          k += 1
+        end
+        out_off = run_start * vm_page_size
+        if new_state == mem_commit
+          zero_mem(&g_vm_arena[out_off], pages_needed * vm_page_size)
+        end
+        base_address.* = bitcast[Ptr[Void]?](arena_base + out_off)
+        region_size.* = pages_needed * vm_page_size
+        return ntt.status_success
+      end
+    else
+      run_len = 0
+    end
+    p += 1
+  end
+  ntt.status_no_memory
+end
+
+@[nogc]
+def nt_allocate_virtual_memory(
+  base_address: Ptr[Ptr[Void]?],
+  region_size: Ptr[Usize],
+  allocation_type: U32,
+  protect: U32
+) -> U32
+  req_bytes = region_size.*
+  if req_bytes == 0
+    return ntt.status_invalid_parameter
+  end
+  pages_needed = (req_bytes + vm_page_size - 1) / vm_page_size
+  if pages_needed > vm_num_pages
+    return ntt.status_no_memory
+  end
+  abi.spin_lock(&g_vm_lock)
+  rc = nt_allocate_virtual_memory_locked(base_address, region_size, allocation_type, protect)
+  abi.spin_unlock(&g_vm_lock)
+  rc
+end
+
+@[nogc]
+def nt_free_virtual_memory_locked(start_page: Usize, region_size: Ptr[Usize], free_type: U32) -> U32
+  ensure_vm_init()
+  if g_vm_meta[start_page].state == mem_free
+    return ntt.status_unable_to_free_vm
+  end
+  if (free_type & mem_release) != 0
+    base_p = g_vm_meta[start_page].alloc_base_page.to_usize
+    count = g_vm_meta[base_p].alloc_pages.to_usize
+    end_p = base_p + count
+    if end_p > vm_num_pages
+      end_p = vm_num_pages
+    end
+    p = base_p
+    while p < end_p
+      g_vm_meta[p].state = mem_free
+      g_vm_meta[p].protect = page_noaccess
+      g_vm_meta[p].alloc_base_page = 0
+      g_vm_meta[p].alloc_protect = page_noaccess
+      g_vm_meta[p].alloc_pages = 0
+      p += 1
+    end
+    region_size.* = count * vm_page_size
+    return ntt.status_success
+  elsif (free_type & mem_decommit) != 0
+    pages: Usize = 0
+    if region_size.* == 0
+      pages = g_vm_meta[start_page].alloc_pages.to_usize
+    else
+      pages = (region_size.* + vm_page_size - 1) / vm_page_size
+    end
+    end_p = start_page + pages
+    if end_p > vm_num_pages
+      end_p = vm_num_pages
+    end
+    p = start_page
+    while p < end_p
+      if g_vm_meta[p].state == mem_commit
+        g_vm_meta[p].state = mem_reserve
+        g_vm_meta[p].protect = page_noaccess
+      end
+      p += 1
+    end
+    region_size.* = (end_p - start_page) * vm_page_size
+    return ntt.status_success
+  end
+  ntt.status_invalid_parameter
+end
+
+@[nogc]
+def nt_free_virtual_memory(base_address: Ptr[Ptr[Void]?], region_size: Ptr[Usize], free_type: U32) -> U32
+  if base_address.* == nil
+    return ntt.status_invalid_parameter
+  end
+  arena_base = bitcast[Usize](&g_vm_arena[0])
+  addr = bitcast[Usize](base_address.*)
+  if addr < arena_base or addr >= arena_base + vm_arena_bytes
+    return ntt.status_unable_to_free_vm
+  end
+  start_page = (addr - arena_base) / vm_page_size
+  abi.spin_lock(&g_vm_lock)
+  rc = nt_free_virtual_memory_locked(start_page, region_size, free_type)
+  abi.spin_unlock(&g_vm_lock)
+  rc
+end
+
+@[nogc]
+def nt_protect_virtual_memory(
+  base_address: Ptr[Ptr[Void]?],
+  region_size: Ptr[Usize],
+  new_protect: U32,
+  old_protect: Ptr[U32]
+) -> U32
+  if base_address.* == nil
+    return ntt.status_invalid_parameter
+  end
+  arena_base = bitcast[Usize](&g_vm_arena[0])
+  addr = bitcast[Usize](base_address.*)
+  if addr < arena_base or addr >= arena_base + vm_arena_bytes
+    return ntt.status_invalid_parameter
+  end
+  start_page = (addr - arena_base) / vm_page_size
+  abi.spin_lock(&g_vm_lock)
+  ensure_vm_init()
+  if g_vm_meta[start_page].state != mem_commit
+    abi.spin_unlock(&g_vm_lock)
+    return ntt.status_not_committed
+  end
+  pages = (region_size.* + vm_page_size - 1) / vm_page_size
+  if pages == 0
+    pages = 1
+  end
+  end_p = start_page + pages
+  if end_p > vm_num_pages
+    end_p = vm_num_pages
+  end
+  old_protect.* = g_vm_meta[start_page].protect
+  p = start_page
+  while p < end_p
+    g_vm_meta[p].protect = new_protect
+    p += 1
+  end
+  region_size.* = (end_p - start_page) * vm_page_size
+  abi.spin_unlock(&g_vm_lock)
+  ntt.status_success
+end
+
+@[nogc]
+def nt_query_virtual_memory(base_address: Ptr[Void]?, mbi: Ptr[MemoryBasicInformation]) -> U32
+  if base_address == nil
+    return ntt.status_invalid_parameter
+  end
+  arena_base = bitcast[Usize](&g_vm_arena[0])
+  addr = bitcast[Usize](base_address)
+  if addr < arena_base or addr >= arena_base + vm_arena_bytes
+    page_mask = ntt.max_usize() ^ (vm_page_size - 1)
+    mbi.base_address = bitcast[Ptr[Void]?](addr & page_mask)
+    mbi.allocation_base = nil
+    mbi.allocation_protect = page_noaccess
+    mbi.region_size = vm_page_size
+    mbi.state = mem_free
+    mbi.protect = page_noaccess
+    mbi.mem_type = 0
+    return ntt.status_success
+  end
+  abi.spin_lock(&g_vm_lock)
+  ensure_vm_init()
+  page = (addr - arena_base) / vm_page_size
+  meta = &g_vm_meta[page]
+  run: Usize = 1
+  while page + run < vm_num_pages and g_vm_meta[page + run].state == meta.state and g_vm_meta[page + run].protect == meta.protect and g_vm_meta[page + run].alloc_base_page == meta.alloc_base_page
+    run += 1
+  end
+  mbi.base_address = bitcast[Ptr[Void]?](arena_base + page * vm_page_size)
+  if meta.state == mem_free
+    mbi.allocation_base = nil
+    mbi.mem_type = 0
+  else
+    mbi.allocation_base = bitcast[Ptr[Void]?](arena_base + meta.alloc_base_page.to_usize * vm_page_size)
+    mbi.mem_type = mem_private
+  end
+  mbi.allocation_protect = meta.alloc_protect
+  mbi.region_size = run * vm_page_size
+  mbi.state = meta.state
+  mbi.protect = meta.protect
+  abi.spin_unlock(&g_vm_lock)
+  ntt.status_success
+end

@@ -10,19 +10,20 @@ const builtin = @import("builtin");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
-const CLOCK_MONOTONIC: c_int = 1;
+const is_freebsd = builtin.os.tag == .freebsd;
+const CLOCK_MONOTONIC: c_int = if (is_freebsd) 4 else 1;
 const O_RDONLY: c_int = 0;
 const O_RDWR: c_int = 2;
-const O_NONBLOCK: c_int = 0o4000;
-const O_CLOEXEC: c_int = 0o2000000;
+const O_NONBLOCK: c_int = if (is_freebsd) 0x4 else 0o4000;
+const O_CLOEXEC: c_int = if (is_freebsd) 0x100000 else 0o2000000;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
-// Linux says SOL_SOCKET is 1; Windows says it's 0xFFFF because Microsoft apparently picked socket constants by throwing darts at a flaming bingo wheel.
-const SOL_SOCKET_LINUX: c_int = 1;
+const MSG_NOSIGNAL_HOST: c_int = if (is_freebsd) 0x20000 else 0x4000;
+const SOL_SOCKET_HOST: c_int = if (is_freebsd) 0xffff else 1;
 const SOL_SOCKET_WIN: i32 = 0xFFFF;
 const IPPROTO_IPV6: i32 = 41;
 const AF_INET6_WIN: u16 = 23;
-const AF_INET6_LINUX: u16 = 10;
+const AF_INET6_HOST: u16 = if (is_freebsd) 28 else 10;
 
 const SO_DEBUG_WIN: i32 = 0x0001;
 const SO_ACCEPTCONN_WIN: i32 = 0x0002;
@@ -42,24 +43,24 @@ const SO_RCVTIMEO_WIN: i32 = 0x1006;
 const SO_ERROR_WIN: i32 = 0x1007;
 const SO_TYPE_WIN: i32 = 0x1008;
 
-const SO_DEBUG_LINUX: c_int = 1;
-const SO_REUSEADDR_LINUX: c_int = 2;
-const SO_TYPE_LINUX: c_int = 3;
-const SO_ERROR_LINUX: c_int = 4;
-const SO_DONTROUTE_LINUX: c_int = 5;
-const SO_BROADCAST_LINUX: c_int = 6;
-const SO_SNDBUF_LINUX: c_int = 7;
-const SO_RCVBUF_LINUX: c_int = 8;
-const SO_KEEPALIVE_LINUX: c_int = 9;
-const SO_OOBINLINE_LINUX: c_int = 10;
-const SO_LINGER_LINUX: c_int = 13;
-const SO_RCVLOWAT_LINUX: c_int = 18;
-const SO_SNDLOWAT_LINUX: c_int = 19;
-const SO_RCVTIMEO_LINUX: c_int = 20;
-const SO_SNDTIMEO_LINUX: c_int = 21;
-const SO_ACCEPTCONN_LINUX: c_int = 30;
+const SO_DEBUG_HOST: c_int = 1;
+const SO_REUSEADDR_HOST: c_int = if (is_freebsd) 4 else 2;
+const SO_TYPE_HOST: c_int = if (is_freebsd) 0x1008 else 3;
+const SO_ERROR_HOST: c_int = if (is_freebsd) 0x1007 else 4;
+const SO_DONTROUTE_HOST: c_int = if (is_freebsd) 16 else 5;
+const SO_BROADCAST_HOST: c_int = if (is_freebsd) 32 else 6;
+const SO_SNDBUF_HOST: c_int = if (is_freebsd) 0x1001 else 7;
+const SO_RCVBUF_HOST: c_int = if (is_freebsd) 0x1002 else 8;
+const SO_KEEPALIVE_HOST: c_int = if (is_freebsd) 8 else 9;
+const SO_OOBINLINE_HOST: c_int = if (is_freebsd) 256 else 10;
+const SO_LINGER_HOST: c_int = if (is_freebsd) 128 else 13;
+const SO_RCVLOWAT_HOST: c_int = if (is_freebsd) 0x1004 else 18;
+const SO_SNDLOWAT_HOST: c_int = if (is_freebsd) 0x1003 else 19;
+const SO_RCVTIMEO_HOST: c_int = if (is_freebsd) 0x1006 else 20;
+const SO_SNDTIMEO_HOST: c_int = if (is_freebsd) 0x1005 else 21;
+const SO_ACCEPTCONN_HOST: c_int = if (is_freebsd) 2 else 30;
 const IPV6_V6ONLY_WIN: i32 = 27;
-const IPV6_V6ONLY_LINUX: c_int = 26;
+const IPV6_V6ONLY_HOST: c_int = if (is_freebsd) 27 else 26;
 
 const LinuxTimeval = extern struct { tv_sec: isize, tv_usec: isize };
 
@@ -303,7 +304,6 @@ extern "c" fn close(fd: c_int) c_int;
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
-extern "c" fn __errno_location() *c_int;
 extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
 
 threadlocal var g_wsa_last_error: i32 = 0;
@@ -311,6 +311,43 @@ var g_timer_period_ms: u32 = 1;
 var g_gamepads: [4]GamepadSlot = @splat(.{});
 
 fn linuxErrnoToWsa(e: c_int) i32 {
+    if (is_freebsd) {
+        return switch (e) {
+            0 => 0,
+            4 => 10004, // EINTR -> WSAEINTR
+            9 => 10038, // EBADF -> WSAENOTSOCK
+            13 => 10013, // EACCES -> WSAEACCES
+            14 => 10014, // EFAULT -> WSAEFAULT
+            22 => 10022, // EINVAL -> WSAEINVAL
+            24 => 10024, // EMFILE -> WSAEMFILE
+            32 => 10054, // EPIPE -> WSAECONNRESET
+            35 => 10035, // EAGAIN/EWOULDBLOCK -> WSAEWOULDBLOCK
+            36 => 10035, // EINPROGRESS -> WSAEWOULDBLOCK
+            37 => 10037, // EALREADY -> WSAEALREADY
+            38 => 10038, // ENOTSOCK -> WSAENOTSOCK
+            39 => 10039, // EDESTADDRREQ -> WSAEDESTADDRREQ
+            40 => 10040, // EMSGSIZE -> WSAEMSGSIZE
+            41 => 10041, // EPROTOTYPE -> WSAEPROTOTYPE
+            42 => 10042, // ENOPROTOOPT -> WSAENOPROTOOPT
+            43 => 10043, // EPROTONOSUPPORT -> WSAEPROTONOSUPPORT
+            45 => 10045, // EOPNOTSUPP -> WSAEOPNOTSUPP
+            47 => 10047, // EAFNOSUPPORT -> WSAEAFNOSUPPORT
+            48 => 10048, // EADDRINUSE -> WSAEADDRINUSE
+            49 => 10049, // EADDRNOTAVAIL -> WSAEADDRNOTAVAIL
+            50 => 10050, // ENETDOWN -> WSAENETDOWN
+            51 => 10051, // ENETUNREACH -> WSAENETUNREACH
+            52 => 10052, // ENETRESET -> WSAENETRESET
+            53 => 10053, // ECONNABORTED -> WSAECONNABORTED
+            54 => 10054, // ECONNRESET -> WSAECONNRESET
+            55 => 10055, // ENOBUFS -> WSAENOBUFS
+            56 => 10056, // EISCONN -> WSAEISCONN
+            57 => 10057, // ENOTCONN -> WSAENOTCONN
+            60 => 10060, // ETIMEDOUT -> WSAETIMEDOUT
+            61 => 10061, // ECONNREFUSED -> WSAECONNREFUSED
+            65 => 10065, // EHOSTUNREACH -> WSAEHOSTUNREACH
+            else => 10022,
+        };
+    }
     return switch (e) {
         0 => 0,
         4 => 10004, // EINTR -> WSAEINTR
@@ -349,21 +386,26 @@ fn linuxErrnoToWsa(e: c_int) i32 {
 }
 
 fn setWsaFromErrno() void {
-    g_wsa_last_error = linuxErrnoToWsa(__errno_location().*);
+    g_wsa_last_error = linuxErrnoToWsa(std.c._errno().*);
 }
 
 fn winFamilyToLinux(af: i32) c_int {
-    return if (af == AF_INET6_WIN) AF_INET6_LINUX else af;
+    return if (af == AF_INET6_WIN) AF_INET6_HOST else af;
 }
 
 fn copySockaddrWinToLinux(src: *const anyopaque, len: u32, buf: *[128]u8) ?*const anyopaque {
     if (len < 2) return src;
     const raw: [*]const u8 = @ptrCast(src);
     const fam = std.mem.readInt(u16, raw[0..2], .little);
-    if (fam != AF_INET6_WIN) return src;
+    if (!is_freebsd and fam != AF_INET6_WIN) return src;
     if (len > buf.len) return null;
     @memcpy(buf[0..len], raw[0..len]);
-    std.mem.writeInt(u16, buf[0..2], AF_INET6_LINUX, .little);
+    if (is_freebsd) {
+        buf[0] = @intCast(@min(len, 255)); // BSD sa_len
+        buf[1] = @intCast(winFamilyToLinux(@intCast(fam))); // BSD sa_family
+    } else {
+        std.mem.writeInt(u16, buf[0..2], AF_INET6_HOST, .little);
+    }
     return buf;
 }
 
@@ -371,40 +413,46 @@ fn patchSockaddrLinuxToWin(dst: ?*anyopaque, len: u32) void {
     const ptr = dst orelse return;
     if (len < 2) return;
     const raw: [*]u8 = @ptrCast(ptr);
+    if (is_freebsd) {
+        const bsd_fam: u16 = raw[1];
+        const win_fam: u16 = if (bsd_fam == AF_INET6_HOST) AF_INET6_WIN else bsd_fam;
+        std.mem.writeInt(u16, raw[0..2], win_fam, .little);
+        return;
+    }
     const fam = std.mem.readInt(u16, raw[0..2], .little);
-    if (fam == AF_INET6_LINUX) {
+    if (fam == AF_INET6_HOST) {
         std.mem.writeInt(u16, raw[0..2], AF_INET6_WIN, .little);
     }
 }
 
 fn mapWinSockLevel(level: i32) c_int {
-    return if (level == SOL_SOCKET_WIN) SOL_SOCKET_LINUX else level;
+    return if (level == SOL_SOCKET_WIN) SOL_SOCKET_HOST else level;
 }
 
 fn mapWinSockOpt(level: i32, opt: i32) c_int {
     if (level == SOL_SOCKET_WIN) {
         return switch (opt) {
-            SO_DEBUG_WIN => SO_DEBUG_LINUX,
-            SO_ACCEPTCONN_WIN => SO_ACCEPTCONN_LINUX,
-            SO_REUSEADDR_WIN => SO_REUSEADDR_LINUX,
-            SO_KEEPALIVE_WIN => SO_KEEPALIVE_LINUX,
-            SO_DONTROUTE_WIN => SO_DONTROUTE_LINUX,
-            SO_BROADCAST_WIN => SO_BROADCAST_LINUX,
-            SO_LINGER_WIN => SO_LINGER_LINUX,
-            SO_OOBINLINE_WIN => SO_OOBINLINE_LINUX,
-            SO_SNDBUF_WIN => SO_SNDBUF_LINUX,
-            SO_RCVBUF_WIN => SO_RCVBUF_LINUX,
-            SO_SNDLOWAT_WIN => SO_SNDLOWAT_LINUX,
-            SO_RCVLOWAT_WIN => SO_RCVLOWAT_LINUX,
-            SO_SNDTIMEO_WIN => SO_SNDTIMEO_LINUX,
-            SO_RCVTIMEO_WIN => SO_RCVTIMEO_LINUX,
-            SO_ERROR_WIN => SO_ERROR_LINUX,
-            SO_TYPE_WIN => SO_TYPE_LINUX,
+            SO_DEBUG_WIN => SO_DEBUG_HOST,
+            SO_ACCEPTCONN_WIN => SO_ACCEPTCONN_HOST,
+            SO_REUSEADDR_WIN => SO_REUSEADDR_HOST,
+            SO_KEEPALIVE_WIN => SO_KEEPALIVE_HOST,
+            SO_DONTROUTE_WIN => SO_DONTROUTE_HOST,
+            SO_BROADCAST_WIN => SO_BROADCAST_HOST,
+            SO_LINGER_WIN => SO_LINGER_HOST,
+            SO_OOBINLINE_WIN => SO_OOBINLINE_HOST,
+            SO_SNDBUF_WIN => SO_SNDBUF_HOST,
+            SO_RCVBUF_WIN => SO_RCVBUF_HOST,
+            SO_SNDLOWAT_WIN => SO_SNDLOWAT_HOST,
+            SO_RCVLOWAT_WIN => SO_RCVLOWAT_HOST,
+            SO_SNDTIMEO_WIN => SO_SNDTIMEO_HOST,
+            SO_RCVTIMEO_WIN => SO_RCVTIMEO_HOST,
+            SO_ERROR_WIN => SO_ERROR_HOST,
+            SO_TYPE_WIN => SO_TYPE_HOST,
             else => opt,
         };
     }
     if (level == IPPROTO_IPV6 and opt == IPV6_V6ONLY_WIN) {
-        return IPV6_V6ONLY_LINUX;
+        return IPV6_V6ONLY_HOST;
     }
     return opt;
 }
@@ -530,7 +578,7 @@ pub fn thunkSend(s: usize, buf: ?[*]const u8, len: i32, flags: i32) callconv(win
     const fd = socketToFd(s) orelse return -1;
     const b = buf orelse return -1;
     if (len < 0) return -1;
-    const n = send(fd, b, @intCast(len), flags | 0x4000); // MSG_NOSIGNAL
+    const n = send(fd, b, @intCast(len), flags | MSG_NOSIGNAL_HOST);
     if (n < 0) {
         setWsaFromErrno();
         return -1;
@@ -557,7 +605,7 @@ pub fn thunkSendto(s: usize, buf: ?[*]const u8, len: i32, flags: i32, addr: ?*co
     var tmp: [128]u8 = undefined;
     const ulen: u32 = @intCast(@max(addrlen, 0));
     const mapped: ?*const anyopaque = if (addr) |a| copySockaddrWinToLinux(a, ulen, &tmp) else null;
-    const n = sendto(fd, b, @intCast(len), flags | 0x4000, mapped, ulen);
+    const n = sendto(fd, b, @intCast(len), flags | MSG_NOSIGNAL_HOST, mapped, ulen);
     if (n < 0) {
         setWsaFromErrno();
         return -1;
@@ -597,7 +645,7 @@ pub fn thunkSetsockopt(s: usize, level: i32, optname: i32, optval: ?*const anyop
             .tv_sec = @intCast(ms / 1000),
             .tv_usec = @intCast((ms % 1000) * 1000),
         };
-        if (setsockopt(fd, SOL_SOCKET_LINUX, mapWinSockOpt(level, optname), &tv, @sizeOf(LinuxTimeval)) != 0) {
+        if (setsockopt(fd, SOL_SOCKET_HOST, mapWinSockOpt(level, optname), &tv, @sizeOf(LinuxTimeval)) != 0) {
             setWsaFromErrno();
             return -1;
         }
@@ -627,7 +675,7 @@ pub fn thunkGetsockopt(s: usize, level: i32, optname: i32, optval: ?*anyopaque, 
     if (level == SOL_SOCKET_WIN and (optname == SO_SNDTIMEO_WIN or optname == SO_RCVTIMEO_WIN)) {
         var tv = LinuxTimeval{ .tv_sec = 0, .tv_usec = 0 };
         var tv_len: u32 = @sizeOf(LinuxTimeval);
-        if (getsockopt(fd, SOL_SOCKET_LINUX, mapWinSockOpt(level, optname), &tv, &tv_len) != 0) {
+        if (getsockopt(fd, SOL_SOCKET_HOST, mapWinSockOpt(level, optname), &tv, &tv_len) != 0) {
             setWsaFromErrno();
             return -1;
         }
@@ -718,7 +766,8 @@ pub fn thunkIoctlsocket(s: usize, cmd: i32, argp: ?*u32) callconv(win64_cc) i32 
     }
     if (ucmd == 0x4004667F) { // FIONREAD
         var avail: c_int = 0;
-        if (ioctl(fd, 0x541B, &avail) != 0) {
+        const req: c_ulong = if (is_freebsd) 0x4004667F else 0x541B;
+        if (ioctl(fd, req, &avail) != 0) {
             setWsaFromErrno();
             return -1;
         }
@@ -807,8 +856,6 @@ pub fn thunkSelect(_: i32, readfds: ?*WinFdSet, writefds: ?*WinFdSet, exceptfds:
 }
 
 fn winPollEventsToLinux(ev: i16) i16 {
-    // WinSock WSAPoll constants: POLLRDNORM=0x0100, POLLRDBAND=0x0200, POLLPRI=0x0400, POLLWRNORM=0x0010
-    // Linux poll constants:      POLLIN=0x0001, POLLPRI=0x0002, POLLOUT=0x0004, POLLRDNORM=0x0040, POLLRDBAND=0x0080, POLLWRNORM=0x0100
     var out: i16 = 0;
     if ((ev & 0x0100) != 0) out |= 0x0001; // POLLRDNORM -> POLLIN
     if ((ev & 0x0200) != 0) out |= 0x0080; // POLLRDBAND -> POLLRDBAND
@@ -818,12 +865,12 @@ fn winPollEventsToLinux(ev: i16) i16 {
 }
 
 fn linuxPollReventsToWin(rev: i16) i16 {
-    // WinSock WSAPoll revents: POLLERR=0x0001, POLLHUP=0x0002, POLLNVAL=0x0004, POLLWRNORM=0x0010, POLLRDNORM=0x0100, POLLRDBAND=0x0200, POLLPRI=0x0400
+    const host_wrnorm: i16 = if (is_freebsd) 0x0004 else 0x0100;
     var out: i16 = 0;
     if ((rev & (0x0001 | 0x0040)) != 0) out |= 0x0100; // POLLIN/POLLRDNORM -> POLLRDNORM
     if ((rev & 0x0080) != 0) out |= 0x0200; // POLLRDBAND -> POLLRDBAND
     if ((rev & 0x0002) != 0) out |= 0x0400; // POLLPRI -> POLLPRI
-    if ((rev & (0x0004 | 0x0100)) != 0) out |= 0x0010; // POLLOUT/POLLWRNORM -> POLLWRNORM
+    if ((rev & (0x0004 | host_wrnorm)) != 0) out |= 0x0010; // POLLOUT/POLLWRNORM -> POLLWRNORM
     if ((rev & 0x0008) != 0) out |= 0x0001; // POLLERR -> POLLERR
     if ((rev & 0x0010) != 0) out |= 0x0002; // POLLHUP -> POLLHUP
     if ((rev & 0x0020) != 0) out |= 0x0004; // POLLNVAL -> POLLNVAL

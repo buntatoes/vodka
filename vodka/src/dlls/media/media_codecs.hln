@@ -1,0 +1,1685 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch media DSP, container parsers, Video for Windows RIFF/AVI,
+# ICM, and DrawDib codecs for Vodka media DLLs.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/hl_math" as math
+import "core/sec_types" as sec
+import "media/media_types" as mt
+
+const color_bt601: U8 = 0
+const color_bt709: U8 = 1
+
+@[nogc]
+def clamp_u8(v: I32) -> U8
+  if v <= 0
+    return 0
+  end
+  if v >= 255
+    return 255
+  end
+  v.to_u8
+end
+
+@[nogc]
+def yuv_pixel_to_bgra(y_raw: U8, u_raw: U8, v_raw: U8, matrix: U8, out: Ptr[U8]) -> Void
+  c = y_raw.to_i32 - 16
+  d = u_raw.to_i32 - 128
+  e = v_raw.to_i32 - 128
+  y_scaled = c * 1192
+  r: I32 = 0
+  g: I32 = 0
+  b: I32 = 0
+  if matrix == color_bt601
+    r = (y_scaled + 1634 * e + 512) >> 10
+    g = (y_scaled - 401 * d - 833 * e + 512) >> 10
+    b = (y_scaled + 2066 * d + 512) >> 10
+  else
+    r = (y_scaled + 1836 * e + 512) >> 10
+    g = (y_scaled - 218 * d - 546 * e + 512) >> 10
+    b = (y_scaled + 2163 * d + 512) >> 10
+  end
+  out[0] = clamp_u8(b)
+  out[1] = clamp_u8(g)
+  out[2] = clamp_u8(r)
+  out[3] = 255
+end
+
+@[nogc]
+def bgra_pixel_to_yuv(b_u8: U8, g_u8: U8, r_u8: U8, matrix: U8, out_y: Ptr[U8], out_u: Ptr[U8], out_v: Ptr[U8]) -> Void
+  r = r_u8.to_i32
+  g = g_u8.to_i32
+  b = b_u8.to_i32
+  y: I32 = 0
+  u: I32 = 0
+  v: I32 = 0
+  if matrix == color_bt601
+    y = ((263 * r + 516 * g + 100 * b + 512) >> 10) + 16
+    u = ((-152 * r - 298 * g + 450 * b + 512) >> 10) + 128
+    v = ((450 * r - 377 * g - 73 * b + 512) >> 10) + 128
+  else
+    y = ((187 * r + 629 * g + 63 * b + 512) >> 10) + 16
+    u = ((-103 * r - 347 * g + 450 * b + 512) >> 10) + 128
+    v = ((450 * r - 409 * g - 41 * b + 512) >> 10) + 128
+  end
+  out_y.* = clamp_u8(y)
+  out_u.* = clamp_u8(u)
+  out_v.* = clamp_u8(v)
+end
+
+@[nogc]
+def yuv420_to_bgra32(
+  y_plane: Ptr[U8], y_len: Usize,
+  u_plane: Ptr[U8], u_len: Usize,
+  v_plane: Ptr[U8], v_len: Usize,
+  y_stride: Usize, uv_stride: Usize,
+  width: Usize, height: Usize,
+  dst_bgra: Ptr[U8], dst_len: Usize,
+  dst_stride: Usize, matrix: U8
+) -> Bool
+  if width == 0 or height == 0 or y_stride < width or dst_stride < width * 4
+    return false
+  end
+  if y_len < (height - 1) * y_stride + width
+    return false
+  end
+  uv_h = (height + 1) / 2
+  uv_w = (width + 1) / 2
+  if uv_stride < uv_w or u_len < (uv_h - 1) * uv_stride + uv_w or v_len < (uv_h - 1) * uv_stride + uv_w
+    return false
+  end
+  if dst_len < (height - 1) * dst_stride + width * 4
+    return false
+  end
+  px_bgra = StaticArray[U8, 4].zero()
+  py: Usize = 0
+  while py < height
+    y_row = py * y_stride
+    uv_row = (py >> 1) * uv_stride
+    dst_row = py * dst_stride
+    px: Usize = 0
+    while px < width
+      px_c = px >> 1
+      yuv_pixel_to_bgra(y_plane[y_row + px], u_plane[uv_row + px_c], v_plane[uv_row + px_c], matrix, &px_bgra[0])
+      off = dst_row + px * 4
+      dst_bgra[off + 0] = px_bgra[0]
+      dst_bgra[off + 1] = px_bgra[1]
+      dst_bgra[off + 2] = px_bgra[2]
+      dst_bgra[off + 3] = px_bgra[3]
+      px += 1
+    end
+    py += 1
+  end
+  true
+end
+
+@[nogc]
+def nv12_to_bgra32(
+  y_plane: Ptr[U8], y_len: Usize,
+  uv_plane: Ptr[U8], uv_len: Usize,
+  y_stride: Usize, uv_stride: Usize,
+  width: Usize, height: Usize,
+  dst_bgra: Ptr[U8], dst_len: Usize,
+  dst_stride: Usize, matrix: U8
+) -> Bool
+  if width == 0 or height == 0 or y_stride < width or dst_stride < width * 4
+    return false
+  end
+  uv_h = (height + 1) / 2
+  uv_pair_w = ((width + 1) / 2) * 2
+  if y_len < (height - 1) * y_stride + width
+    return false
+  end
+  if uv_stride < uv_pair_w or uv_len < (uv_h - 1) * uv_stride + uv_pair_w
+    return false
+  end
+  if dst_len < (height - 1) * dst_stride + width * 4
+    return false
+  end
+  px_bgra = StaticArray[U8, 4].zero()
+  py: Usize = 0
+  while py < height
+    y_row = py * y_stride
+    uv_row = (py >> 1) * uv_stride
+    dst_row = py * dst_stride
+    px: Usize = 0
+    while px < width
+      uv_off = uv_row + (px & (~1.to_usize))
+      yuv_pixel_to_bgra(y_plane[y_row + px], uv_plane[uv_off], uv_plane[uv_off + 1], matrix, &px_bgra[0])
+      off = dst_row + px * 4
+      dst_bgra[off + 0] = px_bgra[0]
+      dst_bgra[off + 1] = px_bgra[1]
+      dst_bgra[off + 2] = px_bgra[2]
+      dst_bgra[off + 3] = px_bgra[3]
+      px += 1
+    end
+    py += 1
+  end
+  true
+end
+
+@[nogc]
+def yuy2_to_bgra32(
+  yuy2: Ptr[U8], yuy2_len: Usize,
+  src_stride: Usize, width: Usize, height: Usize,
+  dst_bgra: Ptr[U8], dst_len: Usize,
+  dst_stride: Usize, matrix: U8
+) -> Bool
+  if width == 0 or height == 0 or (width & 1) != 0
+    return false
+  end
+  if src_stride < width * 2 or dst_stride < width * 4
+    return false
+  end
+  if yuy2_len < (height - 1) * src_stride + width * 2
+    return false
+  end
+  if dst_len < (height - 1) * dst_stride + width * 4
+    return false
+  end
+  p0 = StaticArray[U8, 4].zero()
+  p1 = StaticArray[U8, 4].zero()
+  py: Usize = 0
+  while py < height
+    s_row = py * src_stride
+    d_row = py * dst_stride
+    px: Usize = 0
+    while px < width
+      s = s_row + px * 2
+      y0 = yuy2[s + 0]
+      u = yuy2[s + 1]
+      y1 = yuy2[s + 2]
+      v = yuy2[s + 3]
+      yuv_pixel_to_bgra(y0, u, v, matrix, &p0[0])
+      yuv_pixel_to_bgra(y1, u, v, matrix, &p1[0])
+      d0 = d_row + px * 4
+      dst_bgra[d0 + 0] = p0[0]
+      dst_bgra[d0 + 1] = p0[1]
+      dst_bgra[d0 + 2] = p0[2]
+      dst_bgra[d0 + 3] = p0[3]
+      dst_bgra[d0 + 4] = p1[0]
+      dst_bgra[d0 + 5] = p1[1]
+      dst_bgra[d0 + 6] = p1[2]
+      dst_bgra[d0 + 7] = p1[3]
+      px += 2
+    end
+    py += 1
+  end
+  true
+end
+
+@[nogc]
+def bgra32_to_yuv420(
+  src_bgra: Ptr[U8], src_len: Usize, src_stride: Usize,
+  width: Usize, height: Usize,
+  y_plane: Ptr[U8], y_len: Usize,
+  u_plane: Ptr[U8], u_len: Usize,
+  v_plane: Ptr[U8], v_len: Usize,
+  y_stride: Usize, uv_stride: Usize, matrix: U8
+) -> Bool
+  if width == 0 or height == 0 or src_stride < width * 4 or y_stride < width
+    return false
+  end
+  uv_w = (width + 1) / 2
+  uv_h = (height + 1) / 2
+  if uv_stride < uv_w
+    return false
+  end
+  if src_len < (height - 1) * src_stride + width * 4 or y_len < (height - 1) * y_stride + width
+    return false
+  end
+  if u_len < (uv_h - 1) * uv_stride + uv_w or v_len < (uv_h - 1) * uv_stride + uv_w
+    return false
+  end
+  yv: U8 = 0
+  uv: U8 = 0
+  vv: U8 = 0
+  py: Usize = 0
+  while py < height
+    s_row = py * src_stride
+    y_row = py * y_stride
+    px: Usize = 0
+    while px < width
+      off = s_row + px * 4
+      bgra_pixel_to_yuv(src_bgra[off], src_bgra[off + 1], src_bgra[off + 2], matrix, &yv, &uv, &vv)
+      y_plane[y_row + px] = yv
+      px += 1
+    end
+    py += 1
+  end
+  cy: Usize = 0
+  while cy < uv_h
+    y0 = cy * 2
+    y1 = y0 + 1
+    if y1 > height - 1
+      y1 = height - 1
+    end
+    cx: Usize = 0
+    while cx < uv_w
+      x0 = cx * 2
+      x1 = x0 + 1
+      if x1 > width - 1
+        x1 = width - 1
+      end
+      u_sum: I32 = 0
+      v_sum: I32 = 0
+      xs = StaticArray[Usize, 4].zero()
+      ys = StaticArray[Usize, 4].zero()
+      xs[0] = x0
+      ys[0] = y0
+      xs[1] = x1
+      ys[1] = y0
+      xs[2] = x0
+      ys[2] = y1
+      xs[3] = x1
+      ys[3] = y1
+      si: Usize = 0
+      while si < 4
+        off = ys[si] * src_stride + xs[si] * 4
+        bgra_pixel_to_yuv(src_bgra[off], src_bgra[off + 1], src_bgra[off + 2], matrix, &yv, &uv, &vv)
+        u_sum += uv.to_i32
+        v_sum += vv.to_i32
+        si += 1
+      end
+      u_plane[cy * uv_stride + cx] = ((u_sum + 2) >> 2).to_u8
+      v_plane[cy * uv_stride + cx] = ((v_sum + 2) >> 2).to_u8
+      cx += 1
+    end
+    cy += 1
+  end
+  true
+end
+
+@[nogc]
+def bgra32_to_nv12(
+  src_bgra: Ptr[U8], src_len: Usize, src_stride: Usize,
+  width: Usize, height: Usize,
+  y_plane: Ptr[U8], y_len: Usize,
+  uv_plane: Ptr[U8], uv_len: Usize,
+  y_stride: Usize, uv_stride: Usize, matrix: U8
+) -> Bool
+  if width == 0 or height == 0 or src_stride < width * 4 or y_stride < width
+    return false
+  end
+  uv_w = (width + 1) / 2
+  uv_h = (height + 1) / 2
+  if uv_stride < uv_w * 2
+    return false
+  end
+  if src_len < (height - 1) * src_stride + width * 4 or y_len < (height - 1) * y_stride + width
+    return false
+  end
+  if uv_len < (uv_h - 1) * uv_stride + uv_w * 2
+    return false
+  end
+  yv: U8 = 0
+  uv: U8 = 0
+  vv: U8 = 0
+  py: Usize = 0
+  while py < height
+    s_row = py * src_stride
+    y_row = py * y_stride
+    px: Usize = 0
+    while px < width
+      off = s_row + px * 4
+      bgra_pixel_to_yuv(src_bgra[off], src_bgra[off + 1], src_bgra[off + 2], matrix, &yv, &uv, &vv)
+      y_plane[y_row + px] = yv
+      px += 1
+    end
+    py += 1
+  end
+  cy: Usize = 0
+  while cy < uv_h
+    y0 = cy * 2
+    y1 = y0 + 1
+    if y1 > height - 1
+      y1 = height - 1
+    end
+    cx: Usize = 0
+    while cx < uv_w
+      x0 = cx * 2
+      x1 = x0 + 1
+      if x1 > width - 1
+        x1 = width - 1
+      end
+      u_sum: I32 = 0
+      v_sum: I32 = 0
+      xs = StaticArray[Usize, 4].zero()
+      ys = StaticArray[Usize, 4].zero()
+      xs[0] = x0
+      ys[0] = y0
+      xs[1] = x1
+      ys[1] = y0
+      xs[2] = x0
+      ys[2] = y1
+      xs[3] = x1
+      ys[3] = y1
+      si: Usize = 0
+      while si < 4
+        off = ys[si] * src_stride + xs[si] * 4
+        bgra_pixel_to_yuv(src_bgra[off], src_bgra[off + 1], src_bgra[off + 2], matrix, &yv, &uv, &vv)
+        u_sum += uv.to_i32
+        v_sum += vv.to_i32
+        si += 1
+      end
+      uv_plane[cy * uv_stride + cx * 2] = ((u_sum + 2) >> 2).to_u8
+      uv_plane[cy * uv_stride + cx * 2 + 1] = ((v_sum + 2) >> 2).to_u8
+      cx += 1
+    end
+    cy += 1
+  end
+  true
+end
+
+@[nogc]
+def bgra32_to_yuy2(
+  src_bgra: Ptr[U8], src_len: Usize, src_stride: Usize,
+  width: Usize, height: Usize,
+  dst_yuy2: Ptr[U8], dst_len: Usize,
+  dst_stride: Usize, matrix: U8
+) -> Bool
+  if width == 0 or height == 0 or (width & 1) != 0
+    return false
+  end
+  if src_stride < width * 4 or dst_stride < width * 2
+    return false
+  end
+  if src_len < (height - 1) * src_stride + width * 4 or dst_len < (height - 1) * dst_stride + width * 2
+    return false
+  end
+  y0: U8 = 0
+  u0: U8 = 0
+  v0: U8 = 0
+  y1: U8 = 0
+  u1: U8 = 0
+  v1: U8 = 0
+  py: Usize = 0
+  while py < height
+    s_row = py * src_stride
+    d_row = py * dst_stride
+    px: Usize = 0
+    while px < width
+      s0 = s_row + px * 4
+      bgra_pixel_to_yuv(src_bgra[s0], src_bgra[s0 + 1], src_bgra[s0 + 2], matrix, &y0, &u0, &v0)
+      bgra_pixel_to_yuv(src_bgra[s0 + 4], src_bgra[s0 + 5], src_bgra[s0 + 6], matrix, &y1, &u1, &v1)
+      d = d_row + px * 2
+      dst_yuy2[d + 0] = y0
+      dst_yuy2[d + 1] = ((u0.to_u16 + u1.to_u16 + 1) >> 1).to_u8
+      dst_yuy2[d + 2] = y1
+      dst_yuy2[d + 3] = ((v0.to_u16 + v1.to_u16 + 1) >> 1).to_u8
+      px += 2
+    end
+    py += 1
+  end
+  true
+end
+
+# Bilinear RGBA32 Image / Video Frame Resizer
+@[nogc]
+def resize_rgba32_bilinear(
+  src: Ptr[U8], src_len: Usize, src_w: Usize, src_h: Usize, src_stride: Usize,
+  dst: Ptr[U8], dst_len: Usize, dst_w: Usize, dst_h: Usize, dst_stride: Usize
+) -> Bool
+  if src_w == 0 or src_h == 0 or dst_w == 0 or dst_h == 0
+    return false
+  end
+  if src_stride < src_w * 4 or dst_stride < dst_w * 4
+    return false
+  end
+  if src_len < (src_h - 1) * src_stride + src_w * 4 or dst_len < (dst_h - 1) * dst_stride + dst_w * 4
+    return false
+  end
+  sw_f = src_w.to_f64
+  sh_f = src_h.to_f64
+  dw_f = dst_w.to_f64
+  dh_f = dst_h.to_f64
+  dy: Usize = 0
+  while dy < dst_h
+    sy_raw = (dy.to_f64 + 0.5) * sh_f / dh_f - 0.5
+    sy_clamped = sy_raw
+    if sy_clamped < 0.0
+      sy_clamped = 0.0
+    end
+    if sy_clamped > sh_f - 1.0
+      sy_clamped = sh_f - 1.0
+    end
+    y0 = math.f64_floor(sy_clamped).to_usize
+    y1 = y0 + 1
+    if y1 > src_h - 1
+      y1 = src_h - 1
+    end
+    fy = sy_clamped - y0.to_f64
+    wy0 = 1.0 - fy
+    row0 = y0 * src_stride
+    row1 = y1 * src_stride
+    drow = dy * dst_stride
+    dx: Usize = 0
+    while dx < dst_w
+      sx_raw = (dx.to_f64 + 0.5) * sw_f / dw_f - 0.5
+      sx_clamped = sx_raw
+      if sx_clamped < 0.0
+        sx_clamped = 0.0
+      end
+      if sx_clamped > sw_f - 1.0
+        sx_clamped = sw_f - 1.0
+      end
+      x0 = math.f64_floor(sx_clamped).to_usize
+      x1 = x0 + 1
+      if x1 > src_w - 1
+        x1 = src_w - 1
+      end
+      fx = sx_clamped - x0.to_f64
+      wx0 = 1.0 - fx
+      p00 = row0 + x0 * 4
+      p10 = row0 + x1 * 4
+      p01 = row1 + x0 * 4
+      p11 = row1 + x1 * 4
+      dp = drow + dx * 4
+      c: Usize = 0
+      while c < 4
+        top = src[p00 + c].to_f64 * wx0 + src[p10 + c].to_f64 * fx
+        bot = src[p01 + c].to_f64 * wx0 + src[p11 + c].to_f64 * fx
+        val = math.f64_floor(top * wy0 + bot * fy + 0.5)
+        if val < 0.0
+          val = 0.0
+        end
+        if val > 255.0
+          val = 255.0
+        end
+        dst[dp + c] = val.to_u32.to_u8
+        c += 1
+      end
+      dx += 1
+    end
+    dy += 1
+  end
+  true
+end
+
+# RLE8 & RLE4 Bitmap Decompression
+@[nogc]
+def decompress_rle8(src: Ptr[U8], src_len: Usize, width: Usize, height: Usize, dst: Ptr[U8], dst_len: Usize) -> Bool
+  if width == 0 or height == 0 or dst_len < width * height
+    return false
+  end
+  i: Usize = 0
+  x: Usize = 0
+  y: Usize = 0
+  while i + 1 < src_len and y < height
+    count = src[i]
+    code = src[i + 1]
+    i += 2
+    if count > 0
+      k: Usize = 0
+      while k < count.to_usize
+        if x < width and y < height
+          dst[y * width + x] = code
+          x += 1
+        end
+        k += 1
+      end
+    else
+      if code == 0
+        x = 0
+        y += 1
+      elsif code == 1
+        return true
+      elsif code == 2
+        if i + 1 >= src_len
+          return false
+        end
+        x += src[i].to_usize
+        y += src[i + 1].to_usize
+        i += 2
+      else
+        lit = code.to_usize
+        if i + lit > src_len
+          return false
+        end
+        k: Usize = 0
+        while k < lit
+          if x < width and y < height
+            dst[y * width + x] = src[i + k]
+            x += 1
+          end
+          k += 1
+        end
+        i += lit
+        if (lit & 1) != 0 and i < src_len
+          i += 1
+        end
+      end
+    end
+  end
+  true
+end
+
+@[nogc]
+def decompress_rle4(src: Ptr[U8], src_len: Usize, width: Usize, height: Usize, dst: Ptr[U8], dst_len: Usize) -> Bool
+  if width == 0 or height == 0 or dst_len < width * height
+    return false
+  end
+  i: Usize = 0
+  x: Usize = 0
+  y: Usize = 0
+  while i + 1 < src_len and y < height
+    count = src[i]
+    code = src[i + 1]
+    i += 2
+    if count > 0
+      hi = (code >> 4) & 0x0F
+      lo = code & 0x0F
+      k: Usize = 0
+      while k < count.to_usize
+        if x < width and y < height
+          if (k & 1) == 0
+            dst[y * width + x] = hi
+          else
+            dst[y * width + x] = lo
+          end
+          x += 1
+        end
+        k += 1
+      end
+    else
+      if code == 0
+        x = 0
+        y += 1
+      elsif code == 1
+        return true
+      elsif code == 2
+        if i + 1 >= src_len
+          return false
+        end
+        x += src[i].to_usize
+        y += src[i + 1].to_usize
+        i += 2
+      else
+        pixels = code.to_usize
+        byte_count = (pixels + 1) / 2
+        if i + byte_count > src_len
+          return false
+        end
+        k: Usize = 0
+        while k < pixels
+          b = src[i + (k >> 1)]
+          nibble: U8 = b & 0x0F
+          if (k & 1) == 0
+            nibble = (b >> 4) & 0x0F
+          end
+          if x < width and y < height
+            dst[y * width + x] = nibble
+            x += 1
+          end
+          k += 1
+        end
+        i += byte_count
+        if (byte_count & 1) != 0 and i < src_len
+          i += 1
+        end
+      end
+    end
+  end
+  true
+end
+
+# Cinepak (CVID) Frame Header Parser
+@[repr(C)]
+struct CinepakFrameHeader
+  flags: U8
+  is_keyframe: U8
+  frame_size: U32
+  width: U16
+  height: U16
+  strip_count: U16
+  first_strip_id: U16
+  first_strip_size: U16
+end
+
+@[nogc]
+def parse_cinepak_frame_header(data: Ptr[U8], len: Usize, out: Ptr[CinepakFrameHeader]) -> Bool
+  if len < 10
+    return false
+  end
+  flags = data[0]
+  size = (data[1].to_u32 << 16) | (data[2].to_u32 << 8) | data[3].to_u32
+  width = (data[4].to_u16 << 8) | data[5].to_u16
+  height = (data[6].to_u16 << 8) | data[7].to_u16
+  strips = (data[8].to_u16 << 8) | data[9].to_u16
+  if width == 0 or height == 0
+    return false
+  end
+  out.* = CinepakFrameHeader.zero()
+  out.flags = flags
+  if (flags & 0x01) == 0
+    out.is_keyframe = 1
+  end
+  out.frame_size = size
+  out.width = width
+  out.height = height
+  out.strip_count = strips
+  if len >= 22 and strips > 0
+    out.first_strip_id = (data[10].to_u16 << 8) | data[11].to_u16
+    out.first_strip_size = (data[12].to_u16 << 8) | data[13].to_u16
+  end
+  true
+end
+
+# Microsoft Video 1 (MSVC / CRAM) Frame Decoder
+@[repr(C)]
+struct Msvc1DecodeResult
+  blocks_decoded: U32
+  skip_blocks: U32
+  solid_blocks: U32
+  two_color_blocks: U32
+end
+
+@[nogc]
+def decode_msvc1_frame8(src: Ptr[U8], src_len: Usize, width: Usize, height: Usize, dst: Ptr[U8], dst_len: Usize, out: Ptr[Msvc1DecodeResult]) -> Bool
+  if width == 0 or height == 0 or (width % 4) != 0 or (height % 4) != 0 or dst_len < width * height
+    return false
+  end
+  blocks_x = width / 4
+  blocks_y = height / 4
+  total_blocks = blocks_x * blocks_y
+  out.* = Msvc1DecodeResult.zero()
+  pos: Usize = 0
+  blk: Usize = 0
+  while blk < total_blocks and pos + 1 < src_len
+    byte_a = src[pos]
+    byte_b = src[pos + 1]
+    pos += 2
+    if byte_a == 0 and byte_b == 0 and pos >= src_len
+      break
+    end
+    if byte_b >= 0x84 and byte_b <= 0x87
+      skip = ((byte_b - 0x84).to_usize << 8) | byte_a.to_usize
+      blk += skip
+      out.skip_blocks += skip.to_u32
+    elsif byte_b >= 0x80 and byte_b <= 0x83
+      bx = (blk % blocks_x) * 4
+      by = (blk / blocks_x) * 4
+      dy: Usize = 0
+      while dy < 4
+        dx: Usize = 0
+        while dx < 4
+          dst[(by + dy) * width + bx + dx] = byte_a
+          dx += 1
+        end
+        dy += 1
+      end
+      blk += 1
+      out.solid_blocks += 1
+      out.blocks_decoded += 1
+    elsif byte_b < 0x80
+      if pos + 1 >= src_len
+        break
+      end
+      flags = byte_a.to_u16 | (byte_b.to_u16 << 8)
+      c1 = src[pos]
+      c0 = src[pos + 1]
+      pos += 2
+      bx = (blk % blocks_x) * 4
+      by = (blk / blocks_x) * 4
+      dy: Usize = 0
+      while dy < 4
+        dx: Usize = 0
+        while dx < 4
+          bit = (dy * 4 + dx).to_u16
+          if ((flags >> bit) & 1) != 0
+            dst[(by + dy) * width + bx + dx] = c1
+          else
+            dst[(by + dy) * width + bx + dx] = c0
+          end
+          dx += 1
+        end
+        dy += 1
+      end
+      blk += 1
+      out.two_color_blocks += 1
+      out.blocks_decoded += 1
+    else
+      break
+    end
+  end
+  true
+end
+
+# MPEG-2 Sequence Header Parser (0x000001B3)
+@[repr(C)]
+struct Mpeg2SequenceHeader
+  width: U16
+  height: U16
+  aspect_ratio_code: U8
+  frame_rate_code: U8
+  frame_rate_num: U32
+  frame_rate_den: U32
+  bitrate_bps: U32
+  vbv_buffer_size: U16
+  has_extension: U8
+  profile_and_level: U8
+  progressive_sequence: U8
+  chroma_format: U8
+end
+
+@[nogc]
+def parse_mpeg2_sequence_header(data: Ptr[U8], len: Usize, out: Ptr[Mpeg2SequenceHeader]) -> Bool
+  if len < 12
+    return false
+  end
+  found = false
+  off: Usize = 0
+  i: Usize = 0
+  while i + 12 <= len
+    if data[i] == 0x00 and data[i + 1] == 0x00 and data[i + 2] == 0x01 and data[i + 3] == 0xB3
+      off = i + 4
+      found = true
+      break
+    end
+    i += 1
+  end
+  if not found
+    return false
+  end
+  w = (data[off].to_u16 << 4) | ((data[off + 1] >> 4).to_u16)
+  h = ((data[off + 1] & 0x0F).to_u16 << 8) | data[off + 2].to_u16
+  aspect = data[off + 3] >> 4
+  fr_code = data[off + 3] & 0x0F
+  br_raw = (data[off + 4].to_u32 << 10) | (data[off + 5].to_u32 << 2) | (data[off + 6] >> 6).to_u32
+  vbv = ((data[off + 6] & 0x1F).to_u16 << 5) | (data[off + 7] >> 3).to_u16
+  fr_num: U32 = 0
+  fr_den: U32 = 1
+  if fr_code == 1
+    fr_num = 24000
+    fr_den = 1001
+  elsif fr_code == 2
+    fr_num = 24
+  elsif fr_code == 3
+    fr_num = 25
+  elsif fr_code == 4
+    fr_num = 30000
+    fr_den = 1001
+  elsif fr_code == 5
+    fr_num = 30
+  elsif fr_code == 6
+    fr_num = 50
+  elsif fr_code == 7
+    fr_num = 60000
+    fr_den = 1001
+  elsif fr_code == 8
+    fr_num = 60
+  end
+  out.* = Mpeg2SequenceHeader.zero()
+  out.width = w
+  out.height = h
+  out.aspect_ratio_code = aspect
+  out.frame_rate_code = fr_code
+  out.frame_rate_num = fr_num
+  out.frame_rate_den = fr_den
+  out.bitrate_bps = br_raw * 400
+  out.vbv_buffer_size = vbv
+  out.chroma_format = 1
+  j = off + 8
+  while j + 10 <= len
+    if data[j] == 0x00 and data[j + 1] == 0x00 and data[j + 2] == 0x01 and data[j + 3] == 0xB5
+      if (data[j + 4] >> 4) == 1
+        out.has_extension = 1
+        out.profile_and_level = ((data[j + 4] & 0x0F) << 4) | (data[j + 5] >> 4)
+        out.progressive_sequence = (data[j + 5] >> 3) & 1
+        out.chroma_format = (data[j + 5] >> 1) & 0x03
+      end
+      break
+    end
+    j += 1
+  end
+  true
+end
+
+# MP3 & ADTS AAC Frame Header Parsers
+@[repr(C)]
+struct Mp3FrameHeader
+  mpeg_version: U8
+  layer: U8
+  bitrate_kbps: U32
+  sample_rate_hz: U32
+  channels: U8
+  padding: U8
+  frame_size_bytes: U32
+end
+
+@[nogc]
+def parse_mp3_frame_header(data: Ptr[U8], len: Usize, out: Ptr[Mp3FrameHeader]) -> Bool
+  if len < 4
+    return false
+  end
+  if data[0] != 0xFF or (data[1] & 0xE0) != 0xE0
+    return false
+  end
+  ver_bits = (data[1] >> 3) & 0x03
+  layer_bits = (data[1] >> 1) & 0x03
+  if ver_bits == 1 or layer_bits != 1
+    return false
+  end
+  br_idx = (data[2] >> 4) & 0x0F
+  sr_idx = (data[2] >> 2) & 0x03
+  pad_bit = (data[2] >> 1) & 0x01
+  ch_mode = (data[3] >> 6) & 0x03
+  if br_idx == 0 or br_idx == 15 or sr_idx == 3
+    return false
+  end
+  m1_br = StaticArray[U32, 15].zero()
+  m1_br[1] = 32
+  m1_br[2] = 40
+  m1_br[3] = 48
+  m1_br[4] = 56
+  m1_br[5] = 64
+  m1_br[6] = 80
+  m1_br[7] = 96
+  m1_br[8] = 112
+  m1_br[9] = 128
+  m1_br[10] = 160
+  m1_br[11] = 192
+  m1_br[12] = 224
+  m1_br[13] = 256
+  m1_br[14] = 320
+  m2_br = StaticArray[U32, 15].zero()
+  m2_br[1] = 8
+  m2_br[2] = 16
+  m2_br[3] = 24
+  m2_br[4] = 32
+  m2_br[5] = 40
+  m2_br[6] = 48
+  m2_br[7] = 56
+  m2_br[8] = 64
+  m2_br[9] = 80
+  m2_br[10] = 96
+  m2_br[11] = 112
+  m2_br[12] = 128
+  m2_br[13] = 144
+  m2_br[14] = 160
+  m1_sr = StaticArray[U32, 3].zero()
+  m1_sr[0] = 44100
+  m1_sr[1] = 48000
+  m1_sr[2] = 32000
+  m2_sr = StaticArray[U32, 3].zero()
+  m2_sr[0] = 22050
+  m2_sr[1] = 24000
+  m2_sr[2] = 16000
+  is_m1 = ver_bits == 3
+  br = m2_br[br_idx.to_usize]
+  sr = m2_sr[sr_idx.to_usize]
+  coeff: U32 = 72000
+  if is_m1
+    br = m1_br[br_idx.to_usize]
+    sr = m1_sr[sr_idx.to_usize]
+    coeff = 144000
+  end
+  out.* = Mp3FrameHeader.zero()
+  if is_m1
+    out.mpeg_version = 1
+  else
+    out.mpeg_version = 2
+  end
+  out.layer = 3
+  out.bitrate_kbps = br
+  out.sample_rate_hz = sr
+  if ch_mode == 3
+    out.channels = 1
+  else
+    out.channels = 2
+  end
+  out.padding = pad_bit
+  out.frame_size_bytes = (coeff * br) / sr + pad_bit.to_u32
+  true
+end
+
+@[repr(C)]
+struct AacAdtsHeader
+  profile: U8
+  sample_rate_hz: U32
+  channels: U8
+  frame_length: U16
+end
+
+@[nogc]
+def parse_aac_adts_header(data: Ptr[U8], len: Usize, out: Ptr[AacAdtsHeader]) -> Bool
+  if len < 7
+    return false
+  end
+  if data[0] != 0xFF or (data[1] & 0xF0) != 0xF0
+    return false
+  end
+  profile = (data[2] >> 6) & 0x03
+  sr_idx = (data[2] >> 2) & 0x0F
+  if sr_idx >= 13
+    return false
+  end
+  sr_tbl = StaticArray[U32, 13].zero()
+  sr_tbl[0] = 96000
+  sr_tbl[1] = 88200
+  sr_tbl[2] = 64000
+  sr_tbl[3] = 48000
+  sr_tbl[4] = 44100
+  sr_tbl[5] = 32000
+  sr_tbl[6] = 24000
+  sr_tbl[7] = 22050
+  sr_tbl[8] = 16000
+  sr_tbl[9] = 12000
+  sr_tbl[10] = 11025
+  sr_tbl[11] = 8000
+  sr_tbl[12] = 7350
+  channels = ((data[2] & 0x01) << 2) | (data[3] >> 6)
+  flen = ((data[3] & 0x03).to_u16 << 11) | (data[4].to_u16 << 3) | (data[5] >> 5).to_u16
+  out.* = AacAdtsHeader.zero()
+  out.profile = profile + 1
+  out.sample_rate_hz = sr_tbl[sr_idx.to_usize]
+  out.channels = channels
+  out.frame_length = flen
+  true
+end
+
+# Little-endian readers
+@[nogc]
+def rd_u64_le(buf: Ptr[U8], off: Usize) -> U64
+  lo = sec.read_u32_le(sec.ptr_add(buf, off)).to_u64
+  hi = sec.read_u32_le(sec.ptr_add(buf, off + 4)).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def rd_guid_le(buf: Ptr[U8], off: Usize) -> Guid
+  p = sec.ptr_add(buf, off)
+  g = Guid.zero()
+  g.data1 = sec.read_u32_le(p)
+  g.data2 = sec.read_u16_le(sec.ptr_add(p, 4))
+  g.data3 = sec.read_u16_le(sec.ptr_add(p, 6))
+  i: Usize = 0
+  while i < 8
+    g.data4[i] = p[8 + i]
+    i += 1
+  end
+  g
+end
+
+# JPEG XR Header Parser
+@[repr(C)]
+struct JpegXrHeader
+  version: U8
+  ifd_offset: U32
+  width: U32
+  height: U32
+  image_offset: U32
+  image_byte_count: U32
+  entry_count: U16
+end
+
+@[nogc]
+def parse_jpeg_xr_header(data: Ptr[U8], len: Usize, out: Ptr[JpegXrHeader]) -> Bool
+  if len < 8
+    return false
+  end
+  if data[0] != 0x49 or data[1] != 0x49 or data[2] != 0xBC or data[3] != 0x01
+    return false
+  end
+  ifd_off = sec.read_u32_le(sec.ptr_add(data, 4))
+  out.* = JpegXrHeader.zero()
+  out.version = data[3]
+  out.ifd_offset = ifd_off
+  if ifd_off.to_usize + 2 > len
+    return true
+  end
+  count = sec.read_u16_le(sec.ptr_add(data, ifd_off.to_usize))
+  out.entry_count = count
+  pos = ifd_off.to_usize + 2
+  idx: U16 = 0
+  while idx < count
+    if pos + 12 > len
+      break
+    end
+    tag = sec.read_u16_le(sec.ptr_add(data, pos))
+    ftype = sec.read_u16_le(sec.ptr_add(data, pos + 2))
+    val_raw = sec.read_u32_le(sec.ptr_add(data, pos + 8))
+    val = val_raw
+    if ftype == 3
+      val = val_raw & 0xFFFF
+    end
+    if tag == 0xBC80
+      out.width = val
+    elsif tag == 0xBC81
+      out.height = val
+    elsif tag == 0xBCC0
+      out.image_offset = val
+    elsif tag == 0xBCC1
+      out.image_byte_count = val
+    end
+    pos += 12
+    idx += 1
+  end
+  true
+end
+
+# ASF Container Header Parser
+@[repr(C)]
+struct AsfHeaderInfo
+  header_size: U64
+  child_count: U32
+  file_size: U64
+  packet_count: U64
+  play_duration_100ns: U64
+  preroll_ms: U64
+  min_packet_size: U32
+  max_packet_size: U32
+  max_bitrate: U32
+  stream_count: U32
+  has_video: U8
+  has_audio: U8
+end
+
+@[nogc]
+def parse_asf_header(data: Ptr[U8], len: Usize, out: Ptr[AsfHeaderInfo]) -> Bool
+  if len < 30
+    return false
+  end
+  top_guid = rd_guid_le(data, 0)
+  hg = mt.asf_header_object_guid()
+  if not abi.guid_eql(&top_guid, &hg)
+    return false
+  end
+  hdr_size = rd_u64_le(data, 16)
+  child_count = sec.read_u32_le(sec.ptr_add(data, 24))
+  out.* = AsfHeaderInfo.zero()
+  out.header_size = hdr_size
+  out.child_count = child_count
+  limit = len
+  if hdr_size < len.to_u64
+    limit = hdr_size.to_usize
+  end
+  pos: Usize = 30
+  parsed: U32 = 0
+  fg = mt.asf_file_properties_guid()
+  sg = mt.asf_stream_properties_guid()
+  vg = mt.asf_video_media_guid()
+  ag = mt.asf_audio_media_guid()
+  while parsed < child_count and pos + 24 <= limit
+    obj_guid = rd_guid_le(data, pos)
+    obj_size = rd_u64_le(data, pos + 16)
+    if obj_size < 24 or pos.to_u64 + obj_size > limit.to_u64
+      break
+    end
+    if abi.guid_eql(&obj_guid, &fg) and obj_size >= 104
+      out.file_size = rd_u64_le(data, pos + 40)
+      out.packet_count = rd_u64_le(data, pos + 56)
+      out.play_duration_100ns = rd_u64_le(data, pos + 64)
+      out.preroll_ms = rd_u64_le(data, pos + 80)
+      out.min_packet_size = sec.read_u32_le(sec.ptr_add(data, pos + 92))
+      out.max_packet_size = sec.read_u32_le(sec.ptr_add(data, pos + 96))
+      out.max_bitrate = sec.read_u32_le(sec.ptr_add(data, pos + 100))
+    elsif abi.guid_eql(&obj_guid, &sg) and obj_size >= 78
+      stype = rd_guid_le(data, pos + 24)
+      out.stream_count += 1
+      if abi.guid_eql(&stype, &vg)
+        out.has_video = 1
+      end
+      if abi.guid_eql(&stype, &ag)
+        out.has_audio = 1
+      end
+    end
+    pos += obj_size.to_usize
+    parsed += 1
+  end
+  true
+end
+
+# RIFF / AVI Container Parser & AVIFile API
+@[repr(C)]
+struct AviStreamInfo
+  fcc_type: U32
+  fcc_handler: U32
+  scale: U32
+  rate: U32
+  length: U32
+  sample_size: U32
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct AviContainerInfo
+  microsec_per_frame: U32
+  max_bytes_per_sec: U32
+  flags: U32
+  total_frames: U32
+  stream_count: U32
+  width: U32
+  height: U32
+  streams: StaticArray[AviStreamInfo, 4]
+  parsed_streams: U32
+end
+
+@[repr(C)]
+struct AviFileInfoA
+  dw_max_bytes_per_sec: U32
+  dw_flags: U32
+  dw_caps: U32
+  dw_streams: U32
+  dw_suggested_buffer_size: U32
+  dw_width: U32
+  dw_height: U32
+  dw_scale: U32
+  dw_rate: U32
+  dw_length: U32
+  dw_edit_count: U32
+  sz_file_type: StaticArray[U8, 64]
+end
+
+@[repr(C)]
+struct AviFileInfoW
+  dw_max_bytes_per_sec: U32
+  dw_flags: U32
+  dw_caps: U32
+  dw_streams: U32
+  dw_suggested_buffer_size: U32
+  dw_width: U32
+  dw_height: U32
+  dw_scale: U32
+  dw_rate: U32
+  dw_length: U32
+  dw_edit_count: U32
+  sz_file_type: StaticArray[U16, 64]
+end
+
+@[repr(C)]
+struct AviFileHandle
+  in_use: U32
+  ref_count: U32
+  info: AviContainerInfo
+end
+
+g_avi_lock: U32 = 0
+g_avi_init_count: U32 = 0
+g_avi_pool: StaticArray[AviFileHandle, 16] = StaticArray[AviFileHandle, 16].zero()
+
+@[nogc]
+def fourcc_eql_str(p: Ptr[U8], s: String) -> Bool
+  if s.len != 4
+    return false
+  end
+  sp = s.cstr
+  p[0] == sp[0] and p[1] == sp[1] and p[2] == sp[2] and p[3] == sp[3]
+end
+
+@[nogc]
+def parse_riff_avi_header(data: Ptr[U8], len: Usize, out: Ptr[AviContainerInfo]) -> Bool
+  if len < 12
+    return false
+  end
+  if not fourcc_eql_str(data, "RIFF") or not fourcc_eql_str(sec.ptr_add(data, 8), "AVI ")
+    return false
+  end
+  out.* = AviContainerInfo.zero()
+  out.microsec_per_frame = 33333
+  found_avih = false
+  pos: Usize = 12
+  while pos + 8 <= len
+    fcc = sec.ptr_add(data, pos)
+    sz = sec.read_u32_le(sec.ptr_add(data, pos + 4)).to_usize
+    pos += 8
+    if pos + sz > len
+      break
+    end
+    descended = false
+    if fourcc_eql_str(fcc, "LIST") and sz >= 4
+      lt = sec.ptr_add(data, pos)
+      if fourcc_eql_str(lt, "hdrl") or fourcc_eql_str(lt, "strl")
+        pos += 4
+        descended = true
+      end
+    elsif fourcc_eql_str(fcc, "avih") and sz >= 40
+      out.microsec_per_frame = sec.read_u32_le(sec.ptr_add(data, pos + 0))
+      out.max_bytes_per_sec = sec.read_u32_le(sec.ptr_add(data, pos + 4))
+      out.flags = sec.read_u32_le(sec.ptr_add(data, pos + 12))
+      out.total_frames = sec.read_u32_le(sec.ptr_add(data, pos + 16))
+      out.stream_count = sec.read_u32_le(sec.ptr_add(data, pos + 24))
+      out.width = sec.read_u32_le(sec.ptr_add(data, pos + 32))
+      out.height = sec.read_u32_le(sec.ptr_add(data, pos + 36))
+      found_avih = true
+    elsif fourcc_eql_str(fcc, "strh") and sz >= 48
+      if out.parsed_streams < 4
+        idx = out.parsed_streams.to_usize
+        st = &out.streams[idx]
+        st.fcc_type = sec.read_u32_le(sec.ptr_add(data, pos + 0))
+        st.fcc_handler = sec.read_u32_le(sec.ptr_add(data, pos + 4))
+        st.scale = sec.read_u32_le(sec.ptr_add(data, pos + 20))
+        st.rate = sec.read_u32_le(sec.ptr_add(data, pos + 24))
+        st.length = sec.read_u32_le(sec.ptr_add(data, pos + 32))
+        st.sample_size = sec.read_u32_le(sec.ptr_add(data, pos + 44))
+        st.width = out.width
+        st.height = out.height
+        out.parsed_streams += 1
+      end
+    end
+    if not descended
+      pos += sz + (sz & 1)
+    end
+  end
+  found_avih
+end
+
+@[nogc]
+def avi_file_init() -> Void
+  abi.spin_lock(&g_avi_lock)
+  g_avi_init_count += 1
+  abi.spin_unlock(&g_avi_lock)
+end
+
+@[nogc]
+def avi_file_exit() -> Void
+  abi.spin_lock(&g_avi_lock)
+  if g_avi_init_count > 0
+    g_avi_init_count -= 1
+  end
+  abi.spin_unlock(&g_avi_lock)
+end
+
+@[nogc]
+def avi_alloc_slot(parsed: Ptr[AviContainerInfo], pp_file: Ptr[Ptr[Void]?]?) -> I32
+  if pp_file == nil
+    return mt.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_file)
+  out.* = nil
+  abi.spin_lock(&g_avi_lock)
+  i: Usize = 0
+  while i < 16
+    if g_avi_pool[i].in_use == 0
+      slot = &g_avi_pool[i]
+      slot.* = AviFileHandle.zero()
+      slot.in_use = 1
+      (&slot.ref_count).atomic_store(1, abi.ord_release)
+      slot.info = parsed.*
+      abi.spin_unlock(&g_avi_lock)
+      out.* = bitcast[Ptr[Void]?](slot)
+      return mt.avierr_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_avi_lock)
+  mt.avierr_memory
+end
+
+@[nogc]
+def avi_file_open_from_memory(data: Ptr[U8], len: Usize, pp_file: Ptr[Ptr[Void]?]?) -> I32
+  if pp_file == nil
+    return mt.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_file).* = nil
+  parsed = AviContainerInfo.zero()
+  if not parse_riff_avi_header(data, len, &parsed)
+    return mt.avierr_badformat
+  end
+  avi_alloc_slot(&parsed, pp_file)
+end
+
+@[nogc]
+def avi_file_open_default(pp_file: Ptr[Ptr[Void]?]?) -> I32
+  parsed = AviContainerInfo.zero()
+  parsed.microsec_per_frame = 33333
+  parsed.stream_count = 1
+  parsed.width = 640
+  parsed.height = 480
+  avi_alloc_slot(&parsed, pp_file)
+end
+
+@[nogc]
+def avi_file_add_ref(p_file: Ptr[Void]?) -> U32
+  if p_file == nil
+    return 0
+  end
+  h = bitcast[Ptr[AviFileHandle]](p_file)
+  (&h.ref_count).atomic_add(1, abi.ord_acq_rel) + 1
+end
+
+@[nogc]
+def avi_file_release(p_file: Ptr[Void]?) -> U32
+  if p_file == nil
+    return 0
+  end
+  obj = bitcast[Ptr[AviFileHandle]](p_file)
+  prev = (&obj.ref_count).atomic_sub(1, abi.ord_acq_rel)
+  if prev <= 1
+    abi.spin_lock(&g_avi_lock)
+    obj.in_use = 0
+    abi.spin_unlock(&g_avi_lock)
+    return 0
+  end
+  prev - 1
+end
+
+@[nogc]
+def avi_file_fill_info_a(p_file: Ptr[Void]?, p_info: Ptr[AviFileInfoA]?) -> I32
+  if p_file == nil
+    return mt.e_handle
+  end
+  if p_info == nil
+    return mt.e_pointer
+  end
+  obj = bitcast[Ptr[AviFileHandle]](p_file)
+  out = bitcast[Ptr[AviFileInfoA]](p_info)
+  out.* = AviFileInfoA.zero()
+  out.dw_max_bytes_per_sec = obj.info.max_bytes_per_sec
+  out.dw_flags = obj.info.flags
+  out.dw_streams = obj.info.stream_count
+  out.dw_width = obj.info.width
+  out.dw_height = obj.info.height
+  if obj.info.parsed_streams > 0
+    out.dw_scale = obj.info.streams[0].scale
+    out.dw_rate = obj.info.streams[0].rate
+  else
+    out.dw_scale = 1
+    out.dw_rate = 30
+  end
+  out.dw_length = obj.info.total_frames
+  label = "Vodka AVI Media File"
+  sec.mem_copy(&out.sz_file_type[0], label.cstr, label.len)
+  mt.avierr_ok
+end
+
+@[nogc]
+def avi_file_fill_info_w(p_file: Ptr[Void]?, p_info: Ptr[AviFileInfoW]?) -> I32
+  if p_file == nil
+    return mt.e_handle
+  end
+  if p_info == nil
+    return mt.e_pointer
+  end
+  obj = bitcast[Ptr[AviFileHandle]](p_file)
+  out = bitcast[Ptr[AviFileInfoW]](p_info)
+  out.* = AviFileInfoW.zero()
+  out.dw_max_bytes_per_sec = obj.info.max_bytes_per_sec
+  out.dw_flags = obj.info.flags
+  out.dw_streams = obj.info.stream_count
+  out.dw_width = obj.info.width
+  out.dw_height = obj.info.height
+  if obj.info.parsed_streams > 0
+    out.dw_scale = obj.info.streams[0].scale
+    out.dw_rate = obj.info.streams[0].rate
+  else
+    out.dw_scale = 1
+    out.dw_rate = 30
+  end
+  out.dw_length = obj.info.total_frames
+  _ = utf16.str_to_utf16_buf("Vodka AVI Media File", &out.sz_file_type[0], 64)
+  mt.avierr_ok
+end
+
+# Video for Windows ICM & DrawDib
+@[repr(C)]
+struct BitmapInfoHeader
+  bi_size: U32
+  bi_width: I32
+  bi_height: I32
+  bi_planes: U16
+  bi_bit_count: U16
+  bi_compression: U32
+  bi_size_image: U32
+  bi_x_pels_per_meter: I32
+  bi_y_pels_per_meter: I32
+  bi_clr_used: U32
+  bi_clr_important: U32
+end
+
+@[repr(C)]
+struct IcInfoStruct
+  dw_size: U32
+  fcc_type: U32
+  fcc_handler: U32
+  dw_flags: U32
+  dw_version: U32
+  dw_version_icm: U32
+  sz_name: StaticArray[U16, 16]
+  sz_description: StaticArray[U16, 128]
+  sz_driver: StaticArray[U16, 128]
+end
+
+@[repr(C)]
+struct IcDecompressParams
+  dw_flags: U32
+  lpbi_input: Ptr[BitmapInfoHeader]?
+  lp_input: Ptr[U8]?
+  lpbi_output: Ptr[BitmapInfoHeader]?
+  lp_output: Ptr[U8]?
+  ckid: U32
+end
+
+@[repr(C)]
+struct IcHandle
+  in_use: U32
+  fcc_type: U32
+  fcc_handler: U32
+  mode: U32
+  begun: U8
+end
+
+g_ic_lock: U32 = 0
+g_ic_pool: StaticArray[IcHandle, 24] = StaticArray[IcHandle, 24].zero()
+
+@[nogc]
+def canonical_handler(fcc: U32) -> U32
+  if fcc == mt.fourcc_rle8 or fcc == mt.fourcc_rle4 or fcc == mt.fourcc_mrle or fcc == mt.fourcc_mrle_upper
+    return mt.fourcc_mrle
+  end
+  if fcc == mt.fourcc_cvid or fcc == mt.fourcc_cvid_upper
+    return mt.fourcc_cvid
+  end
+  if fcc == mt.fourcc_msvc or fcc == mt.fourcc_msvc_upper or fcc == mt.fourcc_cram or fcc == mt.fourcc_cram_lower
+    return mt.fourcc_msvc
+  end
+  fcc
+end
+
+@[nogc]
+def fill_codec_ic_info(fcc_handler: U32, info: Ptr[IcInfoStruct]) -> Bool
+  canon = canonical_handler(fcc_handler)
+  info.* = IcInfoStruct.zero()
+  info.dw_size = sizeof[IcInfoStruct]().to_u32
+  info.fcc_type = mt.fourcc_vidc
+  info.fcc_handler = canon
+  info.dw_version = 0x00010000
+  info.dw_version_icm = 0x00000104
+  if canon == mt.fourcc_mrle
+    _ = utf16.str_to_utf16_buf("MRLE", &info.sz_name[0], 16)
+    _ = utf16.str_to_utf16_buf("Vodka RLE8/RLE4 Video Codec", &info.sz_description[0], 128)
+    _ = utf16.str_to_utf16_buf("msrle32.dll", &info.sz_driver[0], 128)
+    return true
+  elsif canon == mt.fourcc_cvid
+    _ = utf16.str_to_utf16_buf("CVID", &info.sz_name[0], 16)
+    _ = utf16.str_to_utf16_buf("Vodka Cinepak Video Codec", &info.sz_description[0], 128)
+    _ = utf16.str_to_utf16_buf("iccvid.dll", &info.sz_driver[0], 128)
+    return true
+  elsif canon == mt.fourcc_msvc
+    _ = utf16.str_to_utf16_buf("MSVC", &info.sz_name[0], 16)
+    _ = utf16.str_to_utf16_buf("Vodka Video 1 (CRAM) Codec", &info.sz_description[0], 128)
+    _ = utf16.str_to_utf16_buf("msvidc32.dll", &info.sz_driver[0], 128)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def ic_open(fcc_type: U32, fcc_handler: U32, mode: U32) -> Ptr[Void]?
+  canon = canonical_handler(fcc_handler)
+  if canon != mt.fourcc_mrle and canon != mt.fourcc_cvid and canon != mt.fourcc_msvc
+    return nil
+  end
+  abi.spin_lock(&g_ic_lock)
+  i: Usize = 0
+  while i < 24
+    if g_ic_pool[i].in_use == 0
+      slot = &g_ic_pool[i]
+      slot.* = IcHandle.zero()
+      slot.in_use = 1
+      slot.fcc_type = fcc_type
+      slot.fcc_handler = canon
+      slot.mode = mode
+      abi.spin_unlock(&g_ic_lock)
+      return bitcast[Ptr[Void]?](slot)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ic_lock)
+  nil
+end
+
+@[nogc]
+def ic_close(hic: Ptr[Void]?) -> Isize
+  if hic == nil
+    return mt.icerr_badhandle
+  end
+  h = bitcast[Ptr[IcHandle]](hic)
+  abi.spin_lock(&g_ic_lock)
+  h.in_use = 0
+  abi.spin_unlock(&g_ic_lock)
+  mt.icerr_ok
+end
+
+@[nogc]
+def abs_i32_usize(v: I32) -> Usize
+  if v < 0
+    return (-v).to_usize
+  end
+  v.to_usize
+end
+
+@[nogc]
+def ic_dispatch_message(fcc_handler: U32, msg: U32, lparam1: Usize, lparam2: Usize) -> Isize
+  canon = canonical_handler(fcc_handler)
+  if msg == mt.drv_load or msg == mt.drv_enable or msg == mt.drv_open or msg == mt.drv_close or msg == mt.drv_disable or msg == mt.drv_free
+    return 1
+  elsif msg == mt.drv_queryconfigure
+    return 0
+  elsif msg == mt.icm_getinfo
+    sz = sizeof[IcInfoStruct]()
+    if lparam1 == 0
+      return sz.to_isize
+    end
+    if lparam2 < sz
+      return 0
+    end
+    info = bitcast[Ptr[IcInfoStruct]](lparam1)
+    if fill_codec_ic_info(canon, info)
+      return sz.to_isize
+    end
+    return 0
+  elsif msg == mt.icm_decompress_query or msg == mt.icm_decompress_begin or msg == mt.icm_decompress_end or msg == mt.icm_compress_query or msg == mt.icm_compress_begin or msg == mt.icm_compress_end
+    return mt.icerr_ok
+  elsif msg == mt.icm_decompress
+    if lparam1 == 0
+      return mt.icerr_badparam
+    end
+    p = bitcast[Ptr[IcDecompressParams]](lparam1)
+    if p.lpbi_input == nil or p.lpbi_output == nil or p.lp_input == nil or p.lp_output == nil
+      return mt.icerr_badparam
+    end
+    bi_in = bitcast[Ptr[BitmapInfoHeader]](p.lpbi_input)
+    bi_out = bitcast[Ptr[BitmapInfoHeader]](p.lpbi_output)
+    src_ptr = bitcast[Ptr[U8]](p.lp_input)
+    dst_ptr = bitcast[Ptr[U8]](p.lp_output)
+    w = abs_i32_usize(bi_in.bi_width)
+    h = abs_i32_usize(bi_in.bi_height)
+    src_len = bi_in.bi_size_image.to_usize
+    dst_len = w * h
+    if bi_out.bi_size_image > 0
+      dst_len = bi_out.bi_size_image.to_usize
+    end
+    if canon == mt.fourcc_mrle
+      ok = false
+      if bi_in.bi_bit_count == 4
+        ok = decompress_rle4(src_ptr, src_len, w, h, dst_ptr, dst_len)
+      else
+        ok = decompress_rle8(src_ptr, src_len, w, h, dst_ptr, dst_len)
+      end
+      if ok
+        return mt.icerr_ok
+      end
+      return mt.icerr_badformat
+    elsif canon == mt.fourcc_msvc
+      mres = Msvc1DecodeResult.zero()
+      if decode_msvc1_frame8(src_ptr, src_len, w, h, dst_ptr, dst_len, &mres)
+        return mt.icerr_ok
+      end
+      return mt.icerr_badformat
+    elsif canon == mt.fourcc_cvid
+      chdr = CinepakFrameHeader.zero()
+      if parse_cinepak_frame_header(src_ptr, src_len, &chdr)
+        return mt.icerr_ok
+      end
+      return mt.icerr_badformat
+    end
+    return mt.icerr_unsupported
+  end
+  mt.icerr_unsupported
+end
+
+@[nogc]
+def ic_send_message(hic: Ptr[Void]?, msg: U32, dw1: Usize, dw2: Usize) -> Isize
+  if hic == nil
+    return mt.icerr_badhandle
+  end
+  h = bitcast[Ptr[IcHandle]](hic)
+  if h.in_use == 0
+    return mt.icerr_badhandle
+  end
+  if msg == mt.icm_decompress_begin
+    h.begun = 1
+  end
+  if msg == mt.icm_decompress_end
+    h.begun = 0
+  end
+  ic_dispatch_message(h.fcc_handler, msg, dw1, dw2)
+end
+
+# DrawDib pool
+@[repr(C)]
+struct DrawDibHandle
+  in_use: U32
+  begun: U8
+  width: I32
+  height: I32
+  draw_count: U32
+end
+
+g_dd_lock: U32 = 0
+g_dd_pool: StaticArray[DrawDibHandle, 16] = StaticArray[DrawDibHandle, 16].zero()
+
+@[nogc]
+def draw_dib_open() -> Ptr[Void]?
+  abi.spin_lock(&g_dd_lock)
+  i: Usize = 0
+  while i < 16
+    if g_dd_pool[i].in_use == 0
+      slot = &g_dd_pool[i]
+      slot.* = DrawDibHandle.zero()
+      slot.in_use = 1
+      abi.spin_unlock(&g_dd_lock)
+      return bitcast[Ptr[Void]?](slot)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dd_lock)
+  nil
+end
+
+@[nogc]
+def draw_dib_close(hdd: Ptr[Void]?) -> I32
+  if hdd == nil
+    return 0
+  end
+  h = bitcast[Ptr[DrawDibHandle]](hdd)
+  abi.spin_lock(&g_dd_lock)
+  h.in_use = 0
+  abi.spin_unlock(&g_dd_lock)
+  1
+end

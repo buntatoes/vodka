@@ -1,0 +1,985 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Kernel Security Support Provider driver (ksecdd.sys).
+# Provides SystemPrng, SSPI credential/context lifecycle, HMAC-SHA256 message
+# signing/verification, ChaCha20+MAC message sealing, well-known SID lookup,
+# kernel BCrypt helpers, and LSA logon process registration.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/hl_crypto" as hc
+import "core/sec_types" as st
+import "core/sec_crypto" as sc
+import "drivers/drv_util" as drv
+
+@[repr(C)]
+struct SecHandle
+  dw_lower: Usize
+  dw_upper: Usize
+end
+
+@[repr(C)]
+struct SecBuffer
+  cb_buffer: U32
+  buffer_type: U32
+  pv_buffer: Ptr[U8]?
+end
+
+@[repr(C)]
+struct SecBufferDesc
+  ul_version: U32
+  c_buffers: U32
+  p_buffers: Ptr[SecBuffer]?
+end
+
+@[repr(C)]
+struct SecPkgContextSizes
+  cb_max_token: U32
+  cb_max_signature: U32
+  cb_block_size: U32
+  cb_security_trailer: U32
+end
+
+const max_creds: Usize = 16
+const max_ctxs: Usize = 16
+const max_hashes: Usize = 32
+const max_lsa: Usize = 8
+
+struct CredSlot
+  in_use: Bool
+  use_flags: U32
+  pkg_name_len: Usize
+  pkg_name: StaticArray[U16, 32]
+end
+
+struct SecCtxSlot
+  in_use: Bool
+  established: Bool
+  session_key: StaticArray[U8, 32]
+  seq_no: U32
+end
+
+struct KsecHashSlot
+  in_use: Bool
+  is_sha512: Bool
+  sha256: sc.Sha256Ctx
+  sha512: sc.Sha512Ctx
+end
+
+g_lock: U32 = 0
+g_creds: StaticArray[CredSlot, 16] = StaticArray[CredSlot, 16].zero()
+g_ctxs: StaticArray[SecCtxSlot, 16] = StaticArray[SecCtxSlot, 16].zero()
+g_hashes: StaticArray[KsecHashSlot, 32] = StaticArray[KsecHashSlot, 32].zero()
+g_lsa_active: StaticArray[Bool, 8] = StaticArray[Bool, 8].zero()
+g_prng: hc.ChaChaRngState = hc.ChaChaRngState.zero()
+
+g_sid_everyone: StaticArray[U8, 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+g_sid_local_system: StaticArray[U8, 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]
+g_sid_admins: StaticArray[U8, 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0]
+
+@[nogc]
+def find_ctx(h: Ptr[SecHandle]?) -> Ptr[SecCtxSlot]?
+  if h == nil
+    return nil
+  end
+  ph = bitcast[Ptr[SecHandle]](h)
+  if ph.dw_lower < 0x53430001
+    return nil
+  end
+  idx = ph.dw_lower - 0x53430001
+  if idx >= max_ctxs or !g_ctxs[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[SecCtxSlot]?](&g_ctxs[idx])
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("SystemPrng")]
+@[callconv("winapi")]
+@[nogc]
+def system_prng(random_data: Ptr[U8]?, random_data_length: Usize) -> U8
+  if random_data == nil
+    return 0
+  end
+  abi.spin_lock(&g_lock)
+  hc.chacha20_prng_fill(&g_prng, bitcast[Ptr[U8]](random_data), random_data_length)
+  abi.spin_unlock(&g_lock)
+  1
+end
+
+@[export("AcquireCredentialsHandleW")]
+@[callconv("winapi")]
+@[nogc]
+def acquire_credentials_handle_w(
+  _psz_principal: Ptr[drv.DrvUnicodeString]?,
+  psz_package: Ptr[drv.DrvUnicodeString]?,
+  f_credential_use: U32,
+  _pv_logon_id: Ptr[Void]?,
+  _p_auth_data: Ptr[Void]?,
+  _p_get_key_fn: Ptr[Void]?,
+  _pv_get_key_arg: Ptr[Void]?,
+  ph_credential: Ptr[SecHandle]?,
+  pts_expiry: Ptr[I64]?
+) -> I32
+  if ph_credential == nil
+    return drv.sec_e_invalid_handle
+  end
+  out = bitcast[Ptr[SecHandle]](ph_credential)
+
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_creds
+    slot = &g_creds[idx]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[CredSlot]())
+      slot.in_use = true
+      slot.use_flags = f_credential_use
+      if psz_package != nil
+        pkg = bitcast[Ptr[drv.DrvUnicodeString]](psz_package)
+        if pkg.buffer != nil
+          units = drv.unicode_unit_len(pkg)
+          n = st.min_usize(units, 32)
+          pb = bitcast[Ptr[U16]](pkg.buffer)
+          i: Usize = 0
+          while i < n
+            slot.pkg_name[i] = pb[i]
+            i += 1
+          end
+          slot.pkg_name_len = n
+        end
+      end
+      out.* = SecHandle.new(0x534B0001 + idx, 0x4B534543)
+      if pts_expiry != nil
+        bitcast[Ptr[I64]](pts_expiry).* = 0x7FFFFFFFFFFFFFFF
+      end
+      abi.spin_unlock(&g_lock)
+      return drv.sec_e_ok
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.sec_e_insufficient_memory
+end
+
+@[export("FreeCredentialsHandle")]
+@[callconv("winapi")]
+@[nogc]
+def free_credentials_handle(ph_credential: Ptr[SecHandle]?) -> I32
+  if ph_credential == nil
+    return drv.sec_e_invalid_handle
+  end
+  h = bitcast[Ptr[SecHandle]](ph_credential)
+  if h.dw_lower < 0x534B0001
+    return drv.sec_e_invalid_handle
+  end
+  idx = h.dw_lower - 0x534B0001
+  abi.spin_lock(&g_lock)
+  if idx >= max_creds or !g_creds[idx].in_use
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_invalid_handle
+  end
+  g_creds[idx].in_use = false
+  h.* = SecHandle.zero()
+  abi.spin_unlock(&g_lock)
+  drv.sec_e_ok
+end
+
+@[export("InitializeSecurityContextW")]
+@[callconv("winapi")]
+@[nogc]
+def initialize_security_context_w(
+  _ph_credential: Ptr[SecHandle]?,
+  ph_context: Ptr[SecHandle]?,
+  _psz_target_name: Ptr[drv.DrvUnicodeString]?,
+  f_context_req: U32,
+  _reserved1: U32,
+  _target_data_rep: U32,
+  _p_input: Ptr[SecBufferDesc]?,
+  _reserved2: U32,
+  ph_new_context: Ptr[SecHandle]?,
+  p_output: Ptr[SecBufferDesc]?,
+  pf_context_attr: Ptr[U32]?,
+  pts_expiry: Ptr[I64]?
+) -> I32
+  out_hp = ph_new_context
+  if out_hp == nil
+    out_hp = ph_context
+  end
+  if out_hp == nil
+    return drv.sec_e_invalid_handle
+  end
+  out_h = bitcast[Ptr[SecHandle]](out_hp)
+
+  abi.spin_lock(&g_lock)
+  slot_p = find_ctx(ph_context)
+  handle_val: Usize = 0
+  if ph_context != nil
+    handle_val = bitcast[Ptr[SecHandle]](ph_context).dw_lower
+  end
+  if slot_p == nil
+    idx: Usize = 0
+    while idx < max_ctxs
+      s = &g_ctxs[idx]
+      if !s.in_use
+        st.mem_zero(bitcast[Ptr[U8]](s), sizeof[SecCtxSlot]())
+        s.in_use = true
+        s.established = true
+        s.seq_no = 1
+        hc.chacha20_prng_fill(&g_prng, &s.session_key[0], 32)
+        slot_p = bitcast[Ptr[SecCtxSlot]?](s)
+        handle_val = 0x53430001 + idx
+        break
+      end
+      idx += 1
+    end
+  end
+  if slot_p == nil
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_insufficient_memory
+  end
+  ctx = bitcast[Ptr[SecCtxSlot]](slot_p)
+  ctx.established = true
+  abi.spin_unlock(&g_lock)
+
+  out_h.* = SecHandle.new(handle_val, 0x53535049)
+  if pf_context_attr != nil
+    bitcast[Ptr[U32]](pf_context_attr).* = f_context_req
+  end
+  if pts_expiry != nil
+    bitcast[Ptr[I64]](pts_expiry).* = 0x7FFFFFFFFFFFFFFF
+  end
+
+  if p_output != nil
+    desc = bitcast[Ptr[SecBufferDesc]](p_output)
+    if desc.p_buffers != nil
+      bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+      i: Usize = 0
+      while i < desc.c_buffers.to_usize
+        if bufs[i].buffer_type == 2 and bufs[i].pv_buffer != nil and bufs[i].cb_buffer >= 8
+          st.mem_copy(bitcast[Ptr[U8]](bufs[i].pv_buffer), "VDKTOK01".cstr, 8)
+          bufs[i].cb_buffer = 8
+        end
+        i += 1
+      end
+    end
+  end
+  drv.sec_e_ok
+end
+
+@[export("AcceptSecurityContext")]
+@[callconv("winapi")]
+@[nogc]
+def accept_security_context(
+  ph_credential: Ptr[SecHandle]?,
+  ph_context: Ptr[SecHandle]?,
+  p_input: Ptr[SecBufferDesc]?,
+  f_context_req: U32,
+  target_data_rep: U32,
+  ph_new_context: Ptr[SecHandle]?,
+  p_output: Ptr[SecBufferDesc]?,
+  pf_context_attr: Ptr[U32]?,
+  pts_expiry: Ptr[I64]?
+) -> I32
+  initialize_security_context_w(
+    ph_credential,
+    ph_context,
+    nil,
+    f_context_req,
+    0,
+    target_data_rep,
+    p_input,
+    0,
+    ph_new_context,
+    p_output,
+    pf_context_attr,
+    pts_expiry
+  )
+end
+
+@[export("CompleteAuthToken")]
+@[callconv("winapi")]
+@[nogc]
+def complete_auth_token(ph_context: Ptr[SecHandle]?, _p_token: Ptr[SecBufferDesc]?) -> I32
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  abi.spin_unlock(&g_lock)
+  if cp == nil
+    return drv.sec_e_invalid_handle
+  end
+  drv.sec_e_ok
+end
+
+@[export("DeleteSecurityContext")]
+@[callconv("winapi")]
+@[nogc]
+def delete_security_context(ph_context: Ptr[SecHandle]?) -> I32
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  if cp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_invalid_handle
+  end
+  hc.secure_zero(bitcast[Ptr[U8]](cp), sizeof[SecCtxSlot]())
+  abi.spin_unlock(&g_lock)
+  if ph_context != nil
+    bitcast[Ptr[SecHandle]](ph_context).* = SecHandle.zero()
+  end
+  drv.sec_e_ok
+end
+
+@[export("QueryContextAttributesW")]
+@[callconv("winapi")]
+@[nogc]
+def query_context_attributes_w(ph_context: Ptr[SecHandle]?, ul_attribute: U32, p_buffer: Ptr[Void]?) -> I32
+  if p_buffer == nil
+    return drv.sec_e_buffer_too_small
+  end
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  abi.spin_unlock(&g_lock)
+  if cp == nil
+    return drv.sec_e_invalid_handle
+  end
+  if ul_attribute == 0
+    sizes = bitcast[Ptr[SecPkgContextSizes]](p_buffer)
+    sizes.cb_max_token = 1024
+    sizes.cb_max_signature = 32
+    sizes.cb_block_size = 16
+    sizes.cb_security_trailer = 32
+    return drv.sec_e_ok
+  end
+  drv.sec_e_unsupported_function
+end
+
+@[export("MakeSignature")]
+@[callconv("winapi")]
+@[nogc]
+def make_signature(
+  ph_context: Ptr[SecHandle]?,
+  _f_qop: U32,
+  p_message: Ptr[SecBufferDesc]?,
+  message_seq_no: U32
+) -> I32
+  if p_message == nil
+    return drv.sec_e_invalid_token
+  end
+  desc = bitcast[Ptr[SecBufferDesc]](p_message)
+  if desc.p_buffers == nil
+    return drv.sec_e_invalid_token
+  end
+  bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  if cp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_invalid_handle
+  end
+  skey = bitcast[Ptr[SecCtxSlot]](cp).session_key
+  abi.spin_unlock(&g_lock)
+
+  mac = hc.HmacSha256Ctx.zero()
+  hc.hmac_sha256_init(&mac, bitcast[Ptr[U8]?](&skey[0]), 32)
+  seq_le = StaticArray[U8, 4].zero()
+  st.write_u32_le(&seq_le[0], message_seq_no)
+  hc.hmac_sha256_update(&mac, &seq_le[0], 4)
+
+  tok_p: Ptr[SecBuffer]? = nil
+  i: Usize = 0
+  while i < desc.c_buffers.to_usize
+    if bufs[i].buffer_type == 1 and bufs[i].pv_buffer != nil
+      hc.hmac_sha256_update(&mac, bitcast[Ptr[U8]](bufs[i].pv_buffer), bufs[i].cb_buffer.to_usize)
+    elsif bufs[i].buffer_type == 2
+      tok_p = bitcast[Ptr[SecBuffer]?](&bufs[i])
+    end
+    i += 1
+  end
+
+  if tok_p == nil
+    hc.secure_zero(&skey[0], 32)
+    return drv.sec_e_invalid_token
+  end
+  tb = bitcast[Ptr[SecBuffer]](tok_p)
+  if tb.pv_buffer == nil or tb.cb_buffer < 32
+    hc.secure_zero(&skey[0], 32)
+    return drv.sec_e_buffer_too_small
+  end
+  tag = StaticArray[U8, 32].zero()
+  hc.hmac_sha256_final(&mac, &tag[0])
+  st.mem_copy(bitcast[Ptr[U8]](tb.pv_buffer), &tag[0], 32)
+  tb.cb_buffer = 32
+  hc.secure_zero(&skey[0], 32)
+  drv.sec_e_ok
+end
+
+@[export("VerifySignature")]
+@[callconv("winapi")]
+@[nogc]
+def verify_signature(
+  ph_context: Ptr[SecHandle]?,
+  p_message: Ptr[SecBufferDesc]?,
+  message_seq_no: U32,
+  pf_qop: Ptr[U32]?
+) -> I32
+  if p_message == nil
+    return drv.sec_e_invalid_token
+  end
+  desc = bitcast[Ptr[SecBufferDesc]](p_message)
+  if desc.p_buffers == nil
+    return drv.sec_e_invalid_token
+  end
+  bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  if cp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_invalid_handle
+  end
+  skey = bitcast[Ptr[SecCtxSlot]](cp).session_key
+  abi.spin_unlock(&g_lock)
+
+  mac = hc.HmacSha256Ctx.zero()
+  hc.hmac_sha256_init(&mac, bitcast[Ptr[U8]?](&skey[0]), 32)
+  seq_le = StaticArray[U8, 4].zero()
+  st.write_u32_le(&seq_le[0], message_seq_no)
+  hc.hmac_sha256_update(&mac, &seq_le[0], 4)
+
+  tok_p: Ptr[SecBuffer]? = nil
+  i: Usize = 0
+  while i < desc.c_buffers.to_usize
+    if bufs[i].buffer_type == 1 and bufs[i].pv_buffer != nil
+      hc.hmac_sha256_update(&mac, bitcast[Ptr[U8]](bufs[i].pv_buffer), bufs[i].cb_buffer.to_usize)
+    elsif bufs[i].buffer_type == 2
+      tok_p = bitcast[Ptr[SecBuffer]?](&bufs[i])
+    end
+    i += 1
+  end
+
+  if tok_p == nil
+    hc.secure_zero(&skey[0], 32)
+    return drv.sec_e_invalid_token
+  end
+  tb = bitcast[Ptr[SecBuffer]](tok_p)
+  if tb.pv_buffer == nil or tb.cb_buffer < 32
+    hc.secure_zero(&skey[0], 32)
+    return drv.sec_e_invalid_token
+  end
+  expected = StaticArray[U8, 32].zero()
+  hc.hmac_sha256_final(&mac, &expected[0])
+  ok = hc.timing_safe_eql(&expected[0], bitcast[Ptr[U8]](tb.pv_buffer), 32)
+  hc.secure_zero(&skey[0], 32)
+  if !ok
+    return drv.sec_e_message_altered
+  end
+  if pf_qop != nil
+    bitcast[Ptr[U32]](pf_qop).* = 0
+  end
+  drv.sec_e_ok
+end
+
+@[export("EncryptMessage")]
+@[callconv("winapi")]
+@[nogc]
+def encrypt_message(
+  ph_context: Ptr[SecHandle]?,
+  f_qop: U32,
+  p_message: Ptr[SecBufferDesc]?,
+  message_seq_no: U32
+) -> I32
+  if p_message == nil
+    return drv.sec_e_invalid_token
+  end
+  desc = bitcast[Ptr[SecBufferDesc]](p_message)
+  if desc.p_buffers == nil
+    return drv.sec_e_invalid_token
+  end
+  bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  if cp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_invalid_handle
+  end
+  skey = bitcast[Ptr[SecCtxSlot]](cp).session_key
+  abi.spin_unlock(&g_lock)
+
+  nonce = StaticArray[U8, 12].zero()
+  st.write_u32_le(&nonce[0], message_seq_no)
+  i: Usize = 0
+  while i < desc.c_buffers.to_usize
+    if bufs[i].buffer_type == 1 and bufs[i].pv_buffer != nil
+      p = bitcast[Ptr[U8]](bufs[i].pv_buffer)
+      hc.chacha20_ietf_xor(p, p, bufs[i].cb_buffer.to_usize, 1, &skey[0], &nonce[0])
+    end
+    i += 1
+  end
+  hc.secure_zero(&skey[0], 32)
+  make_signature(ph_context, f_qop, p_message, message_seq_no)
+end
+
+@[export("DecryptMessage")]
+@[callconv("winapi")]
+@[nogc]
+def decrypt_message(
+  ph_context: Ptr[SecHandle]?,
+  p_message: Ptr[SecBufferDesc]?,
+  message_seq_no: U32,
+  pf_qop: Ptr[U32]?
+) -> I32
+  ver = verify_signature(ph_context, p_message, message_seq_no, pf_qop)
+  if ver != drv.sec_e_ok
+    return ver
+  end
+  if p_message == nil
+    return drv.sec_e_invalid_token
+  end
+  desc = bitcast[Ptr[SecBufferDesc]](p_message)
+  if desc.p_buffers == nil
+    return drv.sec_e_invalid_token
+  end
+  bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+
+  abi.spin_lock(&g_lock)
+  cp = find_ctx(ph_context)
+  if cp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.sec_e_invalid_handle
+  end
+  skey = bitcast[Ptr[SecCtxSlot]](cp).session_key
+  abi.spin_unlock(&g_lock)
+
+  nonce = StaticArray[U8, 12].zero()
+  st.write_u32_le(&nonce[0], message_seq_no)
+  i: Usize = 0
+  while i < desc.c_buffers.to_usize
+    if bufs[i].buffer_type == 1 and bufs[i].pv_buffer != nil
+      p = bitcast[Ptr[U8]](bufs[i].pv_buffer)
+      hc.chacha20_ietf_xor(p, p, bufs[i].cb_buffer.to_usize, 1, &skey[0], &nonce[0])
+    end
+    i += 1
+  end
+  hc.secure_zero(&skey[0], 32)
+  drv.sec_e_ok
+end
+
+@[export("SecLookupWellKnownSid")]
+@[callconv("winapi")]
+@[nogc]
+def sec_lookup_well_known_sid(
+  sid_type: U32,
+  sid_out: Ptr[U8]?,
+  sid_buffer_size: U32,
+  sid_size: Ptr[U32]?
+) -> I32
+  src: Ptr[U8]? = nil
+  src_len: Usize = 0
+  if sid_type == 1
+    src = bitcast[Ptr[U8]?](&g_sid_everyone[0])
+    src_len = 12
+  elsif sid_type == 22
+    src = bitcast[Ptr[U8]?](&g_sid_local_system[0])
+    src_len = 12
+  elsif sid_type == 26
+    src = bitcast[Ptr[U8]?](&g_sid_admins[0])
+    src_len = 16
+  else
+    return drv.status_not_found
+  end
+
+  if sid_size != nil
+    bitcast[Ptr[U32]](sid_size).* = src_len.to_u32
+  end
+  if sid_out == nil or sid_buffer_size.to_usize < src_len
+    return drv.status_buffer_too_small
+  end
+  st.mem_copy(bitcast[Ptr[U8]](sid_out), bitcast[Ptr[U8]](src), src_len)
+  drv.status_success
+end
+
+@[export("SecLookupAccountSid")]
+@[callconv("winapi")]
+@[nogc]
+def sec_lookup_account_sid(
+  sid: Ptr[U8]?,
+  name_size: Ptr[U32]?,
+  name_buffer: Ptr[drv.DrvUnicodeString]?,
+  domain_size: Ptr[U32]?,
+  domain_buffer: Ptr[drv.DrvUnicodeString]?,
+  name_use: Ptr[U32]?
+) -> I32
+  if sid == nil
+    return drv.status_invalid_parameter
+  end
+  sp = bitcast[Ptr[U8]](sid)
+  acct = "User"
+  dom = "NT AUTHORITY"
+  if st.mem_eql(sp, &g_sid_local_system[0], 12)
+    acct = "SYSTEM"
+  elsif st.mem_eql(sp, &g_sid_everyone[0], 12)
+    acct = "Everyone"
+    dom = ""
+  end
+
+  if name_size != nil
+    bitcast[Ptr[U32]](name_size).* = ((acct.len + 1) * 2).to_u32
+  end
+  if domain_size != nil
+    bitcast[Ptr[U32]](domain_size).* = ((dom.len + 1) * 2).to_u32
+  end
+  if name_use != nil
+    bitcast[Ptr[U32]](name_use).* = 5
+  end
+  if name_buffer != nil
+    nb = bitcast[Ptr[drv.DrvUnicodeString]](name_buffer)
+    if nb.buffer != nil
+      cap = (nb.maximum_length / 2).to_usize
+      n = utf16.str_to_utf16_buf(acct, bitcast[Ptr[U16]](nb.buffer), cap)
+      nb.length = (n * 2).to_u16
+    end
+  end
+  if domain_buffer != nil
+    db = bitcast[Ptr[drv.DrvUnicodeString]](domain_buffer)
+    if db.buffer != nil
+      cap = (db.maximum_length / 2).to_usize
+      n = utf16.str_to_utf16_buf(dom, bitcast[Ptr[U16]](db.buffer), cap)
+      db.length = (n * 2).to_u16
+    end
+  end
+  drv.status_success
+end
+
+@[export("SecLookupAccountName")]
+@[callconv("winapi")]
+@[nogc]
+def sec_lookup_account_name(
+  name: Ptr[drv.DrvUnicodeString]?,
+  sid_size: Ptr[U32]?,
+  sid_out: Ptr[U8]?,
+  name_use: Ptr[U32]?,
+  _dom_size: Ptr[U32]?,
+  _dom_out: Ptr[drv.DrvUnicodeString]?
+) -> I32
+  if name == nil
+    return drv.status_invalid_parameter
+  end
+  nm = bitcast[Ptr[drv.DrvUnicodeString]](name)
+  sid_type: U32 = 1
+  if drv.unicode_eql_ascii_icase(nm, "SYSTEM") or drv.unicode_eql_ascii_icase(nm, "NT AUTHORITY\\SYSTEM")
+    sid_type = 22
+  elsif drv.unicode_eql_ascii_icase(nm, "Administrators")
+    sid_type = 26
+  end
+  if name_use != nil
+    bitcast[Ptr[U32]](name_use).* = 5
+  end
+  cap: U32 = 0
+  if sid_size != nil
+    cap = bitcast[Ptr[U32]](sid_size).*
+  end
+  sec_lookup_well_known_sid(sid_type, sid_out, cap, sid_size)
+end
+
+# Kernel BCrypt subset re-exported by ksecdd.sys.
+
+@[export("BCryptOpenAlgorithmProvider")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_open_algorithm_provider(
+  ph_algorithm: Ptr[Ptr[Void]?]?,
+  psz_alg_id: Ptr[U16]?,
+  _impl: Ptr[U16]?,
+  _flags: U32
+) -> I32
+  if ph_algorithm == nil or psz_alg_id == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ph_algorithm)
+  p = bitcast[Ptr[U16]](psz_alg_id)
+  len = utf16.len_w(psz_alg_id)
+  if utf16.eql_utf16_ignore_case_ascii(p, len, "SHA256".cstr, 6)
+    out.* = bitcast[Ptr[Void]?](0x4B420001.to_usize)
+    return drv.status_success
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "SHA512".cstr, 6)
+    out.* = bitcast[Ptr[Void]?](0x4B420002.to_usize)
+    return drv.status_success
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "RNG".cstr, 3)
+    out.* = bitcast[Ptr[Void]?](0x4B420003.to_usize)
+    return drv.status_success
+  end
+  drv.status_not_found
+end
+
+@[export("BCryptCloseAlgorithmProvider")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_close_algorithm_provider(_h_alg: Ptr[Void]?, _flags: U32) -> I32
+  drv.status_success
+end
+
+@[export("BCryptCreateHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_create_hash(
+  h_algorithm: Ptr[Void]?,
+  ph_hash: Ptr[Ptr[Void]?]?,
+  _pb_obj: Ptr[U8]?,
+  _cb_obj: U32,
+  _pb_sec: Ptr[U8]?,
+  _cb_sec: U32,
+  _flags: U32
+) -> I32
+  if ph_hash == nil
+    return drv.status_invalid_parameter
+  end
+  if h_algorithm == nil
+    return drv.status_invalid_handle
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ph_hash)
+  alg_id = bitcast[Usize](h_algorithm)
+
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_hashes
+    slot = &g_hashes[idx]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[KsecHashSlot]())
+      slot.in_use = true
+      slot.is_sha512 = alg_id == 0x4B420002
+      if slot.is_sha512
+        sc.sha512_init(&slot.sha512)
+      else
+        sc.sha256_init(&slot.sha256)
+      end
+      out.* = bitcast[Ptr[Void]?](0x4B480001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_no_memory
+end
+
+@[export("BCryptHashData")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_hash_data(h_hash: Ptr[Void]?, pb_input: Ptr[U8]?, cb_input: U32, _flags: U32) -> I32
+  if cb_input == 0
+    return drv.status_success
+  end
+  if pb_input == nil
+    return drv.status_invalid_parameter
+  end
+  if h_hash == nil
+    return drv.status_invalid_handle
+  end
+  raw = bitcast[Usize](h_hash)
+  if raw < 0x4B480001
+    return drv.status_invalid_handle
+  end
+  idx = raw - 0x4B480001
+  inp = bitcast[Ptr[U8]](pb_input)
+
+  abi.spin_lock(&g_lock)
+  if idx >= max_hashes or !g_hashes[idx].in_use
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  if g_hashes[idx].is_sha512
+    sc.sha512_update_raw(&g_hashes[idx].sha512, inp, cb_input.to_usize, true)
+  else
+    sc.sha256_update(&g_hashes[idx].sha256, inp, cb_input.to_usize)
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptFinishHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_finish_hash(h_hash: Ptr[Void]?, pb_output: Ptr[U8]?, cb_output: U32, _flags: U32) -> I32
+  if pb_output == nil
+    return drv.status_invalid_parameter
+  end
+  if h_hash == nil
+    return drv.status_invalid_handle
+  end
+  raw = bitcast[Usize](h_hash)
+  if raw < 0x4B480001
+    return drv.status_invalid_handle
+  end
+  idx = raw - 0x4B480001
+  out = bitcast[Ptr[U8]](pb_output)
+
+  abi.spin_lock(&g_lock)
+  if idx >= max_hashes or !g_hashes[idx].in_use
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  if g_hashes[idx].is_sha512
+    if cb_output < 64
+      abi.spin_unlock(&g_lock)
+      return drv.status_buffer_too_small
+    end
+    sc.sha512_final(&g_hashes[idx].sha512, out)
+  else
+    if cb_output < 32
+      abi.spin_unlock(&g_lock)
+      return drv.status_buffer_too_small
+    end
+    sc.sha256_final(&g_hashes[idx].sha256, out)
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptDestroyHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_destroy_hash(h_hash: Ptr[Void]?) -> I32
+  if h_hash == nil
+    return drv.status_invalid_handle
+  end
+  raw = bitcast[Usize](h_hash)
+  if raw < 0x4B480001
+    return drv.status_invalid_handle
+  end
+  idx = raw - 0x4B480001
+  abi.spin_lock(&g_lock)
+  if idx >= max_hashes or !g_hashes[idx].in_use
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  g_hashes[idx].in_use = false
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptGenRandom")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_gen_random(_h_alg: Ptr[Void]?, pb_buffer: Ptr[U8]?, cb_buffer: U32, _flags: U32) -> I32
+  if system_prng(pb_buffer, cb_buffer.to_usize) != 0
+    return drv.status_success
+  end
+  drv.status_invalid_parameter
+end
+
+@[export("LsaRegisterLogonProcess")]
+@[callconv("winapi")]
+@[nogc]
+def lsa_register_logon_process(
+  _logon_process_name: Ptr[drv.DrvAnsiString]?,
+  lsa_handle: Ptr[Ptr[Void]?]?,
+  security_mode: Ptr[U32]?
+) -> I32
+  if lsa_handle == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](lsa_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_lsa
+    if !g_lsa_active[idx]
+      g_lsa_active[idx] = true
+      out.* = bitcast[Ptr[Void]?](0x4C530001 + idx)
+      if security_mode != nil
+        bitcast[Ptr[U32]](security_mode).* = 0
+      end
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("LsaCallAuthenticationPackage")]
+@[callconv("winapi")]
+@[nogc]
+def lsa_call_authentication_package(
+  lsa_handle: Ptr[Void]?,
+  _auth_pkg: U32,
+  _proto_submit: Ptr[Void]?,
+  _submit_len: U32,
+  protocol_return_buffer: Ptr[Ptr[Void]?]?,
+  return_buffer_length: Ptr[U32]?,
+  protocol_status: Ptr[I32]?
+) -> I32
+  if lsa_handle == nil
+    return drv.status_invalid_handle
+  end
+  raw = bitcast[Usize](lsa_handle)
+  if raw < 0x4C530001 or raw - 0x4C530001 >= max_lsa
+    return drv.status_invalid_handle
+  end
+  if protocol_return_buffer != nil
+    bitcast[Ptr[Ptr[Void]?]](protocol_return_buffer).* = nil
+  end
+  if return_buffer_length != nil
+    bitcast[Ptr[U32]](return_buffer_length).* = 0
+  end
+  if protocol_status != nil
+    bitcast[Ptr[I32]](protocol_status).* = drv.status_success
+  end
+  drv.status_success
+end
+
+@[export("LsaDeregisterLogonProcess")]
+@[callconv("winapi")]
+@[nogc]
+def lsa_deregister_logon_process(lsa_handle: Ptr[Void]?) -> I32
+  if lsa_handle == nil
+    return drv.status_invalid_handle
+  end
+  raw = bitcast[Usize](lsa_handle)
+  if raw < 0x4C530001
+    return drv.status_invalid_handle
+  end
+  idx = raw - 0x4C530001
+  abi.spin_lock(&g_lock)
+  if idx >= max_lsa or !g_lsa_active[idx]
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  g_lsa_active[idx] = false
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("MapSecurityError")]
+@[callconv("winapi")]
+@[nogc]
+def map_security_error(sec_status: I32) -> U32
+  if sec_status == drv.sec_e_ok
+    return abi.error_success
+  elsif sec_status == drv.sec_e_insufficient_memory
+    return abi.error_not_enough_memory
+  elsif sec_status == drv.sec_e_invalid_handle
+    return abi.error_invalid_handle
+  elsif sec_status == drv.sec_e_unsupported_function
+    return abi.error_not_supported
+  elsif sec_status == drv.sec_e_buffer_too_small
+    return abi.error_insufficient_buffer
+  elsif sec_status == drv.sec_e_no_credentials
+    return abi.error_access_denied
+  end
+  abi.error_invalid_parameter
+end

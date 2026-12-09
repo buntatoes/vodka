@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone User32 Window Manager Z-order hit-testing, focus, WM_PAINT & WM_QUIT queue tests.
+
+import "std/test" as t
+import "win/win_types" as wt
+
+struct WmClassSlot
+  used: Bool
+  atom: U16
+  style: U32
+  wndproc: Usize
+  name_len: Usize
+  name: StaticArray[U8, 64]
+end
+
+struct WmWindowSlot
+  used: Bool
+  hwnd: U32
+  class_atom: U16
+  parent: U32
+  rect: Rect
+  style: U32
+  ex_style: U32
+  visible: Bool
+  needs_paint: Bool
+  destroyed: Bool
+  wndproc: Usize
+end
+
+struct WmMsgSlot
+  hwnd: U32
+  message: U32
+  w_param: Usize
+  l_param: Isize
+end
+
+g_classes: StaticArray[WmClassSlot, 16] = StaticArray[WmClassSlot, 16].zero()
+g_windows: StaticArray[WmWindowSlot, 16] = StaticArray[WmWindowSlot, 16].zero()
+g_msgs: StaticArray[WmMsgSlot, 64] = StaticArray[WmMsgSlot, 64].zero()
+g_win_count: Usize = 0
+g_msg_count: Usize = 0
+g_next_atom: U16 = 0xC001
+g_next_hwnd: U32 = 0x00010010
+g_focus_hwnd: U32 = 0
+g_quit_posted: Bool = false
+g_quit_code: Usize = 0
+
+@[nogc]
+def wm_register_class(name: ByteSpan, style: U32, wndproc: Usize) -> U16
+  i: Usize = 0
+  while i < 16
+    c = &g_classes[i]
+    if c.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&c.name[0]), c.name_len), name)
+      return c.atom
+    end
+    i += 1
+  end
+  i = 0
+  while i < 16
+    c = &g_classes[i]
+    if !c.used
+      atom = g_next_atom
+      g_next_atom += 1
+      c.used = true
+      c.atom = atom
+      c.style = style
+      c.wndproc = wndproc
+      c.name_len = wt.copy_name_ascii(name, &c.name[0], 64)
+      return atom
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def wm_post_message(hwnd: U32, message: U32, wp: Usize, lp: Isize) -> Void
+  if g_msg_count < 64
+    g_msgs[g_msg_count] = WmMsgSlot.new(hwnd, message, wp, lp)
+    g_msg_count += 1
+  end
+end
+
+@[nogc]
+def wm_create_window(class_name: ByteSpan, style: U32, ex_style: U32, rc: Rect, parent: U32) -> U32
+  i: Usize = 0
+  found_atom: U16 = 0
+  found_proc: Usize = 0
+  while i < 16
+    c = &g_classes[i]
+    if c.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&c.name[0]), c.name_len), class_name)
+      found_atom = c.atom
+      found_proc = c.wndproc
+      break
+    end
+    i += 1
+  end
+  if found_atom == 0 or g_win_count >= 16
+    return 0
+  end
+  hwnd = g_next_hwnd
+  g_next_hwnd += 4
+  vis = (style & wt.ws_visible) != 0
+  w = &g_windows[g_win_count]
+  w.used = true
+  w.hwnd = hwnd
+  w.class_atom = found_atom
+  w.parent = parent
+  w.rect = rc
+  w.style = style
+  w.ex_style = ex_style
+  w.visible = vis
+  w.needs_paint = vis
+  w.destroyed = false
+  w.wndproc = found_proc
+  g_win_count += 1
+  wm_post_message(hwnd, wt.wm_create, 0, 0)
+  hwnd
+end
+
+@[nogc]
+def wm_window_from_point(x: I32, y: I32) -> U32
+  i = g_win_count
+  while i > 0
+    i -= 1
+    w = &g_windows[i]
+    if w.used and !w.destroyed and w.visible and wt.rect_contains(w.rect, x, y)
+      return w.hwnd
+    end
+  end
+  0
+end
+
+@[nogc]
+def wm_set_focus(hwnd: U32) -> U32
+  prev = g_focus_hwnd
+  if prev != hwnd
+    if prev != 0
+      wm_post_message(prev, wt.wm_killfocus, hwnd.to_usize, 0)
+    end
+    g_focus_hwnd = hwnd
+    if hwnd != 0
+      wm_post_message(hwnd, wt.wm_setfocus, prev.to_usize, 0)
+    end
+  end
+  prev
+end
+
+@[nogc]
+def wm_post_quit(code: Usize) -> Void
+  g_quit_posted = true
+  g_quit_code = code
+end
+
+@[nogc]
+def wm_peek_message(out: Ptr[WmMsgSlot], remove: Bool) -> Bool
+  if g_msg_count > 0
+    out[0] = g_msgs[0]
+    if remove
+      i: Usize = 0
+      while i + 1 < g_msg_count
+        g_msgs[i] = g_msgs[i + 1]
+        i += 1
+      end
+      g_msg_count -= 1
+    end
+    return true
+  end
+  wi: Usize = 0
+  while wi < g_win_count
+    w = &g_windows[wi]
+    if w.used and !w.destroyed and w.visible and w.needs_paint
+      if remove
+        w.needs_paint = false
+      end
+      out[0] = WmMsgSlot.new(w.hwnd, wt.wm_paint, 0, 0)
+      return true
+    end
+    wi += 1
+  end
+  if g_quit_posted
+    if remove
+      g_quit_posted = false
+    end
+    out[0] = WmMsgSlot.new(0, wt.wm_quit, g_quit_code, 0)
+    return true
+  end
+  false
+end
+
+def test_user32_wm_registry_zorder_focus_paint_and_quit() -> Void
+  atom = wm_register_class(wt.span_from_str("VodkaWindow"), 3, 0x140001000)
+  t.assert(atom >= 0xC001, "class atom")
+
+  h1 = wm_create_window(wt.span_from_str("VodkaWindow"), wt.ws_visible, 0, Rect.new(0, 0, 200, 200), 0)
+  h2 = wm_create_window(wt.span_from_str("VodkaWindow"), wt.ws_visible, 0, Rect.new(50, 50, 150, 150), 0)
+  t.assert_eq_i64(h2.to_i64, wm_window_from_point(100, 100).to_i64, "front hit")
+  t.assert_eq_i64(h1.to_i64, wm_window_from_point(10, 10).to_i64, "back hit")
+  t.assert_eq_i64(0, wm_window_from_point(500, 500).to_i64, "miss hit")
+
+  _ = wm_set_focus(h2)
+  wm_post_quit(0)
+
+  saw_create: Usize = 0
+  saw_paint: Usize = 0
+  saw_quit: Bool = false
+  m = WmMsgSlot.zero()
+  while wm_peek_message(&m, true)
+    if m.message == wt.wm_create
+      saw_create += 1
+    end
+    if m.message == wt.wm_paint
+      saw_paint += 1
+    end
+    if m.message == wt.wm_quit
+      saw_quit = true
+    end
+  end
+  t.assert_eq_i64(2, saw_create.to_i64, "saw 2 WM_CREATE")
+  t.assert_eq_i64(2, saw_paint.to_i64, "saw 2 WM_PAINT")
+  t.assert(saw_quit, "saw WM_QUIT")
+end

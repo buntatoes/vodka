@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka MSVC C++ STL H core modules.
+
+import "std/test" as t
+import "common/hl_math" as hm
+import "common/utf16" as utf16
+import "cpp/stl_sync" as sync
+import "cpp/stl_smf" as smf
+import "cpp/stl_locale_num" as lnum
+import "cpp/stl_vfs_irt" as vfs
+
+@[nogc]
+@[callconv("c")]
+def sample_thread_entry(arg: Ptr[Void]?) -> I32
+  if arg == nil
+    return -1
+  end
+  val = bitcast[Ptr[I32]](arg)
+  val.* += 42
+  val.*
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sample_tp_callback(_inst: Ptr[Void]?, ctx: Ptr[Void]?, _work: Ptr[Void]?) -> Void
+  if ctx == nil
+    return
+  end
+  counter = bitcast[Ptr[U32]](ctx)
+  counter.* += 1
+end
+
+@[nogc]
+@[callconv("c")]
+def sample_domain_exit_cb(ctx: Ptr[Void]?) -> Void
+  if ctx == nil
+    return
+  end
+  flag = bitcast[Ptr[U32]](ctx)
+  flag.* = 0xCAFE
+end
+
+def assert_approx(a: F64, b: F64, eps: F64, msg: String) -> Void
+  t.assert(hm.f64_abs(a - b) <= eps, msg)
+end
+
+def test_stl_sync_threading_mutex_condvar_clock() -> Void
+  t.assert_eq_u64(8, sync.thrd_hardware_concurrency().to_u64, "hw concurrency")
+
+  payload: I32 = 10
+  thr = ThrdT.zero()
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.thrd_start(&thr, bitcast[Ptr[Void]?](&sample_thread_entry), bitcast[Ptr[Void]?](&payload)).to_i64, "thrd_start")
+  exit_code: I32 = 0
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.thrd_join(thr, &exit_code).to_i64, "thrd_join")
+  t.assert_eq_i64(52, payload.to_i64, "thread payload")
+  t.assert_eq_i64(52, exit_code.to_i64, "thread exit code")
+
+  mtx: Ptr[MtxInternal]? = nil
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.mtx_init(&mtx, sync.mtx_plain | sync.mtx_recursive | sync.mtx_timed).to_i64, "mtx_init")
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.mtx_lock(mtx).to_i64, "mtx_lock")
+  t.assert_eq_i64(1, sync.mtx_current_owns(mtx).to_i64, "mtx_current_owns 1")
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.mtx_trylock(mtx).to_i64, "mtx_trylock")
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.mtx_unlock(mtx).to_i64, "mtx_unlock 1")
+  t.assert_eq_i64(1, sync.mtx_current_owns(mtx).to_i64, "mtx_current_owns still 1")
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.mtx_unlock(mtx).to_i64, "mtx_unlock 2")
+  t.assert_eq_i64(0, sync.mtx_current_owns(mtx).to_i64, "mtx_current_owns 0")
+  t.assert(sync.mtx_getconcrtcs(mtx) != nil, "mtx_getconcrtcs")
+  sync.mtx_destroy(mtx)
+
+  cnd: Ptr[CndInternal]? = nil
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.cnd_init(&cnd).to_i64, "cnd_init")
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.cnd_signal(cnd).to_i64, "cnd_signal")
+  m2 = MtxInternal.zero()
+  sync.mtx_init_in_situ(&m2, sync.mtx_plain)
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.mtx_lock(&m2).to_i64, "mtx_lock m2")
+  t.assert_eq_i64(sync.thrd_success.to_i64, sync.cnd_wait(cnd, &m2).to_i64, "cnd_wait")
+  exit_flag: I32 = 0
+  sync.cnd_register_at_thread_exit(cnd, &m2, &exit_flag)
+  sync.cnd_do_broadcast_at_thread_exit()
+  t.assert_eq_i64(1, exit_flag.to_i64, "cnd exit flag")
+  t.assert_eq_i64(0, sync.mtx_current_owns(&m2).to_i64, "m2 unlocked on exit")
+  sync.cnd_destroy(cnd)
+
+  t1 = sync.xtime_get_ticks()
+  t2 = sync.xtime_get_ticks()
+  t.assert(t2 > t1, "xtime monotonic")
+  q1 = sync.query_perf_counter()
+  q2 = sync.query_perf_counter()
+  t.assert(q2 > q1, "qpc monotonic")
+  t.assert_eq_i64(10000000, sync.query_perf_frequency(), "qpc freq")
+
+  xt = Xtime.zero()
+  t.assert_eq_i64(sync.time_utc.to_i64, sync.xtime_get(&xt, sync.time_utc).to_i64, "xtime_get")
+  t.assert(xt.sec >= 100, "xtime sec >= 100")
+end
+
+def test_stl_sync_atomic_wait_tp_tzdb() -> Void
+  val: U32 = 7
+  other: U32 = 9
+  t.assert_eq_i64(1, sync.atomic_wait_direct(bitcast[Ptr[Void]?](&val), bitcast[Ptr[Void]?](&other), 4, 10).to_i64, "atomic_wait diff")
+  same: U32 = 7
+  t.assert_eq_i64(0, sync.atomic_wait_direct(bitcast[Ptr[Void]?](&val), bitcast[Ptr[Void]?](&same), 4, 0).to_i64, "atomic_wait same timeout 0")
+  sync.atomic_notify_all_direct(bitcast[Ptr[Void]?](&val))
+
+  t.assert_eq_u64(2, sync.atomic_set_api_level(2).to_u64, "atomic api level")
+  dl = sync.atomic_wait_get_deadline(500)
+  t.assert(sync.atomic_wait_get_remaining_timeout(dl) <= 500, "remaining timeout <= 500")
+
+  hits: U32 = 0
+  work = sync.create_threadpool_work(bitcast[Ptr[Void]?](&sample_tp_callback), bitcast[Ptr[Void]?](&hits), nil)
+  t.assert(work != nil, "tp work created")
+  sync.submit_threadpool_work(work)
+  sync.bulk_submit_threadpool_work(work, 4)
+  sync.wait_for_threadpool_work_callbacks(work, 0)
+  sync.close_threadpool_work(work)
+  t.assert_eq_u64(5, hits.to_u64, "tp hits == 5")
+
+  tz = sync.tzdb_get_time_zones()
+  t.assert(tz.num_time_zones >= 10, "tzdb zones >= 10")
+  cur = sync.tzdb_get_current_zone()
+  t.assert(cur.tz_name != nil, "tzdb current non-null")
+  cname = bitcast[Ptr[U8]](cur.tz_name)
+  t.assert(cname[0] == 'U'.to_u8 and cname[1] == 'T'.to_u8 and cname[2] == 'C'.to_u8 and cname[3] == 0, "tzdb UTC")
+end
+
+def test_stl_smf_accuracy() -> Void
+  assert_approx(40.0, smf.smf_hermite(3, 2.0), 0.000000000001, "H_3(2)")
+  assert_approx(-0.125, smf.smf_legendre(2, 0.5), 0.000000000001, "P_2(0.5)")
+  assert_approx(1.5 * hm.f64_sqrt(0.75), smf.smf_assoc_legendre(2, 1, 0.5), 0.000000000001, "P_2^1(0.5)")
+  assert_approx(-0.5, smf.smf_laguerre(2, 1.0), 0.000000000001, "L_2(1)")
+  assert_approx(0.5, smf.smf_assoc_laguerre(2, 1, 1.0), 0.000000000001, "L_2^1(1)")
+  assert_approx(1.0 / 12.0, smf.smf_beta(2.0, 3.0), 0.000000000001, "B(2,3)")
+  assert_approx((hm.pi_f64 * hm.pi_f64) / 6.0, smf.smf_riemann_zeta(2.0), 0.00000000001, "zeta(2)")
+  assert_approx((hm.pi_f64 * hm.pi_f64 * hm.pi_f64 * hm.pi_f64) / 90.0, smf.smf_riemann_zeta(4.0), 0.00000000001, "zeta(4)")
+  assert_approx(-1.0 / 12.0, smf.smf_riemann_zeta(-1.0), 0.00000000001, "zeta(-1)")
+  t.assert(smf.smf_riemann_zeta(-4.0) == 0.0, "zeta(-4)")
+  t.assert(smf.smf_cyl_bessel_j(0.0, 0.0) == 1.0, "J_0(0)")
+  assert_approx(0.7651976865579666, smf.smf_cyl_bessel_j(0.0, 1.0), 0.00000000001, "J_0(1)")
+  assert_approx(0.44005058574493355, smf.smf_cyl_bessel_j(1.0, 1.0), 0.00000000001, "J_1(1)")
+  assert_approx(0.08825696421567697, smf.smf_cyl_neumann(0.0, 1.0), 0.00000000001, "Y_0(1)")
+  assert_approx(1.2660658777520084, smf.smf_cyl_bessel_i(0.0, 1.0), 0.00000000001, "I_0(1)")
+  assert_approx(0.42102443824070834, smf.smf_cyl_bessel_k(0.0, 1.0), 0.00000000001, "K_0(1)")
+  assert_approx(hm.f64_sin(1.0), smf.smf_sph_bessel(0, 1.0), 0.000000000001, "j_0(1)")
+  assert_approx(-hm.f64_cos(1.0), smf.smf_sph_neumann(0, 1.0), 0.000000000001, "n_0(1)")
+  assert_approx(hm.pi_f64 * 0.5, smf.smf_comp_ellint_1(0.0), 0.000000000001, "K(0)")
+  assert_approx(hm.pi_f64 * 0.5, smf.smf_comp_ellint_2(0.0), 0.000000000001, "E(0)")
+  assert_approx(1.0, smf.smf_comp_ellint_2(1.0), 0.000000000001, "E(1)")
+  assert_approx(hm.pi_f64 * 0.5, smf.smf_comp_ellint_3(0.0, 0.0), 0.000000000001, "Pi(0,0)")
+  assert_approx(1.685750354812596, smf.smf_comp_ellint_1(0.5), 0.00000000001, "K(0.5)")
+  assert_approx(1.4674622093394272, smf.smf_comp_ellint_2(0.5), 0.00000000001, "E(0.5)")
+  assert_approx(hm.pi_f64 * 0.25, smf.smf_ellint_1(0.0, hm.pi_f64 * 0.25), 0.000000000001, "F(0, pi/4)")
+  assert_approx(hm.pi_f64 * 0.25, smf.smf_ellint_2(0.0, hm.pi_f64 * 0.25), 0.000000000001, "E(0, pi/4)")
+  assert_approx(hm.pi_f64 * 0.25, smf.smf_ellint_3(0.0, 0.0, hm.pi_f64 * 0.25), 0.000000000001, "Pi(0,0,pi/4)")
+  assert_approx(1.8951178163559368, smf.smf_expint(1.0), 0.00000000001, "Ei(1)")
+  assert_approx(-0.21938393439552027, smf.smf_expint(-1.0), 0.00000000001, "Ei(-1)")
+  assert_approx(1.0 / hm.f64_sqrt(4.0 * hm.pi_f64), smf.smf_sph_legendre(0, 0, 0.7), 0.00000000001, "Y_0^0")
+end
+
+def test_stl_pmr_numeric_locale_vfs_irt_managed() -> Void
+  def_res = lnum.pmr_aligned_get_default_resource()
+  ptr = def_res.vtable.do_allocate(def_res, 64, 16)
+  t.assert(ptr != nil, "pmr allocate")
+  def_res.vtable.do_deallocate(def_res, ptr, 64, 16)
+  null_res = lnum.pmr_null_memory_resource()
+  t.assert(null_res.vtable.do_allocate(null_res, 16, 8) == nil, "pmr null allocate")
+
+  err_flag: I32 = 0
+  t.assert_eq_i64(-42, lnum.stolx("  -42".cstr, nil, 10, &err_flag).to_i64, "stolx -42")
+  t.assert_eq_i64(0, err_flag.to_i64, "stolx no err")
+  t.assert_eq_u64(0xDEADBEEF.to_u64, lnum.stoullx("0xDEADBEEF".cstr, nil, 0, &err_flag), "stoullx hex")
+  assert_approx(3.14159, lnum.stodx("3.14159".cstr, nil, 0, &err_flag), 0.000000001, "stodx 3.14159")
+
+  wc: U16 = 0
+  st = MbstateT.zero()
+  cvt = lnum.get_cvt()
+  utf8_in = StaticArray[U8, 2].zero()
+  utf8_in[0] = 0xC3
+  utf8_in[1] = 0xA9
+  t.assert_eq_i64(2, lnum.mbrtowc_impl(&wc, &utf8_in[0], 2, &st, &cvt).to_i64, "mbrtowc 2")
+  t.assert_eq_u64(0x00E9, wc.to_u64, "mbrtowc e-acute")
+  utf8_out = StaticArray[U8, 4].zero()
+  t.assert_eq_i64(2, lnum.wcrtomb_impl(&utf8_out[0], 0x00E9, &st, &cvt).to_i64, "wcrtomb 2")
+  t.assert_eq_u64(0xC3, utf8_out[0].to_u64, "wcrtomb b0")
+  t.assert_eq_u64(0xA9, utf8_out[1].to_u64, "wcrtomb b1")
+
+  dir_path = StaticArray[U16, 64].zero()
+  _ = utf16.str_to_utf16_buf("C:\\Temp\\GarrisonLane", &dir_path[0], 64)
+  t.assert_eq_i64(1, vfs.fs_make_dir(&dir_path[0]).to_i64, "fs_make_dir")
+  fs_err: I32 = 0
+  t.assert_eq_i64(vfs.fs_type_directory.to_i64, vfs.fs_stat(&dir_path[0], &fs_err).to_i64, "fs_stat dir")
+  file_path = StaticArray[U16, 64].zero()
+  _ = utf16.str_to_utf16_buf("C:\\Temp\\GarrisonLane\\ledger.txt", &file_path[0], 64)
+  t.assert_eq_i64(1, vfs.fs_create_virtual_file(&file_path[0], 128).to_i64, "fs_create_virtual_file")
+  t.assert_eq_u64(128, vfs.fs_file_size(&file_path[0]), "fs_file_size")
+  t.assert_eq_i64(0, vfs.fs_unlink(&file_path[0]).to_i64, "fs_unlink")
+  t.assert_eq_i64(1, vfs.fs_remove_dir(&dir_path[0]).to_i64, "fs_remove_dir")
+
+  s = IrtStream.zero()
+  vfs.irt_init(&s)
+  t.assert_eq_u64(5, vfs.irt_sputn(&s, "vodka".cstr, 5).to_u64, "irt_sputn")
+  t.assert_eq_i64('v'.to_i64, vfs.irt_sbumpc(&s).to_i64, "irt_sbumpc")
+
+  t.assert_eq_i64(0, vfs.managed_startup_init().to_i64, "managed init")
+  exit_marker: U32 = 0
+  t.assert_eq_i64(0, vfs.managed_register_domain_exit(bitcast[Ptr[Void]?](&sample_domain_exit_cb), bitcast[Ptr[Void]?](&exit_marker)).to_i64, "managed register exit")
+  t.assert_eq_i64(0, vfs.managed_startup_shutdown().to_i64, "managed shutdown")
+  t.assert_eq_u64(0xCAFE, exit_marker.to_u64, "managed exit callback ran")
+end

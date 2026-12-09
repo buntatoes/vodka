@@ -18,7 +18,8 @@ pub const TICKS_PER_SEC: i64 = 10_000_000;
 pub const TICKS_1601_TO_1970: i64 = 116_444_736_000_000_000;
 
 const CLOCK_REALTIME: c_int = 0;
-const CLOCK_MONOTONIC: c_int = 1;
+const builtin = @import("builtin");
+const CLOCK_MONOTONIC: c_int = if (builtin.os.tag == .freebsd) 4 else 1;
 
 const Timespec = extern struct {
     tv_sec: i64,

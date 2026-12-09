@@ -113,11 +113,11 @@ const GWLP_WNDPROC: i32 = -4;
 
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
-const O_NONBLOCK: c_int = 0o4000;
+const O_NONBLOCK: c_int = os_thunks.POSIX_O_NONBLOCK;
 
 const AF_INET: i32 = 2;
 const AF_INET6_WIN: i32 = 23;
-const AF_INET6_LINUX: i32 = 10;
+const AF_INET6_LINUX: i32 = if (os_thunks.is_freebsd) 28 else 10;
 
 pub const DisplayDeviceA = extern struct {
     cb: u32,
@@ -2085,6 +2085,12 @@ fn linuxFamilyToWin(af: c_int) i32 {
 
 fn patchSockaddrFamilyToWin(buf: [*]u8, len: usize) void {
     if (len < 2) return;
+    if (os_thunks.is_freebsd) {
+        const bsd_fam: u16 = buf[1];
+        const win_fam: u16 = if (bsd_fam == AF_INET6_LINUX) AF_INET6_WIN else bsd_fam;
+        std.mem.writeInt(u16, buf[0..2], win_fam, .little);
+        return;
+    }
     const fam = std.mem.readInt(u16, buf[0..2], .little);
     if (fam == AF_INET6_LINUX) {
         std.mem.writeInt(u16, buf[0..2], AF_INET6_WIN, .little);
@@ -2198,7 +2204,10 @@ pub fn thunkGetnameinfo(
     @memcpy(local_sa[0..slen], src[0..slen]);
     if (slen >= 2) {
         const fam = std.mem.readInt(u16, local_sa[0..2], .little);
-        if (fam == AF_INET6_WIN) {
+        if (os_thunks.is_freebsd) {
+            local_sa[0] = @intCast(@min(slen, 255));
+            local_sa[1] = @intCast(winFamilyToLinux(@intCast(fam)));
+        } else if (fam == AF_INET6_WIN) {
             std.mem.writeInt(u16, local_sa[0..2], AF_INET6_LINUX, .little);
         }
     }
@@ -2637,7 +2646,10 @@ pub fn thunkWSASendTo(
             const sb: [*]const u8 = @ptrCast(src_sa);
             @memcpy(sa_copy[0..to_len], sb[0..to_len]);
             const fam = std.mem.readInt(u16, sa_copy[0..2], .little);
-            if (fam == AF_INET6_WIN) {
+            if (os_thunks.is_freebsd) {
+                sa_copy[0] = @intCast(@min(to_len, 255));
+                sa_copy[1] = @intCast(winFamilyToLinux(@intCast(fam)));
+            } else if (fam == AF_INET6_WIN) {
                 std.mem.writeInt(u16, sa_copy[0..2], AF_INET6_LINUX, .little);
             }
             to_ptr = @ptrCast(&sa_copy[0]);

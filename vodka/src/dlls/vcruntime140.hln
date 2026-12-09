@@ -1,0 +1,1210 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE vcruntime140.dll & vcruntime140_1.dll (x86_64, i386, aarch64).
+# MSVC ABI C++ EH/RTTI, memory/string intrinsics, setjmp/longjmp, security cookie.
+
+import "common/pe_abi" as abi
+import "crt_impl" as crt
+
+const exception_continue_execution: U32 = 0xFFFFFFFF
+const exception_continue_search: U32 = 1
+const exception_execute_handler: I32 = 1
+const exception_continue_search_filter: I32 = 0
+
+const cpp_exception_code: U32 = 0xE06D7363
+const cpp_exception_magic: U32 = 0x19930520
+const jmpbuf_magic: Usize = 0x56435254
+
+@[repr(C)]
+struct StdExceptionData
+  what: Ptr[U8]?
+  do_free: Bool
+end
+
+@[repr(C)]
+struct StdTypeInfoData
+  undecorated_name: Ptr[U8]?
+  decorated_name: StaticArray[U8, 1]
+end
+
+@[repr(C)]
+struct StdTypeInfoNode
+  mem_ptr: Ptr[Void]?
+  next_node: Ptr[StdTypeInfoNode]?
+end
+
+@[repr(C)]
+struct FrameInfo
+  exc_obj: Ptr[Void]?
+  next_node: Ptr[FrameInfo]?
+end
+
+@[repr(C)]
+struct Pmd
+  mdisp: I32
+  pdisp: I32
+  vdisp: I32
+end
+
+@[repr(C)]
+struct RttiCompleteObjectLocator
+  signature: U32
+  offset: U32
+  cd_offset: U32
+  type_descriptor: Ptr[StdTypeInfoData]?
+  class_descriptor: Ptr[Void]?
+end
+
+@[repr(C)]
+struct CxxExceptionRecord
+  exception_code: U32
+  exception_flags: U32
+  exception_record: Ptr[Void]?
+  exception_address: Ptr[Void]?
+  number_parameters: U32
+  magic_number: Usize
+  exception_object: Ptr[Void]?
+  throw_info: Ptr[Void]?
+end
+
+@[repr(C)]
+struct CriticalSection
+  debug_info: Ptr[Void]?
+  lock_count: I32
+  recursion_count: I32
+  owning_thread: Ptr[Void]?
+  lock_semaphore: Ptr[Void]?
+  spin_count: Usize
+end
+
+@[repr(C)]
+struct JmpBuf
+  frame: Usize
+  magic: Usize
+  saved: StaticArray[Usize, 14]
+end
+
+# =============================================================================
+# Thread-Safe Slab Allocator (128 KiB static BSS)
+# =============================================================================
+
+const slab_count: Usize = 512
+const slab_stride: Usize = 256
+
+g_slab_lock: U32 = 0
+g_slab_used: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+@[align(16)]
+g_slab_buf: StaticArray[U8, 131072] = StaticArray[U8, 131072].zero()
+
+@[nogc]
+def slab_alloc(size: Usize) -> Ptr[U8]?
+  if size == 0 or size > slab_stride
+    return nil
+  end
+  abi.spin_lock(&g_slab_lock)
+  i: Usize = 0
+  while i < slab_count
+    if g_slab_used[i] == 0
+      g_slab_used[i] = 1
+      p = &g_slab_buf[i * slab_stride]
+      j: Usize = 0
+      while j < size
+        p[j] = 0
+        j += 1
+      end
+      abi.spin_unlock(&g_slab_lock)
+      return bitcast[Ptr[U8]?](p)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_slab_lock)
+  nil
+end
+
+@[nogc]
+def slab_free(ptr_opt: Ptr[Void]?) -> Void
+  if ptr_opt == nil
+    return
+  end
+  addr = bitcast[Usize](ptr_opt)
+  base = bitcast[Usize](&g_slab_buf[0])
+  total = slab_count * slab_stride
+  if addr < base or addr >= base + total
+    return
+  end
+  offset = addr - base
+  if (offset % slab_stride) != 0
+    return
+  end
+  idx = offset / slab_stride
+  abi.spin_lock(&g_slab_lock)
+  g_slab_used[idx] = 0
+  abi.spin_unlock(&g_slab_lock)
+end
+
+@[nogc]
+def slab_active_count() -> Usize
+  abi.spin_lock(&g_slab_lock)
+  count: Usize = 0
+  i: Usize = 0
+  while i < slab_count
+    if g_slab_used[i] != 0
+      count += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_slab_lock)
+  count
+end
+
+# =============================================================================
+# Per-Thread EH State (TEB-keyed on Windows PE; thread_local on Linux tests)
+# =============================================================================
+
+struct ThreadEhState
+  teb_key: Usize
+  current_exception: Ptr[Void]?
+  current_context: Ptr[Void]?
+  uncaught_exceptions: I32
+  processing_throw: I32
+  frame_head: Ptr[FrameInfo]?
+  registered_exception: Ptr[Void]?
+  last_throw_object: Ptr[Void]?
+  last_throw_info: Ptr[Void]?
+  terminate_handler: Usize
+  unexpected_handler: Usize
+  se_translator: Usize
+  last_longjmp_val: I32
+  last_longjmp_frame: Usize
+end
+
+@[cfg(all(arch = "x86_64", os = "windows"))]
+@[nogc]
+def win_teb_key() -> Usize
+  asm[Usize]("movq %gs:0x30, $0", "=r")
+end
+
+@[cfg(all(arch = "i386", os = "windows"))]
+@[nogc]
+def win_teb_key() -> Usize
+  asm[Usize]("movl %fs:0x18, $0", "=r")
+end
+
+@[cfg(all(arch = "aarch64", os = "windows"))]
+@[nogc]
+def win_teb_key() -> Usize
+  asm[Usize]("mov $0, x18", "=r")
+end
+
+@[cfg(os = "windows")]
+g_eh_tls_lock: U32 = 0
+
+@[cfg(os = "windows")]
+g_eh_thread_count: Usize = 1
+
+@[cfg(os = "windows")]
+g_eh_threads: StaticArray[ThreadEhState, 64] = StaticArray[ThreadEhState, 64].zero()
+
+@[cfg(os = "windows")]
+@[nogc]
+def get_eh_state() -> Ptr[ThreadEhState]
+  key = win_teb_key()
+  if key == 0
+    return &g_eh_threads[0]
+  end
+  abi.spin_lock(&g_eh_tls_lock)
+  count = g_eh_thread_count
+  i: Usize = 1
+  while i < count
+    if g_eh_threads[i].teb_key == key
+      abi.spin_unlock(&g_eh_tls_lock)
+      return &g_eh_threads[i]
+    end
+    i += 1
+  end
+  if count < 64
+    g_eh_threads[count].teb_key = key
+    g_eh_thread_count = count + 1
+    abi.spin_unlock(&g_eh_tls_lock)
+    return &g_eh_threads[count]
+  end
+  abi.spin_unlock(&g_eh_tls_lock)
+  &g_eh_threads[0]
+end
+
+@[cfg(not(os = "windows"))]
+@[thread_local]
+g_eh_tls: ThreadEhState = ThreadEhState.zero()
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def get_eh_state() -> Ptr[ThreadEhState]
+  &g_eh_tls
+end
+
+@[nogc]
+def default_security_cookie() -> Usize
+  if Target.ptr_bits == 64
+    return 0x00002B992DDFA232.to_usize
+  end
+  0xBB40E64E.to_usize
+end
+
+g_cookie_lock: U32 = 0
+g_security_cookie_init: Bool = false
+g_security_cookie: Usize = 0
+g_gs_failure_count: U32 = 0
+g_invalid_param_count: U32 = 0
+g_telemetry_invoke_count: U32 = 0
+g_telemetry_return_count: U32 = 0
+g_unwind_count: U32 = 0
+
+@[nogc]
+def get_security_cookie() -> Usize
+  abi.spin_lock(&g_cookie_lock)
+  if !g_security_cookie_init
+    g_security_cookie_init = true
+    g_security_cookie = default_security_cookie()
+  end
+  v = g_security_cookie
+  abi.spin_unlock(&g_cookie_lock)
+  v
+end
+
+# =============================================================================
+# DLL Entrypoint
+# =============================================================================
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+# =============================================================================
+# Memory & String Intrinsics
+# =============================================================================
+
+@[export("memcpy")]
+@[callconv("c")]
+@[nogc]
+def exp_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8]
+  crt.memcpy_impl(dst, src, n)
+end
+
+@[export("memmove")]
+@[callconv("c")]
+@[nogc]
+def exp_memmove(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8]
+  crt.memmove_impl(dst, src, n)
+end
+
+@[export("memset")]
+@[callconv("c")]
+@[nogc]
+def exp_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8]
+  crt.memset_impl(dst, ch, n)
+end
+
+@[export("memcmp")]
+@[callconv("c")]
+@[nogc]
+def exp_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32
+  crt.memcmp_impl(a, b, n)
+end
+
+@[export("memchr")]
+@[callconv("c")]
+@[nogc]
+def exp_memchr(ptr: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8]?
+  target = (bitcast[U32](ch) & 0xFF).to_u8
+  i: Usize = 0
+  while i < n
+    if ptr[i] == target
+      return bitcast[Ptr[U8]?](&ptr[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("strchr")]
+@[callconv("c")]
+@[nogc]
+def exp_strchr(s: Ptr[U8], ch: I32) -> Ptr[U8]?
+  crt.strchr_impl(s, ch)
+end
+
+@[export("strrchr")]
+@[callconv("c")]
+@[nogc]
+def exp_strrchr(s: Ptr[U8], ch: I32) -> Ptr[U8]?
+  target = (bitcast[U32](ch) & 0xFF).to_u8
+  last: Ptr[U8]? = nil
+  i: Usize = 0
+  while true
+    c = s[i]
+    if c == target
+      last = bitcast[Ptr[U8]?](&s[i])
+    end
+    if c == 0
+      return last
+    end
+    i += 1
+  end
+  last
+end
+
+@[export("strstr")]
+@[callconv("c")]
+@[nogc]
+def exp_strstr(haystack: Ptr[U8], needle: Ptr[U8]) -> Ptr[U8]?
+  if needle[0] == 0
+    return bitcast[Ptr[U8]?](haystack)
+  end
+  i: Usize = 0
+  while haystack[i] != 0
+    j: Usize = 0
+    while needle[j] != 0 and haystack[i + j] == needle[j]
+      j += 1
+    end
+    if needle[j] == 0
+      return bitcast[Ptr[U8]?](&haystack[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("wcschr")]
+@[callconv("c")]
+@[nogc]
+def exp_wcschr(s: Ptr[U16], ch: U16) -> Ptr[U16]?
+  i: Usize = 0
+  while true
+    c = s[i]
+    if c == ch
+      return bitcast[Ptr[U16]?](&s[i])
+    end
+    if c == 0
+      return nil
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("wcsrchr")]
+@[callconv("c")]
+@[nogc]
+def exp_wcsrchr(s: Ptr[U16], ch: U16) -> Ptr[U16]?
+  last: Ptr[U16]? = nil
+  i: Usize = 0
+  while true
+    c = s[i]
+    if c == ch
+      last = bitcast[Ptr[U16]?](&s[i])
+    end
+    if c == 0
+      return last
+    end
+    i += 1
+  end
+  last
+end
+
+@[export("wcsstr")]
+@[callconv("c")]
+@[nogc]
+def exp_wcsstr(haystack: Ptr[U16], needle: Ptr[U16]) -> Ptr[U16]?
+  if needle[0] == 0
+    return bitcast[Ptr[U16]?](haystack)
+  end
+  i: Usize = 0
+  while haystack[i] != 0
+    j: Usize = 0
+    while needle[j] != 0 and haystack[i + j] == needle[j]
+      j += 1
+    end
+    if needle[j] == 0
+      return bitcast[Ptr[U16]?](&haystack[i])
+    end
+    i += 1
+  end
+  nil
+end
+
+# =============================================================================
+# C++ Exception Handling & Frame Unwind Exports
+# =============================================================================
+
+@[export("__C_specific_handler")]
+@[callconv("winapi")]
+@[nogc]
+def exp_c_specific_handler(_r: Ptr[Void]?, _f: Ptr[Void]?, _c: Ptr[Void]?, _d: Ptr[Void]?) -> U32
+  exception_continue_search
+end
+
+@[export("__CxxFrameHandler4")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cxx_frame_handler4(_r: Ptr[Void]?, _f: Ptr[Void]?, _c: Ptr[Void]?, _d: Ptr[Void]?) -> U32
+  exception_continue_search
+end
+
+@[export("__CxxFrameHandler3")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cxx_frame_handler3(_r: Ptr[Void]?, _f: Ptr[Void]?, _c: Ptr[Void]?, _d: Ptr[Void]?) -> U32
+  exception_continue_search
+end
+
+@[export("__CxxFrameHandler2")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cxx_frame_handler2(_r: Ptr[Void]?, _f: Ptr[Void]?, _c: Ptr[Void]?, _d: Ptr[Void]?) -> U32
+  exception_continue_search
+end
+
+@[export("__CxxFrameHandler")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cxx_frame_handler(_r: Ptr[Void]?, _f: Ptr[Void]?, _c: Ptr[Void]?, _d: Ptr[Void]?) -> U32
+  exception_continue_search
+end
+
+@[export("_purecall")]
+@[callconv("c")]
+@[nogc]
+def exp_purecall() -> I32
+  0
+end
+
+@[export("_CxxThrowException")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cxx_throw_exception(exc_obj: Ptr[Void]?, throw_info: Ptr[Void]?) -> Void
+  tls = get_eh_state()
+  if exc_obj == nil and throw_info == nil
+    if tls.last_throw_object != nil
+      tls.uncaught_exceptions += 1
+      tls.current_exception = tls.last_throw_object
+    end
+    return
+  end
+  tls.last_throw_object = exc_obj
+  tls.last_throw_info = throw_info
+  tls.current_exception = exc_obj
+  tls.uncaught_exceptions += 1
+end
+
+@[export("__CxxDetectRethrow")]
+@[callconv("c")]
+@[nogc]
+def exp_cxx_detect_rethrow(exc_ptr: Ptr[Ptr[CxxExceptionRecord]?]?) -> I32
+  if exc_ptr == nil
+    return 0
+  end
+  rec_opt = bitcast[Ptr[Ptr[CxxExceptionRecord]?]](exc_ptr)[0]
+  if rec_opt == nil
+    return 0
+  end
+  rec = bitcast[Ptr[CxxExceptionRecord]](rec_opt)
+  if rec.exception_code == cpp_exception_code and rec.exception_object == nil and rec.throw_info == nil
+    get_eh_state().processing_throw += 1
+    return 1
+  end
+  0
+end
+
+@[export("__CxxExceptionFilter")]
+@[callconv("c")]
+@[nogc]
+def exp_cxx_exception_filter(exc_ptrs: Ptr[Void]?, type_info: Ptr[Void]?, _flags: I32, _exc_out: Ptr[Void]?) -> I32
+  if exc_ptrs == nil
+    return exception_continue_search_filter
+  end
+  if type_info == nil
+    get_eh_state().current_exception = exc_ptrs
+    return exception_execute_handler
+  end
+  exception_continue_search_filter
+end
+
+@[export("__CxxQueryExceptionSize")]
+@[callconv("c")]
+@[nogc]
+def exp_cxx_query_exception_size() -> I32
+  sizeof[CxxExceptionRecord]().to_i32
+end
+
+@[export("__CxxRegisterExceptionObject")]
+@[callconv("c")]
+@[nogc]
+def exp_cxx_register_exception_object(exc_ptrs: Ptr[Void]?, storage: Ptr[Void]?) -> I32
+  if exc_ptrs == nil
+    return 0
+  end
+  tls = get_eh_state()
+  prev = tls.current_exception
+  if storage != nil
+    bitcast[Ptr[Ptr[Void]?]](storage)[0] = prev
+  end
+  tls.registered_exception = exc_ptrs
+  tls.current_exception = exc_ptrs
+  1
+end
+
+@[export("__CxxUnregisterExceptionObject")]
+@[callconv("c")]
+@[nogc]
+def exp_cxx_unregister_exception_object(storage: Ptr[Void]?, rethrow: I32) -> Void
+  tls = get_eh_state()
+  if storage != nil
+    tls.current_exception = bitcast[Ptr[Ptr[Void]?]](storage)[0]
+  else
+    tls.current_exception = nil
+  end
+  tls.registered_exception = nil
+  if rethrow == 0 and tls.uncaught_exceptions > 0
+    tls.uncaught_exceptions -= 1
+  end
+end
+
+@[export("__current_exception")]
+@[callconv("c")]
+@[nogc]
+def exp_current_exception() -> Ptr[Ptr[Void]?]
+  &get_eh_state().current_exception
+end
+
+@[export("__current_exception_context")]
+@[callconv("c")]
+@[nogc]
+def exp_current_exception_context() -> Ptr[Ptr[Void]?]
+  &get_eh_state().current_context
+end
+
+@[export("__uncaught_exception")]
+@[callconv("c")]
+@[nogc]
+def exp_uncaught_exception() -> Bool
+  get_eh_state().uncaught_exceptions > 0
+end
+
+@[export("__uncaught_exceptions")]
+@[callconv("c")]
+@[nogc]
+def exp_uncaught_exceptions() -> I32
+  get_eh_state().uncaught_exceptions
+end
+
+@[export("__processing_throw")]
+@[callconv("c")]
+@[nogc]
+def exp_processing_throw() -> Ptr[I32]
+  &get_eh_state().processing_throw
+end
+
+@[export("_CreateFrameInfo")]
+@[callconv("c")]
+@[nogc]
+def exp_create_frame_info(frame: Ptr[FrameInfo]?, exc_obj: Ptr[Void]?) -> Ptr[FrameInfo]?
+  if frame == nil
+    return nil
+  end
+  tls = get_eh_state()
+  f = bitcast[Ptr[FrameInfo]](frame)
+  f.exc_obj = exc_obj
+  f.next_node = tls.frame_head
+  tls.frame_head = frame
+  frame
+end
+
+@[export("_FindAndUnlinkFrame")]
+@[callconv("c")]
+@[nogc]
+def exp_find_and_unlink_frame(frame: Ptr[FrameInfo]?) -> Void
+  if frame == nil
+    return
+  end
+  tls = get_eh_state()
+  target_addr = bitcast[Usize](frame)
+  target = bitcast[Ptr[FrameInfo]](frame)
+  if tls.frame_head != nil and bitcast[Usize](tls.frame_head) == target_addr
+    tls.frame_head = target.next_node
+    target.next_node = nil
+    return
+  end
+  cur = tls.frame_head
+  while cur != nil
+    node = bitcast[Ptr[FrameInfo]](cur)
+    if node.next_node != nil and bitcast[Usize](node.next_node) == target_addr
+      node.next_node = target.next_node
+      target.next_node = nil
+      return
+    end
+    cur = node.next_node
+  end
+end
+
+@[export("_IsExceptionObjectToBeDestroyed")]
+@[callconv("c")]
+@[nogc]
+def exp_is_exception_object_to_be_destroyed(exc_obj: Ptr[Void]?) -> I32
+  if exc_obj == nil
+    return 1
+  end
+  target_addr = bitcast[Usize](exc_obj)
+  cur = get_eh_state().frame_head
+  while cur != nil
+    node = bitcast[Ptr[FrameInfo]](cur)
+    if node.exc_obj != nil and bitcast[Usize](node.exc_obj) == target_addr
+      return 0
+    end
+    cur = node.next_node
+  end
+  1
+end
+
+@[export("__FrameUnwindFilter")]
+@[callconv("c")]
+@[nogc]
+def exp_frame_unwind_filter(_p: Ptr[Void]?) -> I32
+  tls = get_eh_state()
+  if tls.processing_throw > 0
+    tls.processing_throw -= 1
+  end
+  exception_continue_search_filter
+end
+
+@[export("__AdjustPointer")]
+@[callconv("c")]
+@[nogc]
+def exp_adjust_pointer(this_ptr: Ptr[Void]?, pmd_opt: Ptr[Pmd]?) -> Ptr[Void]?
+  if this_ptr == nil
+    return nil
+  end
+  if pmd_opt == nil
+    return this_ptr
+  end
+  d = bitcast[Ptr[Pmd]](pmd_opt)
+  addr = bitcast[Isize](bitcast[Usize](this_ptr))
+  if d.pdisp >= 0
+    vb_slot_addr = bitcast[Usize](addr + d.pdisp.to_isize)
+    vb_table = bitcast[Ptr[Usize]](vb_slot_addr)[0]
+    vdisp_addr = bitcast[Usize](bitcast[Isize](vb_table) + d.vdisp.to_isize)
+    vb_delta = bitcast[Ptr[I32]](vdisp_addr)[0]
+    addr = addr + d.pdisp.to_isize + vb_delta.to_isize
+  end
+  addr = addr + d.mdisp.to_isize
+  bitcast[Ptr[Void]?](bitcast[Usize](addr))
+end
+
+# =============================================================================
+# std::exception & std::type_info ABI Support
+# =============================================================================
+
+@[export("__std_exception_copy")]
+@[callconv("c")]
+@[nogc]
+def exp_std_exception_copy(from_opt: Ptr[StdExceptionData]?, to_opt: Ptr[StdExceptionData]?) -> Void
+  if from_opt == nil or to_opt == nil
+    return
+  end
+  from = bitcast[Ptr[StdExceptionData]](from_opt)
+  to = bitcast[Ptr[StdExceptionData]](to_opt)
+  to.what = nil
+  to.do_free = false
+  if from.what == nil
+    return
+  end
+  src = bitcast[Ptr[U8]](from.what)
+  if !from.do_free
+    to.what = from.what
+    to.do_free = false
+    return
+  end
+  slen = crt.strlen_impl(src)
+  max_copy = slab_stride - 1
+  copy_len = slen
+  if copy_len > max_copy
+    copy_len = max_copy
+  end
+  mem_opt = slab_alloc(copy_len + 1)
+  if mem_opt == nil
+    return
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  i: Usize = 0
+  while i < copy_len
+    mem[i] = src[i]
+    i += 1
+  end
+  mem[copy_len] = 0
+  to.what = mem_opt
+  to.do_free = true
+end
+
+@[export("__std_exception_destroy")]
+@[callconv("c")]
+@[nogc]
+def exp_std_exception_destroy(data_opt: Ptr[StdExceptionData]?) -> Void
+  if data_opt == nil
+    return
+  end
+  data = bitcast[Ptr[StdExceptionData]](data_opt)
+  if data.do_free and data.what != nil
+    slab_free(bitcast[Ptr[Void]?](data.what))
+  end
+  data.what = nil
+  data.do_free = false
+end
+
+@[nogc]
+def type_info_decorated_name(data: Ptr[StdTypeInfoData]) -> Ptr[U8]
+  base = &data.decorated_name[0]
+  if base[0] == '.'
+    return &base[1]
+  end
+  base
+end
+
+@[export("__std_type_info_compare")]
+@[callconv("c")]
+@[nogc]
+def exp_std_type_info_compare(lhs_opt: Ptr[StdTypeInfoData]?, rhs_opt: Ptr[StdTypeInfoData]?) -> I32
+  if bitcast[Usize](lhs_opt) == bitcast[Usize](rhs_opt)
+    return 0
+  end
+  if lhs_opt == nil
+    return -1
+  end
+  if rhs_opt == nil
+    return 1
+  end
+  la = type_info_decorated_name(bitcast[Ptr[StdTypeInfoData]](lhs_opt))
+  rb = type_info_decorated_name(bitcast[Ptr[StdTypeInfoData]](rhs_opt))
+  crt.strcmp_impl(la, rb)
+end
+
+@[export("__std_type_info_hash")]
+@[callconv("c")]
+@[nogc]
+def exp_std_type_info_hash(data_opt: Ptr[StdTypeInfoData]?) -> Usize
+  if data_opt == nil
+    return 0
+  end
+  s = type_info_decorated_name(bitcast[Ptr[StdTypeInfoData]](data_opt))
+  if Target.ptr_bits == 64
+    h: U64 = 0xcbf29ce484222325
+    prime: U64 = 0x100000001b3
+    i: Usize = 0
+    while s[i] != 0
+      h = h ^ s[i].to_u64
+      h = h * prime
+      i += 1
+    end
+    return h.to_usize
+  end
+  h32: U32 = 0x811c9dc5
+  prime32: U32 = 0x01000193
+  i32: Usize = 0
+  while s[i32] != 0
+    h32 = h32 ^ s[i32].to_u32
+    h32 = h32 * prime32
+    i32 += 1
+  end
+  h32.to_usize
+end
+
+@[nogc]
+def demangle_append(buf: Ptr[U8], cap: Usize, cursor: Ptr[Usize], text: Ptr[U8], tlen: Usize) -> Void
+  avail: Usize = 0
+  if cap > cursor[0] + 1
+    avail = cap - cursor[0] - 1
+  end
+  n = tlen
+  if n > avail
+    n = avail
+  end
+  i: Usize = 0
+  while i < n
+    buf[cursor[0] + i] = text[i]
+    i += 1
+  end
+  cursor[0] += n
+end
+
+@[nogc]
+def demangle_append_str(buf: Ptr[U8], cap: Usize, cursor: Ptr[Usize], s: String) -> Void
+  demangle_append(buf, cap, cursor, bitcast[Ptr[U8]](s.cstr), s.len)
+end
+
+@[nogc]
+def demangle_decorated(src: Ptr[U8], out: Ptr[U8], cap: Usize) -> Usize
+  pos: Usize = 0
+  slen = crt.strlen_impl(src)
+  if slen >= 3 and src[0] == '?' and src[1] == 'A' and (src[2] == 'V' or src[2] == 'U')
+    if src[2] == 'V'
+      demangle_append_str(out, cap, &pos, "class ")
+    else
+      demangle_append_str(out, cap, &pos, "struct ")
+    end
+    end_idx = slen
+    if end_idx >= 5 and src[end_idx - 2] == '@' and src[end_idx - 1] == '@'
+      end_idx -= 2
+    end
+    demangle_append(out, cap, &pos, &src[3], end_idx - 3)
+  elsif slen == 1
+    ch = src[0]
+    if ch == 'H'
+      demangle_append_str(out, cap, &pos, "int")
+    elsif ch == 'I'
+      demangle_append_str(out, cap, &pos, "unsigned int")
+    elsif ch == 'D'
+      demangle_append_str(out, cap, &pos, "char")
+    elsif ch == 'E'
+      demangle_append_str(out, cap, &pos, "unsigned char")
+    elsif ch == 'F'
+      demangle_append_str(out, cap, &pos, "short")
+    elsif ch == 'G'
+      demangle_append_str(out, cap, &pos, "unsigned short")
+    elsif ch == 'J'
+      demangle_append_str(out, cap, &pos, "long")
+    elsif ch == 'K'
+      demangle_append_str(out, cap, &pos, "unsigned long")
+    elsif ch == 'M'
+      demangle_append_str(out, cap, &pos, "float")
+    elsif ch == 'N'
+      demangle_append_str(out, cap, &pos, "double")
+    elsif ch == 'X'
+      demangle_append_str(out, cap, &pos, "void")
+    else
+      demangle_append(out, cap, &pos, src, slen)
+    end
+  elsif slen == 2 and src[0] == '_' and src[1] == 'N'
+    demangle_append_str(out, cap, &pos, "bool")
+  else
+    demangle_append(out, cap, &pos, src, slen)
+  end
+  if cap > 0
+    out[pos] = 0
+  end
+  pos
+end
+
+@[export("__std_type_info_name")]
+@[callconv("c")]
+@[nogc]
+def exp_std_type_info_name(data_opt: Ptr[StdTypeInfoData]?, root_node_opt: Ptr[StdTypeInfoNode]?) -> Ptr[U8]?
+  if data_opt == nil
+    return nil
+  end
+  data = bitcast[Ptr[StdTypeInfoData]](data_opt)
+  if data.undecorated_name != nil
+    return data.undecorated_name
+  end
+  raw = type_info_decorated_name(data)
+  tmp: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  out_len = demangle_decorated(raw, &tmp[0], slab_stride)
+
+  name_opt = slab_alloc(out_len + 1)
+  if name_opt == nil
+    return bitcast[Ptr[U8]?](raw)
+  end
+  name_mem = bitcast[Ptr[U8]](name_opt)
+  i: Usize = 0
+  while i < out_len
+    name_mem[i] = tmp[i]
+    i += 1
+  end
+  name_mem[out_len] = 0
+
+  if root_node_opt != nil
+    root = bitcast[Ptr[StdTypeInfoNode]](root_node_opt)
+    node_opt = slab_alloc(sizeof[StdTypeInfoNode]())
+    if node_opt != nil
+      node = bitcast[Ptr[StdTypeInfoNode]](node_opt)
+      node.mem_ptr = bitcast[Ptr[Void]?](name_mem)
+      node.next_node = root.next_node
+      root.next_node = node_opt.as_ptr[StdTypeInfoNode]()
+    end
+  end
+  data.undecorated_name = name_opt
+  name_opt
+end
+
+@[export("__std_type_info_destroy_list")]
+@[callconv("c")]
+@[nogc]
+def exp_std_type_info_destroy_list(root_node_opt: Ptr[StdTypeInfoNode]?) -> Void
+  if root_node_opt == nil
+    return
+  end
+  root = bitcast[Ptr[StdTypeInfoNode]](root_node_opt)
+  cur = root.next_node
+  root.next_node = nil
+  while cur != nil
+    node = bitcast[Ptr[StdTypeInfoNode]](cur)
+    nxt = node.next_node
+    if node.mem_ptr != nil
+      slab_free(node.mem_ptr)
+    end
+    slab_free(bitcast[Ptr[Void]?](cur))
+    cur = nxt
+  end
+end
+
+# =============================================================================
+# RTTI Cast & Type Identification Exports
+# =============================================================================
+
+@[nogc]
+def read_object_locator(inptr: Ptr[Void]) -> Ptr[RttiCompleteObjectLocator]?
+  vtable_addr = bitcast[Ptr[Usize]](inptr)[0]
+  if vtable_addr < sizeof[Usize]()
+    return nil
+  end
+  col_slot = bitcast[Ptr[Ptr[RttiCompleteObjectLocator]?]](vtable_addr - sizeof[Usize]())
+  col_slot[0]
+end
+
+@[export("__RTDynamicCast")]
+@[callconv("c")]
+@[nogc]
+def exp_rt_dynamic_cast(
+  inptr_opt: Ptr[Void]?,
+  vfdelta: I32,
+  src_type: Ptr[StdTypeInfoData]?,
+  target_type: Ptr[StdTypeInfoData]?,
+  _is_ref: I32
+) -> Ptr[Void]?
+  if inptr_opt == nil
+    return nil
+  end
+  inptr = bitcast[Ptr[Void]](inptr_opt)
+  base_addr = bitcast[Usize](inptr)
+  adj_addr = bitcast[Usize](bitcast[Isize](base_addr) - vfdelta.to_isize)
+
+  if src_type != nil and target_type != nil
+    if exp_std_type_info_compare(src_type, target_type) == 0
+      return bitcast[Ptr[Void]?](adj_addr)
+    end
+  end
+  col_opt = read_object_locator(inptr)
+  if col_opt != nil
+    col = bitcast[Ptr[RttiCompleteObjectLocator]](col_opt)
+    if col.type_descriptor != nil and target_type != nil
+      if exp_std_type_info_compare(col.type_descriptor, target_type) == 0
+        if base_addr >= col.offset.to_usize
+          return bitcast[Ptr[Void]?](base_addr - col.offset.to_usize)
+        end
+      end
+    end
+  end
+  nil
+end
+
+@[export("__RTtypeid")]
+@[callconv("c")]
+@[nogc]
+def exp_rt_typeid(inptr_opt: Ptr[Void]?) -> Ptr[StdTypeInfoData]?
+  if inptr_opt == nil
+    return nil
+  end
+  col_opt = read_object_locator(bitcast[Ptr[Void]](inptr_opt))
+  if col_opt == nil
+    return nil
+  end
+  bitcast[Ptr[RttiCompleteObjectLocator]](col_opt).type_descriptor
+end
+
+@[export("__RTCastToVoid")]
+@[callconv("c")]
+@[nogc]
+def exp_rt_cast_to_void(inptr_opt: Ptr[Void]?) -> Ptr[Void]?
+  if inptr_opt == nil
+    return nil
+  end
+  inptr = bitcast[Ptr[Void]](inptr_opt)
+  col_opt = read_object_locator(inptr)
+  if col_opt == nil
+    return inptr_opt
+  end
+  col = bitcast[Ptr[RttiCompleteObjectLocator]](col_opt)
+  base_addr = bitcast[Usize](inptr)
+  if base_addr < col.offset.to_usize
+    return nil
+  end
+  bitcast[Ptr[Void]?](base_addr - col.offset.to_usize)
+end
+
+# =============================================================================
+# Runtime Lifecycle, Setjmp/Unwind & Security Exports
+# =============================================================================
+
+@[export("set_unexpected")]
+@[callconv("c")]
+@[nogc]
+def exp_set_unexpected(new_fn: Usize) -> Usize
+  tls = get_eh_state()
+  prev = tls.unexpected_handler
+  tls.unexpected_handler = new_fn
+  prev
+end
+
+@[export("set_terminate")]
+@[callconv("c")]
+@[nogc]
+def exp_set_terminate(new_fn: Usize) -> Usize
+  tls = get_eh_state()
+  prev = tls.terminate_handler
+  tls.terminate_handler = new_fn
+  prev
+end
+
+@[export("_set_se_translator")]
+@[callconv("c")]
+@[nogc]
+def exp_set_se_translator(new_fn: Usize) -> Usize
+  tls = get_eh_state()
+  prev = tls.se_translator
+  tls.se_translator = new_fn
+  prev
+end
+
+@[export("__vcrt_InitializeCriticalSectionEx")]
+@[callconv("winapi")]
+@[nogc]
+def exp_vcrt_initialize_critical_section_ex(cs_opt: Ptr[CriticalSection]?, spin_count: U32, _flags: U32) -> I32
+  if cs_opt == nil
+    return 0
+  end
+  cs = bitcast[Ptr[CriticalSection]](cs_opt)
+  cs.debug_info = nil
+  cs.lock_count = -1
+  cs.recursion_count = 0
+  cs.owning_thread = nil
+  cs.lock_semaphore = nil
+  cs.spin_count = (spin_count & 0x00FFFFFF).to_usize
+  1
+end
+
+@[export("__telemetry_main_invoke_trigger")]
+@[callconv("c")]
+@[nogc]
+def exp_telemetry_main_invoke_trigger(_p: Ptr[Void]?) -> Void
+  _ = (&g_telemetry_invoke_count).atomic_add(1)
+end
+
+@[export("__telemetry_main_return_trigger")]
+@[callconv("c")]
+@[nogc]
+def exp_telemetry_main_return_trigger(_p: Ptr[Void]?) -> Void
+  _ = (&g_telemetry_return_count).atomic_add(1)
+end
+
+@[export("__intrinsic_setjmp")]
+@[callconv("c")]
+@[nogc]
+def exp_intrinsic_setjmp(env_opt: Ptr[JmpBuf]?) -> I32
+  if env_opt == nil
+    return 0
+  end
+  env = bitcast[Ptr[JmpBuf]](env_opt)
+  env.frame = 0
+  env.magic = jmpbuf_magic
+  i: Usize = 0
+  while i < 14
+    env.saved[i] = 0
+    i += 1
+  end
+  0
+end
+
+@[export("__intrinsic_setjmpex")]
+@[callconv("c")]
+@[nogc]
+def exp_intrinsic_setjmpex(env_opt: Ptr[JmpBuf]?, frame: Ptr[Void]?) -> I32
+  if env_opt == nil
+    return 0
+  end
+  env = bitcast[Ptr[JmpBuf]](env_opt)
+  env.frame = bitcast[Usize](frame)
+  env.magic = jmpbuf_magic
+  i: Usize = 0
+  while i < 14
+    env.saved[i] = 0
+    i += 1
+  end
+  0
+end
+
+@[export("longjmp")]
+@[callconv("c")]
+@[nogc]
+def exp_longjmp(env_opt: Ptr[JmpBuf]?, val: I32) -> Void
+  eff = val
+  if eff == 0
+    eff = 1
+  end
+  tls = get_eh_state()
+  tls.last_longjmp_val = eff
+  if env_opt != nil
+    tls.last_longjmp_frame = bitcast[Ptr[JmpBuf]](env_opt).frame
+  end
+end
+
+@[export("_local_unwind")]
+@[callconv("c")]
+@[nogc]
+def exp_local_unwind(_f: Ptr[Void]?, _t: Ptr[Void]?) -> Void
+  _ = (&g_unwind_count).atomic_add(1)
+end
+
+@[export("_local_unwind2")]
+@[callconv("c")]
+@[nogc]
+def exp_local_unwind2(_r: Ptr[Void]?, _s: I32) -> Void
+  _ = (&g_unwind_count).atomic_add(1)
+end
+
+@[export("_local_unwind4")]
+@[callconv("c")]
+@[nogc]
+def exp_local_unwind4(_c: Ptr[Usize]?, _r: Ptr[Void]?, _s: I32) -> Void
+  _ = (&g_unwind_count).atomic_add(1)
+end
+
+@[export("__security_check_cookie")]
+@[callconv("c")]
+@[nogc]
+def exp_security_check_cookie(cookie: Usize) -> Void
+  if cookie != get_security_cookie()
+    _ = (&g_gs_failure_count).atomic_add(1)
+  end
+end
+
+@[export("__report_gsfailure")]
+@[callconv("c")]
+@[nogc]
+def exp_report_gsfailure(_stack_cookie: Usize) -> Void
+  _ = (&g_gs_failure_count).atomic_add(1)
+end
+
+@[export("_invalid_parameter_noinfo")]
+@[callconv("c")]
+@[nogc]
+def exp_invalid_parameter_noinfo() -> Void
+  _ = (&g_invalid_param_count).atomic_add(1)
+end
+
+@[export("_invalid_parameter_noinfo_noreturn")]
+@[callconv("c")]
+@[nogc]
+def exp_invalid_parameter_noinfo_noreturn() -> Void
+  _ = (&g_invalid_param_count).atomic_add(1)
+end

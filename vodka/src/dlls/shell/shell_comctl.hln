@@ -1,0 +1,908 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ComCtl32 & ComDlg32 engine: ImageList, DSA, DPA, Window Subclassing,
+# CommDlgExtendedError, and GetFileTitle.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "shell/shell_abi" as sa
+import "shell/shell_shlwapi" as shlw
+
+g_comctl_lock: U32 = 0
+g_icc_flags: U32 = 0
+
+@[nogc]
+def init_common_controls_ex(icc_flags: U32) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  g_icc_flags = g_icc_flags | icc_flags
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+# ImageList engine
+const max_imagelists: Usize = 64
+const max_images_per_list: Usize = 128
+
+@[repr(C)]
+struct ImageEntry
+  hbm_image: Usize
+  hbm_mask: Usize
+  mask_color: U32
+end
+
+@[repr(C)]
+struct ImageListObj
+  used: Bool
+  cx: I32
+  cy: I32
+  flags: U32
+  bk_color: U32
+  count: Usize
+  images: StaticArray[ImageEntry, 128]
+end
+
+g_image_lists: StaticArray[ImageListObj, 64] = StaticArray[ImageListObj, 64].zero()
+
+@[nogc]
+def image_list_from_handle(himl: Usize) -> Ptr[ImageListObj]?
+  if himl < 0x1001 or himl > 0x1000 + max_imagelists
+    return nil
+  end
+  obj = &g_image_lists[himl - 0x1001]
+  if obj.used
+    return bitcast[Ptr[ImageListObj]?](obj)
+  end
+  nil
+end
+
+@[nogc]
+def image_list_create(cx: I32, cy: I32, flags: U32, _c_initial: I32, _c_grow: I32) -> Usize
+  if cx <= 0 or cy <= 0
+    return 0
+  end
+  abi.spin_lock(&g_comctl_lock)
+  idx: Usize = 0
+  while idx < max_imagelists
+    if !g_image_lists[idx].used
+      g_image_lists[idx] = ImageListObj.zero()
+      g_image_lists[idx].used = true
+      g_image_lists[idx].cx = cx
+      g_image_lists[idx].cy = cy
+      g_image_lists[idx].flags = flags
+      g_image_lists[idx].bk_color = 0xFFFFFFFF.to_u32
+      abi.spin_unlock(&g_comctl_lock)
+      return 0x1001 + idx
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def image_list_destroy(himl: Usize) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  il = image_list_from_handle(himl)
+  if il == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  bitcast[Ptr[ImageListObj]](il).used = false
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def image_list_add(himl: Usize, hbm_image: Usize, hbm_mask: Usize, mask_color: U32) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  il = bitcast[Ptr[ImageListObj]](il_p)
+  if il.count >= max_images_per_list
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  idx = il.count
+  il.images[idx] = ImageEntry { hbm_image: hbm_image, hbm_mask: hbm_mask, mask_color: mask_color }
+  il.count += 1
+  abi.spin_unlock(&g_comctl_lock)
+  idx.to_i32
+end
+
+@[nogc]
+def image_list_replace_icon(himl: Usize, i: I32, hicon: Usize) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  il = bitcast[Ptr[ImageListObj]](il_p)
+  if i == -1
+    if il.count >= max_images_per_list
+      abi.spin_unlock(&g_comctl_lock)
+      return -1
+    end
+    idx = il.count
+    il.images[idx] = ImageEntry { hbm_image: hicon, hbm_mask: 0, mask_color: 0xFFFFFFFF.to_u32 }
+    il.count += 1
+    abi.spin_unlock(&g_comctl_lock)
+    return idx.to_i32
+  end
+  if i < 0 or i.to_usize >= il.count
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  il.images[i.to_usize].hbm_image = hicon
+  abi.spin_unlock(&g_comctl_lock)
+  i
+end
+
+@[nogc]
+def image_list_remove(himl: Usize, i: I32) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  il = bitcast[Ptr[ImageListObj]](il_p)
+  if i == -1
+    il.count = 0
+    abi.spin_unlock(&g_comctl_lock)
+    return 1
+  end
+  if i < 0 or i.to_usize >= il.count
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  k = i.to_usize
+  while k + 1 < il.count
+    il.images[k] = il.images[k + 1]
+    k += 1
+  end
+  il.count -= 1
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def image_list_get_image_count(himl: Usize) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  cnt = bitcast[Ptr[ImageListObj]](il_p).count.to_i32
+  abi.spin_unlock(&g_comctl_lock)
+  cnt
+end
+
+@[nogc]
+def image_list_get_icon_size(himl: Usize, cx: Ptr[I32]?, cy: Ptr[I32]?) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  il = bitcast[Ptr[ImageListObj]](il_p)
+  if cx != nil
+    bitcast[Ptr[I32]](cx).* = il.cx
+  end
+  if cy != nil
+    bitcast[Ptr[I32]](cy).* = il.cy
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def image_list_set_icon_size(himl: Usize, cx: I32, cy: I32) -> I32
+  if cx <= 0 or cy <= 0
+    return 0
+  end
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  il = bitcast[Ptr[ImageListObj]](il_p)
+  il.cx = cx
+  il.cy = cy
+  il.count = 0
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def image_list_set_bk_color(himl: Usize, clr_bk: U32) -> U32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0xFFFFFFFF.to_u32
+  end
+  il = bitcast[Ptr[ImageListObj]](il_p)
+  old = il.bk_color
+  il.bk_color = clr_bk
+  abi.spin_unlock(&g_comctl_lock)
+  old
+end
+
+@[nogc]
+def image_list_get_bk_color(himl: Usize) -> U32
+  abi.spin_lock(&g_comctl_lock)
+  il_p = image_list_from_handle(himl)
+  if il_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0xFFFFFFFF.to_u32
+  end
+  bk = bitcast[Ptr[ImageListObj]](il_p).bk_color
+  abi.spin_unlock(&g_comctl_lock)
+  bk
+end
+
+@[nogc]
+def image_list_duplicate(himl: Usize) -> Usize
+  abi.spin_lock(&g_comctl_lock)
+  src_p = image_list_from_handle(himl)
+  if src_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  src = bitcast[Ptr[ImageListObj]](src_p)
+  idx: Usize = 0
+  while idx < max_imagelists
+    if !g_image_lists[idx].used
+      g_image_lists[idx] = src.*
+      g_image_lists[idx].used = true
+      abi.spin_unlock(&g_comctl_lock)
+      return 0x1001 + idx
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def image_list_copy(himl_dst: Usize, i_dst: I32, himl_src: Usize, i_src: I32, flags: U32) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  dst_p = image_list_from_handle(himl_dst)
+  src_p = image_list_from_handle(himl_src)
+  if dst_p == nil or src_p == nil or i_dst < 0 or i_src < 0
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  dst = bitcast[Ptr[ImageListObj]](dst_p)
+  src = bitcast[Ptr[ImageListObj]](src_p)
+  d = i_dst.to_usize
+  s = i_src.to_usize
+  if d >= dst.count or s >= src.count
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  if (flags & 1) != 0
+    tmp = dst.images[d]
+    dst.images[d] = src.images[s]
+    src.images[s] = tmp
+  else
+    dst.images[d] = src.images[s]
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+# DSA (Dynamic Structure Array)
+const max_dsas: Usize = 32
+const dsa_buf_bytes: Usize = 4096
+
+@[repr(C)]
+struct DsaObj
+  used: Bool
+  cb_item: Usize
+  count: Usize
+  data: StaticArray[U8, 4096]
+end
+
+g_dsas: StaticArray[DsaObj, 32] = StaticArray[DsaObj, 32].zero()
+
+@[nogc]
+def dsa_from_handle(h: Usize) -> Ptr[DsaObj]?
+  if h < 0x2001 or h > 0x2000 + max_dsas
+    return nil
+  end
+  obj = &g_dsas[h - 0x2001]
+  if obj.used
+    return bitcast[Ptr[DsaObj]?](obj)
+  end
+  nil
+end
+
+@[nogc]
+def dsa_create(cb_item: I32, _grow: I32) -> Usize
+  if cb_item <= 0 or cb_item.to_usize > dsa_buf_bytes
+    return 0
+  end
+  abi.spin_lock(&g_comctl_lock)
+  idx: Usize = 0
+  while idx < max_dsas
+    if !g_dsas[idx].used
+      g_dsas[idx].used = true
+      g_dsas[idx].cb_item = cb_item.to_usize
+      g_dsas[idx].count = 0
+      abi.spin_unlock(&g_comctl_lock)
+      return 0x2001 + idx
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def dsa_destroy(h: Usize) -> I32
+  if h == 0
+    return 1
+  end
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  bitcast[Ptr[DsaObj]](d_p).used = false
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dsa_get_item_count(h: Usize) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  cnt = bitcast[Ptr[DsaObj]](d_p).count.to_i32
+  abi.spin_unlock(&g_comctl_lock)
+  cnt
+end
+
+@[nogc]
+def dsa_get_item_ptr(h: Usize, index: I32) -> Ptr[Void]?
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return nil
+  end
+  d = bitcast[Ptr[DsaObj]](d_p)
+  if index < 0 or index.to_usize >= d.count
+    abi.spin_unlock(&g_comctl_lock)
+    return nil
+  end
+  off = index.to_usize * d.cb_item
+  res = bitcast[Ptr[Void]?](&d.data[off])
+  abi.spin_unlock(&g_comctl_lock)
+  res
+end
+
+@[nogc]
+def dsa_get_item(h: Usize, index: I32, p_item: Ptr[U8]?) -> I32
+  if p_item == nil
+    return 0
+  end
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  d = bitcast[Ptr[DsaObj]](d_p)
+  if index < 0 or index.to_usize >= d.count
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  off = index.to_usize * d.cb_item
+  sa.copy_raw_bytes(bitcast[Ptr[U8]](p_item), &d.data[off], d.cb_item)
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dsa_set_item(h: Usize, index: I32, p_item: Ptr[U8]?) -> I32
+  if p_item == nil or index < 0
+    return 0
+  end
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  d = bitcast[Ptr[DsaObj]](d_p)
+  idx = index.to_usize
+  max_items = dsa_buf_bytes / d.cb_item
+  if idx >= max_items
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  if idx >= d.count
+    zero_start = d.count * d.cb_item
+    zero_end = idx * d.cb_item
+    sa.zero_raw_bytes(&d.data[zero_start], zero_end - zero_start)
+    d.count = idx + 1
+  end
+  off = idx * d.cb_item
+  sa.copy_raw_bytes(&d.data[off], bitcast[Ptr[U8]](p_item), d.cb_item)
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dsa_insert_item(h: Usize, index: I32, p_item: Ptr[U8]?) -> I32
+  if p_item == nil
+    return -1
+  end
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  d = bitcast[Ptr[DsaObj]](d_p)
+  max_items = dsa_buf_bytes / d.cb_item
+  if d.count >= max_items
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  pos: Usize = 0
+  if index >= 0
+    pos = index.to_usize
+  end
+  if pos > d.count
+    pos = d.count
+  end
+  if pos < d.count
+    k = d.count
+    while k > pos
+      k -= 1
+      src_off = k * d.cb_item
+      dst_off = (k + 1) * d.cb_item
+      sa.copy_raw_bytes(&d.data[dst_off], &d.data[src_off], d.cb_item)
+    end
+  end
+  off = pos * d.cb_item
+  sa.copy_raw_bytes(&d.data[off], bitcast[Ptr[U8]](p_item), d.cb_item)
+  d.count += 1
+  abi.spin_unlock(&g_comctl_lock)
+  pos.to_i32
+end
+
+@[nogc]
+def dsa_delete_item(h: Usize, index: I32) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  d = bitcast[Ptr[DsaObj]](d_p)
+  if index < 0 or index.to_usize >= d.count
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  k = index.to_usize
+  while k + 1 < d.count
+    dst_off = k * d.cb_item
+    src_off = (k + 1) * d.cb_item
+    sa.copy_raw_bytes(&d.data[dst_off], &d.data[src_off], d.cb_item)
+    k += 1
+  end
+  d.count -= 1
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dsa_delete_all_items(h: Usize) -> Void
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dsa_from_handle(h)
+  if d_p != nil
+    bitcast[Ptr[DsaObj]](d_p).count = 0
+  end
+  abi.spin_unlock(&g_comctl_lock)
+end
+
+# DPA (Dynamic Pointer Array)
+const max_dpas: Usize = 64
+const dpa_max_ptrs: Usize = 256
+
+@[repr(C)]
+struct DpaObj
+  used: Bool
+  count: Usize
+  ptrs: StaticArray[Ptr[Void]?, 256]
+end
+
+g_dpas: StaticArray[DpaObj, 64] = StaticArray[DpaObj, 64].zero()
+
+@[nogc]
+def dpa_from_handle(h: Usize) -> Ptr[DpaObj]?
+  if h < 0x3001 or h > 0x3000 + max_dpas
+    return nil
+  end
+  obj = &g_dpas[h - 0x3001]
+  if obj.used
+    return bitcast[Ptr[DpaObj]?](obj)
+  end
+  nil
+end
+
+@[nogc]
+def dpa_create(_grow: I32) -> Usize
+  abi.spin_lock(&g_comctl_lock)
+  idx: Usize = 0
+  while idx < max_dpas
+    if !g_dpas[idx].used
+      g_dpas[idx].used = true
+      g_dpas[idx].count = 0
+      abi.spin_unlock(&g_comctl_lock)
+      return 0x3001 + idx
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def dpa_destroy(h: Usize) -> I32
+  if h == 0
+    return 1
+  end
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  bitcast[Ptr[DpaObj]](d_p).used = false
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dpa_get_ptr_count(h: Usize) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  cnt = bitcast[Ptr[DpaObj]](d_p).count.to_i32
+  abi.spin_unlock(&g_comctl_lock)
+  cnt
+end
+
+@[nogc]
+def dpa_get_ptr(h: Usize, index: Isize) -> Ptr[Void]?
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return nil
+  end
+  d = bitcast[Ptr[DpaObj]](d_p)
+  if index < 0 or index.to_usize >= d.count
+    abi.spin_unlock(&g_comctl_lock)
+    return nil
+  end
+  res = d.ptrs[index.to_usize]
+  abi.spin_unlock(&g_comctl_lock)
+  res
+end
+
+@[nogc]
+def dpa_set_ptr(h: Usize, index: I32, ptr: Ptr[Void]?) -> I32
+  if index < 0 or index.to_usize >= dpa_max_ptrs
+    return 0
+  end
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  d = bitcast[Ptr[DpaObj]](d_p)
+  idx = index.to_usize
+  while d.count <= idx
+    d.ptrs[d.count] = nil
+    d.count += 1
+  end
+  d.ptrs[idx] = ptr
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dpa_insert_ptr(h: Usize, index: I32, ptr: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  d = bitcast[Ptr[DpaObj]](d_p)
+  if d.count >= dpa_max_ptrs
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  pos: Usize = 0
+  if index >= 0
+    pos = index.to_usize
+  end
+  if pos > d.count
+    pos = d.count
+  end
+  k = d.count
+  while k > pos
+    k -= 1
+    d.ptrs[k + 1] = d.ptrs[k]
+  end
+  d.ptrs[pos] = ptr
+  d.count += 1
+  abi.spin_unlock(&g_comctl_lock)
+  pos.to_i32
+end
+
+@[nogc]
+def dpa_delete_ptr(h: Usize, index: I32) -> Ptr[Void]?
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return nil
+  end
+  d = bitcast[Ptr[DpaObj]](d_p)
+  if index < 0 or index.to_usize >= d.count
+    abi.spin_unlock(&g_comctl_lock)
+    return nil
+  end
+  pos = index.to_usize
+  old = d.ptrs[pos]
+  k = pos
+  while k + 1 < d.count
+    d.ptrs[k] = d.ptrs[k + 1]
+    k += 1
+  end
+  d.count -= 1
+  abi.spin_unlock(&g_comctl_lock)
+  old
+end
+
+@[nogc]
+def dpa_delete_all_ptrs(h: Usize) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return 0
+  end
+  bitcast[Ptr[DpaObj]](d_p).count = 0
+  abi.spin_unlock(&g_comctl_lock)
+  1
+end
+
+@[nogc]
+def dpa_get_ptr_index(h: Usize, ptr: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_comctl_lock)
+  d_p = dpa_from_handle(h)
+  if d_p == nil
+    abi.spin_unlock(&g_comctl_lock)
+    return -1
+  end
+  d = bitcast[Ptr[DpaObj]](d_p)
+  target = bitcast[Usize](ptr)
+  i: Usize = 0
+  while i < d.count
+    if bitcast[Usize](d.ptrs[i]) == target
+      abi.spin_unlock(&g_comctl_lock)
+      return i.to_i32
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  -1
+end
+
+# Window Subclassing
+const max_subclasses: Usize = 64
+
+@[repr(C)]
+struct SubclassEntry
+  used: Bool
+  hwnd: Usize
+  pfn: Ptr[Void]?
+  id: Usize
+  ref_data: Usize
+end
+
+g_subclasses: StaticArray[SubclassEntry, 64] = StaticArray[SubclassEntry, 64].zero()
+g_subclass_depth: Usize = 0
+g_subclass_cursor: StaticArray[Usize, 16] = StaticArray[Usize, 16].zero()
+
+@[nogc]
+def set_window_subclass(hwnd: Usize, pfn: Ptr[Void]?, id: Usize, ref_data: Usize) -> I32
+  if hwnd == 0 or pfn == nil
+    return 0
+  end
+  pfn_addr = bitcast[Usize](pfn)
+  abi.spin_lock(&g_comctl_lock)
+  i: Usize = 0
+  while i < max_subclasses
+    s = &g_subclasses[i]
+    if s.used and s.hwnd == hwnd and bitcast[Usize](s.pfn) == pfn_addr and s.id == id
+      s.ref_data = ref_data
+      abi.spin_unlock(&g_comctl_lock)
+      return 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_subclasses
+    s = &g_subclasses[i]
+    if !s.used
+      s.used = true
+      s.hwnd = hwnd
+      s.pfn = pfn
+      s.id = id
+      s.ref_data = ref_data
+      abi.spin_unlock(&g_comctl_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def get_window_subclass(hwnd: Usize, pfn: Ptr[Void]?, id: Usize, out_ref: Ptr[Usize]?) -> I32
+  if hwnd == 0 or pfn == nil
+    return 0
+  end
+  pfn_addr = bitcast[Usize](pfn)
+  abi.spin_lock(&g_comctl_lock)
+  i: Usize = 0
+  while i < max_subclasses
+    s = &g_subclasses[i]
+    if s.used and s.hwnd == hwnd and bitcast[Usize](s.pfn) == pfn_addr and s.id == id
+      if out_ref != nil
+        bitcast[Ptr[Usize]](out_ref).* = s.ref_data
+      end
+      abi.spin_unlock(&g_comctl_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def remove_window_subclass(hwnd: Usize, pfn: Ptr[Void]?, id: Usize) -> I32
+  if hwnd == 0 or pfn == nil
+    return 0
+  end
+  pfn_addr = bitcast[Usize](pfn)
+  abi.spin_lock(&g_comctl_lock)
+  i: Usize = 0
+  while i < max_subclasses
+    s = &g_subclasses[i]
+    if s.used and s.hwnd == hwnd and bitcast[Usize](s.pfn) == pfn_addr and s.id == id
+      s.used = false
+      abi.spin_unlock(&g_comctl_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  0
+end
+
+@[nogc]
+def def_subclass_proc(hwnd: Usize, msg: U32, wparam: Usize, lparam: Isize) -> Isize
+  next_pfn: Ptr[Void]? = nil
+  next_id: Usize = 0
+  next_ref: Usize = 0
+  abi.spin_lock(&g_comctl_lock)
+  start_idx: Usize = 0
+  if g_subclass_depth > 0 and g_subclass_depth <= 16
+    start_idx = g_subclass_cursor[g_subclass_depth - 1]
+  end
+  idx = start_idx
+  while idx < max_subclasses
+    s = &g_subclasses[idx]
+    if s.used and s.hwnd == hwnd
+      next_pfn = s.pfn
+      next_id = s.id
+      next_ref = s.ref_data
+      if g_subclass_depth < 16
+        g_subclass_cursor[g_subclass_depth] = idx + 1
+        g_subclass_depth += 1
+      end
+      break
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_comctl_lock)
+  if next_pfn != nil
+    f = bitcast[@[nogc] @[callconv("winapi")] Fn(Usize, U32, Usize, Isize, Usize, Usize) -> Isize](next_pfn)
+    res = f(hwnd, msg, wparam, lparam, next_id, next_ref)
+    abi.spin_lock(&g_comctl_lock)
+    if g_subclass_depth > 0
+      g_subclass_depth -= 1
+    end
+    abi.spin_unlock(&g_comctl_lock)
+    return res
+  end
+  0
+end
+
+# ComDlg32 state & GetFileTitle
+g_commdlg_err: U32 = 0
+
+@[nogc]
+def comm_dlg_extended_error() -> U32
+  g_commdlg_err
+end
+
+@[nogc]
+def set_comm_dlg_error(err: U32) -> Void
+  g_commdlg_err = err
+end
+
+@[nogc]
+def get_file_title_a(file: Ptr[U8]?, buf: Ptr[U8]?, cb_buf: U16) -> I16
+  if file == nil
+    return -1
+  end
+  fname = shlw.path_find_file_name_a(file)
+  if fname == nil
+    return -1
+  end
+  n = utf16.len_a(fname)
+  needed = n + 1
+  if buf == nil or cb_buf.to_usize < needed
+    return needed.to_i16
+  end
+  _ = sa.copy_bytes_a(bitcast[Ptr[U8]](buf), cb_buf.to_usize, bitcast[Ptr[U8]](fname), n)
+  0
+end
+
+@[nogc]
+def get_file_title_w(file: Ptr[U16]?, buf: Ptr[U16]?, cch_buf: U16) -> I16
+  if file == nil
+    return -1
+  end
+  fname = shlw.path_find_file_name_w(file)
+  if fname == nil
+    return -1
+  end
+  n = utf16.len_w(fname)
+  needed = n + 1
+  if buf == nil or cch_buf.to_usize < needed
+    return needed.to_i16
+  end
+  _ = sa.copy_raw_w(bitcast[Ptr[U16]](buf), cch_buf.to_usize, bitcast[Ptr[U16]](fname), n)
+  0
+end

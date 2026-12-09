@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "core/nt_types" as ntt
+import "core/nt_heap" as nth
+import "core/nt_sync" as nts
+import "core/nt_fiber" as ntf
+import "core/nt_sys" as ntsys
+
+# =============================================================================
+# Test 1: Heap Allocation, In-Place Realloc, Coalescing, Validation, VirtualMem
+# =============================================================================
+
+def test_nt_core_heap_and_virtual_memory() -> Void
+  ph = nth.get_process_heap()
+  t.assert(ph != nil, "get_process_heap non-null")
+  t.assert(nth.validate_heap(ph, 0, nil), "validate process heap")
+
+  h = nth.create_heap(0, nil, 0, 0, nil, nil)
+  t.assert(h != nil, "create_heap non-null")
+  t.assert(nth.get_process_heaps(0, nil) >= 2, "at least 2 heaps")
+
+  p1 = nth.allocate_heap(h, nth.heap_zero_memory, 64)
+  t.assert(p1 != nil, "allocate 64 zeroed")
+  b1 = bitcast[Ptr[U8]](p1)
+  i: Usize = 0
+  while i < 64
+    t.assert_eq_i64(b1[i].to_i64, 0, "zeroed byte")
+    i += 1
+  end
+  t.assert_eq_i64(nth.size_heap(h, 0, p1).to_i64, 64, "size_heap == 64")
+  t.assert(nth.validate_heap(h, 0, p1), "validate block p1")
+
+  i = 0
+  while i < 64
+    b1[i] = 0xAB
+    i += 1
+  end
+  p2 = nth.allocate_heap(h, 0, 128)
+  t.assert(p2 != nil, "allocate p2")
+  t.assert(nth.free_heap(h, 0, p2), "free p2")
+
+  p1_grown = nth.reallocate_heap(h, nth.heap_realloc_in_place_only | nth.heap_zero_memory, p1, 160)
+  t.assert(p1_grown != nil, "in-place realloc succeeded")
+  t.assert_eq_i64(bitcast[Usize](p1_grown).to_i64, bitcast[Usize](p1).to_i64, "grown in place")
+  t.assert_eq_i64(nth.size_heap(h, 0, p1_grown).to_i64, 160, "grown size == 160")
+  gb = bitcast[Ptr[U8]](p1_grown)
+  t.assert_eq_i64(gb[0].to_i64, 0xAB, "preserved byte 0")
+  t.assert_eq_i64(gb[63].to_i64, 0xAB, "preserved byte 63")
+  t.assert_eq_i64(gb[64].to_i64, 0, "new tail zeroed 64")
+  t.assert_eq_i64(gb[159].to_i64, 0, "new tail zeroed 159")
+
+  t.assert(nth.free_heap(h, 0, p1_grown), "free grown")
+  t.assert(nth.validate_heap(h, 0, nil), "validate heap after free")
+  t.assert(nth.destroy_heap(h), "destroy user heap")
+  t.assert(!nth.destroy_heap(ph), "cannot destroy process heap")
+
+  base: Ptr[Void]? = nil
+  reg_sz: Usize = 8192
+  t.assert_eq_u64(nth.nt_allocate_virtual_memory(&base, &reg_sz, nth.mem_commit | nth.mem_reserve, nth.page_readwrite).to_u64, ntt.status_success.to_u64, "VirtualAlloc")
+  t.assert(base != nil and reg_sz == 8192, "VirtualAlloc size 8192")
+  old_prot: U32 = 0
+  t.assert_eq_u64(nth.nt_protect_virtual_memory(&base, &reg_sz, nth.page_readonly, &old_prot).to_u64, ntt.status_success.to_u64, "VirtualProtect")
+  t.assert_eq_u64(old_prot.to_u64, nth.page_readwrite.to_u64, "old protect RW")
+  mbi = MemoryBasicInformation.zero()
+  t.assert_eq_u64(nth.nt_query_virtual_memory(base, &mbi).to_u64, ntt.status_success.to_u64, "VirtualQuery")
+  t.assert_eq_u64(mbi.protect.to_u64, nth.page_readonly.to_u64, "mbi protect RO")
+  t.assert_eq_u64(nth.nt_free_virtual_memory(&base, &reg_sz, nth.mem_release).to_u64, ntt.status_success.to_u64, "VirtualFree release")
+end
+
+# =============================================================================
+# Test 2: Sync Primitives & Kernel Object Handle Table
+# =============================================================================
+
+@[callconv("winapi")]
+@[nogc]
+def test_init_once_cb(once: Ptr[InitOnce], param: Ptr[Void]?, ctx: Ptr[Ptr[Void]?]) -> I32
+  _ = once
+  if param != nil
+    c = bitcast[Ptr[U32]](param)
+    c.* += 1
+  end
+  ctx.* = param
+  1
+end
+
+def test_nt_core_sync_and_objects() -> Void
+  srw = SrwLock.zero()
+  nts.initialize_srw_lock(&srw)
+  t.assert(nts.try_acquire_srw_lock_shared(&srw), "shared 1")
+  t.assert(nts.try_acquire_srw_lock_shared(&srw), "shared 2")
+  t.assert(!nts.try_acquire_srw_lock_exclusive(&srw), "excl blocked")
+  nts.release_srw_lock_shared(&srw)
+  nts.release_srw_lock_shared(&srw)
+  t.assert(nts.try_acquire_srw_lock_exclusive(&srw), "excl acquired")
+  t.assert(!nts.try_acquire_srw_lock_shared(&srw), "shared blocked")
+  nts.release_srw_lock_exclusive(&srw)
+
+  cs = RtlCriticalSection.zero()
+  t.assert(nts.initialize_critical_section_and_spin_count(&cs, 4000), "init CS")
+  nts.enter_critical_section(&cs)
+  t.assert(nts.try_enter_critical_section(&cs), "recursive CS")
+  t.assert_eq_i64(cs.recursion_count.to_i64, 2, "CS recursion == 2")
+  nts.leave_critical_section(&cs)
+  nts.leave_critical_section(&cs)
+  t.assert_eq_i64(cs.recursion_count.to_i64, 0, "CS recursion == 0")
+  nts.delete_critical_section(&cs)
+
+  cv = ConditionVariable.zero()
+  nts.initialize_condition_variable(&cv)
+  nts.acquire_srw_lock_exclusive(&srw)
+  t.assert(!nts.sleep_condition_variable_srw(&cv, &srw, 0, 0), "CV zero timeout")
+  t.assert_eq_u64(ntt.get_last_error().to_u64, ntt.error_timeout.to_u64, "ERROR_TIMEOUT")
+  nts.wake_condition_variable(&cv)
+  t.assert(nts.sleep_condition_variable_srw(&cv, &srw, 1, 0), "CV woken")
+  nts.release_srw_lock_exclusive(&srw)
+
+  once = InitOnce.zero()
+  nts.init_once_initialize(&once)
+  calls: U32 = 0
+  out_ctx: Ptr[Void]? = nil
+  t.assert(nts.init_once_execute_once(&once, bitcast[Ptr[Void]?](&test_init_once_cb), bitcast[Ptr[Void]?](&calls), &out_ctx), "init_once 1")
+  t.assert(nts.init_once_execute_once(&once, bitcast[Ptr[Void]?](&test_init_once_cb), bitcast[Ptr[Void]?](&calls), &out_ctx), "init_once 2")
+  t.assert_eq_i64(calls.to_i64, 1, "init_once ran once")
+  t.assert_eq_i64(bitcast[Usize](out_ctx).to_i64, bitcast[Usize](&calls).to_i64, "init_once out_ctx")
+
+  val: U32 = 10
+  cmp_diff: U32 = 99
+  cmp_same: U32 = 10
+  t.assert(nts.wait_on_address(bitcast[Ptr[Void]?](&val), bitcast[Ptr[Void]?](&cmp_diff), 4, 0), "wait_on_address mismatch returns true")
+  t.assert(!nts.wait_on_address(bitcast[Ptr[Void]?](&val), bitcast[Ptr[Void]?](&cmp_same), 4, 0), "wait_on_address timeout")
+  t.assert_eq_u64(ntt.get_last_error().to_u64, ntt.error_timeout.to_u64, "WaitOnAddress ERROR_TIMEOUT")
+  nts.wake_by_address_single(bitcast[Ptr[Void]?](&val))
+  nts.wake_by_address_all(bitcast[Ptr[Void]?](&val))
+
+  ev: Ptr[Void]? = nil
+  t.assert_eq_u64(nts.nt_create_event(&ev, 1, 0).to_u64, ntt.status_success.to_u64, "CreateEvent")
+  zero_t: I64 = 0
+  t.assert_eq_u64(nts.nt_wait_for_single_object(ev, 0, &zero_t).to_u64, ntt.status_timeout.to_u64, "unsignaled event timeouts")
+  t.assert_eq_u64(nts.nt_set_event(ev, nil).to_u64, ntt.status_success.to_u64, "SetEvent")
+  t.assert_eq_u64(nts.nt_wait_for_single_object(ev, 0, &zero_t).to_u64, ntt.status_success.to_u64, "auto-reset wait consumed")
+  t.assert_eq_u64(nts.nt_wait_for_single_object(ev, 0, &zero_t).to_u64, ntt.status_timeout.to_u64, "auto-reset second wait timeouts")
+  t.assert_eq_u64(nts.nt_close(ev).to_u64, ntt.status_success.to_u64, "Close event")
+end
+
+# =============================================================================
+# Test 3: ThreadPool, Cooperative Fibers (Naked Asm Context Switch), TLS & FLS
+# =============================================================================
+
+@[callconv("winapi")]
+@[nogc]
+def test_tp_work_cb(inst: Ptr[Void]?, ctx: Ptr[Void]?, work: Ptr[Void]?) -> Void
+  _ = inst
+  _ = work
+  if ctx != nil
+    acc = bitcast[Ptr[U32]](ctx)
+    acc.* += 7
+  end
+end
+
+struct FiberTestState
+  main_fiber: Ptr[Void]?
+  steps: U32
+end
+
+@[callconv("winapi")]
+@[nogc]
+def test_fiber_proc(param: Ptr[Void]?) -> Void
+  st = bitcast[Ptr[FiberTestState]](param)
+  st.steps += 1
+  ntf.switch_to_fiber(st.main_fiber)
+  st.steps += 10
+  ntf.switch_to_fiber(st.main_fiber)
+end
+
+g_fls_dtor_hits: U32 = 0
+
+@[callconv("winapi")]
+@[nogc]
+def test_fls_dtor(data: Ptr[Void]?) -> Void
+  if data != nil
+    g_fls_dtor_hits += 1
+  end
+end
+
+def test_nt_core_threadpool_fibers_tls_fls() -> Void
+  total: U32 = 0
+  work: Ptr[Void]? = nil
+  t.assert_eq_u64(ntf.tp_alloc_work(&work, bitcast[Ptr[Void]?](&test_tp_work_cb), bitcast[Ptr[Void]?](&total), nil).to_u64, ntt.status_success.to_u64, "tp_alloc_work")
+  ntf.tp_post_work(work)
+  ntf.tp_post_work(work)
+  ntf.tp_wait_for_work(work, 0)
+  ntf.tp_release_work(work)
+  t.assert_eq_i64(total.to_i64, 14, "tp total == 14")
+
+  grp: Ptr[Void]? = nil
+  t.assert_eq_u64(ntf.tp_alloc_cleanup_group(&grp).to_u64, ntt.status_success.to_u64, "tp_alloc_cleanup_group")
+  ntf.tp_release_cleanup_group(grp)
+
+  tslot = ntf.tls_alloc()
+  t.assert(tslot != ntf.tls_out_of_indexes, "tls_alloc")
+  sentinel: U32 = 0x1337
+  t.assert(ntf.tls_set_value(tslot, bitcast[Ptr[Void]?](&sentinel)), "tls_set_value")
+  t.assert_eq_i64(bitcast[Usize](ntf.tls_get_value(tslot)).to_i64, bitcast[Usize](&sentinel).to_i64, "tls_get_value")
+  t.assert(ntf.tls_free(tslot), "tls_free")
+
+  g_fls_dtor_hits = 0
+  fslot = ntf.fls_alloc(bitcast[Ptr[Void]?](&test_fls_dtor))
+  t.assert(fslot != ntf.fls_out_of_indexes, "fls_alloc")
+  t.assert(ntf.fls_set_value(fslot, bitcast[Ptr[Void]?](&sentinel)), "fls_set_value")
+  t.assert_eq_i64(bitcast[Usize](ntf.fls_get_value(fslot)).to_i64, bitcast[Usize](&sentinel).to_i64, "fls_get_value")
+  t.assert(ntf.fls_free(fslot), "fls_free")
+  t.assert_eq_i64(g_fls_dtor_hits.to_i64, 1, "fls destructor ran once")
+
+  fstate = FiberTestState.zero()
+  main_f = ntf.convert_thread_to_fiber(bitcast[Ptr[Void]?](&fstate))
+  t.assert(main_f != nil, "convert_thread_to_fiber")
+  t.assert(ntf.is_thread_a_fiber(), "is_thread_a_fiber")
+  fstate.main_fiber = main_f
+
+  worker_f = ntf.create_fiber(0, bitcast[Ptr[Void]?](&test_fiber_proc), bitcast[Ptr[Void]?](&fstate))
+  t.assert(worker_f != nil, "create_fiber")
+
+  ntf.switch_to_fiber(worker_f)
+  t.assert_eq_i64(fstate.steps.to_i64, 1, "fiber ping 1")
+  ntf.switch_to_fiber(worker_f)
+  t.assert_eq_i64(fstate.steps.to_i64, 11, "fiber ping 2")
+
+  ntf.delete_fiber(worker_f)
+  t.assert(ntf.convert_fiber_to_thread(), "convert_fiber_to_thread")
+  t.assert(!ntf.is_thread_a_fiber(), "not fiber after convert back")
+end
+
+# =============================================================================
+# Test 4: VEH, Context Capture, Bitmap, CRC32, PRNG, Time, Paths, NLS, Atoms, Env, QPC, UTF
+# =============================================================================
+
+g_veh_order: StaticArray[U32, 4] = StaticArray[U32, 4].zero()
+g_veh_idx: Usize = 0
+
+@[callconv("winapi")]
+@[nogc]
+def veh_handler_a(ep: Ptr[ExceptionPointers]) -> I32
+  _ = ep
+  g_veh_order[g_veh_idx] = 1
+  g_veh_idx += 1
+  ntsys.exception_continue_search
+end
+
+@[callconv("winapi")]
+@[nogc]
+def veh_handler_b(ep: Ptr[ExceptionPointers]) -> I32
+  _ = ep
+  g_veh_order[g_veh_idx] = 2
+  g_veh_idx += 1
+  ntsys.exception_continue_execution
+end
+
+def test_nt_core_veh_rtl_time_paths_nls_env_qpc() -> Void
+  g_veh_idx = 0
+  h_tail = ntsys.rtl_add_vectored_exception_handler(0, bitcast[Ptr[Void]?](&veh_handler_b))
+  h_head = ntsys.rtl_add_vectored_exception_handler(1, bitcast[Ptr[Void]?](&veh_handler_a))
+  t.assert(h_tail != nil and h_head != nil, "add VEH handlers")
+
+  rec = ExceptionRecord.zero()
+  rec.exception_code = ntt.status_access_violation
+  ctx = Context.zero()
+  ntsys.rtl_capture_context(&ctx)
+  t.assert(ctx.ip != 0 and ctx.sp != 0, "rtl_capture_context IP & SP populated")
+
+  ptrs = ExceptionPointers.new(&rec, &ctx)
+  t.assert_eq_i64(ntsys.rtl_dispatch_vectored_exception(&ptrs).to_i64, ntsys.exception_continue_execution.to_i64, "VEH dispatch handled")
+  t.assert_eq_i64(g_veh_order[0].to_i64, 1, "head VEH ran first")
+  t.assert_eq_i64(g_veh_order[1].to_i64, 2, "tail VEH ran second")
+  t.assert_eq_i64(ntsys.rtl_remove_vectored_exception_handler(h_head).to_i64, 1, "remove VEH head")
+  t.assert_eq_i64(ntsys.rtl_remove_vectored_exception_handler(h_tail).to_i64, 1, "remove VEH tail")
+
+  bm_buf: StaticArray[U32, 2] = [0.to_u32, 0.to_u32]
+  bm = RtlBitmap.zero()
+  ntsys.initialize_bitmap(&bm, bitcast[Ptr[U32]?](&bm_buf[0]), 64)
+  ntsys.set_bits(&bm, 4, 8)
+  t.assert_eq_i64(ntsys.are_bits_set(&bm, 4, 8).to_i64, 1, "are_bits_set")
+  t.assert_eq_i64(ntsys.are_bits_clear(&bm, 12, 10).to_i64, 1, "are_bits_clear")
+  t.assert_eq_i64(ntsys.number_of_set_bits(&bm).to_i64, 8, "set bits == 8")
+  run = ntsys.find_clear_bits_and_set(&bm, 6, 4)
+  t.assert_eq_i64(run.to_i64, 12, "find_clear_bits_and_set == 12")
+  t.assert_eq_i64(ntsys.number_of_set_bits(&bm).to_i64, 14, "set bits == 14")
+  ntsys.clear_bits(&bm, 4, 8)
+  t.assert_eq_i64(ntsys.number_of_set_bits(&bm).to_i64, 6, "set bits == 6")
+
+  crc_s = "123456789"
+  t.assert_eq_u64(ntsys.rtl_compute_crc32(0, bitcast[Ptr[U8]?](crc_s.cstr), 9).to_u64, 0xCBF43926, "IEEE 802.3 CRC-32")
+
+  seed: U32 = 12345
+  r1 = ntsys.rtl_random_ex(&seed)
+  r2 = ntsys.rtl_random_ex(&seed)
+  t.assert(r1 != r2, "PRNG advances")
+  rem: U32 = 0
+  t.assert_eq_u64(ntsys.rtl_extended_large_integer_divide(1000002, 7, bitcast[Ptr[U32]?](&rem)), 142857, "64-by-32 quot")
+  t.assert_eq_u64(rem.to_u64, 3, "64-by-32 rem")
+
+  unix_epoch_ft: I64 = 116444736000000000
+  tf = TimeFields.zero()
+  ntsys.rtl_time_to_time_fields(&unix_epoch_ft, &tf)
+  t.assert_eq_i64(tf.year.to_i64, 1970, "year 1970")
+  t.assert_eq_i64(tf.month.to_i64, 1, "month 1")
+  t.assert_eq_i64(tf.day.to_i64, 1, "day 1")
+  t.assert_eq_i64(tf.weekday.to_i64, 4, "Thursday")
+  round_ft: I64 = 0
+  t.assert_eq_i64(ntsys.rtl_time_fields_to_time(&tf, &round_ft).to_i64, 1, "time_fields_to_time")
+  t.assert_eq_i64(round_ft, unix_epoch_ft, "FILETIME roundtrip")
+
+  dos: StaticArray[U16, 14] = [99, 58, 47, 119, 111, 114, 107, 47, 46, 46, 47, 98, 105, 110]
+  nt_out: StaticArray[U16, 64] = StaticArray[U16, 64].zero()
+  nt_len = ntsys.rtl_dos_path_name_to_nt_path_name(&dos[0], 14, &nt_out[0], 64)
+  t.assert_eq_i64(nt_len.to_i64, 10, "NT path len 10 (\\??\\C:\\bin)")
+  t.assert(nt_out[0] == 92 and nt_out[4] == 67 and nt_out[7] == 98 and nt_out[9] == 110, "NT path content")
+
+  wa: StaticArray[U16, 6] = [86, 111, 100, 107, 97, 0]
+  wb: StaticArray[U16, 6] = [118, 111, 100, 107, 97, 0]
+  t.assert_eq_i64(ntsys.compare_string_ordinal(bitcast[Ptr[U16]?](&wa[0]), -1, bitcast[Ptr[U16]?](&wb[0]), -1, 1).to_i64, ntsys.cstr_equal.to_i64, "CompareStringOrdinal icase")
+  t.assert_eq_i64(ntsys.compare_string_ordinal(bitcast[Ptr[U16]?](&wa[0]), -1, bitcast[Ptr[U16]?](&wb[0]), -1, 0).to_i64, ntsys.cstr_less_than.to_i64, "CompareStringOrdinal case")
+
+  upper: StaticArray[U16, 16] = StaticArray[U16, 16].zero()
+  t.assert_eq_i64(ntsys.lc_map_string_ex(nil, ntsys.lcmap_uppercase, bitcast[Ptr[U16]?](&wb[0]), -1, bitcast[Ptr[U16]?](&upper[0]), 16).to_i64, 6, "LCMapStringEx uppercase")
+  t.assert_eq_i64(upper[0].to_i64, 86, "upper V")
+  t.assert_eq_i64(upper[4].to_i64, 65, "upper A")
+
+  ja_loc: StaticArray[U16, 6] = [106, 97, 45, 74, 80, 0]
+  loc_out: StaticArray[U16, 32] = StaticArray[U16, 32].zero()
+  t.assert_eq_i64(ntsys.get_locale_info_ex(bitcast[Ptr[U16]?](&ja_loc[0]), ntsys.locale_siso3166ctryname, bitcast[Ptr[U16]?](&loc_out[0]), 32).to_i64, 3, "GetLocaleInfoEx ja-JP")
+  t.assert(loc_out[0] == 74 and loc_out[1] == 80, "JP country")
+
+  t.assert(ntsys.is_valid_code_page(ntt.cp_utf8), "CP_UTF8 valid")
+  t.assert(!ntsys.is_valid_code_page(0), "CP 0 invalid")
+  cp_info = CpInfo.zero()
+  t.assert(ntsys.get_cp_info(ntt.cp_utf8, &cp_info), "GetCPInfo UTF-8")
+  t.assert_eq_i64(cp_info.max_char_size.to_i64, 4, "UTF-8 max char size 4")
+
+  atom_s: StaticArray[U16, 12] = [82, 111, 99, 107, 65, 110, 100, 83, 116, 111, 110, 101]
+  atom = ntsys.add_atom(&atom_s[0], 12)
+  t.assert(atom >= ntsys.atom_base, "atom >= ATOM_BASE")
+  t.assert_eq_i64(ntsys.find_atom(&atom_s[0], 12).to_i64, atom.to_i64, "find_atom")
+  got_atom: StaticArray[U16, 32] = StaticArray[U16, 32].zero()
+  t.assert_eq_i64(ntsys.get_atom_name(atom, &got_atom[0], 32).to_i64, 12, "get_atom_name len")
+  t.assert_eq_i64(ntsys.delete_atom(atom).to_i64, 0, "delete_atom")
+
+  env_k: StaticArray[U16, 10] = [86, 79, 68, 75, 65, 95, 84, 69, 83, 84]
+  env_v: StaticArray[U16, 2] = [52, 50]
+  t.assert(ntsys.set_environment_variable(&env_k[0], 10, bitcast[Ptr[U16]?](&env_v[0]), 2), "set env")
+  exp_in: StaticArray[U16, 13] = [37, 86, 79, 68, 75, 65, 95, 84, 69, 83, 84, 37, 33]
+  exp_out: StaticArray[U16, 32] = StaticArray[U16, 32].zero()
+  t.assert_eq_i64(ntsys.expand_environment_strings(&exp_in[0], 13, bitcast[Ptr[U16]?](&exp_out[0]), 32).to_i64, 4, "expand env len 4")
+  t.assert(exp_out[0] == 52 and exp_out[1] == 50 and exp_out[2] == 33, "expanded 42!")
+
+  q1: I64 = 0
+  q2: I64 = 0
+  freq: I64 = 0
+  t.assert(ntsys.query_performance_frequency(&freq) and freq > 0, "QPF > 0")
+  t.assert(ntsys.query_performance_counter(&q1) and ntsys.query_performance_counter(&q2) and q2 > q1, "QPC monotonic")
+
+  utf_s = "Hi"
+  wbuf: StaticArray[U16, 8] = StaticArray[U16, 8].zero()
+  wn = ntt.multi_byte_to_wide_char(ntt.cp_utf8, bitcast[Ptr[U8]?](utf_s.cstr), -1, bitcast[Ptr[U16]?](&wbuf[0]), 8)
+  t.assert_eq_i64(wn.to_i64, 3, "MB2WC Hi+NUL == 3")
+  abuf: StaticArray[U8, 8] = StaticArray[U8, 8].zero()
+  an = ntt.wide_char_to_multi_byte(bitcast[Ptr[U16]?](&wbuf[0]), -1, bitcast[Ptr[U8]?](&abuf[0]), 8)
+  t.assert_eq_i64(an.to_i64, 3, "WC2MB Hi+NUL == 3")
+end

@@ -37,10 +37,10 @@ const INFINITE: u32 = 0xFFFFFFFF;
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
 const O_RDWR: c_int = 2;
-const O_CREAT: c_int = 0o100;
-const O_EXCL: c_int = 0o200;
-const O_TRUNC: c_int = 0o1000;
-const O_CLOEXEC: c_int = 0o2000000;
+const O_CREAT: c_int = os_thunks.POSIX_O_CREAT;
+const O_EXCL: c_int = os_thunks.POSIX_O_EXCL;
+const O_TRUNC: c_int = os_thunks.POSIX_O_TRUNC;
+const O_CLOEXEC: c_int = os_thunks.POSIX_O_CLOEXEC;
 
 const AT_FDCWD: c_int = -100;
 const AT_EMPTY_PATH: c_int = 0x1000;
@@ -52,7 +52,7 @@ const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_PRIVATE: c_int = 2;
 const MAP_SHARED: c_int = 1;
-const MAP_ANONYMOUS: c_int = 0x20;
+const MAP_ANONYMOUS: c_int = os_thunks.POSIX_MAP_ANON;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 
 const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
@@ -96,7 +96,9 @@ extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
 extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
-extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
+inline fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: anytype) c_int {
+    return os_thunks.posixStatx(dirfd, pathname, flags, mask, @ptrCast(buf));
+}
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) usize;
 extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
@@ -332,25 +334,41 @@ pub fn thunkCrtFree(ptr: ?*anyopaque) callconv(win64_cc) void {
     if (ptr) |p| free(p);
 }
 
-extern "c" var stdin: ?*anyopaque;
-extern "c" var stdout: ?*anyopaque;
-extern "c" var stderr: ?*anyopaque;
+const stdio_linux = struct {
+    extern "c" var stdin: ?*anyopaque;
+    extern "c" var stdout: ?*anyopaque;
+    extern "c" var stderr: ?*anyopaque;
+};
+const stdio_bsd = struct {
+    extern "c" var __stdinp: ?*anyopaque;
+    extern "c" var __stdoutp: ?*anyopaque;
+    extern "c" var __stderrp: ?*anyopaque;
+};
+fn hostStdin() ?*anyopaque {
+    return if (builtin.os.tag == .freebsd) stdio_bsd.__stdinp else stdio_linux.stdin;
+}
+fn hostStdout() ?*anyopaque {
+    return if (builtin.os.tag == .freebsd) stdio_bsd.__stdoutp else stdio_linux.stdout;
+}
+fn hostStderr() ?*anyopaque {
+    return if (builtin.os.tag == .freebsd) stdio_bsd.__stderrp else stdio_linux.stderr;
+}
 extern "c" fn fileno(stream: ?*anyopaque) c_int;
 
 pub fn thunkAcrtIobFunc(idx: u32) callconv(win64_cc) ?*anyopaque {
     return switch (idx) {
-        0 => stdin,
-        1 => stdout,
-        2 => stderr,
-        else => stdout,
+        0 => hostStdin(),
+        1 => hostStdout(),
+        2 => hostStderr(),
+        else => hostStdout(),
     };
 }
 
 fn streamToFd(stream: ?*anyopaque) c_int {
     const s = stream orelse return 1;
-    if (s == stdin) return 0;
-    if (s == stdout) return 1;
-    if (s == stderr) return 2;
+    if (s == hostStdin()) return 0;
+    if (s == hostStdout()) return 1;
+    if (s == hostStderr()) return 2;
     const fd = fileno(s);
     return if (fd >= 0) fd else 1;
 }
@@ -590,7 +608,7 @@ pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wai
     const all_mask: u64 = if (count == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(count)) - 1;
     const start_ms: u64 = if (timeout_ms != 0) blk: {
         var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-        _ = clock_gettime(1, &ts);
+        _ = clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &ts);
         break :blk @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
     } else 0;
     var stall_logged = false;
@@ -612,7 +630,7 @@ pub fn thunkWaitForMultipleObjects(count: u32, handles_ptr: ?[*]const usize, wai
         if (timeout_ms == 0) return WAIT_TIMEOUT;
 
         var ts_now: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-        _ = clock_gettime(1, &ts_now);
+        _ = clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &ts_now);
         const now_ms: u64 = @as(u64, @intCast(@max(ts_now.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts_now.tv_nsec, 0))) / 1_000_000;
         const elapsed_ms = now_ms -| start_ms;
 
@@ -722,6 +740,26 @@ fn nowMonoMsLocal() i64 {
 }
 
 fn refreshVmaCacheLocked(now_ms: i64, cur_epoch: u32) bool {
+    if (builtin.os.tag == .freebsd) {
+        const list = os_thunks.collectExternalVmasFreeBSD(std.heap.c_allocator) orelse return false;
+        defer std.heap.c_allocator.free(list);
+        g_vma_list.clearRetainingCapacity();
+        for (list) |entry| {
+            const r = (entry.prot & 1) != 0;
+            const w = (entry.prot & 2) != 0;
+            const x = (entry.prot & 4) != 0;
+            const win_p: u32 = if (x and w) 0x40 else if (x and r) 0x20 else if (x) 0x10 else if (w) 0x04 else if (r) 0x02 else 0x01;
+            g_vma_list.append(std.heap.c_allocator, .{
+                .start = entry.start,
+                .end = entry.end,
+                .prot = win_p,
+                .shared = entry.shared,
+            }) catch {};
+        }
+        g_vma_epoch = cur_epoch;
+        g_vma_refresh_ms = now_ms;
+        return g_vma_list.items.len > 0;
+    }
     const fd = open("/proc/self/maps", 0);
     if (fd < 0) return false;
     defer _ = close(fd);
@@ -1231,25 +1269,25 @@ pub fn thunkNtAllocateVirtualMemory(
     // Honor ZeroBits for 64-bit low-address allocators (e.g. LuaJIT 2GB/4GB GC heap).
     // On Windows NT: ZeroBits in 1..21 means high zero bits of a 32-bit address
     // (limit = 1 << (32 - ZeroBits)); ZeroBits >= 32 is a bitmask of allowed address bits.
-    if (zero_bits != 0 and bp.* == null and builtin.os.tag == .linux) {
+    if (zero_bits != 0 and bp.* == null and (builtin.os.tag == .linux or builtin.os.tag == .freebsd)) {
         const limit: usize = if (zero_bits < 32)
             (@as(usize, 1) << @intCast(32 - zero_bits))
         else
             (zero_bits | 0xFFF) +| 1;
         const cap_limit: usize = @min(limit, 0x8000_0000);
-        const prot: std.os.linux.PROT = @bitCast(@as(u32, if ((protect & 0xF0) != 0) 7 else 3));
-        const map_32: std.os.linux.MAP = @bitCast(@as(u32, 0x22 | 0x40)); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT
-        const map_priv: std.os.linux.MAP = @bitCast(@as(u32, 0x22)); // MAP_PRIVATE | MAP_ANONYMOUS
+        const prot: c_int = if ((protect & 0xF0) != 0) (PROT_READ | PROT_WRITE | PROT_EXEC) else (PROT_READ | PROT_WRITE);
+        const map_32: c_int = MAP_PRIVATE | MAP_ANONYMOUS | os_thunks.POSIX_MAP_32BIT;
+        const map_priv: c_int = MAP_PRIVATE | MAP_ANONYMOUS;
 
-        // Fast path: Linux MAP_32BIT guarantees < 2 GB (< 0x8000_0000)
-        const r32 = std.os.linux.mmap(null, aligned_sz, prot, map_32, -1, 0);
-        if (@as(isize, @bitCast(r32)) > 0 and r32 + aligned_sz <= cap_limit) {
+        // Fast path: MAP_32BIT guarantees < 2 GB (< 0x8000_0000)
+        const r32 = mmap(null, aligned_sz, prot, map_32, -1, 0);
+        if (r32 != MAP_FAILED and r32 + aligned_sz <= cap_limit) {
             bp.* = @ptrFromInt(r32);
             rs.* = aligned_sz;
             return STATUS_SUCCESS;
         }
-        if (@as(isize, @bitCast(r32)) > 0) {
-            _ = std.os.linux.munmap(@ptrFromInt(r32), aligned_sz);
+        if (r32 != MAP_FAILED) {
+            _ = munmap(@ptrFromInt(r32), aligned_sz);
         }
 
         // Fallback: probe 64 KB-aligned hints descending below cap_limit
@@ -1259,14 +1297,14 @@ pub fn thunkNtAllocateVirtualMemory(
             hint -|= @max(aligned_sz, 0x100_0000);
             tries += 1;
         }) {
-            const rh = std.os.linux.mmap(@ptrFromInt(hint), aligned_sz, prot, map_priv, -1, 0);
-            if (@as(isize, @bitCast(rh)) > 0) {
+            const rh = mmap(@ptrFromInt(hint), aligned_sz, prot, map_priv, -1, 0);
+            if (rh != MAP_FAILED) {
                 if (rh + aligned_sz <= cap_limit) {
                     bp.* = @ptrFromInt(rh);
                     rs.* = aligned_sz;
                     return STATUS_SUCCESS;
                 }
-                _ = std.os.linux.munmap(@ptrFromInt(rh), aligned_sz);
+                _ = munmap(@ptrFromInt(rh), aligned_sz);
             }
         }
         return STATUS_NO_MEMORY;
@@ -1283,8 +1321,8 @@ pub fn thunkNtFreeVirtualMemory(_: usize, base_ptr: ?*?[*]u8, region_size: ?*usi
     const sz = if (region_size) |rs| rs.* else 0;
     if (bp.*) |p| {
         const freed = os_thunks.thunkVirtualFree(@ptrCast(p), sz, free_type);
-        if (freed == 0 and builtin.os.tag == .linux and sz > 0) {
-            _ = std.os.linux.munmap(p, virtual.alignUp(sz, virtual.PAGE_SIZE));
+        if (freed == 0 and (builtin.os.tag == .linux or builtin.os.tag == .freebsd) and sz > 0) {
+            _ = munmap(p, virtual.alignUp(sz, virtual.PAGE_SIZE));
         }
     }
     return STATUS_SUCCESS;

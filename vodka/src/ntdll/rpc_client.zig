@@ -5,6 +5,8 @@
 // directly to vodkaserver using the 64-byte GenericRequest / GenericReply wire protocol.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const os_thunks = @import("os_thunks.zig");
 
 pub const MAX_REQUEST_SIZE: usize = 64;
 pub const STATUS_SUCCESS: u32 = 0x00000000;
@@ -197,7 +199,9 @@ extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn getuid() u32;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
+inline fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: anytype) c_int {
+    return os_thunks.posixStatx(dirfd, pathname, flags, mask, @ptrCast(buf));
+}
 
 fn makeDev(major: u32, minor: u32) u64 {
     return (@as(u64, major & 0xfffff000) << 32) |
@@ -242,7 +246,10 @@ pub fn resolveSocketPathAlloc(allocator: std.mem.Allocator) ?[:0]u8 {
     var st: Statx = std.mem.zeroes(Statx);
     if (statx(AT_FDCWD, pfx_z, 0, STATX_BASIC_STATS, &st) != 0) return null;
 
-    const dev_id = makeDev(st.stx_dev_major, st.stx_dev_minor);
+    const dev_id: u64 = if (builtin.os.tag == .freebsd)
+        ((@as(u64, st.stx_dev_major) << 32) | st.stx_dev_minor)
+    else
+        makeDev(st.stx_dev_major, st.stx_dev_minor);
     const uid = getuid();
     return std.fmt.allocPrintSentinel(
         allocator,

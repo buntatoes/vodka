@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Bluetooth Radio & L2CAP/RFCOMM Driver (vodkabth.sys).
+# Exposes local Bluetooth 5.3 radio metadata, paired/cached remote device
+# enumeration, and Windows BTHPORT IOCTL dispatch.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const ioctl_bth_get_local_info: U32 = 0x00410000
+const ioctl_bth_get_radio_info: U32 = 0x00410004
+const ioctl_bth_get_device_info: U32 = 0x00410008
+
+@[repr(C)]
+struct VodkaBthRadioInfo
+  address: U64
+  flags: U32
+  class_of_device: U32
+  lmp_version: U8
+  hci_version: U8
+  manufacturer: U16
+  name: StaticArray[U8, 32]
+end
+
+@[repr(C)]
+struct VodkaBthDeviceInfo
+  address: U64
+  flags: U32
+  class_of_device: U32
+  name: StaticArray[U8, 32]
+end
+
+g_lock: U32 = 0
+g_inited: Bool = false
+g_local_radio: VodkaBthRadioInfo = VodkaBthRadioInfo.zero()
+g_remote_devices: StaticArray[VodkaBthDeviceInfo, 2] = StaticArray[VodkaBthDeviceInfo, 2].zero()
+
+@[nogc]
+def copy_label(dst: Ptr[U8], label: String) -> Void
+  n = st.min_usize(label.len, 31)
+  st.mem_copy(dst, label.cstr, n)
+end
+
+@[nogc]
+def ensure_bth_inited_locked() -> Void
+  if g_inited
+    return
+  end
+  g_inited = true
+  g_local_radio.address = 0x001A7DDA7113.to_u64
+  g_local_radio.flags = 0x00000003
+  g_local_radio.class_of_device = 0x00010104
+  g_local_radio.lmp_version = 12
+  g_local_radio.hci_version = 12
+  g_local_radio.manufacturer = 0x0002
+  copy_label(&g_local_radio.name[0], "Vodka-BT53-Radio")
+
+  g_remote_devices[0].address = 0x0056444B0001.to_u64
+  g_remote_devices[0].flags = 0x00000007
+  g_remote_devices[0].class_of_device = 0x00002508
+  copy_label(&g_remote_devices[0].name[0], "Vodka Wireless Controller")
+
+  g_remote_devices[1].address = 0x0056444B0002.to_u64
+  g_remote_devices[1].flags = 0x00000005
+  g_remote_devices[1].class_of_device = 0x00240404
+  copy_label(&g_remote_devices[1].name[0], "Vodka Studio Audio")
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaBthGetLocalRadioInfo")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bth_get_local_radio_info(out_info: Ptr[VodkaBthRadioInfo]?) -> I32
+  if out_info == nil
+    return drv.status_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  ensure_bth_inited_locked()
+  bitcast[Ptr[VodkaBthRadioInfo]](out_info).* = g_local_radio
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaBthEnumerateDevices")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bth_enumerate_devices(out_devices: Ptr[VodkaBthDeviceInfo]?, max_devices: U32, out_count: Ptr[U32]?) -> I32
+  abi.spin_lock(&g_lock)
+  ensure_bth_inited_locked()
+  if out_count != nil
+    bitcast[Ptr[U32]](out_count).* = 2
+  end
+  if out_devices == nil or max_devices < 2
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_too_small
+  end
+  dst = bitcast[Ptr[VodkaBthDeviceInfo]](out_devices)
+  dst[0] = g_remote_devices[0]
+  dst[1] = g_remote_devices[1]
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaBthDispatchIoctl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_bth_dispatch_ioctl(
+  ioctl_code: U32,
+  _in_buf: Ptr[U8]?,
+  _in_len: U32,
+  out_buf: Ptr[U8]?,
+  out_len: U32,
+  bytes_returned: Ptr[U32]?
+) -> I32
+  abi.spin_lock(&g_lock)
+  ensure_bth_inited_locked()
+  if ioctl_code == ioctl_bth_get_local_info or ioctl_code == ioctl_bth_get_radio_info
+    if out_buf == nil
+      abi.spin_unlock(&g_lock)
+      return drv.status_invalid_parameter
+    end
+    rsz = sizeof[VodkaBthRadioInfo]()
+    if out_len.to_usize < rsz
+      abi.spin_unlock(&g_lock)
+      return drv.status_buffer_too_small
+    end
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](&g_local_radio), rsz)
+    abi.spin_unlock(&g_lock)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = rsz.to_u32
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_bth_get_device_info
+    needed = sizeof[VodkaBthDeviceInfo]() * 2
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = needed.to_u32
+    end
+    if out_buf == nil or out_len.to_usize < needed
+      abi.spin_unlock(&g_lock)
+      return drv.status_buffer_too_small
+    end
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](&g_remote_devices[0]), needed)
+    abi.spin_unlock(&g_lock)
+    return drv.status_success
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_invalid_device_request
+end

@@ -51,7 +51,16 @@ const Statx = extern struct {
     __spare3: [12]u64,
 };
 
-const Dirent = extern struct {
+const Dirent = if (builtin.os.tag == .freebsd) extern struct {
+    d_fileno: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_pad0: u8,
+    d_namlen: u16,
+    d_pad1: u16,
+    d_name: [256]u8,
+} else extern struct {
     d_ino: u64,
     d_off: i64,
     d_reclen: u16,
@@ -87,11 +96,18 @@ extern "c" fn execvp(file: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
-extern "c" fn prctl(option: c_int, ...) c_int;
+const linux_proc = struct {
+    extern "c" fn prctl(option: c_int, ...) c_int;
+};
+const bsd_proc = struct {
+    extern "c" fn procctl(idtype: c_int, id: i64, cmd: c_int, data: ?*anyopaque) c_int;
+};
 extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
-extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
+inline fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: anytype) c_int {
+    return os_thunks.posixStatx(dirfd, pathname, flags, mask, @ptrCast(buf));
+}
 extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
 extern "c" fn free(ptr: ?*anyopaque) void;
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
@@ -365,9 +381,12 @@ fn spawnWinProcessEx(app_opt: ?[]const u8, cmd_opt: ?[]const u8, work_dir_opt: ?
         std.mem.indexOfScalar(u8, raw_exe, '\\') != null or
         (raw_exe.len >= 2 and raw_exe[1] == ':');
 
+    var self_exe_arr: [4096]u8 = undefined;
     var self_exe_buf: ?[]u8 = null;
     defer if (self_exe_buf) |s| allocator.free(s);
-    if (realpath("/proc/self/exe", null)) |rp| {
+    if (os_thunks.selfExePathZ(&self_exe_arr)) |se| {
+        self_exe_buf = allocator.dupe(u8, se) catch null;
+    } else if (realpath("/proc/self/exe", null)) |rp| {
         defer free(@ptrCast(rp));
         self_exe_buf = allocator.dupe(u8, std.mem.span(rp)) catch null;
     }
@@ -417,8 +436,13 @@ fn spawnWinProcessEx(app_opt: ?[]const u8, cmd_opt: ?[]const u8, work_dir_opt: ?
     const pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
-        if (crash_handler and builtin.os.tag == .linux) {
-            _ = prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (crash_handler) {
+            if (builtin.os.tag == .linux) {
+                _ = linux_proc.prctl(PR_SET_PDEATHSIG, SIGKILL);
+            } else if (builtin.os.tag == .freebsd) {
+                var sig: c_int = SIGKILL;
+                _ = bsd_proc.procctl(0, 0, 11, &sig); // P_PID, current, PROC_PDEATHSIG_CTL
+            }
         }
         if (posix_wd_z) |wd| _ = chdir(wd.ptr);
         _ = execvp(exec_bin_z.ptr, argv_z.items.ptr);

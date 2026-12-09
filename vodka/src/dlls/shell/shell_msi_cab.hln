@@ -1,0 +1,946 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# MSI & Cabinet (FDI/FCI) engine: in-memory MSI records, SQL views,
+# properties, product state, and Microsoft Cabinet header/context runtime.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "shell/shell_abi" as sa
+import "shell/shell_shlwapi" as shlw
+
+# ============================================================================
+# MSI Engine
+# ============================================================================
+
+const msi_null_integer: I32 = bitcast[I32](0x80000000.to_u32)
+const msi_rec_slots: Usize = 64
+const msi_max_fields: Usize = 16
+const msi_db_slots: Usize = 16
+const msi_db_max_rows: Usize = 32
+const msi_view_slots: Usize = 32
+const msi_prop_slots: Usize = 64
+const msi_prod_slots: Usize = 16
+
+const msi_field_null: U8 = 0
+const msi_field_int: U8 = 1
+const msi_field_str: U8 = 2
+
+@[repr(C)]
+struct MsiField
+  kind: U8
+  int_v: I32
+  str_len: U16
+  str_v: StaticArray[U8, 128]
+end
+
+@[repr(C)]
+struct MsiRecord
+  used: Bool
+  field_count: U32
+  fields: StaticArray[MsiField, 17]
+end
+
+@[repr(C)]
+struct MsiDbRow
+  table: StaticArray[U8, 32]
+  table_len: Usize
+  col1: StaticArray[U8, 64]
+  col1_len: Usize
+  col2: StaticArray[U8, 128]
+  col2_len: Usize
+end
+
+@[repr(C)]
+struct MsiDatabase
+  used: Bool
+  path: StaticArray[U8, 260]
+  row_count: Usize
+  rows: StaticArray[MsiDbRow, 32]
+end
+
+@[repr(C)]
+struct MsiView
+  used: Bool
+  db_idx: Usize
+  table: StaticArray[U8, 32]
+  table_len: Usize
+  is_insert: Bool
+  cursor: Usize
+  executed: Bool
+end
+
+@[repr(C)]
+struct MsiProp
+  used: Bool
+  owner: U32
+  name: StaticArray[U8, 64]
+  name_len: Usize
+  val: StaticArray[U8, 256]
+  val_len: Usize
+end
+
+@[repr(C)]
+struct MsiProduct
+  used: Bool
+  code: StaticArray[U8, 40]
+  name: StaticArray[U8, 64]
+  version: StaticArray[U8, 32]
+  publisher: StaticArray[U8, 64]
+end
+
+g_msi_lock: U32 = 0
+g_msi_records: StaticArray[MsiRecord, 64] = StaticArray[MsiRecord, 64].zero()
+g_msi_dbs: StaticArray[MsiDatabase, 16] = StaticArray[MsiDatabase, 16].zero()
+g_msi_views: StaticArray[MsiView, 32] = StaticArray[MsiView, 32].zero()
+g_msi_props: StaticArray[MsiProp, 64] = StaticArray[MsiProp, 64].zero()
+g_msi_prods: StaticArray[MsiProduct, 16] = StaticArray[MsiProduct, 16].zero()
+g_msi_ui_level: U32 = 2
+
+@[nogc]
+def msi_create_record(c_params: U32) -> U32
+  if c_params.to_usize > msi_max_fields
+    return 0
+  end
+  abi.spin_lock(&g_msi_lock)
+  idx: Usize = 0
+  while idx < msi_rec_slots
+    if !g_msi_records[idx].used
+      g_msi_records[idx] = MsiRecord.zero()
+      g_msi_records[idx].used = true
+      g_msi_records[idx].field_count = c_params
+      abi.spin_unlock(&g_msi_lock)
+      return 0x10001 + idx.to_u32
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  0
+end
+
+@[nogc]
+def get_msi_record(h: U32) -> Ptr[MsiRecord]?
+  if h < 0x10001 or h > 0x10000 + msi_rec_slots.to_u32
+    return nil
+  end
+  r = &g_msi_records[(h - 0x10001).to_usize]
+  if r.used
+    return bitcast[Ptr[MsiRecord]?](r)
+  end
+  nil
+end
+
+@[nogc]
+def msi_record_get_field_count(h: U32) -> U32
+  abi.spin_lock(&g_msi_lock)
+  r = get_msi_record(h)
+  if r == nil
+    abi.spin_unlock(&g_msi_lock)
+    return 0xFFFFFFFF.to_u32
+  end
+  fc = bitcast[Ptr[MsiRecord]](r).field_count
+  abi.spin_unlock(&g_msi_lock)
+  fc
+end
+
+@[nogc]
+def msi_record_is_null(h: U32, field: U32) -> I32
+  abi.spin_lock(&g_msi_lock)
+  rp = get_msi_record(h)
+  if rp == nil
+    abi.spin_unlock(&g_msi_lock)
+    return 1
+  end
+  r = bitcast[Ptr[MsiRecord]](rp)
+  if field > r.field_count
+    abi.spin_unlock(&g_msi_lock)
+    return 1
+  end
+  res: I32 = 0
+  if r.fields[field.to_usize].kind == msi_field_null
+    res = 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  res
+end
+
+@[nogc]
+def msi_record_get_integer(h: U32, field: U32) -> I32
+  abi.spin_lock(&g_msi_lock)
+  rp = get_msi_record(h)
+  if rp == nil
+    abi.spin_unlock(&g_msi_lock)
+    return msi_null_integer
+  end
+  r = bitcast[Ptr[MsiRecord]](rp)
+  if field > r.field_count
+    abi.spin_unlock(&g_msi_lock)
+    return msi_null_integer
+  end
+  f = &r.fields[field.to_usize]
+  res: I32 = msi_null_integer
+  if f.kind == msi_field_int
+    res = f.int_v
+  elsif f.kind == msi_field_str
+    v: I64 = 0
+    if shlw.str_to_int64_ex_bytes(&f.str_v[0], f.str_len.to_usize, 0, &v)
+      res = (v & 0xFFFFFFFF).to_i32
+    end
+  end
+  abi.spin_unlock(&g_msi_lock)
+  res
+end
+
+@[nogc]
+def msi_record_set_integer(h: U32, field: U32, val: I32) -> U32
+  abi.spin_lock(&g_msi_lock)
+  rp = get_msi_record(h)
+  if rp == nil
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_handle
+  end
+  r = bitcast[Ptr[MsiRecord]](rp)
+  if field > r.field_count
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_parameter
+  end
+  f = &r.fields[field.to_usize]
+  if val == msi_null_integer
+    f.kind = msi_field_null
+  else
+    f.kind = msi_field_int
+    f.int_v = val
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_success
+end
+
+@[nogc]
+def msi_record_set_string_bytes(h: U32, field: U32, s: Ptr[U8], slen: Usize) -> U32
+  abi.spin_lock(&g_msi_lock)
+  rp = get_msi_record(h)
+  if rp == nil
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_handle
+  end
+  r = bitcast[Ptr[MsiRecord]](rp)
+  if field > r.field_count
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_parameter
+  end
+  f = &r.fields[field.to_usize]
+  if slen == 0
+    f.kind = msi_field_null
+    f.str_len = 0
+  else
+    f.kind = msi_field_str
+    f.str_len = sa.copy_bytes_a(&f.str_v[0], 128, s, slen).to_u16
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_success
+end
+
+@[nogc]
+def msi_record_get_string_bytes(h: U32, field: U32, out: Ptr[U8], out_cap: Usize) -> Isize
+  abi.spin_lock(&g_msi_lock)
+  rp = get_msi_record(h)
+  if rp == nil
+    abi.spin_unlock(&g_msi_lock)
+    return -1
+  end
+  r = bitcast[Ptr[MsiRecord]](rp)
+  if field > r.field_count
+    abi.spin_unlock(&g_msi_lock)
+    return 0
+  end
+  f = &r.fields[field.to_usize]
+  if f.kind == msi_field_null
+    if out_cap > 0
+      out[0] = 0
+    end
+    abi.spin_unlock(&g_msi_lock)
+    return 0
+  elsif f.kind == msi_field_str
+    n = f.str_len.to_usize
+    _ = sa.copy_bytes_a(out, out_cap, &f.str_v[0], n)
+    abi.spin_unlock(&g_msi_lock)
+    return n.to_isize
+  end
+  tmp: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  pos: Usize = 0
+  sa.append_i32_dec(&tmp[0], 32, &pos, f.int_v)
+  _ = sa.copy_bytes_a(out, out_cap, &tmp[0], pos)
+  abi.spin_unlock(&g_msi_lock)
+  pos.to_isize
+end
+
+@[nogc]
+def msi_record_clear_data(h: U32) -> U32
+  abi.spin_lock(&g_msi_lock)
+  rp = get_msi_record(h)
+  if rp == nil
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_handle
+  end
+  r = bitcast[Ptr[MsiRecord]](rp)
+  i: Usize = 0
+  while i <= r.field_count.to_usize
+    r.fields[i] = MsiField.zero()
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_success
+end
+
+@[nogc]
+def msi_open_database_bytes(path: Ptr[U8], plen: Usize, ph_db: Ptr[U32]?) -> U32
+  if ph_db == nil
+    return sa.err_invalid_parameter
+  end
+  out = bitcast[Ptr[U32]](ph_db)
+  out.* = 0
+  abi.spin_lock(&g_msi_lock)
+  idx: Usize = 0
+  while idx < msi_db_slots
+    if !g_msi_dbs[idx].used
+      db = &g_msi_dbs[idx]
+      db.* = MsiDatabase.zero()
+      db.used = true
+      _ = sa.copy_bytes_a(&db.path[0], 260, path, plen)
+      db.rows[0].table_len = sa.copy_str_a(&db.rows[0].table[0], 32, "Property")
+      db.rows[0].col1_len = sa.copy_str_a(&db.rows[0].col1[0], 64, "ProductName")
+      db.rows[0].col2_len = sa.copy_str_a(&db.rows[0].col2[0], 128, "Vodka Application")
+      db.rows[1].table_len = sa.copy_str_a(&db.rows[1].table[0], 32, "Property")
+      db.rows[1].col1_len = sa.copy_str_a(&db.rows[1].col1[0], 64, "ProductVersion")
+      db.rows[1].col2_len = sa.copy_str_a(&db.rows[1].col2[0], 128, "1.0.0")
+      db.row_count = 2
+      out.* = 0x20001 + idx.to_u32
+      abi.spin_unlock(&g_msi_lock)
+      return sa.err_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_outofmemory
+end
+
+@[nogc]
+def parse_sql_table_name(sql: Ptr[U8], slen: Usize, out_table: Ptr[U8], is_insert: Ptr[Bool]) -> Usize
+  is_insert.* = false
+  i: Usize = 0
+  while i < slen and sql[i] == ' '
+    i += 1
+  end
+  if sa.starts_with_ignore_case_a(&sql[i], slen - i, "INSERT".cstr, 6)
+    is_insert.* = true
+  end
+  kw = "FROM "
+  if is_insert.*
+    kw = "INTO "
+  end
+  kw_p = kw.cstr
+  pos: Usize = 0
+  while pos + 5 <= slen
+    if sa.eql_bytes_ignore_case_a(&sql[pos], 5, kw_p, 5)
+      t = pos + 5
+      while t < slen and (sql[t] == ' ' or sql[t] == '`')
+        t += 1
+      end
+      t0 = t
+      while t < slen and (sa.is_alpha_a(sql[t]) or sa.is_digit_a(sql[t]) or sql[t] == '_')
+        t += 1
+      end
+      return sa.copy_bytes_a(out_table, 32, &sql[t0], t - t0)
+    end
+    pos += 1
+  end
+  sa.copy_str_a(out_table, 32, "Property")
+end
+
+@[nogc]
+def msi_database_open_view_bytes(h_db: U32, query: Ptr[U8], qlen: Usize, ph_view: Ptr[U32]?) -> U32
+  if ph_view == nil
+    return sa.err_invalid_parameter
+  end
+  out = bitcast[Ptr[U32]](ph_view)
+  out.* = 0
+  if h_db < 0x20001 or h_db > 0x20000 + msi_db_slots.to_u32
+    return sa.err_invalid_handle
+  end
+  if qlen == 0
+    return sa.err_bad_query_syntax
+  end
+  abi.spin_lock(&g_msi_lock)
+  db_idx = (h_db - 0x20001).to_usize
+  if !g_msi_dbs[db_idx].used
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_handle
+  end
+  idx: Usize = 0
+  while idx < msi_view_slots
+    if !g_msi_views[idx].used
+      v = &g_msi_views[idx]
+      v.* = MsiView.zero()
+      v.used = true
+      v.db_idx = db_idx
+      ins = false
+      v.table_len = parse_sql_table_name(query, qlen, &v.table[0], &ins)
+      v.is_insert = ins
+      out.* = 0x30001 + idx.to_u32
+      abi.spin_unlock(&g_msi_lock)
+      return sa.err_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_outofmemory
+end
+
+@[nogc]
+def msi_view_execute(h_view: U32, h_record: U32) -> U32
+  if h_view < 0x30001 or h_view > 0x30000 + msi_view_slots.to_u32
+    return sa.err_invalid_handle
+  end
+  abi.spin_lock(&g_msi_lock)
+  v = &g_msi_views[(h_view - 0x30001).to_usize]
+  if !v.used
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_handle
+  end
+  v.cursor = 0
+  v.executed = true
+  if v.is_insert and h_record != 0
+    rp = get_msi_record(h_record)
+    if rp != nil
+      rec = bitcast[Ptr[MsiRecord]](rp)
+      db = &g_msi_dbs[v.db_idx]
+      if db.row_count < msi_db_max_rows
+        row = &db.rows[db.row_count]
+        row.* = MsiDbRow.zero()
+        row.table_len = sa.copy_bytes_a(&row.table[0], 32, &v.table[0], v.table_len)
+        if rec.field_count >= 1 and rec.fields[1].kind == msi_field_str
+          row.col1_len = sa.copy_bytes_a(&row.col1[0], 64, &rec.fields[1].str_v[0], rec.fields[1].str_len.to_usize)
+        end
+        if rec.field_count >= 2 and rec.fields[2].kind == msi_field_str
+          row.col2_len = sa.copy_bytes_a(&row.col2[0], 128, &rec.fields[2].str_v[0], rec.fields[2].str_len.to_usize)
+        end
+        db.row_count += 1
+      end
+    end
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_success
+end
+
+@[nogc]
+def msi_view_fetch(h_view: U32, ph_record: Ptr[U32]?) -> U32
+  if ph_record == nil
+    return sa.err_invalid_parameter
+  end
+  out = bitcast[Ptr[U32]](ph_record)
+  out.* = 0
+  if h_view < 0x30001 or h_view > 0x30000 + msi_view_slots.to_u32
+    return sa.err_invalid_handle
+  end
+  abi.spin_lock(&g_msi_lock)
+  v = &g_msi_views[(h_view - 0x30001).to_usize]
+  if !v.used or !v.executed
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_function_failed
+  end
+  db = &g_msi_dbs[v.db_idx]
+  while v.cursor < db.row_count
+    row = &db.rows[v.cursor]
+    v.cursor += 1
+    if sa.eql_bytes_ignore_case_a(&row.table[0], row.table_len, &v.table[0], v.table_len)
+      idx: Usize = 0
+      while idx < msi_rec_slots
+        if !g_msi_records[idx].used
+          r = &g_msi_records[idx]
+          r.* = MsiRecord.zero()
+          r.used = true
+          r.field_count = 2
+          r.fields[1].kind = msi_field_str
+          r.fields[1].str_len = sa.copy_bytes_a(&r.fields[1].str_v[0], 128, &row.col1[0], row.col1_len).to_u16
+          r.fields[2].kind = msi_field_str
+          r.fields[2].str_len = sa.copy_bytes_a(&r.fields[2].str_v[0], 128, &row.col2[0], row.col2_len).to_u16
+          out.* = 0x10001 + idx.to_u32
+          abi.spin_unlock(&g_msi_lock)
+          return sa.err_success
+        end
+        idx += 1
+      end
+      abi.spin_unlock(&g_msi_lock)
+      return sa.err_outofmemory
+    end
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_no_more_items
+end
+
+@[nogc]
+def msi_view_close(h_view: U32) -> U32
+  if h_view < 0x30001 or h_view > 0x30000 + msi_view_slots.to_u32
+    return sa.err_invalid_handle
+  end
+  abi.spin_lock(&g_msi_lock)
+  v = &g_msi_views[(h_view - 0x30001).to_usize]
+  if !v.used
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_invalid_handle
+  end
+  v.executed = false
+  v.cursor = 0
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_success
+end
+
+@[nogc]
+def msi_close_handle(h: U32) -> U32
+  if h == 0
+    return sa.err_success
+  end
+  abi.spin_lock(&g_msi_lock)
+  if h >= 0x10001 and h <= 0x10000 + msi_rec_slots.to_u32
+    g_msi_records[(h - 0x10001).to_usize].used = false
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_success
+  elsif h >= 0x20001 and h <= 0x20000 + msi_db_slots.to_u32
+    g_msi_dbs[(h - 0x20001).to_usize].used = false
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_success
+  elsif h >= 0x30001 and h <= 0x30000 + msi_view_slots.to_u32
+    g_msi_views[(h - 0x30001).to_usize].used = false
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_success
+  elsif h >= 0x40001 and h <= 0x5FFFF
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_success
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_invalid_handle
+end
+
+@[nogc]
+def msi_close_all_handles() -> U32
+  abi.spin_lock(&g_msi_lock)
+  closed: U32 = 0
+  i: Usize = 0
+  while i < msi_rec_slots
+    if g_msi_records[i].used
+      g_msi_records[i].used = false
+      closed += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < msi_db_slots
+    if g_msi_dbs[i].used
+      g_msi_dbs[i].used = false
+      closed += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < msi_view_slots
+    if g_msi_views[i].used
+      g_msi_views[i].used = false
+      closed += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  closed
+end
+
+@[nogc]
+def msi_set_property_bytes(h_install: U32, name: Ptr[U8], nlen: Usize, val: Ptr[U8], vlen: Usize) -> U32
+  if nlen == 0
+    return sa.err_invalid_parameter
+  end
+  abi.spin_lock(&g_msi_lock)
+  i: Usize = 0
+  while i < msi_prop_slots
+    p = &g_msi_props[i]
+    if p.used and p.owner == h_install and sa.eql_bytes_ignore_case_a(&p.name[0], p.name_len, name, nlen)
+      if vlen == 0
+        p.used = false
+      else
+        p.val_len = sa.copy_bytes_a(&p.val[0], 256, val, vlen)
+      end
+      abi.spin_unlock(&g_msi_lock)
+      return sa.err_success
+    end
+    i += 1
+  end
+  if vlen == 0
+    abi.spin_unlock(&g_msi_lock)
+    return sa.err_success
+  end
+  i = 0
+  while i < msi_prop_slots
+    p = &g_msi_props[i]
+    if !p.used
+      p.used = true
+      p.owner = h_install
+      p.name_len = sa.copy_bytes_a(&p.name[0], 64, name, nlen)
+      p.val_len = sa.copy_bytes_a(&p.val[0], 256, val, vlen)
+      abi.spin_unlock(&g_msi_lock)
+      return sa.err_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_outofmemory
+end
+
+@[nogc]
+def msi_get_property_bytes(h_install: U32, name: Ptr[U8], nlen: Usize, out: Ptr[U8], out_cap: Usize) -> Usize
+  abi.spin_lock(&g_msi_lock)
+  i: Usize = 0
+  while i < msi_prop_slots
+    p = &g_msi_props[i]
+    if p.used and p.owner == h_install and sa.eql_bytes_ignore_case_a(&p.name[0], p.name_len, name, nlen)
+      _ = sa.copy_bytes_a(out, out_cap, &p.val[0], p.val_len)
+      vlen = p.val_len
+      abi.spin_unlock(&g_msi_lock)
+      return vlen
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  if sa.eql_str_ignore_case_a(name, nlen, "VersionNT")
+    return sa.copy_str_a(out, out_cap, "1000")
+  elsif sa.eql_str_ignore_case_a(name, nlen, "WindowsFolder")
+    return sa.copy_str_a(out, out_cap, "C:\\Windows\\")
+  elsif sa.eql_str_ignore_case_a(name, nlen, "SystemFolder")
+    return sa.copy_str_a(out, out_cap, "C:\\Windows\\System32\\")
+  elsif sa.eql_str_ignore_case_a(name, nlen, "ProgramFilesFolder")
+    return sa.copy_str_a(out, out_cap, "C:\\Program Files\\")
+  end
+  if out_cap > 0
+    out[0] = 0
+  end
+  0
+end
+
+@[nogc]
+def msi_install_product_bytes(pkg_path: Ptr[U8], plen: Usize) -> U32
+  if plen == 0
+    return sa.err_invalid_parameter
+  end
+  abi.spin_lock(&g_msi_lock)
+  h: U32 = 0x811C9DC5.to_u32
+  i: Usize = 0
+  while i < plen
+    h = h ^ sa.to_lower_a(pkg_path[i]).to_u32
+    h = h * 0x01000193.to_u32
+    i += 1
+  end
+  guid_buf: StaticArray[U8, 40] = StaticArray[U8, 40].zero()
+  gpos: Usize = 0
+  sa.append_char_buf(&guid_buf[0], 40, &gpos, '{')
+  sa.append_hex_u32_pad8(&guid_buf[0], 40, &gpos, h)
+  sa.append_str_buf(&guid_buf[0], 40, &gpos, "-4B0D-4A1E-9C3F-000000000001}")
+  i = 0
+  while i < msi_prod_slots
+    pr = &g_msi_prods[i]
+    if !pr.used
+      pr.used = true
+      _ = sa.copy_bytes_a(&pr.code[0], 40, &guid_buf[0], gpos)
+      _ = sa.copy_bytes_a(&pr.name[0], 64, pkg_path, plen)
+      _ = sa.copy_str_a(&pr.version[0], 32, "1.0.0")
+      _ = sa.copy_str_a(&pr.publisher[0], 64, "Vodka")
+      abi.spin_unlock(&g_msi_lock)
+      return sa.err_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_success
+end
+
+@[nogc]
+def msi_query_product_state_bytes(product_code: Ptr[U8], clen: Usize) -> I32
+  abi.spin_lock(&g_msi_lock)
+  i: Usize = 0
+  while i < msi_prod_slots
+    pr = &g_msi_prods[i]
+    if pr.used
+      cur_len = utf16.len_a(bitcast[Ptr[U8]?](&pr.code[0]))
+      if sa.eql_bytes_ignore_case_a(&pr.code[0], cur_len, product_code, clen)
+        abi.spin_unlock(&g_msi_lock)
+        return 5
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  -1
+end
+
+@[nogc]
+def msi_enum_products_bytes(index: U32, out_buf: Ptr[U8], out_cap: Usize) -> U32
+  abi.spin_lock(&g_msi_lock)
+  seen: U32 = 0
+  i: Usize = 0
+  while i < msi_prod_slots
+    pr = &g_msi_prods[i]
+    if pr.used
+      if seen == index
+        cur_len = utf16.len_a(bitcast[Ptr[U8]?](&pr.code[0]))
+        _ = sa.copy_bytes_a(out_buf, out_cap, &pr.code[0], cur_len)
+        abi.spin_unlock(&g_msi_lock)
+        return sa.err_success
+      end
+      seen += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  sa.err_no_more_items
+end
+
+@[nogc]
+def msi_get_product_info_bytes(product_code: Ptr[U8], clen: Usize, prop: Ptr[U8], plen: Usize, out_buf: Ptr[U8], out_cap: Usize) -> Isize
+  abi.spin_lock(&g_msi_lock)
+  i: Usize = 0
+  while i < msi_prod_slots
+    pr = &g_msi_prods[i]
+    if pr.used
+      cur_len = utf16.len_a(bitcast[Ptr[U8]?](&pr.code[0]))
+      if sa.eql_bytes_ignore_case_a(&pr.code[0], cur_len, product_code, clen)
+        n: Usize = 0
+        if sa.eql_str_ignore_case_a(prop, plen, "InstalledProductName") or sa.eql_str_ignore_case_a(prop, plen, "ProductName")
+          n = utf16.len_a(bitcast[Ptr[U8]?](&pr.name[0]))
+          _ = sa.copy_bytes_a(out_buf, out_cap, &pr.name[0], n)
+        elsif sa.eql_str_ignore_case_a(prop, plen, "VersionString")
+          n = utf16.len_a(bitcast[Ptr[U8]?](&pr.version[0]))
+          _ = sa.copy_bytes_a(out_buf, out_cap, &pr.version[0], n)
+        elsif sa.eql_str_ignore_case_a(prop, plen, "Publisher")
+          n = utf16.len_a(bitcast[Ptr[U8]?](&pr.publisher[0]))
+          _ = sa.copy_bytes_a(out_buf, out_cap, &pr.publisher[0], n)
+        else
+          if out_cap > 0
+            out_buf[0] = 0
+          end
+        end
+        abi.spin_unlock(&g_msi_lock)
+        return n.to_isize
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msi_lock)
+  -1
+end
+
+@[nogc]
+def msi_set_internal_ui(ui_level: U32) -> U32
+  abi.spin_lock(&g_msi_lock)
+  old = g_msi_ui_level
+  if ui_level != 0
+    g_msi_ui_level = ui_level
+  end
+  abi.spin_unlock(&g_msi_lock)
+  old
+end
+
+# ============================================================================
+# Cabinet (FDI / FCI) Engine
+# ============================================================================
+
+@[repr(C)]
+struct FdiCabinetInfo
+  cb_cabinet: I32
+  c_folders: U16
+  c_files: U16
+  set_id: U16
+  i_cabinet: U16
+  f_reserve: I32
+  hasprev: I32
+  hasnext: I32
+end
+
+@[repr(C)]
+struct Erf
+  erf_oper: I32
+  erf_type: I32
+  f_error: I32
+end
+
+const max_fdi_ctx: Usize = 16
+
+@[repr(C)]
+struct FdiContext
+  used: Bool
+  pfnopen: Ptr[Void]?
+  pfnread: Ptr[Void]?
+  pfnwrite: Ptr[Void]?
+  pfnclose: Ptr[Void]?
+  pfnseek: Ptr[Void]?
+  perf: Ptr[Erf]?
+end
+
+g_cab_lock: U32 = 0
+g_fdi_ctxs: StaticArray[FdiContext, 16] = StaticArray[FdiContext, 16].zero()
+
+@[nogc]
+def fdi_create(pfnopen: Ptr[Void]?, pfnread: Ptr[Void]?, pfnwrite: Ptr[Void]?, pfnclose: Ptr[Void]?, pfnseek: Ptr[Void]?, perf: Ptr[Erf]?) -> Ptr[Void]?
+  abi.spin_lock(&g_cab_lock)
+  i: Usize = 0
+  while i < max_fdi_ctx
+    if !g_fdi_ctxs[i].used
+      g_fdi_ctxs[i] = FdiContext {
+        used: true,
+        pfnopen: pfnopen,
+        pfnread: pfnread,
+        pfnwrite: pfnwrite,
+        pfnclose: pfnclose,
+        pfnseek: pfnseek,
+        perf: perf,
+      }
+      res = bitcast[Ptr[Void]?](&g_fdi_ctxs[i])
+      abi.spin_unlock(&g_cab_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cab_lock)
+  nil
+end
+
+@[nogc]
+def fdi_destroy(hfdi: Ptr[Void]?) -> I32
+  if hfdi == nil
+    return 0
+  end
+  abi.spin_lock(&g_cab_lock)
+  bitcast[Ptr[FdiContext]](hfdi).used = false
+  abi.spin_unlock(&g_cab_lock)
+  1
+end
+
+@[nogc]
+def parse_cab_header(hdr: Ptr[U8], out: Ptr[FdiCabinetInfo]) -> Bool
+  if hdr[0] != 'M' or hdr[1] != 'S' or hdr[2] != 'C' or hdr[3] != 'F'
+    return false
+  end
+  cb_cab = sa.read_i32_le(&hdr[8])
+  c_folders = sa.read_u16_le(&hdr[26])
+  c_files = sa.read_u16_le(&hdr[28])
+  flags = sa.read_u16_le(&hdr[30])
+  set_id = sa.read_u16_le(&hdr[32])
+  i_cab = sa.read_u16_le(&hdr[34])
+  f_res: I32 = 0
+  if (flags & 0x0004) != 0
+    f_res = 1
+  end
+  hprev: I32 = 0
+  if (flags & 0x0001) != 0
+    hprev = 1
+  end
+  hnext: I32 = 0
+  if (flags & 0x0002) != 0
+    hnext = 1
+  end
+  out.* = FdiCabinetInfo {
+    cb_cabinet: cb_cab,
+    c_folders: c_folders,
+    c_files: c_files,
+    set_id: set_id,
+    i_cabinet: i_cab,
+    f_reserve: f_res,
+    hasprev: hprev,
+    hasnext: hnext,
+  }
+  true
+end
+
+@[nogc]
+def fdi_is_cabinet(hfdi: Ptr[Void]?, hf: Isize, pfdici: Ptr[FdiCabinetInfo]?) -> I32
+  if hfdi == nil or pfdici == nil
+    return 0
+  end
+  ctx = bitcast[Ptr[FdiContext]](hfdi)
+  if ctx.pfnread == nil
+    return 0
+  end
+  if ctx.pfnseek != nil
+    seek_fn = bitcast[@[nogc] @[callconv("c")] Fn(Isize, I32, I32) -> I32](ctx.pfnseek)
+    _ = seek_fn(hf, 0, 0)
+  end
+  hdr: StaticArray[U8, 36] = StaticArray[U8, 36].zero()
+  read_fn = bitcast[@[nogc] @[callconv("c")] Fn(Isize, Ptr[U8], U32) -> U32](ctx.pfnread)
+  got = read_fn(hf, &hdr[0], 36)
+  if got < 36
+    return 0
+  end
+  if parse_cab_header(&hdr[0], bitcast[Ptr[FdiCabinetInfo]](pfdici))
+    return 1
+  end
+  0
+end
+
+const max_fci_ctx: Usize = 8
+
+@[repr(C)]
+struct FciContext
+  used: Bool
+  file_count: U16
+  folder_count: U16
+  perf: Ptr[Erf]?
+end
+
+g_fci_ctxs: StaticArray[FciContext, 8] = StaticArray[FciContext, 8].zero()
+
+@[nogc]
+def fci_create(perf: Ptr[Erf]?) -> Ptr[Void]?
+  abi.spin_lock(&g_cab_lock)
+  i: Usize = 0
+  while i < max_fci_ctx
+    if !g_fci_ctxs[i].used
+      g_fci_ctxs[i] = FciContext { used: true, file_count: 0, folder_count: 1, perf: perf }
+      res = bitcast[Ptr[Void]?](&g_fci_ctxs[i])
+      abi.spin_unlock(&g_cab_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cab_lock)
+  nil
+end
+
+@[nogc]
+def fci_add_file(hfci: Ptr[Void]?) -> I32
+  if hfci == nil
+    return 0
+  end
+  ctx = bitcast[Ptr[FciContext]](hfci)
+  if ctx.file_count < 0xFFFF
+    ctx.file_count += 1
+  end
+  1
+end
+
+@[nogc]
+def fci_flush(hfci: Ptr[Void]?) -> I32
+  if hfci == nil
+    return 0
+  end
+  if bitcast[Ptr[FciContext]](hfci).used
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def fci_destroy(hfci: Ptr[Void]?) -> I32
+  if hfci == nil
+    return 0
+  end
+  abi.spin_lock(&g_cab_lock)
+  bitcast[Ptr[FciContext]](hfci).used = false
+  abi.spin_unlock(&g_cab_lock)
+  1
+end

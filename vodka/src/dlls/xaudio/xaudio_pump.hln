@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Standalone Native H WASAPI audio pump thread for xaudio2_*.dll.
+
+import "common/pe_abi" as abi
+import "xaudio/xaudio_core" as xcore
+import "xaudio/xapofx_com" as xfx
+import "xaudio/xaudio2_com" as xa2
+
+g_pump_mix_bufs: StaticArray[F32, 61440] = StaticArray[F32, 61440].zero() # 8 * 960 * 8
+
+@[cfg(windows)]
+extern "winapi" def k32_create_thread(
+  attr: Ptr[Void]?,
+  stack_sz: Usize,
+  start_fn: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32,
+  param: Ptr[Void]?,
+  flags: U32,
+  tid: Ptr[U32]?
+) -> Usize = "CreateThread"
+
+@[cfg(windows)]
+extern "winapi" def k32_close_handle(h: Usize) -> I32 = "CloseHandle"
+
+@[cfg(windows)]
+extern "winapi" def k32_create_event_w(attr: Ptr[Void]?, manual: I32, init_state: I32, name: Ptr[U16]?) -> Usize = "CreateEventW"
+
+@[cfg(windows)]
+extern "winapi" def k32_wait_for_single_object(h: Usize, ms: U32) -> U32 = "WaitForSingleObject"
+
+@[cfg(windows)]
+extern "winapi" def k32_sleep(ms: U32) -> Void = "Sleep"
+
+@[cfg(windows)]
+extern "winapi" def ole_co_create_instance(
+  rclsid: Ptr[Guid],
+  outer: Ptr[Void]?,
+  ctx: U32,
+  riid: Ptr[Guid],
+  ppv: Ptr[Ptr[Void]?]
+) -> I32 = "CoCreateInstance"
+
+@[repr(C)]
+struct PumpImmDevEnumVtbl
+  qi: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  enum_endpoints: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?]) -> I32
+  get_default_endpoint: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct PumpImmDevVtbl
+  qi: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  activate: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid], U32, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct PumpAudioClientVtbl
+  qi: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  initialize: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, I64, I64, Ptr[XaWaveFormatEx], Ptr[Void]?) -> I32
+  get_buffer_size: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+  get_stream_latency: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I64]) -> I32
+  get_current_padding: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+  is_format_supported: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[XaWaveFormatEx]?, Ptr[Ptr[XaWaveFormatEx]?]?) -> I32
+  get_mix_format: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[XaWaveFormatEx]?]) -> I32
+  get_device_period: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I64]?, Ptr[I64]?) -> I32
+  start: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  stop: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  reset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  set_event_handle: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Usize) -> I32
+  get_service: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid], Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct PumpAudioRenderVtbl
+  qi: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_buffer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[U8]?]) -> I32
+  release_buffer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> I32
+end
+
+@[repr(C)]
+struct PumpComObj
+  lp_vtbl: Ptr[Void]
+end
+
+@[nogc]
+def copy_f32_to_bytes(dst: Ptr[U8], src: Ptr[F32], f32_count: Usize) -> Void
+  sb = bitcast[Ptr[U8]](src)
+  n = f32_count * 4
+  i: Usize = 0
+  while i < n
+    dst[i] = sb[i]
+    i += 1
+  end
+end
+
+@[cfg(windows)]
+@[callconv("winapi")]
+@[nogc]
+def pump_thread_proc(param: Ptr[Void]?) -> U32
+  if param == nil
+    return 0
+  end
+  eng = bitcast[Ptr[XAudio2Obj]](param)
+  pool_idx = eng.pool_idx.to_usize
+  if pool_idx >= xa2.max_engines
+    return 0
+  end
+
+  p_enum: Ptr[Void]? = nil
+  p_dev: Ptr[Void]? = nil
+  p_client: Ptr[Void]? = nil
+  p_render: Ptr[Void]? = nil
+  h_event: Usize = 0
+  wasapi_buf_frames: U32 = 960
+
+  dst_ch: U16 = 2
+  dst_rate: U32 = 48000
+  m_idx = eng.master_idx
+  if m_idx >= 0 and xa2.g_masters[m_idx.to_usize].in_use
+    mb = &xa2.g_voice_bases[xa2.g_masters[m_idx.to_usize].base_idx.to_usize]
+    c = mb.input_channels
+    if c < 1
+      c = 1
+    elsif c > 8
+      c = 8
+    end
+    dst_ch = c.to_u16
+    r = mb.input_sample_rate
+    if r < 8000
+      r = 8000
+    end
+    dst_rate = r
+  end
+
+  wfx = XaWaveFormatEx.new(
+    xfx.wave_fmt_ieee_float,
+    dst_ch,
+    dst_rate,
+    dst_rate * dst_ch.to_u32 * 4,
+    (dst_ch * 4).to_u16,
+    32,
+    0
+  )
+
+  clsid_mme = abi.make_guid(0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E)
+  iid_mme = abi.make_guid(0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6)
+  iid_ac = abi.make_guid(0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2)
+  iid_rc = abi.make_guid(0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2)
+
+  if ole_co_create_instance(&clsid_mme, nil, 23, &iid_mme, &p_enum) == 0 and p_enum != nil
+    enum_p = bitcast[Ptr[Void]](p_enum)
+    enum_vtbl = bitcast[Ptr[PumpImmDevEnumVtbl]](bitcast[Ptr[PumpComObj]](enum_p).lp_vtbl)
+    if enum_vtbl.get_default_endpoint(enum_p, 0, 0, &p_dev) == 0 and p_dev != nil
+      dev_p = bitcast[Ptr[Void]](p_dev)
+      dev_vtbl = bitcast[Ptr[PumpImmDevVtbl]](bitcast[Ptr[PumpComObj]](dev_p).lp_vtbl)
+      if dev_vtbl.activate(dev_p, &iid_ac, 23, nil, &p_client) == 0 and p_client != nil
+        cli_p = bitcast[Ptr[Void]](p_client)
+        ac_vtbl = bitcast[Ptr[PumpAudioClientVtbl]](bitcast[Ptr[PumpComObj]](cli_p).lp_vtbl)
+        if ac_vtbl.initialize(cli_p, 0, 0x00040000, 200000, 0, &wfx, nil) == 0
+          got_buf: U32 = 0
+          if ac_vtbl.get_buffer_size(cli_p, &got_buf) == 0 and got_buf > 0
+            wasapi_buf_frames = got_buf
+          end
+          h_event = k32_create_event_w(nil, 0, 0, nil)
+          if h_event != 0
+            _ = ac_vtbl.set_event_handle(cli_p, h_event)
+          end
+          _ = ac_vtbl.get_service(cli_p, &iid_rc, &p_render)
+          _ = ac_vtbl.start(cli_p)
+        end
+      end
+    end
+  end
+
+  quantum_frames = xcore.xaudio_quantum_frames(dst_rate, xa2.pump_max_frames.to_u32)
+  mix_buf = &g_pump_mix_bufs[pool_idx * 7680] # 960 * 8
+  mix_cap = quantum_frames.to_usize * dst_ch.to_usize
+
+  while eng.in_use
+    if h_event != 0
+      _ = k32_wait_for_single_object(h_event, 20)
+    else
+      k32_sleep(10)
+    end
+    if !eng.in_use
+      break
+    end
+    if !eng.running or eng.master_idx < 0
+      next
+    end
+
+    handled_padded = false
+    if p_client != nil and p_render != nil
+      cli_p = bitcast[Ptr[Void]](p_client)
+      ren_p = bitcast[Ptr[Void]](p_render)
+      ac_vtbl = bitcast[Ptr[PumpAudioClientVtbl]](bitcast[Ptr[PumpComObj]](cli_p).lp_vtbl)
+      rc_vtbl = bitcast[Ptr[PumpAudioRenderVtbl]](bitcast[Ptr[PumpComObj]](ren_p).lp_vtbl)
+      padding: U32 = 0
+      if ac_vtbl.get_current_padding(cli_p, &padding) == 0
+        submitted_quanta: U32 = 0
+        while submitted_quanta < 2 and xcore.xaudio_wasapi_can_submit(wasapi_buf_frames, padding, quantum_frames)
+          mixed = xa2.mix_audio_frames(bitcast[Ptr[Void]](eng), mix_buf, mix_cap, quantum_frames.to_usize)
+          if mixed == 0
+            break
+          end
+          dst_buf: Ptr[U8]? = nil
+          if rc_vtbl.get_buffer(ren_p, mixed.to_u32, &dst_buf) == 0 and dst_buf != nil
+            copy_f32_to_bytes(bitcast[Ptr[U8]](dst_buf), mix_buf, mixed * dst_ch.to_usize)
+            _ = rc_vtbl.release_buffer(ren_p, mixed.to_u32, 0)
+            padding += mixed.to_u32
+          else
+            break
+          end
+          submitted_quanta += 1
+        end
+        handled_padded = true
+      end
+    end
+
+    if !handled_padded
+      mixed = xa2.mix_audio_frames(bitcast[Ptr[Void]](eng), mix_buf, mix_cap, quantum_frames.to_usize)
+      if mixed > 0 and p_render != nil
+        ren_p = bitcast[Ptr[Void]](p_render)
+        rc_vtbl = bitcast[Ptr[PumpAudioRenderVtbl]](bitcast[Ptr[PumpComObj]](ren_p).lp_vtbl)
+        dst_buf: Ptr[U8]? = nil
+        if rc_vtbl.get_buffer(ren_p, mixed.to_u32, &dst_buf) == 0 and dst_buf != nil
+          copy_f32_to_bytes(bitcast[Ptr[U8]](dst_buf), mix_buf, mixed * dst_ch.to_usize)
+          _ = rc_vtbl.release_buffer(ren_p, mixed.to_u32, 0)
+        end
+      end
+    end
+  end
+
+  if p_client != nil
+    cli_p = bitcast[Ptr[Void]](p_client)
+    ac_vtbl = bitcast[Ptr[PumpAudioClientVtbl]](bitcast[Ptr[PumpComObj]](cli_p).lp_vtbl)
+    _ = ac_vtbl.stop(cli_p)
+    _ = ac_vtbl.release(cli_p)
+  end
+  if p_render != nil
+    ren_p = bitcast[Ptr[Void]](p_render)
+    rc_vtbl = bitcast[Ptr[PumpAudioRenderVtbl]](bitcast[Ptr[PumpComObj]](ren_p).lp_vtbl)
+    _ = rc_vtbl.release(ren_p)
+  end
+  if p_dev != nil
+    dev_p = bitcast[Ptr[Void]](p_dev)
+    dev_vtbl = bitcast[Ptr[PumpImmDevVtbl]](bitcast[Ptr[PumpComObj]](dev_p).lp_vtbl)
+    _ = dev_vtbl.release(dev_p)
+  end
+  if p_enum != nil
+    enum_p = bitcast[Ptr[Void]](p_enum)
+    enum_vtbl = bitcast[Ptr[PumpImmDevEnumVtbl]](bitcast[Ptr[PumpComObj]](enum_p).lp_vtbl)
+    _ = enum_vtbl.release(enum_p)
+  end
+  if h_event != 0
+    _ = k32_close_handle(h_event)
+  end
+  eng.pump_started = 0
+  0
+end
+
+@[cfg(windows)]
+@[nogc]
+def ensure_pump_started(eng: Ptr[XAudio2Obj]) -> Void
+  if eng.pump_started != 0
+    return
+  end
+  eng.pump_started = 1
+  h = k32_create_thread(nil, 0, &pump_thread_proc, bitcast[Ptr[Void]?](eng), 0, nil)
+  if h != 0
+    _ = k32_close_handle(h)
+  else
+    eng.pump_started = 0
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def ensure_pump_started(_eng: Ptr[XAudio2Obj]) -> Void
+end
+
+@[nogc]
+def install_xa2_pump() -> Void
+  xa2.xa2_set_pump_hook(bitcast[Ptr[Void]?](&ensure_pump_started))
+end

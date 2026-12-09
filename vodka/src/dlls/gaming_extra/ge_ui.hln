@@ -1,0 +1,1104 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# WinG32, DCI, Cards, Magnification, FontSub, and T2Embed engines for
+# Vodka gaming_extra Windows PE DLLs.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "gaming_extra/ge_common" as gec
+import "gaming_extra/ge_media" as gem
+
+# ============================================================================
+# 6. WinG32 (wing32.dll), DCI (dciman32.dll), Cards (cards.dll)
+# ============================================================================
+
+@[repr(C)]
+struct BitmapInfoHeader
+  biSize: U32
+  biWidth: I32
+  biHeight: I32
+  biPlanes: U16
+  biBitCount: U16
+  biCompression: U32
+  biSizeImage: U32
+  biXPelsPerMeter: I32
+  biYPelsPerMeter: I32
+  biClrUsed: U32
+  biClrImportant: U32
+end
+
+@[repr(C)]
+struct RgbQuad
+  rgbBlue: U8
+  rgbGreen: U8
+  rgbRed: U8
+  rgbReserved: U8
+end
+
+const max_wing_slots: Usize = 8
+const wing_max_pixels: Usize = 64 * 1024
+const wing_dc_tag: Usize = 0x57470100
+const wing_bm_tag: Usize = 0x57470200
+const wing_pal_handle: Usize = 0x57470301
+const wing_brush_handle: Usize = 0x57470401
+
+struct WinGSlot
+  in_use: U32
+  has_bitmap: Bool
+  header: BitmapInfoHeader
+  palette: StaticArray[RgbQuad, 256]
+  pixels: StaticArray[U8, 65536]
+end
+
+g_wing_slots: StaticArray[WinGSlot, 8] = StaticArray[WinGSlot, 8].zero()
+
+@[nogc]
+def wing_slot_from_dc(hdc: Usize) -> Ptr[WinGSlot]?
+  if hdc < wing_dc_tag or hdc >= wing_dc_tag + max_wing_slots
+    return nil
+  end
+  slot = &g_wing_slots[hdc - wing_dc_tag]
+  if (&slot.in_use).atomic_load(abi.ord_acquire) == 0
+    return nil
+  end
+  slot
+end
+
+@[nogc]
+def wing_slot_from_bm(hbm: Usize) -> Ptr[WinGSlot]?
+  if hbm < wing_bm_tag or hbm >= wing_bm_tag + max_wing_slots
+    return nil
+  end
+  slot = &g_wing_slots[hbm - wing_bm_tag]
+  if (&slot.in_use).atomic_load(abi.ord_acquire) == 0 or !slot.has_bitmap
+    return nil
+  end
+  slot
+end
+
+@[nogc]
+def wing_create_dc_impl() -> Usize
+  i: Usize = 0
+  while i < max_wing_slots
+    slot = &g_wing_slots[i]
+    if (&slot.in_use).atomic_cas(0, 1, abi.ord_acq_rel, abi.ord_acquire)
+      slot.has_bitmap = false
+      gec.zero_bytes(bitcast[Ptr[U8]](&slot.header), sizeof[BitmapInfoHeader]())
+      return wing_dc_tag + i
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def wing_recommend_dib_format_impl(hdr: Ptr[BitmapInfoHeader]?) -> I32
+  if hdr == nil
+    return abi.dll_false
+  end
+  h = bitcast[Ptr[BitmapInfoHeader]](hdr)
+  h.biSize = sizeof[BitmapInfoHeader]().to_u32
+  h.biWidth = 1
+  h.biHeight = -1
+  h.biPlanes = 1
+  h.biBitCount = 8
+  h.biCompression = 0
+  h.biSizeImage = 0
+  h.biXPelsPerMeter = 0
+  h.biYPelsPerMeter = 0
+  h.biClrUsed = 0
+  h.biClrImportant = 0
+  abi.dll_true
+end
+
+@[nogc]
+def i32_abs_u32(v: I32) -> U32
+  if v < 0
+    return (-v.to_i64).to_u32
+  end
+  v.to_u32
+end
+
+@[nogc]
+def wing_create_bitmap_impl(hdc: Usize, hdr: Ptr[BitmapInfoHeader]?, out_bits: Ptr[Ptr[Void]?]?) -> Usize
+  if hdr == nil
+    return 0
+  end
+  s_opt = wing_slot_from_dc(hdc)
+  if s_opt == nil
+    return 0
+  end
+  h = bitcast[Ptr[BitmapInfoHeader]](hdr)
+  slot = bitcast[Ptr[WinGSlot]](s_opt)
+  w_abs = i32_abs_u32(h.biWidth)
+  h_abs = i32_abs_u32(h.biHeight)
+  if w_abs == 0 or h_abs == 0
+    return 0
+  end
+  bpp: U32 = 8
+  if h.biBitCount != 0
+    bpp = h.biBitCount.to_u32
+  end
+  stride = ((w_abs * bpp + 31) / 32) * 4
+  raw_total = stride.to_usize * h_abs.to_usize
+  total: Usize = wing_max_pixels
+  if raw_total < wing_max_pixels
+    total = raw_total
+  end
+  gec.zero_bytes(&slot.pixels[0], total)
+  slot.header = h.*
+  slot.has_bitmap = true
+  if out_bits != nil
+    bitcast[Ptr[Ptr[Void]?]](out_bits).* = bitcast[Ptr[Void]?](&slot.pixels[0])
+  end
+  wing_bm_tag + (hdc - wing_dc_tag)
+end
+
+@[nogc]
+def wing_get_dib_pointer_impl(hbm: Usize, out_hdr: Ptr[BitmapInfoHeader]?) -> Ptr[Void]?
+  s_opt = wing_slot_from_bm(hbm)
+  if s_opt == nil
+    return nil
+  end
+  slot = bitcast[Ptr[WinGSlot]](s_opt)
+  if out_hdr != nil
+    bitcast[Ptr[BitmapInfoHeader]](out_hdr).* = slot.header
+  end
+  bitcast[Ptr[Void]?](&slot.pixels[0])
+end
+
+@[nogc]
+def wing_get_dib_color_table_impl(hdc: Usize, start: U32, count: U32, out_colors: Ptr[RgbQuad]?) -> U32
+  s_opt = wing_slot_from_dc(hdc)
+  if s_opt == nil or out_colors == nil or start >= 256
+    return 0
+  end
+  slot = bitcast[Ptr[WinGSlot]](s_opt)
+  dst = bitcast[Ptr[RgbQuad]](out_colors)
+  rem = 256 - start
+  n: U32 = rem
+  if count < rem
+    n = count
+  end
+  i: U32 = 0
+  while i < n
+    dst[i.to_usize] = slot.palette[(start + i).to_usize]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def wing_set_dib_color_table_impl(hdc: Usize, start: U32, count: U32, in_colors: Ptr[RgbQuad]?) -> U32
+  s_opt = wing_slot_from_dc(hdc)
+  if s_opt == nil or in_colors == nil or start >= 256
+    return 0
+  end
+  slot = bitcast[Ptr[WinGSlot]](s_opt)
+  src = bitcast[Ptr[RgbQuad]](in_colors)
+  rem = 256 - start
+  n: U32 = rem
+  if count < rem
+    n = count
+  end
+  i: U32 = 0
+  while i < n
+    slot.palette[(start + i).to_usize] = src[i.to_usize]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def sat_sub_usize(a: Usize, b: Usize) -> Usize
+  if a > b
+    return a - b
+  end
+  0
+end
+
+@[nogc]
+def min_usize(a: Usize, b: Usize) -> Usize
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def wing_bit_blt_impl(hdc_dst: Usize, x_dst: I32, y_dst: I32, w: I32, h: I32, hdc_src: Usize, x_src: I32, y_src: I32) -> I32
+  if w <= 0 or h <= 0
+    return abi.dll_true
+  end
+  sd_opt = wing_slot_from_dc(hdc_dst)
+  ss_opt = wing_slot_from_dc(hdc_src)
+  if sd_opt != nil and ss_opt != nil
+    dst = bitcast[Ptr[WinGSlot]](sd_opt)
+    src = bitcast[Ptr[WinGSlot]](ss_opt)
+    if dst.has_bitmap and src.has_bitmap
+      raw_bpp = (dst.header.biBitCount / 8).to_usize
+      bpp_bytes: Usize = 1
+      if raw_bpp > 1
+        bpp_bytes = raw_bpp
+      end
+      dw = i32_abs_u32(dst.header.biWidth).to_usize
+      dh = i32_abs_u32(dst.header.biHeight).to_usize
+      sw = i32_abs_u32(src.header.biWidth).to_usize
+      sh = i32_abs_u32(src.header.biHeight).to_usize
+      d_stride = ((dw * bpp_bytes + 3) / 4) * 4
+      s_stride = ((sw * bpp_bytes + 3) / 4) * 4
+      if x_dst >= 0 and y_dst >= 0 and x_src >= 0 and y_src >= 0
+        xd = x_dst.to_usize
+        yd = y_dst.to_usize
+        xs = x_src.to_usize
+        ys = y_src.to_usize
+        cw = min_usize(w.to_usize, min_usize(sat_sub_usize(dw, xd), sat_sub_usize(sw, xs)))
+        ch = min_usize(h.to_usize, min_usize(sat_sub_usize(dh, yd), sat_sub_usize(sh, ys)))
+        row: Usize = 0
+        while row < ch
+          doff = (yd + row) * d_stride + xd * bpp_bytes
+          soff = (ys + row) * s_stride + xs * bpp_bytes
+          len = cw * bpp_bytes
+          if doff + len <= wing_max_pixels and soff + len <= wing_max_pixels
+            gec.copy_bytes(&dst.pixels[doff], &src.pixels[soff], len)
+          end
+          row += 1
+        end
+      end
+    end
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def wing_stretch_blt_impl(hdc_dst: Usize, x_dst: I32, y_dst: I32, w_dst: I32, h_dst: I32, hdc_src: Usize, x_src: I32, y_src: I32, w_src: I32, h_src: I32) -> I32
+  if w_dst == w_src and h_dst == h_src
+    return wing_bit_blt_impl(hdc_dst, x_dst, y_dst, w_dst, h_dst, hdc_src, x_src, y_src)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def wing_create_halftone_palette_impl() -> Usize
+  wing_pal_handle
+end
+
+@[nogc]
+def wing_create_halftone_brush_impl() -> Usize
+  wing_brush_handle
+end
+
+@[nogc]
+def wing_reset_all_for_test() -> Void
+  i: Usize = 0
+  while i < max_wing_slots
+    slot = &g_wing_slots[i]
+    (&slot.in_use).atomic_store(0, abi.ord_release)
+    slot.has_bitmap = false
+    i += 1
+  end
+end
+
+# DCI (dciman32.dll)
+const dci_ok: I32 = 0
+const dci_fail_generic: I32 = -1
+const dci_fail_unsupportedversion: I32 = -2
+const dci_fail_invalidsurface: I32 = -3
+const dci_fail_unsupported: I32 = -4
+
+@[repr(C)]
+struct DCISurfaceInfo
+  dwSize: U32
+  dwDCICaps: U32
+  dwCompression: U32
+  dwMask: StaticArray[U32, 3]
+  dwWidth: U32
+  dwHeight: U32
+  lStride: I32
+  dwBitCount: U32
+  dwOffSurface: Usize
+  wSelSurface: U16
+  wReserved: U16
+  dwReserved1: U32
+  dwReserved2: U32
+  dwReserved3: U32
+  begin_access: Ptr[Void]?
+  end_access: Ptr[Void]?
+  destroy_surface: Ptr[Void]?
+end
+
+g_dci_primary_surface: DCISurfaceInfo = DCISurfaceInfo.new(
+  0, 0x1, 0, StaticArray[U32, 3].zero(), 1920, 1080, 1920 * 4, 32,
+  0, 0, 0, 0, 0, 0, nil, nil, nil
+)
+g_dci_next_provider: U32 = 1
+g_dci_next_watch: U32 = 1
+
+@[nogc]
+def init_dci_surface_defaults(s: Ptr[DCISurfaceInfo]) -> Void
+  gec.zero_bytes(bitcast[Ptr[U8]](s), sizeof[DCISurfaceInfo]())
+  s.dwSize = sizeof[DCISurfaceInfo]().to_u32
+  s.dwDCICaps = 0x1
+  s.dwMask[0] = 0x00FF0000
+  s.dwMask[1] = 0x0000FF00
+  s.dwMask[2] = 0x000000FF
+  s.dwWidth = 1920
+  s.dwHeight = 1080
+  s.lStride = 1920 * 4
+  s.dwBitCount = 32
+end
+
+@[nogc]
+def dci_open_provider_impl() -> Usize
+  id = (&g_dci_next_provider).atomic_add(1, abi.ord_acq_rel)
+  0xDC100000.to_usize | id.to_usize
+end
+
+@[nogc]
+def dci_create_primary_impl(hdc: Usize, out_surface: Ptr[Ptr[DCISurfaceInfo]?]?) -> I32
+  if hdc == 0 or out_surface == nil
+    return dci_fail_generic
+  end
+  init_dci_surface_defaults(&g_dci_primary_surface)
+  bitcast[Ptr[Ptr[DCISurfaceInfo]?]](out_surface).* = &g_dci_primary_surface
+  dci_ok
+end
+
+@[nogc]
+def dci_win_watch_open_impl(hwnd: Usize) -> Usize
+  if hwnd == 0
+    return 0
+  end
+  id = (&g_dci_next_watch).atomic_add(1, abi.ord_acq_rel)
+  0xDC200000.to_usize | id.to_usize
+end
+
+# Cards (cards.dll)
+const cards_default_width: I32 = 71
+const cards_default_height: I32 = 96
+g_cards_initialized: U32 = 0
+g_cards_draw_count: U32 = 0
+
+@[nogc]
+def cards_init_impl(out_dx: Ptr[I32]?, out_dy: Ptr[I32]?) -> I32
+  if out_dx != nil
+    bitcast[Ptr[I32]](out_dx).* = cards_default_width
+  end
+  if out_dy != nil
+    bitcast[Ptr[I32]](out_dy).* = cards_default_height
+  end
+  (&g_cards_initialized).atomic_store(1, abi.ord_release)
+  abi.dll_true
+end
+
+@[nogc]
+def cards_draw_impl(hdc: Usize, x: I32, y: I32, card: I32, mode: I32, color: U32) -> I32
+  if (&g_cards_initialized).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if card < 0 or mode < 0
+    return abi.dll_false
+  end
+  _ = (&g_cards_draw_count).atomic_add(1, abi.ord_acq_rel)
+  abi.dll_true
+end
+
+@[nogc]
+def cards_draw_ext_impl(hdc: Usize, x: I32, y: I32, dx: I32, dy: I32, card: I32, mode: I32, color: U32) -> I32
+  if (&g_cards_initialized).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if dx <= 0 or dy <= 0 or card < 0 or mode < 0
+    return abi.dll_false
+  end
+  _ = (&g_cards_draw_count).atomic_add(1, abi.ord_acq_rel)
+  abi.dll_true
+end
+
+@[nogc]
+def cards_animate_impl(hdc: Usize, cb: I32, x: I32, y: I32, frame: I32) -> I32
+  if (&g_cards_initialized).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if frame >= 0 and frame < 4
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def cards_term_impl() -> Void
+  (&g_cards_initialized).atomic_store(0, abi.ord_release)
+end
+
+@[nogc]
+def cards_get_draw_count() -> U32
+  (&g_cards_draw_count).atomic_load(abi.ord_acquire)
+end
+
+# ============================================================================
+# 11. Magnification API — magnification.dll
+# ============================================================================
+
+@[repr(C)]
+struct MagTransform
+  v: StaticArray[F32, 9]
+end
+
+@[repr(C)]
+struct MagColorEffect
+  transform: StaticArray[F32, 25]
+end
+
+@[repr(C)]
+struct MagRect
+  left: I32
+  top: I32
+  right: I32
+  bottom: I32
+end
+
+struct MagWindowSlot
+  in_use: Bool
+  hwnd: Usize
+  transform: MagTransform
+  color_effect: MagColorEffect
+  source_rect: MagRect
+  filter_mode: U32
+  filter_count: U32
+  filter_hwnds: StaticArray[Usize, 16]
+  scaling_cb: Ptr[Void]?
+  lens_smoothing: I32
+end
+
+const max_mag_windows: Usize = 16
+g_mag_init_count: U32 = 0
+g_mag_windows: StaticArray[MagWindowSlot, 16] = StaticArray[MagWindowSlot, 16].zero()
+g_mag_fs_level: F32 = 1.0
+g_mag_fs_x: I32 = 0
+g_mag_fs_y: I32 = 0
+g_mag_fs_effect: MagColorEffect = MagColorEffect.new(StaticArray[F32, 25].zero())
+g_mag_fs_effect_init: U32 = 0
+g_mag_fs_smoothing: I32 = 0
+g_mag_show_cursor: I32 = 1
+g_mag_input_enabled: I32 = 0
+g_mag_input_src: MagRect = MagRect.new(0, 0, 1920, 1080)
+g_mag_input_dst: MagRect = MagRect.new(0, 0, 1920, 1080)
+
+@[nogc]
+def init_mag_transform_identity(m: Ptr[MagTransform]) -> Void
+  i: Usize = 0
+  while i < 9
+    m.v[i] = 0.0.to_f32
+    i += 1
+  end
+  m.v[0] = 1.0.to_f32
+  m.v[4] = 1.0.to_f32
+  m.v[8] = 1.0.to_f32
+end
+
+@[nogc]
+def init_mag_effect_identity(e: Ptr[MagColorEffect]) -> Void
+  i: Usize = 0
+  while i < 25
+    e.transform[i] = 0.0.to_f32
+    i += 1
+  end
+  e.transform[0] = 1.0.to_f32
+  e.transform[6] = 1.0.to_f32
+  e.transform[12] = 1.0.to_f32
+  e.transform[18] = 1.0.to_f32
+  e.transform[24] = 1.0.to_f32
+end
+
+@[nogc]
+def init_mag_rect_default(r: Ptr[MagRect]) -> Void
+  r.left = 0
+  r.top = 0
+  r.right = 1920
+  r.bottom = 1080
+end
+
+@[nogc]
+def reset_mag_window_slot(w: Ptr[MagWindowSlot], hwnd: Usize, in_use: Bool) -> Void
+  w.in_use = in_use
+  w.hwnd = hwnd
+  init_mag_transform_identity(&w.transform)
+  init_mag_effect_identity(&w.color_effect)
+  init_mag_rect_default(&w.source_rect)
+  w.filter_mode = 0
+  w.filter_count = 0
+  gec.zero_bytes(bitcast[Ptr[U8]](&w.filter_hwnds[0]), 16 * sizeof[Usize]())
+  w.scaling_cb = nil
+  w.lens_smoothing = 0
+end
+
+@[nogc]
+def mag_initialize_impl() -> I32
+  prev = (&g_mag_init_count).atomic_add(1, abi.ord_acq_rel)
+  if prev == 0
+    init_mag_effect_identity(&g_mag_fs_effect)
+    init_mag_rect_default(&g_mag_input_src)
+    init_mag_rect_default(&g_mag_input_dst)
+    g_mag_fs_level = 1.0.to_f32
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_uninitialize_impl() -> I32
+  prev = (&g_mag_init_count).atomic_load(abi.ord_acquire)
+  if prev == 0
+    return abi.dll_false
+  end
+  old = (&g_mag_init_count).atomic_sub(1, abi.ord_acq_rel)
+  if old <= 1
+    i: Usize = 0
+    while i < max_mag_windows
+      reset_mag_window_slot(&g_mag_windows[i], 0, false)
+      i += 1
+    end
+    g_mag_fs_level = 1.0.to_f32
+    g_mag_fs_x = 0
+    g_mag_fs_y = 0
+    init_mag_effect_identity(&g_mag_fs_effect)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_find_or_create_window(hwnd: Usize, create: Bool) -> Ptr[MagWindowSlot]?
+  if hwnd == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < max_mag_windows
+    w = &g_mag_windows[i]
+    if w.in_use and w.hwnd == hwnd
+      return w
+    end
+    i += 1
+  end
+  if !create
+    return nil
+  end
+  j: Usize = 0
+  while j < max_mag_windows
+    w = &g_mag_windows[j]
+    if !w.in_use
+      reset_mag_window_slot(w, hwnd, true)
+      return w
+    end
+    j += 1
+  end
+  nil
+end
+
+@[nogc]
+def mag_set_window_transform_impl(hwnd: Usize, matrix: Ptr[MagTransform]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or matrix == nil
+    return abi.dll_false
+  end
+  wopt = mag_find_or_create_window(hwnd, true)
+  if wopt == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[MagWindowSlot]](wopt).transform = bitcast[Ptr[MagTransform]](matrix).*
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_window_transform_impl(hwnd: Usize, matrix: Ptr[MagTransform]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or matrix == nil
+    return abi.dll_false
+  end
+  m = bitcast[Ptr[MagTransform]](matrix)
+  wopt = mag_find_or_create_window(hwnd, false)
+  if wopt != nil
+    m.* = bitcast[Ptr[MagWindowSlot]](wopt).transform
+  else
+    init_mag_transform_identity(m)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_color_effect_impl(hwnd: Usize, effect: Ptr[MagColorEffect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  wopt = mag_find_or_create_window(hwnd, true)
+  if wopt == nil
+    return abi.dll_false
+  end
+  w = bitcast[Ptr[MagWindowSlot]](wopt)
+  if effect != nil
+    w.color_effect = bitcast[Ptr[MagColorEffect]](effect).*
+  else
+    init_mag_effect_identity(&w.color_effect)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_color_effect_impl(hwnd: Usize, effect: Ptr[MagColorEffect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or effect == nil
+    return abi.dll_false
+  end
+  e = bitcast[Ptr[MagColorEffect]](effect)
+  wopt = mag_find_or_create_window(hwnd, false)
+  if wopt != nil
+    e.* = bitcast[Ptr[MagWindowSlot]](wopt).color_effect
+  else
+    init_mag_effect_identity(e)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_window_source_impl(hwnd: Usize, rect: MagRect) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  wopt = mag_find_or_create_window(hwnd, true)
+  if wopt == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[MagWindowSlot]](wopt).source_rect = rect
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_window_source_impl(hwnd: Usize, out_rect: Ptr[MagRect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or out_rect == nil
+    return abi.dll_false
+  end
+  r = bitcast[Ptr[MagRect]](out_rect)
+  wopt = mag_find_or_create_window(hwnd, false)
+  if wopt != nil
+    r.* = bitcast[Ptr[MagWindowSlot]](wopt).source_rect
+  else
+    init_mag_rect_default(r)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_window_filter_list_impl(hwnd: Usize, mode: U32, count: I32, list: Ptr[Usize]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or count < 0
+    return abi.dll_false
+  end
+  wopt = mag_find_or_create_window(hwnd, true)
+  if wopt == nil
+    return abi.dll_false
+  end
+  w = bitcast[Ptr[MagWindowSlot]](wopt)
+  w.filter_mode = mode
+  cu = count.to_usize
+  n: Usize = 16
+  if cu < 16
+    n = cu
+  end
+  w.filter_count = n.to_u32
+  if list != nil
+    lp = bitcast[Ptr[Usize]](list)
+    i: Usize = 0
+    while i < n
+      w.filter_hwnds[i] = lp[i]
+      i += 1
+    end
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_window_filter_list_impl(hwnd: Usize, mode: Ptr[U32]?, count: I32, list: Ptr[Usize]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return -1
+  end
+  wopt = mag_find_or_create_window(hwnd, false)
+  if wopt == nil
+    if mode != nil
+      bitcast[Ptr[U32]](mode).* = 0
+    end
+    return 0
+  end
+  w = bitcast[Ptr[MagWindowSlot]](wopt)
+  if mode != nil
+    bitcast[Ptr[U32]](mode).* = w.filter_mode
+  end
+  if list != nil and count > 0
+    lp = bitcast[Ptr[Usize]](list)
+    cu = count.to_usize
+    fc = w.filter_count.to_usize
+    n: Usize = fc
+    if cu < fc
+      n = cu
+    end
+    i: Usize = 0
+    while i < n
+      lp[i] = w.filter_hwnds[i]
+      i += 1
+    end
+  end
+  w.filter_count.to_i32
+end
+
+@[nogc]
+def mag_set_fullscreen_transform_impl(level: F32, x_off: I32, y_off: I32) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or level < 1.0.to_f32
+    return abi.dll_false
+  end
+  g_mag_fs_level = level
+  g_mag_fs_x = x_off
+  g_mag_fs_y = y_off
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_fullscreen_transform_impl(out_level: Ptr[F32]?, out_x: Ptr[I32]?, out_y: Ptr[I32]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if out_level != nil
+    bitcast[Ptr[F32]](out_level).* = g_mag_fs_level
+  end
+  if out_x != nil
+    bitcast[Ptr[I32]](out_x).* = g_mag_fs_x
+  end
+  if out_y != nil
+    bitcast[Ptr[I32]](out_y).* = g_mag_fs_y
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_fullscreen_color_effect_impl(effect: Ptr[MagColorEffect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if effect != nil
+    g_mag_fs_effect = bitcast[Ptr[MagColorEffect]](effect).*
+  else
+    init_mag_effect_identity(&g_mag_fs_effect)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_fullscreen_color_effect_impl(effect: Ptr[MagColorEffect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0 or effect == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[MagColorEffect]](effect).* = g_mag_fs_effect
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_image_scaling_callback_impl(hwnd: Usize, cb_p: Ptr[Void]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  wopt = mag_find_or_create_window(hwnd, true)
+  if wopt == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[MagWindowSlot]](wopt).scaling_cb = cb_p
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_image_scaling_callback_impl(hwnd: Usize) -> Ptr[Void]?
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return nil
+  end
+  wopt = mag_find_or_create_window(hwnd, false)
+  if wopt == nil
+    return nil
+  end
+  bitcast[Ptr[MagWindowSlot]](wopt).scaling_cb
+end
+
+@[nogc]
+def mag_set_input_transform_impl(enabled: I32, src: Ptr[MagRect]?, dst: Ptr[MagRect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if enabled != 0
+    g_mag_input_enabled = 1
+  else
+    g_mag_input_enabled = 0
+  end
+  if src != nil
+    g_mag_input_src = bitcast[Ptr[MagRect]](src).*
+  end
+  if dst != nil
+    g_mag_input_dst = bitcast[Ptr[MagRect]](dst).*
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_get_input_transform_impl(enabled: Ptr[I32]?, src: Ptr[MagRect]?, dst: Ptr[MagRect]?) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if enabled != nil
+    bitcast[Ptr[I32]](enabled).* = g_mag_input_enabled
+  end
+  if src != nil
+    bitcast[Ptr[MagRect]](src).* = g_mag_input_src
+  end
+  if dst != nil
+    bitcast[Ptr[MagRect]](dst).* = g_mag_input_dst
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_show_system_cursor_impl(show: I32) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if show != 0
+    g_mag_show_cursor = 1
+  else
+    g_mag_show_cursor = 0
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_fullscreen_smoothing_impl(enable: I32) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  if enable != 0
+    g_mag_fs_smoothing = 1
+  else
+    g_mag_fs_smoothing = 0
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def mag_set_lens_smoothing_impl(hwnd: Usize, enable: I32) -> I32
+  if (&g_mag_init_count).atomic_load(abi.ord_acquire) == 0
+    return abi.dll_false
+  end
+  wopt = mag_find_or_create_window(hwnd, true)
+  if wopt == nil
+    return abi.dll_false
+  end
+  if enable != 0
+    bitcast[Ptr[MagWindowSlot]](wopt).lens_smoothing = 1
+  else
+    bitcast[Ptr[MagWindowSlot]](wopt).lens_smoothing = 0
+  end
+  abi.dll_true
+end
+
+# ============================================================================
+# 12. FontSub (fontsub.dll) & T2Embed (t2embed.dll)
+# ============================================================================
+
+const fontsub_no_error: U32 = 0
+const fontsub_err_generic: U32 = 1000
+const fontsub_err_readoutofbounds: U32 = 1001
+const fontsub_err_mem: U32 = 1004
+const fontsub_err_invalid_arg: U32 = 1006
+
+@[nogc]
+def is_valid_sfnt_header(data: Ptr[U8], len: U32) -> Bool
+  if len < 12
+    return false
+  end
+  tag = (data[0].to_u32 << 24) | (data[1].to_u32 << 16) | (data[2].to_u32 << 8) | data[3].to_u32
+  tag == 0x00010000 or tag == 0x4F54544F or tag == 0x74746366 or tag == 0x74727565
+end
+
+@[nogc]
+def create_font_package_impl(src_buf: Ptr[U8]?, src_len: U32, out_buf: Ptr[Ptr[U8]?]?, out_buf_len: Ptr[U32]?, out_bytes_written: Ptr[U32]?, alloc_fn: (@[nogc] @[callconv("c")] Fn(Usize) -> Ptr[Void]?)?) -> U32
+  if src_buf == nil or out_buf == nil or out_buf_len == nil or out_bytes_written == nil or alloc_fn == nil
+    return fontsub_err_invalid_arg
+  end
+  src = bitcast[Ptr[U8]](src_buf)
+  if src_len < 12 or !is_valid_sfnt_header(src, src_len)
+    return fontsub_err_readoutofbounds
+  end
+  alloc = bitcast[@[nogc] @[callconv("c")] Fn(Usize) -> Ptr[Void]?](alloc_fn)
+  raw = alloc(src_len.to_usize)
+  if raw == nil
+    return fontsub_err_mem
+  end
+  dst = bitcast[Ptr[U8]](raw)
+  gec.copy_bytes(dst, src, src_len.to_usize)
+  bitcast[Ptr[Ptr[U8]?]](out_buf).* = bitcast[Ptr[U8]?](dst)
+  bitcast[Ptr[U32]](out_buf_len).* = src_len
+  bitcast[Ptr[U32]](out_bytes_written).* = src_len
+  fontsub_no_error
+end
+
+@[nogc]
+def merge_font_package_impl(pkg1_buf: Ptr[U8]?, pkg1_len: U32, pkg2_buf: Ptr[U8]?, pkg2_len: U32, out_buf: Ptr[Ptr[U8]?]?, out_buf_len: Ptr[U32]?, out_bytes_written: Ptr[U32]?, alloc_fn: (@[nogc] @[callconv("c")] Fn(Usize) -> Ptr[Void]?)?) -> U32
+  if pkg1_buf != nil and pkg1_len >= 12
+    return create_font_package_impl(pkg1_buf, pkg1_len, out_buf, out_buf_len, out_bytes_written, alloc_fn)
+  end
+  create_font_package_impl(pkg2_buf, pkg2_len, out_buf, out_buf_len, out_bytes_written, alloc_fn)
+end
+
+const t2_e_none: I32 = 0
+const t2_e_api_notimpl: I32 = 0x0001
+const t2_e_hdcinvalid: I32 = 0x0006
+const t2_e_nofreememory: I32 = 0x0007
+const t2_e_fontreferenceinvalid: I32 = 0x0008
+const t2_e_notatruetypefont: I32 = 0x000A
+const t2_e_erroraccessingfontdata: I32 = 0x000C
+const t2_e_invalidparam: I32 = 0x0107
+
+const embed_installable: U32 = 0
+const embed_previewprint: U32 = 1
+const embed_editable: U32 = 2
+const embed_noembedding: U32 = 3
+
+@[repr(C)]
+struct TTLoadInfo
+  usStructSize: U16
+  usRefStrSize: U16
+  pusRefStr: Ptr[U16]?
+end
+
+struct EmbeddedFontSlot
+  in_use: U32
+  flags: U32
+  charset: U32
+  bytes_read: U32
+  family_name: StaticArray[U16, 64]
+end
+
+const max_embedded_fonts: Usize = 64
+const t2_handle_base: Usize = 0x72E00000
+g_embedded_fonts: StaticArray[EmbeddedFontSlot, 64] = StaticArray[EmbeddedFontSlot, 64].zero()
+g_t2_embedding_enabled: U32 = 1
+
+@[nogc]
+def tt_load_embedded_font_impl(out_handle: Ptr[Usize]?, flags: U32, out_priv_status: Ptr[U32]?, priv_type: U32, out_status: Ptr[U32]?, read_cb: (@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, U32) -> U32)?, read_stream: Ptr[Void]?, win_family_name: Ptr[U16]?, mac_font_name: Ptr[U8]?, load_info: Ptr[TTLoadInfo]?) -> I32
+  if out_handle == nil or read_cb == nil
+    return t2_e_invalidparam
+  end
+  h_out = bitcast[Ptr[Usize]](out_handle)
+  h_out.* = 0
+  cb_fn = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, U32) -> U32](read_cb)
+
+  probe = StaticArray[U8, 64].zero()
+  nread = cb_fn(read_stream, bitcast[Ptr[Void]?](&probe[0]), 64)
+  if nread == 0
+    return t2_e_erroraccessingfontdata
+  end
+
+  i: Usize = 0
+  while i < max_embedded_fonts
+    slot = &g_embedded_fonts[i]
+    if (&slot.in_use).atomic_cas(0, 1, abi.ord_acq_rel, abi.ord_acquire)
+      slot.flags = flags
+      slot.bytes_read = nread
+      slot.family_name[0] = 0
+      if win_family_name != nil
+        wf = bitcast[Ptr[U16]](win_family_name)
+        raw_wlen = utf16.len_w(wf)
+        wlen: Usize = 63
+        if raw_wlen < 63
+          wlen = raw_wlen
+        end
+        j: Usize = 0
+        while j < wlen
+          slot.family_name[j] = wf[j]
+          j += 1
+        end
+        slot.family_name[wlen] = 0
+      elsif mac_font_name != nil
+        mf = bitcast[Ptr[U8]](mac_font_name)
+        mlen = gec.cstr_len(mf, 63)
+        j: Usize = 0
+        while j < mlen
+          slot.family_name[j] = mf[j].to_u16
+          j += 1
+        end
+        slot.family_name[mlen] = 0
+      end
+      if out_priv_status != nil
+        bitcast[Ptr[U32]](out_priv_status).* = embed_installable
+      end
+      if out_status != nil
+        bitcast[Ptr[U32]](out_status).* = 0
+      end
+      h_out.* = t2_handle_base + i
+      return t2_e_none
+    end
+    i += 1
+  end
+  t2_e_nofreememory
+end
+
+@[nogc]
+def tt_delete_embedded_font_impl(handle: Usize, flags: U32, out_status: Ptr[U32]?) -> I32
+  if handle < t2_handle_base or handle >= t2_handle_base + max_embedded_fonts
+    return t2_e_fontreferenceinvalid
+  end
+  slot = &g_embedded_fonts[handle - t2_handle_base]
+  if (&slot.in_use).atomic_load(abi.ord_acquire) == 0
+    return t2_e_fontreferenceinvalid
+  end
+  (&slot.in_use).atomic_store(0, abi.ord_release)
+  if out_status != nil
+    bitcast[Ptr[U32]](out_status).* = 0
+  end
+  t2_e_none
+end
+
+@[nogc]
+def tt_get_embedding_type_impl(hdc: Usize, out_status: Ptr[U32]?) -> I32
+  if hdc == 0
+    return t2_e_hdcinvalid
+  end
+  if out_status == nil
+    return t2_e_invalidparam
+  end
+  bitcast[Ptr[U32]](out_status).* = embed_installable
+  t2_e_none
+end
+
+@[nogc]
+def tt_is_embedding_enabled_impl(hdc: Usize, out_enabled: Ptr[I32]?) -> I32
+  if hdc == 0
+    return t2_e_hdcinvalid
+  end
+  if out_enabled == nil
+    return t2_e_invalidparam
+  end
+  bitcast[Ptr[I32]](out_enabled).* = (&g_t2_embedding_enabled).atomic_load(abi.ord_acquire).to_i32
+  t2_e_none
+end
+
+@[nogc]
+def tt_is_embedding_enabled_for_facename_impl(facename: Ptr[U8]?, out_enabled: Ptr[I32]?) -> I32
+  if facename == nil or out_enabled == nil
+    return t2_e_invalidparam
+  end
+  bitcast[Ptr[I32]](out_enabled).* = (&g_t2_embedding_enabled).atomic_load(abi.ord_acquire).to_i32
+  t2_e_none
+end
+
+@[nogc]
+def tt_enable_embedding_for_facename_impl(facename: Ptr[U8]?, enable: I32) -> I32
+  if facename == nil
+    return t2_e_invalidparam
+  end
+  val: U32 = 0
+  if enable != 0
+    val = 1
+  end
+  (&g_t2_embedding_enabled).atomic_store(val, abi.ord_release)
+  t2_e_none
+end

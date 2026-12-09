@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka USB Virtual Host Controller Driver (vodkausb.sys).
+# Exposes virtual USB 2.0 root-hub ports, device enumeration, URB control/data
+# dispatch, and port reset handling.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+@[repr(C)]
+struct VodkaUsbDeviceSummary
+  port_number: U8
+  speed: U8
+  device_class: U8
+  device_subclass: U8
+  vendor_id: U16
+  product_id: U16
+  bcd_usb: U16
+  reset_count: U32
+end
+
+@[repr(C)]
+struct VodkaUsbUrb
+  function: U16
+  port_number: U8
+  endpoint_address: U8
+  status: I32
+  transfer_buffer: Ptr[U8]?
+  transfer_buffer_length: U32
+  actual_length: U32
+end
+
+g_lock: U32 = 0
+g_inited: Bool = false
+g_devices: StaticArray[VodkaUsbDeviceSummary, 2] = StaticArray[VodkaUsbDeviceSummary, 2].zero()
+
+g_port2_device_desc: StaticArray[U8, 18] = [
+  18, 0x01, 0x00, 0x02, 0xFF, 0xFF, 0xFF, 8,
+  0x5E, 0x04, 0x8E, 0x02, 0x14, 0x01, 1, 2, 3, 1
+]
+
+@[nogc]
+def ensure_devices_locked() -> Void
+  if g_inited
+    return
+  end
+  g_inited = true
+  g_devices[0].port_number = 1
+  g_devices[0].speed = 2
+  g_devices[0].device_class = 0x09
+  g_devices[0].device_subclass = 0x00
+  g_devices[0].vendor_id = 0x1D6B
+  g_devices[0].product_id = 0x0002
+  g_devices[0].bcd_usb = 0x0200
+  g_devices[0].reset_count = 0
+
+  g_devices[1].port_number = 2
+  g_devices[1].speed = 1
+  g_devices[1].device_class = 0x03
+  g_devices[1].device_subclass = 0x01
+  g_devices[1].vendor_id = 0x045E
+  g_devices[1].product_id = 0x028E
+  g_devices[1].bcd_usb = 0x0200
+  g_devices[1].reset_count = 0
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaUsbEnumerateDevices")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_usb_enumerate_devices(out_devices: Ptr[VodkaUsbDeviceSummary]?, max_devices: U32, out_count: Ptr[U32]?) -> I32
+  abi.spin_lock(&g_lock)
+  ensure_devices_locked()
+  if out_count != nil
+    bitcast[Ptr[U32]](out_count).* = 2
+  end
+  if out_devices == nil or max_devices < 2
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_too_small
+  end
+  dst = bitcast[Ptr[VodkaUsbDeviceSummary]](out_devices)
+  dst[0] = g_devices[0]
+  dst[1] = g_devices[1]
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaUsbSubmitUrb")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_usb_submit_urb(urb: Ptr[VodkaUsbUrb]?) -> I32
+  if urb == nil
+    return drv.status_invalid_parameter
+  end
+  u = bitcast[Ptr[VodkaUsbUrb]](urb)
+  if u.port_number == 0 or u.port_number > 2
+    u.status = drv.status_not_found
+    return drv.status_not_found
+  end
+  if u.function == 0
+    if u.transfer_buffer == nil
+      return drv.status_invalid_parameter
+    end
+    n = st.min_usize(u.transfer_buffer_length.to_usize, 18)
+    st.mem_copy(bitcast[Ptr[U8]](u.transfer_buffer), &g_port2_device_desc[0], n)
+    u.actual_length = n.to_u32
+    u.status = drv.status_success
+    return drv.status_success
+  end
+  u.actual_length = u.transfer_buffer_length
+  u.status = drv.status_success
+  drv.status_success
+end
+
+@[export("VodkaUsbResetPort")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_usb_reset_port(port_number: U8) -> I32
+  abi.spin_lock(&g_lock)
+  ensure_devices_locked()
+  i: Usize = 0
+  while i < 2
+    if g_devices[i].port_number == port_number
+      g_devices[i].reset_count += 1
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_not_found
+end

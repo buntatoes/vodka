@@ -44,6 +44,10 @@ fn utf16SpanLen(ptr: [*:0]const u16) usize {
 }
 
 fn selfExeDirAlloc(allocator: std.mem.Allocator) ?[]u8 {
+    var self_buf: [4096]u8 = undefined;
+    if (os_thunks.selfExePathZ(&self_buf)) |p| {
+        return allocator.dupe(u8, p) catch null;
+    }
     if (builtin.os.tag != .linux) return null;
     const p = realpath("/proc/self/exe", null) orelse return null;
     defer free(@ptrCast(p));

@@ -1,0 +1,2483 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# OLE Automation runtime: BSTR, SAFEARRAY, VARIANT, Date/Time conversion,
+# scalar/numeric parsing & formatting, IErrorInfo, TypeLib registry,
+# IPicture/IFont, and OleTranslateColor.
+
+import "common/pe_abi" as abi
+import "common/hl_math" as math
+import "com/com_abi" as ca
+import "com/com_storage" as cs
+
+# ============================================================================
+# VARTYPE & SAFEARRAY Constants
+# ============================================================================
+
+const vt_empty: U16 = 0
+const vt_null: U16 = 1
+const vt_i2: U16 = 2
+const vt_i4: U16 = 3
+const vt_r4: U16 = 4
+const vt_r8: U16 = 5
+const vt_cy: U16 = 6
+const vt_date: U16 = 7
+const vt_bstr: U16 = 8
+const vt_dispatch: U16 = 9
+const vt_error: U16 = 10
+const vt_bool: U16 = 11
+const vt_variant: U16 = 12
+const vt_unknown: U16 = 13
+const vt_decimal: U16 = 14
+const vt_i1: U16 = 16
+const vt_ui1: U16 = 17
+const vt_ui2: U16 = 18
+const vt_ui4: U16 = 19
+const vt_i8: U16 = 20
+const vt_ui8: U16 = 21
+const vt_int: U16 = 22
+const vt_uint: U16 = 23
+const vt_lpstr: U16 = 30
+const vt_lpwstr: U16 = 31
+const vt_record: U16 = 36
+const vt_filetime: U16 = 64
+const vt_blob: U16 = 65
+const vt_clsid: U16 = 72
+const vt_vector: U16 = 0x1000
+const vt_array: U16 = 0x2000
+const vt_byref: U16 = 0x4000
+const vt_typemask: U16 = 0x0FFF
+
+const variant_true: I16 = -1
+const variant_false: I16 = 0
+
+const fadf_auto: U16 = 0x0001
+const fadf_static: U16 = 0x0002
+const fadf_embedded: U16 = 0x0004
+const fadf_fixedsize: U16 = 0x0010
+const fadf_record: U16 = 0x0020
+const fadf_haveiid: U16 = 0x0040
+const fadf_havevartype: U16 = 0x0080
+const fadf_bstr: U16 = 0x0100
+const fadf_unknown: U16 = 0x0200
+const fadf_dispatch: U16 = 0x0400
+const fadf_variant: U16 = 0x0800
+
+# ============================================================================
+# BSTR Allocator
+# ============================================================================
+
+const bstr_magic: U32 = 0x42535452 # 'BSTR'
+
+@[repr(C)]
+struct BstrHeader
+  magic: U32
+  pad0: U32
+  pad1: U32
+  byte_len: U32
+end
+
+@[nogc]
+def sys_alloc_string_byte_len(psz: Ptr[U8]?, byte_len: U32) -> Ptr[U16]?
+  total = sizeof[BstrHeader]() + byte_len.to_usize + 2
+  mem = ca.heap_alloc(total)
+  if mem == nil
+    return nil
+  end
+  hdr = bitcast[Ptr[BstrHeader]](mem)
+  hdr.magic = bstr_magic
+  hdr.pad0 = 0
+  hdr.pad1 = 0
+  hdr.byte_len = byte_len
+  data_bytes = bitcast[Ptr[U8]](bitcast[Usize](mem) + sizeof[BstrHeader]())
+  if psz != nil
+    if byte_len > 0
+      ca.copy_bytes(data_bytes, bitcast[Ptr[U8]](psz), byte_len.to_usize)
+    end
+  else
+    if byte_len > 0
+      ca.zero_bytes(data_bytes, byte_len.to_usize)
+    end
+  end
+  data_bytes[byte_len.to_usize] = 0
+  data_bytes[byte_len.to_usize + 1] = 0
+  bitcast[Ptr[U16]?](data_bytes)
+end
+
+@[nogc]
+def sys_alloc_string_len(str_in: Ptr[U16]?, ui: U32) -> Ptr[U16]?
+  byte_len = ui * 2
+  bstr = sys_alloc_string_byte_len(nil, byte_len)
+  if bstr == nil
+    return nil
+  end
+  bp = bitcast[Ptr[U16]](bstr)
+  if str_in != nil and ui > 0
+    ca.copy_u16(bp, bitcast[Ptr[U16]](str_in), ui.to_usize)
+  end
+  bp[ui.to_usize] = 0
+  bstr
+end
+
+@[nogc]
+def sys_alloc_string(psz: Ptr[U16]?) -> Ptr[U16]?
+  if psz == nil
+    return nil
+  end
+  sys_alloc_string_len(psz, ca.len_w(psz).to_u32)
+end
+
+@[nogc]
+def sys_string_byte_len(bstr: Ptr[U16]?) -> U32
+  if bstr == nil
+    return 0
+  end
+  len_ptr = bitcast[Ptr[U32]](bitcast[Usize](bstr) - 4)
+  len_ptr.*
+end
+
+@[nogc]
+def sys_string_len(bstr: Ptr[U16]?) -> U32
+  sys_string_byte_len(bstr) / 2
+end
+
+@[nogc]
+def sys_free_string(bstr: Ptr[U16]?) -> Void
+  if bstr == nil
+    return
+  end
+  base_addr = bitcast[Usize](bstr) - sizeof[BstrHeader]()
+  hdr = bitcast[Ptr[BstrHeader]](base_addr)
+  if hdr.magic == bstr_magic
+    ca.heap_free(bitcast[Ptr[Void]?](base_addr))
+  end
+end
+
+@[nogc]
+def sys_re_alloc_string_len(pbstr: Ptr[Ptr[U16]?]?, psz: Ptr[U16]?, len: U32) -> I32
+  if pbstr == nil
+    return 0
+  end
+  slot = bitcast[Ptr[Ptr[U16]?]](pbstr)
+  old = slot.*
+  fresh = sys_alloc_string_len(nil, len)
+  if fresh == nil
+    return 0
+  end
+  fp = bitcast[Ptr[U16]](fresh)
+  if psz != nil
+    if len > 0
+      ca.copy_u16(fp, bitcast[Ptr[U16]](psz), len.to_usize)
+    end
+  elsif old != nil
+    copy_n = sys_string_len(old)
+    if len < copy_n
+      copy_n = len
+    end
+    if copy_n > 0
+      ca.copy_u16(fp, bitcast[Ptr[U16]](old), copy_n.to_usize)
+    end
+  end
+  fp[len.to_usize] = 0
+  sys_free_string(old)
+  slot.* = fresh
+  1
+end
+
+@[nogc]
+def sys_re_alloc_string(pbstr: Ptr[Ptr[U16]?]?, psz: Ptr[U16]?) -> I32
+  if pbstr == nil
+    return 0
+  end
+  slot = bitcast[Ptr[Ptr[U16]?]](pbstr)
+  old = slot.*
+  if psz == nil
+    sys_free_string(old)
+    slot.* = nil
+    return 1
+  end
+  fresh = sys_alloc_string(psz)
+  if fresh == nil
+    return 0
+  end
+  sys_free_string(old)
+  slot.* = fresh
+  1
+end
+
+# ============================================================================
+# SAFEARRAY & VARIANT Data Types
+# ============================================================================
+
+@[repr(C)]
+struct SafeArrayBound
+  c_elements: U32
+  l_lbound: I32
+end
+
+@[repr(C)]
+struct SafeArray
+  c_dims: U16
+  f_features: U16
+  cb_elements: U32
+  c_locks: U32
+  pv_data: Ptr[Void]?
+  rgsabound: StaticArray[SafeArrayBound, 1]
+end
+
+@[repr(C)]
+struct BRecord
+  pv_record: Ptr[Void]?
+  p_rec_info: Ptr[Void]?
+end
+
+@[repr(C)]
+union VariantData
+  ll_val: I64
+  ull_val: U64
+  l_val: I32
+  ul_val: U32
+  i_val: I16
+  ui_val: U16
+  c_val: I8
+  b_val: U8
+  flt_val: F32
+  dbl_val: F64
+  bool_val: I16
+  scode: I32
+  cy_val: I64
+  date: F64
+  bstr_val: Ptr[U16]?
+  punk_val: Ptr[Void]?
+  pdisp_val: Ptr[Void]?
+  parray: Ptr[SafeArray]?
+  byref: Ptr[Void]?
+  brecord: BRecord
+end
+
+@[repr(C)]
+struct Variant
+  vt: U16
+  w_reserved1: U16
+  w_reserved2: U16
+  w_reserved3: U16
+  data: VariantData
+end
+
+const sa_magic: U32 = 0x53415252 # 'SARR'
+
+@[repr(C)]
+struct SafeArrayPrefix
+  magic: U32
+  vt: U16
+  alloc_dims: U16
+  iid: Guid
+  rec_info: Ptr[Void]?
+  _pad: Usize
+end
+
+@[nogc]
+def safe_array_prefix(psa: Ptr[SafeArray]) -> Ptr[SafeArrayPrefix]?
+  addr = bitcast[Usize](psa)
+  if addr < sizeof[SafeArrayPrefix]()
+    return nil
+  end
+  p = bitcast[Ptr[SafeArrayPrefix]](addr - sizeof[SafeArrayPrefix]())
+  if p.magic != sa_magic
+    return nil
+  end
+  bitcast[Ptr[SafeArrayPrefix]?](p)
+end
+
+@[nogc]
+def vt_elem_size(vt: U16) -> U32
+  if vt == vt_i1 or vt == vt_ui1
+    return 1
+  elsif vt == vt_i2 or vt == vt_ui2 or vt == vt_bool
+    return 2
+  elsif vt == vt_i4 or vt == vt_ui4 or vt == vt_int or vt == vt_uint or vt == vt_r4 or vt == vt_error
+    return 4
+  elsif vt == vt_i8 or vt == vt_ui8 or vt == vt_r8 or vt == vt_date or vt == vt_cy
+    return 8
+  elsif vt == vt_bstr or vt == vt_unknown or vt == vt_dispatch
+    return sizeof[Ptr[Void]?]().to_u32
+  elsif vt == vt_variant
+    return sizeof[Variant]().to_u32
+  elsif vt == vt_decimal
+    return 16
+  end
+  0
+end
+
+@[nogc]
+def sa_bounds_slice(psa: Ptr[SafeArray]) -> Ptr[SafeArrayBound]
+  bitcast[Ptr[SafeArrayBound]](&psa.rgsabound[0])
+end
+
+@[nogc]
+def sa_total_elements(psa: Ptr[SafeArray]) -> Usize
+  if psa.c_dims == 0
+    return 0
+  end
+  bounds = sa_bounds_slice(psa)
+  total: Usize = 1
+  i: Usize = 0
+  while i < psa.c_dims.to_usize
+    total *= bounds[i].c_elements.to_usize
+    i += 1
+  end
+  total
+end
+
+@[nogc]
+def variant_init(pvarg: Ptr[Variant]?) -> Void
+  if pvarg == nil
+    return
+  end
+  bitcast[Ptr[Variant]](pvarg).vt = vt_empty
+end
+
+@[nogc]
+def variant_clear(pvarg: Ptr[Variant]?) -> I32
+  if pvarg == nil
+    return abi.e_invalidarg
+  end
+  v = bitcast[Ptr[Variant]](pvarg)
+  if (v.vt & vt_byref) == 0
+    if (v.vt & vt_array) != 0
+      hr = safe_array_destroy(v.data.parray)
+      if hr != abi.s_ok
+        return hr
+      end
+    elsif v.vt == vt_bstr
+      sys_free_string(v.data.bstr_val)
+    elsif v.vt == vt_unknown
+      _ = ca.unk_release(v.data.punk_val)
+    elsif v.vt == vt_dispatch
+      _ = ca.unk_release(v.data.pdisp_val)
+    end
+  end
+  v.* = Variant.zero()
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_alloc_descriptor_ex(vt: U16, c_dims: U32, ppsa_out: Ptr[Ptr[SafeArray]?]?) -> I32
+  if ppsa_out == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[SafeArray]?]](ppsa_out)
+  out.* = nil
+  if c_dims == 0 or c_dims > 64
+    return abi.e_invalidarg
+  end
+  extra_bounds: Usize = 0
+  if c_dims > 1
+    extra_bounds = (c_dims - 1).to_usize * sizeof[SafeArrayBound]()
+  end
+  total = sizeof[SafeArrayPrefix]() + sizeof[SafeArray]() + extra_bounds
+  mem = ca.heap_alloc(total)
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  pfx = bitcast[Ptr[SafeArrayPrefix]](mem)
+  pfx.* = SafeArrayPrefix.zero()
+  pfx.magic = sa_magic
+  pfx.vt = vt
+  pfx.alloc_dims = c_dims.to_u16
+  pfx.iid = ca.guid_null
+
+  sa = bitcast[Ptr[SafeArray]](bitcast[Usize](mem) + sizeof[SafeArrayPrefix]())
+  sa.* = SafeArray.zero()
+  sa.c_dims = c_dims.to_u16
+  if vt != vt_empty
+    sa.f_features = fadf_havevartype
+  end
+  sa.cb_elements = vt_elem_size(vt)
+  if vt == vt_bstr
+    sa.f_features = sa.f_features | fadf_bstr
+  elsif vt == vt_unknown
+    sa.f_features = sa.f_features | fadf_unknown
+  elsif vt == vt_dispatch
+    sa.f_features = sa.f_features | fadf_dispatch
+  elsif vt == vt_variant
+    sa.f_features = sa.f_features | fadf_variant
+  end
+  out.* = bitcast[Ptr[SafeArray]?](sa)
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_alloc_data(psa: Ptr[SafeArray]?) -> I32
+  if psa == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  total_elems = sa_total_elements(sa)
+  bytes = total_elems * sa.cb_elements.to_usize
+  if bytes == 0
+    sa.pv_data = nil
+    return abi.s_ok
+  end
+  data = ca.heap_alloc(bytes)
+  if data == nil
+    return abi.e_outofmemory
+  end
+  sa.pv_data = bitcast[Ptr[Void]?](data)
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_destroy_data(psa: Ptr[SafeArray]?) -> I32
+  if psa == nil
+    return abi.s_ok
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if sa.c_locks > 0
+    return ca.disp_e_arrayislocked
+  end
+  if sa.pv_data == nil
+    return abi.s_ok
+  end
+  data = bitcast[Ptr[Void]](sa.pv_data)
+  count = sa_total_elements(sa)
+  if (sa.f_features & fadf_bstr) != 0
+    ptrs = bitcast[Ptr[Ptr[U16]?]](data)
+    i: Usize = 0
+    while i < count
+      sys_free_string(ptrs[i])
+      ptrs[i] = nil
+      i += 1
+    end
+  elsif (sa.f_features & (fadf_unknown | fadf_dispatch)) != 0
+    ptrs = bitcast[Ptr[Ptr[Void]?]](data)
+    i: Usize = 0
+    while i < count
+      _ = ca.unk_release(ptrs[i])
+      ptrs[i] = nil
+      i += 1
+    end
+  elsif (sa.f_features & fadf_variant) != 0
+    vars = bitcast[Ptr[Variant]](data)
+    i: Usize = 0
+    while i < count
+      _ = variant_clear(&vars[i])
+      i += 1
+    end
+  end
+  ca.heap_free(sa.pv_data)
+  sa.pv_data = nil
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_destroy_descriptor(psa: Ptr[SafeArray]?) -> I32
+  if psa == nil
+    return abi.s_ok
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if sa.c_locks > 0
+    return ca.disp_e_arrayislocked
+  end
+  pfx = safe_array_prefix(sa)
+  if pfx != nil
+    ca.heap_free(bitcast[Ptr[Void]?](pfx))
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_destroy(psa: Ptr[SafeArray]?) -> I32
+  if psa == nil
+    return abi.s_ok
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if sa.c_locks > 0
+    return ca.disp_e_arrayislocked
+  end
+  hr = safe_array_destroy_data(psa)
+  if hr != abi.s_ok
+    return hr
+  end
+  safe_array_destroy_descriptor(psa)
+end
+
+@[nogc]
+def safe_array_create_ex(vt: U16, c_dims: U32, rgsabound: Ptr[SafeArrayBound]?, pv_extra: Ptr[Void]?) -> Ptr[SafeArray]?
+  if rgsabound == nil
+    return nil
+  end
+  if vt_elem_size(vt) == 0 and vt != vt_record
+    return nil
+  end
+  sa_ptr: Ptr[SafeArray]? = nil
+  if safe_array_alloc_descriptor_ex(vt, c_dims, &sa_ptr) != abi.s_ok
+    return nil
+  end
+  if sa_ptr == nil
+    return nil
+  end
+  sa = bitcast[Ptr[SafeArray]](sa_ptr)
+  bounds_in = bitcast[Ptr[SafeArrayBound]](rgsabound)
+  dst_bounds = sa_bounds_slice(sa)
+  i: Usize = 0
+  while i < c_dims.to_usize
+    dst_bounds[c_dims.to_usize - 1 - i] = bounds_in[i]
+    i += 1
+  end
+  if pv_extra != nil and (vt == vt_unknown or vt == vt_dispatch)
+    pfx = safe_array_prefix(sa)
+    if pfx != nil
+      bitcast[Ptr[SafeArrayPrefix]](pfx).iid = bitcast[Ptr[Guid]](pv_extra).*
+      sa.f_features = sa.f_features | fadf_haveiid
+    end
+  end
+  if safe_array_alloc_data(sa_ptr) != abi.s_ok
+    _ = safe_array_destroy_descriptor(sa_ptr)
+    return nil
+  end
+  sa_ptr
+end
+
+@[nogc]
+def safe_array_create(vt: U16, c_dims: U32, rgsabound: Ptr[SafeArrayBound]?) -> Ptr[SafeArray]?
+  safe_array_create_ex(vt, c_dims, rgsabound, nil)
+end
+
+@[nogc]
+def safe_array_create_vector_ex(vt: U16, l_lbound: I32, c_elements: U32, pv_extra: Ptr[Void]?) -> Ptr[SafeArray]?
+  b = SafeArrayBound.new(c_elements, l_lbound)
+  safe_array_create_ex(vt, 1, &b, pv_extra)
+end
+
+@[nogc]
+def safe_array_create_vector(vt: U16, l_lbound: I32, c_elements: U32) -> Ptr[SafeArray]?
+  safe_array_create_vector_ex(vt, l_lbound, c_elements, nil)
+end
+
+@[nogc]
+def safe_array_get_dim(psa: Ptr[SafeArray]?) -> U32
+  if psa == nil
+    return 0
+  end
+  bitcast[Ptr[SafeArray]](psa).c_dims.to_u32
+end
+
+@[nogc]
+def safe_array_get_elemsize(psa: Ptr[SafeArray]?) -> U32
+  if psa == nil
+    return 0
+  end
+  bitcast[Ptr[SafeArray]](psa).cb_elements
+end
+
+@[nogc]
+def safe_array_get_lbound(psa: Ptr[SafeArray]?, n_dim: U32, pl_lbound: Ptr[I32]?) -> I32
+  if psa == nil or pl_lbound == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if n_dim == 0 or n_dim > sa.c_dims.to_u32
+    return ca.disp_e_badindex
+  end
+  bounds = sa_bounds_slice(sa)
+  bitcast[Ptr[I32]](pl_lbound).* = bounds[(sa.c_dims.to_u32 - n_dim).to_usize].l_lbound
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_get_ubound(psa: Ptr[SafeArray]?, n_dim: U32, pl_ubound: Ptr[I32]?) -> I32
+  if psa == nil or pl_ubound == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if n_dim == 0 or n_dim > sa.c_dims.to_u32
+    return ca.disp_e_badindex
+  end
+  bounds = sa_bounds_slice(sa)
+  b = bounds[(sa.c_dims.to_u32 - n_dim).to_usize]
+  bitcast[Ptr[I32]](pl_ubound).* = b.l_lbound + b.c_elements.to_i32 - 1
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_lock(psa: Ptr[SafeArray]?) -> I32
+  if psa == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  sa.c_locks += 1
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_unlock(psa: Ptr[SafeArray]?) -> I32
+  if psa == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if sa.c_locks == 0
+    return abi.e_unexpected
+  end
+  sa.c_locks -= 1
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_access_data(psa: Ptr[SafeArray]?, ppv_data: Ptr[Ptr[Void]?]?) -> I32
+  if ppv_data == nil or psa == nil
+    return abi.e_invalidarg
+  end
+  _ = safe_array_lock(psa)
+  bitcast[Ptr[Ptr[Void]?]](ppv_data).* = bitcast[Ptr[SafeArray]](psa).pv_data
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_unaccess_data(psa: Ptr[SafeArray]?) -> I32
+  safe_array_unlock(psa)
+end
+
+@[nogc]
+def safe_array_ptr_of_index(psa: Ptr[SafeArray]?, rg_indices: Ptr[I32]?, ppv_data: Ptr[Ptr[Void]?]?) -> I32
+  if psa == nil or rg_indices == nil or ppv_data == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if sa.pv_data == nil
+    return abi.e_invalidarg
+  end
+  indices = bitcast[Ptr[I32]](rg_indices)
+  bounds = sa_bounds_slice(sa)
+
+  linear: Usize = 0
+  stride: Usize = 1
+  dim: Usize = 0
+  while dim < sa.c_dims.to_usize
+    b = bounds[sa.c_dims.to_usize - 1 - dim]
+    idx = indices[dim] - b.l_lbound
+    if idx < 0 or idx.to_u32 >= b.c_elements
+      return ca.disp_e_badindex
+    end
+    linear += idx.to_usize * stride
+    stride *= b.c_elements.to_usize
+    dim += 1
+  end
+  base = bitcast[Usize](sa.pv_data)
+  bitcast[Ptr[Ptr[Void]?]](ppv_data).* = bitcast[Ptr[Void]?](base + linear * sa.cb_elements.to_usize)
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_get_vartype(psa: Ptr[SafeArray]?, pvt: Ptr[U16]?) -> I32
+  if psa == nil or pvt == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  out = bitcast[Ptr[U16]](pvt)
+  pfx = safe_array_prefix(sa)
+  if pfx != nil
+    p = bitcast[Ptr[SafeArrayPrefix]](pfx)
+    if p.vt != vt_empty
+      out.* = p.vt
+      return abi.s_ok
+    end
+  end
+  if (sa.f_features & fadf_bstr) != 0
+    out.* = vt_bstr
+  elsif (sa.f_features & fadf_unknown) != 0
+    out.* = vt_unknown
+  elsif (sa.f_features & fadf_dispatch) != 0
+    out.* = vt_dispatch
+  elsif (sa.f_features & fadf_variant) != 0
+    out.* = vt_variant
+  else
+    out.* = vt_empty
+    return abi.e_invalidarg
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_set_iid(psa: Ptr[SafeArray]?, guid: Ptr[Guid]?) -> I32
+  if psa == nil or guid == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  pfx = safe_array_prefix(sa)
+  if pfx == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[SafeArrayPrefix]](pfx).iid = bitcast[Ptr[Guid]](guid).*
+  sa.f_features = sa.f_features | fadf_haveiid
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_get_iid(psa: Ptr[SafeArray]?, pguid: Ptr[Guid]?) -> I32
+  if psa == nil or pguid == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  pfx = safe_array_prefix(sa)
+  if pfx == nil
+    return abi.e_invalidarg
+  end
+  if (sa.f_features & fadf_haveiid) == 0
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[Guid]](pguid).* = bitcast[Ptr[SafeArrayPrefix]](pfx).iid
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_get_element(psa: Ptr[SafeArray]?, rg_indices: Ptr[I32]?, pv: Ptr[Void]?) -> I32
+  if psa == nil or pv == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  dst = bitcast[Ptr[Void]](pv)
+  elem_ptr: Ptr[Void]? = nil
+  hr = safe_array_ptr_of_index(psa, rg_indices, &elem_ptr)
+  if hr != abi.s_ok
+    return hr
+  end
+  ep = bitcast[Ptr[Void]](elem_ptr)
+  if (sa.f_features & fadf_bstr) != 0
+    src = bitcast[Ptr[Ptr[U16]?]](ep).*
+    out = bitcast[Ptr[Ptr[U16]?]](dst)
+    if src != nil
+      out.* = sys_alloc_string_len(src, sys_string_len(src))
+    else
+      out.* = nil
+    end
+  elsif (sa.f_features & (fadf_unknown | fadf_dispatch)) != 0
+    src = bitcast[Ptr[Ptr[Void]?]](ep).*
+    out = bitcast[Ptr[Ptr[Void]?]](dst)
+    out.* = src
+    _ = ca.unk_add_ref(src)
+  elsif (sa.f_features & fadf_variant) != 0
+    src = bitcast[Ptr[Variant]](ep)
+    out = bitcast[Ptr[Variant]](dst)
+    variant_init(out)
+    return variant_copy(out, src)
+  else
+    ca.copy_bytes(bitcast[Ptr[U8]](dst), bitcast[Ptr[U8]](ep), sa.cb_elements.to_usize)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_put_element(psa: Ptr[SafeArray]?, rg_indices: Ptr[I32]?, pv: Ptr[Void]?) -> I32
+  if psa == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  elem_ptr: Ptr[Void]? = nil
+  hr = safe_array_ptr_of_index(psa, rg_indices, &elem_ptr)
+  if hr != abi.s_ok
+    return hr
+  end
+  ep = bitcast[Ptr[Void]](elem_ptr)
+  if (sa.f_features & fadf_bstr) != 0
+    dst = bitcast[Ptr[Ptr[U16]?]](ep)
+    sys_free_string(dst.*)
+    b_in = bitcast[Ptr[U16]?](pv)
+    if b_in != nil
+      dst.* = sys_alloc_string_len(b_in, sys_string_len(b_in))
+    else
+      dst.* = nil
+    end
+  elsif (sa.f_features & (fadf_unknown | fadf_dispatch)) != 0
+    dst = bitcast[Ptr[Ptr[Void]?]](ep)
+    _ = ca.unk_release(dst.*)
+    dst.* = pv
+    _ = ca.unk_add_ref(pv)
+  elsif (sa.f_features & fadf_variant) != 0
+    if pv == nil
+      return abi.e_invalidarg
+    end
+    return variant_copy(bitcast[Ptr[Variant]](ep), bitcast[Ptr[Variant]](pv))
+  else
+    if pv == nil
+      return abi.e_invalidarg
+    end
+    ca.copy_bytes(bitcast[Ptr[U8]](ep), bitcast[Ptr[U8]](pv), sa.cb_elements.to_usize)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_redim(psa: Ptr[SafeArray]?, psabound_new: Ptr[SafeArrayBound]?) -> I32
+  if psa == nil or psabound_new == nil
+    return abi.e_invalidarg
+  end
+  sa = bitcast[Ptr[SafeArray]](psa)
+  if sa.c_locks > 0
+    return ca.disp_e_arrayislocked
+  end
+  if sa.c_dims == 0
+    return abi.e_invalidarg
+  end
+  old_total = sa_total_elements(sa)
+  bounds = sa_bounds_slice(sa)
+  old_b0 = bounds[0]
+  bounds[0] = bitcast[Ptr[SafeArrayBound]](psabound_new).*
+  new_total = sa_total_elements(sa)
+  new_bytes = new_total * sa.cb_elements.to_usize
+  old_bytes = old_total * sa.cb_elements.to_usize
+  if new_bytes == 0
+    _ = safe_array_destroy_data(psa)
+    return abi.s_ok
+  end
+  fresh = ca.heap_alloc(new_bytes)
+  if fresh == nil
+    bounds[0] = old_b0
+    return abi.e_outofmemory
+  end
+  if sa.pv_data != nil
+    copy_bytes_n = old_bytes
+    if new_bytes < copy_bytes_n
+      copy_bytes_n = new_bytes
+    end
+    ca.copy_bytes(bitcast[Ptr[U8]](fresh), bitcast[Ptr[U8]](sa.pv_data), copy_bytes_n)
+    ca.heap_free(sa.pv_data)
+  end
+  sa.pv_data = bitcast[Ptr[Void]?](fresh)
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_copy_data(psa_source: Ptr[SafeArray]?, psa_target: Ptr[SafeArray]?) -> I32
+  if psa_source == nil or psa_target == nil
+    return abi.e_invalidarg
+  end
+  src = bitcast[Ptr[SafeArray]](psa_source)
+  dst = bitcast[Ptr[SafeArray]](psa_target)
+  if src.c_dims != dst.c_dims or src.cb_elements != dst.cb_elements
+    return abi.e_invalidarg
+  end
+  count = sa_total_elements(src)
+  if count != sa_total_elements(dst)
+    return abi.e_invalidarg
+  end
+  if count == 0 or src.pv_data == nil
+    return abi.s_ok
+  end
+  if dst.pv_data == nil
+    return abi.e_invalidarg
+  end
+  sdata = bitcast[Ptr[Void]](src.pv_data)
+  ddata = bitcast[Ptr[Void]](dst.pv_data)
+  if (src.f_features & fadf_bstr) != 0
+    sp = bitcast[Ptr[Ptr[U16]?]](sdata)
+    dp = bitcast[Ptr[Ptr[U16]?]](ddata)
+    i: Usize = 0
+    while i < count
+      sys_free_string(dp[i])
+      if sp[i] != nil
+        dp[i] = sys_alloc_string_len(sp[i], sys_string_len(sp[i]))
+      else
+        dp[i] = nil
+      end
+      i += 1
+    end
+  elsif (src.f_features & (fadf_unknown | fadf_dispatch)) != 0
+    sp = bitcast[Ptr[Ptr[Void]?]](sdata)
+    dp = bitcast[Ptr[Ptr[Void]?]](ddata)
+    i: Usize = 0
+    while i < count
+      _ = ca.unk_release(dp[i])
+      dp[i] = sp[i]
+      _ = ca.unk_add_ref(dp[i])
+      i += 1
+    end
+  elsif (src.f_features & fadf_variant) != 0
+    sp = bitcast[Ptr[Variant]](sdata)
+    dp = bitcast[Ptr[Variant]](ddata)
+    i: Usize = 0
+    while i < count
+      hr = variant_copy(&dp[i], &sp[i])
+      if hr != abi.s_ok
+        return hr
+      end
+      i += 1
+    end
+  else
+    total_bytes = count * src.cb_elements.to_usize
+    ca.copy_bytes(bitcast[Ptr[U8]](ddata), bitcast[Ptr[U8]](sdata), total_bytes)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def safe_array_copy(psa: Ptr[SafeArray]?, ppsa_out: Ptr[Ptr[SafeArray]?]?) -> I32
+  if ppsa_out == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[SafeArray]?]](ppsa_out)
+  out.* = nil
+  if psa == nil
+    return abi.s_ok
+  end
+  src = bitcast[Ptr[SafeArray]](psa)
+  vt: U16 = vt_empty
+  _ = safe_array_get_vartype(psa, &vt)
+  dst_ptr: Ptr[SafeArray]? = nil
+  hr = safe_array_alloc_descriptor_ex(vt, src.c_dims.to_u32, &dst_ptr)
+  if hr != abi.s_ok
+    return hr
+  end
+  dst = bitcast[Ptr[SafeArray]](dst_ptr)
+  dst.f_features = src.f_features
+  dst.cb_elements = src.cb_elements
+  sb = sa_bounds_slice(src)
+  db = sa_bounds_slice(dst)
+  i: Usize = 0
+  while i < src.c_dims.to_usize
+    db[i] = sb[i]
+    i += 1
+  end
+  if safe_array_alloc_data(dst_ptr) != abi.s_ok
+    _ = safe_array_destroy_descriptor(dst_ptr)
+    return abi.e_outofmemory
+  end
+  chr = safe_array_copy_data(psa, dst_ptr)
+  if chr != abi.s_ok
+    _ = safe_array_destroy(dst_ptr)
+    return chr
+  end
+  out.* = dst_ptr
+  abi.s_ok
+end
+
+# ============================================================================
+# VARIANT Copy & Indirection
+# ============================================================================
+
+@[nogc]
+def variant_copy(pvarg_dest: Ptr[Variant]?, pvarg_src: Ptr[Variant]?) -> I32
+  if pvarg_dest == nil or pvarg_src == nil
+    return abi.e_invalidarg
+  end
+  if bitcast[Usize](pvarg_dest) == bitcast[Usize](pvarg_src)
+    return abi.s_ok
+  end
+  dst = bitcast[Ptr[Variant]](pvarg_dest)
+  src = bitcast[Ptr[Variant]](pvarg_src)
+  clr_hr = variant_clear(pvarg_dest)
+  if clr_hr != abi.s_ok
+    return clr_hr
+  end
+  dst.* = src.*
+  if (src.vt & vt_byref) != 0
+    return abi.s_ok
+  end
+  if (src.vt & vt_array) != 0
+    dst.data.parray = nil
+    return safe_array_copy(src.data.parray, &dst.data.parray)
+  end
+  if src.vt == vt_bstr
+    if src.data.bstr_val != nil
+      dup = sys_alloc_string_len(src.data.bstr_val, sys_string_len(src.data.bstr_val))
+      if dup == nil
+        dst.vt = vt_empty
+        return abi.e_outofmemory
+      end
+      dst.data.bstr_val = dup
+    end
+  elsif src.vt == vt_unknown
+    _ = ca.unk_add_ref(src.data.punk_val)
+  elsif src.vt == vt_dispatch
+    _ = ca.unk_add_ref(src.data.pdisp_val)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def variant_copy_ind(pvar_dest: Ptr[Variant]?, pvarg_src: Ptr[Variant]?) -> I32
+  if pvar_dest == nil or pvarg_src == nil
+    return abi.e_invalidarg
+  end
+  src = bitcast[Ptr[Variant]](pvarg_src)
+  if (src.vt & vt_byref) == 0
+    return variant_copy(pvar_dest, pvarg_src)
+  end
+  base_vt = src.vt & (~vt_byref)
+  if src.data.byref == nil
+    return abi.e_invalidarg
+  end
+  p = bitcast[Ptr[Void]](src.data.byref)
+  tmp = Variant.zero()
+  tmp.vt = base_vt
+  if base_vt == vt_variant
+    return variant_copy_ind(pvar_dest, bitcast[Ptr[Variant]](p))
+  elsif (base_vt & vt_array) != 0
+    tmp.data.parray = bitcast[Ptr[Ptr[SafeArray]?]](p).*
+  elsif base_vt == vt_i1
+    tmp.data.c_val = bitcast[Ptr[I8]](p).*
+  elsif base_vt == vt_ui1
+    tmp.data.b_val = bitcast[Ptr[U8]](p).*
+  elsif base_vt == vt_i2 or base_vt == vt_bool
+    tmp.data.i_val = bitcast[Ptr[I16]](p).*
+  elsif base_vt == vt_ui2
+    tmp.data.ui_val = bitcast[Ptr[U16]](p).*
+  elsif base_vt == vt_i4 or base_vt == vt_int or base_vt == vt_error
+    tmp.data.l_val = bitcast[Ptr[I32]](p).*
+  elsif base_vt == vt_ui4 or base_vt == vt_uint
+    tmp.data.ul_val = bitcast[Ptr[U32]](p).*
+  elsif base_vt == vt_i8 or base_vt == vt_cy
+    tmp.data.ll_val = bitcast[Ptr[I64]](p).*
+  elsif base_vt == vt_ui8
+    tmp.data.ull_val = bitcast[Ptr[U64]](p).*
+  elsif base_vt == vt_r4
+    tmp.data.flt_val = bitcast[Ptr[F32]](p).*
+  elsif base_vt == vt_r8 or base_vt == vt_date
+    tmp.data.dbl_val = bitcast[Ptr[F64]](p).*
+  elsif base_vt == vt_bstr
+    tmp.data.bstr_val = bitcast[Ptr[Ptr[U16]?]](p).*
+  elsif base_vt == vt_unknown
+    tmp.data.punk_val = bitcast[Ptr[Ptr[Void]?]](p).*
+  elsif base_vt == vt_dispatch
+    tmp.data.pdisp_val = bitcast[Ptr[Ptr[Void]?]](p).*
+  else
+    return ca.disp_e_badvartype
+  end
+  variant_copy(pvar_dest, &tmp)
+end
+
+# ============================================================================
+# Scalar / Numeric ASCII Parsing & Formatting Helpers
+# ============================================================================
+
+@[nogc]
+def is_ws_byte(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\r' or c == '\n'
+end
+
+@[nogc]
+def trim_ascii(buf: Ptr[U8], len: Usize, out_start: Ptr[Usize], out_len: Ptr[Usize]) -> Void
+  s: Usize = 0
+  while s < len and is_ws_byte(buf[s])
+    s += 1
+  end
+  e: Usize = len
+  while e > s and is_ws_byte(buf[e - 1])
+    e -= 1
+  end
+  out_start.* = s
+  out_len.* = e - s
+end
+
+@[nogc]
+def parse_i64_ascii(s: Ptr[U8], slen: Usize, out_val: Ptr[I64]) -> Bool
+  if slen == 0
+    return false
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  elsif s[0] == '+'
+    i = 1
+  end
+  if i >= slen
+    return false
+  end
+  acc: U64 = 0
+  limit: U64 = 9223372036854775807.to_u64
+  if neg
+    limit = 9223372036854775808.to_u64
+  end
+  while i < slen
+    c = s[i]
+    if c < '0' or c > '9'
+      return false
+    end
+    d = (c - '0').to_u64
+    dm = math.u64_divmod(limit - d, 10.to_u64)
+    if acc > dm.quot
+      return false
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  if neg
+    out_val.* = bitcast[I64](0.to_u64 - acc)
+  else
+    out_val.* = bitcast[I64](acc)
+  end
+  true
+end
+
+@[nogc]
+def parse_f64_ascii(s: Ptr[U8], slen: Usize, out_val: Ptr[F64]) -> Bool
+  if slen == 0
+    return false
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  elsif s[0] == '+'
+    i = 1
+  end
+  if i >= slen
+    return false
+  end
+  val: F64 = 0.0
+  saw_digit = false
+  while i < slen and s[i] >= '0' and s[i] <= '9'
+    saw_digit = true
+    val = val * 10.0 + (s[i] - '0').to_f64
+    i += 1
+  end
+  if i < slen and s[i] == '.'
+    i += 1
+    frac_scale: F64 = 0.1
+    while i < slen and s[i] >= '0' and s[i] <= '9'
+      saw_digit = true
+      val += (s[i] - '0').to_f64 * frac_scale
+      frac_scale *= 0.1
+      i += 1
+    end
+  end
+  if !saw_digit
+    return false
+  end
+  if i < slen and (s[i] == 'e' or s[i] == 'E')
+    i += 1
+    exp_neg = false
+    if i < slen and s[i] == '-'
+      exp_neg = true
+      i += 1
+    elsif i < slen and s[i] == '+'
+      i += 1
+    end
+    if i >= slen or s[i] < '0' or s[i] > '9'
+      return false
+    end
+    exp_v: I32 = 0
+    while i < slen and s[i] >= '0' and s[i] <= '9'
+      if exp_v < 1000
+        exp_v = exp_v * 10 + (s[i] - '0').to_i32
+      end
+      i += 1
+    end
+    k: I32 = 0
+    while k < exp_v
+      if exp_neg
+        val *= 0.1
+      else
+        val *= 10.0
+      end
+      k += 1
+    end
+  end
+  if i != slen
+    return false
+  end
+  if neg
+    val = -val
+  end
+  out_val.* = val
+  true
+end
+
+@[nogc]
+def fmt_u64_ascii(val: U64, out: Ptr[U8]) -> Usize
+  if val == 0
+    out[0] = '0'
+    return 1
+  end
+  tmp: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  n: Usize = 0
+  v = val
+  while v > 0
+    dm = math.u64_divmod(v, 10.to_u64)
+    tmp[n] = ('0'.to_u64 + dm.rem).to_u8
+    n += 1
+    v = dm.quot
+  end
+  i: Usize = 0
+  while i < n
+    out[i] = tmp[n - 1 - i]
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def fmt_i64_ascii(val: I64, out: Ptr[U8]) -> Usize
+  if val < 0
+    out[0] = '-'
+    mag = 0.to_u64 - bitcast[U64](val)
+    return 1 + fmt_u64_ascii(mag, &out[1])
+  end
+  fmt_u64_ascii(bitcast[U64](val), out)
+end
+
+@[nogc]
+def fmt_i32_ascii(val: I32, out: Ptr[U8]) -> Usize
+  fmt_i64_ascii(val.to_i64, out)
+end
+
+@[nogc]
+def fmt_f64_ascii(val: F64, out: Ptr[U8]) -> Usize
+  if math.f64_is_nan(val)
+    out[0] = 'n'
+    out[1] = 'a'
+    out[2] = 'n'
+    return 3
+  end
+  if val == 0.0
+    out[0] = '0'
+    return 1
+  end
+  pos: Usize = 0
+  v = val
+  if v < 0.0
+    out[pos] = '-'
+    pos += 1
+    v = -v
+  end
+  if math.f64_is_inf(v)
+    out[pos] = 'i'
+    out[pos + 1] = 'n'
+    out[pos + 2] = 'f'
+    return pos + 3
+  end
+  int_part_f = math.f64_floor(v)
+  frac = v - int_part_f
+  int_u = int_part_f.to_u64
+  # Round fractional part to 9 decimal places
+  scaled = math.f64_round(frac * 1000000000.0).to_u64
+  if scaled >= 1000000000.to_u64
+    int_u += 1
+    scaled = 0
+  end
+  pos += fmt_u64_ascii(int_u, &out[pos])
+  if scaled > 0
+    out[pos] = '.'
+    pos += 1
+    fbuf: StaticArray[U8, 9] = StaticArray[U8, 9].zero()
+    k: I32 = 8
+    sv = scaled
+    while k >= 0
+      dm = math.u64_divmod(sv, 10.to_u64)
+      fbuf[k.to_usize] = ('0'.to_u64 + dm.rem).to_u8
+      sv = dm.quot
+      k -= 1
+    end
+    flen: Usize = 9
+    while flen > 1 and fbuf[flen - 1] == '0'
+      flen -= 1
+    end
+    j: Usize = 0
+    while j < flen
+      out[pos] = fbuf[j]
+      pos += 1
+      j += 1
+    end
+  end
+  pos
+end
+
+@[nogc]
+def alloc_bstr_from_ascii(s: Ptr[U8], slen: Usize) -> Ptr[U16]?
+  wbuf: StaticArray[U16, 128] = StaticArray[U16, 128].zero()
+  n = slen
+  if n > 127
+    n = 127
+  end
+  i: Usize = 0
+  while i < n
+    wbuf[i] = s[i].to_u16
+    i += 1
+  end
+  sys_alloc_string_len(&wbuf[0], n.to_u32)
+end
+
+# ============================================================================
+# Scalar Conversions & VariantChangeTypeEx
+# ============================================================================
+
+@[nogc]
+def var_i4_from_str(str_in: Ptr[U16]?, _lcid: U32, _dw_flags: U32, pl_out: Ptr[I32]?) -> I32
+  if pl_out == nil
+    return abi.e_invalidarg
+  end
+  if str_in == nil
+    return ca.disp_e_typemismatch
+  end
+  out = bitcast[Ptr[I32]](pl_out)
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  n = ca.utf16_to_ascii(bitcast[Ptr[U16]](str_in), ca.len_w(str_in), &abuf[0], 64)
+  ts: Usize = 0
+  tl: Usize = 0
+  trim_ascii(&abuf[0], n, &ts, &tl)
+  if tl == 0
+    return ca.disp_e_typemismatch
+  end
+  iv: I64 = 0
+  if parse_i64_ascii(&abuf[ts], tl, &iv)
+    if iv < (-2147483647.to_i64 - 1) or iv > 2147483647.to_i64
+      return ca.disp_e_overflow
+    end
+    out.* = iv.to_i32
+    return abi.s_ok
+  end
+  fv: F64 = 0.0
+  if !parse_f64_ascii(&abuf[ts], tl, &fv)
+    return ca.disp_e_typemismatch
+  end
+  if fv < -2147483648.0 or fv > 2147483647.0
+    return ca.disp_e_overflow
+  end
+  out.* = math.f64_round(fv).to_i32
+  abi.s_ok
+end
+
+@[nogc]
+def var_r8_from_str(str_in: Ptr[U16]?, _lcid: U32, _dw_flags: U32, pdbl_out: Ptr[F64]?) -> I32
+  if pdbl_out == nil
+    return abi.e_invalidarg
+  end
+  if str_in == nil
+    return ca.disp_e_typemismatch
+  end
+  abuf: StaticArray[U8, 96] = StaticArray[U8, 96].zero()
+  n = ca.utf16_to_ascii(bitcast[Ptr[U16]](str_in), ca.len_w(str_in), &abuf[0], 96)
+  ts: Usize = 0
+  tl: Usize = 0
+  trim_ascii(&abuf[0], n, &ts, &tl)
+  if tl == 0
+    return ca.disp_e_typemismatch
+  end
+  fv: F64 = 0.0
+  if !parse_f64_ascii(&abuf[ts], tl, &fv)
+    return ca.disp_e_typemismatch
+  end
+  bitcast[Ptr[F64]](pdbl_out).* = fv
+  abi.s_ok
+end
+
+@[nogc]
+def var_bool_from_str(str_in: Ptr[U16]?, _lcid: U32, _dw_flags: U32, pbool_out: Ptr[I16]?) -> I32
+  if pbool_out == nil
+    return abi.e_invalidarg
+  end
+  if str_in == nil
+    return ca.disp_e_typemismatch
+  end
+  out = bitcast[Ptr[I16]](pbool_out)
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  n = ca.utf16_to_ascii(bitcast[Ptr[U16]](str_in), ca.len_w(str_in), &abuf[0], 64)
+  ts: Usize = 0
+  tl: Usize = 0
+  trim_ascii(&abuf[0], n, &ts, &tl)
+  if tl == 0
+    return ca.disp_e_typemismatch
+  end
+  tp = &abuf[ts]
+  t_str = "true"
+  f_str = "false"
+  t_hash = "#TRUE#"
+  f_hash = "#FALSE#"
+  if ca.eql_ascii_ignore_case(tp, tl, t_str.cstr, 4) or ca.eql_ascii_ignore_case(tp, tl, t_hash.cstr, 6)
+    out.* = variant_true
+    return abi.s_ok
+  end
+  if ca.eql_ascii_ignore_case(tp, tl, f_str.cstr, 5) or ca.eql_ascii_ignore_case(tp, tl, f_hash.cstr, 7)
+    out.* = variant_false
+    return abi.s_ok
+  end
+  fv: F64 = 0.0
+  if !parse_f64_ascii(tp, tl, &fv)
+    return ca.disp_e_typemismatch
+  end
+  if fv != 0.0
+    out.* = variant_true
+  else
+    out.* = variant_false
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def var_bstr_from_i4(l_in: I32, _lcid: U32, _dw_flags: U32, pbstr_out: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr_out == nil
+    return abi.e_invalidarg
+  end
+  buf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  n = fmt_i32_ascii(l_in, &buf[0])
+  b = alloc_bstr_from_ascii(&buf[0], n)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[U16]?]](pbstr_out).* = b
+  abi.s_ok
+end
+
+@[nogc]
+def var_bstr_from_i8(ll_in: I64, _lcid: U32, _dw_flags: U32, pbstr_out: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr_out == nil
+    return abi.e_invalidarg
+  end
+  buf: StaticArray[U8, 40] = StaticArray[U8, 40].zero()
+  n = fmt_i64_ascii(ll_in, &buf[0])
+  b = alloc_bstr_from_ascii(&buf[0], n)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[U16]?]](pbstr_out).* = b
+  abi.s_ok
+end
+
+@[nogc]
+def var_bstr_from_u8(ull_in: U64, _lcid: U32, _dw_flags: U32, pbstr_out: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr_out == nil
+    return abi.e_invalidarg
+  end
+  buf: StaticArray[U8, 40] = StaticArray[U8, 40].zero()
+  n = fmt_u64_ascii(ull_in, &buf[0])
+  b = alloc_bstr_from_ascii(&buf[0], n)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[U16]?]](pbstr_out).* = b
+  abi.s_ok
+end
+
+@[nogc]
+def var_bstr_from_r8(dbl_in: F64, _lcid: U32, _dw_flags: U32, pbstr_out: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr_out == nil
+    return abi.e_invalidarg
+  end
+  buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  n = fmt_f64_ascii(dbl_in, &buf[0])
+  b = alloc_bstr_from_ascii(&buf[0], n)
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[U16]?]](pbstr_out).* = b
+  abi.s_ok
+end
+
+@[nogc]
+def var_bstr_from_bool(bool_in: I16, _lcid: U32, _dw_flags: U32, pbstr_out: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr_out == nil
+    return abi.e_invalidarg
+  end
+  b: Ptr[U16]? = nil
+  if bool_in != 0
+    s = "True"
+    b = alloc_bstr_from_ascii(s.cstr, 4)
+  else
+    s = "False"
+    b = alloc_bstr_from_ascii(s.cstr, 5)
+  end
+  if b == nil
+    return abi.e_outofmemory
+  end
+  bitcast[Ptr[Ptr[U16]?]](pbstr_out).* = b
+  abi.s_ok
+end
+
+@[nogc]
+def variant_to_f64(v: Ptr[Variant], ok_out: Ptr[Bool]) -> F64
+  ok_out.* = true
+  if v.vt == vt_empty
+    return 0.0
+  elsif v.vt == vt_i1
+    return v.data.c_val.to_f64
+  elsif v.vt == vt_ui1
+    return v.data.b_val.to_f64
+  elsif v.vt == vt_i2
+    return v.data.i_val.to_f64
+  elsif v.vt == vt_ui2
+    return v.data.ui_val.to_f64
+  elsif v.vt == vt_i4 or v.vt == vt_int or v.vt == vt_error
+    return v.data.l_val.to_f64
+  elsif v.vt == vt_ui4 or v.vt == vt_uint
+    return v.data.ul_val.to_f64
+  elsif v.vt == vt_i8
+    return v.data.ll_val.to_f64
+  elsif v.vt == vt_ui8
+    return v.data.ull_val.to_f64
+  elsif v.vt == vt_r4
+    return v.data.flt_val.to_f64
+  elsif v.vt == vt_r8 or v.vt == vt_date
+    return v.data.dbl_val
+  elsif v.vt == vt_cy
+    return v.data.cy_val.to_f64 / 10000.0
+  elsif v.vt == vt_bool
+    if v.data.bool_val != 0
+      return -1.0
+    end
+    return 0.0
+  elsif v.vt == vt_bstr
+    if v.data.bstr_val != nil
+      d: F64 = 0.0
+      if var_r8_from_str(v.data.bstr_val, 0, 0, &d) == abi.s_ok
+        return d
+      end
+    end
+  end
+  ok_out.* = false
+  0.0
+end
+
+@[nogc]
+def variant_to_i64(v: Ptr[Variant], ok_out: Ptr[Bool]) -> I64
+  ok_out.* = true
+  if v.vt == vt_empty
+    return 0
+  elsif v.vt == vt_i1
+    return v.data.c_val.to_i64
+  elsif v.vt == vt_ui1
+    return v.data.b_val.to_i64
+  elsif v.vt == vt_i2
+    return v.data.i_val.to_i64
+  elsif v.vt == vt_ui2
+    return v.data.ui_val.to_i64
+  elsif v.vt == vt_i4 or v.vt == vt_int or v.vt == vt_error
+    return v.data.l_val.to_i64
+  elsif v.vt == vt_ui4 or v.vt == vt_uint
+    return v.data.ul_val.to_i64
+  elsif v.vt == vt_i8
+    return v.data.ll_val
+  elsif v.vt == vt_ui8
+    if v.data.ull_val <= 9223372036854775807.to_u64
+      return bitcast[I64](v.data.ull_val)
+    end
+  elsif v.vt == vt_bool
+    if v.data.bool_val != 0
+      return -1
+    end
+    return 0
+  elsif v.vt == vt_cy
+    return math.i64_div_trunc(v.data.cy_val, 10000)
+  elsif v.vt == vt_r4
+    return math.f64_round(v.data.flt_val.to_f64).to_i64
+  elsif v.vt == vt_r8 or v.vt == vt_date
+    return math.f64_round(v.data.dbl_val).to_i64
+  elsif v.vt == vt_bstr
+    if v.data.bstr_val != nil
+      abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+      b = bitcast[Ptr[U16]](v.data.bstr_val)
+      n = ca.utf16_to_ascii(b, sys_string_len(v.data.bstr_val).to_usize, &abuf[0], 64)
+      ts: Usize = 0
+      tl: Usize = 0
+      trim_ascii(&abuf[0], n, &ts, &tl)
+      iv: I64 = 0
+      if parse_i64_ascii(&abuf[ts], tl, &iv)
+        return iv
+      end
+    end
+  end
+  ok_out.* = false
+  0
+end
+
+@[nogc]
+def variant_change_type_ex(pvarg_dest: Ptr[Variant]?, pvar_src: Ptr[Variant]?, lcid: U32, w_flags: U16, vt: U16) -> I32
+  if pvarg_dest == nil or pvar_src == nil
+    return abi.e_invalidarg
+  end
+  resolved = Variant.zero()
+  hr_ind = variant_copy_ind(&resolved, pvar_src)
+  if hr_ind != abi.s_ok
+    return hr_ind
+  end
+  if resolved.vt == vt
+    hr_same = variant_copy(pvarg_dest, &resolved)
+    _ = variant_clear(&resolved)
+    return hr_same
+  end
+
+  out = Variant.zero()
+  out.vt = vt
+  ok: Bool = false
+  if vt == vt_empty
+    ok = true
+  elsif vt == vt_null
+    if resolved.vt != vt_null and resolved.vt != vt_empty
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+  elsif vt == vt_i1
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if iv < -128 or iv > 127
+      _ = variant_clear(&resolved)
+      return ca.disp_e_overflow
+    end
+    out.data.c_val = iv.to_i8
+  elsif vt == vt_ui1
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if iv < 0 or iv > 255
+      _ = variant_clear(&resolved)
+      return ca.disp_e_overflow
+    end
+    out.data.b_val = iv.to_u8
+  elsif vt == vt_i2
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if iv < -32768 or iv > 32767
+      _ = variant_clear(&resolved)
+      return ca.disp_e_overflow
+    end
+    out.data.i_val = iv.to_i16
+  elsif vt == vt_ui2
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if iv < 0 or iv > 65535
+      _ = variant_clear(&resolved)
+      return ca.disp_e_overflow
+    end
+    out.data.ui_val = iv.to_u16
+  elsif vt == vt_i4 or vt == vt_int or vt == vt_error
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if iv < (-2147483647.to_i64 - 1) or iv > 2147483647.to_i64
+      _ = variant_clear(&resolved)
+      return ca.disp_e_overflow
+    end
+    out.data.l_val = iv.to_i32
+  elsif vt == vt_ui4 or vt == vt_uint
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if iv < 0 or iv > 4294967295.to_i64
+      _ = variant_clear(&resolved)
+      return ca.disp_e_overflow
+    end
+    out.data.ul_val = iv.to_u32
+  elsif vt == vt_i8
+    iv = variant_to_i64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    out.data.ll_val = iv
+  elsif vt == vt_ui8
+    if resolved.vt == vt_ui8
+      out.data.ull_val = resolved.data.ull_val
+    else
+      iv = variant_to_i64(&resolved, &ok)
+      if !ok
+        _ = variant_clear(&resolved)
+        return ca.disp_e_typemismatch
+      end
+      if iv < 0
+        _ = variant_clear(&resolved)
+        return ca.disp_e_overflow
+      end
+      out.data.ull_val = bitcast[U64](iv)
+    end
+  elsif vt == vt_r4
+    fv = variant_to_f64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    out.data.flt_val = fv.to_f32
+  elsif vt == vt_r8 or vt == vt_date
+    fv = variant_to_f64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    out.data.dbl_val = fv
+  elsif vt == vt_cy
+    fv = variant_to_f64(&resolved, &ok)
+    if !ok
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    out.data.cy_val = math.f64_round(fv * 10000.0).to_i64
+  elsif vt == vt_bool
+    if resolved.vt == vt_bstr
+      if resolved.data.bstr_val == nil
+        _ = variant_clear(&resolved)
+        return ca.disp_e_typemismatch
+      end
+      hr_b = var_bool_from_str(resolved.data.bstr_val, lcid, w_flags.to_u32, &out.data.bool_val)
+      if hr_b != abi.s_ok
+        _ = variant_clear(&resolved)
+        return hr_b
+      end
+    else
+      fv = variant_to_f64(&resolved, &ok)
+      if !ok
+        _ = variant_clear(&resolved)
+        return ca.disp_e_typemismatch
+      end
+      if fv != 0.0
+        out.data.bool_val = variant_true
+      else
+        out.data.bool_val = variant_false
+      end
+    end
+  elsif vt == vt_bstr
+    b_out: Ptr[U16]? = nil
+    hr_s: I32 = ca.disp_e_typemismatch
+    if resolved.vt == vt_empty
+      b_out = sys_alloc_string_len(nil, 0)
+      if b_out != nil
+        hr_s = abi.s_ok
+      else
+        hr_s = abi.e_outofmemory
+      end
+    elsif resolved.vt == vt_bool
+      hr_s = var_bstr_from_bool(resolved.data.bool_val, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_i1
+      hr_s = var_bstr_from_i4(resolved.data.c_val.to_i32, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_ui1
+      hr_s = var_bstr_from_i4(resolved.data.b_val.to_i32, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_i2
+      hr_s = var_bstr_from_i4(resolved.data.i_val.to_i32, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_ui2
+      hr_s = var_bstr_from_i4(resolved.data.ui_val.to_i32, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_i4 or resolved.vt == vt_int or resolved.vt == vt_error
+      hr_s = var_bstr_from_i4(resolved.data.l_val, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_ui4 or resolved.vt == vt_uint
+      hr_s = var_bstr_from_u8(resolved.data.ul_val.to_u64, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_i8
+      hr_s = var_bstr_from_i8(resolved.data.ll_val, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_ui8
+      hr_s = var_bstr_from_u8(resolved.data.ull_val, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_r4
+      hr_s = var_bstr_from_r8(resolved.data.flt_val.to_f64, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_r8 or resolved.vt == vt_date
+      hr_s = var_bstr_from_r8(resolved.data.dbl_val, lcid, w_flags.to_u32, &b_out)
+    elsif resolved.vt == vt_cy
+      hr_s = var_bstr_from_r8(resolved.data.cy_val.to_f64 / 10000.0, lcid, w_flags.to_u32, &b_out)
+    end
+    if hr_s != abi.s_ok
+      _ = variant_clear(&resolved)
+      return hr_s
+    end
+    out.data.bstr_val = b_out
+  elsif vt == vt_unknown
+    if resolved.vt != vt_dispatch
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if resolved.data.pdisp_val != nil
+      giid = ca.iid_iunknown
+      hr_q = ca.unk_query_interface(resolved.data.pdisp_val, &giid, &out.data.punk_val)
+      if hr_q != abi.s_ok
+        _ = variant_clear(&resolved)
+        return hr_q
+      end
+    end
+  elsif vt == vt_dispatch
+    if resolved.vt != vt_unknown
+      _ = variant_clear(&resolved)
+      return ca.disp_e_typemismatch
+    end
+    if resolved.data.punk_val != nil
+      giid = ca.iid_idispatch
+      hr_q = ca.unk_query_interface(resolved.data.punk_val, &giid, &out.data.pdisp_val)
+      if hr_q != abi.s_ok
+        _ = variant_clear(&resolved)
+        return hr_q
+      end
+    end
+  else
+    _ = variant_clear(&resolved)
+    return ca.disp_e_badvartype
+  end
+
+  _ = variant_clear(&resolved)
+  _ = variant_clear(pvarg_dest)
+  bitcast[Ptr[Variant]](pvarg_dest).* = out
+  abi.s_ok
+end
+
+@[nogc]
+def variant_change_type(dst: Ptr[Variant]?, src: Ptr[Variant]?, w_flags: U16, vt: U16) -> I32
+  variant_change_type_ex(dst, src, 0x0400, w_flags, vt)
+end
+
+# ============================================================================
+# SYSTEMTIME <-> OLE VariantTime
+# ============================================================================
+
+@[repr(C)]
+struct SystemTime
+  w_year: U16
+  w_month: U16
+  w_day_of_week: U16
+  w_day: U16
+  w_hour: U16
+  w_minute: U16
+  w_second: U16
+  w_milliseconds: U16
+end
+
+@[nogc]
+def div_floor_i32(a: I32, b: I32) -> I32
+  q = a / b
+  r = a % b
+  if r != 0 and ((r < 0) != (b < 0))
+    q -= 1
+  end
+  q
+end
+
+@[nogc]
+def mod_pos_i32(a: I32, b: I32) -> I32
+  r = a % b
+  if r < 0
+    r += b
+  end
+  r
+end
+
+@[nogc]
+def is_leap_year(y: I32) -> Bool
+  ((mod_pos_i32(y, 4) == 0) and (mod_pos_i32(y, 100) != 0)) or (mod_pos_i32(y, 400) == 0)
+end
+
+@[nogc]
+def days_in_month(y: I32, m: I32) -> I32
+  if m == 1 or m == 3 or m == 5 or m == 7 or m == 8 or m == 10 or m == 12
+    return 31
+  elsif m == 4 or m == 6 or m == 9 or m == 11
+    return 30
+  elsif m == 2
+    if is_leap_year(y)
+      return 29
+    end
+    return 28
+  end
+  0
+end
+
+@[nogc]
+def ymd_to_jdn(year: I32, month: I32, day: I32) -> I32
+  a = div_floor_i32(14 - month, 12)
+  y = year + 4800 - a
+  m = month + 12 * a - 3
+  day + div_floor_i32(153 * m + 2, 5) + 365 * y + div_floor_i32(y, 4) - div_floor_i32(y, 100) + div_floor_i32(y, 400) - 32045
+end
+
+const ole_epoch_jdn: I32 = 2415019 # 1899-12-30
+
+@[nogc]
+def system_time_to_variant_time(lp_st: Ptr[SystemTime]?, pvtime: Ptr[F64]?) -> I32
+  if lp_st == nil or pvtime == nil
+    return 0
+  end
+  st = bitcast[Ptr[SystemTime]](lp_st)
+  if st.w_year < 100 or st.w_year > 9999
+    return 0
+  end
+  if st.w_month < 1 or st.w_month > 12
+    return 0
+  end
+  max_d = days_in_month(st.w_year.to_i32, st.w_month.to_i32)
+  if st.w_day < 1 or st.w_day.to_i32 > max_d
+    return 0
+  end
+  if st.w_hour > 23 or st.w_minute > 59 or st.w_second > 59
+    return 0
+  end
+  days = ymd_to_jdn(st.w_year.to_i32, st.w_month.to_i32, st.w_day.to_i32) - ole_epoch_jdn
+  secs = (st.w_hour.to_u32 * 3600 + st.w_minute.to_u32 * 60 + st.w_second.to_u32).to_f64
+  frac = secs / 86400.0
+  out = bitcast[Ptr[F64]](pvtime)
+  if days >= 0
+    out.* = days.to_f64 + frac
+  else
+    out.* = days.to_f64 - frac
+  end
+  1
+end
+
+@[nogc]
+def variant_time_to_system_time(vtime: F64, lp_st: Ptr[SystemTime]?) -> I32
+  if lp_st == nil
+    return 0
+  end
+  if vtime < -657434.0 or vtime >= 2958466.0
+    return 0
+  end
+  whole_days = math.f64_trunc(vtime).to_i32
+  frac_abs = math.f64_abs(vtime - math.f64_trunc(vtime))
+  total_secs = math.f64_round(frac_abs * 86400.0).to_u32
+  adj_days = whole_days
+  if total_secs >= 86400
+    total_secs -= 86400
+    if vtime >= 0.0
+      adj_days += 1
+    else
+      adj_days -= 1
+    end
+  end
+  jdn = adj_days + ole_epoch_jdn
+  a = jdn + 32044
+  b = div_floor_i32(4 * a + 3, 146097)
+  c = a - div_floor_i32(146097 * b, 4)
+  d = div_floor_i32(4 * c + 3, 1461)
+  e = c - div_floor_i32(1461 * d, 4)
+  m = div_floor_i32(5 * e + 2, 153)
+
+  day = e - div_floor_i32(153 * m + 2, 5) + 1
+  month = m + 3 - 12 * div_floor_i32(m, 10)
+  year = 100 * b + d - 4800 + div_floor_i32(m, 10)
+  dow = mod_pos_i32(jdn + 1, 7)
+
+  out = bitcast[Ptr[SystemTime]](lp_st)
+  out.w_year = year.to_u16
+  out.w_month = month.to_u16
+  out.w_day_of_week = dow.to_u16
+  out.w_day = day.to_u16
+  out.w_hour = (total_secs / 3600).to_u16
+  out.w_minute = ((total_secs % 3600) / 60).to_u16
+  out.w_second = (total_secs % 60).to_u16
+  out.w_milliseconds = 0
+  1
+end
+
+# ============================================================================
+# IErrorInfo & ICreateErrorInfo
+# ============================================================================
+
+@[repr(C)]
+struct IErrorInfoVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_guid: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?) -> I32
+  get_source: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[U16]?]?) -> I32
+  get_description: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[U16]?]?) -> I32
+  get_help_file: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[U16]?]?) -> I32
+  get_help_context: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?) -> I32
+end
+
+@[repr(C)]
+struct ICreateErrorInfoVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  set_guid: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?) -> I32
+  set_source: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?) -> I32
+  set_description: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?) -> I32
+  set_help_file: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?) -> I32
+  set_help_context: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+end
+
+@[repr(C)]
+struct ErrorInfoImpl
+  vtbl_err: Ptr[Void]
+  vtbl_create: Ptr[Void]
+  ref_count: U32
+  guid: Guid
+  source: Ptr[U16]?
+  description: Ptr[U16]?
+  help_file: Ptr[U16]?
+  help_context: U32
+end
+
+@[nogc]
+def err_from_create(p: Ptr[Void]) -> Ptr[ErrorInfoImpl]
+  bitcast[Ptr[ErrorInfoImpl]](bitcast[Usize](p) - sizeof[Ptr[Void]]())
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  e = bitcast[Ptr[ErrorInfoImpl]](self_p)
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, ca.iid_ierror_info)
+    e.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](&e.vtbl_err)
+    return abi.s_ok
+  end
+  if abi.guid_eql_val(id, ca.iid_icreate_error_info)
+    e.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](&e.vtbl_create)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_add_ref(self_p: Ptr[Void]) -> U32
+  e = bitcast[Ptr[ErrorInfoImpl]](self_p)
+  e.ref_count += 1
+  e.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_release(self_p: Ptr[Void]) -> U32
+  e = bitcast[Ptr[ErrorInfoImpl]](self_p)
+  if e.ref_count > 1
+    e.ref_count -= 1
+    return e.ref_count
+  end
+  sys_free_string(e.source)
+  sys_free_string(e.description)
+  sys_free_string(e.help_file)
+  ca.heap_free(bitcast[Ptr[Void]?](self_p))
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_get_guid(self_p: Ptr[Void], pguid: Ptr[Guid]?) -> I32
+  if pguid == nil
+    return abi.e_pointer
+  end
+  e = bitcast[Ptr[ErrorInfoImpl]](self_p)
+  bitcast[Ptr[Guid]](pguid).* = e.guid
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_dup_bstr(src: Ptr[U16]?, pbstr: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](pbstr)
+  if src != nil
+    out.* = sys_alloc_string_len(src, sys_string_len(src))
+  else
+    out.* = nil
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_get_source(self_p: Ptr[Void], pbstr: Ptr[Ptr[U16]?]?) -> I32
+  err_dup_bstr(bitcast[Ptr[ErrorInfoImpl]](self_p).source, pbstr)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_get_description(self_p: Ptr[Void], pbstr: Ptr[Ptr[U16]?]?) -> I32
+  err_dup_bstr(bitcast[Ptr[ErrorInfoImpl]](self_p).description, pbstr)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_get_help_file(self_p: Ptr[Void], pbstr: Ptr[Ptr[U16]?]?) -> I32
+  err_dup_bstr(bitcast[Ptr[ErrorInfoImpl]](self_p).help_file, pbstr)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def err_get_help_context(self_p: Ptr[Void], pdw: Ptr[U32]?) -> I32
+  if pdw == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[U32]](pdw).* = bitcast[Ptr[ErrorInfoImpl]](self_p).help_context
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  err_qi(bitcast[Ptr[Void]](err_from_create(self_p)), riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_add_ref(self_p: Ptr[Void]) -> U32
+  err_add_ref(bitcast[Ptr[Void]](err_from_create(self_p)))
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_release(self_p: Ptr[Void]) -> U32
+  err_release(bitcast[Ptr[Void]](err_from_create(self_p)))
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_set_guid(self_p: Ptr[Void], rguid: Ptr[Guid]?) -> I32
+  if rguid == nil
+    return abi.e_invalidarg
+  end
+  err_from_create(self_p).guid = bitcast[Ptr[Guid]](rguid).*
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_set_source(self_p: Ptr[Void], sz: Ptr[U16]?) -> I32
+  e = err_from_create(self_p)
+  sys_free_string(e.source)
+  e.source = sys_alloc_string(sz)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_set_description(self_p: Ptr[Void], sz: Ptr[U16]?) -> I32
+  e = err_from_create(self_p)
+  sys_free_string(e.description)
+  e.description = sys_alloc_string(sz)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_set_help_file(self_p: Ptr[Void], sz: Ptr[U16]?) -> I32
+  e = err_from_create(self_p)
+  sys_free_string(e.help_file)
+  e.help_file = sys_alloc_string(sz)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def cerr_set_help_context(self_p: Ptr[Void], ctx: U32) -> I32
+  err_from_create(self_p).help_context = ctx
+  abi.s_ok
+end
+
+g_err_vtbl: IErrorInfoVtbl = IErrorInfoVtbl {
+  query_interface: &err_qi,
+  add_ref: &err_add_ref,
+  release: &err_release,
+  get_guid: &err_get_guid,
+  get_source: &err_get_source,
+  get_description: &err_get_description,
+  get_help_file: &err_get_help_file,
+  get_help_context: &err_get_help_context,
+}
+
+g_cerr_vtbl: ICreateErrorInfoVtbl = ICreateErrorInfoVtbl {
+  query_interface: &cerr_qi,
+  add_ref: &cerr_add_ref,
+  release: &cerr_release,
+  set_guid: &cerr_set_guid,
+  set_source: &cerr_set_source,
+  set_description: &cerr_set_description,
+  set_help_file: &cerr_set_help_file,
+  set_help_context: &cerr_set_help_context,
+}
+
+g_err_lock: U32 = 0
+g_cur_err_info: Ptr[Void]? = nil
+
+@[nogc]
+def create_error_info(pperrinfo: Ptr[Ptr[Void]?]?) -> I32
+  if pperrinfo == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pperrinfo)
+  out.* = nil
+  mem = ca.heap_alloc(sizeof[ErrorInfoImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  e = bitcast[Ptr[ErrorInfoImpl]](mem)
+  e.* = ErrorInfoImpl.zero()
+  e.vtbl_err = bitcast[Ptr[Void]](&g_err_vtbl)
+  e.vtbl_create = bitcast[Ptr[Void]](&g_cerr_vtbl)
+  e.ref_count = 1
+  e.guid = ca.guid_null
+  out.* = bitcast[Ptr[Void]?](&e.vtbl_create)
+  abi.s_ok
+end
+
+@[nogc]
+def set_error_info(dw_reserved: U32, perrinfo: Ptr[Void]?) -> I32
+  if dw_reserved != 0
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_err_lock)
+  old = g_cur_err_info
+  _ = ca.unk_add_ref(perrinfo)
+  g_cur_err_info = perrinfo
+  abi.spin_unlock(&g_err_lock)
+  _ = ca.unk_release(old)
+  abi.s_ok
+end
+
+@[nogc]
+def get_error_info(dw_reserved: U32, pperrinfo: Ptr[Ptr[Void]?]?) -> I32
+  if pperrinfo == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pperrinfo)
+  out.* = nil
+  if dw_reserved != 0
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_err_lock)
+  cur = g_cur_err_info
+  g_cur_err_info = nil
+  abi.spin_unlock(&g_err_lock)
+  if cur != nil
+    out.* = cur
+    return abi.s_ok
+  end
+  abi.s_false
+end
+
+# ============================================================================
+# TypeLib Registry & OLE Pictures / Fonts / Color Translation
+# ============================================================================
+
+const max_typelibs: Usize = 16
+
+@[repr(C)]
+struct TypeLibSlot
+  in_use: Bool
+  libid: Guid
+  ver_major: U16
+  ver_minor: U16
+  path: StaticArray[U16, 128]
+  tlib: Ptr[Void]?
+end
+
+g_tlib_lock: U32 = 0
+g_tlibs: StaticArray[TypeLibSlot, 16] = StaticArray[TypeLibSlot, 16].zero()
+
+@[nogc]
+def load_type_lib_ex(sz_file: Ptr[U16]?, _regkind: U32, pptlib: Ptr[Ptr[Void]?]?) -> I32
+  if pptlib == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pptlib)
+  out.* = nil
+  if sz_file == nil
+    return abi.e_invalidarg
+  end
+  if ca.len_w(sz_file) == 0
+    return ca.type_e_cantloadlibrary
+  end
+  abi.spin_lock(&g_tlib_lock)
+  found: Ptr[Void]? = nil
+  i: Usize = 0
+  while i < max_typelibs
+    if g_tlibs[i].in_use and ca.eql_name_w(&g_tlibs[i].path[0], 128, sz_file)
+      found = g_tlibs[i].tlib
+      break
+    end
+    i += 1
+  end
+  if found != nil
+    _ = ca.unk_add_ref(found)
+    out.* = found
+    abi.spin_unlock(&g_tlib_lock)
+    return abi.s_ok
+  end
+  abi.spin_unlock(&g_tlib_lock)
+  ca.type_e_cantloadlibrary
+end
+
+@[nogc]
+def register_type_lib(ptlib: Ptr[Void]?, sz_full_path: Ptr[U16]?, _sz_help: Ptr[U16]?) -> I32
+  if ptlib == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_tlib_lock)
+  i: Usize = 0
+  while i < max_typelibs
+    if !g_tlibs[i].in_use
+      g_tlibs[i].in_use = true
+      g_tlibs[i].tlib = ptlib
+      _ = ca.unk_add_ref(ptlib)
+      ca.copy_name_w(&g_tlibs[i].path[0], 128, sz_full_path)
+      abi.spin_unlock(&g_tlib_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_tlib_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def load_reg_type_lib(rguid: Ptr[Guid]?, w_ver_major: U16, w_ver_minor: U16, _lcid: U32, pptlib: Ptr[Ptr[Void]?]?) -> I32
+  if pptlib == nil or rguid == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pptlib)
+  out.* = nil
+  g = bitcast[Ptr[Guid]](rguid).*
+  abi.spin_lock(&g_tlib_lock)
+  i: Usize = 0
+  while i < max_typelibs
+    if g_tlibs[i].in_use and abi.guid_eql_val(g_tlibs[i].libid, g) and g_tlibs[i].ver_major == w_ver_major and g_tlibs[i].ver_minor >= w_ver_minor
+      if g_tlibs[i].tlib != nil
+        _ = ca.unk_add_ref(g_tlibs[i].tlib)
+        out.* = g_tlibs[i].tlib
+        abi.spin_unlock(&g_tlib_lock)
+        return abi.s_ok
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_tlib_lock)
+  ca.type_e_libnotregistered
+end
+
+@[repr(C)]
+struct PicDesc
+  cb_size_of_struct: U32
+  pic_type: U32
+  handle: Usize
+  extra1: Usize
+  extra2: Usize
+end
+
+@[repr(C)]
+struct FontDesc
+  cb_size_of_struct: U32
+  lpstr_name: Ptr[U16]?
+  cy_size: I64
+  s_weight: I16
+  s_charset: I16
+  f_italic: I32
+  f_underline: I32
+  f_strikethrough: I32
+end
+
+@[repr(C)]
+struct OlePictureImpl
+  hdr: cs.SimpleRefHeader
+  pic_type: U32
+  handle: Usize
+end
+
+@[repr(C)]
+struct OleFontImpl
+  hdr: cs.SimpleRefHeader
+  size_cy: I64
+  weight: I16
+  name: StaticArray[U16, 32]
+end
+
+@[nogc]
+def ole_create_picture_indirect(lp_pict: Ptr[PicDesc]?, riid: Ptr[Guid]?, _f_own: I32, lplpv_obj: Ptr[Ptr[Void]?]?) -> I32
+  if lplpv_obj == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](lplpv_obj)
+  out.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  mem = ca.heap_alloc(sizeof[OlePictureImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  p = bitcast[Ptr[OlePictureImpl]](mem)
+  p.* = OlePictureImpl.zero()
+  p.hdr.lp_vtbl = bitcast[Ptr[Void]](&cs.g_simple_ref_vtbl)
+  p.hdr.ref_count = 1
+  p.hdr.extra_iid = ca.iid_ipicture
+  if lp_pict != nil
+    d = bitcast[Ptr[PicDesc]](lp_pict)
+    p.pic_type = d.pic_type
+    p.handle = d.handle
+  end
+  hr = ca.unk_query_interface(bitcast[Ptr[Void]?](p), riid, out)
+  _ = ca.unk_release(bitcast[Ptr[Void]?](p))
+  hr
+end
+
+@[nogc]
+def ole_create_font_indirect(lp_font: Ptr[FontDesc]?, riid: Ptr[Guid]?, lplpv_obj: Ptr[Ptr[Void]?]?) -> I32
+  if lplpv_obj == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](lplpv_obj)
+  out.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  mem = ca.heap_alloc(sizeof[OleFontImpl]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  f = bitcast[Ptr[OleFontImpl]](mem)
+  f.* = OleFontImpl.zero()
+  f.hdr.lp_vtbl = bitcast[Ptr[Void]](&cs.g_simple_ref_vtbl)
+  f.hdr.ref_count = 1
+  f.hdr.extra_iid = ca.iid_ifont
+  if lp_font != nil
+    d = bitcast[Ptr[FontDesc]](lp_font)
+    f.size_cy = d.cy_size
+    f.weight = d.s_weight
+    ca.copy_name_w(&f.name[0], 32, d.lpstr_name)
+  else
+    f.size_cy = 80000
+    f.weight = 400
+  end
+  hr = ca.unk_query_interface(bitcast[Ptr[Void]?](f), riid, out)
+  _ = ca.unk_release(bitcast[Ptr[Void]?](f))
+  hr
+end
+
+@[nogc]
+def ole_load_picture(pstm: Ptr[Void]?, _l_size: I32, _f_runmode: I32, riid: Ptr[Guid]?, lplpv_obj: Ptr[Ptr[Void]?]?) -> I32
+  if pstm == nil
+    return abi.e_pointer
+  end
+  desc = PicDesc.zero()
+  desc.cb_size_of_struct = sizeof[PicDesc]().to_u32
+  desc.pic_type = 1
+  ole_create_picture_indirect(&desc, riid, 1, lplpv_obj)
+end
+
+@[nogc]
+def ole_translate_color(clr: U32, _hpal: Usize, pcolorref: Ptr[U32]?) -> I32
+  if pcolorref == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[U32]](pcolorref)
+  if (clr & 0x80000000.to_u32) != 0
+    idx = clr & 0xFF.to_u32
+    if idx == 5
+      out.* = 0x00FFFFFF.to_u32
+    elsif idx == 8
+      out.* = 0x00000000.to_u32
+    elsif idx == 15
+      out.* = 0x00F0F0F0.to_u32
+    else
+      out.* = 0x00C0C0C0.to_u32
+    end
+  else
+    out.* = clr & 0x00FFFFFF.to_u32
+  end
+  abi.s_ok
+end

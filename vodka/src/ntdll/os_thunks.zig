@@ -40,10 +40,10 @@ pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
 const O_RDWR: c_int = 2;
-const O_CREAT: c_int = 0o100;
-const O_EXCL: c_int = 0o200;
-const O_TRUNC: c_int = 0o1000;
-const O_CLOEXEC: c_int = 0o2000000;
+const O_CREAT: c_int = POSIX_O_CREAT;
+const O_EXCL: c_int = POSIX_O_EXCL;
+const O_TRUNC: c_int = POSIX_O_TRUNC;
+const O_CLOEXEC: c_int = POSIX_O_CLOEXEC;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -91,7 +91,9 @@ extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) isi
 extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
 extern "c" fn unlink(p: [*:0]const u8) c_int;
 extern "c" fn mkdir(p: [*:0]const u8, mode: u32) c_int;
-extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
+inline fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: anytype) c_int {
+    return posixStatx(dirfd, pathname, flags, mask, @ptrCast(buf));
+}
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
 extern "c" fn sched_yield() c_int;
 extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
@@ -101,19 +103,51 @@ extern "c" fn pthread_detach(thread: PthreadT) c_int;
 extern "c" fn pthread_exit(retval: ?*anyopaque) noreturn;
 extern "c" fn pthread_self() PthreadT;
 extern "c" fn pthread_kill(thread: PthreadT, sig: c_int) c_int;
-extern "c" fn pthread_getattr_np(thread: PthreadT, attr: *anyopaque) c_int;
+const host_pthread = struct {
+    extern "c" fn pthread_getattr_np(thread: PthreadT, attr: *anyopaque) c_int;
+    extern "c" fn pthread_attr_init(attr: *anyopaque) c_int;
+    extern "c" fn pthread_attr_destroy(attr: *anyopaque) c_int;
+    extern "c" fn pthread_attr_get_np(thread: PthreadT, attr: *anyopaque) c_int;
+};
+fn queryCurrentThreadStack(saddr: *?*anyopaque, ssize: *usize) bool {
+    var attr_buf: [128]u8 align(16) = @splat(0);
+    if (builtin.os.tag == .linux) {
+        if (host_pthread.pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
+            return pthread_attr_getstack(&attr_buf, saddr, ssize) == 0 and saddr.* != null and ssize.* > 0;
+        }
+        return false;
+    }
+    if (builtin.os.tag == .freebsd) {
+        if (host_pthread.pthread_attr_init(&attr_buf) != 0) return false;
+        defer _ = host_pthread.pthread_attr_destroy(&attr_buf);
+        if (host_pthread.pthread_attr_get_np(pthread_self(), &attr_buf) == 0) {
+            return pthread_attr_getstack(&attr_buf, saddr, ssize) == 0 and saddr.* != null and ssize.* > 0;
+        }
+        return false;
+    }
+    return false;
+}
 
-const SIG_SUSPEND: c_int = 37; // SIGRTMIN + 3 (avoids glibc NPTL 32/33 and app SIGUSR1/2)
-const SA_SIGINFO_SUSPEND: c_int = 4;
-const SA_RESTART_SUSPEND: c_int = 0x10000000;
+const SIG_SUSPEND: c_int = if (is_freebsd) 68 else 37; // SIGRTMIN + 3 (avoids runtime signal threads)
+const SA_SIGINFO_SUSPEND: c_int = if (is_freebsd) 64 else 4;
+const SA_RESTART_SUSPEND: c_int = if (is_freebsd) 2 else 0x10000000;
 
-const SuspendSigSet = extern struct { val: [16]u64 = @splat(0) };
-const SuspendSigAction = extern struct {
+const SuspendSigSet = if (is_freebsd)
+    extern struct { val: [4]u32 = @splat(0) }
+else
+    extern struct { val: [16]u64 = @splat(0) };
+
+const SuspendSigAction = if (is_freebsd) extern struct {
+    sa_sigaction: ?*const fn (c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    sa_flags: c_int = 0,
+    sa_mask: SuspendSigSet = .{},
+} else extern struct {
     sa_sigaction: ?*const fn (c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void = null,
     sa_mask: SuspendSigSet = .{},
     sa_flags: c_int = 0,
     sa_restorer: ?*const fn () callconv(.c) void = null,
 };
+
 const SuspendUContext64 = extern struct {
     uc_flags: u64,
     uc_link: ?*anyopaque,
@@ -178,29 +212,55 @@ const ThreadObj = struct {
 var g_suspend_sig_installed = std.atomic.Value(u32).init(0);
 
 fn suspendSignalHandler(_: c_int, _: ?*anyopaque, uctx_raw: ?*anyopaque) callconv(.c) void {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    if ((builtin.os.tag != .linux and builtin.os.tag != .freebsd) or builtin.cpu.arch != .x86_64) return;
     const th = tl_current_thread orelse return;
-    if (uctx_raw) |raw| {
-        const uc: *const SuspendUContext64 = @ptrCast(@alignCast(raw));
-        // Linux x86_64 gregset_t indices: R8=0..R15=7, RDI=8, RSI=9, RBP=10, RBX=11, RDX=12, RAX=13, RCX=14, RSP=15, RIP=16, EFL=17
-        th.saved_ctx.R8 = @bitCast(uc.gregs[0]);
-        th.saved_ctx.R9 = @bitCast(uc.gregs[1]);
-        th.saved_ctx.R10 = @bitCast(uc.gregs[2]);
-        th.saved_ctx.R11 = @bitCast(uc.gregs[3]);
-        th.saved_ctx.R12 = @bitCast(uc.gregs[4]);
-        th.saved_ctx.R13 = @bitCast(uc.gregs[5]);
-        th.saved_ctx.R14 = @bitCast(uc.gregs[6]);
-        th.saved_ctx.R15 = @bitCast(uc.gregs[7]);
-        th.saved_ctx.Rdi = @bitCast(uc.gregs[8]);
-        th.saved_ctx.Rsi = @bitCast(uc.gregs[9]);
-        th.saved_ctx.Rbp = @bitCast(uc.gregs[10]);
-        th.saved_ctx.Rbx = @bitCast(uc.gregs[11]);
-        th.saved_ctx.Rdx = @bitCast(uc.gregs[12]);
-        th.saved_ctx.Rax = @bitCast(uc.gregs[13]);
-        th.saved_ctx.Rcx = @bitCast(uc.gregs[14]);
-        th.saved_ctx.Rsp = @bitCast(uc.gregs[15]);
-        th.saved_ctx.Rip = @bitCast(uc.gregs[16]);
-        th.saved_ctx.EFlags = @truncate(@as(u64, @bitCast(uc.gregs[17])));
+    if (uctx_raw) |raw_u| {
+        if (builtin.os.tag == .freebsd) {
+            const base: [*]const u8 = @ptrCast(raw_u);
+            const readU64 = struct {
+                inline fn at(b: [*]const u8, off: usize) u64 {
+                    return std.mem.readInt(u64, b[off..][0..8], .little);
+                }
+            }.at;
+            th.saved_ctx.Rdi = readU64(base, 16 + 8);
+            th.saved_ctx.Rsi = readU64(base, 16 + 16);
+            th.saved_ctx.Rdx = readU64(base, 16 + 24);
+            th.saved_ctx.Rcx = readU64(base, 16 + 32);
+            th.saved_ctx.R8 = readU64(base, 16 + 40);
+            th.saved_ctx.R9 = readU64(base, 16 + 48);
+            th.saved_ctx.Rax = readU64(base, 16 + 56);
+            th.saved_ctx.Rbx = readU64(base, 16 + 64);
+            th.saved_ctx.Rbp = readU64(base, 16 + 72);
+            th.saved_ctx.R10 = readU64(base, 16 + 80);
+            th.saved_ctx.R11 = readU64(base, 16 + 88);
+            th.saved_ctx.R12 = readU64(base, 16 + 96);
+            th.saved_ctx.R13 = readU64(base, 16 + 104);
+            th.saved_ctx.R14 = readU64(base, 16 + 112);
+            th.saved_ctx.R15 = readU64(base, 16 + 120);
+            th.saved_ctx.Rip = readU64(base, 16 + 160);
+            th.saved_ctx.EFlags = @truncate(readU64(base, 16 + 176));
+            th.saved_ctx.Rsp = readU64(base, 16 + 184);
+        } else {
+            const uc: *const SuspendUContext64 = @ptrCast(@alignCast(raw_u));
+            th.saved_ctx.R8 = @bitCast(uc.gregs[0]);
+            th.saved_ctx.R9 = @bitCast(uc.gregs[1]);
+            th.saved_ctx.R10 = @bitCast(uc.gregs[2]);
+            th.saved_ctx.R11 = @bitCast(uc.gregs[3]);
+            th.saved_ctx.R12 = @bitCast(uc.gregs[4]);
+            th.saved_ctx.R13 = @bitCast(uc.gregs[5]);
+            th.saved_ctx.R14 = @bitCast(uc.gregs[6]);
+            th.saved_ctx.R15 = @bitCast(uc.gregs[7]);
+            th.saved_ctx.Rdi = @bitCast(uc.gregs[8]);
+            th.saved_ctx.Rsi = @bitCast(uc.gregs[9]);
+            th.saved_ctx.Rbp = @bitCast(uc.gregs[10]);
+            th.saved_ctx.Rbx = @bitCast(uc.gregs[11]);
+            th.saved_ctx.Rdx = @bitCast(uc.gregs[12]);
+            th.saved_ctx.Rax = @bitCast(uc.gregs[13]);
+            th.saved_ctx.Rcx = @bitCast(uc.gregs[14]);
+            th.saved_ctx.Rsp = @bitCast(uc.gregs[15]);
+            th.saved_ctx.Rip = @bitCast(uc.gregs[16]);
+            th.saved_ctx.EFlags = @truncate(@as(u64, @bitCast(uc.gregs[17])));
+        }
         th.has_saved_ctx.store(1, .release);
     }
     th.suspend_ack.store(1, .seq_cst);
@@ -211,7 +271,7 @@ fn suspendSignalHandler(_: c_int, _: ?*anyopaque, uctx_raw: ?*anyopaque) callcon
 }
 
 fn ensureSuspendSignalInstalled() void {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    if ((builtin.os.tag != .linux and builtin.os.tag != .freebsd) or builtin.cpu.arch != .x86_64) return;
     if (g_suspend_sig_installed.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         const sa = SuspendSigAction{
             .sa_sigaction = &suspendSignalHandler,
@@ -268,7 +328,7 @@ pub fn suspendThread(h: usize) u32 {
 
     ensureSuspendSignalInstalled();
     const prev = th.suspend_count.fetchAdd(1, .acq_rel);
-    if (prev == 0 and builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+    if (prev == 0 and (builtin.os.tag == .linux or builtin.os.tag == .freebsd) and builtin.cpu.arch == .x86_64) {
         // Wait briefly if the thread has not yet stored its pthread handle.
         var spins: u32 = 0;
         while (th.pt.load(.acquire) == 0 and th.done.load(.acquire) == 0 and spins < 200) : (spins += 1) {
@@ -650,9 +710,16 @@ pub fn splitCurrentThreadGuardPage() ThreadStackBounds {
     var stack_low = if (stack_top > 0x100000) stack_top - 0x100000 else 0x1000;
     var guard_low = stack_low;
 
-    if (builtin.os.tag == .linux) {
-        var attr_buf: [64]u8 align(8) = @splat(0);
-        if (pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
+    if (builtin.os.tag == .linux or builtin.os.tag == .freebsd) {
+        var attr_buf: [128]u8 align(16) = @splat(0);
+        const attr_ok = if (builtin.os.tag == .linux)
+            host_pthread.pthread_getattr_np(pthread_self(), &attr_buf) == 0
+        else
+            (host_pthread.pthread_attr_init(&attr_buf) == 0 and host_pthread.pthread_attr_get_np(pthread_self(), &attr_buf) == 0);
+        if (attr_ok) {
+            defer if (builtin.os.tag == .freebsd) {
+                _ = host_pthread.pthread_attr_destroy(&attr_buf);
+            };
             var saddr: ?*anyopaque = null;
             var ssize: usize = 0;
             var gsize: usize = 0;
@@ -667,7 +734,7 @@ pub fn splitCurrentThreadGuardPage() ThreadStackBounds {
                     _ = g_vm_epoch.fetchAdd(1, .release);
                 }
             }
-            _ = pthread_attr_destroy(&attr_buf);
+            if (builtin.os.tag == .linux) _ = pthread_attr_destroy(&attr_buf);
         }
     }
 
@@ -719,15 +786,11 @@ fn ensureCurrentThreadObj() ?*ThreadObj {
     if (isMainThread()) {
         const main_top = g_main_stack_top.load(.acquire);
         if (main_top != 0) top = main_top;
-    } else if (builtin.os.tag == .linux) {
-        var attr_buf: [64]u8 align(8) = @splat(0);
-        if (pthread_getattr_np(pthread_self(), &attr_buf) == 0) {
-            var saddr: ?*anyopaque = null;
-            var ssize: usize = 0;
-            if (pthread_attr_getstack(&attr_buf, &saddr, &ssize) == 0 and saddr != null and ssize > 0) {
-                top = @intFromPtr(saddr.?) + ssize;
-            }
-            _ = pthread_attr_destroy(&attr_buf);
+    } else if (builtin.os.tag == .linux or builtin.os.tag == .freebsd) {
+        var saddr: ?*anyopaque = null;
+        var ssize: usize = 0;
+        if (queryCurrentThreadStack(&saddr, &ssize)) {
+            top = @intFromPtr(saddr.?) + ssize;
         }
     }
     ensureSuspendSignalInstalled();
@@ -737,7 +800,7 @@ fn ensureCurrentThreadObj() ?*ThreadObj {
         .exit_code = std.atomic.Value(u32).init(0),
         .stack_top = std.atomic.Value(usize).init(top),
         .ref_count = std.atomic.Value(u32).init(1), // owned by current thread
-        .pt = std.atomic.Value(usize).init(if (builtin.os.tag == .linux) pthread_self() else 0),
+        .pt = std.atomic.Value(usize).init(if (builtin.os.tag == .linux or builtin.os.tag == .freebsd) pthread_self() else 0),
         .start_addr = 0,
         .param = 0,
         .tid = tid,
@@ -866,6 +929,289 @@ pub fn thunkExitProcess(code: u32) callconv(win64_cc) noreturn {
     _exit(@intCast(code & 0xff));
 }
 
+pub const is_freebsd = builtin.os.tag == .freebsd;
+pub const POSIX_O_CREAT: c_int = if (is_freebsd) 0x200 else 0o100;
+pub const POSIX_O_EXCL: c_int = if (is_freebsd) 0x800 else 0o200;
+pub const POSIX_O_TRUNC: c_int = if (is_freebsd) 0x400 else 0o1000;
+pub const POSIX_O_APPEND: c_int = if (is_freebsd) 0x8 else 0o2000;
+pub const POSIX_O_NONBLOCK: c_int = if (is_freebsd) 0x4 else 0o4000;
+pub const POSIX_O_CLOEXEC: c_int = if (is_freebsd) 0x100000 else 0o2000000;
+pub const POSIX_MAP_ANON: c_int = if (is_freebsd) 0x1000 else 0x20;
+pub const POSIX_MAP_32BIT: c_int = if (is_freebsd) 0x80000 else 0x40;
+pub const POSIX_MAP_FIXED_NOREPLACE: c_int = if (is_freebsd) (0x10 | 0x4000) else 0x100000;
+pub const POSIX_CLOCK_MONOTONIC: c_int = if (is_freebsd) 4 else 1;
+pub const POSIX_CLOCK_REALTIME: c_int = 0;
+pub const POSIX_UTIME_OMIT: i64 = if (is_freebsd) -2 else 0x3ffffffe;
+pub const POSIX_FIONREAD: c_ulong = if (is_freebsd) 0x4004667F else 0x541B;
+pub const POSIX_ETIMEDOUT: c_int = if (is_freebsd) 60 else 110;
+pub const POSIX_MADV_DONTNEED: c_int = 4;
+
+const os_priv = struct {
+    const UmtxTime = extern struct {
+        sec: i64,
+        nsec: i64,
+        flags: u32,
+        clockid: c_int,
+    };
+    extern "c" fn _umtx_op(obj: usize, op: c_int, val: c_ulong, uaddr: usize, uaddr2: usize) c_int;
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, bufsiz: usize) isize;
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+    extern "c" fn sysarch(number: c_int, args: ?*anyopaque) c_int;
+    extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *anyopaque) c_int;
+};
+
+pub const PosixStatxTimestamp = extern struct { tv_sec: i64 = 0, tv_nsec: u32 = 0, __reserved: i32 = 0 };
+pub const PosixStatx = extern struct {
+    stx_mask: u32 = 0,
+    stx_blksize: u32 = 0,
+    stx_attributes: u64 = 0,
+    stx_nlink: u32 = 0,
+    stx_uid: u32 = 0,
+    stx_gid: u32 = 0,
+    stx_mode: u16 = 0,
+    __spare0: [1]u16 = .{0},
+    stx_ino: u64 = 0,
+    stx_size: u64 = 0,
+    stx_blocks: u64 = 0,
+    stx_attributes_mask: u64 = 0,
+    stx_atime: PosixStatxTimestamp = .{},
+    stx_btime: PosixStatxTimestamp = .{},
+    stx_ctime: PosixStatxTimestamp = .{},
+    stx_mtime: PosixStatxTimestamp = .{},
+    stx_rdev_major: u32 = 0,
+    stx_rdev_minor: u32 = 0,
+    stx_dev_major: u32 = 0,
+    stx_dev_minor: u32 = 0,
+    stx_mnt_id: u64 = 0,
+    stx_dio_mem_align: u32 = 0,
+    stx_dio_offset_align: u32 = 0,
+    __spare3: [12]u64 = @splat(0),
+};
+
+pub fn posixStatx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, out_ptr: *anyopaque) c_int {
+    if (builtin.os.tag == .linux) {
+        return os_priv.statx(dirfd, pathname, flags, mask, out_ptr);
+    }
+    if (builtin.os.tag == .freebsd) {
+        var st: std.c.Stat = undefined;
+        const rc: c_int = if ((flags & 0x1000) != 0 and pathname[0] == 0)
+            std.c.fstat(dirfd, &st)
+        else
+            std.c.fstatat(dirfd, pathname, &st, if ((flags & 0x100) != 0) std.c.AT.SYMLINK_NOFOLLOW else 0);
+        if (rc != 0) return -1;
+        const out: *PosixStatx = @ptrCast(@alignCast(out_ptr));
+        out.* = .{
+            .stx_mask = mask,
+            .stx_blksize = @intCast(st.blksize),
+            .stx_nlink = @intCast(st.nlink),
+            .stx_uid = st.uid,
+            .stx_gid = st.gid,
+            .stx_mode = @truncate(st.mode),
+            .stx_ino = st.ino,
+            .stx_size = @intCast(@max(st.size, 0)),
+            .stx_blocks = @intCast(@max(st.blocks, 0)),
+            .stx_atime = .{ .tv_sec = st.atim.sec, .tv_nsec = @intCast(@max(st.atim.nsec, 0)) },
+            .stx_btime = .{ .tv_sec = st.birthtim.sec, .tv_nsec = @intCast(@max(st.birthtim.nsec, 0)) },
+            .stx_ctime = .{ .tv_sec = st.ctim.sec, .tv_nsec = @intCast(@max(st.ctim.nsec, 0)) },
+            .stx_mtime = .{ .tv_sec = st.mtim.sec, .tv_nsec = @intCast(@max(st.mtim.nsec, 0)) },
+            .stx_dev_major = @truncate(@as(u64, @intCast(st.dev)) >> 32),
+            .stx_dev_minor = @truncate(@as(u64, @intCast(st.dev))),
+        };
+        return 0;
+    }
+    return -1;
+}
+
+pub fn posixErrno() c_int {
+    return std.c._errno().*;
+}
+
+/// Blocks while `addr.* == expected`, up to `timeout_ns` (or indefinitely if null).
+/// Returns POSIX_ETIMEDOUT on timeout, 0 otherwise.
+pub fn futexWaitNsRaw(addr: *const u32, expected: u32, timeout_ns: ?u64) i32 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var ts: linux.timespec = undefined;
+        const ts_ptr: ?*const linux.timespec = if (timeout_ns) |ns| blk: {
+            ts = .{
+                .sec = @intCast(ns / 1_000_000_000),
+                .nsec = @intCast(ns % 1_000_000_000),
+            };
+            break :blk &ts;
+        } else null;
+        const rc = linux.futex_4arg(
+            addr,
+            .{ .cmd = .WAIT, .private = true },
+            expected,
+            ts_ptr,
+        );
+        return if (linux.errno(rc) == .TIMEDOUT) POSIX_ETIMEDOUT else 0;
+    }
+    if (builtin.os.tag == .freebsd) {
+        const UMTX_OP_WAIT_UINT_PRIVATE: c_int = 15;
+        if (timeout_ns) |ns| {
+            var ut: os_priv.UmtxTime = .{
+                .sec = @intCast(ns / 1_000_000_000),
+                .nsec = @intCast(ns % 1_000_000_000),
+                .flags = 0,
+                .clockid = POSIX_CLOCK_MONOTONIC,
+            };
+            const rc = os_priv._umtx_op(
+                @intFromPtr(addr),
+                UMTX_OP_WAIT_UINT_PRIVATE,
+                expected,
+                @sizeOf(os_priv.UmtxTime),
+                @intFromPtr(&ut),
+            );
+            if (rc != 0 and posixErrno() == POSIX_ETIMEDOUT) return POSIX_ETIMEDOUT;
+        } else {
+            _ = os_priv._umtx_op(
+                @intFromPtr(addr),
+                UMTX_OP_WAIT_UINT_PRIVATE,
+                expected,
+                0,
+                0,
+            );
+        }
+        return 0;
+    }
+    return 0;
+}
+
+pub fn futexWaitMsRaw(addr: *const u32, expected: u32, timeout_ms: u32) i32 {
+    const ns: ?u64 = if (timeout_ms == 0xFFFFFFFF) null else @as(u64, timeout_ms) * 1_000_000;
+    return futexWaitNsRaw(addr, expected, ns);
+}
+
+pub fn futexWakeRaw(addr: *const u32, count: u32) void {
+    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.futex_3arg(
+            addr,
+            .{ .cmd = .WAKE, .private = true },
+            clamped,
+        );
+    } else if (builtin.os.tag == .freebsd) {
+        const UMTX_OP_WAKE_PRIVATE: c_int = 16;
+        _ = os_priv._umtx_op(
+            @intFromPtr(addr),
+            UMTX_OP_WAKE_PRIVATE,
+            clamped,
+            0,
+            0,
+        );
+    }
+}
+
+pub fn selfExePathZ(buf: *[4096]u8) ?[:0]const u8 {
+    if (builtin.os.tag == .freebsd) {
+        const mib = [_]c_int{ 1, 14, 12, -1 }; // CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, self
+        var len: usize = buf.len;
+        if (std.c.sysctl(&mib, mib.len, buf, &len, null, 0) != 0 or len <= 1) return null;
+        const slen = @min(len - 1, buf.len - 1);
+        buf[slen] = 0;
+        return buf[0..slen :0];
+    }
+    const n = os_priv.readlink("/proc/self/exe", buf, buf.len - 1);
+    if (n <= 0) return null;
+    const un: usize = @intCast(n);
+    buf[un] = 0;
+    return buf[0..un :0];
+}
+
+pub fn fdPathZ(fd: c_int, buf: *[4096]u8) ?[:0]const u8 {
+    if (builtin.os.tag == .freebsd) {
+        var kf: [1392]u8 = @splat(0);
+        std.mem.writeInt(i32, kf[0..4], @intCast(kf.len), .little);
+        if (os_priv.fcntl(fd, 22, &kf) != 0) return null; // F_KINFO = 22
+        const path_bytes = kf[368..];
+        const nul = std.mem.indexOfScalar(u8, path_bytes, 0) orelse path_bytes.len;
+        if (nul == 0 or nul >= buf.len) return null;
+        @memcpy(buf[0..nul], path_bytes[0..nul]);
+        buf[nul] = 0;
+        return buf[0..nul :0];
+    }
+    var proc_path: [64]u8 = @splat(0);
+    const proc_slice = std.fmt.bufPrint(proc_path[0 .. proc_path.len - 1], "/proc/self/fd/{d}", .{fd}) catch return null;
+    proc_path[proc_slice.len] = 0;
+    const n = os_priv.readlink(@ptrCast(&proc_path), buf, buf.len - 1);
+    if (n <= 0) return null;
+    const un: usize = @intCast(n);
+    buf[un] = 0;
+    return buf[0..un :0];
+}
+
+pub const ExternalVmaInfo = struct {
+    start: usize,
+    end: usize,
+    prot: u32, // R=1, W=2, X=4
+    shared: bool,
+};
+
+pub fn collectExternalVmasFreeBSD(allocator: std.mem.Allocator) ?[]ExternalVmaInfo {
+    if (builtin.os.tag != .freebsd) return null;
+    const mib = [_]c_int{ 1, 14, 32, -1 }; // CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, self
+    var len: usize = 0;
+    if (std.c.sysctl(&mib, mib.len, null, &len, null, 0) != 0 or len == 0) return null;
+    len += 4096;
+    const raw = allocator.alloc(u8, len) catch return null;
+    defer allocator.free(raw);
+    if (std.c.sysctl(&mib, mib.len, raw.ptr, &len, null, 0) != 0) return null;
+
+    var out: std.ArrayListUnmanaged(ExternalVmaInfo) = .empty;
+    var off: usize = 0;
+    while (off + 64 <= len) {
+        const struct_sz_raw = std.mem.readInt(i32, raw[off..][0..4], .little);
+        if (struct_sz_raw <= 0) break;
+        const struct_sz: usize = @intCast(struct_sz_raw);
+        if (off + struct_sz > len) break;
+        const kve_type = std.mem.readInt(i32, raw[off + 4 ..][0..4], .little);
+        const start: usize = @truncate(std.mem.readInt(u64, raw[off + 8 ..][0..8], .little));
+        const end: usize = @truncate(std.mem.readInt(u64, raw[off + 16 ..][0..8], .little));
+        const prot: u32 = std.mem.readInt(u32, raw[off + 56 ..][0..4], .little);
+        if (end > start) {
+            out.append(allocator, .{
+                .start = start,
+                .end = end,
+                .prot = prot,
+                .shared = (kve_type == 2),
+            }) catch break;
+        }
+        off += struct_sz;
+    }
+    return out.toOwnedSlice(allocator) catch null;
+}
+
+pub fn queryExternalVmaFreeBSD(page_addr: usize) ?ExternalVmaInfo {
+    const list = collectExternalVmasFreeBSD(std.heap.c_allocator) orelse return null;
+    defer std.heap.c_allocator.free(list);
+    for (list) |entry| {
+        if (page_addr >= entry.start and page_addr < entry.end) return entry;
+    }
+    return null;
+}
+
+pub fn freeBsdSetGsBase(base: usize) bool {
+    if (builtin.os.tag != .freebsd or builtin.cpu.arch != .x86_64) return false;
+    var val: usize = base;
+    return os_priv.sysarch(131, &val) == 0; // AMD64_SET_GSBASE = 131
+}
+
+pub fn queryPhysicalCpuCountPosix() u32 {
+    if (builtin.os.tag == .freebsd) {
+        const mib = [_]c_int{ 6, 3 }; // CTL_HW, HW_NCPU
+        var ncpu: c_int = 1;
+        var sz: usize = @sizeOf(c_int);
+        if (std.c.sysctl(&mib, mib.len, &ncpu, &sz, null, 0) == 0 and ncpu > 0) {
+            return @intCast(ncpu);
+        }
+    }
+    return 0;
+}
+
 fn openWinPath(win_path: []const u8, access: u32, disp: u32) usize {
     const allocator = std.heap.c_allocator;
     const posix = path_mod.win32ToPosixAlloc(allocator, win_path, null) catch return INVALID_HANDLE_VALUE;
@@ -874,13 +1220,13 @@ fn openWinPath(win_path: []const u8, access: u32, disp: u32) usize {
     const want_r = (access & (GENERIC_READ | 0x00000001)) != 0;
     const want_w = (access & (GENERIC_WRITE | 0x00000002 | 0x00000004)) != 0;
     var flags: c_int = if (want_r and want_w) O_RDWR else if (want_w) O_WRONLY else O_RDONLY;
-    flags |= O_CLOEXEC;
+    flags |= POSIX_O_CLOEXEC;
     switch (disp) {
-        CREATE_NEW => flags |= O_CREAT | O_EXCL,
-        CREATE_ALWAYS => flags |= O_CREAT | O_TRUNC,
+        CREATE_NEW => flags |= POSIX_O_CREAT | POSIX_O_EXCL,
+        CREATE_ALWAYS => flags |= POSIX_O_CREAT | POSIX_O_TRUNC,
         OPEN_EXISTING => {},
-        OPEN_ALWAYS => flags |= O_CREAT,
-        TRUNCATE_EXISTING => flags |= O_TRUNC,
+        OPEN_ALWAYS => flags |= POSIX_O_CREAT,
+        TRUNCATE_EXISTING => flags |= POSIX_O_TRUNC,
         else => {},
     }
 
@@ -1153,7 +1499,7 @@ pub inline fn profEnabled() bool {
 
 pub fn profNowNs() u64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    _ = clock_gettime(1, &ts);
+    _ = clock_gettime(POSIX_CLOCK_MONOTONIC, &ts);
     return @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1_000_000_000 + @as(u64, @intCast(@max(ts.tv_nsec, 0)));
 }
 
@@ -1322,7 +1668,7 @@ fn vodkaThreadTrampoline(raw_arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const th: *ThreadObj = @ptrCast(@alignCast(raw_arg.?));
     tls_win_tid = th.tid;
     tl_current_thread = th;
-    if (builtin.os.tag == .linux) th.pt.store(pthread_self(), .release);
+    if (builtin.os.tag == .linux or builtin.os.tag == .freebsd) th.pt.store(pthread_self(), .release);
     const bounds = splitCurrentThreadGuardPage();
     const stack_low = bounds.low;
     const stack_top = bounds.high;
@@ -1399,38 +1745,16 @@ pub fn thunkCreateThread(
 
 fn nowMonoMs() i64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    _ = clock_gettime(1, &ts);
+    _ = clock_gettime(POSIX_CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000 + @divTrunc(ts.tv_nsec, 1_000_000);
 }
 
 fn futexWaitU32(raw_ptr: *const u32, expected: u32, timeout_ms: ?u32) void {
-    if (builtin.os.tag != .linux) return;
-    const linux = std.os.linux;
-    var ts: linux.timespec = undefined;
-    const ts_ptr: ?*const linux.timespec = if (timeout_ms) |ms| blk: {
-        ts = .{
-            .sec = @intCast(ms / 1000),
-            .nsec = @intCast((ms % 1000) * 1_000_000),
-        };
-        break :blk &ts;
-    } else null;
-    _ = linux.futex_4arg(
-        raw_ptr,
-        .{ .cmd = .WAIT, .private = true },
-        expected,
-        ts_ptr,
-    );
+    _ = futexWaitMsRaw(raw_ptr, expected, timeout_ms orelse 0xFFFFFFFF);
 }
 
 fn futexWakeU32(raw_ptr: *const u32, count: u32) void {
-    if (builtin.os.tag != .linux) return;
-    const linux = std.os.linux;
-    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
-    _ = linux.futex_3arg(
-        raw_ptr,
-        .{ .cmd = .WAKE, .private = true },
-        clamped,
-    );
+    futexWakeRaw(raw_ptr, count);
 }
 
 pub fn thunkTerminateThread(h: usize, exit_code: u32) callconv(win64_cc) i32 {
@@ -2262,7 +2586,7 @@ fn testSuspendWorkerEntry(param: u64) callconv(win64_cc) usize {
 }
 
 test "SuspendThread, GetThreadContext, and ResumeThread capture real deep-stack Rsp and GC roots" {
-    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    if ((builtin.os.tag != .linux and builtin.os.tag != .freebsd) or builtin.cpu.arch != .x86_64) return;
     var st = SuspendTestCtx{};
     const th = thunkCreateThread(null, 0, @intFromPtr(&testSuspendWorkerEntry), @intFromPtr(&st), 0, null);
     try std.testing.expect(th != 0);

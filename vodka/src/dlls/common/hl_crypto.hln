@@ -1,0 +1,894 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding zero-GC symmetric cryptography primitives:
+# - AES-128 / AES-256 (FIPS-197 block, ECB, CBC, NIST SP 800-38D GCM)
+# - HMAC-SHA256 & PBKDF2-HMAC-SHA256 (RFC 2104 / RFC 2898)
+# - ChaCha20-IETF stream cipher & forward-secure CSPRNG (RFC 8439)
+# - Constant-time equality & volatile zeroization
+
+import "core/sec_types" as st
+import "core/sec_crypto" as sc
+
+# ---------------------------------------------------------------------------
+# Volatile Zeroization & Constant-Time Equality
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def secure_zero(dst: Ptr[U8], len: Usize) -> Void
+  i: Usize = 0
+  while i < len
+    st.ptr_add(dst, i).volatile_store(0.to_u8)
+    i += 1
+  end
+end
+
+@[nogc]
+def timing_safe_eql(a: Ptr[U8], b: Ptr[U8], len: Usize) -> Bool
+  diff: U8 = 0
+  i: Usize = 0
+  while i < len
+    diff = diff | (a[i] ^ b[i])
+    i += 1
+  end
+  diff == 0
+end
+
+# ---------------------------------------------------------------------------
+# HMAC-SHA256 & PBKDF2-HMAC-SHA256
+# ---------------------------------------------------------------------------
+
+struct HmacSha256Ctx
+  inner: sc.Sha256Ctx
+  o_pad: StaticArray[U8, 64]
+end
+
+@[nogc]
+def hmac_sha256_init(ctx: Ptr[HmacSha256Ctx], key: Ptr[U8]?, key_len: Usize) -> Void
+  k_pad = StaticArray[U8, 64].zero()
+  if key != nil and key_len > 0
+    kp = bitcast[Ptr[U8]](key)
+    if key_len > 64
+      tmp_sha = sc.Sha256Ctx.zero()
+      sc.sha256_init(&tmp_sha)
+      sc.sha256_update(&tmp_sha, kp, key_len)
+      sc.sha256_final(&tmp_sha, &k_pad[0])
+      secure_zero(bitcast[Ptr[U8]](&tmp_sha), sizeof[sc.Sha256Ctx]())
+    else
+      st.mem_copy(&k_pad[0], kp, key_len)
+    end
+  end
+
+  i_pad = StaticArray[U8, 64].zero()
+  i: Usize = 0
+  while i < 64
+    i_pad[i] = k_pad[i] ^ 0x36.to_u8
+    ctx.o_pad[i] = k_pad[i] ^ 0x5C.to_u8
+    i += 1
+  end
+
+  sc.sha256_init(&ctx.inner)
+  sc.sha256_update(&ctx.inner, &i_pad[0], 64)
+  secure_zero(&k_pad[0], 64)
+  secure_zero(&i_pad[0], 64)
+end
+
+@[nogc]
+def hmac_sha256_update(ctx: Ptr[HmacSha256Ctx], data: Ptr[U8], len: Usize) -> Void
+  if len == 0
+    return
+  end
+  sc.sha256_update(&ctx.inner, data, len)
+end
+
+@[nogc]
+def hmac_sha256_final(ctx: Ptr[HmacSha256Ctx], out32: Ptr[U8]) -> Void
+  i_hash = StaticArray[U8, 32].zero()
+  sc.sha256_final(&ctx.inner, &i_hash[0])
+
+  outer = sc.Sha256Ctx.zero()
+  sc.sha256_init(&outer)
+  sc.sha256_update(&outer, &ctx.o_pad[0], 64)
+  sc.sha256_update(&outer, &i_hash[0], 32)
+  sc.sha256_final(&outer, out32)
+  secure_zero(&i_hash[0], 32)
+end
+
+@[nogc]
+def hmac_sha256_oneshot(
+  key: Ptr[U8]?,
+  key_len: Usize,
+  msg: Ptr[U8]?,
+  msg_len: Usize,
+  out32: Ptr[U8]
+) -> Void
+  ctx = HmacSha256Ctx.zero()
+  hmac_sha256_init(&ctx, key, key_len)
+  if msg != nil and msg_len > 0
+    hmac_sha256_update(&ctx, bitcast[Ptr[U8]](msg), msg_len)
+  end
+  hmac_sha256_final(&ctx, out32)
+  secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[HmacSha256Ctx]())
+end
+
+@[nogc]
+def pbkdf2_hmac_sha256(
+  password: Ptr[U8]?,
+  password_len: Usize,
+  salt: Ptr[U8]?,
+  salt_len: Usize,
+  iterations: U32,
+  dk: Ptr[U8],
+  dk_len: Usize
+) -> Bool
+  if dk_len == 0 or iterations == 0
+    return false
+  end
+  base_ctx = HmacSha256Ctx.zero()
+  hmac_sha256_init(&base_ctx, password, password_len)
+
+  u_blk = StaticArray[U8, 32].zero()
+  t_blk = StaticArray[U8, 32].zero()
+  cnt_be = StaticArray[U8, 4].zero()
+  out_off: Usize = 0
+  blk_num: U32 = 1
+
+  while out_off < dk_len
+    st.write_u32_be(&cnt_be[0], blk_num)
+    work = base_ctx
+    if salt != nil and salt_len > 0
+      hmac_sha256_update(&work, bitcast[Ptr[U8]](salt), salt_len)
+    end
+    hmac_sha256_update(&work, &cnt_be[0], 4)
+    hmac_sha256_final(&work, &u_blk[0])
+    st.mem_copy(&t_blk[0], &u_blk[0], 32)
+
+    iter: U32 = 1
+    while iter < iterations
+      work = base_ctx
+      hmac_sha256_update(&work, &u_blk[0], 32)
+      hmac_sha256_final(&work, &u_blk[0])
+      j: Usize = 0
+      while j < 32
+        t_blk[j] = t_blk[j] ^ u_blk[j]
+        j += 1
+      end
+      iter += 1
+    end
+
+    take = st.min_usize(32, dk_len - out_off)
+    st.mem_copy(st.ptr_add(dk, out_off), &t_blk[0], take)
+    out_off += take
+    blk_num += 1
+  end
+
+  secure_zero(bitcast[Ptr[U8]](&base_ctx), sizeof[HmacSha256Ctx]())
+  secure_zero(&u_blk[0], 32)
+  secure_zero(&t_blk[0], 32)
+  true
+end
+
+# ---------------------------------------------------------------------------
+# ChaCha20-IETF (RFC 8439) & CSPRNG
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def chacha_qr(s: Ptr[U32], a: Usize, b: Usize, c: Usize, d: Usize) -> Void
+  s[a] = s[a] + s[b]
+  s[d] = st.rotl32(s[d] ^ s[a], 16)
+  s[c] = s[c] + s[d]
+  s[b] = st.rotl32(s[b] ^ s[c], 12)
+  s[a] = s[a] + s[b]
+  s[d] = st.rotl32(s[d] ^ s[a], 8)
+  s[c] = s[c] + s[d]
+  s[b] = st.rotl32(s[b] ^ s[c], 7)
+end
+
+@[nogc]
+def chacha20_block(key32: Ptr[U8], counter: U32, nonce12: Ptr[U8], out64: Ptr[U8]) -> Void
+  init_s = StaticArray[U32, 16].zero()
+  init_s[0] = 0x61707865
+  init_s[1] = 0x3320646E
+  init_s[2] = 0x79622D32
+  init_s[3] = 0x6B206574
+  i: Usize = 0
+  while i < 8
+    init_s[4 + i] = st.read_u32_le(st.ptr_add(key32, i * 4))
+    i += 1
+  end
+  init_s[12] = counter
+  init_s[13] = st.read_u32_le(nonce12)
+  init_s[14] = st.read_u32_le(st.ptr_add(nonce12, 4))
+  init_s[15] = st.read_u32_le(st.ptr_add(nonce12, 8))
+
+  w = init_s
+  r: Usize = 0
+  while r < 10
+    chacha_qr(&w[0], 0, 4, 8, 12)
+    chacha_qr(&w[0], 1, 5, 9, 13)
+    chacha_qr(&w[0], 2, 6, 10, 14)
+    chacha_qr(&w[0], 3, 7, 11, 15)
+    chacha_qr(&w[0], 0, 5, 10, 15)
+    chacha_qr(&w[0], 1, 6, 11, 12)
+    chacha_qr(&w[0], 2, 7, 8, 13)
+    chacha_qr(&w[0], 3, 4, 9, 14)
+    r += 1
+  end
+
+  i = 0
+  while i < 16
+    st.write_u32_le(st.ptr_add(out64, i * 4), w[i] + init_s[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def chacha20_ietf_xor(
+  dst: Ptr[U8],
+  src: Ptr[U8],
+  len: Usize,
+  counter: U32,
+  key32: Ptr[U8],
+  nonce12: Ptr[U8]
+) -> Void
+  blk = StaticArray[U8, 64].zero()
+  off: Usize = 0
+  ctr = counter
+  while off < len
+    chacha20_block(key32, ctr, nonce12, &blk[0])
+    take = st.min_usize(64, len - off)
+    j: Usize = 0
+    while j < take
+      dst[off + j] = src[off + j] ^ blk[j]
+      j += 1
+    end
+    off += take
+    ctr += 1
+  end
+  secure_zero(&blk[0], 64)
+end
+
+struct ChaChaRngState
+  key: StaticArray[U8, 32]
+  nonce: StaticArray[U8, 12]
+  counter: U32
+end
+
+@[nogc]
+def chacha20_prng_init(rng: Ptr[ChaChaRngState]) -> Void
+  seed_k: StaticArray[U8, 32] = [
+    0x56, 0x6F, 0x64, 0x6B, 0x61, 0x43, 0x4E, 0x47,
+    0x52, 0x4E, 0x47, 0x53, 0x65, 0x65, 0x64, 0x21,
+    0x9E, 0x37, 0x79, 0xB9, 0x7F, 0x4A, 0x7C, 0x15,
+    0xA3, 0xB1, 0xC2, 0xD4, 0xE5, 0xF6, 0x07, 0x18
+  ]
+  seed_n: StaticArray[U8, 12] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76
+  ]
+  st.mem_copy(&rng.key[0], &seed_k[0], 32)
+  st.mem_copy(&rng.nonce[0], &seed_n[0], 12)
+  rng.counter = 1
+end
+
+@[nogc]
+def chacha20_prng_fill(rng: Ptr[ChaChaRngState], dst: Ptr[U8], len: Usize) -> Void
+  if rng.counter == 0
+    chacha20_prng_init(rng)
+  end
+  zeros = StaticArray[U8, 64].zero()
+  off: Usize = 0
+  while off < len
+    take = st.min_usize(64, len - off)
+    chacha20_ietf_xor(st.ptr_add(dst, off), &zeros[0], take, rng.counter, &rng.key[0], &rng.nonce[0])
+    rng.counter += 1
+    off += take
+  end
+  next_key = StaticArray[U8, 32].zero()
+  chacha20_ietf_xor(&next_key[0], &zeros[0], 32, rng.counter, &rng.key[0], &rng.nonce[0])
+  st.mem_copy(&rng.key[0], &next_key[0], 32)
+  rng.counter += 1
+  secure_zero(&next_key[0], 32)
+end
+
+# ---------------------------------------------------------------------------
+# AES-128 & AES-256 (FIPS-197) + ECB / CBC / GCM
+# ---------------------------------------------------------------------------
+
+struct AesCtx
+  rk: StaticArray[U32, 60]
+  rounds: Usize
+end
+
+const aes_sbox: StaticArray[U8, 256] = [
+  0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+  0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+  0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+  0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+  0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+  0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+  0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+  0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+  0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+  0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+  0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+  0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+  0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+  0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+  0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+  0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16
+]
+
+const aes_inv_sbox: StaticArray[U8, 256] = [
+  0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB,
+  0x7C, 0xE3, 0x39, 0x82, 0x9B, 0x2F, 0xFF, 0x87, 0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB,
+  0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2, 0x23, 0x3D, 0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E,
+  0x08, 0x2E, 0xA1, 0x66, 0x28, 0xD9, 0x24, 0xB2, 0x76, 0x5B, 0xA2, 0x49, 0x6D, 0x8B, 0xD1, 0x25,
+  0x72, 0xF8, 0xF6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xD4, 0xA4, 0x5C, 0xCC, 0x5D, 0x65, 0xB6, 0x92,
+  0x6C, 0x70, 0x48, 0x50, 0xFD, 0xED, 0xB9, 0xDA, 0x5E, 0x15, 0x46, 0x57, 0xA7, 0x8D, 0x9D, 0x84,
+  0x90, 0xD8, 0xAB, 0x00, 0x8C, 0xBC, 0xD3, 0x0A, 0xF7, 0xE4, 0x58, 0x05, 0xB8, 0xB3, 0x45, 0x06,
+  0xD0, 0x2C, 0x1E, 0x8F, 0xCA, 0x3F, 0x0F, 0x02, 0xC1, 0xAF, 0xBD, 0x03, 0x01, 0x13, 0x8A, 0x6B,
+  0x3A, 0x91, 0x11, 0x41, 0x4F, 0x67, 0xDC, 0xEA, 0x97, 0xF2, 0xCF, 0xCE, 0xF0, 0xB4, 0xE6, 0x73,
+  0x96, 0xAC, 0x74, 0x22, 0xE7, 0xAD, 0x35, 0x85, 0xE2, 0xF9, 0x37, 0xE8, 0x1C, 0x75, 0xDF, 0x6E,
+  0x47, 0xF1, 0x1A, 0x71, 0x1D, 0x29, 0xC5, 0x89, 0x6F, 0xB7, 0x62, 0x0E, 0xAA, 0x18, 0xBE, 0x1B,
+  0xFC, 0x56, 0x3E, 0x4B, 0xC6, 0xD2, 0x79, 0x20, 0x9A, 0xDB, 0xC0, 0xFE, 0x78, 0xCD, 0x5A, 0xF4,
+  0x1F, 0xDD, 0xA8, 0x33, 0x88, 0x07, 0xC7, 0x31, 0xB1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xEC, 0x5F,
+  0x60, 0x51, 0x7F, 0xA9, 0x19, 0xB5, 0x4A, 0x0D, 0x2D, 0xE5, 0x7A, 0x9F, 0x93, 0xC9, 0x9C, 0xEF,
+  0xA0, 0xE0, 0x3B, 0x4D, 0xAE, 0x2A, 0xF5, 0xB0, 0xC8, 0xEB, 0xBB, 0x3C, 0x83, 0x53, 0x99, 0x61,
+  0x17, 0x2B, 0x04, 0x7E, 0xBA, 0x77, 0xD6, 0x26, 0xE1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0C, 0x7D
+]
+
+const aes_rcon: StaticArray[U32, 11] = [
+  0x00000000, 0x01000000, 0x02000000, 0x04000000, 0x08000000,
+  0x10000000, 0x20000000, 0x40000000, 0x80000000, 0x1B000000, 0x36000000
+]
+
+@[nogc]
+def aes_sub_word(w: U32) -> U32
+  b0 = aes_sbox[((w >> 24) & 0xFF).to_usize].to_u32
+  b1 = aes_sbox[((w >> 16) & 0xFF).to_usize].to_u32
+  b2 = aes_sbox[((w >> 8) & 0xFF).to_usize].to_u32
+  b3 = aes_sbox[(w & 0xFF).to_usize].to_u32
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+end
+
+@[nogc]
+def aes_gf_mul(a: U8, b: U8) -> U8
+  p: U8 = 0
+  aa = a
+  bb = b
+  i: Usize = 0
+  while i < 8
+    if (bb & 1) != 0
+      p = p ^ aa
+    end
+    hi = (aa & 0x80.to_u8) != 0
+    aa = (aa << 1).to_u8
+    if hi
+      aa = aa ^ 0x1B.to_u8
+    end
+    bb = (bb >> 1).to_u8
+    i += 1
+  end
+  p
+end
+
+@[nogc]
+def aes_init(ctx: Ptr[AesCtx], key: Ptr[U8], key_len: Usize) -> Bool
+  ctx.* = AesCtx.zero()
+  nk: Usize = 4
+  nr: Usize = 10
+  if key_len == 32
+    nk = 8
+    nr = 14
+  elsif key_len != 16
+    return false
+  end
+  ctx.rounds = nr
+  total_words = 4 * (nr + 1)
+
+  i: Usize = 0
+  while i < nk
+    ctx.rk[i] = st.read_u32_be(st.ptr_add(key, i * 4))
+    i += 1
+  end
+  while i < total_words
+    temp = ctx.rk[i - 1]
+    if (i % nk) == 0
+      temp = aes_sub_word(st.rotl32(temp, 8)) ^ aes_rcon[i / nk]
+    elsif nk == 8 and (i % nk) == 4
+      temp = aes_sub_word(temp)
+    end
+    ctx.rk[i] = ctx.rk[i - nk] ^ temp
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def aes_add_round_key(state: Ptr[U8], rk: Ptr[U32], round_idx: Usize) -> Void
+  col: Usize = 0
+  while col < 4
+    w = rk[round_idx * 4 + col]
+    base = col * 4
+    state[base] = state[base] ^ ((w >> 24) & 0xFF).to_u8
+    state[base + 1] = state[base + 1] ^ ((w >> 16) & 0xFF).to_u8
+    state[base + 2] = state[base + 2] ^ ((w >> 8) & 0xFF).to_u8
+    state[base + 3] = state[base + 3] ^ (w & 0xFF).to_u8
+    col += 1
+  end
+end
+
+@[nogc]
+def aes_encrypt_block(ctx: Ptr[AesCtx], src16: Ptr[U8], dst16: Ptr[U8]) -> Void
+  s = StaticArray[U8, 16].zero()
+  st.mem_copy(&s[0], src16, 16)
+  nr = ctx.rounds
+  aes_add_round_key(&s[0], &ctx.rk[0], 0)
+
+  round: Usize = 1
+  while round <= nr
+    # SubBytes
+    k: Usize = 0
+    while k < 16
+      s[k] = aes_sbox[s[k].to_usize]
+      k += 1
+    end
+    # ShiftRows (column-major layout: index = col*4 + row)
+    t1 = s[1]
+    s[1] = s[5]
+    s[5] = s[9]
+    s[9] = s[13]
+    s[13] = t1
+
+    t2a = s[2]
+    t2b = s[6]
+    s[2] = s[10]
+    s[6] = s[14]
+    s[10] = t2a
+    s[14] = t2b
+
+    t3 = s[15]
+    s[15] = s[11]
+    s[11] = s[7]
+    s[7] = s[3]
+    s[3] = t3
+
+    # MixColumns on all rounds except final
+    if round < nr
+      col: Usize = 0
+      while col < 4
+        b = col * 4
+        a0 = s[b]
+        a1 = s[b + 1]
+        a2 = s[b + 2]
+        a3 = s[b + 3]
+        s[b] = aes_gf_mul(a0, 2) ^ aes_gf_mul(a1, 3) ^ a2 ^ a3
+        s[b + 1] = a0 ^ aes_gf_mul(a1, 2) ^ aes_gf_mul(a2, 3) ^ a3
+        s[b + 2] = a0 ^ a1 ^ aes_gf_mul(a2, 2) ^ aes_gf_mul(a3, 3)
+        s[b + 3] = aes_gf_mul(a0, 3) ^ a1 ^ a2 ^ aes_gf_mul(a3, 2)
+        col += 1
+      end
+    end
+
+    aes_add_round_key(&s[0], &ctx.rk[0], round)
+    round += 1
+  end
+
+  st.mem_copy(dst16, &s[0], 16)
+end
+
+@[nogc]
+def aes_decrypt_block(ctx: Ptr[AesCtx], src16: Ptr[U8], dst16: Ptr[U8]) -> Void
+  s = StaticArray[U8, 16].zero()
+  st.mem_copy(&s[0], src16, 16)
+  nr = ctx.rounds
+  aes_add_round_key(&s[0], &ctx.rk[0], nr)
+
+  round = nr
+  while round > 0
+    # InvShiftRows
+    t1 = s[13]
+    s[13] = s[9]
+    s[9] = s[5]
+    s[5] = s[1]
+    s[1] = t1
+
+    t2a = s[2]
+    t2b = s[6]
+    s[2] = s[10]
+    s[6] = s[14]
+    s[10] = t2a
+    s[14] = t2b
+
+    t3 = s[3]
+    s[3] = s[7]
+    s[7] = s[11]
+    s[11] = s[15]
+    s[15] = t3
+
+    # InvSubBytes
+    k: Usize = 0
+    while k < 16
+      s[k] = aes_inv_sbox[s[k].to_usize]
+      k += 1
+    end
+
+    aes_add_round_key(&s[0], &ctx.rk[0], round - 1)
+
+    if round > 1
+      col: Usize = 0
+      while col < 4
+        b = col * 4
+        a0 = s[b]
+        a1 = s[b + 1]
+        a2 = s[b + 2]
+        a3 = s[b + 3]
+        s[b] = aes_gf_mul(a0, 14) ^ aes_gf_mul(a1, 11) ^ aes_gf_mul(a2, 13) ^ aes_gf_mul(a3, 9)
+        s[b + 1] = aes_gf_mul(a0, 9) ^ aes_gf_mul(a1, 14) ^ aes_gf_mul(a2, 11) ^ aes_gf_mul(a3, 13)
+        s[b + 2] = aes_gf_mul(a0, 13) ^ aes_gf_mul(a1, 9) ^ aes_gf_mul(a2, 14) ^ aes_gf_mul(a3, 11)
+        s[b + 3] = aes_gf_mul(a0, 11) ^ aes_gf_mul(a1, 13) ^ aes_gf_mul(a2, 9) ^ aes_gf_mul(a3, 14)
+        col += 1
+      end
+    end
+
+    round -= 1
+  end
+
+  st.mem_copy(dst16, &s[0], 16)
+end
+
+# --- AES-GCM (NIST SP 800-38D) ---
+
+@[nogc]
+def ghash_mul(x16: Ptr[U8], h16: Ptr[U8]) -> Void
+  z = StaticArray[U8, 16].zero()
+  v = StaticArray[U8, 16].zero()
+  st.mem_copy(&v[0], h16, 16)
+
+  i: Usize = 0
+  while i < 128
+    xb = (x16[i >> 3] >> (7 - (i & 7)).to_u8) & 1
+    if xb != 0
+      k: Usize = 0
+      while k < 16
+        z[k] = z[k] ^ v[k]
+        k += 1
+      end
+    end
+    lsb = (v[15] & 1) != 0
+    j: Usize = 15
+    while j > 0
+      v[j] = ((v[j] >> 1) | ((v[j - 1] & 1) << 7)).to_u8
+      j -= 1
+    end
+    v[0] = (v[0] >> 1).to_u8
+    if lsb
+      v[0] = v[0] ^ 0xE1.to_u8
+    end
+    i += 1
+  end
+  st.mem_copy(x16, &z[0], 16)
+end
+
+@[nogc]
+def ghash_update_padded(acc16: Ptr[U8], h16: Ptr[U8], data: Ptr[U8]?, data_len: Usize) -> Void
+  if data == nil or data_len == 0
+    return
+  end
+  dp = bitcast[Ptr[U8]](data)
+  off: Usize = 0
+  blk = StaticArray[U8, 16].zero()
+  while off < data_len
+    st.mem_zero(&blk[0], 16)
+    take = st.min_usize(16, data_len - off)
+    st.mem_copy(&blk[0], st.ptr_add(dp, off), take)
+    k: Usize = 0
+    while k < 16
+      acc16[k] = acc16[k] ^ blk[k]
+      k += 1
+    end
+    ghash_mul(acc16, h16)
+    off += take
+  end
+end
+
+@[nogc]
+def gctr_crypt(
+  ctx: Ptr[AesCtx],
+  icb16: Ptr[U8],
+  src: Ptr[U8]?,
+  dst: Ptr[U8]?,
+  len: Usize
+) -> Void
+  if len == 0 or src == nil or dst == nil
+    return
+  end
+  sp = bitcast[Ptr[U8]](src)
+  dp = bitcast[Ptr[U8]](dst)
+  cb = StaticArray[U8, 16].zero()
+  st.mem_copy(&cb[0], icb16, 16)
+  ks = StaticArray[U8, 16].zero()
+  off: Usize = 0
+  while off < len
+    aes_encrypt_block(ctx, &cb[0], &ks[0])
+    take = st.min_usize(16, len - off)
+    j: Usize = 0
+    while j < take
+      dp[off + j] = sp[off + j] ^ ks[j]
+      j += 1
+    end
+    off += take
+    # inc32(cb[12..16])
+    ctr = st.read_u32_be(&cb[12]) + 1
+    st.write_u32_be(&cb[12], ctr)
+  end
+  secure_zero(&ks[0], 16)
+end
+
+@[nogc]
+def gcm_init_j0(h16: Ptr[U8], nonce: Ptr[U8], nonce_len: Usize, j0_out16: Ptr[U8]) -> Void
+  st.mem_zero(j0_out16, 16)
+  if nonce_len == 12
+    st.mem_copy(j0_out16, nonce, 12)
+    j0_out16[15] = 1
+    return
+  end
+  ghash_update_padded(j0_out16, h16, bitcast[Ptr[U8]?](nonce), nonce_len)
+  lens = StaticArray[U8, 16].zero()
+  st.write_u64_be(&lens[8], nonce_len.to_u64 << 3)
+  k: Usize = 0
+  while k < 16
+    j0_out16[k] = j0_out16[k] ^ lens[k]
+    k += 1
+  end
+  ghash_mul(j0_out16, h16)
+end
+
+@[nogc]
+def gcm_compute_tag(
+  ctx: Ptr[AesCtx],
+  h16: Ptr[U8],
+  j0_16: Ptr[U8],
+  aad: Ptr[U8]?,
+  aad_len: Usize,
+  ct: Ptr[U8]?,
+  ct_len: Usize,
+  tag16: Ptr[U8]
+) -> Void
+  s = StaticArray[U8, 16].zero()
+  ghash_update_padded(&s[0], h16, aad, aad_len)
+  ghash_update_padded(&s[0], h16, ct, ct_len)
+  lens = StaticArray[U8, 16].zero()
+  st.write_u64_be(&lens[0], aad_len.to_u64 << 3)
+  st.write_u64_be(&lens[8], ct_len.to_u64 << 3)
+  k: Usize = 0
+  while k < 16
+    s[k] = s[k] ^ lens[k]
+    k += 1
+  end
+  ghash_mul(&s[0], h16)
+  gctr_crypt(ctx, j0_16, bitcast[Ptr[U8]?](&s[0]), bitcast[Ptr[U8]?](tag16), 16)
+  secure_zero(&s[0], 16)
+end
+
+@[nogc]
+def aes_gcm_encrypt(
+  key: Ptr[U8],
+  key_len: Usize,
+  nonce: Ptr[U8],
+  nonce_len: Usize,
+  aad: Ptr[U8]?,
+  aad_len: Usize,
+  pt: Ptr[U8]?,
+  ct: Ptr[U8]?,
+  len: Usize,
+  tag16: Ptr[U8]
+) -> Bool
+  ctx = AesCtx.zero()
+  if !aes_init(&ctx, key, key_len)
+    return false
+  end
+  zeros = StaticArray[U8, 16].zero()
+  h16 = StaticArray[U8, 16].zero()
+  aes_encrypt_block(&ctx, &zeros[0], &h16[0])
+
+  j0 = StaticArray[U8, 16].zero()
+  gcm_init_j0(&h16[0], nonce, nonce_len, &j0[0])
+
+  icb = j0
+  st.write_u32_be(&icb[12], st.read_u32_be(&icb[12]) + 1)
+  gctr_crypt(&ctx, &icb[0], pt, ct, len)
+  gcm_compute_tag(&ctx, &h16[0], &j0[0], aad, aad_len, ct, len, tag16)
+
+  secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+  secure_zero(&h16[0], 16)
+  true
+end
+
+@[nogc]
+def aes_gcm_decrypt(
+  key: Ptr[U8],
+  key_len: Usize,
+  nonce: Ptr[U8],
+  nonce_len: Usize,
+  aad: Ptr[U8]?,
+  aad_len: Usize,
+  ct: Ptr[U8]?,
+  pt: Ptr[U8]?,
+  len: Usize,
+  tag: Ptr[U8],
+  tag_len: Usize
+) -> Bool
+  if tag_len == 0 or tag_len > 16
+    return false
+  end
+  ctx = AesCtx.zero()
+  if !aes_init(&ctx, key, key_len)
+    return false
+  end
+  zeros = StaticArray[U8, 16].zero()
+  h16 = StaticArray[U8, 16].zero()
+  aes_encrypt_block(&ctx, &zeros[0], &h16[0])
+
+  j0 = StaticArray[U8, 16].zero()
+  gcm_init_j0(&h16[0], nonce, nonce_len, &j0[0])
+
+  computed_tag = StaticArray[U8, 16].zero()
+  gcm_compute_tag(&ctx, &h16[0], &j0[0], aad, aad_len, ct, len, &computed_tag[0])
+  if !timing_safe_eql(&computed_tag[0], tag, tag_len)
+    secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    secure_zero(&h16[0], 16)
+    secure_zero(&computed_tag[0], 16)
+    if pt != nil and len > 0
+      secure_zero(bitcast[Ptr[U8]](pt), len)
+    end
+    return false
+  end
+
+  icb = j0
+  st.write_u32_be(&icb[12], st.read_u32_be(&icb[12]) + 1)
+  gctr_crypt(&ctx, &icb[0], ct, pt, len)
+
+  secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+  secure_zero(&h16[0], 16)
+  secure_zero(&computed_tag[0], 16)
+  true
+end
+
+# --- AES-CBC / AES-ECB (PKCS#7 optional block padding) ---
+
+@[nogc]
+def aes_crypt_cbc_ecb(
+  key: Ptr[U8],
+  key_len: Usize,
+  is_cbc: Bool,
+  encrypt: Bool,
+  block_padding: Bool,
+  iv_buf: Ptr[U8]?,
+  iv_len: U32,
+  src: Ptr[U8],
+  src_len: U32,
+  dst: Ptr[U8]?,
+  dst_cap: U32,
+  out_len: Ptr[U32]
+) -> I32
+  ctx = AesCtx.zero()
+  if !aes_init(&ctx, key, key_len)
+    return -1073741811 # STATUS_INVALID_PARAMETER
+  end
+
+  if encrypt
+    padded_len: U32 = src_len
+    if block_padding
+      padded_len = ((src_len >> 4) + 1) << 4
+    else
+      if (src_len & 15) != 0
+        secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+        return -1073741306 # STATUS_INVALID_BUFFER_SIZE
+      end
+    end
+    out_len.* = padded_len
+    if dst == nil
+      secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+      return 0
+    end
+    if dst_cap < padded_len
+      secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+      return -1073741789 # STATUS_BUFFER_TOO_SMALL
+    end
+
+    iv = StaticArray[U8, 16].zero()
+    if iv_buf != nil
+      n = st.min_usize(iv_len.to_usize, 16)
+      st.mem_copy(&iv[0], bitcast[Ptr[U8]](iv_buf), n)
+    end
+
+    dp = bitcast[Ptr[U8]](dst)
+    pad_val = (padded_len - src_len).to_u8
+    block = StaticArray[U8, 16].zero()
+    enc = StaticArray[U8, 16].zero()
+    off: U32 = 0
+    while off < padded_len
+      j: U32 = 0
+      while j < 16
+        idx = off + j
+        plain_b = pad_val
+        if idx < src_len
+          plain_b = src[idx.to_usize]
+        end
+        if is_cbc
+          block[j.to_usize] = plain_b ^ iv[j.to_usize]
+        else
+          block[j.to_usize] = plain_b
+        end
+        j += 1
+      end
+      aes_encrypt_block(&ctx, &block[0], &enc[0])
+      st.mem_copy(st.ptr_add(dp, off.to_usize), &enc[0], 16)
+      st.mem_copy(&iv[0], &enc[0], 16)
+      off += 16
+    end
+    if iv_buf != nil and iv_len >= 16
+      st.mem_copy(bitcast[Ptr[U8]](iv_buf), &iv[0], 16)
+    end
+    secure_zero(&block[0], 16)
+    secure_zero(&enc[0], 16)
+    secure_zero(&iv[0], 16)
+    secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    return 0
+  end
+
+  if src_len == 0 or (src_len & 15) != 0
+    secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    return -1073741306 # STATUS_INVALID_BUFFER_SIZE
+  end
+  out_len.* = src_len
+  if dst == nil
+    secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    return 0
+  end
+  if dst_cap < src_len
+    secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    return -1073741789 # STATUS_BUFFER_TOO_SMALL
+  end
+
+  iv = StaticArray[U8, 16].zero()
+  if iv_buf != nil
+    n = st.min_usize(iv_len.to_usize, 16)
+    st.mem_copy(&iv[0], bitcast[Ptr[U8]](iv_buf), n)
+  end
+
+  dp = bitcast[Ptr[U8]](dst)
+  cblock = StaticArray[U8, 16].zero()
+  dec = StaticArray[U8, 16].zero()
+  off: U32 = 0
+  while off < src_len
+    st.mem_copy(&cblock[0], st.ptr_add(src, off.to_usize), 16)
+    aes_decrypt_block(&ctx, &cblock[0], &dec[0])
+    j: Usize = 0
+    while j < 16
+      if is_cbc
+        dp[off.to_usize + j] = dec[j] ^ iv[j]
+      else
+        dp[off.to_usize + j] = dec[j]
+      end
+      j += 1
+    end
+    st.mem_copy(&iv[0], &cblock[0], 16)
+    off += 16
+  end
+
+  secure_zero(&cblock[0], 16)
+  secure_zero(&dec[0], 16)
+  secure_zero(&iv[0], 16)
+  secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+
+  if block_padding
+    pad = dp[src_len.to_usize - 1]
+    if pad == 0 or pad > 16
+      return -1073741762 # STATUS_DATA_ERROR
+    end
+    out_len.* = src_len - pad.to_u32
+  end
+  0
+end

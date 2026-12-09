@@ -993,11 +993,12 @@ pub fn thunkDifftime64(t1: i64, t0: i64) callconv(win64_cc) f64 {
 }
 
 fn translateOpenFlags(win_oflag: i32) c_int {
+    const is_bsd = builtin.os.tag == .freebsd;
     var posix_f: c_int = win_oflag & 3; // O_RDONLY=0, O_WRONLY=1, O_RDWR=2
-    if ((win_oflag & 0x0100) != 0) posix_f |= 0o100; // _O_CREAT -> O_CREAT
-    if ((win_oflag & 0x0200) != 0) posix_f |= 0o1000; // _O_TRUNC -> O_TRUNC
-    if ((win_oflag & 0x0400) != 0) posix_f |= 0o200; // _O_EXCL -> O_EXCL
-    if ((win_oflag & 0x0008) != 0) posix_f |= 0o2000; // _O_APPEND -> O_APPEND
+    if ((win_oflag & 0x0100) != 0) posix_f |= if (is_bsd) 0x200 else 0o100; // _O_CREAT -> O_CREAT
+    if ((win_oflag & 0x0200) != 0) posix_f |= if (is_bsd) 0x400 else 0o1000; // _O_TRUNC -> O_TRUNC
+    if ((win_oflag & 0x0400) != 0) posix_f |= if (is_bsd) 0x800 else 0o200; // _O_EXCL -> O_EXCL
+    if ((win_oflag & 0x0008) != 0) posix_f |= if (is_bsd) 0x8 else 0o2000; // _O_APPEND -> O_APPEND
     return posix_f;
 }
 

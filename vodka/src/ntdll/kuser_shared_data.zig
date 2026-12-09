@@ -23,12 +23,12 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
-const MAP_ANONYMOUS: c_int = 0x20;
-const MAP_FIXED_NOREPLACE: c_int = 0x100000;
+const MAP_ANONYMOUS: c_int = os_thunks.POSIX_MAP_ANON;
+const MAP_FIXED_NOREPLACE: c_int = os_thunks.POSIX_MAP_FIXED_NOREPLACE;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 
 const CLOCK_REALTIME: c_int = 0;
-const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_MONOTONIC: c_int = os_thunks.POSIX_CLOCK_MONOTONIC;
 const WIN_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 const BOOT_BASE_100NS: u64 = 600_000_000; // 60s baseline uptime
 
@@ -42,6 +42,7 @@ extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 extern "c" fn ftruncate(fd: c_int, length: i64) c_int;
 extern "c" fn close(fd: c_int) c_int;
 extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+extern "c" fn memfd_create(name: [*:0]const u8, flags: c_uint) c_int;
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
 extern "c" fn pthread_create(
     thread: *usize,
@@ -57,17 +58,10 @@ var g_writable_view: ?[*]u8 = null;
 var g_ticker_started: bool = false;
 
 fn createMemfd() c_int {
-    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
-        const SYS_memfd_create: usize = 319;
-        const MFD_CLOEXEC: usize = 1;
-        const name = "vodka_kusd\x00";
-        const rc = asm volatile ("syscall"
-            : [ret] "={rax}" (-> isize),
-            : [nr] "{rax}" (SYS_memfd_create),
-              [nm] "{rdi}" (@intFromPtr(name.ptr)),
-              [fl] "{rsi}" (MFD_CLOEXEC),
-            : .{ .rcx = true, .r11 = true, .memory = true });
-        if (rc >= 0) return @intCast(rc);
+    if (builtin.os.tag == .linux or builtin.os.tag == .freebsd) {
+        const MFD_CLOEXEC: c_uint = 1;
+        const rc = memfd_create("vodka_kusd", MFD_CLOEXEC);
+        if (rc >= 0) return rc;
     }
     return -1;
 }
@@ -121,7 +115,7 @@ fn populateStaticFields(view: []u8, active_cpus: u32) void {
 
 /// Ensures `0x7FFE0000` is mapped as `KUSER_SHARED_DATA` and starts the 1ms ticker thread.
 pub fn ensureMapped(active_cpus: u32) bool {
-    if (builtin.os.tag != .linux) return false;
+    if (builtin.os.tag != .linux and builtin.os.tag != .freebsd) return false;
     while (g_init_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
         std.atomic.spinLoopHint();
     }

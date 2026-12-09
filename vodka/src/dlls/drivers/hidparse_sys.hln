@@ -1,0 +1,1222 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows HID Parser kernel driver (hidparse.sys).
+# Implements USB HID 1.11 report descriptor parsing, preparsed data queries,
+# bit-level usage/button/value extraction and encoding, usage list diffing,
+# and HID Keyboard Usage to i8042 Set 1 scancode translation.
+
+import "common/pe_abi" as abi
+import "common/hl_math" as hlm
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+import "drivers/drv_hid_parser" as parser
+
+@[repr(C)]
+struct HidpCollectionDesc
+  usage_page: U16
+  usage: U16
+  collection_number: U8
+  reserved: StaticArray[U8, 15]
+  input_length: U16
+  output_length: U16
+  feature_length: U16
+  preparsed_data_length: U16
+  preparsed_data: Ptr[parser.HidPreparsedData]?
+end
+
+@[repr(C)]
+struct HidpReportIds
+  report_id: U8
+  collection_number: U8
+  input_length: U16
+  output_length: U16
+  feature_length: U16
+end
+
+@[repr(C)]
+struct HidpDeviceDesc
+  collection_desc: Ptr[HidpCollectionDesc]?
+  collection_desc_length: U32
+  report_ids: Ptr[HidpReportIds]?
+  report_ids_length: U32
+  dbg: StaticArray[U32, 12]
+end
+
+struct DescAllocSlot
+  in_use: Bool
+  ppd: parser.HidPreparsedData
+  coll_desc: StaticArray[HidpCollectionDesc, 1]
+  report_ids: StaticArray[HidpReportIds, 1]
+end
+
+g_lock: U32 = 0
+g_desc_slots: StaticArray[DescAllocSlot, 8] = StaticArray[DescAllocSlot, 8].zero()
+
+@[nogc]
+def sat_add_u16(a: U16, b: U16) -> U16
+  sum = a.to_u32 + b.to_u32
+  if sum > 0xFFFF
+    return 0xFFFF
+  end
+  sum.to_u16
+end
+
+@[nogc]
+def validate_ppd(raw: Ptr[Void]?) -> Ptr[parser.HidPreparsedData]?
+  if raw == nil
+    return nil
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](raw)
+  if !parser.is_preparsed_valid(ppd)
+    return nil
+  end
+  bitcast[Ptr[parser.HidPreparsedData]?](ppd)
+end
+
+@[nogc]
+def expected_report_len(ppd: Ptr[parser.HidPreparsedData], rt: U32) -> U16
+  if rt == 0
+    return ppd.caps.input_report_byte_length
+  elsif rt == 1
+    return ppd.caps.output_report_byte_length
+  elsif rt == 2
+    return ppd.caps.feature_report_byte_length
+  end
+  0
+end
+
+@[nogc]
+def field_to_button_caps(f: parser.HidFieldEntry) -> drv.HidpButtonCaps
+  c = drv.HidpButtonCaps.zero()
+  c.usage_page = f.usage_page
+  c.report_id = f.report_id
+  c.bit_field = f.bit_field
+  c.link_collection = f.link_collection
+  c.link_usage = f.link_usage
+  c.link_usage_page = f.link_usage_page
+  c.is_range = f.is_range
+  c.is_absolute = f.is_absolute
+  c.report_count = f.report_count
+  c.usage_min = f.usage_min
+  c.usage_max = f.usage_max
+  c.data_index_min = f.data_index_min
+  c.data_index_max = f.data_index_max
+  c
+end
+
+@[nogc]
+def field_to_value_caps(f: parser.HidFieldEntry) -> drv.HidpValueCaps
+  c = drv.HidpValueCaps.zero()
+  c.usage_page = f.usage_page
+  c.report_id = f.report_id
+  c.bit_field = f.bit_field
+  c.link_collection = f.link_collection
+  c.link_usage = f.link_usage
+  c.link_usage_page = f.link_usage_page
+  c.is_range = f.is_range
+  c.is_absolute = f.is_absolute
+  c.has_null = f.has_null
+  c.bit_size = f.bit_size
+  c.report_count = f.report_count
+  c.units_exp = f.units_exp
+  c.units = f.units
+  c.logical_min = f.logical_min
+  c.logical_max = f.logical_max
+  c.physical_min = f.physical_min
+  c.physical_max = f.physical_max
+  c.usage_min = f.usage_min
+  c.usage_max = f.usage_max
+  c.data_index_min = f.data_index_min
+  c.data_index_max = f.data_index_max
+  c
+end
+
+g_usage_scancode_table: StaticArray[U8, 62] = [
+  0, 0, 0, 0,
+  0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23,
+  0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19,
+  0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D,
+  0x15, 0x2C,
+  0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+  0x0A, 0x0B,
+  0x1C, 0x01, 0x0E, 0x0F, 0x39,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0x3B, 0x3C, 0x3D, 0x3E
+]
+
+@[nogc]
+def hid_usage_to_i8042(usage: U16) -> U8
+  if usage.to_usize < 62
+    return g_usage_scancode_table[usage.to_usize]
+  elsif usage == 0xE0
+    return 0x1D
+  elsif usage == 0xE1
+    return 0x2A
+  elsif usage == 0xE2
+    return 0x38
+  end
+  0
+end
+
+@[nogc]
+def mutate_buttons(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage_list: Ptr[U16]?,
+  usage_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32,
+  set_bit: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if usage_length == nil or usage_list == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  ulen_ptr = bitcast[Ptr[U32]](usage_length)
+  ulist = bitcast[Ptr[U16]](usage_list)
+
+  done: U32 = 0
+  k: Usize = 0
+  while k < ulen_ptr.*.to_usize
+    u = ulist[k]
+    found = false
+    i: Usize = 0
+    while i < ppd.field_count.to_usize
+      f = &ppd.fields[i]
+      if f.report_type.to_u32 == report_type and f.is_button != 0 and f.bit_size == 1 and f.usage_page == usage_page
+        if link_collection == 0 or f.link_collection == link_collection
+          if u >= f.usage_min and u <= f.usage_max
+            rep[0] = f.report_id
+            bit_off = f.bit_offset.to_usize + (u - f.usage_min).to_usize
+            parser.write_hid_bits(body, body_len, bit_off, 1, set_bit)
+            found = true
+            done += 1
+            break
+          end
+        end
+      end
+      i += 1
+    end
+    if !found
+      ulen_ptr.* = done
+      return drv.hidp_status_usage_not_found
+    end
+    k += 1
+  end
+  drv.hidp_status_success
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DllInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def dll_initialize(_reg_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.status_success
+end
+
+@[export("DllUnload")]
+@[callconv("winapi")]
+@[nogc]
+def dll_unload() -> I32
+  drv.status_success
+end
+
+@[export("HidP_GetCaps")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_caps(preparsed_data: Ptr[Void]?, capabilities: Ptr[drv.HidpCaps]?) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if capabilities == nil
+    return drv.status_invalid_parameter
+  end
+  bitcast[Ptr[drv.HidpCaps]](capabilities).* = bitcast[Ptr[parser.HidPreparsedData]](ppd_p).caps
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetSpecificButtonCaps")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_specific_button_caps(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage: U16,
+  button_caps: Ptr[drv.HidpButtonCaps]?,
+  button_caps_length: Ptr[U16]?,
+  preparsed_data: Ptr[Void]?
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if button_caps_length == nil or button_caps == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  len_ptr = bitcast[Ptr[U16]](button_caps_length)
+  cap = len_ptr.*.to_usize
+  dst = bitcast[Ptr[drv.HidpButtonCaps]](button_caps)
+
+  count: Usize = 0
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    ok = f.report_type.to_u32 == report_type and f.is_button != 0
+    if ok and usage_page != 0 and f.usage_page != usage_page
+      ok = false
+    end
+    if ok and link_collection != 0 and f.link_collection != link_collection
+      ok = false
+    end
+    if ok and usage != 0 and (usage < f.usage_min or usage > f.usage_max)
+      ok = false
+    end
+    if ok
+      if count < cap
+        dst[count] = field_to_button_caps(f)
+      end
+      count += 1
+    end
+    i += 1
+  end
+  len_ptr.* = count.to_u16
+  if count > cap
+    return drv.hidp_status_buffer_too_small
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetButtonCaps")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_button_caps(
+  report_type: U32,
+  button_caps: Ptr[drv.HidpButtonCaps]?,
+  button_caps_length: Ptr[U16]?,
+  preparsed_data: Ptr[Void]?
+) -> I32
+  hidp_get_specific_button_caps(report_type, 0, 0, 0, button_caps, button_caps_length, preparsed_data)
+end
+
+@[export("HidP_GetSpecificValueCaps")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_specific_value_caps(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage: U16,
+  value_caps: Ptr[drv.HidpValueCaps]?,
+  value_caps_length: Ptr[U16]?,
+  preparsed_data: Ptr[Void]?
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if value_caps_length == nil or value_caps == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  len_ptr = bitcast[Ptr[U16]](value_caps_length)
+  cap = len_ptr.*.to_usize
+  dst = bitcast[Ptr[drv.HidpValueCaps]](value_caps)
+
+  count: Usize = 0
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    ok = f.report_type.to_u32 == report_type and f.is_button == 0
+    if ok and usage_page != 0 and f.usage_page != usage_page
+      ok = false
+    end
+    if ok and link_collection != 0 and f.link_collection != link_collection
+      ok = false
+    end
+    if ok and usage != 0 and (usage < f.usage_min or usage > f.usage_max)
+      ok = false
+    end
+    if ok
+      if count < cap
+        dst[count] = field_to_value_caps(f)
+      end
+      count += 1
+    end
+    i += 1
+  end
+  len_ptr.* = count.to_u16
+  if count > cap
+    return drv.hidp_status_buffer_too_small
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetValueCaps")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_value_caps(
+  report_type: U32,
+  value_caps: Ptr[drv.HidpValueCaps]?,
+  value_caps_length: Ptr[U16]?,
+  preparsed_data: Ptr[Void]?
+) -> I32
+  hidp_get_specific_value_caps(report_type, 0, 0, 0, value_caps, value_caps_length, preparsed_data)
+end
+
+@[export("HidP_GetLinkCollectionNodes")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_link_collection_nodes(
+  link_collection_nodes: Ptr[drv.HidpLinkCollectionNode]?,
+  link_collection_nodes_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if link_collection_nodes_length == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  len_ptr = bitcast[Ptr[U32]](link_collection_nodes_length)
+  cap = len_ptr.*.to_usize
+  total = ppd.collection_count.to_usize
+  len_ptr.* = total.to_u32
+  if link_collection_nodes == nil or cap < total
+    return drv.hidp_status_buffer_too_small
+  end
+  dst = bitcast[Ptr[drv.HidpLinkCollectionNode]](link_collection_nodes)
+  i: Usize = 0
+  while i < total
+    dst[i] = ppd.collections[i]
+    i += 1
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetUsages")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_usages(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage_list: Ptr[U16]?,
+  usage_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if usage_length == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  rep_id = rep[0]
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  ulen_ptr = bitcast[Ptr[U32]](usage_length)
+  cap = ulen_ptr.*.to_usize
+  written: Usize = 0
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    ok = f.report_type.to_u32 == report_type and f.is_button != 0 and f.report_id == rep_id
+    if ok and usage_page != 0 and f.usage_page != usage_page
+      ok = false
+    end
+    if ok and link_collection != 0 and f.link_collection != link_collection
+      ok = false
+    end
+    if ok
+      if f.bit_size == 1
+        b: Usize = 0
+        while b < f.report_count.to_usize
+          if parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + b, 1) != 0
+            u_val = sat_add_u16(f.usage_min, b.to_u16)
+            if usage_list != nil and written < cap
+              bitcast[Ptr[U16]](usage_list)[written] = u_val
+            end
+            written += 1
+          end
+          b += 1
+        end
+      else
+        k: Usize = 0
+        while k < f.report_count.to_usize
+          raw = parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + k * f.bit_size.to_usize, f.bit_size.to_usize)
+          if raw != 0
+            if usage_list != nil and written < cap
+              bitcast[Ptr[U16]](usage_list)[written] = (raw & 0xFFFF).to_u16
+            end
+            written += 1
+          end
+          k += 1
+        end
+      end
+    end
+    i += 1
+  end
+  ulen_ptr.* = written.to_u32
+  if written > cap
+    return drv.hidp_status_buffer_too_small
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetUsagesEx")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_usages_ex(
+  report_type: U32,
+  link_collection: U16,
+  button_list: Ptr[drv.UsageAndPage]?,
+  usage_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if usage_length == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  rep_id = rep[0]
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  ulen_ptr = bitcast[Ptr[U32]](usage_length)
+  cap = ulen_ptr.*.to_usize
+  written: Usize = 0
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    ok = f.report_type.to_u32 == report_type and f.is_button != 0 and f.report_id == rep_id and f.bit_size == 1
+    if ok and link_collection != 0 and f.link_collection != link_collection
+      ok = false
+    end
+    if ok
+      b: Usize = 0
+      while b < f.report_count.to_usize
+        if parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + b, 1) != 0
+          if button_list != nil and written < cap
+            bitcast[Ptr[drv.UsageAndPage]](button_list)[written] = drv.UsageAndPage.new(sat_add_u16(f.usage_min, b.to_u16), f.usage_page)
+          end
+          written += 1
+        end
+        b += 1
+      end
+    end
+    i += 1
+  end
+  ulen_ptr.* = written.to_u32
+  if written > cap
+    return drv.hidp_status_buffer_too_small
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetUsageValue")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_usage_value(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage: U16,
+  usage_value: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if usage_value == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  rep_id = rep[0]
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    if f.report_type.to_u32 == report_type and f.is_button == 0 and f.usage_page == usage_page
+      if (link_collection == 0 or f.link_collection == link_collection) and usage >= f.usage_min and usage <= f.usage_max
+        if f.report_id != rep_id
+          return drv.hidp_status_incompatible_report_id
+        end
+        elem = (usage - f.usage_min).to_usize
+        bitcast[Ptr[U32]](usage_value).* = parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + elem * f.bit_size.to_usize, f.bit_size.to_usize)
+        return drv.hidp_status_success
+      end
+    end
+    i += 1
+  end
+  drv.hidp_status_usage_not_found
+end
+
+@[export("HidP_GetScaledUsageValue")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_scaled_usage_value(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage: U16,
+  usage_value: Ptr[I32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if usage_value == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  rep_id = rep[0]
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  out = bitcast[Ptr[I32]](usage_value)
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    if f.report_type.to_u32 == report_type and f.is_button == 0 and f.usage_page == usage_page
+      if (link_collection == 0 or f.link_collection == link_collection) and usage >= f.usage_min and usage <= f.usage_max
+        if f.report_id != rep_id
+          return drv.hidp_status_incompatible_report_id
+        end
+        elem = (usage - f.usage_min).to_usize
+        raw = parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + elem * f.bit_size.to_usize, f.bit_size.to_usize)
+        val = bitcast[I32](raw)
+        if f.logical_min < 0
+          val = parser.sign_extend_hid(raw, f.bit_size.to_usize)
+        end
+        if f.physical_min != 0 or f.physical_max != 0
+          lspan = f.logical_max.to_i64 - f.logical_min.to_i64
+          pspan = f.physical_max.to_i64 - f.physical_min.to_i64
+          if lspan > 0
+            scaled = f.physical_min.to_i64 + hlm.i64_div_trunc((val.to_i64 - f.logical_min.to_i64) * pspan, lspan)
+            out.* = scaled.to_i32
+            return drv.hidp_status_success
+          end
+        end
+        out.* = val
+        return drv.hidp_status_success
+      end
+    end
+    i += 1
+  end
+  drv.hidp_status_usage_not_found
+end
+
+@[export("HidP_GetUsageValueArray")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_usage_value_array(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage: U16,
+  usage_value: Ptr[U8]?,
+  usage_value_byte_length: U16,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if usage_value == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  dst = bitcast[Ptr[U8]](usage_value)
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    if f.report_type.to_u32 == report_type and f.is_button == 0 and f.usage_page == usage_page
+      if (link_collection == 0 or f.link_collection == link_collection) and usage >= f.usage_min and usage <= f.usage_max
+        total_bits = f.bit_size.to_usize * f.report_count.to_usize
+        total_bytes = (total_bits + 7) / 8
+        if usage_value_byte_length.to_usize < total_bytes
+          return drv.hidp_status_buffer_too_small
+        end
+        st.mem_zero(dst, total_bytes)
+        b: Usize = 0
+        while b < total_bits
+          bit = parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + b, 1)
+          if bit != 0
+            dst[b / 8] = dst[b / 8] | (1.to_u8 << (b % 8).to_u8).to_u8
+          end
+          b += 1
+        end
+        return drv.hidp_status_success
+      end
+    end
+    i += 1
+  end
+  drv.hidp_status_usage_not_found
+end
+
+@[export("HidP_SetUsages")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_set_usages(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage_list: Ptr[U16]?,
+  usage_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  mutate_buttons(report_type, usage_page, link_collection, usage_list, usage_length, preparsed_data, report, report_length, 1)
+end
+
+@[export("HidP_UnsetUsages")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_unset_usages(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage_list: Ptr[U16]?,
+  usage_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  mutate_buttons(report_type, usage_page, link_collection, usage_list, usage_length, preparsed_data, report, report_length, 0)
+end
+
+@[export("HidP_SetUsageValue")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_set_usage_value(
+  report_type: U32,
+  usage_page: U16,
+  link_collection: U16,
+  usage: U16,
+  usage_value: U32,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    if f.report_type.to_u32 == report_type and f.is_button == 0 and f.usage_page == usage_page
+      if (link_collection == 0 or f.link_collection == link_collection) and usage >= f.usage_min and usage <= f.usage_max
+        rep[0] = f.report_id
+        elem = (usage - f.usage_min).to_usize
+        parser.write_hid_bits(body, body_len, f.bit_offset.to_usize + elem * f.bit_size.to_usize, f.bit_size.to_usize, usage_value)
+        return drv.hidp_status_success
+      end
+    end
+    i += 1
+  end
+  drv.hidp_status_usage_not_found
+end
+
+@[export("HidP_GetData")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_data(
+  report_type: U32,
+  data_list: Ptr[drv.HidpData]?,
+  data_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if data_length == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  rep_id = rep[0]
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  dlen = bitcast[Ptr[U32]](data_length)
+  cap = dlen.*.to_usize
+  written: Usize = 0
+
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    if f.report_type.to_u32 == report_type and f.report_id == rep_id
+      if f.is_button != 0 and f.bit_size == 1
+        b: Usize = 0
+        while b < f.report_count.to_usize
+          if parser.read_hid_bits(body, body_len, f.bit_offset.to_usize + b, 1) != 0
+            if data_list != nil and written < cap
+              bitcast[Ptr[drv.HidpData]](data_list)[written] = drv.HidpData.new(sat_add_u16(f.data_index_min, b.to_u16), 0, 1)
+            end
+            written += 1
+          end
+          b += 1
+        end
+      elsif f.is_button == 0
+        val = parser.read_hid_bits(body, body_len, f.bit_offset.to_usize, f.bit_size.to_usize)
+        if data_list != nil and written < cap
+          bitcast[Ptr[drv.HidpData]](data_list)[written] = drv.HidpData.new(f.data_index_min, 0, val)
+        end
+        written += 1
+      end
+    end
+    i += 1
+  end
+  dlen.* = written.to_u32
+  if written > cap
+    return drv.hidp_status_buffer_too_small
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_SetData")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_set_data(
+  report_type: U32,
+  data_list: Ptr[drv.HidpData]?,
+  data_length: Ptr[U32]?,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if data_length == nil or data_list == nil
+    return drv.status_invalid_parameter
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  exp_len = expected_report_len(ppd, report_type)
+  if report == nil or report_length == 0 or report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  body = st.ptr_add(rep, 1)
+  body_len = report_length.to_usize - 1
+  dl = bitcast[Ptr[drv.HidpData]](data_list)
+  cnt = bitcast[Ptr[U32]](data_length).*.to_usize
+
+  k: Usize = 0
+  while k < cnt
+    item = dl[k]
+    found = false
+    i: Usize = 0
+    while i < ppd.field_count.to_usize
+      f = ppd.fields[i]
+      if f.report_type.to_u32 == report_type and item.data_index >= f.data_index_min and item.data_index <= f.data_index_max
+        rep[0] = f.report_id
+        elem = (item.data_index - f.data_index_min).to_usize
+        parser.write_hid_bits(body, body_len, f.bit_offset.to_usize + elem * f.bit_size.to_usize, f.bit_size.to_usize, item.raw_value)
+        found = true
+        break
+      end
+      i += 1
+    end
+    if !found
+      return drv.hidp_status_data_index_not_found
+    end
+    k += 1
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_MaxUsageListLength")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_max_usage_list_length(report_type: U32, usage_page: U16, preparsed_data: Ptr[Void]?) -> U32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil or report_type > 2
+    return 0
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  total: U32 = 0
+  i: Usize = 0
+  while i < ppd.field_count.to_usize
+    f = ppd.fields[i]
+    if f.report_type.to_u32 == report_type and f.is_button != 0
+      if usage_page == 0 or f.usage_page == usage_page
+        total += f.report_count.to_u32
+      end
+    end
+    i += 1
+  end
+  total
+end
+
+@[export("HidP_MaxDataListLength")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_max_data_list_length(report_type: U32, preparsed_data: Ptr[Void]?) -> U32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return 0
+  end
+  ppd = bitcast[Ptr[parser.HidPreparsedData]](ppd_p)
+  if report_type == 0
+    return ppd.caps.number_input_data_indices.to_u32
+  elsif report_type == 1
+    return ppd.caps.number_output_data_indices.to_u32
+  elsif report_type == 2
+    return ppd.caps.number_feature_data_indices.to_u32
+  end
+  0
+end
+
+@[export("HidP_InitializeReportForID")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_initialize_report_for_id(
+  report_type: U32,
+  report_id: U8,
+  preparsed_data: Ptr[Void]?,
+  report: Ptr[U8]?,
+  report_length: U32
+) -> I32
+  ppd_p = validate_ppd(preparsed_data)
+  if ppd_p == nil
+    return drv.hidp_status_invalid_preparsed_data
+  end
+  if report_type > 2
+    return drv.hidp_status_invalid_report_type
+  end
+  if report == nil
+    return drv.hidp_status_invalid_report_length
+  end
+  exp_len = expected_report_len(bitcast[Ptr[parser.HidPreparsedData]](ppd_p), report_type)
+  if exp_len == 0
+    return drv.hidp_status_report_does_not_exist
+  end
+  if report_length < exp_len.to_u32
+    return drv.hidp_status_invalid_report_length
+  end
+  rep = bitcast[Ptr[U8]](report)
+  st.mem_zero(rep, report_length.to_usize)
+  rep[0] = report_id
+  drv.hidp_status_success
+end
+
+@[export("HidP_GetCollectionDescription")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_get_collection_description(
+  report_desc: Ptr[U8]?,
+  desc_length: U32,
+  _pool_type: U32,
+  device_description: Ptr[HidpDeviceDesc]?
+) -> I32
+  if report_desc == nil or device_description == nil
+    return drv.status_invalid_parameter
+  end
+  rdesc = bitcast[Ptr[U8]](report_desc)
+  out = bitcast[Ptr[HidpDeviceDesc]](device_description)
+
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_desc_slots[i]
+    if !slot.in_use
+      rc = parser.parse_hid_report_descriptor(rdesc, desc_length.to_usize, &slot.ppd)
+      if rc != drv.hidp_status_success
+        abi.spin_unlock(&g_lock)
+        return rc
+      end
+      slot.in_use = true
+      slot.coll_desc[0] = HidpCollectionDesc.zero()
+      slot.coll_desc[0].usage_page = slot.ppd.caps.usage_page
+      slot.coll_desc[0].usage = slot.ppd.caps.usage
+      slot.coll_desc[0].collection_number = 1
+      slot.coll_desc[0].input_length = slot.ppd.caps.input_report_byte_length
+      slot.coll_desc[0].output_length = slot.ppd.caps.output_report_byte_length
+      slot.coll_desc[0].feature_length = slot.ppd.caps.feature_report_byte_length
+      slot.coll_desc[0].preparsed_data_length = sizeof[parser.HidPreparsedData]().to_u16
+      slot.coll_desc[0].preparsed_data = bitcast[Ptr[parser.HidPreparsedData]?](&slot.ppd)
+
+      slot.report_ids[0] = HidpReportIds.zero()
+      slot.report_ids[0].report_id = 0
+      slot.report_ids[0].collection_number = 1
+      slot.report_ids[0].input_length = slot.ppd.caps.input_report_byte_length
+      slot.report_ids[0].output_length = slot.ppd.caps.output_report_byte_length
+      slot.report_ids[0].feature_length = slot.ppd.caps.feature_report_byte_length
+
+      out.* = HidpDeviceDesc.zero()
+      out.collection_desc = bitcast[Ptr[HidpCollectionDesc]?](&slot.coll_desc[0])
+      out.collection_desc_length = 1
+      out.report_ids = bitcast[Ptr[HidpReportIds]?](&slot.report_ids[0])
+      out.report_ids_length = 1
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("HidP_FreeCollectionDescription")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_free_collection_description(device_description: Ptr[HidpDeviceDesc]?) -> Void
+  if device_description == nil
+    return
+  end
+  dd = bitcast[Ptr[HidpDeviceDesc]](device_description)
+  if dd.collection_desc == nil
+    return
+  end
+  addr = bitcast[Usize](dd.collection_desc)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_desc_slots[i]
+    if slot.in_use and bitcast[Usize](&slot.coll_desc[0]) == addr
+      slot.in_use = false
+      dd.* = HidpDeviceDesc.zero()
+      abi.spin_unlock(&g_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("HidP_UsageListDifference")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_usage_list_difference(
+  previous_usage_list: Ptr[U16]?,
+  current_usage_list: Ptr[U16]?,
+  break_usage_list: Ptr[U16]?,
+  make_usage_list: Ptr[U16]?,
+  usage_list_length: U32
+) -> I32
+  if previous_usage_list == nil or current_usage_list == nil or break_usage_list == nil or make_usage_list == nil
+    return drv.status_invalid_parameter
+  end
+  prev = bitcast[Ptr[U16]](previous_usage_list)
+  curr = bitcast[Ptr[U16]](current_usage_list)
+  brk = bitcast[Ptr[U16]](break_usage_list)
+  mk = bitcast[Ptr[U16]](make_usage_list)
+  len = usage_list_length.to_usize
+
+  i: Usize = 0
+  while i < len
+    brk[i] = 0
+    mk[i] = 0
+    i += 1
+  end
+
+  b_idx: Usize = 0
+  i = 0
+  while i < len
+    u = prev[i]
+    if u != 0
+      in_curr = false
+      j: Usize = 0
+      while j < len
+        if curr[j] == u
+          in_curr = true
+          break
+        end
+        j += 1
+      end
+      if !in_curr and b_idx < len
+        brk[b_idx] = u
+        b_idx += 1
+      end
+    end
+    i += 1
+  end
+
+  m_idx: Usize = 0
+  i = 0
+  while i < len
+    u = curr[i]
+    if u != 0
+      in_prev = false
+      j: Usize = 0
+      while j < len
+        if prev[j] == u
+          in_prev = true
+          break
+        end
+        j += 1
+      end
+      if !in_prev and m_idx < len
+        mk[m_idx] = u
+        m_idx += 1
+      end
+    end
+    i += 1
+  end
+  drv.hidp_status_success
+end
+
+@[export("HidP_TranslateUsagesToI8042ScanCodes")]
+@[callconv("winapi")]
+@[nogc]
+def hidp_translate_usages_to_i8042_scan_codes(
+  changed_usage_list: Ptr[U16]?,
+  usage_list_length: U32,
+  key_action: U32,
+  _modifier_state: Ptr[Void]?,
+  insert_codes_procedure: Ptr[Void]?,
+  insert_codes_context: Ptr[Void]?
+) -> I32
+  if changed_usage_list == nil or insert_codes_procedure == nil
+    return drv.status_invalid_parameter
+  end
+  ulist = bitcast[Ptr[U16]](changed_usage_list)
+  cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U8], U32) -> U8](insert_codes_procedure)
+
+  status = drv.hidp_status_success
+  buf = StaticArray[U8, 1].zero()
+  i: Usize = 0
+  while i < usage_list_length.to_usize
+    u = ulist[i]
+    if u == 0
+      break
+    end
+    make_code = hid_usage_to_i8042(u)
+    if make_code != 0
+      code = make_code
+      if key_action == 0
+        code = make_code | 0x80
+      end
+      buf[0] = code
+      _ = cb(insert_codes_context, &buf[0], 1)
+    else
+      status = drv.hidp_status_i8042_trans_unknown
+    end
+    i += 1
+  end
+  status
+end

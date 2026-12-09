@@ -1,0 +1,638 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Network I/O Subsystem driver (netio.sys).
+# Implements NET_LUID conversions, IPv4 CIDR subnet mask math, MIB
+# interface/unicast/route tables, change notifications, and WSK registration.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const if_type_ethernet_csmacd: U16 = 6
+const if_type_software_loopback: U16 = 24
+
+@[repr(C)]
+struct MibIpInterfaceRow
+  family: U16
+  pad0: U16
+  pad1: U32
+  interface_luid: drv.NetLuid
+  interface_index: U32
+  max_reassembly_size: U32
+  interface_identifier: U64
+  nl_mtu: U32
+  site_prefix_length: U32
+  metric: U32
+  connected: U8
+  reserved: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct MibIpInterfaceTable
+  num_entries: U32
+  pad: U32
+  table: StaticArray[MibIpInterfaceRow, 2]
+end
+
+@[repr(C)]
+struct MibUnicastIpAddressRow
+  family: U16
+  pad0: U16
+  ipv4_addr: StaticArray[U8, 4]
+  interface_luid: drv.NetLuid
+  interface_index: U32
+  prefix_origin: U32
+  suffix_origin: U32
+  on_link_prefix_length: U8
+  dad_state: U8
+  reserved: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct MibUnicastIpAddressTable
+  num_entries: U32
+  pad: U32
+  table: StaticArray[MibUnicastIpAddressRow, 2]
+end
+
+@[repr(C)]
+struct MibIpForwardRow2
+  interface_luid: drv.NetLuid
+  interface_index: U32
+  dest_prefix_len: U8
+  pad: StaticArray[U8, 3]
+  dest_ipv4: StaticArray[U8, 4]
+  next_hop_ipv4: StaticArray[U8, 4]
+  metric: U32
+end
+
+@[repr(C)]
+struct MibIpForwardTable2
+  num_entries: U32
+  pad: U32
+  table: StaticArray[MibIpForwardRow2, 2]
+end
+
+@[repr(C)]
+struct WskRegistration
+  reserved_registration_state: U64
+  reserved_registration_context: Ptr[Void]?
+  reserved_registration_lock: Usize
+end
+
+@[repr(C)]
+struct WskProviderNpi
+  client: Ptr[Void]?
+  dispatch: Ptr[Void]?
+end
+
+const pool_slot_size: Usize = 512
+const pool_slot_count: Usize = 32
+g_mib_guard: U32 = 0
+g_mib_in_use: StaticArray[Bool, 32] = StaticArray[Bool, 32].zero()
+g_mib_tags: StaticArray[U32, 32] = StaticArray[U32, 32].zero()
+g_mib_sizes: StaticArray[Usize, 32] = StaticArray[Usize, 32].zero()
+g_mib_storage: StaticArray[U8, 16384] = StaticArray[U8, 16384].zero()
+
+g_lock: U32 = 0
+g_notifies: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_wsk_dispatch_sentinel: U64 = 0x57534B5F4E504931
+
+@[nogc]
+def luid_loopback() -> drv.NetLuid
+  drv.net_luid_make(if_type_software_loopback, 0)
+end
+
+@[nogc]
+def luid_eth0() -> drv.NetLuid
+  drv.net_luid_make(if_type_ethernet_csmacd, 0)
+end
+
+@[nogc]
+def prefix_for_if_type(if_type: U16) -> String
+  if if_type == if_type_ethernet_csmacd
+    return "ethernet"
+  elsif if_type == if_type_software_loopback
+    return "loopback"
+  elsif if_type == 71
+    return "wireless"
+  elsif if_type == 131
+    return "tunnel"
+  end
+  "iftype"
+end
+
+@[nogc]
+def if_type_from_prefix(prefix: Ptr[U8], len: Usize) -> I32
+  if utf16.eql_ascii_ignore_case(prefix, len, "ethernet".cstr, 8)
+    return if_type_ethernet_csmacd.to_i32
+  elsif utf16.eql_ascii_ignore_case(prefix, len, "loopback".cstr, 8)
+    return if_type_software_loopback.to_i32
+  elsif utf16.eql_ascii_ignore_case(prefix, len, "wireless".cstr, 8)
+    return 71
+  elsif utf16.eql_ascii_ignore_case(prefix, len, "tunnel".cstr, 6)
+    return 131
+  end
+  -1
+end
+
+@[nogc]
+def format_u32_dec(val: U32, dst: Ptr[U8]) -> Usize
+  if val == 0
+    dst[0] = 48
+    return 1
+  end
+  rev = StaticArray[U8, 16].zero()
+  v = val
+  len: Usize = 0
+  while v > 0
+    rev[len] = (48 + (v % 10)).to_u8
+    v = v / 10
+    len += 1
+  end
+  i: Usize = 0
+  while i < len
+    dst[i] = rev[len - 1 - i]
+    i += 1
+  end
+  len
+end
+
+@[nogc]
+def alloc_notify(out_handle: Ptr[Ptr[Void]?]?) -> I32
+  if out_handle == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < 16
+    if !g_notifies[idx]
+      g_notifies[idx] = true
+      out.* = bitcast[Ptr[Void]?](0x4E4E0001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("ConvertInterfaceLuidToGuid")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_luid_to_guid(interface_luid: Ptr[drv.NetLuid]?, interface_guid: Ptr[abi.Guid]?) -> I32
+  if interface_luid == nil or interface_guid == nil
+    return drv.status_invalid_parameter
+  end
+  luid = bitcast[Ptr[drv.NetLuid]](interface_luid).*
+  guid = bitcast[Ptr[abi.Guid]](interface_guid)
+  guid.* = abi.make_guid(
+    (luid.value & 0xFFFFFFFF.to_u64).to_u32,
+    ((luid.value >> 32) & 0xFFFF.to_u64).to_u16,
+    ((luid.value >> 48) & 0xFFFF.to_u64).to_u16,
+    0x56, 0x44, 0x4B, 0x4E, 0x45, 0x54, 0x49, 0x4F
+  )
+  drv.status_success
+end
+
+@[export("ConvertInterfaceGuidToLuid")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_guid_to_luid(interface_guid: Ptr[abi.Guid]?, interface_luid: Ptr[drv.NetLuid]?) -> I32
+  if interface_guid == nil or interface_luid == nil
+    return drv.status_invalid_parameter
+  end
+  g = bitcast[Ptr[abi.Guid]](interface_guid)
+  val = g.data1.to_u64 | (g.data2.to_u64 << 32) | (g.data3.to_u64 << 48)
+  bitcast[Ptr[drv.NetLuid]](interface_luid).value = val
+  drv.status_success
+end
+
+@[export("ConvertInterfaceLuidToIndex")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_luid_to_index(interface_luid: Ptr[drv.NetLuid]?, interface_index: Ptr[U32]?) -> I32
+  if interface_luid == nil or interface_index == nil
+    return drv.status_invalid_parameter
+  end
+  luid = bitcast[Ptr[drv.NetLuid]](interface_luid).*
+  out = bitcast[Ptr[U32]](interface_index)
+  if luid.value == luid_loopback().value
+    out.* = 1
+    return drv.status_success
+  end
+  if luid.value == luid_eth0().value
+    out.* = 2
+    return drv.status_success
+  end
+  out.* = drv.net_luid_index(luid) + 3
+  drv.status_success
+end
+
+@[export("ConvertInterfaceIndexToLuid")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_index_to_luid(interface_index: U32, interface_luid: Ptr[drv.NetLuid]?) -> I32
+  if interface_luid == nil or interface_index == 0
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[drv.NetLuid]](interface_luid)
+  if interface_index == 1
+    out.* = luid_loopback()
+    return drv.status_success
+  end
+  if interface_index == 2
+    out.* = luid_eth0()
+    return drv.status_success
+  end
+  out.* = drv.net_luid_make(if_type_ethernet_csmacd, (interface_index - 3) & 0x00FFFFFF)
+  drv.status_success
+end
+
+@[export("ConvertInterfaceLuidToNameA")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_luid_to_name_a(interface_luid: Ptr[drv.NetLuid]?, interface_name: Ptr[U8]?, length: Usize) -> I32
+  if interface_luid == nil or interface_name == nil
+    return drv.status_invalid_parameter
+  end
+  luid = bitcast[Ptr[drv.NetLuid]](interface_luid).*
+  dst = bitcast[Ptr[U8]](interface_name)
+  pfx = prefix_for_if_type(drv.net_luid_if_type(luid))
+  tmp = StaticArray[U8, 64].zero()
+  st.mem_copy(&tmp[0], pfx.cstr, pfx.len)
+  tmp[pfx.len] = 95 # '_'
+  num_len = format_u32_dec(drv.net_luid_index(luid), &tmp[pfx.len + 1])
+  total = pfx.len + 1 + num_len
+  if length < total + 1
+    return drv.status_buffer_too_small
+  end
+  st.mem_copy(dst, &tmp[0], total)
+  dst[total] = 0
+  drv.status_success
+end
+
+@[export("ConvertInterfaceLuidToNameW")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_luid_to_name_w(interface_luid: Ptr[drv.NetLuid]?, interface_name: Ptr[U16]?, length: Usize) -> I32
+  if interface_name == nil
+    return drv.status_invalid_parameter
+  end
+  abuf = StaticArray[U8, 64].zero()
+  rc = convert_interface_luid_to_name_a(interface_luid, bitcast[Ptr[U8]?](&abuf[0]), 64)
+  if rc != drv.status_success
+    return rc
+  end
+  alen = utf16.len_a(&abuf[0])
+  if length < alen + 1
+    return drv.status_buffer_too_small
+  end
+  _ = utf16.ascii_to_utf16_buf(&abuf[0], alen, bitcast[Ptr[U16]](interface_name), length)
+  drv.status_success
+end
+
+@[export("ConvertInterfaceNameToLuidA")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_name_to_luid_a(interface_name: Ptr[U8]?, interface_luid: Ptr[drv.NetLuid]?) -> I32
+  if interface_name == nil or interface_luid == nil
+    return drv.status_invalid_parameter
+  end
+  np = bitcast[Ptr[U8]](interface_name)
+  out = bitcast[Ptr[drv.NetLuid]](interface_luid)
+  len = utf16.len_a(interface_name)
+  us = len
+  i: Usize = 0
+  while i < len
+    if np[i] == 95
+      us = i
+      break
+    end
+    i += 1
+  end
+  if us >= len
+    return drv.status_invalid_parameter
+  end
+  if_type = if_type_from_prefix(np, us)
+  if if_type < 0
+    return drv.status_not_found
+  end
+  parse_ok = false
+  idx = st.parse_u32_dec(st.ptr_add(np, us + 1), len - (us + 1), &parse_ok)
+  if !parse_ok or idx > 0x00FFFFFF
+    return drv.status_invalid_parameter
+  end
+  out.* = drv.net_luid_make(if_type.to_u16, idx)
+  drv.status_success
+end
+
+@[export("ConvertInterfaceNameToLuidW")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_name_to_luid_w(interface_name: Ptr[U16]?, interface_luid: Ptr[drv.NetLuid]?) -> I32
+  if interface_name == nil
+    return drv.status_invalid_parameter
+  end
+  abuf = StaticArray[U8, 64].zero()
+  wlen = utf16.len_w(interface_name)
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](interface_name), wlen, &abuf[0], 64)
+  convert_interface_name_to_luid_a(bitcast[Ptr[U8]?](&abuf[0]), interface_luid)
+end
+
+@[export("ConvertInterfaceLuidToAlias")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_luid_to_alias(interface_luid: Ptr[drv.NetLuid]?, interface_alias: Ptr[U16]?, length: Usize) -> I32
+  if interface_luid == nil or interface_alias == nil
+    return drv.status_invalid_parameter
+  end
+  luid = bitcast[Ptr[drv.NetLuid]](interface_luid).*
+  alias = "Vodka Virtual Adapter"
+  if luid.value == luid_loopback().value
+    alias = "Loopback Pseudo-Interface 1"
+  elsif luid.value == luid_eth0().value
+    alias = "Ethernet"
+  end
+  if length < alias.len + 1
+    return drv.status_buffer_too_small
+  end
+  _ = utf16.str_to_utf16_buf(alias, bitcast[Ptr[U16]](interface_alias), length)
+  drv.status_success
+end
+
+@[export("ConvertInterfaceAliasToLuid")]
+@[callconv("winapi")]
+@[nogc]
+def convert_interface_alias_to_luid(interface_alias: Ptr[U16]?, interface_luid: Ptr[drv.NetLuid]?) -> I32
+  if interface_alias == nil or interface_luid == nil
+    return drv.status_invalid_parameter
+  end
+  ap = bitcast[Ptr[U16]](interface_alias)
+  len = utf16.len_w(interface_alias)
+  out = bitcast[Ptr[drv.NetLuid]](interface_luid)
+  if utf16.eql_utf16_ignore_case_ascii(ap, len, "Loopback Pseudo-Interface 1".cstr, 27)
+    out.* = luid_loopback()
+    return drv.status_success
+  elsif utf16.eql_utf16_ignore_case_ascii(ap, len, "Ethernet".cstr, 8)
+    out.* = luid_eth0()
+    return drv.status_success
+  end
+  drv.status_not_found
+end
+
+@[export("ConvertLengthToIpv4Mask")]
+@[callconv("winapi")]
+@[nogc]
+def convert_length_to_ipv4_mask(mask_length: U32, mask: Ptr[U32]?) -> I32
+  if mask == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[U32]](mask)
+  if mask_length > 32
+    out.* = 0xFFFFFFFF.to_u32
+    return drv.status_invalid_parameter
+  end
+  host_mask: U32 = 0
+  if mask_length > 0
+    host_mask = 0xFFFFFFFF.to_u32 << (32 - mask_length)
+  end
+  st.write_u32_be(bitcast[Ptr[U8]](out), host_mask)
+  drv.status_success
+end
+
+@[export("ConvertIpv4MaskToLength")]
+@[callconv("winapi")]
+@[nogc]
+def convert_ipv4_mask_to_length(mask: U32, mask_length: Ptr[U8]?) -> I32
+  if mask_length == nil
+    return drv.status_invalid_parameter
+  end
+  m_val = mask
+  host_mask = st.read_u32_be(bitcast[Ptr[U8]](&m_val))
+  inv = ~host_mask
+  if (inv & (inv + 1.to_u32)) != 0
+    return drv.status_invalid_parameter
+  end
+  bitcast[Ptr[U8]](mask_length).* = host_mask.popcount().to_u8
+  drv.status_success
+end
+
+@[export("GetIpInterfaceTable")]
+@[callconv("winapi")]
+@[nogc]
+def get_ip_interface_table(_family: U16, table_out: Ptr[Ptr[MibIpInterfaceTable]?]?) -> I32
+  if table_out == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[MibIpInterfaceTable]?]](table_out)
+  raw = drv.fixed_pool_alloc(&g_mib_guard, &g_mib_in_use[0], &g_mib_tags[0], &g_mib_sizes[0], &g_mib_storage[0], pool_slot_size, pool_slot_count, sizeof[MibIpInterfaceTable](), 0x49465442)
+  if raw == nil
+    return drv.status_no_memory
+  end
+  tbl = bitcast[Ptr[MibIpInterfaceTable]](raw)
+  tbl.* = MibIpInterfaceTable.zero()
+  tbl.num_entries = 2
+  tbl.table[0].family = 2
+  tbl.table[0].interface_luid = luid_loopback()
+  tbl.table[0].interface_index = 1
+  tbl.table[0].max_reassembly_size = 65535
+  tbl.table[0].nl_mtu = 65536
+  tbl.table[0].metric = 75
+  tbl.table[0].connected = 1
+
+  tbl.table[1].family = 2
+  tbl.table[1].interface_luid = luid_eth0()
+  tbl.table[1].interface_index = 2
+  tbl.table[1].max_reassembly_size = 65535
+  tbl.table[1].nl_mtu = 1500
+  tbl.table[1].metric = 25
+  tbl.table[1].connected = 1
+  out.* = bitcast[Ptr[MibIpInterfaceTable]?](tbl)
+  drv.status_success
+end
+
+@[export("GetUnicastIpAddressTable")]
+@[callconv("winapi")]
+@[nogc]
+def get_unicast_ip_address_table(_family: U16, table_out: Ptr[Ptr[MibUnicastIpAddressTable]?]?) -> I32
+  if table_out == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[MibUnicastIpAddressTable]?]](table_out)
+  raw = drv.fixed_pool_alloc(&g_mib_guard, &g_mib_in_use[0], &g_mib_tags[0], &g_mib_sizes[0], &g_mib_storage[0], pool_slot_size, pool_slot_count, sizeof[MibUnicastIpAddressTable](), 0x55495442)
+  if raw == nil
+    return drv.status_no_memory
+  end
+  tbl = bitcast[Ptr[MibUnicastIpAddressTable]](raw)
+  tbl.* = MibUnicastIpAddressTable.zero()
+  tbl.num_entries = 2
+
+  tbl.table[0].family = 2
+  tbl.table[0].ipv4_addr[0] = 127
+  tbl.table[0].ipv4_addr[1] = 0
+  tbl.table[0].ipv4_addr[2] = 0
+  tbl.table[0].ipv4_addr[3] = 1
+  tbl.table[0].interface_luid = luid_loopback()
+  tbl.table[0].interface_index = 1
+  tbl.table[0].prefix_origin = 1
+  tbl.table[0].suffix_origin = 1
+  tbl.table[0].on_link_prefix_length = 8
+  tbl.table[0].dad_state = 4
+
+  tbl.table[1].family = 2
+  tbl.table[1].ipv4_addr[0] = 10
+  tbl.table[1].ipv4_addr[1] = 0
+  tbl.table[1].ipv4_addr[2] = 2
+  tbl.table[1].ipv4_addr[3] = 15
+  tbl.table[1].interface_luid = luid_eth0()
+  tbl.table[1].interface_index = 2
+  tbl.table[1].prefix_origin = 1
+  tbl.table[1].suffix_origin = 1
+  tbl.table[1].on_link_prefix_length = 24
+  tbl.table[1].dad_state = 4
+
+  out.* = bitcast[Ptr[MibUnicastIpAddressTable]?](tbl)
+  drv.status_success
+end
+
+@[export("GetIpForwardTable2")]
+@[callconv("winapi")]
+@[nogc]
+def get_ip_forward_table2(_family: U16, table_out: Ptr[Ptr[MibIpForwardTable2]?]?) -> I32
+  if table_out == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[MibIpForwardTable2]?]](table_out)
+  raw = drv.fixed_pool_alloc(&g_mib_guard, &g_mib_in_use[0], &g_mib_tags[0], &g_mib_sizes[0], &g_mib_storage[0], pool_slot_size, pool_slot_count, sizeof[MibIpForwardTable2](), 0x52545442)
+  if raw == nil
+    return drv.status_no_memory
+  end
+  tbl = bitcast[Ptr[MibIpForwardTable2]](raw)
+  tbl.* = MibIpForwardTable2.zero()
+  tbl.num_entries = 2
+
+  tbl.table[0].interface_luid = luid_loopback()
+  tbl.table[0].interface_index = 1
+  tbl.table[0].dest_prefix_len = 8
+  tbl.table[0].dest_ipv4[0] = 127
+  tbl.table[0].metric = 1
+
+  tbl.table[1].interface_luid = luid_eth0()
+  tbl.table[1].interface_index = 2
+  tbl.table[1].dest_prefix_len = 0
+  tbl.table[1].next_hop_ipv4[0] = 10
+  tbl.table[1].next_hop_ipv4[1] = 0
+  tbl.table[1].next_hop_ipv4[2] = 2
+  tbl.table[1].next_hop_ipv4[3] = 2
+  tbl.table[1].metric = 25
+
+  out.* = bitcast[Ptr[MibIpForwardTable2]?](tbl)
+  drv.status_success
+end
+
+@[export("FreeMibTable")]
+@[callconv("winapi")]
+@[nogc]
+def free_mib_table(memory: Ptr[Void]?) -> Void
+  _ = drv.fixed_pool_free(&g_mib_guard, &g_mib_in_use[0], &g_mib_tags[0], &g_mib_sizes[0], &g_mib_storage[0], pool_slot_size, pool_slot_count, memory)
+end
+
+@[export("NotifyIpInterfaceChange")]
+@[callconv("winapi")]
+@[nogc]
+def notify_ip_interface_change(_fam: U16, _cb: Ptr[Void]?, _ctx: Ptr[Void]?, _init: U8, notification_handle: Ptr[Ptr[Void]?]?) -> I32
+  alloc_notify(notification_handle)
+end
+
+@[export("NotifyUnicastIpAddressChange")]
+@[callconv("winapi")]
+@[nogc]
+def notify_unicast_ip_address_change(_fam: U16, _cb: Ptr[Void]?, _ctx: Ptr[Void]?, _init: U8, notification_handle: Ptr[Ptr[Void]?]?) -> I32
+  alloc_notify(notification_handle)
+end
+
+@[export("CancelMibChangeNotify2")]
+@[callconv("winapi")]
+@[nogc]
+def cancel_mib_change_notify2(notification_handle: Ptr[Void]?) -> I32
+  if notification_handle == nil
+    return drv.status_invalid_parameter
+  end
+  raw = bitcast[Usize](notification_handle)
+  if raw < 0x4E4E0001
+    return drv.status_invalid_handle
+  end
+  idx = raw - 0x4E4E0001
+  abi.spin_lock(&g_lock)
+  if idx >= 16 or !g_notifies[idx]
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  g_notifies[idx] = false
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("WskRegister")]
+@[callconv("winapi")]
+@[nogc]
+def wsk_register(_npi: Ptr[Void]?, wsk_registration: Ptr[WskRegistration]?) -> I32
+  if wsk_registration == nil
+    return drv.status_invalid_parameter
+  end
+  reg = bitcast[Ptr[WskRegistration]](wsk_registration)
+  reg.reserved_registration_state = 1
+  reg.reserved_registration_context = bitcast[Ptr[Void]?](&g_wsk_dispatch_sentinel)
+  drv.status_success
+end
+
+@[export("WskDeregister")]
+@[callconv("winapi")]
+@[nogc]
+def wsk_deregister(wsk_registration: Ptr[WskRegistration]?) -> Void
+  if wsk_registration != nil
+    bitcast[Ptr[WskRegistration]](wsk_registration).* = WskRegistration.zero()
+  end
+end
+
+@[export("WskCaptureProviderNPI")]
+@[callconv("winapi")]
+@[nogc]
+def wsk_capture_provider_npi(wsk_registration: Ptr[WskRegistration]?, _wait: U32, wsk_provider_npi: Ptr[WskProviderNpi]?) -> I32
+  if wsk_registration == nil or wsk_provider_npi == nil
+    return drv.status_invalid_parameter
+  end
+  reg = bitcast[Ptr[WskRegistration]](wsk_registration)
+  npi = bitcast[Ptr[WskProviderNpi]](wsk_provider_npi)
+  if reg.reserved_registration_state == 0
+    return drv.status_invalid_handle
+  end
+  npi.client = reg.reserved_registration_context
+  npi.dispatch = bitcast[Ptr[Void]?](&g_wsk_dispatch_sentinel)
+  drv.status_success
+end
+
+@[export("WskReleaseProviderNPI")]
+@[callconv("winapi")]
+@[nogc]
+def wsk_release_provider_npi(_wsk_registration: Ptr[WskRegistration]?) -> Void
+end

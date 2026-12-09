@@ -1,0 +1,568 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka DirectX Media Objects (MSDMO, DSDMO, MP3DMOD) COM Engine & Registry.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "audio_input/ai_pool" as pool
+
+@[repr(C)]
+struct DmoMediaType
+  majortype: Guid
+  subtype: Guid
+  b_fixed_size_samples: I32
+  b_temporal_compression: I32
+  l_sample_size: U32
+  formattype: Guid
+  p_unk: Ptr[Void]?
+  cb_format: U32
+  pb_format: Ptr[U8]?
+end
+
+struct DmoRegEntry
+  used: Bool
+  clsid: Guid
+  category: Guid
+  name: StaticArray[U16, 64]
+end
+
+@[repr(C)]
+struct IEnumDMOVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  dmo_next: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Guid]?, Ptr[Ptr[U16]?]?, Ptr[U32]?) -> I32
+  skip: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  reset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  clone: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> I32
+end
+
+@[repr(C)]
+struct IMediaObjectVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_stream_count: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32], Ptr[U32]) -> I32
+  get_input_stream_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[U32]) -> I32
+  get_output_stream_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[U32]) -> I32
+  get_input_type: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[DmoMediaType]?) -> I32
+  get_output_type: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[DmoMediaType]?) -> I32
+  set_input_type: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[DmoMediaType]?, U32) -> I32
+  set_output_type: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[DmoMediaType]?, U32) -> I32
+  get_input_current_type: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[DmoMediaType]?) -> I32
+  get_output_current_type: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[DmoMediaType]?) -> I32
+  get_input_size_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[U32], Ptr[U32], Ptr[U32]) -> I32
+  get_output_size_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[U32], Ptr[U32]) -> I32
+  get_input_max_latency: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[I64]) -> I32
+  set_input_max_latency: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, I64) -> I32
+  flush: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  discontinuity: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  allocate_streaming_resources: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  free_streaming_resources: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  get_input_status: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[U32]) -> I32
+  process_input: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?, U32, I64, I64) -> I32
+  process_output: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Void]?, Ptr[U32]) -> I32
+  lock: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32) -> I32
+end
+
+const max_dmo_format_buf: Usize = 256
+const max_dmo_allocs: Usize = 32
+const max_dmo_reg: Usize = 32
+const dmo_e_no_more_items: I32 = bitcast[I32](0x80040206.to_u32)
+
+g_dmo_lock: U32 = 0
+g_dmo_fmt_bufs: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero() # 32 * 256
+g_dmo_fmt_used: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+g_dmo_mt_pool: StaticArray[DmoMediaType, 32] = StaticArray[DmoMediaType, 32].zero()
+g_dmo_mt_used: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+g_dmo_registry: StaticArray[DmoRegEntry, 32] = StaticArray[DmoRegEntry, 32].zero()
+
+@[nogc]
+def mo_init_media_type_impl(pmt: Ptr[DmoMediaType]?, cb_format: U32) -> I32
+  if pmt == nil
+    return abi.e_pointer
+  end
+  mt = bitcast[Ptr[DmoMediaType]](pmt)
+  mt.* = DmoMediaType.zero()
+  if cb_format == 0
+    return abi.s_ok
+  end
+  if cb_format.to_usize > max_dmo_format_buf
+    return abi.e_outofmemory
+  end
+
+  abi.spin_lock(&g_dmo_lock)
+  i: Usize = 0
+  while i < max_dmo_allocs
+    if g_dmo_fmt_used[i] == 0
+      g_dmo_fmt_used[i] = 1
+      buf_p = &g_dmo_fmt_bufs[i * max_dmo_format_buf]
+      pool.zero_bytes(buf_p, max_dmo_format_buf)
+      mt.cb_format = cb_format
+      mt.pb_format = bitcast[Ptr[U8]?](buf_p)
+      abi.spin_unlock(&g_dmo_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dmo_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def mo_free_media_type_impl(pmt: Ptr[DmoMediaType]?) -> I32
+  if pmt == nil
+    return abi.e_pointer
+  end
+  mt = bitcast[Ptr[DmoMediaType]](pmt)
+  if mt.pb_format != nil
+    addr = bitcast[Usize](mt.pb_format)
+    abi.spin_lock(&g_dmo_lock)
+    i: Usize = 0
+    while i < max_dmo_allocs
+      if g_dmo_fmt_used[i] != 0 and addr == bitcast[Usize](&g_dmo_fmt_bufs[i * max_dmo_format_buf])
+        g_dmo_fmt_used[i] = 0
+        break
+      end
+      i += 1
+    end
+    abi.spin_unlock(&g_dmo_lock)
+  end
+  mt.pb_format = nil
+  mt.cb_format = 0
+  abi.s_ok
+end
+
+@[nogc]
+def mo_copy_media_type_impl(dst: Ptr[DmoMediaType]?, src: Ptr[DmoMediaType]?) -> I32
+  if dst == nil or src == nil
+    return abi.e_pointer
+  end
+  d = bitcast[Ptr[DmoMediaType]](dst)
+  s = bitcast[Ptr[DmoMediaType]](src)
+  hr = mo_init_media_type_impl(dst, s.cb_format)
+  if hr != abi.s_ok
+    return hr
+  end
+  saved_pb = d.pb_format
+  d.* = s.*
+  d.pb_format = saved_pb
+  if s.cb_format > 0 and s.pb_format != nil and saved_pb != nil
+    n = pool.min_usize(s.cb_format.to_usize, max_dmo_format_buf)
+    pool.copy_bytes(bitcast[Ptr[U8]](saved_pb), bitcast[Ptr[U8]](s.pb_format), n)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def mo_create_media_type_impl(ppmt: Ptr[Ptr[DmoMediaType]?]?, cb_format: U32) -> I32
+  if ppmt == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[DmoMediaType]?]](ppmt)
+  abi.spin_lock(&g_dmo_lock)
+  slot: I64 = -1
+  i: Usize = 0
+  while i < max_dmo_allocs
+    if g_dmo_mt_used[i] == 0
+      g_dmo_mt_used[i] = 1
+      slot = i.to_i64
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dmo_lock)
+  if slot < 0
+    return abi.e_outofmemory
+  end
+  idx = slot.to_usize
+  hr = mo_init_media_type_impl(&g_dmo_mt_pool[idx], cb_format)
+  if hr != abi.s_ok
+    abi.spin_lock(&g_dmo_lock)
+    g_dmo_mt_used[idx] = 0
+    abi.spin_unlock(&g_dmo_lock)
+    return hr
+  end
+  out.* = bitcast[Ptr[DmoMediaType]?](&g_dmo_mt_pool[idx])
+  abi.s_ok
+end
+
+@[nogc]
+def mo_delete_media_type_impl(pmt: Ptr[DmoMediaType]?) -> I32
+  if pmt == nil
+    return abi.e_pointer
+  end
+  _ = mo_free_media_type_impl(pmt)
+  addr = bitcast[Usize](pmt)
+  abi.spin_lock(&g_dmo_lock)
+  i: Usize = 0
+  while i < max_dmo_allocs
+    if g_dmo_mt_used[i] != 0 and addr == bitcast[Usize](&g_dmo_mt_pool[i])
+      g_dmo_mt_used[i] = 0
+      abi.spin_unlock(&g_dmo_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dmo_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def dmo_register_impl(sz_name: Ptr[U16]?, clsid: Ptr[Guid]?, cat: Ptr[Guid]?) -> I32
+  if clsid == nil or cat == nil
+    return abi.e_invalidarg
+  end
+  cid = bitcast[Ptr[Guid]](clsid)
+  cguid = bitcast[Ptr[Guid]](cat)
+  abi.spin_lock(&g_dmo_lock)
+  i: Usize = 0
+  while i < max_dmo_reg
+    if !g_dmo_registry[i].used or abi.guid_eql(&g_dmo_registry[i].clsid, cid)
+      g_dmo_registry[i].used = true
+      g_dmo_registry[i].clsid = cid.*
+      g_dmo_registry[i].category = cguid.*
+      pool.zero_bytes(bitcast[Ptr[U8]](&g_dmo_registry[i].name[0]), 128)
+      if sz_name != nil
+        np = bitcast[Ptr[U16]](sz_name)
+        n = pool.min_usize(utf16.len_w(sz_name), 63)
+        k: Usize = 0
+        while k < n
+          g_dmo_registry[i].name[k] = np[k]
+          k += 1
+        end
+      end
+      abi.spin_unlock(&g_dmo_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dmo_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def dmo_unregister_impl(clsid: Ptr[Guid]?, cat: Ptr[Guid]?) -> I32
+  if clsid == nil
+    return abi.e_invalidarg
+  end
+  cid = bitcast[Ptr[Guid]](clsid)
+  abi.spin_lock(&g_dmo_lock)
+  i: Usize = 0
+  while i < max_dmo_reg
+    if g_dmo_registry[i].used and abi.guid_eql(&g_dmo_registry[i].clsid, cid)
+      g_dmo_registry[i].used = false
+      abi.spin_unlock(&g_dmo_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_dmo_lock)
+  abi.s_false
+end
+
+# IEnumDMO
+@[callconv("winapi")]
+@[nogc]
+def enum_dmo_next(
+  self_p: Ptr[Void],
+  c_items: U32,
+  p_clsid: Ptr[Guid]?,
+  p_names: Ptr[Ptr[U16]?]?,
+  p_fetched: Ptr[U32]?
+) -> I32
+  hdr = pool.header_from_ptr(self_p)
+  fetched: U32 = 0
+  abi.spin_lock(&g_dmo_lock)
+  cursor = hdr.misc0.to_usize
+  while cursor < max_dmo_reg and fetched < c_items
+    if g_dmo_registry[cursor].used
+      fi = fetched.to_usize
+      if p_clsid != nil
+        bitcast[Ptr[Guid]](p_clsid)[fi] = g_dmo_registry[cursor].clsid
+      end
+      if p_names != nil
+        bitcast[Ptr[Ptr[U16]?]](p_names)[fi] = bitcast[Ptr[U16]?](&g_dmo_registry[cursor].name[0])
+      end
+      fetched += 1
+    end
+    cursor += 1
+  end
+  hdr.misc0 = cursor.to_u32
+  abi.spin_unlock(&g_dmo_lock)
+  if p_fetched != nil
+    bitcast[Ptr[U32]](p_fetched).* = fetched
+  end
+  if fetched == c_items
+    return abi.s_ok
+  end
+  abi.s_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def enum_dmo_skip(self_p: Ptr[Void], n: U32) -> I32
+  hdr = pool.header_from_ptr(self_p)
+  rem = 0xFFFFFFFF - hdr.misc0
+  if n > rem
+    hdr.misc0 = 0xFFFFFFFF
+  else
+    hdr.misc0 += n
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def enum_dmo_reset(self_p: Ptr[Void]) -> I32
+  pool.header_from_ptr(self_p).misc0 = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def enum_dmo_clone(self_p: Ptr[Void], pp_enum: Ptr[Ptr[Void]?]) -> I32
+  obj = pool.alloc_com_object(pool.ck_dmo_enum, bitcast[Ptr[Void]](&g_enum_dmo_vtbl))
+  if obj == nil
+    pp_enum.* = nil
+    return abi.e_outofmemory
+  end
+  op = bitcast[Ptr[AiComHeader]](obj)
+  op.misc0 = pool.header_from_ptr(self_p).misc0
+  pp_enum.* = bitcast[Ptr[Void]?](op)
+  abi.s_ok
+end
+
+g_enum_dmo_vtbl: IEnumDMOVtbl = IEnumDMOVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &enum_dmo_next,
+  &enum_dmo_skip,
+  &enum_dmo_reset,
+  &enum_dmo_clone
+)
+
+@[nogc]
+def create_dmo_enum() -> Ptr[AiComHeader]?
+  pool.alloc_com_object(pool.ck_dmo_enum, bitcast[Ptr[Void]](&g_enum_dmo_vtbl))
+end
+
+# IMediaObject
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_stream_count(self_p: Ptr[Void], p_in: Ptr[U32], p_out: Ptr[U32]) -> I32
+  p_in.* = 1
+  p_out.* = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_stream_info(self_p: Ptr[Void], idx: U32, p_flags: Ptr[U32]) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  p_flags.* = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_type(self_p: Ptr[Void], idx: U32, type_idx: U32, pmt: Ptr[DmoMediaType]?) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  if type_idx > 0
+    return dmo_e_no_more_items
+  end
+  if pmt != nil
+    bitcast[Ptr[DmoMediaType]](pmt).* = DmoMediaType.zero()
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_set_type(self_p: Ptr[Void], idx: U32, pmt: Ptr[DmoMediaType]?, flags: U32) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  pool.header_from_ptr(self_p).flags = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_curr_type(self_p: Ptr[Void], idx: U32, pmt: Ptr[DmoMediaType]?) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  if pool.header_from_ptr(self_p).flags == 0
+    return pool.dmo_e_type_not_set
+  end
+  if pmt != nil
+    bitcast[Ptr[DmoMediaType]](pmt).* = DmoMediaType.zero()
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_size_info(self_p: Ptr[Void], idx: U32, p_size: Ptr[U32], p_lookahead: Ptr[U32], p_align: Ptr[U32]) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  p_size.* = 4096
+  p_lookahead.* = 0
+  p_align.* = 4
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_out_size_info(self_p: Ptr[Void], idx: U32, p_size: Ptr[U32], p_align: Ptr[U32]) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  p_size.* = 4096
+  p_align.* = 4
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_latency(self_p: Ptr[Void], idx: U32, p_lat: Ptr[I64]) -> I32
+  p_lat.* = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_set_latency(self_p: Ptr[Void], idx: U32, lat: I64) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_ok0(self_p: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_ok1(self_p: Ptr[Void], arg: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_get_input_status(self_p: Ptr[Void], idx: U32, p_flags: Ptr[U32]) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  p_flags.* = 1 # DMO_INPUT_STATUSF_ACCEPT_DATA
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_process_input(self_p: Ptr[Void], idx: U32, p_buf: Ptr[Void]?, flags: U32, rt_ts: I64, rt_len: I64) -> I32
+  if idx != 0
+    return pool.dmo_e_invalidstreamindex
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_process_output(self_p: Ptr[Void], flags: U32, c_bufs: U32, p_bufs: Ptr[Void]?, p_status: Ptr[U32]) -> I32
+  p_status.* = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_lock(self_p: Ptr[Void], b_lock: I32) -> I32
+  abi.s_ok
+end
+
+g_dmo_vtbl: IMediaObjectVtbl = IMediaObjectVtbl.new(
+  &pool.com_query_interface,
+  &pool.com_add_ref,
+  &pool.com_release,
+  &dmo_get_stream_count,
+  &dmo_get_stream_info,
+  &dmo_get_stream_info,
+  &dmo_get_type,
+  &dmo_get_type,
+  &dmo_set_type,
+  &dmo_set_type,
+  &dmo_get_curr_type,
+  &dmo_get_curr_type,
+  &dmo_get_size_info,
+  &dmo_get_out_size_info,
+  &dmo_get_latency,
+  &dmo_set_latency,
+  &dmo_ok0,
+  &dmo_ok1,
+  &dmo_ok0,
+  &dmo_ok0,
+  &dmo_get_input_status,
+  &dmo_process_input,
+  &dmo_process_output,
+  &dmo_lock
+)
+
+@[nogc]
+def create_dmo_object(effect_id: U32) -> Ptr[AiComHeader]?
+  obj = pool.alloc_com_object(pool.ck_dmo_object, bitcast[Ptr[Void]](&g_dmo_vtbl))
+  if obj == nil
+    return nil
+  end
+  op = bitcast[Ptr[AiComHeader]](obj)
+  op.misc0 = effect_id
+  op
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dmo_factory_create_instance(
+  self_p: Ptr[Void],
+  outer: Ptr[Void]?,
+  riid: Ptr[Void]?,
+  ppv: Ptr[Ptr[Void]?]
+) -> I32
+  if outer != nil
+    ppv.* = nil
+    return abi.class_e_noaggregation
+  end
+  eff_id = pool.header_from_ptr(self_p).misc0
+  obj = create_dmo_object(eff_id)
+  if obj == nil
+    ppv.* = nil
+    return abi.e_outofmemory
+  end
+  ppv.* = bitcast[Ptr[Void]?](obj)
+  abi.s_ok
+end
+
+g_dmo_factory_vtbl: AiClassFactoryVtbl = pool.make_class_factory(&dmo_factory_create_instance)
+
+@[nogc]
+def dmo_dll_get_class_object(effect_id: U32, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  fac = pool.alloc_com_object(pool.ck_class_factory, bitcast[Ptr[Void]](&g_dmo_factory_vtbl))
+  if fac == nil
+    out.* = nil
+    return abi.e_outofmemory
+  end
+  fp = bitcast[Ptr[AiComHeader]](fac)
+  fp.misc0 = effect_id
+  out.* = bitcast[Ptr[Void]?](fp)
+  abi.s_ok
+end

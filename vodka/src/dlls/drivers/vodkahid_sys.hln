@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka HID Minidriver (vodkahid.sys).
+# Provides handle-addressed HID minidriver instances with independent input,
+# output, and feature report buffers.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const max_instances: Usize = 16
+const max_buf: Usize = 64
+
+struct HidMinidriverInstance
+  in_use: Bool
+  vendor_id: U16
+  product_id: U16
+  in_len: U32
+  in_buf: StaticArray[U8, 64]
+  out_len: U32
+  out_buf: StaticArray[U8, 64]
+  feat_len: U32
+  feat_buf: StaticArray[U8, 64]
+end
+
+g_lock: U32 = 0
+g_instances: StaticArray[HidMinidriverInstance, 16] = StaticArray[HidMinidriverInstance, 16].zero()
+
+@[nogc]
+def find_inst_locked(handle: Usize) -> Ptr[HidMinidriverInstance]?
+  if handle < 0x56480001
+    return nil
+  end
+  idx = handle - 0x56480001
+  if idx >= max_instances or !g_instances[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[HidMinidriverInstance]?](&g_instances[idx])
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaHidMinidriverCreate")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_hid_minidriver_create(vendor_id: U16, product_id: U16, out_handle: Ptr[Usize]?) -> I32
+  if out_handle == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_instances
+    slot = &g_instances[idx]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[HidMinidriverInstance]())
+      slot.in_use = true
+      slot.vendor_id = vendor_id
+      slot.product_id = product_id
+      slot.in_len = 8
+      slot.feat_len = 8
+      st.write_u16_le(&slot.feat_buf[0], vendor_id)
+      st.write_u16_le(&slot.feat_buf[2], product_id)
+      out.* = 0x56480001 + idx
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("VodkaHidReadReport")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_hid_read_report(handle: Usize, out_buf: Ptr[U8]?, out_len: U32, bytes_read: Ptr[U32]?) -> I32
+  if out_buf == nil
+    return drv.status_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  ip = find_inst_locked(handle)
+  if ip == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  inst = bitcast[Ptr[HidMinidriverInstance]](ip)
+  n = st.min_usize(out_len.to_usize, inst.in_len.to_usize)
+  st.mem_copy(bitcast[Ptr[U8]](out_buf), &inst.in_buf[0], n)
+  abi.spin_unlock(&g_lock)
+  if bytes_read != nil
+    bitcast[Ptr[U32]](bytes_read).* = n.to_u32
+  end
+  drv.status_success
+end
+
+@[export("VodkaHidWriteReport")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_hid_write_report(handle: Usize, in_buf: Ptr[U8]?, in_len: U32, bytes_written: Ptr[U32]?) -> I32
+  if in_buf == nil or in_len == 0 or in_len.to_usize > max_buf
+    return drv.status_invalid_parameter
+  end
+  src = bitcast[Ptr[U8]](in_buf)
+  abi.spin_lock(&g_lock)
+  ip = find_inst_locked(handle)
+  if ip == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  inst = bitcast[Ptr[HidMinidriverInstance]](ip)
+  st.mem_copy(&inst.out_buf[0], src, in_len.to_usize)
+  inst.out_len = in_len
+  st.mem_copy(&inst.in_buf[0], src, in_len.to_usize)
+  inst.in_len = in_len
+  abi.spin_unlock(&g_lock)
+  if bytes_written != nil
+    bitcast[Ptr[U32]](bytes_written).* = in_len
+  end
+  drv.status_success
+end
+
+@[export("VodkaHidGetFeature")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_hid_get_feature(handle: Usize, report_id: U8, out_buf: Ptr[U8]?, out_len: U32, bytes_returned: Ptr[U32]?) -> I32
+  if out_buf == nil
+    return drv.status_invalid_parameter
+  end
+  if out_len == 0
+    return drv.status_buffer_too_small
+  end
+  abi.spin_lock(&g_lock)
+  ip = find_inst_locked(handle)
+  if ip == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  inst = bitcast[Ptr[HidMinidriverInstance]](ip)
+  dst = bitcast[Ptr[U8]](out_buf)
+  n = st.min_usize(out_len.to_usize, inst.feat_len.to_usize)
+  st.mem_copy(dst, &inst.feat_buf[0], n)
+  dst[0] = report_id
+  abi.spin_unlock(&g_lock)
+  if bytes_returned != nil
+    bitcast[Ptr[U32]](bytes_returned).* = n.to_u32
+  end
+  drv.status_success
+end

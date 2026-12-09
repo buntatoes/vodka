@@ -1,0 +1,840 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared IEEE CRC-32, Adler-32, container detection, and BMP/PNG/TGA/ICO/DDS
+# codecs and header inspectors for Imaging DLLs.
+
+import "core/sec_types" as sec
+import "imaging/img_math" as im
+
+# ============================================================================
+# Codec Errors & Container Format IDs
+# ============================================================================
+
+const codec_ok: I32 = 0
+const codec_too_small: I32 = -1
+const codec_invalid_signature: I32 = -2
+const codec_unsupported_format: I32 = -3
+const codec_invalid_header: I32 = -4
+const codec_crc_mismatch: I32 = -5
+const codec_buffer_too_small: I32 = -6
+const codec_corrupt_data: I32 = -7
+
+const container_unknown: U8 = 0
+const container_bmp: U8 = 1
+const container_png: U8 = 2
+const container_tga: U8 = 3
+const container_ico: U8 = 4
+const container_dds: U8 = 5
+
+const tag_ihdr: U32 = 0x49484452
+const tag_plte: U32 = 0x504C5445
+const tag_idat: U32 = 0x49444154
+const tag_iend: U32 = 0x49454E44
+const tag_dds: U32 = 0x44445320
+
+struct ImageDims
+  width: U32
+  height: U32
+end
+
+struct BmpInfo
+  width: U32
+  height: U32
+  top_down: Bool
+  bpp: U16
+  compression: U32
+  pixel_offset: U32
+  image_size: U32
+end
+
+struct PngInfo
+  width: U32
+  height: U32
+  bit_depth: U8
+  color_type: U8
+  compression: U8
+  filter: U8
+  interlace: U8
+  has_ihdr: Bool
+  has_plte: Bool
+  has_iend: Bool
+  idat_chunk_count: U32
+  idat_total_len: Usize
+  plte_count: Usize
+  plte_entries: StaticArray[U8, 768]
+end
+
+struct TgaInfo
+  id_length: U8
+  color_map_type: U8
+  image_type: U8
+  width: U16
+  height: U16
+  pixel_depth: U8
+  descriptor: U8
+end
+
+struct IcoInfo
+  resource_type: U16
+  image_count: U16
+  first_width: U32
+  first_height: U32
+  first_bpp: U16
+end
+
+struct DdsInfo
+  width: U32
+  height: U32
+  depth: U32
+  mipmap_count: U32
+  flags: U32
+  pf_flags: U32
+  fourcc: StaticArray[U8, 4]
+  rgb_bit_count: U32
+end
+
+# ============================================================================
+# IEEE CRC-32 & Adler-32
+# ============================================================================
+
+@[nogc]
+def crc32_update(initial: U32, data: Ptr[U8], len: Usize) -> U32
+  crc = initial
+  i: Usize = 0
+  while i < len
+    crc ^= data[i].to_u32
+    bit: U32 = 0
+    while bit < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      bit += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def crc32(data: Ptr[U8], len: Usize) -> U32
+  crc32_update(0xFFFFFFFF, data, len) ^ 0xFFFFFFFF
+end
+
+@[nogc]
+def adler32_update(initial: U32, data: Ptr[U8], len: Usize) -> U32
+  s1 = initial & 0xFFFF
+  s2 = (initial >> 16) & 0xFFFF
+  i: Usize = 0
+  while i < len
+    s1 = (s1 + data[i].to_u32) % 65521
+    s2 = (s2 + s1) % 65521
+    i += 1
+  end
+  (s2 << 16) | s1
+end
+
+@[nogc]
+def adler32(data: Ptr[U8], len: Usize) -> U32
+  adler32_update(1, data, len)
+end
+
+@[nogc]
+def is_png_signature(data: Ptr[U8], len: Usize) -> Bool
+  if len < 8
+    return false
+  end
+  data[0] == 0x89 and data[1] == 80 and data[2] == 78 and data[3] == 71 and data[4] == 13 and data[5] == 10 and data[6] == 26 and data[7] == 10
+end
+
+@[nogc]
+def write_png_signature(dst: Ptr[U8], off: Usize) -> Void
+  dst[off + 0] = 0x89
+  dst[off + 1] = 80
+  dst[off + 2] = 78
+  dst[off + 3] = 71
+  dst[off + 4] = 13
+  dst[off + 5] = 10
+  dst[off + 6] = 26
+  dst[off + 7] = 10
+end
+
+@[nogc]
+def detect_image_format(data_opt: Ptr[U8]?, len: Usize) -> U8
+  if data_opt == nil
+    return container_unknown
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  if is_png_signature(data, len)
+    return container_png
+  end
+  if len >= 2 and data[0] == 66 and data[1] == 77
+    return container_bmp
+  end
+  if len >= 4 and im.read_be_u32(data, 0) == tag_dds
+    return container_dds
+  end
+  if len >= 6 and im.read_le_u16(data, 0) == 0 and (im.read_le_u16(data, 2) == 1 or im.read_le_u16(data, 2) == 2) and im.read_le_u16(data, 4) > 0
+    return container_ico
+  end
+  if len >= 18 and (data[2] == 2 or data[2] == 3 or data[2] == 10)
+    return container_tga
+  end
+  container_unknown
+end
+
+# ============================================================================
+# BMP Codec
+# ============================================================================
+
+@[nogc]
+def inspect_bmp(data_opt: Ptr[U8]?, len: Usize, out: Ptr[BmpInfo]) -> I32
+  if data_opt == nil or len < 54
+    return codec_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  if data[0] != 66 or data[1] != 77
+    return codec_invalid_signature
+  end
+  pixel_offset = im.read_le_u32(data, 10)
+  dib_size = im.read_le_u32(data, 14)
+  if dib_size < 40 or len < 14 + dib_size.to_usize
+    return codec_invalid_header
+  end
+  raw_w = im.read_le_i32(data, 18)
+  raw_h = im.read_le_i32(data, 22)
+  if raw_w <= 0 or raw_h == 0
+    return codec_invalid_header
+  end
+  planes = im.read_le_u16(data, 26)
+  bpp = im.read_le_u16(data, 28)
+  compression = im.read_le_u32(data, 30)
+  img_size = im.read_le_u32(data, 34)
+  if planes != 1
+    return codec_invalid_header
+  end
+  if bpp != 24 and bpp != 32
+    return codec_unsupported_format
+  end
+  if compression != 0 and compression != 3
+    return codec_unsupported_format
+  end
+  top_down = raw_h < 0
+  height: U32 = 0
+  if top_down
+    height = (0 - raw_h).to_u32
+  else
+    height = raw_h.to_u32
+  end
+  out.* = BmpInfo.new(raw_w.to_u32, height, top_down, bpp, compression, pixel_offset, img_size)
+  codec_ok
+end
+
+@[nogc]
+def decode_bmp_to_rgba(data_opt: Ptr[U8]?, len: Usize, dst_opt: Ptr[U8]?, dst_len: Usize, dims_out: Ptr[ImageDims]) -> I32
+  if data_opt == nil
+    return codec_too_small
+  end
+  if dst_opt == nil
+    return codec_buffer_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  dst_rgba = bitcast[Ptr[U8]](dst_opt)
+  info = BmpInfo.zero()
+  rc = inspect_bmp(data, len, &info)
+  if rc != codec_ok
+    return rc
+  end
+  pixel_count = info.width.to_usize * info.height.to_usize
+  if dst_len < pixel_count * 4
+    return codec_buffer_too_small
+  end
+  src_bpp = (info.bpp / 8).to_usize
+  raw_row = info.width.to_usize * src_bpp
+  row_stride = ((raw_row + 3) / 4) * 4
+  needed_end = info.pixel_offset.to_usize + row_stride * info.height.to_usize
+  if len < needed_end
+    return codec_corrupt_data
+  end
+
+  y: Usize = 0
+  while y < info.height.to_usize
+    src_y: Usize = 0
+    if info.top_down
+      src_y = y
+    else
+      src_y = info.height.to_usize - 1 - y
+    end
+    src_row_off = info.pixel_offset.to_usize + src_y * row_stride
+    dst_row_off = y * info.width.to_usize * 4
+    x: Usize = 0
+    while x < info.width.to_usize
+      sp = src_row_off + x * src_bpp
+      dp = dst_row_off + x * 4
+      dst_rgba[dp + 0] = data[sp + 2]
+      dst_rgba[dp + 1] = data[sp + 1]
+      dst_rgba[dp + 2] = data[sp + 0]
+      if src_bpp == 4
+        dst_rgba[dp + 3] = data[sp + 3]
+      else
+        dst_rgba[dp + 3] = 255
+      end
+      x += 1
+    end
+    y += 1
+  end
+  dims_out.* = ImageDims.new(info.width, info.height)
+  codec_ok
+end
+
+@[nogc]
+def encode_bmp_from_rgba(width: U32, height: U32, src_opt: Ptr[U8]?, src_len: Usize, bpp: U16, dst_opt: Ptr[U8]?, dst_len: Usize, written_out: Ptr[Usize]) -> I32
+  if width == 0 or height == 0
+    return codec_invalid_header
+  end
+  if bpp != 24 and bpp != 32
+    return codec_unsupported_format
+  end
+  need_src = width.to_usize * height.to_usize * 4
+  if src_opt == nil or src_len < need_src
+    return codec_too_small
+  end
+  dst_bpp = (bpp / 8).to_usize
+  raw_row = width.to_usize * dst_bpp
+  row_stride = ((raw_row + 3) / 4) * 4
+  pixel_bytes = row_stride * height.to_usize
+  total_size = 54 + pixel_bytes
+  if dst_opt == nil or dst_len < total_size
+    return codec_buffer_too_small
+  end
+  src_rgba = bitcast[Ptr[U8]](src_opt)
+  dst_buf = bitcast[Ptr[U8]](dst_opt)
+  sec.mem_zero(dst_buf, total_size)
+
+  dst_buf[0] = 66
+  dst_buf[1] = 77
+  im.write_le_u32(dst_buf, 2, total_size.to_u32)
+  im.write_le_u32(dst_buf, 10, 54)
+  im.write_le_u32(dst_buf, 14, 40)
+  im.write_le_u32(dst_buf, 18, width)
+  im.write_le_u32(dst_buf, 22, height)
+  im.write_le_u16(dst_buf, 26, 1)
+  im.write_le_u16(dst_buf, 28, bpp)
+  im.write_le_u32(dst_buf, 30, 0)
+  im.write_le_u32(dst_buf, 34, pixel_bytes.to_u32)
+  im.write_le_u32(dst_buf, 38, 2835)
+  im.write_le_u32(dst_buf, 42, 2835)
+
+  y: Usize = 0
+  while y < height.to_usize
+    dst_y = height.to_usize - 1 - y
+    dst_row = 54 + dst_y * row_stride
+    src_row = y * width.to_usize * 4
+    x: Usize = 0
+    while x < width.to_usize
+      sp = src_row + x * 4
+      dp = dst_row + x * dst_bpp
+      dst_buf[dp + 0] = src_rgba[sp + 2]
+      dst_buf[dp + 1] = src_rgba[sp + 1]
+      dst_buf[dp + 2] = src_rgba[sp + 0]
+      if dst_bpp == 4
+        dst_buf[dp + 3] = src_rgba[sp + 3]
+      end
+      x += 1
+    end
+    y += 1
+  end
+  written_out.* = total_size
+  codec_ok
+end
+
+# ============================================================================
+# PNG Parser, Stored-Deflate Decoder & Stored-Deflate Encoder
+# ============================================================================
+
+@[nogc]
+def inspect_png(data_opt: Ptr[U8]?, len: Usize, out: Ptr[PngInfo]) -> I32
+  if data_opt == nil or len < 8 + 12 + 13 + 12
+    return codec_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  if !is_png_signature(data, len)
+    return codec_invalid_signature
+  end
+  info = PngInfo.zero()
+  pos: Usize = 8
+  while pos + 12 <= len
+    chunk_len = im.read_be_u32(data, pos).to_usize
+    if pos + 12 + chunk_len > len
+      return codec_corrupt_data
+    end
+    chunk_tag = im.read_be_u32(data, pos + 4)
+    expected_crc = im.read_be_u32(data, pos + 8 + chunk_len)
+    calc_crc = crc32(sec.ptr_add(data, pos + 4), 4 + chunk_len)
+    if calc_crc != expected_crc
+      return codec_crc_mismatch
+    end
+    payload = sec.ptr_add(data, pos + 8)
+
+    if chunk_tag == tag_ihdr
+      if chunk_len != 13
+        return codec_invalid_header
+      end
+      info.width = im.read_be_u32(payload, 0)
+      info.height = im.read_be_u32(payload, 4)
+      info.bit_depth = payload[8]
+      info.color_type = payload[9]
+      info.compression = payload[10]
+      info.filter = payload[11]
+      info.interlace = payload[12]
+      info.has_ihdr = true
+      if info.width == 0 or info.height == 0
+        return codec_invalid_header
+      end
+    elsif chunk_tag == tag_plte
+      if (chunk_len % 3) != 0
+        return codec_corrupt_data
+      end
+      info.has_plte = true
+      entries = im.min_usize(256, chunk_len / 3)
+      info.plte_count = entries
+      i: Usize = 0
+      while i < entries
+        info.plte_entries[i * 3 + 0] = payload[i * 3 + 0]
+        info.plte_entries[i * 3 + 1] = payload[i * 3 + 1]
+        info.plte_entries[i * 3 + 2] = payload[i * 3 + 2]
+        i += 1
+      end
+    elsif chunk_tag == tag_idat
+      info.idat_chunk_count += 1
+      info.idat_total_len += chunk_len
+    elsif chunk_tag == tag_iend
+      info.has_iend = true
+      pos += 12 + chunk_len
+      break
+    end
+    pos += 12 + chunk_len
+  end
+  if !info.has_ihdr or !info.has_iend
+    return codec_invalid_header
+  end
+  out.* = info
+  codec_ok
+end
+
+@[nogc]
+def paeth_predictor(a: U8, b: U8, c: U8) -> U8
+  ia = a.to_i32
+  ib = b.to_i32
+  ic = c.to_i32
+  p = ia + ib - ic
+  pa = im.abs_i32(p - ia)
+  pb = im.abs_i32(p - ib)
+  pc = im.abs_i32(p - ic)
+  if pa <= pb and pa <= pc
+    return a
+  end
+  if pb <= pc
+    return b
+  end
+  c
+end
+
+@[nogc]
+def write_png_chunk(dst: Ptr[U8], dst_len: Usize, pos: Usize, tag: U32, payload_opt: Ptr[U8]?, payload_len: Usize, pos_out: Ptr[Usize]) -> I32
+  need = 12 + payload_len
+  if pos + need > dst_len
+    return codec_buffer_too_small
+  end
+  im.write_be_u32(dst, pos, payload_len.to_u32)
+  im.write_be_u32(dst, pos + 4, tag)
+  if payload_len > 0 and payload_opt != nil
+    sec.mem_copy(sec.ptr_add(dst, pos + 8), bitcast[Ptr[U8]](payload_opt), payload_len)
+  end
+  c = crc32(sec.ptr_add(dst, pos + 4), 4 + payload_len)
+  im.write_be_u32(dst, pos + 8 + payload_len, c)
+  pos_out.* = pos + need
+  codec_ok
+end
+
+@[nogc]
+def encode_png_from_rgba(width: U32, height: U32, src_opt: Ptr[U8]?, src_len: Usize, dst_opt: Ptr[U8]?, dst_len: Usize, written_out: Ptr[Usize]) -> I32
+  if width == 0 or height == 0
+    return codec_invalid_header
+  end
+  row_bytes = width.to_usize * 4
+  if src_opt == nil or src_len < row_bytes * height.to_usize
+    return codec_too_small
+  end
+  raw_len = (1 + row_bytes) * height.to_usize
+  max_block: Usize = 65535
+  num_blocks = (raw_len + max_block - 1) / max_block
+  zlib_len = 2 + raw_len + num_blocks * 5 + 4
+  total_need = 8 + (12 + 13) + (12 + zlib_len) + 12
+  if dst_opt == nil or dst_len < total_need
+    return codec_buffer_too_small
+  end
+  src_rgba = bitcast[Ptr[U8]](src_opt)
+  dst_buf = bitcast[Ptr[U8]](dst_opt)
+
+  write_png_signature(dst_buf, 0)
+  pos: Usize = 8
+
+  ihdr: StaticArray[U8, 13] = StaticArray[U8, 13].zero()
+  im.write_be_u32(&ihdr[0], 0, width)
+  im.write_be_u32(&ihdr[0], 4, height)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  rc = write_png_chunk(dst_buf, dst_len, pos, tag_ihdr, &ihdr[0], 13, &pos)
+  if rc != codec_ok
+    return rc
+  end
+
+  idat_len_pos = pos
+  im.write_be_u32(dst_buf, idat_len_pos, zlib_len.to_u32)
+  im.write_be_u32(dst_buf, pos + 4, tag_idat)
+  zpos = pos + 8
+  dst_buf[zpos] = 0x78
+  dst_buf[zpos + 1] = 0x01
+  zpos += 2
+
+  adler: U32 = 1
+  raw_remaining = raw_len
+  cur_y: Usize = 0
+  cur_in_row: Usize = 0
+  row_span = 1 + row_bytes
+
+  while raw_remaining > 0
+    blk_len = im.min_usize(raw_remaining, max_block)
+    is_final: U8 = 0
+    if blk_len == raw_remaining
+      is_final = 1
+    end
+    dst_buf[zpos] = is_final
+    len16 = blk_len.to_u16
+    nlen16 = len16 ^ 0xFFFF.to_u16
+    im.write_le_u16(dst_buf, zpos + 1, len16)
+    im.write_le_u16(dst_buf, zpos + 3, nlen16)
+    zpos += 5
+
+    block_start = zpos
+    written: Usize = 0
+    while written < blk_len
+      if cur_in_row == 0
+        dst_buf[zpos] = 0
+        zpos += 1
+        written += 1
+        cur_in_row = 1
+      else
+        avail_row = row_span - cur_in_row
+        avail_blk = blk_len - written
+        take = im.min_usize(avail_row, avail_blk)
+        src_off = cur_y * row_bytes + (cur_in_row - 1)
+        sec.mem_copy(sec.ptr_add(dst_buf, zpos), sec.ptr_add(src_rgba, src_off), take)
+        zpos += take
+        written += take
+        cur_in_row += take
+        if cur_in_row >= row_span
+          cur_in_row = 0
+          cur_y += 1
+        end
+      end
+    end
+    adler = adler32_update(adler, sec.ptr_add(dst_buf, block_start), zpos - block_start)
+    raw_remaining -= blk_len
+  end
+
+  im.write_be_u32(dst_buf, zpos, adler)
+  zpos += 4
+  idat_crc = crc32(sec.ptr_add(dst_buf, idat_len_pos + 4), zpos - (idat_len_pos + 4))
+  im.write_be_u32(dst_buf, zpos, idat_crc)
+  pos = zpos + 4
+
+  rc2 = write_png_chunk(dst_buf, dst_len, pos, tag_iend, nil, 0, &pos)
+  if rc2 != codec_ok
+    return rc2
+  end
+  written_out.* = pos
+  codec_ok
+end
+
+@[nogc]
+def decode_stored_png_to_rgba(
+  data_opt: Ptr[U8]?,
+  len: Usize,
+  dst_opt: Ptr[U8]?,
+  dst_len: Usize,
+  scratch_opt: Ptr[U8]?,
+  scratch_len: Usize,
+  dims_out: Ptr[ImageDims]
+) -> I32
+  if data_opt == nil
+    return codec_too_small
+  end
+  if dst_opt == nil or scratch_opt == nil
+    return codec_buffer_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  dst_rgba = bitcast[Ptr[U8]](dst_opt)
+  scratch = bitcast[Ptr[U8]](scratch_opt)
+
+  info = PngInfo.zero()
+  rc = inspect_png(data, len, &info)
+  if rc != codec_ok
+    return rc
+  end
+  if info.bit_depth != 8 or info.interlace != 0
+    return codec_unsupported_format
+  end
+  channels: Usize = 0
+  if info.color_type == 0 or info.color_type == 3
+    channels = 1
+  elsif info.color_type == 2
+    channels = 3
+  elsif info.color_type == 4
+    channels = 2
+  elsif info.color_type == 6
+    channels = 4
+  else
+    return codec_unsupported_format
+  end
+
+  pixel_count = info.width.to_usize * info.height.to_usize
+  if dst_len < pixel_count * 4
+    return codec_buffer_too_small
+  end
+  row_bytes = info.width.to_usize * channels
+  raw_need = (1 + row_bytes) * info.height.to_usize
+  if scratch_len < info.idat_total_len + raw_need
+    return codec_buffer_too_small
+  end
+
+  zbuf = scratch
+  zoff: Usize = 0
+  pos: Usize = 8
+  while pos + 12 <= len
+    chunk_len = im.read_be_u32(data, pos).to_usize
+    chunk_tag = im.read_be_u32(data, pos + 4)
+    if chunk_tag == tag_idat
+      sec.mem_copy(sec.ptr_add(zbuf, zoff), sec.ptr_add(data, pos + 8), chunk_len)
+      zoff += chunk_len
+    elsif chunk_tag == tag_iend
+      break
+    end
+    pos += 12 + chunk_len
+  end
+  if zoff < 6
+    return codec_corrupt_data
+  end
+  cmf_flg = (zbuf[0].to_u16 << 8) | zbuf[1].to_u16
+  if (zbuf[0] & 0x0F) != 8 or (cmf_flg % 31) != 0
+    return codec_corrupt_data
+  end
+
+  raw = sec.ptr_add(scratch, info.idat_total_len)
+  zi: Usize = 2
+  ro: Usize = 0
+  while zi < zoff - 4
+    hdr = zbuf[zi]
+    zi += 1
+    bfinal = (hdr & 1) != 0
+    btype = (hdr >> 1) & 3
+    if btype != 0
+      return codec_unsupported_format
+    end
+    if zi + 4 > zoff - 4
+      return codec_corrupt_data
+    end
+    blk_len = im.read_le_u16(zbuf, zi).to_usize
+    blk_nlen = im.read_le_u16(zbuf, zi + 2)
+    zi += 4
+    if blk_len.to_u16 != (blk_nlen ^ 0xFFFF.to_u16)
+      return codec_corrupt_data
+    end
+    if zi + blk_len > zoff - 4 or ro + blk_len > raw_need
+      return codec_corrupt_data
+    end
+    sec.mem_copy(sec.ptr_add(raw, ro), sec.ptr_add(zbuf, zi), blk_len)
+    zi += blk_len
+    ro += blk_len
+    if bfinal
+      break
+    end
+  end
+  if ro < raw_need
+    return codec_corrupt_data
+  end
+
+  expected_adler = im.read_be_u32(zbuf, zoff - 4)
+  if adler32(raw, ro) != expected_adler
+    return codec_crc_mismatch
+  end
+
+  y: Usize = 0
+  while y < info.height.to_usize
+    row_off = y * (1 + row_bytes)
+    filter_type = raw[row_off]
+    cur = sec.ptr_add(raw, row_off + 1)
+    has_prev = y > 0
+    prev = raw
+    if has_prev
+      prev = sec.ptr_add(raw, (y - 1) * (1 + row_bytes) + 1)
+    end
+
+    i: Usize = 0
+    while i < row_bytes
+      left: U8 = 0
+      if i >= channels
+        left = cur[i - channels]
+      end
+      up: U8 = 0
+      if has_prev
+        up = prev[i]
+      end
+      up_left: U8 = 0
+      if has_prev and i >= channels
+        up_left = prev[i - channels]
+      end
+      if filter_type == 0
+        cur[i] = cur[i]
+      elsif filter_type == 1
+        cur[i] = ((cur[i].to_u32 + left.to_u32) & 0xFF).to_u8
+      elsif filter_type == 2
+        cur[i] = ((cur[i].to_u32 + up.to_u32) & 0xFF).to_u8
+      elsif filter_type == 3
+        avg = ((left.to_u32 + up.to_u32) >> 1) & 0xFF
+        cur[i] = ((cur[i].to_u32 + avg) & 0xFF).to_u8
+      elsif filter_type == 4
+        pp = paeth_predictor(left, up, up_left).to_u32
+        cur[i] = ((cur[i].to_u32 + pp) & 0xFF).to_u8
+      else
+        return codec_corrupt_data
+      end
+      i += 1
+    end
+
+    dst_row = y * info.width.to_usize * 4
+    x: Usize = 0
+    while x < info.width.to_usize
+      dp = dst_row + x * 4
+      if info.color_type == 0
+        g = cur[x]
+        dst_rgba[dp + 0] = g
+        dst_rgba[dp + 1] = g
+        dst_rgba[dp + 2] = g
+        dst_rgba[dp + 3] = 255
+      elsif info.color_type == 2
+        dst_rgba[dp + 0] = cur[x * 3 + 0]
+        dst_rgba[dp + 1] = cur[x * 3 + 1]
+        dst_rgba[dp + 2] = cur[x * 3 + 2]
+        dst_rgba[dp + 3] = 255
+      elsif info.color_type == 3
+        pidx = cur[x].to_usize
+        if pidx < info.plte_count
+          dst_rgba[dp + 0] = info.plte_entries[pidx * 3 + 0]
+          dst_rgba[dp + 1] = info.plte_entries[pidx * 3 + 1]
+          dst_rgba[dp + 2] = info.plte_entries[pidx * 3 + 2]
+        else
+          dst_rgba[dp + 0] = 0
+          dst_rgba[dp + 1] = 0
+          dst_rgba[dp + 2] = 0
+        end
+        dst_rgba[dp + 3] = 255
+      elsif info.color_type == 4
+        g = cur[x * 2 + 0]
+        dst_rgba[dp + 0] = g
+        dst_rgba[dp + 1] = g
+        dst_rgba[dp + 2] = g
+        dst_rgba[dp + 3] = cur[x * 2 + 1]
+      elsif info.color_type == 6
+        dst_rgba[dp + 0] = cur[x * 4 + 0]
+        dst_rgba[dp + 1] = cur[x * 4 + 1]
+        dst_rgba[dp + 2] = cur[x * 4 + 2]
+        dst_rgba[dp + 3] = cur[x * 4 + 3]
+      end
+      x += 1
+    end
+    y += 1
+  end
+  dims_out.* = ImageDims.new(info.width, info.height)
+  codec_ok
+end
+
+# ============================================================================
+# TGA, ICO, DDS Inspectors
+# ============================================================================
+
+@[nogc]
+def inspect_tga(data_opt: Ptr[U8]?, len: Usize, out: Ptr[TgaInfo]) -> I32
+  if data_opt == nil or len < 18
+    return codec_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  width = im.read_le_u16(data, 12)
+  height = im.read_le_u16(data, 14)
+  bpp = data[16]
+  if width == 0 or height == 0 or (bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32)
+    return codec_invalid_header
+  end
+  out.* = TgaInfo.new(data[0], data[1], data[2], width, height, bpp, data[17])
+  codec_ok
+end
+
+@[nogc]
+def inspect_ico(data_opt: Ptr[U8]?, len: Usize, out: Ptr[IcoInfo]) -> I32
+  if data_opt == nil or len < 22
+    return codec_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  reserved = im.read_le_u16(data, 0)
+  res_type = im.read_le_u16(data, 2)
+  count = im.read_le_u16(data, 4)
+  if reserved != 0 or (res_type != 1 and res_type != 2) or count == 0
+    return codec_invalid_signature
+  end
+  w: U32 = 256
+  if data[6] != 0
+    w = data[6].to_u32
+  end
+  h: U32 = 256
+  if data[7] != 0
+    h = data[7].to_u32
+  end
+  bpp = im.read_le_u16(data, 12)
+  out.* = IcoInfo.new(res_type, count, w, h, bpp)
+  codec_ok
+end
+
+@[nogc]
+def inspect_dds(data_opt: Ptr[U8]?, len: Usize, out: Ptr[DdsInfo]) -> I32
+  if data_opt == nil or len < 128
+    return codec_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  if im.read_be_u32(data, 0) != tag_dds
+    return codec_invalid_signature
+  end
+  hdr_size = im.read_le_u32(data, 4)
+  if hdr_size != 124
+    return codec_invalid_header
+  end
+  flags = im.read_le_u32(data, 8)
+  height = im.read_le_u32(data, 12)
+  width = im.read_le_u32(data, 16)
+  depth = im.read_le_u32(data, 24)
+  mipmap_count = im.read_le_u32(data, 28)
+  pf_size = im.read_le_u32(data, 76)
+  if pf_size != 32
+    return codec_invalid_header
+  end
+  pf_flags = im.read_le_u32(data, 80)
+  fourcc: StaticArray[U8, 4] = [data[84], data[85], data[86], data[87]]
+  rgb_bit_count = im.read_le_u32(data, 88)
+  out.* = DdsInfo.new(width, height, depth, mipmap_count, flags, pf_flags, fourcc, rgb_bit_count)
+  codec_ok
+end

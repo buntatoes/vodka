@@ -1,0 +1,1495 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# OpenMP 2.0/3.0 (`vcomp*`) user API, locks, fork, static/dynamic loops, sections, atomics, reductions.
+
+import "common/pe_abi" as abi
+import "concrt/concrt_types" as ct
+import "concrt/concrt_sched" as cs
+
+const max_omp_threads: I32 = 64
+const max_omp_locks: Usize = 256
+const max_omp_critsects: Usize = 128
+const max_team_slots: Usize = 16
+
+const vcomp_dynamic_flag_increment: U32 = 0x01
+const vcomp_dynamic_flag_unsigned: U32 = 0x02
+const vcomp_dynamic_flag_guided: U32 = 0x20
+const vcomp_dynamic_flag_dynamic: U32 = 0x40
+
+const red_op_add: U32 = 1
+const red_op_sub: U32 = 2
+const red_op_mul: U32 = 3
+const red_op_bit_and: U32 = 4
+const red_op_bit_or: U32 = 5
+const red_op_bit_xor: U32 = 6
+const red_op_log_and: U32 = 7
+const red_op_log_or: U32 = 8
+
+@[repr(C)]
+struct OmpLockSlot
+  in_use: U32
+  is_nested: U32
+  locked: U32
+  owner_id: U32
+  nest_count: U32
+  magic: U32
+end
+
+struct DynamicLoopState
+  lock: U32
+  first_val: I64
+  step_val: I64
+  total_iters: U64
+  next_iter: U64
+  chunk_size: U64
+  is_guided: Bool
+  is_unsigned: Bool
+  is_64bit: Bool
+  active: Bool
+end
+
+struct SectionsState
+  lock: U32
+  next_idx: I32
+  total: I32
+end
+
+struct StaticSimpleResult
+  valid: Bool
+  begin_val: I64
+  end_val: I64
+end
+
+struct StaticChunkResult
+  loops: U32
+  begin_val: I64
+  end_val: I64
+  last_chunk: I64
+  stride: I64
+end
+
+g_omp_lock_pool_guard: U32 = 0
+g_omp_lock_pool: StaticArray[OmpLockSlot, 256] = StaticArray[OmpLockSlot, 256].zero()
+
+g_omp_cs_guard: U32 = 0
+g_omp_critsects: StaticArray[U32, 128] = StaticArray[U32, 128].zero()
+g_omp_critsects_used: Usize = 0
+
+g_omp_num_threads: U32 = ct.default_processor_count
+g_omp_next_num_threads: U32 = 0
+g_omp_active_threads: U32 = 1
+g_omp_thread_num: U32 = 0
+g_omp_parallel_depth: U32 = 0
+g_omp_dynamic: U32 = 0
+g_omp_nested: U32 = 0
+g_omp_barrier_count: U32 = 0
+g_omp_flush_count: U32 = 0
+g_omp_ordered_depth: U32 = 0
+g_omp_copyprivate_ptr: Ptr[Void]? = nil
+
+g_team_single_claimed: U32 = 0
+g_thread_single_seq: U32 = 0
+
+g_team_dyn_initialized: U32 = 0
+g_thread_dyn_seq: U32 = 0
+g_current_dyn_slot: Usize = 0
+g_dyn_loops: StaticArray[DynamicLoopState, 16] = StaticArray[DynamicLoopState, 16].zero()
+
+g_team_sec_initialized: U32 = 0
+g_thread_sec_seq: U32 = 0
+g_current_sec_slot: Usize = 0
+g_sections: StaticArray[SectionsState, 16] = StaticArray[SectionsState, 16].zero()
+
+@[nogc]
+def current_omp_owner_id() -> U32
+  (&g_omp_thread_num).atomic_load() + 1
+end
+
+# =============================================================================
+# OpenMP User API
+# =============================================================================
+
+@[nogc]
+def omp_set_num_threads(num_threads: I32) -> Void
+  if num_threads <= 0
+    return
+  end
+  (&g_omp_num_threads).atomic_store(ct.min_i32(num_threads, max_omp_threads).to_u32)
+end
+
+@[nogc]
+def omp_get_num_threads() -> I32
+  (&g_omp_active_threads).atomic_load().to_i32
+end
+
+@[nogc]
+def omp_get_max_threads() -> I32
+  (&g_omp_num_threads).atomic_load().to_i32
+end
+
+@[nogc]
+def omp_get_thread_num() -> I32
+  (&g_omp_thread_num).atomic_load().to_i32
+end
+
+@[nogc]
+def omp_get_num_procs() -> I32
+  cs.get_processor_count().to_i32
+end
+
+@[nogc]
+def omp_in_parallel() -> I32
+  depth = (&g_omp_parallel_depth).atomic_load()
+  active = (&g_omp_active_threads).atomic_load()
+  if depth > 0 and active > 1
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def omp_set_dynamic(dynamic_threads: I32) -> Void
+  v: U32 = 0
+  if dynamic_threads != 0
+    v = 1
+  end
+  (&g_omp_dynamic).atomic_store(v)
+end
+
+@[nogc]
+def omp_get_dynamic() -> I32
+  (&g_omp_dynamic).atomic_load().to_i32
+end
+
+@[nogc]
+def omp_set_nested(nested: I32) -> Void
+  v: U32 = 0
+  if nested != 0
+    v = 1
+  end
+  (&g_omp_nested).atomic_store(v)
+end
+
+@[nogc]
+def omp_get_nested() -> I32
+  (&g_omp_nested).atomic_load().to_i32
+end
+
+@[nogc]
+def alloc_omp_lock_slot(is_nested: Bool) -> Ptr[OmpLockSlot]?
+  abi.spin_lock(&g_omp_lock_pool_guard)
+  i: Usize = 0
+  while i < max_omp_locks
+    slot = &g_omp_lock_pool[i]
+    if slot.in_use == 0
+      slot.in_use = 1
+      slot.is_nested = 0
+      if is_nested
+        slot.is_nested = 1
+      end
+      slot.locked = 0
+      slot.owner_id = 0
+      slot.nest_count = 0
+      slot.magic = 0x4F4D504C
+      abi.spin_unlock(&g_omp_lock_pool_guard)
+      return bitcast[Ptr[OmpLockSlot]?](slot)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_omp_lock_pool_guard)
+  nil
+end
+
+@[nogc]
+def resolve_omp_lock_slot(lock_cell: Ptr[Ptr[Void]?]?) -> Ptr[OmpLockSlot]?
+  if lock_cell == nil
+    return nil
+  end
+  raw = bitcast[Ptr[Ptr[Void]?]](lock_cell)[0]
+  if raw == nil
+    return nil
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](raw)
+  if slot.magic != 0x4F4D504C or slot.in_use == 0
+    return nil
+  end
+  bitcast[Ptr[OmpLockSlot]?](slot)
+end
+
+@[nogc]
+def omp_init_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  if lock_cell == nil
+    return
+  end
+  bitcast[Ptr[Ptr[Void]?]](lock_cell)[0] = bitcast[Ptr[Void]?](alloc_omp_lock_slot(false))
+end
+
+@[nogc]
+def omp_destroy_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  if lock_cell == nil
+    return
+  end
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp != nil
+    slot = bitcast[Ptr[OmpLockSlot]](sp)
+    abi.spin_lock(&g_omp_lock_pool_guard)
+    slot.in_use = 0
+    slot.locked = 0
+    slot.owner_id = 0
+    slot.nest_count = 0
+    abi.spin_unlock(&g_omp_lock_pool_guard)
+  end
+  bitcast[Ptr[Ptr[Void]?]](lock_cell)[0] = nil
+end
+
+@[nogc]
+def omp_set_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp == nil
+    return
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](sp)
+  abi.spin_lock(&slot.locked)
+  slot.owner_id = current_omp_owner_id()
+  slot.nest_count = 1
+end
+
+@[nogc]
+def omp_unset_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp == nil
+    return
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](sp)
+  slot.owner_id = 0
+  slot.nest_count = 0
+  abi.spin_unlock(&slot.locked)
+end
+
+@[nogc]
+def omp_test_lock(lock_cell: Ptr[Ptr[Void]?]?) -> I32
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp == nil
+    return 0
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](sp)
+  if (&slot.locked).atomic_cas(0, 1)
+    slot.owner_id = current_omp_owner_id()
+    slot.nest_count = 1
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def omp_init_nest_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  if lock_cell == nil
+    return
+  end
+  bitcast[Ptr[Ptr[Void]?]](lock_cell)[0] = bitcast[Ptr[Void]?](alloc_omp_lock_slot(true))
+end
+
+@[nogc]
+def omp_destroy_nest_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  omp_destroy_lock(lock_cell)
+end
+
+@[nogc]
+def omp_set_nest_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp == nil
+    return
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](sp)
+  me = current_omp_owner_id()
+  if (&slot.locked).atomic_load() != 0 and slot.owner_id == me
+    slot.nest_count += 1
+    return
+  end
+  abi.spin_lock(&slot.locked)
+  slot.owner_id = me
+  slot.nest_count = 1
+end
+
+@[nogc]
+def omp_unset_nest_lock(lock_cell: Ptr[Ptr[Void]?]?) -> Void
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp == nil
+    return
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](sp)
+  if slot.nest_count > 1
+    slot.nest_count -= 1
+    return
+  end
+  slot.nest_count = 0
+  slot.owner_id = 0
+  abi.spin_unlock(&slot.locked)
+end
+
+@[nogc]
+def omp_test_nest_lock(lock_cell: Ptr[Ptr[Void]?]?) -> I32
+  sp = resolve_omp_lock_slot(lock_cell)
+  if sp == nil
+    return 0
+  end
+  slot = bitcast[Ptr[OmpLockSlot]](sp)
+  me = current_omp_owner_id()
+  if (&slot.locked).atomic_load() != 0 and slot.owner_id == me
+    slot.nest_count += 1
+    return slot.nest_count.to_i32
+  end
+  if (&slot.locked).atomic_cas(0, 1)
+    slot.owner_id = me
+    slot.nest_count = 1
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def omp_get_wtime() -> F64
+  ct.clock_read_micros().to_f64 * 0.000001
+end
+
+@[nogc]
+def omp_get_wtick() -> F64
+  0.000001
+end
+
+# =============================================================================
+# Region, Barrier & Critsect
+# =============================================================================
+
+@[nogc]
+def vcomp_fork_call_wrapper(wrapper: Ptr[Void]?, nargs: I32, args: Ptr[Usize]?) -> Void
+  if wrapper == nil
+    return
+  end
+  count: Usize = 0
+  if nargs > 0
+    count = ct.min_usize(nargs.to_usize, 12)
+  end
+  if args == nil or count == 0
+    f0 = bitcast[@[nogc] @[callconv("c")] Fn() -> Void](wrapper)
+    f0()
+    return
+  end
+  a = bitcast[Ptr[Usize]](args)
+  if count == 1
+    f1 = bitcast[@[nogc] @[callconv("c")] Fn(Usize) -> Void](wrapper)
+    f1(a[0])
+  elsif count == 2
+    f2 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize) -> Void](wrapper)
+    f2(a[0], a[1])
+  elsif count == 3
+    f3 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize) -> Void](wrapper)
+    f3(a[0], a[1], a[2])
+  elsif count == 4
+    f4 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f4(a[0], a[1], a[2], a[3])
+  elsif count == 5
+    f5 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f5(a[0], a[1], a[2], a[3], a[4])
+  elsif count == 6
+    f6 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f6(a[0], a[1], a[2], a[3], a[4], a[5])
+  elsif count == 7
+    f7 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f7(a[0], a[1], a[2], a[3], a[4], a[5], a[6])
+  elsif count == 8
+    f8 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+  elsif count == 9
+    f9 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f9(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
+  elsif count == 10
+    f10 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f10(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9])
+  elsif count == 11
+    f11 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f11(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10])
+  else
+    f12 = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize, Usize) -> Void](wrapper)
+    f12(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11])
+  end
+end
+
+@[nogc]
+def vcomp_fork_impl(ifval: I32, nargs: I32, wrapper: Ptr[Void]?, args: Ptr[Usize]?) -> Void
+  if wrapper == nil
+    return
+  end
+  count: I32 = 0
+  if nargs > 0
+    count = ct.min_i32(nargs, 12)
+  end
+
+  prev_active = (&g_omp_active_threads).atomic_load()
+  prev_tid = (&g_omp_thread_num).atomic_load()
+  prev_depth = (&g_omp_parallel_depth).atomic_load()
+  prev_single = g_team_single_claimed
+  prev_dyn = g_team_dyn_initialized
+  prev_sec = g_team_sec_initialized
+  prev_cp = g_omp_copyprivate_ptr
+
+  next_override = (&g_omp_next_num_threads).atomic_xchg(0)
+  team_size: U32 = 1
+  if ifval != 0
+    if prev_depth == 0 or (&g_omp_nested).atomic_load() != 0
+      req = (&g_omp_num_threads).atomic_load()
+      if next_override > 0
+        req = next_override
+      end
+      if req > 0
+        team_size = ct.min_u32(req, max_omp_threads.to_u32)
+      end
+    end
+  end
+
+  (&g_omp_parallel_depth).atomic_store(prev_depth + 1)
+  (&g_omp_active_threads).atomic_store(team_size)
+  g_team_single_claimed = 0
+  g_team_dyn_initialized = 0
+  g_team_sec_initialized = 0
+  g_omp_copyprivate_ptr = nil
+
+  tid: U32 = 0
+  while tid < team_size
+    (&g_omp_thread_num).atomic_store(tid)
+    g_thread_single_seq = 0
+    g_thread_dyn_seq = 0
+    g_thread_sec_seq = 0
+    vcomp_fork_call_wrapper(wrapper, count, args)
+    tid += 1
+  end
+
+  g_omp_copyprivate_ptr = prev_cp
+  g_team_sec_initialized = prev_sec
+  g_team_dyn_initialized = prev_dyn
+  g_team_single_claimed = prev_single
+  (&g_omp_thread_num).atomic_store(prev_tid)
+  (&g_omp_active_threads).atomic_store(prev_active)
+  (&g_omp_parallel_depth).atomic_store(prev_depth)
+end
+
+@[nogc]
+def vcomp_barrier() -> Void
+  _ = (&g_omp_barrier_count).atomic_add(1)
+end
+
+@[nogc]
+def vcomp_flush() -> Void
+  _ = (&g_omp_flush_count).atomic_add(1)
+end
+
+@[nogc]
+def vcomp_single_begin(_tc: I32) -> I32
+  if (&g_omp_parallel_depth).atomic_load() == 0
+    return 1
+  end
+  seq = g_thread_single_seq
+  g_thread_single_seq += 1
+  if seq >= g_team_single_claimed
+    g_team_single_claimed = seq + 1
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def vcomp_single_end() -> Void
+  vcomp_flush()
+end
+
+@[nogc]
+def vcomp_master_begin() -> I32
+  if omp_get_thread_num() == 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def vcomp_enter_critsect(critsect: Ptr[Ptr[Void]?]?) -> Void
+  if critsect == nil
+    return
+  end
+  cell = bitcast[Ptr[Ptr[Void]?]](critsect)
+  if cell[0] == nil
+    abi.spin_lock(&g_omp_cs_guard)
+    if cell[0] == nil and g_omp_critsects_used < max_omp_critsects
+      slot = &g_omp_critsects[g_omp_critsects_used]
+      g_omp_critsects_used += 1
+      slot[0] = 0
+      cell[0] = bitcast[Ptr[Void]?](slot)
+    end
+    abi.spin_unlock(&g_omp_cs_guard)
+  end
+  if cell[0] != nil
+    abi.spin_lock(bitcast[Ptr[U32]](cell[0]))
+  end
+end
+
+@[nogc]
+def vcomp_leave_critsect(critsect: Ptr[Ptr[Void]?]?) -> Void
+  if critsect == nil
+    return
+  end
+  raw = bitcast[Ptr[Ptr[Void]?]](critsect)[0]
+  if raw != nil
+    abi.spin_unlock(bitcast[Ptr[U32]](raw))
+  end
+end
+
+@[nogc]
+def vcomp_ordered_begin() -> Void
+  _ = (&g_omp_ordered_depth).atomic_add(1)
+end
+
+@[nogc]
+def vcomp_ordered_end() -> Void
+  if (&g_omp_ordered_depth).atomic_load() > 0
+    _ = (&g_omp_ordered_depth).atomic_sub(1)
+  end
+end
+
+@[nogc]
+def vcomp_copyprivate_broadcast(src: Ptr[Void]?) -> Void
+  g_omp_copyprivate_ptr = src
+end
+
+@[nogc]
+def vcomp_copyprivate_receive() -> Ptr[Void]?
+  g_omp_copyprivate_ptr
+end
+
+@[nogc]
+def vcomp_set_num_threads(num_threads: I32) -> Void
+  if num_threads <= 0
+    return
+  end
+  (&g_omp_next_num_threads).atomic_store(ct.min_i32(num_threads, max_omp_threads).to_u32)
+end
+
+# =============================================================================
+# Loop Schedulers & Sections (Pure 32-bit-safe U64 divmod)
+# =============================================================================
+
+@[nogc]
+def compute_total_iterations(first: I64, last: I64, step: I64, ascending: Bool, is_unsigned: Bool) -> U64
+  if step == 0
+    return 0
+  end
+  if is_unsigned
+    f = bitcast[U64](first)
+    l = bitcast[U64](last)
+    if ascending
+      if step < 0 or f > l
+        return 0
+      end
+      return ct.u64_div(l - f, step.to_u64) + 1
+    else
+      if step > 0 or f < l
+        return 0
+      end
+      astep = 0.to_u64 - bitcast[U64](step)
+      return ct.u64_div(f - l, astep) + 1
+    end
+  end
+  if ascending
+    if step < 0 or first > last
+      return 0
+    end
+    span = bitcast[U64](last) - bitcast[U64](first)
+    return ct.u64_div(span, step.to_u64) + 1
+  end
+  if step > 0 or first < last
+    return 0
+  end
+  span_d = bitcast[U64](first) - bitcast[U64](last)
+  astep_d = 0.to_u64 - bitcast[U64](step)
+  ct.u64_div(span_d, astep_d) + 1
+end
+
+@[nogc]
+def static_simple_partition(first: I64, last: I64, step: I64, ascending: Bool, tid: U64, num_threads: U64) -> StaticSimpleResult
+  n = compute_total_iterations(first, last, step, ascending, false)
+  if n == 0 or num_threads == 0
+    return StaticSimpleResult.new(false, 1, 0)
+  end
+  rem: U64 = 0
+  base = ct.u64_divmod(n, num_threads, &rem)
+  my_count = base
+  if tid < rem
+    my_count = base + 1
+  end
+  if my_count == 0
+    return StaticSimpleResult.new(false, 1, 0)
+  end
+  start_iter: U64 = rem * (base + 1) + (tid - rem) * base
+  if tid < rem
+    start_iter = tid * (base + 1)
+  end
+  b = bitcast[I64](bitcast[U64](first) + start_iter * bitcast[U64](step))
+  e = bitcast[I64](bitcast[U64](first) + (start_iter + my_count - 1) * bitcast[U64](step))
+  StaticSimpleResult.new(true, b, e)
+end
+
+@[nogc]
+def vcomp_for_static_simple_init(first: I32, last: I32, step: I32, increment: I32, begin_out: Ptr[I32]?, end_out: Ptr[I32]?) -> Void
+  if begin_out == nil or end_out == nil
+    return
+  end
+  asc = increment != 0
+  tid = ct.max_i32(omp_get_thread_num(), 0).to_u64
+  nth = ct.max_i32(omp_get_num_threads(), 1).to_u64
+  part = static_simple_partition(first.to_i64, last.to_i64, step.to_i64, asc, tid, nth)
+  bo = bitcast[Ptr[I32]](begin_out)
+  eo = bitcast[Ptr[I32]](end_out)
+  if !part.valid
+    if asc
+      bo[0] = 1
+      eo[0] = 0
+    else
+      bo[0] = 0
+      eo[0] = 1
+    end
+    return
+  end
+  bo[0] = part.begin_val.to_i32
+  eo[0] = part.end_val.to_i32
+end
+
+@[nogc]
+def vcomp_for_static_simple_init_i8(first: I64, last: I64, step: I64, increment: I32, begin_out: Ptr[I64]?, end_out: Ptr[I64]?) -> Void
+  if begin_out == nil or end_out == nil
+    return
+  end
+  asc = increment != 0
+  tid = ct.max_i32(omp_get_thread_num(), 0).to_u64
+  nth = ct.max_i32(omp_get_num_threads(), 1).to_u64
+  part = static_simple_partition(first, last, step, asc, tid, nth)
+  bo = bitcast[Ptr[I64]](begin_out)
+  eo = bitcast[Ptr[I64]](end_out)
+  if !part.valid
+    if asc
+      bo[0] = 1
+      eo[0] = 0
+    else
+      bo[0] = 0
+      eo[0] = 1
+    end
+    return
+  end
+  bo[0] = part.begin_val
+  eo[0] = part.end_val
+end
+
+@[nogc]
+def static_chunked_partition(first: I64, last: I64, step: I64, chunk_raw: I64, tid: U64, num_threads: U64) -> StaticChunkResult
+  asc = step > 0
+  n = compute_total_iterations(first, last, step, asc, false)
+  empty_b: I64 = 0
+  empty_e: I64 = 1
+  if asc
+    empty_b = 1
+    empty_e = 0
+  end
+  if n == 0 or num_threads == 0
+    return StaticChunkResult.new(0, empty_b, empty_e, empty_e, 0)
+  end
+  c_size: U64 = 1
+  if chunk_raw > 0
+    c_size = chunk_raw.to_u64
+  end
+  num_chunks = ct.u64_div(n + c_size - 1, c_size)
+  stride_v = bitcast[I64]((num_threads * c_size) * bitcast[U64](step))
+  if tid >= num_chunks
+    return StaticChunkResult.new(0, empty_b, empty_e, empty_e, stride_v)
+  end
+  my_chunks = ct.u64_div(num_chunks - 1 - tid, num_threads) + 1
+  first_iter_idx = tid * c_size
+  first_end_idx = ct.min_u64(first_iter_idx + c_size - 1, n - 1)
+  last_chunk_idx = tid + (my_chunks - 1) * num_threads
+  last_end_idx = ct.min_u64((last_chunk_idx + 1) * c_size - 1, n - 1)
+  b = bitcast[I64](bitcast[U64](first) + first_iter_idx * bitcast[U64](step))
+  e = bitcast[I64](bitcast[U64](first) + first_end_idx * bitcast[U64](step))
+  lc = bitcast[I64](bitcast[U64](first) + last_end_idx * bitcast[U64](step))
+  StaticChunkResult.new(my_chunks.to_u32, b, e, lc, stride_v)
+end
+
+@[nogc]
+def vcomp_for_static_init(
+  first: I32, last: I32, step: I32, chunk: I32,
+  loops: Ptr[U32]?, begin_out: Ptr[I32]?, end_out: Ptr[I32]?, last_chunk: Ptr[I32]?, stride: Ptr[I32]?
+) -> Void
+  tid = ct.max_i32(omp_get_thread_num(), 0).to_u64
+  nth = ct.max_i32(omp_get_num_threads(), 1).to_u64
+  res = static_chunked_partition(first.to_i64, last.to_i64, step.to_i64, chunk.to_i64, tid, nth)
+  if loops != nil
+    bitcast[Ptr[U32]](loops)[0] = res.loops
+  end
+  if begin_out != nil
+    bitcast[Ptr[I32]](begin_out)[0] = res.begin_val.to_i32
+  end
+  if end_out != nil
+    bitcast[Ptr[I32]](end_out)[0] = res.end_val.to_i32
+  end
+  if last_chunk != nil
+    bitcast[Ptr[I32]](last_chunk)[0] = res.last_chunk.to_i32
+  end
+  if stride != nil
+    bitcast[Ptr[I32]](stride)[0] = res.stride.to_i32
+  end
+end
+
+@[nogc]
+def vcomp_for_static_init_i8(
+  first: I64, last: I64, step: I64, chunk: I64,
+  loops: Ptr[U32]?, begin_out: Ptr[I64]?, end_out: Ptr[I64]?, last_chunk: Ptr[I64]?, stride: Ptr[I64]?
+) -> Void
+  tid = ct.max_i32(omp_get_thread_num(), 0).to_u64
+  nth = ct.max_i32(omp_get_num_threads(), 1).to_u64
+  res = static_chunked_partition(first, last, step, chunk, tid, nth)
+  if loops != nil
+    bitcast[Ptr[U32]](loops)[0] = res.loops
+  end
+  if begin_out != nil
+    bitcast[Ptr[I64]](begin_out)[0] = res.begin_val
+  end
+  if end_out != nil
+    bitcast[Ptr[I64]](end_out)[0] = res.end_val
+  end
+  if last_chunk != nil
+    bitcast[Ptr[I64]](last_chunk)[0] = res.last_chunk
+  end
+  if stride != nil
+    bitcast[Ptr[I64]](stride)[0] = res.stride
+  end
+end
+
+@[nogc]
+def init_dynamic_loop_common(flags: U32, first_val: I64, last_val: I64, step_val: I64, chunk_raw: U64, is_64bit: Bool) -> Void
+  in_team = (&g_omp_parallel_depth).atomic_load() > 0
+  slot_idx: Usize = 0
+  should_init: Bool = true
+  if in_team
+    seq = g_thread_dyn_seq
+    g_thread_dyn_seq += 1
+    slot_idx = seq.to_usize % max_team_slots
+    if seq < g_team_dyn_initialized
+      should_init = false
+    else
+      g_team_dyn_initialized = seq + 1
+    end
+  end
+  g_current_dyn_slot = slot_idx
+  if !should_init
+    return
+  end
+
+  is_uns = (flags & vcomp_dynamic_flag_unsigned) != 0
+  asc = (flags & vcomp_dynamic_flag_increment) != 0
+  if step_val != 0
+    asc = step_val > 0
+  end
+  total = compute_total_iterations(first_val, last_val, step_val, asc, is_uns)
+
+  slot = &g_dyn_loops[slot_idx]
+  abi.spin_lock(&slot.lock)
+  slot.first_val = first_val
+  slot.step_val = step_val
+  slot.total_iters = total
+  slot.next_iter = 0
+  slot.chunk_size = 1
+  if chunk_raw > 0
+    slot.chunk_size = chunk_raw
+  end
+  slot.is_guided = (flags & vcomp_dynamic_flag_guided) != 0
+  slot.is_unsigned = is_uns
+  slot.is_64bit = is_64bit
+  slot.active = true
+  abi.spin_unlock(&slot.lock)
+end
+
+@[nogc]
+def vcomp_for_dynamic_init(flags: U32, first: U32, last: U32, step: I32, chunk: U32) -> Void
+  is_uns = (flags & vcomp_dynamic_flag_unsigned) != 0
+  fv = bitcast[I32](first).to_i64
+  lv = bitcast[I32](last).to_i64
+  if is_uns
+    fv = first.to_u64.to_i64
+    lv = last.to_u64.to_i64
+  end
+  init_dynamic_loop_common(flags, fv, lv, step.to_i64, chunk.to_u64, false)
+end
+
+@[nogc]
+def vcomp_for_dynamic_init_i8(flags: U32, first: U64, last: U64, step: I64, chunk: U64) -> Void
+  init_dynamic_loop_common(flags, bitcast[I64](first), bitcast[I64](last), step, chunk, true)
+end
+
+@[nogc]
+def next_dynamic_chunk_common(out_b: Ptr[U64], out_e: Ptr[U64]) -> Bool
+  slot = &g_dyn_loops[g_current_dyn_slot]
+  abi.spin_lock(&slot.lock)
+  if !slot.active or slot.next_iter >= slot.total_iters
+    abi.spin_unlock(&slot.lock)
+    return false
+  end
+  remaining = slot.total_iters - slot.next_iter
+  take = slot.chunk_size
+  if slot.is_guided
+    nth = ct.max_i32(omp_get_num_threads(), 1).to_u64
+    denom = 2 * nth
+    guided_chunk = ct.u64_div(remaining + denom - 1, denom)
+    take = ct.max_u64(slot.chunk_size, guided_chunk)
+  end
+  actual_take = ct.min_u64(remaining, take)
+  start_idx = slot.next_iter
+  end_idx = start_idx + actual_take - 1
+  slot.next_iter += actual_take
+  fv = bitcast[U64](slot.first_val)
+  sv = bitcast[U64](slot.step_val)
+  out_b[0] = fv + start_idx * sv
+  out_e[0] = fv + end_idx * sv
+  abi.spin_unlock(&slot.lock)
+  true
+end
+
+@[nogc]
+def vcomp_for_dynamic_next(begin_out: Ptr[U32]?, end_out: Ptr[U32]?) -> I32
+  b: U64 = 0
+  e: U64 = 0
+  if !next_dynamic_chunk_common(&b, &e)
+    return 0
+  end
+  if begin_out != nil
+    bitcast[Ptr[U32]](begin_out)[0] = (b & 0xFFFFFFFF).to_u32
+  end
+  if end_out != nil
+    bitcast[Ptr[U32]](end_out)[0] = (e & 0xFFFFFFFF).to_u32
+  end
+  1
+end
+
+@[nogc]
+def vcomp_for_dynamic_next_i8(begin_out: Ptr[U64]?, end_out: Ptr[U64]?) -> I32
+  b: U64 = 0
+  e: U64 = 0
+  if !next_dynamic_chunk_common(&b, &e)
+    return 0
+  end
+  if begin_out != nil
+    bitcast[Ptr[U64]](begin_out)[0] = b
+  end
+  if end_out != nil
+    bitcast[Ptr[U64]](end_out)[0] = e
+  end
+  1
+end
+
+@[nogc]
+def vcomp_sections_init(n: I32) -> Void
+  in_team = (&g_omp_parallel_depth).atomic_load() > 0
+  slot_idx: Usize = 0
+  should_init: Bool = true
+  if in_team
+    seq = g_thread_sec_seq
+    g_thread_sec_seq += 1
+    slot_idx = seq.to_usize % max_team_slots
+    if seq < g_team_sec_initialized
+      should_init = false
+    else
+      g_team_sec_initialized = seq + 1
+    end
+  end
+  g_current_sec_slot = slot_idx
+  if !should_init
+    return
+  end
+  slot = &g_sections[slot_idx]
+  abi.spin_lock(&slot.lock)
+  slot.next_idx = 0
+  slot.total = ct.max_i32(0, n)
+  abi.spin_unlock(&slot.lock)
+end
+
+@[nogc]
+def vcomp_sections_next() -> I32
+  slot = &g_sections[g_current_sec_slot]
+  abi.spin_lock(&slot.lock)
+  if slot.next_idx >= slot.total
+    abi.spin_unlock(&slot.lock)
+    return -1
+  end
+  idx = slot.next_idx
+  slot.next_idx += 1
+  abi.spin_unlock(&slot.lock)
+  idx
+end
+
+# =============================================================================
+# Atomic RMW Operations (52) & Reductions (10) via Striped Spinlocks
+# =============================================================================
+
+@[nogc]
+def atomic_i1_op(dst: Ptr[I8]?, val: I8, op: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I8]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == 1
+    p[0] = (p[0].to_i32 + val.to_i32).to_i8
+  elsif op == 2
+    p[0] = (p[0].to_i32 - val.to_i32).to_i8
+  elsif op == 3
+    p[0] = (p[0].to_i32 * val.to_i32).to_i8
+  elsif op == 4
+    if val != 0 and !(p[0] == -128 and val == -1)
+      p[0] = (p[0].to_i32 / val.to_i32).to_i8
+    end
+  elsif op == 5
+    p[0] = bitcast[I8](bitcast[U8](p[0]) & bitcast[U8](val))
+  elsif op == 6
+    p[0] = bitcast[I8](bitcast[U8](p[0]) | bitcast[U8](val))
+  elsif op == 7
+    p[0] = bitcast[I8](bitcast[U8](p[0]) ^ bitcast[U8](val))
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def atomic_i2_op(dst: Ptr[I16]?, val: I16, op: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I16]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == 1
+    p[0] = (p[0].to_i32 + val.to_i32).to_i16
+  elsif op == 2
+    p[0] = (p[0].to_i32 - val.to_i32).to_i16
+  elsif op == 3
+    p[0] = (p[0].to_i32 * val.to_i32).to_i16
+  elsif op == 4
+    if val != 0 and !(p[0] == -32768 and val == -1)
+      p[0] = (p[0].to_i32 / val.to_i32).to_i16
+    end
+  elsif op == 5
+    p[0] = bitcast[I16](bitcast[U16](p[0]) & bitcast[U16](val))
+  elsif op == 6
+    p[0] = bitcast[I16](bitcast[U16](p[0]) | bitcast[U16](val))
+  elsif op == 7
+    p[0] = bitcast[I16](bitcast[U16](p[0]) ^ bitcast[U16](val))
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def atomic_i4_op(dst: Ptr[I32]?, val: I32, op: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == 1
+    p[0] = bitcast[I32](bitcast[U32](p[0]) + bitcast[U32](val))
+  elsif op == 2
+    p[0] = bitcast[I32](bitcast[U32](p[0]) - bitcast[U32](val))
+  elsif op == 3
+    p[0] = bitcast[I32](bitcast[U32](p[0]) * bitcast[U32](val))
+  elsif op == 4
+    if val != 0 and !(p[0] == -2147483648 and val == -1)
+      p[0] = p[0] / val
+    end
+  elsif op == 5
+    p[0] = bitcast[I32](bitcast[U32](p[0]) & bitcast[U32](val))
+  elsif op == 6
+    p[0] = bitcast[I32](bitcast[U32](p[0]) | bitcast[U32](val))
+  elsif op == 7
+    p[0] = bitcast[I32](bitcast[U32](p[0]) ^ bitcast[U32](val))
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def atomic_i8_op(dst: Ptr[I64]?, val: I64, op: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == 1
+    p[0] = bitcast[I64](bitcast[U64](p[0]) + bitcast[U64](val))
+  elsif op == 2
+    p[0] = bitcast[I64](bitcast[U64](p[0]) - bitcast[U64](val))
+  elsif op == 3
+    p[0] = bitcast[I64](bitcast[U64](p[0]) * bitcast[U64](val))
+  elsif op == 4
+    if val != 0
+      neg_a = p[0] < 0
+      neg_b = val < 0
+      ua = bitcast[U64](p[0])
+      if neg_a
+        ua = 0.to_u64 - ua
+      end
+      ub = bitcast[U64](val)
+      if neg_b
+        ub = 0.to_u64 - ub
+      end
+      uq = ct.u64_div(ua, ub)
+      if neg_a != neg_b
+        p[0] = bitcast[I64](0.to_u64 - uq)
+      else
+        p[0] = bitcast[I64](uq)
+      end
+    end
+  elsif op == 5
+    p[0] = bitcast[I64](bitcast[U64](p[0]) & bitcast[U64](val))
+  elsif op == 6
+    p[0] = bitcast[I64](bitcast[U64](p[0]) | bitcast[U64](val))
+  elsif op == 7
+    p[0] = bitcast[I64](bitcast[U64](p[0]) ^ bitcast[U64](val))
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_div_u1(dst: Ptr[U8]?, val: U8) -> Void
+  if dst == nil or val == 0
+    return
+  end
+  p = bitcast[Ptr[U8]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] / val
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_div_u2(dst: Ptr[U16]?, val: U16) -> Void
+  if dst == nil or val == 0
+    return
+  end
+  p = bitcast[Ptr[U16]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] / val
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_div_u4(dst: Ptr[U32]?, val: U32) -> Void
+  if dst == nil or val == 0
+    return
+  end
+  p = bitcast[Ptr[U32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] / val
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_div_u8(dst: Ptr[U64]?, val: U64) -> Void
+  if dst == nil or val == 0
+    return
+  end
+  p = bitcast[Ptr[U64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = ct.u64_div(p[0], val)
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def atomic_r4_op(dst: Ptr[F32]?, val: F32, op: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[F32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == 1
+    p[0] = p[0] + val
+  elsif op == 2
+    p[0] = p[0] - val
+  elsif op == 3
+    p[0] = p[0] * val
+  elsif op == 4
+    p[0] = p[0] / val
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def atomic_r8_op(dst: Ptr[F64]?, val: F64, op: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[F64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == 1
+    p[0] = p[0] + val
+  elsif op == 2
+    p[0] = p[0] - val
+  elsif op == 3
+    p[0] = p[0] * val
+  elsif op == 4
+    p[0] = p[0] / val
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shl_i1(dst: Ptr[I8]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U8]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = (p[0].to_u32 << (shift & 7)).to_u8
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shl_i2(dst: Ptr[I16]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U16]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = (p[0].to_u32 << (shift & 15)).to_u16
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shl_i4(dst: Ptr[I32]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] << (shift & 31)
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shl_i8(dst: Ptr[I64]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] << (shift & 63).to_u64
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_i1(dst: Ptr[I8]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I8]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = (p[0].to_i32 >> (shift & 7)).to_i8
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_i2(dst: Ptr[I16]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I16]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = (p[0].to_i32 >> (shift & 15)).to_i16
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_i4(dst: Ptr[I32]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] >> (shift & 31)
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_i8(dst: Ptr[I64]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[I64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] >> (shift & 63).to_i64
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_u1(dst: Ptr[U8]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U8]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] >> (shift & 7).to_u8
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_u2(dst: Ptr[U16]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U16]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] >> (shift & 15).to_u16
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_u4(dst: Ptr[U32]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] >> (shift & 31)
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_atomic_shr_u8(dst: Ptr[U64]?, shift: U32) -> Void
+  if dst == nil
+    return
+  end
+  p = bitcast[Ptr[U64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  p[0] = p[0] >> (shift & 63).to_u64
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def decode_reduction_op(flags: U32) -> U32
+  high = (flags >> 8) & 0xF
+  if high != 0
+    return high
+  end
+  flags & 0xF
+end
+
+@[nogc]
+def vcomp_reduction_u1(flags: U32, dst: Ptr[U8]?, val: U8) -> Void
+  if dst == nil
+    return
+  end
+  op = decode_reduction_op(flags)
+  p = bitcast[Ptr[U8]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == red_op_add
+    p[0] = p[0] + val
+  elsif op == red_op_sub
+    p[0] = p[0] - val
+  elsif op == red_op_mul
+    p[0] = (p[0].to_u32 * val.to_u32).to_u8
+  elsif op == red_op_bit_and
+    p[0] = p[0] & val
+  elsif op == red_op_bit_or
+    p[0] = p[0] | val
+  elsif op == red_op_bit_xor
+    p[0] = p[0] ^ val
+  elsif op == red_op_log_and
+    if p[0] != 0 and val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  elsif op == red_op_log_or
+    if p[0] != 0 or val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_reduction_u2(flags: U32, dst: Ptr[U16]?, val: U16) -> Void
+  if dst == nil
+    return
+  end
+  op = decode_reduction_op(flags)
+  p = bitcast[Ptr[U16]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == red_op_add
+    p[0] = p[0] + val
+  elsif op == red_op_sub
+    p[0] = p[0] - val
+  elsif op == red_op_mul
+    p[0] = (p[0].to_u32 * val.to_u32).to_u16
+  elsif op == red_op_bit_and
+    p[0] = p[0] & val
+  elsif op == red_op_bit_or
+    p[0] = p[0] | val
+  elsif op == red_op_bit_xor
+    p[0] = p[0] ^ val
+  elsif op == red_op_log_and
+    if p[0] != 0 and val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  elsif op == red_op_log_or
+    if p[0] != 0 or val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_reduction_u4(flags: U32, dst: Ptr[U32]?, val: U32) -> Void
+  if dst == nil
+    return
+  end
+  op = decode_reduction_op(flags)
+  p = bitcast[Ptr[U32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == red_op_add
+    p[0] = p[0] + val
+  elsif op == red_op_sub
+    p[0] = p[0] - val
+  elsif op == red_op_mul
+    p[0] = p[0] * val
+  elsif op == red_op_bit_and
+    p[0] = p[0] & val
+  elsif op == red_op_bit_or
+    p[0] = p[0] | val
+  elsif op == red_op_bit_xor
+    p[0] = p[0] ^ val
+  elsif op == red_op_log_and
+    if p[0] != 0 and val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  elsif op == red_op_log_or
+    if p[0] != 0 or val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_reduction_u8(flags: U32, dst: Ptr[U64]?, val: U64) -> Void
+  if dst == nil
+    return
+  end
+  op = decode_reduction_op(flags)
+  p = bitcast[Ptr[U64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == red_op_add
+    p[0] = p[0] + val
+  elsif op == red_op_sub
+    p[0] = p[0] - val
+  elsif op == red_op_mul
+    p[0] = p[0] * val
+  elsif op == red_op_bit_and
+    p[0] = p[0] & val
+  elsif op == red_op_bit_or
+    p[0] = p[0] | val
+  elsif op == red_op_bit_xor
+    p[0] = p[0] ^ val
+  elsif op == red_op_log_and
+    if p[0] != 0 and val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  elsif op == red_op_log_or
+    if p[0] != 0 or val != 0
+      p[0] = 1
+    else
+      p[0] = 0
+    end
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_reduction_r4(flags: U32, dst: Ptr[F32]?, val: F32) -> Void
+  if dst == nil
+    return
+  end
+  op = decode_reduction_op(flags)
+  p = bitcast[Ptr[F32]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == red_op_add
+    p[0] = p[0] + val
+  elsif op == red_op_sub
+    p[0] = p[0] - val
+  elsif op == red_op_mul
+    p[0] = p[0] * val
+  elsif op == red_op_log_and
+    if p[0] != 0.0.to_f32 and val != 0.0.to_f32
+      p[0] = 1.0.to_f32
+    else
+      p[0] = 0.0.to_f32
+    end
+  elsif op == red_op_log_or
+    if p[0] != 0.0.to_f32 or val != 0.0.to_f32
+      p[0] = 1.0.to_f32
+    else
+      p[0] = 0.0.to_f32
+    end
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def vcomp_reduction_r8(flags: U32, dst: Ptr[F64]?, val: F64) -> Void
+  if dst == nil
+    return
+  end
+  op = decode_reduction_op(flags)
+  p = bitcast[Ptr[F64]](dst)
+  lk = ct.stripe_lock(bitcast[Usize](p))
+  if op == red_op_add
+    p[0] = p[0] + val
+  elsif op == red_op_sub
+    p[0] = p[0] - val
+  elsif op == red_op_mul
+    p[0] = p[0] * val
+  elsif op == red_op_log_and
+    if p[0] != 0.0 and val != 0.0
+      p[0] = 1.0
+    else
+      p[0] = 0.0
+    end
+  elsif op == red_op_log_or
+    if p[0] != 0.0 or val != 0.0
+      p[0] = 1.0
+    else
+      p[0] = 0.0
+    end
+  end
+  ct.stripe_unlock(lk)
+end
+
+@[nogc]
+def c2_vect_parallel(start_idx: Usize, end_idx: Usize, _step: Usize, _fl: U32, func: Ptr[Void]?, ctx: Ptr[Void]?) -> Void
+  if func == nil or start_idx >= end_idx
+    return
+  end
+  f = bitcast[@[nogc] @[callconv("c")] Fn(Usize, Usize, Ptr[Void]?) -> Void](func)
+  f(start_idx, end_idx, ctx)
+end

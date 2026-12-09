@@ -1,0 +1,970 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Kernel Cryptography Next Generation driver (cng.sys).
+# SHA-256, SHA-384, SHA-512, SHA-1, MD5, HMAC-SHA256, PBKDF2-HMAC-SHA256,
+# AES-128/256-GCM, AES-128/256-CBC/ECB, and ChaCha20 CSPRNG.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/hl_crypto" as hc
+import "core/sec_types" as st
+import "core/sec_crypto" as sc
+import "drivers/drv_util" as drv
+
+const bcrypt_alg_handle_hmac_flag: U32 = 0x00000008
+const bcrypt_authenticated_cipher_mode_info_magic: U32 = 0x4D4D4142
+const bcrypt_block_padding: U32 = 0x00000001
+
+@[repr(C)]
+struct BcryptAuthenticatedCipherModeInfo
+  cb_size: U32
+  info_version: U32
+  nonce: Ptr[U8]?
+  cb_nonce: U32
+  auth_data: Ptr[U8]?
+  cb_auth_data: U32
+  tag: Ptr[U8]?
+  cb_tag: U32
+  mac_context: Ptr[U8]?
+  cb_mac_context: U32
+  cb_aad: U32
+  cb_data: U64
+  dw_flags: U32
+end
+
+@[repr(C)]
+struct BcryptAlgorithmIdentifier
+  name: Ptr[U16]?
+  class_id: U32
+  flags: U32
+end
+
+@[repr(C)]
+struct BcryptMultiHashOperation
+  i_hash: U32
+  hash_operation: U32
+  pb_buffer: Ptr[U8]?
+  cb_buffer: U32
+end
+
+const alg_none: U8 = 0
+const alg_sha256: U8 = 1
+const alg_sha384: U8 = 2
+const alg_sha512: U8 = 3
+const alg_sha1: U8 = 4
+const alg_md5: U8 = 5
+const alg_aes: U8 = 6
+const alg_rng: U8 = 7
+
+const chain_cbc: U8 = 0
+const chain_gcm: U8 = 1
+const chain_ecb: U8 = 2
+
+struct AlgSlot
+  in_use: Bool
+  kind: U8
+  is_hmac: Bool
+  chaining: U8
+end
+
+struct HashSlot
+  in_use: Bool
+  kind: U8
+  is_hmac: Bool
+  sha256: sc.Sha256Ctx
+  sha512: sc.Sha512Ctx
+  sha1: sc.AShaCtx
+  md5: sc.Md5Ctx
+  hmac: hc.HmacSha256Ctx
+end
+
+struct KeySlot
+  in_use: Bool
+  chaining: U8
+  key_len: Usize
+  key_bytes: StaticArray[U8, 32]
+end
+
+const max_algs: Usize = 32
+const max_hashes: Usize = 64
+const max_keys: Usize = 32
+
+g_lock: U32 = 0
+g_algs: StaticArray[AlgSlot, 32] = StaticArray[AlgSlot, 32].zero()
+g_hashes: StaticArray[HashSlot, 64] = StaticArray[HashSlot, 64].zero()
+g_keys: StaticArray[KeySlot, 32] = StaticArray[KeySlot, 32].zero()
+g_rng: hc.ChaChaRngState = hc.ChaChaRngState.zero()
+
+g_enum_init: Bool = false
+g_w_sha256: StaticArray[U16, 7] = StaticArray[U16, 7].zero()
+g_w_sha384: StaticArray[U16, 7] = StaticArray[U16, 7].zero()
+g_w_sha512: StaticArray[U16, 7] = StaticArray[U16, 7].zero()
+g_w_sha1: StaticArray[U16, 5] = StaticArray[U16, 5].zero()
+g_w_md5: StaticArray[U16, 4] = StaticArray[U16, 4].zero()
+g_w_aes: StaticArray[U16, 4] = StaticArray[U16, 4].zero()
+g_w_rng: StaticArray[U16, 4] = StaticArray[U16, 4].zero()
+g_enum_list: StaticArray[BcryptAlgorithmIdentifier, 7] = StaticArray[BcryptAlgorithmIdentifier, 7].zero()
+
+@[nogc]
+def ensure_enum_list_locked() -> Void
+  if g_enum_init
+    return
+  end
+  g_enum_init = true
+  _ = utf16.str_to_utf16_buf("SHA256", &g_w_sha256[0], 7)
+  _ = utf16.str_to_utf16_buf("SHA384", &g_w_sha384[0], 7)
+  _ = utf16.str_to_utf16_buf("SHA512", &g_w_sha512[0], 7)
+  _ = utf16.str_to_utf16_buf("SHA1", &g_w_sha1[0], 5)
+  _ = utf16.str_to_utf16_buf("MD5", &g_w_md5[0], 4)
+  _ = utf16.str_to_utf16_buf("AES", &g_w_aes[0], 4)
+  _ = utf16.str_to_utf16_buf("RNG", &g_w_rng[0], 4)
+  g_enum_list[0] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_sha256[0]), 0x00000002, 0)
+  g_enum_list[1] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_sha384[0]), 0x00000002, 0)
+  g_enum_list[2] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_sha512[0]), 0x00000002, 0)
+  g_enum_list[3] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_sha1[0]), 0x00000002, 0)
+  g_enum_list[4] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_md5[0]), 0x00000002, 0)
+  g_enum_list[5] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_aes[0]), 0x00000001, 0)
+  g_enum_list[6] = BcryptAlgorithmIdentifier.new(bitcast[Ptr[U16]?](&g_w_rng[0]), 0x00000006, 0)
+end
+
+@[nogc]
+def hash_digest_length(kind: U8) -> U32
+  if kind == alg_sha256
+    return 32
+  elsif kind == alg_sha384
+    return 48
+  elsif kind == alg_sha512
+    return 64
+  elsif kind == alg_sha1
+    return 20
+  elsif kind == alg_md5
+    return 16
+  end
+  0
+end
+
+@[nogc]
+def find_alg(handle: Ptr[Void]?) -> Ptr[AlgSlot]?
+  if handle == nil
+    return nil
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x434E0001
+    return nil
+  end
+  idx = raw - 0x434E0001
+  if idx >= max_algs or !g_algs[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[AlgSlot]?](&g_algs[idx])
+end
+
+@[nogc]
+def find_hash(handle: Ptr[Void]?) -> Ptr[HashSlot]?
+  if handle == nil
+    return nil
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x43480001
+    return nil
+  end
+  idx = raw - 0x43480001
+  if idx >= max_hashes or !g_hashes[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[HashSlot]?](&g_hashes[idx])
+end
+
+@[nogc]
+def find_key(handle: Ptr[Void]?) -> Ptr[KeySlot]?
+  if handle == nil
+    return nil
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x434B0001
+    return nil
+  end
+  idx = raw - 0x434B0001
+  if idx >= max_keys or !g_keys[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[KeySlot]?](&g_keys[idx])
+end
+
+@[nogc]
+def parse_alg_id(alg_id: Ptr[U16]?) -> U8
+  if alg_id == nil
+    return alg_none
+  end
+  p = bitcast[Ptr[U16]](alg_id)
+  len = utf16.len_w(alg_id)
+  if utf16.eql_utf16_ignore_case_ascii(p, len, "SHA256".cstr, 6)
+    return alg_sha256
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "SHA384".cstr, 6)
+    return alg_sha384
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "SHA512".cstr, 6)
+    return alg_sha512
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "SHA1".cstr, 4)
+    return alg_sha1
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "MD5".cstr, 3)
+    return alg_md5
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "AES".cstr, 3)
+    return alg_aes
+  elsif utf16.eql_utf16_ignore_case_ascii(p, len, "RNG".cstr, 3)
+    return alg_rng
+  end
+  alg_none
+end
+
+@[nogc]
+def init_hash_slot(slot: Ptr[HashSlot], kind: U8, is_hmac: Bool, secret: Ptr[U8]?, secret_len: Usize) -> I32
+  st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[HashSlot]())
+  slot.in_use = true
+  slot.kind = kind
+  slot.is_hmac = is_hmac
+  if is_hmac
+    if kind != alg_sha256
+      return drv.status_not_supported
+    end
+    hc.hmac_sha256_init(&slot.hmac, secret, secret_len)
+    return drv.status_success
+  end
+  if kind == alg_sha256
+    sc.sha256_init(&slot.sha256)
+  elsif kind == alg_sha384
+    sc.sha384_init(&slot.sha512)
+  elsif kind == alg_sha512
+    sc.sha512_init(&slot.sha512)
+  elsif kind == alg_sha1
+    sc.sha_init(&slot.sha1)
+  elsif kind == alg_md5
+    sc.md5_init(&slot.md5)
+  else
+    return drv.status_not_supported
+  end
+  drv.status_success
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("BCryptOpenAlgorithmProvider")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_open_algorithm_provider(
+  ph_algorithm: Ptr[Ptr[Void]?]?,
+  psz_alg_id: Ptr[U16]?,
+  _psz_implementation: Ptr[U16]?,
+  dw_flags: U32
+) -> I32
+  if ph_algorithm == nil
+    return drv.status_invalid_parameter
+  end
+  kind = parse_alg_id(psz_alg_id)
+  if kind == alg_none
+    return drv.status_not_found
+  end
+
+  out = bitcast[Ptr[Ptr[Void]?]](ph_algorithm)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_algs
+    slot = &g_algs[idx]
+    if !slot.in_use
+      slot.in_use = true
+      slot.kind = kind
+      slot.is_hmac = (dw_flags & bcrypt_alg_handle_hmac_flag) != 0
+      slot.chaining = chain_cbc
+      out.* = bitcast[Ptr[Void]?](0x434E0001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_no_memory
+end
+
+@[export("BCryptCloseAlgorithmProvider")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_close_algorithm_provider(h_algorithm: Ptr[Void]?, _dw_flags: U32) -> I32
+  abi.spin_lock(&g_lock)
+  ap = find_alg(h_algorithm)
+  if ap == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  bitcast[Ptr[AlgSlot]](ap).in_use = false
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptGetProperty")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_get_property(
+  h_object: Ptr[Void]?,
+  psz_property: Ptr[U16]?,
+  pb_output: Ptr[U8]?,
+  cb_output: U32,
+  pcb_result: Ptr[U32]?,
+  _dw_flags: U32
+) -> I32
+  if psz_property == nil or pcb_result == nil
+    return drv.status_invalid_parameter
+  end
+  prop_p = bitcast[Ptr[U16]](psz_property)
+  prop_len = utf16.len_w(psz_property)
+  res_ptr = bitcast[Ptr[U32]](pcb_result)
+
+  abi.spin_lock(&g_lock)
+  ap = find_alg(h_object)
+  if ap == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  alg_kind = bitcast[Ptr[AlgSlot]](ap).kind
+  abi.spin_unlock(&g_lock)
+
+  if utf16.eql_utf16_ignore_case_ascii(prop_p, prop_len, "AuthTagLength".cstr, 13)
+    res_ptr.* = 12
+    if pb_output == nil
+      return drv.status_success
+    end
+    if cb_output < 12
+      return drv.status_buffer_too_small
+    end
+    dst = bitcast[Ptr[U8]](pb_output)
+    st.write_u32_le(dst, 12)
+    st.write_u32_le(st.ptr_add(dst, 4), 16)
+    st.write_u32_le(st.ptr_add(dst, 8), 1)
+    return drv.status_success
+  end
+
+  val: U32 = 0
+  if utf16.eql_utf16_ignore_case_ascii(prop_p, prop_len, "HashDigestLength".cstr, 16)
+    val = hash_digest_length(alg_kind)
+  elsif utf16.eql_utf16_ignore_case_ascii(prop_p, prop_len, "ObjectLength".cstr, 12)
+    val = sizeof[HashSlot]().to_u32
+  elsif utf16.eql_utf16_ignore_case_ascii(prop_p, prop_len, "BlockLength".cstr, 11)
+    if alg_kind == alg_aes
+      val = 16
+    else
+      val = 64
+    end
+  else
+    return drv.status_not_supported
+  end
+
+  res_ptr.* = 4
+  if pb_output == nil
+    return drv.status_success
+  end
+  if cb_output < 4
+    return drv.status_buffer_too_small
+  end
+  st.write_u32_le(bitcast[Ptr[U8]](pb_output), val)
+  drv.status_success
+end
+
+@[export("BCryptSetProperty")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_set_property(
+  h_object: Ptr[Void]?,
+  psz_property: Ptr[U16]?,
+  pb_input: Ptr[U8]?,
+  cb_input: U32,
+  _dw_flags: U32
+) -> I32
+  if psz_property == nil or pb_input == nil
+    return drv.status_invalid_parameter
+  end
+  prop_p = bitcast[Ptr[U16]](psz_property)
+  prop_len = utf16.len_w(psz_property)
+  inp = bitcast[Ptr[U8]](pb_input)
+
+  abi.spin_lock(&g_lock)
+  if utf16.eql_utf16_ignore_case_ascii(prop_p, prop_len, "ChainingMode".cstr, 12)
+    units_len = st.min_usize((cb_input / 2).to_usize, 32)
+    tmp = StaticArray[U16, 32].zero()
+    actual: Usize = 0
+    i: Usize = 0
+    while i < units_len
+      u = st.read_u16_le(st.ptr_add(inp, i * 2))
+      if u == 0
+        break
+      end
+      tmp[i] = u
+      actual += 1
+      i += 1
+    end
+    mode: U8 = chain_cbc
+    if utf16.eql_utf16_ignore_case_ascii(&tmp[0], actual, "ChainingModeGCM".cstr, 15)
+      mode = chain_gcm
+    elsif utf16.eql_utf16_ignore_case_ascii(&tmp[0], actual, "ChainingModeECB".cstr, 15)
+      mode = chain_ecb
+    end
+
+    ap = find_alg(h_object)
+    if ap != nil
+      bitcast[Ptr[AlgSlot]](ap).chaining = mode
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    kp = find_key(h_object)
+    if kp != nil
+      bitcast[Ptr[KeySlot]](kp).chaining = mode
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptCreateHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_create_hash(
+  h_algorithm: Ptr[Void]?,
+  ph_hash: Ptr[Ptr[Void]?]?,
+  _pb_hash_object: Ptr[U8]?,
+  _cb_hash_object: U32,
+  pb_secret: Ptr[U8]?,
+  cb_secret: U32,
+  _dw_flags: U32
+) -> I32
+  if ph_hash == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ph_hash)
+
+  abi.spin_lock(&g_lock)
+  ap = find_alg(h_algorithm)
+  if ap == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  alg = bitcast[Ptr[AlgSlot]](ap)
+  use_hmac = alg.is_hmac or cb_secret > 0
+  alg_kind = alg.kind
+
+  idx: Usize = 0
+  while idx < max_hashes
+    slot = &g_hashes[idx]
+    if !slot.in_use
+      rc = init_hash_slot(slot, alg_kind, use_hmac, pb_secret, cb_secret.to_usize)
+      if rc != drv.status_success
+        slot.in_use = false
+        abi.spin_unlock(&g_lock)
+        return rc
+      end
+      out.* = bitcast[Ptr[Void]?](0x43480001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_no_memory
+end
+
+@[export("BCryptHashData")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_hash_data(h_hash: Ptr[Void]?, pb_input: Ptr[U8]?, cb_input: U32, _dw_flags: U32) -> I32
+  if cb_input == 0
+    return drv.status_success
+  end
+  if pb_input == nil
+    return drv.status_invalid_parameter
+  end
+  inp = bitcast[Ptr[U8]](pb_input)
+
+  abi.spin_lock(&g_lock)
+  hp = find_hash(h_hash)
+  if hp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  h = bitcast[Ptr[HashSlot]](hp)
+  if h.is_hmac
+    hc.hmac_sha256_update(&h.hmac, inp, cb_input.to_usize)
+  elsif h.kind == alg_sha256
+    sc.sha256_update(&h.sha256, inp, cb_input.to_usize)
+  elsif h.kind == alg_sha384 or h.kind == alg_sha512
+    sc.sha512_update_raw(&h.sha512, inp, cb_input.to_usize, true)
+  elsif h.kind == alg_sha1
+    sc.sha_update(&h.sha1, bitcast[Ptr[U8]?](inp), cb_input)
+  elsif h.kind == alg_md5
+    sc.md5_update(&h.md5, bitcast[Ptr[U8]?](inp), cb_input)
+  else
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptFinishHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_finish_hash(h_hash: Ptr[Void]?, pb_output: Ptr[U8]?, cb_output: U32, _dw_flags: U32) -> I32
+  if pb_output == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[U8]](pb_output)
+
+  abi.spin_lock(&g_lock)
+  hp = find_hash(h_hash)
+  if hp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  h = bitcast[Ptr[HashSlot]](hp)
+  needed = hash_digest_length(h.kind)
+  if cb_output < needed
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_too_small
+  end
+
+  if h.is_hmac
+    hc.hmac_sha256_final(&h.hmac, out)
+  elsif h.kind == alg_sha256
+    sc.sha256_final(&h.sha256, out)
+  elsif h.kind == alg_sha384 or h.kind == alg_sha512
+    sc.sha512_final(&h.sha512, out)
+  elsif h.kind == alg_sha1
+    sc.sha_final(&h.sha1, bitcast[Ptr[U8]?](out))
+  elsif h.kind == alg_md5
+    sc.md5_final(&h.md5)
+    st.mem_copy(out, &h.md5.digest[0], 16)
+  else
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptDestroyHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_destroy_hash(h_hash: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_lock)
+  hp = find_hash(h_hash)
+  if hp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  hc.secure_zero(bitcast[Ptr[U8]](hp), sizeof[HashSlot]())
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptDuplicateHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_duplicate_hash(
+  h_hash: Ptr[Void]?,
+  ph_new_hash: Ptr[Ptr[Void]?]?,
+  _pb_hash_object: Ptr[U8]?,
+  _cb_hash_object: U32,
+  _dw_flags: U32
+) -> I32
+  if ph_new_hash == nil
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ph_new_hash)
+  abi.spin_lock(&g_lock)
+  src_p = find_hash(h_hash)
+  if src_p == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  idx: Usize = 0
+  while idx < max_hashes
+    slot = &g_hashes[idx]
+    if !slot.in_use
+      slot.* = bitcast[Ptr[HashSlot]](src_p).*
+      out.* = bitcast[Ptr[Void]?](0x43480001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_no_memory
+end
+
+@[export("BCryptGenRandom")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_gen_random(_h_alg: Ptr[Void]?, pb_buffer: Ptr[U8]?, cb_buffer: U32, _dw_flags: U32) -> I32
+  if pb_buffer == nil
+    return drv.status_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  hc.chacha20_prng_fill(&g_rng, bitcast[Ptr[U8]](pb_buffer), cb_buffer.to_usize)
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptGenerateSymmetricKey")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_generate_symmetric_key(
+  h_algorithm: Ptr[Void]?,
+  ph_key: Ptr[Ptr[Void]?]?,
+  _pb_key_object: Ptr[U8]?,
+  _cb_key_object: U32,
+  pb_secret: Ptr[U8]?,
+  cb_secret: U32,
+  _dw_flags: U32
+) -> I32
+  if ph_key == nil or pb_secret == nil
+    return drv.status_invalid_parameter
+  end
+  if cb_secret != 16 and cb_secret != 24 and cb_secret != 32
+    return drv.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ph_key)
+  sec = bitcast[Ptr[U8]](pb_secret)
+
+  abi.spin_lock(&g_lock)
+  ap = find_alg(h_algorithm)
+  if ap == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  alg = bitcast[Ptr[AlgSlot]](ap)
+  if alg.kind != alg_aes
+    abi.spin_unlock(&g_lock)
+    return drv.status_not_supported
+  end
+
+  idx: Usize = 0
+  while idx < max_keys
+    slot = &g_keys[idx]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[KeySlot]())
+      slot.in_use = true
+      slot.chaining = alg.chaining
+      slot.key_len = cb_secret.to_usize
+      st.mem_copy(&slot.key_bytes[0], sec, cb_secret.to_usize)
+      out.* = bitcast[Ptr[Void]?](0x434B0001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_no_memory
+end
+
+@[export("BCryptDestroyKey")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_destroy_key(h_key: Ptr[Void]?) -> I32
+  abi.spin_lock(&g_lock)
+  kp = find_key(h_key)
+  if kp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  hc.secure_zero(bitcast[Ptr[U8]](kp), sizeof[KeySlot]())
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("BCryptEncrypt")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_encrypt(
+  h_key: Ptr[Void]?,
+  pb_input: Ptr[U8]?,
+  cb_input: U32,
+  p_padding_info: Ptr[Void]?,
+  pb_iv: Ptr[U8]?,
+  cb_iv: U32,
+  pb_output: Ptr[U8]?,
+  cb_output: U32,
+  pcb_result: Ptr[U32]?,
+  dw_flags: U32
+) -> I32
+  if pcb_result == nil or pb_input == nil
+    return drv.status_invalid_parameter
+  end
+  res = bitcast[Ptr[U32]](pcb_result)
+  inp = bitcast[Ptr[U8]](pb_input)
+
+  abi.spin_lock(&g_lock)
+  kp = find_key(h_key)
+  if kp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  key_snap = bitcast[Ptr[KeySlot]](kp).*
+  abi.spin_unlock(&g_lock)
+
+  if key_snap.chaining == chain_gcm
+    if p_padding_info == nil
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_invalid_parameter
+    end
+    auth = bitcast[Ptr[BcryptAuthenticatedCipherModeInfo]](p_padding_info)
+    if auth.nonce == nil or auth.tag == nil or auth.cb_nonce != 12 or auth.cb_tag < 16
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_invalid_parameter
+    end
+    res.* = cb_input
+    if pb_output == nil
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_success
+    end
+    if cb_output < cb_input
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_buffer_too_small
+    end
+    tag = StaticArray[U8, 16].zero()
+    ok = hc.aes_gcm_encrypt(
+      &key_snap.key_bytes[0],
+      key_snap.key_len,
+      bitcast[Ptr[U8]](auth.nonce),
+      12,
+      auth.auth_data,
+      auth.cb_auth_data.to_usize,
+      bitcast[Ptr[U8]?](inp),
+      pb_output,
+      cb_input.to_usize,
+      &tag[0]
+    )
+    hc.secure_zero(&key_snap.key_bytes[0], 32)
+    if !ok
+      return drv.status_invalid_parameter
+    end
+    st.mem_copy(bitcast[Ptr[U8]](auth.tag), &tag[0], 16)
+    return drv.status_success
+  end
+
+  rc = hc.aes_crypt_cbc_ecb(
+    &key_snap.key_bytes[0],
+    key_snap.key_len,
+    key_snap.chaining == chain_cbc,
+    true,
+    (dw_flags & bcrypt_block_padding) != 0,
+    pb_iv,
+    cb_iv,
+    inp,
+    cb_input,
+    pb_output,
+    cb_output,
+    res
+  )
+  hc.secure_zero(&key_snap.key_bytes[0], 32)
+  rc
+end
+
+@[export("BCryptDecrypt")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_decrypt(
+  h_key: Ptr[Void]?,
+  pb_input: Ptr[U8]?,
+  cb_input: U32,
+  p_padding_info: Ptr[Void]?,
+  pb_iv: Ptr[U8]?,
+  cb_iv: U32,
+  pb_output: Ptr[U8]?,
+  cb_output: U32,
+  pcb_result: Ptr[U32]?,
+  dw_flags: U32
+) -> I32
+  if pcb_result == nil or pb_input == nil
+    return drv.status_invalid_parameter
+  end
+  res = bitcast[Ptr[U32]](pcb_result)
+  inp = bitcast[Ptr[U8]](pb_input)
+
+  abi.spin_lock(&g_lock)
+  kp = find_key(h_key)
+  if kp == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_invalid_handle
+  end
+  key_snap = bitcast[Ptr[KeySlot]](kp).*
+  abi.spin_unlock(&g_lock)
+
+  if key_snap.chaining == chain_gcm
+    if p_padding_info == nil
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_invalid_parameter
+    end
+    auth = bitcast[Ptr[BcryptAuthenticatedCipherModeInfo]](p_padding_info)
+    if auth.nonce == nil or auth.tag == nil or auth.cb_nonce != 12 or auth.cb_tag < 16
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_invalid_parameter
+    end
+    res.* = cb_input
+    if pb_output == nil
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_success
+    end
+    if cb_output < cb_input
+      hc.secure_zero(&key_snap.key_bytes[0], 32)
+      return drv.status_buffer_too_small
+    end
+    ok = hc.aes_gcm_decrypt(
+      &key_snap.key_bytes[0],
+      key_snap.key_len,
+      bitcast[Ptr[U8]](auth.nonce),
+      12,
+      auth.auth_data,
+      auth.cb_auth_data.to_usize,
+      bitcast[Ptr[U8]?](inp),
+      pb_output,
+      cb_input.to_usize,
+      bitcast[Ptr[U8]](auth.tag),
+      16
+    )
+    hc.secure_zero(&key_snap.key_bytes[0], 32)
+    if !ok
+      return drv.status_auth_tag_mismatch
+    end
+    return drv.status_success
+  end
+
+  rc = hc.aes_crypt_cbc_ecb(
+    &key_snap.key_bytes[0],
+    key_snap.key_len,
+    key_snap.chaining == chain_cbc,
+    false,
+    (dw_flags & bcrypt_block_padding) != 0,
+    pb_iv,
+    cb_iv,
+    inp,
+    cb_input,
+    pb_output,
+    cb_output,
+    res
+  )
+  hc.secure_zero(&key_snap.key_bytes[0], 32)
+  rc
+end
+
+@[export("BCryptDeriveKeyPBKDF2")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_derive_key_pbkdf2(
+  _h_prf: Ptr[Void]?,
+  pb_password: Ptr[U8]?,
+  cb_password: U32,
+  pb_salt: Ptr[U8]?,
+  cb_salt: U32,
+  c_iterations: U64,
+  pb_derived_key: Ptr[U8]?,
+  cb_derived_key: U32,
+  _dw_flags: U32
+) -> I32
+  if pb_derived_key == nil or cb_derived_key == 0 or c_iterations == 0 or c_iterations > 0xFFFFFFFF.to_u64
+    return drv.status_invalid_parameter
+  end
+  ok = hc.pbkdf2_hmac_sha256(
+    pb_password,
+    cb_password.to_usize,
+    pb_salt,
+    cb_salt.to_usize,
+    c_iterations.to_u32,
+    bitcast[Ptr[U8]](pb_derived_key),
+    cb_derived_key.to_usize
+  )
+  if !ok
+    return drv.status_invalid_parameter
+  end
+  drv.status_success
+end
+
+@[export("BCryptEnumAlgorithms")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_enum_algorithms(
+  _dw_alg_operations: U32,
+  p_alg_count: Ptr[U32]?,
+  pp_alg_list: Ptr[Ptr[BcryptAlgorithmIdentifier]?]?,
+  _dw_flags: U32
+) -> I32
+  if p_alg_count == nil or pp_alg_list == nil
+    return drv.status_invalid_parameter
+  end
+  abi.spin_lock(&g_lock)
+  ensure_enum_list_locked()
+  abi.spin_unlock(&g_lock)
+  bitcast[Ptr[U32]](p_alg_count).* = 7
+  bitcast[Ptr[Ptr[BcryptAlgorithmIdentifier]?]](pp_alg_list).* = bitcast[Ptr[BcryptAlgorithmIdentifier]?](&g_enum_list[0])
+  drv.status_success
+end
+
+@[export("BCryptHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_hash(
+  h_algorithm: Ptr[Void]?,
+  pb_secret: Ptr[U8]?,
+  cb_secret: U32,
+  pb_input: Ptr[U8]?,
+  cb_input: U32,
+  pb_output: Ptr[U8]?,
+  cb_output: U32
+) -> I32
+  h_hash: Ptr[Void]? = nil
+  st_code = bcrypt_create_hash(h_algorithm, &h_hash, nil, 0, pb_secret, cb_secret, 0)
+  if st_code != drv.status_success
+    return st_code
+  end
+  if cb_input > 0
+    st_code = bcrypt_hash_data(h_hash, pb_input, cb_input, 0)
+    if st_code != drv.status_success
+      _ = bcrypt_destroy_hash(h_hash)
+      return st_code
+    end
+  end
+  res = bcrypt_finish_hash(h_hash, pb_output, cb_output, 0)
+  _ = bcrypt_destroy_hash(h_hash)
+  res
+end
+
+@[export("BCryptCreateMultiHash")]
+@[callconv("winapi")]
+@[nogc]
+def bcrypt_create_multi_hash(
+  h_algorithm: Ptr[Void]?,
+  ph_hash: Ptr[Ptr[Void]?]?,
+  n_hashes: U32,
+  _pb_hash_object: Ptr[U8]?,
+  _cb_hash_object: U32,
+  pb_secret: Ptr[U8]?,
+  cb_secret: U32,
+  dw_flags: U32
+) -> I32
+  if n_hashes == 0
+    return drv.status_invalid_parameter
+  end
+  bcrypt_create_hash(h_algorithm, ph_hash, nil, 0, pb_secret, cb_secret, dw_flags)
+end

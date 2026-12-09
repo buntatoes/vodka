@@ -53,18 +53,18 @@ const HRESULT_FILE_NOT_FOUND: i32 = @bitCast(@as(u32, 0x80070002));
 
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
-const O_CREAT: c_int = 0o100;
-const O_EXCL: c_int = 0o200;
-const O_TRUNC: c_int = 0o1000;
-const O_CLOEXEC: c_int = 0o2000000;
+const O_CREAT: c_int = os_thunks.POSIX_O_CREAT;
+const O_EXCL: c_int = os_thunks.POSIX_O_EXCL;
+const O_TRUNC: c_int = os_thunks.POSIX_O_TRUNC;
+const O_CLOEXEC: c_int = os_thunks.POSIX_O_CLOEXEC;
 
 const AT_FDCWD: c_int = -100;
 const AT_EMPTY_PATH: c_int = 0x1000;
 const STATX_BASIC_STATS: u32 = 0x07ff;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
-const UTIME_OMIT: i64 = 0x3ffffffe;
-const FIONREAD: c_ulong = 0x541B;
+const UTIME_OMIT: i64 = os_thunks.POSIX_UTIME_OMIT;
+const FIONREAD: c_ulong = os_thunks.POSIX_FIONREAD;
 const FILETIME_EPOCH_DIFF_SECS: i64 = 11644473600;
 const TICKS_PER_SEC: i64 = 10_000_000;
 
@@ -97,7 +97,16 @@ const Statx = extern struct {
     __spare3: [12]u64,
 };
 
-const Dirent = extern struct {
+const Dirent = if (builtin.os.tag == .freebsd) extern struct {
+    d_fileno: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_pad0: u8,
+    d_namlen: u16,
+    d_pad1: u16,
+    d_name: [256]u8,
+} else extern struct {
     d_ino: u64,
     d_off: i64,
     d_reclen: u16,
@@ -105,7 +114,19 @@ const Dirent = extern struct {
     d_name: [256]u8,
 };
 
-const Statvfs = extern struct {
+const Statvfs = if (builtin.os.tag == .freebsd) extern struct {
+    f_bavail: u64,
+    f_bfree: u64,
+    f_blocks: u64,
+    f_favail: u64,
+    f_ffree: u64,
+    f_files: u64,
+    f_bsize: c_ulong,
+    f_flag: c_ulong,
+    f_frsize: c_ulong,
+    f_fsid: c_ulong,
+    f_namemax: c_ulong,
+} else extern struct {
     f_bsize: c_ulong,
     f_frsize: c_ulong,
     f_blocks: u64,
@@ -150,7 +171,9 @@ extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
 extern "c" fn chmod(p: [*:0]const u8, mode: u32) c_int;
 extern "c" fn ftruncate(fd: c_int, length: i64) c_int;
 extern "c" fn futimens(fd: c_int, times: *const [2]Timespec) c_int;
-extern "c" fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: *Statx) c_int;
+inline fn statx(dirfd: c_int, pathname: [*:0]const u8, flags: c_int, mask: u32, buf: anytype) c_int {
+    return os_thunks.posixStatx(dirfd, pathname, flags, mask, @ptrCast(buf));
+}
 extern "c" fn statvfs(path: [*:0]const u8, buf: *Statvfs) c_int;
 extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
@@ -560,7 +583,7 @@ fn statxToWinAttributes(st: *const Statx) u32 {
 
 fn nowMonotonicNs() i64 {
     var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
+    _ = clock_gettime(os_thunks.POSIX_CLOCK_MONOTONIC, &ts); // CLOCK_MONOTONIC
     return ts.tv_sec * 1_000_000_000 + ts.tv_nsec;
 }
 
@@ -1063,12 +1086,9 @@ pub fn thunkGetFileInformationByHandleEx(
         },
         2 => { // FileNameInfo
             if (buf_size < 6) return 0;
-            var proc_path: [64]u8 = undefined;
-            const link_z = std.fmt.bufPrintSentinel(&proc_path, "/proc/self/fd/{d}", .{fd}, 0) catch return 0;
-            var resolved: [1024]u8 = undefined;
-            const rn = readlink(link_z.ptr, &resolved, resolved.len - 1);
-            if (rn <= 0) return 0;
-            const win_p = path_mod.posixToWin32Alloc(std.heap.c_allocator, resolved[0..@intCast(rn)], null) catch return 0;
+            var resolved: [4096]u8 = undefined;
+            const unix_p = os_thunks.fdPathZ(fd, &resolved) orelse return 0;
+            const win_p = path_mod.posixToWin32Alloc(std.heap.c_allocator, unix_p, null) catch return 0;
             defer std.heap.c_allocator.free(win_p);
 
             const needed_chars = measureUtf8AsUtf16(win_p);
@@ -1124,15 +1144,10 @@ pub fn thunkSetFileInformationByHandle(
             if (buf_size < 1) return 0;
             const del: *const u8 = @ptrCast(src);
             if (del.* != 0) {
-                var proc_path: [64]u8 = undefined;
-                if (std.fmt.bufPrintSentinel(&proc_path, "/proc/self/fd/{d}", .{fd}, 0)) |link_z| {
-                    var resolved: [1024]u8 = undefined;
-                    const rn = readlink(link_z.ptr, &resolved, resolved.len - 1);
-                    if (rn > 0) {
-                        resolved[@intCast(rn)] = 0;
-                        _ = unlink(@ptrCast(&resolved));
-                    }
-                } else |_| {}
+                var resolved: [4096]u8 = undefined;
+                if (os_thunks.fdPathZ(fd, &resolved)) |posix_p| {
+                    _ = unlink(posix_p.ptr);
+                }
             }
             return 1;
         },
@@ -2106,31 +2121,13 @@ var g_timer_thread_started = std.atomic.Value(u32).init(0);
 var g_timer_wake_seq = std.atomic.Value(u32).init(0);
 
 fn timerFutexWaitNs(addr: *const u32, expected: u32, timeout_ns: i64) void {
-    const FUTEX_WAIT_PRIVATE: usize = 128;
-    const clamped = @max(timeout_ns, 1);
-    const ts = Timespec{
-        .tv_sec = @divTrunc(clamped, 1_000_000_000),
-        .tv_nsec = @mod(clamped, 1_000_000_000),
-    };
-    _ = std.os.linux.syscall4(
-        .futex,
-        @intFromPtr(addr),
-        FUTEX_WAIT_PRIVATE,
-        expected,
-        @intFromPtr(&ts),
-    );
+    const clamped: u64 = @intCast(@max(timeout_ns, 1));
+    _ = os_thunks.futexWaitNsRaw(addr, expected, clamped);
 }
 
 fn wakeWaitableTimerThread() void {
-    const FUTEX_WAKE_PRIVATE: usize = 129;
     _ = g_timer_wake_seq.fetchAdd(1, .acq_rel);
-    _ = std.os.linux.syscall4(
-        .futex,
-        @intFromPtr(&g_timer_wake_seq.raw),
-        FUTEX_WAKE_PRIVATE,
-        1,
-        0,
-    );
+    os_thunks.futexWakeRaw(&g_timer_wake_seq.raw, 1);
 }
 
 fn waitableTimerThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {

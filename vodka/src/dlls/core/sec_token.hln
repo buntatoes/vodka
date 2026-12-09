@@ -1,0 +1,903 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# LUID, Privileges, Accounts, and Access Token engine for advapi32.dll and sechost.dll.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "core/sec_sid" as ssid
+
+const se_privilege_enabled_by_default: U32 = 0x00000001
+const se_privilege_enabled: U32 = 0x00000002
+const se_privilege_removed: U32 = 0x00000004
+
+const token_user: U32 = 1
+const token_groups: U32 = 2
+const token_privileges_class: U32 = 3
+const token_owner: U32 = 4
+const token_primary_group: U32 = 5
+const token_type_class: U32 = 8
+const token_impersonation_level: U32 = 9
+const token_elevation_type: U32 = 18
+const token_elevation: U32 = 20
+const token_integrity_level: U32 = 25
+const token_is_app_container: U32 = 29
+
+const max_tokens: Usize = 64
+const token_handle_base: Usize = 0x54000001
+const max_token_privs: Usize = 16
+
+@[repr(C)]
+struct Luid
+  low_part: U32
+  high_part: I32
+end
+
+@[repr(C)]
+struct LuidAndAttributes
+  luid: Luid
+  attributes: U32
+end
+
+@[repr(C)]
+struct TokenPrivileges
+  privilege_count: U32
+  privileges: StaticArray[LuidAndAttributes, 1]
+end
+
+@[repr(C)]
+struct SidAndAttributes
+  sid: Ptr[Void]?
+  attributes: U32
+end
+
+struct PrivilegeEntry
+  name: String
+  low_part: U32
+end
+
+struct TokenSlot
+  in_use: Bool
+  token_type: U32
+  impersonation_level: U32
+  elevated: Bool
+  priv_count: Usize
+  privs: StaticArray[LuidAndAttributes, 16]
+end
+
+struct AccountInfo
+  found: Bool
+  name: String
+  domain: String
+  sid_ptr: Ptr[U8]
+  sid_len: Usize
+  sid_use: U32
+end
+
+g_luid_counter: U32 = 0x1000
+g_token_lock: U32 = 0
+g_tokens: StaticArray[TokenSlot, 64] = StaticArray[TokenSlot, 64].zero()
+g_impersonating_token: Usize = 0
+
+@[nogc]
+def priv_name_for_idx(idx: Usize, out_low: Ptr[U32]) -> String
+  match idx
+  when 0
+    out_low.* = 2
+    return "SeCreateTokenPrivilege"
+  when 1
+    out_low.* = 3
+    return "SeAssignPrimaryTokenPrivilege"
+  when 2
+    out_low.* = 4
+    return "SeLockMemoryPrivilege"
+  when 3
+    out_low.* = 5
+    return "SeIncreaseQuotaPrivilege"
+  when 4
+    out_low.* = 7
+    return "SeTcbPrivilege"
+  when 5
+    out_low.* = 8
+    return "SeSecurityPrivilege"
+  when 6
+    out_low.* = 9
+    return "SeTakeOwnershipPrivilege"
+  when 7
+    out_low.* = 10
+    return "SeLoadDriverPrivilege"
+  when 8
+    out_low.* = 11
+    return "SeSystemProfilePrivilege"
+  when 9
+    out_low.* = 12
+    return "SeSystemtimePrivilege"
+  when 10
+    out_low.* = 17
+    return "SeBackupPrivilege"
+  when 11
+    out_low.* = 18
+    return "SeRestorePrivilege"
+  when 12
+    out_low.* = 19
+    return "SeShutdownPrivilege"
+  when 13
+    out_low.* = 20
+    return "SeDebugPrivilege"
+  when 14
+    out_low.* = 21
+    return "SeAuditPrivilege"
+  when 15
+    out_low.* = 22
+    return "SeSystemEnvironmentPrivilege"
+  when 16
+    out_low.* = 23
+    return "SeChangeNotifyPrivilege"
+  when 17
+    out_low.* = 28
+    return "SeManageVolumePrivilege"
+  when 18
+    out_low.* = 29
+    return "SeImpersonatePrivilege"
+  when 19
+    out_low.* = 30
+    return "SeCreateGlobalPrivilege"
+  when 20
+    out_low.* = 35
+    return "SeCreateSymbolicLinkPrivilege"
+  else
+    out_low.* = 0
+    return ""
+  end
+end
+
+@[nogc]
+def allocate_locally_unique_id(out_luid: Ptr[Luid]?) -> Bool
+  if out_luid == nil
+    return false
+  end
+  next_val = (&g_luid_counter).atomic_add(1.to_u32, abi.ord_monotonic)
+  out = bitcast[Ptr[Luid]](out_luid)
+  out.low_part = next_val
+  out.high_part = 0
+  true
+end
+
+@[nogc]
+def lookup_privilege_value_span(name: ByteSpan, out_luid: Ptr[Luid]?) -> Bool
+  if out_luid == nil
+    return false
+  end
+  out = bitcast[Ptr[Luid]](out_luid)
+  i: Usize = 0
+  while i < 21
+    low: U32 = 0
+    pname = priv_name_for_idx(i, &low)
+    if st.span_eql_str_icase(name, pname)
+      out.low_part = low
+      out.high_part = 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def lookup_privilege_value_a(_sys: Ptr[U8]?, name: Ptr[U8]?, out_luid: Ptr[Luid]?) -> Bool
+  if name == nil
+    return false
+  end
+  lookup_privilege_value_span(st.span_from_cstr(name), out_luid)
+end
+
+@[nogc]
+def lookup_privilege_value_w(_sys: Ptr[U16]?, name: Ptr[U16]?, out_luid: Ptr[Luid]?) -> Bool
+  if name == nil
+    return false
+  end
+  abuf = StaticArray[U8, 128].zero()
+  sp = st.span_from_wide(name, &abuf[0], 128)
+  lookup_privilege_value_span(sp, out_luid)
+end
+
+@[nogc]
+def find_privilege_name(luid: Luid) -> String
+  if luid.high_part != 0
+    return ""
+  end
+  i: Usize = 0
+  while i < 21
+    low: U32 = 0
+    pname = priv_name_for_idx(i, &low)
+    if low == luid.low_part
+      return pname
+    end
+    i += 1
+  end
+  ""
+end
+
+@[nogc]
+def lookup_privilege_name_a(_sys: Ptr[U8]?, luid: Ptr[Luid]?, out_name: Ptr[U8]?, cch_name: Ptr[U32]?) -> Bool
+  if luid == nil or cch_name == nil
+    return false
+  end
+  cch = bitcast[Ptr[U32]](cch_name)
+  pname = find_privilege_name(bitcast[Ptr[Luid]](luid).*)
+  if pname.len == 0
+    return false
+  end
+  needed = (pname.len + 1).to_u32
+  if out_name == nil or cch.* < needed
+    cch.* = needed
+    return false
+  end
+  dst = bitcast[Ptr[U8]](out_name)
+  st.mem_copy(dst, pname.cstr, pname.len)
+  dst[pname.len] = 0
+  cch.* = pname.len.to_u32
+  true
+end
+
+@[nogc]
+def lookup_privilege_name_w(_sys: Ptr[U16]?, luid: Ptr[Luid]?, out_name: Ptr[U16]?, cch_name: Ptr[U32]?) -> Bool
+  if luid == nil or cch_name == nil
+    return false
+  end
+  cch = bitcast[Ptr[U32]](cch_name)
+  pname = find_privilege_name(bitcast[Ptr[Luid]](luid).*)
+  if pname.len == 0
+    return false
+  end
+  needed = (pname.len + 1).to_u32
+  if out_name == nil or cch.* < needed
+    cch.* = needed
+    return false
+  end
+  _ = utf16.ascii_to_utf16_buf(pname.cstr, pname.len, bitcast[Ptr[U16]](out_name), needed.to_usize)
+  cch.* = pname.len.to_u32
+  true
+end
+
+@[nogc]
+def init_default_token_slot(slot: Ptr[TokenSlot], token_type: U32, imp_level: U32) -> Void
+  slot.* = TokenSlot.zero()
+  slot.in_use = true
+  slot.token_type = token_type
+  slot.impersonation_level = imp_level
+  slot.elevated = true
+  slot.priv_count = 6
+  slot.privs[0] = LuidAndAttributes.new(Luid.new(23, 0), se_privilege_enabled | se_privilege_enabled_by_default)
+  slot.privs[1] = LuidAndAttributes.new(Luid.new(20, 0), 0)
+  slot.privs[2] = LuidAndAttributes.new(Luid.new(17, 0), 0)
+  slot.privs[3] = LuidAndAttributes.new(Luid.new(18, 0), 0)
+  slot.privs[4] = LuidAndAttributes.new(Luid.new(19, 0), 0)
+  slot.privs[5] = LuidAndAttributes.new(Luid.new(29, 0), se_privilege_enabled)
+end
+
+@[nogc]
+def find_token_slot_locked(h: Usize) -> Ptr[TokenSlot]?
+  if h < token_handle_base
+    return nil
+  end
+  idx = h - token_handle_base
+  if idx >= max_tokens or !g_tokens[idx].in_use
+    return nil
+  end
+  bitcast[Ptr[TokenSlot]?](&g_tokens[idx])
+end
+
+@[nogc]
+def open_process_token(proc_handle: Usize, _access: U32, out_token: Ptr[Usize]?) -> Bool
+  if out_token == nil or proc_handle == 0
+    return false
+  end
+  abi.spin_lock(&g_token_lock)
+  i: Usize = 0
+  while i < max_tokens
+    if !g_tokens[i].in_use
+      init_default_token_slot(&g_tokens[i], 1, 2)
+      bitcast[Ptr[Usize]](out_token).* = token_handle_base + i
+      abi.spin_unlock(&g_token_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_token_lock)
+  false
+end
+
+@[nogc]
+def open_thread_token(thread_handle: Usize, _access: U32, _open_as_self: I32, out_token: Ptr[Usize]?) -> Bool
+  if out_token == nil or thread_handle == 0
+    return false
+  end
+  abi.spin_lock(&g_token_lock)
+  i: Usize = 0
+  while i < max_tokens
+    if !g_tokens[i].in_use
+      init_default_token_slot(&g_tokens[i], 2, 2)
+      bitcast[Ptr[Usize]](out_token).* = token_handle_base + i
+      abi.spin_unlock(&g_token_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_token_lock)
+  false
+end
+
+@[nogc]
+def duplicate_token_ex(existing: Usize, _access: U32, _attrs: Ptr[Void]?, imp_level: U32, token_type: U32, out_token: Ptr[Usize]?) -> Bool
+  if out_token == nil
+    return false
+  end
+  abi.spin_lock(&g_token_lock)
+  src_p = find_token_slot_locked(existing)
+  if src_p == nil
+    abi.spin_unlock(&g_token_lock)
+    return false
+  end
+  src = bitcast[Ptr[TokenSlot]](src_p)
+  i: Usize = 0
+  while i < max_tokens
+    if !g_tokens[i].in_use
+      g_tokens[i] = src.*
+      g_tokens[i].in_use = true
+      if token_type != 0
+        g_tokens[i].token_type = token_type
+      end
+      g_tokens[i].impersonation_level = imp_level
+      bitcast[Ptr[Usize]](out_token).* = token_handle_base + i
+      abi.spin_unlock(&g_token_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_token_lock)
+  false
+end
+
+@[nogc]
+def close_token_handle(h: Usize) -> Bool
+  abi.spin_lock(&g_token_lock)
+  sp = find_token_slot_locked(h)
+  if sp == nil
+    abi.spin_unlock(&g_token_lock)
+    return false
+  end
+  bitcast[Ptr[TokenSlot]](sp).in_use = false
+  if g_impersonating_token == h
+    g_impersonating_token = 0
+  end
+  abi.spin_unlock(&g_token_lock)
+  true
+end
+
+@[nogc]
+def impersonate_logged_on_user(h: Usize) -> Bool
+  abi.spin_lock(&g_token_lock)
+  sp = find_token_slot_locked(h)
+  if sp == nil
+    abi.spin_unlock(&g_token_lock)
+    return false
+  end
+  g_impersonating_token = h
+  abi.spin_unlock(&g_token_lock)
+  true
+end
+
+@[nogc]
+def revert_to_self() -> Bool
+  abi.spin_lock(&g_token_lock)
+  g_impersonating_token = 0
+  abi.spin_unlock(&g_token_lock)
+  true
+end
+
+@[nogc]
+def adjust_token_privileges(
+  token: Usize,
+  disable_all: I32,
+  new_state: Ptr[TokenPrivileges]?,
+  buf_len: U32,
+  prev_state: Ptr[TokenPrivileges]?,
+  ret_len: Ptr[U32]?
+) -> Bool
+  abi.spin_lock(&g_token_lock)
+  sp = find_token_slot_locked(token)
+  if sp == nil
+    abi.spin_unlock(&g_token_lock)
+    return false
+  end
+  slot = bitcast[Ptr[TokenSlot]](sp)
+  laa_sz = sizeof[LuidAndAttributes]()
+  if prev_state != nil and ret_len != nil
+    needed = (4 + slot.priv_count * laa_sz).to_u32
+    bitcast[Ptr[U32]](ret_len).* = needed
+    if buf_len >= needed
+      p = bitcast[Ptr[U8]](prev_state)
+      st.write_u32_le(p, slot.priv_count.to_u32)
+      entries = bitcast[Ptr[LuidAndAttributes]](st.ptr_add(p, 4))
+      i: Usize = 0
+      while i < slot.priv_count
+        entries[i] = slot.privs[i]
+        i += 1
+      end
+    end
+  end
+  if disable_all != 0
+    i: Usize = 0
+    while i < slot.priv_count
+      slot.privs[i].attributes = slot.privs[i].attributes & (0xFFFFFFFF.to_u32 ^ se_privilege_enabled)
+      i += 1
+    end
+    abi.spin_unlock(&g_token_lock)
+    return true
+  end
+  if new_state == nil
+    abi.spin_unlock(&g_token_lock)
+    return true
+  end
+  raw = bitcast[Ptr[U8]](new_state)
+  count = st.read_u32_le(raw).to_usize
+  items = bitcast[Ptr[LuidAndAttributes]](st.ptr_add(raw, 4))
+  i: Usize = 0
+  while i < count
+    req = items[i]
+    found = false
+    j: Usize = 0
+    while j < slot.priv_count
+      if slot.privs[j].luid.low_part == req.luid.low_part and slot.privs[j].luid.high_part == req.luid.high_part
+        if (req.attributes & se_privilege_removed) != 0
+          slot.privs[j].attributes = 0
+        elsif (req.attributes & se_privilege_enabled) != 0
+          slot.privs[j].attributes = slot.privs[j].attributes | se_privilege_enabled
+        else
+          slot.privs[j].attributes = slot.privs[j].attributes & (0xFFFFFFFF.to_u32 ^ se_privilege_enabled)
+        end
+        found = true
+        break
+      end
+      j += 1
+    end
+    if !found and slot.priv_count < max_token_privs
+      slot.privs[slot.priv_count] = req
+      slot.priv_count += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_token_lock)
+  true
+end
+
+@[nogc]
+def get_token_information(token: Usize, info_class: U32, out_buf: Ptr[U8]?, buf_len: U32, ret_len: Ptr[U32]?) -> Bool
+  if ret_len == nil
+    return false
+  end
+  rl = bitcast[Ptr[U32]](ret_len)
+  abi.spin_lock(&g_token_lock)
+  sp = find_token_slot_locked(token)
+  if sp == nil
+    abi.spin_unlock(&g_token_lock)
+    return false
+  end
+  slot = bitcast[Ptr[TokenSlot]](sp)
+  res = false
+  match info_class
+  when 1 # TokenUser
+    sid_p = ssid.default_user_sid()
+    sid_len: Usize = 28
+    sid_off = sizeof[SidAndAttributes]()
+    needed = (sid_off + sid_len).to_u32
+    rl.* = needed
+    if out_buf != nil and buf_len >= needed
+      dst = bitcast[Ptr[U8]](out_buf)
+      st.mem_copy(st.ptr_add(dst, sid_off), sid_p, sid_len)
+      entry = bitcast[Ptr[SidAndAttributes]](dst)
+      entry.* = SidAndAttributes.new(bitcast[Ptr[Void]?](st.ptr_add(dst, sid_off)), 0)
+      res = true
+    end
+  when 4 # TokenOwner
+    sid_p = ssid.admin_sid()
+    sid_len: Usize = 16
+    sid_off = sizeof[Ptr[Void]?]()
+    needed = (sid_off + sid_len).to_u32
+    rl.* = needed
+    if out_buf != nil and buf_len >= needed
+      dst = bitcast[Ptr[U8]](out_buf)
+      st.mem_copy(st.ptr_add(dst, sid_off), sid_p, sid_len)
+      pslot = bitcast[Ptr[Ptr[Void]?]](dst)
+      pslot.* = bitcast[Ptr[Void]?](st.ptr_add(dst, sid_off))
+      res = true
+    end
+  when 5 # TokenPrimaryGroup
+    sid_p = ssid.users_sid()
+    sid_len: Usize = 16
+    sid_off = sizeof[Ptr[Void]?]()
+    needed = (sid_off + sid_len).to_u32
+    rl.* = needed
+    if out_buf != nil and buf_len >= needed
+      dst = bitcast[Ptr[U8]](out_buf)
+      st.mem_copy(st.ptr_add(dst, sid_off), sid_p, sid_len)
+      pslot = bitcast[Ptr[Ptr[Void]?]](dst)
+      pslot.* = bitcast[Ptr[Void]?](st.ptr_add(dst, sid_off))
+      res = true
+    end
+  when 2 # TokenGroups
+    s0 = ssid.admin_sid()
+    s1 = ssid.users_sid()
+    s2 = ssid.auth_users_sid()
+    s3 = ssid.everyone_sid()
+    gs_ptrs: StaticArray[Ptr[U8], 4] = [s0, s1, s2, s3]
+    gs_lens: StaticArray[Usize, 4] = [16, 16, 12, 12]
+    hdr_sz = sizeof[Usize]() + 4 * sizeof[SidAndAttributes]()
+    total = hdr_sz + 16 + 16 + 12 + 12
+    rl.* = total.to_u32
+    if out_buf != nil and buf_len.to_usize >= total
+      dst = bitcast[Ptr[U8]](out_buf)
+      st.mem_zero(dst, hdr_sz)
+      st.write_u32_le(dst, 4)
+      arr = bitcast[Ptr[SidAndAttributes]](st.ptr_add(dst, sizeof[Usize]()))
+      off = hdr_sz
+      i: Usize = 0
+      while i < 4
+        gl = gs_lens[i]
+        st.mem_copy(st.ptr_add(dst, off), gs_ptrs[i], gl)
+        arr[i] = SidAndAttributes.new(bitcast[Ptr[Void]?](st.ptr_add(dst, off)), 0x00000007)
+        off += gl
+        i += 1
+      end
+      res = true
+    end
+  when 3 # TokenPrivileges
+    needed = (4 + slot.priv_count * sizeof[LuidAndAttributes]()).to_u32
+    rl.* = needed
+    if out_buf != nil and buf_len >= needed
+      dst = bitcast[Ptr[U8]](out_buf)
+      st.write_u32_le(dst, slot.priv_count.to_u32)
+      arr = bitcast[Ptr[LuidAndAttributes]](st.ptr_add(dst, 4))
+      i: Usize = 0
+      while i < slot.priv_count
+        arr[i] = slot.privs[i]
+        i += 1
+      end
+      res = true
+    end
+  when 8 # TokenType
+    rl.* = 4
+    if out_buf != nil and buf_len >= 4
+      st.write_u32_le(bitcast[Ptr[U8]](out_buf), slot.token_type)
+      res = true
+    end
+  when 9 # TokenImpersonationLevel
+    rl.* = 4
+    if out_buf != nil and buf_len >= 4
+      st.write_u32_le(bitcast[Ptr[U8]](out_buf), slot.impersonation_level)
+      res = true
+    end
+  when 18 # TokenElevationType
+    rl.* = 4
+    if out_buf != nil and buf_len >= 4
+      et: U32 = 1
+      if slot.elevated
+        et = 2
+      end
+      st.write_u32_le(bitcast[Ptr[U8]](out_buf), et)
+      res = true
+    end
+  when 20 # TokenElevation
+    rl.* = 4
+    if out_buf != nil and buf_len >= 4
+      el: U32 = 0
+      if slot.elevated
+        el = 1
+      end
+      st.write_u32_le(bitcast[Ptr[U8]](out_buf), el)
+      res = true
+    end
+  when 25 # TokenIntegrityLevel
+    sid_p = ssid.high_integrity_sid()
+    sid_len: Usize = 12
+    sid_off = sizeof[SidAndAttributes]()
+    needed = (sid_off + sid_len).to_u32
+    rl.* = needed
+    if out_buf != nil and buf_len >= needed
+      dst = bitcast[Ptr[U8]](out_buf)
+      st.mem_copy(st.ptr_add(dst, sid_off), sid_p, sid_len)
+      entry = bitcast[Ptr[SidAndAttributes]](dst)
+      entry.* = SidAndAttributes.new(bitcast[Ptr[Void]?](st.ptr_add(dst, sid_off)), 0x00000060)
+      res = true
+    end
+  when 29 # TokenIsAppContainer
+    rl.* = 4
+    if out_buf != nil and buf_len >= 4
+      st.write_u32_le(bitcast[Ptr[U8]](out_buf), 0)
+      res = true
+    end
+  else
+    res = false
+  end
+  abi.spin_unlock(&g_token_lock)
+  res
+end
+
+@[nogc]
+def check_token_membership(token: Usize, sid_to_check: Ptr[Void]?, out_member: Ptr[I32]?) -> Bool
+  if out_member == nil or !ssid.is_valid_sid(sid_to_check)
+    return false
+  end
+  if token != 0
+    abi.spin_lock(&g_token_lock)
+    valid = find_token_slot_locked(token) != nil
+    abi.spin_unlock(&g_token_lock)
+    if !valid
+      return false
+    end
+  end
+  is_m = ssid.equal_sid(sid_to_check, bitcast[Ptr[Void]?](ssid.default_user_sid())) or \
+    ssid.equal_sid(sid_to_check, bitcast[Ptr[Void]?](ssid.admin_sid())) or \
+    ssid.equal_sid(sid_to_check, bitcast[Ptr[Void]?](ssid.users_sid())) or \
+    ssid.equal_sid(sid_to_check, bitcast[Ptr[Void]?](ssid.auth_users_sid())) or \
+    ssid.equal_sid(sid_to_check, bitcast[Ptr[Void]?](ssid.everyone_sid()))
+  v: I32 = 0
+  if is_m
+    v = 1
+  end
+  bitcast[Ptr[I32]](out_member).* = v
+  true
+end
+
+# --- Accounts & UserName ---
+
+@[nogc]
+def account_by_index(idx: Usize) -> AccountInfo
+  match idx
+  when 0
+    return AccountInfo.new(true, "vodka", "VODKA", ssid.default_user_sid(), 28, 1)
+  when 1
+    return AccountInfo.new(true, "Administrators", "BUILTIN", ssid.admin_sid(), 16, 4)
+  when 2
+    return AccountInfo.new(true, "Users", "BUILTIN", ssid.users_sid(), 16, 4)
+  when 3
+    return AccountInfo.new(true, "Everyone", "", ssid.everyone_sid(), 12, 5)
+  when 4
+    return AccountInfo.new(true, "Authenticated Users", "NT AUTHORITY", ssid.auth_users_sid(), 12, 5)
+  when 5
+    return AccountInfo.new(true, "SYSTEM", "NT AUTHORITY", ssid.system_sid(), 12, 5)
+  else
+    return AccountInfo.new(false, "", "", ssid.everyone_sid(), 0, 8)
+  end
+end
+
+@[nogc]
+def find_account_by_name(raw_name: ByteSpan) -> AccountInfo
+  if raw_name.ptr == nil or raw_name.len == 0
+    return account_by_index(99)
+  end
+  rp = bitcast[Ptr[U8]](raw_name.ptr)
+  start: Usize = 0
+  i: Usize = 0
+  while i < raw_name.len
+    if rp[i] == 92 # '\\'
+      start = i + 1
+    end
+    i += 1
+  end
+  sp = st.span_new(bitcast[Ptr[U8]?](st.ptr_add(rp, start)), raw_name.len - start)
+  idx: Usize = 0
+  while idx < 6
+    rec = account_by_index(idx)
+    if st.span_eql_str_icase(sp, rec.name)
+      return rec
+    end
+    idx += 1
+  end
+  account_by_index(99)
+end
+
+@[nogc]
+def find_account_by_sid(psid: Ptr[Void]?) -> AccountInfo
+  if !ssid.is_valid_sid(psid)
+    return account_by_index(99)
+  end
+  idx: Usize = 0
+  while idx < 6
+    rec = account_by_index(idx)
+    if ssid.equal_sid(psid, bitcast[Ptr[Void]?](rec.sid_ptr))
+      return rec
+    end
+    idx += 1
+  end
+  account_by_index(99)
+end
+
+@[nogc]
+def get_user_name_a(buf: Ptr[U8]?, cch: Ptr[U32]?) -> Bool
+  if cch == nil
+    return false
+  end
+  len_p = bitcast[Ptr[U32]](cch)
+  uname = "vodka"
+  needed = (uname.len + 1).to_u32
+  if buf == nil or len_p.* < needed
+    len_p.* = needed
+    return false
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  st.mem_copy(dst, uname.cstr, uname.len)
+  dst[uname.len] = 0
+  len_p.* = needed
+  true
+end
+
+@[nogc]
+def get_user_name_w(buf: Ptr[U16]?, cch: Ptr[U32]?) -> Bool
+  if cch == nil
+    return false
+  end
+  len_p = bitcast[Ptr[U32]](cch)
+  uname = "vodka"
+  needed = (uname.len + 1).to_u32
+  if buf == nil or len_p.* < needed
+    len_p.* = needed
+    return false
+  end
+  _ = utf16.ascii_to_utf16_buf(uname.cstr, uname.len, bitcast[Ptr[U16]](buf), needed.to_usize)
+  len_p.* = needed
+  true
+end
+
+@[nogc]
+def lookup_account_name_a(
+  _sys: Ptr[U8]?,
+  acct_name: Ptr[U8]?,
+  out_sid: Ptr[U8]?,
+  cb_sid: Ptr[U32]?,
+  out_dom: Ptr[U8]?,
+  cch_dom: Ptr[U32]?,
+  out_use: Ptr[U32]?
+) -> Bool
+  if acct_name == nil or cb_sid == nil or cch_dom == nil
+    return false
+  end
+  rec = find_account_by_name(st.span_from_cstr(acct_name))
+  if !rec.found
+    return false
+  end
+  cb = bitcast[Ptr[U32]](cb_sid)
+  cd = bitcast[Ptr[U32]](cch_dom)
+  sid_needed = rec.sid_len.to_u32
+  dom_needed = (rec.domain.len + 1).to_u32
+  if out_sid == nil or out_dom == nil or cb.* < sid_needed or cd.* < dom_needed
+    cb.* = sid_needed
+    cd.* = dom_needed
+    return false
+  end
+  st.mem_copy(bitcast[Ptr[U8]](out_sid), rec.sid_ptr, rec.sid_len)
+  cb.* = sid_needed
+  dp = bitcast[Ptr[U8]](out_dom)
+  st.mem_copy(dp, rec.domain.cstr, rec.domain.len)
+  dp[rec.domain.len] = 0
+  cd.* = rec.domain.len.to_u32
+  if out_use != nil
+    bitcast[Ptr[U32]](out_use).* = rec.sid_use
+  end
+  true
+end
+
+@[nogc]
+def lookup_account_name_w(
+  _sys: Ptr[U16]?,
+  acct_name: Ptr[U16]?,
+  out_sid: Ptr[U8]?,
+  cb_sid: Ptr[U32]?,
+  out_dom: Ptr[U16]?,
+  cch_dom: Ptr[U32]?,
+  out_use: Ptr[U32]?
+) -> Bool
+  if acct_name == nil or cb_sid == nil or cch_dom == nil
+    return false
+  end
+  abuf = StaticArray[U8, 128].zero()
+  rec = find_account_by_name(st.span_from_wide(acct_name, &abuf[0], 128))
+  if !rec.found
+    return false
+  end
+  cb = bitcast[Ptr[U32]](cb_sid)
+  cd = bitcast[Ptr[U32]](cch_dom)
+  sid_needed = rec.sid_len.to_u32
+  dom_needed = (rec.domain.len + 1).to_u32
+  if out_sid == nil or out_dom == nil or cb.* < sid_needed or cd.* < dom_needed
+    cb.* = sid_needed
+    cd.* = dom_needed
+    return false
+  end
+  st.mem_copy(bitcast[Ptr[U8]](out_sid), rec.sid_ptr, rec.sid_len)
+  cb.* = sid_needed
+  _ = utf16.ascii_to_utf16_buf(rec.domain.cstr, rec.domain.len, bitcast[Ptr[U16]](out_dom), dom_needed.to_usize)
+  cd.* = rec.domain.len.to_u32
+  if out_use != nil
+    bitcast[Ptr[U32]](out_use).* = rec.sid_use
+  end
+  true
+end
+
+@[nogc]
+def lookup_account_sid_a(
+  _sys: Ptr[U8]?,
+  psid: Ptr[Void]?,
+  out_name: Ptr[U8]?,
+  cch_name: Ptr[U32]?,
+  out_dom: Ptr[U8]?,
+  cch_dom: Ptr[U32]?,
+  out_use: Ptr[U32]?
+) -> Bool
+  if cch_name == nil or cch_dom == nil
+    return false
+  end
+  rec = find_account_by_sid(psid)
+  if !rec.found
+    return false
+  end
+  cn = bitcast[Ptr[U32]](cch_name)
+  cd = bitcast[Ptr[U32]](cch_dom)
+  name_needed = (rec.name.len + 1).to_u32
+  dom_needed = (rec.domain.len + 1).to_u32
+  if out_name == nil or out_dom == nil or cn.* < name_needed or cd.* < dom_needed
+    cn.* = name_needed
+    cd.* = dom_needed
+    return false
+  end
+  np = bitcast[Ptr[U8]](out_name)
+  st.mem_copy(np, rec.name.cstr, rec.name.len)
+  np[rec.name.len] = 0
+  cn.* = rec.name.len.to_u32
+  dp = bitcast[Ptr[U8]](out_dom)
+  st.mem_copy(dp, rec.domain.cstr, rec.domain.len)
+  dp[rec.domain.len] = 0
+  cd.* = rec.domain.len.to_u32
+  if out_use != nil
+    bitcast[Ptr[U32]](out_use).* = rec.sid_use
+  end
+  true
+end
+
+@[nogc]
+def lookup_account_sid_w(
+  _sys: Ptr[U16]?,
+  psid: Ptr[Void]?,
+  out_name: Ptr[U16]?,
+  cch_name: Ptr[U32]?,
+  out_dom: Ptr[U16]?,
+  cch_dom: Ptr[U32]?,
+  out_use: Ptr[U32]?
+) -> Bool
+  if cch_name == nil or cch_dom == nil
+    return false
+  end
+  rec = find_account_by_sid(psid)
+  if !rec.found
+    return false
+  end
+  cn = bitcast[Ptr[U32]](cch_name)
+  cd = bitcast[Ptr[U32]](cch_dom)
+  name_needed = (rec.name.len + 1).to_u32
+  dom_needed = (rec.domain.len + 1).to_u32
+  if out_name == nil or out_dom == nil or cn.* < name_needed or cd.* < dom_needed
+    cn.* = name_needed
+    cd.* = dom_needed
+    return false
+  end
+  _ = utf16.ascii_to_utf16_buf(rec.name.cstr, rec.name.len, bitcast[Ptr[U16]](out_name), name_needed.to_usize)
+  cn.* = rec.name.len.to_u32
+  _ = utf16.ascii_to_utf16_buf(rec.domain.cstr, rec.domain.len, bitcast[Ptr[U16]](out_dom), dom_needed.to_usize)
+  cd.* = rec.domain.len.to_u32
+  if out_use != nil
+    bitcast[Ptr[U32]](out_use).* = rec.sid_use
+  end
+  true
+end

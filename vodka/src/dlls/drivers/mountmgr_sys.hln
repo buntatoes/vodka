@@ -1,0 +1,494 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows Volume Mount Manager driver (mountmgr.sys).
+# Maintains a live mount-point registry pre-seeded with C: -> \Device\HarddiskVolume1
+# and Z: -> \Device\VodkaUnixRoot and dispatches MountMgr IOCTLs.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const ioctl_mountmgr_create_point: U32 = 0x006DC000
+const ioctl_mountmgr_delete_points: U32 = 0x006DC004
+const ioctl_mountmgr_query_points: U32 = 0x006D0008
+const ioctl_mountmgr_query_dos_volume_path: U32 = 0x006D0030
+const ioctl_mountmgr_query_auto_mount: U32 = 0x006D003C
+const ioctl_mountmgr_set_auto_mount: U32 = 0x006DC040
+
+@[repr(C)]
+struct MountmgrMountPointsHeader
+  size: U32
+  number_of_mount_points: U32
+end
+
+const max_mount_points: Usize = 32
+const max_name_units: Usize = 64
+
+struct MountEntry
+  in_use: Bool
+  symlink_len: Usize
+  symlink: StaticArray[U16, 64]
+  device_len: Usize
+  device: StaticArray[U16, 64]
+  unique_id_len: Usize
+  unique_id: StaticArray[U8, 32]
+end
+
+g_lock: U32 = 0
+g_initialized: Bool = false
+g_auto_mount: U32 = 1
+g_mounts: StaticArray[MountEntry, 32] = StaticArray[MountEntry, 32].zero()
+
+@[nogc]
+def add_seed_entry(idx: Usize, sym: String, dev: String, uid: String) -> Void
+  e = &g_mounts[idx]
+  st.mem_zero(bitcast[Ptr[U8]](e), sizeof[MountEntry]())
+  e.in_use = true
+  e.symlink_len = utf16.str_to_utf16_buf(sym, &e.symlink[0], max_name_units)
+  e.device_len = utf16.str_to_utf16_buf(dev, &e.device[0], max_name_units)
+  un = st.min_usize(uid.len, 32)
+  st.mem_copy(&e.unique_id[0], uid.cstr, un)
+  e.unique_id_len = un
+end
+
+@[nogc]
+def seed_defaults_locked() -> Void
+  if g_initialized
+    return
+  end
+  g_initialized = true
+  add_seed_entry(0, "\\DosDevices\\C:", "\\Device\\HarddiskVolume1", "VDK-VOL-C001")
+  add_seed_entry(1, "\\DosDevices\\Z:", "\\Device\\VodkaUnixRoot", "VDK-VOL-Z999")
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  abi.spin_lock(&g_lock)
+  seed_defaults_locked()
+  abi.spin_unlock(&g_lock)
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("VodkaMountMgrQueryPoints")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_mountmgr_query_points(
+  filter_symlink: Ptr[U16]?,
+  filter_symlink_units: U32,
+  out_buf: Ptr[U8]?,
+  out_buf_len: U32,
+  bytes_returned: Ptr[U32]?
+) -> I32
+  abi.spin_lock(&g_lock)
+  seed_defaults_locked()
+
+  has_filter = filter_symlink != nil and filter_symlink_units > 0
+  f_units = filter_symlink_units.to_usize
+
+  count: Usize = 0
+  payload_bytes: Usize = 0
+  idx: Usize = 0
+  while idx < max_mount_points
+    m = &g_mounts[idx]
+    if m.in_use
+      match_ok = true
+      if has_filter
+        match_ok = drv.u16_slice_eql_icase(&m.symlink[0], m.symlink_len, bitcast[Ptr[U16]](filter_symlink), f_units)
+      end
+      if match_ok
+        count += 1
+        payload_bytes += m.symlink_len * 2 + m.unique_id_len + m.device_len * 2
+      end
+    end
+    idx += 1
+  end
+
+  header_size = sizeof[MountmgrMountPointsHeader]()
+  mp_size = sizeof[drv.MountmgrMountPoint]()
+  table_size = count * mp_size
+  total_size = header_size + table_size + payload_bytes
+
+  if bytes_returned != nil
+    bitcast[Ptr[U32]](bytes_returned).* = total_size.to_u32
+  end
+  if out_buf == nil
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_overflow
+  end
+  dst = bitcast[Ptr[U8]](out_buf)
+  if out_buf_len.to_usize < header_size
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_too_small
+  end
+
+  st.write_u32_le(dst, total_size.to_u32)
+  st.write_u32_le(st.ptr_add(dst, 4), count.to_u32)
+  if out_buf_len.to_usize < total_size
+    abi.spin_unlock(&g_lock)
+    return drv.status_buffer_overflow
+  end
+
+  data_cursor = header_size + table_size
+  entry_idx: Usize = 0
+  idx = 0
+  while idx < max_mount_points
+    m = &g_mounts[idx]
+    if m.in_use
+      match_ok = true
+      if has_filter
+        match_ok = drv.u16_slice_eql_icase(&m.symlink[0], m.symlink_len, bitcast[Ptr[U16]](filter_symlink), f_units)
+      end
+      if match_ok
+        sym_off = data_cursor
+        sym_bytes = m.symlink_len * 2
+        j: Usize = 0
+        while j < m.symlink_len
+          st.write_u16_le(st.ptr_add(dst, data_cursor + j * 2), m.symlink[j])
+          j += 1
+        end
+        data_cursor += sym_bytes
+
+        uid_off = data_cursor
+        st.mem_copy(st.ptr_add(dst, data_cursor), &m.unique_id[0], m.unique_id_len)
+        data_cursor += m.unique_id_len
+
+        dev_off = data_cursor
+        dev_bytes = m.device_len * 2
+        j = 0
+        while j < m.device_len
+          st.write_u16_le(st.ptr_add(dst, data_cursor + j * 2), m.device[j])
+          j += 1
+        end
+        data_cursor += dev_bytes
+
+        mp = drv.MountmgrMountPoint.zero()
+        mp.symbolic_link_name_offset = sym_off.to_u32
+        mp.symbolic_link_name_length = sym_bytes.to_u16
+        mp.unique_id_offset = uid_off.to_u32
+        mp.unique_id_length = m.unique_id_len.to_u16
+        mp.device_name_offset = dev_off.to_u32
+        mp.device_name_length = dev_bytes.to_u16
+        mp_off = header_size + entry_idx * mp_size
+        st.mem_copy(st.ptr_add(dst, mp_off), bitcast[Ptr[U8]](&mp), mp_size)
+        entry_idx += 1
+      end
+    end
+    idx += 1
+  end
+
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end
+
+@[export("VodkaMountMgrCreatePoint")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_mountmgr_create_point(
+  symlink: Ptr[U16]?,
+  symlink_units: U32,
+  device_name: Ptr[U16]?,
+  device_units: U32
+) -> I32
+  if symlink == nil or device_name == nil or symlink_units == 0 or device_units == 0
+    return drv.status_invalid_parameter
+  end
+  sp = bitcast[Ptr[U16]](symlink)
+  dp = bitcast[Ptr[U16]](device_name)
+
+  abi.spin_lock(&g_lock)
+  seed_defaults_locked()
+
+  sn = st.min_usize(symlink_units.to_usize, max_name_units - 1)
+  dn = st.min_usize(device_units.to_usize, max_name_units - 1)
+
+  # Update existing entry if symlink matches.
+  idx: Usize = 0
+  while idx < max_mount_points
+    m = &g_mounts[idx]
+    if m.in_use and drv.u16_slice_eql_icase(&m.symlink[0], m.symlink_len, sp, sn)
+      k: Usize = 0
+      while k < dn
+        m.device[k] = dp[k]
+        k += 1
+      end
+      m.device[dn] = 0
+      m.device_len = dn
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+
+  idx = 0
+  while idx < max_mount_points
+    m = &g_mounts[idx]
+    if !m.in_use
+      st.mem_zero(bitcast[Ptr[U8]](m), sizeof[MountEntry]())
+      m.in_use = true
+      k: Usize = 0
+      while k < sn
+        m.symlink[k] = sp[k]
+        k += 1
+      end
+      m.symlink[sn] = 0
+      m.symlink_len = sn
+      k = 0
+      while k < dn
+        m.device[k] = dp[k]
+        k += 1
+      end
+      m.device[dn] = 0
+      m.device_len = dn
+      m.unique_id[0] = 86 # 'V'
+      m.unique_id[1] = 68 # 'D'
+      m.unique_id[2] = 75 # 'K'
+      m.unique_id[3] = idx.to_u8
+      m.unique_id_len = 4
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("VodkaMountMgrDeletePoints")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_mountmgr_delete_points(
+  symlink: Ptr[U16]?,
+  symlink_units: U32,
+  deleted_count: Ptr[U32]?
+) -> I32
+  if symlink == nil or symlink_units == 0
+    return drv.status_invalid_parameter
+  end
+  sp = bitcast[Ptr[U16]](symlink)
+  sn = symlink_units.to_usize
+
+  abi.spin_lock(&g_lock)
+  seed_defaults_locked()
+
+  removed: U32 = 0
+  idx: Usize = 0
+  while idx < max_mount_points
+    m = &g_mounts[idx]
+    if m.in_use and drv.u16_slice_eql_icase(&m.symlink[0], m.symlink_len, sp, sn)
+      m.in_use = false
+      removed += 1
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+
+  if deleted_count != nil
+    bitcast[Ptr[U32]](deleted_count).* = removed
+  end
+  if removed > 0
+    return drv.status_success
+  end
+  drv.status_object_name_not_found
+end
+
+@[export("VodkaMountMgrQueryDosVolumePath")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_mountmgr_query_dos_volume_path(
+  device_name: Ptr[U16]?,
+  device_units: U32,
+  out_dos_path: Ptr[U16]?,
+  out_cap_units: U32,
+  out_units: Ptr[U32]?
+) -> I32
+  if device_name == nil or device_units == 0
+    return drv.status_invalid_parameter
+  end
+  dp = bitcast[Ptr[U16]](device_name)
+  dn = device_units.to_usize
+
+  abi.spin_lock(&g_lock)
+  seed_defaults_locked()
+
+  idx: Usize = 0
+  while idx < max_mount_points
+    m = &g_mounts[idx]
+    if m.in_use and drv.u16_slice_eql_icase(&m.device[0], m.device_len, dp, dn)
+      start: Usize = 0
+      if m.symlink_len >= 12 and utf16.eql_utf16_ignore_case_ascii(&m.symlink[0], 12, "\\DosDevices\\".cstr, 12)
+        start = 12
+      end
+      len = m.symlink_len - start
+      if out_units != nil
+        bitcast[Ptr[U32]](out_units).* = len.to_u32
+      end
+      if out_dos_path == nil or out_cap_units.to_usize < len + 1
+        abi.spin_unlock(&g_lock)
+        return drv.status_buffer_too_small
+      end
+      dst = bitcast[Ptr[U16]](out_dos_path)
+      k: Usize = 0
+      while k < len
+        dst[k] = m.symlink[start + k]
+        k += 1
+      end
+      dst[len] = 0
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    idx += 1
+  end
+
+  abi.spin_unlock(&g_lock)
+  drv.status_object_name_not_found
+end
+
+@[export("VodkaMountMgrDispatchIoctl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_mountmgr_dispatch_ioctl(
+  ioctl_code: U32,
+  in_buf: Ptr[U8]?,
+  in_len: U32,
+  out_buf: Ptr[U8]?,
+  out_len: U32,
+  bytes_returned: Ptr[U32]?
+) -> I32
+  if ioctl_code == ioctl_mountmgr_query_points
+    return vodka_mountmgr_query_points(nil, 0, out_buf, out_len, bytes_returned)
+  elsif ioctl_code == ioctl_mountmgr_create_point
+    if in_buf == nil or in_len < 8
+      return drv.status_invalid_parameter
+    end
+    ib = bitcast[Ptr[U8]](in_buf)
+    sym_off = st.read_u16_le(ib).to_usize
+    sym_bytes = st.read_u16_le(st.ptr_add(ib, 2)).to_usize
+    dev_off = st.read_u16_le(st.ptr_add(ib, 4)).to_usize
+    dev_bytes = st.read_u16_le(st.ptr_add(ib, 6)).to_usize
+    if sym_off + sym_bytes > in_len.to_usize or dev_off + dev_bytes > in_len.to_usize
+      return drv.status_invalid_parameter
+    end
+    s_u16 = StaticArray[U16, 64].zero()
+    d_u16 = StaticArray[U16, 64].zero()
+    sn = st.min_usize(sym_bytes / 2, max_name_units - 1)
+    dn = st.min_usize(dev_bytes / 2, max_name_units - 1)
+    i: Usize = 0
+    while i < sn
+      s_u16[i] = st.read_u16_le(st.ptr_add(ib, sym_off + i * 2))
+      i += 1
+    end
+    i = 0
+    while i < dn
+      d_u16[i] = st.read_u16_le(st.ptr_add(ib, dev_off + i * 2))
+      i += 1
+    end
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 0
+    end
+    return vodka_mountmgr_create_point(bitcast[Ptr[U16]?](&s_u16[0]), sn.to_u32, bitcast[Ptr[U16]?](&d_u16[0]), dn.to_u32)
+  elsif ioctl_code == ioctl_mountmgr_delete_points
+    if in_buf == nil or in_len < 8
+      return drv.status_invalid_parameter
+    end
+    ib = bitcast[Ptr[U8]](in_buf)
+    sym_off = st.read_u32_le(ib).to_usize
+    sym_bytes = st.read_u16_le(st.ptr_add(ib, 4)).to_usize
+    if sym_off + sym_bytes > in_len.to_usize
+      return drv.status_invalid_parameter
+    end
+    s_u16 = StaticArray[U16, 64].zero()
+    sn = st.min_usize(sym_bytes / 2, max_name_units - 1)
+    i: Usize = 0
+    while i < sn
+      s_u16[i] = st.read_u16_le(st.ptr_add(ib, sym_off + i * 2))
+      i += 1
+    end
+    deleted: U32 = 0
+    st_code = vodka_mountmgr_delete_points(bitcast[Ptr[U16]?](&s_u16[0]), sn.to_u32, &deleted)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 0
+    end
+    return st_code
+  elsif ioctl_code == ioctl_mountmgr_query_dos_volume_path
+    if in_buf == nil or out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    if in_len < 2 or out_len < 8
+      return drv.status_buffer_too_small
+    end
+    ib = bitcast[Ptr[U8]](in_buf)
+    ob = bitcast[Ptr[U8]](out_buf)
+    name_bytes = st.read_u16_le(ib).to_usize
+    if 2 + name_bytes > in_len.to_usize
+      return drv.status_invalid_parameter
+    end
+    d_u16 = StaticArray[U16, 64].zero()
+    dn = st.min_usize(name_bytes / 2, max_name_units - 1)
+    i: Usize = 0
+    while i < dn
+      d_u16[i] = st.read_u16_le(st.ptr_add(ib, 2 + i * 2))
+      i += 1
+    end
+    path_u16 = StaticArray[U16, 64].zero()
+    out_u: U32 = 0
+    st_code = vodka_mountmgr_query_dos_volume_path(bitcast[Ptr[U16]?](&d_u16[0]), dn.to_u32, bitcast[Ptr[U16]?](&path_u16[0]), max_name_units.to_u32, &out_u)
+    if st_code != drv.status_success
+      return st_code
+    end
+    needed = 4 + (out_u.to_usize + 2) * 2
+    if out_len.to_usize < needed
+      return drv.status_buffer_too_small
+    end
+    st.write_u32_le(ob, ((out_u.to_usize + 2) * 2).to_u32)
+    i = 0
+    while i < out_u.to_usize
+      st.write_u16_le(st.ptr_add(ob, 4 + i * 2), path_u16[i])
+      i += 1
+    end
+    st.write_u16_le(st.ptr_add(ob, 4 + out_u.to_usize * 2), 0)
+    st.write_u16_le(st.ptr_add(ob, 4 + (out_u.to_usize + 1) * 2), 0)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = needed.to_u32
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_mountmgr_query_auto_mount
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    if out_len < 4
+      return drv.status_buffer_too_small
+    end
+    abi.spin_lock(&g_lock)
+    v = g_auto_mount
+    abi.spin_unlock(&g_lock)
+    st.write_u32_le(bitcast[Ptr[U8]](out_buf), v)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 4
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_mountmgr_set_auto_mount
+    if in_buf == nil or in_len < 4
+      return drv.status_invalid_parameter
+    end
+    abi.spin_lock(&g_lock)
+    g_auto_mount = st.read_u32_le(bitcast[Ptr[U8]](in_buf))
+    abi.spin_unlock(&g_lock)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = 0
+    end
+    return drv.status_success
+  end
+  drv.status_invalid_device_request
+end

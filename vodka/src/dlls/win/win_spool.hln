@@ -1,0 +1,433 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Print spooler core + PostScript Level 2/3 page generator.
+
+import "common/pe_abi" as abi
+import "win/win_types" as wt
+
+const max_printers: Usize = 8
+const max_open_printers: Usize = 16
+const max_print_jobs: Usize = 16
+const max_job_buf: Usize = 4096
+
+struct PrinterEntry
+  used: Bool
+  name_len: Usize
+  name: StaticArray[U8, 64]
+  desc_len: Usize
+  desc: StaticArray[U8, 96]
+  port_len: Usize
+  port: StaticArray[U8, 32]
+  driver_len: Usize
+  driver: StaticArray[U8, 48]
+end
+
+struct OpenPrinterSlot
+  used: Bool
+  handle: Usize
+  printer_idx: Usize
+  active_job_id: U32
+  in_page: Bool
+end
+
+struct PrintJobSlot
+  used: Bool
+  job_id: U32
+  printer_idx: Usize
+  doc_name_len: Usize
+  doc_name: StaticArray[U8, 64]
+  pages: U32
+  total_bytes: U32
+  completed: Bool
+  data_len: Usize
+  data: StaticArray[U8, 4096]
+end
+
+g_spool_init: Bool = false
+g_printers: StaticArray[PrinterEntry, 8] = StaticArray[PrinterEntry, 8].zero()
+g_default_printer_idx: Usize = 0
+g_open_printers: StaticArray[OpenPrinterSlot, 16] = StaticArray[OpenPrinterSlot, 16].zero()
+g_next_printer_handle: Usize = 0x05000010
+g_jobs: StaticArray[PrintJobSlot, 16] = StaticArray[PrintJobSlot, 16].zero()
+g_next_job_id: U32 = 1
+
+@[nogc]
+def add_printer_entry_locked(name: ByteSpan, desc: ByteSpan, port: ByteSpan, driver: ByteSpan) -> Bool
+  i: Usize = 0
+  while i < max_printers
+    p = &g_printers[i]
+    if !p.used
+      p.used = true
+      p.name_len = wt.copy_name_ascii(name, &p.name[0], 64)
+      p.desc_len = wt.copy_name_ascii(desc, &p.desc[0], 96)
+      p.port_len = wt.copy_name_ascii(port, &p.port[0], 32)
+      p.driver_len = wt.copy_name_ascii(driver, &p.driver[0], 48)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def ensure_spool_init_locked() -> Void
+  if g_spool_init
+    return
+  end
+  g_spool_init = true
+  _ = add_printer_entry_locked(
+    wt.span_from_str("Vodka PDF Printer"),
+    wt.span_from_str("Vodka From-Scratch PDF Virtual Printer"),
+    wt.span_from_str("FILE:"),
+    wt.span_from_str("vodkaps.drv")
+  )
+  _ = add_printer_entry_locked(
+    wt.span_from_str("Vodka PostScript Printer"),
+    wt.span_from_str("Vodka PostScript Level 3 Virtual Printer"),
+    wt.span_from_str("LPT1:"),
+    wt.span_from_str("vodkaps.drv")
+  )
+  g_default_printer_idx = 0
+end
+
+@[nogc]
+def open_printer_span(has_name: Bool, name: ByteSpan, out_handle: Ptr[Usize]?) -> I32
+  if out_handle == nil
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  ensure_spool_init_locked()
+
+  p_idx = g_default_printer_idx
+  if has_name and name.len > 0
+    found: Bool = false
+    i: Usize = 0
+    while i < max_printers
+      p = &g_printers[i]
+      if p.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&p.name[0]), p.name_len), name)
+        p_idx = i
+        found = true
+        break
+      end
+      i += 1
+    end
+    if !found
+      abi.spin_unlock(&wt.g_lock)
+      return 0
+    end
+  end
+
+  oi: Usize = 0
+  while oi < max_open_printers
+    op = &g_open_printers[oi]
+    if !op.used
+      h = g_next_printer_handle
+      g_next_printer_handle += 4
+      op.used = true
+      op.handle = h
+      op.printer_idx = p_idx
+      op.active_job_id = 0
+      op.in_page = false
+      bitcast[Ptr[Usize]](out_handle)[0] = h
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    oi += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def close_printer(hprinter: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_open_printers
+    op = &g_open_printers[i]
+    if op.used and op.handle == hprinter
+      op.used = false
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def start_doc_printer_span(hprinter: Usize, doc_name: ByteSpan) -> U32
+  abi.spin_lock(&wt.g_lock)
+  oi: Usize = 0
+  while oi < max_open_printers
+    op = &g_open_printers[oi]
+    if op.used and op.handle == hprinter
+      ji: Usize = 0
+      while ji < max_print_jobs
+        j = &g_jobs[ji]
+        if !j.used
+          jid = g_next_job_id
+          g_next_job_id += 1
+          j.used = true
+          j.job_id = jid
+          j.printer_idx = op.printer_idx
+          j.pages = 0
+          j.total_bytes = 0
+          j.completed = false
+          j.data_len = 0
+          nm = doc_name
+          if nm.len == 0
+            nm = wt.span_from_str("Vodka Document")
+          end
+          j.doc_name_len = wt.copy_name_ascii(nm, &j.doc_name[0], 64)
+          op.active_job_id = jid
+          abi.spin_unlock(&wt.g_lock)
+          return jid
+        end
+        ji += 1
+      end
+      abi.spin_unlock(&wt.g_lock)
+      return 0
+    end
+    oi += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def start_page_printer(hprinter: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  oi: Usize = 0
+  while oi < max_open_printers
+    op = &g_open_printers[oi]
+    if op.used and op.handle == hprinter and op.active_job_id != 0
+      op.in_page = true
+      ji: Usize = 0
+      while ji < max_print_jobs
+        j = &g_jobs[ji]
+        if j.used and j.job_id == op.active_job_id
+          j.pages += 1
+          abi.spin_unlock(&wt.g_lock)
+          return 1
+        end
+        ji += 1
+      end
+    end
+    oi += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def end_page_printer(hprinter: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  oi: Usize = 0
+  while oi < max_open_printers
+    op = &g_open_printers[oi]
+    if op.used and op.handle == hprinter
+      op.in_page = false
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    oi += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def write_printer(hprinter: Usize, buf: Ptr[U8]?, cb: U32, written: Ptr[U32]?) -> I32
+  if buf == nil
+    return 0
+  end
+  src = bitcast[Ptr[U8]](buf)
+  abi.spin_lock(&wt.g_lock)
+  oi: Usize = 0
+  while oi < max_open_printers
+    op = &g_open_printers[oi]
+    if op.used and op.handle == hprinter
+      ji: Usize = 0
+      while ji < max_print_jobs
+        j = &g_jobs[ji]
+        if j.used and j.job_id == op.active_job_id
+          avail = max_job_buf - j.data_len
+          n = wt.min_usize(cb.to_usize, avail)
+          if n > 0
+            wt.mem_copy(&j.data[j.data_len], src, n)
+          end
+          j.data_len += n
+          j.total_bytes += cb
+          if written != nil
+            bitcast[Ptr[U32]](written)[0] = cb
+          end
+          abi.spin_unlock(&wt.g_lock)
+          return 1
+        end
+        ji += 1
+      end
+      if written != nil
+        bitcast[Ptr[U32]](written)[0] = cb
+      end
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    oi += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def end_doc_printer(hprinter: Usize) -> I32
+  abi.spin_lock(&wt.g_lock)
+  oi: Usize = 0
+  while oi < max_open_printers
+    op = &g_open_printers[oi]
+    if op.used and op.handle == hprinter and op.active_job_id != 0
+      ji: Usize = 0
+      while ji < max_print_jobs
+        j = &g_jobs[ji]
+        if j.used and j.job_id == op.active_job_id
+          j.completed = true
+        end
+        ji += 1
+      end
+      op.active_job_id = 0
+      op.in_page = false
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    oi += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def get_printer_count() -> U32
+  abi.spin_lock(&wt.g_lock)
+  ensure_spool_init_locked()
+  c: U32 = 0
+  i: Usize = 0
+  while i < max_printers
+    if g_printers[i].used
+      c += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  c
+end
+
+@[nogc]
+def get_default_printer_ascii(buf: Ptr[U8], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  abi.spin_lock(&wt.g_lock)
+  ensure_spool_init_locked()
+  p = &g_printers[g_default_printer_idx]
+  if !p.used
+    abi.spin_unlock(&wt.g_lock)
+    return 0
+  end
+  n = wt.min_usize(p.name_len, cap - 1)
+  if n > 0
+    wt.mem_copy(buf, &p.name[0], n)
+  end
+  buf[n] = 0
+  abi.spin_unlock(&wt.g_lock)
+  n
+end
+
+@[nogc]
+def set_default_printer_span(name: ByteSpan) -> I32
+  abi.spin_lock(&wt.g_lock)
+  ensure_spool_init_locked()
+  i: Usize = 0
+  while i < max_printers
+    p = &g_printers[i]
+    if p.used and wt.span_eql_icase(ByteSpan.new(bitcast[Ptr[U8]?](&p.name[0]), p.name_len), name)
+      g_default_printer_idx = i
+      abi.spin_unlock(&wt.g_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def get_printer_info_by_index(idx: Usize, out_entry: Ptr[PrinterEntry]) -> Bool
+  abi.spin_lock(&wt.g_lock)
+  ensure_spool_init_locked()
+  seen: Usize = 0
+  i: Usize = 0
+  while i < max_printers
+    p = &g_printers[i]
+    if p.used
+      if seen == idx
+        out_entry[0] = p[0]
+        abi.spin_unlock(&wt.g_lock)
+        return true
+      end
+      seen += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  false
+end
+
+@[nogc]
+def get_job_bytes_readback(job_id: U32, dst: Ptr[U8], cap: Usize) -> Usize
+  abi.spin_lock(&wt.g_lock)
+  i: Usize = 0
+  while i < max_print_jobs
+    j = &g_jobs[i]
+    if j.used and j.job_id == job_id
+      n = wt.min_usize(j.data_len, cap)
+      if n > 0
+        wt.mem_copy(dst, &j.data[0], n)
+      end
+      abi.spin_unlock(&wt.g_lock)
+      return n
+    end
+    i += 1
+  end
+  abi.spin_unlock(&wt.g_lock)
+  0
+end
+
+@[nogc]
+def ps_append(out: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: ByteSpan) -> Void
+  if s.len == 0 or s.ptr == nil or pos[0] >= cap
+    return
+  end
+  avail = cap - pos[0]
+  n = wt.min_usize(s.len, avail)
+  if n > 0
+    wt.mem_copy(&out[pos[0]], bitcast[Ptr[U8]](s.ptr), n)
+  end
+  pos[0] += n
+end
+
+@[nogc]
+def generate_postscript_page(title: ByteSpan, body: ByteSpan, out: Ptr[U8], cap: Usize) -> Usize
+  pos: Usize = 0
+  ps_append(out, cap, &pos, wt.span_from_str("%!PS-Adobe-3.0\n"))
+  ps_append(out, cap, &pos, wt.span_from_str("%%Creator: Vodka PostScript Driver\n"))
+  ps_append(out, cap, &pos, wt.span_from_str("%%Title: "))
+  ps_append(out, cap, &pos, title)
+  ps_append(out, cap, &pos, wt.span_from_str("\n%%Pages: 1\n%%EndComments\n"))
+  ps_append(out, cap, &pos, wt.span_from_str("%%Page: 1 1\n"))
+  ps_append(out, cap, &pos, wt.span_from_str("/Helvetica findfont 12 scalefont setfont\n"))
+  ps_append(out, cap, &pos, wt.span_from_str("72 720 moveto ("))
+  ps_append(out, cap, &pos, body)
+  ps_append(out, cap, &pos, wt.span_from_str(") show\nshowpage\n%%Trailer\n%%EOF\n"))
+  pos
+end

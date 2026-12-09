@@ -1,0 +1,460 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared Win32 Base Helpers (Local/Global heap wrappers, CPUID/XGETBV hardware probe, SystemInfo).
+
+import "core/nt_types" as ntt
+import "core/nt_heap" as nth
+import "core/nt_sync" as nts
+import "core/nt_sys" as ntsys
+
+const processor_architecture_intel: U16 = 0
+const processor_architecture_amd64: U16 = 9
+const processor_architecture_arm64: U16 = 12
+
+@[repr(C)]
+struct SystemInfo
+  w_processor_architecture: U16
+  w_reserved: U16
+  dw_page_size: U32
+  lp_minimum_application_address: Ptr[Void]?
+  lp_maximum_application_address: Ptr[Void]?
+  dw_active_processor_mask: Usize
+  dw_number_of_processors: U32
+  dw_processor_type: U32
+  dw_allocation_granularity: U32
+  w_processor_level: U16
+  w_processor_revision: U16
+end
+
+@[repr(C)]
+struct CpuIdRegs
+  eax: U32
+  ebx: U32
+  ecx: U32
+  edx: U32
+end
+
+struct PeCpuProbe
+  level: U16
+  revision: U16
+  num_cpus: U32
+  active_mask: Usize
+  leaf1_ecx: U32
+  leaf1_edx: U32
+  leaf7_ebx: U32
+  ext1_edx: U32
+  xcr0: U64
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def pe_cpuid(leaf: U32, subleaf: U32) -> CpuIdRegs
+  asm[CpuIdRegs]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", leaf, subleaf)
+end
+
+@[cfg(arch = "i386")]
+@[nogc]
+def pe_cpuid(leaf: U32, subleaf: U32) -> CpuIdRegs
+  asm[CpuIdRegs]("xchgl %ebx, $1\ncpuid\nxchgl %ebx, $1", "={eax},=r,={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", leaf, subleaf)
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "i386")))]
+@[nogc]
+def pe_cpuid(leaf: U32, subleaf: U32) -> CpuIdRegs
+  _ = leaf
+  _ = subleaf
+  CpuIdRegs.zero()
+end
+
+@[repr(C)]
+struct XcrRegs
+  eax: U32
+  edx: U32
+end
+
+@[cfg(any(arch = "x86_64", arch = "i386"))]
+@[nogc]
+def pe_xgetbv0() -> U64
+  r = asm[XcrRegs]("xgetbv", "={eax},={edx},{ecx},~{dirflag},~{fpsr},~{flags}", 0.to_u32)
+  (r.edx.to_u64 << 32) | r.eax.to_u64
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "i386")))]
+@[nogc]
+def pe_xgetbv0() -> U64
+  0
+end
+
+@[cfg(os = "linux")]
+extern "C" def sysconf(name: I32) -> I64
+
+@[cfg(os = "linux")]
+@[nogc]
+def apply_linux_online_cpus(out: Ptr[PeCpuProbe], max_cpus: U32) -> Void
+  n = sysconf(84)
+  if n > 0
+    cnt = n.to_u32
+    if cnt > max_cpus
+      cnt = max_cpus
+    end
+    out.num_cpus = cnt
+    if cnt >= max_cpus
+      out.active_mask = ntt.max_usize()
+    else
+      out.active_mask = (1.to_usize << cnt) - 1.to_usize
+    end
+  end
+end
+
+@[cfg(not(os = "linux"))]
+@[nogc]
+def apply_linux_online_cpus(out: Ptr[PeCpuProbe], max_cpus: U32) -> Void
+  _ = out
+  _ = max_cpus
+end
+
+@[nogc]
+def probe_pe_cpu() -> PeCpuProbe
+  out = PeCpuProbe.zero()
+  out.level = 6
+  out.num_cpus = 1
+  out.active_mask = 1
+  max_cpus: U32 = 32
+  if Target.ptr_bits == 64
+    max_cpus = 64
+  end
+
+  if Target.arch == "x86_64" or Target.arch == "i386"
+    l0 = pe_cpuid(0, 0)
+    l1 = pe_cpuid(1, 0)
+    out.leaf1_ecx = l1.ecx
+    out.leaf1_edx = l1.edx
+
+    stepping = (l1.eax & 0xF).to_u16
+    base_model = ((l1.eax >> 4) & 0xF).to_u16
+    base_family = ((l1.eax >> 8) & 0xF).to_u16
+    ext_model = ((l1.eax >> 16) & 0xF).to_u16
+    ext_family = ((l1.eax >> 20) & 0xFF).to_u16
+    family = base_family
+    if base_family == 0xF
+      family = base_family + ext_family
+    end
+    model = base_model
+    if base_family == 6 or base_family == 0xF
+      model = (ext_model << 4) | base_model
+    end
+    if family != 0
+      out.level = family
+    else
+      out.level = 6
+    end
+    out.revision = (model << 8) | stepping
+
+    if l0.eax >= 7
+      out.leaf7_ebx = pe_cpuid(7, 0).ebx
+    end
+    le0 = pe_cpuid(0x80000000, 0)
+    if le0.eax >= 0x80000001
+      out.ext1_edx = pe_cpuid(0x80000001, 0).edx
+    end
+    if (l1.ecx & (1.to_u32 << 27)) != 0
+      out.xcr0 = pe_xgetbv0()
+    end
+
+    logical_cnt: U32 = 0
+    if l0.eax >= 0x1F
+      t1 = pe_cpuid(0x1F, 1)
+      if (t1.ebx & 0xFFFF) != 0
+        logical_cnt = t1.ebx & 0xFFFF
+      end
+    end
+    if logical_cnt == 0 and l0.eax >= 0x0B
+      t1 = pe_cpuid(0x0B, 1)
+      if (t1.ebx & 0xFFFF) != 0
+        logical_cnt = t1.ebx & 0xFFFF
+      end
+    end
+    if logical_cnt == 0 and le0.eax >= 0x80000008
+      amd_cnt = (pe_cpuid(0x80000008, 0).ecx & 0xFF) + 1
+      if amd_cnt > 0
+        logical_cnt = amd_cnt
+      end
+    end
+    if logical_cnt == 0 and (l1.edx & (1.to_u32 << 28)) != 0
+      logical_cnt = (l1.ebx >> 16) & 0xFF
+    end
+    if logical_cnt == 0
+      logical_cnt = 1
+    end
+    clamped = logical_cnt
+    if clamped > max_cpus
+      clamped = max_cpus
+    end
+    out.num_cpus = clamped
+    if clamped >= max_cpus
+      out.active_mask = ntt.max_usize()
+    else
+      out.active_mask = (1.to_usize << clamped) - 1.to_usize
+    end
+  else
+    out.level = 8
+    out.revision = 0
+    out.num_cpus = 4
+    out.active_mask = 0xF
+  end
+
+  apply_linux_online_cpus(&out, max_cpus)
+  out
+end
+
+@[nogc]
+def get_system_info_impl(info: Ptr[SystemInfo]) -> Void
+  arch_id = processor_architecture_amd64
+  proc_type: U32 = 8664
+  if Target.arch == "i386"
+    arch_id = processor_architecture_intel
+    proc_type = 586
+  elsif Target.arch == "aarch64"
+    arch_id = processor_architecture_arm64
+    proc_type = 8664
+  end
+  max_addr: Usize = 0x7ffeffff.to_usize
+  if Target.ptr_bits == 64
+    max_addr = 0x00007ffffffeffff.to_usize
+  end
+  cpu = probe_pe_cpu()
+  info.w_processor_architecture = arch_id
+  info.w_reserved = 0
+  info.dw_page_size = 4096
+  info.lp_minimum_application_address = bitcast[Ptr[Void]?](0x10000.to_usize)
+  info.lp_maximum_application_address = bitcast[Ptr[Void]?](max_addr)
+  info.dw_active_processor_mask = cpu.active_mask
+  info.dw_number_of_processors = cpu.num_cpus
+  info.dw_processor_type = proc_type
+  info.dw_allocation_granularity = 65536
+  info.w_processor_level = cpu.level
+  info.w_processor_revision = cpu.revision
+end
+
+@[nogc]
+def is_processor_feature_present_impl(feature: U32) -> I32
+  if Target.arch != "x86_64" and Target.arch != "i386"
+    if feature == 12 or feature == 23
+      return 1
+    end
+    return 0
+  end
+  cpu = probe_pe_cpu()
+  osxsave = (cpu.leaf1_ecx & (1.to_u32 << 27)) != 0
+  avx_os = osxsave and (cpu.xcr0 & 0x6) == 0x6
+  avx512_os = osxsave and (cpu.xcr0 & 0xE6) == 0xE6
+  if feature == 6
+    if (cpu.leaf1_edx & (1.to_u32 << 25)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 8
+    if (cpu.leaf1_edx & (1.to_u32 << 4)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 10
+    if (cpu.leaf1_edx & (1.to_u32 << 26)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 12 or feature == 23
+    return 1
+  elsif feature == 13
+    if (cpu.leaf1_ecx & 1) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 14
+    if (cpu.leaf1_ecx & (1.to_u32 << 13)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 17
+    if osxsave
+      return 1
+    end
+    return 0
+  elsif feature == 32
+    if (cpu.ext1_edx & (1.to_u32 << 27)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 36
+    if (cpu.leaf1_ecx & (1.to_u32 << 9)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 37
+    if (cpu.leaf1_ecx & (1.to_u32 << 19)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 38
+    if (cpu.leaf1_ecx & (1.to_u32 << 20)) != 0
+      return 1
+    end
+    return 0
+  elsif feature == 39
+    if (cpu.leaf1_ecx & (1.to_u32 << 28)) != 0 and avx_os
+      return 1
+    end
+    return 0
+  elsif feature == 40
+    if (cpu.leaf7_ebx & (1.to_u32 << 5)) != 0 and avx_os
+      return 1
+    end
+    return 0
+  elsif feature == 41
+    if (cpu.leaf7_ebx & (1.to_u32 << 16)) != 0 and avx512_os
+      return 1
+    end
+    return 0
+  end
+  0
+end
+
+@[nogc]
+def get_enabled_xstate_features_impl() -> U64
+  if Target.arch != "x86_64" and Target.arch != "i386"
+    return 0
+  end
+  cpu = probe_pe_cpu()
+  osxsave = (cpu.leaf1_ecx & (1.to_u32 << 27)) != 0
+  if osxsave and cpu.xcr0 != 0
+    mask: U64 = cpu.xcr0 & 0x3
+    if (cpu.xcr0 & 0x6) == 0x6 and (cpu.leaf1_ecx & (1.to_u32 << 28)) != 0
+      mask |= 0x4
+    end
+    if (cpu.xcr0 & 0xE6) == 0xE6 and (cpu.leaf7_ebx & (1.to_u32 << 16)) != 0
+      mask |= 0xE0
+    end
+    return mask
+  end
+  base_mask: U64 = 0
+  if (cpu.leaf1_edx & 1) != 0
+    base_mask |= 0x1
+  end
+  if (cpu.leaf1_edx & (1.to_u32 << 25)) != 0
+    base_mask |= 0x2
+  end
+  base_mask
+end
+
+@[nogc]
+def local_alloc_impl(flags: U32, bytes: Usize) -> Ptr[Void]?
+  hflags: U32 = 0
+  if (flags & 0x0040) != 0
+    hflags = nth.heap_zero_memory
+  end
+  nth.allocate_heap(nth.get_process_heap(), hflags, bytes)
+end
+
+@[nogc]
+def local_realloc_impl(mem: Ptr[Void]?, bytes: Usize, flags: U32) -> Ptr[Void]?
+  hflags: U32 = 0
+  if (flags & 0x0040) != 0
+    hflags = nth.heap_zero_memory
+  end
+  nth.reallocate_heap(nth.get_process_heap(), hflags, mem, bytes)
+end
+
+@[nogc]
+def local_free_impl(mem: Ptr[Void]?) -> Ptr[Void]?
+  if mem == nil
+    return nil
+  end
+  if nth.free_heap(nth.get_process_heap(), 0, mem)
+    return nil
+  end
+  mem
+end
+
+@[nogc]
+def local_size_impl(mem: Ptr[Void]?) -> Usize
+  sz = nth.size_heap(nth.get_process_heap(), 0, mem)
+  if sz == ntt.max_usize()
+    return 0
+  end
+  sz
+end
+
+@[nogc]
+def close_handle_impl(handle: Ptr[Void]?) -> I32
+  st = nts.nt_close(handle)
+  if st != ntt.status_success
+    ntt.set_last_error(ntt.rtl_nt_status_to_dos_error(st))
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def sleep_impl(ms: U32) -> Void
+  spins = ms.to_usize
+  if spins > 1024
+    spins = 1024
+  end
+  i: Usize = 0
+  while i < spins
+    Atomic.pause()
+    i += 1
+  end
+end
+
+@[nogc]
+def get_env_var_w_impl(name_opt: Ptr[U16]?, buf_opt: Ptr[U16]?, size: U32) -> U32
+  if name_opt == nil
+    ntt.set_last_error(ntt.error_envvar_not_found)
+    return 0
+  end
+  name = bitcast[Ptr[U16]](name_opt)
+  len: Usize = 0
+  while name[len] != 0
+    len += 1
+  end
+  ntsys.get_environment_variable(name, len, buf_opt, size.to_usize)
+end
+
+@[nogc]
+def set_env_var_w_impl(name_opt: Ptr[U16]?, val_opt: Ptr[U16]?) -> I32
+  if name_opt == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return 0
+  end
+  name = bitcast[Ptr[U16]](name_opt)
+  klen: Usize = 0
+  while name[klen] != 0
+    klen += 1
+  end
+  vlen: Usize = 0
+  if val_opt != nil
+    vp = bitcast[Ptr[U16]](val_opt)
+    while vp[vlen] != 0
+      vlen += 1
+    end
+  end
+  if ntsys.set_environment_variable(name, klen, val_opt, vlen)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def expand_env_strings_w_impl(src_opt: Ptr[U16]?, dst_opt: Ptr[U16]?, size: U32) -> U32
+  if src_opt == nil
+    return 0
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  slen: Usize = 0
+  while src[slen] != 0
+    slen += 1
+  end
+  ntsys.expand_environment_strings(src, slen, dst_opt, size.to_usize)
+end

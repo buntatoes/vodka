@@ -1,0 +1,378 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared constants, COM helpers, byte utilities, and read-only hwmon thermal
+# probe for Vodka gaming_extra Windows PE DLLs.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+
+# Media Foundation / RTWorkQ / DXGI / DMO / SAPI HRESULTs
+const mf_e_platform_not_initialized: I32 = bitcast[I32](0xC00D36B0.to_u32)
+const mf_e_buffertoosmall: I32 = bitcast[I32](0xC00D36B1.to_u32)
+const mf_e_invalidrequest: I32 = bitcast[I32](0xC00D36B2.to_u32)
+const mf_e_invalidstreamnumber: I32 = bitcast[I32](0xC00D36B3.to_u32)
+const mf_e_invalidmediatype: I32 = bitcast[I32](0xC00D36B4.to_u32)
+const mf_e_notaccepting: I32 = bitcast[I32](0xC00D36B5.to_u32)
+const mf_e_not_initialized: I32 = bitcast[I32](0xC00D36B6.to_u32)
+const mf_e_unsupported_representation: I32 = bitcast[I32](0xC00D36B7.to_u32)
+const mf_e_no_more_types: I32 = bitcast[I32](0xC00D36B9.to_u32)
+const mf_e_invalidworkqueue: I32 = bitcast[I32](0xC00D36BB.to_u32)
+const mf_e_shutdown: I32 = bitcast[I32](0xC00D3E85.to_u32)
+const mf_e_transform_need_more_input: I32 = bitcast[I32](0xC00D6D72.to_u32)
+const dxgi_error_not_found: I32 = bitcast[I32](0x887A0002.to_u32)
+const dxgi_error_unsupported: I32 = bitcast[I32](0x887A0004.to_u32)
+const sperr_not_found: I32 = bitcast[I32](0x8004503A.to_u32)
+
+const default_gpu_temp_millideg_c: I32 = 58000
+
+@[nogc]
+def com_release(obj: Ptr[Void]) -> U32
+  cobj = bitcast[Ptr[ComObject]](obj)
+  if cobj.lp_vtbl == nil
+    return 0
+  end
+  vtbl = bitcast[Ptr[IUnknownVtbl]](cobj.lp_vtbl)
+  vtbl.release(obj)
+end
+
+@[nogc]
+def com_add_ref(obj: Ptr[Void]) -> U32
+  cobj = bitcast[Ptr[ComObject]](obj)
+  if cobj.lp_vtbl == nil
+    return 0
+  end
+  vtbl = bitcast[Ptr[IUnknownVtbl]](cobj.lp_vtbl)
+  vtbl.add_ref(obj)
+end
+
+@[nogc]
+def zero_bytes(dst: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def copy_bytes(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def cstr_len(p: Ptr[U8], cap: Usize) -> Usize
+  i: Usize = 0
+  while i < cap and p[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def copy_cstr(dst: Ptr[U8], dst_cap: Usize, src: Ptr[U8], src_len: Usize) -> Void
+  if dst_cap == 0
+    return
+  end
+  max_copy = dst_cap - 1
+  if src_len < max_copy
+    max_copy = src_len
+  end
+  i: Usize = 0
+  while i < max_copy
+    c = src[i]
+    if c == 0
+      break
+    end
+    dst[i] = c
+    i += 1
+  end
+  dst[i] = 0
+end
+
+@[nogc]
+def copy_str_cstr(dst: Ptr[U8], dst_cap: Usize, s: String) -> Void
+  copy_cstr(dst, dst_cap, s.cstr, s.len)
+end
+
+@[nogc]
+def starts_with_ci(p: Ptr[U8], n: Usize, pfx: String) -> Bool
+  if n < pfx.len
+    return false
+  end
+  pp = pfx.cstr
+  i: Usize = 0
+  while i < pfx.len
+    a = p[i]
+    b = pp[i]
+    if a >= 65 and a <= 90
+      a += 32
+    end
+    if b >= 65 and b <= 90
+      b += 32
+    end
+    if a != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def eql_ascii_ci_bytes(p: Ptr[U8], n: Usize, lit: String) -> Bool
+  if n != lit.len
+    return false
+  end
+  starts_with_ci(p, n, lit)
+end
+
+@[nogc]
+def fourcc(a: U8, b: U8, c: U8, d: U8) -> U32
+  a.to_u32 | (b.to_u32 << 8) | (c.to_u32 << 16) | (d.to_u32 << 24)
+end
+
+# Format "<prefix><idx1><mid><idx2><suffix>\0" without std/fmt allocations
+@[nogc]
+def append_u32_buf(dst: Ptr[U8], pos: Usize, cap: Usize, val: U32) -> Usize
+  tmp = StaticArray[U8, 12].zero()
+  tpos: Usize = 0
+  v = val
+  if v == 0
+    tmp[0] = 48
+    tpos = 1
+  else
+    while v > 0 and tpos < 12
+      tmp[tpos] = (48 + (v % 10)).to_u8
+      tpos += 1
+      v /= 10
+    end
+  end
+  out_pos = pos
+  while tpos > 0 and out_pos + 1 < cap
+    tpos -= 1
+    dst[out_pos] = tmp[tpos]
+    out_pos += 1
+  end
+  out_pos
+end
+
+@[nogc]
+def append_bytes_buf(dst: Ptr[U8], pos: Usize, cap: Usize, src: Ptr[U8], len: Usize) -> Usize
+  out_pos = pos
+  i: Usize = 0
+  while i < len and out_pos + 1 < cap
+    dst[out_pos] = src[i]
+    out_pos += 1
+    i += 1
+  end
+  out_pos
+end
+
+@[nogc]
+def parse_hwmon_temp_millideg_c(text: Ptr[U8], text_len: Usize, out_val: Ptr[I32]) -> Bool
+  start: Usize = 0
+  finish: Usize = text_len
+  while start < finish
+    c = text[start]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      start += 1
+    else
+      break
+    end
+  end
+  while finish > start
+    c = text[finish - 1]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      finish -= 1
+    else
+      break
+    end
+  end
+  if start >= finish
+    return false
+  end
+  neg = false
+  if text[start] == 45
+    neg = true
+    start += 1
+  elsif text[start] == 43
+    start += 1
+  end
+  if start >= finish
+    return false
+  end
+  acc: I64 = 0
+  while start < finish
+    c = text[start]
+    if c < 48 or c > 57
+      return false
+    end
+    acc = acc * 10 + (c.to_i64 - 48)
+    if acc > 1000000
+      return false
+    end
+    start += 1
+  end
+  signed_val = acc
+  if neg
+    signed_val = -signed_val
+  end
+  if signed_val < -40000 or signed_val > 150000
+    return false
+  end
+  out_val.* = signed_val.to_i32
+  true
+end
+
+@[nogc]
+def parse_hex_u32(text: Ptr[U8], text_len: Usize, out_val: Ptr[U32]) -> Bool
+  start: Usize = 0
+  finish: Usize = text_len
+  while start < finish
+    c = text[start]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      start += 1
+    else
+      break
+    end
+  end
+  while finish > start
+    c = text[finish - 1]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      finish -= 1
+    else
+      break
+    end
+  end
+  if start >= finish
+    return false
+  end
+  if finish - start >= 2 and text[start] == 48 and (text[start + 1] == 120 or text[start + 1] == 88)
+    start += 2
+  end
+  if start >= finish or finish - start > 8
+    return false
+  end
+  acc: U32 = 0
+  while start < finish
+    c = text[start]
+    digit: U32 = 0
+    if c >= 48 and c <= 57
+      digit = (c - 48).to_u32
+    elsif c >= 97 and c <= 102
+      digit = (c - 87).to_u32
+    elsif c >= 65 and c <= 70
+      digit = (c - 55).to_u32
+    else
+      return false
+    end
+    acc = (acc << 4) | digit
+    start += 1
+  end
+  out_val.* = acc
+  true
+end
+
+@[nogc]
+def parse_dec_u32(text: Ptr[U8], text_len: Usize, out_val: Ptr[U32]) -> Bool
+  start: Usize = 0
+  finish: Usize = text_len
+  while start < finish and (text[start] == 32 or text[start] == 9 or text[start] == 13 or text[start] == 10)
+    start += 1
+  end
+  while finish > start and (text[finish - 1] == 32 or text[finish - 1] == 9 or text[finish - 1] == 13 or text[finish - 1] == 10)
+    finish -= 1
+  end
+  if start >= finish
+    return false
+  end
+  acc: U64 = 0
+  while start < finish
+    c = text[start]
+    if c < 48 or c > 57
+      return false
+    end
+    acc = acc * 10 + (c.to_u64 - 48)
+    if acc > 0xFFFFFFFF
+      return false
+    end
+    start += 1
+  end
+  out_val.* = acc.to_u32
+  true
+end
+
+@[cfg(os = "linux")]
+extern "C" def ge_linux_open(path: Ptr[U8], flags: I32) -> I32 = "open"
+@[cfg(os = "linux")]
+extern "C" def ge_linux_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(os = "linux")]
+extern "C" def ge_linux_close(fd: I32) -> I32 = "close"
+
+@[cfg(os = "linux")]
+@[nogc]
+def read_sysfs_readonly(path_z: Ptr[U8], buf: Ptr[U8], buf_len: Usize) -> Isize
+  o_rdonly_cloexec: I32 = 0x80000
+  fd = ge_linux_open(path_z, o_rdonly_cloexec)
+  if fd < 0
+    return -1
+  end
+  n = ge_linux_read(fd, buf, buf_len)
+  _ = ge_linux_close(fd)
+  n
+end
+
+@[cfg(not(os = "linux"))]
+@[nogc]
+def read_sysfs_readonly(path_z: Ptr[U8], buf: Ptr[U8], buf_len: Usize) -> Isize
+  -1
+end
+
+@[nogc]
+def read_hwmon_gpu_temp_from_drm_root(drm_root: Ptr[U8], root_len: Usize, out_mc: Ptr[I32]) -> Bool
+  path_buf = StaticArray[U8, 256].zero()
+  val_buf = StaticArray[U8, 32].zero()
+  card_idx: U32 = 0
+  while card_idx < 8
+    hw_idx: U32 = 0
+    while hw_idx < 16
+      pos: Usize = 0
+      pos = append_bytes_buf(&path_buf[0], pos, 256, drm_root, root_len)
+      pos = append_bytes_buf(&path_buf[0], pos, 256, "/card".cstr, 5)
+      pos = append_u32_buf(&path_buf[0], pos, 256, card_idx)
+      pos = append_bytes_buf(&path_buf[0], pos, 256, "/device/hwmon/hwmon".cstr, 19)
+      pos = append_u32_buf(&path_buf[0], pos, 256, hw_idx)
+      pos = append_bytes_buf(&path_buf[0], pos, 256, "/temp1_input".cstr, 12)
+      path_buf[pos] = 0
+      n = read_sysfs_readonly(&path_buf[0], &val_buf[0], 32)
+      if n > 0
+        if parse_hwmon_temp_millideg_c(&val_buf[0], n.to_usize, out_mc)
+          return true
+        end
+      end
+      hw_idx += 1
+    end
+    card_idx += 1
+  end
+  false
+end
+
+@[nogc]
+def read_gpu_temp_millideg_c() -> I32
+  mc: I32 = 0
+  if read_hwmon_gpu_temp_from_drm_root("/sys/class/drm".cstr, 14, &mc)
+    return mc
+  end
+  default_gpu_temp_millideg_c
+end
+
+@[nogc]
+def read_gpu_temp_deg_c() -> I32
+  read_gpu_temp_millideg_c() / 1000
+end

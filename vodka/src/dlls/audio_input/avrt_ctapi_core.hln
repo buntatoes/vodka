@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka AVRT (MMCSS) Task Scheduler & CTAPI32 ISO 7816-4 Smart Card Terminal Engine.
+
+import "common/pe_abi" as abi
+
+struct AvrtTaskSlot
+  in_use: Bool
+  priority: I32
+  task_index: U32
+end
+
+const max_avrt_tasks: Usize = 32
+const max_ctapi_terms: Usize = 16
+
+g_avrt_lock: U32 = 0
+g_avrt_tasks: StaticArray[AvrtTaskSlot, 32] = StaticArray[AvrtTaskSlot, 32].zero()
+g_avrt_next_idx: U32 = 1
+
+g_ctapi_lock: U32 = 0
+g_ctapi_open: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+
+@[nogc]
+def avrt_register_task(task_idx_ptr: Ptr[U32]?) -> Usize
+  idx_val: U32 = 0
+  if task_idx_ptr != nil
+    p = bitcast[Ptr[U32]](task_idx_ptr)
+    if p.* == 0
+      p.* = (&g_avrt_next_idx).atomic_add(1, abi.ord_acq_rel)
+    end
+    idx_val = p.*
+  else
+    idx_val = (&g_avrt_next_idx).atomic_add(1, abi.ord_acq_rel)
+  end
+
+  abi.spin_lock(&g_avrt_lock)
+  i: Usize = 0
+  while i < max_avrt_tasks
+    if !g_avrt_tasks[i].in_use
+      g_avrt_tasks[i] = AvrtTaskSlot.new(true, 0, idx_val)
+      abi.spin_unlock(&g_avrt_lock)
+      return 0xA7000001 + i
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_avrt_lock)
+  0
+end
+
+@[nogc]
+def avrt_revert_task(handle: Usize) -> I32
+  if handle < 0xA7000001
+    return 0
+  end
+  idx = handle - 0xA7000001
+  if idx >= max_avrt_tasks
+    return 0
+  end
+  abi.spin_lock(&g_avrt_lock)
+  if !g_avrt_tasks[idx].in_use
+    abi.spin_unlock(&g_avrt_lock)
+    return 0
+  end
+  g_avrt_tasks[idx].in_use = false
+  abi.spin_unlock(&g_avrt_lock)
+  1
+end
+
+@[nogc]
+def avrt_set_priority(handle: Usize, prio: I32) -> I32
+  if handle < 0xA7000001
+    return 0
+  end
+  idx = handle - 0xA7000001
+  if idx >= max_avrt_tasks
+    return 0
+  end
+  abi.spin_lock(&g_avrt_lock)
+  if !g_avrt_tasks[idx].in_use
+    abi.spin_unlock(&g_avrt_lock)
+    return 0
+  end
+  g_avrt_tasks[idx].priority = prio
+  abi.spin_unlock(&g_avrt_lock)
+  1
+end
+
+@[nogc]
+def ct_init_impl(ctn: U16, pn: U16) -> I8
+  if ctn.to_usize >= max_ctapi_terms
+    return -1
+  end
+  abi.spin_lock(&g_ctapi_lock)
+  g_ctapi_open[ctn.to_usize] = 1
+  abi.spin_unlock(&g_ctapi_lock)
+  0
+end
+
+@[nogc]
+def ct_data_impl(
+  ctn: U16,
+  dad: Ptr[U8]?,
+  sad: Ptr[U8]?,
+  lenc: U16,
+  command: Ptr[U8]?,
+  lenr: Ptr[U16]?,
+  response: Ptr[U8]?
+) -> I8
+  if ctn.to_usize >= max_ctapi_terms
+    return -1
+  end
+  if dad == nil or sad == nil or lenr == nil or response == nil
+    return -1
+  end
+  p_dad = bitcast[Ptr[U8]](dad)
+  p_sad = bitcast[Ptr[U8]](sad)
+  p_lenr = bitcast[Ptr[U16]](lenr)
+  p_rsp = bitcast[Ptr[U8]](response)
+
+  abi.spin_lock(&g_ctapi_lock)
+  is_open = g_ctapi_open[ctn.to_usize] != 0
+  abi.spin_unlock(&g_ctapi_lock)
+  if !is_open
+    return -10
+  end
+
+  old_dad = p_dad.*
+  p_dad.* = p_sad.*
+  p_sad.* = old_dad
+  if p_lenr.* < 2
+    return -11
+  end
+  p_rsp[0] = 0x90
+  p_rsp[1] = 0x00
+  p_lenr.* = 2
+  0
+end
+
+@[nogc]
+def ct_close_impl(ctn: U16) -> I8
+  if ctn.to_usize >= max_ctapi_terms
+    return -1
+  end
+  abi.spin_lock(&g_ctapi_lock)
+  if g_ctapi_open[ctn.to_usize] == 0
+    abi.spin_unlock(&g_ctapi_lock)
+    return -1
+  end
+  g_ctapi_open[ctn.to_usize] = 0
+  abi.spin_unlock(&g_ctapi_lock)
+  0
+end

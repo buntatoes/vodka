@@ -1,0 +1,663 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Credential Manager & Local Security Authority (LSA) for advapi32.dll and sechost.dll.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "core/sec_sid" as ssid
+import "core/sec_token" as stok
+
+const max_creds: Usize = 32
+const max_lsa_policies: Usize = 16
+const lsa_handle_base: Usize = 0x5B000001
+
+@[repr(C)]
+struct FileTime
+  low_date_time: U32
+  high_date_time: U32
+end
+
+@[repr(C)]
+struct CredentialA
+  flags: U32
+  cred_type: U32
+  target_name: Ptr[U8]?
+  comment: Ptr[U8]?
+  last_written: FileTime
+  credential_blob_size: U32
+  credential_blob: Ptr[U8]?
+  persist: U32
+  attribute_count: U32
+  attributes: Ptr[Void]?
+  target_alias: Ptr[U8]?
+  user_name: Ptr[U8]?
+end
+
+@[repr(C)]
+struct CredentialW
+  flags: U32
+  cred_type: U32
+  target_name: Ptr[U16]?
+  comment: Ptr[U16]?
+  last_written: FileTime
+  credential_blob_size: U32
+  credential_blob: Ptr[U8]?
+  persist: U32
+  attribute_count: U32
+  attributes: Ptr[Void]?
+  target_alias: Ptr[U16]?
+  user_name: Ptr[U16]?
+end
+
+struct CredEntry
+  used: Bool
+  flags: U32
+  cred_type: U32
+  persist: U32
+  target_len: U8
+  target_name: StaticArray[U8, 96]
+  user_len: U8
+  user_name: StaticArray[U8, 64]
+  comment_len: U8
+  comment: StaticArray[U8, 64]
+  blob_len: U16
+  blob: StaticArray[U8, 256]
+end
+
+struct CredViewSlot
+  in_use: Bool
+  is_wide: Bool
+  cred_a: CredentialA
+  cred_w: CredentialW
+  target_a: StaticArray[U8, 97]
+  user_a: StaticArray[U8, 65]
+  comment_a: StaticArray[U8, 65]
+  target_w: StaticArray[U16, 97]
+  user_w: StaticArray[U16, 65]
+  comment_w: StaticArray[U16, 65]
+  blob: StaticArray[U8, 256]
+end
+
+struct CredEnumPool
+  in_use: Bool
+  ptrs: StaticArray[Ptr[Void]?, 32]
+  slots: StaticArray[CredViewSlot, 32]
+end
+
+g_cred_lock: U32 = 0
+g_creds: StaticArray[CredEntry, 32] = StaticArray[CredEntry, 32].zero()
+g_cred_views: StaticArray[CredViewSlot, 16] = StaticArray[CredViewSlot, 16].zero()
+g_cred_enum_pool: CredEnumPool = CredEnumPool.zero()
+
+@[repr(C)]
+struct LsaUnicodeString
+  length: U16
+  maximum_length: U16
+  buffer: Ptr[U16]?
+end
+
+@[repr(C)]
+struct LsaTrustInformation
+  name: LsaUnicodeString
+  sid: Ptr[Void]?
+end
+
+@[repr(C)]
+struct LsaReferencedDomainList
+  entries: U32
+  domains: Ptr[LsaTrustInformation]?
+end
+
+@[repr(C)]
+struct LsaTranslatedSid
+  use: U32
+  relative_id: U32
+  domain_index: I32
+end
+
+@[repr(C)]
+struct LsaTranslatedSid2
+  use: U32
+  sid: Ptr[Void]?
+  domain_index: I32
+  flags: U32
+end
+
+@[repr(C)]
+struct LsaTranslatedName
+  use: U32
+  name: LsaUnicodeString
+  domain_index: I32
+end
+
+struct LsaNameBuf
+  chars: StaticArray[U16, 64]
+end
+
+g_lsa_lock: U32 = 0
+g_lsa_policies: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_lsa_dom_name_w: StaticArray[U16, 16] = StaticArray[U16, 16].zero()
+g_lsa_dom_info: LsaTrustInformation = LsaTrustInformation.zero()
+g_lsa_dom_list: LsaReferencedDomainList = LsaReferencedDomainList.zero()
+g_lsa_sids1: StaticArray[LsaTranslatedSid, 16] = StaticArray[LsaTranslatedSid, 16].zero()
+g_lsa_sids2: StaticArray[LsaTranslatedSid2, 16] = StaticArray[LsaTranslatedSid2, 16].zero()
+g_lsa_names: StaticArray[LsaTranslatedName, 16] = StaticArray[LsaTranslatedName, 16].zero()
+g_lsa_name_bufs: StaticArray[LsaNameBuf, 16] = StaticArray[LsaNameBuf, 16].zero()
+
+@[nogc]
+def copy_span_cap(dst: Ptr[U8], cap: Usize, src: ByteSpan) -> U8
+  n = st.min_usize(src.len, cap)
+  if n > 0 and src.ptr != nil
+    st.mem_copy(dst, bitcast[Ptr[U8]](src.ptr), n)
+  end
+  n.to_u8
+end
+
+@[nogc]
+def populate_cred_view(slot: Ptr[CredViewSlot], e: Ptr[CredEntry], is_wide: Bool) -> Ptr[Void]
+  slot.in_use = true
+  slot.is_wide = is_wide
+  if e.blob_len > 0
+    st.mem_copy(&slot.blob[0], &e.blob[0], e.blob_len.to_usize)
+  end
+  blob_ptr: Ptr[U8]? = nil
+  if e.blob_len > 0
+    blob_ptr = bitcast[Ptr[U8]?](&slot.blob[0])
+  end
+  if is_wide
+    _ = utf16.ascii_to_utf16_buf(&e.target_name[0], e.target_len.to_usize, &slot.target_w[0], 97)
+    _ = utf16.ascii_to_utf16_buf(&e.user_name[0], e.user_len.to_usize, &slot.user_w[0], 65)
+    _ = utf16.ascii_to_utf16_buf(&e.comment[0], e.comment_len.to_usize, &slot.comment_w[0], 65)
+    cmt_ptr: Ptr[U16]? = nil
+    if e.comment_len > 0
+      cmt_ptr = bitcast[Ptr[U16]?](&slot.comment_w[0])
+    end
+    usr_ptr: Ptr[U16]? = nil
+    if e.user_len > 0
+      usr_ptr = bitcast[Ptr[U16]?](&slot.user_w[0])
+    end
+    slot.cred_w = CredentialW.new(
+      e.flags,
+      e.cred_type,
+      bitcast[Ptr[U16]?](&slot.target_w[0]),
+      cmt_ptr,
+      FileTime.new(0, 0),
+      e.blob_len.to_u32,
+      blob_ptr,
+      e.persist,
+      0,
+      nil,
+      nil,
+      usr_ptr
+    )
+    return bitcast[Ptr[Void]](&slot.cred_w)
+  end
+  if e.target_len > 0
+    st.mem_copy(&slot.target_a[0], &e.target_name[0], e.target_len.to_usize)
+  end
+  slot.target_a[e.target_len.to_usize] = 0
+  if e.user_len > 0
+    st.mem_copy(&slot.user_a[0], &e.user_name[0], e.user_len.to_usize)
+  end
+  slot.user_a[e.user_len.to_usize] = 0
+  if e.comment_len > 0
+    st.mem_copy(&slot.comment_a[0], &e.comment[0], e.comment_len.to_usize)
+  end
+  slot.comment_a[e.comment_len.to_usize] = 0
+  cmt_a: Ptr[U8]? = nil
+  if e.comment_len > 0
+    cmt_a = bitcast[Ptr[U8]?](&slot.comment_a[0])
+  end
+  usr_a: Ptr[U8]? = nil
+  if e.user_len > 0
+    usr_a = bitcast[Ptr[U8]?](&slot.user_a[0])
+  end
+  slot.cred_a = CredentialA.new(
+    e.flags,
+    e.cred_type,
+    bitcast[Ptr[U8]?](&slot.target_a[0]),
+    cmt_a,
+    FileTime.new(0, 0),
+    e.blob_len.to_u32,
+    blob_ptr,
+    e.persist,
+    0,
+    nil,
+    nil,
+    usr_a
+  )
+  bitcast[Ptr[Void]](&slot.cred_a)
+end
+
+@[nogc]
+def cred_write_span(
+  flags: U32,
+  cred_type: U32,
+  target: ByteSpan,
+  user: ByteSpan,
+  comment: ByteSpan,
+  blob: ByteSpan,
+  persist: U32
+) -> Bool
+  if target.len == 0 or blob.len > 256
+    return false
+  end
+  abi.spin_lock(&g_cred_lock)
+  i: Usize = 0
+  while i < max_creds
+    e = &g_creds[i]
+    if e.used and e.cred_type == cred_type
+      tsp = st.span_new(bitcast[Ptr[U8]?](&e.target_name[0]), e.target_len.to_usize)
+      if st.span_eql_icase(tsp, target)
+        e.flags = flags
+        e.persist = persist
+        e.user_len = copy_span_cap(&e.user_name[0], 64, user)
+        e.comment_len = copy_span_cap(&e.comment[0], 64, comment)
+        bn = st.min_usize(blob.len, 256)
+        if bn > 0 and blob.ptr != nil
+          st.mem_copy(&e.blob[0], bitcast[Ptr[U8]](blob.ptr), bn)
+        end
+        e.blob_len = bn.to_u16
+        abi.spin_unlock(&g_cred_lock)
+        return true
+      end
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_creds
+    e = &g_creds[i]
+    if !e.used
+      e.* = CredEntry.zero()
+      e.used = true
+      e.flags = flags
+      e.cred_type = cred_type
+      e.persist = persist
+      e.target_len = copy_span_cap(&e.target_name[0], 96, target)
+      e.user_len = copy_span_cap(&e.user_name[0], 64, user)
+      e.comment_len = copy_span_cap(&e.comment[0], 64, comment)
+      bn = st.min_usize(blob.len, 256)
+      if bn > 0 and blob.ptr != nil
+        st.mem_copy(&e.blob[0], bitcast[Ptr[U8]](blob.ptr), bn)
+      end
+      e.blob_len = bn.to_u16
+      abi.spin_unlock(&g_cred_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cred_lock)
+  false
+end
+
+@[nogc]
+def cred_read_span(target: ByteSpan, cred_type: U32, is_wide: Bool, out_cred: Ptr[Ptr[Void]?]?) -> Bool
+  if out_cred == nil
+    return false
+  end
+  abi.spin_lock(&g_cred_lock)
+  i: Usize = 0
+  while i < max_creds
+    e = &g_creds[i]
+    if e.used and e.cred_type == cred_type
+      tsp = st.span_new(bitcast[Ptr[U8]?](&e.target_name[0]), e.target_len.to_usize)
+      if st.span_eql_icase(tsp, target)
+        j: Usize = 0
+        while j < 16
+          if !g_cred_views[j].in_use
+            bitcast[Ptr[Ptr[Void]?]](out_cred).* = bitcast[Ptr[Void]?](populate_cred_view(&g_cred_views[j], e, is_wide))
+            abi.spin_unlock(&g_cred_lock)
+            return true
+          end
+          j += 1
+        end
+        bitcast[Ptr[Ptr[Void]?]](out_cred).* = bitcast[Ptr[Void]?](populate_cred_view(&g_cred_views[0], e, is_wide))
+        abi.spin_unlock(&g_cred_lock)
+        return true
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cred_lock)
+  false
+end
+
+@[nogc]
+def cred_delete_span(target: ByteSpan, cred_type: U32) -> Bool
+  abi.spin_lock(&g_cred_lock)
+  i: Usize = 0
+  while i < max_creds
+    e = &g_creds[i]
+    if e.used and e.cred_type == cred_type
+      tsp = st.span_new(bitcast[Ptr[U8]?](&e.target_name[0]), e.target_len.to_usize)
+      if st.span_eql_icase(tsp, target)
+        e.used = false
+        abi.spin_unlock(&g_cred_lock)
+        return true
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cred_lock)
+  false
+end
+
+@[nogc]
+def match_simple_wildcard(pattern: ByteSpan, text: ByteSpan) -> Bool
+  if pattern.len == 0
+    return true
+  end
+  pp = bitcast[Ptr[U8]](pattern.ptr)
+  if pattern.len == 1 and pp[0] == 42 # '*'
+    return true
+  end
+  if pp[pattern.len - 1] == 42
+    plen = pattern.len - 1
+    if text.len < plen
+      return false
+    end
+    return st.span_eql_icase(st.span_new(text.ptr, plen), st.span_new(pattern.ptr, plen))
+  end
+  st.span_eql_icase(text, pattern)
+end
+
+@[nogc]
+def cred_enumerate_span(filter: ByteSpan, is_wide: Bool, out_count: Ptr[U32]?, out_creds: Ptr[Ptr[Ptr[Void]?]?]?) -> Bool
+  if out_count == nil or out_creds == nil
+    return false
+  end
+  cnt = bitcast[Ptr[U32]](out_count)
+  out = bitcast[Ptr[Ptr[Ptr[Void]?]?]](out_creds)
+  abi.spin_lock(&g_cred_lock)
+  matched: Usize = 0
+  i: Usize = 0
+  while i < max_creds
+    e = &g_creds[i]
+    if e.used
+      tsp = st.span_new(bitcast[Ptr[U8]?](&e.target_name[0]), e.target_len.to_usize)
+      if match_simple_wildcard(filter, tsp)
+        g_cred_enum_pool.ptrs[matched] = bitcast[Ptr[Void]?](populate_cred_view(&g_cred_enum_pool.slots[matched], e, is_wide))
+        matched += 1
+      end
+    end
+    i += 1
+  end
+  if matched == 0
+    cnt.* = 0
+    out.* = nil
+    abi.spin_unlock(&g_cred_lock)
+    return false
+  end
+  g_cred_enum_pool.in_use = true
+  cnt.* = matched.to_u32
+  out.* = bitcast[Ptr[Ptr[Void]?]?](&g_cred_enum_pool.ptrs[0])
+  abi.spin_unlock(&g_cred_lock)
+  true
+end
+
+@[nogc]
+def cred_free(buf: Ptr[Void]?) -> Void
+  if buf == nil
+    return
+  end
+  addr = bitcast[Usize](buf)
+  abi.spin_lock(&g_cred_lock)
+  if addr == bitcast[Usize](&g_cred_enum_pool.ptrs[0])
+    g_cred_enum_pool.in_use = false
+    abi.spin_unlock(&g_cred_lock)
+    return
+  end
+  i: Usize = 0
+  while i < 16
+    if g_cred_views[i].in_use
+      va = bitcast[Usize](&g_cred_views[i].cred_a)
+      vw = bitcast[Usize](&g_cred_views[i].cred_w)
+      if addr == va or addr == vw
+        g_cred_views[i].in_use = false
+        abi.spin_unlock(&g_cred_lock)
+        return
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cred_lock)
+end
+
+# --- LSA ---
+
+@[nogc]
+def setup_lsa_domain_list_locked() -> Void
+  _ = utf16.str_to_utf16_buf("VODKA", &g_lsa_dom_name_w[0], 16)
+  g_lsa_dom_info = LsaTrustInformation.new(
+    LsaUnicodeString.new(10, 12, bitcast[Ptr[U16]?](&g_lsa_dom_name_w[0])),
+    bitcast[Ptr[Void]?](ssid.default_user_sid())
+  )
+  g_lsa_dom_list = LsaReferencedDomainList.new(1, bitcast[Ptr[LsaTrustInformation]?](&g_lsa_dom_info))
+end
+
+@[nogc]
+def is_valid_lsa_policy_locked(h: Usize) -> Bool
+  if h < lsa_handle_base
+    return false
+  end
+  idx = h - lsa_handle_base
+  idx < max_lsa_policies and g_lsa_policies[idx]
+end
+
+@[nogc]
+def lsa_open_policy(out_handle: Ptr[Usize]?) -> I32
+  if out_handle == nil
+    return st.status_invalid_parameter
+  end
+  abi.spin_lock(&g_lsa_lock)
+  i: Usize = 0
+  while i < max_lsa_policies
+    if !g_lsa_policies[i]
+      g_lsa_policies[i] = true
+      bitcast[Ptr[Usize]](out_handle).* = lsa_handle_base + i
+      abi.spin_unlock(&g_lsa_lock)
+      return st.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lsa_lock)
+  st.status_no_memory
+end
+
+@[nogc]
+def lsa_close(h: Usize) -> I32
+  if h < lsa_handle_base
+    return st.status_invalid_handle
+  end
+  idx = h - lsa_handle_base
+  if idx >= max_lsa_policies
+    return st.status_invalid_handle
+  end
+  abi.spin_lock(&g_lsa_lock)
+  rc = st.status_invalid_handle
+  if g_lsa_policies[idx]
+    g_lsa_policies[idx] = false
+    rc = st.status_success
+  end
+  abi.spin_unlock(&g_lsa_lock)
+  rc
+end
+
+@[nogc]
+def lsa_lookup_names(
+  h: Usize,
+  count: U32,
+  names: Ptr[LsaUnicodeString]?,
+  out_domains: Ptr[Ptr[LsaReferencedDomainList]?]?,
+  out_sids: Ptr[Ptr[LsaTranslatedSid]?]?
+) -> I32
+  if names == nil or out_domains == nil or out_sids == nil
+    return st.status_invalid_parameter
+  end
+  nm = bitcast[Ptr[LsaUnicodeString]](names)
+  abi.spin_lock(&g_lsa_lock)
+  if !is_valid_lsa_policy_locked(h)
+    abi.spin_unlock(&g_lsa_lock)
+    return st.status_invalid_handle
+  end
+  setup_lsa_domain_list_locked()
+  n = st.min_usize(count.to_usize, 16)
+  mapped: Usize = 0
+  i: Usize = 0
+  while i < n
+    abuf = StaticArray[U8, 128].zero()
+    wlen = (nm[i].length / 2).to_usize
+    an: Usize = 0
+    if nm[i].buffer != nil
+      an = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](nm[i].buffer), wlen, &abuf[0], 128)
+    end
+    rec = stok.find_account_by_name(st.span_new(bitcast[Ptr[U8]?](&abuf[0]), an))
+    if rec.found
+      sub_cnt = rec.sid_ptr[1].to_usize
+      rid: U32 = 0
+      if sub_cnt > 0
+        rid = st.read_u32_le(st.ptr_add(rec.sid_ptr, 8 + (sub_cnt - 1) * 4))
+      end
+      g_lsa_sids1[i] = LsaTranslatedSid.new(rec.sid_use, rid, 0)
+      mapped += 1
+    else
+      g_lsa_sids1[i] = LsaTranslatedSid.new(8, 0, -1)
+    end
+    i += 1
+  end
+  bitcast[Ptr[Ptr[LsaReferencedDomainList]?]](out_domains).* = bitcast[Ptr[LsaReferencedDomainList]?](&g_lsa_dom_list)
+  bitcast[Ptr[Ptr[LsaTranslatedSid]?]](out_sids).* = bitcast[Ptr[LsaTranslatedSid]?](&g_lsa_sids1[0])
+  abi.spin_unlock(&g_lsa_lock)
+  if mapped == 0 and n > 0
+    return st.status_none_mapped
+  end
+  if mapped < n
+    return st.status_some_not_mapped
+  end
+  st.status_success
+end
+
+@[nogc]
+def lsa_lookup_names2(
+  h: Usize,
+  count: U32,
+  names: Ptr[LsaUnicodeString]?,
+  out_domains: Ptr[Ptr[LsaReferencedDomainList]?]?,
+  out_sids: Ptr[Ptr[LsaTranslatedSid2]?]?
+) -> I32
+  if names == nil or out_domains == nil or out_sids == nil
+    return st.status_invalid_parameter
+  end
+  nm = bitcast[Ptr[LsaUnicodeString]](names)
+  abi.spin_lock(&g_lsa_lock)
+  if !is_valid_lsa_policy_locked(h)
+    abi.spin_unlock(&g_lsa_lock)
+    return st.status_invalid_handle
+  end
+  setup_lsa_domain_list_locked()
+  n = st.min_usize(count.to_usize, 16)
+  mapped: Usize = 0
+  i: Usize = 0
+  while i < n
+    abuf = StaticArray[U8, 128].zero()
+    wlen = (nm[i].length / 2).to_usize
+    an: Usize = 0
+    if nm[i].buffer != nil
+      an = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](nm[i].buffer), wlen, &abuf[0], 128)
+    end
+    rec = stok.find_account_by_name(st.span_new(bitcast[Ptr[U8]?](&abuf[0]), an))
+    if rec.found
+      g_lsa_sids2[i] = LsaTranslatedSid2.new(rec.sid_use, bitcast[Ptr[Void]?](rec.sid_ptr), 0, 0)
+      mapped += 1
+    else
+      g_lsa_sids2[i] = LsaTranslatedSid2.new(8, nil, -1, 0)
+    end
+    i += 1
+  end
+  bitcast[Ptr[Ptr[LsaReferencedDomainList]?]](out_domains).* = bitcast[Ptr[LsaReferencedDomainList]?](&g_lsa_dom_list)
+  bitcast[Ptr[Ptr[LsaTranslatedSid2]?]](out_sids).* = bitcast[Ptr[LsaTranslatedSid2]?](&g_lsa_sids2[0])
+  abi.spin_unlock(&g_lsa_lock)
+  if mapped == 0 and n > 0
+    return st.status_none_mapped
+  end
+  if mapped < n
+    return st.status_some_not_mapped
+  end
+  st.status_success
+end
+
+@[nogc]
+def lsa_lookup_sids(
+  h: Usize,
+  count: U32,
+  sids_in: Ptr[Ptr[Void]?]?,
+  out_domains: Ptr[Ptr[LsaReferencedDomainList]?]?,
+  out_names: Ptr[Ptr[LsaTranslatedName]?]?
+) -> I32
+  if sids_in == nil or out_domains == nil or out_names == nil
+    return st.status_invalid_parameter
+  end
+  sin = bitcast[Ptr[Ptr[Void]?]](sids_in)
+  abi.spin_lock(&g_lsa_lock)
+  if !is_valid_lsa_policy_locked(h)
+    abi.spin_unlock(&g_lsa_lock)
+    return st.status_invalid_handle
+  end
+  setup_lsa_domain_list_locked()
+  n = st.min_usize(count.to_usize, 16)
+  mapped: Usize = 0
+  i: Usize = 0
+  while i < n
+    rec = stok.find_account_by_sid(sin[i])
+    if rec.found
+      wn = utf16.ascii_to_utf16_buf(rec.name.cstr, rec.name.len, &g_lsa_name_bufs[i].chars[0], 64)
+      g_lsa_names[i] = LsaTranslatedName.new(
+        rec.sid_use,
+        LsaUnicodeString.new((wn * 2).to_u16, ((wn + 1) * 2).to_u16, bitcast[Ptr[U16]?](&g_lsa_name_bufs[i].chars[0])),
+        0
+      )
+      mapped += 1
+    else
+      g_lsa_names[i] = LsaTranslatedName.new(8, LsaUnicodeString.new(0, 0, nil), -1)
+    end
+    i += 1
+  end
+  bitcast[Ptr[Ptr[LsaReferencedDomainList]?]](out_domains).* = bitcast[Ptr[LsaReferencedDomainList]?](&g_lsa_dom_list)
+  bitcast[Ptr[Ptr[LsaTranslatedName]?]](out_names).* = bitcast[Ptr[LsaTranslatedName]?](&g_lsa_names[0])
+  abi.spin_unlock(&g_lsa_lock)
+  if mapped == 0 and n > 0
+    return st.status_none_mapped
+  end
+  if mapped < n
+    return st.status_some_not_mapped
+  end
+  st.status_success
+end
+
+@[nogc]
+def lsa_nt_status_to_win_error(status: I32) -> U32
+  if status == st.status_success
+    return st.error_success.to_u32
+  elsif status == st.status_not_implemented
+    return st.error_invalid_function.to_u32
+  elsif status == st.status_invalid_handle
+    return st.error_invalid_handle.to_u32
+  elsif status == st.status_invalid_parameter
+    return st.error_invalid_parameter.to_u32
+  elsif status == st.status_no_memory
+    return st.error_not_enough_memory.to_u32
+  elsif status == st.status_access_denied
+    return st.error_access_denied.to_u32
+  elsif status == st.status_buffer_too_small
+    return st.error_insufficient_buffer.to_u32
+  elsif status == st.status_object_name_not_found
+    return st.error_file_not_found.to_u32
+  elsif status == st.status_none_mapped
+    return st.error_none_mapped.to_u32
+  elsif status == st.status_some_not_mapped
+    return st.error_success.to_u32
+  end
+  st.error_invalid_parameter.to_u32
+end

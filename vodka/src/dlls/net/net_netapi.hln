@@ -1,0 +1,562 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch NetAPI 16-byte aligned slab allocator, NetInfo/NetBIOS helpers,
+# MPR WNet connection table, and WLDAP32 session registry.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "net/net_abi" as na
+
+const max_netapi_bufs: Usize = 64
+const netapi_buf_cap: Usize = 2048
+
+g_netapi_lock: U32 = 0
+g_netapi_in_use: StaticArray[Bool, 64] = StaticArray[Bool, 64].zero()
+g_netapi_req_size: StaticArray[U32, 64] = StaticArray[U32, 64].zero()
+
+@[align(16)]
+g_netapi_data: StaticArray[U8, 131072] = StaticArray[U8, 131072].zero()
+
+@[nogc]
+def slab_ptr(idx: Usize) -> Ptr[U8]
+  &g_netapi_data[idx * netapi_buf_cap]
+end
+
+@[nogc]
+def net_api_buffer_allocate(byte_count: U32, buf_out: Ptr[Ptr[Void]?]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  out.* = nil
+  if byte_count.to_usize > netapi_buf_cap
+    return abi.error_not_enough_memory
+  end
+  abi.spin_lock(&g_netapi_lock)
+  i: Usize = 0
+  while i < max_netapi_bufs
+    if !g_netapi_in_use[i]
+      g_netapi_in_use[i] = true
+      g_netapi_req_size[i] = byte_count
+      p = slab_ptr(i)
+      if byte_count > 0
+        na.zero_raw_bytes(p, byte_count.to_usize)
+      end
+      out.* = bitcast[Ptr[Void]?](p)
+      abi.spin_unlock(&g_netapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_netapi_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def net_api_buffer_free(buf: Ptr[Void]?) -> U32
+  if buf == nil
+    return abi.error_success
+  end
+  addr = bitcast[Usize](buf)
+  abi.spin_lock(&g_netapi_lock)
+  i: Usize = 0
+  while i < max_netapi_bufs
+    if bitcast[Usize](slab_ptr(i)) == addr
+      g_netapi_in_use[i] = false
+      g_netapi_req_size[i] = 0
+      abi.spin_unlock(&g_netapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_netapi_lock)
+  abi.error_invalid_parameter
+end
+
+@[nogc]
+def net_api_buffer_size(buf: Ptr[Void]?, size_out: Ptr[U32]?) -> U32
+  if size_out == nil or buf == nil
+    return abi.error_invalid_parameter
+  end
+  out = bitcast[Ptr[U32]](size_out)
+  addr = bitcast[Usize](buf)
+  abi.spin_lock(&g_netapi_lock)
+  i: Usize = 0
+  while i < max_netapi_bufs
+    if g_netapi_in_use[i] and bitcast[Usize](slab_ptr(i)) == addr
+      out.* = g_netapi_req_size[i]
+      abi.spin_unlock(&g_netapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_netapi_lock)
+  abi.error_invalid_parameter
+end
+
+@[nogc]
+def net_api_buffer_reallocate(old_buf: Ptr[Void]?, new_size: U32, buf_out: Ptr[Ptr[Void]?]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  if old_buf == nil
+    return net_api_buffer_allocate(new_size, buf_out)
+  end
+  if new_size.to_usize > netapi_buf_cap
+    return abi.error_not_enough_memory
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  addr = bitcast[Usize](old_buf)
+  abi.spin_lock(&g_netapi_lock)
+  i: Usize = 0
+  while i < max_netapi_bufs
+    if g_netapi_in_use[i] and bitcast[Usize](slab_ptr(i)) == addr
+      old_sz = g_netapi_req_size[i]
+      if new_size > old_sz
+        p = slab_ptr(i)
+        na.zero_raw_bytes(&p[old_sz.to_usize], (new_size - old_sz).to_usize)
+      end
+      g_netapi_req_size[i] = new_size
+      out.* = old_buf
+      abi.spin_unlock(&g_netapi_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_netapi_lock)
+  abi.error_invalid_parameter
+end
+
+@[repr(C)]
+struct WkstaInfo100
+  wki100_platform_id: U32
+  wki100_computername: Ptr[U16]?
+  wki100_langroup: Ptr[U16]?
+  wki100_ver_major: U32
+  wki100_ver_minor: U32
+end
+
+@[repr(C)]
+struct WkstaUserInfo0
+  wkui0_username: Ptr[U16]?
+end
+
+@[repr(C)]
+struct WkstaUserInfo1
+  wkui1_username: Ptr[U16]?
+  wkui1_logon_domain: Ptr[U16]?
+  wkui1_oth_domains: Ptr[U16]?
+  wkui1_logon_server: Ptr[U16]?
+end
+
+@[repr(C)]
+struct UserInfo0
+  usri0_name: Ptr[U16]?
+end
+
+@[repr(C)]
+struct UserInfo1
+  usri1_name: Ptr[U16]?
+  usri1_password: Ptr[U16]?
+  usri1_password_age: U32
+  usri1_priv: U32
+  usri1_home_dir: Ptr[U16]?
+  usri1_comment: Ptr[U16]?
+  usri1_flags: U32
+  usri1_script_path: Ptr[U16]?
+end
+
+@[repr(C)]
+struct ServerInfo100
+  sv100_platform_id: U32
+  sv100_name: Ptr[U16]?
+end
+
+@[repr(C)]
+struct ServerInfo101
+  sv101_platform_id: U32
+  sv101_name: Ptr[U16]?
+  sv101_version_major: U32
+  sv101_version_minor: U32
+  sv101_type: U32
+  sv101_comment: Ptr[U16]?
+end
+
+@[repr(C)]
+struct ShareInfo1
+  shi1_netname: Ptr[U16]?
+  shi1_type: U32
+  shi1_remark: Ptr[U16]?
+end
+
+@[nogc]
+def place_utf16_bytes_in_slab(base: Ptr[U8], offset: Ptr[Usize], s: Ptr[U8], slen: Usize) -> Ptr[U16]?
+  aligned = (offset.* + 1) & (bitcast[Usize]((-1).to_isize) ^ 1.to_usize)
+  wptr = bitcast[Ptr[U16]](&base[aligned])
+  _ = na.ascii_to_utf16_buf(s, slen, wptr, slen + 1)
+  offset.* = aligned + (slen + 1) * 2
+  bitcast[Ptr[U16]?](wptr)
+end
+
+@[nogc]
+def place_utf16_str_in_slab(base: Ptr[U8], offset: Ptr[Usize], s: String) -> Ptr[U16]?
+  place_utf16_bytes_in_slab(base, offset, s.cstr, s.len)
+end
+
+@[nogc]
+def net_wksta_get_info(level: U32, buf_out: Ptr[Ptr[Void]?]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  if level != 100 and level != 101 and level != 102
+    return na.err_invalid_level
+  end
+  raw: Ptr[Void]? = nil
+  rc = net_api_buffer_allocate(256, &raw)
+  if rc != abi.error_success
+    return rc
+  end
+  base = bitcast[Ptr[U8]](raw)
+  info = bitcast[Ptr[WkstaInfo100]](base)
+  off: Usize = 64
+  info.wki100_platform_id = 500
+  info.wki100_computername = place_utf16_str_in_slab(base, &off, "VODKA-HOST")
+  info.wki100_langroup = place_utf16_str_in_slab(base, &off, "WORKGROUP")
+  info.wki100_ver_major = 10
+  info.wki100_ver_minor = 0
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  out.* = raw
+  abi.error_success
+end
+
+@[nogc]
+def net_wksta_user_get_info(level: U32, buf_out: Ptr[Ptr[Void]?]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  if level != 0 and level != 1
+    return na.err_invalid_level
+  end
+  raw: Ptr[Void]? = nil
+  rc = net_api_buffer_allocate(256, &raw)
+  if rc != abi.error_success
+    return rc
+  end
+  base = bitcast[Ptr[U8]](raw)
+  off: Usize = 64
+  if level == 0
+    info0 = bitcast[Ptr[WkstaUserInfo0]](base)
+    info0.wkui0_username = place_utf16_str_in_slab(base, &off, "vodka")
+  else
+    info1 = bitcast[Ptr[WkstaUserInfo1]](base)
+    info1.wkui1_username = place_utf16_str_in_slab(base, &off, "vodka")
+    info1.wkui1_logon_domain = place_utf16_str_in_slab(base, &off, "VODKA-HOST")
+    info1.wkui1_oth_domains = place_utf16_str_in_slab(base, &off, "")
+    info1.wkui1_logon_server = place_utf16_str_in_slab(base, &off, "VODKA-HOST")
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  out.* = raw
+  abi.error_success
+end
+
+@[nogc]
+def net_user_get_info(username: Ptr[U16]?, level: U32, buf_out: Ptr[Ptr[Void]?]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  if level != 0 and level != 1 and level != 2 and level != 3 and level != 10 and level != 11 and level != 20
+    return na.err_invalid_level
+  end
+  raw: Ptr[Void]? = nil
+  rc = net_api_buffer_allocate(384, &raw)
+  if rc != abi.error_success
+    return rc
+  end
+  base = bitcast[Ptr[U8]](raw)
+  uname_a: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  up: Ptr[U8] = "vodka".cstr
+  ulen: Usize = "vodka".len
+  if username != nil
+    n = na.utf16_to_ascii_buf(bitcast[Ptr[U16]](username), utf16.len_w(username), &uname_a[0], 64)
+    if n > 0
+      up = &uname_a[0]
+      ulen = n
+    end
+  end
+  off: Usize = 128
+  name_w = place_utf16_bytes_in_slab(base, &off, up, ulen)
+  if level == 0
+    info0 = bitcast[Ptr[UserInfo0]](base)
+    info0.usri0_name = name_w
+  else
+    info1 = bitcast[Ptr[UserInfo1]](base)
+    info1.usri1_name = name_w
+    info1.usri1_password = nil
+    info1.usri1_password_age = 0
+    info1.usri1_priv = 2
+    info1.usri1_home_dir = place_utf16_str_in_slab(base, &off, "C:\\Users\\vodka")
+    info1.usri1_comment = place_utf16_str_in_slab(base, &off, "Vodka Local Account")
+    info1.usri1_flags = 0x0201
+    info1.usri1_script_path = place_utf16_str_in_slab(base, &off, "")
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  out.* = raw
+  abi.error_success
+end
+
+@[nogc]
+def net_server_get_info(level: U32, buf_out: Ptr[Ptr[Void]?]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  if level != 100 and level != 101 and level != 102
+    return na.err_invalid_level
+  end
+  raw: Ptr[Void]? = nil
+  rc = net_api_buffer_allocate(256, &raw)
+  if rc != abi.error_success
+    return rc
+  end
+  base = bitcast[Ptr[U8]](raw)
+  off: Usize = 64
+  if level == 100
+    info100 = bitcast[Ptr[ServerInfo100]](base)
+    info100.sv100_platform_id = 500
+    info100.sv100_name = place_utf16_str_in_slab(base, &off, "VODKA-HOST")
+  else
+    info101 = bitcast[Ptr[ServerInfo101]](base)
+    info101.sv101_platform_id = 500
+    info101.sv101_name = place_utf16_str_in_slab(base, &off, "VODKA-HOST")
+    info101.sv101_version_major = 10
+    info101.sv101_version_minor = 0
+    info101.sv101_type = 0x00001003
+    info101.sv101_comment = place_utf16_str_in_slab(base, &off, "Vodka Workstation")
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  out.* = raw
+  abi.error_success
+end
+
+@[nogc]
+def net_share_enum(level: U32, buf_out: Ptr[Ptr[Void]?]?, entries_read: Ptr[U32]?, total_entries: Ptr[U32]?) -> U32
+  if buf_out == nil
+    return abi.error_invalid_parameter
+  end
+  if level != 0 and level != 1 and level != 2
+    return na.err_invalid_level
+  end
+  raw: Ptr[Void]? = nil
+  rc = net_api_buffer_allocate(256, &raw)
+  if rc != abi.error_success
+    return rc
+  end
+  base = bitcast[Ptr[U8]](raw)
+  off: Usize = 96
+  info = bitcast[Ptr[ShareInfo1]](base)
+  info.shi1_netname = place_utf16_str_in_slab(base, &off, "IPC$")
+  info.shi1_type = 0x80000003
+  info.shi1_remark = place_utf16_str_in_slab(base, &off, "Remote IPC")
+  out = bitcast[Ptr[Ptr[Void]?]](buf_out)
+  out.* = raw
+  if entries_read != nil
+    er = bitcast[Ptr[U32]](entries_read)
+    er.* = 1
+  end
+  if total_entries != nil
+    te = bitcast[Ptr[U32]](total_entries)
+    te.* = 1
+  end
+  abi.error_success
+end
+
+@[nogc]
+def net_get_join_information(name_out: Ptr[Ptr[U16]?]?, status_out: Ptr[U32]?) -> U32
+  if name_out == nil or status_out == nil
+    return abi.error_invalid_parameter
+  end
+  raw: Ptr[Void]? = nil
+  rc = net_api_buffer_allocate(64, &raw)
+  if rc != abi.error_success
+    return rc
+  end
+  wptr = bitcast[Ptr[U16]](raw)
+  _ = na.str_to_utf16_buf("WORKGROUP", wptr, 32)
+  no = bitcast[Ptr[Ptr[U16]?]](name_out)
+  so = bitcast[Ptr[U32]](status_out)
+  no.* = bitcast[Ptr[U16]?](wptr)
+  so.* = 2
+  abi.error_success
+end
+
+const max_wnet_conns: Usize = 16
+
+struct WNetConn
+  in_use: Bool
+  local_name: StaticArray[U8, 32]
+  remote_name: StaticArray[U8, 256]
+end
+
+g_wnet_lock: U32 = 0
+g_wnet_conns: StaticArray[WNetConn, 16] = StaticArray[WNetConn, 16].zero()
+
+@[nogc]
+def wnet_add_connection(local: Ptr[U8], local_len: Usize, remote: Ptr[U8], remote_len: Usize) -> U32
+  if remote_len == 0
+    return na.err_bad_net_name
+  end
+  abi.spin_lock(&g_wnet_lock)
+  free_idx: Isize = -1
+  i: Usize = 0
+  while i < max_wnet_conns
+    c = &g_wnet_conns[i]
+    if c.in_use
+      if local_len > 0
+        ln = utf16.len_a(bitcast[Ptr[U8]?](&c.local_name[0]))
+        if na.eql_ascii_ci(&c.local_name[0], ln, local, local_len)
+          _ = na.copy_bytes_to_buf(remote, remote_len, &c.remote_name[0], 256)
+          abi.spin_unlock(&g_wnet_lock)
+          return abi.error_success
+        end
+      end
+    elsif free_idx < 0
+      free_idx = i.to_isize
+    end
+    i += 1
+  end
+  if free_idx >= 0
+    idx = free_idx.to_usize
+    g_wnet_conns[idx] = WNetConn.zero()
+    g_wnet_conns[idx].in_use = true
+    _ = na.copy_bytes_to_buf(local, local_len, &g_wnet_conns[idx].local_name[0], 32)
+    _ = na.copy_bytes_to_buf(remote, remote_len, &g_wnet_conns[idx].remote_name[0], 256)
+    abi.spin_unlock(&g_wnet_lock)
+    return abi.error_success
+  end
+  abi.spin_unlock(&g_wnet_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def wnet_cancel_connection(name: Ptr[U8], name_len: Usize) -> U32
+  abi.spin_lock(&g_wnet_lock)
+  i: Usize = 0
+  while i < max_wnet_conns
+    c = &g_wnet_conns[i]
+    if c.in_use
+      ln = utf16.len_a(bitcast[Ptr[U8]?](&c.local_name[0]))
+      rn = utf16.len_a(bitcast[Ptr[U8]?](&c.remote_name[0]))
+      if na.eql_ascii_ci(&c.local_name[0], ln, name, name_len) or na.eql_ascii_ci(&c.remote_name[0], rn, name, name_len)
+        g_wnet_conns[i] = WNetConn.zero()
+        abi.spin_unlock(&g_wnet_lock)
+        return abi.error_success
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wnet_lock)
+  na.err_not_connected
+end
+
+@[nogc]
+def wnet_get_connection(local: Ptr[U8], local_len: Usize, out_buf: Ptr[U8], out_cap: Usize, out_len: Ptr[Usize]) -> Bool
+  abi.spin_lock(&g_wnet_lock)
+  i: Usize = 0
+  while i < max_wnet_conns
+    c = &g_wnet_conns[i]
+    if c.in_use
+      ln = utf16.len_a(bitcast[Ptr[U8]?](&c.local_name[0]))
+      if na.eql_ascii_ci(&c.local_name[0], ln, local, local_len)
+        rn = utf16.len_a(bitcast[Ptr[U8]?](&c.remote_name[0]))
+        if out_cap <= rn
+          out_len.* = rn + 1
+          abi.spin_unlock(&g_wnet_lock)
+          return true
+        end
+        _ = na.copy_bytes_to_buf(&c.remote_name[0], rn, out_buf, out_cap)
+        out_len.* = rn
+        abi.spin_unlock(&g_wnet_lock)
+        return true
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wnet_lock)
+  false
+end
+
+const max_ldap_conns: Usize = 16
+
+@[repr(C)]
+struct LdapSession
+  in_use: U32
+  port: U32
+  protocol_version: U32
+  is_ssl: U32
+  is_bound: U32
+  last_error: U32
+  host: StaticArray[U8, 128]
+  bind_dn: StaticArray[U8, 128]
+end
+
+g_ldap_lock: U32 = 0
+g_ldap_sessions: StaticArray[LdapSession, 16] = StaticArray[LdapSession, 16].zero()
+g_ldap_last_error: U32 = 0
+
+@[nogc]
+def ldap_alloc_session(host: Ptr[U8], host_len: Usize, port: U32, is_ssl: Bool) -> Ptr[LdapSession]?
+  abi.spin_lock(&g_ldap_lock)
+  i: Usize = 0
+  while i < max_ldap_conns
+    if g_ldap_sessions[i].in_use == 0
+      s = &g_ldap_sessions[i]
+      s.* = LdapSession.zero()
+      s.in_use = 1
+      if port != 0
+        s.port = port
+      elsif is_ssl
+        s.port = 636
+      else
+        s.port = 389
+      end
+      s.protocol_version = 3
+      if is_ssl
+        s.is_ssl = 1
+      end
+      if host_len > 0
+        _ = na.copy_bytes_to_buf(host, host_len, &s.host[0], 128)
+      else
+        _ = na.copy_str_to_buf("localhost", &s.host[0], 128)
+      end
+      (&g_ldap_last_error).atomic_store(0, abi.ord_release)
+      abi.spin_unlock(&g_ldap_lock)
+      return bitcast[Ptr[LdapSession]?](s)
+    end
+    i += 1
+  end
+  (&g_ldap_last_error).atomic_store(0x5A, abi.ord_release)
+  abi.spin_unlock(&g_ldap_lock)
+  nil
+end
+
+@[nogc]
+def ldap_free_session(ld: Ptr[LdapSession]?) -> U32
+  if ld == nil
+    return 0x59
+  end
+  p = bitcast[Ptr[LdapSession]](ld)
+  abi.spin_lock(&g_ldap_lock)
+  p.* = LdapSession.zero()
+  abi.spin_unlock(&g_ldap_lock)
+  0
+end
+
+@[nogc]
+def ldap_get_last_err() -> U32
+  (&g_ldap_last_error).atomic_load(abi.ord_acquire)
+end
+
+@[nogc]
+def ldap_set_last_err(err: U32) -> Void
+  (&g_ldap_last_error).atomic_store(err, abi.ord_release)
+end

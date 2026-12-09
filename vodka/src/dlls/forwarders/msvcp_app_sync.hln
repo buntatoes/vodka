@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared opaque-handle mutex, condition variable, clock, and error helpers
+# for msvcp120_app.dll and msvcp_win.dll forwarders.
+
+import "common/pe_abi" as abi
+import "cpp/stl_sync" as sync
+
+const thrd_success: I32 = 0
+const thrd_nomem: I32 = 1
+const thrd_error: I32 = 4
+
+const mtx_plain: I32 = 1
+const mtx_recursive: I32 = 0x100
+
+@[repr(C)]
+struct WinXtime
+  sec: I64
+  nsec: I32
+end
+
+@[repr(C)]
+struct MtxSlot
+  used: U32
+  locked: U32
+  recursive: U32
+  depth: U32
+end
+
+@[repr(C)]
+struct CndSlot
+  used: U32
+  seq: U32
+end
+
+g_mtx_slots: StaticArray[MtxSlot, 64] = StaticArray[MtxSlot, 64].zero()
+g_cnd_slots: StaticArray[CndSlot, 64] = StaticArray[CndSlot, 64].zero()
+g_err_count: U32 = 0
+g_clock_lock: U32 = 0
+g_ticks_lo: U32 = 1000000
+g_ticks_hi: U32 = 0
+
+@[nogc]
+def find_mtx(mtx: Ptr[Ptr[Void]?]?) -> Ptr[MtxSlot]?
+  if mtx == nil
+    return nil
+  end
+  raw = bitcast[Ptr[Ptr[Void]?]](mtx).*
+  if raw == nil
+    return nil
+  end
+  slot = bitcast[Ptr[MtxSlot]](raw)
+  i: Usize = 0
+  while i < 64
+    if &g_mtx_slots[i] == slot and (&slot.used).atomic_load(abi.ord_acquire) != 0
+      return bitcast[Ptr[MtxSlot]?](slot)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_cnd(cnd: Ptr[Ptr[Void]?]?) -> Ptr[CndSlot]?
+  if cnd == nil
+    return nil
+  end
+  raw = bitcast[Ptr[Ptr[Void]?]](cnd).*
+  if raw == nil
+    return nil
+  end
+  slot = bitcast[Ptr[CndSlot]](raw)
+  i: Usize = 0
+  while i < 64
+    if &g_cnd_slots[i] == slot and (&slot.used).atomic_load(abi.ord_acquire) != 0
+      return bitcast[Ptr[CndSlot]?](slot)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def mtx_init(mtx: Ptr[Ptr[Void]?]?, flags: I32) -> I32
+  if mtx == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](mtx)
+  out.* = nil
+  i: Usize = 0
+  while i < 64
+    if (&g_mtx_slots[i].used).atomic_cas(0, 1, abi.ord_acq_rel, abi.ord_acquire)
+      (&g_mtx_slots[i].locked).atomic_store(0, abi.ord_release)
+      rec: U32 = 0
+      if (flags & mtx_recursive) != 0
+        rec = 1
+      end
+      g_mtx_slots[i].recursive = rec
+      g_mtx_slots[i].depth = 0
+      out.* = bitcast[Ptr[Void]?](&g_mtx_slots[i])
+      return thrd_success
+    end
+    i += 1
+  end
+  thrd_nomem
+end
+
+@[nogc]
+def mtx_lock(mtx: Ptr[Ptr[Void]?]?) -> I32
+  slot_opt = find_mtx(mtx)
+  if slot_opt == nil
+    return thrd_error
+  end
+  slot = bitcast[Ptr[MtxSlot]](slot_opt)
+  if !(&slot.locked).atomic_cas(0, 1, abi.ord_acq_rel, abi.ord_acquire)
+    if slot.recursive != 0
+      slot.depth += 1
+      return thrd_success
+    end
+    while !(&slot.locked).atomic_cas(0, 1, abi.ord_acq_rel, abi.ord_acquire)
+      sync.cpu_pause()
+    end
+  end
+  slot.depth = 1
+  thrd_success
+end
+
+@[nogc]
+def mtx_unlock(mtx: Ptr[Ptr[Void]?]?) -> I32
+  slot_opt = find_mtx(mtx)
+  if slot_opt == nil
+    return thrd_error
+  end
+  slot = bitcast[Ptr[MtxSlot]](slot_opt)
+  if slot.depth > 1
+    slot.depth -= 1
+    return thrd_success
+  end
+  slot.depth = 0
+  (&slot.locked).atomic_store(0, abi.ord_release)
+  thrd_success
+end
+
+@[nogc]
+def mtx_destroy(mtx: Ptr[Ptr[Void]?]?) -> Void
+  slot_opt = find_mtx(mtx)
+  if slot_opt == nil
+    return
+  end
+  slot = bitcast[Ptr[MtxSlot]](slot_opt)
+  (&slot.locked).atomic_store(0, abi.ord_release)
+  slot.depth = 0
+  (&slot.used).atomic_store(0, abi.ord_release)
+  bitcast[Ptr[Ptr[Void]?]](mtx).* = nil
+end
+
+@[nogc]
+def cnd_init(cnd: Ptr[Ptr[Void]?]?) -> I32
+  if cnd == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](cnd)
+  out.* = nil
+  i: Usize = 0
+  while i < 64
+    if (&g_cnd_slots[i].used).atomic_cas(0, 1, abi.ord_acq_rel, abi.ord_acquire)
+      (&g_cnd_slots[i].seq).atomic_store(0, abi.ord_release)
+      out.* = bitcast[Ptr[Void]?](&g_cnd_slots[i])
+      return thrd_success
+    end
+    i += 1
+  end
+  thrd_nomem
+end
+
+@[nogc]
+def cnd_signal(cnd: Ptr[Ptr[Void]?]?) -> I32
+  slot_opt = find_cnd(cnd)
+  if slot_opt == nil
+    return thrd_error
+  end
+  slot = bitcast[Ptr[CndSlot]](slot_opt)
+  _ = (&slot.seq).atomic_add(1, abi.ord_acq_rel)
+  thrd_success
+end
+
+@[nogc]
+def cnd_broadcast(cnd: Ptr[Ptr[Void]?]?) -> I32
+  cnd_signal(cnd)
+end
+
+@[nogc]
+def cnd_destroy(cnd: Ptr[Ptr[Void]?]?) -> Void
+  slot_opt = find_cnd(cnd)
+  if slot_opt == nil
+    return
+  end
+  slot = bitcast[Ptr[CndSlot]](slot_opt)
+  (&slot.used).atomic_store(0, abi.ord_release)
+  bitcast[Ptr[Ptr[Void]?]](cnd).* = nil
+end
+
+@[nogc]
+def query_perf_counter() -> I64
+  abi.spin_lock(&g_clock_lock)
+  cur = (g_ticks_hi.to_u64 << 32) | g_ticks_lo.to_u64
+  next_v = cur + 100
+  g_ticks_lo = (next_v & 0xFFFFFFFF.to_u64).to_u32
+  g_ticks_hi = ((next_v >> 32) & 0xFFFFFFFF.to_u64).to_u32
+  abi.spin_unlock(&g_clock_lock)
+  bitcast[I64](cur)
+end
+
+@[nogc]
+def query_perf_frequency() -> I64
+  10000000
+end
+
+@[nogc]
+def record_err() -> Void
+  _ = (&g_err_count).atomic_add(1, abi.ord_acq_rel)
+end
+
+@[nogc]
+def err_count() -> U32
+  (&g_err_count).atomic_load(abi.ord_acquire)
+end
+
+@[nogc]
+def thrd_yield() -> Void
+  sync.cpu_pause()
+end
+
+@[nogc]
+def thrd_sleep(_xt: Ptr[WinXtime]?) -> Void
+  sync.cpu_pause()
+end

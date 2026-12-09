@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows HID Class Driver (hidclass.sys).
+# Manages registered HID minidrivers, top-level collections, and HID class IOCTLs.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const ioctl_hid_get_collection_descriptor: U32 = 0x000B0193
+const ioctl_hid_get_collection_information: U32 = 0x000B01A8
+const ioctl_hid_get_manufacturer_string: U32 = 0x000B01BA
+const ioctl_hid_get_product_string: U32 = 0x000B01BE
+const ioctl_hid_get_serialnumber_string: U32 = 0x000B01C2
+const ioctl_hid_get_feature: U32 = 0x000B0192
+const ioctl_hid_set_feature: U32 = 0x000B0191
+
+@[repr(C)]
+struct HidMinidriverRegistration
+  revision: U32
+  driver_object: Ptr[drv.DrvDriverObject]?
+  registry_path: Ptr[drv.DrvUnicodeString]?
+  device_extension_size: U32
+  devices_are_polled: U8
+  reserved: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct HidCollectionInformation
+  descriptor_size: U32
+  polled: U8
+  reserved1: StaticArray[U8, 1]
+  vendor_id: U16
+  product_id: U16
+  version_number: U16
+end
+
+const max_minidrivers: Usize = 16
+
+struct MinidriverEntry
+  in_use: Bool
+  revision: U32
+  device_extension_size: U32
+  polled: U8
+end
+
+g_lock: U32 = 0
+g_minidrivers: StaticArray[MinidriverEntry, 16] = StaticArray[MinidriverEntry, 16].zero()
+g_collection_count: U32 = 1
+g_feature_report: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+g_feature_len: Usize = 8
+
+g_default_hid_desc: StaticArray[U8, 25] = [
+  0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x05, 0x09,
+  0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01,
+  0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0xC0, 0, 0
+]
+const default_hid_desc_len: Usize = 23
+
+@[nogc]
+def write_wide_string_out(text: String, out_buf: Ptr[U8]?, out_len: U32, bytes_returned: Ptr[U32]?) -> I32
+  needed = (text.len + 1) * 2
+  if bytes_returned != nil
+    bitcast[Ptr[U32]](bytes_returned).* = needed.to_u32
+  end
+  if out_buf == nil or out_len.to_usize < needed
+    return drv.status_buffer_too_small
+  end
+  dst = bitcast[Ptr[U8]](out_buf)
+  tmp = StaticArray[U16, 64].zero()
+  n = utf16.str_to_utf16_buf(text, &tmp[0], 64)
+  i: Usize = 0
+  while i < n + 1
+    st.write_u16_le(st.ptr_add(dst, i * 2), tmp[i])
+    i += 1
+  end
+  drv.status_success
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("HidRegisterMinidriver")]
+@[callconv("winapi")]
+@[nogc]
+def hid_register_minidriver(reg: Ptr[HidMinidriverRegistration]?) -> I32
+  if reg == nil
+    return drv.status_invalid_parameter
+  end
+  r = bitcast[Ptr[HidMinidriverRegistration]](reg)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_minidrivers
+    slot = &g_minidrivers[i]
+    if !slot.in_use
+      slot.in_use = true
+      slot.revision = r.revision
+      slot.device_extension_size = r.device_extension_size
+      slot.polled = r.devices_are_polled
+      g_collection_count += 1
+      abi.spin_unlock(&g_lock)
+      return drv.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.status_insufficient_resources
+end
+
+@[export("VodkaHidClassGetCollectionCount")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_hid_class_get_collection_count() -> U32
+  abi.spin_lock(&g_lock)
+  c = g_collection_count
+  abi.spin_unlock(&g_lock)
+  c
+end
+
+@[export("VodkaHidClassDispatchIoctl")]
+@[callconv("winapi")]
+@[nogc]
+def vodka_hid_class_dispatch_ioctl(
+  ioctl_code: U32,
+  in_buf: Ptr[U8]?,
+  in_len: U32,
+  out_buf: Ptr[U8]?,
+  out_len: U32,
+  bytes_returned: Ptr[U32]?
+) -> I32
+  if ioctl_code == ioctl_hid_get_collection_information
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    info_sz = sizeof[HidCollectionInformation]()
+    if out_len.to_usize < info_sz
+      return drv.status_buffer_too_small
+    end
+    info = HidCollectionInformation.zero()
+    info.descriptor_size = default_hid_desc_len.to_u32
+    info.polled = 0
+    info.vendor_id = 0x045E
+    info.product_id = 0x028E
+    info.version_number = 0x0101
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](&info), info_sz)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = info_sz.to_u32
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_hid_get_collection_descriptor
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = default_hid_desc_len.to_u32
+    end
+    if out_buf == nil or out_len.to_usize < default_hid_desc_len
+      return drv.status_buffer_too_small
+    end
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), &g_default_hid_desc[0], default_hid_desc_len)
+    return drv.status_success
+  elsif ioctl_code == ioctl_hid_get_manufacturer_string
+    return write_wide_string_out("Vodka Input Labs", out_buf, out_len, bytes_returned)
+  elsif ioctl_code == ioctl_hid_get_product_string
+    return write_wide_string_out("Vodka Virtual HID Controller", out_buf, out_len, bytes_returned)
+  elsif ioctl_code == ioctl_hid_get_serialnumber_string
+    return write_wide_string_out("VDK-HID-0001", out_buf, out_len, bytes_returned)
+  elsif ioctl_code == ioctl_hid_set_feature
+    if in_buf == nil
+      return drv.status_invalid_parameter
+    end
+    abi.spin_lock(&g_lock)
+    n = st.min_usize(in_len.to_usize, 64)
+    st.mem_copy(&g_feature_report[0], bitcast[Ptr[U8]](in_buf), n)
+    g_feature_len = n
+    abi.spin_unlock(&g_lock)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = n.to_u32
+    end
+    return drv.status_success
+  elsif ioctl_code == ioctl_hid_get_feature
+    if out_buf == nil
+      return drv.status_invalid_parameter
+    end
+    abi.spin_lock(&g_lock)
+    n = st.min_usize(out_len.to_usize, g_feature_len)
+    st.mem_copy(bitcast[Ptr[U8]](out_buf), &g_feature_report[0], n)
+    abi.spin_unlock(&g_lock)
+    if bytes_returned != nil
+      bitcast[Ptr[U32]](bytes_returned).* = n.to_u32
+    end
+    return drv.status_success
+  end
+  drv.status_invalid_device_request
+end

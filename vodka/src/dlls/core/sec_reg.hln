@@ -1,0 +1,1050 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Hierarchical in-memory Windows Registry store for advapi32.dll.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_types" as st
+
+const hkey_classes_root: Usize = 0x80000000
+const hkey_current_user: Usize = 0x80000001
+const hkey_local_machine: Usize = 0x80000002
+const hkey_users: Usize = 0x80000003
+const hkey_current_config: Usize = 0x80000005
+
+const reg_none: U32 = 0
+const reg_sz: U32 = 1
+const reg_expand_sz: U32 = 2
+const reg_binary: U32 = 3
+const reg_dword: U32 = 4
+const reg_multi_sz: U32 = 7
+const reg_qword: U32 = 11
+
+const reg_created_new_key: U32 = 1
+const reg_opened_existing_key: U32 = 2
+
+const rrf_rt_reg_none: U32 = 0x00000001
+const rrf_rt_reg_sz: U32 = 0x00000002
+const rrf_rt_reg_expand_sz: U32 = 0x00000004
+const rrf_rt_reg_binary: U32 = 0x00000008
+const rrf_rt_reg_dword: U32 = 0x00000010
+const rrf_rt_reg_multi_sz: U32 = 0x00000020
+const rrf_rt_reg_qword: U32 = 0x00000040
+const rrf_rt_any: U32 = 0x0000FFFF
+
+const max_reg_keys: Usize = 256
+const max_reg_values: Usize = 512
+const max_reg_handles: Usize = 128
+const reg_handle_base: Usize = 0x52000001
+const no_parent: U16 = 0xFFFF
+
+struct RegKeyNode
+  used: Bool
+  parent: U16
+  name_len: U8
+  name: StaticArray[U8, 96]
+  class_len: U8
+  class_name: StaticArray[U8, 32]
+end
+
+struct RegValueNode
+  used: Bool
+  key_idx: U16
+  name_len: U8
+  name: StaticArray[U8, 64]
+  val_type: U32
+  data_len: U16
+  data: StaticArray[U8, 256]
+end
+
+struct RegHandleSlot
+  in_use: Bool
+  key_idx: U16
+  sam: U32
+end
+
+g_reg_lock: U32 = 0
+g_reg_initialized: Bool = false
+g_reg_keys: StaticArray[RegKeyNode, 256] = StaticArray[RegKeyNode, 256].zero()
+g_reg_values: StaticArray[RegValueNode, 512] = StaticArray[RegValueNode, 512].zero()
+g_reg_handles: StaticArray[RegHandleSlot, 128] = StaticArray[RegHandleSlot, 128].zero()
+
+@[nogc]
+def resolve_root_key_locked(hkey: Usize, out_kidx: Ptr[U16]) -> Bool
+  if hkey == hkey_classes_root
+    out_kidx.* = 0
+    return true
+  elsif hkey == hkey_current_user
+    out_kidx.* = 1
+    return true
+  elsif hkey == hkey_local_machine
+    out_kidx.* = 2
+    return true
+  elsif hkey == hkey_users
+    out_kidx.* = 3
+    return true
+  elsif hkey == hkey_current_config
+    out_kidx.* = 4
+    return true
+  end
+  if hkey < reg_handle_base
+    return false
+  end
+  idx = hkey - reg_handle_base
+  if idx >= max_reg_handles or !g_reg_handles[idx].in_use
+    return false
+  end
+  kidx = g_reg_handles[idx].key_idx
+  if kidx.to_usize >= max_reg_keys or !g_reg_keys[kidx.to_usize].used
+    return false
+  end
+  out_kidx.* = kidx
+  true
+end
+
+@[nogc]
+def find_child_key_locked(parent: U16, seg: ByteSpan, out_idx: Ptr[U16]) -> Bool
+  i: Usize = 0
+  while i < max_reg_keys
+    k = &g_reg_keys[i]
+    if k.used and k.parent == parent
+      ksp = st.span_new(bitcast[Ptr[U8]?](&k.name[0]), k.name_len.to_usize)
+      if st.span_eql_icase(ksp, seg)
+        out_idx.* = i.to_u16
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def alloc_key_node_locked(parent: U16, seg: ByteSpan, cls: ByteSpan, out_idx: Ptr[U16]) -> Bool
+  i: Usize = 5
+  while i < max_reg_keys
+    if !g_reg_keys[i].used
+      k = &g_reg_keys[i]
+      k.* = RegKeyNode.zero()
+      k.used = true
+      k.parent = parent
+      n = st.min_usize(seg.len, 96)
+      if n > 0 and seg.ptr != nil
+        st.mem_copy(&k.name[0], bitcast[Ptr[U8]](seg.ptr), n)
+      end
+      k.name_len = n.to_u8
+      cn = st.min_usize(cls.len, 32)
+      if cn > 0 and cls.ptr != nil
+        st.mem_copy(&k.class_name[0], bitcast[Ptr[U8]](cls.ptr), cn)
+      end
+      k.class_len = cn.to_u8
+      out_idx.* = i.to_u16
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def alloc_reg_handle_locked(key_idx: U16, sam: U32, out_h: Ptr[Usize]) -> Bool
+  i: Usize = 0
+  while i < max_reg_handles
+    if !g_reg_handles[i].in_use
+      g_reg_handles[i].in_use = true
+      g_reg_handles[i].key_idx = key_idx
+      g_reg_handles[i].sam = sam
+      out_h.* = reg_handle_base + i
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def set_value_bytes_locked(key_idx: U16, name: ByteSpan, val_type: U32, raw_ptr: Ptr[U8]?, raw_len: Usize, is_wide: Bool) -> I32
+  conv_buf = StaticArray[U8, 256].zero()
+  store_ptr = raw_ptr
+  store_len = raw_len
+
+  if val_type == reg_sz or val_type == reg_expand_sz
+    if is_wide
+      wcount = raw_len / 2
+      out_len: Usize = 0
+      i: Usize = 0
+      if raw_ptr != nil
+        rp = bitcast[Ptr[U8]](raw_ptr)
+        while i < wcount and out_len < 256
+          ch = st.read_u16_le(st.ptr_add(rp, i * 2))
+          if ch == 0
+            break
+          end
+          if ch < 0x80
+            conv_buf[out_len] = ch.to_u8
+          else
+            conv_buf[out_len] = 63 # '?'
+          end
+          out_len += 1
+          i += 1
+        end
+      end
+      store_ptr = bitcast[Ptr[U8]?](&conv_buf[0])
+      store_len = out_len
+    else
+      slen = raw_len
+      if raw_ptr != nil
+        rp = bitcast[Ptr[U8]](raw_ptr)
+        while slen > 0 and rp[slen - 1] == 0
+          slen -= 1
+        end
+        n = st.min_usize(slen, 256)
+        st.mem_copy(&conv_buf[0], rp, n)
+        store_len = n
+      else
+        store_len = 0
+      end
+      store_ptr = bitcast[Ptr[U8]?](&conv_buf[0])
+    end
+  elsif val_type == reg_multi_sz
+    if is_wide
+      wcount = raw_len / 2
+      n = st.min_usize(wcount, 256)
+      if raw_ptr != nil
+        rp = bitcast[Ptr[U8]](raw_ptr)
+        i: Usize = 0
+        while i < n
+          ch = st.read_u16_le(st.ptr_add(rp, i * 2))
+          if ch < 0x80
+            conv_buf[i] = ch.to_u8
+          else
+            conv_buf[i] = 63
+          end
+          i += 1
+        end
+      end
+      store_ptr = bitcast[Ptr[U8]?](&conv_buf[0])
+      store_len = n
+    else
+      n = st.min_usize(raw_len, 256)
+      if n > 0 and raw_ptr != nil
+        st.mem_copy(&conv_buf[0], bitcast[Ptr[U8]](raw_ptr), n)
+      end
+      store_ptr = bitcast[Ptr[U8]?](&conv_buf[0])
+      store_len = n
+    end
+  else
+    if raw_len > 256
+      return st.error_outofmemory
+    end
+  end
+
+  i: Usize = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if v.used and v.key_idx == key_idx
+      vsp = st.span_new(bitcast[Ptr[U8]?](&v.name[0]), v.name_len.to_usize)
+      if st.span_eql_icase(vsp, name)
+        v.val_type = val_type
+        dn = st.min_usize(store_len, 256)
+        if dn > 0 and store_ptr != nil
+          st.mem_copy(&v.data[0], bitcast[Ptr[U8]](store_ptr), dn)
+        end
+        v.data_len = dn.to_u16
+        return st.error_success
+      end
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if !v.used
+      v.* = RegValueNode.zero()
+      v.used = true
+      v.key_idx = key_idx
+      nn = st.min_usize(name.len, 64)
+      if nn > 0 and name.ptr != nil
+        st.mem_copy(&v.name[0], bitcast[Ptr[U8]](name.ptr), nn)
+      end
+      v.name_len = nn.to_u8
+      v.val_type = val_type
+      dn = st.min_usize(store_len, 256)
+      if dn > 0 and store_ptr != nil
+        st.mem_copy(&v.data[0], bitcast[Ptr[U8]](store_ptr), dn)
+      end
+      v.data_len = dn.to_u16
+      return st.error_success
+    end
+    i += 1
+  end
+  st.error_not_enough_memory
+end
+
+@[nogc]
+def next_backslash_seg(path: ByteSpan, pos: Ptr[Usize], out_seg: Ptr[ByteSpan]) -> Bool
+  if path.ptr == nil
+    return false
+  end
+  p_arr = bitcast[Ptr[U8]](path.ptr)
+  p = pos.*
+  while p < path.len
+    while p < path.len and p_arr[p] == 92 # '\\'
+      p += 1
+    end
+    if p >= path.len
+      pos.* = path.len
+      return false
+    end
+    start = p
+    while p < path.len and p_arr[p] != 92
+      p += 1
+    end
+    pos.* = p
+    out_seg.* = st.span_new(bitcast[Ptr[U8]?](st.ptr_add(p_arr, start)), p - start)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def seed_key_path_locked(root_idx: U16, path: String, out_idx: Ptr[U16]) -> Bool
+  cur = root_idx
+  sp = st.span_from_str(path)
+  pos: Usize = 0
+  seg = st.span_empty()
+  while next_backslash_seg(sp, &pos, &seg)
+    child: U16 = 0
+    if find_child_key_locked(cur, seg, &child)
+      cur = child
+    else
+      if !alloc_key_node_locked(cur, seg, st.span_empty(), &child)
+        return false
+      end
+      cur = child
+    end
+  end
+  out_idx.* = cur
+  true
+end
+
+@[nogc]
+def seed_str_val_locked(key_idx: U16, name: String, val_type: U32, text: String) -> Void
+  _ = set_value_bytes_locked(key_idx, st.span_from_str(name), val_type, bitcast[Ptr[U8]?](text.cstr), text.len, false)
+end
+
+@[nogc]
+def seed_dword_val_locked(key_idx: U16, name: String, value: U32) -> Void
+  b = StaticArray[U8, 4].zero()
+  st.write_u32_le(&b[0], value)
+  _ = set_value_bytes_locked(key_idx, st.span_from_str(name), reg_dword, bitcast[Ptr[U8]?](&b[0]), 4, false)
+end
+
+@[nogc]
+def seed_root_name(idx: Usize, rname: String) -> Void
+  g_reg_keys[idx].used = true
+  g_reg_keys[idx].parent = no_parent
+  n = st.min_usize(rname.len, 96)
+  st.mem_copy(&g_reg_keys[idx].name[0], rname.cstr, n)
+  g_reg_keys[idx].name_len = n.to_u8
+end
+
+@[nogc]
+def ensure_reg_init_locked() -> Void
+  if g_reg_initialized
+    return
+  end
+  g_reg_initialized = true
+  seed_root_name(0, "HKEY_CLASSES_ROOT")
+  seed_root_name(1, "HKEY_CURRENT_USER")
+  seed_root_name(2, "HKEY_LOCAL_MACHINE")
+  seed_root_name(3, "HKEY_USERS")
+  seed_root_name(4, "HKEY_CURRENT_CONFIG")
+
+  cv: U16 = 0
+  if seed_key_path_locked(2, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", &cv)
+    seed_str_val_locked(cv, "ProductName", reg_sz, "Windows 10")
+    seed_str_val_locked(cv, "CurrentBuild", reg_sz, "19045")
+    seed_str_val_locked(cv, "CurrentBuildNumber", reg_sz, "19045")
+    seed_str_val_locked(cv, "CurrentVersion", reg_sz, "6.3")
+    seed_dword_val_locked(cv, "CurrentMajorVersionNumber", 10)
+    seed_dword_val_locked(cv, "CurrentMinorVersionNumber", 0)
+    seed_str_val_locked(cv, "SystemRoot", reg_sz, "C:\\Windows")
+    seed_str_val_locked(cv, "EditionID", reg_sz, "Professional")
+  end
+
+  env: U16 = 0
+  if seed_key_path_locked(2, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", &env)
+    seed_str_val_locked(env, "OS", reg_sz, "Windows_NT")
+    seed_str_val_locked(env, "PROCESSOR_ARCHITECTURE", reg_sz, "AMD64")
+    seed_str_val_locked(env, "Path", reg_expand_sz, "C:\\Windows\\system32;C:\\Windows")
+    seed_str_val_locked(env, "TEMP", reg_expand_sz, "C:\\Windows\\Temp")
+  end
+
+  dummy: U16 = 0
+  _ = seed_key_path_locked(2, "SOFTWARE\\Classes", &dummy)
+  _ = seed_key_path_locked(1, "Software\\Microsoft\\Windows\\CurrentVersion", &dummy)
+  _ = seed_key_path_locked(1, "Environment", &dummy)
+end
+
+@[nogc]
+def read_value_to_caller_locked(v: Ptr[RegValueNode], is_wide: Bool, out_data: Ptr[U8]?, cb_data: Ptr[U32]?) -> I32
+  dlen = v.data_len.to_usize
+  if v.val_type == reg_sz or v.val_type == reg_expand_sz
+    needed = (dlen + 1).to_u32
+    if is_wide
+      needed = ((dlen + 1) * 2).to_u32
+    end
+    if out_data == nil
+      if cb_data != nil
+        bitcast[Ptr[U32]](cb_data).* = needed
+      end
+      return st.error_success
+    end
+    if cb_data == nil
+      return st.error_invalid_parameter
+    end
+    cb = bitcast[Ptr[U32]](cb_data)
+    if cb.* < needed
+      cb.* = needed
+      return st.error_more_data
+    end
+    dst = bitcast[Ptr[U8]](out_data)
+    if is_wide
+      i: Usize = 0
+      while i < dlen
+        st.write_u16_le(st.ptr_add(dst, i * 2), v.data[i].to_u16)
+        i += 1
+      end
+      st.write_u16_le(st.ptr_add(dst, dlen * 2), 0)
+    else
+      if dlen > 0
+        st.mem_copy(dst, &v.data[0], dlen)
+      end
+      dst[dlen] = 0
+    end
+    cb.* = needed
+    return st.error_success
+  elsif v.val_type == reg_multi_sz
+    needed = dlen.to_u32
+    if is_wide
+      needed = (dlen * 2).to_u32
+    end
+    if out_data == nil
+      if cb_data != nil
+        bitcast[Ptr[U32]](cb_data).* = needed
+      end
+      return st.error_success
+    end
+    if cb_data == nil
+      return st.error_invalid_parameter
+    end
+    cb = bitcast[Ptr[U32]](cb_data)
+    if cb.* < needed
+      cb.* = needed
+      return st.error_more_data
+    end
+    dst = bitcast[Ptr[U8]](out_data)
+    if is_wide
+      i: Usize = 0
+      while i < dlen
+        st.write_u16_le(st.ptr_add(dst, i * 2), v.data[i].to_u16)
+        i += 1
+      end
+    else
+      if dlen > 0
+        st.mem_copy(dst, &v.data[0], dlen)
+      end
+    end
+    cb.* = needed
+    return st.error_success
+  end
+  needed = dlen.to_u32
+  if out_data == nil
+    if cb_data != nil
+      bitcast[Ptr[U32]](cb_data).* = needed
+    end
+    return st.error_success
+  end
+  if cb_data == nil
+    return st.error_invalid_parameter
+  end
+  cb = bitcast[Ptr[U32]](cb_data)
+  if cb.* < needed
+    cb.* = needed
+    return st.error_more_data
+  end
+  if dlen > 0
+    st.mem_copy(bitcast[Ptr[U8]](out_data), &v.data[0], dlen)
+  end
+  cb.* = needed
+  st.error_success
+end
+
+@[nogc]
+def reg_create_key_ex_locked(
+  hkey: Usize,
+  subkey: ByteSpan,
+  cls: ByteSpan,
+  sam: U32,
+  res: Ptr[Usize],
+  out_disp: Ptr[U32]?
+) -> I32
+  ensure_reg_init_locked()
+  cur: U16 = 0
+  if !resolve_root_key_locked(hkey, &cur)
+    return st.error_invalid_handle
+  end
+  created = false
+  pos: Usize = 0
+  seg = st.span_empty()
+  while next_backslash_seg(subkey, &pos, &seg)
+    child: U16 = 0
+    if find_child_key_locked(cur, seg, &child)
+      cur = child
+    else
+      if !alloc_key_node_locked(cur, seg, cls, &child)
+        return st.error_not_enough_memory
+      end
+      cur = child
+      created = true
+    end
+  end
+  handle: Usize = 0
+  if !alloc_reg_handle_locked(cur, sam, &handle)
+    return st.error_not_enough_memory
+  end
+  res.* = handle
+  if out_disp != nil
+    d = reg_opened_existing_key
+    if created
+      d = reg_created_new_key
+    end
+    bitcast[Ptr[U32]](out_disp).* = d
+  end
+  st.error_success
+end
+
+@[nogc]
+def reg_create_key_ex_span(
+  hkey: Usize,
+  subkey: ByteSpan,
+  cls: ByteSpan,
+  sam: U32,
+  out_result: Ptr[Usize]?,
+  out_disp: Ptr[U32]?
+) -> I32
+  if out_result == nil
+    return st.error_invalid_parameter
+  end
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_create_key_ex_locked(hkey, subkey, cls, sam, bitcast[Ptr[Usize]](out_result), out_disp)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_open_key_ex_locked(hkey: Usize, subkey: ByteSpan, sam: U32, res: Ptr[Usize]) -> I32
+  ensure_reg_init_locked()
+  cur: U16 = 0
+  if !resolve_root_key_locked(hkey, &cur)
+    return st.error_invalid_handle
+  end
+  pos: Usize = 0
+  seg = st.span_empty()
+  while next_backslash_seg(subkey, &pos, &seg)
+    child: U16 = 0
+    if !find_child_key_locked(cur, seg, &child)
+      return st.error_file_not_found
+    end
+    cur = child
+  end
+  handle: Usize = 0
+  if !alloc_reg_handle_locked(cur, sam, &handle)
+    return st.error_not_enough_memory
+  end
+  res.* = handle
+  st.error_success
+end
+
+@[nogc]
+def reg_open_key_ex_span(hkey: Usize, subkey: ByteSpan, sam: U32, out_result: Ptr[Usize]?) -> I32
+  if out_result == nil
+    return st.error_invalid_parameter
+  end
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_open_key_ex_locked(hkey, subkey, sam, bitcast[Ptr[Usize]](out_result))
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_set_value_ex_span(hkey: Usize, name: ByteSpan, val_type: U32, data: Ptr[U8]?, cb_data: U32, is_wide: Bool) -> I32
+  abi.spin_lock(&g_reg_lock)
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  rc = st.error_invalid_handle
+  if resolve_root_key_locked(hkey, &kidx)
+    rc = set_value_bytes_locked(kidx, name, val_type, data, cb_data.to_usize, is_wide)
+  end
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_query_value_ex_locked(hkey: Usize, name: ByteSpan, out_type: Ptr[U32]?, out_data: Ptr[U8]?, cb_data: Ptr[U32]?, is_wide: Bool) -> I32
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  if !resolve_root_key_locked(hkey, &kidx)
+    return st.error_invalid_handle
+  end
+  i: Usize = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if v.used and v.key_idx == kidx
+      vsp = st.span_new(bitcast[Ptr[U8]?](&v.name[0]), v.name_len.to_usize)
+      if st.span_eql_icase(vsp, name)
+        if out_type != nil
+          bitcast[Ptr[U32]](out_type).* = v.val_type
+        end
+        return read_value_to_caller_locked(v, is_wide, out_data, cb_data)
+      end
+    end
+    i += 1
+  end
+  st.error_file_not_found
+end
+
+@[nogc]
+def reg_query_value_ex_span(hkey: Usize, name: ByteSpan, out_type: Ptr[U32]?, out_data: Ptr[U8]?, cb_data: Ptr[U32]?, is_wide: Bool) -> I32
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_query_value_ex_locked(hkey, name, out_type, out_data, cb_data, is_wide)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def type_allowed_by_flags(val_type: U32, flags: U32) -> Bool
+  mask = flags & 0xFFFF
+  if mask == 0 or mask == rrf_rt_any
+    return true
+  end
+  match val_type
+  when 0
+    return (mask & rrf_rt_reg_none) != 0
+  when 1
+    return (mask & rrf_rt_reg_sz) != 0
+  when 2
+    return (mask & (rrf_rt_reg_expand_sz | rrf_rt_reg_sz)) != 0
+  when 3
+    return (mask & rrf_rt_reg_binary) != 0
+  when 4
+    return (mask & rrf_rt_reg_dword) != 0
+  when 7
+    return (mask & rrf_rt_reg_multi_sz) != 0
+  when 11
+    return (mask & rrf_rt_reg_qword) != 0
+  else
+    return false
+  end
+end
+
+@[nogc]
+def reg_get_value_locked(
+  hkey: Usize,
+  subkey: ByteSpan,
+  val_name: ByteSpan,
+  flags: U32,
+  out_type: Ptr[U32]?,
+  out_data: Ptr[U8]?,
+  cb_data: Ptr[U32]?,
+  is_wide: Bool
+) -> I32
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  if !resolve_root_key_locked(hkey, &kidx)
+    return st.error_invalid_handle
+  end
+  if subkey.len > 0
+    pos: Usize = 0
+    seg = st.span_empty()
+    while next_backslash_seg(subkey, &pos, &seg)
+      child: U16 = 0
+      if !find_child_key_locked(kidx, seg, &child)
+        return st.error_file_not_found
+      end
+      kidx = child
+    end
+  end
+  i: Usize = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if v.used and v.key_idx == kidx
+      vsp = st.span_new(bitcast[Ptr[U8]?](&v.name[0]), v.name_len.to_usize)
+      if st.span_eql_icase(vsp, val_name)
+        if !type_allowed_by_flags(v.val_type, flags)
+          return st.error_unsupported_type
+        end
+        if out_type != nil
+          bitcast[Ptr[U32]](out_type).* = v.val_type
+        end
+        return read_value_to_caller_locked(v, is_wide, out_data, cb_data)
+      end
+    end
+    i += 1
+  end
+  st.error_file_not_found
+end
+
+@[nogc]
+def reg_get_value_span(
+  hkey: Usize,
+  subkey: ByteSpan,
+  val_name: ByteSpan,
+  flags: U32,
+  out_type: Ptr[U32]?,
+  out_data: Ptr[U8]?,
+  cb_data: Ptr[U32]?,
+  is_wide: Bool
+) -> I32
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_get_value_locked(hkey, subkey, val_name, flags, out_type, out_data, cb_data, is_wide)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_enum_key_ex_locked(hkey: Usize, index: U32, out_a: Ptr[U8]?, out_w: Ptr[U16]?, cch: Ptr[U32], is_wide: Bool) -> I32
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  if !resolve_root_key_locked(hkey, &kidx)
+    return st.error_invalid_handle
+  end
+  seen: U32 = 0
+  i: Usize = 0
+  while i < max_reg_keys
+    k = &g_reg_keys[i]
+    if k.used and k.parent == kidx
+      if seen == index
+        needed = k.name_len.to_u32 + 1
+        if cch.* < needed
+          cch.* = k.name_len.to_u32
+          return st.error_more_data
+        end
+        if is_wide
+          if out_w == nil
+            return st.error_invalid_parameter
+          end
+          _ = utf16.ascii_to_utf16_buf(&k.name[0], k.name_len.to_usize, bitcast[Ptr[U16]](out_w), needed.to_usize)
+        else
+          if out_a == nil
+            return st.error_invalid_parameter
+          end
+          ap = bitcast[Ptr[U8]](out_a)
+          if k.name_len > 0
+            st.mem_copy(ap, &k.name[0], k.name_len.to_usize)
+          end
+          ap[k.name_len.to_usize] = 0
+        end
+        cch.* = k.name_len.to_u32
+        return st.error_success
+      end
+      seen += 1
+    end
+    i += 1
+  end
+  st.error_no_more_items
+end
+
+@[nogc]
+def reg_enum_key_ex(hkey: Usize, index: U32, out_a: Ptr[U8]?, out_w: Ptr[U16]?, cch_name: Ptr[U32]?, is_wide: Bool) -> I32
+  if cch_name == nil
+    return st.error_invalid_parameter
+  end
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_enum_key_ex_locked(hkey, index, out_a, out_w, bitcast[Ptr[U32]](cch_name), is_wide)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_enum_value_locked(
+  hkey: Usize,
+  index: U32,
+  out_a: Ptr[U8]?,
+  out_w: Ptr[U16]?,
+  cch: Ptr[U32],
+  out_type: Ptr[U32]?,
+  out_data: Ptr[U8]?,
+  cb_data: Ptr[U32]?,
+  is_wide: Bool
+) -> I32
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  if !resolve_root_key_locked(hkey, &kidx)
+    return st.error_invalid_handle
+  end
+  seen: U32 = 0
+  i: Usize = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if v.used and v.key_idx == kidx
+      if seen == index
+        needed = v.name_len.to_u32 + 1
+        if cch.* < needed
+          cch.* = v.name_len.to_u32
+          return st.error_more_data
+        end
+        if is_wide
+          if out_w == nil
+            return st.error_invalid_parameter
+          end
+          _ = utf16.ascii_to_utf16_buf(&v.name[0], v.name_len.to_usize, bitcast[Ptr[U16]](out_w), needed.to_usize)
+        else
+          if out_a == nil
+            return st.error_invalid_parameter
+          end
+          ap = bitcast[Ptr[U8]](out_a)
+          if v.name_len > 0
+            st.mem_copy(ap, &v.name[0], v.name_len.to_usize)
+          end
+          ap[v.name_len.to_usize] = 0
+        end
+        cch.* = v.name_len.to_u32
+        if out_type != nil
+          bitcast[Ptr[U32]](out_type).* = v.val_type
+        end
+        if out_data != nil or cb_data != nil
+          return read_value_to_caller_locked(v, is_wide, out_data, cb_data)
+        end
+        return st.error_success
+      end
+      seen += 1
+    end
+    i += 1
+  end
+  st.error_no_more_items
+end
+
+@[nogc]
+def reg_enum_value(
+  hkey: Usize,
+  index: U32,
+  out_a: Ptr[U8]?,
+  out_w: Ptr[U16]?,
+  cch_name: Ptr[U32]?,
+  out_type: Ptr[U32]?,
+  out_data: Ptr[U8]?,
+  cb_data: Ptr[U32]?,
+  is_wide: Bool
+) -> I32
+  if cch_name == nil
+    return st.error_invalid_parameter
+  end
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_enum_value_locked(hkey, index, out_a, out_w, bitcast[Ptr[U32]](cch_name), out_type, out_data, cb_data, is_wide)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_query_info_key_locked(
+  hkey: Usize,
+  out_subkeys: Ptr[U32]?,
+  out_max_sub: Ptr[U32]?,
+  out_max_cls: Ptr[U32]?,
+  out_values: Ptr[U32]?,
+  out_max_vname: Ptr[U32]?,
+  out_max_vlen: Ptr[U32]?,
+  is_wide: Bool
+) -> I32
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  if !resolve_root_key_locked(hkey, &kidx)
+    return st.error_invalid_handle
+  end
+  subkeys: U32 = 0
+  max_sub: U32 = 0
+  max_cls: U32 = 0
+  i: Usize = 0
+  while i < max_reg_keys
+    k = &g_reg_keys[i]
+    if k.used and k.parent == kidx
+      subkeys += 1
+      max_sub = st.max_u32(max_sub, k.name_len.to_u32)
+      max_cls = st.max_u32(max_cls, k.class_len.to_u32)
+    end
+    i += 1
+  end
+  values: U32 = 0
+  max_vname: U32 = 0
+  max_vdata: U32 = 0
+  i = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if v.used and v.key_idx == kidx
+      values += 1
+      max_vname = st.max_u32(max_vname, v.name_len.to_u32)
+      dlen = v.data_len.to_u32
+      if v.val_type == reg_sz or v.val_type == reg_expand_sz
+        if is_wide
+          dlen = (v.data_len.to_u32 + 1) * 2
+        else
+          dlen = v.data_len.to_u32 + 1
+        end
+      end
+      max_vdata = st.max_u32(max_vdata, dlen)
+    end
+    i += 1
+  end
+  if out_subkeys != nil
+    bitcast[Ptr[U32]](out_subkeys).* = subkeys
+  end
+  if out_max_sub != nil
+    bitcast[Ptr[U32]](out_max_sub).* = max_sub
+  end
+  if out_max_cls != nil
+    bitcast[Ptr[U32]](out_max_cls).* = max_cls
+  end
+  if out_values != nil
+    bitcast[Ptr[U32]](out_values).* = values
+  end
+  if out_max_vname != nil
+    bitcast[Ptr[U32]](out_max_vname).* = max_vname
+  end
+  if out_max_vlen != nil
+    bitcast[Ptr[U32]](out_max_vlen).* = max_vdata
+  end
+  st.error_success
+end
+
+@[nogc]
+def reg_query_info_key(
+  hkey: Usize,
+  out_subkeys: Ptr[U32]?,
+  out_max_sub: Ptr[U32]?,
+  out_max_cls: Ptr[U32]?,
+  out_values: Ptr[U32]?,
+  out_max_vname: Ptr[U32]?,
+  out_max_vlen: Ptr[U32]?,
+  is_wide: Bool
+) -> I32
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_query_info_key_locked(hkey, out_subkeys, out_max_sub, out_max_cls, out_values, out_max_vname, out_max_vlen, is_wide)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_delete_key_locked(hkey: Usize, subkey: ByteSpan) -> I32
+  ensure_reg_init_locked()
+  target: U16 = 0
+  if !resolve_root_key_locked(hkey, &target)
+    return st.error_invalid_handle
+  end
+  if subkey.len == 0
+    return st.error_invalid_parameter
+  end
+  pos: Usize = 0
+  seg = st.span_empty()
+  while next_backslash_seg(subkey, &pos, &seg)
+    child: U16 = 0
+    if !find_child_key_locked(target, seg, &child)
+      return st.error_file_not_found
+    end
+    target = child
+  end
+  if target < 5
+    return st.error_access_denied
+  end
+  i: Usize = 0
+  while i < max_reg_keys
+    if g_reg_keys[i].used and g_reg_keys[i].parent == target
+      return st.error_access_denied
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_reg_values
+    if g_reg_values[i].used and g_reg_values[i].key_idx == target
+      g_reg_values[i].used = false
+    end
+    i += 1
+  end
+  g_reg_keys[target.to_usize].used = false
+  st.error_success
+end
+
+@[nogc]
+def reg_delete_key_span(hkey: Usize, subkey: ByteSpan) -> I32
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_delete_key_locked(hkey, subkey)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_delete_value_locked(hkey: Usize, name: ByteSpan) -> I32
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  if !resolve_root_key_locked(hkey, &kidx)
+    return st.error_invalid_handle
+  end
+  i: Usize = 0
+  while i < max_reg_values
+    v = &g_reg_values[i]
+    if v.used and v.key_idx == kidx
+      vsp = st.span_new(bitcast[Ptr[U8]?](&v.name[0]), v.name_len.to_usize)
+      if st.span_eql_icase(vsp, name)
+        v.used = false
+        return st.error_success
+      end
+    end
+    i += 1
+  end
+  st.error_file_not_found
+end
+
+@[nogc]
+def reg_delete_value_span(hkey: Usize, name: ByteSpan) -> I32
+  abi.spin_lock(&g_reg_lock)
+  rc = reg_delete_value_locked(hkey, name)
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_flush_key(hkey: Usize) -> I32
+  abi.spin_lock(&g_reg_lock)
+  ensure_reg_init_locked()
+  kidx: U16 = 0
+  rc = st.error_invalid_handle
+  if resolve_root_key_locked(hkey, &kidx)
+    rc = st.error_success
+  end
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end
+
+@[nogc]
+def reg_close_key(hkey: Usize) -> I32
+  if hkey == 0
+    return st.error_invalid_handle
+  end
+  if hkey >= hkey_classes_root and hkey <= 0x80000007
+    return st.error_success
+  end
+  abi.spin_lock(&g_reg_lock)
+  rc = st.error_invalid_handle
+  if hkey >= reg_handle_base
+    idx = hkey - reg_handle_base
+    if idx < max_reg_handles and g_reg_handles[idx].in_use
+      g_reg_handles[idx].in_use = false
+      rc = st.error_success
+    end
+  end
+  abi.spin_unlock(&g_reg_lock)
+  rc
+end

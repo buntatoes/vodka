@@ -18,8 +18,8 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const PROT_EXEC: c_int = 4;
 const MAP_PRIVATE: c_int = 2;
-const MAP_ANONYMOUS: c_int = 0x20;
-const MAP_32BIT: c_int = 0x40;
+const MAP_ANONYMOUS: c_int = if (builtin.os.tag == .freebsd) 0x1000 else 0x20;
+const MAP_32BIT: c_int = if (builtin.os.tag == .freebsd) 0x80000 else 0x40;
 const MAP_FAILED: usize = std.math.maxInt(usize);
 
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) usize;
@@ -621,7 +621,7 @@ fn wow64DispatchFromGate(ctx: *Wow64GateContext) callconv(.c) u64 {
 
 /// Execute a real 32-bit x86 Windows PE32 (.exe) image natively on Linux x86_64 via CS=0x23 WoW64!
 pub fn executePe32Image(allocator: std.mem.Allocator, raw: []const u8) !u32 {
-    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedArchitecture;
+    if (builtin.cpu.arch != .x86_64 or (builtin.os.tag != .linux and builtin.os.tag != .freebsd)) return error.UnsupportedArchitecture;
 
     const info = try pe.parsePeHeaders(raw);
     if (info.is_64bit or info.machine != pe.MACHINE_I386) return error.NotPe32Image;
@@ -957,7 +957,7 @@ test "WoW64 TEB32/PEB32 ABI offsets, PE32 HIGHLOW mapping, and live CS=0x23 exec
     try std.testing.expectEqual(@as(usize, 1), mapped.relocs_applied);
     try std.testing.expectEqual(@as(u32, 0x10001234), std.mem.readInt(u32, mapped.buffer[0x1004..0x1008], .little));
 
-    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+    if ((builtin.os.tag == .linux or builtin.os.tag == .freebsd) and builtin.cpu.arch == .x86_64) {
         const rc = try executePe32Image(std.testing.allocator, &raw);
         try std.testing.expectEqual(@as(u32, 42), rc);
     }

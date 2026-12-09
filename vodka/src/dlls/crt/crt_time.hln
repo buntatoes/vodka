@@ -1,0 +1,508 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Gregorian calendar, _time64, clock, difftime, strftime, and C locale support.
+# 32-bit i386 freestanding safe (zero 64-bit integer division libcalls).
+
+import "common/pe_abi" as abi
+import "crt_impl" as ci
+import "crt/crt_compat" as crt
+import "crt/crt_core" as core
+
+@[repr(C)]
+struct Tm
+  tm_sec: I32
+  tm_min: I32
+  tm_hour: I32
+  tm_mday: I32
+  tm_mon: I32
+  tm_year: I32
+  tm_wday: I32
+  tm_yday: I32
+  tm_isdst: I32
+end
+
+@[repr(C)]
+struct LConv
+  decimal_point: Ptr[U8]
+  thousands_sep: Ptr[U8]
+  grouping: Ptr[U8]
+  int_curr_symbol: Ptr[U8]
+  currency_symbol: Ptr[U8]
+  mon_decimal_point: Ptr[U8]
+  mon_thousands_sep: Ptr[U8]
+  mon_grouping: Ptr[U8]
+  positive_sign: Ptr[U8]
+  negative_sign: Ptr[U8]
+  int_frac_digits: I8
+  frac_digits: I8
+  p_cs_precedes: I8
+  p_sep_by_space: I8
+  n_cs_precedes: I8
+  n_sep_by_space: I8
+  p_sign_posn: I8
+  n_sign_posn: I8
+end
+
+struct CivilDate
+  y: I64
+  m: I32
+  d: I32
+  yday: I32
+end
+
+const base_epoch_2026: I64 = 1767225600
+
+g_time_lock: U32 = 0
+g_clock_ticks: U32 = 100
+g_epoch_offset: U32 = 0
+g_tm_static: Tm = Tm {}
+
+g_locale_lock: U32 = 0
+g_locale_inited: Bool = false
+g_lconv: LConv = LConv {
+  decimal_point: ".".cstr,
+  thousands_sep: "".cstr,
+  grouping: "".cstr,
+  int_curr_symbol: "".cstr,
+  currency_symbol: "".cstr,
+  mon_decimal_point: "".cstr,
+  mon_thousands_sep: "".cstr,
+  mon_grouping: "".cstr,
+  positive_sign: "".cstr,
+  negative_sign: "".cstr,
+  int_frac_digits: 127,
+  frac_digits: 127,
+  p_cs_precedes: 127,
+  p_sep_by_space: 127,
+  n_cs_precedes: 127,
+  n_sep_by_space: 127,
+  p_sign_posn: 127,
+  n_sign_posn: 127
+}
+g_locale_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+
+@[nogc]
+def time64_impl(out_opt: Ptr[I64]?) -> I64
+  abi.spin_lock(&g_time_lock)
+  off = g_epoch_offset
+  g_epoch_offset += 1
+  abi.spin_unlock(&g_time_lock)
+  t = base_epoch_2026 + off.to_i64
+  if out_opt != nil
+    bitcast[Ptr[I64]](out_opt).* = t
+  end
+  t
+end
+
+@[nogc]
+def clock_impl() -> I32
+  abi.spin_lock(&g_time_lock)
+  t = g_clock_ticks
+  g_clock_ticks += 1
+  abi.spin_unlock(&g_time_lock)
+  bitcast[I32](t)
+end
+
+@[nogc]
+def difftime_impl(t1: I64, t0: I64) -> F64
+  core.i64_to_f64(t1 - t0)
+end
+
+@[nogc]
+def days_from_civil(y_in: I64, m: I64, d: I64) -> I64
+  y = y_in
+  if m <= 2
+    y -= 1
+  end
+  era = core.i64_divfloor_mod(y, 400, nil)
+  yoe = bitcast[U64](y - era * 400).to_u32
+  m_adj: I32 = 9
+  if m > 2
+    m_adj = -3
+  end
+  mp = (m.to_i32 + m_adj).to_u32
+  doy = (153 * mp + 2) / 5 + d.to_u32 - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe.to_i64 - 719468
+end
+
+@[nogc]
+def civil_from_days(z_in: I64) -> CivilDate
+  z = z_in + 719468
+  doe_i: I64 = 0
+  era = core.i64_divfloor_mod(z, 146097, &doe_i)
+  doe = bitcast[U64](doe_i).to_u32
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe.to_i64 + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = (doy - (153 * mp + 2) / 5 + 1).to_i32
+  m = (mp + 3).to_i32
+  if mp >= 10
+    m = (mp - 9).to_i32
+  end
+  if m <= 2
+    y += 1
+  end
+  jan1 = days_from_civil(y, 1, 1)
+  yday = (z_in - jan1).to_i32
+  CivilDate { y: y, m: m, d: d, yday: yday }
+end
+
+@[nogc]
+def gmtime64_s_impl(out_opt: Ptr[Tm]?, tptr_opt: Ptr[I64]?) -> I32
+  if out_opt == nil or tptr_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return crt.err_einval
+  end
+  tm = bitcast[Ptr[Tm]](out_opt)
+  secs = bitcast[Ptr[I64]](tptr_opt).*
+  rem_i: I64 = 0
+  days = core.i64_divfloor_mod(secs, 86400, &rem_i)
+  rem = rem_i.to_i32
+  civ = civil_from_days(days)
+  wday_i: I64 = 0
+  _ = core.i64_divfloor_mod(days + 4, 7, &wday_i)
+  tm.tm_sec = rem % 60
+  tm.tm_min = (rem / 60) % 60
+  tm.tm_hour = rem / 3600
+  tm.tm_mday = civ.d
+  tm.tm_mon = civ.m - 1
+  tm.tm_year = (civ.y - 1900).to_i32
+  tm.tm_wday = wday_i.to_i32
+  tm.tm_yday = civ.yday
+  tm.tm_isdst = 0
+  0
+end
+
+@[nogc]
+def gmtime64_impl(tptr_opt: Ptr[I64]?) -> Ptr[Tm]?
+  if gmtime64_s_impl(&g_tm_static, tptr_opt) != 0
+    return nil
+  end
+  &g_tm_static
+end
+
+@[nogc]
+def localtime64_s_impl(out_opt: Ptr[Tm]?, tptr_opt: Ptr[I64]?) -> I32
+  gmtime64_s_impl(out_opt, tptr_opt)
+end
+
+@[nogc]
+def localtime64_impl(tptr_opt: Ptr[I64]?) -> Ptr[Tm]?
+  gmtime64_impl(tptr_opt)
+end
+
+@[nogc]
+def mktime64_impl(tm_opt: Ptr[Tm]?) -> I64
+  if tm_opt == nil
+    crt.set_errno_val(crt.err_einval)
+    return -1
+  end
+  tm = bitcast[Ptr[Tm]](tm_opt)
+  raw_mon = tm.tm_mon.to_i64
+  norm_mon_mod: I64 = 0
+  year_adj = core.i64_divfloor_mod(raw_mon, 12, &norm_mon_mod)
+  norm_mon = norm_mon_mod + 1
+  year = tm.tm_year.to_i64 + 1900 + year_adj
+  base_days = days_from_civil(year, norm_mon, 1) + (tm.tm_mday.to_i64 - 1)
+  total = base_days * 86400 + tm.tm_hour.to_i64 * 3600 + tm.tm_min.to_i64 * 60 + tm.tm_sec.to_i64
+  _ = gmtime64_s_impl(tm_opt, &total)
+  total
+end
+
+@[nogc]
+def weekday_short(idx: I32) -> Ptr[U8]
+  match idx
+  when 0
+    return "Sun".cstr
+  when 1
+    return "Mon".cstr
+  when 2
+    return "Tue".cstr
+  when 3
+    return "Wed".cstr
+  when 4
+    return "Thu".cstr
+  when 5
+    return "Fri".cstr
+  else
+    return "Sat".cstr
+  end
+end
+
+@[nogc]
+def weekday_long(idx: I32) -> Ptr[U8]
+  match idx
+  when 0
+    return "Sunday".cstr
+  when 1
+    return "Monday".cstr
+  when 2
+    return "Tuesday".cstr
+  when 3
+    return "Wednesday".cstr
+  when 4
+    return "Thursday".cstr
+  when 5
+    return "Friday".cstr
+  else
+    return "Saturday".cstr
+  end
+end
+
+@[nogc]
+def month_short(idx: I32) -> Ptr[U8]
+  match idx
+  when 0
+    return "Jan".cstr
+  when 1
+    return "Feb".cstr
+  when 2
+    return "Mar".cstr
+  when 3
+    return "Apr".cstr
+  when 4
+    return "May".cstr
+  when 5
+    return "Jun".cstr
+  when 6
+    return "Jul".cstr
+  when 7
+    return "Aug".cstr
+  when 8
+    return "Sep".cstr
+  when 9
+    return "Oct".cstr
+  when 10
+    return "Nov".cstr
+  else
+    return "Dec".cstr
+  end
+end
+
+@[nogc]
+def month_long(idx: I32) -> Ptr[U8]
+  match idx
+  when 0
+    return "January".cstr
+  when 1
+    return "February".cstr
+  when 2
+    return "March".cstr
+  when 3
+    return "April".cstr
+  when 4
+    return "May".cstr
+  when 5
+    return "June".cstr
+  when 6
+    return "July".cstr
+  when 7
+    return "August".cstr
+  when 8
+    return "September".cstr
+  when 9
+    return "October".cstr
+  when 10
+    return "November".cstr
+  else
+    return "December".cstr
+  end
+end
+
+@[nogc]
+def append_dec_pad(dst: Ptr[U8], max_len: Usize, pos: Ptr[Usize], val: I32, digits: Usize, pad_ch: U8) -> Bool
+  v: U32 = 0
+  if val < 0
+    v = (-val).to_u32
+  else
+    v = val.to_u32
+  end
+  tmp = StaticArray[U8, 12].zero()
+  ti: Usize = 0
+  while ti < 12
+    tmp[ti] = pad_ch
+    ti += 1
+  end
+  k = digits
+  while k > 0
+    k -= 1
+    tmp[k] = ('0'.to_u32 + (v % 10)).to_u8
+    v /= 10
+    if v == 0 and pad_ch == ' '
+      break
+    end
+  end
+  if pos.* + digits >= max_len
+    return false
+  end
+  i: Usize = 0
+  while i < digits
+    dst[pos.*] = tmp[i]
+    pos.* += 1
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def append_cstr(dst: Ptr[U8], max_len: Usize, pos: Ptr[Usize], s: Ptr[U8]) -> Bool
+  slen = ci.strlen_impl(s)
+  if pos.* + slen >= max_len
+    return false
+  end
+  i: Usize = 0
+  while i < slen
+    dst[pos.*] = s[i]
+    pos.* += 1
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def strftime_impl(dst: Ptr[U8], max_len: Usize, fmt: Ptr[U8], tm: Ptr[Tm]) -> Usize
+  if max_len == 0
+    return 0
+  end
+  pos: Usize = 0
+  i: Usize = 0
+  year = tm.tm_year + 1900
+  mon_idx = ((tm.tm_mon % 12) + 12) % 12
+  wday_idx = ((tm.tm_wday % 7) + 7) % 7
+  year_mod100 = ((year % 100) + 100) % 100
+
+  while fmt[i] != 0
+    if fmt[i] != '%'
+      if pos + 1 >= max_len
+        return 0
+      end
+      dst[pos] = fmt[i]
+      pos += 1
+      i += 1
+      next
+    end
+    i += 1
+    spec = fmt[i]
+    if spec == 0
+      break
+    end
+    i += 1
+    ok = true
+    match spec
+    when '%'
+      ok = append_cstr(dst, max_len, &pos, "%".cstr)
+    when 'n'
+      ok = append_cstr(dst, max_len, &pos, "\n".cstr)
+    when 't'
+      ok = append_cstr(dst, max_len, &pos, "\t".cstr)
+    when 'Y'
+      ok = append_dec_pad(dst, max_len, &pos, year, 4, '0')
+    when 'y'
+      ok = append_dec_pad(dst, max_len, &pos, year_mod100, 2, '0')
+    when 'm'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_mon + 1, 2, '0')
+    when 'd'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_mday, 2, '0')
+    when 'e'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_mday, 2, ' ')
+    when 'H'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_hour, 2, '0')
+    when 'I'
+      h12 = ((tm.tm_hour % 12) + 12) % 12
+      if h12 == 0
+        h12 = 12
+      end
+      ok = append_dec_pad(dst, max_len, &pos, h12, 2, '0')
+    when 'M'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_min, 2, '0')
+    when 'S'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_sec, 2, '0')
+    when 'p'
+      if tm.tm_hour < 12
+        ok = append_cstr(dst, max_len, &pos, "AM".cstr)
+      else
+        ok = append_cstr(dst, max_len, &pos, "PM".cstr)
+      end
+    when 'a'
+      ok = append_cstr(dst, max_len, &pos, weekday_short(wday_idx))
+    when 'A'
+      ok = append_cstr(dst, max_len, &pos, weekday_long(wday_idx))
+    when 'b', 'h'
+      ok = append_cstr(dst, max_len, &pos, month_short(mon_idx))
+    when 'B'
+      ok = append_cstr(dst, max_len, &pos, month_long(mon_idx))
+    when 'j'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_yday + 1, 3, '0')
+    when 'w'
+      ok = append_dec_pad(dst, max_len, &pos, wday_idx, 1, '0')
+    when 'u'
+      uv = wday_idx
+      if uv == 0
+        uv = 7
+      end
+      ok = append_dec_pad(dst, max_len, &pos, uv, 1, '0')
+    when 'Z'
+      ok = append_cstr(dst, max_len, &pos, "UTC".cstr)
+    when 'z'
+      ok = append_cstr(dst, max_len, &pos, "+0000".cstr)
+    when 'F'
+      ok = append_dec_pad(dst, max_len, &pos, year, 4, '0') and append_cstr(dst, max_len, &pos, "-".cstr) and append_dec_pad(dst, max_len, &pos, tm.tm_mon + 1, 2, '0') and append_cstr(dst, max_len, &pos, "-".cstr) and append_dec_pad(dst, max_len, &pos, tm.tm_mday, 2, '0')
+    when 'T', 'X'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_hour, 2, '0') and append_cstr(dst, max_len, &pos, ":".cstr) and append_dec_pad(dst, max_len, &pos, tm.tm_min, 2, '0') and append_cstr(dst, max_len, &pos, ":".cstr) and append_dec_pad(dst, max_len, &pos, tm.tm_sec, 2, '0')
+    when 'R'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_hour, 2, '0') and append_cstr(dst, max_len, &pos, ":".cstr) and append_dec_pad(dst, max_len, &pos, tm.tm_min, 2, '0')
+    when 'D', 'x'
+      ok = append_dec_pad(dst, max_len, &pos, tm.tm_mon + 1, 2, '0') and append_cstr(dst, max_len, &pos, "/".cstr) and append_dec_pad(dst, max_len, &pos, tm.tm_mday, 2, '0') and append_cstr(dst, max_len, &pos, "/".cstr) and append_dec_pad(dst, max_len, &pos, year_mod100, 2, '0')
+    else
+      ok = true
+    end
+    if !ok
+      return 0
+    end
+  end
+  dst[pos] = 0
+  pos
+end
+
+@[nogc]
+def ensure_locale_inited() -> Void
+  abi.spin_lock(&g_locale_lock)
+  if !g_locale_inited
+    g_locale_buf[0] = 'C'
+    g_locale_buf[1] = 0
+    g_locale_inited = true
+  end
+  abi.spin_unlock(&g_locale_lock)
+end
+
+@[nogc]
+def setlocale_impl(_category: I32, locale_opt: Ptr[U8]?) -> Ptr[U8]?
+  ensure_locale_inited()
+  if locale_opt == nil
+    return &g_locale_buf[0]
+  end
+  loc = bitcast[Ptr[U8]](locale_opt)
+  if loc[0] == 0 or ci.strcmp_impl(loc, "C".cstr) == 0 or ci.strcmp_impl(loc, "POSIX".cstr) == 0
+    abi.spin_lock(&g_locale_lock)
+    g_locale_buf[0] = 'C'
+    g_locale_buf[1] = 0
+    abi.spin_unlock(&g_locale_lock)
+    return &g_locale_buf[0]
+  end
+  len = ci.strlen_impl(loc)
+  if len < 64
+    abi.spin_lock(&g_locale_lock)
+    _ = ci.memcpy_impl(&g_locale_buf[0], loc, len + 1)
+    abi.spin_unlock(&g_locale_lock)
+    return &g_locale_buf[0]
+  end
+  nil
+end
+
+@[nogc]
+def localeconv_impl() -> Ptr[LConv]
+  &g_lconv
+end

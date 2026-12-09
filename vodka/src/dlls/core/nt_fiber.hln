@@ -1,0 +1,631 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# NT ThreadPool, Cooperative Fibers (inline/naked asm context switch), TLS, and FLS.
+
+import "common/pe_abi" as abi
+import "core/nt_types" as ntt
+
+# =============================================================================
+# ThreadPool (TpWork / TpCleanupGroup)
+# =============================================================================
+
+const tp_work_magic: U32 = 0x5450574B
+const tp_group_magic: U32 = 0x54504347
+const max_tp_works: Usize = 128
+const max_tp_groups: Usize = 32
+
+struct TpCleanupGroup
+  in_use: Bool
+  magic: U32
+end
+
+struct TpWork
+  in_use: Bool
+  magic: U32
+  callback: Ptr[Void]?
+  context: Ptr[Void]?
+  pending: U32
+  completed: U32
+  cancelled: U32
+end
+
+g_tp_lock: U32 = 0
+g_tp_works: StaticArray[TpWork, 128] = StaticArray[TpWork, 128].zero()
+g_tp_groups: StaticArray[TpCleanupGroup, 32] = StaticArray[TpCleanupGroup, 32].zero()
+
+@[nogc]
+def tp_alloc_work_locked(out_work: Ptr[Ptr[Void]?], callback: Ptr[Void]?, context: Ptr[Void]?) -> U32
+  i: Usize = 0
+  while i < max_tp_works
+    if !g_tp_works[i].in_use
+      w = &g_tp_works[i]
+      w.in_use = true
+      w.magic = tp_work_magic
+      w.callback = callback
+      w.context = context
+      w.pending = 0
+      w.completed = 0
+      w.cancelled = 0
+      out_work.* = bitcast[Ptr[Void]?](w)
+      return ntt.status_success
+    end
+    i += 1
+  end
+  out_work.* = nil
+  ntt.status_no_memory
+end
+
+@[nogc]
+def tp_alloc_work(out_work: Ptr[Ptr[Void]?], callback: Ptr[Void]?, context: Ptr[Void]?, env: Ptr[Void]?) -> U32
+  _ = env
+  if callback == nil
+    return ntt.status_invalid_parameter
+  end
+  abi.spin_lock(&g_tp_lock)
+  rc = tp_alloc_work_locked(out_work, callback, context)
+  abi.spin_unlock(&g_tp_lock)
+  rc
+end
+
+@[nogc]
+def tp_post_work(work_ptr: Ptr[Void]?) -> Void
+  if work_ptr == nil
+    return
+  end
+  w = bitcast[Ptr[TpWork]](work_ptr)
+  if !w.in_use or w.magic != tp_work_magic
+    return
+  end
+  _ = (&w.pending).atomic_add(1.to_u32, abi.ord_acquire)
+  if w.callback != nil
+    cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> Void](w.callback)
+    cb(nil, w.context, work_ptr)
+  end
+  _ = (&w.pending).atomic_sub(1.to_u32, abi.ord_release)
+  _ = (&w.completed).atomic_add(1.to_u32, abi.ord_release)
+end
+
+@[nogc]
+def tp_wait_for_work(work_ptr: Ptr[Void]?, cancel_pending: U8) -> Void
+  if work_ptr == nil
+    return
+  end
+  w = bitcast[Ptr[TpWork]](work_ptr)
+  if !w.in_use or w.magic != tp_work_magic
+    return
+  end
+  if cancel_pending != 0
+    (&w.cancelled).atomic_store(1.to_u32, abi.ord_release)
+  end
+  while (&w.pending).atomic_load(abi.ord_acquire) > 0
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def tp_release_work(work_ptr: Ptr[Void]?) -> Void
+  if work_ptr == nil
+    return
+  end
+  w = bitcast[Ptr[TpWork]](work_ptr)
+  abi.spin_lock(&g_tp_lock)
+  if w.in_use and w.magic == tp_work_magic
+    w.in_use = false
+    w.magic = 0
+    w.callback = nil
+    w.context = nil
+  end
+  abi.spin_unlock(&g_tp_lock)
+end
+
+@[nogc]
+def tp_alloc_cleanup_group_locked(out_group: Ptr[Ptr[Void]?]) -> U32
+  i: Usize = 0
+  while i < max_tp_groups
+    if !g_tp_groups[i].in_use
+      g_tp_groups[i].in_use = true
+      g_tp_groups[i].magic = tp_group_magic
+      out_group.* = bitcast[Ptr[Void]?](&g_tp_groups[i])
+      return ntt.status_success
+    end
+    i += 1
+  end
+  out_group.* = nil
+  ntt.status_no_memory
+end
+
+@[nogc]
+def tp_alloc_cleanup_group(out_group: Ptr[Ptr[Void]?]) -> U32
+  abi.spin_lock(&g_tp_lock)
+  rc = tp_alloc_cleanup_group_locked(out_group)
+  abi.spin_unlock(&g_tp_lock)
+  rc
+end
+
+@[nogc]
+def tp_release_cleanup_group(group_ptr: Ptr[Void]?) -> Void
+  if group_ptr == nil
+    return
+  end
+  g = bitcast[Ptr[TpCleanupGroup]](group_ptr)
+  abi.spin_lock(&g_tp_lock)
+  if g.in_use and g.magic == tp_group_magic
+    g.in_use = false
+    g.magic = 0
+  end
+  abi.spin_unlock(&g_tp_lock)
+end
+
+# =============================================================================
+# Cooperative Fibers (Naked Asm Context Switch) & TLS / FLS
+# =============================================================================
+
+const tls_out_of_indexes: U32 = 0xFFFFFFFF
+const fls_out_of_indexes: U32 = 0xFFFFFFFF
+const max_tls_slots: Usize = 128
+const max_fls_slots: Usize = 64
+const max_fibers: Usize = 32
+const fiber_stack_size: Usize = 65536
+const fiber_magic: U32 = 0x46494252
+
+@[repr(C)]
+struct FiberRegisters
+  r: StaticArray[U64, 16]
+end
+
+struct Fiber
+  magic: U32
+  in_use: Bool
+  is_thread_fiber: Bool
+  started: Bool
+  data: Ptr[Void]?
+  start_routine: Ptr[Void]?
+  caller_fiber: Ptr[Fiber]?
+  regs: FiberRegisters
+  fls_slots: StaticArray[Ptr[Void]?, 64]
+  stack_index: Usize
+end
+
+g_fiber_lock: U32 = 0
+g_fibers: StaticArray[Fiber, 32] = StaticArray[Fiber, 32].zero()
+
+@[align(16)]
+g_fiber_stacks: StaticArray[U8, 2097152] = StaticArray[U8, 2097152].zero()
+
+g_tls_bitmap: StaticArray[U32, 4] = StaticArray[U32, 4].zero()
+g_fls_bitmap: StaticArray[U32, 2] = StaticArray[U32, 2].zero()
+g_fls_callbacks: StaticArray[Ptr[Void]?, 64] = StaticArray[Ptr[Void]?, 64].zero()
+
+@[nogc]
+def current_fiber_ptr() -> Ptr[Fiber]?
+  bitcast[Ptr[Fiber]?](ntt.get_thread_state().current_fiber)
+end
+
+@[nogc]
+def set_current_fiber_ptr(f: Ptr[Fiber]?) -> Void
+  ntt.get_thread_state().current_fiber = bitcast[Ptr[Void]?](f)
+end
+
+@[nogc]
+def ctz_u32(v: U32) -> U32
+  i: U32 = 0
+  while i < 32
+    if (v & (1.to_u32 << i)) != 0
+      return i
+    end
+    i += 1
+  end
+  32
+end
+
+@[nogc]
+def run_fls_destructors(slots: Ptr[Ptr[Void]?]) -> Void
+  i: Usize = 0
+  while i < max_fls_slots
+    w = i / 32
+    b = (i % 32).to_u32
+    if ((&g_fls_bitmap[w]).atomic_load(abi.ord_acquire) & (1.to_u32 << b)) != 0
+      val = slots[i]
+      if val != nil
+        slots[i] = nil
+        cb_p = g_fls_callbacks[i]
+        if cb_p != nil
+          cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Void](cb_p)
+          cb(val)
+        end
+      end
+    end
+    i += 1
+  end
+end
+
+@[cfg(all(arch = "x86_64", os = "windows"))]
+global_asm(".text\n.globl vodka_swap_fiber_ctx\nvodka_swap_fiber_ctx:\n  movq %rsp, 0(%rcx)\n  movq %rbp, 8(%rcx)\n  movq %rbx, 16(%rcx)\n  movq %rdi, 24(%rcx)\n  movq %rsi, 32(%rcx)\n  movq %r12, 40(%rcx)\n  movq %r13, 48(%rcx)\n  movq %r14, 56(%rcx)\n  movq %r15, 64(%rcx)\n  movq (%rsp), %rax\n  movq %rax, 72(%rcx)\n  movq 0(%rdx), %rsp\n  movq 8(%rdx), %rbp\n  movq 16(%rdx), %rbx\n  movq 24(%rdx), %rdi\n  movq 32(%rdx), %rsi\n  movq 40(%rdx), %r12\n  movq 48(%rdx), %r13\n  movq 56(%rdx), %r14\n  movq 64(%rdx), %r15\n  movq 72(%rdx), %rax\n  movq %rax, (%rsp)\n  ret\n")
+
+@[cfg(all(arch = "x86_64", not(os = "windows")))]
+global_asm(".text\n.globl vodka_swap_fiber_ctx\nvodka_swap_fiber_ctx:\n  movq %rsp, 0(%rdi)\n  movq %rbp, 8(%rdi)\n  movq %rbx, 16(%rdi)\n  movq %rdi, 24(%rdi)\n  movq %rsi, 32(%rdi)\n  movq %r12, 40(%rdi)\n  movq %r13, 48(%rdi)\n  movq %r14, 56(%rdi)\n  movq %r15, 64(%rdi)\n  movq (%rsp), %rax\n  movq %rax, 72(%rdi)\n  movq 0(%rsi), %rsp\n  movq 8(%rsi), %rbp\n  movq 16(%rsi), %rbx\n  movq 40(%rsi), %r12\n  movq 48(%rsi), %r13\n  movq 56(%rsi), %r14\n  movq 64(%rsi), %r15\n  movq 72(%rsi), %rax\n  movq %rax, (%rsp)\n  movq 24(%rsi), %rdi\n  movq 32(%rsi), %rsi\n  ret\n")
+
+@[cfg(arch = "aarch64")]
+global_asm(".text\n.globl vodka_swap_fiber_ctx\nvodka_swap_fiber_ctx:\n  stp x19, x20, [x0, #0]\n  stp x21, x22, [x0, #16]\n  stp x23, x24, [x0, #32]\n  stp x25, x26, [x0, #48]\n  stp x27, x28, [x0, #64]\n  stp x29, x30, [x0, #80]\n  mov x9, sp\n  str x9, [x0, #96]\n  ldp x19, x20, [x1, #0]\n  ldp x21, x22, [x1, #16]\n  ldp x23, x24, [x1, #32]\n  ldp x25, x26, [x1, #48]\n  ldp x27, x28, [x1, #64]\n  ldp x29, x30, [x1, #80]\n  ldr x9, [x1, #96]\n  mov sp, x9\n  ret\n")
+
+@[cfg(all(arch = "x86_64", os = "windows"))]
+extern "winapi" def vodka_swap_fiber_ctx(from_r: Ptr[FiberRegisters], to_r: Ptr[FiberRegisters]) -> Void
+
+@[cfg(not(all(arch = "x86_64", os = "windows")))]
+extern "C" def vodka_swap_fiber_ctx(from_r: Ptr[FiberRegisters], to_r: Ptr[FiberRegisters]) -> Void
+
+@[cfg(any(arch = "x86_64", arch = "aarch64"))]
+@[nogc]
+def switch_fiber_arch(current: Ptr[Fiber], target: Ptr[Fiber]) -> Void
+  vodka_swap_fiber_ctx(&current.regs, &target.regs)
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "aarch64")))]
+@[nogc]
+def switch_fiber_arch(current: Ptr[Fiber], target: Ptr[Fiber]) -> Void
+  if !target.started
+    target.started = true
+    if target.start_routine != nil
+      entry = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Void](target.start_routine)
+      entry(target.data)
+    end
+  end
+  set_current_fiber_ptr(bitcast[Ptr[Fiber]?](current))
+end
+
+@[nogc]
+def switch_to_fiber(target_ptr: Ptr[Void]?) -> Void
+  if target_ptr == nil
+    return
+  end
+  target = bitcast[Ptr[Fiber]](target_ptr)
+  if !target.in_use or target.magic != fiber_magic
+    return
+  end
+  cf = current_fiber_ptr()
+  if cf == nil
+    return
+  end
+  current = bitcast[Ptr[Fiber]](cf)
+  if bitcast[Usize](current) == bitcast[Usize](target)
+    return
+  end
+  if !target.started
+    target.caller_fiber = bitcast[Ptr[Fiber]?](current)
+  end
+  set_current_fiber_ptr(bitcast[Ptr[Fiber]?](target))
+  switch_fiber_arch(current, target)
+end
+
+@[callconv("c")]
+@[nogc]
+def fiber_trampoline() -> Void
+  cur = bitcast[Ptr[Fiber]](current_fiber_ptr())
+  cur.started = true
+  if cur.start_routine != nil
+    entry = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Void](cur.start_routine)
+    entry(cur.data)
+  end
+  if cur.caller_fiber != nil
+    switch_to_fiber(bitcast[Ptr[Void]?](cur.caller_fiber))
+  end
+  while true
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def init_fiber_arch_context(f: Ptr[Fiber], stack_idx: Usize) -> Void
+  stack_ptr = bitcast[Usize](&g_fiber_stacks[stack_idx * fiber_stack_size])
+  stack_top = (stack_ptr + fiber_stack_size - 64) & (ntt.max_usize() ^ 15.to_usize)
+  i: Usize = 0
+  while i < 16
+    f.regs.r[i] = 0
+    i += 1
+  end
+  if Target.arch == "x86_64"
+    f.regs.r[0] = (stack_top - 16).to_u64
+    f.regs.r[1] = 0
+    f.regs.r[9] = bitcast[Usize](&fiber_trampoline).to_u64
+  elsif Target.arch == "aarch64"
+    f.regs.r[10] = 0
+    f.regs.r[11] = bitcast[Usize](&fiber_trampoline).to_u64
+    f.regs.r[12] = stack_top.to_u64
+  end
+end
+
+@[nogc]
+def convert_thread_to_fiber(param: Ptr[Void]?) -> Ptr[Void]?
+  ts = ntt.get_thread_state()
+  if ts.current_fiber != nil
+    existing = bitcast[Ptr[Fiber]](ts.current_fiber)
+    existing.data = param
+    return bitcast[Ptr[Void]?](existing)
+  end
+  abi.spin_lock(&g_fiber_lock)
+  i: Usize = 0
+  while i < max_fibers
+    if !g_fibers[i].in_use
+      f = &g_fibers[i]
+      f.magic = fiber_magic
+      f.in_use = true
+      f.is_thread_fiber = true
+      f.started = true
+      f.data = param
+      f.start_routine = nil
+      f.caller_fiber = nil
+      f.stack_index = max_fibers
+      k: Usize = 0
+      while k < max_fls_slots
+        f.fls_slots[k] = ts.fls_fallback[k]
+        k += 1
+      end
+      ts.current_fiber = bitcast[Ptr[Void]?](f)
+      abi.spin_unlock(&g_fiber_lock)
+      return bitcast[Ptr[Void]?](f)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_fiber_lock)
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  nil
+end
+
+@[nogc]
+def convert_fiber_to_thread() -> Bool
+  ts = ntt.get_thread_state()
+  if ts.current_fiber == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  cur = bitcast[Ptr[Fiber]](ts.current_fiber)
+  run_fls_destructors(&cur.fls_slots[0])
+  k: Usize = 0
+  while k < max_fls_slots
+    ts.fls_fallback[k] = cur.fls_slots[k]
+    k += 1
+  end
+  ts.current_fiber = nil
+  abi.spin_lock(&g_fiber_lock)
+  cur.in_use = false
+  cur.magic = 0
+  abi.spin_unlock(&g_fiber_lock)
+  true
+end
+
+@[nogc]
+def create_fiber(stack_size: Usize, start_routine: Ptr[Void]?, param: Ptr[Void]?) -> Ptr[Void]?
+  _ = stack_size
+  if start_routine == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return nil
+  end
+  abi.spin_lock(&g_fiber_lock)
+  i: Usize = 0
+  while i < max_fibers
+    if !g_fibers[i].in_use
+      f = &g_fibers[i]
+      f.magic = fiber_magic
+      f.in_use = true
+      f.is_thread_fiber = false
+      f.started = false
+      f.data = param
+      f.start_routine = start_routine
+      f.caller_fiber = nil
+      f.stack_index = i
+      k: Usize = 0
+      while k < max_fls_slots
+        f.fls_slots[k] = nil
+        k += 1
+      end
+      init_fiber_arch_context(f, i)
+      abi.spin_unlock(&g_fiber_lock)
+      return bitcast[Ptr[Void]?](f)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_fiber_lock)
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  nil
+end
+
+@[nogc]
+def delete_fiber(fiber_ptr: Ptr[Void]?) -> Void
+  if fiber_ptr == nil
+    return
+  end
+  f = bitcast[Ptr[Fiber]](fiber_ptr)
+  if !f.in_use or f.magic != fiber_magic
+    return
+  end
+  run_fls_destructors(&f.fls_slots[0])
+  ts = ntt.get_thread_state()
+  if ts.current_fiber != nil and bitcast[Usize](ts.current_fiber) == bitcast[Usize](f)
+    ts.current_fiber = nil
+  end
+  abi.spin_lock(&g_fiber_lock)
+  f.in_use = false
+  f.magic = 0
+  f.data = nil
+  f.start_routine = nil
+  abi.spin_unlock(&g_fiber_lock)
+end
+
+@[nogc]
+def get_current_fiber() -> Ptr[Void]?
+  ntt.get_thread_state().current_fiber
+end
+
+@[nogc]
+def get_fiber_data() -> Ptr[Void]?
+  cf = ntt.get_thread_state().current_fiber
+  if cf != nil
+    return bitcast[Ptr[Fiber]](cf).data
+  end
+  nil
+end
+
+@[nogc]
+def is_thread_a_fiber() -> Bool
+  ntt.get_thread_state().current_fiber != nil
+end
+
+# TLS Slots
+@[nogc]
+def tls_alloc() -> U32
+  word_idx: Usize = 0
+  while word_idx < 4
+    bp = &g_tls_bitmap[word_idx]
+    while true
+      cur = bp.atomic_load(abi.ord_acquire)
+      if cur == 0xFFFFFFFF.to_u32
+        break
+      end
+      free_bit = ctz_u32(0xFFFFFFFF.to_u32 ^ cur)
+      next_v = cur | (1.to_u32 << free_bit)
+      if bp.atomic_cas(cur, next_v, abi.ord_acquire, abi.ord_monotonic)
+        idx = word_idx * 32 + free_bit.to_usize
+        ntt.get_thread_state().tls_slots[idx] = nil
+        return idx.to_u32
+      end
+    end
+    word_idx += 1
+  end
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  tls_out_of_indexes
+end
+
+@[nogc]
+def is_tls_allocated(idx: U32) -> Bool
+  if idx.to_usize >= max_tls_slots
+    return false
+  end
+  w = idx.to_usize / 32
+  b = (idx.to_usize % 32).to_u32
+  ((&g_tls_bitmap[w]).atomic_load(abi.ord_acquire) & (1.to_u32 << b)) != 0
+end
+
+@[nogc]
+def tls_get_value(idx: U32) -> Ptr[Void]?
+  if !is_tls_allocated(idx)
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return nil
+  end
+  ntt.set_last_error(ntt.error_success)
+  ntt.get_thread_state().tls_slots[idx.to_usize]
+end
+
+@[nogc]
+def tls_set_value(idx: U32, val: Ptr[Void]?) -> Bool
+  if !is_tls_allocated(idx)
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  ntt.get_thread_state().tls_slots[idx.to_usize] = val
+  true
+end
+
+@[nogc]
+def tls_free(idx: U32) -> Bool
+  if !is_tls_allocated(idx)
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  ntt.get_thread_state().tls_slots[idx.to_usize] = nil
+  w = idx.to_usize / 32
+  b = (idx.to_usize % 32).to_u32
+  mask = 0xFFFFFFFF.to_u32 ^ (1.to_u32 << b)
+  _ = (&g_tls_bitmap[w]).atomic_and(mask, abi.ord_release)
+  true
+end
+
+# FLS Slots
+@[nogc]
+def current_fls_table() -> Ptr[Ptr[Void]?]
+  ts = ntt.get_thread_state()
+  if ts.current_fiber != nil
+    f = bitcast[Ptr[Fiber]](ts.current_fiber)
+    return &f.fls_slots[0]
+  end
+  &ts.fls_fallback[0]
+end
+
+@[nogc]
+def fls_alloc(callback: Ptr[Void]?) -> U32
+  word_idx: Usize = 0
+  while word_idx < 2
+    bp = &g_fls_bitmap[word_idx]
+    while true
+      cur = bp.atomic_load(abi.ord_acquire)
+      if cur == 0xFFFFFFFF.to_u32
+        break
+      end
+      free_bit = ctz_u32(0xFFFFFFFF.to_u32 ^ cur)
+      next_v = cur | (1.to_u32 << free_bit)
+      if bp.atomic_cas(cur, next_v, abi.ord_acquire, abi.ord_monotonic)
+        idx = word_idx * 32 + free_bit.to_usize
+        g_fls_callbacks[idx] = callback
+        current_fls_table()[idx] = nil
+        return idx.to_u32
+      end
+    end
+    word_idx += 1
+  end
+  ntt.set_last_error(ntt.error_not_enough_memory)
+  fls_out_of_indexes
+end
+
+@[nogc]
+def is_fls_allocated(idx: U32) -> Bool
+  if idx.to_usize >= max_fls_slots
+    return false
+  end
+  w = idx.to_usize / 32
+  b = (idx.to_usize % 32).to_u32
+  ((&g_fls_bitmap[w]).atomic_load(abi.ord_acquire) & (1.to_u32 << b)) != 0
+end
+
+@[nogc]
+def fls_get_value(idx: U32) -> Ptr[Void]?
+  if !is_fls_allocated(idx)
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return nil
+  end
+  ntt.set_last_error(ntt.error_success)
+  current_fls_table()[idx.to_usize]
+end
+
+@[nogc]
+def fls_set_value(idx: U32, val: Ptr[Void]?) -> Bool
+  if !is_fls_allocated(idx)
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  current_fls_table()[idx.to_usize] = val
+  true
+end
+
+@[nogc]
+def fls_free(idx: U32) -> Bool
+  if !is_fls_allocated(idx)
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  cb_p = g_fls_callbacks[idx.to_usize]
+  tbl = current_fls_table()
+  val = tbl[idx.to_usize]
+  if val != nil
+    tbl[idx.to_usize] = nil
+    if cb_p != nil
+      cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Void](cb_p)
+      cb(val)
+    end
+  end
+  g_fls_callbacks[idx.to_usize] = nil
+  w = idx.to_usize / 32
+  b = (idx.to_usize % 32).to_u32
+  mask = 0xFFFFFFFF.to_u32 ^ (1.to_u32 << b)
+  _ = (&g_fls_bitmap[w]).atomic_and(mask, abi.ord_release)
+  true
+end

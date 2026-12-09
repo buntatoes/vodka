@@ -11,10 +11,24 @@ const wl_display_id: U32 = 1
 
 const wl_af_unix: I32 = 1
 const wl_sock_stream: I32 = 1
+@[cfg(os = "freebsd")]
+const wl_sock_cloexec: I32 = 0x10000000
+@[cfg(os = "freebsd")]
+const wl_msg_nosignal: I32 = 0x20000
+@[cfg(os = "freebsd")]
+const wl_msg_dontwait: I32 = 0x80
+@[cfg(os = "freebsd")]
+const wl_sol_socket: I32 = 0xFFFF
+
+@[cfg(not(os = "freebsd"))]
 const wl_sock_cloexec: I32 = 0x80000
+@[cfg(not(os = "freebsd"))]
 const wl_msg_nosignal: I32 = 0x4000
+@[cfg(not(os = "freebsd"))]
 const wl_msg_dontwait: I32 = 0x40
+@[cfg(not(os = "freebsd"))]
 const wl_sol_socket: I32 = 1
+
 const wl_scm_rights: I32 = 1
 
 const wl_ok: I32 = 0
@@ -48,10 +62,19 @@ end
 
 static_assert(sizeof[WlHeader]() == 8, "Wayland wire WlHeader must be 8 bytes")
 
+@[cfg(not(os = "freebsd"))]
 @[repr(C)]
 struct SockAddrUn
   sun_family: U16
   sun_path: StaticArray[U8, 108]
+end
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct SockAddrUn
+  sun_len: U8
+  sun_family: U8
+  sun_path: StaticArray[U8, 104]
 end
 
 @[repr(C)]
@@ -60,6 +83,7 @@ struct IoVec
   iov_len: Usize
 end
 
+@[cfg(not(os = "freebsd"))]
 @[repr(C)]
 struct MsgHdr
   msg_name: Ptr[U8]?
@@ -71,6 +95,19 @@ struct MsgHdr
   msg_flags: I32
 end
 
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct MsgHdr
+  msg_name: Ptr[U8]?
+  msg_namelen: U32
+  msg_iov: Ptr[IoVec]?
+  msg_iovlen: I32
+  msg_control: Ptr[U8]?
+  msg_controllen: U32
+  msg_flags: I32
+end
+
+@[cfg(not(os = "freebsd"))]
 @[repr(C)]
 struct CMsgHdr
   cmsg_len: Usize
@@ -78,7 +115,18 @@ struct CMsgHdr
   cmsg_type: I32
 end
 
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct CMsgHdr
+  cmsg_len: U32
+  cmsg_level: I32
+  cmsg_type: I32
+end
+
+@[cfg(not(os = "freebsd"))]
 static_assert(sizeof[CMsgHdr]() == 16, "Linux x86_64 CMsgHdr must be 16 bytes")
+@[cfg(os = "freebsd")]
+static_assert(sizeof[CMsgHdr]() == 12, "FreeBSD CMsgHdr must be 12 bytes")
 
 struct WlBytesSpan
   ok: Bool
@@ -538,6 +586,7 @@ def wl_resolve_socket_path(out_buf: Ptr[U8], cap: Usize) -> I32
   total.to_i32
 end
 
+@[cfg(not(os = "freebsd"))]
 @[nogc]
 def wl_conn_connect_path(path: Ptr[U8], path_len: Usize, out_conn: Ptr[WlConnection]) -> I32
   if path_len >= 108
@@ -553,6 +602,31 @@ def wl_conn_connect_path(path: Ptr[U8], path_len: Usize, out_conn: Ptr[WlConnect
     wl_mem_copy(&addr.sun_path[0], path, path_len)
   end
   addr_len: U32 = (offsetof[SockAddrUn, sun_path]() + path_len + 1).to_u32
+  if wl_c_connect(fd, &addr, addr_len) != 0
+    _ = wl_c_close(fd)
+    return wl_err_connect_failed
+  end
+  out_conn.* = WlConnection.new(fd)
+  wl_ok
+end
+
+@[cfg(os = "freebsd")]
+@[nogc]
+def wl_conn_connect_path(path: Ptr[U8], path_len: Usize, out_conn: Ptr[WlConnection]) -> I32
+  if path_len >= 104
+    return wl_err_path_too_long
+  end
+  fd = wl_c_socket(wl_af_unix, wl_sock_stream | wl_sock_cloexec, 0)
+  if fd < 0
+    return wl_err_socket_failed
+  end
+  addr = SockAddrUn.zero()
+  addr_len: U32 = (offsetof[SockAddrUn, sun_path]() + path_len + 1).to_u32
+  addr.sun_len = addr_len.to_u8
+  addr.sun_family = wl_af_unix.to_u8
+  if path_len > 0
+    wl_mem_copy(&addr.sun_path[0], path, path_len)
+  end
   if wl_c_connect(fd, &addr, addr_len) != 0
     _ = wl_c_close(fd)
     return wl_err_connect_failed
@@ -579,6 +653,31 @@ def wl_conn_deinit(conn: Ptr[WlConnection]) -> Void
   end
 end
 
+@[cfg(os = "freebsd")]
+@[nogc]
+def wl_setup_cmsg_fds(ctrl_bytes: Ptr[U8], msg: Ptr[MsgHdr], fds: Ptr[I32], fds_bytes: Usize, hdr_aligned: Usize) -> Void
+  cmsg_total = hdr_aligned + fds_bytes
+  cmsg = bitcast[Ptr[CMsgHdr]](ctrl_bytes)
+  cmsg.* = CMsgHdr { cmsg_len: cmsg_total.to_u32, cmsg_level: wl_sol_socket, cmsg_type: wl_scm_rights }
+  wl_mem_copy(&ctrl_bytes[hdr_aligned], bitcast[Ptr[U8]](fds), fds_bytes)
+  msg.msg_control = ctrl_bytes
+  align_sz = sizeof[Usize]()
+  ctrl_space = (cmsg_total + align_sz - 1) & (0.to_usize - align_sz)
+  msg.msg_controllen = ctrl_space.to_u32
+end
+
+@[cfg(not(os = "freebsd"))]
+@[nogc]
+def wl_setup_cmsg_fds(ctrl_bytes: Ptr[U8], msg: Ptr[MsgHdr], fds: Ptr[I32], fds_bytes: Usize, hdr_aligned: Usize) -> Void
+  cmsg_total = hdr_aligned + fds_bytes
+  cmsg = bitcast[Ptr[CMsgHdr]](ctrl_bytes)
+  cmsg.* = CMsgHdr { cmsg_len: cmsg_total, cmsg_level: wl_sol_socket, cmsg_type: wl_scm_rights }
+  wl_mem_copy(&ctrl_bytes[hdr_aligned], bitcast[Ptr[U8]](fds), fds_bytes)
+  msg.msg_control = ctrl_bytes
+  align_sz = sizeof[Usize]()
+  msg.msg_controllen = (cmsg_total + align_sz - 1) & (0.to_usize - align_sz)
+end
+
 @[nogc]
 def wl_conn_send(conn: Ptr[WlConnection], data: Ptr[U8]?, data_len: Usize, fds: Ptr[I32]?, fds_len: Usize) -> Bool
   iov = IoVec.new(data, data_len)
@@ -594,16 +693,12 @@ def wl_conn_send(conn: Ptr[WlConnection], data: Ptr[U8]?, data_len: Usize, fds: 
       return false
     end
     fds_bytes = fds_len * sizeof[I32]()
-    hdr_size = sizeof[CMsgHdr]()
-    if hdr_size + fds_bytes > 256
+    align_sz = sizeof[Usize]()
+    hdr_aligned = (sizeof[CMsgHdr]() + align_sz - 1) & (0.to_usize - align_sz)
+    if hdr_aligned + fds_bytes > 256
       return false
     end
-    cmsg = bitcast[Ptr[CMsgHdr]](ctrl_bytes)
-    cmsg.* = CMsgHdr.new(hdr_size + fds_bytes, wl_sol_socket, wl_scm_rights)
-    wl_mem_copy(&ctrl_bytes[hdr_size], bitcast[Ptr[U8]](fds), fds_bytes)
-    msg.msg_control = ctrl_bytes
-    align_sz = sizeof[Usize]()
-    msg.msg_controllen = (hdr_size + fds_bytes + align_sz - 1) & (0.to_usize - align_sz)
+    wl_setup_cmsg_fds(ctrl_bytes, &msg, bitcast[Ptr[I32]](fds), fds_bytes, hdr_aligned)
   end
 
   n = wl_c_sendmsg(conn.fd, &msg, wl_msg_nosignal)

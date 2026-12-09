@@ -12,7 +12,7 @@ const path_mod = @import("path.zig");
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 
 const O_RDONLY: c_int = 0;
-const O_CLOEXEC: c_int = 0o2000000;
+const O_CLOEXEC: c_int = if (builtin.os.tag == .freebsd) 0x100000 else 0o2000000;
 
 extern "c" fn getrandom(buf: [*]u8, buflen: usize, flags: c_uint) isize;
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;

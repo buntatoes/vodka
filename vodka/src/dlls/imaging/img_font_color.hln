@@ -1,0 +1,1077 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared TrueType/OpenType (sfnt) font parser, fallback Latin metrics & UTF-16
+# text layout engine, software 2D canvas rasterizer, and ICC v2/v4 color engine.
+
+import "common/hl_math" as hlmath
+import "core/sec_types" as sec
+import "imaging/img_math" as im
+import "imaging/img_codecs" as ic
+
+# ============================================================================
+# TrueType / OpenType (sfnt) Parser & Deterministic Glyph Metrics
+# ============================================================================
+
+const sfnt_ok: I32 = 0
+const sfnt_too_small: I32 = -1
+const sfnt_invalid: I32 = -2
+const sfnt_table_not_found: I32 = -3
+const sfnt_corrupt_table: I32 = -4
+
+const tag_head: U32 = 0x68656164
+const tag_hhea: U32 = 0x68686561
+const tag_maxp: U32 = 0x6D617870
+const tag_hmtx: U32 = 0x686D7478
+const tag_cmap: U32 = 0x636D6170
+const tag_name: U32 = 0x6E616D65
+
+struct SfntHead
+  units_per_em: U16
+  x_min: I16
+  y_min: I16
+  x_max: I16
+  y_max: I16
+  mac_style: U16
+end
+
+struct SfntHhea
+  ascent: I16
+  descent: I16
+  line_gap: I16
+  advance_width_max: U16
+  number_of_hmetrics: U16
+end
+
+struct SfntGlyphMetric
+  advance_width: U16
+  lsb: I16
+end
+
+struct SfntFontInfo
+  sfnt_version: U32
+  num_tables: U16
+  head: SfntHead
+  hhea: SfntHhea
+  num_glyphs: U16
+end
+
+@[nogc]
+def sfnt_find_table(data_opt: Ptr[U8]?, len: Usize, tag: U32, out_ptr: Ptr[Ptr[U8]?], out_len: Ptr[Usize]) -> Bool
+  out_ptr.* = nil
+  out_len.* = 0
+  if data_opt == nil or len < 12
+    return false
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  ver = im.read_be_u32(data, 0)
+  if ver != 0x00010000 and ver != 0x4F54544F and ver != 0x74727565
+    return false
+  end
+  num_tables = im.read_be_u16(data, 4).to_usize
+  if len < 12 + num_tables * 16
+    return false
+  end
+  i: Usize = 0
+  while i < num_tables
+    off = 12 + i * 16
+    if im.read_be_u32(data, off) == tag
+      t_off = im.read_be_u32(data, off + 8).to_usize
+      t_len = im.read_be_u32(data, off + 12).to_usize
+      if t_off + t_len > len
+        return false
+      end
+      out_ptr.* = bitcast[Ptr[U8]?](sec.ptr_add(data, t_off))
+      out_len.* = t_len
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def sfnt_parse_font_info(data_opt: Ptr[U8]?, len: Usize, out: Ptr[SfntFontInfo]) -> I32
+  if data_opt == nil or len < 12
+    return sfnt_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  ver = im.read_be_u32(data, 0)
+  if ver != 0x00010000 and ver != 0x4F54544F and ver != 0x74727565
+    return sfnt_invalid
+  end
+  num_tables = im.read_be_u16(data, 4)
+  if len < 12 + num_tables.to_usize * 16
+    return sfnt_too_small
+  end
+
+  head_opt: Ptr[U8]? = nil
+  head_len: Usize = 0
+  if !sfnt_find_table(data, len, tag_head, &head_opt, &head_len)
+    return sfnt_table_not_found
+  end
+  if head_len < 54 or head_opt == nil
+    return sfnt_corrupt_table
+  end
+  head_tbl = bitcast[Ptr[U8]](head_opt)
+  head = SfntHead.new(
+    im.read_be_u16(head_tbl, 18),
+    im.read_be_i16(head_tbl, 36),
+    im.read_be_i16(head_tbl, 38),
+    im.read_be_i16(head_tbl, 40),
+    im.read_be_i16(head_tbl, 42),
+    im.read_be_u16(head_tbl, 44)
+  )
+
+  hhea_opt: Ptr[U8]? = nil
+  hhea_len: Usize = 0
+  if !sfnt_find_table(data, len, tag_hhea, &hhea_opt, &hhea_len)
+    return sfnt_table_not_found
+  end
+  if hhea_len < 36 or hhea_opt == nil
+    return sfnt_corrupt_table
+  end
+  hhea_tbl = bitcast[Ptr[U8]](hhea_opt)
+  hhea = SfntHhea.new(
+    im.read_be_i16(hhea_tbl, 4),
+    im.read_be_i16(hhea_tbl, 6),
+    im.read_be_i16(hhea_tbl, 8),
+    im.read_be_u16(hhea_tbl, 10),
+    im.read_be_u16(hhea_tbl, 34)
+  )
+
+  maxp_opt: Ptr[U8]? = nil
+  maxp_len: Usize = 0
+  if !sfnt_find_table(data, len, tag_maxp, &maxp_opt, &maxp_len)
+    return sfnt_table_not_found
+  end
+  if maxp_len < 6 or maxp_opt == nil
+    return sfnt_corrupt_table
+  end
+  maxp_tbl = bitcast[Ptr[U8]](maxp_opt)
+  num_glyphs = im.read_be_u16(maxp_tbl, 4)
+
+  out.* = SfntFontInfo.new(ver, num_tables, head, hhea, num_glyphs)
+  sfnt_ok
+end
+
+@[nogc]
+def sfnt_get_glyph_metric(data_opt: Ptr[U8]?, len: Usize, info: SfntFontInfo, glyph_id: U16) -> SfntGlyphMetric
+  def_adv = (info.head.units_per_em / 2).to_u16
+  hmtx_opt: Ptr[U8]? = nil
+  hmtx_len: Usize = 0
+  if !sfnt_find_table(data_opt, len, tag_hmtx, &hmtx_opt, &hmtx_len) or hmtx_opt == nil
+    return SfntGlyphMetric.new(def_adv, 0)
+  end
+  hmtx = bitcast[Ptr[U8]](hmtx_opt)
+  nhm = info.hhea.number_of_hmetrics.to_usize
+  if nhm == 0
+    return SfntGlyphMetric.new(def_adv, 0)
+  end
+  if glyph_id.to_usize < nhm
+    off = glyph_id.to_usize * 4
+    if off + 4 <= hmtx_len
+      return SfntGlyphMetric.new(im.read_be_u16(hmtx, off), im.read_be_i16(hmtx, off + 2))
+    end
+  else
+    last_off = (nhm - 1) * 4
+    adv = def_adv
+    if last_off + 2 <= hmtx_len
+      adv = im.read_be_u16(hmtx, last_off)
+    end
+    lsb_off = nhm * 4 + (glyph_id.to_usize - nhm) * 2
+    lsb: I16 = 0
+    if lsb_off + 2 <= hmtx_len
+      lsb = im.read_be_i16(hmtx, lsb_off)
+    end
+    return SfntGlyphMetric.new(adv, lsb)
+  end
+  SfntGlyphMetric.new(def_adv, 0)
+end
+
+@[nogc]
+def sfnt_cmap_format4_lookup(data_opt: Ptr[U8]?, len: Usize, codepoint: U32) -> U16
+  if codepoint > 0xFFFF
+    return 0
+  end
+  cp = codepoint.to_u16
+  cmap_opt: Ptr[U8]? = nil
+  cmap_len: Usize = 0
+  if !sfnt_find_table(data_opt, len, tag_cmap, &cmap_opt, &cmap_len) or cmap_opt == nil
+    return 0
+  end
+  if cmap_len < 4
+    return 0
+  end
+  cmap = bitcast[Ptr[U8]](cmap_opt)
+  num_subtables = im.read_be_u16(cmap, 2).to_usize
+  if cmap_len < 4 + num_subtables * 8
+    return 0
+  end
+
+  found = false
+  base: Usize = 0
+  i: Usize = 0
+  while i < num_subtables
+    rec = 4 + i * 8
+    plat = im.read_be_u16(cmap, rec)
+    enc = im.read_be_u16(cmap, rec + 2)
+    off = im.read_be_u32(cmap, rec + 4).to_usize
+    if (plat == 3 and (enc == 1 or enc == 0)) or plat == 0
+      if off + 14 <= cmap_len and im.read_be_u16(cmap, off) == 4
+        base = off
+        found = true
+        break
+      end
+    end
+    i += 1
+  end
+  if !found
+    return 0
+  end
+  seg_count_x2 = im.read_be_u16(cmap, base + 6).to_usize
+  seg_count = seg_count_x2 / 2
+  end_code_off = base + 14
+  start_code_off = end_code_off + seg_count_x2 + 2
+  id_delta_off = start_code_off + seg_count_x2
+  id_range_off = id_delta_off + seg_count_x2
+  if id_range_off + seg_count_x2 > cmap_len
+    return 0
+  end
+
+  seg: Usize = 0
+  while seg < seg_count
+    end_c = im.read_be_u16(cmap, end_code_off + seg * 2)
+    start_c = im.read_be_u16(cmap, start_code_off + seg * 2)
+    if cp >= start_c and cp <= end_c
+      delta = im.read_be_i16(cmap, id_delta_off + seg * 2).to_i32
+      range_off_pos = id_range_off + seg * 2
+      range_off = im.read_be_u16(cmap, range_off_pos)
+      if range_off == 0
+        return ((bitcast[I16](cp).to_i32 + delta) & 0xFFFF).to_u16
+      else
+        glyph_pos = range_off_pos + range_off.to_usize + (cp.to_usize - start_c.to_usize) * 2
+        if glyph_pos + 2 > cmap_len
+          return 0
+        end
+        raw_gid = im.read_be_u16(cmap, glyph_pos)
+        if raw_gid == 0
+          return 0
+        end
+        return ((bitcast[I16](raw_gid).to_i32 + delta) & 0xFFFF).to_u16
+      end
+    end
+    seg += 1
+  end
+  0
+end
+
+@[nogc]
+def sfnt_get_name_utf8(data_opt: Ptr[U8]?, len: Usize, name_id: U16, out_opt: Ptr[U8]?, out_cap: Usize) -> Usize
+  if out_opt == nil or out_cap == 0
+    return 0
+  end
+  out = bitcast[Ptr[U8]](out_opt)
+  tbl_opt: Ptr[U8]? = nil
+  tbl_len: Usize = 0
+  if !sfnt_find_table(data_opt, len, tag_name, &tbl_opt, &tbl_len) or tbl_opt == nil
+    return 0
+  end
+  if tbl_len < 6
+    return 0
+  end
+  tbl = bitcast[Ptr[U8]](tbl_opt)
+  count = im.read_be_u16(tbl, 2).to_usize
+  str_storage = im.read_be_u16(tbl, 4).to_usize
+  if tbl_len < 6 + count * 12 or str_storage > tbl_len
+    return 0
+  end
+
+  i: Usize = 0
+  while i < count
+    rec = 6 + i * 12
+    plat = im.read_be_u16(tbl, rec)
+    nid = im.read_be_u16(tbl, rec + 6)
+    slen = im.read_be_u16(tbl, rec + 8).to_usize
+    soff = str_storage + im.read_be_u16(tbl, rec + 10).to_usize
+    if nid == name_id and soff + slen <= tbl_len
+      if plat == 3 or plat == 0
+        chars = im.min_usize(slen / 2, out_cap)
+        c: Usize = 0
+        while c < chars
+          code = im.read_be_u16(tbl, soff + c * 2)
+          if code < 0x80
+            out[c] = code.to_u8
+          else
+            out[c] = 63
+          end
+          c += 1
+        end
+        return chars
+      elsif plat == 1
+        chars = im.min_usize(slen, out_cap)
+        sec.mem_copy(out, sec.ptr_add(tbl, soff), chars)
+        return chars
+      end
+    end
+    i += 1
+  end
+  0
+end
+
+# ============================================================================
+# Deterministic Fallback Latin Font Metrics (2048 UPEM) & UTF-16 Text Layout
+# ============================================================================
+
+const fallback_upem: U16 = 2048
+const fallback_ascent: U16 = 1854
+const fallback_descent: U16 = 434
+const fallback_line_gap: I16 = 67
+const fallback_cap_height: U16 = 1466
+const fallback_x_height: U16 = 1062
+const fallback_mono_advance: U16 = 1126
+
+const fallback_prop_advances: StaticArray[U16, 95] = [
+  569, 569, 727, 1139, 1139, 1821, 1366, 391, 682, 682, 797, 1196, 569, 682, 569, 569,
+  1139, 1139, 1139, 1139, 1139, 1139, 1139, 1139, 1139, 1139, 569, 569, 1196, 1196, 1196, 1139,
+  2079, 1366, 1366, 1479, 1479, 1366, 1251, 1593, 1479, 569, 1024, 1366, 1139, 1706, 1479, 1593,
+  1366, 1593, 1479, 1366, 1251, 1479, 1366, 1933, 1366, 1366, 1251, 569, 569, 569, 961, 1139,
+  682, 1139, 1139, 1024, 1139, 1139, 569, 1139, 1139, 455, 455, 1024, 455, 1706, 1139, 1139,
+  1139, 1139, 682, 1024, 569, 1139, 1024, 1479, 1024, 1024, 1024, 684, 532, 684, 1196
+]
+
+@[nogc]
+def fallback_glyph_advance_design(codepoint: U32, is_monospace: Bool) -> U16
+  if is_monospace
+    return fallback_mono_advance
+  end
+  if codepoint == 9
+    return 569 * 4
+  end
+  if codepoint >= 0x20 and codepoint <= 0x7E
+    return fallback_prop_advances[(codepoint - 0x20).to_usize]
+  end
+  1139
+end
+
+@[nogc]
+def glyph_advance_px(codepoint: U32, font_size: F32, is_monospace: Bool) -> F32
+  adv_du = fallback_glyph_advance_design(codepoint, is_monospace)
+  font_size * (adv_du.to_f32 / fallback_upem.to_f32)
+end
+
+struct LineMetricInfo
+  start_index: U32
+  length: U32
+  trailing_ws_length: U32
+  newline_length: U32
+  width: F32
+  width_including_ws: F32
+  height: F32
+  baseline: F32
+end
+
+struct TextLayoutResult
+  left: F32
+  top: F32
+  width: F32
+  width_including_trailing_ws: F32
+  height: F32
+  line_count: U32
+  lines: StaticArray[LineMetricInfo, 64]
+end
+
+@[nogc]
+def layout_text_utf16(
+  text_opt: Ptr[U16]?,
+  text_len: Usize,
+  font_size: F32,
+  max_width: F32,
+  is_monospace: Bool,
+  word_wrap: Bool,
+  out: Ptr[TextLayoutResult]
+) -> Void
+  out.* = TextLayoutResult.zero()
+  eff_size = 12.0.to_f32
+  if font_size > 0.0.to_f32
+    eff_size = font_size
+  end
+  total_h_du = (fallback_ascent + fallback_descent + fallback_line_gap.to_u16).to_f32
+  line_height = eff_size * (total_h_du / fallback_upem.to_f32)
+  baseline = eff_size * (fallback_ascent.to_f32 / fallback_upem.to_f32)
+  wrap_limit = 1000000000.0.to_f32
+  if word_wrap and max_width > 0.0.to_f32 and hlmath.f64_is_finite(max_width.to_f64)
+    wrap_limit = max_width
+  end
+
+  if text_opt == nil or text_len == 0
+    out.line_count = 1
+    out.height = line_height
+    out.lines[0].height = line_height
+    out.lines[0].baseline = baseline
+    return
+  end
+  text = bitcast[Ptr[U16]](text_opt)
+
+  idx: Usize = 0
+  while idx < text_len and out.line_count < 64
+    line_start = idx
+    cur_w: F32 = 0.0.to_f32
+    has_break = false
+    last_break_idx: Usize = 0
+    last_break_w: F32 = 0.0.to_f32
+    nl_len: U32 = 0
+
+    while idx < text_len
+      ch = text[idx]
+      if ch == 13
+        nl_len = 1
+        if idx + 1 < text_len and text[idx + 1] == 10
+          nl_len = 2
+        end
+        idx += nl_len.to_usize
+        break
+      end
+      if ch == 10
+        nl_len = 1
+        idx += 1
+        break
+      end
+      cw = glyph_advance_px(ch.to_u32, eff_size, is_monospace)
+      if cur_w + cw > wrap_limit and idx > line_start
+        if has_break
+          idx = last_break_idx
+          cur_w = last_break_w
+        end
+        break
+      end
+      cur_w += cw
+      idx += 1
+      if ch == 32 or ch == 9
+        has_break = true
+        last_break_idx = idx
+        last_break_w = cur_w
+      end
+    end
+
+    total_len = idx - line_start
+    content_end = idx - nl_len.to_usize
+    trail_ws: Usize = 0
+    w_no_ws = cur_w
+    scan = content_end
+    while scan > line_start
+      prev_ch = text[scan - 1]
+      if prev_ch == 32 or prev_ch == 9
+        trail_ws += 1
+        w_no_ws -= glyph_advance_px(prev_ch.to_u32, eff_size, is_monospace)
+        scan -= 1
+      else
+        break
+      end
+    end
+    if w_no_ws < 0.0.to_f32
+      w_no_ws = 0.0.to_f32
+    end
+
+    li = out.line_count.to_usize
+    out.lines[li] = LineMetricInfo.new(
+      line_start.to_u32,
+      total_len.to_u32,
+      trail_ws.to_u32,
+      nl_len,
+      w_no_ws,
+      cur_w,
+      line_height,
+      baseline
+    )
+    out.line_count += 1
+    if w_no_ws > out.width
+      out.width = w_no_ws
+    end
+    if cur_w > out.width_including_trailing_ws
+      out.width_including_trailing_ws = cur_w
+    end
+  end
+
+  out.height = out.line_count.to_f32 * line_height
+end
+
+# ============================================================================
+# Software 2D Canvas Rasterizer (RGBA8 Backing)
+# ============================================================================
+
+struct Canvas
+  width: U32
+  height: U32
+  stride: U32
+  pixels: Ptr[U8]?
+  pixels_len: Usize
+end
+
+@[nogc]
+def canvas_clear(c: Ptr[Canvas], color: im.Rgba8) -> Void
+  if c.pixels == nil
+    return
+  end
+  px = bitcast[Ptr[U8]](c.pixels)
+  y: U32 = 0
+  while y < c.height
+    row = y.to_usize * c.stride.to_usize
+    x: U32 = 0
+    while x < c.width
+      off = row + x.to_usize * 4
+      if off + 4 <= c.pixels_len
+        px[off + 0] = color.r
+        px[off + 1] = color.g
+        px[off + 2] = color.b
+        px[off + 3] = color.a
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_set_pixel(c: Ptr[Canvas], x: I32, y: I32, color: im.Rgba8) -> Void
+  if x < 0 or y < 0 or c.pixels == nil
+    return
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= c.width or uy >= c.height
+    return
+  end
+  off = uy.to_usize * c.stride.to_usize + ux.to_usize * 4
+  if off + 4 > c.pixels_len
+    return
+  end
+  px = bitcast[Ptr[U8]](c.pixels)
+  px[off + 0] = color.r
+  px[off + 1] = color.g
+  px[off + 2] = color.b
+  px[off + 3] = color.a
+end
+
+@[nogc]
+def canvas_get_pixel(c: Ptr[Canvas], x: I32, y: I32, out: Ptr[im.Rgba8]) -> Bool
+  if x < 0 or y < 0 or c.pixels == nil
+    return false
+  end
+  ux = x.to_u32
+  uy = y.to_u32
+  if ux >= c.width or uy >= c.height
+    return false
+  end
+  off = uy.to_usize * c.stride.to_usize + ux.to_usize * 4
+  if off + 4 > c.pixels_len
+    return false
+  end
+  px = bitcast[Ptr[U8]](c.pixels)
+  out.* = im.Rgba8.new(px[off + 0], px[off + 1], px[off + 2], px[off + 3])
+  true
+end
+
+@[nogc]
+def canvas_blend_pixel(c: Ptr[Canvas], x: I32, y: I32, src: im.Rgba8) -> Void
+  if src.a == 0
+    return
+  end
+  if src.a == 255
+    canvas_set_pixel(c, x, y, src)
+    return
+  end
+  dst = im.Rgba8.zero()
+  if !canvas_get_pixel(c, x, y, &dst)
+    return
+  end
+  sa = src.a.to_u32
+  inv_a = 255 - sa
+  out = im.Rgba8.new(
+    ((src.r.to_u32 * sa + dst.r.to_u32 * inv_a + 127) / 255).to_u8,
+    ((src.g.to_u32 * sa + dst.g.to_u32 * inv_a + 127) / 255).to_u8,
+    ((src.b.to_u32 * sa + dst.b.to_u32 * inv_a + 127) / 255).to_u8,
+    im.min_u32(255, sa + (dst.a.to_u32 * inv_a + 127) / 255).to_u8
+  )
+  canvas_set_pixel(c, x, y, out)
+end
+
+@[nogc]
+def canvas_fill_rect(c: Ptr[Canvas], x: I32, y: I32, w: I32, h: I32, color: im.Rgba8) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  x0 = im.max_i32(0, x)
+  y0 = im.max_i32(0, y)
+  x1 = im.min_i32(c.width.to_i32, x + w)
+  y1 = im.min_i32(c.height.to_i32, y + h)
+  py = y0
+  while py < y1
+    px = x0
+    while px < x1
+      canvas_blend_pixel(c, px, py, color)
+      px += 1
+    end
+    py += 1
+  end
+end
+
+@[nogc]
+def canvas_draw_line(c: Ptr[Canvas], x0_in: I32, y0_in: I32, x1: I32, y1: I32, color: im.Rgba8) -> Void
+  x0 = x0_in
+  y0 = y0_in
+  dx = im.abs_i32(x1 - x0)
+  dy = 0 - im.abs_i32(y1 - y0)
+  sx: I32 = -1
+  if x0 < x1
+    sx = 1
+  end
+  sy: I32 = -1
+  if y0 < y1
+    sy = 1
+  end
+  err = dx + dy
+  while true
+    canvas_blend_pixel(c, x0, y0, color)
+    if x0 == x1 and y0 == y1
+      break
+    end
+    e2 = 2 * err
+    if e2 >= dy
+      err += dy
+      x0 += sx
+    end
+    if e2 <= dx
+      err += dx
+      y0 += sy
+    end
+  end
+end
+
+@[nogc]
+def canvas_draw_rect(c: Ptr[Canvas], x: I32, y: I32, w: I32, h: I32, color: im.Rgba8) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  canvas_draw_line(c, x, y, x + w - 1, y, color)
+  canvas_draw_line(c, x, y + h - 1, x + w - 1, y + h - 1, color)
+  canvas_draw_line(c, x, y, x, y + h - 1, color)
+  canvas_draw_line(c, x + w - 1, y, x + w - 1, y + h - 1, color)
+end
+
+@[nogc]
+def canvas_fill_ellipse(c: Ptr[Canvas], x: F32, y: F32, w: F32, h: F32, color: im.Rgba8) -> Void
+  if w <= 0.0.to_f32 or h <= 0.0.to_f32
+    return
+  end
+  rx = w * 0.5.to_f32
+  ry = h * 0.5.to_f32
+  cx = x + rx
+  cy = y + ry
+  inv_rx2 = 1.0.to_f32 / (rx * rx)
+  inv_ry2 = 1.0.to_f32 / (ry * ry)
+
+  x0 = im.max_i32(0, x.floor().to_i32)
+  y0 = im.max_i32(0, y.floor().to_i32)
+  x1 = im.min_i32(c.width.to_i32, (x + w).ceil().to_i32)
+  y1 = im.min_i32(c.height.to_i32, (y + h).ceil().to_i32)
+
+  py = y0
+  while py < y1
+    dy = (py.to_f32 + 0.5.to_f32) - cy
+    dy2 = dy * dy * inv_ry2
+    px = x0
+    while px < x1
+      dx = (px.to_f32 + 0.5.to_f32) - cx
+      if dx * dx * inv_rx2 + dy2 <= 1.0.to_f32
+        canvas_blend_pixel(c, px, py, color)
+      end
+      px += 1
+    end
+    py += 1
+  end
+end
+
+@[nogc]
+def canvas_draw_ellipse(c: Ptr[Canvas], x: F32, y: F32, w: F32, h: F32, color: im.Rgba8) -> Void
+  if w <= 0.0.to_f32 or h <= 0.0.to_f32
+    return
+  end
+  rx = w * 0.5.to_f32
+  ry = h * 0.5.to_f32
+  cx = x + rx
+  cy = y + ry
+  steps_f = ((rx + ry) * 4.0.to_f32).ceil().to_i32
+  steps: Usize = 24
+  if steps_f > 24
+    steps = steps_f.to_usize
+  end
+  max_steps = im.min_usize(steps, 1024)
+  i: Usize = 0
+  while i < max_steps
+    theta = (i.to_f64 / max_steps.to_f64) * hlmath.two_pi_f64
+    tf = theta.to_f32
+    px = (cx + rx * hlmath.f32_cos(tf)).round().to_i32
+    py = (cy + ry * hlmath.f32_sin(tf)).round().to_i32
+    canvas_blend_pixel(c, px, py, color)
+    i += 1
+  end
+end
+
+@[nogc]
+def canvas_blit_from(dst: Ptr[Canvas], src: Ptr[Canvas], dx: I32, dy: I32, dw: I32, dh: I32) -> Void
+  if dw <= 0 or dh <= 0 or src.width == 0 or src.height == 0
+    return
+  end
+  px = im.Rgba8.zero()
+  y: I32 = 0
+  while y < dh
+    sy = ((y.to_usize * src.height.to_usize) / dh.to_usize).to_i32
+    x: I32 = 0
+    while x < dw
+      sx = ((x.to_usize * src.width.to_usize) / dw.to_usize).to_i32
+      if canvas_get_pixel(src, sx, sy, &px)
+        canvas_blend_pixel(dst, dx + x, dy + y, px)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# ============================================================================
+# ICC v2/v4 Color Management Engine (sRGB <-> Linear <-> CIE XYZ D65 <-> Lab)
+# ============================================================================
+
+const icc_magic_acsp: U32 = 0x61637370
+const icc_vdka: U32 = 0x56444B41
+const icc_mntr: U32 = 0x6D6E7472
+const icc_rgb: U32 = 0x52474220
+const icc_xyz: U32 = 0x58595A20
+const icc_msft: U32 = 0x4D534654
+const icc_desc: U32 = 0x64657363
+const icc_wtpt: U32 = 0x77747074
+const icc_rxyz: U32 = 0x7258595A
+const icc_gxyz: U32 = 0x6758595A
+const icc_bxyz: U32 = 0x6258595A
+
+struct Vec3F
+  x: F32
+  y: F32
+  z: F32
+end
+
+struct CmykF
+  c: F32
+  m: F32
+  y: F32
+  k: F32
+end
+
+struct IccHeader
+  profile_size: U32
+  preferred_cmm: U32
+  version: U32
+  device_class: U32
+  color_space: U32
+  pcs: U32
+  signature: U32
+  platform: U32
+  flags: U32
+  manufacturer: U32
+  model: U32
+  rendering_intent: U32
+  illuminant_x: I32
+  illuminant_y: I32
+  illuminant_z: I32
+  creator: U32
+end
+
+struct IccTagEntry
+  sig: U32
+  offset: U32
+  size: U32
+end
+
+@[nogc]
+def srgb_to_linear(c_in: F32) -> F32
+  c = im.clamp_f32(c_in, 0.0.to_f32, 1.0.to_f32)
+  if c <= 0.04045.to_f32
+    return c / 12.92.to_f32
+  end
+  hlmath.f64_pow(((c.to_f64 + 0.055) / 1.055), 2.4).to_f32
+end
+
+@[nogc]
+def linear_to_srgb(c_in: F32) -> F32
+  c = im.clamp_f32(c_in, 0.0.to_f32, 1.0.to_f32)
+  if c <= 0.0031308.to_f32
+    return c * 12.92.to_f32
+  end
+  (1.055 * hlmath.f64_pow(c.to_f64, 1.0 / 2.4) - 0.055).to_f32
+end
+
+@[nogc]
+def srgb_to_xyz_d65(r: F32, g: F32, b: F32) -> Vec3F
+  lr = srgb_to_linear(r)
+  lg = srgb_to_linear(g)
+  lb = srgb_to_linear(b)
+  Vec3F.new(
+    0.4124564.to_f32 * lr + 0.3575761.to_f32 * lg + 0.1804375.to_f32 * lb,
+    0.2126729.to_f32 * lr + 0.7151522.to_f32 * lg + 0.0721750.to_f32 * lb,
+    0.0193339.to_f32 * lr + 0.1191920.to_f32 * lg + 0.9503041.to_f32 * lb
+  )
+end
+
+@[nogc]
+def xyz_d65_to_srgb(x: F32, y: F32, z: F32) -> Vec3F
+  lr = 3.2404542.to_f32 * x - 1.5371385.to_f32 * y - 0.4985314.to_f32 * z
+  lg = (0.0.to_f32 - 0.9692660.to_f32) * x + 1.8760108.to_f32 * y + 0.0415560.to_f32 * z
+  lb = 0.0556434.to_f32 * x - 0.2040259.to_f32 * y + 1.0572252.to_f32 * z
+  Vec3F.new(linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb))
+end
+
+@[nogc]
+def lab_f(t: F32) -> F32
+  delta: F64 = 6.0 / 29.0
+  delta3: F64 = delta * delta * delta
+  if t.to_f64 > delta3
+    return hlmath.f64_pow(t.to_f64, 1.0 / 3.0).to_f32
+  end
+  (t.to_f64 / (3.0 * delta * delta) + (4.0 / 29.0)).to_f32
+end
+
+@[nogc]
+def lab_f_inv(t: F32) -> F32
+  delta: F64 = 6.0 / 29.0
+  td = t.to_f64
+  if td > delta
+    return (td * td * td).to_f32
+  end
+  (3.0 * delta * delta * (td - 4.0 / 29.0)).to_f32
+end
+
+@[nogc]
+def xyz_d65_to_lab(x: F32, y: F32, z: F32) -> Vec3F
+  fx = lab_f(x / 0.95047.to_f32)
+  fy = lab_f(y)
+  fz = lab_f(z / 1.08883.to_f32)
+  Vec3F.new(
+    116.0.to_f32 * fy - 16.0.to_f32,
+    500.0.to_f32 * (fx - fy),
+    200.0.to_f32 * (fy - fz)
+  )
+end
+
+@[nogc]
+def lab_to_xyz_d65(l_star: F32, a_star: F32, b_star: F32) -> Vec3F
+  fy = (l_star + 16.0.to_f32) / 116.0.to_f32
+  fx = fy + (a_star / 500.0.to_f32)
+  fz = fy - (b_star / 200.0.to_f32)
+  Vec3F.new(
+    0.95047.to_f32 * lab_f_inv(fx),
+    lab_f_inv(fy),
+    1.08883.to_f32 * lab_f_inv(fz)
+  )
+end
+
+@[nogc]
+def srgb_to_lab(r: F32, g: F32, b: F32) -> Vec3F
+  xyz = srgb_to_xyz_d65(r, g, b)
+  xyz_d65_to_lab(xyz.x, xyz.y, xyz.z)
+end
+
+@[nogc]
+def lab_to_srgb(l_star: F32, a_star: F32, b_star: F32) -> Vec3F
+  xyz = lab_to_xyz_d65(l_star, a_star, b_star)
+  xyz_d65_to_srgb(xyz.x, xyz.y, xyz.z)
+end
+
+@[nogc]
+def rgb_to_cmyk(r_in: F32, g_in: F32, b_in: F32) -> CmykF
+  r = im.clamp_f32(r_in, 0.0.to_f32, 1.0.to_f32)
+  g = im.clamp_f32(g_in, 0.0.to_f32, 1.0.to_f32)
+  b = im.clamp_f32(b_in, 0.0.to_f32, 1.0.to_f32)
+  k = 1.0.to_f32 - r.max(g.max(b))
+  if k >= 1.0.to_f32 - 0.000001.to_f32
+    return CmykF.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  end
+  inv = 1.0.to_f32 / (1.0.to_f32 - k)
+  CmykF.new((1.0.to_f32 - r - k) * inv, (1.0.to_f32 - g - k) * inv, (1.0.to_f32 - b - k) * inv, k)
+end
+
+@[nogc]
+def cmyk_to_rgb(c: F32, m: F32, y: F32, k: F32) -> Vec3F
+  inv_k = 1.0.to_f32 - im.clamp_f32(k, 0.0.to_f32, 1.0.to_f32)
+  Vec3F.new(
+    (1.0.to_f32 - im.clamp_f32(c, 0.0.to_f32, 1.0.to_f32)) * inv_k,
+    (1.0.to_f32 - im.clamp_f32(m, 0.0.to_f32, 1.0.to_f32)) * inv_k,
+    (1.0.to_f32 - im.clamp_f32(y, 0.0.to_f32, 1.0.to_f32)) * inv_k
+  )
+end
+
+# ============================================================================
+# ICC v2/v4 Profile Header & Tag Parser
+# ============================================================================
+
+@[nogc]
+def parse_icc_header(data_opt: Ptr[U8]?, len: Usize, out: Ptr[IccHeader]) -> I32
+  if data_opt == nil or len < 128
+    return ic.codec_too_small
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  sig = im.read_be_u32(data, 36)
+  if sig != icc_magic_acsp
+    return ic.codec_invalid_signature
+  end
+  size = im.read_be_u32(data, 0)
+  if size < 128
+    return ic.codec_invalid_header
+  end
+  out.* = IccHeader.new(
+    size,
+    im.read_be_u32(data, 4),
+    im.read_be_u32(data, 8),
+    im.read_be_u32(data, 12),
+    im.read_be_u32(data, 16),
+    im.read_be_u32(data, 20),
+    sig,
+    im.read_be_u32(data, 40),
+    im.read_be_u32(data, 44),
+    im.read_be_u32(data, 48),
+    im.read_be_u32(data, 52),
+    im.read_be_u32(data, 64),
+    im.read_be_i32(data, 68),
+    im.read_be_i32(data, 72),
+    im.read_be_i32(data, 76),
+    im.read_be_u32(data, 80)
+  )
+  ic.codec_ok
+end
+
+@[nogc]
+def is_valid_icc_profile(data_opt: Ptr[U8]?, len: Usize) -> Bool
+  hdr = IccHeader.zero()
+  if parse_icc_header(data_opt, len, &hdr) != ic.codec_ok
+    return false
+  end
+  hdr.profile_size.to_usize <= len
+end
+
+@[nogc]
+def get_icc_tag_count(data_opt: Ptr[U8]?, len: Usize, count_out: Ptr[U32]) -> I32
+  count_out.* = 0
+  hdr = IccHeader.zero()
+  rc = parse_icc_header(data_opt, len, &hdr)
+  if rc != ic.codec_ok
+    return rc
+  end
+  if len < 132
+    return ic.codec_ok
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  count = im.read_be_u32(data, 128)
+  if 132 + count.to_usize * 12 > len
+    return ic.codec_corrupt_data
+  end
+  count_out.* = count
+  ic.codec_ok
+end
+
+@[nogc]
+def get_icc_tag_by_index(data_opt: Ptr[U8]?, len: Usize, index: U32, out: Ptr[IccTagEntry]) -> I32
+  count: U32 = 0
+  rc = get_icc_tag_count(data_opt, len, &count)
+  if rc != ic.codec_ok
+    return rc
+  end
+  if index >= count
+    return ic.codec_invalid_header
+  end
+  data = bitcast[Ptr[U8]](data_opt)
+  off = 132 + index.to_usize * 12
+  out.* = IccTagEntry.new(
+    im.read_be_u32(data, off),
+    im.read_be_u32(data, off + 4),
+    im.read_be_u32(data, off + 8)
+  )
+  ic.codec_ok
+end
+
+@[nogc]
+def find_icc_tag(data_opt: Ptr[U8]?, len: Usize, sig: U32, out: Ptr[IccTagEntry]) -> Bool
+  count: U32 = 0
+  if get_icc_tag_count(data_opt, len, &count) != ic.codec_ok
+    return false
+  end
+  i: U32 = 0
+  while i < count
+    entry = IccTagEntry.zero()
+    if get_icc_tag_by_index(data_opt, len, i, &entry) != ic.codec_ok
+      return false
+    end
+    if entry.sig == sig
+      out.* = entry
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def write_icc_xyz_tag(dst: Ptr[U8], off: Usize, x: U32, y: U32, z: U32) -> Void
+  im.write_be_u32(dst, off, icc_xyz)
+  im.write_be_u32(dst, off + 8, x)
+  im.write_be_u32(dst, off + 12, y)
+  im.write_be_u32(dst, off + 16, z)
+end
+
+@[nogc]
+def build_minimal_srgb_icc_profile(dst_opt: Ptr[U8]?, dst_len: Usize) -> Usize
+  total_size: Usize = 320
+  if dst_opt == nil or dst_len < total_size
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  sec.mem_zero(dst, total_size)
+
+  im.write_be_u32(dst, 0, total_size.to_u32)
+  im.write_be_u32(dst, 4, icc_vdka)
+  im.write_be_u32(dst, 8, 0x02100000)
+  im.write_be_u32(dst, 12, icc_mntr)
+  im.write_be_u32(dst, 16, icc_rgb)
+  im.write_be_u32(dst, 20, icc_xyz)
+  im.write_be_u32(dst, 36, icc_magic_acsp)
+  im.write_be_u32(dst, 40, icc_msft)
+  im.write_be_u32(dst, 64, 0)
+  im.write_be_u32(dst, 68, 0x0000F6D6)
+  im.write_be_u32(dst, 72, 0x00010000)
+  im.write_be_u32(dst, 76, 0x0000D32D)
+  im.write_be_u32(dst, 80, icc_vdka)
+
+  im.write_be_u32(dst, 128, 5)
+  tags: StaticArray[U32, 5] = [icc_desc, icc_wtpt, icc_rxyz, icc_gxyz, icc_bxyz]
+  offs: StaticArray[U32, 5] = [192, 240, 260, 280, 300]
+  sizes: StaticArray[U32, 5] = [48, 20, 20, 20, 20]
+  i: Usize = 0
+  while i < 5
+    p = 132 + i * 12
+    im.write_be_u32(dst, p, tags[i])
+    im.write_be_u32(dst, p + 4, offs[i])
+    im.write_be_u32(dst, p + 8, sizes[i])
+    i += 1
+  end
+
+  im.write_be_u32(dst, 192, icc_desc)
+  label = "sRGB IEC61966-2.1"
+  im.write_be_u32(dst, 200, (label.len + 1).to_u32)
+  sec.mem_copy(sec.ptr_add(dst, 204), label.cstr, label.len)
+
+  write_icc_xyz_tag(dst, 240, 0x0000F351, 0x00010000, 0x000116CC)
+  write_icc_xyz_tag(dst, 260, 0x00006FA2, 0x000038F5, 0x00000390)
+  write_icc_xyz_tag(dst, 280, 0x00006299, 0x0000B785, 0x000018DA)
+  write_icc_xyz_tag(dst, 300, 0x000024A0, 0x00000F84, 0x0000B6CF)
+
+  total_size
+end

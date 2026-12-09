@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows WMI Library kernel driver (wmilib.sys).
+# Dispatches WMI GUID queries/sets/method calls and records fired WMI events.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+const irp_mn_query_all_data: U8 = 0x00
+const irp_mn_query_single_instance: U8 = 0x01
+const irp_mn_change_single_instance: U8 = 0x02
+const irp_mn_change_single_item: U8 = 0x03
+const irp_mn_enable_events: U8 = 0x04
+const irp_mn_disable_events: U8 = 0x05
+const irp_mn_enable_collection: U8 = 0x06
+const irp_mn_disable_collection: U8 = 0x07
+const irp_mn_reginfo: U8 = 0x08
+const irp_mn_execute_method: U8 = 0x09
+const irp_mn_reginfo_ex: U8 = 0x0B
+
+const irp_processed: U32 = 0
+const irp_not_completed: U32 = 1
+const irp_not_wmi: U32 = 2
+const irp_forward: U32 = 3
+
+@[repr(C)]
+struct WmiGuidRegInfo
+  guid: Ptr[abi.Guid]?
+  instance_count: U32
+  flags: U32
+end
+
+@[repr(C)]
+struct WmiLibContext
+  guid_count: U32
+  guid_list: Ptr[WmiGuidRegInfo]?
+  query_wmi_reg_info: Ptr[Void]?
+  query_wmi_data_block: Ptr[Void]?
+  set_wmi_data_block: Ptr[Void]?
+  set_wmi_data_item: Ptr[Void]?
+  execute_wmi_method: Ptr[Void]?
+  wmi_function_control: Ptr[Void]?
+end
+
+# Minimal WMI IRP dispatch descriptor passed via irp.user_buffer.
+@[repr(C)]
+struct WmiIrpParams
+  minor_function: U8
+  reserved: StaticArray[U8, 3]
+  guid: abi.Guid
+  instance_index: U32
+  method_id: U32
+  buffer_size: U32
+  buffer: Ptr[U8]?
+end
+
+struct WmiEventRecord
+  valid: Bool
+  guid: abi.Guid
+  instance_index: U32
+  data_size: U32
+  data: StaticArray[U8, 64]
+end
+
+const max_events: Usize = 16
+g_lock: U32 = 0
+g_events: StaticArray[WmiEventRecord, 16] = StaticArray[WmiEventRecord, 16].zero()
+g_event_count: U32 = 0
+
+@[nogc]
+def get_event_count() -> U32
+  abi.spin_lock(&g_lock)
+  c = g_event_count
+  abi.spin_unlock(&g_lock)
+  c
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DllInitialize")]
+@[callconv("winapi")]
+@[nogc]
+def dll_initialize(_reg_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.status_success
+end
+
+@[export("DllUnload")]
+@[callconv("winapi")]
+@[nogc]
+def dll_unload() -> I32
+  drv.status_success
+end
+
+@[export("WmiSystemControl")]
+@[callconv("winapi")]
+@[nogc]
+def wmi_system_control(
+  wmi_lib_info: Ptr[WmiLibContext]?,
+  device_object: Ptr[drv.DrvDeviceObject]?,
+  irp: Ptr[drv.DrvIrp]?,
+  irp_disposition: Ptr[U32]?
+) -> I32
+  if wmi_lib_info == nil or irp == nil or irp_disposition == nil
+    return drv.status_invalid_parameter
+  end
+  info = bitcast[Ptr[WmiLibContext]](wmi_lib_info)
+  req = bitcast[Ptr[drv.DrvIrp]](irp)
+  disp = bitcast[Ptr[U32]](irp_disposition)
+
+  if req.user_buffer == nil
+    disp.* = irp_not_wmi
+    return drv.status_success
+  end
+  params = bitcast[Ptr[WmiIrpParams]](req.user_buffer)
+
+  if params.minor_function == irp_mn_reginfo or params.minor_function == irp_mn_reginfo_ex
+    req.io_status.u.status = drv.status_success
+    req.io_status.information = info.guid_count.to_usize * sizeof[WmiGuidRegInfo]()
+    disp.* = irp_processed
+    return drv.status_success
+  end
+
+  if info.guid_list == nil
+    disp.* = irp_not_completed
+    return drv.status_wmi_guid_not_found
+  end
+  glist = bitcast[Ptr[WmiGuidRegInfo]](info.guid_list)
+
+  found = false
+  guid_idx: U32 = 0
+  inst_count: U32 = 0
+  i: U32 = 0
+  while i < info.guid_count
+    gp = glist[i.to_usize].guid
+    if gp != nil
+      if abi.guid_eql(bitcast[Ptr[abi.Guid]](gp), &params.guid)
+        found = true
+        guid_idx = i
+        inst_count = glist[i.to_usize].instance_count
+        break
+      end
+    end
+    i += 1
+  end
+
+  if !found
+    disp.* = irp_not_completed
+    req.io_status.u.status = drv.status_wmi_guid_not_found
+    return drv.status_wmi_guid_not_found
+  end
+
+  if inst_count > 0 and params.instance_index >= inst_count
+    disp.* = irp_not_completed
+    req.io_status.u.status = drv.status_wmi_instance_not_found
+    return drv.status_wmi_instance_not_found
+  end
+
+  mf = params.minor_function
+  if mf == irp_mn_query_all_data or mf == irp_mn_query_single_instance
+    if info.query_wmi_data_block != nil
+      cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[drv.DrvDeviceObject]?, Ptr[drv.DrvIrp]?, U32, U32, U32, Ptr[U32]?, U32, Ptr[U8]?) -> I32](info.query_wmi_data_block)
+      lengths = StaticArray[U32, 1].zero()
+      lengths[0] = params.buffer_size
+      status = cb(device_object, req, guid_idx, params.instance_index, 1, &lengths[0], params.buffer_size, params.buffer)
+      disp.* = irp_processed
+      return status
+    end
+    disp.* = irp_not_completed
+    return drv.status_wmi_guid_not_found
+  elsif mf == irp_mn_change_single_instance
+    if info.set_wmi_data_block != nil
+      cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[drv.DrvDeviceObject]?, Ptr[drv.DrvIrp]?, U32, U32, U32, Ptr[U8]?) -> I32](info.set_wmi_data_block)
+      status = cb(device_object, req, guid_idx, params.instance_index, params.buffer_size, params.buffer)
+      disp.* = irp_processed
+      return status
+    end
+    disp.* = irp_not_completed
+    return drv.status_not_supported
+  elsif mf == irp_mn_execute_method
+    if info.execute_wmi_method != nil
+      cb = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[drv.DrvDeviceObject]?, Ptr[drv.DrvIrp]?, U32, U32, U32, U32, U32, Ptr[U8]?) -> I32](info.execute_wmi_method)
+      status = cb(device_object, req, guid_idx, params.instance_index, params.method_id, params.buffer_size, params.buffer_size, params.buffer)
+      disp.* = irp_processed
+      return status
+    end
+    disp.* = irp_not_completed
+    return drv.status_not_supported
+  elsif mf == irp_mn_enable_events or mf == irp_mn_disable_events or mf == irp_mn_enable_collection or mf == irp_mn_disable_collection
+    req.io_status.u.status = drv.status_success
+    req.io_status.information = 0
+    disp.* = irp_processed
+    return drv.status_success
+  end
+
+  disp.* = irp_not_wmi
+  drv.status_not_supported
+end
+
+@[export("WmiCompleteRequest")]
+@[callconv("winapi")]
+@[nogc]
+def wmi_complete_request(
+  _device_object: Ptr[drv.DrvDeviceObject]?,
+  irp: Ptr[drv.DrvIrp]?,
+  status: I32,
+  buffer_used: U32,
+  _priority_boost: I8
+) -> I32
+  if irp == nil
+    return drv.status_invalid_parameter
+  end
+  req = bitcast[Ptr[drv.DrvIrp]](irp)
+  req.io_status.u.status = status
+  req.io_status.information = buffer_used.to_usize
+  status
+end
+
+@[export("WmiFireEvent")]
+@[callconv("winapi")]
+@[nogc]
+def wmi_fire_event(
+  _device_object: Ptr[drv.DrvDeviceObject]?,
+  guid: Ptr[abi.Guid]?,
+  instance_index: U32,
+  event_data_size: U32,
+  event_data: Ptr[Void]?
+) -> I32
+  if guid == nil
+    return drv.status_invalid_parameter
+  end
+  gp = bitcast[Ptr[abi.Guid]](guid)
+  abi.spin_lock(&g_lock)
+  slot = &g_events[g_event_count.to_usize % max_events]
+  st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[WmiEventRecord]())
+  slot.valid = true
+  slot.guid = gp.*
+  slot.instance_index = instance_index
+  slot.data_size = event_data_size
+  if event_data != nil
+    n = st.min_usize(event_data_size.to_usize, 64)
+    st.mem_copy(&slot.data[0], bitcast[Ptr[U8]](event_data), n)
+  end
+  g_event_count += 1
+  abi.spin_unlock(&g_lock)
+  drv.status_success
+end

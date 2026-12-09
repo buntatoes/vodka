@@ -1,0 +1,1011 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Windows Property System: PROPERTYKEY, PROPVARIANT helpers, canonical
+# property names, and in-memory IPropertyStore.
+
+import "common/pe_abi" as abi
+import "common/hl_math" as math
+import "com/com_abi" as ca
+import "com/com_storage" as cs
+import "com/com_oleauto" as oa
+
+# ============================================================================
+# PROPERTYKEY & PROPVARIANT
+# ============================================================================
+
+@[repr(C)]
+struct PropertyKey
+  fmtid: Guid
+  pid: U32
+end
+
+@[nogc]
+def property_key_eql(a: PropertyKey, b: PropertyKey) -> Bool
+  a.pid == b.pid and abi.guid_eql_val(a.fmtid, b.fmtid)
+end
+
+@[repr(C)]
+struct Blob
+  cb_size: U32
+  p_blob_data: Ptr[U8]?
+end
+
+@[repr(C)]
+struct Calpwstr
+  c_elems: U32
+  p_elems: Ptr[Ptr[U16]?]?
+end
+
+@[repr(C)]
+union PropVariantData
+  c_val: I8
+  b_val: U8
+  i_val: I16
+  ui_val: U16
+  l_val: I32
+  ul_val: U32
+  h_val: I64
+  uh_val: U64
+  flt_val: F32
+  dbl_val: F64
+  bool_val: I16
+  scode: I32
+  filetime: cs.FileTime
+  puuid: Ptr[Guid]?
+  psz_val: Ptr[U8]?
+  pwsz_val: Ptr[U16]?
+  bstr_val: Ptr[U16]?
+  blob: Blob
+  calpwstr: Calpwstr
+  punk_val: Ptr[Void]?
+  pdisp_val: Ptr[Void]?
+  parray: Ptr[oa.SafeArray]?
+end
+
+@[repr(C)]
+struct PropVariant
+  vt: U16
+  w_reserved1: U16
+  w_reserved2: U16
+  w_reserved3: U16
+  data: PropVariantData
+end
+
+g_empty_wstr: StaticArray[U16, 1] = StaticArray[U16, 1].zero()
+
+@[nogc]
+def prop_variant_init(pvar: Ptr[PropVariant]?) -> Void
+  if pvar == nil
+    return
+  end
+  bitcast[Ptr[PropVariant]](pvar).* = PropVariant.zero()
+end
+
+@[nogc]
+def prop_variant_clear(pvar: Ptr[PropVariant]?) -> I32
+  if pvar == nil
+    return abi.e_invalidarg
+  end
+  v = bitcast[Ptr[PropVariant]](pvar)
+  if v.vt == oa.vt_lpstr
+    ca.co_task_mem_free(bitcast[Ptr[Void]?](v.data.psz_val))
+  elsif v.vt == oa.vt_lpwstr
+    ca.co_task_mem_free(bitcast[Ptr[Void]?](v.data.pwsz_val))
+  elsif v.vt == oa.vt_bstr
+    oa.sys_free_string(v.data.bstr_val)
+  elsif v.vt == oa.vt_clsid
+    ca.co_task_mem_free(bitcast[Ptr[Void]?](v.data.puuid))
+  elsif v.vt == oa.vt_blob
+    ca.co_task_mem_free(bitcast[Ptr[Void]?](v.data.blob.p_blob_data))
+  elsif v.vt == oa.vt_unknown
+    _ = ca.unk_release(v.data.punk_val)
+  elsif v.vt == oa.vt_dispatch
+    _ = ca.unk_release(v.data.pdisp_val)
+  elsif v.vt == (oa.vt_vector | oa.vt_lpwstr)
+    if v.data.calpwstr.p_elems != nil
+      elems = bitcast[Ptr[Ptr[U16]?]](v.data.calpwstr.p_elems)
+      i: Usize = 0
+      while i < v.data.calpwstr.c_elems.to_usize
+        ca.co_task_mem_free(bitcast[Ptr[Void]?](elems[i]))
+        i += 1
+      end
+      ca.co_task_mem_free(bitcast[Ptr[Void]?](v.data.calpwstr.p_elems))
+    end
+  elsif (v.vt & oa.vt_array) != 0
+    _ = oa.safe_array_destroy(v.data.parray)
+  end
+  v.* = PropVariant.zero()
+  abi.s_ok
+end
+
+@[nogc]
+def dup_co_task_str_w(src: Ptr[U16]?) -> Ptr[U16]?
+  if src == nil
+    return nil
+  end
+  n = ca.len_w(src)
+  mem = ca.heap_alloc((n + 1) * 2)
+  if mem == nil
+    return nil
+  end
+  w = bitcast[Ptr[U16]](mem)
+  if n > 0
+    ca.copy_u16(w, bitcast[Ptr[U16]](src), n)
+  end
+  w[n] = 0
+  bitcast[Ptr[U16]?](w)
+end
+
+@[nogc]
+def dup_co_task_str_a(src: Ptr[U8]?) -> Ptr[U8]?
+  if src == nil
+    return nil
+  end
+  n = ca.len_a(src)
+  mem = ca.heap_alloc(n + 1)
+  if mem == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](mem)
+  if n > 0
+    ca.copy_bytes(p, bitcast[Ptr[U8]](src), n)
+  end
+  p[n] = 0
+  bitcast[Ptr[U8]?](p)
+end
+
+@[nogc]
+def prop_variant_copy(pvar_dest: Ptr[PropVariant]?, pvar_src: Ptr[PropVariant]?) -> I32
+  if pvar_dest == nil or pvar_src == nil
+    return abi.e_invalidarg
+  end
+  if bitcast[Usize](pvar_dest) == bitcast[Usize](pvar_src)
+    return abi.s_ok
+  end
+  dst = bitcast[Ptr[PropVariant]](pvar_dest)
+  src = bitcast[Ptr[PropVariant]](pvar_src)
+  dst.* = src.*
+  if src.vt == oa.vt_lpwstr
+    if src.data.pwsz_val != nil
+      d = dup_co_task_str_w(src.data.pwsz_val)
+      if d == nil
+        return abi.e_outofmemory
+      end
+      dst.data.pwsz_val = d
+    end
+  elsif src.vt == oa.vt_lpstr
+    if src.data.psz_val != nil
+      d = dup_co_task_str_a(src.data.psz_val)
+      if d == nil
+        return abi.e_outofmemory
+      end
+      dst.data.psz_val = d
+    end
+  elsif src.vt == oa.vt_bstr
+    if src.data.bstr_val != nil
+      b = oa.sys_alloc_string_len(src.data.bstr_val, oa.sys_string_len(src.data.bstr_val))
+      if b == nil
+        return abi.e_outofmemory
+      end
+      dst.data.bstr_val = b
+    end
+  elsif src.vt == oa.vt_clsid
+    if src.data.puuid != nil
+      mem = ca.heap_alloc(sizeof[Guid]())
+      if mem == nil
+        return abi.e_outofmemory
+      end
+      ng = bitcast[Ptr[Guid]](mem)
+      ng.* = bitcast[Ptr[Guid]](src.data.puuid).*
+      dst.data.puuid = bitcast[Ptr[Guid]?](ng)
+    end
+  elsif src.vt == oa.vt_blob
+    if src.data.blob.cb_size > 0 and src.data.blob.p_blob_data != nil
+      mem = ca.heap_alloc(src.data.blob.cb_size.to_usize)
+      if mem == nil
+        return abi.e_outofmemory
+      end
+      ca.copy_bytes(bitcast[Ptr[U8]](mem), bitcast[Ptr[U8]](src.data.blob.p_blob_data), src.data.blob.cb_size.to_usize)
+      dst.data.blob.p_blob_data = mem
+    end
+  elsif src.vt == oa.vt_unknown
+    _ = ca.unk_add_ref(src.data.punk_val)
+  elsif src.vt == oa.vt_dispatch
+    _ = ca.unk_add_ref(src.data.pdisp_val)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_string(psz: Ptr[U16]?, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  if psz == nil
+    return abi.e_invalidarg
+  end
+  dup = dup_co_task_str_w(psz)
+  if dup == nil
+    return abi.e_outofmemory
+  end
+  pv.vt = oa.vt_lpwstr
+  pv.data.pwsz_val = dup
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_int32(l_val: I32, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  pv.vt = oa.vt_i4
+  pv.data.l_val = l_val
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_uint32(ul_val: U32, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  pv.vt = oa.vt_ui4
+  pv.data.ul_val = ul_val
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_int64(ll_val: I64, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  pv.vt = oa.vt_i8
+  pv.data.h_val = ll_val
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_uint64(ull_val: U64, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  pv.vt = oa.vt_ui8
+  pv.data.uh_val = ull_val
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_boolean(f_val: I32, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  pv.vt = oa.vt_bool
+  if f_val != 0
+    pv.data.bool_val = oa.variant_true
+  else
+    pv.data.bool_val = oa.variant_false
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_buffer(pv_in: Ptr[Void]?, cb: U32, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  if cb > 0 and pv_in == nil
+    return abi.e_invalidarg
+  end
+  dst_ptr: Ptr[U8]? = nil
+  if cb > 0
+    mem = ca.heap_alloc(cb.to_usize)
+    if mem == nil
+      return abi.e_outofmemory
+    end
+    ca.copy_bytes(bitcast[Ptr[U8]](mem), bitcast[Ptr[U8]](pv_in), cb.to_usize)
+    dst_ptr = mem
+  end
+  pv.vt = oa.vt_blob
+  pv.data.blob = Blob.new(cb, dst_ptr)
+  abi.s_ok
+end
+
+@[nogc]
+def init_prop_variant_from_clsid(clsid: Ptr[Guid]?, ppropvar: Ptr[PropVariant]?) -> I32
+  if ppropvar == nil
+    return abi.e_pointer
+  end
+  if clsid == nil
+    return abi.e_invalidarg
+  end
+  pv = bitcast[Ptr[PropVariant]](ppropvar)
+  pv.* = PropVariant.zero()
+  mem = ca.heap_alloc(sizeof[Guid]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  ng = bitcast[Ptr[Guid]](mem)
+  ng.* = bitcast[Ptr[Guid]](clsid).*
+  pv.vt = oa.vt_clsid
+  pv.data.puuid = bitcast[Ptr[Guid]?](ng)
+  abi.s_ok
+end
+
+@[nogc]
+def prop_variant_to_int64(pv: Ptr[PropVariant]?, pll_ret: Ptr[I64]?) -> I32
+  if pll_ret == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[I64]](pll_ret)
+  out.* = 0
+  if pv == nil
+    return abi.e_invalidarg
+  end
+  v = bitcast[Ptr[PropVariant]](pv)
+  if v.vt == oa.vt_i1
+    out.* = v.data.c_val.to_i64
+  elsif v.vt == oa.vt_ui1
+    out.* = v.data.b_val.to_i64
+  elsif v.vt == oa.vt_i2
+    out.* = v.data.i_val.to_i64
+  elsif v.vt == oa.vt_ui2
+    out.* = v.data.ui_val.to_i64
+  elsif v.vt == oa.vt_i4 or v.vt == oa.vt_int or v.vt == oa.vt_error
+    out.* = v.data.l_val.to_i64
+  elsif v.vt == oa.vt_ui4 or v.vt == oa.vt_uint
+    out.* = v.data.ul_val.to_i64
+  elsif v.vt == oa.vt_i8
+    out.* = v.data.h_val
+  elsif v.vt == oa.vt_ui8
+    if v.data.uh_val > 9223372036854775807.to_u64
+      return ca.disp_e_overflow
+    end
+    out.* = bitcast[I64](v.data.uh_val)
+  elsif v.vt == oa.vt_bool
+    if v.data.bool_val != 0
+      out.* = 1
+    else
+      out.* = 0
+    end
+  elsif v.vt == oa.vt_r4
+    out.* = math.f64_round(v.data.flt_val.to_f64).to_i64
+  elsif v.vt == oa.vt_r8
+    out.* = math.f64_round(v.data.dbl_val).to_i64
+  elsif v.vt == oa.vt_lpwstr
+    if v.data.pwsz_val == nil
+      return abi.e_invalidarg
+    end
+    abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+    n = ca.utf16_to_ascii(bitcast[Ptr[U16]](v.data.pwsz_val), ca.len_w(v.data.pwsz_val), &abuf[0], 64)
+    ts: Usize = 0
+    tl: Usize = 0
+    oa.trim_ascii(&abuf[0], n, &ts, &tl)
+    iv: I64 = 0
+    if !oa.parse_i64_ascii(&abuf[ts], tl, &iv)
+      return ca.disp_e_typemismatch
+    end
+    out.* = iv
+  elsif v.vt == oa.vt_bstr
+    if v.data.bstr_val == nil
+      return abi.e_invalidarg
+    end
+    abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+    n = ca.utf16_to_ascii(bitcast[Ptr[U16]](v.data.bstr_val), oa.sys_string_len(v.data.bstr_val).to_usize, &abuf[0], 64)
+    ts: Usize = 0
+    tl: Usize = 0
+    oa.trim_ascii(&abuf[0], n, &ts, &tl)
+    iv: I64 = 0
+    if !oa.parse_i64_ascii(&abuf[ts], tl, &iv)
+      return ca.disp_e_typemismatch
+    end
+    out.* = iv
+  else
+    return abi.e_invalidarg
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def prop_variant_to_int32(pv: Ptr[PropVariant]?, pl_ret: Ptr[I32]?) -> I32
+  if pl_ret == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[I32]](pl_ret)
+  out.* = 0
+  v64: I64 = 0
+  hr = prop_variant_to_int64(pv, &v64)
+  if hr != abi.s_ok
+    return hr
+  end
+  if v64 < (-2147483647.to_i64 - 1) or v64 > 2147483647.to_i64
+    return ca.disp_e_overflow
+  end
+  out.* = v64.to_i32
+  abi.s_ok
+end
+
+@[nogc]
+def prop_variant_to_uint32(pv: Ptr[PropVariant]?, pul_ret: Ptr[U32]?) -> I32
+  if pul_ret == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[U32]](pul_ret)
+  out.* = 0
+  v64: I64 = 0
+  hr = prop_variant_to_int64(pv, &v64)
+  if hr != abi.s_ok
+    return hr
+  end
+  if v64 < 0 or v64 > 4294967295.to_i64
+    return ca.disp_e_overflow
+  end
+  out.* = v64.to_u32
+  abi.s_ok
+end
+
+@[nogc]
+def prop_variant_to_boolean(pv: Ptr[PropVariant]?, pf_ret: Ptr[I32]?) -> I32
+  if pf_ret == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[I32]](pf_ret)
+  out.* = 0
+  if pv == nil
+    return abi.e_invalidarg
+  end
+  v = bitcast[Ptr[PropVariant]](pv)
+  if v.vt == oa.vt_bool
+    if v.data.bool_val != 0
+      out.* = 1
+    end
+    return abi.s_ok
+  elsif v.vt == oa.vt_lpwstr
+    if v.data.pwsz_val == nil
+      return abi.e_invalidarg
+    end
+    b: I16 = 0
+    hr = oa.var_bool_from_str(v.data.pwsz_val, 0, 0, &b)
+    if hr != abi.s_ok
+      return hr
+    end
+    if b != 0
+      out.* = 1
+    end
+    return abi.s_ok
+  elsif v.vt == oa.vt_bstr
+    if v.data.bstr_val == nil
+      return abi.e_invalidarg
+    end
+    b: I16 = 0
+    hr = oa.var_bool_from_str(v.data.bstr_val, 0, 0, &b)
+    if hr != abi.s_ok
+      return hr
+    end
+    if b != 0
+      out.* = 1
+    end
+    return abi.s_ok
+  end
+  v64: I64 = 0
+  hr = prop_variant_to_int64(pv, &v64)
+  if hr != abi.s_ok
+    return hr
+  end
+  if v64 != 0
+    out.* = 1
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def prop_variant_to_string(pv: Ptr[PropVariant]?, psz: Ptr[U16]?, cch: U32) -> I32
+  if psz == nil
+    return abi.e_pointer
+  end
+  if cch == 0
+    return abi.e_invalidarg
+  end
+  dst = bitcast[Ptr[U16]](psz)
+  dst[0] = 0
+  if pv == nil
+    return abi.e_invalidarg
+  end
+  v = bitcast[Ptr[PropVariant]](pv)
+  if v.vt == oa.vt_empty or v.vt == oa.vt_null
+    return abi.s_ok
+  elsif v.vt == oa.vt_lpwstr
+    if v.data.pwsz_val == nil
+      return abi.s_ok
+    end
+    s = bitcast[Ptr[U16]](v.data.pwsz_val)
+    n = ca.len_w(v.data.pwsz_val)
+    copy_n = n
+    if copy_n > cch.to_usize - 1
+      copy_n = cch.to_usize - 1
+    end
+    if copy_n > 0
+      ca.copy_u16(dst, s, copy_n)
+    end
+    dst[copy_n] = 0
+    if n >= cch.to_usize
+      return ca.e_insufficient_buffer
+    end
+    return abi.s_ok
+  elsif v.vt == oa.vt_bstr
+    if v.data.bstr_val == nil
+      return abi.s_ok
+    end
+    b = bitcast[Ptr[U16]](v.data.bstr_val)
+    n = oa.sys_string_len(v.data.bstr_val).to_usize
+    copy_n = n
+    if copy_n > cch.to_usize - 1
+      copy_n = cch.to_usize - 1
+    end
+    if copy_n > 0
+      ca.copy_u16(dst, b, copy_n)
+    end
+    dst[copy_n] = 0
+    if n >= cch.to_usize
+      return ca.e_insufficient_buffer
+    end
+    return abi.s_ok
+  elsif v.vt == oa.vt_lpstr
+    if v.data.psz_val == nil
+      return abi.s_ok
+    end
+    _ = ca.ascii_to_utf16(bitcast[Ptr[U8]](v.data.psz_val), ca.len_a(v.data.psz_val), dst, cch.to_usize)
+    return abi.s_ok
+  elsif v.vt == oa.vt_bool
+    if v.data.bool_val != 0
+      txt = "true"
+      _ = ca.ascii_to_utf16(txt.cstr, 4, dst, cch.to_usize)
+    else
+      txt = "false"
+      _ = ca.ascii_to_utf16(txt.cstr, 5, dst, cch.to_usize)
+    end
+    return abi.s_ok
+  elsif v.vt == oa.vt_clsid
+    if v.data.puuid == nil
+      return abi.e_invalidarg
+    end
+    _ = ca.string_from_guid2(v.data.puuid, psz, cch.to_i32)
+    return abi.s_ok
+  end
+  v64: I64 = 0
+  if prop_variant_to_int64(pv, &v64) == abi.s_ok
+    buf: StaticArray[U8, 40] = StaticArray[U8, 40].zero()
+    slen = oa.fmt_i64_ascii(v64, &buf[0])
+    _ = ca.ascii_to_utf16(&buf[0], slen, dst, cch.to_usize)
+    return abi.s_ok
+  end
+  abi.e_invalidarg
+end
+
+@[nogc]
+def prop_variant_to_string_alloc(pv: Ptr[PropVariant]?, ppsz_out: Ptr[Ptr[U16]?]?) -> I32
+  if ppsz_out == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](ppsz_out)
+  out.* = nil
+  if pv == nil
+    return abi.e_invalidarg
+  end
+  v = bitcast[Ptr[PropVariant]](pv)
+  if v.vt == oa.vt_lpwstr
+    src = v.data.pwsz_val
+    if src == nil
+      src = bitcast[Ptr[U16]?](&g_empty_wstr[0])
+    end
+    dup = dup_co_task_str_w(src)
+    if dup == nil
+      return abi.e_outofmemory
+    end
+    out.* = dup
+    return abi.s_ok
+  end
+  tmp: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+  hr = prop_variant_to_string(pv, bitcast[Ptr[U16]?](&tmp[0]), 256)
+  if hr != abi.s_ok
+    return hr
+  end
+  dup = dup_co_task_str_w(bitcast[Ptr[U16]?](&tmp[0]))
+  if dup == nil
+    return abi.e_outofmemory
+  end
+  out.* = dup
+  abi.s_ok
+end
+
+# ============================================================================
+# Canonical Property Keys & String Formatting
+# ============================================================================
+
+const fmtid_summary_info: Guid = Guid {
+  data1: 0xF29F85E0.to_u32,
+  data2: 0x4FF9.to_u16,
+  data3: 0x1068.to_u16,
+  data4: [0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9],
+}
+
+const fmtid_storage: Guid = Guid {
+  data1: 0xB725F130.to_u32,
+  data2: 0x47EF.to_u16,
+  data3: 0x101A.to_u16,
+  data4: [0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC],
+}
+
+const fmtid_app_user_model: Guid = Guid {
+  data1: 0x9F4C2855.to_u32,
+  data2: 0x9F79.to_u16,
+  data3: 0x4B39.to_u16,
+  data4: [0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3],
+}
+
+const fmtid_shell_core: Guid = Guid {
+  data1: 0x28636AA6.to_u32,
+  data2: 0x953D.to_u16,
+  data3: 0x11D2.to_u16,
+  data4: [0xB5, 0xD6, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0],
+}
+
+const fmtid_media: Guid = Guid {
+  data1: 0x64440490.to_u32,
+  data2: 0x4C8B.to_u16,
+  data3: 0x11D1.to_u16,
+  data4: [0x8B, 0x70, 0x08, 0x00, 0x36, 0xB1, 0x1A, 0x03],
+}
+
+@[nogc]
+def match_prop_name(w: Ptr[U16], wlen: Usize, name_s: String, fmtid: Guid, pid: U32, out_key: Ptr[PropertyKey]) -> Bool
+  if ca.eql_utf16_ignore_case_ascii(w, wlen, name_s.cstr, name_s.len.to_usize)
+    out_key.fmtid = fmtid
+    out_key.pid = pid
+    return true
+  end
+  false
+end
+
+@[nogc]
+def ps_get_property_key_from_name(psz_name: Ptr[U16]?, pkey: Ptr[PropertyKey]?) -> I32
+  if pkey == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[PropertyKey]](pkey)
+  out.* = PropertyKey.zero()
+  if psz_name == nil
+    return abi.e_invalidarg
+  end
+  w = bitcast[Ptr[U16]](psz_name)
+  wlen = ca.len_w(psz_name)
+  if match_prop_name(w, wlen, "System.Title", fmtid_summary_info, 2, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.Subject", fmtid_summary_info, 3, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.Author", fmtid_summary_info, 4, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.Keywords", fmtid_summary_info, 5, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.Comment", fmtid_summary_info, 6, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.ApplicationName", fmtid_summary_info, 18, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.ItemNameDisplay", fmtid_storage, 10, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.Size", fmtid_storage, 12, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.DateModified", fmtid_storage, 14, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.DateCreated", fmtid_storage, 15, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.ItemPathDisplay", fmtid_shell_core, 11, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.AppUserModel.ID", fmtid_app_user_model, 5, out)
+    return abi.s_ok
+  elsif match_prop_name(w, wlen, "System.Media.Duration", fmtid_media, 3, out)
+    return abi.s_ok
+  end
+  ca.type_e_elementnotfound
+end
+
+@[nogc]
+def ps_string_from_property_key(pkey: Ptr[PropertyKey]?, psz: Ptr[U16]?, cch: U32) -> I32
+  if pkey == nil or psz == nil
+    return abi.e_pointer
+  end
+  if cch < 41
+    return ca.e_insufficient_buffer
+  end
+  key = bitcast[Ptr[PropertyKey]](pkey)
+  dst = bitcast[Ptr[U16]](psz)
+  gbuf: StaticArray[U8, 38] = StaticArray[U8, 38].zero()
+  gn = ca.format_guid_ascii(&key.fmtid, &gbuf[0], true, true)
+  pbuf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  pbuf[0] = ' '
+  pn = 1 + oa.fmt_u64_ascii(key.pid.to_u64, &pbuf[1])
+  total = gn + pn
+  if total + 1 > cch.to_usize
+    return ca.e_insufficient_buffer
+  end
+  i: Usize = 0
+  while i < gn
+    dst[i] = gbuf[i].to_u16
+    i += 1
+  end
+  i = 0
+  while i < pn
+    dst[gn + i] = pbuf[i].to_u16
+    i += 1
+  end
+  dst[total] = 0
+  abi.s_ok
+end
+
+@[nogc]
+def ps_property_key_from_string(psz: Ptr[U16]?, pkey: Ptr[PropertyKey]?) -> I32
+  if pkey == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[PropertyKey]](pkey)
+  out.* = PropertyKey.zero()
+  if psz == nil
+    return abi.e_invalidarg
+  end
+  s = bitcast[Ptr[U16]](psz)
+  n = ca.len_w(psz)
+  if n < 39 or s[0] != '{'.to_u16
+    return abi.e_invalidarg
+  end
+  g = Guid.zero()
+  if !ca.parse_guid_slice_w(s, 38, true, &g)
+    return abi.e_invalidarg
+  end
+  pos: Usize = 38
+  while pos < n and (s[pos] == ' '.to_u16 or s[pos] == ','.to_u16 or s[pos] == '\t'.to_u16)
+    pos += 1
+  end
+  if pos >= n
+    return abi.e_invalidarg
+  end
+  abuf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  pn = ca.utf16_to_ascii(&s[pos], n - pos, &abuf[0], 32)
+  ts: Usize = 0
+  tl: Usize = 0
+  oa.trim_ascii(&abuf[0], pn, &ts, &tl)
+  iv: I64 = 0
+  if !oa.parse_i64_ascii(&abuf[ts], tl, &iv)
+    return abi.e_invalidarg
+  end
+  if iv < 0 or iv > 4294967295.to_i64
+    return abi.e_invalidarg
+  end
+  out.fmtid = g
+  out.pid = iv.to_u32
+  abi.s_ok
+end
+
+# ============================================================================
+# In-Memory IPropertyStore
+# ============================================================================
+
+@[repr(C)]
+struct IPropertyStoreVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_count: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?) -> I32
+  get_at: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[PropertyKey]?) -> I32
+  get_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[PropertyKey]?, Ptr[PropVariant]?) -> I32
+  set_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[PropertyKey]?, Ptr[PropVariant]?) -> I32
+  commit: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+end
+
+const max_store_props: Usize = 32
+
+@[repr(C)]
+struct PropStoreEntry
+  in_use: U32
+  key: PropertyKey
+  val: PropVariant
+end
+
+@[repr(C)]
+struct MemPropertyStore
+  lp_vtbl: Ptr[Void]
+  ref_count: U32
+  count: U32
+  entries: StaticArray[PropStoreEntry, 32]
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_add_ref(self_p: Ptr[Void]) -> U32
+  ps = bitcast[Ptr[MemPropertyStore]](self_p)
+  ps.ref_count += 1
+  ps.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_release(self_p: Ptr[Void]) -> U32
+  ps = bitcast[Ptr[MemPropertyStore]](self_p)
+  if ps.ref_count > 1
+    ps.ref_count -= 1
+    return ps.ref_count
+  end
+  i: Usize = 0
+  while i < max_store_props
+    if ps.entries[i].in_use != 0
+      _ = prop_variant_clear(&ps.entries[i].val)
+    end
+    i += 1
+  end
+  ca.heap_free(bitcast[Ptr[Void]?](self_p))
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  if abi.guid_eql_val(id, ca.iid_iunknown) or abi.guid_eql_val(id, ca.iid_iproperty_store)
+    _ = ps_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_get_count(self_p: Ptr[Void], cprops: Ptr[U32]?) -> I32
+  if cprops == nil
+    return abi.e_pointer
+  end
+  ps = bitcast[Ptr[MemPropertyStore]](self_p)
+  bitcast[Ptr[U32]](cprops).* = ps.count
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_get_at(self_p: Ptr[Void], i_prop: U32, pkey: Ptr[PropertyKey]?) -> I32
+  if pkey == nil
+    return abi.e_pointer
+  end
+  ps = bitcast[Ptr[MemPropertyStore]](self_p)
+  seen: U32 = 0
+  i: Usize = 0
+  while i < max_store_props
+    if ps.entries[i].in_use != 0
+      if seen == i_prop
+        bitcast[Ptr[PropertyKey]](pkey).* = ps.entries[i].key
+        return abi.s_ok
+      end
+      seen += 1
+    end
+    i += 1
+  end
+  abi.e_invalidarg
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_get_value(self_p: Ptr[Void], key: Ptr[PropertyKey]?, pv: Ptr[PropVariant]?) -> I32
+  if key == nil or pv == nil
+    return abi.e_pointer
+  end
+  k = bitcast[Ptr[PropertyKey]](key).*
+  prop_variant_init(pv)
+  ps = bitcast[Ptr[MemPropertyStore]](self_p)
+  i: Usize = 0
+  while i < max_store_props
+    if ps.entries[i].in_use != 0 and property_key_eql(ps.entries[i].key, k)
+      return prop_variant_copy(pv, &ps.entries[i].val)
+    end
+    i += 1
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_set_value(self_p: Ptr[Void], key: Ptr[PropertyKey]?, pv: Ptr[PropVariant]?) -> I32
+  if key == nil or pv == nil
+    return abi.e_pointer
+  end
+  k = bitcast[Ptr[PropertyKey]](key).*
+  val = bitcast[Ptr[PropVariant]](pv)
+  ps = bitcast[Ptr[MemPropertyStore]](self_p)
+  i: Usize = 0
+  while i < max_store_props
+    if ps.entries[i].in_use != 0 and property_key_eql(ps.entries[i].key, k)
+      _ = prop_variant_clear(&ps.entries[i].val)
+      if val.vt == oa.vt_empty
+        ps.entries[i].in_use = 0
+        ps.count -= 1
+        return abi.s_ok
+      end
+      return prop_variant_copy(&ps.entries[i].val, pv)
+    end
+    i += 1
+  end
+  if val.vt == oa.vt_empty
+    return abi.s_ok
+  end
+  i = 0
+  while i < max_store_props
+    if ps.entries[i].in_use == 0
+      ps.entries[i].key = k
+      prop_variant_init(&ps.entries[i].val)
+      hr = prop_variant_copy(&ps.entries[i].val, pv)
+      if hr != abi.s_ok
+        return hr
+      end
+      ps.entries[i].in_use = 1
+      ps.count += 1
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ps_commit(_self_p: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+g_propstore_vtbl: IPropertyStoreVtbl = IPropertyStoreVtbl {
+  query_interface: &ps_qi,
+  add_ref: &ps_add_ref,
+  release: &ps_release,
+  get_count: &ps_get_count,
+  get_at: &ps_get_at,
+  get_value: &ps_get_value,
+  set_value: &ps_set_value,
+  commit: &ps_commit,
+}
+
+@[nogc]
+def ps_create_memory_property_store(riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  mem = ca.heap_alloc(sizeof[MemPropertyStore]())
+  if mem == nil
+    return abi.e_outofmemory
+  end
+  ps = bitcast[Ptr[MemPropertyStore]](mem)
+  ps.* = MemPropertyStore.zero()
+  ps.lp_vtbl = bitcast[Ptr[Void]](&g_propstore_vtbl)
+  ps.ref_count = 1
+  hr = ca.unk_query_interface(bitcast[Ptr[Void]?](ps), riid, out)
+  _ = ca.unk_release(bitcast[Ptr[Void]?](ps))
+  hr
+end

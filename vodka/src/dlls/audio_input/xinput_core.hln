@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka 4-Slot XInput Controller Engine for xinput1_1..1_4, xinput9_1_0, and xinputuap.
+
+import "common/pe_abi" as abi
+import "audio_input/ai_pool" as pool
+
+@[repr(C)]
+struct XInputGamepad
+  w_buttons: U16
+  b_left_trigger: U8
+  b_right_trigger: U8
+  s_thumb_lx: I16
+  s_thumb_ly: I16
+  s_thumb_rx: I16
+  s_thumb_ry: I16
+end
+
+@[repr(C)]
+struct XInputState
+  dw_packet_number: U32
+  gamepad: XInputGamepad
+end
+
+@[repr(C)]
+struct XInputVibration
+  w_left_motor_speed: U16
+  w_right_motor_speed: U16
+end
+
+@[repr(C)]
+struct XInputCapabilities
+  dev_type: U8
+  sub_type: U8
+  flags: U16
+  gamepad: XInputGamepad
+  vibration: XInputVibration
+end
+
+@[repr(C)]
+struct XInputBatteryInformation
+  battery_type: U8
+  battery_level: U8
+end
+
+@[repr(C)]
+struct XInputKeystroke
+  virtual_key: U16
+  unicode: U16
+  flags: U16
+  user_index: U8
+  hid_code: U8
+end
+
+struct XInputSlot
+  connected: Bool
+  state: XInputState
+  vibration: XInputVibration
+  has_keystroke: Bool
+  pending_keystroke: XInputKeystroke
+end
+
+g_xinput_lock: U32 = 0
+g_xinput_enabled: U32 = 1
+g_xinput_slots: StaticArray[XInputSlot, 4] = StaticArray[XInputSlot, 4].zero()
+
+@[nogc]
+def xinput_set_connected(user_index: U32, connected: Bool) -> Void
+  if user_index >= 4
+    return
+  end
+  abi.spin_lock(&g_xinput_lock)
+  s = &g_xinput_slots[user_index.to_usize]
+  s.connected = connected
+  if s.state.dw_packet_number < 0xFFFFFFFF
+    s.state.dw_packet_number += 1
+  end
+  abi.spin_unlock(&g_xinput_lock)
+end
+
+@[nogc]
+def xinput_inject_gamepad(user_index: U32, gp: XInputGamepad) -> Void
+  if user_index >= 4
+    return
+  end
+  abi.spin_lock(&g_xinput_lock)
+  s = &g_xinput_slots[user_index.to_usize]
+  s.connected = true
+  s.state.gamepad = gp
+  if s.state.dw_packet_number < 0xFFFFFFFF
+    s.state.dw_packet_number += 1
+  end
+  abi.spin_unlock(&g_xinput_lock)
+end
+
+@[nogc]
+def xinput_inject_keystroke(user_index: U32, ks: XInputKeystroke) -> Void
+  if user_index >= 4
+    return
+  end
+  abi.spin_lock(&g_xinput_lock)
+  s = &g_xinput_slots[user_index.to_usize]
+  s.connected = true
+  s.has_keystroke = true
+  s.pending_keystroke = ks
+  abi.spin_unlock(&g_xinput_lock)
+end
+
+@[nogc]
+def xinput_enable_impl(enable: I32) -> Void
+  val: U32 = 0
+  if enable != 0
+    val = 1
+  end
+  (&g_xinput_enabled).atomic_store(val, abi.ord_release)
+end
+
+@[nogc]
+def xinput_get_state_impl(user_index: U32, p_state: Ptr[XInputState]?) -> U32
+  if user_index >= 4
+    return pool.error_device_not_connected
+  end
+  abi.spin_lock(&g_xinput_lock)
+  s = &g_xinput_slots[user_index.to_usize]
+  if !s.connected
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_device_not_connected
+  end
+  if p_state == nil
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_bad_arguments
+  end
+  out = bitcast[Ptr[XInputState]](p_state)
+  if (&g_xinput_enabled).atomic_load(abi.ord_acquire) == 0
+    out.* = XInputState.zero()
+    out.dw_packet_number = s.state.dw_packet_number
+    abi.spin_unlock(&g_xinput_lock)
+    return abi.error_success
+  end
+  out.* = s.state
+  abi.spin_unlock(&g_xinput_lock)
+  abi.error_success
+end
+
+@[nogc]
+def xinput_set_state_impl(user_index: U32, p_vib: Ptr[XInputVibration]?) -> U32
+  if user_index >= 4
+    return pool.error_device_not_connected
+  end
+  abi.spin_lock(&g_xinput_lock)
+  s = &g_xinput_slots[user_index.to_usize]
+  if !s.connected
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_device_not_connected
+  end
+  if p_vib == nil
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_bad_arguments
+  end
+  if (&g_xinput_enabled).atomic_load(abi.ord_acquire) != 0
+    s.vibration = bitcast[Ptr[XInputVibration]](p_vib).*
+  else
+    s.vibration = XInputVibration.zero()
+  end
+  abi.spin_unlock(&g_xinput_lock)
+  abi.error_success
+end
+
+@[nogc]
+def xinput_get_capabilities_impl(user_index: U32, dw_flags: U32, p_caps: Ptr[XInputCapabilities]?) -> U32
+  if user_index >= 4
+    return pool.error_device_not_connected
+  end
+  abi.spin_lock(&g_xinput_lock)
+  if !g_xinput_slots[user_index.to_usize].connected
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_device_not_connected
+  end
+  if p_caps == nil
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_bad_arguments
+  end
+  gp = XInputGamepad.new(0xF3FF, 0xFF, 0xFF, -64, -64, -64, -64)
+  vib = XInputVibration.new(0xFF, 0xFF)
+  bitcast[Ptr[XInputCapabilities]](p_caps).* = XInputCapabilities.new(0x01, 0x01, 0x0004, gp, vib)
+  abi.spin_unlock(&g_xinput_lock)
+  abi.error_success
+end
+
+@[nogc]
+def xinput_get_battery_info_impl(user_index: U32, dev_type: U8, p_bat: Ptr[XInputBatteryInformation]?) -> U32
+  if user_index >= 4
+    return pool.error_device_not_connected
+  end
+  abi.spin_lock(&g_xinput_lock)
+  if !g_xinput_slots[user_index.to_usize].connected
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_device_not_connected
+  end
+  if p_bat == nil
+    abi.spin_unlock(&g_xinput_lock)
+    return pool.error_bad_arguments
+  end
+  bitcast[Ptr[XInputBatteryInformation]](p_bat).* = XInputBatteryInformation.new(0x01, 0x03)
+  abi.spin_unlock(&g_xinput_lock)
+  abi.error_success
+end
+
+@[nogc]
+def xinput_get_keystroke_impl(user_index: U32, dw_res: U32, p_ks: Ptr[XInputKeystroke]?) -> U32
+  if user_index >= 4 and user_index != 0xFF
+    return pool.error_device_not_connected
+  end
+  abi.spin_lock(&g_xinput_lock)
+  start: Usize = 0
+  end_idx: Usize = 4
+  if user_index != 0xFF
+    start = user_index.to_usize
+    end_idx = start + 1
+  end
+  any_conn = false
+  i = start
+  while i < end_idx
+    if g_xinput_slots[i].connected
+      any_conn = true
+      if g_xinput_slots[i].has_keystroke
+        if p_ks == nil
+          abi.spin_unlock(&g_xinput_lock)
+          return pool.error_bad_arguments
+        end
+        bitcast[Ptr[XInputKeystroke]](p_ks).* = g_xinput_slots[i].pending_keystroke
+        g_xinput_slots[i].has_keystroke = false
+        abi.spin_unlock(&g_xinput_lock)
+        return abi.error_success
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_xinput_lock)
+  if any_conn
+    return pool.error_empty
+  end
+  pool.error_device_not_connected
+end
+
+@[nogc]
+def xinput_get_audio_device_ids_impl(
+  user_index: U32,
+  p_render_id: Ptr[U16]?,
+  p_render_cnt: Ptr[U32]?,
+  p_capture_id: Ptr[U16]?,
+  p_capture_cnt: Ptr[U32]?
+) -> U32
+  if user_index >= 4
+    return pool.error_device_not_connected
+  end
+  if p_render_id != nil
+    bitcast[Ptr[U16]](p_render_id)[0] = 0
+  end
+  if p_render_cnt != nil
+    bitcast[Ptr[U32]](p_render_cnt).* = 0
+  end
+  if p_capture_id != nil
+    bitcast[Ptr[U16]](p_capture_id)[0] = 0
+  end
+  if p_capture_cnt != nil
+    bitcast[Ptr[U32]](p_capture_cnt).* = 0
+  end
+  abi.error_success
+end
+
+@[nogc]
+def xinput_get_dsound_guids_impl(user_index: U32, p_render_guid: Ptr[Guid]?, p_capture_guid: Ptr[Guid]?) -> U32
+  if user_index >= 4
+    return pool.error_device_not_connected
+  end
+  if p_render_guid != nil
+    bitcast[Ptr[Guid]](p_render_guid).* = Guid.zero()
+  end
+  if p_capture_guid != nil
+    bitcast[Ptr[Guid]](p_capture_guid).* = Guid.zero()
+  end
+  abi.error_success
+end

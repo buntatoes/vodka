@@ -1,0 +1,345 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka from-scratch wow64win.dll — Win32k 32-bit <-> 64-bit system service
+# thunk descriptor table (`sdwhwin32`) and dispatcher.
+
+import "common/pe_abi" as abi
+import "core/nt_types" as nt
+
+const status_invalid_system_service: I32 = bitcast[I32](0xC000001C.to_u32)
+const win32k_thunk_table_size: Usize = 64
+
+struct Win32kThreadState
+  teb_key: Usize
+  inited: Bool
+  dispatch_count: U64
+  last_syscall_id: U32
+  focus_hwnd: U32
+  active_hwnd: U32
+  cursor_x: I32
+  cursor_y: I32
+  next_handle: U32
+  dc_alloc_count: U32
+  window_count: U32
+  message_posted_count: U32
+end
+
+@[cfg(os = "windows")]
+g_win32k_lock: U32 = 0
+@[cfg(os = "windows")]
+g_win32k_count: Usize = 1
+@[cfg(os = "windows")]
+g_win32k_threads: StaticArray[Win32kThreadState, 64] = StaticArray[Win32kThreadState, 64].zero()
+
+@[cfg(not(os = "windows"))]
+@[thread_local]
+tls_win32k: Win32kThreadState = Win32kThreadState.zero()
+
+@[nogc]
+def ensure_win32k_init(st: Ptr[Win32kThreadState]) -> Ptr[Win32kThreadState]
+  if !st.inited
+    st.inited = true
+    st.next_handle = 0x1001
+  end
+  st
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def get_win32k_state() -> Ptr[Win32kThreadState]
+  key = nt.win_teb_key()
+  if key == 0
+    return ensure_win32k_init(&g_win32k_threads[0])
+  end
+  abi.spin_lock(&g_win32k_lock)
+  count = g_win32k_count
+  i: Usize = 1
+  while i < count
+    if g_win32k_threads[i].teb_key == key
+      abi.spin_unlock(&g_win32k_lock)
+      return ensure_win32k_init(&g_win32k_threads[i])
+    end
+    i += 1
+  end
+  if count < 64
+    g_win32k_threads[count].teb_key = key
+    g_win32k_count = count + 1
+    abi.spin_unlock(&g_win32k_lock)
+    return ensure_win32k_init(&g_win32k_threads[count])
+  end
+  abi.spin_unlock(&g_win32k_lock)
+  ensure_win32k_init(&g_win32k_threads[0])
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def get_win32k_state() -> Ptr[Win32kThreadState]
+  ensure_win32k_init(&tls_win32k)
+end
+
+@[nogc]
+def thunk_ok(_args32: Ptr[U32]?) -> I32
+  abi.status_success
+end
+
+@[nogc]
+def thunk_require_arg0(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0
+    return abi.status_invalid_parameter
+  end
+  abi.status_success
+end
+
+@[nogc]
+def thunk_nt_user_get_dc(_args32: Ptr[U32]?) -> I32
+  ws = get_win32k_state()
+  ws.dc_alloc_count += 1
+  ws.next_handle += 4
+  bitcast[I32](ws.next_handle)
+end
+
+@[nogc]
+def thunk_nt_user_release_dc(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[1] == 0
+    return abi.status_invalid_parameter
+  end
+  ws = get_win32k_state()
+  if ws.dc_alloc_count > 0
+    ws.dc_alloc_count -= 1
+  end
+  1
+end
+
+@[nogc]
+def thunk_nt_user_create_window_ex(_args32: Ptr[U32]?) -> I32
+  ws = get_win32k_state()
+  ws.window_count += 1
+  ws.next_handle += 4
+  ws.active_hwnd = ws.next_handle
+  bitcast[I32](ws.next_handle)
+end
+
+@[nogc]
+def thunk_nt_user_destroy_window(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0
+    return abi.status_invalid_parameter
+  end
+  ws = get_win32k_state()
+  if ws.window_count > 0
+    ws.window_count -= 1
+  end
+  if ws.focus_hwnd == args[0]
+    ws.focus_hwnd = 0
+  end
+  if ws.active_hwnd == args[0]
+    ws.active_hwnd = 0
+  end
+  1
+end
+
+@[nogc]
+def thunk_nt_user_set_focus(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  ws = get_win32k_state()
+  prev = ws.focus_hwnd
+  ws.focus_hwnd = args[0]
+  bitcast[I32](prev)
+end
+
+@[nogc]
+def thunk_nt_user_get_focus(_args32: Ptr[U32]?) -> I32
+  bitcast[I32](get_win32k_state().focus_hwnd)
+end
+
+@[nogc]
+def thunk_nt_user_post_message(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0
+    return abi.status_invalid_parameter
+  end
+  ws = get_win32k_state()
+  ws.message_posted_count += 1
+  1
+end
+
+@[nogc]
+def thunk_nt_user_get_system_metrics(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  match args[0]
+    when 0
+      1920
+    when 1
+      1080
+    when 80
+      1
+    else
+      0
+  end
+end
+
+@[nogc]
+def thunk_nt_user_set_cursor_pos(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  ws = get_win32k_state()
+  ws.cursor_x = bitcast[I32](args[0])
+  ws.cursor_y = bitcast[I32](args[1])
+  1
+end
+
+@[nogc]
+def thunk_nt_user_get_cursor_pos(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0
+    return abi.status_invalid_parameter
+  end
+  1
+end
+
+@[nogc]
+def thunk_nt_gdi_create_compatible_dc(_args32: Ptr[U32]?) -> I32
+  ws = get_win32k_state()
+  ws.dc_alloc_count += 1
+  ws.next_handle += 4
+  bitcast[I32](ws.next_handle)
+end
+
+@[nogc]
+def thunk_nt_gdi_delete_object_app(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  if args[0] == 0
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def thunk_nt_gdi_get_device_caps(args32: Ptr[U32]?) -> I32
+  if args32 == nil
+    return abi.status_invalid_parameter
+  end
+  args = bitcast[Ptr[U32]](args32)
+  match args[1]
+    when 8
+      1920
+    when 10
+      1080
+    when 12
+      32
+    when 88
+      96
+    when 90
+      96
+    else
+      0
+  end
+end
+
+g_handlers_lock: U32 = 0
+g_handlers_ready: Bool = false
+g_win32k_handlers: StaticArray[@[nogc] Fn(Ptr[U32]?) -> I32, 64] = StaticArray[@[nogc] Fn(Ptr[U32]?) -> I32, 64].zero()
+
+@[nogc]
+def ensure_handlers_ready() -> Void
+  if g_handlers_ready
+    return
+  end
+  abi.spin_lock(&g_handlers_lock)
+  if !g_handlers_ready
+    i: Usize = 0
+    while i < 64
+      g_win32k_handlers[i] = &thunk_ok
+      i += 1
+    end
+    g_win32k_handlers[0] = &thunk_nt_user_get_dc
+    g_win32k_handlers[1] = &thunk_nt_user_release_dc
+    g_win32k_handlers[2] = &thunk_nt_user_create_window_ex
+    g_win32k_handlers[3] = &thunk_nt_user_destroy_window
+    g_win32k_handlers[8] = &thunk_nt_user_post_message
+    g_win32k_handlers[10] = &thunk_nt_user_get_system_metrics
+    g_win32k_handlers[11] = &thunk_require_arg0
+    g_win32k_handlers[12] = &thunk_require_arg0
+    g_win32k_handlers[13] = &thunk_nt_user_set_focus
+    g_win32k_handlers[14] = &thunk_nt_user_get_focus
+    g_win32k_handlers[16] = &thunk_nt_user_get_cursor_pos
+    g_win32k_handlers[17] = &thunk_nt_user_set_cursor_pos
+    g_win32k_handlers[32] = &thunk_nt_gdi_create_compatible_dc
+    g_win32k_handlers[33] = &thunk_nt_gdi_delete_object_app
+    g_win32k_handlers[36] = &thunk_nt_gdi_get_device_caps
+    g_handlers_ready = true
+  end
+  abi.spin_unlock(&g_handlers_lock)
+end
+
+@[export("sdwhwin32")]
+g_sdwhwin32: StaticArray[Usize, 64] = [
+  0x57321000, 0x57321001, 0x57321002, 0x57321003, 0x57321004, 0x57321005, 0x57321006, 0x57321007,
+  0x57321008, 0x57321009, 0x5732100A, 0x5732100B, 0x5732100C, 0x5732100D, 0x5732100E, 0x5732100F,
+  0x57321010, 0x57321011, 0x57321012, 0x57321013, 0x57321014, 0x57321015, 0x57321016, 0x57321017,
+  0x57321018, 0x57321019, 0x5732101A, 0x5732101B, 0x5732101C, 0x5732101D, 0x5732101E, 0x5732101F,
+  0x57321020, 0x57321021, 0x57321022, 0x57321023, 0x57321024, 0x57321025, 0x57321026, 0x57321027,
+  0x57321028, 0x57321029, 0x5732102A, 0x5732102B, 0x5732102C, 0x5732102D, 0x5732102E, 0x5732102F,
+  0x57321030, 0x57321031, 0x57321032, 0x57321033, 0x57321034, 0x57321035, 0x57321036, 0x57321037,
+  0x57321038, 0x57321039, 0x5732103A, 0x5732103B, 0x5732103C, 0x5732103D, 0x5732103E, 0x5732103F
+]
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("Wow64Win32Dispatch")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_win32_dispatch(syscall_id: U32, args32: Ptr[U32]?) -> I32
+  ws = get_win32k_state()
+  ws.dispatch_count += 1
+  ws.last_syscall_id = syscall_id
+
+  idx = (syscall_id & 0x0FFF).to_usize
+  if idx >= win32k_thunk_table_size
+    return status_invalid_system_service
+  end
+  ensure_handlers_ready()
+  cb = g_win32k_handlers[idx]
+  cb(args32)
+end
+
+@[export("Wow64Win32GetTableSize")]
+@[callconv("winapi")]
+@[nogc]
+def wow64_win32_get_table_size() -> U32
+  win32k_thunk_table_size.to_u32
+end

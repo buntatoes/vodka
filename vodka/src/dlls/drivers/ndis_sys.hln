@@ -1,0 +1,615 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Windows NDIS 6.50 kernel driver (ndis.sys).
+# Implements NDIS pool memory, events, spinlocks, miniport & protocol driver
+# registration, configuration store, NetBufferList pools, and timers.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "drivers/drv_util" as drv
+
+@[repr(C)]
+struct NdisEvent
+  signaled: U32
+  reserved: U32
+end
+
+@[repr(C)]
+struct NdisSpinLock
+  spin_lock: U32
+  old_irql: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct NdisConfigurationParameter
+  parameter_type: U32
+  integer_data: U32
+  string_data: drv.DrvUnicodeString
+end
+
+@[repr(C)]
+struct NetBuffer
+  next_nb: Ptr[NetBuffer]?
+  current_mdl: Ptr[drv.DrvMdl]?
+  current_mdl_offset: U32
+  data_length: U32
+  mdl_chain: Ptr[drv.DrvMdl]?
+  data_offset: U32
+end
+
+@[repr(C)]
+struct NetBufferList
+  next_nbl: Ptr[NetBufferList]?
+  first_net_buffer: Ptr[NetBuffer]?
+  context: Ptr[Void]?
+  nbl_pool_handle: Ptr[Void]?
+  status: I32
+  nbl_flags: U32
+end
+
+const max_drivers: Usize = 16
+const max_nbl_pools: Usize = 16
+const max_nbls: Usize = 64
+
+struct NblSlot
+  in_use: Bool
+  nbl: NetBufferList
+  nb: NetBuffer
+end
+
+g_lock: U32 = 0
+const mem_slot_size: Usize = 4096
+const mem_slot_count: Usize = 64
+g_mem_guard: U32 = 0
+g_mem_in_use: StaticArray[Bool, 64] = StaticArray[Bool, 64].zero()
+g_mem_tags: StaticArray[U32, 64] = StaticArray[U32, 64].zero()
+g_mem_sizes: StaticArray[Usize, 64] = StaticArray[Usize, 64].zero()
+g_mem_storage: StaticArray[U8, 262144] = StaticArray[U8, 262144].zero()
+
+g_miniports: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_protocols: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_configs: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_nbl_pools: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_nbls: StaticArray[NblSlot, 64] = StaticArray[NblSlot, 64].zero()
+g_rx_indications: U32 = 0
+g_tx_completions: U32 = 0
+g_cfg_param: NdisConfigurationParameter = NdisConfigurationParameter.zero()
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def ndis_spin_pause() -> Void
+  asm("pause")
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def ndis_spin_pause() -> Void
+  asm("pause")
+end
+
+@[cfg(arch = "aarch64")]
+@[nogc]
+def ndis_spin_pause() -> Void
+  asm("yield")
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def dll_main(_hinst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DriverEntry")]
+@[callconv("winapi")]
+@[nogc]
+def driver_entry(driver_object: Ptr[drv.DrvDriverObject]?, registry_path: Ptr[drv.DrvUnicodeString]?) -> I32
+  drv.default_driver_entry(driver_object, registry_path)
+end
+
+@[export("NdisGetVersion")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_get_version() -> U32
+  0x00060032
+end
+
+@[export("NdisAllocateMemoryWithTag")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_allocate_memory_with_tag(virtual_address: Ptr[Ptr[Void]?]?, length: U32, tag: U32) -> I32
+  if virtual_address == nil
+    return drv.ndis_status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](virtual_address)
+  p = drv.fixed_pool_alloc(&g_mem_guard, &g_mem_in_use[0], &g_mem_tags[0], &g_mem_sizes[0], &g_mem_storage[0], mem_slot_size, mem_slot_count, length.to_usize, tag)
+  if p == nil
+    out.* = nil
+    return drv.ndis_status_resources
+  end
+  out.* = bitcast[Ptr[Void]?](p)
+  drv.ndis_status_success
+end
+
+@[export("NdisAllocateMemoryWithTagPriority")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_allocate_memory_with_tag_priority(_ndis_handle: Ptr[Void]?, length: U32, tag: U32, _priority: U32) -> Ptr[Void]?
+  p = drv.fixed_pool_alloc(&g_mem_guard, &g_mem_in_use[0], &g_mem_tags[0], &g_mem_sizes[0], &g_mem_storage[0], mem_slot_size, mem_slot_count, length.to_usize, tag)
+  if p == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](p)
+end
+
+@[export("NdisFreeMemory")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_free_memory(virtual_address: Ptr[Void]?, _length: U32, _flags: U32) -> Void
+  _ = drv.fixed_pool_free(&g_mem_guard, &g_mem_in_use[0], &g_mem_tags[0], &g_mem_sizes[0], &g_mem_storage[0], mem_slot_size, mem_slot_count, virtual_address)
+end
+
+@[export("NdisZeroMemory")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_zero_memory(destination: Ptr[U8]?, length: U32) -> Void
+  if destination != nil
+    st.mem_zero(bitcast[Ptr[U8]](destination), length.to_usize)
+  end
+end
+
+@[export("NdisMoveMemory")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_move_memory(destination: Ptr[U8]?, source: Ptr[U8]?, length: U32) -> Void
+  if destination == nil or source == nil or length == 0
+    return
+  end
+  dst = bitcast[Ptr[U8]](destination)
+  src = bitcast[Ptr[U8]](source)
+  n = length.to_usize
+  d_addr = bitcast[Usize](dst)
+  s_addr = bitcast[Usize](src)
+  if d_addr < s_addr or d_addr >= s_addr + n
+    st.mem_copy(dst, src, n)
+  else
+    i = n
+    while i > 0
+      i -= 1
+      dst[i] = src[i]
+    end
+  end
+end
+
+@[export("NdisEqualMemory")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_equal_memory(source1: Ptr[U8]?, source2: Ptr[U8]?, length: U32) -> U32
+  if source1 == nil or source2 == nil
+    return 0
+  end
+  if st.mem_eql(bitcast[Ptr[U8]](source1), bitcast[Ptr[U8]](source2), length.to_usize)
+    return 1
+  end
+  0
+end
+
+@[export("NdisInitializeEvent")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_initialize_event(event: Ptr[NdisEvent]?) -> Void
+  if event != nil
+    bitcast[Ptr[NdisEvent]](event).* = NdisEvent.zero()
+  end
+end
+
+@[export("NdisSetEvent")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_set_event(event: Ptr[NdisEvent]?) -> Void
+  if event != nil
+    bitcast[Ptr[NdisEvent]](event).signaled = 1
+  end
+end
+
+@[export("NdisResetEvent")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_reset_event(event: Ptr[NdisEvent]?) -> Void
+  if event != nil
+    bitcast[Ptr[NdisEvent]](event).signaled = 0
+  end
+end
+
+@[export("NdisWaitEvent")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_wait_event(event: Ptr[NdisEvent]?, _ms_to_wait: U32) -> U8
+  if event == nil
+    return 0
+  end
+  if bitcast[Ptr[NdisEvent]](event).signaled != 0
+    return 1
+  end
+  0
+end
+
+@[export("NdisAllocateSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_allocate_spin_lock(spin_lock: Ptr[NdisSpinLock]?) -> Void
+  if spin_lock != nil
+    bitcast[Ptr[NdisSpinLock]](spin_lock).* = NdisSpinLock.zero()
+  end
+end
+
+@[export("NdisFreeSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_free_spin_lock(spin_lock: Ptr[NdisSpinLock]?) -> Void
+  if spin_lock != nil
+    bitcast[Ptr[NdisSpinLock]](spin_lock).* = NdisSpinLock.zero()
+  end
+end
+
+@[export("NdisAcquireSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_acquire_spin_lock(spin_lock: Ptr[NdisSpinLock]?) -> Void
+  if spin_lock == nil
+    return
+  end
+  sl = bitcast[Ptr[NdisSpinLock]](spin_lock)
+  sl.old_irql = drv.raise_irql(drv.dispatch_level)
+  while (&sl.spin_lock).atomic_xchg(1.to_u32, abi.ord_acquire) != 0
+    ndis_spin_pause()
+  end
+end
+
+@[export("NdisReleaseSpinLock")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_release_spin_lock(spin_lock: Ptr[NdisSpinLock]?) -> Void
+  if spin_lock == nil
+    return
+  end
+  sl = bitcast[Ptr[NdisSpinLock]](spin_lock)
+  prev = sl.old_irql
+  (&sl.spin_lock).atomic_store(0.to_u32, abi.ord_release)
+  drv.lower_irql(prev)
+end
+
+@[export("NdisMRegisterMiniportDriver")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_m_register_miniport_driver(
+  _drv_obj: Ptr[drv.DrvDriverObject]?,
+  _reg_path: Ptr[drv.DrvUnicodeString]?,
+  _miniport_ctx: Ptr[Void]?,
+  _chars: Ptr[Void]?,
+  ndis_miniport_driver_handle: Ptr[Ptr[Void]?]?
+) -> I32
+  if ndis_miniport_driver_handle == nil
+    return drv.ndis_status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ndis_miniport_driver_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_drivers
+    if !g_miniports[idx]
+      g_miniports[idx] = true
+      out.* = bitcast[Ptr[Void]?](0x4E4D0001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.ndis_status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.ndis_status_resources
+end
+
+@[export("NdisMDeregisterMiniportDriver")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_m_deregister_miniport_driver(handle: Ptr[Void]?) -> Void
+  if handle == nil
+    return
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x4E4D0001
+    return
+  end
+  idx = raw - 0x4E4D0001
+  abi.spin_lock(&g_lock)
+  if idx < max_drivers
+    g_miniports[idx] = false
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("NdisMSetMiniportAttributes")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_m_set_miniport_attributes(_handle: Ptr[Void]?, _attrs: Ptr[Void]?) -> I32
+  drv.ndis_status_success
+end
+
+@[export("NdisMIndicateReceiveNetBufferLists")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_m_indicate_receive_net_buffer_lists(
+  _handle: Ptr[Void]?,
+  _nbls: Ptr[NetBufferList]?,
+  _port_num: U32,
+  number_of_nbls: U32,
+  _flags: U32
+) -> Void
+  abi.spin_lock(&g_lock)
+  g_rx_indications += number_of_nbls
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("NdisMSendNetBufferListsComplete")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_m_send_net_buffer_lists_complete(_handle: Ptr[Void]?, nbls: Ptr[NetBufferList]?, _flags: U32) -> Void
+  cur = nbls
+  count: U32 = 0
+  while cur != nil
+    n = bitcast[Ptr[NetBufferList]](cur)
+    n.status = drv.ndis_status_success
+    count += 1
+    cur = n.next_nbl
+  end
+  abi.spin_lock(&g_lock)
+  g_tx_completions += count
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("NdisRegisterProtocolDriver")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_register_protocol_driver(
+  _proto_ctx: Ptr[Void]?,
+  _chars: Ptr[Void]?,
+  ndis_protocol_handle: Ptr[Ptr[Void]?]?
+) -> I32
+  if ndis_protocol_handle == nil
+    return drv.ndis_status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ndis_protocol_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_drivers
+    if !g_protocols[idx]
+      g_protocols[idx] = true
+      out.* = bitcast[Ptr[Void]?](0x4E500001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.ndis_status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.ndis_status_resources
+end
+
+@[export("NdisDeregisterProtocolDriver")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_deregister_protocol_driver(handle: Ptr[Void]?) -> Void
+  if handle == nil
+    return
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x4E500001
+    return
+  end
+  idx = raw - 0x4E500001
+  abi.spin_lock(&g_lock)
+  if idx < max_drivers
+    g_protocols[idx] = false
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("NdisOpenConfigurationEx")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_open_configuration_ex(_cfg_obj: Ptr[Void]?, configuration_handle: Ptr[Ptr[Void]?]?) -> I32
+  if configuration_handle == nil
+    return drv.ndis_status_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](configuration_handle)
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_drivers
+    if !g_configs[idx]
+      g_configs[idx] = true
+      out.* = bitcast[Ptr[Void]?](0x4E430001 + idx)
+      abi.spin_unlock(&g_lock)
+      return drv.ndis_status_success
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  drv.ndis_status_resources
+end
+
+@[export("NdisReadConfiguration")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_read_configuration(
+  status_out: Ptr[I32]?,
+  parameter_value: Ptr[Ptr[NdisConfigurationParameter]?]?,
+  _cfg_handle: Ptr[Void]?,
+  keyword: Ptr[drv.DrvUnicodeString]?,
+  _param_type: U32
+) -> Void
+  if keyword != nil
+    kw = bitcast[Ptr[drv.DrvUnicodeString]](keyword)
+    if drv.unicode_eql_ascii_icase(kw, "MTU") or drv.unicode_eql_ascii_icase(kw, "*JumboPacket")
+      g_cfg_param.parameter_type = 0
+      g_cfg_param.integer_data = 1500
+      if parameter_value != nil
+        bitcast[Ptr[Ptr[NdisConfigurationParameter]?]](parameter_value).* = bitcast[Ptr[NdisConfigurationParameter]?](&g_cfg_param)
+      end
+      if status_out != nil
+        bitcast[Ptr[I32]](status_out).* = drv.ndis_status_success
+      end
+      return
+    end
+  end
+  if parameter_value != nil
+    bitcast[Ptr[Ptr[NdisConfigurationParameter]?]](parameter_value).* = nil
+  end
+  if status_out != nil
+    bitcast[Ptr[I32]](status_out).* = drv.ndis_status_failure
+  end
+end
+
+@[export("NdisCloseConfiguration")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_close_configuration(handle: Ptr[Void]?) -> Void
+  if handle == nil
+    return
+  end
+  raw = bitcast[Usize](handle)
+  if raw < 0x4E430001
+    return
+  end
+  idx = raw - 0x4E430001
+  abi.spin_lock(&g_lock)
+  if idx < max_drivers
+    g_configs[idx] = false
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("NdisGetCurrentSystemTime")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_get_current_system_time(system_time: Ptr[I64]?) -> Void
+  if system_time != nil
+    bitcast[Ptr[I64]](system_time).* = bitcast[I64](drv.next_kernel_time_100ns())
+  end
+end
+
+@[export("NdisGetSystemUpTimeEx")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_get_system_up_time_ex(uptime_ms: Ptr[I64]?) -> Void
+  if uptime_ms != nil
+    bitcast[Ptr[I64]](uptime_ms).* = (drv.next_kernel_time_100ns() / 10000).to_i64
+  end
+end
+
+@[export("NdisStallExecution")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_stall_execution(microseconds: U32) -> Void
+  lim = microseconds
+  if lim > 1000
+    lim = 1000
+  end
+  i: U32 = 0
+  while i < lim
+    ndis_spin_pause()
+    i += 1
+  end
+end
+
+@[export("NdisAllocateNetBufferListPool")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_allocate_net_buffer_list_pool(_handle: Ptr[Void]?, _params: Ptr[Void]?) -> Ptr[Void]?
+  abi.spin_lock(&g_lock)
+  idx: Usize = 0
+  while idx < max_nbl_pools
+    if !g_nbl_pools[idx]
+      g_nbl_pools[idx] = true
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[Void]?](0x4E420001 + idx)
+    end
+    idx += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[export("NdisFreeNetBufferListPool")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_free_net_buffer_list_pool(pool_handle: Ptr[Void]?) -> Void
+  if pool_handle == nil
+    return
+  end
+  raw = bitcast[Usize](pool_handle)
+  if raw < 0x4E420001
+    return
+  end
+  idx = raw - 0x4E420001
+  abi.spin_lock(&g_lock)
+  if idx < max_nbl_pools
+    g_nbl_pools[idx] = false
+  end
+  abi.spin_unlock(&g_lock)
+end
+
+@[export("NdisAllocateNetBufferAndNetBufferList")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_allocate_net_buffer_and_net_buffer_list(
+  pool_handle: Ptr[Void]?,
+  _ctx_sz: U16,
+  _ctx_bf: U16,
+  mdl_chain: Ptr[drv.DrvMdl]?,
+  data_offset: U32,
+  data_length: Usize
+) -> Ptr[NetBufferList]?
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_nbls
+    slot = &g_nbls[i]
+    if !slot.in_use
+      st.mem_zero(bitcast[Ptr[U8]](slot), sizeof[NblSlot]())
+      slot.in_use = true
+      slot.nb.current_mdl = mdl_chain
+      slot.nb.mdl_chain = mdl_chain
+      slot.nb.data_offset = data_offset
+      slot.nb.data_length = data_length.to_u32
+      slot.nbl.first_net_buffer = bitcast[Ptr[NetBuffer]?](&slot.nb)
+      slot.nbl.nbl_pool_handle = pool_handle
+      slot.nbl.status = drv.ndis_status_success
+      abi.spin_unlock(&g_lock)
+      return bitcast[Ptr[NetBufferList]?](&slot.nbl)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+  nil
+end
+
+@[export("NdisFreeNetBufferList")]
+@[callconv("winapi")]
+@[nogc]
+def ndis_free_net_buffer_list(net_buffer_list: Ptr[NetBufferList]?) -> Void
+  if net_buffer_list == nil
+    return
+  end
+  addr = bitcast[Usize](net_buffer_list)
+  abi.spin_lock(&g_lock)
+  i: Usize = 0
+  while i < max_nbls
+    slot = &g_nbls[i]
+    if slot.in_use and bitcast[Usize](&slot.nbl) == addr
+      slot.in_use = false
+      abi.spin_unlock(&g_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_lock)
+end

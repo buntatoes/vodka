@@ -2190,8 +2190,8 @@ test "contract: WinHTTP stops on Content-Length without waiting for EOF, handles
                     const r2 = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nREADY";
                     _ = std.c.send(c2, r2.ptr, r2.len, 0);
                     while (!ctx.stop.load(.acquire)) {
-                        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 5_000_000 };
-                        _ = std.os.linux.nanosleep(&ts, null);
+                        var ts = std.c.timespec{ .sec = 0, .nsec = 5_000_000 };
+                        _ = std.c.nanosleep(&ts, null);
                     }
                     _ = std.c.close(c2);
                 }
@@ -2247,8 +2247,8 @@ test "contract: OpenThread returns a real waitable handle by TID that blocks Wai
         fn entry(param: ?*anyopaque) callconv(win_cc) u32 {
             const t: *Task = @ptrCast(@alignCast(param.?));
             while (t.gate.load(.acquire) == 0) {
-                var ts = std.os.linux.timespec{ .sec = 0, .nsec = 2_000_000 };
-                _ = std.os.linux.nanosleep(&ts, null);
+                var ts = std.c.timespec{ .sec = 0, .nsec = 2_000_000 };
+                _ = std.c.nanosleep(&ts, null);
             }
             t.result.store(0xCAFE_1234, .release);
             return 42;

@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ETW, WMI Tracing & EventLog engine for advapi32.dll and sechost.dll.
+
+import "common/pe_abi" as abi
+import "core/sec_types" as st
+import "core/sec_crypto" as scry
+
+const event_activity_ctrl_get_id: U32 = 1
+const event_activity_ctrl_set_id: U32 = 2
+const event_activity_ctrl_create_id: U32 = 3
+const event_activity_ctrl_get_set_id: U32 = 4
+const event_activity_ctrl_create_set_id: U32 = 5
+
+const max_etw_providers: Usize = 64
+const etw_handle_base: U64 = 0x5E000001
+const max_trace_sessions: Usize = 32
+const trace_handle_base: U64 = 0x5F000001
+const max_event_sources: Usize = 32
+const evtsrc_handle_base: Usize = 0x5D000001
+
+@[repr(C)]
+struct EventDescriptor
+  id: U16
+  version: U8
+  channel: U8
+  level: U8
+  opcode: U8
+  task: U16
+  keyword: U64
+end
+
+struct EtwProviderSlot
+  in_use: Bool
+  provider_id: Guid
+  enabled: Bool
+  level: U8
+  keyword: U64
+  events_written: U64
+end
+
+struct TraceSessionSlot
+  in_use: Bool
+  name_len: U8
+  name: StaticArray[U8, 64]
+  enable_level: U8
+  enable_flags: U32
+end
+
+struct EventSourceSlot
+  in_use: Bool
+  name_len: U8
+  name: StaticArray[U8, 64]
+  events_reported: U32
+end
+
+g_etw_lock: U32 = 0
+g_etw_providers: StaticArray[EtwProviderSlot, 64] = StaticArray[EtwProviderSlot, 64].zero()
+g_trace_sessions: StaticArray[TraceSessionSlot, 32] = StaticArray[TraceSessionSlot, 32].zero()
+g_event_sources: StaticArray[EventSourceSlot, 32] = StaticArray[EventSourceSlot, 32].zero()
+g_current_activity_id: Guid = Guid.zero()
+g_total_event_log_reports: U32 = 0
+
+@[nogc]
+def random_guid() -> Guid
+  bytes = StaticArray[U8, 16].zero()
+  scry.fill_crypto_random(&bytes[0], 16)
+  bytes[6] = (bytes[6] & 0x0F) | 0x40
+  bytes[8] = (bytes[8] & 0x3F) | 0x80
+  d4: StaticArray[U8, 8] = [
+    bytes[8], bytes[9], bytes[10], bytes[11],
+    bytes[12], bytes[13], bytes[14], bytes[15]
+  ]
+  Guid.new(
+    st.read_u32_le(&bytes[0]),
+    st.read_u16_le(&bytes[4]),
+    st.read_u16_le(&bytes[6]),
+    d4
+  )
+end
+
+@[nogc]
+def event_register(provider_id: Ptr[Guid]?, out_handle: Ptr[U64]?) -> U32
+  if provider_id == nil or out_handle == nil
+    return st.error_invalid_parameter.to_u32
+  end
+  pid = bitcast[Ptr[Guid]](provider_id)
+  out = bitcast[Ptr[U64]](out_handle)
+  abi.spin_lock(&g_etw_lock)
+  i: Usize = 0
+  while i < max_etw_providers
+    if !g_etw_providers[i].in_use
+      s = &g_etw_providers[i]
+      s.* = EtwProviderSlot.zero()
+      s.in_use = true
+      s.provider_id = pid.*
+      s.enabled = true
+      s.level = 5
+      s.keyword = 0xFFFFFFFFFFFFFFFF.to_u64
+      s.events_written = 0
+      out.* = etw_handle_base + i.to_u64
+      abi.spin_unlock(&g_etw_lock)
+      return st.error_success.to_u32
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_etw_lock)
+  st.error_not_enough_memory.to_u32
+end
+
+@[nogc]
+def event_unregister(reg_handle: U64) -> U32
+  if reg_handle < etw_handle_base
+    return st.error_invalid_handle.to_u32
+  end
+  idx = (reg_handle - etw_handle_base).to_usize
+  if idx >= max_etw_providers
+    return st.error_invalid_handle.to_u32
+  end
+  abi.spin_lock(&g_etw_lock)
+  rc = st.error_invalid_handle.to_u32
+  if g_etw_providers[idx].in_use
+    g_etw_providers[idx].in_use = false
+    rc = st.error_success.to_u32
+  end
+  abi.spin_unlock(&g_etw_lock)
+  rc
+end
+
+@[nogc]
+def event_provider_enabled(reg_handle: U64, level: U8, keyword: U64) -> U8
+  if reg_handle < etw_handle_base
+    return 0
+  end
+  idx = (reg_handle - etw_handle_base).to_usize
+  if idx >= max_etw_providers
+    return 0
+  end
+  abi.spin_lock(&g_etw_lock)
+  slot = &g_etw_providers[idx]
+  res: U8 = 1
+  if !slot.in_use or !slot.enabled
+    res = 0
+  elsif level > slot.level and slot.level != 0
+    res = 0
+  elsif keyword != 0 and (keyword & slot.keyword) == 0
+    res = 0
+  end
+  abi.spin_unlock(&g_etw_lock)
+  res
+end
+
+@[nogc]
+def event_enabled(reg_handle: U64, desc: Ptr[EventDescriptor]?) -> U8
+  if desc == nil
+    return 0
+  end
+  d = bitcast[Ptr[EventDescriptor]](desc)
+  event_provider_enabled(reg_handle, d.level, d.keyword)
+end
+
+@[nogc]
+def event_write(reg_handle: U64) -> U32
+  if reg_handle < etw_handle_base
+    return st.error_invalid_handle.to_u32
+  end
+  idx = (reg_handle - etw_handle_base).to_usize
+  if idx >= max_etw_providers
+    return st.error_invalid_handle.to_u32
+  end
+  abi.spin_lock(&g_etw_lock)
+  rc = st.error_invalid_handle.to_u32
+  if g_etw_providers[idx].in_use
+    g_etw_providers[idx].events_written += 1
+    rc = st.error_success.to_u32
+  end
+  abi.spin_unlock(&g_etw_lock)
+  rc
+end
+
+@[nogc]
+def event_activity_id_control(control_code: U32, activity_id: Ptr[Guid]?) -> U32
+  if activity_id == nil
+    return st.error_invalid_parameter.to_u32
+  end
+  id = bitcast[Ptr[Guid]](activity_id)
+  if control_code == event_activity_ctrl_create_id
+    id.* = random_guid()
+    return st.error_success.to_u32
+  elsif control_code == event_activity_ctrl_create_set_id
+    next_id = random_guid()
+    abi.spin_lock(&g_etw_lock)
+    prev = g_current_activity_id
+    g_current_activity_id = next_id
+    abi.spin_unlock(&g_etw_lock)
+    id.* = prev
+    return st.error_success.to_u32
+  end
+  abi.spin_lock(&g_etw_lock)
+  rc = st.error_success.to_u32
+  match control_code
+  when 1
+    id.* = g_current_activity_id
+  when 2
+    g_current_activity_id = id.*
+  when 4
+    prev = g_current_activity_id
+    g_current_activity_id = id.*
+    id.* = prev
+  else
+    rc = st.error_invalid_parameter.to_u32
+  end
+  abi.spin_unlock(&g_etw_lock)
+  rc
+end
+
+@[nogc]
+def register_event_source_span(src_name: ByteSpan) -> Usize
+  if src_name.len == 0
+    return 0
+  end
+  abi.spin_lock(&g_etw_lock)
+  i: Usize = 0
+  while i < max_event_sources
+    if !g_event_sources[i].in_use
+      s = &g_event_sources[i]
+      s.* = EventSourceSlot.zero()
+      s.in_use = true
+      n = st.min_usize(src_name.len, 64)
+      if n > 0 and src_name.ptr != nil
+        st.mem_copy(&s.name[0], bitcast[Ptr[U8]](src_name.ptr), n)
+      end
+      s.name_len = n.to_u8
+      abi.spin_unlock(&g_etw_lock)
+      return evtsrc_handle_base + i
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_etw_lock)
+  0
+end
+
+@[nogc]
+def deregister_event_source(h: Usize) -> Bool
+  if h < evtsrc_handle_base
+    return false
+  end
+  idx = h - evtsrc_handle_base
+  if idx >= max_event_sources
+    return false
+  end
+  abi.spin_lock(&g_etw_lock)
+  res = false
+  if g_event_sources[idx].in_use
+    g_event_sources[idx].in_use = false
+    res = true
+  end
+  abi.spin_unlock(&g_etw_lock)
+  res
+end
+
+@[nogc]
+def report_event(h: Usize) -> Bool
+  if h < evtsrc_handle_base
+    return false
+  end
+  idx = h - evtsrc_handle_base
+  if idx >= max_event_sources
+    return false
+  end
+  abi.spin_lock(&g_etw_lock)
+  res = false
+  if g_event_sources[idx].in_use
+    g_event_sources[idx].events_reported += 1
+    _ = (&g_total_event_log_reports).atomic_add(1.to_u32, abi.ord_monotonic)
+    res = true
+  end
+  abi.spin_unlock(&g_etw_lock)
+  res
+end
+
+@[nogc]
+def start_trace_span(out_handle: Ptr[U64]?, name: ByteSpan) -> U32
+  if out_handle == nil or name.len == 0
+    return st.error_invalid_parameter.to_u32
+  end
+  abi.spin_lock(&g_etw_lock)
+  i: Usize = 0
+  while i < max_trace_sessions
+    if !g_trace_sessions[i].in_use
+      s = &g_trace_sessions[i]
+      s.* = TraceSessionSlot.zero()
+      s.in_use = true
+      s.enable_level = 4
+      s.enable_flags = 0xFFFFFFFF
+      n = st.min_usize(name.len, 64)
+      if n > 0 and name.ptr != nil
+        st.mem_copy(&s.name[0], bitcast[Ptr[U8]](name.ptr), n)
+      end
+      s.name_len = n.to_u8
+      bitcast[Ptr[U64]](out_handle).* = trace_handle_base + i.to_u64
+      abi.spin_unlock(&g_etw_lock)
+      return st.error_success.to_u32
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_etw_lock)
+  st.error_not_enough_memory.to_u32
+end
+
+@[nogc]
+def stop_trace(handle: U64, has_name: Bool, name: ByteSpan) -> U32
+  abi.spin_lock(&g_etw_lock)
+  if handle >= trace_handle_base
+    idx = (handle - trace_handle_base).to_usize
+    if idx < max_trace_sessions and g_trace_sessions[idx].in_use
+      g_trace_sessions[idx].in_use = false
+      abi.spin_unlock(&g_etw_lock)
+      return st.error_success.to_u32
+    end
+  end
+  if has_name
+    i: Usize = 0
+    while i < max_trace_sessions
+      s = &g_trace_sessions[i]
+      if s.in_use
+        ssp = st.span_new(bitcast[Ptr[U8]?](&s.name[0]), s.name_len.to_usize)
+        if st.span_eql_icase(ssp, name)
+          s.in_use = false
+          abi.spin_unlock(&g_etw_lock)
+          return st.error_success.to_u32
+        end
+      end
+      i += 1
+    end
+  end
+  abi.spin_unlock(&g_etw_lock)
+  st.error_not_found.to_u32
+end

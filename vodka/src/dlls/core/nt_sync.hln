@@ -1,0 +1,801 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# NT Synchronization Primitives (SRWLOCK, CRITICAL_SECTION, CONDITION_VARIABLE, INIT_ONCE,
+# WaitOnAddress) and Kernel Object Handle Table (Events, Mutants, Semaphores).
+
+import "common/pe_abi" as abi
+import "core/nt_types" as ntt
+
+const infinite: U32 = 0xFFFFFFFF
+const condition_variable_lockmode_shared: U32 = 0x00000001
+
+const init_once_check_only: U32 = 0x00000001
+const init_once_async: U32 = 0x00000002
+const init_once_init_failed: U32 = 0x00000004
+
+# =============================================================================
+# SRWLOCK & CONDITION_VARIABLE
+# =============================================================================
+
+@[nogc]
+def initialize_srw_lock(lock: Ptr[SrwLock]) -> Void
+  (&lock.ptr).atomic_store(0.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def try_acquire_srw_lock_exclusive(lock: Ptr[SrwLock]) -> Bool
+  (&lock.ptr).atomic_cas(0.to_usize, 1.to_usize, abi.ord_acquire, abi.ord_monotonic)
+end
+
+@[nogc]
+def acquire_srw_lock_exclusive(lock: Ptr[SrwLock]) -> Void
+  while !try_acquire_srw_lock_exclusive(lock)
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def release_srw_lock_exclusive(lock: Ptr[SrwLock]) -> Void
+  (&lock.ptr).atomic_store(0.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def try_acquire_srw_lock_shared(lock: Ptr[SrwLock]) -> Bool
+  p = &lock.ptr
+  while true
+    cur = p.atomic_load(abi.ord_acquire)
+    if (cur & 1.to_usize) != 0
+      return false
+    end
+    if p.atomic_cas(cur, cur + 2.to_usize, abi.ord_acquire, abi.ord_monotonic)
+      return true
+    end
+  end
+  false
+end
+
+@[nogc]
+def acquire_srw_lock_shared(lock: Ptr[SrwLock]) -> Void
+  while !try_acquire_srw_lock_shared(lock)
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def release_srw_lock_shared(lock: Ptr[SrwLock]) -> Void
+  _ = (&lock.ptr).atomic_sub(2.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def initialize_condition_variable(cv: Ptr[ConditionVariable]) -> Void
+  (&cv.ptr).atomic_store(0.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def wake_condition_variable(cv: Ptr[ConditionVariable]) -> Void
+  p = &cv.ptr
+  while true
+    cur = p.atomic_load(abi.ord_acquire)
+    tokens = cur & 0xFFFF.to_usize
+    if tokens == 0xFFFF.to_usize
+      return
+    end
+    if p.atomic_cas(cur, cur + 1.to_usize, abi.ord_release, abi.ord_monotonic)
+      return
+    end
+  end
+end
+
+@[nogc]
+def wake_all_condition_variable(cv: Ptr[ConditionVariable]) -> Void
+  _ = (&cv.ptr).atomic_add(0x10000.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def wait_condition_variable_core(cv: Ptr[ConditionVariable], start_bcast: Usize, timeout_ms: U32) -> Bool
+  max_spins: U64 = 1
+  if timeout_ms == infinite
+    max_spins = 1000000000
+  elsif timeout_ms != 0
+    max_spins = timeout_ms.to_u64 * 2000
+  end
+  p = &cv.ptr
+  spin: U64 = 0
+  while spin < max_spins
+    cur = p.atomic_load(abi.ord_acquire)
+    if (cur >> 16) != start_bcast
+      return true
+    end
+    tokens = cur & 0xFFFF.to_usize
+    if tokens > 0
+      if p.atomic_cas(cur, cur - 1.to_usize, abi.ord_acquire, abi.ord_monotonic)
+        return true
+      end
+    end
+    Atomic.pause()
+    spin += 1
+  end
+  false
+end
+
+@[nogc]
+def sleep_condition_variable_srw(
+  cv: Ptr[ConditionVariable],
+  srw: Ptr[SrwLock],
+  timeout_ms: U32,
+  flags: U32
+) -> Bool
+  start_bcast = (&cv.ptr).atomic_load(abi.ord_acquire) >> 16
+  is_shared = (flags & condition_variable_lockmode_shared) != 0
+  if is_shared
+    release_srw_lock_shared(srw)
+  else
+    release_srw_lock_exclusive(srw)
+  end
+  woken = wait_condition_variable_core(cv, start_bcast, timeout_ms)
+  if is_shared
+    acquire_srw_lock_shared(srw)
+  else
+    acquire_srw_lock_exclusive(srw)
+  end
+  if !woken
+    ntt.set_last_error(ntt.error_timeout)
+  end
+  woken
+end
+
+# =============================================================================
+# CRITICAL_SECTION & CONDITION_VARIABLE_CS
+# =============================================================================
+
+@[nogc]
+def initialize_critical_section(cs: Ptr[RtlCriticalSection]) -> Void
+  cs.debug_info = nil
+  cs.lock_count = -1
+  cs.recursion_count = 0
+  cs.owning_thread = 0
+  cs.lock_semaphore = 0
+  cs.spin_count = 0
+end
+
+@[nogc]
+def initialize_critical_section_and_spin_count(cs: Ptr[RtlCriticalSection], spin_count: U32) -> Bool
+  initialize_critical_section(cs)
+  cs.spin_count = spin_count.to_usize
+  true
+end
+
+@[nogc]
+def try_enter_critical_section(cs: Ptr[RtlCriticalSection]) -> Bool
+  tid = ntt.get_current_thread_id().to_usize
+  op = &cs.owning_thread
+  lp = &cs.lock_count
+  if op.atomic_load(abi.ord_acquire) == tid
+    cs.recursion_count += 1
+    _ = lp.atomic_add(1.to_i32, abi.ord_monotonic)
+    return true
+  end
+  if op.atomic_cas(0.to_usize, tid, abi.ord_acquire, abi.ord_monotonic)
+    cs.recursion_count = 1
+    lp.atomic_store(0.to_i32, abi.ord_release)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def enter_critical_section(cs: Ptr[RtlCriticalSection]) -> Void
+  while !try_enter_critical_section(cs)
+    Atomic.pause()
+  end
+end
+
+@[nogc]
+def leave_critical_section(cs: Ptr[RtlCriticalSection]) -> Void
+  lp = &cs.lock_count
+  if cs.recursion_count > 1
+    cs.recursion_count -= 1
+    _ = lp.atomic_sub(1.to_i32, abi.ord_release)
+  else
+    cs.recursion_count = 0
+    lp.atomic_store(-1.to_i32, abi.ord_release)
+    (&cs.owning_thread).atomic_store(0.to_usize, abi.ord_release)
+  end
+end
+
+@[nogc]
+def delete_critical_section(cs: Ptr[RtlCriticalSection]) -> Void
+  initialize_critical_section(cs)
+end
+
+@[nogc]
+def sleep_condition_variable_cs(
+  cv: Ptr[ConditionVariable],
+  cs: Ptr[RtlCriticalSection],
+  timeout_ms: U32
+) -> Bool
+  start_bcast = (&cv.ptr).atomic_load(abi.ord_acquire) >> 16
+  saved_rec = cs.recursion_count
+  cs.recursion_count = 1
+  leave_critical_section(cs)
+  woken = wait_condition_variable_core(cv, start_bcast, timeout_ms)
+  enter_critical_section(cs)
+  if saved_rec > 0
+    cs.recursion_count = saved_rec
+  else
+    cs.recursion_count = 1
+  end
+  if !woken
+    ntt.set_last_error(ntt.error_timeout)
+  end
+  woken
+end
+
+# =============================================================================
+# INIT_ONCE
+# =============================================================================
+
+@[nogc]
+def init_once_initialize(once: Ptr[InitOnce]) -> Void
+  (&once.ptr).atomic_store(0.to_usize, abi.ord_release)
+end
+
+@[nogc]
+def init_once_begin_initialize(
+  once: Ptr[InitOnce],
+  flags: U32,
+  pending: Ptr[I32],
+  context: Ptr[Ptr[Void]?]?
+) -> U32
+  check_only = (flags & init_once_check_only) != 0
+  async_mode = (flags & init_once_async) != 0
+  if check_only and async_mode
+    return ntt.status_invalid_parameter
+  end
+  p = &once.ptr
+  mask3 = ntt.max_usize() ^ 3.to_usize
+  while true
+    cur = p.atomic_load(abi.ord_acquire)
+    state = cur & 3.to_usize
+    if state == 2.to_usize
+      pending.* = 0
+      if context != nil
+        raw = cur & mask3
+        if raw == 0
+          bitcast[Ptr[Ptr[Void]?]](context).* = nil
+        else
+          bitcast[Ptr[Ptr[Void]?]](context).* = bitcast[Ptr[Void]?](raw)
+        end
+      end
+      return ntt.status_success
+    end
+    if check_only
+      pending.* = 0
+      return ntt.status_unsuccessful
+    end
+    if state == 0
+      if async_mode
+        if p.atomic_cas(0.to_usize, 3.to_usize, abi.ord_acquire, abi.ord_monotonic)
+          pending.* = 1
+          return ntt.status_pending
+        end
+      else
+        if p.atomic_cas(0.to_usize, 1.to_usize, abi.ord_acquire, abi.ord_monotonic)
+          pending.* = 1
+          return ntt.status_pending
+        end
+      end
+    elsif state == 3.to_usize and async_mode
+      pending.* = 1
+      return ntt.status_pending
+    else
+      Atomic.pause()
+    end
+  end
+  ntt.status_unsuccessful
+end
+
+@[nogc]
+def init_once_complete(once: Ptr[InitOnce], flags: U32, context: Ptr[Void]?) -> U32
+  failed = (flags & init_once_init_failed) != 0
+  ctx_val = bitcast[Usize](context)
+  if (ctx_val & 3.to_usize) != 0
+    return ntt.status_invalid_parameter
+  end
+  p = &once.ptr
+  if failed
+    p.atomic_store(0.to_usize, abi.ord_release)
+    return ntt.status_success
+  end
+  final_val = ctx_val | 2.to_usize
+  if (flags & init_once_async) != 0
+    cur = p.atomic_load(abi.ord_acquire)
+    if (cur & 3.to_usize) == 2.to_usize
+      return ntt.status_invalid_parameter
+    end
+    if !p.atomic_cas(cur, final_val, abi.ord_release, abi.ord_monotonic)
+      return ntt.status_invalid_parameter
+    end
+    return ntt.status_success
+  end
+  p.atomic_store(final_val, abi.ord_release)
+  ntt.status_success
+end
+
+@[nogc]
+def init_once_execute_once(
+  once: Ptr[InitOnce],
+  init_fn_ptr: Ptr[Void]?,
+  param: Ptr[Void]?,
+  context: Ptr[Ptr[Void]?]?
+) -> Bool
+  if init_fn_ptr == nil
+    return false
+  end
+  pending: I32 = 0
+  status = init_once_begin_initialize(once, 0, &pending, context)
+  if status == ntt.status_success
+    return true
+  end
+  if status != ntt.status_pending
+    return false
+  end
+  local_ctx: Ptr[Void]? = nil
+  init_fn = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[InitOnce], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32](init_fn_ptr)
+  ok = init_fn(once, param, &local_ctx)
+  if ok != 0
+    _ = init_once_complete(once, 0, local_ctx)
+    if context != nil
+      bitcast[Ptr[Ptr[Void]?]](context).* = local_ctx
+    end
+    return true
+  end
+  _ = init_once_complete(once, init_once_init_failed, nil)
+  false
+end
+
+# =============================================================================
+# WaitOnAddress / WakeByAddressSingle / WakeByAddressAll
+# =============================================================================
+
+const wait_addr_buckets: Usize = 64
+g_wait_addr_gens: StaticArray[U32, 64] = StaticArray[U32, 64].zero()
+
+@[nogc]
+def wait_addr_bucket(addr: Usize) -> Ptr[U32]
+  &g_wait_addr_gens[(addr >> 3) & (wait_addr_buckets - 1)]
+end
+
+@[cfg(any(arch = "x86_64", arch = "aarch64"))]
+@[nogc]
+def cmp_addr_8(addr: Ptr[Void], cmp: Ptr[Void]) -> Bool
+  bitcast[Ptr[U64]](addr).atomic_load(abi.ord_acquire) == bitcast[Ptr[U64]](cmp).*
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "aarch64")))]
+@[nogc]
+def cmp_addr_8(addr: Ptr[Void], cmp: Ptr[Void]) -> Bool
+  a32 = bitcast[Ptr[U32]](addr)
+  c32 = bitcast[Ptr[U32]](cmp)
+  (&a32[0]).atomic_load(abi.ord_acquire) == c32[0] and (&a32[1]).atomic_load(abi.ord_acquire) == c32[1]
+end
+
+@[nogc]
+def address_equals_compare(addr: Ptr[Void], cmp: Ptr[Void], size: Usize) -> Bool
+  if size == 1
+    return bitcast[Ptr[U8]](addr).atomic_load(abi.ord_acquire) == bitcast[Ptr[U8]](cmp).*
+  elsif size == 2
+    return bitcast[Ptr[U16]](addr).atomic_load(abi.ord_acquire) == bitcast[Ptr[U16]](cmp).*
+  elsif size == 4
+    return bitcast[Ptr[U32]](addr).atomic_load(abi.ord_acquire) == bitcast[Ptr[U32]](cmp).*
+  elsif size == 8
+    return cmp_addr_8(addr, cmp)
+  end
+  false
+end
+
+@[nogc]
+def wait_on_address(
+  address: Ptr[Void]?,
+  compare_address: Ptr[Void]?,
+  address_size: Usize,
+  timeout_ms: U32
+) -> Bool
+  if address == nil or compare_address == nil
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  if address_size != 1 and address_size != 2 and address_size != 4 and address_size != 8
+    ntt.set_last_error(ntt.error_invalid_parameter)
+    return false
+  end
+  addr = bitcast[Ptr[Void]](address)
+  cmp = bitcast[Ptr[Void]](compare_address)
+  bucket = wait_addr_bucket(bitcast[Usize](addr))
+  start_gen = bucket.atomic_load(abi.ord_acquire)
+  if !address_equals_compare(addr, cmp, address_size)
+    return true
+  end
+  if timeout_ms == 0
+    ntt.set_last_error(ntt.error_timeout)
+    return false
+  end
+  max_spins: U64 = 1000000000
+  if timeout_ms != infinite
+    max_spins = timeout_ms.to_u64 * 2000
+  end
+  i: U64 = 0
+  while i < max_spins
+    if bucket.atomic_load(abi.ord_acquire) != start_gen or !address_equals_compare(addr, cmp, address_size)
+      return true
+    end
+    Atomic.pause()
+    i += 1
+  end
+  ntt.set_last_error(ntt.error_timeout)
+  false
+end
+
+@[nogc]
+def wake_by_address_single(address: Ptr[Void]?) -> Void
+  if address == nil
+    return
+  end
+  _ = wait_addr_bucket(bitcast[Usize](address)).atomic_add(1.to_u32, abi.ord_release)
+end
+
+@[nogc]
+def wake_by_address_all(address: Ptr[Void]?) -> Void
+  if address == nil
+    return
+  end
+  _ = wait_addr_bucket(bitcast[Usize](address)).atomic_add(2.to_u32, abi.ord_release)
+end
+
+# =============================================================================
+# In-Process NT Kernel Objects (Events, Mutants, Semaphores)
+# =============================================================================
+
+const obj_none: U8 = 0
+const obj_event: U8 = 1
+const obj_mutant: U8 = 2
+const obj_semaphore: U8 = 3
+
+const max_handles: Usize = 256
+const handle_base: Usize = 0x100
+
+struct KernelObj
+  kind: U8
+  ref_count: U32
+  manual_reset: Bool
+  signaled: U32
+  count: I32
+  max_count: I32
+  owner_tid: U32
+end
+
+g_obj_lock: U32 = 0
+g_objs: StaticArray[KernelObj, 256] = StaticArray[KernelObj, 256].zero()
+
+@[nogc]
+def handle_to_idx(h: Ptr[Void]?) -> I32
+  if h == nil
+    return -1
+  end
+  addr = bitcast[Usize](h)
+  if addr < handle_base or ((addr - handle_base) & 3.to_usize) != 0
+    return -1
+  end
+  idx = (addr - handle_base) >> 2
+  if idx >= max_handles
+    return -1
+  end
+  idx.to_i32
+end
+
+@[nogc]
+def idx_to_handle(idx: Usize) -> Ptr[Void]?
+  bitcast[Ptr[Void]?](handle_base + (idx << 2))
+end
+
+@[nogc]
+def nt_create_event_locked(out_handle: Ptr[Ptr[Void]?], event_type: U32, initial_state: U8) -> U32
+  i: Usize = 0
+  while i < max_handles
+    if g_objs[i].kind == obj_none
+      o = &g_objs[i]
+      o.kind = obj_event
+      o.ref_count = 1
+      o.manual_reset = (event_type == 0)
+      if initial_state != 0
+        o.signaled = 1
+      else
+        o.signaled = 0
+      end
+      o.count = 0
+      o.max_count = 0
+      o.owner_tid = 0
+      out_handle.* = idx_to_handle(i)
+      return ntt.status_success
+    end
+    i += 1
+  end
+  ntt.status_insufficient_resources
+end
+
+@[nogc]
+def nt_create_event(out_handle: Ptr[Ptr[Void]?], event_type: U32, initial_state: U8) -> U32
+  abi.spin_lock(&g_obj_lock)
+  rc = nt_create_event_locked(out_handle, event_type, initial_state)
+  abi.spin_unlock(&g_obj_lock)
+  rc
+end
+
+@[nogc]
+def nt_set_event(h: Ptr[Void]?, prev_state: Ptr[I32]?) -> U32
+  idx_i = handle_to_idx(h)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  idx = idx_i.to_usize
+  if g_objs[idx].kind != obj_event
+    return ntt.status_object_type_mismatch
+  end
+  old = (&g_objs[idx].signaled).atomic_xchg(1.to_u32, abi.ord_acq_rel)
+  if prev_state != nil
+    bitcast[Ptr[I32]](prev_state).* = old.to_i32
+  end
+  ntt.status_success
+end
+
+@[nogc]
+def nt_reset_event(h: Ptr[Void]?, prev_state: Ptr[I32]?) -> U32
+  idx_i = handle_to_idx(h)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  idx = idx_i.to_usize
+  if g_objs[idx].kind != obj_event
+    return ntt.status_object_type_mismatch
+  end
+  old = (&g_objs[idx].signaled).atomic_xchg(0.to_u32, abi.ord_acq_rel)
+  if prev_state != nil
+    bitcast[Ptr[I32]](prev_state).* = old.to_i32
+  end
+  ntt.status_success
+end
+
+@[nogc]
+def nt_create_mutant_locked(out_handle: Ptr[Ptr[Void]?], initial_owner: U8) -> U32
+  i: Usize = 0
+  while i < max_handles
+    if g_objs[i].kind == obj_none
+      o = &g_objs[i]
+      o.kind = obj_mutant
+      o.ref_count = 1
+      o.manual_reset = false
+      o.signaled = 0
+      o.max_count = 0
+      if initial_owner != 0
+        o.count = 1
+        o.owner_tid = ntt.get_current_thread_id()
+      else
+        o.count = 0
+        o.owner_tid = 0
+      end
+      out_handle.* = idx_to_handle(i)
+      return ntt.status_success
+    end
+    i += 1
+  end
+  ntt.status_insufficient_resources
+end
+
+@[nogc]
+def nt_create_mutant(out_handle: Ptr[Ptr[Void]?], initial_owner: U8) -> U32
+  abi.spin_lock(&g_obj_lock)
+  rc = nt_create_mutant_locked(out_handle, initial_owner)
+  abi.spin_unlock(&g_obj_lock)
+  rc
+end
+
+@[nogc]
+def nt_release_mutant(h: Ptr[Void]?, prev_count: Ptr[I32]?) -> U32
+  idx_i = handle_to_idx(h)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  idx = idx_i.to_usize
+  if g_objs[idx].kind != obj_mutant
+    return ntt.status_object_type_mismatch
+  end
+  tid = ntt.get_current_thread_id()
+  if (&g_objs[idx].owner_tid).atomic_load(abi.ord_acquire) != tid
+    return ntt.status_mutant_not_owned
+  end
+  old = (&g_objs[idx].count).atomic_sub(1.to_i32, abi.ord_acq_rel)
+  if prev_count != nil
+    bitcast[Ptr[I32]](prev_count).* = old
+  end
+  if old <= 1
+    (&g_objs[idx].count).atomic_store(0.to_i32, abi.ord_release)
+    (&g_objs[idx].owner_tid).atomic_store(0.to_u32, abi.ord_release)
+  end
+  ntt.status_success
+end
+
+@[nogc]
+def nt_create_semaphore_locked(out_handle: Ptr[Ptr[Void]?], initial_count: I32, max_count: I32) -> U32
+  i: Usize = 0
+  while i < max_handles
+    if g_objs[i].kind == obj_none
+      o = &g_objs[i]
+      o.kind = obj_semaphore
+      o.ref_count = 1
+      o.manual_reset = false
+      o.signaled = 0
+      o.count = initial_count
+      o.max_count = max_count
+      o.owner_tid = 0
+      out_handle.* = idx_to_handle(i)
+      return ntt.status_success
+    end
+    i += 1
+  end
+  ntt.status_insufficient_resources
+end
+
+@[nogc]
+def nt_create_semaphore(out_handle: Ptr[Ptr[Void]?], initial_count: I32, max_count: I32) -> U32
+  if max_count <= 0 or initial_count < 0 or initial_count > max_count
+    return ntt.status_invalid_parameter
+  end
+  abi.spin_lock(&g_obj_lock)
+  rc = nt_create_semaphore_locked(out_handle, initial_count, max_count)
+  abi.spin_unlock(&g_obj_lock)
+  rc
+end
+
+@[nogc]
+def nt_release_semaphore(h: Ptr[Void]?, release_count: I32, prev_count: Ptr[I32]?) -> U32
+  idx_i = handle_to_idx(h)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  idx = idx_i.to_usize
+  if g_objs[idx].kind != obj_semaphore
+    return ntt.status_object_type_mismatch
+  end
+  if release_count <= 0
+    return ntt.status_invalid_parameter
+  end
+  cp = &g_objs[idx].count
+  while true
+    cur = cp.atomic_load(abi.ord_acquire)
+    if cur + release_count > g_objs[idx].max_count
+      return ntt.status_semaphore_limit_exceeded
+    end
+    if cp.atomic_cas(cur, cur + release_count, abi.ord_acq_rel, abi.ord_monotonic)
+      if prev_count != nil
+        bitcast[Ptr[I32]](prev_count).* = cur
+      end
+      return ntt.status_success
+    end
+  end
+  ntt.status_success
+end
+
+@[nogc]
+def nt_wait_for_single_object(h: Ptr[Void]?, alertable: U8, timeout_ptr: Ptr[I64]?) -> U32
+  _ = alertable
+  idx_i = handle_to_idx(h)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  obj = &g_objs[idx_i.to_usize]
+  if obj.kind == obj_none
+    return ntt.status_invalid_handle
+  end
+  max_spins: U64 = 1000000
+  if timeout_ptr != nil
+    if bitcast[Ptr[I64]](timeout_ptr).* == 0
+      max_spins = 1
+    else
+      max_spins = 4096
+    end
+  end
+  spin: U64 = 0
+  while spin < max_spins
+    if obj.kind == obj_event
+      if obj.manual_reset
+        if (&obj.signaled).atomic_load(abi.ord_acquire) != 0
+          return ntt.status_success
+        end
+      else
+        if (&obj.signaled).atomic_cas(1.to_u32, 0.to_u32, abi.ord_acq_rel, abi.ord_monotonic)
+          return ntt.status_success
+        end
+      end
+    elsif obj.kind == obj_mutant
+      tid = ntt.get_current_thread_id()
+      owner = (&obj.owner_tid).atomic_load(abi.ord_acquire)
+      if owner == tid
+        _ = (&obj.count).atomic_add(1.to_i32, abi.ord_acq_rel)
+        return ntt.status_success
+      end
+      if owner == 0 and (&obj.owner_tid).atomic_cas(0.to_u32, tid, abi.ord_acq_rel, abi.ord_monotonic)
+        (&obj.count).atomic_store(1.to_i32, abi.ord_release)
+        return ntt.status_success
+      end
+    elsif obj.kind == obj_semaphore
+      cur = (&obj.count).atomic_load(abi.ord_acquire)
+      if cur > 0 and (&obj.count).atomic_cas(cur, cur - 1.to_i32, abi.ord_acq_rel, abi.ord_monotonic)
+        return ntt.status_success
+      end
+    else
+      return ntt.status_invalid_handle
+    end
+    Atomic.pause()
+    spin += 1
+  end
+  ntt.status_timeout
+end
+
+@[nogc]
+def nt_duplicate_object_locked(idx: Usize, target_handle: Ptr[Ptr[Void]?]?) -> U32
+  if g_objs[idx].kind == obj_none
+    return ntt.status_invalid_handle
+  end
+  i: Usize = 0
+  while i < max_handles
+    if g_objs[i].kind == obj_none
+      src = &g_objs[idx]
+      dst = &g_objs[i]
+      dst.kind = src.kind
+      dst.ref_count = 1
+      dst.manual_reset = src.manual_reset
+      dst.signaled = (&src.signaled).atomic_load(abi.ord_acquire)
+      dst.count = (&src.count).atomic_load(abi.ord_acquire)
+      dst.max_count = src.max_count
+      dst.owner_tid = (&src.owner_tid).atomic_load(abi.ord_acquire)
+      if target_handle != nil
+        bitcast[Ptr[Ptr[Void]?]](target_handle).* = idx_to_handle(i)
+      end
+      return ntt.status_success
+    end
+    i += 1
+  end
+  ntt.status_insufficient_resources
+end
+
+@[nogc]
+def nt_duplicate_object(source_handle: Ptr[Void]?, target_handle: Ptr[Ptr[Void]?]?) -> U32
+  idx_i = handle_to_idx(source_handle)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  abi.spin_lock(&g_obj_lock)
+  rc = nt_duplicate_object_locked(idx_i.to_usize, target_handle)
+  abi.spin_unlock(&g_obj_lock)
+  rc
+end
+
+@[nogc]
+def nt_close(h: Ptr[Void]?) -> U32
+  idx_i = handle_to_idx(h)
+  if idx_i < 0
+    return ntt.status_invalid_handle
+  end
+  idx = idx_i.to_usize
+  abi.spin_lock(&g_obj_lock)
+  rc = ntt.status_success
+  if g_objs[idx].kind == obj_none
+    rc = ntt.status_invalid_handle
+  else
+    g_objs[idx].kind = obj_none
+    g_objs[idx].ref_count = 0
+  end
+  abi.spin_unlock(&g_obj_lock)
+  rc
+end
