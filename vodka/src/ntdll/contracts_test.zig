@@ -33,6 +33,7 @@ const teb = @import("teb.zig");
 const path_mod = @import("path.zig");
 const seh = @import("seh.zig");
 const dll_dispatch = @import("dll_dispatch.zig");
+const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
 const loader = @import("loader.zig");
 const audio_thunks = @import("audio_thunks.zig");
 const u32_types = @import("user32/types.zig");
@@ -2731,4 +2732,62 @@ test "contract: audio_thunks H engine preserves 80ms ALSA cushion, 10ms blocking
     // Event pump must continue signaling while running even when queued == buffer_frames to prevent client starvation.
     try std.testing.expect(audio_h.audio_thunks_h__audio_should_signal_event(true, false, false, 960, 0, 960));
     try std.testing.expect(!audio_h.audio_thunks_h__audio_should_signal_event(false, false, false, 0, 0, 960));
+}
+
+fn iocpPosterWorker(port: usize) void {
+    _ = os_thunks.thunkSleep(10);
+    _ = kernel_rpc_thunks.thunkPostQueuedCompletionStatus(port, 77, 0xABCD, 0x5678);
+}
+
+test "contract: UCRT _assert and kernel32 __C_specific_handler dispatch cleanly while preserving DLL boundaries" {
+    try std.testing.expect(dll_dispatch.resolveDllExport("kernel32.dll", "__C_specific_handler") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("kernel32.dll", "calloc") == null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("api-ms-win-crt-runtime-l1-1-0.dll", "_assert") != null);
+    try std.testing.expect(dll_dispatch.resolveDllExport("ucrtbase.dll", "_assert") != null);
+}
+
+test "contract: IOCP CreateIoCompletionPort, Post/GetQueuedCompletionStatus(Ex), and timeout fallback work cleanly" {
+    const port = kernel_rpc_thunks.thunkCreateIoCompletionPort(std.math.maxInt(usize), 0, 0, 1);
+    try std.testing.expect(port != 0);
+    defer _ = os_thunks.thunkCloseHandle(port);
+
+    // FIFO ordering across single dequeue and batch Ex drain.
+    try std.testing.expectEqual(@as(i32, 1), kernel_rpc_thunks.thunkPostQueuedCompletionStatus(port, 11, 0x101, 0x201));
+    try std.testing.expectEqual(@as(i32, 1), kernel_rpc_thunks.thunkPostQueuedCompletionStatus(port, 22, 0x102, 0x202));
+    try std.testing.expectEqual(@as(i32, 1), kernel_rpc_thunks.thunkPostQueuedCompletionStatus(port, 33, 0x103, 0x203));
+
+    var bytes: u32 = 0;
+    var key: usize = 0;
+    var ov: usize = 0;
+    try std.testing.expectEqual(@as(i32, 1), kernel_rpc_thunks.thunkGetQueuedCompletionStatus(port, &bytes, &key, &ov, 0));
+    try std.testing.expectEqual(@as(u32, 11), bytes);
+    try std.testing.expectEqual(@as(usize, 0x101), key);
+    try std.testing.expectEqual(@as(usize, 0x201), ov);
+
+    var entries: [4]kernel_rpc_thunks.OverlappedEntry = @splat(.{
+        .completion_key = 0,
+        .overlapped = 0,
+        .internal = 0,
+        .bytes_transferred = 0,
+    });
+    var removed: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 1), msvcp_win32_thunks.thunkGetQueuedCompletionStatusEx(port, &entries, 4, &removed, 0, 0));
+    try std.testing.expectEqual(@as(u32, 2), removed);
+    try std.testing.expectEqual(@as(u32, 22), entries[0].bytes_transferred);
+    try std.testing.expectEqual(@as(usize, 0x102), entries[0].completion_key);
+    try std.testing.expectEqual(@as(u32, 33), entries[1].bytes_transferred);
+    try std.testing.expectEqual(@as(usize, 0x103), entries[1].completion_key);
+
+    // Empty wait times out cleanly with WAIT_TIMEOUT (258).
+    os_thunks.thunkSetLastError(0);
+    try std.testing.expectEqual(@as(i32, 0), kernel_rpc_thunks.thunkGetQueuedCompletionStatus(port, &bytes, &key, &ov, 5));
+    try std.testing.expectEqual(@as(u32, 258), os_thunks.thunkGetLastError());
+
+    // Worker thread post wakes blocked wait immediately.
+    const th = try std.Thread.spawn(.{}, iocpPosterWorker, .{port});
+    defer th.join();
+    try std.testing.expectEqual(@as(i32, 1), kernel_rpc_thunks.thunkGetQueuedCompletionStatus(port, &bytes, &key, &ov, 2000));
+    try std.testing.expectEqual(@as(u32, 77), bytes);
+    try std.testing.expectEqual(@as(usize, 0xABCD), key);
+    try std.testing.expectEqual(@as(usize, 0x5678), ov);
 }

@@ -14,6 +14,7 @@ const crt_win32_thunks = @import("crt_win32_thunks.zig");
 const gui_thunks = @import("gui_thunks.zig");
 const win32_base_thunks = @import("win32_base_thunks.zig");
 const cpu_topology = @import("cpu_topology.zig");
+const kernel_rpc_thunks = @import("kernel_rpc_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
 const linux = std.os.linux;
@@ -975,6 +976,12 @@ pub fn thunkRegisterThreadLocalExeAtexitCallback(_: usize) callconv(win64_cc) vo
 pub fn thunkWassert(_: ?[*:0]const u16, _: ?[*:0]const u16, _: u32) callconv(win64_cc) void {
     linux.exit_group(3);
 }
+pub fn thunkAssert(expr: ?[*:0]const u8, file: ?[*:0]const u8, line: u32) callconv(win64_cc) void {
+    _ = expr;
+    _ = file;
+    _ = line;
+    linux.exit_group(3);
+}
 pub fn thunkInvokeWatson(_: ?[*:0]const u16, _: ?[*:0]const u16, _: ?[*:0]const u16, _: u32, _: usize) callconv(win64_cc) void {
     linux.exit_group(3);
 }
@@ -1619,19 +1626,15 @@ pub fn thunkQueryPerfFrequency() callconv(win64_cc) i64 {
 }
 
 pub fn thunkGetQueuedCompletionStatusEx(
-    _: usize,
-    _: ?*anyopaque,
-    _: u32,
+    completion_port: usize,
+    entries_opt: ?*anyopaque,
+    count: u32,
     num_removed_opt: ?*u32,
     timeout_ms: u32,
-    _: i32,
+    alertable: i32,
 ) callconv(win64_cc) i32 {
-    if (num_removed_opt) |n| n.* = 0;
-    if (timeout_ms > 0 and timeout_ms != 0xFFFFFFFF) {
-        os_thunks.thunkSleep(@min(timeout_ms, 50));
-    }
-    os_thunks.thunkSetLastError(258); // WAIT_TIMEOUT
-    return 0;
+    const typed: ?[*]kernel_rpc_thunks.OverlappedEntry = if (entries_opt) |p| @ptrCast(@alignCast(p)) else null;
+    return kernel_rpc_thunks.thunkGetQueuedCompletionStatusEx(completion_port, typed, count, num_removed_opt, timeout_ms, alertable);
 }
 
 pub fn thunkLstrlenW(s_opt: ?[*:0]const u16) callconv(win64_cc) i32 {
@@ -2166,7 +2169,7 @@ fn thunkLdapUnavailable() callconv(win64_cc) u32 {
 
 const Entry = struct { name: []const u8, addr: usize };
 
-fn buildTable() [310]Entry {
+fn buildTable() [311]Entry {
     return .{
         // USER32.dll
         .{ .name = "wsprintfW", .addr = @intFromPtr(&thunkWsprintfW) },
@@ -2263,6 +2266,7 @@ fn buildTable() [310]Entry {
         .{ .name = "_wfsopen", .addr = @intFromPtr(&thunkWfsopen) },
         .{ .name = "_register_thread_local_exe_atexit_callback", .addr = @intFromPtr(&thunkRegisterThreadLocalExeAtexitCallback) },
         .{ .name = "_wassert", .addr = @intFromPtr(&thunkWassert) },
+        .{ .name = "_assert", .addr = @intFromPtr(&thunkAssert) },
         .{ .name = "_invoke_watson", .addr = @intFromPtr(&thunkInvokeWatson) },
         .{ .name = "terminate", .addr = @intFromPtr(&thunkTerminate) },
         .{ .name = "_wgetenv", .addr = @intFromPtr(&thunkWgetenv) },

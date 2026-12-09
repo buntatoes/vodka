@@ -11,12 +11,42 @@ const rpc = @import("rpc_client.zig");
 const os_thunks = @import("os_thunks.zig");
 
 const win64_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .c;
+const linux = std.os.linux;
 
 const INVALID_HANDLE_VALUE: usize = std.math.maxInt(usize);
 const RPC_HANDLE_TAG: usize = 0x4000_0000;
 const RPC_HANDLE_MASK: usize = 0x0FFF_FFFF;
+const LOCAL_IOCP_TAG: usize = 0x5800_0000;
+const LOCAL_IOCP_MASK: usize = 0x00FF_FFFF;
+const MAX_LOCAL_IOCPS: usize = 1024;
+const WAIT_TIMEOUT_WIN32: u32 = 258;
+const ERROR_INVALID_PARAMETER_WIN32: u32 = 87;
+
+const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
 
 extern "c" fn getpid() c_int;
+extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+
+pub const OverlappedEntry = extern struct {
+    completion_key: usize,
+    overlapped: usize,
+    internal: usize,
+    bytes_transferred: u32,
+    _pad: u32 = 0,
+};
+
+const LocalIocp = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    wake_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    queue: std.ArrayListUnmanaged(rpc.IocpPacket) = .empty,
+    head: usize = 0,
+    refs: usize = 0,
+    closed: bool = false,
+};
+
+var g_local_iocp_lock: std.atomic.Mutex = .unlocked;
+var g_local_iocps: [MAX_LOCAL_IOCPS]?*LocalIocp = @splat(null);
 
 var g_rpc_lock: std.atomic.Mutex = .unlocked;
 var g_rpc_tried: bool = false;
@@ -44,6 +74,134 @@ inline fn decodeRpcHandle(h: usize) u32 {
         return @truncate(h & RPC_HANDLE_MASK);
     }
     return @truncate(h);
+}
+
+inline fn isLocalIocpHandle(h: usize) bool {
+    return (h & 0xFF00_0000) == LOCAL_IOCP_TAG;
+}
+
+inline fn isRpcHandle(h: usize) bool {
+    return (h & 0xF000_0000) == RPC_HANDLE_TAG;
+}
+
+fn nowMsMonotonic() u64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return @as(u64, @intCast(@max(ts.tv_sec, 0))) * 1000 + @as(u64, @intCast(@max(ts.tv_nsec, 0))) / 1_000_000;
+}
+
+fn sleepMsShort(ms: u32) void {
+    const clamped = @min(ms, 2);
+    const ts = Timespec{
+        .tv_sec = 0,
+        .tv_nsec = @as(i64, clamped) * 1_000_000,
+    };
+    _ = nanosleep(&ts, null);
+}
+
+fn iocpFutexWait(addr: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
+    if (builtin.os.tag != .linux) return;
+    var ts: linux.timespec = undefined;
+    const ts_ptr: ?*const linux.timespec = if (timeout_ms == 0xFFFFFFFF) null else blk: {
+        ts = .{
+            .sec = @intCast(timeout_ms / 1000),
+            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+        };
+        break :blk &ts;
+    };
+    _ = linux.futex_4arg(
+        @ptrCast(@constCast(&addr.raw)),
+        .{ .cmd = .WAIT, .private = true },
+        expected,
+        ts_ptr,
+    );
+}
+
+fn iocpFutexWake(addr: *const std.atomic.Value(u32), count: u32) void {
+    if (builtin.os.tag != .linux) return;
+    const clamped: u32 = @min(count, @as(u32, std.math.maxInt(i32)));
+    _ = linux.futex_3arg(
+        @ptrCast(@constCast(&addr.raw)),
+        .{ .cmd = .WAKE, .private = true },
+        clamped,
+    );
+}
+
+fn createLocalIocp() usize {
+    const port = std.heap.c_allocator.create(LocalIocp) catch return 0;
+    port.* = .{};
+
+    while (!g_local_iocp_lock.tryLock()) std.atomic.spinLoopHint();
+    defer g_local_iocp_lock.unlock();
+
+    var idx: usize = 1;
+    while (idx < MAX_LOCAL_IOCPS) : (idx += 1) {
+        if (g_local_iocps[idx] == null) {
+            g_local_iocps[idx] = port;
+            return LOCAL_IOCP_TAG | idx;
+        }
+    }
+    std.heap.c_allocator.destroy(port);
+    return 0;
+}
+
+fn retainLocalIocp(h: usize) ?*LocalIocp {
+    if (!isLocalIocpHandle(h)) return null;
+    const idx = h & LOCAL_IOCP_MASK;
+    if (idx == 0 or idx >= MAX_LOCAL_IOCPS) return null;
+
+    while (!g_local_iocp_lock.tryLock()) std.atomic.spinLoopHint();
+    defer g_local_iocp_lock.unlock();
+
+    const port = g_local_iocps[idx] orelse return null;
+    if (port.closed) return null;
+    port.refs += 1;
+    return port;
+}
+
+fn releaseLocalIocp(port: *LocalIocp) void {
+    var should_free = false;
+    while (!g_local_iocp_lock.tryLock()) std.atomic.spinLoopHint();
+    if (port.refs > 0) port.refs -= 1;
+    if (port.closed and port.refs == 0) should_free = true;
+    g_local_iocp_lock.unlock();
+
+    if (should_free) {
+        port.queue.deinit(std.heap.c_allocator);
+        std.heap.c_allocator.destroy(port);
+    }
+}
+
+pub fn tryCloseHandle(h: usize) bool {
+    if (isLocalIocpHandle(h)) {
+        const idx = h & LOCAL_IOCP_MASK;
+        if (idx == 0 or idx >= MAX_LOCAL_IOCPS) return false;
+        var freed: ?*LocalIocp = null;
+        while (!g_local_iocp_lock.tryLock()) std.atomic.spinLoopHint();
+        if (g_local_iocps[idx]) |port| {
+            g_local_iocps[idx] = null;
+            port.closed = true;
+            _ = port.wake_seq.fetchAdd(1, .release);
+            iocpFutexWake(&port.wake_seq, std.math.maxInt(u32));
+            if (port.refs == 0) freed = port;
+        }
+        g_local_iocp_lock.unlock();
+        if (freed) |port| {
+            port.queue.deinit(std.heap.c_allocator);
+            std.heap.c_allocator.destroy(port);
+        }
+        return true;
+    }
+    if (isRpcHandle(h)) {
+        if (getRpcClient()) |client| {
+            var req = rpc.GenericRequest{ .raw = @splat(0) };
+            std.mem.writeInt(u32, req.raw[12..16], decodeRpcHandle(h), .little);
+            var dummy: [0]u8 = .{};
+            _ = client.call(.close_handle, &req, "", &dummy);
+        }
+        return true;
+    }
+    return false;
 }
 
 // ---- Global Atom Table ----
@@ -87,15 +245,21 @@ pub fn thunkGlobalDeleteAtom(nAtom: u16) callconv(win64_cc) u16 {
 
 // ---- I/O Completion Ports ----
 pub fn thunkCreateIoCompletionPort(
-    _: usize,
+    file_handle: usize,
     existing_port: usize,
     _: usize,
     num_concurrent_threads: u32,
 ) callconv(win64_cc) usize {
     if (existing_port != 0) return existing_port;
-    const client = getRpcClient() orelse return 0;
-    const id = client.createIocp(num_concurrent_threads) orelse return 0;
-    return encodeRpcHandle(id);
+    if (file_handle == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER_WIN32);
+        return 0;
+    }
+    if (getRpcClient()) |client| {
+        const id = client.createIocp(num_concurrent_threads) orelse return 0;
+        return encodeRpcHandle(id);
+    }
+    return createLocalIocp();
 }
 
 pub fn thunkPostQueuedCompletionStatus(
@@ -104,10 +268,135 @@ pub fn thunkPostQueuedCompletionStatus(
     completion_key: usize,
     overlapped: usize,
 ) callconv(win64_cc) i32 {
-    if (completion_port == 0) return 0;
+    if (completion_port == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER_WIN32);
+        return 0;
+    }
+    if (isLocalIocpHandle(completion_port)) {
+        const port = retainLocalIocp(completion_port) orelse return 0;
+        defer releaseLocalIocp(port);
+
+        while (!port.mutex.tryLock()) std.atomic.spinLoopHint();
+        if (port.closed) {
+            port.mutex.unlock();
+            return 0;
+        }
+        port.queue.append(std.heap.c_allocator, .{
+            .key = completion_key,
+            .bytes = bytes_transferred,
+            .overlapped = overlapped,
+            .status = 0,
+        }) catch {
+            port.mutex.unlock();
+            return 0;
+        };
+        // Compact head offset periodically to keep FIFO pops O(1) without unbounded growth.
+        if (port.head >= 64 and port.head * 2 >= port.queue.items.len) {
+            const rem = port.queue.items.len - port.head;
+            std.mem.copyForwards(rpc.IocpPacket, port.queue.items[0..rem], port.queue.items[port.head..]);
+            port.queue.items.len = rem;
+            port.head = 0;
+        }
+        port.mutex.unlock();
+        _ = port.wake_seq.fetchAdd(1, .release);
+        iocpFutexWake(&port.wake_seq, 1);
+        return 1;
+    }
     const client = getRpcClient() orelse return 0;
     const id = decodeRpcHandle(completion_port);
     return if (client.postIocp(id, completion_key, bytes_transferred, overlapped)) 1 else 0;
+}
+
+fn popLocalPacket(port: *LocalIocp) ?rpc.IocpPacket {
+    if (port.head >= port.queue.items.len) return null;
+    const pkt = port.queue.items[port.head];
+    port.head += 1;
+    if (port.head == port.queue.items.len) {
+        port.queue.items.len = 0;
+        port.head = 0;
+    }
+    return pkt;
+}
+
+fn waitAndDequeueIocp(
+    completion_port: usize,
+    lp_bytes: ?*u32,
+    lp_key: ?*usize,
+    lp_overlapped: ?*usize,
+    timeout_ms: u32,
+) i32 {
+    if (completion_port == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER_WIN32);
+        return 0;
+    }
+    const has_deadline = timeout_ms != 0 and timeout_ms != 0xFFFFFFFF;
+    const start_ms = if (has_deadline) nowMsMonotonic() else 0;
+
+    if (isLocalIocpHandle(completion_port)) {
+        const port = retainLocalIocp(completion_port) orelse return 0;
+        defer releaseLocalIocp(port);
+
+        while (true) {
+            while (!port.mutex.tryLock()) std.atomic.spinLoopHint();
+            if (popLocalPacket(port)) |pkt| {
+                port.mutex.unlock();
+                if (lp_bytes) |b| b.* = @truncate(pkt.bytes);
+                if (lp_key) |k| k.* = @truncate(pkt.key);
+                if (lp_overlapped) |o| o.* = @truncate(pkt.overlapped);
+                return 1;
+            }
+            const is_closed = port.closed;
+            port.mutex.unlock();
+
+            if (is_closed) return 0;
+            if (timeout_ms == 0) {
+                os_thunks.thunkSetLastError(WAIT_TIMEOUT_WIN32);
+                return 0;
+            }
+            const rem_ms: u32 = if (timeout_ms == 0xFFFFFFFF)
+                0xFFFFFFFF
+            else blk: {
+                const elapsed = nowMsMonotonic() -| start_ms;
+                if (elapsed >= timeout_ms) {
+                    os_thunks.thunkSetLastError(WAIT_TIMEOUT_WIN32);
+                    return 0;
+                }
+                break :blk @intCast(timeout_ms - elapsed);
+            };
+            const snap = port.wake_seq.load(.acquire);
+            while (!port.mutex.tryLock()) std.atomic.spinLoopHint();
+            const has_pkt = port.head < port.queue.items.len or port.closed;
+            port.mutex.unlock();
+            if (!has_pkt) {
+                iocpFutexWait(&port.wake_seq, snap, rem_ms);
+            }
+        }
+    }
+
+    const client = getRpcClient() orelse return 0;
+    const id = decodeRpcHandle(completion_port);
+    while (true) {
+        if (client.dequeueIocp(id)) |pkt| {
+            if (lp_bytes) |b| b.* = @truncate(pkt.bytes);
+            if (lp_key) |k| k.* = @truncate(pkt.key);
+            if (lp_overlapped) |o| o.* = @truncate(pkt.overlapped);
+            return 1;
+        }
+        if (timeout_ms == 0) {
+            os_thunks.thunkSetLastError(WAIT_TIMEOUT_WIN32);
+            return 0;
+        }
+        if (has_deadline) {
+            const elapsed = nowMsMonotonic() -| start_ms;
+            if (elapsed >= timeout_ms) {
+                os_thunks.thunkSetLastError(WAIT_TIMEOUT_WIN32);
+                return 0;
+            }
+            sleepMsShort(@intCast(timeout_ms - elapsed));
+        } else {
+            sleepMsShort(2);
+        }
+    }
 }
 
 pub fn thunkGetQueuedCompletionStatus(
@@ -115,15 +404,57 @@ pub fn thunkGetQueuedCompletionStatus(
     lp_bytes: ?*u32,
     lp_key: ?*usize,
     lp_overlapped: ?*usize,
-    _: u32,
+    timeout_ms: u32,
 ) callconv(win64_cc) i32 {
-    if (completion_port == 0) return 0;
-    const client = getRpcClient() orelse return 0;
-    const id = decodeRpcHandle(completion_port);
-    const pkt = client.dequeueIocp(id) orelse return 0;
-    if (lp_bytes) |b| b.* = @truncate(pkt.bytes);
-    if (lp_key) |k| k.* = @truncate(pkt.key);
-    if (lp_overlapped) |o| o.* = @truncate(pkt.overlapped);
+    return waitAndDequeueIocp(completion_port, lp_bytes, lp_key, lp_overlapped, timeout_ms);
+}
+
+pub fn thunkGetQueuedCompletionStatusEx(
+    completion_port: usize,
+    entries_opt: ?[*]OverlappedEntry,
+    count: u32,
+    num_removed_opt: ?*u32,
+    timeout_ms: u32,
+    _: i32,
+) callconv(win64_cc) i32 {
+    const num_removed = num_removed_opt orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER_WIN32);
+        return 0;
+    };
+    num_removed.* = 0;
+    const entries = entries_opt orelse {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER_WIN32);
+        return 0;
+    };
+    if (count == 0 or completion_port == 0) {
+        os_thunks.thunkSetLastError(ERROR_INVALID_PARAMETER_WIN32);
+        return 0;
+    }
+
+    var b: u32 = 0;
+    var k: usize = 0;
+    var o: usize = 0;
+    if (waitAndDequeueIocp(completion_port, &b, &k, &o, timeout_ms) == 0) {
+        return 0;
+    }
+    entries[0] = .{
+        .completion_key = k,
+        .overlapped = o,
+        .internal = 0,
+        .bytes_transferred = b,
+    };
+    var removed: u32 = 1;
+    while (removed < count) {
+        if (waitAndDequeueIocp(completion_port, &b, &k, &o, 0) == 0) break;
+        entries[removed] = .{
+            .completion_key = k,
+            .overlapped = o,
+            .internal = 0,
+            .bytes_transferred = b,
+        };
+        removed += 1;
+    }
+    num_removed.* = removed;
     return 1;
 }
 

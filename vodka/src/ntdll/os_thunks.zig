@@ -1057,6 +1057,7 @@ pub fn thunkCloseHandle(h: usize) callconv(win64_cc) i32 {
     if (std.c.getenv("VODKA_TRACE_API") != null) {
         std.debug.print("vodka-api: CloseHandle(0x{x})\n", .{h});
     }
+    if (@import("kernel_rpc_thunks.zig").tryCloseHandle(h)) return 1;
     if (h >= 0x4000 and h < 0x6000) return 1; // child process, thread, or semaphore handle
     if (h < HANDLE_BASE or ((h - HANDLE_BASE) & 3) != 0) return 0;
     const idx = (h - HANDLE_BASE) >> 2;

@@ -2770,7 +2770,7 @@ pub fn resolveForDomain(domain: dll_domain.DllDomain, func_name: []const u8) ?us
             return null;
         },
         .kernel_advapi_sys => {
-            if (is_winhttp or is_crt) return null;
+            if (is_winhttp or (is_crt and !std.mem.eql(u8, func_name, "__C_specific_handler"))) return null;
             return resolveDeepWin32Thunk(func_name);
         },
         else => return null,
