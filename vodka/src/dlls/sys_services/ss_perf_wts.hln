@@ -1,0 +1,1189 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch Performance Data Helper (PDH), Event Log (WevtAPI / TDH),
+# RTUtils tracing, and Terminal Services (WTS / WinStation) engines.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "sys_services/ss_types" as st
+
+# ============================================================================
+# 1. Performance Data Helper (pdh.dll)
+# ============================================================================
+
+struct PdhQuery
+  used: U8
+  user_data: Usize
+  collect_count: U32
+end
+
+struct PdhCounter
+  used: U8
+  collected: U8
+  query_idx: U32
+  scale_factor: I32
+  path_len: U32
+  user_data: Usize
+  last_value: F64
+  raw_first: I64
+  raw_second: I64
+  path: StaticArray[U8, 192]
+end
+
+g_pdh_lock: U32 = 0
+g_pdh_queries: StaticArray[PdhQuery, 16] = StaticArray[PdhQuery, 16].zero()
+g_pdh_counters: StaticArray[PdhCounter, 64] = StaticArray[PdhCounter, 64].zero()
+
+struct PerfNameEntry
+  index: U32
+  name: String
+end
+
+@[nogc]
+def perf_name_entry(i: Usize) -> PerfNameEntry
+  if i == 0
+    return PerfNameEntry.new(2, "System")
+  elsif i == 1
+    return PerfNameEntry.new(4, "Memory")
+  elsif i == 2
+    return PerfNameEntry.new(6, "% Processor Time")
+  elsif i == 3
+    return PerfNameEntry.new(26, "Available Bytes")
+  elsif i == 4
+    return PerfNameEntry.new(230, "Process")
+  elsif i == 5
+    return PerfNameEntry.new(232, "Thread")
+  elsif i == 6
+    return PerfNameEntry.new(234, "PhysicalDisk")
+  elsif i == 7
+    return PerfNameEntry.new(236, "LogicalDisk")
+  elsif i == 8
+    return PerfNameEntry.new(238, "Processor")
+  elsif i == 9
+    return PerfNameEntry.new(510, "Network Interface")
+  elsif i == 10
+    return PerfNameEntry.new(1382, "Available MBytes")
+  end
+  PerfNameEntry.new(180, "Working Set")
+end
+
+@[nogc]
+def pdh_compute_synthetic_value(path: Ptr[U8], path_len: Usize, tick: U32) -> F64
+  if st.contains_ignore_case_a(path, path_len, "Processor Time")
+    return 12.5 + (tick % 10).to_f64 * 0.5
+  elsif st.contains_ignore_case_a(path, path_len, "Available MBytes")
+    return 8192.0
+  elsif st.contains_ignore_case_a(path, path_len, "Available Bytes")
+    return 8589934592.0
+  elsif st.contains_ignore_case_a(path, path_len, "Working Set")
+    return 67108864.0
+  elsif st.contains_ignore_case_a(path, path_len, "Disk")
+    return 1.0 + (tick % 4).to_f64
+  end
+  (tick * 10 + 1).to_f64
+end
+
+@[nogc]
+def pdh_validate_path_str(path: Ptr[U8], path_len: Usize) -> U32
+  if path_len < 3
+    return st.pdh_cstatus_bad_countername
+  end
+  bs_count: U32 = 0
+  i: Usize = 0
+  while i < path_len
+    if path[i] == 92 # '\\'
+      bs_count += 1
+    end
+    i += 1
+  end
+  if bs_count < 2 or path[0] != 92 or path[path_len - 1] == 92
+    return st.pdh_cstatus_bad_countername
+  end
+  abi.error_success
+end
+
+@[nogc]
+def pdh_open_query(user_data: Usize, out_query: Ptr[Ptr[Void]?]?) -> U32
+  if out_query == nil
+    return st.pdh_invalid_argument
+  end
+  abi.spin_lock(&g_pdh_lock)
+  i: Usize = 0
+  while i < 16
+    if g_pdh_queries[i].used == 0
+      g_pdh_queries[i] = PdhQuery.new(1, user_data, 0)
+      bitcast[Ptr[Ptr[Void]?]](out_query).* = bitcast[Ptr[Void]?](0x50440001 + i)
+      abi.spin_unlock(&g_pdh_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_pdh_lock)
+  st.pdh_memory_allocation_failure
+end
+
+@[nogc]
+def pdh_close_query(query_h: Ptr[Void]?) -> U32
+  if query_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](query_h)
+  if h < 0x50440001 or h >= 0x50440011
+    return st.pdh_invalid_handle
+  end
+  qidx = (h - 0x50440001).to_u32
+  abi.spin_lock(&g_pdh_lock)
+  if g_pdh_queries[qidx.to_usize].used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  g_pdh_queries[qidx.to_usize].used = 0
+  i: Usize = 0
+  while i < 64
+    if g_pdh_counters[i].used != 0 and g_pdh_counters[i].query_idx == qidx
+      g_pdh_counters[i].used = 0
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_pdh_lock)
+  abi.error_success
+end
+
+@[nogc]
+def pdh_add_counter_a(query_h: Ptr[Void]?, path_z: Ptr[U8]?, user_data: Usize, out_counter: Ptr[Ptr[Void]?]?) -> U32
+  if query_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](query_h)
+  if h < 0x50440001 or h >= 0x50440011
+    return st.pdh_invalid_handle
+  end
+  if path_z == nil or out_counter == nil
+    return st.pdh_invalid_argument
+  end
+  p = bitcast[Ptr[U8]](path_z)
+  plen = utf16.len_a(p)
+  vstatus = pdh_validate_path_str(p, plen)
+  if vstatus != abi.error_success
+    return vstatus
+  end
+  qidx = (h - 0x50440001).to_u32
+  abi.spin_lock(&g_pdh_lock)
+  if g_pdh_queries[qidx.to_usize].used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  i: Usize = 0
+  while i < 64
+    if g_pdh_counters[i].used == 0
+      c = &g_pdh_counters[i]
+      c.* = PdhCounter.zero()
+      c.used = 1
+      c.query_idx = qidx
+      c.user_data = user_data
+      n = st.copy_ascii_z(&c.path[0], 192, p, plen)
+      c.path_len = n.to_u32
+      val = pdh_compute_synthetic_value(&c.path[0], n, 0)
+      c.last_value = val
+      c.raw_first = val.to_i64
+      bitcast[Ptr[Ptr[Void]?]](out_counter).* = bitcast[Ptr[Void]?](0x50430001 + i)
+      abi.spin_unlock(&g_pdh_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_pdh_lock)
+  st.pdh_memory_allocation_failure
+end
+
+@[nogc]
+def pdh_add_counter_w(query_h: Ptr[Void]?, path_w: Ptr[U16]?, user_data: Usize, out_counter: Ptr[Ptr[Void]?]?) -> U32
+  if path_w == nil
+    return st.pdh_invalid_argument
+  end
+  pw = bitcast[Ptr[U16]](path_w)
+  abuf: StaticArray[U8, 192] = StaticArray[U8, 192].zero()
+  n = utf16.utf16_to_ascii_buf(pw, utf16.len_w(pw), &abuf[0], 192)
+  abuf[n] = 0
+  pdh_add_counter_a(query_h, &abuf[0], user_data, out_counter)
+end
+
+@[nogc]
+def pdh_remove_counter(counter_h: Ptr[Void]?) -> U32
+  if counter_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](counter_h)
+  if h < 0x50430001 or h >= 0x50430041
+    return st.pdh_invalid_handle
+  end
+  idx = h - 0x50430001
+  abi.spin_lock(&g_pdh_lock)
+  if g_pdh_counters[idx].used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  g_pdh_counters[idx].used = 0
+  abi.spin_unlock(&g_pdh_lock)
+  abi.error_success
+end
+
+@[nogc]
+def pdh_collect_query_data(query_h: Ptr[Void]?) -> U32
+  if query_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](query_h)
+  if h < 0x50440001 or h >= 0x50440011
+    return st.pdh_invalid_handle
+  end
+  qidx = (h - 0x50440001).to_u32
+  abi.spin_lock(&g_pdh_lock)
+  if g_pdh_queries[qidx.to_usize].used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  g_pdh_queries[qidx.to_usize].collect_count += 1
+  tick = g_pdh_queries[qidx.to_usize].collect_count
+  i: Usize = 0
+  while i < 64
+    c = &g_pdh_counters[i]
+    if c.used != 0 and c.query_idx == qidx
+      c.collected = 1
+      v = pdh_compute_synthetic_value(&c.path[0], c.path_len.to_usize, tick)
+      c.last_value = v
+      c.raw_second = c.raw_first
+      c.raw_first = v.to_i64
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_pdh_lock)
+  abi.error_success
+end
+
+@[nogc]
+def pdh_get_formatted_counter_value(
+  counter_h: Ptr[Void]?,
+  fmt: U32,
+  out_type: Ptr[U32]?,
+  out_val: Ptr[PdhFmtCounterValue]?
+) -> U32
+  if counter_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](counter_h)
+  if h < 0x50430001 or h >= 0x50430041
+    return st.pdh_invalid_handle
+  end
+  if out_val == nil
+    return st.pdh_invalid_argument
+  end
+  idx = h - 0x50430001
+  abi.spin_lock(&g_pdh_lock)
+  c = &g_pdh_counters[idx]
+  if c.used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  if out_type != nil
+    bitcast[Ptr[U32]](out_type).* = 0x00010000
+  end
+  scaled = c.last_value
+  sf = c.scale_factor
+  abi.spin_unlock(&g_pdh_lock)
+
+  if (fmt & st.pdh_fmt_1000) != 0
+    scaled = scaled * 1000.0
+  end
+  if (fmt & st.pdh_fmt_noscale) == 0 and sf != 0
+    if sf > 0
+      k: I32 = 0
+      while k < sf
+        scaled = scaled * 10.0
+        k += 1
+      end
+    else
+      k: I32 = 0
+      neg = 0 - sf
+      while k < neg
+        scaled = scaled / 10.0
+        k += 1
+      end
+    end
+  end
+
+  val = bitcast[Ptr[PdhFmtCounterValue]](out_val)
+  val.* = PdhFmtCounterValue.zero()
+  val.c_status = st.pdh_cstatus_valid_data
+  if (fmt & st.pdh_fmt_double) != 0
+    val.u = PdhFmtValueUnion { double_value: scaled }
+  elsif (fmt & st.pdh_fmt_large) != 0
+    val.u = PdhFmtValueUnion { large_value: scaled.to_i64 }
+  else
+    val.u = PdhFmtValueUnion { long_value: scaled.to_i32 }
+  end
+  abi.error_success
+end
+
+@[nogc]
+def pdh_get_raw_counter_value(counter_h: Ptr[Void]?, out_type: Ptr[U32]?, out_raw: Ptr[PdhRawCounter]?) -> U32
+  if counter_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](counter_h)
+  if h < 0x50430001 or h >= 0x50430041
+    return st.pdh_invalid_handle
+  end
+  if out_raw == nil
+    return st.pdh_invalid_argument
+  end
+  idx = h - 0x50430001
+  abi.spin_lock(&g_pdh_lock)
+  c = &g_pdh_counters[idx]
+  if c.used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  rf = c.raw_first
+  rs = c.raw_second
+  abi.spin_unlock(&g_pdh_lock)
+  if out_type != nil
+    bitcast[Ptr[U32]](out_type).* = 0x00010000
+  end
+  raw = bitcast[Ptr[PdhRawCounter]](out_raw)
+  raw.* = PdhRawCounter.zero()
+  raw.c_status = st.pdh_cstatus_valid_data
+  raw.time_stamp = SsFileTime.new(1000, 0x01DB0000)
+  raw.first_value = rf
+  raw.second_value = rs
+  raw.multi_count = 1
+  abi.error_success
+end
+
+@[nogc]
+def pdh_set_counter_scale_factor(counter_h: Ptr[Void]?, factor: I32) -> U32
+  if factor < -7 or factor > 7
+    return st.pdh_invalid_argument
+  end
+  if counter_h == nil
+    return st.pdh_invalid_handle
+  end
+  h = bitcast[Usize](counter_h)
+  if h < 0x50430001 or h >= 0x50430041
+    return st.pdh_invalid_handle
+  end
+  idx = h - 0x50430001
+  abi.spin_lock(&g_pdh_lock)
+  if g_pdh_counters[idx].used == 0
+    abi.spin_unlock(&g_pdh_lock)
+    return st.pdh_invalid_handle
+  end
+  g_pdh_counters[idx].scale_factor = factor
+  abi.spin_unlock(&g_pdh_lock)
+  abi.error_success
+end
+
+@[nogc]
+def pdh_lookup_perf_index_by_name_a(name_ptr: Ptr[U8]?, out_idx: Ptr[U32]?) -> U32
+  if name_ptr == nil or out_idx == nil
+    return st.pdh_invalid_argument
+  end
+  p = bitcast[Ptr[U8]](name_ptr)
+  plen = utf16.len_a(p)
+  i: Usize = 0
+  while i < 12
+    e = perf_name_entry(i)
+    if utf16.eql_ascii_ignore_case(e.name.cstr, e.name.len, p, plen)
+      bitcast[Ptr[U32]](out_idx).* = e.index
+      return abi.error_success
+    end
+    i += 1
+  end
+  st.pdh_cstatus_no_counter
+end
+
+@[nogc]
+def pdh_lookup_perf_name_by_index_a(index: U32, buf: Ptr[U8]?, size_inout: Ptr[U32]?) -> U32
+  if size_inout == nil
+    return st.pdh_invalid_argument
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  i: Usize = 0
+  while i < 12
+    e = perf_name_entry(i)
+    if e.index == index
+      req = (e.name.len + 1).to_u32
+      if buf == nil or sz.* < req
+        sz.* = req
+        return st.pdh_more_data
+      end
+      _ = st.copy_ascii_lit_z(bitcast[Ptr[U8]](buf), sz.*.to_usize, e.name)
+      sz.* = req
+      return abi.error_success
+    end
+    i += 1
+  end
+  st.pdh_cstatus_no_counter
+end
+
+@[nogc]
+def pdh_lookup_perf_name_by_index_w(index: U32, buf: Ptr[U16]?, size_inout: Ptr[U32]?) -> U32
+  if size_inout == nil
+    return st.pdh_invalid_argument
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  i: Usize = 0
+  while i < 12
+    e = perf_name_entry(i)
+    if e.index == index
+      req = (e.name.len + 1).to_u32
+      if buf == nil or sz.* < req
+        sz.* = req
+        return st.pdh_more_data
+      end
+      _ = st.copy_ascii_to_utf16_z(bitcast[Ptr[U16]](buf), sz.*.to_usize, e.name)
+      sz.* = req
+      return abi.error_success
+    end
+    i += 1
+  end
+  st.pdh_cstatus_no_counter
+end
+
+@[nogc]
+def pdh_make_counter_path_a(elems_ptr: Ptr[PdhCounterPathElementsA]?, out_buf: Ptr[U8]?, size_inout: Ptr[U32]?) -> U32
+  if elems_ptr == nil or size_inout == nil
+    return st.pdh_invalid_argument
+  end
+  elems = bitcast[Ptr[PdhCounterPathElementsA]](elems_ptr)
+  sz = bitcast[Ptr[U32]](size_inout)
+  if elems.sz_object_name == nil or elems.sz_counter_name == nil
+    return st.pdh_invalid_argument
+  end
+  tmp: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  pos: Usize = 0
+  if elems.sz_machine_name != nil
+    m = bitcast[Ptr[U8]](elems.sz_machine_name)
+    mlen = utf16.len_a(m)
+    if mlen > 0
+      if m[0] != 92 and pos + 2 < 256
+        tmp[pos] = 92
+        tmp[pos + 1] = 92
+        pos += 2
+      end
+      n = st.min_usize(mlen, 255 - pos)
+      st.copy_u8s(&tmp[pos], m, n)
+      pos += n
+    end
+  end
+  if pos + 1 < 256
+    tmp[pos] = 92
+    pos += 1
+  end
+  o = bitcast[Ptr[U8]](elems.sz_object_name)
+  olen = utf16.len_a(o)
+  on = st.min_usize(olen, 255 - pos)
+  st.copy_u8s(&tmp[pos], o, on)
+  pos += on
+  if elems.sz_instance_name != nil
+    inst = bitcast[Ptr[U8]](elems.sz_instance_name)
+    ilen = utf16.len_a(inst)
+    if ilen > 0 and pos + 2 < 256
+      tmp[pos] = 40 # '('
+      pos += 1
+      in_n = st.min_usize(ilen, 254 - pos)
+      st.copy_u8s(&tmp[pos], inst, in_n)
+      pos += in_n
+      tmp[pos] = 41 # ')'
+      pos += 1
+    end
+  end
+  if pos + 1 < 256
+    tmp[pos] = 92
+    pos += 1
+  end
+  c = bitcast[Ptr[U8]](elems.sz_counter_name)
+  clen = utf16.len_a(c)
+  cn = st.min_usize(clen, 255 - pos)
+  st.copy_u8s(&tmp[pos], c, cn)
+  pos += cn
+  tmp[pos] = 0
+  req = (pos + 1).to_u32
+  if out_buf == nil or sz.* < req
+    sz.* = req
+    return st.pdh_more_data
+  end
+  st.copy_u8s(bitcast[Ptr[U8]](out_buf), &tmp[0], req.to_usize)
+  sz.* = req
+  abi.error_success
+end
+
+@[nogc]
+def pdh_make_counter_path_w(elems_ptr: Ptr[PdhCounterPathElementsW]?, out_buf: Ptr[U16]?, size_inout: Ptr[U32]?) -> U32
+  if elems_ptr == nil or size_inout == nil
+    return st.pdh_invalid_argument
+  end
+  elems = bitcast[Ptr[PdhCounterPathElementsW]](elems_ptr)
+  sz = bitcast[Ptr[U32]](size_inout)
+  if elems.sz_object_name == nil or elems.sz_counter_name == nil
+    return st.pdh_invalid_argument
+  end
+  tmp: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+  pos: Usize = 0
+  if elems.sz_machine_name != nil
+    m = bitcast[Ptr[U16]](elems.sz_machine_name)
+    mlen = utf16.len_w(m)
+    if mlen > 0
+      if m[0] != 92 and pos + 2 < 256
+        tmp[pos] = 92
+        tmp[pos + 1] = 92
+        pos += 2
+      end
+      n = st.min_usize(mlen, 255 - pos)
+      st.copy_u16s(&tmp[pos], m, n)
+      pos += n
+    end
+  end
+  if pos + 1 < 256
+    tmp[pos] = 92
+    pos += 1
+  end
+  o = bitcast[Ptr[U16]](elems.sz_object_name)
+  olen = utf16.len_w(o)
+  on = st.min_usize(olen, 255 - pos)
+  st.copy_u16s(&tmp[pos], o, on)
+  pos += on
+  if elems.sz_instance_name != nil
+    inst = bitcast[Ptr[U16]](elems.sz_instance_name)
+    ilen = utf16.len_w(inst)
+    if ilen > 0 and pos + 2 < 256
+      tmp[pos] = 40
+      pos += 1
+      in_n = st.min_usize(ilen, 254 - pos)
+      st.copy_u16s(&tmp[pos], inst, in_n)
+      pos += in_n
+      tmp[pos] = 41
+      pos += 1
+    end
+  end
+  if pos + 1 < 256
+    tmp[pos] = 92
+    pos += 1
+  end
+  c = bitcast[Ptr[U16]](elems.sz_counter_name)
+  clen = utf16.len_w(c)
+  cn = st.min_usize(clen, 255 - pos)
+  st.copy_u16s(&tmp[pos], c, cn)
+  pos += cn
+  tmp[pos] = 0
+  req = (pos + 1).to_u32
+  if out_buf == nil or sz.* < req
+    sz.* = req
+    return st.pdh_more_data
+  end
+  st.copy_u16s(bitcast[Ptr[U16]](out_buf), &tmp[0], req.to_usize)
+  sz.* = req
+  abi.error_success
+end
+
+# ============================================================================
+# 2. Windows Event Log (wevtapi.dll), TDH (tdh.dll), RTUtils (rtutils.dll)
+# ============================================================================
+
+const evt_kind_session: U8 = 1
+const evt_kind_query: U8 = 2
+const evt_kind_channel_enum: U8 = 3
+const evt_kind_channel_config: U8 = 4
+const evt_kind_bookmark: U8 = 5
+const evt_kind_render_ctx: U8 = 6
+const evt_kind_log: U8 = 7
+const evt_kind_subscription: U8 = 8
+const evt_kind_publisher_enum: U8 = 9
+const evt_kind_publisher_meta: U8 = 10
+
+struct EvtHandleSlot
+  used: U8
+  kind: U8
+  cursor: U32
+  enabled: U32
+  channel: StaticArray[U16, 64]
+end
+
+g_evt_lock: U32 = 0
+g_evt_handles: StaticArray[EvtHandleSlot, 32] = StaticArray[EvtHandleSlot, 32].zero()
+
+@[nogc]
+def evt_channel_name(idx: U32) -> String
+  if idx == 0
+    return "Application"
+  elsif idx == 1
+    return "Security"
+  elsif idx == 2
+    return "Setup"
+  end
+  "System"
+end
+
+@[nogc]
+def evt_alloc_handle(kind: U8, channel: Ptr[U16]?) -> Ptr[Void]?
+  abi.spin_lock(&g_evt_lock)
+  i: Usize = 0
+  while i < 32
+    if g_evt_handles[i].used == 0
+      g_evt_handles[i] = EvtHandleSlot.zero()
+      g_evt_handles[i].used = 1
+      g_evt_handles[i].kind = kind
+      g_evt_handles[i].enabled = 1
+      if channel != nil
+        _ = st.copy_utf16_z(&g_evt_handles[i].channel[0], 64, bitcast[Ptr[U16]](channel), utf16.len_w(channel))
+      end
+      abi.spin_unlock(&g_evt_lock)
+      return bitcast[Ptr[Void]?](0x45560001 + i)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_evt_lock)
+  nil
+end
+
+@[nogc]
+def evt_close_handle(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x45560001 or h >= 0x45560021
+    return false
+  end
+  idx = h - 0x45560001
+  abi.spin_lock(&g_evt_lock)
+  if g_evt_handles[idx].used == 0
+    abi.spin_unlock(&g_evt_lock)
+    return false
+  end
+  g_evt_handles[idx].used = 0
+  abi.spin_unlock(&g_evt_lock)
+  true
+end
+
+@[nogc]
+def evt_next_channel_path(handle: Ptr[Void]?, buf_len: U32, buf: Ptr[U16]?, used_out: Ptr[U32]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x45560001 or h >= 0x45560021
+    return false
+  end
+  idx = h - 0x45560001
+  abi.spin_lock(&g_evt_lock)
+  slot = &g_evt_handles[idx]
+  if slot.used == 0 or slot.kind != evt_kind_channel_enum or slot.cursor >= 4
+    abi.spin_unlock(&g_evt_lock)
+    return false
+  end
+  name = evt_channel_name(slot.cursor)
+  req = (name.len + 1).to_u32
+  if used_out != nil
+    bitcast[Ptr[U32]](used_out).* = req
+  end
+  if buf == nil or buf_len < req
+    abi.spin_unlock(&g_evt_lock)
+    return false
+  end
+  _ = st.copy_ascii_to_utf16_z(bitcast[Ptr[U16]](buf), buf_len.to_usize, name)
+  slot.cursor += 1
+  abi.spin_unlock(&g_evt_lock)
+  true
+end
+
+@[nogc]
+def evt_is_valid_handle(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x45560001 or h >= 0x45560021
+    return false
+  end
+  abi.spin_lock(&g_evt_lock)
+  res = g_evt_handles[h - 0x45560001].used != 0
+  abi.spin_unlock(&g_evt_lock)
+  res
+end
+
+@[nogc]
+def tdh_enumerate_providers(buf: Ptr[U8]?, size_inout: Ptr[U32]?) -> U32
+  if size_inout == nil
+    return abi.error_invalid_parameter
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  prov_name = "Microsoft-Windows-Kernel-General"
+  hdr_sz = sizeof[ProviderEnumerationInfo]().to_u32
+  name_bytes = ((prov_name.len + 1) * 2).to_u32
+  req = hdr_sz + name_bytes
+  if buf == nil or sz.* < req
+    sz.* = req
+    return abi.error_insufficient_buffer
+  end
+  info = bitcast[Ptr[ProviderEnumerationInfo]](buf)
+  info.* = ProviderEnumerationInfo.zero()
+  info.number_of_providers = 1
+  info.trace_provider_info_array[0].provider_guid = abi.make_guid(0xA68CA8B7, 0x004F, 0xD7B6, 0xA6, 0x98, 0x07, 0xE2, 0xDE, 0x0F, 0x1F, 0x5D)
+  info.trace_provider_info_array[0].provider_name_offset = hdr_sz
+  wdst = bitcast[Ptr[U16]](&bitcast[Ptr[U8]](buf)[hdr_sz.to_usize])
+  _ = st.copy_ascii_to_utf16_z(wdst, prov_name.len + 1, prov_name)
+  sz.* = req
+  abi.error_success
+end
+
+@[nogc]
+def tdh_get_event_information(event_record: Ptr[Void]?, buf: Ptr[U8]?, size_inout: Ptr[U32]?) -> U32
+  if event_record == nil or size_inout == nil
+    return abi.error_invalid_parameter
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  req = sizeof[TraceEventInfo]().to_u32
+  if buf == nil or sz.* < req
+    sz.* = req
+    return abi.error_insufficient_buffer
+  end
+  bitcast[Ptr[TraceEventInfo]](buf).* = TraceEventInfo.zero()
+  sz.* = req
+  abi.error_success
+end
+
+g_trace_next: U32 = 1
+
+@[nogc]
+def trace_register() -> U32
+  (&g_trace_next).atomic_add(1, abi.ord_acq_rel)
+end
+
+# ============================================================================
+# 3. Terminal Services (wtsapi32.dll & winsta.dll)
+# ============================================================================
+
+struct WtsMemSlot
+  used: U8
+  buf: StaticArray[U8, 512]
+end
+
+struct WtsChannelSlot
+  used: U8
+  len: U32
+  name: StaticArray[U8, 32]
+  buf: StaticArray[U8, 256]
+end
+
+struct WtsNotifySlot
+  used: U8
+  flags: U32
+  hwnd: Usize
+end
+
+g_wts_lock: U32 = 0
+g_wts_mem: StaticArray[WtsMemSlot, 32] = StaticArray[WtsMemSlot, 32].zero()
+g_wts_channels: StaticArray[WtsChannelSlot, 16] = StaticArray[WtsChannelSlot, 16].zero()
+g_wts_notifies: StaticArray[WtsNotifySlot, 32] = StaticArray[WtsNotifySlot, 32].zero()
+g_wts_child_sessions: U32 = 0
+
+@[nogc]
+def wts_alloc_mem() -> Ptr[U8]?
+  abi.spin_lock(&g_wts_lock)
+  i: Usize = 0
+  while i < 32
+    if g_wts_mem[i].used == 0
+      g_wts_mem[i].used = 1
+      st.zero_u8s(&g_wts_mem[i].buf[0], 512)
+      p = &g_wts_mem[i].buf[0]
+      abi.spin_unlock(&g_wts_lock)
+      return bitcast[Ptr[U8]?](p)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wts_lock)
+  nil
+end
+
+@[nogc]
+def wts_free_mem(ptr: Ptr[Void]?) -> Void
+  if ptr == nil
+    return
+  end
+  addr = bitcast[Usize](ptr)
+  abi.spin_lock(&g_wts_lock)
+  i: Usize = 0
+  while i < 32
+    if g_wts_mem[i].used != 0 and bitcast[Usize](&g_wts_mem[i].buf[0]) == addr
+      g_wts_mem[i].used = 0
+      abi.spin_unlock(&g_wts_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wts_lock)
+end
+
+@[nogc]
+def wts_enumerate_sessions_a(out_info: Ptr[Ptr[WtsSessionInfoA]?]?, out_count: Ptr[U32]?) -> Bool
+  if out_info == nil or out_count == nil
+    return false
+  end
+  mem_opt = wts_alloc_mem()
+  if mem_opt == nil
+    return false
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  entry = bitcast[Ptr[WtsSessionInfoA]](mem)
+  name_off = sizeof[WtsSessionInfoA]()
+  _ = st.copy_ascii_lit_z(&mem[name_off], 512 - name_off, "Console")
+  entry.* = WtsSessionInfoA.new(1, bitcast[Ptr[U8]?](&mem[name_off]), 0)
+  bitcast[Ptr[Ptr[WtsSessionInfoA]?]](out_info).* = bitcast[Ptr[WtsSessionInfoA]?](entry)
+  bitcast[Ptr[U32]](out_count).* = 1
+  true
+end
+
+@[nogc]
+def wts_enumerate_sessions_w(out_info: Ptr[Ptr[WtsSessionInfoW]?]?, out_count: Ptr[U32]?) -> Bool
+  if out_info == nil or out_count == nil
+    return false
+  end
+  mem_opt = wts_alloc_mem()
+  if mem_opt == nil
+    return false
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  entry = bitcast[Ptr[WtsSessionInfoW]](mem)
+  name_off = ((sizeof[WtsSessionInfoW]() + 1) / 2) * 2
+  wdst = bitcast[Ptr[U16]](&mem[name_off])
+  _ = st.copy_ascii_to_utf16_z(wdst, 32, "Console")
+  entry.* = WtsSessionInfoW.new(1, bitcast[Ptr[U16]?](wdst), 0)
+  bitcast[Ptr[Ptr[WtsSessionInfoW]?]](out_info).* = bitcast[Ptr[WtsSessionInfoW]?](entry)
+  bitcast[Ptr[U32]](out_count).* = 1
+  true
+end
+
+@[nogc]
+def wts_enumerate_processes_a(out_info: Ptr[Ptr[WtsProcessInfoA]?]?, out_count: Ptr[U32]?) -> Bool
+  if out_info == nil or out_count == nil
+    return false
+  end
+  mem_opt = wts_alloc_mem()
+  if mem_opt == nil
+    return false
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  entry = bitcast[Ptr[WtsProcessInfoA]](mem)
+  name_off = sizeof[WtsProcessInfoA]()
+  _ = st.copy_ascii_lit_z(&mem[name_off], 512 - name_off, "System")
+  entry.* = WtsProcessInfoA.new(1, 4, bitcast[Ptr[U8]?](&mem[name_off]), nil)
+  bitcast[Ptr[Ptr[WtsProcessInfoA]?]](out_info).* = bitcast[Ptr[WtsProcessInfoA]?](entry)
+  bitcast[Ptr[U32]](out_count).* = 1
+  true
+end
+
+@[nogc]
+def wts_enumerate_processes_w(out_info: Ptr[Ptr[WtsProcessInfoW]?]?, out_count: Ptr[U32]?) -> Bool
+  if out_info == nil or out_count == nil
+    return false
+  end
+  mem_opt = wts_alloc_mem()
+  if mem_opt == nil
+    return false
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  entry = bitcast[Ptr[WtsProcessInfoW]](mem)
+  name_off = ((sizeof[WtsProcessInfoW]() + 1) / 2) * 2
+  wdst = bitcast[Ptr[U16]](&mem[name_off])
+  _ = st.copy_ascii_to_utf16_z(wdst, 32, "System")
+  entry.* = WtsProcessInfoW.new(1, 4, bitcast[Ptr[U16]?](wdst), nil)
+  bitcast[Ptr[Ptr[WtsProcessInfoW]?]](out_info).* = bitcast[Ptr[WtsProcessInfoW]?](entry)
+  bitcast[Ptr[U32]](out_count).* = 1
+  true
+end
+
+@[nogc]
+def wts_query_session_info_a(info_class: U32, out_buf: Ptr[Ptr[U8]?]?, out_bytes: Ptr[U32]?) -> Bool
+  if out_buf == nil or out_bytes == nil
+    return false
+  end
+  mem_opt = wts_alloc_mem()
+  if mem_opt == nil
+    return false
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  bp = bitcast[Ptr[Ptr[U8]?]](out_buf)
+  cb = bitcast[Ptr[U32]](out_bytes)
+  if info_class == 0 or info_class == 1 or info_class == 2 or info_class == 29
+    mem[0] = 0
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = 1
+    return true
+  elsif info_class == 4
+    st.write_u32_le(mem, 1)
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = 4
+    return true
+  elsif info_class == 5
+    n = st.copy_ascii_lit_z(mem, 512, "Vodka")
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = (n + 1).to_u32
+    return true
+  elsif info_class == 6
+    n = st.copy_ascii_lit_z(mem, 512, "Console")
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = (n + 1).to_u32
+    return true
+  elsif info_class == 7 or info_class == 10
+    n = st.copy_ascii_lit_z(mem, 512, "VODKA")
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = (n + 1).to_u32
+    return true
+  elsif info_class == 13
+    disp = bitcast[Ptr[WtsClientDisplay]](mem)
+    disp.* = WtsClientDisplay.new(1920, 1080, 32)
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = sizeof[WtsClientDisplay]().to_u32
+    return true
+  elsif info_class == 16
+    st.write_u16_le(mem, 0)
+    bp.* = bitcast[Ptr[U8]?](mem)
+    cb.* = 2
+    return true
+  end
+  st.write_u32_le(mem, 0)
+  bp.* = bitcast[Ptr[U8]?](mem)
+  cb.* = 4
+  true
+end
+
+@[nogc]
+def wts_query_session_info_w(info_class: U32, out_buf: Ptr[Ptr[U16]?]?, out_bytes: Ptr[U32]?) -> Bool
+  if out_buf == nil or out_bytes == nil
+    return false
+  end
+  mem_opt = wts_alloc_mem()
+  if mem_opt == nil
+    return false
+  end
+  mem = bitcast[Ptr[U8]](mem_opt)
+  wdst = bitcast[Ptr[U16]](mem)
+  bp = bitcast[Ptr[Ptr[U16]?]](out_buf)
+  cb = bitcast[Ptr[U32]](out_bytes)
+  if info_class == 0 or info_class == 1 or info_class == 2
+    wdst[0] = 0
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = 2
+    return true
+  elsif info_class == 4
+    st.write_u32_le(mem, 1)
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = 4
+    return true
+  elsif info_class == 5
+    n = st.copy_ascii_to_utf16_z(wdst, 64, "Vodka")
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = ((n + 1) * 2).to_u32
+    return true
+  elsif info_class == 6
+    n = st.copy_ascii_to_utf16_z(wdst, 64, "Console")
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = ((n + 1) * 2).to_u32
+    return true
+  elsif info_class == 7 or info_class == 10
+    n = st.copy_ascii_to_utf16_z(wdst, 64, "VODKA")
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = ((n + 1) * 2).to_u32
+    return true
+  elsif info_class == 13
+    disp = bitcast[Ptr[WtsClientDisplay]](mem)
+    disp.* = WtsClientDisplay.new(1920, 1080, 32)
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = sizeof[WtsClientDisplay]().to_u32
+    return true
+  elsif info_class == 16
+    st.write_u16_le(mem, 0)
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = 2
+    return true
+  elsif info_class == 29
+    mem[0] = 0
+    bp.* = bitcast[Ptr[U16]?](wdst)
+    cb.* = 1
+    return true
+  end
+  st.write_u32_le(mem, 0)
+  bp.* = bitcast[Ptr[U16]?](wdst)
+  cb.* = 4
+  true
+end
+
+@[nogc]
+def wts_register_notification(hwnd: Usize, flags: U32) -> Bool
+  abi.spin_lock(&g_wts_lock)
+  i: Usize = 0
+  while i < 32
+    if g_wts_notifies[i].used != 0 and g_wts_notifies[i].hwnd == hwnd
+      g_wts_notifies[i].flags = flags
+      abi.spin_unlock(&g_wts_lock)
+      return true
+    end
+    i += 1
+  end
+  i = 0
+  while i < 32
+    if g_wts_notifies[i].used == 0
+      g_wts_notifies[i] = WtsNotifySlot.new(1, flags, hwnd)
+      abi.spin_unlock(&g_wts_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wts_lock)
+  false
+end
+
+@[nogc]
+def wts_unregister_notification(hwnd: Usize) -> Bool
+  abi.spin_lock(&g_wts_lock)
+  i: Usize = 0
+  while i < 32
+    if g_wts_notifies[i].used != 0 and g_wts_notifies[i].hwnd == hwnd
+      g_wts_notifies[i].used = 0
+      abi.spin_unlock(&g_wts_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wts_lock)
+  false
+end
+
+@[nogc]
+def wts_channel_open(name_ptr: Ptr[U8]?) -> Ptr[Void]?
+  if name_ptr == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](name_ptr)
+  plen = utf16.len_a(p)
+  abi.spin_lock(&g_wts_lock)
+  i: Usize = 0
+  while i < 16
+    if g_wts_channels[i].used == 0
+      g_wts_channels[i] = WtsChannelSlot.zero()
+      g_wts_channels[i].used = 1
+      _ = st.copy_ascii_z(&g_wts_channels[i].name[0], 32, p, plen)
+      abi.spin_unlock(&g_wts_lock)
+      return bitcast[Ptr[Void]?](0x57540001 + i)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wts_lock)
+  nil
+end
+
+@[nogc]
+def wts_channel_close(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x57540001 or h >= 0x57540011
+    return false
+  end
+  idx = h - 0x57540001
+  abi.spin_lock(&g_wts_lock)
+  if g_wts_channels[idx].used == 0
+    abi.spin_unlock(&g_wts_lock)
+    return false
+  end
+  g_wts_channels[idx].used = 0
+  abi.spin_unlock(&g_wts_lock)
+  true
+end
+
+@[nogc]
+def wts_channel_write(handle: Ptr[Void]?, data: Ptr[U8]?, len: U32, written: Ptr[U32]?) -> Bool
+  if handle == nil or data == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x57540001 or h >= 0x57540011
+    return false
+  end
+  idx = h - 0x57540001
+  abi.spin_lock(&g_wts_lock)
+  ch = &g_wts_channels[idx]
+  if ch.used == 0
+    abi.spin_unlock(&g_wts_lock)
+    return false
+  end
+  n = st.min_u32(len, 256)
+  st.copy_u8s(&ch.buf[0], bitcast[Ptr[U8]](data), n.to_usize)
+  ch.len = n
+  abi.spin_unlock(&g_wts_lock)
+  if written != nil
+    bitcast[Ptr[U32]](written).* = n
+  end
+  true
+end
+
+@[nogc]
+def wts_channel_read(handle: Ptr[Void]?, data: Ptr[U8]?, len: U32, read_out: Ptr[U32]?) -> Bool
+  if handle == nil or data == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x57540001 or h >= 0x57540011
+    return false
+  end
+  idx = h - 0x57540001
+  abi.spin_lock(&g_wts_lock)
+  ch = &g_wts_channels[idx]
+  if ch.used == 0
+    abi.spin_unlock(&g_wts_lock)
+    return false
+  end
+  n = st.min_u32(len, ch.len)
+  if n > 0
+    st.copy_u8s(bitcast[Ptr[U8]](data), &ch.buf[0], n.to_usize)
+  end
+  ch.len = 0
+  abi.spin_unlock(&g_wts_lock)
+  if read_out != nil
+    bitcast[Ptr[U32]](read_out).* = n
+  end
+  true
+end
+
+@[nogc]
+def wts_channel_purge(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x57540001 or h >= 0x57540011
+    return false
+  end
+  idx = h - 0x57540001
+  abi.spin_lock(&g_wts_lock)
+  if g_wts_channels[idx].used == 0
+    abi.spin_unlock(&g_wts_lock)
+    return false
+  end
+  g_wts_channels[idx].len = 0
+  abi.spin_unlock(&g_wts_lock)
+  true
+end
+
+@[nogc]
+def wts_enable_child_sessions(enable: I32) -> Bool
+  v: U32 = 0
+  if enable != 0
+    v = 1
+  end
+  (&g_wts_child_sessions).atomic_store(v, abi.ord_release)
+  true
+end

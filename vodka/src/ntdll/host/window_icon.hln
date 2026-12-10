@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Desktop taskbar/window identity and PE .rsrc RT_ICON -> EWMH _NET_WM_ICON extraction.
+
+import "ntdll/nt_util" as u
+
+@[nogc]
+def format_steam_app_id(buf: Ptr[U8], cap: Usize) -> Usize
+  mut_raw = u.getenv("SteamAppId".cstr)
+  if mut_raw == nil
+    mut_raw = u.getenv("STEAM_COMPAT_APP_ID".cstr)
+  end
+  if mut_raw == nil
+    mut_raw = u.getenv("SteamGameId".cstr)
+  end
+  if mut_raw != nil
+    s = u.trim_ws(u.span_cstr(mut_raw))
+    if s.ptr != nil and s.len > 0 and s.len <= 16
+      sp = bitcast[Ptr[U8]](s.ptr)
+      all_digits = true
+      i: Usize = 0
+      while i < s.len
+        if sp[i] < 48 or sp[i] > 57
+          all_digits = false
+          break
+        end
+        i += 1
+      end
+      if all_digits and not (s.len == 1 and sp[0] == 48)
+        pfx = "steam_app_"
+        need = pfx.len + s.len
+        if cap >= need + 1
+          u.copy_bytes(buf, pfx.cstr, pfx.len)
+          u.copy_bytes(u.ptr_add_u8(buf, pfx.len), sp, s.len)
+          buf[need] = 0
+          return need
+        end
+      end
+    end
+  end
+  fallback = "vodka"
+  if cap >= fallback.len + 1
+    u.copy_bytes(buf, fallback.cstr, fallback.len)
+    buf[fallback.len] = 0
+    return fallback.len
+  end
+  0
+end
+
+@[nogc]
+def format_wm_class_payload(app_id: Ptr[U8], app_len: Usize, buf: Ptr[U8], cap: Usize) -> Usize
+  need = app_len * 2 + 2
+  if cap < need
+    fb = "vodka"
+    if cap >= 12
+      u.copy_bytes(buf, fb.cstr, 5)
+      buf[5] = 0
+      u.copy_bytes(u.ptr_add_u8(buf, 6), fb.cstr, 5)
+      buf[11] = 0
+      return 12
+    end
+    return 0
+  end
+  u.copy_bytes(buf, app_id, app_len)
+  buf[app_len] = 0
+  u.copy_bytes(u.ptr_add_u8(buf, app_len + 1), app_id, app_len)
+  buf[app_len * 2 + 1] = 0
+  need
+end
+
+struct IconCandidate
+  data_rva: U32
+  data_size: U32
+  width: U32
+  height: U32
+  bpp: U16
+  score: U32
+end
+
+@[nogc]
+def evaluate_dib_icon(img: Ptr[U8], img_len: Usize, data_rva: U32, data_size: U32) -> IconCandidate?
+  off = data_rva.to_usize
+  sz = data_size.to_usize
+  if sz < 40 or off + sz > img_len
+    return nil
+  end
+  bi_size = u.read_u32_le(img, off)
+  if bi_size < 40 or bi_size.to_usize > sz
+    return nil
+  end
+  raw_w = u.read_i32_le(img, off + 4)
+  raw_h = u.read_i32_le(img, off + 8)
+  planes = u.read_u16_le(img, off + 12)
+  bpp = u.read_u16_le(img, off + 14)
+  compression = u.read_u32_le(img, off + 16)
+  if planes != 1 or compression != 0
+    return nil
+  end
+  if bpp != 32 and bpp != 24 and bpp != 8 and bpp != 4
+    return nil
+  end
+  if raw_w < 16 or raw_w > 256
+    return nil
+  end
+  abs_h: U32 = raw_h.to_u32
+  if raw_h < 0
+    abs_h = (-raw_h).to_u32
+  end
+  icon_w = raw_w.to_u32
+  mut_icon_h: U32 = 0
+  if abs_h == icon_w * 2
+    mut_icon_h = icon_w
+  elsif abs_h >= 16 and abs_h <= 256
+    mut_icon_h = abs_h
+  else
+    return nil
+  end
+  mut_pal_entries: Usize = 0
+  if bpp <= 8
+    clr_used = u.read_u32_le(img, off + 32).to_usize
+    max_ent = (1.to_usize << bpp.to_usize)
+    mut_pal_entries = max_ent
+    if clr_used > 0 and clr_used <= max_ent
+      mut_pal_entries = clr_used
+    end
+  end
+  xor_stride = (((icon_w.to_usize * bpp.to_usize) + 31) / 32) * 4
+  xor_bytes = xor_stride * mut_icon_h.to_usize
+  if bi_size.to_usize + mut_pal_entries * 4 + xor_bytes > sz
+    return nil
+  end
+  bpp_score: U32 = 150
+  if bpp == 32
+    bpp_score = 1000
+  elsif bpp == 24
+    bpp_score = 600
+  elsif bpp == 8
+    bpp_score = 300
+  end
+  mut_sz_score = icon_w
+  if icon_w == 64 or icon_w == 128
+    mut_sz_score = 250
+  elsif icon_w == 48 or icon_w == 256
+    mut_sz_score = 220
+  elsif icon_w == 32
+    mut_sz_score = 150
+  end
+  IconCandidate { data_rva: data_rva, data_size: data_size, width: icon_w, height: mut_icon_h, bpp: bpp, score: bpp_score + mut_sz_score }
+end
+
+struct NetWmIconOut
+  words: Ptr[U64]?
+  word_count: Usize
+end
+
+@[nogc]
+def extract_net_wm_icon_from_pe_slice(img: Ptr[U8]?, img_len: Usize) -> NetWmIconOut
+  none = NetWmIconOut { words: nil, word_count: 0 }
+  if img == nil or img_len < 0x100
+    return none
+  end
+  ip = bitcast[Ptr[U8]](img)
+  if ip[0] != 77 or ip[1] != 90
+    return none
+  end
+  pe_off = u.read_u32_le(ip, 0x3C).to_usize
+  if pe_off + 24 > img_len
+    return none
+  end
+  if ip[pe_off] != 80 or ip[pe_off + 1] != 69 or ip[pe_off + 2] != 0 or ip[pe_off + 3] != 0
+    return none
+  end
+  opt_off = pe_off + 24
+  magic = u.read_u16_le(ip, opt_off)
+  mut_dd_off: Usize = 0
+  if magic == 0x20B
+    mut_dd_off = opt_off + 112
+  elsif magic == 0x10B
+    mut_dd_off = opt_off + 96
+  else
+    return none
+  end
+  rsrc_dd_off = mut_dd_off + 16
+  rsrc_rva = u.read_u32_le(ip, rsrc_dd_off).to_usize
+  rsrc_size = u.read_u32_le(ip, rsrc_dd_off + 4).to_usize
+  if rsrc_rva == 0 or rsrc_size < 16 or rsrc_rva + rsrc_size > img_len
+    return none
+  end
+
+  l1_total = u.read_u16_le(ip, rsrc_rva + 12).to_usize + u.read_u16_le(ip, rsrc_rva + 14).to_usize
+  l2_off_opt: Usize? = nil
+  i: Usize = 0
+  lim1 = u.min_usize(l1_total, 64)
+  while i < lim1
+    ent = rsrc_rva + 16 + i * 8
+    nid = u.read_u32_le(ip, ent)
+    otd = u.read_u32_le(ip, ent + 4)
+    if nid == 3 and (otd & 0x80000000) != 0
+      l2_off_opt = rsrc_rva + (otd & 0x7FFFFFFF).to_usize
+      break
+    end
+    i += 1
+  end
+  if l2_off_opt == nil
+    return none
+  end
+  l2_off = l2_off_opt
+  if l2_off + 16 > img_len
+    return none
+  end
+
+  l2_total = u.read_u16_le(ip, l2_off + 12).to_usize + u.read_u16_le(ip, l2_off + 14).to_usize
+  has_best = false
+  best = IconCandidate.zero()
+  i = 0
+  lim2 = u.min_usize(l2_total, 64)
+  while i < lim2
+    ent2 = l2_off + 16 + i * 8
+    off2 = u.read_u32_le(ip, ent2 + 4)
+    if (off2 & 0x80000000) != 0
+      l3_off = rsrc_rva + (off2 & 0x7FFFFFFF).to_usize
+      if l3_off + 24 <= img_len
+        l3_total = u.read_u16_le(ip, l3_off + 12).to_usize + u.read_u16_le(ip, l3_off + 14).to_usize
+        if l3_total > 0
+          drel = u.read_u32_le(ip, l3_off + 20)
+          if (drel & 0x80000000) == 0
+            dent = rsrc_rva + drel.to_usize
+            if dent + 16 <= img_len
+              drva = u.read_u32_le(ip, dent)
+              dsz = u.read_u32_le(ip, dent + 4)
+              cand_opt = evaluate_dib_icon(ip, img_len, drva, dsz)
+              if cand_opt != nil
+                c = cand_opt
+                if not has_best or c.score > best.score
+                  best = c
+                  has_best = true
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  if not has_best
+    return none
+  end
+
+  off = best.data_rva.to_usize
+  bi_size = u.read_u32_le(ip, off).to_usize
+  raw_h = u.read_i32_le(ip, off + 8)
+  top_down = raw_h < 0
+  w = best.width.to_usize
+  h = best.height.to_usize
+  bpp = best.bpp.to_usize
+  mut_pal_entries: Usize = 0
+  if bpp <= 8
+    clr_used = u.read_u32_le(ip, off + 32).to_usize
+    max_ent = 1.to_usize << bpp
+    mut_pal_entries = max_ent
+    if clr_used > 0 and clr_used <= max_ent
+      mut_pal_entries = clr_used
+    end
+  end
+  pal_off = off + bi_size
+  xor_stride = (((w * bpp) + 31) / 32) * 4
+  xor_off = pal_off + mut_pal_entries * 4
+  and_stride = (((w + 7) / 8) + 3) & (0.to_usize - 4)
+  and_off = xor_off + xor_stride * h
+  has_and = and_off + and_stride * h <= off + best.data_size.to_usize
+
+  total_words = 2 + w * h
+  buf_opt = u.malloc(total_words * 8)
+  if buf_opt == nil
+    return none
+  end
+  out = bitcast[Ptr[U64]](buf_opt)
+  out[0] = w.to_u64
+  out[1] = h.to_u64
+
+  any_nz_alpha = false
+  if bpp == 32
+    y: Usize = 0
+    while y < h and not any_nz_alpha
+      row = xor_off + y * xor_stride
+      x: Usize = 0
+      while x < w
+        if ip[row + x * 4 + 3] != 0
+          any_nz_alpha = true
+          break
+        end
+        x += 1
+      end
+      y += 1
+    end
+  end
+
+  dst_y: Usize = 0
+  while dst_y < h
+    src_y: Usize = h - 1 - dst_y
+    if top_down
+      src_y = dst_y
+    end
+    xrow = xor_off + src_y * xor_stride
+    arow = and_off + src_y * and_stride
+    x: Usize = 0
+    while x < w
+      mut_b: U64 = 0
+      mut_g: U64 = 0
+      mut_r: U64 = 0
+      mut_a: U64 = 0xFF
+      if bpp == 32 or bpp == 24
+        step = bpp / 8
+        mut_b = ip[xrow + x * step].to_u64
+        mut_g = ip[xrow + x * step + 1].to_u64
+        mut_r = ip[xrow + x * step + 2].to_u64
+        if bpp == 32 and any_nz_alpha
+          mut_a = ip[xrow + x * 4 + 3].to_u64
+        end
+      elsif bpp == 8
+        idx = ip[xrow + x].to_usize
+        if idx < mut_pal_entries
+          mut_b = ip[pal_off + idx * 4].to_u64
+          mut_g = ip[pal_off + idx * 4 + 1].to_u64
+          mut_r = ip[pal_off + idx * 4 + 2].to_u64
+        end
+      elsif bpp == 4
+        bv = ip[xrow + (x >> 1)]
+        idx: Usize = (bv & 0x0F).to_usize
+        if (x & 1) == 0
+          idx = (bv >> 4).to_usize
+        end
+        if idx < mut_pal_entries
+          mut_b = ip[pal_off + idx * 4].to_u64
+          mut_g = ip[pal_off + idx * 4 + 1].to_u64
+          mut_r = ip[pal_off + idx * 4 + 2].to_u64
+        end
+      end
+      if (not any_nz_alpha or bpp != 32) and has_and
+        mb = ip[arow + (x >> 3)]
+        bit = (7 - (x & 7)).to_u8
+        if ((mb >> bit) & 1) != 0
+          mut_a = 0
+        end
+      end
+      out[2 + dst_y * w + x] = (mut_a << 24) | (mut_r << 16) | (mut_g << 8) | mut_b
+      x += 1
+    end
+    dst_y += 1
+  end
+  NetWmIconOut { words: bitcast[Ptr[U64]?](out), word_count: total_words }
+end
+
+@[nogc]
+def extract_net_wm_icon_from_pe_base(image_base: Usize) -> NetWmIconOut
+  if image_base < 0x10000
+    return NetWmIconOut { words: nil, word_count: 0 }
+  end
+  hdr = bitcast[Ptr[U8]](image_base)
+  if hdr[0] != 77 or hdr[1] != 90
+    return NetWmIconOut { words: nil, word_count: 0 }
+  end
+  pe_off = u.read_u32_le(hdr, 0x3C).to_usize
+  if pe_off < 0x40 or pe_off > 0x1000
+    return NetWmIconOut { words: nil, word_count: 0 }
+  end
+  if hdr[pe_off] != 80 or hdr[pe_off + 1] != 69 or hdr[pe_off + 2] != 0 or hdr[pe_off + 3] != 0
+    return NetWmIconOut { words: nil, word_count: 0 }
+  end
+  opt_off = pe_off + 24
+  magic = u.read_u16_le(hdr, opt_off)
+  if magic != 0x20B and magic != 0x10B
+    return NetWmIconOut { words: nil, word_count: 0 }
+  end
+  sz_img = u.read_u32_le(hdr, opt_off + 56).to_usize
+  if sz_img < 0x200 or sz_img > 512 * 1024 * 1024
+    return NetWmIconOut { words: nil, word_count: 0 }
+  end
+  extract_net_wm_icon_from_pe_slice(bitcast[Ptr[U8]?](hdr), sz_img)
+end

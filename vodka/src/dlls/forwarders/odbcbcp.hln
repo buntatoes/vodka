@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ODBC Bulk Copy (odbcbcp.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const bcp_succeed: I32 = 1
+const bcp_fail: I32 = 0
+
+const db_in: I32 = 1
+const db_out: I32 = 2
+
+const bcp_maxerrs: I32 = 1
+const bcp_first: I32 = 2
+const bcp_last: I32 = 3
+const bcp_batch: I32 = 4
+
+const max_bcp_sessions: Usize = 16
+const max_columns: Usize = 32
+
+struct ColBinding
+  bound: Bool
+  data_ptr: Ptr[Void]?
+  prefix_len: I32
+  data_len: I32
+  col_type: I32
+end
+
+struct BcpSession
+  active: Bool
+  hdbc: Usize
+  direction: I32
+  table_name: StaticArray[U8, 128]
+  col_count: I32
+  bindings: StaticArray[ColBinding, 32]
+  buffered_rows: I32
+  committed_rows: I32
+  max_errs: Isize
+  first_row: Isize
+  last_row: Isize
+  batch_size: Isize
+end
+
+g_sessions: StaticArray[BcpSession, 16] = StaticArray[BcpSession, 16].zero()
+
+@[nogc]
+def init_bcp_session(key: Usize) -> BcpSession
+  BcpSession {
+    active: true,
+    hdbc: key,
+    direction: db_in,
+    table_name: StaticArray[U8, 128].zero(),
+    col_count: 0,
+    bindings: StaticArray[ColBinding, 32].zero(),
+    buffered_rows: 0,
+    committed_rows: 0,
+    max_errs: 10,
+    first_row: 1,
+    last_row: 0,
+    batch_size: 0
+  }
+end
+
+@[nogc]
+def find_session(hdbc: Ptr[Void]?) -> Ptr[BcpSession]?
+  if hdbc == nil
+    return nil
+  end
+  key = bitcast[Usize](hdbc)
+  i: Usize = 0
+  while i < max_bcp_sessions
+    if g_sessions[i].active and g_sessions[i].hdbc == key
+      return &g_sessions[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def alloc_or_reset_session(hdbc: Ptr[Void]?) -> Ptr[BcpSession]?
+  if hdbc == nil
+    return nil
+  end
+  key = bitcast[Usize](hdbc)
+  existing_opt = find_session(hdbc)
+  if existing_opt != nil
+    s = bitcast[Ptr[BcpSession]](existing_opt)
+    s.* = init_bcp_session(key)
+    return s
+  end
+  i: Usize = 0
+  while i < max_bcp_sessions
+    if not g_sessions[i].active
+      g_sessions[i] = init_bcp_session(key)
+      return &g_sessions[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("bcp_initA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_init_a(
+  hdbc: Ptr[Void]?,
+  sz_table: Ptr[U8]?,
+  _datafile: Ptr[U8]?,
+  _errfile: Ptr[U8]?,
+  e_direction: I32,
+) -> I32
+  if (e_direction != db_in and e_direction != db_out) or sz_table == nil
+    return bcp_fail
+  end
+  s_opt = alloc_or_reset_session(hdbc)
+  if s_opt == nil
+    return bcp_fail
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  s.direction = e_direction
+  _ = fu.copy_cstr_z(bitcast[Ptr[U8]?](&s.table_name[0]), 128, sz_table)
+  bcp_succeed
+end
+
+@[export("bcp_initW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_init_w(
+  hdbc: Ptr[Void]?,
+  sz_table: Ptr[U16]?,
+  _datafile: Ptr[U16]?,
+  _errfile: Ptr[U16]?,
+  e_direction: I32,
+) -> I32
+  if (e_direction != db_in and e_direction != db_out) or sz_table == nil
+    return bcp_fail
+  end
+  s_opt = alloc_or_reset_session(hdbc)
+  if s_opt == nil
+    return bcp_fail
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  s.direction = e_direction
+  wlen = utf16.len_w(sz_table)
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](sz_table), wlen, &s.table_name[0], 128)
+  bcp_succeed
+end
+
+@[export("bcp_columns")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_columns(hdbc: Ptr[Void]?, n_columns: I32) -> I32
+  if n_columns < 1 or n_columns.to_usize > max_columns
+    return bcp_fail
+  end
+  s_opt = find_session(hdbc)
+  if s_opt == nil
+    return bcp_fail
+  end
+  bitcast[Ptr[BcpSession]](s_opt).col_count = n_columns
+  bcp_succeed
+end
+
+@[export("bcp_bind")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_bind(
+  hdbc: Ptr[Void]?,
+  p_data: Ptr[Void]?,
+  cb_indicator: I32,
+  cb_data: I32,
+  _term: Ptr[U8]?,
+  _term_len: I32,
+  e_data_type: I32,
+  idx_server_col: I32,
+) -> I32
+  if idx_server_col < 1 or idx_server_col.to_usize > max_columns
+    return bcp_fail
+  end
+  s_opt = find_session(hdbc)
+  if s_opt == nil
+    return bcp_fail
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  idx = (idx_server_col - 1).to_usize
+  s.bindings[idx] = ColBinding {
+    bound: true,
+    data_ptr: p_data,
+    prefix_len: cb_indicator,
+    data_len: cb_data,
+    col_type: e_data_type
+  }
+  if idx_server_col > s.col_count
+    s.col_count = idx_server_col
+  end
+  bcp_succeed
+end
+
+@[export("bcp_sendrow")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_sendrow(hdbc: Ptr[Void]?) -> I32
+  s_opt = find_session(hdbc)
+  if s_opt == nil
+    return bcp_fail
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  s.buffered_rows += 1
+  bcp_succeed
+end
+
+@[export("bcp_batch")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_batch(hdbc: Ptr[Void]?) -> I32
+  s_opt = find_session(hdbc)
+  if s_opt == nil
+    return -1
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  flushed = s.buffered_rows
+  s.committed_rows += flushed
+  s.buffered_rows = 0
+  flushed
+end
+
+@[export("bcp_done")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_done(hdbc: Ptr[Void]?) -> I32
+  s_opt = find_session(hdbc)
+  if s_opt == nil
+    return -1
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  remaining = s.buffered_rows
+  s.committed_rows += remaining
+  s.buffered_rows = 0
+  s.active = false
+  remaining
+end
+
+@[export("bcp_control")]
+@[callconv("winapi")]
+@[nogc]
+def exp_bcp_control(hdbc: Ptr[Void]?, e_option: I32, i_value: Ptr[Void]?) -> I32
+  s_opt = find_session(hdbc)
+  if s_opt == nil
+    return bcp_fail
+  end
+  s = bitcast[Ptr[BcpSession]](s_opt)
+  val = bitcast[Isize](bitcast[Usize](i_value))
+  match e_option
+    when bcp_maxerrs
+      s.max_errs = val
+    when bcp_first
+      s.first_row = val
+    when bcp_last
+      s.last_row = val
+    when bcp_batch
+      s.batch_size = val
+    else
+  end
+  bcp_succeed
+end

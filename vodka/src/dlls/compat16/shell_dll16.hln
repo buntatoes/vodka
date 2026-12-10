@@ -1,0 +1,306 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka native Windows PE shell.dll16 (x86_64, i386, aarch64).
+# From-scratch 16-bit Windows Shell.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "compat16/c16_types" as c16
+
+struct RegKey16
+  in_use: U8
+  handle: U32
+  parent: U32
+  name_len: U8
+  name: StaticArray[U8, 64]
+  val_len: U8
+  val: StaticArray[U8, 128]
+end
+
+g_reg_lock: U32 = 0
+g_reg_keys: StaticArray[RegKey16, 32] = StaticArray[RegKey16, 32].zero()
+g_next_hkey: U32 = 0x1600
+
+@[nogc]
+def find_reg_idx(hkey: U32) -> I32
+  i: Usize = 0
+  while i < 32
+    if g_reg_keys[i].in_use != 0 and g_reg_keys[i].handle == hkey
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+def dll_main(_inst: Ptr[Void]?, _reason: U32, _res: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("SHELL_DllEntryPoint")]
+@[callconv("winapi")]
+def exp_shell_dll_entry_point(_a: U32, _b: U16, _c: U16, _d: U16, _e: U32, _f: U16) -> U32
+  1
+end
+
+@[export("RegCreateKey16")]
+@[callconv("winapi")]
+def exp_reg_create_key16(hkey: U32, subkey: Ptr[U8]?, out_hkey: Ptr[U32]?) -> U32
+  if out_hkey == nil
+    return abi.error_invalid_parameter
+  end
+  nlen = utf16.len_a(subkey)
+  abi.spin_lock(&g_reg_lock)
+  i: Usize = 0
+  while i < 32
+    k = &g_reg_keys[i]
+    if k.in_use != 0 and k.parent == hkey
+      if (subkey == nil and k.name_len == 0) or (subkey != nil and utf16.eql_ascii_ignore_case(&k.name[0], k.name_len.to_usize, bitcast[Ptr[U8]](subkey), nlen))
+        bitcast[Ptr[U32]](out_hkey).* = k.handle
+        abi.spin_unlock(&g_reg_lock)
+        return abi.error_success
+      end
+    end
+    i += 1
+  end
+  i = 0
+  while i < 32
+    k = &g_reg_keys[i]
+    if k.in_use == 0
+      k.* = RegKey16.zero()
+      k.in_use = 1
+      k.handle = (&g_next_hkey).atomic_add(1, abi.ord_monotonic)
+      k.parent = hkey
+      k.name_len = c16.copy_cstr_z(&k.name[0], 64, subkey).to_u8
+      bitcast[Ptr[U32]](out_hkey).* = k.handle
+      abi.spin_unlock(&g_reg_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_reg_lock)
+  abi.error_not_enough_memory
+end
+
+@[export("RegOpenKey16")]
+@[callconv("winapi")]
+def exp_reg_open_key16(hkey: U32, subkey: Ptr[U8]?, out_hkey: Ptr[U32]?) -> U32
+  if out_hkey == nil
+    return abi.error_invalid_parameter
+  end
+  nlen = utf16.len_a(subkey)
+  if nlen == 0 or subkey == nil
+    bitcast[Ptr[U32]](out_hkey).* = hkey
+    return abi.error_success
+  end
+  abi.spin_lock(&g_reg_lock)
+  i: Usize = 0
+  while i < 32
+    k = &g_reg_keys[i]
+    if k.in_use != 0 and k.parent == hkey and utf16.eql_ascii_ignore_case(&k.name[0], k.name_len.to_usize, bitcast[Ptr[U8]](subkey), nlen)
+      bitcast[Ptr[U32]](out_hkey).* = k.handle
+      abi.spin_unlock(&g_reg_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_reg_lock)
+  abi.error_file_not_found
+end
+
+@[export("RegCloseKey16")]
+@[callconv("winapi")]
+def exp_reg_close_key16(_hkey: U32) -> U32
+  abi.error_success
+end
+
+@[export("RegDeleteKey16")]
+@[callconv("winapi")]
+def exp_reg_delete_key16(hkey: U32, subkey: Ptr[U8]?) -> U32
+  if subkey == nil
+    return abi.error_file_not_found
+  end
+  nlen = utf16.len_a(subkey)
+  abi.spin_lock(&g_reg_lock)
+  i: Usize = 0
+  while i < 32
+    k = &g_reg_keys[i]
+    if k.in_use != 0 and k.parent == hkey and utf16.eql_ascii_ignore_case(&k.name[0], k.name_len.to_usize, bitcast[Ptr[U8]](subkey), nlen)
+      k.in_use = 0
+      abi.spin_unlock(&g_reg_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_reg_lock)
+  abi.error_file_not_found
+end
+
+@[export("RegSetValue16")]
+@[callconv("winapi")]
+def exp_reg_set_value16(hkey: U32, subkey: Ptr[U8]?, _type: U32, val: Ptr[U8]?, _cb: U32) -> U32
+  target = hkey
+  if utf16.len_a(subkey) > 0
+    if exp_reg_create_key16(hkey, subkey, &target) != abi.error_success
+      return abi.error_not_enough_memory
+    end
+  end
+  abi.spin_lock(&g_reg_lock)
+  idx = find_reg_idx(target)
+  if idx < 0
+    abi.spin_unlock(&g_reg_lock)
+    return abi.error_invalid_handle
+  end
+  k = &g_reg_keys[idx.to_usize]
+  k.val_len = c16.copy_cstr_z(&k.val[0], 128, val).to_u8
+  abi.spin_unlock(&g_reg_lock)
+  abi.error_success
+end
+
+@[export("RegQueryValue16")]
+@[callconv("winapi")]
+def exp_reg_query_value16(hkey: U32, subkey: Ptr[U8]?, out_buf: Ptr[U8]?, out_len: Ptr[I32]?) -> U32
+  target = hkey
+  if utf16.len_a(subkey) > 0
+    if exp_reg_open_key16(hkey, subkey, &target) != abi.error_success
+      return abi.error_file_not_found
+    end
+  end
+  abi.spin_lock(&g_reg_lock)
+  idx = find_reg_idx(target)
+  if idx < 0
+    abi.spin_unlock(&g_reg_lock)
+    return abi.error_file_not_found
+  end
+  k = &g_reg_keys[idx.to_usize]
+  needed = k.val_len.to_i32 + 1
+  if out_buf != nil
+    cap: Usize = 128
+    if out_len != nil
+      lv = bitcast[Ptr[I32]](out_len).*
+      if lv > 0
+        cap = lv.to_usize
+      else
+        cap = 0
+      end
+    end
+    if cap > 0
+      _ = c16.copy_cstr_slice(out_buf, cap, &k.val[0], k.val_len.to_usize)
+    end
+  end
+  abi.spin_unlock(&g_reg_lock)
+  if out_len != nil
+    bitcast[Ptr[I32]](out_len).* = needed
+  end
+  abi.error_success
+end
+
+@[export("RegEnumKey16")]
+@[callconv("winapi")]
+def exp_reg_enum_key16(hkey: U32, index: U32, out_buf: Ptr[U8]?, cb: U32) -> U32
+  abi.spin_lock(&g_reg_lock)
+  seen: U32 = 0
+  i: Usize = 0
+  while i < 32
+    k = &g_reg_keys[i]
+    if k.in_use != 0 and k.parent == hkey
+      if seen == index
+        if out_buf != nil and cb > 0
+          _ = c16.copy_cstr_slice(out_buf, cb.to_usize, &k.name[0], k.name_len.to_usize)
+        end
+        abi.spin_unlock(&g_reg_lock)
+        return abi.error_success
+      end
+      seen += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_reg_lock)
+  c16.error_no_more_items
+end
+
+@[export("DragAcceptFiles16")]
+@[callconv("winapi")]
+def exp_drag_accept_files16(_h: U16, _f: U16) -> Void
+end
+
+@[export("DragQueryFile16")]
+@[callconv("winapi")]
+def exp_drag_query_file16(_h: U16, _i: I16, _b: Ptr[U8]?, _c: I16) -> U16
+  0
+end
+
+@[export("DragFinish16")]
+@[callconv("winapi")]
+def exp_drag_finish16(_h: U16) -> Void
+end
+
+@[export("DragQueryPoint16")]
+@[callconv("winapi")]
+def exp_drag_query_point16(_h: U16, pt: Ptr[c16.Point16]?) -> U16
+  if pt != nil
+    bitcast[Ptr[c16.Point16]](pt).* = c16.Point16.zero()
+  end
+  0
+end
+
+@[export("ShellExecute16")]
+@[callconv("winapi")]
+def exp_shell_execute16(_h: U16, _op: Ptr[U8]?, _f: Ptr[U8]?, _p: Ptr[U8]?, _d: Ptr[U8]?, _sw: I16) -> U16
+  33
+end
+
+@[export("FindExecutable16")]
+@[callconv("winapi")]
+def exp_find_executable16(file: Ptr[U8]?, _dir: Ptr[U8]?, out: Ptr[U8]?) -> U16
+  if out != nil
+    _ = c16.copy_cstr_z(out, 128, file)
+  end
+  33
+end
+
+@[export("ShellAbout16")]
+@[callconv("winapi")]
+def exp_shell_about16(_h: U16, _app: Ptr[U8]?, _other: Ptr[U8]?, _ico: U16) -> I16
+  1
+end
+
+@[export("ExtractIcon16")]
+@[callconv("winapi")]
+def exp_extract_icon16(_hi: U16, _f: Ptr[U8]?, idx: I16) -> U16
+  if idx == -1
+    return 1
+  end
+  0x0501
+end
+
+@[export("DoEnvironmentSubst16")]
+@[callconv("winapi")]
+def exp_do_environment_subst16(str_p: Ptr[U8]?, size: U16) -> U32
+  slen: Usize = 0
+  if str_p != nil
+    p = bitcast[Ptr[U8]](str_p)
+    while slen < size.to_usize and p[slen] != 0
+      slen += 1
+    end
+  end
+  (1.to_u32 << 16) | slen.to_u32
+end
+
+@[export("RegisterShellHook16")]
+@[callconv("winapi")]
+def exp_register_shell_hook16(_h: U16, _t: U16) -> U16
+  1
+end
+
+@[export("DriveType16")]
+@[callconv("winapi")]
+def exp_drive_type16(drive: I32) -> U16
+  if drive >= 2
+    return 3
+  end
+  2
+end

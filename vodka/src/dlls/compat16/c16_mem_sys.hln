@@ -1,0 +1,1322 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch 16-bit Windows LDT selectors, 16:16 <-> flat thunk mapping,
+# Global/Local 16-bit heaps, Atom table, and Module/Task/Version engines.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "compat16/c16_types" as c16
+
+# ============================================================================
+# 1. LDT Selector Table & 16:16 Segmented <-> Flat Linear Mapping
+# ============================================================================
+
+struct LdtEntry
+  in_use: U8
+  base: Usize
+  limit: U32
+  access: U16
+  ref_count: U32
+end
+
+g_ldt_lock: U32 = 0
+g_ldt: StaticArray[LdtEntry, 128] = StaticArray[LdtEntry, 128].zero()
+g_tick_counter: U32 = 1000
+g_last_error: U32 = 0
+
+@[nogc]
+def next_tick_ms() -> U32
+  (&g_tick_counter).atomic_add(16, abi.ord_monotonic)
+end
+
+@[nogc]
+def get_last_error16() -> U32
+  (&g_last_error).atomic_load(abi.ord_monotonic)
+end
+
+@[nogc]
+def set_last_error16(err: U32) -> Void
+  (&g_last_error).atomic_store(err, abi.ord_monotonic)
+end
+
+@[nogc]
+def selector_to_index(sel: U16) -> I32
+  if (sel & c16.ldt_ti_rpl3) == 0
+    return -1
+  end
+  raw_idx = sel >> 3
+  if raw_idx < c16.selector_base_index
+    return -1
+  end
+  idx = (raw_idx - c16.selector_base_index).to_usize
+  if idx >= c16.max_selectors
+    return -1
+  end
+  idx.to_i32
+end
+
+@[nogc]
+def index_to_selector(idx: Usize) -> U16
+  ((c16.selector_base_index + idx.to_u16) << 3) | c16.ldt_ti_rpl3
+end
+
+@[nogc]
+def alloc_selector_array16(count: U16) -> U16
+  if count == 0 or count.to_usize > c16.max_selectors
+    return 0
+  end
+  need = count.to_usize
+  abi.spin_lock(&g_ldt_lock)
+  run_start: Usize = 0
+  run_len: Usize = 0
+  i: Usize = 0
+  while i < c16.max_selectors
+    if g_ldt[i].in_use == 0
+      if run_len == 0
+        run_start = i
+      end
+      run_len += 1
+      if run_len == need
+        j: Usize = 0
+        while j < need
+          g_ldt[run_start + j] = LdtEntry.new(1, 0, 0xFFFF, c16.access_data_rw, 1)
+          j += 1
+        end
+        abi.spin_unlock(&g_ldt_lock)
+        return index_to_selector(run_start)
+      end
+    else
+      run_len = 0
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ldt_lock)
+  0
+end
+
+@[nogc]
+def alloc_selector16(template_sel: U16) -> U16
+  new_sel = alloc_selector_array16(1)
+  if new_sel == 0
+    return 0
+  end
+  if template_sel != 0
+    sidx = selector_to_index(template_sel)
+    didx = selector_to_index(new_sel)
+    if sidx >= 0 and didx >= 0
+      abi.spin_lock(&g_ldt_lock)
+      if g_ldt[sidx.to_usize].in_use != 0
+        g_ldt[didx.to_usize].base = g_ldt[sidx.to_usize].base
+        g_ldt[didx.to_usize].limit = g_ldt[sidx.to_usize].limit
+        g_ldt[didx.to_usize].access = g_ldt[sidx.to_usize].access
+      end
+      abi.spin_unlock(&g_ldt_lock)
+    end
+  end
+  new_sel
+end
+
+@[nogc]
+def free_selector16(sel: U16) -> U16
+  idx = selector_to_index(sel)
+  if idx < 0
+    return sel
+  end
+  abi.spin_lock(&g_ldt_lock)
+  if g_ldt[idx.to_usize].in_use == 0
+    abi.spin_unlock(&g_ldt_lock)
+    return sel
+  end
+  g_ldt[idx.to_usize] = LdtEntry.zero()
+  abi.spin_unlock(&g_ldt_lock)
+  0
+end
+
+@[nogc]
+def presto_chango_selector16(src_sel: U16, dst_sel: U16) -> U16
+  sidx = selector_to_index(src_sel)
+  didx = selector_to_index(dst_sel)
+  if sidx < 0 or didx < 0
+    return 0
+  end
+  abi.spin_lock(&g_ldt_lock)
+  if g_ldt[sidx.to_usize].in_use == 0
+    abi.spin_unlock(&g_ldt_lock)
+    return 0
+  end
+  g_ldt[didx.to_usize].in_use = 1
+  g_ldt[didx.to_usize].base = g_ldt[sidx.to_usize].base
+  g_ldt[didx.to_usize].limit = g_ldt[sidx.to_usize].limit
+  g_ldt[didx.to_usize].access = g_ldt[sidx.to_usize].access ^ 0x0008
+  if g_ldt[didx.to_usize].ref_count == 0
+    g_ldt[didx.to_usize].ref_count = 1
+  end
+  abi.spin_unlock(&g_ldt_lock)
+  dst_sel
+end
+
+@[nogc]
+def get_selector_base16(sel: U16) -> U32
+  idx = selector_to_index(sel)
+  if idx < 0
+    return 0
+  end
+  abi.spin_lock(&g_ldt_lock)
+  res: U32 = 0
+  if g_ldt[idx.to_usize].in_use != 0
+    res = (g_ldt[idx.to_usize].base & 0xFFFFFFFF.to_usize).to_u32
+  end
+  abi.spin_unlock(&g_ldt_lock)
+  res
+end
+
+@[nogc]
+def set_selector_base_full(sel: U16, base: Usize) -> U16
+  idx = selector_to_index(sel)
+  if idx < 0
+    return 0
+  end
+  abi.spin_lock(&g_ldt_lock)
+  if g_ldt[idx.to_usize].in_use == 0
+    abi.spin_unlock(&g_ldt_lock)
+    return 0
+  end
+  g_ldt[idx.to_usize].base = base
+  abi.spin_unlock(&g_ldt_lock)
+  sel
+end
+
+@[nogc]
+def set_selector_base16(sel: U16, base: U32) -> U16
+  set_selector_base_full(sel, base.to_usize)
+end
+
+@[nogc]
+def get_selector_limit16(sel: U16) -> U32
+  idx = selector_to_index(sel)
+  if idx < 0
+    return 0
+  end
+  abi.spin_lock(&g_ldt_lock)
+  res: U32 = 0
+  if g_ldt[idx.to_usize].in_use != 0
+    res = g_ldt[idx.to_usize].limit
+  end
+  abi.spin_unlock(&g_ldt_lock)
+  res
+end
+
+@[nogc]
+def set_selector_limit16(sel: U16, limit: U32) -> U16
+  idx = selector_to_index(sel)
+  if idx < 0
+    return 0
+  end
+  abi.spin_lock(&g_ldt_lock)
+  if g_ldt[idx.to_usize].in_use == 0
+    abi.spin_unlock(&g_ldt_lock)
+    return 0
+  end
+  g_ldt[idx.to_usize].limit = limit
+  abi.spin_unlock(&g_ldt_lock)
+  0
+end
+
+@[nogc]
+def selector_access_rights16(sel: U16, op: U16, rights: U16) -> U16
+  idx = selector_to_index(sel)
+  if idx < 0
+    return 0
+  end
+  abi.spin_lock(&g_ldt_lock)
+  if g_ldt[idx.to_usize].in_use == 0
+    abi.spin_unlock(&g_ldt_lock)
+    return 0
+  end
+  if op == 0
+    r = g_ldt[idx.to_usize].access
+    abi.spin_unlock(&g_ldt_lock)
+    return r
+  end
+  g_ldt[idx.to_usize].access = rights
+  abi.spin_unlock(&g_ldt_lock)
+  0
+end
+
+@[nogc]
+def map_ls(ptr: Ptr[Void]?) -> U32
+  if ptr == nil
+    return 0
+  end
+  addr = bitcast[Usize](ptr)
+  abi.spin_lock(&g_ldt_lock)
+  i: Usize = 0
+  while i < c16.max_selectors
+    if g_ldt[i].in_use != 0 and g_ldt[i].base == addr
+      g_ldt[i].ref_count += 1
+      res = index_to_selector(i).to_u32 << 16
+      abi.spin_unlock(&g_ldt_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ldt_lock)
+  sel = alloc_selector_array16(1)
+  if sel == 0
+    return 0
+  end
+  _ = set_selector_base_full(sel, addr)
+  _ = set_selector_limit16(sel, 0xFFFF)
+  sel.to_u32 << 16
+end
+
+@[nogc]
+def un_map_ls(segptr: U32) -> Void
+  sel = ((segptr >> 16) & 0xFFFF).to_u16
+  idx = selector_to_index(sel)
+  if idx < 0
+    return
+  end
+  abi.spin_lock(&g_ldt_lock)
+  if g_ldt[idx.to_usize].in_use != 0
+    if g_ldt[idx.to_usize].ref_count > 1
+      g_ldt[idx.to_usize].ref_count -= 1
+    else
+      g_ldt[idx.to_usize] = LdtEntry.zero()
+    end
+  end
+  abi.spin_unlock(&g_ldt_lock)
+end
+
+@[nogc]
+def map_sl(segptr: U32) -> Ptr[Void]?
+  if segptr == 0
+    return nil
+  end
+  sel = ((segptr >> 16) & 0xFFFF).to_u16
+  off = (segptr & 0xFFFF).to_usize
+  idx = selector_to_index(sel)
+  if idx < 0
+    return nil
+  end
+  abi.spin_lock(&g_ldt_lock)
+  e = g_ldt[idx.to_usize]
+  abi.spin_unlock(&g_ldt_lock)
+  if e.in_use == 0 or e.base == 0 or off > e.limit.to_usize
+    return nil
+  end
+  bitcast[Ptr[Void]?](e.base + off)
+end
+
+# ============================================================================
+# 2. Global16 & Local16 Heaps
+# ============================================================================
+
+struct GlobalBlock16
+  in_use: U8
+  handle: U16
+  owner: U16
+  flags: U16
+  size: U32
+  lock_count: U16
+  wire_count: U16
+  data: StaticArray[U8, 4096]
+end
+
+g_heap16_lock: U32 = 0
+g_global_heap: StaticArray[GlobalBlock16, 64] = StaticArray[GlobalBlock16, 64].zero()
+
+struct LocalBlock16
+  in_use: U8
+  handle: U16
+  flags: U16
+  size: U16
+  lock_count: U16
+  data: StaticArray[U8, 512]
+end
+
+g_local_heap: StaticArray[LocalBlock16, 64] = StaticArray[LocalBlock16, 64].zero()
+
+@[nogc]
+def global_alloc16(flags: U16, size: U32) -> U16
+  alloc_size = size
+  if alloc_size == 0
+    alloc_size = 16
+  end
+  if alloc_size > c16.global_slot_cap.to_u32
+    return 0
+  end
+  owner = get_current_task16()
+  sel = alloc_selector_array16(1)
+  if sel == 0
+    return 0
+  end
+  abi.spin_lock(&g_heap16_lock)
+  i: Usize = 0
+  while i < c16.global_slots
+    if g_global_heap[i].in_use == 0
+      b = &g_global_heap[i]
+      b.in_use = 1
+      b.handle = sel
+      b.owner = owner
+      b.flags = flags
+      b.size = alloc_size
+      b.lock_count = 0
+      b.wire_count = 0
+      if (flags & c16.gmem_zeroinit) != 0
+        c16.zero_bytes(&b.data[0], alloc_size.to_usize)
+      end
+      base_addr = bitcast[Usize](&b.data[0])
+      abi.spin_unlock(&g_heap16_lock)
+      _ = set_selector_base_full(sel, base_addr)
+      _ = set_selector_limit16(sel, alloc_size - 1)
+      return sel
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  _ = free_selector16(sel)
+  0
+end
+
+@[nogc]
+def find_global_idx(hmem: U16) -> I32
+  if hmem == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < c16.global_slots
+    if g_global_heap[i].in_use != 0 and g_global_heap[i].handle == hmem
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def global_realloc16(hmem: U16, new_size: U32, flags: U16) -> U16
+  sz = new_size
+  if sz == 0
+    sz = 16
+  end
+  if sz > c16.global_slot_cap.to_u32
+    return 0
+  end
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  b = &g_global_heap[idx.to_usize]
+  if (flags & c16.gmem_zeroinit) != 0 and sz > b.size
+    c16.zero_bytes(&b.data[b.size.to_usize], (sz - b.size).to_usize)
+  end
+  b.size = sz
+  b.flags = (b.flags & 0xFEFF) | (flags & 0x0100)
+  h = b.handle
+  abi.spin_unlock(&g_heap16_lock)
+  _ = set_selector_limit16(h, sz - 1)
+  h
+end
+
+@[nogc]
+def global_free16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return hmem
+  end
+  b = &g_global_heap[idx.to_usize]
+  sel = b.handle
+  b.in_use = 0
+  b.handle = 0
+  b.size = 0
+  b.lock_count = 0
+  b.wire_count = 0
+  abi.spin_unlock(&g_heap16_lock)
+  _ = free_selector16(sel)
+  0
+end
+
+@[nogc]
+def global_lock16(hmem: U16) -> U32
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  b = &g_global_heap[idx.to_usize]
+  if b.lock_count < 0xFF
+    b.lock_count += 1
+  end
+  h = b.handle
+  abi.spin_unlock(&g_heap16_lock)
+  h.to_u32 << 16
+end
+
+@[nogc]
+def global_unlock16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  b = &g_global_heap[idx.to_usize]
+  if b.lock_count > 0
+    b.lock_count -= 1
+  end
+  lc = b.lock_count
+  abi.spin_unlock(&g_heap16_lock)
+  lc
+end
+
+@[nogc]
+def global_size16(hmem: U16) -> U32
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  sz: U32 = 0
+  if idx >= 0
+    sz = g_global_heap[idx.to_usize].size
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  sz
+end
+
+@[nogc]
+def global_handle16(sel: U16) -> U32
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(sel)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  h = g_global_heap[idx.to_usize].handle.to_u32
+  abi.spin_unlock(&g_heap16_lock)
+  (h << 16) | h
+end
+
+@[nogc]
+def global_flags16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0xFFFF
+  end
+  b = &g_global_heap[idx.to_usize]
+  fl = (b.flags & 0xFF00) | (b.lock_count & 0x00FF)
+  abi.spin_unlock(&g_heap16_lock)
+  fl
+end
+
+@[nogc]
+def global_fix16(hmem: U16) -> Void
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx >= 0 and g_global_heap[idx.to_usize].lock_count < 0xFF
+    g_global_heap[idx.to_usize].lock_count += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+end
+
+@[nogc]
+def global_wire16(hmem: U16) -> U32
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  if g_global_heap[idx.to_usize].wire_count < 0xFF
+    g_global_heap[idx.to_usize].wire_count += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  global_lock16(hmem)
+end
+
+@[nogc]
+def global_unwire16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_global_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  if g_global_heap[idx.to_usize].wire_count > 0
+    g_global_heap[idx.to_usize].wire_count -= 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  global_unlock16(hmem)
+end
+
+@[nogc]
+def global_compact16(_min_free: U32) -> U32
+  abi.spin_lock(&g_heap16_lock)
+  free_slots: U32 = 0
+  i: Usize = 0
+  while i < c16.global_slots
+    if g_global_heap[i].in_use == 0
+      free_slots += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  free_slots * c16.global_slot_cap.to_u32
+end
+
+@[nogc]
+def count_global_blocks() -> U32
+  abi.spin_lock(&g_heap16_lock)
+  n: U32 = 0
+  i: Usize = 0
+  while i < c16.global_slots
+    if g_global_heap[i].in_use != 0
+      n += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  n
+end
+
+@[nogc]
+def global_snapshot_at(idx: Usize, out: Ptr[GlobalEntry16]) -> Bool
+  abi.spin_lock(&g_heap16_lock)
+  i = idx
+  while i < c16.global_slots
+    if g_global_heap[i].in_use != 0
+      b = &g_global_heap[i]
+      handle = b.handle
+      sz = b.size
+      lc = b.lock_count
+      wc = b.wire_count
+      fl = b.flags
+      own = b.owner
+      abi.spin_unlock(&g_heap16_lock)
+      out.dw_address = get_selector_base16(handle)
+      out.dw_block_size = sz
+      out.h_block = handle
+      out.wc_lock = lc
+      out.wc_page_lock = wc
+      out.w_flags = fl
+      out.w_heap_present = 1
+      out.h_owner = own
+      out.w_type = 1
+      out.w_data = 0
+      out.dw_next = (i + 1).to_u32
+      out.dw_next_alt = (i + 1).to_u32
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  false
+end
+
+@[nogc]
+def local_init16(_seg: U16, _start: U16, _end: U16) -> U16
+  1
+end
+
+@[nogc]
+def find_local_idx(hmem: U16) -> I32
+  if hmem == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < c16.local_slots
+    if g_local_heap[i].in_use != 0 and g_local_heap[i].handle == hmem
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def local_alloc16(flags: U16, bytes: U16) -> U16
+  sz = bytes
+  if sz == 0
+    sz = 8
+  end
+  if sz.to_usize > c16.local_slot_cap
+    return 0
+  end
+  abi.spin_lock(&g_heap16_lock)
+  i: Usize = 0
+  while i < c16.local_slots
+    if g_local_heap[i].in_use == 0
+      b = &g_local_heap[i]
+      b.in_use = 1
+      b.handle = 0x2000 + (i * 8).to_u16
+      b.flags = flags
+      b.size = sz
+      b.lock_count = 0
+      if (flags & c16.gmem_zeroinit) != 0
+        c16.zero_bytes(&b.data[0], sz.to_usize)
+      end
+      h = b.handle
+      abi.spin_unlock(&g_heap16_lock)
+      return h
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  0
+end
+
+@[nogc]
+def local_realloc16(hmem: U16, bytes: U16, flags: U16) -> U16
+  sz = bytes
+  if sz == 0
+    sz = 8
+  end
+  if sz.to_usize > c16.local_slot_cap
+    return 0
+  end
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_local_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  b = &g_local_heap[idx.to_usize]
+  if (flags & c16.gmem_zeroinit) != 0 and sz > b.size
+    c16.zero_bytes(&b.data[b.size.to_usize], (sz - b.size).to_usize)
+  end
+  b.size = sz
+  h = b.handle
+  abi.spin_unlock(&g_heap16_lock)
+  h
+end
+
+@[nogc]
+def local_free16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_local_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return hmem
+  end
+  b = &g_local_heap[idx.to_usize]
+  b.in_use = 0
+  b.handle = 0
+  b.size = 0
+  b.lock_count = 0
+  abi.spin_unlock(&g_heap16_lock)
+  0
+end
+
+@[nogc]
+def local_lock16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_local_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  b = &g_local_heap[idx.to_usize]
+  if b.lock_count < 0xFF
+    b.lock_count += 1
+  end
+  h = b.handle
+  abi.spin_unlock(&g_heap16_lock)
+  h
+end
+
+@[nogc]
+def local_unlock16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_local_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0
+  end
+  b = &g_local_heap[idx.to_usize]
+  if b.lock_count > 0
+    b.lock_count -= 1
+  end
+  lc = b.lock_count
+  abi.spin_unlock(&g_heap16_lock)
+  if lc == 0
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def local_size16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_local_idx(hmem)
+  sz: U16 = 0
+  if idx >= 0
+    sz = g_local_heap[idx.to_usize].size
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  sz
+end
+
+@[nogc]
+def local_flags16(hmem: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  idx = find_local_idx(hmem)
+  if idx < 0
+    abi.spin_unlock(&g_heap16_lock)
+    return 0xFFFF
+  end
+  b = &g_local_heap[idx.to_usize]
+  fl = (b.flags & 0xFF00) | (b.lock_count & 0x00FF)
+  abi.spin_unlock(&g_heap16_lock)
+  fl
+end
+
+@[nogc]
+def local_compact16(_min_free: U16) -> U16
+  abi.spin_lock(&g_heap16_lock)
+  free_slots: U16 = 0
+  i: Usize = 0
+  while i < c16.local_slots
+    if g_local_heap[i].in_use == 0
+      free_slots += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_heap16_lock)
+  free_slots * c16.local_slot_cap.to_u16
+end
+
+@[nogc]
+def local_heap_size16() -> U16
+  (c16.local_slots * c16.local_slot_cap).to_u16
+end
+
+# ============================================================================
+# 3. 16-bit Global & Local Atom Table
+# ============================================================================
+
+struct AtomEntry16
+  in_use: U8
+  ref_count: U16
+  len: U8
+  name: StaticArray[U8, 128]
+end
+
+g_atom_lock: U32 = 0
+g_atoms: StaticArray[AtomEntry16, 64] = StaticArray[AtomEntry16, 64].zero()
+
+@[nogc]
+def global_add_atom16(name_ptr: Ptr[U8]?) -> U16
+  if name_ptr == nil
+    return 0
+  end
+  raw = bitcast[Ptr[U8]](name_ptr)
+  rlen = utf16.len_a(raw)
+  if rlen == 0
+    return 0
+  end
+  if raw[0] == 35 # '#'
+    ok = false
+    parsed = c16.parse_u16_dec(&raw[1], rlen - 1, &ok)
+    if ok and parsed != 0 and parsed < c16.atom_base
+      return parsed
+    end
+  end
+  len = c16.min_usize(rlen, 127)
+  abi.spin_lock(&g_atom_lock)
+  i: Usize = 0
+  while i < c16.max_atoms
+    if g_atoms[i].in_use != 0 and utf16.eql_ascii_ignore_case(&g_atoms[i].name[0], g_atoms[i].len.to_usize, raw, len)
+      if g_atoms[i].ref_count < 0xFFFF
+        g_atoms[i].ref_count += 1
+      end
+      res = c16.atom_base + i.to_u16
+      abi.spin_unlock(&g_atom_lock)
+      return res
+    end
+    i += 1
+  end
+  i = 0
+  while i < c16.max_atoms
+    if g_atoms[i].in_use == 0
+      a = &g_atoms[i]
+      a.in_use = 1
+      a.ref_count = 1
+      a.len = len.to_u8
+      c16.copy_bytes(&a.name[0], raw, len)
+      a.name[len] = 0
+      res = c16.atom_base + i.to_u16
+      abi.spin_unlock(&g_atom_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_atom_lock)
+  0
+end
+
+@[nogc]
+def global_find_atom16(name_ptr: Ptr[U8]?) -> U16
+  if name_ptr == nil
+    return 0
+  end
+  raw = bitcast[Ptr[U8]](name_ptr)
+  rlen = utf16.len_a(raw)
+  if rlen == 0
+    return 0
+  end
+  if raw[0] == 35 # '#'
+    ok = false
+    parsed = c16.parse_u16_dec(&raw[1], rlen - 1, &ok)
+    if ok and parsed != 0 and parsed < c16.atom_base
+      return parsed
+    end
+  end
+  abi.spin_lock(&g_atom_lock)
+  i: Usize = 0
+  while i < c16.max_atoms
+    if g_atoms[i].in_use != 0 and utf16.eql_ascii_ignore_case(&g_atoms[i].name[0], g_atoms[i].len.to_usize, raw, rlen)
+      res = c16.atom_base + i.to_u16
+      abi.spin_unlock(&g_atom_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_atom_lock)
+  0
+end
+
+@[nogc]
+def global_delete_atom16(atom: U16) -> U16
+  if atom < c16.atom_base
+    return 0
+  end
+  idx = (atom - c16.atom_base).to_usize
+  if idx >= c16.max_atoms
+    return atom
+  end
+  abi.spin_lock(&g_atom_lock)
+  if g_atoms[idx].in_use == 0
+    abi.spin_unlock(&g_atom_lock)
+    return atom
+  end
+  if g_atoms[idx].ref_count > 1
+    g_atoms[idx].ref_count -= 1
+  else
+    g_atoms[idx] = AtomEntry16.zero()
+  end
+  abi.spin_unlock(&g_atom_lock)
+  0
+end
+
+@[nogc]
+def global_get_atom_name16(atom: U16, buf: Ptr[U8]?, size: U16) -> U16
+  if buf == nil or size == 0
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  if atom < c16.atom_base
+    tmp: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+    tmp[0] = 35 # '#'
+    dlen = c16.fmt_u32_dec(atom.to_u32, &tmp[1], 15)
+    return c16.copy_cstr_slice(dst, size.to_usize, &tmp[0], dlen + 1)
+  end
+  idx = (atom - c16.atom_base).to_usize
+  if idx >= c16.max_atoms
+    return 0
+  end
+  abi.spin_lock(&g_atom_lock)
+  if g_atoms[idx].in_use == 0
+    abi.spin_unlock(&g_atom_lock)
+    return 0
+  end
+  n = c16.copy_cstr_slice(dst, size.to_usize, &g_atoms[idx].name[0], g_atoms[idx].len.to_usize)
+  abi.spin_unlock(&g_atom_lock)
+  n
+end
+
+# ============================================================================
+# 4. Module/Task Descriptors, Version, Paths, Metrics & SysLevel Lock
+# ============================================================================
+
+struct ModuleDesc16
+  in_use: U8
+  hmodule: U16
+  usage: U16
+  name_len: U8
+  name: StaticArray[U8, 32]
+  path_len: U8
+  path: StaticArray[U8, 128]
+end
+
+struct TaskDesc16
+  in_use: U8
+  htask: U16
+  hinst: U16
+  hmodule: U16
+  hqueue: U16
+  parent: U16
+  name_len: U8
+  name: StaticArray[U8, 16]
+end
+
+g_mod_lock: U32 = 0
+g_modules_init: U32 = 0
+g_modules: StaticArray[ModuleDesc16, 32] = StaticArray[ModuleDesc16, 32].zero()
+g_tasks: StaticArray[TaskDesc16, 16] = StaticArray[TaskDesc16, 16].zero()
+g_win16_lock_level: U32 = 0
+
+@[nogc]
+def set_builtin_mod(idx: Usize, h: U16, name: String, path: String) -> Void
+  m = &g_modules[idx]
+  m.in_use = 1
+  m.hmodule = h
+  m.usage = 1
+  m.name_len = c16.copy_cstr_lit(&m.name[0], 32, name).to_u8
+  m.path_len = c16.copy_cstr_lit(&m.path[0], 128, path).to_u8
+end
+
+@[nogc]
+def init_builtin_modules_and_tasks() -> Void
+  if (&g_modules_init).atomic_load(abi.ord_acquire) != 0
+    return
+  end
+  abi.spin_lock(&g_mod_lock)
+  if g_modules_init == 0
+    set_builtin_mod(0, 0x0107, "KERNEL", "C:\\WINDOWS\\SYSTEM\\KRNL386.EXE")
+    set_builtin_mod(1, 0x0117, "USER", "C:\\WINDOWS\\SYSTEM\\USER.EXE")
+    set_builtin_mod(2, 0x0127, "GDI", "C:\\WINDOWS\\SYSTEM\\GDI.EXE")
+    set_builtin_mod(3, 0x0137, "SYSTEM", "C:\\WINDOWS\\SYSTEM\\SYSTEM.DRV")
+    set_builtin_mod(4, 0x0147, "MMSYSTEM", "C:\\WINDOWS\\SYSTEM\\MMSYSTEM.DLL")
+    set_builtin_mod(5, 0x0157, "SHELL", "C:\\WINDOWS\\SYSTEM\\SHELL.DLL")
+
+    g_tasks[0].in_use = 1
+    g_tasks[0].htask = 0x0047
+    g_tasks[0].hinst = 0x0107
+    g_tasks[0].hmodule = 0x0107
+    g_tasks[0].hqueue = 0x0207
+    g_tasks[0].parent = 0
+    g_tasks[0].name_len = c16.copy_cstr_lit(&g_tasks[0].name[0], 16, "VODKA16").to_u8
+    (&g_modules_init).atomic_store(1, abi.ord_release)
+  end
+  abi.spin_unlock(&g_mod_lock)
+end
+
+@[nogc]
+def get_version16() -> U32
+  c16.win16_version_95
+end
+
+@[nogc]
+def get_exe_version16() -> U16
+  c16.win16_exe_version
+end
+
+@[nogc]
+def get_win_flags16() -> U32
+  c16.wf_pmode | c16.wf_cpu386 | c16.wf_cpu486 | c16.wf_enhanced | c16.wf_80x87 | c16.wf_winnt
+end
+
+@[nogc]
+def get_current_task16() -> U16
+  init_builtin_modules_and_tasks()
+  0x0047
+end
+
+@[nogc]
+def is_task16(htask: U16) -> U16
+  init_builtin_modules_and_tasks()
+  abi.spin_lock(&g_mod_lock)
+  i: Usize = 0
+  while i < c16.max_tasks
+    if g_tasks[i].in_use != 0 and g_tasks[i].htask == htask
+      abi.spin_unlock(&g_mod_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  0
+end
+
+@[nogc]
+def get_num_tasks16() -> U16
+  init_builtin_modules_and_tasks()
+  abi.spin_lock(&g_mod_lock)
+  cnt: U16 = 0
+  i: Usize = 0
+  while i < c16.max_tasks
+    if g_tasks[i].in_use != 0
+      cnt += 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  cnt
+end
+
+@[nogc]
+def get_module_handle16(name_ptr: Ptr[U8]?) -> U16
+  init_builtin_modules_and_tasks()
+  qlen = utf16.len_a(name_ptr)
+  if qlen == 0 or name_ptr == nil
+    return 0x0107
+  end
+  q = bitcast[Ptr[U8]](name_ptr)
+  abi.spin_lock(&g_mod_lock)
+  i: Usize = 0
+  while i < c16.max_modules
+    m = &g_modules[i]
+    if m.in_use != 0
+      if utf16.eql_ascii_ignore_case(&m.name[0], m.name_len.to_usize, q, qlen) or utf16.eql_ascii_ignore_case(&m.path[0], m.path_len.to_usize, q, qlen)
+        hm = m.hmodule
+        abi.spin_unlock(&g_mod_lock)
+        return hm
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  0
+end
+
+@[nogc]
+def get_module_usage16(hmod: U16) -> U16
+  init_builtin_modules_and_tasks()
+  abi.spin_lock(&g_mod_lock)
+  i: Usize = 0
+  while i < c16.max_modules
+    if g_modules[i].in_use != 0 and g_modules[i].hmodule == hmod
+      u = g_modules[i].usage
+      abi.spin_unlock(&g_mod_lock)
+      return u
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  0
+end
+
+@[nogc]
+def get_module_file_name16(hmod: U16, buf: Ptr[U8]?, max_len: I16) -> I16
+  init_builtin_modules_and_tasks()
+  if buf == nil or max_len <= 0
+    return 0
+  end
+  cap = max_len.to_usize
+  abi.spin_lock(&g_mod_lock)
+  i: Usize = 0
+  while i < c16.max_modules
+    m = &g_modules[i]
+    if m.in_use != 0 and m.hmodule == hmod
+      res = c16.copy_cstr_slice(buf, cap, &m.path[0], m.path_len.to_usize).to_i16
+      abi.spin_unlock(&g_mod_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  c16.copy_cstr_lit(buf, cap, "C:\\WINDOWS\\SYSTEM\\VODKA16.EXE").to_i16
+end
+
+@[nogc]
+def load_library16(name_ptr: Ptr[U8]?) -> U16
+  init_builtin_modules_and_tasks()
+  rlen = utf16.len_a(name_ptr)
+  if rlen == 0 or name_ptr == nil
+    return 2
+  end
+  raw = bitcast[Ptr[U8]](name_ptr)
+  abi.spin_lock(&g_mod_lock)
+  i: Usize = 0
+  while i < c16.max_modules
+    m = &g_modules[i]
+    if m.in_use != 0
+      if utf16.eql_ascii_ignore_case(&m.name[0], m.name_len.to_usize, raw, rlen) or utf16.eql_ascii_ignore_case(&m.path[0], m.path_len.to_usize, raw, rlen)
+        if m.usage < 0xFFFF
+          m.usage += 1
+        end
+        hm = m.hmodule
+        abi.spin_unlock(&g_mod_lock)
+        return hm
+      end
+    end
+    i += 1
+  end
+  i = 0
+  while i < c16.max_modules
+    m = &g_modules[i]
+    if m.in_use == 0
+      m.in_use = 1
+      m.hmodule = 0x0107 + (i * 16).to_u16
+      m.usage = 1
+      m.name_len = c16.copy_cstr_slice(&m.name[0], 32, raw, rlen).to_u8
+      m.path_len = c16.copy_cstr_slice(&m.path[0], 128, raw, rlen).to_u8
+      hm = m.hmodule
+      abi.spin_unlock(&g_mod_lock)
+      return hm
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  0
+end
+
+@[nogc]
+def free_library16(hmod: U16) -> Void
+  init_builtin_modules_and_tasks()
+  abi.spin_lock(&g_mod_lock)
+  i: Usize = 0
+  while i < c16.max_modules
+    m = &g_modules[i]
+    if m.in_use != 0 and m.hmodule == hmod
+      if m.usage > 1
+        m.usage -= 1
+      elsif hmod >= 0x0167
+        m.in_use = 0
+        m.usage = 0
+      end
+      abi.spin_unlock(&g_mod_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+end
+
+@[nogc]
+def toolhelp_module_at(idx: Usize, out: Ptr[ModuleEntry16]) -> Bool
+  init_builtin_modules_and_tasks()
+  abi.spin_lock(&g_mod_lock)
+  i = idx
+  while i < c16.max_modules
+    if g_modules[i].in_use != 0
+      m = &g_modules[i]
+      out.h_module = m.hmodule
+      out.wc_usage = m.usage
+      _ = c16.copy_cstr_slice(&out.sz_module[0], 10, &m.name[0], m.name_len.to_usize)
+      _ = c16.copy_cstr_slice(&out.sz_exe_path[0], 256, &m.path[0], m.path_len.to_usize)
+      out.w_next = (i + 1).to_u16
+      abi.spin_unlock(&g_mod_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  false
+end
+
+@[nogc]
+def toolhelp_task_at(idx: Usize, out: Ptr[TaskEntry16]) -> Bool
+  init_builtin_modules_and_tasks()
+  abi.spin_lock(&g_mod_lock)
+  i = idx
+  while i < c16.max_tasks
+    if g_tasks[i].in_use != 0
+      t = &g_tasks[i]
+      out.h_task = t.htask
+      out.h_task_parent = t.parent
+      out.h_inst = t.hinst
+      out.h_module = t.hmodule
+      out.h_queue = t.hqueue
+      _ = c16.copy_cstr_slice(&out.sz_module[0], 10, &t.name[0], t.name_len.to_usize)
+      out.h_next = (i + 1).to_u16
+      abi.spin_unlock(&g_mod_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_mod_lock)
+  false
+end
+
+@[nogc]
+def get_windows_directory16(buf: Ptr[U8]?, size: U16) -> U16
+  if buf == nil or size == 0
+    return 0
+  end
+  c16.copy_cstr_lit(buf, size.to_usize, "C:\\WINDOWS")
+end
+
+@[nogc]
+def get_system_directory16(buf: Ptr[U8]?, size: U16) -> U16
+  if buf == nil or size == 0
+    return 0
+  end
+  c16.copy_cstr_lit(buf, size.to_usize, "C:\\WINDOWS\\SYSTEM")
+end
+
+@[nogc]
+def get_system_metrics16(index: I16) -> I16
+  if index == 0 or index == 16
+    return 1024
+  elsif index == 1
+    return 768
+  elsif index == 2 or index == 3 or index == 9 or index == 10 or index == 20 or index == 21
+    return 16
+  elsif index == 4 or index == 15
+    return 19
+  elsif index == 5 or index == 6
+    return 1
+  elsif index == 7 or index == 8 or index == 43
+    return 3
+  elsif index == 11 or index == 12 or index == 13 or index == 14
+    return 32
+  elsif index == 17
+    return 749
+  elsif index == 19
+    return 1
+  elsif index == 28
+    return 112
+  elsif index == 29
+    return 27
+  elsif index == 30 or index == 31
+    return 18
+  elsif index == 32 or index == 33 or index == 36 or index == 37
+    return 4
+  end
+  0
+end
+
+@[nogc]
+def enter_sys_level() -> Void
+  _ = (&g_win16_lock_level).atomic_add(1, abi.ord_acq_rel)
+end
+
+@[nogc]
+def leave_sys_level() -> Void
+  cur = (&g_win16_lock_level).atomic_load(abi.ord_monotonic)
+  if cur > 0
+    _ = (&g_win16_lock_level).atomic_sub(1, abi.ord_acq_rel)
+  end
+end
+
+@[nogc]
+def confirm_win16_lock() -> U32
+  (&g_win16_lock_level).atomic_load(abi.ord_monotonic)
+end
+
+@[nogc]
+def rtl_nt_status_to_dos_error(status: I32) -> U32
+  if status == abi.status_success
+    return abi.error_success
+  elsif status == abi.status_not_implemented
+    return abi.error_invalid_function
+  elsif status == abi.status_invalid_parameter
+    return abi.error_invalid_parameter
+  elsif status == abi.status_no_memory
+    return abi.error_not_enough_memory
+  elsif status == abi.status_access_denied
+    return abi.error_access_denied
+  elsif status == abi.status_buffer_too_small
+    return abi.error_insufficient_buffer
+  elsif status == abi.status_object_name_not_found
+    return abi.error_file_not_found
+  end
+  abi.error_invalid_function
+end

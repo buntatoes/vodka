@@ -1,0 +1,527 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone Native H unit tests for dll_dispatch, loader (ModuleLoader & overrides),
+# wow64 (PE32 HIGHLOW mapper & CS=0x23 live execution), exec hook wiring,
+# unixlib command-line joining, and synthetic sysfs CPU topology profiles.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/dll_dispatch" as dll_dispatch
+import "ntdll/loader" as loader
+import "ntdll/wow64" as wow64
+import "ntdll/exec" as exec
+import "ntdll/unixlib" as unixlib
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/game_fixes" as game_fixes
+import "ntdll/games/types" as gtypes
+import "ntdll/games/registry" as games_reg
+import "ntdll/cpu_topology" as cpu_topo
+import "ntdll/cpu_topology_core" as cpu_core
+
+@[nogc]
+priv def write_text_file(path_z: Ptr[U8], content: u.ByteSpan) -> Bool
+  fd = u.open(path_z, 0x241, 420) # O_WRONLY | O_CREAT | O_TRUNC, 0644
+  if fd < 0
+    return false
+  end
+  if content.len > 0 and content.ptr != nil
+    u.write_bytes_fd(fd, content.ptr, content.len)
+  end
+  _ = u.close(fd)
+  true
+end
+
+@[nogc]
+priv def append_span_at(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: u.ByteSpan) -> Void
+  p = pos.*
+  if p + s.len + 1 > cap
+    return
+  end
+  if s.len > 0 and s.ptr != nil
+    u.copy_bytes(u.ptr_add_u8(buf, p), bitcast[Ptr[U8]](s.ptr), s.len)
+  end
+  pos.* = p + s.len
+  buf[pos.*] = 0
+end
+
+@[nogc]
+priv def append_str_at(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: String) -> Void
+  append_span_at(buf, cap, pos, u.span_str(s))
+end
+
+@[nogc]
+priv def append_u32_at(buf: Ptr[U8], cap: Usize, pos: Ptr[Usize], val: U32) -> Void
+  p = pos.*
+  if p >= cap
+    return
+  end
+  n = u.fmt_u64_dec(u.ptr_add_u8(buf, p), cap - p - 1, val.to_u64)
+  pos.* = p + n
+  buf[pos.*] = 0
+end
+
+@[nogc]
+priv def ensure_dir_chain(root: u.ByteSpan, sub: u.ByteSpan) -> Void
+  path_buf = StaticArray[U8, 512].zero()
+  pos: Usize = 0
+  append_span_at(&path_buf[0], 512, &pos, root)
+  append_str_at(&path_buf[0], 512, &pos, "/")
+  append_span_at(&path_buf[0], 512, &pos, sub)
+  i: Usize = 1
+  while path_buf[i] != 0
+    if path_buf[i] == 47
+      path_buf[i] = 0
+      _ = u.mkdir(&path_buf[0], 493)
+      path_buf[i] = 47
+    end
+    i += 1
+  end
+  _ = u.mkdir(&path_buf[0], 493)
+end
+
+@[nogc]
+priv def write_topo_file(root: u.ByteSpan, dir_rel: String, file_rel: String, val: String) -> Void
+  ensure_dir_chain(root, u.span_str(dir_rel))
+  full_buf = StaticArray[U8, 512].zero()
+  pos: Usize = 0
+  append_span_at(&full_buf[0], 512, &pos, root)
+  append_str_at(&full_buf[0], 512, &pos, "/")
+  append_str_at(&full_buf[0], 512, &pos, dir_rel)
+  append_str_at(&full_buf[0], 512, &pos, "/")
+  append_str_at(&full_buf[0], 512, &pos, file_rel)
+  _ = write_text_file(&full_buf[0], u.span_str(val))
+end
+
+@[nogc]
+priv def write_cpu_topo_file(root: u.ByteSpan, cpu: U32, sub_dir: String, file_name: String, val: u.ByteSpan) -> Void
+  dir_buf = StaticArray[U8, 256].zero()
+  pos: Usize = 0
+  append_str_at(&dir_buf[0], 256, &pos, "devices/system/cpu/cpu")
+  append_u32_at(&dir_buf[0], 256, &pos, cpu)
+  append_str_at(&dir_buf[0], 256, &pos, "/")
+  append_str_at(&dir_buf[0], 256, &pos, sub_dir)
+  dir_s = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&dir_buf[0]), len: pos }
+  ensure_dir_chain(root, dir_s)
+
+  full_buf = StaticArray[U8, 512].zero()
+  fpos: Usize = 0
+  append_span_at(&full_buf[0], 512, &fpos, root)
+  append_str_at(&full_buf[0], 512, &fpos, "/")
+  append_span_at(&full_buf[0], 512, &fpos, dir_s)
+  append_str_at(&full_buf[0], 512, &fpos, "/")
+  append_str_at(&full_buf[0], 512, &fpos, file_name)
+  _ = write_text_file(&full_buf[0], val)
+end
+
+@[nogc]
+priv def fmt_dec_pair(buf: Ptr[U8], a: U32, b: U32) -> u.ByteSpan
+  pos: Usize = 0
+  append_u32_at(buf, 64, &pos, a)
+  append_str_at(buf, 64, &pos, ",")
+  append_u32_at(buf, 64, &pos, b)
+  append_str_at(buf, 64, &pos, "\n")
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](buf), len: pos }
+end
+
+@[nogc]
+priv def fmt_dec_line(buf: Ptr[U8], a: U32) -> u.ByteSpan
+  pos: Usize = 0
+  append_u32_at(buf, 64, &pos, a)
+  append_str_at(buf, 64, &pos, "\n")
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](buf), len: pos }
+end
+
+@[nogc]
+priv def popcount_u64(v: U64) -> U32
+  x = v
+  cnt: U32 = 0
+  while x != 0
+    x &= (x - 1)
+    cnt += 1
+  end
+  cnt
+end
+
+def test_dll_dispatch_strict_boundaries_and_ordinals() -> Void
+  exec.init_runtime_hooks()
+  mod_loader = loader.init_module_loader()
+  defer mod_loader.deinit()
+  mod_loader.activate()
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("LoadLibraryA")) != nil, "k32 LoadLibraryA")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("GetProcAddress")) != nil, "k32 GetProcAddress")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("VirtualAlloc")) != nil, "k32 VirtualAlloc")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("wglCreateContext")) == nil, "k32 rejects wglCreateContext")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("CreateWindowExW")) == nil, "k32 rejects CreateWindowExW")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("malloc")) == nil, "k32 rejects malloc")
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("user32.dll"), u.span_str("CreateWindowExW")) != nil, "user32 CreateWindowExW")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("user32.dll"), u.span_str("VirtualAlloc")) == nil, "user32 rejects VirtualAlloc")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("user32.dll"), u.span_str("wglCreateContext")) == nil, "user32 rejects wglCreateContext")
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("opengl32.dll"), u.span_str("wglCreateContext")) != nil, "opengl32 wglCreateContext")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("opengl32.dll"), u.span_str("wglMakeCurrent")) != nil, "opengl32 wglMakeCurrent")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("opengl32.dll"), u.span_str("CreateWindowExW")) == nil, "opengl32 rejects CreateWindowExW")
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("ucrtbase.dll"), u.span_str("malloc")) != nil, "ucrtbase malloc")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("ucrtbase.dll"), u.span_str("free")) != nil, "ucrtbase free")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("ucrtbase.dll"), u.span_str("__stdio_common_vsprintf")) != nil, "ucrtbase __stdio_common_vsprintf")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("ucrtbase.dll"), u.span_str("CreateWindowExW")) == nil, "ucrtbase rejects CreateWindowExW")
+
+  # Reject third-party / application-local DLLs
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("love.dll"), u.span_str("CreateWindowExW")) == nil, "reject love.dll")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("UnityPlayer.dll"), u.span_str("VirtualAlloc")) == nil, "reject UnityPlayer.dll")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("steam_api64.dll"), u.span_str("LoadLibraryA")) == nil, "reject steam_api64.dll")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("custom_plugin.dll"), u.span_str("malloc")) == nil, "reject custom_plugin.dll")
+
+  # Winsock2 ordinals
+  o10 = dll_dispatch.resolve_dll_ordinal(u.span_str("ws2_32.dll"), 10, 0)
+  o11 = dll_dispatch.resolve_dll_ordinal(u.span_str("ws2_32.dll"), 11, 0)
+  o12 = dll_dispatch.resolve_dll_ordinal(u.span_str("ws2_32.dll"), 12, 0)
+  o16 = dll_dispatch.resolve_dll_ordinal(u.span_str("ws2_32.dll"), 16, 0)
+  o19 = dll_dispatch.resolve_dll_ordinal(u.span_str("ws2_32.dll"), 19, 0)
+  o23 = dll_dispatch.resolve_dll_ordinal(u.span_str("ws2_32.dll"), 23, 0)
+  test.assert(o10 != nil and o11 != nil and o12 != nil and o16 != nil and o19 != nil and o23 != nil, "ws2 ordinals present")
+  test.assert_eq_u64((o10 ?? 0).to_u64, (dll_dispatch.resolve_dll_export(u.span_str("ws2_32.dll"), u.span_str("ioctlsocket")) ?? 1).to_u64, "ord 10 ioctlsocket")
+  test.assert_eq_u64((o11 ?? 0).to_u64, (dll_dispatch.resolve_dll_export(u.span_str("ws2_32.dll"), u.span_str("inet_addr")) ?? 1).to_u64, "ord 11 inet_addr")
+  test.assert_eq_u64((o12 ?? 0).to_u64, (dll_dispatch.resolve_dll_export(u.span_str("ws2_32.dll"), u.span_str("inet_ntoa")) ?? 1).to_u64, "ord 12 inet_ntoa")
+  test.assert_eq_u64((o16 ?? 0).to_u64, (dll_dispatch.resolve_dll_export(u.span_str("ws2_32.dll"), u.span_str("recv")) ?? 1).to_u64, "ord 16 recv")
+  test.assert_eq_u64((o19 ?? 0).to_u64, (dll_dispatch.resolve_dll_export(u.span_str("ws2_32.dll"), u.span_str("send")) ?? 1).to_u64, "ord 19 send")
+  test.assert_eq_u64((o23 ?? 0).to_u64, (dll_dispatch.resolve_dll_export(u.span_str("ws2_32.dll"), u.span_str("socket")) ?? 1).to_u64, "ord 23 socket")
+end
+
+def test_module_loader_thunks_ordinals_and_override_modes() -> Void
+  exec.init_runtime_hooks()
+  mod_loader = loader.init_module_loader()
+  defer mod_loader.deinit()
+  mod_loader.activate()
+
+  ll_opt = loader.resolve_kernel_loader_thunk(u.span_str("LoadLibraryA"))
+  gp_opt = loader.resolve_kernel_loader_thunk(u.span_str("GetProcAddress"))
+  test.assert(ll_opt != nil and gp_opt != nil, "loader thunks present")
+  if ll_opt == nil or gp_opt == nil
+    return
+  end
+  load_lib = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[U8]?) -> Usize](ll_opt)
+  get_proc = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[U8]?) -> Usize](gp_opt)
+
+  h_k32 = load_lib("KERNEL32.dll".cstr)
+  test.assert(h_k32 != 0, "LoadLibraryA(KERNEL32.dll) ok")
+  test.assert(get_proc(h_k32, "GetTickCount64".cstr) != 0, "GetProcAddress GetTickCount64")
+  test.assert(get_proc(h_k32, "CreateWindowExW".cstr) == 0, "k32 isolates USER32")
+
+  h_api = load_lib("api-ms-win-crt-heap-l1-1-0.dll".cstr)
+  test.assert(h_api != 0, "LoadLibraryA api-set crt heap ok")
+  test.assert(get_proc(h_api, "malloc".cstr) != 0, "api-set resolves malloc")
+
+  h_ws2 = load_lib("WS2_32.DLL".cstr)
+  test.assert(h_ws2 != 0, "LoadLibraryA WS2_32.DLL ok")
+  sock_sym = get_proc(h_ws2, "socket".cstr)
+  sock_ord = get_proc(h_ws2, bitcast[Ptr[U8]?](23.to_usize))
+  test.assert(sock_sym != 0 and sock_ord == sock_sym, "ordinal #23 matches socket")
+
+  # parse_dll_override_mode forms
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=d"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.disabled.to_u8.to_u64, "d")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=disabled"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.disabled.to_u8.to_u64, "disabled")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=n"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.native_only.to_u8.to_u64, "n")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=native"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.native_only.to_u8.to_u64, "native")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=b"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.builtin_only.to_u8.to_u64, "b")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=builtin"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.builtin_only.to_u8.to_u64, "builtin")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=n,b"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.native_then_builtin.to_u8.to_u64, "n,b")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=b,n"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.builtin_then_native.to_u8.to_u64, "b,n")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=n,d"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.native_only.to_u8.to_u64, "n,d")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=b,d"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.builtin_only.to_u8.to_u64, "b,d")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("d3d11=d,n"), u.span_str("d3d11.dll")).to_u8.to_u64, loader.DllOverrideMode.disabled.to_u8.to_u64, "d,n")
+
+  # Comma lists, .dll stripping, case-insensitivity, paths, wildcard & last-rule-wins
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("foo,d3dcompiler_47.dll=n"), u.span_str("C:\\Windows\\System32\\D3DCOMPILER_47.DLL")).to_u8.to_u64, loader.DllOverrideMode.native_only.to_u8.to_u64, "comma + path + icase")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("*=b;steam_api=n"), u.span_str("steam_api.dll")).to_u8.to_u64, loader.DllOverrideMode.native_only.to_u8.to_u64, "exact beats wildcard")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("*=b;steam_api=n"), u.span_str("other.dll")).to_u8.to_u64, loader.DllOverrideMode.builtin_only.to_u8.to_u64, "wildcard fallback")
+  test.assert_eq_u64(loader.parse_dll_override_mode(u.span_str("dxgi=n;dxgi=b"), u.span_str("dxgi")).to_u8.to_u64, loader.DllOverrideMode.builtin_only.to_u8.to_u64, "last rule wins")
+end
+
+def test_wow64_pe32_abi_highlow_and_cs23_execution() -> Void
+  test.assert_eq_u64(offsetof[wow64.Teb32, tib]() + offsetof[wow64.NtTib32, self_ptr]().to_u64, 0x18, "TEB32.Self 0x18")
+  test.assert_eq_u64(offsetof[wow64.Teb32, peb]().to_u64, 0x30, "TEB32.PEB 0x30")
+  test.assert_eq_u64(offsetof[wow64.Teb32, last_error_value]().to_u64, 0x34, "TEB32.LastError 0x34")
+  test.assert_eq_u64(offsetof[wow64.Peb32, image_base_address]().to_u64, 0x08, "PEB32.ImageBase 0x08")
+
+  # Construct minimal synthetic PE32 (i386) image in 4 KiB
+  raw = StaticArray[U8, 4096].zero()
+  # DOS header: e_magic = MZ, e_lfanew = 0x80
+  u.write_u16_le(&raw[0], 0, 0x5A4D)
+  u.write_u32_le(&raw[0], 0x3C, 0x80)
+  # PE signature + COFF FileHeader (i386, 2 sections, OptHdrSize = 0xE0)
+  pe_off: Usize = 0x80
+  u.write_u32_le(&raw[0], pe_off, 0x00004550)
+  u.write_u16_le(&raw[0], pe_off + 4, 0x014C) # IMAGE_FILE_MACHINE_I386
+  u.write_u16_le(&raw[0], pe_off + 6, 2) # NumberOfSections
+  u.write_u16_le(&raw[0], pe_off + 20, 0xE0) # SizeOfOptionalHeader
+  u.write_u16_le(&raw[0], pe_off + 22, 0x0102) # EXECUTABLE_IMAGE | 32BIT_MACHINE
+
+  opt_off = pe_off + 24
+  u.write_u16_le(&raw[0], opt_off, 0x010B) # PE32 magic
+  u.write_u32_le(&raw[0], opt_off + 16, 0x1000) # AddressOfEntryPoint
+  u.write_u32_le(&raw[0], opt_off + 28, 0x00400000) # ImageBase
+  u.write_u32_le(&raw[0], opt_off + 32, 0x1000) # SectionAlignment
+  u.write_u32_le(&raw[0], opt_off + 36, 0x200) # FileAlignment
+  u.write_u32_le(&raw[0], opt_off + 56, 0x3000) # SizeOfImage
+  u.write_u32_le(&raw[0], opt_off + 60, 0x200) # SizeOfHeaders
+  u.write_u16_le(&raw[0], opt_off + 68, 3) # Subsystem CUI
+  u.write_u32_le(&raw[0], opt_off + 92, 16) # NumberOfRvaAndSizes
+  # DataDirectory[5] BaseReloc at opt_off + 96 + 5*8 = opt_off + 136
+  u.write_u32_le(&raw[0], opt_off + 136, 0x2000) # BaseReloc VA
+  u.write_u32_le(&raw[0], opt_off + 140, 12) # BaseReloc Size
+
+  sec_off = opt_off + 0xE0
+  # Section 0: .text at RVA 0x1000, FileOffset 0x200, Size 0x200
+  u.copy_bytes(&raw[sec_off], ".text".cstr, 5)
+  u.write_u32_le(&raw[0], sec_off + 8, 0x200)
+  u.write_u32_le(&raw[0], sec_off + 12, 0x1000)
+  u.write_u32_le(&raw[0], sec_off + 16, 0x200)
+  u.write_u32_le(&raw[0], sec_off + 20, 0x200)
+  u.write_u32_le(&raw[0], sec_off + 36, 0x60000020)
+
+  # Section 1: .reloc at RVA 0x2000, FileOffset 0x400, Size 0x200
+  u.copy_bytes(&raw[sec_off + 40], ".reloc".cstr, 6)
+  u.write_u32_le(&raw[0], sec_off + 40 + 8, 0x200)
+  u.write_u32_le(&raw[0], sec_off + 40 + 12, 0x2000)
+  u.write_u32_le(&raw[0], sec_off + 40 + 16, 0x200)
+  u.write_u32_le(&raw[0], sec_off + 40 + 20, 0x400)
+  u.write_u32_le(&raw[0], sec_off + 40 + 36, 0x42000040)
+
+  # .text code at 0x200: B8 2A 00 00 00 C3  (mov eax, 42; ret)
+  raw[0x200] = 0xB8
+  u.write_u32_le(&raw[0], 0x201, 42)
+  raw[0x205] = 0xC3
+  # Dword at RVA 0x1020 (file 0x220) to verify HIGHLOW relocation: 0x00401234
+  u.write_u32_le(&raw[0], 0x220, 0x00401234)
+
+  # .reloc block at 0x400: PageRVA=0x1000, BlockSize=12, TypeOffset=(3<<12)|0x20, end pad=0
+  u.write_u32_le(&raw[0], 0x400, 0x1000)
+  u.write_u32_le(&raw[0], 0x404, 12)
+  u.write_u16_le(&raw[0], 0x408, (3.to_u16 << 12) | 0x0020)
+  u.write_u16_le(&raw[0], 0x40A, 0)
+
+  mapped_img = wow64.Pe32MappedImage {}
+  mrc = wow64.map_pe32_image(&raw[0], 0x600, 0x10000000, nil, &mapped_img)
+  defer mapped_img.deinit()
+  test.assert_eq_i64(mrc.to_i64, wow64.wow64_ok.to_i64, "map_pe32_image ok")
+  test.assert_eq_u64(mapped_img.relocs_applied.to_u64, 1, "HIGHLOW reloc applied")
+  test.assert(mapped_img.buffer != nil, "mapped buffer non-nil")
+  if mapped_img.buffer != nil
+    relocated = u.read_u32_le(bitcast[Ptr[U8]](mapped_img.buffer), 0x1020)
+    test.assert_eq_u64(relocated.to_u64, 0x10001234, "HIGHLOW adjusted to target base")
+  end
+
+  if Target.arch == "x86_64" and (Target.os == "linux" or Target.os == "freebsd")
+    ec: U32 = 0
+    xrc = wow64.execute_pe32_image(&raw[0], 0x600, &ec)
+    test.assert_eq_i64(xrc.to_i64, wow64.wow64_ok.to_i64, "live CS=0x23 execution ok")
+    test.assert_eq_u64(ec.to_u64, 42, "CS=0x23 mov eax,42; ret returned 42")
+  end
+end
+
+def test_exec_hooks_and_game_sequence_replay() -> Void
+  exec.init_runtime_hooks()
+  test.assert(rt_hooks.hook_get_full_path_name_w != nil, "GetFullPathNameW hook wired")
+  test.assert(rt_hooks.hook_local_free != nil, "LocalFree hook wired")
+  test.assert(rt_hooks.hook_get_module_file_name_w != nil, "GetModuleFileNameW hook wired")
+  test.assert(rt_hooks.hook_get_module_file_name_a != nil, "GetModuleFileNameA hook wired")
+
+  # Verify Dark Souls III / registered profile isolation + Windows quoting
+  ds3 = games_reg.resolve(u.span_str("374320"), u.span_str("DarkSoulsIII.exe"))
+  test.assert(u.span_eql_str(u.span_str(ds3.name), "DARK SOULS III"), "DS3 profile name")
+  test.assert_eq_u64(ds3.engine.to_u8.to_u64, gtypes.EngineKind.generic.to_u8.to_u64, "DS3 generic engine")
+  game_fixes.set_active_executable(u.span_str("DarkSoulsIII.exe"))
+  test.assert(u.span_eql_str(game_fixes.active_executable(), "DarkSoulsIII.exe"), "DS3 active exe")
+
+  args: StaticArray[Ptr[U8]?, 4] = [
+    bitcast[Ptr[U8]?]("app.exe".cstr),
+    bitcast[Ptr[U8]?]("".cstr),
+    bitcast[Ptr[U8]?]("C:\\Program Files\\Dir\\".cstr),
+    bitcast[Ptr[U8]?]("say \"hi\"".cstr)
+  ]
+  jlen: Usize = 0
+  jopt = unixlib.join_args_alloc(&args[0], 4, &jlen)
+  test.assert(jopt != nil, "join_args_alloc ok")
+  if jopt != nil
+    defer u.free(bitcast[Ptr[Void]?](jopt))
+    test.assert(
+      u.span_eql_str(u.ByteSpan { ptr: jopt, len: jlen }, "app.exe \"\" \"C:\\Program Files\\Dir\\\\\" \"say \\\"hi\\\"\""),
+      "Windows CommandLineToArgvW roundtrip quoting"
+    )
+  end
+end
+
+def test_cpu_topology_synthetic_kaby_raptor_zen() -> Void
+  pid = u.getpid()
+  root_buf = StaticArray[U8, 128].zero()
+  rpos: Usize = 0
+  append_str_at(&root_buf[0], 128, &rpos, "/tmp/vodka_topo_")
+  append_u32_at(&root_buf[0], 128, &rpos, pid.to_u32)
+  root = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&root_buf[0]), len: rpos }
+  _ = u.mkdir(&root_buf[0], 493)
+
+  # 1. Intel Kaby Lake 7700K (4C/8T homogeneous)
+  kl_buf = StaticArray[U8, 160].zero()
+  kl_pos: Usize = 0
+  append_span_at(&kl_buf[0], 160, &kl_pos, root)
+  append_str_at(&kl_buf[0], 160, &kl_pos, "/kaby")
+  kl_root = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&kl_buf[0]), len: kl_pos }
+  sib_buf = StaticArray[U8, 64].zero()
+  cval_buf = StaticArray[U8, 64].zero()
+
+  cpu: U32 = 0
+  while cpu < 8
+    core = cpu % 4
+    sib = fmt_dec_pair(&sib_buf[0], core, core + 4)
+    cval = fmt_dec_line(&cval_buf[0], core)
+    write_cpu_topo_file(kl_root, cpu, "topology", "core_id", cval)
+    write_cpu_topo_file(kl_root, cpu, "topology", "physical_package_id", u.span_str("0\n"))
+    write_cpu_topo_file(kl_root, cpu, "topology", "thread_siblings_list", sib)
+    write_cpu_topo_file(kl_root, cpu, "cache/index0", "level", u.span_str("1\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index0", "type", u.span_str("Data\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index0", "size", u.span_str("32K\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index0", "shared_cpu_list", sib)
+    write_cpu_topo_file(kl_root, cpu, "cache/index1", "level", u.span_str("2\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index1", "type", u.span_str("Unified\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index1", "size", u.span_str("256K\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index1", "shared_cpu_list", sib)
+    write_cpu_topo_file(kl_root, cpu, "cache/index2", "level", u.span_str("3\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index2", "type", u.span_str("Unified\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index2", "size", u.span_str("8192K\n"))
+    write_cpu_topo_file(kl_root, cpu, "cache/index2", "shared_cpu_list", u.span_str("0-7\n"))
+    cpu += 1
+  end
+
+  t_kaby = cpu_topo.parse_from_sysfs(kl_root, 4)
+  test.assert(!t_kaby.is_hybrid, "7700K not hybrid")
+  test.assert_eq_u64(t_kaby.logical_count.to_u64, 8, "7700K 8 logical")
+  test.assert_eq_u64(t_kaby.core_count.to_u64, 4, "7700K 4 cores")
+  ci: Usize = 0
+  while ci < t_kaby.core_count.to_usize
+    c_entry = t_kaby.cores[ci]
+    test.assert_eq_u64(c_entry.flags.to_u64, cpu_topo.ltp_pc_smt.to_u64, "7700K SMT flag")
+    test.assert_eq_u64(c_entry.efficiency_class.to_u64, 0, "7700K eff class 0")
+    test.assert_eq_u64(popcount_u64(c_entry.mask).to_u64, 2, "7700K 2 threads per core")
+    ci += 1
+  end
+  test.assert_eq_u64(t_kaby.cache_count.to_u64, 9, "7700K 4 L1d + 4 L2 + 1 L3")
+
+  # 2. Intel Raptor Lake Hybrid (8P + 16E)
+  rl_buf = StaticArray[U8, 160].zero()
+  rl_pos: Usize = 0
+  append_span_at(&rl_buf[0], 160, &rl_pos, root)
+  append_str_at(&rl_buf[0], 160, &rl_pos, "/raptor")
+  rl_root = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&rl_buf[0]), len: rl_pos }
+  write_topo_file(rl_root, "devices/cpu_core", "cpus", "0-15\n")
+  write_topo_file(rl_root, "devices/cpu_atom", "cpus", "16-31\n")
+
+  cpu = 0
+  while cpu < 32
+    is_p = cpu < 16
+    core_id: U32 = (cpu - 16) + 8
+    sib = fmt_dec_line(&sib_buf[0], cpu)
+    if is_p
+      core_id = cpu / 2
+      sib = fmt_dec_pair(&sib_buf[0], (cpu / 2) * 2, (cpu / 2) * 2 + 1)
+    end
+    cval = fmt_dec_line(&cval_buf[0], core_id)
+    write_cpu_topo_file(rl_root, cpu, "topology", "core_id", cval)
+    write_cpu_topo_file(rl_root, cpu, "topology", "physical_package_id", u.span_str("0\n"))
+    write_cpu_topo_file(rl_root, cpu, "topology", "thread_siblings_list", sib)
+    write_cpu_topo_file(rl_root, cpu, "cache/index0", "level", u.span_str("3\n"))
+    write_cpu_topo_file(rl_root, cpu, "cache/index0", "type", u.span_str("Unified\n"))
+    write_cpu_topo_file(rl_root, cpu, "cache/index0", "size", u.span_str("36864K\n"))
+    write_cpu_topo_file(rl_root, cpu, "cache/index0", "shared_cpu_list", u.span_str("0-31\n"))
+    cpu += 1
+  end
+
+  t_raptor = cpu_topo.parse_from_sysfs(rl_root, 4)
+  test.assert(t_raptor.is_hybrid, "Raptor Lake is hybrid")
+  test.assert_eq_u64(t_raptor.logical_count.to_u64, 32, "Raptor Lake 32 logical")
+  test.assert_eq_u64(t_raptor.core_count.to_u64, 24, "Raptor Lake 24 cores")
+  p_cores: U32 = 0
+  e_cores: U32 = 0
+  ci = 0
+  while ci < t_raptor.core_count.to_usize
+    c_entry = t_raptor.cores[ci]
+    if c_entry.efficiency_class == 1
+      p_cores += 1
+      test.assert_eq_u64(c_entry.flags.to_u64, cpu_topo.ltp_pc_smt.to_u64, "P-core SMT")
+    else
+      e_cores += 1
+      test.assert_eq_u64(c_entry.flags.to_u64, 0, "E-core no SMT")
+    end
+    ci += 1
+  end
+  test.assert_eq_u64(p_cores.to_u64, 8, "8 P-cores")
+  test.assert_eq_u64(e_cores.to_u64, 16, "16 E-cores")
+
+  cs_buf = StaticArray[U8, 32 * 32].zero()
+  cs_ret: U32 = 0
+  ws_cs = cpu_topo.write_system_cpuset_info(&t_raptor, bitcast[Ptr[U8]?](&cs_buf[0]), 32 * 32, &cs_ret)
+  test.assert_eq_i64(ws_cs.to_u8.to_i64, cpu_topo.WriteStatus.ok.to_u8.to_i64, "write_system_cpuset_info ok")
+  test.assert_eq_u64(cs_ret.to_u64, 32 * 32, "cpuset serialized 32*32 bytes")
+  sets = bitcast[Ptr[cpu_topo.SystemCpuSetInformation]](&cs_buf[0])
+  test.assert_eq_u64(sets[0].efficiency_class.to_u64, 1, "P-core efficiency class 1")
+  test.assert_eq_u64(sets[0].scheduling_class.to_u64, 128, "P-core scheduling class 128")
+  test.assert_eq_u64(sets[16].efficiency_class.to_u64, 0, "E-core efficiency class 0")
+  test.assert_eq_u64(sets[16].scheduling_class.to_u64, 64, "E-core scheduling class 64")
+
+  # 3. AMD Ryzen 9 7950X3D (16C/32T dual-CCD V-Cache L3 domains)
+  zen_buf = StaticArray[U8, 160].zero()
+  zen_pos: Usize = 0
+  append_span_at(&zen_buf[0], 160, &zen_pos, root)
+  append_str_at(&zen_buf[0], 160, &zen_pos, "/zen4")
+  zen_root = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&zen_buf[0]), len: zen_pos }
+
+  cpu = 0
+  while cpu < 32
+    core = cpu % 16
+    is_ccd0 = core < 8
+    sib = fmt_dec_pair(&sib_buf[0], core, core + 16)
+    cval = fmt_dec_line(&cval_buf[0], core)
+    l3_sz = "32768K\n"
+    l3_sh = "8-15,24-31\n"
+    if is_ccd0
+      l3_sz = "98304K\n"
+      l3_sh = "0-7,16-23\n"
+    end
+    write_cpu_topo_file(zen_root, cpu, "topology", "core_id", cval)
+    write_cpu_topo_file(zen_root, cpu, "topology", "physical_package_id", u.span_str("0\n"))
+    write_cpu_topo_file(zen_root, cpu, "topology", "thread_siblings_list", sib)
+    write_cpu_topo_file(zen_root, cpu, "cache/index0", "level", u.span_str("3\n"))
+    write_cpu_topo_file(zen_root, cpu, "cache/index0", "type", u.span_str("Unified\n"))
+    write_cpu_topo_file(zen_root, cpu, "cache/index0", "size", u.span_str(l3_sz))
+    write_cpu_topo_file(zen_root, cpu, "cache/index0", "shared_cpu_list", u.span_str(l3_sh))
+    cpu += 1
+  end
+
+  t_zen = cpu_topo.parse_from_sysfs(zen_root, 4)
+  test.assert(!t_zen.is_hybrid, "7950X3D not hybrid")
+  test.assert_eq_u64(t_zen.core_count.to_u64, 16, "7950X3D 16 cores")
+  test.assert_eq_u64(t_zen.cache_count.to_u64, 2, "7950X3D 2 distinct L3 CCDs")
+  test.assert_eq_u64(t_zen.caches[0].size_bytes.to_u64, 96 * 1024 * 1024, "CCD0 96 MiB V-Cache")
+  test.assert_eq_u64(t_zen.caches[1].size_bytes.to_u64, 32 * 1024 * 1024, "CCD1 32 MiB L3")
+  test.assert_eq_u64(t_zen.cpus[0].llc_index.to_u64, 0, "cpu 0 CCD0")
+  test.assert_eq_u64(t_zen.cpus[16].llc_index.to_u64, 0, "cpu 16 CCD0")
+  test.assert_eq_u64(t_zen.cpus[8].llc_index.to_u64, 1, "cpu 8 CCD1")
+  test.assert_eq_u64(t_zen.cpus[24].llc_index.to_u64, 1, "cpu 24 CCD1")
+
+  ex_len: U32 = 0
+  ex_st = cpu_topo.write_logical_processor_info_ex(&t_zen, cpu_topo.relation_cache, nil, &ex_len)
+  test.assert_eq_i64(ex_st.to_u8.to_i64, cpu_topo.WriteStatus.insufficient_buffer.to_u8.to_i64, "cache size probe")
+  ex_sz = sizeof[cpu_topo.CacheRelationshipEx]().to_u32
+  test.assert_eq_u64(ex_len.to_u64, (2 * ex_sz).to_u64, "2 cache entries")
+  ex_buf = StaticArray[U8, 512].zero()
+  ex_st2 = cpu_topo.write_logical_processor_info_ex(&t_zen, cpu_topo.relation_cache, bitcast[Ptr[U8]?](&ex_buf[0]), &ex_len)
+  test.assert_eq_i64(ex_st2.to_u8.to_i64, cpu_topo.WriteStatus.ok.to_u8.to_i64, "cache info write ok")
+  caches = bitcast[Ptr[cpu_topo.CacheRelationshipEx]](&ex_buf[0])
+  test.assert_eq_u64(caches[0].level.to_u64, 3, "cache level 3")
+  test.assert_eq_u64(caches[0].cache_size.to_u64, 96 * 1024 * 1024, "serialized CCD0 96 MiB")
+  test.assert_eq_u64(caches[1].cache_size.to_u64, 32 * 1024 * 1024, "serialized CCD1 32 MiB")
+end

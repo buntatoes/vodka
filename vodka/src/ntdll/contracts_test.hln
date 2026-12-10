@@ -1,0 +1,2209 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Behavioral regression contract suite for Vodka's verified game lifecycles,
+# Win32/NT/Audio/GUI/Winsock/WinHTTP/SEH/H-core parity contracts.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/gui_thunks" as gui
+import "ntdll/ucrt_sys_thunks" as ucrt
+import "ntdll/ucrt/fs_stdio_time" as fst
+import "ntdll/ucrt/ue5_win32" as ue5
+import "ntdll/msvcp_win32_thunks" as msvcp
+import "ntdll/win32_user_io_thunks" as io
+import "ntdll/crt_win32_thunks" as crt
+import "ntdll/desktop_thunks" as desktop
+import "ntdll/win32_deep_thunks" as win32_deep
+import "ntdll/win32_base_thunks" as win32_base
+import "ntdll/net_input_thunks" as net
+import "ntdll/dinput8_thunks" as di8
+import "ntdll/teb" as teb
+import "ntdll/path" as path_mod
+import "ntdll/path_core" as path_core
+import "ntdll/seh" as seh
+import "ntdll/dll_dispatch" as dll_dispatch
+import "ntdll/kernel_rpc_thunks" as krpc
+import "ntdll/loader" as loader
+import "ntdll/audio_thunks" as audio
+import "ntdll/user32/types" as u32_types
+import "ntdll/user32/wl_types" as wl_types
+import "ntdll/game_fixes" as game_fixes
+import "ntdll/games/types" as gtypes
+import "ntdll/games/registry" as games_reg
+import "ntdll/pe" as pe_mod
+import "ntdll/pe_core" as pe_core
+import "ntdll/virtual" as virtual_mod
+import "ntdll/vm_core" as vm_core
+import "ntdll/cpu_topology" as cpu_topo
+import "ntdll/cpu_topology_core" as cpu_core
+import "ntdll/exec" as exec
+import "ntdll/unixlib" as unixlib
+
+extern "C" def pthread_join(thread: Usize, retval: Ptr[Ptr[Void]?]?) -> I32
+
+const ws_visible: U32 = 0x10000000
+const ws_popup: U32 = 0x80000000
+const ws_caption: U32 = 0x00C00000
+const wm_size: U32 = 0x0005
+const wm_windowposchanged: U32 = 0x0047
+
+g_saw_pos_changed: Bool = false
+g_last_pos_cx: I32 = 0
+g_last_pos_cy: I32 = 0
+g_saw_wm_size_w: I32 = 0
+g_saw_wm_size_h: I32 = 0
+
+@[callconv("win64")] @[nogc]
+priv def contract_dummy_wnd_proc(hwnd: Usize, msg: U32, wparam: Usize, lparam: Isize) -> Isize
+  if msg == wm_windowposchanged and lparam != 0
+    wp = bitcast[Ptr[u32_types.WindowPos]](lparam.to_usize)
+    if (wp.flags & 0x0001) == 0
+      g_saw_pos_changed = true
+      g_last_pos_cx = wp.cx
+      g_last_pos_cy = wp.cy
+    end
+    return gui.thunk_def_window_proc_w(hwnd, msg, wparam, lparam)
+  end
+  if msg == wm_size
+    ulp = bitcast[Usize](lparam)
+    g_saw_wm_size_w = (ulp & 0xFFFF).to_i32
+    g_saw_wm_size_h = ((ulp >> 16) & 0xFFFF).to_i32
+    return 0
+  end
+  0
+end
+
+struct ContractWorkerCtx
+  started: U32
+  exited: U32
+  ret_code: I32
+end
+
+@[nogc]
+priv def contract_worker_get_msg_thread(raw: Ptr[Void]?) -> Ptr[Void]?
+  if raw == nil
+    return nil
+  end
+  ctx = bitcast[Ptr[ContractWorkerCtx]](raw)
+  (&ctx.started).atomic_store(1, u.ord_release)
+  msg = u32_types.Msg.zero()
+  r = gui.thunk_get_message_w(&msg, 0, 0, 0)
+  (&ctx.ret_code).atomic_store(r, u.ord_release)
+  (&ctx.exited).atomic_store(1, u.ord_release)
+  nil
+end
+
+def test_contract_9kings_exit_wakes_worker_get_message() -> Void
+  exec.init_runtime_hooks()
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    lpfn_wnd_proc: bitcast[Usize](&contract_dummy_wnd_proc),
+    lpsz_class_name: "UnityWndClass"
+  }
+  _ = gui.thunk_register_class_ex_a(&wc)
+
+  helper_hwnd = gui.thunk_create_window_ex_a(0, "UnityWndClass", "UnityHiddenHelper", 0, 0, 0, 32, 32, 0, 0, 0, nil)
+  test.assert(helper_hwnd != 0, "helper window created")
+
+  main_hwnd = gui.thunk_create_window_ex_a(0, "UnityWndClass", "9 Kings", ws_popup | ws_visible, 0, 0, 1920, 1080, 0, 0, 0, nil)
+  test.assert(main_hwnd != 0, "main window created")
+  game_fixes.set_active_process_with_engine(u.span_str("2784470"), u.span_str("9 Kings.exe"), u.span_str("unity"))
+  defer game_fixes.set_active_process_with_engine(u.span_empty(), u.span_empty(), u.span_empty())
+  gui.set_mock_x11_surface_for_test(main_hwnd, 0x900001, 3840, 2160)
+  gui.note_window_presented(main_hwnd, u32_types.PresentationMode.swapchain_scaled)
+
+  wctx = ContractWorkerCtx { started: 0, exited: 0, ret_code: -99 }
+  th: Usize = 0
+  test.assert_eq_i64(u.pthread_create(&th, nil, bitcast[Ptr[Void]](&contract_worker_get_msg_thread), bitcast[Ptr[Void]?](&wctx)).to_i64, 0, "spawn worker")
+  while (&wctx.started).atomic_load(u.ord_acquire) == 0
+    _ = u.sched_yield()
+  end
+  os_thunks.thunk_sleep(2)
+  test.assert_eq_u64((&wctx.exited).atomic_load(u.ord_acquire).to_u64, 0, "worker still waiting")
+  test.assert(!os_thunks.is_shutting_down(), "not shutting down yet")
+
+  test.assert_eq_i64(gui.thunk_show_window(main_hwnd, 0).to_i64, 1, "ShowWindow hide main")
+  test.assert(!os_thunks.is_shutting_down(), "hide alone does not shutdown")
+
+  test.assert_eq_i64(gui.thunk_destroy_window(main_hwnd).to_i64, 1, "DestroyWindow main")
+  test.assert(os_thunks.is_shutting_down(), "DestroyWindow main marks shutdown")
+
+  waited_ms: Usize = 0
+  while (&wctx.exited).atomic_load(u.ord_acquire) == 0 and waited_ms < 200
+    os_thunks.thunk_sleep(1)
+    waited_ms += 1
+  end
+  test.assert_eq_u64((&wctx.exited).atomic_load(u.ord_acquire).to_u64, 1, "worker woken")
+  test.assert_eq_i64((&wctx.ret_code).atomic_load(u.ord_acquire).to_i64, 0, "worker ret 0")
+  _ = pthread_join(th, nil)
+  _ = gui.thunk_destroy_window(helper_hwnd)
+end
+
+def test_contract_balatro_gl_sync_and_steamuser_appdata() -> Void
+  exec.init_runtime_hooks()
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    lpfn_wnd_proc: bitcast[Usize](&contract_dummy_wnd_proc),
+    lpsz_class_name: "SDL_app"
+  }
+  _ = gui.thunk_register_class_ex_a(&wc)
+
+  probe_hwnd = gui.thunk_create_window_ex_a(0, "SDL_app", "", ws_popup, 0, 0, 10, 10, 0, 0, 0, nil)
+  test.assert(probe_hwnd != 0, "probe hwnd ok")
+  gui.set_mock_x11_surface_for_test(probe_hwnd, 0xB00001, 10, 10)
+  gui.set_window_presentation_mode(probe_hwnd, u32_types.PresentationMode.opengl_drawable)
+  test.assert_eq_i64(gui.thunk_destroy_window(probe_hwnd).to_i64, 1, "destroy probe")
+  test.assert(!os_thunks.is_shutting_down(), "probe destroy never shuts down")
+
+  g_saw_pos_changed = false
+  g_saw_wm_size_w = 0
+  g_saw_wm_size_h = 0
+
+  game_hwnd = gui.thunk_create_window_ex_a(0, "SDL_app", "Balatro", ws_popup | ws_visible, 0, 0, 3840, 2160, 0, 0, 0, nil)
+  test.assert(game_hwnd != 0, "Balatro hwnd ok")
+  gui.set_window_presentation_mode(game_hwnd, u32_types.PresentationMode.opengl_drawable)
+  gui.set_mock_x11_surface_for_test(game_hwnd, 0xB00002, 1920, 1080)
+
+  test.assert(g_saw_pos_changed, "WM_WINDOWPOSCHANGED fired")
+  test.assert_eq_i64(g_last_pos_cx.to_i64, 1920, "pos cx 1920")
+  test.assert_eq_i64(g_last_pos_cy.to_i64, 1080, "pos cy 1080")
+  test.assert_eq_i64(g_saw_wm_size_w.to_i64, 1920, "WM_SIZE w 1920")
+  test.assert_eq_i64(g_saw_wm_size_h.to_i64, 1080, "WM_SIZE h 1080")
+
+  rc = u32_types.Rect.zero()
+  test.assert_eq_i64(gui.thunk_get_client_rect(game_hwnd, &rc).to_i64, 1, "GetClientRect ok")
+  test.assert_eq_i64(rc.right.to_i64, 1920, "client right 1920")
+  test.assert_eq_i64(rc.bottom.to_i64, 1080, "client bottom 1080")
+
+  pt_1080 = u32_types.map_surface_to_client_coords(1919, 1079, rc.right, rc.bottom, 1920, 1080, u32_types.PresentationMode.opengl_drawable)
+  test.assert_eq_i64(pt_1080.x.to_i64, 1919, "GL point x 1:1")
+  test.assert_eq_i64(pt_1080.y.to_i64, 1079, "GL point y 1:1")
+
+  appdata_c = crt.thunk_crt_getenv("APPDATA".cstr)
+  test.assert(appdata_c != nil, "APPDATA present")
+  test.assert(u.span_eql_str(u.span_cstr(appdata_c), "C:\\users\\steamuser\\AppData\\Roaming"), "APPDATA steamuser path")
+
+  w_appdata_key: StaticArray[U16, 8] = ['A'.to_u16, 'P'.to_u16, 'P'.to_u16, 'D'.to_u16, 'A'.to_u16, 'T'.to_u16, 'A'.to_u16, 0]
+  test.assert(msvcp.thunk_wgetenv(&w_appdata_key[0]) != nil, "_wgetenv APPDATA")
+
+  folder_buf = StaticArray[U8, 260].zero()
+  test.assert_eq_i64(desktop.thunk_sh_get_folder_path_a(0, 0x001A, 0, 0, &folder_buf[0]).to_i64, 0, "SHGetFolderPathA CSIDL_APPDATA")
+  test.assert(u.span_eql_str(u.span_cstr(&folder_buf[0]), "C:\\users\\steamuser\\AppData\\Roaming"), "SHGetFolderPathA steamuser")
+
+  fmt_buf = StaticArray[U8, 64].zero()
+  one_bits = StaticArray[U64, 1].zero()
+  one_bits[0] = bitcast[U64](1.0)
+  _ = fst.thunk_stdio_common_vsprintf(0, &fmt_buf[0], 64, "%.14g".cstr, nil, &one_bits[0])
+  test.assert(u.span_eql_str(u.span_cstr(&fmt_buf[0]), "1"), "%.14g produces exact '1'")
+
+  game_fixes.set_active_process_with_engine(u.span_str("2379780"), u.span_str("Balatro.exe"), u.span_str("sdl_love"))
+  defer game_fixes.set_active_process_with_engine(u.span_empty(), u.span_empty(), u.span_empty())
+  gui.note_window_presented(game_hwnd, u32_types.PresentationMode.opengl_drawable)
+  _ = gui.thunk_def_window_proc_w(game_hwnd, 0x0010, 0, 0) # WM_CLOSE
+  test.assert(os_thunks.is_shutting_down(), "WM_CLOSE marks shutdown")
+end
+
+def test_contract_dxgi_swapchain_scaled_and_game_profiles() -> Void
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    lpfn_wnd_proc: bitcast[Usize](&contract_dummy_wnd_proc),
+    lpsz_class_name: "UnrealWindow"
+  }
+  _ = gui.thunk_register_class_ex_a(&wc)
+
+  g_saw_pos_changed = false
+  dx_hwnd = gui.thunk_create_window_ex_a(0, "UnrealWindow", "DRG", ws_popup | ws_visible, 0, 0, 1920, 1080, 0, 0, 0, nil)
+  gui.set_window_presentation_mode(dx_hwnd, u32_types.PresentationMode.swapchain_scaled)
+  gui.set_mock_x11_surface_for_test(dx_hwnd, 0xD00001, 3840, 2160)
+  test.assert(!g_saw_pos_changed, "swapchain_scaled emits zero WM_WINDOWPOSCHANGED")
+
+  rc = u32_types.Rect.zero()
+  test.assert_eq_i64(gui.thunk_get_client_rect(dx_hwnd, &rc).to_i64, 1, "GetClientRect dx")
+  test.assert_eq_i64(rc.right.to_i64, 1920, "logical right 1920")
+  test.assert_eq_i64(rc.bottom.to_i64, 1080, "logical bottom 1080")
+
+  mapped = u32_types.map_surface_to_client_coords(3839, 2159, 1920, 1080, 3840, 2160, u32_types.PresentationMode.swapchain_scaled)
+  test.assert_eq_i64(mapped.x.to_i64, 1919, "scaled pointer X")
+  test.assert_eq_i64(mapped.y.to_i64, 1079, "scaled pointer Y")
+  _ = gui.thunk_destroy_window(dx_hwnd)
+
+  # Registered game profiles
+  k9 = games_reg.resolve(u.span_str("2784470"), u.span_str("9Kings.exe"))
+  test.assert_eq_u64(k9.status.to_u8.to_u64, gtypes.GameStatus.playable.to_u8.to_u64, "9 Kings playable")
+  bal = games_reg.resolve(u.span_str("2379780"), u.span_str("Balatro.exe"))
+  test.assert_eq_u64(bal.status.to_u8.to_u64, gtypes.GameStatus.playable.to_u8.to_u64, "Balatro playable")
+  test.assert_eq_u64(bal.engine.to_u8.to_u64, gtypes.EngineKind.sdl_love.to_u8.to_u64, "Balatro sdl_love")
+  drg = games_reg.resolve(u.span_str("548430"), u.span_str("FSD-Win64-Shipping.exe"))
+  test.assert_eq_u64(drg.engine.to_u8.to_u64, gtypes.EngineKind.ue4.to_u8.to_u64, "DRG ue4")
+  phas = games_reg.resolve(u.span_str("739630"), u.span_str("Phasmophobia.exe"))
+  test.assert_eq_u64(phas.engine.to_u8.to_u64, gtypes.EngineKind.unity.to_u8.to_u64, "Phasmophobia unity")
+
+  game_fixes.set_active_process_with_engine(u.span_str("1304930"), u.span_str("TOTClient-Win64-Shipping.exe"), u.span_str("ue4"))
+  defer game_fixes.set_active_process_with_engine(u.span_empty(), u.span_empty(), u.span_empty())
+  test.assert_eq_u64(game_fixes.active_engine().kind.to_u8.to_u64, gtypes.EngineKind.ue4.to_u8.to_u64, "hint ue4")
+  test.assert_eq_u64(game_fixes.active_policy().pointer_lock_policy.to_u8.to_u64, gtypes.PointerLockPolicy.smart_fps_confinement.to_u8.to_u64, "ue4 pointer lock")
+end
+
+def test_contract_dual_and_mixed_dpi_monitors() -> Void
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  mons: StaticArray[wl_types.X11MonitorEntry, 2] = [
+    wl_types.X11MonitorEntry { x: 0, y: 0, x11_w: 3840, x11_h: 2160, phys_w: 3840, phys_h: 2160, primary: true },
+    wl_types.X11MonitorEntry { x: 3840, y: 0, x11_w: 1920, x11_h: 1080, phys_w: 1920, phys_h: 1080, primary: false }
+  ]
+  gui.set_test_monitors(&mons[0], 2)
+  defer gui.clear_test_monitors()
+
+  test.assert_eq_i64(gui.thunk_get_system_metrics(80).to_i64, 2, "SM_CMONITORS 2")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(78).to_i64, 5760, "SM_CXVIRTUALSCREEN 5760")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(79).to_i64, 2160, "SM_CYVIRTUALSCREEN 2160")
+
+  dd = io.DisplayDeviceA {}
+  dd.cb = sizeof[io.DisplayDeviceA]().to_u32
+  test.assert_eq_i64(io.thunk_enum_display_devices_a(nil, 0, &dd, 0).to_i64, 1, "EnumDisplayDevicesA 0")
+  test.assert(u.span_eql_str(u.span_cstr(&dd.device_name[0]), "\\\\.\\DISPLAY1"), "DISPLAY1")
+  test.assert_eq_i64(io.thunk_enum_display_devices_a(nil, 1, &dd, 0).to_i64, 1, "EnumDisplayDevicesA 1")
+  test.assert(u.span_eql_str(u.span_cstr(&dd.device_name[0]), "\\\\.\\DISPLAY2"), "DISPLAY2")
+  test.assert_eq_i64(io.thunk_enum_display_devices_a(nil, 2, &dd, 0).to_i64, 0, "EnumDisplayDevicesA 2 ends")
+
+  dm = io.DevModeA {}
+  dm.dm_size = sizeof[io.DevModeA]().to_u16
+  test.assert_eq_i64(io.thunk_enum_display_settings_a("\\\\.\\DISPLAY2".cstr, 0xFFFFFFFF, &dm).to_i64, 1, "DISPLAY2 current settings")
+  test.assert_eq_u64(dm.dm_pels_width.to_u64, 1920, "DISPLAY2 width 1920")
+  test.assert_eq_u64(dm.dm_pels_height.to_u64, 1080, "DISPLAY2 height 1080")
+  test.assert_eq_i64(dm.dm_position.x.to_i64, 3840, "DISPLAY2 pos.x 3840")
+
+  mode_idx: U32 = 0
+  saw_1080p = false
+  while io.thunk_enum_display_settings_a("\\\\.\\DISPLAY2".cstr, mode_idx, &dm) != 0
+    test.assert(dm.dm_pels_width <= 1920 and dm.dm_pels_height <= 1080, "DISPLAY2 never exceeds 1080p")
+    if dm.dm_pels_width == 1920 and dm.dm_pels_height == 1080
+      saw_1080p = true
+    end
+    mode_idx += 1
+  end
+  test.assert(saw_1080p, "DISPLAY2 has 1080p")
+
+  hwnd = gui.thunk_create_window_ex_a(0, "VodkaMultiMonCls", "Balatro", ws_visible | ws_popup, 0, 0, 3840, 2160, 0, 0, 0, nil)
+  test.assert(hwnd != 0, "multi-mon hwnd ok")
+  defer gui.thunk_destroy_window(hwnd)
+  test.assert_eq_u64(gui.thunk_monitor_from_window(hwnd, 2).to_u64, gui.hmonitor_for_index(0).to_u64, "initial mon 0")
+  test.assert_eq_i64(gui.thunk_set_window_pos(hwnd, 0, 3840, 0, 1920, 1080, 0).to_i64, 1, "move to DISPLAY2")
+  hmon2 = gui.thunk_monitor_from_window(hwnd, 2)
+  test.assert_eq_u64(hmon2.to_u64, gui.hmonitor_for_index(1).to_u64, "now on mon 1")
+
+  mi = gui.MonitorInfoExA.zero()
+  mi.base.cb_size = sizeof[gui.MonitorInfoExA]().to_u32
+  test.assert_eq_i64(gui.thunk_get_monitor_info_a(hmon2, bitcast[Ptr[gui.MonitorInfo]?](&mi)).to_i64, 1, "GetMonitorInfoA hmon2")
+  test.assert_eq_i64(mi.base.rc_monitor.left.to_i64, 3840, "hmon2 left")
+  test.assert_eq_i64(mi.base.rc_monitor.right.to_i64, 5760, "hmon2 right")
+  test.assert_eq_i64(mi.base.rc_monitor.bottom.to_i64, 1080, "hmon2 bottom")
+  test.assert_eq_u64(mi.base.dw_flags.to_u64, 0, "hmon2 not primary")
+  test.assert(u.span_eql_str(u.span_cstr(&mi.sz_device[0]), "\\\\.\\DISPLAY2"), "hmon2 DISPLAY2")
+
+  test.assert(gui.should_x11_fullscreen_for_monitor(1920, 1080, ws_visible | ws_popup, 0), "popup 1080p fullscreen on 4K")
+  test.assert(!gui.should_x11_fullscreen_for_monitor(1920, 1080, ws_visible | ws_caption, 0), "windowed stays windowed on 4K")
+  test.assert(gui.should_x11_fullscreen_for_monitor(1920, 1080, ws_visible | ws_caption, 1), "1080p fills 1080p monitor")
+
+  # Mixed-DPI XWayland packing
+  mixed: StaticArray[wl_types.X11MonitorEntry, 2] = [
+    wl_types.X11MonitorEntry { x: 3264, y: 0, x11_w: 3840, x11_h: 2160, phys_w: 3840, phys_h: 2160, primary: true },
+    wl_types.X11MonitorEntry { x: 0, y: 0, x11_w: 3264, x11_h: 1836, phys_w: 1920, phys_h: 1080, primary: false }
+  ]
+  gui.set_test_monitors(&mixed[0], 2)
+  m0 = gui.get_monitor_by_index(0)
+  m1 = gui.get_monitor_by_index(1)
+  test.assert(m0 != nil and m1 != nil, "both monitors valid")
+  if m0 != nil and m1 != nil
+    test.assert_eq_i64(m0.x.to_i64, 0, "primary x 0")
+    test.assert_eq_u64(m0.w.to_u64, 3840, "primary w 3840")
+    test.assert_eq_i64(m1.x.to_i64, -1920, "secondary contiguous at -1920")
+    test.assert_eq_u64(m1.w.to_u64, 1920, "secondary w 1920")
+    test.assert_eq_u64(m1.h.to_u64, 1080, "secondary h 1080")
+  end
+  test.assert_eq_i64(gui.thunk_get_system_metrics(78).to_i64, 5760, "virtual desktop width 5760")
+
+  o_x11 = gui.win_coords_to_x11(-1920, 0)
+  test.assert_eq_i64(o_x11.x.to_i64, 0, "left origin x11.x")
+  test.assert_eq_i64(o_x11.y.to_i64, 0, "left origin x11.y")
+  c_x11 = gui.win_coords_to_x11(-960, 540)
+  test.assert_eq_i64(c_x11.x.to_i64, 1632, "center x11.x")
+  test.assert_eq_i64(c_x11.y.to_i64, 918, "center x11.y")
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("ADVAPI32.dll"), u.span_str("RegDeleteTreeA")) != nil, "ADVAPI32 RegDeleteTreeA")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("Module32First")) != nil, "K32 Module32First")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("Module32Next")) != nil, "K32 Module32Next")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("Module32FirstW")) != nil, "K32 Module32FirstW")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("Module32NextW")) != nil, "K32 Module32NextW")
+end
+
+def test_contract_cpuid_signatures_and_features() -> Void
+  intel_sig = cpu_core.cpu_parse_signature(0x000B0672)
+  test.assert_eq_u64(intel_sig.level.to_u64, 6, "Intel family 6")
+  test.assert_eq_u64(intel_sig.revision.to_u64, 0xB702, "Intel Raptor Lake rev")
+
+  amd_zen4 = cpu_core.cpu_parse_signature(0x00A60F12)
+  test.assert_eq_u64(amd_zen4.level.to_u64, 25, "AMD Zen 4 family 25")
+  test.assert_eq_u64(amd_zen4.revision.to_u64, 0x6102, "AMD Zen 4 rev")
+
+  amd_zen5 = cpu_core.cpu_parse_signature(0x00B40F40)
+  test.assert_eq_u64(amd_zen5.level.to_u64, 26, "AMD Zen 5 family 26")
+  test.assert_eq_u64(amd_zen5.revision.to_u64, 0x4400, "AMD Zen 5 rev")
+
+  mod_no512 = cpu_topo.default_cpuid_features()
+  mod_no512.level = 6
+  mod_no512.revision = 0xB702
+  mod_no512.xcr0 = 0x7
+  mod_no512.leaf1_edx = (1.to_u32 << 25) | (1.to_u32 << 26)
+  mod_no512.leaf1_ecx = (1.to_u32 << 0) | (1.to_u32 << 9) | (1.to_u32 << 13) | (1.to_u32 << 19) | (1.to_u32 << 20) | (1.to_u32 << 27) | (1.to_u32 << 28)
+  mod_no512.leaf7_ebx = (1.to_u32 << 5)
+  mod_no512.ext1_edx = (1.to_u32 << 27)
+
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 6).to_i64, 1, "SSE")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 10).to_i64, 1, "SSE2")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 36).to_i64, 1, "SSSE3")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 37).to_i64, 1, "SSE4.1")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 38).to_i64, 1, "SSE4.2")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 39).to_i64, 1, "AVX")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 40).to_i64, 1, "AVX2")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(mod_no512, 41).to_i64, 0, "AVX512 absent")
+
+  no_osx = cpu_topo.default_cpuid_features()
+  no_osx.leaf1_edx = (1.to_u32 << 25) | (1.to_u32 << 26)
+  no_osx.leaf1_ecx = (1.to_u32 << 28)
+  no_osx.leaf7_ebx = (1.to_u32 << 5) | (1.to_u32 << 16)
+  test.assert_eq_i64(win32_deep.eval_processor_feature(no_osx, 39).to_i64, 0, "no OSXSAVE blocks AVX")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(no_osx, 40).to_i64, 0, "no OSXSAVE blocks AVX2")
+  test.assert_eq_i64(win32_deep.eval_processor_feature(no_osx, 41).to_i64, 0, "no OSXSAVE blocks AVX512")
+end
+
+g_destroy_worker_ctx: Ptr[ContractWorkerCtx]? = nil
+g_destroy_worker_joined_inside: Bool = false
+
+@[nogc]
+priv def clear_destroy_worker_ctx() -> Void
+  g_destroy_worker_ctx = nil
+end
+
+@[callconv("win64")] @[nogc]
+priv def contract_wm_destroy_join_wnd_proc(hwnd: Usize, msg: U32, wparam: Usize, lparam: Isize) -> Isize
+  if msg == 0x0002 # WM_DESTROY
+    if g_destroy_worker_ctx != nil
+      ctx = bitcast[Ptr[ContractWorkerCtx]](g_destroy_worker_ctx)
+      waited: Usize = 0
+      while (&ctx.exited).atomic_load(u.ord_acquire) == 0 and waited < 200
+        os_thunks.thunk_sleep(1)
+        waited += 1
+      end
+      g_destroy_worker_joined_inside = ((&ctx.exited).atomic_load(u.ord_acquire) == 1)
+    end
+    gui.thunk_post_quit_message(0)
+    return 0
+  end
+  gui.thunk_def_window_proc_w(hwnd, msg, wparam, lparam)
+end
+
+def test_contract_wm_destroy_join_worker_no_deadlock() -> Void
+  exec.init_runtime_hooks()
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+  g_destroy_worker_ctx = nil
+  g_destroy_worker_joined_inside = false
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    lpfn_wnd_proc: bitcast[Usize](&contract_wm_destroy_join_wnd_proc),
+    lpsz_class_name: "Unity9KingsWndClass"
+  }
+  _ = gui.thunk_register_class_ex_a(&wc)
+
+  helper_hwnd = gui.thunk_create_window_ex_a(0, "Unity9KingsWndClass", "UnityHelper", 0, 0, 0, 32, 32, 0, 0, 0, nil)
+  main_hwnd = gui.thunk_create_window_ex_a(0, "Unity9KingsWndClass", "9 Kings", ws_popup | ws_visible, 0, 0, 1920, 1080, 0, 0, 0, nil)
+  test.assert(helper_hwnd != 0 and main_hwnd != 0, "windows created")
+  game_fixes.set_active_process_with_engine(u.span_str("2784470"), u.span_str("9 Kings.exe"), u.span_str("unity"))
+  defer game_fixes.set_active_process_with_engine(u.span_empty(), u.span_empty(), u.span_empty())
+  gui.set_mock_x11_surface_for_test(main_hwnd, 0x900010, 3840, 2160)
+  gui.note_window_presented(main_hwnd, u32_types.PresentationMode.swapchain_scaled)
+
+  wctx = ContractWorkerCtx { started: 0, exited: 0, ret_code: -99 }
+  g_destroy_worker_ctx = &wctx
+  defer clear_destroy_worker_ctx()
+
+  th: Usize = 0
+  test.assert_eq_i64(u.pthread_create(&th, nil, bitcast[Ptr[Void]](&contract_worker_get_msg_thread), bitcast[Ptr[Void]?](&wctx)).to_i64, 0, "spawn worker")
+  while (&wctx.started).atomic_load(u.ord_acquire) == 0
+    _ = u.sched_yield()
+  end
+  os_thunks.thunk_sleep(2)
+  test.assert_eq_u64((&wctx.exited).atomic_load(u.ord_acquire).to_u64, 0, "worker running")
+
+  test.assert_eq_i64(gui.thunk_destroy_window(main_hwnd).to_i64, 1, "DestroyWindow main")
+  test.assert(g_destroy_worker_joined_inside, "worker joined inside WM_DESTROY")
+  test.assert_eq_i64((&wctx.ret_code).atomic_load(u.ord_acquire).to_i64, 0, "worker ret 0")
+  _ = pthread_join(th, nil)
+  _ = gui.thunk_destroy_window(helper_hwnd)
+end
+
+def test_contract_drg_high_concurrency_events_and_named_pipes() -> Void
+  total: Usize = 12288
+  handles_raw = u.malloc(total * sizeof[Usize]())
+  test.assert(handles_raw != nil, "alloc 12288 event slots")
+  if handles_raw == nil
+    return
+  end
+  handles = bitcast[Ptr[Usize]](handles_raw)
+  defer u.free(handles_raw)
+
+  i: Usize = 0
+  while i < total
+    h = os_thunks.thunk_create_event_a(nil, 1, 0, nil)
+    test.assert(h != 0 and h != os_thunks.invalid_handle_value, "CreateEventA high pool")
+    handles[i] = h
+    i += 1
+  end
+
+  last_h = handles[total - 1]
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(last_h, 0).to_u64, os_thunks.wait_timeout.to_u64, "last event unsignaled")
+  test.assert_eq_i64(os_thunks.thunk_set_event(last_h).to_i64, 1, "SetEvent last")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(last_h, 0).to_u64, os_thunks.wait_object_0.to_u64, "last event signaled")
+
+  i = 0
+  while i < total / 2
+    test.assert_eq_i64(os_thunks.thunk_close_handle(handles[i]).to_i64, 1, "CloseHandle first half")
+    handles[i] = 0
+    i += 1
+  end
+  i = 0
+  while i < total / 2
+    h = os_thunks.thunk_create_event_a(nil, 0, 1, nil)
+    test.assert(h != 0 and h != os_thunks.invalid_handle_value, "reuse recycled slot")
+    handles[i] = h
+    i += 1
+  end
+  i = 0
+  while i < total
+    _ = os_thunks.thunk_close_handle(handles[i])
+    i += 1
+  end
+
+  c_addr = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("ConnectNamedPipe"))
+  d_addr = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("DisconnectNamedPipe"))
+  test.assert(c_addr != nil and d_addr != nil, "Connect/DisconnectNamedPipe resolved")
+  if c_addr != nil and d_addr != nil
+    conn_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[Void]?) -> I32](c_addr)
+    disc_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Usize) -> I32](d_addr)
+    dummy_ov = StaticArray[U64, 4].zero()
+    test.assert_eq_i64(conn_fn(0x40000001, bitcast[Ptr[Void]?](&dummy_ov[0])).to_i64, 0, "overlapped ConnectNamedPipe pending")
+    test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 997, "ERROR_IO_PENDING 997")
+    test.assert_eq_i64(conn_fn(0x40000001, nil).to_i64, 1, "sync ConnectNamedPipe ok")
+    test.assert_eq_i64(disc_fn(0x40000001).to_i64, 1, "DisconnectNamedPipe ok")
+  end
+end
+
+def test_contract_cursor_shapes_window_from_point_and_pointer_lock() -> Void
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("USER32.dll"), u.span_str("GetCursor")) != nil, "GetCursor")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("USER32.dll"), u.span_str("CreateCursor")) != nil, "CreateCursor")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("USER32.dll"), u.span_str("GetPhysicalCursorPos")) != nil, "GetPhysicalCursorPos")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("USER32.dll"), u.span_str("SetPhysicalCursorPos")) != nil, "SetPhysicalCursorPos")
+
+  h_arrow = gui.thunk_load_cursor(0, bitcast[Ptr[Void]?](32512.to_usize))
+  h_ibeam = gui.thunk_load_cursor(0, bitcast[Ptr[Void]?](32513.to_usize))
+  h_hand = gui.thunk_load_cursor(0, bitcast[Ptr[Void]?](32649.to_usize))
+  test.assert(h_arrow != 0 and h_ibeam != h_arrow and h_hand != h_ibeam, "distinct standard cursors")
+
+  _ = gui.thunk_set_cursor(h_hand)
+  test.assert_eq_u64(gui.thunk_get_cursor().to_u64, h_hand.to_u64, "GetCursor matches SetCursor")
+
+  and_blank: StaticArray[U8, 1] = [0xFF.to_u8]
+  xor_blank: StaticArray[U8, 1] = [0x00.to_u8]
+  h_blank = gui.thunk_create_cursor(0, 0, 0, 8, 1, &and_blank[0], &xor_blank[0])
+  test.assert(h_blank != 0, "CreateCursor blank")
+  _ = gui.thunk_set_cursor(h_blank)
+  ci = gui.CursorInfo.zero()
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo blank")
+  test.assert_eq_u64(ci.flags.to_u64, 0, "blank cursor hides OS pointer")
+
+  _ = gui.thunk_set_cursor(h_arrow)
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo restored")
+  test.assert_eq_u64(ci.flags.to_u64, 1, "IDC_ARROW visible")
+  test.assert_eq_i64(io.thunk_destroy_cursor(h_blank).to_i64, 1, "DestroyCursor blank")
+
+  w1 = gui.thunk_create_window_ex_a(0, "VodkaCursorTest", "W1", ws_popup | ws_visible, 0, 0, 400, 300, 0, 0, 0, nil)
+  w2 = gui.thunk_create_window_ex_a(0, "VodkaCursorTest", "W2", ws_popup | ws_visible, 500, 100, 400, 300, 0, 0, 0, nil)
+  test.assert(w1 != 0 and w2 != 0, "w1 w2 ok")
+  defer gui.thunk_destroy_window(w1)
+  defer gui.thunk_destroy_window(w2)
+
+  pt_in_w2: U64 = (200.to_u64 << 32) | 650.to_u64
+  test.assert_eq_u64(gui.thunk_window_from_point(pt_in_w2).to_u64, w2.to_u64, "WindowFromPoint hits w2")
+
+  sc_lparam = ((0x0200.to_usize << 16) | 1).to_isize
+  pi: Usize = 0
+  while pi < 50
+    test.assert_eq_i64(gui.thunk_post_message_w(w1, 0x0020, w1, sc_lparam).to_i64, 1, "PostMessage WM_SETCURSOR")
+    pi += 1
+  end
+  msg = u32_types.Msg.zero()
+  test.assert_eq_i64(gui.thunk_peek_message_w(&msg, w1, 0x0020, 0x0020, 1).to_i64, 1, "coalesced 1 message")
+  test.assert_eq_i64(gui.thunk_peek_message_w(&msg, w1, 0x0020, 0x0020, 1).to_i64, 0, "no queued duplicates")
+
+  _ = gui.thunk_set_cursor(0x3001)
+  test.assert_eq_i64(gui.thunk_clip_cursor(nil).to_i64, 1, "ClipCursor NULL")
+  test.assert(!gui.should_confine_pointer(), "no confinement in visible menu mode")
+
+  _ = gui.thunk_set_cursor(0)
+  gui.register_raw_input_device(1, 2, 0, w1)
+  full_rc = u32_types.Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+  test.assert_eq_i64(gui.thunk_clip_cursor(&full_rc).to_i64, 1, "ClipCursor full")
+  test.assert(gui.should_confine_pointer(), "hidden cursor + RawInput + full ClipCursor confines")
+
+  _ = gui.thunk_set_cursor(0x3001)
+  _ = gui.thunk_clip_cursor(nil)
+  test.assert(!gui.should_confine_pointer(), "unconfined after menu restore")
+
+  _ = gui.thunk_set_cursor(0)
+  _ = gui.thunk_set_cursor_pos(960, 540)
+  _ = gui.thunk_set_cursor_pos(960, 540)
+  test.assert(gui.should_confine_pointer(), "warp burst confines")
+
+  gui.reset_window_state_for_test()
+  lock_rc = u32_types.Rect { left: 960, top: 540, right: 961, bottom: 541 }
+  _ = gui.thunk_clip_cursor(&lock_rc)
+  test.assert(gui.should_confine_pointer(), "1x1 ClipCursor confines")
+
+  gui.reset_window_state_for_test()
+  _ = gui.thunk_set_cursor(0)
+  gui.register_raw_input_device(1, 2, 0x30, w1) # RIDEV_NOLEGACY
+  test.assert(gui.should_confine_pointer(), "RIDEV_NOLEGACY + hidden cursor confines")
+end
+
+@[repr(C)]
+struct RttiTd
+  vfptr: Usize
+  spare: Ptr[Void]?
+  name: StaticArray[U8, 32]
+end
+
+@[repr(C)]
+struct RttiPmd
+  mdisp: I32
+  pdisp: I32
+  vdisp: I32
+end
+
+@[repr(C)]
+struct RttiBcd
+  td_rva: U32
+  num_contained: U32
+  where_pmd: RttiPmd
+  attributes: U32
+  chd_rva: U32
+end
+
+@[repr(C)]
+struct RttiChd
+  signature: U32
+  attributes: U32
+  num_bases: U32
+  bca_rva: U32
+end
+
+@[repr(C)]
+struct RttiCol64
+  signature: U32
+  offset: U32
+  cd_offset: U32
+  td_rva: U32
+  chd_rva: U32
+  self_rva: U32
+end
+
+@[repr(C)]
+struct RttiTestImage
+  dos_header_pad: U64
+  td_derived: RttiTd
+  td_mid: RttiTd
+  td_base: RttiTd
+  td_unrelated: RttiTd
+  td_private: RttiTd
+  bcd_derived: RttiBcd
+  bcd_mid: RttiBcd
+  bcd_base: RttiBcd
+  bcd_private: RttiBcd
+  bca: StaticArray[U32, 4]
+  chd: RttiChd
+  col_primary: RttiCol64
+  col_secondary: RttiCol64
+  vtable_primary: StaticArray[Usize, 2]
+  vtable_secondary: StaticArray[Usize, 2]
+end
+
+@[repr(C)]
+struct RttiTestObj
+  primary_vptr: Usize
+  payload: Usize
+  secondary_vptr: Usize
+end
+
+@[nogc]
+priv def rva_from(base_addr: Usize, field_addr: Usize) -> U32
+  (field_addr - base_addr).to_u32
+end
+
+def test_contract_rtdynamiccast_and_rttypeid() -> Void
+  img = RttiTestImage {}
+  u.copy_bytes(&img.td_derived.name[0], ".?AVDecimalFormat@icu@@".cstr, 23)
+  u.copy_bytes(&img.td_mid.name[0], ".?AVNumberFormat@icu@@".cstr, 22)
+  u.copy_bytes(&img.td_base.name[0], ".?AVFormat@icu@@".cstr, 16)
+  u.copy_bytes(&img.td_unrelated.name[0], ".?AVUnrelated@icu@@".cstr, 19)
+  u.copy_bytes(&img.td_private.name[0], ".?AVPrivate@icu@@".cstr, 17)
+
+  base_addr = bitcast[Usize](&img)
+  chd_rva = rva_from(base_addr, bitcast[Usize](&img.chd))
+  img.bcd_derived = RttiBcd { td_rva: rva_from(base_addr, bitcast[Usize](&img.td_derived)), num_contained: 2, where_pmd: RttiPmd { mdisp: 0, pdisp: -1, vdisp: 0 }, attributes: 0x40, chd_rva: chd_rva }
+  img.bcd_mid = RttiBcd { td_rva: rva_from(base_addr, bitcast[Usize](&img.td_mid)), num_contained: 1, where_pmd: RttiPmd { mdisp: 0, pdisp: -1, vdisp: 0 }, attributes: 0x40, chd_rva: chd_rva }
+  img.bcd_base = RttiBcd { td_rva: rva_from(base_addr, bitcast[Usize](&img.td_base)), num_contained: 0, where_pmd: RttiPmd { mdisp: 16, pdisp: -1, vdisp: 0 }, attributes: 0x40, chd_rva: chd_rva }
+  img.bcd_private = RttiBcd { td_rva: rva_from(base_addr, bitcast[Usize](&img.td_private)), num_contained: 0, where_pmd: RttiPmd { mdisp: 8, pdisp: -1, vdisp: 0 }, attributes: 0x01, chd_rva: chd_rva }
+  img.bca[0] = rva_from(base_addr, bitcast[Usize](&img.bcd_derived))
+  img.bca[1] = rva_from(base_addr, bitcast[Usize](&img.bcd_mid))
+  img.bca[2] = rva_from(base_addr, bitcast[Usize](&img.bcd_base))
+  img.bca[3] = rva_from(base_addr, bitcast[Usize](&img.bcd_private))
+  img.chd = RttiChd { signature: 0, attributes: 1, num_bases: 4, bca_rva: rva_from(base_addr, bitcast[Usize](&img.bca[0])) }
+  img.col_primary = RttiCol64 { signature: 1, offset: 0, cd_offset: 0, td_rva: rva_from(base_addr, bitcast[Usize](&img.td_derived)), chd_rva: chd_rva, self_rva: rva_from(base_addr, bitcast[Usize](&img.col_primary)) }
+  img.col_secondary = RttiCol64 { signature: 1, offset: 16, cd_offset: 0, td_rva: rva_from(base_addr, bitcast[Usize](&img.td_derived)), chd_rva: chd_rva, self_rva: rva_from(base_addr, bitcast[Usize](&img.col_secondary)) }
+  img.vtable_primary[0] = bitcast[Usize](&img.col_primary)
+  img.vtable_secondary[0] = bitcast[Usize](&img.col_secondary)
+
+  obj = RttiTestObj {
+    primary_vptr: bitcast[Usize](&img.vtable_primary[1]),
+    payload: 0x1234,
+    secondary_vptr: bitcast[Usize](&img.vtable_secondary[1])
+  }
+
+  as_derived = ue5.thunk_rtdynamic_cast(bitcast[Ptr[Void]?](&obj.secondary_vptr), 0, bitcast[Ptr[Void]?](&img.td_base), bitcast[Ptr[Void]?](&img.td_derived), 0)
+  test.assert_eq_u64(bitcast[Usize](as_derived).to_u64, bitcast[Usize](&obj).to_u64, "secondary -> derived")
+
+  as_mid = ue5.thunk_rtdynamic_cast(bitcast[Ptr[Void]?](&obj.secondary_vptr), 0, bitcast[Ptr[Void]?](&img.td_base), bitcast[Ptr[Void]?](&img.td_mid), 0)
+  test.assert_eq_u64(bitcast[Usize](as_mid).to_u64, bitcast[Usize](&obj).to_u64, "secondary -> mid")
+
+  as_base = ue5.thunk_rtdynamic_cast(bitcast[Ptr[Void]?](&obj), 0, bitcast[Ptr[Void]?](&img.td_derived), bitcast[Ptr[Void]?](&img.td_base), 0)
+  test.assert_eq_u64(bitcast[Usize](as_base).to_u64, bitcast[Usize](&obj.secondary_vptr).to_u64, "derived -> secondary base +16")
+
+  test.assert(ue5.thunk_rtdynamic_cast(bitcast[Ptr[Void]?](&obj), 0, bitcast[Ptr[Void]?](&img.td_derived), bitcast[Ptr[Void]?](&img.td_unrelated), 0) == nil, "unrelated null")
+  test.assert(ue5.thunk_rtdynamic_cast(bitcast[Ptr[Void]?](&obj), 0, bitcast[Ptr[Void]?](&img.td_derived), bitcast[Ptr[Void]?](&img.td_private), 0) == nil, "private null")
+  test.assert_eq_u64(bitcast[Usize](ue5.thunk_rttypeid(bitcast[Ptr[Void]?](&obj.secondary_vptr))).to_u64, bitcast[Usize](&img.td_derived).to_u64, "RTtypeid resolves derived")
+end
+
+struct DupWorkerCtx
+  ready: U32
+  release: U32
+  dup_handle: Usize
+  worker_sp: Usize
+  worker_tid: U32
+  vq_clamped_ok: U32
+end
+
+@[nogc]
+priv def contract_dup_worker(raw: Ptr[Void]?) -> Ptr[Void]?
+  if raw == nil
+    return nil
+  end
+  ctx = bitcast[Ptr[DupWorkerCtx]](raw)
+  bounds = os_thunks.split_current_thread_guard_page()
+  local_var: Usize = 0
+  mbi = crt.MemoryBasicInfo.zero()
+  if crt.thunk_virtual_query(bitcast[Ptr[Void]?](&local_var), &mbi, sizeof[crt.MemoryBasicInfo]()) == sizeof[crt.MemoryBasicInfo]()
+    if mbi.base_address + mbi.region_size <= bounds.high.to_u64 and mbi.allocation_base == bounds.low.to_u64
+      (&ctx.vq_clamped_ok).atomic_store(1, u.ord_release)
+    end
+  end
+  (&ctx.worker_sp).atomic_store(bitcast[Usize](&local_var), u.ord_release)
+  (&ctx.worker_tid).atomic_store(os_thunks.thunk_get_current_thread_id(), u.ord_release)
+  real_h: Usize = 0
+  cur_proc = win32_deep.thunk_get_current_process()
+  cur_thr = win32_deep.thunk_get_current_thread()
+  if win32_deep.thunk_duplicate_handle(cur_proc, cur_thr, cur_proc, &real_h, 0, 0, 2) != 0
+    (&ctx.dup_handle).atomic_store(real_h, u.ord_release)
+  end
+  (&ctx.ready).atomic_store(1, u.ord_release)
+  while (&ctx.release).atomic_load(u.ord_acquire) == 0
+    _ = u.sched_yield()
+  end
+  os_thunks.notify_current_thread_exit(0)
+  nil
+end
+
+def test_contract_duplicate_handle_cross_thread_get_thread_context() -> Void
+  exec.init_runtime_hooks()
+  wctx = DupWorkerCtx { ready: 0, release: 0, dup_handle: 0, worker_sp: 0, worker_tid: 0, vq_clamped_ok: 0 }
+  th: Usize = 0
+  test.assert_eq_i64(u.pthread_create(&th, nil, bitcast[Ptr[Void]](&contract_dup_worker), bitcast[Ptr[Void]?](&wctx)).to_i64, 0, "spawn dup worker")
+  while (&wctx.ready).atomic_load(u.ord_acquire) == 0
+    _ = u.sched_yield()
+  end
+
+  dup_h = (&wctx.dup_handle).atomic_load(u.ord_acquire)
+  pseudo_cur = win32_deep.thunk_get_current_thread()
+  test.assert(dup_h != 0 and dup_h != pseudo_cur, "dup handle is real non-pseudo handle")
+  test.assert_eq_u64(os_thunks.thunk_get_thread_id(dup_h).to_u64, (&wctx.worker_tid).atomic_load(u.ord_acquire).to_u64, "GetThreadId matches worker")
+
+  ctx = seh.context64_default()
+  test.assert_eq_i64(win32_base.thunk_get_thread_context(dup_h, &ctx).to_i64, 1, "GetThreadContext on dup handle")
+  wsp = (&wctx.worker_sp).atomic_load(u.ord_acquire)
+  rsp = ctx.rsp.to_usize
+  diff = rsp - wsp
+  if wsp > rsp
+    diff = wsp - rsp
+  end
+  test.assert(diff < 16 * 1024 * 1024, "GetThreadContext returned worker Rsp")
+  test.assert_eq_u64((&wctx.vq_clamped_ok).atomic_load(u.ord_acquire).to_u64, 1, "VirtualQuery clamped within worker stack")
+
+  (&wctx.release).atomic_store(1, u.ord_release)
+  _ = pthread_join(th, nil)
+  test.assert_eq_i64(os_thunks.thunk_close_handle(dup_h).to_i64, 1, "CloseHandle dup_h")
+end
+
+def test_contract_winsock_invalid_socket_safety() -> Void
+  inv_sock = 0.to_usize - 1.to_usize
+  test.assert_eq_i64(net.thunk_closesocket(inv_sock).to_i64, -1, "closesocket INVALID_SOCKET")
+  test.assert_eq_i64(net.thunk_wsa_get_last_error().to_i64, 10038, "WSAENOTSOCK")
+  buf = StaticArray[U8, 16].zero()
+  test.assert_eq_i64(net.thunk_send(inv_sock, &buf[0], 16, 0).to_i64, -1, "send INVALID_SOCKET")
+  test.assert_eq_i64(net.thunk_recv(inv_sock, &buf[0], 16, 0).to_i64, -1, "recv INVALID_SOCKET")
+  test.assert_eq_i64(net.thunk_shutdown(inv_sock, 2).to_i64, -1, "shutdown INVALID_SOCKET")
+
+  pfd: StaticArray[net.WsaPollFd, 1] = [net.WsaPollFd { fd: inv_sock, events: 0x0100, revents: 0x55 }]
+  test.assert_eq_i64(net.thunk_wsa_poll(&pfd[0], 1, 0).to_i64, 0, "WSAPoll ignores INVALID_SOCKET")
+  test.assert_eq_i64(pfd[0].revents.to_i64, 0, "revents cleared")
+
+  rset = net.WinFdSet {}
+  rset.fd_count = 1
+  rset.fd_array[0] = inv_sock
+  tv = net.WinTimeval { tv_sec: 0, tv_usec: 0 }
+  test.assert_eq_i64(net.thunk_select(0, &rset, nil, nil, &tv).to_i64, 0, "select ignores INVALID_SOCKET")
+  test.assert_eq_u64(rset.fd_count.to_u64, 0, "fd_count cleared")
+end
+
+g_swp_wp_changed: U32 = 0
+g_swp_moves: U32 = 0
+g_swp_sizes: U32 = 0
+g_swp_last_x: I16 = 0
+g_swp_last_y: I16 = 0
+g_swp_last_w: U16 = 0
+g_swp_last_h: U16 = 0
+
+@[callconv("win64")] @[nogc]
+priv def contract_swp_wnd_proc(hwnd: Usize, msg: U32, wp: Usize, lp: Isize) -> Isize
+  uv = bitcast[Usize](lp)
+  if msg == 0x0047
+    g_swp_wp_changed += 1
+  elsif msg == 0x0003
+    g_swp_moves += 1
+    g_swp_last_x = bitcast[I16]((uv & 0xFFFF).to_u16)
+    g_swp_last_y = bitcast[I16](((uv >> 16) & 0xFFFF).to_u16)
+  elsif msg == 0x0005
+    g_swp_sizes += 1
+    g_swp_last_w = (uv & 0xFFFF).to_u16
+    g_swp_last_h = ((uv >> 16) & 0xFFFF).to_u16
+  end
+  gui.thunk_def_window_proc_w(hwnd, msg, wp, lp)
+end
+
+def test_contract_set_window_pos_and_move_window_sync_dispatch() -> Void
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  g_swp_wp_changed = 0
+  g_swp_moves = 0
+  g_swp_sizes = 0
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    lpfn_wnd_proc: bitcast[Usize](&contract_swp_wnd_proc),
+    lpsz_class_name: "SwpSyncTest"
+  }
+  test.assert(gui.thunk_register_class_ex_a(&wc) != 0, "register SwpSyncTest")
+  hwnd = gui.thunk_create_window_ex_a(0, "SwpSyncTest", "Test", 0x90000000, 0, 0, 1280, 720, 0, 0, 0, nil)
+  test.assert(hwnd != 0, "SwpSyncTest window ok")
+  defer gui.thunk_destroy_window(hwnd)
+
+  test.assert_eq_i64(gui.thunk_set_window_pos(hwnd, 0, 100, 50, 1920, 1080, 0x0014).to_i64, 1, "SetWindowPos ok")
+  test.assert_eq_u64(g_swp_wp_changed.to_u64, 1, "wp_changed 1")
+  test.assert_eq_u64(g_swp_moves.to_u64, 1, "moves 1")
+  test.assert_eq_u64(g_swp_sizes.to_u64, 1, "sizes 1")
+  test.assert_eq_i64(g_swp_last_x.to_i64, 100, "x 100")
+  test.assert_eq_i64(g_swp_last_y.to_i64, 50, "y 50")
+  test.assert_eq_u64(g_swp_last_w.to_u64, 1920, "w 1920")
+  test.assert_eq_u64(g_swp_last_h.to_u64, 1080, "h 1080")
+
+  test.assert_eq_i64(gui.thunk_move_window(hwnd, 20, 30, 1600, 900, 1).to_i64, 1, "MoveWindow ok")
+  test.assert_eq_u64(g_swp_wp_changed.to_u64, 2, "wp_changed 2")
+  test.assert_eq_u64(g_swp_moves.to_u64, 2, "moves 2")
+  test.assert_eq_u64(g_swp_sizes.to_u64, 2, "sizes 2")
+  test.assert_eq_i64(g_swp_last_x.to_i64, 20, "x 20")
+  test.assert_eq_i64(g_swp_last_y.to_i64, 30, "y 30")
+  test.assert_eq_u64(g_swp_last_w.to_u64, 1600, "w 1600")
+  test.assert_eq_u64(g_swp_last_h.to_u64, 900, "h 900")
+end
+
+def test_contract_gdi32_delete_object_and_region_recycling() -> Void
+  del_opt = dll_dispatch.resolve_dll_export(u.span_str("gdi32.dll"), u.span_str("DeleteObject"))
+  test.assert(del_opt != nil, "gdi32 DeleteObject resolved")
+  if del_opt != nil
+    test.assert_eq_u64(del_opt.to_u64, bitcast[Usize](&ue5.thunk_delete_object).to_u64, "routes to unified GDI table")
+  end
+
+  i: Usize = 0
+  while i < 5000
+    hrgn = ue5.thunk_create_rect_rgn(0, 0, 1920, 1080)
+    test.assert(hrgn != 0, "CreateRectRgn handle valid")
+    test.assert_eq_i64(ue5.thunk_pt_in_region(hrgn, 960, 540).to_i64, 1, "PtInRegion in")
+    test.assert_eq_i64(ue5.thunk_pt_in_region(hrgn, 2000, 540).to_i64, 0, "PtInRegion out")
+    test.assert_eq_i64(ue5.thunk_delete_object(hrgn).to_i64, 1, "DeleteObject hrgn")
+    i += 1
+  end
+
+  hbr = gui.thunk_create_solid_brush(0x00112233)
+  test.assert(hbr != 0, "CreateSolidBrush ok")
+  test.assert_eq_i64(ue5.thunk_delete_object(hbr).to_i64, 1, "DeleteObject brush")
+end
+
+def test_contract_hidden_gl_probe_destroy_and_shutdown_isolation() -> Void
+  exec.init_runtime_hooks()
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    lpfn_wnd_proc: bitcast[Usize](&contract_dummy_wnd_proc),
+    lpsz_class_name: "SDL_probe_test"
+  }
+  _ = gui.thunk_register_class_ex_a(&wc)
+
+  probe_hwnd = gui.thunk_create_window_ex_a(0, "SDL_probe_test", "", ws_popup, 0, 0, 128, 128, 0, 0, 0, nil)
+  test.assert(probe_hwnd != 0, "128x128 probe created")
+  gui.set_mock_x11_surface_for_test(probe_hwnd, 0xC00001, 128, 128)
+  gui.set_window_presentation_mode(probe_hwnd, u32_types.PresentationMode.opengl_drawable)
+
+  wctx = ContractWorkerCtx { started: 0, exited: 0, ret_code: -99 }
+  th: Usize = 0
+  test.assert_eq_i64(u.pthread_create(&th, nil, bitcast[Ptr[Void]](&contract_worker_get_msg_thread), bitcast[Ptr[Void]?](&wctx)).to_i64, 0, "spawn worker")
+  while (&wctx.started).atomic_load(u.ord_acquire) == 0
+    _ = u.sched_yield()
+  end
+  os_thunks.thunk_sleep(2)
+
+  test.assert_eq_i64(gui.thunk_destroy_window(probe_hwnd).to_i64, 1, "destroy probe")
+  test.assert(!os_thunks.is_shutting_down(), "probe destroy no shutdown")
+  os_thunks.thunk_sleep(5)
+  test.assert_eq_u64((&wctx.exited).atomic_load(u.ord_acquire).to_u64, 0, "worker still alive")
+
+  game_fixes.set_active_process_with_engine(u.span_str("2379780"), u.span_str("Balatro.exe"), u.span_str("sdl_love"))
+  defer game_fixes.set_active_process_with_engine(u.span_empty(), u.span_empty(), u.span_empty())
+  startup_hwnd = gui.thunk_create_window_ex_a(0, "SDL_probe_test", "Init", ws_popup | ws_visible, 0, 0, 800, 600, 0, 0, 0, nil)
+  test.assert(startup_hwnd != 0, "startup window created")
+  gui.set_mock_x11_surface_for_test(startup_hwnd, 0xC00003, 800, 600)
+  gui.note_window_presented(startup_hwnd, u32_types.PresentationMode.opengl_drawable)
+  test.assert_eq_i64(gui.thunk_destroy_window(startup_hwnd).to_i64, 1, "destroy pre-setMode window")
+  test.assert(!os_thunks.is_shutting_down(), "pre-setMode destroy without WM_CLOSE does not shutdown")
+  os_thunks.thunk_sleep(5)
+  test.assert_eq_u64((&wctx.exited).atomic_load(u.ord_acquire).to_u64, 0, "worker still alive after setMode")
+
+  main_hwnd = gui.thunk_create_window_ex_a(0, "SDL_probe_test", "Game", ws_popup | ws_visible, 0, 0, 1280, 720, 0, 0, 0, nil)
+  gui.set_mock_x11_surface_for_test(main_hwnd, 0xC00002, 1280, 720)
+  gui.note_window_presented(main_hwnd, u32_types.PresentationMode.opengl_drawable)
+  _ = gui.thunk_def_window_proc_w(main_hwnd, 0x0010, 0, 0) # WM_CLOSE
+  test.assert(os_thunks.is_shutting_down(), "WM_CLOSE triggers shutdown")
+
+  waited: Usize = 0
+  while (&wctx.exited).atomic_load(u.ord_acquire) == 0 and waited < 200
+    os_thunks.thunk_sleep(1)
+    waited += 1
+  end
+  test.assert_eq_u64((&wctx.exited).atomic_load(u.ord_acquire).to_u64, 1, "worker exited on shutdown")
+  _ = pthread_join(th, nil)
+end
+
+g_alsa_call_idx: Usize = 0
+g_alsa_prepare_calls: Usize = 0
+g_alsa_out_bytes: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+g_alsa_out_frames: Usize = 0
+
+@[nogc]
+priv def mock_alsa_write(_pcm: Ptr[U8]?, data: Ptr[U8], frames: Usize) -> Isize
+  idx = g_alsa_call_idx
+  g_alsa_call_idx += 1
+  if idx == 0
+    return -4 # -EINTR
+  end
+  if idx == 1
+    n = u.min_usize(frames, 17)
+    u.copy_bytes(&g_alsa_out_bytes[g_alsa_out_frames * 8], data, n * 8)
+    g_alsa_out_frames += n
+    return n.to_isize
+  end
+  if idx == 2
+    return -32 # -EPIPE
+  end
+  if idx == 3
+    n = u.min_usize(frames, 23)
+    u.copy_bytes(&g_alsa_out_bytes[g_alsa_out_frames * 8], data, n * 8)
+    g_alsa_out_frames += n
+    return n.to_isize
+  end
+  if idx == 4
+    return -86 # -ESTRPIPE
+  end
+  u.copy_bytes(&g_alsa_out_bytes[g_alsa_out_frames * 8], data, frames * 8)
+  g_alsa_out_frames += frames
+  frames.to_isize
+end
+
+@[nogc]
+priv def mock_alsa_prepare(_pcm: Ptr[U8]?) -> I32
+  g_alsa_prepare_calls += 1
+  0
+end
+
+def test_contract_alsa_retry_and_wasapi_ring_buffer_volume_reset() -> Void
+  g_alsa_call_idx = 0
+  g_alsa_prepare_calls = 0
+  g_alsa_out_frames = 0
+  u.zero_bytes(&g_alsa_out_bytes[0], 512)
+
+  src_frames = StaticArray[F32, 128].zero()
+  i: Usize = 0
+  while i < 64
+    v = (i + 1).to_f32 * 0.01.to_f32
+    src_frames[i * 2] = v
+    src_frames[i * 2 + 1] = -v
+    i += 1
+  end
+  src_bytes = bitcast[Ptr[U8]](&src_frames[0])
+  written = audio.write_alsa_frames_with_retry(
+    nil,
+    bitcast[Ptr[U8]?](&mock_alsa_write),
+    bitcast[Ptr[U8]?](&mock_alsa_prepare),
+    src_bytes,
+    8,
+    64
+  )
+  test.assert_eq_u64(written.to_u64, 64, "all 64 frames written")
+  test.assert_eq_u64(g_alsa_out_frames.to_u64, 64, "64 output frames")
+  test.assert_eq_u64(g_alsa_prepare_calls.to_u64, 2, "prepare called for EPIPE + ESTRPIPE")
+  test.assert(u.eql_bytes(bitcast[Ptr[U8]?](src_bytes), 512, bitcast[Ptr[U8]?](&g_alsa_out_bytes[0]), 512), "PCM frames match byte-for-byte")
+
+  # WASAPI ring buffer waveform + volume + Reset
+  iid_ac = audio.ComGuid { d1: 0x1cb9ad4c, d2: 0xdbfa, d3: 0x4c32, d4: [0xb1.to_u8, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2] }
+  iid_rc = audio.ComGuid { d1: 0xf294acfc, d2: 0x3146, d3: 0x4483, d4: [0xa7.to_u8, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2] }
+  iid_vol = audio.ComGuid { d1: 0x87ce5498, d2: 0x68d6, d3: 0x44e5, d4: [0x92.to_u8, 0x15, 0x6d, 0xa4, 0x7e, 0xf8, 0x83, 0xd8] }
+
+  enum_raw = audio.audio_get_mm_device_enumerator()
+  enum_obj = bitcast[Ptr[audio.MMDeviceEnumeratorObj]](enum_raw)
+  enum_v = bitcast[Ptr[audio.IMMDeviceEnumeratorVtbl]](enum_obj.lp_vtbl)
+  dev_raw_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(enum_v.get_default_audio_endpoint(enum_raw, 0, 0, &dev_raw_opt).to_i64, 0, "GetDefaultAudioEndpoint")
+  dev_raw = bitcast[Ptr[U8]](dev_raw_opt)
+  dev_obj = bitcast[Ptr[audio.MMDeviceObj]](dev_raw)
+  dev_v = bitcast[Ptr[audio.IMMDeviceVtbl]](dev_obj.lp_vtbl)
+
+  ac_raw_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(dev_v.activate(dev_raw, bitcast[Ptr[U8]?](&iid_ac), 0x17, nil, &ac_raw_opt).to_i64, 0, "Activate IAudioClient")
+  ac_raw = bitcast[Ptr[U8]](ac_raw_opt)
+  ac_obj = bitcast[Ptr[audio.AudioClientObj]](ac_raw)
+  ac_v = bitcast[Ptr[audio.IAudioClientVtbl]](ac_obj.lp_vtbl)
+  defer ac_v.release(ac_raw)
+
+  fmt: Ptr[audio.WaveFormatEx]? = nil
+  test.assert_eq_i64(ac_v.get_mix_format(ac_raw, &fmt).to_i64, 0, "GetMixFormat")
+  test.assert_eq_i64(ac_v.initialize(ac_raw, 0, 0, 200000, 0, fmt, nil).to_i64, 0, "Initialize")
+  if fmt != nil
+    u.free(bitcast[Ptr[Void]?](fmt))
+  end
+
+  rc_raw_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(ac_v.get_service(ac_raw, bitcast[Ptr[U8]?](&iid_rc), &rc_raw_opt).to_i64, 0, "GetService IAudioRenderClient")
+  rc_raw = bitcast[Ptr[U8]](rc_raw_opt)
+  rc_obj = bitcast[Ptr[audio.AudioRenderClientObj]](rc_raw)
+  rc_v = bitcast[Ptr[audio.IAudioRenderClientVtbl]](rc_obj.lp_vtbl)
+
+  vol_raw_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(ac_v.get_service(ac_raw, bitcast[Ptr[U8]?](&iid_vol), &vol_raw_opt).to_i64, 0, "GetService ISimpleAudioVolume")
+  vol_raw = bitcast[Ptr[U8]](vol_raw_opt)
+  vol_obj = bitcast[Ptr[audio.SimpleAudioVolumeObj]](vol_raw)
+  vol_v = bitcast[Ptr[audio.ISimpleAudioVolumeVtbl]](vol_obj.lp_vtbl)
+  test.assert_eq_i64(vol_v.set_mute(vol_raw, 0, nil).to_i64, 0, "SetMute 0")
+  test.assert_eq_i64(vol_v.set_master_volume(vol_raw, 0.5.to_f32, nil).to_i64, 0, "SetMasterVolume 0.5")
+
+  p1: Ptr[U8]? = nil
+  test.assert_eq_i64(rc_v.get_buffer(rc_raw, 32, &p1).to_i64, 0, "GetBuffer 1")
+  f1 = bitcast[Ptr[F32]](p1)
+  k: Usize = 0
+  while k < 64
+    f1[k] = 0.8.to_f32
+    k += 1
+  end
+  test.assert_eq_i64(rc_v.release_buffer(rc_raw, 32, 0).to_i64, 0, "ReleaseBuffer 1")
+
+  p2: Ptr[U8]? = nil
+  test.assert_eq_i64(rc_v.get_buffer(rc_raw, 32, &p2).to_i64, 0, "GetBuffer 2")
+  f2 = bitcast[Ptr[F32]](p2)
+  k = 0
+  while k < 64
+    f2[k] = -0.4.to_f32
+    k += 1
+  end
+  test.assert_eq_i64(rc_v.release_buffer(rc_raw, 32, 0).to_i64, 0, "ReleaseBuffer 2")
+
+  pad: U32 = 0
+  test.assert_eq_i64(ac_v.get_current_padding(ac_raw, &pad).to_i64, 0, "GetCurrentPadding 64")
+  test.assert_eq_u64(pad.to_u64, 64, "padding == 64")
+
+  snap = StaticArray[U8, 512].zero()
+  got = audio.audio_copy_ring_frames_for_test(&snap[0], 512)
+  test.assert_eq_u64(got.to_u64, 64, "64 ring frames captured")
+  out_f = bitcast[Ptr[F32]](&snap[0])
+  k = 0
+  while k < 64
+    d1 = out_f[k].to_f64 - 0.4
+    if d1 < 0.0
+      d1 = -d1
+    end
+    test.assert(d1 < 0.002, "first half scaled to 0.4")
+    k += 1
+  end
+  while k < 128
+    d2 = out_f[k].to_f64 + 0.2
+    if d2 < 0.0
+      d2 = -d2
+    end
+    test.assert(d2 < 0.002, "second half scaled to -0.2")
+    k += 1
+  end
+
+  _ = vol_v.set_master_volume(vol_raw, 1.0.to_f32, nil)
+  test.assert_eq_i64(ac_v.reset(ac_raw).to_i64, 0, "Reset")
+  test.assert_eq_i64(ac_v.get_current_padding(ac_raw, &pad).to_i64, 0, "GetCurrentPadding after Reset")
+  test.assert_eq_u64(pad.to_u64, 0, "padding 0 after Reset")
+end
+
+def test_contract_seh_longjump_wpm_and_ws2_ordinals() -> Void
+  nt_unw = dll_dispatch.resolve_dll_export(u.span_str("ntdll.dll"), u.span_str("RtlUnwind"))
+  k32_unw = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("RtlUnwind"))
+  test.assert(nt_unw != nil and k32_unw != nil, "RtlUnwind resolved in both DLLs")
+  if nt_unw != nil and k32_unw != nil
+    test.assert_eq_u64(nt_unw.to_u64, k32_unw.to_u64, "ntdll and k32 RtlUnwind match")
+  end
+
+  if Target.os == "linux" and Target.arch == "x86_64" and nt_unw != nil
+    test.assert_eq_u64(nt_unw.to_u64, bitcast[Usize](&seh.thunk_rtl_unwind_entry).to_u64, "RtlUnwind matches entry")
+    cap_addr = dll_dispatch.resolve_dll_export(u.span_str("ntdll.dll"), u.span_str("RtlCaptureContext"))
+    test.assert(cap_addr != nil, "RtlCaptureContext resolved")
+    if cap_addr != nil
+      cap_v: Usize = cap_addr
+      capture = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[seh.Context64]) -> Void]((&cap_v).volatile_load())
+      unw_v: Usize = nt_unw
+      rtl_unwind = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Usize, Ptr[seh.ExceptionRecord]?, Usize) -> Void]((&unw_v).volatile_load())
+      ctx = seh.context64_default()
+      jumped: U32 = 0
+      capture(&ctx)
+      if (&jumped).atomic_cas(0, 1, u.ord_acq_rel, u.ord_acquire)
+        jb = seh.jump_buffer64_default()
+        jb.frame = ctx.rsp
+        jb.rbx = ctx.rbx
+        jb.rsp = ctx.rsp
+        jb.rbp = ctx.rbp
+        jb.rsi = ctx.rsi
+        jb.rdi = ctx.rdi
+        jb.r12 = ctx.r12
+        jb.r13 = ctx.r13
+        jb.r14 = ctx.r14
+        jb.r15 = ctx.r15
+        jb.rip = ctx.rip
+        jb.mx_csr = ctx.mx_csr
+        u.copy_bytes(&jb.xmm6_15[0], &ctx.flt_save[0x100], 160)
+        rec = seh.ExceptionRecord {}
+        rec.exception_code = seh.status_longjump
+        rec.number_parameters = 1
+        rec.exception_information[0] = bitcast[Usize](&jb)
+        rtl_unwind(jb.frame.to_usize, jb.rip.to_usize, &rec, 7)
+        test.assert(false, "unreachable after LONGJUMP")
+      end
+      test.assert_eq_u64((&jumped).atomic_load(u.ord_acquire).to_u64, 1, "LONGJUMP landed")
+    end
+  end
+
+  lock_addr = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("LockFile"))
+  unlock_addr = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("UnlockFile"))
+  wpm_addr = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("WriteProcessMemory"))
+  rpm_addr = dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("ReadProcessMemory"))
+  test.assert(lock_addr != nil and unlock_addr != nil and wpm_addr != nil and rpm_addr != nil, "Lock/Unlock/WPM/RPM resolved")
+  if lock_addr != nil and unlock_addr != nil and wpm_addr != nil and rpm_addr != nil
+    lock_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, U32, U32, U32, U32) -> I32](lock_addr)
+    unlock_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, U32, U32, U32, U32) -> I32](unlock_addr)
+    wpm_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[Void]?, Ptr[U8]?, Usize, Ptr[Usize]?) -> I32](wpm_addr)
+    rpm_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Ptr[Void]?, Ptr[U8]?, Usize, Ptr[Usize]?) -> I32](rpm_addr)
+    test.assert_eq_i64(lock_fn(0x100, 0, 0, 64, 0).to_i64, 1, "LockFile ok")
+    test.assert_eq_i64(unlock_fn(0x100, 0, 0, 64, 0).to_i64, 1, "UnlockFile ok")
+
+    src: StaticArray[U8, 6] = [0x50.to_u8, 0x49, 0x53, 0x43, 0x4F, 0x21]
+    mid = StaticArray[U8, 6].zero()
+    dst = StaticArray[U8, 6].zero()
+    written: Usize = 0
+    read_n: Usize = 0
+    test.assert_eq_i64(wpm_fn(os_thunks.invalid_handle_value, bitcast[Ptr[Void]?](&mid[0]), &src[0], 6, &written).to_i64, 1, "WriteProcessMemory ok")
+    test.assert_eq_u64(written.to_u64, 6, "WPM 6 bytes")
+    test.assert_eq_i64(rpm_fn(os_thunks.invalid_handle_value, bitcast[Ptr[Void]?](&mid[0]), &dst[0], 6, &read_n).to_i64, 1, "ReadProcessMemory ok")
+    test.assert_eq_u64(read_n.to_u64, 6, "RPM 6 bytes")
+    test.assert(u.eql_bytes(&src[0], 6, &dst[0], 6), "WPM/RPM data intact")
+  end
+end
+
+struct MultiSuspArg
+  ready: U32
+  stop: U32
+  canary: U64
+  slot_addr: Usize
+end
+
+@[nogc]
+priv def multi_susp_deep(arg: Ptr[MultiSuspArg]) -> Void
+  pad = StaticArray[U8, 16384].zero()
+  pad[0] = 0x5A
+  _ = (&pad[0]).volatile_load()
+  local_canary = arg.canary
+  (&local_canary).volatile_store(arg.canary)
+  (&arg.slot_addr).atomic_store(bitcast[Usize](&local_canary), u.ord_release)
+  (&arg.ready).atomic_store(1, u.ord_release)
+  while (&arg.stop).atomic_load(u.ord_acquire) == 0
+    os_thunks.thunk_sleep(1)
+  end
+  _ = (&local_canary).volatile_load()
+end
+
+@[callconv("win64")] @[nogc]
+priv def multi_susp_proc(param: U64) -> Usize
+  arg = bitcast[Ptr[MultiSuspArg]](param.to_usize)
+  multi_susp_deep(arg)
+  os_thunks.exit_current_thread(0)
+  0
+end
+
+def test_contract_create_suspended_multi_thread_roots() -> Void
+  if Target.os != "linux" or Target.arch != "x86_64"
+    return
+  end
+  os_thunks.init_os_hooks()
+  create_suspended: U32 = 0x4
+  args = StaticArray[MultiSuspArg, 2].zero()
+  args[0].canary = 0xCAFEBABE11110001
+  args[1].canary = 0xCAFEBABE22220002
+  handles = StaticArray[Usize, 2].zero()
+
+  i: Usize = 0
+  while i < 2
+    tid: U32 = 0
+    h = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&multi_susp_proc), bitcast[U64](&args[i]), create_suspended, &tid)
+    test.assert(h != 0 and tid != 0, "CreateThread suspended")
+    handles[i] = h
+    i += 1
+  end
+
+  os_thunks.thunk_sleep(5)
+  test.assert_eq_u64((&args[0].ready).atomic_load(u.ord_acquire).to_u64, 0, "suspended 0 did not start")
+  test.assert_eq_u64((&args[1].ready).atomic_load(u.ord_acquire).to_u64, 0, "suspended 1 did not start")
+
+  i = 0
+  while i < 2
+    test.assert_eq_u64(win32_base.thunk_resume_thread(handles[i]).to_u64, 1, "ResumeThread from create suspended")
+    i += 1
+  end
+
+  i = 0
+  while i < 2
+    tries: Usize = 0
+    while (&args[i].ready).atomic_load(u.ord_acquire) == 0 and tries < 200
+      os_thunks.thunk_sleep(1)
+      tries += 1
+    end
+    test.assert_eq_u64((&args[i].ready).atomic_load(u.ord_acquire).to_u64, 1, "worker deep spin ready")
+    i += 1
+  end
+
+  i = 0
+  while i < 2
+    test.assert_eq_u64(win32_base.thunk_suspend_thread(handles[i]).to_u64, 0, "SuspendThread prev 0")
+    ctx = seh.context64_default()
+    test.assert_eq_i64(win32_base.thunk_get_thread_context(handles[i], &ctx).to_i64, 1, "GetThreadContext ok")
+    top_opt = os_thunks.get_thread_stack_top(handles[i])
+    test.assert(top_opt != nil, "stack_top non-nil")
+    slot = (&args[i].slot_addr).atomic_load(u.ord_acquire)
+    if top_opt != nil
+      test.assert(ctx.rsp != 0 and ctx.rsp.to_usize <= slot and slot < top_opt, "Rsp brackets deep stack canary")
+    end
+    test.assert_eq_u64(bitcast[Ptr[U64]](slot).*, args[i].canary, "stack canary intact")
+    test.assert_eq_u64(win32_base.thunk_resume_thread(handles[i]).to_u64, 1, "ResumeThread back")
+    i += 1
+  end
+
+  (&args[0].stop).atomic_store(1, u.ord_release)
+  (&args[1].stop).atomic_store(1, u.ord_release)
+  i = 0
+  while i < 2
+    test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(handles[i], 2000).to_u64, os_thunks.wait_object_0.to_u64, "join")
+    test.assert_eq_i64(os_thunks.thunk_close_handle(handles[i]).to_i64, 1, "close")
+    i += 1
+  end
+end
+
+struct MutexContendCtx
+  h_mutex: Usize
+  non_owner_rel_ok: I32
+  non_owner_err: U32
+  wait_timeout_res: U32
+  acquired: U32
+end
+
+@[callconv("win64")] @[nogc]
+priv def contract_mutex_contend_proc(param: U64) -> Usize
+  ctx = bitcast[Ptr[MutexContendCtx]](param.to_usize)
+  rel = os_thunks.thunk_release_mutex(ctx.h_mutex)
+  (&ctx.non_owner_rel_ok).atomic_store(rel, u.ord_release)
+  (&ctx.non_owner_err).atomic_store(os_thunks.thunk_get_last_error(), u.ord_release)
+  w0 = os_thunks.thunk_wait_for_single_object(ctx.h_mutex, 20)
+  (&ctx.wait_timeout_res).atomic_store(w0, u.ord_release)
+  w1 = os_thunks.thunk_wait_for_single_object(ctx.h_mutex, 2000)
+  if w1 == os_thunks.wait_object_0
+    (&ctx.acquired).atomic_store(1, u.ord_release)
+    _ = os_thunks.thunk_release_mutex(ctx.h_mutex)
+  end
+  os_thunks.exit_current_thread(0)
+  0
+end
+
+struct SelfSuspendCtx
+  about_to_suspend: U32
+  resumed: U32
+end
+
+@[callconv("win64")] @[nogc]
+priv def contract_self_suspend_proc(param: U64) -> Usize
+  ctx = bitcast[Ptr[SelfSuspendCtx]](param.to_usize)
+  (&ctx.about_to_suspend).atomic_store(1, u.ord_release)
+  pseudo_cur = (0.to_usize - 1.to_usize) - 1.to_usize
+  _ = win32_base.thunk_suspend_thread(pseudo_cur)
+  (&ctx.resumed).atomic_store(1, u.ord_release)
+  os_thunks.exit_current_thread(0)
+  0
+end
+
+g_int2d_veh_code: U32 = 0
+g_int2d_veh_hits: U32 = 0
+
+@[callconv("win64")] @[nogc]
+priv def contract_int2d_veh_handler(ep: Ptr[seh.ExceptionPointers]) -> I32
+  if ep.exception_record.exception_code == 0x80000003
+    (&g_int2d_veh_code).atomic_store(0x80000003, u.ord_release)
+    _ = (&g_int2d_veh_hits).atomic_add(1, u.ord_acq_rel)
+    return -1 # EXCEPTION_CONTINUE_EXECUTION
+  end
+  0
+end
+
+def test_contract_mutex_self_suspend_and_int2d() -> Void
+  os_thunks.init_os_hooks()
+  name_s = "Local\\VodkaContractRecursiveMutex"
+  name_w = StaticArray[U16, 40].zero()
+  ni: Usize = 0
+  while ni < name_s.len
+    name_w[ni] = name_s.cstr[ni].to_u16
+    ni += 1
+  end
+  h1 = os_thunks.thunk_create_mutex_w(nil, 1, &name_w[0])
+  test.assert(h1 != 0, "CreateMutexW ok")
+  defer os_thunks.thunk_close_handle(h1)
+
+  h2 = os_thunks.thunk_open_mutex_w(0x001F0001, 0, &name_w[0])
+  test.assert(h2 != 0, "OpenMutexW ok")
+  defer os_thunks.thunk_close_handle(h2)
+
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(h2, 0).to_u64, os_thunks.wait_object_0.to_u64, "recursive owner succeeds")
+
+  mctx = MutexContendCtx { h_mutex: h2, non_owner_rel_ok: -1, non_owner_err: 0, wait_timeout_res: 0, acquired: 0 }
+  tid: U32 = 0
+  th = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&contract_mutex_contend_proc), bitcast[U64](&mctx), 0, &tid)
+  test.assert(th != 0, "mutex thread created")
+  defer os_thunks.thunk_close_handle(th)
+
+  tries: Usize = 0
+  while (&mctx.wait_timeout_res).atomic_load(u.ord_acquire) == 0 and tries < 200
+    os_thunks.thunk_sleep(2)
+    tries += 1
+  end
+  test.assert_eq_i64((&mctx.non_owner_rel_ok).atomic_load(u.ord_acquire).to_i64, 0, "non-owner ReleaseMutex denied")
+  test.assert_eq_u64((&mctx.non_owner_err).atomic_load(u.ord_acquire).to_u64, 288, "ERROR_NOT_OWNER 288")
+  test.assert_eq_u64((&mctx.wait_timeout_res).atomic_load(u.ord_acquire).to_u64, os_thunks.wait_timeout.to_u64, "WAIT_TIMEOUT while held")
+
+  test.assert_eq_i64(os_thunks.thunk_release_mutex(h1).to_i64, 1, "first release depth 2->1")
+  os_thunks.thunk_sleep(15)
+  test.assert_eq_u64((&mctx.acquired).atomic_load(u.ord_acquire).to_u64, 0, "still blocked at depth 1")
+
+  test.assert_eq_i64(os_thunks.thunk_release_mutex(h1).to_i64, 1, "second release depth 1->0")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(th, 2000).to_u64, os_thunks.wait_object_0.to_u64, "contender exited")
+  test.assert_eq_u64((&mctx.acquired).atomic_load(u.ord_acquire).to_u64, 1, "contender acquired")
+
+  if Target.os == "linux" and Target.arch == "x86_64"
+    sctx = SelfSuspendCtx { about_to_suspend: 0, resumed: 0 }
+    sth_tid: U32 = 0
+    sth = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&contract_self_suspend_proc), bitcast[U64](&sctx), 0, &sth_tid)
+    test.assert(sth != 0, "self-suspend thread created")
+    defer os_thunks.thunk_close_handle(sth)
+
+    tries = 0
+    while (&sctx.about_to_suspend).atomic_load(u.ord_acquire) == 0 and tries < 200
+      os_thunks.thunk_sleep(1)
+      tries += 1
+    end
+    os_thunks.thunk_sleep(20)
+    test.assert_eq_u64((&sctx.resumed).atomic_load(u.ord_acquire).to_u64, 0, "self-suspend paused")
+    test.assert_eq_u64(win32_base.thunk_resume_thread(sth).to_u64, 1, "external ResumeThread")
+    test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(sth, 2000).to_u64, os_thunks.wait_object_0.to_u64, "self-suspend exited")
+    test.assert_eq_u64((&sctx.resumed).atomic_load(u.ord_acquire).to_u64, 1, "resumed confirmed")
+
+    seh.install_signal_handlers()
+    (&g_int2d_veh_code).atomic_store(0, u.ord_release)
+    (&g_int2d_veh_hits).atomic_store(0, u.ord_release)
+    cookie = seh.thunk_add_vectored_exception_handler(1, bitcast[Ptr[Void]?](&contract_int2d_veh_handler))
+    test.assert(cookie != 0, "VEH int2d cookie")
+    defer seh.thunk_remove_vectored_exception_handler(cookie)
+    _ = asm[U64]("int $$0x2d", "={rax},~{memory}")
+    test.assert_eq_u64((&g_int2d_veh_code).atomic_load(u.ord_acquire).to_u64, 0x80000003, "int 0x2d delivered EXCEPTION_BREAKPOINT")
+    test.assert_eq_u64((&g_int2d_veh_hits).atomic_load(u.ord_acquire).to_u64, 1, "int 0x2d 1 hit")
+  end
+end
+
+def test_contract_process_heap_and_z_drive_case_insensitive_paths() -> Void
+  h_heap = os_thunks.thunk_get_process_heap()
+  test.assert(h_heap >= 0x10000, "GetProcessHeap valid")
+  test.assert_eq_u64(h_heap.to_u64, teb.default_process_heap_handle().to_u64, "matches default heap")
+  hp = bitcast[Ptr[teb.NtHeap64]](h_heap)
+  test.assert_eq_u64(hp.flags.to_u64, teb.heap_growable.to_u64, "HEAP_GROWABLE")
+  test.assert_eq_u64(hp.force_flags.to_u64, 0, "force_flags 0")
+  test.assert_eq_u64(hp.signature.to_u64, teb.heap_signature.to_u64, "heap signature")
+
+  entry = msvcp.ProcessHeapEntry.zero()
+  test.assert_eq_i64(msvcp.thunk_heap_walk(h_heap, bitcast[Ptr[Void]?](&entry)).to_i64, 1, "HeapWalk first block")
+  test.assert(entry.lp_data != nil and entry.cb_data > 0, "HeapWalk data non-empty")
+  test.assert((entry.w_flags & 0x0004.to_u16) != 0, "PROCESS_HEAP_ENTRY_BUSY")
+  test.assert_eq_i64(msvcp.thunk_heap_walk(h_heap, bitcast[Ptr[Void]?](&entry)).to_i64, 0, "HeapWalk end")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 259, "ERROR_NO_MORE_ITEMS")
+
+  if Target.os == "linux"
+    dir_p = "/tmp/vodka_ci_path_contract".cstr
+    file_p = "/tmp/vodka_ci_path_contract/Data0.bdt".cstr
+    _ = u.unlink(file_p)
+    _ = u.rmdir(dir_p)
+    test.assert_eq_i64(u.mkdir(dir_p, 493).to_i64, 0, "mkdir contract dir")
+    fd = u.open(file_p, 0x241, 420)
+    test.assert(fd >= 0, "create mixed-case asset file")
+    _ = u.close(fd)
+    res_len: Usize = 0
+    res_opt = path_mod.win32_to_posix_alloc(u.span_str("Z:\\tmp\\vodka_ci_path_contract\\data0.bdt"), nil, &res_len)
+    test.assert(res_opt != nil, "CI path resolved")
+    if res_opt != nil
+      test.assert(u.span_eql_str(u.ByteSpan { ptr: res_opt, len: res_len }, "/tmp/vodka_ci_path_contract/Data0.bdt"), "exact mixed-case resolved")
+      u.free(bitcast[Ptr[Void]?](res_opt))
+    end
+    _ = u.unlink(file_p)
+    _ = u.rmdir(dir_p)
+  end
+end
+
+g_dinput_enum_count: U32 = 0
+
+@[callconv("win64")] @[nogc]
+priv def contract_dinput_enum_cb(_obj: Ptr[di8.DiDeviceObjectInstanceW], ref_opt: Ptr[Void]?) -> I32
+  g_dinput_enum_count += 1
+  if ref_opt != nil
+    bitcast[Ptr[U32]](ref_opt).* += 1
+  end
+  1
+end
+
+def test_contract_dinput8_kbd_mouse_and_waitable_timer() -> Void
+  gui.set_test_mode(true)
+  di8.set_test_mode(true)
+  defer di8.set_test_mode(false)
+  defer gui.set_test_mode(false)
+
+  di_opt: Ptr[Void]? = nil
+  iid = di8.iid_idirect_input8w
+  test.assert_eq_i64(di8.thunk_direct_input8_create(0, 0x0800, &iid, &di_opt, nil).to_i64, di8.di_ok.to_i64, "DI8Create")
+  di_raw = bitcast[Ptr[Void]](di_opt)
+  di_vtbl = bitcast[Ptr[Ptr[di8.IDirectInput8Vtbl]]](di_raw).*
+  create_dev = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?], Ptr[Void]?) -> I32](di_vtbl.create_device)
+  rel_di = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](di_vtbl.release)
+  defer rel_di(di_raw)
+
+  # Keyboard
+  kb_opt: Ptr[Void]? = nil
+  g_kb = di8.guid_sys_keyboard
+  test.assert_eq_i64(create_dev(di_raw, bitcast[Ptr[Void]?](&g_kb), &kb_opt, nil).to_i64, di8.di_ok.to_i64, "CreateDevice kbd")
+  kb_raw = bitcast[Ptr[Void]](kb_opt)
+  kb_vtbl = bitcast[Ptr[Ptr[di8.IDirectInputDevice8Vtbl]]](kb_raw).*
+  kb_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](kb_vtbl.release)
+  kb_acq = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](kb_vtbl.acquire)
+  kb_state = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32](kb_vtbl.get_device_state)
+  kb_data = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Void]?, Ptr[U32], U32) -> I32](kb_vtbl.get_device_data)
+  defer kb_rel(kb_raw)
+
+  test.assert_eq_i64(kb_acq(kb_raw).to_i64, di8.di_ok.to_i64, "kbd Acquire")
+  gui.set_key_state_for_test(0x0D, true)
+  defer gui.set_key_state_for_test(0x0D, false)
+  keys = StaticArray[U8, 256].zero()
+  test.assert_eq_i64(kb_state(kb_raw, 256, bitcast[Ptr[Void]?](&keys[0])).to_i64, di8.di_ok.to_i64, "kbd GetDeviceState")
+  test.assert_eq_u64(keys[0x1C].to_u64, 0x80, "DIK_RETURN pressed")
+
+  evs = StaticArray[di8.DiDeviceObjectData, 8].zero()
+  cnt: U32 = 8
+  test.assert_eq_i64(kb_data(kb_raw, sizeof[di8.DiDeviceObjectData]().to_u32, bitcast[Ptr[Void]?](&evs[0]), &cnt, 0).to_i64, di8.di_ok.to_i64, "kbd GetDeviceData")
+  saw_ret = false
+  ei: U32 = 0
+  while ei < cnt
+    if evs[ei.to_usize].dw_ofs == 0x1C and evs[ei.to_usize].dw_data == 0x80
+      saw_ret = true
+    end
+    ei += 1
+  end
+  test.assert(saw_ret, "buffered DIK_RETURN observed")
+
+  # Multi-device Mouse Poll + GetDeviceState + GetDeviceData + EnumObjects
+  m1_opt: Ptr[Void]? = nil
+  m2_opt: Ptr[Void]? = nil
+  g_mouse = di8.guid_sys_mouse
+  test.assert_eq_i64(create_dev(di_raw, bitcast[Ptr[Void]?](&g_mouse), &m1_opt, nil).to_i64, di8.di_ok.to_i64, "CreateDevice m1")
+  test.assert_eq_i64(create_dev(di_raw, bitcast[Ptr[Void]?](&g_mouse), &m2_opt, nil).to_i64, di8.di_ok.to_i64, "CreateDevice m2")
+  m1 = bitcast[Ptr[Void]](m1_opt)
+  m2 = bitcast[Ptr[Void]](m2_opt)
+  v1 = bitcast[Ptr[Ptr[di8.IDirectInputDevice8Vtbl]]](m1).*
+  v2 = bitcast[Ptr[Ptr[di8.IDirectInputDevice8Vtbl]]](m2).*
+  v1_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](v1.release)
+  v2_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](v2.release)
+  defer v1_rel(m1)
+  defer v2_rel(m2)
+
+  buf_prop = di8.DiPropDword {
+    diph: di8.DiPropHeader { dw_size: sizeof[di8.DiPropDword]().to_u32, dw_header_size: sizeof[di8.DiPropHeader]().to_u32, dw_obj: 0, dw_how: 0 },
+    dw_data: 32
+  }
+  v2_sp = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Usize, Ptr[di8.DiPropHeader]) -> I32](v2.set_property)
+  v1_acq = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](v1.acquire)
+  v2_acq = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](v2.acquire)
+  v1_poll = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](v1.poll)
+  v2_poll = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](v2.poll)
+  v1_gs = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32](v1.get_device_state)
+  v2_gs = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32](v2.get_device_state)
+  v2_gd = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Void]?, Ptr[U32], U32) -> I32](v2.get_device_data)
+  v1_eo = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Void]?, U32) -> I32](v1.enum_objects)
+  v1_oi = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, U32, U32) -> I32](v1.get_object_info)
+
+  _ = v2_sp(m2, 1, &buf_prop.diph)
+  _ = v1_acq(m1)
+  _ = v2_acq(m2)
+  gui.set_key_state_for_test(0x02, true)
+  gui.inject_mouse_delta_for_test(25, -15, -120)
+
+  test.assert_eq_i64(v1_poll(m1).to_i64, di8.di_ok.to_i64, "m1 Poll")
+  test.assert_eq_i64(v2_poll(m2).to_i64, di8.di_ok.to_i64, "m2 Poll")
+
+  s1 = di8.DiMouseState2.zero()
+  s2 = di8.DiMouseState2.zero()
+  test.assert_eq_i64(v1_gs(m1, sizeof[di8.DiMouseState2]().to_u32, bitcast[Ptr[Void]?](&s1)).to_i64, di8.di_ok.to_i64, "m1 state")
+  test.assert_eq_i64(v2_gs(m2, sizeof[di8.DiMouseState2]().to_u32, bitcast[Ptr[Void]?](&s2)).to_i64, di8.di_ok.to_i64, "m2 state")
+  gui.set_key_state_for_test(0x02, false)
+  test.assert_eq_i64(s1.l_x.to_i64, 25, "m1 X 25")
+  test.assert_eq_i64(s2.l_x.to_i64, 25, "m2 X 25")
+  test.assert_eq_i64(s2.l_y.to_i64, -15, "m2 Y -15")
+  test.assert_eq_i64(s2.l_z.to_i64, -120, "m2 Z -120")
+  test.assert_eq_u64(s1.rgb_buttons[1].to_u64, 0x80, "m1 RBUTTON")
+
+  cnt2: U32 = 8
+  test.assert_eq_i64(v2_gd(m2, sizeof[di8.DiDeviceObjectData]().to_u32, bitcast[Ptr[Void]?](&evs[0]), &cnt2, 0).to_i64, di8.di_ok.to_i64, "m2 buffered")
+  test.assert(cnt2 >= 4, "m2 >= 4 events")
+
+  g_dinput_enum_count = 0
+  rcnt: U32 = 0
+  test.assert_eq_i64(v1_eo(m1, bitcast[Ptr[Void]?](&contract_dinput_enum_cb), bitcast[Ptr[Void]?](&rcnt), 0).to_i64, di8.di_ok.to_i64, "EnumObjects")
+  test.assert(rcnt >= 8 and rcnt == g_dinput_enum_count, "EnumObjects >= 8 objects")
+
+  oi = di8.DiDeviceObjectInstanceW.zero()
+  oi.dw_size = sizeof[di8.DiDeviceObjectInstanceW]().to_u32
+  test.assert_eq_i64(v1_oi(m1, bitcast[Ptr[Void]?](&oi), 0, 1).to_i64, di8.di_ok.to_i64, "GetObjectInfo DIMOFS_X")
+  test.assert_eq_u64(oi.tsz_name[0].to_u64, 88, "tszName[0] == 'X'")
+
+  # WaitableTimer periodic + CancelWaitableTimer + CreateWaitableTimerW
+  os_thunks.init_os_hooks()
+  ht = win32_base.thunk_create_waitable_timer_a(nil, 0, nil)
+  test.assert(ht != 0, "CreateWaitableTimerA ok")
+  defer os_thunks.thunk_close_handle(ht)
+  due: I64 = -100000
+  test.assert_eq_i64(win32_base.thunk_set_waitable_timer(ht, &due, 15, nil, nil, 0).to_i64, 1, "SetWaitableTimer ok")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(ht, 500).to_u64, os_thunks.wait_object_0.to_u64, "WaitableTimer fire 1")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(ht, 500).to_u64, os_thunks.wait_object_0.to_u64, "WaitableTimer fire 2")
+  test.assert_eq_i64(msvcp.thunk_cancel_waitable_timer(ht).to_i64, 1, "CancelWaitableTimer")
+  _ = os_thunks.thunk_reset_event(ht)
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(ht, 40).to_u64, os_thunks.wait_timeout.to_u64, "canceled stops periodic")
+
+  hw = msvcp.thunk_create_waitable_timer_w(nil, 1, nil)
+  test.assert(hw != 0, "CreateWaitableTimerW ok")
+  defer os_thunks.thunk_close_handle(hw)
+  due_w: I64 = -100000
+  test.assert_eq_i64(win32_base.thunk_set_waitable_timer(hw, &due_w, 0, nil, nil, 0).to_i64, 1, "SetWaitableTimer W")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(hw, 500).to_u64, os_thunks.wait_object_0.to_u64, "WaitableTimerW fired")
+end
+
+g_wo_saw_open: Bool = false
+g_wo_saw_done: Bool = false
+g_wo_saw_close: Bool = false
+g_wo_last_inst: Usize = 0
+g_wo_last_hdr: Usize = 0
+
+@[callconv("win64")] @[nogc]
+priv def contract_wave_out_proc(_hwo: Usize, u_msg: U32, dw_inst: Usize, dw_p1: Usize, _dw_p2: Usize) -> Void
+  g_wo_last_inst = dw_inst
+  if u_msg == 0x3BB
+    g_wo_saw_open = true
+  elsif u_msg == 0x3BD
+    g_wo_saw_done = true
+    g_wo_last_hdr = dw_p1
+  elsif u_msg == 0x3BC
+    g_wo_saw_close = true
+  end
+end
+
+def test_contract_wasapi_endpoint_dsound_capture_and_winmm() -> Void
+  os_thunks.init_os_hooks()
+  iid_ep = audio.ComGuid { d1: 0x1BE09788, d2: 0x6894, d3: 0x4089, d4: [0x85.to_u8, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5] }
+  iid_bogus = audio.ComGuid { d1: 0xDEADBEEF, d2: 0x1234, d3: 0x5678, d4: [1.to_u8, 2, 3, 4, 5, 6, 7, 8] }
+  iid_ac = audio.ComGuid { d1: 0x1CB9AD4C, d2: 0xDBFA, d3: 0x4C32, d4: [0xB1.to_u8, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] }
+  iid_rc = audio.ComGuid { d1: 0xF294ACFC, d2: 0x3146, d3: 0x4483, d4: [0xA7.to_u8, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2] }
+  iid_cap = audio.ComGuid { d1: 0xC8ADBD64, d2: 0xE71E, d3: 0x48A0, d4: [0xA4.to_u8, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17] }
+  iid_clk = audio.ComGuid { d1: 0xCD63314F, d2: 0x3FBA, d3: 0x4A1B, d4: [0x81.to_u8, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7] }
+
+  en = audio.audio_get_mm_device_enumerator()
+  en_v = bitcast[Ptr[audio.IMMDeviceEnumeratorVtbl]](bitcast[Ptr[audio.MMDeviceEnumeratorObj]](en).lp_vtbl)
+
+  # 1. IMMEndpoint dataflow eRender + E_NOINTERFACE check
+  dev_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(en_v.get_default_audio_endpoint(en, 0, 0, &dev_opt).to_i64, 0, "default render")
+  dev = bitcast[Ptr[U8]](dev_opt)
+  dev_v = bitcast[Ptr[audio.IMMDeviceVtbl]](bitcast[Ptr[audio.MMDeviceObj]](dev).lp_vtbl)
+
+  ep_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(dev_v.query_interface(dev, bitcast[Ptr[U8]?](&iid_ep), &ep_opt).to_i64, 0, "QI IMMEndpoint")
+  test.assert(ep_opt != nil and bitcast[Usize](ep_opt) != bitcast[Usize](dev), "distinct ep ptr")
+  ep = bitcast[Ptr[U8]](ep_opt)
+  ep_v = bitcast[Ptr[audio.IMMEndpointVtbl]](bitcast[Ptr[audio.MMEndpointObj]](ep).lp_vtbl)
+  flow: U32 = 99
+  test.assert_eq_i64(ep_v.get_data_flow(ep, &flow).to_i64, 0, "GetDataFlow")
+  test.assert_eq_u64(flow.to_u64, 0, "eRender == 0")
+
+  bogus_opt: Ptr[U8]? = dev_opt
+  test.assert_eq_i64(dev_v.query_interface(dev, bitcast[Ptr[U8]?](&iid_bogus), &bogus_opt).to_i64, bitcast[I32](0x80004002.to_u32).to_i64, "E_NOINTERFACE")
+  test.assert(bogus_opt == nil, "bogus cleared to nil")
+
+  # 2. DirectSound 8 streaming wraparound Lock/Unlock/Play/Stop
+  ds_opt: Ptr[Void]? = nil
+  test.assert_eq_i64(ue5.thunk_direct_sound_create8(nil, &ds_opt, nil).to_i64, 0, "DirectSoundCreate8")
+  ds = bitcast[Ptr[Void]](ds_opt)
+  ds_obj = bitcast[Ptr[ue5.DsDeviceObj]](ds)
+  ds_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](ds_obj.vtbl.release)
+  ds_csb = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?], Ptr[Void]?) -> I32](ds_obj.vtbl.create_sound_buffer)
+  defer ds_rel(ds)
+
+  wfx_ds = audio.WaveFormatEx { w_format_tag: 1, n_channels: 2, n_samples_per_sec: 48000, n_avg_bytes_per_sec: 192000, n_block_align: 4, w_bits_per_sample: 16, cb_size: 0 }
+  ds_desc = StaticArray[U8, 36].zero()
+  u.write_u32_le(&ds_desc[0], 0, 36)
+  u.write_u32_le(&ds_desc[0], 8, 1024)
+  u.write_u64_le(&ds_desc[0], 16, bitcast[U64](&wfx_ds))
+
+  dsb_opt: Ptr[Void]? = nil
+  test.assert_eq_i64(ds_csb(ds, bitcast[Ptr[Void]?](&ds_desc[0]), &dsb_opt, nil).to_i64, 0, "CreateSoundBuffer")
+  dsb = bitcast[Ptr[Void]](dsb_opt)
+  dsb_obj = bitcast[Ptr[ue5.DsBufferObj]](dsb)
+  v_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](dsb_obj.vtbl.release)
+  v_lock = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?], Ptr[U32], Ptr[Ptr[Void]?], Ptr[U32], U32) -> I32](dsb_obj.vtbl.lock)
+  v_unlock = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, U32, Ptr[Void]?, U32) -> I32](dsb_obj.vtbl.unlock)
+  v_set_vol = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], I32) -> I32](dsb_obj.vtbl.set_volume)
+  v_get_vol = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[I32]) -> I32](dsb_obj.vtbl.get_volume)
+  v_play = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, U32, U32) -> I32](dsb_obj.vtbl.play)
+  v_get_st = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[U32]) -> I32](dsb_obj.vtbl.get_status)
+  v_stop = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](dsb_obj.vtbl.stop)
+  defer v_rel(dsb)
+
+  p1: Ptr[Void]? = nil
+  n1: U32 = 0
+  p2: Ptr[Void]? = nil
+  n2: U32 = 0
+  test.assert_eq_i64(v_lock(dsb, 768, 512, &p1, &n1, &p2, &n2, 0).to_i64, 0, "DS wraparound Lock")
+  test.assert_eq_u64(n1.to_u64, 256, "n1 256")
+  test.assert_eq_u64(n2.to_u64, 256, "n2 256")
+  test.assert_eq_i64(v_unlock(dsb, p1, n1, p2, n2).to_i64, 0, "Unlock")
+  test.assert_eq_i64(v_set_vol(dsb, -600).to_i64, 0, "SetVolume")
+  dvol: I32 = 0
+  test.assert_eq_i64(v_get_vol(dsb, &dvol).to_i64, 0, "GetVolume")
+  test.assert_eq_i64(dvol.to_i64, -600, "vol -600")
+  test.assert_eq_i64(v_play(dsb, 0, 0, 1).to_i64, 0, "Play looping")
+  dst: U32 = 0
+  test.assert_eq_i64(v_get_st(dsb, &dst).to_i64, 0, "GetStatus")
+  test.assert_eq_u64(dst.to_u64, 5, "PLAYING | LOOPING")
+  test.assert_eq_i64(v_stop(dsb).to_i64, 0, "Stop")
+  test.assert_eq_i64(v_get_st(dsb, &dst).to_i64, 0, "GetStatus stopped")
+  test.assert_eq_u64(dst.to_u64, 0, "stopped 0")
+
+  # 3. Concurrent secondary WASAPI IAudioClient + IAudioClock Reset
+  ac1_opt: Ptr[U8]? = nil
+  ac2_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(dev_v.activate(dev, bitcast[Ptr[U8]?](&iid_ac), 0x17, nil, &ac1_opt).to_i64, 0, "ac1")
+  test.assert_eq_i64(dev_v.activate(dev, bitcast[Ptr[U8]?](&iid_ac), 0x17, nil, &ac2_opt).to_i64, 0, "ac2")
+  ac1 = bitcast[Ptr[U8]](ac1_opt)
+  ac2 = bitcast[Ptr[U8]](ac2_opt)
+  ac1_v = bitcast[Ptr[audio.IAudioClientVtbl]](bitcast[Ptr[audio.AudioClientObj]](ac1).lp_vtbl)
+  ac2_v = bitcast[Ptr[audio.IAudioClientVtbl]](bitcast[Ptr[audio.AudioClientObj]](ac2).lp_vtbl)
+  defer ac1_v.release(ac1)
+  defer ac2_v.release(ac2)
+
+  fmt48 = audio.WaveFormatEx { w_format_tag: 3, n_channels: 2, n_samples_per_sec: 48000, n_avg_bytes_per_sec: 384000, n_block_align: 8, w_bits_per_sample: 32, cb_size: 0 }
+  fmt16 = audio.WaveFormatEx { w_format_tag: 1, n_channels: 1, n_samples_per_sec: 16000, n_avg_bytes_per_sec: 32000, n_block_align: 2, w_bits_per_sample: 16, cb_size: 0 }
+  test.assert_eq_i64(ac1_v.initialize(ac1, 0, 0, 500000, 0, &fmt48, nil).to_i64, 0, "init primary")
+  pbuf_before: U32 = 0
+  test.assert_eq_i64(ac1_v.get_buffer_size(ac1, &pbuf_before).to_i64, 0, "GetBufferSize primary")
+  test.assert(pbuf_before >= 2400, "primary >= 2400 frames")
+
+  test.assert_eq_i64(ac2_v.initialize(ac2, 0, 0x00020000, 200000, 0, &fmt16, nil).to_i64, 0, "init secondary")
+  sec_buf: U32 = 0
+  test.assert_eq_i64(ac2_v.get_buffer_size(ac2, &sec_buf).to_i64, 0, "GetBufferSize secondary")
+  test.assert(sec_buf > 0, "secondary > 0")
+
+  pbuf_after: U32 = 0
+  test.assert_eq_i64(ac1_v.get_buffer_size(ac1, &pbuf_after).to_i64, 0, "GetBufferSize primary preserved")
+  test.assert_eq_u64(pbuf_before.to_u64, pbuf_after.to_u64, "primary buffer unchanged")
+
+  rc1_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(ac1_v.get_service(ac1, bitcast[Ptr[U8]?](&iid_rc), &rc1_opt).to_i64, 0, "ac1 IAudioRenderClient")
+  clk_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(ac1_v.get_service(ac1, bitcast[Ptr[U8]?](&iid_clk), &clk_opt).to_i64, 0, "ac1 IAudioClock")
+  clk = bitcast[Ptr[U8]](clk_opt)
+  clk_v = bitcast[Ptr[audio.IAudioClockVtbl]](bitcast[Ptr[audio.AudioClockObj]](clk).lp_vtbl)
+  rc1 = bitcast[Ptr[U8]](rc1_opt)
+  rc1_v = bitcast[Ptr[audio.IAudioRenderClientVtbl]](bitcast[Ptr[audio.AudioRenderClientObj]](rc1).lp_vtbl)
+  rp: Ptr[U8]? = nil
+  test.assert_eq_i64(rc1_v.get_buffer(rc1, 480, &rp).to_i64, 0, "clock GetBuffer 480")
+  test.assert_eq_i64(rc1_v.release_buffer(rc1, 480, 0).to_i64, 0, "clock ReleaseBuffer 480")
+  pos: U64 = 999
+  test.assert_eq_i64(clk_v.get_position(clk, &pos, nil).to_i64, 0, "GetPosition before Start")
+  test.assert_eq_u64(pos, 0, "pos == 0 before Start")
+  test.assert_eq_i64(ac1_v.reset(ac1).to_i64, 0, "ac1 Reset")
+  test.assert_eq_i64(clk_v.get_position(clk, &pos, nil).to_i64, 0, "GetPosition after Reset")
+  test.assert_eq_u64(pos, 0, "pos == 0 after Reset")
+
+  cap2_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(ac2_v.get_service(ac2, bitcast[Ptr[U8]?](&iid_cap), &cap2_opt).to_i64, 0, "ac2 IAudioCaptureClient")
+  cap2 = bitcast[Ptr[U8]](cap2_opt)
+  cap2_v = bitcast[Ptr[audio.IAudioCaptureClientVtbl]](bitcast[Ptr[audio.AudioCaptureClientObj]](cap2).lp_vtbl)
+  dp: Ptr[U8]? = nil
+  nf: U32 = 99
+  fl: U32 = 0
+  test.assert_eq_i64(cap2_v.get_buffer(cap2, &dp, &nf, &fl, nil, nil).to_i64, 0x08890001, "AUDCLNT_S_BUFFER_EMPTY")
+  test.assert_eq_u64(nf.to_u64, 0, "0 frames empty")
+  _ = cap2_v.release_buffer(cap2, 0)
+  _ = ac2_v.stop(ac2)
+  _ = ac1_v.stop(ac1)
+
+  # 4. eCapture enumeration + microphone capture lifecycle
+  col_cap_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(en_v.enum_audio_endpoints(en, 1, 1, &col_cap_opt).to_i64, 0, "EnumAudioEndpoints eCapture")
+  col_cap = bitcast[Ptr[U8]](col_cap_opt)
+  col_cap_v = bitcast[Ptr[audio.IMMDeviceCollectionVtbl]](bitcast[Ptr[audio.MMDeviceCollectionObj]](col_cap).lp_vtbl)
+  cap_cnt: U32 = 0
+  test.assert_eq_i64(col_cap_v.get_count(col_cap, &cap_cnt).to_i64, 0, "cap GetCount")
+  test.assert_eq_u64(cap_cnt.to_u64, 1, "1 capture endpoint")
+
+  col_all_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(en_v.enum_audio_endpoints(en, 2, 1, &col_all_opt).to_i64, 0, "EnumAudioEndpoints eAll")
+  col_all = bitcast[Ptr[U8]](col_all_opt)
+  col_all_v = bitcast[Ptr[audio.IMMDeviceCollectionVtbl]](bitcast[Ptr[audio.MMDeviceCollectionObj]](col_all).lp_vtbl)
+  all_cnt: U32 = 0
+  test.assert_eq_i64(col_all_v.get_count(col_all, &all_cnt).to_i64, 0, "all GetCount")
+  test.assert_eq_u64(all_cnt.to_u64, 2, "2 total endpoints")
+
+  mic_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(en_v.get_default_audio_endpoint(en, 1, 0, &mic_opt).to_i64, 0, "default eCapture")
+  mic = bitcast[Ptr[U8]](mic_opt)
+  mic_v = bitcast[Ptr[audio.IMMDeviceVtbl]](bitcast[Ptr[audio.MMDeviceObj]](mic).lp_vtbl)
+  mep_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(mic_v.query_interface(mic, bitcast[Ptr[U8]?](&iid_ep), &mep_opt).to_i64, 0, "mic IMMEndpoint")
+  mep = bitcast[Ptr[U8]](mep_opt)
+  mep_v = bitcast[Ptr[audio.IMMEndpointVtbl]](bitcast[Ptr[audio.MMEndpointObj]](mep).lp_vtbl)
+  mflow: U32 = 99
+  _ = mep_v.get_data_flow(mep, &mflow)
+  test.assert_eq_u64(mflow.to_u64, 1, "eCapture == 1")
+
+  mac_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(mic_v.activate(mic, bitcast[Ptr[U8]?](&iid_ac), 0x17, nil, &mac_opt).to_i64, 0, "mic activate")
+  mac = bitcast[Ptr[U8]](mac_opt)
+  mac_v = bitcast[Ptr[audio.IAudioClientVtbl]](bitcast[Ptr[audio.AudioClientObj]](mac).lp_vtbl)
+  defer mac_v.release(mac)
+  mfmt: Ptr[audio.WaveFormatEx]? = nil
+  test.assert_eq_i64(mac_v.get_mix_format(mac, &mfmt).to_i64, 0, "mic GetMixFormat")
+  test.assert_eq_i64(mac_v.initialize(mac, 0, 0x00040000, 1000000, 0, mfmt, nil).to_i64, 0, "mic Initialize")
+  if mfmt != nil
+    u.free(bitcast[Ptr[Void]?](mfmt))
+  end
+  cev = os_thunks.thunk_create_event_a(nil, 0, 0, nil)
+  defer os_thunks.thunk_close_handle(cev)
+  test.assert_eq_i64(mac_v.set_event_handle(mac, cev).to_i64, 0, "mic SetEventHandle")
+  mcap_opt: Ptr[U8]? = nil
+  test.assert_eq_i64(mac_v.get_service(mac, bitcast[Ptr[U8]?](&iid_cap), &mcap_opt).to_i64, 0, "mic GetService Capture")
+  mcap = bitcast[Ptr[U8]](mcap_opt)
+  mcap_v = bitcast[Ptr[audio.IAudioCaptureClientVtbl]](bitcast[Ptr[audio.AudioCaptureClientObj]](mcap).lp_vtbl)
+  defer mcap_v.release(mcap)
+  test.assert_eq_i64(mac_v.start(mac).to_i64, 0, "mic Start")
+  defer mac_v.stop(mac)
+
+  pkt_frames: U32 = 0
+  ctries: Usize = 0
+  while ctries < 50
+    _ = mcap_v.get_next_packet_size(mcap, &pkt_frames)
+    if pkt_frames > 0
+      break
+    end
+    _ = os_thunks.thunk_wait_for_single_object(cev, 20)
+    ctries += 1
+  end
+  test.assert(pkt_frames > 0, "capture packet delivered")
+  cbuf: Ptr[U8]? = nil
+  cgot: U32 = 0
+  cfl: U32 = 0
+  test.assert_eq_i64(mcap_v.get_buffer(mcap, &cbuf, &cgot, &cfl, nil, nil).to_i64, 0, "mic GetBuffer")
+  test.assert(cbuf != nil and cgot > 0, "mic frames > 0")
+  _ = mcap_v.release_buffer(mcap, cgot)
+
+  # 5. WinMM waveOut CALLBACK_FUNCTION + waveIn CALLBACK_EVENT
+  g_wo_saw_open = false
+  g_wo_saw_done = false
+  g_wo_saw_close = false
+  g_wo_last_inst = 0
+  g_wo_last_hdr = 0
+  hwo: Usize = 0
+  wfx_wo = audio.WaveFormatEx { w_format_tag: 1, n_channels: 2, n_samples_per_sec: 48000, n_avg_bytes_per_sec: 192000, n_block_align: 4, w_bits_per_sample: 16, cb_size: 0 }
+  test.assert_eq_u64(audio.thunk_wave_out_open(&hwo, 0, &wfx_wo, bitcast[Usize](&contract_wave_out_proc), 0xCAFEBEEF, 0x00030000).to_u64, 0, "waveOutOpen cb")
+  test.assert(g_wo_saw_open and g_wo_last_inst == 0xCAFEBEEF, "WOM_OPEN")
+  pcm = StaticArray[U8, 64].zero()
+  hdr = audio.WaveHdr { lp_data: bitcast[Ptr[U8]?](&pcm[0]), dw_buffer_length: 64, dw_flags: 0x2 }
+  test.assert_eq_u64(audio.thunk_wave_out_write(hwo, &hdr, sizeof[audio.WaveHdr]().to_u32).to_u64, 0, "waveOutWrite")
+  test.assert(g_wo_saw_done and g_wo_last_hdr == bitcast[Usize](&hdr) and (hdr.dw_flags & 1) != 0, "WOM_DONE")
+  test.assert_eq_u64(audio.thunk_wave_out_close(hwo).to_u64, 0, "waveOutClose")
+  test.assert(g_wo_saw_close, "WOM_CLOSE")
+
+  test.assert_eq_u64(io.thunk_wave_in_get_num_devs().to_u64, 1, "waveInGetNumDevs")
+  wcaps_a = StaticArray[U8, 64].zero()
+  test.assert_eq_u64(io.thunk_wave_in_get_dev_caps_a(0, bitcast[Ptr[Void]?](&wcaps_a[0]), 64).to_u64, 0, "waveInGetDevCapsA")
+  wev = os_thunks.thunk_create_event_a(nil, 0, 0, nil)
+  defer os_thunks.thunk_close_handle(wev)
+  wfx_wi = audio.WaveFormatEx { w_format_tag: 1, n_channels: 1, n_samples_per_sec: 16000, n_avg_bytes_per_sec: 32000, n_block_align: 2, w_bits_per_sample: 16, cb_size: 0 }
+  hwi: Usize = 0
+  test.assert_eq_u64(audio.thunk_wave_in_open(&hwi, 0, &wfx_wi, wev, 0, 0x00050000).to_u64, 0, "waveInOpen CALLBACK_EVENT")
+  wpcm = StaticArray[U8, 640].zero()
+  whdr = audio.WaveHdr { lp_data: bitcast[Ptr[U8]?](&wpcm[0]), dw_buffer_length: 640 }
+  test.assert_eq_u64(audio.thunk_wave_in_prepare_header(hwi, &whdr, sizeof[audio.WaveHdr]().to_u32).to_u64, 0, "waveInPrepareHeader")
+  test.assert_eq_u64(audio.thunk_wave_in_add_buffer(hwi, &whdr, sizeof[audio.WaveHdr]().to_u32).to_u64, 0, "waveInAddBuffer")
+  test.assert_eq_u64(audio.thunk_wave_in_start(hwi).to_u64, 0, "waveInStart")
+  wtries: Usize = 0
+  while wtries < 50 and (whdr.dw_flags & 1) == 0
+    _ = os_thunks.thunk_wait_for_single_object(wev, 20)
+    wtries += 1
+  end
+  test.assert((whdr.dw_flags & 1) != 0 and whdr.dw_bytes_recorded == 640, "waveIn captured 640 bytes")
+  test.assert_eq_u64(audio.thunk_wave_in_reset(hwi).to_u64, 0, "waveInReset")
+  test.assert_eq_u64(audio.thunk_wave_in_unprepare_header(hwi, &whdr, sizeof[audio.WaveHdr]().to_u32).to_u64, 0, "waveInUnprepareHeader")
+  test.assert_eq_u64(audio.thunk_wave_in_close(hwi).to_u64, 0, "waveInClose")
+
+  test.assert_eq_i64(win32_base.thunk_is_dbcs_lead_byte_ex(932, 0x81).to_i64, 1, "CP932 lead byte")
+  test.assert_eq_i64(win32_base.thunk_is_dbcs_lead_byte_ex(932, 65).to_i64, 0, "CP932 ASCII")
+  test.assert_eq_i64(win32_base.thunk_is_dbcs_lead_byte_ex(65001, 0x81).to_i64, 0, "CP65001 non-DBCS")
+  dev_set_a = io.thunk_setup_di_get_class_devs_a(nil, nil, 0, 0)
+  test.assert(dev_set_a != 0 and dev_set_a != os_thunks.invalid_handle_value, "SetupDiGetClassDevsA valid")
+end
+
+@[repr(C)]
+struct TestSockAddr4
+  sin_family: U16
+  sin_port: U16
+  sin_addr: StaticArray[U8, 4]
+  sin_zero: StaticArray[U8, 8]
+end
+
+@[nogc]
+priv def contract_http_srv1(raw: Ptr[Void]?) -> Ptr[Void]?
+  lfd = bitcast[Usize](raw)
+  client = net.thunk_accept(lfd, nil, nil)
+  if client != os_thunks.invalid_handle_value
+    req = StaticArray[U8, 512].zero()
+    _ = net.thunk_recv(client, &req[0], 512, 0)
+    resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\":1\r\n1\r\n}\r\n0\r\n\r\n"
+    _ = net.thunk_send(client, resp.cstr, resp.len.to_i32, 0)
+    _ = net.thunk_closesocket(client)
+  end
+  nil
+end
+
+struct HttpSrv2Ctx
+  lfd: I32
+  stop: U32
+end
+
+@[nogc]
+priv def contract_http_srv2(raw: Ptr[Void]?) -> Ptr[Void]?
+  ctx = bitcast[Ptr[HttpSrv2Ctx]](raw)
+  c1 = u.accept(ctx.lfd, nil, nil)
+  if c1 >= 0
+    req1 = StaticArray[U8, 512].zero()
+    _ = u.recv(c1, &req1[0], 512, 0)
+    r1 = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+    _ = u.send(c1, r1.cstr, r1.len, 0)
+    c2 = u.accept(ctx.lfd, nil, nil)
+    if c2 >= 0
+      req2 = StaticArray[U8, 512].zero()
+      _ = u.recv(c2, &req2[0], 512, 0)
+      r2 = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nREADY"
+      _ = u.send(c2, r2.cstr, r2.len, 0)
+      ts = u.Timespec { tv_sec: 0, tv_nsec: 5000000 }
+      while (&ctx.stop).atomic_load(u.ord_acquire) == 0
+        _ = u.nanosleep(&ts, nil)
+      end
+      _ = u.close(c2)
+    end
+    _ = u.close(c1)
+  end
+  nil
+end
+
+def test_contract_udp_scatter_gather_and_winhttp() -> Void
+  # 1. WSASendTo / WSARecvFrom UDP loopback
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("WS2_32.dll"), u.span_str("WSASendTo")) != nil, "WSASendTo")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("WS2_32.dll"), u.span_str("WSARecvFrom")) != nil, "WSARecvFrom")
+  s_recv = net.thunk_socket(2, 2, 17)
+  s_send = net.thunk_socket(2, 2, 17)
+  test.assert(s_recv != os_thunks.invalid_handle_value and s_send != os_thunks.invalid_handle_value, "UDP sockets ok")
+  defer net.thunk_closesocket(s_recv)
+  defer net.thunk_closesocket(s_send)
+
+  sa = TestSockAddr4 { sin_family: 2, sin_port: 0, sin_addr: [127.to_u8, 0, 0, 1], sin_zero: StaticArray[U8, 8].zero() }
+  test.assert_eq_i64(net.thunk_bind(s_recv, bitcast[Ptr[Void]?](&sa), sizeof[TestSockAddr4]().to_i32).to_i64, 0, "UDP bind")
+  bsa = TestSockAddr4 {}
+  blen: I32 = sizeof[TestSockAddr4]().to_i32
+  test.assert_eq_i64(net.thunk_getsockname(s_recv, bitcast[Ptr[Void]?](&bsa), &blen).to_i64, 0, "getsockname")
+  test.assert(bsa.sin_port != 0, "ephemeral port")
+
+  part1: StaticArray[U8, 4] = [80, 73, 78, 71] # PING
+  part2: StaticArray[U8, 4] = [49, 50, 51, 52] # 1234
+  sbufs: StaticArray[io.WsaBuf, 2] = [
+    io.WsaBuf { len: 4, _pad: 0, buf: bitcast[Ptr[U8]?](&part1[0]) },
+    io.WsaBuf { len: 4, _pad: 0, buf: bitcast[Ptr[U8]?](&part2[0]) }
+  ]
+  hev = os_thunks.thunk_create_event_a(nil, 1, 0, nil)
+  defer os_thunks.thunk_close_handle(hev)
+  ov: StaticArray[Usize, 4] = [0, 0, 0, hev]
+  sent: U32 = 0
+  test.assert_eq_i64(io.thunk_wsa_send_to(s_send, &sbufs[0], 2, &sent, 0, bitcast[Ptr[Void]?](&bsa), sizeof[TestSockAddr4]().to_i32, bitcast[Ptr[Void]?](&ov[0]), nil).to_i64, 0, "WSASendTo ok")
+  test.assert_eq_u64(sent.to_u64, 8, "8 bytes sent")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(hev, 0).to_u64, os_thunks.wait_object_0.to_u64, "overlapped event signaled")
+
+  r1 = StaticArray[U8, 4].zero()
+  r2 = StaticArray[U8, 4].zero()
+  rbufs: StaticArray[io.WsaBuf, 2] = [
+    io.WsaBuf { len: 4, _pad: 0, buf: bitcast[Ptr[U8]?](&r1[0]) },
+    io.WsaBuf { len: 4, _pad: 0, buf: bitcast[Ptr[U8]?](&r2[0]) }
+  ]
+  from_sa = TestSockAddr4 {}
+  from_len: I32 = sizeof[TestSockAddr4]().to_i32
+  rflags: U32 = 0
+  recvd: U32 = 0
+  test.assert_eq_i64(io.thunk_wsa_recv_from(s_recv, &rbufs[0], 2, &recvd, &rflags, bitcast[Ptr[Void]?](&from_sa), &from_len, nil, nil).to_i64, 0, "WSARecvFrom ok")
+  test.assert_eq_u64(recvd.to_u64, 8, "8 bytes recvd")
+  test.assert(u.eql_bytes(&r1[0], 4, "PING".cstr, 4) and u.eql_bytes(&r2[0], 4, "1234".cstr, 4), "scatter/gather intact")
+
+  # 2. WinHTTP chunked + query headers + closed port error
+  h_sess = win32_deep.thunk_win_http_open(nil, 0, nil, nil, 0)
+  test.assert(h_sess != 0, "WinHttpOpen ok")
+  defer win32_deep.thunk_win_http_close_handle(h_sess)
+  tmo: U32 = 2000
+  test.assert_eq_i64(win32_deep.thunk_win_http_set_option(h_sess, 6, bitcast[Ptr[Void]?](&tmo), 4).to_i64, 1, "WinHttpSetOption")
+
+  srv_sock = net.thunk_socket(2, 1, 6)
+  test.assert(srv_sock != os_thunks.invalid_handle_value, "HTTP listen sock")
+  defer net.thunk_closesocket(srv_sock)
+  test.assert_eq_i64(net.thunk_bind(srv_sock, bitcast[Ptr[Void]?](&sa), sizeof[TestSockAddr4]().to_i32).to_i64, 0, "HTTP bind")
+  test.assert_eq_i64(net.thunk_listen(srv_sock, 4).to_i64, 0, "HTTP listen")
+  hsa = TestSockAddr4 {}
+  hlen: I32 = sizeof[TestSockAddr4]().to_i32
+  _ = net.thunk_getsockname(srv_sock, bitcast[Ptr[Void]?](&hsa), &hlen)
+  port1 = u.bswap16(hsa.sin_port)
+
+  th1: Usize = 0
+  test.assert_eq_i64(u.pthread_create(&th1, nil, bitcast[Ptr[Void]](&contract_http_srv1), bitcast[Ptr[Void]?](srv_sock)).to_i64, 0, "spawn srv1")
+  host_w: StaticArray[U16, 10] = ['1'.to_u16, '2'.to_u16, '7'.to_u16, '.'.to_u16, '0'.to_u16, '.'.to_u16, '0'.to_u16, '.'.to_u16, '1'.to_u16, 0]
+  verb_w: StaticArray[U16, 4] = ['G'.to_u16, 'E'.to_u16, 'T'.to_u16, 0]
+  path_w: StaticArray[U16, 7] = ['/'.to_u16, 'v'.to_u16, 'i'.to_u16, 'v'.to_u16, 'o'.to_u16, 'x'.to_u16, 0]
+
+  h_conn = win32_deep.thunk_win_http_connect(h_sess, &host_w[0], port1, 0)
+  test.assert(h_conn != 0, "WinHttpConnect 1")
+  defer win32_deep.thunk_win_http_close_handle(h_conn)
+  h_req = win32_deep.thunk_win_http_open_request(h_conn, &verb_w[0], &path_w[0], nil, nil, nil, 0)
+  test.assert(h_req != 0, "WinHttpOpenRequest 1")
+  defer win32_deep.thunk_win_http_close_handle(h_req)
+
+  test.assert_eq_i64(win32_deep.thunk_win_http_send_request(h_req, nil, 0, nil, 0, 0, 0).to_i64, 1, "SendRequest 1")
+  test.assert_eq_i64(win32_deep.thunk_win_http_receive_response(h_req, nil).to_i64, 1, "ReceiveResponse 1")
+  _ = pthread_join(th1, nil)
+
+  sc: U32 = 0
+  sc_len: U32 = 4
+  test.assert_eq_i64(win32_deep.thunk_win_http_query_headers(h_req, 0x20000013, nil, bitcast[Ptr[Void]?](&sc), &sc_len, nil).to_i64, 1, "query status")
+  test.assert_eq_u64(sc.to_u64, 200, "HTTP 200")
+  ct = StaticArray[U16, 64].zero()
+  ct_len: U32 = 128
+  test.assert_eq_i64(win32_deep.thunk_win_http_query_headers(h_req, 1, nil, bitcast[Ptr[Void]?](&ct[0]), &ct_len, nil).to_i64, 1, "query Content-Type")
+  test.assert_eq_u64(ct_len.to_u64, 32, "application/json 32 bytes UTF-16")
+  cl_num: U32 = 0
+  cl_len: U32 = 4
+  test.assert_eq_i64(win32_deep.thunk_win_http_query_headers(h_req, 0x20000005, nil, bitcast[Ptr[Void]?](&cl_num), &cl_len, nil).to_i64, 1, "query Content-Length")
+  test.assert_eq_u64(cl_num.to_u64, 8, "decoded chunk len 8")
+
+  loc_len: U32 = 0
+  test.assert_eq_i64(win32_deep.thunk_win_http_query_headers(h_req, 33, nil, nil, &loc_len, nil).to_i64, 0, "missing Location")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 12150, "ERROR_WINHTTP_HEADER_NOT_FOUND")
+
+  body = StaticArray[U8, 32].zero()
+  n_read: U32 = 0
+  test.assert_eq_i64(win32_deep.thunk_win_http_read_data(h_req, bitcast[Ptr[U8]?](&body[0]), 32, &n_read).to_i64, 1, "ReadData")
+  test.assert(u.eql_bytes(&body[0], n_read.to_usize, "{\"ok\":1}".cstr, 8), "chunked body matches")
+
+  bad_conn = win32_deep.thunk_win_http_connect(h_sess, &host_w[0], 1, 0)
+  defer win32_deep.thunk_win_http_close_handle(bad_conn)
+  bad_req = win32_deep.thunk_win_http_open_request(bad_conn, &verb_w[0], &path_w[0], nil, nil, nil, 0)
+  defer win32_deep.thunk_win_http_close_handle(bad_req)
+  os_thunks.thunk_set_last_error(0)
+  test.assert_eq_i64(win32_deep.thunk_win_http_send_request(bad_req, nil, 0, nil, 0, 0, 0).to_i64, 0, "closed port fails")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 12029, "ERROR_WINHTTP_CANNOT_CONNECT")
+
+  # 3. HTTP 302 redirect + 100 Continue + Content-Length without EOF
+  lfd = u.socket(2, 1, 0)
+  test.assert(lfd >= 0, "socket lfd")
+  defer u.close(lfd)
+  one: I32 = 1
+  _ = u.setsockopt(lfd, 1, 2, bitcast[Ptr[Void]?](&one), 4)
+  _ = u.bind(lfd, bitcast[Ptr[Void]](&sa), sizeof[TestSockAddr4]().to_u32)
+  _ = u.listen(lfd, 4)
+  sa2 = TestSockAddr4 {}
+  sa2_len: U32 = sizeof[TestSockAddr4]().to_u32
+  _ = u.getsockname(lfd, bitcast[Ptr[Void]](&sa2), &sa2_len)
+  port2 = u.bswap16(sa2.sin_port)
+
+  sctx2 = HttpSrv2Ctx { lfd: lfd, stop: 0 }
+  th2: Usize = 0
+  test.assert_eq_i64(u.pthread_create(&th2, nil, bitcast[Ptr[Void]](&contract_http_srv2), bitcast[Ptr[Void]?](&sctx2)).to_i64, 0, "spawn srv2")
+  hc2 = win32_deep.thunk_win_http_connect(h_sess, &host_w[0], port2, 0)
+  defer win32_deep.thunk_win_http_close_handle(hc2)
+  hr2 = win32_deep.thunk_win_http_open_request(hc2, &verb_w[0], &path_w[0], nil, nil, nil, 0)
+  defer win32_deep.thunk_win_http_close_handle(hr2)
+  test.assert_eq_i64(win32_deep.thunk_win_http_send_request(hr2, nil, 0, nil, 0, 0, 0).to_i64, 1, "302/100 SendRequest")
+  test.assert_eq_i64(win32_deep.thunk_win_http_receive_response(hr2, nil).to_i64, 1, "302/100 ReceiveResponse without EOF")
+  test.assert_eq_i64(win32_deep.thunk_win_http_query_headers(hr2, 0x20000013, nil, bitcast[Ptr[Void]?](&sc), &sc_len, nil).to_i64, 1, "302 final status")
+  test.assert_eq_u64(sc.to_u64, 200, "followed 302 + skipped 100 -> 200")
+  b2 = StaticArray[U8, 16].zero()
+  nr2: U32 = 0
+  test.assert_eq_i64(win32_deep.thunk_win_http_read_data(hr2, bitcast[Ptr[U8]?](&b2[0]), 16, &nr2).to_i64, 1, "read READY")
+  test.assert(u.eql_bytes(&b2[0], nr2.to_usize, "READY".cstr, 5), "body == READY")
+  (&sctx2.stop).atomic_store(1, u.ord_release)
+  _ = pthread_join(th2, nil)
+end
+
+struct OpenThreadTask
+  gate: U32
+  res: U32
+end
+
+@[callconv("win64")] @[nogc]
+priv def contract_open_thread_worker(param: U64) -> Usize
+  t = bitcast[Ptr[OpenThreadTask]](param.to_usize)
+  ts = u.Timespec { tv_sec: 0, tv_nsec: 2000000 }
+  while (&t.gate).atomic_load(u.ord_acquire) == 0
+    _ = u.nanosleep(&ts, nil)
+  end
+  (&t.res).atomic_store(0xCAFE1234, u.ord_release)
+  os_thunks.exit_current_thread(42)
+  42
+end
+
+g_cs_saw_create: Bool = false
+g_cs_got_param: Ptr[Void]? = nil
+g_cs_got_cx: I32 = 0
+g_cs_got_cy: I32 = 0
+
+@[callconv("win64")] @[nogc]
+priv def contract_create_struct_wnd_proc(hwnd: Usize, msg: U32, wp: Usize, lp: Isize) -> Isize
+  if msg == 0x0001 and lp != 0 # WM_CREATE
+    cs = bitcast[Ptr[gui.CreateStruct]](lp.to_usize)
+    g_cs_saw_create = true
+    g_cs_got_param = cs.lp_create_params
+    g_cs_got_cx = cs.cx
+    g_cs_got_cy = cs.cy
+  end
+  gui.thunk_def_window_proc_w(hwnd, msg, wp, lp)
+end
+
+def test_contract_open_thread_createstruct_cs_unicode_ldr_core_and_iocp() -> Void
+  os_thunks.init_os_hooks()
+  exec.init_runtime_hooks()
+  gui.set_test_mode(true)
+  gui.reset_window_state_for_test()
+  defer gui.reset_window_state_for_test()
+  defer gui.set_test_mode(false)
+
+  # 1. WM_CREATE CREATESTRUCT + SetClassLongPtrW isolation
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("USER32.dll"), u.span_str("SetClassLongPtrW")) != nil, "USER32 SetClassLongPtrW")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("KERNEL32.dll"), u.span_str("SetClassLongPtrW")) == nil, "K32 rejects SetClassLongPtrW")
+  g_cs_saw_create = false
+  wc = gui.WndClassExA { cb_size: sizeof[gui.WndClassExA]().to_u32, lpfn_wnd_proc: bitcast[Usize](&contract_create_struct_wnd_proc), lpsz_class_name: "CreateParamTestCls" }
+  _ = gui.thunk_register_class_ex_a(&wc)
+  sentinel: U64 = 0x1122334455667788
+  ch = gui.thunk_create_window_ex_a(0, "CreateParamTestCls", "ParamWin", ws_popup, 10, 20, 320, 240, 0, 0, 0, bitcast[Ptr[Void]?](&sentinel))
+  test.assert(ch != 0 and g_cs_saw_create, "WM_CREATE fired")
+  test.assert_eq_u64(bitcast[Usize](g_cs_got_param).to_u64, bitcast[Usize](&sentinel).to_u64, "lpCreateParams propagated")
+  test.assert_eq_i64(g_cs_got_cx.to_i64, 320, "cs.cx 320")
+  test.assert_eq_i64(g_cs_got_cy.to_i64, 240, "cs.cy 240")
+  _ = gui.thunk_destroy_window(ch)
+
+  # 2. OpenThread waitable handle + exit code + INVALID_PARAMETER after close
+  task = OpenThreadTask { gate: 0, res: 0 }
+  tid: U32 = 0
+  h_orig = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&contract_open_thread_worker), bitcast[U64](&task), 0, &tid)
+  test.assert(h_orig != 0 and tid != 0, "CreateThread ok")
+  test.assert_eq_i64(os_thunks.thunk_close_handle(h_orig).to_i64, 1, "close original handle early")
+
+  h_open = win32_base.thunk_open_thread(0x00100000, 0, tid)
+  test.assert(h_open != 0, "OpenThread ok while running")
+  ec: U32 = 0
+  test.assert_eq_i64(ue5.thunk_get_exit_code_thread(h_open, &ec).to_i64, 1, "GetExitCodeThread")
+  test.assert_eq_u64(ec.to_u64, 259, "STILL_ACTIVE 259")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(h_open, 0).to_u64, os_thunks.wait_timeout.to_u64, "WAIT_TIMEOUT")
+
+  (&task.gate).atomic_store(1, u.ord_release)
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(h_open, 5000).to_u64, os_thunks.wait_object_0.to_u64, "OpenThread wait signaled")
+  test.assert_eq_u64((&task.res).atomic_load(u.ord_acquire).to_u64, 0xCAFE1234, "worker finished")
+  test.assert_eq_i64(ue5.thunk_get_exit_code_thread(h_open, &ec).to_i64, 1, "GetExitCodeThread final")
+  test.assert_eq_u64(ec.to_u64, 42, "exit code 42")
+  _ = os_thunks.thunk_close_handle(h_open)
+  os_thunks.thunk_set_last_error(0)
+  test.assert_eq_u64(win32_base.thunk_open_thread(0x00100000, 0, tid).to_u64, 0, "OpenThread stale rejected")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 87, "ERROR_INVALID_PARAMETER 87")
+
+  # 3. CriticalSection NTSTATUS + Unicode + Ldr precedence + H core parity
+  wcs = win32_deep.WinCriticalSection {}
+  test.assert_eq_i64(win32_deep.thunk_rtl_initialize_critical_section(&wcs).to_i64, 0, "RtlInitializeCriticalSection")
+  test.assert_eq_i64(win32_deep.thunk_rtl_enter_critical_section(&wcs).to_i64, 0, "Enter CS 1")
+  test.assert_eq_i64(win32_deep.thunk_rtl_enter_critical_section(&wcs).to_i64, 0, "Enter CS 2")
+  test.assert_eq_i64(win32_deep.thunk_rtl_leave_critical_section(&wcs).to_i64, 0, "Leave CS 1")
+  test.assert_eq_i64(win32_deep.thunk_rtl_leave_critical_section(&wcs).to_i64, 0, "Leave CS 2")
+  test.assert_eq_i64(win32_deep.thunk_rtl_delete_critical_section(&wcs).to_i64, 0, "Delete CS")
+
+  test.assert_eq_u64(crt.thunk_rtl_upcase_unicode_char(97).to_u64, 65, "Upcase a->A")
+  wu1: StaticArray[U16, 5] = ['S'.to_u16, 't'.to_u16, 'e'.to_u16, 'a'.to_u16, 'm'.to_u16]
+  wu2: StaticArray[U16, 5] = ['s'.to_u16, 't'.to_u16, 'e'.to_u16, 'a'.to_u16, 'm'.to_u16]
+  us1 = crt.UnicodeString { length: 10, max_length: 10, _pad: 0, buffer: bitcast[Ptr[U16]?](&wu1[0]) }
+  us2 = crt.UnicodeString { length: 10, max_length: 10, _pad: 0, buffer: bitcast[Ptr[U16]?](&wu2[0]) }
+  test.assert_eq_u64(crt.thunk_rtl_equal_unicode_string(&us1, &us2, 0).to_u64, 0, "case-sensitive neq")
+  test.assert_eq_u64(crt.thunk_rtl_equal_unicode_string(&us1, &us2, 1).to_u64, 1, "case-insensitive eq")
+
+  test.assert(loader.is_core_known_dll(u.span_str("ntdll.dll")), "ntdll core known")
+  test.assert(!loader.is_core_known_dll(u.span_str("unityplayer.dll")), "unityplayer not core")
+  test.assert(loader.is_windows_system_dir(u.span_str("/pfx/drive_c/windows/system32")), "system32 detected")
+  test.assert(loader.is_windows_system_dir(u.span_str("/pfx/drive_c/Windows/SysWOW64/")), "syswow64 detected")
+  test.assert(!loader.is_windows_system_dir(u.span_str("/games/MyGame")), "game dir not sysdir")
+
+  # H core VM/KUSD/PE parity
+  test.assert(virtual_mod.win_protect_to_unix(0xFF) == nil, "invalid protect nil")
+  test.assert_eq_u64(virtual_mod.align_up(1, 65536).to_u64, 65536, "alignUp 64K")
+  delay = vm_core.vm_nt_delay_to_timespec(-15000000)
+  test.assert(delay.should_sleep and delay.tv_sec == 1 and delay.tv_nsec == 500000000, "1.5s delay")
+  kusd = StaticArray[U8, 4096].zero()
+  vm_core.vm_kusd_populate_static(&kusd[0], 8)
+  test.assert_eq_u64(u.read_u32_le(&kusd[0], 0x260).to_u64, 19045, "KUSD build 19045")
+  test.assert_eq_u64(u.read_u32_le(&kusd[0], 0x330).to_u64, 0x4B555352, "KUSD signature")
+  test.assert_eq_u64(audio.audio_alsa_high_water(48000).to_u64, 4000, "audio high water 4000")
+  test.assert_eq_u64(audio.audio_alsa_period_chunk(48000, 1920).to_u64, 480, "audio chunk 480")
+
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("__C_specific_handler")) != nil, "k32 __C_specific_handler")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("calloc")) == nil, "k32 rejects calloc")
+  test.assert(dll_dispatch.resolve_dll_export(u.span_str("ucrtbase.dll"), u.span_str("_assert")) != nil, "ucrtbase _assert")
+  dos_exp = dll_dispatch.resolve_dll_export(u.span_str("kernel32.dll"), u.span_str("vodka_get_dos_file_name"))
+  test.assert_eq_u64((dos_exp ?? 0).to_u64, bitcast[Usize](&crt.thunk_vodka_get_dos_file_name).to_u64, "vodka_get_dos_file_name export")
+
+  # 4. IOCP FIFO + Ex drain + timeout
+  port = krpc.thunk_create_io_completion_port(os_thunks.invalid_handle_value, 0, 0, 1)
+  test.assert(port != 0, "CreateIoCompletionPort ok")
+  defer os_thunks.thunk_close_handle(port)
+  test.assert_eq_i64(krpc.thunk_post_queued_completion_status(port, 11, 0x101, 0x201).to_i64, 1, "post 1")
+  test.assert_eq_i64(krpc.thunk_post_queued_completion_status(port, 22, 0x102, 0x202).to_i64, 1, "post 2")
+  test.assert_eq_i64(krpc.thunk_post_queued_completion_status(port, 33, 0x103, 0x203).to_i64, 1, "post 3")
+
+  ibytes: U32 = 0
+  ikey: Usize = 0
+  iov: Usize = 0
+  test.assert_eq_i64(krpc.thunk_get_queued_completion_status(port, &ibytes, &ikey, &iov, 0).to_i64, 1, "GQCS 1")
+  test.assert_eq_u64(ibytes.to_u64, 11, "GQCS bytes 11")
+  test.assert_eq_u64(ikey.to_u64, 0x101, "GQCS key")
+
+  entries = StaticArray[krpc.OverlappedEntry, 4].zero()
+  removed: U32 = 0
+  test.assert_eq_i64(msvcp.thunk_get_queued_completion_status_ex(port, bitcast[Ptr[Void]?](&entries[0]), 4, &removed, 0, 0).to_i64, 1, "GQCS Ex")
+  test.assert_eq_u64(removed.to_u64, 2, "GQCS Ex 2 entries")
+  test.assert_eq_u64(entries[0].bytes_transferred.to_u64, 22, "Ex[0] 22")
+  test.assert_eq_u64(entries[1].bytes_transferred.to_u64, 33, "Ex[1] 33")
+  os_thunks.thunk_set_last_error(0)
+  test.assert_eq_i64(krpc.thunk_get_queued_completion_status(port, &ibytes, &ikey, &iov, 5).to_i64, 0, "GQCS empty timeout")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 258, "WAIT_TIMEOUT 258")
+end

@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for desktop_thunks and net_input_thunks (Layer 2b leaves).
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/desktop_thunks" as desktop
+import "ntdll/net_input_thunks" as net
+import "ntdll/dll_domain" as dd
+
+@[repr(C)]
+struct TestSockAddrIn
+  family: U16
+  port: U16
+  addr: U32
+  zero: StaticArray[U8, 8]
+end
+
+def test_desktop_thunks_crypto_com_shell_psapi() -> Void
+  rnd = StaticArray[U8, 16].zero()
+  test.assert_eq_i64(desktop.thunk_b_crypt_gen_random(nil, &rnd[0], 16, 0).to_i64, 0, "BCryptGenRandom ok")
+
+  guid = desktop.Guid.zero()
+  test.assert_eq_i64(desktop.thunk_co_create_guid(&guid).to_i64, 0, "CoCreateGuid ok")
+  test.assert_eq_u64((guid.data3 & 0xF000.to_u16).to_u64, 0x4000, "UUIDv4 version nibble")
+
+  path_buf = StaticArray[U8, 260].zero()
+  test.assert_eq_i64(desktop.thunk_sh_get_folder_path_a(0, 0x25, 0, 0, &path_buf[0]).to_i64, 0, "SHGetFolderPathA ok")
+  test.assert(u.span_eql_str(u.span_cstr(&path_buf[0]), "C:\\windows\\system32"), "system32 folder path")
+
+  pmc = desktop.ProcessMemoryCounters.zero()
+  test.assert_eq_i64(desktop.thunk_get_process_memory_info(0, &pmc, sizeof[desktop.ProcessMemoryCounters]().to_u32).to_i64, 1, "GetProcessMemoryInfo ok")
+  test.assert_eq_u64(pmc.working_set_size.to_u64, 16 * 1024 * 1024, "working set default")
+
+  test.assert(desktop.resolve_for_domain(dd.DllDomain.ole_com_shell, u.span_str("CoCreateInstance")) == nil, "no CoCreateInstance stub")
+  test.assert(desktop.resolve_for_domain(dd.DllDomain.ole_com_shell, u.span_str("SHGetFolderPathW")) != nil, "SHGetFolderPathW in ole_com_shell")
+  test.assert(desktop.resolve_for_domain(dd.DllDomain.kernel_advapi_sys, u.span_str("CoInitialize")) == nil, "CoInitialize isolated to ole_com_shell")
+end
+
+def test_net_input_thunks_loopback_winsock_and_timers() -> Void
+  wd = net.WsaData.zero()
+  test.assert_eq_i64(net.thunk_wsa_startup(0x0202.to_u16, &wd).to_i64, 0, "WSAStartup ok")
+  test.assert_eq_u64(wd.w_high_version.to_u64, 0x0202, "wHighVersion 2.2")
+  test.assert_eq_u64(net.thunk_time_begin_period(1).to_u64, 0, "timeBeginPeriod ok")
+  _ = net.thunk_time_get_time()
+
+  st = net.XInputState.zero()
+  test.assert_eq_u64(net.thunk_x_input_get_state(5, &st).to_u64, 1167, "invalid slot returns 1167")
+
+  listener = net.thunk_socket(2, 1, 6)
+  test.assert(listener != net.invalid_socket_val, "listener socket ok")
+  if listener == net.invalid_socket_val
+    return
+  end
+
+  one: I32 = 1
+  test.assert_eq_i64(net.thunk_setsockopt(listener, net.sol_socket_win, net.so_exclusiveaddruse_win, bitcast[Ptr[Void]?](&one), 4).to_i64, 0, "SO_EXCLUSIVEADDRUSE ok")
+
+  sin = TestSockAddrIn.zero()
+  sin.family = 2.to_u16
+  sin.addr = net.thunk_inet_addr("127.0.0.1".cstr)
+  test.assert_eq_i64(net.thunk_bind(listener, bitcast[Ptr[Void]?](&sin), sizeof[TestSockAddrIn]().to_i32).to_i64, 0, "bind ok")
+
+  sa_len = sizeof[TestSockAddrIn]().to_i32
+  test.assert_eq_i64(net.thunk_getsockname(listener, bitcast[Ptr[Void]?](&sin), &sa_len).to_i64, 0, "getsockname ok")
+  test.assert(sin.port != 0, "ephemeral port assigned")
+  test.assert_eq_i64(net.thunk_listen(listener, 1).to_i64, 0, "listen ok")
+
+  client = net.thunk_socket(2, 1, 6)
+  test.assert(client != net.invalid_socket_val, "client socket ok")
+  test.assert_eq_i64(net.thunk_connect(client, bitcast[Ptr[Void]?](&sin), sizeof[TestSockAddrIn]().to_i32).to_i64, 0, "connect ok")
+
+  peer = StaticArray[U8, 16].zero()
+  peer_len: I32 = 16
+  server = net.thunk_accept(listener, bitcast[Ptr[Void]?](&peer[0]), &peer_len)
+  test.assert(server != net.invalid_socket_val, "accept ok")
+
+  msg_tx: U8 = 33
+  test.assert_eq_i64(net.thunk_send(client, &msg_tx, 1, 0).to_i64, 1, "send 1 byte ok")
+
+  wp = net.WsaPollFd { fd: server, events: 0x0100.to_i16, revents: 0 }
+  test.assert_eq_i64(net.thunk_wsa_poll(&wp, 1, 500).to_i64, 1, "WSAPoll ready")
+  test.assert((wp.revents & 0x0100.to_i16) != 0, "POLLRDNORM set")
+  test.assert_eq_i64((wp.revents & 0x0001.to_i16).to_i64, 0, "POLLERR clear")
+
+  rfds = net.WinFdSet.zero()
+  rfds.fd_count = 1
+  rfds.fd_array[0] = server
+  efds = net.WinFdSet.zero()
+  efds.fd_count = 1
+  efds.fd_array[0] = server
+  tv = net.WinTimeval { tv_sec: 0, tv_usec: 100000 }
+  test.assert_eq_i64(net.thunk_select(0, &rfds, nil, &efds, &tv).to_i64, 1, "select ready")
+  test.assert_eq_u64(rfds.fd_count.to_u64, 1, "rfds count 1")
+  test.assert_eq_u64(efds.fd_count.to_u64, 0, "efds count 0")
+
+  avail: U32 = 0
+  test.assert_eq_i64(net.thunk_ioctlsocket(server, bitcast[I32](0x4004667F.to_u32), &avail).to_i64, 0, "FIONREAD ok")
+  test.assert_eq_u64(avail.to_u64, 1, "1 byte readable")
+
+  msg_rx: U8 = 0
+  test.assert_eq_i64(net.thunk_recv(server, &msg_rx, 1, 0).to_i64, 1, "recv 1 byte ok")
+  test.assert_eq_u64(msg_rx.to_u64, 33, "byte matches")
+
+  nb: U32 = 1
+  test.assert_eq_i64(net.thunk_ioctlsocket(server, bitcast[I32](0x8004667E.to_u32), &nb).to_i64, 0, "FIONBIO ok")
+  test.assert_eq_i64(net.thunk_recv(server, &msg_rx, 1, 0).to_i64, -1, "nonblocking empty recv returns -1")
+  test.assert_eq_i64(net.thunk_wsa_get_last_error().to_i64, 10035, "WSAEWOULDBLOCK set")
+
+  ip6 = StaticArray[U8, 16].zero()
+  test.assert_eq_i64(net.thunk_inet_pton(23, "::1".cstr, bitcast[Ptr[Void]?](&ip6[0])).to_i64, 1, "IPv6 inet_pton ok")
+  test.assert_eq_u64(ip6[15].to_u64, 1, "IPv6 loopback octet 1")
+
+  _ = net.thunk_closesocket(server)
+  _ = net.thunk_closesocket(client)
+  _ = net.thunk_closesocket(listener)
+end
+
+def test_net_input_thunks_evdev_and_rumble() -> Void
+  if sizeof[Usize]() == 8
+    test.assert_eq_u64(sizeof[net.InputEvent]().to_u64, 24, "InputEvent 24 bytes")
+    test.assert_eq_u64(sizeof[net.FfEffect]().to_u64, 48, "FfEffect 48 bytes")
+  end
+
+  dualsense = net.gamepad_slot_init()
+  dualsense.backend = net.GamepadBackend.evdev
+  dualsense.has_rumble = true
+  dualsense.abs_x = net.InputAbsInfo { value: 0, minimum: 0, maximum: 255, fuzz: 0, flat: 0, resolution: 0 }
+  dualsense.abs_y = net.InputAbsInfo { value: 0, minimum: 0, maximum: 255, fuzz: 0, flat: 0, resolution: 0 }
+  dualsense.abs_z = net.InputAbsInfo { value: 0, minimum: 0, maximum: 255, fuzz: 0, flat: 0, resolution: 0 }
+  dualsense.abs_rx = net.InputAbsInfo { value: 0, minimum: 0, maximum: 255, fuzz: 0, flat: 0, resolution: 0 }
+  dualsense.abs_ry = net.InputAbsInfo { value: 0, minimum: 0, maximum: 255, fuzz: 0, flat: 0, resolution: 0 }
+  dualsense.abs_rz = net.InputAbsInfo { value: 0, minimum: 0, maximum: 255, fuzz: 0, flat: 0, resolution: 0 }
+
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_key, code: net.btn_south, value: 1 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_key, code: net.btn_west, value: 1 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_key, code: net.btn_north, value: 1 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_key, code: net.btn_tl, value: 1 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_abs, code: net.abs_x, value: 255 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_abs, code: net.abs_y, value: 0 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_abs, code: net.abs_rz, value: 255 })
+  net.apply_evdev_event(&dualsense, net.InputEvent { tv_sec: 0, tv_usec: 0, event_type: net.ev_abs, code: net.abs_hat0y, value: -1 })
+
+  expected_btn = net.xinput_gamepad_a | net.xinput_gamepad_x | net.xinput_gamepad_y | net.xinput_gamepad_left_shoulder | net.xinput_gamepad_dpad_up
+  test.assert_eq_u64(dualsense.state.gamepad.w_buttons.to_u64, expected_btn.to_u64, "DualSense buttons")
+  test.assert_eq_i64(dualsense.state.gamepad.s_thumb_lx.to_i64, 32767, "DualSense LX full right")
+  test.assert_eq_i64(dualsense.state.gamepad.s_thumb_ly.to_i64, 32767, "DualSense LY full up")
+  test.assert_eq_u64(dualsense.state.gamepad.b_right_trigger.to_u64, 255, "DualSense R2 full")
+
+  eff = net.build_rumble_effect(-1.to_i16, net.XInputVibration { w_left_motor_speed: 0xC000.to_u16, w_right_motor_speed: 0x4000.to_u16 })
+  test.assert_eq_u64(eff.effect_type.to_u64, net.ff_rumble.to_u64, "FF_RUMBLE type")
+  test.assert_eq_i64(eff.id.to_i64, -1, "new effect id")
+  test.assert_eq_u64(eff.replay.length.to_u64, 0xFFFF, "active rumble length")
+  test.assert_eq_u64(eff.u.rumble.strong_magnitude.to_u64, 0xC000, "strong magnitude")
+  test.assert_eq_u64(eff.u.rumble.weak_magnitude.to_u64, 0x4000, "weak magnitude")
+
+  play = net.build_rumble_play_event(3.to_i16, true)
+  test.assert_eq_u64(play.event_type.to_u64, net.ev_ff.to_u64, "EV_FF event")
+  test.assert_eq_u64(play.code.to_u64, 3, "effect slot 3")
+  test.assert_eq_i64(play.value.to_i64, 1, "play value 1")
+end

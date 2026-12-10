@@ -1,0 +1,1774 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Clean-room native Linux Steam client runtime bridge (`steam_bridge.hln`).
+#
+# Interfaces strictly across the local runtime boundary with the user's already-installed
+# host `linux64/steamclient.so` via `dlopen`/`dlsym`, translating Win64 PE calls from
+# game-bundled `steam_api64.dll` into System V AMD64 calls on the host client library.
+# Bundles zero third-party SDK headers, source files, or binaries.
+
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/path" as path_mod
+import "ntdll/os_thunks" as os_thunks
+
+const steamclient64_hmodule: Usize = 0x7FFE57EA0000
+const steamclient64_image_size: Usize = 0x10000
+
+const rtld_now: I32 = 2
+const rtld_local: I32 = 0
+const f_ok: I32 = 0
+const o_rdonly: I32 = 0
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const prot_exec: I32 = 4
+const map_private: I32 = 2
+const map_failed: Usize = 0.to_usize - 1.to_usize
+
+const max_slots: Usize = 128
+
+@[repr(C)]
+struct CallbackMsg
+  h_steam_user: I32
+  i_callback: I32
+  pub_param: Ptr[U8]?
+  cub_param: I32
+  pad0: I32
+end
+
+struct HostSteamLib
+  dl: Ptr[Void]?
+  create_interface: Ptr[Void]?
+  b_get_callback: Ptr[Void]?
+  free_last_callback: Ptr[Void]?
+  get_api_call_result: Ptr[Void]?
+  release_tls: Ptr[Void]?
+  create_pipe: Ptr[Void]?
+  release_pipe: Ptr[Void]?
+  connect_global_user: Ptr[Void]?
+  create_global_user: Ptr[Void]?
+  create_local_user: Ptr[Void]?
+  release_user: Ptr[Void]?
+  b_connected: Ptr[Void]?
+  b_logged_on: Ptr[Void]?
+  log_on: Ptr[Void]?
+  log_off: Ptr[Void]?
+  run_callbacks: Ptr[Void]?
+end
+
+g_lock: U32 = 0
+g_probe_done: Bool = false
+g_avail: Bool = false
+g_so_path_buf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+g_so_path_len: Usize = 0
+g_loaded: Bool = false
+g_host: HostSteamLib = HostSteamLib {}
+g_hmodule_base: Usize = 0
+g_hmodule_size: Usize = 0x10000
+g_export_addrs: StaticArray[Usize, 20] = StaticArray[Usize, 20].zero()
+
+@[nogc]
+def trace_enabled() -> Bool
+  u.getenv("VODKA_TRACE_STEAM".cstr) != nil
+end
+
+@[nogc]
+def env_flag_nonzero(name: String) -> Bool
+  ev = u.getenv(name.cstr)
+  if ev == nil
+    return false
+  end
+  s = bitcast[Ptr[U8]](ev)
+  s[0] != 0 and s[0] != 48
+end
+
+@[nogc]
+def bridge_disabled() -> Bool
+  env_flag_nonzero("VODKA_NO_STEAM_BRIDGE") or env_flag_nonzero("PISCO_NO_HOST_STEAM_RUNTIME")
+end
+
+@[nogc]
+def try_candidate_path(base: u.ByteSpan, rel: String) -> Bool
+  if base.ptr == nil or base.len == 0
+    return false
+  end
+  total = base.len + 1 + rel.len
+  if total >= 512
+    return false
+  end
+  tmp = StaticArray[U8, 512].zero()
+  u.copy_bytes(&tmp[0], bitcast[Ptr[U8]](base.ptr), base.len)
+  tmp[base.len] = 47
+  u.copy_bytes(&tmp[base.len + 1], rel.cstr, rel.len)
+  tmp[total] = 0
+  if u.access(&tmp[0], f_ok) == 0
+    u.copy_bytes(&g_so_path_buf[0], &tmp[0], total + 1)
+    g_so_path_len = total
+    g_avail = true
+    return true
+  end
+  false
+end
+
+@[nogc]
+def probe_host_path_locked() -> Void
+  if g_probe_done
+    return
+  end
+  g_probe_done = true
+  g_avail = false
+  if Target.arch != "x86_64" or bridge_disabled()
+    return
+  end
+  sc_c = u.getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH".cstr)
+  if sc_c != nil
+    sc = u.span_cstr(sc_c)
+    if sc.len > 0 and try_candidate_path(sc, "linux64/steamclient.so")
+      return
+    end
+  end
+  home_c = u.getenv("HOME".cstr)
+  if home_c != nil
+    home = u.span_cstr(home_c)
+    if home.len > 0
+      if try_candidate_path(home, ".local/share/Steam/linux64/steamclient.so")
+        return
+      end
+      if try_candidate_path(home, ".steam/root/linux64/steamclient.so")
+        return
+      end
+      if try_candidate_path(home, ".steam/steam/linux64/steamclient.so")
+        return
+      end
+      if try_candidate_path(home, ".var/app/com.valvesoftware.Steam/.local/share/Steam/linux64/steamclient.so")
+        return
+      end
+    end
+  end
+end
+
+@[nogc]
+def is_available() -> Bool
+  u.spin_lock(&g_lock)
+  probe_host_path_locked()
+  ok = g_avail
+  u.spin_unlock(&g_lock)
+  ok
+end
+
+@[nogc]
+def is_steam_client_dll_name(name: u.ByteSpan) -> Bool
+  if name.len == 0 or name.ptr == nil
+    return false
+  end
+  base_start: Usize = 0
+  sep = u.last_path_sep(name.ptr, name.len)
+  if sep != nil
+    base_start = sep + 1
+  end
+  base = u.ByteSpan {
+    ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](name.ptr), base_start)),
+    len: name.len - base_start
+  }
+  u.span_eql_icase_str(base, "steamclient64.dll") or u.span_eql_icase_str(base, "steamclient64")
+end
+
+@[nogc]
+def get_module_handle() -> Usize
+  if g_hmodule_base != 0
+    return g_hmodule_base
+  end
+  steamclient64_hmodule
+end
+
+@[nogc]
+def is_module_handle(h: Usize) -> Bool
+  if h == 0
+    return false
+  end
+  if g_hmodule_base != 0 and h == g_hmodule_base
+    return true
+  end
+  h == steamclient64_hmodule
+end
+
+@[nogc]
+def contains_image_address(addr: Usize) -> Bool
+  if g_hmodule_base == 0
+    return false
+  end
+  addr >= g_hmodule_base and addr < g_hmodule_base + g_hmodule_size
+end
+
+@[nogc]
+def active_process_pid() -> U32
+  p = u.getpid()
+  if p < 1
+    return 1
+  end
+  p.to_u32
+end
+
+# ============================================================================
+# Interface Classification & ProxyObject Cache
+# ============================================================================
+
+@[repr(U32)]
+enum InterfaceKind
+  generic = 0
+  client_v17 = 1
+  client_v18plus = 2
+  user = 3
+  friends = 4
+  matchmaking = 5
+  apps = 6
+  user_stats = 7
+  utils_v9 = 8
+  utils_v10 = 9
+  game_server = 10
+end
+
+struct DetectedInterface
+  kind: InterfaceKind
+  version: U32
+end
+
+@[repr(C)]
+struct ProxyObject
+  vtable: Ptr[Ptr[Void]?]
+  real_obj: Ptr[Void]
+  kind: U32
+  version: U32
+end
+
+const max_proxies: Usize = 256
+g_proxy_lock: U32 = 0
+g_proxies: StaticArray[ProxyObject, 256] = StaticArray[ProxyObject, 256].zero()
+g_proxy_count: Usize = 0
+
+@[nogc]
+def parse_trailing_version(name: u.ByteSpan) -> U32
+  if name.ptr == nil or name.len == 0
+    return 0
+  end
+  p = bitcast[Ptr[U8]](name.ptr)
+  i = name.len
+  while i > 0
+    c = p[i - 1]
+    if c < 48 or c > 57
+      break
+    end
+    i -= 1
+  end
+  if i == name.len
+    return 0
+  end
+  v = u.parse_u32(bitcast[Ptr[U8]?](u.ptr_add_u8(p, i)), name.len - i)
+  if v != nil
+    return v
+  end
+  0
+end
+
+@[nogc]
+def detect_interface_kind(name: u.ByteSpan) -> DetectedInterface
+  ver = parse_trailing_version(name)
+  if u.starts_with_lit(name, "SteamClient")
+    k = InterfaceKind.client_v18plus
+    if ver > 0 and ver <= 17
+      k = InterfaceKind.client_v17
+    end
+    return DetectedInterface { kind: k, version: ver }
+  elsif u.starts_with_lit(name, "SteamUser")
+    return DetectedInterface { kind: InterfaceKind.user, version: ver }
+  elsif u.starts_with_lit(name, "SteamFriends")
+    return DetectedInterface { kind: InterfaceKind.friends, version: ver }
+  elsif u.starts_with_lit(name, "SteamMatchMakingServers")
+    return DetectedInterface { kind: InterfaceKind.generic, version: ver }
+  elsif u.starts_with_lit(name, "SteamMatchMaking")
+    return DetectedInterface { kind: InterfaceKind.matchmaking, version: ver }
+  elsif u.starts_with_lit(name, "STEAMAPPS_INTERFACE_VERSION")
+    return DetectedInterface { kind: InterfaceKind.apps, version: ver }
+  elsif u.starts_with_lit(name, "STEAMUSERSTATS_INTERFACE_VERSION")
+    return DetectedInterface { kind: InterfaceKind.user_stats, version: ver }
+  elsif u.starts_with_lit(name, "SteamUtils")
+    k = InterfaceKind.utils_v9
+    if ver >= 10
+      k = InterfaceKind.utils_v10
+    end
+    return DetectedInterface { kind: k, version: ver }
+  elsif u.starts_with_lit(name, "SteamGameServerStats")
+    return DetectedInterface { kind: InterfaceKind.generic, version: ver }
+  elsif u.starts_with_lit(name, "SteamGameServer")
+    return DetectedInterface { kind: InterfaceKind.game_server, version: ver }
+  end
+  DetectedInterface { kind: InterfaceKind.generic, version: ver }
+end
+
+# ============================================================================
+# x86_64 Assembly Win64 -> SysV C++ Vtable Trampolines & Slot Dispatchers
+# ============================================================================
+
+@[cfg(arch = "x86_64")]
+global_asm("
+.section .text
+.p2align 4
+.globl vodka_steam_std_stubs
+vodka_steam_std_stubs:
+.set _st_i, 0
+.rept 128
+  movq $_st_i, %rax
+  jmp .Lvodka_trampoline_std
+  .p2align 4
+.set _st_i, _st_i + 1
+.endr
+
+.p2align 4
+.globl vodka_steam_sret8_stubs
+vodka_steam_sret8_stubs:
+.set _sr_i, 0
+.rept 128
+  movq $_sr_i, %rax
+  jmp .Lvodka_trampoline_sret8
+  .p2align 4
+.set _sr_i, _sr_i + 1
+.endr
+
+.p2align 4
+.globl vodka_steam_get3_stubs
+vodka_steam_get3_stubs:
+.set _g3_i, 0
+.rept 48
+  movq $_g3_i, %rax
+  jmp .Lvodka_bridge_get3
+  .p2align 4
+.set _g3_i, _g3_i + 1
+.endr
+
+.p2align 4
+.globl vodka_steam_misc_stubs
+vodka_steam_misc_stubs:
+.set _ms_i, 0
+.rept 48
+  movq $_ms_i, %rax
+  jmp .Lvodka_bridge_misc
+  .p2align 4
+.set _ms_i, _ms_i + 1
+.endr
+
+.Lvodka_trampoline_std:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rdi
+  pushq %rsi
+  subq $208, %rsp
+  movdqu %xmm6, 48(%rsp)
+  movdqu %xmm7, 64(%rsp)
+  movdqu %xmm8, 80(%rsp)
+  movdqu %xmm9, 96(%rsp)
+  movdqu %xmm10, 112(%rsp)
+  movdqu %xmm11, 128(%rsp)
+  movdqu %xmm12, 144(%rsp)
+  movdqu %xmm13, 160(%rsp)
+  movdqu %xmm14, 176(%rsp)
+  movdqu %xmm15, 192(%rsp)
+  movq 8(%rcx), %rdi
+  movq (%rdi), %r10
+  movq (%r10, %rax, 8), %r11
+  movq %rdx, %rsi
+  movq %r8, %rdx
+  movq %r9, %rcx
+  movq 48(%rbp), %r8
+  movq 56(%rbp), %r9
+  movq 64(%rbp), %rax
+  movq %rax, 0(%rsp)
+  movq 72(%rbp), %rax
+  movq %rax, 8(%rsp)
+  movq 80(%rbp), %rax
+  movq %rax, 16(%rsp)
+  movq 88(%rbp), %rax
+  movq %rax, 24(%rsp)
+  movq 96(%rbp), %rax
+  movq %rax, 32(%rsp)
+  movq 104(%rbp), %rax
+  movq %rax, 40(%rsp)
+  callq *%r11
+  movdqu 48(%rsp), %xmm6
+  movdqu 64(%rsp), %xmm7
+  movdqu 80(%rsp), %xmm8
+  movdqu 96(%rsp), %xmm9
+  movdqu 112(%rsp), %xmm10
+  movdqu 128(%rsp), %xmm11
+  movdqu 144(%rsp), %xmm12
+  movdqu 160(%rsp), %xmm13
+  movdqu 176(%rsp), %xmm14
+  movdqu 192(%rsp), %xmm15
+  addq $208, %rsp
+  popq %rsi
+  popq %rdi
+  popq %rbp
+  retq
+
+.Lvodka_trampoline_sret8:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rdi
+  pushq %rsi
+  subq $208, %rsp
+  movdqu %xmm6, 48(%rsp)
+  movdqu %xmm7, 64(%rsp)
+  movdqu %xmm8, 80(%rsp)
+  movdqu %xmm9, 96(%rsp)
+  movdqu %xmm10, 112(%rsp)
+  movdqu %xmm11, 128(%rsp)
+  movdqu %xmm12, 144(%rsp)
+  movdqu %xmm13, 160(%rsp)
+  movdqu %xmm14, 176(%rsp)
+  movdqu %xmm15, 192(%rsp)
+  movq %rdx, 40(%rsp)
+  movq 8(%rcx), %rdi
+  movq (%rdi), %r10
+  movq (%r10, %rax, 8), %r11
+  movq %r8, %rsi
+  movq %r9, %rdx
+  movq 48(%rbp), %rcx
+  movq 56(%rbp), %r8
+  movq 64(%rbp), %r9
+  movq 72(%rbp), %rax
+  movq %rax, 0(%rsp)
+  movq 80(%rbp), %rax
+  movq %rax, 8(%rsp)
+  movq 88(%rbp), %rax
+  movq %rax, 16(%rsp)
+  callq *%r11
+  movq 40(%rsp), %rcx
+  movq %rax, (%rcx)
+  movq %rcx, %rax
+  movdqu 48(%rsp), %xmm6
+  movdqu 64(%rsp), %xmm7
+  movdqu 80(%rsp), %xmm8
+  movdqu 96(%rsp), %xmm9
+  movdqu 112(%rsp), %xmm10
+  movdqu 128(%rsp), %xmm11
+  movdqu 144(%rsp), %xmm12
+  movdqu 160(%rsp), %xmm13
+  movdqu 176(%rsp), %xmm14
+  movdqu 192(%rsp), %xmm15
+  addq $208, %rsp
+  popq %rsi
+  popq %rdi
+  popq %rbp
+  retq
+
+.Lvodka_bridge_get3:
+  subq $40, %rsp
+  movq %rax, 32(%rsp)
+  call vodka_steam_client_get3_dispatch@PLT
+  addq $40, %rsp
+  retq
+
+.Lvodka_bridge_misc:
+  subq $40, %rsp
+  movq %rax, 32(%rsp)
+  call vodka_steam_client_misc_dispatch@PLT
+  addq $40, %rsp
+  retq
+")
+
+@[cfg(arch = "x86_64")]
+extern "C" def vodka_steam_std_stubs() -> Void
+@[cfg(arch = "x86_64")]
+extern "C" def vodka_steam_sret8_stubs() -> Void
+@[cfg(arch = "x86_64")]
+extern "C" def vodka_steam_get3_stubs() -> Void
+@[cfg(arch = "x86_64")]
+extern "C" def vodka_steam_misc_stubs() -> Void
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def std_slot_thunk(slot: Usize) -> Ptr[Void]?
+  bitcast[Ptr[Void]?](bitcast[Usize](&vodka_steam_std_stubs) + slot * 16)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def std_slot_thunk(_slot: Usize) -> Ptr[Void]?
+  nil
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def sret8_slot_thunk(slot: Usize) -> Ptr[Void]?
+  bitcast[Ptr[Void]?](bitcast[Usize](&vodka_steam_sret8_stubs) + slot * 16)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def sret8_slot_thunk(_slot: Usize) -> Ptr[Void]?
+  nil
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def get3_slot_thunk(slot: Usize) -> Ptr[Void]?
+  bitcast[Ptr[Void]?](bitcast[Usize](&vodka_steam_get3_stubs) + slot * 16)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def get3_slot_thunk(_slot: Usize) -> Ptr[Void]?
+  nil
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def misc_slot_thunk(slot: Usize) -> Ptr[Void]?
+  bitcast[Ptr[Void]?](bitcast[Usize](&vodka_steam_misc_stubs) + slot * 16)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def misc_slot_thunk(_slot: Usize) -> Ptr[Void]?
+  nil
+end
+
+# Static vtable arrays (populated lazily on first wrap_interface or init_vtables call)
+g_vtables_init: U32 = 0
+g_vtable_generic: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_client_v17: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_client_v18plus: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_user: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_friends: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_matchmaking: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_apps: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_user_stats: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_utils_v9: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_utils_v10: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+g_vtable_game_server: StaticArray[Ptr[Void]?, 128] = StaticArray[Ptr[Void]?, 128].zero()
+
+g_win_warning_hook: Ptr[Void]? = nil
+
+@[nogc]
+def sysv_warning_hook_adapter(severity: I32, msg: Ptr[U8]?) -> Void
+  if g_win_warning_hook != nil
+    f = bitcast[@[nogc] @[callconv("win64")] Fn(I32, Ptr[U8]?) -> Void](g_win_warning_hook)
+    f(severity, msg)
+  end
+end
+
+@[nogc]
+def real_vtable_slot(real_obj: Ptr[Void], slot: Usize) -> Ptr[Void]
+  vt = bitcast[Ptr[Ptr[Usize]]](real_obj).*
+  bitcast[Ptr[Void]](vt[slot])
+end
+
+@[nogc]
+def set_warning_hook_impl(proxy: Ptr[ProxyObject], hook: Ptr[Void]?, slot: Usize) -> Void
+  g_win_warning_hook = hook
+  fn_addr = real_vtable_slot(proxy.real_obj, slot)
+  f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void]?) -> Void](fn_addr)
+  cb: Ptr[Void]? = nil
+  if hook != nil
+    cb = bitcast[Ptr[Void]?](&sysv_warning_hook_adapter)
+  end
+  f(proxy.real_obj, cb)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_set_warning_hook_15(proxy: Ptr[ProxyObject], hook: Ptr[Void]?) -> Void
+  set_warning_hook_impl(proxy, hook, 15)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_set_warning_hook_16(proxy: Ptr[ProxyObject], hook: Ptr[Void]?) -> Void
+  set_warning_hook_impl(proxy, hook, 16)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_set_warning_hook_21(proxy: Ptr[ProxyObject], hook: Ptr[Void]?) -> Void
+  set_warning_hook_impl(proxy, hook, 21)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_set_warning_hook_22(proxy: Ptr[ProxyObject], hook: Ptr[Void]?) -> Void
+  set_warning_hook_impl(proxy, hook, 22)
+end
+
+@[nogc]
+def fill_generic_vtable(vt: Ptr[Ptr[Void]?]) -> Void
+  i: Usize = 0
+  while i < max_slots
+    vt[i] = std_slot_thunk(i)
+    i += 1
+  end
+end
+
+@[nogc]
+def vtable_for_kind(kind: InterfaceKind) -> Ptr[Ptr[Void]?]
+  ensure_vtables_initialized()
+  if kind == InterfaceKind.client_v17
+    return &g_vtable_client_v17[0]
+  elsif kind == InterfaceKind.client_v18plus
+    return &g_vtable_client_v18plus[0]
+  elsif kind == InterfaceKind.user
+    return &g_vtable_user[0]
+  elsif kind == InterfaceKind.friends
+    return &g_vtable_friends[0]
+  elsif kind == InterfaceKind.matchmaking
+    return &g_vtable_matchmaking[0]
+  elsif kind == InterfaceKind.apps
+    return &g_vtable_apps[0]
+  elsif kind == InterfaceKind.user_stats
+    return &g_vtable_user_stats[0]
+  elsif kind == InterfaceKind.utils_v9
+    return &g_vtable_utils_v9[0]
+  elsif kind == InterfaceKind.utils_v10
+    return &g_vtable_utils_v10[0]
+  elsif kind == InterfaceKind.game_server
+    return &g_vtable_game_server[0]
+  end
+  &g_vtable_generic[0]
+end
+
+@[nogc]
+def wrap_interface(real_ptr: Ptr[Void]?, name: u.ByteSpan) -> Ptr[Void]?
+  if real_ptr == nil
+    return nil
+  end
+  real = bitcast[Ptr[Void]](real_ptr)
+  det = detect_interface_kind(name)
+  vt = vtable_for_kind(det.kind)
+  kv = bitcast[U32](det.kind)
+
+  u.spin_lock(&g_proxy_lock)
+  i: Usize = 0
+  while i < g_proxy_count
+    if bitcast[Usize](g_proxies[i].real_obj) == bitcast[Usize](real) and g_proxies[i].kind == kv
+      res = bitcast[Ptr[Void]?](&g_proxies[i])
+      u.spin_unlock(&g_proxy_lock)
+      return res
+    end
+    i += 1
+  end
+  if g_proxy_count < max_proxies
+    idx = g_proxy_count
+    g_proxy_count += 1
+    g_proxies[idx] = ProxyObject { vtable: vt, real_obj: real, kind: kv, version: det.version }
+    res = bitcast[Ptr[Void]?](&g_proxies[idx])
+    u.spin_unlock(&g_proxy_lock)
+    return res
+  end
+  u.spin_unlock(&g_proxy_lock)
+
+  raw = u.malloc_z(sizeof[ProxyObject]())
+  if raw == nil
+    return nil
+  end
+  p = bitcast[Ptr[ProxyObject]](raw)
+  p.* = ProxyObject { vtable: vt, real_obj: real, kind: kv, version: det.version }
+  bitcast[Ptr[Void]?](raw)
+end
+
+@[export("vodka_steam_client_get3_dispatch")]
+@[used]
+@[callconv("win64")]
+@[nogc]
+def steam_client_get3_dispatch(proxy: Ptr[ProxyObject], h_user: I32, h_pipe: I32, ver_c: Ptr[U8]?, slot: Usize) -> Ptr[Void]?
+  fn_addr = real_vtable_slot(proxy.real_obj, slot)
+  f = bitcast[@[nogc] Fn(Ptr[Void], I32, I32, Ptr[U8]?) -> Ptr[Void]?](fn_addr)
+  raw = f(proxy.real_obj, h_user, h_pipe, ver_c)
+  name = u.span_cstr(ver_c)
+  wrapped = wrap_interface(raw, name)
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: ISteamClient[")
+    u.write_u64_dec_fd(2, slot.to_u64)
+    u.write_str_fd(2, "](\"")
+    u.write_bytes_fd(2, name.ptr, name.len)
+    u.write_str_fd(2, "\") -> raw=0x")
+    u.write_u64_hex_fd(2, bitcast[Usize](raw).to_u64)
+    u.write_str_fd(2, " proxy=0x")
+    u.write_u64_hex_fd(2, bitcast[Usize](wrapped).to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  wrapped
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_client_get2_slot9(proxy: Ptr[ProxyObject], h_pipe: I32, ver_c: Ptr[U8]?) -> Ptr[Void]?
+  fn_addr = real_vtable_slot(proxy.real_obj, 9)
+  f = bitcast[@[nogc] Fn(Ptr[Void], I32, Ptr[U8]?) -> Ptr[Void]?](fn_addr)
+  raw = f(proxy.real_obj, h_pipe, ver_c)
+  name = u.span_cstr(ver_c)
+  wrapped = wrap_interface(raw, name)
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: ISteamClient[9](\"")
+    u.write_bytes_fd(2, name.ptr, name.len)
+    u.write_str_fd(2, "\") -> raw=0x")
+    u.write_u64_hex_fd(2, bitcast[Usize](raw).to_u64)
+    u.write_str_fd(2, " proxy=0x")
+    u.write_u64_hex_fd(2, bitcast[Usize](wrapped).to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  wrapped
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_client_create_pipe(proxy: Ptr[ProxyObject]) -> I32
+  fn_addr = real_vtable_slot(proxy.real_obj, 0)
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](fn_addr)
+  pipe_id = f(proxy.real_obj)
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: ISteamClient::CreateSteamPipe() -> ")
+    u.write_i64_dec_fd(2, pipe_id.to_i64)
+    u.write_str_fd(2, "\n")
+  end
+  pipe_id
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_client_connect_user(proxy: Ptr[ProxyObject], h_pipe: I32) -> I32
+  fn_addr = real_vtable_slot(proxy.real_obj, 2)
+  f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](fn_addr)
+  user_id = f(proxy.real_obj, h_pipe)
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: ISteamClient::ConnectToGlobalUser(")
+    u.write_i64_dec_fd(2, h_pipe.to_i64)
+    u.write_str_fd(2, ") -> ")
+    u.write_i64_dec_fd(2, user_id.to_i64)
+    u.write_str_fd(2, "\n")
+  end
+  user_id
+end
+
+@[export("vodka_steam_client_misc_dispatch")]
+@[used]
+@[callconv("win64")]
+@[nogc]
+def steam_client_misc_dispatch(proxy: Ptr[ProxyObject], a1: Usize, a2: Usize, a3: Usize, slot: Usize) -> Usize
+  fn_addr = real_vtable_slot(proxy.real_obj, slot)
+  f = bitcast[@[nogc] Fn(Ptr[Void], Usize, Usize, Usize) -> Usize](fn_addr)
+  ret = f(proxy.real_obj, a1, a2, a3)
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: ISteamClient(v")
+    u.write_u64_dec_fd(2, proxy.version.to_u64)
+    u.write_str_fd(2, ")[")
+    u.write_u64_dec_fd(2, slot.to_u64)
+    u.write_str_fd(2, "] -> 0x")
+    u.write_u64_hex_fd(2, ret.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  ret
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_user_stats_set_stat_float(proxy: Ptr[ProxyObject], name: Ptr[U8]?, val: F32) -> U8
+  fn_addr = real_vtable_slot(proxy.real_obj, 4)
+  f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]?, F32) -> U8](fn_addr)
+  f(proxy.real_obj, name, val)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_user_stats_update_avg_rate_stat(proxy: Ptr[ProxyObject], name: Ptr[U8]?, count: F32, session_len: F64) -> U8
+  fn_addr = real_vtable_slot(proxy.real_obj, 5)
+  f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]?, F32, F64) -> U8](fn_addr)
+  f(proxy.real_obj, name, count, session_len)
+end
+
+@[nogc]
+def ensure_vtables_initialized() -> Void
+  if (&g_vtables_init).atomic_load(u.ord_acquire) != 0
+    return
+  end
+  u.spin_lock(&g_proxy_lock)
+  if g_vtables_init != 0
+    u.spin_unlock(&g_proxy_lock)
+    return
+  end
+
+  fill_generic_vtable(&g_vtable_generic[0])
+
+  fill_generic_vtable(&g_vtable_client_v17[0])
+  g_vtable_client_v17[0] = bitcast[Ptr[Void]?](&thunk_client_create_pipe)
+  g_vtable_client_v17[2] = bitcast[Ptr[Void]?](&thunk_client_connect_user)
+  g_vtable_client_v17[9] = bitcast[Ptr[Void]?](&thunk_client_get2_slot9)
+  g_vtable_client_v17[21] = bitcast[Ptr[Void]?](&thunk_set_warning_hook_21)
+  misc17: StaticArray[Usize, 14] = [1, 3, 4, 7, 19, 20, 22, 31, 32, 33, 37, 38, 39, 40]
+  i: Usize = 0
+  while i < 14
+    s = misc17[i]
+    g_vtable_client_v17[s] = misc_slot_thunk(s)
+    i += 1
+  end
+  get3_17: StaticArray[Usize, 23] = [5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 23, 24, 25, 26, 27, 28, 29, 30, 34, 35, 36]
+  i = 0
+  while i < 23
+    s = get3_17[i]
+    g_vtable_client_v17[s] = get3_slot_thunk(s)
+    i += 1
+  end
+
+  fill_generic_vtable(&g_vtable_client_v18plus[0])
+  g_vtable_client_v18plus[0] = bitcast[Ptr[Void]?](&thunk_client_create_pipe)
+  g_vtable_client_v18plus[2] = bitcast[Ptr[Void]?](&thunk_client_connect_user)
+  g_vtable_client_v18plus[9] = bitcast[Ptr[Void]?](&thunk_client_get2_slot9)
+  g_vtable_client_v18plus[22] = bitcast[Ptr[Void]?](&thunk_set_warning_hook_22)
+  misc18: StaticArray[Usize, 12] = [1, 3, 4, 7, 20, 21, 23, 32, 33, 34, 41, 42]
+  i = 0
+  while i < 12
+    s = misc18[i]
+    g_vtable_client_v18plus[s] = misc_slot_thunk(s)
+    i += 1
+  end
+  get3_18: StaticArray[Usize, 27] = [5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26, 27, 28, 29, 30, 31, 35, 36, 37, 38, 39, 40]
+  i = 0
+  while i < 27
+    s = get3_18[i]
+    g_vtable_client_v18plus[s] = get3_slot_thunk(s)
+    i += 1
+  end
+
+  fill_generic_vtable(&g_vtable_user[0])
+  g_vtable_user[2] = sret8_slot_thunk(2)
+
+  fill_generic_vtable(&g_vtable_friends[0])
+  g_vtable_friends[4] = sret8_slot_thunk(4)
+  g_vtable_friends[19] = sret8_slot_thunk(19)
+  g_vtable_friends[25] = sret8_slot_thunk(25)
+  g_vtable_friends[39] = sret8_slot_thunk(39)
+  g_vtable_friends[41] = sret8_slot_thunk(41)
+  g_vtable_friends[51] = sret8_slot_thunk(51)
+  g_vtable_friends[57] = sret8_slot_thunk(57)
+
+  fill_generic_vtable(&g_vtable_matchmaking[0])
+  g_vtable_matchmaking[12] = sret8_slot_thunk(12)
+  g_vtable_matchmaking[18] = sret8_slot_thunk(18)
+  g_vtable_matchmaking[35] = sret8_slot_thunk(35)
+
+  fill_generic_vtable(&g_vtable_apps[0])
+  g_vtable_apps[20] = sret8_slot_thunk(20)
+
+  fill_generic_vtable(&g_vtable_user_stats[0])
+  g_vtable_user_stats[1] = std_slot_thunk(2)
+  g_vtable_user_stats[2] = std_slot_thunk(1)
+  g_vtable_user_stats[3] = bitcast[Ptr[Void]?](&thunk_user_stats_set_stat_float)
+  g_vtable_user_stats[4] = std_slot_thunk(3)
+  g_vtable_user_stats[5] = bitcast[Ptr[Void]?](&thunk_user_stats_update_avg_rate_stat)
+  g_vtable_user_stats[14] = std_slot_thunk(15)
+  g_vtable_user_stats[15] = std_slot_thunk(14)
+  g_vtable_user_stats[31] = std_slot_thunk(32)
+  g_vtable_user_stats[32] = std_slot_thunk(31)
+  g_vtable_user_stats[33] = std_slot_thunk(34)
+  g_vtable_user_stats[34] = std_slot_thunk(33)
+
+  fill_generic_vtable(&g_vtable_utils_v9[0])
+  g_vtable_utils_v9[16] = bitcast[Ptr[Void]?](&thunk_set_warning_hook_16)
+
+  fill_generic_vtable(&g_vtable_utils_v10[0])
+  g_vtable_utils_v10[15] = bitcast[Ptr[Void]?](&thunk_set_warning_hook_15)
+
+  fill_generic_vtable(&g_vtable_game_server[0])
+  g_vtable_game_server[8] = sret8_slot_thunk(8)
+
+  (&g_vtables_init).atomic_store(1.to_u32, u.ord_release)
+  u.spin_unlock(&g_proxy_lock)
+end
+
+# ============================================================================
+# Callback ABI Repacker (Linux pack(4) <-> Win64 pack(8))
+# ============================================================================
+
+@[thread_local]
+g_repack_buf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+
+@[nogc]
+def win64_callback_size(i_callback: I32, linux_sz: U32) -> U32
+  if i_callback == 304 or i_callback == 336 or i_callback == 343 or i_callback == 1104 or i_callback == 1203
+    if linux_sz == 12
+      return 16
+    end
+    return linux_sz
+  elsif i_callback == 334 or i_callback == 504 or i_callback == 505 or i_callback == 512 or i_callback == 1105
+    if linux_sz == 20
+      return 24
+    end
+    return linux_sz
+  elsif i_callback == 506
+    if linux_sz == 28
+      return 32
+    end
+    return linux_sz
+  elsif i_callback == 1103
+    if linux_sz == 148
+      return 152
+    end
+    return linux_sz
+  elsif i_callback == 143 or i_callback == 1101
+    if linux_sz == 20
+      return 24
+    end
+    return linux_sz
+  elsif i_callback == 344 or i_callback == 345
+    if linux_sz == 16
+      return 24
+    end
+    return linux_sz
+  elsif i_callback == 513
+    if linux_sz == 12
+      return 16
+    end
+    return linux_sz
+  elsif i_callback == 1106
+    if linux_sz == 28
+      return 32
+    end
+    return linux_sz
+  end
+  linux_sz
+end
+
+@[nogc]
+def linux_callback_size(i_callback: I32, win64_sz: I32) -> I32
+  if i_callback == 304 or i_callback == 336 or i_callback == 343 or i_callback == 513 or i_callback == 1104 or i_callback == 1203
+    if win64_sz == 16
+      return 12
+    end
+    return win64_sz
+  elsif i_callback == 143 or i_callback == 334 or i_callback == 504 or i_callback == 505 or i_callback == 512 or i_callback == 1101 or i_callback == 1105
+    if win64_sz == 24
+      return 20
+    end
+    return win64_sz
+  elsif i_callback == 344 or i_callback == 345
+    if win64_sz == 24
+      return 16
+    end
+    return win64_sz
+  elsif i_callback == 506 or i_callback == 1106
+    if win64_sz == 32
+      return 28
+    end
+    return win64_sz
+  elsif i_callback == 1103
+    if win64_sz == 152
+      return 148
+    end
+    return win64_sz
+  end
+  win64_sz
+end
+
+@[nogc]
+def repack_linux_to_win64_callback(i_callback: I32, src: Ptr[U8], src_len: Usize, dst: Ptr[U8], dst_len: Usize, out_len: Ptr[I32]) -> Bool
+  if i_callback == 304 or i_callback == 336 or i_callback == 343 or i_callback == 1104 or i_callback == 1203
+    if src_len == 12 and dst_len >= 16
+      u.zero_bytes(dst, 16)
+      u.copy_bytes(dst, src, 12)
+      out_len.* = 16
+      return true
+    end
+  elsif i_callback == 334 or i_callback == 504 or i_callback == 505 or i_callback == 512 or i_callback == 1105
+    if src_len == 20 and dst_len >= 24
+      u.zero_bytes(dst, 24)
+      u.copy_bytes(dst, src, 20)
+      out_len.* = 24
+      return true
+    end
+  elsif i_callback == 506
+    if src_len == 28 and dst_len >= 32
+      u.zero_bytes(dst, 32)
+      u.copy_bytes(dst, src, 28)
+      out_len.* = 32
+      return true
+    end
+  elsif i_callback == 1103
+    if src_len == 148 and dst_len >= 152
+      u.zero_bytes(dst, 152)
+      u.copy_bytes(dst, src, 148)
+      out_len.* = 152
+      return true
+    end
+  elsif i_callback == 143 or i_callback == 1101
+    if src_len == 20 and dst_len >= 24
+      u.zero_bytes(dst, 24)
+      u.copy_bytes(dst, src, 12)
+      u.copy_bytes(u.ptr_add_u8(dst, 16), u.ptr_add_u8(src, 12), 8)
+      out_len.* = 24
+      return true
+    end
+  elsif i_callback == 344 or i_callback == 345
+    if src_len == 16 and dst_len >= 24
+      u.zero_bytes(dst, 24)
+      u.copy_bytes(dst, src, 4)
+      u.copy_bytes(u.ptr_add_u8(dst, 8), u.ptr_add_u8(src, 4), 12)
+      out_len.* = 24
+      return true
+    end
+  elsif i_callback == 513
+    if src_len == 12 and dst_len >= 16
+      u.zero_bytes(dst, 16)
+      u.copy_bytes(dst, src, 4)
+      u.copy_bytes(u.ptr_add_u8(dst, 8), u.ptr_add_u8(src, 4), 8)
+      out_len.* = 16
+      return true
+    end
+  elsif i_callback == 1106
+    if src_len == 28 and dst_len >= 32
+      u.zero_bytes(dst, 32)
+      u.copy_bytes(dst, src, 4)
+      u.copy_bytes(u.ptr_add_u8(dst, 8), u.ptr_add_u8(src, 4), 24)
+      out_len.* = 32
+      return true
+    end
+  elsif i_callback == 703
+    if src_len == 16 and dst_len >= 16
+      inner_cb = u.read_i32_le(src, 8)
+      inner_sz = u.read_u32_le(src, 12)
+      adj = win64_callback_size(inner_cb, inner_sz)
+      if adj != inner_sz
+        u.copy_bytes(dst, src, 16)
+        u.write_u32_le(dst, 12, adj)
+        out_len.* = 16
+        return true
+      end
+    end
+  end
+  false
+end
+
+# ============================================================================
+# Synthetic / Host-Mapped PE Image & Exports for steamclient64.dll
+# ============================================================================
+
+@[callconv("win64")]
+@[nogc]
+def thunk_breakpad_noop() -> Void
+  return
+end
+
+@[nogc]
+def sorted_export_name(idx: Usize) -> String
+  if idx == 0
+    return "Breakpad_SteamMiniDumpInit"
+  elsif idx == 1
+    return "Breakpad_SteamSetSteamID"
+  elsif idx == 2
+    return "Breakpad_SteamWriteMiniDumpSetComment"
+  elsif idx == 3
+    return "Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId"
+  elsif idx == 4
+    return "CreateInterface"
+  elsif idx == 5
+    return "Steam_BConnected"
+  elsif idx == 6
+    return "Steam_BGetCallback"
+  elsif idx == 7
+    return "Steam_BLoggedOn"
+  elsif idx == 8
+    return "Steam_BReleaseSteamPipe"
+  elsif idx == 9
+    return "Steam_ConnectToGlobalUser"
+  elsif idx == 10
+    return "Steam_CreateGlobalUser"
+  elsif idx == 11
+    return "Steam_CreateLocalUser"
+  elsif idx == 12
+    return "Steam_CreateSteamPipe"
+  elsif idx == 13
+    return "Steam_FreeLastCallback"
+  elsif idx == 14
+    return "Steam_GetAPICallResult"
+  elsif idx == 15
+    return "Steam_LogOff"
+  elsif idx == 16
+    return "Steam_LogOn"
+  elsif idx == 17
+    return "Steam_ReleaseThreadLocalMemory"
+  elsif idx == 18
+    return "Steam_ReleaseUser"
+  elsif idx == 19
+    return "Steam_RunCallbacks"
+  end
+  ""
+end
+
+@[nogc]
+def export_target_addr(idx: Usize) -> Usize
+  if idx == 4
+    return bitcast[Usize](&thunk_create_interface)
+  elsif idx == 5
+    return bitcast[Usize](&thunk_steam_b_connected)
+  elsif idx == 6
+    return bitcast[Usize](&thunk_steam_b_get_callback)
+  elsif idx == 7
+    return bitcast[Usize](&thunk_steam_b_logged_on)
+  elsif idx == 8
+    return bitcast[Usize](&thunk_steam_release_pipe)
+  elsif idx == 9
+    return bitcast[Usize](&thunk_steam_connect_global_user)
+  elsif idx == 10
+    return bitcast[Usize](&thunk_steam_create_global_user)
+  elsif idx == 11
+    return bitcast[Usize](&thunk_steam_create_local_user)
+  elsif idx == 12
+    return bitcast[Usize](&thunk_steam_create_pipe)
+  elsif idx == 13
+    return bitcast[Usize](&thunk_steam_free_last_callback)
+  elsif idx == 14
+    return bitcast[Usize](&thunk_steam_get_api_call_result)
+  elsif idx == 15
+    return bitcast[Usize](&thunk_steam_log_off)
+  elsif idx == 16
+    return bitcast[Usize](&thunk_steam_log_on)
+  elsif idx == 17
+    return bitcast[Usize](&thunk_steam_release_tls)
+  elsif idx == 18
+    return bitcast[Usize](&thunk_steam_release_user)
+  elsif idx == 19
+    return bitcast[Usize](&thunk_steam_run_callbacks)
+  end
+  bitcast[Usize](&thunk_breakpad_noop)
+end
+
+@[nogc]
+def write_win64_tail_stub(dst: Ptr[U8], tgt: U64) -> Void
+  dst[0] = 0x48
+  dst[1] = 0x83
+  dst[2] = 0xEC
+  dst[3] = 0x28
+  dst[4] = 0x48
+  dst[5] = 0xB8
+  u.write_u64_le(dst, 6, tgt)
+  dst[14] = 0x48
+  dst[15] = 0x83
+  dst[16] = 0xC4
+  dst[17] = 0x28
+  dst[18] = 0xFF
+  dst[19] = 0xE0
+end
+
+@[nogc]
+def populate_synthetic_pe_image(img: Ptr[U8], img_len: Usize, image_base: U64) -> Void
+  u.zero_bytes(img, img_len)
+
+  u.write_u16_le(img, 0x00, pe.dos_magic)
+  u.write_u32_le(img, 0x3C, 0x80)
+  u.write_u32_le(img, 0x80, pe.pe_signature)
+
+  fh = pe.FileHeader {
+    machine: pe.machine_amd64,
+    number_of_sections: 2,
+    time_date_stamp: 0x65400000,
+    pointer_to_symbol_table: 0,
+    number_of_symbols: 0,
+    size_of_optional_header: 0xF0,
+    characteristics: 0x2022
+  }
+  u.copy_bytes(u.ptr_add_u8(img, 0x84), bitcast[Ptr[U8]](&fh), sizeof[pe.FileHeader]())
+
+  opt_off: Usize = 0x84 + sizeof[pe.FileHeader]()
+  u.write_u16_le(img, opt_off + 0, pe.pe64_magic)
+  img[opt_off + 2] = 14
+  u.write_u32_le(img, opt_off + 4, 0x1000)
+  u.write_u32_le(img, opt_off + 8, 0x1000)
+  u.write_u32_le(img, opt_off + 16, 0x1F00)
+  u.write_u32_le(img, opt_off + 20, 0x1000)
+  u.write_u64_le(img, opt_off + 24, image_base)
+  u.write_u32_le(img, opt_off + 32, 0x1000)
+  u.write_u32_le(img, opt_off + 36, 0x0200)
+  u.write_u16_le(img, opt_off + 40, 6.to_u16)
+  u.write_u16_le(img, opt_off + 48, 6.to_u16)
+  u.write_u32_le(img, opt_off + 56, steamclient64_image_size.to_u32)
+  u.write_u32_le(img, opt_off + 60, 0x0400)
+  u.write_u16_le(img, opt_off + 68, 2.to_u16)
+  u.write_u16_le(img, opt_off + 70, 0x0160.to_u16)
+  u.write_u32_le(img, opt_off + 108, 16)
+  u.write_u32_le(img, opt_off + 112, 0x2000)
+  u.write_u32_le(img, opt_off + 116, 0x0800)
+
+  sec_off = opt_off + 0xF0
+  sec_text = pe.SectionHeader {
+    name: [46.to_u8, 116.to_u8, 101.to_u8, 120.to_u8, 116.to_u8, 0.to_u8, 0.to_u8, 0.to_u8],
+    virtual_size: 0x1000,
+    virtual_address: 0x1000,
+    size_of_raw_data: 0x1000,
+    pointer_to_raw_data: 0x1000,
+    pointer_to_relocations: 0,
+    pointer_to_linenumbers: 0,
+    number_of_relocations: 0,
+    number_of_linenumbers: 0,
+    characteristics: pe.scn_mem_read | pe.scn_mem_execute | 0x00000020
+  }
+  sec_rdata = pe.SectionHeader {
+    name: [46.to_u8, 114.to_u8, 100.to_u8, 97.to_u8, 116.to_u8, 97.to_u8, 0.to_u8, 0.to_u8],
+    virtual_size: 0x1000,
+    virtual_address: 0x2000,
+    size_of_raw_data: 0x1000,
+    pointer_to_raw_data: 0x2000,
+    pointer_to_relocations: 0,
+    pointer_to_linenumbers: 0,
+    number_of_relocations: 0,
+    number_of_linenumbers: 0,
+    characteristics: pe.scn_mem_read | 0x00000040
+  }
+  sh_sz = sizeof[pe.SectionHeader]()
+  u.copy_bytes(u.ptr_add_u8(img, sec_off), bitcast[Ptr[U8]](&sec_text), sh_sz)
+  u.copy_bytes(u.ptr_add_u8(img, sec_off + sh_sz), bitcast[Ptr[U8]](&sec_rdata), sh_sz)
+
+  k: Usize = 0x1000
+  while k < 0x2000
+    img[k] = 0xCC
+    k += 1
+  end
+  if Target.arch == "x86_64"
+    ei: Usize = 0
+    while ei < 20
+      write_win64_tail_stub(u.ptr_add_u8(img, 0x1000 + ei * 32), export_target_addr(ei).to_u64)
+      ei += 1
+    end
+    img[0x1F00] = 0xB8
+    u.write_u32_le(img, 0x1F01, 1)
+    img[0x1F05] = 0xC3
+  end
+
+  exp = pe.ExportDirectory {
+    characteristics: 0,
+    time_date_stamp: 0x65400000,
+    major_version: 0,
+    minor_version: 0,
+    name_rva: 0x2200,
+    ordinal_base: 1,
+    number_of_functions: 20,
+    number_of_names: 20,
+    address_of_functions: 0x2040,
+    address_of_names: 0x2100,
+    address_of_name_ordinals: 0x2180
+  }
+  u.copy_bytes(u.ptr_add_u8(img, 0x2000), bitcast[Ptr[U8]](&exp), sizeof[pe.ExportDirectory]())
+  dll_str = "steamclient64.dll"
+  u.copy_bytes(u.ptr_add_u8(img, 0x2200), dll_str.cstr, dll_str.len)
+  img[0x2200 + dll_str.len] = 0
+
+  str_cursor: Usize = 0x2220
+  si: Usize = 0
+  while si < 20
+    ename = sorted_export_name(si)
+    fn_rva = (0x1000 + si * 32).to_u32
+    u.write_u32_le(img, 0x2040 + si * 4, fn_rva)
+    u.write_u32_le(img, 0x2100 + si * 4, str_cursor.to_u32)
+    u.write_u16_le(img, 0x2180 + si * 2, si.to_u16)
+    u.copy_bytes(u.ptr_add_u8(img, str_cursor), ename.cstr, ename.len)
+    img[str_cursor + ename.len] = 0
+    str_cursor += ename.len + 1
+    si += 1
+  end
+end
+
+@[nogc]
+def read_posix_file_alloc(posix_path: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  pz_opt = u.alloc_cstr(posix_path.ptr, posix_path.len)
+  if pz_opt == nil
+    return nil
+  end
+  fd = u.open(bitcast[Ptr[U8]](pz_opt), o_rdonly, 0)
+  u.free(bitcast[Ptr[Void]?](pz_opt))
+  if fd < 0
+    return nil
+  end
+  end_pos = u.lseek(fd, 0, 2)
+  if end_pos <= 0 or end_pos > 128 * 1024 * 1024
+    _ = u.close(fd)
+    return nil
+  end
+  _ = u.lseek(fd, 0, 0)
+  sz = end_pos.to_usize
+  buf_opt = u.malloc(sz)
+  if buf_opt == nil
+    _ = u.close(fd)
+    return nil
+  end
+  buf = bitcast[Ptr[U8]](buf_opt)
+  off: Usize = 0
+  while off < sz
+    n = u.read(fd, u.ptr_add_u8(buf, off), sz - off)
+    if n <= 0
+      _ = u.close(fd)
+      u.free(buf_opt)
+      return nil
+    end
+    off += n.to_usize
+  end
+  _ = u.close(fd)
+  out_len.* = sz
+  bitcast[Ptr[U8]?](buf)
+end
+
+@[nogc]
+def try_map_prefix_steamclient_pe_locked() -> Bool
+  raw_opt: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  plen: Usize = 0
+  p_opt = path_mod.win32_to_posix_alloc(u.span_str("C:\\Program Files (x86)\\Steam\\steamclient64.dll"), nil, &plen)
+  if p_opt != nil
+    raw_opt = read_posix_file_alloc(u.ByteSpan { ptr: p_opt, len: plen }, &raw_len)
+    u.free(bitcast[Ptr[Void]?](p_opt))
+  end
+  rel_so = "linux64/steamclient.so"
+  if raw_opt == nil and g_so_path_len > rel_so.len
+    root_len = g_so_path_len - rel_so.len
+    suf = "legacycompat/steamclient64.dll"
+    if root_len + suf.len < 512
+      cand = StaticArray[U8, 512].zero()
+      u.copy_bytes(&cand[0], &g_so_path_buf[0], root_len)
+      u.copy_bytes(&cand[root_len], suf.cstr, suf.len)
+      raw_opt = read_posix_file_alloc(u.ByteSpan { ptr: bitcast[Ptr[U8]?](&cand[0]), len: root_len + suf.len }, &raw_len)
+    end
+  end
+  if raw_opt == nil
+    return false
+  end
+  raw = bitcast[Ptr[U8]](raw_opt)
+  info = pe.parse_pe_headers(raw_opt, raw_len)
+  if info.status != pe.pe_ok or !info.is_64bit or info.machine != pe.machine_amd64 or info.size_of_image < 0x2000
+    u.free(bitcast[Ptr[Void]?](raw_opt))
+    return false
+  end
+
+  page_mask: Usize = (0.to_usize - 1.to_usize) ^ 0xFFF
+  map_sz = (info.size_of_image.to_usize + 0xFFF) & page_mask
+  hint = steamclient64_hmodule
+  if info.image_base >= 0x10000
+    hint = info.image_base.to_usize
+  end
+  mapped = u.mmap(bitcast[Ptr[Void]?](hint), map_sz, prot_read | prot_write, map_private | u.posix_map_anon, -1, 0)
+  if mapped == map_failed or mapped == 0
+    mapped = u.mmap(bitcast[Ptr[Void]?](steamclient64_hmodule), map_sz, prot_read | prot_write, map_private | u.posix_map_anon, -1, 0)
+  end
+  if mapped == map_failed or mapped == 0
+    mapped = u.mmap(nil, map_sz, prot_read | prot_write, map_private | u.posix_map_anon, -1, 0)
+    if mapped == map_failed or mapped == 0
+      u.free(bitcast[Ptr[Void]?](raw_opt))
+      return false
+    end
+  end
+
+  img = bitcast[Ptr[U8]](mapped)
+  u.zero_bytes(img, map_sz)
+  hdr_copy = u.min_usize(info.size_of_headers.to_usize, u.min_usize(raw_len, map_sz))
+  if hdr_copy > 0
+    u.copy_bytes(img, raw, hdr_copy)
+  end
+
+  si: Usize = 0
+  while si < info.section_count.to_usize
+    sec = pe.SectionHeader {}
+    if pe.get_section(raw, raw_len, &info, si, &sec) == pe.pe_ok and sec.size_of_raw_data > 0
+      dst_off = sec.virtual_address.to_usize
+      src_off = sec.pointer_to_raw_data.to_usize
+      if src_off < raw_len and dst_off < map_sz
+        clen = u.min_usize(sec.size_of_raw_data.to_usize, u.min_usize(raw_len - src_off, map_sz - dst_off))
+        if clen > 0
+          u.copy_bytes(u.ptr_add_u8(img, dst_off), u.ptr_add_u8(raw, src_off), clen)
+        end
+      end
+    end
+    si += 1
+  end
+
+  applied: Usize = 0
+  _ = pe.apply_base_relocations(bitcast[Ptr[U8]?](img), info.size_of_image.to_usize, &info, mapped.to_u64, &applied)
+
+  ei: Usize = 0
+  while ei < 20
+    ename = sorted_export_name(ei)
+    res = pe.resolve_export(bitcast[Ptr[U8]?](img), info.size_of_image.to_usize, &info, u.span_str(ename))
+    if res.status == pe.pe_ok and res.kind == 1
+      if res.rva.to_usize + 20 <= info.size_of_image.to_usize and Target.arch == "x86_64"
+        write_win64_tail_stub(u.ptr_add_u8(img, res.rva.to_usize), export_target_addr(ei).to_u64)
+        g_export_addrs[ei] = mapped + res.rva.to_usize
+      end
+    end
+    ei += 1
+  end
+
+  hdr_pages = (u.max_i32(info.size_of_headers.to_i32, 1).to_usize + 0xFFF) & page_mask
+  _ = u.mprotect(bitcast[Ptr[Void]](mapped), u.min_usize(hdr_pages, map_sz), prot_read)
+
+  si = 0
+  while si < info.section_count.to_usize
+    sec = pe.SectionHeader {}
+    if pe.get_section(raw, raw_len, &info, si, &sec) == pe.pe_ok
+      span = sec.virtual_size
+      if sec.size_of_raw_data > span
+        span = sec.size_of_raw_data
+      end
+      if span > 0
+        page_start = (mapped + sec.virtual_address.to_usize) & page_mask
+        page_end = u.min_usize(mapped + map_sz, (mapped + sec.virtual_address.to_usize + span.to_usize + 0xFFF) & page_mask)
+        if page_end > page_start
+          prot = prot_read
+          if (sec.characteristics & pe.scn_mem_write) != 0
+            prot |= prot_write
+          end
+          if (sec.characteristics & pe.scn_mem_execute) != 0
+            prot |= prot_exec
+          end
+          _ = u.mprotect(bitcast[Ptr[Void]](page_start), page_end - page_start, prot)
+        end
+      end
+    end
+    si += 1
+  end
+
+  u.free(bitcast[Ptr[Void]?](raw_opt))
+  g_hmodule_base = mapped
+  g_hmodule_size = map_sz
+  _ = u.bump_vm_epoch()
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: mapped prefix steamclient64.dll at 0x")
+    u.write_u64_hex_fd(2, mapped.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  true
+end
+
+@[nogc]
+def ensure_synthetic_pe_image_locked() -> Bool
+  if g_hmodule_base != 0
+    return true
+  end
+  if try_map_prefix_steamclient_pe_locked()
+    return true
+  end
+  mapped = u.mmap(bitcast[Ptr[Void]?](steamclient64_hmodule), steamclient64_image_size, prot_read | prot_write, map_private | u.posix_map_anon, -1, 0)
+  if mapped == map_failed or mapped == 0
+    mapped = u.mmap(nil, steamclient64_image_size, prot_read | prot_write, map_private | u.posix_map_anon, -1, 0)
+    if mapped == map_failed or mapped == 0
+      return false
+    end
+  end
+  populate_synthetic_pe_image(bitcast[Ptr[U8]](mapped), steamclient64_image_size, mapped.to_u64)
+  if Target.arch == "x86_64"
+    i: Usize = 0
+    while i < 20
+      g_export_addrs[i] = mapped + 0x1000 + i * 32
+      i += 1
+    end
+  end
+  _ = u.mprotect(bitcast[Ptr[Void]](mapped), 0x1000, prot_read)
+  _ = u.mprotect(bitcast[Ptr[Void]](mapped + 0x1000), 0x1000, prot_read | prot_exec)
+  _ = u.mprotect(bitcast[Ptr[Void]](mapped + 0x2000), steamclient64_image_size - 0x2000, prot_read)
+  g_hmodule_base = mapped
+  g_hmodule_size = steamclient64_image_size
+  _ = u.bump_vm_epoch()
+  true
+end
+
+@[nogc]
+def ensure_loaded() -> Bool
+  u.spin_lock(&g_lock)
+  if g_loaded
+    ok = g_host.dl != nil
+    u.spin_unlock(&g_lock)
+    return ok
+  end
+  probe_host_path_locked()
+  if !g_avail or g_so_path_len == 0
+    u.spin_unlock(&g_lock)
+    return false
+  end
+  g_loaded = true
+  dl = u.dlopen(bitcast[Ptr[U8]?](&g_so_path_buf[0]), rtld_now | rtld_local)
+  if dl == nil
+    u.spin_unlock(&g_lock)
+    if trace_enabled()
+      u.write_str_fd(2, "vodka-steam: dlopen failed\n")
+    end
+    return false
+  end
+  g_host = HostSteamLib {
+    dl: dl,
+    create_interface: u.dlsym(dl, "CreateInterface".cstr),
+    b_get_callback: u.dlsym(dl, "Steam_BGetCallback".cstr),
+    free_last_callback: u.dlsym(dl, "Steam_FreeLastCallback".cstr),
+    get_api_call_result: u.dlsym(dl, "Steam_GetAPICallResult".cstr),
+    release_tls: u.dlsym(dl, "Steam_ReleaseThreadLocalMemory".cstr),
+    create_pipe: u.dlsym(dl, "Steam_CreateSteamPipe".cstr),
+    release_pipe: u.dlsym(dl, "Steam_BReleaseSteamPipe".cstr),
+    connect_global_user: u.dlsym(dl, "Steam_ConnectToGlobalUser".cstr),
+    create_global_user: u.dlsym(dl, "Steam_CreateGlobalUser".cstr),
+    create_local_user: u.dlsym(dl, "Steam_CreateLocalUser".cstr),
+    release_user: u.dlsym(dl, "Steam_ReleaseUser".cstr),
+    b_connected: u.dlsym(dl, "Steam_BConnected".cstr),
+    b_logged_on: u.dlsym(dl, "Steam_BLoggedOn".cstr),
+    log_on: u.dlsym(dl, "Steam_LogOn".cstr),
+    log_off: u.dlsym(dl, "Steam_LogOff".cstr),
+    run_callbacks: u.dlsym(dl, "Steam_RunCallbacks".cstr)
+  }
+  if g_host.create_interface != nil
+    _ = ensure_synthetic_pe_image_locked()
+  end
+  ok_ci = g_host.create_interface != nil
+  u.spin_unlock(&g_lock)
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: loaded host steamclient.so hmod=0x")
+    u.write_u64_hex_fd(2, g_hmodule_base.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  ok_ci
+end
+
+# ============================================================================
+# Exported Win64 Thunks for synthetic steamclient64.dll
+# ============================================================================
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_interface(name_c: Ptr[U8]?, ret_code: Ptr[I32]?) -> Ptr[Void]?
+  if !ensure_loaded() or g_host.create_interface == nil or name_c == nil
+    if ret_code != nil
+      bitcast[Ptr[I32]](ret_code).* = 1
+    end
+    return nil
+  end
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[I32]?) -> Ptr[Void]?](g_host.create_interface)
+  nc = bitcast[Ptr[U8]](name_c)
+  raw = f(nc, ret_code)
+  name = u.span_cstr(name_c)
+  wrapped = wrap_interface(raw, name)
+  if trace_enabled()
+    rc_val: I32 = 0
+    if ret_code != nil
+      rc_val = bitcast[Ptr[I32]](ret_code).*
+    end
+    u.write_str_fd(2, "vodka-steam: CreateInterface(\"")
+    u.write_bytes_fd(2, name.ptr, name.len)
+    u.write_str_fd(2, "\") -> raw=0x")
+    u.write_u64_hex_fd(2, bitcast[Usize](raw).to_u64)
+    u.write_str_fd(2, " proxy=0x")
+    u.write_u64_hex_fd(2, bitcast[Usize](wrapped).to_u64)
+    u.write_str_fd(2, " rc=")
+    u.write_i64_dec_fd(2, rc_val.to_i64)
+    u.write_str_fd(2, "\n")
+  end
+  wrapped
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_b_get_callback(pipe: I32, msg: Ptr[CallbackMsg]?) -> U8
+  if msg == nil or !ensure_loaded() or g_host.b_get_callback == nil
+    return 0
+  end
+  m = bitcast[Ptr[CallbackMsg]](msg)
+  f = bitcast[@[nogc] Fn(I32, Ptr[CallbackMsg]) -> U8](g_host.b_get_callback)
+  ok = f(pipe, m)
+  if ok != 0
+    if m.pub_param != nil and m.cub_param > 0 and m.cub_param.to_usize <= 512
+      new_len = m.cub_param
+      if repack_linux_to_win64_callback(m.i_callback, bitcast[Ptr[U8]](m.pub_param), m.cub_param.to_usize, &g_repack_buf[0], 512, &new_len)
+        m.pub_param = bitcast[Ptr[U8]?](&g_repack_buf[0])
+        m.cub_param = new_len
+      end
+    end
+    if trace_enabled()
+      u.write_str_fd(2, "vodka-steam: Steam_BGetCallback(pipe=")
+      u.write_i64_dec_fd(2, pipe.to_i64)
+      u.write_str_fd(2, ") -> id=")
+      u.write_i64_dec_fd(2, m.i_callback.to_i64)
+      u.write_str_fd(2, " size=")
+      u.write_i64_dec_fd(2, m.cub_param.to_i64)
+      u.write_str_fd(2, "\n")
+    end
+  end
+  ok
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_free_last_callback(pipe: I32) -> Void
+  if !ensure_loaded() or g_host.free_last_callback == nil
+    return
+  end
+  f = bitcast[@[nogc] Fn(I32) -> Void](g_host.free_last_callback)
+  f(pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_get_api_call_result(pipe: I32, call_handle: U64, out_buf: Ptr[U8]?, cub_callback: I32, i_callback_expected: I32, pb_failed: Ptr[U8]?) -> U8
+  if !ensure_loaded() or g_host.get_api_call_result == nil
+    return 0
+  end
+  f = bitcast[@[nogc] Fn(I32, U64, Ptr[Void]?, I32, I32, Ptr[U8]?) -> U8](g_host.get_api_call_result)
+  linux_sz = linux_callback_size(i_callback_expected, cub_callback)
+  if linux_sz != cub_callback and out_buf != nil and linux_sz > 0 and linux_sz <= 512
+    tmp = StaticArray[U8, 512].zero()
+    ok = f(pipe, call_handle, bitcast[Ptr[Void]?](&tmp[0]), linux_sz, i_callback_expected, pb_failed)
+    if ok != 0
+      new_len = cub_callback
+      _ = repack_linux_to_win64_callback(i_callback_expected, &tmp[0], linux_sz.to_usize, bitcast[Ptr[U8]](out_buf), cub_callback.to_usize, &new_len)
+    end
+    return ok
+  end
+  f(pipe, call_handle, bitcast[Ptr[Void]?](out_buf), cub_callback, i_callback_expected, pb_failed)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_release_tls(thread_exit: I32) -> Void
+  if !ensure_loaded() or g_host.release_tls == nil
+    return
+  end
+  bitcast[@[nogc] Fn(I32) -> Void](g_host.release_tls)(thread_exit)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_create_pipe() -> I32
+  if !ensure_loaded() or g_host.create_pipe == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn() -> I32](g_host.create_pipe)()
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_release_pipe(pipe: I32) -> U8
+  if !ensure_loaded() or g_host.release_pipe == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn(I32) -> U8](g_host.release_pipe)(pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_connect_global_user(pipe: I32) -> I32
+  if !ensure_loaded() or g_host.connect_global_user == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn(I32) -> I32](g_host.connect_global_user)(pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_create_global_user(pipe: Ptr[I32]?) -> I32
+  if !ensure_loaded() or g_host.create_global_user == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn(Ptr[I32]?) -> I32](g_host.create_global_user)(pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_create_local_user(pipe: Ptr[I32]?, acct_type: I32) -> I32
+  if !ensure_loaded() or g_host.create_local_user == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn(Ptr[I32]?, I32) -> I32](g_host.create_local_user)(pipe, acct_type)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_release_user(pipe: I32, user: I32) -> Void
+  if !ensure_loaded() or g_host.release_user == nil
+    return
+  end
+  bitcast[@[nogc] Fn(I32, I32) -> Void](g_host.release_user)(pipe, user)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_b_connected(user: I32, pipe: I32) -> U8
+  if !ensure_loaded() or g_host.b_connected == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn(I32, I32) -> U8](g_host.b_connected)(user, pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_b_logged_on(user: I32, pipe: I32) -> U8
+  if !ensure_loaded() or g_host.b_logged_on == nil
+    return 0
+  end
+  bitcast[@[nogc] Fn(I32, I32) -> U8](g_host.b_logged_on)(user, pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_log_on(user: I32, pipe: I32, steam_id: U64) -> Void
+  if !ensure_loaded() or g_host.log_on == nil
+    return
+  end
+  bitcast[@[nogc] Fn(I32, I32, U64) -> Void](g_host.log_on)(user, pipe, steam_id)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_log_off(user: I32, pipe: I32) -> Void
+  if !ensure_loaded() or g_host.log_off == nil
+    return
+  end
+  bitcast[@[nogc] Fn(I32, I32) -> Void](g_host.log_off)(user, pipe)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_steam_run_callbacks(pipe: I32, is_server: I32) -> Void
+  if !ensure_loaded() or g_host.run_callbacks == nil
+    return
+  end
+  bitcast[@[nogc] Fn(I32, I32) -> Void](g_host.run_callbacks)(pipe, is_server)
+end
+
+@[nogc]
+def resolve_export(name: u.ByteSpan) -> Usize?
+  i: Usize = 0
+  while i < 20
+    if u.eql_lit(name, sorted_export_name(i))
+      if g_export_addrs[i] != 0
+        return g_export_addrs[i]
+      end
+      if g_hmodule_base != 0 and Target.arch == "x86_64"
+        return g_hmodule_base + 0x1000 + i * 32
+      end
+      return export_target_addr(i)
+    end
+    i += 1
+  end
+  if trace_enabled()
+    u.write_str_fd(2, "vodka-steam: unresolved steamclient64 export \"")
+    u.write_bytes_fd(2, name.ptr, name.len)
+    u.write_str_fd(2, "\"\n")
+  end
+  nil
+end
+
+@[nogc]
+def owns_address(addr: Usize) -> Bool
+  if addr == 0
+    return false
+  end
+  if contains_image_address(addr) or addr == steamclient64_hmodule
+    return true
+  end
+  i: Usize = 0
+  while i < 20
+    if addr == export_target_addr(i)
+      return true
+    end
+    i += 1
+  end
+  proxies_start = bitcast[Usize](&g_proxies[0])
+  addr >= proxies_start and addr < proxies_start + sizeof[ProxyObject]() * max_proxies
+end

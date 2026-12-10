@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for User32 (types, lifecycle, cursor, msg_queue) and Host (display_probe, window_icon).
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/user32/types" as u32_types
+import "ntdll/user32/lifecycle" as lifecycle
+import "ntdll/user32/cursor" as cursor
+import "ntdll/user32/msg_queue" as msg_queue
+import "ntdll/host/display_probe" as display_probe
+import "ntdll/host/window_icon" as window_icon
+
+def test_window_lifecycle_primary_classification() -> Void
+  helper = lifecycle.create(false, false, 32, 32)
+  test.assert_eq_u64(helper.role.to_u8.to_u64, lifecycle.WindowRole.helper_probe.to_u8.to_u64, "helper role")
+  test.assert_eq_bool(helper.is_interactive_primary(), false, "helper not primary")
+
+  main_win = lifecycle.create(false, true, 1920, 1080)
+  test.assert_eq_u64(main_win.role.to_u8.to_u64, lifecycle.WindowRole.interactive.to_u8.to_u64, "main role")
+  test.assert_eq_u64(main_win.phase.to_u8.to_u64, lifecycle.WindowPhase.shown.to_u8.to_u64, "main phase")
+  main_win.on_surface_bound(true, 1920, 1080)
+  test.assert_eq_bool(main_win.is_interactive_primary(), true, "main primary after bound")
+
+  main_win.on_show(false)
+  test.assert_eq_u64(main_win.phase.to_u8.to_u64, lifecycle.WindowPhase.hidden.to_u8.to_u64, "main phase hidden")
+  test.assert_eq_bool(main_win.is_interactive_primary(), true, "main primary stays across SW_HIDE")
+  test.assert_eq_bool(main_win.on_destroy(), true, "main destroy returns true")
+  test.assert_eq_bool(main_win.is_interactive_primary(), false, "destroyed not primary")
+
+  wgl_probe = lifecycle.create(false, false, 10, 10)
+  wgl_probe.on_surface_bound(false, 10, 10)
+  wgl_probe.on_presented(10, 10)
+  test.assert_eq_bool(wgl_probe.is_interactive_primary(), false, "probe never primary")
+  test.assert_eq_bool(wgl_probe.on_destroy(), false, "probe destroy false")
+
+  msg_only = lifecycle.create(true, true, 800, 600)
+  msg_only.on_surface_bound(true, 800, 600)
+  test.assert_eq_bool(msg_only.is_interactive_primary(), false, "msg_only never primary")
+  test.assert_eq_bool(msg_only.on_destroy(), false, "msg_only destroy false")
+end
+
+def test_standard_cursors_and_cur_parsing() -> Void
+  arrow = cursor.cursor_handle_from_resource_id(32512)
+  ibeam = cursor.cursor_handle_from_resource_id(32513)
+  hand = cursor.cursor_handle_from_resource_id(32649)
+  cross = cursor.cursor_handle_from_resource_id(32515)
+  test.assert_eq_u64(arrow.to_u64, cursor.hcursor_arrow.to_u64, "arrow handle")
+  test.assert(ibeam != arrow, "ibeam != arrow")
+  test.assert(hand != ibeam, "hand != ibeam")
+
+  s_ibeam = cursor.standard_shape_from_handle(ibeam)
+  test.assert(s_ibeam != nil, "s_ibeam present")
+  if s_ibeam != nil
+    test.assert_eq_u64(s_ibeam.to_u8.to_u64, cursor.CursorShape.ibeam.to_u8.to_u64, "ibeam shape")
+  end
+
+  s_hand = cursor.standard_shape_from_handle(hand)
+  test.assert(s_hand != nil, "s_hand present")
+  if s_hand != nil
+    test.assert_eq_u64(s_hand.to_u8.to_u64, cursor.CursorShape.hand.to_u8.to_u64, "hand shape")
+  end
+
+  test.assert_eq_u64(cursor.x11_font_glyph(cursor.CursorShape.hand).to_u64, 60, "x11 hand glyph")
+  test.assert_eq_u64(cursor.wayland_cursor_shape_enum(cursor.CursorShape.hand).to_u64, 4, "wl hand enum")
+  s_cross = cursor.standard_shape_from_handle(cross)
+  test.assert(s_cross != nil, "s_cross present")
+  if s_cross != nil
+    test.assert_eq_u64(s_cross.to_u8.to_u64, cursor.CursorShape.cross.to_u8.to_u64, "cross shape")
+  end
+
+  # 8x2 all-transparent monochrome cursor
+  and_blank = StaticArray[U8, 2].zero()
+  and_blank[0] = 0xFF
+  and_blank[1] = 0xFF
+  xor_blank = StaticArray[U8, 2].zero()
+  blank_opt = cursor.parse_monochrome_cursor(8, 2, 1, 1, &and_blank[0], &xor_blank[0])
+  test.assert(blank_opt != nil, "blank_opt present")
+  if blank_opt != nil
+    blank = blank_opt
+    test.assert_eq_bool(blank.is_blank, true, "blank is_blank")
+    test.assert_eq_u64(blank.pixel_count.to_u64, 0, "blank pixel count")
+    blank.free_pixels()
+  end
+
+  # 8x1 visible monochrome cursor
+  and_vis = StaticArray[U8, 1].zero()
+  and_vis[0] = 0x7F
+  xor_vis = StaticArray[U8, 1].zero()
+  xor_vis[0] = 0x80
+  vis_opt = cursor.parse_monochrome_cursor(8, 1, 0, 0, &and_vis[0], &xor_vis[0])
+  test.assert(vis_opt != nil, "vis_opt present")
+  if vis_opt != nil
+    vis = vis_opt
+    test.assert_eq_bool(vis.is_blank, false, "vis not blank")
+    test.assert(vis.pixels != nil, "vis pixels")
+    px = vis.pixels
+    if px != nil
+      test.assert_eq_u64(px[0].to_u64, 0xFFFFFFFF, "vis pixel 0 white")
+      test.assert_eq_u64(px[1].to_u64, 0, "vis pixel 1 transparent")
+    end
+    vis.free_pixels()
+  end
+
+  # Minimal valid 2x2 32-bit BGRA .cur container (6 + 16 + 40 + 16 = 78 bytes)
+  cur_buf = StaticArray[U8, 78].zero()
+  u.write_u16_le(&cur_buf[0], 2, 2.to_u16)
+  u.write_u16_le(&cur_buf[0], 4, 1.to_u16)
+  cur_buf[6] = 2
+  cur_buf[7] = 2
+  u.write_u16_le(&cur_buf[0], 10, 1.to_u16)
+  u.write_u16_le(&cur_buf[0], 12, 1.to_u16)
+  u.write_u32_le(&cur_buf[0], 14, 56.to_u32)
+  u.write_u32_le(&cur_buf[0], 18, 22.to_u32)
+  u.write_u32_le(&cur_buf[0], 22, 40.to_u32)
+  u.write_i32_le(&cur_buf[0], 26, 2)
+  u.write_i32_le(&cur_buf[0], 30, 4)
+  u.write_u16_le(&cur_buf[0], 36, 32.to_u16)
+  cur_buf[62] = 0x00
+  cur_buf[63] = 0x00
+  cur_buf[64] = 0xFF
+  cur_buf[65] = 0xFF
+  parsed_opt = cursor.parse_cur_file_bytes(&cur_buf[0], 78)
+  test.assert(parsed_opt != nil, "parsed_opt present")
+  if parsed_opt != nil
+    parsed = parsed_opt
+    test.assert_eq_bool(parsed.is_blank, false, "parsed not blank")
+    test.assert_eq_u64(parsed.xhot.to_u64, 1, "parsed xhot")
+    test.assert_eq_u64(parsed.yhot.to_u64, 1, "parsed yhot")
+    test.assert(parsed.pixels != nil, "parsed pixels")
+    px = parsed.pixels
+    if px != nil
+      test.assert_eq_u64(px[2].to_u64, 0xFFFF0000, "parsed row 1 col 0 red")
+    end
+    parsed.free_pixels()
+  end
+end
+
+def test_window_icon_and_wm_class() -> Void
+  raw = u.malloc(0x1000)
+  test.assert(raw != nil, "malloc PE buffer")
+  img = bitcast[Ptr[U8]](raw)
+  u.zero_bytes(img, 0x1000)
+  img[0] = 77 # 'M'
+  img[1] = 90 # 'Z'
+  u.write_u32_le(img, 0x3C, 0x80)
+  img[0x80] = 80 # 'P'
+  img[0x81] = 69 # 'E'
+  u.write_u16_le(img, 0x98, 0x20B.to_u16)
+  u.write_u32_le(img, 0x98 + 56, 0x1000)
+  u.write_u32_le(img, 0x118, 0x200)
+  u.write_u32_le(img, 0x11C, 0x200)
+  u.write_u16_le(img, 0x200 + 14, 1.to_u16)
+  u.write_u32_le(img, 0x210, 3)
+  u.write_u32_le(img, 0x214, 0x80000020.to_u32)
+  u.write_u16_le(img, 0x220 + 14, 1.to_u16)
+  u.write_u32_le(img, 0x230, 1)
+  u.write_u32_le(img, 0x234, 0x80000040.to_u32)
+  u.write_u16_le(img, 0x240 + 14, 1.to_u16)
+  u.write_u32_le(img, 0x250, 0x0409)
+  u.write_u32_le(img, 0x254, 0x60)
+  dib_rva: Usize = 0x400
+  dib_sz: U32 = 40 + 16 * 16 * 4
+  u.write_u32_le(img, 0x260, dib_rva.to_u32)
+  u.write_u32_le(img, 0x264, dib_sz)
+  u.write_u32_le(img, dib_rva + 0, 40)
+  u.write_i32_le(img, dib_rva + 4, 16)
+  u.write_i32_le(img, dib_rva + 8, 32)
+  u.write_u16_le(img, dib_rva + 12, 1.to_u16)
+  u.write_u16_le(img, dib_rva + 14, 32.to_u16)
+  top_row_off = dib_rva + 40 + 15 * 16 * 4
+  img[top_row_off + 0] = 0xCC
+  img[top_row_off + 1] = 0xBB
+  img[top_row_off + 2] = 0xAA
+  img[top_row_off + 3] = 0xFF
+
+  icon = window_icon.extract_net_wm_icon_from_pe_slice(bitcast[Ptr[U8]?](img), 0x1000)
+  u.free(raw)
+  test.assert(icon.words != nil, "icon words non-nil")
+  test.assert_eq_u64(icon.word_count.to_u64, (2 + 16 * 16).to_u64, "icon word count")
+  w = icon.words
+  if w != nil
+    test.assert_eq_u64(w[0], 16, "icon width")
+    test.assert_eq_u64(w[1], 16, "icon height")
+    test.assert_eq_u64(w[2], 0xFFAABBCC, "icon top-left argb")
+    u.free(bitcast[Ptr[Void]?](w))
+  end
+
+  cls_buf = StaticArray[U8, 64].zero()
+  cls_len = window_icon.format_wm_class_payload("steam_app_2379780".cstr, 17, &cls_buf[0], 64)
+  test.assert_eq_u64(cls_len.to_u64, 36, "wm class payload len")
+end
+
+def test_msg_queue_and_display_probe() -> Void
+  msg_queue.reset_for_testing()
+  m1 = u32_types.Msg { hwnd: 0x100, message: 0x0200, w_param: 1, l_param: 10 }
+  m2 = u32_types.Msg { hwnd: 0x100, message: 0x0200, w_param: 1, l_param: 20 }
+  test.assert_eq_bool(msg_queue.push_for_thread(42, m1), true, "push m1")
+  test.assert_eq_bool(msg_queue.push_for_thread(42, m2), true, "push m2")
+  test.assert_eq_bool(msg_queue.has_queued_messages(42, false), true, "has queued")
+  pop1 = msg_queue.pop_matching(42, false, 0, 0, 0, true, nil)
+  test.assert(pop1 != nil, "pop1 present")
+  if pop1 != nil
+    test.assert_eq_i64(pop1.l_param.to_i64, 20, "coalesced mouse lparam")
+  end
+  test.assert_eq_bool(msg_queue.has_queued_messages(42, false), false, "queue empty")
+
+  msg_queue.post_quit(42, true, 7)
+  qcode = msg_queue.pop_quit(42, true, true)
+  test.assert(qcode != nil, "qcode present")
+  if qcode != nil
+    test.assert_eq_u64(qcode.to_u64, 7, "quit code")
+  end
+  msg_queue.wait_for_wake(42, 1000000)
+
+  display_probe.set_display_mode_override(2560, 1440, 144)
+  sz = display_probe.get_mode_override_size()
+  test.assert(sz != nil, "mode override size")
+  if sz != nil
+    test.assert_eq_u64(sz.w.to_u64, 2560, "override w")
+    test.assert_eq_u64(sz.h.to_u64, 1440, "override h")
+  end
+  hz = display_probe.get_mode_override_hz()
+  test.assert(hz != nil, "mode override hz")
+  if hz != nil
+    test.assert_eq_u64(hz.to_u64, 144, "override hz")
+  end
+  display_probe.reset_display_mode_override()
+  test.assert(display_probe.get_mode_override_size() == nil, "reset mode override")
+end

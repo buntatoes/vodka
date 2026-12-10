@@ -1,0 +1,559 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Layer 3b modules: dxgi_crt_thunks, dinput8_thunks, win32_user_io_thunks.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/dxgi_crt_thunks" as dxgi
+import "ntdll/dinput8_thunks" as di8
+import "ntdll/win32_user_io_thunks" as io
+import "ntdll/gui_thunks" as gui
+import "ntdll/net_input_thunks" as net_in
+import "ntdll/user32/types" as u32_types
+
+@[callconv("win64")] @[nogc]
+def test_cmp_i32(a: Ptr[Void], b: Ptr[Void]) -> I32
+  pa = bitcast[Ptr[I32]](a).*
+  pb = bitcast[Ptr[I32]](b).*
+  if pa < pb
+    return -1
+  elsif pa > pb
+    return 1
+  end
+  0
+end
+
+def test_dxgi_over_vulkan_adapter_query_and_com_get_desc1() -> Void
+  dxgi.ensure_vulkan_adapters_queried()
+  test.assert(dxgi.get_cached_gpu_count() >= 1, "at least one DXGI adapter")
+
+  fac_ptr: Ptr[Void]? = nil
+  test.assert_eq_i64(dxgi.thunk_create_dxgi_factory_1(nil, &fac_ptr).to_i64, dxgi.s_ok.to_i64, "CreateDXGIFactory1 ok")
+  test.assert(fac_ptr != nil, "factory non-nil")
+  fac = bitcast[Ptr[dxgi.FactoryComObject]](fac_ptr)
+
+  enum_adapters1 = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]) -> I32](fac.lp_vtbl.enum_adapters1)
+  adp_ptr: Ptr[Void]? = nil
+  test.assert_eq_i64(enum_adapters1(bitcast[Ptr[Void]](fac_ptr), 0, &adp_ptr).to_i64, dxgi.s_ok.to_i64, "EnumAdapters1(0) ok")
+  test.assert(adp_ptr != nil, "adapter non-nil")
+  adp = bitcast[Ptr[dxgi.AdapterComObject]](adp_ptr)
+
+  get_desc1 = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[dxgi.DxgiAdapterDesc1]) -> I32](adp.lp_vtbl.get_desc1)
+  desc1 = dxgi.DxgiAdapterDesc1.zero()
+  test.assert_eq_i64(get_desc1(bitcast[Ptr[Void]](adp_ptr), &desc1).to_i64, dxgi.s_ok.to_i64, "GetDesc1 ok")
+  test.assert(desc1.vendor_id != 0, "vendor_id non-zero")
+  test.assert(desc1.description[0] != 0, "description non-empty")
+  test.assert(desc1.dedicated_video_memory > 0 or desc1.shared_system_memory > 0, "VRAM or shared > 0")
+
+  get_desc = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[dxgi.DxgiAdapterDesc]) -> I32](adp.lp_vtbl.get_desc)
+  desc0 = dxgi.DxgiAdapterDesc.zero()
+  test.assert_eq_i64(get_desc(bitcast[Ptr[Void]](adp_ptr), &desc0).to_i64, dxgi.s_ok.to_i64, "GetDesc ok")
+  test.assert_eq_u64(desc1.vendor_id.to_u64, desc0.vendor_id.to_u64, "vendor_id matches")
+
+  missing: Ptr[Void]? = nil
+  test.assert_eq_i64(enum_adapters1(bitcast[Ptr[Void]](fac_ptr), 99, &missing).to_i64, dxgi.dxgi_error_not_found.to_i64, "EnumAdapters1(99) NOT_FOUND")
+end
+
+def test_dxgi_physical_device_scorer() -> Void
+  vk13: U32 = (1 << 22).to_u32 | (3 << 12).to_u32
+  hybrid = [
+    dxgi.PhysDevScoreCandidate { vendor_id: 0x10005, device_id: 0, device_type: 4, api_version: vk13, vram_bytes: 0 },
+    dxgi.PhysDevScoreCandidate { vendor_id: 0x8086, device_id: 0x3E92, device_type: 1, api_version: vk13, vram_bytes: 0 },
+    dxgi.PhysDevScoreCandidate { vendor_id: 0x10DE, device_id: 0x1C03, device_type: 2, api_version: vk13, vram_bytes: 6.to_u64 * 1024 * 1024 * 1024 }
+  ]
+  best_hybrid = dxgi.select_best_physical_device_index(&hybrid[0], 3)
+  test.assert(best_hybrid != nil, "hybrid best present")
+  if best_hybrid != nil
+    test.assert_eq_u64(best_hybrid.to_u64, 2, "discrete GPU selected at index 2")
+  end
+
+  igpu_vs_cpu = [
+    dxgi.PhysDevScoreCandidate { vendor_id: 0x10005, device_id: 0, device_type: 4, api_version: vk13, vram_bytes: 0 },
+    dxgi.PhysDevScoreCandidate { vendor_id: 0x8086, device_id: 0x8A52, device_type: 1, api_version: vk13, vram_bytes: 0 }
+  ]
+  best_igpu = dxgi.select_best_physical_device_index(&igpu_vs_cpu[0], 2)
+  test.assert(best_igpu != nil, "igpu best present")
+  if best_igpu != nil
+    test.assert_eq_u64(best_igpu.to_u64, 1, "iGPU selected over llvmpipe")
+  end
+
+  empty_res = dxgi.select_best_physical_device_index(nil, 0)
+  test.assert(empty_res == nil, "empty list returns nil")
+end
+
+def test_d3d11_create_device_and_com_vtables() -> Void
+  dev_ptr: Ptr[Void]? = nil
+  ctx_ptr: Ptr[Void]? = nil
+  fl: U32 = 0
+  test.assert_eq_i64(dxgi.thunk_d3d11_create_device(nil, 1, 0, 0, nil, 0, 7, &dev_ptr, &fl, &ctx_ptr).to_i64, dxgi.s_ok.to_i64, "D3D11CreateDevice ok")
+  test.assert_eq_u64(fl.to_u64, dxgi.d3d_feature_level_11_1.to_u64, "feature level 11.1")
+  test.assert(dev_ptr != nil and ctx_ptr != nil, "dev and ctx non-nil")
+
+  dev = bitcast[Ptr[dxgi.D3D11DeviceObj]](dev_ptr)
+  get_fl = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](dev.lp_vtbl.get_feature_level)
+  test.assert_eq_u64(get_fl(bitcast[Ptr[Void]](dev_ptr)).to_u64, dxgi.d3d_feature_level_11_1.to_u64, "GetFeatureLevel")
+
+  create_buf = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[dxgi.D3D11BufferDesc], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32](dev.lp_vtbl.create_buffer)
+  buf_obj: Ptr[Void]? = nil
+  bdesc = dxgi.D3D11BufferDesc { byte_width: 256, usage: 0, bind_flags: 1, cpu_access_flags: 0, misc_flags: 0, structure_byte_stride: 0 }
+  test.assert_eq_i64(create_buf(bitcast[Ptr[Void]](dev_ptr), &bdesc, nil, &buf_obj).to_i64, dxgi.s_ok.to_i64, "CreateBuffer ok")
+  test.assert(buf_obj != nil, "buf_obj non-nil")
+
+  create_tex = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[dxgi.D3D11Texture2DDesc], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32](dev.lp_vtbl.create_texture_2d)
+  tex_obj: Ptr[Void]? = nil
+  tdesc = dxgi.D3D11Texture2DDesc { width: 64, height: 64, mip_levels: 1, array_size: 1, format: 28, sample_count: 1, sample_quality: 0, usage: 0, bind_flags: 0x20, cpu_access_flags: 0, misc_flags: 0 }
+  test.assert_eq_i64(create_tex(bitcast[Ptr[Void]](dev_ptr), &tdesc, nil, &tex_obj).to_i64, dxgi.s_ok.to_i64, "CreateTexture2D ok")
+  test.assert(tex_obj != nil, "tex_obj non-nil")
+
+  create_rtv = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32](dev.lp_vtbl.create_render_target_view)
+  rtv_obj: Ptr[Void]? = nil
+  test.assert_eq_i64(create_rtv(bitcast[Ptr[Void]](dev_ptr), tex_obj, nil, &rtv_obj).to_i64, dxgi.s_ok.to_i64, "CreateRTV ok")
+  test.assert(rtv_obj != nil, "rtv_obj non-nil")
+
+  get_imm_ctx = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> Void](dev.lp_vtbl.get_immediate_context)
+  imm_ctx: Ptr[Void]? = nil
+  get_imm_ctx(bitcast[Ptr[Void]](dev_ptr), &imm_ctx)
+  test.assert_eq_u64(bitcast[Usize](imm_ctx).to_u64, bitcast[Usize](ctx_ptr).to_u64, "immediate context matches")
+
+  ctx = bitcast[Ptr[dxgi.D3D11DeviceContextObj]](ctx_ptr)
+  clear_rtv = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[StaticArray[F32, 4]]?) -> Void](ctx.lp_vtbl.clear_render_target_view)
+  draw_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, U32) -> Void](ctx.lp_vtbl.draw)
+  flush_fn = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> Void](ctx.lp_vtbl.flush)
+  clear_col: StaticArray[F32, 4] = [0.1.to_f32, 0.2.to_f32, 0.3.to_f32, 1.0.to_f32]
+  clears_before = dxgi.g_ctx_clear_calls
+  draws_before = dxgi.g_ctx_draw_calls
+  flushes_before = dxgi.g_ctx_flush_calls
+  clear_rtv(bitcast[Ptr[Void]](ctx_ptr), rtv_obj, &clear_col)
+  draw_fn(bitcast[Ptr[Void]](ctx_ptr), 3, 0)
+  flush_fn(bitcast[Ptr[Void]](ctx_ptr))
+  test.assert_eq_u64(dxgi.g_ctx_clear_calls, clears_before + 1, "clear counter")
+  test.assert_eq_u64(dxgi.g_ctx_draw_calls, draws_before + 1, "draw counter")
+  test.assert_eq_u64(dxgi.g_ctx_flush_calls, flushes_before + 1, "flush counter")
+end
+
+def test_gdi_dib_and_crt_extended_thunks() -> Void
+  dc1 = dxgi.thunk_create_compatible_dc(0)
+  dc2 = dxgi.thunk_create_compatible_dc(0)
+  test.assert(dc1 != 0 and dc2 != 0, "CreateCompatibleDC ok")
+
+  bmi = dxgi.BitmapInfo.zero()
+  bmi.bmi_header.bi_size = sizeof[dxgi.BitmapInfoHeader]().to_u32
+  bmi.bmi_header.bi_width = 16
+  bmi.bmi_header.bi_height = -16
+  bmi.bmi_header.bi_planes = 1
+  bmi.bmi_header.bi_bit_count = 32
+
+  bits1: Ptr[Void]? = nil
+  bits2: Ptr[Void]? = nil
+  bmp1 = dxgi.thunk_create_dib_section(dc1, &bmi, 0, &bits1, 0, 0)
+  bmp2 = dxgi.thunk_create_dib_section(dc2, &bmi, 0, &bits2, 0, 0)
+  test.assert(bmp1 != 0 and bmp2 != 0, "CreateDIBSection ok")
+  test.assert(bits1 != nil and bits2 != nil, "DIB bits non-nil")
+
+  _ = dxgi.thunk_select_object(dc1, bmp1)
+  _ = dxgi.thunk_select_object(dc2, bmp2)
+
+  brush = dxgi.thunk_create_solid_brush(0x00445566)
+  rc = dxgi.Rect { left: 0, top: 0, right: 16, bottom: 16 }
+  test.assert_eq_i64(dxgi.thunk_fill_rect(dc1, &rc, brush).to_i64, 1, "FillRect ok")
+  test.assert_eq_u64(dxgi.thunk_get_pixel(dc1, 1, 1).to_u64, 0x00445566, "FillRect pixel")
+
+  test.assert_eq_u64(dxgi.thunk_set_pixel(dc1, 4, 4, 0x00112233).to_u64, 0x00112233, "SetPixel ok")
+  test.assert_eq_i64(dxgi.thunk_bit_blt(dc2, 0, 0, 16, 16, dc1, 0, 0, dxgi.srccopy).to_i64, 1, "BitBlt ok")
+  test.assert_eq_u64(dxgi.thunk_get_pixel(dc2, 4, 4).to_u64, 0x00112233, "BitBlt copied pixel")
+  test.assert_eq_u64(dxgi.thunk_get_pixel(dc2, 1, 1).to_u64, 0x00445566, "BitBlt filled pixel")
+
+  prev_pt = dxgi.Point.zero()
+  test.assert_eq_i64(dxgi.thunk_move_to_ex(dc2, 0, 0, &prev_pt).to_i64, 1, "MoveToEx ok")
+  test.assert_eq_i64(dxgi.thunk_line_to(dc2, 5, 5).to_i64, 1, "LineTo ok")
+  test.assert_eq_u64(dxgi.thunk_get_pixel(dc2, 3, 3).to_u64, 0x00000000, "LineTo pixel")
+
+  test.assert_eq_i64(dxgi.thunk_delete_object(brush).to_i64, 1, "DeleteObject brush")
+  test.assert_eq_i64(dxgi.thunk_delete_object(bmp1).to_i64, 1, "DeleteObject bmp1")
+  test.assert_eq_i64(dxgi.thunk_delete_object(bmp2).to_i64, 1, "DeleteObject bmp2")
+  test.assert_eq_i64(dxgi.thunk_delete_dc(dc1).to_i64, 1, "DeleteDC 1")
+  test.assert_eq_i64(dxgi.thunk_delete_dc(dc2).to_i64, 1, "DeleteDC 2")
+
+  nums: StaticArray[I32, 5] = [42, -5, 19, 0, 7]
+  dxgi.thunk_qsort(bitcast[Ptr[Void]?](&nums[0]), 5, sizeof[I32](), bitcast[Ptr[Void]?](&test_cmp_i32))
+  test.assert_eq_i64(nums[0].to_i64, -5, "qsort[0]")
+  test.assert_eq_i64(nums[1].to_i64, 0, "qsort[1]")
+  test.assert_eq_i64(nums[2].to_i64, 7, "qsort[2]")
+  test.assert_eq_i64(nums[3].to_i64, 19, "qsort[3]")
+  test.assert_eq_i64(nums[4].to_i64, 42, "qsort[4]")
+
+  key: I32 = 19
+  found = dxgi.thunk_bsearch(bitcast[Ptr[Void]?](&key), bitcast[Ptr[Void]?](&nums[0]), 5, sizeof[I32](), bitcast[Ptr[Void]?](&test_cmp_i32))
+  test.assert(found != nil, "bsearch found")
+  if found != nil
+    test.assert_eq_i64(bitcast[Ptr[I32]](found).*.to_i64, 19, "bsearch val")
+  end
+
+  test.assert((dxgi.thunk_strtod("  42.5".cstr, nil) - 42.5).fabs() < 0.000000001, "strtod 42.5")
+  test.assert((dxgi.thunk_strtod("-1.25e3".cstr, nil) + 1250.0).fabs() < 0.000000001, "strtod -1.25e3")
+  test.assert_eq_i64(dxgi.thunk_strtoll("0x1A2B".cstr, nil, 0), 0x1A2B, "strtoll hex")
+  test.assert_eq_u64(dxgi.thunk_strtoull("18446744073709551615".cstr, nil, 10), 18446744073709551615.to_u64, "strtoull max")
+  test.assert_eq_i64(dxgi.thunk_atoi(" -1234 ".cstr).to_i64, -1234, "atoi")
+
+  w1: StaticArray[U16, 6] = ['V'.to_u16, 'o'.to_u16, 'd'.to_u16, 'k'.to_u16, 'a'.to_u16, 0]
+  test.assert_eq_u64(dxgi.thunk_wcslen(&w1[0]).to_u64, 5, "wcslen")
+  w2: StaticArray[U16, 8] = StaticArray[U16, 8].zero()
+  _ = dxgi.thunk_wcsncpy(&w2[0], &w1[0], 8)
+  test.assert_eq_i64(dxgi.thunk_wcscmp(&w1[0], &w2[0]).to_i64, 0, "wcscmp")
+
+  test.assert(dxgi.thunk_strstr("hello vodka world".cstr, "vodka".cstr) != nil, "strstr")
+  test.assert(dxgi.thunk_strchr("abcde".cstr, 'c'.to_i32) != nil, "strchr")
+  test.assert(dxgi.resolve_dxgi_crt_thunk(u.span_str("CreateDXGIFactory1")) != nil, "resolve CreateDXGIFactory1")
+  test.assert(dxgi.resolve_dxgi_crt_thunk(u.span_str("BitBlt")) != nil, "resolve BitBlt")
+  test.assert(dxgi.resolve_dxgi_crt_thunk(u.span_str("qsort")) != nil, "resolve qsort")
+end
+
+g_di_enum_cnt: U32 = 0
+
+@[callconv("win64")] @[nogc]
+def test_di_obj_cb(_obj: Ptr[di8.DiDeviceObjectInstanceW], pv_ref: Ptr[Void]?) -> I32
+  g_di_enum_cnt += 1
+  if pv_ref != nil
+    p = bitcast[Ptr[U32]](pv_ref)
+    p.* += 1
+  end
+  1
+end
+
+def test_direct_input8_smoke() -> Void
+  gui.set_test_mode(true)
+  di8.set_test_mode(true)
+  defer di8.set_test_mode(false)
+  defer gui.set_test_mode(false)
+
+  di_ptr: Ptr[Void]? = nil
+  iid = di8.iid_idirect_input8w
+  hr = di8.thunk_direct_input8_create(0, 0x0800, &iid, &di_ptr, nil)
+  test.assert_eq_i64(hr.to_i64, di8.di_ok.to_i64, "DirectInput8Create ok")
+  test.assert(di_ptr != nil, "di_ptr non-nil")
+
+  di_vtbl = bitcast[Ptr[Ptr[di8.IDirectInput8Vtbl]]](di_ptr).*
+  create_dev = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?], Ptr[Void]?) -> I32](di_vtbl.create_device)
+
+  m_ptr: Ptr[Void]? = nil
+  mouse_guid = di8.guid_sys_mouse
+  test.assert_eq_i64(create_dev(bitcast[Ptr[Void]](di_ptr), bitcast[Ptr[Void]?](&mouse_guid), &m_ptr, nil).to_i64, di8.di_ok.to_i64, "CreateDevice SysMouse ok")
+  test.assert(m_ptr != nil, "mouse dev non-nil")
+
+  m_vtbl = bitcast[Ptr[Ptr[di8.IDirectInputDevice8Vtbl]]](m_ptr).*
+  m_set_prop = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Usize, Ptr[di8.DiPropHeader]) -> I32](m_vtbl.set_property)
+  m_acquire = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](m_vtbl.acquire)
+  m_poll = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](m_vtbl.poll)
+  m_get_state = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32](m_vtbl.get_device_state)
+  m_enum_obj = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Void]?, U32) -> I32](m_vtbl.enum_objects)
+  m_get_obj_info = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, U32, U32) -> I32](m_vtbl.get_object_info)
+
+  prop = di8.DiPropDword {
+    diph: di8.DiPropHeader {
+      dw_size: sizeof[di8.DiPropDword]().to_u32,
+      dw_header_size: sizeof[di8.DiPropHeader]().to_u32,
+      dw_obj: 0,
+      dw_how: 0
+    },
+    dw_data: 32
+  }
+  test.assert_eq_i64(m_set_prop(bitcast[Ptr[Void]](m_ptr), 1, &prop.diph).to_i64, di8.di_ok.to_i64, "SetProperty BUFFERSIZE ok")
+  test.assert_eq_i64(m_acquire(bitcast[Ptr[Void]](m_ptr)).to_i64, di8.di_ok.to_i64, "Acquire mouse ok")
+  test.assert_eq_i64(m_poll(bitcast[Ptr[Void]](m_ptr)).to_i64, di8.di_ok.to_i64, "Poll mouse ok")
+
+  ms = di8.DiMouseState2.zero()
+  test.assert_eq_i64(m_get_state(bitcast[Ptr[Void]](m_ptr), sizeof[di8.DiMouseState2]().to_u32, bitcast[Ptr[Void]?](&ms)).to_i64, di8.di_ok.to_i64, "GetDeviceState mouse ok")
+
+  g_di_enum_cnt = 0
+  ref_cnt: U32 = 0
+  test.assert_eq_i64(m_enum_obj(bitcast[Ptr[Void]](m_ptr), bitcast[Ptr[Void]?](&test_di_obj_cb), bitcast[Ptr[Void]?](&ref_cnt), 0).to_i64, di8.di_ok.to_i64, "EnumObjects ok")
+  test.assert(g_di_enum_cnt > 0 and ref_cnt == g_di_enum_cnt, "EnumObjects invoked callbacks")
+
+  oi = di8.DiDeviceObjectInstanceW.zero()
+  oi.dw_size = sizeof[di8.DiDeviceObjectInstanceW]().to_u32
+  test.assert_eq_i64(m_get_obj_info(bitcast[Ptr[Void]](m_ptr), bitcast[Ptr[Void]?](&oi), 0, 1).to_i64, di8.di_ok.to_i64, "GetObjectInfo ok")
+  test.assert(di8.resolve_direct_input_thunk(u.span_str("DirectInput8Create")) != nil, "resolve DirectInput8Create")
+end
+
+g_test_mon_called: U32 = 0
+g_test_mon_handle: Usize = 0
+g_test_mon_rect: u32_types.Rect = u32_types.Rect.zero()
+g_test_mon_data: Isize = 0
+
+@[callconv("win64")] @[nogc]
+def test_monitor_enum_cb(hmon: Usize, _hdc: Usize, rc: Ptr[u32_types.Rect], data: Isize) -> I32
+  g_test_mon_called += 1
+  g_test_mon_handle = hmon
+  g_test_mon_rect = rc.*
+  g_test_mon_data = data
+  1
+end
+
+g_test_sub_log: U32 = 0
+
+@[callconv("win64")] @[nogc]
+def test_subclass_proc_a(hwnd: Usize, msg: U32, wp: Usize, lp: Isize, id: Usize, ref_data: Usize) -> Isize
+  if msg == 0x0455
+    g_test_sub_log = (g_test_sub_log * 10) + (id & 0xFFFFFFFF).to_u32
+    return io.thunk_def_subclass_proc(hwnd, msg, wp, lp) + ref_data.to_isize
+  end
+  io.thunk_def_subclass_proc(hwnd, msg, wp, lp)
+end
+
+@[callconv("win64")] @[nogc]
+def test_subclass_proc_b(hwnd: Usize, msg: U32, wp: Usize, lp: Isize, id: Usize, ref_data: Usize) -> Isize
+  if msg == 0x0455
+    g_test_sub_log = (g_test_sub_log * 10) + (id & 0xFFFFFFFF).to_u32
+    return io.thunk_def_subclass_proc(hwnd, msg, wp, lp) + ref_data.to_isize
+  end
+  io.thunk_def_subclass_proc(hwnd, msg, wp, lp)
+end
+
+def test_win32_user_io_resolve_and_ordinals() -> Void
+  names: StaticArray[String, 146] = [
+    "AdjustWindowRectExForDpi", "AllowSetForegroundWindow", "CloseClipboard", "CopyRect",
+    "DestroyCursor", "DestroyIcon", "DialogBoxParamW", "DisplayConfigGetDeviceInfo",
+    "EmptyClipboard", "EnableMouseInPointer", "EndDialog", "EnumChildWindows",
+    "EnumDisplayDevicesA", "EnumDisplayMonitors", "EnumDisplaySettingsA", "EnumDisplaySettingsW",
+    "EnumThreadWindows", "EnumWindows", "GetActiveWindow", "GetCaretBlinkTime",
+    "GetClassNameW", "GetClipboardData", "GetDisplayConfigBufferSizes", "GetDoubleClickTime",
+    "GetKeyNameTextW", "GetKeyboardLayout", "GetKeyboardLayoutNameW", "GetMessageExtraInfo",
+    "GetParent", "GetPointerInfo", "GetProcessDefaultLayout", "GetRawInputBuffer",
+    "GetUserObjectInformationA",
+    "GetWindowPlacement", "IsClipboardFormatAvailable", "IsIconic", "IsMouseInPointerEnabled",
+    "KillTimer", "LoadImageW", "MapVirtualKeyA", "MapVirtualKeyExA",
+    "MapVirtualKeyW", "MonitorFromPoint", "MonitorFromRect", "MsgWaitForMultipleObjects",
+    "OffsetRect", "OpenClipboard", "PtInRect", "QueryDisplayConfig",
+    "RegisterClipboardFormatW", "RegisterDeviceNotificationW", "RegisterRawInputDevices", "RegisterWindowMessageA",
+    "SendDlgItemMessageW", "SendMessageTimeoutA", "SendMessageTimeoutW",
+    "SetClipboardData", "SetDlgItemTextA", "SetDlgItemTextW",
+    "SetTimer", "ToUnicode", "TrackMouseEvent", "UnregisterDeviceNotification",
+    "ValidateRect",
+    "GetDpiForMonitor",
+    "GetDeviceCaps",
+    "DwmGetWindowAttribute", "DwmSetWindowAttribute",
+    "ImmAssociateContext", "ImmAssociateContextEx", "ImmGetCompositionStringW", "ImmGetContext",
+    "ImmGetConversionStatus", "ImmNotifyIME", "ImmReleaseContext", "ImmSetCompositionStringW",
+    "HidD_FreePreparsedData", "HidD_GetAttributes", "HidD_GetHidGuid", "HidD_GetManufacturerString",
+    "HidD_GetPreparsedData", "HidD_GetProductString", "HidD_GetSerialNumberString", "HidP_GetButtonCaps",
+    "HidP_GetCaps", "HidP_GetData", "HidP_GetValueCaps", "HidP_MaxDataListLength",
+    "HidP_SetUsageValue", "HidP_SetUsages",
+    "SetupDiDestroyDeviceInfoList", "SetupDiEnumDeviceInfo", "SetupDiEnumDeviceInterfaces", "SetupDiGetClassDevsA",
+    "SetupDiGetDeviceInterfaceDetailW",
+    "UiaClientsAreListening", "UiaHostProviderFromHwnd", "UiaRaiseAutomationEvent", "UiaRaiseAutomationPropertyChangedEvent",
+    "UiaRaiseNotificationEvent", "UiaRaiseStructureChangedEvent", "UiaReturnRawElementProvider",
+    "waveInAddBuffer", "waveInClose", "waveInGetDevCapsA", "waveInGetDevCapsW",
+    "waveInGetNumDevs", "waveInOpen", "waveInPrepareHeader", "waveInReset",
+    "waveInStart", "waveInUnprepareHeader", "waveOutGetDevCapsA", "waveOutGetDevCapsW",
+    "waveOutGetPosition", "waveOutPrepareHeader", "waveOutReset", "waveOutUnprepareHeader",
+    "waveOutWrite",
+    "FreeAddrInfoExW", "GetAddrInfoExCancel", "GetAddrInfoExW", "WSACloseEvent",
+    "WSACreateEvent", "WSAEnumNetworkEvents", "WSAEventSelect", "WSAIoctl",
+    "WSARecv", "WSAResetEvent", "WSASend", "WSASendDisconnect",
+    "WSASocketA", "WSASocketW", "WSAWaitForMultipleEvents", "freeaddrinfo",
+    "getaddrinfo", "getnameinfo",
+    "GetAdaptersAddresses", "GetIfEntry", "GetNetworkParams", "IcmpCloseHandle",
+    "IcmpCreateFile", "IcmpSendEcho",
+    "WinHttpGetIEProxyConfigForCurrentUser", "WinHttpGetProxyForUrl",
+    "SetWindowSubclass"
+  ]
+  i: Usize = 0
+  while i < 146
+    test.assert(io.resolve(u.span_str(names[i])) != nil, names[i])
+    i += 1
+  end
+  test.assert(io.resolve(u.span_str("RemoveWindowSubclass")) != nil, "RemoveWindowSubclass")
+  test.assert(io.resolve(u.span_str("DefSubclassProc")) != nil, "DefSubclassProc")
+  test.assert(io.resolve(u.span_str("NonExistentSymbolXYZ")) == nil, "unknown symbol nil")
+
+  ws2_ords: StaticArray[U16, 34] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    18, 19, 20, 21, 22, 23, 51, 52, 53, 57, 103, 108, 111, 112, 115, 116, 151
+  ]
+  i = 0
+  while i < 34
+    ord = ws2_ords[i]
+    test.assert(io.resolve_ordinal(u.span_str("ws2_32.dll"), ord) != nil, "ws2_32.dll ordinal")
+    test.assert(io.resolve_ordinal(u.span_str("WS2_32.DLL"), ord) != nil, "WS2_32.DLL ordinal")
+    test.assert(io.resolve_ordinal(u.span_str("ws2_32"), ord) != nil, "ws2_32 ordinal")
+    i += 1
+  end
+  test.assert(io.resolve_ordinal(u.span_str("ws2_32.dll"), 999) == nil, "ws2_32 unknown ordinal")
+
+  ord410 = io.resolve_ordinal(u.span_str("comctl32.dll"), 410)
+  ord412 = io.resolve_ordinal(u.span_str("COMCTL32.DLL"), 412)
+  ord413 = io.resolve_ordinal(u.span_str("comctl32"), 413)
+  test.assert(ord410 != nil and ord412 != nil and ord413 != nil, "comctl32 ordinals non-nil")
+  if ord410 != nil
+    test.assert_eq_u64(ord410.to_u64, bitcast[Usize](&io.thunk_set_window_subclass).to_u64, "comctl32 #410")
+  end
+  if ord412 != nil
+    test.assert_eq_u64(ord412.to_u64, bitcast[Usize](&io.thunk_remove_window_subclass).to_u64, "comctl32 #412")
+  end
+  if ord413 != nil
+    test.assert_eq_u64(ord413.to_u64, bitcast[Usize](&io.thunk_def_subclass_proc).to_u64, "comctl32 #413")
+  end
+  test.assert(io.resolve_ordinal(u.span_str("comctl32.dll"), 411) == nil, "comctl32 #411 nil")
+end
+
+def test_win32_user_io_display_geometry_dpi_and_subclass() -> Void
+  gui.set_test_mode(true)
+  defer gui.set_test_mode(false)
+  gui.reset_window_state_for_test()
+
+  g_test_mon_called = 0
+  test.assert_eq_i64(io.thunk_enum_display_monitors(0, nil, bitcast[Usize](&test_monitor_enum_cb), 42).to_i64, 1, "EnumDisplayMonitors ok")
+  test.assert_eq_u64(g_test_mon_called.to_u64, 1, "monitor count 1")
+  test.assert_eq_u64(g_test_mon_handle.to_u64, io.primary_hmonitor.to_u64, "primary hmon")
+  test.assert_eq_i64(g_test_mon_rect.right.to_i64, 1920, "mon rect right")
+  test.assert_eq_i64(g_test_mon_rect.bottom.to_i64, 1080, "mon rect bottom")
+  test.assert_eq_i64(g_test_mon_data.to_i64, 42, "mon data")
+
+  test.assert_eq_u64(io.thunk_monitor_from_point((200.to_u64 << 32) | 100.to_u64, 2).to_u64, io.primary_hmonitor.to_u64, "MonitorFromPoint")
+  probe_rc = u32_types.Rect { left: 0, top: 0, right: 100, bottom: 100 }
+  test.assert_eq_u64(io.thunk_monitor_from_rect(&probe_rc, 2).to_u64, io.primary_hmonitor.to_u64, "MonitorFromRect")
+
+  dma = io.DevModeA.zero()
+  test.assert_eq_i64(io.thunk_enum_display_settings_a(nil, io.enum_current_settings, &dma).to_i64, 1, "EnumDisplaySettingsA current")
+  test.assert_eq_u64(dma.dm_pels_width.to_u64, 1920, "current w")
+  test.assert_eq_u64(dma.dm_pels_height.to_u64, 1080, "current h")
+  test.assert_eq_u64(dma.dm_bits_per_pel.to_u64, 32, "current bpp")
+  test.assert_eq_u64(dma.dm_display_frequency.to_u64, 60, "current hz")
+  test.assert_eq_i64(io.thunk_enum_display_settings_a(nil, 1, &dma).to_i64, 1, "EnumDisplaySettingsA(1)")
+  test.assert_eq_u64(dma.dm_pels_width.to_u64, 1280, "mode 1 w")
+  test.assert_eq_u64(dma.dm_pels_height.to_u64, 720, "mode 1 h")
+
+  saw_90 = false
+  saw_120 = false
+  saw_240 = false
+  mi: U32 = 0
+  while io.thunk_enum_display_settings_a(nil, mi, &dma) != 0
+    if dma.dm_pels_width == 1920 and dma.dm_pels_height == 1080
+      if dma.dm_display_frequency == 90
+        saw_90 = true
+      elsif dma.dm_display_frequency == 120
+        saw_120 = true
+      elsif dma.dm_display_frequency == 240
+        saw_240 = true
+      end
+    end
+    mi += 1
+  end
+  test.assert(saw_90 and saw_120 and saw_240, "high refresh rates enumerated")
+  test.assert_eq_i64(io.thunk_enum_display_settings_a(nil, mi, &dma).to_i64, 0, "end of display settings")
+
+  dmw = io.DevModeW.zero()
+  test.assert_eq_i64(io.thunk_enum_display_settings_w(nil, 0, &dmw).to_i64, 1, "EnumDisplaySettingsW(0)")
+  test.assert_eq_u64(dmw.dm_pels_width.to_u64, 1920, "W mode 0 w")
+
+  dd = io.DisplayDeviceA.zero()
+  dd.cb = sizeof[io.DisplayDeviceA]().to_u32
+  test.assert_eq_i64(io.thunk_enum_display_devices_a(nil, 0, &dd, 0).to_i64, 1, "EnumDisplayDevicesA(0)")
+  test.assert(u.eql_lit(u.span_cstr(&dd.device_name[0]), "\\\\.\\DISPLAY1"), "DISPLAY1 name")
+  test.assert_eq_i64(io.thunk_enum_display_devices_a(nil, 1, &dd, 0).to_i64, 0, "EnumDisplayDevicesA(1) EOF")
+
+  n_paths: U32 = 99
+  n_modes: U32 = 99
+  test.assert_eq_i64(io.thunk_get_display_config_buffer_sizes(0, &n_paths, &n_modes).to_i64, io.error_not_supported.to_i64, "DisplayConfig sizes")
+  test.assert_eq_i64(io.thunk_query_display_config(0, &n_paths, nil, &n_modes, nil, nil).to_i64, io.error_not_supported.to_i64, "QueryDisplayConfig")
+  test.assert_eq_i64(io.thunk_display_config_get_device_info(nil).to_i64, io.error_not_supported.to_i64, "DisplayConfigGetDeviceInfo")
+
+  r1 = u32_types.Rect { left: 10, top: 20, right: 110, bottom: 220 }
+  r2 = u32_types.Rect.zero()
+  test.assert_eq_i64(io.thunk_copy_rect(&r2, &r1).to_i64, 1, "CopyRect")
+  test.assert_eq_i64(io.thunk_offset_rect(&r2, 5, -10).to_i64, 1, "OffsetRect")
+  test.assert_eq_i64(r2.left.to_i64, 15, "r2.left")
+  test.assert_eq_i64(r2.top.to_i64, 10, "r2.top")
+  test.assert_eq_i64(io.thunk_pt_in_rect(&r2, (10.to_u64 << 32) | 15.to_u64).to_i64, 1, "PtInRect inside")
+  test.assert_eq_i64(io.thunk_pt_in_rect(&r2, (10.to_u64 << 32) | 115.to_u64).to_i64, 0, "PtInRect outside")
+
+  test.assert_eq_i64(io.thunk_adjust_window_rect_ex_for_dpi(&r1, io.ws_caption | io.ws_thickframe, 0, 0, 96).to_i64, 1, "AdjustWindowRectExForDpi")
+  test.assert_eq_i64(r1.left.to_i64, 2, "adj left")
+  test.assert_eq_i64(r1.right.to_i64, 118, "adj right")
+  test.assert_eq_i64(r1.top.to_i64, -11, "adj top")
+  test.assert_eq_i64(r1.bottom.to_i64, 228, "adj bottom")
+
+  wp = io.WindowPlacement.zero()
+  test.assert_eq_i64(io.thunk_get_window_placement(0, &wp).to_i64, 1, "GetWindowPlacement")
+  test.assert_eq_u64(wp.show_cmd.to_u64, 1, "wp show_cmd")
+  test.assert_eq_i64(wp.rc_normal_position.right.to_i64, 1280, "wp right")
+  test.assert_eq_i64(wp.rc_normal_position.bottom.to_i64, 720, "wp bottom")
+
+  dx: U32 = 0
+  dy: U32 = 0
+  test.assert_eq_i64(io.thunk_get_dpi_for_monitor(io.primary_hmonitor, 0, &dx, &dy).to_i64, io.s_ok.to_i64, "GetDpiForMonitor")
+  test.assert_eq_u64(dx.to_u64, 96, "dpi x")
+  test.assert_eq_u64(dy.to_u64, 96, "dpi y")
+  test.assert_eq_i64(io.thunk_get_device_caps(0, 88).to_i64, 96, "LOGPIXELSX")
+  test.assert_eq_i64(io.thunk_get_device_caps(0, 12).to_i64, 32, "BITSPIXEL")
+  test.assert_eq_i64(io.thunk_get_device_caps(0, 8).to_i64, 1920, "HORZRES")
+  test.assert_eq_i64(io.thunk_get_device_caps(0, 10).to_i64, 1080, "VERTRES")
+  test.assert_eq_i64(io.thunk_get_device_caps(0, 116).to_i64, 60, "VREFRESH")
+
+  m1 = io.thunk_register_window_message_a("VodkaCustomMsg".cstr)
+  m2 = io.thunk_register_window_message_a("vodkacustommsg".cstr)
+  test.assert(m1 >= 0xC000, "atom id >= 0xC000")
+  test.assert_eq_u64(m1.to_u64, m2.to_u64, "case-insensitive atom")
+  test.assert_eq_u64(io.thunk_map_virtual_key_a('A'.to_u32, 0).to_u64, 0x1E, "MapVirtualKeyA A->sc")
+  test.assert_eq_u64(io.thunk_map_virtual_key_a(0x1E, 1).to_u64, 'A'.to_u64, "MapVirtualKeyA sc->A")
+  ubuf: StaticArray[U16, 4] = StaticArray[U16, 4].zero()
+  test.assert_eq_i64(io.thunk_to_unicode('A'.to_u32, 0, nil, &ubuf[0], 4, 0).to_i64, 1, "ToUnicode A")
+  test.assert_eq_u64(ubuf[0].to_u64, 'a'.to_u64, "ToUnicode lowercase a")
+
+  ip_u32 = net_in.thunk_inet_addr("127.0.0.1".cstr)
+  ip_str = io.thunk_inet_ntoa(ip_u32)
+  test.assert(ip_str != nil, "inet_ntoa non-nil")
+  if ip_str != nil
+    test.assert(u.eql_lit(u.span_cstr(ip_str), "127.0.0.1"), "inet_ntoa 127.0.0.1")
+  end
+
+  fdset = net_in.WinFdSet.zero()
+  fdset.fd_count = 1
+  fdset.fd_array[0] = 42
+  test.assert_eq_i64(io.thunk_wsa_fd_is_set(42, &fdset).to_i64, 1, "WSAFDIsSet(42)")
+  test.assert_eq_i64(io.thunk_wsa_fd_is_set(99, &fdset).to_i64, 0, "WSAFDIsSet(99)")
+
+  tcp = io.thunk_getprotobyname("tcp".cstr)
+  test.assert(tcp != nil, "getprotobyname tcp")
+  if tcp != nil
+    test.assert_eq_i64(tcp.p_proto.to_i64, 6, "tcp proto 6")
+  end
+
+  ev = io.thunk_wsa_create_event()
+  test.assert(ev != 0, "WSACreateEvent ok")
+  test.assert_eq_i64(io.thunk_wsa_reset_event(ev).to_i64, 1, "WSAResetEvent ok")
+  test.assert_eq_i64(io.thunk_wsa_close_event(ev).to_i64, 1, "WSACloseEvent ok")
+
+  res: Ptr[io.WinAddrInfoA]? = nil
+  test.assert_eq_i64(io.thunk_getaddrinfo("127.0.0.1".cstr, "80".cstr, nil, &res).to_i64, 0, "getaddrinfo numeric")
+  test.assert(res != nil, "getaddrinfo result non-nil")
+  if res != nil
+    test.assert_eq_i64(res.ai_family.to_i64, io.af_inet.to_i64, "getaddrinfo AF_INET")
+  end
+  io.thunk_freeaddrinfo(res)
+
+  buf_sz: U32 = 0
+  test.assert_eq_u64(io.thunk_get_adapters_addresses(0, 0, nil, nil, &buf_sz).to_u64, io.error_buffer_overflow.to_u64, "GetAdaptersAddresses probe")
+  test.assert(buf_sz >= io.adapter_buf_size, "adapter buf_sz >= 640")
+  abuf: StaticArray[U8, 640] = StaticArray[U8, 640].zero()
+  test.assert_eq_u64(io.thunk_get_adapters_addresses(0, 0, nil, bitcast[Ptr[Void]?](&abuf[0]), &buf_sz).to_u64, io.error_success.to_u64, "GetAdaptersAddresses fetch")
+  ahdr = bitcast[Ptr[io.IpAdapterAddressesHeader]](&abuf[0])
+  test.assert_eq_u64(ahdr.if_type.to_u64, 24, "adapter loopback type")
+  test.assert_eq_u64(ahdr.oper_status.to_u64, 1, "adapter up")
+
+  ie_cfg = io.WinHttpCurrentUserIeProxyConfig.zero()
+  test.assert_eq_i64(io.thunk_win_http_get_ie_proxy_config_for_current_user(&ie_cfg).to_i64, 1, "WinHTTP proxy cfg")
+  test.assert_eq_i64(ie_cfg.f_auto_detect.to_i64, 0, "WinHTTP auto detect 0")
+
+  hwnd = gui.thunk_create_window_ex_a(0, "SubClsTest".cstr, "Sub".cstr, 0, 0, 0, 320, 240, 0, 0, 0, nil)
+  test.assert(hwnd != 0, "subclass test window created")
+  g_test_sub_log = 0
+  test.assert_eq_i64(io.thunk_set_window_subclass(hwnd, bitcast[Usize](&test_subclass_proc_a), 1, 10).to_i64, 1, "SetWindowSubclass A")
+  test.assert_eq_i64(io.thunk_set_window_subclass(hwnd, bitcast[Usize](&test_subclass_proc_b), 2, 20).to_i64, 1, "SetWindowSubclass B")
+  test.assert_eq_i64(gui.thunk_send_message_w(hwnd, 0x0455, 0, 0).to_i64, 30, "SendMessageW subclass sum 30")
+  test.assert_eq_u64(g_test_sub_log.to_u64, 21, "subclass order B(2)->A(1)")
+  test.assert_eq_i64(io.thunk_remove_window_subclass(hwnd, bitcast[Usize](&test_subclass_proc_b), 2).to_i64, 1, "RemoveWindowSubclass B")
+  test.assert_eq_i64(io.thunk_remove_window_subclass(hwnd, bitcast[Usize](&test_subclass_proc_a), 1).to_i64, 1, "RemoveWindowSubclass A")
+  _ = gui.thunk_destroy_window(hwnd)
+end

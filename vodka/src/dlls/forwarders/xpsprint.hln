@@ -1,0 +1,418 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# XPS Print API (xpsprint.dll).
+
+import "common/pe_abi" as abi
+import "common/com_base" as cb
+import "common/utf16" as utf16
+
+const xps_comp_in_progress: U32 = 0
+const xps_comp_completed: U32 = 1
+const xps_comp_cancelled: U32 = 2
+const xps_comp_failed: U32 = 3
+
+@[repr(C)]
+struct XpsJobStatus
+  job_id: U32
+  current_document: I32
+  current_page: I32
+  current_page_total: I32
+  completion: U32
+  job_status: I32
+end
+
+@[repr(C)]
+struct IXpsPrintJobVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  cancel: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  get_job_status: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[XpsJobStatus]?) -> I32
+end
+
+@[repr(C)]
+struct IXpsPrintJobStreamVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  read: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  write: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  close: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+end
+
+@[repr(C)]
+struct JobStream
+  lp_vtbl: Ptr[IXpsPrintJobStreamVtbl]
+  ref_count: U32
+  job_slot: U32
+  is_ticket: U32
+  bytes_written: U32
+  closed: U32
+end
+
+@[repr(C)]
+struct PrintJob
+  lp_vtbl: Ptr[IXpsPrintJobVtbl]
+  ref_count: U32
+  in_use: U32
+  job_id: U32
+  completion: U32
+  job_status: I32
+  doc_stream: JobStream
+  ticket_stream: JobStream
+end
+
+const max_jobs: Usize = 16
+g_jobs: StaticArray[PrintJob, 16] = StaticArray[PrintJob, 16].zero()
+g_next_job_id: U32 = 1
+
+@[nogc]
+def iid_ixps_print_job() -> Guid
+  abi.make_guid(0x5AB89B06, 0x8194, 0x425F, 0xAB, 0x3B, 0xD7, 0xA9, 0x6E, 0x35, 0x01, 0x61)
+end
+
+@[nogc]
+def iid_ixps_print_job_stream() -> Guid
+  abi.make_guid(0x7A77DC5F, 0x45D6, 0x4DFF, 0x93, 0x07, 0xD8, 0xCB, 0x84, 0x63, 0x47, 0xCA)
+end
+
+@[nogc]
+def clsid_xps_print_factory() -> Guid
+  abi.make_guid(0x6B84F0F2, 0x31E5, 0x49B0, 0xA3, 0x91, 0x2F, 0x6A, 0x48, 0x7E, 0x10, 0x01)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def job_query_interface(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  u_iid = abi.iid_iunknown()
+  j_iid = iid_ixps_print_job()
+  if abi.guid_eql(id, &u_iid) or abi.guid_eql(id, &j_iid)
+    job = bitcast[Ptr[PrintJob]](self_p)
+    job.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def job_add_ref(self_p: Ptr[Void]) -> U32
+  job = bitcast[Ptr[PrintJob]](self_p)
+  job.ref_count += 1
+  job.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def job_release(self_p: Ptr[Void]) -> U32
+  job = bitcast[Ptr[PrintJob]](self_p)
+  if job.ref_count > 0
+    job.ref_count -= 1
+  end
+  if job.ref_count == 0 and job.doc_stream.ref_count == 0 and job.ticket_stream.ref_count == 0
+    job.in_use = 0
+  end
+  job.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def job_cancel(self_p: Ptr[Void]) -> I32
+  job = bitcast[Ptr[PrintJob]](self_p)
+  job.completion = xps_comp_cancelled
+  job.job_status = abi.e_abort
+  job.doc_stream.closed = 1
+  job.ticket_stream.closed = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def job_get_status(self_p: Ptr[Void], out_status: Ptr[XpsJobStatus]?) -> I32
+  if out_status == nil
+    return abi.e_pointer
+  end
+  job = bitcast[Ptr[PrintJob]](self_p)
+  has_doc: I32 = 0
+  if job.doc_stream.bytes_written > 0
+    has_doc = 1
+  end
+  bitcast[Ptr[XpsJobStatus]](out_status).* = XpsJobStatus {
+    job_id: job.job_id,
+    current_document: has_doc,
+    current_page: has_doc,
+    current_page_total: has_doc,
+    completion: job.completion,
+    job_status: job.job_status
+  }
+  abi.s_ok
+end
+
+g_job_vtbl: IXpsPrintJobVtbl = IXpsPrintJobVtbl.new(
+  &job_query_interface,
+  &job_add_ref,
+  &job_release,
+  &job_cancel,
+  &job_get_status
+)
+
+@[callconv("winapi")]
+@[nogc]
+def stream_query_interface(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  u_iid = abi.iid_iunknown()
+  s_iid = iid_ixps_print_job_stream()
+  if abi.guid_eql(id, &u_iid) or abi.guid_eql(id, &s_iid)
+    s = bitcast[Ptr[JobStream]](self_p)
+    s.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_add_ref(self_p: Ptr[Void]) -> U32
+  s = bitcast[Ptr[JobStream]](self_p)
+  s.ref_count += 1
+  s.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_release(self_p: Ptr[Void]) -> U32
+  s = bitcast[Ptr[JobStream]](self_p)
+  if s.ref_count > 0
+    s.ref_count -= 1
+  end
+  slot = s.job_slot.to_usize
+  if slot < max_jobs
+    job = &g_jobs[slot]
+    if job.ref_count == 0 and job.doc_stream.ref_count == 0 and job.ticket_stream.ref_count == 0
+      job.in_use = 0
+    end
+  end
+  s.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_read(_self: Ptr[Void], _pv: Ptr[Void]?, _cb: U32, pcb_read: Ptr[U32]?) -> I32
+  if pcb_read != nil
+    bitcast[Ptr[U32]](pcb_read).* = 0
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_write(self_p: Ptr[Void], pv: Ptr[Void]?, cb: U32, pcb_written: Ptr[U32]?) -> I32
+  s = bitcast[Ptr[JobStream]](self_p)
+  if cb > 0 and pv == nil
+    return abi.e_pointer
+  end
+  if s.closed != 0
+    if pcb_written != nil
+      bitcast[Ptr[U32]](pcb_written).* = 0
+    end
+    return abi.e_fail
+  end
+  if cb <= 0xFFFFFFFF.to_u32 - s.bytes_written
+    s.bytes_written += cb
+  else
+    s.bytes_written = 0xFFFFFFFF.to_u32
+  end
+  if pcb_written != nil
+    bitcast[Ptr[U32]](pcb_written).* = cb
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def stream_close(self_p: Ptr[Void]) -> I32
+  s = bitcast[Ptr[JobStream]](self_p)
+  s.closed = 1
+  slot = s.job_slot.to_usize
+  if slot < max_jobs
+    job = &g_jobs[slot]
+    if job.completion == xps_comp_in_progress and s.is_ticket == 0
+      job.completion = xps_comp_completed
+      job.job_status = abi.s_ok
+    end
+  end
+  abi.s_ok
+end
+
+g_stream_vtbl: IXpsPrintJobStreamVtbl = IXpsPrintJobStreamVtbl.new(
+  &stream_query_interface,
+  &stream_add_ref,
+  &stream_release,
+  &stream_read,
+  &stream_write,
+  &stream_close
+)
+
+@[nogc]
+def allocate_job() -> Ptr[PrintJob]?
+  i: Usize = 0
+  while i < max_jobs
+    if g_jobs[i].in_use == 0
+      id = g_next_job_id
+      if g_next_job_id == 0xFFFFFFFF.to_u32
+        g_next_job_id = 1
+      else
+        g_next_job_id += 1
+      end
+      g_jobs[i] = PrintJob {
+        lp_vtbl: &g_job_vtbl,
+        ref_count: 0,
+        in_use: 1,
+        job_id: id,
+        completion: xps_comp_in_progress,
+        job_status: abi.s_ok,
+        doc_stream: JobStream {
+          lp_vtbl: &g_stream_vtbl, ref_count: 0, job_slot: i.to_u32, is_ticket: 0, bytes_written: 0, closed: 0
+        },
+        ticket_stream: JobStream {
+          lp_vtbl: &g_stream_vtbl, ref_count: 0, job_slot: i.to_u32, is_ticket: 1, bytes_written: 0, closed: 0
+        }
+      }
+      return &g_jobs[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("StartXpsPrintJob")]
+@[callconv("winapi")]
+@[nogc]
+def exp_start_xps_print_job(
+  printer_name: Ptr[U16]?,
+  _job_name: Ptr[U16]?,
+  _out_file: Ptr[U16]?,
+  _prog_ev: Ptr[Void]?,
+  _comp_ev: Ptr[Void]?,
+  _data: Ptr[U8]?,
+  _data_sz: U32,
+  xps_print_job: Ptr[Ptr[Void]?]?,
+  document_stream: Ptr[Ptr[Void]?]?,
+  print_ticket_stream: Ptr[Ptr[Void]?]?,
+) -> I32
+  if xps_print_job != nil
+    bitcast[Ptr[Ptr[Void]?]](xps_print_job).* = nil
+  end
+  if document_stream != nil
+    bitcast[Ptr[Ptr[Void]?]](document_stream).* = nil
+  end
+  if print_ticket_stream != nil
+    bitcast[Ptr[Ptr[Void]?]](print_ticket_stream).* = nil
+  end
+  if printer_name == nil or utf16.len_w(printer_name) == 0
+    return abi.e_invalidarg
+  end
+  if xps_print_job == nil
+    return abi.e_pointer
+  end
+  job_opt = allocate_job()
+  if job_opt == nil
+    return abi.e_outofmemory
+  end
+  job = bitcast[Ptr[PrintJob]](job_opt)
+  job.ref_count = 1
+  bitcast[Ptr[Ptr[Void]?]](xps_print_job).* = bitcast[Ptr[Void]?](job)
+  if document_stream != nil
+    job.doc_stream.ref_count = 1
+    bitcast[Ptr[Ptr[Void]?]](document_stream).* = bitcast[Ptr[Void]?](&job.doc_stream)
+  end
+  if print_ticket_stream != nil
+    job.ticket_stream.ref_count = 1
+    bitcast[Ptr[Ptr[Void]?]](print_ticket_stream).* = bitcast[Ptr[Void]?](&job.ticket_stream)
+  end
+  abi.s_ok
+end
+
+@[export("StartXpsPrintJob1")]
+@[callconv("winapi")]
+@[nogc]
+def exp_start_xps_print_job1(
+  printer_name: Ptr[U16]?,
+  _job_name: Ptr[U16]?,
+  _out_file: Ptr[U16]?,
+  _prog_ev: Ptr[Void]?,
+  _comp_ev: Ptr[Void]?,
+  xps_print_job: Ptr[Ptr[Void]?]?,
+  print_content_receiver: Ptr[Ptr[Void]?]?,
+) -> I32
+  if xps_print_job != nil
+    bitcast[Ptr[Ptr[Void]?]](xps_print_job).* = nil
+  end
+  if print_content_receiver != nil
+    bitcast[Ptr[Ptr[Void]?]](print_content_receiver).* = nil
+  end
+  if printer_name == nil or utf16.len_w(printer_name) == 0
+    return abi.e_invalidarg
+  end
+  if xps_print_job == nil
+    return abi.e_pointer
+  end
+  job_opt = allocate_job()
+  if job_opt == nil
+    return abi.e_outofmemory
+  end
+  job = bitcast[Ptr[PrintJob]](job_opt)
+  job.ref_count = 1
+  bitcast[Ptr[Ptr[Void]?]](xps_print_job).* = bitcast[Ptr[Void]?](job)
+  if print_content_receiver != nil
+    job.doc_stream.ref_count = 1
+    bitcast[Ptr[Ptr[Void]?]](print_content_receiver).* = bitcast[Ptr[Void]?](&job.doc_stream)
+  end
+  abi.s_ok
+end
+
+@[export("DllGetClassObject")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_get_class_object(rclsid: Ptr[Guid]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  ef = cb.empty_factory_ptr()
+  srvs: StaticArray[SimpleComServer, 1] = [
+    SimpleComServer.new(clsid_xps_print_factory(), iid_ixps_print_job(), ef)
+  ]
+  cb.default_get_class_object(&srvs[0], 1, rclsid, riid, ppv)
+end
+
+@[export("DllCanUnloadNow")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_can_unload_now() -> I32
+  i: Usize = 0
+  while i < max_jobs
+    if g_jobs[i].in_use != 0
+      return abi.s_false
+    end
+    i += 1
+  end
+  abi.s_ok
+end

@@ -1,0 +1,820 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Win32 Process, Pipe, FileSize, and Directory Enumeration thunks
+# (CreatePipe, CreateProcessA, GetExitCodeProcess, TerminateProcess, GetFileSizeEx,
+# FindFirstFileA, FindNextFileA, FindClose).
+
+import "ntdll/nt_util" as u
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/path" as path_mod
+import "ntdll/os_thunks" as os_thunks
+
+const still_active: U32 = 259
+const wnohang: I32 = 1
+const sigkill: I32 = 9
+const sigterm: I32 = 15
+const pr_set_pdeathsig: I32 = 1
+const at_empty_path: I32 = 0x1000
+const statx_basic_stats: U32 = 0x07FF
+
+@[cfg(os = "linux")]
+extern "C" def prctl(option: I32, ...) -> I32
+@[cfg(os = "freebsd")]
+extern "C" def procctl(idtype: I32, id: I64, cmd: I32, data: Ptr[Void]?) -> I32
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct Dirent
+  d_fileno: U64
+  d_off: I64
+  d_reclen: U16
+  d_type: U8
+  d_pad0: U8
+  d_namlen: U16
+  d_pad1: U16
+  d_name: StaticArray[U8, 256]
+end
+
+@[cfg(not(os = "freebsd"))]
+@[repr(C)]
+struct Dirent
+  d_ino: U64
+  d_off: I64
+  d_reclen: U16
+  d_type: U8
+  d_name: StaticArray[U8, 256]
+end
+
+@[repr(C)]
+struct Win32FindDataA
+  dw_file_attributes: U32
+  ft_creation_time: StaticArray[U32, 2]
+  ft_last_access_time: StaticArray[U32, 2]
+  ft_last_write_time: StaticArray[U32, 2]
+  n_file_size_high: U32
+  n_file_size_low: U32
+  dw_reserved0: U32
+  dw_reserved1: U32
+  c_file_name: StaticArray[U8, 260]
+  c_alternate_file_name: StaticArray[U8, 14]
+end
+
+@[repr(C)]
+struct ProcessInformation
+  h_process: Usize
+  h_thread: Usize
+  dw_process_id: U32
+  dw_thread_id: U32
+end
+
+struct ProcEntry
+  in_use: Bool
+  pid: I32
+  exited: Bool
+  exit_code: U32
+  is_crash_handler: Bool
+end
+
+struct FindEntry
+  in_use: Bool
+  dirp: Ptr[Void]?
+  pattern: StaticArray[U8, 260]
+  pattern_len: Usize
+end
+
+g_procs: StaticArray[ProcEntry, 64] = StaticArray[ProcEntry, 64].zero()
+g_finds: StaticArray[FindEntry, 64] = StaticArray[FindEntry, 64].zero()
+
+@[nogc]
+def contains_ignore_case(hay: Ptr[U8]?, hay_len: Usize, needle: String) -> Bool
+  if needle.len == 0
+    return true
+  end
+  if hay == nil or hay_len < needle.len
+    return false
+  end
+  hp = bitcast[Ptr[U8]](hay)
+  np = bitcast[Ptr[U8]?](needle.cstr)
+  limit = hay_len - needle.len
+  i: Usize = 0
+  while i <= limit
+    if u.eql_icase(bitcast[Ptr[U8]?](u.ptr_add_u8(hp, i)), needle.len, np, needle.len)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def is_crash_handler_exe(raw_exe: u.ByteSpan) -> Bool
+  contains_ignore_case(raw_exe.ptr, raw_exe.len, "crashhandler") or contains_ignore_case(raw_exe.ptr, raw_exe.len, "crashreport")
+end
+
+@[nogc]
+def terminate_crash_handlers_on_exit() -> Void
+  i: Usize = 0
+  while i < 64
+    if g_procs[i].in_use and !g_procs[i].exited and g_procs[i].is_crash_handler and g_procs[i].pid > 0
+      _ = u.kill(g_procs[i].pid, sigterm)
+      _ = u.kill(g_procs[i].pid, sigkill)
+      g_procs[i].exited = true
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def wildcard_match(pattern: u.ByteSpan, text: u.ByteSpan) -> Bool
+  pp: Ptr[U8]? = pattern.ptr
+  tp: Ptr[U8]? = text.ptr
+  pi: Usize = 0
+  ti: Usize = 0
+  star_pi: Usize? = nil
+  star_ti: Usize = 0
+
+  while ti < text.len
+    matched_single = false
+    if pi < pattern.len and pp != nil and tp != nil
+      pc = bitcast[Ptr[U8]](pp)[pi]
+      tc = bitcast[Ptr[U8]](tp)[ti]
+      if pc == 63 or u.ascii_lower(pc) == u.ascii_lower(tc)
+        matched_single = true
+      end
+    end
+    if matched_single
+      pi += 1
+      ti += 1
+    elsif pi < pattern.len and pp != nil and bitcast[Ptr[U8]](pp)[pi] == 42
+      star_pi = pi
+      star_ti = ti
+      pi += 1
+    elsif star_pi != nil
+      pi = star_pi + 1
+      star_ti += 1
+      ti = star_ti
+    else
+      return false
+    end
+  end
+  while pi < pattern.len and pp != nil and bitcast[Ptr[U8]](pp)[pi] == 42
+    pi += 1
+  end
+  pi == pattern.len
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_pipe(read_h: Ptr[Usize]?, write_h: Ptr[Usize]?, _sec: Ptr[Void]?, _sz: U32) -> I32
+  if read_h == nil or write_h == nil
+    return 0
+  end
+  fds = StaticArray[I32, 2].zero()
+  fds[0] = -1
+  fds[1] = -1
+  if u.pipe(&fds[0]) != 0
+    return 0
+  end
+  hr = os_thunks.wrap_posix_fd(fds[0])
+  hw = os_thunks.wrap_posix_fd(fds[1])
+  if hr == os_thunks.invalid_handle_value or hw == os_thunks.invalid_handle_value
+    _ = u.close(fds[0])
+    _ = u.close(fds[1])
+    return 0
+  end
+  bitcast[Ptr[Usize]](read_h).* = hr
+  bitcast[Ptr[Usize]](write_h).* = hw
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_file_size_ex(h: Usize, out_size: Ptr[I64]?) -> I32
+  if out_size == nil
+    return 0
+  end
+  fd_opt = os_thunks.unwrap_posix_fd(h)
+  if fd_opt == nil
+    return 0
+  end
+  st = os_thunks.PosixStatx {}
+  if os_thunks.posix_statx(fd_opt, "".cstr, at_empty_path, statx_basic_stats, bitcast[Ptr[Void]](&st)) != 0
+    return 0
+  end
+  bitcast[Ptr[I64]](out_size).* = st.stx_size.to_i64
+  1
+end
+
+@[nogc]
+def fill_next_match(entry: Ptr[FindEntry], out: Ptr[Win32FindDataA]) -> Bool
+  if entry.dirp == nil
+    return false
+  end
+  dp = bitcast[Ptr[Void]](entry.dirp)
+  pat = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&entry.pattern[0]), len: entry.pattern_len }
+  while true
+    raw = u.readdir(dp)
+    if raw == nil
+      return false
+    end
+    ent = bitcast[Ptr[Dirent]](raw)
+    name_len = u.cstr_len(bitcast[Ptr[U8]?](&ent.d_name[0]))
+    name_s = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&ent.d_name[0]), len: name_len }
+    if u.eql_lit(name_s, ".") or u.eql_lit(name_s, "..")
+      next
+    end
+    if !wildcard_match(pat, name_s)
+      next
+    end
+    out.* = Win32FindDataA {}
+    if ent.d_type == 4
+      out.dw_file_attributes = os_thunks.file_attribute_directory
+    else
+      out.dw_file_attributes = os_thunks.file_attribute_normal
+    end
+    copy_len = u.min_usize(name_len, 259)
+    if copy_len > 0
+      u.copy_bytes(&out.c_file_name[0], &ent.d_name[0], copy_len)
+    end
+    out.c_file_name[copy_len] = 0
+    return true
+  end
+  false
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_find_first_file_a(pattern_c: Ptr[U8]?, out_data: Ptr[Win32FindDataA]?) -> Usize
+  if pattern_c == nil or out_data == nil
+    return os_thunks.invalid_handle_value
+  end
+  out = bitcast[Ptr[Win32FindDataA]](out_data)
+  posix_len: Usize = 0
+  posix_opt = path_mod.win32_to_posix_alloc(u.span_cstr(pattern_c), nil, &posix_len)
+  if posix_opt == nil
+    return os_thunks.invalid_handle_value
+  end
+  posix_full = bitcast[Ptr[U8]](posix_opt)
+
+  dir_ptr: Ptr[U8] = ".".cstr
+  dir_len: Usize = 1
+  mask_ptr: Ptr[U8] = posix_full
+  mask_len: Usize = posix_len
+  sep_opt = u.last_path_sep(posix_opt, posix_len)
+  if sep_opt != nil
+    sidx = sep_opt
+    if sidx == 0
+      dir_ptr = "/".cstr
+      dir_len = 1
+    else
+      dir_ptr = posix_full
+      dir_len = sidx
+    end
+    mask_ptr = u.ptr_add_u8(posix_full, sidx + 1)
+    mask_len = posix_len - (sidx + 1)
+  end
+  if mask_len == 0
+    mask_ptr = "*".cstr
+    mask_len = 1
+  end
+
+  dir_z_opt = u.alloc_cstr(bitcast[Ptr[U8]?](dir_ptr), dir_len)
+  if dir_z_opt == nil
+    u.free(bitcast[Ptr[Void]?](posix_full))
+    return os_thunks.invalid_handle_value
+  end
+  dirp = u.opendir(bitcast[Ptr[U8]](dir_z_opt))
+  u.free(bitcast[Ptr[Void]?](dir_z_opt))
+  if dirp == nil
+    u.free(bitcast[Ptr[Void]?](posix_full))
+    return os_thunks.invalid_handle_value
+  end
+
+  i: Usize = 0
+  while i < 64
+    if !g_finds[i].in_use
+      g_finds[i].in_use = true
+      g_finds[i].dirp = dirp
+      mlen = u.min_usize(mask_len, 259)
+      if mlen > 0
+        u.copy_bytes(&g_finds[i].pattern[0], mask_ptr, mlen)
+      end
+      g_finds[i].pattern[mlen] = 0
+      g_finds[i].pattern_len = mlen
+      u.free(bitcast[Ptr[Void]?](posix_full))
+      if !fill_next_match(&g_finds[i], out)
+        _ = u.closedir(bitcast[Ptr[Void]](dirp))
+        g_finds[i].in_use = false
+        g_finds[i].dirp = nil
+        return os_thunks.invalid_handle_value
+      end
+      return 0x3000 + i
+    end
+    i += 1
+  end
+  u.free(bitcast[Ptr[Void]?](posix_full))
+  _ = u.closedir(bitcast[Ptr[Void]](dirp))
+  os_thunks.invalid_handle_value
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_find_next_file_a(h: Usize, out_data: Ptr[Win32FindDataA]?) -> I32
+  if out_data == nil or h < 0x3000
+    return 0
+  end
+  idx = h - 0x3000
+  if idx >= 64 or !g_finds[idx].in_use
+    return 0
+  end
+  if fill_next_match(&g_finds[idx], bitcast[Ptr[Win32FindDataA]](out_data))
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_find_close(h: Usize) -> I32
+  if h < 0x3000
+    return 0
+  end
+  idx = h - 0x3000
+  if idx >= 64 or !g_finds[idx].in_use
+    return 0
+  end
+  if g_finds[idx].dirp != nil
+    _ = u.closedir(bitcast[Ptr[Void]](g_finds[idx].dirp))
+  end
+  g_finds[idx].dirp = nil
+  g_finds[idx].in_use = false
+  1
+end
+
+@[nogc]
+def is_process_handle(h: Usize) -> Bool
+  h >= 0x4000 and h < 0x4040
+end
+
+@[nogc]
+def get_process_pid(h: Usize) -> U32?
+  if !is_process_handle(h)
+    return nil
+  end
+  idx = h - 0x4000
+  if !g_procs[idx].in_use
+    return nil
+  end
+  g_procs[idx].pid.to_u32
+end
+
+@[nogc]
+def wait_process_handle(h: Usize, timeout_ms: U32) -> U32
+  if !is_process_handle(h)
+    return os_thunks.wait_failed
+  end
+  idx = h - 0x4000
+  if !g_procs[idx].in_use
+    return os_thunks.wait_failed
+  end
+  waited_ms: U32 = 0
+  while true
+    if g_procs[idx].exited
+      return os_thunks.wait_object_0
+    end
+    st: I32 = 0
+    r = u.waitpid(g_procs[idx].pid, &st, wnohang)
+    if r == g_procs[idx].pid or r < 0
+      g_procs[idx].exited = true
+      if r > 0
+        g_procs[idx].exit_code = ((st >> 8) & 0xFF).to_u32
+      else
+        g_procs[idx].exit_code = 0
+      end
+      return os_thunks.wait_object_0
+    end
+    if timeout_ms != os_thunks.infinite and waited_ms >= timeout_ms
+      return os_thunks.wait_timeout
+    end
+    step = u.Timespec { tv_sec: 0, tv_nsec: 1000000 }
+    _ = u.nanosleep(&step, nil)
+    if timeout_ms != os_thunks.infinite
+      waited_ms += 1
+    end
+  end
+  os_thunks.wait_failed
+end
+
+@[nogc]
+def split_win_cmdline(cmd: u.ByteSpan, out_toks: Ptr[Ptr[U8]?], max_toks: Usize) -> Usize
+  if cmd.ptr == nil or cmd.len == 0 or max_toks == 0
+    return 0
+  end
+  src = bitcast[Ptr[U8]](cmd.ptr)
+  cnt: Usize = 0
+  i: Usize = 0
+  while i < cmd.len and cnt < max_toks
+    while i < cmd.len and (src[i] == 32 or src[i] == 9)
+      i += 1
+    end
+    if i >= cmd.len
+      break
+    end
+    tok_buf = StaticArray[U8, 4096].zero()
+    tlen: Usize = 0
+    in_quotes = false
+    while i < cmd.len
+      c = src[i]
+      if c == 34
+        in_quotes = !in_quotes
+        i += 1
+        next
+      end
+      if !in_quotes and (c == 32 or c == 9)
+        break
+      end
+      if tlen < 4095
+        tok_buf[tlen] = c
+        tlen += 1
+      end
+      i += 1
+    end
+    if tlen > 0
+      tok_z = u.alloc_cstr(bitcast[Ptr[U8]?](&tok_buf[0]), tlen)
+      if tok_z != nil
+        out_toks[cnt] = tok_z
+        cnt += 1
+      end
+    end
+  end
+  cnt
+end
+
+@[nogc]
+def set_pdeathsig_child() -> Void
+  set_pdeathsig_child_os()
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def set_pdeathsig_child_os() -> Void
+  _ = prctl(pr_set_pdeathsig, sigkill.to_u64)
+end
+
+@[cfg(os = "freebsd")]
+@[nogc]
+def set_pdeathsig_child_os() -> Void
+  sig = sigkill
+  _ = procctl(0, 0, 11, bitcast[Ptr[Void]?](&sig))
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+@[nogc]
+def set_pdeathsig_child_os() -> Void
+  return
+end
+
+@[nogc]
+def spawn_win_process_ex(app_opt: u.ByteSpan?, cmd_opt: u.ByteSpan?, work_dir_opt: u.ByteSpan?, cmd_is_params_only: Bool, pi: Ptr[ProcessInformation]) -> I32
+  toks = StaticArray[Ptr[U8]?, 64].zero()
+  ntoks: Usize = 0
+  if cmd_opt != nil
+    ntoks = split_win_cmdline(cmd_opt, &toks[0], 64)
+  end
+
+  raw_exe = u.span_empty()
+  if app_opt != nil
+    raw_exe = app_opt
+  elsif ntoks > 0 and toks[0] != nil
+    raw_exe = u.span_cstr(toks[0])
+  else
+    k: Usize = 0
+    while k < ntoks
+      if toks[k] != nil
+        u.free(bitcast[Ptr[Void]?](toks[k]))
+      end
+      k += 1
+    end
+    return 0
+  end
+
+  rest_start: Usize = 0
+  if !cmd_is_params_only
+    if ntoks > 1
+      rest_start = 1
+    else
+      rest_start = ntoks
+    end
+  end
+
+  is_exe = false
+  if raw_exe.len >= 4 and raw_exe.ptr != nil
+    if u.eql_icase(bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](raw_exe.ptr), raw_exe.len - 4)), 4, bitcast[Ptr[U8]?](".exe".cstr), 4)
+      is_exe = true
+    end
+  end
+  if !is_exe and u.find_byte(raw_exe.ptr, raw_exe.len, 92) != nil
+    is_exe = true
+  end
+  if !is_exe and raw_exe.len >= 2 and raw_exe.ptr != nil and bitcast[Ptr[U8]](raw_exe.ptr)[1] == 58
+    is_exe = true
+  end
+
+  self_arr = StaticArray[U8, 4096].zero()
+  self_opt = os_thunks.self_exe_path_z(&self_arr[0], 4096)
+  self_rp: Ptr[U8]? = nil
+  if self_opt == nil
+    self_rp = u.realpath("/proc/self/exe".cstr, nil)
+  end
+
+  argv_z = StaticArray[Ptr[U8]?, 72].zero()
+  owned_allocs = StaticArray[Ptr[U8]?, 8].zero()
+  nowned: Usize = 0
+  argc: Usize = 0
+
+  if is_exe
+    vodka_s = u.span_str("vodka")
+    if self_opt != nil
+      vodka_s = self_opt
+    elsif self_rp != nil
+      vodka_s = u.span_cstr(self_rp)
+    end
+    eb = u.alloc_cstr(vodka_s.ptr, vodka_s.len)
+    if eb != nil
+      owned_allocs[nowned] = eb
+      nowned += 1
+      argv_z[argc] = eb
+      argc += 1
+    end
+    if vodka_s.len >= 8 and vodka_s.ptr != nil
+      if u.eql_bytes(bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](vodka_s.ptr), vodka_s.len - 8)), 8, bitcast[Ptr[U8]?]("vodka-pe".cstr), 8)
+        argv_z[argc] = bitcast[Ptr[U8]?]("--run".cstr)
+        argc += 1
+      end
+    end
+    px = path_mod.win32_to_posix_alloc(raw_exe, nil, nil)
+    if px != nil
+      owned_allocs[nowned] = px
+      nowned += 1
+      argv_z[argc] = px
+      argc += 1
+    else
+      ec = u.alloc_cstr(raw_exe.ptr, raw_exe.len)
+      if ec != nil
+        owned_allocs[nowned] = ec
+        nowned += 1
+        argv_z[argc] = ec
+        argc += 1
+      end
+    end
+  else
+    px = path_mod.win32_to_posix_alloc(raw_exe, nil, nil)
+    if px != nil
+      owned_allocs[nowned] = px
+      nowned += 1
+      argv_z[argc] = px
+      argc += 1
+    end
+  end
+
+  ti = rest_start
+  while ti < ntoks and argc < 70
+    argv_z[argc] = toks[ti]
+    argc += 1
+    ti += 1
+  end
+  argv_z[argc] = nil
+
+  posix_wd_z: Ptr[U8]? = nil
+  if work_dir_opt != nil
+    wd_raw = work_dir_opt
+    if wd_raw.len > 0
+      posix_wd_z = path_mod.win32_to_posix_alloc(wd_raw, nil, nil)
+    end
+  end
+
+  crash_handler = is_crash_handler_exe(raw_exe)
+  if crash_handler
+    os_thunks.set_exit_cleanup_callback(bitcast[Ptr[Void]?](&terminate_crash_handlers_on_exit))
+  end
+
+  rc_out: I32 = 0
+  if argc > 0 and argv_z[0] != nil
+    pid = u.fork()
+    if pid == 0
+      if crash_handler
+        set_pdeathsig_child()
+      end
+      if posix_wd_z != nil
+        _ = u.chdir(bitcast[Ptr[U8]](posix_wd_z))
+      end
+      _ = u.execvp(bitcast[Ptr[U8]](argv_z[0]), &argv_z[0])
+      u._exit(127)
+    elsif pid > 0
+      j: Usize = 0
+      while j < 64
+        if !g_procs[j].in_use
+          g_procs[j] = ProcEntry {
+            in_use: true,
+            pid: pid,
+            exited: false,
+            exit_code: still_active,
+            is_crash_handler: crash_handler
+          }
+          pi.h_process = 0x4000 + j
+          pi.h_thread = 0x4100 + j
+          pi.dw_process_id = pid.to_u32
+          pi.dw_thread_id = pid.to_u32
+          rc_out = 1
+          break
+        end
+        j += 1
+      end
+    end
+  end
+
+  if posix_wd_z != nil
+    u.free(bitcast[Ptr[Void]?](posix_wd_z))
+  end
+  if self_rp != nil
+    u.free(bitcast[Ptr[Void]?](self_rp))
+  end
+  oi: Usize = 0
+  while oi < nowned
+    if owned_allocs[oi] != nil
+      u.free(bitcast[Ptr[Void]?](owned_allocs[oi]))
+    end
+    oi += 1
+  end
+  fk: Usize = 0
+  while fk < ntoks
+    if toks[fk] != nil
+      u.free(bitcast[Ptr[Void]?](toks[fk]))
+    end
+    fk += 1
+  end
+  rc_out
+end
+
+@[nogc]
+def spawn_shell_process(file_path: u.ByteSpan, params_opt: u.ByteSpan?, work_dir_opt: u.ByteSpan?, pi: Ptr[ProcessInformation]) -> I32
+  spawn_win_process_ex(file_path, params_opt, work_dir_opt, true, pi)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_process_a(app_name_c: Ptr[U8]?, cmd_line_c: Ptr[U8]?, _pa: Ptr[Void]?, _ta: Ptr[Void]?, _inh: I32, _cf: U32, _env: Ptr[Void]?, cur_dir_c: Ptr[U8]?, _si: Ptr[Void]?, proc_info: Ptr[ProcessInformation]?) -> I32
+  if proc_info == nil
+    return 0
+  end
+  app_opt: u.ByteSpan? = nil
+  if app_name_c != nil
+    app_opt = u.span_cstr(app_name_c)
+  end
+  cmd_opt: u.ByteSpan? = nil
+  if cmd_line_c != nil
+    cmd_opt = u.span_cstr(cmd_line_c)
+  end
+  dir_opt: u.ByteSpan? = nil
+  if cur_dir_c != nil
+    dir_opt = u.span_cstr(cur_dir_c)
+  end
+  spawn_win_process_ex(app_opt, cmd_opt, dir_opt, false, bitcast[Ptr[ProcessInformation]](proc_info))
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_process_w(app_name_w: Ptr[U16]?, cmd_line_w: Ptr[U16]?, _pa: Ptr[Void]?, _ta: Ptr[Void]?, _inh: I32, _cf: U32, _env: Ptr[Void]?, cur_dir_w: Ptr[U16]?, _si: Ptr[Void]?, proc_info: Ptr[ProcessInformation]?) -> I32
+  if proc_info == nil
+    return 0
+  end
+  app_u: Ptr[U8]? = nil
+  app_len: Usize = 0
+  app_opt: u.ByteSpan? = nil
+  if app_name_w != nil
+    app_u = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](app_name_w), &app_len)
+    if app_u != nil
+      app_opt = u.ByteSpan { ptr: app_u, len: app_len }
+    end
+  end
+  cmd_u: Ptr[U8]? = nil
+  cmd_len: Usize = 0
+  cmd_opt: u.ByteSpan? = nil
+  if cmd_line_w != nil
+    cmd_u = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](cmd_line_w), &cmd_len)
+    if cmd_u != nil
+      cmd_opt = u.ByteSpan { ptr: cmd_u, len: cmd_len }
+    end
+  end
+  dir_u: Ptr[U8]? = nil
+  dir_len: Usize = 0
+  dir_opt: u.ByteSpan? = nil
+  if cur_dir_w != nil
+    dir_u = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](cur_dir_w), &dir_len)
+    if dir_u != nil
+      dir_opt = u.ByteSpan { ptr: dir_u, len: dir_len }
+    end
+  end
+  rc = spawn_win_process_ex(app_opt, cmd_opt, dir_opt, false, bitcast[Ptr[ProcessInformation]](proc_info))
+  if u.getenv("VODKA_TRACE_API".cstr) != nil
+    u.write_str_fd(2, "vodka-api: CreateProcessW -> ")
+    u.write_i64_dec_fd(2, rc.to_i64)
+    u.write_str_fd(2, "\n")
+  end
+  if app_u != nil
+    u.free(bitcast[Ptr[Void]?](app_u))
+  end
+  if cmd_u != nil
+    u.free(bitcast[Ptr[Void]?](cmd_u))
+  end
+  if dir_u != nil
+    u.free(bitcast[Ptr[Void]?](dir_u))
+  end
+  rc
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_exit_code_process(h: Usize, out_code: Ptr[U32]?) -> I32
+  if out_code == nil
+    return 0
+  end
+  oc = bitcast[Ptr[U32]](out_code)
+  if h == os_thunks.invalid_handle_value or h == 0x4F00
+    oc.* = still_active
+    return 1
+  end
+  if h < 0x4000
+    return 0
+  end
+  idx = h - 0x4000
+  if idx >= 64 or !g_procs[idx].in_use
+    return 0
+  end
+  if !g_procs[idx].exited
+    st: I32 = 0
+    r = u.waitpid(g_procs[idx].pid, &st, wnohang)
+    if r == g_procs[idx].pid
+      g_procs[idx].exited = true
+      g_procs[idx].exit_code = ((st >> 8) & 0xFF).to_u32
+    else
+      oc.* = still_active
+      return 1
+    end
+  end
+  oc.* = g_procs[idx].exit_code
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_terminate_process(h: Usize, exit_code: U32) -> I32
+  if h == os_thunks.invalid_handle_value or h == 0 or h == 0x4F00
+    os_thunks.mark_shutting_down()
+    os_thunks.run_exit_cleanup()
+    u._exit((exit_code & 0xFF).to_i32)
+    return 1
+  end
+  if h < 0x4000
+    return 0
+  end
+  idx = h - 0x4000
+  if idx >= 64 or !g_procs[idx].in_use
+    return 0
+  end
+  _ = u.kill(g_procs[idx].pid, sigkill)
+  g_procs[idx].exited = true
+  g_procs[idx].exit_code = exit_code
+  1
+end
+
+@[nogc]
+def init_proc_hooks() -> Void
+  rt_hooks.hook_is_process_handle = bitcast[Ptr[Void]?](&is_process_handle)
+  rt_hooks.hook_wait_process_handle = bitcast[Ptr[Void]?](&wait_process_handle)
+end
+
+@[nogc]
+def resolve_proc_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "CreatePipe")
+    return bitcast[Usize](&thunk_create_pipe)
+  elsif u.eql_lit(func_name, "GetFileSizeEx")
+    return bitcast[Usize](&thunk_get_file_size_ex)
+  elsif u.eql_lit(func_name, "FindFirstFileA")
+    return bitcast[Usize](&thunk_find_first_file_a)
+  elsif u.eql_lit(func_name, "FindNextFileA")
+    return bitcast[Usize](&thunk_find_next_file_a)
+  elsif u.eql_lit(func_name, "FindClose")
+    return bitcast[Usize](&thunk_find_close)
+  elsif u.eql_lit(func_name, "CreateProcessA")
+    return bitcast[Usize](&thunk_create_process_a)
+  elsif u.eql_lit(func_name, "CreateProcessW")
+    return bitcast[Usize](&thunk_create_process_w)
+  elsif u.eql_lit(func_name, "GetExitCodeProcess")
+    return bitcast[Usize](&thunk_get_exit_code_process)
+  elsif u.eql_lit(func_name, "TerminateProcess")
+    return bitcast[Usize](&thunk_terminate_process)
+  end
+  nil
+end

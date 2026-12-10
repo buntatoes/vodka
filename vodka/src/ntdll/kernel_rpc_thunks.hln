@@ -1,0 +1,902 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Win64 kernel32/NT kernel RPC thunks backed by a lazily connected
+# AF_UNIX RpcClient talking to vodkaserver's NT kernel subsystems
+# (atoms, IOCP, jobs, named pipes, mailslots, clipboard, byte-range file locks).
+
+import "ntdll/nt_util" as u
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/rpc_client" as rpc
+import "ntdll/os_thunks" as os_thunks
+
+const rpc_handle_tag: Usize = 0x40000000
+const rpc_handle_mask: Usize = 0x0FFFFFFF
+const local_iocp_tag: Usize = 0x58000000
+const local_iocp_mask: Usize = 0x00FFFFFF
+const max_local_iocps: Usize = 1024
+const wait_timeout_win32: U32 = 258
+const error_invalid_parameter_win32: U32 = 87
+
+@[repr(C)]
+struct OverlappedEntry
+  completion_key: Usize
+  overlapped: Usize
+  internal: Usize
+  bytes_transferred: U32
+  pad0: U32
+end
+
+struct LocalIocp
+  lock_state: U32
+  wake_seq: U32
+  queue_ptr: Ptr[rpc.IocpPacket]?
+  queue_len: Usize
+  queue_cap: Usize
+  head: Usize
+  refs: Usize
+  closed: Bool
+end
+
+g_local_iocp_lock: U32 = 0
+g_local_iocps: StaticArray[Ptr[LocalIocp]?, 1024] = StaticArray[Ptr[LocalIocp]?, 1024].zero()
+
+g_rpc_lock: U32 = 0
+g_rpc_tried: Bool = false
+g_rpc_has_client: Bool = false
+g_rpc_client: rpc.RpcClient = rpc.RpcClient { fd: -1, lock_state: 0 }
+g_mailslot_seq: U32 = 1
+
+@[nogc]
+def get_rpc_client() -> Ptr[rpc.RpcClient]?
+  u.spin_lock(&g_rpc_lock)
+  if !g_rpc_tried
+    g_rpc_tried = true
+    c_opt = rpc.try_connect()
+    if c_opt != nil
+      g_rpc_client = c_opt
+      g_rpc_has_client = true
+    end
+  end
+  has = g_rpc_has_client
+  u.spin_unlock(&g_rpc_lock)
+  if has
+    return bitcast[Ptr[rpc.RpcClient]?](&g_rpc_client)
+  end
+  nil
+end
+
+@[nogc]
+def set_rpc_offline_for_test() -> Void
+  u.spin_lock(&g_rpc_lock)
+  g_rpc_tried = true
+  g_rpc_has_client = false
+  g_rpc_client.deinit()
+  u.spin_unlock(&g_rpc_lock)
+end
+
+@[nogc]
+def encode_rpc_handle(id: U32) -> Usize
+  rpc_handle_tag | id.to_usize
+end
+
+@[nogc]
+def decode_rpc_handle(h: Usize) -> U32
+  if (h & 0xF0000000) == rpc_handle_tag
+    return ((h & rpc_handle_mask) & 0xFFFFFFFF).to_u32
+  end
+  (h & 0xFFFFFFFF).to_u32
+end
+
+@[nogc]
+def is_local_iocp_handle(h: Usize) -> Bool
+  (h & 0xFF000000) == local_iocp_tag
+end
+
+@[nogc]
+def is_rpc_handle(h: Usize) -> Bool
+  (h & 0xF0000000) == rpc_handle_tag
+end
+
+@[nogc]
+def now_ms_monotonic() -> U64
+  ts = u.Timespec {}
+  _ = u.clock_gettime(os_thunks.posix_clock_monotonic, &ts)
+  sec: U64 = 0
+  nsec: U64 = 0
+  if ts.tv_sec > 0
+    sec = ts.tv_sec.to_u64
+  end
+  if ts.tv_nsec > 0
+    nsec = ts.tv_nsec.to_u64
+  end
+  sec * 1000 + nsec / 1000000
+end
+
+@[nogc]
+def sleep_ms_short(ms: U32) -> Void
+  clamped = ms
+  if clamped > 2
+    clamped = 2
+  end
+  ts = u.Timespec { tv_sec: 0, tv_nsec: clamped.to_i64 * 1000000 }
+  _ = u.nanosleep(&ts, nil)
+end
+
+@[nogc]
+def free_local_iocp(port: Ptr[LocalIocp]) -> Void
+  if port.queue_ptr != nil
+    u.free(bitcast[Ptr[Void]?](port.queue_ptr))
+    port.queue_ptr = nil
+  end
+  u.free(bitcast[Ptr[Void]?](port))
+end
+
+@[nogc]
+def create_local_iocp() -> Usize
+  raw = u.malloc_z(sizeof[LocalIocp]())
+  if raw == nil
+    return 0
+  end
+  port = bitcast[Ptr[LocalIocp]](raw)
+
+  u.spin_lock(&g_local_iocp_lock)
+  idx: Usize = 1
+  while idx < max_local_iocps
+    if g_local_iocps[idx] == nil
+      g_local_iocps[idx] = bitcast[Ptr[LocalIocp]?](port)
+      u.spin_unlock(&g_local_iocp_lock)
+      return local_iocp_tag | idx
+    end
+    idx += 1
+  end
+  u.spin_unlock(&g_local_iocp_lock)
+  u.free(bitcast[Ptr[Void]?](raw))
+  0
+end
+
+@[nogc]
+def retain_local_iocp(h: Usize) -> Ptr[LocalIocp]?
+  if !is_local_iocp_handle(h)
+    return nil
+  end
+  idx = h & local_iocp_mask
+  if idx == 0 or idx >= max_local_iocps
+    return nil
+  end
+  u.spin_lock(&g_local_iocp_lock)
+  port_opt = g_local_iocps[idx]
+  if port_opt == nil
+    u.spin_unlock(&g_local_iocp_lock)
+    return nil
+  end
+  port = bitcast[Ptr[LocalIocp]](port_opt)
+  if port.closed
+    u.spin_unlock(&g_local_iocp_lock)
+    return nil
+  end
+  port.refs += 1
+  u.spin_unlock(&g_local_iocp_lock)
+  port_opt
+end
+
+@[nogc]
+def release_local_iocp(port: Ptr[LocalIocp]) -> Void
+  should_free = false
+  u.spin_lock(&g_local_iocp_lock)
+  if port.refs > 0
+    port.refs -= 1
+  end
+  if port.closed and port.refs == 0
+    should_free = true
+  end
+  u.spin_unlock(&g_local_iocp_lock)
+  if should_free
+    free_local_iocp(port)
+  end
+end
+
+@[nogc]
+def try_close_handle(h: Usize) -> Bool
+  if is_local_iocp_handle(h)
+    idx = h & local_iocp_mask
+    if idx == 0 or idx >= max_local_iocps
+      return false
+    end
+    freed: Ptr[LocalIocp]? = nil
+    u.spin_lock(&g_local_iocp_lock)
+    port_opt = g_local_iocps[idx]
+    if port_opt != nil
+      port = bitcast[Ptr[LocalIocp]](port_opt)
+      g_local_iocps[idx] = nil
+      port.closed = true
+      _ = (&port.wake_seq).atomic_add(1.to_u32, u.ord_release)
+      os_thunks.futex_wake_raw(&port.wake_seq, 0x7FFFFFFF)
+      if port.refs == 0
+        freed = port_opt
+      end
+    end
+    u.spin_unlock(&g_local_iocp_lock)
+    if freed != nil
+      free_local_iocp(bitcast[Ptr[LocalIocp]](freed))
+    end
+    return true
+  end
+  if is_rpc_handle(h)
+    c_opt = get_rpc_client()
+    if c_opt != nil
+      client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+      req = rpc.GenericRequest {}
+      u.write_u32_le(&req.raw[0], 12, decode_rpc_handle(h))
+      _ = client.call(rpc.RpcOpcode.close_handle, &req, u.span_empty(), nil, 0)
+    end
+    return true
+  end
+  false
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_global_add_atom_a(lp_string: Ptr[U8]?) -> U16
+  if lp_string == nil
+    return 0
+  end
+  addr = bitcast[Usize](lp_string)
+  if addr < 0x10000
+    return (addr & 0xFFFF).to_u16
+  end
+  name = u.span_cstr(lp_string)
+  if name.len == 0
+    return 0
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  res = client.add_atom(name)
+  if res == nil
+    return 0
+  end
+  res
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_global_find_atom_a(lp_string: Ptr[U8]?) -> U16
+  if lp_string == nil
+    return 0
+  end
+  addr = bitcast[Usize](lp_string)
+  if addr < 0x10000
+    return (addr & 0xFFFF).to_u16
+  end
+  name = u.span_cstr(lp_string)
+  if name.len == 0
+    return 0
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  res = client.find_atom(name)
+  if res == nil
+    return 0
+  end
+  res
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_global_get_atom_name_a(n_atom: U16, lp_buffer: Ptr[U8]?, n_size: I32) -> U32
+  if lp_buffer == nil or n_atom == 0 or n_size <= 1
+    return 0
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  dst = bitcast[Ptr[U8]](lp_buffer)
+  n_opt = client.get_atom_name(n_atom, lp_buffer, (n_size - 1).to_usize)
+  if n_opt == nil
+    return 0
+  end
+  n = n_opt
+  dst[n] = 0
+  n.to_u32
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_global_delete_atom(n_atom: U16) -> U16
+  if n_atom == 0
+    return 0
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return n_atom
+  end
+  if bitcast[Ptr[rpc.RpcClient]](c_opt).delete_atom(n_atom)
+    return 0
+  end
+  n_atom
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_io_completion_port(file_handle: Usize, existing_port: Usize, _key: Usize, num_concurrent_threads: U32) -> Usize
+  if existing_port != 0
+    return existing_port
+  end
+  if file_handle == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter_win32)
+    return 0
+  end
+  c_opt = get_rpc_client()
+  if c_opt != nil
+    id_opt = bitcast[Ptr[rpc.RpcClient]](c_opt).create_iocp(num_concurrent_threads)
+    if id_opt == nil
+      return 0
+    end
+    return encode_rpc_handle(id_opt)
+  end
+  create_local_iocp()
+end
+
+@[callconv("win64")]
+@[nogc]
+def iocp_push_packet(port: Ptr[LocalIocp], pkt: rpc.IocpPacket) -> Bool
+  if port.queue_len >= port.queue_cap
+    new_cap: Usize = 64
+    if port.queue_cap > 0
+      new_cap = port.queue_cap * 2
+    end
+    new_raw = u.realloc(bitcast[Ptr[Void]?](port.queue_ptr), new_cap * sizeof[rpc.IocpPacket]())
+    if new_raw == nil
+      return false
+    end
+    port.queue_ptr = bitcast[Ptr[rpc.IocpPacket]?](new_raw)
+    port.queue_cap = new_cap
+  end
+  arr = bitcast[Ptr[rpc.IocpPacket]](port.queue_ptr)
+  arr[port.queue_len] = pkt
+  port.queue_len += 1
+  if port.head >= 64 and port.head * 2 >= port.queue_len
+    rem = port.queue_len - port.head
+    i: Usize = 0
+    while i < rem
+      arr[i] = arr[port.head + i]
+      i += 1
+    end
+    port.queue_len = rem
+    port.head = 0
+  end
+  true
+end
+
+@[nogc]
+def pop_local_packet(port: Ptr[LocalIocp], out_pkt: Ptr[rpc.IocpPacket]) -> Bool
+  if port.head >= port.queue_len or port.queue_ptr == nil
+    return false
+  end
+  arr = bitcast[Ptr[rpc.IocpPacket]](port.queue_ptr)
+  out_pkt.* = arr[port.head]
+  port.head += 1
+  if port.head == port.queue_len
+    port.queue_len = 0
+    port.head = 0
+  end
+  true
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_post_queued_completion_status(completion_port: Usize, bytes_transferred: U32, completion_key: Usize, overlapped: Usize) -> I32
+  if completion_port == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter_win32)
+    return 0
+  end
+  if is_local_iocp_handle(completion_port)
+    port_opt = retain_local_iocp(completion_port)
+    if port_opt == nil
+      return 0
+    end
+    port = bitcast[Ptr[LocalIocp]](port_opt)
+    u.spin_lock(&port.lock_state)
+    if port.closed
+      u.spin_unlock(&port.lock_state)
+      release_local_iocp(port)
+      return 0
+    end
+    pkt = rpc.IocpPacket {
+      key: completion_key.to_u64,
+      bytes: bytes_transferred.to_u64,
+      overlapped: overlapped.to_u64,
+      status: 0
+    }
+    ok = iocp_push_packet(port, pkt)
+    u.spin_unlock(&port.lock_state)
+    release_local_iocp(port)
+    if !ok
+      return 0
+    end
+    _ = (&port.wake_seq).atomic_add(1.to_u32, u.ord_release)
+    os_thunks.futex_wake_raw(&port.wake_seq, 1)
+    return 1
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  id = decode_rpc_handle(completion_port)
+  if bitcast[Ptr[rpc.RpcClient]](c_opt).post_iocp(id, completion_key.to_u64, bytes_transferred.to_u64, overlapped.to_u64)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def wait_and_dequeue_iocp(completion_port: Usize, lp_bytes: Ptr[U32]?, lp_key: Ptr[Usize]?, lp_overlapped: Ptr[Usize]?, timeout_ms: U32) -> I32
+  if completion_port == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter_win32)
+    return 0
+  end
+  has_deadline = timeout_ms != 0 and timeout_ms != 0xFFFFFFFF
+  start_ms: U64 = 0
+  if has_deadline
+    start_ms = now_ms_monotonic()
+  end
+
+  if is_local_iocp_handle(completion_port)
+    port_opt = retain_local_iocp(completion_port)
+    if port_opt == nil
+      return 0
+    end
+    port = bitcast[Ptr[LocalIocp]](port_opt)
+    while true
+      u.spin_lock(&port.lock_state)
+      pkt = rpc.IocpPacket {}
+      got = pop_local_packet(port, &pkt)
+      is_closed = port.closed
+      u.spin_unlock(&port.lock_state)
+      if got
+        if lp_bytes != nil
+          bitcast[Ptr[U32]](lp_bytes).* = (pkt.bytes & 0xFFFFFFFF).to_u32
+        end
+        if lp_key != nil
+          bitcast[Ptr[Usize]](lp_key).* = pkt.key.to_usize
+        end
+        if lp_overlapped != nil
+          bitcast[Ptr[Usize]](lp_overlapped).* = pkt.overlapped.to_usize
+        end
+        release_local_iocp(port)
+        return 1
+      end
+      if is_closed
+        release_local_iocp(port)
+        return 0
+      end
+      if timeout_ms == 0
+        os_thunks.thunk_set_last_error(wait_timeout_win32)
+        release_local_iocp(port)
+        return 0
+      end
+      rem_ms: U32 = 0xFFFFFFFF
+      if timeout_ms != 0xFFFFFFFF
+        now = now_ms_monotonic()
+        elapsed: U64 = 0
+        if now > start_ms
+          elapsed = now - start_ms
+        end
+        if elapsed >= timeout_ms.to_u64
+          os_thunks.thunk_set_last_error(wait_timeout_win32)
+          release_local_iocp(port)
+          return 0
+        end
+        rem_ms = (timeout_ms.to_u64 - elapsed).to_u32
+      end
+      snap = (&port.wake_seq).atomic_load(u.ord_acquire)
+      u.spin_lock(&port.lock_state)
+      has_pkt = port.head < port.queue_len or port.closed
+      u.spin_unlock(&port.lock_state)
+      if !has_pkt
+        _ = os_thunks.futex_wait_ms_raw(&port.wake_seq, snap, rem_ms)
+      end
+    end
+  end
+
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  id = decode_rpc_handle(completion_port)
+  while true
+    pkt_opt = client.dequeue_iocp(id)
+    if pkt_opt != nil
+      pkt = pkt_opt
+      if lp_bytes != nil
+        bitcast[Ptr[U32]](lp_bytes).* = (pkt.bytes & 0xFFFFFFFF).to_u32
+      end
+      if lp_key != nil
+        bitcast[Ptr[Usize]](lp_key).* = pkt.key.to_usize
+      end
+      if lp_overlapped != nil
+        bitcast[Ptr[Usize]](lp_overlapped).* = pkt.overlapped.to_usize
+      end
+      return 1
+    end
+    if timeout_ms == 0
+      os_thunks.thunk_set_last_error(wait_timeout_win32)
+      return 0
+    end
+    if has_deadline
+      now = now_ms_monotonic()
+      elapsed: U64 = 0
+      if now > start_ms
+        elapsed = now - start_ms
+      end
+      if elapsed >= timeout_ms.to_u64
+        os_thunks.thunk_set_last_error(wait_timeout_win32)
+        return 0
+      end
+      sleep_ms_short((timeout_ms.to_u64 - elapsed).to_u32)
+    else
+      sleep_ms_short(2)
+    end
+  end
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_queued_completion_status(completion_port: Usize, lp_bytes: Ptr[U32]?, lp_key: Ptr[Usize]?, lp_overlapped: Ptr[Usize]?, timeout_ms: U32) -> I32
+  wait_and_dequeue_iocp(completion_port, lp_bytes, lp_key, lp_overlapped, timeout_ms)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_queued_completion_status_ex(completion_port: Usize, entries_opt: Ptr[OverlappedEntry]?, count: U32, num_removed_opt: Ptr[U32]?, timeout_ms: U32, _alertable: I32) -> I32
+  if num_removed_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter_win32)
+    return 0
+  end
+  num_removed = bitcast[Ptr[U32]](num_removed_opt)
+  num_removed.* = 0
+  if entries_opt == nil or count == 0 or completion_port == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter_win32)
+    return 0
+  end
+  entries = bitcast[Ptr[OverlappedEntry]](entries_opt)
+
+  b: U32 = 0
+  k: Usize = 0
+  o: Usize = 0
+  if wait_and_dequeue_iocp(completion_port, &b, &k, &o, timeout_ms) == 0
+    return 0
+  end
+  entries[0] = OverlappedEntry { completion_key: k, overlapped: o, internal: 0, bytes_transferred: b, pad0: 0 }
+  removed: U32 = 1
+  while removed < count
+    if wait_and_dequeue_iocp(completion_port, &b, &k, &o, 0) == 0
+      break
+    end
+    entries[removed.to_usize] = OverlappedEntry { completion_key: k, overlapped: o, internal: 0, bytes_transferred: b, pad0: 0 }
+    removed += 1
+  end
+  num_removed.* = removed
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_job_object_a(_sa: Ptr[Void]?, lp_name: Ptr[U8]?) -> Usize
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  name = u.span_empty()
+  if lp_name != nil
+    name = u.span_cstr(lp_name)
+  end
+  id_opt = bitcast[Ptr[rpc.RpcClient]](c_opt).create_job(name)
+  if id_opt == nil
+    return 0
+  end
+  encode_rpc_handle(id_opt)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_assign_process_to_job_object(h_job: Usize, h_process: Usize) -> I32
+  if h_job == 0
+    return 0
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  job_id = decode_rpc_handle(h_job)
+  pid: U32 = 0
+  if h_process == 0 or h_process == os_thunks.invalid_handle_value
+    p = u.getpid()
+    if p < 4
+      pid = 4
+    else
+      pid = p.to_u32
+    end
+  else
+    pid = (h_process & 0xFFFFFFFF).to_u32
+  end
+  if bitcast[Ptr[rpc.RpcClient]](c_opt).assign_job(job_id, pid)
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_named_pipe_a(lp_name: Ptr[U8]?, _om: U32, _pm: U32, _mi: U32, out_buf_size: U32, in_buf_size: U32, _to: U32, _sa: Ptr[Void]?) -> Usize
+  if lp_name == nil
+    return os_thunks.invalid_handle_value
+  end
+  name = u.span_cstr(lp_name)
+  if name.len == 0
+    return os_thunks.invalid_handle_value
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return os_thunks.invalid_handle_value
+  end
+  bsz = out_buf_size
+  if in_buf_size > bsz
+    bsz = in_buf_size
+  end
+  id_opt = bitcast[Ptr[rpc.RpcClient]](c_opt).create_pipe(name, bsz)
+  if id_opt == nil
+    return os_thunks.invalid_handle_value
+  end
+  encode_rpc_handle(id_opt)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_connect_named_pipe(h_named_pipe: Usize, lp_overlapped: Ptr[Void]?) -> I32
+  if h_named_pipe == 0 or h_named_pipe == os_thunks.invalid_handle_value
+    os_thunks.thunk_set_last_error(6)
+    return 0
+  end
+  if lp_overlapped != nil
+    os_thunks.thunk_set_last_error(997)
+    return 0
+  end
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_disconnect_named_pipe(h_named_pipe: Usize) -> I32
+  if h_named_pipe == 0 or h_named_pipe == os_thunks.invalid_handle_value
+    os_thunks.thunk_set_last_error(6)
+    return 0
+  end
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_create_mailslot_a(lp_name: Ptr[U8]?, max_msg_size: U32, _rt: U32, _sa: Ptr[Void]?) -> Usize
+  if lp_name == nil
+    return os_thunks.invalid_handle_value
+  end
+  name = u.span_cstr(lp_name)
+  if name.len == 0
+    return os_thunks.invalid_handle_value
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return os_thunks.invalid_handle_value
+  end
+  id_opt = bitcast[Ptr[rpc.RpcClient]](c_opt).create_mailslot(name, max_msg_size)
+  if id_opt == nil
+    return os_thunks.invalid_handle_value
+  end
+  encode_rpc_handle(id_opt)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_rpc_ping() -> U32
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  if bitcast[Ptr[rpc.RpcClient]](c_opt).ping()
+    return 0x564F444B
+  end
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_rpc_pipe_round_trip(name_c: Ptr[U8]?, write_data: Ptr[U8]?, write_len: U32, read_buf: Ptr[U8]?, read_cap: U32) -> I32
+  if name_c == nil or write_data == nil or read_buf == nil or read_cap == 0
+    return -1
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return -1
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  bsz = write_len * 2
+  if bsz < 1024
+    bsz = 1024
+  end
+  pipe_id_opt = client.create_pipe(u.span_cstr(name_c), bsz)
+  if pipe_id_opt == nil
+    return -1
+  end
+  pipe_id = pipe_id_opt
+  wr_opt = client.pipe_write(pipe_id, u.ByteSpan { ptr: write_data, len: write_len.to_usize })
+  if wr_opt == nil or wr_opt != write_len.to_usize
+    return -1
+  end
+  got_opt = client.pipe_read(pipe_id, read_buf, read_cap.to_usize)
+  if got_opt == nil
+    return -1
+  end
+  got_opt.to_i32
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_rpc_mailslot_round_trip(name_c: Ptr[U8]?, msg: Ptr[U8]?, msg_len: U32, out_buf: Ptr[U8]?, out_cap: U32) -> I32
+  if name_c == nil or msg == nil or out_buf == nil or out_cap == 0
+    return -1
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return -1
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  base_name = u.span_cstr(name_c)
+  max_sz = msg_len
+  if max_sz < 256
+    max_sz = 256
+  end
+  slot_id: U32 = 0
+  slot_opt = client.create_mailslot(base_name, max_sz)
+  if slot_opt != nil
+    slot_id = slot_opt
+  else
+    uniq_buf = StaticArray[U8, 256].zero()
+    seq = (&g_mailslot_seq).atomic_add(1.to_u32, u.ord_monotonic)
+    pos = u.min_usize(base_name.len, 180)
+    if pos > 0 and base_name.ptr != nil
+      u.copy_bytes(&uniq_buf[0], bitcast[Ptr[U8]](base_name.ptr), pos)
+    end
+    if pos < 255
+      uniq_buf[pos] = 95
+      pos += 1
+    end
+    pos += u.fmt_u64_dec(&uniq_buf[pos], 255 - pos, u.getpid().to_u64)
+    if pos < 255
+      uniq_buf[pos] = 95
+      pos += 1
+    end
+    pos += u.fmt_u64_dec(&uniq_buf[pos], 255 - pos, seq.to_u64)
+    slot_opt2 = client.create_mailslot(u.ByteSpan { ptr: bitcast[Ptr[U8]?](&uniq_buf[0]), len: pos }, max_sz)
+    if slot_opt2 == nil
+      return -1
+    end
+    slot_id = slot_opt2
+  end
+  wr_opt = client.mailslot_write(slot_id, u.ByteSpan { ptr: msg, len: msg_len.to_usize })
+  if wr_opt == nil or wr_opt != msg_len.to_usize
+    return -1
+  end
+  got_opt = client.mailslot_read(slot_id, out_buf, out_cap.to_usize)
+  if got_opt == nil
+    return -1
+  end
+  got_opt.to_i32
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_rpc_clipboard_round_trip(fmt: U32, data: Ptr[U8]?, len: U32, out_buf: Ptr[U8]?, out_cap: U32) -> I32
+  if data == nil or out_buf == nil or out_cap == 0
+    return -1
+  end
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return -1
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  if !client.set_clipboard(fmt, u.ByteSpan { ptr: data, len: len.to_usize })
+    return -1
+  end
+  got_opt = client.get_clipboard(fmt, out_buf, out_cap.to_usize)
+  if got_opt == nil
+    return -1
+  end
+  got_opt.to_i32
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_rpc_file_lock_test(file_id: U64, offset: U64, len: U64) -> I32
+  c_opt = get_rpc_client()
+  if c_opt == nil
+    return 0
+  end
+  client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+  if !client.lock_file(file_id, offset, len, true)
+    return 0
+  end
+  if client.lock_file(file_id, offset, len, true)
+    _ = client.unlock_file(file_id, offset, len)
+    return 0
+  end
+  if !client.unlock_file(file_id, offset, len)
+    return 0
+  end
+  if !client.lock_file(file_id, offset, len, true)
+    return 0
+  end
+  if !client.unlock_file(file_id, offset, len)
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def init_kernel_rpc_hooks() -> Void
+  rt_hooks.hook_try_close_kernel_rpc_handle = bitcast[Ptr[Void]?](&try_close_handle)
+end
+
+@[nogc]
+def resolve_kernel_rpc_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "GlobalAddAtomA")
+    return bitcast[Usize](&thunk_global_add_atom_a)
+  elsif u.eql_lit(func_name, "GlobalFindAtomA")
+    return bitcast[Usize](&thunk_global_find_atom_a)
+  elsif u.eql_lit(func_name, "GlobalGetAtomNameA")
+    return bitcast[Usize](&thunk_global_get_atom_name_a)
+  elsif u.eql_lit(func_name, "GlobalDeleteAtom")
+    return bitcast[Usize](&thunk_global_delete_atom)
+  elsif u.eql_lit(func_name, "CreateIoCompletionPort")
+    return bitcast[Usize](&thunk_create_io_completion_port)
+  elsif u.eql_lit(func_name, "PostQueuedCompletionStatus")
+    return bitcast[Usize](&thunk_post_queued_completion_status)
+  elsif u.eql_lit(func_name, "GetQueuedCompletionStatus")
+    return bitcast[Usize](&thunk_get_queued_completion_status)
+  elsif u.eql_lit(func_name, "GetQueuedCompletionStatusEx")
+    return bitcast[Usize](&thunk_get_queued_completion_status_ex)
+  elsif u.eql_lit(func_name, "CreateJobObjectA")
+    return bitcast[Usize](&thunk_create_job_object_a)
+  elsif u.eql_lit(func_name, "AssignProcessToJobObject")
+    return bitcast[Usize](&thunk_assign_process_to_job_object)
+  elsif u.eql_lit(func_name, "CreateNamedPipeA")
+    return bitcast[Usize](&thunk_create_named_pipe_a)
+  elsif u.eql_lit(func_name, "ConnectNamedPipe")
+    return bitcast[Usize](&thunk_connect_named_pipe)
+  elsif u.eql_lit(func_name, "DisconnectNamedPipe")
+    return bitcast[Usize](&thunk_disconnect_named_pipe)
+  elsif u.eql_lit(func_name, "CreateMailslotA")
+    return bitcast[Usize](&thunk_create_mailslot_a)
+  elsif u.eql_lit(func_name, "VodkaRpcPing")
+    return bitcast[Usize](&thunk_vodka_rpc_ping)
+  elsif u.eql_lit(func_name, "VodkaRpcPipeRoundTrip")
+    return bitcast[Usize](&thunk_vodka_rpc_pipe_round_trip)
+  elsif u.eql_lit(func_name, "VodkaRpcMailslotRoundTrip")
+    return bitcast[Usize](&thunk_vodka_rpc_mailslot_round_trip)
+  elsif u.eql_lit(func_name, "VodkaRpcClipboardRoundTrip")
+    return bitcast[Usize](&thunk_vodka_rpc_clipboard_round_trip)
+  elsif u.eql_lit(func_name, "VodkaRpcFileLockTest")
+    return bitcast[Usize](&thunk_vodka_rpc_file_lock_test)
+  end
+  nil
+end

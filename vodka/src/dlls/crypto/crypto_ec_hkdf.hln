@@ -1,0 +1,1129 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unified multi-algorithm Hash / HMAC / PBKDF2 / HKDF-SHA256,
+# FIPS-197 AES-192 + AES-GCM wrapper, and NIST P-256 (secp256r1) ECDSA engine.
+
+import "common/hl_crypto" as hlc
+import "core/sec_types" as st
+import "core/sec_crypto" as scry
+import "crypto/crypto_types" as ct
+
+# ============================================================================
+# 1. Unified Hash Engine (MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512)
+# ============================================================================
+
+struct HashEngine
+  alg: U8
+  md5: scry.Md5Ctx
+  sha1: scry.AShaCtx
+  sha256: scry.Sha256Ctx
+  sha512: scry.Sha512Ctx
+end
+
+@[nogc]
+def hash_engine_init(h: Ptr[HashEngine], alg: U8) -> Bool
+  h.* = HashEngine.zero()
+  h.alg = alg
+  if alg == ct.alg_md5
+    scry.md5_init(&h.md5)
+    return true
+  elsif alg == ct.alg_sha1
+    scry.sha_init(&h.sha1)
+    return true
+  elsif alg == ct.alg_sha256 or alg == ct.alg_pbkdf2
+    h.alg = ct.alg_sha256
+    scry.sha256_init(&h.sha256)
+    return true
+  elsif alg == ct.alg_sha384
+    scry.sha384_init(&h.sha512)
+    return true
+  elsif alg == ct.alg_sha512
+    scry.sha512_init(&h.sha512)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def hash_engine_update(h: Ptr[HashEngine], data: Ptr[U8]?, len: Usize) -> Void
+  if data == nil or len == 0
+    return
+  end
+  p = bitcast[Ptr[U8]](data)
+  if h.alg == ct.alg_md5
+    scry.md5_update(&h.md5, data, len.to_u32)
+  elsif h.alg == ct.alg_sha1
+    scry.sha_update(&h.sha1, data, len.to_u32)
+  elsif h.alg == ct.alg_sha256
+    scry.sha256_update(&h.sha256, p, len)
+  elsif h.alg == ct.alg_sha384 or h.alg == ct.alg_sha512
+    scry.sha512_update_raw(&h.sha512, p, len, true)
+  end
+end
+
+@[nogc]
+def hash_engine_final(h: Ptr[HashEngine], out64: Ptr[U8]) -> U32
+  if h.alg == ct.alg_md5
+    scry.md5_final(&h.md5)
+    st.mem_copy(out64, &h.md5.digest[0], 16)
+    return 16
+  elsif h.alg == ct.alg_sha1
+    scry.sha_final(&h.sha1, bitcast[Ptr[U8]?](out64))
+    return 20
+  elsif h.alg == ct.alg_sha256
+    scry.sha256_final(&h.sha256, out64)
+    return 32
+  elsif h.alg == ct.alg_sha384
+    scry.sha512_final(&h.sha512, out64)
+    return 48
+  elsif h.alg == ct.alg_sha512
+    scry.sha512_final(&h.sha512, out64)
+    return 64
+  end
+  0
+end
+
+@[nogc]
+def hash_oneshot(alg: U8, data: Ptr[U8]?, len: Usize, out64: Ptr[U8]) -> U32
+  h = HashEngine.zero()
+  if !hash_engine_init(&h, alg)
+    return 0
+  end
+  hash_engine_update(&h, data, len)
+  hash_engine_final(&h, out64)
+end
+
+# ============================================================================
+# 2. General HMAC, PBKDF2 & HKDF-SHA256
+# ============================================================================
+
+struct HmacEngine
+  alg: U8
+  block_len: Usize
+  digest_len: U32
+  inner: HashEngine
+  o_pad: StaticArray[U8, 128]
+end
+
+@[nogc]
+def hmac_engine_init(ctx: Ptr[HmacEngine], alg: U8, key: Ptr[U8]?, key_len: Usize) -> Bool
+  ctx.* = HmacEngine.zero()
+  norm_alg = alg
+  if norm_alg == ct.alg_pbkdf2
+    norm_alg = ct.alg_sha256
+  end
+  dlen = ct.alg_digest_len(norm_alg)
+  if dlen == 0
+    return false
+  end
+  blen: Usize = 64
+  if norm_alg == ct.alg_sha384 or norm_alg == ct.alg_sha512
+    blen = 128
+  end
+  ctx.alg = norm_alg
+  ctx.block_len = blen
+  ctx.digest_len = dlen
+
+  k_pad = StaticArray[U8, 128].zero()
+  if key != nil and key_len > 0
+    if key_len > blen
+      _ = hash_oneshot(norm_alg, key, key_len, &k_pad[0])
+    else
+      st.mem_copy(&k_pad[0], bitcast[Ptr[U8]](key), key_len)
+    end
+  end
+
+  i_pad = StaticArray[U8, 128].zero()
+  i: Usize = 0
+  while i < blen
+    i_pad[i] = k_pad[i] ^ 0x36
+    ctx.o_pad[i] = k_pad[i] ^ 0x5C
+    i += 1
+  end
+  hlc.secure_zero(&k_pad[0], 128)
+
+  _ = hash_engine_init(&ctx.inner, norm_alg)
+  hash_engine_update(&ctx.inner, bitcast[Ptr[U8]?](&i_pad[0]), blen)
+  hlc.secure_zero(&i_pad[0], 128)
+  true
+end
+
+@[nogc]
+def hmac_engine_update(ctx: Ptr[HmacEngine], data: Ptr[U8]?, len: Usize) -> Void
+  hash_engine_update(&ctx.inner, data, len)
+end
+
+@[nogc]
+def hmac_engine_final(ctx: Ptr[HmacEngine], out64: Ptr[U8]) -> U32
+  i_hash = StaticArray[U8, 64].zero()
+  dlen = hash_engine_final(&ctx.inner, &i_hash[0])
+
+  outer = HashEngine.zero()
+  _ = hash_engine_init(&outer, ctx.alg)
+  hash_engine_update(&outer, bitcast[Ptr[U8]?](&ctx.o_pad[0]), ctx.block_len)
+  hash_engine_update(&outer, bitcast[Ptr[U8]?](&i_hash[0]), dlen.to_usize)
+  res = hash_engine_final(&outer, out64)
+  hlc.secure_zero(&i_hash[0], 64)
+  res
+end
+
+@[nogc]
+def hmac_oneshot(alg: U8, key: Ptr[U8]?, key_len: Usize, data: Ptr[U8]?, data_len: Usize, out64: Ptr[U8]) -> U32
+  ctx = HmacEngine.zero()
+  if !hmac_engine_init(&ctx, alg, key, key_len)
+    return 0
+  end
+  hmac_engine_update(&ctx, data, data_len)
+  n = hmac_engine_final(&ctx, out64)
+  hlc.secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[HmacEngine]())
+  n
+end
+
+@[nogc]
+def pbkdf2_derive(
+  alg: U8,
+  pw: Ptr[U8]?,
+  pw_len: Usize,
+  salt: Ptr[U8]?,
+  salt_len: Usize,
+  iterations: U32,
+  dk: Ptr[U8],
+  dk_len: Usize
+) -> Bool
+  if iterations == 0 or dk_len == 0
+    return false
+  end
+  if alg == ct.alg_sha256 or alg == ct.alg_pbkdf2
+    hlc.pbkdf2_hmac_sha256(pw, pw_len, salt, salt_len, iterations, dk, dk_len)
+    return true
+  end
+  dlen = ct.alg_digest_len(alg).to_usize
+  if dlen == 0
+    return false
+  end
+  u_blk = StaticArray[U8, 64].zero()
+  t_blk = StaticArray[U8, 64].zero()
+  cnt_be = StaticArray[U8, 4].zero()
+  out_off: Usize = 0
+  blk_idx: U32 = 1
+
+  while out_off < dk_len
+    st.write_u32_be(&cnt_be[0], blk_idx)
+    ctx = HmacEngine.zero()
+    if !hmac_engine_init(&ctx, alg, pw, pw_len)
+      return false
+    end
+    hmac_engine_update(&ctx, salt, salt_len)
+    hmac_engine_update(&ctx, bitcast[Ptr[U8]?](&cnt_be[0]), 4)
+    _ = hmac_engine_final(&ctx, &u_blk[0])
+    st.mem_copy(&t_blk[0], &u_blk[0], dlen)
+
+    iter: U32 = 1
+    while iter < iterations
+      _ = hmac_oneshot(alg, pw, pw_len, bitcast[Ptr[U8]?](&u_blk[0]), dlen, &u_blk[0])
+      j: Usize = 0
+      while j < dlen
+        t_blk[j] = t_blk[j] ^ u_blk[j]
+        j += 1
+      end
+      iter += 1
+    end
+
+    take = st.min_usize(dlen, dk_len - out_off)
+    st.mem_copy(st.ptr_add(dk, out_off), &t_blk[0], take)
+    out_off += take
+    blk_idx += 1
+  end
+
+  hlc.secure_zero(&u_blk[0], 64)
+  hlc.secure_zero(&t_blk[0], 64)
+  true
+end
+
+@[nogc]
+def hkdf_sha256_extract(salt: Ptr[U8]?, salt_len: Usize, ikm: Ptr[U8]?, ikm_len: Usize, prk32: Ptr[U8]) -> Void
+  zeros = StaticArray[U8, 32].zero()
+  sp = salt
+  slen = salt_len
+  if sp == nil or slen == 0
+    sp = bitcast[Ptr[U8]?](&zeros[0])
+    slen = 32
+  end
+  hlc.hmac_sha256_oneshot(sp, slen, ikm, ikm_len, prk32)
+end
+
+@[nogc]
+def hkdf_sha256_expand(prk32: Ptr[U8], info: Ptr[U8]?, info_len: Usize, okm: Ptr[U8], okm_len: Usize) -> Void
+  if okm_len == 0
+    return
+  end
+  t = StaticArray[U8, 32].zero()
+  prev_len: Usize = 0
+  counter: U8 = 1
+  off: Usize = 0
+  while off < okm_len
+    h = HmacSha256Ctx.zero()
+    hlc.hmac_sha256_init(&h, bitcast[Ptr[U8]?](prk32), 32)
+    if prev_len > 0
+      hlc.hmac_sha256_update(&h, &t[0], prev_len)
+    end
+    if info != nil and info_len > 0
+      hlc.hmac_sha256_update(&h, bitcast[Ptr[U8]](info), info_len)
+    end
+    hlc.hmac_sha256_update(&h, &counter, 1)
+    hlc.hmac_sha256_final(&h, &t[0])
+    take = st.min_usize(32, okm_len - off)
+    st.mem_copy(st.ptr_add(okm, off), &t[0], take)
+    prev_len = 32
+    off += take
+    counter = (counter.to_u32 + 1).to_u8
+  end
+  hlc.secure_zero(&t[0], 32)
+end
+
+# ============================================================================
+# 3. FIPS-197 AES-128 / AES-192 / AES-256 + GCM Support
+# ============================================================================
+
+@[nogc]
+def aes_any_init(ctx: Ptr[AesCtx], key: Ptr[U8], key_len: Usize) -> Bool
+  if key_len == 16 or key_len == 32
+    return hlc.aes_init(ctx, key, key_len)
+  end
+  if key_len != 24
+    return false
+  end
+  ctx.* = AesCtx.zero()
+  nk: Usize = 6
+  nr: Usize = 12
+  ctx.rounds = nr
+  total_words: Usize = 52
+  i: Usize = 0
+  while i < nk
+    ctx.rk[i] = st.read_u32_be(st.ptr_add(key, i * 4))
+    i += 1
+  end
+  while i < total_words
+    temp = ctx.rk[i - 1]
+    if (i % nk) == 0
+      temp = hlc.aes_sub_word(st.rotl32(temp, 8)) ^ hlc.aes_rcon[i / nk]
+    end
+    ctx.rk[i] = ctx.rk[i - nk] ^ temp
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def aes_gcm_crypt_any(
+  encrypt: Bool,
+  key: Ptr[U8],
+  key_len: Usize,
+  nonce: Ptr[U8],
+  nonce_len: Usize,
+  aad: Ptr[U8]?,
+  aad_len: Usize,
+  src: Ptr[U8]?,
+  dst: Ptr[U8]?,
+  data_len: Usize,
+  tag16: Ptr[U8],
+  tag_len: Usize
+) -> Bool
+  ctx = AesCtx.zero()
+  if !aes_any_init(&ctx, key, key_len)
+    return false
+  end
+  zeros = StaticArray[U8, 16].zero()
+  h16 = StaticArray[U8, 16].zero()
+  hlc.aes_encrypt_block(&ctx, &zeros[0], &h16[0])
+
+  j0 = StaticArray[U8, 16].zero()
+  hlc.gcm_init_j0(&h16[0], nonce, nonce_len, &j0[0])
+  icb = StaticArray[U8, 16].zero()
+  st.mem_copy(&icb[0], &j0[0], 16)
+  ctr = st.read_u32_be(&icb[12]) + 1
+  st.write_u32_be(&icb[12], ctr)
+
+  computed_tag = StaticArray[U8, 16].zero()
+  if encrypt
+    hlc.gctr_crypt(&ctx, &icb[0], src, dst, data_len)
+    hlc.gcm_compute_tag(&ctx, &h16[0], &j0[0], aad, aad_len, dst, data_len, &computed_tag[0])
+    take = st.min_usize(tag_len, 16)
+    st.mem_copy(tag16, &computed_tag[0], take)
+    hlc.secure_zero(&h16[0], 16)
+    hlc.secure_zero(&j0[0], 16)
+    hlc.secure_zero(&computed_tag[0], 16)
+    hlc.secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    return true
+  end
+
+  hlc.gcm_compute_tag(&ctx, &h16[0], &j0[0], aad, aad_len, src, data_len, &computed_tag[0])
+  if tag_len != 16 or !hlc.timing_safe_eql(&computed_tag[0], tag16, 16)
+    hlc.secure_zero(&h16[0], 16)
+    hlc.secure_zero(&j0[0], 16)
+    hlc.secure_zero(&computed_tag[0], 16)
+    hlc.secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+    return false
+  end
+  hlc.gctr_crypt(&ctx, &icb[0], src, dst, data_len)
+  hlc.secure_zero(&h16[0], 16)
+  hlc.secure_zero(&j0[0], 16)
+  hlc.secure_zero(&computed_tag[0], 16)
+  hlc.secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+  true
+end
+
+# ============================================================================
+# 4. NIST P-256 (secp256r1) Montgomery ECDSA Sign & Verify
+# ============================================================================
+
+struct U256
+  w: StaticArray[U32, 8]
+end
+
+struct P256Point
+  x: U256
+  y: U256
+  z: U256
+end
+
+const p256_p_w: StaticArray[U32, 8] = [
+  0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
+  0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF
+]
+const p256_p_m2_w: StaticArray[U32, 8] = [
+  0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
+  0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF
+]
+const p256_r1_p_w: StaticArray[U32, 8] = [
+  0x00000001, 0x00000000, 0x00000000, 0xFFFFFFFF,
+  0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFE, 0x00000000
+]
+const p256_r2_p_w: StaticArray[U32, 8] = [
+  0x00000003, 0x00000000, 0xFFFFFFFF, 0xFFFFFFFB,
+  0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0x00000004
+]
+const p256_mu_p: U32 = 1
+
+const p256_n_w: StaticArray[U32, 8] = [
+  0xFC632551, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD,
+  0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0xFFFFFFFF
+]
+const p256_n_m2_w: StaticArray[U32, 8] = [
+  0xFC63254F, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD,
+  0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0xFFFFFFFF
+]
+const p256_r1_n_w: StaticArray[U32, 8] = [
+  0x039CDAAF, 0x0C46353D, 0x58E8617B, 0x43190552,
+  0x00000000, 0x00000000, 0xFFFFFFFF, 0x00000000
+]
+const p256_r2_n_w: StaticArray[U32, 8] = [
+  0xBE79EEA2, 0x83244C95, 0x49BD6FA6, 0x4699799C,
+  0x2B6BEC59, 0x2845B239, 0xF3D95620, 0x66E12D94
+]
+const p256_mu_n: U32 = 0xEE00BC4F
+
+const p256_b_w: StaticArray[U32, 8] = [
+  0x27D2604B, 0x3BCE3C3E, 0xCC53B0F6, 0x651D06B0,
+  0x769886BC, 0xB3EBBD55, 0xAA3A93E7, 0x5AC635D8
+]
+const p256_gx_w: StaticArray[U32, 8] = [
+  0xD898C296, 0xF4A13945, 0x2DEB33A0, 0x77037D81,
+  0x63A440F2, 0xF8BCE6E5, 0xE12C4247, 0x6B17D1F2
+]
+const p256_gy_w: StaticArray[U32, 8] = [
+  0x37BF51F5, 0xCBB64068, 0x6B315ECE, 0x2BCE3357,
+  0x7C0F9E16, 0x8EE7EB4A, 0xFE1A7F9B, 0x4FE342E2
+]
+
+@[nogc]
+def u256_from_arr(arr: Ptr[U32]) -> U256
+  r = U256.zero()
+  i: Usize = 0
+  while i < 8
+    r.w[i] = arr[i]
+    i += 1
+  end
+  r
+end
+
+@[nogc]
+def u256_is_zero(a: Ptr[U256]) -> Bool
+  i: Usize = 0
+  while i < 8
+    if a.w[i] != 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def u256_eq(a: Ptr[U256], b: Ptr[U256]) -> Bool
+  i: Usize = 0
+  while i < 8
+    if a.w[i] != b.w[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def u256_gte(a: Ptr[U256], b: Ptr[U256]) -> Bool
+  i: Usize = 8
+  while i > 0
+    idx = i - 1
+    if a.w[idx] > b.w[idx]
+      return true
+    elsif a.w[idx] < b.w[idx]
+      return false
+    end
+    i -= 1
+  end
+  true
+end
+
+@[nogc]
+def u256_from_be(src: Ptr[U8], out: Ptr[U256]) -> Void
+  i: Usize = 0
+  while i < 8
+    out.w[7 - i] = st.read_u32_be(st.ptr_add(src, i * 4))
+    i += 1
+  end
+end
+
+@[nogc]
+def u256_to_be(a: Ptr[U256], dst: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 8
+    st.write_u32_be(st.ptr_add(dst, i * 4), a.w[7 - i])
+    i += 1
+  end
+end
+
+@[nogc]
+def u256_mod_add(a: Ptr[U256], b: Ptr[U256], mod_p: Ptr[U256], out: Ptr[U256]) -> Void
+  sum = U256.zero()
+  carry: U64 = 0
+  i: Usize = 0
+  while i < 8
+    v = a.w[i].to_u64 + b.w[i].to_u64 + carry
+    sum.w[i] = (v & 0xFFFFFFFF).to_u32
+    carry = v >> 32
+    i += 1
+  end
+  if carry != 0 or u256_gte(&sum, mod_p)
+    borrow: U64 = 0
+    i = 0
+    while i < 8
+      sub_v = mod_p.w[i].to_u64 + borrow
+      if sum.w[i].to_u64 >= sub_v
+        out.w[i] = (sum.w[i].to_u64 - sub_v).to_u32
+        borrow = 0
+      else
+        out.w[i] = (sum.w[i].to_u64 + 0x100000000 - sub_v).to_u32
+        borrow = 1
+      end
+      i += 1
+    end
+    return
+  end
+  out.* = sum
+end
+
+@[nogc]
+def u256_mod_sub(a: Ptr[U256], b: Ptr[U256], mod_p: Ptr[U256], out: Ptr[U256]) -> Void
+  diff = U256.zero()
+  borrow: U64 = 0
+  i: Usize = 0
+  while i < 8
+    sub_v = b.w[i].to_u64 + borrow
+    if a.w[i].to_u64 >= sub_v
+      diff.w[i] = (a.w[i].to_u64 - sub_v).to_u32
+      borrow = 0
+    else
+      diff.w[i] = (a.w[i].to_u64 + 0x100000000 - sub_v).to_u32
+      borrow = 1
+    end
+    i += 1
+  end
+  if borrow != 0
+    carry: U64 = 0
+    i = 0
+    while i < 8
+      v = diff.w[i].to_u64 + mod_p.w[i].to_u64 + carry
+      out.w[i] = (v & 0xFFFFFFFF).to_u32
+      carry = v >> 32
+      i += 1
+    end
+    return
+  end
+  out.* = diff
+end
+
+@[nogc]
+def u256_mont_mul(a: Ptr[U256], b: Ptr[U256], mod_p: Ptr[U256], mu: U32, out: Ptr[U256]) -> Void
+  t = StaticArray[U32, 9].zero()
+  t9: U32 = 0
+  i: Usize = 0
+  while i < 8
+    carry: U64 = 0
+    j: Usize = 0
+    while j < 8
+      s = t[j].to_u64 + a.w[i].to_u64 * b.w[j].to_u64 + carry
+      t[j] = (s & 0xFFFFFFFF).to_u32
+      carry = s >> 32
+      j += 1
+    end
+    s2 = t[8].to_u64 + carry
+    t[8] = (s2 & 0xFFFFFFFF).to_u32
+    t9 = (s2 >> 32).to_u32
+
+    m = (t[0].to_u64 * mu.to_u64) & 0xFFFFFFFF
+    s3 = t[0].to_u64 + m * mod_p.w[0].to_u64
+    carry = s3 >> 32
+    j = 1
+    while j < 8
+      s4 = t[j].to_u64 + m * mod_p.w[j].to_u64 + carry
+      t[j - 1] = (s4 & 0xFFFFFFFF).to_u32
+      carry = s4 >> 32
+      j += 1
+    end
+    s5 = t[8].to_u64 + carry
+    t[7] = (s5 & 0xFFFFFFFF).to_u32
+    t[8] = t9 + (s5 >> 32).to_u32
+    i += 1
+  end
+
+  res = u256_from_arr(&t[0])
+  if t[8] != 0 or u256_gte(&res, mod_p)
+    borrow: U64 = 0
+    k: Usize = 0
+    while k < 8
+      sub_v = mod_p.w[k].to_u64 + borrow
+      if res.w[k].to_u64 >= sub_v
+        out.w[k] = (res.w[k].to_u64 - sub_v).to_u32
+        borrow = 0
+      else
+        out.w[k] = (res.w[k].to_u64 + 0x100000000 - sub_v).to_u32
+        borrow = 1
+      end
+      k += 1
+    end
+    return
+  end
+  out.* = res
+end
+
+@[nogc]
+def u256_mont_from(a_mont: Ptr[U256], mod_p: Ptr[U256], mu: U32, out: Ptr[U256]) -> Void
+  one = U256.zero()
+  one.w[0] = 1
+  u256_mont_mul(a_mont, &one, mod_p, mu, out)
+end
+
+@[nogc]
+def u256_mont_pow(base_mont: Ptr[U256], exp: Ptr[U256], r1: Ptr[U256], mod_p: Ptr[U256], mu: U32, out: Ptr[U256]) -> Void
+  acc = r1.*
+  bit_idx: Usize = 256
+  while bit_idx > 0
+    bit = bit_idx - 1
+    u256_mont_mul(&acc, &acc, mod_p, mu, &acc)
+    w_i = bit >> 5
+    b_i = (bit & 31).to_u32
+    if ((exp.w[w_i] >> b_i) & 1) != 0
+      u256_mont_mul(&acc, base_mont, mod_p, mu, &acc)
+    end
+    bit_idx -= 1
+  end
+  out.* = acc
+end
+
+@[nogc]
+def p256_fe_mul(a: Ptr[U256], b: Ptr[U256], out: Ptr[U256]) -> Void
+  mod_p = u256_from_arr(&p256_p_w[0])
+  u256_mont_mul(a, b, &mod_p, p256_mu_p, out)
+end
+
+@[nogc]
+def p256_fe_sqr(a: Ptr[U256], out: Ptr[U256]) -> Void
+  p256_fe_mul(a, a, out)
+end
+
+@[nogc]
+def p256_fe_add(a: Ptr[U256], b: Ptr[U256], out: Ptr[U256]) -> Void
+  mod_p = u256_from_arr(&p256_p_w[0])
+  u256_mod_add(a, b, &mod_p, out)
+end
+
+@[nogc]
+def p256_fe_sub(a: Ptr[U256], b: Ptr[U256], out: Ptr[U256]) -> Void
+  mod_p = u256_from_arr(&p256_p_w[0])
+  u256_mod_sub(a, b, &mod_p, out)
+end
+
+@[nogc]
+def p256_pt_double(p: Ptr[P256Point], out: Ptr[P256Point]) -> Void
+  if u256_is_zero(&p.z) or u256_is_zero(&p.y)
+    out.* = P256Point.zero()
+    return
+  end
+  x1 = p.x
+  y1 = p.y
+  z1 = p.z
+
+  z1_2 = U256.zero()
+  p256_fe_sqr(&z1, &z1_2)
+
+  t1 = U256.zero()
+  p256_fe_sub(&x1, &z1_2, &t1)
+  t2 = U256.zero()
+  p256_fe_add(&x1, &z1_2, &t2)
+  t3 = U256.zero()
+  p256_fe_mul(&t1, &t2, &t3)
+  m = U256.zero()
+  p256_fe_add(&t3, &t3, &m)
+  p256_fe_add(&m, &t3, &m) # 3 * (x1 - z1^2) * (x1 + z1^2)
+
+  y1_2 = U256.zero()
+  p256_fe_sqr(&y1, &y1_2)
+  xy2 = U256.zero()
+  p256_fe_mul(&x1, &y1_2, &xy2)
+  s = U256.zero()
+  p256_fe_add(&xy2, &xy2, &s)
+  p256_fe_add(&s, &s, &s) # 4 * x1 * y1^2
+
+  m2 = U256.zero()
+  p256_fe_sqr(&m, &m2)
+  two_s = U256.zero()
+  p256_fe_add(&s, &s, &two_s)
+  x3 = U256.zero()
+  p256_fe_sub(&m2, &two_s, &x3)
+
+  y1_4 = U256.zero()
+  p256_fe_sqr(&y1_2, &y1_4)
+  eight_y1_4 = U256.zero()
+  p256_fe_add(&y1_4, &y1_4, &eight_y1_4)
+  p256_fe_add(&eight_y1_4, &eight_y1_4, &eight_y1_4)
+  p256_fe_add(&eight_y1_4, &eight_y1_4, &eight_y1_4)
+
+  s_sub_x3 = U256.zero()
+  p256_fe_sub(&s, &x3, &s_sub_x3)
+  m_mul = U256.zero()
+  p256_fe_mul(&m, &s_sub_x3, &m_mul)
+  y3 = U256.zero()
+  p256_fe_sub(&m_mul, &eight_y1_4, &y3)
+
+  yz = U256.zero()
+  p256_fe_mul(&y1, &z1, &yz)
+  z3 = U256.zero()
+  p256_fe_add(&yz, &yz, &z3)
+
+  out.x = x3
+  out.y = y3
+  out.z = z3
+end
+
+@[nogc]
+def p256_pt_add(p: Ptr[P256Point], q: Ptr[P256Point], out: Ptr[P256Point]) -> Void
+  if u256_is_zero(&p.z)
+    out.* = q.*
+    return
+  end
+  if u256_is_zero(&q.z)
+    out.* = p.*
+    return
+  end
+  x1 = p.x
+  y1 = p.y
+  z1 = p.z
+  x2 = q.x
+  y2 = q.y
+  z2 = q.z
+
+  z1z1 = U256.zero()
+  z2z2 = U256.zero()
+  p256_fe_sqr(&z1, &z1z1)
+  p256_fe_sqr(&z2, &z2z2)
+
+  u1 = U256.zero()
+  u2 = U256.zero()
+  p256_fe_mul(&x1, &z2z2, &u1)
+  p256_fe_mul(&x2, &z1z1, &u2)
+
+  s1 = U256.zero()
+  s2 = U256.zero()
+  t_z2 = U256.zero()
+  t_z1 = U256.zero()
+  p256_fe_mul(&z2, &z2z2, &t_z2)
+  p256_fe_mul(&z1, &z1z1, &t_z1)
+  p256_fe_mul(&y1, &t_z2, &s1)
+  p256_fe_mul(&y2, &t_z1, &s2)
+
+  if u256_eq(&u1, &u2)
+    if u256_eq(&s1, &s2)
+      p256_pt_double(p, out)
+    else
+      out.* = P256Point.zero()
+    end
+    return
+  end
+
+  h = U256.zero()
+  p256_fe_sub(&u2, &u1, &h)
+  h2 = U256.zero()
+  p256_fe_add(&h, &h, &h2)
+  ii = U256.zero()
+  p256_fe_sqr(&h2, &ii)
+  jj = U256.zero()
+  p256_fe_mul(&h, &ii, &jj)
+
+  ds = U256.zero()
+  p256_fe_sub(&s2, &s1, &ds)
+  rr = U256.zero()
+  p256_fe_add(&ds, &ds, &rr)
+
+  vv = U256.zero()
+  p256_fe_mul(&u1, &ii, &vv)
+
+  r2 = U256.zero()
+  p256_fe_sqr(&rr, &r2)
+  two_v = U256.zero()
+  p256_fe_add(&vv, &vv, &two_v)
+  x3 = U256.zero()
+  p256_fe_sub(&r2, &jj, &x3)
+  p256_fe_sub(&x3, &two_v, &x3)
+
+  v_sub_x3 = U256.zero()
+  p256_fe_sub(&vv, &x3, &v_sub_x3)
+  r_mul = U256.zero()
+  p256_fe_mul(&rr, &v_sub_x3, &r_mul)
+  s1j = U256.zero()
+  p256_fe_mul(&s1, &jj, &s1j)
+  two_s1j = U256.zero()
+  p256_fe_add(&s1j, &s1j, &two_s1j)
+  y3 = U256.zero()
+  p256_fe_sub(&r_mul, &two_s1j, &y3)
+
+  zsum = U256.zero()
+  p256_fe_add(&z1, &z2, &zsum)
+  zsum2 = U256.zero()
+  p256_fe_sqr(&zsum, &zsum2)
+  p256_fe_sub(&zsum2, &z1z1, &zsum2)
+  p256_fe_sub(&zsum2, &z2z2, &zsum2)
+  z3 = U256.zero()
+  p256_fe_mul(&zsum2, &h, &z3)
+
+  out.x = x3
+  out.y = y3
+  out.z = z3
+end
+
+@[nogc]
+def p256_pt_mul(k: Ptr[U256], base: Ptr[P256Point], out: Ptr[P256Point]) -> Void
+  acc = P256Point.zero()
+  bit_idx: Usize = 256
+  while bit_idx > 0
+    bit = bit_idx - 1
+    p256_pt_double(&acc, &acc)
+    w_i = bit >> 5
+    b_i = (bit & 31).to_u32
+    if ((k.w[w_i] >> b_i) & 1) != 0
+      p256_pt_add(&acc, base, &acc)
+    end
+    bit_idx -= 1
+  end
+  out.* = acc
+end
+
+@[nogc]
+def p256_gen_point() -> P256Point
+  mod_p = u256_from_arr(&p256_p_w[0])
+  r2 = u256_from_arr(&p256_r2_p_w[0])
+  gx = u256_from_arr(&p256_gx_w[0])
+  gy = u256_from_arr(&p256_gy_w[0])
+  g = P256Point.zero()
+  u256_mont_mul(&gx, &r2, &mod_p, p256_mu_p, &g.x)
+  u256_mont_mul(&gy, &r2, &mod_p, p256_mu_p, &g.y)
+  g.z = u256_from_arr(&p256_r1_p_w[0])
+  g
+end
+
+@[nogc]
+def p256_to_affine(pt: Ptr[P256Point], out_x: Ptr[U256], out_y: Ptr[U256]) -> Bool
+  if u256_is_zero(&pt.z)
+    return false
+  end
+  mod_p = u256_from_arr(&p256_p_w[0])
+  p_m2 = u256_from_arr(&p256_p_m2_w[0])
+  r1 = u256_from_arr(&p256_r1_p_w[0])
+  zinv = U256.zero()
+  u256_mont_pow(&pt.z, &p_m2, &r1, &mod_p, p256_mu_p, &zinv)
+  zinv2 = U256.zero()
+  zinv3 = U256.zero()
+  p256_fe_sqr(&zinv, &zinv2)
+  p256_fe_mul(&zinv2, &zinv, &zinv3)
+  xm = U256.zero()
+  ym = U256.zero()
+  p256_fe_mul(&pt.x, &zinv2, &xm)
+  p256_fe_mul(&pt.y, &zinv3, &ym)
+  u256_mont_from(&xm, &mod_p, p256_mu_p, out_x)
+  u256_mont_from(&ym, &mod_p, p256_mu_p, out_y)
+  true
+end
+
+@[nogc]
+def p256_is_valid_affine(x: Ptr[U256], y: Ptr[U256]) -> Bool
+  mod_p = u256_from_arr(&p256_p_w[0])
+  if u256_gte(x, &mod_p) or u256_gte(y, &mod_p)
+    return false
+  end
+  r2 = u256_from_arr(&p256_r2_p_w[0])
+  xm = U256.zero()
+  ym = U256.zero()
+  u256_mont_mul(x, &r2, &mod_p, p256_mu_p, &xm)
+  u256_mont_mul(y, &r2, &mod_p, p256_mu_p, &ym)
+  lhs = U256.zero()
+  p256_fe_sqr(&ym, &lhs)
+
+  x2 = U256.zero()
+  x3 = U256.zero()
+  p256_fe_sqr(&xm, &x2)
+  p256_fe_mul(&x2, &xm, &x3)
+  three_x = U256.zero()
+  p256_fe_add(&xm, &xm, &three_x)
+  p256_fe_add(&three_x, &xm, &three_x)
+  b_plain = u256_from_arr(&p256_b_w[0])
+  bm = U256.zero()
+  u256_mont_mul(&b_plain, &r2, &mod_p, p256_mu_p, &bm)
+  rhs = U256.zero()
+  p256_fe_sub(&x3, &three_x, &rhs)
+  p256_fe_add(&rhs, &bm, &rhs)
+  u256_eq(&lhs, &rhs)
+end
+
+@[nogc]
+def p256_reduce_n(x: Ptr[U256], out: Ptr[U256]) -> Void
+  mod_n = u256_from_arr(&p256_n_w[0])
+  r = x.*
+  if u256_gte(&r, &mod_n)
+    borrow: U64 = 0
+    i: Usize = 0
+    while i < 8
+      sub_v = mod_n.w[i].to_u64 + borrow
+      if r.w[i].to_u64 >= sub_v
+        r.w[i] = (r.w[i].to_u64 - sub_v).to_u32
+        borrow = 0
+      else
+        r.w[i] = (r.w[i].to_u64 + 0x100000000 - sub_v).to_u32
+        borrow = 1
+      end
+      i += 1
+    end
+  end
+  out.* = r
+end
+
+@[nogc]
+def p256_hash_to_scalar(hash_ptr: Ptr[U8], hash_len: Usize, out: Ptr[U256]) -> Void
+  be32 = StaticArray[U8, 32].zero()
+  if hash_len >= 32
+    st.mem_copy(&be32[0], hash_ptr, 32)
+  elsif hash_len > 0
+    st.mem_copy(&be32[32 - hash_len], hash_ptr, hash_len)
+  end
+  raw = U256.zero()
+  u256_from_be(&be32[0], &raw)
+  p256_reduce_n(&raw, out)
+end
+
+@[nogc]
+def p256_keygen_deterministic(seed32: Ptr[U8], sec32: Ptr[U8], pub65: Ptr[U8]) -> Bool
+  d = U256.zero()
+  cand = StaticArray[U8, 32].zero()
+  st.mem_copy(&cand[0], seed32, 32)
+  mod_n = u256_from_arr(&p256_n_w[0])
+  attempt: Usize = 0
+  while attempt < 16
+    u256_from_be(&cand[0], &d)
+    if !u256_is_zero(&d) and !u256_gte(&d, &mod_n)
+      break
+    end
+    _ = hash_oneshot(ct.alg_sha256, bitcast[Ptr[U8]?](&cand[0]), 32, &cand[0])
+    attempt += 1
+  end
+  if u256_is_zero(&d) or u256_gte(&d, &mod_n)
+    return false
+  end
+  u256_to_be(&d, sec32)
+  g = p256_gen_point()
+  q = P256Point.zero()
+  p256_pt_mul(&d, &g, &q)
+  qx = U256.zero()
+  qy = U256.zero()
+  if !p256_to_affine(&q, &qx, &qy)
+    return false
+  end
+  pub65[0] = 0x04
+  u256_to_be(&qx, st.ptr_add(pub65, 1))
+  u256_to_be(&qy, st.ptr_add(pub65, 33))
+  true
+end
+
+@[nogc]
+def p256_sign(sec32: Ptr[U8], hash_ptr: Ptr[U8], hash_len: Usize, sig64: Ptr[U8]) -> Bool
+  mod_n = u256_from_arr(&p256_n_w[0])
+  n_m2 = u256_from_arr(&p256_n_m2_w[0])
+  r1_n = u256_from_arr(&p256_r1_n_w[0])
+  r2_n = u256_from_arr(&p256_r2_n_w[0])
+
+  d = U256.zero()
+  u256_from_be(sec32, &d)
+  if u256_is_zero(&d) or u256_gte(&d, &mod_n)
+    return false
+  end
+
+  z = U256.zero()
+  p256_hash_to_scalar(hash_ptr, hash_len, &z)
+
+  dm = U256.zero()
+  zm = U256.zero()
+  u256_mont_mul(&d, &r2_n, &mod_n, p256_mu_n, &dm)
+  u256_mont_mul(&z, &r2_n, &mod_n, p256_mu_n, &zm)
+
+  # RFC 6979-style deterministic nonce derivation via HMAC-SHA256
+  v = StaticArray[U8, 32].zero()
+  st.mem_copy(&v[0], sec32, 32)
+  nonce_seed = StaticArray[U8, 32].zero()
+  hctx = HmacEngine.zero()
+  _ = hmac_engine_init(&hctx, ct.alg_sha256, bitcast[Ptr[U8]?](sec32), 32)
+  hmac_engine_update(&hctx, bitcast[Ptr[U8]?](hash_ptr), hash_len)
+  _ = hmac_engine_final(&hctx, &nonce_seed[0])
+
+  g = p256_gen_point()
+  attempt: Usize = 0
+  while attempt < 32
+    k_bytes = StaticArray[U8, 32].zero()
+    _ = hmac_engine_init(&hctx, ct.alg_sha256, bitcast[Ptr[U8]?](&nonce_seed[0]), 32)
+    hmac_engine_update(&hctx, bitcast[Ptr[U8]?](&v[0]), 32)
+    b_ctr = attempt.to_u8
+    hmac_engine_update(&hctx, bitcast[Ptr[U8]?](&b_ctr), 1)
+    _ = hmac_engine_final(&hctx, &k_bytes[0])
+    st.mem_copy(&v[0], &k_bytes[0], 32)
+
+    k = U256.zero()
+    u256_from_be(&k_bytes[0], &k)
+    if !u256_is_zero(&k) and !u256_gte(&k, &mod_n)
+      r_pt = P256Point.zero()
+      p256_pt_mul(&k, &g, &r_pt)
+      rx = U256.zero()
+      ry = U256.zero()
+      if p256_to_affine(&r_pt, &rx, &ry)
+        r = U256.zero()
+        p256_reduce_n(&rx, &r)
+        if !u256_is_zero(&r)
+          rm = U256.zero()
+          km = U256.zero()
+          kinv = U256.zero()
+          u256_mont_mul(&r, &r2_n, &mod_n, p256_mu_n, &rm)
+          u256_mont_mul(&k, &r2_n, &mod_n, p256_mu_n, &km)
+          u256_mont_pow(&km, &n_m2, &r1_n, &mod_n, p256_mu_n, &kinv)
+
+          rd = U256.zero()
+          z_rd = U256.zero()
+          sm = U256.zero()
+          s = U256.zero()
+          u256_mont_mul(&rm, &dm, &mod_n, p256_mu_n, &rd)
+          u256_mod_add(&zm, &rd, &mod_n, &z_rd)
+          u256_mont_mul(&kinv, &z_rd, &mod_n, p256_mu_n, &sm)
+          u256_mont_from(&sm, &mod_n, p256_mu_n, &s)
+          if !u256_is_zero(&s)
+            u256_to_be(&r, sig64)
+            u256_to_be(&s, st.ptr_add(sig64, 32))
+            return true
+          end
+        end
+      end
+    end
+    attempt += 1
+  end
+  false
+end
+
+@[nogc]
+def p256_verify(pub65: Ptr[U8], hash_ptr: Ptr[U8], hash_len: Usize, sig64: Ptr[U8]) -> Bool
+  if pub65[0] != 0x04
+    return false
+  end
+  qx = U256.zero()
+  qy = U256.zero()
+  u256_from_be(st.ptr_add(pub65, 1), &qx)
+  u256_from_be(st.ptr_add(pub65, 33), &qy)
+  if !p256_is_valid_affine(&qx, &qy)
+    return false
+  end
+
+  mod_n = u256_from_arr(&p256_n_w[0])
+  n_m2 = u256_from_arr(&p256_n_m2_w[0])
+  r1_n = u256_from_arr(&p256_r1_n_w[0])
+  r2_n = u256_from_arr(&p256_r2_n_w[0])
+
+  r = U256.zero()
+  s = U256.zero()
+  u256_from_be(sig64, &r)
+  u256_from_be(st.ptr_add(sig64, 32), &s)
+  if u256_is_zero(&r) or u256_gte(&r, &mod_n) or u256_is_zero(&s) or u256_gte(&s, &mod_n)
+    return false
+  end
+
+  z = U256.zero()
+  p256_hash_to_scalar(hash_ptr, hash_len, &z)
+
+  sm = U256.zero()
+  zm = U256.zero()
+  rm = U256.zero()
+  u256_mont_mul(&s, &r2_n, &mod_n, p256_mu_n, &sm)
+  u256_mont_mul(&z, &r2_n, &mod_n, p256_mu_n, &zm)
+  u256_mont_mul(&r, &r2_n, &mod_n, p256_mu_n, &rm)
+
+  w = U256.zero()
+  u256_mont_pow(&sm, &n_m2, &r1_n, &mod_n, p256_mu_n, &w)
+
+  u1m = U256.zero()
+  u2m = U256.zero()
+  u256_mont_mul(&zm, &w, &mod_n, p256_mu_n, &u1m)
+  u256_mont_mul(&rm, &w, &mod_n, p256_mu_n, &u2m)
+
+  u1 = U256.zero()
+  u2 = U256.zero()
+  u256_mont_from(&u1m, &mod_n, p256_mu_n, &u1)
+  u256_mont_from(&u2m, &mod_n, p256_mu_n, &u2)
+
+  mod_p = u256_from_arr(&p256_p_w[0])
+  r2_p = u256_from_arr(&p256_r2_p_w[0])
+  q_pt = P256Point.zero()
+  u256_mont_mul(&qx, &r2_p, &mod_p, p256_mu_p, &q_pt.x)
+  u256_mont_mul(&qy, &r2_p, &mod_p, p256_mu_p, &q_pt.y)
+  q_pt.z = u256_from_arr(&p256_r1_p_w[0])
+
+  g = p256_gen_point()
+  p1 = P256Point.zero()
+  p2 = P256Point.zero()
+  p256_pt_mul(&u1, &g, &p1)
+  p256_pt_mul(&u2, &q_pt, &p2)
+  sum_pt = P256Point.zero()
+  p256_pt_add(&p1, &p2, &sum_pt)
+
+  x1 = U256.zero()
+  y1 = U256.zero()
+  if !p256_to_affine(&sum_pt, &x1, &y1)
+    return false
+  end
+  rx_mod_n = U256.zero()
+  p256_reduce_n(&x1, &rx_mod_n)
+  u256_eq(&rx_mod_n, &r)
+end

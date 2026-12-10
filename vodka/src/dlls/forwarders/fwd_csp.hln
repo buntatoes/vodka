@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared freestanding smartcard Crypto Service Provider (CSP) pool engine.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const csp_pp_name: U32 = 4
+const csp_pp_version: U32 = 5
+const csp_pp_container: U32 = 6
+const csp_pp_provtype: U32 = 16
+const csp_max_provs: Usize = 8
+
+struct CspSlot
+  active: Bool
+  container_len: Usize
+  prng_state: U64
+  container: StaticArray[U8, 64]
+end
+
+struct CspState
+  inited: Bool
+  prov_magic: Usize
+  init_seed: U64
+  slots: StaticArray[CspSlot, 8]
+end
+
+@[nogc]
+def csp_ensure(st: Ptr[CspState], prov_magic: Usize, init_seed: U64) -> Void
+  if not st.inited
+    st.prov_magic = prov_magic
+    st.init_seed = init_seed
+    st.inited = true
+  end
+end
+
+@[nogc]
+def csp_get_slot(st: Ptr[CspState], h: Usize) -> Ptr[CspSlot]?
+  mask = 0xFFFF0000.to_usize
+  if (h & mask) != st.prov_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= csp_max_provs
+    return nil
+  end
+  if not st.slots[idx].active
+    return nil
+  end
+  &st.slots[idx]
+end
+
+@[nogc]
+def csp_acquire_context(
+  st: Ptr[CspState],
+  ph_prov: Ptr[Usize]?,
+  sz_container: Ptr[U8]?,
+  default_container: String,
+) -> I32
+  if ph_prov == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[Usize]](ph_prov)
+  i: Usize = 0
+  while i < csp_max_provs
+    if not st.slots[i].active
+      st.slots[i] = CspSlot {
+        active: true,
+        prng_state: st.init_seed ^ ((i + 1).to_u64 * 0x9E3779B97F4A7C15),
+      }
+      if sz_container != nil
+        n = fu.copy_cstr_z(bitcast[Ptr[U8]?](&st.slots[i].container[0]), 64, sz_container)
+        st.slots[i].container_len = n
+      else
+        n = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.slots[i].container[0]), 64, default_container)
+        st.slots[i].container_len = n
+      end
+      out.* = st.prov_magic | i
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def csp_release_context(st: Ptr[CspState], h_prov: Usize) -> I32
+  s_opt = csp_get_slot(st, h_prov)
+  if s_opt == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[CspSlot]](s_opt).active = false
+  abi.dll_true
+end
+
+@[nogc]
+def csp_gen_random(st: Ptr[CspState], h_prov: Usize, dw_len: U32, pb_buffer: Ptr[U8]?, fallback_seed: U64) -> I32
+  s_opt = csp_get_slot(st, h_prov)
+  if s_opt == nil
+    return abi.dll_false
+  end
+  if dw_len == 0
+    return abi.dll_true
+  end
+  if pb_buffer == nil
+    return abi.dll_false
+  end
+  slot = bitcast[Ptr[CspSlot]](s_opt)
+  dst = bitcast[Ptr[U8]](pb_buffer)
+  i: Usize = 0
+  n = dw_len.to_usize
+  while i < n
+    dst[i] = fu.xorshift64_next(&slot.prng_state, fallback_seed)
+    i += 1
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def csp_get_prov_param(
+  st: Ptr[CspState],
+  h_prov: Usize,
+  dw_param: U32,
+  pb_data: Ptr[U8]?,
+  pdw_data_len: Ptr[U32]?,
+  prov_name: String,
+) -> I32
+  s_opt = csp_get_slot(st, h_prov)
+  if s_opt == nil or pdw_data_len == nil
+    return abi.dll_false
+  end
+  slot = bitcast[Ptr[CspSlot]](s_opt)
+  len_ptr = bitcast[Ptr[U32]](pdw_data_len)
+
+  if dw_param == csp_pp_name
+    req = (prov_name.len + 1).to_u32
+    if pb_data == nil or len_ptr.* < req
+      len_ptr.* = req
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    _ = fu.copy_cstr_lit(pb_data, req.to_usize, prov_name)
+    len_ptr.* = req
+    return abi.dll_true
+  elsif dw_param == csp_pp_container
+    req = (slot.container_len + 1).to_u32
+    if pb_data == nil or len_ptr.* < req
+      len_ptr.* = req
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    _ = fu.copy_cstr_slice(pb_data, req.to_usize, bitcast[Ptr[U8]?](&slot.container[0]), slot.container_len)
+    len_ptr.* = req
+    return abi.dll_true
+  elsif dw_param == csp_pp_version
+    if pb_data == nil or len_ptr.* < 4
+      len_ptr.* = 4
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](pb_data), 0x00000100)
+    len_ptr.* = 4
+    return abi.dll_true
+  elsif dw_param == csp_pp_provtype
+    if pb_data == nil or len_ptr.* < 4
+      len_ptr.* = 4
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](pb_data), 1)
+    len_ptr.* = 4
+    return abi.dll_true
+  end
+  abi.dll_false
+end

@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Parallel task runner and SHA-256 stamp cache for Vodka's standalone H build driver.
+
+import "std/fs" as fs
+import "std/hash/sha256" as sha
+import "std/hex" as hex
+import "std/map" as map
+import "std/path" as path
+import "std/process" as proc
+import "std/str" as str
+import "std/sync" as sync
+import "std/thread" as th
+import "std/time" as time
+
+class CommandSpec
+  prog: String
+  args: Array[String]
+
+  def initialize(@prog: String, @args: Array[String])
+  end
+end
+
+class BuildTask
+  label: String
+  stamp_file: String
+  expected_stamp: String
+  outputs: Array[String]
+  dirs: Array[String]
+  cmds: Array[CommandSpec]
+  hash_inputs: Array[String]
+  copy_src: String
+  copy_dst: String
+  copy_mode: I32
+
+  def initialize(
+    @label: String,
+    @stamp_file: String,
+    @outputs: Array[String],
+    @dirs: Array[String],
+    @cmds: Array[CommandSpec],
+    @hash_inputs: Array[String]
+  )
+    @expected_stamp = ""
+    @copy_src = ""
+    @copy_dst = ""
+    @copy_mode = 420
+  end
+end
+
+class FileHashCache
+  entries: map.StrMap
+
+  def initialize()
+    @entries = map.StrMap.new()
+  end
+
+  def hash_file(p: String) -> String
+    cached = @entries.get(p)
+    if cached != nil
+      return cached
+    end
+    res = ""
+    match fs.read_bytes(p)
+    when .ok(bytes)
+      dig = sha.digest(bytes.as_slice)
+      res = "#{bytes.len}:#{hex.encode(dig.as_slice)}"
+    when .err(_)
+      res = "missing"
+    end
+    @entries.set(p, res)
+    res
+  end
+end
+
+def copy_file_with_mode(src: String, dst: String, mode: I32) -> Bool
+  parent = path.dirname(dst)
+  if parent.len > 0 and parent != "."
+    if !fs.mkdir_all(parent)
+      return false
+    end
+  end
+  match fs.read_bytes(src)
+  when .err(_)
+    return false
+  when .ok(data)
+    if !fs.write_bytes(dst, data.as_slice)
+      return false
+    end
+    if mode > 0
+      _ = fs.chmod(dst, mode)
+    end
+    return true
+  end
+  false
+end
+
+def hash_string_hex(s: String) -> String
+  dig = sha.digest(s.slice(0, s.len))
+  hex.encode(dig.as_slice)
+end
+
+def compute_task_stamps(tasks: Array[BuildTask], cache: FileHashCache, tool_salt: String) -> Void
+  i: Usize = 0
+  while i < tasks.len
+    t = tasks[i]
+    if t.stamp_file.len > 0
+      parts = Array[String].new()
+      parts.push(tool_salt)
+      ci: Usize = 0
+      while ci < t.cmds.len
+        c = t.cmds[ci]
+        parts.push(c.prog)
+        ai: Usize = 0
+        while ai < c.args.len
+          parts.push(c.args[ai])
+          ai += 1
+        end
+        ci += 1
+      end
+      if t.copy_dst.len > 0
+        parts.push("cp:#{t.copy_src}->#{t.copy_dst}:#{t.copy_mode}")
+      end
+      hi: Usize = 0
+      while hi < t.hash_inputs.len
+        inp = t.hash_inputs[hi]
+        parts.push("#{inp}=#{cache.hash_file(inp)}")
+        hi += 1
+      end
+      t.expected_stamp = hash_string_hex(str.join(parts, "\n"))
+    end
+    i += 1
+  end
+end
+
+def is_task_up_to_date(t: BuildTask) -> Bool
+  if t.stamp_file.len == 0 or t.outputs.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < t.outputs.len
+    if !fs.exists(t.outputs[i])
+      return false
+    end
+    i += 1
+  end
+  saved = fs.read_file(t.stamp_file)
+  if saved == nil
+    return false
+  end
+  str.trim(saved) == t.expected_stamp
+end
+
+class PoolState
+  next_idx: sync.AtomicI32
+  mtx: th.Mutex
+  passed: I32
+  failed: I32
+  fail_msgs: Array[String]
+  aborted: Bool
+
+  def initialize()
+    @next_idx = sync.AtomicI32 { val: 0 }
+    @mtx = th.Mutex.new()
+    @passed = 0
+    @failed = 0
+    @fail_msgs = Array[String].new()
+    @aborted = false
+  end
+
+  def claim_index() -> I32
+    (&self.next_idx).fetch_add(1)
+  end
+
+  def is_aborted() -> Bool
+    @mtx.lock()
+    res = @aborted
+    @mtx.unlock()
+    res
+  end
+
+  def record_ok() -> Void
+    @mtx.lock()
+    @passed += 1
+    @mtx.unlock()
+  end
+
+  def record_fail(msg: String, abort_on_err: Bool) -> Void
+    @mtx.lock()
+    @failed += 1
+    @fail_msgs.push(msg)
+    if abort_on_err
+      @aborted = true
+    end
+    @mtx.unlock()
+  end
+end
+
+def run_single_task(t: BuildTask, is_test: Bool) -> String?
+  ci: Usize = 0
+  while ci < t.cmds.len
+    c = t.cmds[ci]
+    match proc.capture(c.prog, c.args)
+    when .err(e)
+      return "FAIL #{t.label}: spawn #{c.prog} failed: #{e}"
+    when .ok(res)
+      if res.status != 0
+        out_trim = str.trim(res.stdout)
+        err_trim = str.trim(res.stderr)
+        msg = "FAIL #{t.label} (exit #{res.status}): #{c.prog} #{str.join(c.args, " ")}"
+        if out_trim.len > 0
+          msg = "#{msg}\n#{out_trim}"
+        end
+        if err_trim.len > 0
+          msg = "#{msg}\n#{err_trim}"
+        end
+        return msg
+      end
+      if is_test and ci + 1 == t.cmds.len
+        out_trim = str.trim(res.stdout)
+        if out_trim.len > 0
+          last_line = out_trim
+          lines = str.split(out_trim, '\n')
+          li = lines.len
+          while li > 0
+            li -= 1
+            cand = str.trim(lines[li])
+            if cand.len > 0 and !str.starts_with(cand, "test summary:")
+              last_line = cand
+              break
+            end
+          end
+          _ = last_line
+        end
+      end
+    end
+    ci += 1
+  end
+
+  if t.copy_dst.len > 0
+    if !copy_file_with_mode(t.copy_src, t.copy_dst, t.copy_mode)
+      return "FAIL #{t.label}: copy #{t.copy_src} -> #{t.copy_dst} failed"
+    end
+  end
+
+  if t.stamp_file.len > 0
+    sp = path.dirname(t.stamp_file)
+    if sp.len > 0 and sp != "."
+      _ = fs.mkdir_all(sp)
+    end
+    _ = fs.write_file(t.stamp_file, t.expected_stamp)
+  end
+  nil
+end
+
+def run_tasks_parallel(tasks: Array[BuildTask], workers: I32, force: Bool, phase_name: String, is_test: Bool) -> Bool
+  pending = Array[BuildTask].new()
+  skipped: Usize = 0
+  i: Usize = 0
+  while i < tasks.len
+    t = tasks[i]
+    if !force and !is_test and is_task_up_to_date(t)
+      skipped += 1
+    else
+      pending.push(t)
+    end
+    i += 1
+  end
+
+  if pending.len == 0
+    puts("[vodka-build] #{phase_name}: all #{tasks.len} target(s) up-to-date")
+    return true
+  end
+
+  # Create all output and cache directories up front on the main thread
+  di: Usize = 0
+  while di < pending.len
+    t = pending[di]
+    dj: Usize = 0
+    while dj < t.dirs.len
+      if t.dirs[dj].len > 0
+        _ = fs.mkdir_all(t.dirs[dj])
+      end
+      dj += 1
+    end
+    if t.stamp_file.len > 0
+      sp = path.dirname(t.stamp_file)
+      if sp.len > 0 and sp != "."
+        _ = fs.mkdir_all(sp)
+      end
+    end
+    di += 1
+  end
+
+  n_workers = workers
+  if n_workers < 1
+    n_workers = 1
+  end
+  if pending.len < n_workers.to_usize
+    n_workers = pending.len.to_i32
+  end
+
+  puts("[vodka-build] #{phase_name}: #{pending.len} running (#{skipped} cached) with #{n_workers} worker(s)")
+  sw = time.Stopwatch.new()
+  st = PoolState.new()
+  total = pending.len.to_i32
+  abort_on_err = !is_test
+
+  threads = Array[th.Thread].new()
+  wi: I32 = 0
+  while wi < n_workers
+    thr = th.spawn(fn() -> Void do
+      while true
+        if abort_on_err and st.is_aborted()
+          break
+        end
+        idx = st.claim_index()
+        if idx >= total
+          break
+        end
+        task = pending[idx.to_usize]
+        err_opt = run_single_task(task, is_test)
+        if err_opt != nil
+          err_s = err_opt
+          st.record_fail(err_s, abort_on_err)
+        else
+          st.record_ok()
+        end
+      end
+    end)
+    threads.push(thr)
+    wi += 1
+  end
+
+  for thr in threads
+    _ = thr.join()
+  end
+
+  elapsed = sw.elapsed_ms()
+  if st.failed > 0
+    fi: Usize = 0
+    while fi < st.fail_msgs.len
+      proc.eputs(st.fail_msgs[fi])
+      fi += 1
+    end
+    proc.eputs("[vodka-build] #{phase_name}: #{st.passed} passed, #{st.failed} failed (#{elapsed} ms)")
+    return false
+  end
+
+  puts("[vodka-build] #{phase_name}: #{st.passed} passed (#{elapsed} ms)")
+  true
+end

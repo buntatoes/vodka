@@ -1,0 +1,1323 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch ODBC 3.8 Driver Manager & Installer and OLEDB/ADO COM Servers.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "enterprise/ent_types" as et
+
+# ============================================================================
+# 1. ODBC 3.8 Driver Manager & Installer
+# ============================================================================
+
+const odbc_max_handles: Usize = 64
+const odbc_handle_base: Usize = 0x0DBC0001
+const odbc_max_dsns: Usize = 16
+
+struct OdbcHandle
+  in_use: U32
+  handle_type: I16
+  parent_idx: I16
+  odbc_version: U32
+  conn_pooling: U32
+  cp_match: U32
+  output_nts: U32
+  autocommit: U32
+  login_timeout: U32
+  access_mode: U32
+  txn_isolation: U32
+  connected: U32
+  cursor_open: U32
+  row_index: U32
+  row_count: I32
+  num_cols: I16
+  enum_dsn_idx: Usize
+  enum_drv_idx: Usize
+  dsn: StaticArray[U8, 64]
+  conn_str: StaticArray[U8, 256]
+  last_sql: StaticArray[U8, 256]
+  cursor_name: StaticArray[U8, 64]
+  has_diag: U32
+  sqlstate: StaticArray[U8, 6]
+  native_err: I32
+  diag_msg: StaticArray[U8, 128]
+end
+
+struct OdbcDsnEntry
+  in_use: U32
+  is_system: U32
+  name: StaticArray[U8, 64]
+  driver: StaticArray[U8, 64]
+end
+
+g_odbc_lock: U32 = 0
+g_odbc_handles: StaticArray[OdbcHandle, 64] = StaticArray[OdbcHandle, 64].zero()
+g_odbc_dsns: StaticArray[OdbcDsnEntry, 16] = StaticArray[OdbcDsnEntry, 16].zero()
+g_odbc_dsns_inited: U32 = 0
+g_odbc_config_mode: U16 = 0
+g_odbc_inst_err_code: U32 = 0
+g_odbc_inst_err_msg: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+
+@[nogc]
+def ensure_default_dsns_locked() -> Void
+  if g_odbc_dsns_inited == 0
+    g_odbc_dsns[0].in_use = 1
+    g_odbc_dsns[0].is_system = 1
+    _ = et.copy_cstr_lit(&g_odbc_dsns[0].name[0], 64, "VodkaDefault")
+    _ = et.copy_cstr_lit(&g_odbc_dsns[0].driver[0], 64, "Vodka ODBC Driver")
+    g_odbc_dsns_inited = 1
+  end
+end
+
+@[nogc]
+def builtin_driver_count() -> Usize
+  3
+end
+
+@[nogc]
+def builtin_driver_name(idx: Usize) -> String
+  if idx == 0
+    return "Vodka ODBC Driver"
+  elsif idx == 1
+    return "SQL Server"
+  end
+  "SQLite3 ODBC Driver"
+end
+
+@[nogc]
+def builtin_driver_attrs(idx: Usize) -> String
+  if idx == 0
+    return "Description=Vodka From-Scratch ODBC 3.8 Driver"
+  elsif idx == 1
+    return "Description=Vodka SQL Server Wire Driver"
+  end
+  "Description=Vodka SQLite3 Driver"
+end
+
+@[nogc]
+def odbc_idx_from_handle(handle: Usize) -> Usize
+  if handle < odbc_handle_base
+    return odbc_max_handles
+  end
+  idx = handle - odbc_handle_base
+  if idx >= odbc_max_handles or g_odbc_handles[idx].in_use == 0
+    return odbc_max_handles
+  end
+  idx
+end
+
+@[nogc]
+def odbc_clear_diag_locked(idx: Usize) -> Void
+  h = &g_odbc_handles[idx]
+  h.has_diag = 0
+  h.native_err = 0
+  i: Usize = 0
+  while i < 5
+    h.sqlstate[i] = 48 # '0'
+    i += 1
+  end
+  h.sqlstate[5] = 0
+  h.diag_msg[0] = 0
+end
+
+@[nogc]
+def odbc_set_diag_locked(idx: Usize, state: String, native_err: I32, msg: String) -> Void
+  h = &g_odbc_handles[idx]
+  h.has_diag = 1
+  sn = et.min_usize(state.len, 5)
+  i: Usize = 0
+  while i < 6
+    h.sqlstate[i] = 0
+    i += 1
+  end
+  if sn > 0
+    et.copy_u8s(&h.sqlstate[0], state.cstr, sn)
+  end
+  h.native_err = native_err
+  _ = et.copy_cstr_lit(&h.diag_msg[0], 128, msg)
+end
+
+@[nogc]
+def odbc_alloc_handle(handle_type: I16, input_handle: Usize, output_ptr: Ptr[Usize]?) -> I16
+  if output_ptr == nil
+    return et.sql_error
+  end
+  out = bitcast[Ptr[Usize]](output_ptr)
+  out.* = 0
+
+  abi.spin_lock(&g_odbc_lock)
+  parent_idx: I16 = -1
+  if handle_type == et.sql_handle_env
+    if input_handle != 0
+      abi.spin_unlock(&g_odbc_lock)
+      return et.sql_invalid_handle
+    end
+  elsif handle_type == et.sql_handle_dbc
+    pidx = odbc_idx_from_handle(input_handle)
+    if pidx >= odbc_max_handles or g_odbc_handles[pidx].handle_type != et.sql_handle_env
+      abi.spin_unlock(&g_odbc_lock)
+      return et.sql_invalid_handle
+    end
+    parent_idx = pidx.to_i16
+  elsif handle_type == et.sql_handle_stmt or handle_type == et.sql_handle_desc
+    pidx = odbc_idx_from_handle(input_handle)
+    if pidx >= odbc_max_handles or g_odbc_handles[pidx].handle_type != et.sql_handle_dbc
+      abi.spin_unlock(&g_odbc_lock)
+      return et.sql_invalid_handle
+    end
+    parent_idx = pidx.to_i16
+  else
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_error
+  end
+
+  i: Usize = 0
+  while i < odbc_max_handles
+    if g_odbc_handles[i].in_use == 0
+      h = &g_odbc_handles[i]
+      h.* = OdbcHandle.zero()
+      h.in_use = 1
+      h.handle_type = handle_type
+      h.parent_idx = parent_idx
+      h.odbc_version = 3
+      h.output_nts = 1
+      h.autocommit = 1
+      h.login_timeout = 15
+      h.txn_isolation = 2
+      odbc_clear_diag_locked(i)
+      out.* = odbc_handle_base + i
+      abi.spin_unlock(&g_odbc_lock)
+      return et.sql_success
+    end
+    i += 1
+  end
+
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_error
+end
+
+@[nogc]
+def odbc_free_handle(handle_type: I16, handle: Usize) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != handle_type
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+
+  i: Usize = 0
+  while i < odbc_max_handles
+    if g_odbc_handles[i].in_use != 0 and g_odbc_handles[i].parent_idx == idx.to_i16
+      odbc_set_diag_locked(idx, "HY010", 0, "Function sequence error: child handles still allocated")
+      abi.spin_unlock(&g_odbc_lock)
+      return et.sql_error
+    end
+    i += 1
+  end
+
+  g_odbc_handles[idx] = OdbcHandle.zero()
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_set_env_attr(env_handle: Usize, attr: I32, value: Ptr[Void]?, _str_len: I32) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(env_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_env
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+
+  val_int = bitcast[Usize](value).to_u32
+  if attr == et.sql_attr_odbc_version
+    vu = val_int.to_usize
+    if vu != et.sql_ov_odbc2 and vu != et.sql_ov_odbc3 and vu != et.sql_ov_odbc3_80
+      odbc_set_diag_locked(idx, "HY024", 0, "Invalid ODBC version attribute value")
+      abi.spin_unlock(&g_odbc_lock)
+      return et.sql_error
+    end
+    g_odbc_handles[idx].odbc_version = val_int
+  elsif attr == et.sql_attr_connection_pooling
+    g_odbc_handles[idx].conn_pooling = val_int
+  elsif attr == et.sql_attr_cp_match
+    g_odbc_handles[idx].cp_match = val_int
+  elsif attr == et.sql_attr_output_nts
+    g_odbc_handles[idx].output_nts = val_int
+  else
+    odbc_set_diag_locked(idx, "HY092", 0, "Invalid environment attribute identifier")
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_error
+  end
+
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_get_env_attr(env_handle: Usize, attr: I32, value_ptr: Ptr[Void]?, _buf_len: I32, str_len_ptr: Ptr[I32]?) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(env_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_env
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+
+  val: U32 = 0
+  if attr == et.sql_attr_odbc_version
+    val = g_odbc_handles[idx].odbc_version
+  elsif attr == et.sql_attr_connection_pooling
+    val = g_odbc_handles[idx].conn_pooling
+  elsif attr == et.sql_attr_cp_match
+    val = g_odbc_handles[idx].cp_match
+  elsif attr == et.sql_attr_output_nts
+    val = g_odbc_handles[idx].output_nts
+  else
+    odbc_set_diag_locked(idx, "HY092", 0, "Invalid environment attribute identifier")
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_error
+  end
+
+  if value_ptr != nil
+    bitcast[Ptr[U32]](value_ptr).* = val
+  end
+  if str_len_ptr != nil
+    bitcast[Ptr[I32]](str_len_ptr).* = 4
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_set_connect_attr(dbc_handle: Usize, attr: I32, value: Ptr[Void]?, _str_len: I32) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(dbc_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_dbc
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+  v = bitcast[Usize](value).to_u32
+  if attr == et.sql_attr_autocommit
+    g_odbc_handles[idx].autocommit = v
+  elsif attr == et.sql_attr_login_timeout
+    g_odbc_handles[idx].login_timeout = v
+  elsif attr == et.sql_attr_access_mode
+    g_odbc_handles[idx].access_mode = v
+  elsif attr == et.sql_attr_txn_isolation
+    g_odbc_handles[idx].txn_isolation = v
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_get_connect_attr(dbc_handle: Usize, attr: I32, value_ptr: Ptr[Void]?, _buf_len: I32, str_len_ptr: Ptr[I32]?) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(dbc_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_dbc
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+  v: U32 = 0
+  if attr == et.sql_attr_autocommit
+    v = g_odbc_handles[idx].autocommit
+  elsif attr == et.sql_attr_login_timeout
+    v = g_odbc_handles[idx].login_timeout
+  elsif attr == et.sql_attr_access_mode
+    v = g_odbc_handles[idx].access_mode
+  elsif attr == et.sql_attr_txn_isolation
+    v = g_odbc_handles[idx].txn_isolation
+  end
+  if value_ptr != nil
+    bitcast[Ptr[U32]](value_ptr).* = v
+  end
+  if str_len_ptr != nil
+    bitcast[Ptr[I32]](str_len_ptr).* = 4
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_connect_a(dbc_handle: Usize, dsn: Ptr[U8]?, dsn_len: I16) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(dbc_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_dbc
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+
+  if dsn != nil
+    dp = bitcast[Ptr[U8]](dsn)
+    len: Usize = 0
+    if dsn_len.to_i32 == et.sql_nts or dsn_len < 0
+      len = utf16.len_a(dsn)
+    else
+      len = dsn_len.to_usize
+    end
+    _ = et.copy_cstr(&g_odbc_handles[idx].dsn[0], 64, dp, len)
+    _ = et.copy_cstr(&g_odbc_handles[idx].conn_str[0], 256, dp, len)
+  else
+    _ = et.copy_cstr_lit(&g_odbc_handles[idx].dsn[0], 64, "VodkaDefault")
+  end
+  g_odbc_handles[idx].connected = 1
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_connect_w(dbc_handle: Usize, dsn: Ptr[U16]?, dsn_len: I16) -> I16
+  if dsn == nil
+    return odbc_connect_a(dbc_handle, nil, 0)
+  end
+  ascii_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  len: Usize = 0
+  if dsn_len.to_i32 == et.sql_nts or dsn_len < 0
+    len = utf16.len_w(dsn)
+  else
+    len = dsn_len.to_usize
+  end
+  n = et.utf16_to_ascii_buf(dsn, len, &ascii_buf[0], 64)
+  odbc_connect_a(dbc_handle, &ascii_buf[0], n.to_i16)
+end
+
+@[nogc]
+def odbc_driver_connect_a(
+  dbc_handle: Usize,
+  in_conn_str: Ptr[U8]?,
+  in_len: I16,
+  out_conn_str: Ptr[U8]?,
+  out_buf_len: I16,
+  out_len_ptr: Ptr[I16]?
+) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(dbc_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_dbc
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+
+  src_ptr: Ptr[U8] = "DRIVER={Vodka ODBC Driver};DSN=VodkaDefault;".cstr
+  src_len: Usize = 44
+  if in_conn_str != nil
+    src_ptr = bitcast[Ptr[U8]](in_conn_str)
+    if in_len.to_i32 == et.sql_nts or in_len < 0
+      src_len = utf16.len_a(in_conn_str)
+    else
+      src_len = in_len.to_usize
+    end
+  end
+
+  if src_len == 0
+    odbc_set_diag_locked(idx, "IM002", 0, "Data source name not found and no default driver specified")
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_error
+  end
+
+  stored = et.copy_cstr(&g_odbc_handles[idx].conn_str[0], 256, src_ptr, src_len)
+  _ = et.copy_cstr_lit(&g_odbc_handles[idx].dsn[0], 64, "VodkaDefault")
+  g_odbc_handles[idx].connected = 1
+
+  if out_len_ptr != nil
+    bitcast[Ptr[I16]](out_len_ptr).* = stored.to_i16
+  end
+  if out_conn_str != nil and out_buf_len > 0
+    _ = et.copy_cstr(bitcast[Ptr[U8]](out_conn_str), out_buf_len.to_usize, &g_odbc_handles[idx].conn_str[0], stored)
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_driver_connect_w(
+  dbc_handle: Usize,
+  in_conn_str: Ptr[U16]?,
+  in_len: I16,
+  out_conn_str: Ptr[U16]?,
+  out_buf_len: I16,
+  out_len_ptr: Ptr[I16]?
+) -> I16
+  in_ascii: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  in_n: Usize = 0
+  if in_conn_str != nil
+    len: Usize = 0
+    if in_len.to_i32 == et.sql_nts or in_len < 0
+      len = utf16.len_w(in_conn_str)
+    else
+      len = in_len.to_usize
+    end
+    in_n = et.utf16_to_ascii_buf(in_conn_str, len, &in_ascii[0], 256)
+  end
+  out_ascii: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  out_len_a: I16 = 0
+  in_p: Ptr[U8]? = nil
+  if in_conn_str != nil
+    in_p = &in_ascii[0]
+  end
+  rc = odbc_driver_connect_a(dbc_handle, in_p, in_n.to_i16, &out_ascii[0], 256, &out_len_a)
+  if rc != et.sql_success and rc != et.sql_success_with_info
+    return rc
+  end
+  n: Usize = 0
+  if out_len_a > 0
+    n = out_len_a.to_usize
+  end
+  if out_len_ptr != nil
+    bitcast[Ptr[I16]](out_len_ptr).* = n.to_i16
+  end
+  if out_conn_str != nil and out_buf_len > 0
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](out_conn_str), out_buf_len.to_usize, &out_ascii[0], n)
+  end
+  rc
+end
+
+@[nogc]
+def odbc_disconnect(dbc_handle: Usize) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(dbc_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_dbc
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+  if g_odbc_handles[idx].connected == 0
+    odbc_set_diag_locked(idx, "08003", 0, "Connection not open")
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_error
+  end
+  g_odbc_handles[idx].connected = 0
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_get_diag_rec_a(
+  handle_type: I16,
+  handle: Usize,
+  rec_number: I16,
+  sqlstate_out: Ptr[U8]?,
+  native_err_ptr: Ptr[I32]?,
+  msg_buf: Ptr[U8]?,
+  buf_len: I16,
+  text_len_ptr: Ptr[I16]?
+) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != handle_type
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  if rec_number < 1
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_error
+  end
+  if rec_number > 1 or g_odbc_handles[idx].has_diag == 0
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_no_data
+  end
+
+  if sqlstate_out != nil
+    et.copy_u8s(bitcast[Ptr[U8]](sqlstate_out), &g_odbc_handles[idx].sqlstate[0], 6)
+  end
+  if native_err_ptr != nil
+    bitcast[Ptr[I32]](native_err_ptr).* = g_odbc_handles[idx].native_err
+  end
+  msg_len = utf16.len_a(&g_odbc_handles[idx].diag_msg[0])
+  if text_len_ptr != nil
+    bitcast[Ptr[I16]](text_len_ptr).* = msg_len.to_i16
+  end
+  if msg_buf != nil and buf_len > 0
+    _ = et.copy_cstr(bitcast[Ptr[U8]](msg_buf), buf_len.to_usize, &g_odbc_handles[idx].diag_msg[0], msg_len)
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_get_diag_rec_w(
+  handle_type: I16,
+  handle: Usize,
+  rec_number: I16,
+  sqlstate_out: Ptr[U16]?,
+  native_err_ptr: Ptr[I32]?,
+  msg_buf: Ptr[U16]?,
+  buf_len: I16,
+  text_len_ptr: Ptr[I16]?
+) -> I16
+  state_a: StaticArray[U8, 6] = StaticArray[U8, 6].zero()
+  msg_a: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  len_a: I16 = 0
+  rc = odbc_get_diag_rec_a(handle_type, handle, rec_number, &state_a[0], native_err_ptr, &msg_a[0], 128, &len_a)
+  if rc != et.sql_success
+    return rc
+  end
+  if sqlstate_out != nil
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](sqlstate_out), 6, &state_a[0], 5)
+  end
+  n: Usize = 0
+  if len_a > 0
+    n = len_a.to_usize
+  end
+  if text_len_ptr != nil
+    bitcast[Ptr[I16]](text_len_ptr).* = n.to_i16
+  end
+  if msg_buf != nil and buf_len > 0
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](msg_buf), buf_len.to_usize, &msg_a[0], n)
+  end
+  et.sql_success
+end
+
+@[nogc]
+def odbc_data_sources_a(
+  env_handle: Usize,
+  direction: U16,
+  server_name: Ptr[U8]?,
+  buf_len1: I16,
+  name_len1: Ptr[I16]?,
+  description: Ptr[U8]?,
+  buf_len2: I16,
+  name_len2: Ptr[I16]?
+) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  ensure_default_dsns_locked()
+  idx = odbc_idx_from_handle(env_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_env
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+
+  if direction == et.sql_fetch_first or direction == et.sql_fetch_first_user or direction == et.sql_fetch_first_system
+    g_odbc_handles[idx].enum_dsn_idx = 0
+  end
+
+  while g_odbc_handles[idx].enum_dsn_idx < odbc_max_dsns
+    di = g_odbc_handles[idx].enum_dsn_idx
+    g_odbc_handles[idx].enum_dsn_idx = di + 1
+    entry = &g_odbc_dsns[di]
+    if entry.in_use == 0
+      next
+    end
+    if direction == et.sql_fetch_first_user and entry.is_system != 0
+      next
+    end
+    if direction == et.sql_fetch_first_system and entry.is_system == 0
+      next
+    end
+    nlen = utf16.len_a(&entry.name[0])
+    dlen = utf16.len_a(&entry.driver[0])
+    if name_len1 != nil
+      bitcast[Ptr[I16]](name_len1).* = nlen.to_i16
+    end
+    if name_len2 != nil
+      bitcast[Ptr[I16]](name_len2).* = dlen.to_i16
+    end
+    if server_name != nil and buf_len1 > 0
+      _ = et.copy_cstr(bitcast[Ptr[U8]](server_name), buf_len1.to_usize, &entry.name[0], nlen)
+    end
+    if description != nil and buf_len2 > 0
+      _ = et.copy_cstr(bitcast[Ptr[U8]](description), buf_len2.to_usize, &entry.driver[0], dlen)
+    end
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_success
+  end
+
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_no_data
+end
+
+@[nogc]
+def odbc_data_sources_w(
+  env_handle: Usize,
+  direction: U16,
+  server_name: Ptr[U16]?,
+  buf_len1: I16,
+  name_len1: Ptr[I16]?,
+  description: Ptr[U16]?,
+  buf_len2: I16,
+  name_len2: Ptr[I16]?
+) -> I16
+  s_a: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  d_a: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  l1: I16 = 0
+  l2: I16 = 0
+  rc = odbc_data_sources_a(env_handle, direction, &s_a[0], 64, &l1, &d_a[0], 64, &l2)
+  if rc != et.sql_success
+    return rc
+  end
+  n1: Usize = 0
+  if l1 > 0
+    n1 = l1.to_usize
+  end
+  n2: Usize = 0
+  if l2 > 0
+    n2 = l2.to_usize
+  end
+  if name_len1 != nil
+    bitcast[Ptr[I16]](name_len1).* = n1.to_i16
+  end
+  if name_len2 != nil
+    bitcast[Ptr[I16]](name_len2).* = n2.to_i16
+  end
+  if server_name != nil and buf_len1 > 0
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](server_name), buf_len1.to_usize, &s_a[0], n1)
+  end
+  if description != nil and buf_len2 > 0
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](description), buf_len2.to_usize, &d_a[0], n2)
+  end
+  et.sql_success
+end
+
+@[nogc]
+def odbc_drivers_a(
+  env_handle: Usize,
+  direction: U16,
+  driver_desc: Ptr[U8]?,
+  desc_max: I16,
+  desc_len: Ptr[I16]?,
+  driver_attrs: Ptr[U8]?,
+  attr_max: I16,
+  attr_len: Ptr[I16]?
+) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(env_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_env
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  if direction == et.sql_fetch_first
+    g_odbc_handles[idx].enum_drv_idx = 0
+  end
+  di = g_odbc_handles[idx].enum_drv_idx
+  if di >= builtin_driver_count()
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_no_data
+  end
+  g_odbc_handles[idx].enum_drv_idx = di + 1
+  dname = builtin_driver_name(di)
+  dattrs = builtin_driver_attrs(di)
+  abi.spin_unlock(&g_odbc_lock)
+
+  if desc_len != nil
+    bitcast[Ptr[I16]](desc_len).* = dname.len.to_i16
+  end
+  if attr_len != nil
+    bitcast[Ptr[I16]](attr_len).* = dattrs.len.to_i16
+  end
+  if driver_desc != nil and desc_max > 0
+    _ = et.copy_cstr_lit(bitcast[Ptr[U8]](driver_desc), desc_max.to_usize, dname)
+  end
+  if driver_attrs != nil and attr_max > 0
+    _ = et.copy_cstr_lit(bitcast[Ptr[U8]](driver_attrs), attr_max.to_usize, dattrs)
+  end
+  et.sql_success
+end
+
+@[nogc]
+def odbc_drivers_w(
+  env_handle: Usize,
+  direction: U16,
+  driver_desc: Ptr[U16]?,
+  desc_max: I16,
+  desc_len: Ptr[I16]?,
+  driver_attrs: Ptr[U16]?,
+  attr_max: I16,
+  attr_len: Ptr[I16]?
+) -> I16
+  d_a: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  a_a: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  l1: I16 = 0
+  l2: I16 = 0
+  rc = odbc_drivers_a(env_handle, direction, &d_a[0], 64, &l1, &a_a[0], 128, &l2)
+  if rc != et.sql_success
+    return rc
+  end
+  n1: Usize = 0
+  if l1 > 0
+    n1 = l1.to_usize
+  end
+  n2: Usize = 0
+  if l2 > 0
+    n2 = l2.to_usize
+  end
+  if desc_len != nil
+    bitcast[Ptr[I16]](desc_len).* = n1.to_i16
+  end
+  if attr_len != nil
+    bitcast[Ptr[I16]](attr_len).* = n2.to_i16
+  end
+  if driver_desc != nil and desc_max > 0
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](driver_desc), desc_max.to_usize, &d_a[0], n1)
+  end
+  if driver_attrs != nil and attr_max > 0
+    _ = et.copy_wstr_from_ascii(bitcast[Ptr[U16]](driver_attrs), attr_max.to_usize, &a_a[0], n2)
+  end
+  et.sql_success
+end
+
+@[nogc]
+def odbc_exec_direct_a(stmt_handle: Usize, sql: Ptr[U8]?, sql_len: I32) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(stmt_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_stmt
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+  odbc_clear_diag_locked(idx)
+  if sql != nil
+    sp = bitcast[Ptr[U8]](sql)
+    len: Usize = 0
+    if sql_len == et.sql_nts or sql_len < 0
+      len = utf16.len_a(sql)
+    else
+      len = sql_len.to_usize
+    end
+    _ = et.copy_cstr(&g_odbc_handles[idx].last_sql[0], 256, sp, len)
+  end
+  g_odbc_handles[idx].cursor_open = 1
+  g_odbc_handles[idx].row_index = 0
+  g_odbc_handles[idx].row_count = 0
+  g_odbc_handles[idx].num_cols = 0
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_get_info_a(dbc_handle: Usize, info_type: U16, info_ptr: Ptr[Void]?, buf_len: I16, str_len_ptr: Ptr[I16]?) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  idx = odbc_idx_from_handle(dbc_handle)
+  if idx >= odbc_max_handles or g_odbc_handles[idx].handle_type != et.sql_handle_dbc
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_invalid_handle
+  end
+
+  if info_type == et.sql_data_source_name
+    dlen = utf16.len_a(&g_odbc_handles[idx].dsn[0])
+    if str_len_ptr != nil
+      bitcast[Ptr[I16]](str_len_ptr).* = dlen.to_i16
+    end
+    if info_ptr != nil and buf_len > 0
+      _ = et.copy_cstr(bitcast[Ptr[U8]](info_ptr), buf_len.to_usize, &g_odbc_handles[idx].dsn[0], dlen)
+    end
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_success
+  end
+  abi.spin_unlock(&g_odbc_lock)
+
+  text = ""
+  if info_type == et.sql_driver_name
+    text = "odbc32.dll"
+  elsif info_type == et.sql_driver_ver or info_type == et.sql_dbms_ver or info_type == et.sql_odbc_ver
+    text = "03.80.0000"
+  elsif info_type == et.sql_dbms_name
+    text = "VodkaSQL"
+  end
+
+  if str_len_ptr != nil
+    bitcast[Ptr[I16]](str_len_ptr).* = text.len.to_i16
+  end
+  if info_ptr != nil and buf_len > 0
+    _ = et.copy_cstr_lit(bitcast[Ptr[U8]](info_ptr), buf_len.to_usize, text)
+  end
+  et.sql_success
+end
+
+@[nogc]
+def odbc_get_installed_drivers_a(buf: Ptr[U8]?, buf_max: U16, buf_out: Ptr[U16]?) -> I32
+  pos: Usize = 0
+  cap = buf_max.to_usize
+  cnt = builtin_driver_count()
+  di: Usize = 0
+  while di < cnt
+    name = builtin_driver_name(di)
+    if buf != nil and pos + name.len + 2 <= cap
+      bp = bitcast[Ptr[U8]](buf)
+      et.copy_u8s(&bp[pos], name.cstr, name.len)
+      bp[pos + name.len] = 0
+    end
+    pos += name.len + 1
+    di += 1
+  end
+  if buf != nil
+    bp = bitcast[Ptr[U8]](buf)
+    if pos < cap
+      bp[pos] = 0
+    elsif cap > 0
+      bp[cap - 1] = 0
+    end
+  end
+  if buf_out != nil
+    bitcast[Ptr[U16]](buf_out).* = et.min_usize(pos + 1, cap).to_u16
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def odbc_get_installed_drivers_w(buf: Ptr[U16]?, buf_max: U16, buf_out: Ptr[U16]?) -> I32
+  pos: Usize = 0
+  cap = buf_max.to_usize
+  cnt = builtin_driver_count()
+  di: Usize = 0
+  while di < cnt
+    name = builtin_driver_name(di)
+    if buf != nil and pos + name.len + 2 <= cap
+      bp = bitcast[Ptr[U16]](buf)
+      j: Usize = 0
+      while j < name.len
+        bp[pos + j] = name.cstr[j].to_u16
+        j += 1
+      end
+      bp[pos + name.len] = 0
+    end
+    pos += name.len + 1
+    di += 1
+  end
+  if buf != nil
+    bp = bitcast[Ptr[U16]](buf)
+    if pos < cap
+      bp[pos] = 0
+    elsif cap > 0
+      bp[cap - 1] = 0
+    end
+  end
+  if buf_out != nil
+    bitcast[Ptr[U16]](buf_out).* = et.min_usize(pos + 1, cap).to_u16
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def odbc_config_data_source_a(request: U16, driver: Ptr[U8]?, attrs: Ptr[U8]?) -> I32
+  drv_len = et.cstr_len(driver)
+  attr_len = et.cstr_len(attrs)
+
+  dsn_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  dsn_len = et.copy_cstr_lit(&dsn_buf[0], 64, "VodkaUserDSN")
+  if attrs != nil
+    ap = bitcast[Ptr[U8]](attrs)
+    pos = et.index_of_substr(ap, attr_len, "DSN=")
+    if pos < attr_len
+      rest_s = pos + 4
+      end_i = rest_s
+      while end_i < attr_len and ap[end_i] != 59 and ap[end_i] != 0
+        end_i += 1
+      end
+      if end_i > rest_s
+        dsn_len = et.copy_cstr(&dsn_buf[0], 64, &ap[rest_s], end_i - rest_s)
+      end
+    end
+  end
+
+  abi.spin_lock(&g_odbc_lock)
+  ensure_default_dsns_locked()
+
+  if request == et.odbc_remove_dsn or request == et.odbc_remove_sys_dsn
+    i: Usize = 0
+    while i < odbc_max_dsns
+      if g_odbc_dsns[i].in_use != 0
+        n = utf16.len_a(&g_odbc_dsns[i].name[0])
+        if utf16.eql_ascii_ignore_case(&g_odbc_dsns[i].name[0], n, &dsn_buf[0], dsn_len)
+          g_odbc_dsns[i] = OdbcDsnEntry.zero()
+          abi.spin_unlock(&g_odbc_lock)
+          return abi.dll_true
+        end
+      end
+      i += 1
+    end
+    abi.spin_unlock(&g_odbc_lock)
+    return abi.dll_true
+  end
+
+  i: Usize = 0
+  while i < odbc_max_dsns
+    if g_odbc_dsns[i].in_use != 0
+      n = utf16.len_a(&g_odbc_dsns[i].name[0])
+      if utf16.eql_ascii_ignore_case(&g_odbc_dsns[i].name[0], n, &dsn_buf[0], dsn_len)
+        if drv_len > 0 and driver != nil
+          _ = et.copy_cstr(&g_odbc_dsns[i].driver[0], 64, bitcast[Ptr[U8]](driver), drv_len)
+        else
+          _ = et.copy_cstr_lit(&g_odbc_dsns[i].driver[0], 64, "Vodka ODBC Driver")
+        end
+        abi.spin_unlock(&g_odbc_lock)
+        return abi.dll_true
+      end
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < odbc_max_dsns
+    if g_odbc_dsns[i].in_use == 0
+      g_odbc_dsns[i].in_use = 1
+      is_sys: U32 = 0
+      if request == et.odbc_add_sys_dsn or request == et.odbc_config_sys_dsn
+        is_sys = 1
+      end
+      g_odbc_dsns[i].is_system = is_sys
+      _ = et.copy_cstr(&g_odbc_dsns[i].name[0], 64, &dsn_buf[0], dsn_len)
+      if drv_len > 0 and driver != nil
+        _ = et.copy_cstr(&g_odbc_dsns[i].driver[0], 64, bitcast[Ptr[U8]](driver), drv_len)
+      else
+        _ = et.copy_cstr_lit(&g_odbc_dsns[i].driver[0], 64, "Vodka ODBC Driver")
+      end
+      abi.spin_unlock(&g_odbc_lock)
+      return abi.dll_true
+    end
+    i += 1
+  end
+
+  abi.spin_unlock(&g_odbc_lock)
+  abi.dll_false
+end
+
+@[nogc]
+def is_invalid_dsn_char(ch: U8) -> Bool
+  # Disallowed: []{}(),;?*=!@\
+  if ch == 91 or ch == 93 or ch == 123 or ch == 125 or ch == 40 or ch == 41
+    return true
+  end
+  if ch == 44 or ch == 59 or ch == 63 or ch == 42 or ch == 61 or ch == 33 or ch == 64 or ch == 92
+    return true
+  end
+  false
+end
+
+@[nogc]
+def odbc_valid_dsn_a(dsn: Ptr[U8]?) -> I32
+  len = et.cstr_len(dsn)
+  if len == 0 or len > 32
+    return abi.dll_false
+  end
+  dp = bitcast[Ptr[U8]](dsn)
+  i: Usize = 0
+  while i < len
+    if is_invalid_dsn_char(dp[i])
+      return abi.dll_false
+    end
+    i += 1
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def odbc_get_config_mode(mode: Ptr[U16]?) -> I32
+  if mode != nil
+    abi.spin_lock(&g_odbc_lock)
+    bitcast[Ptr[U16]](mode).* = g_odbc_config_mode
+    abi.spin_unlock(&g_odbc_lock)
+  end
+  abi.dll_true
+end
+
+@[nogc]
+def odbc_set_config_mode(mode: U16) -> I32
+  if mode > 2
+    return abi.dll_false
+  end
+  abi.spin_lock(&g_odbc_lock)
+  g_odbc_config_mode = mode
+  abi.spin_unlock(&g_odbc_lock)
+  abi.dll_true
+end
+
+@[nogc]
+def odbc_post_installer_error_a(err_code: U32, msg: Ptr[U8]?) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  g_odbc_inst_err_code = err_code
+  len = et.cstr_len(msg)
+  if len > 0 and msg != nil
+    _ = et.copy_cstr(&g_odbc_inst_err_msg[0], 128, bitcast[Ptr[U8]](msg), len)
+  else
+    g_odbc_inst_err_msg[0] = 0
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+@[nogc]
+def odbc_installer_error_a(i_err: U16, err_code_ptr: Ptr[U32]?, msg_buf: Ptr[U8]?, buf_max: U16, msg_out: Ptr[U16]?) -> I16
+  abi.spin_lock(&g_odbc_lock)
+  if i_err != 1 or g_odbc_inst_err_code == 0
+    abi.spin_unlock(&g_odbc_lock)
+    return et.sql_no_data
+  end
+  if err_code_ptr != nil
+    bitcast[Ptr[U32]](err_code_ptr).* = g_odbc_inst_err_code
+  end
+  len = utf16.len_a(&g_odbc_inst_err_msg[0])
+  if msg_out != nil
+    bitcast[Ptr[U16]](msg_out).* = len.to_u16
+  end
+  if msg_buf != nil and buf_max > 0
+    _ = et.copy_cstr(bitcast[Ptr[U8]](msg_buf), buf_max.to_usize, &g_odbc_inst_err_msg[0], len)
+  end
+  abi.spin_unlock(&g_odbc_lock)
+  et.sql_success
+end
+
+# ============================================================================
+# 2. OLEDB / ADO COM Servers
+# ============================================================================
+
+@[repr(C)]
+struct DataSourceObject
+  lp_vtbl: Ptr[IDbInitializeVtbl]?
+  ref_count: U32
+  initialized: U32
+  init_str: StaticArray[U16, 128]
+end
+
+g_ds_lock: U32 = 0
+g_ds_pool: StaticArray[DataSourceObject, 8] = StaticArray[DataSourceObject, 8].zero()
+g_ds_used: StaticArray[U8, 8] = StaticArray[U8, 8].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def ds_add_ref(raw: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[DataSourceObject]](raw)
+  obj.ref_count += 1
+  obj.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ds_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idb = et.iid_idb_initialize
+  ics = et.iid_idb_create_session
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &idb) or abi.guid_eql(id, &ics)
+    _ = ds_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ds_release(raw: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[DataSourceObject]](raw)
+  if obj.ref_count > 1
+    obj.ref_count -= 1
+    return obj.ref_count
+  end
+  abi.spin_lock(&g_ds_lock)
+  target = bitcast[Usize](raw)
+  i: Usize = 0
+  while i < 8
+    if bitcast[Usize](&g_ds_pool[i]) == target
+      g_ds_used[i] = 0
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ds_lock)
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ds_initialize(raw: Ptr[Void]) -> I32
+  obj = bitcast[Ptr[DataSourceObject]](raw)
+  obj.initialized = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ds_uninitialize(raw: Ptr[Void]) -> I32
+  obj = bitcast[Ptr[DataSourceObject]](raw)
+  obj.initialized = 0
+  abi.s_ok
+end
+
+g_ds_vtbl: IDbInitializeVtbl = IDbInitializeVtbl.new(
+  &ds_qi, &ds_add_ref, &ds_release, &ds_initialize, &ds_uninitialize
+)
+
+@[nogc]
+def create_data_source_object(init_str: Ptr[U16]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  abi.spin_lock(&g_ds_lock)
+  found_idx: Usize = 8
+  i: Usize = 0
+  while i < 8
+    if g_ds_used[i] == 0
+      g_ds_used[i] = 1
+      g_ds_pool[i] = DataSourceObject.zero()
+      g_ds_pool[i].lp_vtbl = &g_ds_vtbl
+      if init_str != nil
+        _ = et.copy_wstr(&g_ds_pool[i].init_str[0], 128, bitcast[Ptr[U16]](init_str), et.wstr_len(init_str))
+      end
+      found_idx = i
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ds_lock)
+  if found_idx >= 8
+    return abi.e_outofmemory
+  end
+
+  iu = abi.iid_iunknown()
+  use_iid: Ptr[Guid]? = &iu
+  if riid != nil
+    use_iid = riid
+  end
+  hr = ds_qi(bitcast[Ptr[Void]](&g_ds_pool[found_idx]), use_iid, ppv)
+  if hr != abi.s_ok
+    abi.spin_lock(&g_ds_lock)
+    g_ds_used[found_idx] = 0
+    abi.spin_unlock(&g_ds_lock)
+  end
+  hr
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idi = et.iid_idata_initialize
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &idi)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_get_data_source(_raw: Ptr[Void], outer: Ptr[Void]?, _clsctx: U32, init_str: Ptr[U16]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if outer != nil
+    ppv.* = nil
+    return abi.class_e_noaggregation
+  end
+  create_data_source_object(init_str, riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_get_init_str(_raw: Ptr[Void], ds: Ptr[Void]?, _include_pw: U8, out_str: Ptr[Ptr[U16]?]) -> I32
+  out_str.* = nil
+  if ds == nil
+    return abi.e_invalidarg
+  end
+  obj = bitcast[Ptr[DataSourceObject]](ds)
+  mem = et.heap_alloc(256, nil)
+  if mem != nil
+    dst = bitcast[Ptr[U16]](mem)
+    _ = et.copy_wstr(dst, 128, &obj.init_str[0], utf16.len_w(&obj.init_str[0]))
+    out_str.* = bitcast[Ptr[U16]?](dst)
+    return abi.s_ok
+  end
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_create_db_instance(_raw: Ptr[Void], _clsid: Ptr[Guid]?, outer: Ptr[Void]?, _clsctx: U32, _reserved: Ptr[U16]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if outer != nil
+    ppv.* = nil
+    return abi.class_e_noaggregation
+  end
+  create_data_source_object(nil, riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_create_db_instance_ex(_raw: Ptr[Void], _clsid: Ptr[Guid]?, _outer: Ptr[Void]?, _clsctx: U32, _reserved: Ptr[U16]?, _srv_info: Ptr[Void]?, _cmq: U32, _results: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_load_string(_raw: Ptr[Void], _file: Ptr[U16]?, out_str: Ptr[Ptr[U16]?]) -> I32
+  out_str.* = nil
+  abi.e_notimpl
+end
+
+@[callconv("winapi")]
+@[nogc]
+def data_init_write_string(_raw: Ptr[Void], _file: Ptr[U16]?, _init: Ptr[U16]?, _ow: U32) -> I32
+  abi.s_ok
+end
+
+g_data_init_vtbl: IDataInitializeVtbl = IDataInitializeVtbl.new(
+  &data_init_qi, &cb.static_add_ref, &cb.static_release,
+  &data_init_get_data_source, &data_init_get_init_str,
+  &data_init_create_db_instance, &data_init_create_db_instance_ex,
+  &data_init_load_string, &data_init_write_string
+)
+g_data_init_obj: ComObject = ComObject.zero()
+
+@[nogc]
+def data_init_obj_ptr() -> Ptr[ComObject]
+  if g_data_init_obj.lp_vtbl == nil
+    g_data_init_obj.lp_vtbl = bitcast[Ptr[Void]?](&g_data_init_vtbl)
+  end
+  &g_data_init_obj
+end
+
+@[callconv("winapi")]
+@[nogc]
+def create_data_init_instance(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  data_init_qi(bitcast[Ptr[Void]](data_init_obj_ptr()), riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def create_msdasql_instance(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  create_data_source_object(nil, riid, ppv)
+end
+
+g_oledb_init_fac_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &create_data_init_instance, &cb.static_lock_server
+)
+g_msdasql_fac_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &create_msdasql_instance, &cb.static_lock_server
+)
+g_oledb_init_fac: ComObject = ComObject.zero()
+g_msdasql_fac: ComObject = ComObject.zero()
+
+@[nogc]
+def oledb_data_init_factory_ptr() -> Ptr[ComObject]
+  if g_oledb_init_fac.lp_vtbl == nil
+    g_oledb_init_fac.lp_vtbl = bitcast[Ptr[Void]?](&g_oledb_init_fac_vtbl)
+  end
+  &g_oledb_init_fac
+end
+
+@[nogc]
+def msda_sql_factory_ptr() -> Ptr[ComObject]
+  if g_msdasql_fac.lp_vtbl == nil
+    g_msdasql_fac.lp_vtbl = bitcast[Ptr[Void]?](&g_msdasql_fac_vtbl)
+  end
+  &g_msdasql_fac
+end

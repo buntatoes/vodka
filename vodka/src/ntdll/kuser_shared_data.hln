@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Windows NT `KUSER_SHARED_DATA` (`0x7FFE0000`) read-only user shared page.
+# Dual-mapped via an anonymous `memfd` so the background ticker updates a writable
+# kernel-side view while guest Win32/Win64 code sees `0x7FFE0000` strictly `PROT_READ`.
+
+import "ntdll/nt_util" as u
+import "ntdll/vm_core" as vm_core
+import "ntdll/rt_hooks" as rt_hooks
+
+const kuser_shared_data_va: Usize = 0x7FFE0000
+const kuser_shared_data_size: Usize = 0x1000
+
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const map_shared: I32 = 1
+const map_private: I32 = 2
+const map_failed: Usize = 0.to_usize - 1
+const clock_realtime: I32 = 0
+
+g_init_lock: U32 = 0
+g_mapped_ro: Usize = 0
+g_writable_view: Ptr[U8]? = nil
+g_ticker_started: Bool = false
+
+@[nogc]
+def create_memfd() -> I32
+  if Target.os == "linux" or Target.os == "freebsd"
+    rc = u.memfd_create("vodka_kusd".cstr, 1.to_u32)
+    if rc >= 0
+      return rc
+    end
+  end
+  -1
+end
+
+@[nogc]
+def store_ksystem_time(base: Ptr[U8], off: Usize, val: U64) -> Void
+  lo = (val & 0xFFFFFFFF).to_u32
+  hi = bitcast[I32](((val >> 32) & 0xFFFFFFFF).to_u32)
+  p_lo = bitcast[Ptr[U32]](u.ptr_add_u8(base, off))
+  p_hi1 = bitcast[Ptr[I32]](u.ptr_add_u8(base, off + 4))
+  p_hi2 = bitcast[Ptr[I32]](u.ptr_add_u8(base, off + 8))
+
+  # Standard NT lock-free KSYSTEM_TIME update order: High2Time -> LowPart -> High1Time.
+  p_hi2.atomic_store(hi, u.ord_release)
+  p_lo.atomic_store(lo, u.ord_release)
+  p_hi1.atomic_store(hi, u.ord_release)
+end
+
+@[nogc]
+def refresh_times_once() -> Void
+  v_opt = g_writable_view
+  if v_opt == nil
+    return
+  end
+  view = bitcast[Ptr[U8]](v_opt)
+
+  mono = u.Timespec {}
+  if u.clock_gettime(u.posix_clock_monotonic, &mono) == 0
+    interrupt_100ns = vm_core.vm_kusd_interrupt_time(mono.tv_sec, mono.tv_nsec)
+    tick_ms = vm_core.vm_kusd_tick_ms(mono.tv_sec, mono.tv_nsec)
+    store_ksystem_time(view, 0x008, interrupt_100ns)
+    store_ksystem_time(view, 0x320, tick_ms)
+    p_unbiased = bitcast[Ptr[U64]](u.ptr_add_u8(view, 0x340))
+    p_unbiased.atomic_store(interrupt_100ns, u.ord_release)
+  end
+
+  real_tp = u.Timespec {}
+  if u.clock_gettime(clock_realtime, &real_tp) == 0
+    sys_100ns = vm_core.vm_kusd_system_time(real_tp.tv_sec, real_tp.tv_nsec)
+    store_ksystem_time(view, 0x014, sys_100ns)
+  end
+end
+
+@[callconv("c")]
+@[nogc]
+def ticker_thread_main(_arg: Ptr[Void]?) -> Ptr[Void]?
+  _ = rt_hooks.split_current_thread_guard_page()
+  sleep_req = u.Timespec { tv_sec: 0, tv_nsec: 1000000 }
+  while true
+    refresh_times_once()
+    _ = u.nanosleep(&sleep_req, nil)
+  end
+  nil
+end
+
+@[nogc]
+def ensure_mapped(active_cpus: U32) -> Bool
+  if Target.os != "linux" and Target.os != "freebsd"
+    return false
+  end
+  u.spin_lock(&g_init_lock)
+
+  if g_mapped_ro != 0
+    refresh_times_once()
+    u.spin_unlock(&g_init_lock)
+    return true
+  end
+
+  mfd = create_memfd()
+  if mfd >= 0
+    if u.ftruncate(mfd, kuser_shared_data_size.to_i64) == 0
+      rw = u.mmap(nil, kuser_shared_data_size, prot_read | prot_write, map_shared, mfd, 0)
+      if rw != map_failed and rw != 0
+        rw_ptr = bitcast[Ptr[U8]](rw)
+        vm_core.vm_kusd_populate_static(rw_ptr, active_cpus)
+        g_writable_view = bitcast[Ptr[U8]?](rw_ptr)
+        refresh_times_once()
+
+        ro = u.mmap(
+          bitcast[Ptr[Void]?](kuser_shared_data_va),
+          kuser_shared_data_size,
+          prot_read,
+          map_shared | u.posix_map_fixed_noreplace,
+          mfd,
+          0
+        )
+        if ro == kuser_shared_data_va
+          g_mapped_ro = ro
+          _ = u.bump_vm_epoch()
+          if !g_ticker_started
+            tid: Usize = 0
+            if u.pthread_create(&tid, nil, bitcast[Ptr[Void]](&ticker_thread_main), nil) == 0
+              _ = u.pthread_detach(tid)
+              g_ticker_started = true
+            end
+          end
+          _ = u.close(mfd)
+          u.spin_unlock(&g_init_lock)
+          return true
+        end
+        g_writable_view = nil
+        _ = u.munmap(bitcast[Ptr[Void]](rw), kuser_shared_data_size)
+      end
+    end
+    _ = u.close(mfd)
+  end
+
+  fb = u.mmap(
+    bitcast[Ptr[Void]?](kuser_shared_data_va),
+    kuser_shared_data_size,
+    prot_read | prot_write,
+    map_private | u.posix_map_anon | u.posix_map_fixed_noreplace,
+    -1,
+    0
+  )
+  if fb == kuser_shared_data_va
+    fb_ptr = bitcast[Ptr[U8]](fb)
+    vm_core.vm_kusd_populate_static(fb_ptr, active_cpus)
+    g_writable_view = bitcast[Ptr[U8]?](fb_ptr)
+    refresh_times_once()
+    g_mapped_ro = fb
+    _ = u.bump_vm_epoch()
+    if !g_ticker_started
+      tid: Usize = 0
+      if u.pthread_create(&tid, nil, bitcast[Ptr[Void]](&ticker_thread_main), nil) == 0
+        _ = u.pthread_detach(tid)
+        g_ticker_started = true
+      end
+    end
+    u.spin_unlock(&g_init_lock)
+    return true
+  end
+
+  u.spin_unlock(&g_init_lock)
+  false
+end

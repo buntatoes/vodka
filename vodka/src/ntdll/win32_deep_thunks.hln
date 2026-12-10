@@ -1,0 +1,5083 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch Win32 deep runtime thunks for libvodka_ntdll.so:
+# - Linux/FreeBSD futex-backed SRWLOCK, CONDITION_VARIABLE, InitOnce,
+#   WaitOnAddress, recursive CRITICAL_SECTION, and Win32 thread helpers.
+# - Per-thread 1088-slot TLS & FLS storage.
+# - Real OS-backed bcrypt.dll (getrandom + SHA-256/SHA-512/SHA-1/MD5)
+#   and winhttp.dll (POSIX TCP + dynamic libssl.so TLS).
+# - Complete UTF-8 <-> UTF-16LE conversion, file/mapping/system-info APIs,
+#   and MinGW/UCRT C++ runtime thunks (_beginthreadex, stdio, heap, locale).
+
+import "ntdll/nt_util" as u
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/path" as path_mod
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/crt_win32_thunks" as crt_win32_thunks
+import "ntdll/ucrt/fs_stdio_time" as fst
+import "ntdll/seh" as seh
+import "ntdll/cpu_topology" as cpu_topology
+import "ntdll/cpu_topology_core" as cpu_core
+import "ntdll/crypto_hash" as ch
+
+extern "C" def posix_memalign(memptr: Ptr[Ptr[Void]?], alignment: Usize, size: Usize) -> I32
+extern "C" def fsync(fd: I32) -> I32
+extern "C" def isatty(fd: I32) -> I32
+extern "C" def sysconf(name: I32) -> Isize
+extern "C" def fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]?
+extern "C" def fclose(fp: Ptr[Void]) -> I32
+extern "C" def fread(ptr: Ptr[Void], size: Usize, nmemb: Usize, fp: Ptr[Void]) -> Usize
+extern "C" def fseek(fp: Ptr[Void], offset: Isize, whence: I32) -> I32
+extern "C" def ftell(fp: Ptr[Void]) -> Isize
+extern "C" def strerror(errnum: I32) -> Ptr[U8]
+extern "C" def strtol(nptr: Ptr[U8], endptr: Ptr[Ptr[U8]?]?, base: I32) -> Isize
+extern "C" def strtoul(nptr: Ptr[U8], endptr: Ptr[Ptr[U8]?]?, base: I32) -> Usize
+extern "C" def strtoll(nptr: Ptr[U8], endptr: Ptr[Ptr[U8]?]?, base: I32) -> I64
+extern "C" def strtoull(nptr: Ptr[U8], endptr: Ptr[Ptr[U8]?]?, base: I32) -> U64
+extern "C" def strtod(nptr: Ptr[U8], endptr: Ptr[Ptr[U8]?]?) -> F64
+
+const rtld_now: I32 = 2
+const rtld_local: I32 = 0
+
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const prot_exec: I32 = 4
+const map_shared: I32 = 1
+const map_private: I32 = 2
+const map_anonymous: I32 = os_thunks.posix_map_anon
+const map_failed: Usize = 0xFFFFFFFFFFFFFFFF
+
+@[repr(C)]
+struct Timeval
+  tv_sec: I64
+  tv_usec: I64
+end
+
+@[repr(C)]
+struct AddrInfo
+  ai_flags: I32
+  ai_family: I32
+  ai_socktype: I32
+  ai_protocol: I32
+  ai_addrlen: U32
+  pad0: U32
+  ai_addr: Ptr[Void]?
+  ai_canonname: Ptr[U8]?
+  ai_next: Ptr[AddrInfo]?
+end
+
+@[nogc]
+priv def sub_sat_u64(a: U64, b: U64) -> U64
+  if a > b
+    return a - b
+  end
+  0
+end
+
+@[nogc]
+priv def sub_sat_usize(a: Usize, b: Usize) -> Usize
+  if a > b
+    return a - b
+  end
+  0
+end
+
+@[nogc]
+priv def max_u32(a: U32, b: U32) -> U32
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def max_usize(a: Usize, b: Usize) -> Usize
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def max_i64(a: I64, b: I64) -> I64
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def min_i64(a: I64, b: I64) -> I64
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def trace_api_enabled() -> Bool
+  u.getenv("VODKA_TRACE_API".cstr) != nil
+end
+
+@[nogc]
+priv def trace_http_enabled() -> Bool
+  u.getenv("VODKA_TRACE_HTTP".cstr) != nil
+end
+
+@[nogc]
+priv def prof_finish(pon: Bool, metric: os_thunks.ProfMetric, t0: U64) -> Void
+  if pon
+    now = os_thunks.prof_now_ns()
+    os_thunks.prof_record(metric, sub_sat_u64(now, t0))
+  end
+end
+
+# ============================================================================
+# Growable C-heap byte buffer helper for HTTP/UTF-16 conversions
+# ============================================================================
+
+struct HttpBuf
+  ptr: Ptr[U8]?
+  len: Usize
+  cap: Usize
+
+  @[nogc]
+  mut def reserve(extra: Usize) -> Bool
+    need = @len + extra
+    if need <= @cap
+      return true
+    end
+    new_cap: Usize = @cap
+    if new_cap == 0
+      new_cap = 256
+    end
+    while new_cap < need
+      if new_cap > (0x40000000.to_usize)
+        return false
+      end
+      new_cap *= 2
+    end
+    raw = u.realloc(bitcast[Ptr[Void]?](@ptr), new_cap)
+    if raw == nil
+      return false
+    end
+    @ptr = bitcast[Ptr[U8]?](raw)
+    @cap = new_cap
+    true
+  end
+
+  @[nogc]
+  mut def append_byte(b: U8) -> Bool
+    if !self.reserve(1)
+      return false
+    end
+    p = bitcast[Ptr[U8]](@ptr)
+    p[@len] = b
+    @len += 1
+    true
+  end
+
+  @[nogc]
+  mut def append_bytes(src: Ptr[U8]?, n: Usize) -> Bool
+    if n == 0
+      return true
+    end
+    if src == nil
+      return false
+    end
+    if !self.reserve(n)
+      return false
+    end
+    p = bitcast[Ptr[U8]](@ptr)
+    u.copy_bytes(u.ptr_add_u8(p, @len), bitcast[Ptr[U8]](src), n)
+    @len += n
+    true
+  end
+
+  @[nogc]
+  mut def append_str(s: String) -> Bool
+    self.append_bytes(bitcast[Ptr[U8]?](s.cstr), s.len)
+  end
+
+  @[nogc]
+  mut def append_u64_dec(val: U64) -> Bool
+    tmp = StaticArray[U8, 24].zero()
+    n = u.fmt_u64_dec(&tmp[0], 24, val)
+    self.append_bytes(bitcast[Ptr[U8]?](&tmp[0]), n)
+  end
+
+  @[nogc]
+  mut def remove_prefix(count: Usize) -> Void
+    if count == 0 or @ptr == nil
+      return
+    end
+    if count >= @len
+      @len = 0
+      return
+    end
+    rem = @len - count
+    p = bitcast[Ptr[U8]](@ptr)
+    i: Usize = 0
+    while i < rem
+      p[i] = p[count + i]
+      i += 1
+    end
+    @len = rem
+  end
+
+  @[nogc]
+  def as_span() -> u.ByteSpan
+    u.ByteSpan { ptr: @ptr, len: @len }
+  end
+
+  @[nogc]
+  mut def free_buf() -> Void
+    if @ptr != nil
+      u.free(bitcast[Ptr[Void]?](@ptr))
+    end
+    @ptr = nil
+    @len = 0
+    @cap = 0
+  end
+end
+
+# ============================================================================
+# Part 1: Linux/FreeBSD Futex Helpers + SRWLOCK, CONDITION_VARIABLE,
+#         CRITICAL_SECTION, InitOnce, WaitOnAddress, and Thread Primitives
+# ============================================================================
+
+@[nogc]
+priv def futex_wait(addr: Ptr[U32], expected: U32, timeout_ms: U32) -> Void
+  _ = os_thunks.futex_wait_ms_raw(addr, expected, timeout_ms)
+end
+
+@[nogc]
+priv def futex_wake(addr: Ptr[U32], count: U32) -> Void
+  os_thunks.futex_wake_raw(addr, count)
+end
+
+@[nogc]
+priv def now_ms_monotonic() -> U64
+  ts = u.Timespec {}
+  _ = u.clock_gettime(os_thunks.posix_clock_monotonic, &ts)
+  sec = max_i64(ts.tv_sec, 0).to_u64
+  nsec = max_i64(ts.tv_nsec, 0).to_u64
+  sec * 1000 + nsec / 1000000
+end
+
+@[nogc]
+priv def trace_3s_wait(tag: String, label1: String, v1: Usize, label2: String, v2: U64, tid: U32) -> Void
+  u.write_str_fd(2, tag)
+  u.write_str_fd(2, label1)
+  u.write_u64_hex_fd(2, v1.to_u64)
+  if label2.len > 0
+    u.write_str_fd(2, label2)
+    u.write_u64_hex_fd(2, v2)
+  end
+  u.write_str_fd(2, " tid=")
+  u.write_u64_dec_fd(2, tid.to_u64)
+  u.write_str_fd(2, "\n")
+end
+
+# SRWLOCK state encoded directly in the low 32 bits of the 8-byte SRWLOCK:
+#   0          = unlocked
+#   0x80000000 = exclusive writer held
+#   1..0x7FFF  = shared reader count
+#   0x40000000 = waiters present hint
+const srw_writer: U32 = 0x80000000
+const srw_waiters: U32 = 0x40000000
+const srw_count_mask: U32 = 0x3FFFFFFF
+
+@[nogc]
+priv def srw_word(lock: Ptr[Void]) -> Ptr[U32]
+  bitcast[Ptr[U32]](lock)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_initialize_srw_lock(lock_opt: Ptr[Void]?) -> Void
+  if lock_opt == nil
+    return
+  end
+  bitcast[Ptr[U64]](lock_opt).* = 0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_try_acquire_srw_lock_exclusive(lock_opt: Ptr[Void]?) -> U8
+  if lock_opt == nil
+    return 0
+  end
+  w = srw_word(bitcast[Ptr[Void]](lock_opt))
+  if w.atomic_cas(0.to_u32, srw_writer, u.ord_acquire, u.ord_monotonic)
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_acquire_srw_lock_exclusive(lock_opt: Ptr[Void]?) -> Void
+  pon = os_thunks.prof_enabled()
+  t0: U64 = 0
+  if pon
+    t0 = os_thunks.prof_now_ns()
+  end
+  defer prof_finish(pon, os_thunks.ProfMetric.acq_srw, t0)
+
+  if lock_opt == nil
+    return
+  end
+  l = bitcast[Ptr[Void]](lock_opt)
+  w = srw_word(l)
+  start_ms: U64 = 0
+  logged = false
+  while true
+    cur = w.atomic_load(u.ord_monotonic)
+    if (cur & (srw_writer | srw_count_mask)) == 0
+      if w.atomic_cas(cur, cur | srw_writer, u.ord_acquire, u.ord_monotonic)
+        return
+      end
+      next
+    end
+    with_waiter = cur | srw_waiters
+    if cur != with_waiter
+      _ = w.atomic_cas(cur, with_waiter, u.ord_monotonic, u.ord_monotonic)
+    end
+    watch = !logged and os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down())
+    if watch and start_ms == 0
+      start_ms = now_ms_monotonic()
+    end
+    tout: U32 = 0xFFFFFFFF
+    if watch
+      tout = 3000
+    end
+    futex_wait(w, with_waiter, tout)
+    if watch and sub_sat_u64(now_ms_monotonic(), start_ms) >= 2900
+      logged = true
+      trace_3s_wait("vodka-srw-ex: >3s ", "lock=0x", bitcast[Usize](l), " val=0x", w.atomic_load(u.ord_acquire).to_u64, os_thunks.thunk_get_current_thread_id())
+    end
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_release_srw_lock_exclusive(lock_opt: Ptr[Void]?) -> Void
+  if lock_opt == nil
+    return
+  end
+  w = srw_word(bitcast[Ptr[Void]](lock_opt))
+  prev = w.atomic_xchg(0.to_u32, u.ord_release)
+  if (prev & srw_waiters) != 0
+    futex_wake(w, 0xFFFFFFFF)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_try_acquire_srw_lock_shared(lock_opt: Ptr[Void]?) -> U8
+  if lock_opt == nil
+    return 0
+  end
+  w = srw_word(bitcast[Ptr[Void]](lock_opt))
+  while true
+    cur = w.atomic_load(u.ord_monotonic)
+    if (cur & srw_writer) != 0
+      return 0
+    end
+    cnt = cur & srw_count_mask
+    if cnt >= srw_count_mask - 1
+      return 0
+    end
+    desired = (cur & (~srw_count_mask)) | (cnt + 1)
+    if w.atomic_cas(cur, desired, u.ord_acquire, u.ord_monotonic)
+      return 1
+    end
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_acquire_srw_lock_shared(lock_opt: Ptr[Void]?) -> Void
+  if lock_opt == nil
+    return
+  end
+  l = bitcast[Ptr[Void]](lock_opt)
+  w = srw_word(l)
+  start_ms: U64 = 0
+  logged = false
+  while true
+    cur = w.atomic_load(u.ord_monotonic)
+    if (cur & srw_writer) == 0
+      cnt = cur & srw_count_mask
+      if cnt < srw_count_mask - 1
+        desired = (cur & (~srw_count_mask)) | (cnt + 1)
+        if w.atomic_cas(cur, desired, u.ord_acquire, u.ord_monotonic)
+          return
+        end
+        next
+      end
+    end
+    with_waiter = cur | srw_waiters
+    if cur != with_waiter
+      _ = w.atomic_cas(cur, with_waiter, u.ord_monotonic, u.ord_monotonic)
+    end
+    watch = !logged and os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down())
+    if watch and start_ms == 0
+      start_ms = now_ms_monotonic()
+    end
+    tout: U32 = 0xFFFFFFFF
+    if watch
+      tout = 3000
+    end
+    futex_wait(w, with_waiter, tout)
+    if watch and sub_sat_u64(now_ms_monotonic(), start_ms) >= 2900
+      logged = true
+      trace_3s_wait("vodka-srw-sh: >3s ", "lock=0x", bitcast[Usize](l), " val=0x", w.atomic_load(u.ord_acquire).to_u64, os_thunks.thunk_get_current_thread_id())
+    end
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_release_srw_lock_shared(lock_opt: Ptr[Void]?) -> Void
+  if lock_opt == nil
+    return
+  end
+  w = srw_word(bitcast[Ptr[Void]](lock_opt))
+  while true
+    cur = w.atomic_load(u.ord_monotonic)
+    cnt = cur & srw_count_mask
+    if cnt == 0
+      return
+    end
+    next_cnt = cnt - 1
+    next_val: U32 = 0
+    if next_cnt != 0
+      next_val = (cur & (~srw_count_mask)) | next_cnt
+    end
+    if w.atomic_cas(cur, next_val, u.ord_release, u.ord_monotonic)
+      if next_cnt == 0 and (cur & srw_waiters) != 0
+        futex_wake(w, 0xFFFFFFFF)
+      end
+      return
+    end
+  end
+end
+
+# Recursive Win32 CRITICAL_SECTION (40 bytes on Win64)
+@[repr(C)]
+struct WinCriticalSection
+  debug_info: Usize
+  lock_count: U32
+  recursion_count: U32
+  owning_thread: U64
+  lock_semaphore: Usize
+  spin_count: Usize
+end
+
+static_assert(sizeof[WinCriticalSection]() == 40, "WinCriticalSection size must be 40 bytes")
+
+@[callconv("win64")] @[nogc]
+def thunk_initialize_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> Void
+  if cs_opt == nil
+    return
+  end
+  c = bitcast[Ptr[WinCriticalSection]](cs_opt)
+  c.debug_info = 0
+  (&c.lock_count).atomic_store(0.to_u32, u.ord_release)
+  c.recursion_count = 0
+  (&c.owning_thread).atomic_store(0.to_u64, u.ord_release)
+  c.lock_semaphore = 0
+  c.spin_count = 0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_initialize_critical_section_and_spin_count(cs_opt: Ptr[WinCriticalSection]?, spin: U32) -> I32
+  if cs_opt == nil
+    return 0
+  end
+  c = bitcast[Ptr[WinCriticalSection]](cs_opt)
+  thunk_initialize_critical_section(cs_opt)
+  c.spin_count = spin.to_usize
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_initialize_critical_section_ex(cs_opt: Ptr[WinCriticalSection]?, spin: U32, _flags: U32) -> I32
+  thunk_initialize_critical_section_and_spin_count(cs_opt, spin)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_try_enter_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> I32
+  if cs_opt == nil
+    return 0
+  end
+  c = bitcast[Ptr[WinCriticalSection]](cs_opt)
+  tid = os_thunks.thunk_get_current_thread_id().to_u64
+  cur = (&c.lock_count).atomic_load(u.ord_acquire)
+  if (&c.owning_thread).atomic_load(u.ord_acquire) == tid and cur != 0 and cur != 0xFFFFFFFF
+    c.recursion_count += 1
+    return 1
+  end
+  if (&c.lock_count).atomic_cas(0.to_u32, 1.to_u32, u.ord_acquire, u.ord_monotonic) or (&c.lock_count).atomic_cas(0xFFFFFFFF.to_u32, 1.to_u32, u.ord_acquire, u.ord_monotonic)
+    (&c.owning_thread).atomic_store(tid, u.ord_release)
+    c.recursion_count = 1
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_enter_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> Void
+  pon = os_thunks.prof_enabled()
+  t0: U64 = 0
+  if pon
+    t0 = os_thunks.prof_now_ns()
+  end
+  defer prof_finish(pon, os_thunks.ProfMetric.enter_cs, t0)
+
+  if cs_opt == nil
+    return
+  end
+  c = bitcast[Ptr[WinCriticalSection]](cs_opt)
+  tid = os_thunks.thunk_get_current_thread_id().to_u64
+  cur = (&c.lock_count).atomic_load(u.ord_acquire)
+  if (&c.owning_thread).atomic_load(u.ord_acquire) == tid and cur != 0 and cur != 0xFFFFFFFF
+    c.recursion_count += 1
+    return
+  end
+  if (&c.lock_count).atomic_cas(0.to_u32, 1.to_u32, u.ord_acquire, u.ord_monotonic) or (&c.lock_count).atomic_cas(0xFFFFFFFF.to_u32, 1.to_u32, u.ord_acquire, u.ord_monotonic)
+    (&c.owning_thread).atomic_store(tid, u.ord_release)
+    c.recursion_count = 1
+    return
+  end
+  start_ms: U64 = 0
+  logged = false
+  while true
+    prev = (&c.lock_count).atomic_xchg(2.to_u32, u.ord_acquire)
+    if prev == 0 or prev == 0xFFFFFFFF
+      (&c.owning_thread).atomic_store(tid, u.ord_release)
+      c.recursion_count = 1
+      return
+    end
+    watch = !logged and os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down())
+    if watch and start_ms == 0
+      start_ms = now_ms_monotonic()
+    end
+    tout: U32 = 0xFFFFFFFF
+    if watch
+      tout = 3000
+    end
+    futex_wait(&c.lock_count, 2.to_u32, tout)
+    if watch and sub_sat_u64(now_ms_monotonic(), start_ms) >= 2900
+      logged = true
+      u.write_str_fd(2, "vodka-cs: >3s cs=0x")
+      u.write_u64_hex_fd(2, bitcast[Usize](c).to_u64)
+      u.write_str_fd(2, " owner=")
+      u.write_u64_dec_fd(2, (&c.owning_thread).atomic_load(u.ord_acquire))
+      u.write_str_fd(2, " cnt=")
+      u.write_u64_dec_fd(2, (&c.lock_count).atomic_load(u.ord_acquire).to_u64)
+      u.write_str_fd(2, " tid=")
+      u.write_u64_dec_fd(2, tid)
+      u.write_str_fd(2, "\n")
+    end
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_leave_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> Void
+  if cs_opt == nil
+    return
+  end
+  c = bitcast[Ptr[WinCriticalSection]](cs_opt)
+  if c.recursion_count > 1
+    c.recursion_count -= 1
+    return
+  end
+  c.recursion_count = 0
+  (&c.owning_thread).atomic_store(0.to_u64, u.ord_release)
+  if (&c.lock_count).atomic_xchg(0.to_u32, u.ord_release) == 2
+    futex_wake(&c.lock_count, 1)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_delete_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> Void
+  if cs_opt == nil
+    return
+  end
+  c = bitcast[Ptr[WinCriticalSection]](cs_opt)
+  (&c.owning_thread).atomic_store(0.to_u64, u.ord_release)
+  c.recursion_count = 0
+  (&c.lock_count).atomic_store(0.to_u32, u.ord_release)
+end
+
+# Per Microsoft ntdll ABI, Rtl*CriticalSection functions return NTSTATUS (0 = STATUS_SUCCESS),
+# whereas kernel32 *CriticalSection wrappers return void.
+@[callconv("win64")] @[nogc]
+def thunk_rtl_initialize_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> I32
+  thunk_initialize_critical_section(cs_opt)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_initialize_critical_section_and_spin_count(cs_opt: Ptr[WinCriticalSection]?, spin: U32) -> I32
+  _ = thunk_initialize_critical_section_and_spin_count(cs_opt, spin)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_initialize_critical_section_ex(cs_opt: Ptr[WinCriticalSection]?, spin: U32, flags: U32) -> I32
+  _ = thunk_initialize_critical_section_ex(cs_opt, spin, flags)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_enter_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> I32
+  thunk_enter_critical_section(cs_opt)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_leave_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> I32
+  thunk_leave_critical_section(cs_opt)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_delete_critical_section(cs_opt: Ptr[WinCriticalSection]?) -> I32
+  thunk_delete_critical_section(cs_opt)
+  0
+end
+
+# CONDITION_VARIABLE (8 bytes; low 32 bits store futex sequence counter)
+@[nogc]
+priv def cv_seq(cv: Ptr[Void]) -> Ptr[U32]
+  bitcast[Ptr[U32]](cv)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_initialize_condition_variable(cv_opt: Ptr[Void]?) -> Void
+  if cv_opt == nil
+    return
+  end
+  bitcast[Ptr[U64]](cv_opt).* = 0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wake_condition_variable(cv_opt: Ptr[Void]?) -> Void
+  if cv_opt == nil
+    return
+  end
+  seq = cv_seq(bitcast[Ptr[Void]](cv_opt))
+  _ = seq.atomic_add(1.to_u32, u.ord_release)
+  futex_wake(seq, 1)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wake_all_condition_variable(cv_opt: Ptr[Void]?) -> Void
+  if cv_opt == nil
+    return
+  end
+  seq = cv_seq(bitcast[Ptr[Void]](cv_opt))
+  _ = seq.atomic_add(1.to_u32, u.ord_release)
+  futex_wake(seq, 0xFFFFFFFF)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_sleep_condition_variable_cs(cv_opt: Ptr[Void]?, cs_opt: Ptr[WinCriticalSection]?, timeout_ms: U32) -> I32
+  pon = os_thunks.prof_enabled()
+  t0: U64 = 0
+  if pon
+    t0 = os_thunks.prof_now_ns()
+  end
+  defer prof_finish(pon, os_thunks.ProfMetric.sleep_cv, t0)
+
+  if cv_opt == nil or cs_opt == nil
+    return 0
+  end
+  c = bitcast[Ptr[Void]](cv_opt)
+  seq = cv_seq(c)
+  snap = seq.atomic_load(u.ord_acquire)
+  start_ms: U64 = 0
+  if timeout_ms != 0xFFFFFFFF
+    start_ms = now_ms_monotonic()
+  end
+
+  thunk_leave_critical_section(cs_opt)
+  if timeout_ms == 0xFFFFFFFF and os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down())
+    futex_wait(seq, snap, 3000)
+    if seq.atomic_load(u.ord_acquire) == snap
+      trace_3s_wait("vodka-cv-cs: >3s ", "cv=0x", bitcast[Usize](c), "", 0, os_thunks.thunk_get_current_thread_id())
+      futex_wait(seq, snap, 0xFFFFFFFF)
+    end
+  else
+    futex_wait(seq, snap, timeout_ms)
+  end
+  thunk_enter_critical_section(cs_opt)
+
+  if seq.atomic_load(u.ord_acquire) != snap
+    return 1
+  end
+  if timeout_ms != 0xFFFFFFFF and sub_sat_u64(now_ms_monotonic(), start_ms) >= timeout_ms.to_u64
+    os_thunks.thunk_set_last_error(1460)
+    return 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_sleep_condition_variable_srw(cv_opt: Ptr[Void]?, lock_opt: Ptr[Void]?, timeout_ms: U32, flags: U32) -> I32
+  if cv_opt == nil or lock_opt == nil
+    return 0
+  end
+  c = bitcast[Ptr[Void]](cv_opt)
+  shared = (flags & 1) != 0
+  seq = cv_seq(c)
+  snap = seq.atomic_load(u.ord_acquire)
+  start_ms: U64 = 0
+  if timeout_ms != 0xFFFFFFFF
+    start_ms = now_ms_monotonic()
+  end
+
+  if shared
+    thunk_release_srw_lock_shared(lock_opt)
+  else
+    thunk_release_srw_lock_exclusive(lock_opt)
+  end
+
+  if timeout_ms == 0xFFFFFFFF and os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down())
+    futex_wait(seq, snap, 3000)
+    if seq.atomic_load(u.ord_acquire) == snap
+      trace_3s_wait("vodka-cv-srw: >3s ", "cv=0x", bitcast[Usize](c), "", 0, os_thunks.thunk_get_current_thread_id())
+      futex_wait(seq, snap, 0xFFFFFFFF)
+    end
+  else
+    futex_wait(seq, snap, timeout_ms)
+  end
+
+  if shared
+    thunk_acquire_srw_lock_shared(lock_opt)
+  else
+    thunk_acquire_srw_lock_exclusive(lock_opt)
+  end
+
+  if seq.atomic_load(u.ord_acquire) != snap
+    return 1
+  end
+  if timeout_ms != 0xFFFFFFFF and sub_sat_u64(now_ms_monotonic(), start_ms) >= timeout_ms.to_u64
+    os_thunks.thunk_set_last_error(1460)
+    return 0
+  end
+  1
+end
+
+# InitOnceExecuteOnce (0=uninit, 1=in_progress, 2=complete)
+@[callconv("win64")] @[nogc]
+def thunk_init_once_execute_once(
+  once_opt: Ptr[Void]?,
+  init_fn_opt: Ptr[Void]?,
+  param: Ptr[Void]?,
+  context: Ptr[Ptr[Void]?]?
+) -> I32
+  if once_opt == nil
+    return 0
+  end
+  o = bitcast[Ptr[Void]](once_opt)
+  state = bitcast[Ptr[U32]](o)
+  while true
+    cur = state.atomic_load(u.ord_acquire)
+    if cur == 2
+      return 1
+    end
+    if cur == 0
+      if state.atomic_cas(0.to_u32, 1.to_u32, u.ord_acq_rel, u.ord_monotonic)
+        ok = true
+        if init_fn_opt != nil
+          cb = bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32](init_fn_opt)
+          ok = cb(o, param, context) != 0
+        end
+        next_st: U32 = 0
+        if ok
+          next_st = 2
+        end
+        state.atomic_store(next_st, u.ord_release)
+        futex_wake(state, 0xFFFFFFFF)
+        if ok
+          return 1
+        end
+        return 0
+      end
+      next
+    end
+    futex_wait(state, 1.to_u32, 0xFFFFFFFF)
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_init_once_begin_initialize(
+  once_opt: Ptr[Void]?,
+  flags: U32,
+  pending_opt: Ptr[I32]?,
+  _ctx: Ptr[Ptr[Void]?]?
+) -> I32
+  if once_opt == nil
+    return 0
+  end
+  state = bitcast[Ptr[U32]](once_opt)
+  if (flags & 1) != 0
+    if pending_opt != nil
+      bitcast[Ptr[I32]](pending_opt).* = 0
+    end
+    if state.atomic_load(u.ord_acquire) == 2
+      return 1
+    end
+    return 0
+  end
+  while true
+    cur = state.atomic_load(u.ord_acquire)
+    if cur == 2
+      if pending_opt != nil
+        bitcast[Ptr[I32]](pending_opt).* = 0
+      end
+      return 1
+    end
+    if cur == 0
+      if state.atomic_cas(0.to_u32, 1.to_u32, u.ord_acq_rel, u.ord_monotonic)
+        if pending_opt != nil
+          bitcast[Ptr[I32]](pending_opt).* = 1
+        end
+        return 1
+      end
+      next
+    end
+    futex_wait(state, 1.to_u32, 0xFFFFFFFF)
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_init_once_complete(once_opt: Ptr[Void]?, flags: U32, _ctx: Ptr[Void]?) -> I32
+  if once_opt == nil
+    return 0
+  end
+  state = bitcast[Ptr[U32]](once_opt)
+  failed = (flags & 4) != 0
+  next_st: U32 = 2
+  if failed
+    next_st = 0
+  end
+  state.atomic_store(next_st, u.ord_release)
+  futex_wake(state, 0xFFFFFFFF)
+  1
+end
+
+# WaitOnAddress / WakeByAddressSingle / WakeByAddressAll (hashed futex buckets)
+const woa_buckets: Usize = 4096
+g_woa_buckets: StaticArray[U32, 4096] = StaticArray[U32, 4096].zero()
+
+@[nogc]
+priv def woa_bucket(addr: Ptr[Void]) -> Ptr[U32]
+  h = (bitcast[Usize](addr) >> 3).to_u64 * 0x9E3779B97F4A7C15.to_u64
+  idx = ((h >> 52) & (woa_buckets - 1).to_u64).to_usize
+  &g_woa_buckets[idx]
+end
+
+@[nogc]
+priv def mem_bytes_equal(a: Ptr[U8], b: Ptr[U8], sz: Usize) -> Bool
+  if sz == 1
+    return a.atomic_load(u.ord_acquire) == b[0]
+  elsif sz == 2
+    return bitcast[Ptr[U16]](a).atomic_load(u.ord_acquire) == u.read_u16_le(b, 0)
+  elsif sz == 4
+    return bitcast[Ptr[U32]](a).atomic_load(u.ord_acquire) == u.read_u32_le(b, 0)
+  elsif sz == 8
+    return bitcast[Ptr[U64]](a).atomic_load(u.ord_acquire) == u.read_u64_le(b, 0)
+  end
+  false
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wait_on_address(addr_opt: Ptr[Void]?, cmp_opt: Ptr[Void]?, size: Usize, timeout_ms: U32) -> I32
+  pon = os_thunks.prof_enabled()
+  t0: U64 = 0
+  if pon
+    t0 = os_thunks.prof_now_ns()
+  end
+  defer prof_finish(pon, os_thunks.ProfMetric.woa, t0)
+
+  if addr_opt == nil or cmp_opt == nil
+    return 0
+  end
+  if size != 1 and size != 2 and size != 4 and size != 8
+    return 0
+  end
+  a = bitcast[Ptr[Void]](addr_opt)
+  ap = bitcast[Ptr[U8]](a)
+  cp = bitcast[Ptr[U8]](cmp_opt)
+  b = woa_bucket(a)
+  start_ms: U64 = 0
+  if timeout_ms != 0xFFFFFFFF or (os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down()))
+    start_ms = now_ms_monotonic()
+  end
+  logged = false
+  while mem_bytes_equal(ap, cp, size)
+    snap = b.atomic_load(u.ord_acquire)
+    if !mem_bytes_equal(ap, cp, size)
+      return 1
+    end
+    watch = timeout_ms == 0xFFFFFFFF and !logged and os_thunks.trace_shutdown_enabled() and (os_thunks.is_main_thread() or os_thunks.is_shutting_down())
+    rem: U32 = 0xFFFFFFFF
+    if timeout_ms == 0xFFFFFFFF
+      if watch
+        rem = 3000
+      end
+    else
+      elapsed = sub_sat_u64(now_ms_monotonic(), start_ms)
+      if elapsed >= timeout_ms.to_u64
+        os_thunks.thunk_set_last_error(1460)
+        return 0
+      end
+      rem = (timeout_ms.to_u64 - elapsed).to_u32
+    end
+    futex_wait(b, snap, rem)
+    if watch and start_ms != 0 and sub_sat_u64(now_ms_monotonic(), start_ms) >= 2900
+      logged = true
+      u.write_str_fd(2, "vodka-woa: >3s addr=0x")
+      u.write_u64_hex_fd(2, bitcast[Usize](a).to_u64)
+      u.write_str_fd(2, " sz=")
+      u.write_u64_dec_fd(2, size.to_u64)
+      u.write_str_fd(2, " tid=")
+      u.write_u64_dec_fd(2, os_thunks.thunk_get_current_thread_id().to_u64)
+      u.write_str_fd(2, "\n")
+    end
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wake_by_address_single(addr_opt: Ptr[Void]?) -> Void
+  if addr_opt == nil
+    return
+  end
+  b = woa_bucket(bitcast[Ptr[Void]](addr_opt))
+  _ = b.atomic_add(1.to_u32, u.ord_release)
+  futex_wake(b, 0xFFFFFFFF)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wake_by_address_all(addr_opt: Ptr[Void]?) -> Void
+  if addr_opt == nil
+    return
+  end
+  b = woa_bucket(bitcast[Ptr[Void]](addr_opt))
+  _ = b.atomic_add(1.to_u32, u.ord_release)
+  futex_wake(b, 0xFFFFFFFF)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_switch_to_thread() -> I32
+  pon = os_thunks.prof_enabled()
+  t0: U64 = 0
+  if pon
+    t0 = os_thunks.prof_now_ns()
+  end
+  defer prof_finish(pon, os_thunks.ProfMetric.switch_thread, t0)
+  _ = u.sched_yield()
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_thread_priority(_h: Usize, _prio: I32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_thread_priority(_h: Usize) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_thread_description(_h: Usize, _desc: Ptr[U16]?) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_current_process() -> Usize
+  0.to_usize - 1.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_current_thread() -> Usize
+  0.to_usize - 2.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_duplicate_handle(
+  _src_proc: Usize,
+  src_h: Usize,
+  _dst_proc: Usize,
+  dst_h_opt: Ptr[Usize]?,
+  _access: U32,
+  _inherit: I32,
+  _opts: U32
+) -> I32
+  dup_opt = os_thunks.duplicate_handle(src_h)
+  if dup_opt == nil
+    return 0
+  end
+  if dst_h_opt != nil
+    bitcast[Ptr[Usize]](dst_h_opt).* = dup_opt
+  end
+  1
+end
+
+# ============================================================================
+# Part 2: Real Per-Thread TLS & FLS (1088 slots per thread)
+# ============================================================================
+
+const max_tls_slots: Usize = 1088
+const tls_out_of_indexes: U32 = 0xFFFFFFFF
+
+g_tls_alloc_lock: U32 = 0
+g_tls_in_use: StaticArray[U8, 1088] = StaticArray[U8, 1088].zero()
+@[thread_local]
+tl_tls_values: StaticArray[Ptr[Void]?, 1088] = StaticArray[Ptr[Void]?, 1088].zero()
+
+@[callconv("win64")] @[nogc]
+def thunk_tls_alloc() -> U32
+  u.spin_lock(&g_tls_alloc_lock)
+  i: Usize = 0
+  while i < max_tls_slots
+    if g_tls_in_use[i] == 0
+      g_tls_in_use[i] = 1
+      tl_tls_values[i] = nil
+      u.spin_unlock(&g_tls_alloc_lock)
+      return i.to_u32
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_tls_alloc_lock)
+  tls_out_of_indexes
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_tls_free(idx: U32) -> I32
+  if idx.to_usize >= max_tls_slots
+    return 0
+  end
+  u.spin_lock(&g_tls_alloc_lock)
+  g_tls_in_use[idx.to_usize] = 0
+  tl_tls_values[idx.to_usize] = nil
+  u.spin_unlock(&g_tls_alloc_lock)
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_tls_get_value(idx: U32) -> Ptr[Void]?
+  if os_thunks.prof_enabled()
+    os_thunks.prof_record(os_thunks.ProfMetric.tls_get, 0)
+  end
+  if idx.to_usize >= max_tls_slots
+    return nil
+  end
+  os_thunks.thunk_set_last_error(0)
+  tl_tls_values[idx.to_usize]
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_tls_set_value(idx: U32, val: Ptr[Void]?) -> I32
+  if idx.to_usize >= max_tls_slots
+    return 0
+  end
+  tl_tls_values[idx.to_usize] = val
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fls_alloc(_cb: Ptr[Void]?) -> U32
+  thunk_tls_alloc()
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fls_free(idx: U32) -> I32
+  thunk_tls_free(idx)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fls_get_value(idx: U32) -> Ptr[Void]?
+  thunk_tls_get_value(idx)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fls_set_value(idx: U32, val: Ptr[Void]?) -> I32
+  thunk_tls_set_value(idx, val)
+end
+
+# ============================================================================
+# Part 3: Real OS-Backed Crypto (bcrypt.dll) & HTTP/TLS (winhttp.dll)
+# ============================================================================
+
+const hash_alg_sha256: U32 = 1
+const hash_alg_sha512: U32 = 2
+const hash_alg_sha1: U32 = 3
+const hash_alg_md5: U32 = 4
+
+struct BcryptHashState
+  alg: U32
+  sha256: ch.Sha256
+  sha512: ch.Sha512
+  sha1: ch.Sha1
+  md5: ch.Md5
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_gen_random(_h_alg: Usize, pb_buf_opt: Ptr[U8]?, cb_buf: U32, _flags: U32) -> I32
+  if pb_buf_opt == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  buf = bitcast[Ptr[U8]](pb_buf_opt)
+  off: Usize = 0
+  target = cb_buf.to_usize
+  while off < target
+    n = u.getrandom(u.ptr_add_u8(buf, off), target - off, 0)
+    if n <= 0
+      return bitcast[I32](0xC0000001.to_u32)
+    end
+    off += n.to_usize
+  end
+  0
+end
+
+@[nogc]
+priv def utf16_ascii_eql_icase(w: Ptr[U16], lit: String) -> Bool
+  lp = bitcast[Ptr[U8]](lit.cstr)
+  i: Usize = 0
+  while i < lit.len
+    wu = w[i]
+    if wu == 0 or wu > 127
+      return false
+    end
+    if u.ascii_lower(wu.to_u8) != u.ascii_lower(lp[i])
+      return false
+    end
+    i += 1
+  end
+  w[lit.len] == 0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_open_algorithm_provider(
+  out_alg_opt: Ptr[Usize]?,
+  alg_id_w_opt: Ptr[U16]?,
+  _impl: Ptr[U16]?,
+  _flags: U32
+) -> I32
+  if out_alg_opt == nil or alg_id_w_opt == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  out = bitcast[Ptr[Usize]](out_alg_opt)
+  aw = bitcast[Ptr[U16]](alg_id_w_opt)
+  if utf16_ascii_eql_icase(aw, "SHA256")
+    out.* = 0xBC000001.to_usize
+    return 0
+  end
+  if utf16_ascii_eql_icase(aw, "SHA512")
+    out.* = 0xBC000002.to_usize
+    return 0
+  end
+  if utf16_ascii_eql_icase(aw, "SHA1")
+    out.* = 0xBC000003.to_usize
+    return 0
+  end
+  if utf16_ascii_eql_icase(aw, "MD5")
+    out.* = 0xBC000004.to_usize
+    return 0
+  end
+  if utf16_ascii_eql_icase(aw, "RNG")
+    out.* = 0xBC000010.to_usize
+    return 0
+  end
+  bitcast[I32](0xC0000225.to_u32)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_close_algorithm_provider(_h_alg: Usize, _flags: U32) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_get_property(
+  h_obj: Usize,
+  prop_w_opt: Ptr[U16]?,
+  out_buf_opt: Ptr[U8]?,
+  cb_out: U32,
+  pcb_res_opt: Ptr[U32]?,
+  _flags: U32
+) -> I32
+  if prop_w_opt == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  pw = bitcast[Ptr[U16]](prop_w_opt)
+  val: U32 = 0
+  if utf16_ascii_eql_icase(pw, "HashDigestLength")
+    if h_obj == 0xBC000001.to_usize
+      val = 32
+    elsif h_obj == 0xBC000002.to_usize
+      val = 64
+    elsif h_obj == 0xBC000003.to_usize
+      val = 20
+    elsif h_obj == 0xBC000004.to_usize
+      val = 16
+    else
+      val = 32
+    end
+  elsif utf16_ascii_eql_icase(pw, "ObjectLength")
+    val = sizeof[BcryptHashState]().to_u32
+  else
+    return bitcast[I32](0xC00000BB.to_u32)
+  end
+  if pcb_res_opt != nil
+    bitcast[Ptr[U32]](pcb_res_opt).* = 4
+  end
+  if out_buf_opt != nil and cb_out >= 4
+    u.write_u32_le(bitcast[Ptr[U8]](out_buf_opt), 0, val)
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_create_hash(
+  h_alg: Usize,
+  out_hash_opt: Ptr[Usize]?,
+  _hash_obj: Ptr[U8]?,
+  _cb_hash_obj: U32,
+  _secret: Ptr[U8]?,
+  _cb_secret: U32,
+  _flags: U32
+) -> I32
+  if out_hash_opt == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  raw = u.malloc_z(sizeof[BcryptHashState]())
+  if raw == nil
+    return bitcast[I32](0xC0000017.to_u32)
+  end
+  st = bitcast[Ptr[BcryptHashState]](raw)
+  if h_alg == 0xBC000002.to_usize
+    st.alg = hash_alg_sha512
+    st.sha512.init()
+  elsif h_alg == 0xBC000003.to_usize
+    st.alg = hash_alg_sha1
+    st.sha1.init()
+  elsif h_alg == 0xBC000004.to_usize
+    st.alg = hash_alg_md5
+    st.md5.init()
+  else
+    st.alg = hash_alg_sha256
+    st.sha256.init()
+  end
+  bitcast[Ptr[Usize]](out_hash_opt).* = bitcast[Usize](st)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_hash_data(h_hash: Usize, pb_in_opt: Ptr[U8]?, cb_in: U32, _flags: U32) -> I32
+  if h_hash == 0
+    return bitcast[I32](0xC0000008.to_u32)
+  end
+  if cb_in == 0
+    return 0
+  end
+  if pb_in_opt == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  data = bitcast[Ptr[U8]](pb_in_opt)
+  len = cb_in.to_usize
+  st = bitcast[Ptr[BcryptHashState]](h_hash)
+  if st.alg == hash_alg_sha256
+    st.sha256.update(data, len)
+  elsif st.alg == hash_alg_sha512
+    st.sha512.update(data, len)
+  elsif st.alg == hash_alg_sha1
+    st.sha1.update(data, len)
+  elsif st.alg == hash_alg_md5
+    st.md5.update(data, len)
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_finish_hash(h_hash: Usize, pb_out_opt: Ptr[U8]?, cb_out: U32, _flags: U32) -> I32
+  if h_hash == 0
+    return bitcast[I32](0xC0000008.to_u32)
+  end
+  if pb_out_opt == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  dst = bitcast[Ptr[U8]](pb_out_opt)
+  st = bitcast[Ptr[BcryptHashState]](h_hash)
+  if st.alg == hash_alg_sha256
+    if cb_out < 32
+      return bitcast[I32](0xC0000023.to_u32)
+    end
+    d = StaticArray[U8, 32].zero()
+    st.sha256.final(&d[0])
+    u.copy_bytes(dst, &d[0], 32)
+  elsif st.alg == hash_alg_sha512
+    if cb_out < 64
+      return bitcast[I32](0xC0000023.to_u32)
+    end
+    d = StaticArray[U8, 64].zero()
+    st.sha512.final(&d[0])
+    u.copy_bytes(dst, &d[0], 64)
+  elsif st.alg == hash_alg_sha1
+    if cb_out < 20
+      return bitcast[I32](0xC0000023.to_u32)
+    end
+    d = StaticArray[U8, 20].zero()
+    st.sha1.final(&d[0])
+    u.copy_bytes(dst, &d[0], 20)
+  elsif st.alg == hash_alg_md5
+    if cb_out < 16
+      return bitcast[I32](0xC0000023.to_u32)
+    end
+    d = StaticArray[U8, 16].zero()
+    st.md5.final(&d[0])
+    u.copy_bytes(dst, &d[0], 16)
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_bcrypt_destroy_hash(h_hash: Usize) -> I32
+  if h_hash != 0
+    u.free(bitcast[Ptr[Void]?](h_hash))
+  end
+  0
+end
+
+# WinHTTP with dynamic libssl.so TLS (SNI + TLS 1.3 auto-retry) + POSIX TCP sockets
+const error_winhttp_timeout: U32 = 12002
+const error_winhttp_name_not_resolved: U32 = 12007
+const error_winhttp_operation_cancelled: U32 = 12017
+const error_winhttp_cannot_connect: U32 = 12029
+const error_winhttp_connection_error: U32 = 12030
+const error_winhttp_header_not_found: U32 = 12150
+const error_winhttp_secure_failure: U32 = 12175
+const error_insufficient_buffer: U32 = 122
+const error_invalid_parameter: U32 = 87
+
+const ssl_ctrl_mode: I32 = 33
+const ssl_mode_auto_retry: Isize = 0x00000004
+const ssl_ctrl_set_tlsext_hostname: I32 = 55
+const ssl_error_want_read: I32 = 2
+const ssl_error_want_write: I32 = 3
+
+struct SslVTable
+  probed: Bool
+  available: Bool
+  tls_client_method: Ptr[Void]?
+  ctx_new: Ptr[Void]?
+  ctx_free: Ptr[Void]?
+  ctx_ctrl: Ptr[Void]?
+  ssl_new: Ptr[Void]?
+  ssl_free: Ptr[Void]?
+  ssl_set_fd: Ptr[Void]?
+  ssl_ctrl: Ptr[Void]?
+  ssl_connect: Ptr[Void]?
+  ssl_write: Ptr[Void]?
+  ssl_read: Ptr[Void]?
+  ssl_get_error: Ptr[Void]?
+end
+
+g_ssl: SslVTable = SslVTable {}
+
+@[nogc]
+priv def ensure_ssl_loaded() -> Bool
+  if g_ssl.probed
+    return g_ssl.available
+  end
+  g_ssl.probed = true
+  flags = rtld_now | rtld_local
+  h = u.dlopen("libssl.so.3".cstr, flags)
+  if h == nil
+    h = u.dlopen("libssl.so.4".cstr, flags)
+  end
+  if h == nil
+    h = u.dlopen("libssl.so".cstr, flags)
+  end
+  if h == nil
+    h = u.dlopen("libssl.so.1.1".cstr, flags)
+  end
+  if h == nil
+    return false
+  end
+  g_ssl.tls_client_method = u.dlsym(h, "TLS_client_method".cstr)
+  if g_ssl.tls_client_method == nil
+    return false
+  end
+  g_ssl.ctx_new = u.dlsym(h, "SSL_CTX_new".cstr)
+  if g_ssl.ctx_new == nil
+    return false
+  end
+  g_ssl.ctx_free = u.dlsym(h, "SSL_CTX_free".cstr)
+  g_ssl.ctx_ctrl = u.dlsym(h, "SSL_CTX_ctrl".cstr)
+  g_ssl.ssl_new = u.dlsym(h, "SSL_new".cstr)
+  if g_ssl.ssl_new == nil
+    return false
+  end
+  g_ssl.ssl_free = u.dlsym(h, "SSL_free".cstr)
+  g_ssl.ssl_set_fd = u.dlsym(h, "SSL_set_fd".cstr)
+  if g_ssl.ssl_set_fd == nil
+    return false
+  end
+  g_ssl.ssl_ctrl = u.dlsym(h, "SSL_ctrl".cstr)
+  g_ssl.ssl_connect = u.dlsym(h, "SSL_connect".cstr)
+  if g_ssl.ssl_connect == nil
+    return false
+  end
+  g_ssl.ssl_write = u.dlsym(h, "SSL_write".cstr)
+  if g_ssl.ssl_write == nil
+    return false
+  end
+  g_ssl.ssl_read = u.dlsym(h, "SSL_read".cstr)
+  if g_ssl.ssl_read == nil
+    return false
+  end
+  g_ssl.ssl_get_error = u.dlsym(h, "SSL_get_error".cstr)
+  g_ssl.available = true
+  true
+end
+
+const winhttp_kind_session: U32 = 0
+const winhttp_kind_connect: U32 = 1
+const winhttp_kind_request: U32 = 2
+
+struct WinHttpObj
+  kind: U32
+  ref_count: U32
+  closed: U32
+  user_agent: StaticArray[U8, 128]
+  user_agent_len: Usize
+  host: StaticArray[U8, 256]
+  host_len: Usize
+  port: U16
+  verb: StaticArray[U8, 16]
+  verb_len: Usize
+  path_ptr: Ptr[U8]?
+  path_len: Usize
+  secure: Bool
+  connect_timeout_ms: U32
+  send_timeout_ms: U32
+  recv_timeout_ms: U32
+  redirect_policy: U32
+  sock_fd: I32
+  ssl_ctx: Ptr[Void]?
+  ssl: Ptr[Void]?
+  req_headers_ptr: Ptr[U8]?
+  req_headers_len: Usize
+  saved_extra_hdrs_ptr: Ptr[U8]?
+  saved_extra_hdrs_len: Usize
+  saved_body_ptr: Ptr[U8]?
+  saved_body_len: Usize
+  resp_raw_headers_ptr: Ptr[U8]?
+  resp_raw_headers_len: Usize
+  resp_status_text: StaticArray[U8, 64]
+  resp_status_text_len: Usize
+  resp_body_ptr: Ptr[U8]?
+  resp_body_len: Usize
+  resp_pos: Usize
+  status_code: U32
+end
+
+@[nogc]
+priv def winhttp_new(kind: U32) -> Ptr[WinHttpObj]?
+  raw = u.malloc_z(sizeof[WinHttpObj]())
+  if raw == nil
+    return nil
+  end
+  o = bitcast[Ptr[WinHttpObj]](raw)
+  o.kind = kind
+  (&o.ref_count).atomic_store(1.to_u32, u.ord_release)
+  (&o.closed).atomic_store(0.to_u32, u.ord_release)
+  o.connect_timeout_ms = 30000
+  o.send_timeout_ms = 30000
+  o.recv_timeout_ms = 30000
+  o.redirect_policy = 1
+  (&o.sock_fd).atomic_store(-1.to_i32, u.ord_release)
+  o.status_code = 200
+  bitcast[Ptr[WinHttpObj]?](o)
+end
+
+@[nogc]
+priv def winhttp_retain(self: Ptr[WinHttpObj]) -> Void
+  _ = (&self.ref_count).atomic_add(1.to_u32, u.ord_acq_rel)
+end
+
+@[nogc]
+priv def winhttp_reset_transport(self: Ptr[WinHttpObj]) -> Void
+  if self.ssl != nil and g_ssl.ssl_free != nil
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ssl.ssl_free)
+    f(bitcast[Ptr[Void]](self.ssl))
+  end
+  if self.ssl_ctx != nil and g_ssl.ctx_free != nil
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ssl.ctx_free)
+    f(bitcast[Ptr[Void]](self.ssl_ctx))
+  end
+  fd = (&self.sock_fd).atomic_xchg(-1.to_i32, u.ord_acq_rel)
+  if fd >= 0
+    _ = u.close(fd)
+  end
+  if self.resp_raw_headers_ptr != nil
+    u.free(bitcast[Ptr[Void]?](self.resp_raw_headers_ptr))
+  end
+  if self.resp_body_ptr != nil
+    u.free(bitcast[Ptr[Void]?](self.resp_body_ptr))
+  end
+  self.ssl = nil
+  self.ssl_ctx = nil
+  self.resp_raw_headers_ptr = nil
+  self.resp_raw_headers_len = 0
+  self.resp_body_ptr = nil
+  self.resp_body_len = 0
+  self.resp_pos = 0
+  self.resp_status_text_len = 0
+end
+
+@[nogc]
+priv def winhttp_release(self: Ptr[WinHttpObj]) -> Void
+  if (&self.ref_count).atomic_sub(1.to_u32, u.ord_acq_rel) == 1
+    winhttp_reset_transport(self)
+    if self.path_ptr != nil
+      u.free(bitcast[Ptr[Void]?](self.path_ptr))
+    end
+    if self.req_headers_ptr != nil
+      u.free(bitcast[Ptr[Void]?](self.req_headers_ptr))
+    end
+    if self.saved_extra_hdrs_ptr != nil
+      u.free(bitcast[Ptr[Void]?](self.saved_extra_hdrs_ptr))
+    end
+    if self.saved_body_ptr != nil
+      u.free(bitcast[Ptr[Void]?](self.saved_body_ptr))
+    end
+    u.free(bitcast[Ptr[Void]?](self))
+  end
+end
+
+@[nogc]
+priv def dup_bytes_heap(src: Ptr[U8]?, len: Usize) -> Ptr[U8]?
+  raw = u.malloc(max_usize(len, 1))
+  if raw == nil
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](raw)
+  if len > 0 and src != nil
+    u.copy_bytes(dst, bitcast[Ptr[U8]](src), len)
+  end
+  bitcast[Ptr[U8]?](dst)
+end
+
+@[nogc]
+priv def dup_str_heap(s: String, out_len: Ptr[Usize]) -> Ptr[U8]?
+  p = dup_bytes_heap(bitcast[Ptr[U8]?](s.cstr), s.len)
+  if p == nil
+    out_len.* = 0
+    return nil
+  end
+  out_len.* = s.len
+  p
+end
+
+@[nogc]
+priv def dup_with_leading_slash(src: Ptr[U8], len: Usize, out_len: Ptr[Usize]) -> Ptr[U8]?
+  raw = u.malloc(len + 1)
+  if raw == nil
+    out_len.* = 0
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](raw)
+  dst[0] = 47
+  if len > 0
+    u.copy_bytes(u.ptr_add_u8(dst, 1), src, len)
+  end
+  out_len.* = len + 1
+  bitcast[Ptr[U8]?](dst)
+end
+
+@[nogc]
+priv def utf16_slice_to_utf8_alloc(ptr: Ptr[U16], len_arg: U32, out_len: Ptr[Usize]) -> Ptr[U8]?
+  slice_len: Usize = 0
+  if len_arg == 0xFFFFFFFF
+    slice_len = u.wstr_len(bitcast[Ptr[U16]?](ptr))
+  else
+    slice_len = len_arg.to_usize
+  end
+  buf = HttpBuf {}
+  i: Usize = 0
+  while i < slice_len
+    cu = ptr[i]
+    if cu == 0
+      break
+    end
+    if cu < 0x80
+      if !buf.append_byte(cu.to_u8)
+        buf.free_buf()
+        return nil
+      end
+    elsif cu < 0x800
+      if !buf.append_byte((0xC0 | (cu >> 6)).to_u8) or !buf.append_byte((0x80 | (cu & 0x3F)).to_u8)
+        buf.free_buf()
+        return nil
+      end
+    else
+      if !buf.append_byte((0xE0 | (cu >> 12)).to_u8) or !buf.append_byte((0x80 | ((cu >> 6) & 0x3F)).to_u8) or !buf.append_byte((0x80 | (cu & 0x3F)).to_u8)
+        buf.free_buf()
+        return nil
+      end
+    end
+    i += 1
+  end
+  if buf.ptr == nil
+    raw = u.malloc(1)
+    if raw == nil
+      return nil
+    end
+    out_len.* = 0
+    return bitcast[Ptr[U8]?](raw)
+  end
+  out_len.* = buf.len
+  buf.ptr
+end
+
+@[nogc]
+priv def trim_bytes(span: u.ByteSpan, chars: String) -> u.ByteSpan
+  if span.ptr == nil or span.len == 0
+    return u.ByteSpan {}
+  end
+  p = bitcast[Ptr[U8]](span.ptr)
+  cp = bitcast[Ptr[U8]](chars.cstr)
+  s: Usize = 0
+  e = span.len
+  while s < e
+    ch_b = p[s]
+    matched = false
+    j: Usize = 0
+    while j < chars.len
+      if ch_b == cp[j]
+        matched = true
+        break
+      end
+      j += 1
+    end
+    if !matched
+      break
+    end
+    s += 1
+  end
+  while e > s
+    ch_b = p[e - 1]
+    matched = false
+    j: Usize = 0
+    while j < chars.len
+      if ch_b == cp[j]
+        matched = true
+        break
+      end
+      j += 1
+    end
+    if !matched
+      break
+    end
+    e -= 1
+  end
+  if e <= s
+    return u.ByteSpan {}
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, s)), len: e - s }
+end
+
+@[nogc]
+priv def trim_start_spaces(span: u.ByteSpan) -> u.ByteSpan
+  if span.ptr == nil or span.len == 0
+    return u.ByteSpan {}
+  end
+  p = bitcast[Ptr[U8]](span.ptr)
+  s: Usize = 0
+  while s < span.len and p[s] == 32
+    s += 1
+  end
+  if s >= span.len
+    return u.ByteSpan {}
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, s)), len: span.len - s }
+end
+
+@[nogc]
+priv def find_crlf_pos(p: Ptr[U8]?, len: Usize, start: Usize) -> Usize?
+  if p == nil or start + 2 > len
+    return nil
+  end
+  bp = bitcast[Ptr[U8]](p)
+  i = start
+  while i + 1 < len
+    if bp[i] == 13 and bp[i + 1] == 10
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def find_crlfcrlf_pos(p: Ptr[U8]?, len: Usize, start: Usize) -> Usize?
+  if p == nil or start + 4 > len
+    return nil
+  end
+  bp = bitcast[Ptr[U8]](p)
+  i = start
+  while i + 3 < len
+    if bp[i] == 13 and bp[i + 1] == 10 and bp[i + 2] == 13 and bp[i + 3] == 10
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def find_scalar_in_span(span: u.ByteSpan, b: U8) -> Usize?
+  if span.ptr == nil or span.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](span.ptr)
+  i: Usize = 0
+  while i < span.len
+    if p[i] == b
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def last_index_scalar_in_span(span: u.ByteSpan, b: U8) -> Usize?
+  if span.ptr == nil or span.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](span.ptr)
+  i = span.len
+  while i > 0
+    i -= 1
+    if p[i] == b
+      return i
+    end
+  end
+  nil
+end
+
+@[nogc]
+priv def parse_u64_radix(span: u.ByteSpan, radix: U32) -> U64?
+  if span.ptr == nil or span.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](span.ptr)
+  acc: U64 = 0
+  i: Usize = 0
+  while i < span.len
+    c = p[i]
+    d: U32 = 99
+    if c >= 48 and c <= 57
+      d = (c - 48).to_u32
+    elsif c >= 97 and c <= 102
+      d = (c - 87).to_u32
+    elsif c >= 65 and c <= 70
+      d = (c - 55).to_u32
+    end
+    if d >= radix
+      return nil
+    end
+    acc = acc * radix.to_u64 + d.to_u64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+priv def find_header_value_icase(raw_headers: u.ByteSpan, name: u.ByteSpan) -> u.ByteSpan?
+  if raw_headers.ptr == nil or raw_headers.len == 0 or name.ptr == nil or name.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](raw_headers.ptr)
+  pos: Usize = 0
+  while pos <= raw_headers.len
+    line_end = raw_headers.len
+    j = pos
+    while j < raw_headers.len
+      if p[j] == 10
+        line_end = j
+        break
+      end
+      j += 1
+    end
+    raw_line = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, pos)), len: line_end - pos }
+    line = trim_bytes(raw_line, " \t\r")
+    if line.len > name.len and line.ptr != nil
+      lp = bitcast[Ptr[U8]](line.ptr)
+      if lp[name.len] == 58 and u.eql_icase(line.ptr, name.len, name.ptr, name.len)
+        val_raw = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(lp, name.len + 1)), len: line.len - (name.len + 1) }
+        return trim_bytes(val_raw, " \t\r")
+      end
+    end
+    if line_end == raw_headers.len
+      break
+    end
+    pos = line_end + 1
+  end
+  nil
+end
+
+@[nogc]
+priv def find_header_value_icase_lit(raw_headers: u.ByteSpan, name: String) -> u.ByteSpan?
+  find_header_value_icase(raw_headers, u.ByteSpan { ptr: bitcast[Ptr[U8]?](name.cstr), len: name.len })
+end
+
+@[nogc]
+priv def contains_header_icase(headers: u.ByteSpan, name: String) -> Bool
+  find_header_value_icase_lit(headers, name) != nil
+end
+
+@[nogc]
+priv def has_chunked_transfer_encoding(hdr_slice: u.ByteSpan) -> Bool
+  te_opt = find_header_value_icase_lit(hdr_slice, "Transfer-Encoding")
+  if te_opt == nil
+    return false
+  end
+  te = te_opt
+  if te.ptr == nil
+    return false
+  end
+  p = bitcast[Ptr[U8]](te.ptr)
+  pos: Usize = 0
+  while pos <= te.len
+    tok_end = te.len
+    j = pos
+    while j < te.len
+      if p[j] == 44
+        tok_end = j
+        break
+      end
+      j += 1
+    end
+    tok = trim_bytes(u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, pos)), len: tok_end - pos }, " \t")
+    if u.eql_icase(tok.ptr, tok.len, bitcast[Ptr[U8]?]("chunked".cstr), 7)
+      return true
+    end
+    if tok_end == te.len
+      break
+    end
+    pos = tok_end + 1
+  end
+  false
+end
+
+@[nogc]
+priv def parse_http_status_code(hdr_slice: u.ByteSpan) -> U32
+  if hdr_slice.ptr == nil or hdr_slice.len == 0
+    return 200
+  end
+  sl_end_opt = find_crlf_pos(hdr_slice.ptr, hdr_slice.len, 0)
+  sl_end = hdr_slice.len
+  if sl_end_opt != nil
+    sl_end = sl_end_opt
+  end
+  status_line = u.ByteSpan { ptr: hdr_slice.ptr, len: sl_end }
+  sp1_opt = find_scalar_in_span(status_line, 32)
+  if sp1_opt != nil
+    sp1 = sp1_opt
+    p = bitcast[Ptr[U8]](hdr_slice.ptr)
+    after_ver = trim_start_spaces(u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, sp1 + 1)), len: sl_end - (sp1 + 1) })
+    if after_ver.len >= 3
+      parsed = u.parse_u32(after_ver.ptr, 3)
+      if parsed != nil
+        return parsed
+      end
+    end
+  end
+  200
+end
+
+@[nogc]
+priv def is_chunked_body_complete(src: u.ByteSpan) -> Bool
+  if src.ptr == nil
+    return false
+  end
+  p = bitcast[Ptr[U8]](src.ptr)
+  pos: Usize = 0
+  while pos < src.len
+    le_opt = find_crlf_pos(src.ptr, src.len, pos)
+    if le_opt == nil
+      return false
+    end
+    line_end = le_opt
+    size_line = trim_bytes(u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, pos)), len: line_end - pos }, " \t")
+    semi_opt = find_scalar_in_span(size_line, 59)
+    semi = size_line.len
+    if semi_opt != nil
+      semi = semi_opt
+    end
+    hex_span = trim_bytes(u.ByteSpan { ptr: size_line.ptr, len: semi }, " \t")
+    if hex_span.len == 0
+      return false
+    end
+    clen_opt = parse_u64_radix(hex_span, 16)
+    if clen_opt == nil
+      return false
+    end
+    chunk_len = clen_opt.to_usize
+    pos = line_end + 2
+    if chunk_len == 0
+      if pos + 2 <= src.len and p[pos] == 13 and p[pos + 1] == 10
+        return true
+      end
+      if find_crlfcrlf_pos(src.ptr, src.len, pos) != nil
+        return true
+      end
+      return false
+    end
+    if pos + chunk_len + 2 > src.len
+      return false
+    end
+    pos += chunk_len + 2
+  end
+  false
+end
+
+@[nogc]
+priv def decode_chunked_body(src: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  if src.ptr == nil
+    out_len.* = 0
+    return dup_bytes_heap(nil, 0)
+  end
+  p = bitcast[Ptr[U8]](src.ptr)
+  out = HttpBuf {}
+  pos: Usize = 0
+  while pos < src.len
+    le_opt = find_crlf_pos(src.ptr, src.len, pos)
+    if le_opt == nil
+      break
+    end
+    line_end = le_opt
+    size_line = trim_bytes(u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(p, pos)), len: line_end - pos }, " \t")
+    semi_opt = find_scalar_in_span(size_line, 59)
+    semi = size_line.len
+    if semi_opt != nil
+      semi = semi_opt
+    end
+    hex_span = trim_bytes(u.ByteSpan { ptr: size_line.ptr, len: semi }, " \t")
+    if hex_span.len == 0
+      break
+    end
+    clen_opt = parse_u64_radix(hex_span, 16)
+    if clen_opt == nil
+      break
+    end
+    chunk_len = clen_opt.to_usize
+    pos = line_end + 2
+    if chunk_len == 0
+      break
+    end
+    if pos + chunk_len > src.len
+      _ = out.append_bytes(bitcast[Ptr[U8]?](u.ptr_add_u8(p, pos)), src.len - pos)
+      break
+    end
+    if !out.append_bytes(bitcast[Ptr[U8]?](u.ptr_add_u8(p, pos)), chunk_len)
+      out.free_buf()
+      out_len.* = 0
+      return nil
+    end
+    pos += chunk_len
+    if pos + 2 <= src.len and p[pos] == 13 and p[pos + 1] == 10
+      pos += 2
+    end
+  end
+  if out.ptr == nil
+    out_len.* = 0
+    return dup_bytes_heap(nil, 0)
+  end
+  out_len.* = out.len
+  out.ptr
+end
+
+@[nogc]
+priv def write_utf16_query_result(val: u.ByteSpan, out_buf_opt: Ptr[Void]?, out_len_opt: Ptr[U32]?) -> I32
+  needed_bytes = ((val.len + 1) * 2).to_u32
+  if out_len_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  len_ptr = bitcast[Ptr[U32]](out_len_opt)
+  if out_buf_opt == nil or len_ptr.* < needed_bytes
+    len_ptr.* = needed_bytes
+    os_thunks.thunk_set_last_error(error_insufficient_buffer)
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](out_buf_opt)
+  if val.ptr != nil and val.len > 0
+    vp = bitcast[Ptr[U8]](val.ptr)
+    i: Usize = 0
+    while i < val.len
+      dst[i] = vp[i].to_u16
+      i += 1
+    end
+  end
+  dst[val.len] = 0
+  len_ptr.* = (val.len * 2).to_u32
+  1
+end
+
+@[nogc]
+priv def write_all_transport(req: Ptr[WinHttpObj], data: Ptr[U8]?, data_len: Usize) -> Bool
+  if data_len == 0
+    return true
+  end
+  if data == nil
+    return false
+  end
+  dp = bitcast[Ptr[U8]](data)
+  off: Usize = 0
+  while off < data_len
+    if (&req.closed).atomic_load(u.ord_acquire) != 0
+      return false
+    end
+    rem_len = data_len - off
+    rem_ptr = u.ptr_add_u8(dp, off)
+    n: Isize = 0
+    if req.ssl != nil
+      s = bitcast[Ptr[Void]](req.ssl)
+      chunk_sz = u.min_usize(rem_len, 65536).to_i32
+      wf = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32) -> I32](g_ssl.ssl_write)
+      r = wf(s, rem_ptr, chunk_sz)
+      if r <= 0 and g_ssl.ssl_get_error != nil
+        ge = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_ssl.ssl_get_error)
+        ssl_err = ge(s, r)
+        if ssl_err == ssl_error_want_read or ssl_err == ssl_error_want_write
+          next
+        end
+      end
+      n = r.to_isize
+    else
+      fd = (&req.sock_fd).atomic_load(u.ord_acquire)
+      if fd < 0
+        return false
+      end
+      r = u.send(fd, rem_ptr, rem_len, 0)
+      if r < 0 and os_thunks.posix_errno() == 4
+        next
+      end
+      n = r
+    end
+    if n <= 0
+      return false
+    end
+    off += n.to_usize
+  end
+  true
+end
+
+@[nogc]
+priv def apply_redirect_location(req: Ptr[WinHttpObj], loc_raw: u.ByteSpan) -> Bool
+  loc = trim_bytes(loc_raw, " \t\r\n")
+  if loc.len == 0 or loc.ptr == nil
+    return false
+  end
+  lp = bitcast[Ptr[U8]](loc.ptr)
+  is_https = loc.len >= 8 and u.eql_icase(loc.ptr, 8, bitcast[Ptr[U8]?]("https://".cstr), 8)
+  is_http = loc.len >= 7 and u.eql_icase(loc.ptr, 7, bitcast[Ptr[U8]?]("http://".cstr), 7)
+  is_scheme_rel = loc.len >= 2 and lp[0] == 47 and lp[1] == 47
+
+  if is_https or is_http or is_scheme_rel
+    next_secure = req.secure
+    off: Usize = 2
+    if is_https
+      next_secure = true
+      off = 8
+    elsif is_http
+      next_secure = false
+      off = 7
+    end
+    if req.secure and !next_secure and req.redirect_policy == 1
+      return false
+    end
+    rest = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(lp, off)), len: loc.len - off }
+    rp = bitcast[Ptr[U8]](rest.ptr)
+    path_idx = rest.len
+    k: Usize = 0
+    while k < rest.len
+      ch_b = rp[k]
+      if ch_b == 47 or ch_b == 63 or ch_b == 35
+        path_idx = k
+        break
+      end
+      k += 1
+    end
+    if path_idx == 0
+      return false
+    end
+    authority = u.ByteSpan { ptr: rest.ptr, len: path_idx }
+    next_host = authority
+    next_port: U16 = 80
+    if next_secure
+      next_port = 443
+    end
+    if rp[0] == 91
+      rb_opt = find_scalar_in_span(authority, 93)
+      if rb_opt != nil
+        rb = rb_opt
+        next_host = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(rp, 1)), len: rb - 1 }
+        if rb + 1 < authority.len and rp[rb + 1] == 58
+          pspan = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(rp, rb + 2)), len: authority.len - (rb + 2) }
+          popt = parse_u64_radix(pspan, 10)
+          if popt != nil and popt <= 65535
+            next_port = popt.to_u16
+          end
+        end
+      end
+    else
+      colon_opt = last_index_scalar_in_span(authority, 58)
+      if colon_opt != nil
+        colon = colon_opt
+        pspan = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(rp, colon + 1)), len: authority.len - (colon + 1) }
+        popt = parse_u64_radix(pspan, 10)
+        if popt != nil and popt <= 65535
+          next_host = u.ByteSpan { ptr: rest.ptr, len: colon }
+          next_port = popt.to_u16
+        end
+      end
+    end
+
+    nh = u.min_usize(next_host.len, 255)
+    if nh > 0 and next_host.ptr != nil
+      u.copy_bytes(&req.host[0], bitcast[Ptr[U8]](next_host.ptr), nh)
+    end
+    req.host[nh] = 0
+    req.host_len = nh
+    req.port = next_port
+    req.secure = next_secure
+
+    tail = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(rp, path_idx)), len: rest.len - path_idx }
+    hash_opt = find_scalar_in_span(tail, 35)
+    clean_len = tail.len
+    if hash_opt != nil
+      clean_len = hash_opt
+    end
+    next_path_ptr: Ptr[U8]? = nil
+    next_path_len: Usize = 0
+    if clean_len == 0
+      next_path_ptr = dup_str_heap("/", &next_path_len)
+    elsif bitcast[Ptr[U8]](tail.ptr)[0] == 47
+      next_path_ptr = dup_bytes_heap(tail.ptr, clean_len)
+      next_path_len = clean_len
+    else
+      next_path_ptr = dup_with_leading_slash(bitcast[Ptr[U8]](tail.ptr), clean_len, &next_path_len)
+    end
+    if next_path_ptr == nil
+      return false
+    end
+    if req.path_ptr != nil
+      u.free(bitcast[Ptr[Void]?](req.path_ptr))
+    end
+    req.path_ptr = next_path_ptr
+    req.path_len = next_path_len
+    return true
+  end
+
+  hash_opt = find_scalar_in_span(loc, 35)
+  clean_len = loc.len
+  if hash_opt != nil
+    clean_len = hash_opt
+  end
+  next_path_ptr: Ptr[U8]? = nil
+  next_path_len: Usize = 0
+  if clean_len > 0 and lp[0] == 47
+    next_path_ptr = dup_bytes_heap(loc.ptr, clean_len)
+    next_path_len = clean_len
+  else
+    cur_span = u.ByteSpan { ptr: bitcast[Ptr[U8]?]("/".cstr), len: 1 }
+    if req.path_ptr != nil
+      cur_span = u.ByteSpan { ptr: req.path_ptr, len: req.path_len }
+    end
+    slash_opt = last_index_scalar_in_span(cur_span, 47)
+    slash: Usize = 0
+    if slash_opt != nil
+      slash = slash_opt
+    end
+    b = HttpBuf {}
+    if cur_span.ptr != nil and slash > 0
+      _ = b.append_bytes(cur_span.ptr, slash)
+    end
+    _ = b.append_byte(47)
+    if clean_len > 0
+      _ = b.append_bytes(loc.ptr, clean_len)
+    end
+    if b.ptr == nil
+      return false
+    end
+    next_path_ptr = b.ptr
+    next_path_len = b.len
+  end
+  if next_path_ptr == nil
+    return false
+  end
+  if req.path_ptr != nil
+    u.free(bitcast[Ptr[Void]?](req.path_ptr))
+  end
+  req.path_ptr = next_path_ptr
+  req.path_len = next_path_len
+  true
+end
+
+@[nogc]
+priv def perform_http_send(
+  req: Ptr[WinHttpObj],
+  extra_hdrs: u.ByteSpan,
+  opt_data: Ptr[U8]?,
+  opt_len: U32,
+  total_len: U32
+) -> I32
+  if (&req.closed).atomic_load(u.ord_acquire) != 0
+    os_thunks.thunk_set_last_error(error_winhttp_operation_cancelled)
+    return 0
+  end
+  winhttp_reset_transport(req)
+
+  eff_port: U16 = req.port
+  if eff_port == 0
+    if req.secure
+      eff_port = 443
+    else
+      eff_port = 80
+    end
+  end
+  port_buf = StaticArray[U8, 16].zero()
+  plen = u.fmt_u64_dec(&port_buf[0], 15, eff_port.to_u64)
+  port_buf[plen] = 0
+
+  host_z_opt = u.alloc_cstr(bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+  if host_z_opt == nil
+    os_thunks.thunk_set_last_error(8)
+    return 0
+  end
+  host_z = bitcast[Ptr[U8]](host_z_opt)
+
+  hints = AddrInfo {}
+  hints.ai_family = 0
+  hints.ai_socktype = 1
+  res_ptr: Ptr[Void]? = nil
+  if u.getaddrinfo(bitcast[Ptr[U8]?](host_z), bitcast[Ptr[U8]?](&port_buf[0]), bitcast[Ptr[Void]?](&hints), &res_ptr) != 0 or res_ptr == nil
+    u.free(bitcast[Ptr[Void]?](host_z))
+    u.write_str_fd(2, "vodka-winhttp: fail step=dns host=")
+    u.write_bytes_fd(2, bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+    u.write_str_fd(2, " port=")
+    u.write_u64_dec_fd(2, eff_port.to_u64)
+    u.write_str_fd(2, "\n")
+    os_thunks.thunk_set_last_error(error_winhttp_name_not_resolved)
+    return 0
+  end
+
+  fd: I32 = -1
+  last_connect_errno: I32 = 0
+  base_conn_ms = req.connect_timeout_ms
+  if base_conn_ms == 0
+    base_conn_ms = 15000
+  end
+
+  sol_socket: I32 = 1
+  so_sndtimeo: I32 = 21
+  so_rcvtimeo: I32 = 20
+  if Target.os == "freebsd"
+    sol_socket = 0xFFFF
+    so_sndtimeo = 0x1005
+    so_rcvtimeo = 0x1006
+  end
+
+  pass: I32 = 0
+  while pass < 2 and fd < 0
+    want_ipv4 = pass == 0
+    cur_ai = bitcast[Ptr[AddrInfo]?](res_ptr)
+    while cur_ai != nil
+      ai = bitcast[Ptr[AddrInfo]](cur_ai)
+      is_ipv4 = ai.ai_family == 2
+      if is_ipv4 == want_ipv4
+        if (&req.closed).atomic_load(u.ord_acquire) != 0
+          u.freeaddrinfo(res_ptr)
+          u.free(bitcast[Ptr[Void]?](host_z))
+          os_thunks.thunk_set_last_error(error_winhttp_operation_cancelled)
+          return 0
+        end
+        s = u.socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
+        if s >= 0
+          has_more = ai.ai_next != nil or want_ipv4
+          attempt_ms = base_conn_ms
+          if has_more and attempt_ms > 4000
+            attempt_ms = 4000
+          end
+          tv_conn = Timeval {
+            tv_sec: (attempt_ms / 1000).to_i64,
+            tv_usec: ((attempt_ms % 1000) * 1000).to_i64
+          }
+          _ = u.setsockopt(s, sol_socket, so_sndtimeo, bitcast[Ptr[Void]?](&tv_conn), sizeof[Timeval]().to_u32)
+          if ai.ai_addr != nil and u.connect(s, bitcast[Ptr[Void]](ai.ai_addr), ai.ai_addrlen) == 0
+            fd = s
+            break
+          end
+          last_connect_errno = os_thunks.posix_errno()
+          _ = u.close(s)
+        end
+      end
+      cur_ai = ai.ai_next
+    end
+    pass += 1
+  end
+  u.freeaddrinfo(res_ptr)
+
+  if fd < 0
+    u.free(bitcast[Ptr[Void]?](host_z))
+    u.write_str_fd(2, "vodka-winhttp: fail step=connect host=")
+    u.write_bytes_fd(2, bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+    u.write_str_fd(2, " port=")
+    u.write_u64_dec_fd(2, eff_port.to_u64)
+    u.write_str_fd(2, " errno=")
+    u.write_u64_dec_fd(2, max_i64(last_connect_errno.to_i64, 0).to_u64)
+    u.write_str_fd(2, "\n")
+    os_thunks.thunk_set_last_error(error_winhttp_cannot_connect)
+    return 0
+  end
+
+  tv_send = Timeval {
+    tv_sec: (req.send_timeout_ms / 1000).to_i64,
+    tv_usec: ((req.send_timeout_ms % 1000) * 1000).to_i64
+  }
+  tv_recv = Timeval {
+    tv_sec: (req.recv_timeout_ms / 1000).to_i64,
+    tv_usec: ((req.recv_timeout_ms % 1000) * 1000).to_i64
+  }
+  _ = u.setsockopt(fd, sol_socket, so_sndtimeo, bitcast[Ptr[Void]?](&tv_send), sizeof[Timeval]().to_u32)
+  _ = u.setsockopt(fd, sol_socket, so_rcvtimeo, bitcast[Ptr[Void]?](&tv_recv), sizeof[Timeval]().to_u32)
+  (&req.sock_fd).atomic_store(fd, u.ord_release)
+
+  if req.secure
+    if !ensure_ssl_loaded()
+      u.free(bitcast[Ptr[Void]?](host_z))
+      u.write_str_fd(2, "vodka-winhttp: fail step=ssl_load host=")
+      u.write_bytes_fd(2, bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+      u.write_str_fd(2, " port=")
+      u.write_u64_dec_fd(2, eff_port.to_u64)
+      u.write_str_fd(2, "\n")
+      winhttp_reset_transport(req)
+      os_thunks.thunk_set_last_error(error_winhttp_secure_failure)
+      return 0
+    end
+    tcm = bitcast[@[nogc] Fn() -> Ptr[Void]?](g_ssl.tls_client_method)
+    ctx_new = bitcast[@[nogc] Fn(Ptr[Void]?) -> Ptr[Void]?](g_ssl.ctx_new)
+    ctx_opt = ctx_new(tcm())
+    if ctx_opt == nil
+      u.free(bitcast[Ptr[Void]?](host_z))
+      u.write_str_fd(2, "vodka-winhttp: fail step=ssl_ctx host=")
+      u.write_bytes_fd(2, bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+      u.write_str_fd(2, " port=")
+      u.write_u64_dec_fd(2, eff_port.to_u64)
+      u.write_str_fd(2, "\n")
+      winhttp_reset_transport(req)
+      os_thunks.thunk_set_last_error(error_winhttp_secure_failure)
+      return 0
+    end
+    ctx = bitcast[Ptr[Void]](ctx_opt)
+    if g_ssl.ctx_ctrl != nil
+      ctx_ctrl = bitcast[@[nogc] Fn(Ptr[Void], I32, Isize, Ptr[Void]?) -> Isize](g_ssl.ctx_ctrl)
+      _ = ctx_ctrl(ctx, ssl_ctrl_mode, ssl_mode_auto_retry, nil)
+    end
+    ssl_new = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[Void]?](g_ssl.ssl_new)
+    ssl_opt = ssl_new(ctx)
+    if ssl_opt == nil
+      u.free(bitcast[Ptr[Void]?](host_z))
+      if g_ssl.ctx_free != nil
+        ctx_free = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ssl.ctx_free)
+        ctx_free(ctx)
+      end
+      winhttp_reset_transport(req)
+      os_thunks.thunk_set_last_error(error_winhttp_secure_failure)
+      return 0
+    end
+    ssl = bitcast[Ptr[Void]](ssl_opt)
+    set_fd = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_ssl.ssl_set_fd)
+    _ = set_fd(ssl, fd)
+    if g_ssl.ssl_ctrl != nil
+      sctrl = bitcast[@[nogc] Fn(Ptr[Void], I32, Isize, Ptr[Void]?) -> Isize](g_ssl.ssl_ctrl)
+      _ = sctrl(ssl, ssl_ctrl_set_tlsext_hostname, 0, bitcast[Ptr[Void]?](host_z))
+    end
+    sconn = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_ssl.ssl_connect)
+    conn_rc = sconn(ssl)
+    if conn_rc <= 0
+      u.free(bitcast[Ptr[Void]?](host_z))
+      if g_ssl.ssl_free != nil
+        sfree = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ssl.ssl_free)
+        sfree(ssl)
+      end
+      if g_ssl.ctx_free != nil
+        cfree = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_ssl.ctx_free)
+        cfree(ctx)
+      end
+      winhttp_reset_transport(req)
+      os_thunks.thunk_set_last_error(error_winhttp_secure_failure)
+      return 0
+    end
+    req.ssl_ctx = ctx_opt
+    req.ssl = ssl_opt
+  end
+  u.free(bitcast[Ptr[Void]?](host_z))
+
+  req_buf = HttpBuf {}
+  ok_buf = req_buf.append_bytes(bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len)
+  ok_buf = ok_buf and req_buf.append_str(" ")
+  if req.path_ptr != nil and req.path_len > 0
+    ok_buf = ok_buf and req_buf.append_bytes(req.path_ptr, req.path_len)
+  else
+    ok_buf = ok_buf and req_buf.append_str("/")
+  end
+  ok_buf = ok_buf and req_buf.append_str(" HTTP/1.1\r\n")
+  if !ok_buf
+    req_buf.free_buf()
+    os_thunks.thunk_set_last_error(8)
+    return 0
+  end
+
+  if !contains_header_icase(extra_hdrs, "Host")
+    default_port: U16 = 80
+    if req.secure
+      default_port = 443
+    end
+    _ = req_buf.append_str("Host: ")
+    _ = req_buf.append_bytes(bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+    if eff_port != default_port
+      _ = req_buf.append_str(":")
+      _ = req_buf.append_u64_dec(eff_port.to_u64)
+    end
+    _ = req_buf.append_str("\r\n")
+  end
+  if !contains_header_icase(extra_hdrs, "User-Agent")
+    _ = req_buf.append_str("User-Agent: ")
+    if req.user_agent_len > 0
+      _ = req_buf.append_bytes(bitcast[Ptr[U8]?](&req.user_agent[0]), req.user_agent_len)
+    else
+      _ = req_buf.append_str("WinHTTP")
+    end
+    _ = req_buf.append_str("\r\n")
+  end
+  if !contains_header_icase(extra_hdrs, "Connection")
+    _ = req_buf.append_str("Connection: close\r\n")
+  end
+
+  body_total = max_u32(total_len, opt_len)
+  has_body_verb = u.eql_icase(bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len, bitcast[Ptr[U8]?]("POST".cstr), 4)
+  if !has_body_verb
+    has_body_verb = u.eql_icase(bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len, bitcast[Ptr[U8]?]("PUT".cstr), 3)
+  end
+  if !has_body_verb
+    has_body_verb = u.eql_icase(bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len, bitcast[Ptr[U8]?]("PATCH".cstr), 5)
+  end
+  if (body_total > 0 or has_body_verb) and !contains_header_icase(extra_hdrs, "Content-Length")
+    _ = req_buf.append_str("Content-Length: ")
+    _ = req_buf.append_u64_dec(body_total.to_u64)
+    _ = req_buf.append_str("\r\n")
+  end
+  if extra_hdrs.len > 0 and extra_hdrs.ptr != nil
+    _ = req_buf.append_bytes(extra_hdrs.ptr, extra_hdrs.len)
+  end
+  _ = req_buf.append_str("\r\n")
+
+  if !write_all_transport(req, req_buf.ptr, req_buf.len)
+    req_buf.free_buf()
+    winhttp_reset_transport(req)
+    os_thunks.thunk_set_last_error(error_winhttp_connection_error)
+    return 0
+  end
+  req_buf.free_buf()
+
+  if opt_data != nil and opt_len > 0
+    if !write_all_transport(req, opt_data, opt_len.to_usize)
+      winhttp_reset_transport(req)
+      os_thunks.thunk_set_last_error(error_winhttp_connection_error)
+      return 0
+    end
+  end
+  1
+end
+
+@[nogc]
+priv def read_single_http_response(req: Ptr[WinHttpObj]) -> I32
+  fd_check = (&req.sock_fd).atomic_load(u.ord_acquire)
+  if fd_check < 0 and req.ssl == nil
+    os_thunks.thunk_set_last_error(error_winhttp_connection_error)
+    return 0
+  end
+  raw = HttpBuf {}
+  buf = StaticArray[U8, 4096].zero()
+  response_complete = false
+  has_cl = false
+  parsed_content_length: Usize = 0
+
+  while true
+    while true
+      sep_opt = find_crlfcrlf_pos(raw.ptr, raw.len, 0)
+      if sep_opt == nil
+        break
+      end
+      sep = sep_opt
+      rp = bitcast[Ptr[U8]](raw.ptr)
+      hdr_part = u.ByteSpan { ptr: raw.ptr, len: sep + 2 }
+      st_code = parse_http_status_code(hdr_part)
+      if st_code >= 100 and st_code < 200
+        raw.remove_prefix(sep + 4)
+        next
+      end
+      body_part = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(rp, sep + 4)), len: raw.len - (sep + 4) }
+      no_body = st_code == 204 or st_code == 304
+      if !no_body
+        no_body = u.eql_icase(bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len, bitcast[Ptr[U8]?]("HEAD".cstr), 4)
+      end
+      if no_body
+        response_complete = true
+      elsif has_chunked_transfer_encoding(hdr_part)
+        if is_chunked_body_complete(body_part)
+          response_complete = true
+        end
+      else
+        cl_opt = find_header_value_icase_lit(hdr_part, "Content-Length")
+        if cl_opt != nil
+          parsed_opt = parse_u64_radix(cl_opt, 10)
+          if parsed_opt != nil
+            has_cl = true
+            parsed_content_length = parsed_opt.to_usize
+            if body_part.len >= parsed_content_length
+              response_complete = true
+            end
+          end
+        end
+      end
+      break
+    end
+    if response_complete
+      break
+    end
+    if (&req.closed).atomic_load(u.ord_acquire) != 0
+      break
+    end
+
+    n: Isize = 0
+    if req.ssl != nil
+      s = bitcast[Ptr[Void]](req.ssl)
+      rf = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32) -> I32](g_ssl.ssl_read)
+      r = rf(s, &buf[0], 4096)
+      if r <= 0 and g_ssl.ssl_get_error != nil
+        ge = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_ssl.ssl_get_error)
+        ssl_err = ge(s, r)
+        if (ssl_err == ssl_error_want_read or ssl_err == ssl_error_want_write) and (&req.closed).atomic_load(u.ord_acquire) == 0
+          next
+        end
+      end
+      n = r.to_isize
+    else
+      fd = (&req.sock_fd).atomic_load(u.ord_acquire)
+      if fd < 0
+        break
+      end
+      r = u.recv(fd, &buf[0], 4096, 0)
+      if r < 0 and os_thunks.posix_errno() == 4 and (&req.closed).atomic_load(u.ord_acquire) == 0
+        next
+      end
+      n = r
+    end
+    if n <= 0
+      break
+    end
+    if !raw.append_bytes(bitcast[Ptr[U8]?](&buf[0]), n.to_usize)
+      break
+    end
+    if raw.len > 16 * 1024 * 1024
+      break
+    end
+  end
+
+  if (&req.closed).atomic_load(u.ord_acquire) != 0
+    raw.free_buf()
+    os_thunks.thunk_set_last_error(error_winhttp_operation_cancelled)
+    return 0
+  end
+  if raw.len == 0
+    raw.free_buf()
+    os_thunks.thunk_set_last_error(error_winhttp_timeout)
+    return 0
+  end
+
+  rp = bitcast[Ptr[U8]](raw.ptr)
+  header_end_opt = find_crlfcrlf_pos(raw.ptr, raw.len, 0)
+  hdr_len = raw.len
+  body_off = raw.len
+  if header_end_opt != nil
+    hdr_len = header_end_opt + 2
+    body_off = header_end_opt + 4
+  end
+  hdr_slice = u.ByteSpan { ptr: raw.ptr, len: hdr_len }
+  body_len = raw.len - body_off
+  body_ptr: Ptr[U8]? = bitcast[Ptr[U8]?](u.ptr_add_u8(rp, body_off))
+
+  req.status_code = parse_http_status_code(hdr_slice)
+  req.resp_status_text_len = 0
+  sl_end_opt = find_crlf_pos(hdr_slice.ptr, hdr_slice.len, 0)
+  sl_end = hdr_slice.len
+  if sl_end_opt != nil
+    sl_end = sl_end_opt
+  end
+  status_line = u.ByteSpan { ptr: hdr_slice.ptr, len: sl_end }
+  sp1_opt = find_scalar_in_span(status_line, 32)
+  if sp1_opt != nil
+    sp1 = sp1_opt
+    after_ver = trim_start_spaces(u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(rp, sp1 + 1)), len: sl_end - (sp1 + 1) })
+    if after_ver.len >= 3 and after_ver.ptr != nil
+      ap = bitcast[Ptr[U8]](after_ver.ptr)
+      reason = trim_bytes(u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(ap, 3)), len: after_ver.len - 3 }, " \t")
+      rn = u.min_usize(reason.len, 63)
+      if rn > 0 and reason.ptr != nil
+        u.copy_bytes(&req.resp_status_text[0], bitcast[Ptr[U8]](reason.ptr), rn)
+      end
+      req.resp_status_text_len = rn
+    end
+  end
+
+  if req.resp_raw_headers_ptr != nil
+    u.free(bitcast[Ptr[Void]?](req.resp_raw_headers_ptr))
+  end
+  req.resp_raw_headers_ptr = dup_bytes_heap(hdr_slice.ptr, hdr_slice.len)
+  if req.resp_raw_headers_ptr != nil
+    req.resp_raw_headers_len = hdr_slice.len
+  else
+    req.resp_raw_headers_len = 0
+  end
+
+  is_chunked = has_chunked_transfer_encoding(hdr_slice)
+  if !is_chunked and has_cl and body_len > parsed_content_length
+    body_len = parsed_content_length
+  end
+  if req.resp_body_ptr != nil
+    u.free(bitcast[Ptr[Void]?](req.resp_body_ptr))
+    req.resp_body_ptr = nil
+    req.resp_body_len = 0
+  end
+  if is_chunked
+    dec_len: Usize = 0
+    dec_ptr = decode_chunked_body(u.ByteSpan { ptr: body_ptr, len: body_len }, &dec_len)
+    if dec_ptr != nil
+      req.resp_body_ptr = dec_ptr
+      req.resp_body_len = dec_len
+    else
+      req.resp_body_ptr = dup_bytes_heap(body_ptr, body_len)
+      if req.resp_body_ptr != nil
+        req.resp_body_len = body_len
+      end
+    end
+  else
+    req.resp_body_ptr = dup_bytes_heap(body_ptr, body_len)
+    if req.resp_body_ptr != nil
+      req.resp_body_len = body_len
+    end
+  end
+  req.resp_pos = 0
+
+  if trace_http_enabled()
+    u.write_str_fd(2, "vodka-winhttp: ")
+    u.write_bytes_fd(2, bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len)
+    u.write_str_fd(2, " ")
+    u.write_bytes_fd(2, bitcast[Ptr[U8]?](&req.host[0]), req.host_len)
+    u.write_str_fd(2, ":")
+    u.write_u64_dec_fd(2, req.port.to_u64)
+    if req.path_ptr != nil and req.path_len > 0
+      u.write_bytes_fd(2, req.path_ptr, req.path_len)
+    else
+      u.write_str_fd(2, "/")
+    end
+    u.write_str_fd(2, " -> ")
+    u.write_u64_dec_fd(2, req.status_code.to_u64)
+    u.write_str_fd(2, " (")
+    u.write_u64_dec_fd(2, req.resp_body_len.to_u64)
+    u.write_str_fd(2, " bytes)\n")
+  end
+
+  raw.free_buf()
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_open(
+  agent_w: Ptr[U16]?,
+  _access_type: U32,
+  _proxy: Ptr[U16]?,
+  _proxy_bypass: Ptr[U16]?,
+  _flags: U32
+) -> Usize
+  o_opt = winhttp_new(winhttp_kind_session)
+  if o_opt == nil
+    os_thunks.thunk_set_last_error(8)
+    return 0
+  end
+  o = bitcast[Ptr[WinHttpObj]](o_opt)
+  if agent_w != nil
+    ua_len: Usize = 0
+    ua_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](agent_w), &ua_len)
+    if ua_opt != nil
+      n = u.min_usize(ua_len, 127)
+      if n > 0
+        u.copy_bytes(&o.user_agent[0], bitcast[Ptr[U8]](ua_opt), n)
+      end
+      o.user_agent_len = n
+      u.free(bitcast[Ptr[Void]?](ua_opt))
+    end
+  end
+  bitcast[Usize](o)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_connect(h_sess: Usize, host_w_opt: Ptr[U16]?, port: U16, _reserved: U32) -> Usize
+  if host_w_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  utf8_len: Usize = 0
+  utf8_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](host_w_opt), &utf8_len)
+  if utf8_opt == nil
+    os_thunks.thunk_set_last_error(8)
+    return 0
+  end
+  o_opt = winhttp_new(winhttp_kind_connect)
+  if o_opt == nil
+    u.free(bitcast[Ptr[Void]?](utf8_opt))
+    os_thunks.thunk_set_last_error(8)
+    return 0
+  end
+  o = bitcast[Ptr[WinHttpObj]](o_opt)
+  o.port = port
+  if h_sess != 0
+    sess = bitcast[Ptr[WinHttpObj]](h_sess)
+    if sess.user_agent_len > 0
+      u.copy_bytes(&o.user_agent[0], &sess.user_agent[0], sess.user_agent_len)
+    end
+    o.user_agent_len = sess.user_agent_len
+    o.connect_timeout_ms = sess.connect_timeout_ms
+    o.send_timeout_ms = sess.send_timeout_ms
+    o.recv_timeout_ms = sess.recv_timeout_ms
+    o.redirect_policy = sess.redirect_policy
+  end
+  n = u.min_usize(utf8_len, 255)
+  if n > 0
+    u.copy_bytes(&o.host[0], bitcast[Ptr[U8]](utf8_opt), n)
+  end
+  o.host_len = n
+  u.free(bitcast[Ptr[Void]?](utf8_opt))
+  bitcast[Usize](o)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_open_request(
+  h_conn: Usize,
+  verb_w: Ptr[U16]?,
+  path_w: Ptr[U16]?,
+  _ver: Ptr[U16]?,
+  _ref: Ptr[U16]?,
+  _accept: Ptr[Void]?,
+  flags: U32
+) -> Usize
+  if h_conn == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  conn = bitcast[Ptr[WinHttpObj]](h_conn)
+  o_opt = winhttp_new(winhttp_kind_request)
+  if o_opt == nil
+    os_thunks.thunk_set_last_error(8)
+    return 0
+  end
+  o = bitcast[Ptr[WinHttpObj]](o_opt)
+  is_secure = (flags & 0x00800000) != 0
+  eff_port: U16 = conn.port
+  if eff_port == 0
+    if is_secure
+      eff_port = 443
+    else
+      eff_port = 80
+    end
+  end
+  if conn.user_agent_len > 0
+    u.copy_bytes(&o.user_agent[0], &conn.user_agent[0], conn.user_agent_len)
+  end
+  o.user_agent_len = conn.user_agent_len
+  if conn.host_len > 0
+    u.copy_bytes(&o.host[0], &conn.host[0], conn.host_len)
+  end
+  o.host_len = conn.host_len
+  o.port = eff_port
+  o.secure = is_secure
+  o.connect_timeout_ms = conn.connect_timeout_ms
+  o.send_timeout_ms = conn.send_timeout_ms
+  o.recv_timeout_ms = conn.recv_timeout_ms
+  o.redirect_policy = conn.redirect_policy
+
+  verb_len: Usize = 0
+  verb_u: Ptr[U8]? = nil
+  if verb_w != nil
+    verb_u = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](verb_w), &verb_len)
+  end
+  if verb_u != nil and verb_len > 0
+    vn = u.min_usize(verb_len, 15)
+    u.copy_bytes(&o.verb[0], bitcast[Ptr[U8]](verb_u), vn)
+    o.verb_len = vn
+  else
+    u.copy_bytes(&o.verb[0], bitcast[Ptr[U8]]("GET".cstr), 3)
+    o.verb_len = 3
+  end
+  if verb_u != nil
+    u.free(bitcast[Ptr[Void]?](verb_u))
+  end
+
+  if path_w != nil
+    plen: Usize = 0
+    p_u = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](path_w), &plen)
+    if p_u != nil and plen > 0
+      pp = bitcast[Ptr[U8]](p_u)
+      if pp[0] == 47
+        o.path_ptr = dup_bytes_heap(p_u, plen)
+        if o.path_ptr != nil
+          o.path_len = plen
+        end
+      else
+        olen: Usize = 0
+        o.path_ptr = dup_with_leading_slash(pp, plen, &olen)
+        o.path_len = olen
+      end
+    end
+    if p_u != nil
+      u.free(bitcast[Ptr[Void]?](p_u))
+    end
+  end
+  if o.path_ptr == nil
+    olen: Usize = 0
+    o.path_ptr = dup_str_heap("/", &olen)
+    o.path_len = olen
+  end
+  bitcast[Usize](o)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_set_option(h: Usize, option: U32, buf_opt: Ptr[Void]?, buf_len: U32) -> I32
+  if h != 0 and buf_opt != nil and buf_len >= 4
+    o = bitcast[Ptr[WinHttpObj]](h)
+    val = bitcast[Ptr[U32]](buf_opt).*
+    if option == 3
+      o.connect_timeout_ms = val
+    elsif option == 5
+      o.send_timeout_ms = val
+    elsif option == 6
+      o.recv_timeout_ms = val
+    elsif option == 88
+      o.redirect_policy = val
+    end
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_query_option(h: Usize, option: U32, buf_opt: Ptr[Void]?, buf_len_opt: Ptr[U32]?) -> I32
+  if h == 0 or buf_len_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  o = bitcast[Ptr[WinHttpObj]](h)
+  lp = bitcast[Ptr[U32]](buf_len_opt)
+  if option == 3 or option == 5 or option == 6 or option == 88
+    if buf_opt == nil or lp.* < 4
+      lp.* = 4
+      os_thunks.thunk_set_last_error(error_insufficient_buffer)
+      return 0
+    end
+    out_val = o.redirect_policy
+    if option == 3
+      out_val = o.connect_timeout_ms
+    elsif option == 5
+      out_val = o.send_timeout_ms
+    elsif option == 6
+      out_val = o.recv_timeout_ms
+    end
+    bitcast[Ptr[U32]](buf_opt).* = out_val
+    lp.* = 4
+    return 1
+  end
+  lp.* = 0
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_set_timeouts(h: Usize, _resolve_ms: I32, connect_ms: I32, send_ms: I32, recv_ms: I32) -> I32
+  if h != 0
+    o = bitcast[Ptr[WinHttpObj]](h)
+    if connect_ms > 0
+      o.connect_timeout_ms = connect_ms.to_u32
+    end
+    if send_ms > 0
+      o.send_timeout_ms = send_ms.to_u32
+    end
+    if recv_ms > 0
+      o.recv_timeout_ms = recv_ms.to_u32
+    end
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_add_request_headers(h_req: Usize, headers_w_opt: Ptr[U16]?, headers_len: U32, _mod: U32) -> I32
+  if h_req == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  if headers_w_opt == nil or headers_len == 0
+    return 1
+  end
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  add_len: Usize = 0
+  add_ptr = utf16_slice_to_utf8_alloc(bitcast[Ptr[U16]](headers_w_opt), headers_len, &add_len)
+  if add_ptr == nil
+    return 0
+  end
+  trimmed = trim_bytes(u.ByteSpan { ptr: add_ptr, len: add_len }, "\r\n")
+  if trimmed.len == 0
+    u.free(bitcast[Ptr[Void]?](add_ptr))
+    return 1
+  end
+  combined = HttpBuf {}
+  if req.req_headers_ptr != nil and req.req_headers_len > 0
+    if !combined.append_bytes(req.req_headers_ptr, req.req_headers_len)
+      combined.free_buf()
+      u.free(bitcast[Ptr[Void]?](add_ptr))
+      return 0
+    end
+  end
+  if !combined.append_bytes(trimmed.ptr, trimmed.len) or !combined.append_str("\r\n")
+    combined.free_buf()
+    u.free(bitcast[Ptr[Void]?](add_ptr))
+    return 0
+  end
+  u.free(bitcast[Ptr[Void]?](add_ptr))
+  if req.req_headers_ptr != nil
+    u.free(bitcast[Ptr[Void]?](req.req_headers_ptr))
+  end
+  req.req_headers_ptr = combined.ptr
+  req.req_headers_len = combined.len
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_send_request(
+  h_req: Usize,
+  headers_w_opt: Ptr[U16]?,
+  headers_len: U32,
+  opt_data: Ptr[U8]?,
+  opt_len: U32,
+  total_len: U32,
+  _ctx: Usize
+) -> I32
+  if h_req == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  winhttp_retain(req)
+  defer winhttp_release(req)
+
+  extra_hdrs = HttpBuf {}
+  if req.req_headers_ptr != nil and req.req_headers_len > 0
+    _ = extra_hdrs.append_bytes(req.req_headers_ptr, req.req_headers_len)
+  end
+  if headers_w_opt != nil and headers_len != 0
+    hlen: Usize = 0
+    hptr = utf16_slice_to_utf8_alloc(bitcast[Ptr[U16]](headers_w_opt), headers_len, &hlen)
+    if hptr != nil
+      tr = trim_bytes(u.ByteSpan { ptr: hptr, len: hlen }, "\r\n")
+      if tr.len > 0
+        _ = extra_hdrs.append_bytes(tr.ptr, tr.len)
+        _ = extra_hdrs.append_str("\r\n")
+      end
+      u.free(bitcast[Ptr[Void]?](hptr))
+    end
+  end
+
+  if req.saved_extra_hdrs_ptr != nil
+    u.free(bitcast[Ptr[Void]?](req.saved_extra_hdrs_ptr))
+    req.saved_extra_hdrs_ptr = nil
+    req.saved_extra_hdrs_len = 0
+  end
+  if extra_hdrs.len > 0
+    req.saved_extra_hdrs_ptr = dup_bytes_heap(extra_hdrs.ptr, extra_hdrs.len)
+    if req.saved_extra_hdrs_ptr != nil
+      req.saved_extra_hdrs_len = extra_hdrs.len
+    end
+  end
+
+  if req.saved_body_ptr != nil
+    u.free(bitcast[Ptr[Void]?](req.saved_body_ptr))
+    req.saved_body_ptr = nil
+    req.saved_body_len = 0
+  end
+  if opt_data != nil and opt_len > 0 and opt_len <= 2 * 1024 * 1024
+    req.saved_body_ptr = dup_bytes_heap(opt_data, opt_len.to_usize)
+    if req.saved_body_ptr != nil
+      req.saved_body_len = opt_len.to_usize
+    end
+  end
+
+  res = perform_http_send(req, extra_hdrs.as_span(), opt_data, opt_len, total_len)
+  extra_hdrs.free_buf()
+  res
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_write_data(
+  h_req: Usize,
+  buf_opt: Ptr[U8]?,
+  to_write: U32,
+  out_written_opt: Ptr[U32]?
+) -> I32
+  if h_req == 0 or buf_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  winhttp_retain(req)
+  defer winhttp_release(req)
+
+  if to_write == 0
+    if out_written_opt != nil
+      bitcast[Ptr[U32]](out_written_opt).* = 0
+    end
+    return 1
+  end
+  if !write_all_transport(req, buf_opt, to_write.to_usize)
+    os_thunks.thunk_set_last_error(error_winhttp_connection_error)
+    return 0
+  end
+  if out_written_opt != nil
+    bitcast[Ptr[U32]](out_written_opt).* = to_write
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_receive_response(h_req: Usize, _reserved: Ptr[Void]?) -> I32
+  if h_req == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  winhttp_retain(req)
+  defer winhttp_release(req)
+
+  redirects: U32 = 0
+  while true
+    if read_single_http_response(req) == 0
+      return 0
+    end
+    sc = req.status_code
+    is_redirect = sc == 301 or sc == 302 or sc == 303 or sc == 307 or sc == 308
+    if !is_redirect or req.redirect_policy == 0 or redirects >= 10
+      return 1
+    end
+    if req.resp_raw_headers_ptr == nil
+      return 1
+    end
+    hdrs = u.ByteSpan { ptr: req.resp_raw_headers_ptr, len: req.resp_raw_headers_len }
+    loc_opt = find_header_value_icase_lit(hdrs, "Location")
+    if loc_opt == nil
+      return 1
+    end
+    loc = loc_opt
+    loc_copy = dup_bytes_heap(loc.ptr, loc.len)
+    if loc_copy == nil
+      return 1
+    end
+    applied = apply_redirect_location(req, u.ByteSpan { ptr: loc_copy, len: loc.len })
+    u.free(bitcast[Ptr[Void]?](loc_copy))
+    if !applied
+      return 1
+    end
+    redirects += 1
+
+    # Per WinHTTP spec: 301/302/303 change POST -> GET and drop body; 307/308 preserve verb & body.
+    send_body: Ptr[U8]? = nil
+    send_body_len: U32 = 0
+    if req.status_code == 307 or req.status_code == 308
+      if req.saved_body_ptr != nil
+        send_body = req.saved_body_ptr
+        send_body_len = req.saved_body_len.to_u32
+      end
+    elsif u.eql_icase(bitcast[Ptr[U8]?](&req.verb[0]), req.verb_len, bitcast[Ptr[U8]?]("POST".cstr), 4)
+      u.copy_bytes(&req.verb[0], bitcast[Ptr[U8]]("GET".cstr), 3)
+      req.verb[3] = 0
+      req.verb_len = 3
+    end
+    saved_hdrs = u.ByteSpan { ptr: req.saved_extra_hdrs_ptr, len: req.saved_extra_hdrs_len }
+    if perform_http_send(req, saved_hdrs, send_body, send_body_len, send_body_len) == 0
+      return 0
+    end
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_query_data_available(h_req: Usize, out_avail_opt: Ptr[U32]?) -> I32
+  if out_avail_opt == nil or h_req == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  out = bitcast[Ptr[U32]](out_avail_opt)
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  winhttp_retain(req)
+  defer winhttp_release(req)
+
+  if req.resp_body_ptr == nil
+    out.* = 0
+    return 1
+  end
+  out.* = sub_sat_usize(req.resp_body_len, req.resp_pos).to_u32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_read_data(
+  h_req: Usize,
+  out_buf_opt: Ptr[U8]?,
+  to_read: U32,
+  out_read_opt: Ptr[U32]?
+) -> I32
+  if out_buf_opt == nil or h_req == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](out_buf_opt)
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  winhttp_retain(req)
+  defer winhttp_release(req)
+
+  if req.resp_body_ptr == nil
+    if out_read_opt != nil
+      bitcast[Ptr[U32]](out_read_opt).* = 0
+    end
+    return 1
+  end
+  rem = sub_sat_usize(req.resp_body_len, req.resp_pos)
+  n = u.min_usize(rem, to_read.to_usize)
+  if n > 0
+    bp = bitcast[Ptr[U8]](req.resp_body_ptr)
+    u.copy_bytes(dst, u.ptr_add_u8(bp, req.resp_pos), n)
+  end
+  req.resp_pos += n
+  if out_read_opt != nil
+    bitcast[Ptr[U32]](out_read_opt).* = n.to_u32
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_query_headers(
+  h_req: Usize,
+  info_level: U32,
+  name_w_opt: Ptr[U16]?,
+  out_buf_opt: Ptr[Void]?,
+  out_len_opt: Ptr[U32]?,
+  _idx: Ptr[U32]?
+) -> I32
+  if h_req == 0
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  req = bitcast[Ptr[WinHttpObj]](h_req)
+  winhttp_retain(req)
+  defer winhttp_release(req)
+
+  query_id = info_level & 0xFFFF
+  want_number = (info_level & 0x20000000) != 0
+  hdrs = u.ByteSpan { ptr: req.resp_raw_headers_ptr, len: req.resp_raw_headers_len }
+
+  if query_id == 19
+    if want_number
+      if out_len_opt == nil
+        return 0
+      end
+      lp = bitcast[Ptr[U32]](out_len_opt)
+      if out_buf_opt == nil or lp.* < 4
+        lp.* = 4
+        os_thunks.thunk_set_last_error(error_insufficient_buffer)
+        return 0
+      end
+      bitcast[Ptr[U32]](out_buf_opt).* = req.status_code
+      lp.* = 4
+      return 1
+    end
+    num_buf = StaticArray[U8, 16].zero()
+    nlen = u.fmt_u64_dec(&num_buf[0], 16, req.status_code.to_u64)
+    return write_utf16_query_result(u.ByteSpan { ptr: bitcast[Ptr[U8]?](&num_buf[0]), len: nlen }, out_buf_opt, out_len_opt)
+  elsif query_id == 20
+    st_span = u.ByteSpan { ptr: bitcast[Ptr[U8]?]("OK".cstr), len: 2 }
+    if req.resp_status_text_len > 0
+      st_span = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&req.resp_status_text[0]), len: req.resp_status_text_len }
+    end
+    return write_utf16_query_result(st_span, out_buf_opt, out_len_opt)
+  elsif query_id == 1
+    val_opt = find_header_value_icase_lit(hdrs, "Content-Type")
+    if val_opt == nil
+      os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+      return 0
+    end
+    return write_utf16_query_result(val_opt, out_buf_opt, out_len_opt)
+  elsif query_id == 5
+    cl_num: U32 = req.resp_body_len.to_u32
+    hdr_val = find_header_value_icase_lit(hdrs, "Content-Length")
+    if hdr_val != nil
+      parsed = parse_u64_radix(hdr_val, 10)
+      if parsed != nil
+        cl_num = parsed.to_u32
+      end
+    end
+    if want_number
+      if out_len_opt == nil
+        return 0
+      end
+      lp = bitcast[Ptr[U32]](out_len_opt)
+      if out_buf_opt == nil or lp.* < 4
+        lp.* = 4
+        os_thunks.thunk_set_last_error(error_insufficient_buffer)
+        return 0
+      end
+      bitcast[Ptr[U32]](out_buf_opt).* = cl_num
+      lp.* = 4
+      return 1
+    end
+    num_buf = StaticArray[U8, 24].zero()
+    nlen = u.fmt_u64_dec(&num_buf[0], 24, cl_num.to_u64)
+    return write_utf16_query_result(u.ByteSpan { ptr: bitcast[Ptr[U8]?](&num_buf[0]), len: nlen }, out_buf_opt, out_len_opt)
+  elsif query_id == 21 or query_id == 22
+    return write_utf16_query_result(hdrs, out_buf_opt, out_len_opt)
+  elsif query_id == 33
+    val_opt = find_header_value_icase_lit(hdrs, "Location")
+    if val_opt == nil
+      os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+      return 0
+    end
+    return write_utf16_query_result(val_opt, out_buf_opt, out_len_opt)
+  elsif query_id == 43
+    val_opt = find_header_value_icase_lit(hdrs, "Set-Cookie")
+    if val_opt == nil
+      os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+      return 0
+    end
+    return write_utf16_query_result(val_opt, out_buf_opt, out_len_opt)
+  elsif query_id == 65535
+    if name_w_opt == nil
+      os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+      return 0
+    end
+    nlen: Usize = 0
+    name_u8 = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_w_opt), &nlen)
+    if name_u8 == nil
+      os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+      return 0
+    end
+    val_opt = find_header_value_icase(hdrs, u.ByteSpan { ptr: name_u8, len: nlen })
+    u.free(bitcast[Ptr[Void]?](name_u8))
+    if val_opt == nil
+      os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+      return 0
+    end
+    return write_utf16_query_result(val_opt, out_buf_opt, out_len_opt)
+  end
+
+  os_thunks.thunk_set_last_error(error_winhttp_header_not_found)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_win_http_close_handle(h: Usize) -> I32
+  if h == 0
+    return 0
+  end
+  o = bitcast[Ptr[WinHttpObj]](h)
+  (&o.closed).atomic_store(1.to_u32, u.ord_release)
+  fd = (&o.sock_fd).atomic_load(u.ord_acquire)
+  if fd >= 0
+    _ = u.shutdown(fd, 2)
+  end
+  winhttp_release(o)
+  1
+end
+
+# ============================================================================
+# Part 4: SystemInfo, Time, UTF-8/UTF-16, FileMapping, and MinGW/UCRT Runtime
+# ============================================================================
+
+@[repr(C)]
+struct SystemInfo
+  w_processor_architecture: U16
+  w_reserved: U16
+  dw_page_size: U32
+  lp_minimum_application_address: Usize
+  lp_maximum_application_address: Usize
+  dw_active_processor_mask: Usize
+  dw_number_of_processors: U32
+  dw_processor_type: U32
+  dw_allocation_granularity: U32
+  w_processor_level: U16
+  w_processor_revision: U16
+end
+
+@[nogc]
+def eval_processor_feature(cpu: cpu_topology.CpuIdFeatures, feature: U32) -> I32
+  cpu_topology.eval_processor_feature(cpu, feature)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_enabled_xstate_features() -> U64
+  cpu_topology.get_enabled_xstate_features(cpu_topology.probe_host_cpu_info())
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_system_info(si_opt: Ptr[SystemInfo]?) -> Void
+  if si_opt == nil
+    return
+  end
+  s = bitcast[Ptr[SystemInfo]](si_opt)
+  topo = cpu_topology.get_host_topology()
+  ncpu: U32 = topo.logical_count
+  if ncpu == 0
+    ncpu_raw = sysconf(84)
+    if ncpu_raw > 0
+      ncpu = min_i64(ncpu_raw.to_i64, 64).to_u32
+    else
+      ncpu = 4
+    end
+  end
+  mask: Usize = 0
+  if topo.all_online_mask != 0
+    mask = topo.all_online_mask.to_usize
+  elsif ncpu >= 64
+    mask = 0.to_usize - 1.to_usize
+  else
+    mask = (1.to_usize << ncpu.to_usize) - 1.to_usize
+  end
+  cpu = cpu_topology.probe_host_cpu_info()
+  s.* = SystemInfo {
+    w_processor_architecture: 9.to_u16,
+    w_reserved: 0.to_u16,
+    dw_page_size: 4096.to_u32,
+    lp_minimum_application_address: 0x10000.to_usize,
+    lp_maximum_application_address: 0x7FFFFFFEFFFF.to_usize,
+    dw_active_processor_mask: mask,
+    dw_number_of_processors: ncpu,
+    dw_processor_type: 8664.to_u32,
+    dw_allocation_granularity: 65536.to_u32,
+    w_processor_level: cpu.level,
+    w_processor_revision: cpu.revision
+  }
+end
+
+@[repr(C)]
+struct MemoryStatusEx
+  dw_length: U32
+  dw_memory_load: U32
+  ull_total_phys: U64
+  ull_avail_phys: U64
+  ull_total_page_file: U64
+  ull_avail_page_file: U64
+  ull_total_virtual: U64
+  ull_avail_virtual: U64
+  ull_avail_extended_virtual: U64
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_global_memory_status_ex(ms_opt: Ptr[MemoryStatusEx]?) -> I32
+  if ms_opt == nil
+    return 0
+  end
+  m = bitcast[Ptr[MemoryStatusEx]](ms_opt)
+  pages = sysconf(85)
+  av_pages = sysconf(86)
+  ps = sysconf(30)
+  total: U64 = 16 * 1024 * 1024 * 1024
+  if pages > 0 and ps > 0
+    total = pages.to_u64 * ps.to_u64
+  end
+  avail: U64 = total / 2
+  if av_pages > 0 and ps > 0
+    avail = av_pages.to_u64 * ps.to_u64
+  end
+  if total > 0
+    m.dw_memory_load = ((sub_sat_u64(total, avail) * 100) / total).to_u32
+  else
+    m.dw_memory_load = 25
+  end
+  m.ull_total_phys = total
+  m.ull_avail_phys = avail
+  m.ull_total_page_file = total
+  m.ull_avail_page_file = avail
+  m.ull_total_virtual = 0x7FFFFFFEFFFF.to_u64
+  m.ull_avail_virtual = 0x7FFFFFFEFFFF.to_u64
+  m.ull_avail_extended_virtual = 0
+  1
+end
+
+@[repr(C)]
+struct MemoryStatus
+  dw_length: U32
+  dw_memory_load: U32
+  dw_total_phys: Usize
+  dw_avail_phys: Usize
+  dw_total_page_file: Usize
+  dw_avail_page_file: Usize
+  dw_total_virtual: Usize
+  dw_avail_virtual: Usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_global_memory_status(ms_opt: Ptr[MemoryStatus]?) -> Void
+  if ms_opt == nil
+    return
+  end
+  m = bitcast[Ptr[MemoryStatus]](ms_opt)
+  ex = MemoryStatusEx { dw_length: sizeof[MemoryStatusEx]().to_u32 }
+  _ = thunk_global_memory_status_ex(&ex)
+  m.dw_length = sizeof[MemoryStatus]().to_u32
+  m.dw_memory_load = ex.dw_memory_load
+  m.dw_total_phys = ex.ull_total_phys.to_usize
+  m.dw_avail_phys = ex.ull_avail_phys.to_usize
+  m.dw_total_page_file = ex.ull_total_page_file.to_usize
+  m.dw_avail_page_file = ex.ull_avail_page_file.to_usize
+  m.dw_total_virtual = ex.ull_total_virtual.to_usize
+  m.dw_avail_virtual = ex.ull_avail_virtual.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_tick_count64() -> U64
+  now_ms_monotonic()
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_tick_count() -> U32
+  now_ms_monotonic().to_u32
+end
+
+@[repr(C)]
+struct FileTime
+  dw_low_date_time: U32
+  dw_high_date_time: U32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_system_time_as_file_time(ft_opt: Ptr[FileTime]?) -> Void
+  if ft_opt == nil
+    return
+  end
+  f = bitcast[Ptr[FileTime]](ft_opt)
+  ts = u.Timespec {}
+  _ = u.clock_gettime(0, &ts)
+  sec = max_i64(ts.tv_sec, 0).to_u64
+  nsec = max_i64(ts.tv_nsec, 0).to_u64
+  ticks = (sec + 11644473600) * 10000000 + nsec / 100
+  f.dw_low_date_time = (ticks & 0xFFFFFFFF).to_u32
+  f.dw_high_date_time = ((ticks >> 32) & 0xFFFFFFFF).to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_is_processor_feature_present(feature: U32) -> I32
+  eval_processor_feature(cpu_topology.probe_host_cpu_info(), feature)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_encode_pointer(p: Ptr[Void]?) -> Ptr[Void]?
+  p
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_output_debug_string_a(s_opt: Ptr[U8]?) -> Void
+  if trace_api_enabled() and s_opt != nil
+    u.write_str_fd(2, "vodka-dbg: ")
+    u.write_cstr_fd(2, s_opt)
+    u.write_str_fd(2, "\n")
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_output_debug_string_w(w_opt: Ptr[U16]?) -> Void
+  if trace_api_enabled() and w_opt != nil
+    ulen: Usize = 0
+    uptr = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](w_opt), &ulen)
+    if uptr != nil
+      u.write_str_fd(2, "vodka-dbg: ")
+      u.write_bytes_fd(2, uptr, ulen)
+      u.write_str_fd(2, "\n")
+      u.free(bitcast[Ptr[Void]?](uptr))
+    end
+  end
+end
+
+# Complete UTF-8 <-> UTF-16LE conversion
+@[callconv("win64")] @[nogc]
+def thunk_multi_byte_to_wide_char(
+  _cp: U32,
+  _flags: U32,
+  src_opt: Ptr[U8]?,
+  cb_src: I32,
+  dst_opt: Ptr[U16]?,
+  cch_dst: I32
+) -> I32
+  if src_opt == nil
+    return 0
+  end
+  src = bitcast[Ptr[U8]](src_opt)
+  in_len: Usize = 0
+  if cb_src < 0
+    in_len = u.cstr_len(src_opt) + 1
+  else
+    in_len = cb_src.to_usize
+  end
+  if in_len == 0
+    return 0
+  end
+  has_dst = dst_opt != nil and cch_dst > 0
+  dst_cap: Usize = 0
+  if has_dst
+    dst_cap = cch_dst.to_usize
+  end
+  out_count: Usize = 0
+  i: Usize = 0
+  while i < in_len
+    b0 = src[i]
+    cp: U32 = b0.to_u32
+    if b0 < 0x80
+      i += 1
+    elsif (b0 & 0xE0) == 0xC0 and i + 1 < in_len
+      cp = (((b0 & 0x1F).to_u32) << 6) | (src[i + 1] & 0x3F).to_u32
+      i += 2
+    elsif (b0 & 0xF0) == 0xE0 and i + 2 < in_len
+      cp = (((b0 & 0x0F).to_u32) << 12) | (((src[i + 1] & 0x3F).to_u32) << 6) | (src[i + 2] & 0x3F).to_u32
+      i += 3
+    elsif (b0 & 0xF8) == 0xF0 and i + 3 < in_len
+      cp = (((b0 & 0x07).to_u32) << 18) | (((src[i + 1] & 0x3F).to_u32) << 12) | (((src[i + 2] & 0x3F).to_u32) << 6) | (src[i + 3] & 0x3F).to_u32
+      i += 4
+    else
+      i += 1
+    end
+    if cp <= 0xFFFF
+      if has_dst
+        if out_count >= dst_cap
+          return 0
+        end
+        bitcast[Ptr[U16]](dst_opt)[out_count] = cp.to_u16
+      end
+      out_count += 1
+    else
+      v = cp - 0x10000
+      if has_dst
+        if out_count + 1 >= dst_cap
+          return 0
+        end
+        dp = bitcast[Ptr[U16]](dst_opt)
+        dp[out_count] = (0xD800 | (v >> 10)).to_u16
+        dp[out_count + 1] = (0xDC00 | (v & 0x3FF)).to_u16
+      end
+      out_count += 2
+    end
+  end
+  out_count.to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wide_char_to_multi_byte(
+  _cp: U32,
+  _flags: U32,
+  src_opt: Ptr[U16]?,
+  cch_src: I32,
+  dst_opt: Ptr[U8]?,
+  cb_dst: I32,
+  _def_char: Ptr[U8]?,
+  _used_def: Ptr[I32]?
+) -> I32
+  if src_opt == nil
+    return 0
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  in_len: Usize = 0
+  if cch_src < 0
+    in_len = u.wstr_len(src_opt) + 1
+  else
+    in_len = cch_src.to_usize
+  end
+  if in_len == 0
+    return 0
+  end
+  has_dst = dst_opt != nil and cb_dst > 0
+  dst_cap: Usize = 0
+  if has_dst
+    dst_cap = cb_dst.to_usize
+  end
+
+  out_count: Usize = 0
+  i: Usize = 0
+  enc = StaticArray[U8, 4].zero()
+  while i < in_len
+    w = src[i]
+    cp: U32 = w.to_u32
+    if w >= 0xD800 and w <= 0xDBFF and i + 1 < in_len and src[i + 1] >= 0xDC00 and src[i + 1] <= 0xDFFF
+      cp = 0x10000 + (((w - 0xD800).to_u32 << 10) | (src[i + 1] - 0xDC00).to_u32)
+      i += 1
+    end
+    n: Usize = 1
+    if cp < 0x80
+      enc[0] = cp.to_u8
+      n = 1
+    elsif cp < 0x800
+      enc[0] = (0xC0 | (cp >> 6)).to_u8
+      enc[1] = (0x80 | (cp & 0x3F)).to_u8
+      n = 2
+    elsif cp >= 0xD800 and cp <= 0xDFFF
+      enc[0] = 63
+      n = 1
+    elsif cp <= 0xFFFF
+      enc[0] = (0xE0 | (cp >> 12)).to_u8
+      enc[1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+      enc[2] = (0x80 | (cp & 0x3F)).to_u8
+      n = 3
+    elsif cp <= 0x10FFFF
+      enc[0] = (0xF0 | (cp >> 18)).to_u8
+      enc[1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8
+      enc[2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+      enc[3] = (0x80 | (cp & 0x3F)).to_u8
+      n = 4
+    else
+      enc[0] = 63
+      n = 1
+    end
+    if has_dst
+      if out_count + n > dst_cap
+        return 0
+      end
+      u.copy_bytes(u.ptr_add_u8(bitcast[Ptr[U8]](dst_opt), out_count), &enc[0], n)
+    end
+    out_count += n
+    i += 1
+  end
+  out_count.to_i32
+end
+
+# File size, FilePointerEx, FlushFileBuffers, FileMapping
+@[callconv("win64")] @[nogc]
+def thunk_get_file_size_ex(h: Usize, out_sz_opt: Ptr[I64]?) -> I32
+  if out_sz_opt == nil
+    return 0
+  end
+  fd_opt = os_thunks.unwrap_posix_fd(h)
+  if fd_opt == nil
+    return 0
+  end
+  fd = fd_opt
+  cur = u.lseek(fd, 0, 1)
+  end_pos = u.lseek(fd, 0, 2)
+  if cur >= 0
+    _ = u.lseek(fd, cur, 0)
+  end
+  if end_pos < 0
+    return 0
+  end
+  bitcast[Ptr[I64]](out_sz_opt).* = end_pos
+  if trace_api_enabled()
+    u.write_str_fd(2, "vodka-api: GetFileSizeEx(h=0x")
+    u.write_u64_hex_fd(2, h.to_u64)
+    u.write_str_fd(2, ") -> ")
+    u.write_u64_dec_fd(2, end_pos.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_file_size(h: Usize, hi_opt: Ptr[U32]?) -> U32
+  sz: I64 = 0
+  if thunk_get_file_size_ex(h, &sz) == 0
+    return 0xFFFFFFFF
+  end
+  v = sz.to_u64
+  if hi_opt != nil
+    bitcast[Ptr[U32]](hi_opt).* = ((v >> 32) & 0xFFFFFFFF).to_u32
+  end
+  (v & 0xFFFFFFFF).to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_file_pointer_ex(h: Usize, dist: I64, new_pos_opt: Ptr[I64]?, method: U32) -> I32
+  fd_opt = os_thunks.unwrap_posix_fd(h)
+  if fd_opt == nil
+    return 0
+  end
+  res = u.lseek(fd_opt, dist, method.to_i32)
+  if res < 0
+    return 0
+  end
+  if new_pos_opt != nil
+    bitcast[Ptr[I64]](new_pos_opt).* = res
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_flush_file_buffers(h: Usize) -> I32
+  fd_opt = os_thunks.unwrap_posix_fd(h)
+  if fd_opt == nil
+    return 0
+  end
+  _ = fsync(fd_opt)
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_end_of_file(h: Usize) -> I32
+  fd_opt = os_thunks.unwrap_posix_fd(h)
+  if fd_opt == nil
+    return 0
+  end
+  fd = fd_opt
+  cur = u.lseek(fd, 0, 1)
+  if cur < 0
+    return 0
+  end
+  if u.ftruncate(fd, cur) == 0
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_file_attributes_w(name_w_opt: Ptr[U16]?) -> U32
+  if name_w_opt == nil
+    return os_thunks.invalid_file_attributes
+  end
+  ulen: Usize = 0
+  utf8_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_w_opt), &ulen)
+  if utf8_opt == nil
+    return os_thunks.invalid_file_attributes
+  end
+  z_opt = u.alloc_cstr(utf8_opt, ulen)
+  if z_opt == nil
+    u.free(bitcast[Ptr[Void]?](utf8_opt))
+    return os_thunks.invalid_file_attributes
+  end
+  attrs = os_thunks.thunk_get_file_attributes_a(z_opt)
+  if trace_api_enabled()
+    u.write_str_fd(2, "vodka-api: GetFileAttributesW(\"")
+    u.write_bytes_fd(2, utf8_opt, ulen)
+    u.write_str_fd(2, "\") -> 0x")
+    u.write_u64_hex_fd(2, attrs.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  u.free(bitcast[Ptr[Void]?](z_opt))
+  u.free(bitcast[Ptr[Void]?](utf8_opt))
+  attrs
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_file_type(h: Usize) -> U32
+  if h == 0x100 or h == 0x101 or h == 0x102
+    return 2
+  end
+  if os_thunks.unwrap_posix_fd(h) != nil
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_console_mode(_h: Usize, mode_opt: Ptr[U32]?) -> I32
+  if mode_opt != nil
+    bitcast[Ptr[U32]](mode_opt).* = 0x7
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_console_mode(_h: Usize, _mode: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_temp_path_a(cap: U32, buf_opt: Ptr[U8]?) -> U32
+  p = "Z:\\tmp\\"
+  if buf_opt == nil or cap.to_usize <= p.len
+    return (p.len + 1).to_u32
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  u.copy_bytes(dst, bitcast[Ptr[U8]](p.cstr), p.len)
+  dst[p.len] = 0
+  p.len.to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_temp_path_w(cap: U32, buf_opt: Ptr[U16]?) -> U32
+  p = "Z:\\tmp\\"
+  if buf_opt == nil or cap.to_usize <= p.len
+    return (p.len + 1).to_u32
+  end
+  dst = bitcast[Ptr[U16]](buf_opt)
+  src = bitcast[Ptr[U8]](p.cstr)
+  i: Usize = 0
+  while i < p.len
+    dst[i] = src[i].to_u16
+    i += 1
+  end
+  dst[p.len] = 0
+  p.len.to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_module_file_name_a(h_mod: Usize, buf_opt: Ptr[U8]?, cap: U32) -> U32
+  if buf_opt == nil or cap == 0
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  if !rt_hooks.is_main_executable_handle(h_mod)
+    mod_buf = StaticArray[U8, 1024].zero()
+    mod_len_opt = rt_hooks.resolve_module_dos_path(h_mod, &mod_buf[0], 1024)
+    if mod_len_opt != nil
+      mod_len = mod_len_opt
+      copy_len = u.min_usize(mod_len, cap.to_usize - 1)
+      if copy_len > 0
+        u.copy_bytes(dst, &mod_buf[0], copy_len)
+      end
+      dst[copy_len] = 0
+      if copy_len < mod_len
+        os_thunks.thunk_set_last_error(122)
+        return cap
+      end
+      if trace_api_enabled()
+        u.write_str_fd(2, "vodka-api: GetModuleFileNameA(0x")
+        u.write_u64_hex_fd(2, h_mod.to_u64)
+        u.write_str_fd(2, ") -> \"")
+        u.write_bytes_fd(2, bitcast[Ptr[U8]?](dst), copy_len)
+        u.write_str_fd(2, "\"\n")
+      end
+      return copy_len.to_u32
+    end
+    if rt_hooks.has_active_loader()
+      os_thunks.thunk_set_last_error(126)
+      if trace_api_enabled()
+        u.write_str_fd(2, "vodka-api: GetModuleFileNameA(0x")
+        u.write_u64_hex_fd(2, h_mod.to_u64)
+        u.write_str_fd(2, ") -> ERROR_MOD_NOT_FOUND\n")
+      end
+      return 0
+    end
+  end
+
+  wptr = crt_win32_thunks.get_module_file_name_w_ptr()
+  i: Usize = 0
+  cap_us = cap.to_usize
+  while wptr[i] != 0 and i + 1 < cap_us
+    ch_w = wptr[i]
+    if ch_w < 128
+      dst[i] = ch_w.to_u8
+    else
+      dst[i] = 63
+    end
+    i += 1
+  end
+  dst[i] = 0
+  if wptr[i] != 0
+    os_thunks.thunk_set_last_error(122)
+    return cap
+  end
+  if trace_api_enabled()
+    u.write_str_fd(2, "vodka-api: GetModuleFileNameA(0x")
+    u.write_u64_hex_fd(2, h_mod.to_u64)
+    u.write_str_fd(2, ") -> \"")
+    u.write_bytes_fd(2, bitcast[Ptr[U8]?](dst), i)
+    u.write_str_fd(2, "\"\n")
+  end
+  i.to_u32
+end
+
+struct FileMappingObj
+  fd: I32
+  size: Usize
+  writable: Bool
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_create_file_mapping_w(
+  h_file: Usize,
+  _attr: Ptr[Void]?,
+  protect: U32,
+  max_hi: U32,
+  max_lo: U32,
+  _name: Ptr[U16]?
+) -> Usize
+  raw = u.malloc_z(sizeof[FileMappingObj]())
+  if raw == nil
+    return 0
+  end
+  obj = bitcast[Ptr[FileMappingObj]](raw)
+  req_sz = ((max_hi.to_u64 << 32) | max_lo.to_u64).to_usize
+  fd: I32 = -1
+  if h_file != os_thunks.invalid_handle_value
+    fd_opt = os_thunks.unwrap_posix_fd(h_file)
+    if fd_opt != nil
+      fd = fd_opt
+    end
+  end
+  sz = req_sz
+  if sz == 0 and fd >= 0
+    end_pos = u.lseek(fd, 0, 2)
+    if end_pos > 0
+      sz = end_pos.to_usize
+    end
+  end
+  if sz == 0
+    sz = 4096
+  end
+  obj.fd = fd
+  obj.size = sz
+  obj.writable = protect == 0x04 or protect == 0x40
+  bitcast[Usize](obj)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_map_view_of_file(h_map: Usize, access: U32, off_hi: U32, off_lo: U32, bytes: Usize) -> Ptr[Void]?
+  if h_map == 0
+    return nil
+  end
+  obj = bitcast[Ptr[FileMappingObj]](h_map)
+  len = obj.size
+  if bytes != 0
+    len = bytes
+  end
+  off = ((off_hi.to_u64 << 32) | off_lo.to_u64).to_i64
+  prot = prot_read
+  if (access & 2) != 0 or obj.writable
+    prot = prot_read | prot_write
+  end
+  flags = map_shared
+  if obj.fd < 0
+    flags = map_private | map_anonymous
+  end
+  ptr = u.mmap(nil, len, prot, flags, obj.fd, off)
+  if ptr == map_failed
+    return nil
+  end
+  bitcast[Ptr[Void]?](ptr)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_unmap_view_of_file(base_opt: Ptr[Void]?) -> I32
+  if base_opt == nil
+    return 0
+  end
+  _ = u.munmap(bitcast[Ptr[Void]](base_opt), 4096)
+  1
+end
+
+# Locale / Codepage stubs for UCRT/MinGW C++ <iostream>/<locale>
+@[callconv("win64")] @[nogc]
+def thunk_get_acp() -> U32
+  65001
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_is_valid_code_page(_cp: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_is_valid_locale(_loc: U32, _flags: U32) -> I32
+  1
+end
+
+# MinGW / UCRT C++ runtime thunks
+@[thread_local]
+tl_errno: I32 = 0
+
+@[callconv("win64")] @[nogc]
+def thunk_errno_ptr() -> Ptr[I32]
+  &tl_errno
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_calloc(n: Usize, sz: Usize) -> Ptr[Void]?
+  u.calloc(max_usize(n, 1), max_usize(sz, 1))
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_realloc(ptr: Ptr[Void]?, sz: Usize) -> Ptr[Void]?
+  u.realloc(ptr, max_usize(sz, 1))
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_aligned_malloc(sz: Usize, alignment: Usize) -> Ptr[Void]?
+  out: Ptr[Void]? = nil
+  align_use = max_usize(alignment, sizeof[Usize]())
+  if posix_memalign(&out, align_use, max_usize(sz, 1)) != 0
+    return nil
+  end
+  out
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_aligned_free(ptr: Ptr[Void]?) -> Void
+  if ptr != nil
+    u.free(ptr)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_begin_thread_ex(
+  _sec: Ptr[Void]?,
+  stack_sz: Usize,
+  start_addr: Usize,
+  arg: U64,
+  flags: U32,
+  tid_out: Ptr[U32]?
+) -> Usize
+  os_thunks.thunk_create_thread(nil, stack_sz, start_addr, arg, flags, tid_out)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_end_thread_ex(code: U32) -> Void
+  os_thunks.exit_current_thread(code)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_puts(s_opt: Ptr[U8]?) -> I32
+  if s_opt == nil
+    return -1
+  end
+  slen = u.cstr_len(s_opt)
+  if slen > 0
+    _ = u.write(1, bitcast[Ptr[U8]](s_opt), slen)
+  end
+  _ = u.write(1, "\n".cstr, 1)
+  (slen + 1).to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_putchar(ch: I32) -> I32
+  b: U8 = (bitcast[U32](ch) & 0xFF).to_u8
+  _ = u.write(1, &b, 1)
+  ch
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fputs(s_opt: Ptr[U8]?, _fp: Ptr[Void]?) -> I32
+  if s_opt == nil
+    return -1
+  end
+  slen = u.cstr_len(s_opt)
+  if slen > 0
+    _ = u.write(1, bitcast[Ptr[U8]](s_opt), slen)
+  end
+  slen.to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fputc(ch: I32, _fp: Ptr[Void]?) -> I32
+  thunk_crt_putchar(ch)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fopen(path_c_opt: Ptr[U8]?, mode_c_opt: Ptr[U8]?) -> Ptr[Void]?
+  if path_c_opt == nil or mode_c_opt == nil
+    return nil
+  end
+  posix_opt = path_mod.win32_to_posix_alloc(u.span_cstr(path_c_opt), nil, nil)
+  if posix_opt == nil
+    return nil
+  end
+  fp = fopen(bitcast[Ptr[U8]](posix_opt), bitcast[Ptr[U8]](mode_c_opt))
+  u.free(bitcast[Ptr[Void]?](posix_opt))
+  fp
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fclose(fp_opt: Ptr[Void]?) -> I32
+  if fp_opt == nil
+    return -1
+  end
+  fclose(bitcast[Ptr[Void]](fp_opt))
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fread(ptr_opt: Ptr[Void]?, sz: Usize, n: Usize, fp_opt: Ptr[Void]?) -> Usize
+  if ptr_opt == nil or fp_opt == nil
+    return 0
+  end
+  fread(bitcast[Ptr[Void]](ptr_opt), sz, n, bitcast[Ptr[Void]](fp_opt))
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fseek(fp_opt: Ptr[Void]?, off: Isize, whence: I32) -> I32
+  if fp_opt == nil
+    return -1
+  end
+  fseek(bitcast[Ptr[Void]](fp_opt), off, whence)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_ftell(fp_opt: Ptr[Void]?) -> Isize
+  if fp_opt == nil
+    return -1
+  end
+  ftell(bitcast[Ptr[Void]](fp_opt))
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_strerror(errnum: I32) -> Ptr[U8]
+  strerror(errnum)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_time64(out_t_opt: Ptr[I64]?) -> I64
+  ts = u.Timespec {}
+  _ = u.clock_gettime(0, &ts)
+  if out_t_opt != nil
+    bitcast[Ptr[I64]](out_t_opt).* = ts.tv_sec
+  end
+  ts.tv_sec
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_clock() -> I32
+  now_ms_monotonic().to_i64.to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_set_locale(_cat: I32, _loc: Ptr[U8]?) -> Ptr[U8]
+  "C".cstr
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_signal(_sig: I32, _handler: Ptr[Void]?) -> Ptr[Void]?
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_lock(_lk: I32) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_unlock(_lk: I32) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_isatty(fd: I32) -> I32
+  isatty(fd)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_fileno(_fp: Ptr[Void]?) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_write(fd: I32, buf_opt: Ptr[U8]?, count: U32) -> I32
+  if buf_opt == nil
+    return -1
+  end
+  u.write(fd, bitcast[Ptr[U8]](buf_opt), count.to_usize).to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_read(fd: I32, buf_opt: Ptr[U8]?, count: U32) -> I32
+  if buf_opt == nil
+    return -1
+  end
+  u.read(fd, bitcast[Ptr[U8]](buf_opt), count.to_usize).to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_close(fd: I32) -> I32
+  u.close(fd)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_lseek64(fd: I32, off: I64, whence: I32) -> I64
+  u.lseek(fd, off, whence)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_lc_codepage() -> U32
+  65001
+end
+
+# Memory & string helpers (Win64 ABI)
+@[callconv("win64")] @[nogc]
+def thunk_memcpy(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?, n: Usize) -> Ptr[U8]?
+  if dst_opt != nil and src_opt != nil and n > 0
+    u.copy_bytes(bitcast[Ptr[U8]](dst_opt), bitcast[Ptr[U8]](src_opt), n)
+  end
+  dst_opt
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_memmove(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?, n: Usize) -> Ptr[U8]?
+  if dst_opt != nil and src_opt != nil and n > 0
+    da = bitcast[Usize](dst_opt)
+    sa = bitcast[Usize](src_opt)
+    d = bitcast[Ptr[U8]](dst_opt)
+    s = bitcast[Ptr[U8]](src_opt)
+    if da < sa
+      u.copy_bytes(d, s, n)
+    elsif da > sa
+      i = n
+      while i > 0
+        i -= 1
+        d[i] = s[i]
+      end
+    end
+  end
+  dst_opt
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_memset(dst_opt: Ptr[U8]?, val: I32, n: Usize) -> Ptr[U8]?
+  if dst_opt != nil and n > 0
+    d = bitcast[Ptr[U8]](dst_opt)
+    b = (bitcast[U32](val) & 0xFF).to_u8
+    i: Usize = 0
+    while i < n
+      d[i] = b
+      i += 1
+    end
+  end
+  dst_opt
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_memcmp(a_opt: Ptr[U8]?, b_opt: Ptr[U8]?, n: Usize) -> I32
+  if a_opt == nil or b_opt == nil or n == 0
+    return 0
+  end
+  a = bitcast[Ptr[U8]](a_opt)
+  b = bitcast[Ptr[U8]](b_opt)
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      if a[i] < b[i]
+        return -1
+      end
+      return 1
+    end
+    i += 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strlen(s_opt: Ptr[U8]?) -> Usize
+  u.cstr_len(s_opt)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strcmp(a_opt: Ptr[U8]?, b_opt: Ptr[U8]?) -> I32
+  if a_opt == nil or b_opt == nil
+    return 0
+  end
+  a = bitcast[Ptr[U8]](a_opt)
+  b = bitcast[Ptr[U8]](b_opt)
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      if ca < cb
+        return -1
+      end
+      return 1
+    end
+    if ca == 0
+      return 0
+    end
+    i += 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strncmp(a_opt: Ptr[U8]?, b_opt: Ptr[U8]?, n: Usize) -> I32
+  if a_opt == nil or b_opt == nil
+    return 0
+  end
+  a = bitcast[Ptr[U8]](a_opt)
+  b = bitcast[Ptr[U8]](b_opt)
+  i: Usize = 0
+  while i < n
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      if ca < cb
+        return -1
+      end
+      return 1
+    end
+    if ca == 0
+      return 0
+    end
+    i += 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strcpy(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?) -> Ptr[U8]?
+  if dst_opt == nil
+    return nil
+  end
+  if src_opt == nil
+    return dst_opt
+  end
+  d = bitcast[Ptr[U8]](dst_opt)
+  s = bitcast[Ptr[U8]](src_opt)
+  slen = u.cstr_len(src_opt)
+  if slen > 0
+    u.copy_bytes(d, s, slen)
+  end
+  d[slen] = 0
+  dst_opt
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strncpy(dst_opt: Ptr[U8]?, src_opt: Ptr[U8]?, n: Usize) -> Ptr[U8]?
+  if dst_opt == nil
+    return nil
+  end
+  if src_opt == nil
+    return dst_opt
+  end
+  d = bitcast[Ptr[U8]](dst_opt)
+  s = bitcast[Ptr[U8]](src_opt)
+  i: Usize = 0
+  while i < n and s[i] != 0
+    d[i] = s[i]
+    i += 1
+  end
+  while i < n
+    d[i] = 0
+    i += 1
+  end
+  dst_opt
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wcslen(s_opt: Ptr[U16]?) -> Usize
+  u.wstr_len(s_opt)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wcscmp(a_opt: Ptr[U16]?, b_opt: Ptr[U16]?) -> I32
+  if a_opt == nil or b_opt == nil
+    return 0
+  end
+  a = bitcast[Ptr[U16]](a_opt)
+  b = bitcast[Ptr[U16]](b_opt)
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      if ca < cb
+        return -1
+      end
+      return 1
+    end
+    if ca == 0
+      return 0
+    end
+    i += 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_stdio_common_vsprintf(
+  opts: U64,
+  dst: Ptr[U8]?,
+  cap: Usize,
+  fmt_c: Ptr[U8]?,
+  locale: Ptr[Void]?,
+  va: Ptr[U64]?
+) -> I32
+  fst.thunk_stdio_common_vsprintf(opts, dst, cap, fmt_c, locale, va)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_vsnprintf(dst: Ptr[U8]?, cap: Usize, fmt_c: Ptr[U8]?, va: Ptr[U64]?) -> I32
+  fst.thunk_stdio_common_vsprintf(0, dst, cap, fmt_c, nil, va)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_vfprintf(stream: Ptr[Void]?, fmt_c: Ptr[U8]?, va: Ptr[U64]?) -> I32
+  fst.thunk_stdio_common_vfprintf(0, stream, fmt_c, nil, va)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_c_specific_handler(_rec: Ptr[Void]?, _frame: Usize, _ctx: Ptr[Void]?, _disp: Ptr[Void]?) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_capture_context(ctx_opt: Ptr[seh.Context64]?) -> Void
+  if ctx_opt == nil
+    return
+  end
+  c = bitcast[Ptr[seh.Context64]](ctx_opt)
+  c.* = seh.Context64 {}
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_rtl_unwind_ex(_target: Usize, _ip: Usize, _rec: Ptr[Void]?, _rv: Usize, _ctx: Ptr[Void]?, _ht: Ptr[Void]?) -> Void
+end
+
+@[nogc]
+priv def fmt_win32_error_text(buf: Ptr[U8], msg_id: U32) -> Usize
+  prefix = "Win32 error "
+  u.copy_bytes(buf, bitcast[Ptr[U8]](prefix.cstr), prefix.len)
+  n = u.fmt_u64_dec(u.ptr_add_u8(buf, prefix.len), 40, msg_id.to_u64)
+  prefix.len + n
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_format_message_a(
+  flags: U32,
+  _src: Ptr[Void]?,
+  msg_id: U32,
+  _lang: U32,
+  buf_raw_opt: Ptr[Void]?,
+  size: U32,
+  _args: Ptr[Void]?
+) -> U32
+  if buf_raw_opt == nil
+    return 0
+  end
+  tmp = StaticArray[U8, 64].zero()
+  tlen = fmt_win32_error_text(&tmp[0], msg_id)
+  if (flags & 0x0100) != 0
+    p = u.malloc(tlen + 1)
+    if p == nil
+      return 0
+    end
+    dst = bitcast[Ptr[U8]](p)
+    u.copy_bytes(dst, &tmp[0], tlen)
+    dst[tlen] = 0
+    bitcast[Ptr[Ptr[Void]?]](buf_raw_opt).* = p
+    return tlen.to_u32
+  end
+  if size == 0
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buf_raw_opt)
+  n = u.min_usize(tlen, size.to_usize - 1)
+  if n > 0
+    u.copy_bytes(dst, &tmp[0], n)
+  end
+  dst[n] = 0
+  n.to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_format_message_w(
+  flags: U32,
+  _src: Ptr[Void]?,
+  msg_id: U32,
+  _lang: U32,
+  buf_raw_opt: Ptr[Void]?,
+  size: U32,
+  _args: Ptr[Void]?
+) -> U32
+  if buf_raw_opt == nil
+    return 0
+  end
+  tmp = StaticArray[U8, 64].zero()
+  tlen = fmt_win32_error_text(&tmp[0], msg_id)
+  if (flags & 0x0100) != 0
+    p = u.malloc((tlen + 1) * 2)
+    if p == nil
+      return 0
+    end
+    dst = bitcast[Ptr[U16]](p)
+    i: Usize = 0
+    while i < tlen
+      dst[i] = tmp[i].to_u16
+      i += 1
+    end
+    dst[tlen] = 0
+    bitcast[Ptr[Ptr[Void]?]](buf_raw_opt).* = p
+    return tlen.to_u32
+  end
+  if size == 0
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](buf_raw_opt)
+  n = u.min_usize(tlen, size.to_usize - 1)
+  i: Usize = 0
+  while i < n
+    dst[i] = tmp[i].to_u16
+    i += 1
+  end
+  dst[n] = 0
+  n.to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_local_alloc(flags: U32, bytes: Usize) -> Ptr[Void]?
+  sz = max_usize(bytes, 1)
+  if (flags & 0x40) != 0
+    return u.calloc(1, sz)
+  end
+  u.malloc(sz)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_local_free(p: Ptr[Void]?) -> Ptr[Void]?
+  if p != nil
+    u.free(p)
+  end
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_memchr(ptr_opt: Ptr[U8]?, val: I32, n: Usize) -> Ptr[U8]?
+  if ptr_opt == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](ptr_opt)
+  b = (bitcast[U32](val) & 0xFF).to_u8
+  i: Usize = 0
+  while i < n
+    if p[i] == b
+      return bitcast[Ptr[U8]?](u.ptr_add_u8(p, i))
+    end
+    i += 1
+  end
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strchr(s_opt: Ptr[U8]?, val: I32) -> Ptr[U8]?
+  if s_opt == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](s_opt)
+  b = (bitcast[U32](val) & 0xFF).to_u8
+  i: Usize = 0
+  while true
+    if p[i] == b
+      return bitcast[Ptr[U8]?](u.ptr_add_u8(p, i))
+    end
+    if p[i] == 0
+      return nil
+    end
+    i += 1
+  end
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strrchr(s_opt: Ptr[U8]?, val: I32) -> Ptr[U8]?
+  if s_opt == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](s_opt)
+  b = (bitcast[U32](val) & 0xFF).to_u8
+  last: Ptr[U8]? = nil
+  i: Usize = 0
+  while true
+    if p[i] == b
+      last = bitcast[Ptr[U8]?](u.ptr_add_u8(p, i))
+    end
+    if p[i] == 0
+      return last
+    end
+    i += 1
+  end
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strstr(hay_opt: Ptr[U8]?, needle_opt: Ptr[U8]?) -> Ptr[U8]?
+  if hay_opt == nil or needle_opt == nil
+    return nil
+  end
+  hlen = u.cstr_len(hay_opt)
+  nlen = u.cstr_len(needle_opt)
+  if nlen == 0
+    return hay_opt
+  end
+  if nlen > hlen
+    return nil
+  end
+  hp = bitcast[Ptr[U8]](hay_opt)
+  np = bitcast[Ptr[U8]](needle_opt)
+  limit = hlen - nlen
+  i: Usize = 0
+  while i <= limit
+    j: Usize = 0
+    matched = true
+    while j < nlen
+      if hp[i + j] != np[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      return bitcast[Ptr[U8]?](u.ptr_add_u8(hp, i))
+    end
+    i += 1
+  end
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strtol(s_opt: Ptr[U8]?, endp: Ptr[Ptr[U8]?]?, base: I32) -> I32
+  if s_opt == nil
+    return 0
+  end
+  strtol(bitcast[Ptr[U8]](s_opt), endp, base).to_i64.to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strtoul(s_opt: Ptr[U8]?, endp: Ptr[Ptr[U8]?]?, base: I32) -> U32
+  if s_opt == nil
+    return 0
+  end
+  strtoul(bitcast[Ptr[U8]](s_opt), endp, base).to_u64.to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strtoll(s_opt: Ptr[U8]?, endp: Ptr[Ptr[U8]?]?, base: I32) -> I64
+  if s_opt == nil
+    return 0
+  end
+  strtoll(bitcast[Ptr[U8]](s_opt), endp, base)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strtoull(s_opt: Ptr[U8]?, endp: Ptr[Ptr[U8]?]?, base: I32) -> U64
+  if s_opt == nil
+    return 0
+  end
+  strtoull(bitcast[Ptr[U8]](s_opt), endp, base)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strtod(s_opt: Ptr[U8]?, endp: Ptr[Ptr[U8]?]?) -> F64
+  if s_opt == nil
+    return 0.0
+  end
+  strtod(bitcast[Ptr[U8]](s_opt), endp)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mbrtowc(pwc_opt: Ptr[U16]?, s_opt: Ptr[U8]?, n: Usize, _ps: Ptr[Void]?) -> Usize
+  if s_opt == nil or n == 0
+    return 0
+  end
+  src = bitcast[Ptr[U8]](s_opt)
+  if pwc_opt != nil
+    bitcast[Ptr[U16]](pwc_opt).* = src[0].to_u16
+  end
+  if src[0] == 0
+    return 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wcrtomb(s_opt: Ptr[U8]?, wc: U16, _ps: Ptr[Void]?) -> Usize
+  if s_opt == nil
+    return 1
+  end
+  dst = bitcast[Ptr[U8]](s_opt)
+  if wc < 128
+    dst[0] = wc.to_u8
+  else
+    dst[0] = 63
+  end
+  1
+end
+
+# ============================================================================
+# Strict Per-DLL Domain Dispatch
+# ============================================================================
+
+@[nogc]
+priv def is_crt_func_name(func_name: u.ByteSpan) -> Bool
+  if func_name.len == 0
+    return false
+  end
+  if u.eql_lit(func_name, "_errno") or u.eql_lit(func_name, "calloc") or u.eql_lit(func_name, "realloc") or u.eql_lit(func_name, "puts") or u.eql_lit(func_name, "putchar") or u.eql_lit(func_name, "strerror")
+    return true
+  end
+  if u.eql_lit(func_name, "time") or u.eql_lit(func_name, "clock") or u.eql_lit(func_name, "setlocale") or u.eql_lit(func_name, "signal") or u.eql_lit(func_name, "_lock") or u.eql_lit(func_name, "_unlock")
+    return true
+  end
+  if u.eql_lit(func_name, "_write") or u.eql_lit(func_name, "_read") or u.eql_lit(func_name, "_close") or u.eql_lit(func_name, "_lseeki64") or u.eql_lit(func_name, "___lc_codepage_func") or u.eql_lit(func_name, "__iob_func")
+    return true
+  end
+  if u.eql_lit(func_name, "memchr") or u.eql_lit(func_name, "strcpy") or u.eql_lit(func_name, "strncpy") or u.eql_lit(func_name, "strtol") or u.eql_lit(func_name, "strtoul") or u.eql_lit(func_name, "mbrtowc")
+    return true
+  end
+  u.eql_lit(func_name, "wcrtomb") or u.eql_lit(func_name, "vsnprintf") or u.eql_lit(func_name, "_vsnprintf") or u.eql_lit(func_name, "vfprintf") or u.eql_lit(func_name, "__C_specific_handler")
+end
+
+@[nogc]
+priv def resolve_sync_and_tls(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "InitializeSRWLock")
+    return bitcast[Usize](&thunk_initialize_srw_lock)
+  elsif u.eql_lit(func_name, "AcquireSRWLockExclusive")
+    return bitcast[Usize](&thunk_acquire_srw_lock_exclusive)
+  elsif u.eql_lit(func_name, "ReleaseSRWLockExclusive")
+    return bitcast[Usize](&thunk_release_srw_lock_exclusive)
+  elsif u.eql_lit(func_name, "TryAcquireSRWLockExclusive")
+    return bitcast[Usize](&thunk_try_acquire_srw_lock_exclusive)
+  elsif u.eql_lit(func_name, "AcquireSRWLockShared")
+    return bitcast[Usize](&thunk_acquire_srw_lock_shared)
+  elsif u.eql_lit(func_name, "ReleaseSRWLockShared")
+    return bitcast[Usize](&thunk_release_srw_lock_shared)
+  elsif u.eql_lit(func_name, "TryAcquireSRWLockShared")
+    return bitcast[Usize](&thunk_try_acquire_srw_lock_shared)
+  elsif u.eql_lit(func_name, "InitializeCriticalSection")
+    return bitcast[Usize](&thunk_initialize_critical_section)
+  elsif u.eql_lit(func_name, "InitializeCriticalSectionAndSpinCount")
+    return bitcast[Usize](&thunk_initialize_critical_section_and_spin_count)
+  elsif u.eql_lit(func_name, "InitializeCriticalSectionEx")
+    return bitcast[Usize](&thunk_initialize_critical_section_ex)
+  elsif u.eql_lit(func_name, "EnterCriticalSection")
+    return bitcast[Usize](&thunk_enter_critical_section)
+  elsif u.eql_lit(func_name, "TryEnterCriticalSection")
+    return bitcast[Usize](&thunk_try_enter_critical_section)
+  elsif u.eql_lit(func_name, "LeaveCriticalSection")
+    return bitcast[Usize](&thunk_leave_critical_section)
+  elsif u.eql_lit(func_name, "DeleteCriticalSection")
+    return bitcast[Usize](&thunk_delete_critical_section)
+  elsif u.eql_lit(func_name, "RtlInitializeCriticalSection")
+    return bitcast[Usize](&thunk_rtl_initialize_critical_section)
+  elsif u.eql_lit(func_name, "RtlInitializeCriticalSectionAndSpinCount")
+    return bitcast[Usize](&thunk_rtl_initialize_critical_section_and_spin_count)
+  elsif u.eql_lit(func_name, "RtlInitializeCriticalSectionEx")
+    return bitcast[Usize](&thunk_rtl_initialize_critical_section_ex)
+  elsif u.eql_lit(func_name, "RtlEnterCriticalSection")
+    return bitcast[Usize](&thunk_rtl_enter_critical_section)
+  elsif u.eql_lit(func_name, "RtlTryEnterCriticalSection")
+    return bitcast[Usize](&thunk_try_enter_critical_section)
+  elsif u.eql_lit(func_name, "RtlLeaveCriticalSection")
+    return bitcast[Usize](&thunk_rtl_leave_critical_section)
+  elsif u.eql_lit(func_name, "RtlDeleteCriticalSection")
+    return bitcast[Usize](&thunk_rtl_delete_critical_section)
+  elsif u.eql_lit(func_name, "InitializeConditionVariable")
+    return bitcast[Usize](&thunk_initialize_condition_variable)
+  elsif u.eql_lit(func_name, "SleepConditionVariableCS")
+    return bitcast[Usize](&thunk_sleep_condition_variable_cs)
+  elsif u.eql_lit(func_name, "SleepConditionVariableSRW")
+    return bitcast[Usize](&thunk_sleep_condition_variable_srw)
+  elsif u.eql_lit(func_name, "WakeConditionVariable")
+    return bitcast[Usize](&thunk_wake_condition_variable)
+  elsif u.eql_lit(func_name, "WakeAllConditionVariable")
+    return bitcast[Usize](&thunk_wake_all_condition_variable)
+  elsif u.eql_lit(func_name, "InitOnceExecuteOnce")
+    return bitcast[Usize](&thunk_init_once_execute_once)
+  elsif u.eql_lit(func_name, "InitOnceBeginInitialize")
+    return bitcast[Usize](&thunk_init_once_begin_initialize)
+  elsif u.eql_lit(func_name, "InitOnceComplete")
+    return bitcast[Usize](&thunk_init_once_complete)
+  elsif u.eql_lit(func_name, "WaitOnAddress")
+    return bitcast[Usize](&thunk_wait_on_address)
+  elsif u.eql_lit(func_name, "WakeByAddressSingle")
+    return bitcast[Usize](&thunk_wake_by_address_single)
+  elsif u.eql_lit(func_name, "WakeByAddressAll")
+    return bitcast[Usize](&thunk_wake_by_address_all)
+  elsif u.eql_lit(func_name, "SwitchToThread")
+    return bitcast[Usize](&thunk_switch_to_thread)
+  elsif u.eql_lit(func_name, "SetThreadPriority")
+    return bitcast[Usize](&thunk_set_thread_priority)
+  elsif u.eql_lit(func_name, "GetThreadPriority")
+    return bitcast[Usize](&thunk_get_thread_priority)
+  elsif u.eql_lit(func_name, "SetThreadDescription")
+    return bitcast[Usize](&thunk_set_thread_description)
+  elsif u.eql_lit(func_name, "GetCurrentProcess")
+    return bitcast[Usize](&thunk_get_current_process)
+  elsif u.eql_lit(func_name, "GetCurrentThread")
+    return bitcast[Usize](&thunk_get_current_thread)
+  elsif u.eql_lit(func_name, "DuplicateHandle")
+    return bitcast[Usize](&thunk_duplicate_handle)
+  elsif u.eql_lit(func_name, "TlsAlloc")
+    return bitcast[Usize](&thunk_tls_alloc)
+  elsif u.eql_lit(func_name, "TlsFree")
+    return bitcast[Usize](&thunk_tls_free)
+  elsif u.eql_lit(func_name, "TlsGetValue")
+    return bitcast[Usize](&thunk_tls_get_value)
+  elsif u.eql_lit(func_name, "TlsSetValue")
+    return bitcast[Usize](&thunk_tls_set_value)
+  elsif u.eql_lit(func_name, "FlsAlloc")
+    return bitcast[Usize](&thunk_fls_alloc)
+  elsif u.eql_lit(func_name, "FlsFree")
+    return bitcast[Usize](&thunk_fls_free)
+  elsif u.eql_lit(func_name, "FlsGetValue")
+    return bitcast[Usize](&thunk_fls_get_value)
+  elsif u.eql_lit(func_name, "FlsSetValue")
+    return bitcast[Usize](&thunk_fls_set_value)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_bcrypt_and_winhttp(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "BCryptGenRandom")
+    return bitcast[Usize](&thunk_bcrypt_gen_random)
+  elsif u.eql_lit(func_name, "BCryptOpenAlgorithmProvider")
+    return bitcast[Usize](&thunk_bcrypt_open_algorithm_provider)
+  elsif u.eql_lit(func_name, "BCryptCloseAlgorithmProvider")
+    return bitcast[Usize](&thunk_bcrypt_close_algorithm_provider)
+  elsif u.eql_lit(func_name, "BCryptGetProperty")
+    return bitcast[Usize](&thunk_bcrypt_get_property)
+  elsif u.eql_lit(func_name, "BCryptCreateHash")
+    return bitcast[Usize](&thunk_bcrypt_create_hash)
+  elsif u.eql_lit(func_name, "BCryptHashData")
+    return bitcast[Usize](&thunk_bcrypt_hash_data)
+  elsif u.eql_lit(func_name, "BCryptFinishHash")
+    return bitcast[Usize](&thunk_bcrypt_finish_hash)
+  elsif u.eql_lit(func_name, "BCryptDestroyHash")
+    return bitcast[Usize](&thunk_bcrypt_destroy_hash)
+  elsif u.eql_lit(func_name, "WinHttpOpen")
+    return bitcast[Usize](&thunk_win_http_open)
+  elsif u.eql_lit(func_name, "WinHttpConnect")
+    return bitcast[Usize](&thunk_win_http_connect)
+  elsif u.eql_lit(func_name, "WinHttpOpenRequest")
+    return bitcast[Usize](&thunk_win_http_open_request)
+  elsif u.eql_lit(func_name, "WinHttpSetOption")
+    return bitcast[Usize](&thunk_win_http_set_option)
+  elsif u.eql_lit(func_name, "WinHttpQueryOption")
+    return bitcast[Usize](&thunk_win_http_query_option)
+  elsif u.eql_lit(func_name, "WinHttpSetTimeouts")
+    return bitcast[Usize](&thunk_win_http_set_timeouts)
+  elsif u.eql_lit(func_name, "WinHttpAddRequestHeaders")
+    return bitcast[Usize](&thunk_win_http_add_request_headers)
+  elsif u.eql_lit(func_name, "WinHttpSendRequest")
+    return bitcast[Usize](&thunk_win_http_send_request)
+  elsif u.eql_lit(func_name, "WinHttpWriteData")
+    return bitcast[Usize](&thunk_win_http_write_data)
+  elsif u.eql_lit(func_name, "WinHttpReceiveResponse")
+    return bitcast[Usize](&thunk_win_http_receive_response)
+  elsif u.eql_lit(func_name, "WinHttpQueryDataAvailable")
+    return bitcast[Usize](&thunk_win_http_query_data_available)
+  elsif u.eql_lit(func_name, "WinHttpReadData")
+    return bitcast[Usize](&thunk_win_http_read_data)
+  elsif u.eql_lit(func_name, "WinHttpQueryHeaders")
+    return bitcast[Usize](&thunk_win_http_query_headers)
+  elsif u.eql_lit(func_name, "WinHttpCloseHandle")
+    return bitcast[Usize](&thunk_win_http_close_handle)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_sys_and_files(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "GetSystemInfo") or u.eql_lit(func_name, "GetNativeSystemInfo")
+    return bitcast[Usize](&thunk_get_system_info)
+  elsif u.eql_lit(func_name, "GlobalMemoryStatus")
+    return bitcast[Usize](&thunk_global_memory_status)
+  elsif u.eql_lit(func_name, "GlobalMemoryStatusEx")
+    return bitcast[Usize](&thunk_global_memory_status_ex)
+  elsif u.eql_lit(func_name, "GetTickCount")
+    return bitcast[Usize](&thunk_get_tick_count)
+  elsif u.eql_lit(func_name, "GetTickCount64")
+    return bitcast[Usize](&thunk_get_tick_count64)
+  elsif u.eql_lit(func_name, "GetSystemTimeAsFileTime") or u.eql_lit(func_name, "GetSystemTimePreciseAsFileTime")
+    return bitcast[Usize](&thunk_get_system_time_as_file_time)
+  elsif u.eql_lit(func_name, "IsProcessorFeaturePresent")
+    return bitcast[Usize](&thunk_is_processor_feature_present)
+  elsif u.eql_lit(func_name, "GetEnabledXStateFeatures")
+    return bitcast[Usize](&thunk_get_enabled_xstate_features)
+  elsif u.eql_lit(func_name, "EncodePointer") or u.eql_lit(func_name, "DecodePointer")
+    return bitcast[Usize](&thunk_encode_pointer)
+  elsif u.eql_lit(func_name, "OutputDebugStringA")
+    return bitcast[Usize](&thunk_output_debug_string_a)
+  elsif u.eql_lit(func_name, "OutputDebugStringW")
+    return bitcast[Usize](&thunk_output_debug_string_w)
+  elsif u.eql_lit(func_name, "MultiByteToWideChar")
+    return bitcast[Usize](&thunk_multi_byte_to_wide_char)
+  elsif u.eql_lit(func_name, "WideCharToMultiByte")
+    return bitcast[Usize](&thunk_wide_char_to_multi_byte)
+  elsif u.eql_lit(func_name, "GetFileSize")
+    return bitcast[Usize](&thunk_get_file_size)
+  elsif u.eql_lit(func_name, "SetFilePointerEx")
+    return bitcast[Usize](&thunk_set_file_pointer_ex)
+  elsif u.eql_lit(func_name, "FlushFileBuffers")
+    return bitcast[Usize](&thunk_flush_file_buffers)
+  elsif u.eql_lit(func_name, "SetEndOfFile")
+    return bitcast[Usize](&thunk_set_end_of_file)
+  elsif u.eql_lit(func_name, "GetFileAttributesW")
+    return bitcast[Usize](&thunk_get_file_attributes_w)
+  elsif u.eql_lit(func_name, "GetFileType")
+    return bitcast[Usize](&thunk_get_file_type)
+  elsif u.eql_lit(func_name, "GetConsoleMode")
+    return bitcast[Usize](&thunk_get_console_mode)
+  elsif u.eql_lit(func_name, "SetConsoleMode")
+    return bitcast[Usize](&thunk_set_console_mode)
+  elsif u.eql_lit(func_name, "GetTempPathA")
+    return bitcast[Usize](&thunk_get_temp_path_a)
+  elsif u.eql_lit(func_name, "GetTempPathW") or u.eql_lit(func_name, "GetTempPath2W")
+    return bitcast[Usize](&thunk_get_temp_path_w)
+  elsif u.eql_lit(func_name, "GetModuleFileNameA")
+    return bitcast[Usize](&thunk_get_module_file_name_a)
+  elsif u.eql_lit(func_name, "CreateFileMappingW") or u.eql_lit(func_name, "CreateFileMappingA")
+    return bitcast[Usize](&thunk_create_file_mapping_w)
+  elsif u.eql_lit(func_name, "MapViewOfFile")
+    return bitcast[Usize](&thunk_map_view_of_file)
+  elsif u.eql_lit(func_name, "UnmapViewOfFile")
+    return bitcast[Usize](&thunk_unmap_view_of_file)
+  elsif u.eql_lit(func_name, "GetACP")
+    return bitcast[Usize](&thunk_get_acp)
+  elsif u.eql_lit(func_name, "IsValidCodePage")
+    return bitcast[Usize](&thunk_is_valid_code_page)
+  elsif u.eql_lit(func_name, "IsValidLocale")
+    return bitcast[Usize](&thunk_is_valid_locale)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_crt_and_fmt(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "_errno")
+    return bitcast[Usize](&thunk_errno_ptr)
+  elsif u.eql_lit(func_name, "calloc")
+    return bitcast[Usize](&thunk_crt_calloc)
+  elsif u.eql_lit(func_name, "realloc")
+    return bitcast[Usize](&thunk_crt_realloc)
+  elsif u.eql_lit(func_name, "puts")
+    return bitcast[Usize](&thunk_crt_puts)
+  elsif u.eql_lit(func_name, "putchar")
+    return bitcast[Usize](&thunk_crt_putchar)
+  elsif u.eql_lit(func_name, "strerror")
+    return bitcast[Usize](&thunk_crt_strerror)
+  elsif u.eql_lit(func_name, "time")
+    return bitcast[Usize](&thunk_crt_time64)
+  elsif u.eql_lit(func_name, "clock")
+    return bitcast[Usize](&thunk_crt_clock)
+  elsif u.eql_lit(func_name, "setlocale")
+    return bitcast[Usize](&thunk_crt_set_locale)
+  elsif u.eql_lit(func_name, "signal")
+    return bitcast[Usize](&thunk_crt_signal)
+  elsif u.eql_lit(func_name, "_lock")
+    return bitcast[Usize](&thunk_crt_lock)
+  elsif u.eql_lit(func_name, "_unlock")
+    return bitcast[Usize](&thunk_crt_unlock)
+  elsif u.eql_lit(func_name, "_write")
+    return bitcast[Usize](&thunk_crt_write)
+  elsif u.eql_lit(func_name, "_read")
+    return bitcast[Usize](&thunk_crt_read)
+  elsif u.eql_lit(func_name, "_close")
+    return bitcast[Usize](&thunk_crt_close)
+  elsif u.eql_lit(func_name, "_lseeki64")
+    return bitcast[Usize](&thunk_crt_lseek64)
+  elsif u.eql_lit(func_name, "___lc_codepage_func")
+    return bitcast[Usize](&thunk_crt_lc_codepage)
+  elsif u.eql_lit(func_name, "__iob_func")
+    return bitcast[Usize](&crt_win32_thunks.thunk_acrt_iob_func)
+  elsif u.eql_lit(func_name, "memchr")
+    return bitcast[Usize](&thunk_memchr)
+  elsif u.eql_lit(func_name, "strcpy")
+    return bitcast[Usize](&thunk_strcpy)
+  elsif u.eql_lit(func_name, "strncpy")
+    return bitcast[Usize](&thunk_strncpy)
+  elsif u.eql_lit(func_name, "strtol")
+    return bitcast[Usize](&thunk_strtol)
+  elsif u.eql_lit(func_name, "strtoul")
+    return bitcast[Usize](&thunk_strtoul)
+  elsif u.eql_lit(func_name, "mbrtowc")
+    return bitcast[Usize](&thunk_mbrtowc)
+  elsif u.eql_lit(func_name, "wcrtomb")
+    return bitcast[Usize](&thunk_wcrtomb)
+  elsif u.eql_lit(func_name, "FormatMessageA")
+    return bitcast[Usize](&thunk_format_message_a)
+  elsif u.eql_lit(func_name, "FormatMessageW")
+    return bitcast[Usize](&thunk_format_message_w)
+  elsif u.eql_lit(func_name, "LocalAlloc")
+    return bitcast[Usize](&thunk_local_alloc)
+  elsif u.eql_lit(func_name, "LocalFree")
+    return bitcast[Usize](&thunk_local_free)
+  elsif u.eql_lit(func_name, "vsnprintf") or u.eql_lit(func_name, "_vsnprintf")
+    return bitcast[Usize](&thunk_vsnprintf)
+  elsif u.eql_lit(func_name, "vfprintf")
+    return bitcast[Usize](&thunk_vfprintf)
+  elsif u.eql_lit(func_name, "__C_specific_handler")
+    return bitcast[Usize](&thunk_c_specific_handler)
+  end
+  nil
+end
+
+@[nogc]
+def resolve_deep_win32_thunk(func_name: u.ByteSpan) -> Usize?
+  r = resolve_sync_and_tls(func_name)
+  if r != nil
+    return r
+  end
+  r = resolve_bcrypt_and_winhttp(func_name)
+  if r != nil
+    return r
+  end
+  r = resolve_sys_and_files(func_name)
+  if r != nil
+    return r
+  end
+  resolve_crt_and_fmt(func_name)
+end
+
+@[nogc]
+def resolve_for_domain(domain: dll_domain.DllDomain, func_name: u.ByteSpan) -> Usize?
+  is_winhttp = u.starts_with_lit(func_name, "WinHttp")
+  is_crt = is_crt_func_name(func_name)
+
+  if domain == dll_domain.DllDomain.winsock_net
+    if is_winhttp
+      return resolve_deep_win32_thunk(func_name)
+    end
+    return nil
+  elsif domain == dll_domain.DllDomain.crt
+    if is_crt
+      return resolve_deep_win32_thunk(func_name)
+    end
+    return nil
+  elsif domain == dll_domain.DllDomain.ntdll
+    if u.starts_with_lit(func_name, "Rtl") or u.eql_lit(func_name, "EncodePointer") or u.eql_lit(func_name, "DecodePointer") or u.eql_lit(func_name, "__C_specific_handler") or u.eql_lit(func_name, "_vsnprintf") or u.eql_lit(func_name, "vsnprintf")
+      return resolve_deep_win32_thunk(func_name)
+    end
+    if u.eql_lit(func_name, "memchr") or u.eql_lit(func_name, "strcpy") or u.eql_lit(func_name, "strncpy") or u.eql_lit(func_name, "strtol") or u.eql_lit(func_name, "strtoul")
+      return resolve_deep_win32_thunk(func_name)
+    end
+    return nil
+  elsif domain == dll_domain.DllDomain.kernel_advapi_sys
+    if is_winhttp or (is_crt and !u.eql_lit(func_name, "__C_specific_handler"))
+      return nil
+    end
+    return resolve_deep_win32_thunk(func_name)
+  end
+  nil
+end

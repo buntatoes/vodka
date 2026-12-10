@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Windows Biometric Framework (WBF) API (winbio.dll).
+
+import "common/pe_abi" as abi
+import "forwarders/fwd_util" as fu
+
+const winbio_type_fingerprint: U32 = 0x00000008
+const winbio_pool_system: U32 = 1
+const winbio_pool_private: U32 = 2
+
+const winbio_e_unsupported_factor: I32 = bitcast[I32](0x80098001.to_u32)
+const winbio_e_invalid_unit: I32 = bitcast[I32](0x80098002.to_u32)
+const winbio_e_unknown_id: I32 = bitcast[I32](0x80098003.to_u32)
+const winbio_e_no_capture_data: I32 = bitcast[I32](0x8009800B.to_u32)
+
+const max_sessions: Usize = 16
+const session_magic: U32 = 0x57420000
+
+@[repr(C)]
+struct WinBioVersion
+  major_version: U32
+  minor_version: U32
+end
+
+@[repr(C)]
+struct WinBioUnitSchema
+  unit_id: U32
+  pool_type: U32
+  biometric_factor: U32
+  sensor_sub_type: U32
+  capabilities: U32
+  device_instance_id: StaticArray[U16, 64]
+  description: StaticArray[U16, 64]
+  manufacturer: StaticArray[U16, 32]
+  model: StaticArray[U16, 32]
+  serial_number: StaticArray[U16, 32]
+  firmware_version: WinBioVersion
+end
+
+@[repr(C)]
+struct WinBioStorageSchema
+  biometric_factor: U32
+  database_id: Guid
+  data_format: Guid
+  attributes: U32
+  file_path: StaticArray[U16, 64]
+  connection_string: StaticArray[U16, 64]
+end
+
+struct BioSession
+  active: Bool
+  factor: U32
+  pool_type: U32
+end
+
+g_sessions: StaticArray[BioSession, 16] = StaticArray[BioSession, 16].zero()
+g_unit_schema: StaticArray[WinBioUnitSchema, 1] = StaticArray[WinBioUnitSchema, 1].zero()
+g_storage_schema: StaticArray[WinBioStorageSchema, 1] = StaticArray[WinBioStorageSchema, 1].zero()
+g_schemas_inited: Bool = false
+
+@[nogc]
+def ensure_schemas() -> Void
+  if g_schemas_inited
+    return
+  end
+  u = &g_unit_schema[0]
+  u.unit_id = 1
+  u.pool_type = winbio_pool_system
+  u.biometric_factor = winbio_type_fingerprint
+  u.firmware_version = WinBioVersion { major_version: 1, minor_version: 0 }
+  _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&u.device_instance_id[0]), 64, "VODKA\\BIO_FP_0")
+  _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&u.description[0]), 64, "Virtual Fingerprint Reader")
+  _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&u.manufacturer[0]), 32, "Vodka")
+  _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&u.model[0]), 32, "WBF-Sim")
+
+  s = &g_storage_schema[0]
+  s.biometric_factor = winbio_type_fingerprint
+  s.database_id = abi.make_guid(0x10203040, 0x5060, 0x7080, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01)
+  _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&s.file_path[0]), 64, "C:\\Windows\\System32\\WinBioDatabase\\default.dat")
+  g_schemas_inited = true
+end
+
+@[nogc]
+def get_session(h: U32) -> Ptr[BioSession]?
+  if (h & 0xFFFF0000.to_u32) != session_magic
+    return nil
+  end
+  idx = (h & 0xFFFF.to_u32).to_usize
+  if idx >= max_sessions or not g_sessions[idx].active
+    return nil
+  end
+  &g_sessions[idx]
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("WinBioOpenSession")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_open_session(
+  factor: U32,
+  pool_type: U32,
+  _flags: U32,
+  _unit_array: Ptr[U32]?,
+  _unit_count: Usize,
+  _database_id: Ptr[Guid]?,
+  session_handle: Ptr[U32]?,
+) -> I32
+  if session_handle == nil
+    return abi.e_pointer
+  end
+  if factor != winbio_type_fingerprint
+    return winbio_e_unsupported_factor
+  end
+  if pool_type != winbio_pool_system and pool_type != winbio_pool_private
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[U32]](session_handle)
+  i: Usize = 0
+  while i < max_sessions
+    if not g_sessions[i].active
+      g_sessions[i] = BioSession { active: true, factor: factor, pool_type: pool_type }
+      out.* = session_magic | i.to_u32
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.e_outofmemory
+end
+
+@[export("WinBioCloseSession")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_close_session(session_handle: U32) -> I32
+  s_opt = get_session(session_handle)
+  if s_opt == nil
+    return abi.e_handle
+  end
+  bitcast[Ptr[BioSession]](s_opt).active = false
+  abi.s_ok
+end
+
+@[export("WinBioEnumBiometricUnits")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_enum_biometric_units(
+  factor: U32,
+  unit_schema_array: Ptr[Ptr[WinBioUnitSchema]?]?,
+  unit_count: Ptr[Usize]?,
+) -> I32
+  if unit_schema_array == nil or unit_count == nil
+    return abi.e_pointer
+  end
+  out_arr = bitcast[Ptr[Ptr[WinBioUnitSchema]?]](unit_schema_array)
+  out_cnt = bitcast[Ptr[Usize]](unit_count)
+  if factor != winbio_type_fingerprint
+    out_arr.* = nil
+    out_cnt.* = 0
+    return winbio_e_unsupported_factor
+  end
+  ensure_schemas()
+  out_arr.* = bitcast[Ptr[WinBioUnitSchema]?](&g_unit_schema[0])
+  out_cnt.* = 1
+  abi.s_ok
+end
+
+@[export("WinBioEnumDatabases")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_enum_databases(
+  factor: U32,
+  storage_schema_array: Ptr[Ptr[WinBioStorageSchema]?]?,
+  storage_count: Ptr[Usize]?,
+) -> I32
+  if storage_schema_array == nil or storage_count == nil
+    return abi.e_pointer
+  end
+  out_arr = bitcast[Ptr[Ptr[WinBioStorageSchema]?]](storage_schema_array)
+  out_cnt = bitcast[Ptr[Usize]](storage_count)
+  if factor != winbio_type_fingerprint
+    out_arr.* = nil
+    out_cnt.* = 0
+    return winbio_e_unsupported_factor
+  end
+  ensure_schemas()
+  out_arr.* = bitcast[Ptr[WinBioStorageSchema]?](&g_storage_schema[0])
+  out_cnt.* = 1
+  abi.s_ok
+end
+
+@[export("WinBioVerify")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_verify(
+  session_handle: U32,
+  identity: Ptr[Void]?,
+  _sub_factor: U8,
+  unit_id: Ptr[U32]?,
+  match_out: Ptr[U8]?,
+  reject_detail: Ptr[U32]?,
+) -> I32
+  if get_session(session_handle) == nil
+    return abi.e_handle
+  end
+  if identity == nil
+    return abi.e_invalidarg
+  end
+  if unit_id != nil
+    bitcast[Ptr[U32]](unit_id).* = 1
+  end
+  if match_out != nil
+    bitcast[Ptr[U8]](match_out).* = 0
+  end
+  if reject_detail != nil
+    bitcast[Ptr[U32]](reject_detail).* = 0
+  end
+  winbio_e_no_capture_data
+end
+
+@[export("WinBioIdentify")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_identify(
+  session_handle: U32,
+  unit_id: Ptr[U32]?,
+  _identity: Ptr[Void]?,
+  sub_factor: Ptr[U8]?,
+  reject_detail: Ptr[U32]?,
+) -> I32
+  if get_session(session_handle) == nil
+    return abi.e_handle
+  end
+  if unit_id != nil
+    bitcast[Ptr[U32]](unit_id).* = 1
+  end
+  if sub_factor != nil
+    bitcast[Ptr[U8]](sub_factor).* = 0
+  end
+  if reject_detail != nil
+    bitcast[Ptr[U32]](reject_detail).* = 0
+  end
+  winbio_e_no_capture_data
+end
+
+@[export("WinBioFree")]
+@[callconv("winapi")]
+@[nogc]
+def exp_win_bio_free(address: Ptr[Void]?) -> I32
+  if address == nil
+    return abi.e_invalidarg
+  end
+  abi.s_ok
+end

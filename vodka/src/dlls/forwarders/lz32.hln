@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# LZ32 SZDD Decompression & Streaming I/O API (lz32.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const szdd_header_size: Usize = 14
+const ring_size: Usize = 4096
+const ring_mask: Usize = 4095
+const ring_init_pos: Usize = 4080
+
+const lzerror_badinhandle: I32 = -1
+const lzerror_badouthandle: I32 = -2
+const lzerror_read: I32 = -3
+const lzerror_write: I32 = -4
+const lzerror_globalloc: I32 = -5
+const lzerror_globlock: I32 = -6
+const lzerror_badvalue: I32 = -7
+const lzerror_unknownalg: I32 = -8
+
+const handle_base: I32 = 100
+const max_slots: Usize = 16
+const max_slot_bytes: Usize = 8192
+
+@[repr(C)]
+struct OfStruct
+  c_bytes: U8
+  f_fixed_disk: U8
+  n_err_code: U16
+  reserved1: U16
+  reserved2: U16
+  sz_path_name: StaticArray[U8, 128]
+end
+
+struct LzSlot
+  active: Bool
+  pos: Usize
+  len: Usize
+  name: StaticArray[U8, 128]
+  data: StaticArray[U8, 8192]
+end
+
+g_slots: StaticArray[LzSlot, 16] = StaticArray[LzSlot, 16].zero()
+
+@[nogc]
+def has_szdd_magic(src: Ptr[U8], n: Usize) -> Bool
+  if n < szdd_header_size
+    return false
+  end
+  src[0] == 0x53 and src[1] == 0x5A and src[2] == 0x44 and src[3] == 0x44 and \
+  src[4] == 0x88 and src[5] == 0xF0 and src[6] == 0x27 and src[7] == 0x33
+end
+
+@[nogc]
+def vodka_compress_szdd(src: Ptr[U8]?, src_len: Usize, out: Ptr[U8], out_cap: Usize) -> Usize?
+  if out_cap < szdd_header_size
+    return nil
+  end
+  out[0] = 0x53
+  out[1] = 0x5A
+  out[2] = 0x44
+  out[3] = 0x44
+  out[4] = 0x88
+  out[5] = 0xF0
+  out[6] = 0x27
+  out[7] = 0x33
+  out[8] = 65 # 'A'
+  out[9] = 95 # '_'
+  fu.write_u32_le(bitcast[Ptr[Void]?](&out[10]), src_len.to_u32)
+
+  if src_len == 0 or src == nil
+    return szdd_header_size
+  end
+  sp = bitcast[Ptr[U8]](src)
+
+  ring: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+  r: Usize = 0
+  while r < ring_size
+    ring[r] = 32
+    r += 1
+  end
+  rpos: Usize = ring_init_pos
+  in_pos: Usize = 0
+  out_pos: Usize = szdd_header_size
+
+  while in_pos < src_len
+    if out_pos + 1 > out_cap
+      return nil
+    end
+    flag_pos = out_pos
+    out_pos += 1
+    flags: U32 = 0
+    bit: U32 = 0
+    while bit < 8 and in_pos < src_len
+      best_len: Usize = 0
+      best_pos: Usize = 0
+      # Probe recent ring entries for LZSS match of >=3 bytes up to 18.
+      max_try = fu.min_usize(18, src_len - in_pos)
+      if max_try >= 3
+        off: Usize = 1
+        limit = fu.min_usize(256, ring_size - 1)
+        while off <= limit
+          cand = (rpos + ring_size - off) & ring_mask
+          ml: Usize = 0
+          while ml < max_try and ring[(cand + ml) & ring_mask] == sp[in_pos + ml]
+            ml += 1
+          end
+          if ml >= 3 and ml > best_len
+            best_len = ml
+            best_pos = cand
+            if best_len == 18
+              break
+            end
+          end
+          off += 1
+        end
+      end
+
+      if best_len >= 3
+        if out_pos + 2 > out_cap
+          return nil
+        end
+        out[out_pos] = (best_pos & 0xFF).to_u8
+        out[out_pos + 1] = (((best_pos >> 4) & 0xF0) | (best_len - 3)).to_u8
+        out_pos += 2
+        k: Usize = 0
+        while k < best_len
+          ring[rpos] = sp[in_pos + k]
+          rpos = (rpos + 1) & ring_mask
+          k += 1
+        end
+        in_pos += best_len
+      else
+        if out_pos + 1 > out_cap
+          return nil
+        end
+        flags = flags | (1.to_u32 << bit)
+        b = sp[in_pos]
+        out[out_pos] = b
+        out_pos += 1
+        ring[rpos] = b
+        rpos = (rpos + 1) & ring_mask
+        in_pos += 1
+      end
+      bit += 1
+    end
+    out[flag_pos] = flags.to_u8
+  end
+  out_pos
+end
+
+@[nogc]
+def vodka_decompress_szdd(src: Ptr[U8]?, src_len: Usize, out: Ptr[U8], out_cap: Usize) -> Usize?
+  if src == nil or src_len < szdd_header_size
+    return nil
+  end
+  sp = bitcast[Ptr[U8]](src)
+  if not has_szdd_magic(sp, src_len)
+    return nil
+  end
+  if sp[8] != 65
+    return nil
+  end
+  uncomp_len = fu.read_u32_le(bitcast[Ptr[Void]?](&sp[10])).to_usize
+  if uncomp_len > out_cap
+    return nil
+  end
+  if uncomp_len == 0
+    return 0
+  end
+
+  ring: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+  r: Usize = 0
+  while r < ring_size
+    ring[r] = 32
+    r += 1
+  end
+  rpos: Usize = ring_init_pos
+  in_pos: Usize = szdd_header_size
+  out_pos: Usize = 0
+
+  while in_pos < src_len and out_pos < uncomp_len
+    flags = sp[in_pos].to_u32
+    in_pos += 1
+    bit: U32 = 0
+    while bit < 8 and in_pos < src_len and out_pos < uncomp_len
+      if (flags & (1.to_u32 << bit)) != 0
+        b = sp[in_pos]
+        in_pos += 1
+        out[out_pos] = b
+        out_pos += 1
+        ring[rpos] = b
+        rpos = (rpos + 1) & ring_mask
+      else
+        if in_pos + 1 >= src_len
+          break
+        end
+        b0 = sp[in_pos].to_usize
+        b1 = sp[in_pos + 1].to_usize
+        in_pos += 2
+        mpos = b0 | ((b1 & 0xF0) << 4)
+        mlen = (b1 & 0x0F) + 3
+        k: Usize = 0
+        while k < mlen and out_pos < uncomp_len
+          b = ring[(mpos + k) & ring_mask]
+          out[out_pos] = b
+          out_pos += 1
+          ring[rpos] = b
+          rpos = (rpos + 1) & ring_mask
+          k += 1
+        end
+      end
+      bit += 1
+    end
+  end
+  out_pos
+end
+
+@[nogc]
+def find_slot(h: I32) -> Ptr[LzSlot]?
+  if h < handle_base
+    return nil
+  end
+  idx = (h - handle_base).to_usize
+  if idx >= max_slots or not g_slots[idx].active
+    return nil
+  end
+  &g_slots[idx]
+end
+
+@[nogc]
+def vodka_open_memory_slot(data: Ptr[U8]?, data_len: Usize) -> I32
+  if data_len > max_slot_bytes
+    return lzerror_globalloc
+  end
+  i: Usize = 0
+  while i < max_slots
+    if not g_slots[i].active
+      g_slots[i] = LzSlot.zero()
+      g_slots[i].active = true
+      g_slots[i].len = data_len
+      if data != nil and data_len > 0
+        fu.copy_bytes(&g_slots[i].data[0], bitcast[Ptr[U8]](data), data_len)
+      end
+      return handle_base + i.to_i32
+    end
+    i += 1
+  end
+  lzerror_globalloc
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("LZInit")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_init(hf_src: I32) -> I32
+  slot_opt = find_slot(hf_src)
+  if slot_opt == nil
+    return lzerror_badinhandle
+  end
+  s = bitcast[Ptr[LzSlot]](slot_opt)
+  if has_szdd_magic(&s.data[0], s.len)
+    if s.data[8] != 65
+      return lzerror_unknownalg
+    end
+    tmp: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero()
+    dec_opt = vodka_decompress_szdd(&s.data[0], s.len, &tmp[0], max_slot_bytes)
+    if dec_opt == nil
+      return lzerror_read
+    end
+    fu.copy_bytes(&s.data[0], &tmp[0], dec_opt)
+    s.len = dec_opt
+  end
+  s.pos = 0
+  hf_src
+end
+
+@[export("LZOpenFileA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_open_file_a(lp_file_name: Ptr[U8]?, lp_re_open_buf: Ptr[OfStruct]?, _w_style: U16) -> I32
+  if lp_file_name == nil
+    return lzerror_badvalue
+  end
+  if lp_re_open_buf != nil
+    ob = bitcast[Ptr[OfStruct]](lp_re_open_buf)
+    ob.* = OfStruct.zero()
+    ob.c_bytes = sizeof[OfStruct]().to_u8
+    _ = fu.copy_cstr_z(bitcast[Ptr[U8]?](&ob.sz_path_name[0]), 128, lp_file_name)
+  end
+  i: Usize = 0
+  while i < max_slots
+    if not g_slots[i].active
+      g_slots[i] = LzSlot.zero()
+      g_slots[i].active = true
+      _ = fu.copy_cstr_z(bitcast[Ptr[U8]?](&g_slots[i].name[0]), 128, lp_file_name)
+      return handle_base + i.to_i32
+    end
+    i += 1
+  end
+  lzerror_globalloc
+end
+
+@[export("LZOpenFileW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_open_file_w(lp_file_name: Ptr[U16]?, lp_re_open_buf: Ptr[OfStruct]?, w_style: U16) -> I32
+  if lp_file_name == nil
+    return lzerror_badvalue
+  end
+  abuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_file_name), utf16.len_w(lp_file_name), &abuf[0], 128)
+  exp_lz_open_file_a(&abuf[0], lp_re_open_buf, w_style)
+end
+
+@[export("LZRead")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_read(h_file: I32, lp_buffer: Ptr[U8]?, cbytes: I32) -> I32
+  if cbytes < 0 or lp_buffer == nil
+    return lzerror_badvalue
+  end
+  slot_opt = find_slot(h_file)
+  if slot_opt == nil
+    return lzerror_badinhandle
+  end
+  s = bitcast[Ptr[LzSlot]](slot_opt)
+  if s.pos >= s.len
+    return 0
+  end
+  avail = s.len - s.pos
+  n = fu.min_usize(cbytes.to_usize, avail)
+  fu.copy_bytes(bitcast[Ptr[U8]](lp_buffer), &s.data[s.pos], n)
+  s.pos += n
+  n.to_i32
+end
+
+@[export("LZSeek")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_seek(h_file: I32, l_offset: I32, i_origin: I32) -> I32
+  slot_opt = find_slot(h_file)
+  if slot_opt == nil
+    return lzerror_badinhandle
+  end
+  s = bitcast[Ptr[LzSlot]](slot_opt)
+  base: I64 = 0
+  if i_origin == 0
+    base = 0
+  elsif i_origin == 1
+    base = s.pos.to_i64
+  elsif i_origin == 2
+    base = s.len.to_i64
+  else
+    return lzerror_badvalue
+  end
+  target = base + l_offset.to_i64
+  if target < 0
+    return lzerror_badvalue
+  end
+  if target > max_slot_bytes.to_i64
+    return lzerror_badvalue
+  end
+  s.pos = target.to_usize
+  target.to_i32
+end
+
+@[export("LZCopy")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_copy(hf_source: I32, hf_dest: I32) -> I32
+  src_opt = find_slot(hf_source)
+  if src_opt == nil
+    return lzerror_badinhandle
+  end
+  dst_opt = find_slot(hf_dest)
+  if dst_opt == nil
+    return lzerror_badouthandle
+  end
+  src = bitcast[Ptr[LzSlot]](src_opt)
+  dst = bitcast[Ptr[LzSlot]](dst_opt)
+  if src.pos >= src.len
+    return 0
+  end
+  rem = src.len - src.pos
+  if has_szdd_magic(&src.data[src.pos], rem)
+    if dst.pos >= max_slot_bytes
+      return lzerror_write
+    end
+    dec_opt = vodka_decompress_szdd(&src.data[src.pos], rem, &dst.data[dst.pos], max_slot_bytes - dst.pos)
+    if dec_opt == nil
+      return lzerror_read
+    end
+    dec = dec_opt
+    src.pos = src.len
+    dst.pos += dec
+    if dst.pos > dst.len
+      dst.len = dst.pos
+    end
+    return dec.to_i32
+  end
+  if dst.pos + rem > max_slot_bytes
+    return lzerror_write
+  end
+  fu.copy_bytes(&dst.data[dst.pos], &src.data[src.pos], rem)
+  src.pos = src.len
+  dst.pos += rem
+  if dst.pos > dst.len
+    dst.len = dst.pos
+  end
+  rem.to_i32
+end
+
+@[export("LZClose")]
+@[callconv("winapi")]
+@[nogc]
+def exp_lz_close(h_file: I32) -> Void
+  slot_opt = find_slot(h_file)
+  if slot_opt == nil
+    return
+  end
+  s = bitcast[Ptr[LzSlot]](slot_opt)
+  s.* = LzSlot.zero()
+end
+
+@[export("GetExpandedNameA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_expanded_name_a(lpsz_source: Ptr[U8]?, lpsz_buffer: Ptr[U8]?) -> I32
+  if lpsz_source == nil or lpsz_buffer == nil
+    return lzerror_badvalue
+  end
+  slen = utf16.len_a(lpsz_source)
+  if slen == 0
+    return lzerror_badvalue
+  end
+  dst = bitcast[Ptr[U8]](lpsz_buffer)
+  n = fu.copy_cstr_slice(lpsz_buffer, 260, lpsz_source, slen)
+  if n > 0 and dst[n - 1] == 95
+    dst[n - 1] = 101
+  end
+  1
+end
+
+@[export("GetExpandedNameW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_expanded_name_w(lpsz_source: Ptr[U16]?, lpsz_buffer: Ptr[U16]?) -> I32
+  if lpsz_source == nil or lpsz_buffer == nil
+    return lzerror_badvalue
+  end
+  wlen = utf16.len_w(lpsz_source)
+  if wlen == 0
+    return lzerror_badvalue
+  end
+  dst = bitcast[Ptr[U16]](lpsz_buffer)
+  n = fu.write_wstr_z(lpsz_buffer, 260, lpsz_source)
+  if n > 0 and dst[n - 1] == 95
+    dst[n - 1] = 101
+  end
+  1
+end

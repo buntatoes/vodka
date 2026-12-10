@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Win16 Serial/Parallel Comm Driver (comm.drv16).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const ie_badid: I16 = -1
+const ie_open: I16 = -2
+const ie_nopen: I16 = -3
+const ie_memory: I16 = -4
+const ie_default: I16 = -5
+
+const queue_cap: Usize = 256
+const num_ports: Usize = 7
+
+@[repr(C)]
+struct Dcb16
+  id: U8
+  baud_rate: U16
+  byte_size: U8
+  parity: U8
+  stop_bits: U8
+  rls_timeout: U16
+  cts_timeout: U16
+  dsr_timeout: U16
+  flags: U16
+  xon_char: U8
+  xoff_char: U8
+  xon_lim: U16
+  xoff_lim: U16
+  pe_char: U8
+  eof_char: U8
+  evt_char: U8
+  tx_delay: U16
+end
+
+@[repr(C)]
+struct ComStat16
+  status: U8
+  cb_in_que: U16
+  cb_out_que: U16
+end
+
+struct CommPort
+  is_open: Bool
+  dcb: Dcb16
+  err_mask: I16
+  in_buf: StaticArray[U8, 256]
+  in_len: U16
+  out_buf: StaticArray[U8, 256]
+  out_len: U16
+end
+
+g_ports: StaticArray[CommPort, 7] = StaticArray[CommPort, 7].zero()
+
+@[nogc]
+def port_name(idx: Usize) -> String
+  match idx
+    when 0
+      return "COM1"
+    when 1
+      return "COM2"
+    when 2
+      return "COM3"
+    when 3
+      return "COM4"
+    when 4
+      return "LPT1"
+    when 5
+      return "LPT2"
+    when 6
+      return "LPT3"
+    else
+      return ""
+  end
+end
+
+@[nogc]
+def parse_port_id(name_ptr: Ptr[U8]) -> Usize?
+  full_len = utf16.len_a(name_ptr)
+  trimmed_len = full_len
+  if full_len >= 5 and name_ptr[4] == 58
+    trimmed_len = 4
+  end
+  i: Usize = 0
+  while i < num_ports
+    pn = port_name(i)
+    if trimmed_len == pn.len and utf16.eql_ascii_ignore_case(name_ptr, trimmed_len, pn.cstr, pn.len)
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def valid_open_port(cid: I16) -> Ptr[CommPort]?
+  if cid < 0
+    return nil
+  end
+  idx = cid.to_usize
+  if idx >= num_ports or not g_ports[idx].is_open
+    return nil
+  end
+  &g_ports[idx]
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("OpenComm16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_open_comm16(lpsz_dev_control: Ptr[U8]?, _in_q: U16, _out_q: U16) -> I16
+  if lpsz_dev_control == nil
+    return ie_badid
+  end
+  idx_opt = parse_port_id(bitcast[Ptr[U8]](lpsz_dev_control))
+  if idx_opt == nil
+    return ie_badid
+  end
+  idx = idx_opt
+  if g_ports[idx].is_open
+    return ie_open
+  end
+  dcb = Dcb16 {
+    id: idx.to_u8,
+    baud_rate: 9600,
+    byte_size: 8,
+    parity: 0,
+    stop_bits: 0,
+    rls_timeout: 0,
+    cts_timeout: 0,
+    dsr_timeout: 0,
+    flags: 0,
+    xon_char: 0x11,
+    xoff_char: 0x13,
+    xon_lim: 0,
+    xoff_lim: 0,
+    pe_char: 0,
+    eof_char: 0,
+    evt_char: 0,
+    tx_delay: 0
+  }
+  g_ports[idx] = CommPort {
+    is_open: true,
+    dcb: dcb,
+    err_mask: 0,
+    in_buf: StaticArray[U8, 256].zero(),
+    in_len: 0,
+    out_buf: StaticArray[U8, 256].zero(),
+    out_len: 0
+  }
+  idx.to_i16
+end
+
+@[export("CloseComm16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_close_comm16(cid: I16) -> I16
+  p_opt = valid_open_port(cid)
+  if p_opt == nil
+    return ie_badid
+  end
+  port = bitcast[Ptr[CommPort]](p_opt)
+  port.is_open = false
+  port.in_len = 0
+  port.out_len = 0
+  port.err_mask = 0
+  0
+end
+
+@[export("ReadComm16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_read_comm16(cid: I16, lpv_buf: Ptr[U8]?, cb_read: I16) -> I16
+  p_opt = valid_open_port(cid)
+  if p_opt == nil
+    return ie_badid
+  end
+  if lpv_buf == nil or cb_read <= 0
+    return 0
+  end
+  port = bitcast[Ptr[CommPort]](p_opt)
+  if port.in_len == 0
+    return 0
+  end
+  req = cb_read.to_usize
+  avail = port.in_len.to_usize
+  take = fu.min_usize(req, avail)
+  fu.copy_bytes(bitcast[Ptr[U8]](lpv_buf), &port.in_buf[0], take)
+  rem = avail - take
+  j: Usize = 0
+  while j < rem
+    port.in_buf[j] = port.in_buf[take + j]
+    j += 1
+  end
+  port.in_len = rem.to_u16
+  take.to_i16
+end
+
+@[export("WriteComm16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_write_comm16(cid: I16, lpv_buf: Ptr[U8]?, cb_write: I16) -> I16
+  p_opt = valid_open_port(cid)
+  if p_opt == nil
+    return ie_badid
+  end
+  if lpv_buf == nil or cb_write <= 0
+    return 0
+  end
+  port = bitcast[Ptr[CommPort]](p_opt)
+  req = cb_write.to_usize
+  space = queue_cap - port.out_len.to_usize
+  put = fu.min_usize(req, space)
+  if put > 0
+    fu.copy_bytes(&port.out_buf[port.out_len.to_usize], bitcast[Ptr[U8]](lpv_buf), put)
+    port.out_len = (port.out_len.to_usize + put).to_u16
+  end
+  put.to_i16
+end
+
+@[export("GetCommState16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_comm_state16(cid: I16, lp_dcb: Ptr[Dcb16]?) -> I16
+  p_opt = valid_open_port(cid)
+  if p_opt == nil
+    return ie_badid
+  end
+  if lp_dcb == nil
+    return ie_default
+  end
+  bitcast[Ptr[Dcb16]](lp_dcb).* = bitcast[Ptr[CommPort]](p_opt).dcb
+  0
+end
+
+@[export("SetCommState16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_set_comm_state16(lp_dcb: Ptr[Dcb16]?) -> I16
+  if lp_dcb == nil
+    return ie_default
+  end
+  dcb = bitcast[Ptr[Dcb16]](lp_dcb)
+  p_opt = valid_open_port(dcb.id.to_i16)
+  if p_opt == nil
+    return ie_badid
+  end
+  bitcast[Ptr[CommPort]](p_opt).dcb = dcb.*
+  0
+end
+
+@[export("GetCommError16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_comm_error16(cid: I16, lp_stat: Ptr[ComStat16]?) -> I16
+  p_opt = valid_open_port(cid)
+  if p_opt == nil
+    return ie_badid
+  end
+  port = bitcast[Ptr[CommPort]](p_opt)
+  if lp_stat != nil
+    bitcast[Ptr[ComStat16]](lp_stat).* = ComStat16 {
+      status: 0,
+      cb_in_que: port.in_len,
+      cb_out_que: port.out_len
+    }
+  end
+  err = port.err_mask
+  port.err_mask = 0
+  err
+end
+
+@[export("FlushComm16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_flush_comm16(cid: I16, fn_queue: I16) -> I16
+  p_opt = valid_open_port(cid)
+  if p_opt == nil
+    return ie_badid
+  end
+  port = bitcast[Ptr[CommPort]](p_opt)
+  if fn_queue == 0
+    port.out_len = 0
+  elsif fn_queue == 1
+    port.in_len = 0
+  else
+    return ie_default
+  end
+  0
+end

@@ -1,0 +1,1102 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch 16-bit User/Window/GDI16 engines, Win32s helpers, and
+# all 9 VxD DeviceIoControl / VxDCall dispatch engines.
+
+import "common/pe_abi" as abi
+import "compat16/c16_types" as c16
+import "compat16/c16_mem_sys" as cms
+
+# ============================================================================
+# 1. User16 Window, Focus, Active, Capture & Cursor State
+# ============================================================================
+
+struct Window16
+  in_use: U8
+  hwnd: U16
+  parent: U16
+  style: U32
+  visible: U8
+  enabled: U8
+  rect: Rect16
+  title_len: U8
+  title: StaticArray[U8, 64]
+  class_len: U8
+  class_name: StaticArray[U8, 32]
+end
+
+g_ui16_lock: U32 = 0
+g_windows16: StaticArray[Window16, 32] = StaticArray[Window16, 32].zero()
+g_focus_hwnd: U16 = 0
+g_active_hwnd: U16 = 0
+g_capture_hwnd: U16 = 0
+g_cursor_x: I16 = 512
+g_cursor_y: I16 = 384
+g_dblclick_ms: U16 = 500
+
+@[nogc]
+def find_win_idx(hwnd: U16) -> I32
+  if hwnd == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < c16.max_windows16
+    if g_windows16[i].in_use != 0 and g_windows16[i].hwnd == hwnd
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def create_window16(class_name: Ptr[U8]?, title: Ptr[U8]?, style: U32, x: I16, y: I16, w: I16, h: I16, parent: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  i: Usize = 0
+  while i < c16.max_windows16
+    if g_windows16[i].in_use == 0
+      win = &g_windows16[i]
+      win.* = Window16.zero()
+      win.in_use = 1
+      win.hwnd = 0x0400 + (i * 4).to_u16
+      win.parent = parent
+      win.style = style
+      if (style & 0x10000000) != 0
+        win.visible = 1
+      end
+      if (style & 0x08000000) == 0
+        win.enabled = 1
+      end
+      cw = c16.max_i16(w, 0)
+      ch = c16.max_i16(h, 0)
+      win.rect = Rect16.new(x, y, c16.sat_add_i16(x, cw), c16.sat_add_i16(y, ch))
+      win.title_len = c16.copy_cstr_z(&win.title[0], 64, title).to_u8
+      win.class_len = c16.copy_cstr_z(&win.class_name[0], 32, class_name).to_u8
+      if g_active_hwnd == 0
+        g_active_hwnd = win.hwnd
+      end
+      hwnd = win.hwnd
+      abi.spin_unlock(&g_ui16_lock)
+      return hwnd
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  0
+end
+
+@[nogc]
+def destroy_window16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx < 0
+    abi.spin_unlock(&g_ui16_lock)
+    return 0
+  end
+  g_windows16[idx.to_usize].in_use = 0
+  if g_focus_hwnd == hwnd
+    g_focus_hwnd = 0
+  end
+  if g_active_hwnd == hwnd
+    g_active_hwnd = 0
+  end
+  if g_capture_hwnd == hwnd
+    g_capture_hwnd = 0
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  1
+end
+
+@[nogc]
+def is_window16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  ok = find_win_idx(hwnd) >= 0
+  abi.spin_unlock(&g_ui16_lock)
+  if ok
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def show_window16(hwnd: U16, cmd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx < 0
+    abi.spin_unlock(&g_ui16_lock)
+    return 0
+  end
+  w = &g_windows16[idx.to_usize]
+  was_vis = w.visible.to_u16
+  if cmd != 0
+    w.visible = 1
+  else
+    w.visible = 0
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  was_vis
+end
+
+@[nogc]
+def is_window_visible16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  res: U16 = 0
+  if idx >= 0 and g_windows16[idx.to_usize].visible != 0
+    res = 1
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  res
+end
+
+@[nogc]
+def enable_window16(hwnd: U16, enable: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx < 0
+    abi.spin_unlock(&g_ui16_lock)
+    return 0
+  end
+  w = &g_windows16[idx.to_usize]
+  was_dis: U16 = 0
+  if w.enabled == 0
+    was_dis = 1
+  end
+  if enable != 0
+    w.enabled = 1
+  else
+    w.enabled = 0
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  was_dis
+end
+
+@[nogc]
+def is_window_enabled16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  res: U16 = 0
+  if idx >= 0 and g_windows16[idx.to_usize].enabled != 0
+    res = 1
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  res
+end
+
+@[nogc]
+def set_window_text16(hwnd: U16, text: Ptr[U8]?) -> Void
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx >= 0
+    w = &g_windows16[idx.to_usize]
+    w.title_len = c16.copy_cstr_z(&w.title[0], 64, text).to_u8
+  end
+  abi.spin_unlock(&g_ui16_lock)
+end
+
+@[nogc]
+def get_window_text16(hwnd: U16, buf: Ptr[U8]?, max_len: I16) -> I16
+  if buf == nil or max_len <= 0
+    return 0
+  end
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx < 0
+    abi.spin_unlock(&g_ui16_lock)
+    return 0
+  end
+  w = &g_windows16[idx.to_usize]
+  res = c16.copy_cstr_slice(buf, max_len.to_usize, &w.title[0], w.title_len.to_usize).to_i16
+  abi.spin_unlock(&g_ui16_lock)
+  res
+end
+
+@[nogc]
+def get_window_text_length16(hwnd: U16) -> I16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  res: I16 = 0
+  if idx >= 0
+    res = g_windows16[idx.to_usize].title_len.to_i16
+  end
+  abi.spin_unlock(&g_ui16_lock)
+  res
+end
+
+@[nogc]
+def get_window_rect16(hwnd: U16, rc: Ptr[Rect16]?) -> Void
+  if rc == nil
+    return
+  end
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx >= 0
+    bitcast[Ptr[Rect16]](rc).* = g_windows16[idx.to_usize].rect
+  end
+  abi.spin_unlock(&g_ui16_lock)
+end
+
+@[nogc]
+def get_client_rect16(hwnd: U16, rc: Ptr[Rect16]?) -> Void
+  if rc == nil
+    return
+  end
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx >= 0
+    r = g_windows16[idx.to_usize].rect
+    abi.spin_unlock(&g_ui16_lock)
+    bitcast[Ptr[Rect16]](rc).* = Rect16.new(0, 0, c16.sat_sub_i16(r.right, r.left), c16.sat_sub_i16(r.bottom, r.top))
+    return
+  end
+  abi.spin_unlock(&g_ui16_lock)
+end
+
+@[nogc]
+def move_window16(hwnd: U16, x: I16, y: I16, w: I16, h: I16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  idx = find_win_idx(hwnd)
+  if idx < 0
+    abi.spin_unlock(&g_ui16_lock)
+    return 0
+  end
+  g_windows16[idx.to_usize].rect = Rect16.new(x, y, c16.sat_add_i16(x, w), c16.sat_add_i16(y, h))
+  abi.spin_unlock(&g_ui16_lock)
+  1
+end
+
+@[nogc]
+def set_focus16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  prev = g_focus_hwnd
+  g_focus_hwnd = hwnd
+  abi.spin_unlock(&g_ui16_lock)
+  prev
+end
+
+@[nogc]
+def get_focus16() -> U16
+  abi.spin_lock(&g_ui16_lock)
+  res = g_focus_hwnd
+  abi.spin_unlock(&g_ui16_lock)
+  res
+end
+
+@[nogc]
+def set_active_window16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  prev = g_active_hwnd
+  g_active_hwnd = hwnd
+  abi.spin_unlock(&g_ui16_lock)
+  prev
+end
+
+@[nogc]
+def get_active_window16() -> U16
+  abi.spin_lock(&g_ui16_lock)
+  res = g_active_hwnd
+  abi.spin_unlock(&g_ui16_lock)
+  res
+end
+
+@[nogc]
+def set_capture16(hwnd: U16) -> U16
+  abi.spin_lock(&g_ui16_lock)
+  prev = g_capture_hwnd
+  g_capture_hwnd = hwnd
+  abi.spin_unlock(&g_ui16_lock)
+  prev
+end
+
+@[nogc]
+def release_capture16() -> U16
+  abi.spin_lock(&g_ui16_lock)
+  g_capture_hwnd = 0
+  abi.spin_unlock(&g_ui16_lock)
+  1
+end
+
+@[nogc]
+def get_cursor_pos16(pt: Ptr[Point16]?) -> Void
+  if pt == nil
+    return
+  end
+  abi.spin_lock(&g_ui16_lock)
+  x = g_cursor_x
+  y = g_cursor_y
+  abi.spin_unlock(&g_ui16_lock)
+  bitcast[Ptr[Point16]](pt).* = Point16.new(x, y)
+end
+
+@[nogc]
+def set_cursor_pos16(x: I16, y: I16) -> Void
+  abi.spin_lock(&g_ui16_lock)
+  g_cursor_x = x
+  g_cursor_y = y
+  abi.spin_unlock(&g_ui16_lock)
+end
+
+@[nogc]
+def get_double_click_time16() -> U16
+  abi.spin_lock(&g_ui16_lock)
+  ms = g_dblclick_ms
+  abi.spin_unlock(&g_ui16_lock)
+  ms
+end
+
+@[nogc]
+def set_double_click_time16(ms: U16) -> Void
+  abi.spin_lock(&g_ui16_lock)
+  if ms == 0
+    g_dblclick_ms = 500
+  else
+    g_dblclick_ms = ms
+  end
+  abi.spin_unlock(&g_ui16_lock)
+end
+
+# ============================================================================
+# 2. GDI16 DC & Object Table
+# ============================================================================
+
+struct GdiObject16
+  in_use: U8
+  handle: U16
+  kind: U8
+  color: U32
+  width: I16
+  height: I16
+  bpp: U16
+end
+
+struct GdiDC16
+  in_use: U8
+  hdc: U16
+  bk_color: U32
+  text_color: U32
+  bk_mode: U16
+  map_mode: U16
+  rop2: U16
+  poly_fill: U16
+  stretch_mode: U16
+  cur_x: I16
+  cur_y: I16
+  sel_pen: U16
+  sel_brush: U16
+  sel_font: U16
+  sel_bitmap: U16
+  save_depth: I16
+end
+
+g_gdi16_lock: U32 = 0
+g_gdi_dcs: StaticArray[GdiDC16, 32] = StaticArray[GdiDC16, 32].zero()
+g_gdi_objs: StaticArray[GdiObject16, 64] = StaticArray[GdiObject16, 64].zero()
+
+@[nogc]
+def find_dc_idx(hdc: U16) -> I32
+  if hdc == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < c16.max_gdi_dcs
+    if g_gdi_dcs[i].in_use != 0 and g_gdi_dcs[i].hdc == hdc
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def find_obj_idx(hobj: U16) -> I32
+  if hobj == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < c16.max_gdi_objs
+    if g_gdi_objs[i].in_use != 0 and g_gdi_objs[i].handle == hobj
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def create_dc16() -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  i: Usize = 0
+  while i < c16.max_gdi_dcs
+    if g_gdi_dcs[i].in_use == 0
+      dc = &g_gdi_dcs[i]
+      dc.* = GdiDC16.new(1, 0x0800 + (i * 4).to_u16, 0x00FFFFFF, 0x00000000, 2, 1, 13, 1, 1, 0, 0, 0x8007, 0x8000, 0x800D, 0, 0)
+      h = dc.hdc
+      abi.spin_unlock(&g_gdi16_lock)
+      return h
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  0
+end
+
+@[nogc]
+def has_dc16(hdc: U16) -> Bool
+  abi.spin_lock(&g_gdi16_lock)
+  ok = find_dc_idx(hdc) >= 0
+  abi.spin_unlock(&g_gdi16_lock)
+  ok
+end
+
+@[nogc]
+def delete_dc16(hdc: U16) -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  g_gdi_dcs[idx.to_usize].in_use = 0
+  abi.spin_unlock(&g_gdi16_lock)
+  1
+end
+
+@[nogc]
+def save_dc16(hdc: U16) -> I16
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  g_gdi_dcs[idx.to_usize].save_depth += 1
+  d = g_gdi_dcs[idx.to_usize].save_depth
+  abi.spin_unlock(&g_gdi16_lock)
+  d
+end
+
+@[nogc]
+def restore_dc16(hdc: U16, saved: I16) -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  dc = &g_gdi_dcs[idx.to_usize]
+  if saved < 0
+    dc.save_depth = c16.max_i16(c16.sat_add_i16(dc.save_depth, saved), 0)
+  elsif saved > 0 and saved <= dc.save_depth
+    dc.save_depth = saved - 1
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  1
+end
+
+@[nogc]
+def create_gdi_object16(kind: U8, color: U32, w: I16, h: I16, bpp: U16) -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  i: Usize = 0
+  while i < c16.max_gdi_objs
+    if g_gdi_objs[i].in_use == 0
+      obj = &g_gdi_objs[i]
+      obj.* = GdiObject16.new(1, 0x0C00 + (i * 4).to_u16, kind, color, w, h, bpp)
+      handle = obj.handle
+      abi.spin_unlock(&g_gdi16_lock)
+      return handle
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  0
+end
+
+@[nogc]
+def delete_gdi_object16(hobj: U16) -> U16
+  if hobj >= 0x8000 and hobj <= 0x8010
+    return 1
+  end
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_obj_idx(hobj)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  g_gdi_objs[idx.to_usize].in_use = 0
+  abi.spin_unlock(&g_gdi16_lock)
+  1
+end
+
+@[nogc]
+def select_object16(hdc: U16, hobj: U16) -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  didx = find_dc_idx(hdc)
+  if didx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  dc = &g_gdi_dcs[didx.to_usize]
+  if hobj >= 0x8000 and hobj <= 0x8010
+    stock_id = hobj - 0x8000
+    prev: U16 = 0
+    if stock_id <= 5
+      prev = dc.sel_brush
+      dc.sel_brush = hobj
+    elsif stock_id <= 8
+      prev = dc.sel_pen
+      dc.sel_pen = hobj
+    else
+      prev = dc.sel_font
+      dc.sel_font = hobj
+    end
+    abi.spin_unlock(&g_gdi16_lock)
+    return prev
+  end
+  oidx = find_obj_idx(hobj)
+  if oidx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  kind = g_gdi_objs[oidx.to_usize].kind
+  prev = hobj
+  if kind == c16.gdi_obj_pen
+    prev = dc.sel_pen
+    dc.sel_pen = hobj
+  elsif kind == c16.gdi_obj_brush
+    prev = dc.sel_brush
+    dc.sel_brush = hobj
+  elsif kind == c16.gdi_obj_font
+    prev = dc.sel_font
+    dc.sel_font = hobj
+  elsif kind == c16.gdi_obj_bitmap
+    prev = dc.sel_bitmap
+    dc.sel_bitmap = hobj
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  prev
+end
+
+@[nogc]
+def dc_set_bk_color(hdc: U16, color: U32) -> U32
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0xFFFFFFFF
+  end
+  prev = g_gdi_dcs[idx.to_usize].bk_color
+  g_gdi_dcs[idx.to_usize].bk_color = color
+  abi.spin_unlock(&g_gdi16_lock)
+  prev
+end
+
+@[nogc]
+def dc_get_bk_color(hdc: U16) -> U32
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  res: U32 = 0
+  if idx >= 0
+    res = g_gdi_dcs[idx.to_usize].bk_color
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  res
+end
+
+@[nogc]
+def dc_set_text_color(hdc: U16, color: U32) -> U32
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0xFFFFFFFF
+  end
+  prev = g_gdi_dcs[idx.to_usize].text_color
+  g_gdi_dcs[idx.to_usize].text_color = color
+  abi.spin_unlock(&g_gdi16_lock)
+  prev
+end
+
+@[nogc]
+def dc_get_text_color(hdc: U16) -> U32
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  res: U32 = 0
+  if idx >= 0
+    res = g_gdi_dcs[idx.to_usize].text_color
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  res
+end
+
+@[nogc]
+def dc_set_mode(hdc: U16, which: U8, mode: U16) -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  dc = &g_gdi_dcs[idx.to_usize]
+  prev: U16 = 0
+  if which == 0
+    prev = dc.bk_mode
+    dc.bk_mode = mode
+  elsif which == 1
+    prev = dc.map_mode
+    dc.map_mode = mode
+  else
+    prev = dc.rop2
+    dc.rop2 = mode
+  end
+  abi.spin_unlock(&g_gdi16_lock)
+  prev
+end
+
+@[nogc]
+def dc_move_to(hdc: U16, x: I16, y: I16) -> U32
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  dc = &g_gdi_dcs[idx.to_usize]
+  prev = (bitcast[U16](dc.cur_y).to_u32 << 16) | bitcast[U16](dc.cur_x).to_u32
+  dc.cur_x = x
+  dc.cur_y = y
+  abi.spin_unlock(&g_gdi16_lock)
+  prev
+end
+
+@[nogc]
+def dc_line_to(hdc: U16, x: I16, y: I16) -> U16
+  abi.spin_lock(&g_gdi16_lock)
+  idx = find_dc_idx(hdc)
+  if idx < 0
+    abi.spin_unlock(&g_gdi16_lock)
+    return 0
+  end
+  g_gdi_dcs[idx.to_usize].cur_x = x
+  g_gdi_dcs[idx.to_usize].cur_y = y
+  abi.spin_unlock(&g_gdi16_lock)
+  1
+end
+
+@[nogc]
+def get_device_caps16(_hdc: U16, cap: I16) -> I16
+  if cap == 0
+    return 0x030A
+  elsif cap == 2 or cap == 14
+    return 1
+  elsif cap == 4
+    return 320
+  elsif cap == 6
+    return 240
+  elsif cap == 8
+    return 1024
+  elsif cap == 10
+    return 768
+  elsif cap == 12
+    return 32
+  elsif cap == 16 or cap == 18 or cap == 24
+    return -1
+  elsif cap == 88 or cap == 90
+    return 96
+  elsif cap == 104
+    return 256
+  elsif cap == 106
+    return 20
+  elsif cap == 108
+    return 24
+  end
+  0
+end
+
+# ============================================================================
+# 3. Win32s Helpers
+# ============================================================================
+
+@[nogc]
+def get_win32s_info(out: Ptr[Win32sInfo16]?) -> U16
+  if out == nil
+    return 0
+  end
+  bitcast[Ptr[Win32sInfo16]](out).* = Win32sInfo16.new(1, 30, 172, 0)
+  1
+end
+
+@[nogc]
+def win32s_dir_ptr() -> Ptr[U8]
+  "C:\\WINDOWS\\SYSTEM\\WIN32S".cstr
+end
+
+# ============================================================================
+# 4. VxD Virtual Device Driver Dispatch Engine (All 9 .vxd Drivers)
+# ============================================================================
+
+g_vtd_min_period: U32 = 1
+g_vtd_next_timer: U32 = 1
+g_monodebg_bytes: U32 = 0
+
+@[nogc]
+def write_u32_unaligned(dst: Ptr[Void]?, val: U32) -> Void
+  if dst == nil
+    return
+  end
+  b = bitcast[Ptr[U8]](dst)
+  b[0] = (val & 0xFF).to_u8
+  b[1] = ((val >> 8) & 0xFF).to_u8
+  b[2] = ((val >> 16) & 0xFF).to_u8
+  b[3] = ((val >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def read_u32_unaligned(src: Ptr[Void]) -> U32
+  b = bitcast[Ptr[U8]](src)
+  b[0].to_u32 | (b[1].to_u32 << 8) | (b[2].to_u32 << 16) | (b[3].to_u32 << 24)
+end
+
+@[nogc]
+def vmm_vxd_call(service: U32, _ctx: Ptr[Void]?) -> U32
+  if service == c16.vmm_get_version
+    return 0x00000400
+  elsif service == c16.vmm_get_cur_vm_handle or service == c16.vmm_get_sys_vm_handle or service == c16.vmm_test_cur_vm_handle
+    return 1
+  elsif service == c16.vmm_get_system_time
+    return cms.next_tick_ms()
+  end
+  0
+end
+
+@[nogc]
+def dispatch_dos_int21(regs: Ptr[DiocRegisters]) -> Void
+  ah = ((regs.reg_eax >> 8) & 0xFF).to_u8
+  regs.reg_flags = regs.reg_flags & 0xFFFFFFFE
+  if ah == 0x19
+    regs.reg_eax = (regs.reg_eax & 0xFFFFFF00) | 0x02
+  elsif ah == 0x2A
+    regs.reg_ecx = 2026
+    regs.reg_edx = (1 << 8) | 1
+    regs.reg_eax = (regs.reg_eax & 0xFFFFFF00) | 4
+  elsif ah == 0x2C
+    t = cms.next_tick_ms()
+    secs = (t / 1000) % 60
+    mins = (t / 60000) % 60
+    hrs = (t / 3600000) % 24
+    regs.reg_ecx = (hrs << 8) | mins
+    regs.reg_edx = (secs << 8) | ((t % 1000) / 10)
+  elsif ah == 0x30
+    regs.reg_eax = 0x0007
+    regs.reg_ebx = 0xFF00
+    regs.reg_ecx = 0
+  elsif ah == 0x36
+    regs.reg_eax = 64
+    regs.reg_ebx = 32768
+    regs.reg_ecx = 512
+    regs.reg_edx = 65535
+  elsif ah == 0x44
+    al = (regs.reg_eax & 0xFF).to_u8
+    if al == 0x08
+      regs.reg_eax = 1
+    elsif al == 0x09
+      regs.reg_edx = 0x0800
+    else
+      regs.reg_eax = 0
+    end
+  else
+    regs.reg_eax = 0
+  end
+end
+
+@[nogc]
+def vwin32_device_io_control(
+  ioctl: U32,
+  in_buf: Ptr[Void]?,
+  in_cb: U32,
+  out_buf: Ptr[Void]?,
+  out_cb: U32,
+  bytes_ret: Ptr[U32]?
+) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == c16.vwin32_dioc_getversion
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vwin32_dioc_dos_ioctl or ioctl == c16.vwin32_dioc_dos_driveinfo
+    if in_buf == nil or in_cb < sizeof[DiocRegisters]().to_u32
+      return abi.dll_false
+    end
+    regs = DiocRegisters.zero()
+    c16.copy_bytes(bitcast[Ptr[U8]](&regs), bitcast[Ptr[U8]](in_buf), sizeof[DiocRegisters]())
+    dispatch_dos_int21(&regs)
+    if out_buf != nil and out_cb >= sizeof[DiocRegisters]().to_u32
+      c16.copy_bytes(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](&regs), sizeof[DiocRegisters]())
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = sizeof[DiocRegisters]().to_u32
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vwin32_dioc_dos_int25 or ioctl == c16.vwin32_dioc_dos_int26 or ioctl == c16.vwin32_dioc_dos_int13
+    if in_buf == nil or in_cb < sizeof[DiocRegisters]().to_u32
+      return abi.dll_false
+    end
+    regs = DiocRegisters.zero()
+    c16.copy_bytes(bitcast[Ptr[U8]](&regs), bitcast[Ptr[U8]](in_buf), sizeof[DiocRegisters]())
+    regs.reg_eax = 0
+    regs.reg_flags = regs.reg_flags & 0xFFFFFFFE
+    if out_buf != nil and out_cb >= sizeof[DiocRegisters]().to_u32
+      c16.copy_bytes(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](&regs), sizeof[DiocRegisters]())
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = sizeof[DiocRegisters]().to_u32
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vwin32_dioc_simctrlc or ioctl == c16.vwin32_dioc_closehandle
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def vwin32_vxd_call(service: U32, ctx: Ptr[Void]?) -> U32
+  if service == c16.vwin32_get_version
+    return 0x00000400
+  elsif service == c16.vwin32_int21_dispatch
+    if ctx != nil
+      regs = DiocRegisters.zero()
+      c16.copy_bytes(bitcast[Ptr[U8]](&regs), bitcast[Ptr[U8]](ctx), sizeof[DiocRegisters]())
+      dispatch_dos_int21(&regs)
+      c16.copy_bytes(bitcast[Ptr[U8]](ctx), bitcast[Ptr[U8]](&regs), sizeof[DiocRegisters]())
+      return regs.reg_eax
+    end
+    return 0
+  elsif service == c16.vwin32_int31_dispatch
+    return 0x0000005A
+  end
+  0
+end
+
+@[nogc]
+def ifsmgr_device_io_control(ioctl: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == 0 or ioctl == 1
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 0xFFFFFFFF
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def mmdevldr_device_io_control(ioctl: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == 0 or ioctl == 0xFFFFFFFF
+    if ioctl == 0 and out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def monodebg_device_io_control(ioctl: U32, in_cb: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == 0
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 1
+    _ = (&g_monodebg_bytes).atomic_add(in_cb, abi.ord_monotonic)
+    if bytes_ret != nil
+      bitcast[Ptr[U32]](bytes_ret).* = in_cb
+    end
+    return abi.dll_true
+  elsif ioctl == 2
+    (&g_monodebg_bytes).atomic_store(0, abi.ord_monotonic)
+    return abi.dll_true
+  elsif ioctl == 0xFFFFFFFF
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def vdhcp_device_io_control(ioctl: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == 0 or ioctl == 1 or ioctl == 2
+    if out_buf != nil and out_cb >= 4
+      ob = bitcast[Ptr[U8]](out_buf)
+      c16.zero_bytes(ob, out_cb.to_usize)
+      if ioctl == 0
+        write_u32_unaligned(out_buf, 0x00000400)
+        if bytes_ret != nil
+          bitcast[Ptr[U32]](bytes_ret).* = 4
+        end
+      else
+        ob[0] = 127
+        ob[1] = 0
+        ob[2] = 0
+        ob[3] = 1
+        if bytes_ret != nil
+          bitcast[Ptr[U32]](bytes_ret).* = 4
+        end
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 0xFFFFFFFF
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def vnbt_device_io_control(ioctl: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == 0
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 1 or ioctl == 2 or ioctl == 3
+    if out_buf != nil
+      c16.zero_bytes(bitcast[Ptr[U8]](out_buf), out_cb.to_usize)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = out_cb
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 0xFFFFFFFF
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def vnetbios_device_io_control(ioctl: U32, in_buf: Ptr[Void]?, in_cb: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == 0
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 1
+    if in_buf == nil or in_cb < 4
+      return abi.dll_false
+    end
+    if out_buf != nil and out_cb >= 4
+      c16.zero_bytes(bitcast[Ptr[U8]](out_buf), out_cb.to_usize)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = out_cb
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == 0xFFFFFFFF
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[nogc]
+def vtdapi_device_io_control(ioctl: U32, in_buf: Ptr[Void]?, in_cb: U32, out_buf: Ptr[Void]?, out_cb: U32, bytes_ret: Ptr[U32]?) -> I32
+  if bytes_ret != nil
+    bitcast[Ptr[U32]](bytes_ret).* = 0
+  end
+  if ioctl == c16.vtdapi_get_version
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0x00000400)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vtdapi_get_sys_time or ioctl == c16.vtdapi_get_int_time
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, cms.next_tick_ms())
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vtdapi_begin_min_int_period
+    if in_buf != nil and in_cb >= 4
+      p = read_u32_unaligned(bitcast[Ptr[Void]](in_buf))
+      if p < 1
+        p = 1
+      end
+      (&g_vtd_min_period).atomic_store(p, abi.ord_monotonic)
+    end
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vtdapi_end_min_int_period
+    (&g_vtd_min_period).atomic_store(1, abi.ord_monotonic)
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vtdapi_start_user_timer
+    tid = (&g_vtd_next_timer).atomic_add(1, abi.ord_monotonic)
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, tid)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  elsif ioctl == c16.vtdapi_stop_user_timer or ioctl == 0xFFFFFFFF
+    if out_buf != nil and out_cb >= 4
+      write_u32_unaligned(out_buf, 0)
+      if bytes_ret != nil
+        bitcast[Ptr[U32]](bytes_ret).* = 4
+      end
+    end
+    return abi.dll_true
+  end
+  abi.dll_false
+end

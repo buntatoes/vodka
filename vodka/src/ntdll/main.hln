@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka PE32/PE64 inspector, export resolver, and executor CLI (vodka-pe).
+
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/crt_win32_thunks" as crt_win32
+import "ntdll/exec" as exec
+import "ntdll/game_fixes" as game_fixes
+import "ntdll/unixlib" as unixlib
+
+@[nogc]
+priv def pe_error_name(status: I32) -> String
+  match status
+  when pe.pe_ok
+    return "Ok"
+  when pe.pe_err_truncated
+    return "TruncatedImage"
+  when pe.pe_err_dos_magic
+    return "InvalidDosMagic"
+  when pe.pe_err_signature
+    return "InvalidPeSignature"
+  when pe.pe_err_opt_magic
+    return "UnsupportedOptionalHeader"
+  when pe.pe_err_sec_table
+    return "InvalidSectionTable"
+  when pe.pe_err_invalid_rva
+    return "InvalidRva"
+  when pe.pe_err_oom
+    return "OutOfMemory"
+  else
+    return "InvalidPeImage"
+  end
+end
+
+@[export("main")]
+@[nogc]
+def main_c(argc: I32, argv: Ptr[Ptr[U8]?]) -> I32
+  if argc < 2
+    u.write_str_fd(2, "Usage: vodka-pe [--run] <windows.exe|dll> [export_name]\n")
+    return 1
+  end
+
+  first = u.span_cstr(argv[1])
+  if u.eql_lit(first, "--run")
+    if argc < 3
+      return 1
+    end
+    exe_path = u.span_cstr(argv[2])
+    crt_win32.set_module_file_name(exe_path)
+    game_fixes.set_active_executable(exe_path)
+
+    arg_rest = bitcast[Ptr[Ptr[U8]?]](bitcast[Usize](argv) + 2 * sizeof[Ptr[U8]?]())
+    arg_count = (argc - 2).to_usize
+    cmd_len: Usize = 0
+    cmd_opt = unixlib.join_args_alloc(arg_rest, arg_count, &cmd_len)
+    if cmd_opt != nil
+      os_thunks.set_process_command_line(u.ByteSpan { ptr: cmd_opt, len: cmd_len })
+      u.free(bitcast[Ptr[Void]?](cmd_opt))
+    end
+
+    raw_len: Usize = 0
+    raw_opt = unixlib.read_file_alloc(exe_path, &raw_len)
+    if raw_opt == nil
+      u.write_str_fd(2, "vodka-pe: failed to read PE file\n")
+      return 1
+    end
+
+    exit_code: U32 = 0
+    rc = exec.execute_pe64_image(raw_opt, raw_len, unixlib.dirname_span(exe_path), &exit_code)
+    u.free(bitcast[Ptr[Void]?](raw_opt))
+    if rc != exec.exec_ok
+      u.write_str_fd(2, "vodka-pe: exec error (")
+      u.write_str_fd(2, exec.exec_error_name(rc))
+      u.write_str_fd(2, ")\n")
+      os_thunks.run_exit_cleanup()
+      u._exit(1)
+      return 1
+    end
+    os_thunks.run_exit_cleanup()
+    u._exit((exit_code & 0xFF).to_i32)
+    return 0
+  end
+
+  raw_len: Usize = 0
+  raw_opt = unixlib.read_file_alloc(first, &raw_len)
+  if raw_opt == nil
+    u.write_str_fd(2, "vodka-pe: failed to read input file\n")
+    return 1
+  end
+
+  info = pe.parse_pe_headers(raw_opt, raw_len)
+  if info.status != pe.pe_ok
+    u.free(bitcast[Ptr[Void]?](raw_opt))
+    u.write_str_fd(2, "vodka-pe: invalid PE image (")
+    u.write_str_fd(2, pe_error_name(info.status))
+    u.write_str_fd(2, ")\n")
+    return 1
+  end
+
+  arch_str = "unknown"
+  if info.machine == pe.machine_amd64
+    arch_str = "x86_64"
+  elsif info.machine == pe.machine_i386
+    arch_str = "i386"
+  elsif info.machine == pe.machine_arm64
+    arch_str = "aarch64"
+  end
+
+  bits: U64 = 32
+  if info.is_64bit
+    bits = 64
+  end
+
+  u.write_str_fd(1, "vodka-pe: ")
+  u.write_bytes_fd(1, first.ptr, first.len)
+  u.write_str_fd(1, " PE")
+  u.write_u64_dec_fd(1, bits)
+  u.write_str_fd(1, " (")
+  u.write_str_fd(1, arch_str)
+  u.write_str_fd(1, ") base=0x")
+  u.write_u64_hex_fd(1, info.image_base)
+  u.write_str_fd(1, " entry=0x")
+  u.write_u64_hex_fd(1, info.entry_rva.to_u64)
+  u.write_str_fd(1, " image_size=0x")
+  u.write_u64_hex_fd(1, info.size_of_image.to_u64)
+  u.write_str_fd(1, " sections=")
+  u.write_u64_dec_fd(1, info.section_count.to_u64)
+  u.write_str_fd(1, "\n")
+
+  if argc >= 3
+    sym = u.span_cstr(argv[2])
+    mapped_opt = pe.map_into_buffer(bitcast[Ptr[U8]](raw_opt), raw_len, &info)
+    if mapped_opt == nil
+      u.free(bitcast[Ptr[Void]?](raw_opt))
+      u.write_str_fd(2, "vodka-pe: failed to map PE buffer\n")
+      return 1
+    end
+    mapped_ptr = bitcast[Ptr[U8]](mapped_opt)
+    rva_opt = pe.find_export_rva(mapped_ptr, info.size_of_image.to_usize, &info, sym)
+    u.free(bitcast[Ptr[Void]?](mapped_ptr))
+    u.free(bitcast[Ptr[Void]?](raw_opt))
+    if rva_opt != nil
+      u.write_str_fd(1, "vodka-pe: export '")
+      u.write_bytes_fd(1, sym.ptr, sym.len)
+      u.write_str_fd(1, "' -> RVA 0x")
+      u.write_u64_hex_fd(1, rva_opt.to_u64)
+      u.write_str_fd(1, "\n")
+    else
+      u.write_str_fd(2, "vodka-pe: export '")
+      u.write_bytes_fd(2, sym.ptr, sym.len)
+      u.write_str_fd(2, "' not found\n")
+      return 1
+    end
+  else
+    u.free(bitcast[Ptr[Void]?](raw_opt))
+  end
+  0
+end

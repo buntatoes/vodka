@@ -1,0 +1,1734 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding SSPI (Negotiate/NTLM/Kerberos/Schannel) & WMI COM Engine.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "common/hl_crypto" as hlc
+import "core/sec_types" as st
+import "crypto/crypto_types" as ct
+import "crypto/crypto_ec_hkdf" as ce
+
+# ============================================================================
+# 1. SSPI Security Packages, Handles, Encrypt/Decrypt & Signatures
+# ============================================================================
+
+struct SspiWideStrings
+  inited: Bool
+  names_w: StaticArray[StaticArray[U16, 64], 4]
+  comments_w: StaticArray[StaticArray[U16, 64], 4]
+end
+
+struct SspiCred
+  in_use: Bool
+  pkg_idx: Usize
+  cred_use: U32
+end
+
+struct SspiCtxt
+  in_use: Bool
+  pkg_idx: Usize
+  established: Bool
+  session_key: StaticArray[U8, 32]
+  seq_counter: U32
+end
+
+const sspi_cred_tag: Usize = 0x5EC10000
+const sspi_ctxt_tag: Usize = 0x5EC20000
+
+g_sspi_lock: U32 = 0
+g_sspi_wstr: SspiWideStrings = SspiWideStrings.zero()
+g_sspi_creds: StaticArray[SspiCred, 32] = StaticArray[SspiCred, 32].zero()
+g_sspi_ctxts: StaticArray[SspiCtxt, 32] = StaticArray[SspiCtxt, 32].zero()
+
+@[nogc]
+def sspi_ensure_wstrings_locked() -> Void
+  if g_sspi_wstr.inited
+    return
+  end
+  g_sspi_wstr.inited = true
+  _ = utf16.str_to_utf16_buf("Negotiate", &g_sspi_wstr.names_w[0][0], 64)
+  _ = utf16.str_to_utf16_buf("Microsoft Package Negotiator", &g_sspi_wstr.comments_w[0][0], 64)
+  _ = utf16.str_to_utf16_buf("NTLM", &g_sspi_wstr.names_w[1][0], 64)
+  _ = utf16.str_to_utf16_buf("NTLM Security Package", &g_sspi_wstr.comments_w[1][0], 64)
+  _ = utf16.str_to_utf16_buf("Kerberos", &g_sspi_wstr.names_w[2][0], 64)
+  _ = utf16.str_to_utf16_buf("Microsoft Kerberos V1.0", &g_sspi_wstr.comments_w[2][0], 64)
+  _ = utf16.str_to_utf16_buf("Microsoft Unified Security Protocol Provider", &g_sspi_wstr.names_w[3][0], 64)
+  _ = utf16.str_to_utf16_buf("Schannel Security Package", &g_sspi_wstr.comments_w[3][0], 64)
+end
+
+@[nogc]
+def sspi_pkg_caps(i: Usize) -> U32
+  if i == 0
+    return 0x00083BB3
+  elsif i == 1
+    return 0x00082B37
+  elsif i == 2
+    return 0x000F3BBF
+  end
+  0x000107B3
+end
+
+@[nogc]
+def sspi_pkg_rpcid(i: Usize) -> U16
+  if i == 0
+    return 9
+  elsif i == 1
+    return 10
+  elsif i == 2
+    return 16
+  end
+  14
+end
+
+@[nogc]
+def sspi_pkg_max_token(i: Usize) -> U32
+  if i == 0
+    return 12288
+  elsif i == 1
+    return 2888
+  elsif i == 2
+    return 48000
+  end
+  24576
+end
+
+@[nogc]
+def sspi_pkg_name_a(i: Usize) -> String
+  if i == 0
+    return "Negotiate"
+  elsif i == 1
+    return "NTLM"
+  elsif i == 2
+    return "Kerberos"
+  end
+  "Microsoft Unified Security Protocol Provider"
+end
+
+@[nogc]
+def sspi_pkg_comment_a(i: Usize) -> String
+  if i == 0
+    return "Microsoft Package Negotiator"
+  elsif i == 1
+    return "NTLM Security Package"
+  elsif i == 2
+    return "Microsoft Kerberos V1.0"
+  end
+  "Schannel Security Package"
+end
+
+@[nogc]
+def find_sspi_pkg_idx_a(name_ptr: Ptr[U8]?) -> I32
+  if name_ptr == nil
+    return -1
+  end
+  if ct.aptr_eq_str(name_ptr, "Schannel")
+    return 3
+  end
+  i: Usize = 0
+  while i < 4
+    if ct.aptr_eq_str(name_ptr, sspi_pkg_name_a(i))
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def find_sspi_pkg_idx_w(name_ptr: Ptr[U16]?) -> I32
+  if name_ptr == nil
+    return -1
+  end
+  if ct.wptr_eq_str(name_ptr, "Schannel")
+    return 3
+  end
+  i: Usize = 0
+  while i < 4
+    if ct.wptr_eq_str(name_ptr, sspi_pkg_name_a(i))
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def sspi_fill_pkg_a(dst: Ptr[SecPkgInfoA], i: Usize) -> Void
+  dst.f_capabilities = sspi_pkg_caps(i)
+  dst.w_version = 1
+  dst.w_rpcid = sspi_pkg_rpcid(i)
+  dst.cb_max_token = sspi_pkg_max_token(i)
+  dst.name = bitcast[Ptr[U8]?](sspi_pkg_name_a(i).cstr)
+  dst.comment = bitcast[Ptr[U8]?](sspi_pkg_comment_a(i).cstr)
+end
+
+@[nogc]
+def sspi_fill_pkg_w_locked(dst: Ptr[SecPkgInfoW], i: Usize) -> Void
+  sspi_ensure_wstrings_locked()
+  dst.f_capabilities = sspi_pkg_caps(i)
+  dst.w_version = 1
+  dst.w_rpcid = sspi_pkg_rpcid(i)
+  dst.cb_max_token = sspi_pkg_max_token(i)
+  dst.name = bitcast[Ptr[U16]?](&g_sspi_wstr.names_w[i][0])
+  dst.comment = bitcast[Ptr[U16]?](&g_sspi_wstr.comments_w[i][0])
+end
+
+@[nogc]
+def sspi_enumerate_packages_a(p_count: Ptr[U32]?, pp_info: Ptr[Ptr[SecPkgInfoA]?]?) -> I32
+  if p_count == nil or pp_info == nil
+    return ct.sec_e_invalid_token
+  end
+  raw_opt = ct.crypto_alloc(4 * sizeof[SecPkgInfoA]())
+  if raw_opt == nil
+    return ct.sec_e_insufficient_memory
+  end
+  arr = bitcast[Ptr[SecPkgInfoA]](raw_opt)
+  i: Usize = 0
+  while i < 4
+    sspi_fill_pkg_a(&arr[i], i)
+    i += 1
+  end
+  bitcast[Ptr[U32]](p_count).* = 4
+  bitcast[Ptr[Ptr[SecPkgInfoA]?]](pp_info).* = bitcast[Ptr[SecPkgInfoA]?](arr)
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_enumerate_packages_w(p_count: Ptr[U32]?, pp_info: Ptr[Ptr[SecPkgInfoW]?]?) -> I32
+  if p_count == nil or pp_info == nil
+    return ct.sec_e_invalid_token
+  end
+  raw_opt = ct.crypto_alloc(4 * sizeof[SecPkgInfoW]())
+  if raw_opt == nil
+    return ct.sec_e_insufficient_memory
+  end
+  arr = bitcast[Ptr[SecPkgInfoW]](raw_opt)
+  abi.spin_lock(&g_sspi_lock)
+  i: Usize = 0
+  while i < 4
+    sspi_fill_pkg_w_locked(&arr[i], i)
+    i += 1
+  end
+  abi.spin_unlock(&g_sspi_lock)
+  bitcast[Ptr[U32]](p_count).* = 4
+  bitcast[Ptr[Ptr[SecPkgInfoW]?]](pp_info).* = bitcast[Ptr[SecPkgInfoW]?](arr)
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_query_package_info_a(pkg_name: Ptr[U8]?, pp_info: Ptr[Ptr[SecPkgInfoA]?]?) -> I32
+  if pp_info == nil
+    return ct.sec_e_invalid_token
+  end
+  out = bitcast[Ptr[Ptr[SecPkgInfoA]?]](pp_info)
+  out.* = nil
+  idx = find_sspi_pkg_idx_a(pkg_name)
+  if idx < 0
+    return ct.sec_e_secpkg_not_found
+  end
+  raw_opt = ct.crypto_alloc(sizeof[SecPkgInfoA]())
+  if raw_opt == nil
+    return ct.sec_e_insufficient_memory
+  end
+  info = bitcast[Ptr[SecPkgInfoA]](raw_opt)
+  sspi_fill_pkg_a(info, idx.to_usize)
+  out.* = bitcast[Ptr[SecPkgInfoA]?](info)
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_query_package_info_w(pkg_name: Ptr[U16]?, pp_info: Ptr[Ptr[SecPkgInfoW]?]?) -> I32
+  if pp_info == nil
+    return ct.sec_e_invalid_token
+  end
+  out = bitcast[Ptr[Ptr[SecPkgInfoW]?]](pp_info)
+  out.* = nil
+  idx = find_sspi_pkg_idx_w(pkg_name)
+  if idx < 0
+    return ct.sec_e_secpkg_not_found
+  end
+  raw_opt = ct.crypto_alloc(sizeof[SecPkgInfoW]())
+  if raw_opt == nil
+    return ct.sec_e_insufficient_memory
+  end
+  info = bitcast[Ptr[SecPkgInfoW]](raw_opt)
+  abi.spin_lock(&g_sspi_lock)
+  sspi_fill_pkg_w_locked(info, idx.to_usize)
+  abi.spin_unlock(&g_sspi_lock)
+  out.* = bitcast[Ptr[SecPkgInfoW]?](info)
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_acquire_cred(pkg_idx: Usize, cred_use: U32, p_cred: Ptr[SecHandle]?, p_expiry: Ptr[U64]?) -> I32
+  if p_cred == nil
+    return ct.sec_e_invalid_handle
+  end
+  abi.spin_lock(&g_sspi_lock)
+  i: Usize = 0
+  while i < 32
+    if !g_sspi_creds[i].in_use
+      g_sspi_creds[i].in_use = true
+      g_sspi_creds[i].pkg_idx = pkg_idx
+      g_sspi_creds[i].cred_use = cred_use
+      pc = bitcast[Ptr[SecHandle]](p_cred)
+      pc.dw_lower = sspi_cred_tag | (i + 1)
+      pc.dw_upper = pkg_idx + 1
+      abi.spin_unlock(&g_sspi_lock)
+      if p_expiry != nil
+        bitcast[Ptr[U64]](p_expiry).* = 0x7FFFFFFFFFFFFFFF.to_u64
+      end
+      return ct.sec_e_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_sspi_lock)
+  ct.sec_e_insufficient_memory
+end
+
+@[nogc]
+def sspi_acquire_cred_a(pkg_name: Ptr[U8]?, cred_use: U32, p_cred: Ptr[SecHandle]?, p_expiry: Ptr[U64]?) -> I32
+  idx = find_sspi_pkg_idx_a(pkg_name)
+  if idx < 0
+    return ct.sec_e_secpkg_not_found
+  end
+  sspi_acquire_cred(idx.to_usize, cred_use, p_cred, p_expiry)
+end
+
+@[nogc]
+def sspi_acquire_cred_w(pkg_name: Ptr[U16]?, cred_use: U32, p_cred: Ptr[SecHandle]?, p_expiry: Ptr[U64]?) -> I32
+  idx = find_sspi_pkg_idx_w(pkg_name)
+  if idx < 0
+    return ct.sec_e_secpkg_not_found
+  end
+  sspi_acquire_cred(idx.to_usize, cred_use, p_cred, p_expiry)
+end
+
+@[nogc]
+def sspi_free_cred(p_cred: Ptr[SecHandle]?) -> I32
+  if p_cred == nil
+    return ct.sec_e_invalid_handle
+  end
+  c = bitcast[Ptr[SecHandle]](p_cred)
+  if (c.dw_lower & ct.handle_mask) != sspi_cred_tag
+    return ct.sec_e_invalid_handle
+  end
+  idx = c.dw_lower & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return ct.sec_e_invalid_handle
+  end
+  abi.spin_lock(&g_sspi_lock)
+  if !g_sspi_creds[idx - 1].in_use
+    abi.spin_unlock(&g_sspi_lock)
+    return ct.sec_e_invalid_handle
+  end
+  g_sspi_creds[idx - 1] = SspiCred.zero()
+  abi.spin_unlock(&g_sspi_lock)
+  c.* = SecHandle.zero()
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_init_context(
+  p_cred: Ptr[SecHandle]?,
+  p_ctx_in: Ptr[SecHandle]?,
+  p_out_desc: Ptr[SecBufferDesc]?,
+  p_ctx_out: Ptr[SecHandle]?,
+  p_attr: Ptr[U32]?,
+  p_expiry: Ptr[U64]?
+) -> I32
+  if p_ctx_out == nil
+    return ct.sec_e_invalid_handle
+  end
+  out_h = bitcast[Ptr[SecHandle]](p_ctx_out)
+  pkg_idx: Usize = 0
+
+  abi.spin_lock(&g_sspi_lock)
+  if p_ctx_in != nil
+    cin = bitcast[Ptr[SecHandle]](p_ctx_in)
+    if (cin.dw_lower & ct.handle_mask) == sspi_ctxt_tag
+      cidx = cin.dw_lower & ct.handle_idx_mask
+      if cidx > 0 and cidx <= 32 and g_sspi_ctxts[cidx - 1].in_use
+        g_sspi_ctxts[cidx - 1].established = true
+        out_h.* = cin.*
+        abi.spin_unlock(&g_sspi_lock)
+        if p_attr != nil
+          bitcast[Ptr[U32]](p_attr).* = 0x00000800
+        end
+        if p_expiry != nil
+          bitcast[Ptr[U64]](p_expiry).* = 0x7FFFFFFFFFFFFFFF.to_u64
+        end
+        return ct.sec_e_ok
+      end
+    end
+  end
+
+  if p_cred != nil
+    cred = bitcast[Ptr[SecHandle]](p_cred)
+    if (cred.dw_lower & ct.handle_mask) == sspi_cred_tag
+      cridx = cred.dw_lower & ct.handle_idx_mask
+      if cridx > 0 and cridx <= 32 and g_sspi_creds[cridx - 1].in_use
+        pkg_idx = g_sspi_creds[cridx - 1].pkg_idx
+      end
+    end
+  end
+
+  i: Usize = 0
+  while i < 32
+    if !g_sspi_ctxts[i].in_use
+      g_sspi_ctxts[i] = SspiCtxt.zero()
+      g_sspi_ctxts[i].in_use = true
+      g_sspi_ctxts[i].pkg_idx = pkg_idx
+      g_sspi_ctxts[i].established = true
+      g_sspi_ctxts[i].seq_counter = 1
+      ct.csprng_fill(&g_sspi_ctxts[i].session_key[0], 32, nil, 0)
+      out_h.dw_lower = sspi_ctxt_tag | (i + 1)
+      out_h.dw_upper = pkg_idx + 1
+      abi.spin_unlock(&g_sspi_lock)
+
+      if p_out_desc != nil
+        desc = bitcast[Ptr[SecBufferDesc]](p_out_desc)
+        if desc.p_buffers != nil
+          bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+          b: Usize = 0
+          while b < desc.c_buffers.to_usize
+            if bufs[b].buffer_type == ct.secbuffer_token and bufs[b].pv_buffer != nil and bufs[b].cb_buffer >= 16
+              tok: StaticArray[U8, 16] = [78, 84, 76, 77, 83, 83, 80, 0, 1, 0, 0, 0, 7, 0x82, 8, 0xA2]
+              st.mem_copy(bitcast[Ptr[U8]](bufs[b].pv_buffer), &tok[0], 16)
+              bufs[b].cb_buffer = 16
+              break
+            end
+            b += 1
+          end
+        end
+      end
+
+      if p_attr != nil
+        bitcast[Ptr[U32]](p_attr).* = 0x00000800
+      end
+      if p_expiry != nil
+        bitcast[Ptr[U64]](p_expiry).* = 0x7FFFFFFFFFFFFFFF.to_u64
+      end
+      return ct.sec_e_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_sspi_lock)
+  ct.sec_e_insufficient_memory
+end
+
+@[nogc]
+def sspi_delete_context(p_ctx: Ptr[SecHandle]?) -> I32
+  if p_ctx == nil
+    return ct.sec_e_invalid_handle
+  end
+  c = bitcast[Ptr[SecHandle]](p_ctx)
+  if (c.dw_lower & ct.handle_mask) != sspi_ctxt_tag
+    return ct.sec_e_invalid_handle
+  end
+  idx = c.dw_lower & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return ct.sec_e_invalid_handle
+  end
+  abi.spin_lock(&g_sspi_lock)
+  if !g_sspi_ctxts[idx - 1].in_use
+    abi.spin_unlock(&g_sspi_lock)
+    return ct.sec_e_invalid_handle
+  end
+  hlc.secure_zero(bitcast[Ptr[U8]](&g_sspi_ctxts[idx - 1]), sizeof[SspiCtxt]())
+  abi.spin_unlock(&g_sspi_lock)
+  c.* = SecHandle.zero()
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_lookup_ctxt(p_ctx: Ptr[SecHandle]?, out_ctxt: Ptr[SspiCtxt]) -> Bool
+  if p_ctx == nil
+    return false
+  end
+  c = bitcast[Ptr[SecHandle]](p_ctx)
+  if (c.dw_lower & ct.handle_mask) != sspi_ctxt_tag
+    return false
+  end
+  idx = c.dw_lower & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return false
+  end
+  abi.spin_lock(&g_sspi_lock)
+  out_ctxt.* = g_sspi_ctxts[idx - 1]
+  abi.spin_unlock(&g_sspi_lock)
+  out_ctxt.in_use
+end
+
+@[nogc]
+def sspi_query_context_attributes(p_ctx: Ptr[SecHandle]?, attr: U32, buf: Ptr[Void]?) -> I32
+  if buf == nil
+    return ct.sec_e_invalid_token
+  end
+  ctx = SspiCtxt.zero()
+  if !sspi_lookup_ctxt(p_ctx, &ctx)
+    return ct.sec_e_invalid_handle
+  end
+  if attr == ct.secpkg_attr_sizes
+    p = bitcast[Ptr[SecPkgContextSizes]](buf)
+    p.cb_max_token = sspi_pkg_max_token(ctx.pkg_idx)
+    p.cb_max_signature = 32
+    p.cb_block_size = 16
+    p.cb_security_trailer = 28
+    return ct.sec_e_ok
+  elsif attr == ct.secpkg_attr_stream_sizes
+    p = bitcast[Ptr[SecPkgContextStreamSizes]](buf)
+    p.cb_header = 12
+    p.cb_trailer = 16
+    p.cb_maximum_message = 16384
+    p.c_buffers = 4
+    p.cb_block_size = 1
+    return ct.sec_e_ok
+  elsif attr == ct.secpkg_attr_connection_info
+    p = bitcast[Ptr[SecPkgContextConnectionInfo]](buf)
+    p.dw_protocol = 0x00000800
+    p.ai_cipher = ct.calg_aes_256
+    p.dw_cipher_strength = 256
+    p.ai_hash = ct.calg_sha_256
+    p.dw_hash_strength = 256
+    p.ai_exch = 0x0000AE06
+    p.dw_exch_strength = 256
+    return ct.sec_e_ok
+  end
+  ct.sec_e_unsupported_function
+end
+
+@[nogc]
+def sspi_find_sec_buffers(
+  desc: Ptr[SecBufferDesc]?,
+  out_data: Ptr[Ptr[SecBuffer]?],
+  out_tok: Ptr[Ptr[SecBuffer]?],
+  out_hdr: Ptr[Ptr[SecBuffer]?],
+  out_trl: Ptr[Ptr[SecBuffer]?]
+) -> Bool
+  if desc == nil
+    return false
+  end
+  d = bitcast[Ptr[SecBufferDesc]](desc)
+  if d.p_buffers == nil
+    return false
+  end
+  bufs = bitcast[Ptr[SecBuffer]](d.p_buffers)
+  out_data.* = nil
+  out_tok.* = nil
+  out_hdr.* = nil
+  out_trl.* = nil
+  i: Usize = 0
+  while i < d.c_buffers.to_usize
+    bt = bufs[i].buffer_type & 0x0FFFFFFF
+    bp = bitcast[Ptr[SecBuffer]?](&bufs[i])
+    if bt == ct.secbuffer_data
+      out_data.* = bp
+    elsif bt == ct.secbuffer_token
+      out_tok.* = bp
+    elsif bt == ct.secbuffer_stream_header
+      out_hdr.* = bp
+    elsif bt == ct.secbuffer_stream_trailer
+      out_trl.* = bp
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def sspi_encrypt_message(p_ctx: Ptr[SecHandle]?, desc: Ptr[SecBufferDesc]?, seq_no: U32) -> I32
+  ctx = SspiCtxt.zero()
+  if !sspi_lookup_ctxt(p_ctx, &ctx)
+    return ct.sec_e_invalid_handle
+  end
+  data_b: Ptr[SecBuffer]? = nil
+  tok_b: Ptr[SecBuffer]? = nil
+  hdr_b: Ptr[SecBuffer]? = nil
+  trl_b: Ptr[SecBuffer]? = nil
+  if !sspi_find_sec_buffers(desc, &data_b, &tok_b, &hdr_b, &trl_b) or data_b == nil
+    return ct.sec_e_invalid_token
+  end
+  db = bitcast[Ptr[SecBuffer]](data_b)
+  if db.pv_buffer == nil
+    return ct.sec_e_invalid_token
+  end
+
+  nonce = StaticArray[U8, 12].zero()
+  st.write_u32_le(&nonce[0], seq_no)
+  ct.csprng_fill(&nonce[4], 8, nil, 0)
+  tag = StaticArray[U8, 16].zero()
+
+  if hdr_b != nil and trl_b != nil
+    hb = bitcast[Ptr[SecBuffer]](hdr_b)
+    tb = bitcast[Ptr[SecBuffer]](trl_b)
+    if hb.cb_buffer < 12 or tb.cb_buffer < 16 or hb.pv_buffer == nil or tb.pv_buffer == nil
+      return ct.sec_e_buffer_too_small
+    end
+    _ = ce.aes_gcm_crypt_any(true, &ctx.session_key[0], 32, &nonce[0], 12, nil, 0, db.pv_buffer, db.pv_buffer, db.cb_buffer.to_usize, &tag[0], 16)
+    st.mem_copy(bitcast[Ptr[U8]](hb.pv_buffer), &nonce[0], 12)
+    hb.cb_buffer = 12
+    st.mem_copy(bitcast[Ptr[U8]](tb.pv_buffer), &tag[0], 16)
+    tb.cb_buffer = 16
+    return ct.sec_e_ok
+  end
+
+  if tok_b == nil
+    return ct.sec_e_invalid_token
+  end
+  tok = bitcast[Ptr[SecBuffer]](tok_b)
+  if tok.pv_buffer == nil or tok.cb_buffer < 28
+    return ct.sec_e_buffer_too_small
+  end
+  _ = ce.aes_gcm_crypt_any(true, &ctx.session_key[0], 32, &nonce[0], 12, nil, 0, db.pv_buffer, db.pv_buffer, db.cb_buffer.to_usize, &tag[0], 16)
+  tp = bitcast[Ptr[U8]](tok.pv_buffer)
+  st.mem_copy(tp, &nonce[0], 12)
+  st.mem_copy(st.ptr_add(tp, 12), &tag[0], 16)
+  tok.cb_buffer = 28
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_decrypt_message(p_ctx: Ptr[SecHandle]?, desc: Ptr[SecBufferDesc]?, _seq: U32) -> I32
+  ctx = SspiCtxt.zero()
+  if !sspi_lookup_ctxt(p_ctx, &ctx)
+    return ct.sec_e_invalid_handle
+  end
+  data_b: Ptr[SecBuffer]? = nil
+  tok_b: Ptr[SecBuffer]? = nil
+  hdr_b: Ptr[SecBuffer]? = nil
+  trl_b: Ptr[SecBuffer]? = nil
+  if !sspi_find_sec_buffers(desc, &data_b, &tok_b, &hdr_b, &trl_b) or data_b == nil
+    return ct.sec_e_invalid_token
+  end
+  db = bitcast[Ptr[SecBuffer]](data_b)
+  if db.pv_buffer == nil
+    return ct.sec_e_invalid_token
+  end
+
+  if hdr_b != nil and trl_b != nil
+    hb = bitcast[Ptr[SecBuffer]](hdr_b)
+    tb = bitcast[Ptr[SecBuffer]](trl_b)
+    if hb.cb_buffer < 12 or tb.cb_buffer < 16 or hb.pv_buffer == nil or tb.pv_buffer == nil
+      return ct.sec_e_invalid_token
+    end
+    if !ce.aes_gcm_crypt_any(false, &ctx.session_key[0], 32, bitcast[Ptr[U8]](hb.pv_buffer), 12, nil, 0, db.pv_buffer, db.pv_buffer, db.cb_buffer.to_usize, bitcast[Ptr[U8]](tb.pv_buffer), 16)
+      return ct.sec_e_message_altered
+    end
+    return ct.sec_e_ok
+  end
+
+  if tok_b == nil
+    return ct.sec_e_invalid_token
+  end
+  tok = bitcast[Ptr[SecBuffer]](tok_b)
+  if tok.pv_buffer == nil or tok.cb_buffer < 28
+    return ct.sec_e_invalid_token
+  end
+  tp = bitcast[Ptr[U8]](tok.pv_buffer)
+  if !ce.aes_gcm_crypt_any(false, &ctx.session_key[0], 32, tp, 12, nil, 0, db.pv_buffer, db.pv_buffer, db.cb_buffer.to_usize, st.ptr_add(tp, 12), 16)
+    return ct.sec_e_message_altered
+  end
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_compute_sig_mac(ctx: Ptr[SspiCtxt], desc: Ptr[SecBufferDesc], seq_no: U32, out32: Ptr[U8], out_tok: Ptr[Ptr[SecBuffer]?]) -> Bool
+  mac = HmacEngine.zero()
+  _ = ce.hmac_engine_init(&mac, ct.alg_sha256, bitcast[Ptr[U8]?](&ctx.session_key[0]), 32)
+  seq_bytes = StaticArray[U8, 4].zero()
+  st.write_u32_le(&seq_bytes[0], seq_no)
+  ce.hmac_engine_update(&mac, bitcast[Ptr[U8]?](&seq_bytes[0]), 4)
+
+  out_tok.* = nil
+  if desc.p_buffers == nil
+    return false
+  end
+  bufs = bitcast[Ptr[SecBuffer]](desc.p_buffers)
+  i: Usize = 0
+  while i < desc.c_buffers.to_usize
+    bt = bufs[i].buffer_type & 0x0FFFFFFF
+    if bt == ct.secbuffer_data and bufs[i].pv_buffer != nil
+      ce.hmac_engine_update(&mac, bufs[i].pv_buffer, bufs[i].cb_buffer.to_usize)
+    elsif bt == ct.secbuffer_token
+      out_tok.* = bitcast[Ptr[SecBuffer]?](&bufs[i])
+    end
+    i += 1
+  end
+  d64 = StaticArray[U8, 64].zero()
+  _ = ce.hmac_engine_final(&mac, &d64[0])
+  st.mem_copy(out32, &d64[0], 32)
+  out_tok.* != nil
+end
+
+@[nogc]
+def sspi_make_signature(p_ctx: Ptr[SecHandle]?, desc: Ptr[SecBufferDesc]?, seq_no: U32) -> I32
+  if desc == nil
+    return ct.sec_e_invalid_token
+  end
+  ctx = SspiCtxt.zero()
+  if !sspi_lookup_ctxt(p_ctx, &ctx)
+    return ct.sec_e_invalid_handle
+  end
+  digest = StaticArray[U8, 32].zero()
+  tok_b: Ptr[SecBuffer]? = nil
+  if !sspi_compute_sig_mac(&ctx, bitcast[Ptr[SecBufferDesc]](desc), seq_no, &digest[0], &tok_b)
+    return ct.sec_e_invalid_token
+  end
+  tb = bitcast[Ptr[SecBuffer]](tok_b)
+  if tb.pv_buffer == nil or tb.cb_buffer < 32
+    return ct.sec_e_buffer_too_small
+  end
+  st.mem_copy(bitcast[Ptr[U8]](tb.pv_buffer), &digest[0], 32)
+  tb.cb_buffer = 32
+  ct.sec_e_ok
+end
+
+@[nogc]
+def sspi_verify_signature(p_ctx: Ptr[SecHandle]?, desc: Ptr[SecBufferDesc]?, seq_no: U32) -> I32
+  if desc == nil
+    return ct.sec_e_invalid_token
+  end
+  ctx = SspiCtxt.zero()
+  if !sspi_lookup_ctxt(p_ctx, &ctx)
+    return ct.sec_e_invalid_handle
+  end
+  expected = StaticArray[U8, 32].zero()
+  tok_b: Ptr[SecBuffer]? = nil
+  if !sspi_compute_sig_mac(&ctx, bitcast[Ptr[SecBufferDesc]](desc), seq_no, &expected[0], &tok_b)
+    return ct.sec_e_invalid_token
+  end
+  tb = bitcast[Ptr[SecBuffer]](tok_b)
+  if tb.pv_buffer == nil or tb.cb_buffer < 32
+    return ct.sec_e_message_altered
+  end
+  if !hlc.timing_safe_eql(&expected[0], bitcast[Ptr[U8]](tb.pv_buffer), 32)
+    return ct.sec_e_message_altered
+  end
+  ct.sec_e_ok
+end
+
+# ============================================================================
+# 2. WMI COM Engine (IWbemLocator / IWbemServices / IEnumWbemClassObject)
+# ============================================================================
+
+const clsid_wbem_locator: Guid = abi.make_guid(0x4590F811, 0x1D3A, 0x11D0, 0x89, 0x1F, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24)
+const iid_iwbem_locator: Guid = abi.make_guid(0xDC12A687, 0x737F, 0x11CF, 0x88, 0x4D, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24)
+const iid_iwbem_services: Guid = abi.make_guid(0x9556DC99, 0x828C, 0x11CF, 0xA3, 0x7E, 0x00, 0xAA, 0x00, 0x32, 0x40, 0xC7)
+const iid_ienum_wbem_class_object: Guid = abi.make_guid(0x027947E1, 0xD731, 0x11CE, 0xA3, 0x57, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01)
+const iid_iwbem_class_object: Guid = abi.make_guid(0xDC12A681, 0x737F, 0x11CF, 0x88, 0x4D, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24)
+const clsid_swbem_locator: Guid = abi.make_guid(0x76A64158, 0xCB41, 0x11D1, 0x8B, 0x02, 0x00, 0x60, 0x08, 0x06, 0xD9, 0xB6)
+const clsid_wbem_status_code_text: Guid = abi.make_guid(0xEB87E1BD, 0x3233, 0x11D2, 0xAE, 0xC9, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20)
+const clsid_wbem_def_path: Guid = abi.make_guid(0xCF4CC405, 0xE2C5, 0x4DDD, 0xB3, 0xCE, 0x5E, 0x75, 0x82, 0xD8, 0xC9, 0xFA)
+
+const vt_empty: U16 = 0
+const vt_null: U16 = 1
+const vt_i4: U16 = 3
+const vt_bstr: U16 = 8
+const vt_bool: U16 = 11
+const vt_ui4: U16 = 19
+
+const wmi_cls_os: U8 = 0
+const wmi_cls_processor: U8 = 1
+const wmi_cls_video: U8 = 2
+const wmi_cls_computer_system: U8 = 3
+const wmi_cls_physical_memory: U8 = 4
+const wmi_cls_logical_disk: U8 = 5
+const wmi_cls_baseboard: U8 = 6
+const wmi_cls_bios: U8 = 7
+const wmi_cls_network_adapter: U8 = 8
+const wmi_cls_sound_device: U8 = 9
+const wmi_cls_process: U8 = 10
+const wmi_cls_desktop_monitor: U8 = 11
+
+const wmi_obj_locator: U8 = 0
+const wmi_obj_services: U8 = 1
+const wmi_obj_enumerator: U8 = 2
+const wmi_obj_class_obj: U8 = 3
+
+@[repr(C)]
+struct IWbemClassObjectVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_qualifier_set: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> I32
+  get: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Variant]?, Ptr[I32]?, Ptr[I32]?) -> I32
+  put: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Variant]?, I32) -> I32
+  delete: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?) -> I32
+  get_names: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Variant]?, Ptr[Ptr[Void]?]?) -> I32
+  begin_enumeration: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32) -> I32
+  next_fn: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32, Ptr[Ptr[U16]?]?, Ptr[Variant]?, Ptr[I32]?, Ptr[I32]?) -> I32
+  end_enumeration: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+end
+
+@[repr(C)]
+struct IEnumWbemClassObjectVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  reset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  next_fn: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32, U32, Ptr[Ptr[Void]?]?, Ptr[U32]?) -> I32
+  next_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32
+  clone: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Ptr[Void]?]) -> I32
+  skip: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32, U32) -> I32
+end
+
+@[repr(C)]
+struct IWbemServicesVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  open_namespace: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?, Ptr[Ptr[Void]?]?) -> I32
+  cancel_async_call: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?) -> I32
+  query_object_sink: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]?) -> I32
+  get_object: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?, Ptr[Ptr[Void]?]?) -> I32
+  get_object_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  put_class: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  put_class_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  delete_class: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  delete_class_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  create_class_enum: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  create_class_enum_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  put_instance: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  put_instance_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  delete_instance: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  delete_instance_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  create_instance_enum: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  create_instance_enum_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+  exec_query: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[U16]?, I32, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  exec_query_async: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[U16]?, I32, Ptr[Void]?, Ptr[Void]?) -> I32
+end
+
+@[repr(C)]
+struct IWbemLocatorVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  connect_server: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[U16]?, Ptr[U16]?, Ptr[U16]?, I32, Ptr[U16]?, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+end
+
+@[repr(C)]
+struct WmiComObj
+  lp_vtbl: Ptr[Void]
+  ref_count: U32
+  in_use: U8
+  obj_kind: U8
+  class_kind: U8
+  enum_pos: U8
+  prop_enum_idx: U32
+end
+
+g_wmi_lock: U32 = 0
+g_wmi_pool: StaticArray[WmiComObj, 64] = StaticArray[WmiComObj, 64].zero()
+
+@[nogc]
+def parse_wmi_class_ascii(name: Ptr[U8], len: Usize) -> I32
+  if utf16.eql_ascii_ignore_case(name, len, "Win32_OperatingSystem".cstr, 21)
+    return wmi_cls_os.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_Processor".cstr, 15)
+    return wmi_cls_processor.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_VideoController".cstr, 21)
+    return wmi_cls_video.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_ComputerSystem".cstr, 20)
+    return wmi_cls_computer_system.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_PhysicalMemory".cstr, 20)
+    return wmi_cls_physical_memory.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_LogicalDisk".cstr, 17)
+    return wmi_cls_logical_disk.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_BaseBoard".cstr, 15)
+    return wmi_cls_baseboard.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_BIOS".cstr, 10)
+    return wmi_cls_bios.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_NetworkAdapter".cstr, 20)
+    return wmi_cls_network_adapter.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_SoundDevice".cstr, 17)
+    return wmi_cls_sound_device.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_Process".cstr, 13)
+    return wmi_cls_process.to_i32
+  elsif utf16.eql_ascii_ignore_case(name, len, "Win32_DesktopMonitor".cstr, 20)
+    return wmi_cls_desktop_monitor.to_i32
+  end
+  -1
+end
+
+@[nogc]
+def parse_wql_class(query_w: Ptr[U16]?) -> I32
+  if query_w == nil
+    return -1
+  end
+  qbuf = StaticArray[U8, 256].zero()
+  qlen = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](query_w), utf16.len_w(query_w), &qbuf[0], 256)
+  ts: Usize = 0
+  te: Usize = qlen
+  while ts < te and (qbuf[ts] == 32 or qbuf[ts] == 9 or qbuf[ts] == 13 or qbuf[ts] == 10)
+    ts += 1
+  end
+  while te > ts and (qbuf[te - 1] == 32 or qbuf[te - 1] == 9 or qbuf[te - 1] == 13 or qbuf[te - 1] == 10)
+    te -= 1
+  end
+  direct = parse_wmi_class_ascii(&qbuf[ts], te - ts)
+  if direct >= 0
+    return direct
+  end
+
+  i: Usize = 0
+  while i + 4 <= qlen
+    if utf16.eql_ascii_ignore_case(&qbuf[i], 4, "FROM".cstr, 4)
+      before_ok = (i == 0 or qbuf[i - 1] == 32 or qbuf[i - 1] == 9 or qbuf[i - 1] == 10)
+      after_ok = (i + 4 < qlen and (qbuf[i + 4] == 32 or qbuf[i + 4] == 9 or qbuf[i + 4] == 10))
+      if before_ok and after_ok
+        s = i + 4
+        while s < qlen and (qbuf[s] == 32 or qbuf[s] == 9 or qbuf[s] == 10)
+          s += 1
+        end
+        e = s
+        while e < qlen and qbuf[e] != 32 and qbuf[e] != 9 and qbuf[e] != 13 and qbuf[e] != 10 and qbuf[e] != 59 and qbuf[e] != 46
+          e += 1
+        end
+        return parse_wmi_class_ascii(&qbuf[s], e - s)
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def wmi_alloc_obj(vtbl: Ptr[Void], okind: U8, ckind: U8) -> Ptr[WmiComObj]?
+  abi.spin_lock(&g_wmi_lock)
+  i: Usize = 0
+  while i < 64
+    if g_wmi_pool[i].in_use == 0
+      g_wmi_pool[i].lp_vtbl = vtbl
+      g_wmi_pool[i].ref_count = 1
+      g_wmi_pool[i].in_use = 1
+      g_wmi_pool[i].obj_kind = okind
+      g_wmi_pool[i].class_kind = ckind
+      g_wmi_pool[i].enum_pos = 0
+      g_wmi_pool[i].prop_enum_idx = 0
+      res = bitcast[Ptr[WmiComObj]?](&g_wmi_pool[i])
+      abi.spin_unlock(&g_wmi_lock)
+      return res
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_wmi_lock)
+  nil
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_add_ref(self_p: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  abi.spin_lock(&g_wmi_lock)
+  obj.ref_count += 1
+  rc = obj.ref_count
+  abi.spin_unlock(&g_wmi_lock)
+  rc
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_release(self_p: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  abi.spin_lock(&g_wmi_lock)
+  if obj.ref_count > 1
+    obj.ref_count -= 1
+    rc = obj.ref_count
+    abi.spin_unlock(&g_wmi_lock)
+    return rc
+  end
+  obj.ref_count = 0
+  obj.in_use = 0
+  abi.spin_unlock(&g_wmi_lock)
+  0
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_query_interface(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  ok = abi.guid_eql_val(id.*, abi.iid_iunknown())
+  if !ok and obj.obj_kind == wmi_obj_locator
+    ok = abi.guid_eql_val(id.*, iid_iwbem_locator)
+  elsif !ok and obj.obj_kind == wmi_obj_services
+    ok = abi.guid_eql_val(id.*, iid_iwbem_services)
+  elsif !ok and obj.obj_kind == wmi_obj_enumerator
+    ok = abi.guid_eql_val(id.*, iid_ienum_wbem_class_object)
+  elsif !ok and obj.obj_kind == wmi_obj_class_obj
+    ok = abi.guid_eql_val(id.*, iid_iwbem_class_object)
+  end
+  if ok
+    _ = wmi_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+struct WmiPropLookup
+  want_idx: U32
+  cur_idx: U32
+  lookup_w: Ptr[U16]?
+  lookup_len: Usize
+  p_name: Ptr[Ptr[U16]?]?
+  p_val: Ptr[Variant]?
+  p_type: Ptr[I32]?
+  p_flavor: Ptr[I32]?
+  matched: Bool
+end
+
+@[nogc]
+def wmi_emit_s(st_p: Ptr[WmiPropLookup], prop_name: String, val: String) -> Bool
+  idx = st_p.cur_idx
+  st_p.cur_idx += 1
+  hit = false
+  if st_p.lookup_w != nil
+    hit = ct.wslice_eq_str(bitcast[Ptr[U16]](st_p.lookup_w), st_p.lookup_len, prop_name)
+  elsif idx == st_p.want_idx
+    hit = true
+  end
+  if !hit
+    return false
+  end
+  st_p.matched = true
+  if st_p.p_name != nil
+    bitcast[Ptr[Ptr[U16]?]](st_p.p_name).* = ct.alloc_bstr_ascii(prop_name)
+  end
+  if st_p.p_val != nil
+    pv = bitcast[Ptr[Variant]](st_p.p_val)
+    pv.* = Variant.zero()
+    pv.vt = vt_bstr
+    pv.data.bstr_val = ct.alloc_bstr_ascii(val)
+  end
+  if st_p.p_type != nil
+    bitcast[Ptr[I32]](st_p.p_type).* = 8
+  end
+  if st_p.p_flavor != nil
+    bitcast[Ptr[I32]](st_p.p_flavor).* = 0
+  end
+  true
+end
+
+@[nogc]
+def wmi_emit_u32(st_p: Ptr[WmiPropLookup], prop_name: String, val: U32) -> Bool
+  idx = st_p.cur_idx
+  st_p.cur_idx += 1
+  hit = false
+  if st_p.lookup_w != nil
+    hit = ct.wslice_eq_str(bitcast[Ptr[U16]](st_p.lookup_w), st_p.lookup_len, prop_name)
+  elsif idx == st_p.want_idx
+    hit = true
+  end
+  if !hit
+    return false
+  end
+  st_p.matched = true
+  if st_p.p_name != nil
+    bitcast[Ptr[Ptr[U16]?]](st_p.p_name).* = ct.alloc_bstr_ascii(prop_name)
+  end
+  if st_p.p_val != nil
+    pv = bitcast[Ptr[Variant]](st_p.p_val)
+    pv.* = Variant.zero()
+    pv.vt = vt_i4
+    pv.data.ul_val = val
+  end
+  if st_p.p_type != nil
+    bitcast[Ptr[I32]](st_p.p_type).* = 19
+  end
+  if st_p.p_flavor != nil
+    bitcast[Ptr[I32]](st_p.p_flavor).* = 0
+  end
+  true
+end
+
+@[nogc]
+def wmi_emit_bool(st_p: Ptr[WmiPropLookup], prop_name: String, val: Bool) -> Bool
+  idx = st_p.cur_idx
+  st_p.cur_idx += 1
+  hit = false
+  if st_p.lookup_w != nil
+    hit = ct.wslice_eq_str(bitcast[Ptr[U16]](st_p.lookup_w), st_p.lookup_len, prop_name)
+  elsif idx == st_p.want_idx
+    hit = true
+  end
+  if !hit
+    return false
+  end
+  st_p.matched = true
+  if st_p.p_name != nil
+    bitcast[Ptr[Ptr[U16]?]](st_p.p_name).* = ct.alloc_bstr_ascii(prop_name)
+  end
+  if st_p.p_val != nil
+    pv = bitcast[Ptr[Variant]](st_p.p_val)
+    pv.* = Variant.zero()
+    pv.vt = vt_bool
+    if val
+      pv.data.bool_val = -1
+    else
+      pv.data.bool_val = 0
+    end
+  end
+  if st_p.p_type != nil
+    bitcast[Ptr[I32]](st_p.p_type).* = 11
+  end
+  if st_p.p_flavor != nil
+    bitcast[Ptr[I32]](st_p.p_flavor).* = 0
+  end
+  true
+end
+
+@[nogc]
+def wmi_lookup_prop(ckind: U8, st_p: Ptr[WmiPropLookup]) -> Void
+  if ckind == wmi_cls_os
+    if wmi_emit_s(st_p, "Caption", "Microsoft Windows 10 Pro")
+      return
+    end
+    if wmi_emit_s(st_p, "Version", "10.0.19045")
+      return
+    end
+    if wmi_emit_s(st_p, "BuildNumber", "19045")
+      return
+    end
+    if wmi_emit_s(st_p, "OSArchitecture", "64-bit")
+      return
+    end
+    if wmi_emit_s(st_p, "CSDVersion", "")
+      return
+    end
+    if wmi_emit_s(st_p, "SystemDirectory", "C:\\Windows\\system32")
+      return
+    end
+    if wmi_emit_s(st_p, "WindowsDirectory", "C:\\Windows")
+      return
+    end
+    if wmi_emit_s(st_p, "Manufacturer", "Microsoft Corporation")
+      return
+    end
+    if wmi_emit_s(st_p, "TotalVisibleMemorySize", "16777216")
+      return
+    end
+    if wmi_emit_s(st_p, "FreePhysicalMemory", "12582912")
+      return
+    end
+    if wmi_emit_u32(st_p, "ProductType", 1)
+      return
+    end
+    if wmi_emit_u32(st_p, "ServicePackMajorVersion", 0)
+      return
+    end
+    if wmi_emit_u32(st_p, "ServicePackMinorVersion", 0)
+      return
+    end
+    _ = wmi_emit_u32(st_p, "OSLanguage", 1033)
+  elsif ckind == wmi_cls_processor
+    if wmi_emit_s(st_p, "Name", "Vodka Virtual x64 Processor")
+      return
+    end
+    if wmi_emit_s(st_p, "Manufacturer", "AuthenticAMD")
+      return
+    end
+    if wmi_emit_u32(st_p, "NumberOfCores", 8)
+      return
+    end
+    if wmi_emit_u32(st_p, "NumberOfLogicalProcessors", 16)
+      return
+    end
+    if wmi_emit_u32(st_p, "MaxClockSpeed", 3600)
+      return
+    end
+    if wmi_emit_u32(st_p, "Architecture", 9)
+      return
+    end
+    if wmi_emit_u32(st_p, "AddressWidth", 64)
+      return
+    end
+    if wmi_emit_u32(st_p, "DataWidth", 64)
+      return
+    end
+    if wmi_emit_s(st_p, "ProcessorId", "178BFBFF00A20F10")
+      return
+    end
+    _ = wmi_emit_s(st_p, "SocketDesignation", "CPU0")
+  elsif ckind == wmi_cls_video
+    if wmi_emit_s(st_p, "Name", "Vodka Vulkan Graphics Adapter")
+      return
+    end
+    if wmi_emit_s(st_p, "AdapterCompatibility", "Vodka")
+      return
+    end
+    if wmi_emit_u32(st_p, "AdapterRAM", 0xFFFF0000)
+      return
+    end
+    if wmi_emit_s(st_p, "DriverVersion", "31.0.100.1000")
+      return
+    end
+    if wmi_emit_s(st_p, "VideoProcessor", "Vodka Vulkan GPU")
+      return
+    end
+    if wmi_emit_u32(st_p, "CurrentHorizontalResolution", 1920)
+      return
+    end
+    if wmi_emit_u32(st_p, "CurrentVerticalResolution", 1080)
+      return
+    end
+    if wmi_emit_u32(st_p, "CurrentBitsPerPixel", 32)
+      return
+    end
+    if wmi_emit_u32(st_p, "CurrentRefreshRate", 60)
+      return
+    end
+    if wmi_emit_s(st_p, "Status", "OK")
+      return
+    end
+    _ = wmi_emit_s(st_p, "PNPDeviceID", "PCI\\VEN_1002&DEV_73BF&SUBSYS_00000000&REV_00")
+  elsif ckind == wmi_cls_computer_system
+    if wmi_emit_s(st_p, "Name", "VODKA-PC")
+      return
+    end
+    if wmi_emit_s(st_p, "Manufacturer", "Vodka Systems")
+      return
+    end
+    if wmi_emit_s(st_p, "Model", "Vodka Workstation")
+      return
+    end
+    if wmi_emit_s(st_p, "TotalPhysicalMemory", "17179869184")
+      return
+    end
+    if wmi_emit_u32(st_p, "NumberOfProcessors", 1)
+      return
+    end
+    if wmi_emit_u32(st_p, "NumberOfLogicalProcessors", 16)
+      return
+    end
+    if wmi_emit_s(st_p, "SystemType", "x64-based PC")
+      return
+    end
+    if wmi_emit_s(st_p, "Domain", "WORKGROUP")
+      return
+    end
+    if wmi_emit_bool(st_p, "PartOfDomain", false)
+      return
+    end
+    _ = wmi_emit_s(st_p, "UserName", "VODKA-PC\\user")
+  elsif ckind == wmi_cls_physical_memory
+    if wmi_emit_s(st_p, "Capacity", "17179869184")
+      return
+    end
+    if wmi_emit_u32(st_p, "Speed", 3200)
+      return
+    end
+    if wmi_emit_s(st_p, "Manufacturer", "Vodka Memory")
+      return
+    end
+    if wmi_emit_s(st_p, "BankLabel", "BANK 0")
+      return
+    end
+    if wmi_emit_s(st_p, "DeviceLocator", "DIMM_A1")
+      return
+    end
+    if wmi_emit_u32(st_p, "MemoryType", 26)
+      return
+    end
+    _ = wmi_emit_u32(st_p, "FormFactor", 8)
+  elsif ckind == wmi_cls_logical_disk
+    if wmi_emit_s(st_p, "DeviceID", "C:")
+      return
+    end
+    if wmi_emit_u32(st_p, "DriveType", 3)
+      return
+    end
+    if wmi_emit_s(st_p, "FileSystem", "NTFS")
+      return
+    end
+    if wmi_emit_s(st_p, "Size", "536870912000")
+      return
+    end
+    if wmi_emit_s(st_p, "FreeSpace", "268435456000")
+      return
+    end
+    if wmi_emit_s(st_p, "VolumeName", "VodkaOS")
+      return
+    end
+    if wmi_emit_s(st_p, "VolumeSerialNumber", "564F444B")
+      return
+    end
+    _ = wmi_emit_u32(st_p, "MediaType", 12)
+  elsif ckind == wmi_cls_baseboard
+    if wmi_emit_s(st_p, "Manufacturer", "Vodka Board Corp")
+      return
+    end
+    if wmi_emit_s(st_p, "Product", "VDK-B650")
+      return
+    end
+    if wmi_emit_s(st_p, "Version", "1.0")
+      return
+    end
+    _ = wmi_emit_s(st_p, "SerialNumber", "VDK-MB-000001")
+  elsif ckind == wmi_cls_bios
+    if wmi_emit_s(st_p, "Manufacturer", "Vodka Firmware")
+      return
+    end
+    if wmi_emit_s(st_p, "Name", "Vodka UEFI BIOS")
+      return
+    end
+    if wmi_emit_s(st_p, "Version", "VDK - 1000")
+      return
+    end
+    if wmi_emit_s(st_p, "SMBIOSBIOSVersion", "1.0.0")
+      return
+    end
+    if wmi_emit_s(st_p, "ReleaseDate", "20260101000000.000000+000")
+      return
+    end
+    _ = wmi_emit_s(st_p, "SerialNumber", "VDK-BIOS-0001")
+  elsif ckind == wmi_cls_network_adapter
+    if wmi_emit_s(st_p, "Name", "Vodka Virtual Ethernet Adapter")
+      return
+    end
+    if wmi_emit_s(st_p, "AdapterType", "Ethernet 802.3")
+      return
+    end
+    if wmi_emit_s(st_p, "MACAddress", "02:00:56:4F:44:4B")
+      return
+    end
+    if wmi_emit_bool(st_p, "NetEnabled", true)
+      return
+    end
+    if wmi_emit_bool(st_p, "PhysicalAdapter", true)
+      return
+    end
+    if wmi_emit_s(st_p, "Speed", "1000000000")
+      return
+    end
+    if wmi_emit_s(st_p, "DeviceID", "0")
+      return
+    end
+    _ = wmi_emit_u32(st_p, "Index", 0)
+  elsif ckind == wmi_cls_sound_device
+    if wmi_emit_s(st_p, "Name", "Vodka PipeWire Audio Device")
+      return
+    end
+    if wmi_emit_s(st_p, "Manufacturer", "Vodka Audio")
+      return
+    end
+    if wmi_emit_s(st_p, "ProductName", "Vodka PipeWire Audio")
+      return
+    end
+    if wmi_emit_s(st_p, "Status", "OK")
+      return
+    end
+    _ = wmi_emit_s(st_p, "DeviceID", "HDAUDIO\\FUNC_01&VEN_10EC")
+  elsif ckind == wmi_cls_process
+    if wmi_emit_s(st_p, "Name", "vodka.exe")
+      return
+    end
+    if wmi_emit_u32(st_p, "ProcessId", 1004)
+      return
+    end
+    if wmi_emit_u32(st_p, "ParentProcessId", 4)
+      return
+    end
+    if wmi_emit_s(st_p, "ExecutablePath", "C:\\Windows\\system32\\vodka.exe")
+      return
+    end
+    if wmi_emit_s(st_p, "CommandLine", "C:\\Windows\\system32\\vodka.exe")
+      return
+    end
+    if wmi_emit_s(st_p, "WorkingSetSize", "33554432")
+      return
+    end
+    _ = wmi_emit_u32(st_p, "ThreadCount", 4)
+  elsif ckind == wmi_cls_desktop_monitor
+    if wmi_emit_s(st_p, "Name", "Generic PnP Monitor")
+      return
+    end
+    if wmi_emit_u32(st_p, "ScreenWidth", 1920)
+      return
+    end
+    if wmi_emit_u32(st_p, "ScreenHeight", 1080)
+      return
+    end
+    if wmi_emit_u32(st_p, "PixelsPerXLogicalInch", 96)
+      return
+    end
+    if wmi_emit_u32(st_p, "PixelsPerYLogicalInch", 96)
+      return
+    end
+    _ = wmi_emit_u32(st_p, "Availability", 3)
+  end
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_get_qualifier_set(_self: Ptr[Void], pp: Ptr[Ptr[Void]?]) -> I32
+  pp.* = nil
+  abi.e_notimpl
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_get(self_p: Ptr[Void], prop_name: Ptr[U16]?, _fl: I32, p_val: Ptr[Variant]?, p_type: Ptr[I32]?, p_flavor: Ptr[I32]?) -> I32
+  if prop_name == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  lk = WmiPropLookup.zero()
+  lk.lookup_w = prop_name
+  lk.lookup_len = utf16.len_w(prop_name)
+  lk.p_val = p_val
+  lk.p_type = p_type
+  lk.p_flavor = p_flavor
+  wmi_lookup_prop(obj.class_kind, &lk)
+  if lk.matched
+    return ct.wbem_s_no_error
+  end
+  ct.wbem_e_not_found
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_put(_s: Ptr[Void], _p: Ptr[U16]?, _f: I32, _v: Ptr[Variant]?, _t: I32) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_delete(_s: Ptr[Void], _p: Ptr[U16]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_get_names(_s: Ptr[Void], _q: Ptr[U16]?, _f: I32, _v: Ptr[Variant]?, pp_names: Ptr[Ptr[Void]?]?) -> I32
+  if pp_names != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_names).* = nil
+  end
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_begin_enum(self_p: Ptr[Void], _f: I32) -> I32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  obj.prop_enum_idx = 0
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_next(self_p: Ptr[Void], _f: I32, p_name: Ptr[Ptr[U16]?]?, p_val: Ptr[Variant]?, p_type: Ptr[I32]?, p_flavor: Ptr[I32]?) -> I32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  lk = WmiPropLookup.zero()
+  lk.want_idx = obj.prop_enum_idx
+  lk.p_name = p_name
+  lk.p_val = p_val
+  lk.p_type = p_type
+  lk.p_flavor = p_flavor
+  wmi_lookup_prop(obj.class_kind, &lk)
+  if !lk.matched
+    return ct.wbem_s_false
+  end
+  obj.prop_enum_idx += 1
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_obj_end_enum(self_p: Ptr[Void]) -> I32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  obj.prop_enum_idx = 0
+  ct.wbem_s_no_error
+end
+
+g_wbem_class_obj_vtbl: IWbemClassObjectVtbl = IWbemClassObjectVtbl {
+  query_interface: &wmi_query_interface,
+  add_ref: &wmi_add_ref,
+  release: &wmi_release,
+  get_qualifier_set: &wmi_obj_get_qualifier_set,
+  get: &wmi_obj_get,
+  put: &wmi_obj_put,
+  delete: &wmi_obj_delete,
+  get_names: &wmi_obj_get_names,
+  begin_enumeration: &wmi_obj_begin_enum,
+  next_fn: &wmi_obj_next,
+  end_enumeration: &wmi_obj_end_enum
+}
+
+@[nogc] @[callconv("winapi")]
+def wmi_enum_reset(self_p: Ptr[Void]) -> I32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  obj.enum_pos = 0
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_enum_next(self_p: Ptr[Void], _to: I32, u_count: U32, ap_objs: Ptr[Ptr[Void]?]?, pu_ret: Ptr[U32]?) -> I32
+  if pu_ret == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  ret = bitcast[Ptr[U32]](pu_ret)
+  ret.* = 0
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  if u_count == 0 or obj.enum_pos >= 1
+    return ct.wbem_s_false
+  end
+  if ap_objs == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  inst_opt = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_class_obj_vtbl), wmi_obj_class_obj, obj.class_kind)
+  if inst_opt == nil
+    return ct.wbem_e_out_of_memory
+  end
+  bitcast[Ptr[Ptr[Void]?]](ap_objs)[0] = bitcast[Ptr[Void]?](inst_opt)
+  obj.enum_pos = 1
+  ret.* = 1
+  if u_count == 1
+    return ct.wbem_s_no_error
+  end
+  ct.wbem_s_false
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_enum_next_async(_s: Ptr[Void], _uc: U32, _sink: Ptr[Void]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_enum_clone(self_p: Ptr[Void], pp_enum: Ptr[Ptr[Void]?]) -> I32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  cloned_opt = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_enum_vtbl), wmi_obj_enumerator, obj.class_kind)
+  if cloned_opt == nil
+    pp_enum.* = nil
+    return ct.wbem_e_out_of_memory
+  end
+  bitcast[Ptr[WmiComObj]](cloned_opt).enum_pos = obj.enum_pos
+  pp_enum.* = bitcast[Ptr[Void]?](cloned_opt)
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_enum_skip(self_p: Ptr[Void], _to: I32, n: U32) -> I32
+  obj = bitcast[Ptr[WmiComObj]](self_p)
+  if n > 0
+    obj.enum_pos = 1
+  end
+  ct.wbem_s_no_error
+end
+
+g_wbem_enum_vtbl: IEnumWbemClassObjectVtbl = IEnumWbemClassObjectVtbl {
+  query_interface: &wmi_query_interface,
+  add_ref: &wmi_add_ref,
+  release: &wmi_release,
+  reset: &wmi_enum_reset,
+  next_fn: &wmi_enum_next,
+  next_async: &wmi_enum_next_async,
+  clone: &wmi_enum_clone,
+  skip: &wmi_enum_skip
+}
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_open_namespace(_s: Ptr[Void], _ns: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, pp_ns: Ptr[Ptr[Void]?]?, _pp_res: Ptr[Ptr[Void]?]?) -> I32
+  if pp_ns == nil
+    return ct.wbem_s_no_error
+  end
+  svc = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_services_vtbl), wmi_obj_services, wmi_cls_os)
+  if svc == nil
+    return ct.wbem_e_out_of_memory
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_ns).* = bitcast[Ptr[Void]?](svc)
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_cancel_async(_s: Ptr[Void], _sink: Ptr[Void]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_query_sink(_s: Ptr[Void], _f: I32, pp: Ptr[Ptr[Void]?]?) -> I32
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_get_object(_s: Ptr[Void], obj_path: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, pp_obj: Ptr[Ptr[Void]?]?, _pp_res: Ptr[Ptr[Void]?]?) -> I32
+  if pp_obj == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_obj)
+  out.* = nil
+  ck = parse_wql_class(obj_path)
+  if ck < 0
+    return ct.wbem_e_not_found
+  end
+  inst = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_class_obj_vtbl), wmi_obj_class_obj, ck.to_u8)
+  if inst == nil
+    return ct.wbem_e_out_of_memory
+  end
+  out.* = bitcast[Ptr[Void]?](inst)
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_noop_async4(_s: Ptr[Void], _a: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, _r: Ptr[Void]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_noop4(_s: Ptr[Void], _o: Ptr[Void]?, _f: I32, _c: Ptr[Void]?, _r: Ptr[Ptr[Void]?]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_noop_async_obj(_s: Ptr[Void], _o: Ptr[Void]?, _f: I32, _c: Ptr[Void]?, _r: Ptr[Void]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_noop_str(_s: Ptr[Void], _p: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, _r: Ptr[Ptr[Void]?]?) -> I32
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_create_instance_enum(_s: Ptr[Void], class_name: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, pp_enum: Ptr[Ptr[Void]?]?) -> I32
+  if pp_enum == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_enum)
+  out.* = nil
+  ck = parse_wql_class(class_name)
+  if ck < 0
+    return ct.wbem_e_invalid_class
+  end
+  en = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_enum_vtbl), wmi_obj_enumerator, ck.to_u8)
+  if en == nil
+    return ct.wbem_e_out_of_memory
+  end
+  out.* = bitcast[Ptr[Void]?](en)
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_exec_query(_s: Ptr[Void], _ql: Ptr[U16]?, query: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, pp_enum: Ptr[Ptr[Void]?]?) -> I32
+  if pp_enum == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_enum)
+  out.* = nil
+  ck = parse_wql_class(query)
+  if ck < 0
+    return ct.wbem_e_invalid_query
+  end
+  en = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_enum_vtbl), wmi_obj_enumerator, ck.to_u8)
+  if en == nil
+    return ct.wbem_e_out_of_memory
+  end
+  out.* = bitcast[Ptr[Void]?](en)
+  ct.wbem_s_no_error
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_svc_exec_query_async(_s: Ptr[Void], _a: Ptr[U16]?, _b: Ptr[U16]?, _f: I32, _c: Ptr[Void]?, _r: Ptr[Void]?) -> I32
+  ct.wbem_s_no_error
+end
+
+g_wbem_services_vtbl: IWbemServicesVtbl = IWbemServicesVtbl {
+  query_interface: &wmi_query_interface,
+  add_ref: &wmi_add_ref,
+  release: &wmi_release,
+  open_namespace: &wmi_svc_open_namespace,
+  cancel_async_call: &wmi_svc_cancel_async,
+  query_object_sink: &wmi_svc_query_sink,
+  get_object: &wmi_svc_get_object,
+  get_object_async: &wmi_svc_noop_async4,
+  put_class: &wmi_svc_noop4,
+  put_class_async: &wmi_svc_noop_async_obj,
+  delete_class: &wmi_svc_noop_str,
+  delete_class_async: &wmi_svc_noop_async4,
+  create_class_enum: &wmi_svc_create_instance_enum,
+  create_class_enum_async: &wmi_svc_noop_async4,
+  put_instance: &wmi_svc_noop4,
+  put_instance_async: &wmi_svc_noop_async_obj,
+  delete_instance: &wmi_svc_noop_str,
+  delete_instance_async: &wmi_svc_noop_async4,
+  create_instance_enum: &wmi_svc_create_instance_enum,
+  create_instance_enum_async: &wmi_svc_noop_async4,
+  exec_query: &wmi_svc_exec_query,
+  exec_query_async: &wmi_svc_exec_query_async
+}
+
+@[nogc] @[callconv("winapi")]
+def wmi_loc_connect_server(
+  _s: Ptr[Void],
+  _nr: Ptr[U16]?,
+  _u: Ptr[U16]?,
+  _p: Ptr[U16]?,
+  _loc: Ptr[U16]?,
+  _sf: I32,
+  _auth: Ptr[U16]?,
+  _ctx: Ptr[Void]?,
+  pp_ns: Ptr[Ptr[Void]?]?
+) -> I32
+  if pp_ns == nil
+    return ct.wbem_e_invalid_parameter
+  end
+  svc = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_services_vtbl), wmi_obj_services, wmi_cls_os)
+  if svc == nil
+    return ct.wbem_e_out_of_memory
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_ns).* = bitcast[Ptr[Void]?](svc)
+  ct.wbem_s_no_error
+end
+
+g_wbem_locator_vtbl: IWbemLocatorVtbl = IWbemLocatorVtbl {
+  query_interface: &wmi_query_interface,
+  add_ref: &wmi_add_ref,
+  release: &wmi_release,
+  connect_server: &wmi_loc_connect_server
+}
+
+@[nogc]
+def wmi_create_locator(ppv: Ptr[Ptr[Void]?]) -> I32
+  loc = wmi_alloc_obj(bitcast[Ptr[Void]](&g_wbem_locator_vtbl), wmi_obj_locator, wmi_cls_os)
+  if loc == nil
+    ppv.* = nil
+    return abi.e_outofmemory
+  end
+  ppv.* = bitcast[Ptr[Void]?](loc)
+  abi.s_ok
+end
+
+@[nogc] @[callconv("winapi")]
+def wmi_factory_create_instance(_self: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  if riid == nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  if abi.guid_eql_val(id.*, abi.iid_iunknown()) or abi.guid_eql_val(id.*, iid_iwbem_locator) or abi.guid_eql_val(id.*, abi.iid_idispatch())
+    return wmi_create_locator(ppv)
+  end
+  abi.e_nointerface
+end
+
+g_wmi_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl {
+  query_interface: &cb.static_query_interface,
+  add_ref: &cb.static_add_ref,
+  release: &cb.static_release,
+  create_instance: &wmi_factory_create_instance,
+  lock_server: &cb.static_lock_server
+}
+
+g_wmi_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def wmi_factory_ptr() -> Ptr[ComObject]
+  if g_wmi_factory.lp_vtbl == nil
+    g_wmi_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_wmi_factory_vtbl)
+  end
+  &g_wmi_factory
+end

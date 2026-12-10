@@ -1,0 +1,306 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Windows PE32 / PE32+ (PE64) image parser, base relocator,
+# and Export Directory symbol resolver for Vodka's ntdll Unix boundary.
+
+import "ntdll/nt_util" as u
+import "ntdll/pe_core" as pe_core
+
+const dos_magic: U16 = 0x5A4D
+const pe_signature: U32 = 0x00004550
+const pe32_magic: U16 = 0x010B
+const pe64_magic: U16 = 0x020B
+
+const machine_i386: U16 = 0x014C
+const machine_amd64: U16 = 0x8664
+const machine_arm64: U16 = 0xAA64
+
+const dir_export: Usize = 0
+const dir_import: Usize = 1
+const dir_exception: Usize = 3
+const dir_basereloc: Usize = 5
+const dir_tls: Usize = 9
+
+const image_rel_based_absolute: U16 = 0
+const image_rel_based_highlow: U16 = 3
+const image_rel_based_dir64: U16 = 10
+
+const scn_mem_execute: U32 = 0x20000000
+const scn_mem_read: U32 = 0x40000000
+const scn_mem_write: U32 = 0x80000000
+
+const pe_ok: I32 = 0
+const pe_err_truncated: I32 = -1
+const pe_err_dos_magic: I32 = -2
+const pe_err_signature: I32 = -3
+const pe_err_opt_magic: I32 = -4
+const pe_err_sec_table: I32 = -5
+const pe_err_invalid_rva: I32 = -6
+const pe_err_oom: I32 = -7
+
+@[repr(C)]
+struct DataDirectory
+  virtual_address: U32
+  size: U32
+end
+
+@[repr(C)]
+struct FileHeader
+  machine: U16
+  number_of_sections: U16
+  time_date_stamp: U32
+  pointer_to_symbol_table: U32
+  number_of_symbols: U32
+  size_of_optional_header: U16
+  characteristics: U16
+end
+
+@[repr(C)]
+struct SectionHeader
+  name: StaticArray[U8, 8]
+  virtual_size: U32
+  virtual_address: U32
+  size_of_raw_data: U32
+  pointer_to_raw_data: U32
+  pointer_to_relocations: U32
+  pointer_to_linenumbers: U32
+  number_of_relocations: U16
+  number_of_linenumbers: U16
+  characteristics: U32
+end
+
+@[repr(C)]
+struct ExportDirectory
+  characteristics: U32
+  time_date_stamp: U32
+  major_version: U16
+  minor_version: U16
+  name_rva: U32
+  ordinal_base: U32
+  number_of_functions: U32
+  number_of_names: U32
+  address_of_functions: U32
+  address_of_names: U32
+  address_of_name_ordinals: U32
+end
+
+@[repr(C)]
+struct TlsDirectory64
+  start_address_of_raw_data: U64
+  end_address_of_raw_data: U64
+  address_of_index: U64
+  address_of_call_backs: U64
+  size_of_zero_fill: U32
+  characteristics: U32
+end
+
+static_assert(sizeof[SectionHeader]() == 40, "IMAGE_SECTION_HEADER must be 40 bytes")
+static_assert(sizeof[ExportDirectory]() == 40, "IMAGE_EXPORT_DIRECTORY must be 40 bytes")
+
+struct PeImageInfo
+  status: I32
+  is_64bit: Bool
+  machine: U16
+  subsystem: U16
+  image_base: U64
+  entry_rva: U32
+  size_of_image: U32
+  size_of_headers: U32
+  section_alignment: U32
+  file_alignment: U32
+  section_count: U16
+  sections_offset: Usize
+  data_dirs: StaticArray[DataDirectory, 16]
+end
+
+struct ExportResolution
+  status: I32
+  kind: U32 # 0=not_found, 1=rva, 2=forwarder
+  rva: U32
+  forwarder: u.ByteSpan
+end
+
+@[nogc]
+def map_pe_status(status: U32) -> I32
+  match status
+    when 0
+      pe_ok
+    when 1
+      pe_err_truncated
+    when 2
+      pe_err_dos_magic
+    when 3
+      pe_err_signature
+    when 4
+      pe_err_opt_magic
+    when 5
+      pe_err_sec_table
+    else
+      pe_err_invalid_rva
+  end
+end
+
+@[nogc]
+def section_name_span(sec: Ptr[SectionHeader]) -> u.ByteSpan
+  len: Usize = 0
+  while len < 8 and sec.name[len] != 0
+    len += 1
+  end
+  if len == 0
+    return u.span_empty()
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](&sec.name[0]), len: len }
+end
+
+@[nogc]
+def parse_pe_headers(bytes: Ptr[U8]?, len: Usize) -> PeImageInfo
+  raw_dirs = StaticArray[pe_core.PeDataDirRaw, 16].zero()
+  bp = bitcast[Ptr[U8]](bytes)
+  if bytes == nil
+    bp = bitcast[Ptr[U8]](0.to_usize)
+  end
+  res = pe_core.pe_parse_headers(bp, len, &raw_dirs[0])
+  if res.status != 0
+    return PeImageInfo { status: map_pe_status(res.status) }
+  end
+  dirs = StaticArray[DataDirectory, 16].zero()
+  i: Usize = 0
+  while i < 16
+    dirs[i] = DataDirectory {
+      virtual_address: raw_dirs[i].virtual_address,
+      size: raw_dirs[i].size
+    }
+    i += 1
+  end
+  PeImageInfo {
+    status: pe_ok,
+    is_64bit: res.is_64bit,
+    machine: res.machine,
+    subsystem: res.subsystem,
+    image_base: res.image_base,
+    entry_rva: res.entry_rva,
+    size_of_image: res.size_of_image,
+    size_of_headers: res.size_of_headers,
+    section_alignment: res.section_alignment,
+    file_alignment: res.file_alignment,
+    section_count: res.section_count,
+    sections_offset: res.sections_offset,
+    data_dirs: dirs
+  }
+end
+
+@[nogc]
+def get_section(bytes: Ptr[U8], len: Usize, info: Ptr[PeImageInfo], index: Usize, out: Ptr[SectionHeader]) -> I32
+  if index >= info.section_count.to_usize
+    return pe_err_sec_table
+  end
+  off = info.sections_offset + index * 40
+  if off + 40 > len
+    return pe_err_truncated
+  end
+  u.copy_bytes(bitcast[Ptr[U8]](out), u.ptr_add_u8(bytes, off), 40)
+  pe_ok
+end
+
+@[nogc]
+def rva_to_file_offset(bytes: Ptr[U8]?, len: Usize, info: Ptr[PeImageInfo], rva: U32, out_off: Ptr[Usize]) -> I32
+  bp = bitcast[Ptr[U8]](bytes)
+  if bytes == nil
+    bp = bitcast[Ptr[U8]](0.to_usize)
+  end
+  res = pe_core.pe_rva_to_file_offset(bp, len, info.size_of_headers, info.section_count, info.sections_offset, rva)
+  if res.status != 0
+    return map_pe_status(res.status)
+  end
+  out_off.* = res.offset
+  pe_ok
+end
+
+# Map raw PE file into a contiguous zero-initialized heap buffer (free with u.free).
+@[nogc]
+def map_into_buffer(raw: Ptr[U8], raw_len: Usize, info: Ptr[PeImageInfo]) -> Ptr[U8]?
+  img_size = info.size_of_image.to_usize
+  img_opt = u.malloc_z(img_size)
+  if img_opt == nil
+    return nil
+  end
+  img = bitcast[Ptr[U8]](img_opt)
+  hdr_copy = u.min_usize(info.size_of_headers.to_usize, u.min_usize(raw_len, img_size))
+  if hdr_copy > 0
+    u.copy_bytes(img, raw, hdr_copy)
+  end
+  i: Usize = 0
+  nsec = info.section_count.to_usize
+  while i < nsec
+    sec = SectionHeader {}
+    if get_section(raw, raw_len, info, i, &sec) != pe_ok
+      u.free(bitcast[Ptr[Void]?](img))
+      return nil
+    end
+    if sec.size_of_raw_data > 0
+      dst_off = sec.virtual_address.to_usize
+      src_off = sec.pointer_to_raw_data.to_usize
+      if src_off < raw_len and dst_off < img_size
+        copy_len = u.min_usize(sec.size_of_raw_data.to_usize, u.min_usize(raw_len - src_off, img_size - dst_off))
+        if copy_len > 0
+          u.copy_bytes(u.ptr_add_u8(img, dst_off), u.ptr_add_u8(raw, src_off), copy_len)
+        end
+      end
+    end
+    i += 1
+  end
+  bitcast[Ptr[U8]?](img)
+end
+
+@[nogc]
+def apply_base_relocations(mapped: Ptr[U8]?, mapped_len: Usize, info: Ptr[PeImageInfo], actual_base: U64, out_applied: Ptr[Usize]) -> I32
+  dir = info.data_dirs[dir_basereloc]
+  mp = bitcast[Ptr[U8]](mapped)
+  if mapped == nil
+    mp = bitcast[Ptr[U8]](0.to_usize)
+  end
+  res = pe_core.pe_apply_base_relocations(mp, mapped_len, dir.virtual_address, dir.size, info.image_base, actual_base)
+  if res.status != 0
+    return map_pe_status(res.status)
+  end
+  out_applied.* = res.applied
+  pe_ok
+end
+
+@[nogc]
+def resolve_export(mapped: Ptr[U8]?, mapped_len: Usize, info: Ptr[PeImageInfo], sym_name: u.ByteSpan) -> ExportResolution
+  dir = info.data_dirs[dir_export]
+  mp = bitcast[Ptr[U8]](mapped)
+  if mapped == nil
+    mp = bitcast[Ptr[U8]](0.to_usize)
+  end
+  sp = bitcast[Ptr[U8]](sym_name.ptr)
+  if sym_name.ptr == nil
+    sp = bitcast[Ptr[U8]](0.to_usize)
+  end
+  res = pe_core.pe_resolve_export(mp, mapped_len, dir.virtual_address, dir.size, sp, sym_name.len)
+  if res.status != 0
+    return ExportResolution { status: map_pe_status(res.status) }
+  end
+  if res.kind == 1
+    return ExportResolution { status: pe_ok, kind: 1, rva: res.rva }
+  end
+  if res.kind == 2 and mapped != nil
+    fwd = u.ByteSpan {
+      ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(mp, res.fwd_offset)),
+      len: res.fwd_len
+    }
+    return ExportResolution { status: pe_ok, kind: 2, forwarder: fwd }
+  end
+  ExportResolution { status: pe_ok, kind: 0 }
+end
+
+@[nogc]
+def find_export_rva(mapped: Ptr[U8]?, mapped_len: Usize, info: Ptr[PeImageInfo], sym_name: u.ByteSpan) -> U32?
+  res = resolve_export(mapped, mapped_len, info, sym_name)
+  if res.status != pe_ok or res.kind != 1
+    return nil
+  end
+  res.rva
+end

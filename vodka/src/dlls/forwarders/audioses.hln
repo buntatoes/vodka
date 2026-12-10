@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# WASAPI Audio Session COM Server (audioses.dll).
+
+import "common/pe_abi" as abi
+import "common/com_base" as cb
+import "common/forwarder" as fwd
+
+@[repr(C)]
+struct ISimpleAudioVolumeVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  set_master_volume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], F32, Ptr[Guid]?) -> I32
+  get_master_volume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[F32]?) -> I32
+  set_mute: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], I32, Ptr[Guid]?) -> I32
+  get_mute: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[I32]?) -> I32
+end
+
+@[repr(C)]
+struct SessionObject
+  lp_vtbl: Ptr[ISimpleAudioVolumeVtbl]
+  ref_count: U32
+  master_volume: F32
+  muted: I32
+  in_use: Bool
+end
+
+const max_sessions: Usize = 16
+g_sessions: StaticArray[SessionObject, 16] = StaticArray[SessionObject, 16].zero()
+g_session_used: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+g_active_objects: U32 = 0
+g_server_locks: U32 = 0
+
+@[nogc]
+def clsid_audio_session_manager() -> Guid
+  abi.make_guid(0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4)
+end
+
+@[nogc]
+def iid_iaudio_session_manager2() -> Guid
+  abi.make_guid(0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F)
+end
+
+@[nogc]
+def iid_isimple_audio_volume() -> Guid
+  abi.make_guid(0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8)
+end
+
+@[nogc]
+def matches_session_iid(id: Ptr[Guid]) -> Bool
+  u = abi.iid_iunknown()
+  m1 = clsid_audio_session_manager()
+  m2 = iid_iaudio_session_manager2()
+  v = iid_isimple_audio_volume()
+  abi.guid_eql(id, &u) or abi.guid_eql(id, &m1) or abi.guid_eql(id, &m2) or abi.guid_eql(id, &v)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_query_interface(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  obj = bitcast[Ptr[SessionObject]](self_p)
+  if matches_session_iid(id)
+    obj.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_add_ref(self_p: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[SessionObject]](self_p)
+  obj.ref_count += 1
+  obj.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_release(self_p: Ptr[Void]) -> U32
+  obj = bitcast[Ptr[SessionObject]](self_p)
+  if obj.ref_count > 1
+    obj.ref_count -= 1
+    return obj.ref_count
+  end
+  obj.ref_count = 0
+  obj.in_use = false
+  addr = bitcast[Usize](obj)
+  base = bitcast[Usize](&g_sessions[0])
+  if addr >= base
+    idx = (addr - base) / sizeof[SessionObject]()
+    if idx < max_sessions and g_session_used[idx]
+      g_session_used[idx] = false
+      if g_active_objects > 0
+        g_active_objects -= 1
+      end
+    end
+  end
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_set_volume(self_p: Ptr[Void], level: F32, _ctx: Ptr[Guid]?) -> I32
+  if level < 0.0 or level > 1.0
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[SessionObject]](self_p).master_volume = level
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_get_volume(self_p: Ptr[Void], out_level: Ptr[F32]?) -> I32
+  if out_level == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[F32]](out_level).* = bitcast[Ptr[SessionObject]](self_p).master_volume
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_set_mute(self_p: Ptr[Void], mute: I32, _ctx: Ptr[Guid]?) -> I32
+  bitcast[Ptr[SessionObject]](self_p).muted = mute
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def session_get_mute(self_p: Ptr[Void], out_mute: Ptr[I32]?) -> I32
+  if out_mute == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[I32]](out_mute).* = bitcast[Ptr[SessionObject]](self_p).muted
+  abi.s_ok
+end
+
+g_session_vtbl: ISimpleAudioVolumeVtbl = ISimpleAudioVolumeVtbl.new(
+  &session_query_interface,
+  &session_add_ref,
+  &session_release,
+  &session_set_volume,
+  &session_get_volume,
+  &session_set_mute,
+  &session_get_mute
+)
+
+@[callconv("winapi")]
+@[nogc]
+def factory_create_instance(_self: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  if not matches_session_iid(bitcast[Ptr[Guid]](riid))
+    return abi.e_nointerface
+  end
+  i: Usize = 0
+  while i < max_sessions
+    if not g_session_used[i]
+      g_session_used[i] = true
+      g_active_objects += 1
+      g_sessions[i] = SessionObject {
+        lp_vtbl: &g_session_vtbl,
+        ref_count: 1,
+        master_volume: 1.0,
+        muted: abi.dll_false,
+        in_use: true
+      }
+      ppv.* = bitcast[Ptr[Void]?](&g_sessions[i])
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def factory_lock_server(_self: Ptr[Void], lock: I32) -> I32
+  if lock != 0
+    g_server_locks += 1
+  elsif g_server_locks > 0
+    g_server_locks -= 1
+  end
+  abi.s_ok
+end
+
+g_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface,
+  &cb.static_add_ref,
+  &cb.static_release,
+  &factory_create_instance,
+  &factory_lock_server
+)
+
+g_factory: ComObject = ComObject.new(bitcast[Ptr[Void]](&g_factory_vtbl))
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DllGetClassObject")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_get_class_object(rclsid: Ptr[Guid]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  srvs: StaticArray[SimpleComServer, 1] = [
+    SimpleComServer.new(clsid_audio_session_manager(), clsid_audio_session_manager(), &g_factory)
+  ]
+  cb.default_get_class_object(&srvs[0], 1, rclsid, riid, ppv)
+end
+
+@[export("DllCanUnloadNow")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_can_unload_now() -> I32
+  if g_active_objects == 0 and g_server_locks == 0
+    return abi.s_ok
+  end
+  abi.s_false
+end
+
+@[export("DllRegisterServer")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_register_server() -> I32
+  fwd.self_register_ok()
+end
+
+@[export("DllUnregisterServer")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_unregister_server() -> I32
+  fwd.self_register_ok()
+end

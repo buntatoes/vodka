@@ -1,0 +1,414 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Cluster Resource Utilities (resutils.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const error_more_data: U32 = 234
+
+const clusprop_syntax_endmark: U32 = 0x00000000
+const clusprop_syntax_name: U32 = 0x00040003
+const clusprop_syntax_list_value_sz: U32 = 0x00010003
+const clusprop_syntax_list_value_dword: U32 = 0x00010004
+
+const clusprop_format_sz: U32 = 3
+const clusprop_format_dword: U32 = 4
+
+@[repr(C)]
+struct ResUtilPropertyItem
+  name: Ptr[U16]?
+  key_name: Ptr[U16]?
+  format: U32
+  default_val: Usize
+  minimum: U32
+  maximum: U32
+  flags: U32
+  offset: U32
+end
+
+const max_kv_entries: Usize = 32
+
+struct KvEntry
+  used: Bool
+  hkey: Usize
+  name: StaticArray[U16, 64]
+  is_sz: Bool
+  dword_val: U32
+  sz_val: StaticArray[U16, 128]
+end
+
+struct SzPoolSlot
+  w: StaticArray[U16, 128]
+end
+
+g_kv_store: StaticArray[KvEntry, 32] = StaticArray[KvEntry, 32].zero()
+g_sz_pool: StaticArray[SzPoolSlot, 8] = StaticArray[SzPoolSlot, 8].zero()
+g_sz_pool_idx: Usize = 0
+
+@[nogc]
+def align4(n: Usize) -> Usize
+  (n + 3.to_usize) & (~3.to_usize)
+end
+
+@[nogc]
+def find_prop_value(
+  prop_list: Ptr[U8],
+  list_size: U32,
+  prop_name: Ptr[U16],
+  wanted_syntax: U32,
+  out_off: Ptr[Usize],
+  out_len: Ptr[Usize],
+) -> Bool
+  if list_size < 4
+    return false
+  end
+  count = fu.read_u32_le(bitcast[Ptr[Void]?](prop_list))
+  target_len = utf16.len_w(bitcast[Ptr[U16]?](prop_name))
+  off: Usize = 4
+  prop_idx: U32 = 0
+
+  while prop_idx < count and off + 8.to_usize <= list_size.to_usize
+    name_syn = fu.read_u32_le(bitcast[Ptr[Void]?](&prop_list[off]))
+    name_bytes = fu.read_u32_le(bitcast[Ptr[Void]?](&prop_list[off + 4.to_usize])).to_usize
+    off += 8.to_usize
+    if name_syn != clusprop_syntax_name or off + name_bytes > list_size.to_usize
+      return false
+    end
+
+    matched = false
+    if name_bytes >= 2 and (name_bytes % 2.to_usize) == 0
+      wcount = name_bytes / 2.to_usize
+      actual_chars = wcount
+      if wcount > 0 and fu.read_u16_le(bitcast[Ptr[Void]?](&prop_list[off + (wcount - 1.to_usize) * 2.to_usize])) == 0
+        actual_chars = wcount - 1.to_usize
+      end
+      if actual_chars == target_len
+        matched = true
+        i: Usize = 0
+        while i < target_len
+          cw = fu.read_u16_le(bitcast[Ptr[Void]?](&prop_list[off + i * 2.to_usize]))
+          if fu.ascii_lower_w(cw) != fu.ascii_lower_w(prop_name[i])
+            matched = false
+            break
+          end
+          i += 1
+        end
+      end
+    end
+    off += align4(name_bytes)
+
+    while off + 4.to_usize <= list_size.to_usize
+      val_syn = fu.read_u32_le(bitcast[Ptr[Void]?](&prop_list[off]))
+      if val_syn == clusprop_syntax_endmark
+        off += 4.to_usize
+        break
+      end
+      if off + 8.to_usize > list_size.to_usize
+        return false
+      end
+      val_bytes = fu.read_u32_le(bitcast[Ptr[Void]?](&prop_list[off + 4.to_usize])).to_usize
+      off += 8.to_usize
+      if off + val_bytes > list_size.to_usize
+        return false
+      end
+      if matched and val_syn == wanted_syntax
+        out_off.* = off
+        out_len.* = val_bytes
+        return true
+      end
+      off += align4(val_bytes)
+    end
+    prop_idx += 1
+  end
+  false
+end
+
+@[nogc]
+def upsert_kv(hkey: Ptr[Void]?, name: Ptr[U16]) -> Ptr[KvEntry]?
+  key_id = bitcast[Usize](hkey)
+  nlen = fu.min_usize(utf16.len_w(bitcast[Ptr[U16]?](name)), 63)
+  free_slot: Ptr[KvEntry]? = nil
+  i: Usize = 0
+  while i < max_kv_entries
+    e = &g_kv_store[i]
+    if e.used and e.hkey == key_id
+      elen = utf16.len_w(bitcast[Ptr[U16]?](&e.name[0]))
+      if fu.eql_w_ignore_case(&e.name[0], elen, name, nlen)
+        return e
+      end
+    end
+    if not e.used and free_slot == nil
+      free_slot = e
+    end
+    i += 1
+  end
+  if free_slot == nil
+    return nil
+  end
+  target = bitcast[Ptr[KvEntry]](free_slot)
+  target.* = KvEntry {
+    used: true,
+    hkey: key_id,
+    name: StaticArray[U16, 64].zero(),
+    is_sz: false,
+    dword_val: 0,
+    sz_val: StaticArray[U16, 128].zero()
+  }
+  fu.copy_u16s(&target.name[0], name, nlen)
+  target.name[nlen] = 0
+  target
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("ResUtilFindDwordProperty")]
+@[callconv("winapi")]
+@[nogc]
+def exp_res_util_find_dword_property(
+  p_property_list: Ptr[U8]?,
+  cb_property_list_size: U32,
+  psz_property_name: Ptr[U16]?,
+  pdw_property_value: Ptr[U32]?,
+) -> U32
+  if p_property_list == nil or psz_property_name == nil
+    return abi.error_invalid_parameter
+  end
+  hit_off: Usize = 0
+  hit_len: Usize = 0
+  list = bitcast[Ptr[U8]](p_property_list)
+  if not find_prop_value(list, cb_property_list_size, bitcast[Ptr[U16]](psz_property_name), clusprop_syntax_list_value_dword, &hit_off, &hit_len)
+    return abi.error_file_not_found
+  end
+  if hit_len < 4
+    return abi.error_invalid_parameter
+  end
+  if pdw_property_value != nil
+    bitcast[Ptr[U32]](pdw_property_value).* = fu.read_u32_le(bitcast[Ptr[Void]?](&list[hit_off]))
+  end
+  abi.error_success
+end
+
+@[export("ResUtilFindSzProperty")]
+@[callconv("winapi")]
+@[nogc]
+def exp_res_util_find_sz_property(
+  p_property_list: Ptr[U8]?,
+  cb_property_list_size: U32,
+  psz_property_name: Ptr[U16]?,
+  ppsz_property_value: Ptr[Ptr[U16]?]?,
+) -> U32
+  if p_property_list == nil or psz_property_name == nil
+    return abi.error_invalid_parameter
+  end
+  hit_off: Usize = 0
+  hit_len: Usize = 0
+  list = bitcast[Ptr[U8]](p_property_list)
+  if not find_prop_value(list, cb_property_list_size, bitcast[Ptr[U16]](psz_property_name), clusprop_syntax_list_value_sz, &hit_off, &hit_len)
+    return abi.error_file_not_found
+  end
+  if ppsz_property_value != nil
+    slot = g_sz_pool_idx % 8.to_usize
+    g_sz_pool_idx = (g_sz_pool_idx + 1.to_usize) % 8.to_usize
+    wcount = fu.min_usize(hit_len / 2.to_usize, 127)
+    i: Usize = 0
+    while i < wcount
+      g_sz_pool[slot].w[i] = fu.read_u16_le(bitcast[Ptr[Void]?](&list[hit_off + i * 2.to_usize]))
+      i += 1
+    end
+    g_sz_pool[slot].w[wcount] = 0
+    bitcast[Ptr[Ptr[U16]?]](ppsz_property_value).* = bitcast[Ptr[U16]?](&g_sz_pool[slot].w[0])
+  end
+  abi.error_success
+end
+
+@[export("ResUtilPropertyListFromParameterBlock")]
+@[callconv("winapi")]
+@[nogc]
+def exp_res_util_property_list_from_parameter_block(
+  p_property_table: Ptr[ResUtilPropertyItem]?,
+  p_out_property_list: Ptr[U8]?,
+  pcb_out_property_list_size: Ptr[U32]?,
+  p_in_params: Ptr[U8]?,
+  pcb_bytes_returned: Ptr[U32]?,
+  pcb_required: Ptr[U32]?,
+) -> U32
+  if p_property_table == nil or p_in_params == nil or pcb_out_property_list_size == nil
+    return abi.error_invalid_parameter
+  end
+  table = bitcast[Ptr[ResUtilPropertyItem]](p_property_table)
+  params_addr = bitcast[Usize](p_in_params)
+  out_size_ptr = bitcast[Ptr[U32]](pcb_out_property_list_size)
+
+  prop_count: Usize = 0
+  required: Usize = 4
+  while table[prop_count].name != nil
+    item = table[prop_count]
+    name_bytes = (utf16.len_w(item.name) + 1.to_usize) * 2.to_usize
+    required += 8.to_usize + align4(name_bytes)
+    if item.format == clusprop_format_dword
+      required += 12
+    elsif item.format == clusprop_format_sz
+      s_opt = bitcast[Ptr[Ptr[U16]?]](params_addr + item.offset.to_usize).*
+      s_bytes: Usize = 2
+      if s_opt != nil
+        s_bytes = (utf16.len_w(s_opt) + 1.to_usize) * 2.to_usize
+      end
+      required += 8.to_usize + align4(s_bytes)
+    end
+    required += 4
+    prop_count += 1
+  end
+
+  if pcb_required != nil
+    bitcast[Ptr[U32]](pcb_required).* = required.to_u32
+  end
+  if p_out_property_list == nil or out_size_ptr.*.to_usize < required
+    if pcb_bytes_returned != nil
+      bitcast[Ptr[U32]](pcb_bytes_returned).* = 0
+    end
+    return error_more_data
+  end
+
+  dst = bitcast[Ptr[U8]](p_out_property_list)
+  fu.write_u32_le(bitcast[Ptr[Void]?](dst), prop_count.to_u32)
+  off: Usize = 4
+  idx: Usize = 0
+  while idx < prop_count
+    item = table[idx]
+    nm = bitcast[Ptr[U16]](item.name)
+    nchars = utf16.len_w(item.name) + 1.to_usize
+    nbytes = nchars * 2.to_usize
+    fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off]), clusprop_syntax_name)
+    fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off + 4.to_usize]), nbytes.to_u32)
+    off += 8.to_usize
+    i: Usize = 0
+    while i < nchars
+      fu.write_u16_le(bitcast[Ptr[Void]?](&dst[off + i * 2.to_usize]), nm[i])
+      i += 1
+    end
+    aligned_n = align4(nbytes)
+    k = nbytes
+    while k < aligned_n
+      dst[off + k] = 0
+      k += 1
+    end
+    off += aligned_n
+
+    if item.format == clusprop_format_dword
+      val = bitcast[Ptr[U32]](params_addr + item.offset.to_usize).*
+      fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off]), clusprop_syntax_list_value_dword)
+      fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off + 4.to_usize]), 4)
+      fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off + 8.to_usize]), val)
+      off += 12.to_usize
+    elsif item.format == clusprop_format_sz
+      s_opt = bitcast[Ptr[Ptr[U16]?]](params_addr + item.offset.to_usize).*
+      s_chars: Usize = 1
+      if s_opt != nil
+        s_chars = utf16.len_w(s_opt) + 1.to_usize
+      end
+      s_bytes = s_chars * 2.to_usize
+      fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off]), clusprop_syntax_list_value_sz)
+      fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off + 4.to_usize]), s_bytes.to_u32)
+      off += 8.to_usize
+      if s_opt != nil
+        sp = bitcast[Ptr[U16]](s_opt)
+        j: Usize = 0
+        while j < s_chars
+          fu.write_u16_le(bitcast[Ptr[Void]?](&dst[off + j * 2.to_usize]), sp[j])
+          j += 1
+        end
+      else
+        fu.write_u16_le(bitcast[Ptr[Void]?](&dst[off]), 0)
+      end
+      aligned_s = align4(s_bytes)
+      k = s_bytes
+      while k < aligned_s
+        dst[off + k] = 0
+        k += 1
+      end
+      off += aligned_s
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](&dst[off]), clusprop_syntax_endmark)
+    off += 4.to_usize
+    idx += 1
+  end
+
+  if pcb_bytes_returned != nil
+    bitcast[Ptr[U32]](pcb_bytes_returned).* = off.to_u32
+  end
+  abi.error_success
+end
+
+@[export("ResUtilSetDwordValue")]
+@[callconv("winapi")]
+@[nogc]
+def exp_res_util_set_dword_value(
+  hkey_cluster_key: Ptr[Void]?,
+  psz_value_name: Ptr[U16]?,
+  dw_new_value: U32,
+  pdw_out_value: Ptr[U32]?,
+) -> U32
+  if psz_value_name == nil
+    return abi.error_invalid_parameter
+  end
+  entry_opt = upsert_kv(hkey_cluster_key, bitcast[Ptr[U16]](psz_value_name))
+  if entry_opt == nil
+    return abi.error_not_enough_memory
+  end
+  entry = bitcast[Ptr[KvEntry]](entry_opt)
+  entry.is_sz = false
+  entry.dword_val = dw_new_value
+  if pdw_out_value != nil
+    bitcast[Ptr[U32]](pdw_out_value).* = dw_new_value
+  end
+  abi.error_success
+end
+
+@[export("ResUtilSetSzValue")]
+@[callconv("winapi")]
+@[nogc]
+def exp_res_util_set_sz_value(
+  hkey_cluster_key: Ptr[Void]?,
+  psz_value_name: Ptr[U16]?,
+  psz_new_value: Ptr[U16]?,
+  ppsz_out_value: Ptr[Ptr[U16]?]?,
+) -> U32
+  if psz_value_name == nil or psz_new_value == nil
+    return abi.error_invalid_parameter
+  end
+  entry_opt = upsert_kv(hkey_cluster_key, bitcast[Ptr[U16]](psz_value_name))
+  if entry_opt == nil
+    return abi.error_not_enough_memory
+  end
+  entry = bitcast[Ptr[KvEntry]](entry_opt)
+  entry.is_sz = true
+  _ = fu.write_wstr_z(bitcast[Ptr[U16]?](&entry.sz_val[0]), 128, psz_new_value)
+  if ppsz_out_value != nil
+    bitcast[Ptr[Ptr[U16]?]](ppsz_out_value).* = bitcast[Ptr[U16]?](&entry.sz_val[0])
+  end
+  abi.error_success
+end
+
+@[export("ResUtilStartResourceService")]
+@[callconv("winapi")]
+@[nogc]
+def exp_res_util_start_resource_service(
+  psz_service_name: Ptr[U16]?,
+  ph_service_handle: Ptr[Ptr[Void]?]?,
+) -> U32
+  if psz_service_name == nil or utf16.len_w(psz_service_name) == 0
+    return abi.error_invalid_parameter
+  end
+  if ph_service_handle != nil
+    bitcast[Ptr[Ptr[Void]?]](ph_service_handle).* = bitcast[Ptr[Void]?](0x5001.to_usize)
+  end
+  abi.error_success
+end

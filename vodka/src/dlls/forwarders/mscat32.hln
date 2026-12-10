@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Catalog Administration & Verification API (mscat32.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_crypto" as sc
+import "forwarders/fwd_util" as fu
+
+@[repr(C)]
+struct CatalogInfo
+  cb_struct: U32
+  wsz_catalog_file: StaticArray[U16, 260]
+end
+
+const max_admins: Usize = 8
+const max_cats: Usize = 16
+const max_cdfs: Usize = 8
+
+const admin_magic: Usize = 0xCA010000
+const cat_magic: Usize = 0xCA020000
+const cdf_magic: Usize = 0xCA030000
+
+struct AdminSlot
+  active: Bool
+  subsystem: Guid
+end
+
+struct CatalogEntry
+  active: Bool
+  admin_idx: Usize
+  path_w: StaticArray[U16, 260]
+  path_len: Usize
+  hash: StaticArray[U8, 20]
+end
+
+struct CdfSlot
+  active: Bool
+  path_w: StaticArray[U16, 260]
+end
+
+g_admins: StaticArray[AdminSlot, 8] = StaticArray[AdminSlot, 8].zero()
+g_cats: StaticArray[CatalogEntry, 16] = StaticArray[CatalogEntry, 16].zero()
+g_cdfs: StaticArray[CdfSlot, 8] = StaticArray[CdfSlot, 8].zero()
+
+@[nogc]
+def invalid_handle_val() -> Usize
+  bitcast[Usize]((-1).to_isize)
+end
+
+@[nogc]
+def compute_path_hash(path_w: Ptr[U16], path_len: Usize, out20: Ptr[U8]) -> Void
+  ctx = sc.AShaCtx.zero()
+  sc.sha_init(&ctx)
+  pair: StaticArray[U8, 2] = [0, 0]
+  i: Usize = 0
+  while i < path_len
+    w = path_w[i]
+    pair[0] = (w & 0xFF.to_u16).to_u8
+    pair[1] = ((w >> 8.to_u16) & 0xFF.to_u16).to_u8
+    sc.sha_update(&ctx, &pair[0], 2)
+    i += 1
+  end
+  sc.sha_final(&ctx, out20)
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("CryptCATOpen")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_open(
+  pwsz_file_name: Ptr[U16]?,
+  _open_flags: U32,
+  _prov: Usize,
+  _ver: U32,
+  _enc: U32,
+) -> Usize
+  if pwsz_file_name == nil
+    return invalid_handle_val()
+  end
+  flen = utf16.len_w(pwsz_file_name)
+  if flen == 0
+    return invalid_handle_val()
+  end
+  i: Usize = 0
+  while i < max_cats
+    if not g_cats[i].active
+      n = fu.min_usize(flen, 259)
+      g_cats[i] = CatalogEntry {
+        active: true,
+        admin_idx: 0,
+        path_w: StaticArray[U16, 260].zero(),
+        path_len: n,
+        hash: StaticArray[U8, 20].zero()
+      }
+      fu.copy_u16s(&g_cats[i].path_w[0], bitcast[Ptr[U16]](pwsz_file_name), n)
+      g_cats[i].path_w[n] = 0
+      compute_path_hash(&g_cats[i].path_w[0], n, &g_cats[i].hash[0])
+      return cat_magic | i
+    end
+    i += 1
+  end
+  invalid_handle_val()
+end
+
+@[export("CryptCATClose")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_close(h_catalog: Usize) -> I32
+  if (h_catalog & 0xFFFF0000.to_usize) != cat_magic
+    return abi.dll_false
+  end
+  idx = h_catalog & 0xFFFF.to_usize
+  if idx >= max_cats or not g_cats[idx].active
+    return abi.dll_false
+  end
+  g_cats[idx].active = false
+  abi.dll_true
+end
+
+@[export("CryptCATAdminAcquireContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_admin_acquire_context(
+  ph_cat_admin: Ptr[Usize]?,
+  pg_subsystem: Ptr[Guid]?,
+  _flags: U32,
+) -> I32
+  if ph_cat_admin == nil
+    return abi.dll_false
+  end
+  sub = abi.make_guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  if pg_subsystem != nil
+    sub = bitcast[Ptr[Guid]](pg_subsystem).*
+  end
+  i: Usize = 0
+  while i < max_admins
+    if not g_admins[i].active
+      g_admins[i] = AdminSlot { active: true, subsystem: sub }
+      bitcast[Ptr[Usize]](ph_cat_admin).* = admin_magic | i
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("CryptCATAdminReleaseContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_admin_release_context(h_cat_admin: Usize, _flags: U32) -> I32
+  if (h_cat_admin & 0xFFFF0000.to_usize) != admin_magic
+    return abi.dll_false
+  end
+  idx = h_cat_admin & 0xFFFF.to_usize
+  if idx >= max_admins or not g_admins[idx].active
+    return abi.dll_false
+  end
+  g_admins[idx].active = false
+  abi.dll_true
+end
+
+@[export("CryptCATAdminCalcHashFromFileHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_admin_calc_hash_from_file_handle(
+  h_file: Usize,
+  pcb_hash: Ptr[U32]?,
+  pb_hash: Ptr[U8]?,
+  _flags: U32,
+) -> I32
+  if pcb_hash == nil or h_file == 0 or h_file == invalid_handle_val()
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](pcb_hash)
+  if pb_hash == nil or sz.* < 20
+    sz.* = 20
+    return abi.dll_false
+  end
+  ctx = sc.AShaCtx.zero()
+  sc.sha_init(&ctx)
+  sc.sha_update(&ctx, "VODKA-CAT-HASH:".cstr, 15)
+  hbytes: StaticArray[U8, 8] = StaticArray[U8, 8].zero()
+  fu.write_u64_le(bitcast[Ptr[Void]?](&hbytes[0]), h_file.to_u64)
+  sc.sha_update(&ctx, &hbytes[0], 8)
+  sc.sha_final(&ctx, pb_hash)
+  sz.* = 20
+  abi.dll_true
+end
+
+@[export("CryptCATAdminAddCatalog")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_admin_add_catalog(
+  h_cat_admin: Usize,
+  pwsz_catalog_file: Ptr[U16]?,
+  _base_name: Ptr[U16]?,
+  _flags: U32,
+) -> Usize
+  if (h_cat_admin & 0xFFFF0000.to_usize) != admin_magic
+    return 0
+  end
+  aidx = h_cat_admin & 0xFFFF.to_usize
+  if aidx >= max_admins or not g_admins[aidx].active or pwsz_catalog_file == nil
+    return 0
+  end
+  flen = utf16.len_w(pwsz_catalog_file)
+  if flen == 0
+    return 0
+  end
+  i: Usize = 0
+  while i < max_cats
+    if not g_cats[i].active
+      n = fu.min_usize(flen, 259)
+      g_cats[i] = CatalogEntry {
+        active: true,
+        admin_idx: aidx,
+        path_w: StaticArray[U16, 260].zero(),
+        path_len: n,
+        hash: StaticArray[U8, 20].zero()
+      }
+      fu.copy_u16s(&g_cats[i].path_w[0], bitcast[Ptr[U16]](pwsz_catalog_file), n)
+      g_cats[i].path_w[n] = 0
+      compute_path_hash(&g_cats[i].path_w[0], n, &g_cats[i].hash[0])
+      return cat_magic | i
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("CryptCATAdminEnumCatalogFromHash")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_admin_enum_catalog_from_hash(
+  h_cat_admin: Usize,
+  pb_hash: Ptr[U8]?,
+  cb_hash: U32,
+  _flags: U32,
+  ph_prev_cat_info: Ptr[Usize]?,
+) -> Usize
+  if (h_cat_admin & 0xFFFF0000.to_usize) != admin_magic
+    return 0
+  end
+  aidx = h_cat_admin & 0xFFFF.to_usize
+  if aidx >= max_admins or not g_admins[aidx].active or pb_hash == nil or cb_hash != 20
+    return 0
+  end
+  start_idx: Usize = 0
+  if ph_prev_cat_info != nil
+    prev_val = bitcast[Ptr[Usize]](ph_prev_cat_info).*
+    if (prev_val & 0xFFFF0000.to_usize) == cat_magic
+      start_idx = (prev_val & 0xFFFF.to_usize) + 1
+    end
+  end
+  hbuf = bitcast[Ptr[U8]](pb_hash)
+  i = start_idx
+  while i < max_cats
+    if g_cats[i].active and g_cats[i].admin_idx == aidx
+      same = true
+      k: Usize = 0
+      while k < 20
+        if g_cats[i].hash[k] != hbuf[k]
+          same = false
+          break
+        end
+        k += 1
+      end
+      if same
+        handle = cat_magic | i
+        if ph_prev_cat_info != nil
+          bitcast[Ptr[Usize]](ph_prev_cat_info).* = handle
+        end
+        return handle
+      end
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("CryptCATCatalogInfoFromContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_catalog_info_from_context(
+  h_cat_info: Usize,
+  ps_cat_info: Ptr[CatalogInfo]?,
+  _flags: U32,
+) -> I32
+  if (h_cat_info & 0xFFFF0000.to_usize) != cat_magic
+    return abi.dll_false
+  end
+  idx = h_cat_info & 0xFFFF.to_usize
+  if idx >= max_cats or not g_cats[idx].active or ps_cat_info == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[CatalogInfo]](ps_cat_info)
+  if out.cb_struct < sizeof[CatalogInfo]().to_u32
+    return abi.dll_false
+  end
+  out.wsz_catalog_file = g_cats[idx].path_w
+  abi.dll_true
+end
+
+@[export("CryptCATCDFOpen")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_cdf_open(pwsz_file_path: Ptr[U16]?, _cb: Ptr[Void]?) -> Usize
+  if pwsz_file_path == nil
+    return 0
+  end
+  flen = utf16.len_w(pwsz_file_path)
+  if flen == 0
+    return 0
+  end
+  i: Usize = 0
+  while i < max_cdfs
+    if not g_cdfs[i].active
+      n = fu.min_usize(flen, 259)
+      g_cdfs[i] = CdfSlot { active: true, path_w: StaticArray[U16, 260].zero() }
+      fu.copy_u16s(&g_cdfs[i].path_w[0], bitcast[Ptr[U16]](pwsz_file_path), n)
+      g_cdfs[i].path_w[n] = 0
+      return cdf_magic | i
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("CryptCATCDFClose")]
+@[callconv("winapi")]
+@[nogc]
+def exp_crypt_cat_cdf_close(p_cdf: Usize) -> I32
+  if (p_cdf & 0xFFFF0000.to_usize) != cdf_magic
+    return abi.dll_false
+  end
+  idx = p_cdf & 0xFFFF.to_usize
+  if idx >= max_cdfs or not g_cdfs[idx].active
+    return abi.dll_false
+  end
+  g_cdfs[idx].active = false
+  abi.dll_true
+end

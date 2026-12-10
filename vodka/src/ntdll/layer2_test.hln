@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka NTDLL Layer 2 modules (SEH, OS thunks, RPC, proc, reg, steam, net).
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/seh" as seh
+import "ntdll/virtual" as virtual
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/dll_domain" as dll_domain
+
+g_test_veh_caught_code: U32 = 0
+g_test_veh_fault_addr: Usize = 0
+g_test_recovery_addr: U64 = 0
+
+@[callconv("win64")]
+@[nogc]
+def test_veh_handler(ep: Ptr[seh.ExceptionPointers]) -> I32
+  g_test_veh_caught_code = ep.exception_record.exception_code
+  if ep.exception_record.exception_code == seh.exception_access_violation
+    g_test_veh_fault_addr = ep.exception_record.exception_information[1]
+    ep.context_record.rip = g_test_recovery_addr
+    ep.context_record.rax = 0x564F444B
+    return seh.exception_continue_execution
+  end
+  seh.exception_continue_search
+end
+
+g_test_consolidate_called: U32 = 0
+g_test_consolidate_target_rip: U64 = 0
+
+@[callconv("win64")]
+@[nogc]
+def test_consolidate_callback(er: Ptr[seh.ExceptionRecord]) -> U64
+  if er.exception_code == seh.status_unwind_consolidate
+    (&g_test_consolidate_called).atomic_store(1.to_u32, u.ord_release)
+  end
+  g_test_consolidate_target_rip
+end
+
+def test_seh_pdata_raise_and_live_sigsegv_recovery() -> Void
+  base: Usize = 0x140000000
+  funcs = StaticArray[seh.RuntimeFunction, 2].zero()
+  funcs[0] = seh.RuntimeFunction { begin_address: 0x1000, end_address: 0x1080, unwind_data: 0x2000 }
+  funcs[1] = seh.RuntimeFunction { begin_address: 0x1100, end_address: 0x1200, unwind_data: 0x2020 }
+
+  test.assert_eq_u64(seh.thunk_rtl_add_function_table(&funcs[0], 2, base).to_u64, 1, "RtlAddFunctionTable ok")
+  out_base: Usize = 0
+  found = seh.thunk_rtl_lookup_function_entry(base + 0x1140, &out_base, nil)
+  test.assert(found != nil, "RtlLookupFunctionEntry found")
+  test.assert_eq_u64(out_base.to_u64, base.to_u64, "out_base matches")
+  if found != nil
+    f = bitcast[Ptr[seh.RuntimeFunction]](found)
+    test.assert_eq_u64(f.begin_address.to_u64, 0x1100, "begin_address matches")
+  end
+  test.assert_eq_u64(seh.thunk_rtl_delete_function_table(&funcs[0]).to_u64, 1, "RtlDeleteFunctionTable ok")
+
+  test.assert(seh.resolve_for_domain(dll_domain.DllDomain.ntdll, u.span_str("RtlLookupFunctionEntry")) != nil, "ntdll resolves RtlLookupFunctionEntry")
+  test.assert(seh.resolve_for_domain(dll_domain.DllDomain.ntdll, u.span_str("RaiseException")) == nil, "ntdll skips non-Rtl RaiseException")
+  test.assert(seh.resolve_for_domain(dll_domain.DllDomain.kernel_advapi_sys, u.span_str("RaiseException")) != nil, "kernelbase resolves RaiseException")
+
+  g_test_veh_caught_code = 0
+  cookie = seh.thunk_add_vectored_exception_handler(1, bitcast[Ptr[Void]?](&test_veh_handler))
+  test.assert(cookie != 0, "AddVectoredExceptionHandler cookie non-zero")
+
+  seh.thunk_raise_exception(0xE06D7363, 0, 0, nil)
+  test.assert_eq_u64(g_test_veh_caught_code.to_u64, 0xE06D7363, "VEH caught MSVC C++ exception")
+
+  if Target.os == "linux" and Target.arch == "x86_64"
+    seh.install_signal_handlers()
+    g_test_veh_caught_code = 0
+    g_test_veh_fault_addr = 0
+    recovered = asm[U64](
+      "leaq 1f(%rip), %rdx\nmovq %rdx, (%r8)\nxorq %rax, %rax\nmovq 0x42(%rax), %rcx\n1:",
+      "={rax},{r8},~{rcx},~{rdx},~{memory}",
+      bitcast[Usize](&g_test_recovery_addr)
+    )
+    test.assert_eq_u64(g_test_veh_caught_code.to_u64, seh.exception_access_violation.to_u64, "SIGSEGV mapped to ACCESS_VIOLATION")
+    test.assert_eq_u64(g_test_veh_fault_addr.to_u64, 0x42, "fault address 0x42 captured")
+    test.assert_eq_u64(recovered, 0x564F444B, "live SIGSEGV RIP recovery returned magic rax")
+  end
+
+  _ = seh.thunk_remove_vectored_exception_handler(cookie)
+end
+
+def test_seh_unwind_consolidate_and_longjump() -> Void
+  test.assert_eq_u64(seh.status_longjump.to_u64, 0x80000026, "STATUS_LONGJUMP constant")
+  test.assert_eq_u64(seh.status_unwind_consolidate.to_u64, 0x80000029, "STATUS_UNWIND_CONSOLIDATE constant")
+
+  if Target.os == "linux" and Target.arch == "x86_64"
+    cap_addr = bitcast[Usize](&seh.thunk_rtl_capture_context_entry)
+    capture = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[seh.Context64]) -> Void]((&cap_addr).volatile_load())
+    ctx = seh.context64_default()
+    (&g_test_consolidate_called).atomic_store(0.to_u32, u.ord_release)
+    g_test_consolidate_target_rip = 0
+    capture(&ctx)
+    if (&g_test_consolidate_called).atomic_load(u.ord_acquire) == 0
+      g_test_consolidate_target_rip = ctx.rip
+      ctx.rip = 0
+      rec = seh.ExceptionRecord {}
+      rec.exception_code = seh.status_unwind_consolidate
+      rec.number_parameters = 1
+      rec.exception_information[0] = bitcast[Usize](&test_consolidate_callback)
+      seh.thunk_rtl_restore_context(&ctx, &rec)
+      test.assert(false, "unreachable after RtlRestoreContext")
+    end
+    test.assert_eq_u64((&g_test_consolidate_called).atomic_load(u.ord_acquire).to_u64, 1, "consolidate callback invoked")
+
+    unw_addr = bitcast[Usize](&seh.thunk_rtl_unwind_entry)
+    rtl_unwind = bitcast[@[nogc] @[callconv("win64")] Fn(Usize, Usize, Ptr[seh.ExceptionRecord]?, Usize) -> Void]((&unw_addr).volatile_load())
+    ctx2 = seh.context64_default()
+    jumped: U32 = 0
+    capture(&ctx2)
+    if (&jumped).atomic_cas(0.to_u32, 1.to_u32, u.ord_acq_rel, u.ord_acquire)
+      jb = seh.jump_buffer64_default()
+      jb.frame = ctx2.rsp
+      jb.rbx = ctx2.rbx
+      jb.rsp = ctx2.rsp
+      jb.rbp = ctx2.rbp
+      jb.rsi = ctx2.rsi
+      jb.rdi = ctx2.rdi
+      jb.r12 = ctx2.r12
+      jb.r13 = ctx2.r13
+      jb.r14 = ctx2.r14
+      jb.r15 = ctx2.r15
+      jb.rip = ctx2.rip
+      jb.mx_csr = ctx2.mx_csr
+      u.copy_bytes(&jb.xmm6_15[0], &ctx2.flt_save[0x100], 160)
+      rec2 = seh.ExceptionRecord {}
+      rec2.exception_code = seh.status_longjump
+      rec2.number_parameters = 1
+      rec2.exception_information[0] = bitcast[Usize](&jb)
+      rtl_unwind(jb.frame.to_usize, jb.rip.to_usize, &rec2, 42)
+      test.assert(false, "unreachable after RtlUnwind LONGJUMP")
+    end
+    test.assert_eq_u64((&jumped).atomic_load(u.ord_acquire).to_u64, 1, "RtlUnwind LONGJUMP resumed")
+  end
+end
+
+@[callconv("win64")]
+@[nogc]
+def test_exit_thread_entry(_param: U64) -> Usize
+  os_thunks.exit_current_thread(42)
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def test_event_ping_pong_worker(param: U64) -> Usize
+  pair = bitcast[Ptr[Usize]](param.to_usize)
+  i: Usize = 0
+  while i < 100
+    if os_thunks.thunk_wait_for_single_object(pair[0], 5000) != os_thunks.wait_object_0
+      os_thunks.exit_current_thread(1)
+    end
+    _ = os_thunks.thunk_set_event(pair[1])
+    i += 1
+  end
+  os_thunks.exit_current_thread(0)
+  0
+end
+
+struct SuspendTestCtx
+  ready: U32
+  stop: U32
+  sentinel_addr: Usize
+end
+
+@[nogc]
+def test_suspend_worker_deep(st: Ptr[SuspendTestCtx]) -> Void
+  pad = StaticArray[U8, 12288].zero()
+  pad[0] = 0x5A
+  pad[12287] = 0x5A
+  _ = (&pad[0]).volatile_load()
+  sentinel: U64 = 0x1337CAFEBABEF00D
+  (&sentinel).volatile_store(0x1337CAFEBABEF00D)
+  (&st.sentinel_addr).atomic_store(bitcast[Usize](&sentinel), u.ord_release)
+  (&st.ready).atomic_store(1.to_u32, u.ord_release)
+  while (&st.stop).atomic_load(u.ord_acquire) == 0
+    os_thunks.thunk_sleep(1)
+  end
+  _ = (&sentinel).volatile_load()
+end
+
+@[callconv("win64")]
+@[nogc]
+def test_suspend_worker_entry(param: U64) -> Usize
+  st = bitcast[Ptr[SuspendTestCtx]](param.to_usize)
+  test_suspend_worker_deep(st)
+  os_thunks.exit_current_thread(0)
+  0
+end
+
+def test_os_thread_event_wait_and_suspend_context() -> Void
+  test.assert(os_thunks.resolve_os_thunk(u.span_str("CreateFileW")) != nil, "resolve CreateFileW")
+  test.assert(os_thunks.resolve_os_thunk(u.span_str("CreateThread")) != nil, "resolve CreateThread")
+  test.assert(os_thunks.resolve_os_thunk(u.span_str("WaitForSingleObject")) != nil, "resolve WaitForSingleObject")
+  test.assert(os_thunks.resolve_os_thunk(u.span_str("HeapAlloc")) != nil, "resolve HeapAlloc")
+  test.assert(os_thunks.resolve_os_thunk(u.span_str("VirtualAlloc")) != nil, "resolve VirtualAlloc")
+
+  os_thunks.init_os_hooks()
+
+  tid: U32 = 0
+  th = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&test_exit_thread_entry), 0, 0, &tid)
+  test.assert(th != 0, "CreateThread non-zero")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(th, 2000).to_u64, os_thunks.wait_object_0.to_u64, "thread exited")
+  ec = os_thunks.get_thread_exit_code(th)
+  test.assert(ec != nil, "exit code present")
+  if ec != nil
+    test.assert_eq_u64(ec.to_u64, 42, "thread exit code 42")
+  end
+  test.assert_eq_i64(os_thunks.thunk_close_handle(th).to_i64, 1, "CloseHandle thread")
+
+  os_thunks.thunk_sleep(0)
+  ev_ping = os_thunks.thunk_create_event_a(nil, 0, 0, nil)
+  ev_pong = os_thunks.thunk_create_event_a(nil, 0, 0, nil)
+  test.assert(ev_ping != 0 and ev_pong != 0, "events created")
+  test.assert_eq_i64(os_thunks.thunk_set_event(ev_ping).to_i64, 1, "uncontended SetEvent")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(ev_ping, 0).to_u64, os_thunks.wait_object_0.to_u64, "uncontended wait")
+
+  pair = StaticArray[Usize, 2].zero()
+  pair[0] = ev_ping
+  pair[1] = ev_pong
+  th_pp = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&test_event_ping_pong_worker), bitcast[U64](&pair[0]), 0, nil)
+  test.assert(th_pp != 0, "ping-pong worker thread created")
+  round: Usize = 0
+  while round < 100
+    test.assert_eq_i64(os_thunks.thunk_set_event(ev_ping).to_i64, 1, "ping SetEvent")
+    test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(ev_pong, 5000).to_u64, os_thunks.wait_object_0.to_u64, "pong wait")
+    round += 1
+  end
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(th_pp, 5000).to_u64, os_thunks.wait_object_0.to_u64, "ping-pong join")
+  _ = os_thunks.thunk_close_handle(th_pp)
+  _ = os_thunks.thunk_close_handle(ev_ping)
+  _ = os_thunks.thunk_close_handle(ev_pong)
+
+  if (Target.os == "linux" or Target.os == "freebsd") and Target.arch == "x86_64"
+    st = SuspendTestCtx {}
+    th_s = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&test_suspend_worker_entry), bitcast[U64](&st), 0, nil)
+    test.assert(th_s != 0, "suspend worker created")
+    while (&st.ready).atomic_load(u.ord_acquire) == 0
+      os_thunks.thunk_sleep(1)
+    end
+    test.assert_eq_u64(os_thunks.suspend_thread(th_s).to_u64, 0, "SuspendThread prev=0")
+    ctx = seh.context64_default()
+    test.assert(os_thunks.get_thread_context(th_s, &ctx), "GetThreadContext ok")
+    top_opt = os_thunks.get_thread_stack_top(th_s)
+    test.assert(top_opt != nil, "stack top recorded")
+    s_addr = (&st.sentinel_addr).atomic_load(u.ord_acquire)
+    test.assert(ctx.rsp != 0, "captured rsp non-zero")
+    test.assert(ctx.rsp <= s_addr.to_u64, "captured rsp covers deep frame")
+    if top_opt != nil
+      test.assert(s_addr < top_opt, "sentinel below stack top")
+    end
+    test.assert_eq_u64(bitcast[Ptr[U64]](s_addr).*, 0x1337CAFEBABEF00D, "sentinel stack word intact")
+    test.assert_eq_u64(os_thunks.resume_thread(th_s).to_u64, 1, "ResumeThread prev=1")
+    (&st.stop).atomic_store(1.to_u32, u.ord_release)
+    test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(th_s, 5000).to_u64, os_thunks.wait_object_0.to_u64, "suspend worker joined")
+    _ = os_thunks.thunk_close_handle(th_s)
+  end
+
+  m1 = os_thunks.thunk_create_mutex_a(nil, 1, "VodkaTestMutex".cstr)
+  test.assert(m1 != 0, "named mutex created")
+  m2 = os_thunks.thunk_create_mutex_a(nil, 0, "VodkaTestMutex".cstr)
+  test.assert(m2 != 0, "named mutex reopened")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 183, "ERROR_ALREADY_EXISTS set")
+  test.assert_eq_i64(os_thunks.thunk_release_mutex(m1).to_i64, 1, "ReleaseMutex ok")
+  _ = os_thunks.thunk_close_handle(m2)
+  _ = os_thunks.thunk_close_handle(m1)
+
+  va = os_thunks.thunk_virtual_alloc(nil, 4096, virtual.mem_commit | virtual.mem_reserve, virtual.page_readwrite)
+  test.assert(va != nil, "VirtualAlloc ok")
+  if va != nil
+    old_p: U32 = 0
+    test.assert_eq_i64(os_thunks.thunk_virtual_protect(va, 4096, virtual.page_readonly, &old_p).to_i64, 1, "VirtualProtect ok")
+    test.assert_eq_u64(old_p.to_u64, virtual.page_readwrite.to_u64, "old_protect matches")
+    test.assert_eq_i64(os_thunks.thunk_virtual_free(va, 0, virtual.mem_release).to_i64, 1, "VirtualFree ok")
+  end
+end

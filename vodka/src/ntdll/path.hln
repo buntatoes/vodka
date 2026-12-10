@@ -1,0 +1,538 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka Win32 <-> POSIX drive and path translator.
+# Maps C:\ -> <prefix>/drive_c/ (resolving VODKAPREFIX -> $STEAM_COMPAT_DATA_PATH/pfx)
+# and Z:\ -> /, strips \\?\ and \??\ prefixes, normalizes slashes, resolves existing prefix path
+# components case-insensitively on Linux filesystems, and decodes UTF-16LE Win32 paths.
+
+import "ntdll/nt_util" as u
+import "ntdll/path_core" as path_core
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct Dirent
+  d_fileno: U64
+  d_off: I64
+  d_reclen: U16
+  d_type: U8
+  d_pad0: U8
+  d_namlen: U16
+  d_pad1: U16
+  d_name: StaticArray[U8, 256]
+end
+
+@[cfg(not(os = "freebsd"))]
+@[repr(C)]
+struct Dirent
+  d_ino: U64
+  d_off: I64
+  d_reclen: U16
+  d_type: U8
+  d_name: StaticArray[U8, 256]
+end
+
+@[cfg(not(os = "freebsd"))]
+static_assert(offsetof[Dirent, d_name]() == 19, "Linux dirent.d_name must start at byte 19")
+
+g_compat_pfx_buf: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+
+struct DynBuf
+  ptr: Ptr[U8]?
+  len: Usize
+  cap: Usize
+
+  @[nogc]
+  mut def reserve(need: Usize) -> Bool
+    if need <= @cap and @ptr != nil
+      return true
+    end
+    new_cap: Usize = 64
+    if @cap > 0
+      new_cap = @cap * 2
+    end
+    while new_cap < need
+      new_cap *= 2
+    end
+    raw = u.realloc(bitcast[Ptr[Void]?](@ptr), new_cap)
+    if raw == nil
+      return false
+    end
+    @ptr = bitcast[Ptr[U8]?](raw)
+    @cap = new_cap
+    true
+  end
+
+  @[nogc]
+  mut def push_byte(b: U8) -> Bool
+    if !self.reserve(@len + 2)
+      return false
+    end
+    p = bitcast[Ptr[U8]](@ptr)
+    p[@len] = b
+    @len += 1
+    true
+  end
+
+  @[nogc]
+  mut def push_bytes(src: Ptr[U8]?, n: Usize) -> Bool
+    if n == 0 or src == nil
+      return true
+    end
+    if !self.reserve(@len + n + 1)
+      return false
+    end
+    p = bitcast[Ptr[U8]](@ptr)
+    u.copy_bytes(u.ptr_add_u8(p, @len), bitcast[Ptr[U8]](src), n)
+    @len += n
+    true
+  end
+
+  @[nogc]
+  mut def push_str(s: String) -> Bool
+    if s.len == 0
+      return true
+    end
+    self.push_bytes(bitcast[Ptr[U8]?](s.cstr), s.len)
+  end
+
+  @[nogc]
+  mut def to_owned_cstr(out_len: Ptr[Usize]?) -> Ptr[U8]?
+    if !self.reserve(@len + 1)
+      self.free_buf()
+      return nil
+    end
+    p = bitcast[Ptr[U8]](@ptr)
+    p[@len] = 0
+    if out_len != nil
+      out_len.* = @len
+    end
+    @ptr = nil
+    @cap = 0
+    bitcast[Ptr[U8]?](p)
+  end
+
+  @[nogc]
+  mut def free_buf() -> Void
+    if @ptr != nil
+      u.free(bitcast[Ptr[Void]?](@ptr))
+      @ptr = nil
+    end
+    @len = 0
+    @cap = 0
+  end
+end
+
+@[nogc]
+def utf16z_to_utf8_alloc(wstr: Ptr[U16], out_len: Ptr[Usize]?) -> Ptr[U8]?
+  buf = DynBuf {}
+  i: Usize = 0
+  while wstr[i] != 0
+    step = path_core.path_decode_utf16_step(wstr, i)
+    i += step.units_consumed
+    mut_cp = step.codepoint
+    if mut_cp > 0x10FFFF
+      mut_cp = 0x10FFFF
+    end
+    ok = true
+    if mut_cp < 0x80
+      ok = buf.push_byte(mut_cp.to_u8)
+    elsif mut_cp < 0x800
+      b0 = (0xC0 | ((mut_cp >> 6) & 0x1F)).to_u8
+      b1 = (0x80 | (mut_cp & 0x3F)).to_u8
+      ok = buf.push_byte(b0) and buf.push_byte(b1)
+    elsif mut_cp < 0x10000
+      b0 = (0xE0 | ((mut_cp >> 12) & 0x0F)).to_u8
+      b1 = (0x80 | ((mut_cp >> 6) & 0x3F)).to_u8
+      b2 = (0x80 | (mut_cp & 0x3F)).to_u8
+      ok = buf.push_byte(b0) and buf.push_byte(b1) and buf.push_byte(b2)
+    else
+      b0 = (0xF0 | ((mut_cp >> 18) & 0x07)).to_u8
+      b1 = (0x80 | ((mut_cp >> 12) & 0x3F)).to_u8
+      b2 = (0x80 | ((mut_cp >> 6) & 0x3F)).to_u8
+      b3 = (0x80 | (mut_cp & 0x3F)).to_u8
+      ok = buf.push_byte(b0) and buf.push_byte(b1) and buf.push_byte(b2) and buf.push_byte(b3)
+    end
+    if !ok
+      buf.free_buf()
+      return nil
+    end
+  end
+  buf.to_owned_cstr(out_len)
+end
+
+@[nogc]
+def get_prefix_dir() -> u.ByteSpan
+  vp = u.getenv("VODKAPREFIX")
+  if vp != nil
+    s = u.trim_trailing_slash(u.span_cstr(vp))
+    if s.len > 0
+      return s
+    end
+  end
+  cp = u.getenv("STEAM_COMPAT_DATA_PATH")
+  if cp != nil
+    s = u.trim_trailing_slash(u.span_cstr(cp))
+    if s.len > 0 and s.len + 5 < 2048 and s.ptr != nil
+      u.copy_bytes(&g_compat_pfx_buf[0], bitcast[Ptr[U8]](s.ptr), s.len)
+      g_compat_pfx_buf[s.len] = 47 # '/'
+      g_compat_pfx_buf[s.len + 1] = 112 # 'p'
+      g_compat_pfx_buf[s.len + 2] = 102 # 'f'
+      g_compat_pfx_buf[s.len + 3] = 120 # 'x'
+      g_compat_pfx_buf[s.len + 4] = 0
+      return u.ByteSpan { ptr: bitcast[Ptr[U8]?](&g_compat_pfx_buf[0]), len: s.len + 4 }
+    end
+  end
+  u.span_str("/tmp/vodka-prefix")
+end
+
+@[nogc]
+def ensure_posix_dir_tree(posix_dir: u.ByteSpan) -> Void
+  if posix_dir.ptr == nil or posix_dir.len == 0 or posix_dir.len >= 2047
+    return
+  end
+  buf = StaticArray[U8, 2048].zero()
+  u.copy_bytes(&buf[0], bitcast[Ptr[U8]](posix_dir.ptr), posix_dir.len)
+  buf[posix_dir.len] = 0
+  i: Usize = 1
+  while i < posix_dir.len
+    if buf[i] == 47
+      buf[i] = 0
+      _ = u.mkdir(&buf[0], 0x1ED) # 0755
+      buf[i] = 47
+    end
+    i += 1
+  end
+  _ = u.mkdir(&buf[0], 0x1ED)
+end
+
+@[nogc]
+def join_two_cstr(a: Ptr[U8]?, a_len: Usize, b: Ptr[U8]?, b_len: Usize, suffix_slash: Bool, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  buf = DynBuf {}
+  if !buf.push_bytes(a, a_len) or !buf.push_byte(47) or !buf.push_bytes(b, b_len)
+    buf.free_buf()
+    return nil
+  end
+  if suffix_slash and !buf.push_byte(47)
+    buf.free_buf()
+    return nil
+  end
+  buf.to_owned_cstr(out_len)
+end
+
+@[nogc]
+def resolve_case_insensitive_under_root_alloc(root_dir: u.ByteSpan, rel_path: u.ByteSpan, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  if rel_path.len == 0 or rel_path.ptr == nil
+    buf = DynBuf {}
+    if !buf.push_bytes(root_dir.ptr, root_dir.len) or !buf.push_byte(47)
+      buf.free_buf()
+      return nil
+    end
+    return buf.to_owned_cstr(out_len)
+  end
+
+  exact_len: Usize = 0
+  exact_opt = join_two_cstr(root_dir.ptr, root_dir.len, rel_path.ptr, rel_path.len, false, &exact_len)
+  if exact_opt == nil
+    return nil
+  end
+  exact = bitcast[Ptr[U8]](exact_opt)
+  if u.access(exact, 0) == 0
+    if out_len != nil
+      out_len.* = exact_len
+    end
+    return exact_opt
+  end
+
+  rel_ptr = bitcast[Ptr[U8]](rel_path.ptr)
+  trimmed_rel = u.trim_trailing_slash(rel_path)
+  if trimmed_rel.len > 0 and trimmed_rel.ptr != nil
+    slash: Usize = trimmed_rel.len
+    found_slash = false
+    tp = bitcast[Ptr[U8]](trimmed_rel.ptr)
+    while slash > 0
+      slash -= 1
+      if tp[slash] == 47
+        found_slash = true
+        break
+      end
+    end
+    if found_slash
+      leaf_len = trimmed_rel.len - (slash + 1)
+      leaf_ptr = u.ptr_add_u8(tp, slash + 1)
+      pf_len: Usize = 0
+      pf_opt = join_two_cstr(root_dir.ptr, root_dir.len, trimmed_rel.ptr, slash, false, &pf_len)
+      if pf_opt != nil
+        pf = bitcast[Ptr[U8]](pf_opt)
+        if u.access(pf, 0) == 0
+          dp = u.opendir(pf)
+          if dp != nil
+            while true
+              ent_raw = u.readdir(dp)
+              if ent_raw == nil
+                break
+              end
+              ent = bitcast[Ptr[Dirent]](ent_raw)
+              elen = u.cstr_len(bitcast[Ptr[U8]?](&ent.d_name[0]))
+              if u.eql_icase(bitcast[Ptr[U8]?](&ent.d_name[0]), elen, bitcast[Ptr[U8]?](leaf_ptr), leaf_len)
+                has_trail = rel_ptr[rel_path.len - 1] == 47
+                matched = join_two_cstr(pf_opt, pf_len, bitcast[Ptr[U8]?](&ent.d_name[0]), elen, has_trail, out_len)
+                _ = u.closedir(dp)
+                u.free(bitcast[Ptr[Void]?](pf_opt))
+                u.free(bitcast[Ptr[Void]?](exact_opt))
+                return matched
+              end
+            end
+            _ = u.closedir(dp)
+          end
+          u.free(bitcast[Ptr[Void]?](pf_opt))
+          if out_len != nil
+            out_len.* = exact_len
+          end
+          return exact_opt
+        end
+        u.free(bitcast[Ptr[Void]?](pf_opt))
+      end
+    end
+  end
+  u.free(bitcast[Ptr[Void]?](exact_opt))
+
+  full = DynBuf {}
+  if !full.push_bytes(root_dir.ptr, root_dir.len)
+    full.free_buf()
+    return nil
+  end
+  parent_exists = true
+  if root_dir.len > 0 and root_dir.ptr != nil
+    rz = u.alloc_cstr(root_dir.ptr, root_dir.len)
+    if rz == nil
+      full.free_buf()
+      return nil
+    end
+    parent_exists = u.access(bitcast[Ptr[U8]](rz), 0) == 0
+    u.free(bitcast[Ptr[Void]?](rz))
+  end
+
+  pos: Usize = 0
+  while pos < rel_path.len
+    while pos < rel_path.len and rel_ptr[pos] == 47
+      pos += 1
+    end
+    if pos >= rel_path.len
+      break
+    end
+    seg_start = pos
+    while pos < rel_path.len and rel_ptr[pos] != 47
+      pos += 1
+    end
+    seg_len = pos - seg_start
+    seg_ptr = u.ptr_add_u8(rel_ptr, seg_start)
+    if !parent_exists
+      if !full.push_byte(47) or !full.push_bytes(bitcast[Ptr[U8]?](seg_ptr), seg_len)
+        full.free_buf()
+        return nil
+      end
+      next
+    end
+
+    cand_opt = join_two_cstr(full.ptr, full.len, bitcast[Ptr[U8]?](seg_ptr), seg_len, false, nil)
+    if cand_opt == nil
+      full.free_buf()
+      return nil
+    end
+    if u.access(bitcast[Ptr[U8]](cand_opt), 0) == 0
+      u.free(bitcast[Ptr[Void]?](cand_opt))
+      if !full.push_byte(47) or !full.push_bytes(bitcast[Ptr[U8]?](seg_ptr), seg_len)
+        full.free_buf()
+        return nil
+      end
+      next
+    end
+    u.free(bitcast[Ptr[Void]?](cand_opt))
+
+    dir_z: Ptr[U8]? = nil
+    if full.len == 0
+      dir_z = u.alloc_cstr(bitcast[Ptr[U8]?]("/".cstr), 1)
+    else
+      dir_z = u.alloc_cstr(full.ptr, full.len)
+    end
+    if dir_z == nil
+      full.free_buf()
+      return nil
+    end
+    matched_buf = StaticArray[U8, 256].zero()
+    matched_len: Usize = 0
+    dp = u.opendir(bitcast[Ptr[U8]](dir_z))
+    if dp != nil
+      while true
+        ent_raw = u.readdir(dp)
+        if ent_raw == nil
+          break
+        end
+        ent = bitcast[Ptr[Dirent]](ent_raw)
+        elen = u.cstr_len(bitcast[Ptr[U8]?](&ent.d_name[0]))
+        if u.eql_icase(bitcast[Ptr[U8]?](&ent.d_name[0]), elen, bitcast[Ptr[U8]?](seg_ptr), seg_len)
+          ml = u.min_usize(elen, 255)
+          u.copy_bytes(&matched_buf[0], &ent.d_name[0], ml)
+          matched_len = ml
+          break
+        end
+      end
+      _ = u.closedir(dp)
+    end
+    u.free(bitcast[Ptr[Void]?](dir_z))
+
+    if !full.push_byte(47)
+      full.free_buf()
+      return nil
+    end
+    if matched_len > 0
+      if !full.push_bytes(bitcast[Ptr[U8]?](&matched_buf[0]), matched_len)
+        full.free_buf()
+        return nil
+      end
+    else
+      if !full.push_bytes(bitcast[Ptr[U8]?](seg_ptr), seg_len)
+        full.free_buf()
+        return nil
+      end
+      parent_exists = false
+    end
+  end
+
+  if rel_ptr[rel_path.len - 1] == 47
+    need_slash = full.len == 0
+    if !need_slash and full.ptr != nil
+      fp = bitcast[Ptr[U8]](full.ptr)
+      need_slash = fp[full.len - 1] != 47
+    end
+    if need_slash and !full.push_byte(47)
+      full.free_buf()
+      return nil
+    end
+  end
+  full.to_owned_cstr(out_len)
+end
+
+@[nogc]
+def win32_to_posix_alloc(win_path: u.ByteSpan, prefix_override: u.ByteSpan?, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  wp = bitcast[Ptr[U8]](win_path.ptr)
+  if win_path.ptr == nil or win_path.len == 0
+    wp = bitcast[Ptr[U8]](0.to_usize)
+  end
+  parsed = path_core.path_parse_win32_prefix(wp, win_path.len)
+  rest_len = win_path.len - parsed.rest_offset
+  mut_rest_ptr: Ptr[U8]? = nil
+  if rest_len > 0 and win_path.ptr != nil
+    mut_rest_ptr = bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](win_path.ptr), parsed.rest_offset))
+  end
+
+  if parsed.has_drive
+    norm_opt = u.alloc_cstr(mut_rest_ptr, rest_len)
+    if norm_opt == nil
+      return nil
+    end
+    norm = bitcast[Ptr[U8]](norm_opt)
+    if rest_len > 0 and mut_rest_ptr != nil
+      path_core.path_normalize_to_posix(norm, bitcast[Ptr[U8]](mut_rest_ptr), rest_len)
+    end
+    rest_span = u.ByteSpan { ptr: norm_opt, len: rest_len }
+    res: Ptr[U8]? = nil
+    if parsed.drive_lower == 122 # 'z'
+      res = resolve_case_insensitive_under_root_alloc(u.span_empty(), rest_span, out_len)
+    else
+      raw_pfx = get_prefix_dir()
+      if prefix_override != nil
+        raw_pfx = prefix_override
+      end
+      pfx = u.trim_trailing_slash(raw_pfx)
+      drv = DynBuf {}
+      if drv.push_bytes(pfx.ptr, pfx.len) and drv.push_str("/drive_") and drv.push_byte(parsed.drive_lower)
+        drv_span = u.ByteSpan { ptr: drv.ptr, len: drv.len }
+        res = resolve_case_insensitive_under_root_alloc(drv_span, rest_span, out_len)
+      end
+      drv.free_buf()
+    end
+    u.free(bitcast[Ptr[Void]?](norm_opt))
+    return res
+  end
+
+  norm_opt = u.alloc_cstr(mut_rest_ptr, rest_len)
+  if norm_opt == nil
+    return nil
+  end
+  norm = bitcast[Ptr[U8]](norm_opt)
+  if rest_len > 0 and mut_rest_ptr != nil
+    path_core.path_normalize_to_posix(norm, bitcast[Ptr[U8]](mut_rest_ptr), rest_len)
+  end
+  if rest_len > 0 and norm[0] == 47
+    sub = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(norm, 1)), len: rest_len - 1 }
+    out = resolve_case_insensitive_under_root_alloc(u.span_empty(), sub, out_len)
+    u.free(bitcast[Ptr[Void]?](norm_opt))
+    return out
+  end
+  rel_len: Usize = 0
+  rel_opt = resolve_case_insensitive_under_root_alloc(u.span_str("."), u.ByteSpan { ptr: norm_opt, len: rest_len }, &rel_len)
+  u.free(bitcast[Ptr[Void]?](norm_opt))
+  if rel_opt == nil
+    return nil
+  end
+  rp = bitcast[Ptr[U8]](rel_opt)
+  if rel_len >= 2 and rp[0] == 46 and rp[1] == 47
+    trimmed = u.alloc_cstr(bitcast[Ptr[U8]?](u.ptr_add_u8(rp, 2)), rel_len - 2)
+    u.free(bitcast[Ptr[Void]?](rel_opt))
+    if out_len != nil
+      out_len.* = rel_len - 2
+    end
+    return trimmed
+  end
+  if out_len != nil
+    out_len.* = rel_len
+  end
+  rel_opt
+end
+
+@[nogc]
+def posix_to_win32_alloc(unix_path: u.ByteSpan, prefix_override: u.ByteSpan?, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  raw_pfx = get_prefix_dir()
+  if prefix_override != nil
+    raw_pfx = prefix_override
+  end
+  pfx = u.trim_trailing_slash(raw_pfx)
+  dc = DynBuf {}
+  if !dc.push_bytes(pfx.ptr, pfx.len) or !dc.push_str("/drive_c")
+    dc.free_buf()
+    return nil
+  end
+
+  out = DynBuf {}
+  if u.eql_bytes(unix_path.ptr, unix_path.len, dc.ptr, dc.len)
+    _ = out.push_str("C:\\")
+  elsif unix_path.len > dc.len and unix_path.ptr != nil and \
+        u.eql_bytes(unix_path.ptr, dc.len, dc.ptr, dc.len) and \
+        bitcast[Ptr[U8]](unix_path.ptr)[dc.len] == 47
+    _ = out.push_str("C:")
+    rem = unix_path.len - dc.len
+    if out.reserve(out.len + rem + 1)
+      src = u.ptr_add_u8(bitcast[Ptr[U8]](unix_path.ptr), dc.len)
+      dst = u.ptr_add_u8(bitcast[Ptr[U8]](out.ptr), out.len)
+      path_core.path_normalize_to_win32(dst, src, rem)
+      out.len += rem
+    end
+  elsif unix_path.len > 0 and unix_path.ptr != nil and bitcast[Ptr[U8]](unix_path.ptr)[0] == 47
+    _ = out.push_str("Z:")
+    if out.reserve(out.len + unix_path.len + 1)
+      dst = u.ptr_add_u8(bitcast[Ptr[U8]](out.ptr), out.len)
+      path_core.path_normalize_to_win32(dst, bitcast[Ptr[U8]](unix_path.ptr), unix_path.len)
+      out.len += unix_path.len
+    end
+  elsif unix_path.len > 0 and unix_path.ptr != nil
+    if out.reserve(out.len + unix_path.len + 1)
+      dst = u.ptr_add_u8(bitcast[Ptr[U8]](out.ptr), out.len)
+      path_core.path_normalize_to_win32(dst, bitcast[Ptr[U8]](unix_path.ptr), unix_path.len)
+      out.len += unix_path.len
+    end
+  end
+  dc.free_buf()
+  out.to_owned_cstr(out_len)
+end

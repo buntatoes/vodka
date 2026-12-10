@@ -1,0 +1,855 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Win32 Registry & Security thunks (advapi32.dll -> libvodka_ntdll.so -> vodkaserver).
+# Uses AF_UNIX binary RPC when vodkaserver is running, with in-process fallback.
+
+import "ntdll/nt_util" as u
+import "ntdll/path" as path_mod
+import "ntdll/rpc_client" as rpc
+import "ntdll/steam_bridge" as steam_bridge
+
+const error_success: I32 = 0
+const error_file_not_found: I32 = 2
+const error_invalid_handle: I32 = 6
+const error_invalid_parameter: I32 = 87
+const error_more_data: I32 = 234
+
+const hkey_classes_root: Usize = 0x80000000
+const hkey_current_user: Usize = 0x80000001
+const hkey_local_machine: Usize = 0x80000002
+const hkey_users: Usize = 0x80000003
+
+const reg_created_new_key: U32 = 1
+const reg_opened_existing_key: U32 = 2
+
+struct KeyEntry
+  in_use: Bool
+  path: StaticArray[U8, 512]
+  path_len: Usize
+end
+
+struct LocalVal
+  key_path_ptr: Ptr[U8]
+  key_path_len: Usize
+  val_name_ptr: Ptr[U8]
+  val_name_len: Usize
+  val_type: U32
+  data_ptr: Ptr[U8]?
+  data_len: Usize
+end
+
+g_keys: StaticArray[KeyEntry, 128] = StaticArray[KeyEntry, 128].zero()
+g_key_lock: U32 = 0
+
+g_rpc_tried: Bool = false
+g_rpc_has_client: Bool = false
+g_rpc_client: rpc.RpcClient = rpc.RpcClient { fd: -1, lock_state: 0 }
+
+g_local_vals_ptr: Ptr[LocalVal]? = nil
+g_local_vals_len: Usize = 0
+g_local_vals_cap: Usize = 0
+
+@[nogc]
+def get_rpc_client() -> Ptr[rpc.RpcClient]?
+  if !g_rpc_tried
+    g_rpc_tried = true
+    c_opt = rpc.try_connect()
+    if c_opt != nil
+      g_rpc_client = c_opt
+      g_rpc_has_client = true
+    end
+  end
+  if g_rpc_has_client
+    return bitcast[Ptr[rpc.RpcClient]?](&g_rpc_client)
+  end
+  nil
+end
+
+@[nogc]
+def set_rpc_offline_for_test() -> Void
+  g_rpc_tried = true
+  g_rpc_has_client = false
+  g_rpc_client.deinit()
+end
+
+@[nogc]
+def root_prefix(hkey: Usize) -> String?
+  hi: U32 = 0
+  if Target.ptr_bits == 64
+    hi = ((hkey >> 32) & 0xFFFFFFFF).to_u32
+  end
+  lo = (hkey & 0xFFFFFFFF).to_u32
+  if hi != 0 and hi != 0xFFFFFFFF
+    return nil
+  end
+  if lo == 0x80000002
+    return "Machine"
+  elsif lo == 0x80000001
+    return "User\\.Default"
+  elsif lo == 0x80000003
+    return "User"
+  elsif lo == 0x80000000
+    return "Machine\\Software\\Classes"
+  elsif lo == 0x80000005
+    return "Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current"
+  end
+  nil
+end
+
+@[nogc]
+def lookup_key_path(hkey: Usize, out: Ptr[U8]) -> u.ByteSpan?
+  rp = root_prefix(hkey)
+  if rp != nil
+    s = rp
+    if s.len > 0
+      u.copy_bytes(out, s.cstr, s.len)
+    end
+    return u.ByteSpan { ptr: bitcast[Ptr[U8]?](out), len: s.len }
+  end
+  if hkey < 0x1000
+    return nil
+  end
+  idx = hkey - 0x1000
+  if idx >= 128 or !g_keys[idx].in_use
+    return nil
+  end
+  len = g_keys[idx].path_len
+  if len > 0
+    u.copy_bytes(out, &g_keys[idx].path[0], len)
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](out), len: len }
+end
+
+@[nogc]
+def alloc_key_handle(full_path: u.ByteSpan) -> Usize?
+  if full_path.len > 512
+    return nil
+  end
+  u.spin_lock(&g_key_lock)
+  i: Usize = 0
+  while i < 128
+    if !g_keys[i].in_use
+      g_keys[i].in_use = true
+      if full_path.len > 0 and full_path.ptr != nil
+        u.copy_bytes(&g_keys[i].path[0], bitcast[Ptr[U8]](full_path.ptr), full_path.len)
+      end
+      g_keys[i].path_len = full_path.len
+      u.spin_unlock(&g_key_lock)
+      return 0x1000 + i
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_key_lock)
+  nil
+end
+
+@[nogc]
+def combine_key_path(base: u.ByteSpan, subkey: u.ByteSpan, out: Ptr[U8]) -> u.ByteSpan?
+  start: Usize = 0
+  slen = subkey.len
+  if subkey.ptr != nil
+    sp = bitcast[Ptr[U8]](subkey.ptr)
+    while start < slen and sp[start] == 92
+      start += 1
+    end
+    while slen > start and sp[slen - 1] == 92
+      slen -= 1
+    end
+  else
+    slen = 0
+  end
+  trimmed_len = slen - start
+  if trimmed_len == 0
+    if base.len > 512
+      return nil
+    end
+    if base.len > 0 and base.ptr != nil
+      u.copy_bytes(out, bitcast[Ptr[U8]](base.ptr), base.len)
+    end
+    return u.ByteSpan { ptr: bitcast[Ptr[U8]?](out), len: base.len }
+  end
+  if base.len + 1 + trimmed_len > 512
+    return nil
+  end
+  if base.len > 0 and base.ptr != nil
+    u.copy_bytes(out, bitcast[Ptr[U8]](base.ptr), base.len)
+  end
+  out[base.len] = 92
+  if subkey.ptr != nil
+    u.copy_bytes(u.ptr_add_u8(out, base.len + 1), u.ptr_add_u8(bitcast[Ptr[U8]](subkey.ptr), start), trimmed_len)
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](out), len: base.len + 1 + trimmed_len }
+end
+
+@[nogc]
+def local_set_value(key_path: u.ByteSpan, name: u.ByteSpan, val_type: U32, data: u.ByteSpan) -> Bool
+  u.spin_lock(&g_key_lock)
+  if g_local_vals_ptr != nil
+    arr = bitcast[Ptr[LocalVal]](g_local_vals_ptr)
+    i: Usize = 0
+    while i < g_local_vals_len
+      if u.eql_icase(bitcast[Ptr[U8]?](arr[i].key_path_ptr), arr[i].key_path_len, key_path.ptr, key_path.len) and u.eql_icase(bitcast[Ptr[U8]?](arr[i].val_name_ptr), arr[i].val_name_len, name.ptr, name.len)
+        dup_d: Ptr[U8]? = nil
+        if data.len > 0
+          dup_d = u.alloc_cstr(data.ptr, data.len)
+          if dup_d == nil
+            u.spin_unlock(&g_key_lock)
+            return false
+          end
+        end
+        if arr[i].data_ptr != nil
+          u.free(bitcast[Ptr[Void]?](arr[i].data_ptr))
+        end
+        arr[i].val_type = val_type
+        arr[i].data_ptr = dup_d
+        arr[i].data_len = data.len
+        u.spin_unlock(&g_key_lock)
+        return true
+      end
+      i += 1
+    end
+  end
+
+  kp_opt = u.alloc_cstr(key_path.ptr, key_path.len)
+  vn_opt = u.alloc_cstr(name.ptr, name.len)
+  if kp_opt == nil or vn_opt == nil
+    if kp_opt != nil
+      u.free(bitcast[Ptr[Void]?](kp_opt))
+    end
+    if vn_opt != nil
+      u.free(bitcast[Ptr[Void]?](vn_opt))
+    end
+    u.spin_unlock(&g_key_lock)
+    return false
+  end
+  vd_opt: Ptr[U8]? = nil
+  if data.len > 0
+    vd_opt = u.alloc_cstr(data.ptr, data.len)
+    if vd_opt == nil
+      u.free(bitcast[Ptr[Void]?](kp_opt))
+      u.free(bitcast[Ptr[Void]?](vn_opt))
+      u.spin_unlock(&g_key_lock)
+      return false
+    end
+  end
+
+  if g_local_vals_len >= g_local_vals_cap
+    ncap: Usize = 32
+    if g_local_vals_cap > 0
+      ncap = g_local_vals_cap * 2
+    end
+    nraw = u.realloc(bitcast[Ptr[Void]?](g_local_vals_ptr), ncap * sizeof[LocalVal]())
+    if nraw == nil
+      u.free(bitcast[Ptr[Void]?](kp_opt))
+      u.free(bitcast[Ptr[Void]?](vn_opt))
+      if vd_opt != nil
+        u.free(bitcast[Ptr[Void]?](vd_opt))
+      end
+      u.spin_unlock(&g_key_lock)
+      return false
+    end
+    g_local_vals_ptr = bitcast[Ptr[LocalVal]?](nraw)
+    g_local_vals_cap = ncap
+  end
+  arr2 = bitcast[Ptr[LocalVal]](g_local_vals_ptr)
+  arr2[g_local_vals_len] = LocalVal {
+    key_path_ptr: bitcast[Ptr[U8]](kp_opt),
+    key_path_len: key_path.len,
+    val_name_ptr: bitcast[Ptr[U8]](vn_opt),
+    val_name_len: name.len,
+    val_type: val_type,
+    data_ptr: vd_opt,
+    data_len: data.len
+  }
+  g_local_vals_len += 1
+  u.spin_unlock(&g_key_lock)
+  true
+end
+
+@[nogc]
+def local_get_value(key_path: u.ByteSpan, name: u.ByteSpan, out_type: Ptr[U32]?, out_buf: Ptr[U8], out_cap: Usize) -> Usize?
+  u.spin_lock(&g_key_lock)
+  if g_local_vals_ptr != nil
+    arr = bitcast[Ptr[LocalVal]](g_local_vals_ptr)
+    i: Usize = 0
+    while i < g_local_vals_len
+      if u.eql_icase(bitcast[Ptr[U8]?](arr[i].key_path_ptr), arr[i].key_path_len, key_path.ptr, key_path.len) and u.eql_icase(bitcast[Ptr[U8]?](arr[i].val_name_ptr), arr[i].val_name_len, name.ptr, name.len)
+        if out_type != nil
+          bitcast[Ptr[U32]](out_type).* = arr[i].val_type
+        end
+        n = u.min_usize(arr[i].data_len, out_cap)
+        if n > 0 and arr[i].data_ptr != nil
+          u.copy_bytes(out_buf, bitcast[Ptr[U8]](arr[i].data_ptr), n)
+        end
+        dlen = arr[i].data_len
+        u.spin_unlock(&g_key_lock)
+        return dlen
+      end
+      i += 1
+    end
+  end
+  u.spin_unlock(&g_key_lock)
+  nil
+end
+
+@[nogc]
+def local_delete_value(key_path: u.ByteSpan, name: u.ByteSpan) -> Bool
+  u.spin_lock(&g_key_lock)
+  if g_local_vals_ptr != nil
+    arr = bitcast[Ptr[LocalVal]](g_local_vals_ptr)
+    i: Usize = 0
+    while i < g_local_vals_len
+      if u.eql_icase(bitcast[Ptr[U8]?](arr[i].key_path_ptr), arr[i].key_path_len, key_path.ptr, key_path.len) and u.eql_icase(bitcast[Ptr[U8]?](arr[i].val_name_ptr), arr[i].val_name_len, name.ptr, name.len)
+        u.free(bitcast[Ptr[Void]?](arr[i].key_path_ptr))
+        u.free(bitcast[Ptr[Void]?](arr[i].val_name_ptr))
+        if arr[i].data_ptr != nil
+          u.free(bitcast[Ptr[Void]?](arr[i].data_ptr))
+        end
+        last_idx = g_local_vals_len - 1
+        if i != last_idx
+          arr[i] = arr[last_idx]
+        end
+        g_local_vals_len = last_idx
+        u.spin_unlock(&g_key_lock)
+        return true
+      end
+      i += 1
+    end
+  end
+  u.spin_unlock(&g_key_lock)
+  false
+end
+
+@[nogc]
+def open_or_create_key(hkey: Usize, subkey: u.ByteSpan, result: Ptr[Usize], disp: Ptr[U32]?, is_create: Bool) -> I32
+  base_buf = StaticArray[U8, 512].zero()
+  base_opt = lookup_key_path(hkey, &base_buf[0])
+  if base_opt == nil
+    return error_invalid_handle
+  end
+  full_buf = StaticArray[U8, 512].zero()
+  full_opt = combine_key_path(base_opt, subkey, &full_buf[0])
+  if full_opt == nil
+    return error_invalid_parameter
+  end
+  h_opt = alloc_key_handle(full_opt)
+  if h_opt == nil
+    return error_invalid_parameter
+  end
+  result.* = h_opt
+  if disp != nil
+    dval = reg_opened_existing_key
+    if is_create
+      dval = reg_created_new_key
+    end
+    bitcast[Ptr[U32]](disp).* = dval
+  end
+  error_success
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_create_key_ex_a(hkey: Usize, subkey_c: Ptr[U8]?, _res: U32, _cls: Ptr[U8]?, _opt: U32, _sam: U32, _sa: Ptr[Void]?, result: Ptr[Usize]?, disp: Ptr[U32]?) -> I32
+  if result == nil
+    return error_invalid_parameter
+  end
+  sub = u.span_empty()
+  if subkey_c != nil
+    sub = u.span_cstr(subkey_c)
+  end
+  open_or_create_key(hkey, sub, bitcast[Ptr[Usize]](result), disp, true)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_create_key_ex_w(hkey: Usize, subkey_w: Ptr[U16]?, _res: U32, _cls: Ptr[U16]?, _opt: U32, _sam: U32, _sa: Ptr[Void]?, result: Ptr[Usize]?, disp: Ptr[U32]?) -> I32
+  if result == nil
+    return error_invalid_parameter
+  end
+  res_p = bitcast[Ptr[Usize]](result)
+  if subkey_w != nil
+    u_len: Usize = 0
+    u_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](subkey_w), &u_len)
+    if u_opt == nil
+      return error_invalid_parameter
+    end
+    rc = open_or_create_key(hkey, u.ByteSpan { ptr: u_opt, len: u_len }, res_p, disp, true)
+    u.free(bitcast[Ptr[Void]?](u_opt))
+    return rc
+  end
+  open_or_create_key(hkey, u.span_empty(), res_p, disp, true)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_open_key_ex_a(hkey: Usize, subkey_c: Ptr[U8]?, _opt: U32, _sam: U32, result: Ptr[Usize]?) -> I32
+  if result == nil
+    return error_invalid_parameter
+  end
+  sub = u.span_empty()
+  if subkey_c != nil
+    sub = u.span_cstr(subkey_c)
+  end
+  open_or_create_key(hkey, sub, bitcast[Ptr[Usize]](result), nil, false)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_open_key_ex_w(hkey: Usize, subkey_w: Ptr[U16]?, _opt: U32, _sam: U32, result: Ptr[Usize]?) -> I32
+  if result == nil
+    return error_invalid_parameter
+  end
+  res_p = bitcast[Ptr[Usize]](result)
+  if subkey_w != nil
+    u_len: Usize = 0
+    u_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](subkey_w), &u_len)
+    if u_opt == nil
+      return error_invalid_parameter
+    end
+    rc = open_or_create_key(hkey, u.ByteSpan { ptr: u_opt, len: u_len }, res_p, nil, false)
+    if u.getenv("VODKA_TRACE_API".cstr) != nil
+      u.write_str_fd(2, "vodka-api: RegOpenKeyExW(0x")
+      u.write_u64_hex_fd(2, hkey.to_u64)
+      u.write_str_fd(2, ", \"")
+      u.write_bytes_fd(2, u_opt, u_len)
+      u.write_str_fd(2, "\") -> ")
+      u.write_i64_dec_fd(2, rc.to_i64)
+      u.write_str_fd(2, "\n")
+    end
+    u.free(bitcast[Ptr[Void]?](u_opt))
+    return rc
+  end
+  open_or_create_key(hkey, u.span_empty(), res_p, nil, false)
+end
+
+@[nogc]
+def set_value_impl(hkey: Usize, name: u.ByteSpan, val_type: U32, data: u.ByteSpan) -> I32
+  key_buf = StaticArray[U8, 512].zero()
+  kp_opt = lookup_key_path(hkey, &key_buf[0])
+  if kp_opt == nil
+    return error_invalid_handle
+  end
+  key_path = kp_opt
+
+  c_opt = get_rpc_client()
+  if c_opt != nil
+    client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+    pay_len = key_path.len + 1 + name.len + 1 + data.len
+    pay_opt = u.malloc(pay_len)
+    if pay_opt != nil
+      pay = bitcast[Ptr[U8]](pay_opt)
+      pos: Usize = 0
+      if key_path.len > 0 and key_path.ptr != nil
+        u.copy_bytes(u.ptr_add_u8(pay, pos), bitcast[Ptr[U8]](key_path.ptr), key_path.len)
+        pos += key_path.len
+      end
+      pay[pos] = 0
+      pos += 1
+      if name.len > 0 and name.ptr != nil
+        u.copy_bytes(u.ptr_add_u8(pay, pos), bitcast[Ptr[U8]](name.ptr), name.len)
+        pos += name.len
+      end
+      pay[pos] = 0
+      pos += 1
+      if data.len > 0 and data.ptr != nil
+        u.copy_bytes(u.ptr_add_u8(pay, pos), bitcast[Ptr[U8]](data.ptr), data.len)
+      end
+      req = rpc.GenericRequest {}
+      u.write_u32_le(&req.raw[0], 12, val_type)
+      res = client.call(rpc.RpcOpcode.reg_set_value, &req, u.ByteSpan { ptr: bitcast[Ptr[U8]?](pay), len: pay_len }, nil, 0)
+      u.free(pay_opt)
+      if res.ok and res.reply.header.err == rpc.status_success
+        return error_success
+      end
+    end
+  end
+
+  if local_set_value(key_path, name, val_type, data)
+    return error_success
+  end
+  error_invalid_parameter
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_set_value_ex_a(hkey: Usize, name_c: Ptr[U8]?, _res: U32, val_type: U32, data: Ptr[U8]?, cb_data: U32) -> I32
+  name = u.span_empty()
+  if name_c != nil
+    name = u.span_cstr(name_c)
+  end
+  sl = u.span_empty()
+  if data != nil
+    sl = u.ByteSpan { ptr: data, len: cb_data.to_usize }
+  end
+  set_value_impl(hkey, name, val_type, sl)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_set_value_ex_w(hkey: Usize, name_w: Ptr[U16]?, _res: U32, val_type: U32, data: Ptr[U8]?, cb_data: U32) -> I32
+  sl = u.span_empty()
+  if data != nil
+    sl = u.ByteSpan { ptr: data, len: cb_data.to_usize }
+  end
+  if name_w != nil
+    u_len: Usize = 0
+    u_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_w), &u_len)
+    if u_opt == nil
+      return error_invalid_parameter
+    end
+    rc = set_value_impl(hkey, u.ByteSpan { ptr: u_opt, len: u_len }, val_type, sl)
+    u.free(bitcast[Ptr[Void]?](u_opt))
+    return rc
+  end
+  set_value_impl(hkey, u.span_empty(), val_type, sl)
+end
+
+@[nogc]
+def write_reg_string(src: String, is_wide: Bool, out_buf: Ptr[U8], out_cap: Usize) -> Usize?
+  if is_wide
+    needed = (src.len + 1) * 2
+    if needed > out_cap
+      return nil
+    end
+    i: Usize = 0
+    while i < src.len
+      u.write_u16_le(out_buf, i * 2, src[i].to_u16)
+      i += 1
+    end
+    u.write_u16_le(out_buf, src.len * 2, 0.to_u16)
+    return needed
+  end
+  needed = src.len + 1
+  if needed > out_cap
+    return nil
+  end
+  if src.len > 0
+    u.copy_bytes(out_buf, src.cstr, src.len)
+  end
+  out_buf[src.len] = 0
+  needed
+end
+
+@[nogc]
+def query_virtual_steam_value(key_path: u.ByteSpan, name: u.ByteSpan, is_wide: Bool, out_type: Ptr[U32], out_buf: Ptr[U8], out_cap: Usize) -> Usize?
+  if !steam_bridge.is_available()
+    return nil
+  end
+  if u.eql_icase(key_path.ptr, key_path.len, bitcast[Ptr[U8]?]("User\\.Default\\Software\\Valve\\Steam\\ActiveProcess".cstr), 47)
+    if u.span_eql_icase_str(name, "pid")
+      out_type.* = 4
+      u.write_u32_le(out_buf, 0, steam_bridge.active_process_pid())
+      return 4
+    elsif u.span_eql_icase_str(name, "ActiveUser")
+      out_type.* = 4
+      u.write_u32_le(out_buf, 0, 1)
+      return 4
+    elsif u.span_eql_icase_str(name, "SteamClientDll64")
+      out_type.* = 1
+      return write_reg_string("C:\\Program Files (x86)\\Steam\\steamclient64.dll", is_wide, out_buf, out_cap)
+    elsif u.span_eql_icase_str(name, "SteamClientDll")
+      out_type.* = 1
+      return write_reg_string("C:\\Program Files (x86)\\Steam\\steamclient.dll", is_wide, out_buf, out_cap)
+    elsif u.span_eql_icase_str(name, "Universe")
+      out_type.* = 1
+      return write_reg_string("Public", is_wide, out_buf, out_cap)
+    end
+  elsif u.eql_icase(key_path.ptr, key_path.len, bitcast[Ptr[U8]?]("User\\.Default\\Software\\Valve\\Steam".cstr), 33)
+    if u.span_eql_icase_str(name, "SteamPath")
+      out_type.* = 1
+      return write_reg_string("C:/Program Files (x86)/Steam", is_wide, out_buf, out_cap)
+    elsif u.span_eql_icase_str(name, "SteamExe")
+      out_type.* = 1
+      return write_reg_string("C:/Program Files (x86)/Steam/steam.exe", is_wide, out_buf, out_cap)
+    end
+  end
+  nil
+end
+
+@[nogc]
+def query_value_impl(hkey: Usize, name: u.ByteSpan, out_type: Ptr[U32]?, data_out: Ptr[U8]?, cb_data: Ptr[U32]?, is_wide: Bool) -> I32
+  key_buf = StaticArray[U8, 512].zero()
+  kp_opt = lookup_key_path(hkey, &key_buf[0])
+  if kp_opt == nil
+    return error_invalid_handle
+  end
+  key_path = kp_opt
+
+  tmp_buf = StaticArray[U8, 4096].zero()
+  actual_len: Usize = 0
+  found_type: U32 = 1
+  found = false
+
+  c_opt = get_rpc_client()
+  if c_opt != nil
+    client = bitcast[Ptr[rpc.RpcClient]](c_opt)
+    pay_len = key_path.len + 1 + name.len
+    pay_opt = u.malloc(pay_len)
+    if pay_opt != nil
+      pay = bitcast[Ptr[U8]](pay_opt)
+      if key_path.len > 0 and key_path.ptr != nil
+        u.copy_bytes(pay, bitcast[Ptr[U8]](key_path.ptr), key_path.len)
+      end
+      pay[key_path.len] = 0
+      if name.len > 0 and name.ptr != nil
+        u.copy_bytes(u.ptr_add_u8(pay, key_path.len + 1), bitcast[Ptr[U8]](name.ptr), name.len)
+      end
+      req = rpc.GenericRequest {}
+      res = client.call(rpc.RpcOpcode.reg_get_value, &req, u.ByteSpan { ptr: bitcast[Ptr[U8]?](pay), len: pay_len }, bitcast[Ptr[U8]?](&tmp_buf[0]), 4096)
+      u.free(pay_opt)
+      if res.ok and res.reply.header.err == rpc.status_success
+        actual_len = res.vararg_len
+        found_type = u.read_u32_le(&res.reply.raw[0], 12)
+        found = true
+      end
+    end
+  end
+
+  if !found
+    n_opt = local_get_value(key_path, name, &found_type, &tmp_buf[0], 4096)
+    if n_opt != nil
+      actual_len = n_opt
+      found = true
+    end
+  end
+  if !found
+    v_opt = query_virtual_steam_value(key_path, name, is_wide, &found_type, &tmp_buf[0], 4096)
+    if v_opt != nil
+      actual_len = v_opt
+      found = true
+    end
+  end
+  if !found
+    if u.getenv("VODKA_TRACE_API".cstr) != nil
+      u.write_str_fd(2, "vodka-api: RegQueryValueEx -> NOT_FOUND\n")
+    end
+    return error_file_not_found
+  end
+
+  if out_type != nil
+    bitcast[Ptr[U32]](out_type).* = found_type
+  end
+  if cb_data != nil
+    cb = bitcast[Ptr[U32]](cb_data)
+    cap = cb.*
+    cb.* = actual_len.to_u32
+    if data_out != nil
+      if cap.to_usize < actual_len
+        return error_more_data
+      end
+      if actual_len > 0
+        u.copy_bytes(bitcast[Ptr[U8]](data_out), &tmp_buf[0], actual_len)
+      end
+    end
+  end
+  error_success
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_query_value_ex_a(hkey: Usize, name_c: Ptr[U8]?, _res: Ptr[U32]?, out_type: Ptr[U32]?, data_out: Ptr[U8]?, cb_data: Ptr[U32]?) -> I32
+  name = u.span_empty()
+  if name_c != nil
+    name = u.span_cstr(name_c)
+  end
+  query_value_impl(hkey, name, out_type, data_out, cb_data, false)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_query_value_ex_w(hkey: Usize, name_w: Ptr[U16]?, _res: Ptr[U32]?, out_type: Ptr[U32]?, data_out: Ptr[U8]?, cb_data: Ptr[U32]?) -> I32
+  if name_w != nil
+    u_len: Usize = 0
+    u_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_w), &u_len)
+    if u_opt == nil
+      return error_invalid_parameter
+    end
+    rc = query_value_impl(hkey, u.ByteSpan { ptr: u_opt, len: u_len }, out_type, data_out, cb_data, true)
+    u.free(bitcast[Ptr[Void]?](u_opt))
+    return rc
+  end
+  query_value_impl(hkey, u.span_empty(), out_type, data_out, cb_data, true)
+end
+
+@[nogc]
+def delete_value_impl(hkey: Usize, name: u.ByteSpan) -> I32
+  key_buf = StaticArray[U8, 512].zero()
+  kp_opt = lookup_key_path(hkey, &key_buf[0])
+  if kp_opt == nil
+    return error_invalid_handle
+  end
+  key_path = kp_opt
+  c_opt = get_rpc_client()
+  if c_opt != nil
+    if bitcast[Ptr[rpc.RpcClient]](c_opt).reg_delete_value(key_path, name)
+      return error_success
+    end
+    return error_file_not_found
+  end
+  if local_delete_value(key_path, name)
+    return error_success
+  end
+  error_file_not_found
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_delete_value_a(hkey: Usize, name_c: Ptr[U8]?) -> I32
+  name = u.span_empty()
+  if name_c != nil
+    name = u.span_cstr(name_c)
+  end
+  delete_value_impl(hkey, name)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_delete_value_w(hkey: Usize, name_w: Ptr[U16]?) -> I32
+  if name_w != nil
+    u_len: Usize = 0
+    u_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_w), &u_len)
+    if u_opt == nil
+      return error_invalid_parameter
+    end
+    rc = delete_value_impl(hkey, u.ByteSpan { ptr: u_opt, len: u_len })
+    u.free(bitcast[Ptr[Void]?](u_opt))
+    return rc
+  end
+  delete_value_impl(hkey, u.span_empty())
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_flush_key(hkey: Usize) -> I32
+  key_buf = StaticArray[U8, 512].zero()
+  if lookup_key_path(hkey, &key_buf[0]) == nil
+    return error_invalid_handle
+  end
+  c_opt = get_rpc_client()
+  if c_opt != nil
+    dump = StaticArray[U8, 4096].zero()
+    _ = bitcast[Ptr[rpc.RpcClient]](c_opt).flush_registry(bitcast[Ptr[U8]?](&dump[0]), 4096)
+  end
+  error_success
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_reg_close_key(hkey: Usize) -> I32
+  if root_prefix(hkey) != nil
+    return error_success
+  end
+  if hkey < 0x1000
+    return error_invalid_handle
+  end
+  idx = hkey - 0x1000
+  u.spin_lock(&g_key_lock)
+  if idx >= 128 or !g_keys[idx].in_use
+    u.spin_unlock(&g_key_lock)
+    return error_invalid_handle
+  end
+  g_keys[idx].in_use = false
+  u.spin_unlock(&g_key_lock)
+  error_success
+end
+
+@[nogc]
+def current_user_span() -> u.ByteSpan
+  ev = u.getenv("VODKA_USER".cstr)
+  if ev != nil
+    return u.span_cstr(ev)
+  end
+  ev2 = u.getenv("USER".cstr)
+  if ev2 != nil
+    return u.span_cstr(ev2)
+  end
+  ev3 = u.getenv("LOGNAME".cstr)
+  if ev3 != nil
+    return u.span_cstr(ev3)
+  end
+  u.span_str("vodka")
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_user_name_a(buf: Ptr[U8]?, len_ptr: Ptr[U32]?) -> I32
+  if len_ptr == nil
+    return 0
+  end
+  lptr = bitcast[Ptr[U32]](len_ptr)
+  user = current_user_span()
+  needed = (user.len + 1).to_u32
+  if buf == nil or lptr.* < needed
+    lptr.* = needed
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](buf)
+  if user.len > 0 and user.ptr != nil
+    u.copy_bytes(dst, bitcast[Ptr[U8]](user.ptr), user.len)
+  end
+  dst[user.len] = 0
+  lptr.* = needed
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_user_name_w(buf: Ptr[U16]?, len_ptr: Ptr[U32]?) -> I32
+  if len_ptr == nil
+    return 0
+  end
+  lptr = bitcast[Ptr[U32]](len_ptr)
+  user = current_user_span()
+  needed = (user.len + 1).to_u32
+  if buf == nil or lptr.* < needed
+    lptr.* = needed
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](buf)
+  if user.len > 0 and user.ptr != nil
+    src = bitcast[Ptr[U8]](user.ptr)
+    i: Usize = 0
+    while i < user.len
+      dst[i] = src[i].to_u16
+      i += 1
+    end
+  end
+  dst[user.len] = 0
+  lptr.* = needed
+  1
+end
+
+@[nogc]
+def resolve_reg_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "RegCreateKeyExA")
+    return bitcast[Usize](&thunk_reg_create_key_ex_a)
+  elsif u.eql_lit(func_name, "RegCreateKeyExW")
+    return bitcast[Usize](&thunk_reg_create_key_ex_w)
+  elsif u.eql_lit(func_name, "RegOpenKeyExA")
+    return bitcast[Usize](&thunk_reg_open_key_ex_a)
+  elsif u.eql_lit(func_name, "RegOpenKeyExW")
+    return bitcast[Usize](&thunk_reg_open_key_ex_w)
+  elsif u.eql_lit(func_name, "RegSetValueExA")
+    return bitcast[Usize](&thunk_reg_set_value_ex_a)
+  elsif u.eql_lit(func_name, "RegSetValueExW")
+    return bitcast[Usize](&thunk_reg_set_value_ex_w)
+  elsif u.eql_lit(func_name, "RegQueryValueExA")
+    return bitcast[Usize](&thunk_reg_query_value_ex_a)
+  elsif u.eql_lit(func_name, "RegQueryValueExW")
+    return bitcast[Usize](&thunk_reg_query_value_ex_w)
+  elsif u.eql_lit(func_name, "RegDeleteValueA")
+    return bitcast[Usize](&thunk_reg_delete_value_a)
+  elsif u.eql_lit(func_name, "RegDeleteValueW")
+    return bitcast[Usize](&thunk_reg_delete_value_w)
+  elsif u.eql_lit(func_name, "RegFlushKey")
+    return bitcast[Usize](&thunk_reg_flush_key)
+  elsif u.eql_lit(func_name, "RegCloseKey")
+    return bitcast[Usize](&thunk_reg_close_key)
+  elsif u.eql_lit(func_name, "GetUserNameA")
+    return bitcast[Usize](&thunk_get_user_name_a)
+  elsif u.eql_lit(func_name, "GetUserNameW")
+    return bitcast[Usize](&thunk_get_user_name_w)
+  end
+  nil
+end

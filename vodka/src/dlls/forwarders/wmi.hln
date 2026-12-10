@@ -1,0 +1,464 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ETW / WMI Event Tracing stateful session manager (wmi.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const error_already_exists: U32 = 183
+const error_wmi_instance_not_found: U32 = 4201
+
+const event_trace_control_query: U32 = 0
+const event_trace_control_stop: U32 = 1
+const event_trace_control_update: U32 = 2
+const event_trace_control_flush: U32 = 3
+
+@[repr(C)]
+struct WnodeHeader
+  buffer_size: U32
+  provider_id: U32
+  historical_context: U64
+  timestamp: I64
+  guid: Guid
+  client_context: U32
+  flags: U32
+end
+
+@[repr(C)]
+struct EventTraceProperties
+  wnode: WnodeHeader
+  buffer_size: U32
+  minimum_buffers: U32
+  maximum_buffers: U32
+  maximum_file_size: U32
+  log_file_mode: U32
+  flush_timer: U32
+  enable_flags: U32
+  age_limit: I32
+  number_of_buffers: U32
+  free_buffers: U32
+  events_lost: U32
+  buffers_written: U32
+  log_buffers_lost: U32
+  real_time_buffers_lost: U32
+  logger_thread_id: Usize
+  log_file_name_offset: U32
+  logger_name_offset: U32
+end
+
+const max_sessions: Usize = 16
+const max_regs: Usize = 16
+const max_blocks: Usize = 16
+const block_magic: Usize = 0x574D0000
+
+struct TraceSession
+  active: Bool
+  handle: U64
+  name: StaticArray[U8, 64]
+  name_len: Usize
+  enable_level: U8
+  enable_flags: U32
+  events_logged: U32
+end
+
+struct TraceReg
+  active: Bool
+  handle: U64
+  control_guid: Guid
+end
+
+struct WmiBlock
+  active: Bool
+  guid: Guid
+end
+
+g_sessions: StaticArray[TraceSession, 16] = StaticArray[TraceSession, 16].zero()
+g_regs: StaticArray[TraceReg, 16] = StaticArray[TraceReg, 16].zero()
+g_blocks: StaticArray[WmiBlock, 16] = StaticArray[WmiBlock, 16].zero()
+g_next_session_id: U64 = 0x1001
+g_next_reg_id: U64 = 0x2001
+
+@[nogc]
+def find_session_by_handle(h: U64) -> Ptr[TraceSession]?
+  i: Usize = 0
+  while i < max_sessions
+    if g_sessions[i].active and g_sessions[i].handle == h
+      return &g_sessions[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_session_by_name(name: Ptr[U8], name_len: Usize) -> Ptr[TraceSession]?
+  i: Usize = 0
+  while i < max_sessions
+    s = &g_sessions[i]
+    if s.active and utf16.eql_ascii_ignore_case(&s.name[0], s.name_len, name, name_len)
+      return s
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def start_trace_common(
+  name_p: Ptr[U8],
+  name_len: Usize,
+  out_handle: Ptr[U64]?,
+  props: Ptr[EventTraceProperties]?,
+) -> U32
+  if out_handle == nil or props == nil
+    return abi.error_invalid_parameter
+  end
+  p = bitcast[Ptr[EventTraceProperties]](props)
+  if name_len == 0 or p.wnode.buffer_size < sizeof[EventTraceProperties]().to_u32
+    return abi.error_invalid_parameter
+  end
+  if find_session_by_name(name_p, name_len) != nil
+    return error_already_exists
+  end
+  i: Usize = 0
+  while i < max_sessions
+    if not g_sessions[i].active
+      h = g_next_session_id
+      g_next_session_id += 1
+      g_sessions[i] = TraceSession {
+        active: true, handle: h, name: StaticArray[U8, 64].zero(),
+        name_len: 0, enable_level: 0, enable_flags: p.enable_flags, events_logged: 0
+      }
+      g_sessions[i].name_len = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&g_sessions[i].name[0]), 64, bitcast[Ptr[U8]?](name_p), name_len)
+      p.wnode.historical_context = h
+      bitcast[Ptr[U64]](out_handle).* = h
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def control_trace_common(
+  h: U64,
+  name_p: Ptr[U8]?,
+  name_len: Usize,
+  props: Ptr[EventTraceProperties]?,
+  code: U32,
+) -> U32
+  if props == nil
+    return abi.error_invalid_parameter
+  end
+  p = bitcast[Ptr[EventTraceProperties]](props)
+  if p.wnode.buffer_size < sizeof[EventTraceProperties]().to_u32
+    return abi.error_invalid_parameter
+  end
+  sess_opt: Ptr[TraceSession]? = nil
+  if h != 0
+    sess_opt = find_session_by_handle(h)
+  end
+  if sess_opt == nil and name_p != nil
+    sess_opt = find_session_by_name(bitcast[Ptr[U8]](name_p), name_len)
+  end
+  if sess_opt == nil
+    return error_wmi_instance_not_found
+  end
+  session = bitcast[Ptr[TraceSession]](sess_opt)
+  match code
+    when event_trace_control_query
+      p.wnode.historical_context = session.handle
+      p.enable_flags = session.enable_flags
+      p.buffers_written = session.events_logged
+      return abi.error_success
+    when event_trace_control_flush
+      p.wnode.historical_context = session.handle
+      p.enable_flags = session.enable_flags
+      p.buffers_written = session.events_logged
+      return abi.error_success
+    when event_trace_control_update
+      session.enable_flags = p.enable_flags
+      return abi.error_success
+    when event_trace_control_stop
+      p.buffers_written = session.events_logged
+      session.active = false
+      return abi.error_success
+    else
+      return abi.error_invalid_parameter
+  end
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("StartTraceA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_start_trace_a(session_handle: Ptr[U64]?, instance_name: Ptr[U8]?, properties: Ptr[EventTraceProperties]?) -> U32
+  if instance_name == nil
+    return abi.error_invalid_parameter
+  end
+  start_trace_common(bitcast[Ptr[U8]](instance_name), utf16.len_a(instance_name), session_handle, properties)
+end
+
+@[export("StartTraceW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_start_trace_w(session_handle: Ptr[U64]?, instance_name: Ptr[U16]?, properties: Ptr[EventTraceProperties]?) -> U32
+  if instance_name == nil
+    return abi.error_invalid_parameter
+  end
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  n = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](instance_name), utf16.len_w(instance_name), &abuf[0], 64)
+  start_trace_common(&abuf[0], n, session_handle, properties)
+end
+
+@[export("ControlTraceA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_control_trace_a(
+  session_handle: U64,
+  instance_name: Ptr[U8]?,
+  properties: Ptr[EventTraceProperties]?,
+  control_code: U32,
+) -> U32
+  nlen: Usize = 0
+  if instance_name != nil
+    nlen = utf16.len_a(instance_name)
+  end
+  control_trace_common(session_handle, instance_name, nlen, properties, control_code)
+end
+
+@[export("ControlTraceW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_control_trace_w(
+  session_handle: U64,
+  instance_name: Ptr[U16]?,
+  properties: Ptr[EventTraceProperties]?,
+  control_code: U32,
+) -> U32
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  if instance_name != nil
+    n = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](instance_name), utf16.len_w(instance_name), &abuf[0], 64)
+    return control_trace_common(session_handle, bitcast[Ptr[U8]?](&abuf[0]), n, properties, control_code)
+  end
+  control_trace_common(session_handle, nil, 0, properties, control_code)
+end
+
+@[export("StopTraceA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_stop_trace_a(session_handle: U64, instance_name: Ptr[U8]?, properties: Ptr[EventTraceProperties]?) -> U32
+  exp_control_trace_a(session_handle, instance_name, properties, event_trace_control_stop)
+end
+
+@[export("StopTraceW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_stop_trace_w(session_handle: U64, instance_name: Ptr[U16]?, properties: Ptr[EventTraceProperties]?) -> U32
+  exp_control_trace_w(session_handle, instance_name, properties, event_trace_control_stop)
+end
+
+@[export("EnableTrace")]
+@[callconv("winapi")]
+@[nogc]
+def exp_enable_trace(enable: U32, enable_flag: U32, enable_level: U32, _guid: Ptr[Guid]?, session_handle: U64) -> U32
+  s_opt = find_session_by_handle(session_handle)
+  if s_opt == nil
+    return abi.error_invalid_handle
+  end
+  s = bitcast[Ptr[TraceSession]](s_opt)
+  if enable != 0
+    s.enable_flags = enable_flag
+    s.enable_level = (enable_level & 0xFF.to_u32).to_u8
+  else
+    s.enable_flags = 0
+    s.enable_level = 0
+  end
+  abi.error_success
+end
+
+@[nogc]
+def register_trace_common(control_guid: Ptr[Guid]?, reg_handle: Ptr[U64]?) -> U32
+  if control_guid == nil or reg_handle == nil
+    return abi.error_invalid_parameter
+  end
+  g = bitcast[Ptr[Guid]](control_guid).*
+  i: Usize = 0
+  while i < max_regs
+    if not g_regs[i].active
+      h = g_next_reg_id
+      g_next_reg_id += 1
+      g_regs[i] = TraceReg { active: true, handle: h, control_guid: g }
+      bitcast[Ptr[U64]](reg_handle).* = h
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.error_not_enough_memory
+end
+
+@[export("RegisterTraceGuidsA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_register_trace_guids_a(
+  _a: Ptr[Void]?, _b: Ptr[Void]?, control_guid: Ptr[Guid]?, _c: U32,
+  _d: Ptr[Void]?, _e: Ptr[U8]?, _f: Ptr[U8]?, registration_handle: Ptr[U64]?,
+) -> U32
+  register_trace_common(control_guid, registration_handle)
+end
+
+@[export("RegisterTraceGuidsW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_register_trace_guids_w(
+  _a: Ptr[Void]?, _b: Ptr[Void]?, control_guid: Ptr[Guid]?, _c: U32,
+  _d: Ptr[Void]?, _e: Ptr[U16]?, _f: Ptr[U16]?, registration_handle: Ptr[U64]?,
+) -> U32
+  register_trace_common(control_guid, registration_handle)
+end
+
+@[export("UnregisterTraceGuids")]
+@[callconv("winapi")]
+@[nogc]
+def exp_unregister_trace_guids(registration_handle: U64) -> U32
+  i: Usize = 0
+  while i < max_regs
+    if g_regs[i].active and g_regs[i].handle == registration_handle
+      g_regs[i].active = false
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.error_invalid_handle
+end
+
+@[export("TraceEvent")]
+@[callconv("winapi")]
+@[nogc]
+def exp_trace_event(session_handle: U64, event_trace: Ptr[Void]?) -> U32
+  if event_trace == nil
+    return abi.error_invalid_parameter
+  end
+  s_opt = find_session_by_handle(session_handle)
+  if s_opt == nil
+    return abi.error_invalid_handle
+  end
+  bitcast[Ptr[TraceSession]](s_opt).events_logged += 1
+  abi.error_success
+end
+
+@[export("GetTraceLoggerHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_trace_logger_handle(buffer: Ptr[Void]?) -> U64
+  if buffer == nil
+    return bitcast[U64]((-1).to_i64)
+  end
+  bitcast[Ptr[WnodeHeader]](buffer).historical_context
+end
+
+@[export("GetTraceEnableLevel")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_trace_enable_level(session_handle: U64) -> U8
+  s_opt = find_session_by_handle(session_handle)
+  if s_opt == nil
+    return 0
+  end
+  bitcast[Ptr[TraceSession]](s_opt).enable_level
+end
+
+@[export("GetTraceEnableFlags")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_trace_enable_flags(session_handle: U64) -> U32
+  s_opt = find_session_by_handle(session_handle)
+  if s_opt == nil
+    return 0
+  end
+  bitcast[Ptr[TraceSession]](s_opt).enable_flags
+end
+
+@[export("WmiOpenBlock")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wmi_open_block(guid_ptr: Ptr[Guid]?, _access: U32, data_block_handle: Ptr[Usize]?) -> U32
+  if guid_ptr == nil or data_block_handle == nil
+    return abi.error_invalid_parameter
+  end
+  g = bitcast[Ptr[Guid]](guid_ptr).*
+  i: Usize = 0
+  while i < max_blocks
+    if not g_blocks[i].active
+      g_blocks[i] = WmiBlock { active: true, guid: g }
+      bitcast[Ptr[Usize]](data_block_handle).* = block_magic | i
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.error_not_enough_memory
+end
+
+@[export("WmiCloseBlock")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wmi_close_block(data_block_handle: Usize) -> U32
+  if (data_block_handle & 0xFFFF0000.to_usize) != block_magic
+    return abi.error_invalid_handle
+  end
+  idx = data_block_handle & 0xFFFF.to_usize
+  if idx >= max_blocks or not g_blocks[idx].active
+    return abi.error_invalid_handle
+  end
+  g_blocks[idx].active = false
+  abi.error_success
+end
+
+@[nogc]
+def wmi_query_common(data_block_handle: Usize, in_out_size: Ptr[U32]?, buffer: Ptr[U8]?) -> U32
+  if (data_block_handle & 0xFFFF0000.to_usize) != block_magic
+    return abi.error_invalid_handle
+  end
+  idx = data_block_handle & 0xFFFF.to_usize
+  if idx >= max_blocks or not g_blocks[idx].active
+    return abi.error_invalid_handle
+  end
+  if in_out_size == nil
+    return abi.error_invalid_parameter
+  end
+  size_ptr = bitcast[Ptr[U32]](in_out_size)
+  req = sizeof[WnodeHeader]().to_u32
+  if buffer == nil or size_ptr.* < req
+    size_ptr.* = req
+    return abi.error_insufficient_buffer
+  end
+  hdr = WnodeHeader {
+    buffer_size: req, provider_id: 0, historical_context: 0, timestamp: 0,
+    guid: g_blocks[idx].guid, client_context: 0, flags: 0
+  }
+  fu.copy_bytes(bitcast[Ptr[U8]](buffer), bitcast[Ptr[U8]](&hdr), req.to_usize)
+  size_ptr.* = req
+  abi.error_success
+end
+
+@[export("WmiQueryAllDataA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wmi_query_all_data_a(data_block_handle: Usize, in_out_size: Ptr[U32]?, buffer: Ptr[U8]?) -> U32
+  wmi_query_common(data_block_handle, in_out_size, buffer)
+end
+
+@[export("WmiQueryAllDataW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wmi_query_all_data_w(data_block_handle: Usize, in_out_size: Ptr[U32]?, buffer: Ptr[U8]?) -> U32
+  wmi_query_common(data_block_handle, in_out_size, buffer)
+end

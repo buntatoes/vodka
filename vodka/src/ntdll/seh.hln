@@ -1,0 +1,1497 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka x86_64 Structured Exception Handling (SEH), Vectored Exception Handling (VEH),
+# PE64 .pdata/.xdata unwind engine (RtlLookupFunctionEntry / RtlVirtualUnwind),
+# and Linux sigaction (SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGTRAP) -> Windows EXCEPTION_POINTERS
+# signal translation and live execution recovery.
+
+import "ntdll/nt_util" as u
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/seh_core" as seh_core
+import "ntdll/dll_domain" as dll_domain
+
+const exception_access_violation: U32 = 0xC0000005
+const exception_in_page_error: U32 = 0xC0000006
+const exception_illegal_instruction: U32 = 0xC000001D
+const exception_breakpoint: U32 = 0x80000003
+const exception_single_step: U32 = 0x80000004
+const exception_int_divide_by_zero: U32 = 0xC0000094
+const exception_flt_divide_by_zero: U32 = 0xC000008E
+const exception_noncontinuable: U32 = 0x00000001
+const exception_unwinding: U32 = 0x00000002
+const exception_exit_unwind: U32 = 0x00000004
+const exception_target_unwind: U32 = 0x00000040
+const status_unwind: U32 = 0xC0000027
+const status_longjump: U32 = 0x80000026
+const status_unwind_consolidate: U32 = 0x80000029
+
+const disp_continue_execution: U32 = 0
+const disp_continue_search: U32 = 1
+const disp_nested_exception: U32 = 2
+const disp_collided_unwind: U32 = 3
+
+const exception_continue_execution: I32 = -1
+const exception_continue_search: I32 = 0
+
+const unw_flag_nhandler: U8 = 0x0
+const unw_flag_ehandler: U8 = 0x1
+const unw_flag_uhandler: U8 = 0x2
+const unw_flag_chaininfo: U8 = 0x4
+
+const uwop_push_nonvol: U8 = 0
+const uwop_alloc_large: U8 = 1
+const uwop_alloc_small: U8 = 2
+const uwop_set_fpreg: U8 = 3
+const uwop_save_nonvol: U8 = 4
+const uwop_save_nonvol_far: U8 = 5
+const uwop_epilog: U8 = 6
+const uwop_save_xmm128: U8 = 8
+const uwop_save_xmm128_far: U8 = 9
+const uwop_push_machframe: U8 = 10
+
+const context_amd64: U32 = 0x00100000
+const context_control: U32 = 0x00100001
+const context_integer: U32 = 0x00100002
+const context_segments: U32 = 0x00100004
+const context_floating_point: U32 = 0x00100008
+const context_debug_registers: U32 = 0x00100010
+const context_full: U32 = 0x0010000B
+
+@[repr(C)]
+struct ExceptionRecord
+  exception_code: U32
+  exception_flags: U32
+  exception_record: Ptr[ExceptionRecord]?
+  exception_address: Usize
+  number_parameters: U32
+  pad0: U32
+  exception_information: StaticArray[Usize, 15]
+end
+
+@[repr(C)]
+struct JumpBuffer64
+  frame: U64
+  rbx: U64
+  rsp: U64
+  rbp: U64
+  rsi: U64
+  rdi: U64
+  r12: U64
+  r13: U64
+  r14: U64
+  r15: U64
+  rip: U64
+  mx_csr: U32
+  fp_csr: U16
+  spare: U16
+  xmm6_15: StaticArray[U8, 160]
+end
+
+static_assert(offsetof[JumpBuffer64, frame]() == 0x00, "JumpBuffer64.frame offset mismatch")
+static_assert(offsetof[JumpBuffer64, rip]() == 0x50, "JumpBuffer64.rip offset mismatch")
+static_assert(offsetof[JumpBuffer64, mx_csr]() == 0x58, "JumpBuffer64.mx_csr offset mismatch")
+static_assert(offsetof[JumpBuffer64, xmm6_15]() == 0x60, "JumpBuffer64.xmm6_15 offset mismatch")
+static_assert(sizeof[JumpBuffer64]() == 0x100, "JumpBuffer64 size mismatch")
+
+@[nogc]
+def jump_buffer64_default() -> JumpBuffer64
+  jb = JumpBuffer64 {}
+  jb.mx_csr = 0x1F80
+  jb.fp_csr = 0x027F
+  jb
+end
+
+@[repr(C)]
+@[align(16)]
+struct Context64
+  p1_home: U64
+  p2_home: U64
+  p3_home: U64
+  p4_home: U64
+  p5_home: U64
+  p6_home: U64
+  context_flags: U32
+  mx_csr: U32
+  seg_cs: U16
+  seg_ds: U16
+  seg_es: U16
+  seg_fs: U16
+  seg_gs: U16
+  seg_ss: U16
+  e_flags: U32
+  dr0: U64
+  dr1: U64
+  dr2: U64
+  dr3: U64
+  dr6: U64
+  dr7: U64
+  rax: U64
+  rcx: U64
+  rdx: U64
+  rbx: U64
+  rsp: U64
+  rbp: U64
+  rsi: U64
+  rdi: U64
+  r8: U64
+  r9: U64
+  r10: U64
+  r11: U64
+  r12: U64
+  r13: U64
+  r14: U64
+  r15: U64
+  rip: U64
+  flt_save: StaticArray[U8, 512]
+  vector_register: StaticArray[U8, 416]
+  vector_control: U64
+  debug_control: U64
+  last_branch_to_rip: U64
+  last_branch_from_rip: U64
+  last_exception_to_rip: U64
+  last_exception_from_rip: U64
+end
+
+static_assert(offsetof[Context64, context_flags]() == 0x30, "Context64.context_flags offset mismatch")
+static_assert(offsetof[Context64, e_flags]() == 0x44, "Context64.e_flags offset mismatch")
+static_assert(offsetof[Context64, rax]() == 0x78, "Context64.rax offset mismatch")
+static_assert(offsetof[Context64, rsp]() == 0x98, "Context64.rsp offset mismatch")
+static_assert(offsetof[Context64, rip]() == 0xF8, "Context64.rip offset mismatch")
+static_assert(offsetof[Context64, flt_save]() == 0x100, "Context64.flt_save offset mismatch")
+static_assert(sizeof[Context64]() == 1232, "Context64 total size must be 1232 bytes")
+
+@[nogc]
+def context64_default() -> Context64
+  c = Context64 {}
+  c.context_flags = context_full
+  c.mx_csr = 0x1F80
+  c.seg_cs = 0x33
+  c.seg_ds = 0x2B
+  c.seg_es = 0x2B
+  c.seg_fs = 0x53
+  c.seg_gs = 0x2B
+  c.seg_ss = 0x2B
+  c.e_flags = 0x202
+  c
+end
+
+@[nogc]
+def context64_gp_reg_ptr(ctx: Ptr[Context64], reg_idx: U8) -> Ptr[U64]
+  idx = reg_idx & 0xF
+  if idx == 0
+    return &ctx.rax
+  elsif idx == 1
+    return &ctx.rcx
+  elsif idx == 2
+    return &ctx.rdx
+  elsif idx == 3
+    return &ctx.rbx
+  elsif idx == 4
+    return &ctx.rsp
+  elsif idx == 5
+    return &ctx.rbp
+  elsif idx == 6
+    return &ctx.rsi
+  elsif idx == 7
+    return &ctx.rdi
+  elsif idx == 8
+    return &ctx.r8
+  elsif idx == 9
+    return &ctx.r9
+  elsif idx == 10
+    return &ctx.r10
+  elsif idx == 11
+    return &ctx.r11
+  elsif idx == 12
+    return &ctx.r12
+  elsif idx == 13
+    return &ctx.r13
+  elsif idx == 14
+    return &ctx.r14
+  end
+  &ctx.r15
+end
+
+@[repr(C)]
+struct RuntimeFunction
+  begin_address: U32
+  end_address: U32
+  unwind_data: U32
+end
+
+@[repr(C)]
+struct DispatcherContext
+  control_pc: U64
+  image_base: U64
+  function_entry: Ptr[RuntimeFunction]?
+  establisher_frame: U64
+  target_ip: U64
+  context_record: Ptr[Context64]?
+  language_handler: Ptr[Void]?
+  handler_data: Ptr[Void]?
+  history_table: Ptr[Void]?
+  scope_index: U32
+  fill0: U32
+end
+
+static_assert(sizeof[DispatcherContext]() == 0x50, "DispatcherContext size mismatch")
+
+@[repr(C)]
+struct ExceptionPointers
+  exception_record: Ptr[ExceptionRecord]
+  context_record: Ptr[Context64]
+end
+
+@[repr(C)]
+struct UnwindInfoHeader
+  version_and_flags: U8
+  size_of_prolog: U8
+  count_of_codes: U8
+  frame_register_and_offset: U8
+end
+
+@[repr(C)]
+struct UnwindCode
+  code_offset: U8
+  op_and_info: U8
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def call_exception_routine(hptr: Ptr[Void], rec: Ptr[ExceptionRecord], est: U64, ctx: Ptr[Context64], dc: Ptr[DispatcherContext]) -> U32
+  f = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[ExceptionRecord], U64, Ptr[Context64], Ptr[DispatcherContext]) -> U32](hptr)
+  f(rec, est, ctx, dc)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def call_exception_routine(hptr: Ptr[Void], rec: Ptr[ExceptionRecord], est: U64, ctx: Ptr[Context64], dc: Ptr[DispatcherContext]) -> U32
+  f = bitcast[@[nogc] Fn(Ptr[ExceptionRecord], U64, Ptr[Context64], Ptr[DispatcherContext]) -> U32](hptr)
+  f(rec, est, ctx, dc)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def call_veh_handler(hptr: Ptr[Void], ptrs: Ptr[ExceptionPointers]) -> I32
+  f = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[ExceptionPointers]) -> I32](hptr)
+  f(ptrs)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def call_veh_handler(hptr: Ptr[Void], ptrs: Ptr[ExceptionPointers]) -> I32
+  f = bitcast[@[nogc] Fn(Ptr[ExceptionPointers]) -> I32](hptr)
+  f(ptrs)
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def call_consolidate_cb(cb_ptr: Ptr[Void], er: Ptr[ExceptionRecord]) -> U64
+  f = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[ExceptionRecord]) -> U64](cb_ptr)
+  f(er)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def call_consolidate_cb(cb_ptr: Ptr[Void], er: Ptr[ExceptionRecord]) -> U64
+  f = bitcast[@[nogc] Fn(Ptr[ExceptionRecord]) -> U64](cb_ptr)
+  f(er)
+end
+
+# ============================================================================
+# Registered PE64 .pdata Tables & Dynamic Function Tables
+# ============================================================================
+
+struct FunctionTableEntry
+  in_use: Bool
+  image_base: Usize
+  image_size: Usize
+  entries_ptr: Ptr[RuntimeFunction]?
+  entry_count: Usize
+end
+
+const max_func_tables: Usize = 256
+g_func_tables: StaticArray[FunctionTableEntry, 256] = StaticArray[FunctionTableEntry, 256].zero()
+g_table_lock: U32 = 0
+
+@[nogc]
+def register_module_exception_table(image_base: Usize, image_size: Usize, pdata_rva: U32, pdata_size: U32) -> Void
+  rf_sz = sizeof[RuntimeFunction]()
+  if pdata_rva == 0 or pdata_size.to_usize < rf_sz
+    return
+  end
+  count = pdata_size.to_usize / rf_sz
+  ptr = bitcast[Ptr[RuntimeFunction]?](image_base + pdata_rva.to_usize)
+
+  u.spin_lock(&g_table_lock)
+  i: Usize = 0
+  while i < max_func_tables
+    if !g_func_tables[i].in_use
+      g_func_tables[i] = FunctionTableEntry {
+        in_use: true,
+        image_base: image_base,
+        image_size: image_size,
+        entries_ptr: ptr,
+        entry_count: count
+      }
+      u.spin_unlock(&g_table_lock)
+      return
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_table_lock)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_add_function_table(table: Ptr[RuntimeFunction]?, entry_count: U32, base_addr: Usize) -> U8
+  if table == nil or entry_count == 0
+    return 0
+  end
+  u.spin_lock(&g_table_lock)
+  i: Usize = 0
+  while i < max_func_tables
+    if !g_func_tables[i].in_use
+      max_sz: Usize = 0.to_usize - 1.to_usize
+      g_func_tables[i] = FunctionTableEntry {
+        in_use: true,
+        image_base: base_addr,
+        image_size: max_sz - base_addr,
+        entries_ptr: table,
+        entry_count: entry_count.to_usize
+      }
+      u.spin_unlock(&g_table_lock)
+      return 1
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_table_lock)
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_delete_function_table(table: Ptr[RuntimeFunction]?) -> U8
+  if table == nil
+    return 0
+  end
+  t_addr = bitcast[Usize](table)
+  u.spin_lock(&g_table_lock)
+  i: Usize = 0
+  while i < max_func_tables
+    if g_func_tables[i].in_use
+      ep = g_func_tables[i].entries_ptr
+      if ep != nil and bitcast[Usize](ep) == t_addr
+        g_func_tables[i].in_use = false
+        u.spin_unlock(&g_table_lock)
+        return 1
+      end
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_table_lock)
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_lookup_function_entry(control_pc: Usize, image_base_out: Ptr[Usize]?, _hist: Ptr[Void]?) -> Ptr[RuntimeFunction]?
+  u.spin_lock(&g_table_lock)
+  i: Usize = 0
+  while i < max_func_tables
+    if g_func_tables[i].in_use
+      ibase = g_func_tables[i].image_base
+      if control_pc >= ibase
+        rva_usize = control_pc - ibase
+        if rva_usize <= 0xFFFFFFFF
+          entries = g_func_tables[i].entries_ptr
+          if entries != nil
+            idx = seh_core.seh_lookup_pdata_index(bitcast[Ptr[U8]](entries), g_func_tables[i].entry_count, rva_usize.to_u32)
+            if idx >= 0
+              if image_base_out != nil
+                image_base_out.* = ibase
+              end
+              found = bitcast[Ptr[RuntimeFunction]?](bitcast[Usize](entries) + idx.to_usize * sizeof[RuntimeFunction]())
+              u.spin_unlock(&g_table_lock)
+              return found
+            end
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_table_lock)
+  if image_base_out != nil
+    image_base_out.* = 0
+  end
+  nil
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_virtual_unwind(
+  handler_type: U32,
+  image_base: Usize,
+  control_pc: Usize,
+  func_entry_opt: Ptr[RuntimeFunction]?,
+  ctx_opt: Ptr[Context64]?,
+  handler_data_out: Ptr[Ptr[Void]?]?,
+  establisher_frame_out: Ptr[Usize]?,
+  _ctx_ptrs: Ptr[Void]?
+) -> Ptr[Void]?
+  if ctx_opt == nil or func_entry_opt == nil
+    return nil
+  end
+  res = seh_core.seh_virtual_unwind(
+    handler_type,
+    image_base.to_u64,
+    control_pc.to_u64,
+    bitcast[U64](func_entry_opt),
+    bitcast[Ptr[U8]](ctx_opt)
+  )
+  if establisher_frame_out != nil
+    establisher_frame_out.* = res.establisher_frame.to_usize
+  end
+  if handler_data_out != nil
+    if res.handler_data_addr != 0
+      handler_data_out.* = bitcast[Ptr[Void]?](res.handler_data_addr.to_usize)
+    else
+      handler_data_out.* = nil
+    end
+  end
+  if res.handler_addr != 0
+    return bitcast[Ptr[Void]?](res.handler_addr.to_usize)
+  end
+  nil
+end
+
+# ============================================================================
+# Vectored Exception Handler (VEH) Registry & RaiseException
+# ============================================================================
+
+struct VehEntry
+  in_use: Bool
+  handler: Ptr[Void]?
+  cookie: Usize
+end
+
+const max_veh: Usize = 32
+g_veh_list: StaticArray[VehEntry, 32] = StaticArray[VehEntry, 32].zero()
+g_veh_count: Usize = 0
+g_next_veh_cookie: Usize = 0x7E000001
+g_veh_lock: U32 = 0
+
+@[callconv("win64")]
+@[nogc]
+def thunk_add_vectored_exception_handler(first: U32, handler: Ptr[Void]?) -> Usize
+  if handler == nil
+    return 0
+  end
+  u.spin_lock(&g_veh_lock)
+  if g_veh_count >= max_veh
+    u.spin_unlock(&g_veh_lock)
+    return 0
+  end
+  cookie = g_next_veh_cookie
+  g_next_veh_cookie += 1
+  if first != 0 and g_veh_count > 0
+    idx = g_veh_count
+    while idx > 0
+      g_veh_list[idx] = g_veh_list[idx - 1]
+      idx -= 1
+    end
+    g_veh_list[0] = VehEntry { in_use: true, handler: handler, cookie: cookie }
+  else
+    g_veh_list[g_veh_count] = VehEntry { in_use: true, handler: handler, cookie: cookie }
+  end
+  g_veh_count += 1
+  u.spin_unlock(&g_veh_lock)
+  cookie
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_remove_vectored_exception_handler(cookie: Usize) -> U32
+  u.spin_lock(&g_veh_lock)
+  i: Usize = 0
+  while i < g_veh_count
+    if g_veh_list[i].in_use and g_veh_list[i].cookie == cookie
+      j = i
+      while j + 1 < g_veh_count
+        g_veh_list[j] = g_veh_list[j + 1]
+        j += 1
+      end
+      g_veh_count -= 1
+      g_veh_list[g_veh_count] = VehEntry {}
+      u.spin_unlock(&g_veh_lock)
+      return 1
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_veh_lock)
+  0
+end
+
+@[nogc]
+def dispatch_exception(rec: Ptr[ExceptionRecord], ctx: Ptr[Context64]) -> Bool
+  ptrs = ExceptionPointers { exception_record: rec, context_record: ctx }
+  snap = StaticArray[Ptr[Void]?, 32].zero()
+  n: Usize = 0
+  u.spin_lock(&g_veh_lock)
+  i: Usize = 0
+  while i < g_veh_count
+    if g_veh_list[i].in_use
+      snap[n] = g_veh_list[i].handler
+      n += 1
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_veh_lock)
+
+  i = 0
+  while i < n
+    h = snap[i]
+    if h != nil
+      disp = call_veh_handler(bitcast[Ptr[Void]](h), &ptrs)
+      if disp == exception_continue_execution
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+@[thread_local]
+tls_active_exc_ctx: Ptr[Context64]? = nil
+@[thread_local]
+tls_consolidate_stack: StaticArray[Context64, 8] = StaticArray[Context64, 8].zero()
+@[thread_local]
+tls_consolidate_depth: Usize = 0
+
+@[cfg(arch = "x86_64")]
+@[callconv("naked")]
+@[nogc]
+def vodka_restore_context_asm(_ctx: Ptr[Context64]) -> Void
+  asm("movups 0x1A0(%rdi), %xmm0\nmovups 0x1B0(%rdi), %xmm1\nmovups 0x1C0(%rdi), %xmm2\nmovups 0x1D0(%rdi), %xmm3\nmovups 0x1E0(%rdi), %xmm4\nmovups 0x1F0(%rdi), %xmm5\nmovups 0x200(%rdi), %xmm6\nmovups 0x210(%rdi), %xmm7\nmovups 0x220(%rdi), %xmm8\nmovups 0x230(%rdi), %xmm9\nmovups 0x240(%rdi), %xmm10\nmovups 0x250(%rdi), %xmm11\nmovups 0x260(%rdi), %xmm12\nmovups 0x270(%rdi), %xmm13\nmovups 0x280(%rdi), %xmm14\nmovups 0x290(%rdi), %xmm15\nmovq 0x78(%rdi), %rax\nmovq 0x80(%rdi), %rcx\nmovq 0x88(%rdi), %rdx\nmovq 0x90(%rdi), %rbx\nmovq 0xA0(%rdi), %rbp\nmovq 0xA8(%rdi), %rsi\nmovq 0xB8(%rdi), %r8\nmovq 0xC0(%rdi), %r9\nmovq 0xC8(%rdi), %r10\nmovq 0xD0(%rdi), %r11\nmovq 0xD8(%rdi), %r12\nmovq 0xE0(%rdi), %r13\nmovq 0xE8(%rdi), %r14\nmovq 0xF0(%rdi), %r15\nmovq 0x98(%rdi), %rsp\npushq 0xF8(%rdi)\nmovq 0xB0(%rdi), %rdi\nret")
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def vodka_restore_context_asm(_ctx: Ptr[Context64]) -> Void
+  u._exit(127)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_restore_context(ctx_opt: Ptr[Context64]?, exc_opt: Ptr[ExceptionRecord]?) -> Void
+  if ctx_opt == nil
+    return
+  end
+  ctx = bitcast[Ptr[Context64]](ctx_opt)
+  tls_active_exc_ctx = nil
+  if exc_opt != nil
+    er = bitcast[Ptr[ExceptionRecord]](exc_opt)
+    if er.exception_code == status_longjump and er.number_parameters >= 1 and er.exception_information[0] != 0
+      seh_core.seh_apply_longjmp(bitcast[Ptr[U8]](ctx), bitcast[Ptr[U8]](er.exception_information[0]))
+    elsif er.exception_code == status_unwind_consolidate and er.number_parameters >= 1 and er.exception_information[0] != 0
+      cb_ptr = bitcast[Ptr[Void]](er.exception_information[0])
+      pushed = tls_consolidate_depth < 8
+      if pushed
+        tls_consolidate_stack[tls_consolidate_depth] = ctx.*
+        tls_consolidate_depth += 1
+      end
+      next_rip = call_consolidate_cb(cb_ptr, er)
+      if pushed and tls_consolidate_depth > 0
+        tls_consolidate_depth -= 1
+      end
+      ctx.rip = next_rip
+    end
+  end
+  while tls_consolidate_depth > 0 and tls_consolidate_stack[tls_consolidate_depth - 1].rsp <= ctx.rsp
+    tls_consolidate_depth -= 1
+  end
+  if Target.arch == "x86_64"
+    vodka_restore_context_asm(ctx)
+  end
+end
+
+@[cfg(arch = "x86_64")]
+@[callconv("naked")]
+@[nogc]
+def thunk_rtl_capture_context_entry() -> Void
+  asm("movq %rax, 0x78(%rcx)\nmovq %rcx, 0x80(%rcx)\nmovq %rdx, 0x88(%rcx)\nmovq %rbx, 0x90(%rcx)\nleaq 8(%rsp), %rax\nmovq %rax, 0x98(%rcx)\nmovq %rbp, 0xA0(%rcx)\nmovq %rsi, 0xA8(%rcx)\nmovq %rdi, 0xB0(%rcx)\nmovq %r8, 0xB8(%rcx)\nmovq %r9, 0xC0(%rcx)\nmovq %r10, 0xC8(%rcx)\nmovq %r11, 0xD0(%rcx)\nmovq %r12, 0xD8(%rcx)\nmovq %r13, 0xE0(%rcx)\nmovq %r14, 0xE8(%rcx)\nmovq %r15, 0xF0(%rcx)\nmovq (%rsp), %rax\nmovq %rax, 0xF8(%rcx)\npushfq\npopq %rax\nmovl %eax, 0x44(%rcx)\nmovl $$0x0010000F, 0x30(%rcx)\nmovups %xmm0, 0x1A0(%rcx)\nmovups %xmm1, 0x1B0(%rcx)\nmovups %xmm2, 0x1C0(%rcx)\nmovups %xmm3, 0x1D0(%rcx)\nmovups %xmm4, 0x1E0(%rcx)\nmovups %xmm5, 0x1F0(%rcx)\nmovups %xmm6, 0x200(%rcx)\nmovups %xmm7, 0x210(%rcx)\nmovups %xmm8, 0x220(%rcx)\nmovups %xmm9, 0x230(%rcx)\nmovups %xmm10, 0x240(%rcx)\nmovups %xmm11, 0x250(%rcx)\nmovups %xmm12, 0x260(%rcx)\nmovups %xmm13, 0x270(%rcx)\nmovups %xmm14, 0x280(%rcx)\nmovups %xmm15, 0x290(%rcx)\nmovq 0x78(%rcx), %rax\nret")
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_capture_context_entry() -> Void
+  return
+end
+
+@[nogc]
+def rtl_dispatch_exception(rec: Ptr[ExceptionRecord], orig_ctx: Ptr[Context64]) -> Bool
+  prev_active = tls_active_exc_ctx
+  tls_active_exc_ctx = orig_ctx
+
+  walk_ctx = orig_ctx.*
+  cons_idx = tls_consolidate_depth
+  depth: Usize = 0
+  while depth < 256
+    depth += 1
+    if walk_ctx.rip < 0x10000 or walk_ctx.rsp < 0x10000
+      break
+    end
+    img_base: Usize = 0
+    frame_pc = walk_ctx.rip.to_usize
+    rf = thunk_rtl_lookup_function_entry(frame_pc, &img_base, nil)
+    if rf == nil
+      if cons_idx > 0
+        cons_idx -= 1
+        walk_ctx = tls_consolidate_stack[cons_idx]
+        next
+      end
+      ret_ptr = bitcast[Ptr[U64]](walk_ctx.rsp.to_usize)
+      walk_ctx.rip = ret_ptr.*
+      walk_ctx.rsp += 8
+      next
+    end
+    handler_data: Ptr[Void]? = nil
+    establisher: Usize = 0
+    handler_raw = thunk_rtl_virtual_unwind(
+      unw_flag_ehandler.to_u32,
+      img_base,
+      frame_pc,
+      rf,
+      &walk_ctx,
+      &handler_data,
+      &establisher,
+      nil
+    )
+    if handler_raw != nil
+      dc = DispatcherContext {
+        control_pc: frame_pc.to_u64,
+        image_base: img_base.to_u64,
+        function_entry: rf,
+        establisher_frame: establisher.to_u64,
+        target_ip: 0,
+        context_record: &walk_ctx,
+        language_handler: handler_raw,
+        handler_data: handler_data,
+        history_table: nil,
+        scope_index: 0,
+        fill0: 0
+      }
+      disp = call_exception_routine(bitcast[Ptr[Void]](handler_raw), rec, establisher.to_u64, orig_ctx, &dc)
+      if disp == disp_continue_execution
+        tls_active_exc_ctx = prev_active
+        return true
+      end
+    end
+  end
+  tls_active_exc_ctx = prev_active
+  false
+end
+
+@[repr(C)]
+struct UnwindExArgs
+  target_frame: U64
+  target_ip: U64
+  exc_rec: Ptr[ExceptionRecord]?
+  return_value: U64
+  ctx_rec: Ptr[Context64]?
+  history_table: Ptr[Void]?
+end
+
+@[export("vodkaRtlUnwindExImpl")]
+@[used]
+@[nogc]
+def vodka_rtl_unwind_ex_impl(args: Ptr[UnwindExArgs], captured_ctx: Ptr[Context64]) -> Void
+  local_rec = ExceptionRecord {}
+  local_rec.exception_code = status_unwind
+  local_rec.exception_flags = 0
+  local_rec.exception_address = captured_ctx.rip.to_usize
+  local_rec.number_parameters = 0
+
+  rec = &local_rec
+  if args.exc_rec != nil
+    rec = bitcast[Ptr[ExceptionRecord]](args.exc_rec)
+  end
+  rec.exception_flags |= exception_unwinding
+  if args.target_frame == 0
+    rec.exception_flags |= exception_exit_unwind
+  end
+
+  cur_ctx = captured_ctx.*
+  bridged_to_exc = false
+  cons_idx = tls_consolidate_depth
+  depth: Usize = 0
+
+  while depth < 256
+    depth += 1
+    if cur_ctx.rip < 0x10000 or cur_ctx.rsp < 0x10000
+      break
+    end
+    img_base: Usize = 0
+    frame_pc = cur_ctx.rip.to_usize
+    rf = thunk_rtl_lookup_function_entry(frame_pc, &img_base, args.history_table)
+    if rf == nil
+      if !bridged_to_exc and tls_active_exc_ctx != nil
+        cur_ctx = bitcast[Ptr[Context64]](tls_active_exc_ctx).*
+        bridged_to_exc = true
+        next
+      end
+      if cons_idx > 0
+        cons_idx -= 1
+        cur_ctx = tls_consolidate_stack[cons_idx]
+        next
+      end
+      if args.target_frame != 0 and cur_ctx.rsp >= args.target_frame
+        break
+      end
+      ret_ptr = bitcast[Ptr[U64]](cur_ctx.rsp.to_usize)
+      cur_ctx.rip = ret_ptr.*
+      cur_ctx.rsp += 8
+      next
+    end
+
+    next_ctx = cur_ctx
+    handler_data: Ptr[Void]? = nil
+    establisher: Usize = 0
+    handler_raw = thunk_rtl_virtual_unwind(
+      unw_flag_uhandler.to_u32,
+      img_base,
+      frame_pc,
+      rf,
+      &next_ctx,
+      &handler_data,
+      &establisher,
+      nil
+    )
+
+    est64 = establisher.to_u64
+    if args.target_frame != 0 and est64 > args.target_frame
+      break
+    end
+    is_target = args.target_frame != 0 and est64 == args.target_frame
+    if is_target
+      rec.exception_flags |= exception_target_unwind
+    end
+
+    if handler_raw != nil
+      ctx_for_cb = &next_ctx
+      if is_target
+        ctx_for_cb = &cur_ctx
+      end
+      dc = DispatcherContext {
+        control_pc: frame_pc.to_u64,
+        image_base: img_base.to_u64,
+        function_entry: rf,
+        establisher_frame: est64,
+        target_ip: args.target_ip,
+        context_record: ctx_for_cb,
+        language_handler: handler_raw,
+        handler_data: handler_data,
+        history_table: args.history_table,
+        scope_index: 0,
+        fill0: 0
+      }
+      _ = call_exception_routine(bitcast[Ptr[Void]](handler_raw), rec, est64, ctx_for_cb, &dc)
+    end
+
+    if is_target
+      restore_ctx = cur_ctx
+      restore_ctx.rax = args.return_value
+      if rec.exception_code != status_unwind_consolidate
+        restore_ctx.rip = args.target_ip
+      end
+      target_c = &restore_ctx
+      if args.ctx_rec != nil
+        out_c = bitcast[Ptr[Context64]](args.ctx_rec)
+        out_c.* = restore_ctx
+        target_c = out_c
+      end
+      thunk_rtl_restore_context(target_c, rec)
+      return
+    end
+
+    cur_ctx = next_ctx
+  end
+
+  cur_ctx.rax = args.return_value
+  if rec.exception_code != status_unwind_consolidate and args.target_ip != 0
+    cur_ctx.rip = args.target_ip
+  end
+  fb_c = &cur_ctx
+  if args.ctx_rec != nil
+    out_c = bitcast[Ptr[Context64]](args.ctx_rec)
+    out_c.* = cur_ctx
+    fb_c = out_c
+  end
+  thunk_rtl_restore_context(fb_c, rec)
+end
+
+@[cfg(arch = "x86_64")]
+@[callconv("naked")]
+@[nogc]
+def thunk_rtl_unwind_ex_entry() -> Void
+  asm("subq $$0x538, %rsp\nmovq %rcx, 0x00(%rsp)\nmovq %rdx, 0x08(%rsp)\nmovq %r8, 0x10(%rsp)\nmovq %r9, 0x18(%rsp)\nmovq 0x560(%rsp), %rax\nmovq %rax, 0x20(%rsp)\nmovq 0x568(%rsp), %rax\nmovq %rax, 0x28(%rsp)\nmovq %rax, 0xA8(%rsp)\nmovq %rcx, 0xB0(%rsp)\nmovq %rdx, 0xB8(%rsp)\nmovq %rbx, 0xC0(%rsp)\nleaq 0x540(%rsp), %rax\nmovq %rax, 0xC8(%rsp)\nmovq %rbp, 0xD0(%rsp)\nmovq %rsi, 0xD8(%rsp)\nmovq %rdi, 0xE0(%rsp)\nmovq %r8, 0xE8(%rsp)\nmovq %r9, 0xF0(%rsp)\nmovq %r10, 0xF8(%rsp)\nmovq %r11, 0x100(%rsp)\nmovq %r12, 0x108(%rsp)\nmovq %r13, 0x110(%rsp)\nmovq %r14, 0x118(%rsp)\nmovq %r15, 0x120(%rsp)\nmovq 0x538(%rsp), %rax\nmovq %rax, 0x128(%rsp)\npushfq\npopq %rax\nmovl %eax, 0x74(%rsp)\nmovl $$0x0010000F, 0x60(%rsp)\nmovups %xmm0, 0x1D0(%rsp)\nmovups %xmm1, 0x1E0(%rsp)\nmovups %xmm2, 0x1F0(%rsp)\nmovups %xmm3, 0x200(%rsp)\nmovups %xmm4, 0x210(%rsp)\nmovups %xmm5, 0x220(%rsp)\nmovups %xmm6, 0x230(%rsp)\nmovups %xmm7, 0x240(%rsp)\nmovups %xmm8, 0x250(%rsp)\nmovups %xmm9, 0x260(%rsp)\nmovups %xmm10, 0x270(%rsp)\nmovups %xmm11, 0x280(%rsp)\nmovups %xmm12, 0x290(%rsp)\nmovups %xmm13, 0x2A0(%rsp)\nmovups %xmm14, 0x2B0(%rsp)\nmovups %xmm15, 0x2C0(%rsp)\nmovq %rsp, %rdi\nleaq 0x30(%rsp), %rsi\ncall vodkaRtlUnwindExImpl@PLT\nmovq 0xC0(%rsp), %rbx\nmovq 0xD0(%rsp), %rbp\nmovq 0xD8(%rsp), %rsi\nmovq 0xE0(%rsp), %rdi\nmovq 0x108(%rsp), %r12\nmovq 0x110(%rsp), %r13\nmovq 0x118(%rsp), %r14\nmovq 0x120(%rsp), %r15\nmovups 0x230(%rsp), %xmm6\nmovups 0x240(%rsp), %xmm7\nmovups 0x250(%rsp), %xmm8\nmovups 0x260(%rsp), %xmm9\nmovups 0x270(%rsp), %xmm10\nmovups 0x280(%rsp), %xmm11\nmovups 0x290(%rsp), %xmm12\nmovups 0x2A0(%rsp), %xmm13\nmovups 0x2B0(%rsp), %xmm14\nmovups 0x2C0(%rsp), %xmm15\naddq $$0x538, %rsp\nret")
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_unwind_ex_entry() -> Void
+  return
+end
+
+@[cfg(arch = "x86_64")]
+@[callconv("naked")]
+@[nogc]
+def thunk_rtl_unwind_entry() -> Void
+  asm("subq $$0x538, %rsp\nmovq %rcx, 0x00(%rsp)\nmovq %rdx, 0x08(%rsp)\nmovq %r8, 0x10(%rsp)\nmovq %r9, 0x18(%rsp)\nmovq $$0, 0x20(%rsp)\nmovq $$0, 0x28(%rsp)\nmovq %rax, 0xA8(%rsp)\nmovq %rcx, 0xB0(%rsp)\nmovq %rdx, 0xB8(%rsp)\nmovq %rbx, 0xC0(%rsp)\nleaq 0x540(%rsp), %rax\nmovq %rax, 0xC8(%rsp)\nmovq %rbp, 0xD0(%rsp)\nmovq %rsi, 0xD8(%rsp)\nmovq %rdi, 0xE0(%rsp)\nmovq %r8, 0xE8(%rsp)\nmovq %r9, 0xF0(%rsp)\nmovq %r10, 0xF8(%rsp)\nmovq %r11, 0x100(%rsp)\nmovq %r12, 0x108(%rsp)\nmovq %r13, 0x110(%rsp)\nmovq %r14, 0x118(%rsp)\nmovq %r15, 0x120(%rsp)\nmovq 0x538(%rsp), %rax\nmovq %rax, 0x128(%rsp)\npushfq\npopq %rax\nmovl %eax, 0x74(%rsp)\nmovl $$0x0010000F, 0x60(%rsp)\nmovups %xmm0, 0x1D0(%rsp)\nmovups %xmm1, 0x1E0(%rsp)\nmovups %xmm2, 0x1F0(%rsp)\nmovups %xmm3, 0x200(%rsp)\nmovups %xmm4, 0x210(%rsp)\nmovups %xmm5, 0x220(%rsp)\nmovups %xmm6, 0x230(%rsp)\nmovups %xmm7, 0x240(%rsp)\nmovups %xmm8, 0x250(%rsp)\nmovups %xmm9, 0x260(%rsp)\nmovups %xmm10, 0x270(%rsp)\nmovups %xmm11, 0x280(%rsp)\nmovups %xmm12, 0x290(%rsp)\nmovups %xmm13, 0x2A0(%rsp)\nmovups %xmm14, 0x2B0(%rsp)\nmovups %xmm15, 0x2C0(%rsp)\nmovq %rsp, %rdi\nleaq 0x30(%rsp), %rsi\ncall vodkaRtlUnwindExImpl@PLT\nmovq 0xC0(%rsp), %rbx\nmovq 0xD0(%rsp), %rbp\nmovq 0xD8(%rsp), %rsi\nmovq 0xE0(%rsp), %rdi\nmovq 0x108(%rsp), %r12\nmovq 0x110(%rsp), %r13\nmovq 0x118(%rsp), %r14\nmovq 0x120(%rsp), %r15\nmovups 0x230(%rsp), %xmm6\nmovups 0x240(%rsp), %xmm7\nmovups 0x250(%rsp), %xmm8\nmovups 0x260(%rsp), %xmm9\nmovups 0x270(%rsp), %xmm10\nmovups 0x280(%rsp), %xmm11\nmovups 0x290(%rsp), %xmm12\nmovups 0x2A0(%rsp), %xmm13\nmovups 0x2B0(%rsp), %xmm14\nmovups 0x2C0(%rsp), %xmm15\naddq $$0x538, %rsp\nret")
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_unwind_entry() -> Void
+  return
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def capture_win64_context(ctx: Ptr[Context64]) -> Void
+  cap_addr = bitcast[Usize](&thunk_rtl_capture_context_entry)
+  raw = (&cap_addr).volatile_load()
+  cap = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Context64]) -> Void](raw)
+  cap(ctx)
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[nogc]
+def capture_win64_context(_ctx: Ptr[Context64]) -> Void
+  return
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_rtl_unwind(target_frame: Usize, target_ip: Usize, exc_rec: Ptr[ExceptionRecord]?, return_value: Usize) -> Void
+  if Target.arch == "x86_64"
+    ctx = context64_default()
+    capture_win64_context(&ctx)
+    args = UnwindExArgs {
+      target_frame: target_frame.to_u64,
+      target_ip: target_ip.to_u64,
+      exc_rec: exc_rec,
+      return_value: return_value.to_u64,
+      ctx_rec: nil,
+      history_table: nil
+    }
+    vodka_rtl_unwind_ex_impl(&args, &ctx)
+  end
+end
+
+@[repr(C)]
+struct RaiseExcArgs
+  code: U64
+  flags: U64
+  num_args: U64
+  args: Ptr[Usize]?
+end
+
+@[export("vodkaRaiseExceptionImpl")]
+@[used]
+@[nogc]
+def vodka_raise_exception_impl(a: Ptr[RaiseExcArgs], ctx: Ptr[Context64]) -> Void
+  code = (a.code & 0xFFFFFFFF).to_u32
+  flags = (a.flags & 0xFFFFFFFF).to_u32
+  num_args = (a.num_args & 0xFFFFFFFF).to_u32
+  if u.getenv("VODKA_TRACE_API".cstr) != nil
+    u.write_str_fd(2, "vodka-api: RaiseException(code=0x")
+    u.write_u64_hex_fd(2, code.to_u64)
+    u.write_str_fd(2, ", flags=0x")
+    u.write_u64_hex_fd(2, flags.to_u64)
+    u.write_str_fd(2, ", nargs=")
+    u.write_u64_dec_fd(2, num_args.to_u64)
+    u.write_str_fd(2, ", rip=0x")
+    u.write_u64_hex_fd(2, ctx.rip)
+    u.write_str_fd(2, ")\n")
+  end
+  # MS_VC_EXCEPTION (MSVC SetThreadName debugger notification): continue cleanly.
+  if code == 0x406D1388
+    return
+  end
+  nparams = num_args
+  if nparams > 15
+    nparams = 15
+  end
+  rec = ExceptionRecord {}
+  rec.exception_code = code
+  rec.exception_flags = flags
+  rec.exception_address = ctx.rip.to_usize
+  rec.number_parameters = nparams
+  if a.args != nil
+    arr = bitcast[Ptr[Usize]](a.args)
+    i: Usize = 0
+    while i < nparams.to_usize
+      rec.exception_information[i] = arr[i]
+      i += 1
+    end
+  end
+  if dispatch_exception(&rec, ctx)
+    thunk_rtl_restore_context(ctx, nil)
+    return
+  end
+  if rtl_dispatch_exception(&rec, ctx)
+    thunk_rtl_restore_context(ctx, nil)
+  end
+end
+
+@[cfg(arch = "x86_64")]
+@[callconv("naked")]
+@[nogc]
+def thunk_raise_exception_entry() -> Void
+  asm("subq $$0x538, %rsp\nmovq %rcx, 0x00(%rsp)\nmovq %rdx, 0x08(%rsp)\nmovq %r8, 0x10(%rsp)\nmovq %r9, 0x18(%rsp)\nmovq %rax, 0xA8(%rsp)\nmovq %rcx, 0xB0(%rsp)\nmovq %rdx, 0xB8(%rsp)\nmovq %rbx, 0xC0(%rsp)\nleaq 0x540(%rsp), %rax\nmovq %rax, 0xC8(%rsp)\nmovq %rbp, 0xD0(%rsp)\nmovq %rsi, 0xD8(%rsp)\nmovq %rdi, 0xE0(%rsp)\nmovq %r8, 0xE8(%rsp)\nmovq %r9, 0xF0(%rsp)\nmovq %r10, 0xF8(%rsp)\nmovq %r11, 0x100(%rsp)\nmovq %r12, 0x108(%rsp)\nmovq %r13, 0x110(%rsp)\nmovq %r14, 0x118(%rsp)\nmovq %r15, 0x120(%rsp)\nmovq 0x538(%rsp), %rax\nmovq %rax, 0x128(%rsp)\npushfq\npopq %rax\nmovl %eax, 0x74(%rsp)\nmovl $$0x0010000F, 0x60(%rsp)\nmovups %xmm0, 0x1D0(%rsp)\nmovups %xmm1, 0x1E0(%rsp)\nmovups %xmm2, 0x1F0(%rsp)\nmovups %xmm3, 0x200(%rsp)\nmovups %xmm4, 0x210(%rsp)\nmovups %xmm5, 0x220(%rsp)\nmovups %xmm6, 0x230(%rsp)\nmovups %xmm7, 0x240(%rsp)\nmovups %xmm8, 0x250(%rsp)\nmovups %xmm9, 0x260(%rsp)\nmovups %xmm10, 0x270(%rsp)\nmovups %xmm11, 0x280(%rsp)\nmovups %xmm12, 0x290(%rsp)\nmovups %xmm13, 0x2A0(%rsp)\nmovups %xmm14, 0x2B0(%rsp)\nmovups %xmm15, 0x2C0(%rsp)\nmovq %rsp, %rdi\nleaq 0x30(%rsp), %rsi\ncall vodkaRaiseExceptionImpl@PLT\nmovq 0xC0(%rsp), %rbx\nmovq 0xD0(%rsp), %rbp\nmovq 0xD8(%rsp), %rsi\nmovq 0xE0(%rsp), %rdi\nmovq 0x108(%rsp), %r12\nmovq 0x110(%rsp), %r13\nmovq 0x118(%rsp), %r14\nmovq 0x120(%rsp), %r15\nmovups 0x230(%rsp), %xmm6\nmovups 0x240(%rsp), %xmm7\nmovups 0x250(%rsp), %xmm8\nmovups 0x260(%rsp), %xmm9\nmovups 0x270(%rsp), %xmm10\nmovups 0x280(%rsp), %xmm11\nmovups 0x290(%rsp), %xmm12\nmovups 0x2A0(%rsp), %xmm13\nmovups 0x2B0(%rsp), %xmm14\nmovups 0x2C0(%rsp), %xmm15\naddq $$0x538, %rsp\nret")
+end
+
+@[cfg(not(arch = "x86_64"))]
+@[callconv("win64")]
+@[nogc]
+def thunk_raise_exception_entry() -> Void
+  return
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_raise_exception(code: U32, flags: U32, num_args: U32, args: Ptr[Usize]?) -> Void
+  if u.getenv("VODKA_TRACE_API".cstr) != nil
+    u.write_str_fd(2, "vodka-api: RaiseException(code=0x")
+    u.write_u64_hex_fd(2, code.to_u64)
+    u.write_str_fd(2, ", flags=0x")
+    u.write_u64_hex_fd(2, flags.to_u64)
+    u.write_str_fd(2, ", nargs=")
+    u.write_u64_dec_fd(2, num_args.to_u64)
+    u.write_str_fd(2, ")\n")
+  end
+  nparams = num_args
+  if nparams > 15
+    nparams = 15
+  end
+  ctx = context64_default()
+  capture_win64_context(&ctx)
+  rec = ExceptionRecord {}
+  rec.exception_code = code
+  rec.exception_flags = flags
+  rec.exception_address = ctx.rip.to_usize
+  rec.number_parameters = nparams
+  if args != nil
+    arr = bitcast[Ptr[Usize]](args)
+    i: Usize = 0
+    while i < nparams.to_usize
+      rec.exception_information[i] = arr[i]
+      i += 1
+    end
+  end
+  _ = dispatch_exception(&rec, &ctx)
+end
+
+# ============================================================================
+# Linux x86_64 sigaction (SA_SIGINFO) -> Windows SEH/VEH Signal Bridge
+# ============================================================================
+
+const posix_sigill: I32 = 4
+const posix_sigtrap: I32 = 5
+const posix_sigbus: I32 = 7
+const posix_sigfpe: I32 = 8
+const posix_sigsegv: I32 = 11
+const posix_sa_siginfo: I32 = 4
+const posix_sa_nodefer: I32 = 0x40000000
+
+@[repr(C)]
+struct SigSet
+  val: StaticArray[U64, 16]
+end
+
+@[repr(C)]
+struct SigInfo
+  si_signo: I32
+  si_errno: I32
+  si_code: I32
+  pad0: I32
+  si_addr: Ptr[Void]?
+  rest: StaticArray[U8, 104]
+end
+
+static_assert(sizeof[SigInfo]() == 128, "SigInfo size mismatch")
+
+@[repr(C)]
+struct LinuxUContext64
+  uc_flags: U64
+  uc_link: Ptr[Void]?
+  ss_sp: Ptr[Void]?
+  ss_flags: I32
+  pad0: I32
+  ss_size: Usize
+  gregs: StaticArray[I64, 23]
+  fpregs: Ptr[U8]?
+end
+
+static_assert(offsetof[LinuxUContext64, gregs]() == 40, "LinuxUContext64.gregs offset mismatch")
+
+const reg_r8: Usize = 0
+const reg_r9: Usize = 1
+const reg_r10: Usize = 2
+const reg_r11: Usize = 3
+const reg_r12: Usize = 4
+const reg_r13: Usize = 5
+const reg_r14: Usize = 6
+const reg_r15: Usize = 7
+const reg_rdi: Usize = 8
+const reg_rsi: Usize = 9
+const reg_rbp: Usize = 10
+const reg_rbx: Usize = 11
+const reg_rdx: Usize = 12
+const reg_rax: Usize = 13
+const reg_rcx: Usize = 14
+const reg_rsp: Usize = 15
+const reg_rip: Usize = 16
+const reg_efl: Usize = 17
+const reg_err: Usize = 19
+const reg_cr2: Usize = 22
+
+@[repr(C)]
+struct SigAction
+  sa_sigaction: Ptr[Void]?
+  sa_mask: SigSet
+  sa_flags: I32
+  pad0: I32
+  sa_restorer: Ptr[Void]?
+end
+
+static_assert(sizeof[SigAction]() == 152, "SigAction size mismatch")
+
+@[nogc]
+def dump_maps_near(target_addr: Usize) -> Void
+  fd = u.open("/proc/self/maps".cstr, 0, 0)
+  if fd < 0
+    return
+  end
+  line_buf = StaticArray[U8, 512].zero()
+  line_len: Usize = 0
+  chunk = StaticArray[U8, 4096].zero()
+  while true
+    n = u.read(fd, &chunk[0], 4096)
+    if n <= 0
+      break
+    end
+    i: Usize = 0
+    un = n.to_usize
+    while i < un
+      c = chunk[i]
+      if c == 10
+        dash = u.find_byte(bitcast[Ptr[U8]?](&line_buf[0]), line_len, 45)
+        if dash != nil
+          d_idx = dash
+          sp_opt = u.find_byte(bitcast[Ptr[U8]?](&line_buf[d_idx + 1]), line_len - (d_idx + 1), 32)
+          if sp_opt != nil
+            s_addr = u.parse_u64_hex(&line_buf[0], d_idx) ?? 0
+            e_addr = u.parse_u64_hex(&line_buf[d_idx + 1], sp_opt) ?? 0
+            ta = target_addr.to_u64
+            if e_addr > s_addr and ((ta >= s_addr and ta < e_addr) or (ta + 0x20000 >= s_addr and ta <= e_addr + 0x20000))
+              u.write_str_fd(2, "  maps: ")
+              u.write_bytes_fd(2, bitcast[Ptr[U8]?](&line_buf[0]), line_len)
+              u.write_str_fd(2, "\n")
+            end
+          end
+        end
+        line_len = 0
+      elsif line_len < 512
+        line_buf[line_len] = c
+        line_len += 1
+      end
+      i += 1
+    end
+  end
+  _ = u.close(fd)
+end
+
+g_last_thunk_name: Ptr[U8]? = nil
+g_signals_installed: Bool = false
+g_handled_sig_count: U64 = 0
+
+@[nogc]
+def write_addr_with_desc(label: String, addr: U64) -> Void
+  buf = StaticArray[U8, 128].zero()
+  dlen = rt_hooks.describe_address(addr, &buf[0], 128)
+  u.write_str_fd(2, label)
+  u.write_str_fd(2, "=0x")
+  u.write_u64_hex_fd(2, addr)
+  u.write_str_fd(2, "(")
+  if dlen > 0
+    u.write_bytes_fd(2, bitcast[Ptr[U8]?](&buf[0]), dlen)
+  else
+    u.write_str_fd(2, "unknown")
+  end
+  u.write_str_fd(2, ")")
+end
+
+@[nogc]
+def any_trace_enabled() -> Bool
+  if u.getenv("VODKA_TRACE_API".cstr) != nil
+    return true
+  end
+  if u.getenv("VODKA_TRACE_THUNK".cstr) != nil
+    return true
+  end
+  if u.getenv("VODKA_TRACE_SHUTDOWN".cstr) != nil
+    return true
+  end
+  u.getenv("BITTERS_TRACE".cstr) != nil
+end
+
+@[nogc]
+def linux_signal_handler(sig: I32, info: Ptr[SigInfo], uctx_raw: Ptr[Void]?) -> Void
+  if Target.arch != "x86_64" or uctx_raw == nil
+    u._exit(128 + sig)
+    return
+  end
+  uc = bitcast[Ptr[LinuxUContext64]](uctx_raw)
+  if sig == 15
+    if any_trace_enabled()
+      rip = bitcast[U64](uc.gregs[reg_rip])
+      r12 = bitcast[U64](uc.gregs[reg_r12])
+      r14 = bitcast[U64](uc.gregs[reg_r14])
+      u.write_str_fd(2, "vodka-seh: SIGTERM rip=0x")
+      u.write_u64_hex_fd(2, rip)
+      u.write_str_fd(2, " rsp=0x")
+      u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_rsp]))
+      u.write_str_fd(2, " rcx=0x")
+      u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_rcx]))
+      u.write_str_fd(2, " rdi=0x")
+      u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_rdi]))
+      u.write_str_fd(2, " r12=0x")
+      u.write_u64_hex_fd(2, r12)
+      u.write_str_fd(2, " r13=0x")
+      u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_r13]))
+      u.write_str_fd(2, " r14=0x")
+      u.write_u64_hex_fd(2, r14)
+      u.write_str_fd(2, " r15=0x")
+      u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_r15]))
+      u.write_str_fd(2, " handled_sigs=")
+      u.write_u64_dec_fd(2, (&g_handled_sig_count).atomic_load(u.ord_monotonic))
+      u.write_str_fd(2, " last_thunk=")
+      if g_last_thunk_name != nil
+        u.write_cstr_fd(2, g_last_thunk_name)
+      else
+        u.write_str_fd(2, "<none>")
+      end
+      u.write_str_fd(2, "\n")
+      dump_maps_near(rip.to_usize)
+      if r12 >= 0x10000
+        dump_maps_near(r12.to_usize)
+      end
+      if r14 >= 0x10000 and r14 != r12
+        dump_maps_near(r14.to_usize)
+      end
+    end
+    u._exit(143)
+    return
+  end
+
+  win_code: U32 = exception_access_violation
+  if sig == posix_sigfpe
+    win_code = exception_int_divide_by_zero
+  elsif sig == posix_sigill
+    win_code = exception_illegal_instruction
+  elsif sig == posix_sigtrap
+    win_code = exception_breakpoint
+  end
+
+  ctx = context64_default()
+  ctx.context_flags = context_full | context_segments | context_debug_registers
+  ctx.rax = bitcast[U64](uc.gregs[reg_rax])
+  ctx.rcx = bitcast[U64](uc.gregs[reg_rcx])
+  ctx.rdx = bitcast[U64](uc.gregs[reg_rdx])
+  ctx.rbx = bitcast[U64](uc.gregs[reg_rbx])
+  ctx.rsp = bitcast[U64](uc.gregs[reg_rsp])
+  ctx.rbp = bitcast[U64](uc.gregs[reg_rbp])
+  ctx.rsi = bitcast[U64](uc.gregs[reg_rsi])
+  ctx.rdi = bitcast[U64](uc.gregs[reg_rdi])
+  ctx.r8 = bitcast[U64](uc.gregs[reg_r8])
+  ctx.r9 = bitcast[U64](uc.gregs[reg_r9])
+  ctx.r10 = bitcast[U64](uc.gregs[reg_r10])
+  ctx.r11 = bitcast[U64](uc.gregs[reg_r11])
+  ctx.r12 = bitcast[U64](uc.gregs[reg_r12])
+  ctx.r13 = bitcast[U64](uc.gregs[reg_r13])
+  ctx.r14 = bitcast[U64](uc.gregs[reg_r14])
+  ctx.r15 = bitcast[U64](uc.gregs[reg_r15])
+  ctx.rip = bitcast[U64](uc.gregs[reg_rip])
+  ctx.e_flags = (bitcast[U64](uc.gregs[reg_efl]) & 0xFFFFFFFF).to_u32
+  if uc.fpregs != nil
+    u.copy_bytes(&ctx.flt_save[0], bitcast[Ptr[U8]](uc.fpregs), 512)
+  end
+
+  is_int2d = false
+  err_reg = bitcast[U64](uc.gregs[reg_err])
+  if sig == posix_sigsegv and info.si_code == 128 and (err_reg & 0xFFFF) == 0x16A and ctx.rip >= 0x10000
+    insn = bitcast[Ptr[U8]](ctx.rip.to_usize)
+    if insn[0] == 0xCD and insn[1] == 0x2D
+      is_int2d = true
+      ctx.rip += 2
+      win_code = exception_breakpoint
+    end
+  elsif sig == posix_sigtrap
+    trap_trace: I32 = 2
+    is_icebp = false
+    if ctx.rip > 0x10000
+      prev_insn = bitcast[Ptr[U8]]((ctx.rip - 1).to_usize)
+      is_icebp = prev_insn[0] == 0xF1
+    end
+    if info.si_code == trap_trace or is_icebp
+      win_code = exception_single_step
+    elsif ctx.rip > 0x10000
+      ctx.rip -= 1
+    end
+  end
+
+  rec = ExceptionRecord {}
+  rec.exception_code = win_code
+  rec.exception_flags = 0
+  rec.exception_address = ctx.rip.to_usize
+  if is_int2d
+    rec.number_parameters = 1
+    rec.exception_information[0] = ctx.rcx.to_usize
+  elsif sig == posix_sigsegv or sig == posix_sigbus
+    rec.number_parameters = 2
+    acc_flag: Usize = 0
+    if (err_reg & 0x10) != 0
+      acc_flag = 8
+    elsif (err_reg & 0x2) != 0
+      acc_flag = 1
+    end
+    rec.exception_information[0] = acc_flag
+    fa: Usize = 0
+    if info.si_addr != nil
+      fa = bitcast[Usize](info.si_addr)
+    end
+    rec.exception_information[1] = fa
+    if u.getenv("VODKA_TRACE_SHUTDOWN".cstr) != nil
+      n = (&g_handled_sig_count).atomic_add(1.to_u64, u.ord_monotonic) + 1
+      if n <= 5
+        u.write_str_fd(2, "vodka-seh: sig=")
+        u.write_i64_dec_fd(2, sig.to_i64)
+        u.write_str_fd(2, " #")
+        u.write_u64_dec_fd(2, n)
+        u.write_str_fd(2, " fault=0x")
+        u.write_u64_hex_fd(2, rec.exception_information[1].to_u64)
+        u.write_str_fd(2, " rip=0x")
+        u.write_u64_hex_fd(2, ctx.rip)
+        u.write_str_fd(2, " rsp=0x")
+        u.write_u64_hex_fd(2, ctx.rsp)
+        u.write_str_fd(2, "\n")
+        dump_maps_near(rec.exception_information[1])
+      end
+    end
+  end
+
+  if dispatch_exception(&rec, &ctx) or rtl_dispatch_exception(&rec, &ctx)
+    if uc.fpregs != nil
+      u.copy_bytes(bitcast[Ptr[U8]](uc.fpregs), &ctx.flt_save[0], 512)
+    end
+    uc.gregs[reg_rax] = bitcast[I64](ctx.rax)
+    uc.gregs[reg_rcx] = bitcast[I64](ctx.rcx)
+    uc.gregs[reg_rdx] = bitcast[I64](ctx.rdx)
+    uc.gregs[reg_rbx] = bitcast[I64](ctx.rbx)
+    uc.gregs[reg_rsp] = bitcast[I64](ctx.rsp)
+    uc.gregs[reg_rbp] = bitcast[I64](ctx.rbp)
+    uc.gregs[reg_rsi] = bitcast[I64](ctx.rsi)
+    uc.gregs[reg_rdi] = bitcast[I64](ctx.rdi)
+    uc.gregs[reg_r8] = bitcast[I64](ctx.r8)
+    uc.gregs[reg_r9] = bitcast[I64](ctx.r9)
+    uc.gregs[reg_r10] = bitcast[I64](ctx.r10)
+    uc.gregs[reg_r11] = bitcast[I64](ctx.r11)
+    uc.gregs[reg_r12] = bitcast[I64](ctx.r12)
+    uc.gregs[reg_r13] = bitcast[I64](ctx.r13)
+    uc.gregs[reg_r14] = bitcast[I64](ctx.r14)
+    uc.gregs[reg_r15] = bitcast[I64](ctx.r15)
+    uc.gregs[reg_rip] = bitcast[I64](ctx.rip)
+    uc.gregs[reg_efl] = ctx.e_flags.to_i64
+    return
+  end
+
+  fa_log: U64 = 0
+  if info.si_addr != nil
+    fa_log = bitcast[Usize](info.si_addr).to_u64
+  end
+  ret0: U64 = 0
+  if ctx.rsp >= 0x10000 and (ctx.rsp & 7) == 0
+    ret0 = bitcast[Ptr[U64]](ctx.rsp.to_usize).*
+  end
+
+  u.write_str_fd(2, "vodka-seh: unhandled sig=")
+  u.write_i64_dec_fd(2, sig.to_i64)
+  u.write_str_fd(2, " code=")
+  u.write_i64_dec_fd(2, info.si_code.to_i64)
+  u.write_str_fd(2, " err=0x")
+  u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_err]))
+  u.write_str_fd(2, " veh=")
+  u.write_u64_dec_fd(2, g_veh_count.to_u64)
+  u.write_str_fd(2, " cr2=0x")
+  u.write_u64_hex_fd(2, bitcast[U64](uc.gregs[reg_cr2]))
+  u.write_str_fd(2, " fault=0x")
+  u.write_u64_hex_fd(2, fa_log)
+  write_addr_with_desc(" rip", ctx.rip)
+  write_addr_with_desc(" ret0", ret0)
+  u.write_str_fd(2, " rsp=0x")
+  u.write_u64_hex_fd(2, ctx.rsp)
+  u.write_str_fd(2, " rax=0x")
+  u.write_u64_hex_fd(2, ctx.rax)
+  u.write_str_fd(2, " rcx=0x")
+  u.write_u64_hex_fd(2, ctx.rcx)
+  u.write_str_fd(2, " rdx=0x")
+  u.write_u64_hex_fd(2, ctx.rdx)
+  u.write_str_fd(2, " r8=0x")
+  u.write_u64_hex_fd(2, ctx.r8)
+  u.write_str_fd(2, " last_thunk=")
+  if g_last_thunk_name != nil
+    u.write_cstr_fd(2, g_last_thunk_name)
+  else
+    u.write_str_fd(2, "<none>")
+  end
+  u.write_str_fd(2, "\n")
+
+  if any_trace_enabled()
+    dump_maps_near(fa_log.to_usize)
+    dump_maps_near(ctx.rip.to_usize)
+    if ctx.rcx >= 0x10000 and (ctx.rcx & 7) == 0
+      cp = bitcast[Ptr[U64]](ctx.rcx.to_usize)
+      write_addr_with_desc("  rcx_mem: [0]", cp[0])
+      u.write_str_fd(2, " [1]=0x")
+      u.write_u64_hex_fd(2, cp[1])
+      u.write_str_fd(2, " [2]=0x")
+      u.write_u64_hex_fd(2, cp[2])
+      u.write_str_fd(2, " [3]=0x")
+      u.write_u64_hex_fd(2, cp[3])
+      u.write_str_fd(2, "\n")
+    end
+    if ctx.rsp >= 0x10000 and (ctx.rsp & 7) == 0
+      sp = bitcast[Ptr[U64]](ctx.rsp.to_usize)
+      u.write_str_fd(2, "  stack: [0]=0x")
+      u.write_u64_hex_fd(2, sp[0])
+      u.write_str_fd(2, " [1]=0x")
+      u.write_u64_hex_fd(2, sp[1])
+      u.write_str_fd(2, " [2]=0x")
+      u.write_u64_hex_fd(2, sp[2])
+      u.write_str_fd(2, " [3]=0x")
+      u.write_u64_hex_fd(2, sp[3])
+      u.write_str_fd(2, "\n")
+      if sp[0] >= 0x10000
+        dump_maps_near(sp[0].to_usize)
+      end
+      si: Usize = 0
+      printed: Usize = 0
+      while si < 48 and printed < 12
+        v = sp[si]
+        if v >= 0x10000000 and v < 0x800000000000
+          sbuf = StaticArray[U8, 128].zero()
+          slen = rt_hooks.describe_address(v, &sbuf[0], 128)
+          if slen > 0
+            u.write_str_fd(2, "  stack[")
+            u.write_u64_dec_fd(2, si.to_u64)
+            u.write_str_fd(2, " (+0x")
+            u.write_u64_hex_fd(2, (si * 8).to_u64)
+            u.write_str_fd(2, ")]=0x")
+            u.write_u64_hex_fd(2, v)
+            u.write_str_fd(2, "(")
+            u.write_bytes_fd(2, bitcast[Ptr[U8]?](&sbuf[0]), slen)
+            u.write_str_fd(2, ")\n")
+            printed += 1
+          end
+        end
+        si += 1
+      end
+    end
+  end
+
+  dfl = SigAction {}
+  _ = u.sigaction(sig, bitcast[Ptr[Void]?](&dfl), nil)
+end
+
+@[nogc]
+def install_signal_handlers() -> Void
+  if Target.os != "linux" or Target.arch != "x86_64"
+    return
+  end
+  if g_signals_installed
+    return
+  end
+  g_signals_installed = true
+
+  sa = SigAction {}
+  sa.sa_sigaction = bitcast[Ptr[Void]?](&linux_signal_handler)
+  sa.sa_flags = posix_sa_siginfo | posix_sa_nodefer
+  if u.getenv("VODKA_TRACE_THUNK".cstr) != nil or u.getenv("VODKA_TRACE_SHUTDOWN".cstr) != nil or u.getenv("BITTERS_TRACE".cstr) != nil
+    _ = u.sigaction(15, bitcast[Ptr[Void]?](&sa), nil)
+  end
+  _ = u.sigaction(posix_sigsegv, bitcast[Ptr[Void]?](&sa), nil)
+  _ = u.sigaction(posix_sigbus, bitcast[Ptr[Void]?](&sa), nil)
+  _ = u.sigaction(posix_sigfpe, bitcast[Ptr[Void]?](&sa), nil)
+  _ = u.sigaction(posix_sigill, bitcast[Ptr[Void]?](&sa), nil)
+  _ = u.sigaction(posix_sigtrap, bitcast[Ptr[Void]?](&sa), nil)
+end
+
+@[nogc]
+def resolve_seh_thunk(func_name: u.ByteSpan) -> Usize?
+  raise_addr = bitcast[Usize](&thunk_raise_exception)
+  unwind_ex_addr = bitcast[Usize](&thunk_rtl_unwind)
+  unwind_addr = bitcast[Usize](&thunk_rtl_unwind)
+  capture_addr = bitcast[Usize](&thunk_rtl_restore_context)
+  if Target.arch == "x86_64"
+    raise_addr = bitcast[Usize](&thunk_raise_exception_entry)
+    unwind_ex_addr = bitcast[Usize](&thunk_rtl_unwind_ex_entry)
+    unwind_addr = bitcast[Usize](&thunk_rtl_unwind_entry)
+    capture_addr = bitcast[Usize](&thunk_rtl_capture_context_entry)
+  end
+
+  if u.eql_lit(func_name, "RtlAddVectoredExceptionHandler") or u.eql_lit(func_name, "AddVectoredExceptionHandler")
+    return bitcast[Usize](&thunk_add_vectored_exception_handler)
+  elsif u.eql_lit(func_name, "RtlRemoveVectoredExceptionHandler") or u.eql_lit(func_name, "RemoveVectoredExceptionHandler")
+    return bitcast[Usize](&thunk_remove_vectored_exception_handler)
+  elsif u.eql_lit(func_name, "RtlLookupFunctionEntry")
+    return bitcast[Usize](&thunk_rtl_lookup_function_entry)
+  elsif u.eql_lit(func_name, "RtlAddFunctionTable")
+    return bitcast[Usize](&thunk_rtl_add_function_table)
+  elsif u.eql_lit(func_name, "RtlDeleteFunctionTable")
+    return bitcast[Usize](&thunk_rtl_delete_function_table)
+  elsif u.eql_lit(func_name, "RtlVirtualUnwind")
+    return bitcast[Usize](&thunk_rtl_virtual_unwind)
+  elsif u.eql_lit(func_name, "RtlCaptureContext")
+    return capture_addr
+  elsif u.eql_lit(func_name, "RtlRestoreContext")
+    return bitcast[Usize](&thunk_rtl_restore_context)
+  elsif u.eql_lit(func_name, "RtlUnwindEx")
+    return unwind_ex_addr
+  elsif u.eql_lit(func_name, "RtlUnwind")
+    return unwind_addr
+  elsif u.eql_lit(func_name, "RaiseException")
+    return raise_addr
+  end
+  nil
+end
+
+@[nogc]
+def resolve_for_domain(domain: dll_domain.DllDomain, func_name: u.ByteSpan) -> Usize?
+  if domain == dll_domain.DllDomain.ntdll
+    if u.starts_with_lit(func_name, "Rtl")
+      return resolve_seh_thunk(func_name)
+    end
+    return nil
+  elsif domain == dll_domain.DllDomain.kernel_advapi_sys
+    return resolve_seh_thunk(func_name)
+  end
+  nil
+end

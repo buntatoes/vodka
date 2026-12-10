@@ -1,0 +1,482 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Binary Delta Compression & Patch Application API (msdelta.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_crypto" as sc
+import "forwarders/fwd_util" as fu
+
+const hdr_len: Usize = 56
+const op_end: U8 = 0x00
+const op_copy: U8 = 0x01
+const op_lit: U8 = 0x02
+
+@[repr(C)]
+struct DeltaInput
+  lp_start: Ptr[U8]?
+  u_size: Usize
+  editable: I32
+end
+
+@[repr(C)]
+struct DeltaOutput
+  lp_start: Ptr[U8]?
+  u_size: Usize
+end
+
+@[repr(C)]
+struct DeltaHash
+  hash_size: U32
+  hash_value: StaticArray[U8, 32]
+end
+
+@[repr(C)]
+struct DeltaHeaderInfo
+  file_type_set: I64
+  file_type: I64
+  flags: I64
+  target_size: Usize
+  target_file_time: U64
+  target_hash_alg_id: U32
+  target_hash: DeltaHash
+end
+
+const pool_slots: Usize = 8
+const pool_buf_size: Usize = 4096
+
+struct OutputBufSlot
+  in_use: Bool
+  data: StaticArray[U8, 4096]
+end
+
+struct NamedDeltaSlot
+  active: Bool
+  name: StaticArray[U8, 128]
+  name_len: Usize
+  delta_len: Usize
+  delta_bytes: StaticArray[U8, 4096]
+end
+
+g_pool: StaticArray[OutputBufSlot, 8] = StaticArray[OutputBufSlot, 8].zero()
+g_named_deltas: StaticArray[NamedDeltaSlot, 4] = StaticArray[NamedDeltaSlot, 4].zero()
+
+@[nogc]
+def sha256_bytes(data: Ptr[U8]?, len: Usize, out32: Ptr[U8]) -> Void
+  ctx = sc.Sha256Ctx.zero()
+  sc.sha256_init(&ctx)
+  if data != nil and len > 0
+    sc.sha256_update(&ctx, bitcast[Ptr[U8]](data), len)
+  end
+  sc.sha256_final(&ctx, out32)
+end
+
+@[nogc]
+def alloc_pool_buf() -> Ptr[U8]?
+  i: Usize = 0
+  while i < pool_slots
+    if not g_pool[i].in_use
+      g_pool[i].in_use = true
+      return bitcast[Ptr[U8]?](&g_pool[i].data[0])
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def vodka_build_delta(source: Ptr[U8]?, source_len: Usize, target: Ptr[U8]?, target_len: Usize, out: Ptr[U8], out_len: Usize) -> Usize?
+  if out_len < hdr_len + 1
+    return nil
+  end
+  out[0] = 86
+  out[1] = 68
+  out[2] = 76
+  out[3] = 84
+  fu.write_u32_le(bitcast[Ptr[Void]?](&out[4]), 1)
+  fu.write_u64_le(bitcast[Ptr[Void]?](&out[8]), 0)
+  fu.write_u32_le(bitcast[Ptr[Void]?](&out[16]), source_len.to_u32)
+  fu.write_u32_le(bitcast[Ptr[Void]?](&out[20]), target_len.to_u32)
+  sha256_bytes(target, target_len, &out[24])
+
+  pos: Usize = hdr_len
+  common_prefix: Usize = 0
+  min_len = fu.min_usize(source_len, target_len)
+  if source != nil and target != nil
+    src = bitcast[Ptr[U8]](source)
+    tgt = bitcast[Ptr[U8]](target)
+    while common_prefix < min_len and src[common_prefix] == tgt[common_prefix]
+      common_prefix += 1
+    end
+  end
+
+  if common_prefix > 0
+    if pos + 9 > out_len
+      return nil
+    end
+    out[pos] = op_copy
+    fu.write_u32_le(bitcast[Ptr[Void]?](&out[pos + 1]), 0)
+    fu.write_u32_le(bitcast[Ptr[Void]?](&out[pos + 5]), common_prefix.to_u32)
+    pos += 9
+  end
+
+  rem_len = target_len - common_prefix
+  if rem_len > 0 and target != nil
+    if pos + 5 + rem_len > out_len
+      return nil
+    end
+    tgt = bitcast[Ptr[U8]](target)
+    out[pos] = op_lit
+    fu.write_u32_le(bitcast[Ptr[Void]?](&out[pos + 1]), rem_len.to_u32)
+    fu.copy_bytes(&out[pos + 5], &tgt[common_prefix], rem_len)
+    pos += 5 + rem_len
+  end
+
+  if pos + 1 > out_len
+    return nil
+  end
+  out[pos] = op_end
+  pos + 1
+end
+
+@[nogc]
+def parse_delta_header(delta: Ptr[U8], delta_len: Usize, info: Ptr[DeltaHeaderInfo]) -> Bool
+  if delta_len < hdr_len
+    return false
+  end
+  if delta[0] != 86 or delta[1] != 68 or delta[2] != 76 or delta[3] != 84
+    return false
+  end
+  fu.zero_bytes(bitcast[Ptr[U8]](info), sizeof[DeltaHeaderInfo]())
+  info.file_type_set = 1
+  info.file_type = fu.read_u32_le(bitcast[Ptr[Void]?](&delta[4])).to_i64
+  lo = fu.read_u32_le(bitcast[Ptr[Void]?](&delta[8])).to_u64
+  hi = fu.read_u32_le(bitcast[Ptr[Void]?](&delta[12])).to_u64
+  info.flags = bitcast[I64](lo | (hi << 32.to_u64))
+  info.target_size = fu.read_u32_le(bitcast[Ptr[Void]?](&delta[20])).to_usize
+  info.target_hash_alg_id = 0x800C
+  info.target_hash.hash_size = 32
+  fu.copy_bytes(&info.target_hash.hash_value[0], &delta[24], 32)
+  true
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("DeltaFree")]
+@[callconv("winapi")]
+@[nogc]
+def exp_delta_free(lp_memory: Ptr[Void]?) -> I32
+  if lp_memory == nil
+    return abi.dll_false
+  end
+  addr = bitcast[Usize](lp_memory)
+  i: Usize = 0
+  while i < pool_slots
+    if g_pool[i].in_use and bitcast[Usize](&g_pool[i].data[0]) == addr
+      g_pool[i].in_use = false
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("ApplyDeltaB")]
+@[callconv("winapi")]
+@[nogc]
+def exp_apply_delta_b(
+  _flags: I64,
+  source: DeltaInput,
+  delta: DeltaInput,
+  lp_target: Ptr[DeltaOutput]?,
+) -> I32
+  if lp_target == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[DeltaOutput]](lp_target)
+  out.* = DeltaOutput { lp_start: nil, u_size: 0 }
+  if delta.lp_start == nil or delta.u_size < hdr_len
+    return abi.dll_false
+  end
+  dbytes = bitcast[Ptr[U8]](delta.lp_start)
+
+  hdr = DeltaHeaderInfo {
+    file_type_set: 0, file_type: 0, flags: 0, target_size: 0, target_file_time: 0,
+    target_hash_alg_id: 0, target_hash: DeltaHash { hash_size: 0, hash_value: StaticArray[U8, 32].zero() }
+  }
+  if not parse_delta_header(dbytes, delta.u_size, &hdr)
+    return abi.dll_false
+  end
+  if hdr.target_size > pool_buf_size
+    return abi.dll_false
+  end
+
+  dst_opt = alloc_pool_buf()
+  if dst_opt == nil
+    return abi.dll_false
+  end
+  dst_buf = bitcast[Ptr[U8]](dst_opt)
+  in_pos: Usize = hdr_len
+  out_pos: Usize = 0
+
+  while in_pos < delta.u_size
+    op = dbytes[in_pos]
+    in_pos += 1
+    if op == op_end
+      break
+    end
+    if op == op_copy
+      if in_pos + 8 > delta.u_size
+        _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+        return abi.dll_false
+      end
+      off = fu.read_u32_le(bitcast[Ptr[Void]?](&dbytes[in_pos])).to_usize
+      len = fu.read_u32_le(bitcast[Ptr[Void]?](&dbytes[in_pos + 4])).to_usize
+      in_pos += 8
+      if source.lp_start == nil and len > 0
+        _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+        return abi.dll_false
+      end
+      if off + len > source.u_size or out_pos + len > hdr.target_size
+        _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+        return abi.dll_false
+      end
+      if len > 0
+        src_ptr = bitcast[Ptr[U8]](source.lp_start)
+        fu.copy_bytes(&dst_buf[out_pos], &src_ptr[off], len)
+        out_pos += len
+      end
+    elsif op == op_lit
+      if in_pos + 4 > delta.u_size
+        _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+        return abi.dll_false
+      end
+      len = fu.read_u32_le(bitcast[Ptr[Void]?](&dbytes[in_pos])).to_usize
+      in_pos += 4
+      if in_pos + len > delta.u_size or out_pos + len > hdr.target_size
+        _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+        return abi.dll_false
+      end
+      if len > 0
+        fu.copy_bytes(&dst_buf[out_pos], &dbytes[in_pos], len)
+        in_pos += len
+        out_pos += len
+      end
+    else
+      _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+      return abi.dll_false
+    end
+  end
+
+  if out_pos != hdr.target_size
+    _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+    return abi.dll_false
+  end
+  actual_hash: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  sha256_bytes(bitcast[Ptr[U8]?](dst_buf), out_pos, &actual_hash[0])
+  k: Usize = 0
+  while k < 32
+    if actual_hash[k] != hdr.target_hash.hash_value[k]
+      _ = exp_delta_free(bitcast[Ptr[Void]?](dst_buf))
+      return abi.dll_false
+    end
+    k += 1
+  end
+
+  out.lp_start = bitcast[Ptr[U8]?](dst_buf)
+  out.u_size = out_pos
+  abi.dll_true
+end
+
+@[nogc]
+def find_named_delta(name: Ptr[U8], name_len: Usize) -> Ptr[NamedDeltaSlot]?
+  i: Usize = 0
+  while i < 4
+    s = &g_named_deltas[i]
+    if s.active and utf16.eql_ascii_ignore_case(&s.name[0], s.name_len, name, name_len)
+      return s
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("CreateDeltaA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_create_delta_a(
+  _ft: I64,
+  _sf: I64,
+  _rf: I64,
+  lp_source_name: Ptr[U8]?,
+  lp_target_name: Ptr[U8]?,
+  _src_opt: Ptr[U8]?,
+  _tgt_opt: Ptr[U8]?,
+  _global_opts: DeltaInput,
+  _tgt_time: Ptr[Void]?,
+  _hash_alg: U32,
+  lp_delta_name: Ptr[U8]?,
+) -> I32
+  if lp_source_name == nil or lp_target_name == nil or lp_delta_name == nil
+    return abi.dll_false
+  end
+  dlen_s = utf16.len_a(lp_delta_name)
+  if dlen_s == 0
+    return abi.dll_false
+  end
+  slen = utf16.len_a(lp_source_name)
+  tlen = utf16.len_a(lp_target_name)
+  i: Usize = 0
+  while i < 4
+    if not g_named_deltas[i].active
+      built_opt = vodka_build_delta(lp_source_name, slen, lp_target_name, tlen, &g_named_deltas[i].delta_bytes[0], pool_buf_size)
+      if built_opt == nil
+        return abi.dll_false
+      end
+      g_named_deltas[i].active = true
+      g_named_deltas[i].delta_len = built_opt
+      g_named_deltas[i].name_len = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&g_named_deltas[i].name[0]), 128, lp_delta_name, dlen_s)
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("CreateDeltaW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_create_delta_w(
+  file_type_set: I64,
+  set_flags: I64,
+  reset_flags: I64,
+  lp_source_name: Ptr[U16]?,
+  lp_target_name: Ptr[U16]?,
+  _src_opt: Ptr[U16]?,
+  _tgt_opt: Ptr[U16]?,
+  global_opts: DeltaInput,
+  target_time: Ptr[Void]?,
+  hash_alg: U32,
+  lp_delta_name: Ptr[U16]?,
+) -> I32
+  if lp_source_name == nil or lp_target_name == nil or lp_delta_name == nil
+    return abi.dll_false
+  end
+  sa: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  ta: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  da: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_source_name), utf16.len_w(lp_source_name), &sa[0], 128)
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_target_name), utf16.len_w(lp_target_name), &ta[0], 128)
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_delta_name), utf16.len_w(lp_delta_name), &da[0], 128)
+  exp_create_delta_a(file_type_set, set_flags, reset_flags, &sa[0], &ta[0], nil, nil, global_opts, target_time, hash_alg, &da[0])
+end
+
+@[export("ApplyDeltaA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_apply_delta_a(
+  _flags: I64,
+  lp_source_name: Ptr[U8]?,
+  lp_delta_name: Ptr[U8]?,
+  lp_target_name: Ptr[U8]?,
+) -> I32
+  if lp_source_name == nil or lp_target_name == nil or lp_delta_name == nil
+    return abi.dll_false
+  end
+  if find_named_delta(bitcast[Ptr[U8]](lp_delta_name), utf16.len_a(lp_delta_name)) != nil
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[export("ApplyDeltaW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_apply_delta_w(
+  apply_flags: I64,
+  lp_source_name: Ptr[U16]?,
+  lp_delta_name: Ptr[U16]?,
+  lp_target_name: Ptr[U16]?,
+) -> I32
+  if lp_source_name == nil or lp_delta_name == nil or lp_target_name == nil
+    return abi.dll_false
+  end
+  sa: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  da: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  ta: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_source_name), utf16.len_w(lp_source_name), &sa[0], 128)
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_delta_name), utf16.len_w(lp_delta_name), &da[0], 128)
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_target_name), utf16.len_w(lp_target_name), &ta[0], 128)
+  exp_apply_delta_a(apply_flags, &sa[0], &da[0], &ta[0])
+end
+
+@[export("GetDeltaInfoA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_delta_info_a(lp_delta_name: Ptr[U8]?, lp_header_info: Ptr[DeltaHeaderInfo]?) -> I32
+  if lp_delta_name == nil or lp_header_info == nil
+    return abi.dll_false
+  end
+  slot_opt = find_named_delta(bitcast[Ptr[U8]](lp_delta_name), utf16.len_a(lp_delta_name))
+  if slot_opt == nil
+    return abi.dll_false
+  end
+  slot = bitcast[Ptr[NamedDeltaSlot]](slot_opt)
+  if parse_delta_header(&slot.delta_bytes[0], slot.delta_len, bitcast[Ptr[DeltaHeaderInfo]](lp_header_info))
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[export("GetDeltaInfoW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_delta_info_w(lp_delta_name: Ptr[U16]?, lp_header_info: Ptr[DeltaHeaderInfo]?) -> I32
+  if lp_delta_name == nil
+    return abi.dll_false
+  end
+  da: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_delta_name), utf16.len_w(lp_delta_name), &da[0], 128)
+  exp_get_delta_info_a(&da[0], lp_header_info)
+end
+
+@[export("GetDeltaSignatureA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_delta_signature_a(
+  _ft: I64,
+  hash_alg_id: U32,
+  lp_source_name: Ptr[U8]?,
+  lp_hash: Ptr[DeltaHash]?,
+) -> I32
+  if lp_source_name == nil or lp_hash == nil or hash_alg_id == 0
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[DeltaHash]](lp_hash)
+  sha256_bytes(lp_source_name, utf16.len_a(lp_source_name), &out.hash_value[0])
+  out.hash_size = 32
+  abi.dll_true
+end
+
+@[export("GetDeltaSignatureW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_delta_signature_w(
+  file_type_set: I64,
+  hash_alg_id: U32,
+  lp_source_name: Ptr[U16]?,
+  lp_hash: Ptr[DeltaHash]?,
+) -> I32
+  if lp_source_name == nil
+    return abi.dll_false
+  end
+  sa: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  _ = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](lp_source_name), utf16.len_w(lp_source_name), &sa[0], 128)
+  exp_get_delta_signature_a(file_type_set, hash_alg_id, &sa[0], lp_hash)
+end

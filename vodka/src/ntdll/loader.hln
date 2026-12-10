@@ -1,0 +1,3214 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka recursive PE64 DLL loader, module table (PEB.Ldr), DllMain invoker,
+# .rsrc resource lookup, and dynamic LoadLibraryA/W + GetModuleHandleA/W + GetProcAddress resolver.
+
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/virtual" as virtual
+import "ntdll/teb" as teb
+import "ntdll/path" as path_mod
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/proc_thunks" as proc_thunks
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/dll_dispatch" as dll_dispatch
+import "ntdll/seh" as seh
+import "ntdll/steam_bridge" as steam_bridge
+import "ntdll/game_fixes" as game_fixes
+import "ntdll/rt_hooks" as rt_hooks
+
+const dll_process_attach: U64 = 1
+const dll_thread_attach: U64 = 2
+const dll_thread_detach: U64 = 3
+const o_rdonly: I32 = 0
+const error_mod_not_found: U32 = 126
+
+const ldr_ok: I32 = 0
+const ldr_err_dll_not_found: I32 = -1
+const ldr_err_unsupported_arch: I32 = -2
+const ldr_err_invalid_import: I32 = -3
+const ldr_err_unresolved_import: I32 = -4
+const ldr_err_invalid_param: I32 = -5
+const ldr_err_oom: I32 = -6
+const ldr_err_pe_failed: I32 = -7
+
+@[repr(C)]
+struct DlInfo
+  dli_fname: Ptr[U8]?
+  dli_fbase: Ptr[Void]?
+  dli_sname: Ptr[U8]?
+  dli_saddr: Ptr[Void]?
+end
+
+@[repr(C)]
+struct ImportDescriptor
+  original_first_thunk: U32
+  time_date_stamp: U32
+  forwarder_chain: U32
+  name_rva: U32
+  first_thunk: U32
+end
+
+struct LoadedModule
+  name: Ptr[U8]?
+  name_len: Usize
+  dos_path: Ptr[U8]?
+  dos_path_len: Usize
+  base: Usize
+  size: Usize
+  info: pe.PeImageInfo
+  is_dll: Bool
+  initialized: Bool
+  process_attached: Bool
+  disable_thread_calls: Bool
+end
+
+@[repr(U8)]
+enum DllOverrideMode
+  default = 0
+  disabled = 1
+  native_only = 2
+  native_then_builtin = 3
+  builtin_only = 4
+  builtin_then_native = 5
+end
+
+# ============================================================================
+# String / Memory / Path Helpers
+# ============================================================================
+
+@[nogc]
+priv def trim_ws(s: u.ByteSpan) -> u.ByteSpan
+  u.trim_ws(s)
+end
+
+@[nogc]
+priv def last_sep_pos(s: u.ByteSpan) -> Usize?
+  if s.ptr == nil or s.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](s.ptr)
+  i = s.len
+  while i > 0
+    i -= 1
+    ch = p[i]
+    if ch == 47 or ch == 92
+      return i
+    end
+  end
+  nil
+end
+
+@[nogc]
+priv def find_byte(s: u.ByteSpan, ch: U8) -> Usize?
+  if s.ptr == nil or s.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](s.ptr)
+  i: Usize = 0
+  while i < s.len
+    if p[i] == ch
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def sub_span(s: u.ByteSpan, start: Usize, end_idx: Usize) -> u.ByteSpan
+  if s.ptr == nil or start >= end_idx or start >= s.len
+    return u.span_empty()
+  end
+  e = end_idx
+  if s.len < e
+    e = s.len
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](s.ptr), start)), len: e - start }
+end
+
+@[nogc]
+priv def dup_span_z(s: u.ByteSpan) -> Ptr[U8]?
+  mem = u.malloc(s.len + 1)
+  if mem == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](mem)
+  if s.ptr != nil and s.len > 0
+    u.copy_bytes(p, bitcast[Ptr[U8]](s.ptr), s.len)
+  end
+  p[s.len] = 0
+  bitcast[Ptr[U8]?](p)
+end
+
+@[nogc]
+priv def join2_z(a: u.ByteSpan, sep: String, b: u.ByteSpan, suf: String, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  total = a.len + sep.len + b.len + suf.len
+  mem = u.malloc(total + 1)
+  if mem == nil
+    return nil
+  end
+  p = bitcast[Ptr[U8]](mem)
+  pos: Usize = 0
+  if a.ptr != nil and a.len > 0
+    u.copy_bytes(u.ptr_add_u8(p, pos), bitcast[Ptr[U8]](a.ptr), a.len)
+    pos += a.len
+  end
+  if sep.len > 0
+    u.copy_bytes(u.ptr_add_u8(p, pos), sep.cstr, sep.len)
+    pos += sep.len
+  end
+  if b.ptr != nil and b.len > 0
+    u.copy_bytes(u.ptr_add_u8(p, pos), bitcast[Ptr[U8]](b.ptr), b.len)
+    pos += b.len
+  end
+  if suf.len > 0
+    u.copy_bytes(u.ptr_add_u8(p, pos), suf.cstr, suf.len)
+    pos += suf.len
+  end
+  p[pos] = 0
+  if out_len != nil
+    bitcast[Ptr[Usize]](out_len).* = pos
+  end
+  bitcast[Ptr[U8]?](p)
+end
+
+@[nogc]
+priv def normalize_dll_name_for_override(name: u.ByteSpan) -> u.ByteSpan
+  trimmed = trim_ws(name)
+  sep_opt = last_sep_pos(trimmed)
+  if sep_opt != nil
+    trimmed = sub_span(trimmed, sep_opt + 1, trimmed.len)
+  end
+  if trimmed.len >= 4
+    tail = sub_span(trimmed, trimmed.len - 4, trimmed.len)
+    if u.span_eql_icase_str(tail, ".dll")
+      trimmed = sub_span(trimmed, 0, trimmed.len - 4)
+    end
+  end
+  trimmed
+end
+
+@[nogc]
+priv def parse_override_mode_value(mode_raw: u.ByteSpan) -> DllOverrideMode?
+  trimmed = trim_ws(mode_raw)
+  if trimmed.len == 0
+    return DllOverrideMode.disabled
+  end
+  comma_opt = find_byte(trimmed, 44) # ','
+  if comma_opt != nil
+    first = trim_ws(sub_span(trimmed, 0, comma_opt))
+    rest = trim_ws(sub_span(trimmed, comma_opt + 1, trimmed.len))
+    if find_byte(rest, 44) != nil
+      return nil
+    end
+    first_n = u.span_eql_icase_str(first, "n") or u.span_eql_icase_str(first, "native")
+    first_b = u.span_eql_icase_str(first, "b") or u.span_eql_icase_str(first, "builtin")
+    first_d = u.span_eql_icase_str(first, "d") or u.span_eql_icase_str(first, "disabled")
+    second_n = u.span_eql_icase_str(rest, "n") or u.span_eql_icase_str(rest, "native")
+    second_b = u.span_eql_icase_str(rest, "b") or u.span_eql_icase_str(rest, "builtin")
+    second_d = u.span_eql_icase_str(rest, "d") or u.span_eql_icase_str(rest, "disabled")
+    if first_n and second_b
+      return DllOverrideMode.native_then_builtin
+    elsif first_b and second_n
+      return DllOverrideMode.builtin_then_native
+    elsif first_n and second_d
+      return DllOverrideMode.native_only
+    elsif first_b and second_d
+      return DllOverrideMode.builtin_only
+    elsif first_d and (second_n or second_b or second_d)
+      return DllOverrideMode.disabled
+    end
+    return nil
+  end
+
+  if u.span_eql_icase_str(trimmed, "d") or u.span_eql_icase_str(trimmed, "disabled")
+    return DllOverrideMode.disabled
+  elsif u.span_eql_icase_str(trimmed, "n") or u.span_eql_icase_str(trimmed, "native")
+    return DllOverrideMode.native_only
+  elsif u.span_eql_icase_str(trimmed, "b") or u.span_eql_icase_str(trimmed, "builtin")
+    return DllOverrideMode.builtin_only
+  end
+  nil
+end
+
+@[nogc]
+def parse_dll_override_mode(rules_raw: u.ByteSpan, dll_name: u.ByteSpan) -> DllOverrideMode
+  target_base = normalize_dll_name_for_override(dll_name)
+  if target_base.len == 0
+    return DllOverrideMode.default
+  end
+  exact_match: DllOverrideMode? = nil
+  wildcard_match: DllOverrideMode? = nil
+
+  pos: Usize = 0
+  while pos < rules_raw.len
+    semi = pos
+    rp = bitcast[Ptr[U8]](rules_raw.ptr)
+    while semi < rules_raw.len and rp[semi] != 59 # ';'
+      semi += 1
+    end
+    rule = sub_span(rules_raw, pos, semi)
+    pos = semi + 1
+    if rule.len == 0
+      next
+    end
+    eq_opt = find_byte(rule, 61) # '='
+    if eq_opt == nil
+      next
+    end
+    names_part = sub_span(rule, 0, eq_opt)
+    mode_part = sub_span(rule, eq_opt + 1, rule.len)
+    parsed_mode_opt = parse_override_mode_value(mode_part)
+    if parsed_mode_opt == nil
+      next
+    end
+    parsed_mode = parsed_mode_opt
+
+    npos: Usize = 0
+    while npos < names_part.len
+      cidx = npos
+      np = bitcast[Ptr[U8]](names_part.ptr)
+      while cidx < names_part.len and np[cidx] != 44 # ','
+        cidx += 1
+      end
+      n_raw = sub_span(names_part, npos, cidx)
+      npos = cidx + 1
+      n_base = normalize_dll_name_for_override(n_raw)
+      if n_base.len == 0
+        next
+      end
+      if u.span_eql_str(n_base, "*")
+        wildcard_match = parsed_mode
+      elsif u.eql_icase(n_base.ptr, n_base.len, target_base.ptr, target_base.len)
+        exact_match = parsed_mode
+      end
+    end
+  end
+
+  if exact_match != nil
+    return exact_match
+  end
+  if wildcard_match != nil
+    return wildcard_match
+  end
+  DllOverrideMode.default
+end
+
+@[nogc]
+def get_dll_override_mode(dll_name: u.ByteSpan) -> DllOverrideMode
+  env_c = u.getenv("VODKADLLOVERRIDES".cstr)
+  if env_c == nil
+    env_c = u.getenv("PROTON_DLL_OVERRIDES".cstr)
+  end
+  if env_c == nil
+    return DllOverrideMode.default
+  end
+  parse_dll_override_mode(u.span_cstr(env_c), dll_name)
+end
+
+# ============================================================================
+# Global Loader State & Hook Callbacks
+# ============================================================================
+
+g_active_loader: Ptr[ModuleLoader]? = nil
+g_gui_resolver: Ptr[Void]? = nil
+g_ordinal_resolver: Ptr[Void]? = nil
+
+@[nogc]
+def register_gui_resolver(resolver: Ptr[Void]?) -> Void
+  g_gui_resolver = resolver
+end
+
+@[nogc]
+def register_ordinal_resolver(resolver: Ptr[Void]?) -> Void
+  g_ordinal_resolver = resolver
+end
+
+@[nogc]
+priv def fmt_hex_suffix(dst: Ptr[U8], cap: Usize, val: U64) -> Usize
+  tmp = StaticArray[U8, 24].zero()
+  n = u.fmt_u64_hex(&tmp[0], 24, val)
+  pos: Usize = 0
+  start: Usize = 0
+  if n > 2 and tmp[0] == 48 and tmp[1] == 120
+    start = 2
+  end
+  while start + 1 < n and tmp[start] == 48
+    start += 1
+  end
+  digits = n - start
+  if pos + 2 + digits > cap
+    return 0
+  end
+  dst[0] = 48 # '0'
+  dst[1] = 120 # 'x'
+  u.copy_bytes(u.ptr_add_u8(dst, 2), &tmp[start], digits)
+  2 + digits
+end
+
+@[nogc]
+def find_module_base_containing(addr: Usize) -> Usize?
+  if steam_bridge.contains_image_address(addr)
+    return steam_bridge.get_module_handle()
+  end
+  if g_active_loader == nil
+    return nil
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  i: Usize = 0
+  while i < ldr.modules_len
+    m = ldr.module_at(i).*
+    if addr >= m.base and addr < m.base + m.size
+      return m.base
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def describe_address(addr: Usize, out_buf: Ptr[U8], out_cap: Usize) -> u.ByteSpan
+  if addr == 0 or out_cap == 0
+    return u.span_str("null")
+  end
+  if steam_bridge.contains_image_address(addr)
+    rva = addr - steam_bridge.get_module_handle()
+    pfx = "steamclient64.dll+"
+    if pfx.len < out_cap
+      u.copy_bytes(out_buf, pfx.cstr, pfx.len)
+      hn = fmt_hex_suffix(u.ptr_add_u8(out_buf, pfx.len), out_cap - pfx.len, rva.to_u64)
+      return u.ByteSpan { ptr: out_buf, len: pfx.len + hn }
+    end
+  end
+  if g_active_loader != nil
+    ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+    i: Usize = 0
+    while i < ldr.modules_len
+      m = ldr.module_at(i).*
+      if addr >= m.base and addr < m.base + m.size
+        mname = u.ByteSpan { ptr: m.name, len: m.name_len }
+        sep_opt = last_sep_pos(mname)
+        base_only = mname
+        if sep_opt != nil
+          base_only = sub_span(mname, sep_opt + 1, mname.len)
+        end
+        if base_only.len + 1 < out_cap and base_only.ptr != nil
+          u.copy_bytes(out_buf, bitcast[Ptr[U8]](base_only.ptr), base_only.len)
+          out_buf[base_only.len] = 43 # '+'
+          hn = fmt_hex_suffix(u.ptr_add_u8(out_buf, base_only.len + 1), out_cap - base_only.len - 1, (addr - m.base).to_u64)
+          return u.ByteSpan { ptr: out_buf, len: base_only.len + 1 + hn }
+        end
+      end
+      i += 1
+    end
+  end
+  hn = fmt_hex_suffix(out_buf, out_cap, addr.to_u64)
+  if hn == 0
+    return u.span_str("?")
+  end
+  u.ByteSpan { ptr: out_buf, len: hn }
+end
+
+@[nogc]
+def add_active_search_dir(dir: u.ByteSpan) -> Void
+  if g_active_loader == nil
+    return
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  _ = ldr.add_search_dir(dir)
+end
+
+@[callconv("win64")] @[nogc]
+priv def thunk_ordinal_stub() -> Usize
+  0
+end
+
+@[nogc]
+priv def c_str_at(buf: Ptr[U8], buf_len: Usize, rva: Usize) -> u.ByteSpan
+  if rva >= buf_len
+    return u.span_empty()
+  end
+  end_i = rva
+  while end_i < buf_len and buf[end_i] != 0
+    end_i += 1
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(buf, rva)), len: end_i - rva }
+end
+
+@[nogc]
+priv def section_win_protect(chars: U32) -> U32
+  r = (chars & pe.scn_mem_read) != 0
+  w = (chars & pe.scn_mem_write) != 0
+  x = (chars & pe.scn_mem_execute) != 0
+  if x and w
+    return virtual.page_execute_readwrite
+  elsif x
+    return virtual.page_execute_read
+  elsif w
+    return virtual.page_readwrite
+  elsif r
+    return virtual.page_readonly
+  end
+  virtual.page_readwrite
+end
+
+@[nogc]
+priv def dirent_name_len(ent: Ptr[proc_thunks.Dirent]) -> Usize
+  u.cstr_len(&ent.d_name[0])
+end
+
+@[nogc]
+priv def resolve_path_case_insensitive(p_span: u.ByteSpan, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  if p_span.ptr == nil or p_span.len == 0
+    return nil
+  end
+  p = bitcast[Ptr[U8]](p_span.ptr)
+  sep_opt = last_sep_pos(p_span)
+  dir_part = u.span_str(".")
+  base_part = p_span
+  if sep_opt != nil
+    idx = sep_opt
+    if idx == 0
+      dir_part = u.span_str("/")
+    else
+      dir_part = sub_span(p_span, 0, idx)
+    end
+    base_part = sub_span(p_span, idx + 1, p_span.len)
+  end
+  if base_part.len == 0
+    return nil
+  end
+
+  dir_z = dup_span_z(dir_part)
+  if dir_z == nil
+    return nil
+  end
+  dp = u.opendir(bitcast[Ptr[U8]](dir_z))
+  u.free(bitcast[Ptr[Void]?](dir_z))
+  if dp != nil
+    defer u.closedir(bitcast[Ptr[Void]](dp))
+    while true
+      ent_raw = u.readdir(bitcast[Ptr[Void]](dp))
+      if ent_raw == nil
+        break
+      end
+      ent = bitcast[Ptr[proc_thunks.Dirent]](ent_raw)
+      elen = dirent_name_len(ent)
+      if u.eql_icase(&ent.d_name[0], elen, base_part.ptr, base_part.len)
+        ename = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&ent.d_name[0]), len: elen }
+        if sep_opt != nil
+          if u.span_eql_str(dir_part, "/")
+            return join2_z(u.span_empty(), "/", ename, "", out_len)
+          else
+            return join2_z(dir_part, "/", ename, "", out_len)
+          end
+        end
+        if out_len != nil
+          bitcast[Ptr[Usize]](out_len).* = elen
+        end
+        return dup_span_z(ename)
+      end
+    end
+    return nil
+  end
+
+  cur = StaticArray[U8, 4096].zero()
+  cur_len: Usize = 0
+  start_idx: Usize = 0
+  if p[0] == 47
+    cur[0] = 47
+    cur_len = 1
+    start_idx = 1
+  end
+  pos = start_idx
+  while pos < p_span.len
+    while pos < p_span.len and p[pos] == 47
+      pos += 1
+    end
+    if pos >= p_span.len
+      break
+    end
+    end_c = pos
+    while end_c < p_span.len and p[end_c] != 47
+      end_c += 1
+    end
+    comp = sub_span(p_span, pos, end_c)
+    pos = end_c
+    if u.span_eql_str(comp, ".") or u.span_eql_str(comp, "..")
+      if cur_len > 0 and cur[cur_len - 1] != 47 and cur_len < 4095
+        cur[cur_len] = 47
+        cur_len += 1
+      end
+      if cur_len + comp.len >= 4095
+        return nil
+      end
+      u.copy_bytes(&cur[cur_len], bitcast[Ptr[U8]](comp.ptr), comp.len)
+      cur_len += comp.len
+      next
+    end
+    scan_dir = u.span_str(".")
+    if cur_len > 0
+      scan_dir = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&cur[0]), len: cur_len }
+    end
+    scan_z = dup_span_z(scan_dir)
+    if scan_z == nil
+      return nil
+    end
+    sdp = u.opendir(bitcast[Ptr[U8]](scan_z))
+    u.free(bitcast[Ptr[Void]?](scan_z))
+    if sdp == nil
+      return nil
+    end
+    matched_buf = StaticArray[U8, 256].zero()
+    matched_len: Usize = 0
+    matched_ok = false
+    while true
+      ent_raw = u.readdir(bitcast[Ptr[Void]](sdp))
+      if ent_raw == nil
+        break
+      end
+      ent = bitcast[Ptr[proc_thunks.Dirent]](ent_raw)
+      elen = dirent_name_len(ent)
+      if u.eql_icase(&ent.d_name[0], elen, comp.ptr, comp.len)
+        take = elen
+        if take > 255
+          take = 255
+        end
+        u.copy_bytes(&matched_buf[0], &ent.d_name[0], take)
+        matched_len = take
+        matched_ok = true
+        break
+      end
+    end
+    _ = u.closedir(bitcast[Ptr[Void]](sdp))
+    if !matched_ok
+      return nil
+    end
+    if cur_len > 0 and cur[cur_len - 1] != 47 and cur_len < 4095
+      cur[cur_len] = 47
+      cur_len += 1
+    end
+    if cur_len + matched_len >= 4095
+      return nil
+    end
+    u.copy_bytes(&cur[cur_len], &matched_buf[0], matched_len)
+    cur_len += matched_len
+  end
+  if cur_len == 0
+    return nil
+  end
+  if out_len != nil
+    bitcast[Ptr[Usize]](out_len).* = cur_len
+  end
+  dup_span_z(u.ByteSpan { ptr: bitcast[Ptr[U8]?](&cur[0]), len: cur_len })
+end
+
+@[nogc]
+priv def read_file_if_exists_alloc(p_span: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  z_opt = dup_span_z(p_span)
+  if z_opt == nil
+    return nil
+  end
+  fd = u.open(bitcast[Ptr[U8]](z_opt), o_rdonly, 0)
+  u.free(bitcast[Ptr[Void]?](z_opt))
+  if fd < 0
+    ci_opt = resolve_path_case_insensitive(p_span, nil)
+    if ci_opt != nil
+      fd = u.open(bitcast[Ptr[U8]](ci_opt), o_rdonly, 0)
+      u.free(bitcast[Ptr[Void]?](ci_opt))
+    end
+  end
+  if fd < 0
+    return nil
+  end
+  defer u.close(fd)
+
+  cap: Usize = 64 * 1024
+  len: Usize = 0
+  buf_opt = u.malloc(cap)
+  if buf_opt == nil
+    return nil
+  end
+  buf = bitcast[Ptr[U8]](buf_opt)
+  while true
+    if len + 65536 > cap
+      new_cap = cap * 2
+      if len + 65536 > new_cap
+        new_cap = len + 65536
+      end
+      nb = u.realloc(bitcast[Ptr[Void]?](buf), new_cap)
+      if nb == nil
+        u.free(bitcast[Ptr[Void]?](buf))
+        return nil
+      end
+      buf = bitcast[Ptr[U8]](nb)
+      cap = new_cap
+    end
+    n = u.read(fd, u.ptr_add_u8(buf, len), 65536)
+    if n < 0
+      u.free(bitcast[Ptr[Void]?](buf))
+      return nil
+    end
+    if n == 0
+      break
+    end
+    len += n.to_usize
+  end
+  out_len.* = len
+  bitcast[Ptr[U8]?](buf)
+end
+
+const builtin_pseudo_base: Usize = 0x7FFF0000
+
+@[nogc]
+priv def builtin_sys_dll_name(idx: Usize) -> String?
+  match idx
+  when 0
+    return "ntdll"
+  when 1
+    return "kernel32"
+  when 2
+    return "kernelbase"
+  when 3
+    return "user32"
+  when 4
+    return "gdi32"
+  when 5
+    return "advapi32"
+  when 6
+    return "shell32"
+  when 7
+    return "shlwapi"
+  when 8
+    return "ole32"
+  when 9
+    return "oleaut32"
+  when 10
+    return "combase"
+  when 11
+    return "comctl32"
+  when 12
+    return "ws2_32"
+  when 13
+    return "wsock32"
+  when 14
+    return "winmm"
+  when 15
+    return "version"
+  when 16
+    return "crypt32"
+  when 17
+    return "bcrypt"
+  when 18
+    return "dwmapi"
+  when 19
+    return "imm32"
+  when 20
+    return "hid"
+  when 21
+    return "setupapi"
+  when 22
+    return "iphlpapi"
+  when 23
+    return "winhttp"
+  when 24
+    return "uiautomationcore"
+  when 25
+    return "dbghelp"
+  when 26
+    return "ucrtbase"
+  when 27
+    return "msvcrt"
+  when 28
+    return "vcruntime140"
+  when 29
+    return "vcruntime140_1"
+  when 30
+    return "msvcp140"
+  when 31
+    return "vulkan-1"
+  when 32
+    return "shcore"
+  when 33
+    return "powrprof"
+  when 34
+    return "secur32"
+  when 35
+    return "wininet"
+  when 36
+    return "wintrust"
+  when 37
+    return "uxtheme"
+  when 38
+    return "cfgmgr32"
+  when 39
+    return "dsound"
+  when 40
+    return "xinput1_3"
+  when 41
+    return "xinput1_4"
+  when 42
+    return "xinput9_1_0"
+  when 43
+    return "opengl32"
+  when 44
+    return "normaliz"
+  when 45
+    return "mswsock"
+  when 46
+    return "psapi"
+  when 47
+    return "rpcrt4"
+  when 48
+    return "sechost"
+  when 49
+    return "win32u"
+  when 50
+    return "gdi32full"
+  when 51
+    return "avrt"
+  when 52
+    return "ktmw32"
+  when 53
+    return "msi"
+  when 54
+    return "wldap32"
+  when 55
+    return "dnsapi"
+  when 56
+    return "mmdevapi"
+  when 57
+    return "propsys"
+  when 58
+    return "bcryptprimitives"
+  when 59
+    return "sspicli"
+  else
+    return nil
+  end
+end
+
+@[nogc]
+priv def trace_load_enabled() -> Bool
+  u.getenv("VODKA_TRACE_LOAD".cstr) != nil
+end
+
+@[nogc]
+priv def builtin_pseudo_handle(dll_name: u.ByteSpan) -> Usize?
+  mode = get_dll_override_mode(dll_name)
+  if mode == DllOverrideMode.disabled or mode == DllOverrideMode.native_only
+    return nil
+  end
+  mapped = map_api_set_dll(dll_name)
+  base = normalize_dll_name_for_override(mapped)
+  i: Usize = 0
+  while i < 60
+    nm_opt = builtin_sys_dll_name(i)
+    if nm_opt != nil and u.span_eql_icase_str(base, nm_opt)
+      return builtin_pseudo_base + i + 1
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def builtin_pseudo_name(handle: Usize) -> u.ByteSpan?
+  if handle <= builtin_pseudo_base
+    return nil
+  end
+  idx = handle - builtin_pseudo_base - 1
+  nm_opt = builtin_sys_dll_name(idx)
+  if nm_opt != nil
+    return u.span_str(nm_opt)
+  end
+  nil
+end
+
+@[nogc]
+priv def try_steam_bridge_handle(name: u.ByteSpan) -> Usize?
+  if !steam_bridge.is_steam_client_dll_name(name)
+    return nil
+  end
+  mode = get_dll_override_mode(name)
+  if mode == DllOverrideMode.disabled or mode == DllOverrideMode.native_only
+    return nil
+  end
+  if steam_bridge.ensure_loaded()
+    return steam_bridge.get_module_handle()
+  end
+  nil
+end
+
+# ============================================================================
+# Dynamic Loader Win64 Thunks
+# ============================================================================
+
+@[callconv("win64")] @[nogc]
+def thunk_load_library_a(name_ptr: Ptr[U8]?) -> Usize
+  if g_active_loader == nil or name_ptr == nil
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  name = u.span_cstr(name_ptr)
+  if u.getenv("VODKA_TRACE_THUNK".cstr) != nil and u.span_eql_icase_str(name, "dbghelp.dll")
+    u.write_str_fd(2, "vodka-trace: dbghelp.dll loaded! last_thunk=")
+    if seh.g_last_thunk_name != nil
+      u.write_cstr_fd(2, bitcast[Ptr[U8]](seh.g_last_thunk_name))
+    else
+      u.write_str_fd(2, "<none>")
+    end
+    u.write_str_fd(2, "\n")
+  end
+  res: Usize = 0
+  sb_opt = try_steam_bridge_handle(name)
+  if sb_opt != nil
+    res = sb_opt
+  else
+    mod_opt = ldr.load_dll_by_name(name)
+    if mod_opt != nil
+      res = mod_opt.base
+    else
+      res = builtin_pseudo_handle(name) ?? 0
+    end
+  end
+  if res == 0
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+  end
+  if trace_load_enabled()
+    u.write_str_fd(2, "vodka-trace: LoadLibraryA(\"")
+    u.write_cstr_fd(2, bitcast[Ptr[U8]](name_ptr))
+    u.write_str_fd(2, "\") -> 0x")
+    u.write_u64_hex_fd(2, res.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  res
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_load_library_w(name_ptr: Ptr[U16]?) -> Usize
+  if g_active_loader == nil or name_ptr == nil
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  ulen: Usize = 0
+  utf8_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_ptr), &ulen)
+  if utf8_opt == nil
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+    return 0
+  end
+  utf8_p = bitcast[Ptr[U8]](utf8_opt)
+  defer u.free(bitcast[Ptr[Void]?](utf8_p))
+  utf8 = u.ByteSpan { ptr: utf8_opt, len: ulen }
+
+  res: Usize = 0
+  sb_opt = try_steam_bridge_handle(utf8)
+  if sb_opt != nil
+    res = sb_opt
+  else
+    mod_opt = ldr.load_dll_by_name(utf8)
+    if mod_opt != nil
+      res = mod_opt.base
+    else
+      res = builtin_pseudo_handle(utf8) ?? 0
+    end
+  end
+  if res == 0
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+  end
+  if trace_load_enabled()
+    u.write_str_fd(2, "vodka-trace: LoadLibraryW(\"")
+    _ = u.write(2, utf8_p, ulen)
+    u.write_str_fd(2, "\") -> 0x")
+    u.write_u64_hex_fd(2, res.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  res
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_module_handle_a(name_ptr: Ptr[U8]?) -> Usize
+  if g_active_loader == nil
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  if name_ptr == nil
+    if ldr.modules_len > 0
+      return ldr.module_at(0).base
+    end
+    return 0
+  end
+  name = u.span_cstr(name_ptr)
+  res: Usize = 0
+  sb_opt = try_steam_bridge_handle(name)
+  if sb_opt != nil
+    res = sb_opt
+  else
+    found = ldr.find_loaded(name)
+    if found != nil
+      res = found.base
+    else
+      res = builtin_pseudo_handle(name) ?? 0
+    end
+  end
+  if trace_load_enabled()
+    u.write_str_fd(2, "vodka-trace: GetModuleHandleA(\"")
+    u.write_cstr_fd(2, bitcast[Ptr[U8]](name_ptr))
+    u.write_str_fd(2, "\") -> 0x")
+    u.write_u64_hex_fd(2, res.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  res
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_module_handle_w(name_ptr: Ptr[U16]?) -> Usize
+  if g_active_loader == nil
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  if name_ptr == nil
+    if ldr.modules_len > 0
+      return ldr.module_at(0).base
+    end
+    return 0
+  end
+  ulen: Usize = 0
+  utf8_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](name_ptr), &ulen)
+  if utf8_opt == nil
+    return 0
+  end
+  utf8_p = bitcast[Ptr[U8]](utf8_opt)
+  defer u.free(bitcast[Ptr[Void]?](utf8_p))
+  utf8 = u.ByteSpan { ptr: utf8_opt, len: ulen }
+
+  res: Usize = 0
+  sb_opt = try_steam_bridge_handle(utf8)
+  if sb_opt != nil
+    res = sb_opt
+  else
+    found = ldr.find_loaded(utf8)
+    if found != nil
+      res = found.base
+    else
+      res = builtin_pseudo_handle(utf8) ?? 0
+    end
+  end
+  if trace_load_enabled()
+    u.write_str_fd(2, "vodka-trace: GetModuleHandleW(\"")
+    _ = u.write(2, utf8_p, ulen)
+    u.write_str_fd(2, "\") -> 0x")
+    u.write_u64_hex_fd(2, res.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  res
+end
+
+@[nogc]
+def lookup_export_by_name(module_base: Usize, name: u.ByteSpan) -> Usize?
+  if g_active_loader == nil
+    return nil
+  end
+  bitcast[Ptr[ModuleLoader]](g_active_loader).get_proc_address(module_base, name)
+end
+
+@[nogc]
+def lookup_export_by_ordinal(module_base: Usize, ordinal: U16) -> Usize?
+  if g_active_loader == nil
+    return nil
+  end
+  bitcast[Ptr[ModuleLoader]](g_active_loader).get_proc_address_by_ordinal(module_base, ordinal)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_proc_address(module_base: Usize, proc_ptr: Ptr[U8]?) -> Usize
+  if g_active_loader == nil or proc_ptr == nil
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  paddr = bitcast[Usize](proc_ptr)
+  if paddr < 0x10000
+    ordinal = (paddr & 0xFFFF).to_u16
+    res = ldr.get_proc_address_by_ordinal(module_base, ordinal) ?? 0
+    if trace_load_enabled()
+      u.write_str_fd(2, "vodka-trace: GetProcAddress(0x")
+      u.write_u64_hex_fd(2, module_base.to_u64)
+      u.write_str_fd(2, ", #")
+      u.write_u64_dec_fd(2, ordinal.to_u64)
+      u.write_str_fd(2, ") -> 0x")
+      u.write_u64_hex_fd(2, res.to_u64)
+      u.write_str_fd(2, "\n")
+    end
+    return res
+  end
+  name = u.span_cstr(proc_ptr)
+  res = ldr.get_proc_address(module_base, name) ?? 0
+  if trace_load_enabled()
+    u.write_str_fd(2, "vodka-trace: GetProcAddress(0x")
+    u.write_u64_hex_fd(2, module_base.to_u64)
+    u.write_str_fd(2, ", \"")
+    u.write_cstr_fd(2, bitcast[Ptr[U8]](proc_ptr))
+    u.write_str_fd(2, "\") -> 0x")
+    u.write_u64_hex_fd(2, res.to_u64)
+    u.write_str_fd(2, "\n")
+  end
+  res
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_load_library_ex_a(name_ptr: Ptr[U8]?, _f: Usize, _fl: U32) -> Usize
+  thunk_load_library_a(name_ptr)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_load_library_ex_w(name_ptr: Ptr[U16]?, _f: Usize, _fl: U32) -> Usize
+  thunk_load_library_w(name_ptr)
+end
+
+@[nogc]
+priv def is_builtin_runtime_code_addr(addr: Usize) -> Bool
+  if addr < 0x10000
+    return false
+  end
+  self_info = DlInfo {}
+  if u.dladdr(bitcast[Ptr[Void]](&thunk_get_module_handle_ex_a), bitcast[Ptr[Void]](&self_info)) == 0 or self_info.dli_fbase == nil
+    return false
+  end
+  q_info = DlInfo {}
+  if u.dladdr(bitcast[Ptr[Void]](addr), bitcast[Ptr[Void]](&q_info)) == 0 or q_info.dli_fbase == nil
+    return false
+  end
+  bitcast[Usize](q_info.dli_fbase) == bitcast[Usize](self_info.dli_fbase)
+end
+
+@[nogc]
+def is_main_executable_handle(hmod: Usize) -> Bool
+  if hmod == 0
+    return true
+  end
+  if g_active_loader == nil
+    return false
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  ldr.modules_len > 0 and ldr.module_at(0).base == hmod
+end
+
+@[nogc]
+def has_active_loader() -> Bool
+  if g_active_loader == nil
+    return false
+  end
+  bitcast[Ptr[ModuleLoader]](g_active_loader).modules_len > 0
+end
+
+@[nogc]
+def resolve_module_dos_path(hmod: Usize, out_buf: Ptr[U8], out_cap: Usize) -> Usize?
+  if out_cap == 0
+    return nil
+  end
+  if steam_bridge.is_module_handle(hmod)
+    sc_path = "C:\\Program Files (x86)\\Steam\\steamclient64.dll"
+    n = u.min_usize(sc_path.len, out_cap)
+    u.copy_bytes(out_buf, sc_path.cstr, n)
+    return n
+  end
+  sys_opt = builtin_pseudo_name(hmod)
+  if sys_opt != nil
+    sys_name = sys_opt
+    pfx = "C:\\windows\\system32\\"
+    suf = ".dll"
+    total = pfx.len + sys_name.len + suf.len
+    if total > out_cap
+      return nil
+    end
+    u.copy_bytes(out_buf, pfx.cstr, pfx.len)
+    if sys_name.ptr != nil and sys_name.len > 0
+      u.copy_bytes(u.ptr_add_u8(out_buf, pfx.len), bitcast[Ptr[U8]](sys_name.ptr), sys_name.len)
+    end
+    u.copy_bytes(u.ptr_add_u8(out_buf, pfx.len + sys_name.len), suf.cstr, suf.len)
+    return total
+  end
+  if g_active_loader == nil
+    return nil
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  ldr.lock_modules()
+  defer ldr.unlock_modules()
+  i: Usize = 0
+  while i < ldr.modules_len
+    m = ldr.module_at(i).*
+    if m.base == hmod
+      if i == 0 and m.dos_path_len == 0
+        return nil
+      end
+      if m.dos_path_len > 0 and m.dos_path != nil
+        n = u.min_usize(m.dos_path_len, out_cap)
+        u.copy_bytes(out_buf, bitcast[Ptr[U8]](m.dos_path), n)
+        return n
+      end
+      mname = u.ByteSpan { ptr: m.name, len: m.name_len }
+      sep_opt = last_sep_pos(mname)
+      base_only = mname
+      if sep_opt != nil
+        base_only = sub_span(mname, sep_opt + 1, mname.len)
+      end
+      pfx = "C:\\windows\\system32\\"
+      total = pfx.len + base_only.len
+      if total > out_cap
+        return nil
+      end
+      u.copy_bytes(out_buf, pfx.cstr, pfx.len)
+      if base_only.ptr != nil and base_only.len > 0
+        u.copy_bytes(u.ptr_add_u8(out_buf, pfx.len), bitcast[Ptr[U8]](base_only.ptr), base_only.len)
+      end
+      return total
+    end
+    i += 1
+  end
+  nil
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_module_handle_ex_a(flags: U32, name_ptr: Ptr[U8]?, out_mod: Ptr[Usize]?) -> I32
+  if out_mod == nil
+    os_thunks.thunk_set_last_error(87)
+    return 0
+  end
+  out = bitcast[Ptr[Usize]](out_mod)
+  if (flags & 4) != 0
+    addr = bitcast[Usize](name_ptr)
+    if addr == 0
+      out.* = 0
+      os_thunks.thunk_set_last_error(error_mod_not_found)
+      return 0
+    end
+    if steam_bridge.owns_address(addr)
+      out.* = steam_bridge.get_module_handle()
+      return 1
+    end
+    if g_active_loader != nil
+      ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+      ldr.lock_modules()
+      i: Usize = 0
+      while i < ldr.modules_len
+        m = ldr.module_at(i).*
+        if addr >= m.base and addr < m.base + m.size
+          out.* = m.base
+          ldr.unlock_modules()
+          return 1
+        end
+        i += 1
+      end
+      ldr.unlock_modules()
+    end
+    if is_builtin_runtime_code_addr(addr)
+      out.* = builtin_pseudo_handle(u.span_str("kernel32")) ?? 0
+      if out.* != 0
+        return 1
+      end
+    end
+    out.* = 0
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+    return 0
+  end
+  h = thunk_get_module_handle_a(name_ptr)
+  out.* = h
+  if h == 0
+    os_thunks.thunk_set_last_error(error_mod_not_found)
+    return 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_module_handle_ex_w(flags: U32, name_ptr: Ptr[U16]?, out_mod: Ptr[Usize]?) -> I32
+  if out_mod == nil
+    return 0
+  end
+  if (flags & 4) != 0
+    return thunk_get_module_handle_ex_a(flags, bitcast[Ptr[U8]?](name_ptr), out_mod)
+  end
+  h = thunk_get_module_handle_w(name_ptr)
+  bitcast[Ptr[Usize]](out_mod).* = h
+  if h != 0
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_free_library(_h: Usize) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_disable_thread_library_calls(hmod: Usize) -> I32
+  if g_active_loader == nil
+    return 1
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  ldr.lock_modules()
+  defer ldr.unlock_modules()
+  i: Usize = 0
+  while i < ldr.modules_len
+    m = ldr.module_at(i)
+    if m.base == hmod
+      m.disable_thread_calls = true
+      break
+    end
+    i += 1
+  end
+  1
+end
+
+# ============================================================================
+# Win32 PE .rsrc Resource Table Lookup
+# ============================================================================
+
+struct ResHandleEntry
+  data_ptr: Ptr[Void]?
+  size: U32
+end
+
+const res_handle_base: Usize = 0x7F000000
+const res_max_handles: Usize = 128
+g_res_handles: StaticArray[ResHandleEntry, 128] = StaticArray[ResHandleEntry, 128].zero()
+g_res_next: Usize = 0
+
+const res_kind_none: U8 = 0
+const res_kind_id: U8 = 1
+const res_kind_utf16: U8 = 2
+const res_kind_ascii: U8 = 3
+
+struct ResKey
+  kind: U8
+  id_val: U16
+  utf16_ptr: Ptr[U16]?
+  ascii_ptr: Ptr[U8]?
+  str_len: Usize
+end
+
+@[nogc]
+priv def parse_res_key_w(raw: Ptr[Void]?) -> ResKey
+  if raw == nil
+    return ResKey {}
+  end
+  addr = bitcast[Usize](raw)
+  if addr < 0x10000
+    return ResKey { kind: res_kind_id, id_val: (addr & 0xFFFF).to_u16 }
+  end
+  ws = bitcast[Ptr[U16]](raw)
+  n: Usize = 0
+  while ws[n] != 0 and n < 256
+    n += 1
+  end
+  if n >= 2 and ws[0] == 35 # '#'
+    val: U32 = 0
+    ok = true
+    i: Usize = 1
+    while i < n
+      ch = ws[i]
+      if ch < 48 or ch > 57
+        ok = false
+        break
+      end
+      val = val * 10 + (ch - 48).to_u32
+      if val > 0xFFFF
+        ok = false
+        break
+      end
+      i += 1
+    end
+    if ok
+      return ResKey { kind: res_kind_id, id_val: (val & 0xFFFF).to_u16 }
+    end
+  end
+  ResKey { kind: res_kind_utf16, utf16_ptr: bitcast[Ptr[U16]?](ws), str_len: n }
+end
+
+@[nogc]
+priv def parse_res_key_a(raw: Ptr[Void]?) -> ResKey
+  if raw == nil
+    return ResKey {}
+  end
+  addr = bitcast[Usize](raw)
+  if addr < 0x10000
+    return ResKey { kind: res_kind_id, id_val: (addr & 0xFFFF).to_u16 }
+  end
+  cs = bitcast[Ptr[U8]](raw)
+  n = u.cstr_len(cs)
+  if n >= 2 and cs[0] == 35 # '#'
+    val: U32 = 0
+    ok = true
+    i: Usize = 1
+    while i < n
+      ch = cs[i]
+      if ch < 48 or ch > 57
+        ok = false
+        break
+      end
+      val = val * 10 + (ch - 48).to_u32
+      if val > 0xFFFF
+        ok = false
+        break
+      end
+      i += 1
+    end
+    if ok
+      return ResKey { kind: res_kind_id, id_val: (val & 0xFFFF).to_u16 }
+    end
+  end
+  ResKey { kind: res_kind_ascii, ascii_ptr: bitcast[Ptr[U8]?](cs), str_len: n }
+end
+
+@[nogc]
+priv def match_res_dir_entry(mapped: Ptr[U8], mapped_len: Usize, rsrc_rva: Usize, name_or_id: U32, key: ResKey) -> Bool
+  is_named = (name_or_id & 0x80000000) != 0
+  if key.kind == res_kind_id
+    return !is_named and (name_or_id & 0xFFFF).to_u16 == key.id_val
+  end
+  if !is_named
+    return false
+  end
+  str_off = rsrc_rva + (name_or_id & 0x7FFFFFFF).to_usize
+  if str_off + 2 > mapped_len
+    return false
+  end
+  slen = u.read_u16_le(mapped, str_off).to_usize
+  if slen != key.str_len or str_off + 2 + slen * 2 > mapped_len
+    return false
+  end
+  if key.kind == res_kind_utf16 and key.utf16_ptr != nil
+    wp = bitcast[Ptr[U16]](key.utf16_ptr)
+    i: Usize = 0
+    while i < slen
+      c1 = u.read_u16_le(mapped, str_off + 2 + i * 2)
+      c2 = wp[i]
+      a1 = c1
+      if a1 >= 65 and a1 <= 90
+        a1 += 32
+      end
+      a2 = c2
+      if a2 >= 65 and a2 <= 90
+        a2 += 32
+      end
+      if a1 != a2
+        return false
+      end
+      i += 1
+    end
+    return true
+  elsif key.kind == res_kind_ascii and key.ascii_ptr != nil
+    ap = bitcast[Ptr[U8]](key.ascii_ptr)
+    i: Usize = 0
+    while i < slen
+      c1 = u.read_u16_le(mapped, str_off + 2 + i * 2)
+      if c1 > 0x7F
+        return false
+      end
+      if u.ascii_lower(c1.to_u8) != u.ascii_lower(ap[i])
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+  false
+end
+
+@[nogc]
+priv def find_res_sub_entry(mapped: Ptr[U8], mapped_len: Usize, rsrc_rva: Usize, dir_off: Usize, use_key: Bool, key: ResKey) -> U32?
+  if dir_off + 16 > mapped_len
+    return nil
+  end
+  n_named = u.read_u16_le(mapped, dir_off + 12).to_usize
+  n_id = u.read_u16_le(mapped, dir_off + 14).to_usize
+  total = n_named + n_id
+  entries_off = dir_off + 16
+  if entries_off + total * 8 > mapped_len
+    return nil
+  end
+  if !use_key
+    if total == 0
+      return nil
+    end
+    return u.read_u32_le(mapped, entries_off + 4)
+  end
+  i: Usize = 0
+  while i < total
+    eo = entries_off + i * 8
+    name_or_id = u.read_u32_le(mapped, eo)
+    if match_res_dir_entry(mapped, mapped_len, rsrc_rva, name_or_id, key)
+      return u.read_u32_le(mapped, eo + 4)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def find_resource_common(hmod: Usize, type_key: ResKey, name_key: ResKey, lang: U16) -> Usize
+  if g_active_loader == nil
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  mod_opt: Ptr[LoadedModule]? = nil
+  if hmod == 0
+    if ldr.modules_len > 0
+      mod_opt = ldr.module_at(0)
+    end
+  else
+    mod_opt = ldr.find_by_base(hmod)
+  end
+  if mod_opt == nil
+    return 0
+  end
+  mod = mod_opt
+
+  rsrc_dir = mod.info.data_dirs[2] # IMAGE_DIRECTORY_ENTRY_RESOURCE
+  if rsrc_dir.virtual_address == 0 or rsrc_dir.size < 16
+    return 0
+  end
+  rsrc_rva = rsrc_dir.virtual_address.to_usize
+  if rsrc_rva + 16 > mod.size
+    return 0
+  end
+  mapped = bitcast[Ptr[U8]](mod.base)
+  mapped_len = mod.size
+
+  l1_opt = find_res_sub_entry(mapped, mapped_len, rsrc_rva, rsrc_rva, true, type_key)
+  if l1_opt == nil
+    return 0
+  end
+  l1 = l1_opt
+  if (l1 & 0x80000000) == 0
+    return 0
+  end
+  l2_dir = rsrc_rva + (l1 & 0x7FFFFFFF).to_usize
+
+  l2_opt = find_res_sub_entry(mapped, mapped_len, rsrc_rva, l2_dir, true, name_key)
+  if l2_opt == nil
+    return 0
+  end
+  l2 = l2_opt
+  if (l2 & 0x80000000) == 0
+    return 0
+  end
+  l3_dir = rsrc_rva + (l2 & 0x7FFFFFFF).to_usize
+
+  l3_opt: U32? = nil
+  if lang != 0
+    l3_opt = find_res_sub_entry(mapped, mapped_len, rsrc_rva, l3_dir, true, ResKey { kind: res_kind_id, id_val: lang })
+  end
+  if l3_opt == nil
+    l3_opt = find_res_sub_entry(mapped, mapped_len, rsrc_rva, l3_dir, false, ResKey {})
+  end
+  if l3_opt == nil
+    return 0
+  end
+  l3 = l3_opt
+  if (l3 & 0x80000000) != 0
+    return 0
+  end
+  data_entry_off = rsrc_rva + l3.to_usize
+  if data_entry_off + 16 > mapped_len
+    return 0
+  end
+
+  data_rva = u.read_u32_le(mapped, data_entry_off).to_usize
+  data_size = u.read_u32_le(mapped, data_entry_off + 4)
+  if data_rva + data_size.to_usize > mod.size
+    return 0
+  end
+  ptr = bitcast[Ptr[Void]?](mod.base + data_rva)
+
+  idx: Usize = 0
+  while idx < res_max_handles
+    entry = g_res_handles[idx]
+    if entry.size == data_size and entry.data_ptr != nil and bitcast[Usize](entry.data_ptr) == (mod.base + data_rva)
+      return res_handle_base + idx
+    end
+    idx += 1
+  end
+  slot = (&g_res_next).atomic_add(1.to_usize, u.ord_monotonic) % res_max_handles
+  g_res_handles[slot] = ResHandleEntry { data_ptr: ptr, size: data_size }
+  res_handle_base + slot
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_find_resource_w(hmod: Usize, lp_name: Ptr[Void]?, lp_type: Ptr[Void]?) -> Usize
+  tk = parse_res_key_w(lp_type)
+  nk = parse_res_key_w(lp_name)
+  if tk.kind == res_kind_none or nk.kind == res_kind_none
+    return 0
+  end
+  find_resource_common(hmod, tk, nk, 0)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_find_resource_a(hmod: Usize, lp_name: Ptr[Void]?, lp_type: Ptr[Void]?) -> Usize
+  tk = parse_res_key_a(lp_type)
+  nk = parse_res_key_a(lp_name)
+  if tk.kind == res_kind_none or nk.kind == res_kind_none
+    return 0
+  end
+  find_resource_common(hmod, tk, nk, 0)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_find_resource_ex_w(hmod: Usize, lp_type: Ptr[Void]?, lp_name: Ptr[Void]?, w_lang: U16) -> Usize
+  tk = parse_res_key_w(lp_type)
+  nk = parse_res_key_w(lp_name)
+  if tk.kind == res_kind_none or nk.kind == res_kind_none
+    return 0
+  end
+  find_resource_common(hmod, tk, nk, w_lang)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_find_resource_ex_a(hmod: Usize, lp_type: Ptr[Void]?, lp_name: Ptr[Void]?, w_lang: U16) -> Usize
+  tk = parse_res_key_a(lp_type)
+  nk = parse_res_key_a(lp_name)
+  if tk.kind == res_kind_none or nk.kind == res_kind_none
+    return 0
+  end
+  find_resource_common(hmod, tk, nk, w_lang)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_load_resource(_hmod: Usize, h_res_info: Usize) -> Usize
+  if h_res_info < res_handle_base or h_res_info >= res_handle_base + res_max_handles
+    return 0
+  end
+  h_res_info
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_lock_resource(h_res_data: Usize) -> Ptr[Void]?
+  if h_res_data < res_handle_base or h_res_data >= res_handle_base + res_max_handles
+    return nil
+  end
+  g_res_handles[h_res_data - res_handle_base].data_ptr
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_sizeof_resource(_hmod: Usize, h_res_info: Usize) -> U32
+  if h_res_info < res_handle_base or h_res_info >= res_handle_base + res_max_handles
+    return 0
+  end
+  g_res_handles[h_res_info - res_handle_base].size
+end
+
+@[nogc]
+def resolve_kernel_loader_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.span_eql_str(func_name, "LoadLibraryA")
+    return bitcast[Usize](&thunk_load_library_a)
+  elsif u.span_eql_str(func_name, "LoadLibraryW")
+    return bitcast[Usize](&thunk_load_library_w)
+  elsif u.span_eql_str(func_name, "LoadLibraryExA")
+    return bitcast[Usize](&thunk_load_library_ex_a)
+  elsif u.span_eql_str(func_name, "LoadLibraryExW")
+    return bitcast[Usize](&thunk_load_library_ex_w)
+  elsif u.span_eql_str(func_name, "GetModuleHandleA")
+    return bitcast[Usize](&thunk_get_module_handle_a)
+  elsif u.span_eql_str(func_name, "GetModuleHandleW")
+    return bitcast[Usize](&thunk_get_module_handle_w)
+  elsif u.span_eql_str(func_name, "GetModuleHandleExA")
+    return bitcast[Usize](&thunk_get_module_handle_ex_a)
+  elsif u.span_eql_str(func_name, "GetModuleHandleExW")
+    return bitcast[Usize](&thunk_get_module_handle_ex_w)
+  elsif u.span_eql_str(func_name, "GetProcAddress")
+    return bitcast[Usize](&thunk_get_proc_address)
+  elsif u.span_eql_str(func_name, "FreeLibrary")
+    return bitcast[Usize](&thunk_free_library)
+  elsif u.span_eql_str(func_name, "DisableThreadLibraryCalls")
+    return bitcast[Usize](&thunk_disable_thread_library_calls)
+  elsif u.span_eql_str(func_name, "FindResourceW")
+    return bitcast[Usize](&thunk_find_resource_w)
+  elsif u.span_eql_str(func_name, "FindResourceA")
+    return bitcast[Usize](&thunk_find_resource_a)
+  elsif u.span_eql_str(func_name, "FindResourceExW")
+    return bitcast[Usize](&thunk_find_resource_ex_w)
+  elsif u.span_eql_str(func_name, "FindResourceExA")
+    return bitcast[Usize](&thunk_find_resource_ex_a)
+  elsif u.span_eql_str(func_name, "LoadResource")
+    return bitcast[Usize](&thunk_load_resource)
+  elsif u.span_eql_str(func_name, "LockResource")
+    return bitcast[Usize](&thunk_lock_resource)
+  elsif u.span_eql_str(func_name, "SizeofResource")
+    return bitcast[Usize](&thunk_sizeof_resource)
+  end
+  nil
+end
+
+# ============================================================================
+# ModuleLoader
+# ============================================================================
+
+const max_tls_modules: Usize = 256
+
+struct TlsTemplate
+  present: Bool
+  slot: U32
+  raw_start: Usize
+  raw_len: Usize
+  alloc_len: Usize
+end
+
+struct DllNotifyEntry
+  base: Usize
+  entry: Usize
+end
+
+struct DirEntry
+  ptr: Ptr[U8]?
+  len: Usize
+end
+
+struct TlsBlockEntry
+  ptr: Ptr[U8]?
+  len: Usize
+end
+
+struct LocatedDll
+  bytes: Ptr[U8]?
+  bytes_len: Usize
+  posix_path: Ptr[U8]?
+  posix_len: Usize
+end
+
+g_trace_pool: Ptr[U8]? = nil
+g_trace_pool_used: Usize = 0
+const trace_pool_size: Usize = 256 * 1024
+
+@[nogc]
+def is_core_known_dll(lower_name: u.ByteSpan) -> Bool
+  u.span_eql_str(lower_name, "ntdll.dll") or u.span_eql_str(lower_name, "ntdll")
+end
+
+@[nogc]
+def is_windows_system_dir(dir: u.ByteSpan) -> Bool
+  if dir.ptr == nil
+    return false
+  end
+  p = bitcast[Ptr[U8]](dir.ptr)
+  end_i = dir.len
+  while end_i > 0 and (p[end_i - 1] == 47 or p[end_i - 1] == 92)
+    end_i -= 1
+  end
+  trimmed = sub_span(dir, 0, end_i)
+  if trimmed.len >= 17
+    tail17 = sub_span(trimmed, trimmed.len - 17, trimmed.len)
+    if u.span_eql_icase_str(tail17, "/windows/system32") or u.span_eql_icase_str(tail17, "\\windows\\system32")
+      return true
+    end
+  end
+  if trimmed.len >= 17
+    tail17 = sub_span(trimmed, trimmed.len - 17, trimmed.len)
+    if u.span_eql_icase_str(tail17, "/windows/syswow64") or u.span_eql_icase_str(tail17, "\\windows\\syswow64")
+      return true
+    end
+  end
+  false
+end
+
+@[nogc]
+def is_foreign_runtime_builtin_pe(bytes: Ptr[U8]?, len: Usize) -> Bool
+  if bytes == nil or len < 0x40 + 16
+    return false
+  end
+  p = u.ptr_add_u8(bitcast[Ptr[U8]](bytes), 0x40)
+  rem = len - 0x40
+  if rem >= 16 and u.eql_bytes(p, 16, "Wine builtin DLL".cstr, 16)
+    return true
+  end
+  if rem >= 20 and u.eql_bytes(p, 20, "Wine placeholder DLL".cstr, 20)
+    return true
+  end
+  false
+end
+
+struct ModuleLoader
+  vm: virtual.VirtualMemory
+  modules_ptr: Ptr[LoadedModule]?
+  modules_len: Usize
+  modules_cap: Usize
+  modules_lock: U32
+  dirs_ptr: Ptr[DirEntry]?
+  dirs_len: Usize
+  dirs_cap: Usize
+  tls_slots: StaticArray[Usize, 256]
+  tls_templates: StaticArray[TlsTemplate, 256]
+  tls_blocks_ptr: Ptr[TlsBlockEntry]?
+  tls_blocks_len: Usize
+  tls_blocks_cap: Usize
+  next_tls_index: U32
+
+  @[nogc]
+  def module_at(idx: Usize) -> Ptr[LoadedModule]
+    bitcast[Ptr[LoadedModule]](bitcast[Usize](@modules_ptr) + idx * sizeof[LoadedModule]())
+  end
+
+  @[nogc]
+  def dir_at(idx: Usize) -> Ptr[DirEntry]
+    bitcast[Ptr[DirEntry]](bitcast[Usize](@dirs_ptr) + idx * sizeof[DirEntry]())
+  end
+
+  @[nogc]
+  def tls_block_at(idx: Usize) -> Ptr[TlsBlockEntry]
+    bitcast[Ptr[TlsBlockEntry]](bitcast[Usize](@tls_blocks_ptr) + idx * sizeof[TlsBlockEntry]())
+  end
+
+  @[nogc]
+  mut def lock_modules() -> Void
+    while !(&@modules_lock).atomic_cas(0.to_u32, 1.to_u32, u.ord_acquire, u.ord_monotonic)
+      Atomic.pause()
+    end
+  end
+
+  @[nogc]
+  mut def unlock_modules() -> Void
+    (&@modules_lock).atomic_store(0.to_u32, u.ord_release)
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    if g_active_loader != nil and bitcast[Usize](g_active_loader) == bitcast[Usize](self)
+      g_active_loader = nil
+    end
+    bi: Usize = 0
+    while bi < @tls_blocks_len
+      blk = self.tls_block_at(bi).*
+      if blk.ptr != nil
+        u.free(bitcast[Ptr[Void]?](blk.ptr))
+      end
+      bi += 1
+    end
+    if @tls_blocks_ptr != nil
+      u.free(bitcast[Ptr[Void]?](@tls_blocks_ptr))
+      @tls_blocks_ptr = nil
+    end
+    @tls_blocks_len = 0
+    @tls_blocks_cap = 0
+
+    mi: Usize = 0
+    while mi < @modules_len
+      m = self.module_at(mi).*
+      if m.name != nil
+        u.free(bitcast[Ptr[Void]?](m.name))
+      end
+      if m.dos_path != nil
+        u.free(bitcast[Ptr[Void]?](m.dos_path))
+      end
+      mi += 1
+    end
+    if @modules_ptr != nil
+      u.free(bitcast[Ptr[Void]?](@modules_ptr))
+      @modules_ptr = nil
+    end
+    @modules_len = 0
+    @modules_cap = 0
+
+    di: Usize = 0
+    while di < @dirs_len
+      d = self.dir_at(di).*
+      if d.ptr != nil
+        u.free(bitcast[Ptr[Void]?](d.ptr))
+      end
+      di += 1
+    end
+    if @dirs_ptr != nil
+      u.free(bitcast[Ptr[Void]?](@dirs_ptr))
+      @dirs_ptr = nil
+    end
+    @dirs_len = 0
+    @dirs_cap = 0
+
+    @vm.deinit()
+  end
+
+  @[nogc]
+  mut def tls_array_ptr() -> U64
+    bitcast[Usize](&@tls_slots[0]).to_u64
+  end
+
+  @[nogc]
+  mut def append_tls_block(p: Ptr[U8], len: Usize) -> Bool
+    if @tls_blocks_len >= @tls_blocks_cap
+      new_cap: Usize = 16
+      if @tls_blocks_cap > 0
+        new_cap = @tls_blocks_cap * 2
+      end
+      nb = u.realloc(bitcast[Ptr[Void]?](@tls_blocks_ptr), new_cap * sizeof[TlsBlockEntry]())
+      if nb == nil
+        return false
+      end
+      @tls_blocks_ptr = bitcast[Ptr[TlsBlockEntry]?](nb)
+      @tls_blocks_cap = new_cap
+    end
+    self.tls_block_at(@tls_blocks_len).* = TlsBlockEntry { ptr: bitcast[Ptr[U8]?](p), len: len }
+    @tls_blocks_len += 1
+    true
+  end
+
+  @[nogc]
+  mut def append_module(m: LoadedModule) -> Usize?
+    if @modules_len >= @modules_cap
+      new_cap: Usize = 16
+      if @modules_cap > 0
+        new_cap = @modules_cap * 2
+      end
+      nb = u.realloc(bitcast[Ptr[Void]?](@modules_ptr), new_cap * sizeof[LoadedModule]())
+      if nb == nil
+        return nil
+      end
+      @modules_ptr = bitcast[Ptr[LoadedModule]?](nb)
+      @modules_cap = new_cap
+    end
+    idx = @modules_len
+    self.module_at(idx).* = m
+    @modules_len += 1
+    idx
+  end
+
+  @[nogc]
+  mut def add_search_dir(dir: u.ByteSpan) -> Bool
+    if dir.len == 0 or dir.ptr == nil
+      return true
+    end
+    if @dirs_len >= @dirs_cap
+      new_cap: Usize = 16
+      if @dirs_cap > 0
+        new_cap = @dirs_cap * 2
+      end
+      nb = u.realloc(bitcast[Ptr[Void]?](@dirs_ptr), new_cap * sizeof[DirEntry]())
+      if nb == nil
+        return false
+      end
+      @dirs_ptr = bitcast[Ptr[DirEntry]?](nb)
+      @dirs_cap = new_cap
+    end
+    dup = dup_span_z(dir)
+    if dup == nil
+      return false
+    end
+    self.dir_at(@dirs_len).* = DirEntry { ptr: dup, len: dir.len }
+    @dirs_len += 1
+    true
+  end
+
+  @[nogc]
+  mut def init_module_tls(mapped: Ptr[U8], mapped_len: Usize, info: Ptr[pe.PeImageInfo]) -> I32
+    dir = info.data_dirs[pe.dir_tls]
+    if dir.virtual_address == 0 or dir.virtual_address.to_usize + sizeof[pe.TlsDirectory64]() > mapped_len
+      return ldr_ok
+    end
+    tls_desc = pe.TlsDirectory64 {}
+    u.copy_bytes(bitcast[Ptr[U8]](&tls_desc), u.ptr_add_u8(mapped, dir.virtual_address.to_usize), sizeof[pe.TlsDirectory64]())
+    if @next_tls_index.to_usize >= max_tls_modules
+      return ldr_err_oom
+    end
+    slot = @next_tls_index
+    @next_tls_index += 1
+
+    raw_len: Usize = 0
+    if tls_desc.end_address_of_raw_data > tls_desc.start_address_of_raw_data
+      raw_len = (tls_desc.end_address_of_raw_data - tls_desc.start_address_of_raw_data).to_usize
+    end
+    zero_len = tls_desc.size_of_zero_fill.to_usize
+    alloc_len = raw_len + zero_len
+    if alloc_len < 64
+      alloc_len = 64
+    end
+
+    blk_opt = u.malloc_z(alloc_len)
+    if blk_opt == nil
+      return ldr_err_oom
+    end
+    blk = bitcast[Ptr[U8]](blk_opt)
+    if raw_len > 0 and tls_desc.start_address_of_raw_data != 0
+      src_p = bitcast[Ptr[U8]](tls_desc.start_address_of_raw_data.to_usize)
+      u.copy_bytes(blk, src_p, raw_len)
+    end
+    if !self.append_tls_block(blk, alloc_len)
+      u.free(bitcast[Ptr[Void]?](blk))
+      return ldr_err_oom
+    end
+    @tls_slots[slot.to_usize] = bitcast[Usize](blk)
+    raw_start: Usize = 0
+    if raw_len > 0
+      raw_start = tls_desc.start_address_of_raw_data.to_usize
+    end
+    @tls_templates[slot.to_usize] = TlsTemplate {
+      present: true,
+      slot: slot,
+      raw_start: raw_start,
+      raw_len: raw_len,
+      alloc_len: alloc_len
+    }
+    if tls_desc.address_of_index != 0
+      bitcast[Ptr[U32]](tls_desc.address_of_index.to_usize).* = slot
+    end
+    ldr_ok
+  end
+
+  @[nogc]
+  def find_loaded(name: u.ByteSpan) -> Ptr[LoadedModule]?
+    target = normalize_dll_name_for_override(name)
+    i: Usize = 0
+    while i < @modules_len
+      m = self.module_at(i)
+      mn = u.ByteSpan { ptr: m.name, len: m.name_len }
+      if u.eql_icase(mn.ptr, mn.len, name.ptr, name.len)
+        return m
+      end
+      if m.is_dll and target.len > 0
+        mbase = normalize_dll_name_for_override(mn)
+        if u.eql_icase(mbase.ptr, mbase.len, target.ptr, target.len)
+          return m
+        end
+      end
+      i += 1
+    end
+    nil
+  end
+
+  @[nogc]
+  def find_by_base(base: Usize) -> Ptr[LoadedModule]?
+    i: Usize = 0
+    while i < @modules_len
+      m = self.module_at(i)
+      if m.base == base
+        return m
+      end
+      i += 1
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def resolve_module_export_by_ordinal(mod: Ptr[LoadedModule], ordinal: U16) -> Usize?
+    mapped = bitcast[Ptr[U8]](mod.base)
+    res = resolve_pe_export_by_ordinal(mapped, mod.size, &mod.info, ordinal)
+    if res.status != pe.pe_ok or res.kind == 0
+      return nil
+    end
+    if res.kind == 1
+      return mod.base + res.rva.to_usize
+    end
+    fwd = res.forwarder
+    dot_opt = find_byte(fwd, 46) # '.'
+    if dot_opt != nil
+      tgt_dll = sub_span(fwd, 0, dot_opt)
+      tgt_sym = sub_span(fwd, dot_opt + 1, fwd.len)
+      if tgt_sym.len > 1 and tgt_sym.ptr != nil and bitcast[Ptr[U8]](tgt_sym.ptr)[0] == 35
+        ord_span = sub_span(tgt_sym, 1, tgt_sym.len)
+        val: U32 = 0
+        ok = ord_span.len > 0
+        oi: Usize = 0
+        op = bitcast[Ptr[U8]](ord_span.ptr)
+        while oi < ord_span.len
+          if op[oi] < 48 or op[oi] > 57
+            ok = false
+            break
+          end
+          val = val * 10 + (op[oi] - 48).to_u32
+          if val > 0xFFFF
+            ok = false
+            break
+          end
+          oi += 1
+        end
+        if ok
+          return self.resolve_ordinal_import(tgt_dll, (val & 0xFFFF).to_u16)
+        end
+      else
+        return self.resolve_single_import(tgt_dll, tgt_sym)
+      end
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def resolve_native_ordinal_import(effective_dll: u.ByteSpan, ordinal: U16) -> Usize?
+    mod = self.load_dll_by_name(effective_dll)
+    if mod != nil
+      return self.resolve_module_export_by_ordinal(mod, ordinal)
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def resolve_module_export(mod: Ptr[LoadedModule], proc_name: u.ByteSpan) -> Usize?
+    mapped = bitcast[Ptr[U8]?](mod.base)
+    res = pe.resolve_export(mapped, mod.size, &mod.info, proc_name)
+    if res.status != pe.pe_ok or res.kind == 0
+      return nil
+    end
+    if res.kind == 1
+      return mod.base + res.rva.to_usize
+    end
+    fwd = res.forwarder
+    dot_opt = find_byte(fwd, 46)
+    if dot_opt != nil
+      tgt_dll = sub_span(fwd, 0, dot_opt)
+      tgt_sym = sub_span(fwd, dot_opt + 1, fwd.len)
+      return self.resolve_single_import(tgt_dll, tgt_sym)
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def resolve_native_import(effective_dll: u.ByteSpan, func_name: u.ByteSpan) -> Usize?
+    if trace_load_enabled() and effective_dll.ptr != nil and func_name.ptr != nil
+      u.write_str_fd(2, "vodka-trace: native import ")
+      _ = u.write(2, bitcast[Ptr[U8]](effective_dll.ptr), effective_dll.len)
+      u.write_str_fd(2, "!")
+      _ = u.write(2, bitcast[Ptr[U8]](func_name.ptr), func_name.len)
+      u.write_str_fd(2, "\n")
+    end
+    mod = self.load_dll_by_name(effective_dll)
+    if mod != nil
+      return self.resolve_module_export(mod, func_name)
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def get_proc_address(base: Usize, proc_name: u.ByteSpan) -> Usize?
+    if base == 0
+      return nil
+    end
+    if steam_bridge.is_module_handle(base)
+      return steam_bridge.resolve_export(proc_name)
+    end
+    sys_opt = builtin_pseudo_name(base)
+    if sys_opt != nil
+      sys_name = sys_opt
+      ov = game_fixes.resolve_thunk_override(sys_name, proc_name)
+      if ov != nil
+        return ov
+      end
+      return resolve_builtin_dll_export(sys_name, proc_name)
+    end
+    mod_opt = self.find_by_base(base)
+    if mod_opt != nil
+      mod = mod_opt
+      mname = u.ByteSpan { ptr: mod.name, len: mod.name_len }
+      ov = game_fixes.resolve_thunk_override(mname, proc_name)
+      if ov != nil
+        return ov
+      end
+      if !mod.is_dll or dll_domain.classify_dll(mname.ptr, mname.len) == dll_domain.DllDomain.unknown
+        return self.resolve_module_export(mod, proc_name)
+      end
+      mode = get_dll_override_mode(mname)
+      match mode
+      when .disabled
+        return nil
+      when .native_only
+        return self.resolve_module_export(mod, proc_name)
+      when .native_then_builtin
+        r = self.resolve_module_export(mod, proc_name)
+        if r != nil
+          return r
+        end
+        return resolve_builtin_dll_export(mname, proc_name)
+      when .builtin_only
+        return resolve_builtin_dll_export(mname, proc_name)
+      else
+        r = resolve_builtin_dll_export(mname, proc_name)
+        if r != nil
+          return r
+        end
+        return self.resolve_module_export(mod, proc_name)
+      end
+    end
+    game_fixes.resolve_thunk_override(u.span_empty(), proc_name)
+  end
+
+  @[nogc]
+  mut def get_proc_address_by_ordinal(base: Usize, ordinal: U16) -> Usize?
+    sys_opt = builtin_pseudo_name(base)
+    if sys_opt != nil
+      return resolve_builtin_ordinal(sys_opt, ordinal)
+    end
+    mod_opt = self.find_by_base(base)
+    if mod_opt != nil
+      mod = mod_opt
+      mname = u.ByteSpan { ptr: mod.name, len: mod.name_len }
+      mode = get_dll_override_mode(mname)
+      if mode == DllOverrideMode.disabled
+        return nil
+      elsif mode == DllOverrideMode.native_only
+        r = self.resolve_module_export_by_ordinal(mod, ordinal)
+        if r != nil
+          return r
+        end
+        sym_opt = standard_windows_ordinal_name(mname, ordinal)
+        if sym_opt != nil
+          return self.resolve_module_export(mod, u.span_str(sym_opt))
+        end
+        return nil
+      elsif mode == DllOverrideMode.native_then_builtin
+        r = self.resolve_module_export_by_ordinal(mod, ordinal)
+        if r != nil
+          return r
+        end
+        sym_opt = standard_windows_ordinal_name(mname, ordinal)
+        if sym_opt != nil
+          r2 = self.resolve_module_export(mod, u.span_str(sym_opt))
+          if r2 != nil
+            return r2
+          end
+        end
+        return resolve_builtin_ordinal(mname, ordinal)
+      elsif mode == DllOverrideMode.builtin_only
+        return resolve_builtin_ordinal(mname, ordinal)
+      else
+        r = self.resolve_module_export_by_ordinal(mod, ordinal)
+        if r != nil
+          return r
+        end
+        sym_opt = standard_windows_ordinal_name(mname, ordinal)
+        if sym_opt != nil
+          r2 = self.resolve_module_export(mod, u.span_str(sym_opt))
+          if r2 != nil
+            return r2
+          end
+        end
+        return resolve_builtin_ordinal(mname, ordinal)
+      end
+    end
+    nil
+  end
+
+  @[nogc]
+  def try_load_from_dir_with_path(dir: u.ByteSpan, orig: u.ByteSpan, lower: u.ByteSpan, out_loc: Ptr[LocatedDll]) -> Bool
+    has_ext = find_byte(lower, 46) != nil
+    plen: Usize = 0
+    p1 = join2_z(dir, "/", lower, "", &plen)
+    if p1 != nil
+      blen: Usize = 0
+      b1 = read_file_if_exists_alloc(u.ByteSpan { ptr: p1, len: plen }, &blen)
+      if b1 != nil
+        out_loc.* = LocatedDll { bytes: b1, bytes_len: blen, posix_path: p1, posix_len: plen }
+        return true
+      end
+      u.free(bitcast[Ptr[Void]?](p1))
+    end
+    if !u.span_eql(orig, lower)
+      plen2: Usize = 0
+      p2 = join2_z(dir, "/", orig, "", &plen2)
+      if p2 != nil
+        blen2: Usize = 0
+        b2 = read_file_if_exists_alloc(u.ByteSpan { ptr: p2, len: plen2 }, &blen2)
+        if b2 != nil
+          out_loc.* = LocatedDll { bytes: b2, bytes_len: blen2, posix_path: p2, posix_len: plen2 }
+          return true
+        end
+        u.free(bitcast[Ptr[Void]?](p2))
+      end
+    end
+    if !has_ext
+      plen3: Usize = 0
+      p3 = join2_z(dir, "/", lower, ".dll", &plen3)
+      if p3 != nil
+        blen3: Usize = 0
+        b3 = read_file_if_exists_alloc(u.ByteSpan { ptr: p3, len: plen3 }, &blen3)
+        if b3 != nil
+          out_loc.* = LocatedDll { bytes: b3, bytes_len: blen3, posix_path: p3, posix_len: plen3 }
+          return true
+        end
+        u.free(bitcast[Ptr[Void]?](p3))
+      end
+    end
+    false
+  end
+
+  @[nogc]
+  def try_load_from_vodka_dll_path(base_only: u.ByteSpan, lower: u.ByteSpan, out_loc: Ptr[LocatedDll]) -> Bool
+    env_c = u.getenv("VODKADLLPATH".cstr)
+    if env_c == nil
+      return false
+    end
+    env_s = u.span_cstr(env_c)
+    ep = bitcast[Ptr[U8]](env_s.ptr)
+    pos: Usize = 0
+    while pos < env_s.len
+      end_c = pos
+      while end_c < env_s.len and ep[end_c] != 58 # ':'
+        end_c += 1
+      end
+      dir = sub_span(env_s, pos, end_c)
+      pos = end_c + 1
+      if dir.len == 0
+        next
+      end
+      sd_len: Usize = 0
+      sd = join2_z(dir, "/x86_64-windows", u.span_empty(), "", &sd_len)
+      if sd != nil
+        ok = self.try_load_from_dir_with_path(u.ByteSpan { ptr: sd, len: sd_len }, base_only, lower, out_loc)
+        u.free(bitcast[Ptr[Void]?](sd))
+        if ok
+          return true
+        end
+      end
+      if self.try_load_from_dir_with_path(dir, base_only, lower, out_loc)
+        return true
+      end
+    end
+    false
+  end
+
+  @[nogc]
+  def accept_located_dll(lower: u.ByteSpan, loc: Ptr[LocatedDll]) -> Bool
+    if is_core_known_dll(lower) and is_foreign_runtime_builtin_pe(loc.bytes, loc.bytes_len)
+      if loc.bytes != nil
+        u.free(bitcast[Ptr[Void]?](loc.bytes))
+      end
+      if loc.posix_path != nil
+        u.free(bitcast[Ptr[Void]?](loc.posix_path))
+      end
+      return false
+    end
+    true
+  end
+
+  @[nogc]
+  def locate_dll_with_path(dll_name: u.ByteSpan, out_loc: Ptr[LocatedDll]) -> Bool
+    if get_dll_override_mode(dll_name) == DllOverrideMode.disabled
+      return false
+    end
+    sep_opt = last_sep_pos(dll_name)
+    base_only = dll_name
+    if sep_opt != nil
+      base_only = sub_span(dll_name, sep_opt + 1, dll_name.len)
+    end
+    lower_buf = StaticArray[U8, 256].zero()
+    lower_len = base_only.len
+    if lower_len > 256
+      lower_len = 256
+    end
+    if base_only.ptr != nil
+      bp = bitcast[Ptr[U8]](base_only.ptr)
+      li: Usize = 0
+      while li < lower_len
+        lower_buf[li] = u.ascii_lower(bp[li])
+        li += 1
+      end
+    end
+    lower = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&lower_buf[0]), len: lower_len }
+
+    if find_byte(dll_name, 92) != nil or find_byte(dll_name, 47) != nil or find_byte(dll_name, 58) != nil
+      plen: Usize = 0
+      posix_p = path_mod.win32_to_posix_alloc(dll_name, nil, &plen)
+      if posix_p != nil
+        blen: Usize = 0
+        bytes = read_file_if_exists_alloc(u.ByteSpan { ptr: posix_p, len: plen }, &blen)
+        if bytes != nil
+          out_loc.* = LocatedDll { bytes: bytes, bytes_len: blen, posix_path: posix_p, posix_len: plen }
+          if self.accept_located_dll(lower, out_loc)
+            return true
+          end
+        else
+          u.free(bitcast[Ptr[Void]?](posix_p))
+        end
+      end
+      blen2: Usize = 0
+      bytes2 = read_file_if_exists_alloc(dll_name, &blen2)
+      if bytes2 != nil
+        dup_p = dup_span_z(dll_name)
+        if dup_p != nil
+          out_loc.* = LocatedDll { bytes: bytes2, bytes_len: blen2, posix_path: dup_p, posix_len: dll_name.len }
+          if self.accept_located_dll(lower, out_loc)
+            return true
+          end
+        else
+          u.free(bitcast[Ptr[Void]?](bytes2))
+          return false
+        end
+      end
+    end
+
+    prefer_runtime_first = is_core_known_dll(lower)
+    if !prefer_runtime_first and @dirs_len > 0
+      d0 = self.dir_at(0).*
+      if is_windows_system_dir(u.ByteSpan { ptr: d0.ptr, len: d0.len })
+        prefer_runtime_first = true
+      end
+    end
+
+    if prefer_runtime_first
+      if self.try_load_from_vodka_dll_path(base_only, lower, out_loc)
+        if self.accept_located_dll(lower, out_loc)
+          return true
+        end
+      end
+      di: Usize = 0
+      while di < @dirs_len
+        de = self.dir_at(di).*
+        if self.try_load_from_dir_with_path(u.ByteSpan { ptr: de.ptr, len: de.len }, base_only, lower, out_loc)
+          if self.accept_located_dll(lower, out_loc)
+            return true
+          end
+        end
+        di += 1
+      end
+    else
+      if @dirs_len > 0
+        d0 = self.dir_at(0).*
+        if self.try_load_from_dir_with_path(u.ByteSpan { ptr: d0.ptr, len: d0.len }, base_only, lower, out_loc)
+          if self.accept_located_dll(lower, out_loc)
+            return true
+          end
+        end
+      end
+      if self.try_load_from_vodka_dll_path(base_only, lower, out_loc)
+        if self.accept_located_dll(lower, out_loc)
+          return true
+        end
+      end
+      di: Usize = 1
+      while di < @dirs_len
+        de = self.dir_at(di).*
+        if self.try_load_from_dir_with_path(u.ByteSpan { ptr: de.ptr, len: de.len }, base_only, lower, out_loc)
+          if self.accept_located_dll(lower, out_loc)
+            return true
+          end
+        end
+        di += 1
+      end
+    end
+
+    pfx = path_mod.get_prefix_dir()
+    if pfx.len > 0
+      dlen: Usize = 0
+      sys32 = join2_z(pfx, "/drive_c/windows/system32", u.span_empty(), "", &dlen)
+      if sys32 != nil
+        ok = self.try_load_from_dir_with_path(u.ByteSpan { ptr: sys32, len: dlen }, base_only, lower, out_loc)
+        u.free(bitcast[Ptr[Void]?](sys32))
+        if ok and self.accept_located_dll(lower, out_loc)
+          return true
+        end
+      end
+    end
+    false
+  end
+
+  @[nogc]
+  mut def load_dll_by_name(dll_name: u.ByteSpan) -> Ptr[LoadedModule]?
+    if get_dll_override_mode(dll_name) == DllOverrideMode.disabled
+      return nil
+    end
+    existing = self.find_loaded(dll_name)
+    if existing != nil
+      return existing
+    end
+    loc = LocatedDll {}
+    if !self.locate_dll_with_path(dll_name, &loc)
+      return nil
+    end
+    defer u.free(bitcast[Ptr[Void]?](loc.bytes))
+    defer u.free(bitcast[Ptr[Void]?](loc.posix_path))
+    status_dummy: I32 = 0
+    self.map_pe_image_with_posix_path(dll_name, u.ByteSpan { ptr: loc.posix_path, len: loc.posix_len }, bitcast[Ptr[U8]](loc.bytes), loc.bytes_len, true, &status_dummy)
+  end
+
+  @[nogc]
+  mut def map_pe_image(name: u.ByteSpan, raw: Ptr[U8]?, raw_len: Usize, is_dll: Bool, out_status: Ptr[I32]?) -> Ptr[LoadedModule]?
+    self.map_pe_image_with_posix_path(name, u.span_empty(), raw, raw_len, is_dll, out_status)
+  end
+
+  @[nogc]
+  mut def map_pe_image_with_posix_path(
+    name: u.ByteSpan,
+    posix_path: u.ByteSpan,
+    raw: Ptr[U8]?,
+    raw_len: Usize,
+    is_dll: Bool,
+    out_status: Ptr[I32]?
+  ) -> Ptr[LoadedModule]?
+    info = pe.parse_pe_headers(raw, raw_len)
+    if info.status != pe.pe_ok
+      if out_status != nil
+        out_status.* = ldr_err_pe_failed
+      end
+      return nil
+    end
+    if !info.is_64bit or info.machine != pe.machine_amd64
+      if out_status != nil
+        out_status.* = ldr_err_unsupported_arch
+      end
+      return nil
+    end
+
+    alloc_res = @vm.allocate(0, info.size_of_image.to_usize, virtual.mem_reserve | virtual.mem_commit, virtual.page_readwrite)
+    if alloc_res.status != 0
+      if out_status != nil
+        out_status.* = ldr_err_oom
+      end
+      return nil
+    end
+    region = alloc_res.region
+    mapped = bitcast[Ptr[U8]](region.base)
+    mapped_len = info.size_of_image.to_usize
+    u.zero_bytes(mapped, mapped_len)
+
+    raw_p = bitcast[Ptr[U8]](raw)
+    hdr_copy = u.min_usize(info.size_of_headers.to_usize, u.min_usize(raw_len, mapped_len))
+    if hdr_copy > 0 and raw != nil
+      u.copy_bytes(mapped, raw_p, hdr_copy)
+    end
+
+    si: Usize = 0
+    while si < info.section_count.to_usize
+      sec = pe.SectionHeader {}
+      if pe.get_section(raw_p, raw_len, &info, si, &sec) != pe.pe_ok
+        if out_status != nil
+          out_status.* = ldr_err_pe_failed
+        end
+        return nil
+      end
+      if sec.size_of_raw_data > 0
+        dst_off = sec.virtual_address.to_usize
+        src_off = sec.pointer_to_raw_data.to_usize
+        if src_off < raw_len and dst_off < mapped_len
+          copy_len = u.min_usize(sec.size_of_raw_data.to_usize, u.min_usize(raw_len - src_off, mapped_len - dst_off))
+          if copy_len > 0
+            u.copy_bytes(u.ptr_add_u8(mapped, dst_off), u.ptr_add_u8(raw_p, src_off), copy_len)
+          end
+        end
+      end
+      si += 1
+    end
+
+    applied: Usize = 0
+    if pe.apply_base_relocations(bitcast[Ptr[U8]?](mapped), mapped_len, &info, region.base.to_u64, &applied) != pe.pe_ok
+      if out_status != nil
+        out_status.* = ldr_err_pe_failed
+      end
+      return nil
+    end
+
+    dos_p: Ptr[U8]? = nil
+    dos_len: Usize = 0
+    if posix_path.len > 0 and posix_path.ptr != nil
+      wp_opt = path_mod.posix_to_win32_alloc(posix_path, nil, &dos_len)
+      if wp_opt != nil
+        dos_p = wp_opt
+      end
+    end
+    if dos_p == nil and name.ptr != nil and name.len >= 2 and bitcast[Ptr[U8]](name.ptr)[1] == 58
+      dup_n = dup_span_z(name)
+      if dup_n != nil
+        dp = bitcast[Ptr[U8]](dup_n)
+        di: Usize = 0
+        while di < name.len
+          if dp[di] == 47
+            dp[di] = 92
+          end
+          di += 1
+        end
+        dos_p = dup_n
+        dos_len = name.len
+      end
+    elsif dos_p == nil and name.ptr != nil and name.len > 0 and bitcast[Ptr[U8]](name.ptr)[0] == 47
+      wp_opt = path_mod.posix_to_win32_alloc(name, nil, &dos_len)
+      if wp_opt != nil
+        dos_p = wp_opt
+      end
+    end
+
+    dup_name = dup_span_z(name)
+    if dup_name == nil
+      if dos_p != nil
+        u.free(bitcast[Ptr[Void]?](dos_p))
+      end
+      if out_status != nil
+        out_status.* = ldr_err_oom
+      end
+      return nil
+    end
+
+    self.lock_modules()
+    mod_idx_opt = self.append_module(LoadedModule {
+      name: dup_name,
+      name_len: name.len,
+      dos_path: dos_p,
+      dos_path_len: dos_len,
+      base: region.base,
+      size: info.size_of_image.to_usize,
+      info: info,
+      is_dll: is_dll
+    })
+    self.unlock_modules()
+    if mod_idx_opt == nil
+      u.free(bitcast[Ptr[Void]?](dup_name))
+      if dos_p != nil
+        u.free(bitcast[Ptr[Void]?](dos_p))
+      end
+      if out_status != nil
+        out_status.* = ldr_err_oom
+      end
+      return nil
+    end
+
+    imp_rc = self.resolve_image_imports(mapped, mapped_len, &info)
+    if imp_rc != ldr_ok
+      self.lock_modules()
+      if @modules_len > 0
+        @modules_len -= 1
+      end
+      self.unlock_modules()
+      u.free(bitcast[Ptr[Void]?](dup_name))
+      if dos_p != nil
+        u.free(bitcast[Ptr[Void]?](dos_p))
+      end
+      if out_status != nil
+        out_status.* = imp_rc
+      end
+      return nil
+    end
+
+    tls_rc = self.init_module_tls(mapped, mapped_len, &info)
+    if tls_rc != ldr_ok
+      self.lock_modules()
+      if @modules_len > 0
+        @modules_len -= 1
+      end
+      self.unlock_modules()
+      u.free(bitcast[Ptr[Void]?](dup_name))
+      if dos_p != nil
+        u.free(bitcast[Ptr[Void]?](dos_p))
+      end
+      if out_status != nil
+        out_status.* = tls_rc
+      end
+      return nil
+    end
+
+    exc_dir = info.data_dirs[pe.dir_exception]
+    if exc_dir.virtual_address != 0 and exc_dir.size != 0
+      seh.register_module_exception_table(region.base, info.size_of_image.to_usize, exc_dir.virtual_address, exc_dir.size)
+    end
+
+    si = 0
+    while si < info.section_count.to_usize
+      sec = pe.SectionHeader {}
+      if pe.get_section(raw_p, raw_len, &info, si, &sec) == pe.pe_ok
+        span = sec.virtual_size
+        if sec.size_of_raw_data > span
+          span = sec.size_of_raw_data
+        end
+        if span > 0
+          _ = @vm.protect_region(region.base + sec.virtual_address.to_usize, span.to_usize, section_win_protect(sec.characteristics))
+        end
+      end
+      si += 1
+    end
+
+    if trace_load_enabled() and name.ptr != nil
+      u.write_str_fd(2, "vodka-trace: mapped \"")
+      _ = u.write(2, bitcast[Ptr[U8]](name.ptr), name.len)
+      u.write_str_fd(2, "\" at 0x")
+      u.write_u64_hex_fd(2, region.base.to_u64)
+      u.write_str_fd(2, "..0x")
+      u.write_u64_hex_fd(2, (region.base + info.size_of_image.to_usize).to_u64)
+      u.write_str_fd(2, "\n")
+    end
+
+    if is_dll and info.entry_rva != 0
+      self.lock_modules()
+      mi: Usize = 0
+      while mi < @modules_len
+        mp = self.module_at(mi)
+        if mp.base == region.base
+          mp.initialized = true
+          break
+        end
+        mi += 1
+      end
+      self.unlock_modules()
+
+      _ = teb.call_win64_3(region.base + info.entry_rva.to_usize, region.base.to_u64, dll_process_attach, 0)
+
+      self.lock_modules()
+      mi = 0
+      while mi < @modules_len
+        mp = self.module_at(mi)
+        if mp.base == region.base
+          mp.process_attached = true
+          break
+        end
+        mi += 1
+      end
+      self.unlock_modules()
+    end
+
+    if out_status != nil
+      out_status.* = ldr_ok
+    end
+    res_ptr = self.find_by_base(region.base)
+    if res_ptr != nil
+      return res_ptr
+    end
+    self.module_at(mod_idx_opt)
+  end
+
+  @[nogc]
+  mut def wrap_trace_thunk(func_name: u.ByteSpan, target: Usize) -> Usize
+    trace_env = u.getenv("VODKA_TRACE_THUNK".cstr)
+    if trace_env == nil or Target.arch != "x86_64"
+      return target
+    end
+    if u.span_eql_str(u.span_cstr(trace_env), "2")
+      if u.span_eql_str(func_name, "WriteFile") or u.span_eql_str(func_name, "EnterCriticalSection") or u.span_eql_str(func_name, "LeaveCriticalSection") or u.span_eql_str(func_name, "GetCurrentThreadId") or u.span_eql_str(func_name, "TlsGetValue") or u.span_eql_str(func_name, "GetLastError") or u.span_eql_str(func_name, "SetLastError") or u.span_eql_str(func_name, "HeapAlloc") or u.span_eql_str(func_name, "HeapFree") or u.span_eql_str(func_name, "QueryPerformanceCounter") or u.span_eql_str(func_name, "AcquireSRWLockExclusive") or u.span_eql_str(func_name, "ReleaseSRWLockExclusive") or u.span_eql_str(func_name, "AcquireSRWLockShared") or u.span_eql_str(func_name, "ReleaseSRWLockShared") or u.span_eql_str(func_name, "LoadLibraryA") or u.span_eql_str(func_name, "GetProcAddress")
+        return target
+      end
+    end
+    if g_trace_pool == nil
+      reg = @vm.allocate(0, trace_pool_size, virtual.mem_reserve | virtual.mem_commit, virtual.page_execute_readwrite)
+      if reg.status != 0
+        return target
+      end
+      g_trace_pool = bitcast[Ptr[U8]?](reg.region.base)
+      g_trace_pool_used = 0
+    end
+    if g_trace_pool_used + 40 > trace_pool_size
+      return target
+    end
+    name_z = dup_span_z(func_name)
+    if name_z == nil
+      return target
+    end
+    stub = u.ptr_add_u8(bitcast[Ptr[U8]](g_trace_pool), g_trace_pool_used)
+    g_trace_pool_used += 40
+
+    stub[0] = 0x49
+    stub[1] = 0xBA
+    u.write_u64_le(stub, 2, bitcast[Usize](&seh.g_last_thunk_name).to_u64)
+    stub[10] = 0x49
+    stub[11] = 0xBB
+    u.write_u64_le(stub, 12, bitcast[Usize](name_z).to_u64)
+    stub[20] = 0x4D
+    stub[21] = 0x89
+    stub[22] = 0x1A
+    stub[23] = 0x49
+    stub[24] = 0xBA
+    u.write_u64_le(stub, 25, target.to_u64)
+    stub[33] = 0x41
+    stub[34] = 0xFF
+    stub[35] = 0xE2
+    bitcast[Usize](stub)
+  end
+
+  @[nogc]
+  def has_app_local_native_dll(dll_name: u.ByteSpan) -> Bool
+    if builtin_pseudo_handle(dll_name) != nil or @dirs_len == 0
+      return false
+    end
+    sep_opt = last_sep_pos(dll_name)
+    base_only = dll_name
+    if sep_opt != nil
+      base_only = sub_span(dll_name, sep_opt + 1, dll_name.len)
+    end
+    lower_buf = StaticArray[U8, 256].zero()
+    lower_len = base_only.len
+    if lower_len > 256
+      lower_len = 256
+    end
+    if base_only.ptr != nil
+      bp = bitcast[Ptr[U8]](base_only.ptr)
+      li: Usize = 0
+      while li < lower_len
+        lower_buf[li] = u.ascii_lower(bp[li])
+        li += 1
+      end
+    end
+    lower = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&lower_buf[0]), len: lower_len }
+    d0 = self.dir_at(0).*
+    dir = u.ByteSpan { ptr: d0.ptr, len: d0.len }
+
+    p1 = join2_z(dir, "/", lower, "", nil)
+    if p1 != nil
+      ok1 = u.access(bitcast[Ptr[U8]](p1), 0) == 0
+      u.free(bitcast[Ptr[Void]?](p1))
+      if ok1
+        return true
+      end
+    end
+    if !u.span_eql(base_only, lower)
+      p2 = join2_z(dir, "/", base_only, "", nil)
+      if p2 != nil
+        ok2 = u.access(bitcast[Ptr[U8]](p2), 0) == 0
+        u.free(bitcast[Ptr[Void]?](p2))
+        if ok2
+          return true
+        end
+      end
+    end
+    false
+  end
+
+  @[nogc]
+  mut def resolve_single_import(dll_name: u.ByteSpan, func_name: u.ByteSpan) -> Usize?
+    mode = get_dll_override_mode(dll_name)
+    if mode == DllOverrideMode.disabled
+      return nil
+    end
+    effective_dll = map_api_set_dll(dll_name)
+    ov = game_fixes.resolve_thunk_override(effective_dll, func_name)
+    if ov != nil
+      return self.wrap_trace_thunk(func_name, ov)
+    end
+    if dll_domain.classify_dll(effective_dll.ptr, effective_dll.len) == dll_domain.DllDomain.unknown
+      if mode == DllOverrideMode.builtin_only
+        return nil
+      end
+      na = self.resolve_native_import(effective_dll, func_name)
+      if na != nil
+        return self.wrap_trace_thunk(func_name, na)
+      end
+      return nil
+    end
+    match mode
+    when .disabled
+      return nil
+    when .native_only
+      na = self.resolve_native_import(effective_dll, func_name)
+      if na != nil
+        return self.wrap_trace_thunk(func_name, na)
+      end
+      return nil
+    when .native_then_builtin
+      na = self.resolve_native_import(effective_dll, func_name)
+      if na != nil
+        return self.wrap_trace_thunk(func_name, na)
+      end
+      ba = resolve_builtin_dll_export(effective_dll, func_name)
+      if ba != nil
+        return self.wrap_trace_thunk(func_name, ba)
+      end
+      return nil
+    when .builtin_only
+      ba = resolve_builtin_dll_export(effective_dll, func_name)
+      if ba != nil
+        return self.wrap_trace_thunk(func_name, ba)
+      end
+      return nil
+    when .default
+      if self.has_app_local_native_dll(effective_dll)
+        na = self.resolve_native_import(effective_dll, func_name)
+        if na != nil
+          return na
+        end
+      end
+      ba = resolve_builtin_dll_export(effective_dll, func_name)
+      if ba != nil
+        return self.wrap_trace_thunk(func_name, ba)
+      end
+      return self.resolve_native_import(effective_dll, func_name)
+    when .builtin_then_native
+      ba = resolve_builtin_dll_export(effective_dll, func_name)
+      if ba != nil
+        return self.wrap_trace_thunk(func_name, ba)
+      end
+      return self.resolve_native_import(effective_dll, func_name)
+    else
+      return nil
+    end
+  end
+
+  @[nogc]
+  mut def resolve_ordinal_import(dll_name: u.ByteSpan, ordinal: U16) -> Usize?
+    mode = get_dll_override_mode(dll_name)
+    if mode == DllOverrideMode.disabled
+      return nil
+    end
+    effective_dll = map_api_set_dll(dll_name)
+    if mode != DllOverrideMode.builtin_only
+      mod = self.find_loaded(effective_dll)
+      if mod != nil
+        addr = self.resolve_module_export_by_ordinal(mod, ordinal)
+        if addr != nil
+          return addr
+        end
+      end
+    end
+    match mode
+    when .disabled
+      return nil
+    when .native_only
+      return self.resolve_native_ordinal_import(effective_dll, ordinal)
+    when .native_then_builtin
+      na = self.resolve_native_ordinal_import(effective_dll, ordinal)
+      if na != nil
+        return na
+      end
+      return resolve_builtin_ordinal(effective_dll, ordinal)
+    when .builtin_only
+      return resolve_builtin_ordinal(effective_dll, ordinal)
+    else
+      ba = resolve_builtin_ordinal(effective_dll, ordinal)
+      if ba != nil
+        return ba
+      end
+      return self.resolve_native_ordinal_import(effective_dll, ordinal)
+    end
+  end
+
+  @[nogc]
+  mut def resolve_image_imports(mapped: Ptr[U8], mapped_len: Usize, info: Ptr[pe.PeImageInfo]) -> I32
+    dir = info.data_dirs[pe.dir_import]
+    if dir.virtual_address == 0 or dir.size < sizeof[ImportDescriptor]().to_u32
+      return ldr_ok
+    end
+    desc_sz = sizeof[ImportDescriptor]()
+    off = dir.virtual_address.to_usize
+    while off + desc_sz <= mapped_len
+      desc = ImportDescriptor {}
+      u.copy_bytes(bitcast[Ptr[U8]](&desc), u.ptr_add_u8(mapped, off), desc_sz)
+      if desc.name_rva == 0 and desc.first_thunk == 0
+        break
+      end
+      dll_name = c_str_at(mapped, mapped_len, desc.name_rva.to_usize)
+      ilt_rva = desc.first_thunk.to_usize
+      if desc.original_first_thunk != 0
+        ilt_rva = desc.original_first_thunk.to_usize
+      end
+      iat_rva = desc.first_thunk.to_usize
+
+      while ilt_rva + 8 <= mapped_len and iat_rva + 8 <= mapped_len
+        thunk = u.read_u64_le(mapped, ilt_rva)
+        if thunk == 0
+          break
+        end
+        if (thunk & (1.to_u64 << 63)) != 0
+          ordinal = (thunk & 0xFFFF).to_u16
+          target_opt = self.resolve_ordinal_import(dll_name, ordinal)
+          if target_opt == nil
+            u.write_str_fd(2, "vodka-ntdll: unresolved ordinal import ")
+            if dll_name.ptr != nil
+              _ = u.write(2, bitcast[Ptr[U8]](dll_name.ptr), dll_name.len)
+            end
+            u.write_str_fd(2, "!#")
+            u.write_u64_dec_fd(2, ordinal.to_u64)
+            u.write_str_fd(2, "\n")
+            return ldr_err_unresolved_import
+          end
+          u.write_u64_le(mapped, iat_rva, target_opt.to_u64)
+          ilt_rva += 8
+          iat_rva += 8
+          next
+        end
+        hint_name_rva = (thunk & 0x7FFFFFFF).to_usize
+        if hint_name_rva + 2 >= mapped_len
+          return ldr_err_invalid_import
+        end
+        func_name = c_str_at(mapped, mapped_len, hint_name_rva + 2)
+        target_opt = self.resolve_single_import(dll_name, func_name)
+        if target_opt == nil
+          u.write_str_fd(2, "vodka-ntdll: unresolved import ")
+          if dll_name.ptr != nil
+            _ = u.write(2, bitcast[Ptr[U8]](dll_name.ptr), dll_name.len)
+          end
+          u.write_str_fd(2, "!")
+          if func_name.ptr != nil
+            _ = u.write(2, bitcast[Ptr[U8]](func_name.ptr), func_name.len)
+          end
+          u.write_str_fd(2, "\n")
+          return ldr_err_unresolved_import
+        end
+        u.write_u64_le(mapped, iat_rva, target_opt.to_u64)
+        ilt_rva += 8
+        iat_rva += 8
+      end
+      off += desc_sz
+    end
+    ldr_ok
+  end
+
+  @[nogc]
+  mut def activate() -> Void
+    g_active_loader = bitcast[Ptr[ModuleLoader]?](self)
+    init_loader_hooks()
+  end
+end
+
+@[nogc]
+def init_module_loader() -> ModuleLoader
+  ModuleLoader { vm: virtual.VirtualMemory {} }
+end
+
+@[nogc]
+def map_api_set_dll(dll_name: u.ByteSpan) -> u.ByteSpan
+  mapped = dll_domain.map_api_set_dll(dll_name.ptr, dll_name.len)
+  if mapped.len > 0
+    return u.span_str(mapped)
+  end
+  dll_name
+end
+
+@[nogc]
+def resolve_builtin_dll_export(dll_name: u.ByteSpan, func_name: u.ByteSpan) -> Usize?
+  dll_dispatch.resolve_dll_export(dll_name, func_name)
+end
+
+@[nogc]
+def resolve_builtin_ordinal(dll_name: u.ByteSpan, ordinal: U16) -> Usize?
+  if g_ordinal_resolver != nil
+    r = bitcast[@[nogc] Fn(Ptr[U8]?, Usize, U16) -> Usize?](g_ordinal_resolver)
+    a = r(dll_name.ptr, dll_name.len, ordinal)
+    if a != nil and a != 0
+      return a
+    end
+  end
+  dll_dispatch.resolve_dll_ordinal(dll_name, ordinal, bitcast[Usize](&thunk_ordinal_stub))
+end
+
+@[nogc]
+def standard_windows_ordinal_name(dll_name: u.ByteSpan, ordinal: U16) -> String?
+  base = normalize_dll_name_for_override(dll_name)
+  if u.span_eql_icase_str(base, "d3d12")
+    match ordinal
+    when 101
+      return "D3D12CreateDevice"
+    when 102
+      return "D3D12GetDebugInterface"
+    when 103
+      return "D3D12SerializeRootSignature"
+    when 104
+      return "D3D12CreateRootSignatureDeserializer"
+    when 105
+      return "D3D12SerializeVersionedRootSignature"
+    when 106
+      return "D3D12CreateVersionedRootSignatureDeserializer"
+    else
+      return nil
+    end
+  end
+  nil
+end
+
+@[nogc]
+def resolve_pe_export_by_ordinal(mapped: Ptr[U8], mapped_len: Usize, info: Ptr[pe.PeImageInfo], ordinal: U16) -> pe.ExportResolution
+  dir = info.data_dirs[pe.dir_export]
+  if dir.virtual_address == 0 or dir.size < sizeof[pe.ExportDirectory]().to_u32
+    return pe.ExportResolution { status: pe.pe_ok, kind: 0 }
+  end
+  exp_off = dir.virtual_address.to_usize
+  if exp_off + sizeof[pe.ExportDirectory]() > mapped_len
+    return pe.ExportResolution { status: pe.pe_ok, kind: 0 }
+  end
+  exp = pe.ExportDirectory {}
+  u.copy_bytes(bitcast[Ptr[U8]](&exp), u.ptr_add_u8(mapped, exp_off), sizeof[pe.ExportDirectory]())
+  if ordinal.to_u32 < exp.ordinal_base
+    return pe.ExportResolution { status: pe.pe_ok, kind: 0 }
+  end
+  idx = (ordinal.to_u32 - exp.ordinal_base).to_usize
+  if idx >= exp.number_of_functions.to_usize
+    return pe.ExportResolution { status: pe.pe_ok, kind: 0 }
+  end
+  func_rva_off = exp.address_of_functions.to_usize + idx * 4
+  if func_rva_off + 4 > mapped_len
+    return pe.ExportResolution { status: pe.pe_ok, kind: 0 }
+  end
+  func_rva = u.read_u32_le(mapped, func_rva_off)
+  if func_rva == 0
+    return pe.ExportResolution { status: pe.pe_ok, kind: 0 }
+  end
+  if func_rva >= dir.virtual_address and func_rva < dir.virtual_address + dir.size and func_rva.to_usize < mapped_len
+    fwd = c_str_at(mapped, mapped_len, func_rva.to_usize)
+    return pe.ExportResolution { status: pe.pe_ok, kind: 2, forwarder: fwd }
+  end
+  pe.ExportResolution { status: pe.pe_ok, kind: 1, rva: func_rva }
+end
+
+@[nogc]
+def find_loaded_image_base(addr: Usize) -> Usize?
+  if steam_bridge.contains_image_address(addr)
+    return steam_bridge.get_module_handle()
+  end
+  if g_active_loader == nil
+    return nil
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  i: Usize = 0
+  while i < ldr.modules_len
+    m = ldr.module_at(i).*
+    if addr >= m.base and addr < m.base + m.size
+      return m.base
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def alloc_per_thread_tls_array() -> U64
+  if g_active_loader == nil
+    return 0
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  arr_raw = u.malloc_z(max_tls_modules * sizeof[Usize]())
+  if arr_raw == nil
+    return 0
+  end
+  arr = bitcast[Ptr[Usize]](arr_raw)
+  count = ldr.next_tls_index.to_usize
+  if count > max_tls_modules
+    count = max_tls_modules
+  end
+  i: Usize = 0
+  while i < count
+    tmpl = ldr.tls_templates[i]
+    if !tmpl.present
+      i += 1
+      next
+    end
+    blk_opt = u.malloc_z(tmpl.alloc_len)
+    if blk_opt != nil
+      blk = bitcast[Ptr[U8]](blk_opt)
+      if tmpl.raw_len > 0 and tmpl.raw_start != 0
+        u.copy_bytes(blk, bitcast[Ptr[U8]](tmpl.raw_start), tmpl.raw_len)
+      end
+      arr[tmpl.slot.to_usize] = bitcast[Usize](blk)
+    end
+    i += 1
+  end
+  bitcast[Usize](arr).to_u64
+end
+
+@[nogc]
+def notify_thread_attach() -> Void
+  notify_thread_lifecycle(dll_thread_attach, false)
+end
+
+@[nogc]
+def notify_thread_detach() -> Void
+  notify_thread_lifecycle(dll_thread_detach, true)
+end
+
+@[nogc]
+priv def notify_thread_lifecycle(reason: U64, reverse: Bool) -> Void
+  if g_active_loader == nil
+    return
+  end
+  ldr = bitcast[Ptr[ModuleLoader]](g_active_loader)
+  snap = StaticArray[DllNotifyEntry, 256].zero()
+  count: Usize = 0
+
+  ldr.lock_modules()
+  i: Usize = 0
+  while i < ldr.modules_len
+    m = ldr.module_at(i).*
+    if m.is_dll and m.process_attached and !m.disable_thread_calls and m.info.entry_rva != 0
+      if count < 256
+        snap[count] = DllNotifyEntry { base: m.base, entry: m.base + m.info.entry_rva.to_usize }
+        count += 1
+      end
+    end
+    i += 1
+  end
+  ldr.unlock_modules()
+
+  if reverse
+    ri = count
+    while ri > 0
+      ri -= 1
+      _ = teb.call_win64_3(snap[ri].entry, snap[ri].base.to_u64, reason, 0)
+    end
+  else
+    si: Usize = 0
+    while si < count
+      _ = teb.call_win64_3(snap[si].entry, snap[si].base.to_u64, reason, 0)
+      si += 1
+    end
+  end
+end
+
+# ============================================================================
+# rt_hooks SysV Trampolines & Initialization
+# ============================================================================
+
+@[nogc]
+priv def hook_describe_address_impl(addr: U64, out_buf: Ptr[U8], cap: Usize) -> Usize
+  sp = describe_address(addr.to_usize, out_buf, cap)
+  if sp.ptr != nil and bitcast[Usize](sp.ptr) != bitcast[Usize](out_buf) and sp.len > 0
+    n = u.min_usize(sp.len, cap)
+    u.copy_bytes(out_buf, bitcast[Ptr[U8]](sp.ptr), n)
+    return n
+  end
+  sp.len
+end
+
+@[nogc]
+priv def hook_resolve_module_dos_path_impl(h_mod: Usize, out_buf: Ptr[U8], cap: Usize, out_len: Ptr[Usize]) -> Bool
+  r = resolve_module_dos_path(h_mod, out_buf, cap)
+  if r != nil
+    out_len.* = r
+    return true
+  end
+  false
+end
+
+@[nogc]
+priv def hook_lookup_export_by_name_impl(mod_base: Usize, ptr: Ptr[U8]?, len: Usize) -> Usize
+  lookup_export_by_name(mod_base, u.ByteSpan { ptr: ptr, len: len }) ?? 0
+end
+
+@[nogc]
+priv def hook_lookup_export_by_ordinal_impl(mod_base: Usize, ord: U16) -> Usize
+  lookup_export_by_ordinal(mod_base, ord) ?? 0
+end
+
+@[nogc]
+priv def hook_add_active_search_dir_impl(ptr: Ptr[U8]?, len: Usize) -> Void
+  add_active_search_dir(u.ByteSpan { ptr: ptr, len: len })
+end
+
+@[nogc]
+priv def hook_find_module_base_containing_impl(pc: Usize) -> Usize
+  find_module_base_containing(pc) ?? 0
+end
+
+@[nogc]
+priv def hook_resolve_kernel_loader_thunk_impl(ptr: Ptr[U8]?, len: Usize) -> Usize
+  resolve_kernel_loader_thunk(u.ByteSpan { ptr: ptr, len: len }) ?? 0
+end
+
+@[nogc]
+priv def hook_get_module_handle_a_impl(name_c: Ptr[U8]?) -> Usize
+  thunk_get_module_handle_a(name_c)
+end
+
+@[nogc]
+priv def hook_load_library_w_impl(name_w: Ptr[U16]?) -> Usize
+  thunk_load_library_w(name_w)
+end
+
+@[nogc]
+priv def hook_get_proc_address_impl(h_mod: Usize, sym_c: Ptr[U8]?) -> Usize
+  thunk_get_proc_address(h_mod, sym_c)
+end
+
+@[nogc]
+def init_loader_hooks() -> Void
+  rt_hooks.hook_describe_address = bitcast[Ptr[Void]?](&hook_describe_address_impl)
+  rt_hooks.hook_is_main_executable_handle = bitcast[Ptr[Void]?](&is_main_executable_handle)
+  rt_hooks.hook_resolve_module_dos_path = bitcast[Ptr[Void]?](&hook_resolve_module_dos_path_impl)
+  rt_hooks.hook_has_active_loader = bitcast[Ptr[Void]?](&has_active_loader)
+  rt_hooks.hook_lookup_export_by_name = bitcast[Ptr[Void]?](&hook_lookup_export_by_name_impl)
+  rt_hooks.hook_lookup_export_by_ordinal = bitcast[Ptr[Void]?](&hook_lookup_export_by_ordinal_impl)
+  rt_hooks.hook_add_active_search_dir = bitcast[Ptr[Void]?](&hook_add_active_search_dir_impl)
+  rt_hooks.hook_find_module_base_containing = bitcast[Ptr[Void]?](&hook_find_module_base_containing_impl)
+  rt_hooks.hook_resolve_kernel_loader_thunk = bitcast[Ptr[Void]?](&hook_resolve_kernel_loader_thunk_impl)
+  rt_hooks.hook_get_module_handle_a = bitcast[Ptr[Void]?](&hook_get_module_handle_a_impl)
+  rt_hooks.hook_load_library_w = bitcast[Ptr[Void]?](&hook_load_library_w_impl)
+  rt_hooks.hook_get_proc_address = bitcast[Ptr[Void]?](&hook_get_proc_address_impl)
+end

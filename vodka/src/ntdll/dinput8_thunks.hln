@@ -1,0 +1,1437 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# DirectInput 8 COM runtime (`dinput8.dll`) backed by live Vodka keyboard,
+# pointer, and XInput/evdev gamepad state (both immediate `GetDeviceState`
+# and buffered `GetDeviceData` transitions).
+
+import "ntdll/nt_util" as u
+import "ntdll/gui_thunks" as gui_thunks
+import "ntdll/net_input_thunks" as net_input_thunks
+
+const di_ok: I32 = 0
+const di_bufferoverflow: I32 = 1
+const e_nointerface: I32 = bitcast[I32](0x80004002.to_u32)
+const e_pointer: I32 = bitcast[I32](0x80004003.to_u32)
+const e_outofmemory: I32 = bitcast[I32](0x8007000E.to_u32)
+const dierr_invalidparam: I32 = bitcast[I32](0x80070057.to_u32)
+const dierr_unsupported: I32 = bitcast[I32](0x80004001.to_u32)
+const dierr_notacquired: I32 = bitcast[I32](0x8007001E.to_u32)
+const dierr_devicenotreg: I32 = bitcast[I32](0x80040154.to_u32)
+
+const di8devclass_all: U32 = 0
+const di8devclass_device: U32 = 1
+const di8devclass_pointer: U32 = 2
+const di8devclass_keyboard: U32 = 3
+const di8devclass_gamectrl: U32 = 4
+
+const di8devtype_mouse: U32 = 0x12
+const di8devtype_keyboard: U32 = 0x13
+const di8devtype_gamepad: U32 = 0x15
+
+const dipropaxismode_abs: U32 = 0
+const dipropaxismode_rel: U32 = 1
+const digdd_peek: U32 = 0x00000001
+const event_ring_cap: Usize = 256
+
+@[repr(C)]
+struct Guid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+@[nogc]
+def guid_eql(a: Ptr[Guid], b: Ptr[Guid]) -> Bool
+  if a.data1 != b.data1 or a.data2 != b.data2 or a.data3 != b.data3
+    return false
+  end
+  i: Usize = 0
+  while i < 8
+    if a.data4[i] != b.data4[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+const iid_iunknown: Guid = Guid { data1: 0x00000000, data2: 0x0000, data3: 0x0000, data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+const iid_idirect_input8a: Guid = Guid { data1: 0xBF798030, data2: 0x483A, data3: 0x4DA2, data4: [0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00] }
+const iid_idirect_input8w: Guid = Guid { data1: 0xBF798031, data2: 0x483A, data3: 0x4DA2, data4: [0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00] }
+const iid_idirect_input_device8a: Guid = Guid { data1: 0x54D41080, data2: 0xDC15, data3: 0x4833, data4: [0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79] }
+const iid_idirect_input_device8w: Guid = Guid { data1: 0x54D41081, data2: 0xDC15, data3: 0x4833, data4: [0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79] }
+const guid_sys_mouse: Guid = Guid { data1: 0x6F1D2B60, data2: 0xD5A0, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+const guid_sys_keyboard: Guid = Guid { data1: 0x6F1D2B61, data2: 0xD5A0, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+const guid_gamepad0: Guid = Guid { data1: 0x6F1D2B70, data2: 0xD5A0, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x01] }
+const guid_xaxis: Guid = Guid { data1: 0xA36D02E0, data2: 0xC9F3, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+const guid_yaxis: Guid = Guid { data1: 0xA36D02E1, data2: 0xC9F3, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+const guid_zaxis: Guid = Guid { data1: 0xA36D02E2, data2: 0xC9F3, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+const guid_button: Guid = Guid { data1: 0xA36D02F0, data2: 0xC9F3, data3: 0x11CF, data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+
+@[repr(C)]
+struct DiDeviceObjectInstanceA
+  dw_size: U32
+  guid_type: Guid
+  dw_ofs: U32
+  dw_type: U32
+  dw_flags: U32
+  tsz_name: StaticArray[U8, 260]
+  dw_ff_max_force: U32
+  dw_ff_force_resolution: U32
+  w_collection_number: U16
+  w_designator_index: U16
+  w_usage_page: U16
+  w_usage: U16
+  dw_dimension: U32
+  w_exponent: U16
+  w_report_id: U16
+end
+
+@[repr(C)]
+struct DiDeviceObjectInstanceW
+  dw_size: U32
+  guid_type: Guid
+  dw_ofs: U32
+  dw_type: U32
+  dw_flags: U32
+  tsz_name: StaticArray[U16, 260]
+  dw_ff_max_force: U32
+  dw_ff_force_resolution: U32
+  w_collection_number: U16
+  w_designator_index: U16
+  w_usage_page: U16
+  w_usage: U16
+  dw_dimension: U32
+  w_exponent: U16
+  w_report_id: U16
+end
+
+@[repr(C)]
+struct DiDevCaps
+  dw_size: U32
+  dw_flags: U32
+  dw_dev_type: U32
+  dw_axes: U32
+  dw_buttons: U32
+  dw_povs: U32
+  dw_ff_sample_period: U32
+  dw_ff_min_time_resolution: U32
+  dw_firmware_revision: U32
+  dw_hardware_revision: U32
+  dw_ff_driver_version: U32
+end
+
+@[repr(C)]
+struct DiPropHeader
+  dw_size: U32
+  dw_header_size: U32
+  dw_obj: U32
+  dw_how: U32
+end
+
+@[repr(C)]
+struct DiPropDword
+  diph: DiPropHeader
+  dw_data: U32
+end
+
+@[repr(C)]
+struct DiPropRange
+  diph: DiPropHeader
+  l_min: I32
+  l_max: I32
+end
+
+@[repr(C)]
+struct DiDeviceInstanceA
+  dw_size: U32
+  guid_instance: Guid
+  guid_product: Guid
+  dw_dev_type: U32
+  tsz_instance_name: StaticArray[U8, 260]
+  tsz_product_name: StaticArray[U8, 260]
+  guid_ff_driver: Guid
+  w_usage_page: U16
+  w_usage: U16
+end
+
+@[repr(C)]
+struct DiDeviceInstanceW
+  dw_size: U32
+  guid_instance: Guid
+  guid_product: Guid
+  dw_dev_type: U32
+  tsz_instance_name: StaticArray[U16, 260]
+  tsz_product_name: StaticArray[U16, 260]
+  guid_ff_driver: Guid
+  w_usage_page: U16
+  w_usage: U16
+end
+
+@[repr(C)]
+struct DiMouseState2
+  l_x: I32
+  l_y: I32
+  l_z: I32
+  rgb_buttons: StaticArray[U8, 8]
+end
+
+@[repr(C)]
+struct DiJoyState
+  l_x: I32
+  l_y: I32
+  l_z: I32
+  l_rx: I32
+  l_ry: I32
+  l_rz: I32
+  rgl_slider: StaticArray[I32, 2]
+  rgdw_pov: StaticArray[U32, 4]
+  rgb_buttons: StaticArray[U8, 32]
+end
+
+@[repr(C)]
+struct DiDeviceObjectData
+  dw_ofs: U32
+  dw_data: U32
+  dw_time_stamp: U32
+  dw_sequence: U32
+  u_app_data: Usize
+end
+
+@[repr(C)]
+struct DiDataFormatHdr
+  dw_size: U32
+  dw_obj_size: U32
+  dw_flags: U32
+  dw_data_size: U32
+  dw_num_objs: U32
+end
+
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiDevCaps]() == 44, "DIDEVCAPS size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiDeviceInstanceA]() == 580, "DIDEVICEINSTANCEA size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiDeviceInstanceW]() == 1100, "DIDEVICEINSTANCEW size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiMouseState2]() == 20, "DIMOUSESTATE2 size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiJoyState]() == 80, "DIJOYSTATE size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiDeviceObjectData]() == 24, "DIDEVICEOBJECTDATA x64 size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiDeviceObjectInstanceA]() == 316, "DIDEVICEOBJECTINSTANCEA size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[DiDeviceObjectInstanceW]() == 576, "DIDEVICEOBJECTINSTANCEW size")
+
+@[repr(U8)]
+enum DeviceKind
+  keyboard = 0
+  mouse = 1
+  gamepad = 2
+end
+
+@[repr(C)]
+struct IDirectInputDevice8Vtbl
+  query_interface: Ptr[Void]
+  add_ref: Ptr[Void]
+  release: Ptr[Void]
+  get_capabilities: Ptr[Void]
+  enum_objects: Ptr[Void]
+  get_property: Ptr[Void]
+  set_property: Ptr[Void]
+  acquire: Ptr[Void]
+  unacquire: Ptr[Void]
+  get_device_state: Ptr[Void]
+  get_device_data: Ptr[Void]
+  set_data_format: Ptr[Void]
+  set_event_notification: Ptr[Void]
+  set_cooperative_level: Ptr[Void]
+  get_object_info: Ptr[Void]
+  get_device_info: Ptr[Void]
+  run_control_panel: Ptr[Void]
+  initialize: Ptr[Void]
+  create_effect: Ptr[Void]
+  enum_effects: Ptr[Void]
+  get_effect_info: Ptr[Void]
+  get_force_feedback_state: Ptr[Void]
+  send_force_feedback_command: Ptr[Void]
+  enum_created_effect_objects: Ptr[Void]
+  escape: Ptr[Void]
+  poll: Ptr[Void]
+  send_device_data: Ptr[Void]
+  enum_effects_in_file: Ptr[Void]
+  write_effect_to_file: Ptr[Void]
+  build_action_map: Ptr[Void]
+  set_action_map: Ptr[Void]
+  get_image_info: Ptr[Void]
+end
+
+@[repr(C)]
+struct IDirectInput8Vtbl
+  query_interface: Ptr[Void]
+  add_ref: Ptr[Void]
+  release: Ptr[Void]
+  create_device: Ptr[Void]
+  enum_devices: Ptr[Void]
+  get_device_status: Ptr[Void]
+  run_control_panel: Ptr[Void]
+  initialize: Ptr[Void]
+  find_device: Ptr[Void]
+  enum_devices_by_semantics: Ptr[Void]
+  configure_devices: Ptr[Void]
+end
+
+@[repr(C)]
+struct DiDeviceObj
+  vtbl: Ptr[IDirectInputDevice8Vtbl]
+  ref_count: U32
+  is_unicode: Bool
+  kind: DeviceKind
+  acquired: Bool
+  axis_mode: U32
+  buffer_size: U32
+  range_min: I32
+  range_max: I32
+  coop_flags: U32
+  event_handle: Usize
+  prev_kb: StaticArray[U8, 256]
+  prev_mouse_btns: StaticArray[U8, 8]
+  last_state_x: I64
+  last_state_y: I64
+  last_state_z: I64
+  last_data_x: I64
+  last_data_y: I64
+  last_data_z: I64
+  ring: StaticArray[DiDeviceObjectData, 256]
+  ring_head: Usize
+  ring_tail: Usize
+  seq: U32
+  in_use: Bool
+end
+
+@[repr(C)]
+struct DiRootObj
+  vtbl: Ptr[IDirectInput8Vtbl]
+  ref_count: U32
+  is_unicode: Bool
+  in_use: Bool
+end
+
+g_di_lock: U32 = 0
+g_di_vtables_init: Bool = false
+g_di_test_mode: Bool = false
+g_di8_vtbl: IDirectInput8Vtbl = IDirectInput8Vtbl.zero()
+g_device8_vtbl: IDirectInputDevice8Vtbl = IDirectInputDevice8Vtbl.zero()
+g_roots: StaticArray[DiRootObj, 16] = StaticArray[DiRootObj, 16].zero()
+g_devices: StaticArray[DiDeviceObj, 32] = StaticArray[DiDeviceObj, 32].zero()
+
+g_mouse_state_trace: U32 = 0
+g_mouse_nonzero_trace: U32 = 0
+g_mouse_data_trace: U32 = 0
+
+@[nogc]
+def set_test_mode(enabled: Bool) -> Void
+  g_di_test_mode = enabled
+end
+
+@[nogc]
+def ensure_di_vtables() -> Void
+  if g_di_vtables_init
+    return
+  end
+  g_di_vtables_init = true
+
+  g_device8_vtbl = IDirectInputDevice8Vtbl {
+    query_interface: bitcast[Ptr[Void]](&dev_query_interface),
+    add_ref: bitcast[Ptr[Void]](&dev_add_ref),
+    release: bitcast[Ptr[Void]](&dev_release),
+    get_capabilities: bitcast[Ptr[Void]](&dev_get_capabilities),
+    enum_objects: bitcast[Ptr[Void]](&dev_enum_objects),
+    get_property: bitcast[Ptr[Void]](&dev_get_property),
+    set_property: bitcast[Ptr[Void]](&dev_set_property),
+    acquire: bitcast[Ptr[Void]](&dev_acquire),
+    unacquire: bitcast[Ptr[Void]](&dev_unacquire),
+    get_device_state: bitcast[Ptr[Void]](&dev_get_device_state),
+    get_device_data: bitcast[Ptr[Void]](&dev_get_device_data),
+    set_data_format: bitcast[Ptr[Void]](&dev_set_data_format),
+    set_event_notification: bitcast[Ptr[Void]](&dev_set_event_notification),
+    set_cooperative_level: bitcast[Ptr[Void]](&dev_set_cooperative_level),
+    get_object_info: bitcast[Ptr[Void]](&dev_get_object_info),
+    get_device_info: bitcast[Ptr[Void]](&dev_get_device_info),
+    run_control_panel: bitcast[Ptr[Void]](&dev_run_control_panel),
+    initialize: bitcast[Ptr[Void]](&dev_initialize),
+    create_effect: bitcast[Ptr[Void]](&dev_create_effect),
+    enum_effects: bitcast[Ptr[Void]](&dev_enum_effects),
+    get_effect_info: bitcast[Ptr[Void]](&dev_get_effect_info),
+    get_force_feedback_state: bitcast[Ptr[Void]](&dev_get_force_feedback_state),
+    send_force_feedback_command: bitcast[Ptr[Void]](&dev_send_force_feedback_command),
+    enum_created_effect_objects: bitcast[Ptr[Void]](&dev_enum_effects),
+    escape: bitcast[Ptr[Void]](&dev_escape),
+    poll: bitcast[Ptr[Void]](&dev_poll),
+    send_device_data: bitcast[Ptr[Void]](&dev_send_device_data),
+    enum_effects_in_file: bitcast[Ptr[Void]](&dev_enum_effects_in_file),
+    write_effect_to_file: bitcast[Ptr[Void]](&dev_write_effect_to_file),
+    build_action_map: bitcast[Ptr[Void]](&dev_build_action_map),
+    set_action_map: bitcast[Ptr[Void]](&dev_set_action_map),
+    get_image_info: bitcast[Ptr[Void]](&dev_get_image_info)
+  }
+
+  g_di8_vtbl = IDirectInput8Vtbl {
+    query_interface: bitcast[Ptr[Void]](&di_query_interface),
+    add_ref: bitcast[Ptr[Void]](&di_add_ref),
+    release: bitcast[Ptr[Void]](&di_release),
+    create_device: bitcast[Ptr[Void]](&di_create_device),
+    enum_devices: bitcast[Ptr[Void]](&di_enum_devices),
+    get_device_status: bitcast[Ptr[Void]](&di_get_device_status),
+    run_control_panel: bitcast[Ptr[Void]](&di_run_control_panel),
+    initialize: bitcast[Ptr[Void]](&di_initialize),
+    find_device: bitcast[Ptr[Void]](&di_find_device),
+    enum_devices_by_semantics: bitcast[Ptr[Void]](&di_enum_devices_by_semantics),
+    configure_devices: bitcast[Ptr[Void]](&di_configure_devices)
+  }
+end
+
+@[nogc]
+def dev_push_event(dev: Ptr[DiDeviceObj], ofs: U32, data: U32) -> Void
+  next_tail = (dev.ring_tail + 1) % event_ring_cap
+  if next_tail == dev.ring_head
+    dev.ring_head = (dev.ring_head + 1) % event_ring_cap
+  end
+  dev.ring[dev.ring_tail] = DiDeviceObjectData {
+    dw_ofs: ofs,
+    dw_data: data,
+    dw_time_stamp: dev.seq * 16,
+    dw_sequence: dev.seq,
+    u_app_data: 0
+  }
+  dev.seq += 1
+  dev.ring_tail = next_tail
+end
+
+@[nogc]
+def dev_buffered_count(dev: Ptr[DiDeviceObj]) -> Usize
+  if dev.ring_tail >= dev.ring_head
+    return dev.ring_tail - dev.ring_head
+  end
+  event_ring_cap - dev.ring_head + dev.ring_tail
+end
+
+struct DikVkPair
+  primary: U8
+  fallback: U8
+end
+
+@[nogc]
+def dik_to_vk(dik: U8) -> DikVkPair
+  if dik == 0x01 return DikVkPair { primary: 0x1B, fallback: 0 }
+  elsif dik == 0x02 return DikVkPair { primary: '1', fallback: 0 }
+  elsif dik == 0x03 return DikVkPair { primary: '2', fallback: 0 }
+  elsif dik == 0x04 return DikVkPair { primary: '3', fallback: 0 }
+  elsif dik == 0x05 return DikVkPair { primary: '4', fallback: 0 }
+  elsif dik == 0x06 return DikVkPair { primary: '5', fallback: 0 }
+  elsif dik == 0x07 return DikVkPair { primary: '6', fallback: 0 }
+  elsif dik == 0x08 return DikVkPair { primary: '7', fallback: 0 }
+  elsif dik == 0x09 return DikVkPair { primary: '8', fallback: 0 }
+  elsif dik == 0x0A return DikVkPair { primary: '9', fallback: 0 }
+  elsif dik == 0x0B return DikVkPair { primary: '0', fallback: 0 }
+  elsif dik == 0x0C return DikVkPair { primary: 0xBD, fallback: 0 }
+  elsif dik == 0x0D return DikVkPair { primary: 0xBB, fallback: 0 }
+  elsif dik == 0x0E return DikVkPair { primary: 0x08, fallback: 0 }
+  elsif dik == 0x0F return DikVkPair { primary: 0x09, fallback: 0 }
+  elsif dik == 0x10 return DikVkPair { primary: 'Q', fallback: 0 }
+  elsif dik == 0x11 return DikVkPair { primary: 'W', fallback: 0 }
+  elsif dik == 0x12 return DikVkPair { primary: 'E', fallback: 0 }
+  elsif dik == 0x13 return DikVkPair { primary: 'R', fallback: 0 }
+  elsif dik == 0x14 return DikVkPair { primary: 'T', fallback: 0 }
+  elsif dik == 0x15 return DikVkPair { primary: 'Y', fallback: 0 }
+  elsif dik == 0x16 return DikVkPair { primary: 'U', fallback: 0 }
+  elsif dik == 0x17 return DikVkPair { primary: 'I', fallback: 0 }
+  elsif dik == 0x18 return DikVkPair { primary: 'O', fallback: 0 }
+  elsif dik == 0x19 return DikVkPair { primary: 'P', fallback: 0 }
+  elsif dik == 0x1A return DikVkPair { primary: 0xDB, fallback: 0 }
+  elsif dik == 0x1B return DikVkPair { primary: 0xDD, fallback: 0 }
+  elsif dik == 0x1C return DikVkPair { primary: 0x0D, fallback: 0 }
+  elsif dik == 0x1D return DikVkPair { primary: 0xA2, fallback: 0x11 }
+  elsif dik == 0x1E return DikVkPair { primary: 'A', fallback: 0 }
+  elsif dik == 0x1F return DikVkPair { primary: 'S', fallback: 0 }
+  elsif dik == 0x20 return DikVkPair { primary: 'D', fallback: 0 }
+  elsif dik == 0x21 return DikVkPair { primary: 'F', fallback: 0 }
+  elsif dik == 0x22 return DikVkPair { primary: 'G', fallback: 0 }
+  elsif dik == 0x23 return DikVkPair { primary: 'H', fallback: 0 }
+  elsif dik == 0x24 return DikVkPair { primary: 'J', fallback: 0 }
+  elsif dik == 0x25 return DikVkPair { primary: 'K', fallback: 0 }
+  elsif dik == 0x26 return DikVkPair { primary: 'L', fallback: 0 }
+  elsif dik == 0x27 return DikVkPair { primary: 0xBA, fallback: 0 }
+  elsif dik == 0x28 return DikVkPair { primary: 0xDE, fallback: 0 }
+  elsif dik == 0x29 return DikVkPair { primary: 0xC0, fallback: 0 }
+  elsif dik == 0x2A return DikVkPair { primary: 0xA0, fallback: 0x10 }
+  elsif dik == 0x2B return DikVkPair { primary: 0xDC, fallback: 0 }
+  elsif dik == 0x2C return DikVkPair { primary: 'Z', fallback: 0 }
+  elsif dik == 0x2D return DikVkPair { primary: 'X', fallback: 0 }
+  elsif dik == 0x2E return DikVkPair { primary: 'C', fallback: 0 }
+  elsif dik == 0x2F return DikVkPair { primary: 'V', fallback: 0 }
+  elsif dik == 0x30 return DikVkPair { primary: 'B', fallback: 0 }
+  elsif dik == 0x31 return DikVkPair { primary: 'N', fallback: 0 }
+  elsif dik == 0x32 return DikVkPair { primary: 'M', fallback: 0 }
+  elsif dik == 0x33 return DikVkPair { primary: 0xBC, fallback: 0 }
+  elsif dik == 0x34 return DikVkPair { primary: 0xBE, fallback: 0 }
+  elsif dik == 0x35 return DikVkPair { primary: 0xBF, fallback: 0 }
+  elsif dik == 0x36 return DikVkPair { primary: 0xA1, fallback: 0x10 }
+  elsif dik == 0x37 return DikVkPair { primary: 0x6A, fallback: 0 }
+  elsif dik == 0x38 return DikVkPair { primary: 0xA4, fallback: 0x12 }
+  elsif dik == 0x39 return DikVkPair { primary: 0x20, fallback: 0 }
+  elsif dik == 0x3A return DikVkPair { primary: 0x14, fallback: 0 }
+  elsif dik == 0x3B return DikVkPair { primary: 0x70, fallback: 0 }
+  elsif dik == 0x3C return DikVkPair { primary: 0x71, fallback: 0 }
+  elsif dik == 0x3D return DikVkPair { primary: 0x72, fallback: 0 }
+  elsif dik == 0x3E return DikVkPair { primary: 0x73, fallback: 0 }
+  elsif dik == 0x3F return DikVkPair { primary: 0x74, fallback: 0 }
+  elsif dik == 0x40 return DikVkPair { primary: 0x75, fallback: 0 }
+  elsif dik == 0x41 return DikVkPair { primary: 0x76, fallback: 0 }
+  elsif dik == 0x42 return DikVkPair { primary: 0x77, fallback: 0 }
+  elsif dik == 0x43 return DikVkPair { primary: 0x78, fallback: 0 }
+  elsif dik == 0x44 return DikVkPair { primary: 0x79, fallback: 0 }
+  elsif dik == 0x45 return DikVkPair { primary: 0x90, fallback: 0 }
+  elsif dik == 0x46 return DikVkPair { primary: 0x91, fallback: 0 }
+  elsif dik == 0x47 return DikVkPair { primary: 0x67, fallback: 0 }
+  elsif dik == 0x48 return DikVkPair { primary: 0x68, fallback: 0 }
+  elsif dik == 0x49 return DikVkPair { primary: 0x69, fallback: 0 }
+  elsif dik == 0x4A return DikVkPair { primary: 0x6D, fallback: 0 }
+  elsif dik == 0x4B return DikVkPair { primary: 0x64, fallback: 0 }
+  elsif dik == 0x4C return DikVkPair { primary: 0x65, fallback: 0 }
+  elsif dik == 0x4D return DikVkPair { primary: 0x66, fallback: 0 }
+  elsif dik == 0x4E return DikVkPair { primary: 0x6B, fallback: 0 }
+  elsif dik == 0x4F return DikVkPair { primary: 0x61, fallback: 0 }
+  elsif dik == 0x50 return DikVkPair { primary: 0x62, fallback: 0 }
+  elsif dik == 0x51 return DikVkPair { primary: 0x63, fallback: 0 }
+  elsif dik == 0x52 return DikVkPair { primary: 0x60, fallback: 0 }
+  elsif dik == 0x53 return DikVkPair { primary: 0x6E, fallback: 0 }
+  elsif dik == 0x57 return DikVkPair { primary: 0x7A, fallback: 0 }
+  elsif dik == 0x58 return DikVkPair { primary: 0x7B, fallback: 0 }
+  elsif dik == 0x9C return DikVkPair { primary: 0x0D, fallback: 0 }
+  elsif dik == 0x9D return DikVkPair { primary: 0xA3, fallback: 0x11 }
+  elsif dik == 0xB5 return DikVkPair { primary: 0x6F, fallback: 0 }
+  elsif dik == 0xB8 return DikVkPair { primary: 0xA5, fallback: 0x12 }
+  elsif dik == 0xC7 return DikVkPair { primary: 0x24, fallback: 0 }
+  elsif dik == 0xC8 return DikVkPair { primary: 0x26, fallback: 0 }
+  elsif dik == 0xC9 return DikVkPair { primary: 0x21, fallback: 0 }
+  elsif dik == 0xCB return DikVkPair { primary: 0x25, fallback: 0 }
+  elsif dik == 0xCD return DikVkPair { primary: 0x27, fallback: 0 }
+  elsif dik == 0xCF return DikVkPair { primary: 0x23, fallback: 0 }
+  elsif dik == 0xD0 return DikVkPair { primary: 0x28, fallback: 0 }
+  elsif dik == 0xD1 return DikVkPair { primary: 0x22, fallback: 0 }
+  elsif dik == 0xD2 return DikVkPair { primary: 0x2D, fallback: 0 }
+  elsif dik == 0xD3 return DikVkPair { primary: 0x2E, fallback: 0 }
+  end
+  DikVkPair { primary: 0, fallback: 0 }
+end
+
+@[nogc]
+def fill_live_keyboard_state(out: Ptr[U8]) -> Void
+  vk_state = StaticArray[U8, 256].zero()
+  gui_thunks.copy_key_state_snapshot(&vk_state[0])
+  u.zero_bytes(out, 256)
+  i: Usize = 0
+  while i < 256
+    m = dik_to_vk(i.to_u8)
+    if m.primary != 0 and (vk_state[m.primary.to_usize] & 0x80) != 0
+      out[i] = 0x80
+    elsif m.fallback != 0 and (vk_state[m.fallback.to_usize] & 0x80) != 0
+      out[i] = 0x80
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def scale_gamepad_axis(val: I16, rmin: I32, rspan: I64) -> I32
+  norm = val.to_i64 + 32768
+  (rmin.to_i64 + (norm * rspan) / 65535).to_i32
+end
+
+@[nogc]
+def fill_live_gamepad_state(out: Ptr[DiJoyState], range_min: I32, range_max: I32) -> Void
+  out.* = DiJoyState.zero()
+  out.rgdw_pov[0] = 0xFFFFFFFF
+  out.rgdw_pov[1] = 0xFFFFFFFF
+  out.rgdw_pov[2] = 0xFFFFFFFF
+  out.rgdw_pov[3] = 0xFFFFFFFF
+
+  xs = net_input_thunks.XInputState.zero()
+  if net_input_thunks.thunk_x_input_get_state(0, &xs) != 0
+    return
+  end
+
+  gp = xs.gamepad
+  span = range_max.to_i64 - range_min.to_i64
+  out.l_x = scale_gamepad_axis(gp.s_thumb_lx, range_min, span)
+  clamped_ly = u.max_i32(gp.s_thumb_ly.to_i32, -32767)
+  out.l_y = scale_gamepad_axis((0 - clamped_ly).to_i16, range_min, span)
+  out.l_rx = scale_gamepad_axis(gp.s_thumb_rx, range_min, span)
+  clamped_ry = u.max_i32(gp.s_thumb_ry.to_i32, -32767)
+  out.l_ry = scale_gamepad_axis((0 - clamped_ry).to_i16, range_min, span)
+  trig_diff = gp.b_left_trigger.to_i32 - gp.b_right_trigger.to_i32
+  out.l_z = (range_min.to_i64 + ((trig_diff.to_i64 + 255) * span) / 510).to_i32
+
+  up = (gp.w_buttons & 0x0001) != 0
+  dn = (gp.w_buttons & 0x0002) != 0
+  lt = (gp.w_buttons & 0x0004) != 0
+  rt = (gp.w_buttons & 0x0008) != 0
+  pov: U32 = 0xFFFFFFFF
+  if up and rt
+    pov = 4500
+  elsif rt and dn
+    pov = 13500
+  elsif dn and lt
+    pov = 22500
+  elsif lt and up
+    pov = 31500
+  elsif up
+    pov = 0
+  elsif rt
+    pov = 9000
+  elsif dn
+    pov = 18000
+  elsif lt
+    pov = 27000
+  end
+  out.rgdw_pov[0] = pov
+
+  btn_masks: StaticArray[U16, 10] = [0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0x0020, 0x0010, 0x0040, 0x0080]
+  idx: Usize = 0
+  while idx < 10
+    if (gp.w_buttons & btn_masks[idx]) != 0
+      out.rgb_buttons[idx] = 0x80
+    end
+    idx += 1
+  end
+end
+
+@[nogc]
+def copy_str_a260(dst: Ptr[U8], src: String) -> Void
+  u.zero_bytes(dst, 260)
+  n = u.min_usize(src.len, 259)
+  if n > 0
+    u.copy_bytes(dst, src.cstr, n)
+  end
+end
+
+@[nogc]
+def copy_str_w260(dst: Ptr[U16], src: String) -> Void
+  u.zero_bytes(bitcast[Ptr[U8]](dst), 520)
+  n = u.min_usize(src.len, 259)
+  sp = src.cstr
+  i: Usize = 0
+  while i < n
+    dst[i] = sp[i].to_u16
+    i += 1
+  end
+end
+
+@[nogc]
+def fill_device_instance_a(out: Ptr[DiDeviceInstanceA], kind: DeviceKind) -> Void
+  keep_size: U32 = sizeof[DiDeviceInstanceA]().to_u32
+  if out.dw_size != 0
+    keep_size = out.dw_size
+  end
+  out.* = DiDeviceInstanceA.zero()
+  out.dw_size = keep_size
+  if kind == DeviceKind.keyboard
+    out.guid_instance = guid_sys_keyboard
+    out.guid_product = guid_sys_keyboard
+    out.dw_dev_type = di8devtype_keyboard | (4 << 8)
+    copy_str_a260(&out.tsz_instance_name[0], "Keyboard")
+    copy_str_a260(&out.tsz_product_name[0], "Keyboard")
+    out.w_usage_page = 1
+    out.w_usage = 6
+  elsif kind == DeviceKind.mouse
+    out.guid_instance = guid_sys_mouse
+    out.guid_product = guid_sys_mouse
+    out.dw_dev_type = di8devtype_mouse | (2 << 8)
+    copy_str_a260(&out.tsz_instance_name[0], "Mouse")
+    copy_str_a260(&out.tsz_product_name[0], "Mouse")
+    out.w_usage_page = 1
+    out.w_usage = 2
+  else
+    out.guid_instance = guid_gamepad0
+    out.guid_product = guid_gamepad0
+    out.dw_dev_type = di8devtype_gamepad | (2 << 8)
+    copy_str_a260(&out.tsz_instance_name[0], "Controller (XBOX 360 For Windows)")
+    copy_str_a260(&out.tsz_product_name[0], "Controller (XBOX 360 For Windows)")
+    out.w_usage_page = 1
+    out.w_usage = 5
+  end
+end
+
+@[nogc]
+def fill_device_instance_w(out: Ptr[DiDeviceInstanceW], kind: DeviceKind) -> Void
+  keep_size: U32 = sizeof[DiDeviceInstanceW]().to_u32
+  if out.dw_size != 0
+    keep_size = out.dw_size
+  end
+  out.* = DiDeviceInstanceW.zero()
+  out.dw_size = keep_size
+  if kind == DeviceKind.keyboard
+    out.guid_instance = guid_sys_keyboard
+    out.guid_product = guid_sys_keyboard
+    out.dw_dev_type = di8devtype_keyboard | (4 << 8)
+    copy_str_w260(&out.tsz_instance_name[0], "Keyboard")
+    copy_str_w260(&out.tsz_product_name[0], "Keyboard")
+    out.w_usage_page = 1
+    out.w_usage = 6
+  elsif kind == DeviceKind.mouse
+    out.guid_instance = guid_sys_mouse
+    out.guid_product = guid_sys_mouse
+    out.dw_dev_type = di8devtype_mouse | (2 << 8)
+    copy_str_w260(&out.tsz_instance_name[0], "Mouse")
+    copy_str_w260(&out.tsz_product_name[0], "Mouse")
+    out.w_usage_page = 1
+    out.w_usage = 2
+  else
+    out.guid_instance = guid_gamepad0
+    out.guid_product = guid_gamepad0
+    out.dw_dev_type = di8devtype_gamepad | (2 << 8)
+    copy_str_w260(&out.tsz_instance_name[0], "Controller (XBOX 360 For Windows)")
+    copy_str_w260(&out.tsz_product_name[0], "Controller (XBOX 360 For Windows)")
+    out.w_usage_page = 1
+    out.w_usage = 5
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def dev_query_interface(self_p: Ptr[Void], riid_opt: Ptr[Guid]?, ppv_opt: Ptr[Ptr[Void]?]?) -> I32
+  if ppv_opt == nil
+    return e_pointer
+  end
+  ppv = bitcast[Ptr[Ptr[Void]?]](ppv_opt)
+  if riid_opt == nil
+    ppv.* = nil
+    return e_nointerface
+  end
+  riid = bitcast[Ptr[Guid]](riid_opt)
+  g0 = iid_iunknown
+  g1 = iid_idirect_input_device8a
+  g2 = iid_idirect_input_device8w
+  if guid_eql(riid, &g0) or guid_eql(riid, &g1) or guid_eql(riid, &g2)
+    _ = dev_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return di_ok
+  end
+  ppv.* = nil
+  e_nointerface
+end
+
+@[callconv("win64")] @[nogc]
+def dev_add_ref(self_p: Ptr[Void]) -> U32
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  (&dev.ref_count).atomic_add(1, u.ord_acq_rel) + 1
+end
+
+@[nogc]
+def update_exclusive_mouse_confinement() -> Void
+  any_acq = false
+  any_excl = false
+  i: Usize = 0
+  while i < 32
+    if g_devices[i].in_use and g_devices[i].kind == DeviceKind.mouse and g_devices[i].acquired
+      any_acq = true
+      if (g_devices[i].coop_flags & 0x1) != 0
+        any_excl = true
+      end
+    end
+    i += 1
+  end
+  gui_thunks.set_direct_input_mouse_state(any_acq, any_excl)
+end
+
+@[callconv("win64")] @[nogc]
+def dev_release(self_p: Ptr[Void]) -> U32
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  prev = (&dev.ref_count).atomic_sub(1, u.ord_acq_rel)
+  if prev <= 1
+    u.spin_lock(&g_di_lock)
+    dev.acquired = false
+    dev.in_use = false
+    u.spin_unlock(&g_di_lock)
+    update_exclusive_mouse_confinement()
+    return 0
+  end
+  prev - 1
+end
+
+@[callconv("win64")] @[nogc]
+def dev_get_capabilities(self_p: Ptr[Void], caps_opt: Ptr[DiDevCaps]?) -> I32
+  if caps_opt == nil
+    return e_pointer
+  end
+  caps = bitcast[Ptr[DiDevCaps]](caps_opt)
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  keep_size: U32 = sizeof[DiDevCaps]().to_u32
+  if caps.dw_size != 0
+    keep_size = caps.dw_size
+  end
+  caps.* = DiDevCaps.zero()
+  caps.dw_size = keep_size
+  caps.dw_flags = 0x00000001
+  if dev.kind == DeviceKind.keyboard
+    caps.dw_dev_type = di8devtype_keyboard | (4 << 8)
+    caps.dw_buttons = 128
+  elsif dev.kind == DeviceKind.mouse
+    caps.dw_dev_type = di8devtype_mouse | (2 << 8)
+    caps.dw_axes = 3
+    caps.dw_buttons = 8
+  else
+    caps.dw_dev_type = di8devtype_gamepad | (2 << 8)
+    caps.dw_axes = 6
+    caps.dw_buttons = 10
+    caps.dw_povs = 1
+  end
+  di_ok
+end
+
+struct MouseObjDesc
+  guid: Guid
+  ofs: U32
+  dtype: U32
+  name: String
+end
+
+@[nogc]
+def mouse_obj_desc_at(idx: Usize) -> MouseObjDesc
+  if idx == 0 return MouseObjDesc { guid: guid_xaxis, ofs: 0, dtype: 0x00000001 | (0 << 8), name: "X-axis" }
+  elsif idx == 1 return MouseObjDesc { guid: guid_yaxis, ofs: 4, dtype: 0x00000001 | (1 << 8), name: "Y-axis" }
+  elsif idx == 2 return MouseObjDesc { guid: guid_zaxis, ofs: 8, dtype: 0x00000001 | (2 << 8), name: "Wheel" }
+  elsif idx == 3 return MouseObjDesc { guid: guid_button, ofs: 12, dtype: 0x00000004 | (3 << 8), name: "Button 0" }
+  elsif idx == 4 return MouseObjDesc { guid: guid_button, ofs: 13, dtype: 0x00000004 | (4 << 8), name: "Button 1" }
+  elsif idx == 5 return MouseObjDesc { guid: guid_button, ofs: 14, dtype: 0x00000004 | (5 << 8), name: "Button 2" }
+  elsif idx == 6 return MouseObjDesc { guid: guid_button, ofs: 15, dtype: 0x00000004 | (6 << 8), name: "Button 3" }
+  end
+  MouseObjDesc { guid: guid_button, ofs: 16, dtype: 0x00000004 | (7 << 8), name: "Button 4" }
+end
+
+@[callconv("win64")] @[nogc]
+def dev_enum_objects(self_p: Ptr[Void], cb_opt: Ptr[Void]?, pv_ref: Ptr[Void]?, dw_flags: U32) -> I32
+  if cb_opt == nil
+    return dierr_invalidparam
+  end
+  cb_p = bitcast[Ptr[Void]](cb_opt)
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if dev.kind == DeviceKind.mouse
+    mask: U32 = 0xFF
+    if dw_flags != 0
+      mask = dw_flags & 0xFF
+    end
+    i: Usize = 0
+    while i < 8
+      mo = mouse_obj_desc_at(i)
+      if (mo.dtype & mask) != 0
+        if dev.is_unicode
+          inst = DiDeviceObjectInstanceW.zero()
+          inst.dw_size = sizeof[DiDeviceObjectInstanceW]().to_u32
+          inst.guid_type = mo.guid
+          inst.dw_ofs = mo.ofs
+          inst.dw_type = mo.dtype
+          copy_str_w260(&inst.tsz_name[0], mo.name)
+          if bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[DiDeviceObjectInstanceW], Ptr[Void]?) -> I32](cb_p)(&inst, pv_ref) == 0
+            break
+          end
+        else
+          inst = DiDeviceObjectInstanceA.zero()
+          inst.dw_size = sizeof[DiDeviceObjectInstanceA]().to_u32
+          inst.guid_type = mo.guid
+          inst.dw_ofs = mo.ofs
+          inst.dw_type = mo.dtype
+          copy_str_a260(&inst.tsz_name[0], mo.name)
+          if bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[DiDeviceObjectInstanceA], Ptr[Void]?) -> I32](cb_p)(&inst, pv_ref) == 0
+            break
+          end
+        end
+      end
+      i += 1
+    end
+  end
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_get_property(self_p: Ptr[Void], rguid_prop: Usize, diph_opt: Ptr[DiPropHeader]?) -> I32
+  if diph_opt == nil
+    return dierr_invalidparam
+  end
+  diph = bitcast[Ptr[DiPropHeader]](diph_opt)
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if rguid_prop == 1
+    if diph.dw_size >= sizeof[DiPropDword]().to_u32
+      bitcast[Ptr[DiPropDword]](diph).dw_data = dev.buffer_size
+    end
+  elsif rguid_prop == 2
+    if diph.dw_size >= sizeof[DiPropDword]().to_u32
+      bitcast[Ptr[DiPropDword]](diph).dw_data = dev.axis_mode
+    end
+  elsif rguid_prop == 4
+    if diph.dw_size >= sizeof[DiPropRange]().to_u32
+      pr = bitcast[Ptr[DiPropRange]](diph)
+      pr.l_min = dev.range_min
+      pr.l_max = dev.range_max
+    end
+  elsif rguid_prop == 5 or rguid_prop == 6
+    if diph.dw_size >= sizeof[DiPropDword]().to_u32
+      v: U32 = 10000
+      if rguid_prop == 5
+        v = 0
+      end
+      bitcast[Ptr[DiPropDword]](diph).dw_data = v
+    end
+  elsif rguid_prop == 24
+    if diph.dw_size >= sizeof[DiPropDword]().to_u32
+      bitcast[Ptr[DiPropDword]](diph).dw_data = 0x028E045E
+    end
+  end
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_set_property(self_p: Ptr[Void], rguid_prop: Usize, diph_opt: Ptr[DiPropHeader]?) -> I32
+  if diph_opt == nil
+    return dierr_invalidparam
+  end
+  diph = bitcast[Ptr[DiPropHeader]](diph_opt)
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if rguid_prop == 1
+    if diph.dw_size >= sizeof[DiPropDword]().to_u32
+      dev.buffer_size = bitcast[Ptr[DiPropDword]](diph).dw_data
+    end
+  elsif rguid_prop == 2
+    if diph.dw_size >= sizeof[DiPropDword]().to_u32
+      dev.axis_mode = bitcast[Ptr[DiPropDword]](diph).dw_data
+    end
+  elsif rguid_prop == 4
+    if diph.dw_size >= sizeof[DiPropRange]().to_u32
+      pr = bitcast[Ptr[DiPropRange]](diph)
+      if pr.l_max > pr.l_min
+        dev.range_min = pr.l_min
+        dev.range_max = pr.l_max
+      end
+    end
+  end
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_acquire(self_p: Ptr[Void]) -> I32
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if !dev.acquired
+    snap = gui_thunks.read_direct_input_mouse_snapshot()
+    dev.last_state_x = snap.total_x
+    dev.last_state_y = snap.total_y
+    dev.last_state_z = snap.total_z
+    dev.last_data_x = snap.total_x
+    dev.last_data_y = snap.total_y
+    dev.last_data_z = snap.total_z
+  end
+  dev.acquired = true
+  update_exclusive_mouse_confinement()
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_unacquire(self_p: Ptr[Void]) -> I32
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  dev.acquired = false
+  update_exclusive_mouse_confinement()
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_get_device_state(self_p: Ptr[Void], cb_data: U32, lpv_data_opt: Ptr[Void]?) -> I32
+  if lpv_data_opt == nil
+    return dierr_invalidparam
+  end
+  if !g_di_test_mode
+    gui_thunks.pump_wayland_events()
+  end
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if dev.kind == DeviceKind.mouse and g_mouse_state_trace < 5
+    g_mouse_state_trace += 1
+    if gui_thunks.input_trace_enabled()
+      u.write_str_fd(2, "vodka-di8: mouse GetDeviceState cb=")
+      u.write_u64_dec_fd(2, cb_data.to_u64)
+      u.write_str_fd(2, "\n")
+    end
+  end
+  out = bitcast[Ptr[U8]](lpv_data_opt)
+  u.zero_bytes(out, cb_data.to_usize)
+  if dev.kind == DeviceKind.keyboard
+    kb = StaticArray[U8, 256].zero()
+    fill_live_keyboard_state(&kb[0])
+    n = u.min_usize(cb_data.to_usize, 256)
+    if n > 0
+      u.copy_bytes(out, &kb[0], n)
+    end
+  elsif dev.kind == DeviceKind.mouse
+    snap = gui_thunks.read_direct_input_mouse_snapshot()
+    dx = (snap.total_x - dev.last_state_x).to_i32
+    dy = (snap.total_y - dev.last_state_y).to_i32
+    dz = (snap.total_z - dev.last_state_z).to_i32
+    dev.last_state_x = snap.total_x
+    dev.last_state_y = snap.total_y
+    dev.last_state_z = snap.total_z
+    if (dx != 0 or dy != 0 or dz != 0 or snap.buttons[0] != 0 or snap.buttons[1] != 0) and g_mouse_nonzero_trace < 20
+      g_mouse_nonzero_trace += 1
+      if gui_thunks.input_trace_enabled()
+        u.write_str_fd(2, "vodka-di8: mouse state dx=")
+        u.write_i64_dec_fd(2, dx.to_i64)
+        u.write_str_fd(2, " dy=")
+        u.write_i64_dec_fd(2, dy.to_i64)
+        u.write_str_fd(2, "\n")
+      end
+    end
+    lx: I32 = dx
+    ly: I32 = dy
+    if dev.axis_mode == dipropaxismode_abs
+      lx = snap.abs_x
+      ly = snap.abs_y
+    end
+    ms = DiMouseState2 { l_x: lx, l_y: ly, l_z: dz, rgb_buttons: snap.buttons }
+    n = u.min_usize(cb_data.to_usize, sizeof[DiMouseState2]())
+    if n > 0
+      u.copy_bytes(out, bitcast[Ptr[U8]](&ms), n)
+    end
+  else
+    js = DiJoyState.zero()
+    fill_live_gamepad_state(&js, dev.range_min, dev.range_max)
+    n = u.min_usize(cb_data.to_usize, sizeof[DiJoyState]())
+    if n > 0
+      u.copy_bytes(out, bitcast[Ptr[U8]](&js), n)
+    end
+  end
+  di_ok
+end
+
+@[nogc]
+def poll_transitions_into_ring(dev: Ptr[DiDeviceObj]) -> Void
+  if dev.kind == DeviceKind.keyboard
+    cur = StaticArray[U8, 256].zero()
+    fill_live_keyboard_state(&cur[0])
+    i: Usize = 0
+    while i < 256
+      if cur[i] != dev.prev_kb[i]
+        dev.prev_kb[i] = cur[i]
+        dev_push_event(dev, i.to_u32, cur[i].to_u32)
+      end
+      i += 1
+    end
+  elsif dev.kind == DeviceKind.mouse
+    snap = gui_thunks.read_direct_input_mouse_snapshot()
+    dx = (snap.total_x - dev.last_data_x).to_i32
+    dy = (snap.total_y - dev.last_data_y).to_i32
+    dz = (snap.total_z - dev.last_data_z).to_i32
+    dev.last_data_x = snap.total_x
+    dev.last_data_y = snap.total_y
+    dev.last_data_z = snap.total_z
+    if dx != 0
+      dev_push_event(dev, 0, bitcast[U32](dx))
+    end
+    if dy != 0
+      dev_push_event(dev, 4, bitcast[U32](dy))
+    end
+    if dz != 0
+      dev_push_event(dev, 8, bitcast[U32](dz))
+    end
+    b: Usize = 0
+    while b < 8
+      if snap.buttons[b] != dev.prev_mouse_btns[b]
+        dev.prev_mouse_btns[b] = snap.buttons[b]
+        dev_push_event(dev, (12 + b).to_u32, snap.buttons[b].to_u32)
+      end
+      b += 1
+    end
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def dev_get_device_data(
+  self_p: Ptr[Void],
+  cb_object_data: U32,
+  rgdod_opt: Ptr[Void]?,
+  pdw_inout_opt: Ptr[U32]?,
+  dw_flags: U32
+) -> I32
+  if pdw_inout_opt == nil
+    return dierr_invalidparam
+  end
+  pdw_inout = bitcast[Ptr[U32]](pdw_inout_opt)
+  if cb_object_data != 16 and cb_object_data != sizeof[DiDeviceObjectData]().to_u32
+    pdw_inout.* = 0
+    return dierr_invalidparam
+  end
+  if !g_di_test_mode
+    gui_thunks.pump_wayland_events()
+  end
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if dev.kind == DeviceKind.mouse and g_mouse_data_trace < 5
+    g_mouse_data_trace += 1
+    if gui_thunks.input_trace_enabled()
+      u.write_str_fd(2, "vodka-di8: mouse GetDeviceData cb=")
+      u.write_u64_dec_fd(2, cb_object_data.to_u64)
+      u.write_str_fd(2, "\n")
+    end
+  end
+  poll_transitions_into_ring(dev)
+
+  peek = (dw_flags & digdd_peek) != 0
+  avail = dev_buffered_count(dev)
+  want: Usize = avail
+  if pdw_inout.* != 0xFFFFFFFF
+    want = u.min_usize(pdw_inout.*.to_usize, avail)
+  end
+
+  if rgdod_opt != nil
+    out_bytes = bitcast[Ptr[U8]](rgdod_opt)
+    cb_sz = cb_object_data.to_usize
+    idx = dev.ring_head
+    i: Usize = 0
+    while i < want
+      ev = dev.ring[idx]
+      dst = u.ptr_add_u8(out_bytes, i * cb_sz)
+      u.copy_bytes(dst, bitcast[Ptr[U8]](&ev), cb_sz)
+      idx = (idx + 1) % event_ring_cap
+      i += 1
+    end
+  end
+  if !peek
+    dev.ring_head = (dev.ring_head + want) % event_ring_cap
+  end
+  pdw_inout.* = want.to_u32
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_set_data_format(_self: Ptr[Void], _lpdf: Ptr[Void]?) -> I32
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_set_event_notification(self_p: Ptr[Void], h_event: Usize) -> I32
+  bitcast[Ptr[DiDeviceObj]](self_p).event_handle = h_event
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_set_cooperative_level(self_p: Ptr[Void], _hwnd: Usize, flags: U32) -> I32
+  bitcast[Ptr[DiDeviceObj]](self_p).coop_flags = flags
+  update_exclusive_mouse_confinement()
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_get_object_info(self_p: Ptr[Void], pdidoi_opt: Ptr[Void]?, dw_obj: U32, dw_how: U32) -> I32
+  if pdidoi_opt == nil
+    return dierr_invalidparam
+  end
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if dev.kind == DeviceKind.mouse
+    i: Usize = 0
+    while i < 8
+      mo = mouse_obj_desc_at(i)
+      matched = (dw_how == 1 and mo.ofs == dw_obj) or (dw_how == 2 and mo.dtype == dw_obj)
+      if matched
+        if dev.is_unicode
+          dst = bitcast[Ptr[DiDeviceObjectInstanceW]](pdidoi_opt)
+          keep_sz = dst.dw_size
+          if keep_sz == 0
+            keep_sz = sizeof[DiDeviceObjectInstanceW]().to_u32
+          end
+          dst.* = DiDeviceObjectInstanceW.zero()
+          dst.dw_size = keep_sz
+          dst.guid_type = mo.guid
+          dst.dw_ofs = mo.ofs
+          dst.dw_type = mo.dtype
+          copy_str_w260(&dst.tsz_name[0], mo.name)
+        else
+          dst = bitcast[Ptr[DiDeviceObjectInstanceA]](pdidoi_opt)
+          keep_sz = dst.dw_size
+          if keep_sz == 0
+            keep_sz = sizeof[DiDeviceObjectInstanceA]().to_u32
+          end
+          dst.* = DiDeviceObjectInstanceA.zero()
+          dst.dw_size = keep_sz
+          dst.guid_type = mo.guid
+          dst.dw_ofs = mo.ofs
+          dst.dw_type = mo.dtype
+          copy_str_a260(&dst.tsz_name[0], mo.name)
+        end
+        return di_ok
+      end
+      i += 1
+    end
+  end
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def dev_get_device_info(self_p: Ptr[Void], pdidi_opt: Ptr[Void]?) -> I32
+  if pdidi_opt == nil
+    return dierr_invalidparam
+  end
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if dev.is_unicode
+    fill_device_instance_w(bitcast[Ptr[DiDeviceInstanceW]](pdidi_opt), dev.kind)
+  else
+    fill_device_instance_a(bitcast[Ptr[DiDeviceInstanceA]](pdidi_opt), dev.kind)
+  end
+  di_ok
+end
+
+@[callconv("win64")] @[nogc] def dev_run_control_panel(_s: Ptr[Void], _hw: Usize, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_initialize(_s: Ptr[Void], _hi: Usize, _v: U32, _g: Ptr[Guid]?) -> I32 di_ok end
+@[callconv("win64")] @[nogc]
+def dev_create_effect(_s: Ptr[Void], _g: Ptr[Guid]?, _e: Ptr[Void]?, pp_eff: Ptr[Ptr[Void]?]?, _o: Ptr[Void]?) -> I32
+  if pp_eff != nil
+    bitcast[Ptr[Ptr[Void]?]](pp_eff).* = nil
+  end
+  dierr_unsupported
+end
+@[callconv("win64")] @[nogc] def dev_enum_effects(_s: Ptr[Void], _cb: Ptr[Void]?, _pv: Ptr[Void]?, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_get_effect_info(_s: Ptr[Void], _p: Ptr[Void]?, _g: Ptr[Guid]?) -> I32 di_ok end
+@[callconv("win64")] @[nogc]
+def dev_get_force_feedback_state(_s: Ptr[Void], state_opt: Ptr[U32]?) -> I32
+  if state_opt != nil
+    bitcast[Ptr[U32]](state_opt).* = 0
+  end
+  di_ok
+end
+@[callconv("win64")] @[nogc] def dev_send_force_feedback_command(_s: Ptr[Void], _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_escape(_s: Ptr[Void], _p: Ptr[Void]?) -> I32 di_ok end
+@[callconv("win64")] @[nogc]
+def dev_poll(self_p: Ptr[Void]) -> I32
+  dev = bitcast[Ptr[DiDeviceObj]](self_p)
+  if dev.buffer_size > 0
+    poll_transitions_into_ring(dev)
+  end
+  di_ok
+end
+@[callconv("win64")] @[nogc]
+def dev_send_device_data(_s: Ptr[Void], _cb: U32, _d: Ptr[Void]?, pdw: Ptr[U32]?, _fl: U32) -> I32
+  if pdw != nil
+    bitcast[Ptr[U32]](pdw).* = 0
+  end
+  di_ok
+end
+@[callconv("win64")] @[nogc] def dev_enum_effects_in_file(_s: Ptr[Void], _fn: Ptr[Void]?, _cb: Ptr[Void]?, _pv: Ptr[Void]?, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_write_effect_to_file(_s: Ptr[Void], _fn: Ptr[Void]?, _cnt: U32, _rg: Ptr[Void]?, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_build_action_map(_s: Ptr[Void], _am: Ptr[Void]?, _u: Ptr[Void]?, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_set_action_map(_s: Ptr[Void], _am: Ptr[Void]?, _u: Ptr[Void]?, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def dev_get_image_info(_s: Ptr[Void], _p: Ptr[Void]?) -> I32 dierr_unsupported end
+
+@[callconv("win64")] @[nogc]
+def di_query_interface(self_p: Ptr[Void], riid_opt: Ptr[Guid]?, ppv_opt: Ptr[Ptr[Void]?]?) -> I32
+  if ppv_opt == nil
+    return e_pointer
+  end
+  ppv = bitcast[Ptr[Ptr[Void]?]](ppv_opt)
+  if riid_opt == nil
+    ppv.* = nil
+    return e_nointerface
+  end
+  riid = bitcast[Ptr[Guid]](riid_opt)
+  g0 = iid_iunknown
+  g1 = iid_idirect_input8a
+  g2 = iid_idirect_input8w
+  if guid_eql(riid, &g0) or guid_eql(riid, &g1) or guid_eql(riid, &g2)
+    _ = di_add_ref(self_p)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return di_ok
+  end
+  ppv.* = nil
+  e_nointerface
+end
+
+@[callconv("win64")] @[nogc]
+def di_add_ref(self_p: Ptr[Void]) -> U32
+  root = bitcast[Ptr[DiRootObj]](self_p)
+  (&root.ref_count).atomic_add(1, u.ord_acq_rel) + 1
+end
+
+@[callconv("win64")] @[nogc]
+def di_release(self_p: Ptr[Void]) -> U32
+  root = bitcast[Ptr[DiRootObj]](self_p)
+  prev = (&root.ref_count).atomic_sub(1, u.ord_acq_rel)
+  if prev <= 1
+    u.spin_lock(&g_di_lock)
+    root.in_use = false
+    u.spin_unlock(&g_di_lock)
+    return 0
+  end
+  prev - 1
+end
+
+@[callconv("win64")] @[nogc]
+def di_create_device(self_p: Ptr[Void], rguid_opt: Ptr[Guid]?, pp_dev_opt: Ptr[Ptr[Void]?]?, _outer: Ptr[Void]?) -> I32
+  if pp_dev_opt == nil
+    return e_pointer
+  end
+  ensure_di_vtables()
+  pp_dev = bitcast[Ptr[Ptr[Void]?]](pp_dev_opt)
+  root = bitcast[Ptr[DiRootObj]](self_p)
+  kind = DeviceKind.keyboard
+  if rguid_opt != nil
+    g = bitcast[Ptr[Guid]](rguid_opt)
+    gk = guid_sys_keyboard
+    gm = guid_sys_mouse
+    gp = guid_gamepad0
+    if guid_eql(g, &gk)
+      kind = DeviceKind.keyboard
+    elsif guid_eql(g, &gm)
+      kind = DeviceKind.mouse
+    elsif guid_eql(g, &gp)
+      kind = DeviceKind.gamepad
+    else
+      kind = DeviceKind.gamepad
+    end
+  end
+
+  u.spin_lock(&g_di_lock)
+  snap = gui_thunks.read_direct_input_mouse_snapshot()
+  i: Usize = 0
+  while i < 32
+    if !g_devices[i].in_use
+      slot = &g_devices[i]
+      slot.* = DiDeviceObj.zero()
+      slot.vtbl = &g_device8_vtbl
+      slot.ref_count = 1
+      slot.is_unicode = root.is_unicode
+      slot.kind = kind
+      slot.axis_mode = dipropaxismode_rel
+      slot.range_min = -32768
+      slot.range_max = 32767
+      slot.seq = 1
+      slot.last_state_x = snap.total_x
+      slot.last_state_y = snap.total_y
+      slot.last_state_z = snap.total_z
+      slot.last_data_x = snap.total_x
+      slot.last_data_y = snap.total_y
+      slot.last_data_z = snap.total_z
+      slot.in_use = true
+      u.spin_unlock(&g_di_lock)
+      pp_dev.* = bitcast[Ptr[Void]?](slot)
+      return di_ok
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_di_lock)
+  pp_dev.* = nil
+  e_outofmemory
+end
+
+@[nogc]
+def has_live_gamepad() -> Bool
+  xs = net_input_thunks.XInputState.zero()
+  net_input_thunks.thunk_x_input_get_state(0, &xs) == 0
+end
+
+@[callconv("win64")] @[nogc]
+def di_enum_devices(self_p: Ptr[Void], dev_type: U32, cb_opt: Ptr[Void]?, pv_ref: Ptr[Void]?, _fl: U32) -> I32
+  if cb_opt == nil
+    return dierr_invalidparam
+  end
+  cb_p = bitcast[Ptr[Void]](cb_opt)
+  root = bitcast[Ptr[DiRootObj]](self_p)
+  base_type = dev_type & 0xFF
+
+  want_kbd = base_type == di8devclass_all or base_type == di8devclass_keyboard or base_type == di8devtype_keyboard
+  want_mouse = base_type == di8devclass_all or base_type == di8devclass_pointer or base_type == di8devtype_mouse
+  want_pad = (base_type == di8devclass_all or base_type == di8devclass_gamectrl or base_type == di8devtype_gamepad) and has_live_gamepad()
+
+  kinds: StaticArray[DeviceKind, 3] = [DeviceKind.keyboard, DeviceKind.mouse, DeviceKind.gamepad]
+  wants: StaticArray[Bool, 3] = [want_kbd, want_mouse, want_pad]
+  i: Usize = 0
+  while i < 3
+    if wants[i]
+      if root.is_unicode
+        inst = DiDeviceInstanceW.zero()
+        fill_device_instance_w(&inst, kinds[i])
+        if bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[DiDeviceInstanceW], Ptr[Void]?) -> I32](cb_p)(&inst, pv_ref) == 0
+          break
+        end
+      else
+        inst = DiDeviceInstanceA.zero()
+        fill_device_instance_a(&inst, kinds[i])
+        if bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[DiDeviceInstanceA], Ptr[Void]?) -> I32](cb_p)(&inst, pv_ref) == 0
+          break
+        end
+      end
+    end
+    i += 1
+  end
+  di_ok
+end
+
+@[callconv("win64")] @[nogc]
+def di_get_device_status(_self: Ptr[Void], rguid_opt: Ptr[Guid]?) -> I32
+  if rguid_opt == nil
+    return dierr_invalidparam
+  end
+  g = bitcast[Ptr[Guid]](rguid_opt)
+  gk = guid_sys_keyboard
+  gm = guid_sys_mouse
+  gp = guid_gamepad0
+  if guid_eql(g, &gk) or guid_eql(g, &gm)
+    return di_ok
+  end
+  if guid_eql(g, &gp) and has_live_gamepad()
+    return di_ok
+  end
+  dierr_devicenotreg
+end
+
+@[callconv("win64")] @[nogc] def di_run_control_panel(_s: Ptr[Void], _hw: Usize, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def di_initialize(_s: Ptr[Void], _hi: Usize, _v: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def di_find_device(_s: Ptr[Void], _g: Ptr[Guid]?, _n: Ptr[Void]?, _out: Ptr[Guid]?) -> I32 dierr_devicenotreg end
+@[callconv("win64")] @[nogc] def di_enum_devices_by_semantics(_s: Ptr[Void], _u: Ptr[Void]?, _am: Ptr[Void]?, _cb: Ptr[Void]?, _pv: Ptr[Void]?, _fl: U32) -> I32 di_ok end
+@[callconv("win64")] @[nogc] def di_configure_devices(_s: Ptr[Void], _cb: Ptr[Void]?, _p: Ptr[Void]?, _fl: U32, _pv: Ptr[Void]?) -> I32 di_ok end
+
+@[callconv("win64")] @[nogc]
+def thunk_direct_input8_create(
+  _hinst: Usize,
+  _ver: U32,
+  riid_opt: Ptr[Guid]?,
+  pp_out_opt: Ptr[Ptr[Void]?]?,
+  _outer: Ptr[Void]?
+) -> I32
+  if pp_out_opt == nil
+    return dierr_invalidparam
+  end
+  ensure_di_vtables()
+  pp_out = bitcast[Ptr[Ptr[Void]?]](pp_out_opt)
+  is_unicode = false
+  if riid_opt != nil
+    gw = iid_idirect_input8w
+    is_unicode = guid_eql(bitcast[Ptr[Guid]](riid_opt), &gw)
+  end
+  u.spin_lock(&g_di_lock)
+  i: Usize = 0
+  while i < 16
+    if !g_roots[i].in_use
+      g_roots[i] = DiRootObj { vtbl: &g_di8_vtbl, ref_count: 1, is_unicode: is_unicode, in_use: true }
+      u.spin_unlock(&g_di_lock)
+      pp_out.* = bitcast[Ptr[Void]?](&g_roots[i])
+      return di_ok
+    end
+    i += 1
+  end
+  u.spin_unlock(&g_di_lock)
+  pp_out.* = nil
+  e_outofmemory
+end
+
+@[nogc]
+def resolve_direct_input_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "DirectInput8Create")
+    return bitcast[Usize](&thunk_direct_input8_create)
+  end
+  nil
+end

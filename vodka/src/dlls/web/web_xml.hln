@@ -1,0 +1,2372 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch in-memory COM IStream/ISequentialStream and XmlLite pull parser
+# (IXmlReader) and serializer (IXmlWriter) in freestanding H.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "web/web_types" as wt
+
+# ============================================================================
+# 1. In-Memory COM IStream / ISequentialStream
+# ============================================================================
+
+@[repr(C)]
+struct MemStream
+  lp_vtbl: Ptr[IStreamVtbl]?
+  ref_count: U32
+  in_use: U32
+  pos: Usize
+  len: Usize
+  data: StaticArray[U8, 8192]
+end
+
+g_stream_lock: U32 = 0
+g_stream_pool: StaticArray[MemStream, 16] = StaticArray[MemStream, 16].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  iss = wt.iid_isequential_stream
+  ist = wt.iid_istream
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &iss) or abi.guid_eql(id, &ist)
+    _ = mem_stream_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[MemStream]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[MemStream]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.pos = 0
+  self.len = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_read(raw: Ptr[Void], buf: Ptr[U8], cb_len: U32, pcb_read: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  avail: Usize = 0
+  if self.pos < self.len
+    avail = self.len - self.pos
+  end
+  to_read = wt.min_usize(cb_len.to_usize, avail)
+  if to_read > 0
+    wt.memcpy_bytes(buf, &self.data[self.pos], to_read)
+    self.pos += to_read
+  end
+  if pcb_read != nil
+    bitcast[Ptr[U32]](pcb_read).* = to_read.to_u32
+  end
+  if to_read < cb_len.to_usize
+    return abi.s_false
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_write(raw: Ptr[Void], buf: Ptr[U8], cb_len: U32, pcb_written: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  space: Usize = 0
+  if self.pos < 8192
+    space = 8192 - self.pos
+  end
+  to_write = wt.min_usize(cb_len.to_usize, space)
+  if to_write > 0
+    wt.memcpy_bytes(&self.data[self.pos], buf, to_write)
+    self.pos += to_write
+    if self.pos > self.len
+      self.len = self.pos
+    end
+  end
+  if pcb_written != nil
+    bitcast[Ptr[U32]](pcb_written).* = to_write.to_u32
+  end
+  if to_write < cb_len.to_usize
+    return abi.e_outofmemory
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_seek(raw: Ptr[Void], dlib_move: I64, dw_origin: U32, plib_new_pos: Ptr[U64]?) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  base: I64 = 0
+  if dw_origin == 0
+    base = 0
+  elsif dw_origin == 1
+    base = self.pos.to_i64
+  elsif dw_origin == 2
+    base = self.len.to_i64
+  else
+    return wt.stg_e_invalidfunction
+  end
+  next_pos = base + dlib_move
+  if next_pos < 0
+    return wt.stg_e_invalidfunction
+  end
+  self.pos = wt.min_usize(next_pos.to_usize, 8192)
+  if plib_new_pos != nil
+    bitcast[Ptr[U64]](plib_new_pos).* = self.pos.to_u64
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_set_size(raw: Ptr[Void], lib_new_size: U64) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  if lib_new_size > 8192
+    return abi.e_outofmemory
+  end
+  self.len = lib_new_size.to_usize
+  if self.pos > self.len
+    self.pos = self.len
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_copy_to(raw: Ptr[Void], pstm: Ptr[Void]?, cb_req: U64, pcb_read: Ptr[U64]?, pcb_written: Ptr[U64]?) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  if pstm == nil
+    return abi.e_pointer
+  end
+  dst_raw = bitcast[Ptr[Void]](pstm)
+  dst_obj = bitcast[Ptr[ComObject]](dst_raw)
+  if dst_obj.lp_vtbl == nil
+    return abi.e_nointerface
+  end
+  dst_vtbl = bitcast[Ptr[ISequentialStreamVtbl]](dst_obj.lp_vtbl)
+  avail: Usize = 0
+  if self.pos < self.len
+    avail = self.len - self.pos
+  end
+  cb_clamped: Usize = 8192
+  if cb_req < 8192
+    cb_clamped = cb_req.to_usize
+  end
+  count = wt.min_usize(cb_clamped, avail)
+  written: U32 = 0
+  if count > 0
+    hr = dst_vtbl.write(dst_raw, &self.data[self.pos], count.to_u32, &written)
+    self.pos += count
+    if pcb_read != nil
+      bitcast[Ptr[U64]](pcb_read).* = count.to_u64
+    end
+    if pcb_written != nil
+      bitcast[Ptr[U64]](pcb_written).* = written.to_u64
+    end
+    return hr
+  end
+  if pcb_read != nil
+    bitcast[Ptr[U64]](pcb_read).* = 0
+  end
+  if pcb_written != nil
+    bitcast[Ptr[U64]](pcb_written).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_commit(_raw: Ptr[Void], _flags: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_revert(_raw: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_lock(_raw: Ptr[Void], _off: U64, _len: U64, _lock_type: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_unlock(_raw: Ptr[Void], _off: U64, _len: U64, _lock_type: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_stat(raw: Ptr[Void], pstatstg: Ptr[StatStg]?, _grf_stat_flag: U32) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  if pstatstg == nil
+    return abi.e_pointer
+  end
+  st = bitcast[Ptr[StatStg]](pstatstg)
+  st.* = StatStg.zero()
+  st.stg_type = 2
+  st.cb_size = self.len.to_u64
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mem_stream_clone(raw: Ptr[Void], ppstm: Ptr[Ptr[Void]?]?) -> I32
+  self = bitcast[Ptr[MemStream]](raw)
+  if ppstm == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppstm)
+  dup_opt = create_mem_stream(&self.data[0], self.len)
+  if dup_opt == nil
+    out.* = nil
+    return abi.e_outofmemory
+  end
+  dup = bitcast[Ptr[MemStream]](dup_opt)
+  dup.pos = self.pos
+  out.* = bitcast[Ptr[Void]?](dup)
+  abi.s_ok
+end
+
+g_mem_stream_vtbl: IStreamVtbl = IStreamVtbl.new(
+  &mem_stream_qi,
+  &mem_stream_add_ref,
+  &mem_stream_release,
+  &mem_stream_read,
+  &mem_stream_write,
+  &mem_stream_seek,
+  &mem_stream_set_size,
+  &mem_stream_copy_to,
+  &mem_stream_commit,
+  &mem_stream_revert,
+  &mem_stream_lock,
+  &mem_stream_unlock,
+  &mem_stream_stat,
+  &mem_stream_clone
+)
+
+@[nogc]
+def create_mem_stream(initial: Ptr[U8]?, init_len: Usize) -> Ptr[MemStream]?
+  abi.spin_lock(&g_stream_lock)
+  i: Usize = 0
+  while i < 16
+    slot = &g_stream_pool[i]
+    if slot.in_use == 0
+      slot.lp_vtbl = &g_mem_stream_vtbl
+      slot.ref_count = 1
+      slot.in_use = 1
+      slot.pos = 0
+      n = wt.min_usize(init_len, 8192)
+      if n > 0 and initial != nil
+        wt.memcpy_bytes(&slot.data[0], bitcast[Ptr[U8]](initial), n)
+      end
+      slot.len = n
+      abi.spin_unlock(&g_stream_lock)
+      return slot
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_stream_lock)
+  nil
+end
+
+@[nogc]
+def create_empty_mem_stream() -> Ptr[MemStream]?
+  create_mem_stream(nil, 0)
+end
+
+@[nogc]
+def create_str_mem_stream(s: String) -> Ptr[MemStream]?
+  create_mem_stream(bitcast[Ptr[U8]?](s.cstr), s.len)
+end
+
+# ============================================================================
+# 2. XmlReaderInput / XmlWriterOutput Encoding Wrappers
+# ============================================================================
+
+@[repr(C)]
+struct XmlReaderInput
+  lp_vtbl: Ptr[IUnknownVtbl]?
+  ref_count: U32
+  in_use: U32
+  stream: Ptr[Void]?
+  code_page: U32
+  encoding_hint: U32
+  base_uri: StaticArray[U16, 128]
+end
+
+@[repr(C)]
+struct XmlWriterOutput
+  lp_vtbl: Ptr[IUnknownVtbl]?
+  ref_count: U32
+  in_use: U32
+  stream: Ptr[Void]?
+  code_page: U32
+end
+
+g_xml_io_lock: U32 = 0
+g_xml_input_pool: StaticArray[XmlReaderInput, 8] = StaticArray[XmlReaderInput, 8].zero()
+g_xml_output_pool: StaticArray[XmlWriterOutput, 8] = StaticArray[XmlWriterOutput, 8].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_input_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ixri = wt.iid_ixml_reader_input
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ixri)
+    _ = xml_reader_input_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_input_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlReaderInput]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_input_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlReaderInput]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  if self.stream != nil
+    s = bitcast[Ptr[Void]](self.stream)
+    obj = bitcast[Ptr[ComObject]](s)
+    if obj.lp_vtbl != nil
+      vtbl = bitcast[Ptr[IUnknownVtbl]](obj.lp_vtbl)
+      _ = vtbl.release(s)
+    end
+  end
+  self.stream = nil
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+g_xml_reader_input_vtbl: IUnknownVtbl = IUnknownVtbl.new(
+  &xml_reader_input_qi,
+  &xml_reader_input_add_ref,
+  &xml_reader_input_release
+)
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_output_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ixwo = wt.iid_ixml_writer_output
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ixwo)
+    _ = xml_writer_output_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_output_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlWriterOutput]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_output_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlWriterOutput]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  if self.stream != nil
+    s = bitcast[Ptr[Void]](self.stream)
+    obj = bitcast[Ptr[ComObject]](s)
+    if obj.lp_vtbl != nil
+      vtbl = bitcast[Ptr[IUnknownVtbl]](obj.lp_vtbl)
+      _ = vtbl.release(s)
+    end
+  end
+  self.stream = nil
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+g_xml_writer_output_vtbl: IUnknownVtbl = IUnknownVtbl.new(
+  &xml_writer_output_qi,
+  &xml_writer_output_add_ref,
+  &xml_writer_output_release
+)
+
+@[nogc]
+def code_page_from_encoding_name(enc: Ptr[U16]?) -> U32
+  if enc == nil
+    return 65001
+  end
+  p = bitcast[Ptr[U16]](enc)
+  n = utf16.len_w(enc)
+  if n == 0
+    return 65001
+  end
+  if (utf16.eql_utf16_ignore_case_ascii(p, n, "utf-16".cstr, 6) or utf16.eql_utf16_ignore_case_ascii(p, n, "utf-16le".cstr, 8) or utf16.eql_utf16_ignore_case_ascii(p, n, "unicode".cstr, 7))
+    return 1200
+  end
+  if utf16.eql_utf16_ignore_case_ascii(p, n, "utf-8".cstr, 5)
+    return 65001
+  end
+  if (utf16.eql_utf16_ignore_case_ascii(p, n, "us-ascii".cstr, 8) or utf16.eql_utf16_ignore_case_ascii(p, n, "ascii".cstr, 5))
+    return 20127
+  end
+  if (utf16.eql_utf16_ignore_case_ascii(p, n, "iso-8859-1".cstr, 10) or utf16.eql_utf16_ignore_case_ascii(p, n, "latin1".cstr, 6))
+    return 28591
+  end
+  65001
+end
+
+@[nogc]
+def create_xml_reader_input(stream_unk: Ptr[Void]?, code_page: U32, base_uri: Ptr[U16]?, pp_input: Ptr[Ptr[Void]?]?) -> I32
+  if pp_input == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_input)
+  out.* = nil
+  if stream_unk == nil
+    return abi.e_invalidarg
+  end
+  unk = bitcast[Ptr[Void]](stream_unk)
+  abi.spin_lock(&g_xml_io_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_xml_input_pool[i]
+    if slot.in_use == 0
+      slot.* = XmlReaderInput.zero()
+      slot.lp_vtbl = &g_xml_reader_input_vtbl
+      slot.ref_count = 1
+      slot.in_use = 1
+      slot.stream = stream_unk
+      if code_page == 0
+        slot.code_page = 65001
+      else
+        slot.code_page = code_page
+      end
+      if slot.code_page == 1200
+        slot.encoding_hint = 1
+      else
+        slot.encoding_hint = 0
+      end
+      if base_uri != nil
+        bu_p = bitcast[Ptr[U16]](base_uri)
+        bu_len = utf16.len_w(base_uri)
+        cn = wt.min_usize(bu_len, 127)
+        wt.copy_u16s(&slot.base_uri[0], bu_p, cn)
+        slot.base_uri[cn] = 0
+      end
+      obj = bitcast[Ptr[ComObject]](unk)
+      if obj.lp_vtbl != nil
+        vtbl = bitcast[Ptr[IUnknownVtbl]](obj.lp_vtbl)
+        _ = vtbl.add_ref(unk)
+      end
+      out.* = bitcast[Ptr[Void]?](slot)
+      abi.spin_unlock(&g_xml_io_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_xml_io_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def create_xml_reader_input_by_name(stream_unk: Ptr[Void]?, encoding_name: Ptr[U16]?, base_uri: Ptr[U16]?, pp_input: Ptr[Ptr[Void]?]?) -> I32
+  create_xml_reader_input(stream_unk, code_page_from_encoding_name(encoding_name), base_uri, pp_input)
+end
+
+@[nogc]
+def create_xml_writer_output(stream_unk: Ptr[Void]?, code_page: U32, pp_output: Ptr[Ptr[Void]?]?) -> I32
+  if pp_output == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_output)
+  out.* = nil
+  if stream_unk == nil
+    return abi.e_invalidarg
+  end
+  unk = bitcast[Ptr[Void]](stream_unk)
+  abi.spin_lock(&g_xml_io_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_xml_output_pool[i]
+    if slot.in_use == 0
+      slot.* = XmlWriterOutput.zero()
+      slot.lp_vtbl = &g_xml_writer_output_vtbl
+      slot.ref_count = 1
+      slot.in_use = 1
+      slot.stream = stream_unk
+      if code_page == 0
+        slot.code_page = 65001
+      else
+        slot.code_page = code_page
+      end
+      obj = bitcast[Ptr[ComObject]](unk)
+      if obj.lp_vtbl != nil
+        vtbl = bitcast[Ptr[IUnknownVtbl]](obj.lp_vtbl)
+        _ = vtbl.add_ref(unk)
+      end
+      out.* = bitcast[Ptr[Void]?](slot)
+      abi.spin_unlock(&g_xml_io_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_xml_io_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def create_xml_writer_output_by_name(stream_unk: Ptr[Void]?, encoding_name: Ptr[U16]?, pp_output: Ptr[Ptr[Void]?]?) -> I32
+  create_xml_writer_output(stream_unk, code_page_from_encoding_name(encoding_name), pp_output)
+end
+
+# ============================================================================
+# 3. XML Pull Tokenizer / IXmlReader
+# ============================================================================
+
+@[repr(C)]
+struct XmlAttr
+  qname_len: U16
+  qname: StaticArray[U16, 64]
+  local_offset: U16
+  prefix_len: U16
+  val_len: U16
+  val: StaticArray[U16, 128]
+end
+
+@[repr(C)]
+struct XmlReader
+  lp_vtbl: Ptr[IXmlReaderVtbl]?
+  ref_count: U32
+  in_use: U32
+  state: U32
+  node_type: U32
+  is_empty: U32
+  depth: U32
+  line_num: U32
+  line_pos: U32
+  conformance: Isize
+  dtd_processing: Isize
+  max_depth: Isize
+  max_entity: Isize
+  src_len: Usize
+  src_pos: Usize
+  src_buf: StaticArray[U8, 8192]
+  qname_len: U32
+  qname: StaticArray[U16, 128]
+  local_offset: U32
+  prefix_len: U32
+  prefix_buf: StaticArray[U16, 64]
+  val_len: U32
+  val_buf: StaticArray[U16, 1024]
+  val_read_pos: U32
+  base_uri: StaticArray[U16, 128]
+  empty_w: StaticArray[U16, 1]
+  attr_count: U32
+  attr_index: I32
+  attrs: StaticArray[XmlAttr, 16]
+  pending_depth_inc: U32
+end
+
+g_xml_reader_lock: U32 = 0
+g_xml_reader_pool: StaticArray[XmlReader, 8] = StaticArray[XmlReader, 8].zero()
+
+@[nogc]
+def decode_xml_entities(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], dst_cap: Usize) -> Usize
+  i: Usize = 0
+  out: Usize = 0
+  while i < src_len and out < dst_cap
+    if src[i] == 38 # '&'
+      semi = wt.index_of_byte_from(src, src_len, i + 1, 59) # ';'
+      if semi < src_len
+        ent = &src[i + 1]
+        ent_len = semi - (i + 1)
+        if wt.bytes_eql(ent, ent_len, "lt".cstr, 2)
+          dst[out] = 60
+          out += 1
+          i = semi + 1
+          next
+        elsif wt.bytes_eql(ent, ent_len, "gt".cstr, 2)
+          dst[out] = 62
+          out += 1
+          i = semi + 1
+          next
+        elsif wt.bytes_eql(ent, ent_len, "amp".cstr, 3)
+          dst[out] = 38
+          out += 1
+          i = semi + 1
+          next
+        elsif wt.bytes_eql(ent, ent_len, "quot".cstr, 4)
+          dst[out] = 34
+          out += 1
+          i = semi + 1
+          next
+        elsif wt.bytes_eql(ent, ent_len, "apos".cstr, 4)
+          dst[out] = 39
+          out += 1
+          i = semi + 1
+          next
+        elsif ent_len >= 2 and ent[0] == 35 # '#'
+          num: U32 = 0
+          ok = false
+          if ent_len >= 3 and (ent[1] == 120 or ent[1] == 88)
+            ok = wt.parse_u32_hex(&ent[2], ent_len - 2, &num)
+          else
+            ok = wt.parse_u32_dec(&ent[1], ent_len - 1, &num)
+          end
+          if ok and num > 0 and num < 0x80
+            dst[out] = num.to_u8
+            out += 1
+            i = semi + 1
+            next
+          end
+        end
+      end
+    end
+    dst[out] = src[i]
+    out += 1
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+def xml_reader_advance_pos(self: Ptr[XmlReader], new_pos: Usize) -> Void
+  i = self.src_pos
+  while i < new_pos and i < self.src_len
+    if self.src_buf[i] == 10
+      self.line_num += 1
+      self.line_pos = 1
+    else
+      self.line_pos += 1
+    end
+    i += 1
+  end
+  self.src_pos = new_pos
+end
+
+@[nogc]
+def xml_reader_set_qname(self: Ptr[XmlReader], raw_name: Ptr[U8], raw_len: Usize) -> Void
+  n = wt.encode_utf8_to_utf16(raw_name, raw_len, &self.qname[0], 128)
+  self.qname_len = n.to_u32
+  self.local_offset = 0
+  self.prefix_len = 0
+  self.prefix_buf[0] = 0
+  colon = wt.index_of_u16(&self.qname[0], n, 58) # ':'
+  if colon < n
+    plen = wt.min_usize(colon, 63)
+    wt.copy_u16s(&self.prefix_buf[0], &self.qname[0], plen)
+    self.prefix_buf[plen] = 0
+    self.prefix_len = plen.to_u32
+    self.local_offset = (colon + 1).to_u32
+  end
+end
+
+@[nogc]
+def xml_reader_set_value_utf8(self: Ptr[XmlReader], raw_val: Ptr[U8], raw_len: Usize, decode_entities: Bool) -> Void
+  self.val_read_pos = 0
+  if decode_entities
+    tmp: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+    dn = decode_xml_entities(raw_val, raw_len, &tmp[0], 2048)
+    self.val_len = wt.encode_utf8_to_utf16(&tmp[0], dn, &self.val_buf[0], 1024).to_u32
+  else
+    self.val_len = wt.encode_utf8_to_utf16(raw_val, raw_len, &self.val_buf[0], 1024).to_u32
+  end
+end
+
+@[nogc]
+def xml_reader_parse_attrs(self: Ptr[XmlReader], text: Ptr[U8], text_len: Usize) -> Void
+  self.attr_count = 0
+  self.attr_index = -1
+  i: Usize = 0
+  while i < text_len and self.attr_count < 16
+    while i < text_len and wt.is_xml_space(text[i])
+      i += 1
+    end
+    if i >= text_len
+      break
+    end
+    name_start = i
+    while i < text_len and wt.is_xml_name_char(text[i])
+      i += 1
+    end
+    if i == name_start
+      i += 1
+      next
+    end
+    attr_name = &text[name_start]
+    attr_name_len = i - name_start
+    while i < text_len and wt.is_xml_space(text[i])
+      i += 1
+    end
+    if i >= text_len or text[i] != 61 # '='
+      next
+    end
+    i += 1
+    while i < text_len and wt.is_xml_space(text[i])
+      i += 1
+    end
+    if i >= text_len
+      break
+    end
+    quote = text[i]
+    if quote != 34 and quote != 39
+      break
+    end
+    i += 1
+    val_start = i
+    while i < text_len and text[i] != quote
+      i += 1
+    end
+    raw_val = &text[val_start]
+    raw_val_len = i - val_start
+    if i < text_len
+      i += 1
+    end
+
+    attr = &self.attrs[self.attr_count.to_usize]
+    qn = wt.encode_utf8_to_utf16(attr_name, attr_name_len, &attr.qname[0], 64)
+    attr.qname_len = qn.to_u16
+    attr.local_offset = 0
+    attr.prefix_len = 0
+    colon = wt.index_of_u16(&attr.qname[0], qn, 58)
+    if colon < qn
+      attr.prefix_len = colon.to_u16
+      attr.local_offset = (colon + 1).to_u16
+    end
+    dec_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+    dn = decode_xml_entities(raw_val, raw_val_len, &dec_buf[0], 256)
+    attr.val_len = wt.encode_utf8_to_utf16(&dec_buf[0], dn, &attr.val[0], 128).to_u16
+    self.attr_count += 1
+  end
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ixr = wt.iid_ixml_reader
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ixr)
+    _ = xml_reader_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlReader]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_set_input(raw: Ptr[Void], p_input: Ptr[Void]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  self.src_len = 0
+  self.src_pos = 0
+  self.node_type = wt.xml_node_none
+  self.state = wt.xml_read_state_initial
+  self.depth = 0
+  self.pending_depth_inc = 0
+  self.line_num = 1
+  self.line_pos = 1
+  self.attr_count = 0
+  self.attr_index = -1
+  self.is_empty = 0
+  self.qname_len = 0
+  self.qname[0] = 0
+  self.val_len = 0
+  self.val_buf[0] = 0
+
+  if p_input == nil
+    return abi.s_ok
+  end
+  input_unk = bitcast[Ptr[Void]](p_input)
+  stream_ptr: Ptr[Void]? = nil
+  force_utf16 = false
+
+  unk_obj = bitcast[Ptr[ComObject]](input_unk)
+  if unk_obj.lp_vtbl == nil
+    return abi.e_nointerface
+  end
+  unk_vtbl = bitcast[Ptr[IUnknownVtbl]](unk_obj.lp_vtbl)
+
+  rinput_ptr: Ptr[Void]? = nil
+  iid_xri = wt.iid_ixml_reader_input
+  iid_seq = wt.iid_isequential_stream
+  if unk_vtbl.query_interface(input_unk, &iid_xri, &rinput_ptr) == abi.s_ok and rinput_ptr != nil
+    ri = bitcast[Ptr[XmlReaderInput]](rinput_ptr)
+    force_utf16 = (ri.code_page == 1200 or ri.encoding_hint == 1)
+    wt.copy_u16s(&self.base_uri[0], &ri.base_uri[0], 128)
+    if ri.stream != nil
+      inner = bitcast[Ptr[Void]](ri.stream)
+      inner_obj = bitcast[Ptr[ComObject]](inner)
+      if inner_obj.lp_vtbl != nil
+        inner_vtbl = bitcast[Ptr[IUnknownVtbl]](inner_obj.lp_vtbl)
+        _ = inner_vtbl.query_interface(inner, &iid_seq, &stream_ptr)
+      end
+    end
+    _ = xml_reader_input_release(bitcast[Ptr[Void]](rinput_ptr))
+  else
+    _ = unk_vtbl.query_interface(input_unk, &iid_seq, &stream_ptr)
+  end
+
+  if stream_ptr == nil
+    return abi.e_nointerface
+  end
+  stm = bitcast[Ptr[Void]](stream_ptr)
+  stm_obj = bitcast[Ptr[ComObject]](stm)
+  if stm_obj.lp_vtbl == nil
+    return abi.e_nointerface
+  end
+  stm_vtbl = bitcast[Ptr[ISequentialStreamVtbl]](stm_obj.lp_vtbl)
+
+  raw_bytes: StaticArray[U8, 8192] = StaticArray[U8, 8192].zero()
+  total: Usize = 0
+  while total < 8192
+    got: U32 = 0
+    hr = stm_vtbl.read(stm, &raw_bytes[total], (8192 - total).to_u32, &got)
+    total += got.to_usize
+    if got == 0 or hr != abi.s_ok
+      break
+    end
+  end
+  _ = stm_vtbl.release(stm)
+
+  slice_start: Usize = 0
+  if total >= 3 and raw_bytes[0] == 0xEF and raw_bytes[1] == 0xBB and raw_bytes[2] == 0xBF
+    slice_start = 3
+  elsif force_utf16 or (total >= 2 and raw_bytes[0] == 0xFF and raw_bytes[1] == 0xFE)
+    start: Usize = 0
+    if total >= 2 and raw_bytes[0] == 0xFF and raw_bytes[1] == 0xFE
+      start = 2
+    end
+    wtmp: StaticArray[U16, 4096] = StaticArray[U16, 4096].zero()
+    wn: Usize = 0
+    idx = start
+    while idx + 1 < total and wn < 4096
+      wtmp[wn] = raw_bytes[idx].to_u16 | (raw_bytes[idx + 1].to_u16 << 8)
+      wn += 1
+      idx += 2
+    end
+    self.src_len = wt.encode_utf16_to_utf8(&wtmp[0], wn, &self.src_buf[0], 8192)
+    return abi.s_ok
+  end
+
+  rem = total - slice_start
+  n = wt.min_usize(rem, 8192)
+  if n > 0
+    wt.memcpy_bytes(&self.src_buf[0], &raw_bytes[slice_start], n)
+  end
+  self.src_len = n
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_property(raw: Ptr[Void], prop: U32, p_val: Ptr[Isize]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if p_val == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Isize]](p_val)
+  if prop == wt.xml_reader_prop_conformance_level
+    out.* = self.conformance
+  elsif prop == wt.xml_reader_prop_dtd_processing
+    out.* = self.dtd_processing
+  elsif prop == wt.xml_reader_prop_read_state
+    out.* = self.state.to_isize
+  elsif prop == wt.xml_reader_prop_max_element_depth
+    out.* = self.max_depth
+  elsif prop == wt.xml_reader_prop_max_entity_expansion
+    out.* = self.max_entity
+  else
+    out.* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_set_property(raw: Ptr[Void], prop: U32, val: Isize) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if prop == wt.xml_reader_prop_conformance_level
+    self.conformance = val
+  elsif prop == wt.xml_reader_prop_dtd_processing
+    self.dtd_processing = val
+  elsif prop == wt.xml_reader_prop_max_element_depth
+    self.max_depth = val
+  elsif prop == wt.xml_reader_prop_max_entity_expansion
+    self.max_entity = val
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_read(raw: Ptr[Void], p_node_type: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.pending_depth_inc != 0
+    self.depth += 1
+    self.pending_depth_inc = 0
+  end
+  self.attr_count = 0
+  self.attr_index = -1
+  self.is_empty = 0
+  self.qname_len = 0
+  self.qname[0] = 0
+  self.local_offset = 0
+  self.prefix_len = 0
+  self.prefix_buf[0] = 0
+  self.val_len = 0
+  self.val_buf[0] = 0
+  self.val_read_pos = 0
+
+  if self.src_pos >= self.src_len
+    self.node_type = wt.xml_node_none
+    self.state = wt.xml_read_state_end_of_file
+    if p_node_type != nil
+      bitcast[Ptr[U32]](p_node_type).* = self.node_type
+    end
+    return abi.s_false
+  end
+
+  self.state = wt.xml_read_state_interactive
+  s = &self.src_buf[0]
+  slen = self.src_len
+  pos = self.src_pos
+
+  if s[pos] == 60 # '<'
+    if pos + 1 >= slen
+      self.state = wt.xml_read_state_error
+      return wt.wc_e_syntax
+    end
+    if wt.bytes_starts_with(&s[pos], slen - pos, "<!--")
+      end_abs = wt.index_of_bytes_from(s, slen, pos + 4, "-->")
+      if end_abs >= slen
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      self.node_type = wt.xml_node_comment
+      xml_reader_set_value_utf8(self, &s[pos + 4], end_abs - (pos + 4), false)
+      xml_reader_advance_pos(self, end_abs + 3)
+    elsif wt.bytes_starts_with(&s[pos], slen - pos, "<![CDATA[")
+      end_abs = wt.index_of_bytes_from(s, slen, pos + 9, "]]>")
+      if end_abs >= slen
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      self.node_type = wt.xml_node_cdata
+      xml_reader_set_value_utf8(self, &s[pos + 9], end_abs - (pos + 9), false)
+      xml_reader_advance_pos(self, end_abs + 3)
+    elsif wt.bytes_starts_with(&s[pos], slen - pos, "<!DOCTYPE")
+      end_abs = wt.index_of_byte_from(s, slen, pos + 9, 62) # '>'
+      if end_abs >= slen
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      self.node_type = wt.xml_node_document_type
+      ts: Usize = 0
+      te: Usize = 0
+      wt.trim_bounds(&s[pos + 9], end_abs - (pos + 9), &ts, &te)
+      inner = &s[pos + 9 + ts]
+      inner_len = te - ts
+      name_end: Usize = 0
+      while name_end < inner_len and !wt.is_xml_space(inner[name_end])
+        name_end += 1
+      end
+      xml_reader_set_qname(self, inner, name_end)
+      xml_reader_advance_pos(self, end_abs + 1)
+    elsif s[pos + 1] == 63 # '?'
+      end_abs = wt.index_of_bytes_from(s, slen, pos + 2, "?>")
+      if end_abs >= slen
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      inner = &s[pos + 2]
+      inner_len = end_abs - (pos + 2)
+      t_end: Usize = 0
+      while t_end < inner_len and !wt.is_xml_space(inner[t_end])
+        t_end += 1
+      end
+      rs: Usize = 0
+      re: Usize = 0
+      wt.trim_bounds(&inner[t_end], inner_len - t_end, &rs, &re)
+      rest = &inner[t_end + rs]
+      rest_len = re - rs
+      xml_reader_set_qname(self, inner, t_end)
+      if utf16.eql_ascii_ignore_case(inner, t_end, "xml".cstr, 3)
+        self.node_type = wt.xml_node_xml_declaration
+        xml_reader_parse_attrs(self, rest, rest_len)
+      else
+        self.node_type = wt.xml_node_processing_instruction
+        xml_reader_set_value_utf8(self, rest, rest_len, false)
+      end
+      xml_reader_advance_pos(self, end_abs + 2)
+    elsif s[pos + 1] == 47 # '/'
+      end_abs = wt.index_of_byte_from(s, slen, pos + 2, 62)
+      if end_abs >= slen
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      ts: Usize = 0
+      te: Usize = 0
+      wt.trim_bounds(&s[pos + 2], end_abs - (pos + 2), &ts, &te)
+      if self.depth > 0
+        self.depth -= 1
+      end
+      self.node_type = wt.xml_node_end_element
+      xml_reader_set_qname(self, &s[pos + 2 + ts], te - ts)
+      xml_reader_advance_pos(self, end_abs + 1)
+    else
+      i = pos + 1
+      in_quote: U8 = 0
+      while i < slen
+        c = s[i]
+        if in_quote != 0
+          if c == in_quote
+            in_quote = 0
+          end
+        elsif c == 34 or c == 39
+          in_quote = c
+        elsif c == 62
+          break
+        end
+        i += 1
+      end
+      if i >= slen
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      body = &s[pos + 1]
+      body_len = i - (pos + 1)
+      empty = false
+      if body_len > 0 and body[body_len - 1] == 47
+        empty = true
+        body_len -= 1
+      end
+      n_end: Usize = 0
+      while n_end < body_len and !wt.is_xml_space(body[n_end])
+        n_end += 1
+      end
+      if n_end == 0
+        self.state = wt.xml_read_state_error
+        return wt.wc_e_syntax
+      end
+      self.node_type = wt.xml_node_element
+      if empty
+        self.is_empty = 1
+      else
+        self.is_empty = 0
+      end
+      xml_reader_set_qname(self, body, n_end)
+      if n_end < body_len
+        xml_reader_parse_attrs(self, &body[n_end], body_len - n_end)
+      end
+      if !empty
+        self.pending_depth_inc = 1
+      end
+      xml_reader_advance_pos(self, i + 1)
+    end
+  else
+    next_lt = wt.index_of_byte_from(s, slen, pos, 60)
+    text_len = next_lt - pos
+    all_ws = true
+    k: Usize = 0
+    while k < text_len
+      if !wt.is_xml_space(s[pos + k])
+        all_ws = false
+        break
+      end
+      k += 1
+    end
+    if all_ws
+      self.node_type = wt.xml_node_whitespace
+    else
+      self.node_type = wt.xml_node_text
+    end
+    xml_reader_set_value_utf8(self, &s[pos], text_len, !all_ws)
+    xml_reader_advance_pos(self, next_lt)
+  end
+
+  if p_node_type != nil
+    bitcast[Ptr[U32]](p_node_type).* = self.node_type
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_node_type(raw: Ptr[Void], p_node_type: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if p_node_type == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[U32]](p_node_type)
+  if self.attr_index >= 0
+    out.* = wt.xml_node_attribute
+  else
+    out.* = self.node_type
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_move_to_first_attr(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_count == 0
+    return abi.s_false
+  end
+  self.attr_index = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_move_to_next_attr(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_index + 1 >= self.attr_count.to_i32
+    return abi.s_false
+  end
+  self.attr_index += 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_move_to_attr_by_name(raw: Ptr[Void], local_name: Ptr[U16]?, _ns_uri: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if local_name == nil
+    return abi.s_false
+  end
+  target = bitcast[Ptr[U16]](local_name)
+  target_len = utf16.len_w(local_name)
+  idx: U32 = 0
+  while idx < self.attr_count
+    a = &self.attrs[idx.to_usize]
+    lo = a.local_offset.to_usize
+    ql = a.qname_len.to_usize
+    if (wt.u16_eql(&a.qname[lo], ql - lo, target, target_len) or wt.u16_eql(&a.qname[0], ql, target, target_len))
+      self.attr_index = idx.to_i32
+      return abi.s_ok
+    end
+    idx += 1
+  end
+  abi.s_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_move_to_element(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_index < 0
+    return abi.s_false
+  end
+  self.attr_index = -1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_qname(raw: Ptr[Void], pp_str: Ptr[Ptr[U16]?]?, p_len: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_index >= 0
+    a = &self.attrs[self.attr_index.to_usize]
+    if pp_str != nil
+      bitcast[Ptr[Ptr[U16]?]](pp_str).* = &a.qname[0]
+    end
+    if p_len != nil
+      bitcast[Ptr[U32]](p_len).* = a.qname_len.to_u32
+    end
+    return abi.s_ok
+  end
+  if pp_str != nil
+    bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.qname[0]
+  end
+  if p_len != nil
+    bitcast[Ptr[U32]](p_len).* = self.qname_len
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_namespace_uri(raw: Ptr[Void], pp_str: Ptr[Ptr[U16]?]?, p_len: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if pp_str != nil
+    bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.empty_w[0]
+  end
+  if p_len != nil
+    bitcast[Ptr[U32]](p_len).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_local_name(raw: Ptr[Void], pp_str: Ptr[Ptr[U16]?]?, p_len: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_index >= 0
+    a = &self.attrs[self.attr_index.to_usize]
+    lo = a.local_offset.to_usize
+    if pp_str != nil
+      bitcast[Ptr[Ptr[U16]?]](pp_str).* = &a.qname[lo]
+    end
+    if p_len != nil
+      bitcast[Ptr[U32]](p_len).* = a.qname_len.to_u32 - a.local_offset.to_u32
+    end
+    return abi.s_ok
+  end
+  lo = self.local_offset.to_usize
+  if pp_str != nil
+    bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.qname[lo]
+  end
+  if p_len != nil
+    bitcast[Ptr[U32]](p_len).* = self.qname_len - self.local_offset
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_prefix(raw: Ptr[Void], pp_str: Ptr[Ptr[U16]?]?, p_len: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_index >= 0
+    a = &self.attrs[self.attr_index.to_usize]
+    plen = wt.min_usize(a.prefix_len.to_usize, 63)
+    wt.copy_u16s(&self.prefix_buf[0], &a.qname[0], plen)
+    self.prefix_buf[plen] = 0
+    if pp_str != nil
+      bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.prefix_buf[0]
+    end
+    if p_len != nil
+      bitcast[Ptr[U32]](p_len).* = plen.to_u32
+    end
+    return abi.s_ok
+  end
+  if pp_str != nil
+    bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.prefix_buf[0]
+  end
+  if p_len != nil
+    bitcast[Ptr[U32]](p_len).* = self.prefix_len
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_value(raw: Ptr[Void], pp_str: Ptr[Ptr[U16]?]?, p_len: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.attr_index >= 0
+    a = &self.attrs[self.attr_index.to_usize]
+    if pp_str != nil
+      bitcast[Ptr[Ptr[U16]?]](pp_str).* = &a.val[0]
+    end
+    if p_len != nil
+      bitcast[Ptr[U32]](p_len).* = a.val_len.to_u32
+    end
+    return abi.s_ok
+  end
+  if pp_str != nil
+    bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.val_buf[0]
+  end
+  if p_len != nil
+    bitcast[Ptr[U32]](p_len).* = self.val_len
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_read_value_chunk(raw: Ptr[Void], buf: Ptr[U16], chunk_size: U32, p_read: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  rem: U32 = 0
+  if self.val_read_pos < self.val_len
+    rem = self.val_len - self.val_read_pos
+  end
+  if rem == 0
+    if p_read != nil
+      bitcast[Ptr[U32]](p_read).* = 0
+    end
+    return abi.s_false
+  end
+  n = chunk_size
+  if rem < n
+    n = rem
+  end
+  wt.copy_u16s(buf, &self.val_buf[self.val_read_pos.to_usize], n.to_usize)
+  self.val_read_pos += n
+  if p_read != nil
+    bitcast[Ptr[U32]](p_read).* = n
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_base_uri(raw: Ptr[Void], pp_str: Ptr[Ptr[U16]?]?, p_len: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  n = utf16.len_w(&self.base_uri[0])
+  if pp_str != nil
+    bitcast[Ptr[Ptr[U16]?]](pp_str).* = &self.base_uri[0]
+  end
+  if p_len != nil
+    bitcast[Ptr[U32]](p_len).* = n.to_u32
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_is_default(_raw: Ptr[Void]) -> I32
+  abi.dll_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_is_empty_element(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.is_empty != 0
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_line_number(raw: Ptr[Void], p_line: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if p_line == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](p_line).* = self.line_num
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_line_pos(raw: Ptr[Void], p_pos: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if p_pos == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](p_pos).* = self.line_pos
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_attr_count(raw: Ptr[Void], p_count: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if p_count == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](p_count).* = self.attr_count
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_get_depth(raw: Ptr[Void], p_depth: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if p_depth == nil
+    return abi.e_invalidarg
+  end
+  extra: U32 = 0
+  if self.attr_index >= 0
+    extra = 1
+  end
+  bitcast[Ptr[U32]](p_depth).* = self.depth + extra
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_reader_is_eof(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlReader]](raw)
+  if self.state == wt.xml_read_state_end_of_file
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+g_xml_reader_vtbl: IXmlReaderVtbl = IXmlReaderVtbl.new(
+  &xml_reader_qi,
+  &xml_reader_add_ref,
+  &xml_reader_release,
+  &xml_reader_set_input,
+  &xml_reader_get_property,
+  &xml_reader_set_property,
+  &xml_reader_read,
+  &xml_reader_get_node_type,
+  &xml_reader_move_to_first_attr,
+  &xml_reader_move_to_next_attr,
+  &xml_reader_move_to_attr_by_name,
+  &xml_reader_move_to_element,
+  &xml_reader_get_qname,
+  &xml_reader_get_namespace_uri,
+  &xml_reader_get_local_name,
+  &xml_reader_get_prefix,
+  &xml_reader_get_value,
+  &xml_reader_read_value_chunk,
+  &xml_reader_get_base_uri,
+  &xml_reader_is_default,
+  &xml_reader_is_empty_element,
+  &xml_reader_get_line_number,
+  &xml_reader_get_line_pos,
+  &xml_reader_get_attr_count,
+  &xml_reader_get_depth,
+  &xml_reader_is_eof
+)
+
+@[nogc]
+def create_xml_reader(riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ixr = wt.iid_ixml_reader
+  if !abi.guid_eql(id, &iu) and !abi.guid_eql(id, &ixr)
+    return abi.e_nointerface
+  end
+  abi.spin_lock(&g_xml_reader_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_xml_reader_pool[i]
+    if slot.in_use == 0
+      slot.* = XmlReader.zero()
+      slot.lp_vtbl = &g_xml_reader_vtbl
+      slot.ref_count = 1
+      slot.in_use = 1
+      slot.line_num = 1
+      slot.line_pos = 1
+      slot.conformance = 2
+      slot.max_depth = 256
+      slot.max_entity = 100000
+      slot.attr_index = -1
+      out.* = bitcast[Ptr[Void]?](slot)
+      abi.spin_unlock(&g_xml_reader_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_xml_reader_lock)
+  abi.e_outofmemory
+end
+
+# ============================================================================
+# 4. XML Serializer / IXmlWriter
+# ============================================================================
+
+@[repr(C)]
+struct WriterTagName
+  len: U16
+  buf: StaticArray[U8, 64]
+end
+
+@[repr(C)]
+struct XmlWriter
+  lp_vtbl: Ptr[IXmlWriterVtbl]?
+  ref_count: U32
+  in_use: U32
+  out_stream: Ptr[Void]?
+  code_page: U32
+  indent: Isize
+  bom: Isize
+  omit_decl: Isize
+  conformance: Isize
+  tag_open: U32
+  wrote_bom: U32
+  stack_depth: U32
+  stack: StaticArray[WriterTagName, 16]
+  buf_len: Usize
+  buf: StaticArray[U8, 8192]
+end
+
+g_xml_writer_lock: U32 = 0
+g_xml_writer_pool: StaticArray[XmlWriter, 8] = StaticArray[XmlWriter, 8].zero()
+
+@[nogc]
+def xml_writer_append_bytes(self: Ptr[XmlWriter], data: Ptr[U8], data_len: Usize) -> I32
+  if self.buf_len + data_len > 8192
+    return abi.e_outofmemory
+  end
+  wt.memcpy_bytes(&self.buf[self.buf_len], data, data_len)
+  self.buf_len += data_len
+  abi.s_ok
+end
+
+@[nogc]
+def xml_writer_append_str(self: Ptr[XmlWriter], s: String) -> I32
+  xml_writer_append_bytes(self, s.cstr, s.len)
+end
+
+@[nogc]
+def xml_writer_append_escaped(self: Ptr[XmlWriter], text: Ptr[U8], text_len: Usize, in_attr: Bool) -> I32
+  i: Usize = 0
+  while i < text_len
+    c = text[i]
+    hr = abi.s_ok
+    if c == 38
+      hr = xml_writer_append_str(self, "&amp;")
+    elsif c == 60
+      hr = xml_writer_append_str(self, "&lt;")
+    elsif c == 62
+      hr = xml_writer_append_str(self, "&gt;")
+    elsif c == 34 and in_attr
+      hr = xml_writer_append_str(self, "&quot;")
+    else
+      hr = xml_writer_append_bytes(self, &text[i], 1)
+    end
+    if hr != abi.s_ok
+      return hr
+    end
+    i += 1
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def xml_writer_close_start_tag_if_open(self: Ptr[XmlWriter]) -> I32
+  if self.tag_open != 0
+    self.tag_open = 0
+    return xml_writer_append_str(self, ">")
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def xml_writer_write_indent(self: Ptr[XmlWriter]) -> I32
+  if self.indent == 0
+    return abi.s_ok
+  end
+  if self.buf_len > 0
+    hr = xml_writer_append_str(self, "\r\n")
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  d: U32 = 0
+  while d < self.stack_depth
+    hr = xml_writer_append_str(self, "  ")
+    if hr != abi.s_ok
+      return hr
+    end
+    d += 1
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ixw = wt.iid_ixml_writer
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ixw)
+    _ = xml_writer_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_flush(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.out_stream == nil or self.buf_len == 0
+    return abi.s_ok
+  end
+  stm = bitcast[Ptr[Void]](self.out_stream)
+  stm_obj = bitcast[Ptr[ComObject]](stm)
+  if stm_obj.lp_vtbl == nil
+    return abi.s_ok
+  end
+  stm_vtbl = bitcast[Ptr[ISequentialStreamVtbl]](stm_obj.lp_vtbl)
+
+  written: U32 = 0
+  if self.code_page == 1200
+    if self.bom != 0 and self.wrote_bom == 0
+      bom_bytes: StaticArray[U8, 2] = [0xFF, 0xFE]
+      _ = stm_vtbl.write(stm, &bom_bytes[0], 2, &written)
+      self.wrote_bom = 1
+    end
+    wtmp: StaticArray[U16, 4096] = StaticArray[U16, 4096].zero()
+    wn = wt.encode_utf8_to_utf16(&self.buf[0], self.buf_len, &wtmp[0], 4096)
+    bytes_ptr = bitcast[Ptr[U8]](&wtmp[0])
+    hr = stm_vtbl.write(stm, bytes_ptr, (wn * 2).to_u32, &written)
+    self.buf_len = 0
+    return hr
+  else
+    if self.bom != 0 and self.wrote_bom == 0
+      bom_bytes: StaticArray[U8, 3] = [0xEF, 0xBB, 0xBF]
+      _ = stm_vtbl.write(stm, &bom_bytes[0], 3, &written)
+      self.wrote_bom = 1
+    end
+    hr = stm_vtbl.write(stm, &self.buf[0], self.buf_len.to_u32, &written)
+    self.buf_len = 0
+    return hr
+  end
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  _ = xml_writer_flush(raw)
+  if self.out_stream != nil
+    s = bitcast[Ptr[Void]](self.out_stream)
+    obj = bitcast[Ptr[ComObject]](s)
+    if obj.lp_vtbl != nil
+      vtbl = bitcast[Ptr[IUnknownVtbl]](obj.lp_vtbl)
+      _ = vtbl.release(s)
+    end
+  end
+  self.out_stream = nil
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_set_output(raw: Ptr[Void], p_output: Ptr[Void]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.out_stream != nil
+    old = bitcast[Ptr[Void]](self.out_stream)
+    old_obj = bitcast[Ptr[ComObject]](old)
+    if old_obj.lp_vtbl != nil
+      old_vtbl = bitcast[Ptr[IUnknownVtbl]](old_obj.lp_vtbl)
+      _ = old_vtbl.release(old)
+    end
+    self.out_stream = nil
+  end
+  self.buf_len = 0
+  self.stack_depth = 0
+  self.tag_open = 0
+  self.wrote_bom = 0
+  self.code_page = 65001
+
+  if p_output == nil
+    return abi.s_ok
+  end
+  out_unk = bitcast[Ptr[Void]](p_output)
+  unk_obj = bitcast[Ptr[ComObject]](out_unk)
+  if unk_obj.lp_vtbl == nil
+    return abi.e_nointerface
+  end
+  unk_vtbl = bitcast[Ptr[IUnknownVtbl]](unk_obj.lp_vtbl)
+
+  wout_ptr: Ptr[Void]? = nil
+  iid_xwo = wt.iid_ixml_writer_output
+  iid_seq = wt.iid_isequential_stream
+  if unk_vtbl.query_interface(out_unk, &iid_xwo, &wout_ptr) == abi.s_ok and wout_ptr != nil
+    wo = bitcast[Ptr[XmlWriterOutput]](wout_ptr)
+    self.code_page = wo.code_page
+    if wo.stream != nil
+      inner = bitcast[Ptr[Void]](wo.stream)
+      inner_obj = bitcast[Ptr[ComObject]](inner)
+      if inner_obj.lp_vtbl != nil
+        inner_vtbl = bitcast[Ptr[IUnknownVtbl]](inner_obj.lp_vtbl)
+        _ = inner_vtbl.query_interface(inner, &iid_seq, &self.out_stream)
+      end
+    end
+    _ = xml_writer_output_release(bitcast[Ptr[Void]](wout_ptr))
+  else
+    _ = unk_vtbl.query_interface(out_unk, &iid_seq, &self.out_stream)
+  end
+  if self.out_stream != nil
+    return abi.s_ok
+  end
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_get_property(raw: Ptr[Void], prop: U32, p_val: Ptr[Isize]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if p_val == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Isize]](p_val)
+  if prop == wt.xml_writer_prop_indent
+    out.* = self.indent
+  elsif prop == wt.xml_writer_prop_byte_order_mark
+    out.* = self.bom
+  elsif prop == wt.xml_writer_prop_omit_xml_decl
+    out.* = self.omit_decl
+  elsif prop == wt.xml_writer_prop_conformance_level
+    out.* = self.conformance
+  else
+    out.* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_set_property(raw: Ptr[Void], prop: U32, val: Isize) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if prop == wt.xml_writer_prop_indent
+    self.indent = val
+  elsif prop == wt.xml_writer_prop_byte_order_mark
+    self.bom = val
+  elsif prop == wt.xml_writer_prop_omit_xml_decl
+    self.omit_decl = val
+  elsif prop == wt.xml_writer_prop_conformance_level
+    self.conformance = val
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_start_document(raw: Ptr[Void], standalone: U32) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.omit_decl != 0
+    return abi.s_ok
+  end
+  hr = xml_writer_append_str(self, "<?xml version=\"1.0\" encoding=\"")
+  if hr != abi.s_ok
+    return hr
+  end
+  if self.code_page == 1200
+    hr = xml_writer_append_str(self, "UTF-16")
+  else
+    hr = xml_writer_append_str(self, "UTF-8")
+  end
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "\"")
+  if hr != abi.s_ok
+    return hr
+  end
+  if standalone == wt.xml_standalone_yes
+    hr = xml_writer_append_str(self, " standalone=\"yes\"")
+    if hr != abi.s_ok
+      return hr
+    end
+  elsif standalone == wt.xml_standalone_no
+    hr = xml_writer_append_str(self, " standalone=\"no\"")
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, "?>")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_start_element(raw: Ptr[Void], prefix: Ptr[U16]?, local_name: Ptr[U16]?, ns_uri: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  lname_len = utf16.len_w(local_name)
+  if lname_len == 0 or local_name == nil
+    return abi.e_invalidarg
+  end
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_write_indent(self)
+  if hr != abi.s_ok
+    return hr
+  end
+
+  qbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  qlen: Usize = 0
+  plen_w = utf16.len_w(prefix)
+  if plen_w > 0 and prefix != nil
+    qlen += wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](prefix), plen_w, &qbuf[qlen], 128 - qlen)
+    if qlen < 128
+      qbuf[qlen] = 58
+      qlen += 1
+    end
+  end
+  qlen += wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](local_name), lname_len, &qbuf[qlen], 128 - qlen)
+
+  hr = xml_writer_append_str(self, "<")
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_bytes(self, &qbuf[0], qlen)
+  if hr != abi.s_ok
+    return hr
+  end
+
+  ns_len = utf16.len_w(ns_uri)
+  if ns_len > 0 and ns_uri != nil
+    ns_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+    nsn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](ns_uri), ns_len, &ns_buf[0], 256)
+    if plen_w > 0 and prefix != nil
+      pbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+      pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](prefix), plen_w, &pbuf[0], 64)
+      _ = xml_writer_append_str(self, " xmlns:")
+      _ = xml_writer_append_bytes(self, &pbuf[0], pn)
+      _ = xml_writer_append_str(self, "=\"")
+    else
+      _ = xml_writer_append_str(self, " xmlns=\"")
+    end
+    _ = xml_writer_append_escaped(self, &ns_buf[0], nsn, true)
+    _ = xml_writer_append_str(self, "\"")
+  end
+
+  if self.stack_depth < 16
+    entry = &self.stack[self.stack_depth.to_usize]
+    cn = wt.min_usize(qlen, 64)
+    wt.memcpy_bytes(&entry.buf[0], &qbuf[0], cn)
+    entry.len = cn.to_u16
+    self.stack_depth += 1
+  end
+  self.tag_open = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_attribute_string(raw: Ptr[Void], prefix: Ptr[U16]?, local_name: Ptr[U16]?, _ns_uri: Ptr[U16]?, value: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.tag_open == 0
+    return abi.e_unexpected
+  end
+  lname_len = utf16.len_w(local_name)
+  if lname_len == 0 or local_name == nil
+    return abi.e_invalidarg
+  end
+  hr = xml_writer_append_str(self, " ")
+  if hr != abi.s_ok
+    return hr
+  end
+  plen_w = utf16.len_w(prefix)
+  if plen_w > 0 and prefix != nil
+    pbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+    pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](prefix), plen_w, &pbuf[0], 64)
+    hr = xml_writer_append_bytes(self, &pbuf[0], pn)
+    if hr != abi.s_ok
+      return hr
+    end
+    hr = xml_writer_append_str(self, ":")
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  nbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  nn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](local_name), lname_len, &nbuf[0], 128)
+  hr = xml_writer_append_bytes(self, &nbuf[0], nn)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "=\"")
+  if hr != abi.s_ok
+    return hr
+  end
+  if value != nil
+    vbuf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+    vn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](value), utf16.len_w(value), &vbuf[0], 512)
+    hr = xml_writer_append_escaped(self, &vbuf[0], vn, true)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, "\"")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_string(raw: Ptr[Void], text: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  if text == nil
+    return abi.s_ok
+  end
+  tbuf: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  tn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](text), utf16.len_w(text), &tbuf[0], 1024)
+  xml_writer_append_escaped(self, &tbuf[0], tn, false)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_chars(raw: Ptr[Void], chars: Ptr[U16]?, count: U32) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  if chars == nil
+    return abi.s_ok
+  end
+  tbuf: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  tn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](chars), count.to_usize, &tbuf[0], 1024)
+  xml_writer_append_escaped(self, &tbuf[0], tn, false)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_end_element(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.stack_depth == 0
+    return abi.e_unexpected
+  end
+  self.stack_depth -= 1
+  if self.tag_open != 0
+    self.tag_open = 0
+    return xml_writer_append_str(self, " />")
+  end
+  entry = &self.stack[self.stack_depth.to_usize]
+  hr = xml_writer_append_str(self, "</")
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_bytes(self, &entry.buf[0], entry.len.to_usize)
+  if hr != abi.s_ok
+    return hr
+  end
+  xml_writer_append_str(self, ">")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_element_string(raw: Ptr[Void], prefix: Ptr[U16]?, local_name: Ptr[U16]?, ns_uri: Ptr[U16]?, value: Ptr[U16]?) -> I32
+  hr = xml_writer_write_start_element(raw, prefix, local_name, ns_uri)
+  if hr != abi.s_ok
+    return hr
+  end
+  if value != nil and utf16.len_w(value) > 0
+    hr = xml_writer_write_string(raw, value)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_write_end_element(raw)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_full_end_element(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if self.stack_depth == 0
+    return abi.e_unexpected
+  end
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  xml_writer_write_end_element(raw)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_end_document(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  while self.stack_depth > 0
+    hr = xml_writer_write_end_element(raw)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_comment(raw: Ptr[Void], comment: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "<!--")
+  if hr != abi.s_ok
+    return hr
+  end
+  if comment != nil
+    cbuf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+    cn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](comment), utf16.len_w(comment), &cbuf[0], 512)
+    hr = xml_writer_append_bytes(self, &cbuf[0], cn)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, "-->")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_cdata(raw: Ptr[Void], cdata: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "<![CDATA[")
+  if hr != abi.s_ok
+    return hr
+  end
+  if cdata != nil
+    cbuf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+    cn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](cdata), utf16.len_w(cdata), &cbuf[0], 512)
+    hr = xml_writer_append_bytes(self, &cbuf[0], cn)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, "]]>")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_pi(raw: Ptr[Void], name: Ptr[U16]?, text: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "<?")
+  if hr != abi.s_ok
+    return hr
+  end
+  if name != nil
+    nbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+    nn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](name), utf16.len_w(name), &nbuf[0], 128)
+    hr = xml_writer_append_bytes(self, &nbuf[0], nn)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  tlen = utf16.len_w(text)
+  if tlen > 0 and text != nil
+    hr = xml_writer_append_str(self, " ")
+    if hr != abi.s_ok
+      return hr
+    end
+    tbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+    tn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](text), tlen, &tbuf[0], 256)
+    hr = xml_writer_append_bytes(self, &tbuf[0], tn)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, "?>")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_doc_type(raw: Ptr[Void], name: Ptr[U16]?, _pubid: Ptr[U16]?, _sysid: Ptr[U16]?, _subset: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "<!DOCTYPE ")
+  if hr != abi.s_ok
+    return hr
+  end
+  if name != nil
+    nbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+    nn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](name), utf16.len_w(name), &nbuf[0], 128)
+    hr = xml_writer_append_bytes(self, &nbuf[0], nn)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, ">")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_raw(raw: Ptr[Void], data: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if data == nil
+    return abi.s_ok
+  end
+  tbuf: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  tn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](data), utf16.len_w(data), &tbuf[0], 1024)
+  xml_writer_append_bytes(self, &tbuf[0], tn)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_raw_chars(raw: Ptr[Void], chars: Ptr[U16]?, count: U32) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  if chars == nil
+    return abi.s_ok
+  end
+  tbuf: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  tn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](chars), count.to_usize, &tbuf[0], 1024)
+  xml_writer_append_bytes(self, &tbuf[0], tn)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_whitespace(raw: Ptr[Void], ws: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  if ws == nil
+    return abi.s_ok
+  end
+  wbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  wn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](ws), utf16.len_w(ws), &wbuf[0], 256)
+  xml_writer_append_bytes(self, &wbuf[0], wn)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_entity_ref(raw: Ptr[Void], name: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  hr = xml_writer_append_str(self, "&")
+  if hr != abi.s_ok
+    return hr
+  end
+  if name != nil
+    nbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+    nn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](name), utf16.len_w(name), &nbuf[0], 64)
+    hr = xml_writer_append_bytes(self, &nbuf[0], nn)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  xml_writer_append_str(self, ";")
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_char_entity(raw: Ptr[Void], ch: U16) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  buf: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  buf[0] = 38 # '&'
+  buf[1] = 35 # '#'
+  buf[2] = 120 # 'x'
+  n = wt.format_u32_hex_upper(ch.to_u32, &buf[3], 12)
+  buf[3 + n] = 59 # ';'
+  xml_writer_append_bytes(self, &buf[0], 4 + n)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_surrogate(raw: Ptr[Void], low: U16, high: U16) -> I32
+  self = bitcast[Ptr[XmlWriter]](raw)
+  hr = xml_writer_close_start_tag_if_open(self)
+  if hr != abi.s_ok
+    return hr
+  end
+  cp = 0x10000.to_u32 + (((high.to_u32 & 0x3FF) << 10) | (low.to_u32 & 0x3FF))
+  buf: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  buf[0] = 38
+  buf[1] = 35
+  buf[2] = 120
+  n = wt.format_u32_hex_upper(cp, &buf[3], 12)
+  buf[3 + n] = 59
+  xml_writer_append_bytes(self, &buf[0], 4 + n)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_name(raw: Ptr[Void], name: Ptr[U16]?) -> I32
+  xml_writer_write_string(raw, name)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_qualified_name(raw: Ptr[Void], local_name: Ptr[U16]?, _ns_uri: Ptr[U16]?) -> I32
+  xml_writer_write_string(raw, local_name)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_attributes(_raw: Ptr[Void], _rdr: Ptr[Void]?, _defaults: I32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_writer_write_node(_raw: Ptr[Void], _rdr: Ptr[Void]?, _defaults: I32) -> I32
+  abi.s_ok
+end
+
+g_xml_writer_vtbl: IXmlWriterVtbl = IXmlWriterVtbl.new(
+  &xml_writer_qi,
+  &xml_writer_add_ref,
+  &xml_writer_release,
+  &xml_writer_set_output,
+  &xml_writer_get_property,
+  &xml_writer_set_property,
+  &xml_writer_write_attributes,
+  &xml_writer_write_attribute_string,
+  &xml_writer_write_cdata,
+  &xml_writer_write_char_entity,
+  &xml_writer_write_chars,
+  &xml_writer_write_comment,
+  &xml_writer_write_doc_type,
+  &xml_writer_write_element_string,
+  &xml_writer_write_end_document,
+  &xml_writer_write_end_element,
+  &xml_writer_write_entity_ref,
+  &xml_writer_write_full_end_element,
+  &xml_writer_write_name,
+  &xml_writer_write_name,
+  &xml_writer_write_node,
+  &xml_writer_write_node,
+  &xml_writer_write_pi,
+  &xml_writer_write_qualified_name,
+  &xml_writer_write_raw,
+  &xml_writer_write_raw_chars,
+  &xml_writer_write_start_document,
+  &xml_writer_write_start_element,
+  &xml_writer_write_string,
+  &xml_writer_write_surrogate,
+  &xml_writer_write_whitespace,
+  &xml_writer_flush
+)
+
+@[nogc]
+def create_xml_writer(riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if riid == nil
+    return abi.e_invalidarg
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ixw = wt.iid_ixml_writer
+  if !abi.guid_eql(id, &iu) and !abi.guid_eql(id, &ixw)
+    return abi.e_nointerface
+  end
+  abi.spin_lock(&g_xml_writer_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_xml_writer_pool[i]
+    if slot.in_use == 0
+      slot.* = XmlWriter.zero()
+      slot.lp_vtbl = &g_xml_writer_vtbl
+      slot.ref_count = 1
+      slot.in_use = 1
+      slot.code_page = 65001
+      slot.conformance = 2
+      out.* = bitcast[Ptr[Void]?](slot)
+      abi.spin_unlock(&g_xml_writer_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_xml_writer_lock)
+  abi.e_outofmemory
+end

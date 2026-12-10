@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka PE-to-Unix host module ABI bridge (`unix_bridge.hln`).
+# Loads companion host `.so` modules from VODKADLLPATH and invokes C-ABI dispatch tables
+# safely from Win64 guest modules.
+
+import "ntdll/nt_util" as u
+
+const status_success: U32 = 0x00000000
+const status_not_implemented: U32 = 0xC0000002
+const status_invalid_handle: U32 = 0xC0000008
+const status_invalid_parameter: U32 = 0xC000000D
+const status_no_memory: U32 = 0xC0000017
+const status_dll_not_found: U32 = 0xC0000135
+const status_entrypoint_not_found: U32 = 0xC0000139
+
+const rtld_now: I32 = 2
+const rtld_local: I32 = 0
+const f_ok: I32 = 0
+const max_modules: Usize = 64
+
+struct LoadResult
+  status: U32
+  handle: U64
+end
+
+struct UnixBridgeSlot
+  active: Bool
+  dl_handle: Ptr[Void]?
+  funcs: Ptr[Void]?
+  wow64_funcs: Ptr[Void]?
+  func_count: Usize
+  wow64_func_count: Usize
+  name_len: Usize
+  name_buf: StaticArray[U8, 128]
+end
+
+struct UnixBridgeRegistry
+  lock_state: U32
+  slots: StaticArray[UnixBridgeSlot, 64]
+
+  @[nogc]
+  mut def register_table(module_name: u.ByteSpan, funcs: Ptr[Void], func_count: Usize, wow64_funcs: Ptr[Void]?, wow64_count: Usize) -> U64?
+    if func_count == 0
+      return nil
+    end
+    u.spin_lock(&@lock_state)
+    i: Usize = 0
+    while i < max_modules
+      if !@slots[i].active
+        @slots[i] = UnixBridgeSlot {
+          active: true,
+          dl_handle: nil,
+          funcs: bitcast[Ptr[Void]?](funcs),
+          wow64_funcs: wow64_funcs,
+          func_count: func_count,
+          wow64_func_count: wow64_count
+        }
+        n = u.min_usize(module_name.len, 128)
+        if n > 0 and module_name.ptr != nil
+          u.copy_bytes(&@slots[i].name_buf[0], bitcast[Ptr[U8]](module_name.ptr), n)
+        end
+        @slots[i].name_len = n
+        u.spin_unlock(&@lock_state)
+        return (i + 1).to_u64
+      end
+      i += 1
+    end
+    u.spin_unlock(&@lock_state)
+    nil
+  end
+
+  @[nogc]
+  mut def load_from_path(so_path: Ptr[U8], module_name: u.ByteSpan) -> LoadResult
+    dl = u.dlopen(bitcast[Ptr[U8]?](so_path), rtld_now | rtld_local)
+    if dl == nil
+      return LoadResult { status: status_dll_not_found, handle: 0 }
+    end
+    mut_funcs = u.dlsym(dl, "vodka_unix_call_funcs".cstr)
+    if mut_funcs == nil
+      mut_funcs = u.dlsym(dl, "__wine_unix_call_funcs".cstr)
+    end
+    if mut_funcs == nil
+      _ = u.dlclose(bitcast[Ptr[Void]](dl))
+      return LoadResult { status: status_entrypoint_not_found, handle: 0 }
+    end
+    mut_wow = u.dlsym(dl, "vodka_unix_call_wow64_funcs".cstr)
+    if mut_wow == nil
+      mut_wow = u.dlsym(dl, "__wine_unix_call_wow64_funcs".cstr)
+    end
+
+    u.spin_lock(&@lock_state)
+    i: Usize = 0
+    while i < max_modules
+      if !@slots[i].active
+        @slots[i] = UnixBridgeSlot {
+          active: true,
+          dl_handle: dl,
+          funcs: mut_funcs,
+          wow64_funcs: mut_wow
+        }
+        n = u.min_usize(module_name.len, 128)
+        if n > 0 and module_name.ptr != nil
+          u.copy_bytes(&@slots[i].name_buf[0], bitcast[Ptr[U8]](module_name.ptr), n)
+        end
+        @slots[i].name_len = n
+        u.spin_unlock(&@lock_state)
+        return LoadResult { status: status_success, handle: (i + 1).to_u64 }
+      end
+      i += 1
+    end
+    u.spin_unlock(&@lock_state)
+    _ = u.dlclose(bitcast[Ptr[Void]](dl))
+    LoadResult { status: status_no_memory, handle: 0 }
+  end
+
+  @[nogc]
+  mut def dispatch(handle: U64, code: U32, args: Ptr[Void]?, is_wow64: Bool) -> U32
+    if handle == 0 or handle > max_modules.to_u64
+      return status_invalid_handle
+    end
+    idx = (handle - 1).to_usize
+    u.spin_lock(&@lock_state)
+    slot = @slots[idx]
+    u.spin_unlock(&@lock_state)
+    if !slot.active
+      return status_invalid_handle
+    end
+
+    mut_table = slot.funcs
+    mut_count = slot.func_count
+    if is_wow64 and slot.wow64_funcs != nil
+      mut_table = slot.wow64_funcs
+      mut_count = slot.wow64_func_count
+    end
+    if mut_table == nil
+      return status_not_implemented
+    end
+    if mut_count > 0 and code.to_usize >= mut_count
+      return status_invalid_parameter
+    end
+    fn_arr = bitcast[Ptr[Ptr[Void]]](mut_table)
+    func_ptr = fn_arr[code.to_usize]
+    f = bitcast[@[nogc] Fn(Ptr[Void]?) -> U32](func_ptr)
+    f(args)
+  end
+
+  @[nogc]
+  mut def unload(handle: U64) -> U32
+    if handle == 0 or handle > max_modules.to_u64
+      return status_invalid_handle
+    end
+    idx = (handle - 1).to_usize
+    u.spin_lock(&@lock_state)
+    if !@slots[idx].active
+      u.spin_unlock(&@lock_state)
+      return status_invalid_handle
+    end
+    dl = @slots[idx].dl_handle
+    @slots[idx] = UnixBridgeSlot {}
+    u.spin_unlock(&@lock_state)
+    if dl != nil
+      _ = u.dlclose(bitcast[Ptr[Void]](dl))
+    end
+    status_success
+  end
+end
+
+g_registry: UnixBridgeRegistry = UnixBridgeRegistry {}
+
+@[nogc]
+def global_registry() -> Ptr[UnixBridgeRegistry]
+  &g_registry
+end
+
+@[nogc]
+def strip_known_suffix(name: u.ByteSpan) -> u.ByteSpan
+  if name.ptr == nil or name.len == 0
+    return name
+  end
+  p = bitcast[Ptr[U8]](name.ptr)
+  if name.len > 7 and u.eql_icase(bitcast[Ptr[U8]?](u.ptr_add_u8(p, name.len - 7)), 7, bitcast[Ptr[U8]?](".dll.so".cstr), 7)
+    return u.ByteSpan { ptr: name.ptr, len: name.len - 7 }
+  end
+  if name.len > 4 and u.eql_icase(bitcast[Ptr[U8]?](u.ptr_add_u8(p, name.len - 4)), 4, bitcast[Ptr[U8]?](".dll".cstr), 4)
+    return u.ByteSpan { ptr: name.ptr, len: name.len - 4 }
+  end
+  if name.len > 3 and u.eql_icase(bitcast[Ptr[U8]?](u.ptr_add_u8(p, name.len - 3)), 3, bitcast[Ptr[U8]?](".so".cstr), 3)
+    return u.ByteSpan { ptr: name.ptr, len: name.len - 3 }
+  end
+  name
+end
+
+@[nogc]
+def unix_arch_subdir() -> String
+  if Target.arch == "x86"
+    return "i386-unix"
+  end
+  if Target.arch == "aarch64"
+    return "aarch64-unix"
+  end
+  "x86_64-unix"
+end
+
+@[nogc]
+def try_companion_cand(
+  dir_p: Ptr[U8],
+  dir_len: Usize,
+  sub: String,
+  stem_p: Ptr[U8],
+  stem_len: Usize,
+  ext: String,
+  out_len: Ptr[Usize]?
+) -> Ptr[U8]?
+  need = dir_len + 1 + sub.len + 1 + stem_len + ext.len + 1
+  raw = u.malloc(need)
+  if raw == nil
+    return nil
+  end
+  buf = bitcast[Ptr[U8]](raw)
+  pos: Usize = 0
+  u.copy_bytes(u.ptr_add_u8(buf, pos), dir_p, dir_len)
+  pos += dir_len
+  buf[pos] = 47
+  pos += 1
+  if sub.len > 0
+    u.copy_bytes(u.ptr_add_u8(buf, pos), bitcast[Ptr[U8]](sub.cstr), sub.len)
+    pos += sub.len
+    buf[pos] = 47
+    pos += 1
+  end
+  u.copy_bytes(u.ptr_add_u8(buf, pos), stem_p, stem_len)
+  pos += stem_len
+  u.copy_bytes(u.ptr_add_u8(buf, pos), bitcast[Ptr[U8]](ext.cstr), ext.len)
+  pos += ext.len
+  buf[pos] = 0
+  if u.access(buf, f_ok) == 0
+    if out_len != nil
+      out_len.* = pos
+    end
+    return bitcast[Ptr[U8]?](buf)
+  end
+  u.free(raw)
+  nil
+end
+
+@[nogc]
+def locate_unix_companion_in_search_path(search_path: u.ByteSpan, module_name: u.ByteSpan, out_len: Ptr[Usize]?) -> Ptr[U8]?
+  if search_path.ptr == nil or search_path.len == 0 or module_name.ptr == nil or module_name.len == 0
+    return nil
+  end
+  mut_base = module_name
+  sep = u.last_path_sep(module_name.ptr, module_name.len)
+  if sep != nil
+    if sep + 1 <= module_name.len
+      mut_base = u.ByteSpan {
+        ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](module_name.ptr), sep + 1)),
+        len: module_name.len - (sep + 1)
+      }
+    end
+  end
+  stem = strip_known_suffix(mut_base)
+  if stem.len == 0 or stem.ptr == nil
+    return nil
+  end
+  stem_ptr = bitcast[Ptr[U8]](stem.ptr)
+  lower_buf = StaticArray[U8, 128].zero()
+  lower_len = u.min_usize(stem.len, 128)
+  i: Usize = 0
+  while i < lower_len
+    lower_buf[i] = u.ascii_lower(stem_ptr[i])
+    i += 1
+  end
+  same_lower = u.eql_bytes(stem.ptr, stem.len, bitcast[Ptr[U8]?](&lower_buf[0]), lower_len)
+  arch_sub = unix_arch_subdir()
+
+  sp_ptr = bitcast[Ptr[U8]](search_path.ptr)
+  pos: Usize = 0
+  while pos < search_path.len
+    while pos < search_path.len and sp_ptr[pos] == 58 # ':'
+      pos += 1
+    end
+    if pos >= search_path.len
+      break
+    end
+    dstart = pos
+    while pos < search_path.len and sp_ptr[pos] != 58
+      pos += 1
+    end
+    dlen = pos - dstart
+    dp = u.ptr_add_u8(sp_ptr, dstart)
+
+    sub_idx: Usize = 0
+    while sub_idx < 2
+      sub: String = arch_sub
+      if sub_idx == 1
+        sub = ""
+      end
+      st_idx: Usize = 0
+      while st_idx < 2
+        if st_idx == 1 and same_lower
+          st_idx += 1
+          next
+        end
+        cur_p = stem_ptr
+        cur_len = stem.len
+        if st_idx == 1
+          cur_p = &lower_buf[0]
+          cur_len = lower_len
+        end
+        c0 = try_companion_cand(dp, dlen, sub, cur_p, cur_len, ".so", out_len)
+        if c0 != nil
+          return c0
+        end
+        c1 = try_companion_cand(dp, dlen, sub, cur_p, cur_len, ".dll.so", out_len)
+        if c1 != nil
+          return c1
+        end
+        st_idx += 1
+      end
+      sub_idx += 1
+    end
+  end
+  nil
+end
+
+@[nogc]
+def load_companion_by_name(module_name: u.ByteSpan) -> LoadResult
+  dp_c = u.getenv("VODKADLLPATH")
+  if dp_c == nil
+    return LoadResult { status: status_dll_not_found, handle: 0 }
+  end
+  found = locate_unix_companion_in_search_path(u.span_cstr(dp_c), module_name, nil)
+  if found == nil
+    return LoadResult { status: status_dll_not_found, handle: 0 }
+  end
+  res = g_registry.load_from_path(bitcast[Ptr[U8]](found), module_name)
+  u.free(bitcast[Ptr[Void]?](found))
+  res
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_unix_bridge_load(name_ptr: Ptr[U8]?, out_handle: Ptr[U64]?) -> U32
+  if name_ptr == nil or out_handle == nil
+    return status_invalid_parameter
+  end
+  res = load_companion_by_name(u.span_cstr(name_ptr))
+  out_handle.* = res.handle
+  res.status
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_unix_bridge_call(handle: U64, code: U32, args: Ptr[Void]?) -> U32
+  g_registry.dispatch(handle, code, args, false)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_unix_bridge_wow64_call(handle: U64, code: U32, args: Ptr[Void]?) -> U32
+  g_registry.dispatch(handle, code, args, true)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_vodka_unix_bridge_unload(handle: U64) -> U32
+  g_registry.unload(handle)
+end
+
+@[nogc]
+def resolve_unix_bridge_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.span_eql_str(func_name, "vodka_unix_bridge_load")
+    return bitcast[Usize](&thunk_vodka_unix_bridge_load)
+  end
+  if u.span_eql_str(func_name, "vodka_unix_bridge_call")
+    return bitcast[Usize](&thunk_vodka_unix_bridge_call)
+  end
+  if u.span_eql_str(func_name, "vodka_unix_bridge_wow64_call")
+    return bitcast[Usize](&thunk_vodka_unix_bridge_wow64_call)
+  end
+  if u.span_eql_str(func_name, "vodka_unix_bridge_unload")
+    return bitcast[Usize](&thunk_vodka_unix_bridge_unload)
+  end
+  if u.span_eql_str(func_name, "__wine_unix_call_dispatcher")
+    return bitcast[Usize](&thunk_vodka_unix_bridge_call)
+  end
+  if u.span_eql_str(func_name, "wine_unix_call")
+    return bitcast[Usize](&thunk_vodka_unix_bridge_call)
+  end
+  nil
+end

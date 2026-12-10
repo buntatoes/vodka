@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Windows File Protection (WFP) & System Restore hooks (sfc.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+@[repr(C)]
+struct ProtectedFileData
+  file_name: StaticArray[U16, 260]
+  file_number: U32
+end
+
+@[repr(C)]
+struct RestorePointInfoA
+  dw_event_type: U32
+  dw_restore_pt_type: U32
+  ll_sequence_number: I64
+  sz_description: StaticArray[U8, 64]
+end
+
+@[repr(C)]
+struct RestorePointInfoW
+  dw_event_type: U32
+  dw_restore_pt_type: U32
+  ll_sequence_number: I64
+  sz_description: StaticArray[U16, 256]
+end
+
+@[repr(C)]
+struct StateMgrStatus
+  n_status: U32
+  ll_sequence_number: I64
+end
+
+const num_protected_files: Usize = 8
+const num_protected_keys: Usize = 3
+
+g_excepted_mask: U32 = 0
+g_next_seq: I64 = 1
+
+@[nogc]
+def protected_file(idx: Usize) -> String
+  match idx
+    when 0
+      return "C:\\Windows\\System32\\ntdll.dll"
+    when 1
+      return "C:\\Windows\\System32\\kernel32.dll"
+    when 2
+      return "C:\\Windows\\System32\\kernelbase.dll"
+    when 3
+      return "C:\\Windows\\System32\\user32.dll"
+    when 4
+      return "C:\\Windows\\System32\\gdi32.dll"
+    when 5
+      return "C:\\Windows\\System32\\advapi32.dll"
+    when 6
+      return "C:\\Windows\\System32\\shell32.dll"
+    when 7
+      return "C:\\Windows\\System32\\ws2_32.dll"
+    else
+      return ""
+  end
+end
+
+@[nogc]
+def protected_key(idx: Usize) -> String
+  match idx
+    when 0
+      return "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+    when 1
+      return "SYSTEM\\CurrentControlSet\\Control\\Session Manager"
+    when 2
+      return "SYSTEM\\CurrentControlSet\\Services\\Tcpip"
+    else
+      return ""
+  end
+end
+
+@[nogc]
+def find_protected_file_index(path_w: Ptr[U16], path_len: Usize) -> Usize?
+  i: Usize = 0
+  while i < num_protected_files
+    if fu.eql_w_str_ignore_case(bitcast[Ptr[U16]?](path_w), path_len, protected_file(i))
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def next_sequence_or(req: I64) -> I64
+  if req != 0
+    return req
+  end
+  seq = g_next_seq
+  g_next_seq += 1
+  seq
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("SfcIsFileProtected")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sfc_is_file_protected(_rpc: Usize, prot_file_name: Ptr[U16]?) -> I32
+  if prot_file_name == nil
+    return abi.dll_false
+  end
+  wlen = utf16.len_w(prot_file_name)
+  idx_opt = find_protected_file_index(bitcast[Ptr[U16]](prot_file_name), wlen)
+  if idx_opt == nil
+    return abi.dll_false
+  end
+  if (g_excepted_mask & (1.to_u32 << idx_opt.to_u32)) != 0
+    return abi.dll_false
+  end
+  abi.dll_true
+end
+
+@[export("SfcIsKeyProtected")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sfc_is_key_protected(key_handle: Usize, sub_key_name: Ptr[U16]?, _sam: U32) -> I32
+  if key_handle == 0 or sub_key_name == nil
+    return abi.dll_false
+  end
+  wlen = utf16.len_w(sub_key_name)
+  i: Usize = 0
+  while i < num_protected_keys
+    if fu.eql_w_str_ignore_case(sub_key_name, wlen, protected_key(i))
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("SfcGetNextProtectedFile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sfc_get_next_protected_file(_rpc: Usize, prot_file_data: Ptr[ProtectedFileData]?) -> I32
+  if prot_file_data == nil
+    return abi.dll_false
+  end
+  out = bitcast[Ptr[ProtectedFileData]](prot_file_data)
+  idx = out.file_number.to_usize
+  if idx >= num_protected_files
+    return abi.dll_false
+  end
+  path = protected_file(idx)
+  _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&out.file_name[0]), 260, path)
+  out.file_number = (idx + 1).to_u32
+  abi.dll_true
+end
+
+@[export("SfcFileException")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sfc_file_exception(_rpc: Usize, file_name: Ptr[U16]?, expected_change_type: U32) -> U32
+  if file_name == nil or expected_change_type == 0
+    return abi.error_invalid_parameter
+  end
+  wlen = utf16.len_w(file_name)
+  idx_opt = find_protected_file_index(bitcast[Ptr[U16]](file_name), wlen)
+  if idx_opt == nil
+    return abi.error_file_not_found
+  end
+  g_excepted_mask = g_excepted_mask | (1.to_u32 << idx_opt.to_u32)
+  abi.error_success
+end
+
+@[export("SRSetRestorePointA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sr_set_restore_point_a(spec: Ptr[RestorePointInfoA]?, status: Ptr[StateMgrStatus]?) -> I32
+  if spec == nil or status == nil
+    return abi.dll_false
+  end
+  seq = next_sequence_or(bitcast[Ptr[RestorePointInfoA]](spec).ll_sequence_number)
+  bitcast[Ptr[StateMgrStatus]](status).* = StateMgrStatus {
+    n_status: abi.error_success,
+    ll_sequence_number: seq
+  }
+  abi.dll_true
+end
+
+@[export("SRSetRestorePointW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sr_set_restore_point_w(spec: Ptr[RestorePointInfoW]?, status: Ptr[StateMgrStatus]?) -> I32
+  if spec == nil or status == nil
+    return abi.dll_false
+  end
+  seq = next_sequence_or(bitcast[Ptr[RestorePointInfoW]](spec).ll_sequence_number)
+  bitcast[Ptr[StateMgrStatus]](status).* = StateMgrStatus {
+    n_status: abi.error_success,
+    ll_sequence_number: seq
+  }
+  abi.dll_true
+end

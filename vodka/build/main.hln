@@ -1,0 +1,1126 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone H build and test driver for Vodka.
+
+import "std/cpu" as cpu
+import "std/env" as env
+import "std/fs" as fs
+import "std/path" as path
+import "std/process" as proc
+import "std/str" as str
+import "std/time" as time
+import "dll_manifest" as dm
+import "runner" as run
+import "specs" as specs
+
+class BuildConfig
+  action: String
+  prefix: String
+  cache_dir: String
+  optimize: String
+  multi_arch: Bool
+  with_pe_dlls: Bool
+  dll_set: dm.DllTier
+  sysroot: String
+  cpu_model: String
+  h_runtime: String
+  jobs: I32
+  force: Bool
+  filter: String
+
+  def initialize()
+    @action = "build"
+    @prefix = "out"
+    @cache_dir = ".vodka-cache"
+    @optimize = "ReleaseSafe"
+    @multi_arch = true
+    @with_pe_dlls = true
+    @dll_set = dm.DllTier.full
+    @sysroot = ""
+    @cpu_model = ""
+    @h_runtime = ""
+    @jobs = 8
+    @force = false
+    @filter = ""
+  end
+end
+
+class ToolChain
+  hlc: String
+  cc: String
+  clang: String
+  strip_bin: String
+  ld_lld: String
+  llvm_dlltool: String
+  aarch64_cc: String
+  has_cc_m32: Bool
+  x64_mingw_libdir: String
+  x64_libgcc: String
+  x86_mingw_libdir: String
+  x86_libgcc: String
+  host_os: String
+  host_arch: String
+  tool_salt: String
+
+  def initialize()
+    @hlc = ""
+    @cc = ""
+    @clang = ""
+    @strip_bin = ""
+    @ld_lld = ""
+    @llvm_dlltool = ""
+    @aarch64_cc = ""
+    @has_cc_m32 = false
+    @x64_mingw_libdir = ""
+    @x64_libgcc = ""
+    @x86_mingw_libdir = ""
+    @x86_libgcc = ""
+    @host_os = env.os_name()
+    @host_arch = env.arch_name()
+    @tool_salt = ""
+  end
+end
+
+def print_help() -> Void
+  puts("Usage: ./build.sh [build|test|clean|help] [options]")
+  puts("")
+  puts("Standalone H build and test driver for Vodka.")
+  puts("")
+  puts("Commands:")
+  puts("  build                  Build host binaries, shared libs, NLS tables, and PE modules (default)")
+  puts("  test                   Run all H unit and behavioral contract test suites")
+  puts("  clean                  Remove build output and stamp cache directories")
+  puts("  help                   Show this help message")
+  puts("")
+  puts("Options:")
+  puts("  --prefix=<dir>         Output prefix directory (default: out)")
+  puts("  --optimize=<mode>      Debug | ReleaseSafe | ReleaseFast | ReleaseSmall (default: ReleaseSafe)")
+  puts("  --multi-arch=<bool>    Build x86_64, i386, and aarch64 loaders/preloaders (default: true)")
+  puts("  --with-pe-dlls=<bool>  Build Windows PE DLLs and PE verification binaries (default: true)")
+  puts("  --dll-set=<tier>       PE DLL tier: core | gaming | full (default: full)")
+  puts("  --cpu=<name>           Target x86_64 microarchitecture for hlc (default: x86-64-v2)")
+  puts("  --sysroot=<dir>        Sysroot passed to hlc / native linker")
+  puts("  --h-runtime=<path>     Override path to libhl_runtime_h.o")
+  puts("  --filter=<substr>      Only run test files matching substring (with test)")
+  puts("  -j<N>, --jobs=<N>      Parallel worker count (default: auto)")
+  puts("  -f, --force            Ignore stamp cache and rebuild all targets")
+end
+
+def parse_bool_val(v: String) -> Bool?
+  low = str.to_lower(v)
+  if low == "true" or low == "1" or low == "yes"
+    return true
+  end
+  if low == "false" or low == "0" or low == "no"
+    return false
+  end
+  nil
+end
+
+def parse_args(cfg: BuildConfig) -> Bool
+  raw = env.args()
+  c_cnt = cpu.logical_count().to_i32
+  if c_cnt < 1
+    c_cnt = 4
+  end
+  if c_cnt > 16
+    c_cnt = 16
+  end
+  cfg.jobs = c_cnt
+  if env.arch_name() == "x86_64"
+    cfg.cpu_model = "x86-64-v2"
+  end
+
+  seen_cmd = false
+  i: Usize = 1
+  while i < raw.len
+    a = raw[i]
+    if a == "-h" or a == "--help" or a == "help"
+      cfg.action = "help"
+      return true
+    elsif !seen_cmd and (a == "build" or a == "test" or a == "clean")
+      cfg.action = a
+      seen_cmd = true
+    elsif a == "-f" or a == "--force"
+      cfg.force = true
+    elsif str.starts_with(a, "--prefix=")
+      cfg.prefix = a.slice(9, a.len).to_string
+    elsif str.starts_with(a, "--out=")
+      cfg.prefix = a.slice(6, a.len).to_string
+    elsif str.starts_with(a, "--optimize=")
+      cfg.optimize = a.slice(11, a.len).to_string
+    elsif str.starts_with(a, "--multi-arch=")
+      bv = parse_bool_val(a.slice(13, a.len).to_string)
+      if bv == nil
+        proc.eputs("vodka-build: invalid bool for --multi-arch")
+        return false
+      end
+      cfg.multi_arch = bv
+    elsif str.starts_with(a, "--with-pe-dlls=")
+      bv = parse_bool_val(a.slice(15, a.len).to_string)
+      if bv == nil
+        proc.eputs("vodka-build: invalid bool for --with-pe-dlls")
+        return false
+      end
+      cfg.with_pe_dlls = bv
+    elsif str.starts_with(a, "--dll-set=")
+      t = str.to_lower(a.slice(10, a.len).to_string)
+      if t == "core"
+        cfg.dll_set = dm.DllTier.core
+      elsif t == "gaming"
+        cfg.dll_set = dm.DllTier.gaming
+      elsif t == "full"
+        cfg.dll_set = dm.DllTier.full
+      else
+        proc.eputs("vodka-build: unknown dll-set '#{t}' (expected core|gaming|full)")
+        return false
+      end
+    elsif str.starts_with(a, "--cpu=")
+      cfg.cpu_model = a.slice(6, a.len).to_string
+    elsif str.starts_with(a, "--sysroot=")
+      cfg.sysroot = a.slice(10, a.len).to_string
+    elsif str.starts_with(a, "--h-runtime=")
+      cfg.h_runtime = a.slice(12, a.len).to_string
+    elsif str.starts_with(a, "--filter=")
+      cfg.filter = a.slice(9, a.len).to_string
+    elsif str.starts_with(a, "--jobs=")
+      jv = str.parse_u64(a.slice(7, a.len).to_string)
+      if jv == nil or jv < 1
+        proc.eputs("vodka-build: invalid job count")
+        return false
+      end
+      cfg.jobs = jv.to_i32
+    elsif a == "-j" and i + 1 < raw.len
+      i += 1
+      jv = str.parse_u64(raw[i])
+      if jv == nil or jv < 1
+        proc.eputs("vodka-build: invalid job count")
+        return false
+      end
+      cfg.jobs = jv.to_i32
+    elsif str.starts_with(a, "-j") and a.len > 2
+      jv = str.parse_u64(a.slice(2, a.len).to_string)
+      if jv == nil or jv < 1
+        proc.eputs("vodka-build: invalid job count")
+        return false
+      end
+      cfg.jobs = jv.to_i32
+    else
+      proc.eputs("vodka-build: unknown argument '#{a}' (run with --help)")
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def capture_line(prog: String, args: Array[String]) -> String
+  if prog.len == 0
+    return ""
+  end
+  match proc.capture(prog, args)
+  when .ok(r)
+    if r.status == 0
+      return str.trim(r.stdout)
+    end
+  when .err(_)
+  end
+  ""
+end
+
+def probe_toolchain(cfg: BuildConfig, cache: run.FileHashCache) -> ToolChain
+  tc = ToolChain.new()
+  tc.hlc = proc.look_path("hlc") ?? "hlc"
+  tc.cc = proc.look_path("gcc") ?? proc.look_path("clang") ?? "gcc"
+  tc.clang = proc.look_path("clang") ?? ""
+  tc.strip_bin = proc.look_path("llvm-strip") ?? proc.look_path("strip") ?? "strip"
+  tc.ld_lld = proc.look_path("ld.lld") ?? "ld.lld"
+  tc.llvm_dlltool = proc.look_path("llvm-dlltool") ?? "llvm-dlltool"
+  tc.aarch64_cc = proc.look_path("aarch64-linux-gnu-gcc") ?? ""
+
+  crt32 = capture_line(tc.cc, ["-m32", "-print-file-name=crtbegin.o"])
+  if crt32.len > 0 and crt32 != "crtbegin.o" and fs.exists(crt32)
+    tc.has_cc_m32 = true
+  end
+
+  x64_gcc = proc.look_path("x86_64-w64-mingw32-gcc") ?? ""
+  if x64_gcc.len > 0
+    tc.x64_libgcc = capture_line(x64_gcc, ["-print-libgcc-file-name"])
+    k32_a = capture_line(x64_gcc, ["-print-file-name=libkernel32.a"])
+    if k32_a.len > 0 and fs.exists(k32_a)
+      tc.x64_mingw_libdir = path.dirname(k32_a)
+    end
+  end
+
+  x86_gcc = proc.look_path("i686-w64-mingw32-gcc") ?? ""
+  if x86_gcc.len > 0
+    tc.x86_libgcc = capture_line(x86_gcc, ["-print-libgcc-file-name"])
+    k32_a32 = capture_line(x86_gcc, ["-print-file-name=libkernel32.a"])
+    if k32_a32.len > 0 and fs.exists(k32_a32)
+      tc.x86_mingw_libdir = path.dirname(k32_a32)
+    end
+  end
+
+  hlc_resolved = proc.look_path("hlc") ?? tc.hlc
+  tc.tool_salt = "opt=#{cfg.optimize}|cpu=#{cfg.cpu_model}|sys=#{cfg.sysroot}|rt=#{cfg.h_runtime}|hlc=#{cache.hash_file(hlc_resolved)}"
+  tc
+end
+
+def is_debug_opt(opt: String) -> Bool
+  opt == "Debug" or opt == "debug"
+end
+
+def hlc_opt_flag(opt: String) -> String
+  if opt == "Debug" or opt == "debug"
+    return "-O0"
+  end
+  if opt == "ReleaseFast" or opt == "fast"
+    return "-O3"
+  end
+  "-O2"
+end
+
+def unix_target_triple(arch: String, os: String) -> String
+  if os == "freebsd"
+    if arch == "aarch64"
+      return "aarch64-unknown-freebsd"
+    elsif arch == "i386" or arch == "x86"
+      return "i686-unknown-freebsd"
+    end
+    return "x86_64-unknown-freebsd"
+  elsif os == "macos"
+    if arch == "aarch64"
+      return "aarch64-apple-darwin"
+    end
+    return "x86_64-apple-darwin"
+  end
+  if arch == "i386" or arch == "x86"
+    return "i686-linux-gnu"
+  elsif arch == "aarch64"
+    return "aarch64-linux-gnu"
+  elsif arch == "arm"
+    return "armv7a-linux-gnueabihf"
+  end
+  "x86_64-linux-gnu"
+end
+
+def freestanding_unix_triple(arch: String, os: String) -> String
+  if os == "freebsd"
+    if arch == "aarch64"
+      return "aarch64-freebsd-none"
+    elsif arch == "i386" or arch == "x86"
+      return "i686-freebsd-none"
+    end
+    return "x86_64-freebsd-none"
+  end
+  if arch == "i386" or arch == "x86"
+    return "i686-linux-none"
+  elsif arch == "aarch64"
+    return "aarch64-linux-none"
+  elsif arch == "arm"
+    return "armv7a-linux-none"
+  end
+  "x86_64-linux-none"
+end
+
+def arch_unix_dir(arch: String) -> String
+  if arch == "i386" or arch == "x86"
+    return "i386-unix"
+  elsif arch == "aarch64"
+    return "aarch64-unix"
+  end
+  "x86_64-unix"
+end
+
+def add_hlc_common_host_flags(args: Array[String], cfg: BuildConfig, opt_flag: String) -> Void
+  args.push(opt_flag)
+  if cfg.cpu_model.len > 0 and env.arch_name() == "x86_64"
+    args.push("--cpu")
+    args.push(cfg.cpu_model)
+  end
+  if cfg.sysroot.len > 0
+    args.push("--sysroot")
+    args.push(cfg.sysroot)
+  end
+  if cfg.h_runtime.len > 0
+    args.push("--runtime")
+    args.push(cfg.h_runtime)
+  end
+end
+
+def make_host_tool_task(cfg: BuildConfig, tc: ToolChain, spec: specs.HostToolSpec) -> run.BuildTask
+  out_bin = "#{cfg.prefix}/bin/#{spec.name}"
+  cmds = Array[run.CommandSpec].new()
+  hlc_args = Array[String].new()
+  add_hlc_common_host_flags(hlc_args, cfg, hlc_opt_flag(cfg.optimize))
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src")
+  hlc_args.push(spec.entry)
+  hlc_args.push("-o")
+  hlc_args.push(out_bin)
+  cmds.push(run.CommandSpec.new(tc.hlc, hlc_args))
+
+  if !is_debug_opt(cfg.optimize)
+    cmds.push(run.CommandSpec.new(tc.strip_bin, [out_bin]))
+  end
+
+  inputs = [spec.entry]
+  for d in spec.deps
+    inputs.push(d)
+  end
+  run.BuildTask.new(
+    "tool:#{spec.name}",
+    "#{cfg.cache_dir}/stamps/tool_#{spec.name}.stamp",
+    [out_bin],
+    ["#{cfg.prefix}/bin", "#{cfg.cache_dir}/stamps"],
+    cmds,
+    inputs
+  )
+end
+
+def make_shared_lib_task(
+  cfg: BuildConfig,
+  tc: ToolChain,
+  name: String,
+  entry: String,
+  deps: Array[String]
+) -> run.BuildTask
+  obj = "#{cfg.cache_dir}/obj/lib#{name}.o"
+  out_so = "#{cfg.prefix}/lib/lib#{name}.so"
+  hlc_args = ["-c", "--no-gc", "--freestanding", "--pic", "--target", unix_target_triple(tc.host_arch, tc.host_os), hlc_opt_flag(cfg.optimize)]
+  if tc.host_arch == "x86_64" and cfg.cpu_model.len > 0
+    hlc_args.push("--cpu")
+    hlc_args.push(cfg.cpu_model)
+  end
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src")
+  hlc_args.push(entry)
+  hlc_args.push("-o")
+  hlc_args.push(obj)
+
+  ld_args = ["-shared", obj, "-lm", "-lpthread"]
+  if tc.host_os == "linux"
+    ld_args.push("-ldl")
+  end
+  if !is_debug_opt(cfg.optimize)
+    ld_args.push("-Wl,-s")
+  end
+  if cfg.sysroot.len > 0
+    ld_args.push("--sysroot=#{cfg.sysroot}")
+  end
+  ld_args.push("-o")
+  ld_args.push(out_so)
+
+  cmds = [
+    run.CommandSpec.new(tc.hlc, hlc_args),
+    run.CommandSpec.new(tc.cc, ld_args)
+  ]
+  inputs = [entry]
+  for d in deps
+    inputs.push(d)
+  end
+  run.BuildTask.new(
+    "so:#{name}",
+    "#{cfg.cache_dir}/stamps/so_#{name}.stamp",
+    [out_so],
+    ["#{cfg.cache_dir}/obj", "#{cfg.prefix}/lib", "#{cfg.cache_dir}/stamps"],
+    cmds,
+    inputs
+  )
+end
+
+def make_vodka_pe_task(cfg: BuildConfig, tc: ToolChain, pe_deps: Array[String]) -> run.BuildTask
+  obj = "#{cfg.cache_dir}/obj/vodka_pe.o"
+  out_bin = "#{cfg.prefix}/bin/vodka-pe"
+  hlc_args = ["-c", "--no-gc", "--freestanding", "--pic", "--target", unix_target_triple(tc.host_arch, tc.host_os), hlc_opt_flag(cfg.optimize)]
+  if tc.host_arch == "x86_64" and cfg.cpu_model.len > 0
+    hlc_args.push("--cpu")
+    hlc_args.push(cfg.cpu_model)
+  end
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src")
+  hlc_args.push("vodka/src/ntdll/main.hln")
+  hlc_args.push("-o")
+  hlc_args.push(obj)
+
+  ld_args = ["-pie", "-Wl,-E", obj, "-lm", "-lpthread"]
+  if tc.host_os == "linux"
+    ld_args.push("-ldl")
+  end
+  if !is_debug_opt(cfg.optimize)
+    ld_args.push("-Wl,-s")
+  end
+  if cfg.sysroot.len > 0
+    ld_args.push("--sysroot=#{cfg.sysroot}")
+  end
+  ld_args.push("-o")
+  ld_args.push(out_bin)
+
+  inputs = ["vodka/src/ntdll/main.hln"]
+  for d in pe_deps
+    inputs.push(d)
+  end
+  run.BuildTask.new(
+    "bin:vodka-pe",
+    "#{cfg.cache_dir}/stamps/bin_vodka_pe.stamp",
+    [out_bin],
+    ["#{cfg.cache_dir}/obj", "#{cfg.prefix}/bin", "#{cfg.cache_dir}/stamps"],
+    [run.CommandSpec.new(tc.hlc, hlc_args), run.CommandSpec.new(tc.cc, ld_args)],
+    inputs
+  )
+end
+
+def make_loader_task(
+  cfg: BuildConfig,
+  tc: ToolChain,
+  id_name: String,
+  arch: String,
+  is64_role: Bool,
+  out_bin: String
+) -> run.BuildTask?
+  entry = "vodka/src/loader/main.hln"
+  inputs = ["vodka/src/loader/main.hln", "vodka/src/loader/loader_core.hln"]
+  if is64_role
+    entry = "vodka/src/loader/loader64.hln"
+    inputs = ["vodka/src/loader/loader64.hln", "vodka/src/loader/loader_core.hln", "vodka/src/loader/cpu64.hln"]
+  end
+
+  cc_prog = tc.cc
+  cc_extra = Array[String].new()
+  if arch == "aarch64" and tc.host_arch != "aarch64"
+    if tc.aarch64_cc.len == 0
+      return nil
+    end
+    cc_prog = tc.aarch64_cc
+  elsif (arch == "i386" or arch == "x86") and tc.host_arch == "x86_64"
+    if !tc.has_cc_m32
+      return nil
+    end
+    cc_extra.push("-m32")
+  end
+
+  obj = "#{cfg.cache_dir}/obj/#{id_name}.o"
+  hlc_args = ["-c", "--no-gc", "--freestanding", "--pic", hlc_opt_flag(cfg.optimize), "--target", unix_target_triple(arch, tc.host_os)]
+  if arch == "x86_64" and cfg.cpu_model.len > 0
+    hlc_args.push("--cpu")
+    hlc_args.push(cfg.cpu_model)
+  end
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src/loader")
+  hlc_args.push(entry)
+  hlc_args.push("-o")
+  hlc_args.push(obj)
+
+  ld_args = Array[String].new()
+  for ex in cc_extra
+    ld_args.push(ex)
+  end
+  ld_args.push("-pie")
+  ld_args.push("-Wl,-E")
+  ld_args.push(obj)
+  ld_args.push("-lpthread")
+  if !is_debug_opt(cfg.optimize)
+    ld_args.push("-Wl,-s")
+  end
+  if cfg.sysroot.len > 0 and cc_prog == tc.cc
+    ld_args.push("--sysroot=#{cfg.sysroot}")
+  end
+  ld_args.push("-o")
+  ld_args.push(out_bin)
+
+  run.BuildTask.new(
+    "loader:#{id_name}",
+    "#{cfg.cache_dir}/stamps/ldr_#{id_name}.stamp",
+    [out_bin],
+    ["#{cfg.cache_dir}/obj", path.dirname(out_bin), "#{cfg.cache_dir}/stamps"],
+    [run.CommandSpec.new(tc.hlc, hlc_args), run.CommandSpec.new(cc_prog, ld_args)],
+    inputs
+  )
+end
+
+def make_preloader_task(
+  cfg: BuildConfig,
+  tc: ToolChain,
+  id_name: String,
+  arch: String,
+  out_bin: String
+) -> run.BuildTask
+  is_32_fixed = (arch == "i386" or arch == "x86" or arch == "arm")
+  eff_opt = "-O2"
+  if cfg.optimize == "ReleaseFast" or cfg.optimize == "fast"
+    eff_opt = "-O3"
+  end
+
+  obj = "#{cfg.cache_dir}/obj/#{id_name}.o"
+  hlc_args = ["-c", "--no-gc", "--freestanding"]
+  if is_32_fixed
+    hlc_args.push("--no-pic")
+  else
+    hlc_args.push("--pic")
+  end
+  hlc_args.push(eff_opt)
+  hlc_args.push("--target")
+  hlc_args.push(freestanding_unix_triple(arch, tc.host_os))
+  if arch == "x86_64" and cfg.cpu_model.len > 0
+    hlc_args.push("--cpu")
+    hlc_args.push(cfg.cpu_model)
+  end
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src/preloader")
+  hlc_args.push("vodka/src/preloader/main.hln")
+  hlc_args.push("-o")
+  hlc_args.push(obj)
+
+  emul = "elf_x86_64"
+  if tc.host_os == "freebsd"
+    if arch == "aarch64"
+      emul = "aarch64elf_fbsd"
+    else
+      emul = "elf_x86_64_fbsd"
+    end
+  else
+    if arch == "i386" or arch == "x86"
+      emul = "elf_i386"
+    elsif arch == "aarch64"
+      emul = "aarch64linux"
+    end
+  end
+
+  ld_args = ["-m", emul, "-e", "_start", "-static"]
+  if is_32_fixed
+    ld_args.push("--image-base=0x7d400000")
+  else
+    ld_args.push("-pie")
+    ld_args.push("--no-dynamic-linker")
+  end
+  ld_args.push("-z")
+  ld_args.push("text")
+  ld_args.push("-z")
+  ld_args.push("noexecstack")
+  if !is_debug_opt(cfg.optimize)
+    ld_args.push("-s")
+  end
+  ld_args.push("-o")
+  ld_args.push(out_bin)
+  ld_args.push(obj)
+
+  run.BuildTask.new(
+    "preloader:#{id_name}",
+    "#{cfg.cache_dir}/stamps/pre_#{id_name}.stamp",
+    [out_bin],
+    ["#{cfg.cache_dir}/obj", path.dirname(out_bin), "#{cfg.cache_dir}/stamps"],
+    [run.CommandSpec.new(tc.hlc, hlc_args), run.CommandSpec.new(tc.ld_lld, ld_args)],
+    ["vodka/src/preloader/main.hln", "vodka/src/preloader/elf_util.hln"]
+  )
+end
+
+def make_copy_task(cfg: BuildConfig, id_name: String, src: String, dst: String, mode: I32) -> run.BuildTask
+  t = run.BuildTask.new(
+    "copy:#{id_name}",
+    "#{cfg.cache_dir}/stamps/cp_#{id_name}.stamp",
+    [dst],
+    [path.dirname(dst), "#{cfg.cache_dir}/stamps"],
+    Array[run.CommandSpec].new(),
+    [src]
+  )
+  t.copy_src = src
+  t.copy_dst = dst
+  t.copy_mode = mode
+  t
+end
+
+def make_nls_task(cfg: BuildConfig, unicode_bin: String, nls: specs.NlsSpec) -> run.BuildTask
+  out_file = "#{cfg.prefix}/share/vodka/nls/#{nls.out_name}"
+  u_args = [nls.flag]
+  if nls.arg.len > 0
+    u_args.push(nls.arg)
+  end
+  u_args.push(out_file)
+  run.BuildTask.new(
+    "nls:#{nls.out_name}",
+    "#{cfg.cache_dir}/stamps/nls_#{nls.out_name}.stamp",
+    [out_file],
+    ["#{cfg.prefix}/share/vodka/nls", "#{cfg.cache_dir}/stamps"],
+    [run.CommandSpec.new(unicode_bin, u_args)],
+    [unicode_bin]
+  )
+end
+
+def windows_gnu_triple(arch: String) -> String
+  if arch == "i386"
+    return "i686-w64-windows-gnu"
+  elsif arch == "aarch64"
+    return "aarch64-w64-windows-gnu"
+  end
+  "x86_64-w64-windows-gnu"
+end
+
+def prepare_arm64_pe_support(cfg: BuildConfig, tc: ToolChain) -> String?
+  if tc.clang.len == 0
+    return "clang is required to assemble win_arm64_chkstk.s for aarch64-windows"
+  end
+  arm_dir = "#{cfg.cache_dir}/arm64-libs"
+  _ = fs.mkdir_all(arm_dir)
+
+  k32_def = "#{arm_dir}/kernel32.def"
+  ole_def = "#{arm_dir}/ole32.def"
+  k32_lib = "#{arm_dir}/kernel32.lib"
+  ole_lib = "#{arm_dir}/ole32.lib"
+  chk_obj = "#{arm_dir}/win_arm64_chkstk.obj"
+
+  k32_txt = "LIBRARY kernel32.dll\nEXPORTS\nCloseHandle\nCreateEventW\nCreateThread\nGetEnvironmentVariableA\nSleep\nWaitForSingleObject\n"
+  ole_txt = "LIBRARY ole32.dll\nEXPORTS\nCoCreateInstance\n"
+
+  _ = fs.write_file(k32_def, k32_txt)
+  _ = fs.write_file(ole_def, ole_txt)
+
+  r1 = proc.capture(tc.llvm_dlltool, ["-m", "arm64", "-d", k32_def, "-l", k32_lib])
+  match r1
+  when .err(e)
+    return "llvm-dlltool kernel32 failed: #{e}"
+  when .ok(o1)
+    if o1.status != 0
+      return "llvm-dlltool kernel32 failed: #{o1.stderr}"
+    end
+  end
+
+  r2 = proc.capture(tc.llvm_dlltool, ["-m", "arm64", "-d", ole_def, "-l", ole_lib])
+  match r2
+  when .err(e)
+    return "llvm-dlltool ole32 failed: #{e}"
+  when .ok(o2)
+    if o2.status != 0
+      return "llvm-dlltool ole32 failed: #{o2.stderr}"
+    end
+  end
+
+  r3 = proc.capture(tc.clang, ["--target=aarch64-w64-windows-gnu", "-c", "vodka/build/win_arm64_chkstk.s", "-o", chk_obj])
+  match r3
+  when .err(e)
+    return "clang win_arm64_chkstk failed: #{e}"
+  when .ok(o3)
+    if o3.status != 0
+      return "clang win_arm64_chkstk failed: #{o3.stderr}"
+    end
+  end
+  nil
+end
+
+def make_win_dll_task(
+  cfg: BuildConfig,
+  tc: ToolChain,
+  arch: String,
+  ds: dm.DllSpec,
+  common_deps: Array[String]
+) -> run.BuildTask
+  obj = "#{cfg.cache_dir}/obj/pe_#{arch}_#{ds.name}.obj"
+  out_dir = "#{cfg.prefix}/lib/vodka/#{arch}-windows"
+  out_dll = "#{out_dir}/#{ds.out_file}"
+
+  hlc_args = ["-c", "--no-gc", "--freestanding", hlc_opt_flag(cfg.optimize), "--target", windows_gnu_triple(arch)]
+  if arch == "x86_64" and cfg.cpu_model.len > 0
+    hlc_args.push("--cpu")
+    hlc_args.push(cfg.cpu_model)
+  end
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src/dlls")
+  hlc_args.push(ds.src)
+  hlc_args.push("-o")
+  hlc_args.push(obj)
+
+  cmds = Array[run.CommandSpec].new()
+  cmds.push(run.CommandSpec.new(tc.hlc, hlc_args))
+
+  if arch == "aarch64"
+    ld_args = ["-m", "arm64pe", "--shared", "-e", "DllMain", "--nxcompat", "--dynamicbase", "--high-entropy-va", "--tsaware"]
+    if !is_debug_opt(cfg.optimize)
+      ld_args.push("-s")
+    end
+    ld_args.push("-o")
+    ld_args.push(out_dll)
+    ld_args.push(obj)
+    for lib in ds.libs
+      ld_args.push("#{cfg.cache_dir}/arm64-libs/#{lib}.lib")
+    end
+    ld_args.push("#{cfg.cache_dir}/arm64-libs/win_arm64_chkstk.obj")
+    cmds.push(run.CommandSpec.new(tc.ld_lld, ld_args))
+  elsif arch == "i386"
+    ld_args = ["-m", "i386pe", "--shared", "-e", "_DllMain@12", "--nxcompat", "--dynamicbase", "--tsaware"]
+    if !is_debug_opt(cfg.optimize)
+      ld_args.push("-s")
+    end
+    ld_args.push("-o")
+    ld_args.push(out_dll)
+    ld_args.push(obj)
+    for lib in ds.libs
+      ld_args.push("#{tc.x86_mingw_libdir}/lib#{lib}.a")
+    end
+    if tc.x86_libgcc.len > 0
+      ld_args.push(tc.x86_libgcc)
+    end
+    cmds.push(run.CommandSpec.new(tc.ld_lld, ld_args))
+  else
+    ld_args = ["-m", "i386pep", "--shared", "-e", "DllMain", "--nxcompat", "--dynamicbase", "--high-entropy-va", "--tsaware"]
+    if !is_debug_opt(cfg.optimize)
+      ld_args.push("-s")
+    end
+    ld_args.push("-o")
+    ld_args.push(out_dll)
+    ld_args.push(obj)
+    for lib in ds.libs
+      ld_args.push("#{tc.x64_mingw_libdir}/lib#{lib}.a")
+    end
+    if tc.x64_libgcc.len > 0
+      ld_args.push(tc.x64_libgcc)
+    end
+    cmds.push(run.CommandSpec.new(tc.ld_lld, ld_args))
+  end
+
+  inputs = [ds.src]
+  for c in common_deps
+    inputs.push(c)
+  end
+  for d in ds.deps
+    inputs.push(d)
+  end
+  run.BuildTask.new(
+    "dll:#{arch}/#{ds.out_file}",
+    "#{cfg.cache_dir}/stamps/dll_#{arch}_#{ds.name}.stamp",
+    [out_dll],
+    ["#{cfg.cache_dir}/obj", out_dir, "#{cfg.cache_dir}/stamps"],
+    cmds,
+    inputs
+  )
+end
+
+def make_win_exe_task(cfg: BuildConfig, tc: ToolChain, arch: String, spec: dm.WinExeSpec) -> run.BuildTask
+  obj = "#{cfg.cache_dir}/obj/peexe_#{arch}_#{spec.name}.obj"
+  out_dir = "#{cfg.prefix}/lib/vodka/#{arch}-windows"
+  out_exe = "#{out_dir}/#{spec.name}.exe"
+
+  hlc_args = ["-c", "--no-gc", "--freestanding", hlc_opt_flag(cfg.optimize), "--target", windows_gnu_triple(arch)]
+  if arch == "x86_64" and cfg.cpu_model.len > 0
+    hlc_args.push("--cpu")
+    hlc_args.push(cfg.cpu_model)
+  end
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src/programs")
+  hlc_args.push("-I")
+  hlc_args.push("vodka/src/dlls")
+  hlc_args.push(spec.src)
+  hlc_args.push("-o")
+  hlc_args.push(obj)
+
+  cmds = Array[run.CommandSpec].new()
+  cmds.push(run.CommandSpec.new(tc.hlc, hlc_args))
+
+  if arch == "i386"
+    ld_args = ["-m", "i386pe", "--subsystem", "console", "-e", "_wWinMainCRTStartup@0", "--nxcompat", "--dynamicbase", "--tsaware"]
+    if !is_debug_opt(cfg.optimize)
+      ld_args.push("-s")
+    end
+    ld_args.push("-o")
+    ld_args.push(out_exe)
+    ld_args.push(obj)
+    for lib in spec.libs
+      ld_args.push("#{tc.x86_mingw_libdir}/lib#{lib}.a")
+    end
+    if tc.x86_libgcc.len > 0
+      ld_args.push(tc.x86_libgcc)
+    end
+    cmds.push(run.CommandSpec.new(tc.ld_lld, ld_args))
+  else
+    ld_args = ["-m", "i386pep", "--subsystem", "console", "-e", "wWinMainCRTStartup", "--nxcompat", "--dynamicbase", "--high-entropy-va", "--tsaware"]
+    if !is_debug_opt(cfg.optimize)
+      ld_args.push("-s")
+    end
+    ld_args.push("-o")
+    ld_args.push(out_exe)
+    ld_args.push(obj)
+    for lib in spec.libs
+      ld_args.push("#{tc.x64_mingw_libdir}/lib#{lib}.a")
+    end
+    if tc.x64_libgcc.len > 0
+      ld_args.push(tc.x64_libgcc)
+    end
+    cmds.push(run.CommandSpec.new(tc.ld_lld, ld_args))
+  end
+
+  run.BuildTask.new(
+    "exe:#{arch}/#{spec.name}.exe",
+    "#{cfg.cache_dir}/stamps/exe_#{arch}_#{spec.name}.stamp",
+    [out_exe],
+    ["#{cfg.cache_dir}/obj", out_dir, "#{cfg.cache_dir}/stamps"],
+    cmds,
+    [
+      spec.src,
+      "vodka/src/programs/win_rt.hln",
+      "vodka/src/dlls/win_test_rt.hln",
+      "vodka/src/dlls/vk_test_rt.hln"
+    ]
+  )
+end
+
+def run_build(cfg: BuildConfig) -> I32
+  total_sw = time.Stopwatch.new()
+  cache = run.FileHashCache.new()
+  tc = probe_toolchain(cfg, cache)
+
+  s1 = Array[run.BuildTask].new()
+
+  # Host loaders & preloaders in out/bin
+  host_ldr_opt = make_loader_task(cfg, tc, "host_loader", tc.host_arch, false, "#{cfg.prefix}/bin/vodka-loader")
+  if host_ldr_opt != nil
+    s1.push(host_ldr_opt)
+  end
+  host64_arch = "x86_64"
+  if tc.host_arch == "aarch64"
+    host64_arch = "aarch64"
+  end
+  host_ldr64_opt = make_loader_task(cfg, tc, "host_loader64", host64_arch, true, "#{cfg.prefix}/bin/vodka64")
+  if host_ldr64_opt != nil
+    s1.push(host_ldr64_opt)
+  end
+
+  if tc.host_os == "linux" or tc.host_os == "freebsd"
+    s1.push(make_preloader_task(cfg, tc, "host_pre", tc.host_arch, "#{cfg.prefix}/bin/vodka-preloader"))
+    s1.push(make_preloader_task(cfg, tc, "host_pre64", "x86_64", "#{cfg.prefix}/bin/vodka64-preloader"))
+  end
+
+  # Multi-arch loaders and preloaders under lib/vodka/<arch>-unix/
+  if cfg.multi_arch and (tc.host_os == "linux" or tc.host_os == "freebsd")
+    arches = ["x86_64", "i386", "aarch64"]
+    if tc.host_os == "freebsd"
+      arches = ["x86_64", "aarch64"]
+    end
+    for arch in arches
+      udir = "#{cfg.prefix}/lib/vodka/#{arch_unix_dir(arch)}"
+      if arch == tc.host_arch
+        # Reuse already planned host artifacts in Stage 2 via copy
+      else
+        l_opt = make_loader_task(cfg, tc, "ma_ldr_#{arch}", arch, false, "#{udir}/vodka-loader")
+        if l_opt != nil
+          s1.push(l_opt)
+        else
+          proc.eputs("[vodka-build] warning: skipping #{arch} vodka-loader (missing cross C multilib/toolchain)")
+        end
+        s1.push(make_preloader_task(cfg, tc, "ma_pre_#{arch}", arch, "#{udir}/vodka-preloader"))
+      end
+      if arch == "aarch64" and arch != host64_arch
+        l64_opt = make_loader_task(cfg, tc, "ma_ldr64_#{arch}", "aarch64", true, "#{udir}/vodka64")
+        if l64_opt != nil
+          s1.push(l64_opt)
+        end
+        s1.push(make_preloader_task(cfg, tc, "ma_pre64_#{arch}", "aarch64", "#{udir}/vodka64-preloader"))
+      end
+    end
+  end
+
+  # Static metadata files
+  s1.push(make_copy_task(cfg, "inf", "vodka/src/loader/vodka.inf", "#{cfg.prefix}/share/vodka/vodka.inf", 420))
+  s1.push(make_copy_task(cfg, "desktop", "vodka/src/loader/vodka.desktop", "#{cfg.prefix}/share/applications/vodka.desktop", 420))
+  s1.push(make_copy_task(cfg, "plist", "vodka/src/loader/vodka_info.plist.in", "#{cfg.prefix}/share/vodka/vodka_info.plist.in", 420))
+
+  # Shared Unix libraries + vodka-pe
+  nt_deps = specs.ntdll_core_deps()
+  nt_so_deps = Array[String].new()
+  for d in nt_deps
+    nt_so_deps.push(d)
+  end
+  s1.push(make_shared_lib_task(cfg, tc, "vodka_ntdll", "vodka/src/ntdll/unixlib.hln", nt_so_deps))
+  s1.push(make_shared_lib_task(cfg, tc, "vodkawayland", "vodka/src/wayland/unixlib.hln", specs.wayland_h_deps()))
+  s1.push(make_shared_lib_task(cfg, tc, "vodka_audio", "vodka/src/audio/unixlib.hln", specs.audio_so_deps()))
+
+  pe_deps = Array[String].new()
+  for d in nt_deps
+    pe_deps.push(d)
+  end
+  pe_deps.push("vodka/src/ntdll/unixlib.hln")
+  s1.push(make_vodka_pe_task(cfg, tc, pe_deps))
+
+  # Standalone host executables and CLI tools
+  tools = specs.collect_host_tools()
+  for ht in tools
+    s1.push(make_host_tool_task(cfg, tc, ht))
+  end
+
+  if cfg.with_pe_dlls
+    arm_err = prepare_arm64_pe_support(cfg, tc)
+    if arm_err != nil
+      proc.eputs("[vodka-build] #{arm_err}")
+      return 1
+    end
+    if tc.x64_mingw_libdir.len == 0
+      proc.eputs("[vodka-build] error: x86_64-w64-mingw32 import libs not found")
+      return 1
+    end
+    if tc.x86_mingw_libdir.len == 0
+      proc.eputs("[vodka-build] error: i686-w64-mingw32 import libs not found")
+      return 1
+    end
+  end
+
+  run.compute_task_stamps(s1, cache, tc.tool_salt)
+  if !run.run_tasks_parallel(s1, cfg.jobs, cfg.force, "stage1 (host/libs/loaders)", false)
+    return 1
+  end
+
+  # Stage 2: install copies, NLS tables, and Windows PE modules
+  s2 = Array[run.BuildTask].new()
+  host_udir = "#{cfg.prefix}/lib/vodka/#{arch_unix_dir(tc.host_arch)}"
+  s2.push(make_copy_task(cfg, "ntdll_unix", "#{cfg.prefix}/lib/libvodka_ntdll.so", "#{host_udir}/ntdll.so", 493))
+
+  if cfg.multi_arch and (tc.host_os == "linux" or tc.host_os == "freebsd")
+    arches = ["x86_64", "i386", "aarch64"]
+    if tc.host_os == "freebsd"
+      arches = ["x86_64", "aarch64"]
+    end
+    for arch in arches
+      udir = "#{cfg.prefix}/lib/vodka/#{arch_unix_dir(arch)}"
+      if arch == tc.host_arch
+        s2.push(make_copy_task(cfg, "cp_ldr_#{arch}", "#{cfg.prefix}/bin/vodka-loader", "#{udir}/vodka-loader", 493))
+        s2.push(make_copy_task(cfg, "cp_pre_#{arch}", "#{cfg.prefix}/bin/vodka-preloader", "#{udir}/vodka-preloader", 493))
+      end
+      if arch == "x86_64" or arch == "i386"
+        if fs.exists("#{cfg.prefix}/bin/vodka64")
+          s2.push(make_copy_task(cfg, "cp_ldr64_#{arch}", "#{cfg.prefix}/bin/vodka64", "#{udir}/vodka64", 493))
+        end
+        s2.push(make_copy_task(cfg, "cp_pre64_#{arch}", "#{cfg.prefix}/bin/vodka64-preloader", "#{udir}/vodka64-preloader", 493))
+      end
+    end
+  end
+
+  unicode_bin = "#{cfg.prefix}/bin/vodka-unicode"
+  nls_list = specs.collect_nls_tables()
+  for nls in nls_list
+    s2.push(make_nls_task(cfg, unicode_bin, nls))
+  end
+
+  if cfg.with_pe_dlls
+    common_deps = [
+      "vodka/src/dlls/common/pe_abi.hln",
+      "vodka/src/dlls/common/utf16.hln",
+      "vodka/src/dlls/common/com_base.hln",
+      "vodka/src/dlls/common/forwarder.hln"
+    ]
+    all_dlls = dm.collect_all_dlls()
+    win_arches = ["x86_64", "i386", "aarch64"]
+    for wa in win_arches
+      for ds in all_dlls
+        if dm.includes_tier(cfg.dll_set, ds.tier)
+          s2.push(make_win_dll_task(cfg, tc, wa, ds, common_deps))
+        end
+      end
+    end
+
+    win_exes = dm.collect_win_test_exes()
+    for we in win_exes
+      s2.push(make_win_exe_task(cfg, tc, "x86_64", we))
+    end
+    wow64_smoke = dm.WinExeSpec.new("vodka_wow64_smoke", "vodka/src/dlls/vodka_wow64_smoke.hln", ["kernel32"])
+    s2.push(make_win_exe_task(cfg, tc, "i386", wow64_smoke))
+  end
+
+  run.compute_task_stamps(s2, cache, tc.tool_salt)
+  if !run.run_tasks_parallel(s2, cfg.jobs, cfg.force, "stage2 (nls/pe-modules)", false)
+    return 1
+  end
+
+  puts("[vodka-build] build complete in #{total_sw.elapsed_ms()} ms -> #{cfg.prefix}/")
+  0
+end
+
+def run_tests(cfg: BuildConfig) -> I32
+  total_sw = time.Stopwatch.new()
+  hlc = proc.look_path("hlc") ?? "hlc"
+  tasks = Array[run.BuildTask].new()
+
+  suites = specs.collect_non_dll_tests()
+  for s in suites
+    if cfg.filter.len > 0 and !str.contains(s.test_src, cfg.filter)
+      next
+    end
+    t_args = ["test"]
+    if s.inc_dir.len > 0
+      t_args.push("-I")
+      t_args.push(s.inc_dir)
+    end
+    t_args.push(s.test_src)
+    tasks.push(run.BuildTask.new(
+      s.test_src,
+      "",
+      Array[String].new(),
+      Array[String].new(),
+      [run.CommandSpec.new(hlc, t_args)],
+      Array[String].new()
+    ))
+  end
+
+  core_tests = dm.collect_h_core_tests()
+  for ct in core_tests
+    if cfg.filter.len > 0 and !str.contains(ct.test_src, cfg.filter)
+      next
+    end
+    tasks.push(run.BuildTask.new(
+      ct.test_src,
+      "",
+      Array[String].new(),
+      Array[String].new(),
+      [run.CommandSpec.new(hlc, ["test", "-I", "vodka/src/dlls", ct.test_src])],
+      Array[String].new()
+    ))
+  end
+
+  all_dlls = dm.collect_all_dlls()
+  for ds in all_dlls
+    if !ds.has_test or !dm.includes_tier(cfg.dll_set, ds.tier)
+      next
+    end
+    t_src = "#{ds.src.slice(0, ds.src.len - 4).to_string}_test.hln"
+    if cfg.filter.len > 0 and !str.contains(t_src, cfg.filter)
+      next
+    end
+    tasks.push(run.BuildTask.new(
+      t_src,
+      "",
+      Array[String].new(),
+      Array[String].new(),
+      [run.CommandSpec.new(hlc, ["test", "-I", "vodka/src/dlls", t_src])],
+      Array[String].new()
+    ))
+  end
+
+  if tasks.len == 0
+    puts("[vodka-build] test: 0 matching test files")
+    return 0
+  end
+
+  if !run.run_tasks_parallel(tasks, cfg.jobs, true, "test", true)
+    return 1
+  end
+
+  puts("[vodka-build] test complete: #{tasks.len} file(s) passed in #{total_sw.elapsed_ms()} ms")
+  0
+end
+
+def main() -> I32
+  cfg = BuildConfig.new()
+  if !parse_args(cfg)
+    return 2
+  end
+
+  if cfg.action == "help"
+    print_help()
+    return 0
+  elsif cfg.action == "clean"
+    _ = fs.remove_all(cfg.prefix)
+    _ = fs.remove_all(cfg.cache_dir)
+    puts("[vodka-build] cleaned #{cfg.prefix}/ and #{cfg.cache_dir}/")
+    return 0
+  elsif cfg.action == "test"
+    return run_tests(cfg)
+  end
+
+  run_build(cfg)
+end

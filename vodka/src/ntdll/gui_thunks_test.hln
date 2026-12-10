@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for gui_thunks (Layer 3 GUI / X11 / Wayland / RawInput).
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/gui_thunks" as gui
+import "ntdll/user32/types" as u32_types
+import "ntdll/host/display_probe" as display_probe
+
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.WndClassExW]() == 80, "Win64 WNDCLASSEXW size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.WndClassExA]() == 80, "Win64 WNDCLASSEXA size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.PaintStruct]() == 72, "Win64 PAINTSTRUCT size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.CursorInfo]() == 24, "Win64 CURSORINFO size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.WindowInfo]() == 60, "Win64 WINDOWINFO size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.MonitorInfo]() == 40, "Win64 MONITORINFO size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.RawInputHeader]() == 24, "Win64 RAWINPUTHEADER size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.RawMouse]() == 24, "Win64 RAWMOUSE size")
+@[cfg(ptr_bits = 64)]
+static_assert(sizeof[gui.RawKeyboard]() == 16, "Win64 RAWKEYBOARD size")
+
+g_test_msg_received: U32 = 0
+
+@[callconv("win64")]
+@[nogc]
+def test_wnd_proc(_hwnd: Usize, msg: U32, wp: Usize, _lp: Isize) -> Isize
+  if msg == 0x0401
+    g_test_msg_received = wp.to_u32
+    return 99
+  end
+  0
+end
+
+def test_gui_thunks_window_class_messages_geometry_and_colorref() -> Void
+  gui.set_test_mode(true)
+  defer gui.set_test_mode(false)
+
+  test.assert_eq_u64(gui.rgb_to_argb(0x00F8BD38).to_u64, 0xFF38BDF8, "COLORREF -> ARGB")
+
+  wc = gui.WndClassExA {
+    cb_size: sizeof[gui.WndClassExA]().to_u32,
+    style: 0,
+    lpfn_wnd_proc: bitcast[Usize](&test_wnd_proc),
+    cb_cls_extra: 0,
+    cb_wnd_extra: 0,
+    h_instance: 0,
+    h_icon: 0,
+    h_cursor: 0,
+    hbr_background: 0,
+    lpsz_menu_name: nil,
+    lpsz_class_name: "VodkaTestCls",
+    h_icon_sm: 0
+  }
+  test.assert(gui.thunk_register_class_ex_a(&wc) != 0, "RegisterClassExA ok")
+
+  hwnd = gui.thunk_create_window_ex_a(0, "VodkaTestCls", "TestWin", 0, 10, 20, 800, 600, 0, 0, 0, nil)
+  test.assert(hwnd != 0, "CreateWindowExA ok")
+  test.assert_eq_i64(gui.thunk_send_message_w(hwnd, 0x0401, 777, 0).to_i64, 99, "SendMessageW return")
+  test.assert_eq_u64(g_test_msg_received.to_u64, 777, "SendMessageW dispatched")
+
+  test.assert_eq_i64(gui.thunk_post_message_w(hwnd, 0x0401, 888, 0).to_i64, 1, "PostMessageW ok")
+  m = u32_types.Msg.zero()
+  test.assert_eq_i64(gui.thunk_peek_message_w(&m, hwnd, 0x0401, 0x0401, 0x0001).to_i64, 1, "PeekMessageW ok")
+  test.assert_eq_i64(gui.thunk_dispatch_message_w(&m).to_i64, 99, "DispatchMessageW return")
+  test.assert_eq_u64(g_test_msg_received.to_u64, 888, "DispatchMessageW dispatched")
+
+  test.assert(!gui.should_use_x11(), "headless should_use_x11 false")
+  test.assert(gui.get_window_x11_handles(hwnd) == nil, "headless X11 handles nil")
+  rec_opt = gui.find_win(hwnd)
+  test.assert(rec_opt != nil, "find_win non-nil")
+  if rec_opt != nil
+    rec = bitcast[Ptr[gui.WindowRecord]](rec_opt)
+    rec.x11_window = 0x420001
+    rec.x11_w = 1600
+    rec.x11_h = 1200
+    test.assert_eq_u64(gui.find_hwnd_by_x11_window(0x420001).to_u64, hwnd.to_u64, "find_hwnd_by_x11_window")
+    scaled = gui.map_x11_pointer_coords(hwnd, 800, 600)
+    test.assert_eq_i64(scaled.x.to_i64, 400, "scaled X")
+    test.assert_eq_i64(scaled.y.to_i64, 300, "scaled Y")
+    rec.x11_window = 0
+  end
+
+  ci = gui.CursorInfo.zero()
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo ok")
+  test.assert_eq_u64(ci.flags.to_u64, 1, "cursor visible initially")
+  test.assert_eq_i64(gui.thunk_show_cursor(0).to_i64, -1, "ShowCursor(false)")
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo after hide")
+  test.assert_eq_u64(ci.flags.to_u64, 0, "cursor hidden flag")
+  test.assert_eq_i64(gui.thunk_show_cursor(1).to_i64, 0, "ShowCursor(true)")
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo after show")
+  test.assert_eq_u64(ci.flags.to_u64, 1, "cursor visible again")
+  _ = gui.thunk_set_cursor(0)
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo after null SetCursor")
+  test.assert_eq_u64(ci.flags.to_u64, 0, "cursor null SetCursor hidden")
+  _ = gui.thunk_set_cursor(0x3001)
+  test.assert_eq_i64(gui.thunk_get_cursor_info(&ci).to_i64, 1, "GetCursorInfo after arrow SetCursor")
+  test.assert_eq_u64(ci.flags.to_u64, 1, "cursor arrow SetCursor visible")
+
+  work_rc = u32_types.Rect { left: 999, top: 999, right: 999, bottom: 999 }
+  test.assert_eq_i64(gui.thunk_system_parameters_info(0x0030, 0, bitcast[Ptr[Void]?](&work_rc), 0).to_i64, 1, "SPI_GETWORKAREA ok")
+  test.assert_eq_i64(work_rc.left.to_i64, 0, "workarea left")
+  test.assert_eq_i64(work_rc.right.to_i64, 1920, "workarea right")
+  test.assert_eq_i64(work_rc.bottom.to_i64, 1080, "workarea bottom")
+
+  m1_opt = display_probe.parse_drm_mode_line("1920x1080\n", 10)
+  test.assert(m1_opt != nil, "parse_drm_mode_line 1080p")
+  if m1_opt != nil
+    test.assert_eq_u64(m1_opt.w.to_u64, 1920, "DRM mode width 1920")
+    test.assert_eq_u64(m1_opt.h.to_u64, 1080, "DRM mode height 1080")
+  end
+  m2_opt = display_probe.parse_drm_mode_line("3840x2160", 9)
+  test.assert(m2_opt != nil, "parse_drm_mode_line 4K")
+  if m2_opt != nil
+    test.assert_eq_u64(m2_opt.w.to_u64, 3840, "DRM mode width 3840")
+    test.assert_eq_u64(m2_opt.h.to_u64, 2160, "DRM mode height 2160")
+  end
+
+  gui.set_display_mode_override(2560, 1440, 144)
+  test.assert_eq_i64(gui.thunk_get_system_metrics(0).to_i64, 2560, "SM_CXSCREEN override")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(1).to_i64, 1440, "SM_CYSCREEN override")
+  test.assert_eq_u64(gui.get_active_refresh_hz().to_u64, 144, "active refresh override")
+  gui.reset_display_mode_override()
+  test.assert_eq_i64(gui.thunk_get_system_metrics(0).to_i64, 1920, "SM_CXSCREEN reset")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(19).to_i64, 1, "SM_MOUSEPRESENT")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(43).to_i64, 5, "SM_CMOUSEBUTTONS")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(75).to_i64, 1, "SM_MOUSEWHEELPRESENT")
+  test.assert_eq_i64(gui.thunk_get_system_metrics(68).to_i64, 4, "SM_CXDRAG")
+  test.assert_eq_i64(gui.thunk_get_window_text_length(hwnd).to_i64, 7, "GetWindowTextLengthA")
+
+  hwnd_message = bitcast[Usize](-3.to_isize)
+  msg_hwnd = gui.thunk_create_window_ex_a(0, "VodkaTestCls", "MsgOnly", 0, 0, 0, 1, 1, hwnd_message, 0, 0, nil)
+  test.assert(msg_hwnd != 0, "HWND_MESSAGE created")
+  _ = gui.thunk_show_window(msg_hwnd, 5)
+  test.assert_eq_u64(gui.thunk_get_foreground_window().to_u64, hwnd.to_u64, "HWND_MESSAGE does not hijack foreground")
+  test.assert_eq_u64(gui.find_best_active_hwnd().to_u64, hwnd.to_u64, "HWND_MESSAGE does not hijack active window")
+  test.assert_eq_i64(gui.thunk_destroy_window(msg_hwnd).to_i64, 1, "DestroyWindow msg_hwnd")
+
+  clip_in = u32_types.Rect { left: 100, top: 200, right: 500, bottom: 600 }
+  test.assert_eq_i64(gui.thunk_clip_cursor(&clip_in).to_i64, 1, "ClipCursor set")
+  clip_out = u32_types.Rect.zero()
+  test.assert_eq_i64(gui.thunk_get_clip_cursor(&clip_out).to_i64, 1, "GetClipCursor ok")
+  test.assert_eq_i64(clip_out.left.to_i64, 100, "clip left")
+  test.assert_eq_i64(clip_out.bottom.to_i64, 600, "clip bottom")
+  test.assert_eq_i64(gui.thunk_clip_cursor(nil).to_i64, 1, "ClipCursor clear")
+
+  gui.register_raw_input_device(1, 2, 0, hwnd)
+  test.assert(gui.g_raw_mouse_registered, "raw mouse registered")
+  test.assert_eq_u64(gui.g_raw_mouse_target.to_u64, hwnd.to_u64, "raw mouse target")
+  gui.register_raw_input_device(1, 2, 1, 0)
+  test.assert(!gui.g_raw_mouse_registered, "raw mouse removed")
+
+  test.assert_eq_i64(gui.thunk_destroy_window(hwnd).to_i64, 1, "DestroyWindow hwnd")
+end
+
+def test_gui_wayland_preference_and_syncobj_tearing() -> Void
+  gui.set_test_mode(true)
+  defer gui.set_test_mode(false)
+
+  test.assert(gui.decide_prefer_wayland_over_x11(false, false, true, true, false), "disable_legacy_x11 + wayland_display")
+  test.assert(!gui.decide_prefer_wayland_over_x11(false, false, true, false, false), "disable_legacy_x11 without wayland_display")
+  test.assert(!gui.decide_prefer_wayland_over_x11(false, false, false, true, false), "default wayland_display")
+  test.assert(gui.decide_prefer_wayland_over_x11(true, false, false, false, false), "PROTON_ENABLE_WAYLAND")
+  test.assert(gui.decide_prefer_wayland_over_x11(false, true, false, false, false), "VODKA_FORCE_WAYLAND")
+  test.assert(gui.decide_prefer_wayland_over_x11(false, false, false, false, true), "gamescope wayland")
+
+  both_on = gui.resolve_wayland_sync_state(u.span_str("1"), u.span_str("1"), true, true)
+  test.assert(both_on.explicit_sync_active, "explicit sync active")
+  test.assert(both_on.tearing_active, "tearing active")
+
+  env_disabled = gui.resolve_wayland_sync_state(u.span_str("0"), u.span_str("0"), true, true)
+  test.assert(!env_disabled.explicit_sync_active, "explicit sync env off")
+  test.assert(!env_disabled.tearing_active, "tearing env off")
+
+  no_comp = gui.resolve_wayland_sync_state(u.span_str("1"), u.span_str("1"), false, false)
+  test.assert(!no_comp.explicit_sync_active, "explicit sync no compositor")
+  test.assert(!no_comp.tearing_active, "tearing no compositor")
+
+  gui.set_test_wayland_protocol_caps(true, false)
+  live = gui.query_wayland_sync_state()
+  gui.set_test_wayland_protocol_caps(false, false)
+  test.assert(live.explicit_sync_supported, "live explicit sync supported")
+  test.assert(!live.tearing_supported, "live tearing not supported")
+
+  hz_list: StaticArray[U32, 3] = [240, 360, 480]
+  i: Usize = 0
+  while i < 3
+    gui.set_display_mode_override(2560, 1440, hz_list[i])
+    test.assert_eq_u64(gui.get_active_refresh_hz().to_u64, hz_list[i].to_u64, "high-refresh uncapped")
+    i += 1
+  end
+  gui.reset_display_mode_override()
+end

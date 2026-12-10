@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka 3-Tier Layered Runtime Router (`Game -> Engine -> Core`).
+#
+# Architecture:
+# - Tier 1 (Universal Core): Standard Win32/NT/DXGI/X11/Wayland/Steamworks ABI
+#   implementations with concrete `CorePolicy` defaults and zero game-specific branches.
+# - Tier 2 (Engine Modules): Shared engine policies & hooks under `engines/*.hln`
+#   (Unity, UE4, UE5, SDL2/LOVE2D, Generic) composed over Core via `PolicyOverrides`.
+# - Tier 3 (Per-Game Modules): Isolated files under `games/g<appid>_<slug>.hln`
+#   composed over their Engine module via `PolicyOverrides` and routed `GameHooks`.
+#   Only the single active game's chain is bound at startup, guaranteeing zero
+#   cross-game interference or regressions.
+
+import "ntdll/nt_util" as u
+import "ntdll/games/types" as t
+import "ntdll/games/registry" as games
+import "ntdll/engines/registry" as engines
+
+g_active_exe_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_active_exe_len: Usize = 0
+g_active_appid_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+g_active_appid_len: Usize = 0
+g_bound: Bool = false
+g_active_profile: t.GameProfile = t.GameProfile {}
+g_active_engine: t.EngineProfile = t.EngineProfile {}
+g_resolved_policy: t.CorePolicy = t.CorePolicy {}
+g_active_hooks: t.GameHooks = t.GameHooks {}
+
+@[nogc]
+def opt_ptr_or(a: Ptr[Void]?, b: Ptr[Void]?) -> Ptr[Void]?
+  if a != nil
+    return a
+  end
+  b
+end
+
+@[nogc]
+def compose_hooks(engine_hooks: t.GameHooks, game_hooks: t.GameHooks) -> t.GameHooks
+  t.GameHooks {
+    on_process_init: opt_ptr_or(game_hooks.on_process_init, engine_hooks.on_process_init),
+    resolve_thunk: opt_ptr_or(game_hooks.resolve_thunk, engine_hooks.resolve_thunk),
+    on_window_create: opt_ptr_or(game_hooks.on_window_create, engine_hooks.on_window_create),
+    on_window_message: opt_ptr_or(game_hooks.on_window_message, engine_hooks.on_window_message),
+    on_cursor_visibility: opt_ptr_or(game_hooks.on_cursor_visibility, engine_hooks.on_cursor_visibility),
+    on_pointer_confine: opt_ptr_or(game_hooks.on_pointer_confine, engine_hooks.on_pointer_confine)
+  }
+end
+
+# Resolves effective runtime policy strictly bottom-up:
+#   CorePolicy.defaults |> EngineProfile.overrides |> GameProfile.overrides
+@[nogc]
+def resolve_policy(engine_prof: t.EngineProfile, game_prof: t.GameProfile) -> t.CorePolicy
+  base = t.CorePolicy {}
+  base.apply(engine_prof.overrides).apply(game_prof.overrides)
+end
+
+@[nogc]
+def detect_env_app_id() -> u.ByteSpan
+  v0 = u.getenv("PISCO_APPID")
+  if v0 != nil
+    s = u.span_cstr(v0)
+    if s.len > 0
+      return s
+    end
+  end
+  v1 = u.getenv("STEAM_COMPAT_APP_ID")
+  if v1 != nil
+    s = u.span_cstr(v1)
+    if s.len > 0
+      return s
+    end
+  end
+  v2 = u.getenv("SteamAppId")
+  if v2 != nil
+    s = u.span_cstr(v2)
+    if s.len > 0
+      return s
+    end
+  end
+  u.span_empty()
+end
+
+@[nogc]
+def detect_env_engine() -> u.ByteSpan
+  v = u.getenv("PISCO_ENGINE")
+  if v != nil
+    s = u.span_cstr(v)
+    if s.len > 0
+      return s
+    end
+  end
+  u.span_empty()
+end
+
+@[nogc]
+def bind_profile(profile: t.GameProfile, exe_basename: u.ByteSpan) -> Void
+  g_bound = true
+  g_active_profile = profile
+  g_active_engine = engines.resolve(profile.engine)
+  g_resolved_policy = resolve_policy(g_active_engine, profile)
+  g_active_hooks = compose_hooks(g_active_engine.hooks, profile.hooks)
+  eng_raw = g_active_engine.hooks.on_process_init
+  if eng_raw != nil
+    eng_init = bitcast[@[nogc] Fn(u.ByteSpan) -> Void](eng_raw)
+    eng_init(exe_basename)
+  end
+  game_raw = profile.hooks.on_process_init
+  if game_raw != nil
+    game_init = bitcast[@[nogc] Fn(u.ByteSpan) -> Void](game_raw)
+    game_init(exe_basename)
+  end
+end
+
+@[nogc]
+def set_active_process_with_engine(appid: u.ByteSpan, path_or_name: u.ByteSpan, engine_hint: u.ByteSpan) -> Void
+  base = path_or_name
+  sep = u.last_path_sep(path_or_name.ptr, path_or_name.len)
+  if sep != nil
+    if path_or_name.ptr != nil and sep + 1 <= path_or_name.len
+      base = u.ByteSpan {
+        ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](path_or_name.ptr), sep + 1)),
+        len: path_or_name.len - (sep + 1)
+      }
+    end
+  end
+  n = u.min_usize(base.len, 255)
+  if n > 0 and base.ptr != nil
+    u.copy_bytes(&g_active_exe_buf[0], bitcast[Ptr[U8]](base.ptr), n)
+  end
+  g_active_exe_buf[n] = 0
+  g_active_exe_len = n
+
+  an = u.min_usize(appid.len, 63)
+  if an > 0 and appid.ptr != nil
+    u.copy_bytes(&g_active_appid_buf[0], bitcast[Ptr[U8]](appid.ptr), an)
+  end
+  g_active_appid_buf[an] = 0
+  g_active_appid_len = an
+
+  app_span = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&g_active_appid_buf[0]), len: an }
+  exe_span = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&g_active_exe_buf[0]), len: n }
+  prof = games.resolve(app_span, exe_span)
+  if prof.name.len == 0 and engine_hint.len > 0
+    prof.engine = engines.parse_slug(engine_hint)
+  end
+  bind_profile(prof, exe_span)
+end
+
+@[nogc]
+def set_active_executable(path_or_name: u.ByteSpan) -> Void
+  set_active_process_with_engine(detect_env_app_id(), path_or_name, detect_env_engine())
+end
+
+@[nogc]
+def active_executable() -> u.ByteSpan
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](&g_active_exe_buf[0]), len: g_active_exe_len }
+end
+
+@[nogc]
+def active_app_id() -> u.ByteSpan
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](&g_active_appid_buf[0]), len: g_active_appid_len }
+end
+
+@[nogc]
+def active_profile() -> t.GameProfile
+  if !g_bound
+    return t.default_game_profile()
+  end
+  g_active_profile
+end
+
+@[nogc]
+def active_engine() -> t.EngineProfile
+  if !g_bound
+    return t.default_engine_profile()
+  end
+  g_active_engine
+end
+
+@[nogc]
+def active_policy() -> t.CorePolicy
+  g_resolved_policy
+end
+
+@[nogc]
+def active_flags() -> t.CorePolicy
+  g_resolved_policy
+end
+
+@[nogc]
+def active_hooks() -> t.GameHooks
+  g_active_hooks
+end
+
+@[nogc]
+def resolve_thunk_override(dll_name: u.ByteSpan, func_name: u.ByteSpan) -> Usize?
+  game_raw = g_active_profile.hooks.resolve_thunk
+  if game_raw != nil
+    game_fn = bitcast[@[nogc] Fn(u.ByteSpan, u.ByteSpan) -> Usize?](game_raw)
+    addr = game_fn(dll_name, func_name)
+    if addr != nil
+      return addr
+    end
+  end
+  eng_raw = g_active_engine.hooks.resolve_thunk
+  if eng_raw != nil
+    eng_fn = bitcast[@[nogc] Fn(u.ByteSpan, u.ByteSpan) -> Usize?](eng_raw)
+    addr = eng_fn(dll_name, func_name)
+    if addr != nil
+      return addr
+    end
+  end
+  nil
+end
+
+@[nogc]
+def on_window_create(info: Ptr[t.WindowCreateInfo]) -> Void
+  eng_raw = g_active_engine.hooks.on_window_create
+  if eng_raw != nil
+    eng_fn = bitcast[@[nogc] Fn(Ptr[t.WindowCreateInfo]) -> Void](eng_raw)
+    eng_fn(info)
+  end
+  game_raw = g_active_profile.hooks.on_window_create
+  if game_raw != nil
+    game_fn = bitcast[@[nogc] Fn(Ptr[t.WindowCreateInfo]) -> Void](game_raw)
+    game_fn(info)
+  end
+end
+
+@[nogc]
+def on_window_message(hwnd: Usize, msg: U32, wparam: Usize, lparam: Isize) -> t.WindowMessageResult
+  game_raw = g_active_profile.hooks.on_window_message
+  if game_raw != nil
+    game_fn = bitcast[@[nogc] Fn(Usize, U32, Usize, Isize) -> t.WindowMessageResult](game_raw)
+    res = game_fn(hwnd, msg, wparam, lparam)
+    if res.handled
+      return res
+    end
+  end
+  eng_raw = g_active_engine.hooks.on_window_message
+  if eng_raw != nil
+    eng_fn = bitcast[@[nogc] Fn(Usize, U32, Usize, Isize) -> t.WindowMessageResult](eng_raw)
+    res = eng_fn(hwnd, msg, wparam, lparam)
+    if res.handled
+      return res
+    end
+  end
+  t.WindowMessageResult {}
+end
+
+@[nogc]
+def on_cursor_visibility(core_visible: Bool) -> Bool
+  vis: Bool = core_visible
+  eng_raw = g_active_engine.hooks.on_cursor_visibility
+  if eng_raw != nil
+    eng_fn = bitcast[@[nogc] Fn(Bool) -> Bool?](eng_raw)
+    v = eng_fn(vis)
+    if v != nil
+      vis = v
+    end
+  end
+  game_raw = g_active_profile.hooks.on_cursor_visibility
+  if game_raw != nil
+    game_fn = bitcast[@[nogc] Fn(Bool) -> Bool?](game_raw)
+    v = game_fn(vis)
+    if v != nil
+      vis = v
+    end
+  end
+  vis
+end
+
+@[nogc]
+def on_pointer_confine(info: Ptr[t.PointerConfineInfo]) -> Bool
+  game_raw = g_active_profile.hooks.on_pointer_confine
+  if game_raw != nil
+    game_fn = bitcast[@[nogc] Fn(Ptr[t.PointerConfineInfo]) -> Bool?](game_raw)
+    v = game_fn(info)
+    if v != nil
+      return v
+    end
+  end
+  eng_raw = g_active_engine.hooks.on_pointer_confine
+  if eng_raw != nil
+    eng_fn = bitcast[@[nogc] Fn(Ptr[t.PointerConfineInfo]) -> Bool?](eng_raw)
+    v = eng_fn(info)
+    if v != nil
+      return v
+    end
+  end
+  info.core_decision
+end
+
+@[nogc]
+def resolve_fixes_for_executable(exe_basename: u.ByteSpan) -> t.CorePolicy
+  prof = games.resolve(u.span_empty(), exe_basename)
+  resolve_policy(engines.resolve(prof.engine), prof)
+end

@@ -1,0 +1,423 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unified PE64 execution engine: delegates recursive DLL loading, IAT resolution,
+# DllMain invocation, TEB64/GS setup, and entry point execution to ModuleLoader.
+
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/teb" as teb
+import "ntdll/loader" as loader
+import "ntdll/gui_thunks" as gui_thunks
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/kernel_rpc_thunks" as kernel_rpc_thunks
+import "ntdll/proc_thunks" as proc_thunks
+import "ntdll/crt_win32_thunks" as crt_win32
+import "ntdll/win32_base_thunks" as win32_base
+import "ntdll/win32_deep_thunks" as win32_deep
+import "ntdll/cpu_topology" as cpu_topology
+import "ntdll/seh" as seh
+import "ntdll/wow64" as wow64
+import "ntdll/kuser_shared_data" as kuser_shared_data
+import "ntdll/path" as path_mod
+import "ntdll/rt_hooks" as rt_hooks
+
+const exec_ok: I32 = 0
+const exec_err_unsupported_arch: I32 = -1
+const exec_err_oom: I32 = -2
+const exec_err_pe_failed: I32 = -3
+const exec_err_wow64_failed: I32 = -4
+const exec_err_load_failed: I32 = -5
+
+@[nogc]
+def exec_error_name(rc: I32) -> String
+  match rc
+  when exec_ok
+    return "Ok"
+  when exec_err_unsupported_arch
+    return "UnsupportedArchitecture"
+  when exec_err_oom
+    return "OutOfMemory"
+  when exec_err_pe_failed
+    return "InvalidPe"
+  when exec_err_wow64_failed
+    return "Wow64Failed"
+  when exec_err_load_failed
+    return "LoadFailed"
+  else
+    return "ExecutionFailed"
+  end
+end
+
+@[nogc]
+priv def hook_get_module_file_name_a_impl(h_mod: Usize, buf: Ptr[U8]?, n_size: U32) -> U32
+  win32_deep.thunk_get_module_file_name_a(h_mod, buf, n_size)
+end
+
+@[nogc]
+priv def hook_get_module_file_name_w_impl(h_mod: Usize, buf: Ptr[U16]?, n_size: U32) -> U32
+  crt_win32.thunk_get_module_file_name_w(h_mod, buf, n_size)
+end
+
+@[nogc]
+priv def hook_get_full_path_name_w_impl(
+  file_name: Ptr[U16]?,
+  n_buf: U32,
+  buf: Ptr[U16]?,
+  file_part: Ptr[Ptr[U16]?]?
+) -> U32
+  win32_base.thunk_get_full_path_name_w(file_name, n_buf, buf, file_part)
+end
+
+@[nogc]
+priv def hook_local_free_impl(h_mem: Usize) -> Usize
+  p = win32_deep.thunk_local_free(bitcast[Ptr[Void]?](h_mem))
+  bitcast[Usize](p)
+end
+
+@[nogc]
+def init_runtime_hooks() -> Void
+  os_thunks.init_os_hooks()
+  kernel_rpc_thunks.init_kernel_rpc_hooks()
+  proc_thunks.init_proc_hooks()
+  loader.init_loader_hooks()
+  loader.register_gui_resolver(bitcast[Ptr[Void]?](&gui_thunks.resolve_gui_thunk))
+  rt_hooks.hook_get_module_file_name_a = bitcast[Ptr[Void]?](&hook_get_module_file_name_a_impl)
+  rt_hooks.hook_get_module_file_name_w = bitcast[Ptr[Void]?](&hook_get_module_file_name_w_impl)
+  rt_hooks.hook_get_full_path_name_w = bitcast[Ptr[Void]?](&hook_get_full_path_name_w_impl)
+  rt_hooks.hook_local_free = bitcast[Ptr[Void]?](&hook_local_free_impl)
+end
+
+@[nogc]
+priv def utf16_span_len(ptr: Ptr[U16]?) -> Usize
+  if ptr == nil
+    return 0
+  end
+  p = bitcast[Ptr[U16]](ptr)
+  n: Usize = 0
+  while p[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+priv def build_utf16_env_block_alloc(out_units: Ptr[Usize]) -> Ptr[U16]?
+  env_opt = crt_win32.host_environ()
+  total: Usize = 0
+  if env_opt != nil
+    env_arr = bitcast[Ptr[Ptr[U8]?]](env_opt)
+    idx: Usize = 0
+    while env_arr[idx] != nil
+      entry_z = env_arr[idx]
+      total += u.cstr_len(entry_z) + 1
+      idx += 1
+    end
+  end
+  if total == 0
+    total = 1
+  end
+  total += 1 # double NUL terminator
+
+  buf_opt = u.malloc_z(total * sizeof[U16]())
+  if buf_opt == nil
+    out_units.* = 0
+    return nil
+  end
+  out = bitcast[Ptr[U16]](buf_opt)
+  pos: Usize = 0
+  if env_opt != nil
+    env_arr = bitcast[Ptr[Ptr[U8]?]](env_opt)
+    idx: Usize = 0
+    while env_arr[idx] != nil
+      entry_z = env_arr[idx]
+      slen = u.cstr_len(entry_z)
+      sp = bitcast[Ptr[U8]](entry_z)
+      ci: Usize = 0
+      while ci < slen
+        out[pos] = sp[ci].to_u16
+        pos += 1
+        ci += 1
+      end
+      out[pos] = 0
+      pos += 1
+      idx += 1
+    end
+  end
+  if pos == 0
+    out[pos] = 0
+    pos += 1
+  end
+  out[pos] = 0
+  out_units.* = total
+  bitcast[Ptr[U16]?](out)
+end
+
+@[nogc]
+priv def dirname_span(s: u.ByteSpan) -> u.ByteSpan
+  if s.ptr == nil or s.len == 0
+    return u.span_empty()
+  end
+  p = bitcast[Ptr[U8]](s.ptr)
+  i = s.len
+  while i > 0
+    i -= 1
+    if p[i] == 47
+      if i == 0
+        return u.span_str("/")
+      end
+      return u.ByteSpan { ptr: s.ptr, len: i }
+    end
+  end
+  u.span_str(".")
+end
+
+@[nogc]
+priv def self_exe_dir_alloc(out_len: Ptr[Usize]) -> Ptr[U8]?
+  self_buf = StaticArray[U8, 4096].zero()
+  se_opt = os_thunks.self_exe_path_z(&self_buf[0], 4096)
+  if se_opt != nil
+    dir = dirname_span(se_opt)
+    if dir.ptr != nil and dir.len > 0
+      dup_opt = u.malloc(dir.len + 1)
+      if dup_opt != nil
+        dp = bitcast[Ptr[U8]](dup_opt)
+        u.copy_bytes(dp, bitcast[Ptr[U8]](dir.ptr), dir.len)
+        dp[dir.len] = 0
+        out_len.* = dir.len
+        return bitcast[Ptr[U8]?](dp)
+      end
+    end
+  end
+  if Target.os != "linux"
+    out_len.* = 0
+    return nil
+  end
+  rp = u.realpath("/proc/self/exe".cstr, nil)
+  if rp == nil
+    out_len.* = 0
+    return nil
+  end
+  rplen = u.cstr_len(rp)
+  dir2 = dirname_span(u.ByteSpan { ptr: rp, len: rplen })
+  res_ptr: Ptr[U8]? = nil
+  if dir2.ptr != nil and dir2.len > 0
+    dup2 = u.malloc(dir2.len + 1)
+    if dup2 != nil
+      dp2 = bitcast[Ptr[U8]](dup2)
+      u.copy_bytes(dp2, bitcast[Ptr[U8]](dir2.ptr), dir2.len)
+      dp2[dir2.len] = 0
+      out_len.* = dir2.len
+      res_ptr = bitcast[Ptr[U8]?](dp2)
+    end
+  end
+  u.free(bitcast[Ptr[Void]?](rp))
+  res_ptr
+end
+
+@[nogc]
+priv def add_joined_search_dir(mod_loader: Ptr[loader.ModuleLoader], base: u.ByteSpan, rel: String) -> Bool
+  if base.ptr == nil or base.len == 0
+    return false
+  end
+  need_slash: Usize = 1
+  bp = bitcast[Ptr[U8]](base.ptr)
+  if bp[base.len - 1] == 47
+    need_slash = 0
+  end
+  rel_len = rel.len
+  tot = base.len + need_slash + rel_len
+  buf_opt = u.malloc(tot + 1)
+  if buf_opt == nil
+    return false
+  end
+  buf = bitcast[Ptr[U8]](buf_opt)
+  u.copy_bytes(buf, bp, base.len)
+  pos = base.len
+  if need_slash == 1
+    buf[pos] = 47
+    pos += 1
+  end
+  if rel_len > 0
+    u.copy_bytes(u.ptr_add_u8(buf, pos), rel.cstr, rel_len)
+    pos += rel_len
+  end
+  buf[pos] = 0
+  ok = mod_loader.add_search_dir(u.ByteSpan { ptr: bitcast[Ptr[U8]?](buf), len: pos })
+  u.free(buf_opt)
+  ok
+end
+
+# Map, recursively load PE64 (or PE32 via native WoW64 CS=0x23) dependencies, bind IATs,
+# install TEB/PEB/SEH, and execute natively.
+@[nogc]
+def execute_pe64_image(raw: Ptr[U8]?, raw_len: Usize, exe_dir: u.ByteSpan, out_exit_code: Ptr[U32]) -> I32
+  out_exit_code.* = 0
+  if Target.arch != "x86_64"
+    return exec_err_unsupported_arch
+  end
+
+  init_runtime_hooks()
+
+  hdr_info = pe.parse_pe_headers(raw, raw_len)
+  if hdr_info.status == pe.pe_ok and !hdr_info.is_64bit and hdr_info.machine == pe.machine_i386
+    rc32 = wow64.execute_pe32_image(raw, raw_len, out_exit_code)
+    if rc32 != wow64.wow64_ok
+      return exec_err_wow64_failed
+    end
+    return exec_ok
+  end
+
+  mod_loader = loader.init_module_loader()
+  mod_loader.activate()
+
+  if exe_dir.ptr != nil and exe_dir.len > 0
+    _ = mod_loader.add_search_dir(exe_dir)
+  end
+
+  pfx = path_mod.get_prefix_dir()
+  if pfx.ptr != nil and pfx.len > 0
+    _ = add_joined_search_dir(&mod_loader, pfx, "drive_c/windows/system32")
+  end
+
+  self_dir_len: Usize = 0
+  self_dir_opt = self_exe_dir_alloc(&self_dir_len)
+  if self_dir_opt != nil
+    sd_span = u.ByteSpan { ptr: self_dir_opt, len: self_dir_len }
+    _ = add_joined_search_dir(&mod_loader, sd_span, "../lib/vodka/x86_64-windows")
+    _ = add_joined_search_dir(&mod_loader, sd_span, "../x86_64-windows")
+    _ = add_joined_search_dir(&mod_loader, sd_span, "../../lib/vodka/x86_64-windows")
+    u.free(bitcast[Ptr[Void]?](self_dir_opt))
+  end
+
+  _ = mod_loader.add_search_dir(u.span_str("out/lib/vodka/x86_64-windows"))
+  _ = mod_loader.add_search_dir(u.span_str("../x86_64-windows"))
+
+  # Pre-initialize full PEB64 + RTL_USER_PROCESS_PARAMETERS + PEB_LDR_DATA + TEB64 + GS base before DllMain runs.
+  env_units: Usize = 0
+  env_w_opt = build_utf16_env_block_alloc(&env_units)
+  if env_w_opt == nil
+    mod_loader.deinit()
+    return exec_err_oom
+  end
+
+  cmd_w = os_thunks.thunk_get_command_line_w()
+  cmd_chars = utf16_span_len(bitcast[Ptr[U16]?](cmd_w))
+  img_w = crt_win32.get_module_file_name_w_ptr()
+  img_chars = utf16_span_len(bitcast[Ptr[U16]?](img_w))
+
+  cwd_s = "C:\\windows\\system32\\"
+  cwd_w = StaticArray[U16, 21].zero()
+  ci: Usize = 0
+  while ci < cwd_s.len and ci < 20
+    cwd_w[ci] = cwd_s.cstr[ci].to_u16
+    ci += 1
+  end
+  cwd_w[20] = 0
+
+  ldr_data = teb.PebLdrData64 {}
+  teb.init_peb_ldr_data(&ldr_data)
+  load_list_addr = bitcast[U64](&ldr_data.in_load_order_module_list)
+  mem_list_addr = bitcast[U64](&ldr_data.in_memory_order_module_list)
+  init_list_addr = bitcast[U64](&ldr_data.in_initialization_order_module_list)
+  ldr_data.in_load_order_module_list = teb.ListEntry64 { flink: load_list_addr, blink: load_list_addr }
+  ldr_data.in_memory_order_module_list = teb.ListEntry64 { flink: mem_list_addr, blink: mem_list_addr }
+  ldr_data.in_initialization_order_module_list = teb.ListEntry64 { flink: init_list_addr, blink: init_list_addr }
+
+  proc_params = teb.RtlUserProcessParameters64 {}
+  teb.init_process_parameters(&proc_params)
+  proc_params.current_directory_path = teb.UnicodeString64 {
+    length: (20 * 2).to_u16,
+    maximum_length: (21 * 2).to_u16,
+    pad0: 0,
+    buffer: bitcast[U64](&cwd_w[0])
+  }
+  proc_params.image_path_name = teb.UnicodeString64 {
+    length: (img_chars * 2).to_u16,
+    maximum_length: ((img_chars + 1) * 2).to_u16,
+    pad0: 0,
+    buffer: bitcast[U64](img_w)
+  }
+  proc_params.command_line = teb.UnicodeString64 {
+    length: (cmd_chars * 2).to_u16,
+    maximum_length: ((cmd_chars + 1) * 2).to_u16,
+    pad0: 0,
+    buffer: bitcast[U64](cmd_w)
+  }
+  proc_params.environment = bitcast[U64](env_w_opt)
+  proc_params.environment_size = (env_units * sizeof[U16]()).to_u64
+
+  host_topo = cpu_topology.get_host_topology()
+  host_ncpu: U32 = 4
+  if host_topo.logical_count > 0
+    host_ncpu = host_topo.logical_count
+  end
+  _ = kuser_shared_data.ensure_mapped(host_ncpu)
+
+  fast_peb_lock = teb.RtlCriticalSection64 {}
+  peb_inst = teb.Peb64 {}
+  teb.init_peb64(&peb_inst)
+  peb_inst.ldr = bitcast[U64](&ldr_data)
+  peb_inst.process_parameters = bitcast[U64](&proc_params)
+  peb_inst.process_heap = teb.default_process_heap_handle().to_u64
+  peb_inst.fast_peb_lock = bitcast[U64](&fast_peb_lock)
+  peb_inst.number_of_processors = host_ncpu
+  peb_inst.number_of_heaps = 1
+  peb_inst.maximum_number_of_heaps = 16
+  peb_inst.process_heaps = teb.default_process_heaps_ptr()
+
+  crt_win32.set_current_peb(bitcast[Usize](&peb_inst))
+  crt_win32.set_image_base_lookup(bitcast[Ptr[Void]?](&loader.find_loaded_image_base))
+  os_thunks.set_thread_inherit_peb_tls(bitcast[U64](&peb_inst), mod_loader.tls_array_ptr())
+  os_thunks.set_thread_tls_allocator(bitcast[Ptr[Void]?](&loader.alloc_per_thread_tls_array))
+  os_thunks.set_thread_lifecycle_callbacks(
+    bitcast[Ptr[Void]?](&loader.notify_thread_attach),
+    bitcast[Ptr[Void]?](&loader.notify_thread_detach)
+  )
+  seh.install_signal_handlers()
+
+  stack_anchor: Usize = 0
+  sp_approx = bitcast[Usize](&stack_anchor)
+  stack_top = (sp_approx + 0xFFF) & ~0xFFF.to_usize
+  main_tid = os_thunks.alloc_thread_id()
+  os_thunks.set_current_thread_id(main_tid)
+  os_thunks.set_main_thread_stack_top(stack_top)
+
+  pid_raw = u.getpid()
+  pid_u64: U64 = 1
+  if pid_raw > 1
+    pid_u64 = pid_raw.to_u64
+  end
+  stack_limit: Usize = 0x1000
+  if stack_top > 0x100000
+    stack_limit = stack_top - 0x100000
+  end
+
+  teb_inst = teb.Teb64 {}
+  teb_inst.tib.stack_base = stack_top.to_u64
+  teb_inst.tib.stack_limit = stack_limit.to_u64
+  teb_inst.tib.self_ptr = bitcast[U64](&teb_inst)
+  teb_inst.client_id.unique_process = pid_u64
+  teb_inst.client_id.unique_thread = main_tid.to_u64
+  teb_inst.thread_local_storage_pointer = mod_loader.tls_array_ptr()
+  teb_inst.peb = bitcast[U64](&peb_inst)
+  _ = teb.set_user_gs_base(&teb_inst)
+
+  map_status: I32 = 0
+  main_mod_opt = mod_loader.map_pe_image(u.span_str("main.exe"), raw, raw_len, false, &map_status)
+  if main_mod_opt == nil
+    u.free(bitcast[Ptr[Void]?](env_w_opt))
+    mod_loader.deinit()
+    return exec_err_load_failed
+  end
+
+  main_mod = bitcast[Ptr[loader.LoadedModule]](main_mod_opt)
+  peb_inst.image_base_address = main_mod.base.to_u64
+  os_thunks.set_main_image_base(main_mod.base)
+
+  entry_addr = main_mod.base + main_mod.info.entry_rva.to_usize
+  rc = teb.call_win64_2(entry_addr, bitcast[U64](&peb_inst), 0)
+  u.free(bitcast[Ptr[Void]?](env_w_opt))
+  out_exit_code.* = (rc & 0xFFFFFFFF).to_u32
+  exec_ok
+end

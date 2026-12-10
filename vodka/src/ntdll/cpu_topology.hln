@@ -1,0 +1,862 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Real Host CPUID + XGETBV ISA Detection, Sysfs CPU Topology Parser,
+# and Win32 Affinity / Logical Processor Information / CPU Set Builders.
+
+import "ntdll/nt_util" as u
+import "ntdll/cpu_topology_core" as cpu_core
+
+const max_cpus: Usize = 64
+const max_cores: Usize = 64
+const max_caches: Usize = 256
+const max_packages: Usize = 8
+const max_numa_nodes: Usize = 8
+
+const ltp_pc_smt: U8 = 1
+
+const relation_processor_core: U32 = 0
+const relation_numa_node: U32 = 1
+const relation_cache: U32 = 2
+const relation_processor_package: U32 = 3
+const relation_group: U32 = 4
+const relation_all: U32 = 0xFFFF
+
+const cache_unified: U32 = 0
+const cache_instruction: U32 = 1
+const cache_data: U32 = 2
+const cache_trace: U32 = 3
+
+const core_type_atom: U8 = 0x20
+const core_type_core: U8 = 0x40
+
+const xstate_mask_legacy_fp: U64 = 0x01
+const xstate_mask_legacy_sse: U64 = 0x02
+const xstate_mask_avx: U64 = 0x04
+const xstate_mask_avx512: U64 = 0xE0
+
+const cpu_set_id_base: U32 = 0x100
+const current_thread_pseudo_handle: Usize = 0.to_usize - 2 # (HANDLE)-2
+
+struct CpuIdRegs
+  eax: U32
+  ebx: U32
+  ecx: U32
+  edx: U32
+end
+
+struct XgetbvRegs
+  eax: U32
+  edx: U32
+end
+
+struct CpuIdFeatures
+  vendor_id: StaticArray[U8, 12]
+  max_basic_leaf: U32
+  max_ext_leaf: U32
+  level: U16
+  revision: U16
+  family: U16
+  model: U16
+  stepping: U8
+  leaf1_eax: U32
+  leaf1_ebx: U32
+  leaf1_ecx: U32
+  leaf1_edx: U32
+  leaf7_ebx: U32
+  leaf7_ecx: U32
+  leaf7_edx: U32
+  leaf7_1_eax: U32
+  leaf16_base_mhz: U16
+  leaf16_max_mhz: U16
+  leaf16_bus_mhz: U16
+  leaf1a_core_type: U8
+  leaf1a_native_model_id: U32
+  ext1_ecx: U32
+  ext1_edx: U32
+  xcr0: U64
+
+  @[nogc]
+  def has_osxsave() -> Bool
+    cpu_core.cpu_has_osxsave(@leaf1_ecx)
+  end
+
+  @[nogc]
+  def has_avx_os_state() -> Bool
+    cpu_core.cpu_has_avx_os(@leaf1_ecx, @xcr0)
+  end
+
+  @[nogc]
+  def has_avx512_os_state() -> Bool
+    cpu_core.cpu_has_avx512_os(@leaf1_ecx, @xcr0)
+  end
+
+  @[nogc]
+  def is_hybrid() -> Bool
+    (@leaf7_edx & (1.to_u32 << 15)) != 0
+  end
+
+  @[nogc]
+  def has_sha_ni() -> Bool
+    (@leaf7_ebx & (1.to_u32 << 29)) != 0
+  end
+
+  @[nogc]
+  def has_avx_vnni() -> Bool
+    (@leaf7_1_eax & (1.to_u32 << 4)) != 0 and self.has_avx_os_state()
+  end
+end
+
+@[nogc]
+def default_cpuid_features() -> CpuIdFeatures
+  CpuIdFeatures {
+    level: 6.to_u16,
+    revision: 1.to_u16,
+    family: 6.to_u16,
+    stepping: 1.to_u8,
+    xcr0: xstate_mask_legacy_fp | xstate_mask_legacy_sse | xstate_mask_avx
+  }
+end
+
+@[cfg(arch = "x86_64")]
+@[nogc]
+def cpuid_raw(leaf: U32, subleaf: U32) -> CpuIdRegs
+  asm[CpuIdRegs]("cpuid", "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", leaf, subleaf)
+end
+
+@[cfg(arch = "x86")]
+@[nogc]
+def cpuid_raw(leaf: U32, subleaf: U32) -> CpuIdRegs
+  asm[CpuIdRegs]("xchg %%ebx, %1; cpuid; xchg %%ebx, %1", "={eax},=r,={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}", leaf, subleaf)
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "x86")))]
+@[nogc]
+def cpuid_raw(_leaf: U32, _subleaf: U32) -> CpuIdRegs
+  CpuIdRegs {}
+end
+
+@[cfg(any(arch = "x86_64", arch = "x86"))]
+@[nogc]
+def xgetbv(xcr: U32) -> U64
+  r = asm[XgetbvRegs]("xgetbv", "={eax},={edx},{ecx},~{dirflag},~{fpsr},~{flags}", xcr)
+  r.eax.to_u64 | (r.edx.to_u64 << 32)
+end
+
+@[cfg(not(any(arch = "x86_64", arch = "x86")))]
+@[nogc]
+def xgetbv(_xcr: U32) -> U64
+  0
+end
+
+g_cpu_probed: U32 = 0
+g_cpu_info: CpuIdFeatures = CpuIdFeatures {}
+
+@[nogc]
+def probe_host_cpu_info() -> CpuIdFeatures
+  if (&g_cpu_probed).atomic_load(u.ord_acquire) == 2
+    return g_cpu_info
+  end
+  info = default_cpuid_features()
+  if Target.arch == "x86_64" or Target.arch == "x86"
+    l0 = cpuid_raw(0, 0)
+    info.max_basic_leaf = l0.eax
+    u.write_u32_le(&info.vendor_id[0], 0, l0.ebx)
+    u.write_u32_le(&info.vendor_id[0], 4, l0.edx)
+    u.write_u32_le(&info.vendor_id[0], 8, l0.ecx)
+
+    l1 = cpuid_raw(1, 0)
+    sig = cpu_core.cpu_parse_signature(l1.eax)
+    info.level = sig.level
+    info.revision = sig.revision
+    info.family = sig.family
+    info.model = sig.model
+    info.stepping = sig.stepping
+    info.leaf1_eax = l1.eax
+    info.leaf1_ebx = l1.ebx
+    info.leaf1_ecx = l1.ecx
+    info.leaf1_edx = l1.edx
+
+    if l0.eax >= 7
+      l7 = cpuid_raw(7, 0)
+      info.leaf7_ebx = l7.ebx
+      info.leaf7_ecx = l7.ecx
+      info.leaf7_edx = l7.edx
+      if l7.eax >= 1
+        l7_1 = cpuid_raw(7, 1)
+        info.leaf7_1_eax = l7_1.eax
+      end
+    end
+
+    if l0.eax >= 0x16
+      l16 = cpuid_raw(0x16, 0)
+      info.leaf16_base_mhz = (l16.eax & 0xFFFF).to_u16
+      info.leaf16_max_mhz = (l16.ebx & 0xFFFF).to_u16
+      info.leaf16_bus_mhz = (l16.ecx & 0xFFFF).to_u16
+    end
+
+    if l0.eax >= 0x1A
+      l1a = cpuid_raw(0x1A, 0)
+      info.leaf1a_core_type = (l1a.eax >> 24).to_u8
+      info.leaf1a_native_model_id = l1a.eax & 0x00FFFFFF
+    end
+
+    le0 = cpuid_raw(0x80000000.to_u32, 0)
+    info.max_ext_leaf = le0.eax
+    if le0.eax >= 0x80000001.to_u32
+      le1 = cpuid_raw(0x80000001.to_u32, 0)
+      info.ext1_ecx = le1.ecx
+      info.ext1_edx = le1.edx
+    end
+
+    info.xcr0 = 0
+    if (l1.ecx & (1.to_u32 << 27)) != 0
+      info.xcr0 = xgetbv(0)
+    end
+  end
+  g_cpu_info = info
+  (&g_cpu_probed).atomic_store(2, u.ord_release)
+  g_cpu_info
+end
+
+@[nogc]
+def eval_processor_feature(cpu: CpuIdFeatures, feature: U32) -> I32
+  cpu_core.cpu_eval_feature(cpu.leaf1_ecx, cpu.leaf1_edx, cpu.leaf7_ebx, cpu.ext1_edx, cpu.xcr0, feature)
+end
+
+@[nogc]
+def get_enabled_xstate_features(cpu: CpuIdFeatures) -> U64
+  cpu_core.cpu_enabled_xstate(cpu.leaf1_ecx, cpu.leaf1_edx, cpu.leaf7_ebx, cpu.xcr0)
+end
+
+@[nogc]
+def parse_cpu_list(text: u.ByteSpan) -> U64
+  cpu_core.cpu_parse_list(text.ptr, text.len)
+end
+
+@[nogc]
+def parse_cache_size(text: u.ByteSpan) -> U32
+  cpu_core.cpu_parse_cache_size(text.ptr, text.len)
+end
+
+@[nogc]
+def parse_cache_type(text: u.ByteSpan) -> U32
+  cpu_core.cpu_parse_cache_type(text.ptr, text.len)
+end
+
+@[nogc]
+def sb_append_bytes(buf: Ptr[U8], pos: Usize, cap: Usize, src: Ptr[U8]?, len: Usize) -> Usize?
+  if pos + len + 1 > cap
+    return nil
+  end
+  if len > 0 and src != nil
+    u.copy_bytes(u.ptr_add_u8(buf, pos), bitcast[Ptr[U8]](src), len)
+  end
+  pos + len
+end
+
+@[nogc]
+def sb_append_str(buf: Ptr[U8], pos: Usize, cap: Usize, s: String) -> Usize?
+  sb_append_bytes(buf, pos, cap, bitcast[Ptr[U8]?](s.cstr), s.len)
+end
+
+@[nogc]
+def sb_append_u32(buf: Ptr[U8], pos: Usize, cap: Usize, val: U32) -> Usize?
+  tmp = StaticArray[U8, 16].zero()
+  n: Usize = 0
+  v = val
+  if v == 0
+    tmp[0] = 48
+    n = 1
+  else
+    while v > 0 and n < 16
+      tmp[n] = (48 + (v % 10)).to_u8
+      n += 1
+      v /= 10
+    end
+  end
+  if pos + n + 1 > cap
+    return nil
+  end
+  p = pos
+  while n > 0
+    n -= 1
+    buf[p] = tmp[n]
+    p += 1
+  end
+  p
+end
+
+@[nogc]
+def build_root_rel_path(buf: Ptr[U8], cap: Usize, root: u.ByteSpan, rel: String) -> Bool
+  p0 = sb_append_bytes(buf, 0, cap, root.ptr, root.len)
+  if p0 == nil
+    return false
+  end
+  p1 = sb_append_str(buf, p0, cap, rel)
+  if p1 == nil
+    return false
+  end
+  buf[p1] = 0
+  true
+end
+
+@[nogc]
+def build_cpu_path_2(
+  buf: Ptr[U8],
+  cap: Usize,
+  root: u.ByteSpan,
+  cpu_idx: U32,
+  mid: String,
+  idx2: U32,
+  has_idx2: Bool,
+  tail: String
+) -> Bool
+  p: Usize = 0
+  p0 = sb_append_bytes(buf, p, cap, root.ptr, root.len)
+  if p0 == nil
+    return false
+  end
+  p = p0
+  p1 = sb_append_str(buf, p, cap, "/devices/system/cpu/cpu")
+  if p1 == nil
+    return false
+  end
+  p = p1
+  p2 = sb_append_u32(buf, p, cap, cpu_idx)
+  if p2 == nil
+    return false
+  end
+  p = p2
+  p3 = sb_append_str(buf, p, cap, mid)
+  if p3 == nil
+    return false
+  end
+  p = p3
+  if has_idx2
+    p4 = sb_append_u32(buf, p, cap, idx2)
+    if p4 == nil
+      return false
+    end
+    p = p4
+  end
+  p5 = sb_append_str(buf, p, cap, tail)
+  if p5 == nil
+    return false
+  end
+  p = p5
+  buf[p] = 0
+  true
+end
+
+@[nogc]
+def read_small_file(path_z: Ptr[U8], buf: Ptr[U8], cap: Usize) -> u.ByteSpan?
+  fd = u.open(path_z, 0x80000, 0) # O_RDONLY | O_CLOEXEC
+  if fd < 0
+    return nil
+  end
+  n = u.read(fd, buf, cap)
+  _ = u.close(fd)
+  if n < 0
+    return nil
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](buf), len: n.to_usize }
+end
+
+@[nogc]
+def parse_u32_file(path_z: Ptr[U8]) -> U32?
+  buf = StaticArray[U8, 64].zero()
+  sp = read_small_file(path_z, &buf[0], 64)
+  if sp == nil
+    return nil
+  end
+  t = u.trim_ws(sp)
+  u.parse_u32(t.ptr, t.len)
+end
+
+@[nogc]
+def read_cpu_attr_str(out_buf: Ptr[U8], cap: Usize, root: u.ByteSpan, cpu: U32, mid: String, idx2: U32, has_idx2: Bool, tail: String) -> u.ByteSpan?
+  pbuf = StaticArray[U8, 512].zero()
+  if !build_cpu_path_2(&pbuf[0], 512, root, cpu, mid, idx2, has_idx2, tail)
+    return nil
+  end
+  read_small_file(&pbuf[0], out_buf, cap)
+end
+
+@[nogc]
+def read_cpu_attr_u32(root: u.ByteSpan, cpu: U32, mid: String, idx2: U32, has_idx2: Bool, tail: String) -> U32?
+  pbuf = StaticArray[U8, 512].zero()
+  if !build_cpu_path_2(&pbuf[0], 512, root, cpu, mid, idx2, has_idx2, tail)
+    return nil
+  end
+  parse_u32_file(&pbuf[0])
+end
+
+@[nogc]
+def build_fallback_topology(cpu_count_raw: U32) -> cpu_core.HTopology
+  topo = cpu_core.HTopology {}
+  cpu_core.cpu_build_fallback_topology(&topo, cpu_count_raw)
+  topo
+end
+
+@[nogc]
+def parse_from_sysfs(sysfs_root: u.ByteSpan, fallback_cpu_count: U32) -> cpu_core.HTopology
+  topo = cpu_core.HTopology {}
+  tmp = StaticArray[U8, 256].zero()
+  pbuf = StaticArray[U8, 512].zero()
+
+  p_core_mask: U64 = 0
+  if build_root_rel_path(&pbuf[0], 512, sysfs_root, "/devices/cpu_core/cpus")
+    sp = read_small_file(&pbuf[0], &tmp[0], 256)
+    if sp != nil
+      p_core_mask = parse_cpu_list(sp)
+    end
+  end
+  e_core_mask: U64 = 0
+  if build_root_rel_path(&pbuf[0], 512, sysfs_root, "/devices/cpu_atom/cpus")
+    sp = read_small_file(&pbuf[0], &tmp[0], 256)
+    if sp != nil
+      e_core_mask = parse_cpu_list(sp)
+    end
+  end
+  topo.is_hybrid = p_core_mask != 0 and e_core_mask != 0
+
+  # Identify hybrid P-core vs E-core efficiency classes for Win32 thread scheduling.
+  cpu_idx: U32 = 0
+  while cpu_idx < max_cpus.to_u32
+    if !build_cpu_path_2(&pbuf[0], 512, sysfs_root, cpu_idx, "/topology", 0, false, "")
+      cpu_idx += 1
+      next
+    end
+    if u.access(&pbuf[0], 0) != 0
+      cpu_idx += 1
+      next
+    end
+    on_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/online", 0, false, "")
+    if on_opt != nil and on_opt == 0
+      cpu_idx += 1
+      next
+    end
+
+    cid_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/topology/core_id", 0, false, "")
+    core_id: U16 = cpu_idx.to_u16
+    if cid_opt != nil
+      core_id = cid_opt.to_u16
+    end
+    pkg_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/topology/physical_package_id", 0, false, "")
+    pkg_id: U16 = 0
+    if pkg_opt != nil
+      pkg_id = pkg_opt.to_u16
+    end
+    cl_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/topology/cluster_id", 0, false, "")
+    cluster_id: U16 = 0
+    if cl_opt != nil
+      cluster_id = cl_opt.to_u16
+    end
+
+    bit: U64 = 1.to_u64 << cpu_idx.to_u64
+    sib_mask: U64 = bit
+    sib_sp = read_cpu_attr_str(&tmp[0], 256, sysfs_root, cpu_idx, "/topology/thread_siblings_list", 0, false, "")
+    if sib_sp != nil
+      sib_mask = parse_cpu_list(sib_sp)
+    end
+    if sib_mask == 0
+      sib_mask = bit
+    end
+
+    numa_node: U8 = 0
+    n_idx: U32 = 0
+    while n_idx < max_numa_nodes.to_u32
+      if !build_cpu_path_2(&pbuf[0], 512, sysfs_root, cpu_idx, "/node", n_idx, true, "")
+        break
+      end
+      if u.access(&pbuf[0], 0) == 0
+        numa_node = n_idx.to_u8
+        break
+      end
+      n_idx += 1
+    end
+
+    eff_class: U8 = 0
+    sched_class: U8 = 128
+    if topo.is_hybrid
+      if (p_core_mask & bit) != 0
+        eff_class = 1
+        sched_class = 128
+      else
+        eff_class = 0
+        sched_class = 64
+      end
+    end
+
+    topo.cpus[topo.logical_count.to_usize] = cpu_core.HLogicalCpu {
+      thread_siblings_mask: sib_mask,
+      core_id: core_id,
+      package_id: pkg_id,
+      cluster_id: cluster_id,
+      id: cpu_idx.to_u8,
+      numa_node: numa_node,
+      efficiency_class: eff_class,
+      scheduling_class: sched_class,
+      online: true
+    }
+    topo.logical_count += 1
+    topo.all_online_mask |= bit
+
+    c_idx: U32 = 0
+    while c_idx < 8
+      lvl_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/cache/index", c_idx, true, "/level")
+      if lvl_opt == nil
+        break
+      end
+      level = lvl_opt
+      mut_ctype: U32 = cache_unified
+      ct_sp = read_cpu_attr_str(&tmp[0], 256, sysfs_root, cpu_idx, "/cache/index", c_idx, true, "/type")
+      if ct_sp != nil
+        mut_ctype = parse_cache_type(ct_sp)
+      end
+      mut_sz: U32 = 32768
+      sz_sp = read_cpu_attr_str(&tmp[0], 256, sysfs_root, cpu_idx, "/cache/index", c_idx, true, "/size")
+      if sz_sp != nil
+        mut_sz = parse_cache_size(sz_sp)
+      end
+      ls_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/cache/index", c_idx, true, "/coherency_line_size")
+      line_size: U16 = 64
+      if ls_opt != nil
+        line_size = ls_opt.to_u16
+      end
+      ways_opt = read_cpu_attr_u32(sysfs_root, cpu_idx, "/cache/index", c_idx, true, "/ways_of_associativity")
+      ways: U8 = 8
+      if ways_opt != nil
+        if ways_opt == 0 or ways_opt > 0xFF
+          ways = 0xFF
+        else
+          ways = ways_opt.to_u8
+        end
+      end
+      mut_shared: U64 = sib_mask
+      sh_sp = read_cpu_attr_str(&tmp[0], 256, sysfs_root, cpu_idx, "/cache/index", c_idx, true, "/shared_cpu_list")
+      if sh_sp != nil
+        mut_shared = parse_cpu_list(sh_sp)
+      end
+      mut_lvl = level
+      if mut_lvl > 0xFF
+        mut_lvl = 0xFF
+      end
+      cpu_core.cpu_add_unique_cache(&topo, mut_lvl.to_u8, mut_ctype, ways, line_size, mut_sz, mut_shared)
+      c_idx += 1
+    end
+    cpu_idx += 1
+  end
+
+  if topo.logical_count == 0
+    return build_fallback_topology(fallback_cpu_count)
+  end
+  cpu_core.cpu_finalize_topology(&topo)
+  topo
+end
+
+@[nogc]
+def get_thread_affinity_mask_linux(tid: I32) -> U64?
+  if Target.os != "linux"
+    return nil
+  end
+  set = StaticArray[U64, 16].zero()
+  if u.sched_getaffinity(tid, 128, bitcast[Ptr[Void]](&set[0])) != 0
+    return nil
+  end
+  set[0]
+end
+
+@[nogc]
+def set_thread_affinity_mask_linux(tid: I32, mask: U64) -> Bool
+  if Target.os != "linux"
+    return true
+  end
+  if mask == 0
+    return false
+  end
+  set = StaticArray[U64, 16].zero()
+  set[0] = mask
+  u.sched_setaffinity(tid, 128, bitcast[Ptr[Void]](&set[0])) == 0
+end
+
+@[nogc]
+def get_current_cpu_linux() -> U32
+  c = u.sched_getcpu()
+  if c >= 0
+    return c.to_u32
+  end
+  0
+end
+
+@[nogc]
+def fallback_online_cpu_count() -> U32
+  mask = get_thread_affinity_mask_linux(0)
+  if mask != nil
+    n = cpu_core.popcount_u64(mask)
+    if n > 0
+      return n
+    end
+  end
+  4
+end
+
+g_topo_state: U32 = 0
+g_host_topo: cpu_core.HTopology = cpu_core.HTopology {}
+
+@[nogc]
+def get_host_topology() -> Ptr[cpu_core.HTopology]
+  if (&g_topo_state).atomic_load(u.ord_acquire) == 2
+    return &g_host_topo
+  end
+  if (&g_topo_state).atomic_cas(0, 1, u.ord_acq_rel, u.ord_acquire)
+    g_host_topo = parse_from_sysfs(u.span_str("/sys"), fallback_online_cpu_count())
+    (&g_topo_state).atomic_store(2, u.ord_release)
+    return &g_host_topo
+  end
+  while (&g_topo_state).atomic_load(u.ord_acquire) != 2
+    Atomic.pause()
+  end
+  &g_host_topo
+end
+
+@[repr(C)]
+struct GroupAffinity
+  mask: U64
+  group: U16
+  reserved: StaticArray[U16, 3]
+end
+
+@[repr(C)]
+struct ProcessorRelationshipEx
+  relationship: U32
+  size: U32
+  flags: U8
+  efficiency_class: U8
+  reserved: StaticArray[U8, 20]
+  group_count: U16
+  group_mask: GroupAffinity
+end
+
+@[repr(C)]
+struct NumaNodeRelationshipEx
+  relationship: U32
+  size: U32
+  node_number: U32
+  reserved: StaticArray[U8, 18]
+  group_count: U16
+  group_mask: GroupAffinity
+end
+
+@[repr(C)]
+struct CacheRelationshipEx
+  relationship: U32
+  size: U32
+  level: U8
+  associativity: U8
+  line_size: U16
+  cache_size: U32
+  cache_type: U32
+  reserved: StaticArray[U8, 18]
+  group_count: U16
+  group_mask: GroupAffinity
+end
+
+@[repr(C)]
+struct ProcessorGroupInfo
+  maximum_processor_count: U8
+  active_processor_count: U8
+  reserved: StaticArray[U8, 38]
+  active_processor_mask: U64
+end
+
+@[repr(C)]
+struct GroupRelationshipEx
+  relationship: U32
+  size: U32
+  maximum_group_count: U16
+  active_group_count: U16
+  reserved: StaticArray[U8, 20]
+  group_info: ProcessorGroupInfo
+end
+
+@[repr(C)]
+struct CacheDescriptorLegacy
+  level: U8
+  associativity: U8
+  line_size: U16
+  size: U32
+  cache_type: U32
+end
+
+@[repr(C)]
+struct SystemLogicalProcessorInformation
+  processor_mask: U64
+  relationship: U32
+  pad0: U32
+  data: StaticArray[U8, 16]
+end
+
+@[repr(C)]
+struct SystemCpuSetInformation
+  size: U32
+  set_type: U32
+  id: U32
+  group: U16
+  logical_processor_index: U8
+  core_index: U8
+  last_level_cache_index: U8
+  numa_node_index: U8
+  efficiency_class: U8
+  all_flags: U8
+  scheduling_class: U8
+  reserved: StaticArray[U8, 3]
+  allocation_tag: U64
+end
+
+static_assert(sizeof[GroupAffinity]() == 16, "GroupAffinity must be 16 bytes")
+static_assert(sizeof[ProcessorRelationshipEx]() == 48, "ProcessorRelationshipEx must be 48 bytes")
+static_assert(sizeof[NumaNodeRelationshipEx]() == 48, "NumaNodeRelationshipEx must be 48 bytes")
+static_assert(sizeof[CacheRelationshipEx]() == 56, "CacheRelationshipEx must be 56 bytes")
+static_assert(sizeof[GroupRelationshipEx]() == 80, "GroupRelationshipEx must be 80 bytes")
+static_assert(sizeof[SystemLogicalProcessorInformation]() == 32, "SystemLogicalProcessorInformation must be 32 bytes")
+static_assert(sizeof[SystemCpuSetInformation]() == 32, "SystemCpuSetInformation must be 32 bytes")
+
+@[repr(U8)]
+enum WriteStatus
+  ok = 0
+  insufficient_buffer = 1
+end
+
+@[nogc]
+def write_logical_processor_info_ex(topo: Ptr[cpu_core.HTopology], rel_type: U32, buf_opt: Ptr[U8]?, ret_len: Ptr[U32]) -> WriteStatus
+  rc = cpu_core.cpu_write_logical_info_ex(topo, rel_type, buf_opt, ret_len)
+  if rc == 0
+    return WriteStatus.ok
+  end
+  WriteStatus.insufficient_buffer
+end
+
+@[nogc]
+def write_logical_processor_info(topo: Ptr[cpu_core.HTopology], buf_opt: Ptr[U8]?, ret_len: Ptr[U32]) -> WriteStatus
+  rc = cpu_core.cpu_write_logical_info(topo, buf_opt, ret_len)
+  if rc == 0
+    return WriteStatus.ok
+  end
+  WriteStatus.insufficient_buffer
+end
+
+@[nogc]
+def write_system_cpuset_info(topo: Ptr[cpu_core.HTopology], buf_opt: Ptr[U8]?, buf_len: U32, ret_len: Ptr[U32]) -> WriteStatus
+  rc = cpu_core.cpu_write_cpuset_info(topo, buf_opt, buf_len, ret_len)
+  if rc == 0
+    return WriteStatus.ok
+  end
+  WriteStatus.insufficient_buffer
+end
+
+@[nogc]
+def cpuset_ids_to_mask(topo: Ptr[cpu_core.HTopology], ids: Ptr[U32]?, count: Usize) -> U64?
+  mask: U64 = 0
+  if !cpu_core.cpu_set_ids_to_mask(topo, ids, count, &mask)
+    return nil
+  end
+  mask
+end
+
+g_process_default_cpuset_mask: U64 = 0
+
+@[nogc]
+def set_thread_affinity_mask(h_thread: Usize, mask: Usize) -> Usize?
+  if mask == 0
+    return nil
+  end
+  topo = get_host_topology()
+  allowed_opt = get_thread_affinity_mask_linux(0)
+  allowed: U64 = topo.all_online_mask
+  if allowed_opt != nil
+    allowed = allowed_opt
+  end
+  prev_mask = (allowed & 0xFFFFFFFFFFFFFFFF.to_u64).to_usize
+  effective = mask.to_u64 & topo.all_online_mask
+  if effective == 0
+    return nil
+  end
+  if h_thread == 0 or h_thread == current_thread_pseudo_handle or h_thread == 0x4F10
+    _ = set_thread_affinity_mask_linux(0, effective)
+  end
+  if prev_mask != 0
+    return prev_mask
+  end
+  1
+end
+
+@[nogc]
+def get_process_affinity_mask(proc_mask: Ptr[Usize]?, sys_mask: Ptr[Usize]?) -> Bool
+  topo = get_host_topology()
+  s_mask: U64 = topo.all_online_mask
+  if s_mask == 0
+    s_mask = 1
+  end
+  raw_opt = get_thread_affinity_mask_linux(0)
+  raw_proc: U64 = s_mask
+  if raw_opt != nil
+    raw_proc = raw_opt
+  end
+  p_mask: U64 = s_mask
+  if (raw_proc & s_mask) != 0
+    p_mask = raw_proc & s_mask
+  end
+  if proc_mask != nil
+    proc_mask.* = p_mask.to_usize
+  end
+  if sys_mask != nil
+    sys_mask.* = s_mask.to_usize
+  end
+  true
+end
+
+@[nogc]
+def set_process_default_cpusets(ids_opt: Ptr[U32]?, count: U32) -> Bool
+  topo = get_host_topology()
+  if ids_opt == nil or count == 0
+    (&g_process_default_cpuset_mask).atomic_store(topo.all_online_mask, u.ord_release)
+    _ = set_thread_affinity_mask_linux(0, topo.all_online_mask)
+    return true
+  end
+  mask = cpuset_ids_to_mask(topo, ids_opt, count.to_usize)
+  if mask == nil or mask == 0
+    return false
+  end
+  (&g_process_default_cpuset_mask).atomic_store(mask, u.ord_release)
+  _ = set_thread_affinity_mask_linux(0, mask)
+  true
+end
+
+@[nogc]
+def set_thread_selected_cpusets(h_thread: Usize, ids_opt: Ptr[U32]?, count: U32) -> Bool
+  topo = get_host_topology()
+  target_mask: U64 = 0
+  if ids_opt == nil or count == 0
+    proc_def = (&g_process_default_cpuset_mask).atomic_load(u.ord_acquire)
+    if proc_def != 0
+      target_mask = proc_def
+    else
+      target_mask = topo.all_online_mask
+    end
+  else
+    m = cpuset_ids_to_mask(topo, ids_opt, count.to_usize)
+    if m == nil
+      return false
+    end
+    target_mask = m
+  end
+  if target_mask == 0
+    return false
+  end
+  if h_thread == 0 or h_thread == current_thread_pseudo_handle or h_thread == 0x4F10
+    _ = set_thread_affinity_mask_linux(0, target_mask)
+  end
+  true
+end

@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Legacy ANSI NetShare / NetServer API (svrapi.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const nerr_success: U32 = 0
+const error_invalid_level: U32 = 124
+const error_more_data: U32 = 234
+const nerr_duplicate_share: U32 = 2118
+const nerr_buf_too_small: U32 = 2123
+const nerr_net_name_not_found: U32 = 2310
+
+const lm20_nnlen: Usize = 12
+const cnlen: Usize = 15
+const shpwlen: Usize = 8
+const max_shares: Usize = 16
+
+@[repr(C)]
+struct ShareInfo1
+  shi1_netname: StaticArray[U8, 13]
+  shi1_pad1: U8
+  shi1_type: U16
+  shi1_remark: Ptr[U8]?
+end
+
+@[repr(C)]
+struct ShareInfo50
+  shi50_netname: StaticArray[U8, 13]
+  shi50_type: U8
+  shi50_flags: U16
+  shi50_remark: Ptr[U8]?
+  shi50_path: Ptr[U8]?
+  shi50_rw_password: StaticArray[U8, 9]
+  shi50_ro_password: StaticArray[U8, 9]
+end
+
+@[repr(C)]
+struct ServerInfo1
+  sv1_name: StaticArray[U8, 16]
+  sv1_version_major: U8
+  sv1_version_minor: U8
+  sv1_type: U32
+  sv1_comment: Ptr[U8]?
+end
+
+struct LegacyShare
+  active: Bool
+  name: StaticArray[U8, 13]
+  name_len: Usize
+  remark: StaticArray[U8, 64]
+  path: StaticArray[U8, 128]
+  stype: U8
+  flags: U16
+end
+
+g_init: Bool = false
+g_shares: StaticArray[LegacyShare, 16] = StaticArray[LegacyShare, 16].zero()
+g_server_comment: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+
+@[nogc]
+def ensure_init() -> Void
+  if g_init
+    return
+  end
+  g_init = true
+  _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&g_server_comment[0]), 16, "Vodka LAN")
+
+  g_shares[0].active = true
+  g_shares[0].name_len = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&g_shares[0].name[0]), 13, "IPC$")
+  _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&g_shares[0].remark[0]), 64, "Remote IPC")
+  g_shares[0].stype = 3
+
+  g_shares[1].active = true
+  g_shares[1].name_len = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&g_shares[1].name[0]), 13, "C$")
+  _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&g_shares[1].remark[0]), 64, "System Drive")
+  _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&g_shares[1].path[0]), 128, "C:\\")
+  g_shares[1].stype = 0
+end
+
+@[nogc]
+def find_by_name(netname: Ptr[U8]) -> Usize?
+  nlen = utf16.len_a(netname)
+  i: Usize = 0
+  while i < max_shares
+    s = &g_shares[i]
+    if s.active and utf16.eql_ascii_ignore_case(&s.name[0], s.name_len, netname, nlen)
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def write_share_info(s: Ptr[LegacyShare], s_level: I16, dst_ptr: Usize, index: Usize) -> Void
+  if s_level == 1
+    arr = bitcast[Ptr[ShareInfo1]](dst_ptr)
+    arr[index] = ShareInfo1 {
+      shi1_netname: s.name,
+      shi1_pad1: 0,
+      shi1_type: s.stype.to_u16,
+      shi1_remark: bitcast[Ptr[U8]?](&s.remark[0])
+    }
+  else
+    arr = bitcast[Ptr[ShareInfo50]](dst_ptr)
+    arr[index] = ShareInfo50 {
+      shi50_netname: s.name,
+      shi50_type: s.stype,
+      shi50_flags: s.flags,
+      shi50_remark: bitcast[Ptr[U8]?](&s.remark[0]),
+      shi50_path: bitcast[Ptr[U8]?](&s.path[0]),
+      shi50_rw_password: StaticArray[U8, 9].zero(),
+      shi50_ro_password: StaticArray[U8, 9].zero()
+    }
+  end
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("NetShareAdd")]
+@[callconv("winapi")]
+@[nogc]
+def exp_net_share_add(
+  _srv: Ptr[U8]?,
+  s_level: I16,
+  pb_buffer: Ptr[Void]?,
+  cb_buffer: U16,
+) -> U32
+  ensure_init()
+  if s_level != 50
+    return error_invalid_level
+  end
+  if pb_buffer == nil
+    return abi.error_invalid_parameter
+  end
+  if cb_buffer.to_usize < sizeof[ShareInfo50]()
+    return nerr_buf_too_small
+  end
+  info = bitcast[Ptr[ShareInfo50]](pb_buffer)
+  name_ptr = &info.shi50_netname[0]
+  nlen = utf16.len_a(name_ptr)
+  if nlen == 0 or nlen > lm20_nnlen
+    return abi.error_invalid_parameter
+  end
+  if find_by_name(name_ptr) != nil
+    return nerr_duplicate_share
+  end
+  i: Usize = 0
+  while i < max_shares
+    if not g_shares[i].active
+      slot = &g_shares[i]
+      slot.* = LegacyShare {
+        active: true,
+        name: StaticArray[U8, 13].zero(),
+        name_len: 0,
+        remark: StaticArray[U8, 64].zero(),
+        path: StaticArray[U8, 128].zero(),
+        stype: info.shi50_type,
+        flags: info.shi50_flags
+      }
+      slot.name_len = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&slot.name[0]), 13, bitcast[Ptr[U8]?](name_ptr), nlen)
+      _ = fu.copy_cstr_z(bitcast[Ptr[U8]?](&slot.remark[0]), 64, info.shi50_remark)
+      _ = fu.copy_cstr_z(bitcast[Ptr[U8]?](&slot.path[0]), 128, info.shi50_path)
+      return nerr_success
+    end
+    i += 1
+  end
+  abi.error_not_enough_memory
+end
+
+@[export("NetShareDel")]
+@[callconv("winapi")]
+@[nogc]
+def exp_net_share_del(_srv: Ptr[U8]?, psz_netname: Ptr[U8]?, us_reserved: U16) -> U32
+  ensure_init()
+  if us_reserved != 0 or psz_netname == nil
+    return abi.error_invalid_parameter
+  end
+  idx_opt = find_by_name(bitcast[Ptr[U8]](psz_netname))
+  if idx_opt == nil
+    return nerr_net_name_not_found
+  end
+  g_shares[idx_opt] = LegacyShare {
+    active: false,
+    name: StaticArray[U8, 13].zero(),
+    name_len: 0,
+    remark: StaticArray[U8, 64].zero(),
+    path: StaticArray[U8, 128].zero(),
+    stype: 0,
+    flags: 0
+  }
+  nerr_success
+end
+
+@[export("NetShareEnum")]
+@[callconv("winapi")]
+@[nogc]
+def exp_net_share_enum(
+  _srv: Ptr[U8]?,
+  s_level: I16,
+  pb_buffer: Ptr[Void]?,
+  cb_buffer: U16,
+  pc_entries_read: Ptr[U16]?,
+  pc_total_avail: Ptr[U16]?,
+) -> U32
+  ensure_init()
+  if pc_entries_read == nil or pc_total_avail == nil
+    return abi.error_invalid_parameter
+  end
+  if s_level != 1 and s_level != 50
+    return error_invalid_level
+  end
+  er = bitcast[Ptr[U16]](pc_entries_read)
+  ta = bitcast[Ptr[U16]](pc_total_avail)
+
+  total: U16 = 0
+  i: Usize = 0
+  while i < max_shares
+    if g_shares[i].active
+      total += 1
+    end
+    i += 1
+  end
+  ta.* = total
+
+  elem_size = sizeof[ShareInfo50]()
+  if s_level == 1
+    elem_size = sizeof[ShareInfo1]()
+  end
+  capacity: Usize = 0
+  if pb_buffer != nil
+    capacity = cb_buffer.to_usize / elem_size
+  end
+
+  written: U16 = 0
+  if pb_buffer != nil
+    raw = bitcast[Usize](pb_buffer)
+    i = 0
+    while i < max_shares
+      if g_shares[i].active
+        if written.to_usize >= capacity
+          break
+        end
+        write_share_info(&g_shares[i], s_level, raw, written.to_usize)
+        written += 1
+      end
+      i += 1
+    end
+  end
+  er.* = written
+  if written < total
+    return error_more_data
+  end
+  nerr_success
+end
+
+@[export("NetShareGetInfo")]
+@[callconv("winapi")]
+@[nogc]
+def exp_net_share_get_info(
+  _srv: Ptr[U8]?,
+  psz_netname: Ptr[U8]?,
+  s_level: I16,
+  pb_buffer: Ptr[Void]?,
+  cb_buffer: U16,
+  pcb_total_avail: Ptr[U16]?,
+) -> U32
+  ensure_init()
+  if s_level != 1 and s_level != 50
+    return error_invalid_level
+  end
+  if psz_netname == nil
+    return abi.error_invalid_parameter
+  end
+  idx_opt = find_by_name(bitcast[Ptr[U8]](psz_netname))
+  if idx_opt == nil
+    return nerr_net_name_not_found
+  end
+  req_size = sizeof[ShareInfo50]().to_u16
+  if s_level == 1
+    req_size = sizeof[ShareInfo1]().to_u16
+  end
+  if pcb_total_avail != nil
+    bitcast[Ptr[U16]](pcb_total_avail).* = req_size
+  end
+  if pb_buffer == nil or cb_buffer < req_size
+    return nerr_buf_too_small
+  end
+  write_share_info(&g_shares[idx_opt], s_level, bitcast[Usize](pb_buffer), 0)
+  nerr_success
+end
+
+@[export("NetServerGetInfo")]
+@[callconv("winapi")]
+@[nogc]
+def exp_net_server_get_info(
+  _srv: Ptr[U8]?,
+  s_level: I16,
+  pb_buffer: Ptr[Void]?,
+  cb_buffer: U16,
+  pcb_total_avail: Ptr[U16]?,
+) -> U32
+  ensure_init()
+  if s_level != 1
+    return error_invalid_level
+  end
+  req = sizeof[ServerInfo1]().to_u16
+  if pcb_total_avail != nil
+    bitcast[Ptr[U16]](pcb_total_avail).* = req
+  end
+  if pb_buffer == nil or cb_buffer < req
+    return nerr_buf_too_small
+  end
+  dst = bitcast[Ptr[ServerInfo1]](pb_buffer)
+  fu.zero_bytes(bitcast[Ptr[U8]](dst), sizeof[ServerInfo1]())
+  _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&dst.sv1_name[0]), 16, "VODKA")
+  dst.sv1_version_major = 4
+  dst.sv1_version_minor = 10
+  dst.sv1_type = 0x00000001
+  dst.sv1_comment = bitcast[Ptr[U8]?](&g_server_comment[0])
+  nerr_success
+end

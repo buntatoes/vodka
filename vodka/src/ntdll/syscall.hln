@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka ntdll Unix syscall dispatcher and core NT runtime syscalls
+# (NtQuerySystemTime, NtQueryPerformanceCounter, NtDelayExecution, virtual memory).
+
+import "ntdll/nt_util" as u
+import "ntdll/vm_core" as vm_core
+import "ntdll/virtual" as virtual
+
+const status_success: U32 = 0x00000000
+const status_not_implemented: U32 = 0xC0000002
+const status_invalid_parameter: U32 = 0xC000000D
+const status_no_memory: U32 = 0xC0000017
+
+const ticks_per_sec: I64 = 10000000
+const ticks_1601_to_1970: I64 = 116444736000000000
+const clock_realtime: I32 = 0
+
+@[repr(U32)]
+enum SyscallId
+  query_system_time = 0
+  query_performance_counter = 1
+  delay_execution = 2
+  allocate_virtual_memory = 3
+  free_virtual_memory = 4
+  protect_virtual_memory = 5
+end
+
+@[repr(C)]
+struct AllocVmArgs
+  base_address: Usize
+  region_size: Usize
+  allocation_type: U32
+  protect: U32
+end
+
+@[repr(C)]
+struct FreeVmArgs
+  base_address: Usize
+  free_type: U32
+end
+
+@[repr(C)]
+struct ProtectVmArgs
+  base_address: Usize
+  region_size: Usize
+  new_protect: U32
+  old_protect: U32
+end
+
+@[repr(C)]
+struct PerfCounterArgs
+  counter: I64
+  frequency: I64
+end
+
+@[nogc]
+def nt_query_system_time(out_ticks: Ptr[I64]) -> U32
+  ts = u.Timespec {}
+  if u.clock_gettime(clock_realtime, &ts) != 0
+    return status_invalid_parameter
+  end
+  out_ticks.* = vm_core.vm_nt_system_time(ts.tv_sec, ts.tv_nsec)
+  status_success
+end
+
+@[nogc]
+def nt_query_performance_counter(counter: Ptr[I64], frequency: Ptr[I64]?) -> U32
+  ts = u.Timespec {}
+  if u.clock_gettime(u.posix_clock_monotonic, &ts) != 0
+    return status_invalid_parameter
+  end
+  counter.* = vm_core.vm_nt_perf_counter(ts.tv_sec, ts.tv_nsec)
+  if frequency != nil
+    frequency.* = ticks_per_sec
+  end
+  status_success
+end
+
+@[nogc]
+def nt_delay_execution(interval_100ns: I64) -> U32
+  d = vm_core.vm_nt_delay_to_timespec(interval_100ns)
+  if !d.should_sleep
+    return status_success
+  end
+  req = u.Timespec { tv_sec: d.tv_sec, tv_nsec: d.tv_nsec }
+  _ = u.nanosleep(&req, nil)
+  status_success
+end
+
+struct SyscallDispatcher
+  vm: virtual.VirtualMemory
+
+  @[nogc]
+  mut def deinit() -> Void
+    self.vm.deinit()
+  end
+
+  @[nogc]
+  mut def dispatch(id: U32, arg_ptr: Ptr[Void]?) -> U32
+    if arg_ptr == nil
+      return status_invalid_parameter
+    end
+    match id
+      when 0
+        out = bitcast[Ptr[I64]](arg_ptr)
+        nt_query_system_time(out)
+      when 1
+        args = bitcast[Ptr[PerfCounterArgs]](arg_ptr)
+        nt_query_performance_counter(&args.counter, &args.frequency)
+      when 2
+        interval = bitcast[Ptr[I64]](arg_ptr)
+        nt_delay_execution(interval.*)
+      when 3
+        args = bitcast[Ptr[AllocVmArgs]](arg_ptr)
+        res = self.vm.allocate(args.base_address, args.region_size, args.allocation_type, args.protect)
+        if res.status != 0
+          return status_no_memory
+        end
+        args.base_address = res.region.base
+        args.region_size = res.region.size
+        status_success
+      when 4
+        args = bitcast[Ptr[FreeVmArgs]](arg_ptr)
+        if self.vm.free_region(args.base_address, args.free_type) != 0
+          return status_invalid_parameter
+        end
+        status_success
+      when 5
+        args = bitcast[Ptr[ProtectVmArgs]](arg_ptr)
+        res = self.vm.protect_region(args.base_address, args.region_size, args.new_protect)
+        if res.status != 0
+          return status_invalid_parameter
+        end
+        args.old_protect = res.old_protect
+        status_success
+      else
+        status_not_implemented
+    end
+  end
+end

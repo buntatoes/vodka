@@ -1,0 +1,2347 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch MSXML 1-6 COM servers (DOMDocument, XMLHTTP, SAXXMLReader),
+# JScript/VBScript expression evaluator & IActiveScript/IActiveScriptParse,
+# Scripting.Dictionary, Scripting.FileSystemObject, and generic IDispatch.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "web/web_types" as wt
+import "web/web_xml" as wx
+
+# ============================================================================
+# 1. MSXML 1-6 COM Servers (DOMDocument, XMLHTTP, SAXXMLReader)
+# ============================================================================
+
+@[repr(C)]
+struct DomNodeRecord
+  tag_len: U16
+  tag: StaticArray[U8, 64]
+  text_len: U16
+  text: StaticArray[U8, 128]
+  depth: U16
+end
+
+@[repr(C)]
+struct DomDocument
+  lp_vtbl: Ptr[DomDocumentVtbl]?
+  ref_count: U32
+  in_use: U32
+  ready_state: I32
+  is_async: I16
+  parse_error: I32
+  xml_len: Usize
+  xml_buf: StaticArray[U8, 4096]
+  node_count: U32
+  nodes: StaticArray[DomNodeRecord, 32]
+end
+
+g_msxml_lock: U32 = 0
+g_dom_pool: StaticArray[DomDocument, 8] = StaticArray[DomDocument, 8].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[DomDocument]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idisp = abi.iid_idispatch()
+  n = wt.iid_ixml_dom_node
+  d1 = wt.iid_ixml_dom_document
+  d2 = wt.iid_ixml_dom_document2
+  d3 = wt.iid_ixml_dom_document3
+  if (abi.guid_eql(id, &iu) or abi.guid_eql(id, &idisp) or abi.guid_eql(id, &n) or abi.guid_eql(id, &d1) or abi.guid_eql(id, &d2) or abi.guid_eql(id, &d3))
+    _ = dom_doc_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[DomDocument]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_load_xml(raw: Ptr[Void], bstr_xml: Ptr[U16]?, is_successful: Ptr[I16]?) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  self.node_count = 0
+  self.parse_error = 0
+  if bstr_xml == nil
+    self.xml_len = 0
+  else
+    self.xml_len = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](bstr_xml), utf16.len_w(bstr_xml), &self.xml_buf[0], 4096)
+  end
+
+  stm_opt = wx.create_mem_stream(&self.xml_buf[0], self.xml_len)
+  if stm_opt == nil
+    if is_successful != nil
+      bitcast[Ptr[I16]](is_successful).* = 0
+    end
+    return abi.e_outofmemory
+  end
+  stm = bitcast[Ptr[Void]](stm_opt)
+
+  rdr_ptr: Ptr[Void]? = nil
+  iid_xr = wt.iid_ixml_reader
+  if wx.create_xml_reader(&iid_xr, &rdr_ptr) != abi.s_ok or rdr_ptr == nil
+    _ = wx.mem_stream_release(stm)
+    if is_successful != nil
+      bitcast[Ptr[I16]](is_successful).* = 0
+    end
+    return abi.e_outofmemory
+  end
+  rdr = bitcast[Ptr[Void]](rdr_ptr)
+
+  _ = wx.xml_reader_set_input(rdr, bitcast[Ptr[Void]?](stm))
+  open_balance: I32 = 0
+  nt: U32 = 0
+  while true
+    hr = wx.xml_reader_read(rdr, &nt)
+    if hr == abi.s_false
+      break
+    end
+    if hr != abi.s_ok
+      self.parse_error = hr
+      if is_successful != nil
+        bitcast[Ptr[I16]](is_successful).* = 0
+      end
+      _ = wx.xml_reader_release(rdr)
+      _ = wx.mem_stream_release(stm)
+      return abi.s_false
+    end
+    if nt == wt.xml_node_element
+      if self.node_count < 32
+        rec = &self.nodes[self.node_count.to_usize]
+        qptr: Ptr[U16]? = nil
+        qlen: U32 = 0
+        _ = wx.xml_reader_get_qname(rdr, &qptr, &qlen)
+        if qptr != nil and qlen > 0
+          rec.tag_len = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](qptr), qlen.to_usize, &rec.tag[0], 64).to_u16
+        else
+          rec.tag_len = 0
+        end
+        rec.text_len = 0
+        d: U32 = 0
+        _ = wx.xml_reader_get_depth(rdr, &d)
+        rec.depth = d.to_u16
+        self.node_count += 1
+      end
+      if wx.xml_reader_is_empty_element(rdr) == abi.dll_false
+        open_balance += 1
+      end
+    elsif nt == wt.xml_node_text and self.node_count > 0
+      vptr: Ptr[U16]? = nil
+      vlen: U32 = 0
+      _ = wx.xml_reader_get_value(rdr, &vptr, &vlen)
+      rec = &self.nodes[(self.node_count - 1).to_usize]
+      if vptr != nil and vlen > 0
+        rec.text_len = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](vptr), vlen.to_usize, &rec.text[0], 128).to_u16
+      else
+        rec.text_len = 0
+      end
+    elsif nt == wt.xml_node_end_element
+      open_balance -= 1
+      if open_balance < 0
+        self.parse_error = wt.wc_e_syntax
+        if is_successful != nil
+          bitcast[Ptr[I16]](is_successful).* = 0
+        end
+        _ = wx.xml_reader_release(rdr)
+        _ = wx.mem_stream_release(stm)
+        return abi.s_false
+      end
+    end
+  end
+
+  _ = wx.xml_reader_release(rdr)
+  _ = wx.mem_stream_release(stm)
+
+  if open_balance != 0 or self.node_count == 0
+    self.parse_error = wt.wc_e_syntax
+    if is_successful != nil
+      bitcast[Ptr[I16]](is_successful).* = 0
+    end
+    return abi.s_false
+  end
+
+  self.ready_state = 4
+  if is_successful != nil
+    bitcast[Ptr[I16]](is_successful).* = -1
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_get_xml(raw: Ptr[Void], pbstr: Ptr[Ptr[U16]?]?) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  if pbstr == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](pbstr)
+  b = wt.alloc_bstr_utf8_len(&self.xml_buf[0], self.xml_len)
+  out.* = b
+  if b != nil
+    return abi.s_ok
+  end
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_get_ready_state(raw: Ptr[Void], p_state: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  if p_state == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I32]](p_state).* = self.ready_state
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_put_async(raw: Ptr[Void], val: I16) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  self.is_async = val
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_get_async(raw: Ptr[Void], p_val: Ptr[I16]?) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  if p_val == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I16]](p_val).* = self.is_async
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_get_node_count(raw: Ptr[Void], p_count: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  if p_count == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](p_count).* = self.node_count
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dom_doc_get_root_tag(raw: Ptr[Void], pbstr: Ptr[Ptr[U16]?]?) -> I32
+  self = bitcast[Ptr[DomDocument]](raw)
+  if pbstr == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](pbstr)
+  if self.node_count == 0
+    out.* = nil
+    return abi.s_false
+  end
+  root = &self.nodes[0]
+  out.* = wt.alloc_bstr_utf8_len(&root.tag[0], root.tag_len.to_usize)
+  abi.s_ok
+end
+
+g_dom_doc_vtbl: DomDocumentVtbl = DomDocumentVtbl.new(
+  &dom_doc_qi,
+  &dom_doc_add_ref,
+  &dom_doc_release,
+  &wt.stub_get_type_info_count,
+  &wt.stub_get_type_info,
+  &wt.stub_get_ids_of_names,
+  &wt.stub_invoke,
+  &dom_doc_load_xml,
+  &dom_doc_get_xml,
+  &dom_doc_get_ready_state,
+  &dom_doc_put_async,
+  &dom_doc_get_async,
+  &dom_doc_get_node_count,
+  &dom_doc_get_root_tag
+)
+
+# XMLHTTPRequest
+@[repr(C)]
+struct XmlHttpRequest
+  lp_vtbl: Ptr[XmlHttpRequestVtbl]?
+  ref_count: U32
+  in_use: U32
+  ready_state: I32
+  status: I32
+  method: StaticArray[U8, 16]
+  url: StaticArray[U8, 256]
+end
+
+g_xmlhttp_pool: StaticArray[XmlHttpRequest, 8] = StaticArray[XmlHttpRequest, 8].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idisp = abi.iid_idispatch()
+  ixhr = wt.iid_ixml_http_request
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &idisp) or abi.guid_eql(id, &ixhr)
+    _ = xml_http_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_open(raw: Ptr[Void], method: Ptr[U16]?, url: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  if method != nil
+    _ = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](method), utf16.len_w(method), &self.method[0], 16)
+  end
+  if url != nil
+    _ = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](url), utf16.len_w(url), &self.url[0], 256)
+  end
+  self.ready_state = 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_send(raw: Ptr[Void], _body: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  self.status = 200
+  self.ready_state = 4
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_abort(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  self.ready_state = 0
+  self.status = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_get_status(raw: Ptr[Void], p_status: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  if p_status == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I32]](p_status).* = self.status
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xml_http_get_ready_state(raw: Ptr[Void], p_state: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[XmlHttpRequest]](raw)
+  if p_state == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I32]](p_state).* = self.ready_state
+  abi.s_ok
+end
+
+g_xmlhttp_vtbl: XmlHttpRequestVtbl = XmlHttpRequestVtbl.new(
+  &xml_http_qi,
+  &xml_http_add_ref,
+  &xml_http_release,
+  &wt.stub_get_type_info_count,
+  &wt.stub_get_type_info,
+  &wt.stub_get_ids_of_names,
+  &wt.stub_invoke,
+  &xml_http_open,
+  &xml_http_send,
+  &xml_http_abort,
+  &xml_http_get_status,
+  &xml_http_get_ready_state
+)
+
+# SAXXMLReader
+@[repr(C)]
+struct SaxXmlReader
+  lp_vtbl: Ptr[SaxReaderVtbl]?
+  ref_count: U32
+  in_use: U32
+  namespaces: I16
+  content_handler: Ptr[Void]?
+  dtd_handler: Ptr[Void]?
+  error_handler: Ptr[Void]?
+  entity_resolver: Ptr[Void]?
+  empty_w: StaticArray[U16, 1]
+end
+
+g_sax_pool: StaticArray[SaxXmlReader, 4] = StaticArray[SaxXmlReader, 4].zero()
+
+@[callconv("winapi")]
+@[nogc]
+def sax_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  isax = wt.iid_isax_xml_reader
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &isax)
+    _ = sax_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_get_feature(raw: Ptr[Void], _name: Ptr[U16]?, p_val: Ptr[I16]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if p_val != nil
+    bitcast[Ptr[I16]](p_val).* = self.namespaces
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_put_feature(raw: Ptr[Void], _name: Ptr[U16]?, val: I16) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  self.namespaces = val
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_prop_stub(_raw: Ptr[Void], _name: Ptr[U16]?, _val: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_get_entity_resolver(raw: Ptr[Void], pp: Ptr[Ptr[Void]?]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = self.entity_resolver
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_put_entity_resolver(raw: Ptr[Void], ptr: Ptr[Void]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  self.entity_resolver = ptr
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_get_content_handler(raw: Ptr[Void], pp: Ptr[Ptr[Void]?]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = self.content_handler
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_put_content_handler(raw: Ptr[Void], ptr: Ptr[Void]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  self.content_handler = ptr
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_get_dtd_handler(raw: Ptr[Void], pp: Ptr[Ptr[Void]?]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = self.dtd_handler
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_put_dtd_handler(raw: Ptr[Void], ptr: Ptr[Void]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  self.dtd_handler = ptr
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_get_error_handler(raw: Ptr[Void], pp: Ptr[Ptr[Void]?]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = self.error_handler
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_put_error_handler(raw: Ptr[Void], ptr: Ptr[Void]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  self.error_handler = ptr
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_get_base_url(raw: Ptr[Void], pp: Ptr[Ptr[U16]?]?) -> I32
+  self = bitcast[Ptr[SaxXmlReader]](raw)
+  if pp != nil
+    bitcast[Ptr[Ptr[U16]?]](pp).* = &self.empty_w[0]
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_put_base_url(_raw: Ptr[Void], _url: Ptr[U16]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_parse(_raw: Ptr[Void], xml_w: Ptr[U16]?) -> I32
+  wlen = utf16.len_w(xml_w)
+  if wlen == 0 or xml_w == nil
+    return abi.s_ok
+  end
+  tmp: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+  n = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](xml_w), wlen, &tmp[0], 2048)
+  stm_opt = wx.create_mem_stream(&tmp[0], n)
+  if stm_opt == nil
+    return abi.e_outofmemory
+  end
+  stm = bitcast[Ptr[Void]](stm_opt)
+  rdr_ptr: Ptr[Void]? = nil
+  iid_xr = wt.iid_ixml_reader
+  if wx.create_xml_reader(&iid_xr, &rdr_ptr) != abi.s_ok or rdr_ptr == nil
+    _ = wx.mem_stream_release(stm)
+    return abi.e_outofmemory
+  end
+  rdr = bitcast[Ptr[Void]](rdr_ptr)
+  _ = wx.xml_reader_set_input(rdr, bitcast[Ptr[Void]?](stm))
+  nt: U32 = 0
+  while true
+    hr = wx.xml_reader_read(rdr, &nt)
+    if hr == abi.s_false
+      break
+    end
+    if hr != abi.s_ok
+      _ = wx.xml_reader_release(rdr)
+      _ = wx.mem_stream_release(stm)
+      return hr
+    end
+  end
+  _ = wx.xml_reader_release(rdr)
+  _ = wx.mem_stream_release(stm)
+  abi.s_ok
+end
+
+g_sax_vtbl: SaxReaderVtbl = SaxReaderVtbl.new(
+  &sax_qi,
+  &sax_add_ref,
+  &sax_release,
+  &sax_get_feature,
+  &sax_put_feature,
+  &sax_prop_stub,
+  &sax_prop_stub,
+  &sax_get_entity_resolver,
+  &sax_put_entity_resolver,
+  &sax_get_content_handler,
+  &sax_put_content_handler,
+  &sax_get_dtd_handler,
+  &sax_put_dtd_handler,
+  &sax_get_error_handler,
+  &sax_put_error_handler,
+  &sax_get_base_url,
+  &sax_put_base_url,
+  &sax_get_base_url,
+  &sax_put_base_url,
+  &sax_parse,
+  &sax_parse
+)
+
+# MSXML Factories
+@[callconv("winapi")]
+@[nogc]
+def dom_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  abi.spin_lock(&g_msxml_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_dom_pool[i]
+    if slot.in_use == 0
+      slot.* = DomDocument.zero()
+      slot.lp_vtbl = &g_dom_doc_vtbl
+      slot.ready_state = 4
+      slot.in_use = 1
+      hr = dom_doc_qi(bitcast[Ptr[Void]](slot), riid, ppv)
+      if hr != abi.s_ok
+        slot.in_use = 0
+      end
+      abi.spin_unlock(&g_msxml_lock)
+      return hr
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msxml_lock)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xmlhttp_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  abi.spin_lock(&g_msxml_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_xmlhttp_pool[i]
+    if slot.in_use == 0
+      slot.* = XmlHttpRequest.zero()
+      slot.lp_vtbl = &g_xmlhttp_vtbl
+      slot.in_use = 1
+      hr = xml_http_qi(bitcast[Ptr[Void]](slot), riid, ppv)
+      if hr != abi.s_ok
+        slot.in_use = 0
+      end
+      abi.spin_unlock(&g_msxml_lock)
+      return hr
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msxml_lock)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def sax_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  abi.spin_lock(&g_msxml_lock)
+  i: Usize = 0
+  while i < 4
+    slot = &g_sax_pool[i]
+    if slot.in_use == 0
+      slot.* = SaxXmlReader.zero()
+      slot.lp_vtbl = &g_sax_vtbl
+      slot.namespaces = -1
+      slot.in_use = 1
+      hr = sax_qi(bitcast[Ptr[Void]](slot), riid, ppv)
+      if hr != abi.s_ok
+        slot.in_use = 0
+      end
+      abi.spin_unlock(&g_msxml_lock)
+      return hr
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_msxml_lock)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def xmlwriter_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  wx.create_xml_writer(riid, bitcast[Ptr[Ptr[Void]?]?](ppv))
+end
+
+g_dom_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &dom_factory_create, &cb.static_lock_server
+)
+g_xmlhttp_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &xmlhttp_factory_create, &cb.static_lock_server
+)
+g_sax_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &sax_factory_create, &cb.static_lock_server
+)
+g_mxxwriter_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &xmlwriter_factory_create, &cb.static_lock_server
+)
+
+g_dom_factory: ComObject = ComObject.zero()
+g_xmlhttp_factory: ComObject = ComObject.zero()
+g_sax_factory: ComObject = ComObject.zero()
+g_mxxwriter_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def dom_factory_ptr() -> Ptr[ComObject]
+  if g_dom_factory.lp_vtbl == nil
+    g_dom_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_dom_factory_vtbl)
+  end
+  &g_dom_factory
+end
+
+@[nogc]
+def xmlhttp_factory_ptr() -> Ptr[ComObject]
+  if g_xmlhttp_factory.lp_vtbl == nil
+    g_xmlhttp_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_xmlhttp_factory_vtbl)
+  end
+  &g_xmlhttp_factory
+end
+
+@[nogc]
+def sax_factory_ptr() -> Ptr[ComObject]
+  if g_sax_factory.lp_vtbl == nil
+    g_sax_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_sax_factory_vtbl)
+  end
+  &g_sax_factory
+end
+
+@[nogc]
+def mxxwriter_factory_ptr() -> Ptr[ComObject]
+  if g_mxxwriter_factory.lp_vtbl == nil
+    g_mxxwriter_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_mxxwriter_factory_vtbl)
+  end
+  &g_mxxwriter_factory
+end
+
+@[nogc]
+def msxml_get_class_object(rclsid: Ptr[Guid]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  df = dom_factory_ptr()
+  xf = xmlhttp_factory_ptr()
+  sf = sax_factory_ptr()
+  wf = mxxwriter_factory_ptr()
+  srvs: StaticArray[SimpleComServer, 17] = [
+    SimpleComServer.new(wt.clsid_dom_document, wt.iid_ixml_dom_document, df),
+    SimpleComServer.new(wt.clsid_dom_document26, wt.iid_ixml_dom_document2, df),
+    SimpleComServer.new(wt.clsid_dom_document30, wt.iid_ixml_dom_document2, df),
+    SimpleComServer.new(wt.clsid_dom_document40, wt.iid_ixml_dom_document2, df),
+    SimpleComServer.new(wt.clsid_dom_document60, wt.iid_ixml_dom_document3, df),
+    SimpleComServer.new(wt.clsid_free_threaded_dom_document, wt.iid_ixml_dom_document, df),
+    SimpleComServer.new(wt.clsid_free_threaded_dom_document30, wt.iid_ixml_dom_document2, df),
+    SimpleComServer.new(wt.clsid_free_threaded_dom_document60, wt.iid_ixml_dom_document3, df),
+    SimpleComServer.new(wt.clsid_xmlhttp_request, wt.iid_ixml_http_request, xf),
+    SimpleComServer.new(wt.clsid_xmlhttp30, wt.iid_ixml_http_request, xf),
+    SimpleComServer.new(wt.clsid_xmlhttp60, wt.iid_ixml_http_request, xf),
+    SimpleComServer.new(wt.clsid_server_xmlhttp60, wt.iid_ixml_http_request, xf),
+    SimpleComServer.new(wt.clsid_sax_xml_reader, wt.iid_isax_xml_reader, sf),
+    SimpleComServer.new(wt.clsid_sax_xml_reader30, wt.iid_isax_xml_reader, sf),
+    SimpleComServer.new(wt.clsid_sax_xml_reader60, wt.iid_isax_xml_reader, sf),
+    SimpleComServer.new(wt.clsid_mx_xml_writer, wt.iid_ixml_writer, wf),
+    SimpleComServer.new(wt.clsid_mx_xml_writer60, wt.iid_ixml_writer, wf)
+  ]
+  cb.default_get_class_object(&srvs[0], 17, rclsid, riid, ppv)
+end
+
+# ============================================================================
+# 2. From-Scratch Scripting Engine (JScript, VBScript, Dictionary, FSO)
+# ============================================================================
+
+struct ScriptValue
+  kind: U8
+  num: F64
+  flag: Bool
+  str_len: U16
+  str_buf: StaticArray[U8, 256]
+end
+
+@[nogc]
+def sv_empty() -> ScriptValue
+  ScriptValue.zero()
+end
+
+@[nogc]
+def sv_number(v: F64) -> ScriptValue
+  r = ScriptValue.zero()
+  r.kind = wt.script_val_number
+  r.num = v
+  r
+end
+
+@[nogc]
+def sv_bool(b: Bool) -> ScriptValue
+  r = ScriptValue.zero()
+  r.kind = wt.script_val_boolean
+  r.flag = b
+  r
+end
+
+@[nogc]
+def sv_string_bytes(s: Ptr[U8], len: Usize) -> ScriptValue
+  r = ScriptValue.zero()
+  r.kind = wt.script_val_string
+  n = wt.copy_bytes_into(&r.str_buf[0], 256, s, len)
+  r.str_len = n.to_u16
+  r
+end
+
+@[nogc]
+def sv_string(s: String) -> ScriptValue
+  sv_string_bytes(s.cstr, s.len)
+end
+
+@[nogc]
+def sv_as_number(v: Ptr[ScriptValue]) -> F64
+  if v.kind == wt.script_val_number
+    return v.num
+  elsif v.kind == wt.script_val_boolean
+    if v.flag
+      return 1.0
+    end
+    return 0.0
+  elsif v.kind == wt.script_val_string
+    return wt.parse_f64_str(&v.str_buf[0], v.str_len.to_usize)
+  end
+  0.0
+end
+
+@[nogc]
+def sv_as_bool(v: Ptr[ScriptValue]) -> Bool
+  if v.kind == wt.script_val_boolean
+    return v.flag
+  elsif v.kind == wt.script_val_number
+    return v.num != 0.0
+  elsif v.kind == wt.script_val_string
+    return v.str_len > 0
+  end
+  false
+end
+
+struct ScriptVar
+  in_use: Bool
+  name_len: U8
+  name: StaticArray[U8, 48]
+  val: ScriptValue
+end
+
+struct ScriptEnv
+  case_insensitive: Bool
+  vars: StaticArray[ScriptVar, 24]
+end
+
+@[nogc]
+def env_ident_eq(env: Ptr[ScriptEnv], a: Ptr[U8], a_len: Usize, b: Ptr[U8], b_len: Usize) -> Bool
+  if env.case_insensitive
+    return utf16.eql_ascii_ignore_case(a, a_len, b, b_len)
+  end
+  wt.bytes_eql(a, a_len, b, b_len)
+end
+
+@[nogc]
+def env_get(env: Ptr[ScriptEnv], name: Ptr[U8], name_len: Usize, out_val: Ptr[ScriptValue]) -> Bool
+  i: Usize = 0
+  while i < 24
+    v = &env.vars[i]
+    if v.in_use and env_ident_eq(env, &v.name[0], v.name_len.to_usize, name, name_len)
+      out_val.* = v.val
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def env_set(env: Ptr[ScriptEnv], name: Ptr[U8], name_len: Usize, val: ScriptValue) -> Void
+  i: Usize = 0
+  while i < 24
+    v = &env.vars[i]
+    if v.in_use and env_ident_eq(env, &v.name[0], v.name_len.to_usize, name, name_len)
+      v.val = val
+      return
+    end
+    i += 1
+  end
+  i = 0
+  while i < 24
+    v = &env.vars[i]
+    if !v.in_use
+      v.in_use = true
+      n = wt.copy_bytes_into(&v.name[0], 48, name, name_len)
+      v.name_len = n.to_u8
+      v.val = val
+      return
+    end
+    i += 1
+  end
+end
+
+struct ExprParser
+  src: Ptr[U8]
+  src_len: Usize
+  pos: Usize
+  env: Ptr[ScriptEnv]?
+  vb_mode: Bool
+  had_error: Bool
+end
+
+@[nogc]
+def ep_skip_ws(p: Ptr[ExprParser]) -> Void
+  while p.pos < p.src_len and wt.is_xml_space(p.src[p.pos])
+    p.pos += 1
+  end
+end
+
+@[nogc]
+def ep_starts_with_word(p: Ptr[ExprParser], kw: String) -> Bool
+  if p.pos + kw.len > p.src_len
+    return false
+  end
+  cand = &p.src[p.pos]
+  ok = false
+  if p.vb_mode
+    ok = utf16.eql_ascii_ignore_case(cand, kw.len, kw.cstr, kw.len)
+  else
+    ok = wt.bytes_eql(cand, kw.len, kw.cstr, kw.len)
+  end
+  if !ok
+    return false
+  end
+  if p.pos + kw.len < p.src_len
+    nxt = p.src[p.pos + kw.len]
+    if wt.is_ascii_alnum(nxt) or nxt == 95
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def values_equal(a: Ptr[ScriptValue], b: Ptr[ScriptValue]) -> Bool
+  if a.kind == wt.script_val_string and b.kind == wt.script_val_string
+    return wt.bytes_eql(&a.str_buf[0], a.str_len.to_usize, &b.str_buf[0], b.str_len.to_usize)
+  end
+  if a.kind == wt.script_val_boolean and b.kind == wt.script_val_boolean
+    return a.flag == b.flag
+  end
+  sv_as_number(a) == sv_as_number(b)
+end
+
+@[nogc]
+def format_f64_into(num: F64, dst: Ptr[U8], cap: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  as_i = num.to_i64
+  if as_i.to_f64 == num
+    return wt.format_i64_dec(as_i, dst, cap)
+  end
+  pos: Usize = 0
+  v = num
+  if v < 0.0
+    dst[0] = 45
+    pos = 1
+    v = -v
+  end
+  ip = v.to_i64
+  pos += wt.format_i64_dec(ip, &dst[pos], cap - pos)
+  rem = v - ip.to_f64
+  if rem > 0.0000005 and pos + 2 < cap
+    dst[pos] = 46 # '.'
+    pos += 1
+    digits: Usize = 0
+    frac_start = pos
+    while digits < 6 and pos < cap
+      rem = rem * 10.0
+      d = rem.to_i64
+      if d < 0
+        d = 0
+      elsif d > 9
+        d = 9
+      end
+      dst[pos] = (48 + d).to_u8
+      pos += 1
+      rem = rem - d.to_f64
+      digits += 1
+    end
+    while pos > frac_start and dst[pos - 1] == 48
+      pos -= 1
+    end
+    if pos == frac_start
+      pos -= 1
+    end
+  end
+  pos
+end
+
+@[nogc]
+def format_val(v: Ptr[ScriptValue], buf: Ptr[U8], cap: Usize) -> Usize
+  if v.kind == wt.script_val_string
+    return wt.copy_bytes_into(buf, cap, &v.str_buf[0], v.str_len.to_usize)
+  elsif v.kind == wt.script_val_boolean
+    if v.flag
+      return wt.copy_str_into(buf, cap, "true")
+    end
+    return wt.copy_str_into(buf, cap, "false")
+  elsif v.kind == wt.script_val_number
+    return format_f64_into(v.num, buf, cap)
+  end
+  0
+end
+
+@[nogc]
+def concat_vals(a: Ptr[ScriptValue], b: Ptr[ScriptValue]) -> ScriptValue
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  bbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  al = format_val(a, &abuf[0], 64)
+  bl = format_val(b, &bbuf[0], 64)
+  combined: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  n1 = wt.copy_bytes_into(&combined[0], 256, &abuf[0], al)
+  n2 = wt.copy_bytes_into(&combined[n1], 256 - n1, &bbuf[0], bl)
+  sv_string_bytes(&combined[0], n1 + n2)
+end
+
+@[nogc]
+def parse_primary(p: Ptr[ExprParser]) -> ScriptValue
+  ep_skip_ws(p)
+  if p.pos >= p.src_len
+    p.had_error = true
+    return sv_empty()
+  end
+  c = p.src[p.pos]
+  if c == 40 # '('
+    p.pos += 1
+    v = parse_or(p)
+    ep_skip_ws(p)
+    if p.pos < p.src_len and p.src[p.pos] == 41
+      p.pos += 1
+    end
+    return v
+  end
+  if c == 34 or c == 39
+    q = c
+    p.pos += 1
+    sbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+    slen: Usize = 0
+    while p.pos < p.src_len and p.src[p.pos] != q
+      if p.src[p.pos] == 92 and !p.vb_mode and p.pos + 1 < p.src_len
+        p.pos += 1
+      end
+      if slen < 256
+        sbuf[slen] = p.src[p.pos]
+        slen += 1
+      end
+      p.pos += 1
+    end
+    if p.pos < p.src_len
+      p.pos += 1
+    end
+    return sv_string_bytes(&sbuf[0], slen)
+  end
+  if wt.is_ascii_digit(c) or c == 46
+    start = p.pos
+    while p.pos < p.src_len and (wt.is_ascii_digit(p.src[p.pos]) or p.src[p.pos] == 46)
+      p.pos += 1
+    end
+    return sv_number(wt.parse_f64_str(&p.src[start], p.pos - start))
+  end
+  if wt.is_ascii_alpha(c) or c == 95
+    start = p.pos
+    while p.pos < p.src_len and (wt.is_ascii_alnum(p.src[p.pos]) or p.src[p.pos] == 95)
+      p.pos += 1
+    end
+    ident = &p.src[start]
+    ilen = p.pos - start
+    if utf16.eql_ascii_ignore_case(ident, ilen, "true".cstr, 4)
+      return sv_bool(true)
+    end
+    if utf16.eql_ascii_ignore_case(ident, ilen, "false".cstr, 5)
+      return sv_bool(false)
+    end
+    if (utf16.eql_ascii_ignore_case(ident, ilen, "null".cstr, 4) or utf16.eql_ascii_ignore_case(ident, ilen, "undefined".cstr, 9) or utf16.eql_ascii_ignore_case(ident, ilen, "nothing".cstr, 7))
+      return sv_empty()
+    end
+    if p.env != nil
+      val = sv_empty()
+      if env_get(bitcast[Ptr[ScriptEnv]](p.env), ident, ilen, &val)
+        return val
+      end
+    end
+    return sv_empty()
+  end
+  p.had_error = true
+  sv_empty()
+end
+
+@[nogc]
+def parse_unary(p: Ptr[ExprParser]) -> ScriptValue
+  ep_skip_ws(p)
+  if p.pos < p.src_len and p.src[p.pos] == 45 # '-'
+    p.pos += 1
+    v = parse_unary(p)
+    return sv_number(-sv_as_number(&v))
+  end
+  if p.pos < p.src_len and p.src[p.pos] == 43 # '+'
+    p.pos += 1
+    v = parse_unary(p)
+    return sv_number(sv_as_number(&v))
+  end
+  if p.pos < p.src_len and p.src[p.pos] == 33 # '!'
+    p.pos += 1
+    v = parse_unary(p)
+    return sv_bool(!sv_as_bool(&v))
+  end
+  if p.vb_mode and ep_starts_with_word(p, "not")
+    p.pos += 3
+    v = parse_unary(p)
+    return sv_bool(!sv_as_bool(&v))
+  end
+  parse_primary(p)
+end
+
+@[nogc]
+def parse_multiplicative(p: Ptr[ExprParser]) -> ScriptValue
+  left = parse_unary(p)
+  while true
+    ep_skip_ws(p)
+    if p.pos < p.src_len and p.src[p.pos] == 42 # '*'
+      p.pos += 1
+      right = parse_unary(p)
+      left = sv_number(sv_as_number(&left) * sv_as_number(&right))
+    elsif p.pos < p.src_len and p.src[p.pos] == 47 # '/'
+      p.pos += 1
+      right = parse_unary(p)
+      rv = sv_as_number(&right)
+      if rv == 0.0
+        left = sv_number(0.0)
+      else
+        left = sv_number(sv_as_number(&left) / rv)
+      end
+    elsif p.pos < p.src_len and p.src[p.pos] == 37 # '%'
+      p.pos += 1
+      right = parse_unary(p)
+      rv = sv_as_number(&right)
+      if rv == 0.0
+        left = sv_number(0.0)
+      else
+        left = sv_number(wt.f64_mod(sv_as_number(&left), rv))
+      end
+    else
+      break
+    end
+  end
+  left
+end
+
+@[nogc]
+def parse_additive(p: Ptr[ExprParser]) -> ScriptValue
+  left = parse_multiplicative(p)
+  while true
+    ep_skip_ws(p)
+    if p.pos < p.src_len and p.src[p.pos] == 43 # '+'
+      p.pos += 1
+      right = parse_multiplicative(p)
+      if left.kind == wt.script_val_string or right.kind == wt.script_val_string
+        left = concat_vals(&left, &right)
+      else
+        left = sv_number(sv_as_number(&left) + sv_as_number(&right))
+      end
+    elsif p.pos < p.src_len and p.src[p.pos] == 38 and (p.pos + 1 >= p.src_len or p.src[p.pos + 1] != 38)
+      p.pos += 1
+      right = parse_multiplicative(p)
+      left = concat_vals(&left, &right)
+    elsif p.pos < p.src_len and p.src[p.pos] == 45 # '-'
+      p.pos += 1
+      right = parse_multiplicative(p)
+      left = sv_number(sv_as_number(&left) - sv_as_number(&right))
+    else
+      break
+    end
+  end
+  left
+end
+
+@[nogc]
+def parse_relational(p: Ptr[ExprParser]) -> ScriptValue
+  left = parse_additive(p)
+  while true
+    ep_skip_ws(p)
+    rem = p.src_len - p.pos
+    if wt.bytes_starts_with(&p.src[p.pos], rem, "<=")
+      p.pos += 2
+      right = parse_additive(p)
+      left = sv_bool(sv_as_number(&left) <= sv_as_number(&right))
+    elsif wt.bytes_starts_with(&p.src[p.pos], rem, ">=")
+      p.pos += 2
+      right = parse_additive(p)
+      left = sv_bool(sv_as_number(&left) >= sv_as_number(&right))
+    elsif p.pos < p.src_len and p.src[p.pos] == 60 and (p.pos + 1 >= p.src_len or p.src[p.pos + 1] != 62)
+      p.pos += 1
+      right = parse_additive(p)
+      left = sv_bool(sv_as_number(&left) < sv_as_number(&right))
+    elsif p.pos < p.src_len and p.src[p.pos] == 62
+      p.pos += 1
+      right = parse_additive(p)
+      left = sv_bool(sv_as_number(&left) > sv_as_number(&right))
+    else
+      break
+    end
+  end
+  left
+end
+
+@[nogc]
+def parse_equality(p: Ptr[ExprParser]) -> ScriptValue
+  left = parse_relational(p)
+  while true
+    ep_skip_ws(p)
+    rem = p.src_len - p.pos
+    if wt.bytes_starts_with(&p.src[p.pos], rem, "===")
+      p.pos += 3
+      right = parse_relational(p)
+      left = sv_bool(left.kind == right.kind and values_equal(&left, &right))
+    elsif wt.bytes_starts_with(&p.src[p.pos], rem, "!==")
+      p.pos += 3
+      right = parse_relational(p)
+      left = sv_bool(left.kind != right.kind or !values_equal(&left, &right))
+    elsif wt.bytes_starts_with(&p.src[p.pos], rem, "==")
+      p.pos += 2
+      right = parse_relational(p)
+      left = sv_bool(values_equal(&left, &right))
+    elsif wt.bytes_starts_with(&p.src[p.pos], rem, "!=") or wt.bytes_starts_with(&p.src[p.pos], rem, "<>")
+      p.pos += 2
+      right = parse_relational(p)
+      left = sv_bool(!values_equal(&left, &right))
+    elsif p.vb_mode and p.pos < p.src_len and p.src[p.pos] == 61
+      p.pos += 1
+      right = parse_relational(p)
+      left = sv_bool(values_equal(&left, &right))
+    else
+      break
+    end
+  end
+  left
+end
+
+@[nogc]
+def parse_and(p: Ptr[ExprParser]) -> ScriptValue
+  left = parse_equality(p)
+  while true
+    ep_skip_ws(p)
+    if wt.bytes_starts_with(&p.src[p.pos], p.src_len - p.pos, "&&")
+      p.pos += 2
+      right = parse_equality(p)
+      left = sv_bool(sv_as_bool(&left) and sv_as_bool(&right))
+    elsif p.vb_mode and ep_starts_with_word(p, "and")
+      p.pos += 3
+      right = parse_equality(p)
+      left = sv_bool(sv_as_bool(&left) and sv_as_bool(&right))
+    else
+      break
+    end
+  end
+  left
+end
+
+@[nogc]
+def parse_or(p: Ptr[ExprParser]) -> ScriptValue
+  left = parse_and(p)
+  while true
+    ep_skip_ws(p)
+    if wt.bytes_starts_with(&p.src[p.pos], p.src_len - p.pos, "||")
+      p.pos += 2
+      right = parse_and(p)
+      left = sv_bool(sv_as_bool(&left) or sv_as_bool(&right))
+    elsif p.vb_mode and ep_starts_with_word(p, "or")
+      p.pos += 2
+      right = parse_and(p)
+      left = sv_bool(sv_as_bool(&left) or sv_as_bool(&right))
+    else
+      break
+    end
+  end
+  left
+end
+
+@[nogc]
+def eval_script_bytes(src: Ptr[U8], src_len: Usize, env: Ptr[ScriptEnv]?, vb_mode: Bool) -> ScriptValue
+  last = sv_empty()
+  pos: Usize = 0
+  while pos < src_len
+    next_semi = wt.index_of_byte_from(src, src_len, pos, 59)
+    next_nl = wt.index_of_byte_from(src, src_len, pos, 10)
+    sep = wt.min_usize(next_semi, next_nl)
+    raw_len = sep - pos
+    ts: Usize = 0
+    te: Usize = 0
+    wt.trim_bounds(&src[pos], raw_len, &ts, &te)
+    pos = sep + 1
+    if ts >= te
+      next
+    end
+    stmt = &src[pos - 1 - raw_len + ts]
+    stmt_len = te - ts
+
+    if !vb_mode and wt.bytes_starts_with(stmt, stmt_len, "//")
+      next
+    end
+    if vb_mode and stmt[0] == 39
+      next
+    end
+
+    is_decl = false
+    if !vb_mode
+      if wt.bytes_starts_with(stmt, stmt_len, "var ")
+        s0: Usize = 0
+        e0: Usize = 0
+        wt.trim_bounds(&stmt[4], stmt_len - 4, &s0, &e0)
+        stmt = &stmt[4 + s0]
+        stmt_len = e0 - s0
+        is_decl = true
+      elsif wt.bytes_starts_with(stmt, stmt_len, "let ")
+        s0: Usize = 0
+        e0: Usize = 0
+        wt.trim_bounds(&stmt[4], stmt_len - 4, &s0, &e0)
+        stmt = &stmt[4 + s0]
+        stmt_len = e0 - s0
+        is_decl = true
+      elsif wt.bytes_starts_with(stmt, stmt_len, "const ")
+        s0: Usize = 0
+        e0: Usize = 0
+        wt.trim_bounds(&stmt[6], stmt_len - 6, &s0, &e0)
+        stmt = &stmt[6 + s0]
+        stmt_len = e0 - s0
+        is_decl = true
+      end
+    else
+      if stmt_len >= 4 and utf16.eql_ascii_ignore_case(stmt, 4, "dim ".cstr, 4)
+        s0: Usize = 0
+        e0: Usize = 0
+        wt.trim_bounds(&stmt[4], stmt_len - 4, &s0, &e0)
+        stmt = &stmt[4 + s0]
+        stmt_len = e0 - s0
+        is_decl = true
+      elsif stmt_len >= 4 and utf16.eql_ascii_ignore_case(stmt, 4, "set ".cstr, 4)
+        s0: Usize = 0
+        e0: Usize = 0
+        wt.trim_bounds(&stmt[4], stmt_len - 4, &s0, &e0)
+        stmt = &stmt[4 + s0]
+        stmt_len = e0 - s0
+        is_decl = true
+      end
+    end
+
+    assigned = false
+    eq = wt.index_of_byte_from(stmt, stmt_len, 0, 61) # '='
+    if eq < stmt_len
+      prev_ok = (eq > 0 and stmt[eq - 1] != 33 and stmt[eq - 1] != 60 and stmt[eq - 1] != 62 and stmt[eq - 1] != 61)
+      next_ok = (eq + 1 < stmt_len and stmt[eq + 1] != 61)
+      if prev_ok and next_ok
+        ls: Usize = 0
+        le: Usize = 0
+        wt.trim_bounds(stmt, eq, &ls, &le)
+        lhs = &stmt[ls]
+        lhs_len = le - ls
+        valid_ident = lhs_len > 0 and (wt.is_ascii_alpha(lhs[0]) or lhs[0] == 95)
+        k: Usize = 0
+        while k < lhs_len
+          ch = lhs[k]
+          if !wt.is_ascii_alnum(ch) and ch != 95
+            valid_ident = false
+          end
+          k += 1
+        end
+        if valid_ident and (is_decl or !vb_mode or env != nil)
+          rs: Usize = 0
+          re: Usize = 0
+          wt.trim_bounds(&stmt[eq + 1], stmt_len - (eq + 1), &rs, &re)
+          p = ExprParser.new(&stmt[eq + 1 + rs], re - rs, 0, env, vb_mode, false)
+          last = parse_or(&p)
+          if env != nil
+            env_set(bitcast[Ptr[ScriptEnv]](env), lhs, lhs_len, last)
+          end
+          assigned = true
+        end
+      end
+    end
+
+    if !assigned
+      if is_decl and env != nil
+        env_set(bitcast[Ptr[ScriptEnv]](env), stmt, stmt_len, sv_empty())
+      else
+        p = ExprParser.new(stmt, stmt_len, 0, env, vb_mode, false)
+        last = parse_or(&p)
+      end
+    end
+  end
+  last
+end
+
+@[nogc]
+def eval_script_text(s: String, env: Ptr[ScriptEnv]?, vb_mode: Bool) -> ScriptValue
+  eval_script_bytes(s.cstr, s.len, env, vb_mode)
+end
+
+# --- IActiveScript & IActiveScriptParse ---
+
+@[repr(C)]
+struct ActiveScriptEngine
+  script_obj: ComObject
+  parse_obj: ComObject
+  ref_count: U32
+  in_use: U32
+  vb_mode: Bool
+  state: U32
+  site: Ptr[Void]?
+  env: ScriptEnv
+end
+
+g_script_lock: U32 = 0
+g_script_pool: StaticArray[ActiveScriptEngine, 8] = StaticArray[ActiveScriptEngine, 8].zero()
+
+@[nogc]
+def engine_from_script(raw: Ptr[Void]) -> Ptr[ActiveScriptEngine]
+  bitcast[Ptr[ActiveScriptEngine]](raw)
+end
+
+@[nogc]
+def engine_from_parse(raw: Ptr[Void]) -> Ptr[ActiveScriptEngine]
+  bitcast[Ptr[ActiveScriptEngine]](bitcast[Usize](raw) - sizeof[ComObject]())
+end
+
+@[nogc]
+def active_script_engine_qi(eng: Ptr[ActiveScriptEngine], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  ias = wt.iid_iactive_script
+  iasp32 = wt.iid_iactive_script_parse32
+  iasp64 = wt.iid_iactive_script_parse64
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &ias)
+    eng.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](&eng.script_obj)
+    return abi.s_ok
+  end
+  if abi.guid_eql(id, &iasp32) or abi.guid_eql(id, &iasp64)
+    eng.ref_count += 1
+    ppv.* = bitcast[Ptr[Void]?](&eng.parse_obj)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[nogc]
+def active_script_release_impl(eng: Ptr[ActiveScriptEngine]) -> U32
+  if eng.ref_count > 1
+    eng.ref_count -= 1
+    return eng.ref_count
+  end
+  eng.ref_count = 0
+  eng.in_use = 0
+  eng.site = nil
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  active_script_engine_qi(engine_from_script(raw), riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_add_ref(raw: Ptr[Void]) -> U32
+  e = engine_from_script(raw)
+  e.ref_count += 1
+  e.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_release(raw: Ptr[Void]) -> U32
+  active_script_release_impl(engine_from_script(raw))
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_set_script_site(raw: Ptr[Void], site: Ptr[Void]?) -> I32
+  e = engine_from_script(raw)
+  e.site = site
+  if e.state == wt.script_state_uninitialized
+    e.state = wt.script_state_initialized
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_get_script_site(raw: Ptr[Void], _riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  e = engine_from_script(raw)
+  if ppv == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](ppv).* = e.site
+  if e.site != nil
+    return abi.s_ok
+  end
+  abi.e_fail
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_set_script_state(raw: Ptr[Void], st: U32) -> I32
+  e = engine_from_script(raw)
+  e.state = st
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_get_script_state(raw: Ptr[Void], pst: Ptr[U32]?) -> I32
+  e = engine_from_script(raw)
+  if pst == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[U32]](pst).* = e.state
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_close(raw: Ptr[Void]) -> I32
+  e = engine_from_script(raw)
+  e.state = wt.script_state_closed
+  e.site = nil
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_add_named_item(_raw: Ptr[Void], _name: Ptr[U16]?, _flags: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_add_type_lib(_raw: Ptr[Void], _lib: Ptr[Guid]?, _maj: U32, _min: U32, _flags: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_get_script_dispatch(_raw: Ptr[Void], _name: Ptr[U16]?, ppdisp: Ptr[Ptr[Void]?]?) -> I32
+  if ppdisp != nil
+    bitcast[Ptr[Ptr[Void]?]](ppdisp).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_get_current_thread_id(_raw: Ptr[Void], pid: Ptr[U32]?) -> I32
+  if pid != nil
+    bitcast[Ptr[U32]](pid).* = 1
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_get_thread_id(_raw: Ptr[Void], _src: U32, pid: Ptr[U32]?) -> I32
+  if pid != nil
+    bitcast[Ptr[U32]](pid).* = 1
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_get_thread_state(_raw: Ptr[Void], _tid: U32, pst: Ptr[U32]?) -> I32
+  if pst != nil
+    bitcast[Ptr[U32]](pst).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_interrupt(_raw: Ptr[Void], _tid: U32, _excep: Ptr[Void]?, _flags: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def as_clone(_raw: Ptr[Void], pp: Ptr[Ptr[Void]?]?) -> I32
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = nil
+  end
+  abi.e_notimpl
+end
+
+g_active_script_vtbl: IActiveScriptVtbl = IActiveScriptVtbl.new(
+  &as_qi, &as_add_ref, &as_release, &as_set_script_site, &as_get_script_site,
+  &as_set_script_state, &as_get_script_state, &as_close, &as_add_named_item,
+  &as_add_type_lib, &as_get_script_dispatch, &as_get_current_thread_id,
+  &as_get_thread_id, &as_get_thread_state, &as_interrupt, &as_clone
+)
+
+@[callconv("winapi")]
+@[nogc]
+def asp_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  active_script_engine_qi(engine_from_parse(raw), riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def asp_add_ref(raw: Ptr[Void]) -> U32
+  e = engine_from_parse(raw)
+  e.ref_count += 1
+  e.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def asp_release(raw: Ptr[Void]) -> U32
+  active_script_release_impl(engine_from_parse(raw))
+end
+
+@[callconv("winapi")]
+@[nogc]
+def asp_init_new(raw: Ptr[Void]) -> I32
+  e = engine_from_parse(raw)
+  e.env = ScriptEnv.zero()
+  e.env.case_insensitive = e.vb_mode
+  e.state = wt.script_state_initialized
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def asp_add_scriptlet(_raw: Ptr[Void], _dn: Ptr[U16]?, _c: Ptr[U16]?, _in: Ptr[U16]?, _sn: Ptr[U16]?, _en: Ptr[U16]?, _ed: Ptr[U16]?, _ctx: Usize, _sln: U32, _fl: U32, pbstr_name: Ptr[Ptr[U16]?]?, _excep: Ptr[Void]?) -> I32
+  if pbstr_name != nil
+    bitcast[Ptr[Ptr[U16]?]](pbstr_name).* = wt.alloc_bstr_utf8("scriptlet")
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def asp_parse_script_text(raw: Ptr[Void], code_w: Ptr[U16]?, _item: Ptr[U16]?, _punk: Ptr[Void]?, _delim: Ptr[U16]?, _ctx: Usize, _sln: U32, _fl: U32, pvar_result: Ptr[MiniVariant]?, _excep: Ptr[Void]?) -> I32
+  e = engine_from_parse(raw)
+  code_buf: StaticArray[U8, 2048] = StaticArray[U8, 2048].zero()
+  cn: Usize = 0
+  if code_w != nil
+    cn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](code_w), utf16.len_w(code_w), &code_buf[0], 2048)
+  end
+  val = eval_script_bytes(&code_buf[0], cn, &e.env, e.vb_mode)
+  if pvar_result != nil
+    res = bitcast[Ptr[MiniVariant]](pvar_result)
+    res.* = MiniVariant.zero()
+    if val.kind == wt.script_val_empty
+      res.vt = 0
+    elsif val.kind == wt.script_val_number
+      clamped = val.num
+      if clamped > 2147483647.0
+        clamped = 2147483647.0
+      elsif clamped < -2147483648.0
+        clamped = -2147483648.0
+      end
+      as_i = clamped.to_i32
+      if as_i.to_f64 == val.num
+        res.vt = 3 # VT_I4
+        res.data.raw = as_i.to_u32.to_u64
+      else
+        res.vt = 5 # VT_R8
+        res.data.raw = bitcast[U64](val.num)
+      end
+    elsif val.kind == wt.script_val_boolean
+      res.vt = 11 # VT_BOOL
+      if val.flag
+        res.data.raw = 0xFFFF.to_u64
+      else
+        res.data.raw = 0
+      end
+    elsif val.kind == wt.script_val_string
+      res.vt = 8 # VT_BSTR
+      b = wt.alloc_bstr_utf8_len(&val.str_buf[0], val.str_len.to_usize)
+      if b != nil
+        res.data.raw = bitcast[Usize](b).to_u64
+      end
+    end
+  end
+  abi.s_ok
+end
+
+g_active_script_parse_vtbl: IActiveScriptParseVtbl = IActiveScriptParseVtbl.new(
+  &asp_qi, &asp_add_ref, &asp_release, &asp_init_new, &asp_add_scriptlet, &asp_parse_script_text
+)
+
+@[nogc]
+def create_script_engine(vb_mode: Bool, outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  abi.spin_lock(&g_script_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_script_pool[i]
+    if slot.in_use == 0
+      slot.* = ActiveScriptEngine.zero()
+      slot.script_obj.lp_vtbl = bitcast[Ptr[Void]?](&g_active_script_vtbl)
+      slot.parse_obj.lp_vtbl = bitcast[Ptr[Void]?](&g_active_script_parse_vtbl)
+      slot.vb_mode = vb_mode
+      slot.in_use = 1
+      slot.env.case_insensitive = vb_mode
+      hr = active_script_engine_qi(slot, riid, ppv)
+      if hr != abi.s_ok
+        slot.in_use = 0
+      end
+      abi.spin_unlock(&g_script_lock)
+      return hr
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_script_lock)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def jscript_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  create_script_engine(false, outer, riid, ppv)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def vbscript_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  create_script_engine(true, outer, riid, ppv)
+end
+
+g_jscript_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &jscript_factory_create, &cb.static_lock_server
+)
+g_vbscript_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &vbscript_factory_create, &cb.static_lock_server
+)
+
+g_jscript_factory: ComObject = ComObject.zero()
+g_vbscript_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def jscript_factory_ptr() -> Ptr[ComObject]
+  if g_jscript_factory.lp_vtbl == nil
+    g_jscript_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_jscript_factory_vtbl)
+  end
+  &g_jscript_factory
+end
+
+@[nogc]
+def vbscript_factory_ptr() -> Ptr[ComObject]
+  if g_vbscript_factory.lp_vtbl == nil
+    g_vbscript_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_vbscript_factory_vtbl)
+  end
+  &g_vbscript_factory
+end
+
+# --- scrrun: Scripting.Dictionary & Scripting.FileSystemObject ---
+
+@[repr(C)]
+struct DictEntry
+  in_use: Bool
+  key_len: U16
+  key: StaticArray[U8, 64]
+  val_len: U16
+  val: StaticArray[U8, 128]
+end
+
+@[repr(C)]
+struct ScriptingDictionary
+  lp_vtbl: Ptr[IDictionaryVtbl]?
+  ref_count: U32
+  in_use: U32
+  compare_mode: I32
+  count: I32
+  entries: StaticArray[DictEntry, 32]
+end
+
+g_dict_pool: StaticArray[ScriptingDictionary, 8] = StaticArray[ScriptingDictionary, 8].zero()
+
+@[nogc]
+def dict_find_index(self: Ptr[ScriptingDictionary], key: Ptr[U8], key_len: Usize) -> I32
+  i: Usize = 0
+  while i < 32
+    e = &self.entries[i]
+    if e.in_use
+      eq = false
+      if self.compare_mode != 0
+        eq = utf16.eql_ascii_ignore_case(&e.key[0], e.key_len.to_usize, key, key_len)
+      else
+        eq = wt.bytes_eql(&e.key[0], e.key_len.to_usize, key, key_len)
+      end
+      if eq
+        return i.to_i32
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idisp = abi.iid_idispatch()
+  idict = wt.iid_idictionary
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &idisp) or abi.guid_eql(id, &idict)
+    _ = dict_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_add(raw: Ptr[Void], key_w: Ptr[U16]?, val_w: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  kbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  kn: Usize = 0
+  if key_w != nil
+    kn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](key_w), utf16.len_w(key_w), &kbuf[0], 64)
+  end
+  if dict_find_index(self, &kbuf[0], kn) >= 0
+    return abi.e_invalidarg
+  end
+  i: Usize = 0
+  while i < 32
+    e = &self.entries[i]
+    if !e.in_use
+      e.in_use = true
+      wt.memcpy_bytes(&e.key[0], &kbuf[0], kn)
+      e.key_len = kn.to_u16
+      if val_w != nil
+        e.val_len = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](val_w), utf16.len_w(val_w), &e.val[0], 128).to_u16
+      else
+        e.val_len = 0
+      end
+      self.count += 1
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_exists(raw: Ptr[Void], key_w: Ptr[U16]?, p_exists: Ptr[I16]?) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  if p_exists == nil
+    return abi.e_invalidarg
+  end
+  kbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  kn: Usize = 0
+  if key_w != nil
+    kn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](key_w), utf16.len_w(key_w), &kbuf[0], 64)
+  end
+  if dict_find_index(self, &kbuf[0], kn) >= 0
+    bitcast[Ptr[I16]](p_exists).* = -1
+  else
+    bitcast[Ptr[I16]](p_exists).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_get_item(raw: Ptr[Void], key_w: Ptr[U16]?, p_val: Ptr[Ptr[U16]?]?) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  if p_val == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](p_val)
+  kbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  kn: Usize = 0
+  if key_w != nil
+    kn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](key_w), utf16.len_w(key_w), &kbuf[0], 64)
+  end
+  idx = dict_find_index(self, &kbuf[0], kn)
+  if idx >= 0
+    e = &self.entries[idx.to_usize]
+    out.* = wt.alloc_bstr_utf8_len(&e.val[0], e.val_len.to_usize)
+    return abi.s_ok
+  end
+  out.* = nil
+  abi.s_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_get_count(raw: Ptr[Void], p_count: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  if p_count == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I32]](p_count).* = self.count
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_remove(raw: Ptr[Void], key_w: Ptr[U16]?) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  kbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  kn: Usize = 0
+  if key_w != nil
+    kn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](key_w), utf16.len_w(key_w), &kbuf[0], 64)
+  end
+  idx = dict_find_index(self, &kbuf[0], kn)
+  if idx < 0
+    return abi.e_invalidarg
+  end
+  self.entries[idx.to_usize].in_use = false
+  self.count -= 1
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_remove_all(raw: Ptr[Void]) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  i: Usize = 0
+  while i < 32
+    self.entries[i].in_use = false
+    i += 1
+  end
+  self.count = 0
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_put_compare_mode(raw: Ptr[Void], mode: I32) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  if self.count > 0
+    return abi.e_invalidarg
+  end
+  self.compare_mode = mode
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_get_compare_mode(raw: Ptr[Void], p_mode: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[ScriptingDictionary]](raw)
+  if p_mode == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I32]](p_mode).* = self.compare_mode
+  abi.s_ok
+end
+
+g_dict_vtbl: IDictionaryVtbl = IDictionaryVtbl.new(
+  &dict_qi, &dict_add_ref, &dict_release,
+  &wt.stub_get_type_info_count, &wt.stub_get_type_info, &wt.stub_get_ids_of_names, &wt.stub_invoke,
+  &dict_add, &dict_exists, &dict_get_item, &dict_get_count, &dict_remove, &dict_remove_all,
+  &dict_put_compare_mode, &dict_get_compare_mode
+)
+
+# FileSystemObject path helpers
+@[nogc]
+def fso_filename_bounds(path: Ptr[U8], path_len: Usize, out_start: Ptr[Usize], out_end: Ptr[Usize]) -> Void
+  end_i = path_len
+  while end_i > 0 and (path[end_i - 1] == 92 or path[end_i - 1] == 47)
+    end_i -= 1
+  end
+  start_i = end_i
+  while start_i > 0 and path[start_i - 1] != 92 and path[start_i - 1] != 47
+    start_i -= 1
+  end
+  out_start.* = start_i
+  out_end.* = end_i
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idisp = abi.iid_idispatch()
+  ifs3 = wt.iid_ifile_system3
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &idisp) or abi.guid_eql(id, &ifs3)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_build_path(_raw: Ptr[Void], path_w: Ptr[U16]?, name_w: Ptr[U16]?, pbstr: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  pbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  nbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  pn: Usize = 0
+  nn: Usize = 0
+  if path_w != nil
+    pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](path_w), utf16.len_w(path_w), &pbuf[0], 256)
+  end
+  if name_w != nil
+    nn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](name_w), utf16.len_w(name_w), &nbuf[0], 256)
+  end
+  res: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  len: Usize = 0
+  wt.memcpy_bytes(&res[0], &pbuf[0], pn)
+  len += pn
+  if len > 0 and res[len - 1] != 92 and res[len - 1] != 47 and nn > 0 and nbuf[0] != 92 and nbuf[0] != 47
+    res[len] = 92
+    len += 1
+  end
+  cn = wt.copy_bytes_into(&res[len], 512 - len, &nbuf[0], nn)
+  len += cn
+  bitcast[Ptr[Ptr[U16]?]](pbstr).* = wt.alloc_bstr_utf8_len(&res[0], len)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_get_file_name(_raw: Ptr[Void], path_w: Ptr[U16]?, pbstr: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  pbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  pn: Usize = 0
+  if path_w != nil
+    pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](path_w), utf16.len_w(path_w), &pbuf[0], 256)
+  end
+  s: Usize = 0
+  e: Usize = 0
+  fso_filename_bounds(&pbuf[0], pn, &s, &e)
+  bitcast[Ptr[Ptr[U16]?]](pbstr).* = wt.alloc_bstr_utf8_len(&pbuf[s], e - s)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_get_base_name(_raw: Ptr[Void], path_w: Ptr[U16]?, pbstr: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  pbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  pn: Usize = 0
+  if path_w != nil
+    pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](path_w), utf16.len_w(path_w), &pbuf[0], 256)
+  end
+  s: Usize = 0
+  e: Usize = 0
+  fso_filename_bounds(&pbuf[0], pn, &s, &e)
+  fname = &pbuf[s]
+  flen = e - s
+  dot = wt.last_index_of_byte(fname, flen, 46)
+  bitcast[Ptr[Ptr[U16]?]](pbstr).* = wt.alloc_bstr_utf8_len(fname, dot)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_get_extension_name(_raw: Ptr[Void], path_w: Ptr[U16]?, pbstr: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  pbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  pn: Usize = 0
+  if path_w != nil
+    pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](path_w), utf16.len_w(path_w), &pbuf[0], 256)
+  end
+  s: Usize = 0
+  e: Usize = 0
+  fso_filename_bounds(&pbuf[0], pn, &s, &e)
+  fname = &pbuf[s]
+  flen = e - s
+  dot = wt.last_index_of_byte(fname, flen, 46)
+  if dot < flen
+    bitcast[Ptr[Ptr[U16]?]](pbstr).* = wt.alloc_bstr_utf8_len(&fname[dot + 1], flen - (dot + 1))
+  else
+    bitcast[Ptr[Ptr[U16]?]](pbstr).* = wt.alloc_bstr_utf8("")
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_get_parent_folder_name(_raw: Ptr[Void], path_w: Ptr[U16]?, pbstr: Ptr[Ptr[U16]?]?) -> I32
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  pbuf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  pn: Usize = 0
+  if path_w != nil
+    pn = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](path_w), utf16.len_w(path_w), &pbuf[0], 256)
+  end
+  end_i = pn
+  while end_i > 0 and (pbuf[end_i - 1] == 92 or pbuf[end_i - 1] == 47)
+    end_i -= 1
+  end
+  while end_i > 0 and pbuf[end_i - 1] != 92 and pbuf[end_i - 1] != 47
+    end_i -= 1
+  end
+  while end_i > 1 and (pbuf[end_i - 1] == 92 or pbuf[end_i - 1] == 47)
+    end_i -= 1
+  end
+  bitcast[Ptr[Ptr[U16]?]](pbstr).* = wt.alloc_bstr_utf8_len(&pbuf[0], end_i)
+  abi.s_ok
+end
+
+g_fso_vtbl: IFileSystemVtbl = IFileSystemVtbl.new(
+  &fso_qi, &cb.static_add_ref, &cb.static_release,
+  &wt.stub_get_type_info_count, &wt.stub_get_type_info, &wt.stub_get_ids_of_names, &wt.stub_invoke,
+  &fso_build_path, &fso_get_file_name, &fso_get_base_name, &fso_get_extension_name, &fso_get_parent_folder_name
+)
+
+g_fso_instance: ComObject = ComObject.zero()
+
+@[nogc]
+def fso_instance_ptr() -> Ptr[ComObject]
+  if g_fso_instance.lp_vtbl == nil
+    g_fso_instance.lp_vtbl = bitcast[Ptr[Void]?](&g_fso_vtbl)
+  end
+  &g_fso_instance
+end
+
+@[callconv("winapi")]
+@[nogc]
+def dict_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  abi.spin_lock(&g_script_lock)
+  i: Usize = 0
+  while i < 8
+    slot = &g_dict_pool[i]
+    if slot.in_use == 0
+      slot.* = ScriptingDictionary.zero()
+      slot.lp_vtbl = &g_dict_vtbl
+      slot.in_use = 1
+      hr = dict_qi(bitcast[Ptr[Void]](slot), riid, ppv)
+      if hr != abi.s_ok
+        slot.in_use = 0
+      end
+      abi.spin_unlock(&g_script_lock)
+      return hr
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_script_lock)
+  abi.e_outofmemory
+end
+
+@[callconv("winapi")]
+@[nogc]
+def fso_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  fso_qi(bitcast[Ptr[Void]](fso_instance_ptr()), riid, ppv)
+end
+
+g_dict_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &dict_factory_create, &cb.static_lock_server
+)
+g_fso_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &fso_factory_create, &cb.static_lock_server
+)
+
+g_dict_factory: ComObject = ComObject.zero()
+g_fso_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def dict_factory_ptr() -> Ptr[ComObject]
+  if g_dict_factory.lp_vtbl == nil
+    g_dict_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_dict_factory_vtbl)
+  end
+  &g_dict_factory
+end
+
+@[nogc]
+def fso_factory_ptr() -> Ptr[ComObject]
+  if g_fso_factory.lp_vtbl == nil
+    g_fso_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_fso_factory_vtbl)
+  end
+  &g_fso_factory
+end
+
+# Generic lightweight IDispatch singleton server
+@[callconv("winapi")]
+@[nogc]
+def generic_disp_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  idisp = abi.iid_idispatch()
+  isc = wt.iid_iscript_control
+  iwsh = wt.iid_iwsh_shell3
+  ihd = wt.iid_ihtml_document2
+  iwb = wt.iid_iweb_browser2
+  if (abi.guid_eql(id, &iu) or abi.guid_eql(id, &idisp) or abi.guid_eql(id, &isc) or abi.guid_eql(id, &iwsh) or abi.guid_eql(id, &ihd) or abi.guid_eql(id, &iwb))
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+g_generic_disp_vtbl: DispatchComVtbl = DispatchComVtbl.new(
+  &generic_disp_qi, &cb.static_add_ref, &cb.static_release,
+  &wt.stub_get_type_info_count, &wt.stub_get_type_info, &wt.stub_get_ids_of_names, &wt.stub_invoke
+)
+g_generic_disp_obj: ComObject = ComObject.zero()
+
+@[nogc]
+def generic_disp_obj_ptr() -> Ptr[ComObject]
+  if g_generic_disp_obj.lp_vtbl == nil
+    g_generic_disp_obj.lp_vtbl = bitcast[Ptr[Void]?](&g_generic_disp_vtbl)
+  end
+  &g_generic_disp_obj
+end
+
+@[callconv("winapi")]
+@[nogc]
+def generic_disp_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  generic_disp_qi(bitcast[Ptr[Void]](generic_disp_obj_ptr()), riid, ppv)
+end
+
+g_generic_disp_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &generic_disp_factory_create, &cb.static_lock_server
+)
+g_generic_disp_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def generic_disp_factory_ptr() -> Ptr[ComObject]
+  if g_generic_disp_factory.lp_vtbl == nil
+    g_generic_disp_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_generic_disp_factory_vtbl)
+  end
+  &g_generic_disp_factory
+end

@@ -1,0 +1,637 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for ucrt_sys_thunks and ntdll/ucrt/* modules (fibers, threadpool,
+# UCRT math/convert/string/ctype/stdio/fs/time/heap/qsort, Win32/DirectSound/GDI/OLE/VCRuntime).
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/net_input_thunks" as net_input_thunks
+import "ntdll/ucrt/math_conv" as mc
+import "ntdll/ucrt/fs_stdio_time" as fst
+import "ntdll/ucrt/ue5_win32" as ue5
+import "ntdll/ucrt_sys_thunks" as ucrt
+
+def assert_approx(actual: F64, expected: F64, tol: F64, msg: String) -> Void
+  test.assert((actual - expected).abs <= tol, msg)
+end
+
+def assert_cstr_eq(p: Ptr[U8]?, expected: String, msg: String) -> Void
+  test.assert(u.eql_lit(u.span_cstr(p), expected), msg)
+end
+
+struct FiberTestState
+  main_fiber: Ptr[Void]?
+  worker_fiber: Ptr[Void]?
+  log: StaticArray[U32, 8]
+  count: Usize
+  seen_data: Ptr[Void]?
+end
+
+@[callconv("win64")] @[nogc]
+def test_fiber_proc(param: Ptr[Void]?) -> Void
+  st = bitcast[Ptr[FiberTestState]](param)
+  st.seen_data = fst.thunk_get_fiber_data()
+  st.log[st.count] = 10
+  st.count += 1
+  fst.thunk_switch_to_fiber(st.main_fiber)
+
+  st.log[st.count] = 30
+  st.count += 1
+  fst.thunk_switch_to_fiber(st.main_fiber)
+end
+
+def test_win32_fibers_context_switching() -> Void
+  test.assert_eq_i64(fst.thunk_is_thread_a_fiber().to_i64, 0, "not fiber initially")
+  state = FiberTestState.zero()
+  main_f = fst.thunk_convert_thread_to_fiber(bitcast[Ptr[Void]?](&state))
+  test.assert(main_f != nil, "ConvertThreadToFiber non-nil")
+  state.main_fiber = main_f
+
+  test.assert_eq_i64(fst.thunk_is_thread_a_fiber().to_i64, 1, "is fiber after convert")
+  cur_f = fst.thunk_get_current_fiber()
+  test.assert_eq_u64(bitcast[Usize](cur_f).to_u64, bitcast[Usize](main_f).to_u64, "GetCurrentFiber matches")
+  test.assert_eq_u64(bitcast[Usize](fst.thunk_get_fiber_data()).to_u64, bitcast[Usize](&state).to_u64, "GetFiberData matches")
+  test.assert(fst.thunk_convert_thread_to_fiber(nil) == nil, "double ConvertThreadToFiber fails")
+  test.assert_eq_u64(os_thunks.thunk_get_last_error().to_u64, 1280, "ERROR_ALREADY_FIBER")
+
+  worker_f = fst.thunk_create_fiber(128 * 1024, bitcast[Ptr[Void]?](&test_fiber_proc), bitcast[Ptr[Void]?](&state))
+  test.assert(worker_f != nil, "CreateFiber non-nil")
+  state.worker_fiber = worker_f
+
+  state.log[state.count] = 1
+  state.count += 1
+  fst.thunk_switch_to_fiber(worker_f)
+
+  state.log[state.count] = 20
+  state.count += 1
+  fst.thunk_switch_to_fiber(worker_f)
+
+  state.log[state.count] = 40
+  state.count += 1
+
+  test.assert_eq_u64(state.count.to_u64, 5, "fiber switch count 5")
+  test.assert_eq_u64(state.log[0].to_u64, 1, "fiber log[0]")
+  test.assert_eq_u64(state.log[1].to_u64, 10, "fiber log[1]")
+  test.assert_eq_u64(state.log[2].to_u64, 20, "fiber log[2]")
+  test.assert_eq_u64(state.log[3].to_u64, 30, "fiber log[3]")
+  test.assert_eq_u64(state.log[4].to_u64, 40, "fiber log[4]")
+  test.assert_eq_u64(bitcast[Usize](state.seen_data).to_u64, bitcast[Usize](&state).to_u64, "worker saw fiber data")
+
+  fst.thunk_delete_fiber(worker_f)
+  test.assert_eq_i64(fst.thunk_convert_fiber_to_thread().to_i64, 1, "ConvertFiberToThread ok")
+  test.assert_eq_i64(fst.thunk_is_thread_a_fiber().to_i64, 0, "not fiber after revert")
+end
+
+struct TpTestCtx
+  work_runs: U32
+  simple_runs: U32
+  timer_runs: U32
+end
+
+@[callconv("win64")] @[nogc]
+def test_tp_work_cb(_inst: Ptr[Void]?, ctx_raw: Ptr[Void]?, _work: Ptr[Void]?) -> Void
+  ctx = bitcast[Ptr[TpTestCtx]](ctx_raw)
+  _ = (&ctx.work_runs).atomic_add(1.to_u32, u.ord_acq_rel)
+end
+
+@[callconv("win64")] @[nogc]
+def test_tp_simple_cb(_inst: Ptr[Void]?, ctx_raw: Ptr[Void]?) -> Void
+  ctx = bitcast[Ptr[TpTestCtx]](ctx_raw)
+  _ = (&ctx.simple_runs).atomic_add(1.to_u32, u.ord_acq_rel)
+end
+
+@[callconv("win64")] @[nogc]
+def test_tp_timer_cb(_inst: Ptr[Void]?, ctx_raw: Ptr[Void]?, _timer: Ptr[Void]?) -> Void
+  ctx = bitcast[Ptr[TpTestCtx]](ctx_raw)
+  _ = (&ctx.timer_runs).atomic_add(1.to_u32, u.ord_acq_rel)
+end
+
+def test_win32_threadpool() -> Void
+  ctx = TpTestCtx.zero()
+  pool = fst.thunk_create_threadpool(nil)
+  test.assert(pool != nil, "CreateThreadpool non-nil")
+  fst.thunk_set_threadpool_thread_maximum(pool, 4)
+  test.assert_eq_i64(fst.thunk_set_threadpool_thread_minimum(pool, 2).to_i64, 1, "SetThreadpoolThreadMinimum ok")
+
+  cg = fst.thunk_create_threadpool_cleanup_group()
+  test.assert(cg != nil, "CreateThreadpoolCleanupGroup non-nil")
+  env = fst.TpCallbackEnviron {
+    version: 3,
+    _pad: 0,
+    pool: pool,
+    cleanup_group: cg,
+    cleanup_group_cancel_callback: nil
+  }
+
+  work = fst.thunk_create_threadpool_work(bitcast[Ptr[Void]?](&test_tp_work_cb), bitcast[Ptr[Void]?](&ctx), bitcast[Ptr[Void]?](&env))
+  test.assert(work != nil, "CreateThreadpoolWork non-nil")
+  i: Usize = 0
+  while i < 8
+    fst.thunk_submit_threadpool_work(work)
+    i += 1
+  end
+  fst.thunk_wait_for_threadpool_work_callbacks(work, 0)
+  test.assert_eq_u64((&ctx.work_runs).atomic_load(u.ord_acquire).to_u64, 8, "work_runs == 8")
+
+  test.assert_eq_i64(fst.thunk_try_submit_threadpool_callback(bitcast[Ptr[Void]?](&test_tp_simple_cb), bitcast[Ptr[Void]?](&ctx), bitcast[Ptr[Void]?](&env)).to_i64, 1, "TrySubmitThreadpoolCallback ok")
+  spins: Usize = 0
+  while (&ctx.simple_runs).atomic_load(u.ord_acquire) == 0 and spins < 200
+    ts = u.Timespec { tv_sec: 0, tv_nsec: 5000000 }
+    _ = u.nanosleep(&ts, nil)
+    spins += 1
+  end
+  test.assert_eq_u64((&ctx.simple_runs).atomic_load(u.ord_acquire).to_u64, 1, "simple_runs == 1")
+
+  timer = fst.thunk_create_threadpool_timer(bitcast[Ptr[Void]?](&test_tp_timer_cb), bitcast[Ptr[Void]?](&ctx), bitcast[Ptr[Void]?](&env))
+  test.assert(timer != nil, "CreateThreadpoolTimer non-nil")
+  rel_5ms = bitcast[U64](-50000.to_i64)
+  ft = fst.FileTime {
+    dw_low_date_time: (rel_5ms & 0xFFFFFFFF).to_u32,
+    dw_high_date_time: (rel_5ms >> 32).to_u32
+  }
+  fst.thunk_set_threadpool_timer(timer, &ft, 0, 0)
+  test.assert_eq_i64(fst.thunk_is_threadpool_timer_set(timer).to_i64, 1, "IsThreadpoolTimerSet == 1")
+  spins = 0
+  while (&ctx.timer_runs).atomic_load(u.ord_acquire) == 0 and spins < 200
+    ts = u.Timespec { tv_sec: 0, tv_nsec: 5000000 }
+    _ = u.nanosleep(&ts, nil)
+    spins += 1
+  end
+  test.assert((&ctx.timer_runs).atomic_load(u.ord_acquire) >= 1, "timer_runs >= 1")
+
+  fst.thunk_close_threadpool_cleanup_group_members(cg, 1, nil)
+  fst.thunk_close_threadpool_cleanup_group(cg)
+  fst.thunk_close_threadpool(pool)
+end
+
+def test_ucrt_math_convert_string_ctype() -> Void
+  nan64 = bitcast[F64](0x7FF8000000000000.to_u64)
+  inf64 = bitcast[F64](0x7FF0000000000000.to_u64)
+  nan32 = bitcast[F32](0x7FC00000.to_u32)
+
+  assert_approx(mc.thunk_acos(1.0), 0.0, 0.000000000001, "acos(1.0)")
+  assert_approx(mc.thunk_hypot(3.0, 4.0), 5.0, 0.000000000001, "hypot(3,4)")
+  assert_approx(mc.thunk_cbrt(27.0), 3.0, 0.000000000001, "cbrt(27)")
+  assert_approx(mc.thunk_fmod(7.5, 3.0), 1.5, 0.000000000001, "fmod(7.5,3)")
+  assert_approx(mc.thunk_fma(3.0, 4.0, 2.0), 14.0, 0.000000000001, "fma")
+  assert_approx(mc.thunk_rint(2.5), 2.0, 0.000000000001, "rint(2.5)")
+  assert_approx(mc.thunk_rint(3.5), 4.0, 0.000000000001, "rint(3.5)")
+  test.assert_eq_i64(mc.thunk_lround(2.5).to_i64, 3, "lround(2.5)")
+  test.assert_eq_i64(mc.thunk_llround(-2.5), -3, "llround(-2.5)")
+  test.assert_eq_i64(mc.thunk_isnan(nan64).to_i64, 1, "_isnan(nan)")
+  test.assert_eq_i64(mc.thunk_finite(42.0).to_i64, 1, "_finite(42)")
+  test.assert_eq_i64(mc.thunk_finite(inf64).to_i64, 0, "_finite(inf)")
+  test.assert_eq_i64(mc.thunk_dclass(0.0).to_i64, 0, "_dclass(0)")
+  test.assert_eq_i64(mc.thunk_fdclass(nan32).to_i64, 2, "_fdclass(nan)")
+  assert_approx(mc.thunk_chgsign(3.5), -3.5, 0.000000000001, "_chgsign")
+  assert_approx(mc.thunk_scalb(3.0, 2), 12.0, 0.000000000001, "_scalb")
+
+  ipart: F64 = 0.0
+  fpart = mc.thunk_modf(3.75, &ipart)
+  assert_approx(ipart, 3.0, 0.000000000001, "modf ipart")
+  assert_approx(fpart, 0.75, 0.000000000001, "modf fpart")
+
+  exp_out: I32 = 0
+  sig = mc.thunk_frexp(8.0, &exp_out)
+  assert_approx(sig, 0.5, 0.000000000001, "frexp sig")
+  test.assert_eq_i64(exp_out.to_i64, 4, "frexp exp")
+  assert_approx(mc.thunk_ldexp(sig, exp_out), 8.0, 0.000000000001, "ldexp")
+
+  assert_approx(mc.thunk_atof("-12.5"), -12.5, 0.000000001, "atof")
+  wnum: StaticArray[U16, 6] = ['-'.to_u16, '4'.to_u16, '2'.to_u16, '9'.to_u16, '9'.to_u16, 0]
+  test.assert_eq_i64(mc.thunk_wtoi(&wnum[0]).to_i64, -4299, "_wtoi")
+  test.assert_eq_i64(mc.thunk_wtoi64(&wnum[0]), -4299, "_wtoi64")
+  test.assert_eq_i64(mc.thunk_strtoi64("0xFF", nil, 16), 0xFF, "_strtoi64")
+
+  ibuf = StaticArray[U8, 32].zero()
+  _ = mc.thunk_itoa(-1234, &ibuf[0], 10)
+  assert_cstr_eq(&ibuf[0], "-1234", "_itoa")
+  _ = mc.thunk_ui64toa(255, &ibuf[0], 16)
+  assert_cstr_eq(&ibuf[0], "ff", "_ui64toa")
+
+  test.assert_eq_i64(mc.thunk_stricmp("Unreal", "UNREAL").to_i64, 0, "_stricmp")
+  test.assert_eq_i64(mc.thunk_strnicmp("Engine5", "engXXX", 3).to_i64, 0, "_strnicmp")
+  dup = mc.thunk_strdup("hello")
+  test.assert(dup != nil, "_strdup non-nil")
+  assert_cstr_eq(dup, "hello", "_strdup eq")
+  _ = mc.thunk_strupr(dup)
+  assert_cstr_eq(dup, "HELLO", "_strupr eq")
+  _ = mc.thunk_strlwr(dup)
+  assert_cstr_eq(dup, "hello", "_strlwr eq")
+  u.free(bitcast[Ptr[Void]?](dup))
+  test.assert_eq_i64(mc.thunk_isxdigit('F'.to_i32).to_i64, 1, "isxdigit")
+  test.assert_eq_i64(mc.thunk_tolower('A'.to_i32).to_i64, 'a'.to_i64, "tolower")
+  test.assert_eq_u64(mc.thunk_towupper('z'.to_u16).to_u64, 'Z'.to_u64, "towupper")
+end
+
+@[callconv("win64")] @[nogc]
+def test_int_cmp_win64(a: Ptr[Void]?, b: Ptr[Void]?) -> I32
+  va = bitcast[Ptr[I32]](a).*
+  vb = bitcast[Ptr[I32]](b).*
+  if va < vb
+    return -1
+  elsif va > vb
+    return 1
+  end
+  0
+end
+
+def test_ucrt_stdio_fs_heap_qsort_time() -> Void
+  out_buf = StaticArray[U8, 128].zero()
+  label: Ptr[U8] = "UE5"
+  f_bits = bitcast[U64](3.25)
+  args: StaticArray[U64, 4] = [bitcast[Usize](label).to_u64, 42, 0x2A, f_bits]
+  n = fst.thunk_stdio_common_vsprintf(0, &out_buf[0], 128, "%s:%04d:0x%X:%.2f", nil, &args[0])
+  test.assert(n > 0, "vsprintf n > 0")
+  assert_cstr_eq(&out_buf[0], "UE5:0042:0x2A:3.25", "vsprintf formatted")
+
+  g_args: StaticArray[U64, 6] = [
+    bitcast[U64](1.0),
+    bitcast[U64](2.5),
+    bitcast[U64](0.00001),
+    bitcast[U64](1500000000000000.0),
+    bitcast[U64](0.0),
+    bitcast[U64](123456.789)
+  ]
+  gn = fst.thunk_stdio_common_vsprintf(0, &out_buf[0], 128, "%.14g|%.14g|%.14g|%.14g|%.14g|%g", nil, &g_args[0])
+  test.assert(gn > 0, "vsprintf %g n > 0")
+  assert_cstr_eq(&out_buf[0], "1|2.5|1e-05|1.5e+15|0|123457", "vsprintf %g")
+
+  out_int: I32 = 0
+  out_hex: U32 = 0
+  out_word = StaticArray[U8, 32].zero()
+  scan_args: StaticArray[U64, 3] = [
+    bitcast[Usize](&out_int).to_u64,
+    bitcast[Usize](&out_hex).to_u64,
+    bitcast[Usize](&out_word[0]).to_u64
+  ]
+  scanned = fst.thunk_stdio_common_vsscanf(0, "123 1A silent", 13, "%d %x %s", nil, &scan_args[0])
+  test.assert_eq_i64(scanned.to_i64, 3, "vsscanf count 3")
+  test.assert_eq_i64(out_int.to_i64, 123, "vsscanf int")
+  test.assert_eq_u64(out_hex.to_u64, 0x1A, "vsscanf hex")
+  assert_cstr_eq(&out_word[0], "silent", "vsscanf word")
+
+  test_path: Ptr[U8] = "Z:\\tmp\\vodka_ue5_thunks_test.tmp"
+  fp = fst.thunk_fopen(test_path, "wb")
+  test.assert(fp != nil, "fopen wb non-nil")
+  payload: String = "VodkaUE5Data"
+  test.assert_eq_u64(fst.thunk_fwrite(bitcast[Ptr[Void]?](payload.cstr), 1, payload.len, fp).to_u64, payload.len.to_u64, "fwrite len")
+  test.assert_eq_i64(fst.thunk_fclose(fp).to_i64, 0, "fclose ok")
+  test.assert_eq_i64(fst.thunk_access(test_path, 0).to_i64, 0, "_access ok")
+
+  st = fst.WinStat64.zero()
+  test.assert_eq_i64(fst.thunk_stat64(test_path, &st).to_i64, 0, "_stat64 ok")
+  test.assert_eq_i64(st.st_size, payload.len.to_i64, "st_size matches")
+  test.assert_eq_i64(fst.thunk_unlink(test_path).to_i64, 0, "_unlink ok")
+
+  p1 = fst.thunk_aligned_malloc(64, 64)
+  test.assert(p1 != nil, "_aligned_malloc non-nil")
+  test.assert_eq_u64((bitcast[Usize](p1) % 64).to_u64, 0, "_aligned_malloc aligned")
+  bitcast[Ptr[U64]](p1).* = 0xDEADBEEFCAFEBABE
+  p2 = fst.thunk_aligned_realloc(p1, 256, 64)
+  test.assert(p2 != nil, "_aligned_realloc non-nil")
+  test.assert_eq_u64((bitcast[Usize](p2) % 64).to_u64, 0, "_aligned_realloc aligned")
+  test.assert_eq_u64(bitcast[Ptr[U64]](p2).*, 0xDEADBEEFCAFEBABE, "_aligned_realloc preserved payload")
+  fst.thunk_aligned_free(p2)
+
+  nums: StaticArray[I32, 6] = [9, 2, 7, 1, 5, 3]
+  fst.thunk_qsort(bitcast[Ptr[Void]?](&nums[0]), 6, sizeof[I32](), bitcast[Ptr[Void]?](&test_int_cmp_win64))
+  test.assert_eq_i64(nums[0].to_i64, 1, "qsort[0]")
+  test.assert_eq_i64(nums[1].to_i64, 2, "qsort[1]")
+  test.assert_eq_i64(nums[2].to_i64, 3, "qsort[2]")
+  test.assert_eq_i64(nums[3].to_i64, 5, "qsort[3]")
+  test.assert_eq_i64(nums[4].to_i64, 7, "qsort[4]")
+  test.assert_eq_i64(nums[5].to_i64, 9, "qsort[5]")
+  key: I32 = 7
+  found = fst.thunk_bsearch(bitcast[Ptr[Void]?](&key), bitcast[Ptr[Void]?](&nums[0]), 6, sizeof[I32](), bitcast[Ptr[Void]?](&test_int_cmp_win64))
+  test.assert(found != nil, "bsearch found")
+  test.assert_eq_i64(bitcast[Ptr[I32]](found).*.to_i64, 7, "bsearch value 7")
+
+  d = fst.thunk_div(17, 5)
+  test.assert_eq_i64(d.quot.to_i64, 3, "div quot")
+  test.assert_eq_i64(d.rem.to_i64, 2, "div rem")
+  epoch: I64 = 0
+  wtm = fst.WinTm.zero()
+  test.assert_eq_i64(fst.thunk_gmtime64_s(&wtm, &epoch).to_i64, 0, "_gmtime64_s ok")
+  test.assert_eq_i64(wtm.tm_year.to_i64, 70, "tm_year 70")
+end
+
+@[callconv("win64")] @[nogc]
+def test_run_once_init(_ro: Ptr[Void]?, param: Ptr[Void]?, ctx: Ptr[Ptr[Void]?]?) -> U32
+  cnt = bitcast[Ptr[U32]](param)
+  cnt.* += 1
+  if ctx != nil
+    bitcast[Ptr[Ptr[Void]?]](ctx).* = bitcast[Ptr[Void]?](0x12340.to_usize)
+  end
+  1
+end
+
+def test_win32_ole_gdi_dsound_d3dperf_dwm() -> Void
+  ro: Usize = 0
+  calls: U32 = 0
+  out_ctx: Ptr[Void]? = nil
+  test.assert_eq_i64(ue5.thunk_rtl_run_once_execute_once(bitcast[Ptr[Void]?](&ro), bitcast[Ptr[Void]?](&test_run_once_init), bitcast[Ptr[Void]?](&calls), &out_ctx).to_i64, 0, "RtlRunOnceExecuteOnce 1")
+  test.assert_eq_i64(ue5.thunk_rtl_run_once_execute_once(bitcast[Ptr[Void]?](&ro), bitcast[Ptr[Void]?](&test_run_once_init), bitcast[Ptr[Void]?](&calls), &out_ctx).to_i64, 0, "RtlRunOnceExecuteOnce 2")
+  test.assert_eq_u64(calls.to_u64, 1, "run_once called once")
+  test.assert_eq_u64(bitcast[Usize](out_ctx).to_u64, 0x12340, "run_once out_ctx")
+
+  u16_buf = StaticArray[U16, 16].zero()
+  u16_bytes: U32 = 0
+  test.assert_eq_i64(ue5.thunk_rtl_utf8_to_unicode_n(&u16_buf[0], 32, &u16_bytes, "ABC", 3).to_i64, 0, "RtlUTF8ToUnicodeN ok")
+  test.assert_eq_u64(u16_bytes.to_u64, 6, "u16_bytes 6")
+  test.assert_eq_u64(u16_buf[0].to_u64, 'A'.to_u64, "u16[0] A")
+  test.assert_eq_u64(u16_buf[1].to_u64, 'B'.to_u64, "u16[1] B")
+  test.assert_eq_u64(u16_buf[2].to_u64, 'C'.to_u64, "u16[2] C")
+
+  guid_w: StaticArray[U16, 39] = [
+    '{'.to_u16, '1'.to_u16, '2'.to_u16, '3'.to_u16, '4'.to_u16, '5'.to_u16, '6'.to_u16, '7'.to_u16, '8'.to_u16,
+    '-'.to_u16, '9'.to_u16, 'A'.to_u16, 'B'.to_u16, 'C'.to_u16,
+    '-'.to_u16, 'D'.to_u16, 'E'.to_u16, 'F'.to_u16, '0'.to_u16,
+    '-'.to_u16, '1'.to_u16, '2'.to_u16, '3'.to_u16, '4'.to_u16,
+    '-'.to_u16, '5'.to_u16, '6'.to_u16, '7'.to_u16, '8'.to_u16, '9'.to_u16, 'A'.to_u16, 'B'.to_u16, 'C'.to_u16, 'D'.to_u16, 'E'.to_u16, 'F'.to_u16, '0'.to_u16,
+    '}'.to_u16, 0
+  ]
+  parsed_guid = ue5.Guid.zero()
+  test.assert_eq_i64(ue5.thunk_clsid_from_string(&guid_w[0], &parsed_guid).to_i64, 0, "CLSIDFromString ok")
+  test.assert_eq_u64(parsed_guid.data1.to_u64, 0x12345678, "guid data1")
+  test.assert_eq_u64(parsed_guid.data2.to_u64, 0x9ABC, "guid data2")
+  test.assert_eq_u64(parsed_guid.data3.to_u64, 0xDEF0, "guid data3")
+  test.assert_eq_u64(parsed_guid.data4[7].to_u64, 0xF0, "guid data4[7]")
+
+  dir_w: StaticArray[U16, 8] = ['C'.to_u16, ':'.to_u16, '\\'.to_u16, 'G'.to_u16, 'a'.to_u16, 'm'.to_u16, 'e'.to_u16, 0]
+  file_w: StaticArray[U16, 10] = ['b'.to_u16, 'i'.to_u16, 'n'.to_u16, '\\'.to_u16, 'a'.to_u16, '.'.to_u16, 'e'.to_u16, 'x'.to_u16, 'e'.to_u16, 0]
+  combined = StaticArray[U16, 64].zero()
+  _ = ue5.thunk_path_combine_w(&combined[0], &dir_w[0], &file_w[0])
+  test.assert_eq_u64(mc.utf16_len(&combined[0]).to_u64, 17, "PathCombineW len 17")
+  test.assert_eq_i64(ue5.thunk_path_remove_file_spec_w(&combined[0]).to_i64, 1, "PathRemoveFileSpecW ok")
+  test.assert_eq_u64(mc.utf16_len(&combined[0]).to_u64, 11, "PathRemoveFileSpecW len 11")
+
+  bmi = ue5.BitmapInfoHeader.zero()
+  bmi.bi_size = sizeof[ue5.BitmapInfoHeader]().to_u32
+  bmi.bi_width = 16
+  bmi.bi_height = 16
+  bmi.bi_planes = 1
+  bmi.bi_bit_count = 32
+  dib_bits: Ptr[Void]? = nil
+  hbm = ue5.thunk_create_dib_section(0, &bmi, 0, &dib_bits, 0, 0)
+  test.assert(hbm != 0, "CreateDIBSection ok")
+  test.assert(dib_bits != nil, "dib_bits non-nil")
+  test.assert_eq_i64(ue5.thunk_delete_object(hbm).to_i64, 1, "DeleteObject(hbm)")
+
+  rgn = ue5.thunk_create_rect_rgn(10, 20, 100, 200)
+  test.assert_eq_i64(ue5.thunk_pt_in_region(rgn, 50, 50).to_i64, 1, "PtInRegion inside")
+  test.assert_eq_i64(ue5.thunk_pt_in_region(rgn, 5, 50).to_i64, 0, "PtInRegion outside")
+  test.assert_eq_i64(ue5.thunk_delete_object(rgn).to_i64, 1, "DeleteObject(rgn)")
+
+  ds_ptr: Ptr[Void]? = nil
+  test.assert_eq_i64(ue5.thunk_direct_sound_create8(nil, &ds_ptr, nil).to_i64, 0, "DirectSoundCreate8 ok")
+  ds_obj = bitcast[Ptr[ue5.DsDeviceObj]](ds_ptr)
+  ds_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](ds_obj.vtbl.release)
+  test.assert_eq_u64(ds_rel(bitcast[Ptr[Void]](ds_ptr)).to_u64, 0, "DirectSound Release 0")
+
+  dsc_ptr: Ptr[Void]? = nil
+  test.assert_eq_i64(ue5.thunk_direct_sound_capture_create8(nil, &dsc_ptr, nil).to_i64, 0, "DirectSoundCaptureCreate8 ok")
+  dsc_obj = bitcast[Ptr[ue5.DscDeviceObj]](dsc_ptr)
+  dsc_get_caps = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[U32]) -> I32](dsc_obj.vtbl.get_caps)
+  dsc_caps: StaticArray[U32, 4] = [16, 0, 0, 0]
+  test.assert_eq_i64(dsc_get_caps(bitcast[Ptr[Void]](dsc_ptr), &dsc_caps[0]).to_i64, 0, "DSC GetCaps ok")
+  test.assert(dsc_caps[2] != 0, "DSC formats non-zero")
+  test.assert_eq_u64(dsc_caps[3].to_u64, 2, "DSC channels 2")
+
+  dsc_desc = StaticArray[U8, 40].zero()
+  u.write_u32_le(&dsc_desc[0], 0, 40)
+  u.write_u32_le(&dsc_desc[0], 8, 16000)
+  dsc_buf_ptr: Ptr[Void]? = nil
+  dsc_create_buf = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[U8], Ptr[Ptr[Void]?], Ptr[Void]?) -> I32](dsc_obj.vtbl.create_capture_buffer)
+  test.assert_eq_i64(dsc_create_buf(bitcast[Ptr[Void]](dsc_ptr), &dsc_desc[0], &dsc_buf_ptr, nil).to_i64, 0, "DSC CreateCaptureBuffer ok")
+  dsc_buf = bitcast[Ptr[ue5.DscBufferObj]](dsc_buf_ptr)
+  dscb_caps: StaticArray[U32, 4] = [16, 0, 0, 0]
+  dscb_get_caps = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[U32]) -> I32](dsc_buf.vtbl.get_caps)
+  test.assert_eq_i64(dscb_get_caps(bitcast[Ptr[Void]](dsc_buf_ptr), &dscb_caps[0]).to_i64, 0, "DSCB GetCaps ok")
+  test.assert_eq_u64(dscb_caps[2].to_u64, 16000, "DSCB 16000 Hz")
+  dscb_start = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32) -> I32](dsc_buf.vtbl.start)
+  test.assert_eq_i64(dscb_start(bitcast[Ptr[Void]](dsc_buf_ptr), 1).to_i64, 0, "DSCB Start ok")
+  cap_st: U32 = 0
+  dscb_get_status = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[U32]) -> I32](dsc_buf.vtbl.get_status)
+  test.assert_eq_i64(dscb_get_status(bitcast[Ptr[Void]](dsc_buf_ptr), &cap_st).to_i64, 0, "DSCB GetStatus ok")
+  test.assert_eq_u64(cap_st.to_u64, 3, "DSCB status 3")
+  lp1: Ptr[Void]? = nil
+  ll1: U32 = 0
+  dscb_lock = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?], Ptr[U32], Ptr[Void]?, Ptr[Void]?, U32) -> I32](dsc_buf.vtbl.lock)
+  test.assert_eq_i64(dscb_lock(bitcast[Ptr[Void]](dsc_buf_ptr), 0, 1024, &lp1, &ll1, nil, nil, 0).to_i64, 0, "DSCB Lock ok")
+  test.assert(lp1 != nil, "DSCB Lock ptr non-nil")
+  test.assert_eq_u64(ll1.to_u64, 1024, "DSCB Lock len 1024")
+  dscb_unlock = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void], Ptr[Void]?, U32, Ptr[Void]?, U32) -> I32](dsc_buf.vtbl.unlock)
+  test.assert_eq_i64(dscb_unlock(bitcast[Ptr[Void]](dsc_buf_ptr), lp1, ll1, nil, 0).to_i64, 0, "DSCB Unlock ok")
+  dscb_stop = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> I32](dsc_buf.vtbl.stop)
+  test.assert_eq_i64(dscb_stop(bitcast[Ptr[Void]](dsc_buf_ptr)).to_i64, 0, "DSCB Stop ok")
+  dscb_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](dsc_buf.vtbl.release)
+  test.assert_eq_u64(dscb_rel(bitcast[Ptr[Void]](dsc_buf_ptr)).to_u64, 0, "DSCB Release 0")
+  dsc_rel = bitcast[@[nogc] @[callconv("win64")] Fn(Ptr[Void]) -> U32](dsc_obj.vtbl.release)
+  test.assert_eq_u64(dsc_rel(bitcast[Ptr[Void]](dsc_ptr)).to_u64, 0, "DSC Release 0")
+
+  xi = ue5.XInputStateLocal.zero()
+  test.assert_eq_u64(ue5.thunk_xinput_get_state(0, &xi).to_u64, 1167, "XInputGetState disconnected")
+  test.assert_eq_u64(ue5.thunk_xinput_set_state(0, nil).to_u64, 1167, "XInputSetState disconnected")
+
+  d0 = ue5.thunk_d3dperf_begin_event(0, nil)
+  test.assert_eq_i64(ue5.thunk_d3dperf_end_event().to_i64, d0.to_i64, "D3DPERF depth matches")
+  dwm_on: I32 = 0
+  test.assert_eq_i64(ue5.thunk_dwm_is_composition_enabled(&dwm_on).to_i64, 0, "DwmIsCompositionEnabled ok")
+  test.assert_eq_i64(dwm_on.to_i64, 1, "dwm_on 1")
+end
+
+def test_ucrt_resolve_and_ordinals() -> Void
+  names: StaticArray[String, 428] = [
+    "ConvertThreadToFiber", "ConvertThreadToFiberEx", "ConvertFiberToThread", "CreateFiber",
+    "CreateFiberEx", "DeleteFiber", "SwitchToFiber", "GetCurrentFiber",
+    "GetFiberData", "IsThreadAFiber", "CreateThreadpoolWork", "SubmitThreadpoolWork",
+    "WaitForThreadpoolWorkCallbacks", "CloseThreadpoolWork", "CreateThreadpoolTimer", "SetThreadpoolTimer",
+    "IsThreadpoolTimerSet", "WaitForThreadpoolTimerCallbacks", "CloseThreadpoolTimer", "CreateThreadpoolWait",
+    "SetThreadpoolWait", "WaitForThreadpoolWaitCallbacks", "CloseThreadpoolWait", "TrySubmitThreadpoolCallback",
+    "CreateThreadpool", "CloseThreadpool", "CreateThreadpoolCleanupGroup", "CloseThreadpoolCleanupGroup",
+    "CloseThreadpoolCleanupGroupMembers", "SetThreadpoolThreadMaximum", "SetThreadpoolThreadMinimum", "acos",
+    "acosf", "asin", "asinf", "atan",
+    "atanf", "atan2", "atan2f", "cos",
+    "cosf", "cosh", "coshf", "sin",
+    "sinf", "sinh", "sinhf", "tan",
+    "tanf", "tanh", "tanhf", "exp",
+    "expf", "exp2", "exp2f", "log",
+    "logf", "log10", "log10f", "log2",
+    "log2f", "pow", "powf", "sqrt",
+    "sqrtf", "cbrt", "cbrtf", "ceil",
+    "ceilf", "floor", "floorf", "trunc",
+    "truncf", "round", "roundf", "fmod",
+    "fmodf", "modf", "modff", "frexp",
+    "ldexp", "hypot", "hypotf", "fabs",
+    "fabsf", "copysign", "copysignf", "fma",
+    "fmaf", "remainder", "remainderf", "nextafter",
+    "nextafterf", "_isnan", "_finite", "_dsign",
+    "_dtest", "_fdclass", "_dclass", "_chgsign",
+    "_chgsignf", "_scalb", "nearbyint", "nearbyintf",
+    "rint", "rintf", "lrint", "lrintf",
+    "llround", "llroundf", "lround", "lroundf",
+    "atof", "_wtof", "_wtoi", "_wtoi64",
+    "_strtoi64", "_strtoui64", "_wcstoi64", "_wcstoui64",
+    "wcstod", "wcstof", "wcstol", "wcstoul",
+    "wcstombs", "mbstowcs", "_itoa", "_itow",
+    "_i64toa", "_ui64toa", "_strdup", "_wcsdup",
+    "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp",
+    "_strlwr", "_strupr", "_wcslwr", "_wcsupr",
+    "isalnum", "isalpha", "isdigit", "isxdigit",
+    "isprint", "isspace", "ispunct", "iscntrl",
+    "isgraph", "islower", "isupper", "tolower",
+    "toupper", "iswalnum", "iswalpha", "iswdigit",
+    "iswxdigit", "iswprint", "iswpunct", "iswcntrl",
+    "iswlower", "iswupper", "towlower", "towupper",
+    "strrchr", "strpbrk", "strspn", "strcspn",
+    "wcschr", "wcsrchr", "wcsstr", "wcspbrk",
+    "wcscat", "wcscpy", "wcsncat", "wcsncmp",
+    "wcsnlen", "_mbspbrk", "_access", "_waccess",
+    "_unlink", "_wunlink", "_stat64", "_stat64i32",
+    "_wstat64", "_fstat64", "_filelengthi64", "_fseeki64",
+    "_ftelli64", "_lock_file", "_unlock_file", "_fileno",
+    "_get_osfhandle", "_open_osfhandle", "_isatty", "_setmode",
+    "_chsize_s", "fopen", "_wfopen", "fclose",
+    "fread", "fwrite", "fflush", "fgets",
+    "fputs", "fgetc", "fputc", "feof",
+    "ferror", "clearerr", "fseek", "ftell",
+    "rewind", "remove", "rename", "setvbuf",
+    "__stdio_common_vsprintf", "__stdio_common_vsprintf_s", "__stdio_common_vsnprintf_s", "__stdio_common_vfprintf",
+    "__stdio_common_vfprintf_s", "__stdio_common_vfwprintf", "__stdio_common_vswprintf", "__stdio_common_vswprintf_s",
+    "__stdio_common_vsscanf", "__stdio_common_vswscanf", "_cputs", "_gmtime64",
+    "_gmtime64_s", "_localtime64", "_localtime64_s", "_mktime64",
+    "_time64", "_tzset", "__timezone", "__tzname",
+    "strftime", "wcsftime", "_aligned_malloc", "_aligned_realloc",
+    "_aligned_free", "_get_heap_handle", "_heapchk", "_msize",
+    "div", "ldiv", "lldiv", "rand",
+    "srand", "rand_s", "_putenv", "_wputenv",
+    "_getpid", "_c_exit", "_cexit", "_beginthread",
+    "_beginthreadex", "_endthread", "_endthreadex", "_get_narrow_winmain_command_line",
+    "_get_wide_winmain_command_line", "__sys_errlist", "__sys_nerr", "AllocConsole",
+    "AreFileApisANSI", "CancelIoEx", "CompareFileTime", "CreateDirectoryExW",
+    "CreateFile2", "CreateHardLinkW", "CreateMutexExW", "CreateMutexW",
+    "CreateSymbolicLinkW", "DeviceIoControl", "FlushProcessWriteBuffers", "GetCurrentProcessorNumber",
+    "GetExitCodeThread", "GetFileTime", "GetFinalPathNameByHandleW", "GetProcessMitigationPolicy",
+    "GetVersionExA", "GetVersionExW", "GetWriteWatch", "IsApiSetImplemented",
+    "K32GetModuleInformation", "MapViewOfFileEx", "OpenSemaphoreW", "OpenThreadToken",
+    "QuirkIsEnabled", "SetCurrentDirectoryW", "RtlRunOnceExecuteOnce", "RtlUTF8ToUnicodeN",
+    "RegEnumKeyExA", "RegEnumKeyExW", "RegQueryInfoKeyW", "RegGetValueW",
+    "RegNotifyChangeKeyValue", "AdjustTokenPrivileges", "AllocateLocallyUniqueId", "CloseServiceHandle",
+    "ControlService", "CredReadW", "CredWriteW", "CredDeleteW",
+    "CredFree", "CryptDecrypt", "CryptDestroyKey", "CryptEnumProvidersW",
+    "CryptExportKey", "CryptGetProvParam", "CertDuplicateCertificateContext", "CertEnumCertificatesInStore",
+    "CertFindCertificateInStore", "CertGetCertificateContextProperty", "CertGetEnhancedKeyUsage", "CertGetIntendedKeyUsage",
+    "CertGetNameStringW", "DirectSoundCreate", "DirectSoundEnumerateA", "DirectSoundEnumerateW",
+    "DirectSoundCaptureCreate", "DirectSoundCaptureCreate8", "DirectSoundCaptureEnumerateA", "DirectSoundCaptureEnumerateW",
+    "DirectSoundCreate8", "GetDeviceID", "D3DPERF_BeginEvent", "D3DPERF_EndEvent",
+    "D3DPERF_SetMarker", "D3DPERF_SetRegion", "D3DPERF_QueryRepeatFrame", "D3DPERF_SetOptions",
+    "D3DPERF_GetStatus", "DwmFlush", "DwmGetCompositionTimingInfo", "DwmIsCompositionEnabled",
+    "timeGetDevCaps", "timeSetEvent", "timeKillEvent", "ActivateKeyboardLayout",
+    "CallNextHookEx", "CallWindowProcW", "CloseTouchInputHandle", "CreateIconIndirect",
+    "CreatePopupMenu", "DeleteMenu", "DisableProcessWindowsGhosting", "DrawFocusRect",
+    "DrawIconEx", "FlashWindowEx", "InsertMenuItemW", "IsWindowUnicode",
+    "LockSetForegroundWindow", "RegisterTouchWindow", "SetLayeredWindowAttributes", "SetWindowsHookExW",
+    "TrackPopupMenu", "UnhookWindowsHookEx", "UnregisterTouchWindow", "CombineRgn",
+    "CreateBitmap", "CreateCompatibleBitmap", "CreateFontIndirectW", "CreateFontW",
+    "CreatePen", "CreateRectRgn", "CreateRoundRectRgn", "DeleteObject",
+    "ExtTextOutW", "GetDIBits", "GetObjectW", "GetTextExtentPoint32W",
+    "Polygon", "PtInRegion", "SetBkColor", "SetBkMode",
+    "SetTextColor", "HidD_GetFeature", "HidD_SetFeature", "ImmCreateContext",
+    "ImmDestroyContext", "ImmGetDescriptionW", "ImmGetIMEFileNameW", "ImmGetProperty",
+    "ImmSetCandidateWindow", "ImmSetCompositionWindow", "CM_Get_Device_IDW", "CM_Get_Device_ID_ListW",
+    "CM_Get_Device_ID_List_SizeW", "CM_Locate_DevNodeW", "CM_Get_DevNode_PropertyW", "CM_MapCrToWin32Err",
+    "SetupDiGetClassDevsExW", "SetupDiGetClassDevsW", "SetupDiGetDevicePropertyW", "SetupDiGetDeviceRegistryPropertyW",
+    "SetupDiOpenDevRegKey", "SetupGetInfDriverStoreLocationW", "CLSIDFromString", "IIDFromString",
+    "OleInitialize", "OleUninitialize", "RegisterDragDrop", "RevokeDragDrop",
+    "ReleaseStgMedium", "VariantCopy", "ShellExecuteExW", "PathCombineW",
+    "PathRemoveFileSpecW", "AcceptEx", "GetAcceptExSockaddrs", "IdnToAscii",
+    "AcquireCredentialsHandleA", "CompleteAuthToken", "DeleteSecurityContext", "FreeCredentialsHandle",
+    "InitializeSecurityContextA", "SetWindowTheme", "WinHttpGetDefaultProxyConfiguration", "InternetGetConnectedState",
+    "WinVerifyTrust", "__CxxFrameHandler3", "__RTDynamicCast", "__RTtypeid",
+    "__current_exception", "__current_exception_context", "__intrinsic_setjmp", "__std_type_info_compare"
+  ]
+  domains: StaticArray[dll_domain.DllDomain, 10] = [
+    dll_domain.DllDomain.ntdll,
+    dll_domain.DllDomain.kernel_advapi_sys,
+    dll_domain.DllDomain.user_imm_uia,
+    dll_domain.DllDomain.gdi_dwm,
+    dll_domain.DllDomain.ole_com_shell,
+    dll_domain.DllDomain.crt,
+    dll_domain.DllDomain.winsock_net,
+    dll_domain.DllDomain.audio_mm,
+    dll_domain.DllDomain.xinput_hid,
+    dll_domain.DllDomain.dxgi_d3d
+  ]
+
+  i: Usize = 0
+  while i < 428
+    nm = names[i]
+    sp = u.span_str(nm)
+    res = ucrt.resolve(sp)
+    test.assert(res != nil, nm)
+    hit = false
+    d_idx: Usize = 0
+    while d_idx < 10
+      d_res = ucrt.resolve_for_domain(domains[d_idx], sp)
+      if d_res != nil
+        if res != nil
+          test.assert_eq_u64(d_res.to_u64, res.to_u64, nm)
+        end
+        hit = true
+        break
+      end
+      d_idx += 1
+    end
+    test.assert(hit, nm)
+    i += 1
+  end
+
+  test.assert(ucrt.resolve(u.span_str("__nonexistent_symbol__")) == nil, "unknown symbol nil")
+
+  # DirectSound ordinals
+  ds1 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 1)
+  ds2 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 2)
+  ds3 = ucrt.resolve_ordinal(u.span_str("DSOUND.DLL"), 3)
+  ds6 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 6)
+  ds7 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 7)
+  ds8 = ucrt.resolve_ordinal(u.span_str("dsound"), 8)
+  ds9 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 9)
+  ds11 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 11)
+  ds12 = ucrt.resolve_ordinal(u.span_str("dsound.dll"), 12)
+  test.assert(ds1 != nil and ds2 != nil and ds3 != nil and ds6 != nil and ds7 != nil and ds8 != nil and ds9 != nil and ds11 != nil and ds12 != nil, "dsound ordinals present")
+  if ds1 != nil
+    test.assert_eq_u64(ds1.to_u64, bitcast[Usize](&ue5.thunk_direct_sound_create).to_u64, "dsound #1")
+  end
+  if ds11 != nil
+    test.assert_eq_u64(ds11.to_u64, bitcast[Usize](&ue5.thunk_direct_sound_create8).to_u64, "dsound #11")
+  end
+  if ds12 != nil
+    test.assert_eq_u64(ds12.to_u64, bitcast[Usize](&ue5.thunk_direct_sound_capture_create8).to_u64, "dsound #12")
+  end
+  test.assert(ucrt.resolve_ordinal(u.span_str("dsound.dll"), 99) == nil, "dsound #99 nil")
+
+  # XInput 1.3 ordinals
+  xi2 = ucrt.resolve_ordinal(u.span_str("xinput1_3.dll"), 2)
+  xi3 = ucrt.resolve_ordinal(u.span_str("XINPUT1_3.DLL"), 3)
+  test.assert(xi2 != nil and xi3 != nil, "xinput1_3 ordinals present")
+  if xi2 != nil
+    test.assert_eq_u64(xi2.to_u64, bitcast[Usize](&net_input_thunks.thunk_x_input_get_state).to_u64, "xinput #2")
+  end
+  if xi3 != nil
+    test.assert_eq_u64(xi3.to_u64, bitcast[Usize](&net_input_thunks.thunk_x_input_set_state).to_u64, "xinput #3")
+  end
+  test.assert(ucrt.resolve_ordinal(u.span_str("xinput1_3.dll"), 99) == nil, "xinput #99 nil")
+
+  # OLEAUT32 #10
+  oa10 = ucrt.resolve_ordinal(u.span_str("oleaut32.dll"), 10)
+  test.assert(oa10 != nil, "oleaut32 #10 present")
+  if oa10 != nil
+    test.assert_eq_u64(oa10.to_u64, bitcast[Usize](&ue5.thunk_variant_copy).to_u64, "oleaut32 #10")
+  end
+  test.assert(ucrt.resolve_ordinal(u.span_str("oleaut32.dll"), 999) == nil, "oleaut32 #999 nil")
+  test.assert(ucrt.resolve_ordinal(u.span_str("unknown.dll"), 1) == nil, "unknown dll ordinal nil")
+end

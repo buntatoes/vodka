@@ -1,0 +1,2266 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Freestanding CNG BCrypt, NCrypt KSP, and Legacy CryptoAPI CSP engine.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/hl_crypto" as hlc
+import "core/sec_types" as st
+import "core/sec_crypto" as scry
+import "crypto/crypto_types" as ct
+import "crypto/crypto_ec_hkdf" as ce
+
+const ncrypt_prov_tag: Usize = 0x9C010000
+const ncrypt_key_tag: Usize = 0x9C020000
+
+const csp_prov_tag: Usize = 0xC5010000
+const csp_hash_tag: Usize = 0xC5020000
+const csp_key_tag: Usize = 0xC5030000
+
+struct AlgProvider
+  in_use: Bool
+  alg: U8
+  flags: U32
+  chain_mode: U8
+end
+
+struct HashObj
+  in_use: Bool
+  alg: U8
+  is_hmac: Bool
+  reusable: Bool
+  secret_len: Usize
+  secret_buf: StaticArray[U8, 128]
+  hash_st: HashEngine
+  hmac_st: HmacEngine
+end
+
+struct KeyObj
+  in_use: Bool
+  alg: U8
+  chain_mode: U8
+  bit_length: U32
+  finalized: Bool
+  key_len: Usize
+  key_bytes: StaticArray[U8, 64]
+  has_ecdsa: Bool
+  ecdsa_secret: StaticArray[U8, 32]
+  ecdsa_pub: StaticArray[U8, 65]
+end
+
+struct SecretObj
+  in_use: Bool
+  len: Usize
+  bytes: StaticArray[U8, 64]
+end
+
+g_cng_lock: U32 = 0
+g_alg_pool: StaticArray[AlgProvider, 64] = StaticArray[AlgProvider, 64].zero()
+g_hash_pool: StaticArray[HashObj, 64] = StaticArray[HashObj, 64].zero()
+g_key_pool: StaticArray[KeyObj, 64] = StaticArray[KeyObj, 64].zero()
+g_secret_pool: StaticArray[SecretObj, 16] = StaticArray[SecretObj, 16].zero()
+
+@[nogc]
+def init_hash_obj_state(slot: Ptr[HashObj]) -> Void
+  sec_ptr: Ptr[U8]? = nil
+  if slot.secret_len > 0
+    sec_ptr = bitcast[Ptr[U8]?](&slot.secret_buf[0])
+  end
+  if slot.is_hmac
+    _ = ce.hmac_engine_init(&slot.hmac_st, slot.alg, sec_ptr, slot.secret_len)
+  else
+    _ = ce.hash_engine_init(&slot.hash_st, slot.alg)
+  end
+end
+
+@[nogc]
+def bcrypt_open_alg_kind(out_alg: Ptr[Usize]?, alg: U8, flags: U32) -> I32
+  if out_alg == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_alg)
+  out.* = 0
+  if alg == ct.alg_none
+    return ct.status_not_found
+  end
+  abi.spin_lock(&g_cng_lock)
+  i: Usize = 0
+  while i < 64
+    if !g_alg_pool[i].in_use
+      g_alg_pool[i].in_use = true
+      g_alg_pool[i].alg = alg
+      g_alg_pool[i].flags = flags
+      g_alg_pool[i].chain_mode = ct.chain_cbc
+      out.* = 0xBC010000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_open_algorithm_provider(out_alg: Ptr[Usize]?, alg_id: Ptr[U16]?, _impl: Ptr[U16]?, flags: U32) -> I32
+  alg = ct.alg_rng
+  if alg_id != nil
+    alg = ct.parse_alg_name_w(alg_id)
+  end
+  bcrypt_open_alg_kind(out_alg, alg, flags)
+end
+
+@[nogc]
+def bcrypt_close_algorithm_provider(handle: Usize, _flags: U32) -> I32
+  if (handle & ct.handle_mask) != 0xBC010000
+    return ct.status_invalid_handle
+  end
+  idx = handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+  abi.spin_lock(&g_cng_lock)
+  if !g_alg_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  g_alg_pool[idx - 1].in_use = false
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_get_property(
+  handle: Usize,
+  prop_name: Ptr[U16]?,
+  out_buf: Ptr[U8]?,
+  out_len: U32,
+  result_len: Ptr[U32]?,
+  _flags: U32
+) -> I32
+  if result_len == nil or prop_name == nil
+    return abi.status_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](result_len)
+  pname = bitcast[Ptr[U16]](prop_name)
+  plen = utf16.len_w(prop_name)
+
+  abi.spin_lock(&g_cng_lock)
+  alg: U8 = ct.alg_none
+  chain: U8 = ct.chain_cbc
+  key_bits: U32 = 0
+  tag = handle & ct.handle_mask
+  idx = handle & ct.handle_idx_mask
+  if idx == 0
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  if tag == 0xBC010000 and idx <= 64 and g_alg_pool[idx - 1].in_use
+    alg = g_alg_pool[idx - 1].alg
+    chain = g_alg_pool[idx - 1].chain_mode
+    if alg == ct.alg_rsa
+      key_bits = 2048
+    else
+      key_bits = 256
+    end
+  elsif tag == 0xBC020000 and idx <= 64 and g_hash_pool[idx - 1].in_use
+    alg = g_hash_pool[idx - 1].alg
+  elsif tag == 0xBC030000 and idx <= 64 and g_key_pool[idx - 1].in_use
+    alg = g_key_pool[idx - 1].alg
+    chain = g_key_pool[idx - 1].chain_mode
+    key_bits = g_key_pool[idx - 1].bit_length
+  else
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  abi.spin_unlock(&g_cng_lock)
+
+  if ct.wslice_eq_str(pname, plen, "ObjectLength")
+    return ct.write_prop_u32(out_buf, out_len, 256, p_res)
+  elsif ct.wslice_eq_str(pname, plen, "HashDigestLength")
+    dlen = ct.alg_digest_len(alg)
+    if dlen == 0
+      return ct.status_not_supported
+    end
+    return ct.write_prop_u32(out_buf, out_len, dlen, p_res)
+  elsif ct.wslice_eq_str(pname, plen, "BlockLength")
+    return ct.write_prop_u32(out_buf, out_len, ct.alg_block_len(alg), p_res)
+  elsif ct.wslice_eq_str(pname, plen, "KeyLength") or ct.wslice_eq_str(pname, plen, "KeyStrength")
+    if key_bits == 0
+      key_bits = 256
+    end
+    return ct.write_prop_u32(out_buf, out_len, key_bits, p_res)
+  elsif ct.wslice_eq_str(pname, plen, "KeyLengths")
+    kl = BcryptKeyLengths { dw_min_length: 128, dw_max_length: 256, dw_increment: 128 }
+    if alg == ct.alg_aes
+      kl = BcryptKeyLengths { dw_min_length: 128, dw_max_length: 256, dw_increment: 64 }
+    elsif alg == ct.alg_rsa
+      kl = BcryptKeyLengths { dw_min_length: 512, dw_max_length: 4096, dw_increment: 64 }
+    elsif alg == ct.alg_rc4
+      kl = BcryptKeyLengths { dw_min_length: 8, dw_max_length: 512, dw_increment: 8 }
+    elsif alg == ct.alg_ecdsa_p256 or alg == ct.alg_ecdh_p256
+      kl = BcryptKeyLengths { dw_min_length: 256, dw_max_length: 256, dw_increment: 0 }
+    end
+    return ct.write_prop_bytes(out_buf, out_len, bitcast[Ptr[U8]](&kl), sizeof[BcryptKeyLengths](), p_res)
+  elsif ct.wslice_eq_str(pname, plen, "AuthTagLength")
+    atl = BcryptAuthTagLengths { dw_min_length: 12, dw_max_length: 16, dw_increment: 1 }
+    return ct.write_prop_bytes(out_buf, out_len, bitcast[Ptr[U8]](&atl), sizeof[BcryptAuthTagLengths](), p_res)
+  elsif ct.wslice_eq_str(pname, plen, "ChainingMode")
+    return ct.write_prop_wide(out_buf, out_len, ct.chain_prop_name(chain), p_res)
+  elsif ct.wslice_eq_str(pname, plen, "AlgorithmName")
+    return ct.write_prop_wide(out_buf, out_len, ct.alg_name_ascii(alg), p_res)
+  elsif ct.wslice_eq_str(pname, plen, "PaddingSchemes")
+    return ct.write_prop_u32(out_buf, out_len, ct.bcrypt_pad_pkcs1 | ct.bcrypt_pad_oaep | ct.bcrypt_pad_pss, p_res)
+  end
+  ct.status_not_supported
+end
+
+@[nogc]
+def parse_chain_mode_bytes(in_buf: Ptr[U8], in_len: U32) -> I32
+  if in_len < 2
+    return -1
+  end
+  wchars = StaticArray[U16, 32].zero()
+  count: Usize = 0
+  i: Usize = 0
+  while i + 1 < in_len.to_usize and count < 32
+    ch = st.read_u16_le(st.ptr_add(in_buf, i))
+    if ch == 0
+      break
+    end
+    wchars[count] = ch
+    count += 1
+    i += 2
+  end
+  if ct.wslice_eq_str(&wchars[0], count, "ChainingModeCBC")
+    return ct.chain_cbc.to_i32
+  elsif ct.wslice_eq_str(&wchars[0], count, "ChainingModeECB")
+    return ct.chain_ecb.to_i32
+  elsif ct.wslice_eq_str(&wchars[0], count, "ChainingModeGCM")
+    return ct.chain_gcm.to_i32
+  elsif ct.wslice_eq_str(&wchars[0], count, "ChainingModeCFB")
+    return ct.chain_cfb.to_i32
+  elsif ct.wslice_eq_str(&wchars[0], count, "ChainingModeCCM")
+    return ct.chain_ccm.to_i32
+  end
+  -1
+end
+
+@[nogc]
+def bcrypt_set_property(handle: Usize, prop_name: Ptr[U16]?, in_buf: Ptr[U8]?, in_len: U32, _flags: U32) -> I32
+  if prop_name == nil or in_buf == nil
+    return abi.status_invalid_parameter
+  end
+  pname = bitcast[Ptr[U16]](prop_name)
+  plen = utf16.len_w(prop_name)
+  buf = bitcast[Ptr[U8]](in_buf)
+
+  abi.spin_lock(&g_cng_lock)
+  tag = handle & ct.handle_mask
+  idx = handle & ct.handle_idx_mask
+  if idx == 0
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+
+  if ct.wslice_eq_str(pname, plen, "ChainingMode")
+    cm = parse_chain_mode_bytes(buf, in_len)
+    if cm < 0
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_invalid_parameter
+    end
+    if tag == 0xBC010000 and idx <= 64 and g_alg_pool[idx - 1].in_use
+      g_alg_pool[idx - 1].chain_mode = cm.to_u8
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    if tag == 0xBC030000 and idx <= 64 and g_key_pool[idx - 1].in_use
+      g_key_pool[idx - 1].chain_mode = cm.to_u8
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+
+  if ct.wslice_eq_str(pname, plen, "KeyLength") and in_len >= 4
+    if tag == 0xBC030000 and idx <= 64 and g_key_pool[idx - 1].in_use
+      g_key_pool[idx - 1].bit_length = st.read_u32_le(buf)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_create_hash(
+  alg_handle: Usize,
+  out_hash: Ptr[Usize]?,
+  _obj: Ptr[U8]?,
+  _obj_len: U32,
+  secret: Ptr[U8]?,
+  secret_len: U32,
+  flags: U32
+) -> I32
+  if out_hash == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_hash)
+  out.* = 0
+  if (alg_handle & ct.handle_mask) != 0xBC010000
+    return ct.status_invalid_handle
+  end
+  aidx = alg_handle & ct.handle_idx_mask
+  if aidx == 0 or aidx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  prov = g_alg_pool[aidx - 1]
+  if !prov.in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  if !ct.alg_is_hash(prov.alg)
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_not_supported
+  end
+
+  is_hmac = ((prov.flags & ct.bcrypt_alg_handle_hmac_flag) != 0) or (secret != nil and secret_len > 0)
+  i: Usize = 0
+  while i < 64
+    if !g_hash_pool[i].in_use
+      g_hash_pool[i] = HashObj.zero()
+      g_hash_pool[i].in_use = true
+      g_hash_pool[i].alg = prov.alg
+      g_hash_pool[i].is_hmac = is_hmac
+      g_hash_pool[i].reusable = (flags & ct.bcrypt_hash_reusable_flag) != 0
+      sec_n: Usize = 0
+      if secret != nil and secret_len > 0
+        sec_n = st.min_usize(secret_len.to_usize, 128)
+        st.mem_copy(&g_hash_pool[i].secret_buf[0], bitcast[Ptr[U8]](secret), sec_n)
+      end
+      g_hash_pool[i].secret_len = sec_n
+      init_hash_obj_state(&g_hash_pool[i])
+      out.* = 0xBC020000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_hash_data(hash_handle: Usize, input: Ptr[U8]?, input_len: U32, _flags: U32) -> I32
+  if (hash_handle & ct.handle_mask) != 0xBC020000
+    return ct.status_invalid_handle
+  end
+  idx = hash_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+  if input_len == 0
+    return abi.status_success
+  end
+  if input == nil
+    return abi.status_invalid_parameter
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  if !g_hash_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  if g_hash_pool[idx - 1].is_hmac
+    ce.hmac_engine_update(&g_hash_pool[idx - 1].hmac_st, input, input_len.to_usize)
+  else
+    ce.hash_engine_update(&g_hash_pool[idx - 1].hash_st, input, input_len.to_usize)
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_finish_hash(hash_handle: Usize, output: Ptr[U8]?, output_len: U32, _flags: U32) -> I32
+  if (hash_handle & ct.handle_mask) != 0xBC020000
+    return ct.status_invalid_handle
+  end
+  idx = hash_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+  if output == nil
+    return abi.status_invalid_parameter
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  if !g_hash_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  dlen = ct.alg_digest_len(g_hash_pool[idx - 1].alg)
+  if output_len != dlen
+    abi.spin_unlock(&g_cng_lock)
+    return abi.status_invalid_parameter
+  end
+  tmp = StaticArray[U8, 64].zero()
+  if g_hash_pool[idx - 1].is_hmac
+    _ = ce.hmac_engine_final(&g_hash_pool[idx - 1].hmac_st, &tmp[0])
+  else
+    _ = ce.hash_engine_final(&g_hash_pool[idx - 1].hash_st, &tmp[0])
+  end
+  st.mem_copy(bitcast[Ptr[U8]](output), &tmp[0], dlen.to_usize)
+  if g_hash_pool[idx - 1].reusable
+    init_hash_obj_state(&g_hash_pool[idx - 1])
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_duplicate_hash(hash_handle: Usize, out_hash: Ptr[Usize]?, _obj: Ptr[U8]?, _obj_len: U32, _flags: U32) -> I32
+  if out_hash == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_hash)
+  out.* = 0
+  if (hash_handle & ct.handle_mask) != 0xBC020000
+    return ct.status_invalid_handle
+  end
+  idx = hash_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  if !g_hash_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  i: Usize = 0
+  while i < 64
+    if !g_hash_pool[i].in_use
+      g_hash_pool[i] = g_hash_pool[idx - 1]
+      out.* = 0xBC020000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_destroy_hash(hash_handle: Usize) -> I32
+  if (hash_handle & ct.handle_mask) != 0xBC020000
+    return ct.status_invalid_handle
+  end
+  idx = hash_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+  abi.spin_lock(&g_cng_lock)
+  if !g_hash_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  g_hash_pool[idx - 1] = HashObj.zero()
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_hash(
+  alg_handle: Usize,
+  secret: Ptr[U8]?,
+  secret_len: U32,
+  input: Ptr[U8]?,
+  input_len: U32,
+  output: Ptr[U8]?,
+  output_len: U32
+) -> I32
+  h: Usize = 0
+  st1 = bcrypt_create_hash(alg_handle, &h, nil, 0, secret, secret_len, 0)
+  if st1 != abi.status_success
+    return st1
+  end
+  st2 = bcrypt_hash_data(h, input, input_len, 0)
+  if st2 != abi.status_success
+    _ = bcrypt_destroy_hash(h)
+    return st2
+  end
+  st3 = bcrypt_finish_hash(h, output, output_len, 0)
+  _ = bcrypt_destroy_hash(h)
+  st3
+end
+
+@[nogc]
+def bcrypt_generate_symmetric_key(
+  alg_handle: Usize,
+  out_key: Ptr[Usize]?,
+  _kobj: Ptr[U8]?,
+  _kobj_len: U32,
+  secret: Ptr[U8]?,
+  secret_len: U32,
+  _flags: U32
+) -> I32
+  if out_key == nil or secret == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_key)
+  out.* = 0
+  if secret_len == 0 or secret_len > 64
+    return abi.status_invalid_parameter
+  end
+  if (alg_handle & ct.handle_mask) != 0xBC010000
+    return ct.status_invalid_handle
+  end
+  aidx = alg_handle & ct.handle_idx_mask
+  if aidx == 0 or aidx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  prov = g_alg_pool[aidx - 1]
+  if !prov.in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  if prov.alg == ct.alg_aes and secret_len != 16 and secret_len != 24 and secret_len != 32
+    abi.spin_unlock(&g_cng_lock)
+    return abi.status_invalid_parameter
+  end
+  i: Usize = 0
+  while i < 64
+    if !g_key_pool[i].in_use
+      g_key_pool[i] = KeyObj.zero()
+      g_key_pool[i].in_use = true
+      g_key_pool[i].alg = prov.alg
+      g_key_pool[i].chain_mode = prov.chain_mode
+      g_key_pool[i].bit_length = secret_len * 8
+      g_key_pool[i].finalized = true
+      g_key_pool[i].key_len = secret_len.to_usize
+      st.mem_copy(&g_key_pool[i].key_bytes[0], bitcast[Ptr[U8]](secret), secret_len.to_usize)
+      out.* = 0xBC030000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_destroy_key(key_handle: Usize) -> I32
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+  abi.spin_lock(&g_cng_lock)
+  if !g_key_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  hlc.secure_zero(bitcast[Ptr[U8]](&g_key_pool[idx - 1]), sizeof[KeyObj]())
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_duplicate_key(key_handle: Usize, out_key: Ptr[Usize]?, _obj: Ptr[U8]?, _obj_len: U32, _flags: U32) -> I32
+  if out_key == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_key)
+  out.* = 0
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+  abi.spin_lock(&g_cng_lock)
+  if !g_key_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  i: Usize = 0
+  while i < 64
+    if !g_key_pool[i].in_use
+      g_key_pool[i] = g_key_pool[idx - 1]
+      out.* = 0xBC030000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_encrypt(
+  key_handle: Usize,
+  input: Ptr[U8]?,
+  input_len: U32,
+  padding_info: Ptr[Void]?,
+  iv: Ptr[U8]?,
+  iv_len: U32,
+  output: Ptr[U8]?,
+  output_len: U32,
+  result_len: Ptr[U32]?,
+  flags: U32
+) -> I32
+  if result_len == nil
+    return abi.status_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](result_len)
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  k = g_key_pool[idx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !k.in_use
+    return ct.status_invalid_handle
+  end
+
+  if k.alg == ct.alg_rc4 or k.alg != ct.alg_aes
+    p_res.* = input_len
+    if output == nil
+      return abi.status_success
+    end
+    if output_len < input_len
+      return abi.status_buffer_too_small
+    end
+    if input_len > 0 and input != nil
+      ct.rc4_apply(&k.key_bytes[0], k.key_len, bitcast[Ptr[U8]](output), bitcast[Ptr[U8]](input), input_len.to_usize)
+    end
+    return abi.status_success
+  end
+
+  if k.chain_mode == ct.chain_gcm
+    if padding_info == nil
+      return abi.status_invalid_parameter
+    end
+    info = bitcast[Ptr[BcryptAuthenticatedCipherModeInfo]](padding_info)
+    if info.pb_nonce == nil or info.cb_nonce != 12
+      return abi.status_invalid_parameter
+    end
+    if info.pb_tag == nil or info.cb_tag < 12 or info.cb_tag > 16
+      return abi.status_invalid_parameter
+    end
+    p_res.* = input_len
+    if output == nil
+      return abi.status_success
+    end
+    if output_len < input_len
+      return abi.status_buffer_too_small
+    end
+    ok = ce.aes_gcm_crypt_any(
+      true,
+      &k.key_bytes[0],
+      k.key_len,
+      bitcast[Ptr[U8]](info.pb_nonce),
+      12,
+      info.pb_auth_data,
+      info.cb_auth_data.to_usize,
+      input,
+      output,
+      input_len.to_usize,
+      bitcast[Ptr[U8]](info.pb_tag),
+      info.cb_tag.to_usize
+    )
+    if !ok
+      return abi.status_invalid_parameter
+    end
+    return abi.status_success
+  end
+
+  use_pad = (flags & ct.bcrypt_block_padding) != 0
+  out_needed: U32 = input_len
+  if use_pad
+    out_needed = ((input_len / 16) + 1) * 16
+  elsif (input_len % 16) != 0
+    return abi.status_invalid_parameter
+  end
+
+  p_res.* = out_needed
+  if output == nil
+    return abi.status_success
+  end
+  if output_len < out_needed
+    return abi.status_buffer_too_small
+  end
+
+  ctx = AesCtx.zero()
+  if !ce.aes_any_init(&ctx, &k.key_bytes[0], k.key_len)
+    return abi.status_invalid_parameter
+  end
+
+  state_iv = StaticArray[U8, 16].zero()
+  if iv != nil and iv_len >= 16
+    st.mem_copy(&state_iv[0], bitcast[Ptr[U8]](iv), 16)
+  end
+
+  dst = bitcast[Ptr[U8]](output)
+  src = bitcast[Ptr[U8]](input)
+  off: Usize = 0
+  while off < out_needed.to_usize
+    blk = StaticArray[U8, 16].zero()
+    if off + 16 <= input_len.to_usize and input != nil
+      st.mem_copy(&blk[0], st.ptr_add(src, off), 16)
+    else
+      rem: Usize = 0
+      if input_len.to_usize > off and input != nil
+        rem = input_len.to_usize - off
+        st.mem_copy(&blk[0], st.ptr_add(src, off), rem)
+      end
+      pad_val = (16 - rem).to_u8
+      b: Usize = rem
+      while b < 16
+        blk[b] = pad_val
+        b += 1
+      end
+    end
+
+    enc = StaticArray[U8, 16].zero()
+    if k.chain_mode == ct.chain_ecb
+      hlc.aes_encrypt_block(&ctx, &blk[0], &enc[0])
+    elsif k.chain_mode == ct.chain_cfb
+      hlc.aes_encrypt_block(&ctx, &state_iv[0], &enc[0])
+      b: Usize = 0
+      while b < 16
+        enc[b] = enc[b] ^ blk[b]
+        b += 1
+      end
+      st.mem_copy(&state_iv[0], &enc[0], 16)
+    else
+      b: Usize = 0
+      while b < 16
+        blk[b] = blk[b] ^ state_iv[b]
+        b += 1
+      end
+      hlc.aes_encrypt_block(&ctx, &blk[0], &enc[0])
+      st.mem_copy(&state_iv[0], &enc[0], 16)
+    end
+    st.mem_copy(st.ptr_add(dst, off), &enc[0], 16)
+    off += 16
+  end
+
+  if iv != nil and iv_len >= 16
+    st.mem_copy(bitcast[Ptr[U8]](iv), &state_iv[0], 16)
+  end
+  hlc.secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_decrypt(
+  key_handle: Usize,
+  input: Ptr[U8]?,
+  input_len: U32,
+  padding_info: Ptr[Void]?,
+  iv: Ptr[U8]?,
+  iv_len: U32,
+  output: Ptr[U8]?,
+  output_len: U32,
+  result_len: Ptr[U32]?,
+  flags: U32
+) -> I32
+  if result_len == nil
+    return abi.status_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](result_len)
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  k = g_key_pool[idx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !k.in_use
+    return ct.status_invalid_handle
+  end
+
+  if k.alg == ct.alg_rc4 or k.alg != ct.alg_aes
+    p_res.* = input_len
+    if output == nil
+      return abi.status_success
+    end
+    if output_len < input_len
+      return abi.status_buffer_too_small
+    end
+    if input_len > 0 and input != nil
+      ct.rc4_apply(&k.key_bytes[0], k.key_len, bitcast[Ptr[U8]](output), bitcast[Ptr[U8]](input), input_len.to_usize)
+    end
+    return abi.status_success
+  end
+
+  if k.chain_mode == ct.chain_gcm
+    if padding_info == nil
+      return abi.status_invalid_parameter
+    end
+    info = bitcast[Ptr[BcryptAuthenticatedCipherModeInfo]](padding_info)
+    if info.pb_nonce == nil or info.cb_nonce != 12
+      return abi.status_invalid_parameter
+    end
+    if info.pb_tag == nil or info.cb_tag != 16
+      return abi.status_invalid_parameter
+    end
+    p_res.* = input_len
+    if output == nil
+      return abi.status_success
+    end
+    if output_len < input_len
+      return abi.status_buffer_too_small
+    end
+    ok = ce.aes_gcm_crypt_any(
+      false,
+      &k.key_bytes[0],
+      k.key_len,
+      bitcast[Ptr[U8]](info.pb_nonce),
+      12,
+      info.pb_auth_data,
+      info.cb_auth_data.to_usize,
+      input,
+      output,
+      input_len.to_usize,
+      bitcast[Ptr[U8]](info.pb_tag),
+      info.cb_tag.to_usize
+    )
+    if !ok
+      return ct.status_auth_tag_mismatch
+    end
+    return abi.status_success
+  end
+
+  if (input_len % 16) != 0
+    return abi.status_invalid_parameter
+  end
+  use_pad = (flags & ct.bcrypt_block_padding) != 0
+  if use_pad and input_len == 0
+    return abi.status_invalid_parameter
+  end
+
+  p_res.* = input_len
+  if output == nil
+    return abi.status_success
+  end
+  if output_len < input_len
+    return abi.status_buffer_too_small
+  end
+
+  ctx = AesCtx.zero()
+  if !ce.aes_any_init(&ctx, &k.key_bytes[0], k.key_len)
+    return abi.status_invalid_parameter
+  end
+
+  state_iv = StaticArray[U8, 16].zero()
+  if iv != nil and iv_len >= 16
+    st.mem_copy(&state_iv[0], bitcast[Ptr[U8]](iv), 16)
+  end
+
+  dst = bitcast[Ptr[U8]](output)
+  src = bitcast[Ptr[U8]](input)
+  off: Usize = 0
+  while off < input_len.to_usize
+    cblk = StaticArray[U8, 16].zero()
+    st.mem_copy(&cblk[0], st.ptr_add(src, off), 16)
+    pblk = StaticArray[U8, 16].zero()
+    if k.chain_mode == ct.chain_ecb
+      hlc.aes_decrypt_block(&ctx, &cblk[0], &pblk[0])
+    elsif k.chain_mode == ct.chain_cfb
+      hlc.aes_encrypt_block(&ctx, &state_iv[0], &pblk[0])
+      b: Usize = 0
+      while b < 16
+        pblk[b] = pblk[b] ^ cblk[b]
+        b += 1
+      end
+      st.mem_copy(&state_iv[0], &cblk[0], 16)
+    else
+      hlc.aes_decrypt_block(&ctx, &cblk[0], &pblk[0])
+      b: Usize = 0
+      while b < 16
+        pblk[b] = pblk[b] ^ state_iv[b]
+        b += 1
+      end
+      st.mem_copy(&state_iv[0], &cblk[0], 16)
+    end
+    st.mem_copy(st.ptr_add(dst, off), &pblk[0], 16)
+    off += 16
+  end
+
+  if iv != nil and iv_len >= 16
+    st.mem_copy(bitcast[Ptr[U8]](iv), &state_iv[0], 16)
+  end
+  hlc.secure_zero(bitcast[Ptr[U8]](&ctx), sizeof[AesCtx]())
+
+  if use_pad
+    pad_val = dst[input_len.to_usize - 1]
+    if pad_val == 0 or pad_val > 16
+      return ct.status_data_error
+    end
+    i: Usize = input_len.to_usize - pad_val.to_usize
+    while i < input_len.to_usize
+      if dst[i] != pad_val
+        return ct.status_data_error
+      end
+      i += 1
+    end
+    p_res.* = input_len - pad_val.to_u32
+  end
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_export_key(
+  key_handle: Usize,
+  _ek: Usize,
+  _blob_type: Ptr[U16]?,
+  output: Ptr[U8]?,
+  output_len: U32,
+  result_len: Ptr[U32]?,
+  _flags: U32
+) -> I32
+  if result_len == nil
+    return abi.status_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](result_len)
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  k = g_key_pool[idx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !k.in_use
+    return ct.status_invalid_handle
+  end
+
+  hdr_len = sizeof[BcryptKeyDataBlobHeader]()
+  total = (hdr_len + k.key_len).to_u32
+  p_res.* = total
+  if output == nil
+    return abi.status_success
+  end
+  if output_len < total
+    return abi.status_buffer_too_small
+  end
+
+  hdr = BcryptKeyDataBlobHeader {
+    dw_magic: ct.bcrypt_key_data_blob_magic,
+    dw_version: 1,
+    cb_key_data: k.key_len.to_u32
+  }
+  dst = bitcast[Ptr[U8]](output)
+  st.mem_copy(dst, bitcast[Ptr[U8]](&hdr), hdr_len)
+  st.mem_copy(st.ptr_add(dst, hdr_len), &k.key_bytes[0], k.key_len)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_import_key(
+  alg_handle: Usize,
+  _ik: Usize,
+  _blob_type: Ptr[U16]?,
+  out_key: Ptr[Usize]?,
+  key_obj: Ptr[U8]?,
+  key_obj_len: U32,
+  input: Ptr[U8]?,
+  input_len: U32,
+  flags: U32
+) -> I32
+  if input == nil
+    return abi.status_invalid_parameter
+  end
+  hdr_len = sizeof[BcryptKeyDataBlobHeader]().to_u32
+  if input_len < hdr_len
+    return abi.status_invalid_parameter
+  end
+  inp = bitcast[Ptr[U8]](input)
+  hdr = BcryptKeyDataBlobHeader.zero()
+  st.mem_copy(bitcast[Ptr[U8]](&hdr), inp, hdr_len.to_usize)
+  if hdr.dw_magic == ct.bcrypt_key_data_blob_magic
+    if input_len < hdr_len + hdr.cb_key_data
+      return abi.status_invalid_parameter
+    end
+    sec_p = bitcast[Ptr[U8]?](st.ptr_add(inp, hdr_len.to_usize))
+    return bcrypt_generate_symmetric_key(alg_handle, out_key, key_obj, key_obj_len, sec_p, hdr.cb_key_data, flags)
+  end
+  n = st.min_usize(input_len.to_usize, 32).to_u32
+  bcrypt_generate_symmetric_key(alg_handle, out_key, key_obj, key_obj_len, input, n, flags)
+end
+
+@[nogc]
+def bcrypt_generate_key_pair(alg_handle: Usize, out_key: Ptr[Usize]?, bit_length: U32, _flags: U32) -> I32
+  if out_key == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_key)
+  out.* = 0
+  if (alg_handle & ct.handle_mask) != 0xBC010000
+    return ct.status_invalid_handle
+  end
+  aidx = alg_handle & ct.handle_idx_mask
+  if aidx == 0 or aidx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  prov = g_alg_pool[aidx - 1]
+  if !prov.in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  i: Usize = 0
+  while i < 64
+    if !g_key_pool[i].in_use
+      g_key_pool[i] = KeyObj.zero()
+      g_key_pool[i].in_use = true
+      g_key_pool[i].alg = prov.alg
+      if bit_length != 0
+        g_key_pool[i].bit_length = bit_length
+      else
+        g_key_pool[i].bit_length = 256
+      end
+      g_key_pool[i].finalized = false
+      g_key_pool[i].key_len = 32
+      out.* = 0xBC030000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_finalize_key_pair(key_handle: Usize, _flags: U32) -> I32
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  seed = StaticArray[U8, 32].zero()
+  ct.csprng_fill(&seed[0], 32, nil, 0)
+
+  abi.spin_lock(&g_cng_lock)
+  if !g_key_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  g_key_pool[idx - 1].key_len = 32
+  st.mem_copy(&g_key_pool[idx - 1].key_bytes[0], &seed[0], 32)
+  alg = g_key_pool[idx - 1].alg
+  if alg == ct.alg_ecdsa_p256 or alg == ct.alg_ecdh_p256 or alg == ct.alg_ecdsa_p384
+    sec32 = StaticArray[U8, 32].zero()
+    pub65 = StaticArray[U8, 65].zero()
+    if ce.p256_keygen_deterministic(&seed[0], &sec32[0], &pub65[0])
+      g_key_pool[idx - 1].has_ecdsa = true
+      st.mem_copy(&g_key_pool[idx - 1].ecdsa_secret[0], &sec32[0], 32)
+      st.mem_copy(&g_key_pool[idx - 1].ecdsa_pub[0], &pub65[0], 65)
+    end
+    hlc.secure_zero(&sec32[0], 32)
+  end
+  g_key_pool[idx - 1].finalized = true
+  abi.spin_unlock(&g_cng_lock)
+  hlc.secure_zero(&seed[0], 32)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_sign_hash(
+  key_handle: Usize,
+  _pad: Ptr[Void]?,
+  hash_ptr: Ptr[U8]?,
+  hash_len: U32,
+  sig_out: Ptr[U8]?,
+  sig_len: U32,
+  result_len: Ptr[U32]?,
+  _flags: U32
+) -> I32
+  if result_len == nil or hash_ptr == nil or hash_len == 0
+    return abi.status_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](result_len)
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  k = g_key_pool[idx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !k.in_use or !k.finalized
+    return ct.status_invalid_handle
+  end
+
+  p_res.* = 64
+  if sig_out == nil
+    return abi.status_success
+  end
+  if sig_len < 64
+    return abi.status_buffer_too_small
+  end
+
+  if k.has_ecdsa
+    if !ce.p256_sign(&k.ecdsa_secret[0], bitcast[Ptr[U8]](hash_ptr), hash_len.to_usize, bitcast[Ptr[U8]](sig_out))
+      return abi.status_invalid_parameter
+    end
+    return abi.status_success
+  end
+
+  mac1 = StaticArray[U8, 32].zero()
+  mac2 = StaticArray[U8, 32].zero()
+  kp = bitcast[Ptr[U8]?](&k.key_bytes[0])
+  hlc.hmac_sha256_oneshot(kp, k.key_len, hash_ptr, hash_len.to_usize, &mac1[0])
+  hlc.hmac_sha256_oneshot(kp, k.key_len, bitcast[Ptr[U8]?](&mac1[0]), 32, &mac2[0])
+  outp = bitcast[Ptr[U8]](sig_out)
+  st.mem_copy(outp, &mac1[0], 32)
+  st.mem_copy(st.ptr_add(outp, 32), &mac2[0], 32)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_verify_signature(
+  key_handle: Usize,
+  _pad: Ptr[Void]?,
+  hash_ptr: Ptr[U8]?,
+  hash_len: U32,
+  sig_ptr: Ptr[U8]?,
+  sig_len: U32,
+  _flags: U32
+) -> I32
+  if hash_ptr == nil or sig_ptr == nil or hash_len == 0 or sig_len == 0
+    return abi.status_invalid_parameter
+  end
+  if (key_handle & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  k = g_key_pool[idx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !k.in_use or !k.finalized
+    return ct.status_invalid_handle
+  end
+
+  if k.has_ecdsa
+    if sig_len != 64
+      return ct.status_invalid_signature
+    end
+    if !ce.p256_verify(&k.ecdsa_pub[0], bitcast[Ptr[U8]](hash_ptr), hash_len.to_usize, bitcast[Ptr[U8]](sig_ptr))
+      return ct.status_invalid_signature
+    end
+    return abi.status_success
+  end
+
+  if sig_len < 64
+    return ct.status_invalid_signature
+  end
+  expected = StaticArray[U8, 64].zero()
+  kp = bitcast[Ptr[U8]?](&k.key_bytes[0])
+  hlc.hmac_sha256_oneshot(kp, k.key_len, hash_ptr, hash_len.to_usize, &expected[0])
+  hlc.hmac_sha256_oneshot(kp, k.key_len, bitcast[Ptr[U8]?](&expected[0]), 32, &expected[32])
+  if !hlc.timing_safe_eql(&expected[0], bitcast[Ptr[U8]](sig_ptr), 64)
+    return ct.status_invalid_signature
+  end
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_derive_key_pbkdf2(
+  alg_handle: Usize,
+  password: Ptr[U8]?,
+  password_len: U32,
+  salt: Ptr[U8]?,
+  salt_len: U32,
+  iterations: U64,
+  derived_key: Ptr[U8]?,
+  derived_key_len: U32,
+  _flags: U32
+) -> I32
+  if derived_key == nil or derived_key_len == 0 or iterations == 0 or iterations > 0xFFFFFFFF
+    return abi.status_invalid_parameter
+  end
+  if (alg_handle & ct.handle_mask) != 0xBC010000
+    return ct.status_invalid_handle
+  end
+  aidx = alg_handle & ct.handle_idx_mask
+  if aidx == 0 or aidx > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  prov = g_alg_pool[aidx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !prov.in_use
+    return ct.status_invalid_handle
+  end
+  if !ce.pbkdf2_derive(
+    prov.alg,
+    password,
+    password_len.to_usize,
+    salt,
+    salt_len.to_usize,
+    iterations.to_u32,
+    bitcast[Ptr[U8]](derived_key),
+    derived_key_len.to_usize
+  )
+    return ct.status_not_supported
+  end
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_secret_agreement(priv_key: Usize, pub_key: Usize, out_secret: Ptr[Usize]?, _flags: U32) -> I32
+  if out_secret == nil
+    return abi.status_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_secret)
+  out.* = 0
+  if (priv_key & ct.handle_mask) != 0xBC030000 or (pub_key & ct.handle_mask) != 0xBC030000
+    return ct.status_invalid_handle
+  end
+  idx1 = priv_key & ct.handle_idx_mask
+  idx2 = pub_key & ct.handle_idx_mask
+  if idx1 == 0 or idx1 > 64 or idx2 == 0 or idx2 > 64
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  if !g_key_pool[idx1 - 1].in_use or !g_key_pool[idx2 - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  hc = Sha256Ctx.zero()
+  scry.sha256_init(&hc)
+  scry.sha256_update(&hc, &g_key_pool[idx1 - 1].key_bytes[0], g_key_pool[idx1 - 1].key_len)
+  scry.sha256_update(&hc, &g_key_pool[idx2 - 1].key_bytes[0], g_key_pool[idx2 - 1].key_len)
+  shared = StaticArray[U8, 32].zero()
+  scry.sha256_final(&hc, &shared[0])
+
+  i: Usize = 0
+  while i < 16
+    if !g_secret_pool[i].in_use
+      g_secret_pool[i] = SecretObj.zero()
+      g_secret_pool[i].in_use = true
+      g_secret_pool[i].len = 32
+      st.mem_copy(&g_secret_pool[i].bytes[0], &shared[0], 32)
+      out.* = 0xBC040000 | (i + 1)
+      abi.spin_unlock(&g_cng_lock)
+      return abi.status_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_no_memory
+end
+
+@[nogc]
+def bcrypt_destroy_secret(secret_handle: Usize) -> I32
+  if (secret_handle & ct.handle_mask) != 0xBC040000
+    return ct.status_invalid_handle
+  end
+  idx = secret_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 16
+    return ct.status_invalid_handle
+  end
+  abi.spin_lock(&g_cng_lock)
+  if !g_secret_pool[idx - 1].in_use
+    abi.spin_unlock(&g_cng_lock)
+    return ct.status_invalid_handle
+  end
+  g_secret_pool[idx - 1] = SecretObj.zero()
+  abi.spin_unlock(&g_cng_lock)
+  abi.status_success
+end
+
+@[nogc]
+def bcrypt_derive_key(
+  secret_handle: Usize,
+  _kdf: Ptr[U16]?,
+  _params: Ptr[Void]?,
+  derived_key: Ptr[U8]?,
+  derived_key_len: U32,
+  result_len: Ptr[U32]?,
+  _flags: U32
+) -> I32
+  if result_len == nil
+    return abi.status_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](result_len)
+  if (secret_handle & ct.handle_mask) != 0xBC040000
+    return ct.status_invalid_handle
+  end
+  idx = secret_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 16
+    return ct.status_invalid_handle
+  end
+
+  abi.spin_lock(&g_cng_lock)
+  sec = g_secret_pool[idx - 1]
+  abi.spin_unlock(&g_cng_lock)
+  if !sec.in_use
+    return ct.status_invalid_handle
+  end
+
+  want = derived_key_len
+  if derived_key == nil
+    want = sec.len.to_u32
+    p_res.* = want
+    return abi.status_success
+  end
+  p_res.* = want
+  if derived_key_len < want
+    return abi.status_buffer_too_small
+  end
+  prk = StaticArray[U8, 32].zero()
+  salt_s = "vodka-kdf"
+  info_s = "key"
+  ce.hkdf_sha256_extract(bitcast[Ptr[U8]?](salt_s.cstr), salt_s.len, bitcast[Ptr[U8]?](&sec.bytes[0]), sec.len, &prk[0])
+  ce.hkdf_sha256_expand(&prk[0], bitcast[Ptr[U8]?](info_s.cstr), info_s.len, bitcast[Ptr[U8]](derived_key), want.to_usize)
+  hlc.secure_zero(&prk[0], 32)
+  abi.status_success
+end
+
+# ============================================================================
+# NCrypt Key Storage Provider Engine
+# ============================================================================
+
+struct NCryptProvObj
+  in_use: Bool
+  name_len: Usize
+  name: StaticArray[U8, 64]
+end
+
+struct NCryptKeyObj
+  in_use: Bool
+  prov_idx: U32
+  alg: U8
+  bcrypt_key: Usize
+  bit_length: U32
+  export_policy: U32
+  finalized: Bool
+  name_len: Usize
+  name: StaticArray[U8, 64]
+end
+
+g_ncrypt_lock: U32 = 0
+g_ncrypt_provs: StaticArray[NCryptProvObj, 16] = StaticArray[NCryptProvObj, 16].zero()
+g_ncrypt_keys: StaticArray[NCryptKeyObj, 32] = StaticArray[NCryptKeyObj, 32].zero()
+
+@[nogc]
+def ncrypt_open_storage_provider(out_prov: Ptr[Usize]?, prov_name: Ptr[U16]?, _flags: U32) -> I32
+  if out_prov == nil
+    return ct.nte_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_prov)
+  out.* = 0
+
+  abi.spin_lock(&g_ncrypt_lock)
+  i: Usize = 0
+  while i < 16
+    if !g_ncrypt_provs[i].in_use
+      g_ncrypt_provs[i] = NCryptProvObj.zero()
+      g_ncrypt_provs[i].in_use = true
+      if prov_name != nil
+        pn = bitcast[Ptr[U16]](prov_name)
+        g_ncrypt_provs[i].name_len = utf16.utf16_to_ascii_buf(pn, utf16.len_w(prov_name), &g_ncrypt_provs[i].name[0], 64)
+      else
+        def_s = "Microsoft Software Key Storage Provider"
+        st.mem_copy(&g_ncrypt_provs[i].name[0], def_s.cstr, def_s.len)
+        g_ncrypt_provs[i].name_len = def_s.len
+      end
+      out.* = ncrypt_prov_tag | (i + 1)
+      abi.spin_unlock(&g_ncrypt_lock)
+      return abi.error_success.to_i32
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ncrypt_lock)
+  ct.nte_no_memory
+end
+
+@[nogc]
+def ncrypt_create_persisted_key_alg(prov_handle: Usize, out_key: Ptr[Usize]?, alg: U8, key_name: Ptr[U16]?) -> I32
+  if out_key == nil
+    return ct.nte_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_key)
+  out.* = 0
+  if (prov_handle & ct.handle_mask) != ncrypt_prov_tag
+    return ct.nte_invalid_handle
+  end
+  pidx = prov_handle & ct.handle_idx_mask
+  if pidx == 0 or pidx > 16
+    return ct.nte_invalid_handle
+  end
+  if alg == ct.alg_none
+    return ct.nte_bad_algid
+  end
+
+  alg_h: Usize = 0
+  if bcrypt_open_alg_kind(&alg_h, alg, 0) != abi.status_success
+    return ct.nte_bad_algid
+  end
+
+  bkey: Usize = 0
+  bits: U32 = 256
+  if alg == ct.alg_rsa
+    bits = 2048
+  end
+  if alg == ct.alg_aes
+    kbytes = StaticArray[U8, 32].zero()
+    ct.csprng_fill(&kbytes[0], 32, nil, 0)
+    ok = bcrypt_generate_symmetric_key(alg_h, &bkey, nil, 0, bitcast[Ptr[U8]?](&kbytes[0]), 32, 0)
+    hlc.secure_zero(&kbytes[0], 32)
+    _ = bcrypt_close_algorithm_provider(alg_h, 0)
+    if ok != abi.status_success
+      return ct.nte_no_memory
+    end
+  else
+    ok = bcrypt_generate_key_pair(alg_h, &bkey, bits, 0)
+    _ = bcrypt_close_algorithm_provider(alg_h, 0)
+    if ok != abi.status_success
+      return ct.nte_no_memory
+    end
+  end
+
+  abi.spin_lock(&g_ncrypt_lock)
+  if !g_ncrypt_provs[pidx - 1].in_use
+    abi.spin_unlock(&g_ncrypt_lock)
+    _ = bcrypt_destroy_key(bkey)
+    return ct.nte_invalid_handle
+  end
+  i: Usize = 0
+  while i < 32
+    if !g_ncrypt_keys[i].in_use
+      g_ncrypt_keys[i] = NCryptKeyObj.zero()
+      g_ncrypt_keys[i].in_use = true
+      g_ncrypt_keys[i].prov_idx = pidx.to_u32
+      g_ncrypt_keys[i].alg = alg
+      g_ncrypt_keys[i].bcrypt_key = bkey
+      g_ncrypt_keys[i].bit_length = bits
+      g_ncrypt_keys[i].finalized = (alg == ct.alg_aes)
+      if key_name != nil
+        kn = bitcast[Ptr[U16]](key_name)
+        g_ncrypt_keys[i].name_len = utf16.utf16_to_ascii_buf(kn, utf16.len_w(key_name), &g_ncrypt_keys[i].name[0], 64)
+      end
+      out.* = ncrypt_key_tag | (i + 1)
+      abi.spin_unlock(&g_ncrypt_lock)
+      return abi.error_success.to_i32
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ncrypt_lock)
+  _ = bcrypt_destroy_key(bkey)
+  ct.nte_no_memory
+end
+
+@[nogc]
+def ncrypt_create_persisted_key(
+  prov_handle: Usize,
+  out_key: Ptr[Usize]?,
+  alg_id: Ptr[U16]?,
+  key_name: Ptr[U16]?,
+  _spec: U32,
+  _flags: U32
+) -> I32
+  ncrypt_create_persisted_key_alg(prov_handle, out_key, ct.parse_alg_name_w(alg_id), key_name)
+end
+
+@[nogc]
+def ncrypt_open_key(prov_handle: Usize, out_key: Ptr[Usize]?, key_name: Ptr[U16]?, _spec: U32, _flags: U32) -> I32
+  if out_key == nil or key_name == nil
+    return ct.nte_invalid_parameter
+  end
+  out = bitcast[Ptr[Usize]](out_key)
+  out.* = 0
+  if (prov_handle & ct.handle_mask) != ncrypt_prov_tag
+    return ct.nte_invalid_handle
+  end
+  pidx = prov_handle & ct.handle_idx_mask
+  if pidx == 0 or pidx > 16
+    return ct.nte_invalid_handle
+  end
+
+  wanted = StaticArray[U8, 64].zero()
+  kn = bitcast[Ptr[U16]](key_name)
+  wlen = utf16.utf16_to_ascii_buf(kn, utf16.len_w(key_name), &wanted[0], 64)
+
+  abi.spin_lock(&g_ncrypt_lock)
+  i: Usize = 0
+  while i < 32
+    if g_ncrypt_keys[i].in_use and g_ncrypt_keys[i].prov_idx == pidx.to_u32 and g_ncrypt_keys[i].name_len == wlen
+      if st.mem_eql(&g_ncrypt_keys[i].name[0], &wanted[0], wlen)
+        out.* = ncrypt_key_tag | (i + 1)
+        abi.spin_unlock(&g_ncrypt_lock)
+        return abi.error_success.to_i32
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ncrypt_lock)
+  ct.nte_not_found
+end
+
+@[nogc]
+def ncrypt_finalize_key(key_handle: Usize, _flags: U32) -> I32
+  if (key_handle & ct.handle_mask) != ncrypt_key_tag
+    return ct.nte_invalid_handle
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return ct.nte_invalid_handle
+  end
+
+  abi.spin_lock(&g_ncrypt_lock)
+  if !g_ncrypt_keys[idx - 1].in_use
+    abi.spin_unlock(&g_ncrypt_lock)
+    return ct.nte_invalid_handle
+  end
+  bkey = g_ncrypt_keys[idx - 1].bcrypt_key
+  already = g_ncrypt_keys[idx - 1].finalized
+  g_ncrypt_keys[idx - 1].finalized = true
+  abi.spin_unlock(&g_ncrypt_lock)
+
+  if !already
+    if bcrypt_finalize_key_pair(bkey, 0) != abi.status_success
+      return ct.nte_bad_key
+    end
+  end
+  abi.error_success.to_i32
+end
+
+@[nogc]
+def write_prop_wide_slice(dst: Ptr[U8]?, dst_len: U32, src: Ptr[U8], slen: Usize, out_len: Ptr[U32]) -> I32
+  byte_len = ((slen + 1) * 2).to_u32
+  out_len.* = byte_len
+  if dst == nil
+    return abi.status_success
+  end
+  if dst_len < byte_len
+    return abi.status_buffer_too_small
+  end
+  dp = bitcast[Ptr[U8]](dst)
+  i: Usize = 0
+  while i < slen
+    dp[i * 2] = src[i]
+    dp[i * 2 + 1] = 0
+    i += 1
+  end
+  dp[slen * 2] = 0
+  dp[slen * 2 + 1] = 0
+  abi.status_success
+end
+
+@[nogc]
+def ncrypt_get_property(handle: Usize, prop: Ptr[U16]?, out: Ptr[U8]?, out_len: U32, res_len: Ptr[U32]?, _flags: U32) -> I32
+  if res_len == nil or prop == nil
+    return ct.nte_invalid_parameter
+  end
+  p_res = bitcast[Ptr[U32]](res_len)
+  pname = bitcast[Ptr[U16]](prop)
+  plen = utf16.len_w(prop)
+
+  abi.spin_lock(&g_ncrypt_lock)
+  tag = handle & ct.handle_mask
+  idx = handle & ct.handle_idx_mask
+  if idx == 0
+    abi.spin_unlock(&g_ncrypt_lock)
+    return ct.nte_invalid_handle
+  end
+
+  if tag == ncrypt_prov_tag and idx <= 16 and g_ncrypt_provs[idx - 1].in_use
+    if ct.wslice_eq_str(pname, plen, "Name")
+      rc = write_prop_wide_slice(out, out_len, &g_ncrypt_provs[idx - 1].name[0], g_ncrypt_provs[idx - 1].name_len, p_res)
+      abi.spin_unlock(&g_ncrypt_lock)
+      if rc == abi.status_success
+        return abi.error_success.to_i32
+      end
+      return ct.nte_buffer_too_small
+    end
+    abi.spin_unlock(&g_ncrypt_lock)
+    return ct.nte_not_supported
+  end
+
+  if tag == ncrypt_key_tag and idx <= 32 and g_ncrypt_keys[idx - 1].in_use
+    if ct.wslice_eq_str(pname, plen, "Algorithm Name")
+      rc = ct.write_prop_wide(out, out_len, ct.alg_name_ascii(g_ncrypt_keys[idx - 1].alg), p_res)
+      abi.spin_unlock(&g_ncrypt_lock)
+      if rc == abi.status_success
+        return abi.error_success.to_i32
+      end
+      return ct.nte_buffer_too_small
+    elsif ct.wslice_eq_str(pname, plen, "Name")
+      rc = write_prop_wide_slice(out, out_len, &g_ncrypt_keys[idx - 1].name[0], g_ncrypt_keys[idx - 1].name_len, p_res)
+      abi.spin_unlock(&g_ncrypt_lock)
+      if rc == abi.status_success
+        return abi.error_success.to_i32
+      end
+      return ct.nte_buffer_too_small
+    elsif ct.wslice_eq_str(pname, plen, "Length") or ct.wslice_eq_str(pname, plen, "KeyLength")
+      rc = ct.write_prop_u32(out, out_len, g_ncrypt_keys[idx - 1].bit_length, p_res)
+      abi.spin_unlock(&g_ncrypt_lock)
+      if rc == abi.status_success
+        return abi.error_success.to_i32
+      end
+      return ct.nte_buffer_too_small
+    elsif ct.wslice_eq_str(pname, plen, "Export Policy")
+      rc = ct.write_prop_u32(out, out_len, g_ncrypt_keys[idx - 1].export_policy, p_res)
+      abi.spin_unlock(&g_ncrypt_lock)
+      if rc == abi.status_success
+        return abi.error_success.to_i32
+      end
+      return ct.nte_buffer_too_small
+    end
+    abi.spin_unlock(&g_ncrypt_lock)
+    return ct.nte_not_supported
+  end
+
+  abi.spin_unlock(&g_ncrypt_lock)
+  ct.nte_invalid_handle
+end
+
+@[nogc]
+def ncrypt_set_property(handle: Usize, prop: Ptr[U16]?, inp: Ptr[U8]?, in_len: U32, _flags: U32) -> I32
+  if prop == nil or inp == nil
+    return ct.nte_invalid_parameter
+  end
+  pname = bitcast[Ptr[U16]](prop)
+  plen = utf16.len_w(prop)
+  buf = bitcast[Ptr[U8]](inp)
+
+  abi.spin_lock(&g_ncrypt_lock)
+  tag = handle & ct.handle_mask
+  idx = handle & ct.handle_idx_mask
+  if tag == ncrypt_key_tag and idx > 0 and idx <= 32 and g_ncrypt_keys[idx - 1].in_use
+    if ct.wslice_eq_str(pname, plen, "Length") and in_len >= 4
+      g_ncrypt_keys[idx - 1].bit_length = st.read_u32_le(buf)
+    elsif ct.wslice_eq_str(pname, plen, "Export Policy") and in_len >= 4
+      g_ncrypt_keys[idx - 1].export_policy = st.read_u32_le(buf)
+    end
+    abi.spin_unlock(&g_ncrypt_lock)
+    return abi.error_success.to_i32
+  end
+  if tag == ncrypt_prov_tag and idx > 0 and idx <= 16 and g_ncrypt_provs[idx - 1].in_use
+    abi.spin_unlock(&g_ncrypt_lock)
+    return abi.error_success.to_i32
+  end
+  abi.spin_unlock(&g_ncrypt_lock)
+  ct.nte_invalid_handle
+end
+
+@[nogc]
+def ncrypt_get_bcrypt_key(key_handle: Usize) -> Usize
+  if (key_handle & ct.handle_mask) != ncrypt_key_tag
+    return 0
+  end
+  idx = key_handle & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  abi.spin_lock(&g_ncrypt_lock)
+  if !g_ncrypt_keys[idx - 1].in_use
+    abi.spin_unlock(&g_ncrypt_lock)
+    return 0
+  end
+  bk = g_ncrypt_keys[idx - 1].bcrypt_key
+  abi.spin_unlock(&g_ncrypt_lock)
+  bk
+end
+
+@[nogc]
+def ncrypt_encrypt(key_handle: Usize, inp: Ptr[U8]?, in_len: U32, pad: Ptr[Void]?, out: Ptr[U8]?, out_len: U32, res: Ptr[U32]?, flags: U32) -> I32
+  bkey = ncrypt_get_bcrypt_key(key_handle)
+  if bkey == 0
+    return ct.nte_invalid_handle
+  end
+  st_rc = bcrypt_encrypt(bkey, inp, in_len, pad, nil, 0, out, out_len, res, flags)
+  if st_rc == abi.status_success
+    return abi.error_success.to_i32
+  elsif st_rc == abi.status_buffer_too_small
+    return ct.nte_buffer_too_small
+  end
+  ct.nte_bad_data
+end
+
+@[nogc]
+def ncrypt_decrypt(key_handle: Usize, inp: Ptr[U8]?, in_len: U32, pad: Ptr[Void]?, out: Ptr[U8]?, out_len: U32, res: Ptr[U32]?, flags: U32) -> I32
+  bkey = ncrypt_get_bcrypt_key(key_handle)
+  if bkey == 0
+    return ct.nte_invalid_handle
+  end
+  st_rc = bcrypt_decrypt(bkey, inp, in_len, pad, nil, 0, out, out_len, res, flags)
+  if st_rc == abi.status_success
+    return abi.error_success.to_i32
+  elsif st_rc == abi.status_buffer_too_small
+    return ct.nte_buffer_too_small
+  end
+  ct.nte_bad_data
+end
+
+@[nogc]
+def ncrypt_sign_hash(key_handle: Usize, pad: Ptr[Void]?, hash: Ptr[U8]?, hash_len: U32, sig: Ptr[U8]?, sig_len: U32, res: Ptr[U32]?, flags: U32) -> I32
+  bkey = ncrypt_get_bcrypt_key(key_handle)
+  if bkey == 0
+    return ct.nte_invalid_handle
+  end
+  st_rc = bcrypt_sign_hash(bkey, pad, hash, hash_len, sig, sig_len, res, flags)
+  if st_rc == abi.status_success
+    return abi.error_success.to_i32
+  elsif st_rc == abi.status_buffer_too_small
+    return ct.nte_buffer_too_small
+  end
+  ct.nte_bad_key
+end
+
+@[nogc]
+def ncrypt_verify_signature(key_handle: Usize, pad: Ptr[Void]?, hash: Ptr[U8]?, hash_len: U32, sig: Ptr[U8]?, sig_len: U32, flags: U32) -> I32
+  bkey = ncrypt_get_bcrypt_key(key_handle)
+  if bkey == 0
+    return ct.nte_invalid_handle
+  end
+  st_rc = bcrypt_verify_signature(bkey, pad, hash, hash_len, sig, sig_len, flags)
+  if st_rc == abi.status_success
+    return abi.error_success.to_i32
+  end
+  ct.nte_bad_signature
+end
+
+@[nogc]
+def ncrypt_free_object(handle: Usize) -> I32
+  tag = handle & ct.handle_mask
+  idx = handle & ct.handle_idx_mask
+  if idx == 0
+    return ct.nte_invalid_handle
+  end
+  abi.spin_lock(&g_ncrypt_lock)
+  if tag == ncrypt_prov_tag and idx <= 16 and g_ncrypt_provs[idx - 1].in_use
+    g_ncrypt_provs[idx - 1] = NCryptProvObj.zero()
+    abi.spin_unlock(&g_ncrypt_lock)
+    return abi.error_success.to_i32
+  end
+  if tag == ncrypt_key_tag and idx <= 32 and g_ncrypt_keys[idx - 1].in_use
+    bkey = g_ncrypt_keys[idx - 1].bcrypt_key
+    g_ncrypt_keys[idx - 1] = NCryptKeyObj.zero()
+    abi.spin_unlock(&g_ncrypt_lock)
+    _ = bcrypt_destroy_key(bkey)
+    return abi.error_success.to_i32
+  end
+  abi.spin_unlock(&g_ncrypt_lock)
+  ct.nte_invalid_handle
+end
+
+@[nogc]
+def ncrypt_delete_key(key_handle: Usize, _flags: U32) -> I32
+  ncrypt_free_object(key_handle)
+end
+
+@[nogc]
+def ncrypt_is_alg_supported(prov_handle: Usize, alg_id: Ptr[U16]?, _flags: U32) -> I32
+  if (prov_handle & ct.handle_mask) != ncrypt_prov_tag
+    return ct.nte_invalid_handle
+  end
+  if ct.parse_alg_name_w(alg_id) != ct.alg_none
+    return abi.error_success.to_i32
+  end
+  ct.nte_not_supported
+end
+
+@[nogc]
+def ncrypt_is_key_handle(handle: Usize) -> I32
+  if (handle & ct.handle_mask) != ncrypt_key_tag
+    return 0
+  end
+  idx = handle & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  abi.spin_lock(&g_ncrypt_lock)
+  ok = g_ncrypt_keys[idx - 1].in_use
+  abi.spin_unlock(&g_ncrypt_lock)
+  if ok
+    return 1
+  end
+  0
+end
+
+# ============================================================================
+# Legacy CryptoAPI / CSP Engine (rsaenh, dssenh, cryptsp, cryptbase)
+# ============================================================================
+
+struct CspProv
+  in_use: Bool
+  prov_type: U32
+  ref_count: U32
+end
+
+struct CspHash
+  in_use: Bool
+  calg: U32
+  bcrypt_hash: Usize
+  alg: U8
+  finished: Bool
+  digest: StaticArray[U8, 64]
+end
+
+struct CspKey
+  in_use: Bool
+  calg: U32
+  bcrypt_key: Usize
+  alg: U8
+  iv: StaticArray[U8, 16]
+end
+
+g_csp_lock: U32 = 0
+g_csp_provs: StaticArray[CspProv, 32] = StaticArray[CspProv, 32].zero()
+g_csp_hashes: StaticArray[CspHash, 32] = StaticArray[CspHash, 32].zero()
+g_csp_keys: StaticArray[CspKey, 32] = StaticArray[CspKey, 32].zero()
+
+@[nogc]
+def csp_acquire_context(out_prov: Ptr[Usize]?, prov_type: U32) -> I32
+  if out_prov == nil
+    return 0
+  end
+  out = bitcast[Ptr[Usize]](out_prov)
+  out.* = 0
+  pt = prov_type
+  if pt == 0
+    pt = 24
+  end
+  abi.spin_lock(&g_csp_lock)
+  i: Usize = 0
+  while i < 32
+    if !g_csp_provs[i].in_use
+      g_csp_provs[i].in_use = true
+      g_csp_provs[i].prov_type = pt
+      g_csp_provs[i].ref_count = 1
+      out.* = csp_prov_tag | (i + 1)
+      abi.spin_unlock(&g_csp_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_csp_lock)
+  0
+end
+
+@[nogc]
+def csp_release_context(hprov: Usize) -> I32
+  if (hprov & ct.handle_mask) != csp_prov_tag
+    return 0
+  end
+  idx = hprov & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  abi.spin_lock(&g_csp_lock)
+  if !g_csp_provs[idx - 1].in_use
+    abi.spin_unlock(&g_csp_lock)
+    return 0
+  end
+  if g_csp_provs[idx - 1].ref_count > 1
+    g_csp_provs[idx - 1].ref_count -= 1
+  else
+    g_csp_provs[idx - 1].in_use = false
+  end
+  abi.spin_unlock(&g_csp_lock)
+  1
+end
+
+@[nogc]
+def csp_create_hash(hprov: Usize, calg: U32, out_hash: Ptr[Usize]?) -> I32
+  if out_hash == nil
+    return 0
+  end
+  out = bitcast[Ptr[Usize]](out_hash)
+  out.* = 0
+  if (hprov & ct.handle_mask) != csp_prov_tag
+    return 0
+  end
+  alg = ct.calg_to_alg_kind(calg)
+  if !ct.alg_is_hash(alg)
+    return 0
+  end
+  balg: Usize = 0
+  if bcrypt_open_alg_kind(&balg, alg, 0) != abi.status_success
+    return 0
+  end
+  bhash: Usize = 0
+  rc = bcrypt_create_hash(balg, &bhash, nil, 0, nil, 0, 0)
+  _ = bcrypt_close_algorithm_provider(balg, 0)
+  if rc != abi.status_success
+    return 0
+  end
+
+  abi.spin_lock(&g_csp_lock)
+  i: Usize = 0
+  while i < 32
+    if !g_csp_hashes[i].in_use
+      g_csp_hashes[i] = CspHash.zero()
+      g_csp_hashes[i].in_use = true
+      g_csp_hashes[i].calg = calg
+      g_csp_hashes[i].bcrypt_hash = bhash
+      g_csp_hashes[i].alg = alg
+      out.* = csp_hash_tag | (i + 1)
+      abi.spin_unlock(&g_csp_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_csp_lock)
+  _ = bcrypt_destroy_hash(bhash)
+  0
+end
+
+@[nogc]
+def csp_hash_data(hhash: Usize, data: Ptr[U8]?, data_len: U32) -> I32
+  if (hhash & ct.handle_mask) != csp_hash_tag
+    return 0
+  end
+  idx = hhash & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  abi.spin_lock(&g_csp_lock)
+  bhash: Usize = 0
+  if g_csp_hashes[idx - 1].in_use
+    bhash = g_csp_hashes[idx - 1].bcrypt_hash
+  end
+  abi.spin_unlock(&g_csp_lock)
+  if bhash == 0
+    return 0
+  end
+  if bcrypt_hash_data(bhash, data, data_len, 0) == abi.status_success
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def csp_get_hash_param(hhash: Usize, param: U32, data: Ptr[U8]?, data_len: Ptr[U32]?) -> I32
+  if data_len == nil
+    return 0
+  end
+  plen = bitcast[Ptr[U32]](data_len)
+  if (hhash & ct.handle_mask) != csp_hash_tag
+    return 0
+  end
+  idx = hhash & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+
+  abi.spin_lock(&g_csp_lock)
+  if !g_csp_hashes[idx - 1].in_use
+    abi.spin_unlock(&g_csp_lock)
+    return 0
+  end
+  calg = g_csp_hashes[idx - 1].calg
+  dlen = ct.alg_digest_len(g_csp_hashes[idx - 1].alg)
+  bhash = g_csp_hashes[idx - 1].bcrypt_hash
+  already = g_csp_hashes[idx - 1].finished
+  abi.spin_unlock(&g_csp_lock)
+
+  if param == ct.hp_algid or param == ct.hp_hashsize
+    val = dlen
+    if param == ct.hp_algid
+      val = calg
+    end
+    if data == nil
+      plen.* = 4
+      return 1
+    end
+    if plen.* < 4
+      plen.* = 4
+      return 0
+    end
+    st.write_u32_le(bitcast[Ptr[U8]](data), val)
+    plen.* = 4
+    return 1
+  end
+
+  if param == ct.hp_hashval
+    if data == nil
+      plen.* = dlen
+      return 1
+    end
+    if plen.* < dlen
+      plen.* = dlen
+      return 0
+    end
+    if !already
+      tmp = StaticArray[U8, 64].zero()
+      if bcrypt_finish_hash(bhash, bitcast[Ptr[U8]?](&tmp[0]), dlen, 0) != abi.status_success
+        return 0
+      end
+      abi.spin_lock(&g_csp_lock)
+      st.mem_copy(&g_csp_hashes[idx - 1].digest[0], &tmp[0], 64)
+      g_csp_hashes[idx - 1].finished = true
+      abi.spin_unlock(&g_csp_lock)
+    end
+    abi.spin_lock(&g_csp_lock)
+    st.mem_copy(bitcast[Ptr[U8]](data), &g_csp_hashes[idx - 1].digest[0], dlen.to_usize)
+    abi.spin_unlock(&g_csp_lock)
+    plen.* = dlen
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def csp_set_hash_param(hhash: Usize, param: U32, data: Ptr[U8]?) -> I32
+  if (hhash & ct.handle_mask) != csp_hash_tag
+    return 0
+  end
+  idx = hhash & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  if param == ct.hp_hashval and data != nil
+    abi.spin_lock(&g_csp_lock)
+    if !g_csp_hashes[idx - 1].in_use
+      abi.spin_unlock(&g_csp_lock)
+      return 0
+    end
+    dlen = ct.alg_digest_len(g_csp_hashes[idx - 1].alg)
+    st.mem_copy(&g_csp_hashes[idx - 1].digest[0], bitcast[Ptr[U8]](data), dlen.to_usize)
+    g_csp_hashes[idx - 1].finished = true
+    abi.spin_unlock(&g_csp_lock)
+  end
+  1
+end
+
+@[nogc]
+def csp_destroy_hash(hhash: Usize) -> I32
+  if (hhash & ct.handle_mask) != csp_hash_tag
+    return 0
+  end
+  idx = hhash & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  abi.spin_lock(&g_csp_lock)
+  bhash: Usize = 0
+  if g_csp_hashes[idx - 1].in_use
+    bhash = g_csp_hashes[idx - 1].bcrypt_hash
+  end
+  g_csp_hashes[idx - 1] = CspHash.zero()
+  abi.spin_unlock(&g_csp_lock)
+  if bhash == 0
+    return 0
+  end
+  _ = bcrypt_destroy_hash(bhash)
+  1
+end
+
+@[nogc]
+def csp_gen_key(hprov: Usize, calg: U32, out_key: Ptr[Usize]?) -> I32
+  if out_key == nil
+    return 0
+  end
+  out = bitcast[Ptr[Usize]](out_key)
+  out.* = 0
+  if (hprov & ct.handle_mask) != csp_prov_tag
+    return 0
+  end
+  alg = ct.calg_to_alg_kind(calg)
+  if alg == ct.alg_none
+    alg = ct.alg_aes
+  end
+
+  balg: Usize = 0
+  if bcrypt_open_alg_kind(&balg, alg, 0) != abi.status_success
+    return 0
+  end
+  bkey: Usize = 0
+  if alg == ct.alg_aes or alg == ct.alg_rc4
+    klen: U32 = 32
+    if calg == ct.calg_aes_128
+      klen = 16
+    elsif calg == ct.calg_aes_192
+      klen = 24
+    end
+    kbytes = StaticArray[U8, 32].zero()
+    ct.csprng_fill(&kbytes[0], klen.to_usize, nil, 0)
+    rc = bcrypt_generate_symmetric_key(balg, &bkey, nil, 0, bitcast[Ptr[U8]?](&kbytes[0]), klen, 0)
+    hlc.secure_zero(&kbytes[0], 32)
+    _ = bcrypt_close_algorithm_provider(balg, 0)
+    if rc != abi.status_success
+      return 0
+    end
+  else
+    rc = bcrypt_generate_key_pair(balg, &bkey, 2048, 0)
+    _ = bcrypt_close_algorithm_provider(balg, 0)
+    if rc != abi.status_success
+      return 0
+    end
+    _ = bcrypt_finalize_key_pair(bkey, 0)
+  end
+
+  abi.spin_lock(&g_csp_lock)
+  i: Usize = 0
+  while i < 32
+    if !g_csp_keys[i].in_use
+      g_csp_keys[i] = CspKey.zero()
+      g_csp_keys[i].in_use = true
+      g_csp_keys[i].calg = calg
+      g_csp_keys[i].bcrypt_key = bkey
+      g_csp_keys[i].alg = alg
+      out.* = csp_key_tag | (i + 1)
+      abi.spin_unlock(&g_csp_lock)
+      return 1
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_csp_lock)
+  _ = bcrypt_destroy_key(bkey)
+  0
+end
+
+@[nogc]
+def csp_encrypt(hkey: Usize, final_flag: I32, data: Ptr[U8]?, data_len: Ptr[U32]?, buf_len: U32) -> I32
+  if data_len == nil
+    return 0
+  end
+  plen = bitcast[Ptr[U32]](data_len)
+  if (hkey & ct.handle_mask) != csp_key_tag
+    return 0
+  end
+  idx = hkey & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+
+  abi.spin_lock(&g_csp_lock)
+  if !g_csp_keys[idx - 1].in_use
+    abi.spin_unlock(&g_csp_lock)
+    return 0
+  end
+  bkey = g_csp_keys[idx - 1].bcrypt_key
+  iv = g_csp_keys[idx - 1].iv
+  abi.spin_unlock(&g_csp_lock)
+
+  flags: U32 = 0
+  if final_flag != 0
+    flags = ct.bcrypt_block_padding
+  end
+  out_n: U32 = 0
+  st_rc = bcrypt_encrypt(bkey, data, plen.*, nil, bitcast[Ptr[U8]?](&iv[0]), 16, data, buf_len, &out_n, flags)
+  plen.* = out_n
+  if st_rc == abi.status_success
+    abi.spin_lock(&g_csp_lock)
+    if final_flag != 0
+      g_csp_keys[idx - 1].iv = StaticArray[U8, 16].zero()
+    else
+      g_csp_keys[idx - 1].iv = iv
+    end
+    abi.spin_unlock(&g_csp_lock)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def csp_decrypt(hkey: Usize, final_flag: I32, data: Ptr[U8]?, data_len: Ptr[U32]?) -> I32
+  if data_len == nil
+    return 0
+  end
+  plen = bitcast[Ptr[U32]](data_len)
+  if (hkey & ct.handle_mask) != csp_key_tag
+    return 0
+  end
+  idx = hkey & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+
+  abi.spin_lock(&g_csp_lock)
+  if !g_csp_keys[idx - 1].in_use
+    abi.spin_unlock(&g_csp_lock)
+    return 0
+  end
+  bkey = g_csp_keys[idx - 1].bcrypt_key
+  iv = g_csp_keys[idx - 1].iv
+  abi.spin_unlock(&g_csp_lock)
+
+  flags: U32 = 0
+  if final_flag != 0
+    flags = ct.bcrypt_block_padding
+  end
+  out_n: U32 = 0
+  st_rc = bcrypt_decrypt(bkey, data, plen.*, nil, bitcast[Ptr[U8]?](&iv[0]), 16, data, plen.*, &out_n, flags)
+  if st_rc == abi.status_success
+    plen.* = out_n
+    abi.spin_lock(&g_csp_lock)
+    if final_flag != 0
+      g_csp_keys[idx - 1].iv = StaticArray[U8, 16].zero()
+    else
+      g_csp_keys[idx - 1].iv = iv
+    end
+    abi.spin_unlock(&g_csp_lock)
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def csp_destroy_key(hkey: Usize) -> I32
+  if (hkey & ct.handle_mask) != csp_key_tag
+    return 0
+  end
+  idx = hkey & ct.handle_idx_mask
+  if idx == 0 or idx > 32
+    return 0
+  end
+  abi.spin_lock(&g_csp_lock)
+  bkey: Usize = 0
+  if g_csp_keys[idx - 1].in_use
+    bkey = g_csp_keys[idx - 1].bcrypt_key
+  end
+  g_csp_keys[idx - 1] = CspKey.zero()
+  abi.spin_unlock(&g_csp_lock)
+  if bkey == 0
+    return 0
+  end
+  _ = bcrypt_destroy_key(bkey)
+  1
+end

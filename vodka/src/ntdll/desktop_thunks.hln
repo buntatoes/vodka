@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Desktop, Crypto, COM, Shell, and PSAPI Unix boundary thunks
+# (bcrypt.dll -> getrandom, ole32.dll -> CoTaskMem/CoCreateGuid,
+# shell32.dll -> SHGetFolderPath, psapi.dll -> process memory info).
+
+import "ntdll/nt_util" as u
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/path" as path_mod
+import "ntdll/dll_domain" as dll_domain
+
+@[repr(C)]
+struct Guid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+@[repr(C)]
+struct ProcessMemoryCounters
+  cb: U32
+  page_fault_count: U32
+  peak_working_set_size: Usize
+  working_set_size: Usize
+  quota_peak_paged_pool_usage: Usize
+  quota_paged_pool_usage: Usize
+  quota_peak_non_paged_pool_usage: Usize
+  quota_non_paged_pool_usage: Usize
+  pagefile_usage: Usize
+  peak_pagefile_usage: Usize
+end
+
+@[nogc]
+def fill_random_bytes(buf: Ptr[U8], len: Usize) -> Bool
+  off: Usize = 0
+  while off < len
+    n = u.getrandom(u.ptr_add_u8(buf, off), len - off, 0)
+    if n > 0
+      off += n.to_usize
+      next
+    end
+    fd = u.open("/dev/urandom".cstr, 0 | u.posix_o_cloexec, 0)
+    if fd < 0
+      return false
+    end
+    r = u.read(fd, u.ptr_add_u8(buf, off), len - off)
+    _ = u.close(fd)
+    if r <= 0
+      return false
+    end
+    off += r.to_usize
+  end
+  true
+end
+
+# ---- BCrypt ----
+
+@[callconv("win64")]
+@[nogc]
+def thunk_b_crypt_gen_random(_h_alg: Ptr[Void]?, buf: Ptr[U8]?, len: U32, _flags: U32) -> I32
+  if buf == nil
+    return bitcast[I32](0xC000000D.to_u32)
+  end
+  if len == 0
+    return 0
+  end
+  if fill_random_bytes(bitcast[Ptr[U8]](buf), len.to_usize)
+    return 0
+  end
+  bitcast[I32](0xC0000001.to_u32)
+end
+
+# ---- OLE32 / COM ----
+
+@[callconv("win64")]
+@[nogc]
+def thunk_co_initialize(_pv_reserved: Ptr[Void]?) -> I32
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_co_initialize_ex(_pv_reserved: Ptr[Void]?, _co_init: U32) -> I32
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_co_uninitialize() -> Void
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_co_task_mem_alloc(cb: Usize) -> Ptr[Void]?
+  sz = cb
+  if sz == 0
+    sz = 1
+  end
+  u.malloc(sz)
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_co_task_mem_free(pv: Ptr[Void]?) -> Void
+  if pv != nil
+    u.free(pv)
+  end
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_co_create_guid(pguid: Ptr[Guid]?) -> I32
+  if pguid == nil
+    return bitcast[I32](0x80070057.to_u32)
+  end
+  g = bitcast[Ptr[Guid]](pguid)
+  raw = StaticArray[U8, 16].zero()
+  if !fill_random_bytes(&raw[0], 16)
+    return bitcast[I32](0x80004005.to_u32)
+  end
+  raw[7] = ((raw[7] & 0x0F.to_u8) | 0x40.to_u8)
+  raw[8] = ((raw[8] & 0x3F.to_u8) | 0x80.to_u8)
+  u.copy_bytes(bitcast[Ptr[U8]](g), &raw[0], 16)
+  0
+end
+
+# ---- Shell32 ----
+
+@[nogc]
+def folder_path_for_csidl(csidl: I32) -> String
+  low = csidl & 0xFF
+  if low == 0x0000 or low == 0x0010
+    return "C:\\users\\steamuser\\Desktop"
+  elsif low == 0x0019
+    return "C:\\users\\Public\\Desktop"
+  elsif low == 0x0005
+    return "C:\\users\\steamuser\\Documents"
+  elsif low == 0x002E
+    return "C:\\users\\Public\\Documents"
+  elsif low == 0x001A
+    return "C:\\users\\steamuser\\AppData\\Roaming"
+  elsif low == 0x001C
+    return "C:\\users\\steamuser\\AppData\\Local"
+  elsif low == 0x0024
+    return "C:\\windows"
+  elsif low == 0x0025
+    return "C:\\windows\\system32"
+  elsif low == 0x0026
+    return "C:\\Program Files"
+  elsif low == 0x002A
+    return "C:\\Program Files (x86)"
+  end
+  "C:\\users\\steamuser"
+end
+
+@[nogc]
+def ensure_win_folder_exists(win_path: u.ByteSpan) -> Void
+  if u.eql_lit(win_path, "C:\\users\\steamuser\\AppData\\Roaming")
+    roaming_len: Usize = 0
+    roaming_opt = path_mod.win32_to_posix_alloc(win_path, nil, &roaming_len)
+    legacy_len: Usize = 0
+    legacy_opt = path_mod.win32_to_posix_alloc(u.span_str("C:\\users\\steamuser\\Application Data"), nil, &legacy_len)
+
+    if roaming_opt != nil and legacy_opt != nil
+      r_p = bitcast[Ptr[U8]](roaming_opt)
+      l_p = bitcast[Ptr[U8]](legacy_opt)
+      r_exists = u.access(r_p, 0) == 0
+      l_exists = u.access(l_p, 0) == 0
+      if l_exists and !r_exists
+        app_len: Usize = 0
+        app_opt = path_mod.win32_to_posix_alloc(u.span_str("C:\\users\\steamuser\\AppData"), nil, &app_len)
+        if app_opt != nil
+          path_mod.ensure_posix_dir_tree(u.ByteSpan { ptr: app_opt, len: app_len })
+          u.free(bitcast[Ptr[Void]?](app_opt))
+          _ = u.symlink("../Application Data".cstr, r_p)
+          u.free(bitcast[Ptr[Void]?](roaming_opt))
+          u.free(bitcast[Ptr[Void]?](legacy_opt))
+          return
+        end
+      elsif !l_exists
+        path_mod.ensure_posix_dir_tree(u.ByteSpan { ptr: roaming_opt, len: roaming_len })
+        _ = u.symlink("./AppData/Roaming".cstr, l_p)
+        u.free(bitcast[Ptr[Void]?](roaming_opt))
+        u.free(bitcast[Ptr[Void]?](legacy_opt))
+        return
+      end
+    end
+    if roaming_opt != nil
+      u.free(bitcast[Ptr[Void]?](roaming_opt))
+    end
+    if legacy_opt != nil
+      u.free(bitcast[Ptr[Void]?](legacy_opt))
+    end
+  end
+
+  posix_len: Usize = 0
+  posix_opt = path_mod.win32_to_posix_alloc(win_path, nil, &posix_len)
+  if posix_opt != nil
+    path_mod.ensure_posix_dir_tree(u.ByteSpan { ptr: posix_opt, len: posix_len })
+    u.free(bitcast[Ptr[Void]?](posix_opt))
+  end
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_sh_get_folder_path_a(_hwnd: Usize, csidl: I32, _token: Usize, _flags: U32, out_path: Ptr[U8]?) -> I32
+  if out_path == nil
+    return bitcast[I32](0x80070057.to_u32)
+  end
+  dst = bitcast[Ptr[U8]](out_path)
+  p = folder_path_for_csidl(csidl)
+  ensure_win_folder_exists(u.span_str(p))
+  u.copy_bytes(dst, p.cstr, p.len)
+  dst[p.len] = 0
+  0
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_sh_get_folder_path_w(_hwnd: Usize, csidl: I32, _token: Usize, _flags: U32, out_path: Ptr[U16]?) -> I32
+  if out_path == nil
+    return bitcast[I32](0x80070057.to_u32)
+  end
+  dst = bitcast[Ptr[U16]](out_path)
+  p = folder_path_for_csidl(csidl)
+  ensure_win_folder_exists(u.span_str(p))
+  if u.getenv("VODKA_TRACE_API".cstr) != nil
+    u.write_str_fd(2, "vodka-api: SHGetFolderPathW(0x")
+    u.write_u64_hex_fd(2, bitcast[U32](csidl).to_u64)
+    u.write_str_fd(2, ") -> \"")
+    u.write_str_fd(2, p)
+    u.write_str_fd(2, "\"\n")
+  end
+  i: Usize = 0
+  while i < p.len
+    dst[i] = p[i].to_u16
+    i += 1
+  end
+  dst[p.len] = 0
+  0
+end
+
+# ---- PSAPI ----
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_process_memory_info(_h_proc: Usize, counters: Ptr[ProcessMemoryCounters]?, cb: U32) -> I32
+  if counters == nil
+    return 0
+  end
+  if cb.to_usize < sizeof[ProcessMemoryCounters]()
+    return 0
+  end
+  c = bitcast[Ptr[ProcessMemoryCounters]](counters)
+  c.* = ProcessMemoryCounters.zero()
+  c.cb = sizeof[ProcessMemoryCounters]().to_u32
+  c.working_set_size = 16 * 1024 * 1024
+  c.peak_working_set_size = 16 * 1024 * 1024
+  1
+end
+
+@[callconv("win64")]
+@[nogc]
+def thunk_get_module_file_name_ex_w(_h_proc: Usize, h_mod: Usize, out_buf: Ptr[U16]?, size: U32) -> U32
+  rt_hooks.get_module_file_name_w(h_mod, out_buf, size)
+end
+
+@[nogc]
+def resolve_for_domain(domain: dll_domain.DllDomain, func_name: u.ByteSpan) -> Usize?
+  if domain == dll_domain.DllDomain.ole_com_shell
+    if u.eql_lit(func_name, "CoInitialize")
+      return bitcast[Usize](&thunk_co_initialize)
+    elsif u.eql_lit(func_name, "CoInitializeEx")
+      return bitcast[Usize](&thunk_co_initialize_ex)
+    elsif u.eql_lit(func_name, "CoUninitialize")
+      return bitcast[Usize](&thunk_co_uninitialize)
+    elsif u.eql_lit(func_name, "CoTaskMemAlloc")
+      return bitcast[Usize](&thunk_co_task_mem_alloc)
+    elsif u.eql_lit(func_name, "CoTaskMemFree")
+      return bitcast[Usize](&thunk_co_task_mem_free)
+    elsif u.eql_lit(func_name, "CoCreateGuid")
+      return bitcast[Usize](&thunk_co_create_guid)
+    elsif u.eql_lit(func_name, "SHGetFolderPathA")
+      return bitcast[Usize](&thunk_sh_get_folder_path_a)
+    elsif u.eql_lit(func_name, "SHGetFolderPathW")
+      return bitcast[Usize](&thunk_sh_get_folder_path_w)
+    end
+    return nil
+  elsif domain == dll_domain.DllDomain.kernel_advapi_sys
+    if u.eql_lit(func_name, "GetProcessMemoryInfo")
+      return bitcast[Usize](&thunk_get_process_memory_info)
+    elsif u.eql_lit(func_name, "GetModuleFileNameExW")
+      return bitcast[Usize](&thunk_get_module_file_name_ex_w)
+    elsif u.eql_lit(func_name, "SHGetFolderPathA")
+      return bitcast[Usize](&thunk_sh_get_folder_path_a)
+    elsif u.eql_lit(func_name, "SHGetFolderPathW")
+      return bitcast[Usize](&thunk_sh_get_folder_path_w)
+    end
+    return nil
+  end
+  nil
+end
+
+@[nogc]
+def resolve_desktop_thunk(func_name: u.ByteSpan) -> Usize?
+  if u.eql_lit(func_name, "CoInitialize")
+    return bitcast[Usize](&thunk_co_initialize)
+  elsif u.eql_lit(func_name, "CoInitializeEx")
+    return bitcast[Usize](&thunk_co_initialize_ex)
+  elsif u.eql_lit(func_name, "CoUninitialize")
+    return bitcast[Usize](&thunk_co_uninitialize)
+  elsif u.eql_lit(func_name, "CoTaskMemAlloc")
+    return bitcast[Usize](&thunk_co_task_mem_alloc)
+  elsif u.eql_lit(func_name, "CoTaskMemFree")
+    return bitcast[Usize](&thunk_co_task_mem_free)
+  elsif u.eql_lit(func_name, "CoCreateGuid")
+    return bitcast[Usize](&thunk_co_create_guid)
+  elsif u.eql_lit(func_name, "SHGetFolderPathA")
+    return bitcast[Usize](&thunk_sh_get_folder_path_a)
+  elsif u.eql_lit(func_name, "SHGetFolderPathW")
+    return bitcast[Usize](&thunk_sh_get_folder_path_w)
+  elsif u.eql_lit(func_name, "GetProcessMemoryInfo")
+    return bitcast[Usize](&thunk_get_process_memory_info)
+  elsif u.eql_lit(func_name, "GetModuleFileNameExW")
+    return bitcast[Usize](&thunk_get_module_file_name_ex_w)
+  end
+  nil
+end

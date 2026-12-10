@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Encrypting File System (EFS) Client API (feclient.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const file_encryptable: U32 = 0
+const file_is_encrypted: U32 = 1
+const file_system_attr: U32 = 2
+const file_root_dir: U32 = 3
+const max_efs_files: Usize = 32
+
+@[repr(C)]
+struct EncryptionCertificateHash
+  cb_total_length: U32
+  p_user_sid: Ptr[Void]?
+  p_hash: Ptr[Void]?
+  lp_display_info: Ptr[U16]?
+end
+
+@[repr(C)]
+struct EncryptionCertificateHashList
+  n_cert_hash: U32
+  p_users: Ptr[Ptr[EncryptionCertificateHash]?]?
+end
+
+struct EfsEntry
+  active: Bool
+  path_w: StaticArray[U16, 260]
+  path_len: Usize
+end
+
+g_init_done: Bool = false
+g_default_info_w: StaticArray[U16, 24] = StaticArray[U16, 24].zero()
+g_default_protector: EncryptionCertificateHash = EncryptionCertificateHash {
+  cb_total_length: 0,
+  p_user_sid: nil,
+  p_hash: nil,
+  lp_display_info: nil
+}
+g_protector_ptrs: StaticArray[Ptr[EncryptionCertificateHash]?, 1] = StaticArray[Ptr[EncryptionCertificateHash]?, 1].zero()
+g_protector_list: EncryptionCertificateHashList = EncryptionCertificateHashList {
+  n_cert_hash: 0,
+  p_users: nil
+}
+g_encrypted: StaticArray[EfsEntry, 32] = StaticArray[EfsEntry, 32].zero()
+
+@[nogc]
+def ensure_protector_list() -> Ptr[EncryptionCertificateHashList]
+  if not g_init_done
+    _ = fu.write_wstr_lit(bitcast[Ptr[U16]?](&g_default_info_w[0]), 24, "DefaultUser (EFS)")
+    g_default_protector = EncryptionCertificateHash {
+      cb_total_length: sizeof[EncryptionCertificateHash]().to_u32,
+      p_user_sid: nil,
+      p_hash: nil,
+      lp_display_info: bitcast[Ptr[U16]?](&g_default_info_w[0])
+    }
+    g_protector_ptrs[0] = &g_default_protector
+    g_protector_list = EncryptionCertificateHashList {
+      n_cert_hash: 1,
+      p_users: &g_protector_ptrs[0]
+    }
+    g_init_done = true
+  end
+  &g_protector_list
+end
+
+@[nogc]
+def find_entry(path: Ptr[U16], path_len: Usize) -> Ptr[EfsEntry]?
+  i: Usize = 0
+  while i < max_efs_files
+    if g_encrypted[i].active and fu.eql_w_ignore_case(&g_encrypted[i].path_w[0], g_encrypted[i].path_len, path, path_len)
+      return &g_encrypted[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def is_root_path(path: Ptr[U16], path_len: Usize) -> Bool
+  path_len == 3 and path[1] == 58.to_u16 and (path[2] == 92.to_u16 or path[2] == 47.to_u16)
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("EfsClientEncryptFile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_efs_client_encrypt_file(file_name: Ptr[U16]?) -> U32
+  if file_name == nil
+    return abi.error_invalid_parameter
+  end
+  flen = utf16.len_w(file_name)
+  if flen == 0
+    return abi.error_invalid_parameter
+  end
+  p = bitcast[Ptr[U16]](file_name)
+  if is_root_path(p, flen)
+    return abi.error_access_denied
+  end
+  if find_entry(p, flen) != nil
+    return abi.error_success
+  end
+  copy_n = fu.min_usize(flen, 259)
+  i: Usize = 0
+  while i < max_efs_files
+    if not g_encrypted[i].active
+      g_encrypted[i].active = true
+      g_encrypted[i].path_len = copy_n
+      fu.copy_u16s(&g_encrypted[i].path_w[0], p, copy_n)
+      g_encrypted[i].path_w[copy_n] = 0
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.error_not_enough_memory
+end
+
+@[export("EfsClientDecryptFile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_efs_client_decrypt_file(file_name: Ptr[U16]?, _flags: U32) -> U32
+  if file_name == nil
+    return abi.error_invalid_parameter
+  end
+  flen = utf16.len_w(file_name)
+  if flen == 0
+    return abi.error_invalid_parameter
+  end
+  e_opt = find_entry(bitcast[Ptr[U16]](file_name), flen)
+  if e_opt != nil
+    bitcast[Ptr[EfsEntry]](e_opt).active = false
+  end
+  abi.error_success
+end
+
+@[export("EfsClientQueryProtectors")]
+@[callconv("winapi")]
+@[nogc]
+def exp_efs_client_query_protectors(
+  file_name: Ptr[U16]?,
+  p_users: Ptr[Ptr[EncryptionCertificateHashList]?]?,
+) -> U32
+  if file_name == nil or p_users == nil
+    return abi.error_invalid_parameter
+  end
+  out = bitcast[Ptr[Ptr[EncryptionCertificateHashList]?]](p_users)
+  flen = utf16.len_w(file_name)
+  if flen == 0
+    return abi.error_invalid_parameter
+  end
+  if find_entry(bitcast[Ptr[U16]](file_name), flen) == nil
+    out.* = nil
+    return abi.error_file_not_found
+  end
+  out.* = bitcast[Ptr[EncryptionCertificateHashList]?](ensure_protector_list())
+  abi.error_success
+end
+
+@[export("EfsClientFileEncryptionStatus")]
+@[callconv("winapi")]
+@[nogc]
+def exp_efs_client_file_encryption_status(file_name: Ptr[U16]?, lp_status: Ptr[U32]?) -> I32
+  if file_name == nil or lp_status == nil
+    return abi.dll_false
+  end
+  flen = utf16.len_w(file_name)
+  if flen == 0
+    return abi.dll_false
+  end
+  p = bitcast[Ptr[U16]](file_name)
+  out = bitcast[Ptr[U32]](lp_status)
+  if is_root_path(p, flen)
+    out.* = file_root_dir
+    return abi.dll_true
+  end
+  if find_entry(p, flen) != nil
+    out.* = file_is_encrypted
+  else
+    out.* = file_encryptable
+  end
+  abi.dll_true
+end

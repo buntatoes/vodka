@@ -1,0 +1,953 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka 32-bit PE32 (i386-windows) WoW64 Native Hardware Execution Engine:
+# Maps PE32 images below 4 GiB (MAP_32BIT), applies HIGHLOW base relocations, binds 32-bit IATs
+# to dynamic 32->64 hardware mode-switch stubs (CS=0x23 <-> CS=0x33), initializes TEB32/PEB32,
+# and executes compiled x86-32 Windows PE32 binaries on x86_64 Unix hosts.
+
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/win32_deep_thunks" as win32_deep
+import "ntdll/gui_thunks" as gui_thunks
+import "ntdll/syscall" as syscall
+import "ntdll/kuser_shared_data" as kuser_shared_data
+
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const prot_exec: I32 = 4
+const map_private: I32 = 2
+const map_anonymous: I32 = os_thunks.posix_map_anon
+const map_32bit: I32 = os_thunks.posix_map_32bit
+const map_failed: Usize = 0.to_usize - 1
+
+const wow64_ok: I32 = 0
+const wow64_err_not_pe32: I32 = -1
+const wow64_err_invalid_import: I32 = -2
+const wow64_err_oom: I32 = -3
+const wow64_err_unsupported_arch: I32 = -4
+
+# 32-bit Windows NT_TIB32 at %fs:0x00 (exact Win32 WoW64 layout).
+@[repr(C)]
+struct NtTib32
+  exception_list: U32
+  stack_base: U32
+  stack_limit: U32
+  sub_system_tib: U32
+  fiber_data: U32
+  arbitrary_user_pointer: U32
+  self_ptr: U32 # %fs:0x18
+end
+
+# 32-bit Windows TEB32 (%fs segment base).
+@[repr(C)]
+struct Teb32
+  tib: NtTib32
+  environment_pointer: U32
+  client_pid: U32 # 0x20
+  client_tid: U32 # 0x24
+  active_rpc_handle: U32
+  tls_pointer: U32 # 0x2C
+  peb: U32 # %fs:0x30
+  last_error_value: U32 # 0x34
+  _pad: StaticArray[U8, 0x88]
+  wow64_reserved: U32 # 0xC0 -> Wow64Transition gate
+end
+
+# 32-bit Windows PEB32.
+@[repr(C)]
+struct Peb32
+  inherited_address_space: U8
+  read_image_file_exec_options: U8
+  being_debugged: U8
+  bit_field: U8
+  mutant: U32
+  image_base_address: U32 # 0x08
+  ldr: U32 # 0x0C
+  process_parameters: U32 # 0x10
+end
+
+@[repr(C)]
+struct ImportDescriptor32
+  original_first_thunk: U32
+  time_date_stamp: U32
+  forwarder_chain: U32
+  name_rva: U32
+  first_thunk: U32
+end
+
+static_assert(offsetof[Teb32, tib]() + offsetof[NtTib32, self_ptr]() == 0x18, "Teb32.tib.self offset")
+static_assert(offsetof[Teb32, peb]() == 0x30, "Teb32.peb offset")
+static_assert(offsetof[Teb32, last_error_value]() == 0x34, "Teb32.last_error_value offset")
+static_assert(offsetof[Teb32, wow64_reserved]() == 0xC0, "Teb32.wow64_reserved offset")
+static_assert(offsetof[Peb32, image_base_address]() == 0x08, "Peb32.image_base_address offset")
+
+struct Pe32MappedImage
+  buffer: Ptr[U8]?
+  buffer_len: Usize
+  info: pe.PeImageInfo
+  base32: U32
+  relocs_applied: Usize
+  imports_bound: Usize
+
+  @[nogc]
+  mut def deinit() -> Void
+    if @buffer != nil
+      u.free(bitcast[Ptr[Void]?](@buffer))
+      @buffer = nil
+    end
+    @buffer_len = 0
+  end
+end
+
+@[nogc]
+priv def c_str_at(buf: Ptr[U8], buf_len: Usize, rva: Usize) -> u.ByteSpan
+  if rva >= buf_len
+    return u.span_empty()
+  end
+  end_i = rva
+  while end_i < buf_len and buf[end_i] != 0
+    end_i += 1
+  end
+  u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(buf, rva)), len: end_i - rva }
+end
+
+# Map a 32-bit PE32 (i386) image into a buffer, apply HIGHLOW relocations for target_base32,
+# and resolve 32-bit IAT entries via optional callback Fn(dll_ptr, dll_len, func_ptr, func_len, out_addr) -> Bool.
+@[nogc]
+def map_pe32_image(
+  raw: Ptr[U8]?,
+  raw_len: Usize,
+  target_base32: U32,
+  resolver_opt: Ptr[Void]?,
+  out_img: Ptr[Pe32MappedImage]
+) -> I32
+  info = pe.parse_pe_headers(raw, raw_len)
+  if info.status != pe.pe_ok or info.is_64bit or info.machine != pe.machine_i386
+    return wow64_err_not_pe32
+  end
+
+  mapped_opt = pe.map_into_buffer(bitcast[Ptr[U8]](raw), raw_len, &info)
+  if mapped_opt == nil
+    return wow64_err_oom
+  end
+  mapped = bitcast[Ptr[U8]](mapped_opt)
+  mapped_len = info.size_of_image.to_usize
+
+  relocs: Usize = 0
+  if pe.apply_base_relocations(mapped_opt, mapped_len, &info, target_base32.to_u64, &relocs) != pe.pe_ok
+    u.free(bitcast[Ptr[Void]?](mapped))
+    return wow64_err_invalid_import
+  end
+
+  bound: Usize = 0
+  imp_dir = info.data_dirs[pe.dir_import]
+  if imp_dir.virtual_address != 0 and imp_dir.size >= sizeof[ImportDescriptor32]().to_u32
+    off = imp_dir.virtual_address.to_usize
+    desc_sz = sizeof[ImportDescriptor32]()
+    while off + desc_sz <= mapped_len
+      desc = ImportDescriptor32 {}
+      u.copy_bytes(bitcast[Ptr[U8]](&desc), u.ptr_add_u8(mapped, off), desc_sz)
+      if desc.name_rva == 0 and desc.first_thunk == 0
+        break
+      end
+      dll_name = c_str_at(mapped, mapped_len, desc.name_rva.to_usize)
+      ilt_rva = desc.first_thunk.to_usize
+      if desc.original_first_thunk != 0
+        ilt_rva = desc.original_first_thunk.to_usize
+      end
+      iat_rva = desc.first_thunk.to_usize
+
+      while ilt_rva + 4 <= mapped_len and iat_rva + 4 <= mapped_len
+        thunk = u.read_u32_le(mapped, ilt_rva)
+        if thunk == 0
+          break
+        end
+        if (thunk & 0x80000000) == 0
+          hint_rva = (thunk & 0x7FFFFFFF).to_usize
+          if hint_rva + 2 >= mapped_len
+            u.free(bitcast[Ptr[Void]?](mapped))
+            return wow64_err_invalid_import
+          end
+          func_name = c_str_at(mapped, mapped_len, hint_rva + 2)
+          if resolver_opt != nil
+            rfn = bitcast[@[nogc] Fn(Ptr[U8]?, Usize, Ptr[U8]?, Usize, Ptr[U32]) -> Bool](resolver_opt)
+            addr32: U32 = 0
+            if rfn(dll_name.ptr, dll_name.len, func_name.ptr, func_name.len, &addr32)
+              u.write_u32_le(mapped, iat_rva, addr32)
+              bound += 1
+            end
+          end
+        end
+        ilt_rva += 4
+        iat_rva += 4
+      end
+      off += desc_sz
+    end
+  end
+
+  out_img.* = Pe32MappedImage {
+    buffer: mapped_opt,
+    buffer_len: mapped_len,
+    info: info,
+    base32: target_base32,
+    relocs_applied: relocs,
+    imports_bound: bound
+  }
+  wow64_ok
+end
+
+# ============================================================================
+# Live Hardware WoW64 32-bit Execution Engine (CS=0x23 <-> CS=0x33 Call Gate)
+# ============================================================================
+
+const tid_exit_process: U32 = 1
+const tid_get_std_handle: U32 = 2
+const tid_write_file: U32 = 3
+const tid_read_file: U32 = 4
+const tid_create_file_a: U32 = 5
+const tid_close_handle: U32 = 6
+const tid_delete_file_a: U32 = 7
+const tid_get_current_process_id: U32 = 8
+const tid_get_current_thread_id: U32 = 9
+const tid_get_last_error: U32 = 10
+const tid_set_last_error: U32 = 11
+const tid_get_version: U32 = 12
+const tid_sleep: U32 = 13
+const tid_get_process_heap: U32 = 14
+const tid_heap_alloc: U32 = 15
+const tid_heap_free: U32 = 16
+const tid_virtual_alloc: U32 = 17
+const tid_virtual_free: U32 = 18
+const tid_get_command_line_a: U32 = 19
+const tid_create_file_w: U32 = 20
+const tid_set_file_pointer: U32 = 21
+const tid_get_file_size: U32 = 22
+const tid_get_file_attributes_a: U32 = 23
+const tid_create_directory_a: U32 = 24
+const tid_get_tick_count: U32 = 25
+const tid_query_perf_counter: U32 = 26
+const tid_query_perf_freq: U32 = 27
+const tid_get_module_handle_a: U32 = 28
+const tid_get_module_file_name_a: U32 = 29
+const tid_get_env_var_a: U32 = 30
+const tid_tls_alloc: U32 = 31
+const tid_tls_free: U32 = 32
+const tid_tls_get_value: U32 = 33
+const tid_tls_set_value: U32 = 34
+const tid_init_cs: U32 = 35
+const tid_enter_cs: U32 = 36
+const tid_leave_cs: U32 = 37
+const tid_delete_cs: U32 = 38
+const tid_create_event_a: U32 = 39
+const tid_set_event: U32 = 40
+const tid_reset_event: U32 = 41
+const tid_wait_single: U32 = 42
+const tid_virtual_protect: U32 = 43
+const tid_message_box_a: U32 = 44
+const tid_crt_malloc: U32 = 45
+const tid_crt_calloc: U32 = 46
+const tid_crt_free: U32 = 47
+const tid_crt_puts: U32 = 48
+const tid_crt_exit: U32 = 49
+const tid_crt_strlen: U32 = 50
+const tid_crt_memcpy: U32 = 51
+const tid_crt_memset: U32 = 52
+const tid_noop_ok: U32 = 63
+
+@[nogc]
+priv def resolve_wow64_thunk_id(func_name: u.ByteSpan) -> U32
+  if u.span_eql_str(func_name, "ExitProcess")
+    return tid_exit_process
+  elsif u.span_eql_str(func_name, "GetStdHandle")
+    return tid_get_std_handle
+  elsif u.span_eql_str(func_name, "WriteFile")
+    return tid_write_file
+  elsif u.span_eql_str(func_name, "ReadFile")
+    return tid_read_file
+  elsif u.span_eql_str(func_name, "CreateFileA")
+    return tid_create_file_a
+  elsif u.span_eql_str(func_name, "CreateFileW")
+    return tid_create_file_w
+  elsif u.span_eql_str(func_name, "CloseHandle")
+    return tid_close_handle
+  elsif u.span_eql_str(func_name, "DeleteFileA")
+    return tid_delete_file_a
+  elsif u.span_eql_str(func_name, "SetFilePointer")
+    return tid_set_file_pointer
+  elsif u.span_eql_str(func_name, "GetFileSize")
+    return tid_get_file_size
+  elsif u.span_eql_str(func_name, "GetFileAttributesA")
+    return tid_get_file_attributes_a
+  elsif u.span_eql_str(func_name, "CreateDirectoryA")
+    return tid_create_directory_a
+  elsif u.span_eql_str(func_name, "GetCurrentProcessId")
+    return tid_get_current_process_id
+  elsif u.span_eql_str(func_name, "GetCurrentThreadId")
+    return tid_get_current_thread_id
+  elsif u.span_eql_str(func_name, "GetLastError")
+    return tid_get_last_error
+  elsif u.span_eql_str(func_name, "SetLastError")
+    return tid_set_last_error
+  elsif u.span_eql_str(func_name, "GetVersion")
+    return tid_get_version
+  elsif u.span_eql_str(func_name, "Sleep")
+    return tid_sleep
+  elsif u.span_eql_str(func_name, "GetTickCount")
+    return tid_get_tick_count
+  elsif u.span_eql_str(func_name, "QueryPerformanceCounter")
+    return tid_query_perf_counter
+  elsif u.span_eql_str(func_name, "QueryPerformanceFrequency")
+    return tid_query_perf_freq
+  elsif u.span_eql_str(func_name, "GetProcessHeap")
+    return tid_get_process_heap
+  elsif u.span_eql_str(func_name, "HeapAlloc")
+    return tid_heap_alloc
+  elsif u.span_eql_str(func_name, "HeapFree")
+    return tid_heap_free
+  elsif u.span_eql_str(func_name, "VirtualAlloc")
+    return tid_virtual_alloc
+  elsif u.span_eql_str(func_name, "VirtualFree")
+    return tid_virtual_free
+  elsif u.span_eql_str(func_name, "VirtualProtect")
+    return tid_virtual_protect
+  elsif u.span_eql_str(func_name, "GetCommandLineA")
+    return tid_get_command_line_a
+  elsif u.span_eql_str(func_name, "GetModuleHandleA")
+    return tid_get_module_handle_a
+  elsif u.span_eql_str(func_name, "GetModuleFileNameA")
+    return tid_get_module_file_name_a
+  elsif u.span_eql_str(func_name, "GetEnvironmentVariableA")
+    return tid_get_env_var_a
+  elsif u.span_eql_str(func_name, "TlsAlloc")
+    return tid_tls_alloc
+  elsif u.span_eql_str(func_name, "TlsFree")
+    return tid_tls_free
+  elsif u.span_eql_str(func_name, "TlsGetValue")
+    return tid_tls_get_value
+  elsif u.span_eql_str(func_name, "TlsSetValue")
+    return tid_tls_set_value
+  elsif u.span_eql_str(func_name, "InitializeCriticalSection")
+    return tid_init_cs
+  elsif u.span_eql_str(func_name, "EnterCriticalSection")
+    return tid_enter_cs
+  elsif u.span_eql_str(func_name, "LeaveCriticalSection")
+    return tid_leave_cs
+  elsif u.span_eql_str(func_name, "DeleteCriticalSection")
+    return tid_delete_cs
+  elsif u.span_eql_str(func_name, "CreateEventA")
+    return tid_create_event_a
+  elsif u.span_eql_str(func_name, "SetEvent")
+    return tid_set_event
+  elsif u.span_eql_str(func_name, "ResetEvent")
+    return tid_reset_event
+  elsif u.span_eql_str(func_name, "WaitForSingleObject")
+    return tid_wait_single
+  elsif u.span_eql_str(func_name, "MessageBoxA")
+    return tid_message_box_a
+  elsif u.span_eql_str(func_name, "malloc")
+    return tid_crt_malloc
+  elsif u.span_eql_str(func_name, "calloc")
+    return tid_crt_calloc
+  elsif u.span_eql_str(func_name, "free")
+    return tid_crt_free
+  elsif u.span_eql_str(func_name, "puts")
+    return tid_crt_puts
+  elsif u.span_eql_str(func_name, "exit") or u.span_eql_str(func_name, "_exit")
+    return tid_crt_exit
+  elsif u.span_eql_str(func_name, "strlen")
+    return tid_crt_strlen
+  elsif u.span_eql_str(func_name, "memcpy")
+    return tid_crt_memcpy
+  elsif u.span_eql_str(func_name, "memset")
+    return tid_crt_memset
+  end
+  tid_noop_ok
+end
+
+@[repr(C)]
+struct Wow64GateContext
+  saved_rsp64: U64      # +0x00
+  saved_rbx64: U64      # +0x08
+  saved_rbp64: U64      # +0x10
+  saved_r12: U64        # +0x18
+  saved_r13: U64        # +0x20
+  saved_r14: U64        # +0x28
+  saved_r15: U64        # +0x30
+  thunk_id: U32         # +0x38
+  esp32: U32            # +0x3C
+  exit_code: U32        # +0x40
+  exited: U32           # +0x44
+  dispatch_fn: U64      # +0x48
+  return_to_host64: U64 # +0x50
+  enter32_addr: U64     # +0x58
+end
+
+static_assert(offsetof[Wow64GateContext, saved_rsp64]() == 0x00, "ctx.saved_rsp64")
+static_assert(offsetof[Wow64GateContext, saved_rbx64]() == 0x08, "ctx.saved_rbx64")
+static_assert(offsetof[Wow64GateContext, saved_rbp64]() == 0x10, "ctx.saved_rbp64")
+static_assert(offsetof[Wow64GateContext, saved_r12]() == 0x18, "ctx.saved_r12")
+static_assert(offsetof[Wow64GateContext, thunk_id]() == 0x38, "ctx.thunk_id")
+static_assert(offsetof[Wow64GateContext, esp32]() == 0x3C, "ctx.esp32")
+static_assert(offsetof[Wow64GateContext, exit_code]() == 0x40, "ctx.exit_code")
+static_assert(offsetof[Wow64GateContext, dispatch_fn]() == 0x48, "ctx.dispatch_fn")
+static_assert(offsetof[Wow64GateContext, return_to_host64]() == 0x50, "ctx.return_to_host64")
+
+@[nogc]
+priv def read_arg32(esp32: U32, idx: Usize) -> U32
+  bitcast[Ptr[U32]](esp32.to_usize + 4 + idx * 4).*
+end
+
+g_heap32_base: Usize = 0
+g_heap32_off: Usize = 0
+const heap32_size: Usize = 4 * 1024 * 1024
+
+@[nogc]
+priv def alloc_low32(bytes: Usize) -> U32
+  if g_heap32_base == 0
+    m = u.mmap(nil, heap32_size, prot_read | prot_write, map_private | map_anonymous | map_32bit, -1, 0)
+    if m == map_failed
+      return 0
+    end
+    g_heap32_base = m
+    g_heap32_off = 0
+  end
+  mask: Usize = 15
+  aligned = (bytes + 15) & (~mask)
+  if g_heap32_off + aligned > heap32_size
+    return 0
+  end
+  addr = g_heap32_base + g_heap32_off
+  g_heap32_off += aligned
+  (addr & 0xFFFFFFFF).to_u32
+end
+
+@[nogc]
+priv def opt_u8_ptr32(addr32: U32) -> Ptr[U8]?
+  if addr32 == 0
+    return nil
+  end
+  bitcast[Ptr[U8]?](addr32.to_usize)
+end
+
+@[nogc]
+priv def opt_u16_ptr32(addr32: U32) -> Ptr[U16]?
+  if addr32 == 0
+    return nil
+  end
+  bitcast[Ptr[U16]?](addr32.to_usize)
+end
+
+@[nogc]
+priv def opt_u32_ptr32(addr32: U32) -> Ptr[U32]?
+  if addr32 == 0
+    return nil
+  end
+  bitcast[Ptr[U32]?](addr32.to_usize)
+end
+
+# Called from bridge64_thunk using SysV ABI (rdi = ctx)
+@[nogc]
+priv def wow64_dispatch_from_gate(ctx: Ptr[Wow64GateContext]) -> U64
+  id = ctx.thunk_id
+  esp = ctx.esp32
+  ret_eip = bitcast[Ptr[U32]](esp.to_usize).*
+
+  eax: U32 = 0
+  pop_bytes: U32 = 0
+
+  if id == tid_exit_process or id == tid_crt_exit
+    ctx.exit_code = read_arg32(esp, 0)
+    ctx.exited = 1
+    return 0
+  elsif id == tid_get_std_handle
+    eax = (os_thunks.thunk_get_std_handle(read_arg32(esp, 0)) & 0xFFFFFFFF).to_u32
+    pop_bytes = 4
+  elsif id == tid_write_file
+    eax = bitcast[U32](os_thunks.thunk_write_file(read_arg32(esp, 0).to_usize, opt_u8_ptr32(read_arg32(esp, 1)), read_arg32(esp, 2), opt_u32_ptr32(read_arg32(esp, 3)), nil))
+    pop_bytes = 20
+  elsif id == tid_read_file
+    eax = bitcast[U32](os_thunks.thunk_read_file(read_arg32(esp, 0).to_usize, opt_u8_ptr32(read_arg32(esp, 1)), read_arg32(esp, 2), opt_u32_ptr32(read_arg32(esp, 3)), nil))
+    pop_bytes = 20
+  elsif id == tid_create_file_a
+    eax = (os_thunks.thunk_create_file_a(opt_u8_ptr32(read_arg32(esp, 0)), read_arg32(esp, 1), read_arg32(esp, 2), nil, read_arg32(esp, 4), read_arg32(esp, 5), 0) & 0xFFFFFFFF).to_u32
+    pop_bytes = 28
+  elsif id == tid_close_handle
+    eax = bitcast[U32](os_thunks.thunk_close_handle(read_arg32(esp, 0).to_usize))
+    pop_bytes = 4
+  elsif id == tid_delete_file_a
+    eax = bitcast[U32](os_thunks.thunk_delete_file_a(opt_u8_ptr32(read_arg32(esp, 0))))
+    pop_bytes = 4
+  elsif id == tid_get_current_process_id
+    eax = os_thunks.thunk_get_current_process_id()
+  elsif id == tid_get_current_thread_id
+    eax = os_thunks.thunk_get_current_thread_id()
+  elsif id == tid_get_last_error
+    eax = os_thunks.thunk_get_last_error()
+  elsif id == tid_set_last_error
+    os_thunks.thunk_set_last_error(read_arg32(esp, 0))
+    pop_bytes = 4
+  elsif id == tid_get_version
+    eax = os_thunks.thunk_get_version()
+  elsif id == tid_sleep
+    os_thunks.thunk_sleep(read_arg32(esp, 0))
+    pop_bytes = 4
+  elsif id == tid_get_process_heap
+    eax = 0x1000
+  elsif id == tid_heap_alloc
+    b = read_arg32(esp, 2).to_usize
+    if b < 16
+      b = 16
+    end
+    eax = alloc_low32(b)
+    pop_bytes = 12
+  elsif id == tid_heap_free
+    eax = 1
+    pop_bytes = 12
+  elsif id == tid_virtual_alloc
+    b = read_arg32(esp, 1).to_usize
+    if b < 4096
+      b = 4096
+    end
+    eax = alloc_low32(b)
+    pop_bytes = 16
+  elsif id == tid_virtual_free
+    eax = 1
+    pop_bytes = 12
+  elsif id == tid_get_command_line_a
+    s = os_thunks.thunk_get_command_line_a()
+    slen = u.cstr_len(s)
+    p32 = alloc_low32(slen + 1)
+    if p32 != 0
+      dst = bitcast[Ptr[U8]](p32.to_usize)
+      if slen > 0
+        u.copy_bytes(dst, s, slen)
+      end
+      dst[slen] = 0
+    end
+    eax = p32
+  elsif id == tid_create_file_w
+    eax = (os_thunks.thunk_create_file_w(opt_u16_ptr32(read_arg32(esp, 0)), read_arg32(esp, 1), read_arg32(esp, 2), nil, read_arg32(esp, 4), read_arg32(esp, 5), 0) & 0xFFFFFFFF).to_u32
+    pop_bytes = 28
+  elsif id == tid_set_file_pointer
+    eax = os_thunks.thunk_set_file_pointer(read_arg32(esp, 0).to_usize, bitcast[I32](read_arg32(esp, 1)), nil, read_arg32(esp, 3))
+    pop_bytes = 16
+  elsif id == tid_get_file_size
+    eax = win32_deep.thunk_get_file_size(read_arg32(esp, 0).to_usize, opt_u32_ptr32(read_arg32(esp, 1)))
+    pop_bytes = 8
+  elsif id == tid_get_file_attributes_a
+    eax = os_thunks.thunk_get_file_attributes_a(opt_u8_ptr32(read_arg32(esp, 0)))
+    pop_bytes = 4
+  elsif id == tid_create_directory_a
+    eax = bitcast[U32](os_thunks.thunk_create_directory_a(opt_u8_ptr32(read_arg32(esp, 0)), nil))
+    pop_bytes = 8
+  elsif id == tid_get_tick_count
+    eax = win32_deep.thunk_get_tick_count()
+  elsif id == tid_query_perf_counter
+    out_addr = read_arg32(esp, 0).to_usize
+    if out_addr != 0
+      c: I64 = 0
+      _ = syscall.nt_query_performance_counter(&c, nil)
+      u.write_u64_le(bitcast[Ptr[U8]](out_addr), 0, bitcast[U64](c))
+      eax = 1
+    end
+    pop_bytes = 4
+  elsif id == tid_query_perf_freq
+    out_addr = read_arg32(esp, 0).to_usize
+    if out_addr != 0
+      u.write_u64_le(bitcast[Ptr[U8]](out_addr), 0, bitcast[U64](syscall.ticks_per_sec))
+      eax = 1
+    end
+    pop_bytes = 4
+  elsif id == tid_get_module_handle_a
+    eax = 0x00400000
+    pop_bytes = 4
+  elsif id == tid_get_module_file_name_a
+    eax = win32_deep.thunk_get_module_file_name_a(read_arg32(esp, 0).to_usize, opt_u8_ptr32(read_arg32(esp, 1)), read_arg32(esp, 2))
+    pop_bytes = 12
+  elsif id == tid_get_env_var_a
+    eax = os_thunks.thunk_get_environment_variable_a(opt_u8_ptr32(read_arg32(esp, 0)), opt_u8_ptr32(read_arg32(esp, 1)), read_arg32(esp, 2))
+    pop_bytes = 12
+  elsif id == tid_tls_alloc
+    eax = win32_deep.thunk_tls_alloc()
+  elsif id == tid_tls_free
+    eax = bitcast[U32](win32_deep.thunk_tls_free(read_arg32(esp, 0)))
+    pop_bytes = 4
+  elsif id == tid_tls_get_value
+    v = win32_deep.thunk_tls_get_value(read_arg32(esp, 0))
+    eax = (bitcast[Usize](v) & 0xFFFFFFFF).to_u32
+    pop_bytes = 4
+  elsif id == tid_tls_set_value
+    val_u = read_arg32(esp, 1)
+    ptr: Ptr[Void]? = nil
+    if val_u != 0
+      ptr = bitcast[Ptr[Void]?](val_u.to_usize)
+    end
+    eax = bitcast[U32](win32_deep.thunk_tls_set_value(read_arg32(esp, 0), ptr))
+    pop_bytes = 8
+  elsif id == tid_init_cs or id == tid_enter_cs or id == tid_leave_cs or id == tid_delete_cs
+    eax = 0
+    pop_bytes = 4
+  elsif id == tid_create_event_a
+    eax = (os_thunks.thunk_create_event_a(nil, bitcast[I32](read_arg32(esp, 1)), bitcast[I32](read_arg32(esp, 2)), opt_u8_ptr32(read_arg32(esp, 3))) & 0xFFFFFFFF).to_u32
+    pop_bytes = 16
+  elsif id == tid_set_event
+    eax = bitcast[U32](os_thunks.thunk_set_event(read_arg32(esp, 0).to_usize))
+    pop_bytes = 4
+  elsif id == tid_reset_event
+    eax = bitcast[U32](os_thunks.thunk_reset_event(read_arg32(esp, 0).to_usize))
+    pop_bytes = 4
+  elsif id == tid_wait_single
+    eax = os_thunks.thunk_wait_for_single_object(read_arg32(esp, 0).to_usize, read_arg32(esp, 1))
+    pop_bytes = 8
+  elsif id == tid_virtual_protect
+    old_addr = read_arg32(esp, 3).to_usize
+    if old_addr != 0
+      bitcast[Ptr[U32]](old_addr).* = 0x40
+    end
+    eax = 1
+    pop_bytes = 16
+  elsif id == tid_message_box_a
+    _ = gui_thunks.thunk_message_box_a(0, nil, nil, 0)
+    eax = 1
+    pop_bytes = 16
+  elsif id == tid_crt_malloc
+    b = read_arg32(esp, 0).to_usize
+    if b < 16
+      b = 16
+    end
+    eax = alloc_low32(b)
+  elsif id == tid_crt_calloc
+    total = read_arg32(esp, 0).to_usize * read_arg32(esp, 1).to_usize
+    alloc_sz = total
+    if alloc_sz < 16
+      alloc_sz = 16
+    end
+    p32 = alloc_low32(alloc_sz)
+    if p32 != 0 and total > 0
+      u.zero_bytes(bitcast[Ptr[U8]](p32.to_usize), total)
+    end
+    eax = p32
+  elsif id == tid_crt_free
+    eax = 0
+  elsif id == tid_crt_puts
+    eax = bitcast[U32](win32_deep.thunk_crt_puts(opt_u8_ptr32(read_arg32(esp, 0))))
+  elsif id == tid_crt_strlen
+    eax = (win32_deep.thunk_strlen(opt_u8_ptr32(read_arg32(esp, 0))) & 0xFFFFFFFF).to_u32
+  elsif id == tid_crt_memcpy
+    dst_u = read_arg32(esp, 0)
+    src_u = read_arg32(esp, 1)
+    n = read_arg32(esp, 2).to_usize
+    if dst_u != 0 and src_u != 0 and n > 0
+      u.copy_bytes(bitcast[Ptr[U8]](dst_u.to_usize), bitcast[Ptr[U8]](src_u.to_usize), n)
+    end
+    eax = dst_u
+  elsif id == tid_crt_memset
+    dst_u = read_arg32(esp, 0)
+    val = (read_arg32(esp, 1) & 0xFF).to_u8
+    n = read_arg32(esp, 2).to_usize
+    if dst_u != 0 and n > 0
+      dst_p = bitcast[Ptr[U8]](dst_u.to_usize)
+      i: Usize = 0
+      while i < n
+        dst_p[i] = val
+        i += 1
+      end
+    end
+    eax = dst_u
+  end
+
+  ctx.exit_code = eax
+  ctx.esp32 = esp + 4 + pop_bytes
+  ret_eip.to_u64
+end
+
+@[nogc]
+priv def emit_u8(buf: Ptr[U8], pos: Ptr[Usize], v: U8) -> Void
+  buf[pos.*] = v
+  pos.* += 1
+end
+
+@[nogc]
+priv def emit_u16_bytes(buf: Ptr[U8], pos: Ptr[Usize], a: U8, b: U8) -> Void
+  emit_u8(buf, pos, a)
+  emit_u8(buf, pos, b)
+end
+
+@[nogc]
+priv def emit_u32_bytes(buf: Ptr[U8], pos: Ptr[Usize], a: U8, b: U8, c: U8, d: U8) -> Void
+  emit_u8(buf, pos, a)
+  emit_u8(buf, pos, b)
+  emit_u8(buf, pos, c)
+  emit_u8(buf, pos, d)
+end
+
+@[nogc]
+priv def emit_u32_le(buf: Ptr[U8], pos: Ptr[Usize], v: U32) -> Void
+  u.write_u32_le(buf, pos.*, v)
+  pos.* += 4
+end
+
+@[nogc]
+priv def emit_ret64_to_host(arena: Ptr[U8], ctx_addr: U32) -> Void
+  p: Usize = 0x600
+  emit_u8(arena, &p, 0xBF) # mov edi, ctx_addr
+  emit_u32_le(arena, &p, ctx_addr)
+  emit_u8(arena, &p, 0x8B) # mov eax, [rdi + 0x40]
+  emit_u16_bytes(arena, &p, 0x47, 0x40)
+  emit_u32_bytes(arena, &p, 0x48, 0x8B, 0x5F, 0x08) # mov rbx, [rdi+0x08]
+  emit_u32_bytes(arena, &p, 0x48, 0x8B, 0x6F, 0x10) # mov rbp, [rdi+0x10]
+  emit_u32_bytes(arena, &p, 0x4C, 0x8B, 0x67, 0x18) # mov r12, [rdi+0x18]
+  emit_u32_bytes(arena, &p, 0x4C, 0x8B, 0x6F, 0x20) # mov r13, [rdi+0x20]
+  emit_u32_bytes(arena, &p, 0x4C, 0x8B, 0x77, 0x28) # mov r14, [rdi+0x28]
+  emit_u32_bytes(arena, &p, 0x4C, 0x8B, 0x7F, 0x30) # mov r15, [rdi+0x30]
+  emit_u8(arena, &p, 0x48) # mov rsp, [rdi+0x00]
+  emit_u16_bytes(arena, &p, 0x8B, 0x27)
+  emit_u8(arena, &p, 0xC3) # ret
+end
+
+@[nogc]
+priv def emit_exit32_to_64(arena: Ptr[U8], ctx_addr: U32, ret64_addr: U32) -> Void
+  p: Usize = 0x300
+  emit_u8(arena, &p, 0xA3)
+  emit_u32_le(arena, &p, ctx_addr + 0x40)
+  emit_u8(arena, &p, 0xEA)
+  emit_u32_le(arena, &p, ret64_addr)
+  emit_u16_bytes(arena, &p, 0x33, 0x00)
+end
+
+@[nogc]
+priv def emit_gate32_to_64(arena: Ptr[U8], ctx_addr: U32, bridge64_addr: U32) -> Void
+  p: Usize = 0x400
+  emit_u8(arena, &p, 0xA3)
+  emit_u32_le(arena, &p, ctx_addr + 0x38)
+  emit_u16_bytes(arena, &p, 0x89, 0x25)
+  emit_u32_le(arena, &p, ctx_addr + 0x3C)
+  emit_u8(arena, &p, 0xEA)
+  emit_u32_le(arena, &p, bridge64_addr)
+  emit_u16_bytes(arena, &p, 0x33, 0x00)
+end
+
+@[nogc]
+priv def emit_bridge64_thunk(arena: Ptr[U8], ctx_addr: U32) -> Void
+  p: Usize = 0x500
+  emit_u16_bytes(arena, &p, 0x41, 0xBB) # mov r11d, ctx_addr
+  emit_u32_le(arena, &p, ctx_addr)
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x89, 0xDC) # mov r12, rbx
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x89, 0xED) # mov r13, rbp
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x89, 0xF6) # mov r14, rsi
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x89, 0xFF) # mov r15, rdi
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x8B, 0x23) # mov rsp, [r11+0x00]
+  emit_u32_bytes(arena, &p, 0x48, 0x83, 0xEC, 0x40) # sub rsp, 64
+  emit_u32_bytes(arena, &p, 0x48, 0x83, 0xE4, 0xF0) # and rsp, -16
+  emit_u8(arena, &p, 0x4C)
+  emit_u16_bytes(arena, &p, 0x89, 0xDF) # mov rdi, r11
+  emit_u32_bytes(arena, &p, 0x41, 0xFF, 0x53, 0x48) # call [r11+0x48]
+  emit_u8(arena, &p, 0x48)
+  emit_u16_bytes(arena, &p, 0x85, 0xC0) # test rax, rax
+  emit_u16_bytes(arena, &p, 0x75, 0x08) # jnz +8
+  emit_u8(arena, &p, 0xBF) # mov edi, ctx_addr
+  emit_u32_le(arena, &p, ctx_addr)
+  emit_u8(arena, &p, 0xFF)
+  emit_u16_bytes(arena, &p, 0x67, 0x50) # jmp [rdi+0x50]
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x89, 0xC2) # mov r10, rax
+  emit_u16_bytes(arena, &p, 0x41, 0xBB) # mov r11d, ctx_addr
+  emit_u32_le(arena, &p, ctx_addr)
+  emit_u8(arena, &p, 0x4C)
+  emit_u16_bytes(arena, &p, 0x89, 0xE3) # mov rbx, r12
+  emit_u8(arena, &p, 0x4C)
+  emit_u16_bytes(arena, &p, 0x89, 0xED) # mov rbp, r13
+  emit_u8(arena, &p, 0x4C)
+  emit_u16_bytes(arena, &p, 0x89, 0xF6) # mov rsi, r14
+  emit_u8(arena, &p, 0x4C)
+  emit_u16_bytes(arena, &p, 0x89, 0xFF) # mov rdi, r15
+  emit_u32_bytes(arena, &p, 0x41, 0x8B, 0x43, 0x40) # mov eax, [r11+0x40]
+  emit_u32_bytes(arena, &p, 0x41, 0x8B, 0x63, 0x3C) # mov esp, [r11+0x3C]
+  emit_u32_bytes(arena, &p, 0x66, 0xBA, 0x2B, 0x00) # mov dx, 0x2B
+  emit_u32_bytes(arena, &p, 0x8E, 0xDA, 0x8E, 0xC2) # mov ds, dx; mov es, dx
+  emit_u16_bytes(arena, &p, 0x6A, 0x23) # push 0x23
+  emit_u16_bytes(arena, &p, 0x41, 0x52) # push r10
+  emit_u16_bytes(arena, &p, 0x48, 0xCB) # lretq
+end
+
+@[nogc]
+priv def emit_enter64_to_32(arena: Ptr[U8], ctx_addr: U32) -> Void
+  p: Usize = 0x200
+  emit_u16_bytes(arena, &p, 0x41, 0xBA) # mov r10d, ctx_addr
+  emit_u32_le(arena, &p, ctx_addr)
+  emit_u8(arena, &p, 0x49)
+  emit_u16_bytes(arena, &p, 0x89, 0x22) # mov [r10+0x00], rsp
+  emit_u32_bytes(arena, &p, 0x49, 0x89, 0x5A, 0x08) # mov [r10+0x08], rbx
+  emit_u32_bytes(arena, &p, 0x49, 0x89, 0x6A, 0x10) # mov [r10+0x10], rbp
+  emit_u32_bytes(arena, &p, 0x4D, 0x89, 0x62, 0x18) # mov [r10+0x18], r12
+  emit_u32_bytes(arena, &p, 0x4D, 0x89, 0x6A, 0x20) # mov [r10+0x20], r13
+  emit_u32_bytes(arena, &p, 0x4D, 0x89, 0x72, 0x28) # mov [r10+0x28], r14
+  emit_u32_bytes(arena, &p, 0x4D, 0x89, 0x7A, 0x30) # mov [r10+0x30], r15
+  emit_u32_bytes(arena, &p, 0x66, 0xBA, 0x2B, 0x00) # mov dx, 0x2B
+  emit_u32_bytes(arena, &p, 0x8E, 0xDA, 0x8E, 0xC2) # mov ds, dx; mov es, dx
+  emit_u8(arena, &p, 0x48)
+  emit_u16_bytes(arena, &p, 0x89, 0xF4) # mov rsp, rsi
+  emit_u16_bytes(arena, &p, 0x6A, 0x23) # push 0x23
+  emit_u8(arena, &p, 0x57) # push rdi
+  emit_u16_bytes(arena, &p, 0x48, 0xCB) # lretq
+end
+
+# Execute a 32-bit x86 Windows PE32 (.exe) image natively on x86_64 Unix via CS=0x23 WoW64.
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
+@[nogc]
+def execute_pe32_image(raw: Ptr[U8]?, raw_len: Usize, out_exit_code: Ptr[U32]) -> I32
+  info = pe.parse_pe_headers(raw, raw_len)
+  if info.status != pe.pe_ok or info.is_64bit or info.machine != pe.machine_i386
+    return wow64_err_not_pe32
+  end
+
+  raw_p = bitcast[Ptr[U8]](raw)
+  img_size = (info.size_of_image.to_usize + 4095) & (~4095.to_usize)
+  img_base = u.mmap(nil, img_size, prot_read | prot_write | prot_exec, map_private | map_anonymous | map_32bit, -1, 0)
+  if img_base == map_failed or img_base >= 0xFFFF0000.to_usize
+    if img_base != map_failed
+      _ = u.munmap(bitcast[Ptr[Void]](img_base), img_size)
+    end
+    return wow64_err_oom
+  end
+  defer u.munmap(bitcast[Ptr[Void]](img_base), img_size)
+
+  mapped = bitcast[Ptr[U8]](img_base)
+  mapped_len = info.size_of_image.to_usize
+  u.zero_bytes(mapped, mapped_len)
+  hdr_copy = u.min_usize(info.size_of_headers.to_usize, u.min_usize(raw_len, mapped_len))
+  if hdr_copy > 0
+    u.copy_bytes(mapped, raw_p, hdr_copy)
+  end
+
+  si: Usize = 0
+  while si < info.section_count.to_usize
+    sec = pe.SectionHeader {}
+    if pe.get_section(raw_p, raw_len, &info, si, &sec) != pe.pe_ok
+      return wow64_err_invalid_import
+    end
+    if sec.size_of_raw_data > 0
+      dst_off = sec.virtual_address.to_usize
+      src_off = sec.pointer_to_raw_data.to_usize
+      if src_off < raw_len and dst_off < mapped_len
+        copy_len = u.min_usize(sec.size_of_raw_data.to_usize, u.min_usize(raw_len - src_off, mapped_len - dst_off))
+        if copy_len > 0
+          u.copy_bytes(u.ptr_add_u8(mapped, dst_off), u.ptr_add_u8(raw_p, src_off), copy_len)
+        end
+      end
+    end
+    si += 1
+  end
+
+  base32 = (img_base & 0xFFFFFFFF).to_u32
+  applied: Usize = 0
+  if pe.apply_base_relocations(bitcast[Ptr[U8]?](mapped), mapped_len, &info, base32.to_u64, &applied) != pe.pe_ok
+    return wow64_err_invalid_import
+  end
+
+  _ = kuser_shared_data.ensure_mapped(4)
+  arena_size: Usize = 128 * 1024
+  arena_base = u.mmap(nil, arena_size, prot_read | prot_write | prot_exec, map_private | map_anonymous | map_32bit, -1, 0)
+  if arena_base == map_failed
+    return wow64_err_oom
+  end
+  defer u.munmap(bitcast[Ptr[Void]](arena_base), arena_size)
+  arena = bitcast[Ptr[U8]](arena_base)
+  u.zero_bytes(arena, arena_size)
+
+  ctx_addr = (arena_base & 0xFFFFFFFF).to_u32
+  ctx = bitcast[Ptr[Wow64GateContext]](arena_base)
+  teb32 = bitcast[Ptr[Teb32]](arena_base + 0x100)
+  peb32 = bitcast[Ptr[Peb32]](arena_base + 0x1C0)
+  peb32.image_base_address = base32
+  teb32.tib.self_ptr = ctx_addr + 0x100
+  teb32.tib.stack_base = ctx_addr + arena_size.to_u32 - 16
+  teb32.tib.stack_limit = ctx_addr + 0x4000
+  teb32.peb = ctx_addr + 0x1C0
+
+  enter64_addr = arena_base + 0x200
+  exit32_addr = ctx_addr + 0x300
+  gate32_addr = ctx_addr + 0x400
+  bridge64_addr = ctx_addr + 0x500
+  ret64_addr = ctx_addr + 0x600
+
+  ctx.dispatch_fn = bitcast[Usize](&wow64_dispatch_from_gate).to_u64
+  ctx.return_to_host64 = ret64_addr.to_u64
+  ctx.enter32_addr = enter64_addr.to_u64
+
+  emit_ret64_to_host(arena, ctx_addr)
+  emit_exit32_to_64(arena, ctx_addr, ret64_addr)
+  emit_gate32_to_64(arena, ctx_addr, bridge64_addr)
+  emit_bridge64_thunk(arena, ctx_addr)
+  emit_enter64_to_32(arena, ctx_addr)
+
+  stub_idx: Usize = 0
+  imp_dir = info.data_dirs[pe.dir_import]
+  if imp_dir.virtual_address != 0 and imp_dir.size >= sizeof[ImportDescriptor32]().to_u32
+    off = imp_dir.virtual_address.to_usize
+    desc_sz = sizeof[ImportDescriptor32]()
+    while off + desc_sz <= mapped_len
+      desc = ImportDescriptor32 {}
+      u.copy_bytes(bitcast[Ptr[U8]](&desc), u.ptr_add_u8(mapped, off), desc_sz)
+      if desc.name_rva == 0 and desc.first_thunk == 0
+        break
+      end
+      ilt_rva = desc.first_thunk.to_usize
+      if desc.original_first_thunk != 0
+        ilt_rva = desc.original_first_thunk.to_usize
+      end
+      iat_rva = desc.first_thunk.to_usize
+      while ilt_rva + 4 <= mapped_len and iat_rva + 4 <= mapped_len
+        thunk = u.read_u32_le(mapped, ilt_rva)
+        if thunk == 0
+          break
+        end
+        if (thunk & 0x80000000) == 0
+          hint_rva = (thunk & 0x7FFFFFFF).to_usize
+          if hint_rva + 2 >= mapped_len
+            return wow64_err_invalid_import
+          end
+          func_name = c_str_at(mapped, mapped_len, hint_rva + 2)
+          tid = resolve_wow64_thunk_id(func_name)
+          if stub_idx >= 768
+            return wow64_err_oom
+          end
+          stub_off = 0x1000 + stub_idx * 16
+          stub_addr = ctx_addr + stub_off.to_u32
+          stub_idx += 1
+
+          arena[stub_off] = 0xB8
+          u.write_u32_le(arena, stub_off + 1, tid)
+          arena[stub_off + 5] = 0xE9
+          next_ip = (stub_addr + 10).to_i64
+          rel32 = (gate32_addr.to_i64 - next_ip).to_i32
+          u.write_u32_le(arena, stub_off + 6, bitcast[U32](rel32))
+          u.write_u32_le(mapped, iat_rva, stub_addr)
+        end
+        ilt_rva += 4
+        iat_rva += 4
+      end
+      off += desc_sz
+    end
+  end
+
+  stack32_top = ctx_addr + arena_size.to_u32 - 32
+  bitcast[Ptr[U32]](stack32_top.to_usize).* = exit32_addr
+  entry32 = base32 + info.entry_rva
+  enter = bitcast[@[nogc] Fn(U64, U64) -> U32](enter64_addr)
+  out_exit_code.* = enter(entry32.to_u64, stack32_top.to_u64)
+  wow64_ok
+end
+
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
+@[nogc]
+def execute_pe32_image(_raw: Ptr[U8]?, _raw_len: Usize, _out_exit_code: Ptr[U32]) -> I32
+  wow64_err_unsupported_arch
+end

@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for crt_win32_thunks: UCRT startup, semaphores, named events,
+# WaitForMultipleObjects futex wakeup, and NtQuerySystemInformation CPU topology.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/cpu_topology" as cpu_topology
+import "ntdll/crt_win32_thunks" as crt
+
+def test_crt_win32_resolve_semaphore_and_events() -> Void
+  test.assert(crt.resolve_crt_win32_thunk(u.span_str("_initterm")) != nil, "resolve _initterm")
+  test.assert(crt.resolve_crt_win32_thunk(u.span_str("CreateEventW")) != nil, "resolve CreateEventW")
+  test.assert(crt.resolve_crt_win32_thunk(u.span_str("WaitForMultipleObjects")) != nil, "resolve WFMO")
+  test.assert(crt.resolve_crt_win32_thunk(u.span_str("RtlExitUserProcess")) != nil, "resolve RtlExitUserProcess")
+  test.assert(crt.resolve_for_domain(dll_domain.DllDomain.crt, u.span_str("malloc")) != nil, "crt domain malloc")
+  test.assert(crt.resolve_for_domain(dll_domain.DllDomain.kernel_advapi_sys, u.span_str("VirtualQuery")) != nil, "kernel domain VirtualQuery")
+  test.assert(crt.resolve_for_domain(dll_domain.DllDomain.ntdll, u.span_str("NtQuerySystemInformation")) != nil, "ntdll domain NtQuerySystemInformation")
+
+  sem = crt.thunk_create_semaphore_w(nil, 0, 4, nil)
+  test.assert(sem >= crt.sem_handle_base, "CreateSemaphoreW handle")
+  prev: I32 = -1
+  test.assert_eq_i64(crt.thunk_release_semaphore(sem, 1, &prev).to_i64, 1, "ReleaseSemaphore ok")
+  test.assert_eq_i64(prev.to_i64, 0, "prev count 0")
+  hs: StaticArray[Usize, 1] = [sem]
+  test.assert_eq_u64(crt.thunk_wait_for_multiple_objects(1, &hs[0], 0, 100).to_u64, crt.wait_object_0.to_u64, "WFMO semaphore")
+
+  ev_name = utf16("Global\\VodkaCrtWin32NamedEvent")
+  ev_a = crt.thunk_create_event_w(nil, 1, 0, ev_name.ptr)
+  test.assert(ev_a != 0, "CreateEventW named non-zero")
+  ev_b = crt.thunk_open_event_w(0, 0, ev_name.ptr)
+  test.assert_eq_u64(ev_b.to_u64, ev_a.to_u64, "OpenEventW matches CreateEventW")
+  ev_c = crt.thunk_open_event_a(0, 0, "Global\\VodkaCrtWin32NamedEvent".cstr)
+  test.assert_eq_u64(ev_c.to_u64, ev_a.to_u64, "OpenEventA matches CreateEventW")
+  _ = os_thunks.thunk_close_handle(ev_a)
+end
+
+@[callconv("win64")] @[nogc]
+def test_signal_second_event_worker(param: U64) -> Usize
+  h = param.to_usize
+  os_thunks.thunk_sleep(5)
+  _ = os_thunks.thunk_set_event(h)
+  os_thunks.exit_current_thread(0)
+  0
+end
+
+def test_wfmo_futex_and_system_topology() -> Void
+  os_thunks.init_os_hooks()
+  ev0 = os_thunks.thunk_create_event_a(nil, 0, 0, nil)
+  ev1 = os_thunks.thunk_create_event_a(nil, 0, 0, nil)
+  test.assert(ev0 != 0 and ev1 != 0, "events created")
+  defer os_thunks.thunk_close_handle(ev0)
+  defer os_thunks.thunk_close_handle(ev1)
+
+  th = os_thunks.thunk_create_thread(nil, 0, bitcast[Usize](&test_signal_second_event_worker), ev1.to_u64, 0, nil)
+  test.assert(th != 0, "worker thread created")
+  defer os_thunks.thunk_close_handle(th)
+  hs: StaticArray[Usize, 2] = [ev0, ev1]
+  test.assert_eq_u64(crt.thunk_wait_for_multiple_objects(2, &hs[0], 0, 3000).to_u64, (crt.wait_object_0 + 1).to_u64, "WFMO woke on index 1")
+  test.assert_eq_u64(os_thunks.thunk_wait_for_single_object(th, 3000).to_u64, crt.wait_object_0.to_u64, "worker joined")
+
+  test.assert_eq_i64(os_thunks.thunk_set_event(ev0).to_i64, 1, "SetEvent ev0")
+  test.assert_eq_i64(os_thunks.thunk_set_event(ev1).to_i64, 1, "SetEvent ev1")
+  test.assert_eq_u64(crt.thunk_wait_for_multiple_objects(2, &hs[0], 1, 1000).to_u64, crt.wait_object_0.to_u64, "WFMO wait_all")
+
+  sbi = crt.SystemBasicInformation.zero()
+  ret_len: U32 = 0
+  test.assert_eq_i64(crt.thunk_nt_query_system_information(0, bitcast[Ptr[Void]?](&sbi), sizeof[crt.SystemBasicInformation]().to_u32, &ret_len).to_i64, crt.status_success.to_i64, "NtQuerySystemInformation ok")
+  topo = cpu_topology.get_host_topology()
+  expected_cpus: U8 = 4
+  if topo.logical_count > 0
+    if topo.logical_count > 255
+      expected_cpus = 255
+    else
+      expected_cpus = topo.logical_count.to_u8
+    end
+  end
+  test.assert_eq_u64(sbi.number_of_processors.to_u64, expected_cpus.to_u64, "SBI CPU count matches host")
+  test.assert(sbi.active_processors_affinity_mask != 0, "SBI affinity mask non-zero")
+
+  mbi = crt.MemoryBasicInfo.zero()
+  test.assert_eq_u64(crt.thunk_virtual_query(bitcast[Ptr[Void]?](&sbi), &mbi, sizeof[crt.MemoryBasicInfo]()).to_u64, sizeof[crt.MemoryBasicInfo]().to_u64, "VirtualQuery stack")
+  test.assert(mbi.region_size >= 4096, "VirtualQuery region size >= 4K")
+end

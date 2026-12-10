@@ -1,0 +1,1034 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch RFC 3986 URI parser & IUri (iertutil), HTML Help, CHM ITSF parser,
+# Internet Control Panel applet, MIME charset/COM helpers, and HTML title extractor.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "web/web_types" as wt
+import "web/web_msxml_script" as wms
+
+# ============================================================================
+# 1. RFC 3986 URI Parser & IUri COM Interface
+# ============================================================================
+
+@[repr(C)]
+struct ParsedUri
+  lp_vtbl: Ptr[IUriVtbl]?
+  ref_count: U32
+  in_use: U32
+  scheme_enum: U32
+  host_type: U32
+  port: U32
+  has_port: U32
+  zone: U32
+  raw_len: U16
+  raw: StaticArray[U8, 512]
+  scheme_len: U16
+  scheme: StaticArray[U8, 32]
+  user_len: U16
+  user: StaticArray[U8, 64]
+  pass_len: U16
+  pass: StaticArray[U8, 64]
+  host_len: U16
+  host: StaticArray[U8, 128]
+  path_len: U16
+  path: StaticArray[U8, 256]
+  query_len: U16
+  query: StaticArray[U8, 128]
+  frag_len: U16
+  frag: StaticArray[U8, 128]
+end
+
+g_uri_lock: U32 = 0
+g_uri_pool: StaticArray[ParsedUri, 16] = StaticArray[ParsedUri, 16].zero()
+
+@[nogc]
+def classify_scheme(s: Ptr[U8], len: Usize) -> U32
+  if utf16.eql_ascii_ignore_case(s, len, "http".cstr, 4)
+    return wt.url_scheme_http
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "https".cstr, 5)
+    return wt.url_scheme_https
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "ftp".cstr, 3)
+    return wt.url_scheme_ftp
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "file".cstr, 4)
+    return wt.url_scheme_file
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "mailto".cstr, 6)
+    return wt.url_scheme_mailto
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "about".cstr, 5)
+    return wt.url_scheme_about
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "res".cstr, 3)
+    return wt.url_scheme_res
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "mk".cstr, 2)
+    return wt.url_scheme_mk
+  end
+  if utf16.eql_ascii_ignore_case(s, len, "javascript".cstr, 10)
+    return wt.url_scheme_javascript
+  end
+  wt.url_scheme_unknown
+end
+
+@[nogc]
+def default_port_for_scheme(sc: U32) -> U32
+  if sc == wt.url_scheme_http
+    return 80
+  elsif sc == wt.url_scheme_https
+    return 443
+  elsif sc == wt.url_scheme_ftp
+    return 21
+  elsif sc == wt.url_scheme_gopher
+    return 70
+  elsif sc == wt.url_scheme_telnet
+    return 23
+  end
+  0
+end
+
+@[nogc]
+def classify_host(h: Ptr[U8], hlen: Usize) -> U32
+  if hlen == 0
+    return wt.uri_host_unknown
+  end
+  if wt.index_of_byte_from(h, hlen, 0, 58) < hlen # ':'
+    return wt.uri_host_ipv6
+  end
+  dots: U32 = 0
+  all_num_dots = true
+  i: Usize = 0
+  while i < hlen
+    c = h[i]
+    if c == 46
+      dots += 1
+    elsif !wt.is_ascii_digit(c)
+      all_num_dots = false
+    end
+    i += 1
+  end
+  if all_num_dots and dots == 3
+    return wt.uri_host_ipv4
+  end
+  wt.uri_host_dns
+end
+
+@[nogc]
+def parse_uri_into(u: Ptr[ParsedUri], raw_in: Ptr[U8], raw_in_len: Usize, extra_frag: Ptr[U8]?, extra_frag_len: Usize) -> I32
+  ts: Usize = 0
+  te: Usize = 0
+  wt.trim_bounds(raw_in, raw_in_len, &ts, &te)
+  if ts >= te
+    return wt.inet_e_invalid_url
+  end
+  trimmed = &raw_in[ts]
+  trimmed_len = te - ts
+  u.raw_len = wt.copy_bytes_into(&u.raw[0], 512, trimmed, trimmed_len).to_u16
+  rest = trimmed
+  rest_len = trimmed_len
+
+  # Fragment (#...)
+  hash = wt.index_of_byte_from(rest, rest_len, 0, 35)
+  if hash < rest_len
+    u.frag_len = wt.copy_bytes_into(&u.frag[0], 128, &rest[hash], rest_len - hash).to_u16
+    rest_len = hash
+  elsif extra_frag != nil and extra_frag_len > 0
+    ef = bitcast[Ptr[U8]](extra_frag)
+    fbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+    flen: Usize = 0
+    if ef[0] != 35
+      fbuf[0] = 35
+      flen = 1
+    end
+    cn = wt.copy_bytes_into(&fbuf[flen], 128 - flen, ef, extra_frag_len)
+    u.frag_len = wt.copy_bytes_into(&u.frag[0], 128, &fbuf[0], flen + cn).to_u16
+  end
+
+  # Query (?...)
+  qpos = wt.index_of_byte_from(rest, rest_len, 0, 63)
+  if qpos < rest_len
+    u.query_len = wt.copy_bytes_into(&u.query[0], 128, &rest[qpos], rest_len - qpos).to_u16
+    rest_len = qpos
+  end
+
+  # Scheme (scheme:...)
+  colon = wt.index_of_byte_from(rest, rest_len, 0, 58)
+  if colon < rest_len
+    valid_scheme = colon > 0 and wt.is_ascii_alpha(rest[0])
+    k: Usize = 0
+    while k < colon
+      c = rest[k]
+      if !wt.is_ascii_alnum(c) and c != 43 and c != 45 and c != 46
+        valid_scheme = false
+      end
+      k += 1
+    end
+    if valid_scheme
+      u.scheme_len = wt.copy_bytes_into(&u.scheme[0], 32, rest, colon).to_u16
+      k = 0
+      while k < u.scheme_len.to_usize
+        u.scheme[k] = utf16.ascii_lower(u.scheme[k])
+        k += 1
+      end
+      u.scheme_enum = classify_scheme(&u.scheme[0], u.scheme_len.to_usize)
+      u.port = default_port_for_scheme(u.scheme_enum)
+      if u.port != 0
+        u.has_port = 1
+      else
+        u.has_port = 0
+      end
+      if u.scheme_enum == wt.url_scheme_file
+        u.zone = 0
+      else
+        u.zone = 3
+      end
+      rest = &rest[colon + 1]
+      rest_len -= (colon + 1)
+    end
+  end
+
+  # Authority (//userinfo@host:port)
+  if wt.bytes_starts_with(rest, rest_len, "//")
+    rest = &rest[2]
+    rest_len -= 2
+    slash = wt.index_of_byte_from(rest, rest_len, 0, 47)
+    auth = rest
+    auth_len = slash
+    if slash < rest_len
+      rest = &rest[slash]
+      rest_len -= slash
+    else
+      rest_len = 0
+    end
+
+    at = wt.index_of_byte_from(auth, auth_len, 0, 64)
+    if at < auth_len
+      cpos = wt.index_of_byte_from(auth, at, 0, 58)
+      if cpos < at
+        u.user_len = wt.copy_bytes_into(&u.user[0], 64, auth, cpos).to_u16
+        u.pass_len = wt.copy_bytes_into(&u.pass[0], 64, &auth[cpos + 1], at - (cpos + 1)).to_u16
+      else
+        u.user_len = wt.copy_bytes_into(&u.user[0], 64, auth, at).to_u16
+      end
+      auth = &auth[at + 1]
+      auth_len -= (at + 1)
+    end
+
+    if auth_len > 0 and auth[0] == 91 # '['
+      rb = wt.index_of_byte_from(auth, auth_len, 0, 93)
+      if rb < auth_len
+        u.host_len = wt.copy_bytes_into(&u.host[0], 128, &auth[1], rb - 1).to_u16
+        if rb + 2 <= auth_len and auth[rb + 1] == 58
+          pnum: U32 = 0
+          if wt.parse_u32_dec(&auth[rb + 2], auth_len - (rb + 2), &pnum)
+            u.port = pnum
+            u.has_port = 1
+          end
+        end
+      end
+    else
+      lcol = wt.last_index_of_byte(auth, auth_len, 58)
+      if lcol < auth_len
+        u.host_len = wt.copy_bytes_into(&u.host[0], 128, auth, lcol).to_u16
+        pnum: U32 = 0
+        if wt.parse_u32_dec(&auth[lcol + 1], auth_len - (lcol + 1), &pnum)
+          u.port = pnum
+          u.has_port = 1
+        end
+      else
+        u.host_len = wt.copy_bytes_into(&u.host[0], 128, auth, auth_len).to_u16
+      end
+    end
+
+    u.host_type = classify_host(&u.host[0], u.host_len.to_usize)
+    if rest_len == 0 and (u.scheme_enum == wt.url_scheme_http or u.scheme_enum == wt.url_scheme_https)
+      u.path_len = wt.copy_str_into(&u.path[0], 256, "/").to_u16
+    else
+      u.path_len = wt.copy_bytes_into(&u.path[0], 256, rest, rest_len).to_u16
+    end
+  else
+    u.path_len = wt.copy_bytes_into(&u.path[0], 256, rest, rest_len).to_u16
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def uri_property_into(self: Ptr[ParsedUri], prop: U32, scratch: Ptr[U8], scratch_cap: Usize, out_len: Ptr[Usize]) -> Bool
+  if prop == wt.uri_prop_raw_uri or prop == wt.uri_prop_absolute_uri or prop == wt.uri_prop_display_uri
+    out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.raw[0], self.raw_len.to_usize)
+    return true
+  elsif prop == wt.uri_prop_scheme_name
+    if self.scheme_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.scheme[0], self.scheme_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_host or prop == wt.uri_prop_domain or prop == wt.uri_prop_authority
+    if self.host_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.host[0], self.host_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_path
+    if self.path_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.path[0], self.path_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_query
+    if self.query_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.query[0], self.query_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_fragment
+    if self.frag_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.frag[0], self.frag_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_user_name
+    if self.user_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.user[0], self.user_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_password
+    if self.pass_len > 0
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &self.pass[0], self.pass_len.to_usize)
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_user_info
+    if self.user_len == 0
+      return false
+    end
+    len = wt.copy_bytes_into(scratch, scratch_cap, &self.user[0], self.user_len.to_usize)
+    if self.pass_len > 0 and len + 1 + self.pass_len.to_usize <= scratch_cap
+      scratch[len] = 58
+      len += 1
+      len += wt.copy_bytes_into(&scratch[len], scratch_cap - len, &self.pass[0], self.pass_len.to_usize)
+    end
+    out_len.* = len
+    return true
+  elsif prop == wt.uri_prop_path_and_query
+    pn = wt.copy_bytes_into(scratch, scratch_cap, &self.path[0], self.path_len.to_usize)
+    qn = wt.copy_bytes_into(&scratch[pn], scratch_cap - pn, &self.query[0], self.query_len.to_usize)
+    total = pn + qn
+    if total > 0
+      out_len.* = total
+      return true
+    end
+    return false
+  elsif prop == wt.uri_prop_extension
+    s: Usize = 0
+    e: Usize = 0
+    wms.fso_filename_bounds(&self.path[0], self.path_len.to_usize, &s, &e)
+    fname = &self.path[s]
+    flen = e - s
+    dot = wt.last_index_of_byte(fname, flen, 46)
+    if dot < flen
+      out_len.* = wt.copy_bytes_into(scratch, scratch_cap, &fname[dot], flen - dot)
+      return true
+    end
+    return false
+  end
+  false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_add_ref(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  self.ref_count += 1
+  self.ref_count
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  iuri = wt.iid_iuri
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &iuri)
+    _ = uri_add_ref(raw)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_release(raw: Ptr[Void]) -> U32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if self.ref_count > 1
+    self.ref_count -= 1
+    return self.ref_count
+  end
+  self.ref_count = 0
+  self.in_use = 0
+  0
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_get_prop_bstr(raw: Ptr[Void], prop: U32, pbstr: Ptr[Ptr[U16]?]?, _flags: U32) -> I32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if pbstr == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[U16]?]](pbstr)
+  scratch: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  slen: Usize = 0
+  if uri_property_into(self, prop, &scratch[0], 512, &slen)
+    out.* = wt.alloc_bstr_utf8_len(&scratch[0], slen)
+    return abi.s_ok
+  end
+  out.* = wt.alloc_bstr_utf8("")
+  abi.s_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_get_prop_len(raw: Ptr[Void], prop: U32, p_len: Ptr[U32]?, _flags: U32) -> I32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if p_len == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[U32]](p_len)
+  scratch: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  slen: Usize = 0
+  if uri_property_into(self, prop, &scratch[0], 512, &slen)
+    out.* = slen.to_u32
+    return abi.s_ok
+  end
+  out.* = 0
+  abi.s_false
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_get_prop_dword(raw: Ptr[Void], prop: U32, p_val: Ptr[U32]?, _flags: U32) -> I32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if p_val == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[U32]](p_val)
+  if prop == wt.uri_prop_host_type
+    out.* = self.host_type
+    return abi.s_ok
+  elsif prop == wt.uri_prop_port
+    out.* = self.port
+    if self.has_port != 0
+      return abi.s_ok
+    end
+    return abi.s_false
+  elsif prop == wt.uri_prop_scheme
+    out.* = self.scheme_enum
+    return abi.s_ok
+  elsif prop == wt.uri_prop_zone
+    out.* = self.zone
+    return abi.s_ok
+  end
+  out.* = 0
+  abi.e_invalidarg
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_has_prop(raw: Ptr[Void], prop: U32, p_has: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if p_has == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[I32]](p_has)
+  if prop >= wt.uri_prop_host_type
+    has = false
+    if prop == wt.uri_prop_port
+      has = self.has_port != 0
+    elsif prop == wt.uri_prop_scheme
+      has = self.scheme_len > 0
+    elsif prop == wt.uri_prop_host_type
+      has = self.host_len > 0
+    elsif prop == wt.uri_prop_zone
+      has = true
+    end
+    if has
+      out.* = abi.dll_true
+    else
+      out.* = abi.dll_false
+    end
+    return abi.s_ok
+  end
+  scratch: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  slen: Usize = 0
+  if uri_property_into(self, prop, &scratch[0], 512, &slen)
+    out.* = abi.dll_true
+  else
+    out.* = abi.dll_false
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_get_abs(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_absolute_uri, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_auth(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_authority, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_disp(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_display_uri, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_domain(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_domain, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_ext(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_extension, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_frag(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_fragment, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_host(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_host, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_pass(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_password, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_path(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_path, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_path_query(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_path_and_query, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_query(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_query, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_raw(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_raw_uri, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_scheme_name(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_scheme_name, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_user_info(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_user_info, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_user_name(r: Ptr[Void], p: Ptr[Ptr[U16]?]?) -> I32
+  uri_get_prop_bstr(r, wt.uri_prop_user_name, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_host_type(r: Ptr[Void], p: Ptr[U32]?) -> I32
+  uri_get_prop_dword(r, wt.uri_prop_host_type, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_port(r: Ptr[Void], p: Ptr[U32]?) -> I32
+  uri_get_prop_dword(r, wt.uri_prop_port, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_scheme(r: Ptr[Void], p: Ptr[U32]?) -> I32
+  uri_get_prop_dword(r, wt.uri_prop_scheme, p, 0)
+end
+@[callconv("winapi")]
+@[nogc]
+def uri_get_zone(r: Ptr[Void], p: Ptr[U32]?) -> I32
+  uri_get_prop_dword(r, wt.uri_prop_zone, p, 0)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_get_properties(raw: Ptr[Void], p_flags: Ptr[U32]?) -> I32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if p_flags == nil
+    return abi.e_pointer
+  end
+  mask: U32 = 0
+  if self.raw_len > 0
+    mask |= (1.to_u32 << 0) | (1.to_u32 << 11)
+  end
+  if self.host_len > 0
+    mask |= (1.to_u32 << 6)
+  end
+  if self.path_len > 0
+    mask |= (1.to_u32 << 8)
+  end
+  if self.query_len > 0
+    mask |= (1.to_u32 << 10)
+  end
+  if self.frag_len > 0
+    mask |= (1.to_u32 << 5)
+  end
+  if self.scheme_len > 0
+    mask |= (1.to_u32 << 12) | (1.to_u32 << 17)
+  end
+  if self.has_port != 0
+    mask |= (1.to_u32 << 16)
+  end
+  bitcast[Ptr[U32]](p_flags).* = mask
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def uri_is_equal(raw: Ptr[Void], other_raw: Ptr[Void]?, p_equal: Ptr[I32]?) -> I32
+  self = bitcast[Ptr[ParsedUri]](raw)
+  if p_equal == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[I32]](p_equal)
+  if other_raw == nil
+    out.* = abi.dll_false
+    return abi.s_ok
+  end
+  other = bitcast[Ptr[ParsedUri]](other_raw)
+  if wt.bytes_eql(&self.raw[0], self.raw_len.to_usize, &other.raw[0], other.raw_len.to_usize)
+    out.* = abi.dll_true
+  else
+    out.* = abi.dll_false
+  end
+  abi.s_ok
+end
+
+g_iuri_vtbl: IUriVtbl = IUriVtbl.new(
+  &uri_qi, &uri_add_ref, &uri_release,
+  &uri_get_prop_bstr, &uri_get_prop_len, &uri_get_prop_dword, &uri_has_prop,
+  &uri_get_abs, &uri_get_auth, &uri_get_disp, &uri_get_domain,
+  &uri_get_ext, &uri_get_frag, &uri_get_host, &uri_get_pass,
+  &uri_get_path, &uri_get_path_query, &uri_get_query, &uri_get_raw,
+  &uri_get_scheme_name, &uri_get_user_info, &uri_get_user_name,
+  &uri_get_host_type, &uri_get_port, &uri_get_scheme, &uri_get_zone,
+  &uri_get_properties, &uri_is_equal
+)
+
+@[nogc]
+def create_uri_utf8(raw_uri: Ptr[U8]?, raw_len: Usize, frag: Ptr[U8]?, frag_len: Usize, pp_uri: Ptr[Ptr[Void]?]?) -> I32
+  if pp_uri == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_uri)
+  out.* = nil
+  if raw_uri == nil or raw_len == 0
+    return wt.inet_e_invalid_url
+  end
+  abi.spin_lock(&g_uri_lock)
+  i: Usize = 0
+  while i < 16
+    slot = &g_uri_pool[i]
+    if slot.in_use == 0
+      slot.* = ParsedUri.zero()
+      slot.lp_vtbl = &g_iuri_vtbl
+      slot.ref_count = 1
+      slot.in_use = 1
+      slot.zone = 3
+      hr = parse_uri_into(slot, bitcast[Ptr[U8]](raw_uri), raw_len, frag, frag_len)
+      if hr != abi.s_ok
+        slot.in_use = 0
+        slot.ref_count = 0
+        abi.spin_unlock(&g_uri_lock)
+        return hr
+      end
+      out.* = bitcast[Ptr[Void]?](slot)
+      abi.spin_unlock(&g_uri_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_uri_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def create_uri_w(pwz_uri: Ptr[U16]?, pwz_frag: Ptr[U16]?, pp_uri: Ptr[Ptr[Void]?]?) -> I32
+  if pp_uri == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_uri).* = nil
+  ubuf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  fbuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  un: Usize = 0
+  fn_len: Usize = 0
+  if pwz_uri != nil
+    un = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](pwz_uri), utf16.len_w(pwz_uri), &ubuf[0], 512)
+  end
+  if pwz_frag != nil
+    fn_len = wt.encode_utf16_to_utf8(bitcast[Ptr[U16]](pwz_frag), utf16.len_w(pwz_frag), &fbuf[0], 128)
+  end
+  frag_p: Ptr[U8]? = nil
+  if fn_len > 0
+    frag_p = &fbuf[0]
+  end
+  create_uri_utf8(&ubuf[0], un, frag_p, fn_len, pp_uri)
+end
+
+@[nogc]
+def combine_iuri(p_base_uri: Ptr[Void]?, p_rel_uri: Ptr[Void]?, pp_combined: Ptr[Ptr[Void]?]?) -> I32
+  if pp_combined == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](pp_combined).* = nil
+  if p_base_uri == nil or p_rel_uri == nil
+    return abi.e_invalidarg
+  end
+  base = bitcast[Ptr[ParsedUri]](p_base_uri)
+  rel = bitcast[Ptr[ParsedUri]](p_rel_uri)
+  if rel.scheme_len > 0
+    return create_uri_utf8(&rel.raw[0], rel.raw_len.to_usize, nil, 0, pp_combined)
+  end
+  buf: StaticArray[U8, 512] = StaticArray[U8, 512].zero()
+  len: Usize = 0
+  if base.scheme_len > 0
+    len += wt.copy_bytes_into(&buf[len], 512 - len, &base.scheme[0], base.scheme_len.to_usize)
+    len += wt.copy_str_into(&buf[len], 512 - len, "://")
+  end
+  if base.host_len > 0
+    len += wt.copy_bytes_into(&buf[len], 512 - len, &base.host[0], base.host_len.to_usize)
+  end
+  if rel.raw_len > 0 and rel.raw[0] != 47 and len < 512
+    buf[len] = 47
+    len += 1
+  end
+  len += wt.copy_bytes_into(&buf[len], 512 - len, &rel.raw[0], rel.raw_len.to_usize)
+  create_uri_utf8(&buf[0], len, nil, 0, pp_combined)
+end
+
+# ============================================================================
+# 2. HTML Help, CHM ITSF, Internet CPL, MIME, and HTML Title Helpers
+# ============================================================================
+
+g_hh_cookie: U32 = 1
+g_net_session_count: U32 = 0
+
+@[nogc]
+def html_help_dispatch(caller: Ptr[Void]?, u_command: U32, dw_data: Usize) -> Ptr[Void]?
+  if u_command == wt.hh_initialize
+    if dw_data != 0
+      cookie_ptr = bitcast[Ptr[Usize]](dw_data)
+      prev = (&g_hh_cookie).atomic_add(1.to_u32, abi.ord_monotonic)
+      cookie_ptr.* = prev.to_usize
+    end
+    return caller
+  elsif u_command == wt.hh_uninitialize or u_command == wt.hh_close_all
+    return nil
+  elsif (u_command == wt.hh_display_topic or u_command == wt.hh_display_toc or u_command == wt.hh_display_index or u_command == wt.hh_display_search or u_command == wt.hh_help_context)
+    if caller != nil
+      return caller
+    end
+    return bitcast[Ptr[Void]?](0x1000.to_usize)
+  end
+  caller
+end
+
+@[nogc]
+def adjust_net_session_count(op: I32) -> I32
+  if op > 0
+    prev = (&g_net_session_count).atomic_add(1.to_u32, abi.ord_monotonic)
+    return (prev + 1).to_i32
+  elsif op < 0
+    cur = (&g_net_session_count).atomic_load(abi.ord_monotonic)
+    if cur > 0
+      _ = (&g_net_session_count).atomic_sub(1.to_u32, abi.ord_monotonic)
+      return (cur - 1).to_i32
+    end
+    return 0
+  end
+  (&g_net_session_count).atomic_load(abi.ord_monotonic).to_i32
+end
+
+@[nogc]
+def parse_itsf_header(bytes: Ptr[U8], len: Usize, out_hdr: Ptr[ItsfHeader]) -> Bool
+  if len < 24
+    return false
+  end
+  if !wt.bytes_eql(bytes, 4, "ITSF".cstr, 4)
+    return false
+  end
+  out_hdr.* = ItsfHeader.new(
+    wt.read_u32_le(&bytes[4]),
+    wt.read_u32_le(&bytes[8]),
+    wt.read_u32_le(&bytes[20])
+  )
+  true
+end
+
+@[nogc]
+def handle_inet_cpl_applet(_hwnd: Usize, u_msg: U32, _lparam1: Isize, l_param2: Isize) -> Isize
+  if u_msg == wt.cpl_init or u_msg == wt.cpl_getcount
+    return 1
+  elsif u_msg == wt.cpl_inquire
+    if l_param2 != 0
+      info = bitcast[Ptr[CplInfo]](l_param2.to_usize)
+      info.* = CplInfo.new(1, 2, 3, 0)
+    end
+    return 0
+  end
+  0
+end
+
+# --- inetcomm MIME Charset Table & COM Servers ---
+
+@[nogc]
+def charset_count() -> Usize
+  6
+end
+
+@[nogc]
+def charset_handle(idx: Usize) -> Usize
+  idx + 1
+end
+
+@[nogc]
+def charset_cpi_win(idx: Usize) -> U32
+  if idx == 0
+    return 65001
+  elsif idx == 4
+    return 1200
+  elsif idx == 5
+    return 932
+  end
+  1252
+end
+
+@[nogc]
+def charset_cpi_inet(idx: Usize) -> U32
+  if idx == 0
+    return 65001
+  elsif idx == 1
+    return 28591
+  elsif idx == 2
+    return 20127
+  elsif idx == 3
+    return 1252
+  elsif idx == 4
+    return 1200
+  elsif idx == 5
+    return 932
+  end
+  65001
+end
+
+@[nogc]
+def charset_name(idx: Usize) -> String
+  if idx == 0
+    return "utf-8"
+  elsif idx == 1
+    return "iso-8859-1"
+  elsif idx == 2
+    return "us-ascii"
+  elsif idx == 3
+    return "windows-1252"
+  elsif idx == 4
+    return "utf-16"
+  elsif idx == 5
+    return "shift_jis"
+  end
+  ""
+end
+
+@[nogc]
+def mime_find_charset(name: Ptr[U8]?, ph_charset: Ptr[Usize]?) -> I32
+  if ph_charset == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Usize]](ph_charset)
+  if name == nil
+    out.* = 0
+    return wt.mime_e_not_found
+  end
+  n = utf16.len_a(name)
+  sp = bitcast[Ptr[U8]](name)
+  i: Usize = 0
+  while i < charset_count()
+    cn = charset_name(i)
+    if utf16.eql_ascii_ignore_case(sp, n, cn.cstr, cn.len)
+      out.* = charset_handle(i)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  out.* = 0
+  wt.mime_e_not_found
+end
+
+@[nogc]
+def mime_get_charset_info(h_charset: Usize, p_info: Ptr[InetCharsetInfo]?) -> I32
+  if p_info == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[InetCharsetInfo]](p_info)
+  i: Usize = 0
+  while i < charset_count()
+    if charset_handle(i) == h_charset
+      out.* = InetCharsetInfo.zero()
+      out.h_charset = h_charset
+      out.cpi_windows = charset_cpi_win(i)
+      out.cpi_internet = charset_cpi_inet(i)
+      cn = charset_name(i)
+      _ = wt.copy_str_into(&out.sz_name[0], 32, cn)
+      _ = wt.copy_str_into(&out.sz_description[0], 64, cn)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  wt.mime_e_not_found
+end
+
+@[nogc]
+def mime_get_default_charset(ph_charset: Ptr[Usize]?) -> I32
+  if ph_charset == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[Usize]](ph_charset).* = charset_handle(0)
+  abi.s_ok
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mime_com_qi(raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  imm = wt.iid_imime_message
+  ima = wt.iid_imime_allocator
+  imi = wt.iid_imime_international
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &imm) or abi.guid_eql(id, &ima) or abi.guid_eql(id, &imi)
+    ppv.* = bitcast[Ptr[Void]?](raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+g_mime_unk_vtbl: IUnknownVtbl = IUnknownVtbl.new(&mime_com_qi, &cb.static_add_ref, &cb.static_release)
+g_mime_allocator: ComObject = ComObject.zero()
+g_mime_message: ComObject = ComObject.zero()
+g_mime_internat: ComObject = ComObject.zero()
+g_mime_security: ComObject = ComObject.zero()
+g_mime_transport: ComObject = ComObject.zero()
+
+@[nogc]
+def ensure_mime_obj(obj: Ptr[ComObject]) -> Ptr[ComObject]
+  if obj.lp_vtbl == nil
+    obj.lp_vtbl = bitcast[Ptr[Void]?](&g_mime_unk_vtbl)
+  end
+  obj
+end
+
+@[nogc]
+def mime_allocator_ptr() -> Ptr[ComObject]
+  ensure_mime_obj(&g_mime_allocator)
+end
+
+@[nogc]
+def mime_message_ptr() -> Ptr[ComObject]
+  ensure_mime_obj(&g_mime_message)
+end
+
+@[nogc]
+def mime_internat_ptr() -> Ptr[ComObject]
+  ensure_mime_obj(&g_mime_internat)
+end
+
+@[nogc]
+def mime_security_ptr() -> Ptr[ComObject]
+  ensure_mime_obj(&g_mime_security)
+end
+
+@[nogc]
+def mime_transport_ptr() -> Ptr[ComObject]
+  ensure_mime_obj(&g_mime_transport)
+end
+
+@[callconv("winapi")]
+@[nogc]
+def mime_factory_create(_raw: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  mime_com_qi(bitcast[Ptr[Void]](mime_message_ptr()), riid, ppv)
+end
+
+g_mime_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release, &mime_factory_create, &cb.static_lock_server
+)
+g_mime_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def mime_factory_ptr() -> Ptr[ComObject]
+  if g_mime_factory.lp_vtbl == nil
+    g_mime_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_mime_factory_vtbl)
+  end
+  &g_mime_factory
+end
+
+@[nogc]
+def extract_html_title(html: Ptr[U8], html_len: Usize, dst: Ptr[U8], dst_cap: Usize) -> Usize
+  i: Usize = 0
+  while i + 7 < html_len
+    if html[i] == 60 and utf16.eql_ascii_ignore_case(&html[i + 1], 5, "title".cstr, 5)
+      gt = wt.index_of_byte_from(html, html_len, i + 6, 62)
+      if gt >= html_len
+        return 0
+      end
+      j = gt + 1
+      while j + 7 < html_len
+        if html[j] == 60 and html[j + 1] == 47 and utf16.eql_ascii_ignore_case(&html[j + 2], 5, "title".cstr, 5)
+          ts: Usize = 0
+          te: Usize = 0
+          wt.trim_bounds(&html[gt + 1], j - (gt + 1), &ts, &te)
+          return wt.copy_bytes_into(dst, dst_cap, &html[gt + 1 + ts], te - ts)
+        end
+        j += 1
+      end
+      return 0
+    end
+    i += 1
+  end
+  0
+end

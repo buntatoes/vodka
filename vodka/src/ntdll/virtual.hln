@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka NT Virtual Memory Manager (NtAllocateVirtualMemory / NtFreeVirtualMemory /
+# NtProtectVirtualMemory / NtQueryVirtualMemory) backed by Linux mmap/mprotect/munmap.
+
+import "ntdll/nt_util" as u
+import "ntdll/vm_core" as vm_core
+import "ntdll/rt_hooks" as rt_hooks
+
+const page_size: Usize = 4096
+const alloc_granularity: Usize = 65536
+
+const mem_commit: U32 = 0x00001000
+const mem_reserve: U32 = 0x00002000
+const mem_decommit: U32 = 0x00004000
+const mem_release: U32 = 0x00008000
+const mem_free: U32 = 0x00010000
+const mem_private: U32 = 0x00020000
+const mem_top_down: U32 = 0x00100000
+
+const page_noaccess: U32 = 0x01
+const page_readonly: U32 = 0x02
+const page_readwrite: U32 = 0x04
+const page_writecopy: U32 = 0x08
+const page_execute: U32 = 0x10
+const page_execute_read: U32 = 0x20
+const page_execute_readwrite: U32 = 0x40
+const page_execute_writecopy: U32 = 0x80
+const page_guard: U32 = 0x100
+
+const prot_none: I32 = 0
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const prot_exec: I32 = 4
+
+const map_private: I32 = 0x02
+const map_fixed: I32 = 0x10
+const map_failed: Usize = 0.to_usize - 1
+const madv_dontneed: I32 = 4
+
+const free_cache_cap: Usize = 64
+const free_cache_max_size: Usize = 256 * 1024
+
+const vm_ok: I32 = 0
+const vm_err_invalid_param: I32 = -1
+const vm_err_oom: I32 = -2
+const vm_err_not_found: I32 = -3
+const vm_err_protect_failed: I32 = -4
+
+struct MemoryRegion
+  base: Usize
+  size: Usize
+  state: U32
+  protect: U32
+end
+
+struct CachedBlock
+  base: Usize
+  size: Usize
+end
+
+struct AllocVmResult
+  status: I32
+  region: MemoryRegion
+end
+
+struct ProtectVmResult
+  status: I32
+  old_protect: U32
+end
+
+@[nogc]
+def win_protect_to_unix(protect: U32) -> I32?
+  prot = vm_core.vm_win_protect_to_unix(protect)
+  if prot < 0
+    return nil
+  end
+  prot
+end
+
+@[nogc]
+def align_up(val: Usize, alignment: Usize) -> Usize
+  vm_core.vm_align_up(val, alignment)
+end
+
+@[nogc]
+def align_down(val: Usize, alignment: Usize) -> Usize
+  vm_core.vm_align_down(val, alignment)
+end
+
+@[nogc]
+def parse_hex_range_line(line: Ptr[U8], line_len: Usize, page_addr: Usize) -> U32?
+  dash: Usize = 0
+  found_dash = false
+  while dash < line_len
+    if line[dash] == 45
+      found_dash = true
+      break
+    end
+    dash += 1
+  end
+  if !found_dash or dash == 0
+    return nil
+  end
+  sp = dash + 1
+  found_sp = false
+  while sp < line_len
+    if line[sp] == 32
+      found_sp = true
+      break
+    end
+    sp += 1
+  end
+  if !found_sp or sp <= dash + 1 or sp + 4 > line_len
+    return nil
+  end
+  start_addr: Usize = 0
+  i: Usize = 0
+  while i < dash
+    c = line[i]
+    dig: Usize = 0
+    if c >= 48 and c <= 57
+      dig = (c - 48).to_usize
+    elsif c >= 97 and c <= 102
+      dig = (c - 87).to_usize
+    elsif c >= 65 and c <= 70
+      dig = (c - 55).to_usize
+    else
+      return nil
+    end
+    start_addr = (start_addr << 4) | dig
+    i += 1
+  end
+  end_addr: Usize = 0
+  i = dash + 1
+  while i < sp
+    c = line[i]
+    dig: Usize = 0
+    if c >= 48 and c <= 57
+      dig = (c - 48).to_usize
+    elsif c >= 97 and c <= 102
+      dig = (c - 87).to_usize
+    elsif c >= 65 and c <= 70
+      dig = (c - 55).to_usize
+    else
+      return nil
+    end
+    end_addr = (end_addr << 4) | dig
+    i += 1
+  end
+  if page_addr < start_addr or page_addr >= end_addr
+    return nil
+  end
+  r = line[sp + 1] == 114 # 'r'
+  w = line[sp + 2] == 119 # 'w'
+  x = line[sp + 3] == 120 # 'x'
+  if x and w
+    return page_execute_readwrite
+  end
+  if x and r
+    return page_execute_read
+  end
+  if x
+    return page_execute
+  end
+  if w
+    return page_readwrite
+  end
+  if r
+    return page_readonly
+  end
+  page_noaccess
+end
+
+@[nogc]
+def query_external_page_win_protect(page_addr: Usize) -> U32?
+  if Target.os == "freebsd"
+    out_prot: U32 = 0
+    if !rt_hooks.query_external_vma_freebsd(page_addr, &out_prot)
+      return nil
+    end
+    return out_prot
+  end
+  fd = u.open("/proc/self/maps".cstr, 0, 0)
+  if fd < 0
+    return nil
+  end
+  buf = StaticArray[U8, 4096].zero()
+  line = StaticArray[U8, 256].zero()
+  line_len: Usize = 0
+  while true
+    n = u.read(fd, &buf[0], 4096)
+    if n <= 0
+      break
+    end
+    un = n.to_usize
+    i: Usize = 0
+    while i < un
+      c = buf[i]
+      if c == 10
+        prot = parse_hex_range_line(&line[0], line_len, page_addr)
+        if prot != nil
+          _ = u.close(fd)
+          return prot
+        end
+        line_len = 0
+      elsif line_len < 256
+        line[line_len] = c
+        line_len += 1
+      end
+      i += 1
+    end
+  end
+  _ = u.close(fd)
+  nil
+end
+
+struct VirtualMemory
+  regions_ptr: Ptr[MemoryRegion]?
+  regions_len: Usize
+  regions_cap: Usize
+  free_cache: StaticArray[CachedBlock, 64]
+  free_cache_len: Usize
+  next_64k_hint: Usize
+
+  @[nogc]
+  def region_at(idx: Usize) -> Ptr[MemoryRegion]
+    bitcast[Ptr[MemoryRegion]](bitcast[Usize](@regions_ptr) + idx * sizeof[MemoryRegion]())
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    if @regions_ptr != nil
+      i: Usize = 0
+      while i < @regions_len
+        r = self.region_at(i).*
+        if r.base != 0 and r.size != 0
+          _ = u.munmap(bitcast[Ptr[Void]](r.base), r.size)
+        end
+        i += 1
+      end
+      u.free(bitcast[Ptr[Void]?](@regions_ptr))
+      @regions_ptr = nil
+    end
+    @regions_len = 0
+    @regions_cap = 0
+    i: Usize = 0
+    while i < @free_cache_len
+      blk = @free_cache[i]
+      if blk.base != 0 and blk.size != 0
+        _ = u.munmap(bitcast[Ptr[Void]](blk.base), blk.size)
+      end
+      i += 1
+    end
+    @free_cache_len = 0
+    @next_64k_hint = 0
+  end
+
+  @[nogc]
+  def lower_bound(base: Usize) -> Usize
+    lo: Usize = 0
+    hi: Usize = @regions_len
+    while lo < hi
+      mid = lo + (hi - lo) / 2
+      if self.region_at(mid).base < base
+        lo = mid + 1
+      else
+        hi = mid
+      end
+    end
+    lo
+  end
+
+  @[nogc]
+  def find_containing_index(addr: Usize) -> Usize?
+    if @regions_len == 0 or @regions_ptr == nil
+      return nil
+    end
+    lo: Usize = 0
+    hi: Usize = @regions_len
+    while lo < hi
+      mid = lo + (hi - lo) / 2
+      if self.region_at(mid).base <= addr
+        lo = mid + 1
+      else
+        hi = mid
+      end
+    end
+    if lo == 0
+      return nil
+    end
+    idx = lo - 1
+    r = self.region_at(idx).*
+    if addr >= r.base and addr < r.base + r.size
+      return idx
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def insert_region_sorted(region: MemoryRegion) -> Bool
+    if @regions_len >= @regions_cap
+      new_cap: Usize = 32
+      if @regions_cap > 0
+        new_cap = @regions_cap * 2
+      end
+      raw = u.realloc(bitcast[Ptr[Void]?](@regions_ptr), new_cap * sizeof[MemoryRegion]())
+      if raw == nil
+        return false
+      end
+      @regions_ptr = bitcast[Ptr[MemoryRegion]?](raw)
+      @regions_cap = new_cap
+    end
+    idx = self.lower_bound(region.base)
+    mut_i = @regions_len
+    while mut_i > idx
+      self.region_at(mut_i).* = self.region_at(mut_i - 1).*
+      mut_i -= 1
+    end
+    self.region_at(idx).* = region
+    @regions_len += 1
+    true
+  end
+
+  @[nogc]
+  mut def remove_region_at(idx: Usize) -> Void
+    if idx >= @regions_len or @regions_ptr == nil
+      return
+    end
+    i = idx
+    while i + 1 < @regions_len
+      self.region_at(i).* = self.region_at(i + 1).*
+      i += 1
+    end
+    @regions_len -= 1
+  end
+
+  @[nogc]
+  mut def pop_cached_block(size: Usize) -> Usize?
+    i: Usize = @free_cache_len
+    while i > 0
+      i -= 1
+      if @free_cache[i].size == size
+        base = @free_cache[i].base
+        @free_cache_len -= 1
+        @free_cache[i] = @free_cache[@free_cache_len]
+        @free_cache[@free_cache_len] = CachedBlock {}
+        return base
+      end
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def push_cached_block(base: Usize, size: Usize) -> Bool
+    if size == 0 or size > free_cache_max_size or (base & (alloc_granularity - 1)) != 0
+      return false
+    end
+    if @free_cache_len >= free_cache_cap
+      return false
+    end
+    @free_cache[@free_cache_len] = CachedBlock { base: base, size: size }
+    @free_cache_len += 1
+    true
+  end
+
+  @[nogc]
+  mut def mmap_aligned_64k(hint: Ptr[Void]?, size: Usize, unix_prot: I32) -> Usize?
+    eff_hint: Ptr[Void]? = hint
+    if eff_hint == nil and @next_64k_hint != 0
+      eff_hint = bitcast[Ptr[Void]?](@next_64k_hint)
+    end
+    direct = u.mmap(eff_hint, size, unix_prot, map_private | u.posix_map_anon, -1, 0)
+    if direct == map_failed
+      return nil
+    end
+    if (direct & (alloc_granularity - 1)) == 0
+      if hint == nil
+        @next_64k_hint = align_up(direct + size, alloc_granularity)
+      end
+      return direct
+    end
+    _ = u.munmap(bitcast[Ptr[Void]](direct), size)
+
+    if size > (map_failed - alloc_granularity)
+      return nil
+    end
+    over_size = size + alloc_granularity
+    raw = u.mmap(hint, over_size, unix_prot, map_private | u.posix_map_anon, -1, 0)
+    if raw == map_failed
+      return nil
+    end
+    aligned = align_up(raw, alloc_granularity)
+    prefix = aligned - raw
+    if prefix > 0
+      _ = u.munmap(bitcast[Ptr[Void]](raw), prefix)
+    end
+    suffix_start = aligned + size
+    raw_end = raw + over_size
+    if raw_end > suffix_start
+      _ = u.munmap(bitcast[Ptr[Void]](suffix_start), raw_end - suffix_start)
+    end
+    if hint == nil
+      @next_64k_hint = align_up(aligned + size, alloc_granularity)
+    end
+    aligned
+  end
+
+  @[nogc]
+  mut def allocate(preferred_base: Usize, requested_size: Usize, alloc_type: U32, protect: U32) -> AllocVmResult
+    if requested_size == 0
+      return AllocVmResult { status: vm_err_invalid_param }
+    end
+    unix_prot: I32 = prot_none
+    if (alloc_type & mem_commit) != 0
+      up = win_protect_to_unix(protect)
+      if up == nil
+        return AllocVmResult { status: vm_err_invalid_param }
+      end
+      unix_prot = up
+    end
+
+    if preferred_base != 0 and (alloc_type & mem_commit) != 0 and (alloc_type & mem_reserve) == 0
+      aligned_base = align_down(preferred_base, page_size)
+      aligned_size = align_up((preferred_base - aligned_base) + requested_size, page_size)
+      idx = self.find_containing_index(aligned_base)
+      if idx != nil
+        r = self.region_at(idx)
+        if aligned_base + aligned_size <= r.base + r.size
+          if u.mprotect(bitcast[Ptr[Void]](aligned_base), aligned_size, unix_prot) != 0
+            return AllocVmResult { status: vm_err_oom }
+          end
+          r.state = mem_commit
+          r.protect = protect
+          return AllocVmResult {
+            status: vm_ok,
+            region: MemoryRegion { base: aligned_base, size: aligned_size, state: mem_commit, protect: protect }
+          }
+        end
+      end
+      if u.mprotect(bitcast[Ptr[Void]](aligned_base), aligned_size, unix_prot) == 0
+        return AllocVmResult {
+          status: vm_ok,
+          region: MemoryRegion { base: aligned_base, size: aligned_size, state: mem_commit, protect: protect }
+        }
+      end
+      return AllocVmResult { status: vm_err_invalid_param }
+    end
+
+    size = align_up(requested_size, page_size)
+    is_commit = (alloc_type & mem_commit) != 0
+    mapped_opt: Usize? = nil
+    if preferred_base == 0 and is_commit and protect == page_readwrite and size <= free_cache_max_size
+      cached_base = self.pop_cached_block(size)
+      if cached_base != nil
+        u.zero_bytes(bitcast[Ptr[U8]](cached_base), size)
+        mapped_opt = cached_base
+      else
+        mapped_opt = self.mmap_aligned_64k(nil, size, unix_prot)
+      end
+    else
+      hint: Ptr[Void]? = nil
+      if preferred_base != 0
+        hint = bitcast[Ptr[Void]?](align_down(preferred_base, alloc_granularity))
+      end
+      mapped_opt = self.mmap_aligned_64k(hint, size, unix_prot)
+    end
+
+    if mapped_opt == nil
+      return AllocVmResult { status: vm_err_oom }
+    end
+    state_val: U32 = mem_reserve
+    if is_commit
+      state_val = mem_commit
+    end
+    region = MemoryRegion { base: mapped_opt, size: size, state: state_val, protect: protect }
+    if !self.insert_region_sorted(region)
+      _ = u.munmap(bitcast[Ptr[Void]](mapped_opt), size)
+      return AllocVmResult { status: vm_err_oom }
+    end
+    AllocVmResult { status: vm_ok, region: region }
+  end
+
+  @[nogc]
+  mut def protect_region(addr: Usize, requested_size: Usize, new_protect: U32) -> ProtectVmResult
+    up = win_protect_to_unix(new_protect)
+    if up == nil
+      return ProtectVmResult { status: vm_err_invalid_param }
+    end
+    aligned_base = align_down(addr, page_size)
+    aligned_size = align_up((addr - aligned_base) + requested_size, page_size)
+    idx = self.find_containing_index(aligned_base)
+    if idx != nil
+      r = self.region_at(idx)
+      if aligned_base + aligned_size <= r.base + r.size
+        if u.mprotect(bitcast[Ptr[Void]](aligned_base), aligned_size, up) != 0
+          return ProtectVmResult { status: vm_err_protect_failed }
+        end
+        old = r.protect
+        r.protect = new_protect
+        return ProtectVmResult { status: vm_ok, old_protect: old }
+      end
+    end
+    prev_prot_opt = query_external_page_win_protect(aligned_base)
+    prev_prot: U32 = page_execute_readwrite
+    if prev_prot_opt != nil
+      prev_prot = prev_prot_opt
+    end
+    if u.mprotect(bitcast[Ptr[Void]](aligned_base), aligned_size, up) == 0
+      return ProtectVmResult { status: vm_ok, old_protect: prev_prot }
+    end
+    ProtectVmResult { status: vm_err_not_found }
+  end
+
+  @[nogc]
+  mut def free_region_sized(base: Usize, requested_size: Usize, free_type: U32) -> I32
+    if (free_type & mem_release) != 0
+      idx = self.lower_bound(base)
+      if idx < @regions_len and self.region_at(idx).base == base
+        r = self.region_at(idx).*
+        cached = r.state == mem_commit and r.protect == page_readwrite and self.push_cached_block(r.base, r.size)
+        if !cached
+          _ = u.munmap(bitcast[Ptr[Void]](r.base), r.size)
+        end
+        self.remove_region_at(idx)
+        return vm_ok
+      end
+      return vm_err_not_found
+    elsif (free_type & mem_decommit) != 0
+      idx = self.find_containing_index(base)
+      if idx != nil
+        r = self.region_at(idx)
+        aligned_base = align_down(base, page_size)
+        avail = (r.base + r.size) - aligned_base
+        decommit_len: Usize = avail
+        if requested_size != 0
+          want = align_up((base - aligned_base) + requested_size, page_size)
+          decommit_len = u.min_usize(want, avail)
+        end
+        _ = u.madvise(bitcast[Ptr[Void]](aligned_base), decommit_len, madv_dontneed)
+        _ = u.mprotect(bitcast[Ptr[Void]](aligned_base), decommit_len, prot_none)
+        if aligned_base == r.base and decommit_len == r.size
+          r.state = mem_reserve
+        end
+        return vm_ok
+      end
+      return vm_err_not_found
+    end
+    vm_err_invalid_param
+  end
+
+  @[nogc]
+  mut def free_region(base: Usize, free_type: U32) -> I32
+    self.free_region_sized(base, 0, free_type)
+  end
+
+  @[nogc]
+  def query(addr: Usize) -> MemoryRegion?
+    idx = self.find_containing_index(addr)
+    if idx != nil
+      return self.region_at(idx).*
+    end
+    nil
+  end
+end

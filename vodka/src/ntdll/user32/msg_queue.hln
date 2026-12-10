@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Per-thread Win32 message queue subsystem (`USER32` thread-affinity model) backed by Linux futexes.
+# Each Win32 thread receives its own isolated ring buffer and WM_QUIT flag, with deterministic
+# futex wakeups on message post, WM_QUIT, and process-wide shutdown so worker threads exit cleanly.
+
+import "ntdll/nt_util" as u
+import "ntdll/user32/types" as u32_types
+
+const thread_queue_cap: Usize = 1024
+const max_thread_queues: Usize = 64
+const wm_quit: U32 = 0x0012
+
+struct ThreadQueue
+  tid: U32
+  in_use: Bool
+  head: Usize
+  tail: Usize
+  count: Usize
+  quit_posted: Bool
+  quit_code: Usize
+  wake_seq: U32
+  buf: StaticArray[u32_types.Msg, 1024]
+end
+
+g_lock: U32 = 0
+g_queues: StaticArray[ThreadQueue, 64] = StaticArray[ThreadQueue, 64].zero()
+g_broadcast_quit_posted: Bool = false
+g_broadcast_quit_code: Usize = 0
+
+@[nogc]
+def queue_lock() -> Void
+  u.spin_lock(&g_lock)
+end
+
+@[nogc]
+def queue_unlock() -> Void
+  u.spin_unlock(&g_lock)
+end
+
+@[nogc]
+def get_or_alloc_queue_locked(tid: U32) -> Ptr[ThreadQueue]?
+  key: U32 = tid
+  if key == 0
+    key = 1
+  end
+  i: Usize = 0
+  while i < max_thread_queues
+    if g_queues[i].in_use and g_queues[i].tid == key
+      return &g_queues[i]
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_thread_queues
+    if !g_queues[i].in_use
+      g_queues[i] = ThreadQueue { tid: key, in_use: true }
+      return &g_queues[i]
+    end
+    i += 1
+  end
+  &g_queues[0]
+end
+
+@[nogc]
+def find_queue_locked(tid: U32) -> Ptr[ThreadQueue]?
+  key: U32 = tid
+  if key == 0
+    key = 1
+  end
+  i: Usize = 0
+  while i < max_thread_queues
+    if g_queues[i].in_use and g_queues[i].tid == key
+      return &g_queues[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def push_for_thread(target_tid: U32, m: u32_types.Msg) -> Bool
+  wake_ptr: Ptr[U32]? = nil
+  ok: Bool = false
+  queue_lock()
+  if m.message == wm_quit
+    if target_tid == 0
+      g_broadcast_quit_posted = true
+      g_broadcast_quit_code = m.w_param
+    end
+    qp = get_or_alloc_queue_locked(target_tid)
+    if qp != nil
+      qp.quit_posted = true
+      qp.quit_code = m.w_param
+      _ = (&qp.wake_seq).atomic_add(1.to_u32, u.ord_release)
+      wake_ptr = &qp.wake_seq
+      ok = true
+    end
+  else
+    qp = get_or_alloc_queue_locked(target_tid)
+    if qp != nil
+    # Coalesce consecutive WM_MOUSEMOVE (0x0200), WM_POINTERUPDATE (0x0245), or WM_SETCURSOR (0x0020)
+    # for the same HWND & wParam/lParam so high-polling mice never flood the message queue.
+    if (m.message == 0x0200 or m.message == 0x0245 or m.message == 0x0020) and qp.count > 0
+      last_idx = (qp.tail + thread_queue_cap - 1) % thread_queue_cap
+      if qp.buf[last_idx].message == m.message and \
+         qp.buf[last_idx].hwnd == m.hwnd and \
+         qp.buf[last_idx].w_param == m.w_param and \
+         (m.message != 0x0020 or qp.buf[last_idx].l_param == m.l_param)
+        qp.buf[last_idx] = m
+        _ = (&qp.wake_seq).atomic_add(1.to_u32, u.ord_release)
+        wake_ptr = &qp.wake_seq
+        ok = true
+      end
+    end
+    if !ok and qp.count < thread_queue_cap
+      qp.buf[qp.tail] = m
+      qp.tail = (qp.tail + 1) % thread_queue_cap
+      qp.count += 1
+      _ = (&qp.wake_seq).atomic_add(1.to_u32, u.ord_release)
+      wake_ptr = &qp.wake_seq
+      ok = true
+    end
+    end
+  end
+  queue_unlock()
+  if wake_ptr != nil
+    u.futex_wake_raw(wake_ptr, 1)
+  end
+  ok
+end
+
+@[nogc]
+def pop_matching(
+  cur_tid: U32,
+  is_main_thread: Bool,
+  hwnd_filter: Usize,
+  msg_min: U32,
+  msg_max: U32,
+  remove: Bool,
+  owner_lookup: Ptr[Void]?
+) -> u32_types.Msg?
+  queue_lock()
+  key0: U32 = cur_tid
+  if key0 == 0
+    key0 = 1
+  end
+  key1: U32 = 0
+  if is_main_thread
+    key1 = 1
+  end
+  pass: Usize = 0
+  while pass < 2
+    key: U32 = key0
+    if pass == 1
+      key = key1
+    end
+    pass += 1
+    if key == 0 or (pass == 2 and key0 == key1)
+      next
+    end
+    qp = find_queue_locked(key)
+    if qp == nil
+      next
+    end
+    q = bitcast[Ptr[ThreadQueue]](qp)
+    i: Usize = 0
+    while i < q.count
+      idx = (q.head + i) % thread_queue_cap
+      m = q.buf[idx]
+      hwnd_ok: Bool = hwnd_filter == 0 or m.hwnd == hwnd_filter
+      if hwnd_ok and hwnd_filter == 0 and m.hwnd != 0 and owner_lookup != nil
+        lookup = bitcast[@[nogc] Fn(Usize) -> U32](owner_lookup)
+        owner = lookup(m.hwnd)
+        if owner != 0 and cur_tid != 0 and owner != cur_tid
+          hwnd_ok = false
+        end
+      end
+      range_ok = (msg_min == 0 and msg_max == 0) or (m.message >= msg_min and m.message <= msg_max)
+      if hwnd_ok and range_ok
+        if remove
+          j: Usize = i
+          while j + 1 < q.count
+            dst = (q.head + j) % thread_queue_cap
+            src = (q.head + j + 1) % thread_queue_cap
+            q.buf[dst] = q.buf[src]
+            j += 1
+          end
+          q.count -= 1
+          q.tail = (q.head + q.count) % thread_queue_cap
+        end
+        queue_unlock()
+        return m
+      end
+      i += 1
+    end
+  end
+  queue_unlock()
+  nil
+end
+
+@[nogc]
+def wake_all_threads() -> Void
+  wake_ptrs = StaticArray[Ptr[U32]?, 64].zero()
+  wake_count: Usize = 0
+  queue_lock()
+  i: Usize = 0
+  while i < max_thread_queues
+    if g_queues[i].in_use
+      _ = (&g_queues[i].wake_seq).atomic_add(1.to_u32, u.ord_release)
+      wake_ptrs[wake_count] = &g_queues[i].wake_seq
+      wake_count += 1
+    end
+    i += 1
+  end
+  queue_unlock()
+  i = 0
+  while i < wake_count
+    wp = wake_ptrs[i]
+    if wp != nil
+      u.futex_wake_raw(wp, 0xFFFFFFFF)
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def post_quit(cur_tid: U32, is_main_thread: Bool, code: I32) -> Void
+  wparam = bitcast[Usize](code.to_isize)
+  wake_ptr: Ptr[U32]? = nil
+  queue_lock()
+  if is_main_thread
+    g_broadcast_quit_posted = true
+    g_broadcast_quit_code = wparam
+    i: Usize = 0
+    while i < max_thread_queues
+      if g_queues[i].in_use
+        g_queues[i].quit_posted = true
+        g_queues[i].quit_code = wparam
+        _ = (&g_queues[i].wake_seq).atomic_add(1.to_u32, u.ord_release)
+      end
+      i += 1
+    end
+  end
+  qp = get_or_alloc_queue_locked(cur_tid)
+  if qp != nil
+    qp.quit_posted = true
+    qp.quit_code = wparam
+    _ = (&qp.wake_seq).atomic_add(1.to_u32, u.ord_release)
+    wake_ptr = &qp.wake_seq
+  end
+  queue_unlock()
+  if wake_ptr != nil
+    u.futex_wake_raw(wake_ptr, 0xFFFFFFFF)
+  end
+  wake_all_threads()
+end
+
+@[nogc]
+def pop_quit(cur_tid: U32, is_main_thread: Bool, remove: Bool) -> Usize?
+  queue_lock()
+  qp = find_queue_locked(cur_tid)
+  if qp != nil
+    if qp.quit_posted
+      c = qp.quit_code
+      if remove
+        qp.quit_posted = false
+      end
+      queue_unlock()
+      return c
+    end
+  end
+  if is_main_thread and g_broadcast_quit_posted
+    c = g_broadcast_quit_code
+    if remove
+      g_broadcast_quit_posted = false
+    end
+    queue_unlock()
+    return c
+  end
+  queue_unlock()
+  nil
+end
+
+@[nogc]
+def has_queued_messages(cur_tid: U32, is_main_thread: Bool) -> Bool
+  queue_lock()
+  qp = find_queue_locked(cur_tid)
+  if qp != nil
+    if qp.count > 0 or qp.quit_posted
+      queue_unlock()
+      return true
+    end
+  end
+  if is_main_thread
+    if g_broadcast_quit_posted
+      queue_unlock()
+      return true
+    end
+    q1 = find_queue_locked(1)
+    if q1 != nil
+      if q1.count > 0 or q1.quit_posted
+        queue_unlock()
+        return true
+      end
+    end
+  end
+  queue_unlock()
+  false
+end
+
+@[nogc]
+def wait_for_wake(cur_tid: U32, timeout_ns: U64) -> Void
+  seq_ptr: Ptr[U32]? = nil
+  snap: U32 = 0
+  queue_lock()
+  qp = get_or_alloc_queue_locked(cur_tid)
+  if qp != nil
+    if qp.count > 0 or qp.quit_posted
+      queue_unlock()
+      return
+    end
+    snap = (&qp.wake_seq).atomic_load(u.ord_acquire)
+    seq_ptr = &qp.wake_seq
+  end
+  queue_unlock()
+  if seq_ptr != nil
+    _ = u.futex_wait_ns_raw(seq_ptr, snap, true, timeout_ns)
+  end
+end
+
+@[nogc]
+def reset_for_testing() -> Void
+  queue_lock()
+  i: Usize = 0
+  while i < max_thread_queues
+    g_queues[i] = ThreadQueue {}
+    i += 1
+  end
+  g_broadcast_quit_posted = false
+  g_broadcast_quit_code = 0
+  queue_unlock()
+end

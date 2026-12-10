@@ -1,0 +1,403 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ODBC Cursor Library (odbccu32.dll).
+
+import "common/pe_abi" as abi
+import "forwarders/fwd_util" as fu
+
+const sql_success: I16 = 0
+const sql_success_with_info: I16 = 1
+const sql_no_data: I16 = 100
+const sql_error: I16 = -1
+const sql_invalid_handle: I16 = -2
+
+const sql_handle_env: I16 = 1
+const sql_handle_dbc: I16 = 2
+const sql_handle_stmt: I16 = 3
+const sql_handle_desc: I16 = 4
+
+const sql_fetch_next: I16 = 1
+const sql_fetch_first: I16 = 2
+const sql_fetch_last: I16 = 3
+const sql_fetch_prior: I16 = 4
+const sql_fetch_absolute: I16 = 5
+const sql_fetch_relative: I16 = 6
+
+const sql_attr_cursor_type: I32 = 6
+const sql_attr_concurrency: I32 = 7
+const sql_attr_row_number: I32 = 14
+const sql_attr_max_rows: I32 = 1
+
+const sql_c_char: I16 = 1
+const sql_c_slong: I16 = -16
+const sql_c_long: I16 = 4
+
+const max_handles: Usize = 32
+
+struct OdbcHandle
+  active: Bool
+  kind: I16
+  cursor_open: Bool
+  row_count: I32
+  row_pos: I32
+  cursor_type: Usize
+  concurrency: Usize
+  max_rows: Usize
+  row_values: StaticArray[I32, 4]
+end
+
+g_handles: StaticArray[OdbcHandle, 32] = StaticArray[OdbcHandle, 32].zero()
+
+@[nogc]
+def get_handle(handle: Ptr[Void]?, expected_kind: I16) -> Ptr[OdbcHandle]?
+  if handle == nil
+    return nil
+  end
+  addr = bitcast[Usize](handle)
+  base = bitcast[Usize](&g_handles[0])
+  sz = sizeof[OdbcHandle]()
+  if addr < base or addr >= base + max_handles * sz or ((addr - base) % sz) != 0
+    return nil
+  end
+  h = bitcast[Ptr[OdbcHandle]](handle)
+  if not h.active
+    return nil
+  end
+  if expected_kind != 0 and h.kind != expected_kind
+    return nil
+  end
+  h
+end
+
+@[nogc]
+def format_i32_dec(val: I32, out: Ptr[U8]) -> Usize
+  rev: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  neg = val < 0
+  mag: U32 = val.to_u32
+  if neg
+    mag = 0.to_u32 - val.to_u32
+  end
+  n: Usize = 0
+  if mag == 0
+    rev[0] = 48
+    n = 1
+  else
+    while mag > 0
+      rev[n] = (48.to_u32 + (mag % 10.to_u32)).to_u8
+      mag = mag / 10.to_u32
+      n += 1
+    end
+  end
+  pos: Usize = 0
+  if neg
+    out[0] = 45
+    pos = 1
+  end
+  j: Usize = 0
+  while j < n
+    out[pos + j] = rev[n - 1 - j]
+    j += 1
+  end
+  pos + n
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("SQLAllocHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_alloc_handle(
+  handle_type: I16,
+  input_handle: Ptr[Void]?,
+  output_handle_ptr: Ptr[Ptr[Void]?]?,
+) -> I16
+  if output_handle_ptr == nil
+    return sql_error
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](output_handle_ptr)
+  out.* = nil
+  match handle_type
+    when sql_handle_env
+    when sql_handle_dbc
+      if get_handle(input_handle, sql_handle_env) == nil
+        return sql_invalid_handle
+      end
+    when sql_handle_stmt
+      if get_handle(input_handle, sql_handle_dbc) == nil
+        return sql_invalid_handle
+      end
+    when sql_handle_desc
+      if get_handle(input_handle, sql_handle_dbc) == nil
+        return sql_invalid_handle
+      end
+    else
+      return sql_error
+  end
+  i: Usize = 0
+  while i < max_handles
+    if not g_handles[i].active
+      g_handles[i] = OdbcHandle {
+        active: true,
+        kind: handle_type,
+        cursor_open: false,
+        row_count: 0,
+        row_pos: 0,
+        cursor_type: 3,
+        concurrency: 1,
+        max_rows: 0,
+        row_values: [1, 2, 3, 4]
+      }
+      out.* = bitcast[Ptr[Void]?](&g_handles[i])
+      return sql_success
+    end
+    i += 1
+  end
+  sql_error
+end
+
+@[export("SQLFreeHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_free_handle(handle_type: I16, handle: Ptr[Void]?) -> I16
+  h_opt = get_handle(handle, handle_type)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  bitcast[Ptr[OdbcHandle]](h_opt).active = false
+  sql_success
+end
+
+@[export("SQLExecDirect")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_exec_direct(
+  statement_handle: Ptr[Void]?,
+  statement_text: Ptr[U8]?,
+  text_length: I32,
+) -> I16
+  h_opt = get_handle(statement_handle, sql_handle_stmt)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  if statement_text == nil
+    return sql_error
+  end
+  tp = bitcast[Ptr[U8]](statement_text)
+  len: Usize = 0
+  if text_length < 0
+    while len < 1024 and tp[len] != 0
+      len += 1
+    end
+  else
+    len = text_length.to_usize
+  end
+  if len == 0
+    return sql_error
+  end
+  is_select = fu.starts_with_str_ignore_case(statement_text, len, "SELECT")
+  h = bitcast[Ptr[OdbcHandle]](h_opt)
+  h.cursor_open = true
+  h.row_pos = 0
+  if is_select
+    h.row_count = 2
+  else
+    h.row_count = 0
+  end
+  h.row_values = [100, 200, 300, 400]
+  sql_success
+end
+
+@[export("SQLFetchScroll")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_fetch_scroll(
+  statement_handle: Ptr[Void]?,
+  fetch_orientation: I16,
+  fetch_offset: Isize,
+) -> I16
+  h_opt = get_handle(statement_handle, sql_handle_stmt)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  h = bitcast[Ptr[OdbcHandle]](h_opt)
+  if not h.cursor_open or h.row_count == 0
+    return sql_no_data
+  end
+  next_pos: Isize = 0
+  match fetch_orientation
+    when sql_fetch_next
+      next_pos = h.row_pos.to_isize + 1
+    when sql_fetch_prior
+      next_pos = h.row_pos.to_isize - 1
+    when sql_fetch_first
+      next_pos = 1
+    when sql_fetch_last
+      next_pos = h.row_count.to_isize
+    when sql_fetch_absolute
+      if fetch_offset >= 0
+        next_pos = fetch_offset
+      else
+        next_pos = h.row_count.to_isize + fetch_offset + 1
+      end
+    when sql_fetch_relative
+      next_pos = h.row_pos.to_isize + fetch_offset
+    else
+      return sql_error
+  end
+  if next_pos < 1
+    h.row_pos = 0
+    return sql_no_data
+  end
+  if next_pos > h.row_count.to_isize
+    h.row_pos = h.row_count + 1
+    return sql_no_data
+  end
+  h.row_pos = next_pos.to_i32
+  sql_success
+end
+
+@[export("SQLFetch")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_fetch(statement_handle: Ptr[Void]?) -> I16
+  exp_sql_fetch_scroll(statement_handle, sql_fetch_next, 0)
+end
+
+@[export("SQLSetStmtAttr")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_set_stmt_attr(
+  statement_handle: Ptr[Void]?,
+  attribute: I32,
+  value_ptr: Ptr[Void]?,
+  _str_len: I32,
+) -> I16
+  h_opt = get_handle(statement_handle, sql_handle_stmt)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  h = bitcast[Ptr[OdbcHandle]](h_opt)
+  val = bitcast[Usize](value_ptr)
+  match attribute
+    when sql_attr_cursor_type
+      h.cursor_type = val
+    when sql_attr_concurrency
+      h.concurrency = val
+    when sql_attr_max_rows
+      h.max_rows = val
+    else
+  end
+  sql_success
+end
+
+@[export("SQLGetStmtAttr")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_get_stmt_attr(
+  statement_handle: Ptr[Void]?,
+  attribute: I32,
+  value_ptr: Ptr[Void]?,
+  _buf_len: I32,
+  string_length_ptr: Ptr[I32]?,
+) -> I16
+  h_opt = get_handle(statement_handle, sql_handle_stmt)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  if value_ptr == nil
+    return sql_error
+  end
+  h = bitcast[Ptr[OdbcHandle]](h_opt)
+  dst = bitcast[Ptr[Usize]](value_ptr)
+  match attribute
+    when sql_attr_cursor_type
+      dst.* = h.cursor_type
+    when sql_attr_concurrency
+      dst.* = h.concurrency
+    when sql_attr_max_rows
+      dst.* = h.max_rows
+    when sql_attr_row_number
+      if h.row_pos > 0 and h.row_pos <= h.row_count
+        dst.* = h.row_pos.to_usize
+      else
+        dst.* = 0
+      end
+    else
+      dst.* = 0
+  end
+  if string_length_ptr != nil
+    bitcast[Ptr[I32]](string_length_ptr).* = sizeof[Usize]().to_i32
+  end
+  sql_success
+end
+
+@[export("SQLGetData")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_get_data(
+  statement_handle: Ptr[Void]?,
+  col_or_param_num: U16,
+  target_type: I16,
+  target_value_ptr: Ptr[Void]?,
+  buffer_length: Isize,
+  str_len_or_ind_ptr: Ptr[Isize]?,
+) -> I16
+  h_opt = get_handle(statement_handle, sql_handle_stmt)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  h = bitcast[Ptr[OdbcHandle]](h_opt)
+  if not h.cursor_open or h.row_pos < 1 or h.row_pos > h.row_count
+    return sql_no_data
+  end
+  if col_or_param_num == 0 or target_value_ptr == nil
+    return sql_error
+  end
+  row_idx = (h.row_pos - 1).to_usize
+  val = h.row_values[row_idx]
+  if target_type == sql_c_slong or target_type == sql_c_long
+    bitcast[Ptr[I32]](target_value_ptr).* = val
+    if str_len_or_ind_ptr != nil
+      bitcast[Ptr[Isize]](str_len_or_ind_ptr).* = sizeof[I32]().to_isize
+    end
+    return sql_success
+  end
+  if target_type == sql_c_char and buffer_length > 0
+    tmp: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+    flen = format_i32_dec(val, &tmp[0])
+    cap = buffer_length.to_usize
+    copy_len = fu.min_usize(flen, cap - 1)
+    buf = bitcast[Ptr[U8]](target_value_ptr)
+    fu.copy_bytes(buf, &tmp[0], copy_len)
+    buf[copy_len] = 0
+    if str_len_or_ind_ptr != nil
+      bitcast[Ptr[Isize]](str_len_or_ind_ptr).* = flen.to_isize
+    end
+    if copy_len < flen
+      return sql_success_with_info
+    end
+    return sql_success
+  end
+  sql_error
+end
+
+@[export("SQLCloseCursor")]
+@[callconv("winapi")]
+@[nogc]
+def exp_sql_close_cursor(statement_handle: Ptr[Void]?) -> I16
+  h_opt = get_handle(statement_handle, sql_handle_stmt)
+  if h_opt == nil
+    return sql_invalid_handle
+  end
+  h = bitcast[Ptr[OdbcHandle]](h_opt)
+  h.cursor_open = false
+  h.row_pos = 0
+  h.row_count = 0
+  sql_success
+end

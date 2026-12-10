@@ -1,0 +1,424 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Vodka NTDLL Layer 1 core modules:
+# teb, pe, virtual, syscall, path, cpu_topology, unix_bridge, rpc_client, kuser_shared_data, rt_hooks.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/rt_hooks" as rt_hooks
+import "ntdll/teb" as teb
+import "ntdll/pe" as pe
+import "ntdll/virtual" as virtual
+import "ntdll/syscall" as syscall
+import "ntdll/path" as path
+import "ntdll/cpu_topology" as cpu_topo
+import "ntdll/cpu_topology_core" as cpu_core
+import "ntdll/unix_bridge" as unix_bridge
+import "ntdll/rpc_client" as rpc_client
+import "ntdll/kuser_shared_data" as kusd
+
+@[callconv("win64")]
+@[nogc]
+def win64_add_test_cb(a: U64, b: U64) -> U64
+  a * 10 + b
+end
+
+def test_teb_offsets_and_win64_call() -> Void
+  test.assert_eq_u64(offsetof[teb.NtTib64, self_ptr]().to_u64, 0x30, "NtTib64.self_ptr offset")
+  test.assert_eq_u64(offsetof[teb.Teb64, peb]().to_u64, 0x60, "Teb64.peb offset")
+
+  res = teb.call_win64_2(bitcast[Usize](&win64_add_test_cb), 4, 2)
+  test.assert_eq_u64(res, 42, "call_win64_2 returns 42")
+
+  h = teb.default_process_heap_handle()
+  test.assert(h != 0, "default process heap handle non-zero")
+  test.assert(teb.default_process_heaps_ptr() != 0, "default process heaps ptr non-zero")
+
+  if Target.arch == "x86_64" and (Target.os == "linux" or Target.os == "freebsd")
+    t = teb.Teb64 {}
+    t.tib.self_ptr = bitcast[U64](&t)
+    if teb.set_user_gs_base(&t)
+      test.assert_eq_u64(teb.read_current_teb_self(), bitcast[U64](&t), "GS base self read matches")
+    end
+  end
+end
+
+def test_pe64_parse_map_reloc_export() -> Void
+  raw = StaticArray[U8, 0x600].zero()
+  u.write_u16_le(&raw[0], 0, pe.dos_magic)
+  u.write_u32_le(&raw[0], 0x3C, 0x80)
+  u.write_u32_le(&raw[0], 0x80, pe.pe_signature)
+  u.write_u16_le(&raw[0], 0x84, pe.machine_amd64)
+  u.write_u16_le(&raw[0], 0x86, 2.to_u16)
+  u.write_u16_le(&raw[0], 0x94, 0xF0.to_u16)
+
+  opt: Usize = 0x98
+  u.write_u16_le(&raw[0], opt, pe.pe64_magic)
+  u.write_u32_le(&raw[0], opt + 16, 0x1000)
+  u.write_u64_le(&raw[0], opt + 24, 0x140000000)
+  u.write_u32_le(&raw[0], opt + 32, 0x1000)
+  u.write_u32_le(&raw[0], opt + 36, 0x200)
+  u.write_u32_le(&raw[0], opt + 56, 0x3000)
+  u.write_u32_le(&raw[0], opt + 60, 0x200)
+  u.write_u16_le(&raw[0], opt + 68, 3.to_u16)
+  u.write_u32_le(&raw[0], opt + 108, 16)
+  u.write_u32_le(&raw[0], opt + 112, 0x2000)
+  u.write_u32_le(&raw[0], opt + 116, 0x100)
+  u.write_u32_le(&raw[0], opt + 112 + 5 * 8, 0x2100)
+  u.write_u32_le(&raw[0], opt + 116 + 5 * 8, 12)
+
+  s0 = opt + 0xF0
+  u.copy_bytes(&raw[s0], ".text".cstr, 5)
+  u.write_u32_le(&raw[0], s0 + 8, 0x200)
+  u.write_u32_le(&raw[0], s0 + 12, 0x1000)
+  u.write_u32_le(&raw[0], s0 + 16, 0x200)
+  u.write_u32_le(&raw[0], s0 + 20, 0x200)
+  u.write_u64_le(&raw[0], 0x210, 0x140001234)
+
+  s1 = s0 + 40
+  u.copy_bytes(&raw[s1], ".rdata".cstr, 6)
+  u.write_u32_le(&raw[0], s1 + 8, 0x200)
+  u.write_u32_le(&raw[0], s1 + 12, 0x2000)
+  u.write_u32_le(&raw[0], s1 + 16, 0x200)
+  u.write_u32_le(&raw[0], s1 + 20, 0x400)
+
+  exp = pe.ExportDirectory {
+    name_rva: 0x2060,
+    ordinal_base: 1,
+    number_of_functions: 1,
+    number_of_names: 1,
+    address_of_functions: 0x2040,
+    address_of_names: 0x2044,
+    address_of_name_ordinals: 0x2048
+  }
+  u.copy_bytes(&raw[0x400], bitcast[Ptr[U8]](&exp), 40)
+  u.write_u32_le(&raw[0], 0x440, 0x1050)
+  u.write_u32_le(&raw[0], 0x444, 0x2050)
+  u.write_u16_le(&raw[0], 0x448, 0.to_u16)
+  u.copy_bytes(&raw[0x450], "VodkaExport".cstr, 11)
+
+  u.write_u32_le(&raw[0], 0x500, 0x1000)
+  u.write_u32_le(&raw[0], 0x504, 12)
+  u.write_u16_le(&raw[0], 0x508, ((10.to_u16 << 12) | 0x010.to_u16))
+
+  info = pe.parse_pe_headers(bitcast[Ptr[U8]?](&raw[0]), 0x600)
+  test.assert_eq_i64(info.status.to_i64, pe.pe_ok.to_i64, "pe parse ok")
+  test.assert_eq_bool(info.is_64bit, true, "pe is_64bit")
+  test.assert_eq_u64(info.machine.to_u64, pe.machine_amd64.to_u64, "pe machine amd64")
+  test.assert_eq_u64(info.image_base, 0x140000000, "pe image_base")
+
+  mapped_opt = pe.map_into_buffer(&raw[0], 0x600, &info)
+  test.assert(mapped_opt != nil, "mapped buffer non-nil")
+  mapped = bitcast[Ptr[U8]](mapped_opt)
+
+  applied: Usize = 0
+  rc = pe.apply_base_relocations(mapped_opt, info.size_of_image.to_usize, &info, 0x150000000, &applied)
+  test.assert_eq_i64(rc.to_i64, pe.pe_ok.to_i64, "reloc ok")
+  test.assert_eq_u64(applied.to_u64, 1, "reloc applied count")
+  test.assert_eq_u64(u.read_u64_le(mapped, 0x1010), 0x150001234, "relocated qword")
+
+  rva = pe.find_export_rva(mapped_opt, info.size_of_image.to_usize, &info, u.span_str("VodkaExport"))
+  test.assert(rva != nil, "VodkaExport found")
+  if rva != nil
+    test.assert_eq_u64(rva.to_u64, 0x1050, "VodkaExport RVA")
+  end
+  test.assert(pe.find_export_rva(mapped_opt, info.size_of_image.to_usize, &info, u.span_str("Missing")) == nil, "missing export")
+  u.free(bitcast[Ptr[Void]?](mapped_opt))
+end
+
+def test_virtual_memory_and_syscall_dispatcher() -> Void
+  vm = virtual.VirtualMemory {}
+  r0 = vm.allocate(0, 8192, virtual.mem_reserve | virtual.mem_commit, virtual.page_readwrite)
+  test.assert_eq_i64(r0.status.to_i64, 0, "vm allocate ok")
+  test.assert_eq_u64(r0.region.size.to_u64, 8192, "vm size 8192")
+
+  bytes = bitcast[Ptr[U8]](r0.region.base)
+  bytes[0] = 0x56
+  bytes[4096] = 0x4B
+
+  pr = vm.protect_region(r0.region.base, 8192, virtual.page_readonly)
+  test.assert_eq_i64(pr.status.to_i64, 0, "vm protect ok")
+  test.assert_eq_u64(pr.old_protect.to_u64, virtual.page_readwrite.to_u64, "old protect RW")
+  test.assert_eq_u64(bytes[0].to_u64, 0x56, "protected byte intact")
+
+  q1 = vm.query(r0.region.base + 123)
+  test.assert(q1 != nil, "query hit")
+  if q1 != nil
+    test.assert_eq_u64(q1.protect.to_u64, virtual.page_readonly.to_u64, "query protect RO")
+  end
+
+  test.assert_eq_i64(vm.free_region(r0.region.base, virtual.mem_decommit).to_i64, 0, "decommit ok")
+  q2 = vm.query(r0.region.base)
+  test.assert(q2 != nil, "decommitted query hit")
+  if q2 != nil
+    test.assert_eq_u64(q2.state.to_u64, virtual.mem_reserve.to_u64, "decommit state RESERVE")
+  end
+  test.assert_eq_i64(vm.free_region(r0.region.base, virtual.mem_release).to_i64, 0, "release ok")
+  test.assert(vm.query(r0.region.base) == nil, "released query nil")
+
+  # Sorted lookup + zero-filled cache reuse
+  regs = StaticArray[virtual.MemoryRegion, 16].zero()
+  i: Usize = 0
+  while i < 16
+    sz: Usize = 16384
+    if (i & 1) == 0
+      sz = 65536
+    end
+    ar = vm.allocate(0, sz, virtual.mem_reserve | virtual.mem_commit, virtual.page_readwrite)
+    test.assert_eq_i64(ar.status.to_i64, 0, "batch vm alloc ok")
+    test.assert_eq_u64((ar.region.base & (virtual.alloc_granularity - 1)).to_u64, 0, "64k aligned")
+    regs[i] = ar.region
+    p = bitcast[Ptr[U8]](regs[i].base)
+    p[0] = (i + 1).to_u8
+    p[sz - 1] = 0xA5
+    i += 1
+  end
+
+  i = 1
+  while i < vm.regions_len
+    test.assert(vm.region_at(i - 1).base < vm.region_at(i).base, "sorted region order")
+    i += 1
+  end
+
+  i = 0
+  while i < 8
+    _ = vm.free_region(regs[i].base, virtual.mem_release)
+    test.assert(vm.query(regs[i].base) == nil, "freed region gone")
+    i += 1
+  end
+  i = 0
+  while i < 8
+    sz: Usize = 16384
+    if (i & 1) == 0
+      sz = 65536
+    end
+    reused = vm.allocate(0, sz, virtual.mem_reserve | virtual.mem_commit, virtual.page_readwrite)
+    test.assert_eq_i64(reused.status.to_i64, 0, "reused alloc ok")
+    p = bitcast[Ptr[U8]](reused.region.base)
+    test.assert_eq_u64(p[0].to_u64, 0, "cached block zeroed start")
+    test.assert_eq_u64(p[sz - 1].to_u64, 0, "cached block zeroed end")
+    i += 1
+  end
+  vm.deinit()
+
+  disp = syscall.SyscallDispatcher {}
+  sys_time: I64 = 0
+  test.assert_eq_u64(disp.dispatch(syscall.SyscallId.query_system_time.to_u32, bitcast[Ptr[Void]?](&sys_time)).to_u64, syscall.status_success.to_u64, "query_system_time")
+  test.assert(sys_time > syscall.ticks_1601_to_1970, "sys_time > 1970")
+
+  qpc = syscall.PerfCounterArgs {}
+  test.assert_eq_u64(disp.dispatch(syscall.SyscallId.query_performance_counter.to_u32, bitcast[Ptr[Void]?](&qpc)).to_u64, syscall.status_success.to_u64, "qpc ok")
+  test.assert_eq_i64(qpc.frequency, syscall.ticks_per_sec, "qpc 10MHz")
+
+  alloc_a = syscall.AllocVmArgs {
+    region_size: 4096,
+    allocation_type: virtual.mem_reserve | virtual.mem_commit,
+    protect: virtual.page_readwrite
+  }
+  test.assert_eq_u64(disp.dispatch(syscall.SyscallId.allocate_virtual_memory.to_u32, bitcast[Ptr[Void]?](&alloc_a)).to_u64, syscall.status_success.to_u64, "syscall alloc")
+  test.assert(alloc_a.base_address != 0, "syscall alloc base non-zero")
+  prot_a = syscall.ProtectVmArgs {
+    base_address: alloc_a.base_address,
+    region_size: 4096,
+    new_protect: virtual.page_readonly
+  }
+  test.assert_eq_u64(disp.dispatch(syscall.SyscallId.protect_virtual_memory.to_u32, bitcast[Ptr[Void]?](&prot_a)).to_u64, syscall.status_success.to_u64, "syscall protect")
+  test.assert_eq_u64(prot_a.old_protect.to_u64, virtual.page_readwrite.to_u64, "syscall old_protect RW")
+  free_a = syscall.FreeVmArgs {
+    base_address: alloc_a.base_address,
+    free_type: virtual.mem_release
+  }
+  test.assert_eq_u64(disp.dispatch(syscall.SyscallId.free_virtual_memory.to_u32, bitcast[Ptr[Void]?](&free_a)).to_u64, syscall.status_success.to_u64, "syscall free")
+  disp.deinit()
+end
+
+def test_path_win32_posix_roundtrip() -> Void
+  pfx = u.span_str("/opt/pfx/")
+  l1: Usize = 0
+  p1 = path.win32_to_posix_alloc(u.span_str("Z:\\tmp\\vodka-test.txt"), pfx, &l1)
+  test.assert(p1 != nil, "z drive translated")
+  test.assert(u.eql_bytes(p1, l1, bitcast[Ptr[U8]?]("/tmp/vodka-test.txt".cstr), 19), "z path exact")
+  u.free(bitcast[Ptr[Void]?](p1))
+
+  l2: Usize = 0
+  p2 = path.win32_to_posix_alloc(u.span_str("C:\\Windows\\System32\\ntdll.dll"), pfx, &l2)
+  test.assert(p2 != nil, "c drive translated")
+  test.assert(u.eql_bytes(p2, l2, bitcast[Ptr[U8]?]("/opt/pfx/drive_c/Windows/System32/ntdll.dll".cstr), 43), "c path exact")
+  u.free(bitcast[Ptr[Void]?](p2))
+
+  l3: Usize = 0
+  p3 = path.win32_to_posix_alloc(u.span_str("\\\\?\\z:\\var\\log"), u.span_str("/opt/pfx"), &l3)
+  test.assert(p3 != nil, "nt prefix stripped")
+  test.assert(u.eql_bytes(p3, l3, bitcast[Ptr[U8]?]("/var/log".cstr), 8), "nt prefix z exact")
+  u.free(bitcast[Ptr[Void]?](p3))
+
+  tmp_pfx = "/tmp/vodka_h_path_test"
+  path.ensure_posix_dir_tree(u.span_str("/tmp/vodka_h_path_test/drive_c/users/steamuser/AppData/Roaming/Balatro"))
+  l4: Usize = 0
+  p4 = path.win32_to_posix_alloc(
+    u.span_str("C:\\Users\\STEAMUSER\\appdata\\ROAMING\\Balatro\\profile.jkr"),
+    u.span_str(tmp_pfx),
+    &l4
+  )
+  expected4 = "/tmp/vodka_h_path_test/drive_c/users/steamuser/AppData/Roaming/Balatro/profile.jkr"
+  test.assert(p4 != nil, "case-insensitive path resolved")
+  test.assert(u.eql_bytes(p4, l4, bitcast[Ptr[U8]?](expected4.cstr), expected4.len), "case-insensitive path exact")
+  u.free(bitcast[Ptr[Void]?](p4))
+
+  l5: Usize = 0
+  w5 = path.posix_to_win32_alloc(u.span_str("/opt/pfx/drive_c/Windows/System32"), pfx, &l5)
+  test.assert(w5 != nil, "posix to win32")
+  test.assert(u.eql_bytes(w5, l5, bitcast[Ptr[U8]?]("C:\\Windows\\System32".cstr), 19), "posix to C drive exact")
+  u.free(bitcast[Ptr[Void]?](w5))
+
+  _ = u.rmdir("/tmp/vodka_h_path_test/drive_c/users/steamuser/AppData/Roaming/Balatro".cstr)
+  _ = u.rmdir("/tmp/vodka_h_path_test/drive_c/users/steamuser/AppData/Roaming".cstr)
+  _ = u.rmdir("/tmp/vodka_h_path_test/drive_c/users/steamuser/AppData".cstr)
+  _ = u.rmdir("/tmp/vodka_h_path_test/drive_c/users/steamuser".cstr)
+  _ = u.rmdir("/tmp/vodka_h_path_test/drive_c/users".cstr)
+  _ = u.rmdir("/tmp/vodka_h_path_test/drive_c".cstr)
+  _ = u.rmdir("/tmp/vodka_h_path_test".cstr)
+end
+
+def test_cpu_topology_xgetbv_parsers_and_host() -> Void
+  base_hw = cpu_topo.default_cpuid_features()
+  base_hw.leaf1_ecx = (1.to_u32 << 0) | (1.to_u32 << 9) | (1.to_u32 << 13) | (1.to_u32 << 19) | (1.to_u32 << 20) | (1.to_u32 << 27) | (1.to_u32 << 28)
+  base_hw.leaf1_edx = (1.to_u32 << 0) | (1.to_u32 << 4) | (1.to_u32 << 25) | (1.to_u32 << 26)
+  base_hw.leaf7_ebx = (1.to_u32 << 5) | (1.to_u32 << 16) | (1.to_u32 << 29)
+  base_hw.leaf7_edx = (1.to_u32 << 15)
+  base_hw.leaf7_1_eax = (1.to_u32 << 4)
+  base_hw.ext1_edx = (1.to_u32 << 27)
+  base_hw.xcr0 = 0x3
+
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(base_hw, 38).to_i64, 1, "SSE4.2 present")
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(base_hw, 39).to_i64, 0, "AVX gated by XCR0")
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(base_hw, 40).to_i64, 0, "AVX2 gated by XCR0")
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(base_hw, 41).to_i64, 0, "AVX512 gated by XCR0")
+  test.assert_eq_u64(cpu_topo.get_enabled_xstate_features(base_hw), 0x3, "xstate xcr0=3")
+  test.assert_eq_bool(base_hw.has_avx_vnni(), false, "avx_vnni gated")
+
+  avx_hw = base_hw
+  avx_hw.xcr0 = 0x7
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(avx_hw, 39).to_i64, 1, "AVX enabled")
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(avx_hw, 40).to_i64, 1, "AVX2 enabled")
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(avx_hw, 41).to_i64, 0, "AVX512 still gated")
+  test.assert_eq_u64(cpu_topo.get_enabled_xstate_features(avx_hw), 0x7, "xstate xcr0=7")
+  test.assert_eq_bool(avx_hw.has_avx_vnni(), true, "avx_vnni enabled")
+  test.assert_eq_bool(avx_hw.has_sha_ni(), true, "sha_ni enabled")
+  test.assert_eq_bool(avx_hw.is_hybrid(), true, "hybrid flag")
+
+  avx512_hw = base_hw
+  avx512_hw.xcr0 = 0xE7
+  test.assert_eq_i64(cpu_topo.eval_processor_feature(avx512_hw, 41).to_i64, 1, "AVX512 enabled")
+  test.assert_eq_u64(cpu_topo.get_enabled_xstate_features(avx512_hw), 0xE7, "xstate xcr0=E7")
+
+  test.assert_eq_u64(cpu_topo.parse_cpu_list(u.span_str("0-7\n")), 0xFF, "cpulist 0-7")
+  test.assert_eq_u64(cpu_topo.parse_cpu_list(u.span_str("0,8")), (1.to_u64 << 0) | (1.to_u64 << 8), "cpulist 0,8")
+  test.assert_eq_u64(cpu_topo.parse_cpu_list(u.span_str("0-7,16-23")), 0x00FF00FF, "cpulist multi-range")
+  test.assert_eq_u64(cpu_topo.parse_cache_size(u.span_str("32K\n")).to_u64, 32 * 1024, "cache 32K")
+  test.assert_eq_u64(cpu_topo.parse_cache_size(u.span_str("32M")).to_u64, 32 * 1024 * 1024, "cache 32M")
+  test.assert_eq_u64(cpu_topo.parse_cache_type(u.span_str("Data\n")).to_u64, cpu_topo.cache_data.to_u64, "cache Data")
+  test.assert_eq_u64(cpu_topo.parse_cache_type(u.span_str("Instruction")).to_u64, cpu_topo.cache_instruction.to_u64, "cache Inst")
+  test.assert_eq_u64(cpu_topo.parse_cache_type(u.span_str("Unified")).to_u64, cpu_topo.cache_unified.to_u64, "cache Unified")
+
+  topo = cpu_topo.get_host_topology()
+  test.assert(topo.logical_count >= 1, "host topo logical >= 1")
+  test.assert(topo.core_count >= 1, "host topo cores >= 1")
+  test.assert(topo.all_online_mask != 0, "host topo online mask non-zero")
+
+  pmask: Usize = 0
+  smask: Usize = 0
+  test.assert_eq_bool(cpu_topo.get_process_affinity_mask(&pmask, &smask), true, "get process affinity")
+  test.assert(pmask != 0 and smask != 0, "affinity masks non-zero")
+  test.assert(cpu_topo.get_current_cpu_linux() < 1024, "current cpu < 1024")
+  prev = cpu_topo.set_thread_affinity_mask(cpu_topo.current_thread_pseudo_handle, pmask)
+  test.assert(prev != nil, "set affinity prev non-nil")
+  test.assert(cpu_topo.set_thread_affinity_mask(cpu_topo.current_thread_pseudo_handle, 0) == nil, "mask 0 rejected")
+  id0: U32 = cpu_topo.cpu_set_id_base + topo.cpus[0].id.to_u32
+  test.assert_eq_bool(cpu_topo.set_thread_selected_cpusets(cpu_topo.current_thread_pseudo_handle, bitcast[Ptr[U32]?](&id0), 1), true, "select cpuset 0")
+  test.assert_eq_bool(cpu_topo.set_process_default_cpusets(nil, 0), true, "reset default cpusets")
+  _ = cpu_topo.set_thread_affinity_mask(cpu_topo.current_thread_pseudo_handle, pmask)
+end
+
+@[callconv("c")]
+@[nogc]
+def sample_add_42(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return unix_bridge.status_invalid_parameter
+  end
+  p = bitcast[Ptr[U32]](raw)
+  p[1] = p[0] + 42
+  unix_bridge.status_success
+end
+
+def test_unix_bridge_and_rpc_client() -> Void
+  reg = unix_bridge.UnixBridgeRegistry {}
+  table = StaticArray[Ptr[Void], 1].zero()
+  table[0] = bitcast[Ptr[Void]](&sample_add_42)
+  h_opt = reg.register_table(u.span_str("sample_bridge"), bitcast[Ptr[Void]](&table[0]), 1, nil, 0)
+  test.assert(h_opt != nil, "unix_bridge register_table")
+  h = h_opt
+  if h != nil
+    args = StaticArray[U32, 2].zero()
+    args[0] = 8
+    test.assert_eq_u64(reg.dispatch(h, 0, bitcast[Ptr[Void]?](&args[0]), false).to_u64, unix_bridge.status_success.to_u64, "dispatch 0 ok")
+    test.assert_eq_u64(args[1].to_u64, 50, "sample_add_42 output 50")
+    test.assert_eq_u64(reg.dispatch(h, 1, bitcast[Ptr[Void]?](&args[0]), false).to_u64, unix_bridge.status_invalid_parameter.to_u64, "dispatch oob rejected")
+    test.assert_eq_u64(reg.dispatch(0, 0, bitcast[Ptr[Void]?](&args[0]), false).to_u64, unix_bridge.status_invalid_handle.to_u64, "dispatch h=0 rejected")
+    test.assert_eq_u64(reg.unload(h).to_u64, unix_bridge.status_success.to_u64, "unload ok")
+    test.assert_eq_u64(reg.dispatch(h, 0, bitcast[Ptr[Void]?](&args[0]), false).to_u64, unix_bridge.status_invalid_handle.to_u64, "unloaded handle rejected")
+  end
+
+  test.assert(unix_bridge.resolve_unix_bridge_thunk(u.span_str("vodka_unix_bridge_load")) != nil, "resolve load")
+  test.assert(unix_bridge.resolve_unix_bridge_thunk(u.span_str("vodka_unix_bridge_call")) != nil, "resolve call")
+  test.assert(unix_bridge.resolve_unix_bridge_thunk(u.span_str("vodka_unix_bridge_wow64_call")) != nil, "resolve wow64")
+  test.assert(unix_bridge.resolve_unix_bridge_thunk(u.span_str("vodka_unix_bridge_unload")) != nil, "resolve unload")
+  test.assert(unix_bridge.resolve_unix_bridge_thunk(u.span_str("__wine_unix_call_dispatcher")) != nil, "resolve compat")
+  test.assert(unix_bridge.resolve_unix_bridge_thunk(u.span_str("nonexistent")) == nil, "nonexistent nil")
+
+  test.assert_eq_u64(sizeof[rpc_client.GenericRequest]().to_u64, 64, "rpc request size 64")
+  test.assert_eq_u64(sizeof[rpc_client.GenericReply]().to_u64, 64, "rpc reply size 64")
+  test.assert(rpc_client.try_connect_path(u.span_str("/nonexistent/vodka.sock")) == nil, "nonexistent rpc sock")
+
+  post_req = rpc_client.encode_post_iocp_request(7, 0xCAFE, 1337, 0x1234)
+  test.assert_eq_u64(u.read_u32_le(&post_req.raw[0], 12).to_u64, 7, "iocp id")
+  test.assert_eq_u64(u.read_u64_le(&post_req.raw[0], 16), 0xCAFE, "iocp key")
+  test.assert_eq_u64(u.read_u64_le(&post_req.raw[0], 24), 1337, "iocp bytes")
+  test.assert_eq_u64(u.read_u64_le(&post_req.raw[0], 32), 0x1234, "iocp overlapped")
+
+  iocp_rep = rpc_client.GenericReply {}
+  u.write_u64_le(&iocp_rep.raw[0], 8, 0xCAFE)
+  u.write_u64_le(&iocp_rep.raw[0], 16, 1337)
+  u.write_u64_le(&iocp_rep.raw[0], 24, 0x1234)
+  u.write_u32_le(&iocp_rep.raw[0], 32, rpc_client.status_success)
+  pkt = rpc_client.decode_iocp_packet_reply(&iocp_rep)
+  test.assert_eq_u64(pkt.key, 0xCAFE, "decoded key")
+  test.assert_eq_u64(pkt.bytes, 1337, "decoded bytes")
+  test.assert_eq_u64(pkt.overlapped, 0x1234, "decoded overlapped")
+
+  lock_req = rpc_client.encode_lock_file_request(42, 1024, 512, true)
+  test.assert_eq_u64(u.read_u64_le(&lock_req.raw[0], 12), 42, "lock file id")
+  test.assert_eq_u64(u.read_u64_le(&lock_req.raw[0], 20), 1024, "lock offset")
+  test.assert_eq_u64(u.read_u64_le(&lock_req.raw[0], 28), 512, "lock len")
+  test.assert_eq_u64(u.read_u32_le(&lock_req.raw[0], 36).to_u64, 1, "lock exclusive")
+
+  st_rep = rpc_client.GenericReply {}
+  u.write_u32_le(&st_rep.raw[0], 8, 3)
+  u.write_u32_le(&st_rep.raw[0], 12, 5)
+  u.write_u32_le(&st_rep.raw[0], 40, 9)
+  u.write_u32_le(&st_rep.raw[0], 44, 10)
+  u.write_u64_le(&st_rep.raw[0], 56, 999)
+  stats = rpc_client.decode_kernel_stats_reply(&st_rep)
+  test.assert_eq_u64(stats.processes.to_u64, 3, "stats processes")
+  test.assert_eq_u64(stats.atoms.to_u64, 5, "stats atoms")
+  test.assert_eq_u64(stats.mailslots.to_u64, 9, "stats mailslots")
+  test.assert_eq_u64(stats.handles.to_u64, 10, "stats handles")
+  test.assert_eq_u64(stats.requests_served, 999, "stats requests_served")
+
+  # Verify bump_vm_epoch and rt_hooks default cleanly
+  e0 = u.vm_epoch()
+  _ = u.bump_vm_epoch()
+  test.assert_eq_u64(u.vm_epoch().to_u64, (e0 + 1).to_u64, "vm_epoch incremented")
+  test.assert_eq_bool(rt_hooks.is_shutting_down(), false, "default shutting down false")
+end

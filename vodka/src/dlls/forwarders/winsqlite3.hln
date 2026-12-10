@@ -1,0 +1,684 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# SQLite3 C-API Compatibility Engine (winsqlite3.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const sqlite_ok: I32 = 0
+const sqlite_error: I32 = 1
+const sqlite_abort: I32 = 4
+const sqlite_nomem: I32 = 7
+const sqlite_cantopen: I32 = 14
+const sqlite_misuse: I32 = 21
+const sqlite_row: I32 = 100
+const sqlite_done: I32 = 101
+
+const max_dbs: Usize = 16
+const max_stmts: Usize = 32
+
+struct SqliteDb
+  active: Bool
+  filename: StaticArray[U8, 128]
+  last_err: I32
+  changes: I32
+  last_rowid: I64
+  user_version: I32
+  foreign_keys: I32
+  journal_mode: StaticArray[U8, 16]
+end
+
+struct SqliteStmt
+  active: Bool
+  db: Ptr[SqliteDb]?
+  col_count: I32
+  has_row: Bool
+  stepped: Bool
+  col_name: StaticArray[U8, 32]
+  col_val: StaticArray[U8, 64]
+end
+
+g_dbs: StaticArray[SqliteDb, 16] = StaticArray[SqliteDb, 16].zero()
+g_stmts: StaticArray[SqliteStmt, 32] = StaticArray[SqliteStmt, 32].zero()
+
+@[nogc]
+def get_db(ptr: Ptr[Void]?) -> Ptr[SqliteDb]?
+  if ptr == nil
+    return nil
+  end
+  addr = bitcast[Usize](ptr)
+  i: Usize = 0
+  while i < max_dbs
+    if bitcast[Usize](&g_dbs[i]) == addr
+      if g_dbs[i].active
+        return &g_dbs[i]
+      end
+      return nil
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def get_stmt(ptr: Ptr[Void]?) -> Ptr[SqliteStmt]?
+  if ptr == nil
+    return nil
+  end
+  addr = bitcast[Usize](ptr)
+  i: Usize = 0
+  while i < max_stmts
+    if bitcast[Usize](&g_stmts[i]) == addr
+      if g_stmts[i].active
+        return &g_stmts[i]
+      end
+      return nil
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def is_trim_ch(c: U8, semi: Bool) -> Bool
+  if c == 32 or c == 9 or c == 13 or c == 10
+    return true
+  end
+  if semi and c == 59
+    return true
+  end
+  false
+end
+
+@[nogc]
+def trim_span(raw: Ptr[U8], raw_len: Usize, semi: Bool, out_ptr: Ptr[Ptr[U8]], out_len: Ptr[Usize]) -> Void
+  s: Usize = 0
+  e: Usize = raw_len
+  while s < e and is_trim_ch(raw[s], semi)
+    s += 1
+  end
+  while e > s and is_trim_ch(raw[e - 1], semi)
+    e -= 1
+  end
+  out_ptr.* = fu.ptr_add_u8(raw, s)
+  out_len.* = e - s
+end
+
+@[nogc]
+def trim_quotes_ws(raw: Ptr[U8], raw_len: Usize, out_ptr: Ptr[Ptr[U8]], out_len: Ptr[Usize]) -> Void
+  s: Usize = 0
+  e: Usize = raw_len
+  while s < e and (is_trim_ch(raw[s], false) or raw[s] == 39 or raw[s] == 34)
+    s += 1
+  end
+  while e > s and (is_trim_ch(raw[e - 1], false) or raw[e - 1] == 39 or raw[e - 1] == 34)
+    e -= 1
+  end
+  out_ptr.* = fu.ptr_add_u8(raw, s)
+  out_len.* = e - s
+end
+
+@[nogc]
+def parse_i64_slice(p: Ptr[U8], n: Usize) -> I64?
+  if n == 0
+    return nil
+  end
+  i: Usize = 0
+  neg = false
+  if p[0] == 45
+    neg = true
+    i = 1
+  elsif p[0] == 43
+    i = 1
+  end
+  if i >= n
+    return nil
+  end
+  acc: I64 = 0
+  while i < n
+    c = p[i]
+    if c < 48 or c > 57
+      return nil
+    end
+    acc = acc * 10 + (c - 48).to_i64
+    i += 1
+  end
+  if neg
+    return -acc
+  end
+  acc
+end
+
+@[nogc]
+def format_i64_buf(val: I64, dst: Ptr[U8], cap: Usize) -> Void
+  if cap == 0
+    return
+  end
+  tmp: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  neg = val < 0
+  mut_u: U64 = 0
+  if neg
+    mut_u = (-(val + 1)).to_u64 + 1
+  else
+    mut_u = val.to_u64
+  end
+  tlen: Usize = 0
+  if mut_u == 0
+    tmp[0] = 48
+    tlen = 1
+  else
+    while mut_u > 0 and tlen < 30
+      tmp[tlen] = (48 + (mut_u % 10)).to_u8
+      mut_u = mut_u / 10
+      tlen += 1
+    end
+    if neg
+      tmp[tlen] = 45
+      tlen += 1
+    end
+  end
+  out_n = fu.min_usize(tlen, cap - 1)
+  i: Usize = 0
+  while i < out_n
+    dst[i] = tmp[tlen - 1 - i]
+    i += 1
+  end
+  dst[out_n] = 0
+end
+
+@[nogc]
+def compile_into_stmt(db: Ptr[SqliteDb], st: Ptr[SqliteStmt], raw_sql: Ptr[U8], raw_len: Usize) -> I32
+  sql_p: Ptr[U8] = raw_sql
+  sql_len: Usize = 0
+  trim_span(raw_sql, raw_len, true, &sql_p, &sql_len)
+  st.db = bitcast[Ptr[SqliteDb]?](db)
+  st.stepped = false
+  st.has_row = false
+  st.col_count = 0
+  st.col_name[0] = 0
+  st.col_val[0] = 0
+
+  if sql_len == 0
+    db.last_err = sqlite_ok
+    return sqlite_ok
+  end
+
+  if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "SELECT ")
+    expr_p: Ptr[U8] = sql_p
+    expr_len: Usize = 0
+    trim_span(fu.ptr_add_u8(sql_p, 7), sql_len - 7, false, &expr_p, &expr_len)
+    st.col_count = 1
+    st.has_row = true
+    _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&st.col_name[0]), 32, bitcast[Ptr[U8]?](expr_p), expr_len)
+    sv = "sqlite_version()"
+    if utf16.eql_ascii_ignore_case(expr_p, expr_len, sv.cstr, sv.len)
+      _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.col_val[0]), 64, "3.46.0")
+    elsif expr_len >= 2 and expr_p[0] == 39 and expr_p[expr_len - 1] == 39
+      _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&st.col_val[0]), 64, bitcast[Ptr[U8]?](fu.ptr_add_u8(expr_p, 1)), expr_len - 2)
+    else
+      num_opt = parse_i64_slice(expr_p, expr_len)
+      if num_opt != nil
+        format_i64_buf(num_opt, &st.col_val[0], 64)
+      else
+        _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&st.col_val[0]), 64, bitcast[Ptr[U8]?](expr_p), expr_len)
+      end
+    end
+    db.last_err = sqlite_ok
+    return sqlite_ok
+  end
+
+  if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "PRAGMA ")
+    rest_p: Ptr[U8] = sql_p
+    rest_len: Usize = 0
+    trim_span(fu.ptr_add_u8(sql_p, 7), sql_len - 7, false, &rest_p, &rest_len)
+    if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](rest_p), rest_len, "user_version")
+      after_p: Ptr[U8] = rest_p
+      after_len: Usize = 0
+      trim_span(fu.ptr_add_u8(rest_p, 12), rest_len - 12, false, &after_p, &after_len)
+      if after_len > 0 and after_p[0] == 61
+        vp: Ptr[U8] = after_p
+        vlen: Usize = 0
+        trim_span(fu.ptr_add_u8(after_p, 1), after_len - 1, false, &vp, &vlen)
+        pv = parse_i64_slice(vp, vlen)
+        if pv != nil
+          db.user_version = pv.to_i32
+        end
+      else
+        st.col_count = 1
+        st.has_row = true
+        _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.col_name[0]), 32, "user_version")
+        format_i64_buf(db.user_version.to_i64, &st.col_val[0], 64)
+      end
+      db.last_err = sqlite_ok
+      return sqlite_ok
+    end
+    if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](rest_p), rest_len, "foreign_keys")
+      after_p: Ptr[U8] = rest_p
+      after_len: Usize = 0
+      trim_span(fu.ptr_add_u8(rest_p, 12), rest_len - 12, false, &after_p, &after_len)
+      if after_len > 0 and after_p[0] == 61
+        vp: Ptr[U8] = after_p
+        vlen: Usize = 0
+        trim_span(fu.ptr_add_u8(after_p, 1), after_len - 1, false, &vp, &vlen)
+        on_s = "ON"
+        one_s = "1"
+        if utf16.eql_ascii_ignore_case(vp, vlen, on_s.cstr, on_s.len) or (vlen == 1 and vp[0] == 49)
+          db.foreign_keys = 1
+        else
+          db.foreign_keys = 0
+        end
+      else
+        st.col_count = 1
+        st.has_row = true
+        _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.col_name[0]), 32, "foreign_keys")
+        if db.foreign_keys != 0
+          _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.col_val[0]), 64, "1")
+        else
+          _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.col_val[0]), 64, "0")
+        end
+      end
+      db.last_err = sqlite_ok
+      return sqlite_ok
+    end
+    if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](rest_p), rest_len, "journal_mode")
+      after_p: Ptr[U8] = rest_p
+      after_len: Usize = 0
+      trim_span(fu.ptr_add_u8(rest_p, 12), rest_len - 12, false, &after_p, &after_len)
+      if after_len > 0 and after_p[0] == 61
+        vp: Ptr[U8] = after_p
+        vlen: Usize = 0
+        trim_quotes_ws(fu.ptr_add_u8(after_p, 1), after_len - 1, &vp, &vlen)
+        _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&db.journal_mode[0]), 16, bitcast[Ptr[U8]?](vp), vlen)
+      end
+      st.col_count = 1
+      st.has_row = true
+      _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&st.col_name[0]), 32, "journal_mode")
+      jlen = utf16.len_a(bitcast[Ptr[U8]?](&db.journal_mode[0]))
+      _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&st.col_val[0]), 64, bitcast[Ptr[U8]?](&db.journal_mode[0]), jlen)
+      db.last_err = sqlite_ok
+      return sqlite_ok
+    end
+    db.last_err = sqlite_ok
+    return sqlite_ok
+  end
+
+  if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "INSERT ")
+    db.changes = 1
+    db.last_rowid += 1
+    db.last_err = sqlite_ok
+    return sqlite_ok
+  end
+  if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "UPDATE ") or \
+     fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "DELETE ")
+    db.changes = 1
+    db.last_err = sqlite_ok
+    return sqlite_ok
+  end
+  if fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "CREATE ") or \
+     fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "DROP ") or \
+     fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "BEGIN") or \
+     fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "COMMIT") or \
+     fu.starts_with_str_ignore_case(bitcast[Ptr[U8]?](sql_p), sql_len, "ROLLBACK")
+    db.last_err = sqlite_ok
+    return sqlite_ok
+  end
+  db.last_err = sqlite_error
+  sqlite_error
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("sqlite3_libversion")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_libversion() -> Ptr[U8]
+  "3.46.0".cstr
+end
+
+@[export("sqlite3_libversion_number")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_libversion_number() -> I32
+  3046000
+end
+
+@[export("sqlite3_sourceid")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_sourceid() -> Ptr[U8]
+  "2024-05-23 13:25:27 vodka-cleanroom-sqlite3".cstr
+end
+
+@[export("sqlite3_threadsafe")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_threadsafe() -> I32
+  1
+end
+
+@[export("sqlite3_open_v2")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_open_v2(
+  filename: Ptr[U8]?,
+  pp_db: Ptr[Ptr[Void]?]?,
+  _flags: I32,
+  _vfs: Ptr[U8]?,
+) -> I32
+  if pp_db == nil
+    return sqlite_misuse
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_db)
+  out.* = nil
+  i: Usize = 0
+  while i < max_dbs
+    db = &g_dbs[i]
+    if not db.active
+      db.* = SqliteDb.zero()
+      db.active = true
+      db.last_err = sqlite_ok
+      _ = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&db.journal_mode[0]), 16, "memory")
+      if filename != nil
+        _ = fu.copy_cstr_z(bitcast[Ptr[U8]?](&db.filename[0]), 128, filename)
+      end
+      out.* = bitcast[Ptr[Void]?](db)
+      return sqlite_ok
+    end
+    i += 1
+  end
+  sqlite_nomem
+end
+
+@[export("sqlite3_open")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_open(filename: Ptr[U8]?, pp_db: Ptr[Ptr[Void]?]?) -> I32
+  exp_sqlite3_open_v2(filename, pp_db, 6, nil)
+end
+
+@[export("sqlite3_close")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_close(db_ptr: Ptr[Void]?) -> I32
+  if db_ptr == nil
+    return sqlite_ok
+  end
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return sqlite_misuse
+  end
+  db = bitcast[Ptr[SqliteDb]](db_opt)
+  i: Usize = 0
+  while i < max_stmts
+    if g_stmts[i].active and g_stmts[i].db != nil and bitcast[Usize](g_stmts[i].db) == bitcast[Usize](db)
+      g_stmts[i].active = false
+    end
+    i += 1
+  end
+  db.active = false
+  sqlite_ok
+end
+
+@[export("sqlite3_close_v2")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_close_v2(db_ptr: Ptr[Void]?) -> I32
+  exp_sqlite3_close(db_ptr)
+end
+
+@[export("sqlite3_prepare_v2")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_prepare_v2(
+  db_ptr: Ptr[Void]?,
+  z_sql: Ptr[U8]?,
+  n_byte: I32,
+  pp_stmt: Ptr[Ptr[Void]?]?,
+  pz_tail: Ptr[Ptr[U8]?]?,
+) -> I32
+  if pp_stmt == nil
+    return sqlite_misuse
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](pp_stmt)
+  out.* = nil
+  if pz_tail != nil
+    bitcast[Ptr[Ptr[U8]?]](pz_tail).* = nil
+  end
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return sqlite_misuse
+  end
+  if z_sql == nil
+    return sqlite_error
+  end
+  db = bitcast[Ptr[SqliteDb]](db_opt)
+  sql_ptr = bitcast[Ptr[U8]](z_sql)
+
+  len: Usize = 0
+  if n_byte < 0
+    while sql_ptr[len] != 0 and len < 4096
+      len += 1
+    end
+  else
+    len = n_byte.to_usize
+  end
+
+  mut_end = len
+  i: Usize = 0
+  while i < len
+    if sql_ptr[i] == 59
+      mut_end = i + 1
+      break
+    end
+    i += 1
+  end
+  if pz_tail != nil
+    bitcast[Ptr[Ptr[U8]?]](pz_tail).* = bitcast[Ptr[U8]?](fu.ptr_add_u8(sql_ptr, mut_end))
+  end
+
+  j: Usize = 0
+  while j < max_stmts
+    st = &g_stmts[j]
+    if not st.active
+      st.* = SqliteStmt.zero()
+      st.active = true
+      rc = compile_into_stmt(db, st, sql_ptr, mut_end)
+      if rc != sqlite_ok
+        st.active = false
+        return rc
+      end
+      out.* = bitcast[Ptr[Void]?](st)
+      return sqlite_ok
+    end
+    j += 1
+  end
+  db.last_err = sqlite_nomem
+  sqlite_nomem
+end
+
+@[export("sqlite3_step")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_step(stmt_ptr: Ptr[Void]?) -> I32
+  st_opt = get_stmt(stmt_ptr)
+  if st_opt == nil
+    return sqlite_misuse
+  end
+  st = bitcast[Ptr[SqliteStmt]](st_opt)
+  if st.has_row and not st.stepped
+    st.stepped = true
+    return sqlite_row
+  end
+  sqlite_done
+end
+
+@[export("sqlite3_finalize")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_finalize(stmt_ptr: Ptr[Void]?) -> I32
+  if stmt_ptr == nil
+    return sqlite_ok
+  end
+  st_opt = get_stmt(stmt_ptr)
+  if st_opt == nil
+    return sqlite_misuse
+  end
+  bitcast[Ptr[SqliteStmt]](st_opt).active = false
+  sqlite_ok
+end
+
+@[export("sqlite3_column_count")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_column_count(stmt_ptr: Ptr[Void]?) -> I32
+  st_opt = get_stmt(stmt_ptr)
+  if st_opt == nil
+    return 0
+  end
+  bitcast[Ptr[SqliteStmt]](st_opt).col_count
+end
+
+@[export("sqlite3_exec")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_exec(
+  db_ptr: Ptr[Void]?,
+  sql: Ptr[U8]?,
+  callback: (@[nogc] @[callconv("c")] Fn(Ptr[Void]?, I32, Ptr[Ptr[U8]?]?, Ptr[Ptr[U8]?]?) -> I32)?,
+  arg: Ptr[Void]?,
+  errmsg: Ptr[Ptr[U8]?]?,
+) -> I32
+  if errmsg != nil
+    bitcast[Ptr[Ptr[U8]?]](errmsg).* = nil
+  end
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return sqlite_misuse
+  end
+  if sql == nil
+    return sqlite_ok
+  end
+  db = bitcast[Ptr[SqliteDb]](db_opt)
+  s_ptr = bitcast[Ptr[U8]](sql)
+  full_len = utf16.len_a(sql)
+  offset: Usize = 0
+
+  while offset < full_len
+    stmt_ptr: Ptr[Void]? = nil
+    tail: Ptr[U8]? = nil
+    rem = (full_len - offset).to_i32
+    rc = exp_sqlite3_prepare_v2(db_ptr, bitcast[Ptr[U8]?](fu.ptr_add_u8(s_ptr, offset)), rem, &stmt_ptr, &tail)
+    if rc != sqlite_ok
+      return rc
+    end
+    if stmt_ptr != nil
+      st = bitcast[Ptr[SqliteStmt]](stmt_ptr)
+      while exp_sqlite3_step(stmt_ptr) == sqlite_row
+        if callback != nil
+          cb = callback
+          vals: StaticArray[Ptr[U8]?, 1] = [bitcast[Ptr[U8]?](&st.col_val[0])]
+          names: StaticArray[Ptr[U8]?, 1] = [bitcast[Ptr[U8]?](&st.col_name[0])]
+          if cb(arg, st.col_count, &vals[0], &names[0]) != 0
+            _ = exp_sqlite3_finalize(stmt_ptr)
+            db.last_err = sqlite_abort
+            return sqlite_abort
+          end
+        end
+      end
+      _ = exp_sqlite3_finalize(stmt_ptr)
+    end
+    if tail == nil
+      break
+    end
+    next_off = bitcast[Usize](tail) - bitcast[Usize](s_ptr)
+    if next_off <= offset
+      break
+    end
+    offset = next_off
+  end
+  sqlite_ok
+end
+
+@[export("sqlite3_errstr")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_errstr(code: I32) -> Ptr[U8]
+  match code
+    when sqlite_ok
+      return "not an error".cstr
+    when sqlite_error
+      return "SQL logic error".cstr
+    when sqlite_abort
+      return "query aborted".cstr
+    when sqlite_nomem
+      return "out of memory".cstr
+    when sqlite_cantopen
+      return "unable to open database file".cstr
+    when sqlite_misuse
+      return "bad parameter or other API misuse".cstr
+    when sqlite_row
+      return "another row available".cstr
+    when sqlite_done
+      return "no more rows available".cstr
+    else
+      return "unknown error".cstr
+  end
+end
+
+@[export("sqlite3_errcode")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_errcode(db_ptr: Ptr[Void]?) -> I32
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return sqlite_misuse
+  end
+  bitcast[Ptr[SqliteDb]](db_opt).last_err
+end
+
+@[export("sqlite3_extended_errcode")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_extended_errcode(db_ptr: Ptr[Void]?) -> I32
+  exp_sqlite3_errcode(db_ptr)
+end
+
+@[export("sqlite3_errmsg")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_errmsg(db_ptr: Ptr[Void]?) -> Ptr[U8]
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return exp_sqlite3_errstr(sqlite_misuse)
+  end
+  exp_sqlite3_errstr(bitcast[Ptr[SqliteDb]](db_opt).last_err)
+end
+
+@[export("sqlite3_changes")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_changes(db_ptr: Ptr[Void]?) -> I32
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return 0
+  end
+  bitcast[Ptr[SqliteDb]](db_opt).changes
+end
+
+@[export("sqlite3_last_insert_rowid")]
+@[callconv("c")]
+@[nogc]
+def exp_sqlite3_last_insert_rowid(db_ptr: Ptr[Void]?) -> I64
+  db_opt = get_db(db_ptr)
+  if db_opt == nil
+    return 0
+  end
+  bitcast[Ptr[SqliteDb]](db_opt).last_rowid
+end

@@ -1,0 +1,793 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vodka ntdll Unix boundary shared library (libvodka_ntdll.so) entry points
+# and POSIX/Windows PE resolution helpers. Exports vodka_main and vodka_unix_call_dispatcher.
+
+import "ntdll/nt_util" as u
+import "ntdll/pe" as pe
+import "ntdll/virtual" as virtual
+import "ntdll/syscall" as syscall
+import "ntdll/path" as path_mod
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/crt_win32_thunks" as crt_win32
+import "ntdll/exec" as exec
+import "ntdll/game_fixes" as game_fixes
+
+const o_rdonly: I32 = 0
+const f_ok: I32 = 0
+
+g_disp_lock: U32 = 0
+g_disp_ready: Bool = false
+g_dispatcher: syscall.SyscallDispatcher = syscall.SyscallDispatcher { vm: virtual.VirtualMemory {} }
+
+@[nogc]
+priv def get_dispatcher() -> Ptr[syscall.SyscallDispatcher]
+  if !g_disp_ready
+    u.spin_lock(&g_disp_lock)
+    if !g_disp_ready
+      exec.init_runtime_hooks()
+      g_disp_ready = true
+    end
+    u.spin_unlock(&g_disp_lock)
+  end
+  &g_dispatcher
+end
+
+@[export("vodka_unix_call_dispatcher")]
+@[nogc]
+def vodka_unix_call_dispatcher(id: U32, arg_ptr: Ptr[Void]?) -> U32
+  d = get_dispatcher()
+  d.dispatch(id, arg_ptr)
+end
+
+@[nogc]
+priv def alloc_buf_append_byte(buf: Ptr[Ptr[U8]?], len_p: Ptr[Usize], cap_p: Ptr[Usize], b: U8) -> Bool
+  cur = len_p.*
+  cap = cap_p.*
+  if cur >= cap
+    new_cap: Usize = 256
+    if cap > 0
+      new_cap = cap * 2
+    end
+    nb = u.realloc(bitcast[Ptr[Void]?](buf.*), new_cap)
+    if nb == nil
+      return false
+    end
+    buf.* = bitcast[Ptr[U8]?](nb)
+    cap_p.* = new_cap
+  end
+  p = bitcast[Ptr[U8]](buf.*)
+  p[cur] = b
+  len_p.* = cur + 1
+  true
+end
+
+@[nogc]
+priv def alloc_buf_append_bytes(buf: Ptr[Ptr[U8]?], len_p: Ptr[Usize], cap_p: Ptr[Usize], src: Ptr[U8]?, n: Usize) -> Bool
+  if n == 0
+    return true
+  end
+  if src == nil
+    return false
+  end
+  cur = len_p.*
+  need = cur + n
+  cap = cap_p.*
+  if need > cap
+    new_cap: Usize = 256
+    if cap > 0
+      new_cap = cap
+    end
+    while new_cap < need
+      new_cap *= 2
+    end
+    nb = u.realloc(bitcast[Ptr[Void]?](buf.*), new_cap)
+    if nb == nil
+      return false
+    end
+    buf.* = bitcast[Ptr[U8]?](nb)
+    cap_p.* = new_cap
+  end
+  p = bitcast[Ptr[U8]](buf.*)
+  u.copy_bytes(u.ptr_add_u8(p, cur), bitcast[Ptr[U8]](src), n)
+  len_p.* = need
+  true
+end
+
+@[nogc]
+def read_file_alloc(path: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  out_len.* = 0
+  if path.ptr == nil or path.len == 0
+    return nil
+  end
+  pz_opt = u.alloc_cstr(path.ptr, path.len)
+  if pz_opt == nil
+    return nil
+  end
+  fd = u.open(bitcast[Ptr[U8]](pz_opt), o_rdonly, 0)
+  u.free(bitcast[Ptr[Void]?](pz_opt))
+  if fd < 0
+    return nil
+  end
+
+  out_buf: Ptr[U8]? = nil
+  out_len_cur: Usize = 0
+  out_cap: Usize = 0
+  tmp = StaticArray[U8, 65536].zero()
+
+  while true
+    n = u.read(fd, &tmp[0], 65536)
+    if n < 0
+      _ = u.close(fd)
+      if out_buf != nil
+        u.free(bitcast[Ptr[Void]?](out_buf))
+      end
+      return nil
+    end
+    if n == 0
+      break
+    end
+    if !alloc_buf_append_bytes(&out_buf, &out_len_cur, &out_cap, bitcast[Ptr[U8]?](&tmp[0]), n.to_usize)
+      _ = u.close(fd)
+      if out_buf != nil
+        u.free(bitcast[Ptr[Void]?](out_buf))
+      end
+      return nil
+    end
+  end
+  _ = u.close(fd)
+
+  if out_buf == nil
+    empty_opt = u.malloc(1)
+    if empty_opt == nil
+      return nil
+    end
+    bitcast[Ptr[U8]](empty_opt)[0] = 0
+    out_len.* = 0
+    return bitcast[Ptr[U8]?](empty_opt)
+  end
+  out_len.* = out_len_cur
+  out_buf
+end
+
+@[nogc]
+def dirname_span(p: u.ByteSpan) -> u.ByteSpan
+  if p.ptr == nil or p.len == 0
+    return u.span_empty()
+  end
+  s = bitcast[Ptr[U8]](p.ptr)
+  i = p.len
+  while i > 0
+    i -= 1
+    if s[i] == 47
+      if i == 0
+        return u.span_str("/")
+      end
+      return u.ByteSpan { ptr: p.ptr, len: i }
+    end
+  end
+  u.span_empty()
+end
+
+@[nogc]
+def join_args_alloc(argv: Ptr[Ptr[U8]?], argc: Usize, out_len: Ptr[Usize]) -> Ptr[U8]?
+  out_buf: Ptr[U8]? = nil
+  len: Usize = 0
+  cap: Usize = 0
+  out_len.* = 0
+
+  idx: Usize = 0
+  while idx < argc
+    if idx > 0
+      if !alloc_buf_append_byte(&out_buf, &len, &cap, 32)
+        u.free(bitcast[Ptr[Void]?](out_buf))
+        return nil
+      end
+    end
+    arg_z = argv[idx]
+    arg_s = u.span_cstr(arg_z)
+    needs_quote = arg_s.len == 0
+    if !needs_quote and arg_s.ptr != nil
+      sp = bitcast[Ptr[U8]](arg_s.ptr)
+      si: Usize = 0
+      while si < arg_s.len
+        ch = sp[si]
+        if ch == 32 or ch == 9 or ch == 34
+          needs_quote = true
+          break
+        end
+        si += 1
+      end
+    end
+    if !needs_quote
+      if !alloc_buf_append_bytes(&out_buf, &len, &cap, arg_s.ptr, arg_s.len)
+        u.free(bitcast[Ptr[Void]?](out_buf))
+        return nil
+      end
+      idx += 1
+      next
+    end
+    if !alloc_buf_append_byte(&out_buf, &len, &cap, 34)
+      u.free(bitcast[Ptr[Void]?](out_buf))
+      return nil
+    end
+    backslashes: Usize = 0
+    if arg_s.ptr != nil
+      sp = bitcast[Ptr[U8]](arg_s.ptr)
+      si: Usize = 0
+      while si < arg_s.len
+        ch = sp[si]
+        if ch == 92
+          backslashes += 1
+        elsif ch == 34
+          bi: Usize = 0
+          total_bs = backslashes * 2 + 1
+          while bi < total_bs
+            if !alloc_buf_append_byte(&out_buf, &len, &cap, 92)
+              u.free(bitcast[Ptr[Void]?](out_buf))
+              return nil
+            end
+            bi += 1
+          end
+          if !alloc_buf_append_byte(&out_buf, &len, &cap, 34)
+            u.free(bitcast[Ptr[Void]?](out_buf))
+            return nil
+          end
+          backslashes = 0
+        else
+          if backslashes > 0
+            bi: Usize = 0
+            while bi < backslashes
+              if !alloc_buf_append_byte(&out_buf, &len, &cap, 92)
+                u.free(bitcast[Ptr[Void]?](out_buf))
+                return nil
+              end
+              bi += 1
+            end
+            backslashes = 0
+          end
+          if !alloc_buf_append_byte(&out_buf, &len, &cap, ch)
+            u.free(bitcast[Ptr[Void]?](out_buf))
+            return nil
+          end
+        end
+        si += 1
+      end
+    end
+    if backslashes > 0
+      bi: Usize = 0
+      total_bs = backslashes * 2
+      while bi < total_bs
+        if !alloc_buf_append_byte(&out_buf, &len, &cap, 92)
+          u.free(bitcast[Ptr[Void]?](out_buf))
+          return nil
+        end
+        bi += 1
+      end
+    end
+    if !alloc_buf_append_byte(&out_buf, &len, &cap, 34)
+      u.free(bitcast[Ptr[Void]?](out_buf))
+      return nil
+    end
+    idx += 1
+  end
+
+  if !alloc_buf_append_byte(&out_buf, &len, &cap, 0)
+    u.free(bitcast[Ptr[Void]?](out_buf))
+    return nil
+  end
+  out_len.* = len - 1
+  out_buf
+end
+
+@[nogc]
+priv def path_exists_span(p: u.ByteSpan) -> Bool
+  if p.ptr == nil or p.len == 0
+    return false
+  end
+  pz_opt = u.alloc_cstr(p.ptr, p.len)
+  if pz_opt == nil
+    return false
+  end
+  ok = u.access(bitcast[Ptr[U8]](pz_opt), f_ok) == 0
+  u.free(bitcast[Ptr[Void]?](pz_opt))
+  ok
+end
+
+@[nogc]
+priv def dup_span_z(s: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  res = u.alloc_cstr(s.ptr, s.len)
+  if res != nil
+    out_len.* = s.len
+  else
+    out_len.* = 0
+  end
+  res
+end
+
+@[nogc]
+priv def fmt_join2(a: u.ByteSpan, sep: String, b: u.ByteSpan, suffix: String, out_len: Ptr[Usize]) -> Ptr[U8]?
+  tot = a.len + sep.len + b.len + suffix.len
+  raw = u.malloc(tot + 1)
+  if raw == nil
+    out_len.* = 0
+    return nil
+  end
+  dst = bitcast[Ptr[U8]](raw)
+  pos: Usize = 0
+  if a.len > 0 and a.ptr != nil
+    u.copy_bytes(u.ptr_add_u8(dst, pos), bitcast[Ptr[U8]](a.ptr), a.len)
+    pos += a.len
+  end
+  if sep.len > 0
+    u.copy_bytes(u.ptr_add_u8(dst, pos), sep.cstr, sep.len)
+    pos += sep.len
+  end
+  if b.len > 0 and b.ptr != nil
+    u.copy_bytes(u.ptr_add_u8(dst, pos), bitcast[Ptr[U8]](b.ptr), b.len)
+    pos += b.len
+  end
+  if suffix.len > 0
+    u.copy_bytes(u.ptr_add_u8(dst, pos), suffix.cstr, suffix.len)
+    pos += suffix.len
+  end
+  dst[pos] = 0
+  out_len.* = pos
+  bitcast[Ptr[U8]?](dst)
+end
+
+@[nogc]
+priv def self_bin_dir_alloc(out_len: Ptr[Usize]) -> Ptr[U8]?
+  self_buf = StaticArray[U8, 4096].zero()
+  se_opt = os_thunks.self_exe_path_z(&self_buf[0], 4096)
+  if se_opt != nil
+    d = dirname_span(se_opt)
+    if d.len == 0
+      return dup_span_z(u.span_str("."), out_len)
+    end
+    return dup_span_z(d, out_len)
+  end
+  rp = u.realpath("/proc/self/exe".cstr, nil)
+  if rp == nil
+    out_len.* = 0
+    return nil
+  end
+  rplen = u.cstr_len(rp)
+  d2 = dirname_span(u.ByteSpan { ptr: rp, len: rplen })
+  res: Ptr[U8]? = nil
+  if d2.len > 0
+    res = dup_span_z(d2, out_len)
+  else
+    out_len.* = 0
+  end
+  u.free(bitcast[Ptr[Void]?](rp))
+  res
+end
+
+@[nogc]
+priv def ends_with_icase_lit(s: u.ByteSpan, lit: String) -> Bool
+  if s.len < lit.len or s.ptr == nil
+    return false
+  end
+  off = s.len - lit.len
+  tail = u.ptr_add_u8(bitcast[Ptr[U8]](s.ptr), off)
+  u.eql_icase(bitcast[Ptr[U8]?](tail), lit.len, bitcast[Ptr[U8]?](lit.cstr), lit.len)
+end
+
+@[nogc]
+priv def try_candidate_exe(dir: u.ByteSpan, name: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  lower_buf = StaticArray[U8, 256].zero()
+  n = u.min_usize(name.len, 256)
+  if name.ptr != nil
+    np = bitcast[Ptr[U8]](name.ptr)
+    i: Usize = 0
+    while i < n
+      lower_buf[i] = u.ascii_lower(np[i])
+      i += 1
+    end
+  end
+  lower = u.ByteSpan { ptr: bitcast[Ptr[U8]?](&lower_buf[0]), len: n }
+  has_exe = ends_with_icase_lit(lower, ".exe")
+
+  l1: Usize = 0
+  c1 = fmt_join2(dir, "/", name, "", &l1)
+  if c1 != nil
+    if u.access(bitcast[Ptr[U8]](c1), f_ok) == 0
+      out_len.* = l1
+      return c1
+    end
+    u.free(bitcast[Ptr[Void]?](c1))
+  end
+
+  l2: Usize = 0
+  c2 = fmt_join2(dir, "/", lower, "", &l2)
+  if c2 != nil
+    if u.access(bitcast[Ptr[U8]](c2), f_ok) == 0
+      out_len.* = l2
+      return c2
+    end
+    u.free(bitcast[Ptr[Void]?](c2))
+  end
+
+  if !has_exe
+    l3: Usize = 0
+    c3 = fmt_join2(dir, "/", lower, ".exe", &l3)
+    if c3 != nil
+      if u.access(bitcast[Ptr[U8]](c3), f_ok) == 0
+        out_len.* = l3
+        return c3
+      end
+      u.free(bitcast[Ptr[Void]?](c3))
+    end
+  end
+  out_len.* = 0
+  nil
+end
+
+@[nogc]
+priv def resolve_bare_exe_name(name: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  pfx_c = u.getenv("VODKAPREFIX".cstr)
+  if pfx_c != nil
+    dlen: Usize = 0
+    d_opt = fmt_join2(u.span_cstr(pfx_c), "/", u.span_str("drive_c/windows/system32"), "", &dlen)
+    if d_opt != nil
+      r = try_candidate_exe(u.ByteSpan { ptr: d_opt, len: dlen }, name, out_len)
+      u.free(bitcast[Ptr[Void]?](d_opt))
+      if r != nil
+        return r
+      end
+    end
+  end
+
+  env_c = u.getenv("VODKADLLPATH".cstr)
+  if env_c != nil
+    es = u.span_cstr(env_c)
+    if es.ptr != nil
+      ep = bitcast[Ptr[U8]](es.ptr)
+      start: Usize = 0
+      i: Usize = 0
+      while i <= es.len
+        if i == es.len or ep[i] == 58 # ':'
+          if i > start
+            dir_s = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(ep, start)), len: i - start }
+            sdlen: Usize = 0
+            sd_opt = fmt_join2(dir_s, "/", u.span_str("x86_64-windows"), "", &sdlen)
+            if sd_opt != nil
+              r1 = try_candidate_exe(u.ByteSpan { ptr: sd_opt, len: sdlen }, name, out_len)
+              u.free(bitcast[Ptr[Void]?](sd_opt))
+              if r1 != nil
+                return r1
+              end
+            end
+            r2 = try_candidate_exe(dir_s, name, out_len)
+            if r2 != nil
+              return r2
+            end
+          end
+          start = i + 1
+        end
+        i += 1
+      end
+    end
+  end
+
+  bdlen: Usize = 0
+  bd_opt = self_bin_dir_alloc(&bdlen)
+  if bd_opt != nil
+    bd = u.ByteSpan { ptr: bd_opt, len: bdlen }
+    d1len: Usize = 0
+    d1_opt = fmt_join2(bd, "/", u.span_str("../lib/vodka/x86_64-windows"), "", &d1len)
+    if d1_opt != nil
+      r1 = try_candidate_exe(u.ByteSpan { ptr: d1_opt, len: d1len }, name, out_len)
+      u.free(bitcast[Ptr[Void]?](d1_opt))
+      if r1 != nil
+        u.free(bitcast[Ptr[Void]?](bd_opt))
+        return r1
+      end
+    end
+    d2len: Usize = 0
+    d2_opt = fmt_join2(bd, "/", u.span_str("../x86_64-windows"), "", &d2len)
+    if d2_opt != nil
+      r2 = try_candidate_exe(u.ByteSpan { ptr: d2_opt, len: d2len }, name, out_len)
+      u.free(bitcast[Ptr[Void]?](d2_opt))
+      if r2 != nil
+        u.free(bitcast[Ptr[Void]?](bd_opt))
+        return r2
+      end
+    end
+    u.free(bitcast[Ptr[Void]?](bd_opt))
+  end
+
+  try_candidate_exe(u.span_str("out/lib/vodka/x86_64-windows"), name, out_len)
+end
+
+@[nogc]
+priv def is_ascii_alpha(c: U8) -> Bool
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+# Resolve Windows drive paths (C:\windows\system32\steam.exe), Z:\..., or bare
+# executable names (cmd, hostname.exe) to a host POSIX file path.
+@[nogc]
+def resolve_windows_exe_path(raw_arg: u.ByteSpan, out_len: Ptr[Usize]) -> Ptr[U8]?
+  if path_exists_span(raw_arg)
+    return dup_span_z(raw_arg, out_len)
+  end
+
+  norm_len: Usize = 0
+  norm_opt = dup_span_z(raw_arg, &norm_len)
+  if norm_opt == nil
+    out_len.* = 0
+    return nil
+  end
+  np = bitcast[Ptr[U8]](norm_opt)
+  ni: Usize = 0
+  while ni < norm_len
+    if np[ni] == 92 # '\\'
+      np[ni] = 47 # '/'
+    end
+    ni += 1
+  end
+  norm = u.ByteSpan { ptr: norm_opt, len: norm_len }
+
+  if norm_len >= 3 and is_ascii_alpha(np[0]) and np[1] == 58 and np[2] == 47
+    drive = u.ascii_lower(np[0])
+    rest = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(np, 3)), len: norm_len - 3 }
+    if drive == 122 # 'z'
+      hlen: Usize = 0
+      h_opt = fmt_join2(u.span_empty(), "/", rest, "", &hlen)
+      if h_opt != nil
+        if u.access(bitcast[Ptr[U8]](h_opt), f_ok) == 0
+          u.free(bitcast[Ptr[Void]?](norm_opt))
+          out_len.* = hlen
+          return h_opt
+        end
+        u.free(bitcast[Ptr[Void]?](h_opt))
+      end
+    end
+
+    pfx = path_mod.get_prefix_dir()
+    if pfx.len > 0 and pfx.ptr != nil
+      p1len: Usize = 0
+      p1_opt: Ptr[U8]? = nil
+      if drive == 99 # 'c'
+        p1_opt = fmt_join2(pfx, "/drive_c/", rest, "", &p1len)
+      else
+        drv_str = StaticArray[U8, 16].zero()
+        dd = "/dosdevices/"
+        u.copy_bytes(&drv_str[0], dd.cstr, 12)
+        drv_str[12] = drive
+        drv_str[13] = 58 # ':'
+        drv_str[14] = 47 # '/'
+        p1_opt = fmt_join2(pfx, "", u.ByteSpan { ptr: bitcast[Ptr[U8]?](&drv_str[0]), len: 15 }, "", &p1len)
+        if p1_opt != nil
+          # Append rest cleanly using full join
+          u.free(bitcast[Ptr[Void]?](p1_opt))
+          p1_opt = fmt_join2(u.ByteSpan { ptr: bitcast[Ptr[U8]?](&drv_str[0]), len: 15 }, "", rest, "", &p1len)
+          if p1_opt != nil
+            tmp_rel = u.ByteSpan { ptr: p1_opt, len: p1len }
+            p1_full = fmt_join2(pfx, "", tmp_rel, "", &p1len)
+            u.free(bitcast[Ptr[Void]?](p1_opt))
+            p1_opt = p1_full
+          end
+        end
+      end
+      if p1_opt != nil
+        if u.access(bitcast[Ptr[U8]](p1_opt), f_ok) == 0
+          u.free(bitcast[Ptr[Void]?](norm_opt))
+          out_len.* = p1len
+          return p1_opt
+        end
+        u.free(bitcast[Ptr[Void]?](p1_opt))
+      end
+
+      if drive == 99 and rest.len > 0 and rest.ptr != nil
+        lrest_opt = u.malloc(rest.len + 1)
+        if lrest_opt != nil
+          lp = bitcast[Ptr[U8]](lrest_opt)
+          rp_s = bitcast[Ptr[U8]](rest.ptr)
+          li: Usize = 0
+          while li < rest.len
+            lp[li] = u.ascii_lower(rp_s[li])
+            li += 1
+          end
+          lp[rest.len] = 0
+          p2len: Usize = 0
+          p2_opt = fmt_join2(pfx, "/drive_c/", u.ByteSpan { ptr: bitcast[Ptr[U8]?](lp), len: rest.len }, "", &p2len)
+          u.free(lrest_opt)
+          if p2_opt != nil
+            if u.access(bitcast[Ptr[U8]](p2_opt), f_ok) == 0
+              u.free(bitcast[Ptr[Void]?](norm_opt))
+              out_len.* = p2len
+              return p2_opt
+            end
+            u.free(bitcast[Ptr[Void]?](p2_opt))
+          end
+        end
+      end
+    end
+
+    # Fallback: look up basename in runtime system32 / x86_64-windows directories
+    sep_opt = u.last_path_sep(rest.ptr, rest.len)
+    base = rest
+    if sep_opt != nil
+      s_i = sep_opt + 1
+      base = u.ByteSpan { ptr: bitcast[Ptr[U8]?](u.ptr_add_u8(bitcast[Ptr[U8]](rest.ptr), s_i)), len: rest.len - s_i }
+    end
+    u.free(bitcast[Ptr[Void]?](norm_opt))
+    if base.len > 0
+      return resolve_bare_exe_name(base, out_len)
+    end
+    out_len.* = 0
+    return nil
+  end
+
+  r_bare = resolve_bare_exe_name(norm, out_len)
+  u.free(bitcast[Ptr[Void]?](norm_opt))
+  r_bare
+end
+
+@[nogc]
+priv def is_vodkaboot_arg(arg1: u.ByteSpan) -> Bool
+  if u.span_eql_icase_str(arg1, "vodkaboot") or u.span_eql_icase_str(arg1, "vodkaboot.exe")
+    return true
+  end
+  if u.span_eql_icase_str(arg1, "vodka-boot") or u.span_eql_icase_str(arg1, "c:\\windows\\system32\\vodkaboot.exe")
+    return true
+  end
+  false
+end
+
+@[nogc]
+priv def is_vodkapath_arg(arg1: u.ByteSpan) -> Bool
+  if u.span_eql_icase_str(arg1, "vodkapath") or u.span_eql_icase_str(arg1, "vodkapath.exe")
+    return true
+  end
+  if u.span_eql_icase_str(arg1, "vodka-path") or u.span_eql_icase_str(arg1, "c:\\windows\\system32\\vodkapath.exe")
+    return true
+  end
+  if u.span_eql_icase_str(arg1, "winepath") or u.span_eql_icase_str(arg1, "winepath.exe")
+    return true
+  end
+  u.span_eql_icase_str(arg1, "c:\\windows\\system32\\winepath.exe")
+end
+
+@[nogc]
+priv def maybe_exec_vodka_tool(argc: I32, argv: Ptr[Ptr[U8]?]) -> Void
+  arg1 = u.span_cstr(argv[1])
+  tool_name = ""
+  if is_vodkaboot_arg(arg1)
+    tool_name = "vodkaboot"
+  elsif is_vodkapath_arg(arg1)
+    tool_name = "vodkapath"
+  else
+    return
+  end
+
+  tool_path: Ptr[U8]? = nil
+  bdlen: Usize = 0
+  bd_opt = self_bin_dir_alloc(&bdlen)
+  if bd_opt != nil
+    bd = u.ByteSpan { ptr: bd_opt, len: bdlen }
+    tlen: Usize = 0
+    c1 = fmt_join2(bd, "/", u.span_str(tool_name), "", &tlen)
+    if c1 != nil
+      if u.access(bitcast[Ptr[U8]](c1), f_ok) == 0
+        tool_path = c1
+      else
+        u.free(bitcast[Ptr[Void]?](c1))
+      end
+    end
+    if tool_path == nil
+      c2 = fmt_join2(bd, "/../../bin/", u.span_str(tool_name), "", &tlen)
+      if c2 != nil
+        if u.access(bitcast[Ptr[U8]](c2), f_ok) == 0
+          tool_path = c2
+        else
+          u.free(bitcast[Ptr[Void]?](c2))
+        end
+      end
+    end
+    u.free(bitcast[Ptr[Void]?](bd_opt))
+  end
+
+  if tool_path == nil
+    dev_len: Usize = 0
+    dev = fmt_join2(u.span_str("out/bin"), "/", u.span_str(tool_name), "", &dev_len)
+    if dev != nil
+      if u.access(bitcast[Ptr[U8]](dev), f_ok) == 0
+        tool_path = dev
+      else
+        u.free(bitcast[Ptr[Void]?](dev))
+      end
+    end
+  end
+
+  if tool_path != nil
+    tp_z = bitcast[Ptr[U8]](tool_path)
+    n_args = argc.to_usize
+    ev_raw = u.malloc((n_args + 1) * sizeof[Ptr[U8]?]())
+    if ev_raw == nil
+      u.free(bitcast[Ptr[Void]?](tool_path))
+      return
+    end
+    exec_argv = bitcast[Ptr[Ptr[U8]?]](ev_raw)
+    exec_argv[0] = tool_path
+    out_idx: Usize = 1
+    i: Usize = 2
+    while i < n_args
+      exec_argv[out_idx] = argv[i]
+      out_idx += 1
+      i += 1
+    end
+    exec_argv[out_idx] = nil
+    _ = u.execv(tp_z, exec_argv)
+  end
+end
+
+@[export("vodka_main")]
+@[nogc]
+def vodka_main(argc: I32, argv: Ptr[Ptr[U8]?]) -> Void
+  if argc < 2
+    u.write_str_fd(2, "Usage: vodka <program.exe|--version>\n")
+    u._exit(1)
+    return
+  end
+  arg1 = u.span_cstr(argv[1])
+  if u.eql_lit(arg1, "--version")
+    u.write_str_fd(1, "vodka-0.1\n")
+    u._exit(0)
+    return
+  end
+
+  maybe_exec_vodka_tool(argc, argv)
+
+  arg_rest = bitcast[Ptr[Ptr[U8]?]](bitcast[Usize](argv) + sizeof[Ptr[U8]?]())
+  arg_count = (argc - 1).to_usize
+  crt_win32.set_process_argv(arg_rest, arg_count)
+
+  cmd_len: Usize = 0
+  cmd_opt = join_args_alloc(arg_rest, arg_count, &cmd_len)
+  if cmd_opt != nil
+    os_thunks.set_process_command_line(u.ByteSpan { ptr: cmd_opt, len: cmd_len })
+    u.free(bitcast[Ptr[Void]?](cmd_opt))
+  end
+
+  res_len: Usize = 0
+  res_opt = resolve_windows_exe_path(arg1, &res_len)
+  if res_opt == nil
+    u.write_str_fd(2, "vodka-ntdll: failed to resolve executable: ")
+    u.write_bytes_fd(2, arg1.ptr, arg1.len)
+    u.write_str_fd(2, "\n")
+    u._exit(1)
+    return
+  end
+  resolved = u.ByteSpan { ptr: res_opt, len: res_len }
+  crt_win32.set_module_file_name(resolved)
+  game_fixes.set_active_executable(resolved)
+
+  raw_len: Usize = 0
+  raw_opt = read_file_alloc(resolved, &raw_len)
+  if raw_opt == nil
+    u.free(bitcast[Ptr[Void]?](res_opt))
+    u.write_str_fd(2, "vodka-ntdll: failed to open executable\n")
+    u._exit(1)
+    return
+  end
+
+  exit_code: U32 = 0
+  rc = exec.execute_pe64_image(raw_opt, raw_len, dirname_span(resolved), &exit_code)
+  u.free(bitcast[Ptr[Void]?](raw_opt))
+  u.free(bitcast[Ptr[Void]?](res_opt))
+  if rc != exec.exec_ok
+    u.write_str_fd(2, "vodka-ntdll: PE64 execution failed (")
+    u.write_str_fd(2, exec.exec_error_name(rc))
+    u.write_str_fd(2, ")\n")
+    os_thunks.run_exit_cleanup()
+    u._exit(1)
+    return
+  end
+  os_thunks.run_exit_cleanup()
+  u._exit((exit_code & 0xFF).to_i32)
+end

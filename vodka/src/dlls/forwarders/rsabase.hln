@@ -1,0 +1,546 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Microsoft Base Cryptographic Provider (rsabase.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "core/sec_crypto" as sc
+import "forwarders/fwd_util" as fu
+
+const calg_md5: U32 = 0x00008003
+const calg_sha1: U32 = 0x00008004
+const calg_sha_256: U32 = 0x0000800C
+const calg_rc4: U32 = 0x00006801
+const calg_rc2: U32 = 0x00006602
+const calg_des: U32 = 0x00006601
+
+const hp_algid: U32 = 0x0001
+const hp_hashval: U32 = 0x0002
+const hp_hashsize: U32 = 0x0004
+
+const pp_name: U32 = 4
+const pp_version: U32 = 5
+const pp_container: U32 = 6
+const pp_provtype: U32 = 16
+
+const prov_magic: Usize = 0x52530000
+const hash_magic: Usize = 0x52480000
+const key_magic: Usize = 0x524B0000
+
+const max_provs: Usize = 16
+const max_hashes: Usize = 16
+const max_keys: Usize = 16
+
+struct ProvSlot
+  active: Bool
+  container: StaticArray[U8, 64]
+  container_len: Usize
+  prng_state: U64
+end
+
+struct HashSlot
+  active: Bool
+  prov_idx: Usize
+  alg_id: U32
+  finished: Bool
+  digest_len: U32
+  digest: StaticArray[U8, 32]
+  md5: sc.Md5Ctx
+  sha1: sc.AShaCtx
+  sha256: sc.Sha256Ctx
+end
+
+struct KeySlot
+  active: Bool
+  prov_idx: Usize
+  alg_id: U32
+  key_bytes: StaticArray[U8, 16]
+end
+
+g_provs: StaticArray[ProvSlot, 16] = StaticArray[ProvSlot, 16].zero()
+g_hashes: StaticArray[HashSlot, 16] = StaticArray[HashSlot, 16].zero()
+g_keys: StaticArray[KeySlot, 16] = StaticArray[KeySlot, 16].zero()
+
+@[nogc]
+def find_prov(h: Usize) -> Usize?
+  if (h & 0xFFFF0000.to_usize) != prov_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= max_provs or not g_provs[idx].active
+    return nil
+  end
+  idx
+end
+
+@[nogc]
+def find_hash(h: Usize) -> Ptr[HashSlot]?
+  if (h & 0xFFFF0000.to_usize) != hash_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= max_hashes or not g_hashes[idx].active
+    return nil
+  end
+  &g_hashes[idx]
+end
+
+@[nogc]
+def find_key(h: Usize) -> Ptr[KeySlot]?
+  if (h & 0xFFFF0000.to_usize) != key_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= max_keys or not g_keys[idx].active
+    return nil
+  end
+  &g_keys[idx]
+end
+
+@[nogc]
+def rc4_crypt(key: Ptr[U8], key_len: Usize, data: Ptr[U8], data_len: Usize) -> Void
+  s: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  i: Usize = 0
+  while i < 256
+    s[i] = i.to_u8
+    i += 1
+  end
+  j: U32 = 0
+  i = 0
+  while i < 256
+    j = (j + s[i].to_u32 + key[i % key_len].to_u32) & 0xFF
+    tmp = s[i]
+    s[i] = s[j.to_usize]
+    s[j.to_usize] = tmp
+    i += 1
+  end
+  idx: U32 = 0
+  j = 0
+  k: Usize = 0
+  while k < data_len
+    idx = (idx + 1) & 0xFF
+    j = (j + s[idx.to_usize].to_u32) & 0xFF
+    tmp = s[idx.to_usize]
+    s[idx.to_usize] = s[j.to_usize]
+    s[j.to_usize] = tmp
+    ks_idx = (s[idx.to_usize].to_u32 + s[j.to_usize].to_u32) & 0xFF
+    data[k] = data[k] ^ s[ks_idx.to_usize]
+    k += 1
+  end
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("CPAcquireContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_acquire_context(
+  ph_prov: Ptr[Usize]?,
+  sz_container: Ptr[U8]?,
+  _flags: U32,
+  _table: Ptr[Void]?,
+) -> I32
+  if ph_prov == nil
+    return abi.dll_false
+  end
+  i: Usize = 0
+  while i < max_provs
+    slot = &g_provs[i]
+    if not slot.active
+      slot.* = ProvSlot.zero()
+      slot.active = true
+      slot.prng_state = 0x9E3779B97F4A7C15 ^ ((i.to_u64 + 1) * 0xBF58476D1CE4E5B9)
+      if sz_container != nil
+        slot.container_len = fu.copy_cstr_z(bitcast[Ptr[U8]?](&slot.container[0]), 64, sz_container)
+      else
+        slot.container_len = fu.copy_cstr_lit(bitcast[Ptr[U8]?](&slot.container[0]), 64, "DefaultContainer")
+      end
+      bitcast[Ptr[Usize]](ph_prov).* = prov_magic | i
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("CPReleaseContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_release_context(h_prov: Usize, _flags: U32) -> I32
+  idx_opt = find_prov(h_prov)
+  if idx_opt == nil
+    return abi.dll_false
+  end
+  g_provs[idx_opt].active = false
+  abi.dll_true
+end
+
+@[export("CPCreateHash")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_create_hash(
+  h_prov: Usize,
+  alg_id: U32,
+  _h_key: Usize,
+  _flags: U32,
+  ph_hash: Ptr[Usize]?,
+) -> I32
+  pidx_opt = find_prov(h_prov)
+  if pidx_opt == nil or ph_hash == nil
+    return abi.dll_false
+  end
+  dlen: U32 = 0
+  if alg_id == calg_md5
+    dlen = 16
+  elsif alg_id == calg_sha1
+    dlen = 20
+  elsif alg_id == calg_sha_256
+    dlen = 32
+  else
+    return abi.dll_false
+  end
+  i: Usize = 0
+  while i < max_hashes
+    slot = &g_hashes[i]
+    if not slot.active
+      slot.* = HashSlot.zero()
+      slot.active = true
+      slot.prov_idx = pidx_opt
+      slot.alg_id = alg_id
+      slot.digest_len = dlen
+      if alg_id == calg_md5
+        sc.md5_init(&slot.md5)
+      elsif alg_id == calg_sha1
+        sc.sha_init(&slot.sha1)
+      else
+        sc.sha256_init(&slot.sha256)
+      end
+      bitcast[Ptr[Usize]](ph_hash).* = hash_magic | i
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("CPHashData")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_hash_data(
+  h_prov: Usize,
+  h_hash: Usize,
+  pb_data: Ptr[U8]?,
+  dw_data_len: U32,
+  _flags: U32,
+) -> I32
+  if find_prov(h_prov) == nil
+    return abi.dll_false
+  end
+  h_opt = find_hash(h_hash)
+  if h_opt == nil
+    return abi.dll_false
+  end
+  h = bitcast[Ptr[HashSlot]](h_opt)
+  if h.finished
+    return abi.dll_false
+  end
+  if dw_data_len == 0
+    return abi.dll_true
+  end
+  if pb_data == nil
+    return abi.dll_false
+  end
+  p = bitcast[Ptr[U8]](pb_data)
+  if h.alg_id == calg_md5
+    sc.md5_update(&h.md5, p, dw_data_len)
+  elsif h.alg_id == calg_sha1
+    sc.sha_update(&h.sha1, p, dw_data_len)
+  else
+    sc.sha256_update(&h.sha256, p, dw_data_len.to_usize)
+  end
+  abi.dll_true
+end
+
+@[export("CPGetHashParam")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_get_hash_param(
+  h_prov: Usize,
+  h_hash: Usize,
+  dw_param: U32,
+  pb_data: Ptr[U8]?,
+  pdw_data_len: Ptr[U32]?,
+  _flags: U32,
+) -> I32
+  if find_prov(h_prov) == nil or pdw_data_len == nil
+    return abi.dll_false
+  end
+  h_opt = find_hash(h_hash)
+  if h_opt == nil
+    return abi.dll_false
+  end
+  h = bitcast[Ptr[HashSlot]](h_opt)
+  len_ptr = bitcast[Ptr[U32]](pdw_data_len)
+  if dw_param == hp_algid
+    if pb_data == nil or len_ptr.* < 4
+      len_ptr.* = 4
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](pb_data), h.alg_id)
+    len_ptr.* = 4
+    return abi.dll_true
+  elsif dw_param == hp_hashsize
+    if pb_data == nil or len_ptr.* < 4
+      len_ptr.* = 4
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](pb_data), h.digest_len)
+    len_ptr.* = 4
+    return abi.dll_true
+  elsif dw_param == hp_hashval
+    if pb_data == nil or len_ptr.* < h.digest_len
+      len_ptr.* = h.digest_len
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    if not h.finished
+      if h.alg_id == calg_md5
+        sc.md5_final(&h.md5)
+        fu.copy_bytes(&h.digest[0], &h.md5.digest[0], 16)
+      elsif h.alg_id == calg_sha1
+        sc.sha_final(&h.sha1, &h.digest[0])
+      else
+        sc.sha256_final(&h.sha256, &h.digest[0])
+      end
+      h.finished = true
+    end
+    fu.copy_bytes(bitcast[Ptr[U8]](pb_data), &h.digest[0], h.digest_len.to_usize)
+    len_ptr.* = h.digest_len
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[export("CPDestroyHash")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_destroy_hash(h_prov: Usize, h_hash: Usize) -> I32
+  if find_prov(h_prov) == nil
+    return abi.dll_false
+  end
+  h_opt = find_hash(h_hash)
+  if h_opt == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[HashSlot]](h_opt).active = false
+  abi.dll_true
+end
+
+@[export("CPGenRandom")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_gen_random(h_prov: Usize, dw_len: U32, pb_buffer: Ptr[U8]?) -> I32
+  pidx_opt = find_prov(h_prov)
+  if pidx_opt == nil
+    return abi.dll_false
+  end
+  if dw_len == 0
+    return abi.dll_true
+  end
+  if pb_buffer == nil
+    return abi.dll_false
+  end
+  dst = bitcast[Ptr[U8]](pb_buffer)
+  i: Usize = 0
+  n = dw_len.to_usize
+  while i < n
+    dst[i] = fu.xorshift64_next(&g_provs[pidx_opt].prng_state, 0xD1B54A32D192ED03)
+    i += 1
+  end
+  abi.dll_true
+end
+
+@[export("CPGenKey")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_gen_key(h_prov: Usize, alg_id: U32, _flags: U32, ph_key: Ptr[Usize]?) -> I32
+  pidx_opt = find_prov(h_prov)
+  if pidx_opt == nil or ph_key == nil
+    return abi.dll_false
+  end
+  if alg_id != calg_rc4 and alg_id != calg_rc2 and alg_id != calg_des
+    return abi.dll_false
+  end
+  i: Usize = 0
+  while i < max_keys
+    slot = &g_keys[i]
+    if not slot.active
+      slot.* = KeySlot.zero()
+      slot.active = true
+      slot.prov_idx = pidx_opt
+      slot.alg_id = alg_id
+      k: Usize = 0
+      while k < 16
+        slot.key_bytes[k] = fu.xorshift64_next(&g_provs[pidx_opt].prng_state, 0xD1B54A32D192ED03)
+        k += 1
+      end
+      bitcast[Ptr[Usize]](ph_key).* = key_magic | i
+      return abi.dll_true
+    end
+    i += 1
+  end
+  abi.dll_false
+end
+
+@[export("CPDestroyKey")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_destroy_key(h_prov: Usize, h_key: Usize) -> I32
+  if find_prov(h_prov) == nil
+    return abi.dll_false
+  end
+  k_opt = find_key(h_key)
+  if k_opt == nil
+    return abi.dll_false
+  end
+  bitcast[Ptr[KeySlot]](k_opt).active = false
+  abi.dll_true
+end
+
+@[export("CPEncrypt")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_encrypt(
+  h_prov: Usize,
+  h_key: Usize,
+  _h_hash: Usize,
+  _final: I32,
+  _flags: U32,
+  pb_data: Ptr[U8]?,
+  pdw_data_len: Ptr[U32]?,
+  dw_buf_len: U32,
+) -> I32
+  if find_prov(h_prov) == nil or pdw_data_len == nil
+    return abi.dll_false
+  end
+  k_opt = find_key(h_key)
+  if k_opt == nil
+    return abi.dll_false
+  end
+  if pb_data == nil
+    return abi.dll_true
+  end
+  dlen = bitcast[Ptr[U32]](pdw_data_len).*
+  if dlen > dw_buf_len
+    return abi.dll_false
+  end
+  k = bitcast[Ptr[KeySlot]](k_opt)
+  rc4_crypt(&k.key_bytes[0], 16, bitcast[Ptr[U8]](pb_data), dlen.to_usize)
+  abi.dll_true
+end
+
+@[export("CPDecrypt")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_decrypt(
+  h_prov: Usize,
+  h_key: Usize,
+  _h_hash: Usize,
+  _final: I32,
+  _flags: U32,
+  pb_data: Ptr[U8]?,
+  pdw_data_len: Ptr[U32]?,
+) -> I32
+  if find_prov(h_prov) == nil or pdw_data_len == nil or pb_data == nil
+    return abi.dll_false
+  end
+  k_opt = find_key(h_key)
+  if k_opt == nil
+    return abi.dll_false
+  end
+  dlen = bitcast[Ptr[U32]](pdw_data_len).*
+  k = bitcast[Ptr[KeySlot]](k_opt)
+  rc4_crypt(&k.key_bytes[0], 16, bitcast[Ptr[U8]](pb_data), dlen.to_usize)
+  abi.dll_true
+end
+
+@[export("CPGetProvParam")]
+@[callconv("winapi")]
+@[nogc]
+def exp_cp_get_prov_param(
+  h_prov: Usize,
+  dw_param: U32,
+  pb_data: Ptr[U8]?,
+  pdw_data_len: Ptr[U32]?,
+  _flags: U32,
+) -> I32
+  pidx_opt = find_prov(h_prov)
+  if pidx_opt == nil or pdw_data_len == nil
+    return abi.dll_false
+  end
+  len_ptr = bitcast[Ptr[U32]](pdw_data_len)
+  if dw_param == pp_name
+    pname = "Microsoft Base Cryptographic Provider v1.0"
+    req = (pname.len + 1).to_u32
+    if pb_data == nil or len_ptr.* < req
+      len_ptr.* = req
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    _ = fu.copy_cstr_lit(pb_data, req.to_usize, pname)
+    len_ptr.* = req
+    return abi.dll_true
+  elsif dw_param == pp_container
+    slot = &g_provs[pidx_opt]
+    req = (slot.container_len + 1).to_u32
+    if pb_data == nil or len_ptr.* < req
+      len_ptr.* = req
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    _ = fu.copy_cstr_slice(pb_data, req.to_usize, &slot.container[0], slot.container_len)
+    len_ptr.* = req
+    return abi.dll_true
+  elsif dw_param == pp_version
+    if pb_data == nil or len_ptr.* < 4
+      len_ptr.* = 4
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](pb_data), 0x00000200)
+    len_ptr.* = 4
+    return abi.dll_true
+  elsif dw_param == pp_provtype
+    if pb_data == nil or len_ptr.* < 4
+      len_ptr.* = 4
+      if pb_data == nil
+        return abi.dll_true
+      end
+      return abi.dll_false
+    end
+    fu.write_u32_le(bitcast[Ptr[Void]?](pb_data), 1)
+    len_ptr.* = 4
+    return abi.dll_true
+  end
+  abi.dll_false
+end

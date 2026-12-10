@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# ICMPv4 / ICMPv6 Echo API (icmp.dll).
+
+import "common/pe_abi" as abi
+import "forwarders/fwd_util" as fu
+
+const ip_success: U32 = 0
+const ip_buf_too_small: U32 = 11001
+const ip_dest_net_unreachable: U32 = 11002
+const ip_dest_host_unreachable: U32 = 11003
+const ip_req_timed_out: U32 = 11010
+const ip_general_failure: U32 = 11050
+
+@[repr(C)]
+struct IpOptionInformation
+  ttl: U8
+  tos: U8
+  flags: U8
+  options_size: U8
+  options_data: Ptr[U8]?
+end
+
+@[repr(C)]
+struct IcmpEchoReply
+  address: U32
+  status: U32
+  round_trip_time: U32
+  data_size: U16
+  reserved: U16
+  data: Ptr[Void]?
+  options: IpOptionInformation
+end
+
+@[repr(C)]
+struct Ipv6AddressEx
+  sin6_port: U16
+  sin6_flowinfo: U32
+  sin6_addr: StaticArray[U16, 8]
+  sin6_scope_id: U32
+end
+
+@[repr(C)]
+struct Icmpv6EchoReply
+  address: Ipv6AddressEx
+  status: U32
+  round_trip_time: U32
+end
+
+const kind_free: U8 = 0
+const kind_ipv4: U8 = 1
+const kind_ipv6: U8 = 2
+const max_handles: Usize = 32
+const icmp_handle_base: Usize = 0x49430100
+
+struct IcmpSlot
+  kind: U8
+  seq: U32
+end
+
+g_handles: StaticArray[IcmpSlot, 32] = StaticArray[IcmpSlot, 32].zero()
+
+@[nogc]
+def invalid_icmp_handle() -> Ptr[Void]?
+  bitcast[Ptr[Void]?](bitcast[Usize]((-1).to_isize))
+end
+
+@[nogc]
+def index_from_handle(handle: Ptr[Void]?) -> Usize?
+  if handle == nil
+    return nil
+  end
+  v = bitcast[Usize](handle)
+  if v < icmp_handle_base
+    return nil
+  end
+  diff = v - icmp_handle_base
+  if (diff % 4.to_usize) != 0
+    return nil
+  end
+  idx = diff / 4.to_usize
+  if idx >= max_handles or g_handles[idx].kind == kind_free
+    return nil
+  end
+  idx
+end
+
+@[nogc]
+def alloc_handle(kind: U8) -> Ptr[Void]?
+  i: Usize = 0
+  while i < max_handles
+    if g_handles[i].kind == kind_free
+      g_handles[i] = IcmpSlot { kind: kind, seq: 0 }
+      return bitcast[Ptr[Void]?](icmp_handle_base + i * 4.to_usize)
+    end
+    i += 1
+  end
+  invalid_icmp_handle()
+end
+
+@[nogc]
+def is_ipv4_loopback(addr_nbo: U32) -> Bool
+  b0 = (addr_nbo & 0xFF.to_u32).to_u8
+  b0 == 127 or addr_nbo == 0
+end
+
+@[nogc]
+def is_ipv6_loopback(addr: Ptr[U16]) -> Bool
+  i: Usize = 0
+  while i < 7
+    if addr[i] != 0
+      return false
+    end
+    i += 1
+  end
+  last = addr[7]
+  last == 1.to_u16 or last == 0x0100.to_u16
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("IcmpCreateFile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp_create_file() -> Ptr[Void]?
+  alloc_handle(kind_ipv4)
+end
+
+@[export("Icmp6CreateFile")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp6_create_file() -> Ptr[Void]?
+  alloc_handle(kind_ipv6)
+end
+
+@[export("IcmpCloseHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp_close_handle(icmp_handle: Ptr[Void]?) -> I32
+  idx_opt = index_from_handle(icmp_handle)
+  if idx_opt == nil
+    return abi.dll_false
+  end
+  g_handles[idx_opt] = IcmpSlot { kind: kind_free, seq: 0 }
+  abi.dll_true
+end
+
+@[export("IcmpSendEcho")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp_send_echo(
+  icmp_handle: Ptr[Void]?,
+  destination_address: U32,
+  request_data: Ptr[Void]?,
+  request_size: U16,
+  request_options: Ptr[IpOptionInformation]?,
+  reply_buffer: Ptr[Void]?,
+  reply_size: U32,
+  _timeout: U32,
+) -> U32
+  idx_opt = index_from_handle(icmp_handle)
+  if idx_opt == nil or g_handles[idx_opt].kind != kind_ipv4 or reply_buffer == nil
+    return 0
+  end
+  hdr_size = sizeof[IcmpEchoReply]().to_u32
+  if reply_size < hdr_size
+    return 0
+  end
+  g_handles[idx_opt].seq += 1
+  reply = bitcast[Ptr[IcmpEchoReply]](reply_buffer)
+  ttl: U8 = 128
+  tos: U8 = 0
+  flags: U8 = 0
+  if request_options != nil
+    opts = bitcast[Ptr[IpOptionInformation]](request_options)
+    if opts.ttl != 0
+      ttl = opts.ttl
+    end
+    tos = opts.tos
+    flags = opts.flags
+  end
+  zero_opts = IpOptionInformation { ttl: ttl, tos: tos, flags: flags, options_size: 0, options_data: nil }
+
+  if not is_ipv4_loopback(destination_address)
+    reply.* = IcmpEchoReply {
+      address: destination_address, status: ip_dest_host_unreachable, round_trip_time: 0,
+      data_size: 0, reserved: 0, data: nil, options: zero_opts
+    }
+    return 0
+  end
+
+  req_len = request_size.to_u32
+  if reply_size < hdr_size + req_len
+    reply.* = IcmpEchoReply {
+      address: destination_address, status: ip_buf_too_small, round_trip_time: 0,
+      data_size: 0, reserved: 0, data: nil, options: zero_opts
+    }
+    return 0
+  end
+
+  payload_dst = bitcast[Ptr[U8]](bitcast[Usize](reply_buffer) + hdr_size.to_usize)
+  if request_data != nil and request_size > 0
+    fu.copy_bytes(payload_dst, bitcast[Ptr[U8]](request_data), request_size.to_usize)
+  end
+  out_data: Ptr[Void]? = nil
+  if request_size > 0
+    out_data = bitcast[Ptr[Void]?](payload_dst)
+  end
+  reply.* = IcmpEchoReply {
+    address: destination_address, status: ip_success, round_trip_time: 0,
+    data_size: request_size, reserved: 0, data: out_data, options: zero_opts
+  }
+  1
+end
+
+@[export("IcmpSendEcho2")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp_send_echo2(
+  icmp_handle: Ptr[Void]?,
+  _event: Ptr[Void]?,
+  _apc_routine: Ptr[Void]?,
+  _apc_context: Ptr[Void]?,
+  destination_address: U32,
+  request_data: Ptr[Void]?,
+  request_size: U16,
+  request_options: Ptr[IpOptionInformation]?,
+  reply_buffer: Ptr[Void]?,
+  reply_size: U32,
+  timeout: U32,
+) -> U32
+  exp_icmp_send_echo(icmp_handle, destination_address, request_data, request_size, request_options, reply_buffer, reply_size, timeout)
+end
+
+@[export("IcmpSendEcho2Ex")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp_send_echo2_ex(
+  icmp_handle: Ptr[Void]?,
+  event: Ptr[Void]?,
+  apc_routine: Ptr[Void]?,
+  apc_context: Ptr[Void]?,
+  _source_address: U32,
+  destination_address: U32,
+  request_data: Ptr[Void]?,
+  request_size: U16,
+  request_options: Ptr[IpOptionInformation]?,
+  reply_buffer: Ptr[Void]?,
+  reply_size: U32,
+  timeout: U32,
+) -> U32
+  exp_icmp_send_echo2(icmp_handle, event, apc_routine, apc_context, destination_address, request_data, request_size, request_options, reply_buffer, reply_size, timeout)
+end
+
+@[export("Icmp6SendEcho2")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp6_send_echo2(
+  icmp_handle: Ptr[Void]?,
+  _event: Ptr[Void]?,
+  _apc_routine: Ptr[Void]?,
+  _apc_context: Ptr[Void]?,
+  _source_address: Ptr[Void]?,
+  destination_address: Ptr[Ipv6AddressEx]?,
+  request_data: Ptr[Void]?,
+  request_size: U16,
+  _request_options: Ptr[IpOptionInformation]?,
+  reply_buffer: Ptr[Void]?,
+  reply_size: U32,
+  _timeout: U32,
+) -> U32
+  idx_opt = index_from_handle(icmp_handle)
+  if idx_opt == nil or g_handles[idx_opt].kind != kind_ipv6 or destination_address == nil or reply_buffer == nil
+    return 0
+  end
+  hdr_size = sizeof[Icmpv6EchoReply]().to_u32
+  if reply_size < hdr_size
+    return 0
+  end
+  g_handles[idx_opt].seq += 1
+  dst = bitcast[Ptr[Ipv6AddressEx]](destination_address)
+  reply = bitcast[Ptr[Icmpv6EchoReply]](reply_buffer)
+  if not is_ipv6_loopback(&dst.sin6_addr[0])
+    reply.* = Icmpv6EchoReply { address: dst.*, status: ip_dest_host_unreachable, round_trip_time: 0 }
+    return 0
+  end
+  if reply_size < hdr_size + request_size.to_u32
+    reply.* = Icmpv6EchoReply { address: dst.*, status: ip_buf_too_small, round_trip_time: 0 }
+    return 0
+  end
+  reply.* = Icmpv6EchoReply { address: dst.*, status: ip_success, round_trip_time: 0 }
+  if request_data != nil and request_size > 0
+    payload_dst = bitcast[Ptr[U8]](bitcast[Usize](reply_buffer) + hdr_size.to_usize)
+    fu.copy_bytes(payload_dst, bitcast[Ptr[U8]](request_data), request_size.to_usize)
+  end
+  1
+end
+
+@[export("IcmpParseReplies")]
+@[callconv("winapi")]
+@[nogc]
+def exp_icmp_parse_replies(reply_buffer: Ptr[Void]?, reply_size: U32) -> U32
+  if reply_buffer == nil
+    return 0
+  end
+  hdr_size = sizeof[IcmpEchoReply]().to_u32
+  if reply_size < hdr_size
+    return 0
+  end
+  reply = bitcast[Ptr[IcmpEchoReply]](reply_buffer)
+  if reply.status != ip_success or hdr_size + reply.data_size.to_u32 > reply_size
+    return 0
+  end
+  1
+end

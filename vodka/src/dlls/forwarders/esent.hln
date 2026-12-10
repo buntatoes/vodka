@@ -1,0 +1,515 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Extensible Storage Engine (JET Blue) API (esent.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const jet_err_success: I32 = 0
+const jet_err_invalid_parameter: I32 = -1001
+const jet_err_invalid_instance: I32 = -1003
+const jet_err_out_of_memory: I32 = -1011
+const jet_err_already_initialized: I32 = -1030
+const jet_err_invalid_sesid: I32 = -1101
+const jet_err_not_in_transaction: I32 = -1104
+const jet_err_invalid_database_id: I32 = -1201
+const jet_err_database_not_found: I32 = -1203
+const jet_err_database_duplicate: I32 = -1204
+const jet_err_invalid_table_id: I32 = -1310
+
+const max_instances: Usize = 8
+const max_sessions: Usize = 16
+const max_databases: Usize = 16
+const max_tables: Usize = 32
+
+const inst_magic: Usize = 0x4A490000
+const ses_magic: Usize = 0x4A530000
+const db_magic: U32 = 0x4A440000
+const tbl_magic: Usize = 0x4A540000
+
+struct JetInstanceSlot
+  active: Bool
+  initialized: Bool
+  name: StaticArray[U8, 64]
+end
+
+struct JetSessionSlot
+  active: Bool
+  inst_idx: Usize
+  tx_depth: U32
+end
+
+struct JetDbSlot
+  active: Bool
+  opened: Bool
+  ses_idx: Usize
+  path: StaticArray[U8, 128]
+  path_len: Usize
+end
+
+struct JetTableSlot
+  active: Bool
+  ses_idx: Usize
+  db_idx: Usize
+  name: StaticArray[U8, 64]
+end
+
+g_instances: StaticArray[JetInstanceSlot, 8] = StaticArray[JetInstanceSlot, 8].zero()
+g_sessions: StaticArray[JetSessionSlot, 16] = StaticArray[JetSessionSlot, 16].zero()
+g_databases: StaticArray[JetDbSlot, 16] = StaticArray[JetDbSlot, 16].zero()
+g_tables: StaticArray[JetTableSlot, 32] = StaticArray[JetTableSlot, 32].zero()
+
+@[nogc]
+def get_inst_idx(h: Usize) -> Usize?
+  if (h & 0xFFFF0000.to_usize) != inst_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= max_instances or not g_instances[idx].active
+    return nil
+  end
+  idx
+end
+
+@[nogc]
+def get_ses_idx(h: Usize) -> Usize?
+  if (h & 0xFFFF0000.to_usize) != ses_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= max_sessions or not g_sessions[idx].active
+    return nil
+  end
+  idx
+end
+
+@[nogc]
+def get_db_idx(dbid: U32) -> Usize?
+  if (dbid & 0xFFFF0000.to_u32) != db_magic
+    return nil
+  end
+  idx = (dbid & 0xFFFF.to_u32).to_usize
+  if idx >= max_databases or not g_databases[idx].active
+    return nil
+  end
+  idx
+end
+
+@[nogc]
+def get_tbl(h: Usize) -> Ptr[JetTableSlot]?
+  if (h & 0xFFFF0000.to_usize) != tbl_magic
+    return nil
+  end
+  idx = h & 0xFFFF.to_usize
+  if idx >= max_tables or not g_tables[idx].active
+    return nil
+  end
+  &g_tables[idx]
+end
+
+@[nogc]
+def create_instance_common(pinstance: Ptr[Usize]?, name_p: Ptr[U8], name_len: Usize) -> I32
+  if pinstance == nil
+    return jet_err_invalid_parameter
+  end
+  i: Usize = 0
+  while i < max_instances
+    if not g_instances[i].active
+      g_instances[i] = JetInstanceSlot {
+        active: true,
+        initialized: false,
+        name: StaticArray[U8, 64].zero()
+      }
+      _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&g_instances[i].name[0]), 64, bitcast[Ptr[U8]?](name_p), name_len)
+      bitcast[Ptr[Usize]](pinstance).* = inst_magic | i
+      return jet_err_success
+    end
+    i += 1
+  end
+  jet_err_out_of_memory
+end
+
+@[nogc]
+def create_db_common(sesid: Usize, path_p: Ptr[U8], path_len: Usize, pdbid: Ptr[U32]?) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  if pdbid == nil or path_len == 0
+    return jet_err_invalid_parameter
+  end
+  i: Usize = 0
+  while i < max_databases
+    if g_databases[i].active and utf16.eql_ascii_ignore_case(&g_databases[i].path[0], g_databases[i].path_len, path_p, path_len)
+      return jet_err_database_duplicate
+    end
+    i += 1
+  end
+  s_idx = s_opt
+  i = 0
+  while i < max_databases
+    if not g_databases[i].active
+      g_databases[i] = JetDbSlot {
+        active: true,
+        opened: true,
+        ses_idx: s_idx,
+        path: StaticArray[U8, 128].zero(),
+        path_len: 0
+      }
+      g_databases[i].path_len = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&g_databases[i].path[0]), 128, bitcast[Ptr[U8]?](path_p), path_len)
+      bitcast[Ptr[U32]](pdbid).* = db_magic | i.to_u32
+      return jet_err_success
+    end
+    i += 1
+  end
+  jet_err_out_of_memory
+end
+
+@[nogc]
+def open_db_common(sesid: Usize, path_p: Ptr[U8], path_len: Usize, pdbid: Ptr[U32]?) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  if pdbid == nil or path_len == 0
+    return jet_err_invalid_parameter
+  end
+  s_idx = s_opt
+  i: Usize = 0
+  while i < max_databases
+    if g_databases[i].active and utf16.eql_ascii_ignore_case(&g_databases[i].path[0], g_databases[i].path_len, path_p, path_len)
+      g_databases[i].opened = true
+      g_databases[i].ses_idx = s_idx
+      bitcast[Ptr[U32]](pdbid).* = db_magic | i.to_u32
+      return jet_err_success
+    end
+    i += 1
+  end
+  jet_err_database_not_found
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("JetCreateInstanceA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_create_instance_a(pinstance: Ptr[Usize]?, sz_instance_name: Ptr[U8]?) -> I32
+  if sz_instance_name == nil
+    def_name = "DefaultInstance"
+    return create_instance_common(pinstance, def_name.cstr, def_name.len)
+  end
+  p = bitcast[Ptr[U8]](sz_instance_name)
+  create_instance_common(pinstance, p, utf16.len_a(sz_instance_name))
+end
+
+@[export("JetCreateInstanceW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_create_instance_w(pinstance: Ptr[Usize]?, sz_instance_name: Ptr[U16]?) -> I32
+  if sz_instance_name == nil
+    def_name = "DefaultInstance"
+    return create_instance_common(pinstance, def_name.cstr, def_name.len)
+  end
+  abuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  n = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](sz_instance_name), utf16.len_w(sz_instance_name), &abuf[0], 64)
+  create_instance_common(pinstance, &abuf[0], n)
+end
+
+@[export("JetInit")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_init(pinstance: Ptr[Usize]?) -> I32
+  if pinstance == nil
+    return jet_err_invalid_parameter
+  end
+  pinst = bitcast[Ptr[Usize]](pinstance)
+  if pinst.* == 0
+    imp = "ImplicitInstance"
+    rc = create_instance_common(pinstance, imp.cstr, imp.len)
+    if rc != jet_err_success
+      return rc
+    end
+  end
+  idx_opt = get_inst_idx(pinst.*)
+  if idx_opt == nil
+    return jet_err_invalid_instance
+  end
+  idx = idx_opt
+  if g_instances[idx].initialized
+    return jet_err_already_initialized
+  end
+  g_instances[idx].initialized = true
+  jet_err_success
+end
+
+@[export("JetTerm2")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_term2(instance: Usize, _flags: U32) -> I32
+  idx_opt = get_inst_idx(instance)
+  if idx_opt == nil
+    return jet_err_invalid_instance
+  end
+  idx = idx_opt
+  i: Usize = 0
+  while i < max_sessions
+    if g_sessions[i].active and g_sessions[i].inst_idx == idx
+      g_sessions[i].active = false
+    end
+    i += 1
+  end
+  g_instances[idx].active = false
+  g_instances[idx].initialized = false
+  jet_err_success
+end
+
+@[export("JetTerm")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_term(instance: Usize) -> I32
+  exp_jet_term2(instance, 0)
+end
+
+@[export("JetBeginSession")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_begin_session(instance: Usize, psesid: Ptr[Usize]?, _u: Ptr[U8]?, _pw: Ptr[U8]?) -> I32
+  idx_opt = get_inst_idx(instance)
+  if idx_opt == nil or not g_instances[idx_opt].initialized
+    return jet_err_invalid_instance
+  end
+  if psesid == nil
+    return jet_err_invalid_parameter
+  end
+  inst_idx = idx_opt
+  i: Usize = 0
+  while i < max_sessions
+    if not g_sessions[i].active
+      g_sessions[i] = JetSessionSlot { active: true, inst_idx: inst_idx, tx_depth: 0 }
+      bitcast[Ptr[Usize]](psesid).* = ses_magic | i
+      return jet_err_success
+    end
+    i += 1
+  end
+  jet_err_out_of_memory
+end
+
+@[export("JetEndSession")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_end_session(sesid: Usize, _flags: U32) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  s_idx = s_opt
+  i: Usize = 0
+  while i < max_tables
+    if g_tables[i].active and g_tables[i].ses_idx == s_idx
+      g_tables[i].active = false
+    end
+    i += 1
+  end
+  g_sessions[s_idx].active = false
+  jet_err_success
+end
+
+@[export("JetCreateDatabaseA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_create_database_a(
+  sesid: Usize,
+  sz_filename: Ptr[U8]?,
+  _conn: Ptr[U8]?,
+  pdbid: Ptr[U32]?,
+  _grbit: U32,
+) -> I32
+  if sz_filename == nil
+    return jet_err_invalid_parameter
+  end
+  create_db_common(sesid, bitcast[Ptr[U8]](sz_filename), utf16.len_a(sz_filename), pdbid)
+end
+
+@[export("JetCreateDatabaseW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_create_database_w(
+  sesid: Usize,
+  sz_filename: Ptr[U16]?,
+  _conn: Ptr[U16]?,
+  pdbid: Ptr[U32]?,
+  _grbit: U32,
+) -> I32
+  if sz_filename == nil
+    return jet_err_invalid_parameter
+  end
+  abuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  n = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](sz_filename), utf16.len_w(sz_filename), &abuf[0], 128)
+  create_db_common(sesid, &abuf[0], n, pdbid)
+end
+
+@[export("JetOpenDatabaseA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_open_database_a(
+  sesid: Usize,
+  sz_filename: Ptr[U8]?,
+  _conn: Ptr[U8]?,
+  pdbid: Ptr[U32]?,
+  _grbit: U32,
+) -> I32
+  if sz_filename == nil
+    return jet_err_invalid_parameter
+  end
+  open_db_common(sesid, bitcast[Ptr[U8]](sz_filename), utf16.len_a(sz_filename), pdbid)
+end
+
+@[export("JetOpenDatabaseW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_open_database_w(
+  sesid: Usize,
+  sz_filename: Ptr[U16]?,
+  _conn: Ptr[U16]?,
+  pdbid: Ptr[U32]?,
+  _grbit: U32,
+) -> I32
+  if sz_filename == nil
+    return jet_err_invalid_parameter
+  end
+  abuf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+  n = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](sz_filename), utf16.len_w(sz_filename), &abuf[0], 128)
+  open_db_common(sesid, &abuf[0], n, pdbid)
+end
+
+@[export("JetCloseDatabase")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_close_database(sesid: Usize, dbid: U32, _grbit: U32) -> I32
+  if get_ses_idx(sesid) == nil
+    return jet_err_invalid_sesid
+  end
+  d_opt = get_db_idx(dbid)
+  if d_opt == nil
+    return jet_err_invalid_database_id
+  end
+  g_databases[d_opt].opened = false
+  jet_err_success
+end
+
+@[export("JetBeginTransaction")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_begin_transaction(sesid: Usize) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  g_sessions[s_opt].tx_depth += 1
+  jet_err_success
+end
+
+@[export("JetCommitTransaction")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_commit_transaction(sesid: Usize, _grbit: U32) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  s_idx = s_opt
+  if g_sessions[s_idx].tx_depth == 0
+    return jet_err_not_in_transaction
+  end
+  g_sessions[s_idx].tx_depth -= 1
+  jet_err_success
+end
+
+@[export("JetRollback")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_rollback(sesid: Usize, grbit: U32) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  s_idx = s_opt
+  if g_sessions[s_idx].tx_depth == 0
+    return jet_err_not_in_transaction
+  end
+  if (grbit & 0x1.to_u32) != 0
+    g_sessions[s_idx].tx_depth = 0
+  else
+    g_sessions[s_idx].tx_depth -= 1
+  end
+  jet_err_success
+end
+
+@[export("JetOpenTable")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_open_table(
+  sesid: Usize,
+  dbid: U32,
+  sz_table_name: Ptr[U8]?,
+  _pv_param: Ptr[Void]?,
+  _cb_param: U32,
+  _grbit: U32,
+  ptableid: Ptr[Usize]?,
+) -> I32
+  s_opt = get_ses_idx(sesid)
+  if s_opt == nil
+    return jet_err_invalid_sesid
+  end
+  d_opt = get_db_idx(dbid)
+  if d_opt == nil or not g_databases[d_opt].opened
+    return jet_err_invalid_database_id
+  end
+  if sz_table_name == nil or ptableid == nil
+    return jet_err_invalid_parameter
+  end
+  tlen = utf16.len_a(sz_table_name)
+  if tlen == 0
+    return jet_err_invalid_parameter
+  end
+  s_idx = s_opt
+  d_idx = d_opt
+  i: Usize = 0
+  while i < max_tables
+    if not g_tables[i].active
+      g_tables[i] = JetTableSlot {
+        active: true,
+        ses_idx: s_idx,
+        db_idx: d_idx,
+        name: StaticArray[U8, 64].zero()
+      }
+      _ = fu.copy_cstr_slice(bitcast[Ptr[U8]?](&g_tables[i].name[0]), 64, sz_table_name, tlen)
+      bitcast[Ptr[Usize]](ptableid).* = tbl_magic | i
+      return jet_err_success
+    end
+    i += 1
+  end
+  jet_err_out_of_memory
+end
+
+@[export("JetCloseTable")]
+@[callconv("winapi")]
+@[nogc]
+def exp_jet_close_table(sesid: Usize, tableid: Usize) -> I32
+  if get_ses_idx(sesid) == nil
+    return jet_err_invalid_sesid
+  end
+  tbl_opt = get_tbl(tableid)
+  if tbl_opt == nil
+    return jet_err_invalid_table_id
+  end
+  bitcast[Ptr[JetTableSlot]](tbl_opt).active = false
+  jet_err_success
+end

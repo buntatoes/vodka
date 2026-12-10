@@ -1,0 +1,1972 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch Power Management, Restart Manager, UserEnv, Branding,
+# AppHelp, MLang (COM/Codepage), Software Licensing, SFC & WinNLS32 engines.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "sys_services/ss_types" as st
+
+# ============================================================================
+# 1. Power Management (powrprof.dll)
+# ============================================================================
+
+struct PowerValueEntry
+  used: U8
+  scheme: Guid
+  subgroup: Guid
+  setting: Guid
+  ac_value: U32
+  dc_value: U32
+end
+
+struct PowerNotifySlot
+  used: U8
+  flags: U32
+  recipient: Ptr[Void]?
+  setting_guid: Guid
+end
+
+g_power_lock: U32 = 0
+g_active_scheme_inited: U8 = 0
+g_active_scheme_guid: Guid = Guid.zero()
+g_active_legacy_scheme: U32 = 0
+g_scheme_return_pool: StaticArray[Guid, 8] = StaticArray[Guid, 8].zero()
+g_scheme_return_idx: U32 = 0
+g_power_values: StaticArray[PowerValueEntry, 32] = StaticArray[PowerValueEntry, 32].zero()
+g_power_notifies: StaticArray[PowerNotifySlot, 32] = StaticArray[PowerNotifySlot, 32].zero()
+g_global_pwr_policy_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_legacy_scheme_bufs: StaticArray[StaticArray[U8, 256], 4] = StaticArray[StaticArray[U8, 256], 4].zero()
+g_proc_scheme_bufs: StaticArray[StaticArray[U8, 256], 4] = StaticArray[StaticArray[U8, 256], 4].zero()
+
+@[nogc]
+def ensure_active_scheme_locked() -> Void
+  if g_active_scheme_inited == 0
+    g_active_scheme_guid = st.guid_typical_power_savings
+    g_active_scheme_inited = 1
+  end
+end
+
+@[nogc]
+def power_get_capabilities(caps: Ptr[SystemPowerCapabilities]?) -> Bool
+  if caps == nil
+    return false
+  end
+  st.init_system_power_capabilities(bitcast[Ptr[SystemPowerCapabilities]](caps))
+  true
+end
+
+@[nogc]
+def power_call_nt_information(
+  info_level: I32,
+  _in_buf: Ptr[Void]?,
+  _in_len: U32,
+  out_buf: Ptr[Void]?,
+  out_len: U32
+) -> I32
+  if info_level == 4
+    if out_buf == nil or out_len < sizeof[SystemPowerCapabilities]().to_u32
+      return abi.status_buffer_too_small
+    end
+    st.init_system_power_capabilities(bitcast[Ptr[SystemPowerCapabilities]](out_buf))
+    return abi.status_success
+  elsif info_level == 5
+    if out_buf == nil or out_len < sizeof[SystemBatteryState]().to_u32
+      return abi.status_buffer_too_small
+    end
+    st.init_system_battery_state(bitcast[Ptr[SystemBatteryState]](out_buf))
+    return abi.status_success
+  elsif info_level == 11
+    elem_sz = sizeof[ProcessorPowerInformation]().to_u32
+    if out_buf == nil or out_len < elem_sz
+      return abi.status_buffer_too_small
+    end
+    count = (out_len / elem_sz).to_usize
+    arr = bitcast[Ptr[ProcessorPowerInformation]](out_buf)
+    i: Usize = 0
+    while i < count
+      st.init_processor_power_info(&arr[i], i.to_u32)
+      i += 1
+    end
+    return abi.status_success
+  elsif info_level == 12
+    if out_buf == nil or out_len < sizeof[SystemPowerInformation]().to_u32
+      return abi.status_buffer_too_small
+    end
+    st.init_system_power_info(bitcast[Ptr[SystemPowerInformation]](out_buf))
+    return abi.status_success
+  elsif info_level == 16
+    if out_buf == nil or out_len < 4
+      return abi.status_buffer_too_small
+    end
+    bitcast[Ptr[U32]](out_buf).* = 0
+    return abi.status_success
+  end
+  if out_buf != nil and out_len > 0
+    st.zero_u8s(bitcast[Ptr[U8]](out_buf), out_len.to_usize)
+  end
+  abi.status_success
+end
+
+@[nogc]
+def power_get_active_scheme(out_guid: Ptr[Ptr[Guid]?]?) -> U32
+  if out_guid == nil
+    return abi.error_invalid_parameter
+  end
+  abi.spin_lock(&g_power_lock)
+  ensure_active_scheme_locked()
+  idx = (g_scheme_return_idx % 8).to_usize
+  g_scheme_return_idx = g_scheme_return_idx + 1
+  g_scheme_return_pool[idx] = g_active_scheme_guid
+  bitcast[Ptr[Ptr[Guid]?]](out_guid).* = bitcast[Ptr[Guid]?](&g_scheme_return_pool[idx])
+  abi.spin_unlock(&g_power_lock)
+  abi.error_success
+end
+
+@[nogc]
+def power_set_active_scheme(scheme_guid: Ptr[Guid]?) -> U32
+  abi.spin_lock(&g_power_lock)
+  if scheme_guid != nil
+    g = bitcast[Ptr[Guid]](scheme_guid).*
+    g_active_scheme_guid = g
+    g_active_scheme_inited = 1
+    if abi.guid_eql_val(g, st.guid_max_power_savings)
+      g_active_legacy_scheme = 2
+    elsif abi.guid_eql_val(g, st.guid_min_power_savings)
+      g_active_legacy_scheme = 1
+    else
+      g_active_legacy_scheme = 0
+    end
+  else
+    g_active_scheme_guid = st.guid_typical_power_savings
+    g_active_scheme_inited = 1
+    g_active_legacy_scheme = 0
+  end
+  abi.spin_unlock(&g_power_lock)
+  abi.error_success
+end
+
+@[nogc]
+def power_read_value(
+  is_ac: Bool,
+  scheme_guid: Ptr[Guid]?,
+  subgroup_guid: Ptr[Guid]?,
+  setting_guid: Ptr[Guid]?,
+  out_type: Ptr[U32]?,
+  out_buf: Ptr[U8]?,
+  buf_size: Ptr[U32]?
+) -> U32
+  if buf_size == nil
+    return abi.error_invalid_parameter
+  end
+  sz = bitcast[Ptr[U32]](buf_size)
+
+  abi.spin_lock(&g_power_lock)
+  ensure_active_scheme_locked()
+  scheme = g_active_scheme_guid
+  if scheme_guid != nil
+    scheme = bitcast[Ptr[Guid]](scheme_guid).*
+  end
+  sub = Guid.zero()
+  if subgroup_guid != nil
+    sub = bitcast[Ptr[Guid]](subgroup_guid).*
+  end
+  set = Guid.zero()
+  if setting_guid != nil
+    set = bitcast[Ptr[Guid]](setting_guid).*
+  end
+
+  val: U32 = 50
+  if is_ac
+    val = 100
+  end
+  i: Usize = 0
+  while i < 32
+    e = &g_power_values[i]
+    if e.used != 0 and abi.guid_eql_val(e.scheme, scheme) and abi.guid_eql_val(e.subgroup, sub) and abi.guid_eql_val(e.setting, set)
+      if is_ac
+        val = e.ac_value
+      else
+        val = e.dc_value
+      end
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_power_lock)
+
+  if out_type != nil
+    bitcast[Ptr[U32]](out_type).* = 4 # REG_DWORD
+  end
+  if out_buf == nil or sz.* < 4
+    sz.* = 4
+    if out_buf == nil
+      return abi.error_success
+    end
+    return st.error_more_data
+  end
+  st.write_u32_le(bitcast[Ptr[U8]](out_buf), val)
+  sz.* = 4
+  abi.error_success
+end
+
+@[nogc]
+def power_write_value_index(
+  is_ac: Bool,
+  scheme_guid: Ptr[Guid]?,
+  subgroup_guid: Ptr[Guid]?,
+  setting_guid: Ptr[Guid]?,
+  val: U32
+) -> U32
+  abi.spin_lock(&g_power_lock)
+  ensure_active_scheme_locked()
+  scheme = g_active_scheme_guid
+  if scheme_guid != nil
+    scheme = bitcast[Ptr[Guid]](scheme_guid).*
+  end
+  sub = Guid.zero()
+  if subgroup_guid != nil
+    sub = bitcast[Ptr[Guid]](subgroup_guid).*
+  end
+  set = Guid.zero()
+  if setting_guid != nil
+    set = bitcast[Ptr[Guid]](setting_guid).*
+  end
+
+  i: Usize = 0
+  while i < 32
+    e = &g_power_values[i]
+    if e.used != 0 and abi.guid_eql_val(e.scheme, scheme) and abi.guid_eql_val(e.subgroup, sub) and abi.guid_eql_val(e.setting, set)
+      if is_ac
+        e.ac_value = val
+      else
+        e.dc_value = val
+      end
+      abi.spin_unlock(&g_power_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  i = 0
+  while i < 32
+    if g_power_values[i].used == 0
+      ac_v: U32 = 100
+      dc_v: U32 = val
+      if is_ac
+        ac_v = val
+        dc_v = 50
+      end
+      g_power_values[i] = PowerValueEntry.new(1, scheme, sub, set, ac_v, dc_v)
+      abi.spin_unlock(&g_power_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_power_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def power_read_friendly_name(scheme_guid: Ptr[Guid]?, out_buf: Ptr[U8]?, buf_size: Ptr[U32]?) -> U32
+  if buf_size == nil
+    return abi.error_invalid_parameter
+  end
+  sz = bitcast[Ptr[U32]](buf_size)
+  name = "Balanced"
+  if scheme_guid != nil
+    g = bitcast[Ptr[Guid]](scheme_guid).*
+    if abi.guid_eql_val(g, st.guid_max_power_savings)
+      name = "Power saver"
+    elsif abi.guid_eql_val(g, st.guid_min_power_savings)
+      name = "High performance"
+    end
+  end
+  req_bytes = ((name.len + 1) * 2).to_u32
+  if out_buf == nil or sz.* < req_bytes
+    sz.* = req_bytes
+    if out_buf == nil
+      return abi.error_success
+    end
+    return st.error_more_data
+  end
+  wdst = bitcast[Ptr[U16]](out_buf)
+  _ = st.copy_ascii_to_utf16_z(wdst, (req_bytes / 2).to_usize, name)
+  sz.* = req_bytes
+  abi.error_success
+end
+
+@[nogc]
+def power_enumerate(index: U32, out_buf: Ptr[U8]?, buf_size: Ptr[U32]?) -> U32
+  if index >= 3
+    return abi.error_no_more_items
+  end
+  if buf_size == nil
+    return abi.error_invalid_parameter
+  end
+  sz = bitcast[Ptr[U32]](buf_size)
+  req = sizeof[Guid]().to_u32
+  if out_buf == nil or sz.* < req
+    sz.* = req
+    if out_buf == nil
+      return abi.error_success
+    end
+    return st.error_more_data
+  end
+  g = st.guid_typical_power_savings
+  if index == 1
+    g = st.guid_min_power_savings
+  elsif index == 2
+    g = st.guid_max_power_savings
+  end
+  bitcast[Ptr[Guid]](out_buf).* = g
+  sz.* = req
+  abi.error_success
+end
+
+@[nogc]
+def power_register_notification(flags: U32, recipient: Ptr[Void]?, setting_guid: Ptr[Guid]?, out_handle: Ptr[Ptr[Void]?]?) -> U32
+  if out_handle == nil
+    return abi.error_invalid_parameter
+  end
+  sg = Guid.zero()
+  if setting_guid != nil
+    sg = bitcast[Ptr[Guid]](setting_guid).*
+  end
+  abi.spin_lock(&g_power_lock)
+  i: Usize = 0
+  while i < 32
+    if g_power_notifies[i].used == 0
+      g_power_notifies[i] = PowerNotifySlot.new(1, flags, recipient, sg)
+      bitcast[Ptr[Ptr[Void]?]](out_handle).* = bitcast[Ptr[Void]?](0x50570001 + i)
+      abi.spin_unlock(&g_power_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_power_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def power_unregister_notification(handle: Ptr[Void]?) -> U32
+  if handle == nil
+    return abi.error_invalid_handle
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x50570001 or h >= 0x50570021
+    return abi.error_invalid_handle
+  end
+  idx = h - 0x50570001
+  abi.spin_lock(&g_power_lock)
+  if g_power_notifies[idx].used == 0
+    abi.spin_unlock(&g_power_lock)
+    return abi.error_invalid_handle
+  end
+  g_power_notifies[idx].used = 0
+  abi.spin_unlock(&g_power_lock)
+  abi.error_success
+end
+
+@[nogc]
+def power_get_active_legacy_scheme(out_id: Ptr[U32]?) -> Bool
+  if out_id == nil
+    return false
+  end
+  abi.spin_lock(&g_power_lock)
+  bitcast[Ptr[U32]](out_id).* = g_active_legacy_scheme
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_set_active_legacy_scheme(id: U32) -> Bool
+  abi.spin_lock(&g_power_lock)
+  g_active_legacy_scheme = id
+  g_active_scheme_inited = 1
+  if id == 1
+    g_active_scheme_guid = st.guid_min_power_savings
+  elsif id == 2
+    g_active_scheme_guid = st.guid_max_power_savings
+  else
+    g_active_scheme_guid = st.guid_typical_power_savings
+  end
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_read_global_policy(dst: Ptr[Void]?) -> Bool
+  if dst == nil
+    return false
+  end
+  abi.spin_lock(&g_power_lock)
+  st.copy_u8s(bitcast[Ptr[U8]](dst), &g_global_pwr_policy_buf[0], 176)
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_write_global_policy(src: Ptr[Void]?) -> Bool
+  if src == nil
+    return false
+  end
+  abi.spin_lock(&g_power_lock)
+  st.copy_u8s(&g_global_pwr_policy_buf[0], bitcast[Ptr[U8]](src), 176)
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_read_legacy_scheme(id: U32, dst: Ptr[Void]?) -> Bool
+  if dst == nil
+    return false
+  end
+  slot = (id % 4).to_usize
+  abi.spin_lock(&g_power_lock)
+  st.copy_u8s(bitcast[Ptr[U8]](dst), &g_legacy_scheme_bufs[slot][0], 168)
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_write_legacy_scheme(id: U32, src: Ptr[Void]?) -> Bool
+  if src == nil
+    return false
+  end
+  slot = (id % 4).to_usize
+  abi.spin_lock(&g_power_lock)
+  st.copy_u8s(&g_legacy_scheme_bufs[slot][0], bitcast[Ptr[U8]](src), 168)
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_read_proc_scheme(id: U32, dst: Ptr[Void]?) -> Bool
+  if dst == nil
+    return false
+  end
+  slot = (id % 4).to_usize
+  abi.spin_lock(&g_power_lock)
+  st.copy_u8s(bitcast[Ptr[U8]](dst), &g_proc_scheme_bufs[slot][0], 128)
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+@[nogc]
+def power_write_proc_scheme(id: U32, src: Ptr[Void]?) -> Bool
+  if src == nil
+    return false
+  end
+  slot = (id % 4).to_usize
+  abi.spin_lock(&g_power_lock)
+  st.copy_u8s(&g_proc_scheme_bufs[slot][0], bitcast[Ptr[U8]](src), 128)
+  abi.spin_unlock(&g_power_lock)
+  true
+end
+
+# ============================================================================
+# 2. Restart Manager (rstrtmgr.dll)
+# ============================================================================
+
+struct RmSession
+  used: U8
+  shutdown_called: U8
+  restarted_called: U8
+  handle: U32
+  file_count: U32
+  proc_count: U32
+  svc_count: U32
+  filter_count: U32
+  key: StaticArray[U16, 36]
+  procs: StaticArray[RmUniqueProcess, 16]
+end
+
+g_rm_lock: U32 = 0
+g_rm_sessions: StaticArray[RmSession, 16] = StaticArray[RmSession, 16].zero()
+g_rm_next_handle: U32 = 1
+
+@[nogc]
+def write_hex_u32_w(dst: Ptr[U16], val: U32) -> Void
+  hex = "0123456789ABCDEF".cstr
+  i: Usize = 0
+  while i < 8
+    shift = ((7 - i) * 4).to_u32
+    dst[i] = hex[((val >> shift) & 0xF).to_usize].to_u16
+    i += 1
+  end
+end
+
+@[nogc]
+def rm_start_session(p_handle: Ptr[U32]?, flags: U32, str_key: Ptr[U16]?) -> U32
+  if flags != 0 or p_handle == nil or str_key == nil
+    return abi.error_invalid_parameter
+  end
+  abi.spin_lock(&g_rm_lock)
+  i: Usize = 0
+  while i < 16
+    if g_rm_sessions[i].used == 0
+      h = g_rm_next_handle
+      g_rm_next_handle = g_rm_next_handle + 1
+      if g_rm_next_handle == 0
+        g_rm_next_handle = 1
+      end
+      s = &g_rm_sessions[i]
+      s.* = RmSession.zero()
+      s.used = 1
+      s.handle = h
+      write_hex_u32_w(&s.key[0], 0x564F444B)
+      write_hex_u32_w(&s.key[8], h)
+      write_hex_u32_w(&s.key[16], (i + 0x1000).to_u32)
+      write_hex_u32_w(&s.key[24], 0x524D3842)
+      s.key[32] = 0
+      st.copy_u16s(bitcast[Ptr[U16]](str_key), &s.key[0], 33)
+      bitcast[Ptr[U32]](p_handle).* = h
+      abi.spin_unlock(&g_rm_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def rm_join_session(p_handle: Ptr[U32]?, str_key: Ptr[U16]?) -> U32
+  if p_handle == nil or str_key == nil
+    return abi.error_invalid_parameter
+  end
+  k = bitcast[Ptr[U16]](str_key)
+  klen = utf16.len_w(k)
+  abi.spin_lock(&g_rm_lock)
+  i: Usize = 0
+  while i < 16
+    s = &g_rm_sessions[i]
+    if s.used != 0
+      slen = utf16.len_w(&s.key[0])
+      if slen == klen and st.u16_eql(&s.key[0], k, slen)
+        bitcast[Ptr[U32]](p_handle).* = s.handle
+        abi.spin_unlock(&g_rm_lock)
+        return abi.error_success
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  abi.error_invalid_handle
+end
+
+@[nogc]
+def rm_end_session(handle: U32) -> U32
+  abi.spin_lock(&g_rm_lock)
+  i: Usize = 0
+  while i < 16
+    if g_rm_sessions[i].used != 0 and g_rm_sessions[i].handle == handle
+      g_rm_sessions[i].used = 0
+      abi.spin_unlock(&g_rm_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  abi.error_invalid_handle
+end
+
+@[nogc]
+def rm_register_resources(
+  handle: U32,
+  n_files: U32,
+  rgs_files: Ptr[Void]?,
+  n_procs: U32,
+  rg_procs: Ptr[RmUniqueProcess]?,
+  n_svcs: U32,
+  rgs_svcs: Ptr[Void]?
+) -> U32
+  if (n_files > 0 and rgs_files == nil) or (n_procs > 0 and rg_procs == nil) or (n_svcs > 0 and rgs_svcs == nil)
+    return abi.error_invalid_parameter
+  end
+  abi.spin_lock(&g_rm_lock)
+  i: Usize = 0
+  while i < 16
+    s = &g_rm_sessions[i]
+    if s.used != 0 and s.handle == handle
+      s.file_count = s.file_count + n_files
+      s.svc_count = s.svc_count + n_svcs
+      if n_procs > 0
+        procs = bitcast[Ptr[RmUniqueProcess]](rg_procs)
+        k: U32 = 0
+        while k < n_procs
+          if s.proc_count < 16
+            s.procs[s.proc_count.to_usize] = procs[k.to_usize]
+            s.proc_count += 1
+          end
+          k += 1
+        end
+      end
+      abi.spin_unlock(&g_rm_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  abi.error_invalid_handle
+end
+
+@[nogc]
+def rm_get_list(
+  handle: U32,
+  pn_needed: Ptr[U32]?,
+  pn_info: Ptr[U32]?,
+  rg_apps: Ptr[RmProcessInfo]?,
+  reboot_reasons: Ptr[U32]?
+) -> U32
+  if pn_needed == nil or pn_info == nil
+    return abi.error_invalid_parameter
+  end
+  needed = bitcast[Ptr[U32]](pn_needed)
+  cnt = bitcast[Ptr[U32]](pn_info)
+  if reboot_reasons != nil
+    bitcast[Ptr[U32]](reboot_reasons).* = 0
+  end
+  abi.spin_lock(&g_rm_lock)
+  i: Usize = 0
+  while i < 16
+    s = &g_rm_sessions[i]
+    if s.used != 0 and s.handle == handle
+      needed.* = s.proc_count
+      if s.proc_count == 0
+        cnt.* = 0
+        abi.spin_unlock(&g_rm_lock)
+        return abi.error_success
+      end
+      if rg_apps == nil or cnt.* < s.proc_count
+        cnt.* = 0
+        abi.spin_unlock(&g_rm_lock)
+        return st.error_more_data
+      end
+      out = bitcast[Ptr[RmProcessInfo]](rg_apps)
+      st_code: U32 = 1
+      if s.shutdown_called != 0 and s.restarted_called == 0
+        st_code = 2
+      end
+      k: Usize = 0
+      while k < s.proc_count.to_usize
+        out[k] = RmProcessInfo.zero()
+        out[k].process = s.procs[k]
+        out[k].application_type = 3
+        out[k].app_status = st_code
+        out[k].ts_session_id = 1
+        out[k].b_restartable = 1
+        _ = st.copy_ascii_to_utf16_z(&out[k].str_app_name[0], 256, "Registered Process")
+        k += 1
+      end
+      cnt.* = s.proc_count
+      abi.spin_unlock(&g_rm_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  abi.error_invalid_handle
+end
+
+@[nogc]
+def rm_shutdown(handle: U32, _flags: U32, status_cb: Ptr[Void]?) -> U32
+  abi.spin_lock(&g_rm_lock)
+  found = false
+  i: Usize = 0
+  while i < 16
+    if g_rm_sessions[i].used != 0 and g_rm_sessions[i].handle == handle
+      g_rm_sessions[i].shutdown_called = 1
+      g_rm_sessions[i].restarted_called = 0
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  if !found
+    return abi.error_invalid_handle
+  end
+  if status_cb != nil
+    cb_fn = bitcast[@[nogc] @[callconv("winapi")] Fn(U32) -> Void](status_cb)
+    cb_fn(100)
+  end
+  abi.error_success
+end
+
+@[nogc]
+def rm_restart(handle: U32, _flags: U32, status_cb: Ptr[Void]?) -> U32
+  abi.spin_lock(&g_rm_lock)
+  found = false
+  i: Usize = 0
+  while i < 16
+    if g_rm_sessions[i].used != 0 and g_rm_sessions[i].handle == handle
+      g_rm_sessions[i].restarted_called = 1
+      found = true
+      break
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  if !found
+    return abi.error_invalid_handle
+  end
+  if status_cb != nil
+    cb_fn = bitcast[@[nogc] @[callconv("winapi")] Fn(U32) -> Void](status_cb)
+    cb_fn(100)
+  end
+  abi.error_success
+end
+
+@[nogc]
+def rm_modify_filter(handle: U32, add: Bool) -> U32
+  abi.spin_lock(&g_rm_lock)
+  i: Usize = 0
+  while i < 16
+    if g_rm_sessions[i].used != 0 and g_rm_sessions[i].handle == handle
+      if add
+        g_rm_sessions[i].filter_count += 1
+      elsif g_rm_sessions[i].filter_count > 0
+        g_rm_sessions[i].filter_count -= 1
+      end
+      abi.spin_unlock(&g_rm_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_rm_lock)
+  abi.error_invalid_handle
+end
+
+# ============================================================================
+# 3. UserEnv, Branding, AppHelp, MLang, Licensing, SFC, WinNLS32
+# ============================================================================
+
+struct EnvBlockSlot
+  used: U8
+  data: StaticArray[U16, 1024]
+end
+
+g_env_lock: U32 = 0
+g_env_blocks: StaticArray[EnvBlockSlot, 16] = StaticArray[EnvBlockSlot, 16].zero()
+
+@[nogc]
+def env_append_kv_w(buf: Ptr[U16], cap: Usize, pos: Ptr[Usize], k: String, v: String) -> Void
+  needed = k.len + 1 + v.len + 1
+  p = pos.*
+  if p + needed + 1 >= cap
+    return
+  end
+  i: Usize = 0
+  while i < k.len
+    buf[p] = k.cstr[i].to_u16
+    p += 1
+    i += 1
+  end
+  buf[p] = 61 # '='
+  p += 1
+  i = 0
+  while i < v.len
+    buf[p] = v.cstr[i].to_u16
+    p += 1
+    i += 1
+  end
+  buf[p] = 0
+  p += 1
+  pos.* = p
+end
+
+@[nogc]
+def userenv_create_block(out_env: Ptr[Ptr[Void]?]?) -> Bool
+  if out_env == nil
+    return false
+  end
+  abi.spin_lock(&g_env_lock)
+  i: Usize = 0
+  while i < 16
+    if g_env_blocks[i].used == 0
+      g_env_blocks[i].used = 1
+      pos: Usize = 0
+      buf = &g_env_blocks[i].data[0]
+      env_append_kv_w(buf, 1024, &pos, "ALLUSERSPROFILE", "C:\\ProgramData")
+      env_append_kv_w(buf, 1024, &pos, "APPDATA", "C:\\Users\\Vodka\\AppData\\Roaming")
+      env_append_kv_w(buf, 1024, &pos, "COMPUTERNAME", "VODKA")
+      env_append_kv_w(buf, 1024, &pos, "HOMEDRIVE", "C:")
+      env_append_kv_w(buf, 1024, &pos, "HOMEPATH", "\\Users\\Vodka")
+      env_append_kv_w(buf, 1024, &pos, "LOCALAPPDATA", "C:\\Users\\Vodka\\AppData\\Local")
+      env_append_kv_w(buf, 1024, &pos, "OS", "Windows_NT")
+      env_append_kv_w(buf, 1024, &pos, "PROGRAMDATA", "C:\\ProgramData")
+      env_append_kv_w(buf, 1024, &pos, "PROGRAMFILES", "C:\\Program Files")
+      env_append_kv_w(buf, 1024, &pos, "SYSTEMDRIVE", "C:")
+      env_append_kv_w(buf, 1024, &pos, "SYSTEMROOT", "C:\\Windows")
+      env_append_kv_w(buf, 1024, &pos, "TEMP", "C:\\Users\\Vodka\\AppData\\Local\\Temp")
+      env_append_kv_w(buf, 1024, &pos, "TMP", "C:\\Users\\Vodka\\AppData\\Local\\Temp")
+      env_append_kv_w(buf, 1024, &pos, "USERDOMAIN", "VODKA")
+      env_append_kv_w(buf, 1024, &pos, "USERNAME", "Vodka")
+      env_append_kv_w(buf, 1024, &pos, "USERPROFILE", "C:\\Users\\Vodka")
+      env_append_kv_w(buf, 1024, &pos, "WINDIR", "C:\\Windows")
+      buf[pos] = 0
+      bitcast[Ptr[Ptr[Void]?]](out_env).* = bitcast[Ptr[Void]?](buf)
+      abi.spin_unlock(&g_env_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_env_lock)
+  false
+end
+
+@[nogc]
+def userenv_destroy_block(env_ptr: Ptr[Void]?) -> Bool
+  if env_ptr == nil
+    return false
+  end
+  addr = bitcast[Usize](env_ptr)
+  abi.spin_lock(&g_env_lock)
+  i: Usize = 0
+  while i < 16
+    if g_env_blocks[i].used != 0 and bitcast[Usize](&g_env_blocks[i].data[0]) == addr
+      g_env_blocks[i].used = 0
+      abi.spin_unlock(&g_env_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_env_lock)
+  false
+end
+
+@[nogc]
+def env_eq_a(name: Ptr[U8], len: Usize, key: String) -> Bool
+  utf16.eql_ascii_ignore_case(name, len, key.cstr, key.len)
+end
+
+@[nogc]
+def lookup_env_var_a(name: Ptr[U8], len: Usize) -> String
+  if env_eq_a(name, len, "ALLUSERSPROFILE")
+    return "C:\\ProgramData"
+  elsif env_eq_a(name, len, "APPDATA")
+    return "C:\\Users\\Vodka\\AppData\\Roaming"
+  elsif env_eq_a(name, len, "COMPUTERNAME") or env_eq_a(name, len, "USERDOMAIN")
+    return "VODKA"
+  elsif env_eq_a(name, len, "HOMEDRIVE") or env_eq_a(name, len, "SYSTEMDRIVE")
+    return "C:"
+  elsif env_eq_a(name, len, "HOMEPATH")
+    return "\\Users\\Vodka"
+  elsif env_eq_a(name, len, "LOCALAPPDATA")
+    return "C:\\Users\\Vodka\\AppData\\Local"
+  elsif env_eq_a(name, len, "OS")
+    return "Windows_NT"
+  elsif env_eq_a(name, len, "PROGRAMDATA")
+    return "C:\\ProgramData"
+  elsif env_eq_a(name, len, "PROGRAMFILES")
+    return "C:\\Program Files"
+  elsif env_eq_a(name, len, "SYSTEMROOT") or env_eq_a(name, len, "WINDIR")
+    return "C:\\Windows"
+  elsif env_eq_a(name, len, "TEMP") or env_eq_a(name, len, "TMP")
+    return "C:\\Users\\Vodka\\AppData\\Local\\Temp"
+  elsif env_eq_a(name, len, "USERNAME")
+    return "Vodka"
+  elsif env_eq_a(name, len, "USERPROFILE")
+    return "C:\\Users\\Vodka"
+  end
+  ""
+end
+
+@[nogc]
+def userenv_expand_a(src_ptr: Ptr[U8]?, dst_ptr: Ptr[U8]?, dst_size: U32) -> Bool
+  if src_ptr == nil or dst_ptr == nil or dst_size == 0
+    return false
+  end
+  src = bitcast[Ptr[U8]](src_ptr)
+  dst = bitcast[Ptr[U8]](dst_ptr)
+  src_len = utf16.len_a(src)
+  max_out = (dst_size - 1).to_usize
+  out_i: Usize = 0
+  i: Usize = 0
+  while i < src_len and out_i < max_out
+    expanded = false
+    if src[i] == 37 # '%'
+      end_i = i + 1
+      while end_i < src_len and src[end_i] != 37
+        end_i += 1
+      end
+      if end_i < src_len and end_i > i + 1
+        val = lookup_env_var_a(&src[i + 1], end_i - i - 1)
+        if val.len > 0
+          n = st.min_usize(val.len, max_out - out_i)
+          st.copy_u8s(&dst[out_i], val.cstr, n)
+          out_i += n
+          i = end_i + 1
+          expanded = true
+        end
+      end
+    end
+    if !expanded
+      dst[out_i] = src[i]
+      out_i += 1
+      i += 1
+    end
+  end
+  dst[out_i] = 0
+  true
+end
+
+@[nogc]
+def userenv_expand_w(src_ptr: Ptr[U16]?, dst_ptr: Ptr[U16]?, dst_size: U32) -> Bool
+  if src_ptr == nil or dst_ptr == nil or dst_size == 0
+    return false
+  end
+  src = bitcast[Ptr[U16]](src_ptr)
+  dst = bitcast[Ptr[U16]](dst_ptr)
+  src_len = utf16.len_w(src)
+  max_out = (dst_size - 1).to_usize
+  name_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  out_i: Usize = 0
+  i: Usize = 0
+  while i < src_len and out_i < max_out
+    expanded = false
+    if src[i] == 37 # '%'
+      end_i = i + 1
+      while end_i < src_len and src[end_i] != 37
+        end_i += 1
+      end
+      if end_i < src_len and end_i > i + 1 and (end_i - i - 1) <= 64
+        nlen = end_i - i - 1
+        ok = true
+        k: Usize = 0
+        while k < nlen
+          if src[i + 1 + k] >= 0x80
+            ok = false
+            break
+          end
+          name_buf[k] = src[i + 1 + k].to_u8
+          k += 1
+        end
+        if ok
+          val = lookup_env_var_a(&name_buf[0], nlen)
+          if val.len > 0
+            n = st.min_usize(val.len, max_out - out_i)
+            k = 0
+            while k < n
+              dst[out_i + k] = val.cstr[k].to_u16
+              k += 1
+            end
+            out_i += n
+            i = end_i + 1
+            expanded = true
+          end
+        end
+      end
+    end
+    if !expanded
+      dst[out_i] = src[i]
+      out_i += 1
+      i += 1
+    end
+  end
+  dst[out_i] = 0
+  true
+end
+
+# --- Branding (winbrand.dll) ---
+g_brand_lock: U32 = 0
+g_brand_pool: StaticArray[StaticArray[U16, 256], 8] = StaticArray[StaticArray[U16, 256], 8].zero()
+g_brand_idx: U32 = 0
+
+@[nogc]
+def match_brand_token(w: Ptr[U16], rem: Usize, tok: String) -> Bool
+  if rem < tok.len
+    return false
+  end
+  utf16.eql_utf16_ignore_case_ascii(w, tok.len, tok.cstr, tok.len)
+end
+
+@[nogc]
+def copy_lit_to_w(dst: Ptr[U16], out_i: Ptr[Usize], max_out: Usize, rep: String) -> Void
+  n = st.min_usize(rep.len, max_out - out_i.*)
+  k: Usize = 0
+  while k < n
+    dst[out_i.* + k] = rep.cstr[k].to_u16
+    k += 1
+  end
+  out_i.* = out_i.* + n
+end
+
+@[nogc]
+def branding_format_string(fmt_ptr: Ptr[U16]?) -> Ptr[U16]?
+  if fmt_ptr == nil
+    return nil
+  end
+  fmt = bitcast[Ptr[U16]](fmt_ptr)
+  fmt_len = utf16.len_w(fmt)
+  abi.spin_lock(&g_brand_lock)
+  slot = (g_brand_idx % 8).to_usize
+  g_brand_idx += 1
+  dst = &g_brand_pool[slot][0]
+  max_out: Usize = 255
+  out_i: Usize = 0
+  i: Usize = 0
+  while i < fmt_len and out_i < max_out
+    matched = false
+    if fmt[i] == 37
+      rem = fmt_len - i
+      if match_brand_token(&fmt[i], rem, "%WINDOWS_LONG%")
+        copy_lit_to_w(dst, &out_i, max_out, "Windows 10 Pro")
+        i += 14
+        matched = true
+      elsif match_brand_token(&fmt[i], rem, "%WINDOWS_SHORT%")
+        copy_lit_to_w(dst, &out_i, max_out, "Windows")
+        i += 15
+        matched = true
+      elsif match_brand_token(&fmt[i], rem, "%WINDOWS_PRODUCT%")
+        copy_lit_to_w(dst, &out_i, max_out, "Windows 10")
+        i += 17
+        matched = true
+      elsif match_brand_token(&fmt[i], rem, "%WINDOWS_GENERIC%")
+        copy_lit_to_w(dst, &out_i, max_out, "Windows")
+        i += 17
+        matched = true
+      elsif match_brand_token(&fmt[i], rem, "%MICROSOFT_COMPANYNAME%")
+        copy_lit_to_w(dst, &out_i, max_out, "Microsoft Corporation")
+        i += 23
+        matched = true
+      elsif match_brand_token(&fmt[i], rem, "%WINDOWS_COPYRIGHT%")
+        copy_lit_to_w(dst, &out_i, max_out, "Copyright (c) Microsoft Corporation")
+        i += 19
+        matched = true
+      end
+    end
+    if !matched
+      dst[out_i] = fmt[i]
+      out_i += 1
+      i += 1
+    end
+  end
+  dst[out_i] = 0
+  abi.spin_unlock(&g_brand_lock)
+  bitcast[Ptr[U16]?](dst)
+end
+
+# --- AppHelp SDB Pool (apphelp.dll) ---
+struct SdbSlot
+  used: U8
+  flags: U32
+  path: StaticArray[U16, 128]
+end
+
+g_sdb_lock: U32 = 0
+g_sdb_slots: StaticArray[SdbSlot, 16] = StaticArray[SdbSlot, 16].zero()
+g_perm_layer_buf: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+
+@[nogc]
+def sdb_init_database(flags: U32, path: Ptr[U16]?) -> Ptr[Void]?
+  abi.spin_lock(&g_sdb_lock)
+  i: Usize = 0
+  while i < 16
+    if g_sdb_slots[i].used == 0
+      g_sdb_slots[i] = SdbSlot.zero()
+      g_sdb_slots[i].used = 1
+      g_sdb_slots[i].flags = flags
+      if path != nil
+        _ = st.copy_utf16_z(&g_sdb_slots[i].path[0], 128, bitcast[Ptr[U16]](path), utf16.len_w(path))
+      end
+      abi.spin_unlock(&g_sdb_lock)
+      return bitcast[Ptr[Void]?](0x53440001 + i)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_sdb_lock)
+  nil
+end
+
+@[nogc]
+def sdb_release_database(handle: Ptr[Void]?) -> Void
+  if handle == nil
+    return
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x53440001 or h >= 0x53440011
+    return
+  end
+  abi.spin_lock(&g_sdb_lock)
+  g_sdb_slots[h - 0x53440001].used = 0
+  abi.spin_unlock(&g_sdb_lock)
+end
+
+@[nogc]
+def sdb_is_valid(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x53440001 or h >= 0x53440011
+    return false
+  end
+  abi.spin_lock(&g_sdb_lock)
+  res = g_sdb_slots[h - 0x53440001].used != 0
+  abi.spin_unlock(&g_sdb_lock)
+  res
+end
+
+@[nogc]
+def sdb_set_perm_layer(layers: Ptr[U16]?) -> Bool
+  abi.spin_lock(&g_sdb_lock)
+  if layers != nil
+    _ = st.copy_utf16_z(&g_perm_layer_buf[0], 256, bitcast[Ptr[U16]](layers), utf16.len_w(layers))
+  else
+    g_perm_layer_buf[0] = 0
+  end
+  abi.spin_unlock(&g_sdb_lock)
+  true
+end
+
+@[nogc]
+def sdb_get_perm_layer(dst: Ptr[U16]?, size_bytes: Ptr[U32]?) -> Bool
+  if size_bytes == nil
+    return false
+  end
+  sz = bitcast[Ptr[U32]](size_bytes)
+  abi.spin_lock(&g_sdb_lock)
+  len = utf16.len_w(&g_perm_layer_buf[0])
+  req = ((len + 1) * 2).to_u32
+  if dst == nil or sz.* < req
+    sz.* = req
+    abi.spin_unlock(&g_sdb_lock)
+    return false
+  end
+  st.copy_u16s(bitcast[Ptr[U16]](dst), &g_perm_layer_buf[0], len + 1)
+  sz.* = req
+  abi.spin_unlock(&g_sdb_lock)
+  true
+end
+
+# --- MLang Locale & CodePage Engine (mlang.dll) ---
+struct RfcLcidEntry
+  lcid: U32
+  tag: String
+end
+
+@[nogc]
+def rfc_lookup_lcid_by_idx(i: Usize) -> RfcLcidEntry
+  if i == 0
+    return RfcLcidEntry.new(0x0409, "en-us")
+  elsif i == 1
+    return RfcLcidEntry.new(0x0809, "en-gb")
+  elsif i == 2
+    return RfcLcidEntry.new(0x0009, "en")
+  elsif i == 3
+    return RfcLcidEntry.new(0x040C, "fr-fr")
+  elsif i == 4
+    return RfcLcidEntry.new(0x000C, "fr")
+  elsif i == 5
+    return RfcLcidEntry.new(0x0407, "de-de")
+  elsif i == 6
+    return RfcLcidEntry.new(0x0007, "de")
+  elsif i == 7
+    return RfcLcidEntry.new(0x0C0A, "es-es")
+  elsif i == 8
+    return RfcLcidEntry.new(0x040A, "es-es")
+  elsif i == 9
+    return RfcLcidEntry.new(0x000A, "es")
+  elsif i == 10
+    return RfcLcidEntry.new(0x0410, "it-it")
+  elsif i == 11
+    return RfcLcidEntry.new(0x0411, "ja-jp")
+  elsif i == 12
+    return RfcLcidEntry.new(0x0011, "ja")
+  elsif i == 13
+    return RfcLcidEntry.new(0x0412, "ko-kr")
+  elsif i == 14
+    return RfcLcidEntry.new(0x0012, "ko")
+  elsif i == 15
+    return RfcLcidEntry.new(0x0804, "zh-cn")
+  elsif i == 16
+    return RfcLcidEntry.new(0x0404, "zh-tw")
+  elsif i == 17
+    return RfcLcidEntry.new(0x0419, "ru-ru")
+  elsif i == 18
+    return RfcLcidEntry.new(0x0416, "pt-br")
+  elsif i == 19
+    return RfcLcidEntry.new(0x0816, "pt-pt")
+  elsif i == 20
+    return RfcLcidEntry.new(0x0413, "nl-nl")
+  elsif i == 21
+    return RfcLcidEntry.new(0x0415, "pl-pl")
+  elsif i == 22
+    return RfcLcidEntry.new(0x041D, "sv-se")
+  elsif i == 23
+    return RfcLcidEntry.new(0x041F, "tr-tr")
+  elsif i == 24
+    return RfcLcidEntry.new(0x0401, "ar-sa")
+  elsif i == 25
+    return RfcLcidEntry.new(0x040D, "he-il")
+  elsif i == 26
+    return RfcLcidEntry.new(0x0405, "cs-cz")
+  elsif i == 27
+    return RfcLcidEntry.new(0x0406, "da-dk")
+  elsif i == 28
+    return RfcLcidEntry.new(0x040B, "fi-fi")
+  elsif i == 29
+    return RfcLcidEntry.new(0x0408, "el-gr")
+  elsif i == 30
+    return RfcLcidEntry.new(0x040E, "hu-hu")
+  elsif i == 31
+    return RfcLcidEntry.new(0x0414, "nb-no")
+  elsif i == 32
+    return RfcLcidEntry.new(0x0422, "uk-ua")
+  elsif i == 33
+    return RfcLcidEntry.new(0x042A, "vi-vn")
+  end
+  RfcLcidEntry.new(0x041E, "th-th")
+end
+
+@[nogc]
+def mlang_find_tag_for_lcid(lcid: U32) -> String
+  i: Usize = 0
+  while i < 35
+    e = rfc_lookup_lcid_by_idx(i)
+    if e.lcid == lcid
+      return e.tag
+    end
+    i += 1
+  end
+  primary = lcid & 0x3FF
+  i = 0
+  while i < 35
+    e = rfc_lookup_lcid_by_idx(i)
+    if (e.lcid & 0x3FF) == primary
+      return e.tag
+    end
+    i += 1
+  end
+  ""
+end
+
+@[nogc]
+def mlang_lcid_to_rfc1766_a(lcid: U32, dst: Ptr[U8]?, nchar: I32) -> I32
+  if dst == nil or nchar <= 0
+    return abi.e_invalidarg
+  end
+  tag = mlang_find_tag_for_lcid(lcid)
+  if tag.len == 0
+    return abi.e_fail
+  end
+  _ = st.copy_ascii_lit_z(bitcast[Ptr[U8]](dst), nchar.to_usize, tag)
+  abi.s_ok
+end
+
+@[nogc]
+def mlang_lcid_to_rfc1766_w(lcid: U32, dst: Ptr[U16]?, nchar: I32) -> I32
+  if dst == nil or nchar <= 0
+    return abi.e_invalidarg
+  end
+  tag = mlang_find_tag_for_lcid(lcid)
+  if tag.len == 0
+    return abi.e_fail
+  end
+  _ = st.copy_ascii_to_utf16_z(bitcast[Ptr[U16]](dst), nchar.to_usize, tag)
+  abi.s_ok
+end
+
+@[nogc]
+def mlang_rfc1766_to_lcid_a(out_lcid: Ptr[U32]?, rfc: Ptr[U8]?) -> I32
+  if out_lcid == nil or rfc == nil
+    return abi.e_invalidarg
+  end
+  s = bitcast[Ptr[U8]](rfc)
+  slen = utf16.len_a(s)
+  i: Usize = 0
+  while i < 35
+    e = rfc_lookup_lcid_by_idx(i)
+    if utf16.eql_ascii_ignore_case(s, slen, e.tag.cstr, e.tag.len)
+      bitcast[Ptr[U32]](out_lcid).* = e.lcid
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.e_fail
+end
+
+@[nogc]
+def mlang_rfc1766_to_lcid_w(out_lcid: Ptr[U32]?, rfc: Ptr[U16]?) -> I32
+  if out_lcid == nil or rfc == nil
+    return abi.e_invalidarg
+  end
+  s = bitcast[Ptr[U16]](rfc)
+  slen = utf16.len_w(s)
+  i: Usize = 0
+  while i < 35
+    e = rfc_lookup_lcid_by_idx(i)
+    if utf16.eql_utf16_ignore_case_ascii(s, slen, e.tag.cstr, e.tag.len)
+      bitcast[Ptr[U32]](out_lcid).* = e.lcid
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.e_fail
+end
+
+@[nogc]
+def mlang_multi_byte_to_unicode(
+  mode: Ptr[U32]?,
+  encoding: U32,
+  src_ptr: Ptr[U8]?,
+  src_size_ptr: Ptr[I32]?,
+  dst_ptr: Ptr[U16]?,
+  dst_size_ptr: Ptr[I32]?
+) -> I32
+  if mode != nil
+    bitcast[Ptr[U32]](mode).* = 0
+  end
+  if src_ptr == nil or dst_size_ptr == nil
+    return abi.e_invalidarg
+  end
+  src = bitcast[Ptr[U8]](src_ptr)
+  dst_sz_p = bitcast[Ptr[I32]](dst_size_ptr)
+  src_len: Usize = 0
+  if src_size_ptr != nil
+    sp = bitcast[Ptr[I32]](src_size_ptr)
+    if sp.* < 0
+      src_len = utf16.len_a(src)
+      sp.* = src_len.to_i32
+    else
+      src_len = sp.*.to_usize
+    end
+  end
+
+  if encoding == 65001
+    out_len: Usize = 0
+    i: Usize = 0
+    max_dst: Usize = 0x7FFFFFFF
+    if dst_ptr != nil and dst_sz_p.* > 0
+      max_dst = dst_sz_p.*.to_usize
+    end
+    while i < src_len
+      b0 = src[i].to_u32
+      cp: U32 = 0xFFFD
+      adv: Usize = 1
+      if b0 < 0x80
+        cp = b0
+      elsif (b0 & 0xE0) == 0xC0 and i + 1 < src_len
+        cp = ((b0 & 0x1F) << 6) | (src[i + 1].to_u32 & 0x3F)
+        adv = 2
+      elsif (b0 & 0xF0) == 0xE0 and i + 2 < src_len
+        cp = ((b0 & 0x0F) << 12) | ((src[i + 1].to_u32 & 0x3F) << 6) | (src[i + 2].to_u32 & 0x3F)
+        adv = 3
+      elsif (b0 & 0xF8) == 0xF0 and i + 3 < src_len
+        cp = ((b0 & 0x07) << 18) | ((src[i + 1].to_u32 & 0x3F) << 12) | ((src[i + 2].to_u32 & 0x3F) << 6) | (src[i + 3].to_u32 & 0x3F)
+        adv = 4
+      end
+      if cp < 0x10000
+        if dst_ptr != nil
+          if out_len >= max_dst
+            break
+          end
+          bitcast[Ptr[U16]](dst_ptr)[out_len] = cp.to_u16
+        end
+        out_len += 1
+      else
+        sub = cp - 0x10000
+        if dst_ptr != nil
+          if out_len + 1 >= max_dst
+            break
+          end
+          d = bitcast[Ptr[U16]](dst_ptr)
+          d[out_len] = (0xD800 + (sub >> 10)).to_u16
+          d[out_len + 1] = (0xDC00 + (sub & 0x3FF)).to_u16
+        end
+        out_len += 2
+      end
+      i += adv
+    end
+    if src_size_ptr != nil
+      bitcast[Ptr[I32]](src_size_ptr).* = i.to_i32
+    end
+    dst_sz_p.* = out_len.to_i32
+    return abi.s_ok
+  end
+
+  count = src_len
+  if dst_ptr != nil and dst_sz_p.* >= 0
+    count = st.min_usize(src_len, dst_sz_p.*.to_usize)
+  end
+  if dst_ptr != nil
+    d = bitcast[Ptr[U16]](dst_ptr)
+    k: Usize = 0
+    while k < count
+      d[k] = src[k].to_u16
+      k += 1
+    end
+  end
+  if src_size_ptr != nil
+    bitcast[Ptr[I32]](src_size_ptr).* = count.to_i32
+  end
+  dst_sz_p.* = count.to_i32
+  abi.s_ok
+end
+
+@[nogc]
+def mlang_unicode_to_multi_byte(
+  mode: Ptr[U32]?,
+  encoding: U32,
+  src_ptr: Ptr[U16]?,
+  src_size_ptr: Ptr[I32]?,
+  dst_ptr: Ptr[U8]?,
+  dst_size_ptr: Ptr[I32]?
+) -> I32
+  if mode != nil
+    bitcast[Ptr[U32]](mode).* = 0
+  end
+  if src_ptr == nil or dst_size_ptr == nil
+    return abi.e_invalidarg
+  end
+  src = bitcast[Ptr[U16]](src_ptr)
+  dst_sz_p = bitcast[Ptr[I32]](dst_size_ptr)
+  src_len: Usize = 0
+  if src_size_ptr != nil
+    sp = bitcast[Ptr[I32]](src_size_ptr)
+    if sp.* < 0
+      src_len = utf16.len_w(src)
+      sp.* = src_len.to_i32
+    else
+      src_len = sp.*.to_usize
+    end
+  end
+
+  if encoding == 65001
+    out_len: Usize = 0
+    i: Usize = 0
+    max_dst: Usize = 0x7FFFFFFF
+    if dst_ptr != nil and dst_sz_p.* > 0
+      max_dst = dst_sz_p.*.to_usize
+    end
+    enc: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
+    while i < src_len
+      cp = src[i].to_u32
+      adv: Usize = 1
+      if cp >= 0xD800 and cp <= 0xDBFF and i + 1 < src_len
+        next_u = src[i + 1].to_u32
+        if next_u >= 0xDC00 and next_u <= 0xDFFF
+          cp = 0x10000 + (((cp - 0xD800) << 10) | (next_u - 0xDC00))
+          adv = 2
+        end
+      end
+      n: Usize = 0
+      if cp < 0x80
+        enc[0] = cp.to_u8
+        n = 1
+      elsif cp < 0x800
+        enc[0] = (0xC0 | (cp >> 6)).to_u8
+        enc[1] = (0x80 | (cp & 0x3F)).to_u8
+        n = 2
+      elsif cp < 0x10000
+        enc[0] = (0xE0 | (cp >> 12)).to_u8
+        enc[1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+        enc[2] = (0x80 | (cp & 0x3F)).to_u8
+        n = 3
+      else
+        enc[0] = (0xF0 | (cp >> 18)).to_u8
+        enc[1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8
+        enc[2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+        enc[3] = (0x80 | (cp & 0x3F)).to_u8
+        n = 4
+      end
+      if dst_ptr != nil
+        if out_len + n > max_dst
+          break
+        end
+        st.copy_u8s(&bitcast[Ptr[U8]](dst_ptr)[out_len], &enc[0], n)
+      end
+      out_len += n
+      i += adv
+    end
+    if src_size_ptr != nil
+      bitcast[Ptr[I32]](src_size_ptr).* = i.to_i32
+    end
+    dst_sz_p.* = out_len.to_i32
+    return abi.s_ok
+  end
+
+  count = src_len
+  if dst_ptr != nil and dst_sz_p.* >= 0
+    count = st.min_usize(src_len, dst_sz_p.*.to_usize)
+  end
+  if dst_ptr != nil
+    d = bitcast[Ptr[U8]](dst_ptr)
+    k: Usize = 0
+    while k < count
+      ch = src[k]
+      if ch < 0x100
+        d[k] = ch.to_u8
+      else
+        d[k] = 63 # '?'
+      end
+      k += 1
+    end
+  end
+  if src_size_ptr != nil
+    bitcast[Ptr[I32]](src_size_ptr).* = count.to_i32
+  end
+  dst_sz_p.* = count.to_i32
+  abi.s_ok
+end
+
+@[repr(C)]
+struct IMultiLanguage2Vtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Guid]?, Ptr[Ptr[Void]?]) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+  get_number_of_code_page_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?) -> I32
+  get_code_page_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U16, Ptr[Void]?) -> I32
+  get_family_code_page: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[U32]?) -> I32
+  enum_code_pages: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U16, Ptr[Ptr[Void]?]?) -> I32
+  get_charset_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]?, Ptr[Void]?) -> I32
+  is_convertible: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> I32
+  convert_string: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, U32, U32, Ptr[U8]?, Ptr[U32]?, Ptr[U8]?, Ptr[U32]?) -> I32
+  convert_string_to_unicode: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, U32, Ptr[U8]?, Ptr[U32]?, Ptr[U16]?, Ptr[U32]?) -> I32
+  convert_string_from_unicode: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, U32, Ptr[U16]?, Ptr[U32]?, Ptr[U8]?, Ptr[U32]?) -> I32
+  convert_string_reset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+  get_rfc1766_from_lcid: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]?) -> I32
+  get_lcid_from_rfc1766: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, Ptr[U16]?) -> I32
+  enum_rfc1766: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U16, Ptr[Ptr[Void]?]?) -> I32
+  get_rfc1766_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U16, Ptr[Void]?) -> I32
+  create_convert_charset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, U32, Ptr[Ptr[Void]?]?) -> I32
+  convert_string_in_istream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, U32, Ptr[U16]?, U32, U32, Ptr[Void]?, Ptr[Void]?) -> I32
+  convert_string_to_unicode_ex: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, U32, Ptr[U8]?, Ptr[U32]?, Ptr[U16]?, Ptr[U32]?, U32, Ptr[U16]?) -> I32
+  convert_string_from_unicode_ex: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?, U32, Ptr[U16]?, Ptr[U32]?, Ptr[U8]?, Ptr[U32]?, U32, Ptr[U16]?) -> I32
+  detect_codepage_in_istream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Void]?, Ptr[Void]?, Ptr[I32]?) -> I32
+  detect_input_codepage: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[U8]?, Ptr[I32]?, Ptr[Void]?, Ptr[I32]?) -> I32
+  validate_code_page: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?) -> I32
+  get_code_page_description: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[U16]?, I32) -> I32
+  is_code_page_installable: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  set_mime_db_source: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> I32
+  get_number_of_scripts: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]?) -> I32
+  enum_scripts: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U16, Ptr[Ptr[Void]?]?) -> I32
+  validate_code_page_ex: @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Void]?, U32) -> I32
+end
+
+@[callconv("winapi")]
+@[nogc]
+def ml_qi(self_p: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid)
+  iu = abi.iid_iunknown()
+  iml1 = st.iid_imulti_language
+  iml2 = st.iid_imulti_language2
+  ifl1 = st.iid_imlang_font_link
+  ifl2 = st.iid_imlang_font_link2
+  if abi.guid_eql(id, &iu) or abi.guid_eql(id, &iml1) or abi.guid_eql(id, &iml2) or abi.guid_eql(id, &ifl1) or abi.guid_eql(id, &ifl2)
+    ppv.* = bitcast[Ptr[Void]?](self_p)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_num_cp(_s: Ptr[Void], p: Ptr[U32]?) -> I32
+  if p == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](p).* = 4
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_cp_info(_s: Ptr[Void], _cp: U32, _lid: U16, _o: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_family_cp(_s: Ptr[Void], cp: U32, out: Ptr[U32]?) -> I32
+  if out != nil
+    fc = cp
+    if cp == 65001
+      fc = 1200
+    end
+    bitcast[Ptr[U32]](out).* = fc
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_enum_cp(_s: Ptr[Void], _fl: U32, _lid: U16, out: Ptr[Ptr[Void]?]?) -> I32
+  if out != nil
+    bitcast[Ptr[Ptr[Void]?]](out).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_charset_info(_s: Ptr[Void], _cs: Ptr[U16]?, _o: Ptr[Void]?) -> I32
+  abi.e_fail
+end
+
+@[callconv("winapi")] @[nogc] def ml_is_convertible(_s: Ptr[Void], _a: U32, _b: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_convert_string(_s: Ptr[Void], mode: Ptr[U32]?, _se: U32, _de: U32, src: Ptr[U8]?, src_sz: Ptr[U32]?, dst: Ptr[U8]?, dst_sz: Ptr[U32]?) -> I32
+  if mode != nil
+    bitcast[Ptr[U32]](mode).* = 0
+  end
+  if src == nil or src_sz == nil or dst_sz == nil
+    return abi.e_invalidarg
+  end
+  ssz = bitcast[Ptr[U32]](src_sz)
+  dsz = bitcast[Ptr[U32]](dst_sz)
+  n = ssz.*
+  if dst != nil
+    n = st.min_u32(ssz.*, dsz.*)
+    st.copy_u8s(bitcast[Ptr[U8]](dst), bitcast[Ptr[U8]](src), n.to_usize)
+  end
+  ssz.* = n
+  dsz.* = n
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_convert_to_uni(_s: Ptr[Void], mode: Ptr[U32]?, enc: U32, src: Ptr[U8]?, src_sz: Ptr[U32]?, dst: Ptr[U16]?, dst_sz: Ptr[U32]?) -> I32
+  si: I32 = 0
+  if src_sz != nil
+    si = bitcast[Ptr[U32]](src_sz).*.to_i32
+  end
+  di: I32 = 0
+  if dst_sz != nil
+    di = bitcast[Ptr[U32]](dst_sz).*.to_i32
+  end
+  hr = mlang_multi_byte_to_unicode(mode, enc, src, &si, dst, &di)
+  if src_sz != nil
+    sv: U32 = 0
+    if si > 0
+      sv = si.to_u32
+    end
+    bitcast[Ptr[U32]](src_sz).* = sv
+  end
+  if dst_sz != nil
+    dv: U32 = 0
+    if di > 0
+      dv = di.to_u32
+    end
+    bitcast[Ptr[U32]](dst_sz).* = dv
+  end
+  hr
+end
+
+@[callconv("winapi")] @[nogc] def ml_convert_from_uni(_s: Ptr[Void], mode: Ptr[U32]?, enc: U32, src: Ptr[U16]?, src_sz: Ptr[U32]?, dst: Ptr[U8]?, dst_sz: Ptr[U32]?) -> I32
+  si: I32 = 0
+  if src_sz != nil
+    si = bitcast[Ptr[U32]](src_sz).*.to_i32
+  end
+  di: I32 = 0
+  if dst_sz != nil
+    di = bitcast[Ptr[U32]](dst_sz).*.to_i32
+  end
+  hr = mlang_unicode_to_multi_byte(mode, enc, src, &si, dst, &di)
+  if src_sz != nil
+    sv: U32 = 0
+    if si > 0
+      sv = si.to_u32
+    end
+    bitcast[Ptr[U32]](src_sz).* = sv
+  end
+  if dst_sz != nil
+    dv: U32 = 0
+    if di > 0
+      dv = di.to_u32
+    end
+    bitcast[Ptr[U32]](dst_sz).* = dv
+  end
+  hr
+end
+
+@[callconv("winapi")] @[nogc] def ml_reset(_s: Ptr[Void]) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_rfc(_s: Ptr[Void], _lcid: U32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out != nil
+    bitcast[Ptr[Ptr[Void]?]](out).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_lcid(_s: Ptr[Void], out: Ptr[U32]?, rfc: Ptr[U16]?) -> I32
+  mlang_rfc1766_to_lcid_w(out, rfc)
+end
+
+@[callconv("winapi")] @[nogc] def ml_enum_rfc(_s: Ptr[Void], _lid: U16, out: Ptr[Ptr[Void]?]?) -> I32
+  if out != nil
+    bitcast[Ptr[Ptr[Void]?]](out).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_rfc_info(_s: Ptr[Void], _lcid: U32, _lid: U16, _o: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_create_conv(_s: Ptr[Void], _a: U32, _b: U32, _c: U32, out: Ptr[Ptr[Void]?]?) -> I32
+  if out != nil
+    bitcast[Ptr[Ptr[Void]?]](out).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")] @[nogc] def ml_conv_stream(_s: Ptr[Void], _m: Ptr[U32]?, _e: U32, _r: Ptr[U16]?, _f: U32, _cp: U32, _is: Ptr[Void]?, _os: Ptr[Void]?) -> I32
+  abi.e_notimpl
+end
+
+@[callconv("winapi")] @[nogc] def ml_conv_to_uni_ex(s: Ptr[Void], mode: Ptr[U32]?, enc: U32, src: Ptr[U8]?, src_sz: Ptr[U32]?, dst: Ptr[U16]?, dst_sz: Ptr[U32]?, _fl: U32, _lp: Ptr[U16]?) -> I32
+  ml_convert_to_uni(s, mode, enc, src, src_sz, dst, dst_sz)
+end
+
+@[callconv("winapi")] @[nogc] def ml_conv_from_uni_ex(s: Ptr[Void], mode: Ptr[U32]?, enc: U32, src: Ptr[U16]?, src_sz: Ptr[U32]?, dst: Ptr[U8]?, dst_sz: Ptr[U32]?, _fl: U32, _lp: Ptr[U16]?) -> I32
+  ml_convert_from_uni(s, mode, enc, src, src_sz, dst, dst_sz)
+end
+
+@[callconv("winapi")] @[nogc] def ml_detect_stream(_s: Ptr[Void], _f: U32, _p: U32, _st: Ptr[Void]?, _in: Ptr[Void]?, scores: Ptr[I32]?) -> I32
+  if scores != nil
+    bitcast[Ptr[I32]](scores).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_detect_input(_s: Ptr[Void], _f: U32, _p: U32, _src: Ptr[U8]?, _sz: Ptr[I32]?, _in: Ptr[Void]?, scores: Ptr[I32]?) -> I32
+  if scores != nil
+    bitcast[Ptr[I32]](scores).* = 0
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_validate_cp(_s: Ptr[Void], _cp: U32, _hwnd: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_cp_desc(_s: Ptr[Void], cp: U32, _lcid: U32, dst: Ptr[U16]?, cch: I32) -> I32
+  if dst == nil or cch <= 0
+    return abi.e_invalidarg
+  end
+  desc = "Standard Codepage"
+  if cp == 65001
+    desc = "Unicode (UTF-8)"
+  elsif cp == 1200
+    desc = "Unicode"
+  elsif cp == 1252
+    desc = "Western European (Windows)"
+  end
+  _ = st.copy_ascii_to_utf16_z(bitcast[Ptr[U16]](dst), cch.to_usize, desc)
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_is_installable(_s: Ptr[Void], _cp: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_set_mime(_s: Ptr[Void], _src: U32) -> I32
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_get_num_scripts(_s: Ptr[Void], p: Ptr[U32]?) -> I32
+  if p != nil
+    bitcast[Ptr[U32]](p).* = 1
+  end
+  abi.s_ok
+end
+
+@[callconv("winapi")] @[nogc] def ml_enum_scripts(_s: Ptr[Void], _fl: U32, _lid: U16, out: Ptr[Ptr[Void]?]?) -> I32
+  if out != nil
+    bitcast[Ptr[Ptr[Void]?]](out).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[callconv("winapi")] @[nogc] def ml_validate_cp_ex(_s: Ptr[Void], _cp: U32, _hwnd: Ptr[Void]?, _fl: U32) -> I32
+  abi.s_ok
+end
+
+g_mlang_vtbl: IMultiLanguage2Vtbl = IMultiLanguage2Vtbl.new(
+  &ml_qi, &cb.static_add_ref, &cb.static_release,
+  &ml_get_num_cp, &ml_get_cp_info, &ml_get_family_cp, &ml_enum_cp, &ml_get_charset_info,
+  &ml_is_convertible, &ml_convert_string, &ml_convert_to_uni, &ml_convert_from_uni,
+  &ml_reset, &ml_get_rfc, &ml_get_lcid, &ml_enum_rfc, &ml_get_rfc_info,
+  &ml_create_conv, &ml_conv_stream, &ml_conv_to_uni_ex, &ml_conv_from_uni_ex,
+  &ml_detect_stream, &ml_detect_input, &ml_validate_cp, &ml_get_cp_desc,
+  &ml_is_installable, &ml_set_mime, &ml_get_num_scripts, &ml_enum_scripts, &ml_validate_cp_ex
+)
+g_mlang_obj: ComObject = ComObject.zero()
+
+@[nogc]
+def mlang_obj_ptr() -> Ptr[ComObject]
+  if g_mlang_obj.lp_vtbl == nil
+    g_mlang_obj.lp_vtbl = bitcast[Ptr[Void]?](&g_mlang_vtbl)
+  end
+  &g_mlang_obj
+end
+
+@[callconv("winapi")]
+@[nogc]
+def create_mlang_instance(_self: Ptr[Void], outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  ppv.* = nil
+  if outer != nil
+    return abi.class_e_noaggregation
+  end
+  ml_qi(bitcast[Ptr[Void]](mlang_obj_ptr()), riid, ppv)
+end
+
+g_mlang_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cb.static_query_interface, &cb.static_add_ref, &cb.static_release,
+  &create_mlang_instance, &cb.static_lock_server
+)
+g_mlang_factory: ComObject = ComObject.zero()
+
+@[nogc]
+def mlang_class_factory_ptr() -> Ptr[ComObject]
+  if g_mlang_factory.lp_vtbl == nil
+    g_mlang_factory.lp_vtbl = bitcast[Ptr[Void]?](&g_mlang_factory_vtbl)
+  end
+  &g_mlang_factory
+end
+
+# --- Software Licensing (slc.dll / sppc.dll) ---
+g_sl_lock: U32 = 0
+g_sl_handles: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+g_sl_value_pool: StaticArray[StaticArray[U8, 64], 16] = StaticArray[StaticArray[U8, 64], 16].zero()
+g_sl_value_idx: U32 = 0
+g_sl_status_pool: StaticArray[SlLicensingStatus, 8] = StaticArray[SlLicensingStatus, 8].zero()
+g_sl_status_idx: U32 = 0
+
+@[nogc]
+def sl_open(ph_slc: Ptr[Ptr[Void]?]?) -> I32
+  if ph_slc == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_sl_lock)
+  i: Usize = 0
+  while i < 16
+    if g_sl_handles[i] == 0
+      g_sl_handles[i] = 1
+      bitcast[Ptr[Ptr[Void]?]](ph_slc).* = bitcast[Ptr[Void]?](0x534C0001 + i)
+      abi.spin_unlock(&g_sl_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_sl_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def sl_close(h_slc: Ptr[Void]?) -> I32
+  if h_slc == nil
+    return abi.e_invalidarg
+  end
+  h = bitcast[Usize](h_slc)
+  if h < 0x534C0001 or h >= 0x534C0011
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_sl_lock)
+  g_sl_handles[h - 0x534C0001] = 0
+  abi.spin_unlock(&g_sl_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def sl_get_licensing_status(h_slc: Ptr[Void]?, out_count: Ptr[U32]?, out_status: Ptr[Ptr[SlLicensingStatus]?]?) -> I32
+  if h_slc == nil or out_count == nil or out_status == nil
+    return abi.e_invalidarg
+  end
+  h = bitcast[Usize](h_slc)
+  if h < 0x534C0001 or h >= 0x534C0011
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_sl_lock)
+  idx = (g_sl_status_idx % 8).to_usize
+  g_sl_status_idx += 1
+  sku = abi.make_guid(0x2DE67392, 0xB7A7, 0x462A, 0xB1, 0xCA, 0x10, 0x8D, 0xD1, 0x89, 0xF5, 0x88)
+  g_sl_status_pool[idx] = SlLicensingStatus.zero()
+  g_sl_status_pool[idx].sku_id = sku
+  g_sl_status_pool[idx].e_status = 1
+  bitcast[Ptr[U32]](out_count).* = 1
+  bitcast[Ptr[Ptr[SlLicensingStatus]?]](out_status).* = bitcast[Ptr[SlLicensingStatus]?](&g_sl_status_pool[idx])
+  abi.spin_unlock(&g_sl_lock)
+  abi.s_ok
+end
+
+@[nogc]
+def sl_get_windows_information_dword(name_ptr: Ptr[U16]?, out_val: Ptr[U32]?) -> I32
+  if name_ptr == nil or out_val == nil
+    return abi.e_invalidarg
+  end
+  name = bitcast[Ptr[U16]](name_ptr)
+  nlen = utf16.len_w(name)
+  if nlen == 0
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[U32]](out_val)
+  if utf16.eql_utf16_ignore_case_ascii(name, nlen, "Kernel-ProductInfo".cstr, 18)
+    out.* = 48
+    return abi.s_ok
+  elsif utf16.eql_utf16_ignore_case_ascii(name, nlen, "Kernel-WindowsMaxMemAllowedx64".cstr, 30)
+    out.* = 0x200000
+    return abi.s_ok
+  elsif utf16.eql_utf16_ignore_case_ascii(name, nlen, "Kernel-WindowsMaxMemAllowedx86".cstr, 30)
+    out.* = 4096
+    return abi.s_ok
+  end
+  if st.starts_with_ignore_case_w(name, nlen, "Kernel-") or st.starts_with_ignore_case_w(name, nlen, "Shell-") or st.starts_with_ignore_case_w(name, nlen, "Security-SPP-") or st.starts_with_ignore_case_w(name, nlen, "Microsoft-Windows-") or st.starts_with_ignore_case_w(name, nlen, "Licensing-")
+    out.* = 1
+    return abi.s_ok
+  end
+  st.sl_e_value_not_found
+end
+
+@[nogc]
+def sl_get_windows_information(name_ptr: Ptr[U16]?, out_type: Ptr[U32]?, out_cb: Ptr[U32]?, out_val: Ptr[Ptr[U8]?]?) -> I32
+  if out_cb == nil or out_val == nil
+    return abi.e_invalidarg
+  end
+  dw: U32 = 0
+  hr = sl_get_windows_information_dword(name_ptr, &dw)
+  if hr != abi.s_ok
+    return hr
+  end
+  if out_type != nil
+    bitcast[Ptr[U32]](out_type).* = 4
+  end
+  abi.spin_lock(&g_sl_lock)
+  idx = (g_sl_value_idx % 16).to_usize
+  g_sl_value_idx += 1
+  st.write_u32_le(&g_sl_value_pool[idx][0], dw)
+  bitcast[Ptr[U32]](out_cb).* = 4
+  bitcast[Ptr[Ptr[U8]?]](out_val).* = bitcast[Ptr[U8]?](&g_sl_value_pool[idx][0])
+  abi.spin_unlock(&g_sl_lock)
+  abi.s_ok
+end
+
+# --- SFC & WinNLS32 ---
+@[nogc]
+def sfc_is_file_protected(path_ptr: Ptr[U16]?) -> Bool
+  if path_ptr == nil
+    return false
+  end
+  p = bitcast[Ptr[U16]](path_ptr)
+  plen = utf16.len_w(p)
+  st.contains_ignore_case_w(p, plen, "ntoskrnl.exe") or st.contains_ignore_case_w(p, plen, "kernel32.dll") or st.contains_ignore_case_w(p, plen, "ntdll.dll")
+end
+
+g_winnls_ime_enabled: U32 = 1
+
+@[nogc]
+def winnls_enable_ime(enable: I32) -> I32
+  next_val: U32 = 0
+  if enable != 0
+    next_val = 1
+  end
+  (&g_winnls_ime_enabled).atomic_xchg(next_val, abi.ord_acq_rel).to_i32
+end
+
+@[nogc]
+def winnls_get_enable_status() -> I32
+  (&g_winnls_ime_enabled).atomic_load(abi.ord_acquire).to_i32
+end

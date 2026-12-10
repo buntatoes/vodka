@@ -2,15 +2,15 @@
 # Copyright (c) 2026 buntatoes
 #
 # vodka-winapi: Multi-format source & API signature parser
-# (Zig exports, C Win32 headers, .spec export tables, and .api/.dat databases).
-# Reads C headers, Zig exports, and .spec files without flinching once.
+# (H exports, C Win32 headers, .spec export tables, and .api/.dat databases).
+# Reads C headers, H exports, and .spec files without flinching once.
 
 import "std/str" as str
 import "std/io" as io
 import "types" as types
 
 enum SourceKind
-  zig
+  hln
   c_header
   spec
   api_db
@@ -247,7 +247,7 @@ def find_matching_paren(s: String, open_pos: Usize) -> Usize?
   nil
 end
 
-# Extracts consecutive `///` doc-comment lines immediately preceding `decl_offset`.
+# Extracts consecutive `#` or `///` doc-comment lines immediately preceding `decl_offset`.
 def extract_preceding_doc_comment(source: String, decl_offset: Usize) -> String
   line_start = decl_offset
   while line_start > 0 and source[line_start - 1] != '\n'
@@ -271,6 +271,14 @@ def extract_preceding_doc_comment(source: String, decl_offset: Usize) -> String
       text = types.trim_chars(trimmed.slice(3, trimmed.len).to_string, " \t")
       doc_lines.push(text)
       cur_end = prev_start
+    elsif str.starts_with(trimmed, "#")
+      text = types.trim_chars(trimmed.slice(1, trimmed.len).to_string, " \t")
+      if text.len > 0 and !str.starts_with(text, "SPDX-") and !str.starts_with(text, "Copyright") and !str.starts_with(text, "===")
+        doc_lines.push(text)
+      end
+      cur_end = prev_start
+    elsif str.starts_with(trimmed, "@[")
+      cur_end = prev_start
     else
       break
     end
@@ -293,10 +301,14 @@ def extract_preceding_doc_comment(source: String, decl_offset: Usize) -> String
 end
 
 # ---------------------------------------------------------------------------
-# 1. Zig Export Scanner
+# 1. H Export Scanner
 # ---------------------------------------------------------------------------
 
 def strip_inline_comment(s: String) -> String
+  h_opt = str.index_of(s, "#")
+  if h_opt != nil
+    return s.slice(0, h_opt).to_string
+  end
   idx_opt = str.index_of(s, "//")
   if idx_opt != nil
     return s.slice(0, idx_opt).to_string
@@ -304,7 +316,7 @@ def strip_inline_comment(s: String) -> String
   s
 end
 
-def parse_zig_param_list(raw: String, decl: ExportDecl) -> Void
+def parse_h_param_list(raw: String, decl: ExportDecl) -> Void
   start: Usize = 0
   depth: Usize = 0
   i: Usize = 0
@@ -329,9 +341,6 @@ def parse_zig_param_list(raw: String, decl: ExportDecl) -> Void
           colon_opt = types.index_of_byte(trimmed, ':')
           if colon_opt != nil
             pname = str.trim(trimmed.slice(0, colon_opt).to_string)
-            if str.starts_with(pname, "noalias ")
-              pname = types.trim_chars(pname.slice(8, pname.len).to_string, " \t")
-            end
             ptype = str.trim(trimmed.slice(colon_opt + 1, trimmed.len).to_string)
             decl.params.push(Param.new(pname, ptype, types.resolve_type(ptype)))
           end
@@ -343,21 +352,75 @@ def parse_zig_param_list(raw: String, decl: ExportDecl) -> Void
   end
 end
 
-# Parses all `pub export fn Name(param: Type, ...) callconv(cc) RetType` declarations
-# in a Zig source file, including immediately preceding `///` doc comments.
-def parse_zig_exports(source: String, filename: String) -> Array[ExportDecl]
+def rfind_substr(hay: String, needle: String) -> Usize?
+  if needle.len == 0 or hay.len < needle.len
+    return nil
+  end
+  i = hay.len - needle.len + 1
+  while i > 0
+    i -= 1
+    if starts_with_at(hay, i, needle)
+      return i
+    end
+  end
+  nil
+end
+
+# Extracts any `@[callconv("...")]` attribute immediately preceding `decl_start`.
+def extract_h_callconv_attr(source: String, decl_start: Usize) -> String
+  scan_start: Usize = 0
+  if decl_start > 512
+    scan_start = decl_start - 512
+  end
+  prefix = source.slice(scan_start, decl_start).to_string
+  cc_pos = rfind_substr(prefix, "@[callconv(")
+  if cc_pos != nil
+    between = prefix.slice(cc_pos, prefix.len).to_string
+    # Only apply if there is no `end` closing a prior function between attr and def
+    if !str.contains(between, "\nend")
+      q1 = str.index_of(between, "\"")
+      if q1 != nil
+        rest = between.slice(q1 + 1, between.len).to_string
+        q2 = str.index_of(rest, "\"")
+        if q2 != nil
+          return rest.slice(0, q2).to_string
+        end
+      end
+    end
+  end
+  "c"
+end
+
+def has_h_export_attr(source: String, decl_start: Usize) -> Bool
+  scan_start: Usize = 0
+  if decl_start > 512
+    scan_start = decl_start - 512
+  end
+  prefix = source.slice(scan_start, decl_start).to_string
+  attr_pos = rfind_substr(prefix, "@[")
+  if attr_pos == nil
+    return false
+  end
+  between = prefix.slice(attr_pos, prefix.len).to_string
+  if str.contains(between, "\nend")
+    return false
+  end
+  str.contains(between, "callconv(") or str.contains(between, "export")
+end
+
+# Parses H exported functions (`@[callconv("win64")]` / `@[export]` `def Name(...) -> RetType`)
+# in an `.hln` source file, including immediately preceding `#` doc comments.
+def parse_h_exports(source: String, filename: String) -> Array[ExportDecl]
   result = Array[ExportDecl].new()
 
   pos: Usize = 0
   while pos < source.len
-    # Skip single-line comments
-    if pos + 1 < source.len and source[pos] == '/' and source[pos + 1] == '/'
+    if source[pos] == '#'
       while pos < source.len and source[pos] != '\n'
         pos += 1
       end
       next
     end
-    # Skip double-quoted string literals
     if source[pos] == '"'
       pos += 1
       while pos < source.len
@@ -374,95 +437,63 @@ def parse_zig_exports(source: String, filename: String) -> Array[ExportDecl]
       next
     end
 
-    # Look for `pub export fn` or `export fn` at word boundary
-    is_pub_export = starts_with_at(source, pos, "pub export fn")
-    is_plain_export = !is_pub_export and starts_with_at(source, pos, "export fn")
-    if is_pub_export or is_plain_export
-      kw_len: Usize = 9
-      if is_pub_export
-        kw_len = 13
-      end
+    if starts_with_at(source, pos, "def ")
       boundary_before = (pos == 0 or !is_ident_char(source[pos - 1]))
-      boundary_after = (pos + kw_len < source.len and !is_ident_char(source[pos + kw_len]))
-      if boundary_before and boundary_after
+      if boundary_before and has_h_export_attr(source, pos)
         decl_start = pos
         line_no = count_line_at(source, decl_start)
-        cur = skip_ws(source, pos + kw_len)
+        cur = skip_ws(source, pos + 4)
 
-        # Parse function name (supports @"name" too)
-        fn_name = ""
-        if cur + 2 < source.len and source[cur] == '@' and source[cur + 1] == '"'
-          cur += 2
-          name_start = cur
-          while cur < source.len and source[cur] != '"'
-            cur += 1
-          end
-          fn_name = source.slice(name_start, cur).to_string
-          if cur < source.len
-            cur += 1
-          end
-        else
-          name_start = cur
-          while cur < source.len and is_ident_char(source[cur])
-            cur += 1
-          end
-          fn_name = source.slice(name_start, cur).to_string
+        name_start = cur
+        while cur < source.len and is_ident_char(source[cur])
+          cur += 1
         end
+        fn_name = source.slice(name_start, cur).to_string
 
         cur = skip_ws(source, cur)
         if fn_name.len == 0 or cur >= source.len or source[cur] != '('
-          pos += kw_len
+          pos += 4
           next
         end
 
         close_paren_opt = find_matching_paren(source, cur)
         if close_paren_opt == nil
-          pos += kw_len
+          pos += 4
           next
         end
         close_paren = close_paren_opt
         param_slice = source.slice(cur + 1, close_paren).to_string
         cur = skip_ws(source, close_paren + 1)
 
-        # Optional `callconv(...)`
-        raw_cc = "c"
-        cc = CallingConv.c
-        if starts_with_at(source, cur, "callconv")
-          cc_open = skip_ws(source, cur + 8)
-          if cc_open < source.len and source[cc_open] == '('
-            cc_close_opt = find_matching_paren(source, cc_open)
-            if cc_close_opt != nil
-              raw_cc = str.trim(source.slice(cc_open + 1, cc_close_opt).to_string)
-              cc = types.calling_conv_from_string(raw_cc) ?? CallingConv.c
-              cur = skip_ws(source, cc_close_opt + 1)
-            end
+        raw_cc = extract_h_callconv_attr(source, decl_start)
+        cc = types.calling_conv_from_string(raw_cc) ?? CallingConv.c
+
+        ret_raw = "Void"
+        if starts_with_at(source, cur, "->")
+          cur = skip_ws(source, cur + 2)
+          ret_start = cur
+          while cur < source.len and source[cur] != '\n' and source[cur] != '#'
+            cur += 1
           end
+          ret_raw = str.trim(source.slice(ret_start, cur).to_string)
         end
 
-        # Return type extends until `{` or `;`
-        ret_start = cur
-        ret_end = cur
-        while ret_end < source.len and source[ret_end] != '{' and source[ret_end] != ';'
-          ret_end += 1
-        end
-        ret_raw = str.trim(source.slice(ret_start, ret_end).to_string)
         doc = extract_preceding_doc_comment(source, decl_start)
-
         decl = ExportDecl.new(
           fn_name,
           filename,
           line_no,
-          SourceKind.zig,
+          SourceKind.hln,
           cc,
           raw_cc,
           ret_raw,
           types.resolve_type(ret_raw),
           doc
         )
-        parse_zig_param_list(param_slice, decl)
+        parse_h_param_list(param_slice, decl)
         result.push(decl)
 
-        pos = ret_end
+        pos = cur
         next
       end
     end

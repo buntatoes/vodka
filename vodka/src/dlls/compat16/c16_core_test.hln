@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for Compat16 H core engines (c16_types, c16_mem_sys, c16_gdi_vxd).
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "compat16/c16_types" as c16
+import "compat16/c16_mem_sys" as cms
+import "compat16/c16_gdi_vxd" as cgv
+
+def test_c16_selectors_and_map_roundtrip() -> Void
+  sel = cms.alloc_selector16(0)
+  t.assert(sel != 0, "alloc selector")
+  t.assert_eq_u64(cms.set_selector_base16(sel, 0x00401000).to_u64, sel.to_u64, "set base")
+  t.assert_eq_u64(cms.get_selector_base16(sel).to_u64, 0x00401000, "get base")
+  t.assert_eq_u64(cms.set_selector_limit16(sel, 0x3FFF).to_u64, 0, "set limit")
+  t.assert_eq_u64(cms.get_selector_limit16(sel).to_u64, 0x3FFF, "get limit")
+
+  clone = cms.alloc_selector16(sel)
+  t.assert(clone != 0 and clone != sel, "clone distinct")
+  t.assert_eq_u64(cms.get_selector_base16(clone).to_u64, 0x00401000, "clone base")
+  t.assert_eq_u64(cms.free_selector16(clone).to_u64, 0, "free clone")
+  t.assert_eq_u64(cms.free_selector16(sel).to_u64, 0, "free sel")
+
+  buf: StaticArray[U8, 4] = [0x11, 0x22, 0x33, 0x44]
+  seg = cms.map_ls(bitcast[Ptr[Void]?](&buf[0]))
+  t.assert(seg != 0, "MapLS")
+  flat = cms.map_sl(seg + 2)
+  t.assert(flat != nil, "MapSL+2")
+  t.assert_eq_u64(bitcast[Ptr[U8]](flat).*.to_u64, 0x33, "byte==0x33")
+  cms.un_map_ls(seg)
+end
+
+def test_c16_heaps_and_atoms() -> Void
+  h = cms.global_alloc16(c16.gmem_moveable | c16.gmem_zeroinit, 128)
+  t.assert(h != 0, "GlobalAlloc16")
+  t.assert_eq_u64(cms.global_size16(h).to_u64, 128, "GlobalSize16")
+
+  seg = cms.global_lock16(h)
+  t.assert(seg != 0, "GlobalLock16")
+  ptr = cms.map_sl(seg)
+  t.assert(ptr != nil, "MapSL(seg)")
+  bytes = bitcast[Ptr[U8]](ptr)
+  bytes[0] = 0xAB
+  t.assert_eq_u64(bytes[0].to_u64, 0xAB, "read write heap")
+  t.assert_eq_u64(cms.global_unlock16(h).to_u64, 0, "GlobalUnlock16")
+  t.assert_eq_u64(cms.global_free16(h).to_u64, 0, "GlobalFree16")
+
+  lh = cms.local_alloc16(c16.gmem_zeroinit, 64)
+  t.assert(lh != 0, "LocalAlloc16")
+  t.assert_eq_u64(cms.local_size16(lh).to_u64, 64, "LocalSize16")
+  t.assert_eq_u64(cms.local_free16(lh).to_u64, 0, "LocalFree16")
+
+  a1 = cms.global_add_atom16("VodkaCompatAtom".cstr)
+  t.assert(a1 >= c16.atom_base, "GlobalAddAtom16")
+  t.assert_eq_u64(cms.global_find_atom16("VODKACOMPATATOM".cstr).to_u64, a1.to_u64, "FindAtom case-insensitive")
+  nbuf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  nlen = cms.global_get_atom_name16(a1, &nbuf[0], 64)
+  t.assert(utf16.eql_ascii_ignore_case(&nbuf[0], nlen.to_usize, "VodkaCompatAtom".cstr, 15), "AtomName")
+  t.assert_eq_u64(cms.global_delete_atom16(a1).to_u64, 0, "DeleteAtom16")
+end
+
+def test_c16_version_tasks_and_vxd_dispatch() -> Void
+  t.assert_eq_u64(cms.get_version16().to_u64, c16.win16_version_95.to_u64, "Win16 version")
+  t.assert((cms.get_win_flags16() & c16.wf_pmode) != 0, "WF_PMODE")
+  t.assert(cms.get_current_task16() != 0, "current task")
+  t.assert_eq_i64(cms.get_system_metrics16(0).to_i64, 1024, "SM_CXSCREEN")
+
+  t.assert_eq_u64(cgv.vmm_vxd_call(c16.vmm_get_version, nil).to_u64, 0x00000400, "VMM version")
+  t.assert_eq_u64(cgv.vmm_vxd_call(c16.vmm_get_sys_vm_handle, nil).to_u64, 1, "VM handle")
+
+  in_regs = c16.DiocRegisters.zero()
+  in_regs.reg_eax = 0x3000
+  out_regs = c16.DiocRegisters.zero()
+  ret_bytes: U32 = 0
+  rc = cgv.vwin32_device_io_control(
+    c16.vwin32_dioc_dos_ioctl,
+    bitcast[Ptr[Void]?](&in_regs),
+    sizeof[c16.DiocRegisters]().to_u32,
+    bitcast[Ptr[Void]?](&out_regs),
+    sizeof[c16.DiocRegisters]().to_u32,
+    &ret_bytes
+  )
+  t.assert_eq_i64(rc.to_i64, abi.dll_true.to_i64, "VWIN32 DOS ioctl")
+  t.assert_eq_u64(ret_bytes.to_u64, sizeof[c16.DiocRegisters]().to_u64, "ret_bytes")
+  t.assert_eq_u64(out_regs.reg_eax.to_u64, 0x0007, "DOS 7.00")
+
+  tick_out: U32 = 0
+  t.assert_eq_i64(cgv.vtdapi_device_io_control(c16.vtdapi_get_sys_time, nil, 0, bitcast[Ptr[Void]?](&tick_out), 4, &ret_bytes).to_i64, abi.dll_true.to_i64, "VTDAPI tick")
+  t.assert(tick_out >= 1000, "tick >= 1000")
+end

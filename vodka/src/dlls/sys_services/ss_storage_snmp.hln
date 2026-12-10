@@ -1,0 +1,1037 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# From-scratch KTM Transactions, Virtual Disk (VHD/VHDX), Filter Manager,
+# WinUSB, Bluetooth, SNMP Utility, and NetDDE engines.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "sys_services/ss_types" as st
+
+# ============================================================================
+# 1. Kernel Transaction Manager (ktmw32.dll)
+# ============================================================================
+
+const tx_state_free: U8 = 0
+const tx_state_active: U8 = 1
+const tx_state_committed: U8 = 2
+const tx_state_rolled_back: U8 = 3
+
+struct KtmTxSlot
+  state: U8
+  id: Guid
+  isolation_level: U32
+  timeout: U32
+  desc: StaticArray[U16, 64]
+end
+
+g_ktm_lock: U32 = 0
+g_ktm_txs: StaticArray[KtmTxSlot, 32] = StaticArray[KtmTxSlot, 32].zero()
+g_ktm_seq: U32 = 1
+
+@[nogc]
+def ktm_create_transaction(isolation_level: U32, timeout: U32, desc: Ptr[U16]?) -> Ptr[Void]?
+  abi.spin_lock(&g_ktm_lock)
+  i: Usize = 0
+  while i < 32
+    if g_ktm_txs[i].state == tx_state_free
+      seq = g_ktm_seq
+      g_ktm_seq += 1
+      tx = &g_ktm_txs[i]
+      tx.* = KtmTxSlot.zero()
+      tx.state = tx_state_active
+      tx.id = abi.make_guid(0x4B544D00 + seq, i.to_u16, 0x4000, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07)
+      tx.isolation_level = isolation_level
+      tx.timeout = timeout
+      if desc != nil
+        _ = st.copy_utf16_z(&tx.desc[0], 64, bitcast[Ptr[U16]](desc), utf16.len_w(desc))
+      end
+      abi.spin_unlock(&g_ktm_lock)
+      return bitcast[Ptr[Void]?](0x4B540001 + i)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ktm_lock)
+  nil
+end
+
+@[nogc]
+def ktm_commit_transaction(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x4B540001 or h >= 0x4B540021
+    return false
+  end
+  idx = h - 0x4B540001
+  abi.spin_lock(&g_ktm_lock)
+  if g_ktm_txs[idx].state != tx_state_active
+    abi.spin_unlock(&g_ktm_lock)
+    return false
+  end
+  g_ktm_txs[idx].state = tx_state_committed
+  abi.spin_unlock(&g_ktm_lock)
+  true
+end
+
+@[nogc]
+def ktm_rollback_transaction(handle: Ptr[Void]?) -> Bool
+  if handle == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x4B540001 or h >= 0x4B540021
+    return false
+  end
+  idx = h - 0x4B540001
+  abi.spin_lock(&g_ktm_lock)
+  if g_ktm_txs[idx].state != tx_state_active
+    abi.spin_unlock(&g_ktm_lock)
+    return false
+  end
+  g_ktm_txs[idx].state = tx_state_rolled_back
+  abi.spin_unlock(&g_ktm_lock)
+  true
+end
+
+@[nogc]
+def ktm_get_transaction_id(handle: Ptr[Void]?, out_id: Ptr[Guid]?) -> Bool
+  if handle == nil or out_id == nil
+    return false
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x4B540001 or h >= 0x4B540021
+    return false
+  end
+  idx = h - 0x4B540001
+  abi.spin_lock(&g_ktm_lock)
+  if g_ktm_txs[idx].state == tx_state_free
+    abi.spin_unlock(&g_ktm_lock)
+    return false
+  end
+  gid = g_ktm_txs[idx].id
+  abi.spin_unlock(&g_ktm_lock)
+  bitcast[Ptr[Guid]](out_id).* = gid
+  true
+end
+
+# ============================================================================
+# 2. Virtual Disk (virtdisk.dll), Filter Manager (fltlib.dll), WinUSB, Bluetooth
+# ============================================================================
+
+struct VirtDiskSlot
+  used: U8
+  attached: U8
+  device_id: U32
+  virtual_size: U64
+  path: StaticArray[U16, 128]
+end
+
+g_vhd_lock: U32 = 0
+g_vhd_slots: StaticArray[VirtDiskSlot, 16] = StaticArray[VirtDiskSlot, 16].zero()
+
+@[nogc]
+def vhd_open(storage_type: Ptr[VirtualStorageType]?, path: Ptr[U16]?, out_handle: Ptr[Ptr[Void]?]?) -> U32
+  if storage_type == nil or path == nil or out_handle == nil
+    return abi.error_invalid_parameter
+  end
+  dev_id = bitcast[Ptr[VirtualStorageType]](storage_type).device_id
+  abi.spin_lock(&g_vhd_lock)
+  i: Usize = 0
+  while i < 16
+    if g_vhd_slots[i].used == 0
+      s = &g_vhd_slots[i]
+      s.* = VirtDiskSlot.zero()
+      s.used = 1
+      s.device_id = dev_id
+      s.virtual_size = 64 * 1024 * 1024
+      _ = st.copy_utf16_z(&s.path[0], 128, bitcast[Ptr[U16]](path), utf16.len_w(path))
+      bitcast[Ptr[Ptr[Void]?]](out_handle).* = bitcast[Ptr[Void]?](0x56480001 + i)
+      abi.spin_unlock(&g_vhd_lock)
+      return abi.error_success
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_vhd_lock)
+  abi.error_not_enough_memory
+end
+
+@[nogc]
+def vhd_attach(handle: Ptr[Void]?) -> U32
+  if handle == nil
+    return abi.error_invalid_handle
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x56480001 or h >= 0x56480011
+    return abi.error_invalid_handle
+  end
+  idx = h - 0x56480001
+  abi.spin_lock(&g_vhd_lock)
+  if g_vhd_slots[idx].used == 0
+    abi.spin_unlock(&g_vhd_lock)
+    return abi.error_invalid_handle
+  end
+  g_vhd_slots[idx].attached = 1
+  abi.spin_unlock(&g_vhd_lock)
+  abi.error_success
+end
+
+@[nogc]
+def vhd_detach(handle: Ptr[Void]?) -> U32
+  if handle == nil
+    return abi.error_invalid_handle
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x56480001 or h >= 0x56480011
+    return abi.error_invalid_handle
+  end
+  idx = h - 0x56480001
+  abi.spin_lock(&g_vhd_lock)
+  if g_vhd_slots[idx].used == 0
+    abi.spin_unlock(&g_vhd_lock)
+    return abi.error_invalid_handle
+  end
+  g_vhd_slots[idx].attached = 0
+  abi.spin_unlock(&g_vhd_lock)
+  abi.error_success
+end
+
+@[nogc]
+def vhd_get_info(handle: Ptr[Void]?, size_inout: Ptr[U32]?, info_buf: Ptr[Void]?, size_used: Ptr[U32]?) -> U32
+  if handle == nil
+    return abi.error_invalid_handle
+  end
+  h = bitcast[Usize](handle)
+  if h < 0x56480001 or h >= 0x56480011
+    return abi.error_invalid_handle
+  end
+  if size_inout == nil or info_buf == nil
+    return abi.error_invalid_parameter
+  end
+  sz = bitcast[Ptr[U32]](size_inout)
+  idx = h - 0x56480001
+  abi.spin_lock(&g_vhd_lock)
+  if g_vhd_slots[idx].used == 0
+    abi.spin_unlock(&g_vhd_lock)
+    return abi.error_invalid_handle
+  end
+  vsize = g_vhd_slots[idx].virtual_size
+  abi.spin_unlock(&g_vhd_lock)
+
+  version = bitcast[Ptr[U32]](info_buf).*
+  if version == 1
+    req = sizeof[GetVirtualDiskInfoSize]().to_u32
+    if sz.* < req
+      sz.* = req
+      return abi.error_insufficient_buffer
+    end
+    out = bitcast[Ptr[GetVirtualDiskInfoSize]](info_buf)
+    out.* = GetVirtualDiskInfoSize.new(1, 0, vsize, 4 * 1024 * 1024, 2 * 1024 * 1024, 512)
+    if size_used != nil
+      bitcast[Ptr[U32]](size_used).* = req
+    end
+    return abi.error_success
+  end
+  if size_used != nil
+    bitcast[Ptr[U32]](size_used).* = st.min_u32(sz.*, 24)
+  end
+  abi.error_success
+end
+
+struct FltPortSlot
+  used: U8
+  name: StaticArray[U16, 64]
+end
+
+g_flt_lock: U32 = 0
+g_flt_ports: StaticArray[FltPortSlot, 16] = StaticArray[FltPortSlot, 16].zero()
+
+@[nogc]
+def flt_connect_port(port_name: Ptr[U16]?, out_port: Ptr[Ptr[Void]?]?) -> I32
+  if port_name == nil or out_port == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_flt_lock)
+  i: Usize = 0
+  while i < 16
+    if g_flt_ports[i].used == 0
+      g_flt_ports[i] = FltPortSlot.zero()
+      g_flt_ports[i].used = 1
+      _ = st.copy_utf16_z(&g_flt_ports[i].name[0], 64, bitcast[Ptr[U16]](port_name), utf16.len_w(port_name))
+      bitcast[Ptr[Ptr[Void]?]](out_port).* = bitcast[Ptr[Void]?](0x464C0001 + i)
+      abi.spin_unlock(&g_flt_lock)
+      return abi.s_ok
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_flt_lock)
+  abi.e_outofmemory
+end
+
+@[nogc]
+def flt_send_message(port: Ptr[Void]?, in_buf: Ptr[Void]?, in_len: U32, out_buf: Ptr[Void]?, out_len: U32, bytes_returned: Ptr[U32]?) -> I32
+  if port == nil
+    return abi.e_handle
+  end
+  h = bitcast[Usize](port)
+  if h < 0x464C0001 or h >= 0x464C0011
+    return abi.e_handle
+  end
+  if bytes_returned == nil
+    return abi.e_invalidarg
+  end
+  abi.spin_lock(&g_flt_lock)
+  valid = g_flt_ports[h - 0x464C0001].used != 0
+  abi.spin_unlock(&g_flt_lock)
+  if !valid
+    return abi.e_handle
+  end
+  ret = bitcast[Ptr[U32]](bytes_returned)
+  if in_buf != nil and out_buf != nil and in_len > 0 and out_len > 0
+    n = st.min_u32(in_len, out_len)
+    st.copy_u8s(bitcast[Ptr[U8]](out_buf), bitcast[Ptr[U8]](in_buf), n.to_usize)
+    ret.* = n
+  else
+    ret.* = 0
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def flt_close(port: Ptr[Void]?) -> I32
+  if port == nil
+    return abi.e_handle
+  end
+  h = bitcast[Usize](port)
+  if h < 0x464C0001 or h >= 0x464C0011
+    return abi.e_handle
+  end
+  abi.spin_lock(&g_flt_lock)
+  g_flt_ports[h - 0x464C0001].used = 0
+  abi.spin_unlock(&g_flt_lock)
+  abi.s_ok
+end
+
+# WinUSB
+struct WinUsbSlot
+  used: U8
+  alt_setting: U8
+  pipe_timeout: U32
+  device_handle: Ptr[Void]?
+end
+
+g_usb_lock: U32 = 0
+g_usb_slots: StaticArray[WinUsbSlot, 16] = StaticArray[WinUsbSlot, 16].zero()
+
+@[nogc]
+def win_usb_initialize(dev_handle: Ptr[Void]?, out_iface: Ptr[Ptr[Void]?]?) -> Bool
+  if dev_handle == nil or out_iface == nil
+    return false
+  end
+  abi.spin_lock(&g_usb_lock)
+  i: Usize = 0
+  while i < 16
+    if g_usb_slots[i].used == 0
+      g_usb_slots[i] = WinUsbSlot.new(1, 0, 1000, dev_handle)
+      bitcast[Ptr[Ptr[Void]?]](out_iface).* = bitcast[Ptr[Void]?](0x55530001 + i)
+      abi.spin_unlock(&g_usb_lock)
+      return true
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_usb_lock)
+  false
+end
+
+@[nogc]
+def win_usb_free(iface_handle: Ptr[Void]?) -> Bool
+  if iface_handle == nil
+    return false
+  end
+  h = bitcast[Usize](iface_handle)
+  if h < 0x55530001 or h >= 0x55530011
+    return false
+  end
+  idx = h - 0x55530001
+  abi.spin_lock(&g_usb_lock)
+  if g_usb_slots[idx].used == 0
+    abi.spin_unlock(&g_usb_lock)
+    return false
+  end
+  g_usb_slots[idx].used = 0
+  abi.spin_unlock(&g_usb_lock)
+  true
+end
+
+@[nogc]
+def win_usb_is_valid(iface_handle: Ptr[Void]?) -> Bool
+  if iface_handle == nil
+    return false
+  end
+  h = bitcast[Usize](iface_handle)
+  if h < 0x55530001 or h >= 0x55530011
+    return false
+  end
+  abi.spin_lock(&g_usb_lock)
+  res = g_usb_slots[h - 0x55530001].used != 0
+  abi.spin_unlock(&g_usb_lock)
+  res
+end
+
+@[nogc]
+def win_usb_set_alt(iface_handle: Ptr[Void]?, alt: U8) -> Bool
+  if iface_handle == nil
+    return false
+  end
+  h = bitcast[Usize](iface_handle)
+  if h < 0x55530001 or h >= 0x55530011
+    return false
+  end
+  idx = h - 0x55530001
+  abi.spin_lock(&g_usb_lock)
+  if g_usb_slots[idx].used == 0
+    abi.spin_unlock(&g_usb_lock)
+    return false
+  end
+  g_usb_slots[idx].alt_setting = alt
+  abi.spin_unlock(&g_usb_lock)
+  true
+end
+
+@[nogc]
+def win_usb_get_alt(iface_handle: Ptr[Void]?, out_alt: Ptr[U8]?) -> Bool
+  if iface_handle == nil or out_alt == nil
+    return false
+  end
+  h = bitcast[Usize](iface_handle)
+  if h < 0x55530001 or h >= 0x55530011
+    return false
+  end
+  idx = h - 0x55530001
+  abi.spin_lock(&g_usb_lock)
+  if g_usb_slots[idx].used == 0
+    abi.spin_unlock(&g_usb_lock)
+    return false
+  end
+  alt = g_usb_slots[idx].alt_setting
+  abi.spin_unlock(&g_usb_lock)
+  bitcast[Ptr[U8]](out_alt).* = alt
+  true
+end
+
+# Bluetooth
+struct BtFindSlot
+  used: U8
+  exhausted: U8
+end
+
+g_bt_lock: U32 = 0
+g_bt_finds: StaticArray[BtFindSlot, 16] = StaticArray[BtFindSlot, 16].zero()
+g_bt_discoverable: U32 = 1
+g_bt_connectable: U32 = 1
+
+@[nogc]
+def bt_find_first_radio(out_radio: Ptr[Ptr[Void]?]?) -> Ptr[Void]?
+  if out_radio == nil
+    return nil
+  end
+  abi.spin_lock(&g_bt_lock)
+  i: Usize = 0
+  while i < 16
+    if g_bt_finds[i].used == 0
+      g_bt_finds[i] = BtFindSlot.new(1, 0)
+      bitcast[Ptr[Ptr[Void]?]](out_radio).* = bitcast[Ptr[Void]?](0x42541001.to_usize)
+      abi.spin_unlock(&g_bt_lock)
+      return bitcast[Ptr[Void]?](0x42540001 + i)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_bt_lock)
+  nil
+end
+
+@[nogc]
+def bt_find_next_radio(find_handle: Ptr[Void]?, _out_radio: Ptr[Ptr[Void]?]?) -> Bool
+  if find_handle == nil
+    return false
+  end
+  h = bitcast[Usize](find_handle)
+  if h < 0x42540001 or h >= 0x42540011
+    return false
+  end
+  abi.spin_lock(&g_bt_lock)
+  g_bt_finds[h - 0x42540001].exhausted = 1
+  abi.spin_unlock(&g_bt_lock)
+  false
+end
+
+@[nogc]
+def bt_find_radio_close(find_handle: Ptr[Void]?) -> Bool
+  if find_handle == nil
+    return false
+  end
+  h = bitcast[Usize](find_handle)
+  if h < 0x42540001 or h >= 0x42540011
+    return false
+  end
+  idx = h - 0x42540001
+  abi.spin_lock(&g_bt_lock)
+  if g_bt_finds[idx].used == 0
+    abi.spin_unlock(&g_bt_lock)
+    return false
+  end
+  g_bt_finds[idx].used = 0
+  abi.spin_unlock(&g_bt_lock)
+  true
+end
+
+@[nogc]
+def bt_get_radio_info(radio_handle: Ptr[Void]?, out_info: Ptr[BluetoothRadioInfo]?) -> U32
+  if radio_handle == nil
+    return abi.error_invalid_handle
+  end
+  if out_info == nil
+    return abi.error_invalid_parameter
+  end
+  info = bitcast[Ptr[BluetoothRadioInfo]](out_info)
+  if info.dw_size < sizeof[BluetoothRadioInfo]().to_u32
+    return st.error_revision_mismatch
+  end
+  info.address = 0x001122334455
+  _ = st.copy_ascii_to_utf16_z(&info.sz_name[0], 248, "Vodka Virtual Bluetooth Radio")
+  info.ul_class_of_device = 0x000C0104
+  info.lmp_subversion = 0x000B
+  info.manufacturer = 0x0006
+  abi.error_success
+end
+
+@[nogc]
+def bt_is_discoverable() -> Bool
+  (&g_bt_discoverable).atomic_load(abi.ord_acquire) != 0
+end
+
+@[nogc]
+def bt_enable_discovery(enable: Bool) -> Bool
+  v: U32 = 0
+  if enable
+    v = 1
+  end
+  (&g_bt_discoverable).atomic_store(v, abi.ord_release)
+  true
+end
+
+@[nogc]
+def bt_is_connectable() -> Bool
+  (&g_bt_connectable).atomic_load(abi.ord_acquire) != 0
+end
+
+@[nogc]
+def bt_enable_incoming(enable: Bool) -> Bool
+  v: U32 = 0
+  if enable
+    v = 1
+  end
+  (&g_bt_connectable).atomic_store(v, abi.ord_release)
+  true
+end
+
+# ============================================================================
+# 3. SNMP Utility (snmpapi.dll) & NetDDE (nddeapi.dll)
+# ============================================================================
+
+struct SnmpMemSlot
+  used: U8
+  size: U32
+  data: StaticArray[U8, 1024]
+end
+
+g_snmp_lock: U32 = 0
+g_snmp_mem: StaticArray[SnmpMemSlot, 64] = StaticArray[SnmpMemSlot, 64].zero()
+g_snmp_oid_str_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_snmp_uptime: U32 = 100
+
+@[nogc]
+def snmp_mem_alloc(nbytes: U32) -> Ptr[Void]?
+  if nbytes == 0 or nbytes > 1024
+    return nil
+  end
+  abi.spin_lock(&g_snmp_lock)
+  i: Usize = 0
+  while i < 64
+    if g_snmp_mem[i].used == 0
+      g_snmp_mem[i].used = 1
+      g_snmp_mem[i].size = nbytes
+      st.zero_u8s(&g_snmp_mem[i].data[0], nbytes.to_usize)
+      p = &g_snmp_mem[i].data[0]
+      abi.spin_unlock(&g_snmp_lock)
+      return bitcast[Ptr[Void]?](p)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_snmp_lock)
+  nil
+end
+
+@[nogc]
+def snmp_mem_free(ptr: Ptr[Void]?) -> Void
+  if ptr == nil
+    return
+  end
+  addr = bitcast[Usize](ptr)
+  abi.spin_lock(&g_snmp_lock)
+  i: Usize = 0
+  while i < 64
+    if g_snmp_mem[i].used != 0 and bitcast[Usize](&g_snmp_mem[i].data[0]) == addr
+      g_snmp_mem[i].used = 0
+      g_snmp_mem[i].size = 0
+      abi.spin_unlock(&g_snmp_lock)
+      return
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_snmp_lock)
+end
+
+@[nogc]
+def snmp_mem_realloc(ptr: Ptr[Void]?, nbytes: U32) -> Ptr[Void]?
+  if ptr == nil
+    return snmp_mem_alloc(nbytes)
+  end
+  if nbytes == 0
+    snmp_mem_free(ptr)
+    return nil
+  end
+  if nbytes > 1024
+    return nil
+  end
+  addr = bitcast[Usize](ptr)
+  abi.spin_lock(&g_snmp_lock)
+  i: Usize = 0
+  while i < 64
+    if g_snmp_mem[i].used != 0 and bitcast[Usize](&g_snmp_mem[i].data[0]) == addr
+      old_sz = g_snmp_mem[i].size
+      if nbytes > old_sz
+        st.zero_u8s(&g_snmp_mem[i].data[old_sz.to_usize], (nbytes - old_sz).to_usize)
+      end
+      g_snmp_mem[i].size = nbytes
+      p = &g_snmp_mem[i].data[0]
+      abi.spin_unlock(&g_snmp_lock)
+      return bitcast[Ptr[Void]?](p)
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_snmp_lock)
+  nil
+end
+
+@[nogc]
+def snmp_svc_get_uptime() -> U32
+  (&g_snmp_uptime).atomic_add(1, abi.ord_monotonic)
+end
+
+@[nogc]
+def snmp_oid_cpy(dst: Ptr[AsnObjectIdentifier]?, src: Ptr[AsnObjectIdentifier]?) -> I32
+  if dst == nil or src == nil
+    return 0
+  end
+  d = bitcast[Ptr[AsnObjectIdentifier]](dst)
+  s = bitcast[Ptr[AsnObjectIdentifier]](src)
+  d.* = AsnObjectIdentifier.zero()
+  if s.id_length == 0 or s.ids == nil
+    return 1
+  end
+  byte_sz = s.id_length * sizeof[U32]().to_u32
+  mem = snmp_mem_alloc(byte_sz)
+  if mem == nil
+    return 0
+  end
+  dst_ids = bitcast[Ptr[U32]](mem)
+  src_ids = bitcast[Ptr[U32]](s.ids)
+  i: Usize = 0
+  while i < s.id_length.to_usize
+    dst_ids[i] = src_ids[i]
+    i += 1
+  end
+  d.id_length = s.id_length
+  d.ids = bitcast[Ptr[U32]?](dst_ids)
+  1
+end
+
+@[nogc]
+def snmp_oid_free(oid: Ptr[AsnObjectIdentifier]?) -> Void
+  if oid == nil
+    return
+  end
+  o = bitcast[Ptr[AsnObjectIdentifier]](oid)
+  if o.ids != nil
+    snmp_mem_free(bitcast[Ptr[Void]?](o.ids))
+  end
+  o.ids = nil
+  o.id_length = 0
+end
+
+@[nogc]
+def snmp_oid_append(dst: Ptr[AsnObjectIdentifier]?, src: Ptr[AsnObjectIdentifier]?) -> I32
+  if dst == nil or src == nil
+    return 0
+  end
+  d = bitcast[Ptr[AsnObjectIdentifier]](dst)
+  s = bitcast[Ptr[AsnObjectIdentifier]](src)
+  if s.id_length == 0 or s.ids == nil
+    return 1
+  end
+  new_len = d.id_length + s.id_length
+  mem = snmp_mem_realloc(bitcast[Ptr[Void]?](d.ids), new_len * sizeof[U32]().to_u32)
+  if mem == nil
+    return 0
+  end
+  dst_ids = bitcast[Ptr[U32]](mem)
+  src_ids = bitcast[Ptr[U32]](s.ids)
+  i: Usize = 0
+  while i < s.id_length.to_usize
+    dst_ids[d.id_length.to_usize + i] = src_ids[i]
+    i += 1
+  end
+  d.ids = bitcast[Ptr[U32]?](dst_ids)
+  d.id_length = new_len
+  1
+end
+
+@[nogc]
+def snmp_oid_ncmp(a: Ptr[AsnObjectIdentifier]?, b: Ptr[AsnObjectIdentifier]?, max_sub: U32) -> I32
+  if a == nil or b == nil
+    return 0
+  end
+  oa = bitcast[Ptr[AsnObjectIdentifier]](a)
+  ob = bitcast[Ptr[AsnObjectIdentifier]](b)
+  n = st.min_u32(st.min_u32(oa.id_length, ob.id_length), max_sub)
+  if n > 0 and oa.ids != nil and ob.ids != nil
+    ia = bitcast[Ptr[U32]](oa.ids)
+    ib = bitcast[Ptr[U32]](ob.ids)
+    i: Usize = 0
+    while i < n.to_usize
+      if ia[i] < ib[i]
+        return -1
+      elsif ia[i] > ib[i]
+        return 1
+      end
+      i += 1
+    end
+  end
+  if n == max_sub
+    return 0
+  end
+  if oa.id_length < ob.id_length
+    return -1
+  elsif oa.id_length > ob.id_length
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def snmp_oid_cmp(a: Ptr[AsnObjectIdentifier]?, b: Ptr[AsnObjectIdentifier]?) -> I32
+  if a == nil or b == nil
+    return 0
+  end
+  oa = bitcast[Ptr[AsnObjectIdentifier]](a)
+  ob = bitcast[Ptr[AsnObjectIdentifier]](b)
+  mx = oa.id_length
+  if ob.id_length > mx
+    mx = ob.id_length
+  end
+  snmp_oid_ncmp(a, b, mx)
+end
+
+@[nogc]
+def snmp_ids_to_a(ids: Ptr[U32]?, id_len: U32) -> Ptr[U8]?
+  abi.spin_lock(&g_snmp_lock)
+  pos: Usize = 0
+  if ids != nil
+    arr = bitcast[Ptr[U32]](ids)
+    num_buf: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+    i: Usize = 0
+    while i < id_len.to_usize
+      if i > 0 and pos < 255
+        g_snmp_oid_str_buf[pos] = 46 # '.'
+        pos += 1
+      end
+      nlen = st.fmt_u32_ascii(arr[i], &num_buf[0], 16)
+      if nlen == 0 or pos + nlen > 255
+        break
+      end
+      st.copy_u8s(&g_snmp_oid_str_buf[pos], &num_buf[0], nlen)
+      pos += nlen
+      i += 1
+    end
+  end
+  g_snmp_oid_str_buf[pos] = 0
+  abi.spin_unlock(&g_snmp_lock)
+  bitcast[Ptr[U8]?](&g_snmp_oid_str_buf[0])
+end
+
+@[nogc]
+def snmp_octets_cpy(dst: Ptr[AsnOctetString]?, src: Ptr[AsnOctetString]?) -> I32
+  if dst == nil or src == nil
+    return 0
+  end
+  d = bitcast[Ptr[AsnOctetString]](dst)
+  s = bitcast[Ptr[AsnOctetString]](src)
+  d.* = AsnOctetString.zero()
+  if s.length == 0 or s.stream == nil
+    return 1
+  end
+  mem = snmp_mem_alloc(s.length)
+  if mem == nil
+    return 0
+  end
+  dst_b = bitcast[Ptr[U8]](mem)
+  st.copy_u8s(dst_b, bitcast[Ptr[U8]](s.stream), s.length.to_usize)
+  d.stream = bitcast[Ptr[U8]?](dst_b)
+  d.length = s.length
+  d.dynamic = 1
+  1
+end
+
+@[nogc]
+def snmp_octets_free(oct: Ptr[AsnOctetString]?) -> Void
+  if oct == nil
+    return
+  end
+  o = bitcast[Ptr[AsnOctetString]](oct)
+  if o.dynamic != 0 and o.stream != nil
+    snmp_mem_free(bitcast[Ptr[Void]?](o.stream))
+  end
+  o.stream = nil
+  o.length = 0
+  o.dynamic = 0
+end
+
+@[nogc]
+def snmp_octets_ncmp(a: Ptr[AsnOctetString]?, b: Ptr[AsnOctetString]?, max_chars: U32) -> I32
+  if a == nil or b == nil
+    return 0
+  end
+  oa = bitcast[Ptr[AsnOctetString]](a)
+  ob = bitcast[Ptr[AsnOctetString]](b)
+  n = st.min_u32(st.min_u32(oa.length, ob.length), max_chars)
+  if n > 0 and oa.stream != nil and ob.stream != nil
+    sa = bitcast[Ptr[U8]](oa.stream)
+    sb = bitcast[Ptr[U8]](ob.stream)
+    i: Usize = 0
+    while i < n.to_usize
+      if sa[i] < sb[i]
+        return -1
+      elsif sa[i] > sb[i]
+        return 1
+      end
+      i += 1
+    end
+  end
+  if n == max_chars
+    return 0
+  end
+  if oa.length < ob.length
+    return -1
+  elsif oa.length > ob.length
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def snmp_asn_any_cpy(dst: Ptr[AsnAny]?, src: Ptr[AsnAny]?) -> I32
+  if dst == nil or src == nil
+    return 0
+  end
+  d = bitcast[Ptr[AsnAny]](dst)
+  s = bitcast[Ptr[AsnAny]](src)
+  d.asn_type = s.asn_type
+  if s.asn_type == st.asn_objectidentifier
+    return snmp_oid_cpy(&d.asn_value.object, &s.asn_value.object)
+  elsif s.asn_type == st.asn_octetstring or s.asn_type == st.asn_sequence or s.asn_type == st.asn_ipaddress or s.asn_type == st.asn_opaque
+    return snmp_octets_cpy(&d.asn_value.string, &s.asn_value.string)
+  end
+  d.asn_value = s.asn_value
+  1
+end
+
+@[nogc]
+def snmp_asn_any_free(val: Ptr[AsnAny]?) -> Void
+  if val == nil
+    return
+  end
+  v = bitcast[Ptr[AsnAny]](val)
+  if v.asn_type == st.asn_objectidentifier
+    snmp_oid_free(&v.asn_value.object)
+  elsif v.asn_type == st.asn_octetstring or v.asn_type == st.asn_sequence or v.asn_type == st.asn_ipaddress or v.asn_type == st.asn_opaque
+    snmp_octets_free(&v.asn_value.string)
+  end
+  v.asn_type = st.asn_null
+end
+
+@[nogc]
+def snmp_var_bind_cpy(dst: Ptr[SnmpVarBind]?, src: Ptr[SnmpVarBind]?) -> I32
+  if dst == nil or src == nil
+    return 0
+  end
+  d = bitcast[Ptr[SnmpVarBind]](dst)
+  s = bitcast[Ptr[SnmpVarBind]](src)
+  if snmp_oid_cpy(&d.name, &s.name) == 0
+    return 0
+  end
+  if snmp_asn_any_cpy(&d.value, &s.value) == 0
+    snmp_oid_free(&d.name)
+    return 0
+  end
+  1
+end
+
+@[nogc]
+def snmp_var_bind_free(vb: Ptr[SnmpVarBind]?) -> Void
+  if vb == nil
+    return
+  end
+  v = bitcast[Ptr[SnmpVarBind]](vb)
+  snmp_oid_free(&v.name)
+  snmp_asn_any_free(&v.value)
+end
+
+@[nogc]
+def snmp_var_bind_list_cpy(dst: Ptr[SnmpVarBindList]?, src: Ptr[SnmpVarBindList]?) -> I32
+  if dst == nil or src == nil
+    return 0
+  end
+  d = bitcast[Ptr[SnmpVarBindList]](dst)
+  s = bitcast[Ptr[SnmpVarBindList]](src)
+  d.* = SnmpVarBindList.zero()
+  if s.len == 0 or s.list == nil
+    return 1
+  end
+  mem = snmp_mem_alloc(s.len * sizeof[SnmpVarBind]().to_u32)
+  if mem == nil
+    return 0
+  end
+  arr = bitcast[Ptr[SnmpVarBind]](mem)
+  slist = bitcast[Ptr[SnmpVarBind]](s.list)
+  i: Usize = 0
+  while i < s.len.to_usize
+    if snmp_var_bind_cpy(&arr[i], &slist[i]) == 0
+      j: Usize = 0
+      while j < i
+        snmp_var_bind_free(&arr[j])
+        j += 1
+      end
+      snmp_mem_free(mem)
+      return 0
+    end
+    i += 1
+  end
+  d.list = bitcast[Ptr[SnmpVarBind]?](arr)
+  d.len = s.len
+  1
+end
+
+@[nogc]
+def snmp_var_bind_list_free(vbl: Ptr[SnmpVarBindList]?) -> Void
+  if vbl == nil
+    return
+  end
+  l = bitcast[Ptr[SnmpVarBindList]](vbl)
+  if l.list != nil
+    arr = bitcast[Ptr[SnmpVarBind]](l.list)
+    i: Usize = 0
+    while i < l.len.to_usize
+      snmp_var_bind_free(&arr[i])
+      i += 1
+    end
+    snmp_mem_free(bitcast[Ptr[Void]?](arr))
+  end
+  l.list = nil
+  l.len = 0
+end
+
+# NetDDE
+struct NddeShareSlot
+  used: U8
+  trusted: U8
+  name: StaticArray[U8, 64]
+end
+
+g_ndde_lock: U32 = 0
+g_ndde_shares: StaticArray[NddeShareSlot, 16] = StaticArray[NddeShareSlot, 16].zero()
+
+@[nogc]
+def ndde_share_add(name: Ptr[U8], name_len: Usize) -> U32
+  if name_len == 0 or name_len >= 64
+    return 17 # NDDE_INVALID_SHARE
+  end
+  abi.spin_lock(&g_ndde_lock)
+  i: Usize = 0
+  while i < 16
+    if g_ndde_shares[i].used != 0
+      slen = utf16.len_a(&g_ndde_shares[i].name[0])
+      if utf16.eql_ascii_ignore_case(&g_ndde_shares[i].name[0], slen, name, name_len)
+        abi.spin_unlock(&g_ndde_lock)
+        return 22 # NDDE_SHARE_ALREADY_EXIST
+      end
+    end
+    i += 1
+  end
+  i = 0
+  while i < 16
+    if g_ndde_shares[i].used == 0
+      g_ndde_shares[i] = NddeShareSlot.zero()
+      g_ndde_shares[i].used = 1
+      _ = st.copy_ascii_z(&g_ndde_shares[i].name[0], 64, name, name_len)
+      abi.spin_unlock(&g_ndde_lock)
+      return 0
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ndde_lock)
+  14 # NDDE_OUT_OF_MEMORY
+end
+
+@[nogc]
+def ndde_share_del(name: Ptr[U8], name_len: Usize) -> U32
+  abi.spin_lock(&g_ndde_lock)
+  i: Usize = 0
+  while i < 16
+    if g_ndde_shares[i].used != 0
+      slen = utf16.len_a(&g_ndde_shares[i].name[0])
+      if utf16.eql_ascii_ignore_case(&g_ndde_shares[i].name[0], slen, name, name_len)
+        g_ndde_shares[i].used = 0
+        abi.spin_unlock(&g_ndde_lock)
+        return 0
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ndde_lock)
+  23 # NDDE_SHARE_NOT_EXIST
+end
+
+@[nogc]
+def ndde_share_set_trusted(name: Ptr[U8], name_len: Usize, trusted: Bool) -> U32
+  tv: U8 = 0
+  if trusted
+    tv = 1
+  end
+  abi.spin_lock(&g_ndde_lock)
+  i: Usize = 0
+  while i < 16
+    if g_ndde_shares[i].used != 0
+      slen = utf16.len_a(&g_ndde_shares[i].name[0])
+      if utf16.eql_ascii_ignore_case(&g_ndde_shares[i].name[0], slen, name, name_len)
+        g_ndde_shares[i].trusted = tv
+        abi.spin_unlock(&g_ndde_lock)
+        return 0
+      end
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_ndde_lock)
+  23
+end

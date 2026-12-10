@@ -1,0 +1,3827 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Universal Win32, UCRT, MSVCP140 (C++14/17/20 STL), OLEAUT32, and WLDAP32
+# runtime thunks for libvodka_ntdll.so.
+
+import "ntdll/nt_util" as u
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/path" as path_mod
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/proc_thunks" as proc_thunks
+import "ntdll/crt_win32_thunks" as crt_win32_thunks
+import "ntdll/gui_thunks" as gui_thunks
+import "ntdll/win32_deep_thunks" as win32_deep_thunks
+import "ntdll/win32_base_thunks" as win32_base_thunks
+import "ntdll/cpu_topology" as cpu_topology
+import "ntdll/kernel_rpc_thunks" as kernel_rpc_thunks
+
+extern "C" def dup(oldfd: I32) -> I32
+extern "C" def fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]?
+extern "C" def fgetc(stream: Ptr[Void]) -> I32
+extern "C" def fputc(ch: I32, stream: Ptr[Void]) -> I32
+extern "C" def ungetc(ch: I32, stream: Ptr[Void]) -> I32
+extern "C" def fseeko(stream: Ptr[Void], offset: I64, whence: I32) -> I32
+extern "C" def ftello(stream: Ptr[Void]) -> I64
+extern "C" def setvbuf(stream: Ptr[Void], buf: Ptr[U8]?, mode: I32, size: Usize) -> I32
+extern "C" def strerror(errnum: I32) -> Ptr[U8]?
+extern "C" def asctime(tm_ptr: Ptr[Void]) -> Ptr[U8]?
+extern "C" def rename(old_path: Ptr[U8], new_path: Ptr[U8]) -> I32
+extern "C" def msync(addr: Ptr[Void], length: Usize, flags: I32) -> I32
+
+const invalid_handle_value: Usize = 0xFFFFFFFFFFFFFFFF
+const error_success: U32 = 0
+const error_file_not_found: U32 = 2
+const error_invalid_handle: U32 = 6
+const error_no_more_files: U32 = 18
+const error_not_supported: U32 = 50
+const error_file_exists: U32 = 80
+const error_invalid_parameter: U32 = 87
+const error_insufficient_buffer: U32 = 122
+
+const o_rdonly_host: I32 = 0
+const o_wronly_host: I32 = 1
+const o_creat_host: I32 = os_thunks.posix_o_creat
+const o_trunc_host: I32 = os_thunks.posix_o_trunc
+const o_excl_host: I32 = os_thunks.posix_o_excl
+
+const thrd_success: I32 = 0
+const thrd_nomem: I32 = 1
+const thrd_timedout: I32 = 2
+const thrd_busy: I32 = 3
+const thrd_error: I32 = 4
+const mtx_recursive: I32 = 0x100
+
+const process_heap_entry_busy: U16 = 0x0004
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+@[nogc]
+priv def win_to_posix_w(wpath: Ptr[U16]) -> Ptr[U8]?
+  utf8_len: Usize = 0
+  utf8_opt = path_mod.utf16z_to_utf8_alloc(wpath, &utf8_len)
+  if utf8_opt == nil
+    return nil
+  end
+  utf8 = bitcast[Ptr[U8]](utf8_opt)
+  res = path_mod.win32_to_posix_alloc(u.ByteSpan { ptr: utf8_opt, len: utf8_len }, nil, nil)
+  u.free(bitcast[Ptr[Void]?](utf8))
+  res
+end
+
+@[nogc]
+priv def win_to_posix_a(apath: Ptr[U8]) -> Ptr[U8]?
+  path_mod.win32_to_posix_alloc(u.span_cstr(apath), nil, nil)
+end
+
+@[nogc]
+priv def write_utf16_ascii(dst: Ptr[U16], cap: Usize, src: Ptr[U8], src_len: Usize) -> Usize
+  if cap == 0
+    return 0
+  end
+  n = cap - 1
+  if src_len < n
+    n = src_len
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i].to_u16
+    i += 1
+  end
+  dst[n] = 0
+  n
+end
+
+@[nogc]
+priv def write_utf16_str(dst: Ptr[U16], cap: Usize, s: String) -> Usize
+  write_utf16_ascii(dst, cap, s.cstr, s.len)
+end
+
+@[nogc]
+priv def utf16_len(s: Ptr[U16]) -> Usize
+  i: Usize = 0
+  while s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+priv def copy_file_posix(src_path: Ptr[U8], dst_path: Ptr[U8], fail_if_exists: Bool) -> Bool
+  src_fd = u.open(src_path, o_rdonly_host, 0)
+  if src_fd < 0
+    os_thunks.thunk_set_last_error(error_file_not_found)
+    return false
+  end
+  defer u.close(src_fd)
+
+  mode_flag = o_trunc_host
+  if fail_if_exists
+    mode_flag = o_excl_host
+  end
+  flags = o_wronly_host | o_creat_host | mode_flag
+  dst_fd = u.open(dst_path, flags, 0x1A4)
+  if dst_fd < 0
+    if fail_if_exists
+      os_thunks.thunk_set_last_error(error_file_exists)
+    else
+      os_thunks.thunk_set_last_error(error_file_not_found)
+    end
+    return false
+  end
+  defer u.close(dst_fd)
+
+  buf = StaticArray[U8, 16384].zero()
+  while true
+    rs = u.read(src_fd, &buf[0], 16384)
+    if rs < 0
+      return false
+    end
+    if rs == 0
+      break
+    end
+    off: Usize = 0
+    total = rs.to_usize
+    while off < total
+      ws = u.write(dst_fd, &buf[off], total - off)
+      if ws <= 0
+        return false
+      end
+      off += ws.to_usize
+    end
+  end
+  os_thunks.thunk_set_last_error(error_success)
+  true
+end
+
+# ============================================================================
+# USER32.dll — wsprintfW & Window/Display/Input Thunks
+# ============================================================================
+
+@[nogc]
+priv def format_u64_buf(buf: Ptr[U8], buf_len: Usize, val_in: U64, base: U64, upper: Bool) -> u.ByteSpan
+  digits = "0123456789abcdef".cstr
+  if upper
+    digits = "0123456789ABCDEF".cstr
+  end
+  v = val_in
+  pos = buf_len
+  if v == 0
+    pos -= 1
+    buf[pos] = 48
+    return u.ByteSpan { ptr: u.ptr_add_u8(buf, pos), len: buf_len - pos }
+  end
+  while v != 0 and pos > 0
+    pos -= 1
+    rem = (v % base).to_usize
+    buf[pos] = digits[rem]
+    v = v / base
+  end
+  u.ByteSpan { ptr: u.ptr_add_u8(buf, pos), len: buf_len - pos }
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wsprintf_w(
+  out_opt: Ptr[U16]?,
+  fmt_opt: Ptr[U16]?,
+  a0: Usize,
+  a1: Usize,
+  a2: Usize,
+  a3: Usize,
+  a4: Usize,
+  a5: Usize,
+  a6: Usize,
+  a7: Usize
+) -> I32
+  if out_opt == nil
+    return 0
+  end
+  out = bitcast[Ptr[U16]](out_opt)
+  if fmt_opt == nil
+    out[0] = 0
+    return 0
+  end
+  fmt = bitcast[Ptr[U16]](fmt_opt)
+  args: StaticArray[Usize, 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+  max_out: Usize = 1024
+  oi: Usize = 0
+  fi: Usize = 0
+  ai: Usize = 0
+
+  while fmt[fi] != 0 and oi < max_out
+    if fmt[fi] != 37
+      out[oi] = fmt[fi]
+      oi += 1
+      fi += 1
+      next
+    end
+    fi += 1
+    if fmt[fi] == 0
+      break
+    end
+    if fmt[fi] == 37
+      out[oi] = 37
+      oi += 1
+      fi += 1
+      next
+    end
+
+    left_align = false
+    zero_pad = false
+    while fmt[fi] == 45 or fmt[fi] == 48 or fmt[fi] == 43 or fmt[fi] == 32 or fmt[fi] == 35
+      if fmt[fi] == 45
+        left_align = true
+      end
+      if fmt[fi] == 48
+        zero_pad = true
+      end
+      fi += 1
+    end
+
+    width: Usize = 0
+    while fmt[fi] >= 48 and fmt[fi] <= 57
+      if width < 100000
+        width = width * 10 + (fmt[fi] - 48).to_usize
+      end
+      fi += 1
+    end
+
+    has_prec = false
+    prec: Usize = 0
+    if fmt[fi] == 46
+      has_prec = true
+      fi += 1
+      while fmt[fi] >= 48 and fmt[fi] <= 57
+        if prec < 100000
+          prec = prec * 10 + (fmt[fi] - 48).to_usize
+        end
+        fi += 1
+      end
+    end
+
+    is_short = false
+    is_64 = false
+    if fmt[fi] == 104
+      is_short = true
+      fi += 1
+    elsif fmt[fi] == 108
+      fi += 1
+      if fmt[fi] == 108
+        is_64 = true
+        fi += 1
+      end
+    elsif fmt[fi] == 73 and fmt[fi + 1] == 54 and fmt[fi + 2] == 52
+      is_64 = true
+      fi += 3
+    elsif fmt[fi] == 73 and fmt[fi + 1] == 51 and fmt[fi + 2] == 50
+      fi += 3
+    elsif fmt[fi] == 122
+      is_64 = true
+      fi += 1
+    end
+
+    spec = fmt[fi]
+    if spec == 0
+      break
+    end
+    fi += 1
+
+    arg: Usize = 0
+    if ai < 8
+      arg = args[ai]
+      ai += 1
+    end
+
+    if spec == 115
+      if is_short
+        if arg != 0
+          s = bitcast[Ptr[U8]](arg)
+          k: Usize = 0
+          while s[k] != 0 and (!has_prec or k < prec) and oi < max_out
+            out[oi] = s[k].to_u16
+            oi += 1
+            k += 1
+          end
+        end
+      else
+        if arg != 0
+          ws = bitcast[Ptr[U16]](arg)
+          slen: Usize = 0
+          while ws[slen] != 0 and (!has_prec or slen < prec)
+            slen += 1
+          end
+          if !left_align and width > slen
+            p = width - slen
+            while p > 0 and oi < max_out
+              out[oi] = 32
+              oi += 1
+              p -= 1
+            end
+          end
+          k: Usize = 0
+          while k < slen and oi < max_out
+            out[oi] = ws[k]
+            oi += 1
+            k += 1
+          end
+          if left_align and width > slen
+            p = width - slen
+            while p > 0 and oi < max_out
+              out[oi] = 32
+              oi += 1
+              p -= 1
+            end
+          end
+        end
+      end
+    elsif spec == 83
+      if arg != 0
+        s = bitcast[Ptr[U8]](arg)
+        k: Usize = 0
+        while s[k] != 0 and (!has_prec or k < prec) and oi < max_out
+          out[oi] = s[k].to_u16
+          oi += 1
+          k += 1
+        end
+      end
+    elsif spec == 99 or spec == 67
+      if oi < max_out
+        out[oi] = (arg & 0xFFFF).to_u16
+        oi += 1
+      end
+    elsif spec == 100 or spec == 105
+      sv: I64 = 0
+      if is_64
+        sv = bitcast[I64](arg.to_u64)
+      else
+        sv = bitcast[I32]((arg & 0xFFFFFFFF).to_u32).to_i64
+      end
+      neg = sv < 0
+      mag: U64 = 0
+      if neg
+        mag = 0.to_u64 - bitcast[U64](sv)
+      else
+        mag = sv.to_u64
+      end
+      tmp = StaticArray[U8, 32].zero()
+      digits = format_u64_buf(&tmp[0], 32, mag, 10, false)
+      sign_len: Usize = 0
+      if neg
+        sign_len = 1
+      end
+      total = digits.len + sign_len
+      pad_ch: U16 = 32
+      if zero_pad and !left_align
+        pad_ch = 48
+      end
+      if neg and pad_ch == 48 and oi < max_out
+        out[oi] = 45
+        oi += 1
+      end
+      if !left_align and width > total
+        p = width - total
+        while p > 0 and oi < max_out
+          out[oi] = pad_ch
+          oi += 1
+          p -= 1
+        end
+      end
+      if neg and pad_ch != 48 and oi < max_out
+        out[oi] = 45
+        oi += 1
+      end
+      if digits.ptr != nil
+        dp = bitcast[Ptr[U8]](digits.ptr)
+        di: Usize = 0
+        while di < digits.len and oi < max_out
+          out[oi] = dp[di].to_u16
+          oi += 1
+          di += 1
+        end
+      end
+      if left_align and width > total
+        p = width - total
+        while p > 0 and oi < max_out
+          out[oi] = 32
+          oi += 1
+          p -= 1
+        end
+      end
+    elsif spec == 117 or spec == 120 or spec == 88 or spec == 112
+      uv: U64 = (arg & 0xFFFFFFFF).to_u64
+      if is_64 or spec == 112
+        uv = arg.to_u64
+      end
+      base: U64 = 16
+      if spec == 117
+        base = 10
+      end
+      upper = spec == 88 or spec == 112
+      tmp = StaticArray[U8, 32].zero()
+      digits = format_u64_buf(&tmp[0], 32, uv, base, upper)
+      eff_w = width
+      if spec == 112 and width == 0
+        eff_w = 16
+      end
+      pad_ch: U16 = 32
+      if (zero_pad or spec == 112) and !left_align
+        pad_ch = 48
+      end
+      if !left_align and eff_w > digits.len
+        p = eff_w - digits.len
+        while p > 0 and oi < max_out
+          out[oi] = pad_ch
+          oi += 1
+          p -= 1
+        end
+      end
+      if digits.ptr != nil
+        dp = bitcast[Ptr[U8]](digits.ptr)
+        di: Usize = 0
+        while di < digits.len and oi < max_out
+          out[oi] = dp[di].to_u16
+          oi += 1
+          di += 1
+        end
+      end
+      if left_align and eff_w > digits.len
+        p = eff_w - digits.len
+        while p > 0 and oi < max_out
+          out[oi] = 32
+          oi += 1
+          p -= 1
+        end
+      end
+    else
+      if oi < max_out
+        out[oi] = spec
+        oi += 1
+      end
+    end
+  end
+  out[oi] = 0
+  oi.to_i32
+end
+
+@[repr(C)]
+struct DisplayDeviceW
+  cb: U32
+  device_name: StaticArray[U16, 32]
+  device_string: StaticArray[U16, 128]
+  state_flags: U32
+  device_id: StaticArray[U16, 128]
+  device_key: StaticArray[U16, 128]
+end
+
+@[nogc]
+priv def fmt_display_name(dst: Ptr[U8], cap: Usize, idx_one_based: U64, suffix: String) -> Usize
+  pfx = "\\\\.\\DISPLAY"
+  if cap <= pfx.len + suffix.len + 1
+    return 0
+  end
+  u.copy_bytes(dst, pfx.cstr, pfx.len)
+  pos = pfx.len
+  n = u.fmt_u64_dec(u.ptr_add_u8(dst, pos), cap - pos - suffix.len - 1, idx_one_based)
+  pos += n
+  if suffix.len > 0
+    u.copy_bytes(u.ptr_add_u8(dst, pos), suffix.cstr, suffix.len)
+    pos += suffix.len
+  end
+  dst[pos] = 0
+  pos
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_enum_display_devices_w(
+  lp_device: Ptr[U16]?,
+  dev_num: U32,
+  dd_opt: Ptr[DisplayDeviceW]?,
+  _flags: U32
+) -> I32
+  if dd_opt == nil
+    return 0
+  end
+  dd = bitcast[Ptr[DisplayDeviceW]](dd_opt)
+  count = gui_thunks.get_monitor_count()
+  cb = dd.cb
+  u.zero_bytes(bitcast[Ptr[U8]](dd), sizeof[DisplayDeviceW]())
+  dd.cb = cb
+  name_buf = StaticArray[U8, 48].zero()
+  if lp_device == nil
+    if dev_num.to_usize >= count
+      return 0
+    end
+    mon_opt = gui_thunks.get_monitor_by_index(dev_num.to_usize)
+    if mon_opt == nil
+      return 0
+    end
+    mon = mon_opt
+    nlen = fmt_display_name(&name_buf[0], 48, (mon.index + 1).to_u64, "")
+    _ = write_utf16_ascii(&dd.device_name[0], 32, &name_buf[0], nlen)
+    desc = "Vodka Secondary Display Adapter"
+    sf: U32 = 0x00000001
+    if mon.primary
+      desc = "Vodka Primary Display Adapter"
+      sf = 0x00000001 | 0x00000004
+    end
+    _ = write_utf16_str(&dd.device_string[0], 128, desc)
+    dd.state_flags = sf
+    _ = write_utf16_str(&dd.device_id[0], 128, "PCI\\VEN_1002&DEV_744C")
+  else
+    if dev_num != 0
+      return 0
+    end
+    mon_idx = gui_thunks.parse_display_device_index_w(lp_device)
+    if mon_idx >= count
+      return 0
+    end
+    nlen = fmt_display_name(&name_buf[0], 48, (mon_idx + 1).to_u64, "\\Monitor0")
+    _ = write_utf16_ascii(&dd.device_name[0], 32, &name_buf[0], nlen)
+    _ = write_utf16_str(&dd.device_string[0], 128, "Generic PnP Monitor")
+    dd.state_flags = 0x00000001 | 0x00000002
+    _ = write_utf16_str(&dd.device_id[0], 128, "MONITOR\\VODKA001")
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_system_menu(_hwnd: Usize, _revert: I32) -> Usize
+  0x4D4E0001.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_enable_menu_item(_hm: Usize, _id: U32, _en: U32) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_is_zoomed(_hwnd: Usize) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_active_window(hwnd: Usize) -> Usize
+  hwnd
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_top_window(_hwnd: Usize) -> Usize
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_window_placement(_hwnd: Usize, _lp: Ptr[Void]?) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_window_rgn(_hwnd: Usize, _hrgn: Usize, _redraw: I32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_class_long_ptr_w(_hwnd: Usize, _idx: I32) -> Usize
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_class_long_ptr_w(_hwnd: Usize, _idx: I32, _val: Isize) -> Usize
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_draw_state_w(
+  _hdc: Usize,
+  _hbr: Usize,
+  _cb: Ptr[Void]?,
+  _ldata: Usize,
+  _wdata: Usize,
+  _x: I32,
+  _y: I32,
+  _cx: I32,
+  _cy: I32,
+  _flags: U32
+) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_process_window_station() -> Usize
+  0x57530001.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_user_object_information_w(
+  _hobj: Usize,
+  index: I32,
+  info_opt: Ptr[Void]?,
+  len: U32,
+  needed_opt: Ptr[U32]?
+) -> I32
+  if index == 1
+    if needed_opt != nil
+      bitcast[Ptr[U32]](needed_opt).* = 12
+    end
+    if info_opt != nil and len >= 12
+      words = bitcast[Ptr[U32]](info_opt)
+      words[0] = 0
+      words[1] = 0
+      words[2] = 1
+      return 1
+    end
+    return 0
+  end
+  if index == 2
+    if needed_opt != nil
+      bitcast[Ptr[U32]](needed_opt).* = 16
+    end
+    if info_opt != nil and len >= 16
+      _ = write_utf16_str(bitcast[Ptr[U16]](info_opt), (len / 2).to_usize, "WinSta0")
+      return 1
+    end
+    return 0
+  end
+  if needed_opt != nil
+    bitcast[Ptr[U32]](needed_opt).* = 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_window_display_affinity(_hwnd: Usize, aff_opt: Ptr[U32]?) -> I32
+  if aff_opt != nil
+    bitcast[Ptr[U32]](aff_opt).* = 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_window_display_affinity(_hwnd: Usize, _aff: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_touch_input_info(_htouch: Usize, _c: U32, _p: Ptr[Void]?, _cb: I32) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_load_cursor_from_file_w(path_w: Ptr[U16]?) -> Usize
+  if path_w == nil
+    return 0x3001.to_usize
+  end
+  utf8_len: Usize = 0
+  utf8_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](path_w), &utf8_len)
+  if utf8_opt == nil
+    return 0x3001.to_usize
+  end
+  res = gui_thunks.load_cursor_from_file_path(u.ByteSpan { ptr: utf8_opt, len: utf8_len })
+  u.free(bitcast[Ptr[Void]?](utf8_opt))
+  res
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_register_hot_key(_hwnd: Usize, _id: I32, _fs: U32, _vk: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_unregister_hot_key(_hwnd: Usize, _id: I32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_send_input(count: U32, _inputs: Ptr[Void]?, _cb: I32) -> U32
+  count
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_dlg_item_int(_hwnd: Usize, _id: I32, translated_opt: Ptr[I32]?, _signed: I32) -> U32
+  if translated_opt != nil
+    bitcast[Ptr[I32]](translated_opt).* = 0
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_process_id_of_thread(_hthread: Usize) -> U32
+  os_thunks.thunk_get_current_process_id()
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_system_windows_directory_w(buf_opt: Ptr[U16]?, size: U32) -> U32
+  dir = "C:\\Windows"
+  if buf_opt == nil or size.to_usize < dir.len + 1
+    return (dir.len + 1).to_u32
+  end
+  write_utf16_str(bitcast[Ptr[U16]](buf_opt), size.to_usize, dir).to_u32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_system_windows_directory_a(buf_opt: Ptr[U8]?, size: U32) -> U32
+  dir = "C:\\Windows"
+  if buf_opt == nil or size.to_usize < dir.len + 1
+    return (dir.len + 1).to_u32
+  end
+  dst = bitcast[Ptr[U8]](buf_opt)
+  u.copy_bytes(dst, dir.cstr, dir.len)
+  dst[dir.len] = 0
+  dir.len.to_u32
+end
+
+# ============================================================================
+# KERNEL32.dll — File, Sync, Console, Process, Locale Thunks
+# ============================================================================
+
+@[callconv("win64")] @[nogc]
+def thunk_copy_file_a(src_a: Ptr[U8]?, dst_a: Ptr[U8]?, fail_if_exists: I32) -> I32
+  if src_a == nil or dst_a == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  ps_opt = win_to_posix_a(bitcast[Ptr[U8]](src_a))
+  if ps_opt == nil
+    return 0
+  end
+  ps = bitcast[Ptr[U8]](ps_opt)
+  defer u.free(bitcast[Ptr[Void]?](ps))
+
+  pd_opt = win_to_posix_a(bitcast[Ptr[U8]](dst_a))
+  if pd_opt == nil
+    return 0
+  end
+  pd = bitcast[Ptr[U8]](pd_opt)
+  defer u.free(bitcast[Ptr[Void]?](pd))
+
+  if copy_file_posix(ps, pd, fail_if_exists != 0)
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_move_file_w(src_w: Ptr[U16]?, dst_w: Ptr[U16]?) -> I32
+  if src_w == nil or dst_w == nil
+    return 0
+  end
+  ps_opt = win_to_posix_w(bitcast[Ptr[U16]](src_w))
+  if ps_opt == nil
+    return 0
+  end
+  ps = bitcast[Ptr[U8]](ps_opt)
+  defer u.free(bitcast[Ptr[Void]?](ps))
+
+  pd_opt = win_to_posix_w(bitcast[Ptr[U16]](dst_w))
+  if pd_opt == nil
+    return 0
+  end
+  pd = bitcast[Ptr[U8]](pd_opt)
+  defer u.free(bitcast[Ptr[Void]?](pd))
+
+  if rename(ps, pd) == 0
+    os_thunks.thunk_set_last_error(error_success)
+    return 1
+  end
+  if copy_file_posix(ps, pd, false)
+    _ = u.unlink(ps)
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_create_semaphore_a(sec: Ptr[Void]?, init_cnt: I32, max_cnt: I32, _name: Ptr[U8]?) -> Usize
+  crt_win32_thunks.thunk_create_semaphore_w(sec, init_cnt, max_cnt, nil)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_create_waitable_timer_w(sec: Ptr[Void]?, manual_reset: I32, name: Ptr[U16]?) -> Usize
+  win32_base_thunks.thunk_create_waitable_timer_w(sec, manual_reset, name)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_flush_view_of_file(base_opt: Ptr[Void]?, num_bytes: Usize) -> I32
+  if base_opt != nil
+    addr_val = bitcast[Usize](base_opt)
+    len = num_bytes
+    if len == 0
+      len = 4096
+    end
+    mask: Usize = 4095
+    aligned = addr_val & (~mask)
+    delta = addr_val - aligned
+    _ = msync(bitcast[Ptr[Void]](aligned), len + delta, 4)
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_virtual_unlock(_addr: Ptr[Void]?, _sz: Usize) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_large_page_minimum() -> Usize
+  2 * 1024 * 1024
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_heap_set_information(_h: Usize, _cls: U32, _info: Ptr[Void]?, _len: Usize) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_critical_section_spin_count(_cs: Ptr[Void]?, spin_count: U32) -> U32
+  spin_count
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_handle_information(handle: Usize, flags_opt: Ptr[U32]?) -> I32
+  if handle == 0 or handle == invalid_handle_value
+    os_thunks.thunk_set_last_error(error_invalid_handle)
+    return 0
+  end
+  if flags_opt != nil
+    bitcast[Ptr[U32]](flags_opt).* = 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_process_handle_count(_h: Usize, count_opt: Ptr[U32]?) -> I32
+  if count_opt != nil
+    bitcast[Ptr[U32]](count_opt).* = 64
+  end
+  1
+end
+
+@[repr(C)]
+struct MsvcpFileTime
+  low: U32
+  high: U32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_process_times(
+  _h: Usize,
+  creation: Ptr[MsvcpFileTime]?,
+  exit_t: Ptr[MsvcpFileTime]?,
+  kernel_t: Ptr[MsvcpFileTime]?,
+  user_t: Ptr[MsvcpFileTime]?
+) -> I32
+  ts = u.Timespec {}
+  _ = u.clock_gettime(0, &ts)
+  sec: U64 = 0
+  if ts.tv_sec > 0
+    sec = ts.tv_sec.to_u64
+  end
+  ft = (sec + 11644473600) * 10000000
+  if creation != nil
+    bitcast[Ptr[MsvcpFileTime]](creation).* = MsvcpFileTime { low: (ft & 0xFFFFFFFF).to_u32, high: (ft >> 32).to_u32 }
+  end
+  if exit_t != nil
+    bitcast[Ptr[MsvcpFileTime]](exit_t).* = MsvcpFileTime {}
+  end
+  if kernel_t != nil
+    bitcast[Ptr[MsvcpFileTime]](kernel_t).* = MsvcpFileTime { low: 10000, high: 0 }
+  end
+  if user_t != nil
+    bitcast[Ptr[MsvcpFileTime]](user_t).* = MsvcpFileTime { low: 50000, high: 0 }
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_query_full_process_image_name_w(_h: Usize, _flags: U32, out_opt: Ptr[U16]?, size_opt: Ptr[U32]?) -> I32
+  if out_opt == nil or size_opt == nil
+    return 0
+  end
+  out = bitcast[Ptr[U16]](out_opt)
+  sz = bitcast[Ptr[U32]](size_opt)
+  if sz.* == 0
+    return 0
+  end
+  link_buf = StaticArray[U8, 4096].zero()
+  se_opt = os_thunks.self_exe_path_z(&link_buf[0], 4096)
+  if se_opt == nil
+    n = write_utf16_str(out, sz.*.to_usize, "Z:\\app.exe")
+    sz.* = n.to_u32
+    return 1
+  end
+  se = se_opt
+  win_buf = StaticArray[U8, 520].zero()
+  win_buf[0] = 90 # 'Z'
+  win_buf[1] = 58 # ':'
+  copy_n = se.len
+  if copy_n > 518
+    copy_n = 518
+  end
+  se_ptr = bitcast[Ptr[U8]](se.ptr)
+  i: Usize = 0
+  while i < copy_n
+    ch = se_ptr[i]
+    if ch == 47
+      win_buf[2 + i] = 92
+    else
+      win_buf[2 + i] = ch
+    end
+    i += 1
+  end
+  total = 2 + copy_n
+  if sz.*.to_usize <= total
+    os_thunks.thunk_set_last_error(error_insufficient_buffer)
+    return 0
+  end
+  written = write_utf16_ascii(out, sz.*.to_usize, &win_buf[0], total)
+  sz.* = written.to_u32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_re_open_file(orig: Usize, _acc: U32, _shr: U32, _fl: U32) -> Usize
+  fd_opt = os_thunks.unwrap_posix_fd(orig)
+  if fd_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_handle)
+    return invalid_handle_value
+  end
+  ds = dup(fd_opt)
+  if ds < 0
+    return invalid_handle_value
+  end
+  os_thunks.wrap_posix_fd(ds)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_dll_directory_w(buf_len: U32, buf_opt: Ptr[U16]?) -> U32
+  if buf_opt != nil and buf_len > 0
+    bitcast[Ptr[U16]](buf_opt)[0] = 0
+  end
+  0
+end
+
+@[repr(C)]
+struct ConsoleScreenBufferInfo
+  dw_size_x: I16
+  dw_size_y: I16
+  dw_cursor_x: I16
+  dw_cursor_y: I16
+  w_attributes: U16
+  sr_left: I16
+  sr_top: I16
+  sr_right: I16
+  sr_bottom: I16
+  dw_max_x: I16
+  dw_max_y: I16
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_console_window() -> Usize
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_console_screen_buffer_info(_h: Usize, info_opt: Ptr[ConsoleScreenBufferInfo]?) -> I32
+  if info_opt == nil
+    return 0
+  end
+  bitcast[Ptr[ConsoleScreenBufferInfo]](info_opt).* = ConsoleScreenBufferInfo {
+    dw_size_x: 120,
+    dw_size_y: 40,
+    dw_cursor_x: 0,
+    dw_cursor_y: 0,
+    w_attributes: 7,
+    sr_left: 0,
+    sr_top: 0,
+    sr_right: 119,
+    sr_bottom: 39,
+    dw_max_x: 120,
+    dw_max_y: 40
+  }
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_console_screen_buffer_size(_h: Usize, _sz: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_console_text_attribute(_h: Usize, _attr: U16) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_console_title_a(_t: Ptr[U8]?) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_console_window_info(_h: Usize, _abs: I32, _r: Ptr[Void]?) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_write_console_a(handle: Usize, buf_opt: Ptr[U8]?, len: U32, written_opt: Ptr[U32]?, _res: Ptr[Void]?) -> I32
+  if buf_opt == nil
+    return 0
+  end
+  fd = os_thunks.unwrap_posix_fd(handle) ?? 1
+  if len > 0
+    _ = u.write(fd, bitcast[Ptr[U8]](buf_opt), len.to_usize)
+  end
+  if written_opt != nil
+    bitcast[Ptr[U32]](written_opt).* = len
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_read_console_a(_h: Usize, _buf: Ptr[Void]?, _n: U32, read_opt: Ptr[U32]?, _res: Ptr[Void]?) -> I32
+  if read_opt != nil
+    bitcast[Ptr[U32]](read_opt).* = 0
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_verify_version_info_a(_v: Ptr[Void]?, _t: U32, _cm: U64) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_process32_first_w(_s: Usize, _p: Ptr[Void]?) -> I32
+  os_thunks.thunk_set_last_error(error_no_more_files)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_process32_next_w(_s: Usize, _p: Ptr[Void]?) -> I32
+  os_thunks.thunk_set_last_error(error_no_more_files)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_k32_enum_process_modules(_p: Usize, hmods_opt: Ptr[Usize]?, cb: U32, needed_opt: Ptr[U32]?) -> I32
+  if needed_opt != nil
+    bitcast[Ptr[U32]](needed_opt).* = sizeof[Usize]().to_u32
+  end
+  if hmods_opt != nil and cb.to_usize >= sizeof[Usize]()
+    bitcast[Ptr[Usize]](hmods_opt)[0] = 0x140000000.to_usize
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_k32_enum_process_modules_ex(proc: Usize, hmods_opt: Ptr[Usize]?, cb: U32, needed_opt: Ptr[U32]?, _fl: U32) -> I32
+  thunk_k32_enum_process_modules(proc, hmods_opt, cb, needed_opt)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_k32_get_module_file_name_ex_a(_p: Usize, h_mod: Usize, out_opt: Ptr[U8]?, cap: U32) -> U32
+  win32_deep_thunks.thunk_get_module_file_name_a(h_mod, out_opt, cap)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_k32_get_module_file_name_ex_w(_p: Usize, h_mod: Usize, out_opt: Ptr[U16]?, cap: U32) -> U32
+  crt_win32_thunks.thunk_get_module_file_name_w(h_mod, out_opt, cap)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_user_preferred_ui_languages(_fl: U32, num_opt: Ptr[U32]?, buf_opt: Ptr[U16]?, cap_opt: Ptr[U32]?) -> I32
+  if num_opt != nil
+    bitcast[Ptr[U32]](num_opt).* = 1
+  end
+  needed: U32 = 7 # "en-US\0\0"
+  if cap_opt != nil
+    c = bitcast[Ptr[U32]](cap_opt)
+    if buf_opt == nil or c.* == 0
+      c.* = needed
+      return 1
+    end
+    if c.* < needed
+      c.* = needed
+      os_thunks.thunk_set_last_error(error_insufficient_buffer)
+      return 0
+    end
+    b = bitcast[Ptr[U16]](buf_opt)
+    lang = "en-US".cstr
+    i: Usize = 0
+    while i < 5
+      b[i] = lang[i].to_u16
+      i += 1
+    end
+    b[5] = 0
+    b[6] = 0
+    c.* = needed
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_resolve_locale_name(in_opt: Ptr[U16]?, out_opt: Ptr[U16]?, cap: I32) -> I32
+  if out_opt == nil or cap <= 0
+    return 6
+  end
+  out = bitcast[Ptr[U16]](out_opt)
+  if in_opt != nil
+    src = bitcast[Ptr[U16]](in_opt)
+    slen = utf16_len(src)
+    if slen > 0 and slen + 1 <= cap.to_usize
+      u.copy_bytes(bitcast[Ptr[U8]](out), bitcast[Ptr[U8]](src), slen * 2)
+      out[slen] = 0
+      return (slen + 1).to_i32
+    end
+  end
+  (write_utf16_str(out, cap.to_usize, "en-US") + 1).to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_user_geo_id(_cls: I32) -> I32
+  244 # United States
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_geo_info_w(_loc: I32, geo_type: U32, out_opt: Ptr[U16]?, cap: I32, _lang: U16) -> I32
+  val = "United States"
+  if geo_type == 4
+    val = "US"
+  elsif geo_type == 5
+    val = "USA"
+  end
+  if out_opt == nil or cap <= 0
+    return (val.len + 1).to_i32
+  end
+  (write_utf16_str(bitcast[Ptr[U16]](out_opt), cap.to_usize, val) + 1).to_i32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_number_or_currency_format_ex(
+  _loc: Ptr[U16]?,
+  _fl: U32,
+  val_opt: Ptr[U16]?,
+  _fmt: Ptr[Void]?,
+  out_opt: Ptr[U16]?,
+  cap: I32
+) -> I32
+  if val_opt == nil
+    return 0
+  end
+  val = bitcast[Ptr[U16]](val_opt)
+  slen = utf16_len(val)
+  if out_opt == nil or cap <= 0
+    return (slen + 1).to_i32
+  end
+  out = bitcast[Ptr[U16]](out_opt)
+  n = cap.to_usize - 1
+  if slen < n
+    n = slen
+  end
+  u.copy_bytes(bitcast[Ptr[U8]](out), bitcast[Ptr[U8]](val), n * 2)
+  out[n] = 0
+  (n + 1).to_i32
+end
+
+# ============================================================================
+# ADVAPI32 / GDI32 / VCRUNTIME140
+# ============================================================================
+
+@[callconv("win64")] @[nogc]
+def thunk_crypt_get_user_key(_p: Usize, _ks: U32, out_opt: Ptr[Usize]?) -> I32
+  if out_opt != nil
+    bitcast[Ptr[Usize]](out_opt).* = 0
+  end
+  os_thunks.thunk_set_last_error(error_not_supported)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crypt_set_hash_param(_h: Usize, _p: U32, _pb: Ptr[U8]?, _fl: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crypt_sign_hash_w(_h: Usize, _ks: U32, _sd: Ptr[U16]?, _fl: U32, _sig: Ptr[U8]?, len_opt: Ptr[U32]?) -> I32
+  if len_opt != nil
+    bitcast[Ptr[U32]](len_opt).* = 0
+  end
+  os_thunks.thunk_set_last_error(error_not_supported)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_text_align(_hdc: Usize, _mode: U32) -> U32
+  0
+end
+
+g_purecall_handler: Usize = 0
+
+@[callconv("win64")] @[nogc]
+def thunk_set_purecall_handler(handler: Usize) -> Usize
+  prev = g_purecall_handler
+  g_purecall_handler = handler
+  prev
+end
+
+# ============================================================================
+# UCRT (api-ms-win-crt-*) Thunks
+# ============================================================================
+
+@[callconv("win64")] @[nogc]
+def thunk_wcstombs_s(ret_opt: Ptr[Usize]?, dst_opt: Ptr[U8]?, dst_cap: Usize, src_opt: Ptr[U16]?, max_count: Usize) -> I32
+  if src_opt == nil
+    return 22
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  slen = utf16_len(src)
+  to_conv = slen
+  if max_count != invalid_handle_value and max_count < slen
+    to_conv = max_count
+  end
+  if dst_opt == nil
+    if ret_opt != nil
+      bitcast[Ptr[Usize]](ret_opt).* = to_conv + 1
+    end
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](dst_opt)
+  if dst_cap == 0
+    return 34
+  end
+  n = dst_cap - 1
+  if to_conv < n
+    n = to_conv
+  end
+  i: Usize = 0
+  while i < n
+    ch = src[i]
+    if ch < 128
+      dst[i] = ch.to_u8
+    else
+      dst[i] = 63 # '?'
+    end
+    i += 1
+  end
+  dst[n] = 0
+  if ret_opt != nil
+    bitcast[Ptr[Usize]](ret_opt).* = n + 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wcscat_s(dst_opt: Ptr[U16]?, dst_cap: Usize, src_opt: Ptr[U16]?) -> I32
+  if dst_opt == nil or src_opt == nil
+    return 22
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  src = bitcast[Ptr[U16]](src_opt)
+  dlen: Usize = 0
+  while dlen < dst_cap and dst[dlen] != 0
+    dlen += 1
+  end
+  slen = utf16_len(src)
+  if dlen + slen + 1 > dst_cap
+    return 34
+  end
+  u.copy_bytes(bitcast[Ptr[U8]](&dst[dlen]), bitcast[Ptr[U8]](src), slen * 2)
+  dst[dlen + slen] = 0
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wcsncpy_s(dst_opt: Ptr[U16]?, dst_cap: Usize, src_opt: Ptr[U16]?, count: Usize) -> I32
+  if dst_opt == nil
+    return 22
+  end
+  dst = bitcast[Ptr[U16]](dst_opt)
+  if src_opt == nil
+    if dst_cap > 0
+      dst[0] = 0
+    end
+    return 22
+  end
+  if dst_cap == 0
+    return 22
+  end
+  src = bitcast[Ptr[U16]](src_opt)
+  slen = utf16_len(src)
+  n = dst_cap - 1
+  if slen < n
+    n = slen
+  end
+  if count < n
+    n = count
+  end
+  u.copy_bytes(bitcast[Ptr[U8]](dst), bitcast[Ptr[U8]](src), n * 2)
+  dst[n] = 0
+  0
+end
+
+@[repr(C)]
+struct WinStat64i32
+  st_dev: U32
+  st_ino: U16
+  st_mode: U16
+  st_nlink: I16
+  st_uid: I16
+  st_gid: I16
+  _pad0: U16
+  st_rdev: U32
+  st_size: I32
+  st_atime: I64
+  st_mtime: I64
+  st_ctime: I64
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fstat64i32(fd: I32, st_opt: Ptr[WinStat64i32]?) -> I32
+  if st_opt == nil or fd < 0
+    return -1
+  end
+  lst = os_thunks.PosixStatx {}
+  if os_thunks.posix_statx(fd, "".cstr, 0x1000, 0x07FF, bitcast[Ptr[Void]](&lst)) != 0
+    return -1
+  end
+  bitcast[Ptr[WinStat64i32]](st_opt).* = WinStat64i32 {
+    st_dev: 0,
+    st_ino: (lst.stx_ino & 0xFFFF).to_u16,
+    st_mode: lst.stx_mode,
+    st_nlink: (lst.stx_nlink & 0xFFFF).to_i16,
+    st_uid: (lst.stx_uid & 0xFFFF).to_i16,
+    st_gid: (lst.stx_gid & 0xFFFF).to_i16,
+    _pad0: 0,
+    st_rdev: 0,
+    st_size: bitcast[I32]((lst.stx_size & 0xFFFFFFFF).to_u32),
+    st_atime: lst.stx_atime.tv_sec,
+    st_mtime: lst.stx_mtime.tv_sec,
+    st_ctime: lst.stx_ctime.tv_sec
+  }
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_ldclass(x: F64) -> I16
+  bits = bitcast[U64](x)
+  exp = (bits >> 52) & 0x7FF
+  frac = bits & 0x000FFFFFFFFFFFFF.to_u64
+  if exp == 0x7FF
+    if frac != 0
+      return 2 # _FP_NAN
+    end
+    return 1 # _FP_INFINITE
+  end
+  if exp == 0
+    if frac == 0
+      return 0 # _FP_ZERO
+    end
+    return -2 # _FP_SUBNORMAL
+  end
+  -1 # _FP_NORMAL
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strerror_s(buf_opt: Ptr[U8]?, cap: Usize, errnum: I32) -> I32
+  if buf_opt == nil or cap == 0
+    return 22
+  end
+  buf = bitcast[Ptr[U8]](buf_opt)
+  msg_opt = strerror(errnum)
+  msg_p = "Unknown error".cstr
+  msg_len: Usize = 13
+  if msg_opt != nil
+    msg_p = bitcast[Ptr[U8]](msg_opt)
+    msg_len = u.cstr_len(msg_p)
+  end
+  n = cap - 1
+  if msg_len < n
+    n = msg_len
+  end
+  u.copy_bytes(buf, msg_p, n)
+  buf[n] = 0
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_timezone(sec_opt: Ptr[I32]?) -> I32
+  if sec_opt != nil
+    bitcast[Ptr[I32]](sec_opt).* = 0
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_dstbias(sec_opt: Ptr[I32]?) -> I32
+  if sec_opt != nil
+    bitcast[Ptr[I32]](sec_opt).* = 0
+  end
+  0
+end
+
+g_crt_fmode: I32 = 0x4000
+
+@[callconv("win64")] @[nogc]
+def thunk_set_fmode(mode: I32) -> I32
+  g_crt_fmode = mode
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_stream_buffer_pointers(_a: Ptr[Void]?, _b: Ptr[Void]?, _c: Ptr[Void]?) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fgetpos(stream_opt: Ptr[Void]?, pos_opt: Ptr[I64]?) -> I32
+  if stream_opt == nil or pos_opt == nil
+    return -1
+  end
+  cur = ftello(bitcast[Ptr[Void]](stream_opt))
+  if cur < 0
+    return -1
+  end
+  bitcast[Ptr[I64]](pos_opt).* = cur
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fsetpos(stream_opt: Ptr[Void]?, pos_opt: Ptr[I64]?) -> I32
+  if stream_opt == nil or pos_opt == nil
+    return -1
+  end
+  fseeko(bitcast[Ptr[Void]](stream_opt), bitcast[Ptr[I64]](pos_opt).*, 0)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_setbuf(stream_opt: Ptr[Void]?, buf: Ptr[U8]?) -> Void
+  if stream_opt == nil
+    return
+  end
+  mode: I32 = 2 # _IONBF
+  if buf != nil
+    mode = 0 # _IOFBF
+  end
+  _ = setvbuf(bitcast[Ptr[Void]](stream_opt), buf, mode, 512)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wfsopen(filename: Ptr[U16]?, mode: Ptr[U16]?, _shflag: I32) -> Ptr[Void]?
+  if filename == nil or mode == nil
+    return nil
+  end
+  posix_opt = win_to_posix_w(bitcast[Ptr[U16]](filename))
+  if posix_opt == nil
+    return nil
+  end
+  posix_p = bitcast[Ptr[U8]](posix_opt)
+  defer u.free(bitcast[Ptr[Void]?](posix_p))
+
+  m = bitcast[Ptr[U16]](mode)
+  mbuf = StaticArray[U8, 16].zero()
+  mi: Usize = 0
+  j: Usize = 0
+  while m[j] != 0 and mi < 15
+    ch = m[j]
+    if ch == 114 or ch == 119 or ch == 97 or ch == 43 or ch == 98
+      mbuf[mi] = ch.to_u8
+      mi += 1
+    end
+    j += 1
+  end
+  if mi == 0
+    mbuf[0] = 114 # 'r'
+  end
+  fopen(posix_p, &mbuf[0])
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_register_thread_local_exe_atexit_callback(_cb: Usize) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_wassert(_expr: Ptr[U16]?, _file: Ptr[U16]?, _line: U32) -> Void
+  u._exit(3)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_assert(_expr: Ptr[U8]?, _file: Ptr[U8]?, _line: U32) -> Void
+  u._exit(3)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_invoke_watson(_expr: Ptr[U16]?, _fn: Ptr[U16]?, _file: Ptr[U16]?, _line: U32, _res: Usize) -> Void
+  u._exit(3)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_terminate() -> Void
+  u._exit(3)
+end
+
+# ============================================================================
+# MSVCP140.dll (MSVC C++14/17/20 STL Locale, Facet, Iostream, Errors)
+# ============================================================================
+
+@[repr(C)]
+struct FacetVtbl
+  dtor: @[callconv("win64")] @[nogc] Fn(Ptr[Void], U32) -> Ptr[Void]
+  incref: @[callconv("win64")] @[nogc] Fn(Ptr[Void]) -> Void
+  decref: @[callconv("win64")] @[nogc] Fn(Ptr[Void]) -> Ptr[Void]?
+end
+
+@[callconv("win64")] @[nogc]
+priv def facet_dtor(this_p: Ptr[Void], _fl: U32) -> Ptr[Void]
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def facet_incref(_this_p: Ptr[Void]) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+priv def facet_decref(_this_p: Ptr[Void]) -> Ptr[Void]?
+  nil
+end
+
+const g_facet_vtbl: FacetVtbl = FacetVtbl.new(&facet_dtor, &facet_incref, &facet_decref)
+
+@[repr(C)]
+struct StaticFacet
+  vtbl: Ptr[FacetVtbl]?
+  refs: Usize
+  pad: StaticArray[U8, 64]
+end
+
+g_facets_init: U32 = 0
+g_facet_codecvt_c: StaticFacet = StaticFacet {}
+g_facet_codecvt_w: StaticFacet = StaticFacet {}
+g_facet_ctype_c: StaticFacet = StaticFacet {}
+g_facet_time_get_c: StaticFacet = StaticFacet {}
+g_facet_time_put_c: StaticFacet = StaticFacet {}
+
+@[nogc]
+priv def init_static_facet(f: Ptr[StaticFacet]) -> Void
+  f.vtbl = &g_facet_vtbl
+  f.refs = 1
+end
+
+@[nogc]
+priv def ensure_facets_init() -> Void
+  cur = (&g_facets_init).atomic_load(u.ord_acquire)
+  if cur == 2
+    return
+  end
+  if (&g_facets_init).atomic_cas(0.to_u32, 1.to_u32, u.ord_acq_rel, u.ord_acquire)
+    init_static_facet(&g_facet_codecvt_c)
+    init_static_facet(&g_facet_codecvt_w)
+    init_static_facet(&g_facet_ctype_c)
+    init_static_facet(&g_facet_time_get_c)
+    init_static_facet(&g_facet_time_put_c)
+    (&g_facets_init).atomic_store(2.to_u32, u.ord_release)
+    return
+  end
+  while (&g_facets_init).atomic_load(u.ord_acquire) != 2
+    Atomic.pause()
+  end
+end
+
+g_global_locimp: StaticArray[Usize, 64] = StaticArray[Usize, 64].zero()
+g_classic_locale: StaticArray[Usize, 2] = [0, 0]
+g_std_cerr: StaticArray[Usize, 64] = StaticArray[Usize, 64].zero()
+g_std_cout: StaticArray[Usize, 64] = StaticArray[Usize, 64].zero()
+g_std_raise_handler: Usize = 0
+
+# Additional KERNEL32.dll thunks (UE4 / PhysX / TBB / Audio)
+
+@[callconv("win64")] @[nogc]
+def thunk_get_process_heaps(num_heaps: U32, heaps_opt: Ptr[Usize]?) -> U32
+  if num_heaps >= 1 and heaps_opt != nil
+    bitcast[Ptr[Usize]](heaps_opt)[0] = os_thunks.thunk_get_process_heap()
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cancel_waitable_timer(h_timer: Usize) -> I32
+  win32_base_thunks.thunk_cancel_waitable_timer(h_timer)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_create_event_ex_a(lp_attr: Ptr[Void]?, _name: Ptr[U8]?, dw_flags: U32, _acc: U32) -> Usize
+  manual_reset: I32 = 0
+  if (dw_flags & 0x1) != 0
+    manual_reset = 1
+  end
+  initial_state: I32 = 0
+  if (dw_flags & 0x2) != 0
+    initial_state = 1
+  end
+  crt_win32_thunks.thunk_create_event_w(lp_attr, manual_reset, initial_state, nil)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_find_first_file_ex_a(
+  lp_file_name: Ptr[U8]?,
+  _info_level: U32,
+  lp_find_file_data: Ptr[Void]?,
+  _search_op: U32,
+  _search_filter: Ptr[Void]?,
+  _flags: U32
+) -> Usize
+  proc_thunks.thunk_find_first_file_a(lp_file_name, bitcast[Ptr[proc_thunks.Win32FindDataA]?](lp_find_file_data))
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_process_affinity_mask(_h: Usize, proc_mask: Ptr[Usize]?, sys_mask: Ptr[Usize]?) -> I32
+  if cpu_topology.get_process_affinity_mask(proc_mask, sys_mask)
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_thread_error_mode() -> U32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_disk_free_space_a(
+  _root: Ptr[U8]?,
+  sectors_per_cluster: Ptr[U32]?,
+  bytes_per_sector: Ptr[U32]?,
+  num_free_clusters: Ptr[U32]?,
+  total_num_clusters: Ptr[U32]?
+) -> I32
+  if sectors_per_cluster != nil
+    bitcast[Ptr[U32]](sectors_per_cluster).* = 8
+  end
+  if bytes_per_sector != nil
+    bitcast[Ptr[U32]](bytes_per_sector).* = 512
+  end
+  if num_free_clusters != nil
+    bitcast[Ptr[U32]](num_free_clusters).* = 64 * 1024 * 1024
+  end
+  if total_num_clusters != nil
+    bitcast[Ptr[U32]](total_num_clusters).* = 128 * 1024 * 1024
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_disk_free_space_w(
+  _root: Ptr[U16]?,
+  sectors_per_cluster: Ptr[U32]?,
+  bytes_per_sector: Ptr[U32]?,
+  num_free_clusters: Ptr[U32]?,
+  total_num_clusters: Ptr[U32]?
+) -> I32
+  thunk_get_disk_free_space_a(nil, sectors_per_cluster, bytes_per_sector, num_free_clusters, total_num_clusters)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_disk_free_space_ex_a(
+  _dir: Ptr[U8]?,
+  free_avail: Ptr[U64]?,
+  total_bytes: Ptr[U64]?,
+  total_free: Ptr[U64]?
+) -> I32
+  free_b: U64 = 256.to_u64 * 1024 * 1024 * 1024
+  total_b: U64 = 512.to_u64 * 1024 * 1024 * 1024
+  if free_avail != nil
+    bitcast[Ptr[U64]](free_avail).* = free_b
+  end
+  if total_bytes != nil
+    bitcast[Ptr[U64]](total_bytes).* = total_b
+  end
+  if total_free != nil
+    bitcast[Ptr[U64]](total_free).* = free_b
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_logical_processor_information(buf_opt: Ptr[U8]?, ret_len_opt: Ptr[U32]?) -> I32
+  if ret_len_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  ret_len = bitcast[Ptr[U32]](ret_len_opt)
+  topo = cpu_topology.get_host_topology()
+  if cpu_topology.write_logical_processor_info(topo, buf_opt, ret_len) == cpu_topology.WriteStatus.insufficient_buffer
+    os_thunks.thunk_set_last_error(error_insufficient_buffer)
+    return 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_numa_highest_node_number(highest_opt: Ptr[U32]?) -> I32
+  if highest_opt != nil
+    bitcast[Ptr[U32]](highest_opt).* = 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_thread_times(_h: Usize, create: Ptr[U64]?, exit_t: Ptr[U64]?, kernel: Ptr[U64]?, user: Ptr[U64]?) -> I32
+  if create != nil
+    bitcast[Ptr[U64]](create).* = 0
+  end
+  if exit_t != nil
+    bitcast[Ptr[U64]](exit_t).* = 0
+  end
+  if kernel != nil
+    bitcast[Ptr[U64]](kernel).* = 0
+  end
+  if user != nil
+    bitcast[Ptr[U64]](user).* = 0
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_query_depth_s_list(list_head: Ptr[Void]?) -> U16
+  if list_head == nil
+    return 0
+  end
+  w = bitcast[Ptr[U64]](list_head).*
+  (w & 0xFFFF).to_u16
+end
+
+g_next_tq_handle: Usize = 0x7C000001.to_usize
+
+@[callconv("win64")] @[nogc]
+def thunk_create_timer_queue() -> Usize
+  (&g_next_tq_handle).atomic_add(1.to_usize, u.ord_monotonic)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_create_timer_queue_timer(
+  ph_new_timer: Ptr[Usize]?,
+  _tq: Usize,
+  _cb: Ptr[Void]?,
+  _param: Ptr[Void]?,
+  _due: U32,
+  _per: U32,
+  _fl: U32
+) -> I32
+  if ph_new_timer != nil
+    bitcast[Ptr[Usize]](ph_new_timer).* = (&g_next_tq_handle).atomic_add(1.to_usize, u.ord_monotonic)
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_change_timer_queue_timer(_tq: Usize, _t: Usize, _due: U32, _per: U32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_delete_timer_queue_timer(_tq: Usize, _t: Usize, completion_event: Usize) -> I32
+  if completion_event != 0 and completion_event != invalid_handle_value
+    _ = os_thunks.thunk_set_event(completion_event)
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_delete_timer_queue_ex(_tq: Usize, completion_event: Usize) -> I32
+  if completion_event != 0 and completion_event != invalid_handle_value
+    _ = os_thunks.thunk_set_event(completion_event)
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_compare_string_ordinal(
+  s1_opt: Ptr[U16]?,
+  cch1_in: I32,
+  s2_opt: Ptr[U16]?,
+  cch2_in: I32,
+  ignore_case: I32
+) -> I32
+  if s1_opt == nil or s2_opt == nil
+    return 0
+  end
+  s1 = bitcast[Ptr[U16]](s1_opt)
+  s2 = bitcast[Ptr[U16]](s2_opt)
+  len1: Usize = 0
+  if cch1_in < 0
+    len1 = utf16_len(s1)
+  else
+    len1 = cch1_in.to_usize
+  end
+  len2: Usize = 0
+  if cch2_in < 0
+    len2 = utf16_len(s2)
+  else
+    len2 = cch2_in.to_usize
+  end
+  min_len = len1
+  if len2 < min_len
+    min_len = len2
+  end
+  i: Usize = 0
+  while i < min_len
+    a = s1[i]
+    b = s2[i]
+    if ignore_case != 0
+      if a >= 97 and a <= 122
+        a -= 32
+      end
+      if b >= 97 and b <= 122
+        b -= 32
+      end
+    end
+    if a < b
+      return 1
+    end
+    if a > b
+      return 3
+    end
+    i += 1
+  end
+  if len1 < len2
+    return 1
+  end
+  if len1 > len2
+    return 3
+  end
+  2
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_heap_destroy(_h: Usize) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_heap_lock(_h: Usize) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_heap_unlock(_h: Usize) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_set_thread_context(_h: Usize, _ctx: Ptr[Void]?) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_virtual_protect_ex(
+  _h: Usize,
+  addr: Ptr[Void]?,
+  size: Usize,
+  new_prot: U32,
+  old_prot: Ptr[U32]?
+) -> I32
+  os_thunks.thunk_virtual_protect(addr, size, new_prot, old_prot)
+end
+
+@[nogc]
+priv def append_str(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], s: String) -> Bool
+  if pos.* + s.len > cap
+    return false
+  end
+  u.copy_bytes(u.ptr_add_u8(dst, pos.*), s.cstr, s.len)
+  pos.* += s.len
+  true
+end
+
+@[nogc]
+priv def append_dec(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], v: U64) -> Bool
+  tmp = StaticArray[U8, 24].zero()
+  n = u.fmt_u64_dec(&tmp[0], 24, v)
+  if n == 0 or pos.* + n > cap
+    return false
+  end
+  u.copy_bytes(u.ptr_add_u8(dst, pos.*), &tmp[0], n)
+  pos.* += n
+  true
+end
+
+@[nogc]
+priv def format_sid_to_buf(psid: Ptr[Void]?, out: Ptr[U8], out_cap: Usize) -> u.ByteSpan
+  def_s = "S-1-5-21-1000-1000-1000-1000"
+  if psid == nil
+    return u.span_str(def_s)
+  end
+  raw = bitcast[Ptr[U8]](psid)
+  rev = raw[0]
+  sub_cnt = raw[1]
+  if rev == 0 or sub_cnt > 15
+    return u.span_str(def_s)
+  end
+  auth: U64 = 0
+  i: Usize = 0
+  while i < 6
+    auth = (auth << 8) | raw[2 + i].to_u64
+    i += 1
+  end
+  pos: Usize = 0
+  if !append_str(out, out_cap, &pos, "S-")
+    return u.span_str(def_s)
+  end
+  if !append_dec(out, out_cap, &pos, rev.to_u64)
+    return u.span_str(def_s)
+  end
+  if !append_str(out, out_cap, &pos, "-")
+    return u.span_str(def_s)
+  end
+  if !append_dec(out, out_cap, &pos, auth)
+    return u.span_str(def_s)
+  end
+  si: Usize = 0
+  while si < sub_cnt.to_usize
+    sub = u.read_u32_le(raw, 8 + si * 4)
+    if !append_str(out, out_cap, &pos, "-")
+      return u.span_str(def_s)
+    end
+    if !append_dec(out, out_cap, &pos, sub.to_u64)
+      return u.span_str(def_s)
+    end
+    si += 1
+  end
+  u.ByteSpan { ptr: out, len: pos }
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_convert_sid_to_string_sid_a(psid: Ptr[Void]?, out_str: Ptr[Ptr[U8]?]?) -> I32
+  if out_str == nil
+    return 0
+  end
+  tmp = StaticArray[U8, 256].zero()
+  s = format_sid_to_buf(psid, &tmp[0], 256)
+  mem = u.malloc(s.len + 1)
+  if mem == nil
+    return 0
+  end
+  dst = bitcast[Ptr[U8]](mem)
+  if s.ptr != nil and s.len > 0
+    u.copy_bytes(dst, bitcast[Ptr[U8]](s.ptr), s.len)
+  end
+  dst[s.len] = 0
+  bitcast[Ptr[Ptr[U8]?]](out_str).* = dst
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_convert_sid_to_string_sid_w(psid: Ptr[Void]?, out_str: Ptr[Ptr[U16]?]?) -> I32
+  if out_str == nil
+    return 0
+  end
+  tmp = StaticArray[U8, 256].zero()
+  s = format_sid_to_buf(psid, &tmp[0], 256)
+  mem = u.malloc((s.len + 1) * 2)
+  if mem == nil
+    return 0
+  end
+  dst = bitcast[Ptr[U16]](mem)
+  if s.ptr != nil
+    sp = bitcast[Ptr[U8]](s.ptr)
+    i: Usize = 0
+    while i < s.len
+      dst[i] = sp[i].to_u16
+      i += 1
+    end
+  end
+  dst[s.len] = 0
+  bitcast[Ptr[Ptr[U16]?]](out_str).* = dst
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_is_wow64_process(_h: Usize, out_wow64: Ptr[I32]?) -> I32
+  if out_wow64 != nil
+    bitcast[Ptr[I32]](out_wow64).* = 0
+  end
+  1
+end
+
+@[repr(C)]
+struct ProcessHeapEntry
+  lp_data: Ptr[Void]?
+  cb_data: U32
+  cb_overhead: U8
+  i_region_index: U8
+  w_flags: U16
+  _union_pad: StaticArray[U8, 24]
+end
+
+static_assert(offsetof[ProcessHeapEntry, lp_data]() == 0x00, "ProcessHeapEntry.lp_data offset mismatch")
+static_assert(offsetof[ProcessHeapEntry, cb_data]() == 0x08, "ProcessHeapEntry.cb_data offset mismatch")
+static_assert(offsetof[ProcessHeapEntry, cb_overhead]() == 0x0C, "ProcessHeapEntry.cb_overhead offset mismatch")
+static_assert(offsetof[ProcessHeapEntry, i_region_index]() == 0x0D, "ProcessHeapEntry.i_region_index offset mismatch")
+static_assert(offsetof[ProcessHeapEntry, w_flags]() == 0x0E, "ProcessHeapEntry.w_flags offset mismatch")
+static_assert(sizeof[ProcessHeapEntry]() == 0x28, "ProcessHeapEntry size mismatch")
+
+g_heap_walk_block: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+
+@[callconv("win64")] @[nogc]
+def thunk_heap_walk(h_heap: Usize, entry_opt: Ptr[Void]?) -> I32
+  if h_heap == 0 or entry_opt == nil
+    os_thunks.thunk_set_last_error(error_invalid_parameter)
+    return 0
+  end
+  entry = bitcast[Ptr[ProcessHeapEntry]](entry_opt)
+  if entry.lp_data == nil
+    entry.* = ProcessHeapEntry {
+      lp_data: bitcast[Ptr[Void]?](&g_heap_walk_block[0]),
+      cb_data: 64,
+      cb_overhead: 16,
+      i_region_index: 0,
+      w_flags: process_heap_entry_busy
+    }
+    return 1
+  end
+  os_thunks.thunk_set_last_error(259)
+  0
+end
+
+# ============================================================================
+# Futex-backed MSVCP140 C++11/14/17/20 Threading (_Mtx_*, _Cnd_*, _Thrd_*, _Xtime_*)
+# ============================================================================
+
+@[repr(C)]
+struct MsvcpXtime
+  sec: I64
+  nsec: I32
+  pad0: I32
+end
+
+# Fits inside MSVC's 80-byte _Mtx_internal_imp_t and supports zero-init.
+@[repr(C)]
+struct MsvcpMtxImp
+  mtype: I32
+  lock_state: U32
+  owner_tid: U32
+  count: U32
+  magic: U32
+  _pad: StaticArray[U32, 3]
+end
+
+# Fits inside MSVC's 72-byte _Cnd_internal_imp_t and supports zero-init.
+@[repr(C)]
+struct MsvcpCndImp
+  seq: U32
+  _pad: StaticArray[U32, 3]
+end
+
+@[nogc]
+priv def compute_remaining_timeout_ns(target: Ptr[MsvcpXtime]) -> U64
+  now = u.Timespec {}
+  _ = u.clock_gettime(0, &now)
+  sec_diff = target.sec - now.tv_sec
+  if sec_diff < -1000000000
+    return 0
+  end
+  if sec_diff > 2000000000
+    return 2000000000.to_u64 * 1000000000.to_u64
+  end
+  ns_diff = sec_diff * 1000000000 + (target.nsec.to_i64 - now.tv_nsec)
+  if ns_diff <= 0
+    return 0
+  end
+  ns_diff.to_u64
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_init_in_situ(raw: Ptr[Void]?, mtype: I32) -> Void
+  if raw == nil
+    return
+  end
+  m = bitcast[Ptr[MsvcpMtxImp]](raw)
+  m.* = MsvcpMtxImp {
+    mtype: mtype,
+    lock_state: 0,
+    owner_tid: 0,
+    count: 0,
+    magic: 0x564D5458
+  }
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_init(out_mtx: Ptr[Ptr[Void]?]?, mtype: I32) -> I32
+  if out_mtx == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_mtx)
+  mem = u.malloc(sizeof[MsvcpMtxImp]())
+  if mem == nil
+    out.* = nil
+    return thrd_nomem
+  end
+  thunk_mtx_init_in_situ(mem, mtype)
+  out.* = mem
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_destroy_in_situ(raw: Ptr[Void]?) -> Void
+  if raw == nil
+    return
+  end
+  bitcast[Ptr[MsvcpMtxImp]](raw).* = MsvcpMtxImp {}
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_destroy(raw: Ptr[Void]?) -> Void
+  if raw == nil
+    return
+  end
+  thunk_mtx_destroy_in_situ(raw)
+  u.free(raw)
+end
+
+@[nogc]
+priv def mtx_acquire(m: Ptr[MsvcpMtxImp], try_only: Bool) -> I32
+  tid = os_thunks.thunk_get_current_thread_id()
+  if (&m.owner_tid).atomic_load(u.ord_acquire) == tid
+    if (m.mtype & mtx_recursive) != 0
+      m.count += 1
+      return thrd_success
+    end
+    return thrd_busy
+  end
+
+  if (&m.lock_state).atomic_cas(0.to_u32, 1.to_u32, u.ord_acquire, u.ord_monotonic)
+    (&m.owner_tid).atomic_store(tid, u.ord_release)
+    m.count = 1
+    return thrd_success
+  end
+  if try_only
+    return thrd_busy
+  end
+
+  while (&m.lock_state).atomic_xchg(2.to_u32, u.ord_acquire) != 0
+    _ = os_thunks.futex_wait_ns_raw(&m.lock_state, 2, false, 0)
+  end
+  (&m.owner_tid).atomic_store(tid, u.ord_release)
+  m.count = 1
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_lock(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return thrd_error
+  end
+  mtx_acquire(bitcast[Ptr[MsvcpMtxImp]](raw), false)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_trylock(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return thrd_error
+  end
+  mtx_acquire(bitcast[Ptr[MsvcpMtxImp]](raw), true)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_timedlock(raw: Ptr[Void]?, xt: Ptr[MsvcpXtime]?) -> I32
+  if raw == nil
+    return thrd_error
+  end
+  m = bitcast[Ptr[MsvcpMtxImp]](raw)
+  if mtx_acquire(m, true) == thrd_success
+    return thrd_success
+  end
+  if xt == nil
+    return thrd_timedout
+  end
+  target = bitcast[Ptr[MsvcpXtime]](xt)
+  tid = os_thunks.thunk_get_current_thread_id()
+  while true
+    diff_ns = compute_remaining_timeout_ns(target)
+    if diff_ns == 0
+      return thrd_timedout
+    end
+    if (&m.lock_state).atomic_xchg(2.to_u32, u.ord_acquire) == 0
+      (&m.owner_tid).atomic_store(tid, u.ord_release)
+      m.count = 1
+      return thrd_success
+    end
+    if os_thunks.futex_wait_ns_raw(&m.lock_state, 2, true, diff_ns) == os_thunks.posix_etimedout
+      return thrd_timedout
+    end
+  end
+  thrd_timedout
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_unlock(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return thrd_error
+  end
+  m = bitcast[Ptr[MsvcpMtxImp]](raw)
+  if m.count == 0
+    return thrd_success
+  end
+  m.count -= 1
+  if m.count > 0
+    return thrd_success
+  end
+  (&m.owner_tid).atomic_store(0.to_u32, u.ord_release)
+  if (&m.lock_state).atomic_xchg(0.to_u32, u.ord_release) == 2
+    os_thunks.futex_wake_raw(&m.lock_state, 1)
+  end
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_current_owns(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return 0
+  end
+  m = bitcast[Ptr[MsvcpMtxImp]](raw)
+  if (&m.owner_tid).atomic_load(u.ord_acquire) == os_thunks.thunk_get_current_thread_id()
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_clear_owner(raw: Ptr[Void]?) -> Void
+  if raw == nil
+    return
+  end
+  m = bitcast[Ptr[MsvcpMtxImp]](raw)
+  (&m.owner_tid).atomic_store(0.to_u32, u.ord_release)
+  m.count = 0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_mtx_reset_owner(raw: Ptr[Void]?) -> Void
+  if raw == nil
+    return
+  end
+  m = bitcast[Ptr[MsvcpMtxImp]](raw)
+  (&m.owner_tid).atomic_store(os_thunks.thunk_get_current_thread_id(), u.ord_release)
+  if m.count == 0
+    m.count = 1
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_init_in_situ(raw: Ptr[Void]?) -> Void
+  if raw == nil
+    return
+  end
+  bitcast[Ptr[MsvcpCndImp]](raw).* = MsvcpCndImp {}
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_init(out_cnd: Ptr[Ptr[Void]?]?) -> I32
+  if out_cnd == nil
+    return thrd_error
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_cnd)
+  mem = u.malloc(sizeof[MsvcpCndImp]())
+  if mem == nil
+    out.* = nil
+    return thrd_nomem
+  end
+  thunk_cnd_init_in_situ(mem)
+  out.* = mem
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_destroy_in_situ(_raw: Ptr[Void]?) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_destroy(raw: Ptr[Void]?) -> Void
+  if raw != nil
+    u.free(raw)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_signal(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[MsvcpCndImp]](raw)
+  _ = (&c.seq).atomic_add(1.to_u32, u.ord_release)
+  os_thunks.futex_wake_raw(&c.seq, 1)
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_broadcast(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[MsvcpCndImp]](raw)
+  _ = (&c.seq).atomic_add(1.to_u32, u.ord_release)
+  os_thunks.futex_wake_raw(&c.seq, 0x7FFFFFFF.to_u32)
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_wait(cnd_raw: Ptr[Void]?, mtx_raw: Ptr[Void]?) -> I32
+  if cnd_raw == nil
+    return thrd_error
+  end
+  c = bitcast[Ptr[MsvcpCndImp]](cnd_raw)
+  snap = (&c.seq).atomic_load(u.ord_acquire)
+  _ = thunk_mtx_unlock(mtx_raw)
+  _ = os_thunks.futex_wait_ns_raw(&c.seq, snap, false, 0)
+  thunk_mtx_lock(mtx_raw)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_timedwait(cnd_raw: Ptr[Void]?, mtx_raw: Ptr[Void]?, xt: Ptr[MsvcpXtime]?) -> I32
+  if cnd_raw == nil
+    return thrd_error
+  end
+  if xt == nil
+    return thunk_cnd_wait(cnd_raw, mtx_raw)
+  end
+  diff_ns = compute_remaining_timeout_ns(bitcast[Ptr[MsvcpXtime]](xt))
+  if diff_ns == 0
+    return thrd_timedout
+  end
+  c = bitcast[Ptr[MsvcpCndImp]](cnd_raw)
+  snap = (&c.seq).atomic_load(u.ord_acquire)
+  _ = thunk_mtx_unlock(mtx_raw)
+  rc = os_thunks.futex_wait_ns_raw(&c.seq, snap, true, diff_ns)
+  _ = thunk_mtx_lock(mtx_raw)
+  if rc == os_thunks.posix_etimedout
+    return thrd_timedout
+  end
+  thrd_success
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_register_at_thread_exit(_cnd: Ptr[Void]?, _mtx: Ptr[Void]?, _p: Ptr[I32]?) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_unregister_at_thread_exit(_cnd: Ptr[Void]?) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_cnd_do_broadcast_at_thread_exit() -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_thrd_id() -> U32
+  os_thunks.thunk_get_current_thread_id()
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_thrd_hardware_concurrency() -> U32
+  16
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_thrd_sleep(xt: Ptr[MsvcpXtime]?) -> Void
+  if xt == nil
+    return
+  end
+  diff_ns = compute_remaining_timeout_ns(bitcast[Ptr[MsvcpXtime]](xt))
+  if diff_ns == 0
+    return
+  end
+  req = u.Timespec {
+    tv_sec: (diff_ns / 1000000000.to_u64).to_i64,
+    tv_nsec: (diff_ns % 1000000000.to_u64).to_i64
+  }
+  _ = u.nanosleep(&req, nil)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_thrd_yield() -> Void
+  _ = u.sched_yield()
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_xtime_get_ticks() -> I64
+  now = u.Timespec {}
+  _ = u.clock_gettime(0, &now)
+  now.tv_sec * 10000000 + (now.tv_nsec / 100)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_query_perf_counter() -> I64
+  now = u.Timespec {}
+  _ = u.clock_gettime(os_thunks.posix_clock_monotonic, &now)
+  now.tv_sec * 1000000000 + now.tv_nsec
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_query_perf_frequency() -> I64
+  1000000000
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_get_queued_completion_status_ex(
+  completion_port: Usize,
+  entries_opt: Ptr[Void]?,
+  count: U32,
+  num_removed_opt: Ptr[U32]?,
+  timeout_ms: U32,
+  alertable: I32
+) -> I32
+  typed = bitcast[Ptr[kernel_rpc_thunks.OverlappedEntry]?](entries_opt)
+  kernel_rpc_thunks.thunk_get_queued_completion_status_ex(completion_port, typed, count, num_removed_opt, timeout_ms, alertable)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_lstrlen_w(s_opt: Ptr[U16]?) -> I32
+  if s_opt == nil
+    return 0
+  end
+  utf16_len(bitcast[Ptr[U16]](s_opt)).to_i32
+end
+
+# AVRT.dll (Multimedia Class Scheduler Service — used by XAudio2)
+g_next_avrt_handle: Usize = 0x7A000001.to_usize
+
+@[callconv("win64")] @[nogc]
+def thunk_av_set_mm_thread_characteristics_a(_name: Ptr[U8]?, task_index: Ptr[U32]?) -> Usize
+  if task_index != nil
+    bitcast[Ptr[U32]](task_index).* = 0
+  end
+  (&g_next_avrt_handle).atomic_add(1.to_usize, u.ord_monotonic)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_av_set_mm_thread_characteristics_w(_name: Ptr[U16]?, task_index: Ptr[U32]?) -> Usize
+  if task_index != nil
+    bitcast[Ptr[U32]](task_index).* = 0
+  end
+  (&g_next_avrt_handle).atomic_add(1.to_usize, u.ord_monotonic)
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_av_set_mm_thread_priority(_h: Usize, _prio: I32) -> I32
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_av_revert_mm_thread_characteristics(_h: Usize) -> I32
+  1
+end
+
+# ADVAPI32 / KTMW32
+
+@[callconv("win64")] @[nogc]
+def thunk_system_function036(buf_opt: Ptr[U8]?, len: U32) -> U8
+  if buf_opt == nil
+    return 0
+  end
+  buf = bitcast[Ptr[U8]](buf_opt)
+  if len > 0
+    total = len.to_usize
+    filled: Usize = 0
+    while filled < total
+      rc = u.getrandom(u.ptr_add_u8(buf, filled), total - filled, 0)
+      if rc <= 0
+        break
+      end
+      filled += rc.to_usize
+    end
+    while filled < total
+      buf[filled] = 0x5A
+      filled += 1
+    end
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_reg_create_key_transacted_w(
+  _hk: Usize,
+  _sub: Ptr[U16]?,
+  _res: U32,
+  _cls: Ptr[U16]?,
+  _opt: U32,
+  _sam: U32,
+  _sec: Ptr[Void]?,
+  phk_result: Ptr[Usize]?,
+  lpdw_disposition: Ptr[U32]?,
+  _htxn: Usize,
+  _ep: Ptr[Void]?
+) -> I32
+  if phk_result != nil
+    bitcast[Ptr[Usize]](phk_result).* = 0
+  end
+  if lpdw_disposition != nil
+    bitcast[Ptr[U32]](lpdw_disposition).* = 0
+  end
+  5
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_create_transaction(_a: Ptr[Void]?, _u: Ptr[Void]?, _c: U32, _i: U32, _f: U32, _t: U32, _d: Ptr[U16]?) -> Usize
+  0x7B000001.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_commit_transaction(_h: Usize) -> I32
+  1
+end
+
+# UCRT / VCRUNTIME140
+
+@[callconv("win64")] @[nogc]
+def thunk_fpclass(x: F64) -> I32
+  bits = bitcast[U64](x)
+  sign = (bits >> 63) != 0
+  exp = (bits >> 52) & 0x7FF
+  frac = bits & 0x000FFFFFFFFFFFFF.to_u64
+  if exp == 0x7FF
+    if frac == 0
+      if sign
+        return 0x0004
+      end
+      return 0x0200
+    end
+    if (frac & (1.to_u64 << 51)) != 0
+      return 0x0002
+    end
+    return 0x0001
+  end
+  if exp == 0
+    if frac == 0
+      if sign
+        return 0x0020
+      end
+      return 0x0040
+    end
+    if sign
+      return 0x0010
+    end
+    return 0x0080
+  end
+  if sign
+    return 0x0008
+  end
+  0x0100
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_clearfp() -> U32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_controlfp_s(current_state: Ptr[U32]?, _nv: U32, _mask: U32) -> I32
+  if current_state != nil
+    bitcast[Ptr[U32]](current_state).* = 0x0008001F
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_strnlen(s_opt: Ptr[U8]?, max_len: Usize) -> Usize
+  if s_opt == nil
+    return 0
+  end
+  s = bitcast[Ptr[U8]](s_opt)
+  i: Usize = 0
+  while i < max_len and s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_telemetry_noop(_p: Ptr[Void]?) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_search_path_w(_p: Ptr[U16]?, _f: Ptr[U16]?, _e: Ptr[U16]?, _n: U32, _b: Ptr[U16]?, _fp: Ptr[Ptr[U16]?]?) -> U32
+  os_thunks.thunk_set_last_error(error_file_not_found)
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_search_path_a(_p: Ptr[U8]?, _f: Ptr[U8]?, _e: Ptr[U8]?, _n: U32, _b: Ptr[U8]?, _fp: Ptr[Ptr[U8]?]?) -> U32
+  os_thunks.thunk_set_last_error(error_file_not_found)
+  0
+end
+
+g_wgetenv_ring: StaticArray[U16, 4096] = StaticArray[U16, 4096].zero()
+g_wgetenv_idx: Usize = 0
+
+@[callconv("win64")] @[nogc]
+def thunk_wgetenv(varname_w: Ptr[U16]?) -> Ptr[U16]?
+  if varname_w == nil
+    return nil
+  end
+  name_len: Usize = 0
+  name_opt = path_mod.utf16z_to_utf8_alloc(bitcast[Ptr[U16]](varname_w), &name_len)
+  if name_opt == nil
+    return nil
+  end
+  name_z = bitcast[Ptr[U8]](name_opt)
+  defer u.free(bitcast[Ptr[Void]?](name_z))
+
+  val_ptr: Ptr[U8]? = nil
+  val_len: Usize = 0
+  env_opt = u.getenv(name_z)
+  if env_opt != nil
+    val_ptr = env_opt
+    val_len = u.cstr_len(env_opt)
+  else
+    fb_opt = os_thunks.fallback_win_env_var(u.ByteSpan { ptr: name_opt, len: name_len })
+    if fb_opt == nil
+      return nil
+    end
+    fb = fb_opt
+    val_ptr = bitcast[Ptr[U8]?](fb.cstr)
+    val_len = fb.len
+  end
+  slot = (&g_wgetenv_idx).atomic_add(1.to_usize, u.ord_monotonic) % 8
+  base_ptr = &g_wgetenv_ring[slot * 512]
+  if val_ptr != nil
+    _ = write_utf16_ascii(base_ptr, 512, bitcast[Ptr[U8]](val_ptr), val_len)
+  else
+    base_ptr[0] = 0
+  end
+  base_ptr
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_control87(_nv: U32, _mask: U32) -> U32
+  0x0008001F
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_crt_at_quick_exit(_fn: Ptr[Void]?) -> I32
+  0
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fgetwc(stream_opt: Ptr[Void]?) -> U16
+  if stream_opt == nil
+    return 0xFFFF
+  end
+  c = fgetc(bitcast[Ptr[Void]](stream_opt))
+  if c < 0
+    return 0xFFFF
+  end
+  (c.to_u32 & 0xFF).to_u16
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_fputwc(wc: U16, stream_opt: Ptr[Void]?) -> U16
+  if stream_opt == nil
+    return 0xFFFF
+  end
+  if fputc((wc & 0xFF).to_i32, bitcast[Ptr[Void]](stream_opt)) < 0
+    return 0xFFFF
+  end
+  wc
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_ungetwc(wc: U16, stream_opt: Ptr[Void]?) -> U16
+  if stream_opt == nil or wc == 0xFFFF
+    return 0xFFFF
+  end
+  if ungetc((wc & 0xFF).to_i32, bitcast[Ptr[Void]](stream_opt)) < 0
+    return 0xFFFF
+  end
+  wc
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_asctime(tm_ptr: Ptr[Void]?) -> Ptr[U8]?
+  if tm_ptr != nil
+    s = asctime(bitcast[Ptr[Void]](tm_ptr))
+    if s != nil
+      return s
+    end
+  end
+  bitcast[Ptr[U8]?]("Thu Jan  1 00:00:00 1970\n".cstr)
+end
+
+# ============================================================================
+# Additional MSVCP140 thunks (std::call_once, exception_ptr, streams, locale)
+# ============================================================================
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_execute_once(flag_raw: Ptr[Void]?, cb_raw: Ptr[Void]?, param: Ptr[Void]?) -> I32
+  if flag_raw == nil
+    return 0
+  end
+  atom = bitcast[Ptr[Usize]](flag_raw)
+  while true
+    cur = atom.atomic_load(u.ord_acquire)
+    if cur == 1
+      return 1
+    end
+    if cur == 0
+      if atom.atomic_cas(0.to_usize, 2.to_usize, u.ord_acq_rel, u.ord_acquire)
+        ok: I32 = 1
+        if cb_raw != nil
+          cb = bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32](cb_raw)
+          ctx: Ptr[Void]? = nil
+          ok = cb(flag_raw, param, &ctx)
+        end
+        done_val: Usize = 0
+        if ok != 0
+          done_val = 1
+        end
+        atom.atomic_store(done_val, u.ord_release)
+        return ok
+      end
+    end
+    Atomic.pause()
+  end
+  1
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_exc_ptr_zero(ptr_opt: Ptr[Void]?) -> Void
+  if ptr_opt != nil
+    u.zero_bytes(bitcast[Ptr[U8]](ptr_opt), 16)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_exc_ptr_copy(dst_opt: Ptr[Void]?, src_opt: Ptr[Void]?) -> Void
+  if dst_opt == nil
+    return
+  end
+  d = bitcast[Ptr[U8]](dst_opt)
+  if src_opt != nil
+    u.copy_bytes(d, bitcast[Ptr[U8]](src_opt), 16)
+  else
+    u.zero_bytes(d, 16)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_exc_ptr_copy_exception(dst_opt: Ptr[Void]?, _a: Ptr[Void]?, _b: Ptr[Void]?) -> Void
+  if dst_opt != nil
+    u.zero_bytes(bitcast[Ptr[U8]](dst_opt), 16)
+  end
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_exc_ptr_to_bool(src_opt: Ptr[Void]?) -> U8
+  if src_opt == nil
+    return 0
+  end
+  w = bitcast[Ptr[Usize]](src_opt).*
+  if w != 0
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ostream_manip(this_p: Ptr[Void]?, fn_ptr: Ptr[Void]?) -> Ptr[Void]?
+  if this_p != nil and fn_ptr != nil
+    cb = bitcast[@[callconv("win64")] @[nogc] Fn(Ptr[Void]?) -> Ptr[Void]?](fn_ptr)
+    return cb(this_p)
+  end
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ostream_float(this_p: Ptr[Void]?, _v: F32) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ostream_double(this_p: Ptr[Void]?, _v: F64) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ios_fill(_this_p: Ptr[Void]?, _c: I8) -> I8
+  32 # ' '
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ios_widen(_this_p: Ptr[Void]?, ch: I8) -> I8
+  ch
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_uncaught_exception() -> U8
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_codecvt_w_out(
+  _this_p: Ptr[Void]?,
+  _st: Ptr[Void]?,
+  from_opt: Ptr[U16]?,
+  from_end_opt: Ptr[U16]?,
+  from_next_opt: Ptr[Ptr[U16]?]?,
+  to_opt: Ptr[U8]?,
+  to_end_opt: Ptr[U8]?,
+  to_next_opt: Ptr[Ptr[U8]?]?
+) -> I32
+  if from_opt == nil or from_end_opt == nil or to_opt == nil or to_end_opt == nil
+    return 2
+  end
+  from = bitcast[Ptr[U16]](from_opt)
+  from_end = bitcast[Ptr[U16]](from_end_opt)
+  to = bitcast[Ptr[U8]](to_opt)
+  to_end = bitcast[Ptr[U8]](to_end_opt)
+  src_len = (bitcast[Usize](from_end) - bitcast[Usize](from)) / 2
+  dst_len = bitcast[Usize](to_end) - bitcast[Usize](to)
+  n = src_len
+  if dst_len < n
+    n = dst_len
+  end
+  i: Usize = 0
+  while i < n
+    ch = from[i]
+    if ch < 128
+      to[i] = ch.to_u8
+    else
+      to[i] = 63 # '?'
+    end
+    i += 1
+  end
+  if from_next_opt != nil
+    bitcast[Ptr[Ptr[U16]?]](from_next_opt).* = bitcast[Ptr[U16]?](bitcast[Usize](from) + n * 2)
+  end
+  if to_next_opt != nil
+    bitcast[Ptr[Ptr[U8]?]](to_next_opt).* = bitcast[Ptr[U8]?](u.ptr_add_u8(to, n))
+  end
+  if n < src_len
+    return 1
+  end
+  0
+end
+
+g_locale_id_codecvt_c: Usize = 1
+g_locale_id_codecvt_w: Usize = 2
+g_locale_id_collate_c: Usize = 3
+g_locale_id_ctype_c: Usize = 4
+g_locale_id_numpunct_c: Usize = 5
+g_locale_id_time_get_c: Usize = 6
+g_locale_id_time_put_c: Usize = 7
+g_next_locale_id: Usize = 16
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ctor_this(this_p: Ptr[Void]?) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ctor_this_arg(this_p: Ptr[Void]?, _a: Usize) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ctor_this_arg2(this_p: Ptr[Void]?, _a: Usize, _b: Usize) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_void(_this_p: Ptr[Void]?) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_void_arg(_this_p: Ptr[Void]?, _a: Usize) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_void_arg2(_this_p: Ptr[Void]?, _a: Usize, _b: Usize) -> Void
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ret_zero(_this_p: Ptr[Void]?) -> Usize
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ret_neg1(_this_p: Ptr[Void]?) -> I32
+  -1
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ret_this_arg(this_p: Ptr[Void]?, _a: Usize) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ret_this_arg2(this_p: Ptr[Void]?, _a: Usize, _b: Usize) -> Ptr[Void]?
+  this_p
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_sret_zero(_this_p: Ptr[Void]?, sret_opt: Ptr[U8]?) -> Ptr[U8]?
+  if sret_opt != nil
+    u.zero_bytes(bitcast[Ptr[U8]](sret_opt), 32)
+  end
+  sret_opt
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_sret_locale(_this_p: Ptr[Void]?, sret_opt: Ptr[Usize]?) -> Ptr[Usize]?
+  if sret_opt != nil
+    bitcast[Ptr[Usize]](sret_opt).* = bitcast[Usize](&g_global_locimp[0])
+  end
+  sret_opt
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_locale_id_cast(this_opt: Ptr[Usize]?) -> Usize
+  if this_opt == nil
+    return 1
+  end
+  p = bitcast[Ptr[Usize]](this_opt)
+  if p.* == 0
+    p.* = (&g_next_locale_id).atomic_add(1.to_usize, u.ord_monotonic)
+  end
+  p.*
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_classic_locale() -> Ptr[Void]
+  if g_classic_locale[0] == 0
+    g_classic_locale[0] = bitcast[Usize](&g_global_locimp[0])
+  end
+  bitcast[Ptr[Void]](&g_classic_locale[0])
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_get_global_locale() -> Ptr[Void]
+  bitcast[Ptr[Void]](&g_global_locimp[0])
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_init_locale(_b: U8) -> Ptr[Void]
+  bitcast[Ptr[Void]](&g_global_locimp[0])
+end
+
+@[nogc]
+priv def getcat_facet_impl(pp: Ptr[Ptr[Void]?]?, target: Ptr[StaticFacet]) -> Usize
+  ensure_facets_init()
+  if pp != nil
+    bitcast[Ptr[Ptr[Void]?]](pp).* = bitcast[Ptr[Void]?](target)
+  end
+  0xFFFFFFFF.to_usize
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_getcat_codecvt_c(pp: Ptr[Ptr[Void]?]?, _loc: Ptr[Void]?) -> Usize
+  getcat_facet_impl(pp, &g_facet_codecvt_c)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_getcat_codecvt_w(pp: Ptr[Ptr[Void]?]?, _loc: Ptr[Void]?) -> Usize
+  getcat_facet_impl(pp, &g_facet_codecvt_w)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_getcat_ctype_c(pp: Ptr[Ptr[Void]?]?, _loc: Ptr[Void]?) -> Usize
+  getcat_facet_impl(pp, &g_facet_ctype_c)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_getcat_time_get_c(pp: Ptr[Ptr[Void]?]?, _loc: Ptr[Void]?) -> Usize
+  getcat_facet_impl(pp, &g_facet_time_get_c)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_getcat_time_put_c(pp: Ptr[Ptr[Void]?]?, _loc: Ptr[Void]?) -> Usize
+  getcat_facet_impl(pp, &g_facet_time_put_c)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_always_noconv(_this_p: Ptr[Void]?) -> U8
+  1
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_codecvt_noconv(
+  _this_p: Ptr[Void]?,
+  _st: Ptr[Void]?,
+  from: Ptr[U8]?,
+  _fe: Ptr[U8]?,
+  from_next: Ptr[Ptr[U8]?]?,
+  to: Ptr[U8]?,
+  _te: Ptr[U8]?,
+  to_next: Ptr[Ptr[U8]?]?
+) -> I32
+  if from_next != nil
+    bitcast[Ptr[Ptr[U8]?]](from_next).* = from
+  end
+  if to_next != nil
+    bitcast[Ptr[Ptr[U8]?]](to_next).* = to
+  end
+  3 # codecvt_base::noconv
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_codecvt_unshift(_this_p: Ptr[Void]?, _st: Ptr[Void]?, to: Ptr[U8]?, _te: Ptr[U8]?, to_next: Ptr[Ptr[U8]?]?) -> I32
+  if to_next != nil
+    bitcast[Ptr[Ptr[U8]?]](to_next).* = to
+  end
+  3
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_codecvt_w_in(
+  _this_p: Ptr[Void]?,
+  _st: Ptr[Void]?,
+  from_opt: Ptr[U8]?,
+  from_end_opt: Ptr[U8]?,
+  from_next_opt: Ptr[Ptr[U8]?]?,
+  to_opt: Ptr[U16]?,
+  to_end_opt: Ptr[U16]?,
+  to_next_opt: Ptr[Ptr[U16]?]?
+) -> I32
+  if from_opt == nil or from_end_opt == nil or to_opt == nil or to_end_opt == nil
+    return 2
+  end
+  from = bitcast[Ptr[U8]](from_opt)
+  from_end = bitcast[Ptr[U8]](from_end_opt)
+  to = bitcast[Ptr[U16]](to_opt)
+  to_end = bitcast[Ptr[U16]](to_end_opt)
+  src_len = bitcast[Usize](from_end) - bitcast[Usize](from)
+  dst_len = (bitcast[Usize](to_end) - bitcast[Usize](to)) / 2
+  n = src_len
+  if dst_len < n
+    n = dst_len
+  end
+  i: Usize = 0
+  while i < n
+    to[i] = from[i].to_u16
+    i += 1
+  end
+  if from_next_opt != nil
+    bitcast[Ptr[Ptr[U8]?]](from_next_opt).* = bitcast[Ptr[U8]?](u.ptr_add_u8(from, n))
+  end
+  if to_next_opt != nil
+    bitcast[Ptr[Ptr[U16]?]](to_next_opt).* = bitcast[Ptr[U16]?](bitcast[Usize](to) + n * 2)
+  end
+  if n < src_len
+    return 1
+  end
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ctype_tolower_char(_this_p: Ptr[Void]?, ch: I8) -> I8
+  if ch >= 65 and ch <= 90
+    return ch + 32
+  end
+  ch
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_ctype_tolower_range(_this_p: Ptr[Void]?, first_opt: Ptr[U8]?, last_opt: Ptr[U8]?) -> Ptr[U8]?
+  if first_opt == nil or last_opt == nil
+    return last_opt
+  end
+  first = bitcast[Ptr[U8]](first_opt)
+  last = bitcast[Ptr[U8]](last_opt)
+  n = bitcast[Usize](last) - bitcast[Usize](first)
+  i: Usize = 0
+  while i < n
+    if first[i] >= 65 and first[i] <= 90
+      first[i] += 32
+    end
+    i += 1
+  end
+  last_opt
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_locinfo_false(_this_p: Ptr[Void]?) -> Ptr[U8]
+  "false".cstr
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_locinfo_true(_this_p: Ptr[Void]?) -> Ptr[U8]
+  "true".cstr
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_syserror_map(_err: I32) -> Ptr[U8]
+  "system error".cstr
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_winerror_map(err: I32) -> I32
+  err
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_abort() -> Void
+  u._exit(3)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_abort_arg(_arg: Usize) -> Void
+  u._exit(3)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_fiopen_w(filename: Ptr[U16]?, mode: I32, _prot: I32) -> Ptr[Void]?
+  if filename == nil
+    return nil
+  end
+  posix_opt = win_to_posix_w(bitcast[Ptr[U16]](filename))
+  if posix_opt == nil
+    return nil
+  end
+  posix_p = bitcast[Ptr[U8]](posix_opt)
+  defer u.free(bitcast[Ptr[Void]?](posix_p))
+
+  is_in = (mode & 1) != 0
+  is_out = (mode & 2) != 0
+  is_app = (mode & 8) != 0
+  is_trunc = (mode & 16) != 0
+  m = "rb".cstr
+  if is_app
+    if is_in
+      m = "a+b".cstr
+    else
+      m = "ab".cstr
+    end
+  elsif is_out and is_in
+    if is_trunc
+      m = "w+b".cstr
+    else
+      m = "r+b".cstr
+    end
+  elsif is_out
+    m = "wb".cstr
+  end
+  fopen(posix_p, m)
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_streambuf_sputc(_this_p: Ptr[Void]?, ch: I8) -> I32
+  bitcast[U8](ch).to_i32
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_streambuf_sputn(_this_p: Ptr[Void]?, _s: Ptr[U8]?, count: I64) -> I64
+  count
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_streambuf_xsgetn(_this_p: Ptr[Void]?, _s: Ptr[U8]?, _c: I64) -> I64
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_istream_ipfx(_this_p: Ptr[Void]?, _noskip: U8) -> U8
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def msvcp_time_get_put(_this_p: Ptr[Void]?, sret_opt: Ptr[U8]?, iter_first: Ptr[Void]?) -> Ptr[U8]?
+  if sret_opt != nil
+    s = bitcast[Ptr[U8]](sret_opt)
+    if iter_first != nil
+      u.copy_bytes(s, bitcast[Ptr[U8]](iter_first), 16)
+    else
+      u.zero_bytes(s, 16)
+    end
+  end
+  sret_opt
+end
+
+# ============================================================================
+# OLEAUT32.dll (#411 SafeArrayCreateVector) & WLDAP32.dll Ordinals
+# ============================================================================
+
+@[repr(C)]
+struct MsvcpSafeArray
+  c_dims: U16
+  f_features: U16
+  cb_elements: U32
+  c_locks: U32
+  pad0: U32
+  pv_data: Ptr[Void]?
+  c_elements: U32
+  l_lbound: I32
+end
+
+@[callconv("win64")] @[nogc]
+def thunk_safe_array_create_vector(vt: U16, lbound: I32, count: U32) -> Ptr[MsvcpSafeArray]?
+  elem_size: U32 = 8
+  if vt == 16 or vt == 17
+    elem_size = 1
+  elsif vt == 2 or vt == 11 or vt == 18
+    elem_size = 2
+  elsif vt == 3 or vt == 4 or vt == 19 or vt == 22 or vt == 23
+    elem_size = 4
+  elsif vt == 12
+    elem_size = 24
+  end
+  sa_raw = u.malloc(sizeof[MsvcpSafeArray]())
+  if sa_raw == nil
+    return nil
+  end
+  total = count.to_usize * elem_size.to_usize
+  if total == 0
+    total = 1
+  end
+  data = u.malloc_z(total)
+  if data == nil
+    u.free(sa_raw)
+    return nil
+  end
+  sa = bitcast[Ptr[MsvcpSafeArray]](sa_raw)
+  sa.* = MsvcpSafeArray {
+    c_dims: 1,
+    f_features: 0,
+    cb_elements: elem_size,
+    c_locks: 0,
+    pad0: 0,
+    pv_data: bitcast[Ptr[Void]?](data),
+    c_elements: count,
+    l_lbound: lbound
+  }
+  sa_opt: Ptr[MsvcpSafeArray]? = sa
+  sa_opt
+end
+
+@[callconv("win64")] @[nogc]
+priv def thunk_ldap_return_null() -> Usize
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def thunk_ldap_unavailable() -> U32
+  0x34 # LDAP_UNAVAILABLE
+end
+
+# ============================================================================
+# Export Dispatch Table & Per-Domain / Ordinal Resolvers
+# ============================================================================
+
+@[nogc]
+priv def resolve_user_imm_uia(func_name: u.ByteSpan) -> Usize?
+  if u.span_eql_str(func_name, "wsprintfW")
+    return bitcast[Usize](&thunk_wsprintf_w)
+  elsif u.span_eql_str(func_name, "GetDlgItemInt")
+    return bitcast[Usize](&thunk_get_dlg_item_int)
+  elsif u.span_eql_str(func_name, "EnumDisplayDevicesW")
+    return bitcast[Usize](&thunk_enum_display_devices_w)
+  elsif u.span_eql_str(func_name, "GetSystemMenu")
+    return bitcast[Usize](&thunk_get_system_menu)
+  elsif u.span_eql_str(func_name, "EnableMenuItem")
+    return bitcast[Usize](&thunk_enable_menu_item)
+  elsif u.span_eql_str(func_name, "IsZoomed")
+    return bitcast[Usize](&thunk_is_zoomed)
+  elsif u.span_eql_str(func_name, "SetWindowPlacement")
+    return bitcast[Usize](&thunk_set_window_placement)
+  elsif u.span_eql_str(func_name, "SetWindowRgn")
+    return bitcast[Usize](&thunk_set_window_rgn)
+  elsif u.span_eql_str(func_name, "GetClassLongPtrA") or u.span_eql_str(func_name, "GetClassLongPtrW")
+    return bitcast[Usize](&thunk_get_class_long_ptr_w)
+  elsif u.span_eql_str(func_name, "SetClassLongPtrA") or u.span_eql_str(func_name, "SetClassLongPtrW")
+    return bitcast[Usize](&thunk_set_class_long_ptr_w)
+  elsif u.span_eql_str(func_name, "DrawStateW")
+    return bitcast[Usize](&thunk_draw_state_w)
+  elsif u.span_eql_str(func_name, "GetProcessWindowStation")
+    return bitcast[Usize](&thunk_get_process_window_station)
+  elsif u.span_eql_str(func_name, "GetUserObjectInformationW")
+    return bitcast[Usize](&thunk_get_user_object_information_w)
+  elsif u.span_eql_str(func_name, "GetWindowDisplayAffinity")
+    return bitcast[Usize](&thunk_get_window_display_affinity)
+  elsif u.span_eql_str(func_name, "SetWindowDisplayAffinity")
+    return bitcast[Usize](&thunk_set_window_display_affinity)
+  elsif u.span_eql_str(func_name, "GetTouchInputInfo")
+    return bitcast[Usize](&thunk_get_touch_input_info)
+  elsif u.span_eql_str(func_name, "LoadCursorFromFileW")
+    return bitcast[Usize](&thunk_load_cursor_from_file_w)
+  elsif u.span_eql_str(func_name, "RegisterHotKey")
+    return bitcast[Usize](&thunk_register_hot_key)
+  elsif u.span_eql_str(func_name, "UnregisterHotKey")
+    return bitcast[Usize](&thunk_unregister_hot_key)
+  elsif u.span_eql_str(func_name, "SendInput")
+    return bitcast[Usize](&thunk_send_input)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_kernel_advapi_sys(func_name: u.ByteSpan) -> Usize?
+  if u.span_eql_str(func_name, "CopyFileA")
+    return bitcast[Usize](&thunk_copy_file_a)
+  elsif u.span_eql_str(func_name, "MoveFileW")
+    return bitcast[Usize](&thunk_move_file_w)
+  elsif u.span_eql_str(func_name, "CreateSemaphoreA")
+    return bitcast[Usize](&thunk_create_semaphore_a)
+  elsif u.span_eql_str(func_name, "CreateWaitableTimerW")
+    return bitcast[Usize](&thunk_create_waitable_timer_w)
+  elsif u.span_eql_str(func_name, "FlushViewOfFile")
+    return bitcast[Usize](&thunk_flush_view_of_file)
+  elsif u.span_eql_str(func_name, "VirtualUnlock")
+    return bitcast[Usize](&thunk_virtual_unlock)
+  elsif u.span_eql_str(func_name, "GetLargePageMinimum")
+    return bitcast[Usize](&thunk_get_large_page_minimum)
+  elsif u.span_eql_str(func_name, "HeapSetInformation")
+    return bitcast[Usize](&thunk_heap_set_information)
+  elsif u.span_eql_str(func_name, "SetCriticalSectionSpinCount")
+    return bitcast[Usize](&thunk_set_critical_section_spin_count)
+  elsif u.span_eql_str(func_name, "GetHandleInformation")
+    return bitcast[Usize](&thunk_get_handle_information)
+  elsif u.span_eql_str(func_name, "GetProcessHandleCount")
+    return bitcast[Usize](&thunk_get_process_handle_count)
+  elsif u.span_eql_str(func_name, "GetProcessTimes")
+    return bitcast[Usize](&thunk_get_process_times)
+  elsif u.span_eql_str(func_name, "QueryFullProcessImageNameW")
+    return bitcast[Usize](&thunk_query_full_process_image_name_w)
+  elsif u.span_eql_str(func_name, "ReOpenFile")
+    return bitcast[Usize](&thunk_re_open_file)
+  elsif u.span_eql_str(func_name, "GetDllDirectoryW")
+    return bitcast[Usize](&thunk_get_dll_directory_w)
+  elsif u.span_eql_str(func_name, "GetConsoleWindow")
+    return bitcast[Usize](&thunk_get_console_window)
+  elsif u.span_eql_str(func_name, "GetConsoleScreenBufferInfo")
+    return bitcast[Usize](&thunk_get_console_screen_buffer_info)
+  elsif u.span_eql_str(func_name, "SetConsoleScreenBufferSize")
+    return bitcast[Usize](&thunk_set_console_screen_buffer_size)
+  elsif u.span_eql_str(func_name, "SetConsoleTextAttribute")
+    return bitcast[Usize](&thunk_set_console_text_attribute)
+  elsif u.span_eql_str(func_name, "SetConsoleTitleA")
+    return bitcast[Usize](&thunk_set_console_title_a)
+  elsif u.span_eql_str(func_name, "SetConsoleWindowInfo")
+    return bitcast[Usize](&thunk_set_console_window_info)
+  elsif u.span_eql_str(func_name, "WriteConsoleA")
+    return bitcast[Usize](&thunk_write_console_a)
+  elsif u.span_eql_str(func_name, "ReadConsoleA")
+    return bitcast[Usize](&thunk_read_console_a)
+  elsif u.span_eql_str(func_name, "VerifyVersionInfoA")
+    return bitcast[Usize](&thunk_verify_version_info_a)
+  elsif u.span_eql_str(func_name, "Process32FirstW")
+    return bitcast[Usize](&thunk_process32_first_w)
+  elsif u.span_eql_str(func_name, "Process32NextW")
+    return bitcast[Usize](&thunk_process32_next_w)
+  elsif u.span_eql_str(func_name, "K32EnumProcessModules")
+    return bitcast[Usize](&thunk_k32_enum_process_modules)
+  elsif u.span_eql_str(func_name, "K32EnumProcessModulesEx")
+    return bitcast[Usize](&thunk_k32_enum_process_modules_ex)
+  elsif u.span_eql_str(func_name, "K32GetModuleFileNameExA")
+    return bitcast[Usize](&thunk_k32_get_module_file_name_ex_a)
+  elsif u.span_eql_str(func_name, "K32GetModuleFileNameExW")
+    return bitcast[Usize](&thunk_k32_get_module_file_name_ex_w)
+  elsif u.span_eql_str(func_name, "GetUserPreferredUILanguages")
+    return bitcast[Usize](&thunk_get_user_preferred_ui_languages)
+  elsif u.span_eql_str(func_name, "ResolveLocaleName")
+    return bitcast[Usize](&thunk_resolve_locale_name)
+  elsif u.span_eql_str(func_name, "GetUserGeoID")
+    return bitcast[Usize](&thunk_get_user_geo_id)
+  elsif u.span_eql_str(func_name, "GetGeoInfoW")
+    return bitcast[Usize](&thunk_get_geo_info_w)
+  elsif u.span_eql_str(func_name, "GetCurrencyFormatEx") or u.span_eql_str(func_name, "GetNumberFormatEx")
+    return bitcast[Usize](&thunk_get_number_or_currency_format_ex)
+  elsif u.span_eql_str(func_name, "GetProcessHeaps")
+    return bitcast[Usize](&thunk_get_process_heaps)
+  elsif u.span_eql_str(func_name, "CancelWaitableTimer")
+    return bitcast[Usize](&thunk_cancel_waitable_timer)
+  elsif u.span_eql_str(func_name, "CreateEventExA")
+    return bitcast[Usize](&thunk_create_event_ex_a)
+  elsif u.span_eql_str(func_name, "FindFirstFileExA")
+    return bitcast[Usize](&thunk_find_first_file_ex_a)
+  elsif u.span_eql_str(func_name, "GetProcessAffinityMask")
+    return bitcast[Usize](&thunk_get_process_affinity_mask)
+  elsif u.span_eql_str(func_name, "GetThreadErrorMode")
+    return bitcast[Usize](&thunk_get_thread_error_mode)
+  elsif u.span_eql_str(func_name, "GetDiskFreeSpaceA")
+    return bitcast[Usize](&thunk_get_disk_free_space_a)
+  elsif u.span_eql_str(func_name, "GetDiskFreeSpaceW")
+    return bitcast[Usize](&thunk_get_disk_free_space_w)
+  elsif u.span_eql_str(func_name, "GetDiskFreeSpaceExA")
+    return bitcast[Usize](&thunk_get_disk_free_space_ex_a)
+  elsif u.span_eql_str(func_name, "CryptGetUserKey")
+    return bitcast[Usize](&thunk_crypt_get_user_key)
+  elsif u.span_eql_str(func_name, "CryptSetHashParam")
+    return bitcast[Usize](&thunk_crypt_set_hash_param)
+  elsif u.span_eql_str(func_name, "CryptSignHashW")
+    return bitcast[Usize](&thunk_crypt_sign_hash_w)
+  elsif u.span_eql_str(func_name, "GetLogicalProcessorInformation")
+    return bitcast[Usize](&thunk_get_logical_processor_information)
+  elsif u.span_eql_str(func_name, "GetNumaHighestNodeNumber")
+    return bitcast[Usize](&thunk_get_numa_highest_node_number)
+  elsif u.span_eql_str(func_name, "GetThreadTimes")
+    return bitcast[Usize](&thunk_get_thread_times)
+  elsif u.span_eql_str(func_name, "QueryDepthSList")
+    return bitcast[Usize](&thunk_query_depth_s_list)
+  elsif u.span_eql_str(func_name, "CreateTimerQueue")
+    return bitcast[Usize](&thunk_create_timer_queue)
+  elsif u.span_eql_str(func_name, "CreateTimerQueueTimer")
+    return bitcast[Usize](&thunk_create_timer_queue_timer)
+  elsif u.span_eql_str(func_name, "ChangeTimerQueueTimer")
+    return bitcast[Usize](&thunk_change_timer_queue_timer)
+  elsif u.span_eql_str(func_name, "DeleteTimerQueueTimer")
+    return bitcast[Usize](&thunk_delete_timer_queue_timer)
+  elsif u.span_eql_str(func_name, "DeleteTimerQueueEx")
+    return bitcast[Usize](&thunk_delete_timer_queue_ex)
+  elsif u.span_eql_str(func_name, "CompareStringOrdinal")
+    return bitcast[Usize](&thunk_compare_string_ordinal)
+  elsif u.span_eql_str(func_name, "HeapDestroy")
+    return bitcast[Usize](&thunk_heap_destroy)
+  elsif u.span_eql_str(func_name, "HeapLock")
+    return bitcast[Usize](&thunk_heap_lock)
+  elsif u.span_eql_str(func_name, "HeapUnlock")
+    return bitcast[Usize](&thunk_heap_unlock)
+  elsif u.span_eql_str(func_name, "SetThreadContext")
+    return bitcast[Usize](&thunk_set_thread_context)
+  elsif u.span_eql_str(func_name, "VirtualProtectEx")
+    return bitcast[Usize](&thunk_virtual_protect_ex)
+  elsif u.span_eql_str(func_name, "ConvertSidToStringSidA")
+    return bitcast[Usize](&thunk_convert_sid_to_string_sid_a)
+  elsif u.span_eql_str(func_name, "ConvertSidToStringSidW")
+    return bitcast[Usize](&thunk_convert_sid_to_string_sid_w)
+  elsif u.span_eql_str(func_name, "IsWow64Process")
+    return bitcast[Usize](&thunk_is_wow64_process)
+  elsif u.span_eql_str(func_name, "HeapWalk")
+    return bitcast[Usize](&thunk_heap_walk)
+  elsif u.span_eql_str(func_name, "GetQueuedCompletionStatusEx")
+    return bitcast[Usize](&thunk_get_queued_completion_status_ex)
+  elsif u.span_eql_str(func_name, "lstrlenW")
+    return bitcast[Usize](&thunk_lstrlen_w)
+  elsif u.span_eql_str(func_name, "SystemFunction036")
+    return bitcast[Usize](&thunk_system_function036)
+  elsif u.span_eql_str(func_name, "RegCreateKeyTransactedW")
+    return bitcast[Usize](&thunk_reg_create_key_transacted_w)
+  elsif u.span_eql_str(func_name, "CreateTransaction")
+    return bitcast[Usize](&thunk_create_transaction)
+  elsif u.span_eql_str(func_name, "CommitTransaction")
+    return bitcast[Usize](&thunk_commit_transaction)
+  elsif u.span_eql_str(func_name, "SearchPathW")
+    return bitcast[Usize](&thunk_search_path_w)
+  elsif u.span_eql_str(func_name, "SearchPathA")
+    return bitcast[Usize](&thunk_search_path_a)
+  elsif u.span_eql_str(func_name, "GetProcessIdOfThread")
+    return bitcast[Usize](&thunk_get_process_id_of_thread)
+  elsif u.span_eql_str(func_name, "GetSystemWindowsDirectoryW")
+    return bitcast[Usize](&thunk_get_system_windows_directory_w)
+  elsif u.span_eql_str(func_name, "GetSystemWindowsDirectoryA")
+    return bitcast[Usize](&thunk_get_system_windows_directory_a)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_crt_ucrt_and_threads(func_name: u.ByteSpan) -> Usize?
+  if u.span_eql_str(func_name, "_set_purecall_handler")
+    return bitcast[Usize](&thunk_set_purecall_handler)
+  elsif u.span_eql_str(func_name, "wcstombs_s")
+    return bitcast[Usize](&thunk_wcstombs_s)
+  elsif u.span_eql_str(func_name, "wcscat_s")
+    return bitcast[Usize](&thunk_wcscat_s)
+  elsif u.span_eql_str(func_name, "wcsncpy_s")
+    return bitcast[Usize](&thunk_wcsncpy_s)
+  elsif u.span_eql_str(func_name, "_fstat64i32")
+    return bitcast[Usize](&thunk_fstat64i32)
+  elsif u.span_eql_str(func_name, "_ldclass")
+    return bitcast[Usize](&thunk_ldclass)
+  elsif u.span_eql_str(func_name, "strerror_s")
+    return bitcast[Usize](&thunk_strerror_s)
+  elsif u.span_eql_str(func_name, "_get_timezone")
+    return bitcast[Usize](&thunk_get_timezone)
+  elsif u.span_eql_str(func_name, "_get_dstbias")
+    return bitcast[Usize](&thunk_get_dstbias)
+  elsif u.span_eql_str(func_name, "_set_fmode")
+    return bitcast[Usize](&thunk_set_fmode)
+  elsif u.span_eql_str(func_name, "_get_stream_buffer_pointers")
+    return bitcast[Usize](&thunk_get_stream_buffer_pointers)
+  elsif u.span_eql_str(func_name, "fgetpos")
+    return bitcast[Usize](&thunk_fgetpos)
+  elsif u.span_eql_str(func_name, "fsetpos")
+    return bitcast[Usize](&thunk_fsetpos)
+  elsif u.span_eql_str(func_name, "setbuf")
+    return bitcast[Usize](&thunk_setbuf)
+  elsif u.span_eql_str(func_name, "_wfsopen")
+    return bitcast[Usize](&thunk_wfsopen)
+  elsif u.span_eql_str(func_name, "_register_thread_local_exe_atexit_callback")
+    return bitcast[Usize](&thunk_register_thread_local_exe_atexit_callback)
+  elsif u.span_eql_str(func_name, "_wassert")
+    return bitcast[Usize](&thunk_wassert)
+  elsif u.span_eql_str(func_name, "_assert")
+    return bitcast[Usize](&thunk_assert)
+  elsif u.span_eql_str(func_name, "_invoke_watson")
+    return bitcast[Usize](&thunk_invoke_watson)
+  elsif u.span_eql_str(func_name, "terminate")
+    return bitcast[Usize](&thunk_terminate)
+  elsif u.span_eql_str(func_name, "_wgetenv")
+    return bitcast[Usize](&thunk_wgetenv)
+  elsif u.span_eql_str(func_name, "_control87")
+    return bitcast[Usize](&thunk_control87)
+  elsif u.span_eql_str(func_name, "_crt_at_quick_exit")
+    return bitcast[Usize](&thunk_crt_at_quick_exit)
+  elsif u.span_eql_str(func_name, "fgetwc")
+    return bitcast[Usize](&thunk_fgetwc)
+  elsif u.span_eql_str(func_name, "fputwc")
+    return bitcast[Usize](&thunk_fputwc)
+  elsif u.span_eql_str(func_name, "ungetwc")
+    return bitcast[Usize](&thunk_ungetwc)
+  elsif u.span_eql_str(func_name, "asctime")
+    return bitcast[Usize](&thunk_asctime)
+  elsif u.span_eql_str(func_name, "_Mtx_init")
+    return bitcast[Usize](&thunk_mtx_init)
+  elsif u.span_eql_str(func_name, "_Mtx_init_in_situ")
+    return bitcast[Usize](&thunk_mtx_init_in_situ)
+  elsif u.span_eql_str(func_name, "_Mtx_destroy")
+    return bitcast[Usize](&thunk_mtx_destroy)
+  elsif u.span_eql_str(func_name, "_Mtx_destroy_in_situ")
+    return bitcast[Usize](&thunk_mtx_destroy_in_situ)
+  elsif u.span_eql_str(func_name, "_Mtx_lock")
+    return bitcast[Usize](&thunk_mtx_lock)
+  elsif u.span_eql_str(func_name, "_Mtx_trylock")
+    return bitcast[Usize](&thunk_mtx_trylock)
+  elsif u.span_eql_str(func_name, "_Mtx_timedlock")
+    return bitcast[Usize](&thunk_mtx_timedlock)
+  elsif u.span_eql_str(func_name, "_Mtx_unlock")
+    return bitcast[Usize](&thunk_mtx_unlock)
+  elsif u.span_eql_str(func_name, "_Mtx_current_owns")
+    return bitcast[Usize](&thunk_mtx_current_owns)
+  elsif u.span_eql_str(func_name, "_Mtx_clear_owner")
+    return bitcast[Usize](&thunk_mtx_clear_owner)
+  elsif u.span_eql_str(func_name, "_Mtx_reset_owner")
+    return bitcast[Usize](&thunk_mtx_reset_owner)
+  elsif u.span_eql_str(func_name, "_Cnd_init")
+    return bitcast[Usize](&thunk_cnd_init)
+  elsif u.span_eql_str(func_name, "_Cnd_init_in_situ")
+    return bitcast[Usize](&thunk_cnd_init_in_situ)
+  elsif u.span_eql_str(func_name, "_Cnd_destroy")
+    return bitcast[Usize](&thunk_cnd_destroy)
+  elsif u.span_eql_str(func_name, "_Cnd_destroy_in_situ")
+    return bitcast[Usize](&thunk_cnd_destroy_in_situ)
+  elsif u.span_eql_str(func_name, "_Cnd_wait")
+    return bitcast[Usize](&thunk_cnd_wait)
+  elsif u.span_eql_str(func_name, "_Cnd_timedwait")
+    return bitcast[Usize](&thunk_cnd_timedwait)
+  elsif u.span_eql_str(func_name, "_Cnd_signal")
+    return bitcast[Usize](&thunk_cnd_signal)
+  elsif u.span_eql_str(func_name, "_Cnd_broadcast")
+    return bitcast[Usize](&thunk_cnd_broadcast)
+  elsif u.span_eql_str(func_name, "_Cnd_register_at_thread_exit")
+    return bitcast[Usize](&thunk_cnd_register_at_thread_exit)
+  elsif u.span_eql_str(func_name, "_Cnd_unregister_at_thread_exit")
+    return bitcast[Usize](&thunk_cnd_unregister_at_thread_exit)
+  elsif u.span_eql_str(func_name, "_Cnd_do_broadcast_at_thread_exit")
+    return bitcast[Usize](&thunk_cnd_do_broadcast_at_thread_exit)
+  elsif u.span_eql_str(func_name, "_Thrd_id")
+    return bitcast[Usize](&thunk_thrd_id)
+  elsif u.span_eql_str(func_name, "_Thrd_hardware_concurrency")
+    return bitcast[Usize](&thunk_thrd_hardware_concurrency)
+  elsif u.span_eql_str(func_name, "_Thrd_sleep")
+    return bitcast[Usize](&thunk_thrd_sleep)
+  elsif u.span_eql_str(func_name, "_Thrd_yield")
+    return bitcast[Usize](&thunk_thrd_yield)
+  elsif u.span_eql_str(func_name, "_Xtime_get_ticks")
+    return bitcast[Usize](&thunk_xtime_get_ticks)
+  elsif u.span_eql_str(func_name, "_Query_perf_counter")
+    return bitcast[Usize](&thunk_query_perf_counter)
+  elsif u.span_eql_str(func_name, "_Query_perf_frequency")
+    return bitcast[Usize](&thunk_query_perf_frequency)
+  elsif u.span_eql_str(func_name, "_fpclass")
+    return bitcast[Usize](&thunk_fpclass)
+  elsif u.span_eql_str(func_name, "_clearfp")
+    return bitcast[Usize](&thunk_clearfp)
+  elsif u.span_eql_str(func_name, "_controlfp_s")
+    return bitcast[Usize](&thunk_controlfp_s)
+  elsif u.span_eql_str(func_name, "strnlen")
+    return bitcast[Usize](&thunk_strnlen)
+  elsif u.span_eql_str(func_name, "__telemetry_main_invoke_trigger") or u.span_eql_str(func_name, "__telemetry_main_return_trigger")
+    return bitcast[Usize](&thunk_telemetry_noop)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_crt_msvcp(func_name: u.ByteSpan) -> Usize?
+  # Data exports
+  if u.span_eql_str(func_name, "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A")
+    return bitcast[Usize](&g_std_cerr[0])
+  elsif u.span_eql_str(func_name, "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A")
+    return bitcast[Usize](&g_std_cout[0])
+  elsif u.span_eql_str(func_name, "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA")
+    return bitcast[Usize](&g_std_raise_handler)
+  elsif u.span_eql_str(func_name, "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_codecvt_c)
+  elsif u.span_eql_str(func_name, "?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_codecvt_w)
+  elsif u.span_eql_str(func_name, "?id@?$collate@D@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_collate_c)
+  elsif u.span_eql_str(func_name, "?id@?$ctype@D@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_ctype_c)
+  elsif u.span_eql_str(func_name, "?id@?$numpunct@D@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_numpunct_c)
+  elsif u.span_eql_str(func_name, "?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_time_get_c)
+  elsif u.span_eql_str(func_name, "?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A")
+    return bitcast[Usize](&g_locale_id_time_put_c)
+  # Locale, Facet, Lockit, Locinfo, Errors
+  elsif u.span_eql_str(func_name, "??0_Lockit@std@@QEAA@H@Z") or u.span_eql_str(func_name, "??0_Locinfo@std@@QEAA@PEBD@Z") or u.span_eql_str(func_name, "??0facet@locale@std@@IEAA@_K@Z") or u.span_eql_str(func_name, "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z") or u.span_eql_str(func_name, "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z")
+    return bitcast[Usize](&msvcp_ctor_this_arg)
+  elsif u.span_eql_str(func_name, "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ") or u.span_eql_str(func_name, "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ") or u.span_eql_str(func_name, "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ") or u.span_eql_str(func_name, "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ") or u.span_eql_str(func_name, "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ")
+    return bitcast[Usize](&msvcp_ctor_this)
+  elsif u.span_eql_str(func_name, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z") or u.span_eql_str(func_name, "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z") or u.span_eql_str(func_name, "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z")
+    return bitcast[Usize](&msvcp_ctor_this_arg2)
+  elsif u.span_eql_str(func_name, "??1_Lockit@std@@QEAA@XZ") or u.span_eql_str(func_name, "??1_Locinfo@std@@QEAA@XZ") or u.span_eql_str(func_name, "??1facet@locale@std@@MEAA@XZ") or u.span_eql_str(func_name, "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ") or u.span_eql_str(func_name, "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ") or u.span_eql_str(func_name, "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ") or u.span_eql_str(func_name, "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ") or u.span_eql_str(func_name, "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ") or u.span_eql_str(func_name, "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "??1?$basic_istream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ") or u.span_eql_str(func_name, "?_Init@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXXZ") or u.span_eql_str(func_name, "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ")
+    return bitcast[Usize](&msvcp_void)
+  elsif u.span_eql_str(func_name, "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z")
+    return bitcast[Usize](&msvcp_void_arg)
+  elsif u.span_eql_str(func_name, "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z") or u.span_eql_str(func_name, "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z") or u.span_eql_str(func_name, "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z") or u.span_eql_str(func_name, "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z")
+    return bitcast[Usize](&msvcp_void_arg2)
+  elsif u.span_eql_str(func_name, "?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ") or u.span_eql_str(func_name, "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ") or u.span_eql_str(func_name, "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z") or u.span_eql_str(func_name, "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z") or u.span_eql_str(func_name, "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ") or u.span_eql_str(func_name, "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ") or u.span_eql_str(func_name, "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z") or u.span_eql_str(func_name, "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z") or u.span_eql_str(func_name, "?tellg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ")
+    return bitcast[Usize](&msvcp_sret_zero)
+  elsif u.span_eql_str(func_name, "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ")
+    return bitcast[Usize](&msvcp_locinfo_false)
+  elsif u.span_eql_str(func_name, "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ")
+    return bitcast[Usize](&msvcp_locinfo_true)
+  elsif u.span_eql_str(func_name, "??Bid@locale@std@@QEAA_KXZ")
+    return bitcast[Usize](&msvcp_locale_id_cast)
+  elsif u.span_eql_str(func_name, "?_Incref@facet@locale@std@@UEAAXXZ")
+    return bitcast[Usize](&facet_incref)
+  elsif u.span_eql_str(func_name, "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ")
+    return bitcast[Usize](&facet_decref)
+  elsif u.span_eql_str(func_name, "?classic@locale@std@@SAAEBV12@XZ")
+    return bitcast[Usize](&msvcp_classic_locale)
+  elsif u.span_eql_str(func_name, "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z")
+    return bitcast[Usize](&msvcp_init_locale)
+  elsif u.span_eql_str(func_name, "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ") or u.span_eql_str(func_name, "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z")
+    return bitcast[Usize](&msvcp_get_global_locale)
+  elsif u.span_eql_str(func_name, "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z")
+    return bitcast[Usize](&msvcp_getcat_codecvt_c)
+  elsif u.span_eql_str(func_name, "?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z")
+    return bitcast[Usize](&msvcp_getcat_codecvt_w)
+  elsif u.span_eql_str(func_name, "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z")
+    return bitcast[Usize](&msvcp_getcat_ctype_c)
+  elsif u.span_eql_str(func_name, "?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z")
+    return bitcast[Usize](&msvcp_getcat_time_get_c)
+  elsif u.span_eql_str(func_name, "?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z")
+    return bitcast[Usize](&msvcp_getcat_time_put_c)
+  elsif u.span_eql_str(func_name, "?always_noconv@codecvt_base@std@@QEBA_NXZ")
+    return bitcast[Usize](&msvcp_always_noconv)
+  elsif u.span_eql_str(func_name, "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z") or u.span_eql_str(func_name, "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z")
+    return bitcast[Usize](&msvcp_codecvt_noconv)
+  elsif u.span_eql_str(func_name, "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z") or u.span_eql_str(func_name, "?unshift@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z")
+    return bitcast[Usize](&msvcp_codecvt_unshift)
+  elsif u.span_eql_str(func_name, "?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z")
+    return bitcast[Usize](&msvcp_codecvt_w_in)
+  elsif u.span_eql_str(func_name, "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z")
+    return bitcast[Usize](&msvcp_codecvt_w_out)
+  elsif u.span_eql_str(func_name, "?tolower@?$ctype@D@std@@QEBADD@Z")
+    return bitcast[Usize](&msvcp_ctype_tolower_char)
+  elsif u.span_eql_str(func_name, "?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z")
+    return bitcast[Usize](&msvcp_ctype_tolower_range)
+  elsif u.span_eql_str(func_name, "?_Syserror_map@std@@YAPEBDH@Z")
+    return bitcast[Usize](&msvcp_syserror_map)
+  elsif u.span_eql_str(func_name, "?_Winerror_map@std@@YAHH@Z")
+    return bitcast[Usize](&msvcp_winerror_map)
+  elsif u.span_eql_str(func_name, "?_Throw_C_error@std@@YAXH@Z") or u.span_eql_str(func_name, "?_Throw_Cpp_error@std@@YAXH@Z") or u.span_eql_str(func_name, "?_Xout_of_range@std@@YAXPEBD@Z") or u.span_eql_str(func_name, "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z") or u.span_eql_str(func_name, "?__ExceptionPtrRethrow@@YAXPEBX@Z")
+    return bitcast[Usize](&msvcp_abort_arg)
+  elsif u.span_eql_str(func_name, "?_Xbad_alloc@std@@YAXXZ") or u.span_eql_str(func_name, "?_Xbad_function_call@std@@YAXXZ") or u.span_eql_str(func_name, "?_XGetLastError@std@@YAXXZ")
+    return bitcast[Usize](&msvcp_abort)
+  elsif u.span_eql_str(func_name, "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z")
+    return bitcast[Usize](&msvcp_fiopen_w)
+  elsif u.span_eql_str(func_name, "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ") or u.span_eql_str(func_name, "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ") or u.span_eql_str(func_name, "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ") or u.span_eql_str(func_name, "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ") or u.span_eql_str(func_name, "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ") or u.span_eql_str(func_name, "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ") or u.span_eql_str(func_name, "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ")
+    return bitcast[Usize](&msvcp_ret_zero)
+  elsif u.span_eql_str(func_name, "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ") or u.span_eql_str(func_name, "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z") or u.span_eql_str(func_name, "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ") or u.span_eql_str(func_name, "?getloc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEBA?AVlocale@2@XZ")
+    return bitcast[Usize](&msvcp_sret_locale)
+  elsif u.span_eql_str(func_name, "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z") or u.span_eql_str(func_name, "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ") or u.span_eql_str(func_name, "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ")
+    return bitcast[Usize](&msvcp_ret_neg1)
+  elsif u.span_eql_str(func_name, "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z") or u.span_eql_str(func_name, "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z") or u.span_eql_str(func_name, "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z") or u.span_eql_str(func_name, "?read@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z") or u.span_eql_str(func_name, "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z")
+    return bitcast[Usize](&msvcp_ret_this_arg2)
+  elsif u.span_eql_str(func_name, "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z")
+    return bitcast[Usize](&msvcp_streambuf_sputc)
+  elsif u.span_eql_str(func_name, "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z") or u.span_eql_str(func_name, "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z") or u.span_eql_str(func_name, "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z")
+    return bitcast[Usize](&msvcp_streambuf_sputn)
+  elsif u.span_eql_str(func_name, "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z") or u.span_eql_str(func_name, "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z")
+    return bitcast[Usize](&msvcp_streambuf_xsgetn)
+  elsif u.span_eql_str(func_name, "?seekp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z") or u.span_eql_str(func_name, "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z") or u.span_eql_str(func_name, "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z") or u.span_eql_str(func_name, "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z") or u.span_eql_str(func_name, "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z")
+    return bitcast[Usize](&msvcp_ret_this_arg)
+  elsif u.span_eql_str(func_name, "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z")
+    return bitcast[Usize](&msvcp_istream_ipfx)
+  elsif u.span_eql_str(func_name, "?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD4@Z") or u.span_eql_str(func_name, "?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@DD@Z")
+    return bitcast[Usize](&msvcp_time_get_put)
+  elsif u.span_eql_str(func_name, "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z")
+    return bitcast[Usize](&msvcp_execute_once)
+  elsif u.span_eql_str(func_name, "?__ExceptionPtrCreate@@YAXPEAX@Z") or u.span_eql_str(func_name, "?__ExceptionPtrDestroy@@YAXPEAX@Z") or u.span_eql_str(func_name, "?__ExceptionPtrCurrentException@@YAXPEAX@Z")
+    return bitcast[Usize](&msvcp_exc_ptr_zero)
+  elsif u.span_eql_str(func_name, "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z") or u.span_eql_str(func_name, "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z")
+    return bitcast[Usize](&msvcp_exc_ptr_copy)
+  elsif u.span_eql_str(func_name, "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z")
+    return bitcast[Usize](&msvcp_exc_ptr_copy_exception)
+  elsif u.span_eql_str(func_name, "?__ExceptionPtrToBool@@YA_NPEBX@Z")
+    return bitcast[Usize](&msvcp_exc_ptr_to_bool)
+  elsif u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z")
+    return bitcast[Usize](&msvcp_ostream_float)
+  elsif u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z")
+    return bitcast[Usize](&msvcp_ostream_double)
+  elsif u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z") or u.span_eql_str(func_name, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z")
+    return bitcast[Usize](&msvcp_ostream_manip)
+  elsif u.span_eql_str(func_name, "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z")
+    return bitcast[Usize](&msvcp_ios_fill)
+  elsif u.span_eql_str(func_name, "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z")
+    return bitcast[Usize](&msvcp_ios_widen)
+  elsif u.span_eql_str(func_name, "?uncaught_exception@std@@YA_NXZ")
+    return bitcast[Usize](&msvcp_uncaught_exception)
+  end
+  nil
+end
+
+@[nogc]
+priv def resolve_crt(func_name: u.ByteSpan) -> Usize?
+  r = resolve_crt_ucrt_and_threads(func_name)
+  if r != nil
+    return r
+  end
+  resolve_crt_msvcp(func_name)
+end
+
+@[nogc]
+priv def resolve_audio_mm(func_name: u.ByteSpan) -> Usize?
+  if u.span_eql_str(func_name, "AvSetMmThreadCharacteristicsA")
+    return bitcast[Usize](&thunk_av_set_mm_thread_characteristics_a)
+  elsif u.span_eql_str(func_name, "AvSetMmThreadCharacteristicsW")
+    return bitcast[Usize](&thunk_av_set_mm_thread_characteristics_w)
+  elsif u.span_eql_str(func_name, "AvSetMmThreadPriority")
+    return bitcast[Usize](&thunk_av_set_mm_thread_priority)
+  elsif u.span_eql_str(func_name, "AvRevertMmThreadCharacteristics")
+    return bitcast[Usize](&thunk_av_revert_mm_thread_characteristics)
+  end
+  nil
+end
+
+@[nogc]
+def resolve_for_domain(domain: dll_domain.DllDomain, func_name: u.ByteSpan) -> Usize?
+  match domain
+  when .user_imm_uia
+    return resolve_user_imm_uia(func_name)
+  when .gdi_dwm
+    if u.span_eql_str(func_name, "SetTextAlign")
+      return bitcast[Usize](&thunk_set_text_align)
+    end
+    return nil
+  when .audio_mm
+    return resolve_audio_mm(func_name)
+  when .crt
+    return resolve_crt(func_name)
+  when .ntdll
+    if u.span_eql_str(func_name, "strnlen")
+      return bitcast[Usize](&thunk_strnlen)
+    end
+    return nil
+  when .kernel_advapi_sys
+    return resolve_kernel_advapi_sys(func_name)
+  else
+    return nil
+  end
+end
+
+@[nogc]
+def resolve(func_name: u.ByteSpan) -> Usize?
+  r = resolve_user_imm_uia(func_name)
+  if r != nil
+    return r
+  end
+  r = resolve_kernel_advapi_sys(func_name)
+  if r != nil
+    return r
+  end
+  r = resolve_crt(func_name)
+  if r != nil
+    return r
+  end
+  r = resolve_audio_mm(func_name)
+  if r != nil
+    return r
+  end
+  if u.span_eql_str(func_name, "SetTextAlign")
+    return bitcast[Usize](&thunk_set_text_align)
+  end
+  nil
+end
+
+@[nogc]
+def resolve_ordinal(dll_name: u.ByteSpan, ordinal: U16) -> Usize?
+  range = dll_domain.strip_dll_stem(dll_name.ptr, dll_name.len)
+  if range.len == 0 or dll_name.ptr == nil
+    return nil
+  end
+  stem = u.ByteSpan { ptr: bitcast[Ptr[U8]?](bitcast[Usize](dll_name.ptr) + range.start), len: range.len }
+  if u.span_eql_icase_str(stem, "oleaut32")
+    if ordinal == 411
+      return bitcast[Usize](&thunk_safe_array_create_vector)
+    end
+  end
+  if u.span_eql_icase_str(stem, "wldap32")
+    if ordinal == 200
+      return bitcast[Usize](&thunk_ldap_return_null)
+    end
+    return bitcast[Usize](&thunk_ldap_unavailable)
+  end
+  nil
+end

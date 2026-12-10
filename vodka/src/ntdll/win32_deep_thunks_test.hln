@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for win32_deep_thunks: SRWLOCK, CRITICAL_SECTION, CONDITION_VARIABLE,
+# InitOnce, WaitOnAddress, TLS/FLS, BCrypt SHA-256 + RNG, UTF-8<->UTF-16LE,
+# SystemInfo/MemoryStatus, FormatMessage, and strict per-DLL domain dispatch.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/crypto_hash" as ch
+import "ntdll/win32_deep_thunks" as deep
+
+def test_win32_deep_sync_and_tls() -> Void
+  # 1. SRWLock exclusive + shared
+  srw: U64 = 0
+  deep.thunk_initialize_srw_lock(bitcast[Ptr[Void]?](&srw))
+  test.assert_eq_u64(deep.thunk_try_acquire_srw_lock_exclusive(bitcast[Ptr[Void]?](&srw)).to_u64, 1, "SRW try exclusive")
+  test.assert_eq_u64(deep.thunk_try_acquire_srw_lock_shared(bitcast[Ptr[Void]?](&srw)).to_u64, 0, "SRW shared blocked by writer")
+  deep.thunk_release_srw_lock_exclusive(bitcast[Ptr[Void]?](&srw))
+  test.assert_eq_u64(deep.thunk_try_acquire_srw_lock_shared(bitcast[Ptr[Void]?](&srw)).to_u64, 1, "SRW try shared 1")
+  test.assert_eq_u64(deep.thunk_try_acquire_srw_lock_shared(bitcast[Ptr[Void]?](&srw)).to_u64, 1, "SRW try shared 2")
+  deep.thunk_release_srw_lock_shared(bitcast[Ptr[Void]?](&srw))
+  deep.thunk_release_srw_lock_shared(bitcast[Ptr[Void]?](&srw))
+
+  # 2. Recursive CRITICAL_SECTION
+  cs = deep.WinCriticalSection {}
+  deep.thunk_initialize_critical_section(&cs)
+  deep.thunk_enter_critical_section(&cs)
+  deep.thunk_enter_critical_section(&cs)
+  test.assert_eq_u64(cs.recursion_count.to_u64, 2, "CS recursion_count == 2")
+  deep.thunk_leave_critical_section(&cs)
+  deep.thunk_leave_critical_section(&cs)
+  test.assert_eq_u64(cs.recursion_count.to_u64, 0, "CS recursion_count == 0")
+
+  test.assert_eq_i64(deep.thunk_rtl_initialize_critical_section(&cs).to_i64, 0, "RtlInitializeCriticalSection")
+  test.assert_eq_i64(deep.thunk_rtl_enter_critical_section(&cs).to_i64, 0, "RtlEnterCriticalSection")
+  test.assert_eq_i64(deep.thunk_rtl_leave_critical_section(&cs).to_i64, 0, "RtlLeaveCriticalSection")
+  test.assert_eq_i64(deep.thunk_rtl_delete_critical_section(&cs).to_i64, 0, "RtlDeleteCriticalSection")
+
+  # 3. InitOnce state machine + ConditionVariable / WaitOnAddress fast paths
+  once: U32 = 0
+  pending: I32 = 0
+  test.assert_eq_i64(deep.thunk_init_once_begin_initialize(bitcast[Ptr[Void]?](&once), 0, &pending, nil).to_i64, 1, "InitOnce begin")
+  test.assert_eq_i64(pending.to_i64, 1, "InitOnce pending == 1")
+  test.assert_eq_i64(deep.thunk_init_once_complete(bitcast[Ptr[Void]?](&once), 0, nil).to_i64, 1, "InitOnce complete")
+  test.assert_eq_i64(deep.thunk_init_once_begin_initialize(bitcast[Ptr[Void]?](&once), 1, &pending, nil).to_i64, 1, "InitOnce check only")
+  test.assert_eq_i64(pending.to_i64, 0, "InitOnce already initialized")
+
+  woa_val: U32 = 7
+  woa_cmp: U32 = 9
+  test.assert_eq_i64(deep.thunk_wait_on_address(bitcast[Ptr[Void]?](&woa_val), bitcast[Ptr[Void]?](&woa_cmp), 4, 0).to_i64, 1, "WaitOnAddress mismatch returns immediately")
+  deep.thunk_wake_by_address_single(bitcast[Ptr[Void]?](&woa_val))
+
+  # 4. Per-thread TLS
+  slot = deep.thunk_tls_alloc()
+  test.assert(slot != deep.tls_out_of_indexes, "TlsAlloc valid slot")
+  sentinel: U64 = 0x564F444B
+  test.assert_eq_i64(deep.thunk_tls_set_value(slot, bitcast[Ptr[Void]?](&sentinel)).to_i64, 1, "TlsSetValue")
+  got = deep.thunk_tls_get_value(slot)
+  test.assert_eq_u64(bitcast[Usize](got).to_u64, bitcast[Usize](&sentinel).to_u64, "TlsGetValue matches pointer")
+  test.assert_eq_i64(deep.thunk_tls_free(slot).to_i64, 1, "TlsFree")
+end
+
+def test_win32_deep_bcrypt_utf16_and_dispatch() -> Void
+  # 1. BCrypt RNG + SHA-256 ("vodka" and "abc" KAT)
+  rnd = StaticArray[U8, 16].zero()
+  test.assert_eq_i64(deep.thunk_bcrypt_gen_random(0, &rnd[0], 16, 0).to_i64, 0, "BCryptGenRandom")
+
+  alg: Usize = 0
+  sha_w = utf16("SHA256")
+  test.assert_eq_i64(deep.thunk_bcrypt_open_algorithm_provider(&alg, sha_w.ptr, nil, 0).to_i64, 0, "BCryptOpenAlgorithmProvider SHA256")
+
+  digest_len_val: U32 = 0
+  res_sz: U32 = 0
+  prop_w = utf16("HashDigestLength")
+  test.assert_eq_i64(deep.thunk_bcrypt_get_property(alg, prop_w.ptr, bitcast[Ptr[U8]?](&digest_len_val), 4, &res_sz, 0).to_i64, 0, "BCryptGetProperty")
+  test.assert_eq_u64(digest_len_val.to_u64, 32, "SHA256 digest length == 32")
+
+  h: Usize = 0
+  test.assert_eq_i64(deep.thunk_bcrypt_create_hash(alg, &h, nil, 0, nil, 0, 0).to_i64, 0, "BCryptCreateHash")
+  test.assert_eq_i64(deep.thunk_bcrypt_hash_data(h, "vodka".cstr, 5, 0).to_i64, 0, "BCryptHashData")
+  digest = StaticArray[U8, 32].zero()
+  test.assert_eq_i64(deep.thunk_bcrypt_finish_hash(h, &digest[0], 32, 0).to_i64, 0, "BCryptFinishHash")
+  _ = deep.thunk_bcrypt_destroy_hash(h)
+
+  expected = StaticArray[U8, 32].zero()
+  direct = ch.Sha256 {}
+  direct.init()
+  direct.update("vodka".cstr, 5)
+  direct.final(&expected[0])
+  test.assert(u.eql_bytes(&expected[0], 32, &digest[0], 32), "BCrypt SHA-256 matches Sha256")
+
+  # Known SHA-256("abc") NIST vector: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  abc_h: Usize = 0
+  test.assert_eq_i64(deep.thunk_bcrypt_create_hash(alg, &abc_h, nil, 0, nil, 0, 0).to_i64, 0, "create abc hash")
+  test.assert_eq_i64(deep.thunk_bcrypt_hash_data(abc_h, "abc".cstr, 3, 0).to_i64, 0, "hash abc")
+  abc_dig = StaticArray[U8, 32].zero()
+  test.assert_eq_i64(deep.thunk_bcrypt_finish_hash(abc_h, &abc_dig[0], 32, 0).to_i64, 0, "finish abc")
+  _ = deep.thunk_bcrypt_destroy_hash(abc_h)
+  test.assert_eq_u64(abc_dig[0].to_u64, 0xba, "SHA-256(abc)[0]")
+  test.assert_eq_u64(abc_dig[1].to_u64, 0x78, "SHA-256(abc)[1]")
+  test.assert_eq_u64(abc_dig[31].to_u64, 0xad, "SHA-256(abc)[31]")
+
+  # 2. UTF-8 <-> UTF-16LE roundtrip
+  wbuf = StaticArray[U16, 32].zero()
+  wn = deep.thunk_multi_byte_to_wide_char(65001, 0, "Vodka!".cstr, -1, &wbuf[0], 32)
+  test.assert_eq_i64(wn.to_i64, 7, "MultiByteToWideChar len == 7")
+  abuf = StaticArray[U8, 32].zero()
+  an = deep.thunk_wide_char_to_multi_byte(65001, 0, &wbuf[0], -1, &abuf[0], 32, nil, nil)
+  test.assert_eq_i64(an.to_i64, 7, "WideCharToMultiByte len == 7")
+  test.assert(u.eql_bytes(&abuf[0], 6, "Vodka!".cstr, 6), "UTF-8 roundtrip matches Vodka!")
+
+  # 3. SystemInfo, MemoryStatusEx, FormatMessage, domain dispatch isolation
+  si = deep.SystemInfo {}
+  deep.thunk_get_system_info(&si)
+  test.assert_eq_u64(si.dw_page_size.to_u64, 4096, "page size 4096")
+  test.assert(si.dw_number_of_processors >= 1, "processor count >= 1")
+
+  ms = deep.MemoryStatusEx {}
+  test.assert_eq_i64(deep.thunk_global_memory_status_ex(&ms).to_i64, 1, "GlobalMemoryStatusEx")
+  test.assert(ms.ull_total_phys > 0, "total phys > 0")
+
+  msg_a = StaticArray[U8, 64].zero()
+  mlen = deep.thunk_format_message_a(0, nil, 5, 0, bitcast[Ptr[Void]?](&msg_a[0]), 64, nil)
+  test.assert_eq_u64(mlen.to_u64, 13, "FormatMessageA len == 13")
+  test.assert(u.eql_bytes(&msg_a[0], 13, "Win32 error 5".cstr, 13), "FormatMessageA string")
+
+  test.assert(deep.resolve_for_domain(dll_domain.DllDomain.winsock_net, u.span_str("WinHttpOpen")) != nil, "WinHttpOpen in winsock_net")
+  test.assert(deep.resolve_for_domain(dll_domain.DllDomain.kernel_advapi_sys, u.span_str("WinHttpOpen")) == nil, "WinHttpOpen blocked from kernel32")
+  test.assert(deep.resolve_for_domain(dll_domain.DllDomain.crt, u.span_str("calloc")) != nil, "calloc in crt")
+  test.assert(deep.resolve_for_domain(dll_domain.DllDomain.kernel_advapi_sys, u.span_str("calloc")) == nil, "calloc blocked from kernel32")
+  test.assert(deep.resolve_for_domain(dll_domain.DllDomain.ntdll, u.span_str("RtlInitializeCriticalSection")) != nil, "RtlInitializeCriticalSection in ntdll")
+  test.assert(deep.resolve_for_domain(dll_domain.DllDomain.kernel_advapi_sys, u.span_str("GetSystemInfo")) != nil, "GetSystemInfo in kernel_advapi_sys")
+end

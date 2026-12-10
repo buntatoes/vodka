@@ -5,12 +5,12 @@
 <h1 align="center">Vodka</h1>
 
 <p align="center">
-  A standalone Windows compatibility runtime built from scratch in <strong>Zig</strong>, <strong>inline assembly</strong>, and <strong>H</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>. This tool is aimed as an alternative for Linux/FreeBSD without many dependencies compared to Valve's Proton or Wine which it uses
+  A standalone Windows compatibility runtime built from scratch in <strong>H</strong> and <strong>inline assembly</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>, designed to run Windows applications on Linux and FreeBSD without C or LGPL runtime dependencies.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: BSD-3-Clause" src="assets/badges/license-bsd3.svg" /></a>
-  <img alt="Language: Zig" src="assets/badges/language-zig.svg" />
+  <img alt="Language: H" src="assets/badges/language-h.svg" />
   <img alt="API: Vulkan 1.4" src="assets/badges/api-vulkan14.svg" />
 </p>
 
@@ -25,45 +25,45 @@
 
 ## Overview
 
-**Vodka** is an early-alpha, standalone Windows compatibility runtime built from scratch in **Zig**, **inline assembly**, and **H** under the **BSD 3-Clause License**, with zero external C/LGPL runtime dependencies.
+**Vodka** is an early-alpha, standalone Windows compatibility runtime written from scratch in **H** and **inline assembly** under the **BSD 3-Clause License**, with zero C or LGPL runtime dependencies. Its runtime libraries, Windows PE modules, developer CLI tools, tests, and `./build.sh` build driver (`vodka/build/main.hln`) are written in H and assembly.
 
 ### Architecture & Key Capabilities
 
-- **Core Runtime & Loader:** Freestanding Linux ELF preloaders (`vodka-preloader`, `vodka64-preloader`), NT kernel daemon (`vodkaserver`), native H protocol compiler (`vodka-proto`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), recursive PE64 and hardware `CS=0x23` PE32 (WoW64) loader, x86_64 SEH/VEH signal recovery, PE-to-Unix host module bridge (`unix_bridge.zig`), cross-compiled Windows PE DLLs, and native developer utilities (`vodka-dev`, `vodka-dbg`, `vodka-triple`).
-- **Display, Graphics & Input:** Dual X11/XWayland (default for Steam Overlay `LD_PRELOAD`) and opt-in native Wayland (`PROTON_ENABLE_WAYLAND=1`, `VODKA_FORCE_WAYLAND=1`, or automatic under `GAMESCOPE_WAYLAND_DISPLAY`) display backends with cursor decoding and pointer confinement, Vulkan 1.4 WSI bridge (`vk_vendor_quirks.hln` / `vk_vendor_quirks.zig`, `vk_thunks.zig`), OpenGL context support, Win32 RawInput/DirectInput8, and Linux `evdev` + `FF_RUMBLE` gamepad support.
-- **Audio & Networking:** Async ring-buffered PipeWire/ALSA WASAPI audio output and capture, DirectSound streaming, and WinSock2 networking.
-- **3-Tier Compatibility Architecture (`Game -> Engine -> Core`):** Strict per-DLL dispatch (`dll_domain.hln` / `dll_domain.zig`, `dll_dispatch.zig`), explicit window/presentation state machines (`user32/`), neutral Win32/CRT thunks, and layered compatibility profiles (`CorePolicy |> Engine.overrides |> Game.overrides`) across Tier 1 core subsystems, Tier 2 engine modules (`vodka/src/ntdll/engines/`), and isolated Tier 3 title profiles (`vodka/src/ntdll/games/`).
-- **Hardware Support:** Targets distro-agnostic Linux `x86_64` (`glibc 2.31`, portable `x86_64_v2` baseline with `-Dcpu=` overrides), real `XGETBV(0)` XSTATE validation, Linux sysfs CPU topology (Intel hybrid P/E-core and AMD Ryzen/X3D), AMD RADV (primary verification), and experimental NVIDIA and Intel Vulkan WSI/telemetry (`nvapi64.dll`, `nvapi.dll`, `atiadlxx.dll`) paths.
+- **Core Runtime & Loader:** Freestanding ELF preloaders (`vodka-preloader`, `vodka64-preloader`), NT kernel daemon (`vodkaserver`), protocol compiler (`vodka-proto`), prefix bootstrapper (`vodkaboot`), path translator (`vodkapath`), recursive PE64 and hardware `CS=0x23` PE32 (WoW64) loader, `x86_64` SEH/VEH signal recovery, PE-to-Unix host module bridge (`unix_bridge.hln`), cross-compiled multi-arch Windows PE DLLs and programs, and developer utilities (`vodka-pe`, `vodka-dev`, `vodka-dbg`, `vodka-triple`).
+- **Display, Graphics & Input:** Dual X11/XWayland (default for Steam Overlay `LD_PRELOAD`) and opt-in native Wayland (`PROTON_ENABLE_WAYLAND=1`, `VODKA_FORCE_WAYLAND=1`, or automatic under `GAMESCOPE_WAYLAND_DISPLAY`) display backends with cursor decoding and pointer confinement, Vulkan 1.4 WSI bridge (`vk_vendor_quirks.hln`, `vk_thunks.hln`), OpenGL context support, Win32 RawInput and DirectInput8, and Linux `evdev` + `FF_RUMBLE` gamepad support.
+- **Audio & Networking:** Async ring-buffered PipeWire and ALSA WASAPI audio output and capture, DirectSound streaming, and WinSock2 networking.
+- **3-Tier Compatibility Architecture (`Game -> Engine -> Core`):** Strict per-DLL dispatch (`dll_domain.hln`, `dll_dispatch.hln`), explicit window and presentation state machines (`user32/`), neutral Win32/CRT thunks, and layered compatibility profiles (`CorePolicy`, engine overrides, and isolated game overrides) across Tier 1 core subsystems, Tier 2 engine modules (`vodka/src/ntdll/engines/`), and Tier 3 title profiles (`vodka/src/ntdll/games/`).
+- **Hardware Support:** Targets portable Linux `x86_64` (`x86-64-v2` baseline with `--cpu=` overrides), `CPUID` and `XGETBV(0)` XSTATE validation, Linux sysfs CPU topology (Intel hybrid P/E-core and AMD Ryzen/X3D), AMD RADV (primary live-verified Vulkan hardware), and experimental profile-based NVIDIA and Intel Vulkan WSI/telemetry (`nvapi64.dll`, `nvapi.dll`, `atiadlxx.dll`) paths.
 
 ## Quick Start
 
-Requires **Zig 0.17.1+** and **H (`hlc`)**:
+Requires **H (`hlc`)**, **Clang / LLD / `llvm-dlltool`**, **GCC** (with `-m32` multilib for `i386-unix`), and **MinGW-w64** import libraries (`x86_64-w64-mingw32`, `i686-w64-mingw32`):
 
 ```sh
-# Build host Linux x86_64 binaries, Win64/WoW64 (x86_64, i386) PE DLLs, and utilities
-zig build -Doptimize=ReleaseSafe -Dglibc-compat=true
+# Build host Linux binaries, multi-arch Windows PE DLLs, utilities, and NLS tables into out/
+./build.sh --optimize=ReleaseSafe
 
 # Optional build flags:
-#   -Dmulti-arch=false          Skip cross-arch loader/preloader targets
-#   -Dwith-pe-dlls=false        Skip cross-compiling Windows PE DLLs
-#   -Ddll-set=core|gaming|full  Select Windows PE DLL tier (default: full)
+#   --multi-arch=false          Skip cross-arch loader/preloader targets
+#   --with-pe-dlls=false        Skip cross-compiling Windows PE DLLs
+#   --dll-set=core|gaming|full  Select Windows PE DLL tier (default: full)
 
-# Run unit and contract tests
-zig build test
+# Run H unit and contract tests
+./build.sh test
 
 # Initialize a Vodka prefix and run a Windows executable
-VODKAPREFIX=~/.vodka ./zig-out/bin/vodka vodkaboot
-VODKAPREFIX=~/.vodka ./zig-out/bin/vodka hostname.exe
+VODKAPREFIX=~/.vodka ./out/bin/vodka vodkaboot
+VODKAPREFIX=~/.vodka ./out/bin/vodka hostname.exe
 ```
 
 ## Ecosystem
 
 Vodka serves as the standalone Windows/NT runtime core of the BSD-3-Clause Pisco compatibility stack:
 
-- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher & regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
-- **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8–12 & DXGI to Vulkan 1.3/1.4 translation layer in Zig and H.
-- **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW ASR engine in H.
-- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `BSD-3-Clause`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `BSD-3-Clause`) libraries.
+- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher and regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant** (`BSD-3-Clause`).
+- **[Bitters](https://github.com/buntatoes/bitters)** — From-scratch Direct3D 8–12 and DXGI to Vulkan 1.3/1.4 translation layer in Zig and H (`BSD-3-Clause`).
+- **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) and finite-grammar MFCC/DTW ASR engine in H (`BSD-3-Clause`).
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` and `vodkaopenxr` in Zig, `BSD-3-Clause`), and AV1 decoder (`libdav1d` v7 C-ABI in Zig and Assembly, `BSD-3-Clause` + `PATENTS.AV1`) libraries.
 
 ## Documentation & Issue Reporting
 

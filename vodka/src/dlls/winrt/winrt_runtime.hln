@@ -1,0 +1,1227 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# WinRT HSTRING pool, IInspectable / IActivationFactory runtime,
+# Ro* metadata APIs, and IMetaDataDispenserEx implementation.
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/com_base" as cb
+import "core/sec_types" as st
+import "core/sec_crypto" as scry
+import "winrt/winrt_types" as wt
+
+# ============================================================================
+# 1. HSTRING Pool (binary-compatible with combase.dll HSTRING)
+# ============================================================================
+
+struct HStringSlot
+  hdr: HStringImpl
+  in_use: Bool
+  buf: StaticArray[U16, 513]
+end
+
+g_hstr_lock: U32 = 0
+g_hstr_pool: StaticArray[HStringSlot, 128] = StaticArray[HStringSlot, 128].zero()
+g_empty_wstr: StaticArray[U16, 1] = StaticArray[U16, 1].zero()
+
+@[nogc]
+def alloc_hstring_slot(length: U32) -> Ptr[HStringSlot]?
+  if length.to_usize > wt.hstring_max_chars
+    return nil
+  end
+  abi.spin_lock(&g_hstr_lock)
+  i: Usize = 0
+  while i < wt.hstring_pool_slots
+    if !g_hstr_pool[i].in_use
+      g_hstr_pool[i].in_use = true
+      g_hstr_pool[i].hdr = HStringImpl {
+        magic: wt.hstring_magic,
+        flags: 0,
+        length: length,
+        ref_count: 1,
+        data: &g_hstr_pool[i].buf[0]
+      }
+      g_hstr_pool[i].buf[length.to_usize] = 0
+      abi.spin_unlock(&g_hstr_lock)
+      return &g_hstr_pool[i]
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_hstr_lock)
+  nil
+end
+
+@[nogc]
+def find_hstring_slot(p: Ptr[Void]) -> Ptr[HStringSlot]?
+  addr = bitcast[Usize](p)
+  base = bitcast[Usize](&g_hstr_pool[0])
+  stride = sizeof[HStringSlot]()
+  end_addr = base + wt.hstring_pool_slots * stride
+  if addr < base or addr >= end_addr
+    return nil
+  end
+  off = addr - base
+  if (off % stride) != 0
+    return nil
+  end
+  &g_hstr_pool[off / stride]
+end
+
+@[nogc]
+def windows_create_string(source: Ptr[U16]?, length: U32, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  if length == 0
+    return abi.s_ok
+  end
+  if source == nil
+    return abi.e_pointer
+  end
+  slot_opt = alloc_hstring_slot(length)
+  if slot_opt == nil
+    return abi.e_outofmemory
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  src = bitcast[Ptr[U16]](source)
+  i: Usize = 0
+  while i < length.to_usize
+    slot.buf[i] = src[i]
+    i += 1
+  end
+  slot.buf[length.to_usize] = 0
+  out.* = bitcast[Ptr[Void]?](&slot.hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_create_string_ascii(ascii: String, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  if ascii.len == 0
+    return abi.s_ok
+  end
+  if ascii.len > wt.hstring_max_chars
+    return abi.e_outofmemory
+  end
+  slot_opt = alloc_hstring_slot(ascii.len.to_u32)
+  if slot_opt == nil
+    return abi.e_outofmemory
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  i: Usize = 0
+  while i < ascii.len
+    slot.buf[i] = ascii.cstr[i].to_u16
+    i += 1
+  end
+  slot.buf[ascii.len] = 0
+  out.* = bitcast[Ptr[Void]?](&slot.hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_create_string_reference(source: Ptr[U16]?, length: U32, header: Ptr[HStringHeader]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil or header == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  hdr = bitcast[Ptr[HStringHeader]](header)
+  out.* = nil
+  if length == 0
+    hdr.* = HStringHeader.zero()
+    return abi.s_ok
+  end
+  if source == nil
+    return abi.e_pointer
+  end
+  src = bitcast[Ptr[U16]](source)
+  if src[length.to_usize] != 0
+    return abi.e_invalidarg
+  end
+  hdr.* = HStringHeader {
+    flags: wt.hstring_flag_reference,
+    length: length,
+    padding1: wt.hstring_magic,
+    padding2: 1,
+    data: source
+  }
+  out.* = bitcast[Ptr[Void]?](hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_delete_string(hstr: Ptr[Void]?) -> I32
+  if hstr == nil
+    return abi.s_ok
+  end
+  p = bitcast[Ptr[Void]](hstr)
+  ref_hdr = bitcast[Ptr[HStringHeader]](p)
+  if ref_hdr.flags == wt.hstring_flag_reference and ref_hdr.padding1 == wt.hstring_magic
+    return abi.s_ok
+  end
+  slot_opt = find_hstring_slot(p)
+  if slot_opt != nil
+    slot = bitcast[Ptr[HStringSlot]](slot_opt)
+    abi.spin_lock(&g_hstr_lock)
+    if slot.in_use
+      if slot.hdr.ref_count > 1
+        slot.hdr.ref_count -= 1
+      else
+        slot.hdr.magic = 0
+        slot.hdr.ref_count = 0
+        slot.in_use = false
+      end
+    end
+    abi.spin_unlock(&g_hstr_lock)
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def windows_get_string_raw_buffer(hstr: Ptr[Void]?, length_out: Ptr[U32]?) -> Ptr[U16]
+  if hstr == nil
+    if length_out != nil
+      bitcast[Ptr[U32]](length_out).* = 0
+    end
+    return &g_empty_wstr[0]
+  end
+  ref_hdr = bitcast[Ptr[HStringHeader]](hstr)
+  if ref_hdr.flags == wt.hstring_flag_reference and ref_hdr.padding1 == wt.hstring_magic
+    if length_out != nil
+      bitcast[Ptr[U32]](length_out).* = ref_hdr.length
+    end
+    if ref_hdr.data != nil
+      return bitcast[Ptr[U16]](ref_hdr.data)
+    end
+    return &g_empty_wstr[0]
+  end
+  impl = bitcast[Ptr[HStringImpl]](hstr)
+  if impl.magic != wt.hstring_magic
+    if length_out != nil
+      bitcast[Ptr[U32]](length_out).* = 0
+    end
+    return &g_empty_wstr[0]
+  end
+  if length_out != nil
+    bitcast[Ptr[U32]](length_out).* = impl.length
+  end
+  if impl.data != nil
+    return bitcast[Ptr[U16]](impl.data)
+  end
+  &g_empty_wstr[0]
+end
+
+@[nogc]
+def windows_get_string_len(hstr: Ptr[Void]?) -> U32
+  l: U32 = 0
+  _ = windows_get_string_raw_buffer(hstr, &l)
+  l
+end
+
+@[nogc]
+def windows_is_string_empty(hstr: Ptr[Void]?) -> I32
+  if windows_get_string_len(hstr) == 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def windows_duplicate_string(hstr: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  if hstr == nil
+    return abi.s_ok
+  end
+  p = bitcast[Ptr[Void]](hstr)
+  ref_hdr = bitcast[Ptr[HStringHeader]](p)
+  if ref_hdr.flags == wt.hstring_flag_reference and ref_hdr.padding1 == wt.hstring_magic
+    return windows_create_string(ref_hdr.data, ref_hdr.length, out_str)
+  end
+  slot_opt = find_hstring_slot(p)
+  if slot_opt != nil
+    slot = bitcast[Ptr[HStringSlot]](slot_opt)
+    abi.spin_lock(&g_hstr_lock)
+    if !slot.in_use or slot.hdr.magic != wt.hstring_magic
+      abi.spin_unlock(&g_hstr_lock)
+      return abi.e_invalidarg
+    end
+    slot.hdr.ref_count += 1
+    abi.spin_unlock(&g_hstr_lock)
+    out.* = bitcast[Ptr[Void]?](&slot.hdr)
+    return abi.s_ok
+  end
+  impl = bitcast[Ptr[HStringImpl]](p)
+  if impl.magic != wt.hstring_magic
+    return abi.e_invalidarg
+  end
+  windows_create_string(impl.data, impl.length, out_str)
+end
+
+@[nogc]
+def windows_compare_string_ordinal(s1: Ptr[Void]?, s2: Ptr[Void]?, result: Ptr[I32]?) -> I32
+  if result == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[I32]](result)
+  la: U32 = 0
+  lb: U32 = 0
+  a = windows_get_string_raw_buffer(s1, &la)
+  b = windows_get_string_raw_buffer(s2, &lb)
+  min_l = la
+  if lb < min_l
+    min_l = lb
+  end
+  i: Usize = 0
+  while i < min_l.to_usize
+    if a[i] != b[i]
+      if a[i] < b[i]
+        out.* = -1
+      else
+        out.* = 1
+      end
+      return abi.s_ok
+    end
+    i += 1
+  end
+  if la < lb
+    out.* = -1
+  elsif la > lb
+    out.* = 1
+  else
+    out.* = 0
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def windows_concat_string(s1: Ptr[Void]?, s2: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  la: U32 = 0
+  lb: U32 = 0
+  a = windows_get_string_raw_buffer(s1, &la)
+  b = windows_get_string_raw_buffer(s2, &lb)
+  total = la.to_usize + lb.to_usize
+  if total == 0
+    return abi.s_ok
+  end
+  if total > wt.hstring_max_chars
+    return abi.e_outofmemory
+  end
+  slot_opt = alloc_hstring_slot(total.to_u32)
+  if slot_opt == nil
+    return abi.e_outofmemory
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  i: Usize = 0
+  while i < la.to_usize
+    slot.buf[i] = a[i]
+    i += 1
+  end
+  j: Usize = 0
+  while j < lb.to_usize
+    slot.buf[la.to_usize + j] = b[j]
+    j += 1
+  end
+  slot.buf[total] = 0
+  out.* = bitcast[Ptr[Void]?](&slot.hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_substring(hstr: Ptr[Void]?, start_index: U32, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_str).* = nil
+  slen: U32 = 0
+  s = windows_get_string_raw_buffer(hstr, &slen)
+  if start_index > slen
+    return wt.e_bounds
+  end
+  if start_index == slen
+    return abi.s_ok
+  end
+  windows_create_string(bitcast[Ptr[U16]?](&s[start_index.to_usize]), slen - start_index, out_str)
+end
+
+@[nogc]
+def windows_substring_with_specified_length(hstr: Ptr[Void]?, start_index: U32, length: U32, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_str).* = nil
+  slen: U32 = 0
+  s = windows_get_string_raw_buffer(hstr, &slen)
+  if start_index.to_u64 + length.to_u64 > slen.to_u64
+    return wt.e_bounds
+  end
+  if length == 0
+    return abi.s_ok
+  end
+  windows_create_string(bitcast[Ptr[U16]?](&s[start_index.to_usize]), length, out_str)
+end
+
+@[nogc]
+def u16_slice_eql(a: Ptr[U16], b: Ptr[U16], n: Usize) -> Bool
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def windows_trim_string_start(hstr: Ptr[Void]?, trim_str: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_str).* = nil
+  tlen: U32 = 0
+  t = windows_get_string_raw_buffer(trim_str, &tlen)
+  if tlen == 0
+    return abi.e_invalidarg
+  end
+  slen: U32 = 0
+  s = windows_get_string_raw_buffer(hstr, &slen)
+  pos: Usize = 0
+  while pos + tlen.to_usize <= slen.to_usize and u16_slice_eql(&s[pos], t, tlen.to_usize)
+    pos += tlen.to_usize
+  end
+  if pos == slen.to_usize
+    return abi.s_ok
+  end
+  windows_create_string(bitcast[Ptr[U16]?](&s[pos]), (slen.to_usize - pos).to_u32, out_str)
+end
+
+@[nogc]
+def windows_trim_string_end(hstr: Ptr[Void]?, trim_str: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[Ptr[Void]?]](out_str).* = nil
+  tlen: U32 = 0
+  t = windows_get_string_raw_buffer(trim_str, &tlen)
+  if tlen == 0
+    return abi.e_invalidarg
+  end
+  slen: U32 = 0
+  s = windows_get_string_raw_buffer(hstr, &slen)
+  end_pos = slen.to_usize
+  while end_pos >= tlen.to_usize and u16_slice_eql(&s[end_pos - tlen.to_usize], t, tlen.to_usize)
+    end_pos -= tlen.to_usize
+  end
+  if end_pos == 0
+    return abi.s_ok
+  end
+  windows_create_string(bitcast[Ptr[U16]?](s), end_pos.to_u32, out_str)
+end
+
+@[nogc]
+def windows_preallocate_string_buffer(length: U32, char_buf_out: Ptr[Ptr[U16]?]?, buffer_handle_out: Ptr[Ptr[Void]?]?) -> I32
+  if char_buf_out == nil or buffer_handle_out == nil
+    return abi.e_invalidarg
+  end
+  cbuf = bitcast[Ptr[Ptr[U16]?]](char_buf_out)
+  bh = bitcast[Ptr[Ptr[Void]?]](buffer_handle_out)
+  cbuf.* = nil
+  bh.* = nil
+  if length == 0
+    cbuf.* = &g_empty_wstr[0]
+    return abi.s_ok
+  end
+  slot_opt = alloc_hstring_slot(length)
+  if slot_opt == nil
+    return abi.e_outofmemory
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  slot.hdr.flags = wt.hstring_flag_prealloc
+  slot.buf[length.to_usize] = 0
+  cbuf.* = &slot.buf[0]
+  bh.* = bitcast[Ptr[Void]?](&slot.hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_promote_string_buffer(buffer_handle: Ptr[Void]?, out_str: Ptr[Ptr[Void]?]?) -> I32
+  if out_str == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](out_str)
+  out.* = nil
+  if buffer_handle == nil
+    return abi.s_ok
+  end
+  slot_opt = find_hstring_slot(bitcast[Ptr[Void]](buffer_handle))
+  if slot_opt == nil
+    return abi.e_invalidarg
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  abi.spin_lock(&g_hstr_lock)
+  if !slot.in_use or slot.hdr.magic != wt.hstring_magic or (slot.hdr.flags & wt.hstring_flag_prealloc) == 0
+    abi.spin_unlock(&g_hstr_lock)
+    return abi.e_invalidarg
+  end
+  slot.hdr.flags = 0
+  slot.buf[slot.hdr.length.to_usize] = 0
+  abi.spin_unlock(&g_hstr_lock)
+  out.* = bitcast[Ptr[Void]?](&slot.hdr)
+  abi.s_ok
+end
+
+@[nogc]
+def windows_delete_string_buffer(buffer_handle: Ptr[Void]?) -> I32
+  if buffer_handle == nil
+    return abi.s_ok
+  end
+  slot_opt = find_hstring_slot(bitcast[Ptr[Void]](buffer_handle))
+  if slot_opt == nil
+    return abi.e_invalidarg
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  abi.spin_lock(&g_hstr_lock)
+  if slot.in_use
+    slot.hdr.magic = 0
+    slot.in_use = false
+  end
+  abi.spin_unlock(&g_hstr_lock)
+  abi.s_ok
+end
+
+# ============================================================================
+# 2. WinRT IInspectable / IActivationFactory Object Pool
+# ============================================================================
+
+g_winrt_lock: U32 = 0
+g_winrt_objs: StaticArray[WinRtObject, 128] = StaticArray[WinRtObject, 128].zero()
+
+@[nogc]
+def alloc_winrt_object(vtbl: Ptr[Void], name: Ptr[U8], name_len: Usize, extra_iid: Guid, extra_data: Usize) -> Ptr[WinRtObject]?
+  abi.spin_lock(&g_winrt_lock)
+  i: Usize = 0
+  while i < 128
+    if g_winrt_objs[i].in_use == 0
+      g_winrt_objs[i] = WinRtObject.zero()
+      g_winrt_objs[i].lp_vtbl = bitcast[Ptr[Void]?](vtbl)
+      g_winrt_objs[i].ref_count = 1
+      g_winrt_objs[i].extra_iid = extra_iid
+      g_winrt_objs[i].extra_data = extra_data
+      g_winrt_objs[i].in_use = 1
+      n = name_len
+      if n > 160
+        n = 160
+      end
+      if n > 0
+        st.mem_copy(&g_winrt_objs[i].class_name[0], name, n)
+      end
+      g_winrt_objs[i].name_len = n.to_u32
+      abi.spin_unlock(&g_winrt_lock)
+      return &g_winrt_objs[i]
+    end
+    i += 1
+  end
+  abi.spin_unlock(&g_winrt_lock)
+  nil
+end
+
+@[nogc] @[callconv("winapi")]
+def inspectable_add_ref(self_raw: Ptr[Void]) -> U32
+  self_p = bitcast[Ptr[WinRtObject]](self_raw)
+  abi.spin_lock(&g_winrt_lock)
+  self_p.ref_count += 1
+  rc = self_p.ref_count
+  abi.spin_unlock(&g_winrt_lock)
+  rc
+end
+
+@[nogc] @[callconv("winapi")]
+def inspectable_release(self_raw: Ptr[Void]) -> U32
+  self_p = bitcast[Ptr[WinRtObject]](self_raw)
+  abi.spin_lock(&g_winrt_lock)
+  if self_p.ref_count > 1
+    self_p.ref_count -= 1
+    rc = self_p.ref_count
+    abi.spin_unlock(&g_winrt_lock)
+    return rc
+  end
+  self_p.ref_count = 0
+  self_p.in_use = 0
+  abi.spin_unlock(&g_winrt_lock)
+  0
+end
+
+@[nogc] @[callconv("winapi")]
+def inspectable_query_interface(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  self_p = bitcast[Ptr[WinRtObject]](self_raw)
+  if abi.guid_eql_val(id, abi.iid_iunknown()) or abi.guid_eql_val(id, wt.iid_iinspectable) or abi.guid_eql_val(id, wt.iid_iagile_object) or abi.guid_eql_val(id, wt.iid_iclosable) or abi.guid_eql_val(id, self_p.extra_iid)
+    _ = inspectable_add_ref(self_raw)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[nogc] @[callconv("winapi")]
+def factory_query_interface(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  self_p = bitcast[Ptr[WinRtObject]](self_raw)
+  if abi.guid_eql_val(id, abi.iid_iunknown()) or abi.guid_eql_val(id, wt.iid_iinspectable) or abi.guid_eql_val(id, wt.iid_iactivation_factory) or abi.guid_eql_val(id, wt.iid_iagile_object) or abi.guid_eql_val(id, self_p.extra_iid)
+    _ = inspectable_add_ref(self_raw)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[nogc] @[callconv("winapi")]
+def inspectable_get_iids(_self_raw: Ptr[Void], iid_count: Ptr[U32]?, iids: Ptr[Ptr[Guid]?]?) -> I32
+  if iid_count == nil or iids == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[U32]](iid_count).* = 0
+  bitcast[Ptr[Ptr[Guid]?]](iids).* = nil
+  abi.s_ok
+end
+
+@[nogc] @[callconv("winapi")]
+def inspectable_get_runtime_class_name(self_raw: Ptr[Void], class_name: Ptr[Ptr[Void]?]?) -> I32
+  if class_name == nil
+    return abi.e_invalidarg
+  end
+  self_p = bitcast[Ptr[WinRtObject]](self_raw)
+  out = bitcast[Ptr[Ptr[Void]?]](class_name)
+  out.* = nil
+  if self_p.name_len == 0
+    return abi.s_ok
+  end
+  n = self_p.name_len
+  if n.to_usize > wt.hstring_max_chars
+    n = wt.hstring_max_chars.to_u32
+  end
+  slot_opt = alloc_hstring_slot(n)
+  if slot_opt == nil
+    return abi.e_outofmemory
+  end
+  slot = bitcast[Ptr[HStringSlot]](slot_opt)
+  i: Usize = 0
+  while i < n.to_usize
+    slot.buf[i] = self_p.class_name[i].to_u16
+    i += 1
+  end
+  slot.buf[n.to_usize] = 0
+  out.* = bitcast[Ptr[Void]?](&slot.hdr)
+  abi.s_ok
+end
+
+@[nogc] @[callconv("winapi")]
+def inspectable_get_trust_level(_self_raw: Ptr[Void], trust_level: Ptr[I32]?) -> I32
+  if trust_level == nil
+    return abi.e_invalidarg
+  end
+  bitcast[Ptr[I32]](trust_level).* = wt.base_trust
+  abi.s_ok
+end
+
+g_inspectable_vtbl: IInspectableVtbl = IInspectableVtbl {
+  query_interface: &inspectable_query_interface,
+  add_ref: &inspectable_add_ref,
+  release: &inspectable_release,
+  get_iids: &inspectable_get_iids,
+  get_runtime_class_name: &inspectable_get_runtime_class_name,
+  get_trust_level: &inspectable_get_trust_level
+}
+
+@[nogc] @[callconv("winapi")]
+def factory_activate_instance(self_raw: Ptr[Void], instance_out: Ptr[Ptr[Void]?]?) -> I32
+  if instance_out == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](instance_out)
+  out.* = nil
+  self_p = bitcast[Ptr[WinRtObject]](self_raw)
+  n = self_p.name_len.to_usize
+  if n > 160
+    n = 160
+  end
+  inst = alloc_winrt_object(bitcast[Ptr[Void]](&g_inspectable_vtbl), &self_p.class_name[0], n, wt.iid_iinspectable, 0)
+  if inst == nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](inst)
+  abi.s_ok
+end
+
+g_activation_factory_vtbl: IActivationFactoryVtbl = IActivationFactoryVtbl {
+  query_interface: &factory_query_interface,
+  add_ref: &inspectable_add_ref,
+  release: &inspectable_release,
+  get_iids: &inspectable_get_iids,
+  get_runtime_class_name: &inspectable_get_runtime_class_name,
+  get_trust_level: &inspectable_get_trust_level,
+  activate_instance: &factory_activate_instance
+}
+
+@[nogc]
+def create_capture_item_for_window(hwnd: Usize, _riid: Ptr[Guid]?, result: Ptr[Ptr[Void]?]?) -> I32
+  if result == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](result)
+  out.* = nil
+  if hwnd == 0
+    return abi.e_invalidarg
+  end
+  cls = "Windows.Graphics.Capture.GraphicsCaptureItem"
+  obj = alloc_winrt_object(bitcast[Ptr[Void]](&g_inspectable_vtbl), cls.cstr, cls.len, wt.iid_iinspectable, hwnd)
+  if obj == nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](obj)
+  abi.s_ok
+end
+
+@[nogc] @[callconv("winapi")]
+def capture_interop_create_for_window(_self: Ptr[Void], hwnd: Usize, riid: Ptr[Guid]?, result: Ptr[Ptr[Void]?]?) -> I32
+  create_capture_item_for_window(hwnd, riid, result)
+end
+
+@[nogc] @[callconv("winapi")]
+def capture_interop_create_for_monitor(_self: Ptr[Void], hmon: Usize, riid: Ptr[Guid]?, result: Ptr[Ptr[Void]?]?) -> I32
+  create_capture_item_for_window(hmon, riid, result)
+end
+
+g_capture_interop_vtbl: IGraphicsCaptureItemInteropVtbl = IGraphicsCaptureItemInteropVtbl {
+  query_interface: &factory_query_interface,
+  add_ref: &inspectable_add_ref,
+  release: &inspectable_release,
+  create_for_window: &capture_interop_create_for_window,
+  create_for_monitor: &capture_interop_create_for_monitor
+}
+
+@[nogc]
+def dll_get_activation_factory_for_namespaces(
+  prefixes: Ptr[String],
+  n_prefixes: Usize,
+  activatable_class_id: Ptr[Void]?,
+  factory_out: Ptr[Ptr[Void]?]?
+) -> I32
+  if factory_out == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](factory_out)
+  out.* = nil
+  raw_len: U32 = 0
+  raw_w = windows_get_string_raw_buffer(activatable_class_id, &raw_len)
+  if raw_len == 0
+    return abi.e_invalidarg
+  end
+
+  abuf = StaticArray[U8, 160].zero()
+  n = utf16.utf16_to_ascii_buf(raw_w, raw_len.to_usize, &abuf[0], 160)
+
+  matched = false
+  i: Usize = 0
+  while i < n_prefixes
+    if wt.starts_with_ignore_case_ascii(&abuf[0], n, prefixes[i])
+      matched = true
+      break
+    end
+    i += 1
+  end
+  if !matched
+    return abi.class_e_classnotavailable
+  end
+
+  cap_cls = "Windows.Graphics.Capture.GraphicsCaptureItem"
+  if utf16.eql_ascii_ignore_case(&abuf[0], n, cap_cls.cstr, cap_cls.len)
+    fac = alloc_winrt_object(bitcast[Ptr[Void]](&g_capture_interop_vtbl), &abuf[0], n, wt.iid_igraphics_capture_item_interop, 0)
+    if fac == nil
+      return abi.e_outofmemory
+    end
+    out.* = bitcast[Ptr[Void]?](fac)
+    return abi.s_ok
+  end
+
+  fac = alloc_winrt_object(bitcast[Ptr[Void]](&g_activation_factory_vtbl), &abuf[0], n, wt.iid_iactivation_factory, 0)
+  if fac == nil
+    return abi.e_outofmemory
+  end
+  out.* = bitcast[Ptr[Void]?](fac)
+  abi.s_ok
+end
+
+@[nogc]
+def dll_get_activation_factory_one(prefix: String, class_id: Ptr[Void]?, factory_out: Ptr[Ptr[Void]?]?) -> I32
+  p = prefix
+  dll_get_activation_factory_for_namespaces(&p, 1, class_id, factory_out)
+end
+
+@[nogc]
+def dll_get_activation_factory_two(p0: String, p1: String, class_id: Ptr[Void]?, factory_out: Ptr[Ptr[Void]?]?) -> I32
+  pfx: StaticArray[String, 2] = [p0, p1]
+  dll_get_activation_factory_for_namespaces(&pfx[0], 2, class_id, factory_out)
+end
+
+@[nogc]
+def dll_get_activation_factory_three(p0: String, p1: String, p2: String, class_id: Ptr[Void]?, factory_out: Ptr[Ptr[Void]?]?) -> I32
+  pfx: StaticArray[String, 3] = [p0, p1, p2]
+  dll_get_activation_factory_for_namespaces(&pfx[0], 3, class_id, factory_out)
+end
+
+@[nogc]
+def dll_get_activation_factory_five(p0: String, p1: String, p2: String, p3: String, p4: String, class_id: Ptr[Void]?, factory_out: Ptr[Ptr[Void]?]?) -> I32
+  pfx: StaticArray[String, 5] = [p0, p1, p2, p3, p4]
+  dll_get_activation_factory_for_namespaces(&pfx[0], 5, class_id, factory_out)
+end
+
+# ============================================================================
+# 3. Ro* Metadata APIs & IMetaDataDispenserEx (wintypes.dll, rometadata.dll)
+# ============================================================================
+
+struct RoStringArraySlot
+  in_use: Bool
+  elems: StaticArray[Ptr[Void]?, 32]
+end
+
+g_ro_arr_lock: U32 = 0
+g_ro_arr_pool: StaticArray[RoStringArraySlot, 16] = StaticArray[RoStringArraySlot, 16].zero()
+
+@[nogc]
+def alloc_hstring_array_slot() -> Ptr[Ptr[Void]?]
+  abi.spin_lock(&g_ro_arr_lock)
+  i: Usize = 0
+  while i < 16
+    if !g_ro_arr_pool[i].in_use
+      g_ro_arr_pool[i].in_use = true
+      g_ro_arr_pool[i].elems = StaticArray[Ptr[Void]?, 32].zero()
+      abi.spin_unlock(&g_ro_arr_lock)
+      return &g_ro_arr_pool[i].elems[0]
+    end
+    i += 1
+  end
+  g_ro_arr_pool[0].elems = StaticArray[Ptr[Void]?, 32].zero()
+  abi.spin_unlock(&g_ro_arr_lock)
+  &g_ro_arr_pool[0].elems[0]
+end
+
+@[nogc]
+def is_ro_delim(ch: U16) -> Bool
+  ch == 32 or ch == 44 or ch == 60 or ch == 62
+end
+
+@[nogc]
+def ro_parse_type_name(type_name: Ptr[Void]?, parts_count: Ptr[U32]?, type_name_parts: Ptr[Ptr[Ptr[Void]?]?]?) -> I32
+  if parts_count == nil or type_name_parts == nil
+    return abi.e_invalidarg
+  end
+  cnt_out = bitcast[Ptr[U32]](parts_count)
+  arr_out = bitcast[Ptr[Ptr[Ptr[Void]?]?]](type_name_parts)
+  cnt_out.* = 0
+  arr_out.* = nil
+
+  raw_len: U32 = 0
+  raw = windows_get_string_raw_buffer(type_name, &raw_len)
+  if raw_len == 0
+    return abi.e_invalidarg
+  end
+
+  arr = alloc_hstring_array_slot()
+  count: U32 = 0
+  i: Usize = 0
+  angle_depth: I32 = 0
+  while i < raw_len.to_usize
+    while i < raw_len.to_usize and is_ro_delim(raw[i])
+      if raw[i] == 60
+        angle_depth += 1
+      elsif raw[i] == 62
+        angle_depth -= 1
+        if angle_depth < 0
+          return wt.ro_e_metadata_invalid_type_format
+        end
+      end
+      i += 1
+    end
+    if i >= raw_len.to_usize
+      break
+    end
+    start = i
+    while i < raw_len.to_usize and !is_ro_delim(raw[i])
+      i += 1
+    end
+    if i > start and count < 32
+      hs: Ptr[Void]? = nil
+      hr = windows_create_string(bitcast[Ptr[U16]?](&raw[start]), (i - start).to_u32, &hs)
+      if hr != abi.s_ok
+        return hr
+      end
+      arr[count.to_usize] = hs
+      count += 1
+    end
+  end
+  if angle_depth != 0 or count == 0
+    return wt.ro_e_metadata_invalid_type_format
+  end
+  cnt_out.* = count
+  arr_out.* = bitcast[Ptr[Ptr[Void]?]?](arr)
+  abi.s_ok
+end
+
+@[nogc]
+def ro_resolve_namespace(
+  name: Ptr[Void]?,
+  _windows_meta_data_path: Ptr[Void]?,
+  _package_graph_dirs_count: U32,
+  _package_graph_dirs: Ptr[Ptr[Void]?]?,
+  meta_data_file_paths_count: Ptr[U32]?,
+  meta_data_file_paths: Ptr[Ptr[Ptr[Void]?]?]?,
+  sub_namespaces_count: Ptr[U32]?,
+  sub_namespaces: Ptr[Ptr[Ptr[Void]?]?]?
+) -> I32
+  ns_len: U32 = 0
+  ns_w = windows_get_string_raw_buffer(name, &ns_len)
+  if ns_len == 0
+    return abi.e_invalidarg
+  end
+  if meta_data_file_paths_count != nil
+    bitcast[Ptr[U32]](meta_data_file_paths_count).* = 0
+  end
+  if meta_data_file_paths != nil
+    bitcast[Ptr[Ptr[Ptr[Void]?]?]](meta_data_file_paths).* = nil
+  end
+  if sub_namespaces_count != nil
+    bitcast[Ptr[U32]](sub_namespaces_count).* = 0
+  end
+  if sub_namespaces != nil
+    bitcast[Ptr[Ptr[Ptr[Void]?]?]](sub_namespaces).* = nil
+  end
+
+  abuf = StaticArray[U8, 160].zero()
+  n = utf16.utf16_to_ascii_buf(ns_w, ns_len.to_usize, &abuf[0], 160)
+  if !wt.starts_with_ignore_case_ascii(&abuf[0], n, "Windows")
+    return wt.ro_e_metadata_name_not_found
+  end
+
+  if meta_data_file_paths_count != nil and meta_data_file_paths != nil
+    arr = alloc_hstring_array_slot()
+    slot_opt = alloc_hstring_slot(250)
+    if slot_opt == nil
+      return abi.e_outofmemory
+    end
+    slot = bitcast[Ptr[HStringSlot]](slot_opt)
+    prefix = "C:\\Windows\\System32\\WinMetadata\\"
+    ext = ".winmd"
+    pos: Usize = 0
+    k: Usize = 0
+    while k < prefix.len
+      slot.buf[pos] = prefix.cstr[k].to_u16
+      pos += 1
+      k += 1
+    end
+    copy_n = n
+    if copy_n > 200
+      copy_n = 200
+    end
+    k = 0
+    while k < copy_n
+      slot.buf[pos] = abuf[k].to_u16
+      pos += 1
+      k += 1
+    end
+    k = 0
+    while k < ext.len
+      slot.buf[pos] = ext.cstr[k].to_u16
+      pos += 1
+      k += 1
+    end
+    slot.buf[pos] = 0
+    slot.hdr.length = pos.to_u32
+    arr[0] = bitcast[Ptr[Void]?](&slot.hdr)
+    bitcast[Ptr[U32]](meta_data_file_paths_count).* = 1
+    bitcast[Ptr[Ptr[Ptr[Void]?]?]](meta_data_file_paths).* = bitcast[Ptr[Ptr[Void]?]?](arr)
+  end
+  abi.s_ok
+end
+
+@[nogc] @[callconv("winapi")]
+def md_dispenser_qi(self_raw: Ptr[Void], riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]) -> I32
+  if riid == nil
+    ppv.* = nil
+    return abi.e_pointer
+  end
+  id = bitcast[Ptr[Guid]](riid).*
+  if abi.guid_eql_val(id, abi.iid_iunknown()) or abi.guid_eql_val(id, wt.iid_imetadata_dispenser) or abi.guid_eql_val(id, wt.iid_imetadata_dispenser_ex)
+    ppv.* = bitcast[Ptr[Void]?](self_raw)
+    return abi.s_ok
+  end
+  ppv.* = nil
+  abi.e_nointerface
+end
+
+@[nogc] @[callconv("winapi")]
+def md_define_scope(_s: Ptr[Void], _a: Ptr[Guid]?, _f: U32, _i: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv != nil
+    bitcast[Ptr[Ptr[Void]?]](ppv).* = nil
+  end
+  abi.e_notimpl
+end
+
+@[nogc] @[callconv("winapi")]
+def md_open_scope(_s: Ptr[Void], scope: Ptr[U16]?, _f: U32, _i: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](ppv).* = nil
+  if scope == nil
+    return abi.e_invalidarg
+  end
+  abi.e_notimpl
+end
+
+@[nogc] @[callconv("winapi")]
+def md_open_scope_on_memory(_s: Ptr[Void], data: Ptr[Void]?, cb_bytes: U32, _f: U32, _i: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  bitcast[Ptr[Ptr[Void]?]](ppv).* = nil
+  if data == nil or cb_bytes == 0
+    return abi.e_invalidarg
+  end
+  abi.e_notimpl
+end
+
+@[nogc] @[callconv("winapi")]
+def md_set_option(_s: Ptr[Void], _k: Ptr[Guid]?, _v: Ptr[Void]?) -> I32
+  abi.s_ok
+end
+
+@[nogc] @[callconv("winapi")]
+def md_get_option(_s: Ptr[Void], _k: Ptr[Guid]?, _v: Ptr[Void]?) -> I32
+  abi.e_notimpl
+end
+
+g_metadata_dispenser_vtbl: IMetaDataDispenserExVtbl = IMetaDataDispenserExVtbl {
+  query_interface: &md_dispenser_qi,
+  add_ref: &cb.static_add_ref,
+  release: &cb.static_release,
+  define_scope: &md_define_scope,
+  open_scope: &md_open_scope,
+  open_scope_on_memory: &md_open_scope_on_memory,
+  set_option: &md_set_option,
+  get_option: &md_get_option
+}
+
+g_metadata_dispenser_obj: ComObject = ComObject.zero()
+
+@[nogc]
+def metadata_dispenser_ptr() -> Ptr[ComObject]
+  if g_metadata_dispenser_obj.lp_vtbl == nil
+    g_metadata_dispenser_obj.lp_vtbl = bitcast[Ptr[Void]?](&g_metadata_dispenser_vtbl)
+  end
+  &g_metadata_dispenser_obj
+end
+
+@[nogc]
+def ro_get_metadata_file(
+  name: Ptr[Void]?,
+  _meta_data_dispenser: Ptr[Void]?,
+  meta_data_file_path: Ptr[Ptr[Void]?]?,
+  meta_data_import: Ptr[Ptr[Void]?]?,
+  type_def_token: Ptr[U32]?
+) -> I32
+  raw_len: U32 = 0
+  raw_w = windows_get_string_raw_buffer(name, &raw_len)
+  if raw_len == 0
+    return abi.e_invalidarg
+  end
+  abuf = StaticArray[U8, 160].zero()
+  n = utf16.utf16_to_ascii_buf(raw_w, raw_len.to_usize, &abuf[0], 160)
+  if !wt.starts_with_ignore_case_ascii(&abuf[0], n, "Windows")
+    return wt.ro_e_metadata_name_not_found
+  end
+  if meta_data_file_path != nil
+    hr = windows_create_string_ascii("C:\\Windows\\System32\\WinMetadata\\Windows.Foundation.winmd", meta_data_file_path)
+    if hr != abi.s_ok
+      return hr
+    end
+  end
+  if meta_data_import != nil
+    bitcast[Ptr[Ptr[Void]?]](meta_data_import).* = bitcast[Ptr[Void]?](metadata_dispenser_ptr())
+  end
+  if type_def_token != nil
+    bitcast[Ptr[U32]](type_def_token).* = 0x02000001
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def read_u16_be_2(p: Ptr[U8]) -> U16
+  (p[0].to_u16 << 8) | p[1].to_u16
+end
+
+@[nogc]
+def read_u32_be_4(p: Ptr[U8]) -> U32
+  (p[0].to_u32 << 24) | (p[1].to_u32 << 16) | (p[2].to_u32 << 8) | p[3].to_u32
+end
+
+@[nogc]
+def ro_get_parameterized_type_instance_iid(
+  name_element_count: U32,
+  name_elements: Ptr[Ptr[U16]]?,
+  _meta_data_locator: Ptr[Void]?,
+  iid_out: Ptr[Guid]?,
+  pextra: Ptr[Ptr[Void]?]?
+) -> I32
+  if iid_out == nil
+    return abi.e_invalidarg
+  end
+  if pextra != nil
+    bitcast[Ptr[Ptr[Void]?]](pextra).* = nil
+  end
+  if name_element_count == 0 or name_elements == nil
+    return abi.e_invalidarg
+  end
+
+  piid_ns: StaticArray[U8, 16] = [
+    0x11, 0xF4, 0x7A, 0xD5, 0x7B, 0x73, 0x42, 0xC0,
+    0xAB, 0xAE, 0x87, 0x8B, 0x1E, 0x16, 0xAD, 0xEE
+  ]
+
+  sha = scry.AShaCtx.zero()
+  scry.sha_init(&sha)
+  scry.sha_update(&sha, bitcast[Ptr[U8]?](&piid_ns[0]), 16)
+
+  elems = bitcast[Ptr[Ptr[U16]]](name_elements)
+  semi: U8 = 59
+  idx: U32 = 0
+  while idx < name_element_count
+    if idx > 0
+      scry.sha_update(&sha, bitcast[Ptr[U8]?](&semi), 1)
+    end
+    w = elems[idx.to_usize]
+    j: Usize = 0
+    while j < 256 and w[j] != 0
+      ch: U8 = 63
+      if w[j] < 0x80
+        ch = (w[j] & 0xFF).to_u8
+      end
+      scry.sha_update(&sha, bitcast[Ptr[U8]?](&ch), 1)
+      j += 1
+    end
+    idx += 1
+  end
+
+  digest = StaticArray[U8, 20].zero()
+  scry.sha_final(&sha, bitcast[Ptr[U8]?](&digest[0]))
+
+  out = bitcast[Ptr[Guid]](iid_out)
+  out.data1 = read_u32_be_4(&digest[0])
+  out.data2 = read_u16_be_2(&digest[4])
+  out.data3 = (read_u16_be_2(&digest[6]) & 0x0FFF) | 0x5000
+  i: Usize = 0
+  while i < 8
+    out.data4[i] = digest[8 + i]
+    i += 1
+  end
+  out.data4[0] = (out.data4[0] & 0x3F) | 0x80
+  abi.s_ok
+end
+
+@[nogc]
+def ro_is_api_contract_present(contract_name: Ptr[U16]?, major: U16, _minor: U16, present: Ptr[U8]?) -> I32
+  if present == nil
+    return abi.e_invalidarg
+  end
+  out = bitcast[Ptr[U8]](present)
+  out.* = 0
+  if contract_name == nil
+    return abi.e_invalidarg
+  end
+  len = utf16.len_w(contract_name)
+  if len == 0
+    return abi.e_invalidarg
+  end
+  w = bitcast[Ptr[U16]](contract_name)
+
+  c1 = "Windows.Foundation.UniversalApiContract"
+  c2 = "Windows.Foundation.FoundationContract"
+  c3 = "Windows.ApplicationModel.FullTrustAppContract"
+  c4 = "Windows.Gaming.GamingPreviewContract"
+  c5 = "Windows.Services.Store.StoreContract"
+
+  if utf16.eql_utf16_ignore_case_ascii(w, len, c1.cstr, c1.len)
+    if major <= 15
+      out.* = 1
+    end
+    return abi.s_ok
+  elsif utf16.eql_utf16_ignore_case_ascii(w, len, c2.cstr, c2.len)
+    if major <= 4
+      out.* = 1
+    end
+    return abi.s_ok
+  elsif utf16.eql_utf16_ignore_case_ascii(w, len, c3.cstr, c3.len)
+    if major <= 4
+      out.* = 1
+    end
+    return abi.s_ok
+  elsif utf16.eql_utf16_ignore_case_ascii(w, len, c4.cstr, c4.len)
+    if major <= 4
+      out.* = 1
+    end
+    return abi.s_ok
+  elsif utf16.eql_utf16_ignore_case_ascii(w, len, c5.cstr, c5.len)
+    if major <= 4
+      out.* = 1
+    end
+    return abi.s_ok
+  end
+  abi.s_ok
+end
+
+@[nogc]
+def ro_is_api_contract_major_version_present(contract_name: Ptr[U16]?, major: U16, present: Ptr[U8]?) -> I32
+  ro_is_api_contract_present(contract_name, major, 0, present)
+end
+
+@[nogc]
+def meta_data_get_dispenser(rclsid: Ptr[Guid]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil
+    return abi.e_pointer
+  end
+  out = bitcast[Ptr[Ptr[Void]?]](ppv)
+  out.* = nil
+  if rclsid == nil or riid == nil
+    return abi.e_invalidarg
+  end
+  clsid = bitcast[Ptr[Guid]](rclsid).*
+  if !abi.guid_eql_val(clsid, wt.clsid_cor_metadata_dispenser)
+    return abi.class_e_classnotavailable
+  end
+  md_dispenser_qi(bitcast[Ptr[Void]](metadata_dispenser_ptr()), riid, out)
+end

@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Win16-on-Win32 Thunk Layer (wow32.dll).
+
+import "common/pe_abi" as abi
+import "forwarders/fwd_util" as fu
+
+const max_handles: Usize = 256
+const max_mem_slots: Usize = 32
+const slot_bytes: Usize = 2048
+const base_selector: U16 = 0x1007
+const gmem_zeroinit: U16 = 0x0040
+
+struct HandleEntry
+  in_use: Bool
+  h16: U16
+  obj_type: U32
+  h32: Usize
+end
+
+struct MemSlot
+  in_use: Bool
+  selector: U16
+  size: U32
+  lock_count: U32
+  data: StaticArray[U8, 2048]
+end
+
+g_handles: StaticArray[HandleEntry, 256] = StaticArray[HandleEntry, 256].zero()
+g_next_h16: U16 = 0x0100
+g_mem_slots: StaticArray[MemSlot, 32] = StaticArray[MemSlot, 32].zero()
+
+@[nogc]
+def find_slot_by_selector(sel: U16) -> Ptr[MemSlot]?
+  if sel == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < max_mem_slots
+    if g_mem_slots[i].in_use and g_mem_slots[i].selector == sel
+      return &g_mem_slots[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("WOWCallback16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_callback16(_pfn16: U32, _param: U32) -> U32
+  0
+end
+
+@[export("WOWCallback16Ex")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_callback16_ex(
+  vpfn16: U32,
+  _cb_args: U32,
+  _c_args: U32,
+  _p_args: Ptr[Void]?,
+  pdw_ret_code: Ptr[U32]?,
+) -> I32
+  if pdw_ret_code != nil
+    bitcast[Ptr[U32]](pdw_ret_code).* = 0
+  end
+  if vpfn16 == 0
+    return abi.dll_false
+  end
+  abi.dll_true
+end
+
+@[export("WOWGetVDMPointer")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_get_vdm_pointer(vp: U32, dw_bytes: U32, _f_pm: I32) -> Ptr[Void]?
+  if vp == 0
+    return nil
+  end
+  sel = ((vp >> 16.to_u32) & 0xFFFF.to_u32).to_u16
+  off = (vp & 0xFFFF.to_u32).to_usize
+  slot_opt = find_slot_by_selector(sel)
+  if slot_opt == nil
+    return nil
+  end
+  if off >= slot_bytes or off + dw_bytes.to_usize > slot_bytes
+    return nil
+  end
+  slot = bitcast[Ptr[MemSlot]](slot_opt)
+  bitcast[Ptr[Void]?](&slot.data[off])
+end
+
+@[export("WOWGetVDMPointerFix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_get_vdm_pointer_fix(vp: U32, dw_bytes: U32, f_pm: I32) -> Ptr[Void]?
+  ptr = exp_wow_get_vdm_pointer(vp, dw_bytes, f_pm)
+  if ptr == nil
+    return nil
+  end
+  sel = ((vp >> 16.to_u32) & 0xFFFF.to_u32).to_u16
+  slot_opt = find_slot_by_selector(sel)
+  if slot_opt != nil
+    bitcast[Ptr[MemSlot]](slot_opt).lock_count += 1
+  end
+  ptr
+end
+
+@[export("WOWGetVDMPointerUnfix")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_get_vdm_pointer_unfix(vp: U32) -> Void
+  sel = ((vp >> 16.to_u32) & 0xFFFF.to_u32).to_u16
+  slot_opt = find_slot_by_selector(sel)
+  if slot_opt != nil
+    slot = bitcast[Ptr[MemSlot]](slot_opt)
+    if slot.lock_count > 0
+      slot.lock_count -= 1
+    end
+  end
+end
+
+@[export("WOWGlobalAlloc16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_global_alloc16(w_flags: U16, cb: U32) -> U16
+  if cb == 0 or cb.to_usize > slot_bytes
+    return 0
+  end
+  i: Usize = 0
+  while i < max_mem_slots
+    if not g_mem_slots[i].in_use
+      g_mem_slots[i].in_use = true
+      g_mem_slots[i].selector = (base_selector.to_u32 + (i * 8.to_usize).to_u32).to_u16
+      g_mem_slots[i].size = cb
+      g_mem_slots[i].lock_count = 0
+      if (w_flags & gmem_zeroinit) != 0
+        fu.zero_bytes(&g_mem_slots[i].data[0], cb.to_usize)
+      end
+      return g_mem_slots[i].selector
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("WOWGlobalFree16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_global_free16(h_mem: U16) -> U16
+  slot_opt = find_slot_by_selector(h_mem)
+  if slot_opt == nil
+    return h_mem
+  end
+  slot = bitcast[Ptr[MemSlot]](slot_opt)
+  slot.in_use = false
+  slot.selector = 0
+  slot.size = 0
+  slot.lock_count = 0
+  0
+end
+
+@[export("WOWGlobalLock16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_global_lock16(h_mem: U16) -> U32
+  slot_opt = find_slot_by_selector(h_mem)
+  if slot_opt == nil
+    return 0
+  end
+  slot = bitcast[Ptr[MemSlot]](slot_opt)
+  slot.lock_count += 1
+  slot.selector.to_u32 << 16.to_u32
+end
+
+@[export("WOWGlobalUnlock16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_global_unlock16(h_mem: U16) -> I32
+  slot_opt = find_slot_by_selector(h_mem)
+  if slot_opt == nil
+    return abi.dll_false
+  end
+  slot = bitcast[Ptr[MemSlot]](slot_opt)
+  if slot.lock_count > 0
+    slot.lock_count -= 1
+  end
+  if slot.lock_count > 0
+    return abi.dll_true
+  end
+  abi.dll_false
+end
+
+@[export("WOWGlobalAllocLock16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_global_alloc_lock16(w_flags: U16, cb: U32, ph_mem: Ptr[U16]?) -> U32
+  h16 = exp_wow_global_alloc16(w_flags, cb)
+  if ph_mem != nil
+    bitcast[Ptr[U16]](ph_mem).* = h16
+  end
+  if h16 == 0
+    return 0
+  end
+  exp_wow_global_lock16(h16)
+end
+
+@[export("WOWGlobalUnlockFree16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_global_unlock_free16(vp_mem: U32) -> U32
+  if vp_mem == 0
+    return 0
+  end
+  h16 = ((vp_mem >> 16.to_u32) & 0xFFFF.to_u32).to_u16
+  _ = exp_wow_global_unlock16(h16)
+  exp_wow_global_free16(h16).to_u32
+end
+
+@[export("WOWHandle16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_handle16(h32: Ptr[Void]?, obj_type: U32) -> U16
+  if h32 == nil
+    return 0
+  end
+  raw = bitcast[Usize](h32)
+  i: Usize = 0
+  while i < max_handles
+    if g_handles[i].in_use and g_handles[i].h32 == raw and g_handles[i].obj_type == obj_type
+      return g_handles[i].h16
+    end
+    i += 1
+  end
+  i = 0
+  while i < max_handles
+    if not g_handles[i].in_use
+      assigned = g_next_h16
+      next_val = ((g_next_h16.to_u32 + 4.to_u32) & 0xFFFF.to_u32).to_u16
+      if next_val < 0x0100
+        g_next_h16 = 0x0100
+      else
+        g_next_h16 = next_val
+      end
+      g_handles[i] = HandleEntry {
+        in_use: true,
+        h16: assigned,
+        obj_type: obj_type,
+        h32: raw
+      }
+      return assigned
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("WOWHandle32")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_handle32(h16: U16, obj_type: U32) -> Ptr[Void]?
+  if h16 == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < max_handles
+    if g_handles[i].in_use and g_handles[i].h16 == h16 and g_handles[i].obj_type == obj_type
+      return bitcast[Ptr[Void]?](g_handles[i].h32)
+    end
+    i += 1
+  end
+  nil
+end
+
+@[export("WOWYield16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_yield16() -> Void
+end
+
+@[export("WOWDirectedYield16")]
+@[callconv("winapi")]
+@[nogc]
+def exp_wow_directed_yield16(_htask16: U16) -> Void
+end

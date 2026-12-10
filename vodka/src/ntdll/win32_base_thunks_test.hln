@@ -1,0 +1,588 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for win32_base_thunks: SLIST, HSTRING/BSTR/SafeArray/GUID,
+# CommandLineToArgvW, SystemTime<->FileTime, CryptoAPI SHA-256/SHA-384,
+# GlobalAlloc, OnExitTable, FindFirstFileW, VerifyVersionInfoW, CPU topology,
+# string compare/LCMap/paths/tokens, QueueUserWorkItem, and domain/ordinal dispatch.
+
+import "std/test" as test
+import "ntdll/nt_util" as u
+import "ntdll/dll_domain" as dll_domain
+import "ntdll/os_thunks" as os_thunks
+import "ntdll/desktop_thunks" as desktop_thunks
+import "ntdll/cpu_topology" as cpu_topology
+import "ntdll/crypto_hash" as ch
+import "ntdll/win32_deep_thunks" as deep
+import "ntdll/win32_base_thunks" as base
+
+g_test_onexit_sum: U32 = 0
+g_test_qwi_done: U32 = 0
+
+@[callconv("win64")] @[nogc]
+priv def on_exit_cb_a() -> I32
+  g_test_onexit_sum = g_test_onexit_sum * 10 + 1
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def on_exit_cb_b() -> I32
+  g_test_onexit_sum = g_test_onexit_sum * 10 + 2
+  0
+end
+
+@[callconv("win64")] @[nogc]
+priv def qwi_cb(ctx: Ptr[Void]?) -> U32
+  val: U32 = 0
+  if ctx != nil
+    val = bitcast[Usize](ctx).to_u32
+  end
+  (&g_test_qwi_done).atomic_store(val, u.ord_release)
+  0
+end
+
+def expect_domain_sym(domain: dll_domain.DllDomain, name: String) -> Void
+  test.assert(base.resolve_for_domain(domain, u.span_str(name)) != nil, name)
+end
+
+def expect_base_sym(name: String) -> Void
+  test.assert(base.resolve(u.span_str(name)) != nil, name)
+end
+
+def test_base_slist_push_pop_flush() -> Void
+  head = base.SListHeader {}
+  base.thunk_initialize_s_list_head(&head)
+  e1 = base.SListEntry {}
+  e2 = base.SListEntry {}
+  e3 = base.SListEntry {}
+
+  test.assert(base.thunk_interlocked_push_entry_s_list(&head, &e1) == nil, "first SLIST push returns nil")
+  p1 = base.thunk_interlocked_push_entry_s_list(&head, &e2)
+  test.assert_eq_u64(bitcast[Usize](p1).to_u64, bitcast[Usize](&e1).to_u64, "second SLIST push prev == e1")
+  p2 = base.thunk_interlocked_push_entry_s_list(&head, &e3)
+  test.assert_eq_u64(bitcast[Usize](p2).to_u64, bitcast[Usize](&e2).to_u64, "third SLIST push prev == e2")
+  popped = base.thunk_interlocked_pop_entry_s_list(&head)
+  test.assert_eq_u64(bitcast[Usize](popped).to_u64, bitcast[Usize](&e3).to_u64, "SLIST pop == e3")
+
+  flushed = base.thunk_interlocked_flush_s_list(&head)
+  test.assert_eq_u64(bitcast[Usize](flushed).to_u64, bitcast[Usize](&e2).to_u64, "SLIST flush head == e2")
+  f_next = bitcast[Ptr[base.SListEntry]](flushed).next_entry
+  test.assert_eq_u64(bitcast[Usize](f_next).to_u64, bitcast[Usize](&e1).to_u64, "SLIST flush next == e1")
+  test.assert(base.thunk_interlocked_pop_entry_s_list(&head) == nil, "SLIST empty after flush")
+end
+
+def test_base_hstring_bstr_safearray_and_guid() -> Void
+  w_hello = utf16("Hello")
+  w_world = utf16("World")
+  hs1: Ptr[Void]? = nil
+  test.assert_eq_i64(base.thunk_windows_create_string(w_hello.ptr, 5, &hs1).to_i64, base.s_ok.to_i64, "WindowsCreateString")
+  test.assert(hs1 != nil, "hs1 non-nil")
+
+  raw_len: U32 = 0
+  raw_ptr = base.thunk_windows_get_string_raw_buffer(hs1, &raw_len)
+  test.assert_eq_u64(raw_len.to_u64, 5, "WindowsGetStringRawBuffer len == 5")
+  test.assert_eq_u64(raw_ptr[0].to_u64, 72, "raw_ptr[0] == 'H'")
+
+  hs_ref_hdr = base.HStringHeader {}
+  hs2: Ptr[Void]? = nil
+  test.assert_eq_i64(base.thunk_windows_create_string_reference(w_world.ptr, 5, &hs_ref_hdr, &hs2).to_i64, base.s_ok.to_i64, "WindowsCreateStringReference")
+  cmp_res: I32 = 0
+  test.assert_eq_i64(base.thunk_windows_compare_string_ordinal(hs1, hs2, &cmp_res).to_i64, base.s_ok.to_i64, "WindowsCompareStringOrdinal")
+  test.assert_eq_i64(cmp_res.to_i64, -1, "Hello < World")
+
+  hs_dup: Ptr[Void]? = nil
+  test.assert_eq_i64(base.thunk_windows_duplicate_string(hs1, &hs_dup).to_i64, base.s_ok.to_i64, "WindowsDuplicateString")
+  test.assert_eq_i64(base.thunk_windows_delete_string(hs_dup).to_i64, base.s_ok.to_i64, "delete hs_dup")
+  test.assert_eq_i64(base.thunk_windows_delete_string(hs1).to_i64, base.s_ok.to_i64, "delete hs1")
+  test.assert_eq_i64(base.thunk_windows_delete_string(hs2).to_i64, base.s_ok.to_i64, "delete hs2")
+
+  bstr = base.thunk_sys_alloc_string(w_hello.ptr)
+  test.assert(bstr != nil, "SysAllocString")
+  test.assert_eq_u64(base.thunk_sys_string_len(bstr).to_u64, 5, "SysStringLen == 5")
+  base.thunk_sys_free_string(bstr)
+
+  ord2 = base.resolve_ordinal(u.span_str("OLEAUT32.dll"), 2)
+  test.assert(ord2 != nil, "oleaut32 ordinal 2")
+  test.assert_eq_u64((ord2 ?? 0).to_u64, bitcast[Usize](&base.thunk_sys_alloc_string).to_u64, "ordinal 2 == SysAllocString")
+  ord411 = base.resolve_ordinal(u.span_str("oleaut32"), 411)
+  test.assert(ord411 != nil, "oleaut32 ordinal 411")
+  test.assert_eq_u64((ord411 ?? 0).to_u64, bitcast[Usize](&base.thunk_safe_array_create_ex).to_u64, "ordinal 411 == SafeArrayCreateEx")
+
+  sa = base.thunk_safe_array_create_vector(base.vt_i4, 0, 4)
+  test.assert(sa != nil, "SafeArrayCreateVector")
+  defer base.thunk_safe_array_destroy(sa)
+  test.assert_eq_u64(base.thunk_safe_array_get_dim(sa).to_u64, 1, "SafeArrayGetDim == 1")
+  lb: I32 = -1
+  ub: I32 = -1
+  test.assert_eq_i64(base.thunk_safe_array_get_l_bound(sa, 1, &lb).to_i64, base.s_ok.to_i64, "SafeArrayGetLBound")
+  test.assert_eq_i64(base.thunk_safe_array_get_u_bound(sa, 1, &ub).to_i64, base.s_ok.to_i64, "SafeArrayGetUBound")
+  test.assert_eq_i64(lb.to_i64, 0, "lbound == 0")
+  test.assert_eq_i64(ub.to_i64, 3, "ubound == 3")
+  val: I32 = 12345
+  idx: I32 = 2
+  test.assert_eq_i64(base.thunk_safe_array_put_element(sa, &idx, bitcast[Ptr[Void]?](&val)).to_i64, base.s_ok.to_i64, "SafeArrayPutElement")
+  pdata: Ptr[Void]? = nil
+  test.assert_eq_i64(base.thunk_safe_array_access_data(sa, &pdata).to_i64, base.s_ok.to_i64, "SafeArrayAccessData")
+  arr = bitcast[Ptr[I32]](pdata)
+  test.assert_eq_i64(arr[2].to_i64, 12345, "SafeArray element[2] == 12345")
+  test.assert_eq_i64(base.thunk_safe_array_unaccess_data(sa).to_i64, base.s_ok.to_i64, "SafeArrayUnaccessData")
+
+  g = desktop_thunks.Guid {
+    data1: 0x12345678,
+    data2: 0x9ABC,
+    data3: 0xDEF0,
+    data4: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+  }
+  gbuf = StaticArray[U16, 40].zero()
+  test.assert_eq_i64(base.thunk_string_from_guid2(&g, &gbuf[0], 40).to_i64, 39, "StringFromGUID2 len == 39")
+  test.assert_eq_u64(gbuf[0].to_u64, 123, "gbuf[0] == '{'")
+  test.assert_eq_u64(gbuf[37].to_u64, 125, "gbuf[37] == '}'")
+end
+
+def test_base_cmdline_time_crypto_onexit_find_ver() -> Void
+  cmd = utf16("game.exe \"a b\" -x")
+  argc: I32 = 0
+  argv = base.thunk_command_line_to_argv_w(cmd.ptr, &argc)
+  test.assert(argv != nil, "CommandLineToArgvW non-nil")
+  defer deep.thunk_local_free(bitcast[Ptr[Void]?](argv))
+  test.assert_eq_i64(argc.to_i64, 3, "argc == 3")
+  ap = bitcast[Ptr[Ptr[U16]?]](argv)
+  a1 = bitcast[Ptr[U16]](ap[1])
+  a2 = bitcast[Ptr[U16]](ap[2])
+  test.assert_eq_u64(a1[0].to_u64, 97, "argv[1][0] == 'a'")
+  test.assert_eq_u64(a1[1].to_u64, 32, "argv[1][1] == ' '")
+  test.assert_eq_u64(a1[2].to_u64, 98, "argv[1][2] == 'b'")
+  test.assert_eq_u64(a2[0].to_u64, 45, "argv[2][0] == '-'")
+
+  st_in = base.SystemTime {
+    w_year: 2026,
+    w_month: 11,
+    w_day: 29,
+    w_hour: 14,
+    w_minute: 35,
+    w_second: 42,
+    w_milliseconds: 500
+  }
+  ft = base.FileTime {}
+  test.assert_eq_i64(base.thunk_system_time_to_file_time(&st_in, &ft).to_i64, 1, "SystemTimeToFileTime")
+  st_out = base.SystemTime {}
+  test.assert_eq_i64(base.thunk_file_time_to_system_time(&ft, &st_out).to_i64, 1, "FileTimeToSystemTime")
+  test.assert_eq_u64(st_out.w_year.to_u64, st_in.w_year.to_u64, "year matches")
+  test.assert_eq_u64(st_out.w_month.to_u64, st_in.w_month.to_u64, "month matches")
+  test.assert_eq_u64(st_out.w_day.to_u64, st_in.w_day.to_u64, "day matches")
+  test.assert_eq_u64(st_out.w_hour.to_u64, st_in.w_hour.to_u64, "hour matches")
+  test.assert_eq_u64(st_out.w_minute.to_u64, st_in.w_minute.to_u64, "minute matches")
+  test.assert_eq_u64(st_out.w_second.to_u64, st_in.w_second.to_u64, "second matches")
+  test.assert_eq_u64(st_out.w_milliseconds.to_u64, st_in.w_milliseconds.to_u64, "ms matches")
+
+  prov: Usize = 0
+  test.assert_eq_i64(base.thunk_crypt_acquire_context_w(&prov, nil, nil, 24, 0).to_i64, 1, "CryptAcquireContextW")
+  hhash: Usize = 0
+  test.assert_eq_i64(base.thunk_crypt_create_hash(prov, base.capi_alg_sha256, 0, 0, &hhash).to_i64, 1, "CryptCreateHash SHA256")
+  test.assert_eq_i64(base.thunk_crypt_hash_data(hhash, "vodka".cstr, 5, 0).to_i64, 1, "CryptHashData")
+  digest = StaticArray[U8, 32].zero()
+  dlen: U32 = 32
+  test.assert_eq_i64(base.thunk_crypt_get_hash_param(hhash, 2, &digest[0], &dlen, 0).to_i64, 1, "CryptGetHashParam SHA256")
+  expected = StaticArray[U8, 32].zero()
+  direct = ch.Sha256 {}
+  direct.init()
+  direct.update("vodka".cstr, 5)
+  direct.final(&expected[0])
+  test.assert(u.eql_bytes(&expected[0], 32, &digest[0], 32), "CryptoAPI SHA-256 matches Sha256")
+  test.assert_eq_i64(base.thunk_crypt_destroy_hash(hhash).to_i64, 1, "CryptDestroyHash SHA256")
+
+  h384: Usize = 0
+  test.assert_eq_i64(base.thunk_crypt_create_hash(prov, base.capi_alg_sha384, 0, 0, &h384).to_i64, 1, "CryptCreateHash SHA384")
+  test.assert_eq_i64(base.thunk_crypt_hash_data(h384, "vodka".cstr, 5, 0).to_i64, 1, "CryptHashData SHA384")
+  d384 = StaticArray[U8, 48].zero()
+  dlen384: U32 = 48
+  test.assert_eq_i64(base.thunk_crypt_get_hash_param(h384, 2, &d384[0], &dlen384, 0).to_i64, 1, "CryptGetHashParam SHA384")
+  exp384 = StaticArray[U8, 48].zero()
+  s384 = ch.Sha512 {}
+  s384.init_sha384()
+  s384.update("vodka".cstr, 5)
+  s384.final_sha384(&exp384[0])
+  test.assert(u.eql_bytes(&exp384[0], 48, &d384[0], 48), "CryptoAPI SHA-384 matches Sha512.init_sha384")
+  test.assert_eq_i64(base.thunk_crypt_destroy_hash(h384).to_i64, 1, "CryptDestroyHash SHA384")
+
+  gm = base.thunk_global_alloc(0x40, 128)
+  test.assert(gm != nil, "GlobalAlloc")
+  test.assert_eq_u64(base.thunk_global_size(gm).to_u64, 128, "GlobalSize == 128")
+  test.assert(base.thunk_global_free(gm) == nil, "GlobalFree returns nil")
+
+  g_test_onexit_sum = 0
+  tbl = base.OnExitTable {}
+  test.assert_eq_i64(base.thunk_initialize_on_exit_table(&tbl).to_i64, 0, "initialize_onexit_table")
+  test.assert_eq_i64(base.thunk_register_on_exit_function(&tbl, bitcast[Ptr[Void]?](&on_exit_cb_a)).to_i64, 0, "register onexit A")
+  test.assert_eq_i64(base.thunk_register_on_exit_function(&tbl, bitcast[Ptr[Void]?](&on_exit_cb_b)).to_i64, 0, "register onexit B")
+  test.assert_eq_i64(base.thunk_execute_on_exit_table(&tbl).to_i64, 0, "execute_onexit_table")
+  test.assert_eq_u64(g_test_onexit_sum.to_u64, 21, "onexit LIFO sum == 21")
+
+  tmp_pat = utf16("Z:\\tmp\\*")
+  fdata = base.Win32FindDataW {}
+  fh = base.thunk_find_first_file_w(tmp_pat.ptr, &fdata)
+  test.assert(fh != base.invalid_handle_value, "FindFirstFileW Z:\\tmp\\*")
+  test.assert_eq_i64(base.thunk_find_close(fh).to_i64, 1, "FindClose")
+
+  osv = base.OsVersionInfoExW {
+    dw_os_version_info_size: sizeof[base.OsVersionInfoExW]().to_u32,
+    dw_major_version: 10,
+    dw_minor_version: 0
+  }
+  cm: U64 = 0
+  cm = base.thunk_ver_set_condition_mask(cm, 0x02, 3)
+  cm = base.thunk_ver_set_condition_mask(cm, 0x01, 3)
+  test.assert_eq_i64(base.thunk_verify_version_info_w(&osv, 0x03, cm).to_i64, 1, "VerifyVersionInfoW 10.0 >= 10.0")
+end
+
+def test_base_exports_domains_ordinals_cpu_strings_paths() -> Void
+  kd = dll_domain.DllDomain.kernel_advapi_sys
+  expect_domain_sym(kd, "AttachConsole")
+  expect_domain_sym(kd, "CancelIo")
+  expect_domain_sym(kd, "CompareStringEx")
+  expect_domain_sym(kd, "CompareStringW")
+  expect_domain_sym(kd, "CopyFile2")
+  expect_domain_sym(kd, "CopyFileExW")
+  expect_domain_sym(kd, "CopyFileW")
+  expect_domain_sym(kd, "CreateEventExW")
+  expect_domain_sym(kd, "CreateMutexA")
+  expect_domain_sym(kd, "CreateSemaphoreExW")
+  expect_domain_sym(kd, "CreateToolhelp32Snapshot")
+  expect_domain_sym(kd, "CreateWaitableTimerA")
+  expect_domain_sym(kd, "CreateWaitableTimerExW")
+  expect_domain_sym(kd, "DebugBreak")
+  expect_domain_sym(kd, "DeleteProcThreadAttributeList")
+  expect_domain_sym(kd, "DeleteVolumeMountPointW")
+  expect_domain_sym(kd, "EnumSystemLocalesA")
+  expect_domain_sym(kd, "EnumSystemLocalesW")
+  expect_domain_sym(kd, "ExitThread")
+  expect_domain_sym(kd, "ExpandEnvironmentStringsW")
+  expect_domain_sym(kd, "FatalAppExitA")
+  expect_domain_sym(kd, "FatalAppExitW")
+  expect_domain_sym(kd, "FileTimeToSystemTime")
+  expect_domain_sym(kd, "FindFirstFileExW")
+  expect_domain_sym(kd, "FindFirstFileW")
+  expect_domain_sym(kd, "FindNextFileW")
+  expect_domain_sym(kd, "FindClose")
+  expect_domain_sym(kd, "FreeEnvironmentStringsW")
+  expect_domain_sym(kd, "FreeLibraryAndExitThread")
+  expect_domain_sym(kd, "GetCPInfo")
+  expect_domain_sym(kd, "GetConsoleCP")
+  expect_domain_sym(kd, "GetConsoleOutputCP")
+  expect_domain_sym(kd, "GetCurrentDirectoryW")
+  expect_domain_sym(kd, "GetDateFormatW")
+  expect_domain_sym(kd, "GetDiskFreeSpaceExW")
+  expect_domain_sym(kd, "GetDriveTypeW")
+  expect_domain_sym(kd, "GetDynamicTimeZoneInformation")
+  expect_domain_sym(kd, "GetEnvironmentStringsW")
+  expect_domain_sym(kd, "GetErrorMode")
+  expect_domain_sym(kd, "GetFileAttributesExW")
+  expect_domain_sym(kd, "GetFileInformationByHandle")
+  expect_domain_sym(kd, "GetFileInformationByHandleEx")
+  expect_domain_sym(kd, "GetFullPathNameW")
+  expect_domain_sym(kd, "GetLocalTime")
+  expect_domain_sym(kd, "GetLocaleInfoEx")
+  expect_domain_sym(kd, "GetLocaleInfoW")
+  expect_domain_sym(kd, "GetLogicalDrives")
+  expect_domain_sym(kd, "GetLogicalProcessorInformationEx")
+  expect_domain_sym(kd, "GetLongPathNameW")
+  expect_domain_sym(kd, "GetOverlappedResult")
+  expect_domain_sym(kd, "GetStartupInfoA")
+  expect_domain_sym(kd, "GetStartupInfoW")
+  expect_domain_sym(kd, "GetStringTypeW")
+  expect_domain_sym(kd, "GetSystemDirectoryA")
+  expect_domain_sym(kd, "GetSystemDirectoryW")
+  expect_domain_sym(kd, "GetSystemPowerStatus")
+  expect_domain_sym(kd, "GetSystemTime")
+  expect_domain_sym(kd, "GetSystemTimes")
+  expect_domain_sym(kd, "GetTempFileNameW")
+  expect_domain_sym(kd, "GetThreadContext")
+  expect_domain_sym(kd, "GetThreadDescription")
+  expect_domain_sym(kd, "GetThreadLocale")
+  expect_domain_sym(kd, "GetTimeFormatW")
+  expect_domain_sym(kd, "GetTimeZoneInformation")
+  expect_domain_sym(kd, "GetTimeZoneInformationForYear")
+  expect_domain_sym(kd, "GetUserDefaultLCID")
+  expect_domain_sym(kd, "GetUserDefaultLocaleName")
+  expect_domain_sym(kd, "GetWindowsDirectoryW")
+  expect_domain_sym(kd, "GlobalAlloc")
+  expect_domain_sym(kd, "GlobalFree")
+  expect_domain_sym(kd, "GlobalLock")
+  expect_domain_sym(kd, "GlobalSize")
+  expect_domain_sym(kd, "GlobalUnlock")
+  expect_domain_sym(kd, "HeapQueryInformation")
+  expect_domain_sym(kd, "HeapSize")
+  expect_domain_sym(kd, "InitializeProcThreadAttributeList")
+  expect_domain_sym(kd, "InitializeSListHead")
+  expect_domain_sym(kd, "InterlockedFlushSList")
+  expect_domain_sym(kd, "InterlockedPopEntrySList")
+  expect_domain_sym(kd, "InterlockedPushEntrySList")
+  expect_domain_sym(kd, "IsDBCSLeadByte")
+  expect_domain_sym(kd, "IsDBCSLeadByteEx")
+  expect_domain_sym(kd, "IsDebuggerPresent")
+  expect_domain_sym(kd, "K32GetProcessMemoryInfo")
+  expect_domain_sym(kd, "LCMapStringEx")
+  expect_domain_sym(kd, "LCMapStringW")
+  expect_domain_sym(kd, "LocalReAlloc")
+  expect_domain_sym(kd, "MoveFileExW")
+  expect_domain_sym(kd, "OpenFileMappingW")
+  expect_domain_sym(kd, "OpenProcess")
+  expect_domain_sym(kd, "OpenThread")
+  expect_domain_sym(kd, "PeekNamedPipe")
+  expect_domain_sym(kd, "Process32First")
+  expect_domain_sym(kd, "Process32Next")
+  expect_domain_sym(kd, "Module32First")
+  expect_domain_sym(kd, "Module32Next")
+  expect_domain_sym(kd, "Module32FirstW")
+  expect_domain_sym(kd, "Module32NextW")
+  expect_domain_sym(kd, "ReadConsoleW")
+  expect_domain_sym(kd, "ReadProcessMemory")
+  expect_domain_sym(kd, "WriteProcessMemory")
+  expect_domain_sym(kd, "RemoveDirectoryW")
+  expect_domain_sym(kd, "ReplaceFileW")
+  expect_domain_sym(kd, "ResumeThread")
+  expect_domain_sym(kd, "RtlCaptureStackBackTrace")
+  expect_domain_sym(kd, "RtlPcToFileHeader")
+  expect_domain_sym(kd, "SetDllDirectoryW")
+  expect_domain_sym(kd, "SetErrorMode")
+  expect_domain_sym(kd, "SetFileAttributesW")
+  expect_domain_sym(kd, "SetFileInformationByHandle")
+  expect_domain_sym(kd, "SetFileTime")
+  expect_domain_sym(kd, "SetHandleInformation")
+  expect_domain_sym(kd, "SetStdHandle")
+  expect_domain_sym(kd, "SetThreadAffinityMask")
+  expect_domain_sym(kd, "SetThreadErrorMode")
+  expect_domain_sym(kd, "SetWaitableTimer")
+  expect_domain_sym(kd, "SleepEx")
+  expect_domain_sym(kd, "SuspendThread")
+  expect_domain_sym(kd, "SystemTimeToFileTime")
+  expect_domain_sym(kd, "SystemTimeToTzSpecificLocalTime")
+  expect_domain_sym(kd, "Thread32First")
+  expect_domain_sym(kd, "Thread32Next")
+  expect_domain_sym(kd, "UnhandledExceptionFilter")
+  expect_domain_sym(kd, "UpdateProcThreadAttribute")
+  expect_domain_sym(kd, "VerSetConditionMask")
+  expect_domain_sym(kd, "VerifyVersionInfoW")
+  expect_domain_sym(kd, "WaitForMultipleObjectsEx")
+  expect_domain_sym(kd, "WaitForSingleObjectEx")
+  expect_domain_sym(kd, "lstrcmpW")
+  expect_domain_sym(kd, "CryptAcquireContextW")
+  expect_domain_sym(kd, "CryptCreateHash")
+  expect_domain_sym(kd, "CryptDestroyHash")
+  expect_domain_sym(kd, "CryptGetHashParam")
+  expect_domain_sym(kd, "CryptHashData")
+  expect_domain_sym(kd, "CryptReleaseContext")
+  expect_domain_sym(kd, "EnumDynamicTimeZoneInformation")
+  expect_domain_sym(kd, "EnumerateTraceGuidsEx")
+  expect_domain_sym(kd, "EventActivityIdControl")
+  expect_domain_sym(kd, "EventRegister")
+  expect_domain_sym(kd, "EventSetInformation")
+  expect_domain_sym(kd, "EventUnregister")
+  expect_domain_sym(kd, "EventWrite")
+  expect_domain_sym(kd, "EventWriteEx")
+  expect_domain_sym(kd, "EventWriteString")
+  expect_domain_sym(kd, "EventWriteTransfer")
+  expect_domain_sym(kd, "GetDynamicTimeZoneInformationEffectiveYears")
+  expect_domain_sym(kd, "GetSidSubAuthority")
+  expect_domain_sym(kd, "GetTokenInformation")
+  expect_domain_sym(kd, "OpenProcessToken")
+  expect_domain_sym(kd, "RegCreateKeyW")
+  expect_domain_sym(kd, "GetFileVersionInfoSizeA")
+  expect_domain_sym(kd, "GetFileVersionInfoSizeW")
+  expect_domain_sym(kd, "GetFileVersionInfoA")
+  expect_domain_sym(kd, "GetFileVersionInfoW")
+  expect_domain_sym(kd, "VerQueryValueA")
+  expect_domain_sym(kd, "VerQueryValueW")
+  expect_domain_sym(kd, "CertOpenStore")
+  expect_domain_sym(kd, "CertCloseStore")
+  expect_domain_sym(kd, "CertAddEncodedCertificateToStore")
+  expect_domain_sym(kd, "CertFreeCertificateContext")
+  expect_domain_sym(kd, "CertGetCertificateChain")
+  expect_domain_sym(kd, "CertFreeCertificateChain")
+  expect_domain_sym(kd, "CertVerifyCertificateChainPolicy")
+  expect_domain_sym(kd, "SymInitialize")
+  expect_domain_sym(kd, "SymFromAddr")
+  expect_domain_sym(kd, "SymRegisterFunctionEntryCallback64")
+
+  cd = dll_domain.DllDomain.ole_com_shell
+  expect_domain_sym(cd, "RoInitialize")
+  expect_domain_sym(cd, "RoUninitialize")
+  expect_domain_sym(cd, "RoActivateInstance")
+  expect_domain_sym(cd, "RoGetActivationFactory")
+  expect_domain_sym(cd, "RoGetBufferMarshaler")
+  expect_domain_sym(cd, "GetRestrictedErrorInfo")
+  expect_domain_sym(cd, "RoSetErrorReportingFlags")
+  expect_domain_sym(cd, "RoOriginateLanguageException")
+  expect_domain_sym(cd, "WindowsCreateString")
+  expect_domain_sym(cd, "WindowsCreateStringReference")
+  expect_domain_sym(cd, "WindowsDeleteString")
+  expect_domain_sym(cd, "WindowsDuplicateString")
+  expect_domain_sym(cd, "WindowsGetStringRawBuffer")
+  expect_domain_sym(cd, "WindowsCompareStringOrdinal")
+  expect_domain_sym(cd, "CoCreateFreeThreadedMarshaler")
+  expect_domain_sym(cd, "CoCreateInstance")
+  expect_domain_sym(cd, "CoGetApartmentType")
+  expect_domain_sym(cd, "CoSetProxyBlanket")
+  expect_domain_sym(cd, "PropVariantClear")
+  expect_domain_sym(cd, "PropVariantCopy")
+  expect_domain_sym(cd, "RoGetAgileReference")
+  expect_domain_sym(cd, "StringFromGUID2")
+  expect_domain_sym(cd, "SysAllocString")
+  expect_domain_sym(cd, "SysFreeString")
+  expect_domain_sym(cd, "SysStringLen")
+  expect_domain_sym(cd, "VariantInit")
+  expect_domain_sym(cd, "VariantClear")
+  expect_domain_sym(cd, "VariantChangeType")
+  expect_domain_sym(cd, "SafeArrayCreate")
+  expect_domain_sym(cd, "SafeArrayDestroy")
+  expect_domain_sym(cd, "SafeArrayGetDim")
+  expect_domain_sym(cd, "SafeArrayGetUBound")
+  expect_domain_sym(cd, "SafeArrayGetLBound")
+  expect_domain_sym(cd, "SafeArrayAccessData")
+  expect_domain_sym(cd, "SafeArrayUnaccessData")
+  expect_domain_sym(cd, "SafeArrayPutElement")
+  expect_domain_sym(cd, "SafeArrayCreateVector")
+  expect_domain_sym(cd, "GetErrorInfo")
+  expect_domain_sym(cd, "SetErrorInfo")
+  expect_domain_sym(cd, "SafeArrayCreateEx")
+  expect_domain_sym(cd, "CommandLineToArgvW")
+  expect_domain_sym(cd, "SHGetKnownFolderPath")
+  expect_domain_sym(cd, "SHFileOperationW")
+  expect_domain_sym(cd, "ShellExecuteW")
+  expect_domain_sym(cd, "PathCanonicalizeW")
+  expect_domain_sym(cd, "SHDeleteKeyW")
+
+  crtd = dll_domain.DllDomain.crt
+  expect_domain_sym(crtd, "_callnewh")
+  expect_domain_sym(crtd, "_initialize_onexit_table")
+  expect_domain_sym(crtd, "_register_onexit_function")
+  expect_domain_sym(crtd, "_execute_onexit_table")
+  expect_domain_sym(crtd, "_invalid_parameter_noinfo")
+  expect_domain_sym(crtd, "_invalid_parameter_noinfo_noreturn")
+  expect_domain_sym(crtd, "_seh_filter_dll")
+  expect_domain_sym(crtd, "iswspace")
+  expect_domain_sym(crtd, "_CxxThrowException")
+  expect_domain_sym(crtd, "__std_exception_copy")
+  expect_domain_sym(crtd, "__std_exception_destroy")
+  expect_domain_sym(crtd, "__std_terminate")
+  expect_domain_sym(crtd, "__std_type_info_destroy_list")
+  expect_domain_sym(crtd, "__CxxFrameHandler4")
+  expect_domain_sym(crtd, "?_Xlength_error@std@@YAXPEBD@Z")
+
+  nd = dll_domain.DllDomain.ntdll
+  expect_domain_sym(nd, "RtlGetVersion")
+  expect_domain_sym(nd, "RtlVerifyVersionInfo")
+  expect_domain_sym(nd, "RtlGetDeviceFamilyInfoEnum")
+  expect_domain_sym(nd, "RtlCaptureStackBackTrace")
+  expect_domain_sym(nd, "RtlPcToFileHeader")
+  expect_domain_sym(nd, "iswspace")
+
+  ords: StaticArray[U16, 18] = [2, 6, 7, 8, 9, 12, 15, 16, 17, 19, 20, 23, 24, 26, 77, 200, 201, 411]
+  oi: Usize = 0
+  while oi < 18
+    test.assert(base.resolve_ordinal(u.span_str("oleaut32.dll"), ords[oi]) != nil, "oleaut32 ordinal")
+    oi += 1
+  end
+
+  topo_len: U32 = 0
+  test.assert_eq_i64(base.thunk_get_logical_processor_information_ex(0, nil, &topo_len).to_i64, 0, "GetLogicalProcessorInformationEx size query")
+  test.assert(topo_len.to_usize >= sizeof[cpu_topology.ProcessorRelationshipEx](), "topo_len >= ProcessorRelationshipEx")
+  topo_buf = u.malloc(topo_len.to_usize)
+  test.assert(topo_buf != nil, "alloc topo_buf")
+  defer u.free(topo_buf)
+  test.assert_eq_i64(base.thunk_get_logical_processor_information_ex(0, bitcast[Ptr[U8]?](topo_buf), &topo_len).to_i64, 1, "GetLogicalProcessorInformationEx data")
+
+  a_w = utf16("AbC")
+  b_w = utf16("aBc")
+  test.assert_eq_i64(base.thunk_compare_string_w(0x0409, 1, a_w.ptr, -1, b_w.ptr, -1).to_i64, 2, "CompareStringW case-insensitive")
+  lo_w = StaticArray[U16, 4].zero()
+  test.assert_eq_i64(base.thunk_lcm_map_string_w(0x0409, 0x100, a_w.ptr, -1, &lo_w[0], 4).to_i64, 4, "LCMapStringW len == 4")
+  test.assert_eq_u64(lo_w[0].to_u64, 97, "lo_w[0] == 'a'")
+  test.assert_eq_u64(lo_w[2].to_u64, 99, "lo_w[2] == 'c'")
+
+  rel_w = utf16("C:\\a\\b\\..\\c.txt")
+  full_w = StaticArray[U16, 64].zero()
+  file_part: Ptr[U16]? = nil
+  flen = base.thunk_get_full_path_name_w(rel_w.ptr, 64, &full_w[0], &file_part)
+  test.assert_eq_u64(flen.to_u64, 10, "GetFullPathNameW C:\\a\\c.txt len == 10")
+  test.assert(file_part != nil, "file_part non-nil")
+  test.assert_eq_u64(bitcast[Ptr[U16]](file_part)[0].to_u64, 99, "file_part[0] == 'c'")
+
+  tok_buf = StaticArray[U64, 8].zero()
+  tok_len: U32 = 64
+  test.assert_eq_i64(base.thunk_get_token_information(0x4F20, 1, bitcast[Ptr[Void]?](&tok_buf[0]), 64, &tok_len).to_i64, 1, "GetTokenInformation TokenUser")
+  tu = bitcast[Ptr[base.TokenUserLayout]](&tok_buf[0])
+  sub1 = base.thunk_get_sid_sub_authority(tu.sid, 1)
+  test.assert(sub1 != nil, "GetSidSubAuthority(1)")
+  test.assert_eq_u64(bitcast[Ptr[U32]](sub1).*.to_u64, 1000, "SID sub1 == 1000")
+end
+
+def test_base_phase1_universal_kernel32_and_ntdll() -> Void
+  expect_base_sym("QueueUserWorkItem")
+  expect_base_sym("FreeLibraryWhenCallbackReturns")
+  expect_base_sym("SetPriorityClass")
+  expect_base_sym("SetHandleCount")
+  expect_base_sym("GetFileAttributesExA")
+  expect_base_sym("GetDateFormatA")
+  expect_base_sym("GetTimeFormatA")
+  expect_base_sym("RtlGetVersion")
+  expect_base_sym("RtlVerifyVersionInfo")
+  expect_base_sym("RtlGetDeviceFamilyInfoEnum")
+
+  test.assert_eq_i64(base.thunk_set_priority_class(0, 0x20).to_i64, 1, "SetPriorityClass")
+  test.assert_eq_u64(base.thunk_set_handle_count(64).to_u64, 64, "SetHandleCount")
+  base.thunk_free_library_when_callback_returns(nil, 0)
+
+  attr = base.Win32FileAttributeData {}
+  test.assert_eq_i64(base.thunk_get_file_attributes_ex_a("Z:\\tmp".cstr, 0, &attr).to_i64, 1, "GetFileAttributesExA Z:\\tmp")
+  test.assert((attr.dw_file_attributes & base.file_attribute_directory) != 0, "Z:\\tmp is directory")
+
+  st = base.SystemTime {
+    w_year: 2026,
+    w_month: 11,
+    w_day: 30,
+    w_hour: 9,
+    w_minute: 5,
+    w_second: 7
+  }
+  dbuf = StaticArray[U8, 16].zero()
+  test.assert_eq_i64(base.thunk_get_date_format_a(0x0409, 0, &st, nil, &dbuf[0], 16).to_i64, 11, "GetDateFormatA len == 11")
+  test.assert(u.eql_bytes(&dbuf[0], 10, "11/30/2026".cstr, 10), "GetDateFormatA string")
+  tbuf = StaticArray[U8, 16].zero()
+  test.assert_eq_i64(base.thunk_get_time_format_a(0x0409, 0, &st, nil, &tbuf[0], 16).to_i64, 9, "GetTimeFormatA len == 9")
+  test.assert(u.eql_bytes(&tbuf[0], 8, "09:05:07".cstr, 8), "GetTimeFormatA string")
+
+  osv_base = base.OsVersionInfoW {
+    dw_os_version_info_size: sizeof[base.OsVersionInfoW]().to_u32
+  }
+  test.assert_eq_i64(base.thunk_rtl_get_version(&osv_base).to_i64, 0, "RtlGetVersion base")
+  test.assert_eq_u64(osv_base.dw_major_version.to_u64, 10, "major == 10")
+  test.assert_eq_u64(osv_base.dw_build_number.to_u64, 19045, "build == 19045")
+
+  osv_ex = base.OsVersionInfoExW {
+    dw_os_version_info_size: sizeof[base.OsVersionInfoExW]().to_u32
+  }
+  test.assert_eq_i64(base.thunk_rtl_get_version(bitcast[Ptr[base.OsVersionInfoW]](&osv_ex)).to_i64, 0, "RtlGetVersion ex")
+  test.assert_eq_u64(osv_ex.w_product_type.to_u64, 1, "product_type == 1")
+
+  cm: U64 = 0
+  cm = base.thunk_ver_set_condition_mask(cm, 0x02, 3)
+  test.assert_eq_i64(base.thunk_rtl_verify_version_info(&osv_ex, 0x02, cm).to_i64, 0, "RtlVerifyVersionInfo")
+
+  uap: U64 = 0
+  fam: U32 = 0
+  form: U32 = 99
+  base.thunk_rtl_get_device_family_info_enum(&uap, &fam, &form)
+  test.assert(uap != 0, "uap non-zero")
+  test.assert_eq_u64(fam.to_u64, 3, "device family == 3")
+  test.assert_eq_u64(form.to_u64, 0, "form factor == 0")
+
+  (&g_test_qwi_done).atomic_store(0.to_u32, u.ord_release)
+  test.assert_eq_i64(base.thunk_queue_user_work_item(bitcast[Ptr[Void]?](&qwi_cb), bitcast[Ptr[Void]?](0xCAFE.to_usize), 0).to_i64, 1, "QueueUserWorkItem")
+  spins: Usize = 0
+  while (&g_test_qwi_done).atomic_load(u.ord_acquire) != 0xCAFE and spins < 200
+    os_thunks.thunk_sleep(5)
+    spins += 1
+  end
+  test.assert_eq_u64((&g_test_qwi_done).atomic_load(u.ord_acquire).to_u64, 0xCAFE, "QueueUserWorkItem callback ran")
+end

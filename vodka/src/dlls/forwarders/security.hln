@@ -1,0 +1,655 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# SSPI Security Support Provider Interface (security.dll).
+
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "forwarders/fwd_util" as fu
+
+const sec_e_ok: I32 = 0
+const sec_i_continue_needed: I32 = 0x00090312
+const sec_e_insufficient_memory: I32 = bitcast[I32](0x80090300.to_u32)
+const sec_e_invalid_handle: I32 = bitcast[I32](0x80090301.to_u32)
+const sec_e_unsupported_function: I32 = bitcast[I32](0x80090302.to_u32)
+const sec_e_secpkg_not_found: I32 = bitcast[I32](0x80090305.to_u32)
+const sec_e_invalid_token: I32 = bitcast[I32](0x80090308.to_u32)
+
+const secpkg_cred_inbound: U32 = 1
+const secpkg_cred_outbound: U32 = 2
+const secpkg_cred_both: U32 = 3
+
+@[repr(C)]
+struct SecHandle
+  dw_lower: Usize
+  dw_upper: Usize
+end
+
+@[repr(C)]
+struct TimeStamp
+  low_part: U32
+  high_part: I32
+end
+
+@[repr(C)]
+struct SecBuffer
+  cb_buffer: U32
+  buffer_type: U32
+  pv_buffer: Ptr[U8]?
+end
+
+@[repr(C)]
+struct SecBufferDesc
+  ul_version: U32
+  c_buffers: U32
+  p_buffers: Ptr[SecBuffer]?
+end
+
+@[repr(C)]
+struct SecPkgInfoA
+  f_capabilities: U32
+  w_version: U16
+  w_rpcid: U16
+  cb_max_token: U32
+  name: Ptr[U8]
+  comment: Ptr[U8]
+end
+
+@[repr(C)]
+struct SecPkgInfoW
+  f_capabilities: U32
+  w_version: U16
+  w_rpcid: U16
+  cb_max_token: U32
+  name: Ptr[U16]
+  comment: Ptr[U16]
+end
+
+@[repr(C)]
+struct SecurityFunctionTable
+  dw_version: U32
+  enumerate_security_packages: Ptr[Void]?
+  query_credentials_attributes: Ptr[Void]?
+  acquire_credentials_handle: Ptr[Void]?
+  free_credentials_handle: Ptr[Void]?
+  reserved2: Ptr[Void]?
+  initialize_security_context: Ptr[Void]?
+  accept_security_context: Ptr[Void]?
+  complete_auth_token: Ptr[Void]?
+  delete_security_context: Ptr[Void]?
+  apply_control_token: Ptr[Void]?
+  query_context_attributes: Ptr[Void]?
+  impersonate_security_context: Ptr[Void]?
+  revert_security_context: Ptr[Void]?
+  make_signature: Ptr[Void]?
+  verify_signature: Ptr[Void]?
+  free_context_buffer: Ptr[Void]?
+  query_security_package_info: Ptr[Void]?
+  reserved3: Ptr[Void]?
+  reserved4: Ptr[Void]?
+  export_security_context: Ptr[Void]?
+  import_security_context: Ptr[Void]?
+  add_credentials: Ptr[Void]?
+  reserved8: Ptr[Void]?
+  query_security_context_token: Ptr[Void]?
+  encrypt_message: Ptr[Void]?
+  decrypt_message: Ptr[Void]?
+end
+
+const max_creds: Usize = 32
+const max_ctxs: Usize = 32
+const cred_magic: Usize = 0x53430000
+const ctx_magic: Usize = 0x53580000
+
+struct CredSlot
+  active: Bool
+  pkg_index: U8
+  cred_use: U32
+end
+
+struct CtxSlot
+  active: Bool
+  pkg_index: U8
+  step: U32
+  session_key: U32
+end
+
+g_inited: Bool = false
+g_pkgs_a: StaticArray[SecPkgInfoA, 3] = StaticArray[SecPkgInfoA, 3].zero()
+g_pkgs_w: StaticArray[SecPkgInfoW, 3] = StaticArray[SecPkgInfoW, 3].zero()
+g_w_pool: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+g_creds: StaticArray[CredSlot, 32] = StaticArray[CredSlot, 32].zero()
+g_ctxs: StaticArray[CtxSlot, 32] = StaticArray[CtxSlot, 32].zero()
+g_ftable_a: SecurityFunctionTable = SecurityFunctionTable.zero()
+g_ftable_w: SecurityFunctionTable = SecurityFunctionTable.zero()
+
+@[nogc]
+def find_pkg_index_a(name: Ptr[U8]?) -> U8?
+  if name == nil
+    return nil
+  end
+  nlen = utf16.len_a(name)
+  p = bitcast[Ptr[U8]](name)
+  i: Usize = 0
+  while i < 3
+    pname = g_pkgs_a[i].name
+    if utf16.eql_ascii_ignore_case(p, nlen, pname, utf16.len_a(bitcast[Ptr[U8]?](pname)))
+      return i.to_u8
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def find_pkg_index_w(name: Ptr[U16]?) -> U8?
+  if name == nil
+    return nil
+  end
+  nlen = utf16.len_w(name)
+  p = bitcast[Ptr[U16]](name)
+  i: Usize = 0
+  while i < 3
+    pname = g_pkgs_a[i].name
+    if utf16.eql_utf16_ignore_case_ascii(p, nlen, pname, utf16.len_a(bitcast[Ptr[U8]?](pname)))
+      return i.to_u8
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def get_cred_slot(h: Ptr[SecHandle]?) -> Ptr[CredSlot]?
+  if h == nil
+    return nil
+  end
+  hp = bitcast[Ptr[SecHandle]](h)
+  if hp.dw_upper != cred_magic or hp.dw_lower >= max_creds
+    return nil
+  end
+  slot = &g_creds[hp.dw_lower]
+  if slot.active
+    return slot
+  end
+  nil
+end
+
+@[nogc]
+def get_ctx_slot(h: Ptr[SecHandle]?) -> Ptr[CtxSlot]?
+  if h == nil
+    return nil
+  end
+  hp = bitcast[Ptr[SecHandle]](h)
+  if hp.dw_upper != ctx_magic or hp.dw_lower >= max_ctxs
+    return nil
+  end
+  slot = &g_ctxs[hp.dw_lower]
+  if slot.active
+    return slot
+  end
+  nil
+end
+
+@[export("DllMain")]
+@[callconv("winapi")]
+@[nogc]
+def exp_dll_main(_inst: Ptr[Void]?, _reason: U32, _reserved: Ptr[Void]?) -> I32
+  abi.dll_true
+end
+
+@[export("EnumerateSecurityPackagesA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_enumerate_security_packages_a(pc_packages: Ptr[U32]?, pp_pkg: Ptr[Ptr[SecPkgInfoA]?]?) -> I32
+  ensure_security_init()
+  if pc_packages == nil or pp_pkg == nil
+    return sec_e_invalid_token
+  end
+  bitcast[Ptr[U32]](pc_packages).* = 3
+  bitcast[Ptr[Ptr[SecPkgInfoA]?]](pp_pkg).* = bitcast[Ptr[SecPkgInfoA]?](&g_pkgs_a[0])
+  sec_e_ok
+end
+
+@[export("EnumerateSecurityPackagesW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_enumerate_security_packages_w(pc_packages: Ptr[U32]?, pp_pkg: Ptr[Ptr[SecPkgInfoW]?]?) -> I32
+  ensure_security_init()
+  if pc_packages == nil or pp_pkg == nil
+    return sec_e_invalid_token
+  end
+  bitcast[Ptr[U32]](pc_packages).* = 3
+  bitcast[Ptr[Ptr[SecPkgInfoW]?]](pp_pkg).* = bitcast[Ptr[SecPkgInfoW]?](&g_pkgs_w[0])
+  sec_e_ok
+end
+
+@[export("QuerySecurityPackageInfoA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_query_security_package_info_a(psz_pkg_name: Ptr[U8]?, pp_pkg: Ptr[Ptr[SecPkgInfoA]?]?) -> I32
+  ensure_security_init()
+  if pp_pkg == nil
+    return sec_e_invalid_token
+  end
+  out = bitcast[Ptr[Ptr[SecPkgInfoA]?]](pp_pkg)
+  idx_opt = find_pkg_index_a(psz_pkg_name)
+  if idx_opt == nil
+    out.* = nil
+    return sec_e_secpkg_not_found
+  end
+  out.* = bitcast[Ptr[SecPkgInfoA]?](&g_pkgs_a[idx_opt.to_usize])
+  sec_e_ok
+end
+
+@[export("QuerySecurityPackageInfoW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_query_security_package_info_w(psz_pkg_name: Ptr[U16]?, pp_pkg: Ptr[Ptr[SecPkgInfoW]?]?) -> I32
+  ensure_security_init()
+  if pp_pkg == nil
+    return sec_e_invalid_token
+  end
+  out = bitcast[Ptr[Ptr[SecPkgInfoW]?]](pp_pkg)
+  idx_opt = find_pkg_index_w(psz_pkg_name)
+  if idx_opt == nil
+    out.* = nil
+    return sec_e_secpkg_not_found
+  end
+  out.* = bitcast[Ptr[SecPkgInfoW]?](&g_pkgs_w[idx_opt.to_usize])
+  sec_e_ok
+end
+
+@[nogc]
+def acquire_cred_common(pkg_idx: U8, f_cred_use: U32, ph_cred: Ptr[SecHandle]?, pts_expiry: Ptr[TimeStamp]?) -> I32
+  if ph_cred == nil
+    return sec_e_invalid_handle
+  end
+  if f_cred_use == 0 or f_cred_use > secpkg_cred_both
+    return sec_e_unsupported_function
+  end
+  i: Usize = 0
+  while i < max_creds
+    slot = &g_creds[i]
+    if not slot.active
+      slot.* = CredSlot { active: true, pkg_index: pkg_idx, cred_use: f_cred_use }
+      bitcast[Ptr[SecHandle]](ph_cred).* = SecHandle { dw_lower: i, dw_upper: cred_magic }
+      if pts_expiry != nil
+        bitcast[Ptr[TimeStamp]](pts_expiry).* = TimeStamp { low_part: 0xFFFFFFFF, high_part: 0x7FFFFFFF }
+      end
+      return sec_e_ok
+    end
+    i += 1
+  end
+  sec_e_insufficient_memory
+end
+
+@[export("AcquireCredentialsHandleA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_acquire_credentials_handle_a(
+  _principal: Ptr[U8]?,
+  psz_package: Ptr[U8]?,
+  f_credential_use: U32,
+  _logon_id: Ptr[Void]?,
+  _auth_data: Ptr[Void]?,
+  _get_key_fn: Ptr[Void]?,
+  _get_key_arg: Ptr[Void]?,
+  ph_credential: Ptr[SecHandle]?,
+  pts_expiry: Ptr[TimeStamp]?,
+) -> I32
+  ensure_security_init()
+  idx_opt = find_pkg_index_a(psz_package)
+  if idx_opt == nil
+    return sec_e_secpkg_not_found
+  end
+  acquire_cred_common(idx_opt, f_credential_use, ph_credential, pts_expiry)
+end
+
+@[export("AcquireCredentialsHandleW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_acquire_credentials_handle_w(
+  _principal: Ptr[U16]?,
+  psz_package: Ptr[U16]?,
+  f_credential_use: U32,
+  _logon_id: Ptr[Void]?,
+  _auth_data: Ptr[Void]?,
+  _get_key_fn: Ptr[Void]?,
+  _get_key_arg: Ptr[Void]?,
+  ph_credential: Ptr[SecHandle]?,
+  pts_expiry: Ptr[TimeStamp]?,
+) -> I32
+  ensure_security_init()
+  idx_opt = find_pkg_index_w(psz_package)
+  if idx_opt == nil
+    return sec_e_secpkg_not_found
+  end
+  acquire_cred_common(idx_opt, f_credential_use, ph_credential, pts_expiry)
+end
+
+@[export("FreeCredentialsHandle")]
+@[callconv("winapi")]
+@[nogc]
+def exp_free_credentials_handle(ph_credential: Ptr[SecHandle]?) -> I32
+  slot_opt = get_cred_slot(ph_credential)
+  if slot_opt == nil
+    return sec_e_invalid_handle
+  end
+  bitcast[Ptr[CredSlot]](slot_opt).active = false
+  sec_e_ok
+end
+
+@[nogc]
+def init_context_common(
+  ph_cred: Ptr[SecHandle]?,
+  ph_ctx: Ptr[SecHandle]?,
+  f_ctx_req: U32,
+  ph_new_ctx: Ptr[SecHandle]?,
+  pf_ctx_attr: Ptr[U32]?,
+  pts_expiry: Ptr[TimeStamp]?,
+) -> I32
+  if ph_ctx != nil
+    slot_opt = get_ctx_slot(ph_ctx)
+    if slot_opt == nil
+      return sec_e_invalid_handle
+    end
+    bitcast[Ptr[CtxSlot]](slot_opt).step += 1
+    if ph_new_ctx != nil
+      bitcast[Ptr[SecHandle]](ph_new_ctx).* = bitcast[Ptr[SecHandle]](ph_ctx).*
+    end
+    if pf_ctx_attr != nil
+      bitcast[Ptr[U32]](pf_ctx_attr).* = f_ctx_req
+    end
+    if pts_expiry != nil
+      bitcast[Ptr[TimeStamp]](pts_expiry).* = TimeStamp { low_part: 0xFFFFFFFF, high_part: 0x7FFFFFFF }
+    end
+    return sec_e_ok
+  end
+
+  cred_opt = get_cred_slot(ph_cred)
+  if cred_opt == nil or ph_new_ctx == nil
+    return sec_e_invalid_handle
+  end
+  cred = bitcast[Ptr[CredSlot]](cred_opt)
+  i: Usize = 0
+  while i < max_ctxs
+    slot = &g_ctxs[i]
+    if not slot.active
+      slot.* = CtxSlot {
+        active: true,
+        pkg_index: cred.pkg_index,
+        step: 1,
+        session_key: 0xA55A0001 ^ (i.to_u32 * 0x01010101),
+      }
+      bitcast[Ptr[SecHandle]](ph_new_ctx).* = SecHandle { dw_lower: i, dw_upper: ctx_magic }
+      if pf_ctx_attr != nil
+        bitcast[Ptr[U32]](pf_ctx_attr).* = f_ctx_req
+      end
+      if pts_expiry != nil
+        bitcast[Ptr[TimeStamp]](pts_expiry).* = TimeStamp { low_part: 0xFFFFFFFF, high_part: 0x7FFFFFFF }
+      end
+      return sec_i_continue_needed
+    end
+    i += 1
+  end
+  sec_e_insufficient_memory
+end
+
+@[export("InitializeSecurityContextA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_initialize_security_context_a(
+  ph_credential: Ptr[SecHandle]?,
+  ph_context: Ptr[SecHandle]?,
+  _target: Ptr[U8]?,
+  f_context_req: U32,
+  _reserved1: U32,
+  _target_data_rep: U32,
+  _p_input: Ptr[SecBufferDesc]?,
+  _reserved2: U32,
+  ph_new_context: Ptr[SecHandle]?,
+  _p_output: Ptr[SecBufferDesc]?,
+  pf_context_attr: Ptr[U32]?,
+  pts_expiry: Ptr[TimeStamp]?,
+) -> I32
+  init_context_common(ph_credential, ph_context, f_context_req, ph_new_context, pf_context_attr, pts_expiry)
+end
+
+@[export("InitializeSecurityContextW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_initialize_security_context_w(
+  ph_credential: Ptr[SecHandle]?,
+  ph_context: Ptr[SecHandle]?,
+  _target: Ptr[U16]?,
+  f_context_req: U32,
+  _reserved1: U32,
+  _target_data_rep: U32,
+  _p_input: Ptr[SecBufferDesc]?,
+  _reserved2: U32,
+  ph_new_context: Ptr[SecHandle]?,
+  _p_output: Ptr[SecBufferDesc]?,
+  pf_context_attr: Ptr[U32]?,
+  pts_expiry: Ptr[TimeStamp]?,
+) -> I32
+  init_context_common(ph_credential, ph_context, f_context_req, ph_new_context, pf_context_attr, pts_expiry)
+end
+
+@[export("AcceptSecurityContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_accept_security_context(
+  ph_credential: Ptr[SecHandle]?,
+  ph_context: Ptr[SecHandle]?,
+  _p_input: Ptr[SecBufferDesc]?,
+  f_context_req: U32,
+  _target_data_rep: U32,
+  ph_new_context: Ptr[SecHandle]?,
+  _p_output: Ptr[SecBufferDesc]?,
+  pf_context_attr: Ptr[U32]?,
+  pts_time_stamp: Ptr[TimeStamp]?,
+) -> I32
+  init_context_common(ph_credential, ph_context, f_context_req, ph_new_context, pf_context_attr, pts_time_stamp)
+end
+
+@[export("DeleteSecurityContext")]
+@[callconv("winapi")]
+@[nogc]
+def exp_delete_security_context(ph_context: Ptr[SecHandle]?) -> I32
+  slot_opt = get_ctx_slot(ph_context)
+  if slot_opt == nil
+    return sec_e_invalid_handle
+  end
+  bitcast[Ptr[CtxSlot]](slot_opt).active = false
+  sec_e_ok
+end
+
+@[nogc]
+def xor_seal_buffers(slot: Ptr[CtxSlot], msg: Ptr[SecBufferDesc], seq_no: U32) -> Void
+  if msg.p_buffers == nil
+    return
+  end
+  bufs = bitcast[Ptr[SecBuffer]](msg.p_buffers)
+  mut_state: U32 = slot.session_key ^ seq_no ^ 0x9E3779B9
+  i: Usize = 0
+  cnt = msg.c_buffers.to_usize
+  while i < cnt
+    b = &bufs[i]
+    if b.buffer_type == 1 and b.pv_buffer != nil
+      ptr = bitcast[Ptr[U8]](b.pv_buffer)
+      j: Usize = 0
+      blen = b.cb_buffer.to_usize
+      while j < blen
+        mut_state = mut_state * 1664525 + 1013904223
+        ptr[j] = ptr[j] ^ ((mut_state >> 24) & 0xFF).to_u8
+        j += 1
+      end
+    end
+    i += 1
+  end
+end
+
+@[export("EncryptMessage")]
+@[callconv("winapi")]
+@[nogc]
+def exp_encrypt_message(ph_context: Ptr[SecHandle]?, _f_qop: U32, p_message: Ptr[SecBufferDesc]?, msg_seq_no: U32) -> I32
+  slot_opt = get_ctx_slot(ph_context)
+  if slot_opt == nil
+    return sec_e_invalid_handle
+  end
+  if p_message == nil
+    return sec_e_invalid_token
+  end
+  xor_seal_buffers(bitcast[Ptr[CtxSlot]](slot_opt), bitcast[Ptr[SecBufferDesc]](p_message), msg_seq_no)
+  sec_e_ok
+end
+
+@[export("DecryptMessage")]
+@[callconv("winapi")]
+@[nogc]
+def exp_decrypt_message(ph_context: Ptr[SecHandle]?, p_message: Ptr[SecBufferDesc]?, msg_seq_no: U32, pf_qop: Ptr[U32]?) -> I32
+  slot_opt = get_ctx_slot(ph_context)
+  if slot_opt == nil
+    return sec_e_invalid_handle
+  end
+  if p_message == nil
+    return sec_e_invalid_token
+  end
+  xor_seal_buffers(bitcast[Ptr[CtxSlot]](slot_opt), bitcast[Ptr[SecBufferDesc]](p_message), msg_seq_no)
+  if pf_qop != nil
+    bitcast[Ptr[U32]](pf_qop).* = 0
+  end
+  sec_e_ok
+end
+
+@[nogc]
+def user_name_for_format(fmt: I32) -> String
+  match fmt
+    when 2
+      return "VODKA\\DefaultUser"
+    when 3
+      return "Default User"
+    when 8
+      return "DefaultUser@vodka.local"
+    else
+      return "DefaultUser"
+  end
+end
+
+@[export("GetUserNameExA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_user_name_ex_a(name_format: I32, lp_name_buffer: Ptr[U8]?, n_size: Ptr[U32]?) -> I32
+  if n_size == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](n_size)
+  name = user_name_for_format(name_format)
+  req = (name.len + 1).to_u32
+  if lp_name_buffer == nil or sz.* < req
+    sz.* = req
+    return abi.dll_false
+  end
+  _ = fu.copy_cstr_lit(lp_name_buffer, req.to_usize, name)
+  sz.* = name.len.to_u32
+  abi.dll_true
+end
+
+@[export("GetUserNameExW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_get_user_name_ex_w(name_format: I32, lp_name_buffer: Ptr[U16]?, n_size: Ptr[U32]?) -> I32
+  if n_size == nil
+    return abi.dll_false
+  end
+  sz = bitcast[Ptr[U32]](n_size)
+  name = user_name_for_format(name_format)
+  req = (name.len + 1).to_u32
+  if lp_name_buffer == nil or sz.* < req
+    sz.* = req
+    return abi.dll_false
+  end
+  _ = fu.write_wstr_lit(lp_name_buffer, req.to_usize, name)
+  sz.* = name.len.to_u32
+  abi.dll_true
+end
+
+@[export("FreeContextBuffer")]
+@[callconv("winapi")]
+@[nogc]
+def exp_free_context_buffer(pv_ctx_buf: Ptr[Void]?) -> I32
+  if pv_ctx_buf == nil
+    return sec_e_invalid_token
+  end
+  sec_e_ok
+end
+
+@[nogc]
+def push_wpool(off: Ptr[Usize], s: String) -> Ptr[U16]
+  start = off.*
+  n = fu.write_wstr_lit(bitcast[Ptr[U16]?](&g_w_pool[start]), 256 - start, s)
+  off.* = start + n + 1
+  &g_w_pool[start]
+end
+
+@[nogc]
+def ensure_security_init() -> Void
+  if g_inited
+    return
+  end
+  g_inited = true
+  off: Usize = 0
+
+  g_pkgs_a[0] = SecPkgInfoA { f_capabilities: 0x00082B37, w_version: 1, w_rpcid: 10, cb_max_token: 2888, name: "NTLM".cstr, comment: "NTLM Security Package".cstr }
+  g_pkgs_a[1] = SecPkgInfoA { f_capabilities: 0x00083BB3, w_version: 1, w_rpcid: 9, cb_max_token: 12288, name: "Negotiate".cstr, comment: "Microsoft Package Negotiator".cstr }
+  g_pkgs_a[2] = SecPkgInfoA { f_capabilities: 0x000107B3, w_version: 1, w_rpcid: 14, cb_max_token: 24576, name: "Schannel".cstr, comment: "Schannel Security Package".cstr }
+
+  g_pkgs_w[0] = SecPkgInfoW { f_capabilities: 0x00082B37, w_version: 1, w_rpcid: 10, cb_max_token: 2888, name: push_wpool(&off, "NTLM"), comment: push_wpool(&off, "NTLM Security Package") }
+  g_pkgs_w[1] = SecPkgInfoW { f_capabilities: 0x00083BB3, w_version: 1, w_rpcid: 9, cb_max_token: 12288, name: push_wpool(&off, "Negotiate"), comment: push_wpool(&off, "Microsoft Package Negotiator") }
+  g_pkgs_w[2] = SecPkgInfoW { f_capabilities: 0x000107B3, w_version: 1, w_rpcid: 14, cb_max_token: 24576, name: push_wpool(&off, "Schannel"), comment: push_wpool(&off, "Schannel Security Package") }
+
+  g_ftable_a = SecurityFunctionTable {
+    dw_version: 1,
+    enumerate_security_packages: bitcast[Ptr[Void]?](&exp_enumerate_security_packages_a),
+    acquire_credentials_handle: bitcast[Ptr[Void]?](&exp_acquire_credentials_handle_a),
+    free_credentials_handle: bitcast[Ptr[Void]?](&exp_free_credentials_handle),
+    initialize_security_context: bitcast[Ptr[Void]?](&exp_initialize_security_context_a),
+    accept_security_context: bitcast[Ptr[Void]?](&exp_accept_security_context),
+    delete_security_context: bitcast[Ptr[Void]?](&exp_delete_security_context),
+    free_context_buffer: bitcast[Ptr[Void]?](&exp_free_context_buffer),
+    query_security_package_info: bitcast[Ptr[Void]?](&exp_query_security_package_info_a),
+    encrypt_message: bitcast[Ptr[Void]?](&exp_encrypt_message),
+    decrypt_message: bitcast[Ptr[Void]?](&exp_decrypt_message),
+  }
+
+  g_ftable_w = SecurityFunctionTable {
+    dw_version: 1,
+    enumerate_security_packages: bitcast[Ptr[Void]?](&exp_enumerate_security_packages_w),
+    acquire_credentials_handle: bitcast[Ptr[Void]?](&exp_acquire_credentials_handle_w),
+    free_credentials_handle: bitcast[Ptr[Void]?](&exp_free_credentials_handle),
+    initialize_security_context: bitcast[Ptr[Void]?](&exp_initialize_security_context_w),
+    accept_security_context: bitcast[Ptr[Void]?](&exp_accept_security_context),
+    delete_security_context: bitcast[Ptr[Void]?](&exp_delete_security_context),
+    free_context_buffer: bitcast[Ptr[Void]?](&exp_free_context_buffer),
+    query_security_package_info: bitcast[Ptr[Void]?](&exp_query_security_package_info_w),
+    encrypt_message: bitcast[Ptr[Void]?](&exp_encrypt_message),
+    decrypt_message: bitcast[Ptr[Void]?](&exp_decrypt_message),
+  }
+end
+
+@[export("InitSecurityInterfaceA")]
+@[callconv("winapi")]
+@[nogc]
+def exp_init_security_interface_a() -> Ptr[SecurityFunctionTable]
+  ensure_security_init()
+  &g_ftable_a
+end
+
+@[export("InitSecurityInterfaceW")]
+@[callconv("winapi")]
+@[nogc]
+def exp_init_security_interface_w() -> Ptr[SecurityFunctionTable]
+  ensure_security_init()
+  &g_ftable_w
+end

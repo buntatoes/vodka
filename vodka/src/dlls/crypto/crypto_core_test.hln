@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive unit tests for Vodka H cryptography, PKI, SSPI, and WMI engine.
+
+import "std/test" as t
+import "common/pe_abi" as abi
+import "common/utf16" as utf16
+import "common/hl_crypto" as hlc
+import "core/sec_types" as st
+import "crypto/crypto_types" as ct
+import "crypto/crypto_ec_hkdf" as ce
+import "crypto/crypto_bcrypt" as cb_cry
+import "crypto/crypto_pki" as cpki
+import "crypto/crypto_sspi_wmi" as csw
+
+def make_wstr(s: String, buf: Ptr[U16], cap: Usize) -> Ptr[U16]?
+  _ = utf16.str_to_utf16_buf(s, buf, cap)
+  bitcast[Ptr[U16]?](buf)
+end
+
+def test_crypto_alloc_csprng_and_pbkdf2_hkdf() -> Void
+  p_opt = ct.crypto_alloc(128)
+  t.assert(p_opt != nil, "crypto_alloc 128")
+  p_opt = ct.crypto_realloc(bitcast[Ptr[Void]?](p_opt), 256)
+  t.assert(p_opt != nil, "crypto_realloc 256")
+  ct.crypto_free(bitcast[Ptr[Void]?](p_opt))
+
+  r1 = StaticArray[U8, 32].zero()
+  r2 = StaticArray[U8, 32].zero()
+  ct.csprng_fill(&r1[0], 32, nil, 0)
+  ct.csprng_fill(&r2[0], 32, nil, 0)
+  t.assert(!st.mem_eql(&r1[0], &r2[0], 32), "csprng draws differ")
+
+  pw = "password"
+  salt = "salt"
+  dk = StaticArray[U8, 32].zero()
+  t.assert(ce.pbkdf2_derive(ct.alg_sha256, bitcast[Ptr[U8]?](pw.cstr), 8, bitcast[Ptr[U8]?](salt.cstr), 4, 1, &dk[0], 32), "pbkdf2")
+  exp_dk: StaticArray[U8, 32] = [
+    0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c,
+    0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8, 0x37,
+    0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48,
+    0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b
+  ]
+  t.assert(st.mem_eql(&dk[0], &exp_dk[0], 32), "PBKDF2-HMAC-SHA256 vector")
+
+  prk = StaticArray[U8, 32].zero()
+  okm = StaticArray[U8, 32].zero()
+  msg = "info"
+  ce.hkdf_sha256_extract(bitcast[Ptr[U8]?](salt.cstr), 4, bitcast[Ptr[U8]?](pw.cstr), 8, &prk[0])
+  ce.hkdf_sha256_expand(&prk[0], bitcast[Ptr[U8]?](msg.cstr), 4, &okm[0], 32)
+  t.assert(!st.mem_eql(&okm[0], &dk[0], 32), "hkdf okm distinct")
+end
+
+def test_aes192_and_p256_ecdsa() -> Void
+  k192: StaticArray[U8, 24] = [
+    0x8e, 0x73, 0xb0, 0xf7, 0xda, 0x0e, 0x64, 0x52,
+    0xc8, 0x10, 0xf3, 0x2b, 0x80, 0x90, 0x79, 0xe5,
+    0x62, 0xf8, 0xea, 0xd2, 0x52, 0x2c, 0x6b, 0x7b
+  ]
+  pt: StaticArray[U8, 16] = [
+    0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
+    0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34
+  ]
+  ctx = AesCtx.zero()
+  t.assert(ce.aes_any_init(&ctx, &k192[0], 24), "aes192 init")
+  ct192 = StaticArray[U8, 16].zero()
+  rt192 = StaticArray[U8, 16].zero()
+  hlc.aes_encrypt_block(&ctx, &pt[0], &ct192[0])
+  hlc.aes_decrypt_block(&ctx, &ct192[0], &rt192[0])
+  t.assert(st.mem_eql(&pt[0], &rt192[0], 16), "AES-192 roundtrip")
+
+  seed1 = StaticArray[U8, 32].zero()
+  seed1[31] = 1
+  sec1 = StaticArray[U8, 32].zero()
+  pub1 = StaticArray[U8, 65].zero()
+  t.assert(ce.p256_keygen_deterministic(&seed1[0], &sec1[0], &pub1[0]), "p256 keygen d=1")
+  t.assert_eq_u64(pub1[0].to_u64, 0x04, "uncompressed SEC1")
+  t.assert_eq_u64(pub1[1].to_u64, 0x6b, "Gx[0]")
+  t.assert_eq_u64(pub1[33].to_u64, 0x4f, "Gy[0]")
+end
+
+def test_cng_hashes_aes_modes_and_ecdsa_api() -> Void
+  w1 = StaticArray[U16, 32].zero()
+  w2 = StaticArray[U16, 32].zero()
+  alg: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_open_algorithm_provider(&alg, make_wstr("SHA256", &w1[0], 32), nil, 0).to_i64, 0, "open SHA256")
+
+  dlen_bytes = StaticArray[U8, 4].zero()
+  res_len: U32 = 0
+  t.assert_eq_i64(cb_cry.bcrypt_get_property(alg, make_wstr("HashDigestLength", &w2[0], 32), bitcast[Ptr[U8]?](&dlen_bytes[0]), 4, &res_len, 0).to_i64, 0, "HashDigestLength")
+  t.assert_eq_u64(st.read_u32_le(&dlen_bytes[0]).to_u64, 32, "digest len 32")
+
+  h: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_create_hash(alg, &h, nil, 0, nil, 0, 0).to_i64, 0, "create hash")
+  ab = "ab"
+  cs = "c"
+  t.assert_eq_i64(cb_cry.bcrypt_hash_data(h, bitcast[Ptr[U8]?](ab.cstr), 2, 0).to_i64, 0, "hash ab")
+
+  h_dup: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_duplicate_hash(h, &h_dup, nil, 0, 0).to_i64, 0, "dup hash")
+  t.assert_eq_i64(cb_cry.bcrypt_hash_data(h, bitcast[Ptr[U8]?](cs.cstr), 1, 0).to_i64, 0, "hash c")
+  t.assert_eq_i64(cb_cry.bcrypt_hash_data(h_dup, bitcast[Ptr[U8]?](cs.cstr), 1, 0).to_i64, 0, "dup hash c")
+
+  dig1 = StaticArray[U8, 32].zero()
+  dig2 = StaticArray[U8, 32].zero()
+  t.assert_eq_i64(cb_cry.bcrypt_finish_hash(h, bitcast[Ptr[U8]?](&dig1[0]), 32, 0).to_i64, 0, "finish h")
+  t.assert_eq_i64(cb_cry.bcrypt_finish_hash(h_dup, bitcast[Ptr[U8]?](&dig2[0]), 32, 0).to_i64, 0, "finish dup")
+  _ = cb_cry.bcrypt_destroy_hash(h)
+  _ = cb_cry.bcrypt_destroy_hash(h_dup)
+  _ = cb_cry.bcrypt_close_algorithm_provider(alg, 0)
+
+  exp_abc: StaticArray[U8, 32] = [
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+    0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+    0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+  ]
+  t.assert(st.mem_eql(&dig1[0], &exp_abc[0], 32), "SHA-256 NIST")
+  t.assert(st.mem_eql(&dig2[0], &exp_abc[0], 32), "duplicated hash matches")
+
+  # HMAC-SHA256 RFC 4231
+  hmac_alg: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_open_algorithm_provider(&hmac_alg, make_wstr("SHA256", &w1[0], 32), nil, ct.bcrypt_alg_handle_hmac_flag).to_i64, 0, "open hmac")
+  jefe = "Jefe"
+  msg = "what do ya want for nothing?"
+  mac = StaticArray[U8, 32].zero()
+  t.assert_eq_i64(cb_cry.bcrypt_hash(hmac_alg, bitcast[Ptr[U8]?](jefe.cstr), 4, bitcast[Ptr[U8]?](msg.cstr), 28, bitcast[Ptr[U8]?](&mac[0]), 32).to_i64, 0, "hmac hash")
+  _ = cb_cry.bcrypt_close_algorithm_provider(hmac_alg, 0)
+  exp_hmac: StaticArray[U8, 32] = [
+    0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+    0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+    0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+    0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43
+  ]
+  t.assert(st.mem_eql(&mac[0], &exp_hmac[0], 32), "HMAC-SHA256 RFC 4231")
+
+  # AES-128-ECB + AES-256-CBC + AES-256-GCM
+  aes_alg: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_open_algorithm_provider(&aes_alg, make_wstr("AES", &w1[0], 32), nil, 0).to_i64, 0, "open AES")
+  cm_prop = make_wstr("ChainingMode", &w2[0], 32)
+  cm_val = StaticArray[U16, 32].zero()
+  ecb_len = utf16.str_to_utf16_buf("ChainingModeECB", &cm_val[0], 32)
+  t.assert_eq_i64(cb_cry.bcrypt_set_property(aes_alg, cm_prop, bitcast[Ptr[U8]?](&cm_val[0]), ((ecb_len + 1) * 2).to_u32, 0).to_i64, 0, "set ECB")
+
+  key128: StaticArray[U8, 16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+  pt128: StaticArray[U8, 16] = [0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34]
+  exp128: StaticArray[U8, 16] = [0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32]
+  k128: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_generate_symmetric_key(aes_alg, &k128, nil, 0, bitcast[Ptr[U8]?](&key128[0]), 16, 0).to_i64, 0, "gen k128")
+  ct128 = StaticArray[U8, 16].zero()
+  out_n: U32 = 0
+  t.assert_eq_i64(cb_cry.bcrypt_encrypt(k128, bitcast[Ptr[U8]?](&pt128[0]), 16, nil, nil, 0, bitcast[Ptr[U8]?](&ct128[0]), 16, &out_n, 0).to_i64, 0, "ecb enc")
+  t.assert(st.mem_eql(&ct128[0], &exp128[0], 16), "AES-128-ECB FIPS-197")
+  _ = cb_cry.bcrypt_destroy_key(k128)
+
+  cbc_len = utf16.str_to_utf16_buf("ChainingModeCBC", &cm_val[0], 32)
+  t.assert_eq_i64(cb_cry.bcrypt_set_property(aes_alg, cm_prop, bitcast[Ptr[U8]?](&cm_val[0]), ((cbc_len + 1) * 2).to_u32, 0).to_i64, 0, "set CBC")
+  key256 = StaticArray[U8, 32].zero()
+  ki: Usize = 0
+  while ki < 32
+    key256[ki] = ki.to_u8
+    ki += 1
+  end
+  k256: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_generate_symmetric_key(aes_alg, &k256, nil, 0, bitcast[Ptr[U8]?](&key256[0]), 32, 0).to_i64, 0, "gen k256")
+  msg_cbc = "Vodka CNG AES-256-CBC!"
+  iv_enc: StaticArray[U8, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  iv_dec = iv_enc
+  cbc_ct = StaticArray[U8, 32].zero()
+  cbc_pt = StaticArray[U8, 32].zero()
+  t.assert_eq_i64(cb_cry.bcrypt_encrypt(k256, bitcast[Ptr[U8]?](msg_cbc.cstr), msg_cbc.len.to_u32, nil, bitcast[Ptr[U8]?](&iv_enc[0]), 16, bitcast[Ptr[U8]?](&cbc_ct[0]), 32, &out_n, ct.bcrypt_block_padding).to_i64, 0, "cbc enc")
+  t.assert_eq_u64(out_n.to_u64, 32, "cbc padded len 32")
+  t.assert_eq_i64(cb_cry.bcrypt_decrypt(k256, bitcast[Ptr[U8]?](&cbc_ct[0]), 32, nil, bitcast[Ptr[U8]?](&iv_dec[0]), 16, bitcast[Ptr[U8]?](&cbc_pt[0]), 32, &out_n, ct.bcrypt_block_padding).to_i64, 0, "cbc dec")
+  t.assert(out_n.to_usize == msg_cbc.len and st.mem_eql(&cbc_pt[0], msg_cbc.cstr, msg_cbc.len), "cbc roundtrip")
+
+  gcm_len = utf16.str_to_utf16_buf("ChainingModeGCM", &cm_val[0], 32)
+  t.assert_eq_i64(cb_cry.bcrypt_set_property(k256, cm_prop, bitcast[Ptr[U8]?](&cm_val[0]), ((gcm_len + 1) * 2).to_u32, 0).to_i64, 0, "set GCM")
+  nonce: StaticArray[U8, 12] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB]
+  tag = StaticArray[U8, 16].zero()
+  aad = "vodka-aad"
+  gcm_ct = StaticArray[U8, 32].zero()
+  gcm_pt = StaticArray[U8, 32].zero()
+  ainfo = BcryptAuthenticatedCipherModeInfo {
+    cb_size: sizeof[BcryptAuthenticatedCipherModeInfo]().to_u32,
+    dw_info_version: 1,
+    pb_nonce: bitcast[Ptr[U8]?](&nonce[0]),
+    cb_nonce: 12,
+    pb_auth_data: bitcast[Ptr[U8]?](aad.cstr),
+    cb_auth_data: aad.len.to_u32,
+    pb_tag: bitcast[Ptr[U8]?](&tag[0]),
+    cb_tag: 16,
+    pb_mac_context: nil,
+    cb_mac_context: 0,
+    cb_aad: 0,
+    cb_data: 0,
+    dw_flags: 0
+  }
+  t.assert_eq_i64(cb_cry.bcrypt_encrypt(k256, bitcast[Ptr[U8]?](msg_cbc.cstr), msg_cbc.len.to_u32, bitcast[Ptr[Void]?](&ainfo), nil, 0, bitcast[Ptr[U8]?](&gcm_ct[0]), msg_cbc.len.to_u32, &out_n, 0).to_i64, 0, "gcm enc")
+  t.assert_eq_i64(cb_cry.bcrypt_decrypt(k256, bitcast[Ptr[U8]?](&gcm_ct[0]), msg_cbc.len.to_u32, bitcast[Ptr[Void]?](&ainfo), nil, 0, bitcast[Ptr[U8]?](&gcm_pt[0]), msg_cbc.len.to_u32, &out_n, 0).to_i64, 0, "gcm dec")
+  t.assert(st.mem_eql(&gcm_pt[0], msg_cbc.cstr, msg_cbc.len), "gcm roundtrip")
+  tag[0] = tag[0] ^ 0xFF
+  t.assert_eq_i64(cb_cry.bcrypt_decrypt(k256, bitcast[Ptr[U8]?](&gcm_ct[0]), msg_cbc.len.to_u32, bitcast[Ptr[Void]?](&ainfo), nil, 0, bitcast[Ptr[U8]?](&gcm_pt[0]), msg_cbc.len.to_u32, &out_n, 0).to_i64, ct.status_auth_tag_mismatch.to_i64, "gcm tamper rejected")
+  _ = cb_cry.bcrypt_destroy_key(k256)
+  _ = cb_cry.bcrypt_close_algorithm_provider(aes_alg, 0)
+
+  # ECDSA_P256 through BCrypt
+  ec_alg: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_open_algorithm_provider(&ec_alg, make_wstr("ECDSA_P256", &w1[0], 32), nil, 0).to_i64, 0, "open ECDSA_P256")
+  ec_key: Usize = 0
+  t.assert_eq_i64(cb_cry.bcrypt_generate_key_pair(ec_alg, &ec_key, 256, 0).to_i64, 0, "gen ec keypair")
+  t.assert_eq_i64(cb_cry.bcrypt_finalize_key_pair(ec_key, 0).to_i64, 0, "finalize ec keypair")
+  sig = StaticArray[U8, 64].zero()
+  sig_n: U32 = 0
+  t.assert_eq_i64(cb_cry.bcrypt_sign_hash(ec_key, nil, bitcast[Ptr[U8]?](&exp_abc[0]), 32, bitcast[Ptr[U8]?](&sig[0]), 64, &sig_n, 0).to_i64, 0, "ec sign")
+  t.assert_eq_u64(sig_n.to_u64, 64, "sig len 64")
+  t.assert_eq_i64(cb_cry.bcrypt_verify_signature(ec_key, nil, bitcast[Ptr[U8]?](&exp_abc[0]), 32, bitcast[Ptr[U8]?](&sig[0]), 64, 0).to_i64, 0, "ec verify")
+  sig[0] = sig[0] ^ 1
+  t.assert_eq_i64(cb_cry.bcrypt_verify_signature(ec_key, nil, bitcast[Ptr[U8]?](&exp_abc[0]), 32, bitcast[Ptr[U8]?](&sig[0]), 64, 0).to_i64, ct.status_invalid_signature.to_i64, "ec verify tamper rejected")
+  _ = cb_cry.bcrypt_destroy_key(ec_key)
+  _ = cb_cry.bcrypt_close_algorithm_provider(ec_alg, 0)
+end
+
+def test_pki_codecs_dpapi_and_cert_store() -> Void
+  raw = "Hello, Vodka PKI!"
+  b64_buf = StaticArray[U8, 64].zero()
+  b64_len: U32 = 64
+  t.assert_eq_i64(cpki.crypt_binary_to_string_a(bitcast[Ptr[U8]?](raw.cstr), raw.len.to_u32, ct.crypt_string_base64 | ct.crypt_string_nocrlf, bitcast[Ptr[U8]?](&b64_buf[0]), &b64_len).to_i64, 1, "b64 enc")
+  exp_b64 = "SGVsbG8sIFZvZGthIFBLSSE="
+  t.assert(b64_len.to_usize == exp_b64.len and st.mem_eql(&b64_buf[0], exp_b64.cstr, exp_b64.len), "b64 matches")
+
+  dec_buf = StaticArray[U8, 64].zero()
+  dec_len: U32 = 64
+  t.assert_eq_i64(cpki.crypt_string_to_binary_a(bitcast[Ptr[U8]?](&b64_buf[0]), b64_len, ct.crypt_string_base64, bitcast[Ptr[U8]?](&dec_buf[0]), &dec_len, nil, nil).to_i64, 1, "b64 dec")
+  t.assert(dec_len.to_usize == raw.len and st.mem_eql(&dec_buf[0], raw.cstr, raw.len), "b64 dec roundtrip")
+
+  hex_in: StaticArray[U8, 4] = [0xDE, 0xAD, 0xBE, 0xEF]
+  hex_buf = StaticArray[U8, 16].zero()
+  hex_len: U32 = 16
+  t.assert_eq_i64(cpki.crypt_binary_to_string_a(bitcast[Ptr[U8]?](&hex_in[0]), 4, ct.crypt_string_hexraw | ct.crypt_string_nocrlf, bitcast[Ptr[U8]?](&hex_buf[0]), &hex_len).to_i64, 1, "hex enc")
+  exp_hex = "deadbeef"
+  t.assert(hex_len.to_usize == exp_hex.len and st.mem_eql(&hex_buf[0], exp_hex.cstr, exp_hex.len), "hex matches")
+
+  # DPAPI
+  sec_msg = "TopSecretToken-42"
+  ent_s = "MyAppEntropy"
+  bad_s = "WrongEntropy"
+  din = DataBlob { cb_data: sec_msg.len.to_u32, pb_data: bitcast[Ptr[U8]?](sec_msg.cstr) }
+  ent_b = DataBlob { cb_data: ent_s.len.to_u32, pb_data: bitcast[Ptr[U8]?](ent_s.cstr) }
+  bad_b = DataBlob { cb_data: bad_s.len.to_u32, pb_data: bitcast[Ptr[U8]?](bad_s.cstr) }
+  enc_b = DataBlob.zero()
+  dec_b = DataBlob.zero()
+  dw = StaticArray[U16, 16].zero()
+  t.assert_eq_i64(cpki.crypt_protect_data(&din, make_wstr("Creds", &dw[0], 16), &ent_b, nil, nil, 0, &enc_b).to_i64, 1, "dpapi protect")
+  t.assert_eq_i64(cpki.crypt_unprotect_data(&enc_b, nil, &bad_b, nil, nil, 0, &dec_b).to_i64, 0, "dpapi wrong entropy")
+  desc_out: Ptr[U16]? = nil
+  t.assert_eq_i64(cpki.crypt_unprotect_data(&enc_b, &desc_out, &ent_b, nil, nil, 0, &dec_b).to_i64, 1, "dpapi unprotect")
+  t.assert(dec_b.cb_data.to_usize == sec_msg.len and st.mem_eql(bitcast[Ptr[U8]](dec_b.pb_data), sec_msg.cstr, sec_msg.len), "dpapi roundtrip")
+  ct.crypto_free(bitcast[Ptr[Void]?](enc_b.pb_data))
+  ct.crypto_free(bitcast[Ptr[Void]?](dec_b.pb_data))
+  ct.crypto_free(bitcast[Ptr[Void]?](desc_out))
+
+  # CryptProtectMemory
+  mem_buf = StaticArray[U8, 32].zero()
+  orig_s = "0123456789ABCDEFfedcba9876543210"
+  st.mem_copy(&mem_buf[0], orig_s.cstr, 32)
+  t.assert_eq_i64(cpki.crypt_protect_memory(bitcast[Ptr[U8]?](&mem_buf[0]), 32, 0).to_i64, 1, "protect memory")
+  t.assert(!st.mem_eql(&mem_buf[0], orig_s.cstr, 32), "memory encrypted")
+  t.assert_eq_i64(cpki.crypt_unprotect_memory(bitcast[Ptr[U8]?](&mem_buf[0]), 32, 0).to_i64, 1, "unprotect memory")
+  t.assert(st.mem_eql(&mem_buf[0], orig_s.cstr, 32), "memory decrypted")
+
+  # CertStore
+  store = cpki.cert_open_store_str("ROOT")
+  t.assert(store != 0, "cert_open_store")
+  fake_der: StaticArray[U8, 16] = [0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x06, 84, 101, 115, 116, 67, 65, 0]
+  t.assert_eq_i64(cpki.cert_add_encoded_certificate_to_store(store, ct.x509_asn_encoding, bitcast[Ptr[U8]?](&fake_der[0]), 16, 0, nil).to_i64, 1, "add encoded cert")
+  found = cpki.cert_enum_certificates_in_store(store, nil)
+  t.assert(found != nil, "enum cert")
+  cname = StaticArray[U8, 32].zero()
+  _ = cpki.cert_get_name_string_a(found, 4, 0, nil, bitcast[Ptr[U8]?](&cname[0]), 32)
+  t.assert(st.mem_eql(&cname[0], "TestCA".cstr, 6), "CN == TestCA")
+
+  chain: Ptr[CertChainContext]? = nil
+  t.assert_eq_i64(cpki.cert_get_certificate_chain(found, &chain).to_i64, 1, "get chain")
+  pstat = CertChainPolicyStatus { cb_size: sizeof[CertChainPolicyStatus]().to_u32, dw_error: 0, l_chain_index: -1, l_element_index: -1, pv_extra_policy_status: nil }
+  t.assert_eq_i64(cpki.cert_verify_certificate_chain_policy(chain, &pstat).to_i64, 1, "verify chain policy")
+  t.assert_eq_u64(pstat.dw_error.to_u64, 0, "chain policy valid")
+  cpki.cert_free_certificate_chain(chain)
+  _ = cpki.cert_free_certificate_context(found)
+  _ = cpki.cert_close_store(store)
+end
+
+def test_sspi_and_wmi_query() -> Void
+  pkg_cnt: U32 = 0
+  pkgs: Ptr[SecPkgInfoA]? = nil
+  t.assert_eq_i64(csw.sspi_enumerate_packages_a(&pkg_cnt, &pkgs).to_i64, 0, "enum sspi pkgs")
+  t.assert_eq_u64(pkg_cnt.to_u64, 4, "4 sspi pkgs")
+  ct.crypto_free(bitcast[Ptr[Void]?](pkgs))
+
+  cred = SecHandle.zero()
+  ctxt = SecHandle.zero()
+  neg_s = "Negotiate"
+  t.assert_eq_i64(csw.sspi_acquire_cred_a(bitcast[Ptr[U8]?](neg_s.cstr), 2, &cred, nil).to_i64, 0, "acquire cred")
+  t.assert_eq_i64(csw.sspi_init_context(&cred, nil, nil, &ctxt, nil, nil).to_i64, 0, "init ctx")
+
+  orig = "SSPI Protected Frame"
+  payload = StaticArray[U8, 20].zero()
+  st.mem_copy(&payload[0], orig.cstr, 20)
+  token = StaticArray[U8, 32].zero()
+  bufs: StaticArray[SecBuffer, 2] = [
+    SecBuffer { cb_buffer: 20, buffer_type: ct.secbuffer_data, pv_buffer: bitcast[Ptr[U8]?](&payload[0]) },
+    SecBuffer { cb_buffer: 32, buffer_type: ct.secbuffer_token, pv_buffer: bitcast[Ptr[U8]?](&token[0]) }
+  ]
+  desc = SecBufferDesc { ul_version: 0, c_buffers: 2, p_buffers: bitcast[Ptr[SecBuffer]?](&bufs[0]) }
+  t.assert_eq_i64(csw.sspi_encrypt_message(&ctxt, &desc, 1).to_i64, 0, "sspi encrypt")
+  t.assert(!st.mem_eql(&payload[0], orig.cstr, 20), "sspi encrypted")
+  t.assert_eq_i64(csw.sspi_decrypt_message(&ctxt, &desc, 1).to_i64, 0, "sspi decrypt")
+  t.assert(st.mem_eql(&payload[0], orig.cstr, 20), "sspi decrypted")
+
+  bufs[1].cb_buffer = 32
+  t.assert_eq_i64(csw.sspi_make_signature(&ctxt, &desc, 2).to_i64, 0, "sspi make sig")
+  t.assert_eq_i64(csw.sspi_verify_signature(&ctxt, &desc, 2).to_i64, 0, "sspi verify sig")
+  _ = csw.sspi_delete_context(&ctxt)
+  _ = csw.sspi_free_cred(&cred)
+
+  # WMI locator -> ConnectServer -> ExecQuery -> Next -> Get("Caption")
+  loc_p: Ptr[Void]? = nil
+  t.assert_eq_i64(csw.wmi_create_locator(&loc_p).to_i64, 0, "wmi create locator")
+  loc = bitcast[Ptr[csw.WmiComObj]](loc_p)
+  loc_v = bitcast[Ptr[csw.IWbemLocatorVtbl]](loc.lp_vtbl)
+
+  ns_w = StaticArray[U16, 32].zero()
+  svc_p: Ptr[Void]? = nil
+  t.assert_eq_i64(loc_v.connect_server(bitcast[Ptr[Void]](loc), make_wstr("ROOT\\CIMV2", &ns_w[0], 32), nil, nil, nil, 0, nil, nil, &svc_p).to_i64, 0, "wmi ConnectServer")
+  svc = bitcast[Ptr[csw.WmiComObj]](svc_p)
+  svc_v = bitcast[Ptr[csw.IWbemServicesVtbl]](svc.lp_vtbl)
+
+  wql_w = StaticArray[U16, 16].zero()
+  qry_w = StaticArray[U16, 64].zero()
+  en_p: Ptr[Void]? = nil
+  t.assert_eq_i64(svc_v.exec_query(bitcast[Ptr[Void]](svc), make_wstr("WQL", &wql_w[0], 16), make_wstr("SELECT * FROM Win32_OperatingSystem", &qry_w[0], 64), 0, nil, &en_p).to_i64, 0, "wmi ExecQuery")
+  en = bitcast[Ptr[csw.WmiComObj]](en_p)
+  en_v = bitcast[Ptr[csw.IEnumWbemClassObjectVtbl]](en.lp_vtbl)
+
+  objs = StaticArray[Ptr[Void]?, 1].zero()
+  got: U32 = 0
+  t.assert_eq_i64(en_v.next_fn(bitcast[Ptr[Void]](en), -1, 1, &objs[0], &got).to_i64, 0, "wmi Enum Next")
+  t.assert_eq_u64(got.to_u64, 1, "wmi got 1 obj")
+
+  wobj = bitcast[Ptr[csw.WmiComObj]](objs[0])
+  wobj_v = bitcast[Ptr[csw.IWbemClassObjectVtbl]](wobj.lp_vtbl)
+  cap_w = StaticArray[U16, 16].zero()
+  v = Variant.zero()
+  t.assert_eq_i64(wobj_v.get(bitcast[Ptr[Void]](wobj), make_wstr("Caption", &cap_w[0], 16), 0, &v, nil, nil).to_i64, 0, "wmi Get Caption")
+  t.assert_eq_u64(v.vt.to_u64, csw.vt_bstr.to_u64, "VT_BSTR")
+  t.assert(v.data.bstr_val != nil, "bstr non-nil")
+  ab = StaticArray[U8, 64].zero()
+  an = utf16.utf16_to_ascii_buf(bitcast[Ptr[U16]](v.data.bstr_val), utf16.len_w(v.data.bstr_val), &ab[0], 64)
+  exp_cap = "Microsoft Windows 10 Pro"
+  t.assert(an == exp_cap.len and st.mem_eql(&ab[0], exp_cap.cstr, exp_cap.len), "WMI OS Caption matches")
+
+  _ = wobj_v.release(bitcast[Ptr[Void]](wobj))
+  _ = en_v.release(bitcast[Ptr[Void]](en))
+  _ = svc_v.release(bitcast[Ptr[Void]](svc))
+  _ = loc_v.release(bitcast[Ptr[Void]](loc))
+end
