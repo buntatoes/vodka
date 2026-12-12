@@ -5,7 +5,7 @@
 <h1 align="center">Vodka</h1>
 
 <p align="center">
-  A standalone Windows compatibility runtime built from scratch in <strong>H</strong> and <strong>inline assembly</strong> for Linux and <a href="https://github.com/buntatoes/pisco">Pisco</a>, designed to run Windows applications on Linux and FreeBSD without C or LGPL runtime dependencies.
+  A standalone Windows compatibility runtime built from scratch in <strong>H</strong> , designed to run Windows applications on Linux and FreeBSD without C or LGPL runtime dependencies.
 </p>
 
 <p align="center">
