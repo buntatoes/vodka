@@ -1,6 +1,6 @@
 # Vodka — Standalone H + Assembly Windows Compatibility Runtime
 
-Vodka is a standalone Windows compatibility runtime built from scratch in **H** and **inline assembly** for Linux and [Pisco](https://github.com/buntatoes/pisco).
+Vodka is a standalone Windows compatibility runtime built from scratch in **H** and **inline assembly** for [Pisco](https://github.com/buntatoes/pisco), currently aimed exclusively at **FreeBSD**.
 
 ## Design Principles
 

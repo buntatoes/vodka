@@ -5,14 +5,13 @@
 <h1 align="center">Vodka</h1>
 
 <p align="center">
-  A standalone Windows compatibility runtime built from scratch in <strong>H</strong> , designed to run Windows applications on Linux and FreeBSD without C or LGPL runtime dependencies.
+  A standalone Windows compatibility runtime built from scratch in <strong>H</strong> for <a href="https://github.com/buntatoes/pisco">Pisco</a>, currently aimed exclusively at <strong>FreeBSD</strong> without C or LGPL runtime dependencies.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: BSD-3-Clause" src="assets/badges/license-bsd3.svg" /></a>
   <img alt="Language: H" src="assets/badges/language-h.svg" />
   <img alt="API: Vulkan 1.4" src="assets/badges/api-vulkan14.svg" />
-  <img alt="OS: Linux" src="assets/badges/os-linux.svg" />
   <img alt="OS: FreeBSD" src="assets/badges/os-freebsd.svg" />
 </p>
 
@@ -35,14 +34,14 @@
 - **Display, Graphics & Input:** Dual X11/XWayland (default for Steam Overlay `LD_PRELOAD`) and opt-in native Wayland (`PROTON_ENABLE_WAYLAND=1`, `VODKA_FORCE_WAYLAND=1`, or automatic under `GAMESCOPE_WAYLAND_DISPLAY`) display backends with cursor decoding and pointer confinement, Vulkan 1.4 WSI bridge (`vk_vendor_quirks.hln`, `vk_thunks.hln`), OpenGL context support, Win32 RawInput and DirectInput8, and Linux `evdev` + `FF_RUMBLE` gamepad support.
 - **Audio & Networking:** Async ring-buffered PipeWire and ALSA WASAPI audio output and capture, DirectSound streaming, and WinSock2 networking.
 - **3-Tier Compatibility Architecture (`Game -> Engine -> Core`):** Strict per-DLL dispatch (`dll_domain.hln`, `dll_dispatch.hln`), explicit window and presentation state machines (`user32/`), neutral Win32/CRT thunks, and layered compatibility profiles (`CorePolicy`, engine overrides, and isolated game overrides) across Tier 1 core subsystems, Tier 2 engine modules (`vodka/src/ntdll/engines/`), and Tier 3 title profiles (`vodka/src/ntdll/games/`).
-- **Hardware Support:** Targets portable Linux `x86_64` (`x86-64-v2` baseline with `--cpu=` overrides), `CPUID` and `XGETBV(0)` XSTATE validation, Linux sysfs CPU topology (Intel hybrid P/E-core and AMD Ryzen/X3D), AMD RADV (primary live-verified Vulkan hardware), and experimental profile-based NVIDIA and Intel Vulkan WSI/telemetry (`nvapi64.dll`, `nvapi.dll`, `atiadlxx.dll`) paths.
+- **Hardware Support:** Currently aimed exclusively at FreeBSD `x86_64` (`x86-64-v2` baseline with `--cpu=` overrides; Linux targeting is paused for now), with `CPUID` and `XGETBV(0)` XSTATE validation, CPU topology detection, AMD RADV (primary live-verified Vulkan hardware), and experimental profile-based NVIDIA and Intel Vulkan WSI/telemetry (`nvapi64.dll`, `nvapi.dll`, `atiadlxx.dll`) paths.
 
 ## Quick Start
 
 Requires **H (`hlc`)**, **Clang / LLD / `llvm-dlltool`**, **GCC** (with `-m32` multilib for `i386-unix`), and **MinGW-w64** import libraries (`x86_64-w64-mingw32`, `i686-w64-mingw32`):
 
 ```sh
-# Build host Linux binaries, multi-arch Windows PE DLLs, utilities, and NLS tables into out/
+# Build host binaries, multi-arch Windows PE DLLs, utilities, and NLS tables into out/ (FreeBSD-only focus at the moment)
 ./build.sh --optimize=ReleaseSafe
 
 # Optional build flags:
