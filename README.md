@@ -12,6 +12,8 @@
   <a href="LICENSE"><img alt="License: BSD-3-Clause" src="assets/badges/license-bsd3.svg" /></a>
   <img alt="Language: H" src="assets/badges/language-h.svg" />
   <img alt="API: Vulkan 1.4" src="assets/badges/api-vulkan14.svg" />
+  <img alt="OS: Linux" src="assets/badges/os-linux.svg" />
+  <img alt="OS: FreeBSD" src="assets/badges/os-freebsd.svg" />
 </p>
 
 ---
@@ -78,5 +80,6 @@ Vodka serves as the standalone Windows/NT runtime core of the BSD-3-Clause Pisco
 ## Trademarks & Non-Affiliation
 
 - Vulkan, SPIR-V, and the Vulkan logo are trademarks or registered trademarks of The Khronos Group Inc.
+- Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries; the Tux penguin mascot was originally created by Larry Ewing. FreeBSD® and the FreeBSD Logo are registered trademarks of The FreeBSD Foundation.
 - DirectX, Direct3D, DXGI, and Windows are trademarks or registered trademarks of Microsoft Corporation. Steam, Steam Play, and Proton are trademarks or registered trademarks of Valve Corporation. AMD, Radeon, and Ryzen are trademarks of Advanced Micro Devices, Inc. NVIDIA and GeForce are trademarks of NVIDIA Corporation. Intel and Arc are trademarks of Intel Corporation. All other trademarks and product names are the property of their respective owners.
-- Vodka is an independent open-source project by `buntatoes` and is not affiliated with, endorsed by, or sponsored by The Khronos Group Inc., Microsoft Corporation, Valve Corporation, AMD, NVIDIA, or Intel.
+- Vodka is an independent open-source project by `buntatoes` and is not affiliated with, endorsed by, or sponsored by The Khronos Group Inc., The Linux Foundation, The FreeBSD Foundation, Microsoft Corporation, Valve Corporation, AMD, NVIDIA, or Intel.
